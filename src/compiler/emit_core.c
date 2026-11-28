@@ -1213,6 +1213,17 @@ static bool g_esc_perform_ok = false;
  * any_box_binding_escapes_self_apply.  File-scope for the same reason as the
  * flag above: one caller sets it, and the walk is not reentrant. */
 static uint32_t g_esc_self_apply_mask = 0;
+/* fnfield-owner-struct-copy-outlives-scope: set while fnfield_struct_escapes
+ * runs -- the binding asked about is a by-value struct that OWNS its closures,
+ * and the walk follows it as a struct alias (EscAlias) from the start: a call
+ * through its closure field or a read of its other fields keeps it in; a bare
+ * mention, a capture, a closure field read anywhere else lets a copy out.
+ * File-scope like the flags above. */
+static bool g_esc_struct_root = false;
+/* ...and, while fnfield_struct_param_uses asks "only kept in the result?",
+ * the result positions of the body. */
+static const Expr *const *g_esc_tails = NULL;
+static uint32_t g_esc_n_tails = 0;
 bool sum_box_reader_name(const char *nm) {
     /* Concrete stdlib defns only, each body audited for "reads, never
      * retains": the accessors copy a payload word or return a bool; the two
@@ -1237,418 +1248,269 @@ static bool binding_escapes_impl(const Expr *e, const Binding *b,
     return binding_escapes_impl_x(e, b, allow_box_accessors, ignore, false);
 }
 
-/* ---- let-bound-closure-shared-with-fnfield-struct-leaks -------------------
+/* fnfield-ctor-param-closure-leaks-in-caller: the closure `b` may sit in a
+ * by-value struct that a `let` binds -- `(let [h (H 1 b)] ((.run h) x))`.
+ * Storing a closure in a constructor used to be an escape outright, so the
+ * closure's own `let` never freed it, and a parameter stored that way made its
+ * callee "retaining", so the caller never freed what it passed in.  Nothing
+ * else frees it either: the struct only owns closures it minted
+ * (Binding.fnfield_owner).
  *
- * Two uses of a closure `b` that hand it to something else, and that are
- * nonetheless not escapes, because the something else is dead no later than
- * the scope that frees `b`:
+ * The struct is an ALIAS of `b`: the walk follows it the way it follows `b`.
+ * Reading a closure field out of it and calling it is an invocation; reading
+ * another field is a copy of a word `b` is not in (the only way `b` got in was
+ * the closure-field arguments checked here -- any other argument is walked as
+ * usual); handing that closure field to a parameter that does not retain it is
+ * what handing `b` there is.  Any other mention of the struct -- returned,
+ * passed, stored, rebound, captured, matched on, `set!` -- is an escape, as a
+ * bare `b` is.  So is a closure field read anywhere else.  A `let` bound to a
+ * closure field read (`(let [r (.run h)] ...)`, the call-head temp
+ * `((.run h) x)` elaborates to) is an alias of `b` itself.
  *
- *   - HOLDER: a `let` binds `h` to a by-value struct built with `b` in a boxed
- *     fn-field -- `(let [h (H 1 b)] ((.handler h) 2))` -- or to the result of a
- *     call that only puts `b` into the struct it returns
- *     (Binding.fnfield_ret_param_mask: `(let [w (wrap b)] ...)`).  When `h` is
- *     only read -- its fn-fields called, its scalar fields read -- and never
- *     used as a value, the struct and the copy of `b` in it die with h's `let`.
- *     `h` must not free its fn-fields itself (drops_fn_fields): then it owns
- *     `b`, and a second free here would be a double free.
- *
- *   - CAPTURE: a `let` binds `c` to a lambda that captures `b`, `c` does not
- *     escape the `let`, and c's body does not let `b` escape.  Closure envs
- *     never release a captured closure (emit_fns.c's drop glue), except a
- *     `^fat` one moved into the env, which is refused here.
- *
- * Both hold only where the walk sees the whole `let` -- its body as well as
- * the init -- and only for a closure `b` under the plain closure walk: not the
- * box-accessor walks, and not the self-tail-call one, whose free runs at the
- * loop's backedge.  Like every relaxation here, each only ever GREENLIGHTS a
- * free; the escape walks it starts are the ordinary conservative ones. */
-static const Binding *g_esc_fieldcall_binding = NULL;
-/* fnfield-read-out-of-owning-struct-freed-with-it: in the fieldcall walk, a
- * bare use of the struct is not an escape -- the whole-value guards of the
- * struct-local drop decide those (a move-only struct moves) -- only its
- * fn-field reads are asked (elab_fnfield_fields_escape). */
-static bool g_esc_field_only = false;
-/* While elab_fnfield_result_param_mask runs: the function's result values,
- * and the parameter whose walk may treat a holder there as the result. */
-static const Expr **g_esc_tail_nodes = NULL;
-static uint32_t g_esc_n_tail_nodes = 0;
-static const Binding *g_esc_tail_param = NULL;
-static int g_esc_relax_depth = 0;
+ * The struct cannot outlive `b`'s scope without one of those escapes, because
+ * its `let` is lexically inside it (its init names `b`).  It never frees `b`:
+ * it is not the owner, and an owner whose field holds a box wrapping `b`
+ * (EX_FN_TO_FAT / EX_POLY_TO_FAT) frees that box only -- its header owns
+ * nothing. */
+#define ESC_MAX_ALIAS 16
+typedef struct {
+    const Binding *b;
+    const Binding *cl[ESC_MAX_ALIAS];   /* hold `b`'s word itself */
+    uint32_t       n_cl;
+    const Binding *st[ESC_MAX_ALIAS];   /* by-value structs holding it */
+    uint32_t       n_st;
+    /* fnfield-owner-struct-copy-outlives-scope: the expressions whose value
+     * is the function's result, when the walk asks whether a parameter is
+     * kept ONLY there (fnfield_struct_param_uses); none otherwise. */
+    const Expr   **tails;
+    uint32_t       n_tails;
+} EscAlias;
 
-static bool esc_is_tail_node(const Expr *x) {
-    for (uint32_t i = 0; i < g_esc_n_tail_nodes; i++)
-        if (g_esc_tail_nodes[i] == x) return true;
+static bool esc_alias_is_cl(const EscAlias *a, const Binding *x) {
+    if (!x) return false;
+    if (x == a->b) return true;
+    for (uint32_t i = 0; i < a->n_cl; i++) if (a->cl[i] == x) return true;
+    return false;
+}
+static bool esc_alias_is_st(const EscAlias *a, const Binding *x) {
+    if (!x) return false;
+    for (uint32_t i = 0; i < a->n_st; i++) if (a->st[i] == x) return true;
+    return false;
+}
+static bool esc_alias_any(const EscAlias *a, const Binding *x) {
+    return esc_alias_is_cl(a, x) || esc_alias_is_st(a, x);
+}
+static const Expr *esc_peel_wraps(const Expr *x) {
+    while (x) {
+        if (x->kind == EX_ASCRIBE) x = x->as.ascribe_.inner;
+        else if (x->kind == EX_POLY_WRAP) x = x->as.poly_wrap_.inner;
+        else if (x->kind == EX_FN_TO_FAT) x = x->as.fn_to_fat_.inner;
+        else if (x->kind == EX_POLY_TO_FAT) x = x->as.poly_to_fat_.inner;
+        else break;
+    }
+    return x;
+}
+/* The constructor field a read names, or NULL. */
+static const CtorField *esc_field_of(const Expr *gf) {
+    if (!gf || gf->kind != EX_GET_FIELD) return NULL;
+    const Expr *se = gf->as.get_field_.struct_expr;
+    if (!se) return NULL;
+    const AdtDef *def = se->type.kind == TY_ADT ? se->type.as.adt_.def : NULL;
+    if (!def || def->n_ctors != 1 || !def->ctors[0]) return NULL;
+    const CtorDef *ctor = def->ctors[0];
+    uint32_t fi = gf->as.get_field_.field_idx;
+    return fi < ctor->n_fields ? &ctor->fields[fi] : NULL;
+}
+/* Is `gf` a read of a struct alias's field?  `*is_fn` says whether that
+ * field holds a closure (which may be `b`). */
+static bool esc_alias_field_read(const EscAlias *a, const Expr *gf, bool *is_fn) {
+    if (!gf || gf->kind != EX_GET_FIELD || a->n_st == 0) return false;
+    const Expr *se = gf->as.get_field_.struct_expr;
+    while (se && se->kind == EX_ASCRIBE) se = se->as.ascribe_.inner;
+    if (!se || se->kind != EX_VAR || !esc_alias_is_st(a, se->as.var.binding))
+        return false;
+    const CtorField *f = esc_field_of(gf);
+    *is_fn = !f || f->kind == TY_FN;   /* unknown: assume it may hold `b` */
+    return true;
+}
+static void esc_push_raw(const Expr ***stackp, int *spp, size_t *capp, const Expr *x) {
+    if (!x) return;
+    if ((size_t)*spp >= *capp) {
+        *capp *= 2;
+        *stackp = (const Expr **)realloc((void *)*stackp, *capp * sizeof(Expr *));
+        if (!*stackp) { fprintf(stderr, "tur: oom\n"); abort(); }
+    }
+    (*stackp)[(*spp)++] = x;
+}
+/* A call that hands back a struct alias it was given: a static call whose
+ * callee keeps closure-struct parameter i nowhere but its result
+ * (Binding.resalias_fnfield_param_mask) -- `(pick h g n)`, `(ident h)`. */
+static bool esc_alias_struct_value(const EscAlias *a, const Expr *x, int depth);
+static bool esc_inline_c_visit(const Expr *x, void *ud);
+static bool esc_alias_passthrough_call(const EscAlias *a, const Expr *c, int depth) {
+    if (!c || c->kind != EX_CALL || c->as.call_.ctor || c->as.call_.fn_expr ||
+        c->as.call_.dict_arg || !call_dispatch_is_static(c))
+        return false;
+    const Binding *fb = c->as.call_.fn_binding;
+    uint32_t m = fb ? fb->resalias_fnfield_param_mask : 0;
+    for (uint32_t i = 0; m && i < c->as.call_.n_args && i < 32; i++)
+        if ((m & (1u << i)) && esc_alias_struct_value(a, c->as.call_.args[i], depth + 1))
+            return true;
+    return false;
+}
+/* Does `x` evaluate to a struct alias: one by name, or handed back by a
+ * pass-through call? */
+static bool esc_alias_struct_value(const EscAlias *a, const Expr *x, int depth) {
+    if (depth > 16 || a->n_st == 0) return false;
+    while (x && x->kind == EX_ASCRIBE) x = x->as.ascribe_.inner;
+    if (!x) return false;
+    if (x->kind == EX_VAR) return esc_alias_is_st(a, x->as.var.binding);
+    return esc_alias_passthrough_call(a, x, depth);
+}
+/* `x` is a struct alias value being used where that is safe: walk what ELSE
+ * it evaluates -- a pass-through call's other arguments. */
+static void esc_push_value_rest(const EscAlias *a, const Expr *x, const Expr ***stackp,
+                                int *spp, size_t *capp, int depth) {
+    while (x && x->kind == EX_ASCRIBE) x = x->as.ascribe_.inner;
+    if (!x || x->kind != EX_CALL || depth > 16) return;
+    const Binding *fb = x->as.call_.fn_binding;
+    uint32_t m = fb ? fb->resalias_fnfield_param_mask : 0;
+    for (uint32_t i = 0; i < x->as.call_.n_args; i++) {
+        const Expr *arg = x->as.call_.args[i];
+        if (i < 32 && (m & (1u << i)) && esc_alias_struct_value(a, arg, depth + 1))
+            esc_push_value_rest(a, arg, stackp, spp, capp, depth + 1);
+        else
+            esc_push_raw(stackp, spp, capp, arg);
+    }
+}
+static bool esc_is_tail(const EscAlias *a, const Expr *x) {
+    for (uint32_t i = 0; i < a->n_tails; i++) if (a->tails[i] == x) return true;
     return false;
 }
 
-static const Expr *esc_peel_fn_value(const Expr *a) {
-    while (a) {
-        if (a->kind == EX_ASCRIBE) a = a->as.ascribe_.inner;
-        else if (a->kind == EX_FN_TO_FAT) a = a->as.fn_to_fat_.inner;
-        else if (a->kind == EX_POLY_TO_FAT) a = a->as.poly_to_fat_.inner;
-        else if (a->kind == EX_POLY_WRAP) a = a->as.poly_wrap_.inner;
-        else break;
-    }
-    return a;
+/* Does `x` evaluate to `b`'s closure word: `b`, a closure alias, or a
+ * closure field of a struct alias (wraps peeled)? */
+static bool esc_alias_names_b(const EscAlias *a, const Expr *x) {
+    x = esc_peel_wraps(x);
+    if (!x) return false;
+    if (x->kind == EX_VAR) return esc_alias_is_cl(a, x->as.var.binding);
+    bool is_fn = false;
+    return esc_alias_field_read(a, x, &is_fn) && is_fn;
 }
-
-/* A by-value single-constructor product: the struct a holder may be. */
-static const AdtDef *esc_byvalue_struct_def(Type t) {
-    const AdtDef *def = NULL;
-    if (t.kind == TY_ADT) {
-        def = t.as.adt_.def;
-        if (!def || !adt_is_byvalue_product(def)) return NULL;
-    } else if (t.kind == TY_APP) {
-        def = type_adt_app_def(&t);
-        if (!def || !adt_app_is_byvalue_product(t)) return NULL;
-    } else {
-        return NULL;
-    }
-    if (def->is_heap || def->n_ctors != 1 || !def->ctors[0]) return NULL;
-    return def;
-}
-
-
-/* Is `x` a read of a closure-carrying field of `h` -- `(.handler h)` --
- * which the fieldcall walk tracks as it tracks a closure itself? */
-static bool esc_is_field_read_of(const Expr *x, const Binding *h) {
-    if (!x || !h || x->kind != EX_GET_FIELD || x->type.kind != TY_FN)
+/* A `let` binding whose init puts `b` into a by-value struct's closure
+ * fields: register the binding as a struct alias and push the constructor's
+ * OTHER arguments (true), or leave it to the ordinary walk (false). */
+static bool esc_alias_struct_init(EscAlias *a, const Binding *lb, const Expr *init,
+                                  const Expr ***stackp, int *spp, size_t *capp) {
+    if (!lb || a->n_st >= ESC_MAX_ALIAS) return false;
+    const Expr *c = init;
+    while (c && c->kind == EX_ASCRIBE) c = c->as.ascribe_.inner;
+    if (!c || c->kind != EX_CALL || c->as.call_.fn_expr || c->as.call_.dict_arg)
         return false;
-    const Expr *so = x->as.get_field_.struct_expr;
-    while (so && so->kind == EX_ASCRIBE) so = so->as.ascribe_.inner;
-    return so && so->kind == EX_VAR && so->as.var.binding == h;
-}
-
-static bool esc_field_is_boxed_fn(const CtorDef *c, uint32_t fi) {
-    return fi < c->n_fields && c->fields[fi].kind == TY_FN &&
-           c->fields[fi].full_type && c->fields[fi].full_type->kind == TY_FN &&
-           c->fields[fi].full_type->as.fn.boxed;
-}
-
-/* Bit i set: argument i of `x` is `b`, and x's value keeps it in a boxed
- * fn-field of the by-value struct x builds or returns.  0 when x is no
- * holder of `b`.  `*direct`, when asked, gets the bits where the field holds
- * `b` itself rather than a fresh box over it -- the field's drop then frees
- * `b`.  A poly-carrier argument is boxed fresh at the constructor ({shim, fn,
- * env} with a NULL drop header, whose drop frees the box and never the env),
- * and a callee whose result the caller owns (fnfield_ret_owned) can only have
- * put a parameter there through such a box. */
-static uint32_t esc_holder_mask_x(const Expr *x, const Binding *b, uint32_t *direct);
-static uint32_t esc_holder_mask(const Expr *x, const Binding *b) {
-    return esc_holder_mask_x(x, b, NULL);
-}
-static uint32_t esc_holder_mask_x(const Expr *x, const Binding *b, uint32_t *direct) {
-    if (direct) *direct = 0;
-    while (x && x->kind == EX_ASCRIBE) x = x->as.ascribe_.inner;
-    if (!x || !b) return 0;
-    const AdtDef *def = esc_byvalue_struct_def(x->type);
-    if (!def) return 0;
-    const CtorDef *c = def->ctors[0];
-    Expr *const *args = NULL;
-    uint32_t n = 0, ret_mask = 0;
-    bool by_field = false, ret_owned = false;
-    if (x->kind == EX_MAKE_STRUCT) {
-        args = x->as.make_struct_.field_values;
-        n = x->as.make_struct_.n_fields;
-        by_field = true;
-    } else if (x->kind == EX_CALL && !x->as.call_.fn_expr && !x->as.call_.dict_arg) {
-        args = x->as.call_.args;
-        n = x->as.call_.n_args;
-        if (x->as.call_.ctor) {
-            if (x->as.call_.ctor != c) return 0;
-            by_field = true;
-        } else {
-            const Binding *fb = x->as.call_.fn_binding;
-            if (!fb) return 0;
-            ret_mask = fb->fnfield_ret_param_mask;
-            ret_owned = fb->fnfield_ret_stamped && fb->fnfield_ret_owned;
-            if (!ret_mask && fb->source_binding) {
-                ret_mask = fb->source_binding->fnfield_ret_param_mask;
-                ret_owned = fb->source_binding->fnfield_ret_stamped &&
-                            fb->source_binding->fnfield_ret_owned;
+    const AdtDef *def = lb->type.kind == TY_ADT ? lb->type.as.adt_.def : NULL;
+    if (!def || def->is_heap || def->n_ctors != 1 || !def->ctors[0]) return false;
+    /* A constructor function -- `(defn wrap [f] (H 2 f))` -- whose result holds
+     * closure parameter i (Binding.fresh_fnfield_via_param_mask: the body names
+     * that parameter once, in the struct it returns, so it keeps it nowhere
+     * else).  `b` handed there is in the result exactly as in `(H 2 b)`.  Not
+     * a struct parameter passed through: the callee may have read a closure
+     * out of it and kept that before returning the struct. */
+    if (!c->as.call_.ctor) {
+        const Binding *fb = c->as.call_.fn_binding;
+        /* ...or holds it through a fresh fat box over it
+         * (Binding.fnfield_ret_param_mask). */
+        uint32_t m = fb ? (fb->fresh_fnfield_via_param_mask |
+                           fb->fnfield_ret_param_mask) : 0;
+        if (!m || fb->type.kind != TY_FN || !fb->type.as.fn.arg_kinds ||
+            !call_dispatch_is_static(c))
+            return false;
+        /* fnfield_ret_param_mask bits are closure parameters by
+         * construction (a poly carrier one included); the other mask's bits
+         * are checked to be fn-typed. */
+        const uint32_t rm = fb ? fb->fnfield_ret_param_mask : 0;
+        bool hit = false;
+        for (uint32_t i = 0; i < c->as.call_.n_args && i < 32; i++)
+            if ((m & (1u << i)) && i < fb->type.as.fn.arity &&
+                ((rm & (1u << i)) || fb->type.as.fn.arg_kinds[i] == TY_FN) &&
+                esc_alias_names_b(a, c->as.call_.args[i]))
+                hit = true;
+        if (!hit) return false;
+        a->st[a->n_st++] = lb;
+        for (uint32_t i = 0; i < c->as.call_.n_args; i++) {
+            const Expr *arg = c->as.call_.args[i];
+            if (i < 32 && (m & (1u << i)) && i < fb->type.as.fn.arity &&
+                ((rm & (1u << i)) || fb->type.as.fn.arg_kinds[i] == TY_FN) &&
+                esc_alias_names_b(a, arg))
+                continue;
+            if (!arg) continue;
+            if ((size_t)*spp >= *capp) {
+                *capp *= 2;
+                *stackp = (const Expr **)realloc((void *)*stackp, *capp * sizeof(Expr *));
+                if (!*stackp) { fprintf(stderr, "tur: oom\n"); abort(); }
             }
-            if (!ret_mask) return 0;
+            (*stackp)[(*spp)++] = arg;
         }
-    } else {
-        return 0;
+        return true;
     }
-    uint32_t m = 0;
-    for (uint32_t i = 0; i < n && i < 32; i++) {
-        if (by_field ? !esc_field_is_boxed_fn(c, i) : !(ret_mask & (1u << i)))
-            continue;
-        const Expr *a = esc_peel_fn_value(args[i]);
-        if (!(a && a->kind == EX_VAR && a->as.var.binding == b)) continue;
-        m |= 1u << i;
-        const Expr *w = args[i];
-        while (w && w->kind == EX_ASCRIBE) w = w->as.ascribe_.inner;
-        bool boxed = by_field ? (w && w->kind == EX_POLY_TO_FAT) : ret_owned;
-        if (direct && !boxed) *direct |= 1u << i;
+    const CtorDef *ctor = c->as.call_.ctor;
+    if (def->ctors[0] != ctor || c->as.call_.n_args != ctor->n_fields)
+        return false;
+    bool any = false;
+    for (uint32_t i = 0; i < ctor->n_fields; i++) {
+        if (ctor->fields[i].kind == TY_FN && esc_alias_names_b(a, c->as.call_.args[i])) {
+            any = true;
+            break;
+        }
     }
-    return m;
+    if (!any) return false;
+    a->st[a->n_st++] = lb;
+    for (uint32_t i = 0; i < ctor->n_fields; i++) {
+        const Expr *arg = c->as.call_.args[i];
+        if (ctor->fields[i].kind == TY_FN && esc_alias_names_b(a, arg)) continue;
+        if (!arg) continue;
+        if ((size_t)*spp >= *capp) {
+            *capp *= 2;
+            *stackp = (const Expr **)realloc((void *)*stackp, *capp * sizeof(Expr *));
+            if (!*stackp) { fprintf(stderr, "tur: oom\n"); abort(); }
+        }
+        (*stackp)[(*spp)++] = arg;
+    }
+    return true;
 }
 
+/* The walk's binding-specific mode flags, cleared for a nested walk over
+ * another binding and restored after it (esc_let_join_confined).
+ * g_esc_perform_ok is not among them: it says WHEN the outer owner frees. */
 typedef struct {
-    bool call_head_only, allow_sum, copying_match, field_only;
+    bool call_head_only, allow_sum, copying_match, struct_root;
     uint32_t self_apply;
-    const Binding *fieldcall;
+    const Expr *const *tails;
+    uint32_t n_tails;
 } EscFlags;
-static EscFlags esc_flags_enter(const Binding *fieldcall) {
+static EscFlags esc_flags_enter(const Binding *unused) {
+    (void)unused;
     EscFlags s = { g_esc_call_head_only, g_esc_allow_sum_accessors,
-                   g_esc_copying_match_ok, g_esc_field_only,
-                   g_esc_self_apply_mask, g_esc_fieldcall_binding };
-    g_esc_field_only = false;
+                   g_esc_copying_match_ok, g_esc_struct_root,
+                   g_esc_self_apply_mask, g_esc_tails, g_esc_n_tails };
     g_esc_call_head_only = false;
     g_esc_allow_sum_accessors = false;
     g_esc_copying_match_ok = false;
+    g_esc_struct_root = false;
     g_esc_self_apply_mask = 0;
-    g_esc_fieldcall_binding = fieldcall;
-    g_esc_relax_depth++;
+    g_esc_tails = NULL;
+    g_esc_n_tails = 0;
     return s;
 }
 static void esc_flags_leave(EscFlags s) {
     g_esc_call_head_only = s.call_head_only;
     g_esc_allow_sum_accessors = s.allow_sum;
     g_esc_copying_match_ok = s.copying_match;
-    g_esc_field_only = s.field_only;
+    g_esc_struct_root = s.struct_root;
     g_esc_self_apply_mask = s.self_apply;
-    g_esc_fieldcall_binding = s.fieldcall;
-    g_esc_relax_depth--;
+    g_esc_tails = s.tails;
+    g_esc_n_tails = s.n_tails;
 }
 
-/* May the walk for `b` use the HOLDER and CAPTURE relaxations? */
-/* A binding holding a closure value: a fn type, or the poly / fat carrier a
- * closure parameter or a let-bound lambda may be typed as (a `ptr<void>`). */
-static bool esc_binding_is_closure(const Binding *b) {
-    return b && (b->type.kind == TY_FN || b->is_poly_fn || b->is_fat ||
-                 (b->type.kind == TY_PTR_VOID &&
-                  (b->closure_fn_binding || b->hoist_closure_fn_binding)));
-}
-
-static bool esc_relax_ok(const Binding *b, bool allow_box_accessors) {
-    return esc_binding_is_closure(b) && !b->is_mut && !allow_box_accessors &&
-           !g_esc_call_head_only && g_esc_relax_depth < 8;
-}
-
-/* Is the holder bound by binding `i` of let `L` only read -- its fn-fields
- * called, its scalar fields read -- in the rest of the let?  `direct`: some
- * field holds `b` itself, so a holder that frees its fn-fields
- * (drops_fn_fields) owns `b` and is refused. */
-static bool esc_holder_confined(const Expr *L, uint32_t i, bool direct) {
-    const Binding *h = L->as.let_.bindings[i].binding;
-    if (!h || h->is_mut || h->is_global || (direct && h->drops_fn_fields) ||
-        !esc_byvalue_struct_def(h->type))
-        return false;
-    EscFlags s = esc_flags_enter(h);
-    bool esc = binding_escapes_impl(L->as.let_.body, h, false, NULL);
-    for (uint32_t k = i + 1; !esc && k < L->as.let_.n; k++)
-        if (L->as.let_.bindings[k].init)
-            esc = binding_escapes_impl(L->as.let_.bindings[k].init, h, false, NULL);
-    esc_flags_leave(s);
-    return !esc;
-}
-
-/* Is binding `i` of let `L` a read of one of holder h's fields, bound to a
- * local the let never lets out? */
-static bool esc_field_alias_confined(const Expr *L, uint32_t i, const Binding *h) {
-    const Expr *init = esc_peel_fn_value(L->as.let_.bindings[i].init);
-    const Binding *ci = L->as.let_.bindings[i].binding;
-    if (!init || init->kind != EX_GET_FIELD || !ci || ci->is_mut) return false;
-    const Expr *so = init->as.get_field_.struct_expr;
-    while (so && so->kind == EX_ASCRIBE) so = so->as.ascribe_.inner;
-    if (!so || so->kind != EX_VAR || so->as.var.binding != h) return false;
-    EscFlags s = esc_flags_enter(NULL);
-    bool esc = binding_escapes_impl(L->as.let_.body, ci, false, NULL);
-    for (uint32_t k = i + 1; !esc && k < L->as.let_.n; k++)
-        if (L->as.let_.bindings[k].init)
-            esc = binding_escapes_impl(L->as.let_.bindings[k].init, ci, false, NULL);
-    esc_flags_leave(s);
-    return !esc;
-}
-
-/* ---- a `^copy` holder's whole-value copies (elab_fnfield_fields_escape) --
- * A `^copy` struct local's copies carry its closure pointers, so the strict
- * walk follows them where it can see their end: an alias the let confines, a
- * lambda capturing it that the let confines and whose body only reads it, and
- * a callee parameter that only reads its copy (CONFINED) or reads it and hands
- * it back (RESULT), the result then confined in turn.  A callee whose status
- * is still being asked (recursion) counts as escaping. */
-enum { ESC_COPY_ESCAPES = 0, ESC_COPY_CONFINED = 1, ESC_COPY_RESULT = 2 };
-static bool esc_mentions(const Expr *x, const Binding *b);
-static bool esc_collect_tails(const Expr *x, const Expr **out, uint32_t *n,
-                              uint32_t cap);
-static bool esc_strict_confined(const Expr *body, Expr *const *later, uint32_t n_later,
-                                const Binding *h, const Expr **tails, uint32_t nt);
-static int esc_copy_param_status(const Binding *fb, uint32_t pi) {
-    static struct { const FnDef *fd; uint32_t pi; } busy[8];
-    static uint32_t n_busy = 0;
-    if (fb && fb->source_binding) fb = fb->source_binding;
-    const FnDef *fd = fb ? fb->source_fn_def : NULL;
-    if (!fd || !fd->body || !fd->params || pi >= fd->n_params || !fd->params[pi])
-        return ESC_COPY_ESCAPES;
-    const Binding *p = fd->params[pi];
-    /* A body that IS inline C names its parameters in C text the walk cannot
-     * read; an inline-C block inside one reaches a local only through its
-     * capture array, which the walk reads as an escape. */
-    if (p->is_mut || fb->body_is_inline_c || fd->body->kind == EX_INLINE_C)
-        return ESC_COPY_ESCAPES;
-    for (uint32_t k = 0; k < n_busy; k++)
-        if (busy[k].fd == fd && busy[k].pi == pi) return ESC_COPY_ESCAPES;
-    if (n_busy == sizeof busy / sizeof busy[0]) return ESC_COPY_ESCAPES;
-    busy[n_busy].fd = fd; busy[n_busy].pi = pi; n_busy++;
-    int st = ESC_COPY_ESCAPES;
-    if (esc_strict_confined(fd->body, NULL, 0, p, NULL, 0)) {
-        st = ESC_COPY_CONFINED;
-    } else {
-        const Expr *tails[64];
-        uint32_t nt = 0;
-        if (esc_collect_tails(fd->body, tails, &nt, 64) && nt &&
-            esc_strict_confined(fd->body, NULL, 0, p, tails, nt))
-            st = ESC_COPY_RESULT;
-    }
-    n_busy--;
-    return st;
-}
-
-/* Bit i set: argument i of static call `x` is the bare `b`, at a parameter
- * that keeps nothing of its copy -- CONFINED, or, when `result_ok`, RESULT.
- * 0 unless every bare `b` argument qualifies. */
-static uint32_t esc_copy_call_mask(const Expr *x, const Binding *b, bool result_ok) {
-    while (x && x->kind == EX_ASCRIBE) x = x->as.ascribe_.inner;
-    if (!x || x->kind != EX_CALL || x->as.call_.fn_expr || !call_dispatch_is_static(x))
-        return 0;
-    uint32_t m = 0;
-    for (uint32_t i = 0; i < x->as.call_.n_args; i++) {
-        const Expr *a = x->as.call_.args[i];
-        while (a && a->kind == EX_ASCRIBE) a = a->as.ascribe_.inner;
-        if (!(a && a->kind == EX_VAR && a->as.var.binding == b)) continue;
-        if (i >= 32) return 0;
-        int st = esc_copy_param_status(x->as.call_.fn_binding, i);
-        if (st == ESC_COPY_CONFINED || (result_ok && st == ESC_COPY_RESULT))
-            m |= 1u << i;
-        else
-            return 0;
-    }
-    return m;
-}
-
-/* Binding `i` of let `L` copies `^copy` holder `b` into a local the let
- * confines: 1 = an alias or a capturing lambda (skip the init), 2 = a call
- * handing it back (skip its `b` arguments), 0 = no. */
-static int esc_copy_into_local_confined(const Expr *L, uint32_t i, const Binding *b) {
-    const Expr *init = L->as.let_.bindings[i].init;
-    const Binding *li = L->as.let_.bindings[i].binding;
-    while (init && init->kind == EX_ASCRIBE) init = init->as.ascribe_.inner;
-    if (!init || !li || li->is_mut) return 0;
-    uint32_t nl = 0;
-    Expr *lat[64];
-    for (uint32_t k = i + 1; k < L->as.let_.n && nl < 64; k++)
-        lat[nl++] = L->as.let_.bindings[k].init;
-    if (L->as.let_.n - i - 1 > 64) return 0;
-    if (init->kind == EX_VAR && init->as.var.binding == b)
-        return esc_strict_confined(L->as.let_.body, lat, nl, li, NULL, 0) ? 1 : 0;
-    if (init->kind == EX_CLOSURE && init->as.closure_.closure) {
-        const struct Closure *c = init->as.closure_.closure;
-        bool captured = false;
-        for (uint32_t k = 0; k < c->n_captures; k++) {
-            if (c->captures[k] != b) continue;
-            if (c->capture_drop_insts && c->capture_drop_insts[k]) return 0;
-            captured = true;
-        }
-        if (!captured || !c->fn || !c->fn->body || c->is_shift_receiver ||
-            c->is_effect_payload || !esc_mentions(c->fn->body, b))
-            return 0;
-        if (!esc_strict_confined(c->fn->body, NULL, 0, b, NULL, 0)) return 0;
-        EscFlags s = esc_flags_enter(NULL);
-        bool esc = binding_escapes_impl(L->as.let_.body, li, false, NULL);
-        for (uint32_t k = 0; !esc && k < nl; k++)
-            if (lat[k]) esc = binding_escapes_impl(lat[k], li, false, NULL);
-        esc_flags_leave(s);
-        return esc ? 0 : 1;
-    }
-    if (init->kind == EX_CALL && esc_copy_call_mask(init, b, true) &&
-        esc_byvalue_struct_def(li->type))
-        return esc_strict_confined(L->as.let_.body, lat, nl, li, NULL, 0) ? 2 : 0;
-    return 0;
-}
-
-/* The strict fieldcall walk for holder `h` over `body` and `later`: no fn-field
- * read, and no whole-value use of `h`, leaves -- a bare `h` at one of `tails`
- * excepted. */
-static bool esc_strict_confined(const Expr *body, Expr *const *later, uint32_t n_later,
-                                const Binding *h, const Expr **tails, uint32_t nt) {
-    const Expr **save_nodes = g_esc_tail_nodes;
-    uint32_t save_n = g_esc_n_tail_nodes;
-    g_esc_tail_nodes = tails;
-    g_esc_n_tail_nodes = tails ? nt : 0;
-    EscFlags s = esc_flags_enter(h);
-    bool esc = binding_escapes_impl(body, h, false, NULL);
-    for (uint32_t k = 0; !esc && k < n_later; k++)
-        if (later[k]) esc = binding_escapes_impl(later[k], h, false, NULL);
-    esc_flags_leave(s);
-    g_esc_tail_nodes = save_nodes;
-    g_esc_n_tail_nodes = save_n;
-    return !esc;
-}
-
-/* Does `x` name `b` -- a read, a call of it, or a capture? */
-static bool esc_mentions_visit(const Expr *x, void *ud);
-static bool esc_mentions(const Expr *x, const Binding *b) {
-    if (!x) return false;
-    switch (x->kind) {
-        case EX_VAR: return x->as.var.binding == b;
-        case EX_CALL:
-            if (x->as.call_.fn_binding == b) return true;
-            break;
-        case EX_CLOSURE: {
-            const struct Closure *c = x->as.closure_.closure;
-            if (c)
-                for (uint32_t i = 0; i < c->n_captures; i++)
-                    if (c->captures[i] == b) return true;
-            return false;
-        }
-        default: break;
-    }
-    return cps_visit_children(x, esc_mentions_visit, (void *)b);
-}
-static bool esc_mentions_visit(const Expr *x, void *ud) {
-    return esc_mentions(x, (const Binding *)ud);
-}
-
-/* Is binding `i` of let `L` a lambda capturing `b` that dies with the let and
- * keeps nothing of `b` past its own calls? */
-static bool esc_capture_confined(const Expr *L, uint32_t i, const Binding *b) {
-    const Expr *init = L->as.let_.bindings[i].init;
-    const Binding *ci = L->as.let_.bindings[i].binding;
-    while (init && init->kind == EX_ASCRIBE) init = init->as.ascribe_.inner;
-    if (!init || init->kind != EX_CLOSURE || !ci || ci->is_mut || b->is_fat)
-        return false;
-    const struct Closure *c = init->as.closure_.closure;
-    if (!c || !c->fn || !c->fn->body || c->is_shift_receiver || c->is_effect_payload)
-        return false;
-    bool captured = false;
-    for (uint32_t k = 0; k < c->n_captures; k++) {
-        if (c->captures[k] != b) continue;
-        if (c->capture_drop_insts && c->capture_drop_insts[k]) return false;
-        captured = true;
-    }
-    /* The body must read `b` through the same Binding, or the walk below would
-     * not see its uses. */
-    if (!captured || !esc_mentions(c->fn->body, b)) return false;
-    EscFlags s = esc_flags_enter(NULL);
-    bool esc = binding_escapes_impl(c->fn->body, b, false, NULL) ||
-               binding_escapes_impl(L->as.let_.body, ci, false, NULL);
-    for (uint32_t k = 0; !esc && k < L->as.let_.n; k++)
-        if (k != i && L->as.let_.bindings[k].init)
-            esc = binding_escapes_impl(L->as.let_.bindings[k].init, ci, false, NULL);
-    esc_flags_leave(s);
-    return !esc;
-}
-
-/* The arguments of `x` the walk skips because they are `b` held confined. */
-typedef struct { const Expr *node; uint32_t mask; } EscSkip;
-/* A skip the next walk starts with (closure_binding_escapes_let_init). */
-static const Expr *g_esc_seed_node = NULL;
-static uint32_t g_esc_seed_mask = 0;
 
 /* fn-value-through-if-or-match-loses-its-representation: a fn-value join
  * (elab_fn_join_to_fat) boxes a carrier parameter `f` at its leaf --
@@ -1783,16 +1645,17 @@ static bool binding_escapes_impl_x(const Expr *e, const Binding *b,
     if (!stack) { fprintf(stderr, "tur: oom\n"); abort(); }
     int sp = 0;
     bool escapes = false;
-    /* let-bound-closure-shared-with-fnfield-struct-leaks: holder nodes whose
-     * `b` arguments the EX_LET arm below vouched for. */
-    EscSkip skips[16];
-    uint32_t n_skips = 0;
-    if (g_esc_seed_node) {
-        skips[n_skips].node = g_esc_seed_node;
-        skips[n_skips].mask = g_esc_seed_mask;
-        n_skips++;
-        g_esc_seed_node = NULL;
-        g_esc_seed_mask = 0;
+    /* fnfield-ctor-param-closure-leaks-in-caller: only for a closure; the
+     * box / `any` variants keep their exact walks. */
+    EscAlias al;
+    memset(&al, 0, sizeof al);
+    al.b = b;
+    const bool aliasing = !allow_box_accessors && !allow_any_cast;
+    if (g_esc_struct_root && aliasing) {
+        al.b = NULL;
+        al.st[al.n_st++] = b;
+        al.tails = (const Expr **)g_esc_tails;
+        al.n_tails = g_esc_n_tails;
     }
 
 #define ESC_PUSH(x) do {                                                       \
@@ -1813,18 +1676,16 @@ static bool binding_escapes_impl_x(const Expr *e, const Binding *b,
         /* Part B: the caller's return-tail use of `b` -- already accounted for
          * (its value is copied out before the free) -- is not an escape. */
         if (cur == ignore) continue;
+        /* fnfield-owner-struct-copy-outlives-scope: a struct alias as the
+         * function's result, when that is what is being asked. */
+        if (al.n_tails && esc_is_tail(&al, cur) && esc_alias_struct_value(&al, cur, 0)) {
+            esc_push_value_rest(&al, cur, &stack, &sp, &cap, 0);
+            continue;
+        }
         switch (cur->kind) {
             case EX_VAR:
-                if (cur->as.var.binding == b) {
-                    /* elab_fnfield_result_param_mask: a holder handed back as
-                     * the function's result is the caller's to confine. */
-                    if (b == g_esc_fieldcall_binding && g_esc_n_tail_nodes &&
-                        esc_is_tail_node(cur))
-                        break;
-                    if (b == g_esc_fieldcall_binding && g_esc_field_only)
-                        break;
-                    escapes = true; goto esc_done;
-                }
+                if (cur->as.var.binding == b ||
+                    esc_alias_any(&al, cur->as.var.binding)) { escapes = true; goto esc_done; }
                 break;
             /* any-struct-box-leak-per-widen: `(type-of b)` and `(is? b T)` READ
              * the tag and yield something that cannot alias the payload -- a
@@ -1864,26 +1725,11 @@ static bool binding_escapes_impl_x(const Expr *e, const Binding *b,
              * (args, dict arg, a non-`b` callee) is walked normally. */
             case EX_CALL: {
                 const Expr *fe = cur->as.call_.fn_expr;
-                /* A holder's fn-field called: `((.handler h) 2)` invokes the
-                 * closure h holds, as `(b 2)` invokes b. */
-                bool fe_is_field_call = false;
-                if (fe && b == g_esc_fieldcall_binding) {
-                    const Expr *pf = esc_peel_fn_value(fe);
-                    if (pf && pf->kind == EX_GET_FIELD) {
-                        const Expr *so = pf->as.get_field_.struct_expr;
-                        while (so && so->kind == EX_ASCRIBE) so = so->as.ascribe_.inner;
-                        fe_is_field_call = so && so->kind == EX_VAR &&
-                                           so->as.var.binding == b;
-                    }
-                }
-                if (fe && !fe_is_field_call &&
-                    !(fe->kind == EX_VAR && fe->as.var.binding == b))
+                /* ...and a call through an alias of `b` (a struct alias's
+                 * closure field, `(.run h x)`) is an invocation too. */
+                if (fe && !(fe->kind == EX_VAR && fe->as.var.binding == b) &&
+                    !(al.n_cl + al.n_st > 0 && esc_alias_names_b(&al, fe)))
                     ESC_PUSH(fe);
-                uint32_t held_skip = 0;
-                for (uint32_t si = 0; si < n_skips; si++)
-                    if (skips[si].node == cur) held_skip |= skips[si].mask;
-                if (b == g_esc_tail_param && g_esc_n_tail_nodes && esc_is_tail_node(cur))
-                    held_skip |= esc_holder_mask(cur, b);
                 /* Box-accessor whitelist: a direct call to `ok?`/`err?`/`ok-val`
                  * reads its Result argument without retaining the box, so a `b`
                  * argument there is not an escape -- skip pushing it. */
@@ -1928,31 +1774,31 @@ static bool binding_escapes_impl_x(const Expr *e, const Binding *b,
                     }
                     bool arg_is_b = barg && barg->kind == EX_VAR &&
                                     barg->as.var.binding == b;
-                    /* fnfield-read-out-of-owning-struct-freed-with-it: the
-                     * closure a holder's field read yields gets the same
-                     * non-retaining-parameter relaxations below as `b`. */
-                    bool arg_is_field = !arg_is_b && b == g_esc_fieldcall_binding &&
-                                        esc_is_field_read_of(barg, b);
-                    if (arg_is_field && call_dispatch_is_static(cur) &&
-                        !g_esc_call_head_only && !fe) {
-                        const Binding *ffb = cur->as.call_.fn_binding;
-                        if (ffb && ffb->type.kind == TY_FN &&
-                            i < ffb->type.as.fn.arity && ffb->type.as.fn.arg_flags &&
-                            FN_ARG_FLAG(ffb->type.as.fn, i, FA_BORROW))
-                            continue;
-                        if (ffb && i < 32 && (ffb->nonretain_param_mask & (1u << i)))
-                            continue;
-                    }
+                    /* `b`'s word under another name (see EscAlias): it may go
+                     * where `b` may, into a parameter that does not keep it. */
+                    bool arg_is_alias = !arg_is_b && al.n_cl + al.n_st > 0 &&
+                                        esc_alias_names_b(&al, arg);
                     if (box_accessor && arg_is_b)
                         continue;
-                    /* A `^copy` holder passed by value to a callee that only
-                     * reads its copy (esc_copy_param_status). */
-                    if (arg_is_b && b == g_esc_fieldcall_binding && !g_esc_field_only &&
-                        !fe && call_dispatch_is_static(cur) && i < 32 &&
-                        esc_copy_param_status(cur->as.call_.fn_binding, i) == ESC_COPY_CONFINED)
-                        continue;
-                    if (i < 32 && (held_skip & (1u << i)))
-                        continue;   /* held by a confined holder (EX_LET arm) */
+                    /* fnfield-owner-struct-copy-outlives-scope: a struct alias
+                     * (the root of a struct walk, or a struct built around
+                     * `b`) handed to a parameter the callee only reads
+                     * (nonretain_fnfield_param_mask) or declares `^borrow`
+                     * stays in. */
+                    if (al.n_st > 0 && !fe && call_dispatch_is_static(cur) &&
+                        !g_esc_call_head_only && esc_alias_struct_value(&al, arg, 0)) {
+                        const Binding *sfb = cur->as.call_.fn_binding;
+                        bool reads = sfb && i < 32 &&
+                            (sfb->nonretain_fnfield_param_mask & (1u << i));
+                        if (!reads && sfb && sfb->type.kind == TY_FN &&
+                            i < sfb->type.as.fn.arity && sfb->type.as.fn.arg_flags &&
+                            FN_ARG_FLAG(sfb->type.as.fn, i, FA_BORROW))
+                            reads = true;
+                        if (reads) {
+                            esc_push_value_rest(&al, arg, &stack, &sp, &cap, 0);
+                            continue;
+                        }
+                    }
                     /* closure-env-capturing-closures-not-released: `b` is a
                      * hoisted fresh closure handed to the combinator whose
                      * result env holds it, and that result dies at the same
@@ -1987,7 +1833,8 @@ static bool binding_escapes_impl_x(const Expr *e, const Binding *b,
                      * no `^borrow` annotation.  Soundness rides the same escape
                      * analysis that set the bit: if the callee let the closure
                      * escape, the bit is clear and the arg is walked as an escape. */
-                    if (arg_is_b && call_dispatch_is_static(cur) && !g_esc_call_head_only) {
+                    if ((arg_is_b || arg_is_alias) && call_dispatch_is_static(cur) &&
+                        !g_esc_call_head_only) {
                         const Binding *fb = cur->as.call_.fn_binding;
                         if (fb && fb->type.kind == TY_FN
                             && i < fb->type.as.fn.arity
@@ -2035,6 +1882,9 @@ static bool binding_escapes_impl_x(const Expr *e, const Binding *b,
                                 }
                                 if (pa && pa->kind == EX_VAR && pa->as.var.binding == b)
                                     continue; /* borrowed rest element -- no escape */
+                                if (al.n_cl + al.n_st > 0 &&
+                                    esc_alias_names_b(&al, arg->as.cons_list_.items[ci]))
+                                    continue;
                                 ESC_PUSH(arg->as.cons_list_.items[ci]);
                             }
                             continue; /* handled the cons-list arg element-wise */
@@ -2052,14 +1902,18 @@ static bool binding_escapes_impl_x(const Expr *e, const Binding *b,
                 if (cur->as.closure_.closure) {
                     struct Closure *c = cur->as.closure_.closure;
                     for (uint32_t i = 0; i < c->n_captures; i++)
-                        if (c->captures[i] == b) { escapes = true; goto esc_done; }
+                        if (c->captures[i] == b || esc_alias_any(&al, c->captures[i])) {
+                            escapes = true; goto esc_done;
+                        }
                 }
                 break;
             case EX_FN_DEF:
                 if (cur->as.fn_def_.fn && cur->as.fn_def_.fn->closure) {
                     struct Closure *c = cur->as.fn_def_.fn->closure;
                     for (uint32_t i = 0; i < c->n_captures; i++)
-                        if (c->captures[i] == b) { escapes = true; goto esc_done; }
+                        if (c->captures[i] == b || esc_alias_any(&al, c->captures[i])) {
+                            escapes = true; goto esc_done;
+                        }
                 }
                 break;
             /* A defer body runs at scope exit -- the same point as the env free --
@@ -2080,7 +1934,10 @@ static bool binding_escapes_impl_x(const Expr *e, const Binding *b,
              * greenlighting a free of an env the defer actually uses. */
             case EX_DEFER:
                 for (uint8_t i = 0; i < cur->as.defer_.n_captures; i++)
-                    if (cur->as.defer_.captures[i] == b) { escapes = true; goto esc_done; }
+                    if (cur->as.defer_.captures[i] == b ||
+                        esc_alias_any(&al, cur->as.defer_.captures[i])) {
+                        escapes = true; goto esc_done;
+                    }
                 break;
             /* Inline-C may name `b` through its capture array (__TUR_CAP_N__) in
              * addition to its evaluated sub-expressions. */
@@ -2088,7 +1945,9 @@ static bool binding_escapes_impl_x(const Expr *e, const Binding *b,
                 InlineC *ic = cur->as.inline_c_.inline_c;
                 if (ic) {
                     for (uint8_t i = 0; i < ic->n_captures; i++)
-                        if (ic->captures[i] == b) { escapes = true; goto esc_done; }
+                        if (ic->captures[i] == b || esc_alias_any(&al, ic->captures[i])) {
+                            escapes = true; goto esc_done;
+                        }
                     for (uint8_t i = 0; i < ic->n_val_exprs; i++)
                         ESC_PUSH(ic->val_exprs[i]);
                 }
@@ -2097,13 +1956,9 @@ static bool binding_escapes_impl_x(const Expr *e, const Binding *b,
 
             /* ---- container kinds: walk every sub-expression ---- */
             case EX_LET:
-            case EX_LETREC: {
-                /* let-bound-closure-shared-with-fnfield-struct-leaks: a holder
-                 * or capturing lambda the let confines is not an escape of
-                 * `b` (see esc_holder_confined / esc_capture_confined). */
-                bool relax = cur->kind == EX_LET &&
-                             esc_relax_ok(b, allow_box_accessors || allow_any_cast);
+            case EX_LETREC:
                 for (uint32_t i = 0; i < cur->as.let_.n; i++) {
+                    const Binding *lb = cur->as.let_.bindings[i].binding;
                     const Expr *init = cur->as.let_.bindings[i].init;
                     /* fn-value-through-if-or-match-loses-its-representation:
                      * a join's box of `b` lives as long as the let binding
@@ -2118,44 +1973,77 @@ static bool binding_escapes_impl_x(const Expr *e, const Binding *b,
                         }
                         continue;
                     }
-                    /* A holder's fn-field bound to a local that the let only
-                     * calls -- the elaborator binds the head of
-                     * `((.handler h) 2)` that way. */
-                    if (b == g_esc_fieldcall_binding && cur->kind == EX_LET &&
-                        esc_field_alias_confined(cur, i, b))
-                        continue;
-                    /* A `^copy` holder copied into a local -- an alias, a
-                     * lambda's capture, the result of a callee that hands
-                     * it back -- that the let confines in turn. */
-                    if (b == g_esc_fieldcall_binding && !g_esc_field_only &&
-                        cur->kind == EX_LET && init) {
-                        int ck = esc_copy_into_local_confined(cur, i, b);
-                        if (ck == 1) continue;
-                        if (ck == 2 && n_skips < 16) {
-                            const Expr *cn = init;
-                            while (cn && cn->kind == EX_ASCRIBE) cn = cn->as.ascribe_.inner;
-                            skips[n_skips].node = cn;
-                            skips[n_skips].mask = esc_copy_call_mask(cn, b, true);
-                            n_skips++;
+                    /* EscAlias: a struct built around `b`, or a closure field
+                     * read out of one.  Registered in binding order, before
+                     * the body is walked. */
+                    if (aliasing && cur->kind == EX_LET && lb) {
+                        if (esc_alias_struct_init(&al, lb, init, &stack, &sp, &cap))
+                            continue;
+                        /* `(let [g h] ...)` / `(let [x b] ...)`: another
+                         * name for the same words, followed the same way. */
+                        const Expr *pv = init;
+                        while (pv && pv->kind == EX_ASCRIBE) pv = pv->as.ascribe_.inner;
+                        /* `(let [r (pick h g n)] ...)`: the result is `h`. */
+                        if (pv && pv->kind == EX_CALL && al.n_st < ESC_MAX_ALIAS &&
+                            lb->type.kind == TY_ADT &&
+                            esc_alias_passthrough_call(&al, pv, 0)) {
+                            al.st[al.n_st++] = lb;
+                            esc_push_value_rest(&al, pv, &stack, &sp, &cap, 0);
+                            continue;
                         }
-                    }
-                    if (relax && init) {
-                        if (esc_capture_confined(cur, i, b)) continue;
-                        uint32_t hd = 0;
-                        uint32_t hm = esc_holder_mask_x(init, b, &hd);
-                        if (hm && n_skips < 16 && esc_holder_confined(cur, i, hd != 0)) {
-                            const Expr *hn = init;
-                            while (hn && hn->kind == EX_ASCRIBE) hn = hn->as.ascribe_.inner;
-                            skips[n_skips].node = hn;
-                            skips[n_skips].mask = hm;
-                            n_skips++;
+                        /* `(let [f (fn [x] ((.run h) x))] ...)`: a lambda that
+                         * captures an alias holds a copy of it; calling the
+                         * lambda is the only use that keeps it in.  Its env
+                         * glue frees only the env box, never what it
+                         * captured, so its own free cannot release `b`. */
+                        if (pv && pv->kind == EX_CLOSURE && pv->as.closure_.closure &&
+                            al.n_cl < ESC_MAX_ALIAS && lb->type.kind == TY_FN &&
+                            !esc_inline_c_visit(pv, NULL)) {
+                            const struct Closure *cc = pv->as.closure_.closure;
+                            bool holds = false;
+                            for (uint32_t ci = 0; ci < cc->n_captures; ci++)
+                                if (cc->captures[ci] == b ||
+                                    esc_alias_any(&al, cc->captures[ci]))
+                                    holds = true;
+                            /* ...and what the lambda does with its copy is a
+                             * use too: its body is walked under the same rules
+                             * (it runs only while the lambda is called, and the
+                             * lambda stays in this scope), so `(fn [] b)`
+                             * handing `b` back, or `(async b)` in it, escapes. */
+                            if (holds && cc->fn && cc->fn->body) {
+                                al.cl[al.n_cl++] = lb;
+                                esc_push_raw(&stack, &sp, &cap, cc->fn->body);
+                                continue;
+                            }
+                        }
+                        if (pv && pv->kind == EX_VAR && pv->as.var.binding) {
+                            const Binding *vb = pv->as.var.binding;
+                            if (esc_alias_is_st(&al, vb) && al.n_st < ESC_MAX_ALIAS &&
+                                lb->type.kind == TY_ADT && vb->type.kind == TY_ADT &&
+                                lb->type.as.adt_.def == vb->type.as.adt_.def) {
+                                al.st[al.n_st++] = lb;
+                                continue;
+                            }
+                            if (esc_alias_is_cl(&al, vb) && al.n_cl < ESC_MAX_ALIAS &&
+                                lb->type.kind == TY_FN) {
+                                al.cl[al.n_cl++] = lb;
+                                continue;
+                            }
+                        }
+                        if (al.n_st > 0 && al.n_cl < ESC_MAX_ALIAS) {
+                            bool is_fn = false;
+                            const Expr *pi = init;
+                            while (pi && pi->kind == EX_ASCRIBE) pi = pi->as.ascribe_.inner;
+                            if (esc_alias_field_read(&al, pi, &is_fn)) {
+                                if (is_fn) al.cl[al.n_cl++] = lb;
+                                continue;
+                            }
                         }
                     }
                     ESC_PUSH(init);
                 }
                 ESC_PUSH(cur->as.let_.body);
                 break;
-            }
             case EX_IF:
                 ESC_PUSH(cur->as.if_.cond);
                 ESC_PUSH(cur->as.if_.then_);
@@ -2173,7 +2061,9 @@ static bool binding_escapes_impl_x(const Expr *e, const Binding *b,
                 /* Reassigning `b` itself: the scope-exit drop would then release
                  * whatever `b` holds LAST -- possibly a value some other holder
                  * owns -- and never the one this scope minted.  Decline. */
-                if (cur->as.set_.target == b) { escapes = true; goto esc_done; }
+                if (cur->as.set_.target == b || esc_alias_any(&al, cur->as.set_.target)) {
+                    escapes = true; goto esc_done;
+                }
                 ESC_PUSH(cur->as.set_.value);
                 break;
             /* dynamic-returned-closure-env-is-never-freed: a dynamic call
@@ -2221,18 +2111,10 @@ static bool binding_escapes_impl_x(const Expr *e, const Binding *b,
                 for (uint32_t i = 0; i < cur->as.builtin.n; i++)
                     ESC_PUSH(cur->as.builtin.args[i]);
                 break;
-            case EX_MAKE_STRUCT: {
-                uint32_t held_skip = 0;
-                for (uint32_t si = 0; si < n_skips; si++)
-                    if (skips[si].node == cur) held_skip |= skips[si].mask;
-                if (b == g_esc_tail_param && g_esc_n_tail_nodes && esc_is_tail_node(cur))
-                    held_skip |= esc_holder_mask(cur, b);
-                for (uint32_t i = 0; i < cur->as.make_struct_.n_fields; i++) {
-                    if (i < 32 && (held_skip & (1u << i))) continue;
+            case EX_MAKE_STRUCT:
+                for (uint32_t i = 0; i < cur->as.make_struct_.n_fields; i++)
                     ESC_PUSH(cur->as.make_struct_.field_values[i]);
-                }
                 break;
-            }
             case EX_SET_LIT:
                 for (uint32_t i = 0; i < cur->as.set_lit_.n; i++)
                     ESC_PUSH(cur->as.set_lit_.items[i]);
@@ -2242,32 +2124,22 @@ static bool binding_escapes_impl_x(const Expr *e, const Binding *b,
                     ESC_PUSH(cur->as.cons_list_.items[i]);
                 break;
             case EX_GET_FIELD: {
-                /* A holder's scalar field read copies a word that cannot be
-                 * the closure it holds. */
-                if (b == g_esc_fieldcall_binding) {
-                    const Expr *so = cur->as.get_field_.struct_expr;
-                    while (so && so->kind == EX_ASCRIBE) so = so->as.ascribe_.inner;
-                    if (so && so->kind == EX_VAR && so->as.var.binding == b) {
-                        /* Only a fn-field holds a closure (the struct-local
-                         * drop frees the direct boxed fn-fields and nothing
-                         * else), so any other field read is a plain copy. */
-                        if (cur->type.kind != TY_FN) break;
-                        /* the closure itself, somewhere the parents above
-                         * did not vouch for */
-                        escapes = true; goto esc_done;
-                    }
-                    /* A `^copy` holder handed to a callee that only reads it
-                     * or hands it back, the result read for a non-fn field:
-                     * `(.raw (ident h))`. */
-                    if (!g_esc_field_only && cur->type.kind != TY_FN && so &&
-                        so->kind == EX_CALL && n_skips < 16) {
-                        uint32_t m = esc_copy_call_mask(so, b, true);
-                        if (m) {
-                            skips[n_skips].node = so;
-                            skips[n_skips].mask = m;
-                            n_skips++;
-                        }
-                    }
+                /* EscAlias: a struct alias's other fields are words `b` is
+                 * not in; its closure field, read anywhere the cases above
+                 * did not admit, is `b` loose. */
+                bool is_fn = false;
+                if (esc_alias_field_read(&al, cur, &is_fn)) {
+                    if (is_fn) { escapes = true; goto esc_done; }
+                    break;
+                }
+                /* ...and of one a pass-through call hands back,
+                 * `(.raw (ident h))`. */
+                if (esc_alias_struct_value(&al, cur->as.get_field_.struct_expr, 0)) {
+                    const CtorField *gfld = esc_field_of(cur);
+                    if (!gfld || gfld->kind == TY_FN) { escapes = true; goto esc_done; }
+                    esc_push_value_rest(&al, cur->as.get_field_.struct_expr,
+                                        &stack, &sp, &cap, 0);
+                    break;
                 }
                 ESC_PUSH(cur->as.get_field_.struct_expr);
                 break;
@@ -2392,13 +2264,6 @@ static bool binding_escapes_impl_x(const Expr *e, const Binding *b,
                 ESC_PUSH(cur->as.poly_wrap_.inner);
                 break;
             case EX_MATCH:
-                if (b == g_esc_fieldcall_binding && g_esc_field_only) {
-                    const Expr *so = cur->as.match_.scrutinee;
-                    while (so && so->kind == EX_ASCRIBE) so = so->as.ascribe_.inner;
-                    if (so && so->kind == EX_VAR && so->as.var.binding == b) {
-                        escapes = true; goto esc_done;   /* a binder may take a field */
-                    }
-                }
                 if (!(g_esc_copying_match_ok && match_copies_out_of_b(cur, b)))
                     ESC_PUSH(cur->as.match_.scrutinee);
                 for (uint32_t i = 0; i < cur->as.match_.n_arms; i++) {
@@ -2487,142 +2352,234 @@ bool closure_binding_escapes(const Expr *e, const Binding *b) {
     return binding_escapes_impl(e, b, /*allow_box_accessors=*/false, NULL);
 }
 
-/* let-bound-closure-shared-with-fnfield-struct-leaks: closure_binding_escapes
- * over the init of binding `j` of let `L` -- a SIBLING of `b`'s own binding,
- * walked apart from the let's body by let_binding_env_freeable.  The HOLDER
- * and CAPTURE relaxations need the rest of the let, which a walk over the init
- * alone cannot see, so they are decided here: `(let [f (fn ...) h (H 1 f)]
- * ...)` stores f in h, and h dies with this let. */
-bool closure_binding_escapes_let_init(const Expr *L, uint32_t j, const Binding *b) {
-    const Expr *init = L->as.let_.bindings[j].init;
-    if (!init) return false;
-    if (L->kind == EX_LET && esc_relax_ok(b, false)) {
-        if (esc_capture_confined(L, j, b)) return false;
-        uint32_t hd = 0;
-        uint32_t hm = esc_holder_mask_x(init, b, &hd);
-        if (hm && esc_holder_confined(L, j, hd != 0)) {
-            const Expr *hn = init;
-            while (hn && hn->kind == EX_ASCRIBE) hn = hn->as.ascribe_.inner;
-            g_esc_seed_node = hn;
-            g_esc_seed_mask = hm;
-        }
-    }
-    return binding_escapes_impl(init, b, /*allow_box_accessors=*/false, NULL);
-}
-
-/* The values a function body hands back: its tail positions, through `let`,
- * `do`, `if` and `match`.  An ascription that changes the type stops the walk
- * (the value is converted there), and so does running out of room. */
-static bool esc_collect_tails(const Expr *x, const Expr **out, uint32_t *n,
-                              uint32_t cap) {
-    while (x && x->kind == EX_ASCRIBE && x->as.ascribe_.inner &&
-           type_eq(x->type, x->as.ascribe_.inner->type))
-        x = x->as.ascribe_.inner;
-    if (!x) return true;
-    switch (x->kind) {
-        case EX_ASCRIBE:
-            return false;
-        case EX_LET:
-        case EX_LETREC:
-            return esc_collect_tails(x->as.let_.body, out, n, cap);
-        case EX_DO:
-            return x->as.do_.n == 0 ||
-                   esc_collect_tails(x->as.do_.items[x->as.do_.n - 1], out, n, cap);
-        case EX_IF:
-            return esc_collect_tails(x->as.if_.then_, out, n, cap) &&
-                   esc_collect_tails(x->as.if_.else_or_null, out, n, cap);
-        case EX_MATCH:
-            for (uint32_t i = 0; i < x->as.match_.n_arms; i++)
-                if (!esc_collect_tails(x->as.match_.arms[i].body, out, n, cap))
-                    return false;
-            return true;
-        default:
-            if (*n >= cap) return false;
-            out[(*n)++] = x;
-            return true;
-    }
-}
-
-/* fnfield-read-out-of-owning-struct-freed-with-it: can a closure held by
- * by-value struct local `h` outlive h's `let` -- `body` and the inits after
- * h's own?  A fn-field read that is called (or bound to a local only called,
- * the elaborator's call-head hoist) or handed to a non-retaining parameter
- * keeps it; any other -- `(set! saved (.handler h))`, a field read returned,
- * stored or passed on, a `match` on h, a capture of h -- lets it out.  For a
- * `^copy` struct every whole-value use but a `^borrow` argument and the let's
- * own result counts as well, since a copy carries the closure pointer; a
- * move-only one moves, which the struct-local drop's own guards see. */
-bool elab_fnfield_fields_escape(const Expr *body, Expr *const *later_inits,
-                                uint32_t n_later, const Binding *h, bool is_copy) {
-    if (!body || !h) return true;
-    const Expr *tails[64];
-    uint32_t nt = 0;
-    if (is_copy && !esc_collect_tails(body, tails, &nt, 64)) nt = 0;
-    const Expr **save_nodes = g_esc_tail_nodes;
-    uint32_t save_n = g_esc_n_tail_nodes;
-    if (is_copy) {
-        g_esc_tail_nodes = tails;
-        g_esc_n_tail_nodes = nt;
-    } else {
-        g_esc_tail_nodes = NULL;
-        g_esc_n_tail_nodes = 0;
-    }
-    EscFlags s = esc_flags_enter(h);
-    g_esc_field_only = !is_copy;
-    /* A `perform` is no escape here: what a resume re-runs is the drop's
-     * concern (a frame delivers a struct's closure to the reap list once,
-     * cps-byvalue-struct-with-closure-field), not where the closure goes. */
-    bool save_perform_ok = g_esc_perform_ok;
-    g_esc_perform_ok = true;
-    bool esc = binding_escapes_impl(body, h, /*allow_box_accessors=*/false, NULL);
-    for (uint32_t k = 0; !esc && k < n_later; k++)
-        if (later_inits[k])
-            esc = binding_escapes_impl(later_inits[k], h, false, NULL);
-    g_esc_perform_ok = save_perform_ok;
-    esc_flags_leave(s);
-    g_esc_tail_nodes = save_nodes;
-    g_esc_n_tail_nodes = save_n;
-    return esc;
-}
-
-/* Binding.fnfield_ret_param_mask: the closure parameters whose only escape
- * is into the struct the function returns -- a holder in a tail position
- * (`(H 2 f)`, `(wrap f)`), or a local holding one that is otherwise only read
- * and is itself the tail value (`(let [h (H 2 f)] h)`).  The caller confines
- * the result or treats the argument as escaping, as it would without this. */
-uint32_t elab_fnfield_result_param_mask(const Expr *body, Binding *const *params,
-                                        uint32_t n_params) {
-    if (!body || !params) return 0;
-    const Expr *tails[64];
-    uint32_t nt = 0;
-    if (!esc_collect_tails(body, tails, &nt, 64) || nt == 0) return 0;
-    const Expr **save_nodes = g_esc_tail_nodes;
-    uint32_t save_n = g_esc_n_tail_nodes;
-    const Binding *save_param = g_esc_tail_param;
-    g_esc_tail_nodes = tails;
-    g_esc_n_tail_nodes = nt;
-    uint32_t mask = 0;
-    for (uint32_t i = 0; i < n_params && i < 32; i++) {
-        const Binding *p = params[i];
-        if (!p || !esc_binding_is_closure(p) || p->is_fat || p->is_mut) continue;
-        g_esc_tail_param = p;
-        EscFlags s = esc_flags_enter(NULL);
-        if (!binding_escapes_impl(body, p, /*allow_box_accessors=*/false, NULL))
-            mask |= 1u << i;
-        esc_flags_leave(s);
-    }
-    g_esc_tail_nodes = save_nodes;
-    g_esc_n_tail_nodes = save_n;
-    g_esc_tail_param = save_param;
-    return mask;
-}
-
 /* The same, for an owner that frees at the outermost DK entry's exit (the CPS
  * emitter's reap list) rather than at scope exit: a `perform` in the scope is
  * not an escape, since every resume the entry sees runs before that free. */
 bool closure_binding_escapes_reaped(const Expr *e, const Binding *b) {
     g_esc_perform_ok = true;
     bool esc = binding_escapes_impl(e, b, /*allow_box_accessors=*/false, NULL);
+    g_esc_perform_ok = false;
+    return esc;
+}
+
+/* fnfield-ctor-param-closure-leaks-in-caller: does binding `idx` of the
+ * `let` (or `letrec`) `let` escape anywhere in it -- its body or a sibling's
+ * init?  The walk over the whole `let` node, the binding's own init skipped,
+ * so a sibling that builds a struct around it (`(let [cap (fn ...) h (Holder
+ * cap)] ...)`) is followed as an alias (EscAlias) instead of being walked on
+ * its own, where the constructor argument reads as an escape.  For a plain
+ * `let` the same uses as walking the body and each other init. */
+bool closure_let_binding_escapes(const Expr *let, uint32_t idx) {
+    if (!let || (let->kind != EX_LET && let->kind != EX_LETREC) || idx >= let->as.let_.n)
+        return true;
+    return binding_escapes_impl(let, let->as.let_.bindings[idx].binding,
+                                /*allow_box_accessors=*/false,
+                                let->as.let_.bindings[idx].init);
+}
+/* fnfield-owner-struct-copy-outlives-scope: may a copy of the by-value struct
+ * `h` -- which owns the closures in its fields, so frees them when its `let`
+ * ends (Binding.drops_fn_fields) -- outlive `scope`?  The closure escape walk
+ * with `h` as the root struct alias: calling through its closure field,
+ * reading its other fields, and handing it (or that field) to a parameter
+ * that only reads it keep it in; returning it, storing it, capturing it,
+ * matching on it, or reading the closure out anywhere else let a copy out,
+ * and freeing then would leave that copy calling a freed closure.  `ignore`
+ * is the binding's own init. */
+bool fnfield_struct_escapes(const Expr *scope, const Binding *h, const Expr *ignore) {
+    g_esc_struct_root = true;
+    bool esc = binding_escapes_impl(scope, h, /*allow_box_accessors=*/false, ignore);
+    g_esc_struct_root = false;
+    return esc;
+}
+
+/* Is there an inline-C block anywhere in `e`, nested lambdas included?  The
+ * precise question, for the closure-struct parameter masks: unlike
+ * expr_subtree_has_inline_c, a node kind it does not list (a `handle`, a
+ * `perform`) is walked rather than assumed to hide C. */
+static bool esc_inline_c_visit(const Expr *x, void *ud) {
+    (void)ud;
+    if (!x) return false;
+    if (x->kind == EX_INLINE_C) return true;
+    if (x->kind == EX_CLOSURE && x->as.closure_.closure && x->as.closure_.closure->fn)
+        return esc_inline_c_visit(x->as.closure_.closure->fn->body, NULL);
+    if (x->kind == EX_FN_DEF && x->as.fn_def_.fn)
+        return esc_inline_c_visit(x->as.fn_def_.fn->body, NULL);
+    return cps_visit_children(x, esc_inline_c_visit, NULL);
+}
+bool expr_contains_inline_c_block(const Expr *e) {
+    return esc_inline_c_visit(e, NULL);
+}
+
+/* closure-stored-beyond-its-let-has-no-owner: may the env of `lam` -- a lambda
+ * literal created right after binding `idx` of `let`, and capturing it --
+ * own that binding, so its drop glue frees it?  The caller has checked the
+ * shape (adjacency, no other mention outside `lam`); this checks the uses:
+ *
+ *   - the binding would not be freed by its own `let` anyway: it escapes by
+ *     the more permissive closure walk (a lambda) or by the struct walk (a
+ *     closure-owning struct), so the env is not a second owner;
+ *   - inside `lam`, its uses keep it in -- calls, field reads, handing it to
+ *     a parameter that only reads it -- so nothing `lam` does lets a copy
+ *     out, and `lam`'s result cannot carry it (closure_result_may_view_capture);
+ *   - no inline C in `lam` touches its env.
+ *
+ * A lambda capture must be a lambda literal (a fresh env of its own); a
+ * struct capture must own its closures (Binding.fnfield_owner). */
+static bool closure_result_may_view_capture(const Expr *x, const struct Closure *c,
+                                            int depth);
+/* Does a lambda, nested defn or defer anywhere in `e` (nested ones included)
+ * capture `b`? */
+typedef struct { const Binding *b; bool hit; } EscCapUd;
+static bool esc_body_captures_visit(const Expr *x, void *ud) {
+    EscCapUd *u = (EscCapUd *)ud;
+    if (!x || u->hit) return u->hit;
+    const struct Closure *c = NULL;
+    if (x->kind == EX_CLOSURE) c = x->as.closure_.closure;
+    else if (x->kind == EX_FN_DEF && x->as.fn_def_.fn) c = x->as.fn_def_.fn->closure;
+    if (c) {
+        for (uint32_t i = 0; i < c->n_captures; i++)
+            if (c->captures[i] == u->b) { u->hit = true; return true; }
+        return false;   /* a lambda reaches `b` only by capturing it */
+    }
+    if (x->kind == EX_DEFER) {
+        for (uint8_t i = 0; i < x->as.defer_.n_captures; i++)
+            if (x->as.defer_.captures[i] == u->b) { u->hit = true; return true; }
+    }
+    if (x->kind == EX_INLINE_C && x->as.inline_c_.inline_c) {
+        const InlineC *ic = x->as.inline_c_.inline_c;
+        for (uint8_t i = 0; i < ic->n_captures; i++)
+            if (ic->captures[i] == u->b) { u->hit = true; return true; }
+    }
+    return cps_visit_children(x, esc_body_captures_visit, ud);
+}
+static bool esc_body_captures(const Expr *e, const Binding *b) {
+    EscCapUd u = { b, false };
+    esc_body_captures_visit(e, &u);
+    return u.hit;
+}
+bool closure_capture_can_be_owned(const Expr *let, uint32_t idx, const Expr *lam) {
+    if (!let || !lam || lam->kind != EX_CLOSURE || idx >= let->as.let_.n) return false;
+    const struct Closure *c = lam->as.closure_.closure;
+    const Binding *b = let->as.let_.bindings[idx].binding;
+    const Expr *init = let->as.let_.bindings[idx].init;
+    while (init && init->kind == EX_ASCRIBE) init = init->as.ascribe_.inner;
+    if (!c || !c->fn || !c->fn->body || !b || !init) return false;
+    if (c->is_shift_receiver || c->is_effect_payload || c->fat_captures_borrowed) return false;
+    uint32_t at = UINT32_MAX;
+    for (uint32_t i = 0; i < c->n_captures; i++)
+        if (c->captures[i] == b) at = i;
+    if (at == UINT32_MAX || at >= 32) return false;
+    if (c->capture_drop_insts && c->capture_drop_insts[at]) return false;
+    if (b->is_fat || b->is_global || b->type.kind == TY_RC) return false;
+    if (closure_body_inline_c_touches_env(c)) return false;
+    /* A scalar result is copied out and points at nothing; only a richer one
+     * could still reach the capture after the env is gone (as in
+     * closure_env_drop_ok_under_scalar_result). */
+    switch (c->fn->return_type.kind) {
+        case TY_INT: case TY_INT64: case TY_FLOAT: case TY_FLOAT64: case TY_FLOAT32:
+        case TY_BOOL: case TY_NIL: case TY_INT8: case TY_INT16: case TY_INT32:
+        case TY_UINT8: case TY_UINT16: case TY_UINT32: case TY_UINT64:
+            break;
+        default:
+            if (closure_result_may_view_capture(c->fn->body, c, 0)) return false;
+            break;
+    }
+    if (b->type.kind == TY_FN) {
+        if (init->kind != EX_CLOSURE) return false;
+        if (!closure_let_binding_escapes_reaped(let, idx)) return false;
+        if (closure_binding_escapes(c->fn->body, b)) return false;
+        return true;
+    }
+    if (b->type.kind == TY_ADT && b->fnfield_owner) {
+        if (!fnfield_struct_escapes(let, b, let->as.let_.bindings[idx].init)) return false;
+        if (fnfield_struct_escapes(c->fn->body, b, NULL)) return false;
+        return true;
+    }
+    /* A `^mut` cell (the caller has checked that `lam` is the `let`'s result,
+     * which already takes the cell out of it).  The name is an alias whose
+     * reads and writes are `(.v cell)`, so the cell leaves `lam` only inside
+     * a lambda, a nested defn or a defer that captures it.  None may. */
+    if (b->is_mut_cell) {
+        if (idx + 1 != let->as.let_.n) return false;
+        return !esc_body_captures(c->fn->body, b);
+    }
+    return false;
+}
+
+/* The expressions whose value is `e`'s value -- its tail positions -- and
+ * every `return`'s value in it (a nested lambda's own `return` excluded). */
+#define ESC_MAX_TAILS 64
+typedef struct { const Expr *v[ESC_MAX_TAILS]; uint32_t n; bool full; } EscTails;
+static void esc_tail_add(EscTails *t, const Expr *x) {
+    if (!x) return;
+    if (t->n < ESC_MAX_TAILS) t->v[t->n++] = x; else t->full = true;
+}
+static void esc_collect_tails(EscTails *t, const Expr *e, int depth) {
+    if (!e || depth > 64) return;
+    esc_tail_add(t, e);
+    switch (e->kind) {
+        case EX_ASCRIBE: esc_collect_tails(t, e->as.ascribe_.inner, depth + 1); break;
+        case EX_DO:
+            if (e->as.do_.n) esc_collect_tails(t, e->as.do_.items[e->as.do_.n - 1], depth + 1);
+            break;
+        case EX_LET: case EX_LETREC:
+            esc_collect_tails(t, e->as.let_.body, depth + 1);
+            break;
+        case EX_IF:
+            esc_collect_tails(t, e->as.if_.then_, depth + 1);
+            esc_collect_tails(t, e->as.if_.else_or_null, depth + 1);
+            break;
+        case EX_MATCH:
+            for (uint32_t i = 0; i < e->as.match_.n_arms; i++)
+                esc_collect_tails(t, e->as.match_.arms[i].body, depth + 1);
+            break;
+        default: break;
+    }
+}
+static bool esc_return_visit(const Expr *x, void *ud) {
+    EscTails *t = (EscTails *)ud;
+    if (x->kind == EX_RETURN) esc_collect_tails(t, x->as.return_.value, 0);
+    return cps_visit_children(x, esc_return_visit, ud);
+}
+
+/* fnfield-owner-struct-copy-outlives-scope: how does a function body use its
+ * closure-struct parameter `p`?  `*reads`: only reads it (calls through it,
+ * reads its fields, hands it to a parameter that does the same).  `*result_only`:
+ * that, except that it may also be the body's result.  A caller can then treat
+ * the call as a read of its struct, or its result as another name for it. */
+void fnfield_struct_param_uses(const Expr *body, const Binding *p,
+                               bool *reads, bool *result_only) {
+    *reads = !fnfield_struct_escapes(body, p, NULL);
+    if (*reads) { *result_only = true; return; }
+    EscTails t;
+    memset(&t, 0, sizeof t);
+    esc_collect_tails(&t, body, 0);
+    esc_return_visit(body, &t);
+    if (t.full) { *result_only = false; return; }
+    g_esc_tails = t.v;
+    g_esc_n_tails = t.n;
+    *result_only = !fnfield_struct_escapes(body, p, NULL);
+    g_esc_tails = NULL;
+    g_esc_n_tails = 0;
+}
+
+/* fnfield-read-out-of-owning-struct-freed-with-it: does closure-owning struct
+ * local `h` leave `body` only as its result?  A `perform` is no escape here:
+ * a resume that re-runs the tail hands the same struct back again, and which
+ * owner frees it once is the drop's concern (the CPS reap list), not where
+ * the closure goes. */
+bool fnfield_struct_leaves_only_as_result(const Expr *body, const Binding *h) {
+    bool save = g_esc_perform_ok;
+    g_esc_perform_ok = true;
+    bool reads = false, result_only = false;
+    fnfield_struct_param_uses(body, h, &reads, &result_only);
+    g_esc_perform_ok = save;
+    return result_only;
+}
+
+bool closure_let_binding_escapes_reaped(const Expr *let, uint32_t idx) {
+    g_esc_perform_ok = true;
+    bool esc = closure_let_binding_escapes(let, idx);
     g_esc_perform_ok = false;
     return esc;
 }

@@ -1344,6 +1344,8 @@ static bool indirect_callee_ok(const Expr *fe) {
  * PROVES the binding does not escape `e`. */
 bool closure_binding_escapes(const Expr *e, const Binding *b);
 bool closure_binding_escapes_reaped(const Expr *e, const Binding *b);
+bool closure_let_binding_escapes(const Expr *let, uint32_t idx);
+bool closure_let_binding_escapes_reaped(const Expr *let, uint32_t idx);
 /* An inline-C block in the closure's body names one of its captures (an
  * lvalue into the env box); defined emit-side (emit_core.c). */
 bool closure_body_inline_c_touches_env(const struct Closure *c);
@@ -1373,6 +1375,8 @@ static bool cps_closure_env_freeable(const Expr *let, uint32_t idx) {
     if (init->as.closure_.closure->n_captures == 0) return false;   /* capture-free: already delegatable */
     if (init->as.closure_.closure->is_shift_receiver) return false; /* reaped by P3.d */
     if (init->as.closure_.closure->is_effect_payload) return false; /* reaped at handler case */
+    if (b->fnfield_moved_into) return false;   /* closure-stored-beyond-its-let-has-no-owner: the struct frees it */
+    if (b->owned_by_capture) return false;     /* ...or the capturing lambda's env does */
     if (b->type.kind != TY_FN) return false;
     switch (b->type.as.fn.result_kind) {
         case TY_INT: case TY_FLOAT: case TY_FLOAT32: case TY_FLOAT64:
@@ -1396,12 +1400,7 @@ static bool cps_closure_env_freeable(const Expr *let, uint32_t idx) {
             break;
         default: return false;   /* non-scalar result may alias the env */
     }
-    if (closure_binding_escapes_reaped(let->as.let_.body, b)) return false;
-    for (uint32_t j = 0; j < let->as.let_.n; j++) {
-        if (j == idx) continue;
-        if (closure_binding_escapes_reaped(let->as.let_.bindings[j].init, b)) return false;
-    }
-    return true;
+    return !closure_let_binding_escapes_reaped(let, idx);
 }
 
 /* Bind let-binding `idx`'s init to `bx`, then run `rest`.  A freeable capturing
@@ -1467,12 +1466,7 @@ static bool cps_fresh_call_env_freeable(CpsB *b, const Expr *let, uint32_t idx) 
     if (!init->as.call_.fn_binding || !init->as.call_.fn_binding->returns_fresh_closure)
         return false;
     if (!safe_to_delegate(b, let->as.let_.bindings[idx].init)) return false;
-    if (closure_binding_escapes(let->as.let_.body, bd)) return false;
-    for (uint32_t j = 0; j < let->as.let_.n; j++) {
-        if (j == idx) continue;
-        if (closure_binding_escapes(let->as.let_.bindings[j].init, bd)) return false;
-    }
-    return true;
+    return !closure_let_binding_escapes(let, idx);
 }
 
 bool closure_binding_only_invoked(const Expr *e, const Binding *b);
@@ -5604,6 +5598,8 @@ static bool match_dk_ok(const Expr *e) {
 static CTerm *build_match_term(CpsB *b, Expr *e, CAtom scrut, CKont kont) {
     CTerm *t = new_term(b, CT_MATCH);
     t->as.match.scrut = scrut;
+    t->as.match.fresh_scrut = NULL;
+    t->as.match.fresh_scrut_reap = false;
     t->as.match.adt = e->as.match_.scrutinee->type.as.adt_.def;
     uint32_t n = e->as.match_.n_arms;
     t->as.match.n_arms = n;
@@ -5686,6 +5682,11 @@ static CTerm *build_direct_match_term(CpsB *b, Expr *e, CKont kont) {
     t->as.match.scrut = sa;
     t->as.match.adt = NULL;
     t->as.match.direct = m;
+    /* A delegated call runs once per match, so its box is freed like the
+     * direct path's; one the CPS backend lowers can be delivered twice by a
+     * multi-shot resume, so its box is reaped, once. */
+    t->as.match.fresh_scrut = (bind_scrut && ps && ps->kind == EX_CALL) ? scrut : NULL;
+    t->as.match.fresh_scrut_reap = t->as.match.fresh_scrut && !safe_to_delegate(b, scrut);
     uint32_t n = e->as.match_.n_arms;
     t->as.match.n_arms = n;
     CMatchArm *arms = arena_alloc(b->a, n * sizeof(CMatchArm));

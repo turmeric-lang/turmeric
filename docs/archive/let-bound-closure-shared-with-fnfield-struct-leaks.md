@@ -87,3 +87,31 @@ Give a let-bound capturing closure a scope-exit free of its own, under the same
 escape guards the struct local has. A struct that stores it then borrows it,
 and does not take it over. `spawn_owns_env` (the `async` case) already marks
 the one consumer that takes a let-bound closure's env over.
+
+## Merged with the branch that kept its own rule (2026-11-28)
+
+The fix above landed on `main` at the same time as a branch that had fixed
+[fnfield-struct-binder-frees-borrowed-closure](fnfield-struct-binder-frees-borrowed-closure.md)
+its own way. That merge kept the branch's ownership rule and its escape walk
+(`EscAlias` in `binding_escapes_impl_x`), and dropped this fix's walk
+(`esc_holder_confined`, `esc_capture_confined`,
+`closure_binding_escapes_let_init`) and `elab_stamp_fnfield_ret`. The shapes
+stay leak-clean, by these routes:
+
+- **HOLDER** of a constructor written in place, `(let [h (H 1 b)] ...)`: the
+  walk registers `h` as a struct alias of `b` (`esc_alias_struct_init`) and
+  follows it -- fn-field calls, scalar reads and read-only callees keep it in.
+- **HOLDER** from a call, `(let [w (wrap b)] ...)`: `Binding.fnfield_ret_param_mask`,
+  kept from this fix under the same name and meaning but computed from the
+  body's shape (`fnfield_ret_param_mask_of`, `src/compiler/elab_forms.c`): a
+  closure parameter named once, in a boxed fn-field of the constructor the
+  function returns, of a local that leaves only as the result, or handed to
+  another such function. The walk reads it beside
+  `fresh_fnfield_via_param_mask`.
+- **CAPTURE**: a lambda that captures `b` is a closure alias whose body the
+  walk follows (`esc_body_captures`).
+
+`fnfield-struct-binder-shared-closure` and `fnfield-struct-holder-closure-freed`
+stay leak-checked and leak-clean. A closure handed back by a getter is still
+not freed (it was a use-after-free on `main` before the merge):
+[fnfield-getter-closure-has-no-owner](../reported/fnfield-getter-closure-has-no-owner.md).

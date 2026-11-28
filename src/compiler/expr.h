@@ -224,42 +224,6 @@ struct Binding {
      * there exactly as it did before local fn-field drops existed) while
      * uncolored functions release it. */
     bool          drops_fn_fields;
-    /* fnfield-struct-binder-frees-borrowed-closure: what drops_fn_fields asks
-     * of a binding's INIT, so it frees only closures the binding owns.
-     *
-     * fnfield_let_init: this let binding's initializer (any kind), read when a
-     *   later binding is initialised FROM this one (`(let [g h] ...)`), whose
-     *   ownership is then h's.
-     * fnfield_takers: on a let-bound CLOSURE local, the struct bindings that
-     *   stored it in a boxed fn-field and were flagged on the assumption that
-     *   they own it.  When the closure's own let ends, any further use of it
-     *   (or a use in a loop or a capture) un-flags them: the closure is then
-     *   shared, and freeing it in the struct would leave the other use
-     *   reading freed memory.
-     * fnfield_ret_stamped / fnfield_ret_owned: on a defn, whether its body
-     *   was walked, and whether every value it returns is a struct whose
-     *   boxed fn-fields the caller then owns (a constructor of fresh
-     *   closures, or a local holding one) -- not a parameter it was lent or
-     *   a ^copy of one. */
-    struct Expr  *fnfield_let_init;
-    struct FnfieldTaker *fnfield_takers;
-    bool          fnfield_ret_stamped;
-    bool          fnfield_ret_owned;
-    /* let-bound-closure-shared-with-fnfield-struct-leaks: on a defn whose
-     * result is a by-value struct with boxed fn-fields, bit i is set when
-     * closure parameter i reaches nothing but that result -- stored in a
-     * fn-field of the struct the function returns (`(defn wrap [f] (H 2 f))`,
-     * or through a local that is only returned) and invoked.  A caller that
-     * binds the result to a local the scope confines then knows the closure
-     * it passed is dead when that local is (binding_escapes_impl's holder
-     * relaxation).  Set by elab_stamp_fnfield_ret. */
-    uint32_t      fnfield_ret_param_mask;
-    /* fnfield-read-out-of-owning-struct-freed-with-it: on a by-value struct
-     * local with boxed fn-fields, a closure it holds can outlive its `let` --
-     * a field read stored, returned or passed on (elab_fnfield_fields_escape).
-     * Such a local never frees its fn-fields, and a function returning it
-     * hands its caller nothing to free (fnfield_value_owned). */
-    bool          fnfield_fields_escape;
     /* async-capturing-body-env-never-freed: this let-bound fresh capturing
      * closure's only use is as the body of one `async` spawn, so the SPAWN
      * owns its env box (tur_async_owns_env, dropped when the body settles)
@@ -642,6 +606,56 @@ struct Binding {
      * a fresh producer (call_returns_fresh_sum_box).  Zero when the body is
      * unconditionally fresh (returns_fresh_sum_box) or not fresh at all. */
     uint32_t      fresh_sum_via_param_mask;
+    /* fnfield-struct-binder-frees-borrowed-closure: the function's every value
+     * path is a by-value struct whose boxed closure fields the CALLER owns -- a
+     * constructor given fresh closures, a let local that owned one and hands it
+     * out, or a call to a function so flagged.  A let bound to such a call may
+     * free the closures at scope end (local-struct-drop).  The mask is the
+     * param-forwarding half, as fresh_sum_via_param_mask: bit i set when a
+     * path returns move-only by-value parameter i, so a call is fresh exactly
+     * when that argument is.  Stamped after the body (elab_fns.c); false for a
+     * function not yet elaborated, which is a leak, never a double free. */
+    bool          returns_fresh_fnfield;
+    uint32_t      fresh_fnfield_via_param_mask;
+    /* let-bound-closure-shared-with-fnfield-struct-leaks: bit i set when
+     * closure parameter i is named once in the body, in a boxed fn-field of
+     * the struct the function returns -- `(defn wrap [f] (H 2 f))`, or a local
+     * built so and leaving only as the result.  A caller's closure handed
+     * there is in the result and nowhere else, so the escape walk follows the
+     * result as a struct built around it (esc_alias_struct_init), as it does
+     * `(H 2 f)` written in place.  Unlike fresh_fnfield_via_param_mask it
+     * holds when the field is a fresh poly box over the parameter. */
+    uint32_t      fnfield_ret_param_mask;
+    /* fnfield-owner-struct-copy-outlives-scope: bit i set when parameter i is
+     * a by-value struct with closure fields that the body only reads -- calls
+     * through, reads fields of, or hands on to a parameter that does the same
+     * (fnfield_struct_escapes).  A caller's owner struct handed there does not
+     * escape, so its `let` may still free its closures.  Inferred per function
+     * (elab_stamp_fnfield_param_mask) and decided again for the whole program
+     * at the end (elab_fnfield_resolve_pending). */
+    uint32_t      nonretain_fnfield_param_mask;
+    /* ...and bit i when the body keeps that parameter nowhere but its result
+     * (`(defn pick [h g n] (if (> n 0) h g))`, `(defn ident [x] x)`): a
+     * caller's walk treats the call's result as another name for the struct
+     * it passed.  A superset of the mask above. */
+    uint32_t      resalias_fnfield_param_mask;
+    /* fnfield-struct-binder-frees-borrowed-closure: this let local's INIT gave
+     * it the closures in its boxed fn fields (elab_fnfield_init_is_fresh).  The
+     * precondition for drops_fn_fields; also read when the local is moved on or
+     * returned, which hands that ownership to the next binder. */
+    bool          fnfield_owner;
+    /* closure-stored-beyond-its-let-has-no-owner: this `let`-bound lambda was
+     * MOVED into the constructor call named here -- the next binding's init,
+     * its only mention -- so that struct owns it as it would a lambda written
+     * at the argument, and this binding's own scope-end free is off
+     * (let_binding_env_freeable, cps_closure_env_freeable).  NULL otherwise.
+     * Set by elab_fnfield_resolve_pending. */
+    const struct Expr *fnfield_moved_into;
+    /* closure-stored-beyond-its-let-has-no-owner: this binding (a lambda, or a
+     * struct owning its closures) is owned by the env of the lambda that
+     * captures it (Closure.owned_capture_mask), which frees it; its own
+     * scope-end free is off. */
+    bool          owned_by_capture;
     /* class-defn-constraint-not-discharged-at-call-site: backlink to the owning
      * FnDef's typeclass constraint set (`^Encode T`, or the `[(Encode T)]`
      * middle-vector form), or NULL for a binding with no constraints.  Stamped
@@ -1561,6 +1575,14 @@ struct Closure {
      * build (CT_LETRAW) even though it captures.  Its boxed env is reaped at the
      * handler case (the generalized __Shift P3.d reap). */
     bool           is_effect_payload;
+    /* closure-stored-beyond-its-let-has-no-owner: bit i set when this env OWNS
+     * capture i -- a lambda or a closure-owning struct bound right before this
+     * lambda, captured by it and by nothing else, which its own `let` would
+     * not free (it escapes inside this env).  The env drop glue then releases
+     * it: TUR_CLOSURE_DROP for a lambda, each closure field for a struct.  The
+     * capture's binding carries owned_by_capture so its own free stays off.
+     * Decided at the end of elaboration (elab_fnfield_resolve_pending). */
+    uint32_t       owned_capture_mask;
 };
 
 typedef struct LetBinding {

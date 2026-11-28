@@ -2244,7 +2244,7 @@ static void emit_tail(EmitCtx *ctx, Buf *body, const Expr *fn_e, FnDef *fd,
              * what this function returns if the match is not exhaustive. */
             if (!tco_match_tail_ok(e)) break;
             MatchTailEnv env = { fn_e, fd, result_kind, is_main };
-            MatchTailCtx mt = { e, emit_tail_match_arm, &env };
+            MatchTailCtx mt = { e, emit_tail_match_arm, &env, NULL, false };
             const MatchTailCtx *save = ctx->match_tail;
             ctx->match_tail = &mt;
             char *v = emit_value(ctx, body, e);
@@ -5288,6 +5288,15 @@ static void emit_fn_return_spelling(EmitCtx *ctx, Buf *out, const Expr *fn_e,
          * implicit conversion that discards `const` (-Wdiscarded-qualifiers).
          * Spell the cast the explicit `(:: s Rid)` ascription already emits. */
         buf_printf(out, "return (void *)(%s);\n", ret_val);
+    } else if (ret_ctype && strcmp(ret_ctype, "void *") == 0 && tail_e && ret_val &&
+               emit_resolve_type(ctx, tail_e->type).kind == TY_FN &&
+               (strncmp(ret_val, "(int64_t)", 9) == 0 ||
+                (ret_val_ct && strcmp(ret_val_ct, "int64_t") == 0))) {
+        /* captured-closure-stored-or-returned-as-void-pointer: a closure word
+         * read out of a struct field or an env is the int64 carrier, and a
+         * fn-typed result is `void *`.  Same word; spell the conversion, as
+         * the other carrier-to-pointer sites do. */
+        buf_printf(out, "return (void *)(intptr_t)(%s);\n", ret_val);
     } else {
         buf_printf(out, "return %s;\n", ret_val);
     }
@@ -6322,6 +6331,11 @@ static void emit_fn_def_body(EmitCtx *ctx, Buf *file, const Expr *e) {
                             fd->closure->capture_drop_insts[i]->method_impls[0]->binding);
                         buf_printf(file, "    %s(__e->%s);\n", dm, cf);
                         free(dm); free(cf);
+                    } else if (cap && i < 32 &&
+                               (fd->closure->owned_capture_mask & (1u << i))) {
+                        /* closure-stored-beyond-its-let-has-no-owner: a capture
+                         * this env owns (emit_expr.c twin). */
+                        emit_owned_capture_release(file, cap);
                     }
                 }
                 buf_puts(file, "    free((void *)((char *)__p - sizeof(void *)));\n}\n");

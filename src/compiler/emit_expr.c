@@ -251,6 +251,8 @@ void emit_closure_env_struct_and_glue(EmitCtx *ctx, Buf *out,
                     closure->capture_drop_insts[i]->method_impls[0]->binding);
                 buf_printf(out, "    %s(__e->%s);\n", dm, cf);
                 free(dm); free(cf);
+            } else if (cap && i < 32 && (closure->owned_capture_mask & (1u << i))) {
+                emit_owned_capture_release(out, cap);
             }
         }
         buf_puts(out,
@@ -3016,6 +3018,11 @@ static bool let_binding_env_freeable(const Expr *e, uint32_t idx) {
         fresh_pap = p && p->kind == EX_CLOSURE && init->kind == EX_LET;
     }
     if (init->kind != EX_CLOSURE && !fresh_call && !fresh_pap) return false;
+    /* closure-stored-beyond-its-let-has-no-owner: moved into the next
+     * binding's struct, which frees it. */
+    if (b->fnfield_moved_into) return false;
+    /* ...or owned by the env of the lambda that captures it. */
+    if (b->owned_by_capture) return false;
     /* letrec-mutual-recursion-between-capturing-closures: the members capture
      * one another, so each is "escaping" into a sibling's env by the walk
      * below, and neither box was ever freed (64 B a call of the report's
@@ -3048,12 +3055,7 @@ static bool let_binding_env_freeable(const Expr *e, uint32_t idx) {
             default: return false;
         }
     }
-    if (closure_binding_escapes(e->as.let_.body, b)) return false;
-    for (uint32_t j = 0; j < e->as.let_.n; j++) {
-        if (j == idx) continue;
-        if (closure_binding_escapes_let_init(e, j, b)) return false;
-    }
-    return true;
+    return !closure_let_binding_escapes(e, idx);
 }
 
 /* async-capturing-body-env-never-freed: is binding `idx` of this let a fresh
@@ -3353,6 +3355,9 @@ static bool mut_cell_escapes(const Expr *x, const Binding *cell, int depth) {
 static bool let_binding_mut_cell_freeable(EmitCtx *ctx, const Expr *e, uint32_t idx) {
     const Binding *b = e->as.let_.bindings[idx].binding;
     if (!b || !b->is_mut_cell || e->kind != EX_LET) return false;
+    /* closure-stored-beyond-its-let-has-no-owner: owned by the env of the
+     * lambda that captures it, which frees it. */
+    if (b->owned_by_capture) return false;
     if (ctx) g_scp_ctx = ctx;
     for (uint32_t j = idx + 1; j < e->as.let_.n; j++) {
         const Expr *init = e->as.let_.bindings[j].init;
@@ -7557,6 +7562,10 @@ static char *emit_any_drop_arm(EmitCtx *ctx, Buf *body, char *v);
  * B4 wide rule AND-NOT this one -- i.e. it negated the exact predicate that
  * applies -- and measured itself firing on nothing; that is why this is
  * spelled as the single call and nothing else. */
+/* cps-match-sum-payload-box-not-freed: set while a CPS direct-dispatch match
+ * whose producer the CPS backend lowers emits its arm's box release -- the box
+ * is then registered with the entry's reap list once, not freed. */
+static bool g_vsp_free_reap_once = false;
 static bool boxed_struct_payload_walk(EmitCtx *ctx, Buf *body, const char *name,
                                       Type t, bool emit, const char *access) {
     /* `access` spells how the aggregate's members are reached: NULL means the
@@ -7591,8 +7600,12 @@ static bool boxed_struct_payload_walk(EmitCtx *ctx, Buf *body, const char *name,
             if (!emit) return true;
             char *mp = adt_field_member_path(def, c, fi);
             indent_buf(body, ctx->indent);
-            buf_printf(body, "    if (%s%s) free((void *)(intptr_t)%s%s);\n",
-                       pfx, mp, pfx, mp);
+            if (g_vsp_free_reap_once)
+                buf_printf(body, "    if (%s%s) __dk_reap_ptr_once((tur_dkw)(%s%s));\n",
+                           pfx, mp, pfx, mp);
+            else
+                buf_printf(body, "    if (%s%s) free((void *)(intptr_t)%s%s);\n",
+                           pfx, mp, pfx, mp);
             free(mp);
         }
         if (emit && tagged) { indent_buf(body, ctx->indent); buf_puts(body, "    break;\n"); }
@@ -7620,8 +7633,15 @@ static void emit_boxed_struct_payload_free(EmitCtx *ctx, Buf *body,
  * the box is a binder of the WHOLE scrutinee -- an `is_var` arm.  Patterns are
  * flat, so that is the one case to refuse.  A call already stamped for the
  * drop-after-consumer free is someone else's to release. */
+/* cps-match-sum-payload-box-not-freed: the scrutinee to judge -- the CPS
+ * direct dispatch's original call when it names it through a binder. */
+static const Expr *match_owned_scrutinee(const EmitCtx *ctx, const Expr *m) {
+    if (ctx->match_tail && ctx->match_tail->node == m && ctx->match_tail->fresh_scrut)
+        return ctx->match_tail->fresh_scrut;
+    return m->as.match_.scrutinee;
+}
 static bool match_scrut_owns_vsp_box(EmitCtx *ctx, const Expr *m, Type scrut_ty) {
-    const Expr *s = m->as.match_.scrutinee;
+    const Expr *s = match_owned_scrutinee(ctx, m);
     while (s && s->kind == EX_ASCRIBE) s = s->as.ascribe_.inner;
     if (!s || s->kind != EX_CALL) return false;
     if (emit_call_drop_after_stamped(ctx, s)) return false;
@@ -7658,7 +7678,11 @@ static bool match_binder_is_word(const Binding *b) {
     }
 }
 static bool match_scrut_owns_carrier_cell(EmitCtx *ctx, const Expr *m, Type scrut_ty) {
-    const Expr *s = m->as.match_.scrutinee;
+    /* A CPS-lowered producer's cell is left alone: a cell can be region
+     * memory, and the reap list's plain-pointer kind releases with free. */
+    if (ctx->match_tail && ctx->match_tail->node == m && ctx->match_tail->fresh_scrut_reap)
+        return false;
+    const Expr *s = match_owned_scrutinee(ctx, m);
     while (s && s->kind == EX_ASCRIBE) s = s->as.ascribe_.inner;
     if (!s || s->kind != EX_CALL) return false;
     if (emit_call_drop_after_stamped(ctx, s)) return false;
@@ -7679,7 +7703,10 @@ static bool match_scrut_owns_carrier_cell(EmitCtx *ctx, const Expr *m, Type scru
  * switch, because a tail-position arm ends in its own `return` or backedge. */
 static void emit_match_arm_vsp_free(EmitCtx *ctx, Buf *body, Type scrut_ty,
                                     const char *access) {
+    g_vsp_free_reap_once = ctx->match_tail && ctx->match_tail->fresh_scrut &&
+                           ctx->match_tail->fresh_scrut_reap;
     boxed_struct_payload_walk(ctx, body, NULL, scrut_ty, true, access);
+    g_vsp_free_reap_once = false;
 }
 
 /* RM1: free an erased sum-carrier cell.  Shallow by default (the accessors
@@ -23750,4 +23777,35 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
         }
     }
     return atom_nil();
+}
+
+/* closure-stored-beyond-its-let-has-no-owner: the env drop glue's release of
+ * a capture the env OWNS (Closure.owned_capture_mask) -- a lambda through its
+ * own glue, a closure-owning struct through each boxed closure field.  Written
+ * out inline rather than through drop_fnfields_<T>, which the module may
+ * define after this env. */
+void emit_owned_capture_release(Buf *out, const Binding *cap) {
+    char *cf = raw_name_for_binding(cap);
+    if (cap->is_mut_cell) {
+        /* The cell box, released as a `let` releases one it owns. */
+        buf_printf(out, "    if (__e->%s) %s((void *)(intptr_t)(__e->%s));\n",
+                   cf, regions_enabled() ? "tur_region_free" : "free", cf);
+    } else if (cap->type.kind == TY_FN) {
+        buf_printf(out, "    if (__e->%s) TUR_CLOSURE_DROP(__e->%s);\n", cf, cf);
+    } else if (cap->type.kind == TY_ADT && cap->type.as.adt_.def &&
+               cap->type.as.adt_.def->n_ctors == 1 && cap->type.as.adt_.def->ctors[0]) {
+        const AdtDef *def = cap->type.as.adt_.def;
+        const CtorDef *ctor = def->ctors[0];
+        for (int32_t fi = (int32_t)ctor->n_fields - 1; fi >= 0; fi--) {
+            if (!(ctor->fields[fi].kind == TY_FN && ctor->fields[fi].full_type &&
+                  ctor->fields[fi].full_type->kind == TY_FN &&
+                  ctor->fields[fi].full_type->as.fn.boxed))
+                continue;
+            char *mp = adt_field_member_path(def, ctor, (uint32_t)fi);
+            buf_printf(out, "    if (__e->%s.%s) TUR_CLOSURE_DROP(__e->%s.%s);\n",
+                       cf, mp, cf, mp);
+            free(mp);
+        }
+    }
+    free(cf);
 }

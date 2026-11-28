@@ -957,6 +957,16 @@ typedef struct MatchTailCtx {
     const Expr *node;       /* the EX_MATCH whose arms are in tail position */
     void (*emit_arm)(EmitCtx *ctx, Buf *body, const Expr *arm_body, void *env);
     void *env;              /* emit_tail's own fn_e / fd / result_kind / is_main */
+    /* cps-match-sum-payload-box-not-freed: the CPS backend's direct-dispatch
+     * match names its scrutinee through a fresh binder; when that binder holds
+     * the result of a direct (delegated, never-resumed) call, this is the
+     * call, so the match's ownership rules can ask it whether the box is
+     * fresh.  NULL otherwise. */
+    const Expr *fresh_scrut;
+    /* ...and that call is one the CPS backend lowers, which a multi-shot
+     * resume can deliver twice: register the box with the entry's reap list
+     * once (__dk_reap_ptr_once) instead of freeing it. */
+    bool fresh_scrut_reap;
 } MatchTailCtx;
 
 /* True when `e` is the match emit_tail is currently emitting, so an arm body
@@ -1259,9 +1269,23 @@ bool expr_tail_diverges(const Expr *e);
  * closure value) is used as a value rather than only as a direct-call callee
  * within `e`.  See emit_core.c. */
 bool closure_binding_escapes(const Expr *e, const Binding *b);
-/* The same over a sibling binding's init, with the let in view
- * (let-bound-closure-shared-with-fnfield-struct-leaks). */
-bool closure_binding_escapes_let_init(const Expr *L, uint32_t j, const Binding *b);
+/* ...binding `idx` of a `let`, over its body and every sibling init at once
+ * (fnfield-ctor-param-closure-leaks-in-caller). */
+bool closure_let_binding_escapes(const Expr *let, uint32_t idx);
+bool closure_let_binding_escapes_reaped(const Expr *let, uint32_t idx);
+/* fnfield-owner-struct-copy-outlives-scope: may a copy of the closure-owning
+ * by-value struct `h` outlive `scope`? */
+bool fnfield_struct_escapes(const Expr *scope, const Binding *h, const Expr *ignore);
+void fnfield_struct_param_uses(const Expr *body, const Binding *p,
+                               bool *reads, bool *result_only);
+bool fnfield_struct_leaves_only_as_result(const Expr *body, const Binding *h);
+/* Any inline-C block anywhere in `e`, nested lambdas included (precise). */
+bool expr_contains_inline_c_block(const Expr *e);
+/* closure-stored-beyond-its-let-has-no-owner: may `lam`'s env own binding
+ * `idx` of `let` (Closure.owned_capture_mask)? */
+bool closure_capture_can_be_owned(const Expr *let, uint32_t idx, const Expr *lam);
+/* ...and the env drop glue's release of such a capture (emit_expr.c). */
+void emit_owned_capture_release(Buf *out, const Binding *cap);
 /* cloneable-cont-escaped-chain-leaks (emit_cps_ir.c): a fresh cloneable
  * continuation nothing else frees, and a let binding that owns one. */
 bool emit_ccont_fresh_source(const Expr *x);

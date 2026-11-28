@@ -76,3 +76,19 @@ and kept somewhere -- `(.handler h)` is a copy of the pointer, not a move, so
 - Expect a few leak-checked fixtures that pass a field read to a
   non-retaining callee to start leaking; admit `^borrow` and inferred
   non-retaining parameters the way the closure walk does.
+
+## Merged with the branch that kept its own rule (2026-11-28)
+
+The same merge that kept the branch's closure-ownership rule (see
+[let-bound-closure-shared-with-fnfield-struct-leaks](let-bound-closure-shared-with-fnfield-struct-leaks.md))
+dropped `elab_fnfield_fields_escape` and `Binding.fnfield_fields_escape`.
+Under that rule a struct local frees its fn-fields only when
+`fnfield_struct_escapes` (`src/compiler/emit_core.c`) finds no copy or closure
+read of it that can outlive its `let`, so `(set! saved (.handler h))` and the
+`^copy` copies above were already kept. The constructor-function shape was
+not: since `d3c28f4c` boxes a closure parameter into a fresh fat box, the
+branch stamped `wrap-keep` `returns_fresh_fnfield` and its caller freed the
+box `saved2` still held. The freshness walk now requires a returned let-bound
+owner to leave only as the result (`fnfield_struct_param_uses`'
+`result_only`, in `fnfield_fresh_walk`). `fnfield-read-kept-not-freed` runs
+leak-clean on the merged tree.

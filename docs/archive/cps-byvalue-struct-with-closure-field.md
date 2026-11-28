@@ -224,8 +224,8 @@ the existing `cps-byvalue-struct-closure-field-param`.
   at scope end and the caller called it afterwards. The CPS path would
   otherwise have mirrored it.
 - [fnfield-struct-binder-frees-borrowed-closure](fnfield-struct-binder-frees-borrowed-closure.md)
-  -- open. A `let` bound to a copy of someone else's struct, or to one built
-  from a closure parameter, frees a closure it does not own.
+  -- fixed 2026-11-28. A `let` bound to a copy of someone else's struct, or
+  to one built from a closure parameter, freed a closure it did not own.
 - [cps-match-sum-payload-box-not-freed](../reported/cps-match-sum-payload-box-not-freed.md)
   -- open. A parser constructor that returns `(Result P E)`, matched inside
   a `handle` body, leaks 16 B per parser before and after this change

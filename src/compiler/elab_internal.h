@@ -1021,6 +1021,14 @@ typedef struct Elab {
      * (elab_nonretain_resolve_forward). */
     struct NonretainPending *nonretain_pending;
     uint32_t          n_nonretain_pending, cap_nonretain_pending;
+    /* fnfield-struct-binder-frees-borrowed-closure (forward references): every
+     * let local and function whose closure-field ownership was decided while
+     * some callee was still unelaborated, kept to be decided again once the
+     * whole program is in (elab_fnfield_resolve_pending).  Arena lists. */
+    struct FnfieldPendingLet *fnfield_pending_lets;
+    struct FnfieldPendingFn  *fnfield_pending_fns;
+    struct FnfieldPendingParams *fnfield_pending_params;
+    struct FnfieldPendingMove   *fnfield_pending_moves;
     /* byvalue-recursive-shared-copies-leak: call arguments that may need a
      * deep spine copy but whose callee was not elaborated yet (a forward or
      * recursive call: the forward signature carries no parameter types and
@@ -2227,11 +2235,30 @@ Expr *elab_own_byval_copy(Elab *e, Expr *v, Binding *local);
  * delegated control op reaches the direct emitter, which aborts. */
 /* struct-temporary-fn-field-box-leaks (elab_forms.c). */
 bool elab_type_owns_boxed_fnfield(Type t);
-/* fnfield-struct-binder-frees-borrowed-closure (elab_forms.c): does a
- * binding initialised by `v` own the boxed closures in its fn-fields; and
- * stamp whether defn `b`'s result hands its caller ones it owns. */
-bool elab_fnfield_value_owned(Elab *e, const Expr *v, Binding *taker);
-void elab_stamp_fnfield_ret(Elab *e, Binding *b, const Expr *body);
+/* fnfield-struct-binder-frees-borrowed-closure: does `init` hand its binder
+ * the closures in a by-value struct's boxed fn fields (elab_forms.c)? */
+bool elab_fnfield_init_is_fresh(const Expr *init);
+/* ...and the per-function half: Binding.returns_fresh_fnfield /
+ * fresh_fnfield_via_param_mask, stamped once the body is elaborated. */
+void elab_stamp_fnfield_freshness(Elab *e, Binding *b, Binding **params,
+                                  uint32_t n_params, const Expr *body);
+/* Can a value of type `t` hold a struct's closure, so that handing it out of a
+ * scope carries the closure along?  False for the plain scalars and cstr. */
+bool fnfield_result_can_carry(Type t);
+/* A let local of a closure-field struct, noted for the end-of-program pass:
+ * `guards_ok` is every condition for the scope-end free except ownership. */
+void elab_fnfield_note_let(Elab *e, Binding *b, const Expr *init,
+                           const Expr *scope, bool guards_ok);
+/* fnfield-owner-struct-copy-outlives-scope: Binding.nonretain_fnfield_param_mask,
+ * stamped once the body is elaborated and decided again at the end. */
+void elab_stamp_fnfield_param_mask(Elab *e, Binding *b, Binding **params,
+                                   uint32_t n_params, const Expr *body);
+/* closure-stored-beyond-its-let-has-no-owner: note a `let` whose binding i is
+ * a lambda the next binding's constructor may take over. */
+void elab_fnfield_note_moves(Elab *e, const Expr *let);
+/* Decide every noted let and function again, now that no callee is a forward
+ * reference; called once the whole program is elaborated. */
+void elab_fnfield_resolve_pending(Elab *e);
 Expr *elab_bind_control_temp(Elab *e, Expr *value, LetBinding *lb);
 Expr *elab_hoist_control_operands(Elab *e, Expr *node);
 /* union-tagged-union-c-emission: tag a member value flowing into a union slot.
