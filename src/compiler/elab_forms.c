@@ -627,6 +627,16 @@ static bool fnfield_fresh_walk(const Expr *e, bool tail, Binding **params,
                 return true;
             }
             if (!b->fnfield_owner) return false;
+            /* fnfield-read-out-of-owning-struct-freed-with-it: the stamp walk
+             * hands the caller this local's closures, so nothing but the
+             * result may keep them -- `(set! saved (.handler h))` before
+             * returning `h` would leave `saved` holding what the caller
+             * frees. */
+            if (fn_body) {
+                bool reads = false, result_only = false;
+                fnfield_struct_param_uses(fn_body, b, &reads, &result_only);
+                if (!result_only) return false;
+            }
             if (!fnfield_struct_is_copy(b->type)) return true;
             return tail && !b->drops_fn_fields;
         }
