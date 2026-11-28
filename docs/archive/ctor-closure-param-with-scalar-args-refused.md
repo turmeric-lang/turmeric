@@ -1,11 +1,16 @@
 # A constructor refuses a closure parameter whose argument types are scalars
 
+**Status: RESOLVED 2026-11-28** on `main` by `d3c28f4c`, filed there independently
+as [carrier-fn-param-refused-by-constructor-fn-field](carrier-fn-param-refused-by-constructor-fn-field.md):
+the argument check boxes a carrier fn parameter handed to a constructor's
+closure field into `EX_POLY_TO_FAT`. The repro below compiles. Kept as filed.
+
 **Severity: medium (compile failure on a valid program).** A by-value struct's
 fn field, filled from a function parameter of the field's own type, is a type
 error when that type's arguments are primitives.
 
 Found 2026-11-28 while fixing
-[fnfield-struct-binder-frees-borrowed-closure](../archive/fnfield-struct-binder-frees-borrowed-closure.md).
+[fnfield-struct-binder-frees-borrowed-closure](fnfield-struct-binder-frees-borrowed-closure.md).
 It reproduces on `main` at `c878a702`, before that change.
 
 ## Repro

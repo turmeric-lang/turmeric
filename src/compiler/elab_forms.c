@@ -247,6 +247,45 @@ Expr *elab_clone_shared_rc_product(Elab *e, Expr *v, bool *had_shared) {
     }
 }
 
+/* byvalue-recursive-shared-copies-leak: clone at the borrow.
+ *
+ * A SHARED VIEW of a by-value recursive ADT -- a ^borrow, a global, a
+ * container element, a binder of one -- handed to a parameter that CONSUMES
+ * it (by value, not proven non-retaining) is a move out of something that
+ * keeps owning it; Rust refuses it.  Before this the ownership provenance
+ * (emit_core.c) answered by making the callee's parameter unowned for EVERY
+ * caller, so one borrowing call site cost every owning caller the spine the
+ * callee would have discharged, and the borrowing caller's own local leaked
+ * too, since the hand-off read as an escape.
+ *
+ * So the argument becomes a deep copy: `(let [__shs v] <clone __shs>)`.  The
+ * copy is a fresh owner -- the provenance calls an EX_BYVAL_CLONE owned -- so
+ * the parameter stays owned, and the confinement walks read the operand
+ * (box_uses_confined, the strict escape walk), so the view's owner is no
+ * longer refused its free.  The `let` hands the operand's representation to
+ * the let-init machinery, so the clone node only ever names a plain local.
+ * The binding is built here, not through elab_let, so it carries no
+ * scope-exit drop: it is a view, and its owner frees what it points at. */
+Expr *elab_clone_shared_spine(Elab *e, Expr *v) {
+    LetBinding *lb = (LetBinding *)arena_alloc(e->arena, sizeof(LetBinding));
+    char nm[48];
+    snprintf(nm, sizeof nm, "__shs_%u", elab_fresh_id(e));
+    const Symbol *sym = symtab_intern(e->st, strslice(nm, (uint32_t)strlen(nm)));
+    Binding *tb = binding_new(e, sym, v->type, false, false, v->span);
+    memset(lb, 0, sizeof(*lb));
+    lb->binding = tb;
+    lb->init = v;
+    Expr *tv = expr_new(e->arena, EX_VAR, v->type, v->span);
+    tv->as.var.binding = tb;
+    Expr *cl = expr_new(e->arena, EX_BYVAL_CLONE, v->type, v->span);
+    cl->as.byval_clone_.expr = tv;
+    Expr *let = expr_new(e->arena, EX_LET, v->type, v->span);
+    let->as.let_.bindings = lb;
+    let->as.let_.n = 1;
+    let->as.let_.body = cl;
+    return let;
+}
+
 /* The first value position of `v` that produces a shared view, or NULL.  (The
  * ref-field question: a `ref` cannot be cloned, so a value that may hold one
  * it does not own must leave that field to its owner.) */
@@ -1388,7 +1427,8 @@ static bool init_yields_fresh_owner(const Expr *init, const LetBinding *locals,
     if (!init) return false;
     switch (init->kind) {
     case EX_CALL:
-        return true;
+        /* A `(defn ^borrow f ...)` call is a view, owned elsewhere. */
+        return !elab_expr_is_borrowed_view(init);
     case EX_DO: {
         /* The block's value is its last item before the drop glue a let
          * appends for its other locals (`(defer (<Drop.drop> u))`). */
@@ -1693,11 +1733,25 @@ Expr *elab_branch_with_scope_drop(Elab *e, Expr *branch, Binding *b, Span span) 
         return_owes_drop(e, branch, b, glue->as.defer_.body);
         return branch;
     }
-    /* An arm that panics (or is otherwise `!`) ends the computation; the
-     * value it still owns is not released on that path. */
+    /* An arm that panics (or is otherwise `!`) never reaches a trailing
+     * defer either.  Its unwind fires what the frame holds, so the drop is
+     * registered AHEAD of the arm: the arm still owns `b` throughout (it did
+     * not hand it on), and a `catch-unwind` that resumes the program then
+     * finds it released (caught-panic-skips-scope-exit-drops).  Only when
+     * the arm uses `b` at most as a `^borrow` argument: a nested arm that
+     * hands `b` on and then leaves does not count as consuming it at this
+     * arm's end, and a leading drop would release it a second time there. */
     if (branch->type.kind == TY_NEVER || branch->kind == EX_PANIC ||
-        branch->kind == EX_PANIC_WITH)
-        return branch;
+        branch->kind == EX_PANIC_WITH) {
+        if (!spec_drop_uses_ok(branch, b, 0)) return branch;
+        Expr **items = (Expr **)arena_alloc(e->arena, 2 * sizeof(Expr *));
+        items[0] = elab_drop_glue_defer(e, b, b->scope_drop_inst, span);
+        items[1] = branch;
+        Expr *d = expr_new(e->arena, EX_DO, branch->type, span);
+        d->as.do_.items = items;
+        d->as.do_.n = 2;
+        return d;
+    }
     Expr **items = (Expr **)arena_alloc(e->arena, 2 * sizeof(Expr *));
     items[0] = branch;
     items[1] = elab_drop_glue_defer(e, b, b->scope_drop_inst, span);
@@ -1729,9 +1783,19 @@ bool elab_tail_leaves(const Expr *x) {
     return false;
 }
 
+bool elab_expr_is_borrowed_view(const Expr *x) {
+    while (x && x->kind == EX_ASCRIBE) x = x->as.ascribe_.inner;
+    if (!x || x->kind != EX_CALL) return false;
+    const Binding *fb = x->as.call_.fn_binding;
+    for (int hop = 0; fb && hop < 4; hop++, fb = fb->source_binding)
+        if (fb->returns_borrowed_view) return true;
+    return false;
+}
+
 bool elab_fresh_linear_unowned(Elab *e, const Expr *x) {
     while (x && x->kind == EX_ASCRIBE) x = x->as.ascribe_.inner;
-    if (!x || x->kind != EX_CALL || x->type.copy_kind != CK_LINEAR) return false;
+    if (!x || x->kind != EX_CALL || !ty_carries_linear(x->type)) return false;
+    if (elab_expr_is_borrowed_view(x)) return false;
     return elab_fresh_sole_owner_drop_inst(e, &x->type, x) == NULL;
 }
 
@@ -2465,7 +2529,7 @@ Expr *elab_let(Elab *e, const Form *call) {
                     elem_type = (vi == 0) ? init_v->type : type_from_kind(TY_INT);
                 }
                 Binding *vb = binding_new(e, vname_f->as.sym, elem_type, false, false, vname_f->span);
-                if (elem_type.copy_kind == CK_LINEAR) {
+                if (ty_carries_linear(elem_type)) {
                     vb->is_linear = true;
                 }
                 scope_add(&inner, vb);
@@ -3086,6 +3150,15 @@ Expr *elab_let(Elab *e, const Form *call) {
             b->is_linear = true;
             /* Upgrade copy_kind to CK_LINEAR on the binding's type */
             b->type.copy_kind = CK_LINEAR;
+        } else if (ty_carries_linear(init->type)) {
+            /* A container holding a linear value: `(Option H)`, `(Duo H)`. */
+            b->is_linear = true;
+        }
+        {
+            char what[160];
+            snprintf(what, sizeof what, "'%s'", name->name);
+            if (!elab_check_linear_phantom_slot(&init->type, init->span, what))
+                rc = -1;
         }
         /* UT0: Mark binding as unique if annotated with ^unique.
          *
@@ -3411,6 +3484,10 @@ Expr *elab_let(Elab *e, const Form *call) {
         /* byvalue-recursive-shared-copies-leak: a local is an owner, so a
          * shared view it is initialised from gets its own counts. */
         init = elab_own_byval_copy(e, init, b);
+        /* linear-values-without-a-binding-are-not-checked: a local holding a
+         * `(defn ^borrow f ...)` view is a borrow, as a `^borrow` parameter is
+         * -- lent freely, never consumed (TUR-E0109), never owed a consume. */
+        if (elab_expr_is_borrowed_view(init)) b->is_borrow = true;
         if (pending_pap_n) {
             if (n_pap_recs < 8) {
                 pap_recs[n_pap_recs].idx = n_binds;
@@ -4303,7 +4380,8 @@ Expr *elab_let(Elab *e, const Form *call) {
     if (rc == 0) {
         for (uint32_t k = 0; k < n_binds; k++) {
             Binding *lb = binds[k].binding;
-            if (lb->is_linear && !lb->is_linear_consumed && !lb->is_moved) {
+            if (lb->is_linear && !lb->is_linear_consumed && !lb->is_moved &&
+                !lb->is_borrow) {
                 diag_emit_with_code(DIAG_ERROR, lb->span,
                                     TUR_E0100_LINEAR_DROPPED,
                                     "linear value '%s' dropped without being consumed",

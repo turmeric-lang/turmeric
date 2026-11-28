@@ -8749,6 +8749,68 @@ static bool fn_sig_kinds_match(const Type *a, const Type *b) {
     return true;
 }
 
+/* byvalue-recursive-shared-copies-leak: clone at the borrow.  Does argument
+ * `i` of a call to `fn_binding` need a deep copy of its spine?  A shared view
+ * -- a ^borrow, a global, a container element, a binder of one -- of a
+ * clonable by-value recursive ADT, handed to a parameter that CONSUMES it.
+ * The copy (elab_clone_shared_spine) keeps the callee's parameter owned for
+ * every caller and leaves the view's owner its spine, so the call is not a
+ * move of the view either.  A parameter already proven non-retaining is only
+ * lent and needs none.  The callee must be inferred already
+ * (call_arg_may_need_spine_clone defers the rest).  Only a top-level,
+ * statically dispatched callee whose parameter is declared at this very type:
+ * the ownership provenance tracks no other. */
+static bool call_arg_needs_spine_clone(const Binding *fn_binding, const Type *fn_type,
+                                       uint32_t i, const Expr *a) {
+    if (!fn_binding || fn_binding->closure_fn_binding || fn_binding->is_instance_method ||
+        fn_binding->is_param || !fn_binding->is_global || fn_binding->is_extern_c)
+        return false;
+    if (!fn_type || fn_type->kind != TY_FN || i >= 32 || i >= fn_type->as.fn.arity)
+        return false;
+    if (!a || a->type.kind != TY_ADT) return false;
+    if (FN_ARG_FLAG(fn_type->as.fn, i, FA_BORROW) ||
+        FN_ARG_FLAG(fn_type->as.fn, i, FA_UNIQUE_MUT))
+        return false;
+    const AdtDef *ad = elab_byval_localowned_adt(a->type);
+    if (!ad || !adt_byval_spine_clonable(ad)) return false;
+    /* The parameter is declared at this ADT.  A callee defined further down
+     * the file is seen through its forward signature, which carries only the
+     * argument KIND; the call's own type check has already matched an ADT
+     * parameter to this argument's type.  A type variable is never cloned
+     * for: the provenance tracks no generic parameter. */
+    const Type *pt = fn_type->as.fn.arg_full_types ? fn_type->as.fn.arg_full_types[i] : NULL;
+    if (pt ? (pt->kind != TY_ADT || pt->as.adt_.def != ad)
+           : fn_type->as.fn.arg_kinds[i] != TY_ADT)
+        return false;
+    if (fn_binding->nonretain_ptr_param_mask & (1u << i)) return false;
+    return elab_expr_is_shared_view(a);
+}
+
+/* Could argument `i` need the copy once its callee is known?  The callee is
+ * not inferred yet -- a forward call, whose signature carries no parameter
+ * types, or a recursive one -- so the call is recorded and judged after Pass
+ * 2 (elab_resolve_pending_spine_clones).  Only the shape of the argument and
+ * the callee's kind are asked here. */
+static bool call_arg_may_need_spine_clone(const Binding *fn_binding, const Expr *a) {
+    if (!fn_binding || fn_binding->nonretain_inferred) return false;
+    if (fn_binding->closure_fn_binding || fn_binding->is_instance_method ||
+        fn_binding->is_param || !fn_binding->is_global || fn_binding->is_extern_c)
+        return false;
+    if (!a || a->type.kind != TY_ADT) return false;
+    const AdtDef *ad = elab_byval_localowned_adt(a->type);
+    return ad && adt_byval_spine_clonable(ad) && elab_expr_is_shared_view(a);
+}
+
+void elab_resolve_pending_spine_clones(Elab *e) {
+    for (uint32_t k = 0; k < e->n_pending_spine_clones; k++) {
+        PendingSpineClone *p = &e->pending_spine_clones[k];
+        if (!p->slot || !p->fn || !p->fn->nonretain_inferred) continue;
+        if (call_arg_needs_spine_clone(p->fn, &p->fn->type, p->param, *p->slot))
+            *p->slot = elab_clone_shared_spine(e, *p->slot);
+    }
+    e->n_pending_spine_clones = 0;
+}
+
 static Expr *elab_call_fn_inner(Elab *e, const Form *call, Binding *fn_binding) {
     uint32_t n_args = call->as.list.len - 1;
 
@@ -9754,6 +9816,45 @@ static Expr *elab_call_fn_inner(Elab *e, const Form *call, Binding *fn_binding) 
                 Expr *conv = expr_new(e->arena, EX_POLY_TO_FAT, *bt, args[i]->span);
                 conv->as.poly_to_fat_.inner = args[i];
                 conv->as.poly_to_fat_.sink_fn_type = pb->poly_type;
+                args[i] = conv;
+            }
+        }
+        /* carrier-fn-param-refused-by-constructor-fn-field: the same carrier
+         * parameter handed to a constructor's boxed `(fn ...)` field --
+         * `(defn mk [f : (fn [int] int)] : H (H 1 f))` -- was refused here as
+         * "expected (fn [] : ?), got ptr<void>": the field holds a fat handle,
+         * and the box above served only a type-variable slot.  `make-struct`
+         * skips this check (ms_lenient) and the constructor post-pass in
+         * elab_call_inner boxes it there, which is why only that spelling
+         * compiled.  Box it here, as that post-pass does: the sink is the
+         * field's declared signature, so the slot-0 shim matches the field
+         * call's typed dispatch.  A constructor binding carries no
+         * arg_full_types, so the field type comes from its CtorDef; a
+         * signature that does not match is left to the mismatch below. */
+        if (expected_arg_kind == TY_FN && args[i]->type.kind == TY_PTR_VOID &&
+            fn_type.kind == TY_FN && fn_type.as.fn.result_kind == TY_ADT &&
+            !fn_binding->closure_fn_binding && fn_binding->name) {
+            const Expr *pv = args[i];
+            while (pv && pv->kind == EX_ASCRIBE) pv = pv->as.ascribe_.inner;
+            const Binding *pb = (pv && pv->kind == EX_VAR) ? pv->as.var.binding : NULL;
+            /* a parameter, or a let alias of one (which inherits is_poly_fn
+             * and poly_type, and holds the same carrier) */
+            const CtorDef *cd = (pb && pb->is_poly_fn && pb->poly_type &&
+                                 pb->poly_type->kind == TY_FN &&
+                                 !pb->poly_type->as.fn.cfnptr &&
+                                 pb->poly_type->as.fn.arity <= TUR_FAT_SHIM_MAX_ARITY)
+                ? elab_lookup_ctor(e, fn_binding->name) : NULL;
+            const Type *ft = (cd && cd->n_fields == fn_type.as.fn.arity &&
+                              i < cd->n_fields)
+                ? cd->fields[i].full_type : NULL;
+            if (ft && ft->kind == TY_FN && ft->as.fn.boxed && !ft->as.fn.cfnptr &&
+                !call_type_has_named_tyvar(ft) &&
+                fn_sig_kinds_match(ft, pb->poly_type)) {
+                Type *bt = (Type *)arena_alloc(e->arena, sizeof(Type));
+                *bt = *ft;
+                Expr *conv = expr_new(e->arena, EX_POLY_TO_FAT, *bt, args[i]->span);
+                conv->as.poly_to_fat_.inner = args[i];
+                conv->as.poly_to_fat_.sink_fn_type = ft;
                 args[i] = conv;
             }
         }
@@ -11314,6 +11415,20 @@ static Expr *elab_call_fn_inner(Elab *e, const Form *call, Binding *fn_binding) 
             if (n_type_bindings > 0 && call_type_has_named_tyvar(&expected_ty))
                 expected_ty = call_instantiate_type(e, &expected_ty, type_bindings,
                                                     n_type_bindings);
+            /* carrier-fn-param-refused-by-constructor-fn-field: a constructor
+             * binding carries no arg_full_types, so a `(fn ...)` field printed
+             * from its kind as `(fn [] : ?)`; take the field's declared type.
+             * And a fn parameter on the poly carrier is typed ptr<void>, which
+             * names its representation, not its type: print its signature. */
+            if (expected_ty.kind == TY_FN && expected_ty.as.fn.arity == 0 &&
+                !expected_ty.as.fn.arg_full_types && !expected_ty.as.fn.result_full_type &&
+                fn_type.kind == TY_FN && fn_type.as.fn.result_kind == TY_ADT &&
+                !fn_binding->closure_fn_binding && fn_binding->name) {
+                const CtorDef *dcd = elab_lookup_ctor(e, fn_binding->name);
+                if (dcd && dcd->n_fields == fn_type.as.fn.arity && i < dcd->n_fields &&
+                    dcd->fields[i].full_type && dcd->fields[i].full_type->kind == TY_FN)
+                    expected_ty = *dcd->fields[i].full_type;
+            }
             /* PH2.1: Build the type names into owned local buffers via
              * type_print rather than type_name. type_name returns a strdup-ed
              * heap string for composite kinds (handler, union, fn, ...) that no
@@ -11323,8 +11438,17 @@ static Expr *elab_call_fn_inner(Elab *e, const Form *call, Binding *fn_binding) 
             Buf expected_buf; buf_init(&expected_buf);
             type_print(&expected_buf, expected_ty);
             buf_putc(&expected_buf, '\0');
+            Type actual_ty = args[i]->type;
+            {
+                const Expr *av = args[i];
+                while (av && av->kind == EX_ASCRIBE) av = av->as.ascribe_.inner;
+                const Binding *ab = (av && av->kind == EX_VAR) ? av->as.var.binding : NULL;
+                if (actual_ty.kind == TY_PTR_VOID && ab && ab->is_poly_fn &&
+                    ab->poly_type && ab->poly_type->kind == TY_FN)
+                    actual_ty = *ab->poly_type;
+            }
             Buf actual_buf; buf_init(&actual_buf);
-            type_print(&actual_buf, args[i]->type);
+            type_print(&actual_buf, actual_ty);
             buf_putc(&actual_buf, '\0');
             diag_emit_with_code(DIAG_ERROR, args[i]->span, err_code,
                                 "function '%s' arg %u: expected %s, got %s",
@@ -12150,6 +12274,47 @@ static Expr *elab_call_fn_inner(Elab *e, const Form *call, Binding *fn_binding) 
             }
         }
 
+        /* linear-values-without-a-binding-are-not-checked: a fresh ^linear
+         * value written straight into a `^borrow` (or `^unique ^mut`) slot has
+         * no owner -- the callee only borrows it and no binding holds it -- so
+         * nothing can be held to "exactly once" and it is dropped unreleased.
+         * (A Drop type is hoisted and dropped after the call instead; see
+         * hoist_borrowed_closure_args.)  A call of a `(defn ^borrow f ...)` is
+         * not fresh: it is a view of a handle someone else owns, the shape a
+         * re-wrap to the borrower's linear type needs.  The converse holds for
+         * that view: a slot that consumes it would release what it does not
+         * own. */
+        if (fn_type.kind == TY_FN && fn_binding && args[i]) {
+            uint32_t slot = fn_binding->closure_fn_binding ? i + 1 : i;
+            if (slot < fn_type.as.fn.arity) {
+                bool slot_borrows =
+                    FN_ARG_FLAG(fn_type.as.fn, slot, FA_BORROW) ||
+                    FN_ARG_FLAG(fn_type.as.fn, slot, FA_UNIQUE_MUT);
+                if (slot_borrows && elab_fresh_linear_unowned(e, args[i])) {
+                    diag_emit_with_code(DIAG_ERROR, args[i]->span,
+                                        TUR_E0100_LINEAR_DROPPED,
+                                        "linear value of type %s is lent to a "
+                                        "^borrow parameter of '%s' and then dropped "
+                                        "without being consumed -- bind it, lend "
+                                        "it, then consume it (or, if this call "
+                                        "re-wraps a handle another owner holds, "
+                                        "declare the callee (defn ^borrow ...))",
+                                        type_name(args[i]->type),
+                                        fn_binding->name ? fn_binding->name->name : "?");
+                } else if (!slot_borrows && elab_expr_is_borrowed_view(args[i]) &&
+                           args[i]->type.copy_kind == CK_LINEAR) {
+                    diag_emit_with_code(DIAG_ERROR, args[i]->span,
+                                        TUR_E0109_BORROW_PARAM_CONSUMED,
+                                        "borrowed view of type %s cannot be "
+                                        "consumed here -- its function is declared "
+                                        "(defn ^borrow ...), so another owner still "
+                                        "holds the handle; pass it only to a "
+                                        "^borrow parameter",
+                                        type_name(args[i]->type));
+                }
+            }
+        }
+
         /* borrow-param-consumed-in-own-body: a `^borrow` PARAMETER holding a
          * linear or affine value cannot be handed to a slot that consumes it.
          * The caller kept the value (the LB1 rollback below is what lets it),
@@ -12178,9 +12343,12 @@ static Expr *elab_call_fn_inner(Elab *e, const Form *call, Binding *fn_binding) 
                     diag_emit_with_code(DIAG_ERROR, args[i]->span,
                                         TUR_E0109_BORROW_PARAM_CONSUMED,
                                         "borrowed value '%s' cannot be consumed here -- "
-                                        "it is a ^borrow parameter, so the caller still "
-                                        "owns it; pass it only to a ^borrow parameter",
-                                        arg_bb->name->name);
+                                        "it is %s, so %s still owns it; pass it only "
+                                        "to a ^borrow parameter",
+                                        arg_bb->name->name,
+                                        arg_bb->is_param ? "a ^borrow parameter"
+                                                         : "a (defn ^borrow ...) view",
+                                        arg_bb->is_param ? "the caller" : "another owner");
                     return NULL;
                 }
             }
@@ -12211,7 +12379,19 @@ static Expr *elab_call_fn_inner(Elab *e, const Form *call, Binding *fn_binding) 
                 if (fn_borrow_idx < fn_type.as.fn.arity)
                     param_is_borrow = FN_ARG_FLAG(fn_type.as.fn, fn_borrow_idx, FA_BORROW);
             }
-            if (!param_is_unique_mut && !arg_is_unique_mut && !param_is_borrow) {
+            /* byvalue-recursive-shared-copies-leak: a shared view the call
+             * deep-copies (call_arg_needs_spine_clone) is read, not moved --
+             * the callee consumes the copy.  So is one handed to a callee not
+             * inferred yet (call_arg_may_need_spine_clone), whose copy is
+             * decided after Pass 2: if it is not copied then, the parameter
+             * borrows it, lends it, or is one the ownership provenance does
+             * not track -- and nothing frees a view's spine but its owner. */
+            bool spine_cloned = fn_binding &&
+                (fn_binding->nonretain_inferred
+                     ? call_arg_needs_spine_clone(fn_binding, &fn_type, i, args[i])
+                     : call_arg_may_need_spine_clone(fn_binding, args[i]));
+            if (!param_is_unique_mut && !arg_is_unique_mut && !param_is_borrow &&
+                !spine_cloned) {
                 /* byvalue-recursive-adt-boxes-are-never-freed (Residue 1): a
                  * by-value recursive ADT local passed to a callee whose mask
                  * says it does not retain the parameter is LENT, not moved:
@@ -13158,6 +13338,33 @@ static Expr *elab_call_fn_inner(Elab *e, const Form *call, Binding *fn_binding) 
                                              pcf->body);
                     elab_fresh_pin_clone_set(pin_prev);
                 }
+            }
+        }
+    }
+
+    /* byvalue-recursive-shared-copies-leak: clone at the borrow -- see
+     * call_arg_needs_spine_clone.  The arguments sit after the dictionary
+     * arguments when the call was redirected to a dict clone. */
+    if (fn_binding && fwd_nargs >= n_args) {
+        uint32_t off = fwd_nargs - n_args;
+        for (uint32_t i = 0; i < n_args && i < 32; i++) {
+            if (fn_binding->nonretain_inferred) {
+                if (call_arg_needs_spine_clone(fn_binding, &fn_type, i, args[i]))
+                    fwd_args[off + i] = elab_clone_shared_spine(e, args[i]);
+            } else if (fwd_bound == fn_binding &&
+                       call_arg_may_need_spine_clone(fn_binding, args[i])) {
+                if (e->n_pending_spine_clones == e->cap_pending_spine_clones) {
+                    e->cap_pending_spine_clones = e->cap_pending_spine_clones
+                        ? e->cap_pending_spine_clones * 2 : 16;
+                    e->pending_spine_clones = (PendingSpineClone *)realloc(
+                        e->pending_spine_clones,
+                        e->cap_pending_spine_clones * sizeof(PendingSpineClone));
+                    if (!e->pending_spine_clones) { fprintf(stderr, "tur: oom\n"); abort(); }
+                }
+                PendingSpineClone *pc = &e->pending_spine_clones[e->n_pending_spine_clones++];
+                pc->slot = &fwd_args[off + i];
+                pc->fn = fn_binding;
+                pc->param = i;
             }
         }
     }

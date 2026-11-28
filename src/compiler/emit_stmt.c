@@ -111,6 +111,20 @@ void emit_set_stmt(EmitCtx *ctx, Buf *body, const Expr *e) {
             tgt_c = type_c_name(emit_resolve_type(ctx, e->as.set_.target->type));
         char *bv = emit_store_int_ptr_bridge(ctx, tgt_c, v, e->as.set_.value);
         if (bv) { free(v); v = bv; }
+        /* captured-closure-stored-or-returned-as-void-pointer: a closure word
+         * read through `->` (an env capture, a struct field) has no recorded C
+         * type, and an env slot holds it as the int64 carrier.  A fat fn
+         * target is `void *`; the round trip through intptr_t is a no-op when
+         * the slot was already a pointer. */
+        else if (tgt_c && strcmp(tgt_c, "void *") == 0 && e->as.set_.value &&
+                 emit_resolve_type(ctx, e->as.set_.value->type).kind == TY_FN &&
+                 strstr(v, "->") && strncmp(v, "(void *)", 8) != 0) {
+            size_t n = strlen(v) + 32;
+            char *cv = (char *)malloc(n);
+            if (!cv) { fprintf(stderr, "tur: oom\n"); abort(); }
+            snprintf(cv, n, "(void *)(intptr_t)(%s)", v);
+            free(v); v = cv;
+        }
         /* global-mut-cell-of-byvalue-adt-or-fn-emits-bad-c (repro 1): the value
          * is a pass-by-pointer binder -- a match arm binds a recursive-field
          * link as `const T *` (the SR4 borrow) -- and the target is the
@@ -828,6 +842,7 @@ void emit_stmt(EmitCtx *ctx, Buf *body, const Expr *e) {
 
             /* Restore frame state */
             emit_frame_clear_pending_drops(frame_var);
+            emit_frame_flush_panic_exits(ctx, body, frame_var);
             ctx->frame_var = saved_frame;
             free(frame_var);
             return;
@@ -1654,6 +1669,7 @@ void emit_stmt(EmitCtx *ctx, Buf *body, const Expr *e) {
         /* Phase 9: rc<T> + weak<T> as statements */
         case EX_RC_OF:
         case EX_RC_CLONE:
+        case EX_BYVAL_CLONE:
         case EX_RC_PTR:
         case EX_RC_COUNT:
         case EX_RC_FROM_REF:

@@ -224,7 +224,37 @@ is a heap-use-after-free).
 
 ## Found on the way
 
-- [ctor-closure-param-with-scalar-args-refused](../reported/ctor-closure-param-with-scalar-args-refused.md)
+- [ctor-closure-param-with-scalar-args-refused](ctor-closure-param-with-scalar-args-refused.md)
   -- open. A constructor given a closure parameter typed `(fn [int] int)` is
   a type error. The same constructor with `(fn [Ev] int)`, Ev a `defdata`,
   compiles.
+
+## Merged with main's parallel fix (2026-11-28)
+
+`main` fixed this report independently the same day (PR #1494, `e2a4a0b2`),
+with a different rule: `fnfield_value_owned` / `elab_stamp_fnfield_ret` /
+`fnfield_release_shared_takers`. When this branch was merged with `main`, its
+rule above replaced that one, and `main`'s other changes were kept. That
+includes `d3c28f4c`, which boxes a carrier fn parameter into a constructor's
+closure field; `fnfield_closure_is_fresh` treats that box as fresh, since it
+owns nothing.
+
+Two shapes decided the choice, both measured under ASan on the two builds:
+
+- **A closure handed back by a getter**,
+  `(defn get-run [h : H] : (fn [int] int) (.run h))` and
+  `(H (get-run a) 2)` on a `^copy` struct. `main` treated any closure a call
+  returns as the caller's, so the new struct freed `a`'s closure: a
+  heap-use-after-free. Here it is owned only from a `returns_fresh_closure`
+  call, so it leaks instead.
+- **A caller written above a constructor function** that stores its
+  parameter. `main` decides once, at the caller, and it leaked; here the
+  end-of-program pass decides again, and it is freed.
+
+This branch's later work also builds on its rule: forward references, moves,
+env ownership and the owner-struct escape walk.
+
+`main`'s fixtures stay. Its `fnfield-struct-binder-borrowed-closure` was
+renamed `fnfield-struct-binder-takes-closure` (this branch has a fixture of
+that name), and `fnfield-struct-binder-shared-closure` keeps its name.
+

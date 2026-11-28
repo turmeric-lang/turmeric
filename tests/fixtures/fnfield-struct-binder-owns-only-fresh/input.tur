@@ -53,8 +53,8 @@
 
 ;; a constructor function that stores its closure PARAMETER: the caller's
 ;; binder owns the result when the caller handed it a fresh lambda.  (Its
-;; argument type is not `int` for the reason in
-;; docs/reported/ctor-closure-param-with-scalar-args-refused.md.)
+;; argument type was not `int` for the reason in
+;; docs/archive/ctor-closure-param-with-scalar-args-refused.md.)
 (defdata Ev (Tick int))
 (defn tick-n [e : Ev] : int (match e (Tick n) n))
 (defstruct ^copy P [raw : int handler : (fn [Ev] int)])

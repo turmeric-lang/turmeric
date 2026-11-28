@@ -1170,6 +1170,8 @@ const char *emit_fn_return_typedef(const FnDef *fd, const Type *rft);
  * return -- the fn-ptr typedef for a thin body, else the int64_t closure
  * carrier; NULL for non-method / non-fn returns (see emit_core.c). */
 const char *emit_inst_fn_return_carrier(const FnDef *fd, const Type *rft);
+/* ER2: a call through fn binding `b` dispatches fat (emit_expr.c). */
+bool emit_fn_binding_invokes_fat(const Binding *b);
 /* KB-021: arbiter of which struct-valued types may use the int64_t carrier ABI
  * (see emit_core.c). */
 bool type_uses_carrier_abi(Type t);
@@ -1400,6 +1402,17 @@ void emit_frame_note_pending_drops(const char *frame, const struct Expr *e);
 void emit_frame_clear_pending_drops(const char *frame);
 bool emit_frame_has_pending_drops(const EmitCtx *ctx);
 void emit_frame_run_pending_drops(EmitCtx *ctx, Buf *body, const struct Expr *ret);
+/* caught-panic-skips-scope-exit-drops: the same pending drops of one frame,
+ * on a call's panic exit (emit_panic_signal_return). */
+bool emit_frame_has_panic_drops(const EmitCtx *ctx, const char *frame);
+void emit_frame_run_pending_drops_on_panic(EmitCtx *ctx, Buf *body, const char *frame);
+/* > 0 while those drops are emitted: emit_panic_signal_return writes nothing. */
+extern int g_emit_in_panic_exit;
+/* `if (tur_panicking) goto <the scope's shared panic exit>;`, and the
+ * exits themselves, written when the frame's scope closes (every do-emitter
+ * that opens a frame calls the flush before restoring ctx->frame_var). */
+void emit_panic_exit_goto(EmitCtx *ctx, Buf *body, const char *ret_stmt);
+void emit_frame_flush_panic_exits(EmitCtx *ctx, Buf *body, const char *frame);
 char *fresh_defer_thunk(EmitCtx *ctx);
 char *fresh_defer_env(EmitCtx *ctx);
 void register_defer_thunk(EmitCtx *ctx, const char *name, const Expr *body,

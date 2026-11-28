@@ -1029,6 +1029,13 @@ typedef struct Elab {
     struct FnfieldPendingFn  *fnfield_pending_fns;
     struct FnfieldPendingParams *fnfield_pending_params;
     struct FnfieldPendingMove   *fnfield_pending_moves;
+    /* byvalue-recursive-shared-copies-leak: call arguments that may need a
+     * deep spine copy but whose callee was not elaborated yet (a forward or
+     * recursive call: the forward signature carries no parameter types and
+     * the non-retaining mask is not inferred), decided after Pass 2
+     * (elab_resolve_pending_spine_clones). */
+    struct PendingSpineClone *pending_spine_clones;
+    uint32_t          n_pending_spine_clones, cap_pending_spine_clones;
     uint64_t          borrow_clock;
     uint64_t         *borrow_loop_marks;
     uint32_t          n_borrow_loop_marks, cap_borrow_loop_marks;
@@ -2059,12 +2066,23 @@ bool elab_tail_leaves(const Expr *x);
  * first `n` items of a sequence (TUR-E0100); the diagnostic fails the build
  * without unwinding the caller.
  *
- * The same value handed straight to a `^borrow` parameter is NOT reported,
- * though it has no consumer either: a call cannot be told from a re-wrap.
- * `(rows-count (__int->rows h))` casts a handle it does not own to the linear
- * type the borrower wants, and `(set-Pos! (make-write-cap id) ...)` mints a
- * capability token; both are in turmeric-spices, and neither has a consumer
- * to name.  The open report has the measurements. */
+ * The same value handed straight to a `^borrow` parameter is reported too
+ * (elab_call's argument loop).  A re-wrap -- `(rows-count (__int->rows h))`,
+ * casting a handle it does not own to the linear type the borrower wants --
+ * is spelled `(defn ^borrow __int->rows ...)`: elab_expr_is_borrowed_view
+ * answers whether `x` is a call of such a function, a view that is neither
+ * fresh nor consumable. */
+bool elab_expr_is_borrowed_view(const Expr *x);
+/* linear-value-in-a-generic-container-is-not-checked (elab_structs.c): does
+ * a value of `t` hold a linear value?  `t` is linear, or applies a struct or
+ * data type to a linear argument whose parameter reaches a field --
+ * `(Option H)`, `(Result H E)`, `(Duo H)`.  A binding of such a type is
+ * linear (Binding.is_linear); the type's copy_kind, which codegen reads, is
+ * left alone.  elab_check_linear_phantom_slot reports TUR-E0110 for a linear
+ * argument to a parameter that reaches no field (`(Vec H)`), naming the
+ * value as `what`; false when it did. */
+bool ty_carries_linear(Type t);
+bool elab_check_linear_phantom_slot(const Type *t, Span span, const char *what);
 bool elab_fresh_linear_unowned(Elab *e, const Expr *x);
 void elab_note_discarded_linear(Elab *e, Expr *const *items, uint32_t n);
 uint32_t linear_state_snapshot_bindings(const Scope *scope,
@@ -2193,6 +2211,9 @@ Expr *elab_coerce_to_any_return(Elab *e, Expr *value);
  * holds); clone a shared view's rc fields where it becomes an owner. */
 const AdtDef *elab_rc_product_adt(Type t);
 bool elab_expr_is_shared_view(const Expr *x);
+/* byvalue-recursive-shared-copies-leak: `(let [__shs v] <deep copy of __shs>)`
+ * for a shared view `v` of a clonable by-value recursive ADT (elab_forms.c). */
+Expr *elab_clone_shared_spine(Elab *e, Expr *v);
 Expr *elab_clone_shared_rc_product(Elab *e, Expr *v, bool *had_shared);
 Expr *elab_own_byval_copy(Elab *e, Expr *v, Binding *local);
 /* cps-coloring-walk-has-no-arm-for-union-inject: hoist a control-bearing
@@ -2421,6 +2442,15 @@ typedef struct BorrowPendingWrite {
     Span           span;
     const char    *what;        /* "`x`" or "`.f` of `x`" (arena) */
 } BorrowPendingWrite;
+typedef struct PendingSpineClone {
+    Expr          **slot;      /* the argument's slot in the call node */
+    Binding        *fn;        /* the callee */
+    uint32_t        param;     /* the callee's parameter index */
+} PendingSpineClone;
+/* byvalue-recursive-shared-copies-leak: the forward half of clone at the
+ * borrow (elab_call.c). */
+void elab_resolve_pending_spine_clones(Elab *e);
+
 typedef struct NonretainPending {
     Binding        *fn;        /* the function whose bits may be too low */
     Binding *const *params;

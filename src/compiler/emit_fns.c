@@ -1890,6 +1890,7 @@ static void emit_tail_drop_hoist_do(EmitCtx *ctx, Buf *body, const Expr *fn_e,
     for (uint32_t i = (uint32_t)last + 1; i < e->as.do_.n; i++)
         emit_frame_push_defer(ctx, body, frame_var, e->as.do_.items[i]);
     emit_tail(ctx, body, fn_e, fd, e->as.do_.items[last], result_kind, is_main);
+    emit_frame_flush_panic_exits(ctx, body, frame_var);
     ctx->frame_var = saved_frame;
     free(frame_var);
 }
@@ -2274,6 +2275,22 @@ static void emit_tail(EmitCtx *ctx, Buf *body, const Expr *fn_e, FnDef *fd,
         }
         default:
             break;
+    }
+
+    /* The panic leaf rule above, for any other `!`-typed tail -- a `do` that
+     * opens a frame to hold a drop registered ahead of a panicking arm
+     * (elab_branch_with_scope_drop, caught-panic-skips-scope-exit-drops) has
+     * no value to spell either. */
+    if (e->type.kind == TY_NEVER && !ctx->tail_void && ctx->current_fn_ret_ctype &&
+        strcmp(ctx->current_fn_ret_ctype, "void") != 0) {
+        char *z = emit_c_zero_of(ctx->current_fn_ret_ctype);
+        if (z) {
+            emit_stmt(ctx, body, e);
+            indent_buf(body, ctx->indent);
+            buf_printf(body, "return %s;\n", z);
+            free(z);
+            return;
+        }
     }
 
     /* void-self-tail-call-not-lowered: a leaf of a `: nil` body is a
@@ -5271,6 +5288,15 @@ static void emit_fn_return_spelling(EmitCtx *ctx, Buf *out, const Expr *fn_e,
          * implicit conversion that discards `const` (-Wdiscarded-qualifiers).
          * Spell the cast the explicit `(:: s Rid)` ascription already emits. */
         buf_printf(out, "return (void *)(%s);\n", ret_val);
+    } else if (ret_ctype && strcmp(ret_ctype, "void *") == 0 && tail_e && ret_val &&
+               emit_resolve_type(ctx, tail_e->type).kind == TY_FN &&
+               (strncmp(ret_val, "(int64_t)", 9) == 0 ||
+                (ret_val_ct && strcmp(ret_val_ct, "int64_t") == 0))) {
+        /* captured-closure-stored-or-returned-as-void-pointer: a closure word
+         * read out of a struct field or an env is the int64 carrier, and a
+         * fn-typed result is `void *`.  Same word; spell the conversion, as
+         * the other carrier-to-pointer sites do. */
+        buf_printf(out, "return (void *)(intptr_t)(%s);\n", ret_val);
     } else {
         buf_printf(out, "return %s;\n", ret_val);
     }
@@ -6101,6 +6127,16 @@ static void emit_fn_def_body(EmitCtx *ctx, Buf *file, const Expr *e) {
     }
     const char *saved_current_fn_ret_ctype = ctx->current_fn_ret_ctype;
     ctx->current_fn_ret_ctype = current_fn_ret_ctype_eff;
+    /* docs/archive/notebook-cells-cannot-call-inline-c-spices.md (the
+     * --shared bugs): a tail call left unhoisted
+     * re-notes its return type for the `return` that consumes it, and nothing
+     * after the body clears it -- so the first direct call of the NEXT
+     * function whose callee has no forward-declaration entry (one declared
+     * only in an imported module's header) named its temp with the previous
+     * function's result type.  plot's `--shared` image: a defaulted
+     * `frame-marks` body's `(no-frame-marks)` temp spelled `tur_adt_Vec__cstr *`
+     * after the instance's `legend-labels` tail-called a `(Vec cstr)` helper. */
+    ctx->call_ret_note[0] = '\0';
     bool saved_in_user_main = ctx->in_user_main;
     ctx->in_user_main = is_main_check;
     /* byval-spine-drop-past-early-exit: see EmitCtx.current_fn_spine_drop_safe.

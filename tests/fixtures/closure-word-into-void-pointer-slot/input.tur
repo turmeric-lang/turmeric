@@ -1,0 +1,26 @@
+;; captured-closure-stored-or-returned-as-void-pointer: a closure word read out
+;; of an env capture or a struct field is the int64 carrier, and a fat fn slot
+;; -- a fn-typed global, a fn-typed result -- is `void *`.  The store and the
+;; return each spell the conversion now; they were -Wint-conversion, a hard
+;; error on gcc 14 / clang 15+.
+(defstruct Holder [run : (fn [int] int)  tag : int])
+(defn zero [x : int] : int 0)
+(def ^mut kept : (fn [int] int) zero)
+;; a captured closure `set!` into a fn-typed global
+(defn stash-step [k : int] : (fn [] int)
+  (let [step (fn [x : int] : int (* x k))]
+    (fn [] : int (do (set! kept step) 0))))
+;; a lambda whose fn-typed result is a captured struct's closure field
+(defn get-run [k : int] : (fn [] (fn [int] int))
+  (let [h (Holder (fn [x : int] : int (- x k)) 1)]
+    (fn [] : (fn [int] int) (.run h))))
+;; a defn whose fn-typed result is its parameter's closure field
+(defn run-of [h : Holder] : (fn [int] int) (.run h))
+(defn main [] : int
+  ((stash-step 4))
+  (println (kept 2))
+  (println (((get-run 5)) 10))
+  (let [k 7
+        h (Holder (fn [x : int] : int (+ x k)) 2)]
+    (println ((run-of h) 1)))
+  0)

@@ -1,0 +1,17 @@
+;; A closure a getter hands back belongs to the struct it was read from.  `b`
+;; stores `a`'s closure through `get-run`; it must not free it, since `a` is
+;; called afterwards.  (main's first fix for
+;; fnfield-struct-binder-frees-borrowed-closure took any call's closure as the
+;; caller's, and this was a heap-use-after-free.)
+;;
+;; Nothing frees it now, so it leaks (`known-leak`): see
+;; docs/reported/let-bound-closure-shared-with-fnfield-struct-leaks.md.
+(defstruct ^copy H [run : (fn [int] int)  tag : int])
+(defn get-run [h : H] : (fn [int] int) (.run h))
+(defn main [] : int
+  (let [k 3
+        a (H (fn [x : int] : int (+ x k)) 1)]
+    (let [b (H (get-run a) 2)]
+      (println ((.run b) 1)))
+    (println ((.run a) 10)))
+  0)

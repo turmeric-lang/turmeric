@@ -1,5 +1,16 @@
 # A captured closure stored into a fn-typed global, or a closure field returned, is an int-to-pointer conversion
 
+**Status: RESOLVED 2026-11-28.** Both stores spell the conversion now. A
+fn-typed result whose value is spelled as the int64 carrier returns
+`(void *)(intptr_t)(...)` (`emit_fn_return_spelling`,
+`src/compiler/emit_fns.c`); that covers the lambda below and a plain defn
+returning its parameter's closure field, `(defn run-of [h : Holder] : (fn [int]
+int) (.run h))`, which warned the same way. A `set!` into a `void *` fn slot
+of a closure word read through `->` casts it the same way
+(`emit_set_stmt`, `src/compiler/emit_stmt.c`). Pinned by
+`tests/fixtures/closure-word-into-void-pointer-slot`. Kept as filed below.
+
+
 **Severity: medium (a C build failure on gcc 14 / clang 15+, where
 `-Wint-conversion` is an error; a warning, and the right answer, on older
 toolchains).** Inside a lambda, a closure word read out of the env or out of a

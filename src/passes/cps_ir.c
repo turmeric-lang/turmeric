@@ -582,6 +582,7 @@ static const char *cps_form_name(const Expr *e) {
         case EX_FN_TO_FAT:     return "EX_FN_TO_FAT";
         case EX_POLY_WRAP:     return "EX_POLY_WRAP";
         case EX_POLY_TO_FAT:   return "EX_POLY_TO_FAT";
+        case EX_BYVAL_CLONE:   return "EX_BYVAL_CLONE";
         case EX_WHILE:         return "EX_WHILE";
         case EX_PANIC:         return "EX_PANIC";
         case EX_CONS_LIST:     return "EX_CONS_LIST";
@@ -1012,6 +1013,7 @@ static const Expr *owning_operand(const Expr *e) {
     switch (e->kind) {
         case EX_RC_OF:    return e->as.rc_of_.expr;
         case EX_RC_CLONE: return e->as.rc_clone_.expr;
+        case EX_BYVAL_CLONE: return e->as.byval_clone_.expr;
         case EX_RC_DROP:  return e->as.rc_drop_.expr;
         case EX_RC_COUNT: return e->as.rc_count_.expr;
         case EX_RC_PTR:   return e->as.rc_ptr_.expr;
@@ -1082,6 +1084,7 @@ static bool operand_uses_control(const Expr *e) {
             return false;
         case EX_RC_OF:    return operand_uses_control(e->as.rc_of_.expr);
         case EX_RC_CLONE: return operand_uses_control(e->as.rc_clone_.expr);
+        case EX_BYVAL_CLONE: return operand_uses_control(e->as.byval_clone_.expr);
         case EX_RC_DROP:  return operand_uses_control(e->as.rc_drop_.expr);
         case EX_RC_COUNT: return operand_uses_control(e->as.rc_count_.expr);
         case EX_RC_PTR:   return operand_uses_control(e->as.rc_ptr_.expr);
@@ -2572,6 +2575,7 @@ static bool safe_to_delegate(CpsB *b, const Expr *e) {
          * direct emitter -- which also resolves the monomorphized ctor name. */
         case EX_RC_OF:    return safe_to_delegate(b, e->as.rc_of_.expr);
         case EX_RC_CLONE: return safe_to_delegate(b, e->as.rc_clone_.expr);
+        case EX_BYVAL_CLONE: return safe_to_delegate(b, e->as.byval_clone_.expr);
         case EX_RC_DROP:  return safe_to_delegate(b, e->as.rc_drop_.expr);
         case EX_RC_COUNT: return safe_to_delegate(b, e->as.rc_count_.expr);
         case EX_RC_PTR:   return safe_to_delegate(b, e->as.rc_ptr_.expr);
@@ -3242,6 +3246,7 @@ static bool item_has_control(const Expr *e) {
             return false;
         case EX_RC_OF:    return item_has_control(e->as.rc_of_.expr);
         case EX_RC_CLONE: return item_has_control(e->as.rc_clone_.expr);
+        case EX_BYVAL_CLONE: return item_has_control(e->as.byval_clone_.expr);
         case EX_RC_DROP:  return item_has_control(e->as.rc_drop_.expr);
         case EX_REINTERPRET: return item_has_control(e->as.reinterpret_.expr);
         /* Nested fn definitions are call-graph boundaries. */
@@ -3342,6 +3347,7 @@ static bool expr_has_unsafe_control(const Expr *e) {
             return false;
         case EX_RC_OF:    return expr_has_unsafe_control(e->as.rc_of_.expr);
         case EX_RC_CLONE: return expr_has_unsafe_control(e->as.rc_clone_.expr);
+        case EX_BYVAL_CLONE: return expr_has_unsafe_control(e->as.byval_clone_.expr);
         case EX_RC_DROP:  return expr_has_unsafe_control(e->as.rc_drop_.expr);
         case EX_RC_COUNT: return expr_has_unsafe_control(e->as.rc_count_.expr);
         case EX_RC_PTR:   return expr_has_unsafe_control(e->as.rc_ptr_.expr);
@@ -3402,6 +3408,7 @@ static bool expr_refs_binding(const Expr *e, uint32_t bid) {
             return false;
         case EX_RC_OF:    return expr_refs_binding(e->as.rc_of_.expr, bid);
         case EX_RC_CLONE: return expr_refs_binding(e->as.rc_clone_.expr, bid);
+        case EX_BYVAL_CLONE: return expr_refs_binding(e->as.byval_clone_.expr, bid);
         case EX_RC_DROP:  return expr_refs_binding(e->as.rc_drop_.expr, bid);
         case EX_REINTERPRET: return expr_refs_binding(e->as.reinterpret_.expr, bid);
         case EX_SHIFT:
@@ -4261,6 +4268,8 @@ static const Type *fn_alias_sig(const Binding *b);   /* fwd */
  * all: no perform / handle / shift / resume, no colored call.  The spawn's
  * own `await` is fine: it resumes once, after the spawn. */
 void emit_let_mark_spawn_owned_one(const Expr *e, uint32_t i);   /* emit_expr.c */
+bool emit_let_try_spawn_copy(const Expr *e, uint32_t i,
+                             bool (*freeable)(const Expr *, uint32_t));   /* emit_expr.c */
 typedef struct { CpsB *b; bool bad; } SpawnScopeUd;
 static bool spawn_scope_visit(const Expr *c, void *ud);
 static void spawn_scope_walk(const Expr *x, SpawnScopeUd *u) {
@@ -4304,6 +4313,15 @@ static void cps_let_mark_spawn_owned(CpsB *b, const Expr *let) {
             spawn_scope_walk(let->as.let_.bindings[j].init, &u);
         spawn_scope_walk(let->as.let_.body, &u);
         if (!u.bad) emit_let_mark_spawn_owned_one(let, i);
+        /* async-capturing-body-env-never-freed: spawned in a way no one
+         * spawn may own (more than once, some spawn not awaited) -- each
+         * spawn runs a copy of the box when a byte copy is a whole env, and
+         * the reap below takes the original.  A continuation resumed twice
+         * re-runs a spawn on a copy of its own, and the reap is this
+         * backend's, which every resume the entry sees runs before. */
+        const Binding *lb = let->as.let_.bindings[i].binding;
+        if (lb && !lb->spawn_owns_env)
+            (void)emit_let_try_spawn_copy(let, i, cps_closure_env_freeable);
     }
 }
 
@@ -5089,13 +5107,30 @@ static CTerm *build_loop(CpsB *b, Expr *e, CVar x, CTerm *rest) {
      * (`join_mode` below): the helper delivers unit to the join, which the
      * emitter lifts as an escaping-join resume-frame, and every carried var
      * becomes a shared cell so the code after the loop reads its final value. */
+    /* Loop-carried vars = the ^mut set! targets (excluding loop-body locals).
+     * Computed before the shape choice: the result-variable shape needs the
+     * delivered var to be carried (cps-while-then-uncarried-var-result-evicts). */
+    const Binding *locals[64]; uint32_t n_locals = 0;
+    loop_collect_let_binders(body, locals, &n_locals, 64);
+    const Binding *vars[16]; uint32_t nv = 0;
+    if (!loop_collect_carried(body, locals, n_locals, vars, &nv, 16)) LOOP_REJECT();
+    if (nv > 16) LOOP_REJECT();
+    if (b->loop_depth) LOOP_REJECT();   /* nested loops: out of subset */
+
     const Binding *result_bd = NULL;
     bool unit_exit = false;
     bool join_mode = false;
     CKont rk;
+    /* cps-while-then-uncarried-var-result-evicts: a bare variable after the
+     * loop that the loop never sets (a parameter returned after the loop) is
+     * not the result-variable shape -- the helper has no param or cell for it.
+     * It is ordinary code after the loop, so it takes the join below. */
+    bool var_is_carried = rest->kind == CT_APPCONT &&
+        rest->as.appcont.v.kind == CA_VAR && rest->as.appcont.v.var &&
+        loop_idx(vars, nv, rest->as.appcont.v.var) >= 0;
     if (rest->kind == CT_APPCONT &&
         (rest->as.appcont.kont.kind == KK_RET || rest->as.appcont.kont.kind == KK_PROMPT) &&
-        ((rest->as.appcont.v.kind == CA_VAR && rest->as.appcont.v.var) ||
+        ((rest->as.appcont.v.kind == CA_VAR && var_is_carried) ||
          rest->as.appcont.v.kind == CA_UNIT ||
          (rest->as.appcont.v.kind == CA_CVAR && rest->as.appcont.v.cvar_id == x.id))) {
         rk = rest->as.appcont.kont;
@@ -5120,14 +5155,6 @@ static CTerm *build_loop(CpsB *b, Expr *e, CVar x, CTerm *rest) {
         j.name = arena_strdup(b->a, "j", 1);
         rk = kont_var(j);
     }
-
-    /* Loop-carried vars = the ^mut set! targets (excluding loop-body locals). */
-    const Binding *locals[64]; uint32_t n_locals = 0;
-    loop_collect_let_binders(body, locals, &n_locals, 64);
-    const Binding *vars[16]; uint32_t nv = 0;
-    if (!loop_collect_carried(body, locals, n_locals, vars, &nv, 16)) LOOP_REJECT();
-    if (nv > 16) LOOP_REJECT();
-    if (b->loop_depth) LOOP_REJECT();   /* nested loops: out of subset */
 
     /* Soundness guard: reads resolve to loop-entry versions; unconditional single
      * set per carried var. */
