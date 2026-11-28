@@ -12,6 +12,7 @@ bool expr_subtree_has_inline_c(const Expr *e);
 bool fnfield_struct_escapes(const Expr *scope, const Binding *h, const Expr *ignore);
 void fnfield_struct_param_uses(const Expr *body, const Binding *p,
                                bool *reads, bool *result_only);
+bool fnfield_struct_leaves_only_as_result(const Expr *body, const Binding *h);
 bool expr_contains_inline_c_block(const Expr *e);
 bool closure_let_binding_escapes(const Expr *let, uint32_t idx);
 bool closure_let_binding_escapes_reaped(const Expr *let, uint32_t idx);
@@ -632,11 +633,8 @@ static bool fnfield_fresh_walk(const Expr *e, bool tail, Binding **params,
              * result may keep them -- `(set! saved (.handler h))` before
              * returning `h` would leave `saved` holding what the caller
              * frees. */
-            if (fn_body) {
-                bool reads = false, result_only = false;
-                fnfield_struct_param_uses(fn_body, b, &reads, &result_only);
-                if (!result_only) return false;
-            }
+            if (fn_body && !fnfield_struct_leaves_only_as_result(fn_body, b))
+                return false;
             if (!fnfield_struct_is_copy(b->type)) return true;
             return tail && !b->drops_fn_fields;
         }
@@ -684,6 +682,114 @@ static bool fnfield_fresh_walk(const Expr *e, bool tail, Binding **params,
         default:
             return false;
     }
+}
+
+/* let-bound-closure-shared-with-fnfield-struct-leaks: does constructor call
+ * `c` hold closure parameter `p` in a boxed fn-field, directly or through a
+ * fresh fat box over it? */
+static bool fnfield_ctor_holds_param(const Expr *c, const Binding *p) {
+    while (c && c->kind == EX_ASCRIBE) c = c->as.ascribe_.inner;
+    if (!c || c->kind != EX_CALL || !c->as.call_.ctor) return false;
+    const CtorDef *ctor = c->as.call_.ctor;
+    const AdtDef *ad = elab_byval_drop_adt(c->type);
+    if (!ad || ad->ctors[0] != ctor || c->as.call_.n_args != ctor->n_fields)
+        return false;
+    for (uint32_t fi = 0; fi < ctor->n_fields; fi++) {
+        if (!elab_field_is_boxed_fnfield(ctor, fi)) continue;
+        const Expr *a = c->as.call_.args[fi];
+        while (a) {
+            if (a->kind == EX_ASCRIBE) a = a->as.ascribe_.inner;
+            else if (a->kind == EX_POLY_TO_FAT) a = a->as.poly_to_fat_.inner;
+            else if (a->kind == EX_POLY_WRAP) a = a->as.poly_wrap_.inner;
+            else break;
+        }
+        if (a && a->kind == EX_VAR && a->as.var.binding == p) return true;
+    }
+    return false;
+}
+typedef struct { const Binding *b; const Expr *init; } FnfieldFindInit;
+static bool fnfield_find_init_visit(const Expr *x, void *ud) {
+    FnfieldFindInit *f = (FnfieldFindInit *)ud;
+    if (!x) return false;
+    if (x->kind == EX_LET || x->kind == EX_LETREC)
+        for (uint32_t i = 0; i < x->as.let_.n; i++)
+            if (x->as.let_.bindings[i].binding == f->b) {
+                f->init = x->as.let_.bindings[i].init;
+                return true;
+            }
+    return cps_visit_children(x, fnfield_find_init_visit, ud);
+}
+/* Is a tail value of `body` the struct holding `p`: a constructor call, or a
+ * local bound to one that leaves only as the result? */
+static bool fnfield_tail_holds_param(const Expr *t, const Binding *p,
+                                     const Expr *body, int depth) {
+    if (!t || depth > 64) return false;
+    switch (t->kind) {
+        case EX_ASCRIBE:
+            return fnfield_tail_holds_param(t->as.ascribe_.inner, p, body, depth + 1);
+        case EX_DO:
+            return t->as.do_.n > 0 &&
+                   fnfield_tail_holds_param(t->as.do_.items[t->as.do_.n - 1], p,
+                                            body, depth + 1);
+        case EX_LET:
+        case EX_LETREC:
+            return fnfield_tail_holds_param(t->as.let_.body, p, body, depth + 1);
+        case EX_IF:
+            return fnfield_tail_holds_param(t->as.if_.then_, p, body, depth + 1) ||
+                   fnfield_tail_holds_param(t->as.if_.else_or_null, p, body, depth + 1);
+        case EX_MATCH:
+            for (uint32_t i = 0; i < t->as.match_.n_arms; i++)
+                if (fnfield_tail_holds_param(t->as.match_.arms[i].body, p, body,
+                                             depth + 1))
+                    return true;
+            return false;
+        case EX_CALL: {
+            if (t->as.call_.ctor) return fnfield_ctor_holds_param(t, p);
+            /* `(defn wrap-wrap [f] (wrap f))`: handed on to a function whose
+             * result holds it the same way. */
+            const Binding *fb = t->as.call_.fn_binding;
+            if (!fb || t->as.call_.fn_expr || t->as.call_.dict_arg ||
+                !fb->fnfield_ret_param_mask)
+                return false;
+            for (uint32_t i = 0; i < t->as.call_.n_args && i < 32; i++) {
+                if (!(fb->fnfield_ret_param_mask & (1u << i))) continue;
+                const Expr *a = t->as.call_.args[i];
+                while (a) {
+                    if (a->kind == EX_ASCRIBE) a = a->as.ascribe_.inner;
+                    else if (a->kind == EX_POLY_WRAP) a = a->as.poly_wrap_.inner;
+                    else break;
+                }
+                if (a && a->kind == EX_VAR && a->as.var.binding == p) return true;
+            }
+            return false;
+        }
+        case EX_VAR: {
+            const Binding *h = t->as.var.binding;
+            if (!h || h->is_param || h->is_global || h->is_mut) return false;
+            FnfieldFindInit f = { h, NULL };
+            fnfield_find_init_visit(body, &f);
+            if (!f.init || !fnfield_ctor_holds_param(f.init, p)) return false;
+            return fnfield_struct_leaves_only_as_result(body, h);
+        }
+        default:
+            return false;
+    }
+}
+/* Binding.fnfield_ret_param_mask for a body over `params`. */
+static uint32_t fnfield_ret_param_mask_of(Binding **params, uint32_t n_params,
+                                          const Expr *body) {
+    if (!params || !body || expr_contains_inline_c_block(body)) return 0;
+    uint32_t m = 0;
+    for (uint32_t i = 0; i < n_params && i < 32; i++) {
+        const Binding *p = params[i];
+        /* a closure parameter: fn-typed, or the poly carrier one rides */
+        if (!p || p->is_mut || !(p->type.kind == TY_FN || p->is_poly_fn)) continue;
+        FnfieldUseUd u = { p, 0 };
+        fnfield_use_visit(body, &u);
+        if (u.n != 1) continue;
+        if (fnfield_tail_holds_param(body, p, body, 0)) m |= 1u << i;
+    }
+    return m;
 }
 
 bool elab_fnfield_init_is_fresh(const Expr *init) {
@@ -737,6 +843,7 @@ void elab_stamp_fnfield_freshness(Elab *e, Binding *b, Binding **params,
     if (!b) return;
     b->returns_fresh_fnfield = false;
     b->fresh_fnfield_via_param_mask = 0;
+    b->fnfield_ret_param_mask = 0;
     if (b->type.kind != TY_FN || !b->type.as.fn.result_full_type ||
         !elab_type_owns_boxed_fnfield(*b->type.as.fn.result_full_type))
         return;
@@ -752,6 +859,7 @@ void elab_stamp_fnfield_freshness(Elab *e, Binding *b, Binding **params,
     }
     b->returns_fresh_fnfield = fresh && need == 0;
     b->fresh_fnfield_via_param_mask = fresh ? need : 0;
+    b->fnfield_ret_param_mask = fnfield_ret_param_mask_of(params, n_params, body);
     if (e && e->arena && body) {
         FnfieldPendingFn *n =
             (FnfieldPendingFn *)arena_alloc(e->arena, sizeof(FnfieldPendingFn));
@@ -1190,6 +1298,20 @@ static void fnfield_resolve_ownership(FnfieldPendingLet *lets, FnfieldPendingFn 
         for (FnfieldPendingLet *l = lets; l; l = l->next)
             l->b->fnfield_owner = l->eager_owner;
         return;
+    }
+    /* Binding.fnfield_ret_param_mask, once the masks it reads have settled;
+     * a caller of a constructor function reads the callee's bits, so repeat
+     * until no bit moves. */
+    for (int r = 0; r < 64; r++) {
+        bool moved = false;
+        for (FnfieldPendingFn *f = fns; f; f = f->next) {
+            uint32_t m = fnfield_ret_param_mask_of(f->params, f->n_params, f->body);
+            if (m != f->b->fnfield_ret_param_mask) {
+                f->b->fnfield_ret_param_mask = m;
+                moved = true;
+            }
+        }
+        if (!moved) break;
     }
     for (FnfieldPendingLet *l = lets; l; l = l->next) {
         if (l->eager_owner) l->b->fnfield_owner = true;
@@ -6510,6 +6632,36 @@ Expr *elab_set(Elab *e, const Form *call) {
      * compare the call's carrier `int` against the cell's `A` and refuse it. */
     if (b->type.kind == TY_TYVAR)
         value = let_bridge_sig_tyvar_result(e, value);
+    /* fn-param-set-into-fn-global-fails-cc: a closure parameter rides the
+     * two-word poly carrier (`tur_poly_fn_t`), and a fn-typed global or
+     * closure cell holds the one-word fat handle, so `(set! keep f)` emitted a
+     * struct-to-pointer assignment cc refused.  Box it into a fat handle, as a
+     * constructor's fn-field argument is (EX_POLY_TO_FAT, typed with the
+     * target's signature): the box's drop header is NULL, so it holds the
+     * caller's closure without owning it. */
+    if (b->type.kind == TY_FN && b->type.as.fn.boxed && !b->type.as.fn.cfnptr &&
+        !b->is_poly_fn) {
+        const Expr *pv = value;
+        while (pv && pv->kind == EX_ASCRIBE) pv = pv->as.ascribe_.inner;
+        const Binding *pb = (pv && pv->kind == EX_VAR) ? pv->as.var.binding : NULL;
+        if (pb && pb->is_poly_fn && pb->poly_type && pb->poly_type->kind == TY_FN &&
+            !pb->poly_type->as.fn.cfnptr &&
+            pb->poly_type->as.fn.arity <= TUR_FAT_SHIM_MAX_ARITY &&
+            pb->poly_type->as.fn.arity == b->type.as.fn.arity &&
+            pb->poly_type->as.fn.result_kind == b->type.as.fn.result_kind) {
+            bool kinds_ok = true;
+            for (uint32_t k = 0; k < b->type.as.fn.arity && kinds_ok; k++)
+                kinds_ok = b->type.as.fn.arg_kinds[k] == pb->poly_type->as.fn.arg_kinds[k];
+            if (kinds_ok) {
+                Type *bt = (Type *)arena_alloc(e->arena, sizeof(Type));
+                *bt = b->type;
+                Expr *conv = expr_new(e->arena, EX_POLY_TO_FAT, *bt, value->span);
+                conv->as.poly_to_fat_.inner = value;
+                conv->as.poly_to_fat_.sink_fn_type = bt;
+                value = conv;
+            }
+        }
+    }
     if (!type_eq(value->type, b->type)) {
         diag_emit(DIAG_ERROR, value->span,
                   "set!: value type %s does not match binding type %s",

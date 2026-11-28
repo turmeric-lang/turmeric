@@ -5,7 +5,7 @@
 ;; caller's, and this was a heap-use-after-free.)
 ;;
 ;; Nothing frees it now, so it leaks (`known-leak`): see
-;; docs/reported/let-bound-closure-shared-with-fnfield-struct-leaks.md.
+;; docs/reported/fnfield-getter-closure-has-no-owner.md.
 (defstruct ^copy H [run : (fn [int] int)  tag : int])
 (defn get-run [h : H] : (fn [int] int) (.run h))
 (defn main [] : int

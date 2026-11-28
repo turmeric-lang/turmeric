@@ -1417,14 +1417,21 @@ static bool esc_alias_struct_init(EscAlias *a, const Binding *lb, const Expr *in
      * out of it and kept that before returning the struct. */
     if (!c->as.call_.ctor) {
         const Binding *fb = c->as.call_.fn_binding;
-        uint32_t m = fb ? fb->fresh_fnfield_via_param_mask : 0;
+        /* ...or holds it through a fresh fat box over it
+         * (Binding.fnfield_ret_param_mask). */
+        uint32_t m = fb ? (fb->fresh_fnfield_via_param_mask |
+                           fb->fnfield_ret_param_mask) : 0;
         if (!m || fb->type.kind != TY_FN || !fb->type.as.fn.arg_kinds ||
             !call_dispatch_is_static(c))
             return false;
+        /* fnfield_ret_param_mask bits are closure parameters by
+         * construction (a poly carrier one included); the other mask's bits
+         * are checked to be fn-typed. */
+        const uint32_t rm = fb ? fb->fnfield_ret_param_mask : 0;
         bool hit = false;
         for (uint32_t i = 0; i < c->as.call_.n_args && i < 32; i++)
             if ((m & (1u << i)) && i < fb->type.as.fn.arity &&
-                fb->type.as.fn.arg_kinds[i] == TY_FN &&
+                ((rm & (1u << i)) || fb->type.as.fn.arg_kinds[i] == TY_FN) &&
                 esc_alias_names_b(a, c->as.call_.args[i]))
                 hit = true;
         if (!hit) return false;
@@ -1432,7 +1439,8 @@ static bool esc_alias_struct_init(EscAlias *a, const Binding *lb, const Expr *in
         for (uint32_t i = 0; i < c->as.call_.n_args; i++) {
             const Expr *arg = c->as.call_.args[i];
             if (i < 32 && (m & (1u << i)) && i < fb->type.as.fn.arity &&
-                fb->type.as.fn.arg_kinds[i] == TY_FN && esc_alias_names_b(a, arg))
+                ((rm & (1u << i)) || fb->type.as.fn.arg_kinds[i] == TY_FN) &&
+                esc_alias_names_b(a, arg))
                 continue;
             if (!arg) continue;
             if ((size_t)*spp >= *capp) {
@@ -2382,6 +2390,20 @@ void fnfield_struct_param_uses(const Expr *body, const Binding *p,
     *result_only = !fnfield_struct_escapes(body, p, NULL);
     g_esc_tails = NULL;
     g_esc_n_tails = 0;
+}
+
+/* fnfield-read-out-of-owning-struct-freed-with-it: does closure-owning struct
+ * local `h` leave `body` only as its result?  A `perform` is no escape here:
+ * a resume that re-runs the tail hands the same struct back again, and which
+ * owner frees it once is the drop's concern (the CPS reap list), not where
+ * the closure goes. */
+bool fnfield_struct_leaves_only_as_result(const Expr *body, const Binding *h) {
+    bool save = g_esc_perform_ok;
+    g_esc_perform_ok = true;
+    bool reads = false, result_only = false;
+    fnfield_struct_param_uses(body, h, &reads, &result_only);
+    g_esc_perform_ok = save;
+    return result_only;
 }
 
 bool closure_let_binding_escapes_reaped(const Expr *let, uint32_t idx) {

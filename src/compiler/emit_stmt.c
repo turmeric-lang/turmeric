@@ -111,14 +111,17 @@ void emit_set_stmt(EmitCtx *ctx, Buf *body, const Expr *e) {
             tgt_c = type_c_name(emit_resolve_type(ctx, e->as.set_.target->type));
         char *bv = emit_store_int_ptr_bridge(ctx, tgt_c, v, e->as.set_.value);
         if (bv) { free(v); v = bv; }
-        /* captured-closure-stored-or-returned-as-void-pointer: a closure word
-         * read through `->` (an env capture, a struct field) has no recorded C
-         * type, and an env slot holds it as the int64 carrier.  A fat fn
-         * target is `void *`; the round trip through intptr_t is a no-op when
-         * the slot was already a pointer. */
-        else if (tgt_c && strcmp(tgt_c, "void *") == 0 && e->as.set_.value &&
-                 emit_resolve_type(ctx, e->as.set_.value->type).kind == TY_FN &&
-                 strstr(v, "->") && strncmp(v, "(void *)", 8) != 0) {
+        /* fn-param-set-into-fn-global-fails-cc: a closure stored into a fat
+         * (`void *`) global arrives as the int64 carrier when it is read out
+         * of a lambda's env (`__env->f`), which the bridge above cannot see
+         * past -- `-Wint-conversion`, an error under GCC 14.  Spell the store
+         * through intptr_t: a no-op for a value that is already the pointer. */
+        else if (e->as.set_.target && e->as.set_.target->is_global &&
+                 e->as.set_.target->type.kind == TY_FN &&
+                 e->as.set_.target->type.as.fn.boxed &&
+                 tgt_c && strcmp(tgt_c, "void *") == 0 &&
+                 e->as.set_.value && e->as.set_.value->type.kind == TY_FN &&
+                 strncmp(v, "(void *)", 8) != 0) {
             size_t n = strlen(v) + 32;
             char *cv = (char *)malloc(n);
             if (!cv) { fprintf(stderr, "tur: oom\n"); abort(); }

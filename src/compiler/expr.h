@@ -617,6 +617,15 @@ struct Binding {
      * function not yet elaborated, which is a leak, never a double free. */
     bool          returns_fresh_fnfield;
     uint32_t      fresh_fnfield_via_param_mask;
+    /* let-bound-closure-shared-with-fnfield-struct-leaks: bit i set when
+     * closure parameter i is named once in the body, in a boxed fn-field of
+     * the struct the function returns -- `(defn wrap [f] (H 2 f))`, or a local
+     * built so and leaving only as the result.  A caller's closure handed
+     * there is in the result and nowhere else, so the escape walk follows the
+     * result as a struct built around it (esc_alias_struct_init), as it does
+     * `(H 2 f)` written in place.  Unlike fresh_fnfield_via_param_mask it
+     * holds when the field is a fresh poly box over the parameter. */
+    uint32_t      fnfield_ret_param_mask;
     /* fnfield-owner-struct-copy-outlives-scope: bit i set when parameter i is
      * a by-value struct with closure fields that the body only reads -- calls
      * through, reads fields of, or hands on to a parameter that does the same

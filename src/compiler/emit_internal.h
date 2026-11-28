@@ -1278,6 +1278,7 @@ bool closure_let_binding_escapes_reaped(const Expr *let, uint32_t idx);
 bool fnfield_struct_escapes(const Expr *scope, const Binding *h, const Expr *ignore);
 void fnfield_struct_param_uses(const Expr *body, const Binding *p,
                                bool *reads, bool *result_only);
+bool fnfield_struct_leaves_only_as_result(const Expr *body, const Binding *h);
 /* Any inline-C block anywhere in `e`, nested lambdas included (precise). */
 bool expr_contains_inline_c_block(const Expr *e);
 /* closure-stored-beyond-its-let-has-no-owner: may `lam`'s env own binding
@@ -1285,6 +1286,10 @@ bool expr_contains_inline_c_block(const Expr *e);
 bool closure_capture_can_be_owned(const Expr *let, uint32_t idx, const Expr *lam);
 /* ...and the env drop glue's release of such a capture (emit_expr.c). */
 void emit_owned_capture_release(Buf *out, const Binding *cap);
+/* cloneable-cont-escaped-chain-leaks (emit_cps_ir.c): a fresh cloneable
+ * continuation nothing else frees, and a let binding that owns one. */
+bool emit_ccont_fresh_source(const Expr *x);
+bool emit_let_binding_ccont_owned(const Expr *let, uint32_t idx);
 /* Does any inline-C block occur under `e`?  (emit_core.c) */
 bool expr_subtree_has_inline_c(const Expr *e);
 /* catch-unwind-thunk-closure-leak scoped-free escape analysis: like

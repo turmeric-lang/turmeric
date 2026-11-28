@@ -5,9 +5,12 @@ fn-typed result whose value is spelled as the int64 carrier returns
 `(void *)(intptr_t)(...)` (`emit_fn_return_spelling`,
 `src/compiler/emit_fns.c`); that covers the lambda below and a plain defn
 returning its parameter's closure field, `(defn run-of [h : Holder] : (fn [int]
-int) (.run h))`, which warned the same way. A `set!` into a `void *` fn slot
-of a closure word read through `->` casts it the same way
-(`emit_set_stmt`, `src/compiler/emit_stmt.c`). Pinned by
+int) (.run h))`, which warned the same way. The `set!` half was fixed on
+`main` the same day as
+[fn-param-set-into-fn-global-fails-cc](fn-param-set-into-fn-global-fails-cc.md):
+a store into a fat fn-typed global spells the word through `intptr_t`
+(`emit_set_stmt`, `src/compiler/emit_stmt.c`); the merge kept that version
+of the cast. Pinned by
 `tests/fixtures/closure-word-into-void-pointer-slot`. Kept as filed below.
 
 
