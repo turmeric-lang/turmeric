@@ -34,10 +34,17 @@ sentence above does not cover them. If you touch this file, check
 `ls docs/reported/` against it -- an index that silently omits a quarter of the
 directory is worse for triage than no index.
 
+## Found executing three reports (filed 2026-11-29)
+
+| Report | Severity | One line |
+| --- | --- | --- |
+| [multishot-owned-local-dropped-once-per-run](multishot-owned-local-dropped-once-per-run.md) | medium (double free, `^multishot` only) | An owning local live across a perform a `^multishot` clause answers is duplicated by the frame copy and dropped by every run: a `(Hold n (ref ..))` local double-frees compiled and under `tur jit`, and as a `^mut` CPS cell the second run reads a released `ref`. TUR-E0500 refuses a later use, not a later scope-exit drop. Split from `cps-cell-promoted-mut-shared-across-multishot-resumes`. |
+
 ## Found executing fnfield-struct-binder-frees-borrowed-closure (filed 2026-11-28)
 
 | Report | Severity | One line |
 | --- | --- | --- |
+| ~~[turi-early-return-skips-injected-drops](../archive/turi-early-return-skips-injected-drops.md)~~ | low (interpreter only) | **RESOLVED 2026-11-29** (archived): a `do` with trailing drop glue registers the drops it never reached when a `return` or panic unwinds it, under the body's own defers, with the emitter's rules for which run (`drop_glue_exits.h`); `turi-early-return-runs-injected-drops`, and four fixtures lost `requires.compiled`. As filed: under `tur --interpret`, an early `return` skips the scope-exit drop of an enclosing `let`. |
 | [heap-adt-field-struct-box-never-freed](heap-adt-field-struct-box-never-freed.md) | low-medium (leak, one 16-32 B box per construction) | A struct with a `^heap` ADT field is built on the carrier ABI (`int64_t ctor_<T>_<T>`) because `adt_is_byvalue_product_d` rejects every ADT-typed field, though a `^heap` one is a single pointer word; the box has no owner and leaks -- as a `let` local and as a `Result`/`Option` payload. turmeric-spices' `ParseError` (`^heap` `ParseErrorKind` field) leaks 32 B per parse error. The opaque-field fix's twin |
 | ~~[captured-closure-stored-or-returned-as-void-pointer](../archive/captured-closure-stored-or-returned-as-void-pointer.md)~~ | medium (C build failure on gcc 14 / clang 15+) | **RESOLVED 2026-11-28** (archived): a fn-typed result spelled as the int64 carrier returns `(void *)(intptr_t)(...)`, and the `set!` half is `main`'s fn-param-set-into-fn-global-fails-cc cast (`closure-word-into-void-pointer-slot`) |
 | ~~[fnfield-ctor-param-closure-leaks-in-caller](../archive/fnfield-ctor-param-closure-leaks-in-caller.md)~~ | low-medium (leak) | **RESOLVED 2026-11-28** (archived): the escape walk follows a `let`-bound by-value struct built around the closure (`EscAlias`, `emit_core.c`) -- a call through it, a read of its other fields, or handing its closure field to a non-retaining parameter is not an escape; any other mention is. A constructor function's result (`fresh_fnfield_via_param_mask`) counts as such a struct. `let_binding_env_freeable` and the CPS equivalents walk the whole `let` so a sibling struct binding is seen. Repro 3's parameter is non-retaining and the caller frees what it passed; a closure in a sibling or inner struct is freed by its own `let`. No existing fixture's frees moved except the target. Pinned by `closure-in-confined-struct-freed`, `closure-in-confined-struct-multishot`, `closure-in-escaping-struct-kept` |
@@ -143,7 +150,7 @@ Nine more were fixed the same day and are in `docs/archive/`:
 
 | Report | Severity | One line |
 | --- | --- | --- |
-| [cps-cell-promoted-mut-shared-across-multishot-resumes](cps-cell-promoted-mut-shared-across-multishot-resumes.md) | low (engine disagreement, `^multishot` only) | **Narrowed again 2026-11-07**: a `bool`, narrow-integer, `float32` or plain-data struct cell is re-celled too (each cell carries its size; `cps-multishot-cell-per-run-narrow-and-struct`); left are a function that also builds a closure, and an owning struct cell. **Narrowed 2026-11-06**: a resume copy re-cells the one-word cells of a function with no handler or closure of its own, so both repro shapes agree on every engine; left are `bool`/narrow/struct cells and a function that also builds a closure. As filed: A `^mut` the CPS backend promotes to a shared heap cell (a loop's cell-carried variable, or one a suspending `if`/`match` arm assigns) is one cell for every copy a `^multishot` resume runs, so a write before the `perform` is seen by the next run: compiled `12032`, the guide and `tur --interpret` `12022` |
+| ~~[cps-cell-promoted-mut-shared-across-multishot-resumes](../archive/cps-cell-promoted-mut-shared-across-multishot-resumes.md)~~ | low (engine disagreement, `^multishot` only) | **RESOLVED 2026-11-29** (archived): a cell stays shared only when a closure literal captures it, not whenever the function builds one (`cps-multishot-cell-per-run-with-lambda`); the owning-struct cell row moved to `multishot-owned-local-dropped-once-per-run`, which an owning local with no cell has too. As filed: a `^mut` the CPS backend promotes to a shared heap cell is one cell for every copy a `^multishot` resume runs: compiled `12032`, the guide and `tur --interpret` `12022` |
 
 ## Found graduating simd-and-vectorization-plan S1 (filed 2026-10-30)
 
