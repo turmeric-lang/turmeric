@@ -148,6 +148,12 @@ typedef struct CloneFrame {
      * carries the env's type for the serial marshal-kind decision. */
     const Expr    *env_expr;
     bool           hole_left;
+    /* serial-receiver-effect-under-if-closure-or-leaf (shape 3): the callee
+     * may perform an effect that escapes it, so the frame calls its `__cps`
+     * twin on the chain past it (a DKK_RESUME_FRAME): run by a receiver's
+     * serial resume, that chain ends in the receiver's continuation and the
+     * effect reaches the receiver's handlers. */
+    bool           colored;
 } CloneFrame;
 
 /* U3 Shape 2 (let-bearing context): one pure `let` binding sitting in the
@@ -236,6 +242,12 @@ struct CTerm {
                   * call delivered to the continuation.  Single int arg only (the
                   * tur_poly_fn_t.fn_cps ABI is `(void*, int64_t, DK*)`). */
                  bool via_fncps;
+                 /* serial-receiver-effect-under-if-closure-or-leaf: `(k v)` on a
+                  * serial-cont whose frames perform (FnDef
+                  * serial_resume_effectful).  fn is NULL, args are [k, v], and
+                  * the call is tur_serial_cont_resume_into(k, v, kont): the
+                  * chain runs on this continuation. */
+                 bool serial_resume;
                  /* RC2: source EX_CALL retained for per-ABI-spec typeclass
                   * re-resolution in the CPS emitter (see letcall.call_expr). */
                  const Expr *call_expr; } tailcall;

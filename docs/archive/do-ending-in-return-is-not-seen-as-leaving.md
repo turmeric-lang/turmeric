@@ -1,5 +1,37 @@
 # An `if` arm written as a `do` that ends in `return` is not treated as leaving, so valid code is refused
 
+**RESOLVED 2026-11-29.** Every join asks one question now, `elab_tail_leaves`
+(`src/compiler/elab_forms.c`): a `return`, a panic or a `!` expression leaves;
+so does a `do` or `let` whose last item leaves, and an `if` with an else or a
+`match` (not `^non-exhaustive`) every arm of which leaves. `elab_if`'s move
+check, linear check and type join, `match`'s `ArmMoves` / `ArmLinear` and both
+of its result-type joins, and `elab_while` all call it. The fix directions,
+item by item:
+
+- **The helper**, with the `if` / `match` case, is `elab_tail_leaves`; the
+  emitter's copy (`emit_tail_leaves`) and `expr_is_divergent` learned `match`
+  too, so an `if` arm that is such a match is emitted as a statement. A
+  `^non-exhaustive` match carries `match_.non_exhaustive` (`expr.h`), since a
+  value no arm names falls out of it.
+- **`while`**: a body that always leaves rewinds the move and usage state to
+  what it was after the condition, as it already did the linear state --
+  `(while c (return (take h)))` followed by `(peek h)` compiles.
+- **`elab_branch_with_scope_drop`** follows a leaving arm down to its exits:
+  the last item of a `do`, a `let`'s body, both arms of an `if`, every arm of a
+  `match`. A `return` there gets the drop (`return_.owed_drops`) unless it is
+  the one that handed the local on; a panic gets it registered ahead.
+- **Typing such a `do` as `!`** was not done: a `return`'s type is still its
+  value's, and the emitter reads it so.
+
+The type join came with it: `(if c (do (log) (return "r")) 5)` was "if
+branches have mismatched types: then=cstr else=int" and is an `int` now.
+Pinned by `tests/fixtures/do-ending-in-return-leaves` (seven shapes, every
+`mk` matched by one `rel`; compiled only until
+[turi-early-return-skips-injected-drops](turi-early-return-skips-injected-drops.md)
+was fixed the same day, and run under `--interpret` too since).
+
+## Original report
+
 **Severity:** low (a false rejection with an easy rewrite; nothing unsound).
 
 When one arm of an `if` leaves the function, what it did to a local does not

@@ -123,7 +123,7 @@ Fixed 2026-11-27, by the first direction: the shape is rejected.
   `(if c (do (log) (return (sink r))))`. The new `elab_tail_leaves` looks
   through a `do` or `let` to its last item, so this check does not have the
   top-node-only test
-  [do-ending-in-return-is-not-seen-as-leaving](../reported/do-ending-in-return-is-not-seen-as-leaving.md)
+  [do-ending-in-return-is-not-seen-as-leaving](do-ending-in-return-is-not-seen-as-leaving.md)
   describes.
 - **The `return` half** (`elab_return`). Exempting such a branch is only right
   if the `return` in it does not run the ref's pending scope-exit drop, and

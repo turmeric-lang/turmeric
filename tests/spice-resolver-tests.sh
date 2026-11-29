@@ -1835,7 +1835,9 @@ EOF
 # -- was skipped by the link walk, so the program failed on undefined
 # references and nothing said why.  The walk now reduces the expressions it
 # can decide at configure time, including one that holds a list, and names
-# the ones it cannot.  The last entry is the shape that started this
+# the ones it cannot (a one-argument $<TARGET_PROPERTY:...> reads the
+# consuming target, which does not exist).  The last entry is the shape that
+# started this
 # (manifold's $<$<BOOL:${MANIFOLD_PAR}>:TBB::tbb>): an imported target the
 # dep's own find_package made, which is only visible from the generated
 # CMakeLists because that sets CMAKE_FIND_PACKAGE_TARGETS_GLOBAL (CMake 3.24+).
@@ -1853,7 +1855,7 @@ target_link_libraries(top PRIVATE
   $<$<BOOL:${WITH_CORE}>:core>
   $<$<NOT:$<PLATFORM_ID:NoSuchOS>>:dl;pthread>
   $<$<BOOL:OFF>:tur_absent_lib>
-  $<$<LINK_LANGUAGE:C>:tur_unknown_lib>
+  $<$<BOOL:$<TARGET_PROPERTY:POSITION_INDEPENDENT_CODE>>:tur_unknown_lib>
   $<$<BOOL:${WITH_CORE}>:TurSys::m>)
 EOF
 cat >"$GX/deps/lib/cmake/FindTurSysM.cmake" <<'EOF'
@@ -1896,6 +1898,83 @@ else
     FAILED+=("cmake-dep-genex-link-entry-reduced")
 fi
 rm -f "$GX_ERR" "$GX_ERR.run"; rm -rf "$GX"
+
+# cmake-dep-undecidable-link-genex-is-not-linked: the reducer stopped at the
+# first expression it did not know, so a version comparison, an IN_LIST or a
+# LINK_LANGUAGE test left the entry unlinked, and an expression around it
+# ($<LINK_ONLY:...>, a known-false condition) was not reduced either.  The
+# reducer now decides those, holds an undecidable piece aside and reduces
+# around it ($<AND:0,...> drops the entry without a word), links an entry that
+# is the artifact of a library target as that target -- followed into its own
+# requirements -- and leaves one that is a path built from artifact
+# expressions to generate time.  What is still undecidable is named, with
+# :targets as the remedy for a target of the dependency: `gated` is linked
+# that way here.
+UG=$(mktemp -d)
+mkdir -p "$UG/deps/lib"
+cat >"$UG/deps/lib/CMakeLists.txt" <<'EOF'
+cmake_minimum_required(VERSION 3.20)
+project(lib C)
+add_library(core STATIC core.c)
+add_library(extra STATIC extra.c)
+add_library(more STATIC more.c)
+add_library(deep STATIC deep.c)
+add_library(pathed STATIC pathed.c)
+add_library(gated STATIC gated.c)
+add_library(helper INTERFACE)
+set_target_properties(helper PROPERTIES INTERFACE_LINK_LIBRARIES deep)
+add_library(top STATIC top.c)
+target_link_libraries(top PRIVATE
+  $<$<VERSION_GREATER_EQUAL:${CMAKE_C_COMPILER_VERSION},1.0>:core>
+  $<$<VERSION_LESS:${CMAKE_C_COMPILER_VERSION},1.0>:tur_absent_a>
+  $<$<IN_LIST:b,a;b;c>:m>
+  $<$<LINK_LANGUAGE:CXX>:tur_absent_b>
+  $<TARGET_FILE:extra>
+  $<$<BOOL:1>:$<TARGET_LINKER_FILE:more>>
+  $<TARGET_PROPERTY:helper,INTERFACE_LINK_LIBRARIES>
+  $<TARGET_FILE_DIR:pathed>/$<TARGET_FILE_NAME:pathed>
+  $<$<AND:0,$<BOOL:$<TARGET_PROPERTY:POSITION_INDEPENDENT_CODE>>>:tur_absent_c>
+  $<$<BOOL:$<TARGET_PROPERTY:POSITION_INDEPENDENT_CODE>>:gated>)
+EOF
+for lib in core:30 extra:4 more:3 deep:2 pathed:1 gated:1; do
+    printf 'int %s_value(void) { return %s; }\n' "${lib%%:*}" "${lib##*:}" >"$UG/deps/lib/${lib%%:*}.c"
+done
+cat >"$UG/deps/lib/top.c" <<'EOF'
+int core_value(void); int extra_value(void); int more_value(void);
+int deep_value(void); int pathed_value(void); int gated_value(void);
+int top_value(void) {
+    return core_value() + extra_value() + more_value() + deep_value()
+         + pathed_value() + gated_value() + 1;
+}
+EOF
+cmake_dep_app "$UG" lib top "top_value(void)" "top_value()"
+sed -i.bak 's|:targets \["top"\]|:targets ["top" "gated"]|' "$UG/app/build.tur"
+UG_ERR=$(mktemp)
+UG_MAN="$UG/app/cmake/spice-deps-manifest.json"
+( cd "$UG/app" && "$TUR_ABS" fetch ) >/dev/null 2>"$UG_ERR"
+ug_rc=$?
+UG_OUT=$( cd "$UG/app" && "$TUR_ABS" run src/main.tur 2>"$UG_ERR.run" )
+ug_run=$?
+ug_warns=$(grep -c "spice: warning: link dependency" "$UG_ERR")
+if [ "$ug_rc" -eq 0 ] && [ "$ug_run" -eq 0 ] && [ "$UG_OUT" = "42" ] \
+   && grep -q 'libtop\.a", "[^"]*libgated\.a", "[^"]*libcore\.a", "m", "[^"]*libextra\.a", "[^"]*libmore\.a", "[^"]*libdeep\.a", "[^"]*libpathed\.a"\]' "$UG_MAN" \
+   && ! grep -qF 'tur_absent' "$UG_MAN" \
+   && ! grep -qF '$<' "$UG_MAN" \
+   && [ "$ug_warns" -eq 1 ] \
+   && grep -qF ':gated>' "$UG_ERR" \
+   && grep -qF ':targets' "$UG_ERR" \
+   && ! grep -qF 'tur_absent' "$UG_ERR"; then
+    echo "PASS cmake-dep-undecidable-link-genex-linked"
+    PASS=$((PASS + 1))
+else
+    echo "FAIL cmake-dep-undecidable-link-genex-linked (fetch rc=$ug_rc run rc=$ug_run out='$UG_OUT' warnings=$ug_warns)"
+    echo "  fetch stderr:"; sed 's/^/    /' "$UG_ERR"
+    echo "  run stderr:"; sed 's/^/    /' "$UG_ERR.run"
+    [ -f "$UG_MAN" ] && { echo "  manifest:"; sed 's/^/    /' "$UG_MAN"; }
+    FAIL=$((FAIL + 1))
+    FAILED+=("cmake-dep-undecidable-link-genex-linked")
+fi
+rm -f "$UG_ERR" "$UG_ERR.run"; rm -rf "$UG"
 
 # cmake-dep-directory-scoped-imported-target-not-followed: an IMPORTED target a
 # dependency makes itself, without GLOBAL -- the usual way to wrap a vendored

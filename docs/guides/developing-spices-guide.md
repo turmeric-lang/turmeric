@@ -648,16 +648,35 @@ The walk:
   usual spelling of an optional one -- is linked when its condition holds. It
   knows `$<LINK_ONLY:...>`, `$<BUILD_INTERFACE:...>`, `$<BOOL:...>`,
   `$<NOT:...>`, `$<AND:...>`, `$<OR:...>`, `$<IF:...>`, `$<STREQUAL:...>`,
-  `$<TARGET_EXISTS:...>`, `$<TARGET_NAME_IF_EXISTS:...>`, `$<PLATFORM_ID:...>`,
-  `$<CONFIG:...>` and `$<C_COMPILER_ID:...>` / `$<CXX_COMPILER_ID:...>`. An
-  entry that still holds an expression after that is **not linked**, and
-  `tur fetch` says so:
+  `$<EQUAL:...>`, the five `$<VERSION_...:...>` comparisons, `$<IN_LIST:...>`,
+  `$<LOWER_CASE:...>` / `$<UPPER_CASE:...>`, `$<TARGET_EXISTS:...>`,
+  `$<TARGET_NAME_IF_EXISTS:...>`, a two-argument `$<TARGET_PROPERTY:tgt,prop>`,
+  `$<GENEX_EVAL:...>`, `$<PLATFORM_ID:...>`, `$<CONFIG:...>`, the
+  `$<C_COMPILER_ID:...>` / `$<CXX_COMPILER_ID:...>` and `..._VERSION` tests,
+  and `$<LINK_LANGUAGE:...>` / `$<LINK_LANG_AND_ID:...>` / `$<HOST_LINK:...>`,
+  answered for a C link (tur links with the C driver). An expression it does
+  not know is held aside while the ones around it are still reduced, so
+  `$<AND:0,...>` drops its entry whatever the rest says;
+- links an entry that is the artifact of a library target --
+  `$<TARGET_FILE:core>`, `$<TARGET_LINKER_FILE:core>` -- as that target, and
+  passes one that is a path built from such expressions
+  (`$<TARGET_FILE_DIR:core>/$<TARGET_FILE_NAME:core>`) through to be
+  evaluated when the manifest is generated. Any other entry that still holds
+  an expression -- a one-argument `$<TARGET_PROPERTY:prop>`, which reads the
+  consuming target, is the usual one -- is **not linked**, and `tur fetch`
+  says so:
 
   ```
-  spice: warning: link dependency '$<LINK_ONLY:$<$<LINK_LANGUAGE:C>:rt>>' of
-  target 'top' is a generator expression tur cannot evaluate; it is NOT
-  linked. Add what it names with :link-flags.
+  spice: warning: link dependency
+  '$<$<BOOL:$<TARGET_PROPERTY:POSITION_INDEPENDENT_CODE>>:core>' of target
+  'top' is a generator expression tur cannot evaluate while configuring; it
+  is NOT linked. If the program needs what it names, add a target of the
+  dependency to :targets, or a system library or flag to :link-flags.
   ```
+
+  A library the dependency builds itself goes in `:targets` (`:targets ["top"
+  "core"]`), which links its artifact and follows its requirements; a
+  `:link-flags` string cannot name a path inside the fetched build tree.
 - for an entry that is a target with a linkable artifact, takes
   `$<TARGET_FILE:...>` (plus an rpath if it is shared);
 - sees the dependency's own `IMPORTED` targets, which CMake keeps visible only

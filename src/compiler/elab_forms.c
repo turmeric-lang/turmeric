@@ -1860,14 +1860,57 @@ Expr *elab_body_under_scope_drops(Elab *e, Expr *body, Span span) {
  * value and type; the drop is the same `(defer (<Drop.drop> b))` glue the let
  * would have appended, in the same trailing position. */
 static void return_owes_drop(Elab *e, Expr *ret, Binding *b, Expr *drop_call);
+static bool binding_in(Binding *const *v, uint32_t n, const Binding *b);
 
 Expr *elab_branch_with_scope_drop(Elab *e, Expr *branch, Binding *b, Span span) {
     /* An arm that is a `return` never reaches a trailing defer, so the
-     * `return` runs the drop itself (return_.owed_drops). */
+     * `return` runs the drop itself (return_.owed_drops).  Not when this
+     * `return` is the one that hands `b` on: reached through a nested arm
+     * below, the arm as a whole kept `b` while this path did not. */
     if (branch->kind == EX_RETURN) {
+        if (binding_in(branch->as.return_.moved, branch->as.return_.n_moved, b))
+            return branch;
         Expr *glue = elab_drop_glue_defer(e, b, b->scope_drop_inst, span);
         return_owes_drop(e, branch, b, glue->as.defer_.body);
         return branch;
+    }
+    /* do-ending-in-return-is-not-seen-as-leaving: an arm that does something
+     * and then leaves -- `(do (log) (return 0))`, a `let` whose body returns,
+     * an inner `if` / `match` every arm of which leaves -- never reaches a
+     * drop appended after it either.  The drop goes on the exit itself, each
+     * exit of a nested join. */
+    if (branch->type.kind != TY_NEVER && elab_tail_leaves(branch)) {
+        if (branch->kind == EX_LET) {
+            branch->as.let_.body =
+                elab_branch_with_scope_drop(e, branch->as.let_.body, b, span);
+            return branch;
+        }
+        if (branch->kind == EX_DO) {
+            uint32_t n = branch->as.do_.n;
+            while (n > 0 && branch->as.do_.items[n - 1] &&
+                   branch->as.do_.items[n - 1]->kind == EX_DEFER &&
+                   branch->as.do_.items[n - 1]->as.defer_.is_drop_glue)
+                n--;
+            if (n > 0) {
+                branch->as.do_.items[n - 1] =
+                    elab_branch_with_scope_drop(e, branch->as.do_.items[n - 1], b, span);
+                return branch;
+            }
+        }
+        if (branch->kind == EX_IF && branch->as.if_.else_or_null) {
+            branch->as.if_.then_ =
+                elab_branch_with_scope_drop(e, branch->as.if_.then_, b, span);
+            branch->as.if_.else_or_null =
+                elab_branch_with_scope_drop(e, branch->as.if_.else_or_null, b, span);
+            return branch;
+        }
+        if (branch->kind == EX_MATCH) {
+            for (uint32_t a = 0; a < branch->as.match_.n_arms; a++)
+                branch->as.match_.arms[a].body =
+                    elab_branch_with_scope_drop(e, branch->as.match_.arms[a].body,
+                                                b, span);
+            return branch;
+        }
     }
     /* An arm that panics (or is otherwise `!`) never reaches a trailing
      * defer either.  Its unwind fires what the frame holds, so the drop is
@@ -1899,14 +1942,35 @@ Expr *elab_branch_with_scope_drop(Elab *e, Expr *branch, Binding *b, Span span) 
 
 /* Does control never fall out of the end of `x`?  A `return`, a panic or a
  * `!`-typed expression leaves; so does a `do` or `let` body whose last item
- * leaves.  The scope-exit drops a `let` appends after its body are skipped:
- * they sit behind a last item that already left. */
+ * leaves, and an `if` / `match` every arm of which leaves (an `if` with no
+ * else, and a `^non-exhaustive` match, fall through on the missing path).
+ * The scope-exit drops a `let` appends after its body are skipped: they sit
+ * behind a last item that already left.
+ *
+ * Every join asks this one question -- the move check and linear check of an
+ * `if`, a `match`'s ArmMoves / ArmLinear and its result type, a `while` body
+ * (do-ending-in-return-is-not-seen-as-leaving: they used to ask the arm's top
+ * node only, so `(do (rel h) (return 0))` was merged as an arm that carries
+ * on).  emit_tail_leaves is the emitter's copy. */
 bool elab_tail_leaves(const Expr *x) {
     while (x) {
         if (x->type.kind == TY_NEVER || x->kind == EX_RETURN ||
             x->kind == EX_PANIC || x->kind == EX_PANIC_WITH)
             return true;
         if (x->kind == EX_LET) { x = x->as.let_.body; continue; }
+        if (x->kind == EX_IF) {
+            if (!x->as.if_.else_or_null || !elab_tail_leaves(x->as.if_.then_))
+                return false;
+            x = x->as.if_.else_or_null;
+            continue;
+        }
+        if (x->kind == EX_MATCH) {
+            if (x->as.match_.n_arms == 0 || x->as.match_.non_exhaustive)
+                return false;
+            for (uint32_t a = 0; a < x->as.match_.n_arms; a++)
+                if (!elab_tail_leaves(x->as.match_.arms[a].body)) return false;
+            return true;
+        }
         if (x->kind != EX_DO) return false;
         uint32_t n = x->as.do_.n;
         while (n > 0 && x->as.do_.items[n - 1] &&
@@ -1972,10 +2036,7 @@ void arm_moves_leave(ArmMoves *am, uint32_t ai, const Expr *body) {
     free(am->arm_usage[ai]);
     am->arm_moved[ai] = move_state_capture_current(am->b, am->n);
     am->arm_usage[ai] = usage_state_capture_current(am->b, am->n);
-    am->arm_leaves[ai] = body && (body->type.kind == TY_NEVER ||
-                                  body->kind == EX_RETURN ||
-                                  body->kind == EX_PANIC ||
-                                  body->kind == EX_PANIC_WITH);
+    am->arm_leaves[ai] = body && elab_tail_leaves(body);
     arm_moves_enter(am);
 }
 
@@ -5768,10 +5829,9 @@ Expr *elab_if(Elab *e, const Form *call) {
     }
     bool *then_states = move_state_capture_current(move_bindings, n_move_bindings);
     usage_then = usage_state_capture_current(move_bindings, n_move_bindings);
-    bool then_diverges = (then_->type.kind == TY_NEVER) ||
-                         (then_->kind == EX_RETURN) ||
-                         (then_->kind == EX_PANIC)  ||
-                         (then_->kind == EX_PANIC_WITH);
+    /* do-ending-in-return-is-not-seen-as-leaving: a branch leaves when its
+     * tail does, not only when its top node is the `return`. */
+    bool then_diverges = elab_tail_leaves(then_);
 
     /* LT1: Capture linear consumption state after then-branch. */
     bool *lin_then = NULL;
@@ -5817,10 +5877,7 @@ Expr *elab_if(Elab *e, const Form *call) {
         }
         bool *else_states = move_state_capture_current(move_bindings, n_move_bindings);
         UsageState *usage_else = usage_state_capture_current(move_bindings, n_move_bindings);
-        bool else_diverges = (else_->type.kind == TY_NEVER) ||
-                             (else_->kind == EX_RETURN) ||
-                             (else_->kind == EX_PANIC)  ||
-                             (else_->kind == EX_PANIC_WITH);
+        bool else_diverges = elab_tail_leaves(else_);
         drop_in_then = (Binding **)calloc(n_move_bindings ? n_move_bindings : 1, sizeof(Binding *));
         drop_in_else = (Binding **)calloc(n_move_bindings ? n_move_bindings : 1, sizeof(Binding *));
         if (!drop_in_then || !drop_in_else) { fprintf(stderr, "tur: oom\n"); abort(); }
@@ -5877,14 +5934,8 @@ Expr *elab_if(Elab *e, const Form *call) {
          * the non-diverging branch's type.  This lets `(? expr)` lower to
          * `(if cond (return ...) ok-val)` even when the two branch types
          * differ. */
-        bool then_div = (then_->type.kind == TY_NEVER) ||
-                        (then_->kind == EX_RETURN) ||
-                        (then_->kind == EX_PANIC)  ||
-                        (then_->kind == EX_PANIC_WITH);
-        bool else_div = (else_->type.kind == TY_NEVER) ||
-                        (else_->kind == EX_RETURN) ||
-                        (else_->kind == EX_PANIC)  ||
-                        (else_->kind == EX_PANIC_WITH);
+        bool then_div = then_diverges;
+        bool else_div = else_diverges;
 
         /* LT1: Capture linear state after else, check for branch mismatch, merge. */
         if (n_lin > 0) {
@@ -6181,7 +6232,7 @@ Expr *elab_if(Elab *e, const Form *call) {
          * returns, which `then_diverges` (the top node only) does not see. */
         if (n_lin > 0) {
             bool lin_ok = true;
-            bool then_leaves = then_diverges || elab_tail_leaves(then_);
+            bool then_leaves = then_diverges;
             for (uint32_t i = 0; !then_leaves && i < n_lin; i++) {
                 if (lin_before[i] || !lin_then[i]) continue;
                 diag_emit_with_code(DIAG_ERROR, call->span,
@@ -6973,11 +7024,7 @@ static Expr *elab_while_inner(Elab *e, const Form *call, WhileLinear *wl) {
     if (body_ok && n == 1) elab_note_discarded_linear(e, &body, 1);
     if (body_ok) {
         /* A body that always leaves the function runs at most once. */
-        const Expr *tail = body;
-        while (tail && tail->kind == EX_DO && tail->as.do_.n > 0)
-            tail = tail->as.do_.items[tail->as.do_.n - 1];
-        bool leaves = tail && (tail->type.kind == TY_NEVER || tail->kind == EX_RETURN ||
-                               tail->kind == EX_PANIC || tail->kind == EX_PANIC_WITH);
+        bool leaves = elab_tail_leaves(body);
         for (uint32_t i = 0; !leaves && i < n_loop_bindings; i++) {
             Binding *lb = loop_bindings[i];
             if (!lb->scope_drop_inst || loop_moved_before[i]) continue;
@@ -7001,7 +7048,7 @@ static Expr *elab_while_inner(Elab *e, const Form *call, WhileLinear *wl) {
          * A body that leaves runs at most once, after exactly one evaluation
          * of the condition, so what the condition consumed stands and what
          * the body consumed belongs to the path that left. */
-        bool lin_leaves = leaves || elab_tail_leaves(body);
+        bool lin_leaves = leaves;
         for (uint32_t i = 0; body_ok && !lin_leaves && i < wl->n; i++) {
             if (wl->before[i] || !wl->b[i]->is_linear_consumed) continue;
             diag_emit_with_code(DIAG_ERROR, call->span,
@@ -7016,6 +7063,14 @@ static Expr *elab_while_inner(Elab *e, const Form *call, WhileLinear *wl) {
         if (body_ok)
             for (uint32_t i = 0; i < wl->n; i++)
                 wl->b[i]->is_linear_consumed = wl->after_cond[i];
+        /* ...and so does what it moved: the code after the loop is reached
+         * only when the body never ran, so a value the body handed on is
+         * still here -- `(while c (return (sink r)))` and then `@r`
+         * (do-ending-in-return-is-not-seen-as-leaving). */
+        if (body_ok && leaves) {
+            move_state_restore(loop_bindings, loop_moved_before, n_loop_bindings);
+            usage_state_restore(loop_bindings, loop_usage_before, n_loop_bindings);
+        }
     }
     free(loop_bindings);
     free(loop_moved_before);

@@ -1,5 +1,43 @@
 # A `:cmake-deps` link entry behind a generator expression tur cannot decide at configure time is left out
 
+**RESOLVED 2026-11-29.** The three fix directions, as landed in the CMake
+`src/compiler/pkg.c` writes:
+
+- **The cheap ones** are decided while configuring: the five version
+  comparisons, `EQUAL`, `IN_LIST`, `LOWER_CASE` / `UPPER_CASE`,
+  `C_COMPILER_VERSION` / `CXX_COMPILER_VERSION`, `GENEX_EVAL`,
+  `TARGET_GENEX_EVAL`, `TARGET_NAME`, a two-argument `TARGET_PROPERTY`
+  (read with `get_target_property`), and `LINK_LANGUAGE` /
+  `LINK_LANG_AND_ID` / `HOST_LINK` / `DEVICE_LINK`, answered for a C link
+  since tur links with the C driver.
+- **The reducer no longer stops** at the first expression it does not know.
+  It holds that one aside as a placeholder and reduces around it, so
+  `$<LINK_ONLY:...>` is unwrapped and `$<AND:0,...>` drops its entry, and puts
+  it back at the end.
+- **Generate time** takes what only it can answer, and only that: an entry
+  that is exactly the artifact of a library target (`$<TARGET_FILE:x>`,
+  `$<TARGET_LINKER_FILE:x>`) is linked AS the target -- its own requirements
+  are walked, so the "a name, not a walk" limit of a `GENEX_EVAL` fallback
+  does not arise -- and an entry built only from `TARGET_FILE` /
+  `TARGET_LINKER_FILE` / `_DIR` / `_NAME` expressions of library targets goes
+  through to `file(GENERATE)` as it is (`_tur_genex_at_generate`). Nothing
+  else is deferred: an expression that needs a head target, such as a
+  one-argument `TARGET_PROPERTY`, would fail the whole generate step there,
+  where today it costs one entry and a warning.
+- **The warning** names the reduced entry and says to put a target of the
+  dependency in `:targets` -- which links its artifact and follows its
+  requirements -- or a system library or flag in `:link-flags`. No
+  `:link-targets` key: `:targets` already does exactly that.
+
+Pinned by `cmake-dep-undecidable-link-genex-linked` in
+`tests/spice-resolver-tests.sh` (each shape above, and the `:targets` remedy
+for an entry that stays undecidable); `cmake-dep-genex-link-entry-reduced`'s
+undecidable example moved from `$<LINK_LANGUAGE:C>`, which is decided now, to
+a one-argument `TARGET_PROPERTY`. The guide's account is
+[developing-spices-guide](../guides/developing-spices-guide.md#how-the-link-line-is-derived).
+
+## Original report
+
 **Severity:** low (the program fails to link, but `tur fetch` now names the
 entry and says what to do).
 

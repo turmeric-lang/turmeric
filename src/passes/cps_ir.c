@@ -2128,6 +2128,8 @@ static CTerm *build_marshal_reset(CpsB *b, Expr *e, CVar x, CTerm *rest,
     uint32_t n_outer = 0;   /* frames collected before the `if` (outer context) */
     const Expr *if_cond = NULL, *if_pure = NULL;
     bool if_when = true, saw_if = false;
+    /* A context callee an effect escapes (CloneFrame.colored, serial only). */
+    bool any_colored = false;
 
     for (;;) {
         cur = ascribe_peel(cur);
@@ -2176,8 +2178,8 @@ static CTerm *build_marshal_reset(CpsB *b, Expr *e, CVar x, CTerm *rest,
             const Binding *fb = cur->as.call_.fn_binding;
             if (fb->type.kind != TY_FN || fb->type.as.fn.arity != 1) SK_REJECT();
             if (fb->closure_fn_binding || fb->hoist_closure_fn_binding) SK_REJECT();         /* not a fat closure */
-            if (callee_colored(b, fb) && fn_effect_may_escape(b, fb))
-                SK_REJECT();                                 /* nothing escapes it */
+            bool leaf_colored = callee_colored(b, fb) && fn_effect_may_escape(b, fb);
+            if (leaf_colored && !serial) SK_REJECT();        /* nothing escapes it */
             if (!cps_scalar_kind_ok(cur->type.kind)) SK_REJECT();         /* result */
             if (!cps_scalar_kind_ok(fb->type.as.fn.arg_kinds[0])) SK_REJECT();  /* arg */
             const Expr *a0 = ascribe_peel(cur->as.call_.args[0]);
@@ -2189,6 +2191,8 @@ static CTerm *build_marshal_reset(CpsB *b, Expr *e, CVar x, CTerm *rest,
             frames[nf].operand.kind = CA_INT;   /* unused placeholder (env passed as 0) */
             frames[nf].operand.ty   = TY_INT;
             frames[nf].hole_left = true;         /* the hole is the sole arg */
+            frames[nf].colored   = leaf_colored;
+            any_colored |= leaf_colored;
             nf++;
             cur = a0;                            /* descend into the hole arg */
             continue;
@@ -2205,8 +2209,8 @@ static CTerm *build_marshal_reset(CpsB *b, Expr *e, CVar x, CTerm *rest,
             const Binding *fb = cur->as.call_.fn_binding;
             if (fb->type.kind != TY_FN || fb->type.as.fn.arity != 2) SK_REJECT();
             if (fb->closure_fn_binding || fb->hoist_closure_fn_binding) SK_REJECT();         /* not a fat closure */
-            if (callee_colored(b, fb) && fn_effect_may_escape(b, fb))
-                SK_REJECT();                                 /* nothing escapes it */
+            bool leaf_colored = callee_colored(b, fb) && fn_effect_may_escape(b, fb);
+            if (leaf_colored && !serial) SK_REJECT();        /* nothing escapes it */
             if (!cps_scalar_kind_ok(cur->type.kind)) SK_REJECT();   /* result: scalar */
             const Expr *a0 = ascribe_peel(cur->as.call_.args[0]);
             const Expr *a1 = ascribe_peel(cur->as.call_.args[1]);
@@ -2283,6 +2287,8 @@ static CTerm *build_marshal_reset(CpsB *b, Expr *e, CVar x, CTerm *rest,
             frames[nf].operand   = atom_of(other);   /* captured scalar env */
             frames[nf].env_expr  = env_atom ? NULL : other;
             frames[nf].hole_left = h0;                /* hole is the left arg? */
+            frames[nf].colored   = leaf_colored;
+            any_colored |= leaf_colored;
             nf++;
             cur = h0 ? a0 : a1;                        /* descend into the hole side */
             continue;
@@ -2329,8 +2335,8 @@ static CTerm *build_marshal_reset(CpsB *b, Expr *e, CVar x, CTerm *rest,
                 const Binding *fb = tail->as.call_.fn_binding;
                 if (fb->type.kind != TY_FN) SK_REJECT();
                 if (fb->closure_fn_binding || fb->hoist_closure_fn_binding) SK_REJECT();    /* not a fat closure */
-                if (callee_colored(b, fb) && fn_effect_may_escape(b, fb))
-                    SK_REJECT();                            /* nothing escapes it */
+                bool leaf_colored = callee_colored(b, fb) && fn_effect_may_escape(b, fb);
+                if (leaf_colored && !serial) SK_REJECT();   /* nothing escapes it */
                 if (tail->type.kind != TY_INT) SK_REJECT(); /* result: int */
                 if (nf >= CL_IR_MAX_FRAMES) SK_REJECT();
                 if (fb->type.as.fn.arity == 0 && tail->as.call_.n_args == 0) {
@@ -2367,6 +2373,8 @@ static CTerm *build_marshal_reset(CpsB *b, Expr *e, CVar x, CTerm *rest,
                 } else {
                     SK_REJECT();
                 }
+                frames[nf].colored = leaf_colored;
+                any_colored |= leaf_colored;
                 nf++;
             }
             cur = shift_item;                       /* the shift; loop exits below */
@@ -2485,6 +2493,26 @@ static CTerm *build_marshal_reset(CpsB *b, Expr *e, CVar x, CTerm *rest,
         }
     }
 
+    /* serial-receiver-effect-under-if-closure-or-leaf (shape 3): a colored
+     * frame's effect belongs to the handlers of whoever resumes the
+     * continuation.  A receiver that resumes `k` itself (directly or through a
+     * function it hands `k` to: serial_resume_effectful) is charged with the
+     * frames' row, colored, and resumes on its own continuation -- so it must
+     * be called outward, on the reset's continuation, for that continuation
+     * (and the handlers above the reset) to be what the frames run into.  A
+     * receiver that does not resume `k` (it saves it) needs nothing: the
+     * frames run only when the continuation is resumed, never at the reset.
+     * An `if` in the context re-applies the outer frames to the pure arm's
+     * value at the reset site, which threads no continuation: refused, as is
+     * a receiver whose definition cannot be seen. */
+    if (any_colored) {
+        const FnDef *rfd = recv ? callee_fndef(b, recv)
+                         : (recv_expr && recv_expr->as.closure_.closure)
+                               ? recv_expr->as.closure_.closure->fn : NULL;
+        if (!rfd || saw_if) SK_REJECT();
+        if (rfd->serial_resume_effectful && !recv_outward) SK_REJECT();
+    }
+
     CTerm *t = new_term(b, CT_CLONEABLE);
     t->as.cloneable.serial = serial;
     t->as.cloneable.recv_outward = recv_outward;
@@ -2537,10 +2565,14 @@ static CTerm *build_serial(CpsB *b, Expr *e, CVar x, CTerm *rest) {
  * has_capture cut to see its free vars; has_capture conservatively rejects an
  * un-scanned CT_LETRAW operand, so a delegated composite lands only where
  * has_capture is not the gate (the main function body) -- exactly the safe set. */
+static bool is_serial_resume(CpsB *b, const Expr *e);
 static bool safe_to_delegate(CpsB *b, const Expr *e) {
     e = ascribe_peel(e);
     if (!e) return false;
     if (is_atomic(e)) return true;
+    /* A serial resume that runs its chain on this function's continuation
+     * needs that continuation (serial-receiver-effect-under-if-closure-or-leaf). */
+    if (is_serial_resume(b, e)) return false;
     if (is_delegatable_value(e)) return true;   /* capture-free fn value */
     switch (e->kind) {
         /* An `(unsafe ...)` block desugars to a handle on the built-in Unsafe
@@ -6044,7 +6076,42 @@ static CTerm *build_catch(CpsB *b, Expr *e, CVar x, CTerm *rest, bool reap) {
     return t;
 }
 
+/* serial-receiver-effect-under-if-closure-or-leaf (shape 3): `(k v)` on a
+ * serial-cont, in a function whose resumed frames perform
+ * (serial_resume_effectful).  The resume runs the chain on this function's
+ * own continuation -- a CT_TAILCALL with serial_resume, args [k, v] -- so an
+ * effect a frame performs reaches this function's handlers.  Elsewhere the
+ * builtin stays an ordinary primitive (dk_invoke: the chain runs standalone). */
+static bool is_serial_resume(CpsB *b, const Expr *e) {
+    e = ascribe_peel(e);
+    return e && b->cur_fd && b->cur_fd->serial_resume_effectful &&
+           e->kind == EX_BUILTIN && e->as.builtin.n == 2 && e->as.builtin.spec &&
+           e->as.builtin.spec->name &&
+           strcmp(e->as.builtin.spec->name, "tur_serial_cont_resume") == 0;
+}
+
+static CTerm *build_serial_resume_call(CpsB *b, const Expr *e, CKont kont, Pending *p) {
+    e = ascribe_peel(e);
+    CAtom *args = arena_alloc(b->a, 2 * sizeof(CAtom));
+    for (uint32_t i = 0; i < 2; i++)
+        args[i] = atomize_operand(b, e->as.builtin.args, 2, i, p);
+    CTerm *t = new_term(b, CT_TAILCALL);
+    t->as.tailcall.fn = NULL;
+    t->as.tailcall.fn_atom = args[0];
+    t->as.tailcall.args = args;
+    t->as.tailcall.n = 2;
+    t->as.tailcall.kont = kont;
+    t->as.tailcall.serial_resume = true;
+    return t;
+}
+
 static CTerm *cps_tail(CpsB *b, Expr *e, CKont kont) {
+    /* A loop-tail resume is bound and takes the back-edge (KK_LOOP below). */
+    if (kont.kind != KK_LOOP && is_serial_resume(b, e)) {
+        Pending p = {0};
+        CTerm *t = build_serial_resume_call(b, e, kont, &p);
+        return fold_pending(b, &p, t);
+    }
     {
         const Expr *w = tyvar_reinterp_wrapper(e);
         const Expr *in = w ? ascribe_peel(w) : NULL;
@@ -6689,6 +6756,17 @@ static CTerm *cps_tail(CpsB *b, Expr *e, CKont kont) {
 /* ---- cps_bind: bind e's value to x, then run rest --------------------- */
 
 static CTerm *cps_bind(CpsB *b, Expr *e, CVar x, CTerm *rest) {
+    if (is_serial_resume(b, e)) {
+        /* The rest is reified as a heap join the resumed chain runs into. */
+        Pending p = {0};
+        CVar j = fresh_cvar(b, x.type);
+        j.name = arena_strdup(b->a, "j", 1);
+        CTerm *call = build_serial_resume_call(b, e, kont_var(j), &p);
+        CTerm *t = new_term(b, CT_LETCONT);
+        t->as.letcont.j = j; t->as.letcont.param = x;
+        t->as.letcont.jbody = rest; t->as.letcont.body = call;
+        return fold_pending(b, &p, t);
+    }
     {
         const Expr *w = tyvar_reinterp_wrapper(e);
         const Expr *in = w ? ascribe_peel(w) : NULL;
@@ -7335,7 +7413,8 @@ void cps_ir_print(const CTerm *t, FILE *out, int indent) {
             break;
         case CT_TAILCALL:
             fprintf(out, "tailcall %s(",
-                    t->as.tailcall.fn && t->as.tailcall.fn->name ? t->as.tailcall.fn->name->name : "?");
+                    t->as.tailcall.serial_resume ? "serial-resume"
+                    : t->as.tailcall.fn && t->as.tailcall.fn->name ? t->as.tailcall.fn->name->name : "?");
             print_atoms(t->as.tailcall.args, t->as.tailcall.n, out);
             if (t->as.tailcall.n) fputc(' ', out);
             print_kont(&t->as.tailcall.kont, out); fputs(")  ; cps->cps\n", out);

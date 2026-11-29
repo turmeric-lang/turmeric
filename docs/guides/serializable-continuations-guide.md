@@ -95,14 +95,35 @@ the region around the shift so the "rest" is a named call: the image-dump
 combinator does exactly this (`(serial-shift handler 0)` followed by `(loop)`).
 Two further rules follow from how the frames are marshalled by name:
 
-- **No effect may escape the callee in the context.** A resumed frame calls
-  it as a plain function, outside any handler that enclosed the reset, so it
-  may not perform an effect it does not handle itself -- and neither may
-  anything it calls. Calling through a function value, or performing an
-  effect the callee (or something it calls) handles, is fine. It also cannot
-  contain a `serial-reset` of its own, so a multi-page flow does not nest
-  resets: each page's callee returns a code and the code that runs *outside*
-  the reset starts the next one (the guestbook example's `advance`).
+- **An effect a callee in the context performs goes to whoever resumes the
+  continuation.** The callee is a frame of the continuation, so it runs when
+  the continuation is *resumed*, not when it is captured -- possibly in
+  another process, from bytes -- and its effect reaches the handlers around
+  that resume, as any delimited continuation's frames run in the context
+  that invokes them:
+
+  ```turmeric
+  (defn page2 [env : cstr hole : int] : int (+ hole (perform (Ask))))
+  (defn recv [k : serial-cont] : int (k 1))
+  (defn run [] : int (serial-reset (page2 "" (serial-shift recv 0))))
+  (handle (run) (Ask [] r) (resume r 41))   ; => 42
+  ```
+
+  A function that resumes such a continuation with `(k v)` (or
+  `serial-resume`) is charged with the frames' effects: the receiver for the
+  continuation it is handed, and any function for one it rebuilt from bytes
+  (which can hold any frame of the program). So the `handle` goes around the
+  resume, wherever that is. Two places cannot carry it, both `TUR-E0706`: an
+  `if` in the context (move it out of the reset), and a receiver that is a
+  function value whose definition is not in sight. `resume-cont!` and
+  `serial-resume-owned` run the chain on their own, with no handlers at all:
+  a frame that performs there is an unhandled effect at run time, so resume
+  such a continuation with `(k v)` and free a rebuilt one with
+  `serial-cont-free` (`docs/archive/serial-receiver-effect-under-if-closure-or-leaf.md`).
+  A callee in the context cannot contain a `serial-reset` of its own, so a
+  multi-page flow does not nest resets: each page's callee returns a code and
+  the code that runs *outside* the reset starts the next one (the guestbook
+  example's `advance`).
 - **The handler** (the receiver) is different: it runs once, at capture, and
   it MAY perform an effect it does not handle itself. The reset then calls it
   as an ordinary function on its own continuation, so the effect reaches the
@@ -113,8 +134,7 @@ Two further rules follow from how the frames are marshalled by name:
   That holds with an `if` branch point in the context too, and for a
   capturing `(fn [k] ...)` receiver whose captures are plain values (ints,
   floats, strings). What is still `TUR-E0706`: a closure receiver
-  capturing anything else (name the receiver instead), and an effect escaping
-  a context callee as above -- handle it inside the callee.
+  capturing anything else (name the receiver instead).
 
 `TUR_TRACE_CORE=1` names the collector rule (`[CTX-REJECT] cps_ir.c:<line>`)
 that rejected a context, which is faster than guessing.

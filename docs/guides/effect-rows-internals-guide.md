@@ -519,7 +519,7 @@ many times a diagnostic prints.
   effects.
 - [cps-effectful-callback-through-multi-arg-or-untyped-param](https://github.com/turmeric-lang/turmeric/blob/main/docs/reported/cps-effectful-callback-through-multi-arg-or-untyped-param.md)
   -- threading through un-annotated (empty-row) fn parameters.
-- [serial-receiver-effect-under-if-closure-or-leaf](https://github.com/turmeric-lang/turmeric/blob/main/docs/reported/serial-receiver-effect-under-if-closure-or-leaf.md)
+- [serial-receiver-effect-under-if-closure-or-leaf](https://github.com/turmeric-lang/turmeric/blob/main/docs/archive/serial-receiver-effect-under-if-closure-or-leaf.md)
   -- a consumer of `fn_effect_may_escape`.
 
 Closed reports that explain current code:

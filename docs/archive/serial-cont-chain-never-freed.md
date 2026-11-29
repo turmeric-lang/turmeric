@@ -7,7 +7,7 @@ residue -- a `k` the receiver lets escape, and a `serial-cont` minted by
 
 **Severity: low (leak; one chain per capture).**  Filed 2026-10-03, found
 while leak-checking the fixtures for
-[serial-receiver-effect-under-if-closure-or-leaf](../reported/serial-receiver-effect-under-if-closure-or-leaf.md).
+[serial-receiver-effect-under-if-closure-or-leaf](serial-receiver-effect-under-if-closure-or-leaf.md).
 Pre-existing on `main`, on the native serial lowering and the outward one alike.
 
 ## Repro

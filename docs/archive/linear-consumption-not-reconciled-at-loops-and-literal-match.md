@@ -173,7 +173,7 @@ Not changed:
 - The constructor path of `elab_match` keeps its own copy of the agreement
   check; it was not moved onto `ArmLinear`. Its "does this arm leave" test is
   still the top node only
-  ([do-ending-in-return-is-not-seen-as-leaving](../reported/do-ending-in-return-is-not-seen-as-leaving.md)).
+  ([do-ending-in-return-is-not-seen-as-leaving](do-ending-in-return-is-not-seen-as-leaving.md)).
 - After a `while` whose body always leaves, a value the body moved still
   reads as moved (`(while c (return (sink r)))` then `@r` is TUR-E0201). The
   linear state is rewound there; the move state is not. A false rejection,

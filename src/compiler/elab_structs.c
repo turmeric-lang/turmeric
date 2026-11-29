@@ -3373,6 +3373,18 @@ static void match_fn_join(Elab *e, MatchArm *arms, uint32_t n_arms, Type *result
     free(slots);
 }
 
+/* match-statement-with-return-arm-and-nil-arm-invalid-c: the type an arm
+ * contributes to the match's join.  An arm that leaves -- a `return`, or a
+ * `do` that ends in one -- yields nothing, so it joins as `!` (bottom); the
+ * `return`'s own type is the returned value's, and as the first arm it used to
+ * set the result type.  The first such type is kept in `*leave_ty` for a match
+ * whose every arm leaves, which takes it as `if` does. */
+static Type match_arm_join_type(const Expr *body, Type *leave_ty) {
+    if (body->type.kind == TY_NEVER || !elab_tail_leaves(body)) return body->type;
+    if (leave_ty->kind == TY_UNKNOWN) *leave_ty = body->type;
+    return TYPE_NEVER;
+}
+
 /* The arm check runs one arm at a time against the join so far, and a fn
  * value's representation is not in its type: a carrier arm reads `ptr<void>`
  * beside a defn's `(fn ...)`.  Ask the fn join whether the arms so far and
@@ -4571,6 +4583,9 @@ Expr *elab_match(Elab *e, const Form *call) {
         if (_is_prim) {
             MatchArm *lit_arms = (MatchArm *)arena_alloc(e->arena, n_arms * sizeof(MatchArm));
             Type lit_result = TYPE_UNKNOWN;
+            /* The type of the first arm that leaves, for a match whose every
+             * arm does (the `if` rule: "both diverge; pick either"). */
+            Type lit_leave_ty = TYPE_UNKNOWN;
             /* Arms are alternatives here as in the ADT path below: without
              * this a value consumed in one literal arm read as moved in the
              * next, and as moved after the match on every path. */
@@ -4672,6 +4687,16 @@ Expr *elab_match(Elab *e, const Form *call) {
                 }
                 lit_arms[ai].guard = guard;
                 lit_arms[ai].body = body;
+                /* match-statement-with-return-arm-and-nil-arm-invalid-c: an
+                 * arm that leaves -- `(return 20)`, `(do (log) (return x))`
+                 * -- yields nothing to the match, so it does not vote on the
+                 * result type.  `(return 20)` is typed as `20`, and as the
+                 * first arm it made `0 (return 20) _ nil` an `int` match whose
+                 * `nil` arm was assigned to an `int64_t` temporary. */
+                if (elab_tail_leaves(body) && body->type.kind != TY_NEVER) {
+                    if (lit_leave_ty.kind == TY_UNKNOWN) lit_leave_ty = body->type;
+                    continue;
+                }
                 if (lit_result.kind == TY_UNKNOWN) lit_result = body->type;
                 /* match-join-of-ctor-arm-and-byvalue-arm-reaches-cc: the
                  * result is the first arm's type, so `(match c true (Ok 1.25)
@@ -4702,6 +4727,7 @@ Expr *elab_match(Elab *e, const Form *call) {
                         lit_result = gj;
                 }
             }
+            if (lit_result.kind == TY_UNKNOWN) lit_result = lit_leave_ty;
             if (lit_result.kind == TY_UNKNOWN) lit_result = TYPE_NIL;
             for (uint32_t ai = 0; ai < n_arms; ai++)
                 elab_retype_nullary_ctor_arm(lit_arms[ai].body, lit_result);
@@ -4755,6 +4781,7 @@ Expr *elab_match(Elab *e, const Form *call) {
             out->as.match_.scrutinee = scrutinee;
             out->as.match_.arms      = lit_arms;
             out->as.match_.n_arms    = n_arms;
+            out->as.match_.non_exhaustive = nonexhaustive_optout;
             return out;
         }
     }
@@ -4841,6 +4868,7 @@ Expr *elab_match(Elab *e, const Form *call) {
     bool has_wildcard = false;
 
     Type result_type = TYPE_UNKNOWN;
+    Type leave_ty = TYPE_UNKNOWN;   /* match_arm_join_type */
 
     /* LT1: Snapshot outer-scope linear consumed state before match arms.
      * We restore before each arm's body and verify consistency across arms at the end. */
@@ -4932,16 +4960,15 @@ Expr *elab_match(Elab *e, const Form *call) {
                 arm_lin_states[ai] = linear_state_capture_current(match_lin_bindings, n_match_lin);
                 linear_state_restore(match_lin_bindings, match_lin_before, n_match_lin);
             }
-            arm_diverges[ai] = (body->type.kind == TY_NEVER) ||
-                               (body->kind == EX_RETURN) ||
-                               (body->kind == EX_PANIC)  ||
-                               (body->kind == EX_PANIC_WITH);
+            arm_diverges[ai] = elab_tail_leaves(body);
             arm_moves_leave(&mm, ai, body);
             /* Phase G0: Arm body type consistency check for wildcard/variable arms. */
             Type _wc_unified;
+            /* An arm that leaves yields nothing: it joins as `!` (match_arm_join_type). */
+            Type _wc_ty = match_arm_join_type(body, &leave_ty);
             if (result_type.kind != TY_UNKNOWN
-                    && body->type.kind != TY_UNKNOWN
-                    && !match_arm_type_compatible(e, result_type, body->type, &_wc_unified)
+                    && _wc_ty.kind != TY_UNKNOWN
+                    && !match_arm_type_compatible(e, result_type, _wc_ty, &_wc_unified)
                     && !match_arms_fn_joinable(arms, ai, body, &_wc_unified)) {
                 diag_emit_with_code(DIAG_ERROR, body_form->span,
                                     TUR_E0001_TYPE_MISMATCH,
@@ -4952,8 +4979,8 @@ Expr *elab_match(Elab *e, const Form *call) {
                 goto match_fail;
             }
             arms[ai].body = body;
-            if (result_type.kind == TY_UNKNOWN) result_type = body->type;
-            else if (body->type.kind != TY_UNKNOWN) result_type = _wc_unified;
+            if (result_type.kind == TY_UNKNOWN) result_type = _wc_ty;
+            else if (_wc_ty.kind != TY_UNKNOWN) result_type = _wc_unified;
         } else if (pat_form->tag == F_LIST) {
             /* Constructor pattern: (CtorName var1 var2 ...) */
             if (pat_form->as.list.len < 1) {
@@ -5450,9 +5477,10 @@ Expr *elab_match(Elab *e, const Form *call) {
              * emit a note listing the active skolem equalities so the user can
              * see which type refinement is in effect. */
             Type _arm_unified;
+            Type _arm_ty = match_arm_join_type(body, &leave_ty);
             if (result_type.kind != TY_UNKNOWN
-                    && body->type.kind != TY_UNKNOWN
-                    && !match_arm_type_compatible(e, result_type, body->type, &_arm_unified)
+                    && _arm_ty.kind != TY_UNKNOWN
+                    && !match_arm_type_compatible(e, result_type, _arm_ty, &_arm_unified)
                     && !match_arms_fn_joinable(arms, ai, body, &_arm_unified)) {
                 if (adt->has_result_types && arm_senv.n > 0) {
                     char skolem_note[256];
@@ -5482,17 +5510,14 @@ Expr *elab_match(Elab *e, const Form *call) {
 
             arms[ai].body = body;
             arms[ai].guard = guard_expr;
-            if (result_type.kind == TY_UNKNOWN) result_type = body->type;
-            else if (body->type.kind != TY_UNKNOWN) result_type = _arm_unified;
+            if (result_type.kind == TY_UNKNOWN) result_type = _arm_ty;
+            else if (_arm_ty.kind != TY_UNKNOWN) result_type = _arm_unified;
             /* LT1: Capture outer linear state after this arm's body. */
             if (n_match_lin > 0) {
                 arm_lin_states[ai] = linear_state_capture_current(match_lin_bindings, n_match_lin);
                 linear_state_restore(match_lin_bindings, match_lin_before, n_match_lin);
             }
-            arm_diverges[ai] = (body->type.kind == TY_NEVER) ||
-                               (body->kind == EX_RETURN) ||
-                               (body->kind == EX_PANIC)  ||
-                               (body->kind == EX_PANIC_WITH);
+            arm_diverges[ai] = elab_tail_leaves(body);
             arm_moves_leave(&mm, ai, body);
         } else {
             diag_emit(DIAG_ERROR, pat_form->span,
@@ -5581,6 +5606,10 @@ Expr *elab_match(Elab *e, const Form *call) {
     free(covered);
     free(arm_diverges);
 
+    /* Every arm left: take the first one's type, as `if` does. */
+    if ((result_type.kind == TY_UNKNOWN || result_type.kind == TY_NEVER) &&
+        leave_ty.kind != TY_UNKNOWN)
+        result_type = leave_ty;
     if (result_type.kind == TY_UNKNOWN) result_type = TYPE_NIL;
 
     /* none-arm-not-grounded-by-sibling-some-arm: the join kept the application
@@ -5605,7 +5634,9 @@ Expr *elab_match(Elab *e, const Form *call) {
     if (result_type.kind == TY_ANY) {
         for (uint32_t ai = 0; ai < n_arms; ai++) {
             Expr *b = arms[ai].body;
-            if (!b || b->type.kind == TY_ANY || b->type.kind == TY_NEVER) continue;
+            if (!b || b->type.kind == TY_ANY || b->type.kind == TY_NEVER ||
+                elab_tail_leaves(b))
+                continue;
             Expr *w = elab_coerce_to_any(e, b);
             if (w) arms[ai].body = w;
         }
@@ -5620,6 +5651,7 @@ Expr *elab_match(Elab *e, const Form *call) {
     out->as.match_.scrutinee = scrutinee;
     out->as.match_.arms = arms;
     out->as.match_.n_arms = n_arms;
+    out->as.match_.non_exhaustive = nonexhaustive_optout;
     return out;
 
     /* Shared error epilogue: every failing exit inside the arm loop and the
