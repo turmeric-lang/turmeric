@@ -219,9 +219,12 @@ bool tur_jit_set_preamble_cache(bool on);
  * on (tur_jit_sysroot_target), and from then on REPLACES the system include
  * directories: a header under them comes from the pack or not at all.
  *
- * The pack holds the capturing machine's libc headers verbatim.  They are
- * that libc's, under its licence, and shipping a pack is shipping them: the
- * engine embeds none, which is why this is a file you make and not a default.
+ * A captured pack holds the capturing machine's libc headers verbatim, so
+ * shipping one is shipping them, under that libc's licence (glibc's, on most
+ * Linux machines).  The engine itself embeds no headers yet.  It could: musl's
+ * are MIT and describe glibc's ABI closely enough on x86-64 that the fixture
+ * corpus runs on them but for fibers and continuations
+ * (docs/reported/jit-embed-a-default-sysroot.md has the measurements).
  *
  * Both return 0, or -1 with one line in err.  Not on Windows, where c2mir
  * does not read the system headers in the first place (jit_win_prelude.h). */

@@ -497,10 +497,15 @@ instead. With a pack loaded the engine opens no system header from disk;
 - **A pack is for one target.** It records `<os>-<arch>-<libc>` and loads
   nowhere else. A bad pack -- not a pack, another target, truncated -- is
   ignored with a reason and the engine reads the host's headers as before.
-- **The headers are the libc's, not Turmeric's.** A pack holds the capturing
-  machine's libc headers verbatim, under that libc's licence, and shipping a
-  pack is shipping them. That is why the engine embeds none and a pack is a
-  file you make.
+- **A captured pack carries its libc's licence.** It holds the capturing
+  machine's libc headers verbatim, so shipping one is shipping them: glibc's,
+  on most Linux machines.
+- **The engine embeds no headers yet.** Nothing about licensing prevents it:
+  musl's headers are MIT, the browser module already embeds them, and on
+  x86-64 they describe glibc's ABI closely enough that the fixture corpus runs
+  on them except for fibers and continuations. The measurements and what is
+  left are in
+  [jit-embed-a-default-sysroot](https://github.com/turmeric-lang/turmeric/blob/main/docs/reported/jit-embed-a-default-sysroot.md).
 - **Not on Windows.** There c2mir does not read the system headers at all
   (`src/jit_win_prelude.h` declares what the emitted C uses), though it still
   has to find the MinGW include directory:

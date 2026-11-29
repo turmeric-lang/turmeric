@@ -61,14 +61,20 @@ Measured on Ubuntu 24.04 x86-64:
 
 ### What was not done, and why
 
-- **The engine embeds no headers.** A pack holds the capturing machine's libc
-  headers verbatim, and on Linux those are glibc's and the kernel's. Shipping
-  them inside every `tur` binary is a licensing decision, not an engineering
-  one, so a pack is a file the user makes. That is also why fix direction 1
-  below (a hand-written prelude with guard stuffing, as on Windows) was the
-  alternative considered; it lost because it means maintaining by-value libc
+- **The engine embeds no headers.** A pack captured from this machine holds
+  glibc's and the kernel's headers verbatim, and shipping those inside every
+  `tur` binary would be a licensing decision. That was the reason given when
+  this was closed, and it is only half an answer: it rules out embedding
+  *glibc's* headers, not embedding any. musl's are MIT and the browser module
+  already embeds them. What was actually in the way was an ABI worry -- musl's
+  headers describing glibc's layouts -- that was asserted here and not
+  measured. Measured since, it mostly holds up in musl's favour, and the work
+  is filed as
+  [jit-embed-a-default-sysroot](../reported/jit-embed-a-default-sysroot.md).
+- **A hand-written prelude was the other route considered** (fix direction 1
+  below, as on Windows). It lost because it means maintaining by-value libc
   layouts by hand for each OS, architecture and libc, where a pack takes them
-  from the headers that define them.
+  from headers that define them.
 - **The stdlib is not embedded.** It is this project's own source and a host
   can ship the directory; `TurJitTurmericOptions.stdlib_dir` names it.
 - **macOS and arm64 are unmeasured.** Nothing in the mechanism is specific to
