@@ -14820,8 +14820,14 @@ Expr *elab_defn(Elab *e, const Form *call) {
 
     /* Phase R5: Store ^no-unwind attribute on the binding */
     b->no_unwind = no_unwind;
-    /* ^used: retain with external C linkage under separate compilation */
-    b->retain_c_linkage = retain_c_linkage;
+    /* ^used: retain with external C linkage under separate compilation.
+     * ^export-as implies it (plot-typed-api-has-no-ffi-shim): the attribute
+     * exists to give OTHER units a stable C name to call -- plot's per-kind
+     * inline C in plot/decor `extern`-declares plot/core's
+     * `plot_ctx_line_style` -- and a `static` definition left a `--shared`
+     * image with that name undefined, which dlopen(RTLD_NOW) refuses.  An
+     * executable build happened to link (its modules share one unit). */
+    b->retain_c_linkage = retain_c_linkage || c_export_name != NULL;
     /* closure-drop-glue S1c (non-retaining fn-param inference): a fn-typed / ^fat
      * parameter that the body only CALLS -- never lets escape as a value -- does
      * not retain a capturing-closure argument, so that argument's heap env may be

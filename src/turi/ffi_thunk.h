@@ -63,6 +63,58 @@ bool tur_ffi_native_note_records(TuriNativeFn fn, void *ud, char *sig,
                                  size_t *arg_at, const struct AdtDef **defs,
                                  uint32_t n_params);
 
+/* plot-typed-api-has-no-ffi-shim: how a value of one type crosses between a
+ * session and a spice image, where the two do not agree on its bytes.  A
+ * `(Vec T)` slot (manifest :vec, class 'V') is the vec pointer word in C, but
+ * its cells are the session's own only when T is a word: compiled code keeps
+ * a by-value record as a malloc'd box per cell and a float32 as its 32 bits,
+ * and a function as a fat closure handle, where the session has a record
+ * value, a double and an interpreter closure.  A record's `(Vec T)` field
+ * (in a :record slot or a vec's record cell) is the same question one level
+ * down.  The manifest says only :vec / :record; the module's defn says which
+ * T, so the interpreter notes a spec per slot on import, as it notes records.
+ *
+ * `kind` is
+ *   'i' -- an int, pointer, opaque handle or existential package word
+ *   'f' -- a double, as its bits
+ *   'c' -- a cstr
+ *   'b' -- a bool, stored 0/1
+ *   'F' -- a float32, stored as its 32 bits (converted both ways)
+ *   's' -- a by-value record `def` with layout `sig` ('{' first); `fields`
+ *          are its `(Vec T)` fields, its own and those of records it holds
+ *          by value, each at byte `off` of its C bytes and at `path` (field
+ *          indices, outermost first) in the session's record value
+ *   'V' -- a vec whose elements are `elem`
+ *   'k' -- a function in a parameter's vec: the slot's callback signature
+ *          (tur_ffi_native_note_callback) and trampoline
+ * and 0 for a slot that needs nothing past its class.  Everything a spec
+ * points at is malloc'd and owned by it (tur_ffi_val_spec_clear). */
+typedef struct TurFfiValSpec TurFfiValSpec;
+#define TUR_FFI_FIELD_PATH_MAX 4
+typedef struct TurFfiValField {
+    size_t         off;
+    uint32_t       path[TUR_FFI_FIELD_PATH_MAX];
+    uint8_t        path_len;
+    TurFfiValSpec *vec;      /* kind 'V' */
+} TurFfiValField;
+struct TurFfiValSpec {
+    char                 kind;
+    const struct AdtDef *def;
+    char                *sig;
+    TurFfiValField      *fields;
+    uint32_t             n_fields;
+    TurFfiValSpec       *elem;
+};
+void tur_ffi_val_spec_clear(TurFfiValSpec *sp);
+
+/* True for a spice-export native with a vec or record slot whose specs are
+ * not noted yet.  note_vals hands it one spec per slot -- [0] the result,
+ * [1 + k] parameter k -- taking ownership of the array and everything in it
+ * when it returns true. */
+bool tur_ffi_native_wants_vals(TuriNativeFn fn, const void *ud);
+bool tur_ffi_native_note_vals(TuriNativeFn fn, void *ud, TurFfiValSpec *specs,
+                              uint32_t n_params);
+
 /* jit-ffi-c2mir-plan F2: bind `name` to a thunk-backed native that calls
  * the resolved C function `fn` with the signature described by `ret_class`
  * + `arg_classes[n]` (the 'i'/'f'/'F'/'v' vocabulary of turi/jit_ffi.h).
@@ -170,6 +222,12 @@ TuriValue tur_eval_agg_from_bytes(TuriEnv *env, const struct AdtDef *def,
                                   const char *sig, const void *bytes);
 bool tur_eval_agg_to_bytes(const struct AdtDef *def, const char *sig,
                            TuriValue v, void *bytes);
+/* Store `v` at field path `path` (field indices, outermost first) of the
+ * record value `rec`; false when a step is not a record or has no such
+ * field.  The spice FFI swaps a record's vec fields for session vecs this way
+ * (plot-typed-api-has-no-ffi-shim). */
+bool tur_eval_struct_set_path(TuriValue rec, const uint32_t *path, uint32_t n,
+                              TuriValue v);
 
 /* RP5: register the `reload` native so the user can type `(reload)`
  * at the prompt. Available even when no spice is currently loaded

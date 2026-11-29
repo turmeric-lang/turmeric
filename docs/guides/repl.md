@@ -659,10 +659,16 @@ Arguments are marshaled per the defn's signature recorded in
 - **`:float` class** -- `:float`, `:float32`, `:float64`. Passed in a
   vector register.
 
-Three more slot kinds ride on those registers:
+Five more slot kinds ride on those registers:
 
 - **Opaque handles** -- a `defopaque` type (`Frame`, `(Col float)`) is a
   word, in the `:int` class.
+- **Existential packages** -- an `(exists [a] [(C a)] a)` value (plot's
+  `AnyRenderer`) is the compiled box's word, also in the `:int` class. The
+  session holds the box a compiled constructor returned and hands it back
+  to compiled code. Do not `open` one in the session: its own packs are not
+  that box, and the interpreter computes with the box's address instead of
+  refusing ([interp-open-of-compiled-existential-is-silent](https://github.com/turmeric-lang/turmeric/blob/main/docs/reported/interp-open-of-compiled-existential-is-silent.md)).
 - **`:record`** -- a by-value `defstruct` (linalg's `mat`) crosses as its C
   bytes, packed from the session's record and rebuilt from a record result.
   The layout comes from the module's own defn, so import the module before
@@ -675,6 +681,23 @@ Three more slot kinds ride on those registers:
   arguments and result are scalars, opaque handles or by-value records. As
   with records, import the module first: its defn gives the callback's
   signature.
+- **`:vec`** -- a `(Vec T)` parameter or result whose element is a word (an
+  int, pointer, opaque handle or existential), a `float`, a `float32`, a
+  `cstr`, a `bool`, a by-value record or another such vec -- and, in a
+  parameter, a function. A vec of words (or of vecs of words) is handed
+  over itself: one vec, so what either side pushes the other sees. A vec of
+  records, `float32`s or functions is copied into the layout compiled code
+  keeps them in (a box per record, a float's 32 bits, a closure handle
+  around the slot's trampoline), and copied back after the call if compiled
+  code changed it; what the session pushes after the call is not seen by a
+  compiled holder of the copy. A vec of words compiled code returns is read
+  in place (it stays compiled code's, and `vec-free` frees it); any other
+  result comes back as a new session vec. A vec handed over is kept for as
+  long as the session, since compiled code may hold it (plot's renderers
+  keep their data). Import the module first: its defn gives `T`.
+- **A record's vec fields** cross by the same rules, in a record nested by
+  value too, so a `defstruct` with a `(Vec Point)` field takes a session
+  record as it is.
 
 The marshaler accepts compatible Turmeric values:
 
@@ -697,15 +720,15 @@ error: ffi: 'sh/add42' expects 1 arg, got 0
 
 ### Current limits (v1)
 
-- **Other structured types** -- a heap ADT, an existential, a `(Vec T)`
-  -- have no class, so an export taking or returning one gets no `__ffi`
-  shim. The REPL reports that when the export is called. An embedder that
-  attaches the spice (the notebook) leaves the export's own defn in place
-  instead, and the spice's inline-C bodies refuse when it runs. plot's
-  typed API is the case in point:
-  [plot-typed-api-has-no-ffi-shim](https://github.com/turmeric-lang/turmeric/blob/main/docs/reported/plot-typed-api-has-no-ffi-shim.md).
-- **A callback whose signature is not scalars, opaque handles and
-  records** (an ADT, a `(Vec T)`, another function), or a C function
+- **Other structured types** -- a heap ADT, an `Option` or `Result`, a
+  `(Vec T)` of anything but the elements above, a vec of functions as a
+  result -- have no class, so an export taking or returning one gets no
+  `__ffi` shim. The REPL reports that when the export is called. An
+  embedder that attaches the spice (the notebook) leaves the export's own
+  defn in place instead, which runs if it is plain Turmeric and stops at
+  the spice's first inline-C body if not.
+- **A callback whose signature is not scalars, opaque handles, existentials
+  and records** (an ADT, a `(Vec T)`, another function), or a C function
   pointer (`extern-c`'s typed kind), gets no shim the same way.
 - **Spice exports are pre-bound**, so you don't need to import them --
   call them directly. A top-level `(import M :refer [...])` (or `:as`)

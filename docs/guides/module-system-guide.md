@@ -431,6 +431,13 @@ This bypasses module mangling: the emitted C function will be named exactly
 
 The argument must be a string literal.
 
+An `^export-as` defn keeps external linkage even when the module does not
+export it, as `^used` does, so another module's inline C can `extern`-declare
+the name and call it. plot's per-kind drawing does that with plot/core's
+private `plot_ctx_line_style`. (Before 2026-11-29 such a defn was `static` in
+its unit: an executable build, whose modules share one unit, linked, and a
+`--shared` library was left with the name undefined.)
+
 ---
 
 ## Auto-Loaded Stdlib Modules
