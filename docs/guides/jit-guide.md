@@ -381,6 +381,12 @@ disagree.
   `tests/turi/jit-embed.c` is the proof, cross-checking `turi_eval` against a
   JIT'd image on the same computation. Note that c2mir discards the
   `constructor` attribute, so this path calls `__tur_static_init` explicitly.
+  The API takes C, not Turmeric: an embedder that wants to compile `.tur`
+  source also needs the driver's front half (`compile_to_c`, in the
+  `tur_front` objects, which `libturi.a` does not contain), has to link
+  `libturi.a` whole so the image can resolve the runtime by name, and needs
+  the host's libc headers and the stdlib on disk at compile time. See
+  [jit-embedding-is-not-toolchain-free](../reported/jit-embedding-is-not-toolchain-free.md).
 - **Tests.** `tests/run-jit.sh` (whole corpus), `tur_repl_spice_jit`,
   `tur_jit_embed`, plus a dedicated `-DTUR_JIT=ON` CI leg that guards against
   silently losing the flag and reporting green having run nothing.

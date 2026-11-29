@@ -16,6 +16,16 @@
 > - **T5.B-T5.D** are split out into the Android, iOS and web plans; none is
 >   started.
 > - **T5.E** is not started.
+> - **Checked 2026-11-29, by the JIT spike**
+>   ([jit-godot-embedding-spike](../../archive/jit-godot-embedding-spike.md)):
+>   the way to run on a player's machine with no compiler is to ship the
+>   per-script AOT libraries prebuilt, not to JIT. A warm cache loads 20
+>   scripts in 0.26 s and 93 MB with no `tur` and no `cc` invoked. Two things
+>   stop that working in an export today, and neither is in a phase below:
+>   the cache key hashes the `tur` binary's path and mtime, so a machine
+>   without that binary misses every slot (measured: `TUR_BIN=/nonexistent`
+>   against a warm cache fails the build and runs interpreted); and the cache
+>   lives under `.godot/`, which an exported project does not carry.
 > - **T5.F** is partly there. Its precondition, the breakpoint debugger,
 >   shipped 2026-06-28. Paused-frame locals now reach Godot's debugger as
 >   strings (`turi_debug_frame_locals`), but `_debug_get_globals` returns an

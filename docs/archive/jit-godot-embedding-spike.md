@@ -1,5 +1,277 @@
 # Research spike: should turmeric-godot use the JIT instead of shelling out to `cc`?
 
+> **Status:** Closed 2026-11-29 with a verdict. The spike was run end to end in
+> a real Godot on Linux; the earlier Windows stand-in and macOS AOT
+> measurements are kept below as history.
+
+**Verdict.** In-process JIT compilation is
+
+- **(a) viable in a Godot host -- yes.** The real shim, linked against a
+  JIT-enabled `libturi`, loads in Godot 4.3, compiles `paddle-pong`'s scripts
+  in process with no subprocess and no `cc`, and the game's assertions pass
+  through the result.
+- **(b) fast enough to drop the on-disk cache -- no.** The compile is about 5x
+  faster than the subprocess build, but the cache was never only saving a
+  compile. A project of 20 scripts starts in 0.26 s and 93 MB from a warm
+  cache, and in 9.6 s and 935 MB through the JIT.
+- **(c) not a replacement, and not the answer to the problem this spike was
+  opened for.** The JIT stops *running* a C toolchain; it still *reads* one.
+  On a machine with no libc development headers it fails at the first
+  `#include` and the script falls back to the interpreter. What it is good
+  for is the opposite case from the one question 5 guessed: an editor
+  session's reload of a script that just changed, where the cache cannot hit.
+
+Nothing here should be landed as a second path. The scratch code is on
+`turmeric-godot` branch `claude/gifted-clarke-2c66lh` (`scons jit=yes`), and
+stays there.
+
+## What was run
+
+Linux x86-64 (Ubuntu 24.04, gcc 13.3, 4 cores), Godot 4.3-stable headless,
+turmeric `main` at `b867af5b` (v0.73.0) built Release with `-DTUR_JIT=ON
+-DCMAKE_POSITION_INDEPENDENT_CODE=ON`, turmeric-godot `main` at `9708d81`.
+Baseline first: the unmodified shim passes all 30 headless drivers, pong
+under the subprocess AOT route included.
+
+The scratch route keeps the staging layer and swaps only the back half, as
+the 2026-09-09 note below predicted:
+
+```
+stage tg-godot.tur + <script>.tur + a synthetic root        (unchanged text)
+  -> compile_to_c            (the compiler's front half, in process)
+  -> jit_try_split_preamble  (swap the runtime preamble for its declarations)
+  -> tur_jit_compile_image   (c2mir + MIR link + eager generation)
+  -> tur_jit_image_sym       (per manifest row, and its __ffi shim)
+```
+
+It is `repl_jit_build` ([src/driver/jit.c](../../src/driver/jit.c)) rewritten
+against what an embedder can link. `AotImage` wraps the resident image, and
+`aot_dispatch` is untouched: it cannot tell which route produced the pointer.
+
+```
+[turmeric res://scripts/ball.tur AOT] JIT image: front 33.4 ms + post 0.8 ms
+  + engine 174.1 ms = 208.3 ms; emitted C 12487 lines, c2mir saw 8504 lines
+  (split on); 110 exports, 110 ffi shims
+[turmeric-godot AOT] first dispatch routed via AOT: ball/_process
+[turmeric-godot AOT] first dispatch routed via AOT: paddle/_process
+[pong] all assertions passed
+```
+
+With the route forced on for every driver under `examples/spike`, all 28
+pass. Six script loads got an image. Nineteen were refused by the front half
+and ran interpreted -- the staging layer's refusals (the variadic `godot-call`
+family and the rest of
+[godot-aot-staged-build-lacks-godot-natives](../reported/godot-aot-staged-build-lacks-godot-natives.md)),
+which are the same for either back half because it is the same staged text.
+
+## The six questions
+
+### 1. Does the shim link and load with a JIT-enabled `libturi`? Yes, given three things
+
+Each was found by failing first.
+
+- **`libtur_mir.a`**, as the Windows note below says. Linking without it still
+  succeeds while nothing references the engine, and gives a JIT-less shim.
+- **The compiler's front half, which is not in `libturi.a`.** The embedding
+  API takes *C*: `tur_jit_compile_image(csrc, ...)`. What turns Turmeric into
+  C is `compile_to_c`, in the `tur_front` OBJECT library
+  ([src/CMakeLists.txt:563](../../src/CMakeLists.txt)) that the `tur`
+  executable and the browser module link. It has no archive and no installed
+  form, so the scratch build names five `.o` files inside a CMake build tree.
+  The sequence around it -- the emission flags, the manifest sink, the include
+  hoist, the split-preamble swap -- is `static` inside `driver/jit.c`.
+- **`libturi.a` whole.** JIT'd code resolves the runtime by name when the
+  image links. A static archive contributes only the members something
+  references, so a normally linked shim exports 590 `tur_*` symbols where the
+  whole archive exports 616, and the image fails with
+  `import of undefined item tur_set_contract_handler`.
+
+One thing the AOT route needs and this one does not: promoting the extension
+to the global symbol scope. With that step skipped
+(`TURMERIC_GODOT_JIT_NO_PROMOTE=1`) both scripts still link and run. The
+engine's `dlsym(RTLD_DEFAULT)` is called from inside the extension, and glibc
+answers it from the calling object's own scope. Not checked on musl.
+
+### 2. W^X inside a host process -- works on stock Linux; macOS still open
+
+MIR reserves 128 MB of `PROT_EXEC` address space per image and flips pages
+between `PROT_WRITE|PROT_EXEC` and `PROT_READ|PROT_EXEC` as it generates:
+6605 round trips for pong's two images (`strace`). Godot on a default Linux
+allows that. A host that forbids writable-and-executable mappings (an SELinux
+`execmem` denial, systemd's `MemoryDenyWriteExecute`) would refuse it; that
+was not tested. The macOS hardened-runtime half is exactly as open as it was:
+no Mac was available.
+
+### 3. `constructor` -- nothing for the shim to do
+
+`tur_jit_compile_image` looks up `__tur_static_init` and calls it before it
+returns ([src/jit_engine.c](../../src/jit_engine.c), "S1b, applied to the
+no-main case"). The shim needs no init ordering of its own.
+
+### 4. What happens to the cache? It stays
+
+Compiling one script (`ball.tur`, 34 lines; 12,487 lines of emitted C, of
+which c2mir is handed 8,504 once the runtime preamble is swapped for its
+declarations):
+
+| | wall |
+| --- | --- |
+| JIT, in process | 200-265 ms (front half ~30, c2mir ~135, link ~11, generation ~20) |
+| JIT with `tur_jit_set_preamble_cache`, second script on | ~139 ms |
+| `tur build --shared` subprocess, same staged tree | 1.05-1.3 s |
+
+So the Windows note's ratio holds up in a real project, at about 5x here.
+What does not hold up is its conclusion. Starting a project -- 20 scripts
+loaded, then one of them reloaded 10 times
+(`tools/jit-spike/mem-probe.sh` on the scratch branch):
+
+| route | wall | RSS after 20 loads | RSS after 10 reloads |
+| --- | --- | --- | --- |
+| interpreter | 1.7 s | 741 MB | 1026 MB |
+| AOT, cold cache | 23.5 s | 743 MB | 743 MB |
+| AOT, warm cache | **0.26 s** | **93 MB** | 93 MB |
+| JIT, nothing cached | 9.6 s | 935 MB | 1211 MB |
+
+A warm cache skips two things, not one: the compile, and the interpreter pass
+that every other route runs first to learn the script's inspector exports and
+signals (the fast path reads them from a sidecar instead). That pass is the
+expensive part -- about 33 MB per script, which is its own defect:
+[godot-generated-facade-costs-31mb-per-script](../reported/godot-generated-facade-costs-31mb-per-script.md).
+The JIT image adds about 7 MB per script on top, plus roughly 60 MB once for
+the C front end's high-water mark. A freed image's memory is reused: a reload
+grows RSS by 27.6 MB under the JIT against 28.5 MB interpreted, so the image
+itself leaves nothing behind.
+
+Throughput of the generated code, `aot-bench-heavy` (50 nested calls per
+`hot()`):
+
+| route | per call |
+| --- | --- |
+| interpreter | 16,800 ns |
+| MIR JIT | 1,030-1,085 ns |
+| `cc -O2` library | 550-630 ns |
+
+Sixteen times the interpreter, a little over half of `cc`.
+
+The time is where the 2026-09-09 note said it would be: every image
+recompiles the `tg-godot` declarations module, 110 exports of it, to reach a
+34-line script. Compiling that once per process instead of once per script
+would need one image to resolve against another, which the engine's resolver
+(`dlsym`) does not do.
+
+### 5. Replacement or second path? Neither solves "no toolchain on the player's machine"
+
+The spike's premise was that "the JIT removes the external compiler: c2mir is
+vendored into `libturi`". It removes the compiler *process*. Per compile,
+inside Godot, the route read (`strace`):
+
+- **114 system headers under `/usr/include`** -- `stdio.h`, `pthread.h`,
+  `sys/select.h` and what they pull in. They come with `libc6-dev`, not with
+  libc.
+- **35 stdlib `.tur` files**, which compiled-mode elaboration preloads from
+  `TUR_STDLIB_DIR`. The interpreter path the shim uses today reads none.
+- **`src/runtime/hamt.h`** from the turmeric tree.
+
+With `/usr/include` hidden (a mount namespace):
+
+```
+<tur-jit>:89:10: error in opening file sys/select.h
+[turmeric res://scripts/ball.tur AOT] turmeric-godot JIT: engine could not compile the image
+[pong] all assertions passed
+```
+
+The failure is clean -- the script runs interpreted -- but it is the failure a
+player's machine would produce every time. Windows is the same shape by
+construction: the engine finds the UCRT include directory by walking `PATH`
+for `cc.exe` (`jit_win_sys_include_dir`, [src/driver/jit.c](../../src/driver/jit.c)),
+so it works where MinGW is installed. That one is read from the code, not
+re-measured.
+
+So the machines where the JIT works and the subprocess route does not are few:
+both need a development toolchain's files, and only one of them executes it.
+The browser module shows what closing that gap costs -- it embeds a musl
+header subset (`tools/wasm-jit/headers.txt`) -- and that work is filed as
+[jit-embedding-is-not-toolchain-free](../reported/jit-embedding-is-not-toolchain-free.md).
+
+Which turns question 5's guess around. It supposed a shipped game wants the
+JIT and an editor session may still want AOT. Measured, a shipped game wants
+neither compiler: the 0.26 s / 93 MB row is a game whose libraries were built
+somewhere else. The editor is where the JIT earns anything, on a reload of a
+script that was just edited, where the cache misses by definition and 0.2 s
+beats 1.1 s.
+
+Shipping prebuilt libraries does not work today either, for a smaller reason:
+the cache key hashes the `tur` binary's path and mtime
+(`tur_identity`, `turmeric-godot/src/aot/aot_cache.cpp`). With a warm cache
+and `TUR_BIN=/nonexistent/tur` both pong scripts miss, fail the build with
+exit 127 and run interpreted. Noted in
+[godot-binding-shipping-breadth-plan](../upcoming/godot/godot-binding-shipping-breadth-plan.md).
+
+### 6. Fixture-level correctness -- no JIT-only divergence on Linux x86-64
+
+`TUR=./build-rel/tur bash tests/run-jit.sh`: **4238 passed, 22 failed, 71
+skipped.** All 22 are refinement and contract checks, the class the harness's
+own header says is red on any Release binary. Six of them were run through
+`tests/run.sh` on the same build and fail the same way there, so they say
+nothing about the JIT.
+
+19 of the passes went through the `cc` fallback: the arc, atomic,
+cancellation, future, promise, work-stealing and thread-local fixtures, whose
+C c2mir rejects. An embedder has no `cc` fallback
+([src/jit_engine.h](../../src/jit_engine.h), embedding note 3), so in Godot
+those programs would run interpreted.
+
+## Smaller findings
+
+- **The split preamble is load-bearing for an image build, not an
+  optimization.** With it off, the full translation unit fails with
+  `error in opening file stdatomic.h`. `tur jit` survives the same switch
+  because it prunes the unit first, which an image whose exports are `static`
+  cannot do. The split engages only when the emitted preamble's hash matches
+  the runtime `libturi` carries, so the stdlib on disk and the linked
+  `libturi` have to come from the same build.
+- **The route has the AOT route's reach exactly.** `score.tur` is refused for
+  calling `(godot-call ...)` under either back half.
+
+## What was not measured
+
+- macOS at all, so question 2's hardened-runtime half and MAP_JIT.
+- Windows inside a real Godot. The stand-in result below still stands alone.
+- arm64, and a `template_release` build of the shim.
+- Scripts loaded from more than one thread. `compile_to_c` works on process
+  globals, and nothing here loaded two scripts at once; see
+  [godot-shim-threading-under-workerthreadpool](../reported/godot-shim-threading-under-workerthreadpool.md).
+- A project of distinct scripts. The startup table loads 20 copies of one.
+- A host that denies writable-and-executable memory.
+
+## Reproducing
+
+```sh
+# turmeric
+cmake -S . -B build-rel -DCMAKE_BUILD_TYPE=Release \
+      -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DCMAKE_POSITION_INDEPENDENT_CODE=ON
+cmake --build build-rel -j          # all targets: tur_front's objects too
+
+# turmeric-godot, branch claude/gifted-clarke-2c66lh
+scons platform=linux arch=x86_64 target=template_debug jit=yes
+cd examples/paddle-pong-tur
+TURMERIC_GODOT_AOT=1 TURMERIC_GODOT_JIT=1 \
+TURMERIC_GODOT_JIT_SDK=/path/to/turmeric \
+  godot --headless --path . --script scripts/pong_driver.gd
+```
+
+`TUR_JIT_TIMING=1` adds the engine's phase breakdown.
+`TURMERIC_GODOT_JIT_PREAMBLE_CACHE=1`, `TURMERIC_GODOT_JIT_NO_SPLIT=1` and
+`TURMERIC_GODOT_JIT_NO_PROMOTE=1` are the three switches the numbers above
+used.
+
+---
+
+# History
+
+Everything below is the spike as it stood before the 2026-11-29 run: two
+dated partial answers, then the original text.
+
 > **QUESTION 1 ANSWERED YES, 2026-09-08, ON WINDOWS.** The spike says to try
 > Linux or macOS first "where the JIT is known to work". Windows turned out to
 > be both the harder case and the one where the answer matters most, so it went
@@ -52,7 +324,7 @@
 > - Not the real shim -- a stand-in plugin with one exported function.
 > - Windows only, Release libturi only. The macOS `MAP_JIT` / hardened-runtime
 >   question (spike question 2) is untouched, and J5 in
->   [godot-binding-refresh-plan.md](../archive/godot-binding-refresh-plan.md)
+>   [godot-binding-refresh-plan.md](godot-binding-refresh-plan.md)
 >   records that MIR's interpreter tier is *not* an escape hatch there.
 > ### Question 4 answered too: the cache is not needed on this route
 >
@@ -121,7 +393,7 @@ Windows note -- that is where it goes from "nice" to "load-bearing."
 > ### MEASURED 2026-09-09 -- question 4 has a number, and question 5 has an answer
 >
 > From the AOT-natives work in
-> [godot-aot-staged-build-lacks-godot-natives.md](godot-aot-staged-build-lacks-godot-natives.md),
+> [godot-aot-staged-build-lacks-godot-natives.md](../reported/godot-aot-staged-build-lacks-godot-natives.md),
 > which made a real script AOT-compile end to end for the first time. Measured on
 > macOS arm64 with `tur` v0.46.0 and Godot 4.3, not reasoned about.
 >
@@ -213,7 +485,7 @@ the GDExtension **already statically links**.
    application the JIT does not control is a different proposition from doing it
    in `tur`. On macOS this is the MAP_JIT/hardened-runtime question (the plan
    notes the arm64 macOS MAP_JIT gate is closed for `tur` --
-   [jit-engine-plan.md:70](../upcoming/jit-engine-plan.md) -- but Godot ships
+   [jit-engine-plan.md:70](jit-engine-plan.md) -- but Godot ships
    with its own entitlements and codesigning). On Windows it is the EDR /
    antivirus question. Neither is answered by `tur`'s own JIT working.
 3. **`constructor` attribute.** c2mir discards it, so the embedding path must
@@ -245,7 +517,7 @@ the AOT path there depends on the most fragile platform code in the shim
 all of which the JIT path would delete rather than fix.
 
 But it compounds risk rather than avoiding it: it needs a Windows JIT to exist
-at all. Sequence [jit-windows-support-spike.md](../archive/jit-windows-support-spike.md)
+at all. Sequence [jit-windows-support-spike.md](jit-windows-support-spike.md)
 first, or at minimum read its question 1 before planning anything Windows-shaped
 here. That spike's questions 3 and 4 (emitted `__asm__`, executable memory) hit
 this path unchanged.
@@ -268,7 +540,7 @@ or instead of the AOT path. Plus a measured script compile time, since question
 
 ## Related
 
-- [jit-windows-support-spike.md](../archive/jit-windows-support-spike.md) -- sequence that
+- [jit-windows-support-spike.md](jit-windows-support-spike.md) -- sequence that
   one first for anything Windows-shaped.
 - [docs/guides/jit-guide.md](../guides/jit-guide.md) -- "Embedding" section.
 - [docs/upcoming/windows-remaining-plan.md](../upcoming/windows-remaining-plan.md) -- WIN2.

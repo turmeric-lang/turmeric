@@ -101,8 +101,13 @@ Payload header (sketch): magic, format version, the S2 runtime preamble hash
 2. **Plugins / hot-loadable modules.** A `.bmir` loaded by a host that links a
    JIT-enabled `libturi` is a natural plugin format. This is close to what the
    Godot embedding spike is after
-   (`docs/reported/jit-godot-embedding-spike.md`), and may be the more
+   (`docs/archive/jit-godot-embedding-spike.md`), and may be the more
    valuable variant than standalone executables.
+
+   Both cases above assume c2mir needs nothing from a toolchain. As of
+   2026-11-29 it does: it opens the host's libc headers at every compile
+   (`docs/reported/jit-embedding-is-not-toolchain-free.md`), so a fresh
+   machine cannot produce anything until that is closed.
 3. **Fast builds of large programs (weak case).** For iteration, `tur jit`
    already covers this; for distribution you usually want the optimized `cc`
    binary anyway.

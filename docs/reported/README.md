@@ -2803,11 +2803,19 @@ on 2026-11-27, after
 [turmeric-godot#7](https://github.com/turmeric-lang/turmeric-godot/pull/7)
 merged on 2026-11-24.
 
+`jit-godot-embedding-spike` was closed with a verdict and moved to
+[docs/archive](../archive/jit-godot-embedding-spike.md) on 2026-11-29: the
+in-process JIT works in a real Godot, is not fast enough to drop the cache,
+and does not remove the need for a toolchain's files. The two rows it left
+behind are `godot-generated-facade-costs-31mb-per-script` and
+`jit-embedding-is-not-toolchain-free`.
+
 | Report | Severity | One line |
 | --- | --- | --- |
 | [godot-aot-staged-build-lacks-godot-natives](godot-aot-staged-build-lacks-godot-natives.md) | medium (AOT gaps) | **Downgraded from high 2026-10-08.** The original defect -- the staged project has no `godot-*` natives, so no real script AOT-compiles -- was fixed in `turmeric-godot` on 2026-09-09: the stager wraps the script in a `defmodule` importing `tg-godot` and the natives bind at `dlopen` (`paddle-pong-tur` passes under AOT). Left, all build-time refusals: the variadic `godot-call*` natives, the unstaged per-class facade, `godot-connect-typed`, `godot-export` in a hand-written `defmodule`, and Windows (a PE DLL cannot link with the natives undefined; not re-measured). Interpreter path unaffected |
 | [linux-glibc-baseline-untested-in-ci](linux-glibc-baseline-untested-in-ci.md) | low | Every Linux CI job builds on `ubuntu-latest`, so a source needing a newer glibc builds green and fails downstream. `v0.73.0` shipped one: the JIT sources use `RTLD_DEFAULT` without `_GNU_SOURCE` and do not compile on Ubuntu 22.04 (glibc 2.35). That instance is fixed; no job guards the next |
-| [jit-godot-embedding-spike](jit-godot-embedding-spike.md) | research | Whether the JIT can replace the AOT stage-and-subprocess cache in the GDExtension |
+| [godot-generated-facade-costs-31mb-per-script](godot-generated-facade-costs-31mb-per-script.md) | medium | Every script evaluates the 2234-wrapper generated facade into its own interpreter env: about 31 MB resident per script, and about 27 MB more on every reload that is never returned. 20 scripts sit at 741 MB; a warm AOT cache loads the same 20 in 93 MB. Found by the JIT spike, but it is the interpreter path alone |
+| [jit-embedding-is-not-toolchain-free](jit-embedding-is-not-toolchain-free.md) | low (enhancement) | The JIT reads the host's libc headers (92 files for a hello program), the stdlib sources and `hamt.h` at every compile, so it fails on a machine with no development toolchain. And `libturi`'s embedding API takes C: `compile_to_c` is in the `tur_front` objects, which `libturi.a` does not contain and nothing installs |
 | [godot-shim-threading-under-workerthreadpool](godot-shim-threading-under-workerthreadpool.md) | medium (latent) | `cb_call` runs every interpreted method through `turi_call` on the script's single, unlocked `TuriEnv`, which is not thread-safe, so a node on a `WorkerThreadPool` sub-thread process group or the physics thread can corrupt it. The MIR half of J7 is already solved in-tree. Split out of the archived godot-binding-refresh plan's J7 |
 
 ## Platform-independent, found on a platform sweep
