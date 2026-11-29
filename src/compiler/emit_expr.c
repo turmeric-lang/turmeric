@@ -7645,7 +7645,14 @@ static bool match_scrut_owns_vsp_box(EmitCtx *ctx, const Expr *m, Type scrut_ty)
     while (s && s->kind == EX_ASCRIBE) s = s->as.ascribe_.inner;
     if (!s || s->kind != EX_CALL) return false;
     if (emit_call_drop_after_stamped(ctx, s)) return false;
-    if (!emit_init_owns_fresh_sum(ctx, s)) return false;
+    /* A producer the CPS backend lowers registers the box with the reap list
+     * once (fresh_scrut_reap), so one that performs AFTER minting it -- and so
+     * may hand the same box out once per resume -- is owned here too. */
+    bool reap_once = ctx->match_tail && ctx->match_tail->node == m &&
+                     ctx->match_tail->fresh_scrut && ctx->match_tail->fresh_scrut_reap;
+    if (!emit_init_owns_fresh_sum(ctx, s) &&
+        !(reap_once && call_returns_fresh_sum_box_reaped(s)))
+        return false;
     if (!adt_app_has_boxed_struct_payload(ctx, scrut_ty)) return false;
     for (uint32_t i = 0; i < m->as.match_.n_arms; i++)
         if (m->as.match_.arms[i].pattern.is_var) return false;

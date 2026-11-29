@@ -11405,6 +11405,18 @@ static void emit_match(CE *ce, const CTerm *t) {
             if (byval && bi < arm->ctor->n_fields &&
                 adt_field_is_inline_byval(&arm->ctor->fields[bi]))
                 ce_line(ce, "%s %s = %s->%s;", ctype, bname, sv, mp);
+            /* heap-adt-field-struct-box-never-freed: a by-value aggregate
+             * field of a CARRIER sum rides a heap box whose pointer is the
+             * slot word (`TransformError`'s `(InputError ParseError)` in
+             * turmeric-spices' dom-core) -- copy it out of the box, as the
+             * direct emitter's B3 arm does.  The scalar cast below is
+             * "conversion to non-scalar type requested" for an aggregate.
+             * Reached once a struct with an opaque or `^heap` field went by
+             * value; such a struct is not inlined in a sum that is not. */
+            else if (!byval && bi < arm->ctor->n_fields &&
+                     emit_type_is_byvalue_adt(ce->ctx, fb->type) &&
+                     strchr(ctype, '*') == NULL && strcmp(ctype, "int64_t") != 0)
+                ce_line(ce, "%s %s = *(%s *)(intptr_t)%s->%s;", ctype, bname, ctype, sv, mp);
             else
                 ce_line(ce, "%s %s = (%s)%s->%s;", ctype, bname, ctype, sv, mp);
             free(mp); free(bname);

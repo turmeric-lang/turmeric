@@ -651,7 +651,8 @@ then requires both a clean LSan run and `expected.stdout`. If the leak is real
 and filed but not fixed, add a `known-leak` file whose first line names the
 open report: the gate prints `KNOWN` instead of `FAIL`. When the fix lands,
 the gate **fails** while the marker remains ("marked known-leak but ran
-clean"), so delete it in the same change. Four fixtures carry one today.
+clean"), so delete it in the same change. `ls tests/fixtures/*/known-leak`
+lists the fixtures that carry one.
 
 A clean run means "nothing was orphaned", not "nothing was retained". For
 retention -- rc blocks, DK reap entries -- count it.
@@ -676,9 +677,6 @@ Check [`docs/reported/`](https://github.com/turmeric-lang/turmeric/blob/main/doc
   since 2026-11-07: its dict clone is pinned to the call site's instances.)
 - [sum-closure-payload-never-dropped](https://github.com/turmeric-lang/turmeric/blob/main/docs/reported/sum-closure-payload-never-dropped.md) --
   a closure in an Option/Result local beyond the simplest shapes.
-- [cps-match-sum-payload-box-not-freed](https://github.com/turmeric-lang/turmeric/blob/main/docs/reported/cps-match-sum-payload-box-not-freed.md) --
-  a struct payload's box when the `match` that reads it has an arm that
-  performs, so the CPS backend lowers it.
 
 **Closure envs and fn boxes**
 

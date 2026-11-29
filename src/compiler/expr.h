@@ -600,6 +600,14 @@ struct Binding {
      * self-recursion (the flag is read before it is set).  A false negative
      * is a status-quo leak, never a use-after-free. */
     bool          returns_fresh_sum_box;
+    /* cps-match-sum-payload-box-not-freed (`early`): as returns_fresh_sum_box,
+     * except that a `perform` between minting the box and returning it is not
+     * an escape -- `(let [r (Ok ..)] (do (perform ..) r))`.  A multi-shot
+     * resume then hands the SAME box out once per resume, so only a consumer
+     * that registers it with the outermost CPS entry's reap list once
+     * (__dk_reap_ptr_once) may own it; nothing that frees in place reads this.
+     * Implied by returns_fresh_sum_box. */
+    bool          returns_fresh_sum_box_reaped;
     /* RM1 (bind chains): the body's every value path is a fresh sum box OR a
      * call through fn-typed parameter i (bit i set) -- `bind`'s `(k v)` arm.
      * A call site is then fresh exactly when every masked argument is itself
@@ -2503,6 +2511,9 @@ bool tur_name_is_reserved_special_form(const char *name);
  * argument a fresh producer -- a closure literal whose body is fresh, or a
  * defn so flagged.  Defined in elab_fns.c; shared with the emitter. */
 bool call_returns_fresh_sum_box(const Expr *call);
+/* cps-match-sum-payload-box-not-freed: ... or one a multi-shot resume may hand
+ * out again (Binding.returns_fresh_sum_box_reaped), for a reap-once owner. */
+bool call_returns_fresh_sum_box_reaped(const Expr *call);
 /* carrier-sum-option-boxes-have-no-owner (dictionary dispatch): the instance
  * method FnDef a dict-dispatched `call` runs inside PINNED dict clone `clone`
  * (FnDef.dict_clone_pinned), or NULL -- not a pinned clone, not one of its
