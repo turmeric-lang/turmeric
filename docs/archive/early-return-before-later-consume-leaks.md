@@ -118,7 +118,7 @@ runs at the `return` (`emit_frame_run_pending_drops`), so codegen moves only
 for the shapes that leaked. The interpreter runs `owed_drops` already, so
 `tur --interpret` agrees on every case in the fixture -- the one shape it
 still misses, a drop the let *does* append, is
-[turi-early-return-skips-injected-drops](../reported/turi-early-return-skips-injected-drops.md).
+[turi-early-return-skips-injected-drops](turi-early-return-skips-injected-drops.md).
 
 Covered beyond the repro: owned parameters (`if` and `when`), a `?` early
 exit, a `return` in a `match` arm, two nested lets, a join that already owed

@@ -83,6 +83,7 @@
 #include "runtime/tur_string.h"  /* tur_string_cstr/release -- Show returns owned String */
 #include "diag.h"
 #include "tailcall_reasons.h"
+#include "drop_glue_exits.h"  /* turi-early-return-skips-injected-drops */
 #include "elab.h"
 #include "expr.h"
 #include "forms.h"
@@ -8635,6 +8636,9 @@ typedef struct {
      * its scopes registered and the catch-unwinds it is under travel with
      * the continuation (TuriWsCont.dseg, the slice's DK_CATCH_UNWIND
      * frames) rather than staying where the clause runs. */
+    /* DK_DO_SEQ (turi-early-return-skips-injected-drops): the scope marker
+     * an EX_DO with trailing drop glue pushed -- the point its unreached
+     * drops are registered at when an early exit unwinds it. */
     void       *dbase;
     void       *cbase;
     /* DK_PROMPT: the continuation whose case runs under this (disabled)
@@ -9236,6 +9240,7 @@ static void ws_remap_frame_marks(const TuriWsCont *wc, DriveCont *fr, size_t n,
             break;
         case DK_DO_SEQ:
             if (f->defer_scope) f->aux = ws_remap_mark(wc, f->aux, rbase, to);
+            if (f->dbase) f->dbase = ws_remap_mark(wc, f->dbase, rbase, to);
             break;
         case DK_PROMPT:   /* a handle inside the body: its base is the body's too */
             f->dbase = ws_remap_mark(wc, f->dbase, rbase, to);
@@ -10073,6 +10078,7 @@ static TuriValue eval_unary_post(TuriEnv *env, EvalFrame *frame,
         }
         env->returning    = true;
         env->return_value = v;
+        env->return_node  = e;
         return v;
     case EX_SET: {
         const char *name = e->as.set_.target->name->name;
@@ -10672,6 +10678,59 @@ static inline uint32_t drive_seq_n(const Expr *e) {
     return (e->kind == EX_PROGRAM) ? e->as.program.n : e->as.do_.n;
 }
 
+/* turi-early-return-skips-injected-drops: an early exit -- a `return`, or a
+ * panic -- is unwinding the EX_DO `f->expr` before it reached the drop-glue
+ * defers elab_let appended after the body.  Register them now, as reaching
+ * them would have, so the activation's by-scope walk runs them: each one the
+ * compiled exit runs (drop_glue_exits.h -- not a binding the returned value
+ * hands on, and on a panic only one the body owns at every call).  They go in
+ * just above this block's scope marker (`f->dbase`), under whatever the body
+ * registered since, so the body's own defers still fire first -- the order of
+ * the compiled `return`, which fires the frame chain before the pending
+ * drops.  Each snapshots its captures from the block's frame, still live
+ * here (a DK_LET_BODY beneath frees it). */
+static void do_register_unreached_drops(TuriEnv *env, const DriveCont *f) {
+    const Expr *de = f->expr;
+    uint32_t    n  = de->as.do_.n;
+    uint32_t    k  = drop_glue_trailing_start(de);
+    if (f->index >= k) return;   /* already reached */
+    bool on_return = env->returning;
+    if (!on_return && !env->panicking) return;   /* throw / abort: not modelled */
+    /* The defer under which the new ones link: the marker's predecessor. */
+    DeferItem *marker = (DeferItem *)f->dbase;
+    DeferItem *pred   = NULL;
+    for (DeferItem *it = (DeferItem *)env->defer_stack; it && it != marker; it = it->next)
+        pred = it;
+    bool found = (env->defer_stack == marker) || (pred && pred->next == marker);
+    if (!found) return;   /* the chain moved on (a continuation); leave it */
+    for (uint32_t j = k; j < n; j++) {
+        const Expr *d = de->as.do_.items[j];
+        const Binding *root = drop_glue_defer_root(d);
+        if (on_return ? drop_glue_moved_by_return(root, env->return_node)
+                      : !drop_glue_runs_on_panic(de, d))
+            continue;
+        const Expr *dbody = d->as.defer_.body;
+        EvalFrame *snap = eval_frame_new_call(env, NULL);
+        for (uint8_t c = 0; c < d->as.defer_.n_captures; c++) {
+            Binding *b = d->as.defer_.captures[c];
+            frame_bind(env, snap, b->name->name, eval_lookup(env, f->frame, b->name->name));
+        }
+        if (d->as.defer_.spec_drop_of) {
+            dbody = turi_spec_drop_body(env, f->frame, d);
+            if (!dbody) { frame_release(env, snap); continue; }
+        }
+        DeferItem *item = (DeferItem *)malloc(sizeof(DeferItem));
+        if (!item) abort();
+        item->body     = (Expr *)dbody;
+        item->snapshot = snap;
+        /* Each later item goes directly under what the body registered, so
+         * the last is nearest the head: LIFO, as registration would have. */
+        item->next = pred ? pred->next : (DeferItem *)env->defer_stack;
+        if (pred) pred->next = item;
+        else      env->defer_stack = item;
+    }
+}
+
 /* True if a do/program block directly registers a defer (an EX_DEFER item).
  * Such a block is its own defer scope (the compiler emits a tur_frame for it),
  * so the driver pushes a scope-boundary marker on entry to delimit its defers
@@ -10906,14 +10965,21 @@ static TuriValue eval_drive_ex(TuriEnv *env, EvalFrame *frame, const Expr *e,
                  * in its last item must run before them. */
                 bool  scoped = false;
                 void *mark   = NULL;
+                void *drops  = NULL;
                 if (seq_has_direct_defer(de)) {
                     mark   = defer_push_scope_marker(env);
                     scoped = !do_tail;
+                    /* A let's injected scope-exit drops trail its body: keep
+                     * this block's marker, so an early exit can register the
+                     * ones it never reached (do_register_unreached_drops). */
+                    if (de->kind == EX_DO && drop_glue_trailing_start(de) < n)
+                        drops = env->defer_stack;
                 }
                 DRIVE_PUSH(((DriveCont){ .kind = DK_DO_SEQ, .expr = de,
                                          .frame = cf, .tail = do_tail,
                                          .aux = scoped ? mark : NULL,
-                                         .defer_scope = scoped }));
+                                         .defer_scope = scoped,
+                                         .dbase = drops }));
                 control = items[0];
                 /* multi-item / non-tail-do: item 0 is never in tail position;
                  * the final item's tail-ness is decided in the DK_DO_SEQ path. */
@@ -12296,7 +12362,12 @@ static TuriValue eval_drive_ex(TuriEnv *env, EvalFrame *frame, const Expr *e,
                 break;
             }
             case DK_DO_SEQ: {
-                if (signaled) { len--; break; }  /* abandon the rest of the seq */
+                if (signaled) {   /* abandon the rest of the seq */
+                    if (top->dbase && !turi_is_error(cur))
+                        do_register_unreached_drops(env, top);
+                    len--;
+                    break;
+                }
                 const Expr *de = top->expr;
                 Expr     **items = drive_seq_items(de);
                 uint32_t   n     = drive_seq_n(de);

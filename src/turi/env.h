@@ -405,6 +405,10 @@ typedef struct TuriEnv {
     /* Return-signal state: set by EX_RETURN, cleared by function application */
     bool        returning;
     TuriValue   return_value;
+    /* turi-early-return-skips-injected-drops: the EX_RETURN that raised
+     * `returning`, so a `do` the signal unwinds can tell which of its pending
+     * scope-exit drops the returned value hands on (drop_glue_exits.h). */
+    const struct Expr *return_node;
     /* Phase S3: effect handler stack (TuriHandlerFrame*, defined in eval.c) */
     void       *handler_stack;
     /* Phase S4: in-flight exception state (like returning, but for throw) */

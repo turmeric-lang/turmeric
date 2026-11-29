@@ -1,1 +1,0 @@
-under --interpret an early return or a panic skips a let's injected drop: docs/reported/turi-early-return-skips-injected-drops.md

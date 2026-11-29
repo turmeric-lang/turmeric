@@ -46,7 +46,7 @@ Pinned by `tests/fixtures/caught-panic-scope-exit-drops`, under
 defer, a value handed on in an arm that then panics (released once), one only
 borrowed there (released), and the `ref` / `rc` / owning-field cases. The
 interpreter skips these drops on a panic exit as it does on a `return`; that
-is [turi-early-return-skips-injected-drops](../reported/turi-early-return-skips-injected-drops.md),
+is [turi-early-return-skips-injected-drops](turi-early-return-skips-injected-drops.md),
 and the fixture is `requires.compiled` until it is fixed.
 
 The arm-level half (#1486's one-arm shape, `(if c (eat h) (panic ...))`):

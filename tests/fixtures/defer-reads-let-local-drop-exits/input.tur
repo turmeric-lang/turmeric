@@ -1,9 +1,8 @@
 ;; defer-reads-let-local, for a Drop local when the scope is left by an early
 ;; `return` or by a panic: the defer runs, then the widget is released.
 ;;
-;; Compiled only.  Under `tur --interpret` neither exit runs a let's injected
-;; drop (docs/reported/turi-early-return-skips-injected-drops.md), so the two
-;; engines print different things here for a reason this fixture is not about.
+;; Both engines (the interpreter since
+;; docs/archive/turi-early-return-skips-injected-drops.md).
 (defopaque ^affine Widget :int)
 (defn mk [] : Widget (println "  mk") (:: 1 Widget))
 (defn rel [w : Widget] : void (println "  rel") (:: w int) nil)

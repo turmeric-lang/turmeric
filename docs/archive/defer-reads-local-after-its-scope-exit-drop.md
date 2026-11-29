@@ -110,6 +110,6 @@ Fixtures, both leak-checked:
 - `defer-reads-let-local-drop-exits`: a Drop local left by an early `return`
   and by a panic. Compiled only: the interpreter runs no injected drop on
   either exit
-  ([turi-early-return-skips-injected-drops](../reported/turi-early-return-skips-injected-drops.md)).
+  ([turi-early-return-skips-injected-drops](turi-early-return-skips-injected-drops.md)).
 
 `bash tests/run.sh`: 4351 passed, 0 failed.
