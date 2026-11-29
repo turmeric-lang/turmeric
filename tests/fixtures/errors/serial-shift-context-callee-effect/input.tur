@@ -1,23 +1,24 @@
-;; TUR-E0706: an effect performed by a serial-shift CONTEXT callee.
+;; TUR-E0706: an effect performed by a serial-shift CONTEXT callee, under an
+;; `if` in the context.
 ;;
-;; `page2` is a frame of the captured continuation, so it runs when the
-;; continuation is RESUMED, not when it is captured -- possibly in another
-;; process, from bytes.  Its `perform` belongs to the RESUMER's handlers (the
-;; receiver's `(k v)` here, or a `resume-cont!`), decided 2026-11-29; a
-;; `serial-cont` carries no effect row to say so, so the shape stays refused,
-;; now naming `page2` and `{Ask}` (serial-receiver-effect-under-if-closure-or-
-;; leaf, shape 3).  `tur --interpret` runs it (42).
+;; `bump` is a frame of the captured continuation, so it runs when the
+;; continuation is RESUMED, and its `perform` goes to the handlers around the
+;; resume -- here the receiver's `(k v)`, which runs the chain on its own
+;; continuation (serial-shift-context-callee-effect, the positive fixture).
+;; An `if` in the context is the shape that is still refused: its pure arm
+;; re-applies the outer frames to its value at the reset site, which threads
+;; no continuation, so a frame there would have no handlers to reach.  The
+;; error names `bump` and its row.  `tur --interpret` runs it (11).
 ;;
-;; This directory used to pin shape 1 -- an escaping RECEIVER effect under an
-;; `if` in the context -- which compiles now
-;; (serial-shift-receiver-effect-under-if).
+;; This directory used to pin the same program without the `if`, which
+;; compiles now (serial-receiver-effect-under-if-closure-or-leaf, shape 3).
 
 (load "stdlib/serial.tur")
 (defeffect Ask [] :int)
-(defn page2 [env : cstr hole : int] : int (+ hole (perform (Ask))))
+(defn bump [h : int] : int (+ h (perform (Ask))))
 (defn recv [k : serial-cont] : int (k 1))
-(defn run [] : int
-  (serial-reset (page2 "" (serial-shift recv 0))))
+(defn run [c : bool] : int
+  (serial-reset (bump (if c (serial-shift recv 0) 5))))
 (defn main [] : int
-  (println (handle (run) (Ask [] r) (resume r 41)))
+  (println (handle (run true) (Ask [] r) (resume r 10)))
   0)

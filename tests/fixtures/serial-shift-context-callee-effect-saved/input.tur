@@ -1,0 +1,72 @@
+;; serial-receiver-effect-under-if-closure-or-leaf, shape 3: a continuation
+;; whose frames perform, resumed somewhere other than in the receiver's own
+;; `(k v)` -- after a round trip through bytes, by a function that rebuilt it,
+;; and under a multi-shot handler.  The frame's effect reaches the handlers
+;; around the resume each time.
+;;
+;; A continuation rebuilt from bytes can hold any frame this program
+;; registered, so a function that resumes one is charged with every context
+;; callee's row (effect_check's s_serial_frames_row) and colored, and its
+;; `(k v)` runs the chain on its own continuation.  The colored frame
+;; marshals under its own name (`page2$c2R`) and is rebuilt as a resume frame.
+;; `tur --interpret` cannot marshal a continuation (serial-cont->bytes is
+;; compiled-only), so these lines are checked compiled only.
+;;
+;;   inside   -- the receiver resumes k, then its bytes:  41 + 100*42 = 4241
+;;   keep     -- the receiver only saves k: the reset is 0, and nothing runs
+;;   later 2  -- rebuilt and resumed under a handler:      2+40        = 42
+;;   later 5  -- again, under another handler:             5+100       = 105
+;;   multi    -- a multi-shot handler resumes twice:       11+101      = 112
+;;
+;; Expected output:
+;;   4241
+;;   0
+;;   42
+;;   105
+;;   112
+
+(load "stdlib/serial.tur")
+(defeffect Ask [] :int)
+
+;; An int env: a cstr env rebuilt from bytes is a separate, open leak
+;; (serial-cont-deserialized-cstr-env-leaks).
+(defn page2 [env : int hole : int] : int (+ hole (perform (Ask))))
+(defn bump [h : int] : int (+ h (perform (Ask))))
+
+;; Rebuild a continuation from its bytes and resume it.
+(defn resume-bytes [b : ptr<void> v : int] : int
+  (match (bytes->serial-cont b)
+    (Ok k)  (let [r (k v)]
+              (serial-cont-free k)
+              r)
+    (Err m) (do (println m) 0)))
+
+(defn recv-b [k : serial-cont] : int
+  (let [b     (serial-cont->bytes k)
+        first (k 1)
+        again (resume-bytes b 2)]
+    (serial-bytes-free b)
+    (+ first (* 100 again))))
+
+(defn inside [] : int (serial-reset (page2 7 (serial-shift recv-b 0))))
+
+(def ^mut saved (:: 0 ptr<void>))
+
+(defn keep [k : serial-cont] : int
+  (do (set! saved (serial-cont->bytes k)) 0))
+
+(defn suspend [] : int (serial-reset (page2 7 (serial-shift keep 0))))
+
+(defn later [v : int] : int (resume-bytes saved v))
+
+(defn recv [k : serial-cont] : int (k 1))
+(defn multi [] : int (serial-reset (bump (serial-shift recv 0))))
+
+(defn main [] : int
+  (println (handle (inside) (Ask [] r) (resume r 40)))
+  (println (suspend))
+  (println (handle (later 2) (Ask [] r) (resume r 40)))
+  (println (handle (later 5) (Ask [] r) (resume r 100)))
+  (serial-bytes-free saved)
+  (println (handle (multi) (Ask [] ^multishot r) (+ (r 10) (r 100))))
+  0)

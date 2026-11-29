@@ -1214,11 +1214,11 @@ static bool serial_leaf_visit(const Expr *x, void *ud) {
 
 char *emit_effects_serial_shift(EmitCtx *ctx, Buf *body, const Expr *e) {
     /* Shape 3: an effect escapes a context callee.  Such a callee runs when
-     * the continuation is RESUMED, and the decided semantics is that its
-     * effect reaches the RESUMER's handlers -- the ones around the `(k v)`
-     * call or the `resume-cont!` -- as any delimited continuation's frames
-     * run in the context that invokes it.  A `serial-cont` carries no effect
-     * row, so nothing tells the resumer it needs them yet. */
+     * the continuation is RESUMED, and its effect reaches the RESUMER's
+     * handlers -- the ones around the `(k v)` -- as any delimited
+     * continuation's frames run in the context that invokes it.  The CPS
+     * backend lowers that (CloneFrame.colored, the serial resume); reaching
+     * here means build_marshal_reset refused the shape. */
     if (g_serial_reset_cur) {
         SerialLeafWalk w = { ctx, e, false, NULL, NULL };
         serial_leaf_walk(g_serial_reset_cur->as.serial_reset_.body, &w);
@@ -1234,15 +1234,14 @@ char *emit_effects_serial_shift(EmitCtx *ctx, Buf *body, const Expr *e) {
             diag_emit_with_code(DIAG_ERROR, w.leaf_call->span,
                                 TUR_E0706_SERIAL_CONTEXT_NOT_CAPTURABLE,
                                 "'%s' is a frame of this serial-shift's continuation, and an "
-                                "effect escapes it (%s)\n"
-                                "  = note: a frame of the continuation runs when it is resumed, "
-                                "so its effect belongs to the handlers around the resume -- the "
-                                "receiver's `(k v)`, or a `resume-cont!` -- and a serial-cont "
-                                "carries no effect row to tell the resumer so; this is not "
-                                "lowered yet\n"
-                                "  = help: handle the effect inside '%s' (or in a function it "
-                                "calls), or perform it in the receiver or outside the "
-                                "serial-reset; run `tur explain TUR-E0706` for details",
+                                "effect escapes it (%s), in a context that cannot carry it\n"
+                                "  = note: a frame runs when the continuation is resumed, and its "
+                                "effect goes to the handlers around that `(k v)`.  That is "
+                                "lowered when the receiver is a named function or a closure "
+                                "literal and the context has no `if`\n"
+                                "  = help: move the `if` out of the serial-reset, name the "
+                                "receiver, or handle the effect inside '%s'; run `tur explain "
+                                "TUR-E0706` for details",
                                 nm, row.data ? row.data : "?", nm);
             buf_free(&row);
             char *tmp = fresh_tmp(ctx);

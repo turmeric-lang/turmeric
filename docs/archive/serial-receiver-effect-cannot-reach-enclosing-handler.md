@@ -4,7 +4,7 @@
 literal, which is lifted to one) under a straight-frame context -- the
 report's repro and every receiver the guides write.  The shapes still refused
 moved to
-[serial-receiver-effect-under-if-closure-or-leaf](../reported/serial-receiver-effect-under-if-closure-or-leaf.md).
+[serial-receiver-effect-under-if-closure-or-leaf](serial-receiver-effect-under-if-closure-or-leaf.md).
 
 ## Resolution
 

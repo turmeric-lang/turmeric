@@ -1801,6 +1801,10 @@ void cps_color_program(Arena *a, Expr *program) {
     /* Seed + build edges. */
     for (uint32_t i = 0; i < n; i++) {
         nodes[i].colored = cps_directly_uses_control(nodes[i].fd->body);
+        /* serial-receiver-effect-under-if-closure-or-leaf: a `(k v)` on a
+         * serial-cont whose frames perform runs them on this function's own
+         * continuation, so it threads one (effect_check_pass sets the flag). */
+        if (nodes[i].fd->serial_resume_effectful) nodes[i].colored = true;
         /* E2 (cps-tramp-resume): a fn that discharges an effect via `with-handler`
          * but leaves a LEFTOVER (non-empty effect row) must be colored so its
          * leftover threads to the enclosing DK handler instead of fiber-emitting

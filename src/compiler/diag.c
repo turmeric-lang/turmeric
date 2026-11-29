@@ -3340,18 +3340,22 @@ static const DiagExplanation diag_explanations_[] = {
       "  (defn recv [k : serial-cont] : int (k (perform (Ask))))  ; accepted\n"
       "That holds for a named receiver and for a closure literal capturing\n"
       "plain values (ints, floats, strings), with or without an `if` in the\n"
-      "context.  A closure receiver capturing anything else, and a CONTEXT\n"
-      "callee an effect escapes, are refused:\n"
+      "context.  A closure receiver capturing anything else is refused.\n"
+      "\n"
+      "A CONTEXT callee an effect escapes is a frame of the continuation:\n"
       "  (defn page2 [env : cstr hole : int] : int (+ hole (perform (Ask))))\n"
       "  (serial-reset (page2 \"\" (serial-shift recv 0)))  ; Ask escapes page2\n"
-      "A context callee runs when the continuation is RESUMED -- possibly in\n"
-      "another process, from bytes -- so its effect belongs to the handlers\n"
-      "around the RESUME: the receiver's `(k v)`, or a `resume-cont!`, as any\n"
-      "delimited continuation's frames run in the context that invokes it.\n"
-      "A `serial-cont` carries no effect row to tell the resumer that it\n"
-      "needs those handlers, so this is not lowered yet.  Handle the effect\n"
-      "inside the receiver or the callee (or a function it calls), or perform\n"
-      "it outside the reset.\n",
+      "It runs when the continuation is RESUMED -- possibly in another\n"
+      "process, from bytes -- so its effect goes to the handlers around the\n"
+      "resume, the `(k v)` (or `serial-resume`), as any delimited\n"
+      "continuation's frames run in the context that invokes it.  A receiver\n"
+      "that resumes `k` is charged with the frames' effects, and so is a\n"
+      "function that resumes a continuation rebuilt from bytes.  That is\n"
+      "refused only when the context has an `if`, or the receiver is a\n"
+      "function value whose definition is not in sight.  `resume-cont!` and\n"
+      "`serial-resume-owned` run the chain on their own, with no handlers: a\n"
+      "frame that performs there is an unhandled effect -- resume such a\n"
+      "continuation with `(k v)` and free it with `serial-cont-free`.\n",
     },
     /* cloneable-shift-unsupported-context-miscompile (D6a) */
     { TUR_E0710_CLONEABLE_CONTEXT_NOT_CAPTURABLE,

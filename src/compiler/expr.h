@@ -1380,6 +1380,17 @@ struct FnDef {
      * declared_effect_row lives in Type.as.fn.effect_row (the annotated row);
      * this field carries the pass-computed row so both can coexist. */
     EffectRow     *inferred_effect_row;
+    /* serial-receiver-effect-under-if-closure-or-leaf (shape 3): the effects
+     * of the context callees of every serial-reset that hands this function
+     * its continuation -- the frames a `(k v)` in it runs, whose effects
+     * belong to it as the resumer.  Accumulated by effect_check_pass and
+     * merged into inferred_effect_row when the body resumes a serial-cont
+     * parameter itself.  serial_resume_effectful says it does, and that the
+     * row is not runtime-pure: the function is then colored, and each such
+     * resume runs the chain on its own continuation (CT_TAILCALL
+     * serial_resume) so the frames' effects reach its handlers. */
+    EffectRow     *serial_resume_row;
+    bool           serial_resume_effectful;
     /* CT0: Contract pre/post-conditions — NULL if not specified */
     const struct Form *pre_cond;   /* :pre predicate form, or NULL */
     const struct Form *post_cond;  /* :post predicate form, or NULL */

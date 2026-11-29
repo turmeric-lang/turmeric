@@ -284,6 +284,213 @@ static EffectRow *collect_effects_in_expr(Arena *a, Expr *e, EffectRow *row,
                                           const FnIndex *idx, EffectEnv *env,
                                           EffectRowSubst *subst);
 
+/* serial-receiver-effect-under-if-closure-or-leaf (shape 3): a serial-reset's
+ * CONTEXT callees -- `page2` in `(serial-reset (page2 "" (serial-shift recv
+ * 0)))` -- are frames of the continuation the receiver is handed, so they run
+ * when it is RESUMED, and their effects belong to whoever resumes it.  The
+ * receiver that does so itself, with `(k v)`, performs them (FnDef
+ * serial_resume_row); and the reset performs what its receiver does, since it
+ * calls it.  The walk follows the spine the CPS backend lowers
+ * (build_marshal_reset): call and builtin arguments, a let, an if, a do. */
+typedef struct {
+    const Expr  *shift;
+    const Expr  *leaves[32];
+    uint32_t     n;
+} SerialCtx;
+
+static void serial_ctx_leaf(SerialCtx *sc, const Expr *call) {
+    if (call && call->kind == EX_CALL && call->as.call_.fn_binding &&
+        !call->as.call_.fn_expr && sc->n < 32)
+        sc->leaves[sc->n++] = call;
+}
+
+static bool serial_ctx_find(const Expr *e, SerialCtx *sc) {
+    while (e && e->kind == EX_ASCRIBE) e = e->as.ascribe_.inner;
+    if (!e) return false;
+    switch (e->kind) {
+    case EX_SERIAL_SHIFT:
+        sc->shift = e;
+        return true;
+    case EX_CALL:
+        for (uint32_t i = 0; i < e->as.call_.n_args; i++)
+            if (serial_ctx_find(e->as.call_.args[i], sc)) { serial_ctx_leaf(sc, e); return true; }
+        return false;
+    case EX_BUILTIN:
+        for (uint32_t i = 0; i < e->as.builtin.n; i++)
+            if (serial_ctx_find(e->as.builtin.args[i], sc)) return true;
+        return false;
+    case EX_LET:
+        for (uint32_t i = 0; i < e->as.let_.n; i++)
+            if (serial_ctx_find(e->as.let_.bindings[i].init, sc)) return true;
+        return serial_ctx_find(e->as.let_.body, sc);
+    case EX_IF:
+        return serial_ctx_find(e->as.if_.cond, sc)
+            || serial_ctx_find(e->as.if_.then_, sc)
+            || serial_ctx_find(e->as.if_.else_or_null, sc);
+    case EX_DO:
+        for (uint32_t i = 0; i < e->as.do_.n; i++) {
+            if (!serial_ctx_find(e->as.do_.items[i], sc)) continue;
+            /* The items after the shift run on resume: do-tail frames. */
+            for (uint32_t j = i + 1; j < e->as.do_.n; j++) {
+                const Expr *t = e->as.do_.items[j];
+                while (t && t->kind == EX_ASCRIBE) t = t->as.ascribe_.inner;
+                serial_ctx_leaf(sc, t);
+            }
+            return true;
+        }
+        return false;
+    default:
+        return false;
+    }
+}
+
+/* The FnDef a serial-shift hands its continuation to: a named function, a
+ * lambda literal (lifted), or a closure literal.  NULL for anything else. */
+static FnDef *serial_receiver_fndef(const Expr *kf, const FnIndex *idx) {
+    while (kf && (kf->kind == EX_ASCRIBE || kf->kind == EX_FN_TO_FAT ||
+                  kf->kind == EX_POLY_WRAP))
+        kf = kf->kind == EX_ASCRIBE  ? kf->as.ascribe_.inner
+           : kf->kind == EX_FN_TO_FAT ? kf->as.fn_to_fat_.inner
+           : kf->as.poly_wrap_.inner;
+    if (!kf) return NULL;
+    if (kf->kind == EX_VAR && kf->as.var.binding)
+        return fn_index_lookup(idx, kf->as.var.binding);
+    if (kf->kind == EX_FN) return kf->as.fn_.fn;
+    if (kf->kind == EX_CLOSURE && kf->as.closure_.closure)
+        return kf->as.closure_.closure->fn;
+    return NULL;
+}
+
+/* Did a receiver's accumulated row grow this sweep?  The fixpoint sweeps
+ * again when it did, so the receiver's own row takes it. */
+static bool s_serial_acc_grew;
+/* The rows of every context callee of every serial-reset in the program: a
+ * continuation rebuilt from bytes holds only frames this program registered,
+ * so this is what resuming one can perform. */
+static EffectRow *s_serial_frames_row;
+
+static EffectRow *callee_row_of(FnDef *fd, const Binding *b) {
+    if (fd && fd->inferred_effect_row) return fd->inferred_effect_row;
+    if (b && b->type.kind == TY_FN) return b->type.as.fn.effect_row;
+    return NULL;
+}
+
+static void serial_reset_note(Arena *a, const Expr *reset, const FnIndex *idx,
+                              EffectRowSubst *subst) {
+    SerialCtx sc;
+    memset(&sc, 0, sizeof sc);
+    if (!serial_ctx_find(reset->as.serial_reset_.body, &sc) || !sc.shift) return;
+    FnDef *recv = serial_receiver_fndef(sc.shift->as.serial_shift_.k_fn, idx);
+    if (!recv) return;
+    EffectRow *leaf = NULL;
+    for (uint32_t i = 0; i < sc.n; i++) {
+        const Binding *fb = sc.leaves[i]->as.call_.fn_binding;
+        EffectRow *r = callee_row_of(fn_index_lookup(idx, fb), fb);
+        if (!r || effect_row_is_runtime_pure(r)) continue;
+        r = effect_row_apply_subst(r, subst, a);
+        leaf = leaf ? effect_row_merge(a, leaf, r) : r;
+    }
+    if (!leaf) return;
+    {
+        EffectRow *gp = s_serial_frames_row;
+        EffectRow *gn = gp ? effect_row_merge(a, gp, leaf) : leaf;
+        if (!gp || !effect_row_is_subset(gn, gp)) {
+            s_serial_frames_row = gn;
+            s_serial_acc_grew = true;
+        }
+    }
+    EffectRow *prev = recv->serial_resume_row;
+    EffectRow *next = prev ? effect_row_merge(a, prev, leaf) : leaf;
+    if (!prev || !effect_row_is_subset(next, prev)) {
+        recv->serial_resume_row = next;
+        s_serial_acc_grew = true;
+    }
+}
+
+/* Does `fd`'s body resume one of its own serial-cont parameters -- `(k v)`,
+ * which elaborates to the tur_serial_cont_resume builtin on the parameter? */
+/* `other` asks the other question: does it resume a serial-cont that is NOT
+ * one of its parameters -- one it rebuilt from bytes, say? */
+typedef struct { const FnDef *fd; bool hit; bool other; } SerialResumeUd;
+static bool serial_resume_visit(const Expr *c, void *ud);
+static bool serial_resume_scan(const Expr *e, SerialResumeUd *u) {
+    if (!e || u->hit) return u->hit;
+    if (e->kind == EX_BUILTIN && e->as.builtin.spec && e->as.builtin.spec->name &&
+        strcmp(e->as.builtin.spec->name, "tur_serial_cont_resume") == 0 &&
+        e->as.builtin.n >= 1) {
+        const Expr *k = e->as.builtin.args[0];
+        while (k && k->kind == EX_ASCRIBE) k = k->as.ascribe_.inner;
+        bool is_param = false;
+        if (k && k->kind == EX_VAR)
+            for (uint32_t p = 0; p < u->fd->n_params; p++)
+                if (u->fd->params[p] && u->fd->params[p] == k->as.var.binding)
+                    is_param = true;
+        if (is_param != u->other) {
+            u->hit = true;
+            return true;
+        }
+    }
+    cps_visit_children(e, serial_resume_visit, u);
+    return u->hit;
+}
+static bool serial_resume_visit(const Expr *c, void *ud) {
+    return serial_resume_scan(c, (SerialResumeUd *)ud);
+}
+bool effect_fn_resumes_serial_param(const FnDef *fd) {
+    if (!fd || !fd->body) return false;
+    SerialResumeUd u = { fd, false, false };
+    return serial_resume_scan(fd->body, &u);
+}
+static bool fn_resumes_other_serial_cont(const FnDef *fd) {
+    if (!fd || !fd->body) return false;
+    SerialResumeUd u = { fd, false, true };
+    return serial_resume_scan(fd->body, &u);
+}
+
+/* A function that hands its serial-cont parameter on -- `(serial-resume k 5)`
+ * -- hands the frames' effects on with it: the callee is the one that resumes
+ * them.  Each call that passes one of `fd`'s serial-cont parameters to a known
+ * function adds `fd`'s accumulated row to that function's.  `flag_out`, when
+ * set, reports whether such a callee is itself serial_resume_effectful. */
+typedef struct {
+    const FnDef *fd; const FnIndex *idx; Arena *a; bool any_eff_callee;
+} SerialHandUd;
+static bool serial_hand_visit(const Expr *c, void *ud);
+static bool fd_param_is_serial_cont(const FnDef *fd, const Binding *b) {
+    if (!b || b->type.kind != TY_CONT || b->type.as.cont.flavor != CONT_SERIAL)
+        return false;
+    for (uint32_t p = 0; p < fd->n_params; p++)
+        if (fd->params[p] == b) return true;
+    return false;
+}
+static void serial_hand_scan(const Expr *e, SerialHandUd *u) {
+    if (!e) return;
+    if (e->kind == EX_CALL && e->as.call_.fn_binding && !e->as.call_.fn_expr) {
+        for (uint32_t i = 0; i < e->as.call_.n_args; i++) {
+            const Expr *a = e->as.call_.args[i];
+            while (a && a->kind == EX_ASCRIBE) a = a->as.ascribe_.inner;
+            if (!a || a->kind != EX_VAR || !fd_param_is_serial_cont(u->fd, a->as.var.binding))
+                continue;
+            FnDef *g = fn_index_lookup(u->idx, e->as.call_.fn_binding);
+            if (!g || g == u->fd) continue;
+            if (g->serial_resume_effectful) u->any_eff_callee = true;
+            if (!u->a || !u->fd->serial_resume_row) continue;
+            EffectRow *prev = g->serial_resume_row;
+            EffectRow *next = prev ? effect_row_merge(u->a, prev, u->fd->serial_resume_row)
+                                   : u->fd->serial_resume_row;
+            if (!prev || !effect_row_is_subset(next, prev)) {
+                g->serial_resume_row = next;
+                s_serial_acc_grew = true;
+            }
+        }
+    }
+    cps_visit_children(e, serial_hand_visit, u);
+}
+static bool serial_hand_visit(const Expr *c, void *ud) {
+    serial_hand_scan(c, (SerialHandUd *)ud);
+    return false;
+}
+
 static EffectRow *collect_called_thunk(Arena *a, Expr *t, EffectRow *row,
                                        const FnIndex *idx, EffectEnv *env,
                                        EffectRowSubst *subst) {
@@ -734,6 +941,24 @@ static EffectRow *collect_effects_in_expr(Arena *a, Expr *e,
     case EX_SHIFT0:
         row = collect_effects_in_expr(a, e->as.shift0_.k_fn, row, idx, env, subst);
         return collect_effects_in_expr(a, e->as.shift0_.body, row, idx, env, subst);
+
+    /* serial-receiver-effect-under-if-closure-or-leaf: the receiver runs at
+     * the shift, so what it performs the reset's function performs; and the
+     * reset's context callees are charged to the receiver that resumes them
+     * (serial_reset_note). */
+    case EX_SERIAL_RESET:
+        row = collect_effects_in_expr(a, e->as.serial_reset_.body, row, idx, env, subst);
+        serial_reset_note(a, e, idx, subst);
+        return row;
+
+    case EX_SERIAL_SHIFT: {
+        FnDef *recv = serial_receiver_fndef(e->as.serial_shift_.k_fn, idx);
+        EffectRow *rr = recv ? recv->inferred_effect_row : NULL;
+        if (rr && !effect_row_is_runtime_pure(rr))
+            row = effect_row_merge(a, row, effect_row_apply_subst(rr, subst, a));
+        row = collect_effects_in_expr(a, e->as.serial_shift_.k_fn, row, idx, env, subst);
+        return collect_effects_in_expr(a, e->as.serial_shift_.body, row, idx, env, subst);
+    }
 
     /* Phase B2: Cloneable continuations */
     case EX_CLONEABLE_RESET:
@@ -2040,6 +2265,9 @@ const FnDef *effect_check_foreign_at(uint32_t i) {
  * --------------------------------------------------------------------------- */
 
 int effect_check_pass(Arena *a, Expr *program, EffectEnv *env) {
+    /* Per program (the REPL and the LSP run this again in one process). */
+    s_serial_frames_row = NULL;
+    s_serial_acc_grew = false;
     foreign_effectful_reset();
     if (!program || program->kind != EX_PROGRAM) return 0;
     if (!env) return 0;
@@ -2264,6 +2492,26 @@ int effect_check_pass(Arena *a, Expr *program, EffectEnv *env) {
             /* Start with the empty row for this iteration. */
             EffectRow *fresh = collect_effects_in_expr(
                 a, fn->body, effect_row_empty(a), &idx, env, subst);
+            /* A serial-cont it resumes runs frames whose effects are its own
+             * (serial_reset_note). */
+            /* A continuation it did not receive -- one rebuilt from bytes --
+             * may hold any frame of the program. */
+            if (s_serial_frames_row && fn_resumes_other_serial_cont(fn)) {
+                EffectRow *prev_acc = fn->serial_resume_row;
+                EffectRow *acc = prev_acc ? effect_row_merge(a, prev_acc, s_serial_frames_row)
+                                          : s_serial_frames_row;
+                if (!prev_acc || !effect_row_is_subset(acc, prev_acc)) {
+                    fn->serial_resume_row = acc;
+                    s_serial_acc_grew = true;
+                }
+                fresh = effect_row_merge(a, fresh, acc);
+            }
+            if (fn->serial_resume_row && effect_fn_resumes_serial_param(fn))
+                fresh = effect_row_merge(a, fresh, fn->serial_resume_row);
+            if (fn->serial_resume_row) {
+                SerialHandUd hu = { fn, &idx, a, false };
+                serial_hand_scan(fn->body, &hu);
+            }
 
             /* Check if the row grew compared to the previous iteration. */
             EffectRow *prev = fn->inferred_effect_row;
@@ -2273,6 +2521,7 @@ int effect_check_pass(Arena *a, Expr *program, EffectEnv *env) {
                 changed = true;
             }
         }
+        if (s_serial_acc_grew) { s_serial_acc_grew = false; changed = true; }
         /* The other modules' callees, inferred in the same fixpoint (and
          * validated in their own unit, not here). */
         for (uint32_t i = 0; i < foreign.n; i++) {
@@ -2293,6 +2542,34 @@ int effect_check_pass(Arena *a, Expr *program, EffectEnv *env) {
 
     /* Reset module context after fixed-point so it doesn't affect validation. */
     s_current_analysis_module = NULL;
+
+    /* serial-receiver-effect-under-if-closure-or-leaf: a function that resumes
+     * a serial-cont whose frames perform is colored and resumes it on its own
+     * continuation (cps_color_program, the CPS backend's serial resume). */
+    for (uint32_t i = 0; i < n_items; i++) {
+        Expr *item = items[i];
+        if (!item || item->kind != EX_FN_DEF || !item->as.fn_def_.fn) continue;
+        FnDef *fn = item->as.fn_def_.fn;
+        fn->serial_resume_effectful = fn->serial_resume_row &&
+            !effect_row_is_runtime_pure(fn->serial_resume_row) &&
+            (effect_fn_resumes_serial_param(fn) || fn_resumes_other_serial_cont(fn));
+    }
+    /* ...and one that hands its continuation to such a function resumes it
+     * through that function (a chain of hand-offs, to a fixed point). */
+    for (bool grew = true; grew; ) {
+        grew = false;
+        for (uint32_t i = 0; i < n_items; i++) {
+            Expr *item = items[i];
+            if (!item || item->kind != EX_FN_DEF || !item->as.fn_def_.fn) continue;
+            FnDef *fn = item->as.fn_def_.fn;
+            if (fn->serial_resume_effectful || !fn->serial_resume_row ||
+                effect_row_is_runtime_pure(fn->serial_resume_row))
+                continue;
+            SerialHandUd hu = { fn, &idx, NULL, false };
+            serial_hand_scan(fn->body, &hu);
+            if (hu.any_eff_callee) { fn->serial_resume_effectful = true; grew = true; }
+        }
+    }
 
     /* --- Step 3: Validate each function against its declared row. --- */
     for (uint32_t i = 0; i < n_items; i++) {

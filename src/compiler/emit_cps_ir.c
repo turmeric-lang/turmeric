@@ -422,6 +422,12 @@ static bool slot_ok_t(const Type *t, TypeKind k) {
      * join or a slot as that word; a call through it fat-dispatches. */
     if (r && r->kind == TY_FN && r->as.fn.boxed && !r->as.fn.cfnptr)
         return true;
+    /* serial-receiver-effect-under-if-closure-or-leaf: a serial-cont is its
+     * DK chain as one int64 carrier word -- how a parameter of that type is
+     * spelled on both entries (fn_sig_ok) -- so it crosses a slot as that word:
+     * a join after `(k2 v)` that frees `k2` captures it. */
+    if (r && r->kind == TY_CONT && r->as.cont.flavor == CONT_SERIAL)
+        return true;
     return slot_ty(k) || slot_box_ty(r) || carrier_handle_ok(r)
         || erased_adt_carrier(r) || adt_int64_carrier(r) || mono_erased_tyvar(r);
 }
@@ -814,6 +820,13 @@ static bool outward_receivers_in_s(const CTerm *t) {
                     rb = rx->as.closure_.closure->fn->binding;
                 if (!(rb && binding_cps_reachable(rb))) return false;
             }
+            /* serial-receiver-effect-under-if-closure-or-leaf (shape 3): a
+             * colored frame calls its callee's `__cps` twin. */
+            for (uint32_t i = 0; i < t->as.cloneable.n_frames; i++) {
+                const CloneFrame *fr = &t->as.cloneable.frames[i];
+                if (fr->colored && !(fr->call_fn && binding_cps_reachable(fr->call_fn)))
+                    return false;
+            }
             return outward_receivers_in_s(t->as.cloneable.body);
         case CT_CALLCC:   return outward_receivers_in_s(t->as.callcc.body);
         case CT_LOOP:     return outward_receivers_in_s(t->as.loop.body);
@@ -901,6 +914,14 @@ static bool callee_effect_free(const Binding *fn) {
  *    must EVICT.  Scalars and heap-handle carriers already ARE the int64 carrier
  *    and cross either way. */
 static bool call_arg_ok(const CAtom *a, bool cps_to_direct) {
+    /* serial-receiver-effect-under-if-closure-or-leaf: a serial-cont handed
+     * on -- `(serial-resume k 5)` -- is its int64 carrier word, the spelling
+     * the callee's serial-cont parameter has on both entries (fn_sig_ok
+     * admits that parameter).  It is admitted as an argument only: crossing a
+     * slot (a capture, a join) still goes through atom_ok. */
+    if (a->kind == CA_VAR && a->ty == TY_CONT && a->var &&
+        a->var->type.kind == TY_CONT && a->var->type.as.cont.flavor == CONT_SERIAL)
+        return true;
     if (!atom_ok(a)) return false;
     if (atom_is_fat_fn(a)) return false;
     /* The reject exists because a by-value ADT arg reaching an UNCOLORED callee
@@ -1038,6 +1059,13 @@ static bool call_args_ok(const Binding *fn, const CAtom *args, uint32_t n,
  * wider atom_ok admits the by-value aggregate there -- as it does for an E2a
  * `via_registry` call, which reaches a `__cps` entry too. */
 static bool tailcall_args_ok(const CTerm *t) {
+    /* serial-receiver-effect-under-if-closure-or-leaf: a serial resume's
+     * operands are the int64 continuation and the resume word. */
+    if (t->as.tailcall.serial_resume) {
+        for (uint32_t i = 0; i < t->as.tailcall.n; i++)
+            if (!atom_ok(&t->as.tailcall.args[i])) return false;
+        return true;
+    }
     /* A via_fncps call's callee is the fat PARAM, never a CPS-emitted function,
      * so it reads as cps->direct here -- but its slot call boxes a by-value
      * aggregate atom into a reaped box (fncps_arg_word), and its fallback is
@@ -4825,6 +4853,8 @@ static const char *find_mono_clone_for_call(EmitCtx *ctx, const Binding *fn,
  * wrong answer (`false`, and `1` for an `if` on it).  Every site asks this. */
 static bool tailcall_routes_cps_to_cps(const CTerm *t) {
     if (!t || t->kind != CT_TAILCALL) return false;
+    /* A serial resume always threads the continuation it is given. */
+    if (t->as.tailcall.serial_resume) return true;
     const Binding *fn = t->as.tailcall.fn;
     if (!fn) return false;
     if (t->as.tailcall.call_expr && g_emit_ctx) {
@@ -10741,6 +10771,20 @@ static void emit_term_inner(CE *ce, const CTerm *t) {
                     break;
                 }
             }
+            if (t->as.tailcall.serial_resume) {
+                /* serial-receiver-effect-under-if-closure-or-leaf: `(k v)` on a
+                 * serial-cont whose frames perform -- run it on this
+                 * continuation, so their effects reach this function's
+                 * handlers (tur_serial_cont_resume_into). */
+                const char *thread = (t->as.tailcall.kont.kind == KK_PROMPT)
+                    ? ce->cur_k : "__kont";
+                char *kk = atom_str(ce, &t->as.tailcall.args[0]);
+                char *vv = atom_str(ce, &t->as.tailcall.args[1]);
+                ce_line(ce, "return tur_serial_cont_resume_into((int64_t)(%s), (tur_dkw)(%s), %s); /* serial resume */",
+                        kk, vv, thread);
+                free(kk); free(vv);
+                break;
+            }
             if (t->as.tailcall.via_fncps) {
                 /* E2 (fat-closure fn-value threading): the callee is a poly-fn
                  * PARAM whose value is a `tur_poly_fn_t` fat closure.  When the
@@ -12914,6 +12958,17 @@ static void emit_heap_join(CE *ce, const CTerm *t) {
     }
     free(xn);
 
+    if (call->as.tailcall.serial_resume) {
+        /* serial-receiver-effect-under-if-closure-or-leaf: a serial resume in
+         * bind position runs the chain into the reified join. */
+        char *kk = atom_str(ce, &call->as.tailcall.args[0]);
+        char *vv = atom_str(ce, &call->as.tailcall.args[1]);
+        ce_line(ce, "return tur_serial_cont_resume_into((int64_t)(%s), (tur_dkw)(%s), %s); /* serial resume */",
+                kk, vv, frame);
+        free(kk); free(vv); free(fn); free(argv);
+        return;
+    }
+
     if (call->as.tailcall.via_fncps) {
         /* E2 (fat-closure fn-value threading), heap join: thread the reified join
          * `frame` to the closure's `fn_cps` slot (an effectful fn-value), or the
@@ -13869,6 +13924,18 @@ static bool serial_k_use_ok(const Expr *x, const Binding *k, SerialKRole role,
                     !serial_k_use_ok(x->as.match_.arms[i].body, k, role, depth))
                     return false;
             return true;
+        case EX_WHILE:
+            /* A loop runs its body again; each `(k v)` in it is still a
+             * copying read, and the chain is freed once the receiver returns. */
+            return serial_k_use_ok(x->as.while_.cond, k, role, depth) &&
+                   serial_k_use_ok(x->as.while_.body, k, role, depth);
+        case EX_SET:
+            /* `(set! saved (serial-cont->bytes k))` stores what a reader made
+             * of `k`, not `k`: walk the value (`(set! saved k)` still keeps
+             * it).  The default below refused any mention, so the usual
+             * "save the bytes, return" receiver leaked the chain it owns. */
+            return x->as.set_.target != k &&
+                   serial_k_use_ok(x->as.set_.value, k, role, depth);
         default:
             return !serial_k_mentions(x, k);
     }
@@ -14453,11 +14520,22 @@ static void emit_cloneable(CE *ce, const CTerm *t) {
             }
             const char *ecast = ekc == 1 ? "(const char *)" : "(int64_t)";
             const char *side;
+            /* serial-receiver-effect-under-if-closure-or-leaf (shape 3): a
+             * colored frame -- a callee an effect escapes -- is a resume frame,
+             * handed the chain past it, that calls the callee's `__cps` twin on
+             * that chain, so the effect walks it out to the resumer's handlers
+             * (tur_serial_cont_resume_into).  It marshals under its own name
+             * (`$c...`), and its registry entry carries the resume fn. */
+            const bool colf = fr->colored;
+            const char *fsig = colf ? "tur_dkw env, tur_dkw value, DK *__kont"
+                                    : "tur_dkw env, tur_dkw value";
+            const char *fsfx = colf ? "__cps" : "";
+            const char *fk   = colf ? ", __kont" : "";
             if (fr->ignore_value && ar == 0) {
                 buf_printf(ce->helpers,
-                    "static tur_dkw %s_skcall%d_%u(tur_dkw env, tur_dkw value) { (void)env; (void)value; return (tur_dkw)%s(); }\n",
-                    ce->fn_cn, id, i, cfn);
-                side = "$0";
+                    "static tur_dkw %s_skcall%d_%u(%s) { (void)env; (void)value; return (tur_dkw)%s%s(%s); }\n",
+                    ce->fn_cn, id, i, fsig, cfn, fsfx, colf ? "__kont" : "");
+                side = colf ? "$c0" : "$0";
             } else if (env1) {
                 /* Run f(cap) on resume, ignoring the resumed value; cap = the env.
                  * opaque-pointer-c-spelling: the env cast used to be `ecast`
@@ -14473,9 +14551,9 @@ static void emit_cloneable(CE *ce, const CTerm *t) {
                 char esc[192];
                 cc_cast_for_param(ce, fr->call_fn, 0, esc, sizeof esc);
                 buf_printf(ce->helpers,
-                    "static tur_dkw %s_skcall%d_%u(tur_dkw env, tur_dkw value) { (void)value; return (tur_dkw)%s(%senv); }\n",
-                    ce->fn_cn, id, i, cfn, ekc == 1 ? ecast : esc);
-                side = "$E";
+                    "static tur_dkw %s_skcall%d_%u(%s) { (void)value; return (tur_dkw)%s%s(%senv%s); }\n",
+                    ce->fn_cn, id, i, fsig, cfn, fsfx, ekc == 1 ? ecast : esc, fk);
+                side = colf ? "$cE" : "$E";
             } else if (two_arg) {
                 const char *a0 = fr->hole_left ? "value" : "env";
                 const char *a1 = fr->hole_left ? "env" : "value";
@@ -14483,17 +14561,18 @@ static void emit_cloneable(CE *ce, const CTerm *t) {
                 cc_cast_for_param(ce, fr->call_fn, 0, sc0, sizeof sc0);
                 cc_cast_for_param(ce, fr->call_fn, 1, sc1, sizeof sc1);
                 buf_printf(ce->helpers,
-                    "static tur_dkw %s_skcall%d_%u(tur_dkw env, tur_dkw value) { return (tur_dkw)%s(%s%s, %s%s); }\n",
-                    ce->fn_cn, id, i, cfn,
-                    sc0, a0, sc1, a1);
-                side = fr->hole_left ? "$2L" : "$2R";
+                    "static tur_dkw %s_skcall%d_%u(%s) { return (tur_dkw)%s%s(%s%s, %s%s%s); }\n",
+                    ce->fn_cn, id, i, fsig, cfn, fsfx,
+                    sc0, a0, sc1, a1, fk);
+                side = colf ? (fr->hole_left ? "$c2L" : "$c2R")
+                            : (fr->hole_left ? "$2L" : "$2R");
             } else {
                 char sc0[192];
                 cc_cast_for_param(ce, fr->call_fn, 0, sc0, sizeof sc0);
                 buf_printf(ce->helpers,
-                    "static tur_dkw %s_skcall%d_%u(tur_dkw env, tur_dkw value) { (void)env; return (tur_dkw)%s(%svalue); }\n",
-                    ce->fn_cn, id, i, cfn, sc0);
-                side = "$L";
+                    "static tur_dkw %s_skcall%d_%u(%s) { (void)env; return (tur_dkw)%s%s(%svalue%s); }\n",
+                    ce->fn_cn, id, i, fsig, cfn, fsfx, sc0, fk);
+                side = colf ? "$cL" : "$L";
             }
             if (ekc == 2) {
                 /* SER env: carry the instance serialize/deserialize fns, each
@@ -14523,17 +14602,30 @@ static void emit_cloneable(CE *ce, const CTerm *t) {
                     emit_scalar_word_conv(ce->helpers, sg->deser_r, "int64_t", "r");
                     buf_puts(ce->helpers, ";\n}\n");
                 }
+                if (colf)
+                    buf_printf(ce->helpers,
+                        "static SkReg %s_skreg%d_%u = { \"%s%s\", 0, %d,"
+                        " (void *(*)(int64_t))%s, (int64_t (*)(void *))%s, 0, %s_skcall%d_%u };\n",
+                        ce->fn_cn, id, i, cfn, side, ekc, sers, desers, ce->fn_cn, id, i);
+                else
+                    buf_printf(ce->helpers,
+                        "static SkReg %s_skreg%d_%u = { \"%s%s\", %s_skcall%d_%u, %d,"
+                        " (void *(*)(int64_t))%s, (int64_t (*)(void *))%s, 0 };\n",
+                        ce->fn_cn, id, i, cfn, side, ce->fn_cn, id, i, ekc, sers, desers);
                 buf_printf(ce->helpers,
-                    "static SkReg %s_skreg%d_%u = { \"%s%s\", %s_skcall%d_%u, %d,"
-                    " (void *(*)(int64_t))%s, (int64_t (*)(void *))%s, 0 };\n"
                     "static void %s_skreginit%d_%u(void) { __sk_register(&%s_skreg%d_%u); }\n",
-                    ce->fn_cn, id, i, cfn, side, ce->fn_cn, id, i, ekc, sers, desers,
                     ce->fn_cn, id, i, ce->fn_cn, id, i);
             } else {
+                if (colf)
+                    buf_printf(ce->helpers,
+                        "static SkReg %s_skreg%d_%u = { \"%s%s\", 0, %d, 0, 0, 0, %s_skcall%d_%u };\n",
+                        ce->fn_cn, id, i, cfn, side, ekc, ce->fn_cn, id, i);
+                else
+                    buf_printf(ce->helpers,
+                        "static SkReg %s_skreg%d_%u = { \"%s%s\", %s_skcall%d_%u, %d, 0, 0, 0 };\n",
+                        ce->fn_cn, id, i, cfn, side, ce->fn_cn, id, i, ekc);
                 buf_printf(ce->helpers,
-                    "static SkReg %s_skreg%d_%u = { \"%s%s\", %s_skcall%d_%u, %d, 0, 0, 0 };\n"
                     "static void %s_skreginit%d_%u(void) { __sk_register(&%s_skreg%d_%u); }\n",
-                    ce->fn_cn, id, i, cfn, side, ce->fn_cn, id, i, ekc,
                     ce->fn_cn, id, i, ce->fn_cn, id, i);
             }
             /* S1b: the session-kind registry must be populated before any
@@ -14565,8 +14657,9 @@ static void emit_cloneable(CE *ce, const CTerm *t) {
                 if (has_env)
                     opv = fr->env_expr ? emit_cloneable_direct(ce, fr->env_expr)
                                        : atom_str(ce, &fr->operand);
-                ce_line(ce, "%s = dk_frame(%s_skcall%d_%u, (tur_dkw)(%s), %s);",
-                        dv, ce->fn_cn, id, i, opv ? opv : "0", dv);
+                ce_line(ce, "%s = %s(%s_skcall%d_%u, (tur_dkw)(%s), %s);",
+                        dv, fr->colored ? "dk_frame_resume" : "dk_frame",
+                        ce->fn_cn, id, i, opv ? opv : "0", dv);
                 free(opv);
             } else {
                 /* D6a parity: a non-atomic pure arithmetic operand (env_expr) is

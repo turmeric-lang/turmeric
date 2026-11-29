@@ -262,6 +262,7 @@ void emit_cps_serial_runtime_prelude(Buf *out) {
 "    const char *name; DKFrame fn; int env_kind;\n"
 "    void *(*ser)(int64_t); int64_t (*deser)(void *);\n"
 "    struct SkReg *next;\n"
+"    DKResumeFrame rfn;   /* a colored frame: rebuilt as a DKK_RESUME_FRAME */\n"
 "} SkReg;\n"
 "static SkReg *__sk_registry = NULL;\n"
 "static void __sk_register(SkReg *r) { r->next = __sk_registry; __sk_registry = r; }\n"
@@ -280,6 +281,17 @@ void emit_cps_serial_runtime_prelude(Buf *out) {
 "        if (r->fn == f) return r;\n"
 "    return NULL;\n"
 "}\n"
+"/* A serial chain node's registry entry: a plain frame by its fn, a colored\n"
+" * one (a context callee an effect escapes) by its resume fn. */\n"
+"static SkReg *__sk_reg_for_node(const DK *q) {\n"
+"    if (q->kind != DKK_RESUME_FRAME) return __sk_reg_for_frame(q->fn);\n"
+"    for (SkReg *r = __sk_registry; r; r = r->next)\n"
+"        if (r->rfn && r->rfn == q->rfn) return r;\n"
+"    return NULL;\n"
+"}\n"
+"static bool __sk_node_is_frame(const DK *q) {\n"
+"    return q && (q->kind == DKK_FRAME || q->kind == DKK_RESUME_FRAME);\n"
+"}\n"
 "#define SK_TAG_CALL 100\n"
 "#define SK_ENV_INT  0\n"
 "#define SK_ENV_CSTR 1\n"
@@ -289,12 +301,39 @@ void emit_cps_serial_runtime_prelude(Buf *out) {
 "static int64_t tur_serial_cont_resume(int64_t k, int64_t v) {\n"
 "    return (int64_t)dk_invoke((DK *)(intptr_t)k, (tur_dkw)v);\n"
 "}\n"
+/* serial-receiver-effect-under-if-closure-or-leaf (shape 3): resume a serial
+ * continuation INTO the resumer's own continuation.  `k` is the context frames
+ * over a prompt over `done`; a copy of everything before the `done` gets `next`
+ * in its place, so a frame that performs -- a context callee's
+ * DKK_RESUME_FRAME, which calls its `__cps` twin on the chain past it --
+ * reaches the resumer's handlers, and the frames' value goes on to `next` as a
+ * colored call's would.  The copy is reaped at the entry boundary, and handed
+ * back once its last node runs uncopied (copy_last), as dk_resume_into's is.
+ * Called by a colored function's `(k v)` (the CPS backend's serial resume); a
+ * direct-style resume keeps running the chain standalone, with no handlers for
+ * a frame to reach. */
+"__attribute__((unused))\n"
+"static tur_dkw tur_serial_cont_resume_into(int64_t k, tur_dkw v, DK *next) {\n"
+"    const DK *sub = (const DK *)(intptr_t)k;\n"
+"    if (!sub) { tur_panic(\"resume: not a continuation (0)\"); return 0; }\n"
+"    const DK *d = sub;\n"
+"    while (d && d->kind != DKK_DONE) d = d->next;\n"
+"    DK *c = dk_copy_range(sub, d);\n"
+"    if (!c) return dk_run(next, v);\n"
+"    DK *last = c;\n"
+"    while (last->next) last = last->next;\n"
+"    last->next = next; last->borrow_next = true;\n"
+"    __dk_reap_keep(c);\n"
+"    last->copy_last = true; last->body_env = (tur_dkw)c;\n"
+"    return dk_run(c, v);\n"
+"}\n"
 "/* Marshal to a length-prefixed buffer ([int64 payload_len][int64 n][records]).\n"
 " * Each record is self-describing. An arithmetic frame is [tag(1..6)][int64 env].\n"
 " * A call frame is [SK_TAG_CALL][name_len][name][env_kind][env]: an int env is an\n"
 " * inline int64; a cstr env is [int64 len][bytes] -- so a non-int (cstr) env is\n"
 " * marshaled by value, not as a code/heap address. All scalars are memcpy'd. */\n"
 "static int64_t tur_serial_cont_serialize(int64_t k) {\n");
+
     /* SX1 (solver-extension-plan 3.5): refuse to serialize inside a trail
      * scope.  Emitted ONLY when stdlib/trail.tur was autoloaded into this
      * compile -- that is also what puts trail.tur's `__tur_autolink__` marker in
@@ -332,10 +371,10 @@ void emit_cps_serial_runtime_prelude(Buf *out) {
     buf_puts(out,
 "    DK *p = (DK *)(intptr_t)k;\n"
 "    int64_t n = 0, sz = 8;  /* 8 bytes for the frame count */\n"
-"    for (DK *q = p; q && q->kind == DKK_FRAME; q = q->next) {\n"
+"    for (DK *q = p; __sk_node_is_frame(q); q = q->next) {\n"
 "        n++;\n"
-"        if (__sk_tag_for_frame(q->fn)) { sz += 16; continue; }\n"
-"        SkReg *r = __sk_reg_for_frame(q->fn);\n"
+"        if (q->kind == DKK_FRAME && __sk_tag_for_frame(q->fn)) { sz += 16; continue; }\n"
+"        SkReg *r = __sk_reg_for_node(q);\n"
 "        const char *nm = r ? r->name : \"\";\n"
 "        int64_t L = (int64_t)strlen(nm);\n"
 "        sz += 8 + 8 + L + 8;  /* tag + name_len + name + env_kind */\n"
@@ -353,14 +392,14 @@ void emit_cps_serial_runtime_prelude(Buf *out) {
 "    memcpy(buf, &sz, 8);\n"
 "    uint8_t *c = buf + 8;\n"
 "    memcpy(c, &n, 8); c += 8;\n"
-"    for (DK *q = p; q && q->kind == DKK_FRAME; q = q->next) {\n"
-"        int t = __sk_tag_for_frame(q->fn);\n"
+"    for (DK *q = p; __sk_node_is_frame(q); q = q->next) {\n"
+"        int t = q->kind == DKK_FRAME ? __sk_tag_for_frame(q->fn) : 0;\n"
 "        if (t) {\n"
 "            int64_t tag = t, env = (int64_t)q->env;\n"
 "            memcpy(c, &tag, 8); c += 8; memcpy(c, &env, 8); c += 8;\n"
 "            continue;\n"
 "        }\n"
-"        SkReg *r = __sk_reg_for_frame(q->fn);\n"
+"        SkReg *r = __sk_reg_for_node(q);\n"
 "        const char *nm = r ? r->name : \"\";\n"
 "        int64_t tag = SK_TAG_CALL, L = (int64_t)strlen(nm);\n"
 "        int64_t ek = r ? r->env_kind : SK_ENV_INT;\n"
@@ -488,8 +527,9 @@ void emit_cps_serial_runtime_prelude(Buf *out) {
 "    uint8_t *c = (uint8_t *)(intptr_t)bytes + 8;  /* skip the length prefix */\n"
 "    int64_t n; memcpy(&n, c, 8); c += 8;\n"
 "    DKFrame *fns = (DKFrame *)malloc(sizeof(DKFrame) * (size_t)(n > 0 ? n : 1));\n"
+"    DKResumeFrame *rfns = (DKResumeFrame *)calloc((size_t)(n > 0 ? n : 1), sizeof(DKResumeFrame));\n"
 "    tur_dkw *envs = (tur_dkw *)malloc(sizeof(tur_dkw) * (size_t)(n > 0 ? n : 1));\n"
-"    if (!fns || !envs) abort();\n"
+"    if (!fns || !rfns || !envs) abort();\n"
 "    for (int64_t i = 0; i < n; i++) {\n"
 "        int64_t tag; memcpy(&tag, c, 8); c += 8;\n"
 "        if (tag == SK_TAG_CALL) {\n"
@@ -500,6 +540,7 @@ void emit_cps_serial_runtime_prelude(Buf *out) {
 "            nm[L] = 0; c += L;\n"
 "            fns[i] = __sk_call_for_name(nm);\n"
 "            SkReg *reg = __sk_reg_by_name(nm); free(nm);\n"
+"            rfns[i] = reg->rfn;   /* checked non-NULL */\n"
 "            int64_t ek; memcpy(&ek, c, 8); c += 8;\n"
 "            if (ek == SK_ENV_CSTR) {\n"
 "                int64_t sl; memcpy(&sl, c, 8); c += 8;\n"
@@ -528,8 +569,10 @@ void emit_cps_serial_runtime_prelude(Buf *out) {
 "        }\n"
 "    }\n"
 "    DK *chain = dk_prompt(1, dk_done());\n"
-"    for (int64_t i = n - 1; i >= 0; i--) chain = dk_frame(fns[i], envs[i], chain);\n"
-"    free(fns); free(envs);\n"
+"    for (int64_t i = n - 1; i >= 0; i--)\n"
+"        chain = rfns[i] ? dk_frame_resume(rfns[i], envs[i], chain)\n"
+"                        : dk_frame(fns[i], envs[i], chain);\n"
+"    free(fns); free(rfns); free(envs);\n"
 "    return (int64_t)(intptr_t)chain;\n"
 "}\n"
 "\n");

@@ -1,0 +1,104 @@
+;; serial-receiver-effect-under-if-closure-or-leaf, shape 3: an effect that
+;; escapes a serial-shift CONTEXT callee reaches the handlers around the
+;; RESUME.
+;;
+;; A context callee -- `page2` in `(serial-reset (page2 "" (serial-shift recv
+;; 0)))` -- is a frame of the captured continuation, so it runs when the
+;; continuation is resumed, not when it is captured, and its effect belongs to
+;; whoever resumes it: here the receiver's `(k v)`, inside the `handle` in
+;; `main`.  The receiver is charged with the frames' row and colored, its
+;; `(k v)` runs the chain on its own continuation
+;; (tur_serial_cont_resume_into), and the frame calls the callee's `__cps`
+;; twin on the chain past it, so the `perform` walks out to the handler.
+;; This used to be TUR-E0706; every line matches `tur --interpret`.
+;;
+;;   r1  -- a 2-argument leaf (the report's shape):       1+41          = 42
+;;   r2  -- a 1-argument leaf:                            1+41          = 42
+;;   r3  -- an arithmetic frame outside the leaf:         100+1+41      = 142
+;;   r4  -- two colored frames:                           1+10+10       = 21
+;;   r5  -- resumed twice:                                (1+10)+(2+10) = 23
+;;   r6  -- resumed in a non-tail position:               10*(1+10)     = 110
+;;   r7  -- resumed through stdlib's serial-resume:       3+10          = 13
+;;   r8  -- the receiver performs too:                    10+(1+10)     = 21
+;;   r9  -- a leaf that performs twice:                   1+10+10       = 21
+;;   r10 -- a let prelude in the context:                 1+10          = 11
+;;   r11 -- the reset's value used by the rest:           (1+10)*3      = 33
+;;   r2 under a non-tail handler:                         1000+(1+41)   = 1042
+;;   r12 -- resumed in a loop, values summed:             11+12+13      = 36
+;;   r13 -- a resume as a loop body's last form:          i after 3 runs = 3
+;;
+;; Expected output:
+;;   42
+;;   42
+;;   142
+;;   21
+;;   23
+;;   110
+;;   13
+;;   21
+;;   21
+;;   11
+;;   33
+;;   1042
+;;   36
+;;   3
+
+(load "stdlib/serial.tur")
+(defeffect Ask [] :int)
+
+(defn page2 [env : cstr hole : int] : int (+ hole (perform (Ask))))
+(defn bump [h : int] : int (+ h (perform (Ask))))
+(defn twice [h : int] : int (+ h (+ (perform (Ask)) (perform (Ask)))))
+
+(defn recv [k : serial-cont] : int (k 1))
+(defn recv2 [k : serial-cont] : int (+ (k 1) (k 2)))
+(defn recv3 [k : serial-cont] : int (* 10 (k 1)))
+(defn recv4 [k : serial-cont] : int (serial-resume k 3))
+(defn recv5 [k : serial-cont] : int (+ (perform (Ask)) (k 1)))
+(defn recv-acc [k : serial-cont] : int
+  (let [^mut i   1
+        ^mut acc 0]
+    (while (< i 4)
+      (set! acc (+ acc (k i)))
+      (set! i (+ i 1)))
+    acc))
+(defn recv-tail [k : serial-cont] : int
+  (let [^mut i 0]
+    (while (< i 3)
+      (set! i (+ i 1))
+      (k i))
+    i))
+
+(defn r1 [] : int (serial-reset (page2 "" (serial-shift recv 0))))
+(defn r2 [] : int (serial-reset (bump (serial-shift recv 0))))
+(defn r3 [] : int (serial-reset (+ 100 (page2 "" (serial-shift recv 0)))))
+(defn r4 [] : int (serial-reset (page2 "" (bump (serial-shift recv 0)))))
+(defn r5 [] : int (serial-reset (bump (serial-shift recv2 0))))
+(defn r6 [] : int (serial-reset (bump (serial-shift recv3 0))))
+(defn r7 [] : int (serial-reset (bump (serial-shift recv4 0))))
+(defn r8 [] : int (serial-reset (bump (serial-shift recv5 0))))
+(defn r9 [] : int (serial-reset (twice (serial-shift recv 0))))
+(defn r10 [n : int] : int
+  (serial-reset (let [a (* n 2)] (page2 "" (serial-shift recv a)))))
+(defn r11 [] : int
+  (let [x (serial-reset (bump (serial-shift recv 0)))]
+    (* x 3)))
+(defn r12 [] : int (serial-reset (bump (serial-shift recv-acc 0))))
+(defn r13 [] : int (serial-reset (bump (serial-shift recv-tail 0))))
+
+(defn main [] : int
+  (println (handle (r1) (Ask [] r) (resume r 41)))
+  (println (handle (r2) (Ask [] r) (resume r 41)))
+  (println (handle (r3) (Ask [] r) (resume r 41)))
+  (println (handle (r4) (Ask [] r) (resume r 10)))
+  (println (handle (r5) (Ask [] r) (resume r 10)))
+  (println (handle (r6) (Ask [] r) (resume r 10)))
+  (println (handle (r7) (Ask [] r) (resume r 10)))
+  (println (handle (r8) (Ask [] r) (resume r 10)))
+  (println (handle (r9) (Ask [] r) (resume r 10)))
+  (println (handle (r10 4) (Ask [] r) (resume r 10)))
+  (println (handle (r11) (Ask [] r) (resume r 10)))
+  (println (handle (r2) (Ask [] r) (+ 1000 (resume r 41))))
+  (println (handle (r12) (Ask [] r) (resume r 10)))
+  (println (handle (r13) (Ask [] r) (resume r 10)))
+  0)

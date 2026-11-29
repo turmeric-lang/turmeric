@@ -61,4 +61,9 @@ int effect_row_check_declared(FnDef *fd, Arena *a);
  */
 void effect_check_dump_effects(Expr *program, FILE *out);
 
+/* serial-receiver-effect-under-if-closure-or-leaf: does `fd`'s body resume one
+ * of its own serial-cont parameters (`(k v)`)?  Such a function performs the
+ * effects of the frames it resumes (FnDef.serial_resume_row). */
+bool effect_fn_resumes_serial_param(const FnDef *fd);
+
 #endif /* TUR_EFFECT_CHECK_H */
