@@ -5613,9 +5613,10 @@ static TuriValue native_resume_cont(TuriEnv *env, TuriValue *args, uint32_t n, v
  * model with no real concurrency (matching the plan's TI4 design and the
  * compiled runtime in src/runtime/stm.c):
  *
- *  - A TVar is a heap cell { value; version }.  Values are int64 boxed as
- *    ptr<void> (the compiled ABI stores `(void*)(intptr_t)init`), which is a
- *    TURI_INT here.
+ *  - A TVar is a heap cell { value; version }.  Values are the payload's
+ *    64-bit word (the compiled runtime's slot is an `int64_t` too --
+ *    ilp32-tvar-float-payload-truncated), which is a TURI_INT here; `::`
+ *    re-tags it to what was stored.
  *  - `atomically` runs the stm body against a write-log transaction.  Reads see
  *    buffered writes (read-your-writes); on normal completion the log is
  *    committed (writes applied, versions bumped).  With no concurrent writers,

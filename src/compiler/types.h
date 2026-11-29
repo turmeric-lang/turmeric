@@ -1889,6 +1889,24 @@ static inline Type type_tyvar_named(const char *name) {
     return t;
 }
 
+/* ilp32-tvar-float-payload-truncated: the type of a value read back out of a
+ * TVar (`tvar/read`, and `tvar/swap`'s old value).  A TVar holds one 64-bit
+ * WORD -- an int, a double's bits, a pointer widened through intptr_t -- and
+ * does not know which, so the read is a type variable no signature binds:
+ * it lowers to the int64 carrier (`int64_t`) in every temporary, binding and
+ * return it passes through, and `(:: w T)` reinterprets the word's bits as
+ * the `T` that was stored (elab_ascribe).  It was `ptr<void>`, whose C
+ * `void *` is half a word on wasm32, so a float read back as 0.  The name has
+ * a space so no signature can spell (and so bind) it. */
+#define TVAR_WORD_TYVAR_NAME "tvar word"
+static inline Type type_tvar_word(void) {
+    return type_tyvar_named(TVAR_WORD_TYVAR_NAME);
+}
+static inline bool type_is_tvar_word(const Type *t) {
+    return t && t->kind == TY_TYVAR && t->as.tyvar_.name &&
+           strcmp(t->as.tyvar_.name, TVAR_WORD_TYVAR_NAME) == 0;
+}
+
 /* CT0: Contract type constructor — { x : T | p } */
 static inline Type type_contract(Arena *a, struct Type *base, const char *var, const struct Form *pred) {
     (void)a; /* base is already arena-allocated at call sites */
