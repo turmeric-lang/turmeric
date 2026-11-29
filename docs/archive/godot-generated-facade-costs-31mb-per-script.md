@@ -1,5 +1,53 @@
 # turmeric-godot: every script pays ~31 MB for the generated facade, and every reload pays it again
 
+> **Status:** Resolved 2026-11-29 in `turmeric-godot` (branch
+> `claude/gifted-clarke-2c66lh`, "Evaluate only the slice of the generated
+> facade a script names").
+
+## What was done
+
+Fix direction 2, in a simpler form than "bind on first use". No generated
+wrapper calls another -- each is one call onto a `godot-call*` native, typed
+with the handle types -- so the part of the facade a script can reach is
+exact and can be read off its text: the 52 `defopaque` handle types, plus
+every wrapper whose name appears in the source as a symbol. `_reload`
+evaluates that slice instead of the whole string
+(`src/bridge/facade_slice.{h,cpp}`).
+
+A script with an `import` or a `load` reaches files the slice does not read,
+so it gets the whole facade, as before.
+
+The generator (`tools/gen_godot_facade.py`) now fails rather than emit a
+facade that would slice wrongly: a top-level form that is neither `defn` nor
+`defopaque`, or a wrapper that names another.
+
+Same probe as below, Godot 4.3 on Linux x86-64:
+
+| | before | after |
+| --- | --- | --- |
+| per script | 32.7 MB | 1.6 MB |
+| per reload | 28.5 MB | 1.2 MB |
+| 20 scripts loaded | 741 MB | 120 MB |
+| wall, 20 loads + 10 reloads | 1.7 s | 0.38 s |
+
+`examples/spike/scripts/facade_slice.gd` is the regression driver. It asserts
+that a named wrapper works, that a reload takes the new source's slice, that
+the fallback still runs, and -- on Linux -- that a script and a reload each
+stay under 8 MB.
+
+## What is left
+
+The prelude's own cost: 1.6 MB per script and 1.2 MB per reload. Direction 3
+(pin the prelude and rewind to it on reload, `turi_env_rewind_to_prelude`)
+was tried and changed nothing measurable, so it is not the prelude's closures
+that a reload leaves behind. It is the interpreter's per-eval arenas, which
+it holds until the env is freed. That is libturi's policy, stated in
+`turi_env_reset`'s contract, and a hundred saves is about 120 MB.
+
+---
+
+# The report as filed
+
 **Summary:** Each `TurmericScript` evaluates the 2234-wrapper generated facade
 into its own interpreter env. That costs about 31 MB of resident memory per
 script, and a reload of one script adds about 27 MB that is never returned. A
@@ -11,7 +59,7 @@ is the default execution mode's cost, it scales with script count, and in an
 editor session it grows on every save.
 
 Found 2026-11-29 while measuring the JIT route
-([jit-godot-embedding-spike](../archive/jit-godot-embedding-spike.md)). It is
+([jit-godot-embedding-spike](jit-godot-embedding-spike.md)). It is
 not about the JIT: the numbers below are the interpreter alone.
 
 ## Repro
@@ -79,7 +127,7 @@ pass, and the same 20 scripts load in 93 MB.
 1. **Evaluate the facade once and share it.** The wrappers are identical for
    every script. One base env that script envs look names up through would
    make the cost per process instead of per script.
-   [libturi-per-embed-env-and-peripherals](../archive/history/libturi-per-embed-env-and-peripherals.md)
+   [libturi-per-embed-env-and-peripherals](history/libturi-per-embed-env-and-peripherals.md)
    item 8 left copy-on-write envs deferred; this is the case for them.
 2. **Bind facade wrappers on first use.** A script calls a handful of the
    2234. Resolving `label/set-text` when it is first named, from a table,

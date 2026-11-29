@@ -89,6 +89,44 @@ for prog in turi-eval scheme-eval; do
     fi
 done
 
+# A C host that compiles TURMERIC through the archive's JIT engine: only the
+# staged include/ and lib/, a plain -lturi -ltur_mir link (no --whole-archive,
+# no object file out of a build tree), and the staged stdlib.  See
+# tests/release-sdk/jit-host.c.  POSIX hosts only: the link line and the
+# symbol export are spelled for cc/ld.
+case "$(uname -s)" in
+    MINGW*|MSYS*|CYGWIN*)
+        echo "SKIP check-release-sdk: jit-host (POSIX link line)" ;;
+    *)
+        HOST_CC="${CC:-cc}"
+        san=""
+        # A Debug libturi.a is sanitizer-instrumented; its host has to be too.
+        if nm "$TMP/dist/lib/libturi.a" 2>/dev/null | grep -q '__asan_init'; then
+            san="-fsanitize=address,undefined"
+        fi
+        export_flag="-rdynamic"
+        [ "$(uname -s)" = "Darwin" ] && export_flag=""
+        mkdir "$TMP/jit"
+        printf '(defmodule sdk-mod\n  (export answer)\n  (defn answer [x : int] : int\n    (+ x 1)))\n' \
+            > "$TMP/jit/sdk-mod.tur"
+        printf '(defmodule sdk-root\n  (import sdk-mod))\n' > "$TMP/jit/sdk-root.tur"
+        # -DTUR_HAVE_JIT=1 is what CMake consumers get from libturi's PUBLIC
+        # definition; a by-hand link says it itself.
+        if ! "$HOST_CC" $san -DTUR_HAVE_JIT=1 -I "$TMP/dist/include" \
+                tests/release-sdk/jit-host.c -o "$TMP/jit/jit-host" \
+                -L "$TMP/dist/lib" -lturi -ltur_mir -lm -ldl -lpthread $export_flag \
+                > "$TMP/jit-host.log" 2>&1; then
+            fail "jit-host.c did not build against the staged archive:"
+            tail -8 "$TMP/jit-host.log" | sed 's/^/    /'
+        else
+            out=$(cd / && env -u TUR_STDLIB_DIR -u TUR_SDK_ROOT ASAN_OPTIONS=detect_leaks=0 \
+                  "$TMP/jit/jit-host" "$TMP/dist/share/turmeric/stdlib" "$TMP/jit" 2>"$TMP/jit-host.err")
+            if [ "$out" != "42" ]; then
+                fail "jit-host printed '$out', want 42 ($(grep -v 'warning --' "$TMP/jit-host.err" | tail -3))"
+            fi
+        fi ;;
+esac
+
 if [ "$FAILED" -eq 0 ]; then
     echo "check-release-sdk: ok ($(tail -1 "$TMP/stage.log" | sed 's/^stage-release: //'))"
 fi

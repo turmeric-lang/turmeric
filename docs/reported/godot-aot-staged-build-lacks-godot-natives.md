@@ -357,10 +357,9 @@ None of these is small; pick deliberately.
 
    **Closed 2026-11-29: not this option.** The spike ran the real shim in a
    real Godot. The natives do resolve in process, as predicted, but the JIT
-   compiles the same staged text and so refuses the same scripts, it reads a
-   toolchain's headers at every compile, and with nothing cached a 20-script
-   project takes 9.6 s to start where a warm AOT cache takes 0.26 s. Option 2
-   is what shipped, and it stays.
+   compiles the same staged text and so refuses the same scripts, and with
+   nothing cached a 20-script project takes 9.5 s to start where a warm AOT
+   cache takes 0.4 s. Option 2 is what shipped, and it stays.
 
    **Spike result (2026-08-05), and it strengthens this option.** A
    `-DTUR_JIT=ON` Release configure + build was attempted on Windows

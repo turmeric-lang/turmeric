@@ -21,9 +21,37 @@
   for is the opposite case from the one question 5 guessed: an editor
   session's reload of a script that just changed, where the cache cannot hit.
 
-Nothing here should be landed as a second path. The scratch code is on
-`turmeric-godot` branch `claude/gifted-clarke-2c66lh` (`scons jit=yes`), and
-stays there.
+Nothing here should be landed as a second path. The scratch code is in the
+history of `turmeric-godot` branch `claude/gifted-clarke-2c66lh` (commits
+`88ed090` to `b320a85`, `scons jit=yes`) and is reverted at its tip.
+
+> **Follow-up, same day.** The two reports this spike left behind were both
+> executed, and they change two of the findings below without changing the
+> verdict.
+>
+> - [godot-generated-facade-costs-31mb-per-script](godot-generated-facade-costs-31mb-per-script.md):
+>   the interpreter pass now costs 1.6 MB per script, not 33.
+> - [jit-embedding-is-not-toolchain-free](jit-embedding-is-not-toolchain-free.md):
+>   `libturi` has the Turmeric-to-image entry point itself, links normally,
+>   and compiles from a sysroot pack where there are no C headers. The scratch
+>   route was rebuilt on it (`b320a85`): paddle-pong passes through the JIT
+>   with `/usr/include` hidden and `TUR_JIT_SYSROOT` set.
+>
+> The startup table, re-measured with both in place:
+>
+> | route | wall | RSS after 20 loads | RSS after 10 reloads |
+> | --- | --- | --- | --- |
+> | interpreter | 0.38 s | 120 MB | 133 MB |
+> | AOT, cold cache | 26 s | 123 MB | 123 MB |
+> | AOT, warm cache | 0.37 s | 91 MB | 91 MB |
+> | JIT, nothing cached | 9.5 s | 311 MB | 314 MB |
+>
+> So the interpreter now starts as fast as a warm cache and within 30 MB of
+> it, and the JIT's 9.5 s is all compile. Question 4's answer stands -- the
+> cache stays -- but for the plainer reason: a compile per script per launch.
+> Question 5's first sentence no longer holds as written: with a pack, the
+> JIT does run on a machine with no toolchain. What it costs to do so is
+> still the 0.2 s and ~10 MB per script in that table, and a pack to ship.
 
 ## What was run
 
@@ -136,7 +164,7 @@ A warm cache skips two things, not one: the compile, and the interpreter pass
 that every other route runs first to learn the script's inspector exports and
 signals (the fast path reads them from a sidecar instead). That pass is the
 expensive part -- about 33 MB per script, which is its own defect:
-[godot-generated-facade-costs-31mb-per-script](../reported/godot-generated-facade-costs-31mb-per-script.md).
+[godot-generated-facade-costs-31mb-per-script](godot-generated-facade-costs-31mb-per-script.md).
 The JIT image adds about 7 MB per script on top, plus roughly 60 MB once for
 the C front end's high-water mark. A freed image's memory is reused: a reload
 grows RSS by 27.6 MB under the JIT against 28.5 MB interpreted, so the image
@@ -191,7 +219,7 @@ So the machines where the JIT works and the subprocess route does not are few:
 both need a development toolchain's files, and only one of them executes it.
 The browser module shows what closing that gap costs -- it embeds a musl
 header subset (`tools/wasm-jit/headers.txt`) -- and that work is filed as
-[jit-embedding-is-not-toolchain-free](../reported/jit-embedding-is-not-toolchain-free.md).
+[jit-embedding-is-not-toolchain-free](jit-embedding-is-not-toolchain-free.md).
 
 Which turns question 5's guess around. It supposed a shipped game wants the
 JIT and an editor session may still want AOT. Measured, a shipped game wants
@@ -246,24 +274,32 @@ those programs would run interpreted.
 
 ## Reproducing
 
+The scratch code is not on any branch tip. `b320a85` is its last form, on
+`libturi`'s own entry point; `88ed090` is the first, which copied the driver
+and is what the numbers in the six questions were measured with.
+
 ```sh
-# turmeric
+# turmeric, with tur_jit_compile_turmeric (jit_engine.h)
 cmake -S . -B build-rel -DCMAKE_BUILD_TYPE=Release \
       -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DCMAKE_POSITION_INDEPENDENT_CODE=ON
-cmake --build build-rel -j          # all targets: tur_front's objects too
+cmake --build build-rel -j
 
-# turmeric-godot, branch claude/gifted-clarke-2c66lh
+# turmeric-godot
+git checkout b320a85
 scons platform=linux arch=x86_64 target=template_debug jit=yes
 cd examples/paddle-pong-tur
 TURMERIC_GODOT_AOT=1 TURMERIC_GODOT_JIT=1 \
 TURMERIC_GODOT_JIT_SDK=/path/to/turmeric \
   godot --headless --path . --script scripts/pong_driver.gd
+
+# ...and on a machine with no C headers
+tur jit --capture-sysroot sys.pack          # once, where there are headers
+TUR_JIT_SYSROOT=sys.pack TURMERIC_GODOT_AOT=1 TURMERIC_GODOT_JIT=1 ... godot ...
 ```
 
-`TUR_JIT_TIMING=1` adds the engine's phase breakdown.
-`TURMERIC_GODOT_JIT_PREAMBLE_CACHE=1`, `TURMERIC_GODOT_JIT_NO_SPLIT=1` and
-`TURMERIC_GODOT_JIT_NO_PROMOTE=1` are the three switches the numbers above
-used.
+`TUR_JIT_TIMING=1` adds the engine's phase breakdown, and
+`TURMERIC_GODOT_JIT_PREAMBLE_CACHE=1` turns the preamble cache on.
+`tools/jit-spike/mem-probe.sh` at the same commit is the startup table.
 
 ---
 

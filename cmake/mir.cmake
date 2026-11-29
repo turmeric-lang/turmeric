@@ -62,6 +62,18 @@ if(NOT TARGET tur_mir)
   target_compile_options(tur_mir PRIVATE
     -O3 -std=gnu11 -fsigned-char -fPIC -w
   )
+  # c2mir opens every header with fopen().  src/jit_c2mir_io.h, force-included
+  # ahead of that one TU, routes the call through tur_c2mir_fopen so the
+  # engine can serve headers from memory (src/jit_vfs.h): the runtime's own,
+  # and a captured sysroot pack on a machine with no /usr/include.  jit_vfs.c
+  # joins this library, not tur_jit_obj, so everything that links c2mir
+  # resolves the hook.  A build-level shim rather than an edit under
+  # external/mir -- see the header for why.
+  target_sources(tur_mir PRIVATE "${CMAKE_SOURCE_DIR}/src/jit_vfs.c")
+  set_source_files_properties("${CMAKE_SOURCE_DIR}/src/jit_vfs.c" PROPERTIES
+    COMPILE_OPTIONS "-O2;-std=c11;-Wall;-Wextra")
+  set_source_files_properties("${mir_SOURCE_DIR}/c2mir/c2mir.c" PROPERTIES
+    COMPILE_OPTIONS "-include;${CMAKE_SOURCE_DIR}/src/jit_c2mir_io.h")
   find_package(Threads)
   if(Threads_FOUND)
     target_compile_definitions(tur_mir PUBLIC "MIR_PARALLEL_GEN")

@@ -18,9 +18,11 @@
  *    library happens to have been built without one.
  *
  * 2. Export your own symbols.  The engine resolves the compiled program's
- *    externals with dlsym(RTLD_DEFAULT), so a host whose symbols are not
- *    exported will see the JIT'd code fail to find the runtime it is
- *    linked against.  With CMake that is
+ *    externals with dlsym(RTLD_DEFAULT) -- everything but the runtime's own
+ *    functions, which come from a table in this library -- so a host whose
+ *    symbols are not exported will see the JIT'd code fail to find the
+ *    runtime data it is linked against ("import of undefined item
+ *    g_tur_args").  With CMake that is
  *    `set_target_properties(<host> PROPERTIES ENABLE_EXPORTS TRUE)`; by
  *    hand it is `-rdynamic` / `-Wl,--export-dynamic`.  `tur` and the
  *    tur_jit_embed test both set it.
@@ -52,6 +54,9 @@ enum {
     TUR_JIT_ERR_COMPILE = 1,   /* c2mir rejected the C (subset gap / inline-C) */
     TUR_JIT_ERR_LINK    = 2,   /* an autolinked library could not be loaded */
     TUR_JIT_ERR_RUN     = 3,   /* engine-level failure setting up execution */
+    /* tur_jit_compile_turmeric only: */
+    TUR_JIT_ERR_FRONT   = 4,   /* the Turmeric did not compile to C (diagnostics printed) */
+    TUR_JIT_ERR_UNSUPPORTED = 5, /* the spice vendors C sources, which cannot be MIR-linked */
 };
 
 /* Compile `csrc` (the emitted C, post hoist_tur_include_directives) in
@@ -111,6 +116,57 @@ int tur_jit_compile_image(const char *csrc, size_t csrc_len,
                           const char **include_dirs, int n_include_dirs,
                           TurJitImage **out);
 
+/* Turmeric in, image out: the entry point for a host that has `.tur` source
+ * rather than C.
+ *
+ * Compiles the module set reachable from `path` -- a file whose
+ * `(defmodule ...)` imports what it needs -- as one translation unit and
+ * leaves it resident, exactly as tur_jit_compile_image does for C.  It is
+ * what `tur repl` does to load a spice.
+ *
+ * *out_manifest (when not NULL) receives the exports manifest, one line per
+ * exported defn, in the format `tur build --shared --manifest` writes:
+ *
+ *     mod/name -> mangled :: (:t1 :t2) -> :ret
+ *
+ * `mangled` is the name tur_jit_image_sym takes, and `mangled__ffi` is the
+ * uniform-signature shim emitted beside every export whose slots are all
+ * scalars.  malloc'd; the caller frees it.
+ *
+ * What the host supplies:
+ *
+ *   - the stdlib.  Compiled-mode elaboration preloads `.tur` files from
+ *     TUR_STDLIB_DIR, or from opts->stdlib_dir when the variable is unset.
+ *     Ship the directory with the host; it is this project's own source.
+ *   - on a machine with no C toolchain, a sysroot pack (below).  Without one
+ *     the engine reads the system's libc headers and fails where there are
+ *     none.
+ *   - its own symbols, exported (note 2 at the top of this file).  The
+ *     runtime's FUNCTIONS resolve from a table built into this library, which
+ *     is also what makes a plain `-lturi -ltur_mir` link pull them in; its
+ *     data (g_tur_args, ...) is still found with dlsym.
+ *   - nothing else.  The runtime header emitted programs include (hamt.h) is
+ *     served from this library, so there is no source tree to point at.
+ *
+ * Returns TUR_JIT_OK, or a TUR_JIT_ERR_* class with diagnostics on stderr and
+ * *out_image NULL.  A host has no cc to fall back to; its fallback is the
+ * interpreter (turi_eval), which the same library carries.
+ *
+ * Not reentrant: the compiler's front half works on process globals.  Call it
+ * from one thread at a time, and not from inside a turi_eval. */
+typedef struct TurJitTurmericOptions {
+    const char *const *include_dirs;   /* where (import ...) resolves */
+    int                n_include_dirs;
+    const char        *stdlib_dir;     /* see above; may be NULL */
+    /* A spice's build.tur, or NULL.  Its link flags join the image's and its
+     * :c-includes join c2mir's include path. */
+    const char        *spice_manifest;
+    const char        *extra_autolink; /* more -L/-l flags; may be NULL */
+} TurJitTurmericOptions;
+
+int tur_jit_compile_turmeric(const char *path, const TurJitTurmericOptions *opts,
+                             TurJitImage **out_image, char **out_manifest);
+
 /* Address of the generated function named `name` (mangled C name), or
  * NULL if the image has no such function item. */
 void *tur_jit_image_sym(TurJitImage *img, const char *name);
@@ -141,5 +197,38 @@ bool tur_jit_set_keep_contexts(bool keep);
  * default: a one-shot run would only pay for it.  TUR_JIT_PREAMBLE_CACHE=1/0
  * overrides either way; not on Windows. */
 bool tur_jit_set_preamble_cache(bool on);
+
+/* ------------------------------------------------------------------ */
+/* Sysroot packs: compiling on a machine with no C toolchain installed. */
+/* ------------------------------------------------------------------ */
+/* The engine is a C compiler, and the emitted program says
+ * `#include <stdio.h>`: without help it reads the host's libc headers at
+ * every compile, and fails where there are none -- which is every machine
+ * that only runs software.  A sysroot pack is those headers, captured once on
+ * a machine that has them, as one file.  With a pack loaded the engine reads
+ * no system header from disk.
+ *
+ * tur_jit_sysroot_capture writes a pack of what this machine's c2mir reads
+ * for `headers` (NULL/0: the engine's standard list, every C11 header plus
+ * the POSIX ones the emitted C uses).  `tur jit --capture-sysroot <file>` is
+ * the same call.  A program that includes a header outside the pack fails to
+ * compile under it, exactly as on a machine without that header.
+ *
+ * tur_jit_sysroot_load loads one; TUR_JIT_SYSROOT=<file> does the same on the
+ * first compile.  A pack loads only on the <os>-<arch>-<libc> it was captured
+ * on (tur_jit_sysroot_target), and from then on REPLACES the system include
+ * directories: a header under them comes from the pack or not at all.
+ *
+ * The pack holds the capturing machine's libc headers verbatim.  They are
+ * that libc's, under its licence, and shipping a pack is shipping them: the
+ * engine embeds none, which is why this is a file you make and not a default.
+ *
+ * Both return 0, or -1 with one line in err.  Not on Windows, where c2mir
+ * does not read the system headers in the first place (jit_win_prelude.h). */
+int tur_jit_sysroot_capture(const char *out_path, const char *const *headers,
+                            int n_headers, int *n_files, char *err, size_t err_cap);
+int tur_jit_sysroot_load(const char *pack_path, char *err, size_t err_cap);
+bool tur_jit_sysroot_active(void);
+const char *tur_jit_sysroot_target(void);
 
 #endif /* TUR_JIT_ENGINE_H */

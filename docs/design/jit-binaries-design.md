@@ -104,10 +104,12 @@ Payload header (sketch): magic, format version, the S2 runtime preamble hash
    (`docs/archive/jit-godot-embedding-spike.md`), and may be the more
    valuable variant than standalone executables.
 
-   Both cases above assume c2mir needs nothing from a toolchain. As of
-   2026-11-29 it does: it opens the host's libc headers at every compile
-   (`docs/reported/jit-embedding-is-not-toolchain-free.md`), so a fresh
-   machine cannot produce anything until that is closed.
+   Both cases above assume c2mir needs nothing from a toolchain. Left
+   alone it does: it opens the host's libc headers at every compile. A
+   sysroot pack closes that on Linux and macOS -- the headers captured once
+   as a file, `TUR_JIT_SYSROOT` -- but the engine embeds none, so a fresh
+   machine needs a pack made somewhere else
+   (`docs/archive/jit-embedding-is-not-toolchain-free.md`).
 3. **Fast builds of large programs (weak case).** For iteration, `tur jit`
    already covers this; for distribution you usually want the optimized `cc`
    binary anyway.

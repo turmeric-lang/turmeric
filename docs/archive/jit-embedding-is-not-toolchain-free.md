@@ -1,5 +1,84 @@
 # The JIT still reads a C toolchain's files, and `libturi` cannot compile Turmeric without the driver's objects
 
+> **Status:** Resolved 2026-11-29, both parts, on the platforms where c2mir
+> reads real headers. Windows has the same gap in a different shape and is
+> filed on its own:
+> [jit-windows-needs-the-mingw-include-dir](../reported/jit-windows-needs-the-mingw-include-dir.md).
+
+## What was done
+
+### Part 2 -- `libturi` compiles Turmeric
+
+- **`tur_jit_compile_turmeric`** ([src/jit_engine.h](../../src/jit_engine.h),
+  [src/driver/jit_image.c](../../src/driver/jit_image.c)): a root `.tur` file
+  and include dirs in, a resident image and its exports manifest out. It is
+  `repl_jit_build`'s body, moved out of the `tur` executable; the REPL's spice
+  build is now one caller of it.
+- **The front half is in the archive.** `libturi.a` carries `tur_front`'s
+  objects under `TUR_JIT`. A host that never calls the entry point pulls none
+  of them in.
+- **A normal link is enough.** `cmake/jit-runtime-symtab.cmake` runs `nm` over
+  the runtime objects and writes every `tur_*` function (501 of them) into a
+  table the engine's resolver reads before `dlsym`. The table's references
+  are what pull `cps_rt.c` and the other emitted-code-only members into the
+  link. Runtime *data* (`g_tur_args`) still resolves through `dlsym`, so a
+  host still exports its symbols; an unexported one now fails with that
+  import named, where it used to fail on `<stdatomic.h>` two steps later.
+- **It has an installed form.** `scripts/stage-release.sh` stages
+  `jit_engine.h`, and `tests/check-release-sdk.sh` builds
+  `tests/release-sdk/jit-host.c` against the staged tree with
+  `-lturi -ltur_mir` and runs it from `/`.
+
+`tests/turi/jit-embed.c` now does what this report asked: the same function
+as an exported defn of a Turmeric module, compiled through the entry point,
+called by its manifest name and compared with the interpreter.
+
+### Part 1 -- the engine no longer has to read the host's headers
+
+- **Sysroot packs.** `tur jit --capture-sysroot <file>` (or
+  `tur_jit_sysroot_capture`) writes the system headers this machine's c2mir
+  reads as one file; `TUR_JIT_SYSROOT=<file>` (or `tur_jit_sysroot_load`)
+  loads it on another. With a pack loaded the engine opens no system header
+  from disk. [jit-guide](../guides/jit-guide.md#compiling-on-a-machine-with-no-c-toolchain)
+  has the rules.
+- **`hamt.h` is served from the library.** It is compiled into `libturi` and
+  put first on c2mir's include path, so an embedder points at no source tree.
+- **The mechanism** is one hook: `src/jit_c2mir_io.h` is force-included ahead
+  of `c2mir.c` and routes its `fopen` through `tur_c2mir_fopen`
+  ([src/jit_vfs.c](../../src/jit_vfs.c)), which answers from a table of
+  in-memory files. A build-level shim, because `external/mir` is a synced
+  copy; an open hook in `struct c2mir_options` is the right home for it.
+
+Measured on Ubuntu 24.04 x86-64:
+
+| | |
+| --- | --- |
+| pack | 227 files, 1.1 MB |
+| `tur jit hello.tur`, `/usr/include` hidden, no pack | `error in opening file stdio.h` |
+| same, `TUR_JIT_SYSROOT` set | `hi` |
+| `tests/run-jit.sh` under a pack, Release build | 4238 passed, 22 failed, 71 skipped, 19 through the `cc` fallback -- the same four numbers as against the host's headers |
+| paddle-pong in Godot 4.3 through the JIT, `/usr/include` hidden, pack loaded | compiles in process and passes |
+
+### What was not done, and why
+
+- **The engine embeds no headers.** A pack holds the capturing machine's libc
+  headers verbatim, and on Linux those are glibc's and the kernel's. Shipping
+  them inside every `tur` binary is a licensing decision, not an engineering
+  one, so a pack is a file the user makes. That is also why fix direction 1
+  below (a hand-written prelude with guard stuffing, as on Windows) was the
+  alternative considered; it lost because it means maintaining by-value libc
+  layouts by hand for each OS, architecture and libc, where a pack takes them
+  from the headers that define them.
+- **The stdlib is not embedded.** It is this project's own source and a host
+  can ship the directory; `TurJitTurmericOptions.stdlib_dir` names it.
+- **macOS and arm64 are unmeasured.** Nothing in the mechanism is specific to
+  Linux x86-64, and the pack records its target, but only that target was
+  run.
+
+---
+
+# The report as filed
+
 **Summary:** Two gaps between "the JIT is vendored into `libturi`" and "a host
 can compile Turmeric with nothing else installed". The engine reads the host's
 libc headers, the stdlib sources and a runtime header from disk at every
@@ -12,7 +91,7 @@ unaffected. It matters to any plan that counts on the JIT to run where no
 toolchain is installed.
 
 Found 2026-11-29 by the Godot embedding spike
-([jit-godot-embedding-spike](../archive/jit-godot-embedding-spike.md),
+([jit-godot-embedding-spike](jit-godot-embedding-spike.md),
 question 5), which is the worked example of both gaps.
 
 ## 1. The engine reads system headers from the host
