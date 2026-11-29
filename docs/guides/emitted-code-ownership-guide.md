@@ -154,9 +154,10 @@ anything. A value is owned when it is:
   scrutinee), or a parameter every caller passes owned (`OwnFn.owned`).
   Binders inherit only from a scrutinee the match can consume: not a local
   whose own scope frees it (`drops_local_owned`), not one matched inside a
-  `while` it was bound outside of, and no local a lambda captures is ever
-  an owner (`g_own_captured`) -- each of those runs the match on a spine
-  something else still reads;
+  `while` it was bound outside of, and not a local a lambda captures
+  (`g_own_captured`: such a local still owns its spine at its own scope's
+  exit, but `own_expr` never lets it hand that on) -- each of those runs the
+  match on a spine something else still reads;
 - the result of a direct call to a function whose every returned value is
   owned (`OwnFn.fresh`);
 - an `if` / `match` / `do` / `let` whose value positions are all owned.
@@ -360,7 +361,13 @@ field. Their spine is freed at one of three points.
   value (unless that value is a non-pointer scalar). The scope is the body
   **and the inits bound after the local** (`localowned_scope_confined`): a
   later binding's value lives to the scope's end, so an alias reaching it is
-  an escape unless that binding is a non-pointer scalar.
+  an escape unless that binding is a non-pointer scalar. A `while` is walked
+  with its condition and body confined (their values are discarded); a
+  `set!` confines its value only into a non-pointer scalar target; and a
+  lambda bound in the scope that captures the local is no escape when its
+  body keeps nothing of the spine and every later use of it is a call
+  (`bc_capturing_closure_ok`) -- its env holds a copy of the header, and its
+  glue frees none of the shared boxes.
 
 A local handed to a callee whose mask is not final yet -- a forward
 reference inside a cycle of functions, which Pass 2 cannot elaborate

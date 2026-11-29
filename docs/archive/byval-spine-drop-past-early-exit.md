@@ -1,5 +1,10 @@
 # A by-value ADT local's spine is not released when the exit could carry a pointer into it
 
+**Status: RESOLVED 2026-11-29** -- see [Resolution](#resolution). The one
+leak its last open shape still shows is not the spine: it moved to
+[saffron-static-ownership-residue](../reported/saffron-static-ownership-residue.md)
+(shape 4).
+
 **Severity:** low (a leak, linear in iterations, in the one shape where an
 exit really does carry a pointer into the spine).
 
@@ -46,9 +51,9 @@ change, were found on the way and fixed with it:
   and inside a `while` the local was bound outside of (each turn did). A
   local a lambda captures is never an owner now (`g_own_captured`), and a
   match inside a loop on a local bound outside it makes no owners.
-  `tests/fixtures/byval-spine-drop-let-match-kept` pins both; it carries
-  `known-leak` because the spine is still KEPT there -- the scope-exit drop
-  refuses a captured local and a body with a loop.
+  `tests/fixtures/byval-spine-drop-let-match-repeated` pins both (it was
+  `byval-spine-drop-let-match-kept`, with a `known-leak` marker, until the
+  later pass the same day below freed those spines too).
 
 **What is left of the open shape below is not the spine.** In the Saffron
 version the fields are `any`, so `t` is a pointer to the second cell's box
@@ -155,3 +160,52 @@ the head).
 (2026-11-29: done for a by-value field, where it is the box `t` was copied
 out of -- see the top. With an `any` field the head cell is `xs`'s own
 storage and owns nothing `t` does not reach; the leak is the old `carry`.)
+
+## Resolution
+
+Closed 2026-11-29 in two passes, after which no shape of the title leaks.
+
+**First pass** (top of this file): a let local whose spine one `match`
+consumes is discharged by the match's arms, as an owned parameter is
+(`own_let_match_discharges`, `src/compiler/emit_core.c`), which frees the box
+a by-value binder was copied out of; and three pre-existing use-after-frees
+in the same machinery were fixed.
+
+**Second pass, the spines the first pass still kept.** The scope-exit drop
+refused a local matched inside a `while` and one captured by a lambda,
+because the strict alias walk (`box_uses_confined`) answered "escapes" for
+any form it did not model. It models three more now, in strict mode only:
+
+- `while` -- its condition's and body's values are discarded, so both are
+  walked confined;
+- `set!` -- the value lives on in the target, so it is confined only when the
+  target is a non-pointer scalar; assigning the local itself (or an alias)
+  is refused;
+- a lambda bound in the local's scope that captures it
+  (`bc_capturing_closure_ok`; for a sibling binding of the same `let`,
+  `localowned_capturing_closure_confined` from `localowned_scope_confined`):
+  its env holds a copy of the header, the boxes shared, and its glue frees
+  none of them, so it keeps nothing of the spine past the scope when its body
+  keeps nothing of it (the lambda's own result confined only for a
+  non-pointer result) and every later use of the lambda is a call. Inline C,
+  a shift receiver and an effect payload are refused.
+
+A captured local still owns its spine at its scope's exit, so the ownership
+provenance keeps it in its owned set; `own_expr` is what refuses to let it
+hand that ownership on (or make a match's binders owners). Pinned by
+`tests/fixtures/byval-spine-drop-let-match-repeated` (leak-checked; 96 B in
+4 allocations before). Checked against shapes that must still keep the
+spine, with no use-after-free and the right answers: a lambda returned out
+of the scope, one returning an alias into the spine, one captured by a second
+lambda, a `set!` of an alias into a non-scalar local, and a loop storing into
+a global vector.
+
+**What was left was not this report's.** In the Saffron version of the
+aliasing shape (`tests/fixtures/byval-spine-drop-refused-nonscalar-param`)
+every box of `xs`'s spine is reachable from `t`, so the refusal is right and
+there is nothing of the spine to free. Its 2 allocations a turn are the
+previous turn's `carry` -- an `any` parameter the tail self-call overwrites
+and nothing owns. That is the Saffron-without-its-collector residue (the
+default build's collector reclaims it), so it is shape 4 of
+[saffron-static-ownership-residue](../reported/saffron-static-ownership-residue.md),
+and the fixture's `known-leak` names that report now.

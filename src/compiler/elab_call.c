@@ -3665,12 +3665,12 @@ static bool borrow_param_result_may_view(const Binding *fb, uint32_t pi, int dep
 
 /* async-capturing-body-env-never-freed: the same question for the emitter's
  * closure-result walk -- may the result of a call to `fb` view what its
- * parameter `pi` was given?  A scalar result never can; otherwise the
- * callee's body answers, as above (a bare use, inline C, an unknown callee:
- * "it may"). */
+ * parameter `pi` was given?  The callee's body answers, as above (a bare use,
+ * inline C, an unknown callee: "it may").  The CALL's own type is the
+ * caller's to check: the declared result KIND is not, since a carrier sum
+ * (`some`'s `(Option A)`) reads as a plain integer there. */
 bool callee_param_result_may_view(const Binding *fb, uint32_t pi) {
     if (!fb || fb->type.kind != TY_FN) return true;
-    if (type_kind_is_plain_scalar(fb->type.as.fn.result_kind)) return false;
     return borrow_param_result_may_view(fb, pi, 0);
 }
 

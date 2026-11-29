@@ -23,8 +23,8 @@
 ;;               change too).  A match on a local whose scope drops it makes
 ;;               no owners now.
 ;;
-;; byval-spine-drop-let-match-kept has the shapes that keep the spine (a
-;; lambda, a `while`).  Leak-checked.
+;; byval-spine-drop-let-match-repeated has the shapes whose match runs more
+;; than once (a lambda, a `while`).  Leak-checked.
 ;;
 ;; Expected output:
 ;;   7

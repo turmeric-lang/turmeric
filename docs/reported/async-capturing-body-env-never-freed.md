@@ -1,5 +1,31 @@
 # A capturing `async` body's closure env is never freed
 
+**Narrowed an eleventh time 2026-11-29 (later the same day): locals,
+binders and constructors in the result.** `closure_result_may_view_capture`
+read any let-bound local or match binder in result position as a possible
+alias of a capture, and any constructor as keeping one. It follows them now:
+a `let` binding to its init, a match binder to the scrutinee (a `^mut` one
+answers "it may": a `set!` could have replaced it), a constructor to its
+arguments, and the erasing wrappers (`cast`, reinterpret, poly-wrap) to their
+operand. A call's argument is asked only if it names a capture or one of
+those locals -- which also closes a hole the old walk had: `(let [r
+(view-of w)] (id r))` named no capture at the call, so it read as no view.
+Pinned by `tests/fixtures/async-drop-capturing-local-result-dropped`
+(leak-checked: a local, a constructor over a number read from the capture, a
+match binder; 4848 B in 202 allocations and 202 live `Res` before) and the
+counter-case `async-drop-capturing-viewing-result-kept` (the same shapes over
+an inline-C reader: both envs kept, 2 live).
+
+Two holes in the tenth narrowing, found while writing that counter-case and
+fixed with it: `callee_param_result_may_view` trusted the callee's declared
+result KIND, and a carrier sum (`some`'s `(Option A)`) reads as a plain
+integer there, so `(match (some (name-of w)) (Some s) s ...)` dropped the env
+under a live view; and the plain-number test read a node's type without
+looking under it, where `some`'s generic argument reaches the carrier as an
+`int` reinterpret of the `cstr`. The call's own type is the caller's to check
+now, and a plain number is one only when no erasing wrapper under it holds
+something else (`crv_is_plain_number`).
+
 **Narrowed a tenth time 2026-11-29: a tail call whose arguments name a
 capture.** `(fn [] : cstr (size-of (peek w)))`, with `w` a Drop value, kept
 its env: `closure_result_may_view_capture` read any call that names a capture
@@ -207,11 +233,12 @@ settles. Pinned by `tests/fixtures/async-capturing-body-env-dropped`
 (leak-checked: inline, parking every turn, and 200 spawns in a loop -- 4848 B
 in 202 allocations before, 0 now).
 
-**What is left (2026-11-29, after the tenth narrowing):** a capture whose
+**What is left (2026-11-29, after the eleventh narrowing):** a capture whose
 drop glue releases something -- an owned `^fat` closure, a Drop instance --
-under a result that may view a capture: the capture itself, a let-bound local
-or match binder, a constructor, or a call that hands a capture (or a value
-that can carry one) to a parameter its result may view, in tail position (an `rc` cannot be captured by an async body at all,
+under a result that may view a capture: the capture itself, or a value
+derived from it through a call that hands it to a parameter its result may
+view (a bare return, inline C, a callee the walk cannot see), whether
+directly in tail position or through a local, binder or constructor (an `rc` cannot be captured by an async body at all,
 TUR-E0010); a let-bound lambda spawned more than once with some spawn not
 awaited whose env is not box-only (a Drop or owned `^fat` capture: a copy
 would need the capture's own clone) or that captures a `^mut` cell (copies

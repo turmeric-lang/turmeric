@@ -61,6 +61,10 @@ static const AdtDef *elab_byval_drop_adt(Type t) {
  * def is the whole condition, so it is not restated here. */
 bool localowned_binding_is_confined(const Expr *body, const Binding *b,
                                     bool result_cannot_carry);
+bool localowned_capturing_closure_confined(const Expr *init, const Binding *lb,
+                                           const Binding *b,
+                                           const Expr *const *rest,
+                                           uint32_t n_rest);   /* emit_core.c */
 
 const AdtDef *elab_byval_localowned_adt(Type t) {
     const AdtDef *def = NULL;
@@ -135,7 +139,17 @@ bool localowned_scope_confined(const Binding *lb, const Expr *body,
         if (!init) continue;
         const Binding *jb = later[j].binding;
         bool jscalar = jb && localowned_scalar_kind(jb->type.kind);
-        if (!localowned_binding_is_confined(init, lb, jscalar)) return false;
+        if (localowned_binding_is_confined(init, lb, jscalar)) continue;
+        /* A lambda capturing the local that stays in the scope: its body
+         * keeps nothing of the spine and every later use of it is a call. */
+        const Expr *rest[64];
+        uint32_t nr = 0;
+        for (uint32_t k = j + 1; k < n_later && nr < 63; k++)
+            rest[nr++] = later[k].init;
+        if (n_later - j - 1 > 63) return false;
+        rest[nr++] = body;
+        if (!localowned_capturing_closure_confined(init, jb, lb, rest, nr))
+            return false;
     }
     return localowned_binding_is_confined(body, lb, scalar_result);
 }

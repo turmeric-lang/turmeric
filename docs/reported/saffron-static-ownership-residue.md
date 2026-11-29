@@ -11,8 +11,9 @@ invisible to LeakSanitizer.
 
 ## The shapes
 
-All three are "a box whose every holder is reached through an opaque dynamic
-call", which no AST walk can settle:
+The first three are "a box whose every holder is reached through an opaque
+dynamic call", which no AST walk can settle; the fourth is a parameter whose
+ownership no analysis tracks:
 
 1. **Argument- and return-position `any` widens around a recursive walker**
    (`tests/fixtures/saffron-higher-order`, `known-leak`: 560 bytes in 14
@@ -40,6 +41,33 @@ call", which no AST walk can settle:
    `let` and released the same way
    (`tests/fixtures/saffron-lambda-arg-env-freed`, leak-checked). A callee
    that may keep it still leaves the env here.
+
+4. **An `any` parameter a tail self-call overwrites** -- what it held.
+   Moved here 2026-11-29 from
+   [byval-spine-drop-past-early-exit](../archive/byval-spine-drop-past-early-exit.md),
+   whose spine part is resolved
+   (`tests/fixtures/byval-spine-drop-refused-nonscalar-param`, `known-leak`:
+   4000 B in 100 allocations over 50 turns):
+
+   ```turmeric
+   #lang saffron
+   (defdata Lst [] (Cons [hd : any tl : any]) (Nil))
+   (defn drive [i : int n : int carry] : int
+     (if (= i n)
+       (cast (match carry (Cons h t) h (Nil) 0) int)
+       (let [xs (Cons i (Cons 7 (Nil)))]
+         (drive (+ i 1) n (match xs (Cons h t) t (Nil) xs)))))
+   ```
+
+   Each turn hands `carry` the binder `t`, a pointer to the second cell's box
+   of this turn's `xs`, so `xs`'s spine is (rightly) never freed; it becomes
+   `carry`'s. The back-edge then assigns the next turn's `t` over it, and the
+   cells the old `carry` pointed into have no holder. Freeing them needs an
+   owner for an `any` parameter: a function every caller hands a value it
+   owns, which drops the old value when the back-edge replaces it with one
+   not derived from it, and drops the last one after its final read. No
+   analysis provides that today (the by-value ADT provenance,
+   `own_compute`, does it for parameters of a recursive ADT type, not `any`).
 
 ## Re-examined 2026-09-28: the collector cannot cover `--shared`
 

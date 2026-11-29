@@ -6,15 +6,19 @@
 ;;             holds a copy of `xs` (boxes shared), and the provenance walk
 ;;             read the binder `t` as an owner, so each call freed the copy
 ;;             of `t` it lent to `llen`: the second call read it freed
-;;             (heap-use-after-free, before this change too).  A local a
-;;             lambda captures is never an owner now.
+;;             (heap-use-after-free).  A local a lambda captures never hands
+;;             ownership on now.
 ;;   looped -- the match is inside a `while`; the first turn freed what the
 ;;             second read, the same way.  A match inside a loop the local
 ;;             was bound outside of makes no owners now.
 ;;
-;; Both still KEEP `xs`'s spine -- the scope-exit drop refuses a captured
-;; local and a body with a loop -- which is the `known-leak` this carries.  A
-;; use-after-free here is not excused by the marker.
+;; And the scope-exit drop frees both spines now.  The strict alias walk
+;; models a `while` (its condition and body are discarded values) and a
+;; `set!` (confined only into a non-pointer scalar), and admits a lambda
+;; bound in the scope that captures the local, keeps nothing of it, and is
+;; only ever called (bc_capturing_closure_ok); the lambda's env glue frees
+;; none of the shared boxes.  Leak-checked: 96 B in 4 allocations kept
+;; before, none now, and no use-after-free.
 ;;
 ;; Expected output:
 ;;   2
