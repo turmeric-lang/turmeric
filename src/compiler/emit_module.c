@@ -23904,8 +23904,9 @@ static char ffi_shim_class_for_type(const Type *t, bool is_return) {
      * `AnyRenderer`, `(exists [a] [(Renderer a)] a)` -- is a heap-boxed
      * (value, dict) pair whose only C spelling is its `void *` (repr_of
      * REPR_HEAP_PTR), so it rides the int-register class as an opaque handle
-     * does.  The host gets the compiled box and only ever hands it back; it
-     * cannot `open` one (its own packs are not that box). */
+     * does.  The host gets the compiled box and hands it back; its own packs
+     * are not that box, so an interpreted `open` of one is wrong
+     * (docs/reported/interp-open-of-compiled-existential-is-silent.md). */
     if (t->kind == TY_EXISTS) return 'i';
     /* A `(Vec T)` of a supported element: class 'V', the vec pointer word in
      * C.  The shim casts it exactly as it does an 'i' slot; what differs is

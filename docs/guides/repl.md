@@ -666,8 +666,9 @@ Five more slot kinds ride on those registers:
 - **Existential packages** -- an `(exists [a] [(C a)] a)` value (plot's
   `AnyRenderer`) is the compiled box's word, also in the `:int` class. The
   session holds the box a compiled constructor returned and hands it back
-  to compiled code; it cannot `open` one, because its own packs are not
-  that box.
+  to compiled code. Do not `open` one in the session: its own packs are not
+  that box, and the interpreter computes with the box's address instead of
+  refusing ([interp-open-of-compiled-existential-is-silent](https://github.com/turmeric-lang/turmeric/blob/main/docs/reported/interp-open-of-compiled-existential-is-silent.md)).
 - **`:record`** -- a by-value `defstruct` (linalg's `mat`) crosses as its C
   bytes, packed from the session's record and rebuilt from a record result.
   The layout comes from the module's own defn, so import the module before

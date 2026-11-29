@@ -117,7 +117,9 @@ Directions 1 and 2, plus a third wall the report did not see.
   (`src/compiler/emit_module.c`) classes `TY_EXISTS` `'i'`: in C it is the
   `void *` box (`repr_of` REPR_HEAP_PTR), so the shim casts it as it casts
   an opaque handle and the manifest spells it `:any`. A cell holds the box
-  a compiled constructor made and hands it back; it cannot `open` one.
+  a compiled constructor made and hands it back. An `open` of one in the
+  session computes with the box's address rather than refusing -- filed as
+  [interp-open-of-compiled-existential-is-silent](../reported/interp-open-of-compiled-existential-is-silent.md).
   Callback signatures admit it too, so a callback over a renderer would
   cross.
 - **A `(Vec T)` is class `'V'`**, spelled `:vec`, for an element that is a
