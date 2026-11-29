@@ -39,6 +39,7 @@ directory is worse for triage than no index.
 | Report | Severity | One line |
 | --- | --- | --- |
 | [multishot-owned-local-dropped-once-per-run](multishot-owned-local-dropped-once-per-run.md) | medium (double free, `^multishot` only) | An owning local live across a perform a `^multishot` clause answers is duplicated by the frame copy and dropped by every run: a `(Hold n (ref ..))` local double-frees compiled and under `tur jit`, and as a `^mut` CPS cell the second run reads a released `ref`. TUR-E0500 refuses a later use, not a later scope-exit drop. Split from `cps-cell-promoted-mut-shared-across-multishot-resumes`. |
+| [ascribe-nil-typed-value-emits-invalid-c](ascribe-nil-typed-value-emits-invalid-c.md) | low (cc error, no diagnostic) | `(:: (when true 5) int)` -- any `nil`-typed operand ascribed to a scalar -- is accepted and emits invalid C (`invalid use of void expression`; through `atomically`, an undeclared result temp). The interpreter prints `5`. Found fixing `ilp32-tvar-float-payload-truncated`, which it predates. |
 
 ## Found executing fnfield-struct-binder-frees-borrowed-closure (filed 2026-11-28)
 
