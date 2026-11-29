@@ -7,6 +7,13 @@
 ;; printed the string's address, and `(:: w float32)` value-converted the bits.
 ;; Found by the type fuzzer's tvar seam (tests/type-fuzz-src.py), whose CAS-only
 ;; oracle could not see it: every side truncated the same way.
+;;
+;; ilp32-tvar-float-payload-truncated: on wasm32 the slot and every read were
+;; still `void *`, half a word, so each float read below printed 0 there
+;; (tests/run-jit-wasm.sh).  A TVar holds a 64-bit word now, and a read is that
+;; word until `::` says what it is.  The last block is what only a whole word
+;; gets right: 2.5 and 3.25 agree in their low 32 bits, so a CAS between them
+;; must still fail, and 5000000000 does not fit in 32.
 
 (defn main [] : int
   (let [t (tvar/new 7.1)]
@@ -17,11 +24,16 @@
     (atomically (stm (tvar/write t -4.25)))
     (println (:: (atomically (stm (tvar/read t))) float))           ; -4.25
     (println (:: (atomically (stm (tvar/swap t 2.5))) float))       ; -4.25
-    (println (:: (atomically (stm (tvar/read t))) float)))          ; 2.5
+    (println (:: (atomically (stm (tvar/read t))) float))           ; 2.5
+    ;; the whole word: equal low halves, different floats
+    (println (atomically (stm (tvar/cas t 3.25 1.5))))              ; false
+    (let [w (atomically (stm (let [x (tvar/read t)] x)))]
+      (println (:: w float))))                                      ; 2.5
   (let [b (tvar/new 17) c (tvar/new true) d (tvar/new "s-3")
-        f (tvar/new (:: 7.1 float32))]
+        f (tvar/new (:: 7.1 float32)) n (tvar/new 5000000000)]
     (println (:: (atomically (stm (tvar/read b))) int))             ; 17
     (println (:: (atomically (stm (tvar/read c))) bool))            ; true
     (println (:: (atomically (stm (tvar/read d))) cstr))            ; s-3
-    (println (:: (atomically (stm (tvar/read f))) float32)))        ; 7.1
+    (println (:: (atomically (stm (tvar/read f))) float32))         ; 7.1
+    (println (:: (atomically (stm (tvar/read n))) int)))            ; 5000000000
   0)

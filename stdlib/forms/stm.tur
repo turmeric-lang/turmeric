@@ -10,8 +10,8 @@
 ;;;
 ;;; The `tvar/*` forms are accepted only lexically inside an `stm` block
 ;;; (TUR-E0009). A function that touches a TVar must contain its own `stm`, even
-;;; if every caller already holds one. A value read from a TVar is a pointer-sized
-;;; word: ascribe it, `(:: (tvar/read tv) :int)`. Floats work too.
+;;; if every caller already holds one. A value read from a TVar is a 64-bit word:
+;;; ascribe it, `(:: (tvar/read tv) :int)`. Floats work too, on every target.
 ;; Reference only: tools/gendocs.py reads the ;;@ lines, the compiler skips them.
 
 ;;; stm -- a transactional block: the body that `atomically` runs.

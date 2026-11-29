@@ -109,7 +109,7 @@ allocation, from the `true` call.
 `tur --interpret r/main.tur` prints `deferred` under `e8 true` and `rel` under
 `e5 true`. It prints no `rel` under `e7 true` either, but for a reason of its
 own that has nothing to do with effects:
-[turi-early-return-skips-injected-drops](../reported/turi-early-return-skips-injected-drops.md).
+[turi-early-return-skips-injected-drops](turi-early-return-skips-injected-drops.md).
 
 A `return` whose own value hands the local on, `(return (take h))`, is right
 in the compiled program too: there is nothing left to release on that path.

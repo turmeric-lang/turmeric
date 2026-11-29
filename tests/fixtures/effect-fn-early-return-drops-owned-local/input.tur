@@ -2,10 +2,8 @@
 ;; enclosing let's scope-exit drop runs, unless the return's own value handed
 ;; the local on.  (`e7 true` never released its widget.)
 ;;
-;; Compiled only: under `tur --interpret` an early `return` skips a let's
-;; injected drop in ANY function, effects or not
-;; (docs/reported/turi-early-return-skips-injected-drops.md).  The shapes the
-;; interpreter does agree on are in effect-fn-early-return-runs-scope-exits.
+;; Both engines: the interpreter runs a let's injected drop on an early
+;; `return` too (docs/archive/turi-early-return-skips-injected-drops.md).
 (defopaque ^affine Widget :int)
 (defn mk [] : Widget (println "  mk") (:: 7 Widget))
 (defn rel [w : Widget] : void (println "  rel") (:: w int) nil)

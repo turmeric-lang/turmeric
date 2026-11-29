@@ -1,0 +1,75 @@
+d7
+  mk
+1
+  rel
+1
+0
+  mk
+1
+  rel
+1
+1
+nested
+  mk
+1
+  mk
+2
+  rel
+2
+  rel
+1
+0
+  mk
+1
+  mk
+2
+  rel
+2
+  rel
+1
+2
+in-loop
+  mk
+3
+  rel
+3
+7
+  mk
+3
+  rel
+3
+4
+handed-on
+  mk
+4
+  take
+4
+  mk
+4
+  rel
+4
+1
+in-match
+  mk
+5
+  rel
+5
+10
+  mk
+5
+  rel
+5
+1
+with-defer
+  mk
+6
+  deferred
+  rel
+6
+0
+  mk
+6
+  deferred
+  rel
+6
+1

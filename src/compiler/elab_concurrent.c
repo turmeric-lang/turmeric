@@ -938,8 +938,10 @@ Expr *elab_tvar_read(Elab *e, const Form *call) {
     Expr *tvar = elab_form(e, call->as.list.items[1]);
     if (!tvar) return NULL;
 
-    /* TVar/read returns the value stored in the TVar, which is a ptr<void> */
-    Expr *result = expr_new(e->arena, EX_TVAR_READ, TYPE_PTR_VOID, call->span);
+    /* TVar/read returns the 64-bit word stored in the TVar; the program
+     * ascribes it to what it stored (ilp32-tvar-float-payload-truncated: it
+     * was typed ptr<void>, half a word on wasm32 -- see type_tvar_word). */
+    Expr *result = expr_new(e->arena, EX_TVAR_READ, type_tvar_word(), call->span);
     result->as.tvar_read_.tvar = tvar;
     return result;
 }
@@ -1034,8 +1036,8 @@ Expr *elab_tvar_swap(Elab *e, const Form *call) {
     Expr *new_val = elab_form(e, call->as.list.items[2]);
     if (!tvar || !new_val) return NULL;
 
-    /* TVar/swap returns the old value, which is a ptr<void> */
-    Expr *result = expr_new(e->arena, EX_TVAR_SWAP, TYPE_PTR_VOID, call->span);
+    /* TVar/swap returns the old value: the same word as tvar/read. */
+    Expr *result = expr_new(e->arena, EX_TVAR_SWAP, type_tvar_word(), call->span);
     result->as.tvar_swap_.tvar = tvar;
     result->as.tvar_swap_.new_val = new_val;
     return result;

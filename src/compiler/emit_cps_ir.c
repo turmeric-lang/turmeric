@@ -8288,16 +8288,21 @@ static const char *byref_cell_ptr_ctype(EmitCtx *ctx, const Binding *b) {
  * new one, so two frames that shared a cell still share it within a run.
  *
  * Only where that is the whole of the cell's world: a function with no
- * `handle` / reset / call/cc of its own and no closure literal
- * (g_cells_fresh_ok).  Then every frame naming the cell is one of this
- * activation's, all of them on the chain between the `perform` and any
- * handler outside the function, so all of them are in the copy.  A function
- * that installs a handler has frames past that handler naming the cell (the
- * clause, the code after the `handle`), which are not copied and must keep
- * sharing it; a closure's env is not a DK env and cannot be remapped.  Only
- * one-word cells (an int64, a double, a pointer) are masked; anything else
- * stays shared, as before. */
+ * `handle` / reset / call/cc of its own (g_cells_fresh_ok), and a cell no
+ * closure literal in it captures (cell_captured_by_closure).  Then every
+ * frame naming the cell is one of this activation's, all of them on the chain
+ * between the `perform` and any handler outside the function, so all of them
+ * are in the copy.  A function that installs a handler has frames past that
+ * handler naming the cell (the clause, the code after the `handle`), which
+ * are not copied and must keep sharing it; a closure's env is not a DK env
+ * and cannot be remapped, so a cell a closure captures stays shared -- but
+ * only that cell: a lambda in the function that captures something else (a
+ * `list-map` callback over a local) used to keep every cell of the function
+ * shared.  Which cells are masked: byref_cell_is_recellable. */
 static bool g_cells_fresh_ok;
+/* The function whose cells g_cells_fresh_ok speaks for (its body is where a
+ * closure capturing one of them can be). */
+static const FnDef *g_cells_fd;
 #define CELLS_ENV_MAX 256
 static char *g_cells_env_names[CELLS_ENV_MAX];
 static int   g_cells_env_n;
@@ -8313,8 +8318,12 @@ static bool cells_boundary_visit(const Expr *e, void *ud) {
         case EX_HANDLE: case EX_WITH_HANDLER: case EX_COMPOSE_HANDLERS:
         case EX_RESET: case EX_SERIAL_RESET: case EX_CLONEABLE_RESET:
         case EX_CALLCC:
-        case EX_FN: case EX_FN_DEF: case EX_CLOSURE:
             return true;
+        /* A nested function's body is its own: a handler there is not this
+         * function's.  Whether it captures one of the cells is asked per
+         * cell (cell_captured_by_closure). */
+        case EX_FN: case EX_FN_DEF: case EX_CLOSURE:
+            return false;
         default:
             return cps_visit_children(e, cells_boundary_visit, NULL);
     }
@@ -8322,6 +8331,45 @@ static bool cells_boundary_visit(const Expr *e, void *ud) {
 static bool fn_cells_fresh_ok(const FnDef *fd) {
     if (!fd || !fd->body || fd->closure) return false;
     return !cells_boundary_visit(fd->body, NULL);
+}
+/* Does a closure literal (or a nested defn that closes over its scope)
+ * anywhere in `e`, nested ones included, capture `b`?  Its env would then
+ * hold the cell pointer, which a resume copy cannot remap. */
+static bool closure_captures(const struct Closure *c, const Binding *b) {
+    if (!c) return false;
+    for (uint32_t i = 0; i < c->n_captures; i++)
+        if (c->captures[i] == b) return true;
+    return false;
+}
+static bool cell_captured_visit(const Expr *e, void *ud) {
+    const Binding *b = (const Binding *)ud;
+    if (!e) return false;
+    switch (e->kind) {
+        case EX_CLOSURE: {
+            const struct Closure *c = e->as.closure_.closure;
+            if (!c) return true;   /* cannot tell: keep the cell shared */
+            if (closure_captures(c, b)) return true;
+            return c->fn && c->fn->body && cell_captured_visit(c->fn->body, ud);
+        }
+        case EX_FN_DEF: {
+            const FnDef *f = e->as.fn_def_.fn;
+            if (!f) return false;
+            if (closure_captures(f->closure, b)) return true;
+            return f->body && cell_captured_visit(f->body, ud);
+        }
+        case EX_FN: {
+            const FnDef *f = e->as.fn_.fn;
+            if (!f) return false;
+            if (closure_captures(f->closure, b)) return true;
+            return f->body && cell_captured_visit(f->body, ud);
+        }
+        default:
+            return cps_visit_children(e, cell_captured_visit, ud);
+    }
+}
+static bool cell_captured_by_closure(const Binding *b) {
+    if (!g_cells_fd || !g_cells_fd->body) return true;
+    return cell_captured_visit(g_cells_fd->body, (void *)b);
 }
 static bool byref_cell_is_one_word(EmitCtx *ctx, const Binding *b) {
     const char *t = byref_cell_ctype(ctx, b);
@@ -8339,6 +8387,7 @@ static bool byref_cell_is_one_word(EmitCtx *ctx, const Binding *b) {
  * owning struct is left out: two runs would each own one value. */
 static bool byref_cell_is_recellable(EmitCtx *ctx, const Binding *b) {
     if (!b || !byref_cell_ctype(ctx, b)) return false;
+    if (cell_captured_by_closure(b)) return false;
     if (byref_cell_is_one_word(ctx, b)) return true;
     switch (b->type.kind) {
         case TY_BOOL: case TY_INT8: case TY_INT16: case TY_INT32:
@@ -16321,6 +16370,7 @@ bool emit_cps_ir_try_fn(EmitCtx *ctx, Buf *file, const Expr *e) {
     g_n_pend = 0; g_pend_unfirable = 0; g_pend_downstream = 0;
     g_pend_k_ok = true;   /* a `__cps` body holds its chain in `__kont` */
     bool cells_saved = g_cells_fresh_ok;
+    const FnDef *cells_fd_saved = g_cells_fd;
     g_cells_fresh_ok = false;   /* set by the render once it knows the fn */
     bool erased_saved = g_cps_erased_base;
     g_cps_erased_base = e && e->kind == EX_FN_DEF
@@ -16368,6 +16418,7 @@ bool emit_cps_ir_try_fn(EmitCtx *ctx, Buf *file, const Expr *e) {
         for (uint8_t k = 0; k < MAX_FN_CONSTRAINTS; k++) free(dd_owned[k]);
     }
     g_cells_fresh_ok = cells_saved;
+    g_cells_fd = cells_fd_saved;
     g_cps_erased_base = erased_saved;
     g_n_pend = pend_saved_n; g_pend_unfirable = pend_saved_mask;
     g_pend_downstream = pend_saved_down; g_pend_out = pend_saved_out;
@@ -16722,6 +16773,7 @@ static bool emit_cps_ir_try_fn_impl(EmitCtx *ctx, Buf *file, const Expr *e) {
     loop_carried_scan(se->term);
     byref_scan(se->term);
     g_cells_fresh_ok = fn_cells_fresh_ok(fd);
+    g_cells_fd = fd;
     g_cell_init_n = 0;
     cell_init_rewrite(se->term);
     /* The term's own binders are `__t0` .. `__t<fresh_n-1>`, and the direct

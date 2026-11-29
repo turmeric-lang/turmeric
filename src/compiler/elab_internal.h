@@ -2867,6 +2867,12 @@ Expr *elab_type_app(Elab *e, const Form *call);
  * and by every type-annotation resolver. */
 bool elab_reject_type_app_form(Elab *e, const Form *form);
 Expr *elab_ascribe(Elab *e, const Form *call);
+/* ilp32-tvar-float-payload-truncated: a TVar word (type_tvar_word) handed to
+ * a slot of kind `want` without an ascription is read as the `ptr<void>` the
+ * read used to be typed (an `int` slot takes the word itself, relabelled), so
+ * every existing rule accepts or refuses it exactly as it did.  Returns `x`
+ * unchanged when it is not a TVar word. */
+Expr *elab_tvar_word_to_slot(Elab *e, Expr *x, TypeKind want);
 Expr *elab_pack(Elab *e, const Form *call);
 Expr *elab_open(Elab *e, const Form *call);
 

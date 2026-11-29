@@ -7459,18 +7459,33 @@ static char *poly_carrier_arg_word(EmitCtx *ctx, const Expr *arg, const char *v)
     return emit_word_slot_bits(&t, v);
 }
 
-/* tvar-float-payload-value-converted: a TVar slot is one `void *` word, and
- * every payload crossed into it through `(void*)(intptr_t)v` -- a VALUE
- * conversion for a float: `(tvar/new 7.1)` stored 7, and `(tvar/cas t 7.4
- * ...)` against it SUCCEEDED (7 == 7) where the interpreter, which keeps the
- * double, correctly failed it.  Put the payload in as its BITS, the rule the
- * future and generator slots already follow. */
+/* tvar-float-payload-value-converted: every payload crossed into a TVar slot
+ * through `(void*)(intptr_t)v` -- a VALUE conversion for a float: `(tvar/new
+ * 7.1)` stored 7, and `(tvar/cas t 7.4 ...)` against it SUCCEEDED (7 == 7)
+ * where the interpreter, which keeps the double, correctly failed it.  Put
+ * the payload in as its BITS, the rule the future and generator slots already
+ * follow.
+ *
+ * ilp32-tvar-float-payload-truncated: the slot is an `int64_t` word now (it
+ * was a `void *`, half a word on wasm32), so every payload is spelled as one:
+ * a float's bits, a pointer -- anything C spells with a `*` -- through
+ * intptr_t, everything else widened. */
 static char *tvar_payload_word(EmitCtx *ctx, Buf *body, const Expr *v) {
     char *raw = emit_value(ctx, body, v);
     Type vt = v ? emit_resolve_type(ctx, v->type) : TYPE_INT;
-    if (vt.kind != TY_FLOAT && vt.kind != TY_FLOAT64 && vt.kind != TY_FLOAT32)
-        return raw;
-    char *w = emit_word_slot_bits(&vt, raw);
+    char *w;
+    if (vt.kind == TY_FLOAT || vt.kind == TY_FLOAT64 || vt.kind == TY_FLOAT32 ||
+        vt.kind == TY_CSTR || vt.kind == TY_PTR_VOID || vt.kind == TY_SYM) {
+        w = emit_word_slot_bits(&vt, raw);
+    } else {
+        const char *cn = emit_type_c_name(ctx, vt);
+        bool is_ptr = cn && strchr(cn, '*') != NULL;
+        Buf b; buf_init(&b);
+        buf_printf(&b, is_ptr ? "(int64_t)(intptr_t)(%s)" : "(int64_t)(%s)", raw);
+        buf_putc(&b, '\0');
+        w = strdup(b.data);
+        buf_free(&b);
+    }
     free(raw);
     return w;
 }
@@ -18972,7 +18987,7 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
             char *tmp = fresh_tmp(ctx);
             indent_buf(body, ctx->indent);
             /* For now, we emit a malloc-based TVar - proper impl needs TypeInfo */
-            buf_printf(body, "TVar *%s = tur_tvar_new(NULL, (void*)(intptr_t)%s);\n", tmp, init_val);
+            buf_printf(body, "TVar *%s = tur_tvar_new(NULL, %s);\n", tmp, init_val);
             free(init_val);
             return tmp;
         }
@@ -18981,7 +18996,10 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
             char *tvar_val = emit_value(ctx, body, e->as.tvar_read_.tvar);
             char *tmp = fresh_tmp(ctx);
             indent_buf(body, ctx->indent);
-            buf_printf(body, "void *%s = tur_tvar_read(tur_stm_current_tx(), (TVar*)%s);\n", tmp, tvar_val);
+            /* ilp32-tvar-float-payload-truncated: the read is the slot's
+             * whole 64-bit word (elab types it type_tvar_word, the int64
+             * carrier); `::` reinterprets it to what was stored. */
+            buf_printf(body, "int64_t %s = tur_tvar_read(tur_stm_current_tx(), (TVar*)(intptr_t)(%s));\n", tmp, tvar_val);
             free(tvar_val);
             return tmp;
         }
@@ -18990,7 +19008,7 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
             char *tvar_val = emit_value(ctx, body, e->as.tvar_write_.tvar);
             char *val_val = tvar_payload_word(ctx, body, e->as.tvar_write_.value);
             indent_buf(body, ctx->indent);
-            buf_printf(body, "tur_tvar_write(tur_stm_current_tx(), (TVar*)%s, (void*)(intptr_t)%s);\n", tvar_val, val_val);
+            buf_printf(body, "tur_tvar_write(tur_stm_current_tx(), (TVar*)(intptr_t)(%s), %s);\n", tvar_val, val_val);
             free(tvar_val);
             free(val_val);
             return atom_nil();
@@ -19004,7 +19022,7 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
             char *fn_val = emit_value(ctx, body, e->as.tvar_modify_.fn);
             char *tmp = fresh_tmp(ctx);
             indent_buf(body, ctx->indent);
-            buf_printf(body, "/* TVar::modify %s %s (lowered in elab) */ void *%s = NULL;\n", tvar_val, fn_val, tmp);
+            buf_printf(body, "/* TVar::modify %s %s (lowered in elab) */ int64_t %s = 0;\n", tvar_val, fn_val, tmp);
             free(tvar_val);
             free(fn_val);
             return tmp;
@@ -19015,7 +19033,7 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
             char *new_val = tvar_payload_word(ctx, body, e->as.tvar_swap_.new_val);
             char *tmp = fresh_tmp(ctx);
             indent_buf(body, ctx->indent);
-            buf_printf(body, "void *%s = tur_tvar_swap(tur_stm_current_tx(), (TVar*)%s, (void*)(intptr_t)%s);\n", tmp, tvar_val, new_val);
+            buf_printf(body, "int64_t %s = tur_tvar_swap(tur_stm_current_tx(), (TVar*)(intptr_t)(%s), %s);\n", tmp, tvar_val, new_val);
             free(tvar_val);
             free(new_val);
             return tmp;
@@ -19027,7 +19045,7 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
             char *new_val = tvar_payload_word(ctx, body, e->as.tvar_cas_.new_val);
             char *tmp = fresh_tmp(ctx);
             indent_buf(body, ctx->indent);
-            buf_printf(body, "bool %s = tur_tvar_cas(tur_stm_current_tx(), (TVar*)%s, (void*)(intptr_t)%s, (void*)(intptr_t)%s);\n", tmp, tvar_val, old_val, new_val);
+            buf_printf(body, "bool %s = tur_tvar_cas(tur_stm_current_tx(), (TVar*)(intptr_t)(%s), %s, %s);\n", tmp, tvar_val, old_val, new_val);
             free(tvar_val);
             free(old_val);
             free(new_val);
@@ -21379,11 +21397,16 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
              * put there.  A narrower target is not a same-size REINTERPRET,
              * so it lands here, where the erased ascription emitted the raw
              * `void *` into a float context: a cc error. */
+            /* ilp32-tvar-float-payload-truncated: a TVar read is that word
+             * itself now (type_tvar_word, C int64_t), so it needs no widening. */
             if (e->type.kind == TY_FLOAT32) {
                 Type from = emit_resolve_type(ctx, e->as.ascribe_.inner->type);
-                if (from.kind == TY_PTR_VOID) {
+                bool from_word = type_is_tvar_word(&e->as.ascribe_.inner->type);
+                if (from.kind == TY_PTR_VOID || from_word) {
                     Buf wb; buf_init(&wb);
-                    buf_printf(&wb, "(int64_t)(intptr_t)(%s)", inner_val);
+                    buf_printf(&wb, from_word ? "(int64_t)(%s)"
+                                              : "(int64_t)(intptr_t)(%s)",
+                               inner_val);
                     buf_putc(&wb, '\0');
                     char *w = strdup(wb.data);
                     buf_free(&wb);

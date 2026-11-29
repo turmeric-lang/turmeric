@@ -7587,6 +7587,9 @@ static Expr *elab_call_inner(Elab *e, Form *call) {
     if (n_args > 0) {
         arg0_peek = elab_form(e, call->as.list.items[1]);
         if (!arg0_peek) return NULL;
+        /* ilp32-tvar-float-payload-truncated: an unascribed TVar word is
+         * the `ptr<void>` it used to be typed, to every builtin row. */
+        arg0_peek = elab_tvar_word_to_slot(e, arg0_peek, TY_PTR_VOID);
     }
     Type first_t = (n_args > 0) ? arg0_peek->type : TYPE_NIL;
     const BuiltinSpec *spec = builtin_lookup(name, first_t, n_args);
@@ -7617,7 +7620,9 @@ static Expr *elab_call_inner(Elab *e, Form *call) {
         uint32_t sc_n = 0;
         if (short_circuit && i > 0)
             sc_n = linear_state_snapshot_bindings(e->scope, &sc_lin, &sc_before);
-        args[i] = (i == 0) ? arg0_peek : elab_form(e, call->as.list.items[1 + i]);
+        args[i] = (i == 0) ? arg0_peek
+                           : elab_tvar_word_to_slot(e, elab_form(e, call->as.list.items[1 + i]),
+                                                    TY_PTR_VOID);
         bool sc_ok = true;
         for (uint32_t k = 0; args[i] && k < sc_n && !elab_tail_leaves(args[i]); k++) {
             if (sc_before[k] || !sc_lin[k]->is_linear_consumed) continue;
@@ -10176,6 +10181,13 @@ static Expr *elab_call_fn_inner(Elab *e, const Form *call, Binding *fn_binding) 
             }
             expected_arg_kind = fn_type.as.fn.arg_kinds[fn_arg_idx];
         }
+        /* ilp32-tvar-float-payload-truncated: a TVar read is a 64-bit word
+         * (type_tvar_word, a type variable) where it used to be `ptr<void>`.
+         * Handed to a parameter unascribed it is read as that `ptr<void>`
+         * (an `int` parameter takes the word itself), so the checks below
+         * accept and refuse exactly what they did; only an ascription reads
+         * it as something wider than a pointer. */
+        args[i] = elab_tvar_word_to_slot(e, args[i], expected_arg_kind);
 
         /* Phase HRT1: Detect rank-2 poly param and wrap arg in EX_POLY_WRAP.
          * arg_full_types[fn_arg_idx] is TY_FORALL → this is a rank-2 param. */

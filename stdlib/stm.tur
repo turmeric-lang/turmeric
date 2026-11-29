@@ -49,7 +49,8 @@
   #fx{Unsafe}
   : TVar
   ```c
-  TVar *tv = tur_tvar_new(NULL, (void*)(intptr_t)init);
+  /* The cell holds one 64-bit word (ilp32-tvar-float-payload-truncated). */
+  TVar *tv = tur_tvar_new(NULL, (int64_t)init);
   /* TVar is a defopaque over :ptr, which lowers to int64_t -- returning the
      bare `void *` is an int-to-pointer conversion warning under the cc-warn
      ratchet. Surfaces only when stm.tur is explicitly (load ...)ed. */
@@ -57,14 +58,18 @@
   ```)
 ;;; tvar/read -- read the current value of a TVar within the active transaction.
 ;;;
+;;; A TVar holds one 64-bit word. Ascribe what you read to the type you
+;;; stored: `(:: (tvar/read tv) float)` gives the float back, by its bits.
+;;; Unascribed, the word passes where a `ptr` or an `int` is expected.
+;;;
 ;;; Parameters:
 ;;;   tv -- TVar handle returned by tvar/new
 ;;;
 ;;; Returns:
-;;;   The current transactional value as a ptr.
+;;;   The current transactional value: the stored word.
 ;;;
 ;;; Example:
-;;;   (tvar/read tv)  ; => ptr
+;;;   (:: (tvar/read tv) :int)  ; => the int stored in tv
 ;;;
 ;;; Since: Phase 20
 
@@ -72,7 +77,7 @@
   #fx{Unsafe}
   : ptr
   ```c
-  return (void*)tur_tvar_read(tur_stm_current_tx(), (TVar*)tv);
+  return (void*)(intptr_t)tur_tvar_read(tur_stm_current_tx(), (TVar*)(intptr_t)tv);
   ```)
 ;;; tvar/write -- write a new value to a TVar within the active transaction.
 ;;;
@@ -89,7 +94,7 @@
   #fx{Unsafe}
   : nil
   ```c
-  tur_tvar_write(tur_stm_current_tx(), (TVar*)(intptr_t)tv, (void*)val);
+  tur_tvar_write(tur_stm_current_tx(), (TVar*)(intptr_t)tv, (int64_t)(intptr_t)val);
   /* `: nil` lowers to C `void`; `return 0;` here was a -Wreturn-type warning. */
   ```)
 ;;; tvar/swap -- atomically replace a TVar's value and return the old value.
@@ -99,10 +104,11 @@
 ;;;   new -- replacement value
 ;;;
 ;;; Returns:
-;;;   The previous value of the TVar within the current transaction.
+;;;   The previous value of the TVar within the current transaction: the
+;;;   stored word, ascribed as for tvar/read.
 ;;;
 ;;; Example:
-;;;   (tvar/swap tv new-val)  ; => ptr (old value)
+;;;   (:: (tvar/swap tv 7) :int)  ; => the int tv held before
 ;;;
 ;;; Since: Phase 20
 
@@ -110,7 +116,7 @@
   #fx{Unsafe}
   : ptr
   ```c
-  return (void*)tur_tvar_swap(tur_stm_current_tx(), (TVar*)tv, (void*)new);
+  return (void*)(intptr_t)tur_tvar_swap(tur_stm_current_tx(), (TVar*)(intptr_t)tv, (int64_t)(intptr_t)new);
   ```)
 ;;; tvar/cas -- compare-and-swap a TVar within the active transaction.
 ;;;
@@ -131,5 +137,5 @@
   #fx{Unsafe}
   : bool
   ```c
-  return tur_tvar_cas(tur_stm_current_tx(), (TVar*)tv, (void*)old, (void*)new);
+  return tur_tvar_cas(tur_stm_current_tx(), (TVar*)(intptr_t)tv, (int64_t)(intptr_t)old, (int64_t)(intptr_t)new);
   ```)

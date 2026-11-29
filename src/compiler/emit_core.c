@@ -6,6 +6,7 @@
 #include "cps.h"          /* cps_visit_children (ownership provenance walk) */
 #include "diag.h"         /* diag_file_path (emit_line_directive, emit_site_ref_text) */
 #include "emit_cps_ir.h"  /* emit_cps_ir_addr_taken_any (emit_fn_value_calls_sited) */
+#include "drop_glue_exits.h"
 
 int type_size_bytes(TypeKind kind);  /* elab_core.c; the transmute bit-cast */
 
@@ -4344,13 +4345,30 @@ static bool leaving_arm_hands_on(const Expr *x, const Binding *b) {
  * would.  A drop whose root this cannot name is refused. */
 static bool emit_drop_owned_at_every_panic(const Expr *const *items, uint32_t k,
                                            const Expr *d) {
-    if (!d || d->kind != EX_DEFER) return false;
-    const Binding *root = d->as.defer_.spec_drop_of;
-    if (!root) root = emit_drop_glue_root(d->as.defer_.body);
+    const Binding *root = drop_glue_defer_root(d);
     if (!root) return false;
     for (uint32_t i = 0; i < k; i++)
         if (leaving_arm_hands_on(items[i], root)) return false;
     return true;
+}
+
+/* drop_glue_exits.h: the rules above, for the interpreter too
+ * (turi-early-return-skips-injected-drops). */
+uint32_t drop_glue_trailing_start(const Expr *e) {
+    return emit_do_trailing_drop_glue(e);
+}
+
+const Binding *drop_glue_defer_root(const Expr *d) {
+    if (!d || d->kind != EX_DEFER) return NULL;
+    const Binding *root = d->as.defer_.spec_drop_of;
+    if (!root && d->as.defer_.body) root = emit_drop_glue_root(d->as.defer_.body);
+    return root;
+}
+
+bool drop_glue_runs_on_panic(const Expr *do_expr, const Expr *d) {
+    if (!do_expr || do_expr->kind != EX_DO) return false;
+    return emit_drop_owned_at_every_panic((const Expr *const *)do_expr->as.do_.items,
+                                          emit_do_trailing_drop_glue(do_expr), d);
 }
 
 void emit_frame_note_pending_drops(const char *frame, const Expr *e) {
@@ -4412,6 +4430,16 @@ static bool emit_value_moves_binding(const Expr *v, const Binding *b) {
             return false;
         default:           return false;
     }
+}
+
+bool drop_glue_moved_by_return(const Binding *root, const Expr *ret) {
+    if (!root || !ret || ret->kind != EX_RETURN) return false;
+    if (ret->as.return_.value && emit_value_moves_binding(ret->as.return_.value, root))
+        return true;
+    /* Handed on earlier on this path (return_.moved). */
+    for (uint32_t m = 0; m < ret->as.return_.n_moved; m++)
+        if (ret->as.return_.moved[m] == root) return true;
+    return false;
 }
 
 /* The binding an injected drop discharges: the root local of `(drop! x)`,
@@ -4648,7 +4676,6 @@ void emit_frame_run_pending_drops(EmitCtx *ctx, Buf *body, const Expr *ret) {
 }
 
 static void emit_frame_run_pending_drops_inner(EmitCtx *ctx, Buf *body, const Expr *ret) {
-    const Expr *ret_value = ret->as.return_.value;
     for (const char *f = ctx->frame_var; f; f = emit_frame_parent(f)) {
         for (uint32_t i = g_frame_drops_n; i-- > 0; ) {
             if (g_frame_drops[i].n == 0 || strcmp(g_frame_drops[i].frame, f) != 0)
@@ -4657,14 +4684,7 @@ static void emit_frame_run_pending_drops_inner(EmitCtx *ctx, Buf *body, const Ex
             for (uint32_t j = g_frame_drops[i].n; j-- > 0; ) {
                 const Expr *d = emit_defer_body(ctx, g_frame_drops[i].items[j]);
                 if (!d) continue;
-                const Binding *root = emit_drop_glue_root(d);
-                if (root && ret_value && emit_value_moves_binding(ret_value, root))
-                    continue;
-                /* Handed on earlier on this path (return_.moved). */
-                bool gone = false;
-                for (uint32_t m = 0; root && !gone && m < ret->as.return_.n_moved; m++)
-                    gone = ret->as.return_.moved[m] == root;
-                if (gone) continue;
+                if (drop_glue_moved_by_return(emit_drop_glue_root(d), ret)) continue;
                 emit_stmt(ctx, body, d);
             }
         }

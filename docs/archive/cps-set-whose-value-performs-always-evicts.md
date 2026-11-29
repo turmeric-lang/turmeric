@@ -13,7 +13,7 @@ list the shape. Pinned by `tests/fixtures/cps-set-value-performs`
 (straight-line, bare, `if` and `match` arms, a conditional and a doubled
 in-loop update; every line equals `tur --interpret` and `tur jit`). The shared
 cell is shared across `^multishot` resumes too, which the loop-cell promotion
-already did: [cps-cell-promoted-mut-shared-across-multishot-resumes](../reported/cps-cell-promoted-mut-shared-across-multishot-resumes.md).
+already did: [cps-cell-promoted-mut-shared-across-multishot-resumes](cps-cell-promoted-mut-shared-across-multishot-resumes.md).
 
 **Severity:** low (compile-time limitation with a located error and an easy
 rewrite). Until 2026-10-25 both the effects guide's "Performs inside loops and

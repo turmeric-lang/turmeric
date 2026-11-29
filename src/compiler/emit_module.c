@@ -16779,14 +16779,19 @@ static void emit_runtime_preamble(Buf *out, const Expr *program, bool shared) {
     /* Inline STM runtime - TL2 (Transactional Locking II) */
     buf_puts(out, "/* STM types (TL2) */\n");
     buf_puts(out, "typedef void *(*stm_fn_t)(void *env);\n");
-    buf_puts(out, "typedef struct TVar { void *value; uint64_t version; } TVar;\n");
+    /* ilp32-tvar-float-payload-truncated: a TVar's value is one 64-bit WORD
+     * -- an int, a double's bits, a pointer widened through intptr_t -- the
+     * carrier every other word slot uses.  It was a `void *`, which on a
+     * 4-byte-pointer target (wasm32) kept the low half of the word, so a
+     * float read back as 0.  Natively (LP64) the layout is unchanged. */
+    buf_puts(out, "typedef struct TVar { int64_t value; uint64_t version; } TVar;\n");
     buf_puts(out, "typedef struct STM_Transaction STM_Transaction;\n");
     buf_puts(out, "struct STM_Transaction {\n");
     buf_puts(out, "    TVar *read_set[256];\n");
     buf_puts(out, "    uint64_t read_versions[256];\n");
     buf_puts(out, "    int read_count;\n");
     buf_puts(out, "    TVar *write_set[128];\n");
-    buf_puts(out, "    void *new_values[128];\n");
+    buf_puts(out, "    int64_t new_values[128];\n");
     buf_puts(out, "    int write_count;\n");
     buf_puts(out, "    uint64_t read_stamp;\n");
     buf_puts(out, "    bool retry_requested;\n");
@@ -16827,7 +16832,7 @@ static void emit_runtime_preamble(Buf *out, const Expr *program, bool shared) {
     buf_puts(out, "    STM_Transaction *tx = calloc(1, sizeof(STM_Transaction));\n");
     buf_puts(out, "    return tx;\n");
     buf_puts(out, "}\n");
-    buf_printf(out, "%sTVar *tur_tvar_new(void *type, void *initial_value) {\n", rt_fn);
+    buf_printf(out, "%sTVar *tur_tvar_new(void *type, int64_t initial_value) {\n", rt_fn);
     buf_puts(out, "    (void)type; /* unused in emitted code */\n");
     buf_puts(out, "    __stm_ensure_init();\n");
     buf_puts(out, "    TVar *tv = malloc(sizeof(TVar));\n");
@@ -16836,15 +16841,15 @@ static void emit_runtime_preamble(Buf *out, const Expr *program, bool shared) {
     buf_puts(out, "    return tv;\n");
     buf_puts(out, "}\n");
     /* TL2 lock-free read: snapshot version, load value, re-check version. */
-    buf_printf(out, "%svoid *tur_tvar_read(STM_Transaction *tx, TVar *tv) {\n", rt_fn);
+    buf_printf(out, "%sint64_t tur_tvar_read(STM_Transaction *tx, TVar *tv) {\n", rt_fn);
     buf_puts(out, "    for (int i = 0; i < tx->write_count; i++) {\n");
     buf_puts(out, "        if (tx->write_set[i] == tv) return tx->new_values[i];\n");
     buf_puts(out, "    }\n");
     buf_puts(out, "    uint64_t v1 = TUR_ATOMIC_LOAD_U64(&tv->version, __ATOMIC_ACQUIRE);\n");
-    buf_puts(out, "    if ((v1 & 1u) || v1 > tx->read_stamp) { tx->aborted = true; return NULL; }\n");
-    buf_puts(out, "    void *val = TUR_ATOMIC_LOAD_PTR(&tv->value, __ATOMIC_ACQUIRE);\n");
+    buf_puts(out, "    if ((v1 & 1u) || v1 > tx->read_stamp) { tx->aborted = true; return 0; }\n");
+    buf_puts(out, "    int64_t val = (int64_t)TUR_ATOMIC_LOAD_U64((uint64_t *)&tv->value, __ATOMIC_ACQUIRE);\n");
     buf_puts(out, "    uint64_t v2 = TUR_ATOMIC_LOAD_U64(&tv->version, __ATOMIC_ACQUIRE);\n");
-    buf_puts(out, "    if (v1 != v2) { tx->aborted = true; return NULL; }\n");
+    buf_puts(out, "    if (v1 != v2) { tx->aborted = true; return 0; }\n");
     buf_puts(out, "    if (tx->read_count < 256) {\n");
     buf_puts(out, "        int seen = 0;\n");
     buf_puts(out, "        for (int i = 0; i < tx->read_count; i++) {\n");
@@ -16857,7 +16862,7 @@ static void emit_runtime_preamble(Buf *out, const Expr *program, bool shared) {
     buf_puts(out, "    }\n");
     buf_puts(out, "    return val;\n");
     buf_puts(out, "}\n");
-    buf_printf(out, "%svoid tur_tvar_write(STM_Transaction *tx, TVar *tv, void *value) {\n", rt_fn);
+    buf_printf(out, "%svoid tur_tvar_write(STM_Transaction *tx, TVar *tv, int64_t value) {\n", rt_fn);
     buf_puts(out, "    for (int i = 0; i < tx->write_count; i++) {\n");
     buf_puts(out, "        if (tx->write_set[i] == tv) { tx->new_values[i] = value; return; }\n");
     buf_puts(out, "    }\n");
@@ -16869,13 +16874,15 @@ static void emit_runtime_preamble(Buf *out, const Expr *program, bool shared) {
     buf_puts(out, "    }\n");
     buf_puts(out, "}\n");
     /* swap: read current (log-aware), write new, return old. */
-    buf_printf(out, "%svoid *tur_tvar_swap(STM_Transaction *tx, TVar *tv, void *new_value) {\n", rt_fn);
-    buf_puts(out, "    void *old_value = tur_tvar_read(tx, tv);\n");
+    buf_printf(out, "%sint64_t tur_tvar_swap(STM_Transaction *tx, TVar *tv, int64_t new_value) {\n", rt_fn);
+    buf_puts(out, "    int64_t old_value = tur_tvar_read(tx, tv);\n");
     buf_puts(out, "    tur_tvar_write(tx, tv, new_value);\n");
     buf_puts(out, "    return old_value;\n");
     buf_puts(out, "}\n");
-    /* cas: if current (log-aware) == expected, write new and return true. */
-    buf_printf(out, "%sbool tur_tvar_cas(STM_Transaction *tx, TVar *tv, void *old_value, void *new_value) {\n", rt_fn);
+    /* cas: if current (log-aware) == expected, write new and return true.
+     * The compare is of the whole 64-bit word, so two floats whose low halves
+     * agree are still told apart on wasm32. */
+    buf_printf(out, "%sbool tur_tvar_cas(STM_Transaction *tx, TVar *tv, int64_t old_value, int64_t new_value) {\n", rt_fn);
     buf_puts(out, "    if (tur_tvar_read(tx, tv) == old_value) {\n");
     buf_puts(out, "        tur_tvar_write(tx, tv, new_value);\n");
     buf_puts(out, "        return true;\n");
@@ -16918,7 +16925,7 @@ static void emit_runtime_preamble(Buf *out, const Expr *program, bool shared) {
     buf_puts(out, "        TVar *tv = tx->write_set[i];\n");
     buf_puts(out, "        uint64_t locked = TUR_ATOMIC_LOAD_U64(&tv->version, __ATOMIC_RELAXED) | 1u;\n");
     buf_puts(out, "        TUR_ATOMIC_STORE_U64(&tv->version, locked, __ATOMIC_RELEASE);\n");
-    buf_puts(out, "        TUR_ATOMIC_STORE_PTR(&tv->value, tx->new_values[i], __ATOMIC_RELEASE);\n");
+    buf_puts(out, "        TUR_ATOMIC_STORE_U64((uint64_t *)&tv->value, (uint64_t)tx->new_values[i], __ATOMIC_RELEASE);\n");
     buf_puts(out, "        TUR_ATOMIC_STORE_U64(&tv->version, wv, __ATOMIC_RELEASE);\n");
     buf_puts(out, "    }\n");
     buf_puts(out, "    tx->committed = true;\n");
@@ -16970,7 +16977,7 @@ static void emit_runtime_preamble(Buf *out, const Expr *program, bool shared) {
     buf_puts(out, "    pthread_mutex_unlock(&__stm_state.retry_lock);\n");
     buf_puts(out, "    return true;\n");
     buf_puts(out, "}\n");
-    buf_printf(out, "%svoid *tur_atomically(void *(*fn)(void *), void *env) {\n", rt_fn);
+    buf_printf(out, "%sint64_t tur_atomically(void *(*fn)(void *), void *env) {\n", rt_fn);
     buf_puts(out, "    STM_Transaction *tx = tur_stm_new_transaction();\n");
     buf_puts(out, "    STM_Transaction *prev = tur_stm_current_tx();\n");
     buf_puts(out, "    while (1) {\n");
@@ -16983,7 +16990,7 @@ static void emit_runtime_preamble(Buf *out, const Expr *program, bool shared) {
     buf_puts(out, "        fn(env);\n");
     buf_puts(out, "        if (tx->retry_requested) {\n");
     buf_puts(out, "            tur_stm_set_current_tx(prev);\n");
-    buf_puts(out, "            if (!__tur_stm_park(tx)) { free(tx); return NULL; }\n");
+    buf_puts(out, "            if (!__tur_stm_park(tx)) { free(tx); return 0; }\n");
     buf_puts(out, "            continue;\n");
     buf_puts(out, "        }\n");
     buf_puts(out, "        if (tx->aborted) {\n");
@@ -16992,7 +16999,7 @@ static void emit_runtime_preamble(Buf *out, const Expr *program, bool shared) {
     buf_puts(out, "        }\n");
     buf_puts(out, "        if (tur_stm_commit(tx)) {\n");
     buf_puts(out, "            tur_stm_set_current_tx(prev);\n");
-    buf_puts(out, "            void *ret = tx->write_count > 0 ? tx->new_values[tx->write_count - 1] : NULL;\n");
+    buf_puts(out, "            int64_t ret = tx->write_count > 0 ? tx->new_values[tx->write_count - 1] : 0;\n");
     buf_puts(out, "            free(tx);\n");
     buf_puts(out, "            return ret;\n");
     buf_puts(out, "        }\n");
