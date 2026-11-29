@@ -34,6 +34,12 @@ sentence above does not cover them. If you touch this file, check
 `ls docs/reported/` against it -- an index that silently omits a quarter of the
 directory is worse for triage than no index.
 
+## Found executing cps-if-yielding-option-assigns-carrier-to-aggregate (filed 2026-11-29)
+
+| Report | Severity | One line |
+| --- | --- | --- |
+| ~~[if-arm-typed-from-unresolved-first-arm](../archive/if-arm-typed-from-unresolved-first-arm.md)~~ | low-medium (type error) | **RESOLVED 2026-11-29** (archived): arms over one ADT that are `type_eq` only through a wildcard tyvar join slot by slot (`elab_ground_arm_join`) in `if` and both `match` forms -- `(Option A)` + `(Option int)`, `(Result T cstr)` + `(Result int E)`. A generic call's carrier arm into the by-value merge temp is read back (`if_arm_carrier_word_into_byval_temp`; a cc error on `main` with the arms the other way round too), and a carrier-returning instance method boxes a by-value arm from what its temp holds. Pinned by `if-arm-grounded-by-later-arm` |
+
 ## Found executing fnfield-struct-binder-frees-borrowed-closure (filed 2026-11-28)
 
 | Report | Severity | One line |
@@ -49,7 +55,7 @@ directory is worse for triage than no index.
 
 | Report | Severity | One line |
 | --- | --- | --- |
-| [cps-if-yielding-option-assigns-carrier-to-aggregate](cps-if-yielding-option-assigns-carrier-to-aggregate.md) | medium (cc error) | In a function the CPS emitter lowers, `(match (if c (some i) (none)) ...)` assigns the int64 carrier to a join declared at the `Option` aggregate type; cc rejects it. A helper computing the `Option` outside the CPS function works |
+| ~~[cps-if-yielding-option-assigns-carrier-to-aggregate](../archive/cps-if-yielding-option-assigns-carrier-to-aggregate.md)~~ | medium (cc error) | **RESOLVED 2026-11-29** (archived): an inline join declared at a by-value aggregate takes the `(none)` arm's spec result itself when the arm's int64 binder only feeds it (`letraw_feeds_byval_join`), and reads any other carrier word back through the carrier->concrete bridge (`deliver_word_into_byval_join`). Pinned by `cps-if-yielding-option-into-join` |
 
 ## Found executing cps-byvalue-struct-with-closure-field (filed 2026-11-27)
 

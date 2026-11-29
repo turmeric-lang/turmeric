@@ -3390,8 +3390,61 @@ static bool match_arms_fn_joinable(const MatchArm *arms, uint32_t n_done,
     return ok;
 }
 
+/* if-arm-typed-from-unresolved-first-arm: ground one arm's type variables
+ * against its peer's, slot by slot.  Unlike arm_arg_join this never takes
+ * the tolerant `type_eq` shortcut at an application, which is the whole
+ * point: `(Result T cstr)` and `(Result int E)` are `type_eq` (a tyvar reads
+ * as a wildcard), so that shortcut kept the first arm with both of its
+ * variables still open. */
+static bool arm_ground_join(Elab *e, Type a, Type b, Type *out) {
+    if (a.kind == TY_TYVAR && b.kind != TY_TYVAR) { *out = b; return true; }
+    if (b.kind == TY_TYVAR && a.kind != TY_TYVAR) { *out = a; return true; }
+    if (a.kind == TY_APP && b.kind == TY_APP &&
+        a.as.app.fn && b.as.app.fn && a.as.app.arg && b.as.app.arg) {
+        Type jfn, jarg;
+        if (!arm_ground_join(e, *a.as.app.fn, *b.as.app.fn, &jfn) ||
+            !arm_ground_join(e, *a.as.app.arg, *b.as.app.arg, &jarg))
+            return false;
+        Type *pfn  = (Type *)arena_alloc(e->arena, sizeof(Type));
+        Type *parg = (Type *)arena_alloc(e->arena, sizeof(Type));
+        *pfn = jfn; *parg = jarg;
+        Type app = a;   /* inherit copy_kind / substruct flags */
+        app.as.app.fn = pfn;
+        app.as.app.arg = parg;
+        *out = app;
+        return true;
+    }
+    if (type_eq(a, b)) { *out = a; return true; }
+    return false;
+}
+
+/* if-arm-typed-from-unresolved-first-arm: two arms over one ADT that are
+ * `type_eq` only because a type variable reads as a wildcard --
+ * `(none) : (Option A)` beside `(some i) : (Option int)`, or
+ * `(err "x") : (Result T cstr)` beside `(ok i) : (Result int E)` -- join to
+ * the application each open variable grounds to against its peer.  Keeping
+ * the first arm's type left the `if`/`match` typed `(Option A)`, so a `match`
+ * on it bound its payload at an unresolved `A` (the variable a nullary
+ * generic call's result was instantiated with, which nothing else grounds).
+ * True only when the join is a concrete application: an arm with an OPEN
+ * constructor slot keeps its own rule (the carrier join), and one that
+ * still names a variable -- the enclosing signature's own, in a generic
+ * body -- keeps the old answer. */
+bool elab_ground_arm_join(Elab *e, Type a, Type b, Type *out) {
+    if (a.kind != TY_APP || b.kind != TY_APP) return false;
+    AdtDef *ad = type_adt_app_def(&a);
+    if (!ad || ad != type_adt_app_def(&b)) return false;
+    if (type_has_open_slot(&a) || type_has_open_slot(&b)) return false;
+    if (type_app_is_concrete_adt(&a) && type_app_is_concrete_adt(&b)) return false;
+    Type j;
+    if (!arm_ground_join(e, a, b, &j) || !type_app_is_concrete_adt(&j)) return false;
+    *out = j;
+    return true;
+}
+
 static bool match_arm_type_compatible(Elab *e, Type a, Type b, Type *out) {
     if (type_eq(a, b)) {
+        if (elab_ground_arm_join(e, a, b, out)) return true;
         /* match-result-temp-typed-from-first-arm: two arms of one fn type, a
          * capture-free lambda (a thin code pointer) and a capturing one (a fat
          * box), join to the FAT representation -- every arm is boxed to it
@@ -4640,6 +4693,14 @@ Expr *elab_match(Elab *e, const Form *call) {
                          body->type.kind == TY_APP &&
                          type_adt_app_def(&body->type) == lit_result.as.adt_.def)
                     lit_result = body->type;
+                /* if-arm-typed-from-unresolved-first-arm: a first arm whose
+                 * open variable a later arm grounds -- `true (none) false
+                 * (some i)`, `true (err "x") false (ok i)`. */
+                else {
+                    Type gj;
+                    if (elab_ground_arm_join(e, lit_result, body->type, &gj))
+                        lit_result = gj;
+                }
             }
             if (lit_result.kind == TY_UNKNOWN) lit_result = TYPE_NIL;
             for (uint32_t ai = 0; ai < n_arms; ai++)
