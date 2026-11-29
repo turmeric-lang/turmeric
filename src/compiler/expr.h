@@ -1576,6 +1576,16 @@ struct InlineC {
 };
 
 /* Phase 3: Closure represents a fn with captured environment. */
+/* See Closure.emit_state. */
+struct ClosureEmitState {
+    /* Allocate the box with a trailing reference count and the share glue
+     * (Binding.spawn_share_closure, or a capturing lambda's spawn). */
+    bool spawn_shared;
+    /* The box's allocation has been emitted: a spawn inside a lambda that
+     * captured the box may only ask for a counted box before then. */
+    bool alloc_emitted;
+};
+
 struct Closure {
     FnDef         *fn;           /* the function definition (modified with env param) */
     Binding      **captures;     /* captured bindings from enclosing scope */
@@ -1618,14 +1628,14 @@ struct Closure {
      * build (CT_LETRAW) even though it captures.  Its boxed env is reaped at the
      * handler case (the generalized __Shift P3.d reap). */
     bool           is_effect_payload;
-    /* async-capturing-body-env-never-freed (shared env): allocate this
-     * lambda's box with a trailing reference count and the share glue
-     * (Binding.spawn_share_closure). */
-    bool           spawn_shared;
-    /* Set once this lambda's box allocation has been emitted: a spawn inside
-     * a lambda that captured the box (emitted before or after the function
-     * that builds it) may only ask for a counted box before then. */
-    bool           alloc_emitted;
+    /* async-capturing-body-env-never-freed (shared env): what the emitter
+     * has decided about this lambda's box.  One record per lambda, shared by
+     * every copy of this struct -- the CPS mark pass clones the Closure of an
+     * EX_CLOSURE (cps_mark_expr), so the copy a let's init holds is not the
+     * one a capturing lambda reaches through the binding
+     * (closure_fn_binding->source_fn_def->closure), and a flag kept by value
+     * would be set on one and read from the other. */
+    struct ClosureEmitState *emit_state;
     /* closure-stored-beyond-its-let-has-no-owner: bit i set when this env OWNS
      * capture i -- a lambda or a closure-owning struct bound right before this
      * lambda, captured by it and by nothing else, which its own `let` would

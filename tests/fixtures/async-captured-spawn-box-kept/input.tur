@@ -1,0 +1,111 @@
+;; async-capturing-body-env-never-freed: spawns inside a lambda that captured
+;; the spawned closure, in shapes where the box is still KEPT -- pinned here
+;; for memory safety, not for the leak.
+;;
+;;   fac   -- the closure comes from a factory.  The capturing lambda's
+;;            spawn reaches a Closure record through the binding
+;;            (closure_fn_binding->source_fn_def->closure) that is NOT the
+;;            one the factory's EX_CLOSURE holds: the CPS mark pass clones it
+;;            (cps_mark_expr).  The fourteenth narrowing first kept "this box
+;;            is counted" on the record by value, so the spawn retained a
+;;            count the factory never allocated: a heap-buffer-overflow, 8
+;;            bytes past the box.  The decision lives in one record every
+;;            copy shares now (Closure.emit_state), and a box a CALL handed
+;;            back is left alone altogether (closure_head_init).
+;;   alias -- the lambda captures an alias of the local;
+;;   esc   -- the capturing lambda is returned and spawns after the let.
+;;
+;; Leak-checked as a known leak: the factory's box has no owner
+;; (a Drop capture: not a fresh closure the caller may free), and the other
+;; two are counted but their let never releases.
+;;
+;; Expected output:
+;;   20
+;;   20
+;;   20
+;;   2520
+(defn cur-cell [fresh : bool] : ptr<void>
+  ```c
+  static void *g = NULL;
+  if (fresh) { g = tur_future_new(); }
+  return g;
+  ```)
+(defn pending? [f : ptr<void>] : bool
+  ```c
+  return ((TurFuture *)f)->status == FUTURE_PENDING;
+  ```)
+(defn fulfill-future [f : ptr<void> v : int] : nil
+  ```c
+  tur_future_fulfill((TurFuture *)f, (int64_t)v);
+  ```)
+(defn future-value [f : ptr<void>] : int
+  ```c
+  return (int64_t)tur_future_get((TurFuture *)f);
+  ```)
+(defn free-future [f : ptr<void>] : nil
+  ```c
+  tur_future_free((TurFuture *)f);
+  ```)
+(defn next-value [] : int (await (cur-cell false)))
+(defn drive [f : ptr<void>] : int
+  (while (pending? f)
+    (let [old (cur-cell false)]
+      (cur-cell true)
+      (fulfill-future old 2)
+      (free-future old)))
+  (let [v (future-value f)]
+    (free-future f)
+    v))
+
+(defn ctr [op : int] : int
+  ```c
+  static int64_t a = 0, f = 0;
+  if (op == 0) return ++a;
+  if (op == 1) return ++f;
+  if (op == 2) return a;
+  return f;
+  ```)
+(defopaque ^affine Res :int)
+(defn mk [v : int] : Res (ctr 0) (:: v Res))
+(defn rel [r : Res] : void (ctr 1) (:: r int) nil)
+(definstance Drop [Res] (drop [x] : void (rel x)))
+(defn peek [^borrow r : Res] : int (:: r int))
+(defn live [] : int (- (ctr 2) (ctr 3)))
+
+
+(defn mkbody [k : int] : (fn [] int)
+  (let [w (mk k)]
+    (fn [] : int (* (peek w) 2))))
+
+(defn fac [k : int] : int
+  (let [body (mkbody k)
+        go   (fn [] : int (drive (async body)))]
+    (+ (go) (drive (async body)))))
+
+(defn alias [k : int] : int
+  (let [w    (mk k)
+        body (fn [] : int (* (peek w) 2))
+        b2   body
+        go   (fn [] : int (drive (async b2)))]
+    (+ (go) (drive (async body)))))
+
+(defn esc [k : int] : (fn [] int)
+  (let [w    (mk k)
+        body (fn [] : int (* (peek w) 2))]
+    (fn [] : int (drive (async body)))))
+(defn use-esc [k : int] : int
+  (let [g (esc k)]
+    (+ (g) (g))))
+
+(defn turns [i : int acc : int] : int
+  (if (= i 0)
+    acc
+    (turns (- i 1) (+ acc (+ (fac i) (+ (alias i) (use-esc i)))))))
+
+(defn main [] : nil
+  (cur-cell true)
+  (println (fac 5))        ; 20
+  (println (alias 5))      ; 20
+  (println (use-esc 5))    ; 20
+  (println (turns 20 0))   ; 12 * (1..20) = 2520
+  (free-future (cur-cell false)))

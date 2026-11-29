@@ -8,11 +8,18 @@ its parameter.** Two shapes.
 local some lambda in its scope captured: that lambda is a lifted function,
 emitted before the let that marks the box counted, so its spawn could not
 take a reference. The spawn asks for the counted box itself now: a spawn of a
-CAPTURE of the current lambda whose env a copy does not describe sets
-`Closure.spawn_shared` when the box's allocation has not been emitted yet
-(`Closure.alloc_emitted`) and the closure qualifies on its own
-(`closure_env_spawn_shareable`, no `^mut` cell), then retains and owns its
-reference. The let, emitted later, finds the box counted and releases its own
+CAPTURE of the current lambda whose env a copy does not describe marks the
+lambda counted (`Closure.emit_state->spawn_shared`) when the box's allocation
+has not been emitted yet (`alloc_emitted`) and the closure qualifies on its
+own (`closure_env_spawn_shareable`, no `^mut` cell), then retains and owns its
+reference. That decision sits in one record every copy of the `Closure`
+shares: the CPS mark pass clones the `Closure` of an `EX_CLOSURE`
+(`cps_mark_expr`), so the copy a let's init holds is not the one the spawn
+reaches through the binding. (As first pushed, `6a59fb7d`, the flag was kept
+by value, and a spawn of a closure a FACTORY built retained a count the
+factory never allocated -- a heap-buffer-overflow, fixed the same day; a box a
+call handed back is now left alone, `closure_head_init`. Pinned by
+`tests/fixtures/async-captured-spawn-box-kept`.) The let, emitted later, finds the box counted and releases its own
 reference at scope exit; a let that cannot free it simply never releases, the
 leak it was before. Every spawn of a closure local that owns nothing of its
 box records that on the binding (`Binding.capture_spawn_unowned`), which the
@@ -333,7 +340,10 @@ let, or captures a cell at all while a lambda in the scope spawns it; an
 inline-C block in the body that names a capture; a lambda handed to a
 function that spawns its parameter WITHOUT awaiting it there
 (`(defn spawn-it [f : (fn [] int)] : ptr<void> (async f))`: the caller keeps
-the env, since no one holder outlives the others).
+the env, since no one holder outlives the others); and a closure spawned
+from a lambda that captured it when the closure came from a factory call,
+is captured through an alias, or the capturing lambda outlives the let
+(`async-captured-spawn-box-kept`, known-leak).
 
 (Checked 2026-11-29: "a local captured by another lambda that spawns it" --
 `async-let-bound-body-env-kept`'s `captured`, listed here until now -- is

@@ -3375,13 +3375,13 @@ static void let_mark_spawn_owned(const Expr *e) {
          * mark reads it.  A box allocated uncounted before this let (another
          * emission of the same closure) cannot be counted now. */
         if (b->capture_spawn_unowned) continue;
-        if (c->alloc_emitted && !c->spawn_shared) continue;
+        if (c->emit_state->alloc_emitted && !c->emit_state->spawn_shared) continue;
         b->spawn_share_closure = c;
         if (!let_binding_env_freeable(e, i) || !let_share_cells(e, i, c)) {
             b->spawn_share_closure = NULL;
             continue;
         }
-        c->spawn_shared = true;
+        c->emit_state->spawn_shared = true;
     }
 }
 
@@ -17801,8 +17801,8 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                  * layout -- only env[-1] is new.  env[-1] holds drop_glue_env_N;
                  * TUR_CLOSURE_DROP(handle) recovers it to release the env. */
                 char *base_tmp = fresh_tmp(ctx);
-                closure->alloc_emitted = true;
-                if (closure->spawn_shared) {
+                closure->emit_state->alloc_emitted = true;
+                if (closure->emit_state->spawn_shared) {
                     /* async-capturing-body-env-never-freed (shared env): a
                      * reference count after the env struct, one reference
                      * (the let's), and the glue that releases at zero. */
@@ -18113,7 +18113,7 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                     buf_printf(gout, "    free((void *)(intptr_t)__e->%s);\n", f);
                 free(flds);
                 buf_printf(gout, "    drop_glue_%s(__p);\n}\n#endif\n", env_name->name);
-                if (closure->spawn_shared) {
+                if (closure->emit_state->spawn_shared) {
                     /* A counted box (shared env): its header stays a share
                      * glue, one that runs THIS instance's variant at zero --
                      * the variant itself in the header would free a box its
@@ -18575,7 +18575,13 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                      * owns, whatever the let decides; one that is not
                      * copyable is an escape to the let's walk, which keeps
                      * the box. */
+                    /* Only a local bound to the lambda itself: a box a CALL
+                     * handed back (closure_head_init) was built in another
+                     * function, under that function's specialization, so
+                     * neither its env struct's size nor its count is this
+                     * spawn's to assume -- and no let would free it anyway. */
                     if (!sc && svb && !svb->spawn_owns_env && ctx->own_cur_fn &&
+                        !svb->closure_head_init &&
                         ctx->own_cur_fn->closure && svb->closure_fn_binding &&
                         svb->closure_fn_binding->source_fn_def &&
                         svb->closure_fn_binding->source_fn_def->closure) {
@@ -18597,15 +18603,15 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                          * retained. */
                         else if (captured && fn_boxed) {
                             struct Closure *mbc = (struct Closure *)bc;
-                            bool ok = mbc->spawn_shared;
-                            if (!ok && !mbc->alloc_emitted && closure_env_spawn_shareable(bc)) {
+                            bool ok = mbc->emit_state->spawn_shared;
+                            if (!ok && !mbc->emit_state->alloc_emitted && closure_env_spawn_shareable(bc)) {
                                 ok = true;
                                 for (uint32_t ci = 0; ci < bc->n_captures && ok; ci++)
                                     if (bc->captures[ci] && !bc->captures[ci]->is_global &&
                                         bc->captures[ci]->is_mut_cell)
                                         ok = false;
                             }
-                            if (ok) { mbc->spawn_shared = true; shc_cap = bc; }
+                            if (ok) { mbc->emit_state->spawn_shared = true; shc_cap = bc; }
                         }
                     }
                     /* async-capturing-body-env-never-freed (shared env):
