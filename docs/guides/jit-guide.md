@@ -173,13 +173,16 @@ built from unpatched upstream. A file in the tree has no such cache.)
 |---|---|
 | `src/jit_engine.c` (~700 lines) | **the engine** -- c2mir compile, MIR link, MIR gen, run `main` on a sized-stack thread; also the persistent-image API |
 | `src/jit_engine.h` | public API and embedding contract (`tur_jit_execute`, `TurJitImage`, `TUR_JIT_ERR_*`). Included **unconditionally**; capability is probed with `#ifdef TUR_HAVE_JIT` |
-| `src/driver/jit.c`, `src/driver/preamble_split.c` | the driver: `cmd_jit`, `jit_sdk_include_dirs` and the REPL's `repl_jit_build` hook; `jit_try_split_preamble` and `cmd_emit_rt_split` |
+| `src/driver/jit.c`, `src/driver/preamble_split.c` | the driver: `cmd_jit` and the REPL's `repl_jit_build` hook; `jit_try_split_preamble` and `cmd_emit_rt_split` |
+| `src/driver/jit_image.c` | Turmeric source to a resident image: `tur_jit_compile_turmeric`, the include-dir helpers and the split-preamble image compile. In `tur_jit_obj`, so `libturi` carries it |
+| `src/jit_vfs.{c,h}`, `src/jit_c2mir_io.h` | the file layer under c2mir's `fopen`: headers served from memory, and sysroot packs. Compiled into `tur_mir` |
+| `cmake/jit-embedded-headers.cmake`, `cmake/jit-runtime-symtab.cmake` | generated at build time: `hamt.h` as bytes plus the sysroot header list, and the table of runtime functions the import resolver reads first |
 | `external/mir/`, `tools/update-mir.sh` | the vendored MIR sources (`UPSTREAM` records the fork commit, `VENDORED.md` the fixes) and the script that re-syncs them |
 | `cmake/mir.cmake` | defines the `tur_mir` static library from `external/mir/` (or `TUR_MIR_SOURCE_DIR`) |
 | `src/CMakeLists.txt` | the `tur_jit_obj` object library and how it is wired onto `tur` and `libturi` |
 | `src/runtime/generated/tur_rt_split*.{c,h}`, `src/runtime/rt_split_embed.h` | the S2 split runtime (see below) |
 | `src/runtime/tur_atomics.c`, `src/runtime/tur_tls.c` | host-resident atomics and TLS, because c2mir has neither |
-| `tests/run-jit.sh`, `tests/turi/repl-spice-jit.sh`, `tests/turi/jit-embed.c` | the three harnesses |
+| `tests/run-jit.sh`, `tests/turi/repl-spice-jit.sh`, `tests/turi/jit-embed.c`, `tests/check-jit-sysroot.sh` | the harnesses |
 | `tools/jit-spike/` | the J0 spike harness the engine was ported from; not part of `tur` |
 
 There is no `src/mir/` -- MIR is fetched at configure time.
@@ -201,6 +204,22 @@ Three things about the build are non-obvious and each was learned the hard way:
 - **`tur` and `libturi` set `ENABLE_EXPORTS TRUE`** (`-rdynamic`). Symbol
   resolution for JIT'd code is `dlsym(RTLD_DEFAULT, ...)` against this very
   process; without exported symbols nothing resolves.
+
+- **`libturi` carries the driver's front half under `TUR_JIT`.** The engine's
+  API takes C; `compile_to_c` is in the `tur_front` OBJECT library. Its objects
+  join `libturi.a` so `tur_jit_compile_turmeric` links from the archive. A host
+  that never calls it pulls none of them in.
+- **The runtime's functions are in a table, and the table is what links
+  them.** A JIT'd program imports the runtime by name. A static archive only
+  contributes members something references, and the members only emitted
+  programs call (`cps_rt.c`, `contract_handler.c`, `tur_atomics.c`,
+  `symbols.c`) are referenced by nothing in a host, so a normal `-lturi` link
+  used to end in `import of undefined item tur_set_contract_handler`.
+  `cmake/jit-runtime-symtab.cmake` runs `nm` over `tur_core`'s runtime objects
+  and writes every `tur_*` function into `jit_runtime_symtab.c`; the resolver
+  bisects it before it asks `dlsym`. Functions only: runtime data
+  (`g_tur_args`) still resolves through `dlsym`, which is why hosts keep
+  exporting their symbols.
 
 `TUR_HAVE_JIT=1` is PRIVATE on `tur` (object libraries carry no usage
 requirements, so it must be set on the consumer too) and **PUBLIC** on
@@ -381,9 +400,125 @@ disagree.
   `tests/turi/jit-embed.c` is the proof, cross-checking `turi_eval` against a
   JIT'd image on the same computation. Note that c2mir discards the
   `constructor` attribute, so this path calls `__tur_static_init` explicitly.
+  For a host that has Turmeric rather than C there is
+  `tur_jit_compile_turmeric`: a root `.tur` file and its include dirs in, an
+  image and its exports manifest out. See [Embedding](#embedding) below.
 - **Tests.** `tests/run-jit.sh` (whole corpus), `tur_repl_spice_jit`,
   `tur_jit_embed`, plus a dedicated `-DTUR_JIT=ON` CI leg that guards against
   silently losing the flag and reporting green having run nothing.
+
+---
+
+## Embedding
+
+A C host that links `libturi` can compile Turmeric in process. It is what
+`tur repl` does to load a spice, behind a public entry point.
+
+```c
+#include "jit_engine.h"
+
+const char *incs[1] = { "/path/to/modules" };
+TurJitTurmericOptions opts = {0};
+opts.include_dirs   = incs;
+opts.n_include_dirs = 1;
+opts.stdlib_dir     = "/path/to/stdlib";   /* used when TUR_STDLIB_DIR is unset */
+
+TurJitImage *img = NULL;
+char *manifest = NULL;
+if (tur_jit_compile_turmeric("/path/to/modules/root.tur", &opts,
+                             &img, &manifest) != TUR_JIT_OK) {
+    /* diagnostics are on stderr; fall back to turi_eval */
+}
+```
+
+`root.tur` is a file whose `(defmodule ...)` imports the modules to compile;
+they become one translation unit. The manifest has one line per exported
+defn, in the format `tur build --shared --manifest` writes:
+
+```
+embed-mod/sum-to -> embed_hymod__sum_hyto :: (:int :int) -> :int
+```
+
+The second field is the name `tur_jit_image_sym` takes. Every export whose
+slots are all scalars also has a `<mangled>__ffi` shim with one uniform
+signature. `tests/turi/jit-embed.c` does all of this and checks the result
+against the interpreter; `tests/release-sdk/jit-host.c` does it against a
+staged release archive.
+
+**Linking.** `-lturi -ltur_mir -lm -ldl -lpthread`, and export the host's
+symbols (`-rdynamic`, or CMake's `ENABLE_EXPORTS`). CMake consumers of the
+`libturi` target get the first half and `TUR_HAVE_JIT` for free; a by-hand
+link defines `TUR_HAVE_JIT=1` itself. No `--whole-archive` and nothing out of
+a build tree.
+
+**What the host ships.** The stdlib directory, because compiled-mode
+elaboration preloads `.tur` files from it. The runtime header an emitted
+program includes (`hamt.h`) is compiled into `libturi` and served from memory.
+
+**What it cannot do.** `tur jit` falls back to `cc` when c2mir refuses a
+program. A host has no `cc`, so its fallback is the interpreter (`turi_eval`,
+same library). `tur_jit_compile_turmeric` is not reentrant: the front half
+works on process globals.
+
+### Compiling on a machine with no C toolchain
+
+The engine is a C compiler, and an emitted program says `#include <stdio.h>`.
+Left alone, c2mir opens the host's libc headers at every compile -- 92 files
+for a hello program -- and those exist only where a development toolchain is
+installed:
+
+```
+<tur-jit>:89:10: error in opening file sys/select.h
+```
+
+A **sysroot pack** is those headers, captured once on a machine that has
+them, as one file:
+
+```sh
+tur jit --capture-sysroot linux-x86_64.pack     # on a machine with headers
+TUR_JIT_SYSROOT=linux-x86_64.pack tur jit hello.tur   # on one without
+```
+
+An embedder calls `tur_jit_sysroot_capture` and `tur_jit_sysroot_load`
+instead. With a pack loaded the engine opens no system header from disk;
+`TUR_JIT_TIMING=1` prints the count.
+
+- **What is in it.** Everything c2mir reads for the engine's standard header
+  list (`tools/wasm-jit/headers.txt`: every C11 header plus the POSIX ones the
+  emitted C uses) under each feature-test macro set the emitter uses, plus
+  what the runtime's own declarations include. On Ubuntu 24.04 x86-64 that is
+  227 files, 1.1 MB. The whole fixture corpus gives the same result under a
+  pack as against the host's headers.
+- **A pack replaces, it does not overlay.** A header under one of the system
+  include directories comes from the pack or is not found, even when the host
+  has it. Mixing a pack with the host's own headers would compile against two
+  libc versions. A program that includes a header outside the pack fails to
+  compile, as it would on a machine without that header.
+- **A pack is for one target.** It records `<os>-<arch>-<libc>` and loads
+  nowhere else. A bad pack -- not a pack, another target, truncated -- is
+  ignored with a reason and the engine reads the host's headers as before.
+- **A captured pack carries its libc's licence.** It holds the capturing
+  machine's libc headers verbatim, so shipping one is shipping them: glibc's,
+  on most Linux machines.
+- **The engine embeds no headers yet.** Nothing about licensing prevents it:
+  musl's headers are MIT, the browser module already embeds them, and on
+  x86-64 they describe glibc's ABI closely enough that the fixture corpus runs
+  on them except for fibers and continuations. The measurements and what is
+  left are in
+  [jit-embed-a-default-sysroot](https://github.com/turmeric-lang/turmeric/blob/main/docs/reported/jit-embed-a-default-sysroot.md).
+- **Not on Windows.** There c2mir does not read the system headers at all
+  (`src/jit_win_prelude.h` declares what the emitted C uses), though it still
+  has to find the MinGW include directory:
+  [jit-windows-needs-the-mingw-include-dir](https://github.com/turmeric-lang/turmeric/blob/main/docs/reported/jit-windows-needs-the-mingw-include-dir.md)
+  (a blob URL, as for the other reports this guide cites: `docs/reported/` is
+  not in the web docs pack).
+
+Underneath is one hook. c2mir opens every header with `fopen`;
+`src/jit_c2mir_io.h` is force-included ahead of that translation unit and
+routes the call through `tur_c2mir_fopen` (`src/jit_vfs.c`), which answers
+from a table of in-memory files before it touches the disk. It is a
+build-level shim because `external/mir` is a synced copy; the right shape is
+an open hook in `struct c2mir_options`, in the fork.
 
 ---
 
@@ -679,7 +814,8 @@ they are diagnostics rather than semantics.
 | `TUR_JIT_NO_PRUNE` | unset | hand c2mir every definition the emitter wrote, including the prelude the program never reaches |
 | `TUR_JIT_TIMING` | unset | `1` prints per-phase timings and RSS to **stderr**, so fixture stdout stays byte-comparable |
 | `TUR_JIT_KEEP_C2MIR` | unset | `1` keeps a persistent image's C front-end state until the image is freed, instead of releasing it once the image is initialized (bisection only; it costs ~25 MB per resident image) |
-| `TUR_SDK_ROOT` | discovered | root for the runtime headers c2mir needs |
+| `TUR_JIT_SYSROOT` | unset | a sysroot pack to load on the first compile, replacing the host's system headers (see [Compiling on a machine with no C toolchain](#compiling-on-a-machine-with-no-c-toolchain)) |
+| `TUR_SDK_ROOT` | discovered | root of a Turmeric tree whose `src/` and `src/runtime/` join c2mir's include path. `hamt.h` no longer comes from there: the engine serves the copy built into it |
 
 Full corpus results are identical between lazy and eager; lazy saves 23-36% of
 end-to-end wall time.

@@ -13784,6 +13784,14 @@ Expr *elab_defn(Elab *e, const Form *call) {
      * whose body is a nil placeholder, and inline-C bodies, whose value type is
      * fiat TY_NIL (trusted to match the declared return).  The int-literal ->
      * float coercion is widened in place first so it stays a coercion. */
+    /* ilp32-tvar-float-payload-truncated: a body that ends in a TVar read
+     * returns the `ptr<void>` the read used to be typed (the word itself under
+     * `: int`), so the checks below see what they always did; an unascribed
+     * word has no type of its own to infer a return from. */
+    if (!lazy_defer && body && type_is_tvar_word(&body->type))
+        body = elab_tvar_word_to_slot(e, body,
+                                      (!return_annotated && return_kind == TY_NIL)
+                                          ? TY_PTR_VOID : return_kind);
     if (!lazy_defer && body && body->kind != EX_INLINE_C) {
         rc_widen_int_literal_to_float_return(return_kind, body);
         rc_narrow_float_literal_tail_to_declared_return(return_kind, body);
@@ -14820,8 +14828,14 @@ Expr *elab_defn(Elab *e, const Form *call) {
 
     /* Phase R5: Store ^no-unwind attribute on the binding */
     b->no_unwind = no_unwind;
-    /* ^used: retain with external C linkage under separate compilation */
-    b->retain_c_linkage = retain_c_linkage;
+    /* ^used: retain with external C linkage under separate compilation.
+     * ^export-as implies it (plot-typed-api-has-no-ffi-shim): the attribute
+     * exists to give OTHER units a stable C name to call -- plot's per-kind
+     * inline C in plot/decor `extern`-declares plot/core's
+     * `plot_ctx_line_style` -- and a `static` definition left a `--shared`
+     * image with that name undefined, which dlopen(RTLD_NOW) refuses.  An
+     * executable build happened to link (its modules share one unit). */
+    b->retain_c_linkage = retain_c_linkage || c_export_name != NULL;
     /* closure-drop-glue S1c (non-retaining fn-param inference): a fn-typed / ^fat
      * parameter that the body only CALLS -- never lets escape as a value -- does
      * not retain a capturing-closure argument, so that argument's heap env may be
@@ -16195,6 +16209,12 @@ static Expr *elab_fn_impl(Elab *e, const Form *call) {
         !(e->expected_type && e->expected_type->kind == TY_FN)) {
         return_kind = TY_ANY;
     }
+    /* ilp32-tvar-float-payload-truncated: a TVar word returned unascribed is
+     * the `ptr<void>` the read used to be (the word itself under `: int`), as
+     * elab_defn does. */
+    if (body && type_is_tvar_word(&body->type))
+        body = elab_tvar_word_to_slot(e, body,
+                                      return_annotated ? return_kind : TY_PTR_VOID);
     /* TY2.2 at the lambda: a `: any` return (declared, or pinned just above)
      * boxes a narrower body, as elab_defn does.  Without it an explicit
      * `(fn [] : any 7.25)` emitted `return 7.25` into a tur_tagged_t slot. */

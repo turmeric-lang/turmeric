@@ -426,6 +426,7 @@ Post-v0.24.x / v0.25.x sweep (2026-06-26):
 - **[nested-vec-literals-collapse-to-runtime-vec.md](history/nested-vec-literals-collapse-to-runtime-vec.md)** -- Not reproducible; resolved
 - **[defgodot-script-macro-vec-quote-semantics.md](history/defgodot-script-macro-vec-quote-semantics.md)** -- Closed / archived
 - **[godot-binding-api-surface-expansion-plan.md](history/godot-binding-api-surface-expansion-plan.md)** -- T3.A-T3.E shipped; see [godot-binding-guide.md](../guides/godot-binding-guide.md)
+- **[jit-godot-embedding-spike.md](jit-godot-embedding-spike.md)** -- Closed 2026-11-29: the in-process JIT works in Godot, but the AOT cache stays and the JIT is not toolchain-free
 - **[godot-binding-game-ergonomics-plan.md](history/godot-binding-game-ergonomics-plan.md)** -- T4.A-T4.D shipped; see [godot-binding-guide.md](../guides/godot-binding-guide.md)
 - **[libturi-embed-include-paths.md](history/libturi-embed-include-paths.md)** -- libturi embed include paths fix
 - **[libturi-embed-interpret-mode-flag.md](history/libturi-embed-interpret-mode-flag.md)** -- libturi interpret-mode flag

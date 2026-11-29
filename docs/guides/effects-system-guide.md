@@ -143,12 +143,16 @@ defn main [] : int
   0
 ```
 
-One engine bug breaks this rule today: in compiled code (and `tur jit`), a
-`^mut` local the backend keeps in a shared heap cell -- one a loop assigns
-conditionally or more than once per iteration, or one an `if`/`match` arm
-assigns on the way to a `perform` -- is the same cell in every run, so a write
-made before the `perform` is seen by the next run
-([cps-cell-promoted-mut-shared-across-multishot-resumes](https://github.com/turmeric-lang/turmeric/blob/main/docs/reported/cps-cell-promoted-mut-shared-across-multishot-resumes.md)).
+One engine bug breaks this rule today: in compiled code (and `tur jit`), an
+owning local -- a struct holding a `ref`, say -- that is live across the
+`perform` is copied into every run and dropped by every run, a double free
+with no diagnostic
+([multishot-owned-local-dropped-once-per-run](https://github.com/turmeric-lang/turmeric/blob/main/docs/reported/multishot-owned-local-dropped-once-per-run.md)).
+Keep owning values out of the stretch of a body a `^multishot` clause resumes,
+or pass the plain fields you need. (A `^mut` the backend keeps in a heap cell
+used to be shared by every run too; since 2026-11-29 each run gets its own,
+unless a closure captures it --
+[cps-cell-promoted-mut-shared-across-multishot-resumes](https://github.com/turmeric-lang/turmeric/blob/main/docs/archive/cps-cell-promoted-mut-shared-across-multishot-resumes.md).)
 
 **Rules.**
 

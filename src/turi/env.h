@@ -154,6 +154,11 @@ typedef struct TuriCollBuf {
     TuriCollBufScanFn    scan;     /* enumerate contained values; NULL = opaque */
     TuriCollBufRelocateFn relocate; /* rewrite cells at promotion; NULL = cannot */
     bool                 marked;   /* per-sweep scratch bit */
+    /* plot-typed-api-has-no-ffi-shim: handed to a spice image's compiled code,
+     * which may keep it (a renderer stores its data vec) where no interpreter
+     * value can see it -- so the sweep treats it as a root.  Freed at teardown
+     * or by an explicit free, like any other box (turi_env_pin_collection). */
+    bool                 pinned;
     struct TuriCollBuf  *next;
 } TuriCollBuf;
 
@@ -405,6 +410,10 @@ typedef struct TuriEnv {
     /* Return-signal state: set by EX_RETURN, cleared by function application */
     bool        returning;
     TuriValue   return_value;
+    /* turi-early-return-skips-injected-drops: the EX_RETURN that raised
+     * `returning`, so a `do` the signal unwinds can tell which of its pending
+     * scope-exit drops the returned value hands on (drop_glue_exits.h). */
+    const struct Expr *return_node;
     /* Phase S3: effect handler stack (TuriHandlerFrame*, defined in eval.c) */
     void       *handler_stack;
     /* Phase S4: in-flight exception state (like returning, but for throw) */
@@ -686,6 +695,14 @@ TuriCollBuf *turi_env_track_collection(TuriEnv *env, void *box,
  * about to be freed explicitly, so the turi_env_free teardown walk skips it and
  * does not double-free.  NULL-safe. */
 void turi_env_untrack_collection(TuriCollBuf *node);
+
+/* plot-typed-api-has-no-ffi-shim: pin the tracked collection whose box is
+ * `box` -- one handed to compiled code, which may hold it past any value the
+ * interpreter can see -- so the eval-boundary sweep keeps it (and what it
+ * holds) until teardown or an explicit free.  False when `box` is not a
+ * tracked collection of this env (a vec compiled code made, say), which
+ * needs no pin: the sweep never frees what it does not track. */
+bool turi_env_pin_collection(TuriEnv *env, void *box);
 
 /* Gap 8 (libturi-per-embed-env-and-peripherals): share one loaded spice image
  * across many per-script envs read-only, instead of each env auto-discovering

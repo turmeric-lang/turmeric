@@ -3230,6 +3230,22 @@ static bool ascribe_check_sealed(Elab *e, const Form *call,
     return true;
 }
 
+Expr *elab_tvar_word_to_slot(Elab *e, Expr *x, TypeKind want) {
+    if (!x || !type_is_tvar_word(&x->type)) return x;
+    if (want == TY_INT || want == TY_INT64) {
+        Expr *w = expr_new(e->arena, EX_ASCRIBE, TYPE_INT, x->span);
+        w->as.ascribe_.inner = x;
+        w->as.ascribe_.type_form = NULL;
+        return w;
+    }
+    /* `(:: w ptr)`: the same-size reinterpret elab_ascribe builds for it. */
+    Expr *r = expr_new(e->arena, EX_REINTERPRET, TYPE_PTR_VOID, x->span);
+    r->as.reinterpret_.expr = x;
+    r->as.reinterpret_.source_kind = TY_INT;
+    r->as.reinterpret_.target_kind = TY_PTR_VOID;
+    return r;
+}
+
 Expr *elab_ascribe(Elab *e, const Form *call) {
     if (call->as.list.len != 3) {
         diag_emit(DIAG_ERROR, call->span,
@@ -3277,6 +3293,48 @@ Expr *elab_ascribe(Elab *e, const Form *call) {
      * alone (associated-type-unusable-nullary-and-generic, half 1). */
     e->assoc_hint_valid = false;
     if (!inner) return NULL;
+
+    /* ilp32-tvar-float-payload-truncated: a TVar read is the slot's 64-bit
+     * WORD (type_tvar_word), and `(:: w T)` reads it back as the T that was
+     * stored, by its BITS -- the one meaning `::` on a carrier word has.  The
+     * read used to be typed `ptr<void>`, whose `void *` is half a word on
+     * wasm32, so `(:: (atomically (stm (tvar/read t))) float)` read 0 there.
+     *
+     * A float target is a bit reinterpret from the int64 word.  It is spelled
+     * here because the word is not an `int` the reader could have meant as a
+     * number -- the int/float refusal below is about exactly that ambiguity,
+     * and a TVar word has none.  A float32 target keeps the erased ascription
+     * (emit_expr.c reads the low half, where emit_word_slot_bits put the
+     * float's bits; the interpreter's float32 arm re-tags).  Every other
+     * target reads the word as the int64 carrier it is -- `(:: w int)` is the
+     * word, `cstr`/`ptr` the same-size pointer reinterpret, a handle or heap
+     * ADT the ordinary carrier crossing -- so the relabel below hands the
+     * rest of this function an `int` and every existing rule applies. */
+    if (type_is_tvar_word(&inner->type) && !type_is_tvar_word(ascribed)) {
+        TypeKind wk = ascribed->kind;
+        if (wk == TY_FLOAT || wk == TY_FLOAT64) {
+            Expr *r = expr_new(e->arena, EX_REINTERPRET, *ascribed, call->span);
+            r->as.reinterpret_.expr = inner;
+            r->as.reinterpret_.source_kind = TY_INT;
+            r->as.reinterpret_.target_kind = wk;
+            return r;
+        }
+        if (wk == TY_FLOAT32) {
+            Expr *out = expr_new(e->arena, EX_ASCRIBE, *ascribed, call->span);
+            out->as.ascribe_.inner = inner;
+            out->as.ascribe_.type_form = type_form;
+            return out;
+        }
+        Expr *w = expr_new(e->arena, EX_ASCRIBE, TYPE_INT, inner->span);
+        w->as.ascribe_.inner = inner;
+        w->as.ascribe_.type_form = NULL;
+        if (wk == TY_INT || wk == TY_INT64) {
+            w->type = *ascribed;
+            w->as.ascribe_.type_form = type_form;
+            return w;
+        }
+        inner = w;
+    }
 
     /* any-narrowing-ascription-does-not-compile: `::` cannot narrow OUT of an
      * `any`, and every spelling of it was broken in a different way.

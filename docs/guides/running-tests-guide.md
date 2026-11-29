@@ -96,6 +96,18 @@ fails if those do not add up.
 `TUR_TEST_FILTER` (or `JIT_FILTER`, which wins), `TUR_TEST_SHARD`, and
 `TUR_TEST_LIST=1` (list only), as in `tests/run.sh`.
 
+To run the corpus against a sysroot pack instead of this machine's C headers,
+capture one and export it; `tur jit` reads the variable itself:
+
+```sh
+./build/tur jit --capture-sysroot /tmp/sys.pack
+TUR_JIT_SYSROOT=/tmp/sys.pack bash tests/run-jit.sh
+```
+
+The result should match a run without it, fallback count included. A fixture
+that newly takes the `cc` fallback under the pack includes a header the pack
+does not hold ([jit-guide](jit-guide.md#compiling-on-a-machine-with-no-c-toolchain)).
+
 ### `tests/run-jit-wasm.sh`
 
 Needs the module built (`cmake --build build-wasm --target tur_wasm_jit`, see

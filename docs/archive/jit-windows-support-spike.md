@@ -202,7 +202,7 @@ Working code is explicitly not required.
 
 ## Related
 
-- [jit-godot-embedding-spike.md](../reported/jit-godot-embedding-spike.md) -- the companion
+- [jit-godot-embedding-spike.md](jit-godot-embedding-spike.md) -- the companion
   spike; the two intersect at "a shipped Godot game on Windows."
 - [docs/upcoming/v1/windows-remaining-plan.md](../upcoming/v1/windows-remaining-plan.md)
 - [docs/guides/jit-guide.md](../guides/jit-guide.md)

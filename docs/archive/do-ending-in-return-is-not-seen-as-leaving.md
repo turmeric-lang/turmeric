@@ -26,9 +26,9 @@ item by item:
 The type join came with it: `(if c (do (log) (return "r")) 5)` was "if
 branches have mismatched types: then=cstr else=int" and is an `int` now.
 Pinned by `tests/fixtures/do-ending-in-return-leaves` (seven shapes, every
-`mk` matched by one `rel`; `requires.compiled`, since `--interpret` skips the
-drop at an early `return` --
-[turi-early-return-skips-injected-drops](../reported/turi-early-return-skips-injected-drops.md)).
+`mk` matched by one `rel`; compiled only until
+[turi-early-return-skips-injected-drops](turi-early-return-skips-injected-drops.md)
+was fixed the same day, and run under `--interpret` too since).
 
 ## Original report
 

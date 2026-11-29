@@ -121,7 +121,7 @@ on, a loop, a `^borrow` parameter, an effect-performing function; compiled
 and interpreted agree), `owned-drop-param-release-helper` (the recursion
 case), and `owned-drop-param-early-return` (an early return that still owns
 the parameter; compiled only, for the interpreter gap in
-[turi-early-return-skips-injected-drops](../reported/turi-early-return-skips-injected-drops.md)).
+[turi-early-return-skips-injected-drops](turi-early-return-skips-injected-drops.md)).
 
 `bash tests/run.sh`: 4354 passed, 0 failed. No function in `stdlib/` or in
 turmeric-spices picks up a drop: theirs take `^borrow`, consume, or are

@@ -819,6 +819,7 @@ TuriCollBuf *turi_env_track_collection(TuriEnv *env, void *box,
     node->scan     = scan;
     node->relocate = NULL;   /* a box that can move its cells sets it after */
     node->marked   = false;
+    node->pinned   = false;
     node->next    = env->coll_bufs;
     env->coll_bufs = node;
     /* turi-r7rs-strings-and-ports-kept-until-teardown: a box is malloc'd, not
@@ -833,6 +834,13 @@ TuriCollBuf *turi_env_track_collection(TuriEnv *env, void *box,
 
 void turi_env_untrack_collection(TuriCollBuf *node) {
     if (node) node->box = NULL;
+}
+
+bool turi_env_pin_collection(TuriEnv *env, void *box) {
+    if (!env || !box) return false;
+    for (TuriCollBuf *n = env->coll_bufs; n; n = n->next)
+        if (n->box == box) { n->pinned = true; return true; }
+    return false;
 }
 
 void turi_env_set_interpret_mode(TuriEnv *env, bool interpret) {

@@ -35,7 +35,7 @@ investigate it again:
   ([docs/guides/jit-guide.md:280](../guides/jit-guide.md)).
 
 So a Godot host that ever embeds the JIT
-([jit-godot-embedding-spike](jit-godot-embedding-spike.md)) gets code
+([jit-godot-embedding-spike](../archive/jit-godot-embedding-spike.md)) gets code
 generation that is already serialized. What remains open belongs to
 `turmeric-godot`, not MIR. It applies to the interpreter and AOT paths today,
 with or without a JIT.
@@ -115,6 +115,6 @@ used from one is a trap, because nothing warns about it.
 
 - [godot-binding-refresh-plan.md](../archive/godot-binding-refresh-plan.md) --
   J7, where this was first filed.
-- [jit-godot-embedding-spike](jit-godot-embedding-spike.md) -- the JIT route.
+- [jit-godot-embedding-spike](../archive/jit-godot-embedding-spike.md) -- the JIT route.
   Its MIR side is covered above.
 - [docs/guides/eval-api.md](../guides/eval-api.md) -- "Thread safety".

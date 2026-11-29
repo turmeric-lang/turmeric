@@ -1,0 +1,54 @@
+;; cps-cell-promoted-mut-shared-across-multishot-resumes: every resume of a
+;; `^multishot` k runs its own copy of the rest of the handled body, and a
+;; local bound inside it starts from its value at the `perform` in every run.
+;; A `^mut` the CPS backend keeps in a heap cell is re-celled per run -- but a
+;; lambda anywhere in the function kept EVERY cell of it shared, because a
+;; closure's env cannot be re-celled.  Only a cell a closure captures has to
+;; stay shared; these lambdas capture other locals, or nothing.  Compiled only
+;; for the multishot lines: the interpreter cannot run a multishot resume
+;; through a native higher-order call such as `list-map`.
+
+(load "stdlib/list-typed.tur")
+
+(defeffect Choose [] : int)
+
+;; a loop cell, and a lambda that captures nothing
+(defn lp-plain [] : int
+  (let [^mut i 0
+        ^mut x 1]
+    (while (< i 1)
+      (when (= i 0) (set! x (+ x 1)))
+      (let [v (perform (Choose))]
+        (set! x (+ x (list-count (list-map (list-of 1 2) (fn [y : int] : int (+ y 1))))))
+        (set! x (+ x v)))
+      (set! i (+ i 1)))
+    x))
+
+;; a loop cell, and a lambda that captures the perform's value
+(defn lp-captures-v [] : int
+  (let [^mut i 0
+        ^mut x 1]
+    (while (< i 1)
+      (when (= i 0) (set! x (+ x 1)))
+      (let [v (perform (Choose))]
+        (set! x (+ x (list-first (list-map (list-of 1 2) (fn [y : int] : int (+ y v)))))))
+      (set! i (+ i 1)))
+    x))
+
+;; a join cell, and a lambda that captures a parameter
+(defn br-captures-param [c : bool k : int] : int
+  (let [^mut s 5]
+    (if c
+      (do (set! s (+ s 1))
+          (let [v (perform (Choose))]
+            (set! s (+ s (list-first (list-map (list-of v) (fn [y : int] : int (* y k))))))))
+      nil)
+    s))
+
+(defn main [] : int
+  (println (handle (lp-plain) (Choose [] ^multishot k) (+ (* 1000 (resume k 10)) (resume k 20))))
+  (println (handle (lp-captures-v) (Choose [] ^multishot k) (+ (* 1000 (resume k 10)) (resume k 20))))
+  (println (handle (br-captures-param true 1) (Choose [] ^multishot k) (+ (* 1000 (resume k 10)) (resume k 20))))
+  ;; a one-shot handler is unaffected
+  (println (handle (lp-captures-v) (Choose [] k) (resume k 10)))
+  0)

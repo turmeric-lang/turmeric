@@ -58,6 +58,14 @@
 #include "mir-gen.h"
 #include "c2mir.h"
 #include "runtime/buf.h"
+#ifndef __EMSCRIPTEN__
+/* The browser module has its own filesystem and builds c2mir without the
+ * fopen hook (src/CMakeLists.txt, the wasm-jit module). */
+#  include "jit_vfs.h"
+#  include "jit_embedded_headers.h"   /* generated: see src/CMakeLists.txt */
+#  include "runtime/rt_split_embed.h"  /* tur_rt_split_decls: scanned by a sysroot capture */
+#  define JIT_HAVE_VFS 1
+#endif
 #include "prof.h"   /* --timings: the jit and run zones */
 /* turi/compiled_turn.h, by its one declaration: the engine does not need the
  * interpreter's headers. */
@@ -1011,6 +1019,12 @@ static void jit_turn__exit (int code);
 static void jit_turn_abort (void);
 #endif
 
+#ifndef __EMSCRIPTEN__
+struct tur_jit_runtime_sym { const char *name; void *addr; };
+extern const struct tur_jit_runtime_sym tur_jit_runtime_symtab[];
+extern const size_t tur_jit_runtime_symtab_len;
+#endif
+
 static void *jit_import_resolver (const char *name) {
 #ifdef __EMSCRIPTEN__
   if (jit_wasm_refuses (name)) return NULL;
@@ -1030,6 +1044,25 @@ static void *jit_import_resolver (const char *name) {
 #endif
   for (size_t i = 0; i < sizeof JIT_SHIMS / sizeof JIT_SHIMS[0]; i++)
     if (strcmp (name, JIT_SHIMS[i].name) == 0) return JIT_SHIMS[i].addr;
+#ifndef __EMSCRIPTEN__
+  /* The runtime's own functions, from the table built into this library
+   * (cmake/jit-runtime-symtab.cmake).  Asked first: it is what makes a plain
+   * archive link enough -- the table's references are what pull the runtime
+   * members in -- and it answers whether or not the host exports its symbols.
+   * Sorted by name. */
+  {
+    size_t lo = 0, hi = tur_jit_runtime_symtab_len;
+    while (lo < hi) {
+      size_t mid = lo + (hi - lo) / 2;
+      int c = strcmp (tur_jit_runtime_symtab[mid].name, name);
+      if (c == 0) return tur_jit_runtime_symtab[mid].addr;
+      if (c < 0)
+        lo = mid + 1;
+      else
+        hi = mid;
+    }
+  }
+#endif
 #ifdef __EMSCRIPTEN__
   /* wasm-jit-plan 5.3: a plain Emscripten module has no dlsym, so the
    * program's imports resolve against a table generated at build time from
@@ -1706,6 +1739,255 @@ static MIR_context_t jit_pre_cache_compile (const char *src, size_t len,
 #endif
 
 /* ------------------------------------------------------------------ */
+/* headers from memory: the runtime's own, and a sysroot pack           */
+/* ------------------------------------------------------------------ */
+/* See jit_vfs.h.  Two things reach c2mir through the in-memory file layer:
+ *
+ * 1. hamt.h, which every emitted program includes by name.  It is compiled
+ *    into this library (jit_embedded_headers.h) and registered under
+ *    JIT_EMBED_DIR, and that directory goes FIRST on the include path -- so
+ *    the header a program compiles against is the one this runtime was built
+ *    from, and a caller no longer has to find a source tree to point at.
+ *
+ * 2. A sysroot pack, when one is loaded: the system headers of a machine
+ *    that has them, for a machine that does not. */
+#ifdef JIT_HAVE_VFS
+#define JIT_EMBED_DIR "/__turmeric__/include"
+
+/* <os>-<arch>-<libc>.  Headers are specific to all three, so a pack carries
+ * the triple it was captured on and loads nowhere else. */
+#if defined(__linux__)
+#  define JIT_SYSROOT_OS "linux"
+#elif defined(__APPLE__)
+#  define JIT_SYSROOT_OS "darwin"
+#elif defined(_WIN32)
+#  define JIT_SYSROOT_OS "windows"
+#else
+#  define JIT_SYSROOT_OS "unknown"
+#endif
+#if defined(__x86_64__)
+#  define JIT_SYSROOT_ARCH "x86_64"
+#elif defined(__aarch64__)
+#  define JIT_SYSROOT_ARCH "aarch64"
+#else
+#  define JIT_SYSROOT_ARCH "unknown"
+#endif
+#if defined(__GLIBC__)
+#  define JIT_SYSROOT_LIBC "glibc"
+#elif defined(__APPLE__)
+#  define JIT_SYSROOT_LIBC "libsystem"
+#elif defined(_WIN32)
+#  define JIT_SYSROOT_LIBC "ucrt"
+#else
+#  define JIT_SYSROOT_LIBC "libc"   /* musl defines nothing to test for */
+#endif
+#define JIT_SYSROOT_TARGET JIT_SYSROOT_OS "-" JIT_SYSROOT_ARCH "-" JIT_SYSROOT_LIBC
+
+/* The directories c2mir searches for <headers> after the caller's own: its
+ * init_include_dirs ladder (external/mir/c2mir/c2mir.c), which it does not
+ * expose.  These are what a pack replaces.  Keep the two in step; the
+ * tur_jit_sysroot test fails if c2mir starts opening a header from a
+ * directory that is missing here, because the pack then does not cover it. */
+static const char *const JIT_SYSTEM_ROOTS[] = {
+#if defined(__APPLE__) || defined(__unix__)
+  "/usr/local/include",
+#endif
+#if defined(__APPLE__)
+  "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk/usr/include",
+#endif
+#if defined(__linux__) && defined(__x86_64__)
+  "/usr/include/x86_64-linux-gnu",
+#elif defined(__linux__) && defined(__aarch64__)
+  "/usr/include/aarch64-linux-gnu",
+#endif
+#if defined(__APPLE__) || defined(__unix__)
+  "/usr/include",
+#endif
+  NULL,
+};
+
+static pthread_once_t g_jit_vfs_once = PTHREAD_ONCE_INIT;
+static bool g_jit_sysroot_loaded;
+
+static void jit_vfs_init (void) {
+  tur_jit_vfs_add (JIT_EMBED_DIR "/hamt.h", (const char *) JIT_EMBED_HAMT_H,
+                   sizeof JIT_EMBED_HAMT_H, false);
+  const char *pack = getenv ("TUR_JIT_SYSROOT");
+  if (pack != NULL && *pack) {
+    char err[512];
+    if (tur_jit_sysroot_load (pack, err, sizeof err) != 0)
+      fprintf (stderr, "tur: jit: TUR_JIT_SYSROOT ignored: %s\n", err);
+  }
+}
+
+int tur_jit_sysroot_load (const char *pack_path, char *err, size_t err_cap) {
+  if (!tur_jit_vfs_serves ()) {
+    if (err != NULL && err_cap > 0)
+      snprintf (err, err_cap, "sysroot packs are not supported on this platform");
+    return -1;
+  }
+  size_t n = 0;
+  if (tur_jit_vfs_pack_load (pack_path, JIT_SYSROOT_TARGET, &n, err, err_cap) != 0) return -1;
+  g_jit_sysroot_loaded = true;
+  const char *v = getenv ("TUR_JIT_TIMING");
+  if (v && *v && strcmp (v, "0") != 0)
+    fprintf (stderr, "TUR_JIT_TIMING\tsysroot\tloaded\t%zu files from %s\n", n, pack_path);
+  return 0;
+}
+
+bool tur_jit_sysroot_active (void) {
+  pthread_once (&g_jit_vfs_once, jit_vfs_init);
+  return g_jit_sysroot_loaded;
+}
+
+const char *tur_jit_sysroot_target (void) { return JIT_SYSROOT_TARGET; }
+
+/* The caller's include dirs with JIT_EMBED_DIR in front.  malloc'd; the
+ * strings are borrowed. */
+static const char **jit_with_embed_dir (const char **include_dirs, int n_include_dirs, int *n_out) {
+  int n = n_include_dirs > 0 ? n_include_dirs : 0;
+  const char **dirs = (const char **) malloc (((size_t) n + 1) * sizeof *dirs);
+  if (dirs == NULL) return NULL;
+  dirs[0] = JIT_EMBED_DIR;
+  for (int i = 0; i < n; i++) dirs[i + 1] = include_dirs[i];
+  *n_out = n + 1;
+  return dirs;
+}
+
+/* One preprocessing pass over `src`, output discarded: what matters is which
+ * files c2mir opened on the way (the layer is recording).  Returns c2mir's
+ * verdict; a pass that fails has still recorded what it reached. */
+static int jit_sysroot_scan (const char *src, size_t len) {
+  FILE *sink = fopen ("/dev/null", "w");
+  if (sink == NULL) return 0;
+  MIR_context_t ctx = MIR_init ();
+  c2mir_init (ctx);
+  struct c2mir_options ops;
+  memset (&ops, 0, sizeof ops);
+  ops.message_file = NULL;
+  ops.prepro_only_p = 1;
+  ops.prepro_output_file = sink;
+  const char *dirs[1] = { JIT_EMBED_DIR };
+  ops.include_dirs_num = 1;
+  ops.include_dirs = dirs;
+  g_src = src;
+  g_src_len = len;
+  g_src_pos = 0;
+  int ok = c2mir_compile (ctx, &ops, jit_getc, NULL, "<tur-jit-sysroot>", NULL);
+  c2mir_finish (ctx);
+  MIR_finish (ctx);
+  fclose (sink);
+  return ok;
+}
+
+int tur_jit_sysroot_capture (const char *out_path, const char *const *headers, int n_headers,
+                             int *n_files, char *err, size_t err_cap) {
+  if (!tur_jit_vfs_serves ()) {
+    if (err != NULL && err_cap > 0)
+      snprintf (err, err_cap, "sysroot packs are not supported on this platform");
+    return -1;
+  }
+  pthread_once (&g_jit_vfs_once, jit_vfs_init);
+  if (g_jit_sysroot_loaded) {
+    /* A capture reads the host's headers.  With a pack loaded the host's are
+     * hidden, and the result would be a copy of the pack. */
+    if (err != NULL && err_cap > 0)
+      snprintf (err, err_cap, "a sysroot pack is loaded (TUR_JIT_SYSROOT); unset it to capture");
+    return -1;
+  }
+  if (headers == NULL || n_headers <= 0) {
+    headers = JIT_SYSROOT_HEADERS;
+    n_headers = (int) (sizeof JIT_SYSROOT_HEADERS / sizeof JIT_SYSROOT_HEADERS[0]);
+  }
+  /* Which files a header pulls in depends on the feature-test macros in
+   * force, so the list is scanned once under each set the emitted C and
+   * ordinary inline C use, and the pack is the union.  Each header sits
+   * behind __has_include: the list is the same on every platform, and a
+   * platform lacks some of them. */
+  static const char *const k_feature_sets[] = {
+    "#define _DEFAULT_SOURCE 1\n",                             /* the emitter's own */
+    "#define _DEFAULT_SOURCE 1\n#define _XOPEN_SOURCE 700\n",  /* ...around <ucontext.h> */
+    "#define _GNU_SOURCE 1\n",
+    "#define _POSIX_C_SOURCE 200809L\n",
+    "",
+  };
+  tur_jit_vfs_record (true);
+  int scanned = 0;
+  for (size_t fs = 0; fs < sizeof k_feature_sets / sizeof k_feature_sets[0]; fs++) {
+    Buf b;
+    buf_init (&b);
+    buf_puts (&b, JIT_PRELUDE);
+    buf_puts (&b, k_feature_sets[fs]);
+    for (int i = 0; i < n_headers; i++)
+      buf_printf (&b, "#if __has_include(<%s>)\n#include <%s>\n#endif\n", headers[i], headers[i]);
+    buf_puts (&b, "#include \"hamt.h\"\n");
+    scanned += jit_sysroot_scan (b.data, b.len) ? 1 : 0;
+    buf_free (&b);
+  }
+  /* ...and the runtime's declarations region itself, the text the split
+   * preamble puts at the top of every program.  It includes headers the list
+   * above does not have to know about (<regex.h>), and a pack that lacks one
+   * of those fails every module-set compile -- which cannot prune the
+   * include away as a one-shot `tur jit` does. */
+  {
+    Buf b;
+    buf_init (&b);
+    buf_puts (&b, JIT_PRELUDE);
+    buf_puts (&b, "#define _DEFAULT_SOURCE 1\n");
+    buf_write (&b, tur_rt_split_decls, tur_rt_split_decls_len);
+    buf_putc (&b, '\n');
+    scanned += jit_sysroot_scan (b.data, b.len) ? 1 : 0;
+    buf_free (&b);
+  }
+  tur_jit_vfs_record (false);
+  const char *const *paths = NULL;
+  size_t n_paths = tur_jit_vfs_recorded (&paths);
+  if (scanned == 0 || n_paths == 0) {
+    if (err != NULL && err_cap > 0)
+      snprintf (err, err_cap,
+                "this machine's system headers could not be read (none under %s?)",
+                "/usr/include");
+    return -1;
+  }
+  size_t n_roots = 0;
+  while (JIT_SYSTEM_ROOTS[n_roots] != NULL) n_roots++;
+  /* Only what lies under a system root goes in: a pack replaces those
+   * directories and nothing else. */
+  const char **keep = (const char **) malloc (n_paths * sizeof *keep);
+  if (keep == NULL) return -1;
+  size_t n_keep = 0;
+  for (size_t i = 0; i < n_paths; i++) {
+    for (size_t r = 0; r < n_roots; r++) {
+      size_t rl = strlen (JIT_SYSTEM_ROOTS[r]);
+      if (strncmp (paths[i], JIT_SYSTEM_ROOTS[r], rl) == 0 && paths[i][rl] == '/') {
+        keep[n_keep++] = paths[i];
+        break;
+      }
+    }
+  }
+  int rc = tur_jit_vfs_pack_write (out_path, JIT_SYSROOT_TARGET, JIT_SYSTEM_ROOTS, n_roots,
+                                   keep, n_keep, err, err_cap);
+  free (keep);
+  if (rc == 0 && n_files != NULL) *n_files = (int) n_keep;
+  return rc;
+}
+#else /* !JIT_HAVE_VFS */
+int tur_jit_sysroot_load (const char *pack_path, char *err, size_t err_cap) {
+  (void) pack_path;
+  if (err != NULL && err_cap > 0) snprintf (err, err_cap, "sysroot packs are not supported here");
+  return -1;
+}
+bool tur_jit_sysroot_active (void) { return false; }
+const char *tur_jit_sysroot_target (void) { return "unsupported"; }
+int tur_jit_sysroot_capture (const char *out_path, const char *const *headers, int n_headers,
+                             int *n_files, char *err, size_t err_cap) {
+  (void) out_path; (void) headers; (void) n_headers; (void) n_files;
+  if (err != NULL && err_cap > 0) snprintf (err, err_cap, "sysroot packs are not supported here");
+  return -1;
+}
+#endif
+
+/* ------------------------------------------------------------------ */
 /* shared front half: compile + load + link one emitted TU              */
 /* ------------------------------------------------------------------ */
 /* Everything up to "the program is linked and generated": prelude concat,
@@ -1717,10 +1999,49 @@ static MIR_context_t jit_pre_cache_compile (const char *src, size_t len,
  * Returns TUR_JIT_OK with *out_ctx set, or a TUR_JIT_ERR_* class with all
  * engine state already torn down (except the deliberately-leaked context
  * on a longjmp'd link error -- see jit_mir_error). */
+static int jit_compile_and_link_dirs (const char *csrc, size_t csrc_len,
+                                      const char *autolink,
+                                      const char **include_dirs, int n_include_dirs,
+                                      MIR_context_t *out_ctx);
+
 static int jit_compile_and_link (const char *csrc, size_t csrc_len,
                                  const char *autolink,
                                  const char **include_dirs, int n_include_dirs,
                                  MIR_context_t *out_ctx) {
+#ifdef JIT_HAVE_VFS
+  pthread_once (&g_jit_vfs_once, jit_vfs_init);
+  if (tur_jit_vfs_serves ()) {
+    int n = 0;
+    const char **dirs = jit_with_embed_dir (include_dirs, n_include_dirs, &n);
+    if (dirs != NULL) {
+      size_t mem0 = 0, disk0 = 0, ref0 = 0;
+      tur_jit_vfs_stats (&mem0, &disk0, &ref0);
+      int rc = jit_compile_and_link_dirs (csrc, csrc_len, autolink, dirs, n, out_ctx);
+      free ((void *) dirs);
+      /* Where this compile's headers came from.  With a pack loaded, "from
+       * disk" counts only files outside the directories the pack replaces --
+       * a spice's own headers -- and tests/check-jit-sysroot.sh holds a plain
+       * program to zero. */
+      const char *v = getenv ("TUR_JIT_TIMING");
+      if (v && *v && strcmp (v, "0") != 0) {
+        size_t mem1 = 0, disk1 = 0, ref1 = 0;
+        tur_jit_vfs_stats (&mem1, &disk1, &ref1);
+        fprintf (stderr, "TUR_JIT_TIMING\theaders\t%zu from memory, %zu from disk%s\n",
+                 mem1 - mem0, disk1 - disk0,
+                 g_jit_sysroot_loaded ? " (sysroot pack loaded)" : "");
+      }
+      return rc;
+    }
+  }
+#endif
+  return jit_compile_and_link_dirs (csrc, csrc_len, autolink, include_dirs, n_include_dirs,
+                                    out_ctx);
+}
+
+static int jit_compile_and_link_dirs (const char *csrc, size_t csrc_len,
+                                      const char *autolink,
+                                      const char **include_dirs, int n_include_dirs,
+                                      MIR_context_t *out_ctx) {
   *out_ctx = NULL;
   jit_last_error_clear ();
   if (jit_load_autolink (autolink) != 0) return TUR_JIT_ERR_LINK;

@@ -1,5 +1,29 @@
 # A `^mut` the CPS backend keeps in a shared cell is shared by every `^multishot` run
 
+**Resolved 2026-11-29.** The two rows the 2026-11-07 narrowing left:
+
+- *A cell in a function that also builds a closure literal* -- fixed. The
+  closure check is per cell now: a cell stays shared only when a closure
+  literal (or a nested `defn` closing over it) actually captures it
+  (`cell_captured_by_closure`, consulted by `byref_cell_is_recellable`,
+  `src/compiler/emit_cps_ir.c`); `fn_cells_fresh_ok` no longer treats any
+  lambda in the function as a boundary. A `list-map` callback over the
+  `perform`'s value, or a lambda that captures nothing, used to keep every
+  cell of the function shared -- `4006` where the guide says `4004`. Pinned
+  by `tests/fixtures/cps-multishot-cell-per-run-with-lambda` (a loop cell
+  with a capture-free lambda and with one capturing `v`, a join cell with
+  one capturing a parameter, and a one-shot handler; compiled and `tur jit`
+  agree -- the interpreter cannot resume multishot through a native
+  higher-order call, so the fixture is `requires.compiled`). A cell a
+  closure does capture stays shared, as the closure's env cannot be
+  re-celled; the backend evicts every such shape it was tried with
+  (`EX_SET_FIELD`, the captured `^mut`'s box), so none reaches a resume.
+- *An owning struct cell* -- moved to
+  [multishot-owned-local-dropped-once-per-run](../reported/multishot-owned-local-dropped-once-per-run.md).
+  It is not a cell defect: an owning local with no cell at all is dropped
+  once per run too (a double free), and no copy of the cell -- shared or
+  re-celled by bytes -- can be right for a value two runs would each own.
+
 **Narrowed again 2026-11-07: a `bool`, narrow-integer, `float32` or
 plain-data struct cell is re-celled too.** A cell in a function whose cells
 are re-celled (`g_cells_fresh_ok`) is made by `__dk_cell_new`, which puts the
@@ -48,9 +72,9 @@ cell across runs.
 value in the shapes below). One-shot handlers are unaffected.
 
 Filed 2026-11-05 while resolving
-[cps-set-whose-value-performs-always-evicts](../archive/cps-set-whose-value-performs-always-evicts.md)
+[cps-set-whose-value-performs-always-evicts](cps-set-whose-value-performs-always-evicts.md)
 and
-[turi-multishot-tail-let-frame-shared-across-resumes](../archive/turi-multishot-tail-let-frame-shared-across-resumes.md).
+[turi-multishot-tail-let-frame-shared-across-resumes](turi-multishot-tail-let-frame-shared-across-resumes.md).
 Until the second of those, the interpreter shared the same locals for a
 different reason, so both engines printed the same wrong number and nothing
 noticed.

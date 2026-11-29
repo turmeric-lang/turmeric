@@ -17,7 +17,8 @@ what is left is a cell's `defn` handed to compiled code as a callback.
 > 2026-11-28" at the end. plot's cells fail again for a different reason --
 > its typed API's `AnyRenderer` results and `(Vec ...)` parameters have no
 > FFI class -- now tracked on its own:
-> [plot-typed-api-has-no-ffi-shim](../reported/plot-typed-api-has-no-ffi-shim.md).
+> [plot-typed-api-has-no-ffi-shim](plot-typed-api-has-no-ffi-shim.md)
+> (resolved 2026-11-29).
 
 ## Repro
 

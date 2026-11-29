@@ -1,0 +1,64 @@
+;; turi-early-return-skips-injected-drops: an early `return` out of a let's
+;; body runs the scope-exit drop the elaborator appended after it, on both
+;; engines -- every enclosing let's, innermost first -- except for a binding
+;; the returned value hands on.  No inline C, so run-turi.sh runs it too.
+(defopaque ^affine Widget :int)
+(defn mk [n : int] : Widget (println "  mk") (println n) (:: n Widget))
+(defn rel [w : Widget] : void (println "  rel") (println (:: w int)) nil)
+(definstance Drop [Widget] (drop [x] : void (rel x)))
+(defn peek [^borrow w : Widget] : int 1)
+(defn take [w : Widget] : int (println "  take") (:: w int))
+
+;; The report's shape.
+(defn d7 [c : bool] : int
+  (let [h (mk 1)]
+    (if c (return 0) nil)
+    (peek h)))
+
+;; Two lets: the inner widget is released first.
+(defn nested [c : bool] : int
+  (let [a (mk 1)]
+    (let [b (mk 2)]
+      (if c (return 0) nil)
+      (+ (peek a) (peek b)))))
+
+;; A return out of a loop body inside the let.
+(defn in-loop [c : bool] : int
+  (let [h (mk 3)
+        ^mut i 0]
+    (while (< i 3)
+      (if (and c (= i 1)) (return 7) nil)
+      (set! i (+ i 1)))
+    (+ i (peek h))))
+
+;; The returned value hands the widget on: released once, by `take`.
+(defn handed-on [c : bool] : int
+  (let [h (mk 4)]
+    (if c (return (take h)) nil)
+    (peek h)))
+
+;; A return from a match arm.  (The other arm is not nil: a statement match
+;; with a `return` arm and a nil arm is
+;; docs/reported/match-statement-with-return-arm-and-nil-arm-invalid-c.md.)
+(defn in-match [n : int] : int
+  (let [h (mk 5)]
+    (match n
+      0 (return 10)
+      _ (peek h))
+    (peek h)))
+
+;; A user defer and the injected drop: the defer fires, then the release.
+(defn with-defer [c : bool] : int
+  (let [h (mk 6)]
+    (defer (println "  deferred"))
+    (if c (return 0) nil)
+    (peek h)))
+
+(defn main [] : int
+  (println "d7")         (println (d7 true))         (println (d7 false))
+  (println "nested")     (println (nested true))     (println (nested false))
+  (println "in-loop")    (println (in-loop true))    (println (in-loop false))
+  (println "handed-on")  (println (handed-on true))  (println (handed-on false))
+  (println "in-match")   (println (in-match 0))      (println (in-match 1))
+  (println "with-defer") (println (with-defer true)) (println (with-defer false))
+  0)

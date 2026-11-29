@@ -83,6 +83,7 @@
 #include "runtime/tur_string.h"  /* tur_string_cstr/release -- Show returns owned String */
 #include "diag.h"
 #include "tailcall_reasons.h"
+#include "drop_glue_exits.h"  /* turi-early-return-skips-injected-drops */
 #include "elab.h"
 #include "expr.h"
 #include "forms.h"
@@ -2950,6 +2951,18 @@ bool tur_eval_agg_to_bytes(const AdtDef *def, const char *sig, TuriValue v,
     return true;
 }
 
+bool tur_eval_struct_set_path(TuriValue rec, const uint32_t *path, uint32_t n,
+                              TuriValue v) {
+    for (uint32_t d = 0; d < n; d++) {
+        if (rec.tag != TURI_STRUCT || !rec.as_struct ||
+            path[d] >= rec.as_struct->n_fields)
+            return false;
+        if (d + 1 == n) { rec.as_struct->fields[path[d]] = v; return true; }
+        rec = rec.as_struct->fields[path[d]];
+    }
+    return false;
+}
+
 /* jit-ffi-c2mir-plan F5: `(callback-ptr f [sig])` under the interpreter.
  * Builds a process-lifetime context pinning the Turmeric function and asks
  * the provider for a C function pointer whose generated body calls
@@ -5612,9 +5625,10 @@ static TuriValue native_resume_cont(TuriEnv *env, TuriValue *args, uint32_t n, v
  * model with no real concurrency (matching the plan's TI4 design and the
  * compiled runtime in src/runtime/stm.c):
  *
- *  - A TVar is a heap cell { value; version }.  Values are int64 boxed as
- *    ptr<void> (the compiled ABI stores `(void*)(intptr_t)init`), which is a
- *    TURI_INT here.
+ *  - A TVar is a heap cell { value; version }.  Values are the payload's
+ *    64-bit word (the compiled runtime's slot is an `int64_t` too --
+ *    ilp32-tvar-float-payload-truncated), which is a TURI_INT here; `::`
+ *    re-tags it to what was stored.
  *  - `atomically` runs the stm body against a write-log transaction.  Reads see
  *    buffered writes (read-your-writes); on normal completion the log is
  *    committed (writes applied, versions bumped).  With no concurrent writers,
@@ -8635,6 +8649,9 @@ typedef struct {
      * its scopes registered and the catch-unwinds it is under travel with
      * the continuation (TuriWsCont.dseg, the slice's DK_CATCH_UNWIND
      * frames) rather than staying where the clause runs. */
+    /* DK_DO_SEQ (turi-early-return-skips-injected-drops): the scope marker
+     * an EX_DO with trailing drop glue pushed -- the point its unreached
+     * drops are registered at when an early exit unwinds it. */
     void       *dbase;
     void       *cbase;
     /* DK_PROMPT: the continuation whose case runs under this (disabled)
@@ -9236,6 +9253,7 @@ static void ws_remap_frame_marks(const TuriWsCont *wc, DriveCont *fr, size_t n,
             break;
         case DK_DO_SEQ:
             if (f->defer_scope) f->aux = ws_remap_mark(wc, f->aux, rbase, to);
+            if (f->dbase) f->dbase = ws_remap_mark(wc, f->dbase, rbase, to);
             break;
         case DK_PROMPT:   /* a handle inside the body: its base is the body's too */
             f->dbase = ws_remap_mark(wc, f->dbase, rbase, to);
@@ -10073,6 +10091,7 @@ static TuriValue eval_unary_post(TuriEnv *env, EvalFrame *frame,
         }
         env->returning    = true;
         env->return_value = v;
+        env->return_node  = e;
         return v;
     case EX_SET: {
         const char *name = e->as.set_.target->name->name;
@@ -10672,6 +10691,59 @@ static inline uint32_t drive_seq_n(const Expr *e) {
     return (e->kind == EX_PROGRAM) ? e->as.program.n : e->as.do_.n;
 }
 
+/* turi-early-return-skips-injected-drops: an early exit -- a `return`, or a
+ * panic -- is unwinding the EX_DO `f->expr` before it reached the drop-glue
+ * defers elab_let appended after the body.  Register them now, as reaching
+ * them would have, so the activation's by-scope walk runs them: each one the
+ * compiled exit runs (drop_glue_exits.h -- not a binding the returned value
+ * hands on, and on a panic only one the body owns at every call).  They go in
+ * just above this block's scope marker (`f->dbase`), under whatever the body
+ * registered since, so the body's own defers still fire first -- the order of
+ * the compiled `return`, which fires the frame chain before the pending
+ * drops.  Each snapshots its captures from the block's frame, still live
+ * here (a DK_LET_BODY beneath frees it). */
+static void do_register_unreached_drops(TuriEnv *env, const DriveCont *f) {
+    const Expr *de = f->expr;
+    uint32_t    n  = de->as.do_.n;
+    uint32_t    k  = drop_glue_trailing_start(de);
+    if (f->index >= k) return;   /* already reached */
+    bool on_return = env->returning;
+    if (!on_return && !env->panicking) return;   /* throw / abort: not modelled */
+    /* The defer under which the new ones link: the marker's predecessor. */
+    DeferItem *marker = (DeferItem *)f->dbase;
+    DeferItem *pred   = NULL;
+    for (DeferItem *it = (DeferItem *)env->defer_stack; it && it != marker; it = it->next)
+        pred = it;
+    bool found = (env->defer_stack == marker) || (pred && pred->next == marker);
+    if (!found) return;   /* the chain moved on (a continuation); leave it */
+    for (uint32_t j = k; j < n; j++) {
+        const Expr *d = de->as.do_.items[j];
+        const Binding *root = drop_glue_defer_root(d);
+        if (on_return ? drop_glue_moved_by_return(root, env->return_node)
+                      : !drop_glue_runs_on_panic(de, d))
+            continue;
+        const Expr *dbody = d->as.defer_.body;
+        EvalFrame *snap = eval_frame_new_call(env, NULL);
+        for (uint8_t c = 0; c < d->as.defer_.n_captures; c++) {
+            Binding *b = d->as.defer_.captures[c];
+            frame_bind(env, snap, b->name->name, eval_lookup(env, f->frame, b->name->name));
+        }
+        if (d->as.defer_.spec_drop_of) {
+            dbody = turi_spec_drop_body(env, f->frame, d);
+            if (!dbody) { frame_release(env, snap); continue; }
+        }
+        DeferItem *item = (DeferItem *)malloc(sizeof(DeferItem));
+        if (!item) abort();
+        item->body     = (Expr *)dbody;
+        item->snapshot = snap;
+        /* Each later item goes directly under what the body registered, so
+         * the last is nearest the head: LIFO, as registration would have. */
+        item->next = pred ? pred->next : (DeferItem *)env->defer_stack;
+        if (pred) pred->next = item;
+        else      env->defer_stack = item;
+    }
+}
+
 /* True if a do/program block directly registers a defer (an EX_DEFER item).
  * Such a block is its own defer scope (the compiler emits a tur_frame for it),
  * so the driver pushes a scope-boundary marker on entry to delimit its defers
@@ -10906,14 +10978,21 @@ static TuriValue eval_drive_ex(TuriEnv *env, EvalFrame *frame, const Expr *e,
                  * in its last item must run before them. */
                 bool  scoped = false;
                 void *mark   = NULL;
+                void *drops  = NULL;
                 if (seq_has_direct_defer(de)) {
                     mark   = defer_push_scope_marker(env);
                     scoped = !do_tail;
+                    /* A let's injected scope-exit drops trail its body: keep
+                     * this block's marker, so an early exit can register the
+                     * ones it never reached (do_register_unreached_drops). */
+                    if (de->kind == EX_DO && drop_glue_trailing_start(de) < n)
+                        drops = env->defer_stack;
                 }
                 DRIVE_PUSH(((DriveCont){ .kind = DK_DO_SEQ, .expr = de,
                                          .frame = cf, .tail = do_tail,
                                          .aux = scoped ? mark : NULL,
-                                         .defer_scope = scoped }));
+                                         .defer_scope = scoped,
+                                         .dbase = drops }));
                 control = items[0];
                 /* multi-item / non-tail-do: item 0 is never in tail position;
                  * the final item's tail-ness is decided in the DK_DO_SEQ path. */
@@ -12296,7 +12375,12 @@ static TuriValue eval_drive_ex(TuriEnv *env, EvalFrame *frame, const Expr *e,
                 break;
             }
             case DK_DO_SEQ: {
-                if (signaled) { len--; break; }  /* abandon the rest of the seq */
+                if (signaled) {   /* abandon the rest of the seq */
+                    if (top->dbase && !turi_is_error(cur))
+                        do_register_unreached_drops(env, top);
+                    len--;
+                    break;
+                }
                 const Expr *de = top->expr;
                 Expr     **items = drive_seq_items(de);
                 uint32_t   n     = drive_seq_n(de);
@@ -13945,6 +14029,20 @@ static TuriValue eval_expr(TuriEnv *env, EvalFrame *frame, const Expr *e) {
     return eval_expr_impl(env, frame, e);
 }
 
+/* plot-typed-api-has-no-ffi-shim: the element type of a `(Vec T)`, as the
+ * emitter reads it (emit_module.c ffi_vec_elem_type). */
+static bool ffi_vec_elem_type(const Type *t, Type *elem) {
+    if (!t || t->kind != TY_APP) return false;
+    AdtDef *def = NULL;
+    Type args[16];
+    uint8_t n = 0;
+    if (!type_extract_adt_app(t, &def, args, &n) || !def || !def->name ||
+        !def->is_heap || n != 1 || strcmp(def->name, "Vec") != 0)
+        return false;
+    if (elem) *elem = args[0];
+    return true;
+}
+
 /* notebook-cells-cannot-call-inline-c-spices: a spice export that takes or
  * returns a by-value record crosses the FFI as the record's C bytes.  The
  * manifest says only `:record`; the module's own defn, evaluated by the
@@ -13955,6 +14053,9 @@ static TuriValue eval_expr(TuriEnv *env, EvalFrame *frame, const Expr *e) {
 static Type ffi_rec_slot_type(Type t) {
     if (t.kind == TY_ADT && t.as.adt_.def && t.as.adt_.def->is_opaque)
         return TYPE_INT;
+    /* plot-typed-api-has-no-ffi-shim: an existential package and a vec are
+     * a pointer word in C (manifest :any / :vec). */
+    if (t.kind == TY_EXISTS || ffi_vec_elem_type(&t, NULL)) return TYPE_INT;
     /* An applied opaque handle, `(Col float)`, is the same word. */
     if (t.kind == TY_APP) {
         const AdtDef *d = type_adt_app_def(&t);
@@ -13992,6 +14093,10 @@ static void ffi_note_export_callbacks(const Expr *e, const FnDef *fd,
         Type ft = full ? *full
                 : (fd->params && fd->params[j]) ? fd->params[j]->type
                                                 : fd->param_types[j];
+        /* plot-typed-api-has-no-ffi-shim: a vec of functions boxes each one
+         * around the slot's trampoline for the ELEMENT's signature. */
+        Type vel;
+        if (ffi_vec_elem_type(&ft, &vel) && vel.kind == TY_FN) ft = vel;
         if (ft.kind != TY_FN) continue;
         uint32_t n = ft.as.fn.arity;
         TurFfiCbSpec sp;
@@ -14036,6 +14141,152 @@ static void ffi_note_export_callbacks(const Expr *e, const FnDef *fd,
             free((void *)sp.arg_defs);
         }
     }
+}
+
+/* plot-typed-api-has-no-ffi-shim: how a spice export's vec and record slots
+ * cross (TurFfiValSpec, ffi_thunk.h).  The manifest says only :vec /
+ * :record; the module's defn says the element types and the records' vec
+ * fields, so they are noted on import, as the records' layouts are.  The
+ * emitter admits exactly what this describes (emit_module.c
+ * ffi_vec_elem_supported, ffi_record_vec_fields_ok); a type that holds itself
+ * stops at the same depth. */
+#define FFI_VAL_MAX_DEPTH 8
+
+static bool ffi_val_spec_build(Type t, TurFfiValSpec *sp, bool allow_fn,
+                               int depth);
+
+/* A record view's vec fields, its own and those of records it holds by
+ * value, appended to `sp->fields` with their byte offsets (leaf by leaf, as
+ * agg_collect_leaves flattens) and field paths. */
+static bool ffi_val_rec_fields(const AggRec *r, TurFfiValSpec *sp,
+                               const size_t *offs, int nleaf, uint32_t *leaf,
+                               uint32_t *path, uint8_t plen, int depth) {
+    const CtorDef *ct = r->def->ctors[0];
+    for (uint32_t i = 0; i < ct->n_fields; i++) {
+        AggRec in; Type inargs[8]; Type owned;
+        memset(&in, 0, sizeof in);
+        AggFieldClass c = agg_field_class_in(r, &ct->fields[i], &in, NULL,
+                                             inargs, 8, &owned);
+        /* Past the path's room only a vec field is a problem. */
+        if (plen < TUR_FFI_FIELD_PATH_MAX) path[plen] = i;
+        if (c == AGGF_NESTED) {
+            /* Advances *leaf by the nested record's leaves. */
+            bool ok = ffi_val_rec_fields(&in, sp, offs, nleaf, leaf, path,
+                                         (uint8_t)(plen + 1), depth);
+            free_struct_app_type(owned);
+            if (!ok) return false;
+            continue;
+        }
+        if (c != AGGF_SCALAR) { free_struct_app_type(owned); return false; }
+        bool is_vec = ffi_vec_elem_type(&owned, NULL);
+        if (is_vec && plen >= TUR_FFI_FIELD_PATH_MAX) {
+            free_struct_app_type(owned);
+            return false;
+        }
+        if (is_vec) {
+            TurFfiValSpec child;
+            bool ok = ffi_val_spec_build(owned, &child, false, depth + 1);
+            TurFfiValField *nf = ok && (int)*leaf < nleaf
+                ? (TurFfiValField *)realloc(sp->fields,
+                                            (sp->n_fields + 1) * sizeof *nf)
+                : NULL;
+            TurFfiValSpec *cv = nf ? (TurFfiValSpec *)malloc(sizeof *cv) : NULL;
+            if (nf) sp->fields = nf;
+            if (!cv) {
+                tur_ffi_val_spec_clear(&child);
+                free_struct_app_type(owned);
+                return false;
+            }
+            *cv = child;
+            TurFfiValField *f = &sp->fields[sp->n_fields++];
+            memset(f, 0, sizeof *f);
+            f->off = offs[*leaf];
+            memcpy(f->path, path, (size_t)(plen + 1) * sizeof *path);
+            f->path_len = (uint8_t)(plen + 1);
+            f->vec = cv;
+        }
+        free_struct_app_type(owned);
+        (*leaf)++;
+    }
+    return true;
+}
+
+static bool ffi_val_spec_build(Type t, TurFfiValSpec *sp, bool allow_fn,
+                               int depth) {
+    memset(sp, 0, sizeof *sp);
+    if (depth > FFI_VAL_MAX_DEPTH) return false;
+    Type elem;
+    if (ffi_vec_elem_type(&t, &elem)) {
+        sp->kind = 'V';
+        sp->elem = (TurFfiValSpec *)calloc(1, sizeof *sp->elem);
+        return sp->elem && ffi_val_spec_build(elem, sp->elem, allow_fn, depth + 1);
+    }
+    if (t.kind == TY_FN) {
+        sp->kind = 'k';
+        return allow_fn && !t.as.fn.cfnptr;
+    }
+    if (t.kind == TY_FLOAT32) { sp->kind = 'F'; return true; }
+    Type et = ffi_rec_slot_type(t);
+    const AdtDef *d = extern_slot_agg_def(et);
+    if (d) {
+        if (d->is_heap || d->is_opaque || d->n_ctors < 1) return false;
+        sp->kind = 's';
+        sp->def = d;
+        sp->sig = agg_sig_build(et, NULL, 0, NULL);
+        if (!sp->sig) return false;
+        size_t offs[64];
+        char codes[64];
+        int nleaf = 0;
+        if (!tur_jit_ffi_struct_layout(sp->sig, NULL, NULL, offs, codes, 64, &nleaf))
+            return false;
+        AggRec r; r.def = d; r.args = NULL; r.n_args = 0;
+        uint32_t leaf = 0, path[TUR_FFI_FIELD_PATH_MAX];
+        return ffi_val_rec_fields(&r, sp, offs, nleaf, &leaf, path, 0, depth);
+    }
+    switch (et.kind) {
+        case TY_FLOAT: case TY_FLOAT64: sp->kind = 'f'; return true;
+        case TY_CSTR:                   sp->kind = 'c'; return true;
+        case TY_BOOL:                   sp->kind = 'b'; return true;
+        case TY_INT: case TY_PTR_VOID:
+        case TY_INT8: case TY_INT16: case TY_INT32: case TY_INT64:
+        case TY_UINT8: case TY_UINT16: case TY_UINT32: case TY_UINT64:
+            sp->kind = 'i'; return true;
+        default:
+            return false;
+    }
+}
+
+static void ffi_note_export_vals(const Expr *e, const FnDef *fd,
+                                 TuriClosure *cl) {
+    uint32_t n = fd->n_params;
+    bool have_fn = e->type.kind == TY_FN;
+    TurFfiValSpec *specs = (TurFfiValSpec *)calloc((size_t)n + 1, sizeof *specs);
+    if (!specs) return;
+    bool ok = true;
+    for (uint32_t j = 0; ok && j <= n; j++) {
+        Type t;
+        if (j == 0) {
+            t = (have_fn && e->type.as.fn.result_full_type)
+              ? *e->type.as.fn.result_full_type : fd->return_type;
+        } else {
+            const Type *full = (have_fn && e->type.as.fn.arg_full_types &&
+                                j - 1 < e->type.as.fn.arity)
+                             ? e->type.as.fn.arg_full_types[j - 1] : NULL;
+            t = full ? *full
+              : (fd->params && fd->params[j - 1]) ? fd->params[j - 1]->type
+                                                  : fd->param_types[j - 1];
+        }
+        /* Only a vec slot and a by-value record slot have a spec; a function
+         * may be a vec's element only in a parameter. */
+        bool vec = ffi_vec_elem_type(&t, NULL);
+        const AdtDef *d = vec ? NULL : extern_slot_agg_def(ffi_rec_slot_type(t));
+        if (vec || (d && !d->is_heap && !d->is_opaque))
+            ok = ffi_val_spec_build(t, &specs[j], /*allow_fn=*/j > 0, 0);
+    }
+    if (ok && tur_ffi_native_note_vals(cl->native, cl->native_ud, specs, n))
+        return;
+    for (uint32_t j = 0; j <= n; j++) tur_ffi_val_spec_clear(&specs[j]);
+    free(specs);
 }
 
 static void ffi_note_export_records(const Expr *e, const FnDef *fd,
@@ -14376,6 +14627,9 @@ static TuriValue eval_expr_impl(TuriEnv *env, EvalFrame *frame, const Expr *e) {
                     if (tur_ffi_native_wants_callbacks(nat.as_closure->native,
                                                        nat.as_closure->native_ud))
                         ffi_note_export_callbacks(e, fndef, nat.as_closure);
+                    if (tur_ffi_native_wants_vals(nat.as_closure->native,
+                                                  nat.as_closure->native_ud))
+                        ffi_note_export_vals(e, fndef, nat.as_closure);
                     TuriValue bare = turi_env_get(env, fname);
                     if (bare.tag != TURI_CLOSURE ||
                         bare.as_closure != nat.as_closure)
@@ -17483,6 +17737,11 @@ static void collsweep_after_rewind(TuriEnv *env, TuriValue result) {
         collmark_value(env, result, &seen, &mc);
         for (EnvBinding *b = env->globals; b; b = b->next)
             collmark_value(env, b->value, &seen, &mc);
+        /* A box handed to compiled code is a root: the image may hold it
+         * where no interpreter value can see it (turi_env_pin_collection). */
+        for (TuriCollBuf *n = env->coll_bufs; n; n = n->next)
+            if (n->box && n->pinned)
+                collmark_candidate(&mc, (int64_t)(intptr_t)n->box);
         /* Drain: scans may mark further boxes, growing the queue mid-loop. */
         CollMarkFnCtx fnctx = { &seen, &mc };
         for (size_t i = 0; i < mc.wl_len; i++) {
@@ -17592,6 +17851,11 @@ static bool promo_check_coll_bufs(TuriEnv *env, TuriValue result) {
         collmark_value(env, b->value, &seen, &mc);
     for (uint32_t i = 0; i < env->n_prelude_globals; i++)
         collmark_value(env, env->prelude_globals[i].value, &seen, &mc);
+    /* A pinned box outlives the rewind whatever reaches it, so its cells are
+     * checked and moved like a reached box's (turi_env_pin_collection). */
+    for (TuriCollBuf *n = env->coll_bufs; n; n = n->next)
+        if (n->box && n->pinned)
+            collmark_candidate(&mc, (int64_t)(intptr_t)n->box);
     CollMarkFnCtx fnctx = { &seen, &mc };
     for (size_t i = 0; i < mc.wl_len; i++) {
         TuriCollBuf *n = mc.wl[i];
@@ -18214,7 +18478,8 @@ size_t turi_cont_gc_reclaim(TuriContGc *gc) {
      * the sweep's doubt, and a doubtful sweep frees nothing (above). */
     for (TuriCollBuf **pp = &env->coll_bufs; *pp; ) {
         TuriCollBuf *n = *pp;
-        if (n->box && !n->marked) {
+        /* A pinned box is compiled code's as much as ours: kept. */
+        if (n->box && !n->marked && !n->pinned) {
             n->destroy(n->box);
             n->box = NULL;
             env->collsweep_freed++;

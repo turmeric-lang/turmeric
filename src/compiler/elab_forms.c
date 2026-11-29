@@ -3109,6 +3109,10 @@ Expr *elab_let(Elab *e, const Form *call) {
          * downstream typing rules still apply to the init expression. */
         bool ann_is_any = false;
         if (type_ann_form) {
+            /* ilp32-tvar-float-payload-truncated: an annotated binding of an
+             * unascribed TVar word checks it as the `ptr<void>` the read used
+             * to be typed; an unannotated one keeps the word. */
+            init = elab_tvar_word_to_slot(e, init, TY_PTR_VOID);
             Type *ann_ty = fn_type_from_form(e, type_ann_form, NULL, NULL, 0);
             if (ann_ty) {
                 ann_is_any = (ann_ty->kind == TY_ANY);
@@ -3261,6 +3265,12 @@ Expr *elab_let(Elab *e, const Form *call) {
                 if (fat != init) init = fat;
             }
         }
+
+        /* ilp32-tvar-float-payload-truncated: a `^mut` cell takes later
+         * `set!`s of its own type, and an unascribed TVar word has none to
+         * offer them, so the cell is the `ptr<void>` the read used to be
+         * typed.  An immutable binding keeps the whole word. */
+        if (is_mut) init = elab_tvar_word_to_slot(e, init, TY_PTR_VOID);
 
         /* let-bound-generic-call-result-in-generic-truncates: see
          * let_bridge_sig_tyvar_result.  After every init rewrite above, so an
@@ -5856,6 +5866,15 @@ Expr *elab_if(Elab *e, const Form *call) {
             free(lin_before);
             return NULL;
         }
+        /* ilp32-tvar-float-payload-truncated: an arm that is a TVar word
+         * (type_tvar_word) joined with an arm of another type is the
+         * `ptr<void>` the read used to be typed, so the join is what it was.
+         * Two word arms stay a word. */
+        if (type_is_tvar_word(&then_->type) != type_is_tvar_word(&else_->type) &&
+            then_->type.kind != TY_NEVER && else_->type.kind != TY_NEVER) {
+            then_ = elab_tvar_word_to_slot(e, then_, TY_PTR_VOID);
+            else_ = elab_tvar_word_to_slot(e, else_, TY_PTR_VOID);
+        }
         bool *else_states = move_state_capture_current(move_bindings, n_move_bindings);
         UsageState *usage_else = usage_state_capture_current(move_bindings, n_move_bindings);
         bool else_diverges = elab_tail_leaves(else_);
@@ -6739,6 +6758,10 @@ Expr *elab_set(Elab *e, const Form *call) {
     UsageState usage_before_set = b->usage_state;
     Expr *value = elab_form(e, value_form);
     if (!value) return NULL;
+    /* ilp32-tvar-float-payload-truncated: an unascribed TVar word stored into
+     * a cell is the `ptr<void>` the read used to be typed. */
+    if (!type_is_tvar_word(&b->type))
+        value = elab_tvar_word_to_slot(e, value, TY_PTR_VOID);
     /* let-bound-generic-call-result-in-generic-truncates: a `^mut` cell whose
      * init the `let` retyped to the enclosing signature's own `A` takes a later
      * generic-call value through the same bridge, or `(set! y (gid x))` would

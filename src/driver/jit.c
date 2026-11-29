@@ -24,140 +24,9 @@
  * build. */
 #ifdef TUR_HAVE_JIT
 
-#ifdef _WIN32
-/* c2mir carries baked-in system-header paths for Linux and macOS
- * (/usr/include and friends) and nothing for Windows, so on MinGW every
- * `#include <winsock2.h>` in the emitted C fails with "error in opening
- * file" before parsing even starts.  Caller-supplied include_dirs are added
- * to c2mir's SYSTEM header search too, so the fix belongs here, not in MIR:
- * hand it the UCRT include dir of the same toolchain the cc fallback would
- * use, found by walking PATH for cc.exe and taking <bindir>/../include.
- * TUR_JIT_SYS_INCLUDE overrides the probe outright.  Returns false when
- * neither yields a directory -- the engine then fails to open the header and
- * falls back to cc, exactly as before this function existed. */
-static bool jit_win_sys_include_dir(char *out, size_t cap) {
-    const char *env = getenv("TUR_JIT_SYS_INCLUDE");
-    struct stat st;
-    if (env && *env) {
-        snprintf(out, cap, "%s", env);
-        return stat(out, &st) == 0;
-    }
-    const char *path = getenv("PATH");
-    if (!path) return false;
-    while (*path) {
-        const char *sep = strchr(path, ';');
-        size_t len = sep ? (size_t)(sep - path) : strlen(path);
-        if (len > 0 && len < 3800) {
-            char probe[4096];
-            snprintf(probe, sizeof(probe), "%.*s/cc.exe", (int)len, path);
-            if (stat(probe, &st) == 0) {
-                snprintf(out, cap, "%.*s/../include", (int)len, path);
-                return stat(out, &st) == 0;
-            }
-        }
-        if (!sep) break;
-        path = sep + 1;
-    }
-    return false;
-}
-#endif
-
-/* The engine's `#include "hamt.h"` (et al.) include path: the Turmeric tree
- * (dev checkout, walking up from the executable) or the installed SDK.
- * On Windows also the toolchain's system include dir (see
- * jit_win_sys_include_dir).  Fills inc0/inc1/inc2 (caller-owned, >= 4096
- * each) and incs[0..2]; returns the count (0 when nothing was found). */
-static int jit_sdk_include_dirs(char *inc0, size_t cap0,
-                                char *inc1, size_t cap1,
-                                char *inc2, size_t cap2,
-                                const char *incs[3]) {
-    int n = 0;
-    char root[4096] = "";
-    const char *env = getenv("TUR_SDK_ROOT");
-    if (env && *env) {
-        snprintf(root, sizeof(root), "%s/share/turmeric", env);
-        struct stat st;
-        char probe[4200];
-        snprintf(probe, sizeof(probe), "%s/src/runtime/hamt.h", root);
-        if (stat(probe, &st) != 0) snprintf(root, sizeof(root), "%s", env);
-    } else {
-        char exe[4096] = "";
-        if (drv_get_exe_path(exe, sizeof(exe)) == 0) {
-            char dir[4096];
-            drv_dir_of_path(exe, dir, sizeof(dir));
-            for (int d = 0; d < 8; d++) {
-                char probe[4200];
-                struct stat st;
-                snprintf(probe, sizeof(probe), "%s/src/runtime/hamt.h", dir);
-                if (stat(probe, &st) == 0) { snprintf(root, sizeof(root), "%s", dir); break; }
-                snprintf(probe, sizeof(probe),
-                         "%s/share/turmeric/src/runtime/hamt.h", dir);
-                if (stat(probe, &st) == 0) {
-                    snprintf(root, sizeof(root), "%s/share/turmeric", dir);
-                    break;
-                }
-                char *sl = strrchr(dir, '/');
-#ifdef _WIN32
-                /* GetModuleFileName hands back backslashes; a '/'-only split
-                 * ended the walk at depth 0 and the JIT lost hamt.h. */
-                {
-                    char *bs = strrchr(dir, '\\');
-                    if (bs && (!sl || bs > sl)) sl = bs;
-                }
-#endif
-                if (!sl || sl == dir) break;
-                *sl = '\0';
-            }
-        }
-    }
-    if (root[0]) {
-        snprintf(inc0, cap0, "%s/src", root);
-        snprintf(inc1, cap1, "%s/src/runtime", root);
-        incs[n++] = inc0;
-        incs[n++] = inc1;
-    }
-#ifdef _WIN32
-    if (jit_win_sys_include_dir(inc2, cap2)) {
-        incs[n++] = inc2;
-    }
-#else
-    (void)inc2; (void)cap2;
-#endif
-    return n;
-}
-
-/* jit-ignores-spice-c-includes: the SDK dirs plus the `:c-includes` of the
- * spice enclosing `probe` (and its deps), the -I set `tur build`/`tur run`
- * hand cc (drv_collect_build_aux).  `*owned` holds the spice dirs; free them
- * with jit_free_include_dirs once c2mir is done.  Returns the count. */
-static int jit_include_dirs_for(const char *probe, const char *const *sdk,
-                                int n_sdk, const char ***out, char ***owned,
-                                int *n_owned) {
-    *owned = NULL;
-    *n_owned = 0;
-    if (probe && strcmp(probe, "-") != 0) {
-        Buf cmk, auxi, auxs;
-        buf_init(&cmk); buf_init(&auxi); buf_init(&auxs);
-        drv_collect_build_aux(probe, &cmk, &auxi, &auxs, NULL);
-        if (auxi.len > 0) *n_owned = drv_include_flag_dirs(auxi.data, owned);
-        buf_free(&cmk); buf_free(&auxi); buf_free(&auxs);
-    }
-    const char **all = (const char **)malloc(((size_t)n_sdk + (size_t)*n_owned + 1)
-                                             * sizeof(char *));
-    int n = 0;
-    if (all) {
-        for (int k = 0; k < n_sdk; k++) all[n++] = sdk[k];
-        for (int k = 0; k < *n_owned; k++) all[n++] = (*owned)[k];
-    }
-    *out = all;
-    return n;
-}
-
-static void jit_free_include_dirs(const char **all, char **owned, int n_owned) {
-    for (int k = 0; k < n_owned; k++) free(owned[k]);
-    free(owned);
-    free((void *)all);
-}
+/* The include-dir helpers and the split-preamble image compile live in
+ * driver/jit_image.c: libturi carries that file, so an embedder reaches the
+ * same code through tur_jit_compile_turmeric. */
 
 /* J1 (docs/archive/jit-engine-plan.md section 3.2): `tur jit <file>` --
  * compile and execute in process via c2mir + MIR-gen, no cc subprocess, no
@@ -183,6 +52,11 @@ int cmd_jit(int argc, char **argv) {
      * instead of averaging it in.  The JIT knows both numbers exactly;
      * recovering them from outside is guesswork. */
     const char *timing_json = NULL;
+    /* --capture-sysroot <file>: write a sysroot pack of this machine's system
+     * headers and exit (tur_jit_sysroot_capture, jit_engine.h).  The pack is
+     * what lets the engine compile on a machine that has no C toolchain:
+     * TUR_JIT_SYSROOT=<file> there.  It takes no input file. */
+    const char *capture_sysroot = NULL;
     int passthrough_start = -1;
     int scan_end = argc;
     for (int i = 2; i < argc; i++)
@@ -201,12 +75,37 @@ int cmd_jit(int argc, char **argv) {
             timing_json = argv[i] + 14;
             continue;
         }
+        if (strcmp(argv[i], "--capture-sysroot") == 0 && i + 1 < scan_end) {
+            capture_sysroot = argv[++i];
+            continue;
+        }
+        if (strncmp(argv[i], "--capture-sysroot=", 18) == 0) {
+            capture_sysroot = argv[i] + 18;
+            continue;
+        }
         if (argv[i][0] != '-' && !input) input = argv[i];
+    }
+    if (capture_sysroot) {
+        free(user_inc);
+        if (!*capture_sysroot) {
+            fprintf(stderr, "tur jit: --capture-sysroot needs a file to write\n");
+            return 2;
+        }
+        char err[512] = "";
+        int n = 0;
+        if (tur_jit_sysroot_capture(capture_sysroot, NULL, 0, &n, err, sizeof err) != 0) {
+            fprintf(stderr, "tur jit: cannot capture a sysroot pack: %s\n", err);
+            return 1;
+        }
+        printf("%s: %d system headers for %s\n", capture_sysroot, n,
+               tur_jit_sysroot_target());
+        return 0;
     }
     for (int i = 2; i < argc; i++)
         if (strcmp(argv[i], "--") == 0) { passthrough_start = i + 1; break; }
     if (!input) {
-        fprintf(stderr, "usage: tur jit [-I <dir>...] <file> [-- <args>...]\n");
+        fprintf(stderr, "usage: tur jit [-I <dir>...] <file> [-- <args>...]\n"
+                        "       tur jit --capture-sysroot <pack>\n");
         free(user_inc);
         return 2;
     }
@@ -609,67 +508,6 @@ static int repl_jit_shadow_entry(const char *src, const char *link) {
 #endif
 }
 
-/* The image compile the REPL's two in-process builds share (the spice
- * build below, and C1's inline-C defns): swap in the S2 split preamble when
- * its hash matches, compile, and on a failed split attempt retry with the
- * full preamble -- the same ladder as cmd_jit, because the full TU is
- * self-contained against a hole the hash guard cannot see.
- *
- * `prune` drops what nothing live names, as cmd_jit does
- * (src/compiler/jit_prune.h).  Only for a TU whose every entry point is a
- * non-static definition: a static export the manifest names but nothing in the
- * TU calls would be dropped.  The spice build passes false for that reason;
- * C1's one function is reached through its non-static __ffi shim. */
-static int repl_jit_compile_image(Buf *csrc, const char *autolink, bool prune,
-                                  const char *probe, TurJitImage **out) {
-    Buf split_src;
-    buf_init(&split_src);
-    bool split_used = jit_try_split_preamble(csrc, &split_src);
-    bool reduced_used = split_used;
-    if (prune) {
-        JitPruneStats ps;
-        memset(&ps, 0, sizeof ps);
-        if (split_used) {
-            (void)jit_prune_split_source(&split_src, &ps);
-        } else {
-            buf_write(&split_src, csrc->data, csrc->len);
-            if (jit_prune_full_source(&split_src, &ps)) {
-                reduced_used = true;
-            } else {
-                buf_free(&split_src);
-                buf_init(&split_src);
-            }
-        }
-    }
-
-    static char jinc0[4096], jinc1[4096], jinc2[4096];
-    const char *jsdk[3];
-    int n_jsdk = jit_sdk_include_dirs(jinc0, sizeof(jinc0),
-                                      jinc1, sizeof(jinc1),
-                                      jinc2, sizeof(jinc2), jsdk);
-    /* `probe` (a spice's build.tur) adds that spice's :c-includes, which a
-     * reload of a spice whose inline C includes its own headers needs. */
-    const char **jincs = NULL;
-    char **jspice = NULL;
-    int n_jspice = 0;
-    int n_jincs = jit_include_dirs_for(probe, jsdk, n_jsdk, &jincs,
-                                       &jspice, &n_jspice);
-
-    const Buf *use = reduced_used ? &split_src : csrc;
-    int jrc = tur_jit_compile_image(use->data, use->len, autolink,
-                                    jincs, n_jincs, out);
-    if (jrc != TUR_JIT_OK && reduced_used) {
-        fprintf(stderr,
-                "tur: warning: TUR-W0071: split-runtime path failed; "
-                "retrying with the full preamble\n");
-        jrc = tur_jit_compile_image(csrc->data, csrc->len, autolink,
-                                    jincs, n_jincs, out);
-    }
-    jit_free_include_dirs(jincs, jspice, n_jspice);
-    buf_free(&split_src);
-    return jrc;
-}
-
 static int repl_jit_build(const char *build_dir, void **out_image,
                           char **out_manifest) {
     *out_image = NULL;
@@ -730,111 +568,43 @@ static int repl_jit_build(const char *build_dir, void **out_image,
     buf_free(&root_src);
     if (rc != 0) return -1;
 
-    /* Compile the whole spice as one TU, capturing the exports manifest
-     * from the same program.  Same emission posture as cmd_jit -- which
-     * means COMPILED-mode elaboration: the REPL process runs with
-     * g_interpret_mode=true (turi_env_new sets it), and inheriting that
-     * here would select `#?(:turi ...)` branches into native code and
-     * demote unknown names from hard errors to W0040 runtime-dispatch
-     * warnings.  The subprocess build never saw the flag; clear it for
-     * exactly the compile. */
-    refine_discharge_reset();
-    bool saved_efl = g_emit_for_link;
-    bool saved_interp = g_interpret_mode;
-    g_emit_for_link = true;
-    g_interpret_mode = false;
-    Buf csrc, manifest;
-    buf_init(&csrc);
-    buf_init(&manifest);
+    /* Compile the whole spice as one TU, capturing the exports manifest from
+     * the same program: tur_jit_compile_turmeric (driver/jit_image.c), which
+     * is this function's old body made callable by any libturi host.  The
+     * spice's build.tur goes along for its link flags and :c-includes. */
+    char probe[4400];
+    snprintf(probe, sizeof(probe), "%s/build.tur", rootd);
     const char *incs[1] = { shadow };
-    g_manifest_sink = &manifest;
-    g_emit_ffi_export_shims = true;   /* high-arity exports need __ffi shims */
-    rc = compile_to_c(root_file, &csrc, incs, 1, NULL, 0);
-    g_emit_ffi_export_shims = false;
-    g_manifest_sink = NULL;
-    g_emit_for_link = saved_efl;
-    g_interpret_mode = saved_interp;
-    if (rc != 0) {
+    TurJitTurmericOptions opts = {0};
+    opts.include_dirs = incs;
+    opts.n_include_dirs = 1;
+    opts.spice_manifest = probe;
+    TurJitImage *img = NULL;
+    char *manifest = NULL;
+    int jrc = tur_jit_compile_turmeric(root_file, &opts, &img, &manifest);
+    if (jrc == TUR_JIT_ERR_FRONT) {
         /* Same actionable wording as the subprocess path (run_build): the
          * user story -- fix the source, (reload) -- is identical. */
         fprintf(stderr,
                 "tur repl: spice rebuild failed; fix the error above, then "
                 "type (reload) at the prompt to retry.\n");
-        buf_free(&csrc);
-        buf_free(&manifest);
         return -1;
     }
-    hoist_tur_include_directives(&csrc);
-    Buf autolink;
-    buf_init(&autolink);
-    if (!scan_autolink_markers(&csrc, &autolink)) {
-        buf_free(&csrc); buf_free(&autolink); buf_free(&manifest); return -1;
+    if (jrc == TUR_JIT_ERR_UNSUPPORTED) {
+        fprintf(stderr,
+                "tur repl: jit: this spice vendors C sources "
+                "(:c-sources), which the in-process engine cannot "
+                "link; using the subprocess build instead.\n");
+        return -1;
     }
-
-    /* ffi-spices-integration-plan S1: the subprocess build injects the
-     * spice's cmake-dep and :link-libs flags into cc's link line; the
-     * in-process image's equivalent is the autolink string, whose -L/-l
-     * entries jit_load_autolink dlopens RTLD_GLOBAL before MIR_link
-     * resolves.  Without this, a spice that declares its C dependency the
-     * recommended way (:cmake-deps / :link-libs, no __tur_autolink__
-     * marker anywhere) compiled fine in-process and then failed to resolve
-     * the library's symbols.  Vendored :c-sources cannot be MIR-linked
-     * in-process at all -- fail the hook so the loader falls back to the
-     * subprocess path, which compiles them into the .so. */
-    {
-        Buf cmk, auxi, auxs;
-        buf_init(&cmk);
-        buf_init(&auxi);
-        buf_init(&auxs);
-        char probe[4400];
-        snprintf(probe, sizeof(probe), "%s/build.tur", rootd);
-        drv_collect_build_aux(probe, &cmk, &auxi, &auxs, NULL);
-        bool have_aux_sources = auxs.len > 0;
-        if (cmk.len > 0) {
-            if (autolink.len > 0) {
-                /* scan_autolink_markers NUL-terminated it; reopen. */
-                autolink.len--;
-            }
-            buf_write(&autolink, cmk.data, cmk.len);
-            buf_putc(&autolink, '\0');
-        }
-        buf_free(&cmk);
-        buf_free(&auxi);
-        buf_free(&auxs);
-        if (have_aux_sources) {
-            fprintf(stderr,
-                    "tur repl: jit: this spice vendors C sources "
-                    "(:c-sources), which the in-process engine cannot "
-                    "link; using the subprocess build instead.\n");
-            buf_free(&csrc);
-            buf_free(&autolink);
-            buf_free(&manifest);
-            return -1;
-        }
-    }
-
-    /* S2: same hash-gated preamble swap as cmd_jit -- a REPL reload is
-     * exactly the loop the split exists for. */
-    TurJitImage *img = NULL;
-    char img_probe[4400];
-    snprintf(img_probe, sizeof(img_probe), "%s/build.tur", rootd);
-    int jrc = repl_jit_compile_image(&csrc,
-                                     autolink.len ? autolink.data : NULL,
-                                     /*prune=*/false, img_probe, &img);
-    buf_free(&csrc);
-    buf_free(&autolink);
     if (jrc != TUR_JIT_OK) {
         fprintf(stderr,
                 "tur repl: jit: engine could not %s the spice; fix the "
                 "error above and type (reload) to retry.\n",
                 jrc == TUR_JIT_ERR_COMPILE ? "compile" : "link");
-        buf_free(&manifest);
         return -1;
     }
-
-    buf_putc(&manifest, '\0');
-    *out_manifest = strdup(manifest.data);
-    buf_free(&manifest);
+    *out_manifest = manifest;
     *out_image = img;
     return 0;
 }
@@ -938,7 +708,7 @@ static int repl_inline_c_jit_build_here(const char *name, const char *src,
         bool was_quiet = tur_jit_set_quiet_warnings(true);
         if (!scan_autolink_markers(&csrc, &autolink)) {
             rc = -1;
-        } else if (repl_jit_compile_image(&csrc,
+        } else if (jit_compile_image_split(&csrc,
                                           autolink.len ? autolink.data : NULL,
                                           /*prune=*/true, NULL, &img) != TUR_JIT_OK) {
             rc = -1;

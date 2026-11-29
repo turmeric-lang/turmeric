@@ -1790,14 +1790,14 @@ static void tur_existential_drop_byval(void *value) {
 typedef struct { int32_t __state; void *(*__next_fn)(void *); } __tur_gen_hdr_t;
 /* STM types (TL2) */
 typedef void *(*stm_fn_t)(void *env);
-typedef struct TVar { void *value; uint64_t version; } TVar;
+typedef struct TVar { int64_t value; uint64_t version; } TVar;
 typedef struct STM_Transaction STM_Transaction;
 struct STM_Transaction {
     TVar *read_set[256];
     uint64_t read_versions[256];
     int read_count;
     TVar *write_set[128];
-    void *new_values[128];
+    int64_t new_values[128];
     int write_count;
     uint64_t read_stamp;
     bool retry_requested;
@@ -1840,7 +1840,7 @@ STM_Transaction *tur_stm_new_transaction(void) {
     STM_Transaction *tx = calloc(1, sizeof(STM_Transaction));
     return tx;
 }
-TVar *tur_tvar_new(void *type, void *initial_value) {
+TVar *tur_tvar_new(void *type, int64_t initial_value) {
     (void)type; /* unused in emitted code */
     __stm_ensure_init();
     TVar *tv = malloc(sizeof(TVar));
@@ -1848,15 +1848,15 @@ TVar *tur_tvar_new(void *type, void *initial_value) {
     TUR_ATOMIC_STORE_U64(&tv->version, (uint64_t)0, __ATOMIC_RELEASE);
     return tv;
 }
-void *tur_tvar_read(STM_Transaction *tx, TVar *tv) {
+int64_t tur_tvar_read(STM_Transaction *tx, TVar *tv) {
     for (int i = 0; i < tx->write_count; i++) {
         if (tx->write_set[i] == tv) return tx->new_values[i];
     }
     uint64_t v1 = TUR_ATOMIC_LOAD_U64(&tv->version, __ATOMIC_ACQUIRE);
-    if ((v1 & 1u) || v1 > tx->read_stamp) { tx->aborted = true; return NULL; }
-    void *val = TUR_ATOMIC_LOAD_PTR(&tv->value, __ATOMIC_ACQUIRE);
+    if ((v1 & 1u) || v1 > tx->read_stamp) { tx->aborted = true; return 0; }
+    int64_t val = (int64_t)TUR_ATOMIC_LOAD_U64((uint64_t *)&tv->value, __ATOMIC_ACQUIRE);
     uint64_t v2 = TUR_ATOMIC_LOAD_U64(&tv->version, __ATOMIC_ACQUIRE);
-    if (v1 != v2) { tx->aborted = true; return NULL; }
+    if (v1 != v2) { tx->aborted = true; return 0; }
     if (tx->read_count < 256) {
         int seen = 0;
         for (int i = 0; i < tx->read_count; i++) {
@@ -1869,7 +1869,7 @@ void *tur_tvar_read(STM_Transaction *tx, TVar *tv) {
     }
     return val;
 }
-void tur_tvar_write(STM_Transaction *tx, TVar *tv, void *value) {
+void tur_tvar_write(STM_Transaction *tx, TVar *tv, int64_t value) {
     for (int i = 0; i < tx->write_count; i++) {
         if (tx->write_set[i] == tv) { tx->new_values[i] = value; return; }
     }
@@ -1880,12 +1880,12 @@ void tur_tvar_write(STM_Transaction *tx, TVar *tv, void *value) {
         tx->new_values[tx->write_count++] = value;
     }
 }
-void *tur_tvar_swap(STM_Transaction *tx, TVar *tv, void *new_value) {
-    void *old_value = tur_tvar_read(tx, tv);
+int64_t tur_tvar_swap(STM_Transaction *tx, TVar *tv, int64_t new_value) {
+    int64_t old_value = tur_tvar_read(tx, tv);
     tur_tvar_write(tx, tv, new_value);
     return old_value;
 }
-bool tur_tvar_cas(STM_Transaction *tx, TVar *tv, void *old_value, void *new_value) {
+bool tur_tvar_cas(STM_Transaction *tx, TVar *tv, int64_t old_value, int64_t new_value) {
     if (tur_tvar_read(tx, tv) == old_value) {
         tur_tvar_write(tx, tv, new_value);
         return true;
@@ -1926,7 +1926,7 @@ bool tur_stm_commit(STM_Transaction *tx) {
         TVar *tv = tx->write_set[i];
         uint64_t locked = TUR_ATOMIC_LOAD_U64(&tv->version, __ATOMIC_RELAXED) | 1u;
         TUR_ATOMIC_STORE_U64(&tv->version, locked, __ATOMIC_RELEASE);
-        TUR_ATOMIC_STORE_PTR(&tv->value, tx->new_values[i], __ATOMIC_RELEASE);
+        TUR_ATOMIC_STORE_U64((uint64_t *)&tv->value, (uint64_t)tx->new_values[i], __ATOMIC_RELEASE);
         TUR_ATOMIC_STORE_U64(&tv->version, wv, __ATOMIC_RELEASE);
     }
     tx->committed = true;
@@ -1972,7 +1972,7 @@ static bool __tur_stm_park(STM_Transaction *tx) {
     pthread_mutex_unlock(&__stm_state.retry_lock);
     return true;
 }
-void *tur_atomically(void *(*fn)(void *), void *env) {
+int64_t tur_atomically(void *(*fn)(void *), void *env) {
     STM_Transaction *tx = tur_stm_new_transaction();
     STM_Transaction *prev = tur_stm_current_tx();
     while (1) {
@@ -1985,7 +1985,7 @@ void *tur_atomically(void *(*fn)(void *), void *env) {
         fn(env);
         if (tx->retry_requested) {
             tur_stm_set_current_tx(prev);
-            if (!__tur_stm_park(tx)) { free(tx); return NULL; }
+            if (!__tur_stm_park(tx)) { free(tx); return 0; }
             continue;
         }
         if (tx->aborted) {
@@ -1994,7 +1994,7 @@ void *tur_atomically(void *(*fn)(void *), void *env) {
         }
         if (tur_stm_commit(tx)) {
             tur_stm_set_current_tx(prev);
-            void *ret = tx->write_count > 0 ? tx->new_values[tx->write_count - 1] : NULL;
+            int64_t ret = tx->write_count > 0 ? tx->new_values[tx->write_count - 1] : 0;
             free(tx);
             return ret;
         }

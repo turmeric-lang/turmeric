@@ -1,0 +1,1 @@
+the interpreter cannot run a ^multishot resume through a native higher-order call (list-map): its handler falls back to the single-shot fiber runtime

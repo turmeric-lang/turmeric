@@ -16779,14 +16779,19 @@ static void emit_runtime_preamble(Buf *out, const Expr *program, bool shared) {
     /* Inline STM runtime - TL2 (Transactional Locking II) */
     buf_puts(out, "/* STM types (TL2) */\n");
     buf_puts(out, "typedef void *(*stm_fn_t)(void *env);\n");
-    buf_puts(out, "typedef struct TVar { void *value; uint64_t version; } TVar;\n");
+    /* ilp32-tvar-float-payload-truncated: a TVar's value is one 64-bit WORD
+     * -- an int, a double's bits, a pointer widened through intptr_t -- the
+     * carrier every other word slot uses.  It was a `void *`, which on a
+     * 4-byte-pointer target (wasm32) kept the low half of the word, so a
+     * float read back as 0.  Natively (LP64) the layout is unchanged. */
+    buf_puts(out, "typedef struct TVar { int64_t value; uint64_t version; } TVar;\n");
     buf_puts(out, "typedef struct STM_Transaction STM_Transaction;\n");
     buf_puts(out, "struct STM_Transaction {\n");
     buf_puts(out, "    TVar *read_set[256];\n");
     buf_puts(out, "    uint64_t read_versions[256];\n");
     buf_puts(out, "    int read_count;\n");
     buf_puts(out, "    TVar *write_set[128];\n");
-    buf_puts(out, "    void *new_values[128];\n");
+    buf_puts(out, "    int64_t new_values[128];\n");
     buf_puts(out, "    int write_count;\n");
     buf_puts(out, "    uint64_t read_stamp;\n");
     buf_puts(out, "    bool retry_requested;\n");
@@ -16827,7 +16832,7 @@ static void emit_runtime_preamble(Buf *out, const Expr *program, bool shared) {
     buf_puts(out, "    STM_Transaction *tx = calloc(1, sizeof(STM_Transaction));\n");
     buf_puts(out, "    return tx;\n");
     buf_puts(out, "}\n");
-    buf_printf(out, "%sTVar *tur_tvar_new(void *type, void *initial_value) {\n", rt_fn);
+    buf_printf(out, "%sTVar *tur_tvar_new(void *type, int64_t initial_value) {\n", rt_fn);
     buf_puts(out, "    (void)type; /* unused in emitted code */\n");
     buf_puts(out, "    __stm_ensure_init();\n");
     buf_puts(out, "    TVar *tv = malloc(sizeof(TVar));\n");
@@ -16836,15 +16841,15 @@ static void emit_runtime_preamble(Buf *out, const Expr *program, bool shared) {
     buf_puts(out, "    return tv;\n");
     buf_puts(out, "}\n");
     /* TL2 lock-free read: snapshot version, load value, re-check version. */
-    buf_printf(out, "%svoid *tur_tvar_read(STM_Transaction *tx, TVar *tv) {\n", rt_fn);
+    buf_printf(out, "%sint64_t tur_tvar_read(STM_Transaction *tx, TVar *tv) {\n", rt_fn);
     buf_puts(out, "    for (int i = 0; i < tx->write_count; i++) {\n");
     buf_puts(out, "        if (tx->write_set[i] == tv) return tx->new_values[i];\n");
     buf_puts(out, "    }\n");
     buf_puts(out, "    uint64_t v1 = TUR_ATOMIC_LOAD_U64(&tv->version, __ATOMIC_ACQUIRE);\n");
-    buf_puts(out, "    if ((v1 & 1u) || v1 > tx->read_stamp) { tx->aborted = true; return NULL; }\n");
-    buf_puts(out, "    void *val = TUR_ATOMIC_LOAD_PTR(&tv->value, __ATOMIC_ACQUIRE);\n");
+    buf_puts(out, "    if ((v1 & 1u) || v1 > tx->read_stamp) { tx->aborted = true; return 0; }\n");
+    buf_puts(out, "    int64_t val = (int64_t)TUR_ATOMIC_LOAD_U64((uint64_t *)&tv->value, __ATOMIC_ACQUIRE);\n");
     buf_puts(out, "    uint64_t v2 = TUR_ATOMIC_LOAD_U64(&tv->version, __ATOMIC_ACQUIRE);\n");
-    buf_puts(out, "    if (v1 != v2) { tx->aborted = true; return NULL; }\n");
+    buf_puts(out, "    if (v1 != v2) { tx->aborted = true; return 0; }\n");
     buf_puts(out, "    if (tx->read_count < 256) {\n");
     buf_puts(out, "        int seen = 0;\n");
     buf_puts(out, "        for (int i = 0; i < tx->read_count; i++) {\n");
@@ -16857,7 +16862,7 @@ static void emit_runtime_preamble(Buf *out, const Expr *program, bool shared) {
     buf_puts(out, "    }\n");
     buf_puts(out, "    return val;\n");
     buf_puts(out, "}\n");
-    buf_printf(out, "%svoid tur_tvar_write(STM_Transaction *tx, TVar *tv, void *value) {\n", rt_fn);
+    buf_printf(out, "%svoid tur_tvar_write(STM_Transaction *tx, TVar *tv, int64_t value) {\n", rt_fn);
     buf_puts(out, "    for (int i = 0; i < tx->write_count; i++) {\n");
     buf_puts(out, "        if (tx->write_set[i] == tv) { tx->new_values[i] = value; return; }\n");
     buf_puts(out, "    }\n");
@@ -16869,13 +16874,15 @@ static void emit_runtime_preamble(Buf *out, const Expr *program, bool shared) {
     buf_puts(out, "    }\n");
     buf_puts(out, "}\n");
     /* swap: read current (log-aware), write new, return old. */
-    buf_printf(out, "%svoid *tur_tvar_swap(STM_Transaction *tx, TVar *tv, void *new_value) {\n", rt_fn);
-    buf_puts(out, "    void *old_value = tur_tvar_read(tx, tv);\n");
+    buf_printf(out, "%sint64_t tur_tvar_swap(STM_Transaction *tx, TVar *tv, int64_t new_value) {\n", rt_fn);
+    buf_puts(out, "    int64_t old_value = tur_tvar_read(tx, tv);\n");
     buf_puts(out, "    tur_tvar_write(tx, tv, new_value);\n");
     buf_puts(out, "    return old_value;\n");
     buf_puts(out, "}\n");
-    /* cas: if current (log-aware) == expected, write new and return true. */
-    buf_printf(out, "%sbool tur_tvar_cas(STM_Transaction *tx, TVar *tv, void *old_value, void *new_value) {\n", rt_fn);
+    /* cas: if current (log-aware) == expected, write new and return true.
+     * The compare is of the whole 64-bit word, so two floats whose low halves
+     * agree are still told apart on wasm32. */
+    buf_printf(out, "%sbool tur_tvar_cas(STM_Transaction *tx, TVar *tv, int64_t old_value, int64_t new_value) {\n", rt_fn);
     buf_puts(out, "    if (tur_tvar_read(tx, tv) == old_value) {\n");
     buf_puts(out, "        tur_tvar_write(tx, tv, new_value);\n");
     buf_puts(out, "        return true;\n");
@@ -16918,7 +16925,7 @@ static void emit_runtime_preamble(Buf *out, const Expr *program, bool shared) {
     buf_puts(out, "        TVar *tv = tx->write_set[i];\n");
     buf_puts(out, "        uint64_t locked = TUR_ATOMIC_LOAD_U64(&tv->version, __ATOMIC_RELAXED) | 1u;\n");
     buf_puts(out, "        TUR_ATOMIC_STORE_U64(&tv->version, locked, __ATOMIC_RELEASE);\n");
-    buf_puts(out, "        TUR_ATOMIC_STORE_PTR(&tv->value, tx->new_values[i], __ATOMIC_RELEASE);\n");
+    buf_puts(out, "        TUR_ATOMIC_STORE_U64((uint64_t *)&tv->value, (uint64_t)tx->new_values[i], __ATOMIC_RELEASE);\n");
     buf_puts(out, "        TUR_ATOMIC_STORE_U64(&tv->version, wv, __ATOMIC_RELEASE);\n");
     buf_puts(out, "    }\n");
     buf_puts(out, "    tx->committed = true;\n");
@@ -16970,7 +16977,7 @@ static void emit_runtime_preamble(Buf *out, const Expr *program, bool shared) {
     buf_puts(out, "    pthread_mutex_unlock(&__stm_state.retry_lock);\n");
     buf_puts(out, "    return true;\n");
     buf_puts(out, "}\n");
-    buf_printf(out, "%svoid *tur_atomically(void *(*fn)(void *), void *env) {\n", rt_fn);
+    buf_printf(out, "%sint64_t tur_atomically(void *(*fn)(void *), void *env) {\n", rt_fn);
     buf_puts(out, "    STM_Transaction *tx = tur_stm_new_transaction();\n");
     buf_puts(out, "    STM_Transaction *prev = tur_stm_current_tx();\n");
     buf_puts(out, "    while (1) {\n");
@@ -16983,7 +16990,7 @@ static void emit_runtime_preamble(Buf *out, const Expr *program, bool shared) {
     buf_puts(out, "        fn(env);\n");
     buf_puts(out, "        if (tx->retry_requested) {\n");
     buf_puts(out, "            tur_stm_set_current_tx(prev);\n");
-    buf_puts(out, "            if (!__tur_stm_park(tx)) { free(tx); return NULL; }\n");
+    buf_puts(out, "            if (!__tur_stm_park(tx)) { free(tx); return 0; }\n");
     buf_puts(out, "            continue;\n");
     buf_puts(out, "        }\n");
     buf_puts(out, "        if (tx->aborted) {\n");
@@ -16992,7 +16999,7 @@ static void emit_runtime_preamble(Buf *out, const Expr *program, bool shared) {
     buf_puts(out, "        }\n");
     buf_puts(out, "        if (tur_stm_commit(tx)) {\n");
     buf_puts(out, "            tur_stm_set_current_tx(prev);\n");
-    buf_puts(out, "            void *ret = tx->write_count > 0 ? tx->new_values[tx->write_count - 1] : NULL;\n");
+    buf_puts(out, "            int64_t ret = tx->write_count > 0 ? tx->new_values[tx->write_count - 1] : 0;\n");
     buf_puts(out, "            free(tx);\n");
     buf_puts(out, "            return ret;\n");
     buf_puts(out, "        }\n");
@@ -23778,6 +23785,8 @@ static int emit_exports_manifest_inner(Buf *out, const Expr *program) {
                 buf_puts(out, ":record");
             else if (pcls == 'c')
                 buf_puts(out, ":fn");   /* a callback: see ffi_cb_param_supported */
+            else if (pcls == 'V')
+                buf_puts(out, ":vec");  /* a (Vec T): see ffi_vec_elem_supported */
             else
                 buf_puts(out, manifest_type_tag(fd->param_types[j].kind));
         }
@@ -23787,8 +23796,11 @@ static int emit_exports_manifest_inner(Buf *out, const Expr *program) {
         }
         buf_puts(out, ") -> ");
         TypeKind ret = e->type.as.fn.result_kind;
-        if (ffi_shim_class_for_type(ffi_shim_result_type(e, fd), true) == 's')
+        char rcls = ffi_shim_class_for_type(ffi_shim_result_type(e, fd), true);
+        if (rcls == 's')
             buf_puts(out, ":record");
+        else if (rcls == 'V')
+            buf_puts(out, ":vec");
         else
             buf_puts(out, manifest_type_tag(ret));
         buf_putc(out, '\n');
@@ -23858,8 +23870,115 @@ static const Type *ffi_shim_result_type(const Expr *e, const FnDef *fd) {
     return &fd->return_type;
 }
 
+/* plot-typed-api-has-no-ffi-shim: the element type of a `(Vec T)` slot, or
+ * false when `t` is not one.  Vec is stdlib's `^heap` header struct; the name
+ * test is the emitter's own (region_def_is_malloc_collection). */
+static bool ffi_vec_elem_type(const Type *t, Type *elem) {
+    if (!t || t->kind != TY_APP) return false;
+    AdtDef *def = NULL;
+    Type args[16];
+    uint8_t n = 0;
+    if (!type_extract_adt_app(t, &def, args, &n) || !def || !def->name ||
+        !def->is_heap || n != 1 || strcmp(def->name, "Vec") != 0)
+        return false;
+    if (elem) *elem = args[0];
+    return true;
+}
+
+/* plot-typed-api-has-no-ffi-shim: the element types a `(Vec T)` slot can
+ * carry across the FFI, as the host reads or rebuilds them cell by cell (the
+ * TurFfiValSpec marshaller in src/turi/ffi_thunk.c):
+ *   - a word the host's own vec already stores the way compiled code reads
+ *     it -- an int, a pointer, an opaque handle, an existential package, a
+ *     double's bits, a cstr, a bool;
+ *   - a float32, whose compiled cell is the float's 32 bits (the host's is a
+ *     double): converted;
+ *   - a by-value record, which compiled code keeps as a malloc'd box per
+ *     cell (container_elem_form CE_BOX), and whose own vec fields follow
+ *     these rules too (ffi_record_vec_fields_ok);
+ *   - another vec, by these rules;
+ *   - in a PARAMETER's vec only (`allow_fn`), a function compiled code calls
+ *     through the fat protocol -- the callback signatures a `:fn` slot takes
+ *     -- which the host wraps in a box around the slot's trampoline.  Not in
+ *     a result, a nested vec or a record: the host could not call a function
+ *     compiled code made.
+ * The depth bound stops a type that holds itself (`Node [kids : (Vec Node)]`)
+ * from recursing for ever; nothing on the v1 line nests eight deep. */
+#define FFI_VAL_MAX_DEPTH 8
+
+static char ffi_shim_class_for_type_d(const Type *t, bool is_return, int depth);
+static bool ffi_cb_sig_supported(const Type *pty);
+
+static bool ffi_vec_elem_supported(Type elem, bool allow_fn, int depth) {
+    if (depth > FFI_VAL_MAX_DEPTH) return false;
+    Type inner;
+    if (ffi_vec_elem_type(&elem, &inner))
+        return ffi_vec_elem_supported(inner, false, depth + 1);
+    if (elem.kind == TY_FN)
+        return allow_fn && !elem.as.fn.cfnptr && !elem.as.fn.is_variadic &&
+               repr_of(&elem, REPR_POS_CONTAINER_ELEM) == REPR_FAT_HANDLE &&
+               ffi_cb_sig_supported(&elem);
+    if (elem.kind == TY_FLOAT32) return container_elem_form(elem) == CE_WORD;
+    char c = ffi_shim_class_for_type_d(&elem, /*is_return=*/false, depth + 1);
+    if (c == 's') return container_elem_form(elem) == CE_BOX;
+    if (c == 'f') return container_elem_form(elem) == CE_WORD;
+    if (c == 'i') return container_elem_form(elem) == CE_WORD;
+    return false;
+}
+
+/* A record's `(Vec T)` fields cross with the record -- its C bytes hold the
+ * vec's pointer word, which the host marshals as it does a vec slot -- so a
+ * field's vec must be one a slot could carry (no functions).  That holds for
+ * a record nested in it by value too (linalg's `lufac` holds two `mat`s, each
+ * with a `(Vec float)`), down to the four levels of field path the host
+ * records (TUR_FFI_FIELD_PATH_MAX); `level` counts them. */
+#define FFI_FIELD_PATH_MAX 4
+static bool ffi_record_vec_fields_ok(const AdtDef *def, int level, int depth) {
+    if (!def || depth > FFI_VAL_MAX_DEPTH || def->n_ctors < 1) return false;
+    const CtorDef *ct = def->ctors[0];
+    for (uint32_t i = 0; i < ct->n_fields; i++) {
+        const CtorField *f = &ct->fields[i];
+        Type ft = f->full_type ? *f->full_type : emit_type_from_kind(f->kind);
+        Type el;
+        if (ffi_vec_elem_type(&ft, &el)) {
+            if (level >= FFI_FIELD_PATH_MAX ||
+                !ffi_vec_elem_supported(el, false, depth + 1))
+                return false;
+            continue;
+        }
+        const AdtDef *fd = ft.kind == TY_ADT ? ft.as.adt_.def
+                         : ft.kind == TY_APP ? type_adt_app_def(&ft) : NULL;
+        if (fd && !fd->is_heap && !fd->is_opaque && adt_is_byvalue_product(fd) &&
+            !ffi_record_vec_fields_ok(fd, level + 1, depth + 1))
+            return false;
+    }
+    return true;
+}
+
 static char ffi_shim_class_for_type(const Type *t, bool is_return) {
+    return ffi_shim_class_for_type_d(t, is_return, 0);
+}
+
+static char ffi_shim_class_for_type_d(const Type *t, bool is_return, int depth) {
     if (!t) return '?';
+    /* plot-typed-api-has-no-ffi-shim: an existential package --
+     * `AnyRenderer`, `(exists [a] [(Renderer a)] a)` -- is a heap-boxed
+     * (value, dict) pair whose only C spelling is its `void *` (repr_of
+     * REPR_HEAP_PTR), so it rides the int-register class as an opaque handle
+     * does.  The host gets the compiled box and hands it back; its own packs
+     * are not that box, so an interpreted `open` of one is wrong
+     * (docs/reported/interp-open-of-compiled-existential-is-silent.md). */
+    if (t->kind == TY_EXISTS) return 'i';
+    /* A `(Vec T)` of a supported element: class 'V', the vec pointer word in
+     * C.  The shim casts it exactly as it does an 'i' slot; what differs is
+     * the host's side, which marshals the cells by T (spelled :vec in the
+     * manifest; the module's own defn says which T). */
+    {
+        Type elem;
+        if (ffi_vec_elem_type(t, &elem))
+            return ffi_vec_elem_supported(elem, !is_return && depth == 0, depth)
+                 ? 'V' : '?';
+    }
     const AdtDef *def = t->kind == TY_ADT ? t->as.adt_.def
                       : t->kind == TY_APP ? type_adt_app_def(t)
                                           : NULL;
@@ -23872,7 +23991,7 @@ static char ffi_shim_class_for_type(const Type *t, bool is_return) {
      * *out_i names.  Spelled :record in the manifest. */
     if (t->kind == TY_ADT && def && !def->is_heap && def->n_type_params == 0 &&
         !type_is_transparent_int_newtype(*t) && adt_is_byvalue_product(def))
-        return 's';
+        return ffi_record_vec_fields_ok(def, 0, depth) ? 's' : '?';
     return ffi_shim_class_for_kind(t->kind, is_return);
 }
 
@@ -23934,6 +24053,13 @@ static bool ffi_cb_param_supported(const Expr *e, const FnDef *fd, uint32_t j) {
             || (e->type.as.fn.arg_flags && j < e->type.as.fn.arity &&
                 FN_ARG_FLAG(e->type.as.fn, j, FA_FAT));
     if (!fat && !ffi_cb_param_is_poly(e, fd, j)) return false;
+    return ffi_cb_sig_supported(pty);
+}
+
+/* The callback signatures the trampoline carries: arguments and result a
+ * scalar, an opaque handle, an existential or a by-value record, on the typed
+ * thunk ABI. */
+static bool ffi_cb_sig_supported(const Type *pty) {
     uint32_t n = pty->as.fn.arity;
     if (n > 255) return false;
     Type ps[256];
@@ -23978,9 +24104,8 @@ static char ffi_shim_param_class(const Expr *e, const FnDef *fd, uint32_t j) {
  * Same set as ffi_shim_param_class, so the manifest's :fn slots and these
  * symbols stay in lockstep. */
 static void emit_ffi_callback_trampoline(Buf *out, const char *mangled,
-                                         const Expr *e, const FnDef *fd,
-                                         uint32_t j) {
-    const Type *pty = ffi_shim_param_type(e, fd, j);
+                                         uint32_t j, const Type *pty,
+                                         bool poly) {
     uint32_t n = pty->as.fn.arity;
     Type rt = ffi_cb_result_type(pty);
     char rc = ffi_shim_class_for_type(&rt, /*is_return=*/true);
@@ -23988,7 +24113,6 @@ static void emit_ffi_callback_trampoline(Buf *out, const char *mangled,
      * typed thunk widens a narrow-int result to int64_t; a poly carrier's
      * concrete call site spells every slot with its own C type, a wide record
      * argument aside (an int64 box pointer in both). */
-    bool poly = ffi_cb_param_is_poly(e, fd, j);
     const char *rcty = rc == 'v' ? "void"
                      : poly      ? type_c_name(rt)
                                  : thunk_result_slot_c_name(rt);
@@ -24099,7 +24223,7 @@ static void emit_ffi_export_shims(const EmitCtx *ctx, Buf *out,
         /* The result KIND alone reads a bare TY_ADT for an opaque handle. */
         char ret_cls = ffi_shim_class_for_type(ffi_shim_result_type(e, fd),
                                                /*is_return=*/true);
-        if (ret_cls != 'i' && ret_cls != 's')
+        if (ret_cls != 'i' && ret_cls != 's' && ret_cls != 'V')
             ret_cls = ffi_shim_class_for_kind(e->type.as.fn.result_kind,
                                               /*is_return=*/true);
         if (ret_cls == '?') continue;
@@ -24113,9 +24237,21 @@ static void emit_ffi_export_shims(const EmitCtx *ctx, Buf *out,
         if (!representable) continue;
 
         char *mangled = raw_name_for_binding(b);
-        for (uint32_t j = 0; j < fd->n_params; j++)
-            if (ffi_shim_param_class(e, fd, j) == 'c')
-                emit_ffi_callback_trampoline(out, mangled, e, fd, j);
+        for (uint32_t j = 0; j < fd->n_params; j++) {
+            char pc = ffi_shim_param_class(e, fd, j);
+            Type el;
+            if (pc == 'c')
+                emit_ffi_callback_trampoline(out, mangled, j,
+                                             ffi_shim_param_type(e, fd, j),
+                                             ffi_cb_param_is_poly(e, fd, j));
+            /* A vec of functions: its cells are fat closure handles, so the
+             * host boxes each session function around this slot's
+             * trampoline for the element's signature. */
+            else if (pc == 'V' &&
+                     ffi_vec_elem_type(ffi_shim_param_type(e, fd, j), &el) &&
+                     el.kind == TY_FN)
+                emit_ffi_callback_trampoline(out, mangled, j, &el, false);
+        }
         buf_printf(out,
                    "void %s__ffi(const int64_t *iv, const double *fv, "
                    "int64_t *out_i, double *out_f) {\n",
@@ -24124,7 +24260,8 @@ static void emit_ffi_export_shims(const EmitCtx *ctx, Buf *out,
         const char *ret_cty = ret_cls == 's'
             ? type_c_name(*ffi_shim_result_type(e, fd)) : NULL;
         if (ret_cls == 's')      buf_printf(out, "%s __r = ", ret_cty);
-        else if (ret_cls == 'i') buf_puts(out, "*out_i = (int64_t)(intptr_t)");
+        else if (ret_cls == 'i' || ret_cls == 'V')
+            buf_puts(out, "*out_i = (int64_t)(intptr_t)");
         else if (ret_cls == 'f') buf_puts(out, "*out_f = (double)");
         /* ret 'v': call for effect, no assignment. */
         buf_printf(out, "%s(", mangled);

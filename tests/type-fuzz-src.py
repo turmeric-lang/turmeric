@@ -1344,8 +1344,9 @@ class Gen:
         return leg
 
     def seam_tvar(self, leg):
-        """STM transactional cell.  `tvar/read` hands back `ptr<void>` (the
-        payload's type is GONE -- a typing hole), so the value is read back
+        """STM transactional cell.  `tvar/read` hands back the slot's 64-bit
+        word (the payload's type is GONE -- a typing hole; it was `ptr<void>`
+        until ilp32-tvar-float-payload-truncated), so the value is read back
         through an ascription to the payload type and PRINTED, after the CAS
         round trip.
 

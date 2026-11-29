@@ -9,7 +9,8 @@
 > `schema-decode-union` left the baseline. Of the 23 rows the baseline still
 > records as `stdout mismatch on the compiled path`, one is this family and
 > has its own report,
-> [ilp32-tvar-float-payload-truncated](../reported/ilp32-tvar-float-payload-truncated.md);
+> [ilp32-tvar-float-payload-truncated](ilp32-tvar-float-payload-truncated.md)
+> (resolved 2026-11-29);
 > the other 22 are not (see "What is left in the baseline" at the end).
 
 **Severity:** high for the wasm JIT (wasm-jit-plan P3) and for
@@ -236,7 +237,7 @@ module (emsdk 6.0.10) and read:
 | Rows | Cause | This family? |
 |---|---|---|
 | `schema-decode-union` | `schema.tur` viewed the `vec-of` arms with `size_t len; size_t cap` | yes -- fixed, row gone |
-| `tvar-float-payload-value-converted` | a TVar read is typed `ptr<void>`, a 32-bit C pointer on wasm32, so a float payload's top half is gone before any slot is involved | yes -- [ilp32-tvar-float-payload-truncated](../reported/ilp32-tvar-float-payload-truncated.md) |
+| `tvar-float-payload-value-converted` | a TVar read is typed `ptr<void>`, a 32-bit C pointer on wasm32, so a float payload's top half is gone before any slot is involved | yes -- [ilp32-tvar-float-payload-truncated](ilp32-tvar-float-payload-truncated.md), fixed 2026-11-29, row gone |
 | 10 `reactor-*` | the reactor's poll answers -1: no epoll/kqueue on the page | no |
 | 4 `image-*` | the image hooks: `init` runs where the fixture expects a reloaded image (untraced; ints and strings only) | no |
 | 3 `panic-*` | the location names the module's `main.tur`, the fixture expects `input.tur` | no |
