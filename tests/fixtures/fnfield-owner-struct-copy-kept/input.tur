@@ -3,8 +3,11 @@
 ;; around.  Each copy below outlives the `let`: captured by a lambda that is
 ;; returned (a ^copy struct and a move-only one), kept in a global, handed to a
 ;; function that keeps it.  Freeing there left the copy calling a freed
-;; closure.  They are not freed at all now (see known-leak); a use-after-free
-;; still fails the leak-check gate.
+;; closure.  The returned lambdas' envs own their struct
+;; (closure-stored-beyond-its-let-has-no-owner); the globals hold theirs,
+;; reachable.  The globals' initial `zero` fields take the static fn box, so
+;; the `set!` that overwrites them orphans nothing.  Leak-checked: a
+;; use-after-free or a leak fails the gate.
 (defstruct ^copy C [run : (fn [int] int)  tag : int])
 (defstruct M [run : (fn [int] int)  tag : int])
 (defn zero [x : int] : int 0)

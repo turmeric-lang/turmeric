@@ -4075,6 +4075,13 @@ static bool adt_graph_reaches(const AdtDef *from, const AdtDef *target,
             if (fd->name && target->name &&
                 strcmp(fd->name, target->name) == 0) return true;
             if (fd->is_heap) continue;
+            /* heap-adt-field-struct-box-never-freed: an opaque is ONE word,
+             * its declared base, so it breaks an inline cycle as a `:heap`
+             * pointer does.  Walking into it found a def with no constructors
+             * and answered "reaches" -- which put every sum with a by-value
+             * struct payload holding a `String` (dom-core's `TransformError`
+             * over `ParseError`) on the carrier ABI, one malloc per value. */
+            if (fd->is_opaque) continue;
             if (adt_graph_reaches(fd, target, seen, n_seen, cap)) return true;
         }
     }
@@ -4232,6 +4239,16 @@ static bool adt_is_byvalue_product_d(const AdtDef *def, int depth) {
          * (slot_box_ty, emit_cps_ir.c). */
         if (f->full_type && f->full_type->kind == TY_ADT &&
             f->full_type->as.adt_.def && f->full_type->as.adt_.def->is_opaque)
+            continue;
+        /* heap-adt-field-struct-box-never-freed: a `^heap` ADT field is a
+         * typed POINTER -- one word, the node's address -- exactly as
+         * adt_field_is_inline_byval_d says when it declines to inline one.
+         * Rejecting it below put every struct with such a field (dom-core's
+         * `ParseError`, whose `kind` is a `^heap` sum) on the carrier ABI,
+         * whose heap box has no owner and leaked on every construction.  The
+         * node itself is unchanged: still the region-managed `^heap` value. */
+        if (f->full_type && f->full_type->kind == TY_ADT &&
+            f->full_type->as.adt_.def && f->full_type->as.adt_.def->is_heap)
             continue;
         if (f->full_type) {
             TypeKind fk = f->full_type->kind;

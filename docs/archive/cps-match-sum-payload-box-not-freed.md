@@ -1,5 +1,7 @@
 # A `match` lowered by the CPS backend never frees the scrutinee's struct payload box
 
+**Status: RESOLVED 2026-11-29** -- see [Resolution](#resolution).
+
 **Narrowed 2026-11-28: the repro below is fixed.** The CPS backend lowers
 this `match` as a direct dispatch: it binds the scrutinee to a fresh binder
 and hands the match to the direct emitter. That emitter's rule ("a fresh
@@ -26,12 +28,12 @@ runtime and 162 snapshots were regenerated for the helper, 7 lines each. A
 carrier cell is left alone on that path, because a cell can be region memory
 and kind 0 releases with `free`.
 
-**Still open:** `early` in `tests/fixtures/cps-match-payload-multishot`
-builds its box, performs, then returns it, so a multi-shot resume hands the
-same box out twice. The sum freshness walk therefore does not stamp it fresh
-(a `perform` in the body is an escape there), and no consumer, on either
-path, frees its box: 16 B (known-leak). Freeing it would need every consumer
-of a "fresh but possibly repeated" result to reap rather than free.
+**The last shape, 2026-11-29:** `early` in
+`tests/fixtures/cps-match-payload-multishot` builds its box, performs, then
+returns it, so a multi-shot resume hands the same box out twice. It was not
+stamped fresh at all (a `perform` in the body is an escape to the sum
+freshness walk), so no consumer freed it: 16 B (known-leak). Fixed; see
+[Resolution](#resolution).
 
 **Severity: low-medium (leak, one box per match).** A by-value struct inside a
 `(Result T E)` or `(Option T)` rides a heap box. A `match` on a fresh producer
@@ -103,3 +105,37 @@ probe).
    box a second time.
 2. Check `match_field_is_ros_pointer_box` for the binder-copy precondition the
    direct rule depends on, and refuse an `is_var` arm the same way.
+
+## Resolution
+
+Fix direction 1, for the one consumer that can take a repeated box: the CPS
+reap-once path, which already registered a CPS-lowered producer's box with
+the outermost entry's reap list through `__dk_reap_ptr_once`. That list runs
+when the outermost entry exits, after every resume it sees, and the helper
+skips a box it already holds -- so a box delivered twice is freed once, after
+both deliveries.
+
+- **A second freshness stamp** (`Binding.returns_fresh_sum_box_reaped`,
+  `src/compiler/expr.h`): fresh up to a perform. `elab_stamp_sum_freshness`
+  (`src/compiler/elab_fns.c`) decides it, when the strict walk says no, by the
+  same walk with `g_fresh_reaped` set: the returned `let` binding's escape
+  checks go through `sum_box_binding_escapes_reaped`
+  (`src/compiler/emit_core.c`), where a `perform` is not an escape but its
+  arguments still are, and a static call of a callee so stamped forwards it
+  (`wrap` below). A greatest fixed point like the strict stamp; no
+  parameter-forwarding mask.
+- **One reader.** `match_scrut_owns_vsp_box` (`src/compiler/emit_expr.c`)
+  accepts `call_returns_fresh_sum_box_reaped` only when the match is on the
+  reap-once path (`MatchTailCtx.fresh_scrut` with `fresh_scrut_reap`).
+  Nothing that frees in place reads the new stamp, so a direct-path consumer
+  still sees `early` as not fresh.
+
+`cps-match-payload-multishot` lost its `known-leak` marker and gained
+`early2` (the same shape behind a `Pick` the handler resumes twice -- one box,
+two deliveries) and `wrap`, which forwards it. Leak-clean, no double free.
+
+What the stamp still declines is the strict walk's own limit: a `let` binding
+returned from inside an `if` or `match` arm is not followed (only `do` and
+ascriptions are peeled), on either stamp. That is not specific to the CPS
+path.
+

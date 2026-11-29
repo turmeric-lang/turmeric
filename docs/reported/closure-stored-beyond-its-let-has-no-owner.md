@@ -1,5 +1,21 @@
 # A closure stored where it outlives its `let` is never freed
 
+**A global's initial value, 2026-11-29.** `(def ^mut kept : C (C zero 0))`
+boxed `zero` for the fn field with a malloc in module init, and the first
+`set!` of `kept` orphaned it: 24 B per global, the last leak in
+`tests/fixtures/fnfield-owner-struct-copy-kept`. The constructor spine that
+IS a `def`'s value -- that ctor call and ctor calls nested as its arguments --
+is never dropped, so its fn-field shims of a named defn opt into the shared
+static `{ shim, fn }` box (`elab_def_init_static_fn_fields`,
+`src/compiler/elab_fns.c`), as a `^fat` argument slot already does. It is
+handed out opaque, with the box's no-op header, so a copy that a drop later
+reaches is released harmlessly. `global-init-fn-field-static-box`
+(leak-checked; 48 B on the previous commit) pins it, and
+`fnfield-owner-struct-copy-kept` runs clean and lost its `known-leak` marker.
+A nested struct field's own box, which a nested ctor needs when the inner
+struct owns a closure, is a different leak:
+[closure-struct-field-boxed-reads-as-int](closure-struct-field-boxed-reads-as-int.md).
+
 **Narrowed 2026-11-28.** Repro 1 is fixed: a `let`-bound lambda whose only
 destination is the struct the next binding builds is moved into it
 (`Binding.fnfield_moved_into`). The struct then owns it, as it would a lambda
@@ -82,8 +98,9 @@ there is a double free.
 - `closure-slot-ptr-void-param-sinks`'s closure, pushed into a vec and stored
   in a struct;
 - a generic call's result;
-- an owner struct whose copy is kept in a global (the overwritten initial
-  value of a `^mut` global included);
+- an owner struct whose copy is kept in a global, when that global is then
+  overwritten (the copy is reachable until then; a global's initial value is
+  no longer a leak, above);
 - the refused moves and captures;
 - a `^mut` cell shared by two lambdas in one `let`, or captured by a lambda
   that is not the `let`'s result.
@@ -112,9 +129,10 @@ free at the end of its `let`.
 
 ## Repros
 
-`tests/fixtures/closure-in-escaping-struct-kept` carries the first three,
-with a `known-leak` marker. Each closure is called after its `let` has ended,
-so the leak-check gate still fails on a use-after-free there.
+`tests/fixtures/closure-in-escaping-struct-kept` carries the first three.
+Each closure is called after its `let` has ended, so the leak-check gate
+fails on a use-after-free there. It runs clean since 2026-11-28 (repro 2's
+closure is reachable through the global; see the notes above).
 
 ```turmeric
 (defstruct Holder [run : (fn [int] int)  tag : int])
@@ -153,8 +171,10 @@ closure, so it is the owner. A copy outlives the `let`: captured by a returned
 lambda, kept in a global, or handed to a function that keeps it. On `main`
 that freed the closure under the copy, a use-after-free:
 [fnfield-owner-struct-copy-outlives-scope](../archive/fnfield-owner-struct-copy-outlives-scope.md).
-It leaks now. `tests/fixtures/fnfield-owner-struct-copy-kept` carries it, with
-a `known-leak` marker pointing here.
+It leaks now -- or, for a copy kept in a global, is reachable until the
+global is overwritten. `tests/fixtures/fnfield-owner-struct-copy-kept` pins
+those shapes (leak-clean since 2026-11-29, when its last leak, the globals'
+overwritten initial values, went away).
 
 ## Root cause
 
