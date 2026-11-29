@@ -1,0 +1,127 @@
+;; cps-colored-call-in-if-arm-to-join-evicts: a call to a colored function in
+;; an `if` / `match` arm whose value goes on to a join -- `(+ 1 (if c (bump 2)
+;; 0))` -- threads that join as its continuation.
+;;
+;; The join is not directly under the call, so it is not a heap join; it is
+;; reified as a resume frame (an escaping join), as it already was for a
+;; threaded fn-value call in the same place, and the call threads that frame.
+;; It used to stay a label join the CPS backend then refused, which evicted the
+;; function and every performer of its effect: "this effect operation has no
+;; lowering here".  An arm making a colored call of its own -- a heap join
+;; inside the escaping one -- delivers to it through its own chain.  Every
+;; line matches `tur --interpret`.
+;;
+;; Expected output:
+;;   43
+;;   1
+;;   42
+;;   44
+;;   82
+;;   84
+;;   0
+;;   44
+;;   1
+;;   141
+;;   107
+;;   109
+;;   425
+;;   82
+;;   43
+;;   4142
+;;   9
+;;   43
+;;   1043
+;;   9
+;;   52
+;;   152
+;;   58
+;;   52
+;;   10
+;;   10000
+;;   10040
+
+(defeffect Ask [] : int)
+(defn bump [h : int] : int (+ h (perform (Ask))))
+
+;; The report's shape, and the same value bound by a let.
+(defn f1 [c : bool] : int (+ 1 (if c (bump 2) 0)))
+(defn f2 [c : bool] : int (let [r (if c (bump 2) 0)] r))
+;; A colored call in both arms; a match on literals and on an Option.
+(defn f3 [c : bool] : int (let [r (if c (bump 2) (bump 3))] (+ r 1)))
+(defn f4 [k : int] : int
+  (let [r (match k
+            1 (bump 1)
+            2 (bump 2)
+            _ 0)]
+    (* r 2)))
+(defn f5 [x : (Option int)] : int
+  (let [r (match x
+            (Some y) (bump y)
+            (None) 0)]
+    (+ r 1)))
+;; Nested ifs; a join body that captures a local; one that calls again.
+(defn f6 [a : bool b : bool] : int (+ 100 (if a (if b (bump 1) 7) 9)))
+(defn f7 [c : bool] : int
+  (let [base 5
+        r    (if c (bump 2) 0)]
+    (+ base (* r 10))))
+(defn f8 [c : bool] : int (let [r (if c (bump 2) 0)] (bump r)))
+;; A perform before the call in the arm; two joins in a row; a loop.
+(defn f9 [c : bool] : int (+ 1 (if c (do (perform (Ask)) (bump 2)) 0)))
+(defn f10 [c : bool] : int
+  (let [a (if c (bump 1) 0)
+        b (if c (bump 2) 0)]
+    (+ (* a 100) b)))
+(defn f11 [n : int] : int
+  (let [^mut i   0
+        ^mut acc 0]
+    (while (< i n)
+      (set! acc (+ acc (if (= (mod i 2) 0) (bump i) 0)))
+      (set! i (+ i 1)))
+    acc))
+;; An arm whose own call needs a join inside the escaping one.
+(defn f12 [c : bool] : int (- (if c (bump 2) (+ 1 (bump 3))) 1))
+;; Joins nested two and three deep, a handle inside the arm.
+(defn g1 [a : bool b : bool] : int (+ 1 (if a (+ 10 (if b (bump 1) 0)) 0)))
+(defn g2 [a : bool b : bool c : bool] : int
+  (+ 1 (if a (+ 10 (if b (+ 100 (if c (bump 1) 0)) 0)) 0)))
+(defn g4 [a : bool b : bool] : int
+  (+ 1 (if a (+ 10 (if b (bump 1) (+ 5 (bump 2)))) 0)))
+(defn g5 [c : bool] : int
+  (+ 1 (if c (handle (bump 2) (Ask [] r) (resume r 7)) 0)))
+;; Recursion through the shape (one C frame per level, as a capturing
+;; heap join takes: kept under what an ASan build's stack holds).
+(defn g7 [n : int] : int
+  (if (= n 0) 0 (+ 1 (if (> n 0) (g7 (- n 1)) (bump 0)))))
+(defn g8 [n : int] : int
+  (if (= n 0) (bump 0) (+ 1 (if (> n 0) (g8 (- n 1)) 0))))
+
+(defn main [] : int
+  (println (handle (f1 true) (Ask [] r) (resume r 40)))
+  (println (handle (f1 false) (Ask [] r) (resume r 40)))
+  (println (handle (f2 true) (Ask [] r) (resume r 40)))
+  (println (handle (f3 false) (Ask [] r) (resume r 40)))
+  (println (handle (f4 1) (Ask [] r) (resume r 40)))
+  (println (handle (f4 2) (Ask [] r) (resume r 40)))
+  (println (handle (f4 3) (Ask [] r) (resume r 40)))
+  (println (handle (f5 (Some 3)) (Ask [] r) (resume r 40)))
+  (println (handle (f5 (None)) (Ask [] r) (resume r 40)))
+  (println (handle (f6 true true) (Ask [] r) (resume r 40)))
+  (println (handle (f6 true false) (Ask [] r) (resume r 40)))
+  (println (handle (f6 false true) (Ask [] r) (resume r 40)))
+  (println (handle (f7 true) (Ask [] r) (resume r 40)))
+  (println (handle (f8 true) (Ask [] r) (resume r 40)))
+  (println (handle (f9 true) (Ask [] r) (resume r 40)))
+  (println (handle (f10 true) (Ask [] r) (resume r 40)))
+  (println (handle (f11 5) (Ask [] r) (resume r 1)))
+  (println (handle (f12 false) (Ask [] r) (resume r 40)))
+  (println (handle (f1 true) (Ask [] r) (+ 1000 (resume r 40))))
+  (println (handle (f3 true) (Ask [] ^multishot r) (+ (r 1) (r 2))))
+  (println (handle (g1 true true) (Ask [] r) (resume r 40)))
+  (println (handle (g2 true true true) (Ask [] r) (resume r 40)))
+  (println (handle (g4 true false) (Ask [] r) (resume r 40)))
+  (println (handle (g4 true true) (Ask [] r) (resume r 40)))
+  (println (g5 true))
+  (println (handle (g7 10000) (Ask [] r) (resume r 40)))
+  (println (handle (g8 10000) (Ask [] r) (resume r 40)))
+  0)

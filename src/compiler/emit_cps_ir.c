@@ -5016,6 +5016,7 @@ static bool tailcall_threads_fnvalue(const CTerm *t) {
     return t && t->kind == CT_TAILCALL
         && (t->as.tailcall.via_registry || t->as.tailcall.via_fncps);
 }
+static bool tailcall_routes_cps_to_cps(const CTerm *t);
 static bool join_escapes_lifted_rec(const CTerm *t, uint32_t jid, bool lifted) {
     if (!t) return false;
     switch (t->kind) {
@@ -5028,8 +5029,14 @@ static bool join_escapes_lifted_rec(const CTerm *t, uint32_t jid, bool lifted) {
              * Directly under its CT_LETCONT that is a heap join
              * (letcont_is_heap_join, which letcont_is_escaping_join defers
              * to); anywhere deeper -- an `if` arm -- the join is reified as a
-             * resume-frame for it. */
-            return (lifted || tailcall_threads_fnvalue(t))
+             * resume-frame for it.
+             *
+             * cps-colored-call-in-if-arm-to-join-evicts: so does a call to a
+             * colored function, which threads `<f>__cps(args, <frame>)` the
+             * same way.  It was left out, so `(+ 1 (if c (bump 2) 0))` kept a
+             * label join that needs_heap_join then refused, and the function
+             * -- and every performer of its effect -- was evicted. */
+            return (lifted || tailcall_threads_fnvalue(t) || tailcall_routes_cps_to_cps(t))
                 && t->as.tailcall.kont.kind == KK_VAR
                 && t->as.tailcall.kont.id == jid;
         case CT_LETVAL:  return join_escapes_lifted_rec(t->as.letval.body, jid, lifted);
@@ -5082,6 +5089,14 @@ static bool letcont_is_escaping_join(const CTerm *t) {
  * nested escaping join may deliver to one of these through its chain). */
 static uint32_t g_esc_joins[64];
 static int      g_esc_join_n;
+/* cps-colored-call-in-if-arm-to-join-evicts: the escaping join whose frame is
+ * `cur_k` where the walk is -- set inside its body, cleared where a handle, a
+ * reset or a shift puts other nodes in front of it.  A heap join spliced there
+ * gets that frame as its next, so its lifted body reaches the join as its own
+ * `__kont` (emit_deliver_ty's "escaping join via downstream"); any other outer
+ * join it is not. */
+static uint32_t g_kont_join;
+static bool     g_kont_join_set;
 
 static bool needs_heap_join(const CTerm *t) {
     if (!t) return false;
@@ -5106,8 +5121,10 @@ static bool needs_heap_join(const CTerm *t) {
          * effectful one to its handler. */
         case CT_TAILCALL:
             if (t->as.tailcall.kont.kind != KK_VAR) return false;
-            if (tailcall_routes_cps_to_cps(t)) return true;
-            if (tailcall_threads_fnvalue(t)) {
+            /* Either threads its continuation: fine when that is an enclosing
+             * escaping join's frame (cps-colored-call-in-if-arm-to-join-evicts
+             * for a colored call, as for an fn-value one). */
+            if (tailcall_routes_cps_to_cps(t) || tailcall_threads_fnvalue(t)) {
                 for (int i = 0; i < g_esc_join_n; i++)
                     if (g_esc_joins[i] == t->as.tailcall.kont.id) return false;
                 return true;
@@ -5149,7 +5166,14 @@ static bool needs_heap_join(const CTerm *t) {
                  * direct emitter. */
                 {
                     uint32_t _jdef[CC_MAX_BOUND];
-                    if (!joins_closed_rec(t->as.letcont.jbody, _jdef, 0))
+                    int _jn = 0;
+                    /* ...except the escaping join whose frame this one is
+                     * spliced onto: the jbody's `__kont` is that frame, so a
+                     * delivery to it from there lands (an `if` arm making a
+                     * colored call of its own, `(if c (bump 2) (+ 1 (bump 3)))`
+                     * under a join, cps-colored-call-in-if-arm-to-join-evicts). */
+                    if (g_kont_join_set) _jdef[_jn++] = g_kont_join;
+                    if (!joins_closed_rec(t->as.letcont.jbody, _jdef, _jn))
                         return true;
                 }
                 return needs_heap_join(t->as.letcont.jbody);
@@ -5172,7 +5196,10 @@ static bool needs_heap_join(const CTerm *t) {
                 if (needs_heap_join(t->as.letcont.jbody)) return true;
                 bool pushed = g_esc_join_n < 64;
                 if (pushed) g_esc_joins[g_esc_join_n++] = t->as.letcont.j.id;
+                uint32_t saved_kj = g_kont_join; bool saved_kjs = g_kont_join_set;
+                g_kont_join = t->as.letcont.j.id; g_kont_join_set = true;
                 bool r = needs_heap_join(t->as.letcont.body);
+                g_kont_join = saved_kj; g_kont_join_set = saved_kjs;
                 if (pushed) g_esc_join_n--;
                 return r;
             }
@@ -5185,17 +5212,25 @@ static bool needs_heap_join(const CTerm *t) {
             for (uint32_t i = 0; i < t->as.match.n_arms; i++)
                 if (needs_heap_join(t->as.match.arms[i].body)) return true;
             return false;
+        /* A reset, a shift and a handle put their own nodes in front of the
+         * continuation: no escaping join's frame is `cur_k` inside them. */
         case CT_RESET:
-            return needs_heap_join(t->as.reset.delim)
-                || needs_heap_join(t->as.reset.body);
         case CT_SHIFT:
-            return needs_heap_join(t->as.shift.body);
         case CT_HANDLE: {
-            if (needs_heap_join(t->as.handle.delim) || needs_heap_join(t->as.handle.body))
-                return true;
-            for (uint32_t ci = 0; ci < t->as.handle.n_cases; ci++)
-                if (needs_heap_join(t->as.handle.cases[ci].case_body)) return true;
-            return false;
+            bool saved_kjs = g_kont_join_set;
+            g_kont_join_set = false;
+            bool r = false;
+            if (t->kind == CT_RESET) {
+                r = needs_heap_join(t->as.reset.delim) || needs_heap_join(t->as.reset.body);
+            } else if (t->kind == CT_SHIFT) {
+                r = needs_heap_join(t->as.shift.body);
+            } else {
+                r = needs_heap_join(t->as.handle.delim) || needs_heap_join(t->as.handle.body);
+                for (uint32_t ci = 0; !r && ci < t->as.handle.n_cases; ci++)
+                    r = needs_heap_join(t->as.handle.cases[ci].case_body);
+            }
+            g_kont_join_set = saved_kjs;
+            return r;
         }
         case CT_PERFORM:
             return needs_heap_join(t->as.perform.body);
@@ -8847,7 +8882,9 @@ typedef struct {
      * frame); a delivery from that frame runs the node, a delivery from any
      * lifted sub-frame returns through its own downstream chain, which was
      * spliced onto the node (cur_k was the node while the body emitted). */
-    struct { uint32_t id; char frame[24]; const Buf *out; } hjoins[MAX_JOINS];
+    /* ptype: the join parameter's Type -- what a delivery stores into the
+     * frame's one-word slot and the lifted join body loads back out. */
+    struct { uint32_t id; char frame[24]; const Buf *out; const Type *ptype; } hjoins[MAX_JOINS];
     int         n_hjoins;
     /* cps-if-yielding-option-assigns-carrier-to-aggregate: an int64 letraw
      * binder (`byval_sub_name`) whose only use is the delivery right after
@@ -10184,10 +10221,21 @@ static char *cvar_cname(CE *ce, CVar x);
 /* The full Type a value has when delivered to continuation `kont` (the target's
  * result type), or NULL for a scalar / inline join.  Used as a fallback when the
  * delivered value's own Type is not in hand (a cps->direct tail result). */
+/* An escaping join's entry (emit_escaping_join), or NULL for an inline one. */
+static int esc_join_slot(const CE *ce, uint32_t id) {
+    for (int i = ce->n_hjoins - 1; i >= 0; i--)
+        if (ce->hjoins[i].id == id) return i;
+    return -1;
+}
 static const Type *deliver_ty(CE *ce, const CKont *kont) {
     if (kont->kind == KK_RET)    return ce->ret_ty;
     if (kont->kind == KK_PROMPT) return ce->cur_ty;
-    return NULL;   /* KK_VAR: inline join, a plain C-local assignment */
+    /* KK_VAR: an escaping join's value crosses its frame's slot, as its
+     * parameter's type (cps-colored-call-in-if-arm-to-join-evicts: an `any`
+     * the arm's direct call returned went across unboxed -- `(tur_dkw)` of a
+     * two-word struct).  An inline join is a plain C-local assignment. */
+    int ej = esc_join_slot(ce, kont->id);
+    return ej >= 0 ? ce->hjoins[ej].ptype : NULL;
 }
 
 /* True when C type spelling `cty` names a BY-VALUE AGGREGATE -- an ADT/struct
@@ -10225,7 +10273,8 @@ static bool cty_is_float_scalar(const char *cty) {
  * crossing value is expected to have there, which is what slot_store_reap keys
  * its Tier-C boxing on.  NULL when not knowable (treated as a word). */
 static const char *deliver_slot_cty(CE *ce, const CKont *kont) {
-    if (kont->kind == KK_VAR) return join_param_cty(ce, kont->id);
+    if (kont->kind == KK_VAR && esc_join_slot(ce, kont->id) < 0)
+        return join_param_cty(ce, kont->id);
     const Type *vty = deliver_ty(ce, kont);
     return vty ? binder_ctype_full(ce->ctx, vty->kind, vty) : NULL;
 }
@@ -10239,7 +10288,8 @@ static const char *deliver_slot_cty(CE *ce, const CKont *kont) {
  * converts the VALUE (1.5 -> 1) and the reader's bit reinterpretation of
  * that integer is a denormal. */
 static bool deliver_slot_takes_raw_word(CE *ce, const CKont *kont, const char *slot_cty) {
-    if (kont->kind == KK_VAR && slot_cty) return cty_is_int_word(slot_cty);
+    if (kont->kind == KK_VAR && slot_cty && esc_join_slot(ce, kont->id) < 0)
+        return cty_is_int_word(slot_cty);
     TypeKind k = kont->ty;
     const Type *vty = deliver_ty(ce, kont);
     Type _r; const Type *rt = cps_resolve_ty(vty, &_r);
@@ -10776,8 +10826,7 @@ static void emit_term_inner(CE *ce, const CTerm *t) {
                  * serial-cont whose frames perform -- run it on this
                  * continuation, so their effects reach this function's
                  * handlers (tur_serial_cont_resume_into). */
-                const char *thread = (t->as.tailcall.kont.kind == KK_PROMPT)
-                    ? ce->cur_k : "__kont";
+                const char *thread = fv_thread;
                 char *kk = atom_str(ce, &t->as.tailcall.args[0]);
                 char *vv = atom_str(ce, &t->as.tailcall.args[1]);
                 ce_line(ce, "return tur_serial_cont_resume_into((int64_t)(%s), (tur_dkw)(%s), %s); /* serial resume */",
@@ -10934,9 +10983,12 @@ static void emit_term_inner(CE *ce, const CTerm *t) {
                  * straight through, no trampoline.  The threaded continuation is
                  * the function's own k (KK_RET) or, inside a reset's delimited
                  * body, the enclosing prompt chain (KK_PROMPT).  A KK_VAR here
-                 * would need a heap join, which excludes the caller. */
-                const char *thread = (t->as.tailcall.kont.kind == KK_PROMPT)
-                    ? ce->cur_k : "__kont";
+                 * is an escaping join's frame (or, from a lifted sub-frame, the
+                 * `__kont` that is that frame) -- the call sits deeper than its
+                 * join, in an `if` / `match` arm; directly under it the join is
+                 * a heap join, emitted by emit_heap_join
+                 * (cps-colored-call-in-if-arm-to-join-evicts). */
+                const char *thread = fv_thread;
                 /* Cast each arg to the callee's DECLARED param C type (int64, a
                  * void pointer, or a concrete pointer) -- gcc14-int-conversion,
                  * carrier-to-typed-param. */
@@ -13100,6 +13152,7 @@ static void emit_escaping_join(CE *ce, const CTerm *t) {
     ce->hjoins[slot].id = t->as.letcont.j.id;
     snprintf(ce->hjoins[slot].frame, sizeof ce->hjoins[slot].frame, "%s", fv);
     ce->hjoins[slot].out = ce->out;
+    ce->hjoins[slot].ptype = t->as.letcont.param.type;
     const char *saved_k = ce->cur_k;
     ce->cur_k = ce->hjoins[slot].frame;   /* lives while the body emits */
     /* defer-skipped-on-panic-in-cps-function: the join frame exists from here
