@@ -34,6 +34,12 @@ bool catch_box_binding_escapes_except(const Expr *e, const Binding *b,
 bool sum_box_binding_escapes(const Expr *e, const Binding *b);
 bool sum_box_binding_escapes_except(const Expr *e, const Binding *b,
                                     const Expr *ignore);
+/* cps-match-sum-payload-box-not-freed (`early`): the same walk for an owner
+ * that frees at the outermost DK entry -- a `perform` is no escape there. */
+bool sum_box_binding_escapes_reaped(const Expr *e, const Binding *b,
+                                    const Expr *ignore);
+/* ... and the freshness walk in that mode (fresh_sum_walk below). */
+static bool g_fresh_reaped = false;
 /* any-widen-deep-drop-frees-borrowed-children: the predicate that decides
  * whether a payload's `any` row names a `drop_localowned_<T>`, defined
  * emit-side in emit_module.c.  Reused here so the freshness facts and the drop
@@ -172,9 +178,14 @@ static bool fresh_let_binding_returned(const Expr *e, Binding **params,
                             need ? &sub : NULL))
             return false;
         for (uint32_t k = 0; k < e->as.let_.n; k++)
-            if (k != j && sum_box_binding_escapes(e->as.let_.bindings[k].init, b))
+            if (k != j && (g_fresh_reaped
+                    ? sum_box_binding_escapes_reaped(e->as.let_.bindings[k].init, b, NULL)
+                    : sum_box_binding_escapes(e->as.let_.bindings[k].init, b)))
                 return false;
-        if (sum_box_binding_escapes_except(e->as.let_.body, b, tail)) return false;
+        if (g_fresh_reaped
+                ? sum_box_binding_escapes_reaped(e->as.let_.body, b, tail)
+                : sum_box_binding_escapes_except(e->as.let_.body, b, tail))
+            return false;
         if (need) *need |= sub;
         return true;
     }
@@ -239,6 +250,12 @@ static bool fresh_sum_walk(const Expr *e, Binding **params, uint32_t n_params,
                 if (r) break;
             }
             r = call_returns_fresh_sum_box(e);
+            /* cps-match-sum-payload-box-not-freed (`early`): in the reaped
+             * walk, a callee fresh only up to a perform forwards that much. */
+            if (!r && g_fresh_reaped && call_dispatch_is_static(e) &&
+                e->as.call_.fn_binding &&
+                e->as.call_.fn_binding->returns_fresh_sum_box_reaped)
+                r = true;
             /* generic-wrapper-tail-forwarding-a-return-dispatch-method: a
              * TYPECLASS-METHOD call is not statically dispatched here (the
              * instance is chosen per monomorph), so the walk above answers
@@ -327,6 +344,32 @@ void elab_stamp_sum_freshness(Binding *b, Binding **params, uint32_t n_params,
     }
     b->returns_fresh_sum_box = fresh && need == 0;
     b->fresh_sum_via_param_mask = fresh ? need : 0;
+    /* cps-match-sum-payload-box-not-freed (`early`): fresh up to a perform.
+     * Decided the same way, as a greatest fixed point, but only
+     * unconditionally (no parameter forwarding): the one consumer that reads
+     * it (match_scrut_owns_vsp_box on the CPS reap-once path) asks of a call,
+     * not of its arguments. */
+    b->returns_fresh_sum_box_reaped = b->returns_fresh_sum_box;
+    if (!b->returns_fresh_sum_box) {
+        bool save = g_fresh_reaped;
+        g_fresh_reaped = true;
+        b->returns_fresh_sum_box_reaped = true;
+        uint32_t rneed = 0;
+        bool rfresh = fresh_sum_walk(body, params, n_params, &rneed);
+        b->returns_fresh_sum_box_reaped = rfresh && rneed == 0;
+        g_fresh_reaped = save;
+    }
+}
+
+/* cps-match-sum-payload-box-not-freed (`early`): does this call hand its
+ * caller a box nothing else holds, though a multi-shot resume may hand the
+ * same one out again?  Only a reap-once owner may take it. */
+bool call_returns_fresh_sum_box_reaped(const Expr *call) {
+    if (call_returns_fresh_sum_box(call)) return true;
+    if (!call || call->kind != EX_CALL || !call_dispatch_is_static(call))
+        return false;
+    const Binding *fb = call->as.call_.fn_binding;
+    return fb && fb->returns_fresh_sum_box_reaped;
 }
 
 /* Peel the wraps elab puts around a function-valued argument on its way into
@@ -16733,6 +16776,34 @@ static Expr *elab_fn_impl(Elab *e, const Form *call) {
     }
 }
 
+/* region-escape-through-unhooked-stores (item 1), kept by
+ * heap-adt-field-struct-box-never-freed: does a record hold a `^heap` node in
+ * some field -- directly, through an applied `^heap` type (`(Cons Link)`), or
+ * through a by-value record field that does?  Such a record used to be on the
+ * carrier ABI, so the by-value test below refused it at the C boundary for
+ * free; with a `^heap` field one word wide it is a by-value product now, and
+ * an extern-c function has no emitted body to note the node it keeps. */
+static bool extern_c_record_holds_node(const AdtDef *def, int depth) {
+    if (!def || depth > 16 || !def->ctors) return true;
+    for (uint32_t ci = 0; ci < def->n_ctors; ci++) {
+        const CtorDef *c = def->ctors[ci];
+        if (!c) return true;
+        for (uint32_t fi = 0; fi < c->n_fields; fi++) {
+            const Type *ft = c->fields[fi].full_type;
+            if (!ft) continue;
+            const AdtDef *fd = NULL;
+            if (ft->kind == TY_ADT) fd = ft->as.adt_.def;
+            else if (ft->kind == TY_APP) fd = type_adt_app_def(ft);
+            else continue;
+            if (!fd) return true;
+            if (fd->is_opaque) continue;
+            if (fd->is_heap) return true;
+            if (extern_c_record_holds_node(fd, depth + 1)) return true;
+        }
+    }
+    return false;
+}
+
 /* jit-ffi F4 follow-on: validate a record named in an extern-c slot as a
  * by-value C aggregate.  Same admission rule as call-ptr's signature vector
  * (elab_unsafe.c call_ptr_aggregate_type): only a single-constructor,
@@ -16742,7 +16813,8 @@ static bool extern_c_aggregate_ok(const Type *t, Span span) {
     const AdtDef *def = t->as.adt_.def;
     if (def && def->n_ctors == 1 && def->ctors[0]->is_record &&
         !def->is_heap && def->n_type_params == 0 &&
-        def->ctors[0]->n_fields > 0 && adt_is_byvalue_product(def))
+        def->ctors[0]->n_fields > 0 && adt_is_byvalue_product(def) &&
+        !extern_c_record_holds_node(def, 0))
         return true;
     diag_emit(DIAG_ERROR, span,
               "extern-c: '%s' cannot cross the C boundary by value -- only "
@@ -17134,6 +17206,34 @@ static bool def_form_is_statement_position(const Elab *e, const Form *def_form) 
     return def_form_reachable_as_stmt(e, e->toplevel_stmt, def_form, 0);
 }
 
+/* closure-stored-beyond-its-let-has-no-owner (a global's initial value): the
+ * constructor spine of a `def` initializer -- the ctor call that is the
+ * global's value, and ctor calls nested as its arguments -- opts each fn-field
+ * shim of a named defn into the static box (fn_to_fat_.static_ok).  The
+ * emitter keeps its own guard (a global defn, not a param, closure, poly or
+ * fat binding) and falls back to the malloc form for anything else. */
+static void elab_def_init_static_fn_fields(Expr *x, int depth) {
+    while (x && x->kind == EX_ASCRIBE) x = x->as.ascribe_.inner;
+    if (!x || depth > 8 || x->kind != EX_CALL || !x->as.call_.ctor) return;
+    const Binding *fb = x->as.call_.fn_binding;
+    if (fb && fb->is_construct_template) return;
+    for (uint32_t i = 0; i < x->as.call_.n_args; i++) {
+        Expr *a = x->as.call_.args[i];
+        while (a && a->kind == EX_ASCRIBE) a = a->as.ascribe_.inner;
+        if (!a) continue;
+        if (a->kind == EX_FN_TO_FAT) {
+            const Expr *in = a->as.fn_to_fat_.inner;
+            while (in && in->kind == EX_ASCRIBE) in = in->as.ascribe_.inner;
+            if (in && in->kind == EX_VAR && !a->as.fn_to_fat_.inner_is_fat) {
+                a->as.fn_to_fat_.static_ok = true;
+                a->as.fn_to_fat_.opaque_static = true;
+            }
+            continue;
+        }
+        elab_def_init_static_fn_fields(a, depth + 1);
+    }
+}
+
 Expr *elab_def(Elab *e, const Form *call) {
     /* def/define consolidation D1: `define` is a spelling of `def`, so every
      * diagnostic below quotes the head symbol the user actually wrote rather
@@ -17513,6 +17613,15 @@ Expr *elab_def(Elab *e, const Form *call) {
         Expr *fat = elab_fn_value_to_fat(e, init);
         if (fat != init) init = fat;
     }
+    /* closure-stored-beyond-its-let-has-no-owner (a global's initial value):
+     * `(def ^mut kept : C (C zero 0))` boxed `zero` for the fn field with a
+     * malloc in module init, and the first `set!` of `kept` orphaned it.  A
+     * constructor spine that IS the global's value is never dropped, so a
+     * named defn stored in its fn fields can take the shared static
+     * `{ shim, fn }` box -- a link-time constant -- as a `^fat` argument slot
+     * does.  Handed out opaque, with the box's no-op header, so a copy that
+     * a scope-end drop later reaches is still released harmlessly. */
+    elab_def_init_static_fn_fields(init, 0);
 
     Binding *b = binding_new(e, name_f->as.sym, init->type,
                              /*is_mut=*/is_mut, /*is_global=*/true, name_f->span);

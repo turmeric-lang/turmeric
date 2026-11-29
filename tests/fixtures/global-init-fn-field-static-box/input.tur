@@ -1,0 +1,28 @@
+;; closure-stored-beyond-its-let-has-no-owner (a global's initial value): a
+;; named defn stored in a fn field of a global's initializer -- the ctor call
+;; that IS the global's value, or one nested in it -- takes the shared static
+;; `{ shim, fn }` box, not a malloc in module init.  The first `set!` used to
+;; orphan that box (24 B per global).  A copy read into a `let` is no owner,
+;; and the box's no-op header makes any drop of it harmless.  Leak-checked.
+(defstruct ^copy C [run : (fn [int] int)  tag : int])
+(defstruct M [run : (fn [int] int)  tag : int])
+(defn zero [x : int] : int 0)
+(defn inc [x : int] : int (+ x 1))
+(defn dbl [x : int] : int (* x 2))
+(def ^mut kept : C (C zero 0))
+(def ^mut held : M (M inc 1))
+(def fixed : C (C inc 4))
+
+(defn peek [k : int] : int
+  (let [h kept]
+    ((.run h) k)))
+
+(defn main [] : int
+  (println (peek 10))
+  (println ((.run held) 10))
+  (println ((.run fixed) 10))
+  (set! kept (C dbl 5))
+  (set! held (M dbl 6))
+  (println (peek 10))
+  (println ((.run held) 10))
+  0)

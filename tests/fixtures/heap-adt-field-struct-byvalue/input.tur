@@ -1,0 +1,52 @@
+;; heap-adt-field-struct-box-never-freed: a struct with a `^heap` ADT field is
+;; a by-value product -- the field is one word, the node's address, as an
+;; opaque field is -- so it has no carrier box to leak.  Before, `PE` and `PM`
+;; were built as heap boxes behind the int64 carrier that nothing freed: 16 B
+;; per construction, in a `let`, as an `(Err ...)` payload, nested in another
+;; struct.  dom-core's `ParseError` (a `^heap` `ParseErrorKind` field) is the
+;; real-world shape.  The nodes are globals so only the struct boxes are
+;; measured: a `^heap` node outside a region is region-managed, never freed.
+;; `TE` is dom-core's `TransformError` shape: a sum over a struct holding a
+;; `^heap` and an opaque field.  It stays a by-value sum with `PS` inline (an
+;; opaque breaks an inline cycle as a `^heap` pointer does), not a carrier
+;; sum mallocing a box per value.  Leak-checked.
+(defdata ^heap ^copy K (A) (B [n : int]))
+(def a-node : K (A))
+(def b-node : K (B 7))
+(defstruct ^copy PE [kind : K msg : cstr line : int col : int])
+(defstruct PM [kind : K line : int])
+(defstruct Outer [pe : PE extra : int])
+(defopaque Str :ptr<void>)
+(defstruct ^copy PS [kind : K msg : Str line : int])
+(defdata ^copy TE (InE PS) (Other))
+
+(defn kind-name [k : K] : cstr
+  (match k (A) "A" (B n) (if (> n 1) "B-big" "B")))
+(defn mk [n : int] : (Result int PE)
+  (if (> n 0) (Ok n) (Err (PE b-node "neg" 1 2))))
+(defn show [p : PE] : nil
+  (do (println (kind-name (.kind p)))
+      (println (.msg p))
+      (println (+ (.line p) (.col p)))))
+
+(defn te-line [t : TE] : int (match t (InE p) (.line p) (Other) 0))
+(defn mk-te [n : int] : (Result int TE)
+  (if (> n 0) (Ok n) (Err (InE (PS a-node (:: 0 Str) 6)))))
+
+(defn main [] : int
+  (let [p (PE a-node "hi" 3 4)] (show p))
+  (let [q (PM b-node 4)] (println (+ (.line q) 1)))
+  (match (mk -1)
+    (Ok n) (println n)
+    (Err e) (show e))
+  (match (mk 5)
+    (Ok n) (println n)
+    (Err e) (show e))
+  (let [o (Outer (PE b-node "outer" 10 20) 5)]
+    (do (show (.pe o)) (println (.extra o))))
+  (println (te-line (InE (PS b-node (:: 0 Str) 8))))
+  (println (te-line (Other)))
+  (match (mk-te -1)
+    (Ok n) (println n)
+    (Err t) (println (te-line t)))
+  0)

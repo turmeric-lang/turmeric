@@ -2624,6 +2624,21 @@ bool sum_box_binding_escapes_except(const Expr *e, const Binding *b,
     return r;
 }
 
+/* cps-match-sum-payload-box-not-freed (`early`): the two sum walks above for
+ * an owner that frees at the outermost DK entry's exit -- the reap list, which
+ * runs after every resume that entry sees.  A `perform` is then no escape;
+ * only its arguments can carry `b` out (as closure_binding_escapes_reaped). */
+bool sum_box_binding_escapes_reaped(const Expr *e, const Binding *b,
+                                    const Expr *ignore) {
+    bool save = g_esc_perform_ok;
+    g_esc_perform_ok = true;
+    g_esc_allow_sum_accessors = true;
+    bool r = binding_escapes_impl(e, b, /*allow_box_accessors=*/true, ignore);
+    g_esc_allow_sum_accessors = false;
+    g_esc_perform_ok = save;
+    return r;
+}
+
 /* sum-payload-box-leaks-at-match: is `m` a match on the bare binding `b` with
  * no arm binding the whole scrutinee?  Patterns are flat (a constructor arm
  * binds its fields, nothing nests), so `is_var` is the only whole-value

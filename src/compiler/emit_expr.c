@@ -6029,9 +6029,38 @@ char *emit_erased_param_into_byval_sink(EmitCtx *ctx, Buf *body,
                                CK_CARRIER, CK_CONCRETE, rs);
 }
 
+/* if-arm-typed-from-unresolved-first-arm: an `if` arm whose value is the
+ * int64 carrier WORD -- a generic call's result, `(id-opt (none))`, that
+ * nothing specialized at the merge's type -- headed into a merge temp the
+ * `if`'s own concrete type declared by value (`tur_adt_Option__int`).  The
+ * assignment was an int-to-struct one cc rejects; read the aggregate back out
+ * of the word instead (the carrier->concrete readback, which also spells a
+ * NULL None carrier and frees an owned inline-C box).  NULL when `val` is not
+ * such a word or the sink is not that aggregate; else malloc'd.  `val` is
+ * borrowed. */
+static char *if_arm_carrier_word_into_byval_temp(EmitCtx *ctx, Buf *body,
+                                                 const char *sink_c, Type sink,
+                                                 const char *val) {
+    if (!sink_c || !val || !emit_str_is_bare_ident(val)) return NULL;
+    size_t sl = strlen(sink_c);
+    if (sl == 0 || sink_c[sl - 1] == '*' || strncmp(sink_c, "tur_adt_", 8) != 0)
+        return NULL;
+    const char *ac = emit_ident_emitted_ctype(ctx, val);
+    if (!ac || (strcmp(ac, "int64_t") != 0 && strcmp(ac, "intptr_t") != 0))
+        return NULL;
+    Type rs = emit_resolve_type(ctx, sink);
+    if (!emit_type_is_byvalue_adt(ctx, rs) &&
+        !(g_sr1_sum_byvalue && emit_type_is_byvalue_sum(ctx, rs)))
+        return NULL;
+    const char *want = emit_type_c_name(ctx, rs);
+    if (!want || strcmp(want, sink_c) != 0) return NULL;
+    return emit_carrier_bridge(ctx, body, strdup(val),
+                               CK_CARRIER, CK_CONCRETE, rs);
+}
+
 static char *match_arm_carrier_bridge(EmitCtx *ctx, Buf *body,
                                       const Expr *arm_body, const char *tmp,
-                                      char *val) {
+                                      Type match_ty, char *val) {
     const char *tc = tmp ? emit_localvar_lookup_ctype(tmp) : NULL;
     {
         const Expr *ab = arm_body;
@@ -6040,6 +6069,12 @@ static char *match_arm_carrier_bridge(EmitCtx *ctx, Buf *body,
                   ? ab->as.var.binding->type : type_simple(TY_UNKNOWN, CK_COPY);
         char *eb = emit_erased_param_into_byval_sink(ctx, body, ab, tc, at, val);
         if (eb) { free(val); return eb; }
+    }
+    /* if-arm-typed-from-unresolved-first-arm: a generic call's carrier word
+     * into a merge temp the match's own type declared by value. */
+    {
+        char *cw = if_arm_carrier_word_into_byval_temp(ctx, body, tc, match_ty, val);
+        if (cw) { free(val); return cw; }
     }
     if (!tc || !fn_body_tail_is_carrier_producer(arm_body) ||
         fn_body_tail_emits_byvalue_carrier_abi(ctx, arm_body))
@@ -6219,6 +6254,9 @@ static char *emit_if_value(EmitCtx *ctx, Buf *body, const Expr *e) {
             ? emit_erased_param_into_byval_sink(ctx, body, th,
                   if_merge_temp_ctype(tmp, temp_c), e->type, t)
             : NULL;
+        if (!then_erased && if_bv.kind == TY_UNKNOWN)
+            then_erased = if_arm_carrier_word_into_byval_temp(ctx, body,
+                if_merge_temp_ctype(tmp, temp_c), e->type, t);
         if (then_erased) {
             indent_buf(body, ctx->indent);
             buf_printf(body, "%s = %s;\n", tmp, then_erased);
@@ -6276,6 +6314,9 @@ static char *emit_if_value(EmitCtx *ctx, Buf *body, const Expr *e) {
                 ? emit_erased_param_into_byval_sink(ctx, body, eb,
                       if_merge_temp_ctype(tmp, temp_c2), e->type, el)
                 : NULL;
+            if (!else_erased && if_bv.kind == TY_UNKNOWN)
+                else_erased = if_arm_carrier_word_into_byval_temp(ctx, body,
+                    if_merge_temp_ctype(tmp, temp_c2), e->type, el);
             if (else_erased) {
                 indent_buf(body, ctx->indent);
                 buf_printf(body, "%s = %s;\n", tmp, else_erased);
@@ -7660,7 +7701,14 @@ static bool match_scrut_owns_vsp_box(EmitCtx *ctx, const Expr *m, Type scrut_ty)
     while (s && s->kind == EX_ASCRIBE) s = s->as.ascribe_.inner;
     if (!s || s->kind != EX_CALL) return false;
     if (emit_call_drop_after_stamped(ctx, s)) return false;
-    if (!emit_init_owns_fresh_sum(ctx, s)) return false;
+    /* A producer the CPS backend lowers registers the box with the reap list
+     * once (fresh_scrut_reap), so one that performs AFTER minting it -- and so
+     * may hand the same box out once per resume -- is owned here too. */
+    bool reap_once = ctx->match_tail && ctx->match_tail->node == m &&
+                     ctx->match_tail->fresh_scrut && ctx->match_tail->fresh_scrut_reap;
+    if (!emit_init_owns_fresh_sum(ctx, s) &&
+        !(reap_once && call_returns_fresh_sum_box_reaped(s)))
+        return false;
     if (!adt_app_has_boxed_struct_payload(ctx, scrut_ty)) return false;
     for (uint32_t i = 0; i < m->as.match_.n_arms; i++)
         if (m->as.match_.arms[i].pattern.is_var) return false;
@@ -22100,7 +22148,7 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                     } else if (!nil_result && emit_match_arm_yields_value(arm->body)) {
                         char *bv = emit_value(ctx, body, arm->body);
                         bv = match_arm_pbp_deref(ctx, arm->body, e->type, bv);
-                        bv = match_arm_carrier_bridge(ctx, body, arm->body, tmp, bv);
+                        bv = match_arm_carrier_bridge(ctx, body, arm->body, tmp, e->type, bv);
                         indent_buf(body, ctx->indent);
                         emit_merge_assign_bridged(ctx, body, tmp, bv);
                         free(bv);
@@ -22225,7 +22273,7 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                     } else if (!nil_result && emit_match_arm_yields_value(arm->body)) {
                         char *bv = emit_value(ctx, body, arm->body);
                         bv = match_arm_pbp_deref(ctx, arm->body, e->type, bv);
-                        bv = match_arm_carrier_bridge(ctx, body, arm->body, tmp, bv);
+                        bv = match_arm_carrier_bridge(ctx, body, arm->body, tmp, e->type, bv);
                         indent_buf(body, ctx->indent);
                         emit_merge_assign_bridged(ctx, body, tmp, bv);
                         free(bv);
@@ -22394,7 +22442,7 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                                                       ctx->match_tail->env);
                         } else if (!nil_result && emit_match_arm_yields_value(arm->body)) {
                             char *bv = emit_value(ctx, body, arm->body);
-                            bv = match_arm_carrier_bridge(ctx, body, arm->body, tmp, bv);
+                            bv = match_arm_carrier_bridge(ctx, body, arm->body, tmp, e->type, bv);
                             indent_buf(body, ctx->indent);
                             emit_merge_assign_bridged(ctx, body, tmp, bv);
                             free(bv);
@@ -23090,7 +23138,7 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                     } else if (!nil_result && emit_match_arm_yields_value(arm->body)) {
                         char *bv = emit_value(ctx, body, arm->body);
                         bv = match_arm_pbp_deref(ctx, arm->body, e->type, bv);
-                        bv = match_arm_carrier_bridge(ctx, body, arm->body, tmp, bv);
+                        bv = match_arm_carrier_bridge(ctx, body, arm->body, tmp, e->type, bv);
                         indent_buf(body, ctx->indent);
                         emit_merge_assign_bridged(ctx, body, tmp, bv);
                         free(bv);
@@ -23572,7 +23620,7 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                     } else if (!nil_result && emit_match_arm_yields_value(arm->body)) {
                         char *bv = emit_value(ctx, body, arm->body);
                         bv = match_arm_pbp_deref(ctx, arm->body, e->type, bv);
-                        bv = match_arm_carrier_bridge(ctx, body, arm->body, tmp, bv);
+                        bv = match_arm_carrier_bridge(ctx, body, arm->body, tmp, e->type, bv);
                         indent_buf(body, ctx->indent);
                         emit_merge_assign_bridged(ctx, body, tmp, bv);
                         free(bv);

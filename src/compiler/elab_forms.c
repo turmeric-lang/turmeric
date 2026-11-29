@@ -6124,6 +6124,15 @@ Expr *elab_if(Elab *e, const Form *call) {
             return NULL;
         } else {
             result_t = then_->type;
+            /* if-arm-typed-from-unresolved-first-arm: `(if c (none) (some
+             * i))` -- the arms are `type_eq` only because the then arm's open
+             * `A` reads as a wildcard; take the type it grounds to against
+             * the else arm, as `match` does (elab_ground_arm_join). */
+            {
+                Type gj;
+                if (elab_ground_arm_join(e, then_->type, else_->type, &gj))
+                    result_t = gj;
+            }
             /* UT2 (U3): phi downgrade at an if/match join.  The join of two
              * arms that agree on type but disagree on uniqueness is *shared*:
              * unique ∧ unique → unique, but unique ∧ shared → shared (a safe
