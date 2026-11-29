@@ -1,0 +1,93 @@
+;; async-session-body-through-local-deadlocks: an async body that captures a
+;; session endpoint runs on its own OS thread (tur_async_thread_via) -- but
+;; only a lambda written AT the spawn was routed there.  Bound to a local
+;; first, or spawned from a lambda that captured it, the body ran inline on
+;; the spawning thread, blocked in `recv` before the peer could `send`, and
+;; the program hung with no diagnostic.  elab_async now reads the captures
+;; through the binding (closure_fn_binding -> source_fn_def -> closure).
+;;
+;;   via-local   -- `(let [body (fn ...) t (async body)] ...)`: the spawn is
+;;                  the local's one use, so the thread owns the box;
+;;   via-capture -- spawned from `go`, which captured `body`;
+;;   spawn-in-go -- the same, with the future stashed and the body still
+;;                  running (it naps, then reads its capture `k`) after the
+;;                  let that bound `body` has exited.
+;;
+;; The last needed a second fix.  `go` is a lifted function, emitted before
+;; the let whose per-spawn-copy mark (spawn_copy_closure) licenses dropping
+;; the original box, so its spawn never copied: it ran the original, which
+;; the let then freed -- harmless to a parked CPS body, which had copied its
+;; captures out, but a thread-backed body reads its env for as long as it
+;; runs (ASan: heap-use-after-free on the async thread).  A spawn of a
+;; capture of the current lambda now runs a copy it owns whenever the env is
+;; box-only.  Leak-checked.
+;;
+;; Expected output:
+;;   42
+;;   42
+;;   1
+;;   42
+;;   840
+(load "stdlib/session.tur")
+
+(defn free-future [f : ptr<void>] : nil
+  ```c
+  tur_future_free((TurFuture *)f);
+  ```)
+(defn stash [f : ptr<void> put : bool] : ptr<void>
+  ```c
+  static void *g = NULL;
+  if (put) { g = f; }
+  return g;
+  ```)
+(defn no-future [] : ptr<void>
+  ```c
+  return NULL;
+  ```)
+(defn nap [] : nil
+  ```c
+  struct timespec ts = { 0, 50 * 1000 * 1000 };
+  nanosleep(&ts, NULL);
+  ```)
+
+(defn via-local [k : int] : int
+  (let [[s r] (make-session (Send int Close))]
+    (let [body (fn [] : int (let [[n r2] (recv r)] (close r2) (+ n k)))
+          t    (async body)]
+      (let [s2 (send s 5)] (close s2))
+      (let [v (await t)] (free-future t) v))))
+
+(defn via-capture [k : int] : int
+  (let [[s r] (make-session (Send int Close))]
+    (let [body (fn [] : int (let [[n r2] (recv r)] (close r2) (+ n k)))
+          go   (fn [] : ptr<void> (async body))
+          t    (go)]
+      (let [s2 (send s 5)] (close s2))
+      (let [v (await t)] (free-future t) v))))
+
+(defn spawn-in-go [k : int] : int
+  (let [[s r] (make-session (Send int Close))]
+    (let [body (fn [] : int (let [[n r2] (recv r)] (close r2) (nap) (+ n k)))
+          go   (fn [] : int (do (stash (async body) true) 1))]
+      (let [x (go)]
+        (let [s2 (send s 5)] (close s2))
+        x))))
+
+(defn await-stashed [] : int
+  (let [f (stash (no-future) false)
+        v (await f)]
+    (free-future f)
+    v))
+
+(defn turns [i : int acc : int] : int
+  (if (= i 0)
+    acc
+    (turns (- i 1) (+ acc (via-local 37)))))
+
+(defn main [] : int
+  (println (via-local 37))
+  (println (via-capture 37))
+  (println (spawn-in-go 37))
+  (println (await-stashed))
+  (println (turns 20 0))
+  0)

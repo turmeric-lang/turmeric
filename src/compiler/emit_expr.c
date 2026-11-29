@@ -18344,8 +18344,33 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                         sv = sv->kind == EX_ASCRIBE ? sv->as.ascribe_.inner
                                                     : sv->as.fn_to_fat_.inner;
                     const Binding *svb = (sv && sv->kind == EX_VAR) ? sv->as.var.binding : NULL;
-                    if (svb && svb->spawn_copy_closure && fn_expr->type.as.fn.boxed) {
-                        const struct Closure *sc = svb->spawn_copy_closure;
+                    const struct Closure *sc = svb ? svb->spawn_copy_closure : NULL;
+                    /* async-session-body-through-local-deadlocks (found
+                     * fixing it): a let-bound closure spawned from inside a
+                     * lambda that captured it.  That lambda is a lifted
+                     * function, emitted BEFORE the enclosing function whose
+                     * let decides spawn_copy_closure -- so the mark the let
+                     * then sets (and the drop of the original it licenses)
+                     * never reached this spawn, which ran the original box.
+                     * A parked CPS body had copied its captures out by then;
+                     * a thread-backed body reads its env for as long as it
+                     * runs.  So a spawn of a CAPTURE of the current lambda
+                     * whose env a byte copy fully describes runs a copy it
+                     * owns, whatever the let decides; one that is not
+                     * copyable is an escape to the let's walk, which keeps
+                     * the box. */
+                    if (!sc && svb && !svb->spawn_owns_env && ctx->own_cur_fn &&
+                        ctx->own_cur_fn->closure && svb->closure_fn_binding &&
+                        svb->closure_fn_binding->source_fn_def &&
+                        svb->closure_fn_binding->source_fn_def->closure) {
+                        const struct Closure *cur = ctx->own_cur_fn->closure;
+                        bool captured = false;
+                        for (uint32_t ci = 0; ci < cur->n_captures && !captured; ci++)
+                            captured = cur->captures[ci] == svb;
+                        const struct Closure *bc = svb->closure_fn_binding->source_fn_def->closure;
+                        if (captured && closure_env_spawn_copyable(bc)) sc = bc;
+                    }
+                    if (sc && fn_expr->type.as.fn.boxed) {
                         const Symbol *en = sc->env_name;
                         const EmitAbiSpecialization *_isp =
                             emit_inner_closure_spec_for_binding(

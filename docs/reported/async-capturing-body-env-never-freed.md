@@ -247,20 +247,21 @@ capture.
 
 (Checked 2026-11-29: "a local captured by another lambda that spawns it" --
 `async-let-bound-body-env-kept`'s `captured`, listed here until now -- is
-not left. The let follows the capturing lambda `go` as an alias of `body`,
-calling it is an invocation, and `body`'s box is dropped once at the let's
-exit, on this compiler and on the one before this session alike; leak-checked
-clean, 50 turns. A body still parked when the let exits survived it in the
-case checked (a scalar capture read only after the park, the future stashed
-and driven after the let): the body is CPS-lowered, and its entry copies the
-capture it needs past the suspension into its own frame (`__ce->f0 =
-env->k`), so it never reads the box again. That is a property of how the CPS
-lowering saves live values, not something the drop decision checks; a
-capture the lowering kept by reference to the box would not be covered.
-The one spawn that does not copy, the thread-backed one, is never chosen for
-a body spawned through a variable --
-[async-session-body-through-local-deadlocks](async-session-body-through-local-deadlocks.md),
-filed the same day, which a fix there has to keep in view.)
+not left, though not for the reason first written here. The let's escape
+walk follows the capturing lambda `go` and walks its body, where `(async
+body)` reads as no escape once `body` carries the per-spawn copy mark
+(`spawn_copy_closure`, the eighth narrowing); so the let marks it and drops
+the original at its exit. But `go` is a lifted function, emitted BEFORE the
+enclosing function's let sets that mark, so its spawn never copied: it ran
+the original box, which the let then freed. That was survivable only because
+a body that can park is CPS-lowered and its entry copies the captures it
+needs past a suspension into its own frame; a thread-backed body reads its
+env for as long as it runs, and with the
+[async-session-body-through-local-deadlocks](../archive/async-session-body-through-local-deadlocks.md)
+fix routing such a spawn to a thread it was a heap-use-after-free. Fixed with
+that report: a spawn of a CAPTURE of the current lambda whose env is box-only
+runs a copy it owns, whatever the let decides (`emit_expr.c`, EX_ASYNC);
+`async-session-body-through-local` pins it.)
 
 **Narrowed 2026-11-06: a scalar result admits a capture whose drop releases
 something.** `async_spawn_owns_env` (`src/compiler/emit_expr.c`) takes a

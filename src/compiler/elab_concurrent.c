@@ -170,9 +170,23 @@ Expr *elab_async(Elab *e, const Form *call) {
     bool async_on_thread = false;
     if (!g_interpret_mode) {
         const char *cap_name = NULL;
-        if (cl) {
-            for (uint8_t i = 0; i < cl->n_captures; i++) {
-                Binding *cap = cl->captures[i];
+        /* async-session-body-through-local-deadlocks: a lambda bound to a
+         * local first -- `(let [body (fn [] ...)] (async body))`, or `body`
+         * spawned from a lambda that captured it -- is the same body, and
+         * its captures are on the closure its binding was lifted from.
+         * Without this it ran inline and blocked in its first session op. */
+        const struct Closure *rcl = cl;
+        if (!rcl) {
+            const Expr *v = fn_expr;
+            while (v && (v->kind == EX_ASCRIBE || v->kind == EX_FN_TO_FAT))
+                v = v->kind == EX_ASCRIBE ? v->as.ascribe_.inner : v->as.fn_to_fat_.inner;
+            const Binding *vb = (v && v->kind == EX_VAR) ? v->as.var.binding : NULL;
+            if (vb && vb->closure_fn_binding && vb->closure_fn_binding->source_fn_def)
+                rcl = vb->closure_fn_binding->source_fn_def->closure;
+        }
+        if (rcl) {
+            for (uint8_t i = 0; i < rcl->n_captures; i++) {
+                Binding *cap = rcl->captures[i];
                 if (cap->type.kind == TY_SESSION || cap->type.kind == TY_ROLE) {
                     cap_name = cap->name->name;
                     break;
