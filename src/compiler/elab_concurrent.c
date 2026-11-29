@@ -107,6 +107,21 @@ Expr *elab_async(Elab *e, const Form *call) {
         fnitems[0] = form_sym(e->arena, sp, e->sym_fn);
         fnitems[1] = form_vec(e->arena, sp, NULL, 0);      /* [] -- no params */
         fnitems[2] = (Form *)call->as.list.items[1];        /* the original body */
+        /* async-of-fn-param-emits-bad-c: a `(fn [] T)` PARAMETER is carried
+         * as a rank-2 poly fn value (tur_poly_fn_t), not a TY_FN, so it
+         * landed here and the thunk RETURNED the value -- C that does not
+         * compile ("returning tur_poly_fn_t but void * was expected").  It is
+         * the function to run: the thunk calls it. */
+        {
+            const Expr *pv = fn_expr;
+            while (pv && pv->kind == EX_ASCRIBE) pv = pv->as.ascribe_.inner;
+            if (pv && pv->kind == EX_VAR && pv->as.var.binding &&
+                pv->as.var.binding->is_poly_fn) {
+                Form **ci = (Form **)arena_alloc(e->arena, 1 * sizeof(Form *));
+                ci[0] = (Form *)call->as.list.items[1];
+                fnitems[2] = form_list(e->arena, sp, ci, 1);   /* (f) */
+            }
+        }
         Form *thunk = form_list(e->arena, sp, fnitems, 3);
         Expr *wrapped = elab_form(e, thunk);
         if (!wrapped) return NULL;

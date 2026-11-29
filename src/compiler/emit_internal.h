@@ -404,6 +404,11 @@ typedef struct EmitCtx {
     char     **env_struct_cap_ctypes;
     uint32_t  n_env_struct_names;
     uint32_t  cap_env_struct_names;
+    /* async-capturing-body-env-never-freed (shared env): env structs whose
+     * share glue (`__share_glue_<env>`) has been emitted. */
+    const Symbol **share_glue_names;
+    uint32_t  n_share_glue_names;
+    uint32_t  cap_share_glue_names;
     /* TS1: per-signature thunk typedef tracking */
     char    **thunk_typedef_names;
     uint32_t  n_thunk_typedef_names;

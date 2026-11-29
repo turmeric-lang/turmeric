@@ -247,6 +247,16 @@ struct Binding {
      * direct emitter's let (let_mark_spawn_owned), read at the spawn and by
      * the escape walk.  The closure, for its env struct's name. */
     const struct Closure *spawn_copy_closure;
+    /* async-capturing-body-env-never-freed (shared env): a let-bound lambda
+     * spawned more than once, some spawn not awaited, whose env a byte copy
+     * does NOT describe (a Drop-instance or owned `^fat` capture: a copy would
+     * release it twice).  Its box carries a reference count after the env
+     * struct and a share glue that releases only at zero; each spawn retains
+     * it and owns that reference, and the let's own scope-exit drop is the
+     * let's release.  Set by the direct emitter's let (let_mark_spawn_owned)
+     * only when every spawn is in the let's own function, so each is emitted
+     * after the mark.  The closure, for its env struct's name. */
+    const struct Closure *spawn_share_closure;
     /* byvalue-recursive-adt-boxes-are-never-freed: this local is a by-value
      * recursive ADT that does not escape, so the direct emitter frees its SPINE
      * at scope exit (`drop_localowned_<T>(&xs)`).  Emitted directly rather than as
@@ -1598,6 +1608,10 @@ struct Closure {
      * build (CT_LETRAW) even though it captures.  Its boxed env is reaped at the
      * handler case (the generalized __Shift P3.d reap). */
     bool           is_effect_payload;
+    /* async-capturing-body-env-never-freed (shared env): allocate this
+     * lambda's box with a trailing reference count and the share glue
+     * (Binding.spawn_share_closure). */
+    bool           spawn_shared;
     /* closure-stored-beyond-its-let-has-no-owner: bit i set when this env OWNS
      * capture i -- a lambda or a closure-owning struct bound right before this
      * lambda, captured by it and by nothing else, which its own `let` would

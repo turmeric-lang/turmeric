@@ -1,5 +1,32 @@
 # A capturing `async` body's closure env is never freed
 
+**Narrowed a twelfth time 2026-11-29: a multi-spawned local whose env a copy
+does not describe.** A let-bound lambda spawned more than once, some spawn
+not awaited, capturing a Drop-instance value (or an owned `^fat` closure)
+kept its box, the capture with it: no one spawn may own the box, a byte copy
+per spawn would release the capture twice, and the let could not drop a box a
+parked body may still run. Such a box is now counted
+(`Binding.spawn_share_closure`, `Closure.spawn_shared`; `let_mark_spawn_owned`,
+`src/compiler/emit_expr.c`): it is allocated with a `uint64_t` reference
+count after the env struct, set to 1 for the let, and a header glue
+(`__share_glue_<env>`) that drops one reference and runs the env's own glue
+when it was the last -- so every existing drop site, the async runtime's
+included, is a release with no runtime change. Each spawn retains
+(`TUR_ATOMIC_ADD_FETCH_U64`, so a thread-backed spawn is covered) and owns its
+reference; the let's scope-exit drop is the let's. Refused, keeping the box as
+before: a `^mut` cell capture (the let frees the cell itself), a result that
+may view a capture (the last release may come when a spawn settles, while its
+future's value lives on), and a local some lambda in the scope captures (that
+lambda's spawns are emitted before the let marks the box). Pinned by
+`tests/fixtures/async-shared-env-multi-spawn` (leak-checked, with the live
+count: two spawns driven where written, a body still parked when the let
+exits, 50 turns; 1248 B in 52 allocations and 52 live `Res` before).
+
+Found on the way and fixed with it: `(async f)` on a `(fn [] T)` PARAMETER
+emitted C that did not compile -- such a parameter is a rank-2 poly fn value,
+not a TY_FN, so `elab_async` wrapped it in a thunk that returned it instead
+of calling it (`tests/fixtures/async-of-fn-param`).
+
 **Narrowed an eleventh time 2026-11-29 (later the same day): locals,
 binders and constructors in the result.** `closure_result_may_view_capture`
 read any let-bound local or match binder in result position as a possible
@@ -233,17 +260,17 @@ settles. Pinned by `tests/fixtures/async-capturing-body-env-dropped`
 (leak-checked: inline, parking every turn, and 200 spawns in a loop -- 4848 B
 in 202 allocations before, 0 now).
 
-**What is left (2026-11-29, after the eleventh narrowing):** a capture whose
+**What is left (2026-11-29, after the twelfth narrowing):** a capture whose
 drop glue releases something -- an owned `^fat` closure, a Drop instance --
 under a result that may view a capture: the capture itself, or a value
 derived from it through a call that hands it to a parameter its result may
 view (a bare return, inline C, a callee the walk cannot see), whether
 directly in tail position or through a local, binder or constructor (an `rc` cannot be captured by an async body at all,
 TUR-E0010); a let-bound lambda spawned more than once with some spawn not
-awaited whose env is not box-only (a Drop or owned `^fat` capture: a copy
-would need the capture's own clone) or that captures a `^mut` cell (copies
-would need the cell refcounted); an inline-C block in the body that names a
-capture.
+awaited that captures a `^mut` cell (the let frees the cell, so a counted box
+would have to free it instead), or whose Drop / owned `^fat` capture a spawn
+result may view, or that another lambda in the scope captures; an inline-C
+block in the body that names a capture.
 
 (Checked 2026-11-29: "a local captured by another lambda that spawns it" --
 `async-let-bound-body-env-kept`'s `captured`, listed here until now -- is
