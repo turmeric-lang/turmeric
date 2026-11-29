@@ -3345,9 +3345,13 @@ static const DiagExplanation diag_explanations_[] = {
       "  (defn page2 [env : cstr hole : int] : int (+ hole (perform (Ask))))\n"
       "  (serial-reset (page2 \"\" (serial-shift recv 0)))  ; Ask escapes page2\n"
       "A context callee runs when the continuation is RESUMED -- possibly in\n"
-      "another process, from bytes -- so which handlers its effect should reach\n"
-      "is not settled.  Handle the effect inside the receiver or the callee (or\n"
-      "a function it calls), or perform it outside the reset.\n",
+      "another process, from bytes -- so its effect belongs to the handlers\n"
+      "around the RESUME: the receiver's `(k v)`, or a `resume-cont!`, as any\n"
+      "delimited continuation's frames run in the context that invokes it.\n"
+      "A `serial-cont` carries no effect row to tell the resumer that it\n"
+      "needs those handlers, so this is not lowered yet.  Handle the effect\n"
+      "inside the receiver or the callee (or a function it calls), or perform\n"
+      "it outside the reset.\n",
     },
     /* cloneable-shift-unsupported-context-miscompile (D6a) */
     { TUR_E0710_CLONEABLE_CONTEXT_NOT_CAPTURABLE,

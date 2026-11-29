@@ -1116,14 +1116,24 @@ char *emit_effects_cloneable_shift(EmitCtx *ctx, Buf *body, const Expr *e) {
     return tmp;
 }
 
+/* serial-receiver-effect-under-if-closure-or-leaf (shape 3): the serial-reset
+ * whose body is being emitted through the fallback below, so a refused shift
+ * can name a CONTEXT callee an effect escapes instead of blaming the shape. */
+static const Expr *g_serial_reset_cur = NULL;
+
 char *emit_effects_serial_reset(EmitCtx *ctx, Buf *body, const Expr *e) {
     /* cps-backend-direct-lowering-removal D3: the CPS lowering of a serial-reset
      * (emit_cps_serial_reset) is deleted. A serial-reset wrapping a serial-shift
      * in a supported delimited context is now colored and emitted natively by
      * the CT-IR backend, so it never reaches this wrapper. What remains is the
      * sole surviving behavior: a serial-reset with no reachable shift just
-     * evaluates its body. */
-    return emit_value(ctx, body, e->as.serial_reset_.body);
+     * evaluates its body.  (A shift it does reach is refused, and names the
+     * context callee it was refused for -- g_serial_reset_cur.) */
+    const Expr *saved = g_serial_reset_cur;
+    g_serial_reset_cur = e;
+    char *v = emit_value(ctx, body, e->as.serial_reset_.body);
+    g_serial_reset_cur = saved;
+    return v;
 }
 
 /* serial-shift-colored-receiver-rejected: the one receiver the native backend
@@ -1132,6 +1142,8 @@ char *emit_effects_serial_reset(EmitCtx *ctx, Buf *body, const Expr *e) {
  * whose fresh DK root cannot see the handler enclosing the reset.  Returns
  * that function's FnDef so the diagnostic can say so instead of blaming the
  * context shape; NULL for any other rejection. */
+static const FnDef *fn_def_with_escaping_effect(EmitCtx *ctx, const Binding *rb);
+
 static const FnDef *serial_receiver_with_escaping_effect(EmitCtx *ctx, const Expr *e) {
     const Expr *kf = e->as.serial_shift_.k_fn;
     while (kf && kf->kind == EX_ASCRIBE) kf = kf->as.ascribe_.inner;
@@ -1140,6 +1152,12 @@ static const FnDef *serial_receiver_with_escaping_effect(EmitCtx *ctx, const Exp
     else if (kf && kf->kind == EX_CLOSURE && kf->as.closure_.closure
              && kf->as.closure_.closure->fn)
         rb = kf->as.closure_.closure->fn->binding;
+    return fn_def_with_escaping_effect(ctx, rb);
+}
+
+/* The top-level FnDef of `rb` when an effect escapes it (a non-empty declared
+ * or inferred row); NULL otherwise. */
+static const FnDef *fn_def_with_escaping_effect(EmitCtx *ctx, const Binding *rb) {
     const Expr *prog = ctx->program_root;
     if (!rb || !prog || prog->kind != EX_PROGRAM) return NULL;
     for (uint32_t i = 0; i < prog->as.program.n; i++) {
@@ -1158,7 +1176,81 @@ static const FnDef *serial_receiver_with_escaping_effect(EmitCtx *ctx, const Exp
     return NULL;
 }
 
+typedef struct {
+    EmitCtx     *ctx;
+    const Expr  *shift;
+    bool         reached;   /* the walk found the shift */
+    const FnDef *leaf;      /* a context callee an effect escapes, if any */
+    const Expr  *leaf_call;
+} SerialLeafWalk;
+
+static bool serial_leaf_visit(const Expr *x, void *ud);
+
+/* Walk the reset body towards `w->shift`.  A call one of whose arguments
+ * reaches the shift is a frame of the captured context; its callee runs when
+ * the continuation is resumed. */
+static void serial_leaf_walk(const Expr *x, SerialLeafWalk *w) {
+    if (!x || w->reached) return;
+    if (x == w->shift) { w->reached = true; return; }
+    if (x->kind == EX_CALL && x->as.call_.fn_binding && !x->as.call_.fn_expr) {
+        for (uint32_t i = 0; i < x->as.call_.n_args && !w->reached; i++) {
+            serial_leaf_walk(x->as.call_.args[i], w);
+            if (w->reached && !w->leaf) {
+                const FnDef *fd = fn_def_with_escaping_effect(w->ctx,
+                                                              x->as.call_.fn_binding);
+                if (fd) { w->leaf = fd; w->leaf_call = x; }
+            }
+        }
+        return;
+    }
+    cps_visit_children(x, serial_leaf_visit, w);
+}
+
+static bool serial_leaf_visit(const Expr *x, void *ud) {
+    SerialLeafWalk *w = (SerialLeafWalk *)ud;
+    serial_leaf_walk(x, w);
+    return w->reached;
+}
+
 char *emit_effects_serial_shift(EmitCtx *ctx, Buf *body, const Expr *e) {
+    /* Shape 3: an effect escapes a context callee.  Such a callee runs when
+     * the continuation is RESUMED, and the decided semantics is that its
+     * effect reaches the RESUMER's handlers -- the ones around the `(k v)`
+     * call or the `resume-cont!` -- as any delimited continuation's frames
+     * run in the context that invokes it.  A `serial-cont` carries no effect
+     * row, so nothing tells the resumer it needs them yet. */
+    if (g_serial_reset_cur) {
+        SerialLeafWalk w = { ctx, e, false, NULL, NULL };
+        serial_leaf_walk(g_serial_reset_cur->as.serial_reset_.body, &w);
+        if (w.reached && w.leaf) {
+            const FnDef *fd = w.leaf;
+            Buf row; buf_init(&row);
+            effect_row_print(&row, fd->inferred_effect_row
+                                       && !effect_row_is_empty(fd->inferred_effect_row)
+                                   ? fd->inferred_effect_row
+                                   : fd->binding->type.as.fn.effect_row);
+            buf_putc(&row, '\0');
+            const char *nm = fd->binding->name ? fd->binding->name->name : "<lambda>";
+            diag_emit_with_code(DIAG_ERROR, w.leaf_call->span,
+                                TUR_E0706_SERIAL_CONTEXT_NOT_CAPTURABLE,
+                                "'%s' is a frame of this serial-shift's continuation, and an "
+                                "effect escapes it (%s)\n"
+                                "  = note: a frame of the continuation runs when it is resumed, "
+                                "so its effect belongs to the handlers around the resume -- the "
+                                "receiver's `(k v)`, or a `resume-cont!` -- and a serial-cont "
+                                "carries no effect row to tell the resumer so; this is not "
+                                "lowered yet\n"
+                                "  = help: handle the effect inside '%s' (or in a function it "
+                                "calls), or perform it in the receiver or outside the "
+                                "serial-reset; run `tur explain TUR-E0706` for details",
+                                nm, row.data ? row.data : "?", nm);
+            buf_free(&row);
+            char *tmp = fresh_tmp(ctx);
+            indent_buf(body, ctx->indent);
+            buf_printf(body, "int64_t %s = 0; /* serial-shift: rejected (TUR-E0706) */\n", tmp);
+            return tmp;
+        }
+    }
     const FnDef *eff_recv = serial_receiver_with_escaping_effect(ctx, e);
     if (eff_recv) {
         Buf row; buf_init(&row);

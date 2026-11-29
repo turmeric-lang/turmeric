@@ -1,0 +1,81 @@
+;; An `if` / `match` arm that does something and then leaves -- a `do` or a
+;; `let` whose last item is a `return`, an inner `if` / `match` every arm of
+;; which leaves, a `while` body that always returns -- does not reach the code
+;; after the join.  What it did to a local stays on its own path.
+;;
+;; Before, only an arm that WAS a bare `return` counted: `f` below was refused
+;; with TUR-E0201 ("cannot copy unique value 'h'") at `(peek h)`, though the
+;; only arm that released `h` returned; so were `w`, `n`, `mm` and `la`, and
+;; `ty` was "if branches have mismatched types: then=cstr else=int".  Every
+;; `mk` below is matched by exactly one `rel`.
+(defopaque ^affine Widget :int)
+(defn mk [] : Widget (println "  mk") (:: 1 Widget))
+(defn rel [w : Widget] : void (println "  rel") (:: w int) nil)
+(definstance Drop [Widget] (drop [x] : void (rel x)))
+(defn peek [^borrow w : Widget] : int (println "  peek") 1)
+(defn take [w : Widget] : int (rel w) 9)
+
+;; The report's repro: the arm that releases h returns.
+(defn f [c : bool] : int
+  (let [h (mk)]
+    (if c (do (rel h) (return 0)) 0)
+    (peek h)))
+
+;; The leaving arm keeps h while the other hands it on: the drop goes on the
+;; `return` inside the `do`, not after it.
+(defn g [c : bool] : int
+  (let [h (mk)]
+    (if c (do (println "  early") (return 0)) (rel h))
+    1))
+
+;; A while body that always leaves runs at most once, so after the loop h is
+;; still here.
+(defn w [c : bool] : int
+  (let [h (mk)]
+    (while c (return (take h)))
+    (peek h)))
+
+;; An inner if both of whose arms leave, one after handing h on.
+(defn n [c : bool d : bool] : int
+  (let [h (mk)]
+    (if c (if d (do (rel h) (return 1)) (return 2)) (rel h))
+    3))
+
+;; Match arms that do something and then return.
+(defn mm [k : int] : int
+  (let [h (mk)]
+    (match k
+      0 (do (rel h) (return 0))
+      1 (do (println "  one") (return 1))
+      _ nil)
+    (peek h)))
+
+;; A let arm whose body returns.
+(defn la [c : bool] : int
+  (let [h (mk)]
+    (if c (let [z 5] (rel h) (return z)) 0)
+    (peek h)))
+
+;; The arm that leaves does not vote on the if's type.
+(defn ty [c : bool] : cstr
+  (let [x (if c (do (println "  bail") (return "r")) 5)]
+    (if (= x 5) "five" "other")))
+
+(defn main [] : int
+  (println "f t") (println (f true))
+  (println "f f") (println (f false))
+  (println "g t") (println (g true))
+  (println "g f") (println (g false))
+  (println "w t") (println (w true))
+  (println "w f") (println (w false))
+  (println "n tt") (println (n true true))
+  (println "n tf") (println (n true false))
+  (println "n f") (println (n false false))
+  (println "mm 0") (println (mm 0))
+  (println "mm 1") (println (mm 1))
+  (println "mm 2") (println (mm 2))
+  (println "la t") (println (la true))
+  (println "la f") (println (la false))
+  (println (ty true))
+  (println (ty false))
+  0)

@@ -655,6 +655,15 @@ bool expr_is_divergent(const Expr *e) {
             if (!e->as.if_.else_or_null) return false;
             return expr_is_divergent(e->as.if_.then_) &&
                    expr_is_divergent(e->as.if_.else_or_null);
+        case EX_MATCH:
+            /* Every arm leaves, as the elaborator's join now reads it
+             * (elab_tail_leaves): an `if` arm that is such a match yields
+             * nothing, and the `if` is typed from its other arm. */
+            if (e->as.match_.n_arms == 0 || e->as.match_.non_exhaustive)
+                return false;
+            for (uint32_t i = 0; i < e->as.match_.n_arms; i++)
+                if (!expr_is_divergent(e->as.match_.arms[i].body)) return false;
+            return true;
         default:
             return false;
     }
@@ -4299,6 +4308,19 @@ static bool emit_tail_leaves(const Expr *x) {
             x->kind == EX_PANIC || x->kind == EX_PANIC_WITH)
             return true;
         if (x->kind == EX_LET) { x = x->as.let_.body; continue; }
+        if (x->kind == EX_IF) {
+            if (!x->as.if_.else_or_null || !emit_tail_leaves(x->as.if_.then_))
+                return false;
+            x = x->as.if_.else_or_null;
+            continue;
+        }
+        if (x->kind == EX_MATCH) {
+            if (x->as.match_.n_arms == 0 || x->as.match_.non_exhaustive)
+                return false;
+            for (uint32_t a = 0; a < x->as.match_.n_arms; a++)
+                if (!emit_tail_leaves(x->as.match_.arms[a].body)) return false;
+            return true;
+        }
         if (x->kind != EX_DO) return false;
         uint32_t n = emit_do_trailing_drop_glue(x);
         if (n == 0) return false;

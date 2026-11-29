@@ -1,0 +1,65 @@
+f t
+  mk
+  rel
+0
+f f
+  mk
+  peek
+  rel
+1
+g t
+  mk
+  early
+  rel
+0
+g f
+  mk
+  rel
+1
+w t
+  mk
+  rel
+9
+w f
+  mk
+  peek
+  rel
+1
+n tt
+  mk
+  rel
+1
+n tf
+  mk
+  rel
+2
+n f
+  mk
+  rel
+3
+mm 0
+  mk
+  rel
+0
+mm 1
+  mk
+  one
+  rel
+1
+mm 2
+  mk
+  peek
+  rel
+1
+la t
+  mk
+  rel
+5
+la f
+  mk
+  peek
+  rel
+1
+  bail
+r
+five

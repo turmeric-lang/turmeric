@@ -1,0 +1,59 @@
+;; A match arm that leaves -- `(return 20)`, `(do (println "z") (return 20))`
+;; -- yields nothing to the match, so it does not vote on the match's type.
+;;
+;; Before, the first arm's type was the match's: `(return 20)` is typed as
+;; `20`, so `0 (return 20) _ nil` was an `int` match whose `nil` arm was
+;; assigned to an `int64_t` temporary as `((void)0)` -- invalid C ("void value
+;; not ignored as it ought to be").  The constructor-pattern path refused the
+;; same shape outright ("arm types are incompatible -- expected int, got
+;; nil"), and `m5`'s `r` was typed `cstr` from its returning arm.
+(defn m1 [k : int] : int
+  (match k
+    0 (return 20)
+    _ nil)
+  5)
+
+(defn m2 [k : (Option int)] : int
+  (match k
+    (Some x) (return x)
+    (None) nil)
+  5)
+
+(defn m3 [k : int] : int
+  (match k
+    0 (do (println "z") (return 20))
+    _ nil)
+  5)
+
+(defn m4 [k : int] : int
+  (let [r (match k
+            0 (return 20)
+            _ 7)]
+    (+ r 1)))
+
+(defn m5 [k : int] : cstr
+  (let [r (match k
+            0 (return "early")
+            _ 7)]
+    (if (= r 7) "seven" "other")))
+
+;; Every arm leaves: the match takes the first arm's type, as `if` does.
+(defn m6 [k : int] : int
+  (match k
+    0 (return 1)
+    _ (do (println "other") (return 2))))
+
+(defn main [] : int
+  (println (m1 0))
+  (println (m1 1))
+  (println (m2 (Some 20)))
+  (println (m2 (None)))
+  (println (m3 0))
+  (println (m3 1))
+  (println (m4 0))
+  (println (m4 1))
+  (println (m5 0))
+  (println (m5 1))
+  (println (m6 0))
+  (println (m6 1))
+  0)

@@ -1,8 +1,11 @@
 # An escaping effect in a serial-shift context is refused under an `if`, in a capturing receiver, or in a leaf
 
 **Narrowed 2026-10-03: shapes 1 and 2 are fixed; shape 3 (a leaf) stays
-open, and is a semantics question rather than a lowering gap.**  See "Fixed
-2026-10-03" at the end.
+open.**  See "Fixed 2026-10-03" at the end.
+
+**Semantics decided 2026-11-29: a leaf's effect belongs to the RESUMER's
+handlers.**  Not lowered yet; the refusal now says so and names the callee.
+See "Shape 3: decided 2026-11-29" below.
 
 **Severity: low.** A compile-time refusal (`TUR-E0706`), not a wrong answer;
 `tur --interpret` runs all three.  The residue of
@@ -63,6 +66,66 @@ Shapes 1 and 2 compile now (`serial-shift-receiver-effect-under-if`,
   heap join threads a fat fn value.
 - (3): decide the semantics first -- probably "the resumer's handlers", which
   means `resume-cont!` would need to run the chain on the caller's `__kont`.
+  **Decided 2026-11-29: the resumer's handlers** (see below).
+
+## Shape 3: decided 2026-11-29
+
+**The semantics: the resumer's handlers.**  A context callee is a frame of the
+captured continuation; it runs when the continuation is invoked, so its
+`perform` reaches the handlers around that invocation -- the receiver's
+`(k v)`, or the `resume-cont!` that runs bytes another process saved.  This is
+how any delimited continuation composes: the reset delimits what is captured,
+and the handlers above the reset are not part of it, so they cannot travel
+with it.  The capturer's handlers could not be the answer in general anyway: a
+continuation resumed from bytes has no capturer left.  In the fixture both
+readings coincide (the receiver resumes `k` under the same `handle`), and
+`tur --interpret` prints 42.
+
+**What lowering it takes** -- why it is not done here.  Each step is real work
+in a different layer:
+
+1. **An effect row on `serial-cont`.**  `(k v)` elaborates to the
+   `tur_serial_cont_resume` builtin, which is not colored, so nothing makes
+   the receiver (or the caller of `resume-cont!`) thread a continuation --
+   `recv` in the fixture is pure as far as the classifier can see.  The
+   continuation's type has to carry the row of the frames it holds (`page2`'s
+   `{Ask}`), computed at the reset from the context callees, and a call
+   through it has to count as performing that row.
+2. **A colored resume.**  With the row known, `(k v)` in a colored receiver
+   becomes a call that composes a copy of the chain onto the receiver's
+   `__kont` (replace the chain's terminal `dk_done` with it) and runs it there,
+   instead of running it standalone (`dk_invoke` in `tur_serial_cont_resume`,
+   `src/compiler/emit_dk_runtime.c`).  `resume-cont!` needs the same
+   colored entry; a direct-style caller keeps today's standalone run, and an
+   effect escaping it is then refused at that call.
+3. **A colored frame kind.**  A leaf frame today is a `DKK_FRAME` wrapper
+   `(env, value) -> value` that calls the callee's direct entry.  An
+   effectful callee's frame has to be a `DKK_RESUME_FRAME`, which is handed
+   `k->next` and calls `page2__cps(env, value, next)` -- the shape the outward
+   receiver call already uses for the lifted rest.
+4. **Marshalling for it.**  The serial marshaler maps frames to stable names
+   (`<fn>$L`, `$2L`, ...) through `SkReg`; the colored frame needs its own
+   tag and registry entry so a saved continuation round-trips, and the
+   deserializer must refuse one whose resumer is direct-style.
+5. **Lift the IR refusal.**  `build_marshal_reset` (`src/passes/cps_ir.c`)
+   rejects a call frame whose callee is colored with an escaping row
+   (`callee_colored(b, fb) && fn_effect_may_escape(b, fb)`, three sites);
+   it would mark the frame colored instead.
+
+Until then the shape is refused, now with a TUR-E0706 that names the callee
+and its row and says why, instead of the generic "restructure the context
+into a supported shape" (`serial_leaf_walk`, `src/compiler/emit_effects.c`;
+`tur explain TUR-E0706` carries the decision too):
+
+```
+error [TUR-E0706]: 'page2' is a frame of this serial-shift's continuation, and an effect escapes it ({Ask})
+  = note: a frame of the continuation runs when it is resumed, so its effect belongs to the handlers around the resume -- the receiver's `(k v)`, or a `resume-cont!` -- and a serial-cont carries no effect row to tell the resumer so; this is not lowered yet
+  = help: handle the effect inside 'page2' (or in a function it calls), or perform it in the receiver or outside the serial-reset; run `tur explain TUR-E0706` for details
+```
+
+The two "has no lowering here" errors that follow it (on the `perform` in
+`page2` and the `handle` in `main`) are the evicted functions' own, as they
+were for a receiver before shape 1's fix.
 
 ## Fixed 2026-10-03: shapes 1 and 2
 

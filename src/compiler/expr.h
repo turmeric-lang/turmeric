@@ -2348,6 +2348,10 @@ struct Expr {
             struct Expr *scrutinee;
             MatchArm    *arms;      /* arena-allocated array */
             uint32_t     n_arms;
+            /* `(match ^non-exhaustive ...)`: a value no arm names falls out
+             * of the match instead of being refused, so the match does not
+             * leave even when every arm does (elab_tail_leaves). */
+            bool         non_exhaustive;
         } match_;
         /* IT4: Tagged union injection — wraps a member value into tur_tagged_t */
         struct {

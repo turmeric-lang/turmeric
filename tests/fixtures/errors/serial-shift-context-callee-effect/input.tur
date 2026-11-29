@@ -2,11 +2,11 @@
 ;;
 ;; `page2` is a frame of the captured continuation, so it runs when the
 ;; continuation is RESUMED, not when it is captured -- possibly in another
-;; process, from bytes.  Which handlers its `perform` should reach is a
-;; question about what a marshalled continuation's effects mean (the
-;; resumer's? the capturer's?), not a lowering gap, so the shape stays refused
-;; until that is decided (serial-receiver-effect-under-if-closure-or-leaf,
-;; shape 3).  `tur --interpret` runs it (42).
+;; process, from bytes.  Its `perform` belongs to the RESUMER's handlers (the
+;; receiver's `(k v)` here, or a `resume-cont!`), decided 2026-11-29; a
+;; `serial-cont` carries no effect row to say so, so the shape stays refused,
+;; now naming `page2` and `{Ask}` (serial-receiver-effect-under-if-closure-or-
+;; leaf, shape 3).  `tur --interpret` runs it (42).
 ;;
 ;; This directory used to pin shape 1 -- an escaping RECEIVER effect under an
 ;; `if` in the context -- which compiles now
