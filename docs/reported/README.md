@@ -38,7 +38,7 @@ directory is worse for triage than no index.
 
 | Report | Severity | One line |
 | --- | --- | --- |
-| [if-arm-typed-from-unresolved-first-arm](if-arm-typed-from-unresolved-first-arm.md) | low-medium (type error) | `(if c (none) (some i))` is typed `(Option A)`: the `if` join keeps the then arm's type when the arms are `type_eq` with a tyvar read as a wildcard, so a `match` on it binds `x : A` and `(+ x 1)` fails. Not CPS-specific; the arms the other way round, or an ascription, work. `Result` too |
+| ~~[if-arm-typed-from-unresolved-first-arm](../archive/if-arm-typed-from-unresolved-first-arm.md)~~ | low-medium (type error) | **RESOLVED 2026-11-29** (archived): arms over one ADT that are `type_eq` only through a wildcard tyvar join slot by slot (`elab_ground_arm_join`) in `if` and both `match` forms -- `(Option A)` + `(Option int)`, `(Result T cstr)` + `(Result int E)`. A generic call's carrier arm into the by-value merge temp is read back (`if_arm_carrier_word_into_byval_temp`; a cc error on `main` with the arms the other way round too), and a carrier-returning instance method boxes a by-value arm from what its temp holds. Pinned by `if-arm-grounded-by-later-arm` |
 
 ## Found executing fnfield-struct-binder-frees-borrowed-closure (filed 2026-11-28)
 

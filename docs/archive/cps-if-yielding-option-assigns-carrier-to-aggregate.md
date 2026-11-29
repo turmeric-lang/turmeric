@@ -20,9 +20,9 @@ has the concrete type to bridge at. Pinned by
 and a 10000-step loop). Four of its six functions failed to build before.
 
 Writing it turned up
-[if-arm-typed-from-unresolved-first-arm](../reported/if-arm-typed-from-unresolved-first-arm.md):
-`(if c (none) (some i))` -- the `none` arm first -- is a type error before
-any CPS lowering. Kept as filed below.
+[if-arm-typed-from-unresolved-first-arm](if-arm-typed-from-unresolved-first-arm.md):
+`(if c (none) (some i))` -- the `none` arm first -- was a type error before
+any CPS lowering (resolved the same day). Kept as filed below.
 
 
 **Severity:** medium (cc error: the program does not build).

@@ -4894,6 +4894,16 @@ static void emit_fn_return_spelling(EmitCtx *ctx, Buf *out, const Expr *fn_e,
             if (body_cty && strcmp(body_cty, "int64_t") != 0)
                 struct_cty = body_cty;
         }
+        /* if-arm-typed-from-unresolved-first-arm: what the hoist temp HOLDS
+         * outranks the arm's type here too.  An arm of an `if` whose join
+         * grounded to a concrete `(Result User cstr)` is built by value (the
+         * ABI scan specializes each arm's constructor at the `if`'s type),
+         * while the arm's own type -- `(err "x") : (Result T cstr)` -- still
+         * reads as the carrier; returning the aggregate through the bare
+         * `(int64_t)(intptr_t)` bridge was a cc error. */
+        if (struct_cty && strcmp(struct_cty, "int64_t") == 0 && ret_val_ct &&
+            strncmp(ret_val_ct, "tur_adt_", 8) == 0 && !strchr(ret_val_ct, '*'))
+            struct_cty = ret_val_ct;
         /* hkt-rc-construct-body-boxes-handle: the spill exists to pass a
          * BY-VALUE aggregate through the dict's uniform `int64_t` slot.  A
          * value that is already carrier-width needs no box, and boxing one

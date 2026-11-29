@@ -1,10 +1,50 @@
 # `(if c (none) (some i))` is typed `(Option A)`: the `if` keeps an unresolved first arm's type
 
+**Status: RESOLVED 2026-11-29.** Three changes, because grounding the join
+exposed two emitter gaps behind it:
+
+- **The join** (`elab_ground_arm_join`, `src/compiler/elab_structs.c`). Two
+  arms over one ADT that are `type_eq` only because a type variable reads as
+  a wildcard now join slot by slot, each open variable grounded against its
+  peer (`arm_ground_join`, which unlike `arm_arg_join` never takes the
+  tolerant `type_eq` shortcut at an application). `(Option A)` + `(Option
+  int)` is `(Option int)`; `(Result T cstr)` + `(Result int E)` is `(Result
+  int cstr)`. Used by the `if` join (`elab_forms.c`), the constructor-pattern
+  `match` join (`match_arm_type_compatible`) and the literal-pattern one. It
+  answers only when the result is concrete, so an arm with an open
+  constructor slot keeps its carrier rule, and a generic body whose arm names
+  the signature's own variable keeps the old type.
+- **A carrier arm into a by-value merge temp** (`emit_expr.c`,
+  `if_arm_carrier_word_into_byval_temp`). A concrete join declares the merge
+  temp by value. An arm that really is the int64 carrier -- a generic call's
+  result, `(id-opt (none))` -- was assigned into it raw. That was a cc error
+  on `main` already with the arms the other way round (`(if c o (id-opt
+  (none)))`); the arm is now read back with the carrier->concrete bridge, in
+  `if` arms and in `match` arms (`match_arm_carrier_bridge` now takes the
+  match's type).
+- **An instance method's carrier return** (`emit_fns.c`, the
+  `inst_method_carrier_spill` path). With the join concrete, the ABI scan
+  builds each arm's constructor by value, but the arm's own type still read
+  as the carrier, so a carrier-returning instance method returned the
+  aggregate through a bare `(int64_t)(intptr_t)` cast
+  (`generic-wrapper-tail-forwards-return-dispatch`,
+  `generic-wrapper-over-return-dispatch-method`). The spill now sizes the box
+  from what the hoist temp holds.
+
+`tests/fixtures/byval-result-field-access`'s snapshot moved: its `parse`
+(declared the bare `Result`) now builds both arms by value and boxes at the
+return, where it called the carrier constructors before; same output.
+
+Pinned by `tests/fixtures/if-arm-grounded-by-later-arm` (leak-checked): none
+first, err first, both `match` forms, the carrier arm in both positions and
+as a `match` arm, a generic body, and the CPS versions. Kept as filed below.
+
+
 **Severity:** low-medium (type error on a correct program; reordering the arms
 or ascribing the `if` works around it).
 
 Found 2026-11-29 fixing
-[cps-if-yielding-option-assigns-carrier-to-aggregate](../archive/cps-if-yielding-option-assigns-carrier-to-aggregate.md).
+[cps-if-yielding-option-assigns-carrier-to-aggregate](cps-if-yielding-option-assigns-carrier-to-aggregate.md).
 Not CPS-specific: it reproduces in a function that performs nothing.
 
 ```turmeric

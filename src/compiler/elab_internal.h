@@ -2206,6 +2206,11 @@ Expr *elab_coerce_to_any(Elab *e, Expr *value);
 /* none-arm-not-grounded-by-sibling-some-arm: retype a bare-typed nullary
  * constructor arm of a join to the joined application (elab_structs.c). */
 bool elab_retype_nullary_ctor_arm(Expr *arm, Type joined);
+/* if-arm-typed-from-unresolved-first-arm: the concrete join of two arms over
+ * one ADT whose open type variables ground against each other
+ * (`(Option A)` + `(Option int)`, `(Result T cstr)` + `(Result int E)`).
+ * False unless the result is a concrete application.  elab_structs.c. */
+bool elab_ground_arm_join(Elab *e, Type a, Type b, Type *out);
 /* The `any`-bridge adaptor for a function value whose signature differs from
  * the slot's only in where `any` appears (elab_call.c); NULL leaves it alone. */
 Expr *elab_fn_any_bridge(Elab *e, Expr *arg, const Type *want_decl,
