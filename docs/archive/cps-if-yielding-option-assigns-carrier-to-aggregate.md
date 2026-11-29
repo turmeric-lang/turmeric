@@ -1,5 +1,30 @@
 # An `if` yielding an `Option` inside a CPS function emits an int-to-struct assignment
 
+**Status: RESOLVED 2026-11-29.** An inline join declared at a by-value
+aggregate no longer takes the int64 carrier word raw
+(`src/compiler/emit_cps_ir.c`). Two halves:
+
+- When the `(none)` arm's binder is filled from the spec's by-value result
+  and only delivered to the join, `emit_letraw` hands the join that aggregate
+  itself (`letraw_feeds_byval_join`, `byval_sub_name`) -- no reaped box, so a
+  loop through the `if` allocates nothing.
+- Any other word reaching such a join (the arm's value went through a
+  `let`-bound name, a generic `none()` carrier) is read back with the
+  carrier->concrete bridge at the delivery (`deliver_word_into_byval_join`),
+  which also spells a NULL `None` carrier.
+
+The join record now keeps the param's full `Type` (`ptype`) so the readback
+has the concrete type to bridge at. Pinned by
+`tests/fixtures/cps-if-yielding-option-into-join` (the report's shape, a
+`let`-bound `if`, a nested `if`, the readback path through `let` and `do`,
+and a 10000-step loop). Four of its six functions failed to build before.
+
+Writing it turned up
+[if-arm-typed-from-unresolved-first-arm](../reported/if-arm-typed-from-unresolved-first-arm.md):
+`(if c (none) (some i))` -- the `none` arm first -- is a type error before
+any CPS lowering. Kept as filed below.
+
+
 **Severity:** medium (cc error: the program does not build).
 
 Found 2026-11-28 writing `tests/fixtures/cps-threaded-fn-value-in-if-arm`.

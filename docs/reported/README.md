@@ -34,6 +34,12 @@ sentence above does not cover them. If you touch this file, check
 `ls docs/reported/` against it -- an index that silently omits a quarter of the
 directory is worse for triage than no index.
 
+## Found executing cps-if-yielding-option-assigns-carrier-to-aggregate (filed 2026-11-29)
+
+| Report | Severity | One line |
+| --- | --- | --- |
+| [if-arm-typed-from-unresolved-first-arm](if-arm-typed-from-unresolved-first-arm.md) | low-medium (type error) | `(if c (none) (some i))` is typed `(Option A)`: the `if` join keeps the then arm's type when the arms are `type_eq` with a tyvar read as a wildcard, so a `match` on it binds `x : A` and `(+ x 1)` fails. Not CPS-specific; the arms the other way round, or an ascription, work. `Result` too |
+
 ## Found executing fnfield-struct-binder-frees-borrowed-closure (filed 2026-11-28)
 
 | Report | Severity | One line |
@@ -49,7 +55,7 @@ directory is worse for triage than no index.
 
 | Report | Severity | One line |
 | --- | --- | --- |
-| [cps-if-yielding-option-assigns-carrier-to-aggregate](cps-if-yielding-option-assigns-carrier-to-aggregate.md) | medium (cc error) | In a function the CPS emitter lowers, `(match (if c (some i) (none)) ...)` assigns the int64 carrier to a join declared at the `Option` aggregate type; cc rejects it. A helper computing the `Option` outside the CPS function works |
+| ~~[cps-if-yielding-option-assigns-carrier-to-aggregate](../archive/cps-if-yielding-option-assigns-carrier-to-aggregate.md)~~ | medium (cc error) | **RESOLVED 2026-11-29** (archived): an inline join declared at a by-value aggregate takes the `(none)` arm's spec result itself when the arm's int64 binder only feeds it (`letraw_feeds_byval_join`), and reads any other carrier word back through the carrier->concrete bridge (`deliver_word_into_byval_join`). Pinned by `cps-if-yielding-option-into-join` |
 
 ## Found executing cps-byvalue-struct-with-closure-field (filed 2026-11-27)
 
