@@ -1212,7 +1212,12 @@ static TuriValue native_map_hamt(TuriEnv *e, TuriValue *a, uint32_t n, void *ud)
  * widens.  An index past what has been recorded reads TURI_INT, which is the
  * same default an absent key gave -- so a vec built by another native
  * (schema/json int64 buffers) is unaffected. */
-typedef struct { void *key; uint8_t *tags; size_t n_tags; } TurVecTagEnt;
+/* plot-typed-api-has-no-ffi-shim: `foreign` marks a vec compiled code made
+ * and the session reads in place (a spice export's `(Vec float)` result, a
+ * `mat`'s data): a bare `{data, len, cap}` header with no tracking slot, which
+ * vec-free frees as such.  Cleared when the session makes a vec at the same
+ * address. */
+typedef struct { void *key; uint8_t *tags; size_t n_tags; bool foreign; } TurVecTagEnt;
 static TurVecTagEnt *g_vec_tag_tab = NULL;
 static size_t g_vec_tag_cap = 0;
 static size_t g_vec_tag_n   = 0;
@@ -1224,9 +1229,12 @@ static size_t vec_tag_probe(void *key) {
         h = (h + 1) & mask;
     return h;
 }
-static void vec_tag_set(void *key, size_t idx, uint8_t tag) {
-    if (!key) return;
-    if (g_vec_tag_n * 2 >= g_vec_tag_cap) {
+/* The table's entry for `key`, made when `create` and absent; NULL when
+ * absent and not created (or out of memory). */
+static TurVecTagEnt *vec_tag_ent(void *key, bool create) {
+    if (!key) return NULL;
+    if (g_vec_tag_cap == 0 && !create) return NULL;
+    if (create && g_vec_tag_n * 2 >= g_vec_tag_cap) {
         size_t old_cap = g_vec_tag_cap;
         TurVecTagEnt *old = g_vec_tag_tab;
         g_vec_tag_cap = old_cap ? old_cap * 2 : 64;
@@ -1238,11 +1246,19 @@ static void vec_tag_set(void *key, size_t idx, uint8_t tag) {
                 g_vec_tag_n++;
             }
         free(old);
+        if (!g_vec_tag_tab) { g_vec_tag_cap = 0; g_vec_tag_n = 0; return NULL; }
     }
     size_t h = vec_tag_probe(key);
-    if (!g_vec_tag_tab[h].key) g_vec_tag_n++;
-    g_vec_tag_tab[h].key = key;
-    TurVecTagEnt *ent = &g_vec_tag_tab[h];
+    if (!g_vec_tag_tab[h].key) {
+        if (!create) return NULL;
+        g_vec_tag_n++;
+        g_vec_tag_tab[h].key = key;
+    }
+    return &g_vec_tag_tab[h];
+}
+static void vec_tag_set(void *key, size_t idx, uint8_t tag) {
+    TurVecTagEnt *ent = vec_tag_ent(key, true);
+    if (!ent) return;
     if (idx >= ent->n_tags) {
         size_t nn = ent->n_tags ? ent->n_tags : 8;
         while (idx >= nn) nn *= 2;
@@ -1342,6 +1358,8 @@ static TuriValue native_vec_new(TuriEnv *env, TuriValue *a, uint32_t n, void *ud
     (void)a; (void)n; (void)ud;
     int64_t *v = (int64_t *)calloc(4, sizeof(int64_t));
     if (!v) return turi_nil();
+    TurVecTagEnt *stale = vec_tag_ent(v, false);
+    if (stale) stale->foreign = false;   /* a compiled vec freed here before */
     TuriCollBuf *node = turi_env_track_collection(env, v, vec_buf_destroy,
                                                   vec_buf_scan);
     if (node) node->relocate = vec_buf_relocate;
@@ -1391,6 +1409,10 @@ void turi_vec_retag_all(TuriValue vec, uint8_t tag) {
     int64_t *v = vec.tag == TURI_INT ? (int64_t *)(intptr_t)vec.as_int : NULL;
     if (!v) return;
     for (int64_t i = 0; i < v[1]; i++) vec_tag_set(v, (size_t)i, tag);
+}
+void turi_vec_mark_foreign(void *hdr) {
+    TurVecTagEnt *ent = vec_tag_ent(hdr, true);
+    if (ent) ent->foreign = true;
 }
 void turi_vec_truncate(TuriValue vec) {
     int64_t *v = vec.tag == TURI_INT ? (int64_t *)(intptr_t)vec.as_int : NULL;
@@ -1453,6 +1475,15 @@ static TuriValue native_vec_free(TuriEnv *env, TuriValue *a, uint32_t n, void *u
     if (n < 1) return turi_nil();
     int64_t *v = (int64_t *)(intptr_t)a[0].as_int;
     if (!v) return turi_nil();
+    /* A vec compiled code made has no tracking slot: free it as the plain
+     * header it is, as compiled vec-free would. */
+    TurVecTagEnt *ent = vec_tag_ent(v, false);
+    if (ent && ent->foreign) {
+        ent->foreign = false;
+        free((void *)(intptr_t)v[0]);
+        free(v);
+        return turi_nil();
+    }
     /* interp-collections-never-freed: tombstone the tracking node so the
      * turi_env_free teardown pass does not free this buffer a second time. */
     turi_env_untrack_collection((TuriCollBuf *)(intptr_t)v[3]);

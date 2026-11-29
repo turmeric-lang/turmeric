@@ -482,23 +482,32 @@ static void *image_sym_quiet(TurSpiceImage *img, const char *sym) {
 /* notebook-cells-cannot-call-inline-c-spices: resolve the callback
  * trampoline of every :fn slot of the export just appended.  A missing one
  * (an image built before trampolines) is left NULL: the call reports
- * "rebuild the spice" rather than the load failing. */
+ * "rebuild the spice" rather than the load failing.  A :vec slot may have
+ * one too -- a vec of functions (plot-typed-api-has-no-ffi-shim) -- and one
+ * whose elements are not functions has none, which leaves it NULL. */
 static void resolve_cb_tramps(TurSpiceImage *img, TurSpiceExport *e) {
     bool any = false;
     for (uint32_t k = 0; k < e->n_args && !any; k++)
-        any = e->arg_classes[k] == 'c';
+        any = e->arg_classes[k] == 'c' || e->arg_classes[k] == 'V';
     if (!any) return;
     e->cb_tramps = (void **)calloc(e->n_args, sizeof(void *));
     if (!e->cb_tramps) return;
     size_t cap = strlen(e->mangled) + 32;
     char *sym = (char *)malloc(cap);
     if (!sym) return;
+    bool found = false;
     for (uint32_t k = 0; k < e->n_args; k++) {
-        if (e->arg_classes[k] != 'c') continue;
+        if (e->arg_classes[k] != 'c' && e->arg_classes[k] != 'V') continue;
         snprintf(sym, cap, "%s__ffi_cb%u", e->mangled, (unsigned)k);
         e->cb_tramps[k] = image_sym_quiet(img, sym);
+        if (e->cb_tramps[k]) found = true;
     }
     free(sym);
+    /* No slot has one: leave the field NULL, as for an export with none. */
+    bool want = false;
+    for (uint32_t k = 0; k < e->n_args && !want; k++)
+        want = e->arg_classes[k] == 'c';
+    if (!found && !want) { free(e->cb_tramps); e->cb_tramps = NULL; }
 }
 
 /* Parse `<mod>/<name> -> <mangled> :: (<tags>) -> <ret>` into one

@@ -23879,26 +23879,80 @@ static bool ffi_vec_elem_type(const Type *t, Type *elem) {
 }
 
 /* plot-typed-api-has-no-ffi-shim: the element types a `(Vec T)` slot can
- * carry across the FFI, as the host rebuilds or reads them cell by cell (see
- * marshal_vec_arg in src/turi/ffi_thunk.c): a word the host's own vec
- * already stores the way compiled code reads it -- an int, a pointer, an
- * opaque handle, an existential package, a double's bits, a cstr, a bool --
- * or a by-value record, which compiled code keeps as a malloc'd box per cell
- * (container_elem_form CE_BOX) and the host packs from its record value.
- * Not a callback, a nested vec, a float32 (its cell spelling is not the
- * host's double), or anything else '?' already declines. */
-static char ffi_shim_class_for_type(const Type *t, bool is_return);
+ * carry across the FFI, as the host reads or rebuilds them cell by cell (the
+ * TurFfiValSpec marshaller in src/turi/ffi_thunk.c):
+ *   - a word the host's own vec already stores the way compiled code reads
+ *     it -- an int, a pointer, an opaque handle, an existential package, a
+ *     double's bits, a cstr, a bool;
+ *   - a float32, whose compiled cell is the float's 32 bits (the host's is a
+ *     double): converted;
+ *   - a by-value record, which compiled code keeps as a malloc'd box per
+ *     cell (container_elem_form CE_BOX), and whose own vec fields follow
+ *     these rules too (ffi_record_vec_fields_ok);
+ *   - another vec, by these rules;
+ *   - in a PARAMETER's vec only (`allow_fn`), a function compiled code calls
+ *     through the fat protocol -- the callback signatures a `:fn` slot takes
+ *     -- which the host wraps in a box around the slot's trampoline.  Not in
+ *     a result, a nested vec or a record: the host could not call a function
+ *     compiled code made.
+ * The depth bound stops a type that holds itself (`Node [kids : (Vec Node)]`)
+ * from recursing for ever; nothing on the v1 line nests eight deep. */
+#define FFI_VAL_MAX_DEPTH 8
 
-static bool ffi_vec_elem_supported(Type elem) {
-    if (elem.kind == TY_FLOAT32) return false;
-    char c = ffi_shim_class_for_type(&elem, /*is_return=*/false);
+static char ffi_shim_class_for_type_d(const Type *t, bool is_return, int depth);
+static bool ffi_cb_sig_supported(const Type *pty);
+
+static bool ffi_vec_elem_supported(Type elem, bool allow_fn, int depth) {
+    if (depth > FFI_VAL_MAX_DEPTH) return false;
+    Type inner;
+    if (ffi_vec_elem_type(&elem, &inner))
+        return ffi_vec_elem_supported(inner, false, depth + 1);
+    if (elem.kind == TY_FN)
+        return allow_fn && !elem.as.fn.cfnptr && !elem.as.fn.is_variadic &&
+               repr_of(&elem, REPR_POS_CONTAINER_ELEM) == REPR_FAT_HANDLE &&
+               ffi_cb_sig_supported(&elem);
+    if (elem.kind == TY_FLOAT32) return container_elem_form(elem) == CE_WORD;
+    char c = ffi_shim_class_for_type_d(&elem, /*is_return=*/false, depth + 1);
     if (c == 's') return container_elem_form(elem) == CE_BOX;
     if (c == 'f') return container_elem_form(elem) == CE_WORD;
     if (c == 'i') return container_elem_form(elem) == CE_WORD;
     return false;
 }
 
+/* A record's `(Vec T)` fields cross with the record -- its C bytes hold the
+ * vec's pointer word, which the host marshals as it does a vec slot -- so a
+ * field's vec must be one a slot could carry (no functions).  That holds for
+ * a record nested in it by value too (linalg's `lufac` holds two `mat`s, each
+ * with a `(Vec float)`), down to the four levels of field path the host
+ * records (TUR_FFI_FIELD_PATH_MAX); `level` counts them. */
+#define FFI_FIELD_PATH_MAX 4
+static bool ffi_record_vec_fields_ok(const AdtDef *def, int level, int depth) {
+    if (!def || depth > FFI_VAL_MAX_DEPTH || def->n_ctors < 1) return false;
+    const CtorDef *ct = def->ctors[0];
+    for (uint32_t i = 0; i < ct->n_fields; i++) {
+        const CtorField *f = &ct->fields[i];
+        Type ft = f->full_type ? *f->full_type : emit_type_from_kind(f->kind);
+        Type el;
+        if (ffi_vec_elem_type(&ft, &el)) {
+            if (level >= FFI_FIELD_PATH_MAX ||
+                !ffi_vec_elem_supported(el, false, depth + 1))
+                return false;
+            continue;
+        }
+        const AdtDef *fd = ft.kind == TY_ADT ? ft.as.adt_.def
+                         : ft.kind == TY_APP ? type_adt_app_def(&ft) : NULL;
+        if (fd && !fd->is_heap && !fd->is_opaque && adt_is_byvalue_product(fd) &&
+            !ffi_record_vec_fields_ok(fd, level + 1, depth + 1))
+            return false;
+    }
+    return true;
+}
+
 static char ffi_shim_class_for_type(const Type *t, bool is_return) {
+    return ffi_shim_class_for_type_d(t, is_return, 0);
+}
+
+static char ffi_shim_class_for_type_d(const Type *t, bool is_return, int depth) {
     if (!t) return '?';
     /* plot-typed-api-has-no-ffi-shim: an existential package --
      * `AnyRenderer`, `(exists [a] [(Renderer a)] a)` -- is a heap-boxed
@@ -23915,7 +23969,8 @@ static char ffi_shim_class_for_type(const Type *t, bool is_return) {
     {
         Type elem;
         if (ffi_vec_elem_type(t, &elem))
-            return ffi_vec_elem_supported(elem) ? 'V' : '?';
+            return ffi_vec_elem_supported(elem, !is_return && depth == 0, depth)
+                 ? 'V' : '?';
     }
     const AdtDef *def = t->kind == TY_ADT ? t->as.adt_.def
                       : t->kind == TY_APP ? type_adt_app_def(t)
@@ -23929,7 +23984,7 @@ static char ffi_shim_class_for_type(const Type *t, bool is_return) {
      * *out_i names.  Spelled :record in the manifest. */
     if (t->kind == TY_ADT && def && !def->is_heap && def->n_type_params == 0 &&
         !type_is_transparent_int_newtype(*t) && adt_is_byvalue_product(def))
-        return 's';
+        return ffi_record_vec_fields_ok(def, 0, depth) ? 's' : '?';
     return ffi_shim_class_for_kind(t->kind, is_return);
 }
 
@@ -23991,6 +24046,13 @@ static bool ffi_cb_param_supported(const Expr *e, const FnDef *fd, uint32_t j) {
             || (e->type.as.fn.arg_flags && j < e->type.as.fn.arity &&
                 FN_ARG_FLAG(e->type.as.fn, j, FA_FAT));
     if (!fat && !ffi_cb_param_is_poly(e, fd, j)) return false;
+    return ffi_cb_sig_supported(pty);
+}
+
+/* The callback signatures the trampoline carries: arguments and result a
+ * scalar, an opaque handle, an existential or a by-value record, on the typed
+ * thunk ABI. */
+static bool ffi_cb_sig_supported(const Type *pty) {
     uint32_t n = pty->as.fn.arity;
     if (n > 255) return false;
     Type ps[256];
@@ -24035,9 +24097,8 @@ static char ffi_shim_param_class(const Expr *e, const FnDef *fd, uint32_t j) {
  * Same set as ffi_shim_param_class, so the manifest's :fn slots and these
  * symbols stay in lockstep. */
 static void emit_ffi_callback_trampoline(Buf *out, const char *mangled,
-                                         const Expr *e, const FnDef *fd,
-                                         uint32_t j) {
-    const Type *pty = ffi_shim_param_type(e, fd, j);
+                                         uint32_t j, const Type *pty,
+                                         bool poly) {
     uint32_t n = pty->as.fn.arity;
     Type rt = ffi_cb_result_type(pty);
     char rc = ffi_shim_class_for_type(&rt, /*is_return=*/true);
@@ -24045,7 +24106,6 @@ static void emit_ffi_callback_trampoline(Buf *out, const char *mangled,
      * typed thunk widens a narrow-int result to int64_t; a poly carrier's
      * concrete call site spells every slot with its own C type, a wide record
      * argument aside (an int64 box pointer in both). */
-    bool poly = ffi_cb_param_is_poly(e, fd, j);
     const char *rcty = rc == 'v' ? "void"
                      : poly      ? type_c_name(rt)
                                  : thunk_result_slot_c_name(rt);
@@ -24170,9 +24230,21 @@ static void emit_ffi_export_shims(const EmitCtx *ctx, Buf *out,
         if (!representable) continue;
 
         char *mangled = raw_name_for_binding(b);
-        for (uint32_t j = 0; j < fd->n_params; j++)
-            if (ffi_shim_param_class(e, fd, j) == 'c')
-                emit_ffi_callback_trampoline(out, mangled, e, fd, j);
+        for (uint32_t j = 0; j < fd->n_params; j++) {
+            char pc = ffi_shim_param_class(e, fd, j);
+            Type el;
+            if (pc == 'c')
+                emit_ffi_callback_trampoline(out, mangled, j,
+                                             ffi_shim_param_type(e, fd, j),
+                                             ffi_cb_param_is_poly(e, fd, j));
+            /* A vec of functions: its cells are fat closure handles, so the
+             * host boxes each session function around this slot's
+             * trampoline for the element's signature. */
+            else if (pc == 'V' &&
+                     ffi_vec_elem_type(ffi_shim_param_type(e, fd, j), &el) &&
+                     el.kind == TY_FN)
+                emit_ffi_callback_trampoline(out, mangled, j, &el, false);
+        }
         buf_printf(out,
                    "void %s__ffi(const int64_t *iv, const double *fv, "
                    "int64_t *out_i, double *out_f) {\n",

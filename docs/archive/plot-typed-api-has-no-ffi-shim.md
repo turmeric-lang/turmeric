@@ -169,9 +169,66 @@ use-after-free); and another module's inline C calling a private
 `^export-as` defn (with the linkage fix reverted, `dlopen` refuses the
 image).
 
-Not done: a vec of vecs, of functions or of `float32` elements still has
-no class, nor does a record whose field is a session vec deeper than one
-level (the record's `(Vec float)` field crosses as the session's word, as
-it did before, but is not pinned). A `cstr` cell the session made in
-scratch memory and compiled code keeps dangles after a rewind exactly as a
-plain `:cstr` argument kept by compiled code already does.
+## Follow-up 2026-11-29: the element kinds the first cut left out
+
+The first cut left a vec of vecs, of functions and of `float32` without a
+class, and a record's vec field half done. Looking into the last turned up a
+silent bug: a record's `(Vec Point)` field crossed as the session's vec of
+INTERPRETER records, which compiled code read as boxes (garbage, measured);
+and a record result's `(Vec float)` field reached the session as the compiled
+vec with no element tags, so its floats read back as ints. All of it now goes
+through one recursive description per slot, `TurFfiValSpec`
+(`src/turi/ffi_thunk.h`), noted from the module's defn on import:
+
+- **`(Vec float32)`**: a compiled cell is the float's 32 bits, the session's a
+  double, so it crosses as a converted copy (narrowed in, widened back, and
+  written back if compiled code changed it).
+- **A parameter's `(Vec (fn ...))`**: a compiled cell is a fat closure handle
+  -- the protocol a `^fat` parameter already uses -- so the image carries a
+  `<export>__ffi_cb<k>` trampoline for the element's signature and the
+  session boxes each function around it, in a copy. Write-back maps a handle
+  back to its session function.
+- **`(Vec (Vec T))`**: an inner vec's header is the session's, so a vec of
+  word vecs is shared and pinned all the way down; one with records,
+  float32s or functions inside is copied deep.
+- **A record's vec fields**, its own and those of records it holds by value
+  (linalg's `lufac` holds two `mat`s): each field's word is marshalled as a
+  vec slot is -- pinned when shared, copied when not -- at the byte offset and
+  field path the import records (`ffi_val_rec_fields`, `src/turi/eval.c`).
+  The emitter admits a record only when every such field is a vec it could
+  carry (`ffi_record_vec_fields_ok`); a record that holds a vec of functions
+  is declined rather than marshalled wrong.
+- **A vec of words compiled code made** -- a `(Vec float)` result, a `mat`'s
+  data -- is read in place rather than copied: it stays compiled code's
+  (linalg's `mat-free` frees it, and an earlier draft that copied it into a
+  session vec double-freed at teardown), its cells get their element tags,
+  and it is marked foreign (`turi_vec_mark_foreign`), so the session's
+  `vec-free` frees it as the bare `{data, len, cap}` header it is.
+
+Pinned by `tur_embed_attach_spice`'s fourteen further exports: float32 out
+and back, a vec of session functions (named and capturing) called from
+compiled code and shortened by it, vecs of float vecs and of record vecs, an
+inner vec compiled code pushes, a `(Vec Pf)` field alone and in a
+`(Vec Grp)`, a `(Vec float)` field in and out, a record field's vec
+compiled code keeps surviving the sweeps, and a compiled vec freed by the
+session's `vec-free`. With the field marshalling removed, the record checks
+read back `9e-310` and the pinned field crashes.
+
+Still not done:
+
+- **A function compiled code makes, in a vec.** A `(Vec (fn ...))` result,
+  and a write-back that finds a function the session did not make, are
+  refused: the session has no way to call a compiled closure. That would
+  take an invoker per signature in the image -- the trampoline's mirror --
+  and nothing wants it yet. Note that compiled code re-boxes a function it
+  reads from a vec and pushes again (`(vec-push! fs (vec-get fs 0))`
+  allocates a `{drop, __tur_fatshim_*, handle}` wrapper, never freed), so
+  even the session's own function comes back unrecognisable that way.
+- **`Option` / `Result` slots** (linalg's `eigen-sym`) have no class, as
+  before.
+- A `cstr` the session made in scratch memory and compiled code keeps
+  dangles after a rewind, exactly as a plain `:cstr` argument kept by
+  compiled code already does.
+- A session vec compiled code FREES (a cell's own `mat` handed to
+  `mat-free`) is freed again at teardown: the session cannot know an
+  export consumes its argument.

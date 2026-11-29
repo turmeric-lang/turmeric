@@ -2950,6 +2950,18 @@ bool tur_eval_agg_to_bytes(const AdtDef *def, const char *sig, TuriValue v,
     return true;
 }
 
+bool tur_eval_struct_set_path(TuriValue rec, const uint32_t *path, uint32_t n,
+                              TuriValue v) {
+    for (uint32_t d = 0; d < n; d++) {
+        if (rec.tag != TURI_STRUCT || !rec.as_struct ||
+            path[d] >= rec.as_struct->n_fields)
+            return false;
+        if (d + 1 == n) { rec.as_struct->fields[path[d]] = v; return true; }
+        rec = rec.as_struct->fields[path[d]];
+    }
+    return false;
+}
+
 /* jit-ffi-c2mir-plan F5: `(callback-ptr f [sig])` under the interpreter.
  * Builds a process-lifetime context pinning the Turmeric function and asks
  * the provider for a C function pointer whose generated body calls
@@ -14009,6 +14021,10 @@ static void ffi_note_export_callbacks(const Expr *e, const FnDef *fd,
         Type ft = full ? *full
                 : (fd->params && fd->params[j]) ? fd->params[j]->type
                                                 : fd->param_types[j];
+        /* plot-typed-api-has-no-ffi-shim: a vec of functions boxes each one
+         * around the slot's trampoline for the ELEMENT's signature. */
+        Type vel;
+        if (ffi_vec_elem_type(&ft, &vel) && vel.kind == TY_FN) ft = vel;
         if (ft.kind != TY_FN) continue;
         uint32_t n = ft.as.fn.arity;
         TurFfiCbSpec sp;
@@ -14055,40 +14071,124 @@ static void ffi_note_export_callbacks(const Expr *e, const FnDef *fd,
     }
 }
 
-/* plot-typed-api-has-no-ffi-shim: a spice export's `(Vec T)` slot (manifest
- * :vec) marshals its cells by T -- as they are for a word, packed into the
- * boxes compiled code keeps a record in for a by-value record -- and the
- * manifest does not say which T.  The module's defn does: noted on import,
- * as the records above are.  The emitter admits exactly these element types
- * (emit_module.c ffi_vec_elem_supported). */
-static char ffi_vec_spec_for(Type t, TurFfiVecSpec *sp) {
+/* plot-typed-api-has-no-ffi-shim: how a spice export's vec and record slots
+ * cross (TurFfiValSpec, ffi_thunk.h).  The manifest says only :vec /
+ * :record; the module's defn says the element types and the records' vec
+ * fields, so they are noted on import, as the records' layouts are.  The
+ * emitter admits exactly what this describes (emit_module.c
+ * ffi_vec_elem_supported, ffi_record_vec_fields_ok); a type that holds itself
+ * stops at the same depth. */
+#define FFI_VAL_MAX_DEPTH 8
+
+static bool ffi_val_spec_build(Type t, TurFfiValSpec *sp, bool allow_fn,
+                               int depth);
+
+/* A record view's vec fields, its own and those of records it holds by
+ * value, appended to `sp->fields` with their byte offsets (leaf by leaf, as
+ * agg_collect_leaves flattens) and field paths. */
+static bool ffi_val_rec_fields(const AggRec *r, TurFfiValSpec *sp,
+                               const size_t *offs, int nleaf, uint32_t *leaf,
+                               uint32_t *path, uint8_t plen, int depth) {
+    const CtorDef *ct = r->def->ctors[0];
+    for (uint32_t i = 0; i < ct->n_fields; i++) {
+        AggRec in; Type inargs[8]; Type owned;
+        memset(&in, 0, sizeof in);
+        AggFieldClass c = agg_field_class_in(r, &ct->fields[i], &in, NULL,
+                                             inargs, 8, &owned);
+        /* Past the path's room only a vec field is a problem. */
+        if (plen < TUR_FFI_FIELD_PATH_MAX) path[plen] = i;
+        if (c == AGGF_NESTED) {
+            /* Advances *leaf by the nested record's leaves. */
+            bool ok = ffi_val_rec_fields(&in, sp, offs, nleaf, leaf, path,
+                                         (uint8_t)(plen + 1), depth);
+            free_struct_app_type(owned);
+            if (!ok) return false;
+            continue;
+        }
+        if (c != AGGF_SCALAR) { free_struct_app_type(owned); return false; }
+        bool is_vec = ffi_vec_elem_type(&owned, NULL);
+        if (is_vec && plen >= TUR_FFI_FIELD_PATH_MAX) {
+            free_struct_app_type(owned);
+            return false;
+        }
+        if (is_vec) {
+            TurFfiValSpec child;
+            bool ok = ffi_val_spec_build(owned, &child, false, depth + 1);
+            TurFfiValField *nf = ok && (int)*leaf < nleaf
+                ? (TurFfiValField *)realloc(sp->fields,
+                                            (sp->n_fields + 1) * sizeof *nf)
+                : NULL;
+            TurFfiValSpec *cv = nf ? (TurFfiValSpec *)malloc(sizeof *cv) : NULL;
+            if (nf) sp->fields = nf;
+            if (!cv) {
+                tur_ffi_val_spec_clear(&child);
+                free_struct_app_type(owned);
+                return false;
+            }
+            *cv = child;
+            TurFfiValField *f = &sp->fields[sp->n_fields++];
+            memset(f, 0, sizeof *f);
+            f->off = offs[*leaf];
+            memcpy(f->path, path, (size_t)(plen + 1) * sizeof *path);
+            f->path_len = (uint8_t)(plen + 1);
+            f->vec = cv;
+        }
+        free_struct_app_type(owned);
+        (*leaf)++;
+    }
+    return true;
+}
+
+static bool ffi_val_spec_build(Type t, TurFfiValSpec *sp, bool allow_fn,
+                               int depth) {
+    memset(sp, 0, sizeof *sp);
+    if (depth > FFI_VAL_MAX_DEPTH) return false;
     Type elem;
-    if (!ffi_vec_elem_type(&t, &elem)) return 0;
-    Type et = ffi_rec_slot_type(elem);
+    if (ffi_vec_elem_type(&t, &elem)) {
+        sp->kind = 'V';
+        sp->elem = (TurFfiValSpec *)calloc(1, sizeof *sp->elem);
+        return sp->elem && ffi_val_spec_build(elem, sp->elem, allow_fn, depth + 1);
+    }
+    if (t.kind == TY_FN) {
+        sp->kind = 'k';
+        return allow_fn && !t.as.fn.cfnptr;
+    }
+    if (t.kind == TY_FLOAT32) { sp->kind = 'F'; return true; }
+    Type et = ffi_rec_slot_type(t);
     const AdtDef *d = extern_slot_agg_def(et);
     if (d) {
+        if (d->is_heap || d->is_opaque || d->n_ctors < 1) return false;
+        sp->kind = 's';
         sp->def = d;
         sp->sig = agg_sig_build(et, NULL, 0, NULL);
-        return sp->sig ? 's' : '?';
+        if (!sp->sig) return false;
+        size_t offs[64];
+        char codes[64];
+        int nleaf = 0;
+        if (!tur_jit_ffi_struct_layout(sp->sig, NULL, NULL, offs, codes, 64, &nleaf))
+            return false;
+        AggRec r; r.def = d; r.args = NULL; r.n_args = 0;
+        uint32_t leaf = 0, path[TUR_FFI_FIELD_PATH_MAX];
+        return ffi_val_rec_fields(&r, sp, offs, nleaf, &leaf, path, 0, depth);
     }
     switch (et.kind) {
-        case TY_FLOAT: case TY_FLOAT64: return 'f';
-        case TY_CSTR:                   return 'c';
-        case TY_BOOL:                   return 'b';
+        case TY_FLOAT: case TY_FLOAT64: sp->kind = 'f'; return true;
+        case TY_CSTR:                   sp->kind = 'c'; return true;
+        case TY_BOOL:                   sp->kind = 'b'; return true;
         case TY_INT: case TY_PTR_VOID:
         case TY_INT8: case TY_INT16: case TY_INT32: case TY_INT64:
         case TY_UINT8: case TY_UINT16: case TY_UINT32: case TY_UINT64:
-            return 'i';
+            sp->kind = 'i'; return true;
         default:
-            return '?';
+            return false;
     }
 }
 
-static void ffi_note_export_vecs(const Expr *e, const FnDef *fd,
+static void ffi_note_export_vals(const Expr *e, const FnDef *fd,
                                  TuriClosure *cl) {
     uint32_t n = fd->n_params;
     bool have_fn = e->type.kind == TY_FN;
-    TurFfiVecSpec *specs = (TurFfiVecSpec *)calloc((size_t)n + 1, sizeof *specs);
+    TurFfiValSpec *specs = (TurFfiValSpec *)calloc((size_t)n + 1, sizeof *specs);
     if (!specs) return;
     bool ok = true;
     for (uint32_t j = 0; ok && j <= n; j++) {
@@ -14104,13 +14204,16 @@ static void ffi_note_export_vecs(const Expr *e, const FnDef *fd,
               : (fd->params && fd->params[j - 1]) ? fd->params[j - 1]->type
                                                   : fd->param_types[j - 1];
         }
-        char c = ffi_vec_spec_for(t, &specs[j]);
-        if (c == '?') ok = false;
-        specs[j].elem = c;
+        /* Only a vec slot and a by-value record slot have a spec; a function
+         * may be a vec's element only in a parameter. */
+        bool vec = ffi_vec_elem_type(&t, NULL);
+        const AdtDef *d = vec ? NULL : extern_slot_agg_def(ffi_rec_slot_type(t));
+        if (vec || (d && !d->is_heap && !d->is_opaque))
+            ok = ffi_val_spec_build(t, &specs[j], /*allow_fn=*/j > 0, 0);
     }
-    if (ok && tur_ffi_native_note_vecs(cl->native, cl->native_ud, specs, n))
+    if (ok && tur_ffi_native_note_vals(cl->native, cl->native_ud, specs, n))
         return;
-    for (uint32_t j = 0; j <= n; j++) free(specs[j].sig);
+    for (uint32_t j = 0; j <= n; j++) tur_ffi_val_spec_clear(&specs[j]);
     free(specs);
 }
 
@@ -14452,9 +14555,9 @@ static TuriValue eval_expr_impl(TuriEnv *env, EvalFrame *frame, const Expr *e) {
                     if (tur_ffi_native_wants_callbacks(nat.as_closure->native,
                                                        nat.as_closure->native_ud))
                         ffi_note_export_callbacks(e, fndef, nat.as_closure);
-                    if (tur_ffi_native_wants_vecs(nat.as_closure->native,
+                    if (tur_ffi_native_wants_vals(nat.as_closure->native,
                                                   nat.as_closure->native_ud))
-                        ffi_note_export_vecs(e, fndef, nat.as_closure);
+                        ffi_note_export_vals(e, fndef, nat.as_closure);
                     TuriValue bare = turi_env_get(env, fname);
                     if (bare.tag != TURI_CLOSURE ||
                         bare.as_closure != nat.as_closure)

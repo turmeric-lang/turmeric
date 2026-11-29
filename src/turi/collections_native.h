@@ -38,6 +38,10 @@ TuriValue turi_vec_elem(TuriValue vec, size_t i);
  * refill it from the compiled copy of a vec of records. */
 void      turi_vec_retag_all(TuriValue vec, uint8_t tag);
 void      turi_vec_truncate(TuriValue vec);
+/* A vec compiled code made, which the session reads in place: vec-free frees
+ * it as a bare header (it has no tracking slot), and the session never frees
+ * it otherwise -- it is not tracked. */
+void      turi_vec_mark_foreign(void *hdr);
 
 /* Exposed for wk_register_sym_natives (interpreter_natives.c): MapKey[Sym] reuses the
  * int-carrier comparator and the cstr box (a Sym is a one-word interned

@@ -682,16 +682,22 @@ Five more slot kinds ride on those registers:
   with records, import the module first: its defn gives the callback's
   signature.
 - **`:vec`** -- a `(Vec T)` parameter or result whose element is a word (an
-  int, pointer, opaque handle or existential), a `float`, a `cstr`, a
-  `bool` or a by-value record. A vec of words is handed over itself: one
-  vec, so what either side pushes the other sees. A vec of records is
-  copied into the layout compiled code keeps records in (a box per cell),
-  and copied back after the call if compiled code changed it; a record the
-  session pushes after the call is not seen by a compiled holder of the
-  copy. A `(Vec T)` result comes back as a new session vec. Either way the
-  vec is kept for as long as the session, since compiled code may hold it
-  (plot's renderers keep their data). Import the module first: its defn
-  gives `T`.
+  int, pointer, opaque handle or existential), a `float`, a `float32`, a
+  `cstr`, a `bool`, a by-value record or another such vec -- and, in a
+  parameter, a function. A vec of words (or of vecs of words) is handed
+  over itself: one vec, so what either side pushes the other sees. A vec of
+  records, `float32`s or functions is copied into the layout compiled code
+  keeps them in (a box per record, a float's 32 bits, a closure handle
+  around the slot's trampoline), and copied back after the call if compiled
+  code changed it; what the session pushes after the call is not seen by a
+  compiled holder of the copy. A vec of words compiled code returns is read
+  in place (it stays compiled code's, and `vec-free` frees it); any other
+  result comes back as a new session vec. A vec handed over is kept for as
+  long as the session, since compiled code may hold it (plot's renderers
+  keep their data). Import the module first: its defn gives `T`.
+- **A record's vec fields** cross by the same rules, in a record nested by
+  value too, so a `defstruct` with a `(Vec Point)` field takes a session
+  record as it is.
 
 The marshaler accepts compatible Turmeric values:
 
@@ -714,9 +720,9 @@ error: ffi: 'sh/add42' expects 1 arg, got 0
 
 ### Current limits (v1)
 
-- **Other structured types** -- a heap ADT, an `Option`, a `(Vec T)` of
-  anything but the elements above (a vec of vecs, of functions, of
-  `float32`) -- have no class, so an export taking or returning one gets no
+- **Other structured types** -- a heap ADT, an `Option` or `Result`, a
+  `(Vec T)` of anything but the elements above, a vec of functions as a
+  result -- have no class, so an export taking or returning one gets no
   `__ffi` shim. The REPL reports that when the export is called. An
   embedder that attaches the spice (the notebook) leaves the export's own
   defn in place instead, which runs if it is plain Turmeric and stops at

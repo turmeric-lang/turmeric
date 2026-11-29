@@ -124,7 +124,9 @@ static const char *FIXTURE =
     "          apply-sum count-if Pf pf-apply pf-sample Crv crv-new crv-at crv-free\n"
     "          papply-sum pcount3 ppf-apply ppf-sample pb3 fb3\n"
     "          sq rc sh-area1 sh-total sh-free sh-free-all pf-vsum fv-sum cv-len bv-count\n"
-    "          fv-push2 pf-push2 Hold fv-hold hold-sum hold-free)\n"
+    "          fv-push2 pf-push2 Hold fv-hold hold-sum hold-free\n"
+    "          kept-free f32-vsum f32-push2 fn-vsum fn-drop vv-sum pv-sum vv-push\n"
+    "          Grp grp-vsum grps-vsum Ser ser-sum ser-make ser-hold fv-make)\n"
     "  (defn apply-sum [^fat f : (fn [float] float) n : int] : float\n"
     "    ```c\n"
     "    double s = 0;\n"
@@ -316,6 +318,54 @@ static const char *FIXTURE =
     "  (defn fv-hold [xs : (Vec float)] : Hold (:: (__hold-raw (:: xs ptr<void>)) Hold))\n"
     "  (defn hold-sum [h : Hold] : float (__hold-sum-raw (:: h ptr<void>)))\n"
     "  (defn hold-free [h : Hold] : nil (__box-free-raw (:: h ptr<void>)))\n"
+    "  (defn __kept [op : int v : ptr<void>] : nil\n"
+    "    ```c\n"
+    "    /* Vecs compiled code made and handed out, freed at the end of the test\n"
+    "     * (the session copies them; the compiled original is not its to free). */\n"
+    "    typedef struct { int64_t *data; int64_t len; int64_t cap; } V;\n"
+    "    static void *kept[16];\n"
+    "    static int nk = 0;\n"
+    "    if (op == 0) { if (nk < 16) kept[nk++] = v; return; }\n"
+    "    for (int i = 0; i < nk; i++) { free(((V *)kept[i])->data); free(kept[i]); }\n"
+    "    nk = 0;\n"
+    "    ```)\n"
+    "  (defn kept-free [] : nil (__kept 1 (:: 0 ptr<void>)))\n"
+    "  (defn __f32s [xs : (Vec float32) i : int n : int acc : float32] : float32\n"
+    "    (if (>= i n) acc (__f32s xs (+ i 1) n (+ acc (vec-get xs i)))))\n"
+    "  (defn f32-vsum [xs : (Vec float32)] : float32\n"
+    "    (+ (__f32s xs 0 (vec-len xs) (:: 0.0 float32)) (:: (__triple-f 0.0) float32)))\n"
+    "  (defn f32-push2 [xs : (Vec float32) x : float32] : (Vec float32)\n"
+    "    (do (vec-push! xs (+ x (:: (__triple-f 0.0) float32))) xs))\n"
+    "  (defn __fns [fs : (Vec (fn [float] float)) x : float i : int n : int acc : float] : float\n"
+    "    (if (>= i n) acc (__fns fs x (+ i 1) n (+ acc ((vec-get fs i) x)))))\n"
+    "  (defn fn-vsum [fs : (Vec (fn [float] float)) x : float] : float\n"
+    "    (+ (__triple-f 0.0) (__fns fs x 0 (vec-len fs) 0.0)))\n"
+    "  (defn fn-drop [fs : (Vec (fn [float] float))] : int\n"
+    "    (do (vec-drop-last! fs) (+ (__triple-raw 0) (vec-len fs))))\n"
+    "  (defn __vvs [vs : (Vec (Vec float)) i : int n : int acc : float] : float\n"
+    "    (if (>= i n) acc\n"
+    "      (__vvs vs (+ i 1) n (+ acc (let [v (vec-get vs i)] (__fv-s v 0 (vec-len v) 0.0))))))\n"
+    "  (defn vv-sum [vs : (Vec (Vec float))] : float (+ (__triple-f 0.0) (__vvs vs 0 (vec-len vs) 0.0)))\n"
+    "  (defn __pvs [vs : (Vec (Vec Pf)) i : int n : int acc : float] : float\n"
+    "    (if (>= i n) acc\n"
+    "      (__pvs vs (+ i 1) n (+ acc (let [v (vec-get vs i)] (__pf-vs v 0 (vec-len v) 0.0))))))\n"
+    "  (defn pv-sum [vs : (Vec (Vec Pf))] : float (+ (__triple-f 0.0) (__pvs vs 0 (vec-len vs) 0.0)))\n"
+    "  (defn vv-push [vs : (Vec (Vec float))] : (Vec (Vec float))\n"
+    "    (let [v (vec-of 0.25 (__triple-f 0.0))]\n"
+    "      (do (__kept 0 (:: v ptr<void>)) (vec-push! vs v) vs)))\n"
+    "  (defstruct Grp [label : cstr pts : (Vec Pf)])\n"
+    "  (defn grp-vsum [g : Grp] : float\n"
+    "    (let [ps (. g pts)] (+ (__triple-f 0.0) (__pf-vs ps 0 (vec-len ps) 0.0))))\n"
+    "  (defn __grps [gs : (Vec Grp) i : int n : int acc : float] : float\n"
+    "    (if (>= i n) acc (__grps gs (+ i 1) n (+ acc (grp-vsum (vec-get gs i))))))\n"
+    "  (defn grps-vsum [gs : (Vec Grp)] : float (__grps gs 0 (vec-len gs) 0.0))\n"
+    "  (defstruct Ser [label : cstr xs : (Vec float)])\n"
+    "  (defn ser-sum [s : Ser] : float (fv-sum (. s xs)))\n"
+    "  (defn ser-make [x : float] : Ser\n"
+    "    (let [v (vec-of x (+ x (__triple-f 0.0)))]\n"
+    "      (do (__kept 0 (:: v ptr<void>)) (Ser \"made\" v))))\n"
+    "  (defn ser-hold [s : Ser] : Hold (fv-hold (. s xs)))\n"
+    "  (defn fv-make [x : float] : (Vec float) (vec-of x (+ x (__triple-f 0.0))))\n"
     "  (defn answer [] : int 42)\n"
     "  (defn greet [] : cstr\n"
     "    ```c\n"
@@ -389,7 +439,10 @@ int main(void) {
     "                         Pf pf-apply pf-sample crv-new crv-at crv-free\n"
     "                         papply-sum pcount3 ppf-apply ppf-sample pb3 fb3\n"
     "                         sq rc sh-area1 sh-total sh-free sh-free-all pf-vsum fv-sum cv-len\n"
-    "                         bv-count fv-push2 pf-push2 fv-hold hold-sum hold-free])";
+    "                         bv-count fv-push2 pf-push2 fv-hold hold-sum hold-free\n"
+    "                         kept-free f32-vsum f32-push2 fn-vsum fn-drop vv-sum pv-sum\n"
+    "                         vv-push Grp grp-vsum grps-vsum Ser ser-sum ser-make ser-hold\n"
+    "                         fv-make])";
 
     /* Control: without the image, the first inline-C call is the refusal. */
     TuriEnv *ctl = turi_env_new();
@@ -411,9 +464,10 @@ int main(void) {
      * dep-twice pt-sum pt-make b3-sum b3-make apply-sum count-if pf-apply
      * pf-sample crv-new crv-at crv-free papply-sum pcount3 ppf-apply
      * ppf-sample pb3 fb3, the fifteen existential and vec exports from sq
-     * to hold-free, and afx/draw's draw-twice -- not tagged-id (no
+     * to hold-free, the fourteen nested-vec exports from kept-free to
+     * fv-make, and afx/draw's draw-twice -- not tagged-id (no
      * definition), not the dep's `twice` (not this spice's export). */
-    CHECK(n == 42, "attach: binds the forty-two exports the FFI can marshal");
+    CHECK(n == 56, "attach: binds the fifty-six exports the FFI can marshal");
     CHECK(turi_env_attach_spice_for_module(env, "afx/core", tur) == 0,
           "attach: a module an attached image provides is not loaded twice");
     CHECK(turi_env_attach_spice_for_module(env, "no/such-module", tur) == 0,
@@ -526,6 +580,55 @@ int main(void) {
               "  (+ (. (vec-get r 0) y) (. (vec-get r 1) x)))"), 3.75),
           "vec: a (Vec Pf) result comes back as session records");
 
+    /* The kinds the first cut left out: float32 cells, function cells,
+     * vecs of vecs, and records whose fields are vecs. */
+    CHECK(is_float(turi_eval(env,
+              "(f32-vsum (vec-of (:: 0.5 float32) (:: 1.25 float32) (:: 2.0 float32)))"),
+              3.75),
+          "vec: a vec of float32 is narrowed into compiled cells");
+    CHECK(is_float(turi_eval(env,
+              "(let [v (vec-of (:: 0.5 float32))] (f32-push2 v (:: 1.25 float32)) (vec-get v 1))"),
+              1.25),
+          "vec: a float32 compiled code pushes is widened back into the session's vec");
+    CHECK(is_float(turi_eval(env,
+              "(let [r (f32-push2 (vec-of (:: 0.5 float32)) (:: 2.25 float32))]\n"
+              "  (+ (vec-get r 0) (vec-get r 1)))"), 2.75),
+          "vec: a (Vec float32) result comes back widened");
+    turi_eval(env, "(defn plus-0-25 [x : float] : float (+ x 0.25))");
+    CHECK(is_float(turi_eval(env, "(fn-vsum (vec-of times-1-5 plus-0-25) 2.5)"), 6.5),
+          "vec: a vec of the session's functions is called back from compiled code");
+    CHECK(is_float(turi_eval(env,
+              "(let [k 0.5] (fn-vsum (vec-of (fn [x : float] : float (* x k))) 2.5))"), 1.25),
+          "vec: a capturing fn literal in a vec crosses too");
+    CHECK(is_float(turi_eval(env,
+              "(let [v (vec-of times-1-5 plus-0-25)] (fn-drop v)\n"
+              "  (+ ((vec-get v 0) 2.5) (if (= (vec-len v) 1) 0.0 100.0)))"), 3.75),
+          "vec: a vec of functions compiled code shortened reads back as the session's");
+    CHECK(is_float(turi_eval(env, "(vv-sum (vec-of (vec-of 0.5 1.25) (vec-of 2.0)))"), 3.75),
+          "vec: a vec of float vecs crosses as the session's vecs");
+    CHECK(is_float(turi_eval(env,
+              "(pv-sum (vec-of (vec-of (Pf 0.5 1.25)) (vec-of (Pf 2.25 0.75) (Pf 0.0 0.5))))"),
+              7.75),
+          "vec: a vec of record vecs is copied deep");
+    CHECK(is_float(turi_eval(env,
+              "(let [vs (vec-of (vec-of 0.5))] (vv-push vs) (vec-get (vec-get vs 1) 0))"), 0.25),
+          "vec: an inner vec compiled code pushes reads back as floats");
+    CHECK(is_float(turi_eval(env,
+              "(grp-vsum (Grp \"g\" (vec-of (Pf 0.5 1.25) (Pf 2.25 0.75))))"), 6.75),
+          "record: a (Vec Pf) field is copied into compiled element boxes");
+    CHECK(is_float(turi_eval(env,
+              "(grps-vsum (vec-of (Grp \"a\" (vec-of (Pf 0.5 1.25)))\n"
+              "                   (Grp \"b\" (vec-of (Pf 0.0 0.5) (Pf 0.0 0.25)))))"), 4.5),
+          "vec: a vec of records with vec fields crosses");
+    CHECK(is_float(turi_eval(env, "(ser-sum (Ser \"s\" (vec-of 0.5 1.25)))"), 1.75),
+          "record: a (Vec float) field crosses as the session's vec");
+    CHECK(is_float(turi_eval(env, "(let [s (ser-make 0.75)] (vec-get (. s xs) 1))"), 0.75),
+          "record: a record result's (Vec float) field reads back as floats");
+    CHECK(is_float(turi_eval(env,
+              "(let [v (fv-make 1.25)] (let [x (vec-get v 1)] (vec-free v) x))"), 1.25),
+          "vec: a vec compiled code made is read in place and freed by vec-free");
+    turi_eval(env, "(kept-free)");
+
     turi_eval(env, "(defn wrapped [x : int] : int 0)");
     CHECK(is_int(turi_eval(env, "(wrapped 5)"), 0),
           "attached: a cell's own defn of the same name takes over");
@@ -540,7 +643,7 @@ int main(void) {
           "attach: a directory with no build.tur above it is an error");
     char spice[1100];
     snprintf(spice, sizeof(spice), "%s/afx", root);
-    CHECK(turi_env_attach_spice(sh, spice, tur) == 42, "attach by root: same forty-two bindings");
+    CHECK(turi_env_attach_spice(sh, spice, tur) == 56, "attach by root: same fifty-six bindings");
     CHECK(turi_is_error(turi_eval(sh, "(afx/core/fv-sum (vec-of 0.5 1.25))")),
           "vec: before its module is imported, a vec export says so");
     CHECK(is_int(turi_eval(sh, "(answer)"), 7),
@@ -559,7 +662,7 @@ int main(void) {
     turi_env_set_toplevel_imports(pe, true);
     turi_env_set_search_path_for(pe, note);
     turi_env_set_scratch_promotion(pe, true);
-    CHECK(turi_env_attach_spice_for_module(pe, "afx/core", tur) == 42,
+    CHECK(turi_env_attach_spice_for_module(pe, "afx/core", tur) == 56,
           "pin: the image attaches to a sweeping env");
     CHECK(!turi_is_error(turi_eval(pe,
               "(import afx/core :refer [fv-hold hold-sum hold-free])")),
@@ -571,6 +674,16 @@ int main(void) {
     CHECK(is_float(turi_eval(pe, "(hold-sum held)"), 3.75),
           "pin: the vec compiled code kept survives the sweeps after it");
     turi_eval(pe, "(hold-free held)");
+    CHECK(!turi_is_error(turi_eval(pe, "(import afx/core :refer [Ser ser-hold])")),
+          "pin: the record import evaluates");
+    CHECK(!turi_is_error(turi_eval(pe,
+              "(def held2 (ser-hold (Ser \"s\" (vec-of 0.5 2.25))))")),
+          "pin: compiled code takes a record's vec field");
+    for (int i = 0; i < 4; i++)
+        turi_eval(pe, "(let [w (vec-of 7 8 9)] (vec-len w))");
+    CHECK(is_float(turi_eval(pe, "(hold-sum held2)"), 2.75),
+          "pin: a record's vec field compiled code kept survives the sweeps");
+    turi_eval(pe, "(hold-free held2)");
     turi_env_free(pe);
 
     /* A spice that does not build fails once per env, not once per import:
