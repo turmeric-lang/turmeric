@@ -80,6 +80,127 @@ const AdtDef *elab_byval_localowned_adt(Type t) {
     return NULL;
 }
 
+/* byval-adt-lend-across-mutual-recursion.
+ *
+ * Pass 2 elaborates a callee with a by-value recursive ADT parameter before
+ * its callers (fwd_gen_order), so a caller reads the callee's inferred mask
+ * and LENDS its local where the callee keeps nothing of it.  A cycle cannot
+ * be ordered: its first member sees the others' forward declarations, mask 0,
+ * and a call that would lend MOVED -- the let then did not free the spine,
+ * the callee (non-retaining after all) did not discharge it either, and
+ * nobody freed it (48 B in 2 allocations for a `p1`/`p2` pair).
+ *
+ * So such a move is recorded as tentative: the local is poisoned for later
+ * uses exactly as a move or lend poisons it (the static answer does not wait),
+ * but ownership is decided once every mask is final.  A let whose local was
+ * only ever tentatively moved (or lent) waits too, with the guards that do
+ * not read a mask already checked; the confinement walk, which does read
+ * them, runs again at the end. */
+typedef struct AdtLendPendingMove {
+    struct AdtLendPendingMove *next;
+    Binding  *b;
+    Binding  *callee;
+    uint32_t  param;
+} AdtLendPendingMove;
+typedef struct AdtLendPendingLet {
+    struct AdtLendPendingLet *next;
+    Binding    *b;
+    const Expr *body;
+    bool        result_cannot_carry;
+    LetBinding *later;      /* the let's bindings after `b` (arena copy) */
+    uint32_t    n_later;
+} AdtLendPendingLet;
+
+bool localowned_scalar_kind(TypeKind k) {
+    switch (k) {
+        case TY_NIL: case TY_BOOL: case TY_INT: case TY_FLOAT: case TY_SYM:
+        case TY_INT8: case TY_INT16: case TY_INT32: case TY_INT64:
+        case TY_UINT8: case TY_UINT16: case TY_UINT32: case TY_UINT64:
+        case TY_FLOAT32: case TY_FLOAT64:
+            return true;
+        default:
+            return false;
+    }
+}
+
+/* Every alias of the let local `lb` stays in its scope: the body, whose value
+ * may carry one out only when `scalar_result`, and the inits bound after it,
+ * each of whose values lives on in its binding unless that is a non-pointer
+ * scalar. */
+bool localowned_scope_confined(const Binding *lb, const Expr *body,
+                               bool scalar_result, const LetBinding *later,
+                               uint32_t n_later) {
+    for (uint32_t j = 0; j < n_later; j++) {
+        const Expr *init = later[j].init;
+        if (!init) continue;
+        const Binding *jb = later[j].binding;
+        bool jscalar = jb && localowned_scalar_kind(jb->type.kind);
+        if (!localowned_binding_is_confined(init, lb, jscalar)) return false;
+    }
+    return localowned_binding_is_confined(body, lb, scalar_result);
+}
+
+void elab_adt_lend_note_move(Elab *e, Binding *b, Binding *callee,
+                             uint32_t param, Span use_span) {
+    b->lent_pending = true;
+    if (!b->is_moved) {
+        b->is_moved = true;
+        b->moved_at = use_span;
+    }
+    AdtLendPendingMove *m =
+        (AdtLendPendingMove *)arena_alloc(e->arena, sizeof(AdtLendPendingMove));
+    m->b = b;
+    m->callee = callee;
+    m->param = param;
+    m->next = e->adt_lend_pending_moves;
+    e->adt_lend_pending_moves = m;
+}
+
+void elab_adt_lend_note_let(Elab *e, Binding *b, const Expr *body,
+                            bool result_cannot_carry, const LetBinding *later,
+                            uint32_t n_later) {
+    AdtLendPendingLet *l =
+        (AdtLendPendingLet *)arena_alloc(e->arena, sizeof(AdtLendPendingLet));
+    l->b = b;
+    l->body = body;
+    l->result_cannot_carry = result_cannot_carry;
+    l->later = NULL;
+    l->n_later = n_later;
+    if (n_later) {
+        l->later = (LetBinding *)arena_alloc(e->arena, n_later * sizeof(LetBinding));
+        memcpy(l->later, later, n_later * sizeof(LetBinding));
+    }
+    l->next = e->adt_lend_pending_lets;
+    e->adt_lend_pending_lets = l;
+}
+
+void elab_adt_lend_resolve_pending(Elab *e) {
+    AdtLendPendingMove *mvs = e->adt_lend_pending_moves;
+    AdtLendPendingLet  *lets = e->adt_lend_pending_lets;
+    e->adt_lend_pending_moves = NULL;
+    e->adt_lend_pending_lets = NULL;
+    /* The guards of the call-site lend (elab_call.c), against the callee's
+     * final type and mask.  A callee never inferred (no body seen) keeps
+     * every move a move. */
+    for (AdtLendPendingMove *m = mvs; m; m = m->next) {
+        const Binding *fb = m->callee;
+        bool lend = fb && fb->nonretain_inferred && !fb->closure_fn_binding &&
+                    m->param < 32 && fb->type.kind == TY_FN &&
+                    (fb->nonretain_ptr_param_mask & (1u << m->param)) &&
+                    effect_row_is_empty(fb->type.as.fn.effect_row);
+        if (lend) m->b->lent_to_nonretaining = true;
+        else      m->b->moved_owning = true;
+    }
+    for (AdtLendPendingLet *l = lets; l; l = l->next) {
+        Binding *lb = l->b;
+        if (lb->moved_owning) continue;
+        if (!localowned_scope_confined(lb, l->body, l->result_cannot_carry,
+                                       l->later, l->n_later))
+            continue;
+        lb->drops_local_owned = true;
+    }
+}
+
 /* rc-field-read-into-var-double-free: peel type ascriptions and return the
  * EX_GET_FIELD when `init` reads an owning `rc<T>` FIELD directly (e.g.
  * `(.r o)` / `(:: (.r o) rc<int>)`), or NULL otherwise.
@@ -4328,8 +4449,11 @@ Expr *elab_let(Elab *e, const Form *call) {
          * its spine here, and nothing else will free it.  A real move anywhere
          * (moved_owning is sticky across branches) keeps the old answer. */
         Binding *lb = binds[k].binding;
+        /* byval-adt-lend-across-mutual-recursion: a tentative move (a callee
+         * whose mask was not final at the call) is not a real one yet. */
         bool moved_for_real = lb->is_moved &&
-                              !(lb->lent_to_nonretaining && !lb->moved_owning);
+                              !((lb->lent_to_nonretaining || lb->lent_pending) &&
+                                !lb->moved_owning);
         if (binding_moved_during_init[k] || moved_for_real ||
             is_binding_consumed(body, lb))
             continue;
@@ -4370,17 +4494,31 @@ Expr *elab_let(Elab *e, const Form *call) {
          * Refusing costs a leak; the old answer cost a use-after-free. */
         {
             TypeKind bk = body ? body->type.kind : TY_UNKNOWN;
-            bool scalar_result;
-            switch (bk) {
-                case TY_NIL: case TY_BOOL: case TY_INT: case TY_FLOAT: case TY_SYM:
-                case TY_INT8: case TY_INT16: case TY_INT32: case TY_INT64:
-                case TY_UINT8: case TY_UINT16: case TY_UINT32: case TY_UINT64:
-                case TY_FLOAT32: case TY_FLOAT64:
-                    scalar_result = true; break;
-                default:
-                    scalar_result = false; break;
+            bool scalar_result = localowned_scalar_kind(bk);
+            /* byval-spine-drop-past-early-exit (found while narrowing it):
+             * the LATER inits of this `let` are in the local's scope too.
+             *
+             *     (let [xs (Cons i (Cons 7 (Nil)))
+             *           ys (match xs (Cons h t) (Cons 100 t) (Nil) (Nil))]
+             *       (sum ys))
+             *
+             * `ys` keeps `t`, a pointer into `xs`'s spine, and the walk saw
+             * only the body, so both scope-exit drops ran: `ys`'s freed the
+             * cells it shares with `xs`, then `xs`'s freed them again
+             * (ASan heap-use-after-free in drop_glue).  A sibling init's
+             * value is bound and lives to the scope's end, so it is
+             * confined only when its binding is a non-pointer scalar. */
+            LetBinding *later = (k + 1 < n_binds) ? &binds[k + 1] : NULL;
+            uint32_t n_later = (k + 1 < n_binds) ? n_binds - k - 1 : 0;
+            /* byval-adt-lend-across-mutual-recursion: a local handed to a
+             * callee whose mask is not final waits for the end of the
+             * program, when the move is known to be a lend or not and the
+             * walk reads every callee's final mask. */
+            if (lb->lent_pending) {
+                elab_adt_lend_note_let(e, lb, body, scalar_result, later, n_later);
+                continue;
             }
-            if (!localowned_binding_is_confined(body, lb, scalar_result))
+            if (!localowned_scope_confined(lb, body, scalar_result, later, n_later))
                 continue;
         }
         binds[k].binding->drops_local_owned = true;

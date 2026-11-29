@@ -1,0 +1,2 @@
+docs/reported/byval-spine-drop-past-early-exit.md
+a let local captured by a lambda, or matched inside a while, keeps its spine

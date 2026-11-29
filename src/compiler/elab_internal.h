@@ -1036,6 +1036,13 @@ typedef struct Elab {
      * (elab_resolve_pending_spine_clones). */
     struct PendingSpineClone *pending_spine_clones;
     uint32_t          n_pending_spine_clones, cap_pending_spine_clones;
+    /* byval-adt-lend-across-mutual-recursion: moves of a by-value recursive
+     * local into a callee whose mask may still turn into a lend, and the lets
+     * whose spine drop waits on them (elab_adt_lend_resolve_pending).  Arena
+     * lists. */
+    struct AdtLendPendingMove *adt_lend_pending_moves;
+    struct AdtLendPendingLet  *adt_lend_pending_lets;
+    struct AdtMaskPending     *adt_mask_pending_fns;
     uint64_t          borrow_clock;
     uint64_t         *borrow_loop_marks;
     uint32_t          n_borrow_loop_marks, cap_borrow_loop_marks;
@@ -1984,6 +1991,22 @@ void elab_fwd_refresh_pending(Elab *e);
 const Symbol *intern_cstr(SymbolTable *st, const char *s);
 bool binding_mark_moved(Binding *b, Span use_span);
 bool binding_mark_lent(Binding *b, Span use_span);
+/* byval-adt-lend-across-mutual-recursion: a move into `callee`'s parameter
+ * `param` that becomes a lend if the callee's final mask says so. */
+void elab_adt_lend_note_move(Elab *e, Binding *b, Binding *callee,
+                             uint32_t param, Span use_span);
+/* A let local whose spine drop waits on its tentative moves. */
+void elab_adt_lend_note_let(Elab *e, Binding *b, const Expr *body,
+                            bool result_cannot_carry, const LetBinding *later,
+                            uint32_t n_later);
+/* A non-pointer scalar kind: a value of it cannot carry a pointer into a
+ * spine out of a scope. */
+bool localowned_scalar_kind(TypeKind k);
+/* The scope-exit spine drop's alias walk over a let local's whole scope: its
+ * body and the inits bound after it. */
+bool localowned_scope_confined(const Binding *lb, const Expr *body,
+                               bool scalar_result, const LetBinding *later,
+                               uint32_t n_later);
 /* elab_call.c: shim a thin fn value to the fat representation (see there). */
 Expr *elab_fn_value_to_fat(Elab *e, Expr *value);
 /* elab_call.c: fn-value-through-if-or-match-loses-its-representation -- when
@@ -2468,6 +2491,15 @@ typedef struct PendingSpineClone {
 /* byvalue-recursive-shared-copies-leak: the forward half of clone at the
  * borrow (elab_call.c). */
 void elab_resolve_pending_spine_clones(Elab *e);
+/* Decide every tentative move and the lets waiting on them, against the
+ * final masks; called once the whole program is elaborated. */
+void elab_adt_lend_resolve_pending(Elab *e);
+/* byval-adt-lend-across-mutual-recursion: note a function whose by-value
+ * recursive ADT bits were cleared against a callee whose mask is not final,
+ * and solve every such function together once the program is in. */
+void elab_adt_mask_note_forward(Elab *e, Binding *b, Binding **params,
+                                uint32_t n_params, Expr *body);
+void elab_adt_mask_resolve_forward(Elab *e);
 
 typedef struct NonretainPending {
     Binding        *fn;        /* the function whose bits may be too low */

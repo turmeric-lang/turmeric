@@ -193,6 +193,14 @@ struct Binding {
      * TUR-E0201; only the drop decision reads these. */
     bool          moved_owning;
     bool          lent_to_nonretaining;
+    /* byval-adt-lend-across-mutual-recursion: some use handed the value to a
+     * direct callee whose mask did not say "lends" when the call was
+     * elaborated -- a forward reference, or a member of a cycle the masks of
+     * which are only final once the whole program is in.  Neither a lend nor
+     * a move yet: elab_adt_lend_resolve_pending reads the callee's final mask
+     * and turns it into one or the other (lent_to_nonretaining / moved_owning),
+     * then decides the let's spine drop the let could not. */
+    bool          lent_pending;
     /* affine-drop-handle-consumed-in-one-branch-double-frees: the Drop
      * instance this let-bound local is released through at scope exit, when
      * it is a fresh sole owner of a move-only Drop opaque (what
@@ -930,6 +938,13 @@ struct Binding {
      * run for this function (a forward reference's mask is still 0 because it
      * is not known yet, not because its body retains). */
     bool                nonretain_inferred;
+    /* byval-adt-lend-across-mutual-recursion: a by-value recursive ADT
+     * parameter of this function lost its non-retaining bit against a callee
+     * whose mask was not final (a forward reference in a cycle, or another
+     * function waiting the same way), so its ADT bits are solved again with
+     * the cycle once the program is in (elab_adt_mask_resolve_forward).  A
+     * call into it moves tentatively until then. */
+    bool                adt_mask_pending;
     /* catch-box-reader-confinement-whitelist: bit i set when parameter i is a
      * POINTER-CARRYING SCALAR (cstr / ptr<void>) that the body provably does
      * not retain -- every use of it is discarded or flows into another

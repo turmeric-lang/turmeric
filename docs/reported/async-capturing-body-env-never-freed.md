@@ -1,5 +1,22 @@
 # A capturing `async` body's closure env is never freed
 
+**Narrowed a tenth time 2026-11-29: a tail call whose arguments name a
+capture.** `(fn [] : cstr (size-of (peek w)))`, with `w` a Drop value, kept
+its env: `closure_result_may_view_capture` read any call that names a capture
+as a view of it, though `size-of` returns a literal. It asks the callee now
+(`src/compiler/emit_core.c`): a direct call to a named global function views
+a capture only through an argument that names one, can carry a pointer (not a
+plain number), and lands in a parameter the callee's result may view --
+`callee_param_result_may_view` (`src/compiler/elab_call.c`), the borrow
+hoist's body walk: a bare use of the parameter, inline C, or a callee it
+cannot see answers "it may". A constructor, a closure, an indirect or a
+dictionary call still counts as a view. The predicate is shared with
+`sum-closure-payload-never-dropped`'s let-bound closures, which gain the same.
+Pinned by `tests/fixtures/async-drop-capturing-call-result-dropped`
+(leak-checked, with the live count: a number read out of the capture, and the
+capture itself handed to a `^borrow` reader; 4872 B in 203 allocations and
+203 live `Res` before, none now).
+
 **Narrowed a ninth time 2026-11-28 (later the same day): any box-only env,
 and the CPS backend's let.** The per-spawn copy below no longer needs plain
 numbers: any env whose drop glue frees the box and nothing else
@@ -190,11 +207,11 @@ settles. Pinned by `tests/fixtures/async-capturing-body-env-dropped`
 (leak-checked: inline, parking every turn, and 200 spawns in a loop -- 4848 B
 in 202 allocations before, 0 now).
 
-**What is left (2026-11-28, after the ninth narrowing):** a capture whose
+**What is left (2026-11-29, after the tenth narrowing):** a capture whose
 drop glue releases something -- an owned `^fat` closure, a Drop instance --
 under a result that may view a capture: the capture itself, a let-bound local
-or match binder, a constructor, or a call whose arguments name a capture, in
-tail position (an `rc` cannot be captured by an async body at all,
+or match binder, a constructor, or a call that hands a capture (or a value
+that can carry one) to a parameter its result may view, in tail position (an `rc` cannot be captured by an async body at all,
 TUR-E0010); a let-bound lambda spawned more than once with some spawn not
 awaited whose env is not box-only (a Drop or owned `^fat` capture: a copy
 would need the capture's own clone) or that captures a `^mut` cell (copies

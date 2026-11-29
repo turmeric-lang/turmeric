@@ -1,0 +1,119 @@
+;; byval-adt-lend-across-mutual-recursion: Pass 2 elaborates a callee with a
+;; by-value recursive ADT parameter before its callers (fwd_gen_order), so a
+;; caller LENDS its local to a callee that keeps nothing of it.  A cycle
+;; cannot be ordered: its first member sees the others' forward declarations,
+;; mask 0.  So:
+;;
+;;   p1/p2    -- `p1`'s `ys`, handed to `p2`, was MOVED: the let did not free
+;;               it, `p2` (non-retaining after all) did not discharge it, and
+;;               nobody freed it -- 48 B in 2 allocations;
+;;   q1/q2    -- the PARAMETER crosses the cycle: `q1` hands `xs` to `q2`,
+;;               whose mask was 0, so `q1`'s bit cleared, and `q2`'s cleared
+;;               against `q1`'s.  Both then "owned" a parameter they only lend
+;;               on, and nothing freed it -- 624 B in 26 allocations;
+;;   r1/r2/r3 -- the same as p1/p2 around a longer cycle;
+;;   s1/s2    -- a self-recursive call, which reads its own mask before it is
+;;               inferred (s2's is a tail call, kept as a call by the drop);
+;;   t1/t2    -- a mutual tail call.
+;;
+;; Such a move is now tentative (elab_adt_lend_note_move) and decided once the
+;; program is in, against the callee's final mask; a cycle's ADT masks are
+;; solved together first (elab_adt_mask_resolve_forward).  Leak-checked.
+;;
+;; Expected output:
+;;   5
+;;   26
+;;   8
+;;   9
+;;   9
+;;   1
+;;   400
+
+(defdata Lst [] (Cons [hd : int tl : Lst]) (Nil))
+
+(defn llen [xs : Lst] : int
+  (match xs
+    (Cons h t) (+ 1 (llen t))
+    (Nil)      0))
+
+(defn p1 [xs : Lst n : int] : int
+  (if (= n 0)
+    (llen xs)
+    (let [ys (Cons n (Nil))]
+      (+ (p2 ys (- n 1)) (llen xs)))))
+
+(defn p2 [xs : Lst n : int] : int
+  (if (= n 0)
+    (llen xs)
+    (let [ys (Cons n (Nil))]
+      (+ (p1 ys (- n 1)) (llen xs)))))
+
+(defn q1 [xs : Lst n : int] : int
+  (if (= n 0)
+    (llen xs)
+    (let [ys (Cons n (Nil))]
+      (+ (q2 ys (- n 1)) (q2 xs (- n 1))))))
+
+(defn q2 [xs : Lst n : int] : int
+  (if (= n 0)
+    (llen xs)
+    (let [ys (Cons n (Cons n (Nil)))]
+      (+ (q1 ys (- n 1)) (q1 xs (- n 1))))))
+
+(defn r1 [xs : Lst n : int] : int
+  (if (= n 0)
+    (llen xs)
+    (let [ys (Cons n (Nil))]
+      (+ (r2 ys (- n 1)) (llen xs)))))
+
+(defn r2 [xs : Lst n : int] : int
+  (if (= n 0)
+    (llen xs)
+    (let [ys (Cons n (Nil))]
+      (+ (r3 ys (- n 1)) (llen xs)))))
+
+(defn r3 [xs : Lst n : int] : int
+  (if (= n 0)
+    (llen xs)
+    (let [ys (Cons n (Nil))]
+      (+ (r1 ys (- n 1)) (llen xs)))))
+
+(defn s1 [xs : Lst n : int] : int
+  (if (= n 0)
+    (llen xs)
+    (let [ys (Cons n (Cons n (Nil)))]
+      (+ (s1 ys (- n 1)) (llen xs)))))
+
+(defn s2 [xs : Lst n : int acc : int] : int
+  (if (= n 0)
+    (+ acc (llen xs))
+    (let [ys (Cons n (Cons n (Nil)))]
+      (s2 ys (- n 1) (+ acc (llen xs))))))
+
+(defn t1 [xs : Lst n : int] : int
+  (if (= n 0)
+    (llen xs)
+    (let [ys (Cons n (Nil))]
+      (t2 ys (- n 1)))))
+
+(defn t2 [xs : Lst n : int] : int
+  (if (= n 0)
+    (llen xs)
+    (let [ys (Cons n (Nil))]
+      (t1 ys (- n 1)))))
+
+(defn turns [i : int acc : int] : int
+  (if (= i 0)
+    acc
+    (let [zs (Cons i (Nil))]
+      (turns (- i 1) (+ acc (p1 zs 3))))))
+
+(defn main [] : int
+  (let [a (Cons 1 (Nil))] (println (p1 a 4)))
+  (let [b (Cons 1 (Nil))] (println (q1 b 4)))
+  (let [c (Cons 1 (Nil))] (println (r1 c 7)))
+  (let [d (Cons 1 (Nil))] (println (s1 d 4)))
+  (let [f (Cons 1 (Nil))] (println (s2 f 4 0)))
+  (let [g (Cons 1 (Nil))] (println (t1 g 5)))
+  (println (turns 100 0))
+  0)

@@ -3328,6 +3328,18 @@ bool closure_env_drop_frees_box_only(const struct Closure *c) {
  * expression `x` -- a value the closure's body can return -- name any of its
  * captures?  Any EX_VAR bound to one, at any depth (a nested lambda that
  * captures it names it too, through the same binding). */
+bool callee_param_result_may_view(const Binding *fb, uint32_t pi);   /* elab_call.c */
+/* Can a value of kind `k` carry anything of a capture?  Not a plain number. */
+static bool cap_kind_can_carry(TypeKind k) {
+    switch (k) {
+    case TY_INT: case TY_INT64: case TY_FLOAT: case TY_FLOAT64: case TY_FLOAT32:
+    case TY_BOOL: case TY_NIL: case TY_INT8: case TY_INT16: case TY_INT32:
+    case TY_UINT8: case TY_UINT16: case TY_UINT32: case TY_UINT64:
+        return false;
+    default:
+        return true;
+    }
+}
 typedef struct { const struct Closure *c; } CapMentionUd;
 static bool expr_mentions_capture(const Expr *x, const struct Closure *c);
 static bool cap_mention_visit(const Expr *x, void *ud) {
@@ -3389,8 +3401,30 @@ static bool closure_result_may_view_capture(const Expr *x, const struct Closure 
             if (closure_result_may_view_capture(x->as.match_.arms[i].body, c, depth + 1))
                 return true;
         return false;
-    case EX_CALL:
-        return expr_mentions_capture(x, c);
+    case EX_CALL: {
+        /* async-capturing-body-env-never-freed: `(size-of (peek w))` names
+         * the capture `w`, but what `size-of` returns is a literal.  A
+         * direct call to a named function views a capture only through a
+         * parameter whose argument names one AND whose value the callee's
+         * result may view (callee_param_result_may_view: its body hands the
+         * parameter back bare, or reaches it through inline C or a callee
+         * it cannot see).  A constructor keeps its arguments; a closure, an
+         * indirect or dictionary call is not looked into. */
+        const Binding *fb = x->as.call_.fn_binding;
+        if (!fb || x->as.call_.fn_expr || x->as.call_.dict_arg ||
+            x->as.call_.ctor || fb->closure_fn_binding || fb->is_param ||
+            !fb->is_global || fb->type.kind != TY_FN)
+            return expr_mentions_capture(x, c);
+        for (uint32_t i = 0; i < x->as.call_.n_args; i++) {
+            const Expr *a = x->as.call_.args[i];
+            if (!expr_mentions_capture(a, c)) continue;
+            /* A plain number carries nothing of a capture, as a scalar
+             * closure result does not (closure_env_drop_ok_under_scalar_result). */
+            if (a && !cap_kind_can_carry(a->type.kind)) continue;
+            if (callee_param_result_may_view(fb, i)) return true;
+        }
+        return false;
+    }
     default:
         return true;
     }
@@ -9905,6 +9939,9 @@ static OwnFn      *g_own_fns;
 static uint32_t    g_own_n;
 static OwnMap      g_own_fn_ix;     /* fn Binding -> index into g_own_fns */
 static OwnMap      g_own_set;       /* let-locals / binders proven owned */
+static OwnMap      g_own_captured;  /* locals some lambda captures: never owners */
+static OwnMap      g_own_bdepth;    /* local -> the loop depth it is bound at, +1 */
+static uint32_t    g_own_loop_depth;/* `while`s around the node being walked */
 static OwnFn      *g_own_cur;       /* function whose body is being walked */
 static bool        g_own_changed;
 
@@ -9945,6 +9982,41 @@ static const Expr *own_peel(const Expr *e) {
     return e;
 }
 
+/* byval-spine-drop-past-early-exit (found while narrowing it): a local a
+ * lambda captures is copied into the lambda's env, boxes shared, and the
+ * lambda may run any number of times -- so no use of it, inside or outside
+ * the lambda, consumes the spine.  Read as an owner, a `match` on it inside
+ * `(fn [] (llen (match xs (Cons h t) t ...)))` freed the copy of `t` as a
+ * lent temporary on every call, and the second call read it freed. */
+static bool own_collect_captures_cb(const Expr *c, void *ud);
+static void own_collect_captures(const Expr *e) {
+    if (!e) return;
+    switch (e->kind) {
+        case EX_CLOSURE:
+            if (e->as.closure_.closure) {
+                const struct Closure *cl = e->as.closure_.closure;
+                for (uint32_t i = 0; i < cl->n_captures; i++)
+                    if (cl->captures[i]) own_map_put(&g_own_captured, cl->captures[i], 1);
+                if (cl->fn) own_collect_captures(cl->fn->body);
+            }
+            return;
+        case EX_FN:
+            if (e->as.fn_.fn) own_collect_captures(e->as.fn_.fn->body);
+            return;
+        case EX_FN_DEF:
+            if (e->as.fn_def_.fn) own_collect_captures(e->as.fn_def_.fn->body);
+            return;
+        default:
+            cps_visit_children(e, own_collect_captures_cb, NULL);
+            return;
+    }
+}
+static bool own_collect_captures_cb(const Expr *c, void *ud) {
+    (void)ud;
+    own_collect_captures(c);
+    return false;
+}
+
 static bool own_expr(const Expr *e) {
     e = own_peel(e);
     if (!e) return false;
@@ -9952,6 +10024,7 @@ static bool own_expr(const Expr *e) {
         case EX_VAR: {
             const Binding *b = e->as.var.binding;
             if (!b || b->is_global || b->is_borrow) return false;
+            if (own_map_get(&g_own_captured, b, NULL)) return false;
             if (own_map_get(&g_own_set, b, NULL)) return true;
             if (g_own_cur) {
                 int i = own_param_index(g_own_cur->fd, b);
@@ -10002,11 +10075,14 @@ static bool own_walk_cb(const Expr *c, void *ud) { (void)ud; own_walk(c); return
 static void own_walk_nested_fn(const FnDef *fd) {
     if (!fd || !fd->body) return;
     OwnFn *saved = g_own_cur;
+    uint32_t saved_depth = g_own_loop_depth;
     /* A nested fn's own params are called through a value: never owned. */
     g_own_cur = fd->binding ? own_fn_for(fd->binding) : NULL;
     if (g_own_cur && g_own_cur->fd != fd) g_own_cur = NULL;
+    g_own_loop_depth = 0;
     own_walk(fd->body);
     g_own_cur = saved;
+    g_own_loop_depth = saved_depth;
 }
 
 static void own_walk(const Expr *e) {
@@ -10023,7 +10099,9 @@ static void own_walk(const Expr *e) {
                 const Expr *init = e->as.let_.bindings[i].init;
                 own_walk(init);
                 const Binding *lb = e->as.let_.bindings[i].binding;
-                if (lb && emit_own_adt_of(lb->type) && own_expr(init))
+                if (lb) own_map_put(&g_own_bdepth, lb, g_own_loop_depth + 1);
+                if (lb && emit_own_adt_of(lb->type) && own_expr(init) &&
+                    !own_map_get(&g_own_captured, lb, NULL))
                     own_map_put(&g_own_set, lb, 1);
             }
             own_walk(e->as.let_.body);
@@ -10032,14 +10110,49 @@ static void own_walk(const Expr *e) {
             const Expr *sc = e->as.match_.scrutinee;
             own_walk(sc);
             bool os = sc && emit_own_adt_of(sc->type) && own_expr(sc);
+            /* byval-spine-drop-past-early-exit (found while narrowing it): a
+             * local whose scope frees its spine (drops_local_owned) still
+             * owns it after the match, so the binders are views into it, not
+             * owners.  Read as owners, `(llen (match xs (Cons h t) t ...))`
+             * freed the copy of `t` as a lent temporary -- `xs`'s third box
+             * with it -- and a later `(llen xs)` read it freed (ASan
+             * heap-use-after-free), then `xs`'s drop freed it again. */
+            {
+                const Expr *scp = own_peel(sc);
+                if (os && scp && scp->kind == EX_VAR && scp->as.var.binding &&
+                    scp->as.var.binding->drops_local_owned)
+                    os = false;
+                /* Nor does a match inside a `while` that the local was bound
+                 * outside of: every turn matches the same spine, and the
+                 * first turn's binders, read as owners, freed what the next
+                 * turn reads (`(while ... (llen (match xs (Cons h t) t
+                 * ...)))`: heap-use-after-free on the second turn).  A
+                 * parameter is bound at depth 0. */
+                if (os && scp && scp->kind == EX_VAR && scp->as.var.binding &&
+                    g_own_loop_depth > 0) {
+                    uint32_t bd = 0;
+                    (void)own_map_get(&g_own_bdepth, scp->as.var.binding, &bd);
+                    if (bd == 0 || bd - 1 < g_own_loop_depth) os = false;
+                }
+            }
             for (uint32_t i = 0; i < e->as.match_.n_arms; i++) {
                 const MatchArm *arm = &e->as.match_.arms[i];
+                {
+                    const MatchPattern *pt = &arm->pattern;
+                    for (uint32_t j = 0; j < pt->n_bindings; j++)
+                        if (pt->bindings[j])
+                            own_map_put(&g_own_bdepth, pt->bindings[j], g_own_loop_depth + 1);
+                    if (pt->is_var && pt->var_binding)
+                        own_map_put(&g_own_bdepth, pt->var_binding, g_own_loop_depth + 1);
+                }
                 if (os) {
                     const MatchPattern *pt = &arm->pattern;
                     for (uint32_t j = 0; j < pt->n_bindings; j++)
-                        if (pt->bindings[j] && emit_own_adt_of(pt->bindings[j]->type))
+                        if (pt->bindings[j] && emit_own_adt_of(pt->bindings[j]->type) &&
+                            !own_map_get(&g_own_captured, pt->bindings[j], NULL))
                             own_map_put(&g_own_set, pt->bindings[j], 1);
-                    if (pt->is_var && pt->var_binding)
+                    if (pt->is_var && pt->var_binding &&
+                        !own_map_get(&g_own_captured, pt->var_binding, NULL))
                         own_map_put(&g_own_set, pt->var_binding, 1);
                 }
                 own_walk(arm->guard);
@@ -10089,6 +10202,11 @@ static void own_walk(const Expr *e) {
         case EX_FN_DEF:
             own_walk_nested_fn(e->as.fn_def_.fn);
             return;
+        case EX_WHILE:
+            g_own_loop_depth++;
+            cps_visit_children(e, own_walk_cb, NULL);
+            g_own_loop_depth--;
+            return;
         default:
             cps_visit_children(e, own_walk_cb, NULL);
             return;
@@ -10100,11 +10218,15 @@ static void own_compute(EmitCtx *ctx, const Expr *prog) {
     free(g_own_fns); g_own_fns = NULL; g_own_n = 0;
     own_map_free(&g_own_fn_ix);
     own_map_free(&g_own_set);
+    own_map_free(&g_own_captured);
+    own_map_free(&g_own_bdepth);
+    g_own_loop_depth = 0;
     g_own_prog = prog;
     if (!prog || prog->kind != EX_PROGRAM) return;
 
     uint32_t np = 0;
     const Expr **items = flatten_program_items(prog, &np);
+    for (uint32_t i = 0; i < np; i++) own_collect_captures(items[i]);
     g_own_fns = (OwnFn *)calloc(np ? np : 1, sizeof(OwnFn));
     for (uint32_t i = 0; i < np; i++) {
         const Expr *it = items[i];
@@ -10368,6 +10490,154 @@ static bool own_moved_once(const Expr *e, const Binding *b, bool top) {
     }
 }
 
+/* byval-spine-drop-past-early-exit (the aliasing shape, a by-value field):
+ * the same discharge for an owned LET local that one `match` consumes.
+ *
+ *     (let [xs (Cons i (Cons 7 (Nil)))]
+ *       (drive (+ i 1) n (match xs (Cons h t) t (Nil) xs)))
+ *
+ * The scope-exit spine drop refuses `xs` -- `t` leaves, and with it the cells
+ * past the first box -- and nothing else freed it, so the box `t`'s contents
+ * were copied out of leaked once per turn.  That box is exactly what the arm
+ * discharge frees for an owned parameter (SHALLOW: moved out once), so a let
+ * local qualifies when, as for the parameter, the match is the one consumer:
+ *   - the local owns its spine (built fresh: emit_own_binding_owned) and its
+ *     scope does not free it (no drops_local_owned);
+ *   - every other use of it is inside an arm whose constructor has no
+ *     recursive field (no discharge runs on that path, so a whole `xs`
+ *     handed on there owns what it always did);
+ *   - the match runs at most once per evaluation of the scope: reached only
+ *     through calls, ifs, dos, lets and matches, never a loop or a lambda;
+ *   - and nothing in the scope can capture a continuation (no control form,
+ *     no indirect or effectful call), which a multi-shot resume would use to
+ *     run the match -- and free the box -- twice. */
+typedef struct { const Binding *b; const Expr *let; uint32_t idx; } OwnLetFind;
+static bool own_find_let_cb(const Expr *x, void *ud) {
+    OwnLetFind *u = (OwnLetFind *)ud;
+    if (u->let) return true;
+    if (x->kind == EX_LET) {
+        for (uint32_t i = 0; i < x->as.let_.n; i++)
+            if (x->as.let_.bindings[i].binding == u->b) {
+                u->let = x;
+                u->idx = i;
+                return true;
+            }
+    }
+    return cps_visit_children(x, own_find_let_cb, ud);
+}
+
+/* 0: `m` is not under `e`; 1: it is, once, reached only through forms that
+ * evaluate each operand at most once; 2: anything else. */
+typedef struct { const Expr *m; int r; } OwnOnce;
+static int own_once_path(const Expr *e, const Expr *m);
+static bool own_once_cb(const Expr *c, void *ud) {
+    OwnOnce *u = (OwnOnce *)ud;
+    int r = own_once_path(c, u->m);
+    if (r) u->r = (u->r || r == 2) ? 2 : 1;
+    return u->r == 2;
+}
+static bool own_contains_cb(const Expr *c, void *ud) {
+    OwnOnce *u = (OwnOnce *)ud;
+    if (c == u->m || own_once_path(c, u->m)) { u->r = 2; return true; }
+    return false;
+}
+static int own_once_path(const Expr *e, const Expr *m) {
+    if (!e) return 0;
+    if (e == m) return 1;
+    OwnOnce u = { m, 0 };
+    switch (e->kind) {
+        case EX_CALL: case EX_BUILTIN: case EX_IF: case EX_DO: case EX_LET:
+        case EX_MATCH: case EX_ASCRIBE: case EX_CAST:
+            cps_visit_children(e, own_once_cb, &u);
+            return u.r;
+        default:
+            cps_visit_children(e, own_contains_cb, &u);
+            return u.r;
+    }
+}
+
+typedef struct { bool bad; } OwnCtlScan;
+static bool own_ctl_cb(const Expr *x, void *ud) {
+    OwnCtlScan *u = (OwnCtlScan *)ud;
+    switch (x->kind) {
+        case EX_PERFORM: case EX_HANDLE: case EX_HANDLER_LIT: case EX_WITH_HANDLER:
+        case EX_SHIFT: case EX_SHIFT0: case EX_RESET: case EX_RESUME:
+        case EX_CALLCC: case EX_CLONEABLE_RESET: case EX_CLONEABLE_SHIFT:
+        case EX_SERIAL_RESET: case EX_SERIAL_SHIFT: case EX_AWAIT:
+        case EX_DYN_CALL: case EX_DYN_METHOD:
+            u->bad = true;
+            return true;
+        case EX_CALL:
+            if (!x->as.call_.ctor) {
+                const Binding *fb = x->as.call_.fn_binding;
+                if (x->as.call_.fn_expr || !fb || fb->type.kind != TY_FN ||
+                    !effect_row_is_empty(fb->type.as.fn.effect_row)) {
+                    u->bad = true;
+                    return true;
+                }
+            }
+            break;
+        case EX_BUILTIN: {
+            /* The continuation primitives (`tur_cloneable_cont_resume`,
+             * `tur_escape_resume`, ...) are control too. */
+            const char *bn = x->as.builtin.spec ? x->as.builtin.spec->name : NULL;
+            if (!bn || strncmp(bn, "tur_", 4) == 0 || strncmp(bn, "__tur_", 6) == 0) {
+                u->bad = true;
+                return true;
+            }
+            break;
+        }
+        case EX_CLOSURE: case EX_FN: case EX_FN_DEF:
+            return false;   /* runs only when called, and a call is checked */
+        default:
+            break;
+    }
+    return cps_visit_children(x, own_ctl_cb, ud);
+}
+
+static bool own_let_match_discharges(EmitCtx *ctx, const FnDef *fd, const Expr *m,
+                                     const Binding *xs) {
+    if (!xs || xs->is_param || xs->is_global || xs->is_borrow ||
+        xs->drops_local_owned)
+        return false;
+    if (!emit_own_binding_owned(ctx, xs)) return false;
+    OwnLetFind lf = { xs, NULL, 0 };
+    own_find_let_cb(fd->body, &lf);
+    const Expr *let = lf.let;
+    if (!let) return false;
+    uint32_t n = let->as.let_.n;
+    /* The match, once, in the scope after the binding. */
+    int where = 0;
+    for (uint32_t j = lf.idx + 1; j <= n; j++) {
+        const Expr *piece = j < n ? let->as.let_.bindings[j].init : let->as.let_.body;
+        int r = own_once_path(piece, m);
+        if (r == 2 || (r && where)) return false;
+        if (r) where = 1;
+    }
+    if (!where) return false;
+    /* Every use but the scrutinee in an arm that discharges nothing. */
+    uint32_t total = 0;
+    for (uint32_t j = lf.idx + 1; j <= n; j++)
+        total += own_uses(j < n ? let->as.let_.bindings[j].init : let->as.let_.body, xs);
+    uint32_t safe = 1;   /* the scrutinee */
+    for (uint32_t a = 0; a < m->as.match_.n_arms; a++) {
+        const MatchArm *arm = &m->as.match_.arms[a];
+        const CtorDef *ctor = arm->pattern.ctor;
+        if (!ctor) continue;
+        bool rec = false;
+        for (uint32_t fi = 0; fi < ctor->n_fields && !rec; fi++)
+            rec = ctor->fields[fi].drop_inner_def == ctor->adt;
+        if (rec) continue;
+        safe += own_uses(arm->body, xs) + own_uses(arm->guard, xs);
+    }
+    if (total != safe) return false;
+    /* No continuation captured in the scope. */
+    OwnCtlScan cs = { false };
+    for (uint32_t j = lf.idx + 1; j <= n && !cs.bad; j++)
+        own_ctl_cb(j < n ? let->as.let_.bindings[j].init : let->as.let_.body, &cs);
+    return !cs.bad;
+}
+
 bool emit_own_match_discharges(EmitCtx *ctx, const Expr *m) {
     if (!ctx || !m || m->kind != EX_MATCH || !ctx->own_cur_fn) return false;
     if (getenv("TUR_NO_OWN_DISCHARGE")) return false;
@@ -10377,7 +10647,8 @@ bool emit_own_match_discharges(EmitCtx *ctx, const Expr *m) {
     const Binding *p = sc->as.var.binding;
     if (!emit_own_adt_of(p->type)) return false;
     int pi = own_param_index(fd, p);
-    if (pi < 0 || !emit_own_param_owned(ctx, fd, (uint32_t)pi)) return false;
+    if (pi < 0) return own_let_match_discharges(ctx, fd, m, p);
+    if (!emit_own_param_owned(ctx, fd, (uint32_t)pi)) return false;
     if (!own_on_spine(fd->body, m)) return false;
     return own_uses(fd->body, p) == 1;
 }

@@ -151,7 +151,12 @@ anything. A value is owned when it is:
 
 - a constructor call whose recursive-type arguments are owned;
 - a let-local or match binder proven owned (binders inherit from an owned
-  scrutinee), or a parameter every caller passes owned (`OwnFn.owned`);
+  scrutinee), or a parameter every caller passes owned (`OwnFn.owned`).
+  Binders inherit only from a scrutinee the match can consume: not a local
+  whose own scope frees it (`drops_local_owned`), not one matched inside a
+  `while` it was bound outside of, and no local a lambda captures is ever
+  an owner (`g_own_captured`) -- each of those runs the match on a spine
+  something else still reads;
 - the result of a direct call to a function whose every returned value is
   owned (`OwnFn.fresh`);
 - an `if` / `match` / `do` / `let` whose value positions are all owned.
@@ -352,7 +357,18 @@ field. Their spine is freed at one of three points.
 - is **confined**: `localowned_binding_is_confined` walks every match binder
   and field read rooted at the local as an alias, and refuses if any alias
   reaches a store, a closure, a `let`, a retaining callee, or the scope's
-  value (unless that value is a non-pointer scalar).
+  value (unless that value is a non-pointer scalar). The scope is the body
+  **and the inits bound after the local** (`localowned_scope_confined`): a
+  later binding's value lives to the scope's end, so an alias reaching it is
+  an escape unless that binding is a non-pointer scalar.
+
+A local handed to a callee whose mask is not final yet -- a forward
+reference inside a cycle of functions, which Pass 2 cannot elaborate
+callee-first -- is neither lent nor moved at the call
+(`elab_adt_lend_note_move`, `Binding.lent_pending`). Its `let` waits too, and
+both are decided once the program is in (`elab_adt_lend_resolve_pending`),
+after the cycle's by-value ADT masks have been solved together
+(`elab_adt_mask_resolve_forward`).
 
 `emit_let_value` then also asks `emit_own_binding_owned`. Both must agree.
 
@@ -376,6 +392,19 @@ not pass on. `emit_own_match_discharges` admits a `match` when:
 - the match is on the body's straight-line spine (`own_on_spine`: evaluated
   once per call, as the body's value);
 - the parameter is used exactly once (`own_uses == 1`);
+
+or, for a **let local** (`own_let_match_discharges`), when:
+
+- the local is owned (`emit_own_binding_owned`) and its scope does not free it
+  (no `drops_local_owned` -- the scope-exit walk refused it);
+- every other use of it is inside an arm whose constructor has no recursive
+  field (no discharge runs on that path);
+- the match is reached at most once per evaluation of the scope -- only
+  through calls, `if`, `do`, `let` and `match`, never a loop or a lambda;
+- nothing in the scope can capture a continuation (no control form, no
+  indirect, dynamic or effectful call);
+
+and in either case:
 - the match is **not** being emitted on the tail path (`emit_match_in_tail`);
 - `TUR_NO_OWN_DISCHARGE` is unset in the compiler's environment.
 

@@ -1,5 +1,7 @@
 # A by-value recursive local lent across a mutual-recursion cycle is treated as moved, and leaks
 
+**Status: RESOLVED 2026-11-29** -- see [Resolution](#resolution).
+
 **Severity: low (a leaked spine per call, only inside a cycle of functions
 that take a by-value recursive ADT).** Filed 2026-11-28, the residue of
 ordering Pass 2 so a callee with a by-value recursive ADT parameter is
@@ -69,3 +71,39 @@ and is freed.
   from consuming into lending, and the emitter's provenance
   (`own_compute`, `src/compiler/emit_core.c`) and its lent-temporary free read
   the final masks.
+
+## Resolution
+
+Both fix directions, as written.
+
+**The cycle's ADT masks are solved together.** `elab_adt_mask_note_forward`
+(`src/compiler/elab_fns.c`) notes a function that lost a by-value recursive
+ADT candidate bit while its body calls a function whose mask is not final --
+not inferred yet, or itself noted (`Binding.adt_mask_pending`), which makes
+the group transitive in elaboration order. Once the program is in,
+`elab_adt_mask_resolve_forward` sets every noted function's candidate bits
+and clears them against the others' current masks until nothing changes. The
+strict walk is monotone in the callees' masks, so the fixed point keeps
+every bit the eager inference set (they are OR-ed back in regardless). It
+runs before the pending spine clones, which read the masks.
+
+**The moves decided against a mask that was not final are revisited.** A
+move of a by-value recursive local into a direct global callee that is not
+inferred yet, or is `adt_mask_pending`, is recorded instead of applied
+(`elab_adt_lend_note_move`, `src/compiler/elab_forms.c`): the local is
+poisoned for later uses exactly as before, but it gets `Binding.lent_pending`
+rather than `moved_owning`. A `let` whose local was only ever tentatively
+moved (or lent) keeps every guard that reads no mask, and waits
+(`elab_adt_lend_note_let`). At the end, `elab_adt_lend_resolve_pending`
+turns each tentative move into a lend (the callee's final mask has the bit,
+and it is direct, effect-free and not a closure) or a move, then runs the
+waiting lets' confinement walk against the final masks.
+
+The same path closes a shape the report did not list: a SELF-recursive call
+reads its own mask before it is inferred, so `(let [ys ...] (s1 ys ...))`
+inside `s1` moved `ys` too, and leaked it.
+
+Pinned by `tests/fixtures/byval-adt-lend-across-mutual-recursion`
+(leak-checked): the repro, a parameter that crosses a two-function cycle, a
+three-function cycle, two self-recursive shapes (one a tail call) and a mutual
+tail call. Before: 6048 B in 252 allocations; now none.
