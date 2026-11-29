@@ -132,7 +132,8 @@ char *emit_env_struct_cap_ctype(EmitCtx *ctx, const Symbol *env_name,
  * box that several spawns hold -- drop one reference, and run the env's own
  * glue (captures, then the box) when it was the last.  The count sits after
  * the env struct, in the same allocation, so the env's glue frees it too. */
-static void emit_share_glue(EmitCtx *ctx, Buf *out, const Symbol *env_name) {
+static void emit_share_glue(EmitCtx *ctx, Buf *out, const Symbol *env_name,
+                            const struct Closure *closure) {
     for (uint32_t i = 0; i < ctx->n_share_glue_names; i++)
         if (ctx->share_glue_names[i] == env_name) return;
     if (ctx->n_share_glue_names >= ctx->cap_share_glue_names) {
@@ -146,6 +147,15 @@ static void emit_share_glue(EmitCtx *ctx, Buf *out, const Symbol *env_name) {
     buf_printf(out, "    uint64_t *__c = (uint64_t *)((char *)__p + sizeof(struct %s));\n",
                env_name->name);
     buf_puts(out, "    if (TUR_ATOMIC_ADD_FETCH_U64(__c, (uint64_t)-1, __ATOMIC_ACQ_REL) != 0) return;\n");
+    /* The `^mut` cells its let handed over (cell_owned_by_share). */
+    for (uint32_t i = 0; closure && i < closure->n_captures; i++) {
+        const Binding *cap = closure->captures[i];
+        if (!cap || cap->is_global || !cap->cell_owned_by_share) continue;
+        char *field = raw_name_for_binding(cap);
+        buf_printf(out, "    %s((void *)(intptr_t)(((struct %s *)__p)->%s));\n",
+                   regions_enabled() ? "tur_region_free" : "free", env_name->name, field);
+        free(field);
+    }
     buf_printf(out, "    drop_glue_%s(__p);\n}\n", env_name->name);
 }
 
@@ -3210,9 +3220,34 @@ static bool closure_env_spawn_shareable(const struct Closure *c) {
         const Binding *cap = c->captures[i];
         if (!cap) return false;
         if (cap->is_global) continue;
-        if (cap->is_mut || cap->is_mut_cell) return false;
+        /* A `^mut` cell is the let's to free, unless the let hands it to the
+         * share glue -- which let_mark_spawn_owned decides, per cell. */
+        if (cap->is_mut) return false;
     }
     return closure_env_drop_ok_under_scalar_result(c);
+}
+
+/* The `^mut` cells closure `c` captures that the let `e` binds at an index
+ * before `i`, handed to the share glue: each must be freeable by the let
+ * with the closure counted as a dead holder (no other holder), and is then
+ * the glue's to free.  False, changing nothing, when a cell is bound
+ * elsewhere or held by anything else. */
+static bool let_binding_mut_cell_freeable(EmitCtx *ctx, const Expr *e, uint32_t idx);
+static bool let_share_cells(const Expr *e, uint32_t i, const struct Closure *c) {
+    Binding *owned[32];
+    uint32_t n_owned = 0;
+    for (uint32_t k = 0; k < c->n_captures; k++) {
+        const Binding *cap = c->captures[k];
+        if (!cap || cap->is_global || !cap->is_mut_cell) continue;
+        int ci = -1;
+        for (uint32_t j = 0; j < i; j++)
+            if (e->as.let_.bindings[j].binding == cap) { ci = (int)j; break; }
+        if (ci < 0 || n_owned == 32) return false;
+        if (!let_binding_mut_cell_freeable(NULL, e, (uint32_t)ci)) return false;
+        owned[n_owned++] = e->as.let_.bindings[ci].binding;
+    }
+    for (uint32_t k = 0; k < n_owned; k++) owned[k]->cell_owned_by_share = true;
+    return true;
 }
 
 /* Does a lambda in `x` capture `b`?  (A spawn inside one is emitted with the
@@ -3310,7 +3345,10 @@ static void let_mark_spawn_owned(const Expr *e) {
         if (let_binding_env_freeable(e, i)) continue;
         if (let_scope_captures(e, i, b)) continue;
         b->spawn_share_closure = c;
-        if (!let_binding_env_freeable(e, i)) { b->spawn_share_closure = NULL; continue; }
+        if (!let_binding_env_freeable(e, i) || !let_share_cells(e, i, c)) {
+            b->spawn_share_closure = NULL;
+            continue;
+        }
         c->spawn_shared = true;
     }
 }
@@ -3446,6 +3484,9 @@ static bool mut_cell_escapes(const Expr *x, const Binding *cell, int depth) {
 static bool let_binding_mut_cell_freeable(EmitCtx *ctx, const Expr *e, uint32_t idx) {
     const Binding *b = e->as.let_.bindings[idx].binding;
     if (!b || !b->is_mut_cell || e->kind != EX_LET) return false;
+    /* async-capturing-body-env-never-freed (shared env): the share glue of
+     * the closure that holds it frees it. */
+    if (b->cell_owned_by_share) return false;
     /* closure-stored-beyond-its-let-has-no-owner: owned by the env of the
      * lambda that captures it, which frees it. */
     if (b->owned_by_capture) return false;
@@ -17734,7 +17775,7 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                      * (the let's), and the glue that releases at zero. */
                     emit_share_glue(ctx, ctx->pending_handler_fns ? ctx->pending_handler_fns
                                                                   : ctx->file,
-                                    env_name);
+                                    env_name, closure);
                     buf_printf(body,
                         "void *%s = malloc(sizeof(void *) + sizeof(struct %s) + sizeof(uint64_t));\n",
                         base_tmp, env_name->name);

@@ -547,6 +547,11 @@ struct Binding {
      * let that binds it may free it at scope exit once every capturing closure
      * is provably dead by then (mut_cell_escapes, emit_expr.c). */
     bool          is_mut_cell;
+    /* async-capturing-body-env-never-freed (shared env): this `^mut` cell is
+     * freed by the share glue of the one closure that captures it
+     * (Binding.spawn_share_closure) when its last reference goes, not by its
+     * `let` -- a spawn may still be running on it when the let exits. */
+    bool          cell_owned_by_share;
     /* r7rs-procedure-body-forward-reference: a `(def ^mut name : any init)`
      * the Pass-1 pre-pass declared ahead of the bodies, so a procedure
      * written above the def can name it; elab_def fills this binding in

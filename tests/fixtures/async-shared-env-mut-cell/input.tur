@@ -1,0 +1,75 @@
+;; async-capturing-body-env-never-freed (shared env, a `^mut` cell): a
+;; let-bound lambda capturing a `^mut` cell, spawned more than once with some
+;; spawn not awaited where it is written.  Every spawn must update the SAME
+;; cell (`cell`: 11, then 12), so no spawn may run a copy; and the cell is the
+;; let's to free, so a counted box (async-shared-env-multi-spawn) could not
+;; outlive it.  Both were kept: 1664 B in 104 allocations over this run.
+;;
+;; When the cell is bound in the same let and the closure is its only holder
+;; (let_binding_mut_cell_freeable, with the closure counted dead), the let
+;; hands it over (Binding.cell_owned_by_share): the share glue frees it with
+;; the last reference, and the let does not.  The let's own body may still
+;; read it (`cell-read`) -- it holds a reference until its exit.  A cell two
+;; closures capture stays the let's, and both boxes are kept.  A body that
+;; PARKS while capturing a cell is not here: such a lambda is compiled
+;; direct-style (TUR-W0044) and its park is refused at run time.
+;; Leak-checked.
+;;
+;; Expected output:
+;;   23
+;;   35
+;;   2700
+(defn cur-cell [fresh : bool] : ptr<void>
+  ```c
+  static void *g = NULL;
+  if (fresh) { g = tur_future_new(); }
+  return g;
+  ```)
+(defn pending? [f : ptr<void>] : bool
+  ```c
+  return ((TurFuture *)f)->status == FUTURE_PENDING;
+  ```)
+(defn fulfill-future [f : ptr<void> v : int] : nil
+  ```c
+  tur_future_fulfill((TurFuture *)f, (int64_t)v);
+  ```)
+(defn future-value [f : ptr<void>] : int
+  ```c
+  return (int64_t)tur_future_get((TurFuture *)f);
+  ```)
+(defn free-future [f : ptr<void>] : nil
+  ```c
+  tur_future_free((TurFuture *)f);
+  ```)
+(defn next-value [] : int (await (cur-cell false)))
+(defn drive [f : ptr<void>] : int
+  (while (pending? f)
+    (let [old (cur-cell false)]
+      (cur-cell true)
+      (fulfill-future old 2)
+      (free-future old)))
+  (let [v (future-value f)]
+    (free-future f)
+    v))
+
+;; both spawns update the SAME cell: 11, then 12
+(defn cell [k : int] : int
+  (let [^mut c k
+        body (fn [] : int (do (set! c (+ c 1)) c))]
+    (+ (drive (async body)) (drive (async body)))))
+
+;; the let reads the cell after the spawns
+(defn cell-read [k : int] : int
+  (let [^mut c k
+        body (fn [] : int (do (set! c (+ c 1)) c))]
+    (+ (drive (async body)) (+ (drive (async body)) c))))
+
+(defn turns [i : int acc : int] : int
+  (if (= i 0) acc (turns (- i 1) (+ acc (cell i)))))
+
+(defn main [] : nil
+  (cur-cell true)
+  (println (cell 10))                 ; 23
+  (println (cell-read 10))            ; 11 + 12 + 12 = 35
+  (println (turns 50 0))              ; sum (2i + 3) = 2550 + 150 = 2700
+  (free-future (cur-cell false)))

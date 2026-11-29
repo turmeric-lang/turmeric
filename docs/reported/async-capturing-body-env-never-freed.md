@@ -1,5 +1,21 @@
 # A capturing `async` body's closure env is never freed
 
+**Narrowed a thirteenth time 2026-11-29 (later the same day): the shared env
+takes a `^mut` cell.** The shared env refused a `^mut` cell capture because
+the cell is its let's to free, and a counted box may outlive the let. When
+the cell is bound in the same let and the closure is its only holder
+(`let_binding_mut_cell_freeable` with the closure counted dead), the let now
+hands it over (`Binding.cell_owned_by_share`, `let_share_cells`): the share
+glue frees it with the last reference, and the let's cell free skips it. The
+let's own body may still read it, holding its reference until its exit. A
+cell two closures capture stays the let's and both boxes are kept. Pinned by
+`tests/fixtures/async-shared-env-mut-cell` (leak-checked: both spawns update
+the same cell, the let reads it after them, 50 turns; 1664 B in 104
+allocations before); `async-let-bound-body-env-kept`'s `cell` takes this path
+now. A body that PARKS while capturing a cell is compiled direct-style --
+TUR-W0044 says so at compile time -- and its park is refused at run time, a
+CPS-coverage limit, not this report's.
+
 **Narrowed a twelfth time 2026-11-29: a multi-spawned local whose env a copy
 does not describe.** A let-bound lambda spawned more than once, some spawn
 not awaited, capturing a Drop-instance value (or an owned `^fat` closure)
@@ -260,17 +276,17 @@ settles. Pinned by `tests/fixtures/async-capturing-body-env-dropped`
 (leak-checked: inline, parking every turn, and 200 spawns in a loop -- 4848 B
 in 202 allocations before, 0 now).
 
-**What is left (2026-11-29, after the twelfth narrowing):** a capture whose
-drop glue releases something -- an owned `^fat` closure, a Drop instance --
-under a result that may view a capture: the capture itself, or a value
-derived from it through a call that hands it to a parameter its result may
-view (a bare return, inline C, a callee the walk cannot see), whether
+**What is left (2026-11-29, after the thirteenth narrowing):** a capture
+whose drop glue releases something -- an owned `^fat` closure, a Drop
+instance -- under a result that may view a capture: the capture itself, or a
+value derived from it through a call that hands it to a parameter its result
+may view (a bare return, inline C, a callee the walk cannot see), whether
 directly in tail position or through a local, binder or constructor (an `rc` cannot be captured by an async body at all,
 TUR-E0010); a let-bound lambda spawned more than once with some spawn not
-awaited that captures a `^mut` cell (the let frees the cell, so a counted box
-would have to free it instead), or whose Drop / owned `^fat` capture a spawn
-result may view, or that another lambda in the scope captures; an inline-C
-block in the body that names a capture.
+awaited whose Drop / owned `^fat` capture a spawn result may view, that
+another lambda in the scope captures, or that shares a `^mut` cell with
+another closure or captures one bound in an outer let; an inline-C block in
+the body that names a capture.
 
 (Checked 2026-11-29: "a local captured by another lambda that spawns it" --
 `async-let-bound-body-env-kept`'s `captured`, listed here until now -- is
