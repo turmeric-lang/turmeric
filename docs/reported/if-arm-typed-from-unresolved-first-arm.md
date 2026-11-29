@@ -39,11 +39,34 @@ a bare outermost tyvar, and only when `type_eq` failed first. Nothing grounds
 `match` has the rule `if` lacks: `match_arm_type_compatible`
 (`elab_structs.c`) lets a concrete peer win over an arm with an open slot.
 
+`match` does no better on the two-sided case: `(match b true (err "odd")
+false (ok i))` leaves both `T` and `E` open on one arm each, and
+`match_arm_type_compatible` has no slot-by-slot grounding for two
+non-concrete applications either.
+
 ## Fix directions
 
-- In the final `else` of the `if` join, take the arm whose ADT application is
-  concrete (`type_app_is_concrete_adt`) when the other arm's is not and both
-  share the head -- or route `if` through the same join `match` uses.
-- Check that the `(none)` call then still resolves to the concrete spec
-  (`none__spec__tur_adt_Option__int`); otherwise it is the int64 carrier
-  beside a by-value merge temp, the shape the CPS fix above bridges.
+Tried 2026-11-29 and reverted, so the next attempt starts further on: in the
+final `else` of the `if` join, take `else_->type` when it is a concrete
+application (`type_app_is_concrete_adt`) of the same ADT and the then arm's
+is not. That fixes the report's repro -- the `(none)` arm resolves to
+`none__spec__tur_adt_Option__int` and prints 104 -- but:
+
+- A then arm that really is the int64 carrier then lands in a by-value merge
+  temp the direct emitter does not bridge:
+
+  ```turmeric
+  (defn id-opt [A] [o : (Option A)] : (Option A) o)
+  (defn h [i : int o : (Option int)] : int
+    (match (if (= (mod i 2) 1) (id-opt (none)) o)
+      (Some x) (+ x 100)
+      (None) -1))
+  ```
+
+  goes from this type error to `incompatible types when assigning to type
+  'tur_adt_Option__int' from type 'int64_t'`. The `if` arm needs the
+  carrier->concrete readback `match` arms get (`match_arm_carrier_bridge`,
+  `emit_expr.c`), or the join must keep the carrier when an arm is one.
+- It does nothing for the two-sided `Result` case, which needs each open
+  slot grounded against the peer's (`(Result T cstr)` with `(Result int E)`
+  is `(Result int cstr)`) -- for `match` too.
