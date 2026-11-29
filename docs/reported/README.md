@@ -2819,11 +2819,27 @@ on 2026-11-27, after
 [turmeric-godot#7](https://github.com/turmeric-lang/turmeric-godot/pull/7)
 merged on 2026-11-24.
 
+`jit-godot-embedding-spike` was closed with a verdict and moved to
+[docs/archive](../archive/jit-godot-embedding-spike.md) on 2026-11-29: the
+in-process JIT works in a real Godot, is not fast enough to drop the cache,
+and does not remove the need for a toolchain's files.
+
+The two reports it left behind were both resolved the same day and moved to
+docs/archive:
+[godot-generated-facade-costs-31mb-per-script](../archive/godot-generated-facade-costs-31mb-per-script.md)
+(the extension evaluates only the slice of the facade a script names: 1.6 MB
+per script, down from 32.7) and
+[jit-embedding-is-not-toolchain-free](../archive/jit-embedding-is-not-toolchain-free.md)
+(`tur_jit_compile_turmeric` in `libturi`, and sysroot packs for a machine
+with no C headers). The Windows half of the second is the
+`jit-windows-needs-the-mingw-include-dir` row below.
+
 | Report | Severity | One line |
 | --- | --- | --- |
 | [godot-aot-staged-build-lacks-godot-natives](godot-aot-staged-build-lacks-godot-natives.md) | medium (AOT gaps) | **Downgraded from high 2026-10-08.** The original defect -- the staged project has no `godot-*` natives, so no real script AOT-compiles -- was fixed in `turmeric-godot` on 2026-09-09: the stager wraps the script in a `defmodule` importing `tg-godot` and the natives bind at `dlopen` (`paddle-pong-tur` passes under AOT). Left, all build-time refusals: the variadic `godot-call*` natives, the unstaged per-class facade, `godot-connect-typed`, `godot-export` in a hand-written `defmodule`, and Windows (a PE DLL cannot link with the natives undefined; not re-measured). Interpreter path unaffected |
 | [linux-glibc-baseline-untested-in-ci](linux-glibc-baseline-untested-in-ci.md) | low | Every Linux CI job builds on `ubuntu-latest`, so a source needing a newer glibc builds green and fails downstream. `v0.73.0` shipped one: the JIT sources use `RTLD_DEFAULT` without `_GNU_SOURCE` and do not compile on Ubuntu 22.04 (glibc 2.35). That instance is fixed; no job guards the next |
-| [jit-godot-embedding-spike](jit-godot-embedding-spike.md) | research | Whether the JIT can replace the AOT stage-and-subprocess cache in the GDExtension |
+| [jit-embed-a-default-sysroot](jit-embed-a-default-sysroot.md) | low (enhancement) | The engine ships no sysroot pack, so a machine with no C headers needs one made elsewhere. musl's MIT headers could be embedded as the fallback: on x86-64 against a glibc host, 89 of 96 libc types match exactly and the JIT corpus passes 4226 of the 4238 it passes on glibc's own headers. The 17 it loses are fibers and continuations, where `ucontext_t` is 32 bytes smaller in musl. Needs one c2mir shim (`va_list`), a small layout overlay and a drift check |
+| [jit-windows-needs-the-mingw-include-dir](jit-windows-needs-the-mingw-include-dir.md) | low (enhancement) | `tur jit` on Windows declares libc itself and reads nothing from the system headers, but each `#include` still has to open a file, and the engine finds the directory by walking `PATH` for `cc.exe`. So the JIT needs MinGW installed for its file names. Read from the code, not measured. The same gap on Linux and macOS is closed by sysroot packs, which cannot serve from memory on Windows (no `fmemopen`) |
 | [godot-shim-threading-under-workerthreadpool](godot-shim-threading-under-workerthreadpool.md) | medium (latent) | `cb_call` runs every interpreted method through `turi_call` on the script's single, unlocked `TuriEnv`, which is not thread-safe, so a node on a `WorkerThreadPool` sub-thread process group or the physics thread can corrupt it. The MIR half of J7 is already solved in-tree. Split out of the archived godot-binding-refresh plan's J7 |
 
 ## Platform-independent, found on a platform sweep

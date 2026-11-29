@@ -351,9 +351,15 @@ None of these is small; pick deliberately.
 3. **Drop AOT for the JIT.** The JIT compiles in-process, so the natives are
    already resolvable in the host's address space -- the whole problem
    disappears rather than being solved. See
-   [jit-godot-embedding-spike.md](jit-godot-embedding-spike.md); this report is
+   [jit-godot-embedding-spike.md](../archive/jit-godot-embedding-spike.md); this report is
    a concrete argument in that spike's favour, and worth weighing before
    investing in options 1 or 2.
+
+   **Closed 2026-11-29: not this option.** The spike ran the real shim in a
+   real Godot. The natives do resolve in process, as predicted, but the JIT
+   compiles the same staged text and so refuses the same scripts, and with
+   nothing cached a 20-script project takes 9.5 s to start where a warm AOT
+   cache takes 0.4 s. Option 2 is what shipped, and it stays.
 
    **Spike result (2026-08-05), and it strengthens this option.** A
    `-DTUR_JIT=ON` Release configure + build was attempted on Windows

@@ -622,8 +622,70 @@ if(TUR_JIT)
   # onto tur_core's eighteen consumers.
   # tur_rt_split_embed.c is NOT here any more -- it moved to tur_core, because
   # --runtime=split made the cc path read it. See the note at its new home.
-  add_library(tur_jit_obj OBJECT jit_engine.c turi/jit_ffi.c)
-  target_include_directories(tur_jit_obj PRIVATE ${TUR_INCLUDE_DIRS})
+  # hamt.h and the sysroot header list, compiled into the engine
+  # (cmake/jit-embedded-headers.cmake says what and why).
+  set(TUR_JIT_GENERATED_DIR "${CMAKE_BINARY_DIR}/generated")
+  set(TUR_JIT_EMBEDDED_HEADERS "${TUR_JIT_GENERATED_DIR}/jit_embedded_headers.h")
+  file(MAKE_DIRECTORY "${TUR_JIT_GENERATED_DIR}")
+  add_custom_command(
+    OUTPUT "${TUR_JIT_EMBEDDED_HEADERS}"
+    COMMAND "${CMAKE_COMMAND}"
+            "-DHAMT_H=${CMAKE_CURRENT_SOURCE_DIR}/runtime/hamt.h"
+            "-DHEADER_LIST=${CMAKE_SOURCE_DIR}/tools/wasm-jit/headers.txt"
+            "-DOUT=${TUR_JIT_EMBEDDED_HEADERS}"
+            -P "${CMAKE_SOURCE_DIR}/cmake/jit-embedded-headers.cmake"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/runtime/hamt.h"
+            "${CMAKE_SOURCE_DIR}/tools/wasm-jit/headers.txt"
+            "${CMAKE_SOURCE_DIR}/cmake/jit-embedded-headers.cmake"
+    COMMENT "Generating jit_embedded_headers.h"
+    VERBATIM)
+  # The runtime's functions by name, for the engine's import resolver
+  # (cmake/jit-runtime-symtab.cmake says what and why).  Generated from nm
+  # over tur_core's own objects, so it cannot name a function this build does
+  # not define.
+  set(TUR_JIT_RUNTIME_SYMTAB "${TUR_JIT_GENERATED_DIR}/jit_runtime_symtab.c")
+  set(TUR_JIT_CORE_OBJECTS_FILE "${TUR_JIT_GENERATED_DIR}/tur_core_objects.txt")
+  file(GENERATE OUTPUT "${TUR_JIT_CORE_OBJECTS_FILE}"
+       CONTENT "$<JOIN:$<TARGET_OBJECTS:tur_core>,\n>\n")
+  if(APPLE)
+    set(_tur_jit_symtab_apple 1)
+  else()
+    set(_tur_jit_symtab_apple 0)
+  endif()
+  add_custom_command(
+    OUTPUT "${TUR_JIT_RUNTIME_SYMTAB}"
+    COMMAND "${CMAKE_COMMAND}"
+            "-DNM=${CMAKE_NM}"
+            "-DOBJECTS_FILE=${TUR_JIT_CORE_OBJECTS_FILE}"
+            "-DOUT=${TUR_JIT_RUNTIME_SYMTAB}"
+            "-DAPPLE=${_tur_jit_symtab_apple}"
+            -P "${CMAKE_SOURCE_DIR}/cmake/jit-runtime-symtab.cmake"
+    # The object files are another target's outputs.  Naming them makes the
+    # table regenerate when the runtime changes; the add_dependencies below is
+    # what makes them EXIST first -- without it a clean Makefile build stops
+    # at "No rule to make target .../elab_typeclasses.c.o, needed by
+    # generated/jit_runtime_symtab.c", and only an already-built tree works.
+    DEPENDS $<TARGET_OBJECTS:tur_core>
+            "${CMAKE_SOURCE_DIR}/cmake/jit-runtime-symtab.cmake"
+    COMMENT "Generating jit_runtime_symtab.c"
+    VERBATIM)
+  # driver/jit_image.c: Turmeric -> image (tur_jit_compile_turmeric).  Here
+  # rather than in TUR_DRIVER_SOURCES so libturi carries it too.
+  add_library(tur_jit_obj OBJECT jit_engine.c turi/jit_ffi.c driver/jit_image.c
+              "${TUR_JIT_EMBEDDED_HEADERS}" "${TUR_JIT_RUNTIME_SYMTAB}")
+  # jit_image.c is driver code and builds as the driver does: GCC's
+  # -Wformat-truncation flags its bounded snprintf path building, which is
+  # kept non-fatal for every other driver file (see tur_front above).
+  if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
+    set_source_files_properties(driver/jit_image.c PROPERTIES
+      COMPILE_OPTIONS "-Wno-format-truncation")
+  endif()
+  add_dependencies(tur_jit_obj tur_core)
+  # The table declares each function as `void f(void)` to take its address.
+  set_source_files_properties("${TUR_JIT_RUNTIME_SYMTAB}" PROPERTIES
+    COMPILE_OPTIONS "-Wno-error;-w")
+  target_include_directories(tur_jit_obj PRIVATE ${TUR_INCLUDE_DIRS}
+                             "${TUR_JIT_GENERATED_DIR}")
   target_link_libraries(tur_jit_obj PRIVATE tur_mir)
   target_compile_definitions(tur_jit_obj PRIVATE TUR_HAVE_JIT=1)
   target_compile_options(tur_jit_obj PRIVATE
@@ -751,6 +813,12 @@ endif()
 # a host can write one #ifdef and fall back to the tree-walking interpreter
 # when the library was built without a JIT.
 if(TUR_JIT)
+    # ...and the driver's front half (tur_front), which is what turns Turmeric
+    # into the C the engine takes.  With it, tur_jit_compile_turmeric
+    # (driver/jit_image.c, in tur_jit_obj) links from this archive alone; an
+    # embedder used to have to name tur_front's object files inside a build
+    # tree.  A host that never calls it pulls none of these members in.
+    target_sources(libturi PRIVATE $<TARGET_OBJECTS:tur_front>)
     target_sources(libturi PRIVATE $<TARGET_OBJECTS:tur_jit_obj>)
     target_link_libraries(libturi PUBLIC tur_mir)
     target_compile_definitions(libturi PUBLIC TUR_HAVE_JIT=1)
@@ -1974,6 +2042,29 @@ target_link_options(tur_region_unit PRIVATE -pthread
     $<$<CONFIG:Debug>:   ${TUR_ASAN_FLAGS}>
 )
 set_target_properties(tur_region_unit PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
+)
+
+# The file layer under c2mir's fopen (src/jit_vfs.c): in-memory headers and
+# sysroot packs.  The engine links the copy inside tur_mir, which is built
+# unsanitized, so this compiles the file directly under the build's
+# sanitizers -- it parses a file it did not write.  No MIR needed, so it
+# builds with or without TUR_JIT.
+add_executable(tur_jit_vfs_unit
+    ${CMAKE_SOURCE_DIR}/tests/jit_vfs_unit.c
+    ${CMAKE_SOURCE_DIR}/src/jit_vfs.c
+)
+target_include_directories(tur_jit_vfs_unit PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_compile_options(tur_jit_vfs_unit PRIVATE
+    -Wall -Wextra -Wno-unused-parameter -pthread
+    $<$<CONFIG:Debug>:   -Og -g ${TUR_ASAN_FLAGS} -DTUR_DEBUG=1>
+    $<$<CONFIG:Release>: -O2 -DNDEBUG>
+)
+target_compile_definitions(tur_jit_vfs_unit PRIVATE _DEFAULT_SOURCE _POSIX_C_SOURCE=200809L)
+target_link_options(tur_jit_vfs_unit PRIVATE -pthread
+    $<$<CONFIG:Debug>:   ${TUR_ASAN_FLAGS}>
+)
+set_target_properties(tur_jit_vfs_unit PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
 )
 

@@ -1976,6 +1976,24 @@ add_test(
 set_tests_properties(tur_jit_embed PROPERTIES
   ENVIRONMENT "ASAN_OPTIONS=detect_leaks=0"
 )
+# The in-memory file layer and the sysroot pack format, under the sanitizers
+# (the engine's own copy is inside the unsanitized tur_mir).
+add_test(
+  NAME tur_jit_vfs_unit
+  COMMAND "${CMAKE_BINARY_DIR}/tur_jit_vfs_unit"
+  WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+)
+# jit-embedding-is-not-toolchain-free: `tur jit --capture-sysroot` writes a
+# sysroot pack, and a program run under TUR_JIT_SYSROOT=<pack> opens no system
+# header from disk.  The embedding API's side of it is tur_jit_embed above.
+add_test(
+  NAME tur_jit_sysroot
+  COMMAND bash tests/check-jit-sysroot.sh "${CMAKE_BINARY_DIR}"
+  WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+)
+set_tests_properties(tur_jit_sysroot PROPERTIES
+  ENVIRONMENT "ASAN_OPTIONS=detect_leaks=0"
+)
 # web-repl-lang-switch-drops-stdlib: a reader-type change truncates src_acc back
 # to the pinned stdlib preload rather than emptying it, so the first collection
 # literal after a `#lang` switch still resolves hamt-of.

@@ -287,6 +287,21 @@ bool split_lib_cache_restore(SplitLibCache *c, const Expr *prog, Buf *lib_r);
 void split_lib_cache_record(SplitLibCache *c, const Expr *prog, const Buf *lib_r);
 bool jit_try_split_preamble(Buf *csrc, Buf *out);
 
+/* == driver/jit_image.c ===================================================== */
+/* Compiled into tur_jit_obj (JIT builds only), so both `tur` and libturi
+ * carry it.  jit_engine.h declares its public entry, tur_jit_compile_turmeric. */
+struct TurJitImage;
+int jit_sdk_include_dirs(char *inc0, size_t cap0,
+                         char *inc1, size_t cap1,
+                         char *inc2, size_t cap2,
+                         const char *incs[3]);
+int jit_include_dirs_for(const char *probe, const char *const *sdk,
+                         int n_sdk, const char ***out, char ***owned,
+                         int *n_owned);
+void jit_free_include_dirs(const char **all, char **owned, int n_owned);
+int jit_compile_image_split(Buf *csrc, const char *autolink, bool prune,
+                            const char *probe, struct TurJitImage **out);
+
 /* == driver/cmd_emit.c ===================================================== */
 void drv_default_output_name(const char *input, char *out, size_t cap);
 void forced_spec_from_borrow(ForcedAbiSpec *fs, const BorrowSpecInfo *bsi);

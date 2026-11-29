@@ -14,7 +14,9 @@
 > facade, `godot-connect-typed`, E0711 in a hand-written `defmodule`, compile
 > cost) in [godot-aot-staged-build-lacks-godot-natives](../reported/godot-aot-staged-build-lacks-godot-natives.md);
 > the real shim in Godot (SConstruct cannot link `libtur_mir.a`), macOS W^X and
-> fixture parity in [jit-godot-embedding-spike](../reported/jit-godot-embedding-spike.md).
+> fixture parity in [jit-godot-embedding-spike](jit-godot-embedding-spike.md)
+> (closed 2026-11-29: the real shim and fixture parity are answered there,
+> macOS W^X was not measured).
 > J7's open, shim-side threading half is filed as
 > [godot-shim-threading-under-workerthreadpool](../reported/godot-shim-threading-under-workerthreadpool.md).
 > Archived 2026-09-28.
@@ -153,7 +155,7 @@ Windows only because that is where AOT was first driven end to end.
 > phrased as a mechanism rather than a citation should be treated as a
 > hypothesis until it is run.
 
-The open spike [jit-godot-embedding-spike.md](../reported/jit-godot-embedding-spike.md)
+The open spike [jit-godot-embedding-spike.md](jit-godot-embedding-spike.md)
 asks whether the shim should compile in-process rather than shelling out to
 `tur build --shared`. Several of its premises have changed, and several of its
 open questions now have partial answers. Recorded here because the spike doc
@@ -539,7 +541,7 @@ unproven compilation path is how the current situation arose.
 
 - [godot-language-binding-plan.md](../archive/godot-language-binding-plan.md) -- the completed v1 plan.
 - [godot-binding-aot-plan.md](../archive/godot-binding-aot-plan.md) -- the AOT design this refreshes.
-- [jit-godot-embedding-spike.md](../reported/jit-godot-embedding-spike.md) -- the open spike J1-J10 annotate.
+- [jit-godot-embedding-spike.md](jit-godot-embedding-spike.md) -- the spike J1-J10 annotate; closed 2026-11-29.
 - [jit-windows-support-spike.md](../archive/jit-windows-support-spike.md) -- run 2026-08-05; its verdict feeds J3.
 - [godot-binding-shipping-breadth-plan.md](../upcoming/godot/godot-binding-shipping-breadth-plan.md) -- T5.A signing intersects J5.
 - `cc-path-preamble-split-plan.md` -- the split runtime the Windows JIT spike

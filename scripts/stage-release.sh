@@ -66,7 +66,10 @@ cc=${CC:-cc}
 # came to ship four headers out of eleven.)
 stage_headers() {
     local dest=$1 tmp deps h rel
-    local roots="turi/eval.h turi/env.h turi/value.h turi/fiber.h turi/r7rs_embed.h"
+    # jit_engine.h: the engine's embedding API.  libturi.a and libtur_mir.a
+    # ship the engine; without the header a C host could link it and not call
+    # it.
+    local roots="turi/eval.h turi/env.h turi/value.h turi/fiber.h turi/r7rs_embed.h jit_engine.h"
     tmp=$(mktemp -d)
     for h in $roots; do printf '#include "%s"\n' "$h"; done > "$tmp/roots.c"
 
