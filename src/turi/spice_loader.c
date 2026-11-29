@@ -415,6 +415,9 @@ static char class_for_tag(const char *tag, bool is_return) {
     /* A callback (fn) parameter: the slot is a closure box the host builds around
      * the image's `<mangled>__ffi_cb<k>` trampoline (ffi_thunk.c). */
     if (!is_return && strcmp(tag, ":fn") == 0) return 'c';
+    /* A (Vec T): the vec pointer word in C, whose cells the host marshals by
+     * T, which the module's own defn names (ffi_thunk.c). */
+    if (strcmp(tag, ":vec") == 0) return 'V';
     if (strcmp(tag, ":float")   == 0
      || strcmp(tag, ":float32") == 0
      || strcmp(tag, ":float64") == 0) {

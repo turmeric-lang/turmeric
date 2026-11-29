@@ -659,10 +659,15 @@ Arguments are marshaled per the defn's signature recorded in
 - **`:float` class** -- `:float`, `:float32`, `:float64`. Passed in a
   vector register.
 
-Three more slot kinds ride on those registers:
+Five more slot kinds ride on those registers:
 
 - **Opaque handles** -- a `defopaque` type (`Frame`, `(Col float)`) is a
   word, in the `:int` class.
+- **Existential packages** -- an `(exists [a] [(C a)] a)` value (plot's
+  `AnyRenderer`) is the compiled box's word, also in the `:int` class. The
+  session holds the box a compiled constructor returned and hands it back
+  to compiled code; it cannot `open` one, because its own packs are not
+  that box.
 - **`:record`** -- a by-value `defstruct` (linalg's `mat`) crosses as its C
   bytes, packed from the session's record and rebuilt from a record result.
   The layout comes from the module's own defn, so import the module before
@@ -675,6 +680,17 @@ Three more slot kinds ride on those registers:
   arguments and result are scalars, opaque handles or by-value records. As
   with records, import the module first: its defn gives the callback's
   signature.
+- **`:vec`** -- a `(Vec T)` parameter or result whose element is a word (an
+  int, pointer, opaque handle or existential), a `float`, a `cstr`, a
+  `bool` or a by-value record. A vec of words is handed over itself: one
+  vec, so what either side pushes the other sees. A vec of records is
+  copied into the layout compiled code keeps records in (a box per cell),
+  and copied back after the call if compiled code changed it; a record the
+  session pushes after the call is not seen by a compiled holder of the
+  copy. A `(Vec T)` result comes back as a new session vec. Either way the
+  vec is kept for as long as the session, since compiled code may hold it
+  (plot's renderers keep their data). Import the module first: its defn
+  gives `T`.
 
 The marshaler accepts compatible Turmeric values:
 
@@ -697,15 +713,15 @@ error: ffi: 'sh/add42' expects 1 arg, got 0
 
 ### Current limits (v1)
 
-- **Other structured types** -- a heap ADT, an existential, a `(Vec T)`
-  -- have no class, so an export taking or returning one gets no `__ffi`
-  shim. The REPL reports that when the export is called. An embedder that
-  attaches the spice (the notebook) leaves the export's own defn in place
-  instead, and the spice's inline-C bodies refuse when it runs. plot's
-  typed API is the case in point:
-  [plot-typed-api-has-no-ffi-shim](https://github.com/turmeric-lang/turmeric/blob/main/docs/reported/plot-typed-api-has-no-ffi-shim.md).
-- **A callback whose signature is not scalars, opaque handles and
-  records** (an ADT, a `(Vec T)`, another function), or a C function
+- **Other structured types** -- a heap ADT, an `Option`, a `(Vec T)` of
+  anything but the elements above (a vec of vecs, of functions, of
+  `float32`) -- have no class, so an export taking or returning one gets no
+  `__ffi` shim. The REPL reports that when the export is called. An
+  embedder that attaches the spice (the notebook) leaves the export's own
+  defn in place instead, which runs if it is plain Turmeric and stops at
+  the spice's first inline-C body if not.
+- **A callback whose signature is not scalars, opaque handles, existentials
+  and records** (an ADT, a `(Vec T)`, another function), or a C function
   pointer (`extern-c`'s typed kind), gets no shim the same way.
 - **Spice exports are pre-bound**, so you don't need to import them --
   call them directly. A top-level `(import M :refer [...])` (or `:as`)

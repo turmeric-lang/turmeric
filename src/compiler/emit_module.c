@@ -23778,6 +23778,8 @@ static int emit_exports_manifest_inner(Buf *out, const Expr *program) {
                 buf_puts(out, ":record");
             else if (pcls == 'c')
                 buf_puts(out, ":fn");   /* a callback: see ffi_cb_param_supported */
+            else if (pcls == 'V')
+                buf_puts(out, ":vec");  /* a (Vec T): see ffi_vec_elem_supported */
             else
                 buf_puts(out, manifest_type_tag(fd->param_types[j].kind));
         }
@@ -23787,8 +23789,11 @@ static int emit_exports_manifest_inner(Buf *out, const Expr *program) {
         }
         buf_puts(out, ") -> ");
         TypeKind ret = e->type.as.fn.result_kind;
-        if (ffi_shim_class_for_type(ffi_shim_result_type(e, fd), true) == 's')
+        char rcls = ffi_shim_class_for_type(ffi_shim_result_type(e, fd), true);
+        if (rcls == 's')
             buf_puts(out, ":record");
+        else if (rcls == 'V')
+            buf_puts(out, ":vec");
         else
             buf_puts(out, manifest_type_tag(ret));
         buf_putc(out, '\n');
@@ -23858,8 +23863,59 @@ static const Type *ffi_shim_result_type(const Expr *e, const FnDef *fd) {
     return &fd->return_type;
 }
 
+/* plot-typed-api-has-no-ffi-shim: the element type of a `(Vec T)` slot, or
+ * false when `t` is not one.  Vec is stdlib's `^heap` header struct; the name
+ * test is the emitter's own (region_def_is_malloc_collection). */
+static bool ffi_vec_elem_type(const Type *t, Type *elem) {
+    if (!t || t->kind != TY_APP) return false;
+    AdtDef *def = NULL;
+    Type args[16];
+    uint8_t n = 0;
+    if (!type_extract_adt_app(t, &def, args, &n) || !def || !def->name ||
+        !def->is_heap || n != 1 || strcmp(def->name, "Vec") != 0)
+        return false;
+    if (elem) *elem = args[0];
+    return true;
+}
+
+/* plot-typed-api-has-no-ffi-shim: the element types a `(Vec T)` slot can
+ * carry across the FFI, as the host rebuilds or reads them cell by cell (see
+ * marshal_vec_arg in src/turi/ffi_thunk.c): a word the host's own vec
+ * already stores the way compiled code reads it -- an int, a pointer, an
+ * opaque handle, an existential package, a double's bits, a cstr, a bool --
+ * or a by-value record, which compiled code keeps as a malloc'd box per cell
+ * (container_elem_form CE_BOX) and the host packs from its record value.
+ * Not a callback, a nested vec, a float32 (its cell spelling is not the
+ * host's double), or anything else '?' already declines. */
+static char ffi_shim_class_for_type(const Type *t, bool is_return);
+
+static bool ffi_vec_elem_supported(Type elem) {
+    if (elem.kind == TY_FLOAT32) return false;
+    char c = ffi_shim_class_for_type(&elem, /*is_return=*/false);
+    if (c == 's') return container_elem_form(elem) == CE_BOX;
+    if (c == 'f') return container_elem_form(elem) == CE_WORD;
+    if (c == 'i') return container_elem_form(elem) == CE_WORD;
+    return false;
+}
+
 static char ffi_shim_class_for_type(const Type *t, bool is_return) {
     if (!t) return '?';
+    /* plot-typed-api-has-no-ffi-shim: an existential package --
+     * `AnyRenderer`, `(exists [a] [(Renderer a)] a)` -- is a heap-boxed
+     * (value, dict) pair whose only C spelling is its `void *` (repr_of
+     * REPR_HEAP_PTR), so it rides the int-register class as an opaque handle
+     * does.  The host gets the compiled box and only ever hands it back; it
+     * cannot `open` one (its own packs are not that box). */
+    if (t->kind == TY_EXISTS) return 'i';
+    /* A `(Vec T)` of a supported element: class 'V', the vec pointer word in
+     * C.  The shim casts it exactly as it does an 'i' slot; what differs is
+     * the host's side, which marshals the cells by T (spelled :vec in the
+     * manifest; the module's own defn says which T). */
+    {
+        Type elem;
+        if (ffi_vec_elem_type(t, &elem))
+            return ffi_vec_elem_supported(elem) ? 'V' : '?';
+    }
     const AdtDef *def = t->kind == TY_ADT ? t->as.adt_.def
                       : t->kind == TY_APP ? type_adt_app_def(t)
                                           : NULL;
@@ -24099,7 +24155,7 @@ static void emit_ffi_export_shims(const EmitCtx *ctx, Buf *out,
         /* The result KIND alone reads a bare TY_ADT for an opaque handle. */
         char ret_cls = ffi_shim_class_for_type(ffi_shim_result_type(e, fd),
                                                /*is_return=*/true);
-        if (ret_cls != 'i' && ret_cls != 's')
+        if (ret_cls != 'i' && ret_cls != 's' && ret_cls != 'V')
             ret_cls = ffi_shim_class_for_kind(e->type.as.fn.result_kind,
                                               /*is_return=*/true);
         if (ret_cls == '?') continue;
@@ -24124,7 +24180,8 @@ static void emit_ffi_export_shims(const EmitCtx *ctx, Buf *out,
         const char *ret_cty = ret_cls == 's'
             ? type_c_name(*ffi_shim_result_type(e, fd)) : NULL;
         if (ret_cls == 's')      buf_printf(out, "%s __r = ", ret_cty);
-        else if (ret_cls == 'i') buf_puts(out, "*out_i = (int64_t)(intptr_t)");
+        else if (ret_cls == 'i' || ret_cls == 'V')
+            buf_puts(out, "*out_i = (int64_t)(intptr_t)");
         else if (ret_cls == 'f') buf_puts(out, "*out_f = (double)");
         /* ret 'v': call for effect, no assignment. */
         buf_printf(out, "%s(", mangled);

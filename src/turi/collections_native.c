@@ -1384,6 +1384,18 @@ TuriValue turi_vec_elem(TuriValue vec, size_t i) {
     int64_t *data = (int64_t *)(intptr_t)v[0];
     return vec_retag_cell(v, i, data[i]);
 }
+/* plot-typed-api-has-no-ffi-shim: after compiled code had a vec (a spice
+ * export's `(Vec T)` parameter), the cells it pushed or set carry no tag: give
+ * every cell the element's.  And empty a vec whose cells the FFI rewrites. */
+void turi_vec_retag_all(TuriValue vec, uint8_t tag) {
+    int64_t *v = vec.tag == TURI_INT ? (int64_t *)(intptr_t)vec.as_int : NULL;
+    if (!v) return;
+    for (int64_t i = 0; i < v[1]; i++) vec_tag_set(v, (size_t)i, tag);
+}
+void turi_vec_truncate(TuriValue vec) {
+    int64_t *v = vec.tag == TURI_INT ? (int64_t *)(intptr_t)vec.as_int : NULL;
+    if (v) v[1] = 0;
+}
 static TuriValue native_vec_push(TuriEnv *env, TuriValue *a, uint32_t n, void *ud) {
     (void)env; (void)ud;
     if (n < 2) return turi_nil();

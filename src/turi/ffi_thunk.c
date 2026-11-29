@@ -26,6 +26,7 @@
 #include "ffi_thunk.h"
 #include "eval.h"                  /* turi_env_register_native */
 #include "jit_ffi.h"               /* jit-ffi-c2mir-plan: runtime call thunks */
+#include "collections_native.h"    /* turi_vec_elem / turi_native_vec_*: (Vec T) slots */
 
 #include <stdint.h>
 #include <stdio.h>
@@ -81,6 +82,7 @@ static const char *class_name(char c) {
         case 'v': return ":void";
         case 's': return "a record";
         case 'c': return "a function";
+        case 'V': return "a vec";
         default:  return "<unknown>";
     }
 }
@@ -115,6 +117,15 @@ typedef struct FfiBindingUd {
     struct FfiCbSlot     **cb_slots;
     uint32_t               cb_n;      /* length of cb_slots: the env may
                                        * outlive the image at teardown */
+    /* An export with a (Vec T) slot (class 'V'): per slot ([0] the result,
+     * [1 + k] parameter k) the element T, noted like the records above
+     * (tur_ffi_native_note_vecs) -- the manifest says only :vec.  And the
+     * compiled-layout copies made of a session's vecs of records, which the
+     * compiled side may keep (a renderer stores its points): freed with the
+     * env. */
+    TurFfiVecSpec         *vec_specs;
+    uint32_t               vec_n;     /* length of vec_specs, as cb_n */
+    struct FfiVecCopy     *vec_copies;
 } FfiBindingUd;
 
 /* ------------------------------------------------------------------ */
@@ -251,6 +262,237 @@ static bool ffi_export_has_records(const TurSpiceExport *e) {
     return false;
 }
 
+/* ------------------------------------------------------------------ */
+/* plot-typed-api-has-no-ffi-shim: (Vec T) slots                       */
+/* ------------------------------------------------------------------ */
+
+/* A vec's C header -- `{ int64_t *data; int64_t len; int64_t cap; }`, the
+ * layout stdlib/vec.tur's bodies read.  The session's own vec box begins with
+ * the same three words (collections_native.c), so a vec of words crosses as
+ * is: its cells are already what compiled code reads. */
+typedef struct { int64_t *data; int64_t len; int64_t cap; } FfiVecHdr;
+
+/* A compiled-layout copy of a session vec of records: a header and a cell
+ * per element pointing at a malloc'd box of the record's C bytes, which is
+ * how compiled code keeps a by-value record in a Vec (container_elem_form
+ * CE_BOX).  `cells0` is what the copy held when the call began, so a
+ * changed copy (compiled code pushed into it) is written back. */
+typedef struct FfiVecCopy {
+    FfiVecHdr         *hdr;
+    int64_t           *cells0;
+    int64_t            n0;
+    struct FfiVecCopy *next;
+} FfiVecCopy;
+
+static void ffi_vec_copy_free(FfiVecCopy *c) {
+    if (!c) return;
+    if (c->hdr) {
+        /* The cells as they are now: compiled code may have replaced some
+         * (and freed the old boxes, as vec-set! does) or pushed its own. */
+        for (int64_t i = 0; c->hdr->data && i < c->hdr->len; i++)
+            free((void *)(intptr_t)c->hdr->data[i]);
+        free(c->hdr->data);
+        free(c->hdr);
+    }
+    free(c->cells0);
+    free(c);
+}
+
+static bool ffi_export_has_vecs(const TurSpiceExport *e) {
+    if (e->ret_class == 'V') return true;
+    for (uint32_t k = 0; k < e->n_args; k++)
+        if (e->arg_classes[k] == 'V') return true;
+    return false;
+}
+
+static const char *vec_elem_name(char elem) {
+    switch (elem) {
+        case 'i': return "a word";
+        case 'f': return "a float";
+        case 'c': return "a cstr";
+        case 'b': return "a bool";
+        case 's': return "a record";
+        default:  return "<unknown>";
+    }
+}
+
+/* The tag the session's vec records for an element of class `elem`. */
+static uint8_t vec_elem_tag(char elem) {
+    switch (elem) {
+        case 'f': return (uint8_t)TURI_FLOAT;
+        case 'c': return (uint8_t)TURI_CSTR;
+        case 'b': return (uint8_t)TURI_BOOL;
+        case 's': return (uint8_t)TURI_STRUCT;
+        default:  return (uint8_t)TURI_INT;
+    }
+}
+
+/* Vec slot k (0-based parameter) of an export: the word compiled code gets.
+ *
+ * A vec of words is handed over itself -- one vec, as in a compiled program,
+ * so what either side pushes the other sees.  Each cell is checked first: a
+ * record or a function in a cell of an int vec would be the session's
+ * pointer, not anything compiled code can read.  The vec is pinned, since
+ * the compiled side may keep it (density stores its samples) past every
+ * value the session holds.
+ *
+ * A vec of records is copied into the compiled layout, the copy kept with
+ * the binding until the env goes (compiled code may keep it too) and
+ * written back after the call if compiled code changed it.  A snapshot,
+ * then: a record pushed by the session after the call is not seen by a
+ * compiled holder of the copy.
+ *
+ * Returns 0 with *out set, or -1 with *err set. */
+static int marshal_vec_arg(TuriEnv *env, FfiBindingUd *bud, uint32_t k,
+                           TuriValue v, int64_t *out, FfiVecCopy **made,
+                           TuriValue *err) {
+    const TurSpiceExport *e = bud->export_;
+    const TurFfiVecSpec *sp = &bud->vec_specs[1 + k];
+    FfiVecHdr *src = v.tag == TURI_INT ? (FfiVecHdr *)(intptr_t)v.as_int : NULL;
+    if (!src || !sp->elem) {
+        *err = turi_errorf("ffi: '%s/%s' arg %u: expected %s, got %s",
+                           e->module, e->name, k, class_name('V'),
+                           tag_name(v.tag));
+        return -1;
+    }
+    size_t n = turi_vec_len(v);
+    if (sp->elem != 's') {
+        for (size_t i = 0; i < n; i++) {
+            TuriValue c = turi_vec_elem(v, i);
+            bool ok;
+            switch (sp->elem) {
+                case 'f': ok = c.tag == TURI_FLOAT || c.tag == TURI_INT; break;
+                case 'c': ok = c.tag == TURI_CSTR || c.tag == TURI_NIL ||
+                               c.tag == TURI_INT; break;
+                case 'b': ok = c.tag == TURI_BOOL || c.tag == TURI_INT; break;
+                default:  ok = c.tag == TURI_INT || c.tag == TURI_NIL; break;
+            }
+            if (!ok) {
+                *err = turi_errorf(
+                    "ffi: '%s/%s' arg %u: element %zu is %s, where the vec "
+                    "holds %s", e->module, e->name, k, i, tag_name(c.tag),
+                    vec_elem_name(sp->elem));
+                return -1;
+            }
+            /* A bool rides its cell as 0/1 in compiled code; the session's
+             * cell is the value's whole word, of which only the low byte is
+             * the bool. */
+            if (sp->elem == 'b' && c.tag == TURI_BOOL)
+                src->data[i] = c.as_bool ? 1 : 0;
+        }
+        (void)turi_env_pin_collection(env, src);
+        *out = v.as_int;
+        return 0;
+    }
+
+    size_t size = 0, align = 0;
+    if (!sp->def || !sp->sig ||
+        !tur_jit_ffi_struct_layout(sp->sig, &size, &align, NULL, NULL, 0, NULL)) {
+        *err = turi_errorf("ffi: '%s/%s' arg %u: no C layout for its vec's "
+                           "record type", e->module, e->name, k);
+        return -1;
+    }
+    FfiVecCopy *c = (FfiVecCopy *)calloc(1, sizeof *c);
+    if (!c) goto oom;
+    c->hdr = (FfiVecHdr *)calloc(1, sizeof *c->hdr);
+    c->cells0 = (int64_t *)calloc(n ? n : 1, sizeof(int64_t));
+    if (!c->hdr || !c->cells0) goto oom_c;
+    c->hdr->data = n ? (int64_t *)calloc(n, sizeof(int64_t)) : NULL;
+    if (n && !c->hdr->data) goto oom_c;
+    c->hdr->cap = (int64_t)n;
+    for (size_t i = 0; i < n; i++) {
+        void *box = calloc(1, size ? size : 1);
+        if (!box) goto oom_c;
+        c->hdr->data[i] = (int64_t)(intptr_t)box;
+        c->hdr->len = (int64_t)i + 1;
+        TuriValue el = turi_vec_elem(v, i);
+        if (!tur_eval_agg_to_bytes(sp->def, sp->sig, el, box)) {
+            *err = turi_errorf(
+                "ffi: '%s/%s' arg %u: element %zu is %s, not the record "
+                "the vec holds", e->module, e->name, k, i, tag_name(el.tag));
+            ffi_vec_copy_free(c);
+            return -1;
+        }
+        c->cells0[i] = c->hdr->data[i];
+    }
+    c->n0 = (int64_t)n;
+    c->next = bud->vec_copies;
+    bud->vec_copies = c;
+    *made = c;
+    *out = (int64_t)(intptr_t)c->hdr;
+    return 0;
+oom_c:
+    ffi_vec_copy_free(c);
+oom:
+    *err = turi_error("ffi: out of memory marshalling a vec");
+    return -1;
+}
+
+/* After the call: a vec of words gets the element tag on every cell (those
+ * compiled code wrote had none), and a vec of records is refilled from its
+ * copy when compiled code changed it. */
+static int unmarshal_vec_arg(TuriEnv *env, const FfiBindingUd *bud,
+                             uint32_t k, TuriValue v, FfiVecCopy *c,
+                             TuriValue *err) {
+    const TurFfiVecSpec *sp = &bud->vec_specs[1 + k];
+    if (sp->elem != 's') {
+        if (sp->elem != 'i') turi_vec_retag_all(v, vec_elem_tag(sp->elem));
+        return 0;
+    }
+    if (!c) return 0;
+    bool changed = c->hdr->len != c->n0;
+    for (int64_t i = 0; !changed && i < c->n0; i++)
+        changed = c->hdr->data[i] != c->cells0[i];
+    if (!changed) return 0;
+    turi_vec_truncate(v);
+    for (int64_t i = 0; i < c->hdr->len; i++) {
+        TuriValue el = tur_eval_agg_from_bytes(
+            env, sp->def, sp->sig, (const void *)(intptr_t)c->hdr->data[i]);
+        if (turi_is_error(el)) { *err = el; return -1; }
+        turi_native_vec_push(env, v, el);
+    }
+    return 0;
+}
+
+/* A (Vec T) result: a fresh session vec of the compiled vec's elements.  The
+ * compiled vec is left as it is -- whether the export made it or hands out
+ * one it keeps, the signature does not say, so it is not ours to free. */
+static TuriValue unmarshal_vec_result(TuriEnv *env, const FfiBindingUd *bud,
+                                      int64_t word) {
+    const TurSpiceExport *e = bud->export_;
+    const TurFfiVecSpec *sp = &bud->vec_specs[0];
+    const FfiVecHdr *h = (const FfiVecHdr *)(intptr_t)word;
+    if (!h)
+        return turi_errorf("ffi: '%s/%s' returned no vec", e->module, e->name);
+    TuriValue out = turi_native_vec_new(env);
+    if (out.tag != TURI_INT || !out.as_int)
+        return turi_error("ffi: out of memory unmarshalling a vec");
+    for (int64_t i = 0; i < h->len; i++) {
+        int64_t cell = h->data[i];
+        TuriValue el;
+        switch (sp->elem) {
+            case 'f': {
+                union { int64_t i; double d; } u;
+                u.i = cell;
+                el = turi_float(u.d);
+                break;
+            }
+            case 'c':
+                el = cell ? turi_cstr((const char *)(intptr_t)cell) : turi_nil();
+                break;
+            case 'b': el = turi_bool(cell != 0); break;
+            case 's':
+                el = tur_eval_agg_from_bytes(env, sp->def, sp->sig,
+                                             (const void *)(intptr_t)cell);
+                if (turi_is_error(el)) return el;
+                break;
+            default: el = turi_int(cell); break;
+        }
+        turi_native_vec_push(env, out, el);
+    }
+    return out;
+}
+
 /* ffi-spices-integration-plan S2: build the rest-list for a variadic
  * export.  Mirrors the compiled call sites' EX_CONS_LIST emission exactly:
  * right-folded malloc'd {int64 head, int64 tail} cells, empty list = 0, an
@@ -316,7 +558,7 @@ static bool ffi_skip_jit_thunk(void) {
 
 static TuriValue ffi_native_shim(TuriEnv *env, TuriValue *args, uint32_t n,
                                   void *ud) {
-    const FfiBindingUd *bud = (const FfiBindingUd *)ud;
+    FfiBindingUd *bud = (FfiBindingUd *)ud;
     const TurSpiceExport *e = bud->export_;
 
     if (e->ret_class == '?') {
@@ -353,6 +595,13 @@ static TuriValue ffi_native_shim(TuriEnv *env, TuriValue *args, uint32_t n,
         return turi_errorf(
             "ffi: '%s/%s' takes or returns a record and its image has no "
             "__ffi shim -- rebuild the spice", e->module, e->name);
+    /* A vec slot's cells are marshalled by its element type, which only the
+     * module's declared types give. */
+    bool has_vec = ffi_export_has_vecs(e);
+    if (has_vec && !bud->vec_specs)
+        return turi_errorf(
+            "ffi: '%s/%s' takes or returns a vec; import its module first so "
+            "the session knows the vec's element type", e->module, e->name);
 
     /* Marshal args -- abort on the first mismatch with a per-arg diagnostic so
      * the user knows exactly which value was wrong.  Small arities use inline
@@ -375,7 +624,12 @@ static TuriValue ffi_native_shim(TuriEnv *env, TuriValue *args, uint32_t n,
     TuriValue result;
     void **rec_bufs = has_rec ? (void **)calloc((size_t)nslots + 1, sizeof(void *))
                               : NULL;
-    if (has_rec && !rec_bufs) {
+    /* Per vec slot, the compiled-layout copy made for it (NULL for a vec of
+     * words, which crosses as itself); owned by bud->vec_copies. */
+    FfiVecCopy **vec_made = has_vec
+        ? (FfiVecCopy **)calloc((size_t)nslots + 1, sizeof(FfiVecCopy *)) : NULL;
+    if ((has_rec && !rec_bufs) || (has_vec && !vec_made)) {
+        free(rec_bufs); free(vec_made);
         free(i_heap); free(f_heap);
         return turi_error("ffi: out of memory marshalling call");
     }
@@ -414,6 +668,11 @@ static TuriValue ffi_native_shim(TuriEnv *env, TuriValue *args, uint32_t n,
             int64_t *h = ffi_cb_handle_for(env, bud, k, args[k], &result);
             if (!h) goto cleanup;
             i_vals[k] = (int64_t)(intptr_t)h;
+            f_vals[k] = 0.0;
+        } else if (cls == 'V') {
+            if (marshal_vec_arg(env, bud, k, args[k], &i_vals[k], &vec_made[k],
+                                &result) != 0)
+                goto cleanup;
             f_vals[k] = 0.0;
         } else if (cls == 'i') {
             if (marshal_arg_i(&args[k], &i_vals[k]) != 0) {
@@ -497,9 +756,12 @@ static TuriValue ffi_native_shim(TuriEnv *env, TuriValue *args, uint32_t n,
                 sigp[0] = e->ret_class;
                 sigp[1] = ':';
                 if (nslots) memcpy(sigp + 2, e->arg_classes, nslots);
-                /* A callback slot is the int64 closure handle in C. */
+                /* A callback slot is the int64 closure handle in C, a vec
+                 * slot the vec pointer. */
                 for (uint32_t k = 0; k < nslots; k++)
-                    if (sigp[2 + k] == 'c') sigp[2 + k] = 'i';
+                    if (sigp[2 + k] == 'c' || sigp[2 + k] == 'V')
+                        sigp[2 + k] = 'i';
+                if (sigp[0] == 'V') sigp[0] = 'i';
                 sigp[nslots + 2] = '\0';
                 jt = jp->thunk_for(sigp, NULL, 0);
             }
@@ -546,8 +808,16 @@ static TuriValue ffi_native_shim(TuriEnv *env, TuriValue *args, uint32_t n,
                 result = tur_eval_agg_from_bytes(env, bud->rec_defs[0],
                                                  bud->rec_sig, rec_bufs[0]);
                 break;
+            case 'V': result = unmarshal_vec_result(env, bud, out_i); break;
             case 'v': result = turi_nil();        break;
             default:  result = turi_error("ffi: internal: bad ret class"); break;
+        }
+        /* What compiled code did to the vecs it was handed. */
+        for (uint32_t k = 0; has_vec && k < fixed && !turi_is_error(result); k++) {
+            if (e->arg_classes[k] != 'V') continue;
+            TuriValue err;
+            if (unmarshal_vec_arg(env, bud, k, args[k], vec_made[k], &err) != 0)
+                result = err;
         }
     }
 
@@ -556,6 +826,7 @@ cleanup:
         for (uint32_t k = 0; k <= nslots; k++) free(rec_bufs[k]);
         free(rec_bufs);
     }
+    free(vec_made);
     free(i_heap);
     free(f_heap);
     return result;
@@ -889,6 +1160,14 @@ static void ffi_owned_ud_free(void *p) {
             ffi_cb_slot_free(o->ud.cb_slots[k]);
         free(o->ud.cb_slots);
     }
+    if (o->ud.vec_specs) {
+        for (uint32_t k = 0; k < o->ud.vec_n; k++) free(o->ud.vec_specs[k].sig);
+        free(o->ud.vec_specs);
+    }
+    for (FfiVecCopy *c = o->ud.vec_copies, *nx; c; c = nx) {
+        nx = c->next;
+        ffi_vec_copy_free(c);
+    }
     free(o->qkey);
     free(o);
 }
@@ -908,10 +1187,12 @@ uint32_t tur_ffi_install_spice_bindings_owned(TuriEnv *env, TurSpiceImage *img) 
          * opaque handle, so its presence is the test. */
         if (!e->ffi_shim) continue;
         bool marshalable = e->ret_class == 'i' || e->ret_class == 'f'
-                        || e->ret_class == 'v' || e->ret_class == 's';
+                        || e->ret_class == 'v' || e->ret_class == 's'
+                        || e->ret_class == 'V';
         for (uint32_t k = 0; marshalable && k < e->n_args; k++)
             marshalable = e->arg_classes[k] == 'i' || e->arg_classes[k] == 'f'
-                       || e->arg_classes[k] == 's' || e->arg_classes[k] == 'c';
+                       || e->arg_classes[k] == 's' || e->arg_classes[k] == 'c'
+                       || e->arg_classes[k] == 'V';
         if (!marshalable) continue;
         FfiOwnedUd *o = (FfiOwnedUd *)calloc(1, sizeof(*o));
         if (!o) continue;
@@ -955,6 +1236,27 @@ bool tur_ffi_native_note_records(TuriNativeFn fn, void *ud, char *sig,
     bud->rec_sig    = sig;
     bud->rec_arg_at = arg_at;
     bud->rec_defs   = defs;
+    return true;
+}
+
+bool tur_ffi_native_wants_vecs(TuriNativeFn fn, const void *ud) {
+    if (fn != ffi_native_shim || !ud) return false;
+    const FfiBindingUd *bud = (const FfiBindingUd *)ud;
+    return bud->export_ && !bud->vec_specs && ffi_export_has_vecs(bud->export_);
+}
+
+bool tur_ffi_native_note_vecs(TuriNativeFn fn, void *ud, TurFfiVecSpec *specs,
+                              uint32_t n_params) {
+    if (fn != ffi_native_shim || !ud || !specs) return false;
+    FfiBindingUd *bud = (FfiBindingUd *)ud;
+    const TurSpiceExport *e = bud->export_;
+    if (!e || bud->vec_specs || n_params != e->n_args) return false;
+    /* Every vec slot needs its element, and only a vec slot has one. */
+    if ((e->ret_class == 'V') != (specs[0].elem != 0)) return false;
+    for (uint32_t k = 0; k < n_params; k++)
+        if ((e->arg_classes[k] == 'V') != (specs[1 + k].elem != 0)) return false;
+    bud->vec_specs = specs;
+    bud->vec_n = n_params + 1;
     return true;
 }
 

@@ -63,6 +63,31 @@ bool tur_ffi_native_note_records(TuriNativeFn fn, void *ud, char *sig,
                                  size_t *arg_at, const struct AdtDef **defs,
                                  uint32_t n_params);
 
+/* plot-typed-api-has-no-ffi-shim: a spice export's `(Vec T)` slot (manifest
+ * :vec, class 'V') crosses as the vec pointer word, but its cells are only
+ * the session's own as long as T is a word: compiled code keeps a by-value
+ * record as a malloc'd box per cell, the session a record value.  The
+ * manifest does not say which T; the module's defn does, so the interpreter
+ * notes it on import, as it notes records.  `elem` is
+ *   'i' -- an int, pointer, opaque handle or existential package word
+ *   'f' -- a double, stored as its bits
+ *   'c' -- a cstr
+ *   'b' -- a bool, stored 0/1
+ *   's' -- a by-value record `def`, whose layout `sig` begins with its '{'
+ * and 0 for a slot that is not a vec.  `sig` is malloc'd and owned. */
+typedef struct TurFfiVecSpec {
+    char                 elem;
+    const struct AdtDef *def;
+    char                *sig;
+} TurFfiVecSpec;
+
+/* True for a spice-export native with a vec slot not noted yet.  note_vecs
+ * hands it one spec per slot -- [0] the result, [1 + k] parameter k --
+ * taking ownership of the array and every sig in it when it returns true. */
+bool tur_ffi_native_wants_vecs(TuriNativeFn fn, const void *ud);
+bool tur_ffi_native_note_vecs(TuriNativeFn fn, void *ud, TurFfiVecSpec *specs,
+                              uint32_t n_params);
+
 /* jit-ffi-c2mir-plan F2: bind `name` to a thunk-backed native that calls
  * the resolved C function `fn` with the signature described by `ret_class`
  * + `arg_classes[n]` (the 'i'/'f'/'F'/'v' vocabulary of turi/jit_ffi.h).

@@ -669,6 +669,10 @@ either order: `(defn ^used ^no-unwind name [...] ...)`. Prefer the
 `__TUR_CNAME_<source-name>__` splice (above) over hand-spelling the mangled
 name in the `extern` declaration that reaches a `^used` symbol.
 
+A defn with `^export-as "c_name"` gets `^used`'s external linkage without
+asking: the attribute exists so that other C can call the name it gives.
+`^used` is still what keeps such a defn's module in a single-main build.
+
 ### Subprocess / build-step integration
 
 Use `./build/tur build` as a build step that produces an executable, then have

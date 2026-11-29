@@ -13945,6 +13945,20 @@ static TuriValue eval_expr(TuriEnv *env, EvalFrame *frame, const Expr *e) {
     return eval_expr_impl(env, frame, e);
 }
 
+/* plot-typed-api-has-no-ffi-shim: the element type of a `(Vec T)`, as the
+ * emitter reads it (emit_module.c ffi_vec_elem_type). */
+static bool ffi_vec_elem_type(const Type *t, Type *elem) {
+    if (!t || t->kind != TY_APP) return false;
+    AdtDef *def = NULL;
+    Type args[16];
+    uint8_t n = 0;
+    if (!type_extract_adt_app(t, &def, args, &n) || !def || !def->name ||
+        !def->is_heap || n != 1 || strcmp(def->name, "Vec") != 0)
+        return false;
+    if (elem) *elem = args[0];
+    return true;
+}
+
 /* notebook-cells-cannot-call-inline-c-spices: a spice export that takes or
  * returns a by-value record crosses the FFI as the record's C bytes.  The
  * manifest says only `:record`; the module's own defn, evaluated by the
@@ -13955,6 +13969,9 @@ static TuriValue eval_expr(TuriEnv *env, EvalFrame *frame, const Expr *e) {
 static Type ffi_rec_slot_type(Type t) {
     if (t.kind == TY_ADT && t.as.adt_.def && t.as.adt_.def->is_opaque)
         return TYPE_INT;
+    /* plot-typed-api-has-no-ffi-shim: an existential package and a vec are
+     * a pointer word in C (manifest :any / :vec). */
+    if (t.kind == TY_EXISTS || ffi_vec_elem_type(&t, NULL)) return TYPE_INT;
     /* An applied opaque handle, `(Col float)`, is the same word. */
     if (t.kind == TY_APP) {
         const AdtDef *d = type_adt_app_def(&t);
@@ -14036,6 +14053,65 @@ static void ffi_note_export_callbacks(const Expr *e, const FnDef *fd,
             free((void *)sp.arg_defs);
         }
     }
+}
+
+/* plot-typed-api-has-no-ffi-shim: a spice export's `(Vec T)` slot (manifest
+ * :vec) marshals its cells by T -- as they are for a word, packed into the
+ * boxes compiled code keeps a record in for a by-value record -- and the
+ * manifest does not say which T.  The module's defn does: noted on import,
+ * as the records above are.  The emitter admits exactly these element types
+ * (emit_module.c ffi_vec_elem_supported). */
+static char ffi_vec_spec_for(Type t, TurFfiVecSpec *sp) {
+    Type elem;
+    if (!ffi_vec_elem_type(&t, &elem)) return 0;
+    Type et = ffi_rec_slot_type(elem);
+    const AdtDef *d = extern_slot_agg_def(et);
+    if (d) {
+        sp->def = d;
+        sp->sig = agg_sig_build(et, NULL, 0, NULL);
+        return sp->sig ? 's' : '?';
+    }
+    switch (et.kind) {
+        case TY_FLOAT: case TY_FLOAT64: return 'f';
+        case TY_CSTR:                   return 'c';
+        case TY_BOOL:                   return 'b';
+        case TY_INT: case TY_PTR_VOID:
+        case TY_INT8: case TY_INT16: case TY_INT32: case TY_INT64:
+        case TY_UINT8: case TY_UINT16: case TY_UINT32: case TY_UINT64:
+            return 'i';
+        default:
+            return '?';
+    }
+}
+
+static void ffi_note_export_vecs(const Expr *e, const FnDef *fd,
+                                 TuriClosure *cl) {
+    uint32_t n = fd->n_params;
+    bool have_fn = e->type.kind == TY_FN;
+    TurFfiVecSpec *specs = (TurFfiVecSpec *)calloc((size_t)n + 1, sizeof *specs);
+    if (!specs) return;
+    bool ok = true;
+    for (uint32_t j = 0; ok && j <= n; j++) {
+        Type t;
+        if (j == 0) {
+            t = (have_fn && e->type.as.fn.result_full_type)
+              ? *e->type.as.fn.result_full_type : fd->return_type;
+        } else {
+            const Type *full = (have_fn && e->type.as.fn.arg_full_types &&
+                                j - 1 < e->type.as.fn.arity)
+                             ? e->type.as.fn.arg_full_types[j - 1] : NULL;
+            t = full ? *full
+              : (fd->params && fd->params[j - 1]) ? fd->params[j - 1]->type
+                                                  : fd->param_types[j - 1];
+        }
+        char c = ffi_vec_spec_for(t, &specs[j]);
+        if (c == '?') ok = false;
+        specs[j].elem = c;
+    }
+    if (ok && tur_ffi_native_note_vecs(cl->native, cl->native_ud, specs, n))
+        return;
+    for (uint32_t j = 0; j <= n; j++) free(specs[j].sig);
+    free(specs);
 }
 
 static void ffi_note_export_records(const Expr *e, const FnDef *fd,
@@ -14376,6 +14452,9 @@ static TuriValue eval_expr_impl(TuriEnv *env, EvalFrame *frame, const Expr *e) {
                     if (tur_ffi_native_wants_callbacks(nat.as_closure->native,
                                                        nat.as_closure->native_ud))
                         ffi_note_export_callbacks(e, fndef, nat.as_closure);
+                    if (tur_ffi_native_wants_vecs(nat.as_closure->native,
+                                                  nat.as_closure->native_ud))
+                        ffi_note_export_vecs(e, fndef, nat.as_closure);
                     TuriValue bare = turi_env_get(env, fname);
                     if (bare.tag != TURI_CLOSURE ||
                         bare.as_closure != nat.as_closure)
@@ -17483,6 +17562,11 @@ static void collsweep_after_rewind(TuriEnv *env, TuriValue result) {
         collmark_value(env, result, &seen, &mc);
         for (EnvBinding *b = env->globals; b; b = b->next)
             collmark_value(env, b->value, &seen, &mc);
+        /* A box handed to compiled code is a root: the image may hold it
+         * where no interpreter value can see it (turi_env_pin_collection). */
+        for (TuriCollBuf *n = env->coll_bufs; n; n = n->next)
+            if (n->box && n->pinned)
+                collmark_candidate(&mc, (int64_t)(intptr_t)n->box);
         /* Drain: scans may mark further boxes, growing the queue mid-loop. */
         CollMarkFnCtx fnctx = { &seen, &mc };
         for (size_t i = 0; i < mc.wl_len; i++) {
@@ -17592,6 +17676,11 @@ static bool promo_check_coll_bufs(TuriEnv *env, TuriValue result) {
         collmark_value(env, b->value, &seen, &mc);
     for (uint32_t i = 0; i < env->n_prelude_globals; i++)
         collmark_value(env, env->prelude_globals[i].value, &seen, &mc);
+    /* A pinned box outlives the rewind whatever reaches it, so its cells are
+     * checked and moved like a reached box's (turi_env_pin_collection). */
+    for (TuriCollBuf *n = env->coll_bufs; n; n = n->next)
+        if (n->box && n->pinned)
+            collmark_candidate(&mc, (int64_t)(intptr_t)n->box);
     CollMarkFnCtx fnctx = { &seen, &mc };
     for (size_t i = 0; i < mc.wl_len; i++) {
         TuriCollBuf *n = mc.wl[i];
@@ -18214,7 +18303,8 @@ size_t turi_cont_gc_reclaim(TuriContGc *gc) {
      * the sweep's doubt, and a doubtful sweep frees nothing (above). */
     for (TuriCollBuf **pp = &env->coll_bufs; *pp; ) {
         TuriCollBuf *n = *pp;
-        if (n->box && !n->marked) {
+        /* A pinned box is compiled code's as much as ours: kept. */
+        if (n->box && !n->marked && !n->pinned) {
             n->destroy(n->box);
             n->box = NULL;
             env->collsweep_freed++;

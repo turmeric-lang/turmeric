@@ -32,6 +32,12 @@ TuriValue turi_native_vec_free(TuriEnv *env, TuriValue vec);
  * (repl-show-uses-wrong-instance-for-vec-elements).  0 / nil for a non-Vec. */
 size_t    turi_vec_len(TuriValue vec);
 TuriValue turi_vec_elem(TuriValue vec, size_t i);
+/* plot-typed-api-has-no-ffi-shim: the spice FFI hands a Vec's buffer to
+ * compiled code.  Afterwards it re-tags every cell with the element's tag
+ * (cells compiled code wrote were never tagged), or empties the vec to
+ * refill it from the compiled copy of a vec of records. */
+void      turi_vec_retag_all(TuriValue vec, uint8_t tag);
+void      turi_vec_truncate(TuriValue vec);
 
 /* Exposed for wk_register_sym_natives (interpreter_natives.c): MapKey[Sym] reuses the
  * int-carrier comparator and the cstr box (a Sym is a one-word interned
