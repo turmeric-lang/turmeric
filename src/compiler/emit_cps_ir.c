@@ -8806,6 +8806,7 @@ typedef struct {
      * one-word carrier or the by-value aggregate itself -- see
      * deliver_slot_cty / the cps->direct aggregate bridge). */
     struct { uint32_t id; const char *param; const char *cty;
+             const Type *ptype;   /* the join param's full Type (may be NULL) */
              uint32_t param_id; const Binding *param_bind; } joins[MAX_JOINS];
     int         n_joins;
     const char *cur_k;       /* C expr for the innermost prompt chain (KK_PROMPT target) */
@@ -8818,6 +8819,14 @@ typedef struct {
      * spliced onto the node (cur_k was the node while the body emitted). */
     struct { uint32_t id; char frame[24]; const Buf *out; } hjoins[MAX_JOINS];
     int         n_hjoins;
+    /* cps-if-yielding-option-assigns-carrier-to-aggregate: an int64 letraw
+     * binder (`byval_sub_name`) whose only use is the delivery right after
+     * it, to an inline join declared at the aggregate C type its value
+     * (`byval_sub_val`) already has.  That delivery assigns the value itself;
+     * the binder is never filled.  Set only while emit_letraw emits that
+     * body (letraw_feeds_byval_join). */
+    const char *byval_sub_name;
+    const char *byval_sub_val;
     const char *cur_loop_name; /* cps-while-native: enclosing CT_LOOP helper `<name>__cps`
                                 * so a CT_CONTINUE back-edge (possibly inside a lifted
                                 * handle continuation) re-enters it. */
@@ -9060,6 +9069,13 @@ static const char *join_param(CE *ce, uint32_t id) {
 static const char *join_param_cty(CE *ce, uint32_t id) {
     for (int i = ce->n_joins - 1; i >= 0; i--)
         if (ce->joins[i].id == id) return ce->joins[i].cty;
+    return NULL;
+}
+
+/* The full Type of the join param for `id`, or NULL if unknown. */
+static const Type *join_param_type(CE *ce, uint32_t id) {
+    for (int i = ce->n_joins - 1; i >= 0; i--)
+        if (ce->joins[i].id == id) return ce->joins[i].ptype;
     return NULL;
 }
 
@@ -10201,6 +10217,39 @@ static bool deliver_slot_takes_raw_word(CE *ce, const CKont *kont, const char *s
     return k != TY_FLOAT && k != TY_FLOAT64 && k != TY_FLOAT32;
 }
 
+/* cps-if-yielding-option-assigns-carrier-to-aggregate: an inline join whose
+ * param is declared at a by-value aggregate (`tur_adt_Option__int`, the type
+ * of the `if`/`match` it merges) receiving a value that is the int64 carrier
+ * WORD.  An arm's own type can be less resolved than the merge's: `(none)` in
+ * `(if c (some i) (none))` keeps its `(Option A)`, whose binder is the erased
+ * carrier, and emit_letraw packs the spec's by-value result into a reaped box
+ * to fill it -- so the arm handed the join a pointer to the aggregate, and
+ * `join = word` was an int-to-struct assignment cc rejects.  Read the
+ * aggregate back out of the word (the carrier->concrete readback, which also
+ * spells a NULL None carrier).  NULL when no bridge applies; else malloc'd.
+ * Only a bare identifier recorded as the word qualifies, so an arm whose
+ * value already is the aggregate is untouched. */
+static char *deliver_word_into_byval_join(CE *ce, const CKont *kont, const char *v) {
+    if (kont->kind != KK_VAR || !v || !emit_str_is_bare_ident(v)) return NULL;
+    const char *jcty = join_param_cty(ce, kont->id);
+    if (!cty_is_byval_agg(jcty)) return NULL;
+    /* The arm's by-value result itself, when emit_letraw left it unboxed. */
+    if (ce->byval_sub_name && strcmp(v, ce->byval_sub_name) == 0)
+        return strdup(ce->byval_sub_val);
+    if (!cty_is_int_word(emit_localvar_lookup_ctype(v))) return NULL;
+    const Type *jt = join_param_type(ce, kont->id);
+    if (!jt) return NULL;
+    Type _r; const Type *rt = cps_resolve_ty(jt, &_r);
+    const char *want = emit_type_c_name(ce->ctx, *rt);
+    if (!want || strcmp(want, jcty) != 0) return NULL;
+    int saved = ce->ctx->indent;
+    ce->ctx->indent = ce->indent;
+    char *br = emit_carrier_bridge(ce->ctx, ce->out, strdup(v),
+                                   CK_CARRIER, CK_CONCRETE, *rt);
+    ce->ctx->indent = saved;
+    return br;
+}
+
 /* Deliver value-string `v` to continuation `kont`.  A Tier C by-value aggregate
  * is boxed into the slot on the way out.  `explicit_vty` is the delivered value's
  * own Type when the caller has it (a CT_APPCONT atom) -- it is the most precise
@@ -10246,7 +10295,9 @@ static void emit_deliver_ty(CE *ce, const CKont *kont, const char *v, const Type
             return;
         }
         /* KK_VAR: an inline join */
-        ce_line(ce, "%s = %s;", join_param(ce, kont->id), v);
+        char *rb = deliver_word_into_byval_join(ce, kont, v);
+        ce_line(ce, "%s = %s;", join_param(ce, kont->id), rb ? rb : v);
+        free(rb);
         ce_line(ce, "goto %sL%u;", ce->lbl_pfx ? ce->lbl_pfx : "", kont->id);
     }
 }
@@ -11216,6 +11267,7 @@ static void emit_term_inner(CE *ce, const CTerm *t) {
                  * value's (the cps->direct aggregate bridge). */
                 ce->joins[ce->n_joins].cty =
                     binder_ctype_full(ce->ctx, t->as.letcont.param.ty, t->as.letcont.param.type);
+                ce->joins[ce->n_joins].ptype = t->as.letcont.param.type;
                 ce->joins[ce->n_joins].param_id = t->as.letcont.param.id;
                 ce->joins[ce->n_joins].param_bind = t->as.letcont.param.bind;
                 ce->n_joins++;
@@ -11405,6 +11457,18 @@ static void emit_match(CE *ce, const CTerm *t) {
             if (byval && bi < arm->ctor->n_fields &&
                 adt_field_is_inline_byval(&arm->ctor->fields[bi]))
                 ce_line(ce, "%s %s = %s->%s;", ctype, bname, sv, mp);
+            /* heap-adt-field-struct-box-never-freed: a by-value aggregate
+             * field of a CARRIER sum rides a heap box whose pointer is the
+             * slot word (`TransformError`'s `(InputError ParseError)` in
+             * turmeric-spices' dom-core) -- copy it out of the box, as the
+             * direct emitter's B3 arm does.  The scalar cast below is
+             * "conversion to non-scalar type requested" for an aggregate.
+             * Reached once a struct with an opaque or `^heap` field went by
+             * value; such a struct is not inlined in a sum that is not. */
+            else if (!byval && bi < arm->ctor->n_fields &&
+                     emit_type_is_byvalue_adt(ce->ctx, fb->type) &&
+                     strchr(ctype, '*') == NULL && strcmp(ctype, "int64_t") != 0)
+                ce_line(ce, "%s %s = *(%s *)(intptr_t)%s->%s;", ctype, bname, ctype, sv, mp);
             else
                 ce_line(ce, "%s %s = (%s)%s->%s;", ctype, bname, ctype, sv, mp);
             free(mp); free(bname);
@@ -11457,7 +11521,26 @@ static bool letraw_emits_poly_fn(const CTerm *t) {
     return e->as.poly_wrap_.is_closure || e->as.poly_wrap_.wrapper_binding != NULL;
 }
 
+/* cps-if-yielding-option-assigns-carrier-to-aggregate: is this letraw's body
+ * exactly the delivery of its own binder to an INLINE join declared at `rc`
+ * (the by-value aggregate the delegated value is recorded as)?  Then the
+ * binder has no other reader, and the join can take the aggregate directly. */
+static bool letraw_feeds_byval_join(CE *ce, const CTerm *t, const char *rc) {
+    const CTerm *bd = t->as.letraw.body;
+    if (!bd || bd->kind != CT_APPCONT || bd->defer_push || bd->defer_pop) return false;
+    if (t->as.letraw.x.bind) return false;
+    const CKont *k = &bd->as.appcont.kont;
+    const CAtom *a = &bd->as.appcont.v;
+    if (k->kind != KK_VAR || a->kind != CA_CVAR || a->cvar_id != t->as.letraw.x.id)
+        return false;
+    for (int i = 0; i < ce->n_hjoins; i++)
+        if (ce->hjoins[i].id == k->id) return false;   /* an escaping join: a slot */
+    const char *jc = join_param_cty(ce, k->id);
+    return jc && rc && strcmp(jc, rc) == 0;
+}
+
 static void emit_letraw(CE *ce, const CTerm *t) {
+    char *sub_name = NULL, *sub_val = NULL;
     /* B7: a `(set! m k)` that stores a continuation into a by-reference mutable is
      * emitted natively as a copy-on-store into the shared cell.  dk_perform frees
      * the captured chain when the handler case returns, so the stored continuation
@@ -11664,8 +11747,16 @@ static void emit_letraw(CE *ce, const CTerm *t) {
                 free(br);
                 bridged_ok = true;
             } else if (rc && strncmp(rc, "tur_adt_", 8) == 0 && !strchr(rc, '*')) {
-                ce_line(ce, "%s = __dk_reap_ptr((tur_dkw)({ %s *__bx = (%s *)malloc(sizeof(%s)); *__bx = (%s); __bx; }));",
-                        bn, rc, rc, rc, rhs);
+                if (letraw_feeds_byval_join(ce, t, rc)) {
+                    /* cps-if-yielding-option-assigns-carrier-to-aggregate:
+                     * the word would only be read back into the join's
+                     * aggregate; hand the join the value instead of a box. */
+                    sub_name = strdup(bn);
+                    sub_val = strdup(rhs);
+                } else {
+                    ce_line(ce, "%s = __dk_reap_ptr((tur_dkw)({ %s *__bx = (%s *)malloc(sizeof(%s)); *__bx = (%s); __bx; }));",
+                            bn, rc, rc, rc, rhs);
+                }
                 bridged_ok = true;
             } else if (rc && strlen(rc) >= 1 && rc[strlen(rc) - 1] == '*') {
                 /* A pointer into the carrier word: the word IS the pointer.
@@ -11750,7 +11841,11 @@ static void emit_letraw(CE *ce, const CTerm *t) {
                               t->as.letraw.x, bn);
     free(bn);
     free(rhs);
+    const char *save_sub_name = ce->byval_sub_name, *save_sub_val = ce->byval_sub_val;
+    if (sub_name) { ce->byval_sub_name = sub_name; ce->byval_sub_val = sub_val; }
     emit_term(ce, t->as.letraw.body);
+    ce->byval_sub_name = save_sub_name; ce->byval_sub_val = save_sub_val;
+    free(sub_name); free(sub_val);
     if (loop_reap_pushed) free(ce->loop_reaps[--ce->n_loop_reaps]);
 }
 

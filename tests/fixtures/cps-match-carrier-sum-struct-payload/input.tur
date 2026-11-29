@@ -1,0 +1,46 @@
+;; A CPS-lowered match binding a by-value struct payload out of a CARRIER sum.
+;; `TE` is a carrier sum (its `ManyE` variant holds a type application), so
+;; `PE` is not inlined in it and `(InE e)`'s slot is the pointer to `PE`'s
+;; heap box.  The CPS emitter's binder cast the slot to the
+;; struct -- "conversion to non-scalar type requested" from the C compiler --
+;; where the direct emitter derefs the box.  It derefs it too now.
+;;
+;; `PO` (an opaque field only) was by value, and so broke, before
+;; heap-adt-field-struct-box-never-freed; `PE` (a `^heap` field beside it)
+;; became by value with that fix, which is how turmeric-spices' xml and html
+;; tests (dom-core's `TransformError`) reached it.
+(defopaque Str :ptr<void>)
+(defeffect Log [x : int] : nil)
+(defdata ^heap ^copy K (A) (B))
+(def a-node : K (A))
+(defstruct ^copy PO [msg : Str line : int col : int])
+(defstruct ^copy PE [kind : K msg : Str line : int col : int])
+(defdata ^copy EE (W1) (W2))
+(defdata ^copy WE (Rej EE) (Io))
+(defdata ^copy TO (InO PO) (OutO WE) (ManyO (Option int)))
+(defdata ^copy TE (InE PE) (OutE WE) (ManyE (Option int)))
+(defn mk-str [] : Str (:: 0 Str))
+(defn mk-o [n : int] : (Result nil TO)
+  (do (perform (Log n))
+      (if (> n 0) (Ok nil) (Err (InO (PO (mk-str) 7 1))))))
+(defn mk-e [n : int] : (Result nil TE)
+  (do (perform (Log n))
+      (if (> n 0) (Ok nil) (Err (InE (PE a-node (mk-str) 9 1))))))
+(defn rel-o [p : PO] : nil nil)
+(defn rel-e [p : PE] : nil nil)
+(defn code-o [n : int] : int
+  (match (mk-o n)
+    (Ok _) 0
+    (Err (InO e)) (do (rel-o e) (+ (.line e) (.col e)))
+    (Err _) 2))
+(defn code-e [n : int] : int
+  (match (mk-e n)
+    (Ok _) 0
+    (Err (InE e)) (do (rel-e e) (+ (.line e) (.col e)))
+    (Err _) 2))
+(defn main [] : int
+  (println (handle (code-o -1) (Log [x] k) (resume k nil)))
+  (println (handle (code-o 1) (Log [x] k) (resume k nil)))
+  (println (handle (code-e -1) (Log [x] k) (resume k nil)))
+  (println (handle (code-e 1) (Log [x] k) (resume k nil)))
+  0)

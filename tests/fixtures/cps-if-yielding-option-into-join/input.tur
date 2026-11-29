@@ -1,0 +1,65 @@
+;; cps-if-yielding-option-into-join: an `if` whose arms build an `Option`, in
+;; a function the CPS emitter lowers (it performs).  The join after the `if`
+;; is declared at the merge's by-value `(Option int)`, but the `(none)` arm
+;; keeps its own `(Option A)`, so its binder is the int64 carrier word and the
+;; arm assigned that word to the aggregate join -- a cc error
+;; (cps-if-yielding-option-assigns-carrier-to-aggregate).  Each shape below
+;; failed to build; a helper that builds the Option without performing did not.
+(defeffect Ask [] : int)
+
+;; The report's shape: the `if` is the match scrutinee.
+(defn scrut [i : int] : int
+  (match (if (= (mod i 2) 1) (some i) (none))
+    (Some x) (+ x (perform (Ask)))
+    (None) 0))
+
+;; Bound by a `let`, then matched.
+(defn bound [i : int] : int
+  (let [o (if (= (mod i 2) 1) (some i) (none))]
+    (match o
+      (Some x) (+ x (perform (Ask)))
+      (None) -1)))
+
+;; An `if` nested in an arm: two joins, the inner one inside the outer's arm.
+(defn nested [i : int] : int
+  (match (if (> i 10) (some 10) (if (= (mod i 2) 1) (none) (some i)))
+    (Some x) (+ x (perform (Ask)))
+    (None) -2))
+
+;; The None arm reaches the join through a `let`-bound name, so its word is
+;; read back into the aggregate rather than handed over as the value.
+(defn via-let [i : int] : int
+  (match (if (= (mod i 2) 1) (some i) (let [o (none)] o))
+    (Some x) (+ x (perform (Ask)))
+    (None) -3))
+
+;; ... and through a `do` with a side effect first.
+(defn via-do [i : int] : int
+  (match (if (= (mod i 2) 1) (some i) (do (println "even") (none)))
+    (Some x) (+ x (perform (Ask)))
+    (None) -4))
+
+;; A self-recursive loop through it: sum (x + Ask) over the odd x below n.
+(defn sum-odd [i : int n : int acc : int] : int
+  (if (< i n)
+    (sum-odd (+ i 1) n
+             (match (if (= (mod i 2) 1) (some i) (none))
+               (Some x) (+ acc (+ x (perform (Ask))))
+               (None) acc))
+    acc))
+
+(defn main [] : int
+  (println (handle (scrut 3) (Ask [] k) (resume k 100)))     ; 103
+  (println (handle (scrut 4) (Ask [] k) (resume k 100)))     ; 0
+  (println (handle (bound 3) (Ask [] k) (resume k 100)))     ; 103
+  (println (handle (bound 4) (Ask [] k) (resume k 100)))     ; -1
+  (println (handle (nested 11) (Ask [] k) (resume k 100)))   ; 110
+  (println (handle (nested 3) (Ask [] k) (resume k 100)))    ; -2
+  (println (handle (nested 4) (Ask [] k) (resume k 100)))    ; 104
+  (println (handle (via-let 3) (Ask [] k) (resume k 100)))   ; 103
+  (println (handle (via-let 4) (Ask [] k) (resume k 100)))   ; -3
+  (println (handle (via-do 3) (Ask [] k) (resume k 100)))    ; 103
+  (println (handle (via-do 4) (Ask [] k) (resume k 100)))    ; even, -4
+  ;; 1 + 3 + ... + 9999 = 25000000, plus 1 for each of the 5000 odd x.
+  (println (handle (sum-odd 0 10000 0) (Ask [] k) (resume k 1)))  ; 25005000
+  0)
