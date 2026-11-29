@@ -242,10 +242,25 @@ directly in tail position or through a local, binder or constructor (an `rc` can
 TUR-E0010); a let-bound lambda spawned more than once with some spawn not
 awaited whose env is not box-only (a Drop or owned `^fat` capture: a copy
 would need the capture's own clone) or that captures a `^mut` cell (copies
-would need the cell refcounted); a local captured by another lambda that
-spawns it (`async-let-bound-body-env-kept`'s `captured`: the capture reads as
-an escape, and proving otherwise needs the capturing lambda's own lifetime);
-an inline-C block in the body that names a capture.
+would need the cell refcounted); an inline-C block in the body that names a
+capture.
+
+(Checked 2026-11-29: "a local captured by another lambda that spawns it" --
+`async-let-bound-body-env-kept`'s `captured`, listed here until now -- is
+not left. The let follows the capturing lambda `go` as an alias of `body`,
+calling it is an invocation, and `body`'s box is dropped once at the let's
+exit, on this compiler and on the one before this session alike; leak-checked
+clean, 50 turns. A body still parked when the let exits survived it in the
+case checked (a scalar capture read only after the park, the future stashed
+and driven after the let): the body is CPS-lowered, and its entry copies the
+capture it needs past the suspension into its own frame (`__ce->f0 =
+env->k`), so it never reads the box again. That is a property of how the CPS
+lowering saves live values, not something the drop decision checks; a
+capture the lowering kept by reference to the box would not be covered.
+The one spawn that does not copy, the thread-backed one, is never chosen for
+a body spawned through a variable --
+[async-session-body-through-local-deadlocks](async-session-body-through-local-deadlocks.md),
+filed the same day, which a fix there has to keep in view.)
 
 **Narrowed 2026-11-06: a scalar result admits a capture whose drop releases
 something.** `async_spawn_owns_env` (`src/compiler/emit_expr.c`) takes a
