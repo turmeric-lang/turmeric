@@ -257,6 +257,11 @@ struct Binding {
      * only when every spawn is in the let's own function, so each is emitted
      * after the mark.  The closure, for its env struct's name. */
     const struct Closure *spawn_share_closure;
+    /* A lambda that captured this closure local emitted a spawn of it that
+     * owns nothing of its box (not copyable, not counted).  Such a lambda may
+     * be emitted before the let that binds the local, so the let reads this
+     * before it treats the local's spawns as no escape. */
+    bool          capture_spawn_unowned;
     /* byvalue-recursive-adt-boxes-are-never-freed: this local is a by-value
      * recursive ADT that does not escape, so the direct emitter frees its SPINE
      * at scope exit (`drop_localowned_<T>(&xs)`).  Emitted directly rather than as
@@ -1617,6 +1622,10 @@ struct Closure {
      * lambda's box with a trailing reference count and the share glue
      * (Binding.spawn_share_closure). */
     bool           spawn_shared;
+    /* Set once this lambda's box allocation has been emitted: a spawn inside
+     * a lambda that captured the box (emitted before or after the function
+     * that builds it) may only ask for a counted box before then. */
+    bool           alloc_emitted;
     /* closure-stored-beyond-its-let-has-no-owner: bit i set when this env OWNS
      * capture i -- a lambda or a closure-owning struct bound right before this
      * lambda, captured by it and by nothing else, which its own `let` would

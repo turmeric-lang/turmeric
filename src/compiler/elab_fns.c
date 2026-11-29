@@ -16718,6 +16718,7 @@ static Expr *elab_fn_impl(Elab *e, const Form *call) {
         closure->fn = fd;
         closure->fat_captures_borrowed = false;   /* arena mem is not zeroed */
         closure->spawn_shared = false;
+        closure->alloc_emitted = false;
         closure->owned_capture_mask = 0;
         /* Copy captures into arena memory so it shares the closure's lifetime. */
         Binding **arena_captures = (Binding **)arena_alloc(e->arena, n_captures * sizeof(Binding *));

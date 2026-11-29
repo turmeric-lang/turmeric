@@ -1,0 +1,107 @@
+;; A lambda handed to a function that spawns its `(fn [] T)` parameter and
+;; awaits the spawn where it is written.  `(async f)` on such a parameter
+;; elaborates to a thunk `(fn [] (f))` that CAPTURES `f`, so the parameter read
+;; as retained and every caller kept the env it passed (24 B a call).  An
+;; awaited spawn of a lambda written right there has settled when the await
+;; returns, and the spawn dropped its box, so the escape walk reads what the
+;; lambda's body does with the parameter instead: it calls it.
+;;
+;;   fat -- async-of-fat-fn-param-jumps-into-the-box: a `^fat` parameter is a
+;;          fat box whose type does not say `boxed`; it was spawned as a bare
+;;          function pointer and the fiber jumped into the box (SIGSEGV).
+;;
+;; Leak-checked, with the live count.
+;;
+;; Expected output:
+;;   6
+;;   12
+;;   6
+;;   7
+;;   5
+;;   14
+;;   1880
+;;   0
+(defn cur-cell [fresh : bool] : ptr<void>
+  ```c
+  static void *g = NULL;
+  if (fresh) { g = tur_future_new(); }
+  return g;
+  ```)
+(defn pending? [f : ptr<void>] : bool
+  ```c
+  return ((TurFuture *)f)->status == FUTURE_PENDING;
+  ```)
+(defn fulfill-future [f : ptr<void> v : int] : nil
+  ```c
+  tur_future_fulfill((TurFuture *)f, (int64_t)v);
+  ```)
+(defn future-value [f : ptr<void>] : int
+  ```c
+  return (int64_t)tur_future_get((TurFuture *)f);
+  ```)
+(defn free-future [f : ptr<void>] : nil
+  ```c
+  tur_future_free((TurFuture *)f);
+  ```)
+(defn next-value [] : int (await (cur-cell false)))
+(defn drive [f : ptr<void>] : int
+  (while (pending? f)
+    (let [old (cur-cell false)]
+      (cur-cell true)
+      (fulfill-future old 2)
+      (free-future old)))
+  (let [v (future-value f)]
+    (free-future f)
+    v))
+
+(defn ctr [op : int] : int
+  ```c
+  static int64_t a = 0, f = 0;
+  if (op == 0) return ++a;
+  if (op == 1) return ++f;
+  if (op == 2) return a;
+  return f;
+  ```)
+(defopaque ^affine Res :int)
+(defn mk [v : int] : Res (ctr 0) (:: v Res))
+(defn rel [r : Res] : void (ctr 1) (:: r int) nil)
+(definstance Drop [Res] (drop [x] : void (rel x)))
+(defn peek [^borrow r : Res] : int (:: r int))
+(defn live [] : int (- (ctr 2) (ctr 3)))
+
+
+(defn run [f : (fn [] int)] : int (await (async f)))
+(defn run2 [f : (fn [] int)] : int (+ (await (async f)) (await (async f))))
+(defn run-fat [^fat f : (fn [] int)] : int (await (async f)))
+(defn outer [f : (fn [] int)] : int (+ 1 (run f)))
+
+(defn once [k : int] : int (run (fn [] : int (+ k 1))))
+(defn twice [k : int] : int (run2 (fn [] : int (+ k 1))))
+(defn fat [k : int] : int (run-fat (fn [] : int (+ k 1))))
+(defn through [k : int] : int (outer (fn [] : int (+ k 1))))
+(defn with-res [k : int] : int
+  (let [w (mk k)]
+    (run (fn [] : int (peek w)))))
+(defn named [k : int] : int
+  (let [g (fn [] : int (+ k 2))]
+    (+ (run g) (run g))))
+
+(defn turns [i : int acc : int] : int
+  (if (= i 0)
+    acc
+    (turns (- i 1)
+           (+ acc (+ (once i)
+                     (+ (twice i)
+                        (+ (fat i) (+ (through i) (+ (with-res i) (named i))))))))))
+
+(defn main [] : nil
+  (cur-cell true)
+  (println (once 5))       ; 6
+  (println (twice 5))      ; 12
+  (println (fat 5))        ; 6
+  (println (through 5))    ; 7
+  (println (with-res 5))   ; 5
+  (println (named 5))      ; 14
+  (println (turns 20 0))   ; sum of 8i + 10 for i = 1..20 = 1880
+  (println (live))         ; 0
+  (free-future (cur-cell false)))

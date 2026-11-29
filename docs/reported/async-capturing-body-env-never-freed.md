@@ -1,5 +1,49 @@
 # A capturing `async` body's closure env is never freed
 
+**Narrowed a fourteenth time 2026-11-29 (later the same day): a counted box
+a lambda in the scope captures, and a lambda handed to a function that spawns
+its parameter.** Two shapes.
+
+*A multi-spawned local another lambda captures.* The shared env refused a
+local some lambda in its scope captured: that lambda is a lifted function,
+emitted before the let that marks the box counted, so its spawn could not
+take a reference. The spawn asks for the counted box itself now: a spawn of a
+CAPTURE of the current lambda whose env a copy does not describe sets
+`Closure.spawn_shared` when the box's allocation has not been emitted yet
+(`Closure.alloc_emitted`) and the closure qualifies on its own
+(`closure_env_spawn_shareable`, no `^mut` cell), then retains and owns its
+reference. The let, emitted later, finds the box counted and releases its own
+reference at scope exit; a let that cannot free it simply never releases, the
+leak it was before. Every spawn of a closure local that owns nothing of its
+box records that on the binding (`Binding.capture_spawn_unowned`), which the
+let reads instead of the old "is it captured at all" walk. And a helper lambda
+that RETURNS the future, `(fn [] : ptr<void> (async body))`, is freed by its
+let: a future is the runtime's allocation and never points into the env of
+the lambda that spawned it (`closure_tail_is_spawn`). Pinned by
+`tests/fixtures/async-shared-env-captured-spawn` (leak-checked, with the live
+count: a spawn in the capturing lambda and one in the let, a body still
+parked when the let exits, a spawn two lambdas down, a let inside a lambda, a
+spawn from a `while`; 1224 B in 51 allocations for 51 calls of the first).
+
+*A lambda handed to a function that spawns its parameter.* `(defn run [f :
+(fn [] int)] : int (await (async f)))` -- `(async f)` on such a parameter is a
+thunk `(fn [] (f))` that captures `f`, so the parameter read as retained and
+each caller kept the env it passed (24 B a call). An awaited spawn of a lambda
+written right there has settled when the await returns and the spawn dropped
+its box, so when that drop frees the box alone the escape walk reads the
+lambda's BODY (`EX_AWAIT` over an `EX_ASYNC` of an `EX_CLOSURE`,
+`binding_escapes_impl`): it calls the parameter, which retains nothing. Pinned
+by `tests/fixtures/async-fn-param-spawn-awaited` (leak-checked: once, twice,
+through an outer function, a Drop capture, a named local passed twice).
+
+Found on the way and fixed with it, both memory errors:
+[async-spawn-copy-double-frees-instance-boxed-capture](../archive/async-spawn-copy-double-frees-instance-boxed-capture.md)
+(the eighth narrowing's per-spawn copy double-freed a capture a generic
+instance boxed, on `main`; and the twelfth's share glue was overwritten by the
+same instance's glue variant, a use-after-free on this branch only) and
+[async-of-fat-fn-param-jumps-into-the-box](../archive/async-of-fat-fn-param-jumps-into-the-box.md)
+(`(async f)` on a `^fat` parameter called the box as code).
+
 **Narrowed a thirteenth time 2026-11-29 (later the same day): the shared env
 takes a `^mut` cell.** The shared env refused a `^mut` cell capture because
 the cell is its let's to free, and a counted box may outlive the let. When
@@ -276,17 +320,20 @@ settles. Pinned by `tests/fixtures/async-capturing-body-env-dropped`
 (leak-checked: inline, parking every turn, and 200 spawns in a loop -- 4848 B
 in 202 allocations before, 0 now).
 
-**What is left (2026-11-29, after the thirteenth narrowing):** a capture
+**What is left (2026-11-29, after the fourteenth narrowing):** a capture
 whose drop glue releases something -- an owned `^fat` closure, a Drop
 instance -- under a result that may view a capture: the capture itself, or a
 value derived from it through a call that hands it to a parameter its result
 may view (a bare return, inline C, a callee the walk cannot see), whether
 directly in tail position or through a local, binder or constructor (an `rc` cannot be captured by an async body at all,
 TUR-E0010); a let-bound lambda spawned more than once with some spawn not
-awaited whose Drop / owned `^fat` capture a spawn result may view, that
-another lambda in the scope captures, or that shares a `^mut` cell with
-another closure or captures one bound in an outer let; an inline-C block in
-the body that names a capture.
+awaited whose Drop / owned `^fat` capture a spawn result may view, or that
+shares a `^mut` cell with another closure, captures one bound in an outer
+let, or captures a cell at all while a lambda in the scope spawns it; an
+inline-C block in the body that names a capture; a lambda handed to a
+function that spawns its parameter WITHOUT awaiting it there
+(`(defn spawn-it [f : (fn [] int)] : ptr<void> (async f))`: the caller keeps
+the env, since no one holder outlives the others).
 
 (Checked 2026-11-29: "a local captured by another lambda that spawns it" --
 `async-let-bound-body-env-kept`'s `captured`, listed here until now -- is

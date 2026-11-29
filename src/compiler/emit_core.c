@@ -2306,6 +2306,21 @@ static bool binding_escapes_impl_x(const Expr *e, const Binding *b,
                                                     : fe->as.fn_to_fat_.inner;
                     if (fe && fe->kind == EX_VAR && fe->as.var.binding == b)
                         break;   /* the awaited spawn of `b` itself */
+                    /* ...and of a lambda written at the spawn: it has
+                     * settled too, and the spawn dropped its box.  When that
+                     * drop frees the box alone (it owns none of its
+                     * captures), what the lambda did with `b` while it ran
+                     * is what its body does -- `(await (async (fn [] (f))))`
+                     * invokes `f`, the thunk `(async f)` on a `(fn [] T)`
+                     * parameter elaborates to. */
+                    if (fe && fe->kind == EX_CLOSURE && fe->as.closure_.closure &&
+                        fe->as.closure_.closure->fn &&
+                        fe->as.closure_.closure->fn->body &&
+                        !g_esc_call_head_only &&
+                        closure_env_drop_frees_box_only(fe->as.closure_.closure)) {
+                        ESC_PUSH(fe->as.closure_.closure->fn->body);
+                        break;
+                    }
                 }
                 ESC_PUSH(cur->as.await_.fut_expr);
                 break;

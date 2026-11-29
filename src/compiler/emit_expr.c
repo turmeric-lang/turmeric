@@ -128,6 +128,27 @@ char *emit_env_struct_cap_ctype(EmitCtx *ctx, const Symbol *env_name,
     return NULL;
 }
 
+/* One share glue: `glue` drops a reference of the counted box and runs
+ * `inner` (the env's own glue, or an instance's variant of it) at zero. */
+static void emit_share_glue_fn(Buf *out, const Symbol *env_name,
+                               const struct Closure *closure,
+                               const char *glue, const char *inner) {
+    buf_printf(out, "static void %s(void *__p) {\n", glue);
+    buf_printf(out, "    uint64_t *__c = (uint64_t *)((char *)__p + sizeof(struct %s));\n",
+               env_name->name);
+    buf_puts(out, "    if (TUR_ATOMIC_ADD_FETCH_U64(__c, (uint64_t)-1, __ATOMIC_ACQ_REL) != 0) return;\n");
+    /* The `^mut` cells its let handed over (cell_owned_by_share). */
+    for (uint32_t i = 0; closure && i < closure->n_captures; i++) {
+        const Binding *cap = closure->captures[i];
+        if (!cap || cap->is_global || !cap->cell_owned_by_share) continue;
+        char *field = raw_name_for_binding(cap);
+        buf_printf(out, "    %s((void *)(intptr_t)(((struct %s *)__p)->%s));\n",
+                   regions_enabled() ? "tur_region_free" : "free", env_name->name, field);
+        free(field);
+    }
+    buf_printf(out, "    %s(__p);\n}\n", inner);
+}
+
 /* async-capturing-body-env-never-freed (shared env): the header glue of a
  * box that several spawns hold -- drop one reference, and run the env's own
  * glue (captures, then the box) when it was the last.  The count sits after
@@ -143,20 +164,10 @@ static void emit_share_glue(EmitCtx *ctx, Buf *out, const Symbol *env_name,
         if (!ctx->share_glue_names) { fprintf(stderr, "tur: oom\n"); abort(); }
     }
     ctx->share_glue_names[ctx->n_share_glue_names++] = env_name;
-    buf_printf(out, "static void __share_glue_%s(void *__p) {\n", env_name->name);
-    buf_printf(out, "    uint64_t *__c = (uint64_t *)((char *)__p + sizeof(struct %s));\n",
-               env_name->name);
-    buf_puts(out, "    if (TUR_ATOMIC_ADD_FETCH_U64(__c, (uint64_t)-1, __ATOMIC_ACQ_REL) != 0) return;\n");
-    /* The `^mut` cells its let handed over (cell_owned_by_share). */
-    for (uint32_t i = 0; closure && i < closure->n_captures; i++) {
-        const Binding *cap = closure->captures[i];
-        if (!cap || cap->is_global || !cap->cell_owned_by_share) continue;
-        char *field = raw_name_for_binding(cap);
-        buf_printf(out, "    %s((void *)(intptr_t)(((struct %s *)__p)->%s));\n",
-                   regions_enabled() ? "tur_region_free" : "free", env_name->name, field);
-        free(field);
-    }
-    buf_printf(out, "    drop_glue_%s(__p);\n}\n", env_name->name);
+    char gname[256], iname[256];
+    snprintf(gname, sizeof gname, "__share_glue_%s", env_name->name);
+    snprintf(iname, sizeof iname, "drop_glue_%s", env_name->name);
+    emit_share_glue_fn(out, env_name, closure, gname, iname);
 }
 
 void emit_closure_env_struct_and_glue(EmitCtx *ctx, Buf *out,
@@ -2900,6 +2911,27 @@ bool closure_binding_only_invoked(const Expr *e, const Binding *b);
 
 /* A closure init whose result cannot point into its env: a scalar, or (RM1) a
  * sum / product / cstr when the body has no inline C. */
+/* async-capturing-body-env-never-freed: is every value `x` can yield the
+ * future of a spawn written there?  A future is the runtime's own
+ * allocation: it holds the spawned box, never a pointer into the env of the
+ * lambda that spawned it. */
+static bool closure_tail_is_spawn(const Expr *x, int depth) {
+    if (!x || depth > 64) return false;
+    switch (x->kind) {
+        case EX_ASCRIBE: return closure_tail_is_spawn(x->as.ascribe_.inner, depth + 1);
+        case EX_ASYNC:   return true;
+        case EX_DO:
+            return x->as.do_.n > 0 &&
+                   closure_tail_is_spawn(x->as.do_.items[x->as.do_.n - 1], depth + 1);
+        case EX_LET:
+            return closure_tail_is_spawn(x->as.let_.body, depth + 1);
+        case EX_IF:
+            return x->as.if_.else_or_null &&
+                   closure_tail_is_spawn(x->as.if_.then_, depth + 1) &&
+                   closure_tail_is_spawn(x->as.if_.else_or_null, depth + 1);
+        default: return false;
+    }
+}
 static bool closure_init_result_env_safe(const Binding *b, const Expr *init) {
     if (!b || b->type.kind != TY_FN || !init || init->kind != EX_CLOSURE) return false;
     switch (b->type.as.fn.result_kind) {
@@ -2907,6 +2939,11 @@ static bool closure_init_result_env_safe(const Binding *b, const Expr *init) {
         case TY_APP: case TY_ADT: case TY_CSTR: {
             const struct Closure *c = init->as.closure_.closure;
             return c && c->fn && !expr_subtree_has_inline_c(c->fn->body);
+        }
+        /* A raw future: `(fn [] : ptr<void> (async body))`. */
+        case TY_PTR_VOID: {
+            const struct Closure *c = init->as.closure_.closure;
+            return c && c->fn && closure_tail_is_spawn(c->fn->body, 0);
         }
         default: return false;
     }
@@ -3083,6 +3120,10 @@ static bool let_binding_env_freeable(const Expr *e, uint32_t idx) {
                     return false;
                 break;
             }
+            /* A raw future (closure_tail_is_spawn). */
+            case TY_PTR_VOID:
+                if (!closure_init_result_env_safe(b, init)) return false;
+                break;
             default: return false;
         }
     }
@@ -3191,6 +3232,14 @@ void emit_let_mark_spawn_owned_one(const Expr *e, uint32_t i) {
  * cell: mut_cell_escapes frees the cell once every closure capturing it is
  * freeable by its let, which this mark makes true while a spawned copy may
  * still be reading the cell. */
+static bool spawn_copy_type_has_tyvar(const Type *t) {
+    if (!t) return false;
+    if (t->kind == TY_TYVAR) return true;
+    if (t->kind == TY_APP)
+        return spawn_copy_type_has_tyvar(t->as.app.fn) ||
+               spawn_copy_type_has_tyvar(t->as.app.arg);
+    return false;
+}
 static bool closure_env_spawn_copyable(const struct Closure *c) {
     if (!c || !c->fn || c->n_captures == 0) return false;
     if (c->is_shift_receiver || c->is_effect_payload) return false;
@@ -3200,6 +3249,14 @@ static bool closure_env_spawn_copyable(const struct Closure *c) {
         if (!cap) return false;
         if (cap->is_global) continue;
         if (cap->is_mut || cap->is_mut_cell) return false;
+        /* async-spawn-copy-double-frees-instance-boxed-capture: a capture
+         * typed by a type variable is one carrier word in the env every
+         * instance shares, and an instance at a by-value aggregate heap-boxes
+         * it there, pointing the box's header at a glue variant that frees
+         * that box too (erased-capture-aggregate-box-never-freed).  A byte
+         * copy would carry the same pointer under the same glue and free it
+         * twice.  Such an env is counted instead (the shared env). */
+        if (spawn_copy_type_has_tyvar(&cap->type)) return false;
     }
     return true;
 }
@@ -3248,37 +3305,6 @@ static bool let_share_cells(const Expr *e, uint32_t i, const struct Closure *c) 
     }
     for (uint32_t k = 0; k < n_owned; k++) owned[k]->cell_owned_by_share = true;
     return true;
-}
-
-/* Does a lambda in `x` capture `b`?  (A spawn inside one is emitted with the
- * lambda, before the let that would mark `b` shared.) */
-typedef struct { const Binding *b; bool hit; } LetCapUd;
-static bool let_cap_visit(const Expr *x, void *ud);
-static void let_cap_walk(const Expr *x, LetCapUd *u) {
-    if (!x || u->hit) return;
-    const struct Closure *c = NULL;
-    if (x->kind == EX_CLOSURE) c = x->as.closure_.closure;
-    else if (x->kind == EX_FN && x->as.fn_.fn) c = x->as.fn_.fn->closure;
-    else if (x->kind == EX_FN_DEF && x->as.fn_def_.fn) c = x->as.fn_def_.fn->closure;
-    if (x->kind == EX_CLOSURE || x->kind == EX_FN || x->kind == EX_FN_DEF) {
-        if (!c) return;
-        for (uint32_t i = 0; i < c->n_captures; i++)
-            if (c->captures[i] == u->b) { u->hit = true; return; }
-        if (c->fn) let_cap_walk(c->fn->body, u);
-        return;
-    }
-    cps_visit_children(x, let_cap_visit, u);
-}
-static bool let_cap_visit(const Expr *x, void *ud) {
-    let_cap_walk(x, (LetCapUd *)ud);
-    return ((LetCapUd *)ud)->hit;
-}
-static bool let_scope_captures(const Expr *e, uint32_t i, const Binding *b) {
-    LetCapUd u = { b, false };
-    for (uint32_t j = i + 1; j < e->as.let_.n && !u.hit; j++)
-        let_cap_walk(e->as.let_.bindings[j].init, &u);
-    let_cap_walk(e->as.let_.body, &u);
-    return u.hit;
 }
 
 /* The CPS translator's half of the mark below (cps_let_mark_spawn_owned):
@@ -3343,7 +3369,13 @@ static void let_mark_spawn_owned(const Expr *e) {
         struct Closure *c = init->as.closure_.closure;
         if (closure_env_spawn_copyable(c) || !closure_env_spawn_shareable(c)) continue;
         if (let_binding_env_freeable(e, i)) continue;
-        if (let_scope_captures(e, i, b)) continue;
+        /* A lambda in the scope that captures the local and spawns it: one
+         * emitted already either asked for the counted box (spawn_shared) or
+         * owns nothing (capture_spawn_unowned), and one emitted after this
+         * mark reads it.  A box allocated uncounted before this let (another
+         * emission of the same closure) cannot be counted now. */
+        if (b->capture_spawn_unowned) continue;
+        if (c->alloc_emitted && !c->spawn_shared) continue;
         b->spawn_share_closure = c;
         if (!let_binding_env_freeable(e, i) || !let_share_cells(e, i, c)) {
             b->spawn_share_closure = NULL;
@@ -17769,6 +17801,7 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                  * layout -- only env[-1] is new.  env[-1] holds drop_glue_env_N;
                  * TUR_CLOSURE_DROP(handle) recovers it to release the env. */
                 char *base_tmp = fresh_tmp(ctx);
+                closure->alloc_emitted = true;
                 if (closure->spawn_shared) {
                     /* async-capturing-body-env-never-freed (shared env): a
                      * reference count after the env struct, one reference
@@ -18080,9 +18113,26 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                     buf_printf(gout, "    free((void *)(intptr_t)__e->%s);\n", f);
                 free(flds);
                 buf_printf(gout, "    drop_glue_%s(__p);\n}\n#endif\n", env_name->name);
+                if (closure->spawn_shared) {
+                    /* A counted box (shared env): its header stays a share
+                     * glue, one that runs THIS instance's variant at zero --
+                     * the variant itself in the header would free a box its
+                     * spawns still hold. */
+                    Buf sn; buf_init(&sn);
+                    buf_printf(&sn, "__share_%s", gn.data);
+                    buf_putc(&sn, '\0');
+                    buf_printf(gout, "#ifndef %s\n#define %s %s\n", sn.data, sn.data, sn.data);
+                    emit_share_glue_fn(gout, env_name, closure, sn.data, gn.data);
+                    buf_puts(gout, "#endif\n");
+                    indent_buf(body, ctx->indent);
+                    buf_printf(body, "*(void (**)(void *))((char *)%s - sizeof(void *)) = %s;\n",
+                               fat_tmp, sn.data);
+                    buf_free(&sn);
+                } else {
                 indent_buf(body, ctx->indent);
                 buf_printf(body, "*(void (**)(void *))((char *)%s - sizeof(void *)) = %s;\n",
                            fat_tmp, gn.data);
+                }
                 buf_free(&gn);
             }
             buf_free(&cbox_fields);
@@ -18484,6 +18534,19 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                  * (docs/archive/compiled-async-capturing-closure-segfault.md).
                  * Route it to the env-taking spawn, which reads the thunk out of
                  * the box and invokes it with the box as its env. */
+                /* async-of-fat-fn-param-jumps-into-the-box: a `^fat` fn
+                 * PARAMETER is a fat box too -- `{ shim, ... }`, slot 0 called
+                 * with the box -- though its type does not say `boxed`.
+                 * Spawned as a bare function pointer, the fiber jumped INTO
+                 * the box. */
+                bool fn_boxed = fn_expr->type.as.fn.boxed;
+                {
+                    const Expr *pv = fn_expr;
+                    while (pv && pv->kind == EX_ASCRIBE) pv = pv->as.ascribe_.inner;
+                    if (pv && pv->kind == EX_VAR && pv->as.var.binding &&
+                        pv->as.var.binding->is_fat)
+                        fn_boxed = true;
+                }
                 char *fn_val = emit_value(ctx, body, fn_expr);
                 /* async-capturing-body-env-never-freed: a closure whose spawns
                  * each run a copy of its box (Binding.spawn_copy_closure) --
@@ -18497,6 +18560,7 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                                                     : sv->as.fn_to_fat_.inner;
                     const Binding *svb = (sv && sv->kind == EX_VAR) ? sv->as.var.binding : NULL;
                     const struct Closure *sc = svb ? svb->spawn_copy_closure : NULL;
+                    const struct Closure *shc_cap = NULL;
                     /* async-session-body-through-local-deadlocks (found
                      * fixing it): a let-bound closure spawned from inside a
                      * lambda that captured it.  That lambda is a lifted
@@ -18521,11 +18585,35 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                             captured = cur->captures[ci] == svb;
                         const struct Closure *bc = svb->closure_fn_binding->source_fn_def->closure;
                         if (captured && closure_env_spawn_copyable(bc)) sc = bc;
+                        /* The same spawn, of a box a copy does not describe
+                         * (a Drop / owned `^fat` capture): ask for the
+                         * counted box instead, which every holder releases
+                         * and the last one frees.  The box must not have
+                         * been allocated uncounted yet -- this lambda is
+                         * usually emitted first, but need not be -- and a
+                         * `^mut` cell stays the let's own question
+                         * (let_share_cells).  A box already counted (the let
+                         * marked it, or an earlier such spawn did) is simply
+                         * retained. */
+                        else if (captured && fn_boxed) {
+                            struct Closure *mbc = (struct Closure *)bc;
+                            bool ok = mbc->spawn_shared;
+                            if (!ok && !mbc->alloc_emitted && closure_env_spawn_shareable(bc)) {
+                                ok = true;
+                                for (uint32_t ci = 0; ci < bc->n_captures && ok; ci++)
+                                    if (bc->captures[ci] && !bc->captures[ci]->is_global &&
+                                        bc->captures[ci]->is_mut_cell)
+                                        ok = false;
+                            }
+                            if (ok) { mbc->spawn_shared = true; shc_cap = bc; }
+                        }
                     }
                     /* async-capturing-body-env-never-freed (shared env):
                      * a counted box -- take a reference this spawn owns. */
-                    if (!sc && svb && svb->spawn_share_closure && fn_expr->type.as.fn.boxed) {
-                        const struct Closure *shc = svb->spawn_share_closure;
+                    if (!sc && svb && (svb->spawn_share_closure || shc_cap) &&
+                        fn_boxed) {
+                        const struct Closure *shc = svb->spawn_share_closure
+                            ? svb->spawn_share_closure : shc_cap;
                         const Symbol *en = shc->env_name;
                         const EmitAbiSpecialization *_isp =
                             emit_inner_closure_spec_for_binding(
@@ -18537,7 +18625,7 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                                    fn_val, en->name);
                         spawn_copy = true;   /* the spawn owns its reference */
                     }
-                    if (sc && fn_expr->type.as.fn.boxed) {
+                    if (sc && fn_boxed) {
                         const Symbol *en = sc->env_name;
                         const EmitAbiSpecialization *_isp =
                             emit_inner_closure_spec_for_binding(
@@ -18559,6 +18647,13 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                         fn_val = ccopy;
                         spawn_copy = true;
                     }
+                    /* A spawn of a closure local that owns nothing of its
+                     * box.  When a lambda that captured the local emits it,
+                     * the let binding the local may not have been emitted
+                     * yet: it reads this before counting on such spawns. */
+                    if (svb && !spawn_copy && fn_boxed &&
+                        !svb->spawn_owns_env)
+                        ((Binding *)svb)->capture_spawn_unowned = true;
                 }
                 if (apl_typed) {
                     /* Typed spawn: a file-scope wrapper at the thunk's real
@@ -18578,7 +18673,7 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                     buf_printf(pbuf, "static int64_t %s(void *__env) {\n", wname);
                     if (apl->kind == TY_NIL) {
                         /* A `void` body: call it at that type, resolve with 0. */
-                        if (fn_expr->type.as.fn.boxed)
+                        if (fn_boxed)
                             buf_puts(pbuf, "    void (*__f)(void *) = *(void (**)(void *))__env;\n"
                                            "    __f(__env);\n");
                         else
@@ -18586,7 +18681,7 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                                            "    __f();\n");
                         buf_puts(pbuf, "    return 0;\n}\n\n");
                     } else {
-                    if (fn_expr->type.as.fn.boxed) {
+                    if (fn_boxed) {
                         /* narrow-closure-result-read-through-int64-carrier:
                          * slot 0 returns a narrow result widened. */
                         const char *spc = thunk_result_slot_c_spelling(pc);
@@ -18610,7 +18705,7 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                                tmp, e->as.async_.on_thread ? "tur_async_thread_via"
                                                            : "tur_async_fiber_via",
                                wname, fn_val);
-                } else if (e->as.async_.on_thread && fn_expr->type.as.fn.boxed) {
+                } else if (e->as.async_.on_thread && fn_boxed) {
                     /* compiled-async-fiber-deadlocks-on-a-session-op: a body
                      * that drives a session endpoint runs on its own thread.
                      * The thread drops the box the spawn owns once the body
@@ -18624,7 +18719,7 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                                tmp, fn_val);
                 } else {
                     indent_buf(body, ctx->indent);
-                    if (fn_expr->type.as.fn.boxed) {
+                    if (fn_boxed) {
                         if (spawn_copy || async_spawn_owns_env(fn_expr)) {
                             buf_puts(body, "tur_async_owns_env = 1;\n");
                             indent_buf(body, ctx->indent);
