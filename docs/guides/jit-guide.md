@@ -504,7 +504,9 @@ instead. With a pack loaded the engine opens no system header from disk;
 - **Not on Windows.** There c2mir does not read the system headers at all
   (`src/jit_win_prelude.h` declares what the emitted C uses), though it still
   has to find the MinGW include directory:
-  [jit-windows-needs-the-mingw-include-dir](../reported/jit-windows-needs-the-mingw-include-dir.md).
+  [jit-windows-needs-the-mingw-include-dir](https://github.com/turmeric-lang/turmeric/blob/main/docs/reported/jit-windows-needs-the-mingw-include-dir.md)
+  (a blob URL, as for the other reports this guide cites: `docs/reported/` is
+  not in the web docs pack).
 
 Underneath is one hook. c2mir opens every header with `fopen`;
 `src/jit_c2mir_io.h` is force-included ahead of that translation unit and
