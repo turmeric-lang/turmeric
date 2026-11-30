@@ -3,8 +3,9 @@
 > **Status:** Draft, 2026-11-30. Not started. Decided so far: the model (a
 > push moves the value in, a read borrows, a container local is dropped at
 > scope exit); a violation is an error, not a warning (the language is still
-> beta); and the same rules should apply to the other containers, not only
-> `Vec`. The open questions at the end are not settled.
+> beta); the same rules should apply to the other containers, not only
+> `Vec`; and phase P1 does not ship on its own, it goes under the flag with
+> the rest. The open questions at the end are not settled.
 
 This plan is where two open reports end:
 
@@ -159,7 +160,9 @@ Each phase lands with a leak-checked fixture for what it frees and an
 2. **P1: drop a `Vec` local at scope exit (R3), for elements that own
    nothing.** `(Vec int)`, a vec of plain structs. This needs no new rule
    and rejects nothing: it frees only when a walk proves the handle does not
-   leave, and leaks on doubt. It can ship without the flag. It needs the
+   leave, and leaks on doubt. It still ships under the flag with the rest
+   (decided 2026-11-30), so containers get one ownership story, not an
+   analysis-only one first. It needs the
    stdlib vec operations to declare what they do with `v` (read, mutate,
    never keep), as `vec-len` and `vec-get` already do with `#reads v`, and a
    non-retaining mask for user functions that take a `Vec`.
@@ -225,7 +228,3 @@ Each phase lands with a leak-checked fixture for what it frees and an
 3. **Does the call-head read stay as it is?** `((vec-get v 0) x)` borrows for
    the length of one call and is the common spelling. It should need no
    annotation.
-4. **Does P1 ship on its own?** It frees every non-escaping vec of plain
-   elements with no language change. The argument against is that it adds a
-   second, analysis-only ownership story for containers before the type rule
-   exists.
