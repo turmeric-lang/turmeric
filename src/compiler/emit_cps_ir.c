@@ -7435,6 +7435,10 @@ static bool term_is_whole_body_delegation(const CTerm *t) {
  * ordinary top-level defns instead of an opaque effect-bearing module node. */
 const Expr **flatten_program_items(const Expr *program, uint32_t *out_n);
 
+/* Set while ensure_S is classifying: the table is partial, and asking it (or
+ * re-entering ensure_S, which frees it) from a walk the classification itself
+ * runs would be wrong. */
+static bool g_S_building = false;
 static void ensure_S(const Expr *program) {
     /* Cached -- but G3b's mono-template classification needs g_emit_ctx (the
      * spec set).  If a prior run classified under a different ctx (e.g. a NULL
@@ -7442,6 +7446,7 @@ static void ensure_S(const Expr *program) {
      * try_fn), recompute so mono-templates are populated. */
     if (g_prog == program && g_ents && g_ents_ctx == g_emit_ctx) return;
 
+    g_S_building = true;   /* emit_cps_ir_known_direct answers no until done */
     if (g_arena_live) { arena_free(&g_arena); g_arena_live = false; }
     free(g_ents); g_ents = NULL; g_ents_n = 0;
     g_prog = program;
@@ -7451,7 +7456,7 @@ static void ensure_S(const Expr *program) {
     g_eff_n = 0;
     ctg_reset();
     memset(g_fvesc_src, 0, sizeof g_fvesc_src);
-    if (!program || program->kind != EX_PROGRAM) return;
+    if (!program || program->kind != EX_PROGRAM) { g_S_building = false; return; }
 
     arena_init(&g_arena, 0);
     g_arena_live = true;
@@ -7959,6 +7964,7 @@ static void ensure_S(const Expr *program) {
 
     reach_refs_reset();
     g_ents_ctx = g_emit_ctx;   /* G3b: record the ctx this classification used */
+    g_S_building = false;
 }
 
 static SEnt *ent_of(const FnDef *fd) {
@@ -15890,6 +15896,18 @@ bool emit_cps_ir_emits_binding(const Expr *program, const Binding *b) {
     if (!program || !b) return false;
     ensure_S(program);
     return binding_in_s(b);
+}
+
+/* async-capturing-body-env-never-freed: is `b`'s function KNOWN not to be one
+ * this backend emits -- from a classification that is finished and current,
+ * never computing one?  The escape walk asks this (a spawn of a direct-style
+ * body is an invocation), and that walk also runs from inside the
+ * classification, so it must neither start one nor read a partial table.
+ * "Don't know" is no. */
+bool emit_cps_ir_known_direct(const Expr *program, const Binding *b) {
+    if (!program || !b || g_S_building) return false;
+    if (g_prog != program || !g_ents || g_ents_ctx != g_emit_ctx) return false;
+    return !binding_in_s(b);
 }
 
 bool emit_cps_ir_addr_taken_any(const Expr *program, bool (*pred)(const Binding *)) {

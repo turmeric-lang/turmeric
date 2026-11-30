@@ -3126,6 +3126,20 @@ static bool let_binding_env_freeable(const Expr *e, uint32_t idx) {
                 break;
             default: return false;
         }
+        /* closure-returning-affine-capture-drops-it-twice: the kinds above
+         * say the result cannot point into the BOX.  An env whose glue also
+         * releases a capture (a Drop instance, an owned `^fat` closure) must
+         * not run while a result that may BE that capture is live -- and an
+         * opaque newtype over int reads as TY_INT here.  `(fn [] : Res w)`
+         * called once had `w` dropped by the let and again by whoever held
+         * the result. */
+        {
+            const struct Closure *c = init->as.closure_.closure;
+            if (c && !closure_env_drop_is_shallow(c) &&
+                !closure_env_drop_frees_box_only(c) &&
+                !closure_env_drop_ok_under_scalar_result(c))
+                return false;
+        }
     }
     return !closure_let_binding_escapes(e, idx);
 }
@@ -8638,18 +8652,8 @@ static bool region_ascription_erases_node(EmitCtx *ctx, Type from, Type to) {
  * above.  Tell the spawn (tur_async_direct_body), so __tur_await_body refuses
  * such a park instead of letting the body finish with a dummy 0.  A thunk
  * this cannot name (an arbitrary fn value) keeps the depth check alone. */
-static void emit_async_direct_body(EmitCtx *ctx, Buf *body, const Expr *fn_expr) {
-    const Expr *f = fn_expr;
-    while (f && (f->kind == EX_ASCRIBE || f->kind == EX_FN_TO_FAT))
-        f = f->kind == EX_ASCRIBE ? f->as.ascribe_.inner : f->as.fn_to_fat_.inner;
-    const Binding *b = NULL;
-    if (f && f->kind == EX_VAR) b = f->as.var.binding;
-    else if (f && f->kind == EX_CLOSURE && f->as.closure_.closure
-             && f->as.closure_.closure->fn)
-        b = f->as.closure_.closure->fn->binding;
-    if (b && !b->is_global && b->closure_fn_binding) b = b->closure_fn_binding;
-    if (!b || !b->is_global || !b->source_fn_def) return;
-    if (emit_cps_ir_emits_binding(ctx->program_root, b)) return;
+static void emit_async_direct_body(EmitCtx *ctx, Buf *body, const Expr *async_expr) {
+    if (!emit_async_spawn_settles_inline(ctx->program_root, async_expr, true)) return;
     indent_buf(body, ctx->indent);
     buf_puts(body, "tur_async_direct_body = 1;\n");
 }
@@ -18524,8 +18528,7 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
              *      variables (same limitation as effect handler bodies). */
             const Expr *fn_expr = e->as.async_.fn_expr;
             char *tmp = fresh_tmp(ctx);
-            if (fn_expr->type.kind == TY_FN && !e->as.async_.on_thread)
-                emit_async_direct_body(ctx, body, fn_expr);
+            emit_async_direct_body(ctx, body, e);
             if (fn_expr->type.kind == TY_FN) {
                 /* Path (a): fn-expr is a function value.  A THIN (bare) fn is a
                  * plain function pointer -- spawn it directly.  A FAT (boxed)

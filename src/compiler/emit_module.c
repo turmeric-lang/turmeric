@@ -25709,7 +25709,9 @@ static void emission_leave(void) { if (--g_emission_depth == 0) emit_cps_ir_forg
 static int emit_program_job(void *p) {
     EmitProgArgs *a = (EmitProgArgs *)p;
     emission_enter();
+    emit_set_escape_walk_program(a->program);
     int rc = emit_program_inner(a->out, a->program);
+    emit_set_escape_walk_program(NULL);
     emit_write_inline_c_fns(a->out);
     emission_leave();
     return rc;
@@ -25760,10 +25762,12 @@ int emit_header(Buf *out, const char *module_name, const Expr *program,
 static int emit_implementation_job(void *p) {
     EmitModArgs *a = (EmitModArgs *)p;
     emission_enter();
+    emit_set_escape_walk_program(a->program);
     int rc = emit_implementation_inner(a->out, a->module_name, a->program,
                                        a->separate_compilation, a->forced,
                                        a->n_forced, a->out_borrow_specs,
                                        a->out_n_borrow_specs);
+    emit_set_escape_walk_program(NULL);
     emission_leave();
     return rc;
 }

@@ -2172,4 +2172,10 @@ bool emit_binding_is_byref_cell(const Binding *b);
  * elab_call.c; the scope-exit drop asks it of a call initializer. */
 bool any_expr_is_owned_temp(const Expr *x, int depth);
 
+/* async-capturing-body-env-never-freed (emit_core.c): the spawn whose body
+ * has settled when it returns, and the program the escape walk asks it of. */
+bool emit_async_spawn_settles_inline(const Expr *program, const Expr *async_expr,
+                                     bool classify);
+void emit_set_escape_walk_program(const Expr *program);
+
 #endif

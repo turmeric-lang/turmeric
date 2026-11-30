@@ -1199,6 +1199,60 @@ static bool g_esc_allow_sum_accessors = false;
  * carrier walk's binders may BORROW (the SR4 pbp read), so it keeps treating
  * the scrutinee as an escape. */
 static bool g_esc_copying_match_ok = false;
+/* async-capturing-body-env-never-freed: the program being emitted, for the
+ * one question the walk asks of the backend (below).  NULL outside an
+ * emission -- during elaboration, where the backend has chosen nothing yet. */
+static const Expr *g_esc_program = NULL;
+void emit_set_escape_walk_program(const Expr *program) { g_esc_program = program; }
+
+/* Has the body of this `(async f)` SETTLED by the time the spawn returns?
+ * Yes when it runs inline on the spawning thread (not `on_thread`) and its
+ * function is one the CPS backend does not emit: only a CPS body can park.
+ * This is the test emit_async_direct_body writes into the program
+ * (tur_async_direct_body = 1), and the runtime enforces it -- an await under
+ * a direct-style body finds __dk_entry_depth off the body's root and refuses
+ * the park ("would park below a direct-style call").  So such a body has
+ * returned, or the program has stopped; either way nothing runs its env once
+ * the spawn has returned.  A body whose function cannot be named here answers
+ * no. */
+bool emit_async_spawn_settles_inline(const Expr *program, const Expr *async_expr,
+                                     bool classify) {
+    if (!program || !async_expr || async_expr->kind != EX_ASYNC) return false;
+    if (async_expr->as.async_.on_thread) return false;
+    const Expr *f = async_expr->as.async_.fn_expr;
+    if (!f || f->type.kind != TY_FN) return false;
+    while (f && (f->kind == EX_ASCRIBE || f->kind == EX_FN_TO_FAT))
+        f = f->kind == EX_ASCRIBE ? f->as.ascribe_.inner : f->as.fn_to_fat_.inner;
+    const Binding *b = NULL;
+    if (f && f->kind == EX_VAR) b = f->as.var.binding;
+    else if (f && f->kind == EX_CLOSURE && f->as.closure_.closure
+             && f->as.closure_.closure->fn)
+        b = f->as.closure_.closure->fn->binding;
+    if (b && !b->is_global && b->closure_fn_binding) b = b->closure_fn_binding;
+    if (!b || !b->is_global || !b->source_fn_def) return false;
+    /* `classify`: the spawn's own emission, which may run the backend's
+     * classification to get its answer.  The escape walk passes false and
+     * reads only a finished one (emit_cps_ir_known_direct) -- the same table
+     * the spawn then reads, a moment later, in the same function's emission. */
+    return classify ? !emit_cps_ir_emits_binding(program, b)
+                    : emit_cps_ir_known_direct(program, b);
+}
+
+/* The settled spawn above stands for a call whose result lives on in the
+ * future, so the env's drop must release nothing that result can still view:
+ * the gate a spawn that OWNS its box passes (async_spawn_owns_env). */
+bool closure_env_drop_is_shallow(const struct Closure *c);
+bool closure_env_drop_frees_box_only(const struct Closure *c);
+bool closure_env_drop_ok_under_scalar_result(const struct Closure *c);
+static bool esc_spawned_env_drop_ok(const Binding *b) {
+    const struct Closure *c = (b && b->closure_fn_binding &&
+                               b->closure_fn_binding->source_fn_def)
+        ? b->closure_fn_binding->source_fn_def->closure : NULL;
+    if (!c) return false;
+    return closure_env_drop_is_shallow(c) || closure_env_drop_frees_box_only(c) ||
+           closure_env_drop_ok_under_scalar_result(c);
+}
+
 /* closure-let-in-self-tail-loop-leaks: when set, the only use that is not an
  * escape is an invocation -- the `^borrow` / inferred non-retaining parameter
  * and borrowed-rest relaxations are off.  Those are sound for a free at scope
@@ -2335,6 +2389,16 @@ static bool binding_escapes_impl_x(const Expr *e, const Binding *b,
                                                 : fe->as.fn_to_fat_.inner;
                 if (fe && fe->kind == EX_VAR && fe->as.var.binding == b &&
                     (b->spawn_copy_closure || b->spawn_share_closure))
+                    break;
+                /* ...and a spawn of `b` whose body has SETTLED by the time
+                 * the spawn returns (emit_async_spawn_settles_inline) is an
+                 * invocation, as a direct call is: nothing runs `b`'s env
+                 * afterwards.  Asked only while a program is being emitted,
+                 * when the backend's choice for the body is known. */
+                if (fe && fe->kind == EX_VAR && fe->as.var.binding == b &&
+                    !g_esc_call_head_only && g_esc_program &&
+                    esc_spawned_env_drop_ok(b) &&
+                    emit_async_spawn_settles_inline(g_esc_program, cur, false))
                     break;
                 ESC_PUSH(cur->as.async_.fn_expr);   /* a bare `b` here escapes */
                 break;

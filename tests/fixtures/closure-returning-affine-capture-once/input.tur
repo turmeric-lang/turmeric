@@ -1,0 +1,91 @@
+;; closure-returning-affine-capture-drops-it-twice: a let-bound lambda that
+;; hands back its own `^affine` (Drop-instance) capture.
+;;
+;;   called  -- called once.  The let freed the env with its full glue, which
+;;              dropped `w`; whoever held the result dropped it again (the
+;;              live count went to -1).  The let now keeps an env whose glue
+;;              releases a capture the result may be.
+;;   spawned -- the same body spawned; the future's value is `w`.
+;;
+;; Leak-checked as a known leak: the box (24 B) has no owner once the capture
+;; has left through the result.  The report's root -- the lambda can be
+;; called TWICE, handing out one affine value two times -- is still open.
+;;
+;; Expected output:
+;;   1
+;;   9
+;;   0
+;;   1
+;;   7
+;;   0
+(defn cur-cell [fresh : bool] : ptr<void>
+  ```c
+  static void *g = NULL;
+  if (fresh) { g = tur_future_new(); }
+  return g;
+  ```)
+(defn pending? [f : ptr<void>] : bool
+  ```c
+  return ((TurFuture *)f)->status == FUTURE_PENDING;
+  ```)
+(defn fulfill-future [f : ptr<void> v : int] : nil
+  ```c
+  tur_future_fulfill((TurFuture *)f, (int64_t)v);
+  ```)
+(defn future-value [f : ptr<void>] : int
+  ```c
+  return (int64_t)tur_future_get((TurFuture *)f);
+  ```)
+(defn free-future [f : ptr<void>] : nil
+  ```c
+  tur_future_free((TurFuture *)f);
+  ```)
+(defn next-value [] : int (await (cur-cell false)))
+(defn drive [f : ptr<void>] : int
+  (while (pending? f)
+    (let [old (cur-cell false)]
+      (cur-cell true)
+      (fulfill-future old 2)
+      (free-future old)))
+  (let [v (future-value f)]
+    (free-future f)
+    v))
+
+(defn ctr [op : int] : int
+  ```c
+  static int64_t a = 0, f = 0;
+  if (op == 0) return ++a;
+  if (op == 1) return ++f;
+  if (op == 2) return a;
+  return f;
+  ```)
+(defopaque ^affine Res :int)
+(defn mk [v : int] : Res (ctr 0) (:: v Res))
+(defn rel [r : Res] : void (ctr 1) (:: r int) nil)
+(definstance Drop [Res] (drop [x] : void (rel x)))
+(defn peek [^borrow r : Res] : int (:: r int))
+(defn live [] : int (- (ctr 2) (ctr 3)))
+
+
+(defn called [k : int] : Res
+  (let [w    (mk k)
+        body (fn [] : Res w)]
+    (body)))
+
+(defn spawned [k : int] : ptr<void>
+  (let [w    (mk k)
+        body (fn [] : Res w)]
+    (async body)))
+
+(defn main [] : nil
+  (cur-cell true)
+  (let [r (called 9)]
+    (println (live))        ; 1 -- `r` owns it
+    (println (peek r)))     ; 9
+  (println (live))          ; 0
+  (let [f (spawned 7)]
+    (println (live))        ; 1 -- the future's value owns it
+    (let [r (:: (drive f) Res)]
+      (println (peek r))))  ; 7
+  (println (live))          ; 0
+  (free-future (cur-cell false)))

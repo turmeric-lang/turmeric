@@ -41,6 +41,7 @@ bool emit_cps_ir_program_has_emittable(const Expr *program);
  * the cps-backend already emits (else the two declare the same `__cps` symbol
  * with different signatures -- a `conflicting types` error). */
 bool emit_cps_ir_emits_binding(const Expr *program, const Binding *b);
+bool emit_cps_ir_known_direct(const Expr *program, const Binding *b);
 
 /* panic-location-names-the-runtime-not-the-call-site: does some global fn
  * whose ADDRESS is taken anywhere in `program` -- referenced as a fn value,

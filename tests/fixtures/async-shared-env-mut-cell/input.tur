@@ -13,6 +13,13 @@
 ;; closures capture stays the let's, and both boxes are kept.  A body that
 ;; PARKS while capturing a cell is not here: such a lambda is compiled
 ;; direct-style (TUR-W0044) and its park is refused at run time.
+;;
+;; Since the fifteenth narrowing (2026-11-30) these bodies never reach the
+;; counted box: a body that cannot park has settled when its spawn returns,
+;; so the let reads the spawn as a call and frees box and cell itself
+;; (async-settled-spawn-is-a-call).  The hand-over above is what a
+;; THREAD-BACKED body capturing a cell would still take; no fixture drives
+;; that.  This one keeps pinning the answers and the clean leak check.
 ;; Leak-checked.
 ;;
 ;; Expected output:

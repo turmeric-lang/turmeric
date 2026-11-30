@@ -1,0 +1,91 @@
+;; closure-stored-beyond-its-let-has-no-owner (a closure a callee keeps): a
+;; lambda handed to a function that spawns its `(fn [] T)` parameter WITHOUT
+;; awaiting the spawn there.  The parameter outlives the call -- the spawned
+;; body may still be running when the callee returns -- so the caller cannot
+;; free the env it passed, and the callee did not mint it, so nothing does
+;; (24 B a call).  The awaited twin, where the body has settled by the time
+;; the callee returns, is freed by the caller: async-fn-param-spawn-awaited.
+;;
+;;   held  -- the callee returns the future;
+;;   named -- the caller passes a local it uses again, which a callee that
+;;            took ownership of its parameter could not simply be handed.
+;;
+;; (A body that PARKS through such a parameter is refused at run time, the
+;; limit await-parks-only-to-the-nearest-c-frame documents, so the bodies
+;; here have settled by the time the future is driven; the env is kept all
+;; the same, because the callee cannot know that.)
+;;
+;; Leak-checked as a known leak: the gate still fails it on any memory error.
+;;
+;; Expected output:
+;;   6
+;;   14
+;;   730
+(defn cur-cell [fresh : bool] : ptr<void>
+  ```c
+  static void *g = NULL;
+  if (fresh) { g = tur_future_new(); }
+  return g;
+  ```)
+(defn pending? [f : ptr<void>] : bool
+  ```c
+  return ((TurFuture *)f)->status == FUTURE_PENDING;
+  ```)
+(defn fulfill-future [f : ptr<void> v : int] : nil
+  ```c
+  tur_future_fulfill((TurFuture *)f, (int64_t)v);
+  ```)
+(defn future-value [f : ptr<void>] : int
+  ```c
+  return (int64_t)tur_future_get((TurFuture *)f);
+  ```)
+(defn free-future [f : ptr<void>] : nil
+  ```c
+  tur_future_free((TurFuture *)f);
+  ```)
+(defn next-value [] : int (await (cur-cell false)))
+(defn drive [f : ptr<void>] : int
+  (while (pending? f)
+    (let [old (cur-cell false)]
+      (cur-cell true)
+      (fulfill-future old 2)
+      (free-future old)))
+  (let [v (future-value f)]
+    (free-future f)
+    v))
+
+(defn ctr [op : int] : int
+  ```c
+  static int64_t a = 0, f = 0;
+  if (op == 0) return ++a;
+  if (op == 1) return ++f;
+  if (op == 2) return a;
+  return f;
+  ```)
+(defopaque ^affine Res :int)
+(defn mk [v : int] : Res (ctr 0) (:: v Res))
+(defn rel [r : Res] : void (ctr 1) (:: r int) nil)
+(definstance Drop [Res] (drop [x] : void (rel x)))
+(defn peek [^borrow r : Res] : int (:: r int))
+(defn live [] : int (- (ctr 2) (ctr 3)))
+
+
+(defn spawn-it [f : (fn [] int)] : ptr<void> (async f))
+
+(defn held [k : int] : int
+  (drive (spawn-it (fn [] : int (+ k 1)))))
+(defn named [k : int] : int
+  (let [g (fn [] : int (+ k 2))]
+    (+ (drive (spawn-it g)) (g))))
+
+(defn turns [i : int acc : int] : int
+  (if (= i 0)
+    acc
+    (turns (- i 1) (+ acc (+ (held i) (named i))))))
+
+(defn main [] : nil
+  (cur-cell true)
+  (println (held 5))       ; 6
+  (println (named 5))      ; 14
+  (println (turns 20 0))   ; sum of 3i + 5 for i = 1..20 = 730
+  (free-future (cur-cell false)))

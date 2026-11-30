@@ -1,5 +1,19 @@
 # A closure stored where it outlives its `let` is never freed
 
+**A closure a callee keeps, 2026-11-29.** The same hole seen from a call: a
+lambda handed to a function that KEEPS its `(fn ...)` parameter past the call.
+Found executing
+[async-capturing-body-env-never-freed](async-capturing-body-env-never-freed.md),
+whose last open call shape it is: `(defn spawn-it [f : (fn [] int)] :
+ptr<void> (async f))` spawns the parameter without awaiting it, so the
+spawned body may still be running when `spawn-it` returns. The caller cannot
+free the env it passed (24 B a call, unbounded in a loop) and the callee did
+not mint it. The awaited twin, `(await (async f))`, has settled by the time
+the callee returns and is freed by the caller since the same day
+(`async-fn-param-spawn-awaited`). Pinned by
+`tests/fixtures/async-fn-param-spawn-held` (leak-checked as a known leak).
+Fix direction 5 below is the design this needs; it is not started.
+
 **A global's initial value, 2026-11-29.** `(def ^mut kept : C (C zero 0))`
 boxed `zero` for the fn field with a malloc in module init, and the first
 `set!` of `kept` orphaned it: 24 B per global, the last leak in
@@ -103,7 +117,10 @@ there is a double free.
   no longer a leak, above);
 - the refused moves and captures;
 - a `^mut` cell shared by two lambdas in one `let`, or captured by a lambda
-  that is not the `let`'s result.
+  that is not the `let`'s result;
+- a lambda handed to a function that keeps its parameter past the call --
+  spawns it without awaiting it (`async-fn-param-spawn-held`), or stores it
+  (repro 2 from the callee's side).
 
 **Checked for the move:** every fixture's closure frees, emitted against the
 previous commit, changed only in `closure-in-escaping-struct-kept`.
@@ -150,6 +167,13 @@ closure is reachable through the global; see the notes above).
   (let [cap (fn [x : int] : int (- x k))
         h   (Holder cap 3)]
     (fn [x : int] : int ((.run h) x))))
+```
+
+```turmeric
+;; 4. the callee keeps its parameter: the spawned body may outlive the call
+(defn spawn-it [f : (fn [] int)] : ptr<void> (async f))
+(defn held [k : int] : ptr<void>
+  (spawn-it (fn [] : int (+ k 1))))
 ```
 
 Two more shapes:
@@ -202,3 +226,51 @@ its `let` into whatever it escapes to.
    nowhere but its result (`resalias_fnfield_param_mask` has the bit when the
    argument is a struct), so the same inference for a closure argument would
    let the struct's init be fresh when `f` is moved in.
+5. **A parameter the callee CONSUMES** (repro 4; not started). Today a
+   fn-typed parameter is either non-retaining
+   (`Binding.nonretain_param_mask`: the caller frees what it passed once the
+   call returns) or retained, and a retained argument has no owner. A third
+   answer, "the callee takes it over", would give it one: the thunk
+   `(async f)` elaborates to would own `f`'s env and drop it when the spawned
+   body settles, and a callee that stores `f` in a struct it returns would
+   make that struct the owner.
+
+   What it takes, and where it can go wrong:
+
+   - **A per-function consume mask**, inferred like the non-retaining one: a
+     greatest fixed point over self-calls, resolved at the end of
+     elaboration for a caller above its callee and for mutual recursion (the
+     pending lists `elab_nonretain_resolve_forward` and
+     `elab_adt_mask_resolve_forward` already keep), and read by both the
+     direct and the CPS call paths. A parameter is consumed only when EVERY
+     path through the body hands it to exactly one owner; a branch that
+     drops it on the floor must then drop it itself.
+   - **The callee cannot tell what it was handed.** A `(fn [] T)` parameter
+     is a `tur_poly_fn_t` (`{ env, fn, fn_cps }` by value), a `^fat` one a
+     box. Either may be a fresh lambda, a named function (no env, or a
+     static box), or a closure the caller goes on using
+     (`async-fn-param-spawn-held`'s `named`). So the CALLER must make the
+     argument safe to drop: move a lambda written at the call or a local
+     whose last use this is, and for anything else pass something whose drop
+     is harmless -- a static box's keep header already is; a closure still
+     in use would need a counted box (the shared env
+     async-capturing-body-env-never-freed built, `Closure.emit_state`) or a
+     copy. A mismatch in either direction is a double free or a
+     use-after-free, in ordinary higher-order code, not only async code.
+   - **Indirect calls.** A consuming function passed as a VALUE is called
+     by someone who cannot see the mask. Either the convention is part of
+     the fn type (as `^fat` is not, which is how
+     [async-of-fat-fn-param-jumps-into-the-box](../archive/async-of-fat-fn-param-jumps-into-the-box.md)
+     happened), or a function taken as a value gets a non-consuming wrapper
+     that keeps today's behaviour (leak, never a double free).
+   - **A decision made before either side is emitted.** The counted box of
+     async-capturing-body-env-never-freed first kept its flag on a `Closure`
+     the CPS mark pass had cloned, and a spawn retained a count that was
+     never allocated. Whatever marks a call "moves its argument" must be
+     decided at elaboration, on records both the caller's and the callee's
+     emission read.
+
+   A narrower first step that needs none of the indirect-call work: consume
+   only for a `defn` that is never taken as a value, called directly with a
+   lambda written at the call. That covers `spawn-it`'s `held` and leaves
+   `named` leaking as it does now.
