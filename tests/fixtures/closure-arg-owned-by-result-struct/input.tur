@@ -11,7 +11,9 @@
 ;; constructor function, bound to a local first, two lambdas into one struct,
 ;; a lambda beside a named function, one constructor per branch, a `^copy`
 ;; struct and its copy, 50 in a loop, and a struct built before a multi-shot
-;; perform (the CPS path).
+;; perform (the CPS path).  The constructor function may print before it
+;; builds (`loud`) and may call the function it was handed (`probe`): both
+;; still return exactly once, the second because the lambda does.
 (defstruct Holder [run : (fn [int] int)  tag : int])
 (defstruct ^copy CH [run : (fn [int] int)  tag : int])
 (defstruct P [run : (fn [int] int)  alt : (fn [int] int)])
@@ -26,6 +28,8 @@
 (defn either [c : bool f : (fn [int] int)] : Holder
   (if c (Holder f 1) (Holder f 2)))
 (defn wrapc [f : (fn [int] int)] : CH (CH f 7))
+(defn loud [f : (fn [int] int)] : Holder (do (println 7) (Holder f 1)))
+(defn probe [f : (fn [int] int)] : Holder (let [n (f 1)] (Holder f n)))
 
 (defn mk [k : int] : Holder (wrap (fn [x : int] : int (+ x k))))
 (defn mk2 [k : int] : Holder (wrap2 (fn [x : int] : int (* x k))))
@@ -33,6 +37,8 @@
 (defn mkp [k : int] : P
   (pair-of (fn [x : int] : int (+ x k)) (fn [x : int] : int (- x k))))
 (defn mkp1 [k : int] : P (pair-of (fn [x : int] : int (+ x k 1)) zero))
+(defn mk-loud [k : int] : Holder (loud (fn [x : int] : int (+ x k 2))))
+(defn mk-probe [k : int] : Holder (probe (fn [x : int] : int (* x k 3))))
 (defn confined [k : int] : int
   (let [h (wrap (fn [x : int] : int (+ x k 100)))]
     ((.run h) 1)))
@@ -66,6 +72,10 @@
     (println ((.run c) 10))
     (println (+ ((.run d) 10) ((.alt d) 10)))
     (println (+ ((.run e) 10) ((.alt e) 10))))
+  (let [l (mk-loud 1)
+        p (mk-probe 2)]
+    (println ((.run l) 10))
+    (println (+ ((.run p) 10) (.tag p))))
   (println (confined 1))
   (println (looped 50))
   (println (copied 2))

@@ -113,8 +113,11 @@ The caller adopts when (`elab_call_result_takes_closure_arg`,
 - the callee returns exactly once (`fnfield_returns_once`). A body that
   could perform, or reach a re-entrant continuation, could return twice:
   two structs, each with a box over the one env. The walk admits values,
-  constructors, lambdas, the control forms over those, anything proven
-  pure, and a static call of a defn whose own body passes;
+  constructors, lambdas, the control forms over those, printing and
+  arithmetic, anything proven pure, and a static call of a defn whose own
+  body passes. It also admits a direct call of one of the callee's own
+  parameters, `(let [n (f 1)] (Holder f n))`, when the function the caller
+  passed there returns once by the same walk;
 - the argument is a capturing lambda written at the call, or a `let`-bound
   one moved into it (above).
 
@@ -124,14 +127,17 @@ NULL-headered box, never needs to recognise the new header, and no
 `expected.c` snapshot changes.
 
 `tests/fixtures/closure-arg-owned-by-result-struct` pins it (leak-checked;
-1416 B in 59 allocations on the previous commit). It covers the struct
-returned, kept in a `let`, built through a second constructor function,
-bound to a local first, two lambdas into one struct, one constructor per
-branch, a `^copy` struct and its copy, 50 in a loop, and a struct built
-before a multi-shot perform. `-kept` (known-leak; 152 B before, 128 B now)
-holds what is not handed over:
-- a callee that prints before it builds (not proven to return once);
-- a callee that calls its parameter (the lambda could perform);
+1464 B in 61 allocations on the commit before this work). It covers the
+struct returned, kept in a `let`, built through a second constructor
+function, bound to a local first, two lambdas into one struct, one
+constructor per branch, a `^copy` struct and its copy, 50 in a loop, a
+struct built before a multi-shot perform, a callee that prints before it
+builds, and one that calls the function it was handed. `-kept` (known-leak;
+160 B before, 136 B now) holds what is not handed over:
+- a callee that calls an inline-C function before it builds (inline C is
+  not proven to return once);
+- a callee that calls its parameter, handed a lambda that calls a closure
+  it captured (that call is not proven to return once);
 - a callee that holds the lambda on one path only: on the other path the
   env is not freed;
 - a callee that keeps a copy of its struct in a global;
@@ -631,8 +637,8 @@ there is a double free.
   constructor function's: above). A lambda named once per branch of an `if`
   is still refused;
 - a lambda handed to a constructor function that is not proven to return
-  once, or that calls it, or that holds it on one path only
-  (`closure-arg-owned-by-result-struct-kept`);
+  once (it calls inline C, or calls a function not proven to), or that
+  holds it on one path only (`closure-arg-owned-by-result-struct-kept`);
 - a `^mut` cell shared by two lambdas in one `let`, or captured by a lambda
   that is not the `let`'s result -- except lambdas that end up in the struct
   the `let` returns (written there, or bound and moved in), which share it

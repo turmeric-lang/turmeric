@@ -1165,16 +1165,23 @@ static uint32_t fnfield_ret_param_mask_of(Binding **params, uint32_t n_params,
  * re-entrant continuation (`call/cc` is inline C), may return twice: two
  * structs, each with a box over the one env, and two frees of it.  So the walk
  * admits only what plainly cannot: values, constructors, lambdas, the control
- * forms over those, anything proven pure (rt_expr_is_pure), and a static call
- * of a global Turmeric defn whose own body passes.  A call through a value, a
- * dictionary or a rank-2 parameter, an inline-C body, a `perform`, a loop and
- * every form not listed answer no.  Recursion is assumed to pass (a greatest
+ * forms over those, printing and arithmetic, anything proven pure
+ * (rt_expr_is_pure), a static call of a global Turmeric defn whose own body
+ * passes, and a direct call of one of the function's own parameters (recorded
+ * in `called_params`: the caller checks what it passed there).  Any other
+ * call through a value, a dictionary or a rank-2 parameter, an inline-C body,
+ * a `perform`, a loop and every form not listed answer no.  Recursion is assumed to pass (a greatest
  * fixed point: a "no" only ever enters through a concrete leaf). */
 #define FNFIELD_ONCE_DEPTH 16
 typedef struct {
     const Binding *stack[FNFIELD_ONCE_DEPTH];
     uint32_t       depth;
     int            budget;
+    /* The function whose body the walk started in, and which of its
+     * parameters that body calls directly: `(f 1)` returns once exactly when
+     * the argument the caller passed does, which the caller checks. */
+    const FnDef   *root;
+    uint32_t       called_params;
 } FnfieldOnce;
 static bool fnfield_returns_once(FnfieldOnce *o, const Expr *x) {
     if (!x) return true;
@@ -1207,10 +1214,38 @@ static bool fnfield_returns_once(FnfieldOnce *o, const Expr *x) {
                     !fnfield_returns_once(o, x->as.match_.arms[i].body))
                     return false;
             return true;
+        /* Printing, and the arithmetic the purity walk admits, over operands
+         * that return once. */
+        case EX_BUILTIN: {
+            if (!x->as.builtin.spec) return false;
+            switch (x->as.builtin.spec->shape) {
+                case BS_PRINTLN_INT: case BS_PRINTLN_FLOAT: case BS_PRINTLN_BOOL:
+                case BS_PRINTLN_CSTR: case BS_PRINTLN_UINT: case BS_PRINTLN_FLOAT32:
+                case BS_BIN_INFIX: case BS_VARIADIC_FOLD: case BS_PREFIX_UNARY:
+                case BS_AND_SC: case BS_OR_SC: case BS_DIV_CHECK:
+                    break;
+                default:
+                    return false;
+            }
+            for (uint32_t i = 0; i < x->as.builtin.n; i++)
+                if (!fnfield_returns_once(o, x->as.builtin.args[i])) return false;
+            return true;
+        }
         case EX_CALL: {
             for (uint32_t i = 0; i < x->as.call_.n_args; i++)
                 if (!fnfield_returns_once(o, x->as.call_.args[i])) return false;
             if (x->as.call_.ctor) return !x->as.call_.fn_expr && !x->as.call_.dict_arg;
+            /* A direct call of one of the root function's own parameters,
+             * written in its own body: as good as the argument is. */
+            if (o->root && o->depth == 1 && !x->as.call_.fn_expr && !x->as.call_.dict_arg &&
+                x->as.call_.fn_binding && x->as.call_.fn_binding->is_param) {
+                for (uint32_t i = 0; i < o->root->n_params && i < 32; i++)
+                    if (o->root->params[i] == x->as.call_.fn_binding) {
+                        o->called_params |= 1u << i;
+                        return true;
+                    }
+                return false;
+            }
             if (x->as.call_.fn_expr || x->as.call_.dict_arg || x->as.call_.is_poly_call ||
                 !call_dispatch_is_static(x))
                 return false;
@@ -1231,14 +1266,47 @@ static bool fnfield_returns_once(FnfieldOnce *o, const Expr *x) {
     }
 }
 
-/* A call of global Turmeric defn `fb` returns exactly once. */
-static bool fnfield_callee_returns_once(const Binding *fb) {
+/* A call of global Turmeric defn `fb` returns exactly once -- provided each
+ * parameter in `*called` (the ones its body calls directly; none admitted when
+ * `called` is NULL) is handed a function that does. */
+static bool fnfield_callee_returns_once(const Binding *fb, uint32_t *called) {
+    if (called) *called = 0;
     if (!fb || !fb->is_global || fb->body_is_inline_c) return false;
     const FnDef *fd = fb->source_fn_def;
     if (!fd || !fd->body) return false;
     FnfieldOnce o;
     memset(&o, 0, sizeof o);
     o.stack[o.depth++] = fb;
+    o.budget = 2048;
+    o.root = called ? fd : NULL;
+    if (!fnfield_returns_once(&o, fd->body)) return false;
+    if (called) *called = o.called_params;
+    return true;
+}
+/* Does calling the function value `a` -- a lambda, a `let`-bound lambda or a
+ * global defn -- return exactly once?  Its body may call nothing it was
+ * handed. */
+static bool fnfield_fn_value_returns_once(const Expr *a) {
+    while (a && (a->kind == EX_ASCRIBE || a->kind == EX_POLY_WRAP ||
+                 a->kind == EX_FN_TO_FAT || a->kind == EX_POLY_TO_FAT))
+        a = a->kind == EX_ASCRIBE     ? a->as.ascribe_.inner
+          : a->kind == EX_POLY_WRAP   ? a->as.poly_wrap_.inner
+          : a->kind == EX_FN_TO_FAT   ? a->as.fn_to_fat_.inner
+                                      : a->as.poly_to_fat_.inner;
+    if (!a) return false;
+    const FnDef *fd = NULL;
+    if (a->kind == EX_CLOSURE && a->as.closure_.closure) {
+        fd = a->as.closure_.closure->fn;
+    } else if (a->kind == EX_VAR && a->as.var.binding) {
+        const Binding *b = a->as.var.binding;
+        if (b->is_global) return fnfield_callee_returns_once(b, NULL);
+        if (b->is_param || b->is_mut || b->is_mut_cell || !b->closure_fn_binding)
+            return false;
+        fd = b->closure_fn_binding->source_fn_def;
+    }
+    if (!fd || !fd->body) return false;
+    FnfieldOnce o;
+    memset(&o, 0, sizeof o);
     o.budget = 2048;
     return fnfield_returns_once(&o, fd->body);
 }
@@ -1294,7 +1362,14 @@ bool elab_call_result_takes_closure_arg(const Expr *c, uint32_t i) {
     if (!fd->params[i] || fd->params[i]->is_fat || !fd->params[i]->is_poly_fn)
         return false;
     if (!elab_type_owns_boxed_fnfield(c->type)) return false;
-    return fnfield_callee_returns_once(fb);
+    /* The callee may call the functions it was handed -- `(let [n (f 1)]
+     * (Holder f n))` -- when each of those returns once too. */
+    uint32_t called = 0;
+    if (!fnfield_callee_returns_once(fb, &called)) return false;
+    for (uint32_t j = 0; j < c->as.call_.n_args && j < 32; j++)
+        if ((called & (1u << j)) && !fnfield_fn_value_returns_once(c->as.call_.args[j]))
+            return false;
+    return true;
 }
 
 bool elab_fnfield_init_is_fresh(const Expr *init) {
@@ -2159,7 +2234,7 @@ static const Expr *fnfield_far_holder(const Expr *x, const Binding *cb, int dept
                 /* The handle itself goes into the result; the callee must
                  * not be able to build two results around it. */
                 if (via && fn_param && fnfield_peel_ascribe(x->as.call_.args[at]) == a)
-                    return fnfield_callee_returns_once(fb) ? x : NULL;
+                    return fnfield_callee_returns_once(fb, NULL) ? x : NULL;
                 return elab_call_result_takes_closure_arg(x, at) ? x : NULL;
             }
             if (via && !fn_param)

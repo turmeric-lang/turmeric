@@ -3,8 +3,10 @@
 ;; caller gives a lambda's env to the struct only when the callee is proven to
 ;; return exactly once and its result is checked, at run time, to hold that
 ;; env behind a re-pack box:
-;;   `loud`  prints before it builds (not proven to return once);
-;;   `probe` calls its parameter (the lambda could perform);
+;;   `stamped` calls an inline-C function before it builds (inline C is
+;;           not proven to return once);
+;;   `probe` calls its parameter, and is handed a lambda that calls a
+;;           closure it captured (that call is not proven to return once);
 ;;   `maybe` holds the lambda on one path only: the other path's is not freed;
 ;;   `stash` keeps a copy of its struct in a global as well;
 ;;   `park`  puts the struct in a global, which the second `park` overwrites.
@@ -15,7 +17,11 @@
 (defn zero [x : int] : int 0)
 (def ^mut kept : CH (CH zero 0))
 (def ^mut kept2 : Holder (Holder zero 0))
-(defn loud [f : (fn [int] int)] : Holder (do (println 7) (Holder f 1)))
+(defn stamp [] : int
+  ```c
+  return 7;
+  ```)
+(defn stamped [f : (fn [int] int)] : Holder (Holder f (stamp)))
 (defn probe [f : (fn [int] int)] : Holder (let [n (f 1)] (Holder f n)))
 (defn maybe [c : bool f : (fn [int] int)] : Holder
   (if c (Holder f 1) (Holder zero 0)))
@@ -26,8 +32,9 @@
   (do (set! kept2 (wrap (fn [x : int] : int (+ x k)))) 0))
 (defn main [] : int
   (let [k 5
-        a (loud (fn [x : int] : int (+ x k)))
-        b (probe (fn [x : int] : int (* x k)))
+        i (fn [x : int] : int (+ x 1))
+        a (stamped (fn [x : int] : int (+ x k)))
+        b (probe (fn [x : int] : int (* (i x) k)))
         c (maybe true (fn [x : int] : int (- x k)))
         d (maybe false (fn [x : int] : int (- x k 1)))
         e (stash (fn [x : int] : int (+ x k k)))]
