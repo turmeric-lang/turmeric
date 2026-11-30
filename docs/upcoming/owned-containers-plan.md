@@ -9,9 +9,10 @@
 > with `rc<T>`, with nothing new at first; the call-head read
 > `((vec-get v 0) x)` needs no annotation; and a place the running code can
 > reach (a `^mut` global, an `rc`-shared container) defers a drop until no
-> call through it is running. The two facts P6 depended on were checked
-> 2026-11-30 (at the end); one of them leaves a question open: what a plain
-> `^mut` global does when the program can start threads.
+> call through it is running, but a plain `^mut` global is dropped only in a
+> program that cannot start a thread (otherwise it leaks as today, with a
+> warning; `^thread-local` is the way out). The two facts P6 depended on were
+> checked 2026-11-30 (at the end). No design question is open.
 
 This plan is where two open reports end:
 
@@ -271,8 +272,11 @@ Each phase lands with a leak-checked fixture for what it frees and an
 7. **P6: `^mut` globals and `rc`-shared containers.** A store moves and a
    read borrows, as for a container, and a drop is deferred while a call
    through the place is running (R2, above). Until this phase a reassigned
-   global leaks its old value, as it does today. What the checks at the end
-   of this plan found shapes how it is built.
+   global leaks its old value, as it does today. The checks at the end of
+   this plan, and the rule for a program that can start a thread, shape how
+   it is built. A `^thread-local` global holding a function has to be
+   callable first
+   ([thread-local-fn-global-call-names-an-undeclared-variable](../reported/thread-local-fn-global-call-names-an-undeclared-variable.md)).
 8. **P7: graduation.** The refused-site counts, the migrations, and the flag
    becomes the default.
 
@@ -337,7 +341,8 @@ So the counter is a plain one, kept per thread. That is exact for a
 `^thread-local` global, for an `rc`-shared container, and for a plain global
 in a program with one thread. It is not safe for a plain `^mut` global that
 two threads use: today that race leaks the old closure and otherwise works;
-with a drop it becomes a use-after-free. See the open question below.
+with a drop it becomes a use-after-free. "A plain global when the program
+can start a thread", below, is the rule that follows.
 
 ### Continuations
 
@@ -364,17 +369,46 @@ with a drop it becomes a use-after-free. See the open question below.
   today, never an early free. Restoring the counts where the jump lands is
   possible and can come later.
 
-## Open question
+## A plain global when the program can start a thread
 
-**A plain `^mut` global when the program can start a thread.** The choices:
+Decided 2026-11-30. A drop happens only where it is provably single-threaded.
 
-1. Drop anyway. The guide already calls a cross-thread `^mut` global a data
-   race; this makes that race corrupt memory where it used to leak.
-2. Drop only where it is provably single-threaded: a `^thread-local` global
-   always, and a plain one when the whole program names no thread-starting
-   primitive. Otherwise leak as today, with a warning that says why and
-   points at `^thread-local`.
-3. Never drop a plain `^mut` global; only `^thread-local` ones are owned.
+| Program | Plain `^mut` global | `^thread-local` global |
+|---|---|---|
+| Uses no thread-starting module | dropped, deferred while in use | dropped, deferred while in use |
+| Uses one | not dropped on reassignment (today's leak), with a warning | dropped, deferred while in use |
 
-Option 2 is the recommendation: no program gets less safe than it is today,
-and a single-threaded program, which is most of them, gets the free.
+- **"Can start a thread"** means the program uses a stdlib module that does:
+  `thread`, `threadpool`, `future`, `taskgroup`, `session` or `httpd`. So
+  every `httpd` server counts, and those are the programs most likely to
+  keep a handler table in a global.
+- **In such a program a plain `^mut` global is not an owner.** The move-in
+  and borrow-out rules still apply, so nothing dangles. Only the drop is
+  skipped, for the global itself and for the elements of a container held in
+  it: replacing an element of a shared global vec has the same cross-thread
+  hazard as reassigning the global.
+- **The compiler warns once per such global**: it is not freed on
+  reassignment because the program can start threads, and `^thread-local`
+  is the fix when one thread uses it, or each thread should have its own.
+- **`^thread-local` covers the common case.** A global that only `main`
+  sets up and calls is exactly a thread-local whose other copies are never
+  made.
+
+The alternatives were to drop anyway, which turns an existing race into
+memory corruption in exactly those server programs, and to never drop a
+plain global at all, which gives up the free for every single-threaded
+program.
+
+### What is left out, on purpose
+
+- **A global that threads genuinely share stays a leak on reassignment.**
+  Freeing it safely takes a handle with an atomic count, so each in-flight
+  caller holds its own reference, and a lock around "read the global and
+  take a reference". `Arc` (`stdlib/arc.tur`) holds only an `int` today, so
+  there is no such handle for a closure. A typed `Arc<T>` that drops its
+  payload is the follow-up, outside this plan. The lock discipline would
+  still be the program's, as it is for all shared mutable state.
+- **A C library that calls back on its own thread is invisible.** A program
+  that uses one is treated as single-threaded. That is already unsafe today
+  for anything counted with `rc`, so it is not a new hole, but a drop makes
+  it one more thing such a callback must not touch.
