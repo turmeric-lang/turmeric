@@ -333,8 +333,17 @@ void emit_set_field_stmt(EmitCtx *ctx, Buf *body, const Expr *e) {
             indent_buf(body, ctx->indent);
             buf_printf(body, "if (%s) free(%s);\n", lhs.data, lhs.data);
         }
+        /* set-closure-field-stores-bare-fn: a boxed closure field is an
+         * `int64_t` word and the fat handle stored into it a `void *`, so
+         * store the word, as the constructor call passes it. */
+        const Type *sft = ctor->fields[fi].full_type;
+        bool boxed_fn_field = afk == TY_FN && sft && sft->kind == TY_FN &&
+                              sft->as.fn.boxed && !sft->as.fn.cfnptr;
         indent_buf(body, ctx->indent);
-        buf_printf(body, "%s = %s;\n", lhs.data, vv);
+        if (boxed_fn_field)
+            buf_printf(body, "%s = (int64_t)(intptr_t)(%s);\n", lhs.data, vv);
+        else
+            buf_printf(body, "%s = %s;\n", lhs.data, vv);
         /* region-lock-hardening: the receiver is a heap box or an outer
          * aggregate; either can outlive the bracket the store runs in. */
         {

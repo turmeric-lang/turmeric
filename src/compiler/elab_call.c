@@ -1757,6 +1757,53 @@ static bool call_type_has_named_tyvar(const Type *t) {
     }
 }
 
+/* set-closure-field-stores-bare-fn: a value stored into a concrete boxed
+ * `(fn ...)` field by `(set! (.f s) v)` must be the fat handle the field
+ * holds, as a constructor argument is (the ctor arm of the call path,
+ * "capturing-closure-in-struct-field-segv" / "fn-param-stored-in-struct-
+ * field-miscompiles").  A capture-free lambda or a named defn is a bare C
+ * function there, and the store copied it in as is: calling the field then
+ * read the function's code as the box's slot 0 and jumped through it.  Box
+ * it the same way -- a thin fn through EX_FN_TO_FAT, a `(fn ...)` parameter
+ * (the poly carrier, ptr<void>) through EX_POLY_TO_FAT; a capturing lambda
+ * (ptr<void>, already a box), a boxed fn and a `^fat` or fat-normalized
+ * parameter are left alone. */
+void elab_box_fn_value_for_field(Elab *e, Expr **slot, const Type *ft) {
+    Expr *fa = slot ? *slot : NULL;
+    if (!fa || !ft || ft->kind != TY_FN || !ft->as.fn.boxed || ft->as.fn.cfnptr) return;
+    if (fa->type.kind == TY_PTR_VOID) {
+        const Expr *pv = fa;
+        while (pv && pv->kind == EX_ASCRIBE) pv = pv->as.ascribe_.inner;
+        const Binding *pb = (pv && pv->kind == EX_VAR) ? pv->as.var.binding : NULL;
+        if (pb && pb->is_param && pb->is_poly_fn && pb->poly_type &&
+            pb->poly_type->kind == TY_FN && !pb->poly_type->as.fn.cfnptr &&
+            pb->poly_type->as.fn.arity <= TUR_FAT_SHIM_MAX_ARITY) {
+            const Type *sink = !call_type_has_named_tyvar(ft) ? ft : pb->poly_type;
+            Type *bt = (Type *)arena_alloc(e->arena, sizeof(Type));
+            *bt = *sink;
+            bt->as.fn.boxed = true;
+            Expr *conv = expr_new(e->arena, EX_POLY_TO_FAT, *bt, fa->span);
+            conv->as.poly_to_fat_.inner = fa;
+            conv->as.poly_to_fat_.sink_fn_type = sink;
+            *slot = conv;
+        }
+        return;
+    }
+    if (fa->type.kind != TY_FN || fa->type.as.fn.boxed) return;
+    if (fa->kind == EX_VAR && fa->as.var.binding && fa->as.var.binding->is_param &&
+        (fa->as.var.binding->is_fat ||
+         fn_param_type_is_fat_normalized(&fa->as.var.binding->type)))
+        return;
+    if (fa->type.as.fn.arity > TUR_FAT_SHIM_MAX_ARITY) return;
+    Type *bt = (Type *)arena_alloc(e->arena, sizeof(Type));
+    *bt = fa->type;
+    bt->as.fn.boxed = true;
+    Expr *shim = expr_new(e->arena, EX_FN_TO_FAT, *bt, fa->span);
+    shim->as.fn_to_fat_.inner = fa;
+    if (!call_type_has_named_tyvar(ft)) shim->as.fn_to_fat_.sink_fn_type = ft;
+    *slot = shim;
+}
+
 /* True when `t` mentions a named type variable equal to `name` anywhere in its
  * structure.  Used by the poly-HOF eta-expansion look-ahead to decide whether a
  * sibling bare-tyvar parameter pins a tyvar appearing in a function-typed

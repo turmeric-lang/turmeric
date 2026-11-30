@@ -6969,6 +6969,11 @@ static Expr *elab_set_field(Elab *e, const Form *call, Form *target) {
                   fname, type_name(value->type), type_name(expected_field));
         return NULL;
     }
+    /* set-closure-field-stores-bare-fn: a boxed closure field holds a fat
+     * handle, so a bare fn stored into it is boxed as a constructor
+     * argument would be. */
+    if (expected_field.kind == TY_FN)
+        elab_box_fn_value_for_field(e, &value, &expected_field);
 
     /* Move-at-set for rc-managed payloads, mirroring the DS2 scan
      * in elab_make_struct. */

@@ -36,16 +36,17 @@ A single capturing lambda in a struct is covered too.
 commit). The first covers a counter, a three-field struct, a single
 capturer, a `^copy` copy, a field read out and called, and 100 counters in
 a loop. `-kept` (known-leak) holds what still leaks: a closure field read
-out and returned, and a struct built around a call that is not proven pure.
-Replacing a field with `set!` drops nothing either, so such a struct is no
-owner and leaks as well (checked by hand).
+out and returned, a struct whose field was replaced with `set!` (which drops
+nothing, so the struct is no owner), and a struct built around a call that
+is not proven pure.
 
 No other fixture's emitted C changes, and no turmeric-spices file does.
 
 Found on the way, both reproducing on `main`:
-- storing a capture-free lambda or a named defn into a boxed closure field
-  with `set!` stores the bare C function, and calling the field then
-  crashes;
+- [set-closure-field-stores-bare-fn](../archive/set-closure-field-stores-bare-fn.md):
+  storing a capture-free lambda or a named defn into a boxed closure field
+  with `set!` stored the bare C function, and calling the field crashed.
+  Fixed the same day;
 - [closure-field-read-as-let-tail-assigns-int-to-void-ptr](closure-field-read-as-let-tail-assigns-int-to-void-ptr.md),
   a C warning that keeps `(let [c ...] (.inc c))` out of a fixture.
 

@@ -1,9 +1,10 @@
 ;; closure-stored-beyond-its-let-has-no-owner: what a `^mut` cell shared by a
 ;; struct's lambdas still leaks.  `get-inc` returns a closure field read out
 ;; of the struct, so the struct may not free its closures (or the cell they
-;; share); `loud` builds the struct around a call that is not proven pure (a
-;; multi-shot resume of it would build two structs around one cell), so no
-;; lambda owns the cell.  `kept` is held by a global until exit.  A wrong free here is a use-after-free when `main`
+;; share); `swap-field` replaces a field of a `^mut` struct, which drops
+;; nothing, so the struct is no owner; `loud` builds the struct around a call
+;; that is not proven pure (a multi-shot resume of it would build two structs
+;; around one cell), so no lambda owns the cell.  `kept` is held by a global until exit.  A wrong free here is a use-after-free when `main`
 ;; calls through what is left, which the leak-check gate fails on.  See
 ;; known-leak.
 (defstruct Counter [inc : (fn [] int)  get : (fn [] int)])
@@ -18,6 +19,11 @@
   (let [c (make-counter 100)
         i (.inc c)]
     i))
+(defn swap-field [] : int
+  (let [^mut c (make-counter 7)]
+    ((.inc c))
+    (set! (.inc c) (fn [] : int 99))
+    (+ ((.get c)) ((.inc c)))))
 (defn loud [start : int] : Holder
   (let [^mut n start]
     (Holder (fn [x : int] : int (do (set! n (+ n x)) n)) (noisy))))
@@ -25,6 +31,7 @@
   (let [g (get-inc)]
     (println (g))
     (println (g)))
+  (println (swap-field))
   (let [h (loud 1)]
     (println ((.run h) 2))
     (println ((.run h) 3)))
