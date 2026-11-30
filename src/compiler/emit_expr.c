@@ -3345,6 +3345,9 @@ static bool let_share_cells(const Expr *e, uint32_t i, const struct Closure *c) 
     for (uint32_t k = 0; k < c->n_captures; k++) {
         const Binding *cap = c->captures[k];
         if (!cap || cap->is_global || !cap->is_mut_cell) continue;
+        /* closure-stored-beyond-its-let-has-no-owner: a cell this env OWNS
+         * is freed by the env's own glue, which the share glue runs at zero. */
+        if (k < 32 && (c->owned_capture_mask & (1u << k)) && cap->owned_by_capture) continue;
         int ci = -1;
         for (uint32_t j = 0; j < i; j++)
             if (e->as.let_.bindings[j].binding == cap) { ci = (int)j; break; }

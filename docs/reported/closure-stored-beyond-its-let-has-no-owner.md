@@ -1,5 +1,77 @@
 # A closure stored where it outlives its `let` is never freed
 
+**A `^mut` cell and its one lambda, 2026-11-30 (after the two below).** A
+cell captured by a lambda that leaves its `let` had an owner only when that
+lambda was the `let`'s result, or sat in the struct the `let` returns.
+Anywhere else it leaked, 8 B a call:
+
+```turmeric
+(defn acc [start : int] : Holder
+  (let [^mut n start]
+    (wrap (fn [x : int] : int (do (set! n (+ n x)) n)))))
+```
+
+The cell's own `let` cannot free it, because the lambda still reads it, and
+nothing else did. Where the lambda goes never mattered, though. Its env is a
+sound owner when it is the cell's only holder and is built exactly once per
+cell (`fnfield_decide_cell_single`, `src/compiler/elab_forms.c`):
+- **One lambda captures the cell, and the cell is named nowhere else in the
+  `let`.** The checks the other owned cells pass apply
+  (`closure_cell_capture_can_be_owned`): nothing inside that lambda captures
+  the cell again, no inline C touches its env, and its result cannot view
+  the capture.
+- **The lambda is evaluated exactly once on the way from the cell's
+  binding** (`fnfield_cell_lambda_at`): a later binding's init or the body,
+  through a `do`, a nested `let` and the arguments of a call, with
+  everything else evaluated there pure. So neither a loop nor a multi-shot
+  resume can build two envs over one cell. An `if`, a `match` or a loop
+  around the lambda is not followed: on a path that builds no lambda the
+  cell would have no owner.
+
+Whoever drops the env then frees the cell: the lambda's own `let`, a struct
+it was moved into or handed to (below), a caller it was returned to. If
+nothing drops the env, both leak, as the cell alone did.
+
+That includes a lambda its own `let` frees. The cell's scope-end free
+(mut-cell-is-never-freed) already required that env to be freed, and every
+env is freed through its drop glue, so the cell goes exactly when it did.
+It also goes on the CPS path now, where it never did: the entry boundary
+reaped the env and left the cell. `(let [^mut n 0 f (fn ...)] (call3 f))`
+leaked 8 B whenever the backend lowered the `let`.
+
+A cell its env owns needs no hand-over to a shared spawn env either: the
+share glue runs the env's own glue at zero (`let_share_cells`,
+`src/compiler/emit_expr.c`).
+
+**Checked against the previous commit:** every fixture's emitted C.
+- In `async-let-bound-body-env-kept`, `async-shared-env-mut-cell` and
+  `sum-closure-payload-dropped` the cell's free moves from the `let`'s
+  scope end into the env's glue. All three were leak-clean and still are.
+- `seq-builders-repeatedly` gains the free in an env's glue. That env is
+  never dropped, so it leaks the 112 B it did.
+- `errors/tailcall-let-release-live` pins WHY a `^tailcall` is refused: its
+  `let` releases a cell. That cell had one lambda, so the env owns it now,
+  and the refusal (still TUR-E0716) named the `fn`-typed binding instead.
+  The fixture's `let` now reads the cell itself, which keeps the cell the
+  `let`'s to free; both compilers give the pinned text for it.
+- No `expected.c` snapshot changes, `bash tests/run.sh` passes, and every
+  `requires.leak-check` fixture is clean or leaks what its marker records.
+- turmeric-spices (`880604a`): one file changes, `html/tests/transform.tur`.
+  `no-scripts` binds `^mut in-script` and hands its one lambda to
+  `html-sax-transform`; the cell's free joins that env's glue. Only the
+  glue changes, so the cell goes when the env already did. Not run under a
+  sanitizer here: the html spice's lexbor dependency was not fetched.
+
+`tests/fixtures/mut-cell-owned-by-its-one-lambda` pins it (leak-checked; 856
+B in 107 allocations on the previous commit). `-kept` (known-leak, 232 B
+before and after) holds the refusals, and `main` calls through every lambda
+afterwards:
+- two lambdas over one cell that live apart (that needs a counted cell);
+- a lambda per turn of a loop over one cell;
+- a lambda built on one branch only;
+- a `let` that reads the cell after handing the lambda on;
+- a perform between the cell and the lambda, answered twice.
+
 **A move to the lambda's one destination, 2026-11-30 (after the struct that
 takes its argument over, below).** The move into a struct looked in two
 places: the next binding's constructor and the constructor the `let`
@@ -639,10 +711,12 @@ there is a double free.
 - a lambda handed to a constructor function that is not proven to return
   once (it calls inline C, or calls a function not proven to), or that
   holds it on one path only (`closure-arg-owned-by-result-struct-kept`);
-- a `^mut` cell shared by two lambdas in one `let`, or captured by a lambda
-  that is not the `let`'s result -- except lambdas that end up in the struct
-  the `let` returns (written there, or bound and moved in), which share it
-  since 2026-11-30;
+- a `^mut` cell shared by two lambdas in one `let` -- except lambdas that
+  end up in the struct the `let` returns (written there, or bound and moved
+  in), which share it since 2026-11-30. A cell with ONE capturing lambda is
+  owned by that lambda's env wherever it goes (2026-11-30, above), unless
+  the `let` also names the cell, or the lambda is built in a loop or on one
+  branch;
 - a lambda handed to a function that keeps its parameter past the call --
   spawns it without awaiting it as a body that can park, or under a result
   that may view a capture (`async-fn-param-spawn-held`; a settled spawn is
@@ -757,10 +831,11 @@ its `let` into whatever it escapes to.
 2. ~~**Let a lambda's env own a struct it captures.**~~ Done (above) for a
    capture bound right before the lambda. A `^mut` cell is owned by the
    returned lambda that captures it, or, since 2026-11-30, by the first of
-   the lambdas in the returned struct that capture it. Any other cell's
-   owner is the cell machinery (mut-cell-is-never-freed), which frees a cell
-   only when every capturing lambda dies in its scope. Two lambdas that live
-   apart -- one returned, one stored -- would need a counted cell.
+   the lambdas in the returned struct that capture it, or by its one
+   capturing lambda wherever that goes. Any other cell's owner is the cell
+   machinery (mut-cell-is-never-freed), which frees a cell only when every
+   capturing lambda dies in its scope. Two lambdas that live apart -- one
+   returned, one stored -- would need a counted cell.
 3. A closure stored in a vec or a global (repro 2) needs the container to
    own its elements, which is a container-ownership question, not this one.
 4. A generic call's result (`(Holder (ident f))`): done (2026-11-30) for a

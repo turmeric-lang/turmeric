@@ -1578,6 +1578,8 @@ typedef struct FnfieldPendingMove {
                         * `^mut` cell binding idx (fnfield_decide_cell_share) */
     bool        far;   /* lambda binding idx, wherever its one mention is
                         * (fnfield_decide_far_move) */
+    bool        cell1; /* `^mut` cell binding idx and its one capturing
+                        * lambda, wherever that is (fnfield_decide_cell_single) */
 } FnfieldPendingMove;
 
 static const Expr *fnfield_peel_ascribe(const Expr *x) {
@@ -1689,6 +1691,22 @@ static bool fnfield_rebind_visit(const Expr *x, void *ud) {
 
 void elab_fnfield_note_moves(Elab *e, const Expr *let) {
     if (!e || !e->arena || !let || let->kind != EX_LET || let->as.let_.n < 1) return;
+    /* One candidate per `^mut` cell, for a single capturing lambda anywhere
+     * (fnfield_decide_cell_single, decided after every other capture). */
+    for (uint32_t i = 0; i < let->as.let_.n; i++) {
+        const Binding *cb = let->as.let_.bindings[i].binding;
+        if (!cb || !cb->is_mut_cell || cb->is_letrec_binding) continue;
+        FnfieldPendingMove *n =
+            (FnfieldPendingMove *)arena_alloc(e->arena, sizeof(FnfieldPendingMove));
+        n->let = let;
+        n->idx = i;
+        n->lam = NULL;
+        n->ctor = NULL;
+        n->far = false;
+        n->cell1 = true;
+        n->next = e->fnfield_pending_moves;
+        e->fnfield_pending_moves = n;
+    }
     /* One candidate per lambda binding, for the destinations the two shapes
      * below do not cover (fnfield_decide_far_move, decided after them). */
     for (uint32_t i = 0; i < let->as.let_.n; i++) {
@@ -1700,6 +1718,7 @@ void elab_fnfield_note_moves(Elab *e, const Expr *let) {
         n->lam = NULL;
         n->ctor = NULL;
         n->far = true;
+        n->cell1 = false;
         n->next = e->fnfield_pending_moves;
         e->fnfield_pending_moves = n;
     }
@@ -1722,6 +1741,7 @@ void elab_fnfield_note_moves(Elab *e, const Expr *let) {
         n->lam = NULL;
         n->ctor = NULL;
         n->far = false;
+        n->cell1 = false;
         n->next = e->fnfield_pending_moves;
         e->fnfield_pending_moves = n;
     }
@@ -1738,6 +1758,7 @@ void elab_fnfield_note_moves(Elab *e, const Expr *let) {
             n->lam = NULL;
             n->ctor = rc;
             n->far = false;
+            n->cell1 = false;
             n->next = e->fnfield_pending_moves;
             e->fnfield_pending_moves = n;
         }
@@ -1816,6 +1837,7 @@ void elab_fnfield_note_moves(Elab *e, const Expr *let) {
         n->lam = lam;
         n->ctor = share;
         n->far = false;
+        n->cell1 = false;
         n->next = e->fnfield_pending_moves;
         e->fnfield_pending_moves = n;
     }
@@ -1837,6 +1859,7 @@ void elab_fnfield_note_moves(Elab *e, const Expr *let) {
             n->lam = first;
             n->ctor = rc;
             n->far = false;
+            n->cell1 = false;
             n->next = e->fnfield_pending_moves;
             e->fnfield_pending_moves = n;
         }
@@ -2275,6 +2298,113 @@ static void fnfield_decide_far_move(const FnfieldPendingMove *m) {
     cb->fnfield_moved_into = holder;
 }
 
+/* closure-stored-beyond-its-let-has-no-owner (a `^mut` cell and its one
+ * lambda): a cell captured by a lambda that leaves its `let` had an owner
+ * only when that lambda was the `let`'s result, or sat in the struct the
+ * `let` returns.  Anywhere else -- bound and handed on, written as an
+ * argument -- the cell's own `let` cannot free it (the lambda still reads
+ * it) and nothing else did: 8 B a call.
+ *
+ * Where the lambda goes never mattered.  What makes its env a sound owner is
+ * that it is the cell's ONLY holder and is built exactly once per cell:
+ *   - one lambda captures the cell, and the cell is named nowhere else in the
+ *     `let` (the common checks, closure_cell_capture_can_be_owned, add: no
+ *     capture of it inside that lambda, no inline C touching the env, a
+ *     result that cannot view it);
+ *   - the lambda is evaluated exactly once on the way from the cell's
+ *     binding (fnfield_cell_lambda_at): a later binding's init or the body,
+ *     through a `do`, a nested `let` and the arguments of a call, with
+ *     everything else evaluated there pure -- so neither a loop nor a
+ *     multi-shot resume can build two envs over one cell.  An `if`, a `match`
+ *     or a loop around it is not followed: on a path that builds no lambda
+ *     the cell would have no owner at all.
+ *
+ * Whoever drops the env then frees the cell: the lambda's own `let`, a struct
+ * it was moved into, a caller it was returned to.  If nothing drops the env,
+ * both leak, as the cell alone did.  That includes a lambda its own `let`
+ * frees: the cell's scope-end free (mut-cell-is-never-freed) asked for that
+ * env to be freed too, and every env is freed through its glue, so the cell
+ * goes exactly when it did -- and now also on the CPS path, whose reap frees
+ * the env and never freed the cell. */
+static const Expr *fnfield_cell_lambda_at(const Expr *x, const Binding *cell, int depth) {
+    while (x && (x->kind == EX_ASCRIBE || x->kind == EX_POLY_WRAP ||
+                 x->kind == EX_FN_TO_FAT || x->kind == EX_POLY_TO_FAT))
+        x = x->kind == EX_ASCRIBE     ? x->as.ascribe_.inner
+          : x->kind == EX_POLY_WRAP   ? x->as.poly_wrap_.inner
+          : x->kind == EX_FN_TO_FAT   ? x->as.fn_to_fat_.inner
+                                      : x->as.poly_to_fat_.inner;
+    if (!x || depth > 32) return NULL;
+    switch (x->kind) {
+        case EX_CLOSURE:
+            return fnfield_lambda_captures(x, cell) ? x : NULL;
+        case EX_DO:
+            for (uint32_t i = 0; i < x->as.do_.n; i++) {
+                const Expr *it = x->as.do_.items[i];
+                if (fnfield_mentions(it, cell))
+                    return fnfield_cell_lambda_at(it, cell, depth + 1);
+                if (!fnfield_far_pure(it)) return NULL;
+            }
+            return NULL;
+        case EX_LET:
+            for (uint32_t j = 0; j < x->as.let_.n; j++) {
+                const Expr *init = x->as.let_.bindings[j].init;
+                if (fnfield_mentions(init, cell))
+                    return fnfield_cell_lambda_at(init, cell, depth + 1);
+                if (!fnfield_far_pure(init)) return NULL;
+            }
+            return fnfield_cell_lambda_at(x->as.let_.body, cell, depth + 1);
+        case EX_CALL: {
+            if (x->as.call_.fn_expr && fnfield_mentions(x->as.call_.fn_expr, cell))
+                return NULL;
+            if (x->as.call_.fn_expr && !fnfield_far_pure(x->as.call_.fn_expr)) return NULL;
+            uint32_t at = UINT32_MAX;
+            for (uint32_t i = 0; i < x->as.call_.n_args; i++) {
+                const Expr *a = x->as.call_.args[i];
+                if (!fnfield_mentions(a, cell)) {
+                    if (!fnfield_far_pure(a)) return NULL;
+                    continue;
+                }
+                if (at != UINT32_MAX) return NULL;
+                at = i;
+            }
+            if (at == UINT32_MAX) return NULL;
+            return fnfield_cell_lambda_at(x->as.call_.args[at], cell, depth + 1);
+        }
+        default:
+            return NULL;
+    }
+}
+static void fnfield_decide_cell_single(const FnfieldPendingMove *m) {
+    const Expr *let = m->let;
+    uint32_t i = m->idx;
+    Binding *cb = let->as.let_.bindings[i].binding;
+    if (!cb || !cb->is_mut_cell || cb->owned_by_capture || cb->is_letrec_binding) return;
+    const Expr *lam = NULL;
+    bool found = false;
+    for (uint32_t j = i + 1; j < let->as.let_.n && !found; j++) {
+        const Expr *init = let->as.let_.bindings[j].init;
+        if (fnfield_mentions(init, cb)) {
+            lam = fnfield_cell_lambda_at(init, cb, 0);
+            found = true;
+        } else if (!fnfield_far_pure(init)) {
+            return;
+        }
+    }
+    if (!found) lam = fnfield_cell_lambda_at(let->as.let_.body, cb, 0);
+    if (!lam || lam->kind != EX_CLOSURE || !lam->as.closure_.closure) return;
+    /* Named nowhere in the `let` outside that lambda. */
+    FnfieldSkipUd u = { cb, 0, lam };
+    for (uint32_t j = 0; j < let->as.let_.n && u.n == 0; j++)
+        if (j != i) fnfield_skip_visit(let->as.let_.bindings[j].init, &u);
+    if (u.n == 0) fnfield_skip_visit(let->as.let_.body, &u);
+    if (u.n != 0) return;
+    if (!closure_cell_capture_can_be_owned(lam, cb)) return;
+    struct Closure *oc = lam->as.closure_.closure;
+    for (uint32_t k = 0; k < oc->n_captures && k < 32; k++)
+        if (oc->captures[k] == cb) oc->owned_capture_mask |= 1u << k;
+    cb->owned_by_capture = true;
+}
+
 /* fnfield-struct-binder-frees-borrowed-closure (forward references): the
  * answers above are read as each let and each defn is elaborated, so a caller
  * written before its callee saw "not fresh" -- the callee had no stamp yet --
@@ -2331,7 +2461,7 @@ void elab_fnfield_resolve_pending(Elab *e) {
     FnfieldPendingMove *mvs = e->fnfield_pending_moves;
     e->fnfield_pending_moves = NULL;
     for (FnfieldPendingMove *m = mvs; m; m = m->next)
-        if (!m->lam && !m->far) fnfield_decide_move(m);
+        if (!m->lam && !m->far && !m->cell1) fnfield_decide_move(m);
     for (FnfieldPendingMove *m = mvs; m; m = m->next)
         if (m->far) fnfield_decide_far_move(m);
     fnfield_resolve_ownership(lets, fns);
@@ -2339,6 +2469,8 @@ void elab_fnfield_resolve_pending(Elab *e) {
      * owner and every scope-end free is decided. */
     for (FnfieldPendingMove *m = mvs; m; m = m->next)
         if (m->lam) fnfield_decide_capture(m);
+    for (FnfieldPendingMove *m = mvs; m; m = m->next)
+        if (m->cell1) fnfield_decide_cell_single(m);
 }
 
 /* closure-stored-beyond-its-let-has-no-owner (partial ownership): the boxed

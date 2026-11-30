@@ -1,0 +1,63 @@
+;; closure-stored-beyond-its-let-has-no-owner (a `^mut` cell and its one
+;; lambda): what the rule refuses -- each cell a leak, never a free:
+;;   `apart`   two lambdas over one cell that live apart (one in the struct
+;;             returned, one in a global): that needs a counted cell;
+;;   `many`    a lambda per turn of a loop over one cell;
+;;   `branch`  the lambda built on one branch only;
+;;   `peeks`   the `let` reads the cell after handing the lambda on;
+;;   `resumed` a perform between the cell and the lambda, answered twice: two
+;;             envs over one cell.
+;; `main` calls through every lambda afterwards, so a cell freed with one env
+;; while another still reads it is a use-after-free the leak-check gate fails
+;; on.  See known-leak.
+(defstruct Holder [run : (fn [int] int)  tag : int])
+(defeffect Pick [] : bool)
+(defn zero [x : int] : int 0)
+(def ^mut kept : Holder (Holder zero 0))
+(defn wrap [f : (fn [int] int)] : Holder (Holder f 1))
+(defn apart [start : int] : Holder
+  (let [^mut n start
+        inc    (fn [x : int] : int (do (set! n (+ n x)) n))
+        get    (fn [x : int] : int (+ n x))]
+    (set! kept (wrap get))
+    (wrap inc)))
+(defn many [k : int] : int
+  (let [^mut n 0
+        ^mut i 0]
+    (while (< i k)
+      (set! kept (wrap (fn [x : int] : int (do (set! n (+ n x)) n))))
+      (set! i (+ i 1)))
+    0))
+(defn branch [c : bool start : int] : Holder
+  (let [^mut n start]
+    (if c
+      (wrap (fn [x : int] : int (do (set! n (+ n x)) n)))
+      (wrap zero))))
+(defn peeks [start : int] : int
+  (let [^mut n start
+        h      (wrap (fn [x : int] : int (do (set! n (+ n x)) n)))]
+    ((.run h) 5)
+    n))
+(defn resumed [start : int] : int
+  (let [^mut n start
+        p      (perform (Pick))
+        h      (wrap (fn [x : int] : int (do (set! n (+ n x)) n)))]
+    ((.run h) (if p 1 2))))
+(defn handled [start : int] : int
+  (handle (resumed start)
+    (Pick [] ^multishot r) (+ (resume r true) (resume r false))))
+(defn main [] : int
+  (let [a (apart 1)]
+    (println ((.run a) 10))
+    (println ((.run kept) 100))
+    (println ((.run a) 10)))
+  (many 3)
+  (println ((.run kept) 5))
+  (println ((.run kept) 5))
+  (let [b (branch true 2)
+        c (branch false 3)]
+    (println (+ ((.run b) 1) ((.run b) 1)))
+    (println ((.run c) 1)))
+  (println (peeks 4))
+  (println (handled 10))
+  0)
