@@ -1,0 +1,229 @@
+# Plan: containers that own their elements
+
+> **Status:** Draft, 2026-11-30. Not started. Decided so far: the model (a
+> push moves the value in, a read borrows, a container local is dropped at
+> scope exit); a violation is an error, not a warning (the language is still
+> beta); and the same rules should apply to the other containers, not only
+> `Vec`. The open questions at the end are not settled.
+
+This plan is where two open reports end:
+
+- [closure-stored-beyond-its-let-has-no-owner](../reported/closure-stored-beyond-its-let-has-no-owner.md):
+  a closure kept in a vec or a global (its repro 2);
+- [container-elements-have-no-owner](../reported/container-elements-have-no-owner.md):
+  what a container's element owns is never freed.
+
+Both stop at the same place. A struct returned by a function is one value with
+one binder at a time, and the compiler sees every copy of it, so it can be
+given an owner by analysis alone. A `Vec` is a heap handle that any number of
+names can share, whose operations are inline C, and which nothing ever drops.
+An analysis cannot give it an owner. A language rule can.
+
+## What happens today
+
+Measured 2026-11-30 under `tests/run-leak-check.sh`'s flags.
+
+| Program | Result |
+|---|---|
+| A `(Vec int)` local with three pushes, never leaving its function | 56 B in 2 allocations per call (the header and the buffer) |
+| The same, with `(vec-free v)` before returning | clean |
+| The same, wrapped in `with-region` instead | 56 B, as without it |
+| One `let`-bound closure pushed into two vecs, both freed with `vec-free` | compiles; the closure's env leaks (24 B) |
+| A by-value struct element read with `vec-get`, used after `(vec-free v)` | correct: the read is a copy |
+| A closure element read into a `let` and called | segfault, with or without the free: [vec-fn-element-bound-by-let-is-called-as-a-bare-fn](../reported/vec-fn-element-bound-by-let-is-called-as-a-bare-fn.md) |
+
+Three facts sit under those numbers.
+
+- **A compiled `Vec` local is not freed at scope exit.** `vec-free` is the
+  only release. A program that never calls it leaks the container and
+  everything in it.
+- **`vec-free` frees slots, not what an element owns.** `vec-free-o`
+  (`stdlib/vec.tur`) frees the buffer, a wide by-value element's box (bit 0 of
+  `owned`) and an `rc` element's count (bit 1). Nothing runs an element's own
+  drop glue: a closure handle, a recursive element's spine.
+- **Nothing says who owns an element.** A push accepts a value something else
+  still owns, and `vec-get` hands the same handle back out.
+
+The [ownership guide](../guides/ownership-guide.md) already files `vec` under
+"by-value / single-owner mutable: the owner owns the one buffer it mutates".
+This plan makes the compiler hold that line, and extends it from the buffer to
+the elements.
+
+turmeric-spices is the reason to do it. Compared file by file on 2026-11-30,
+none of the closure-ownership work on structs changed a spice: the closures
+the spices keep go to reactors, route tables and spawned bodies. Those are
+containers.
+
+## The model
+
+An **owning element type** is one whose values own heap memory that a copy of
+the value would share: a closure, a by-value struct with a closure field or
+other drop glue, a recursive ADT's spine, another container. A scalar, a
+`cstr` and a plain by-value struct are not; nothing below changes for them.
+An `rc<T>` element is already counted, and stays as it is.
+
+Three rules, for a container whose element type is owning. They are written
+with `Vec`, which is implemented first, and they are the rules for `Set`,
+`Map`, `mutmap`, `grid` and a `^mut` global too: a store moves, a read
+borrows, and the holder drops what it holds.
+
+### R1. A push moves the value in
+
+`vec-push!`, `vec-set!` and `vec-of` take ownership of what they are given.
+The argument must be an owner:
+
+- a fresh value: a lambda written there, a constructor call, a call that
+  returns a fresh value;
+- a local whose last use this is. The local's own scope-end free is switched
+  off, as it is for a lambda moved into a struct
+  (`Binding.fnfield_moved_into`).
+
+Anything else is refused: a local used again afterwards, a parameter the
+caller still owns, a global, another container's element.
+
+```turmeric
+(let [f (fn [x : int] : int (+ x k))]
+  (vec-push! v f)     ; moves f into v
+  (vec-push! w f))    ; refused: f was moved
+```
+
+The refusal names the two ways out: move the value (use it once), or share it
+(`rc<T>`, which a container already counts).
+
+The stdlib primitives are inline C, so the compiler cannot infer that they
+take ownership. Their signatures have to say so. That is a **declared
+consuming parameter**: the same idea as the inferred consume mask in the
+closure report's fix direction 5, written down instead of derived.
+
+### R2. A read borrows
+
+`vec-get` on an owning element returns a borrow: the element's own handle,
+usable while the container holds it.
+
+- **Allowed:** call it, read its fields, pass it to a parameter that does not
+  keep it.
+- **Refused:** return it, store it in a struct, a global or another
+  container, capture it in a closure that leaves, or keep it across an
+  operation that drops or replaces that element (`vec-set!`, `vec-pop!`,
+  `vec-free`, the container's own scope exit).
+
+```turmeric
+(let [g (vec-get v 0)]   ; g and v[0] are one env
+  (vec-free v)           ; drops that env
+  (g 1))                 ; refused: g was borrowed from v
+```
+
+To keep an element, take it out. `vec-pop!` already removes and returns the
+last element; under this model it hands ownership to the caller. A take by
+index, and a replace that returns the old element, complete the set.
+
+The escape walk that follows a closure through a struct (`EscAlias`,
+`src/compiler/emit_core.c`) is the starting point: a `let` bound to a read is
+an alias of the element, and the container is its scope.
+
+### R3. A container local is dropped at scope exit
+
+A `let` that binds a fresh container owns it, and frees it when the `let` ends
+unless the container leaves: returned (the caller's binder owns it), or moved
+into something that owns it. Dropping a container drops its elements, each
+through its own drop glue (`TUR_CLOSURE_DROP`, `drop_fnfields_<T>`,
+`drop_localowned_<T>`, a nested container's drop).
+
+`vec-free` stays, as an early drop that consumes the local. A use after it is
+refused, and the scope-end free does not run a second time.
+
+## What it will reject
+
+R1 and R2 reject programs that compile today, and a violation is an **error**
+(decided 2026-11-30: the language is still beta, and the frees are only sound
+when the rules hold, so a warning could not be acted on). While it is being
+built it ships behind `--enable=owned-containers`, as an `EXPERIMENTS[]` row
+whose `plan_path` is this file (see the experimental-features rule in
+`CLAUDE.md`). Without the flag nothing changes.
+
+Before graduation, the flag is run over the stdlib, the fixtures and
+turmeric-spices, and the count of refused sites is recorded here. That count
+decides how much migration help graduation needs.
+
+## Phases
+
+Each phase lands with a leak-checked fixture for what it frees and an
+`errors/` or `-kept` fixture for what it refuses.
+
+1. **P0, a prerequisite: fix the `let`-bound closure read.** R2 is about
+   reading closures out of containers, and today the plainest spelling of
+   that crashes
+   ([vec-fn-element-bound-by-let-is-called-as-a-bare-fn](../reported/vec-fn-element-bound-by-let-is-called-as-a-bare-fn.md)).
+2. **P1: drop a `Vec` local at scope exit (R3), for elements that own
+   nothing.** `(Vec int)`, a vec of plain structs. This needs no new rule
+   and rejects nothing: it frees only when a walk proves the handle does not
+   leave, and leaks on doubt. It can ship without the flag. It needs the
+   stdlib vec operations to declare what they do with `v` (read, mutate,
+   never keep), as `vec-len` and `vec-get` already do with `#reads v`, and a
+   non-retaining mask for user functions that take a `Vec`.
+3. **P2: owning elements, R1 and R3 together, for `Vec`.** Under the flag: a
+   push moves, and the drop runs each element's glue. Monomorphic code first.
+4. **P3: R2.** Borrowed reads, the take and replace operations, and the
+   refusals.
+5. **P4: generic code.** `(defn add [A] [v : (Vec A) x : A] (vec-push! v x))`
+   passes its `x` on. A type-variable parameter that is pushed is a consuming
+   parameter of `add`, and its callers owe it an owner. The emitter
+   specializes a generic body after elaboration (`mono_specs.c`), so this is
+   where the container report found no elaboration-time copy could be
+   inserted. It is the hardest phase.
+6. **P5: the other containers.** The same three rules for `Set`, `Map`,
+   `mutmap` and `grid`, and for a struct field that holds a container (the
+   struct's drop glue drops it).
+7. **P6: `^mut` globals.** A store moves and a read borrows, as for a
+   container. When the old value is dropped is the open question below.
+8. **P7: graduation.** The refused-site counts, the migrations, and the flag
+   becomes the default.
+
+## Where it can go wrong
+
+- **The stdlib is inline C.** No walk sees into `vec-push!`. The ownership
+  contract lives in its signature and has to be audited by hand, once, for
+  every container operation.
+- **Three engines.** R1 and R2 are checked at elaboration, so they apply to
+  compiled code, `tur jit` and `tur --interpret` alike. The frees are the
+  compiled program's and the JIT's. The interpreter tracks and sweeps its
+  collections itself and must not double up.
+- **Multi-shot continuations.** A container live across a perform that is
+  answered twice is dropped once, after every resume, as a struct's closures
+  are (the CPS reap list). A push between the container's binding and a
+  perform must not run twice over one moved value.
+- **A wide element that owns.** A by-value struct element with a closure
+  field is copied out by `vec-get` today. That copy is a shared view of the
+  closure, so R2 has to treat it as a borrow too.
+- **Regions.** A container built inside `with-region` or `bt-scope` is
+  already bound by the region store hooks (`CLAUDE.md`). A take or replace
+  primitive is a new store and joins that list.
+- **A wrong free is worse than the leak.** Every earlier step in the closure
+  report kept a `-kept` fixture whose `main` calls through what was refused,
+  so a wrong free fails the leak-check gate. Each phase here does the same.
+
+## What this plan does not cover
+
+- Two lambdas over one `^mut` cell that live apart. That needs a counted
+  cell and is its own piece of work.
+- A lambda handed to a spawn that can park. That needs the inferred consume
+  mask. R1's declared consuming parameter is the same mechanism, so the
+  calling convention it settles should be the one that work reuses.
+
+## Open questions
+
+1. **When a reassigned global drops its old value.** `(set! g new)` on a
+   `^mut` global of an owning type would drop the old value. That is unsafe
+   if the old closure is running at the time (it reassigned its own global),
+   or another thread is calling through it. The choices are to defer the
+   drop, to count such values, or to require `rc<T>` for a global that is
+   reassigned. The move-in and borrow-out rules apply either way.
+2. **How a consuming parameter is written**, and how an explicit share is
+   written at a push.
+3. **Does the call-head read stay as it is?** `((vec-get v 0) x)` borrows for
+   the length of one call and is the common spelling. It should need no
+   annotation.
+4. **Does P1 ship on its own?** It frees every non-escaping vec of plain
+   elements with no language change. The argument against is that it adds a
+   second, analysis-only ownership story for containers before the type rule
+   exists.

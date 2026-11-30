@@ -1,5 +1,68 @@
 # A closure stored where it outlives its `let` is never freed
 
+## What remains
+
+As of 2026-11-30. Everything under "What was fixed" is the dated record of
+the narrowings so far; this section is the whole of what is still open.
+
+**1. A closure kept in a vec or a global.** Not started. Tracked by
+[owned-containers-plan](../upcoming/owned-containers-plan.md): a container
+owns its elements by type (a store moves the value in, a read borrows, a
+container local is dropped at scope exit). This covers:
+- repro 2 below, a closure stored in a global or pushed into a vec;
+- `closure-slot-ptr-void-param-sinks`'s closure, pushed into a vec and stored
+  in a struct (24 B);
+- a struct or closure in a global that is then overwritten: 24 B per
+  overwrite (`closure-arg-owned-by-result-struct-kept`'s `park`);
+- [container-elements-have-no-owner](container-elements-have-no-owner.md),
+  the same question for an element's spine.
+
+It is the item real code needs: the closures turmeric-spices keeps go to
+reactors, route tables and spawned bodies, and none of the work below
+changed a spice's frees except one cell.
+
+**2. Two lambdas over one `^mut` cell that live apart.** Not started, no
+plan yet. One returned and one stored cannot share an owner statically, so
+the cell needs a reference count: taken when a capturing env is built,
+released by the env's drop glue and by the cell's `let`. Pinned by
+`mut-cell-owned-by-its-one-lambda-kept` (`apart`). The same count would
+cover the other cell refusals there: a lambda per loop turn, a lambda built
+on one branch, and a `let` that reads the cell after handing its lambda on.
+
+**3. A lambda handed to a callee that keeps it somewhere other than its
+result.** Not started. A spawn that can park, or whose result may view a
+capture, needs the consume mask of fix direction 5 below. Pinned by
+`async-fn-param-spawn-held`. The plan in item 1 settles how a consuming
+parameter is declared; this is the inferred form of the same thing and
+should reuse its calling convention.
+
+**4. Small refusals.** Each is a leak that is pinned in a known-leak fixture
+and needs no new design. None has shown up in real code.
+- One constructor per branch of an `if` or `match` for a `let`-bound lambda
+  (`closure-moved-to-its-destination-kept`, `branchy`).
+- A constructor function not proven to return once: it calls inline C, or
+  calls a function not proven to (`closure-arg-owned-by-result-struct-kept`,
+  `stamped` and `probe`).
+- A constructor function that holds the lambda on one path only: the other
+  path's env is not freed (same fixture, `maybe`).
+- A generic call that does more than hand its argument back, for ownership
+  (`closure-handed-back-by-either-argument-kept`).
+- The remaining refused moves and captures (`closure-move-refused`,
+  `closure-env-owns-capture-refused`, `closure-moved-into-result-struct-kept`,
+  `closure-struct-partly-owned-kept`,
+  `mut-cell-shared-by-struct-lambdas-kept`).
+
+**Found on the way, filed separately:**
+[vec-fn-element-bound-by-let-is-called-as-a-bare-fn](vec-fn-element-bound-by-let-is-called-as-a-bare-fn.md),
+a segfault when a closure read out of a `Vec` is bound by `let` and called.
+
+**When this report can be archived.** Item 1 leaves with its plan. Items 2
+and 3 each want a report or plan of their own once someone starts them; item
+4 can stay behind as known-leak fixtures. When 2 and 3 have a home, this
+report is done.
+
+## What was fixed
+
 **A `^mut` cell and its one lambda, 2026-11-30 (after the two below).** A
 cell captured by a lambda that leaves its `let` had an owner only when that
 lambda was the `let`'s result, or sat in the struct the `let` returns.
@@ -693,7 +756,8 @@ The move is refused, and the lambda still leaks, when:
 `tests/fixtures/closure-move-refused` pins those (known-leak); a wrong move
 there is a double free.
 
-**Still open after all of the above:**
+**Still open after all of the above** (as written on 2026-11-28 and amended
+since; the current list is "What remains" at the top):
 - repro 2, a closure kept in a global or a vec;
 - `closure-slot-ptr-void-param-sinks`'s closure, pushed into a vec and stored
   in a struct;
@@ -838,6 +902,7 @@ its `let` into whatever it escapes to.
    returned, one stored -- would need a counted cell.
 3. A closure stored in a vec or a global (repro 2) needs the container to
    own its elements, which is a container-ownership question, not this one.
+   Planned: [owned-containers-plan](../upcoming/owned-containers-plan.md).
 4. A generic call's result (`(Holder (ident f))`): done (2026-11-30) for a
    callee whose body IS the type-variable parameter (`call_hands_back_arg`).
    A callee that may hand back either of two arguments (`(if c x y)`), or
