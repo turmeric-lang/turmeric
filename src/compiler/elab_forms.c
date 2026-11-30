@@ -1184,8 +1184,10 @@ void elab_stamp_fnfield_param_mask(Elab *e, Binding *b, Binding **params,
  *   - binding i is a lambda literal, binding i+1 a by-value constructor call
  *     with `cap` in exactly one boxed closure field;
  *   - nothing is evaluated between them that could perform: the
- *     constructor's other arguments are names, literals or lambdas, so a
- *     multi-shot resume cannot run the constructor twice over one lambda;
+ *     constructor's other arguments are names, literals, lambdas or proven
+ *     pure (rt_expr_is_pure: arithmetic, a call of a function that computes
+ *     a value and touches nothing), so a multi-shot resume cannot run the
+ *     constructor twice over one lambda;
  *   - every other closure field of the constructor is fresh, so the struct
  *     really is the owner (else `cap` would have no owner at all);
  *   - `cap` is named nowhere else in the `let` -- not called, captured,
@@ -1421,7 +1423,7 @@ static void fnfield_decide_move(const FnfieldPendingMove *m) {
             at = fi;
             continue;
         }
-        if (!fnfield_move_pure_arg(a)) return;
+        if (!fnfield_move_pure_arg(a) && !rt_expr_is_pure(a)) return;
         if (elab_field_is_boxed_fnfield(ctor, fi) &&
             !fnfield_closure_is_fresh(a, NULL, 0, NULL, NULL))
             return;

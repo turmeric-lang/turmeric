@@ -1,0 +1,38 @@
+;; closure-stored-beyond-its-let-has-no-owner: a `let`-bound lambda is moved
+;; into the struct the next binding builds when nothing evaluated between the
+;; two could perform -- a multi-shot resume would otherwise build two structs
+;; around one lambda.  The constructor's other arguments may be calls now when
+;; they are proven pure (rt_expr_is_pure): a function that computes a value
+;; and touches nothing, arithmetic, a recursive one, an `if` over them.  The
+;; struct's last owner frees the lambda -- `main`'s binders here.  A call that
+;; prints, or an indirect one, is not proven pure and is still refused
+;; (closure-move-refused).  Leak-checked.
+(defstruct Holder [run : (fn [int] int)  tag : int])
+(defstruct Named [run : (fn [int] int)  name : cstr  tag : int])
+(defn keep [h : Holder] : Holder h)
+(defn side [] : int 7)
+(defn sq [n : int] : int (* n n))
+(defn fact [n : int] : int (if (< n 2) 1 (* n (fact (- n 1)))))
+(defn called [k : int] : Holder
+  (let [cap (fn [x : int] : int (- x k))
+        h   (Holder cap (side))]
+    (keep h)))
+(defn arith [k : int] : Holder
+  (let [cap (fn [x : int] : int (+ x k))
+        h   (Holder cap (+ (sq k) (fact 4)))]
+    h))
+(defn named [k : int] : Named
+  (let [cap (fn [x : int] : int (* x k))
+        h   (Named cap "n" (if (> k 2) (sq k) 0))]
+    h))
+(defn main [] : int
+  (let [a (called 5)
+        b (arith 2)
+        c (named 3)]
+    (println ((.run a) 10))
+    (println (.tag a))
+    (println ((.run b) 10))
+    (println (.tag b))
+    (println ((.run c) 10))
+    (println (.tag c)))
+  0)

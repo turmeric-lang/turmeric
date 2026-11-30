@@ -1,5 +1,36 @@
 # A closure stored where it outlives its `let` is never freed
 
+**A move past a pure call, 2026-11-30 (later again).** The move into the
+next binding's struct needs nothing between the two to be able to perform:
+a multi-shot resume would build two structs around one lambda, a double
+free. That used to mean the constructor's other arguments were names,
+literals or lambdas, so `(Holder cap (side))` and `(Holder cap (+ k 1))`
+leaked. An argument proven pure is accepted now. The purity walk the
+refinement checker already had (`rt_expr_is_pure`, `src/compiler/elab_fns.c`)
+proves it: arithmetic, an `if`, a call of a function that computes a value
+and touches nothing. A `perform` there is impure, and a form the walk does
+not model reads as not pure.
+
+A call that prints, or any inline C, stays refused. Inline C cannot perform,
+but `call/cc` is inline C, and re-entering a continuation captured in that
+argument would rebuild the struct. An indirect call stays refused too: it
+could reach a `perform`.
+
+In a unit that declares an effect, a constructor argument holding a call is
+hoisted into a `let` first (effect-row-lost-through-a-constructor-argument),
+and that hid the lambda from the move. A proven-pure argument cannot
+perform, so a constructor's is no longer hoisted
+(`elab_hoist_control_operands`, `src/compiler/elab_call.c`). The purity walk
+is asked only of constructor arguments.
+
+`tests/fixtures/closure-moved-past-pure-call` and `-cps` pin it
+(leak-checked; 72 B in 3 and 96 B in 4 allocations on the previous commit).
+`closure-move-refused`'s `called` now passes a call that prints, and `via`
+passes an indirect one; both are still refused. One other fixture emits
+different C: `cps-match-carrier-sum-struct-payload`'s `(PO (mk-str) 7 1)`
+no longer binds `(mk-str)`, which is `(:: 0 Str)`, to a hoist temp. No
+turmeric-spices file changes.
+
 **A moved lambda that is also called, 2026-11-30 (later still).** The move
 into the next binding's struct required the lambda to be named nowhere else
 in its `let`. A direct call `(cap x)` after the struct is built is allowed
@@ -255,7 +286,8 @@ The move is refused, and the lambda still leaks, when:
 - another closure field of the struct is borrowed, since the struct would
   then free that one too;
 - something evaluated between the two could perform, since a multi-shot
-  resume would build two structs around one lambda.
+  resume would build two structs around one lambda (a call proven pure is
+  accepted since 2026-11-30: above).
 
 `tests/fixtures/closure-move-refused` pins those (known-leak); a wrong move
 there is a double free.
@@ -370,10 +402,13 @@ its `let` into whatever it escapes to.
 ## Fix directions
 
 1. ~~**Move a closure into the struct that takes it.**~~ Done for the
-   adjacent-binding shape (above). It could widen: a constructor further
-   down the `let`, or one whose other arguments are calls, needs a "nothing
-   between could perform" check that does not exist yet. A conditional
-   constructor would then leak on the branch not taken.
+   adjacent-binding shape (above). Other arguments that are calls are
+   accepted when proven pure (2026-11-30, `rt_expr_is_pure`). It could widen
+   to a constructor further down the `let`, which needs the same "nothing
+   between could perform" answer for every binding in between. A conditional
+   constructor would then leak on the branch not taken. A "cannot perform"
+   walk weaker than purity would also let a call that prints through. It
+   would have to keep inline C out, since `call/cc` is inline C.
 2. ~~**Let a lambda's env own a struct it captures.**~~ Done (above) for a
    capture bound right before the lambda. A `^mut` cell a returned lambda
    captures is still never freed: its owner is the cell machinery

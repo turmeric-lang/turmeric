@@ -1357,6 +1357,10 @@ static RtPurity rt_classify_binding_top(Binding *b) {
 bool rt_binding_is_pure(Binding *b) {
     return rt_classify_binding_top(b) == RT_P_PURE;
 }
+bool rt_expr_is_pure(const Expr *x) {
+    RtPureCtx c = { { 0 }, 0, UINT32_MAX, RT_PURE_MAX_NODES, false, false };
+    return rt_classify_expr(&c, x) == RT_P_PURE;
+}
 
 /* CT1/RT: does evaluating this elaborated predicate DO something observable?
  * Only a proven effect counts -- an unrecognised form answers false, so a

@@ -849,10 +849,20 @@ Expr *elab_hoist_control_operands(Elab *e, Expr *node) {
     bool lazy_op = node->kind == EX_DYN_OP && node->as.dyn_op_.op &&
                    (strcmp(node->as.dyn_op_.op->name, "and") == 0 ||
                     strcmp(node->as.dyn_op_.op->name, "or")  == 0);
+    /* closure-stored-beyond-its-let-has-no-owner: a constructor's argument
+     * that is proven pure (rt_expr_is_pure: it computes a value and touches
+     * nothing, so it performs nothing) is not a call that needs the hoist.
+     * Hoisted, `(Holder cap (side))` became `(let [t (side)] (Holder cap t))`,
+     * which hid from the move into the struct that the struct holds `cap`.
+     * Asked of constructor arguments only, which is where that matters, so
+     * the purity walk does not run for every operand of every dynamic node.
+     * A callee whose body is not elaborated yet reads as not pure. */
+    bool ctor_node = node->kind == EX_CALL && node->as.call_.ctor;
     #define SAFFRON_HOIST_OPERAND(OP)                                          \
         ((OP) && (cps_expr_uses_control(OP)                                    \
                   || (!lazy_op && e->unit_has_user_effect                       \
-                      && saffron_operand_has_call(OP))))
+                      && saffron_operand_has_call(OP)                           \
+                      && !(ctor_node && rt_expr_is_pure(OP)))))
     /* compiled-args-not-evaluated-left-to-right: the hoisted operands run in
      * a `let` BEFORE the node, so an earlier operand left in place would be
      * read after them -- `(P counter (bump))` built P from the counter bump

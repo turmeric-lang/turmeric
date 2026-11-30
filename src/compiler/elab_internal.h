@@ -1722,6 +1722,10 @@ void rf_resolve_reflect_sites(Elab *e);
 void rf_stamp_reflect_site_eager(Elab *e, Binding *fn);
 /* The purity walk's verdict, exported for the totality gate (elab_fns.c). */
 bool rt_binding_is_pure(Binding *b);
+/* The same walk over one expression: proven to compute a value and touch
+ * nothing -- in particular it performs no effect (closure-stored-beyond-its-
+ * let-has-no-owner's move reads it).  UNKNOWN reads as "no". */
+bool rt_expr_is_pure(const Expr *x);
 
 /* Record a `#reads`-annotated function for the deferred verification pass. */
 void rf_note_reads_site(Elab *e, Binding *fn, Binding **params,
