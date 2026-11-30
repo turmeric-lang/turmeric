@@ -1505,6 +1505,144 @@ bool call_hands_back_arg(const Expr *c, uint32_t *idx) {
     return false;
 }
 
+/* closure-stored-beyond-its-let-has-no-owner (fix direction 4, wider, for the
+ * escape walk only): the type-variable parameters of `c`'s callee that its
+ * body names ONLY as a bare value in a tail position.  `(if c a b)` hands
+ * back `a` or `b`; `(do (log 1) x)` hands back `x`.  The call's value is one
+ * of those words, or something else, and the callee keeps none of them.
+ *
+ * That is enough for an alias: wherever the call's value goes, the argument
+ * may have gone.  It is NOT enough for ownership -- which argument came back
+ * is not known, and the callee may evaluate (and perform) other things -- so
+ * the freshness and move walks keep call_hands_back_arg.
+ *
+ * A tail is the body itself, the last item of a `do`, a branch of an `if`,
+ * the body of a `let`, an arm of a `match` (ascriptions peeled).  Any other
+ * mention of a parameter -- an argument, an init, a capture, a `set!`, a
+ * `return` -- drops it from the mask.  Bounded: a body of more than
+ * HANDBACK_MASK_BUDGET nodes answers 0. */
+#define HANDBACK_MASK_BUDGET 1024
+typedef struct {
+    const FnDef *fd;
+    uint32_t     cand;    /* the parameters that may be handed back */
+    uint32_t     tails;   /* ...seen as a bare tail value */
+    uint32_t     bad;     /* ...seen anywhere else */
+    int          budget;
+} HandbackMaskUd;
+static void hb_mask_bit(HandbackMaskUd *u, const Binding *b, uint32_t *into) {
+    for (uint32_t i = 0; b && i < u->fd->n_params && i < 32; i++)
+        if ((u->cand & (1u << i)) && u->fd->params[i] == b) *into |= 1u << i;
+}
+static bool hb_mask_other_visit(const Expr *x, void *ud) {
+    HandbackMaskUd *u = (HandbackMaskUd *)ud;
+    if (--u->budget < 0) return true;
+    switch (x->kind) {
+        case EX_VAR:
+            hb_mask_bit(u, x->as.var.binding, &u->bad);
+            return false;
+        case EX_CLOSURE: {
+            const struct Closure *c = x->as.closure_.closure;
+            for (uint32_t i = 0; c && i < c->n_captures; i++)
+                hb_mask_bit(u, c->captures[i], &u->bad);
+            return false;
+        }
+        case EX_FN_DEF: {
+            const struct Closure *c = x->as.fn_def_.fn ? x->as.fn_def_.fn->closure : NULL;
+            for (uint32_t i = 0; c && i < c->n_captures; i++)
+                hb_mask_bit(u, c->captures[i], &u->bad);
+            return false;
+        }
+        case EX_DEFER:
+            for (uint8_t i = 0; i < x->as.defer_.n_captures; i++)
+                hb_mask_bit(u, x->as.defer_.captures[i], &u->bad);
+            break;
+        case EX_INLINE_C: {
+            const InlineC *ic = x->as.inline_c_.inline_c;
+            for (uint8_t i = 0; ic && i < ic->n_captures; i++)
+                hb_mask_bit(u, ic->captures[i], &u->bad);
+            break;
+        }
+        case EX_SET:
+            hb_mask_bit(u, x->as.set_.target, &u->bad);
+            break;
+        default:
+            break;
+    }
+    return cps_visit_children(x, hb_mask_other_visit, ud);
+}
+static void hb_mask_tail(HandbackMaskUd *u, const Expr *x, int depth) {
+    if (!x || u->budget < 0) return;
+    if (depth > 64) { (void)hb_mask_other_visit(x, u); return; }
+    switch (x->kind) {
+        case EX_ASCRIBE:
+            u->budget--;
+            hb_mask_tail(u, x->as.ascribe_.inner, depth + 1);
+            return;
+        case EX_VAR:
+            u->budget--;
+            hb_mask_bit(u, x->as.var.binding, &u->tails);
+            return;
+        case EX_DO:
+            u->budget--;
+            if (x->as.do_.n == 0) return;
+            for (uint32_t i = 0; i + 1 < x->as.do_.n; i++)
+                (void)hb_mask_other_visit(x->as.do_.items[i], u);
+            hb_mask_tail(u, x->as.do_.items[x->as.do_.n - 1], depth + 1);
+            return;
+        case EX_IF:
+            u->budget--;
+            (void)hb_mask_other_visit(x->as.if_.cond, u);
+            hb_mask_tail(u, x->as.if_.then_, depth + 1);
+            hb_mask_tail(u, x->as.if_.else_or_null, depth + 1);
+            return;
+        case EX_LET:
+            u->budget--;
+            for (uint32_t i = 0; i < x->as.let_.n; i++)
+                if (x->as.let_.bindings[i].init)
+                    (void)hb_mask_other_visit(x->as.let_.bindings[i].init, u);
+            hb_mask_tail(u, x->as.let_.body, depth + 1);
+            return;
+        case EX_MATCH:
+            u->budget--;
+            if (x->as.match_.scrutinee)
+                (void)hb_mask_other_visit(x->as.match_.scrutinee, u);
+            for (uint32_t i = 0; i < x->as.match_.n_arms; i++) {
+                if (x->as.match_.arms[i].guard)
+                    (void)hb_mask_other_visit(x->as.match_.arms[i].guard, u);
+                hb_mask_tail(u, x->as.match_.arms[i].body, depth + 1);
+            }
+            return;
+        default:
+            (void)hb_mask_other_visit(x, u);
+            return;
+    }
+}
+static uint32_t call_hands_back_mask(const Expr *c) {
+    while (c && c->kind == EX_ASCRIBE) c = c->as.ascribe_.inner;
+    if (!c || c->kind != EX_CALL || c->as.call_.ctor || c->as.call_.fn_expr ||
+        c->as.call_.dict_arg || !call_dispatch_is_static(c))
+        return 0;
+    const Binding *fb = c->as.call_.fn_binding;
+    if (!fb || !fb->is_global || fb->body_is_inline_c || fb->type.kind != TY_FN ||
+        fb->type.as.fn.is_variadic)
+        return 0;
+    const FnDef *fd = fb->source_fn_def;
+    if (!fd || !fd->body || !fd->params || fd->n_params != c->as.call_.n_args ||
+        fd->n_params > 32)
+        return 0;
+    HandbackMaskUd u = { fd, 0, 0, 0, HANDBACK_MASK_BUDGET };
+    for (uint32_t i = 0; i < fd->n_params; i++) {
+        const Binding *p = fd->params[i];
+        if (p && p->type.kind == TY_TYVAR && !p->is_mut && !p->is_mut_cell &&
+            !p->is_fat && !p->is_poly_fn)
+            u.cand |= 1u << i;
+    }
+    if (!u.cand) return 0;
+    hb_mask_tail(&u, fd->body, 0);
+    if (u.budget < 0) return 0;
+    return u.tails & ~u.bad;
+}
+
 /* `c` hands back argument `hi` (call_hands_back_arg), and none of its other
  * arguments can carry `b`'s word anywhere: each is a literal or a variable
  * that is no alias.  The walk then skips the whole call where it would skip
@@ -1532,15 +1670,27 @@ static bool esc_handback_rest_clear(const EscAlias *a, const Expr *c, uint32_t h
 
 /* Does `x` evaluate to `b`'s closure word: `b`, a closure alias, or a
  * closure field of a struct alias (wraps peeled), or one of those handed
- * back by a call (call_hands_back_arg)? */
+ * back by a call (call_hands_back_arg)?  "May evaluate to" is enough -- each
+ * caller treats a yes as "this is `b`, wherever it goes" -- so a call that
+ * hands back one of several arguments counts when the one naming `b` does
+ * (call_hands_back_mask); the others must be clear as for a single one. */
 static bool esc_alias_names_b(const EscAlias *a, const Expr *x) {
     x = esc_peel_wraps(x);
     for (int d = 0; x && d < 16; d++) {
+        if (x->kind != EX_CALL) break;
         uint32_t hi = 0;
-        if (x->kind != EX_CALL || !call_hands_back_arg(x, &hi) ||
-            !esc_handback_rest_clear(a, x, hi))
-            break;
-        x = esc_peel_wraps(x->as.call_.args[hi]);
+        if (call_hands_back_arg(x, &hi)) {
+            if (!esc_handback_rest_clear(a, x, hi)) break;
+            x = esc_peel_wraps(x->as.call_.args[hi]);
+            continue;
+        }
+        uint32_t m = call_hands_back_mask(x);
+        const Expr *c = esc_peel_wraps(x);
+        for (uint32_t i = 0; m && c && i < c->as.call_.n_args && i < 32; i++)
+            if ((m & (1u << i)) && esc_handback_rest_clear(a, c, i) &&
+                esc_alias_names_b(a, c->as.call_.args[i]))
+                return true;
+        break;
     }
     if (!x) return false;
     if (x->kind == EX_VAR) return esc_alias_is_cl(a, x->as.var.binding);

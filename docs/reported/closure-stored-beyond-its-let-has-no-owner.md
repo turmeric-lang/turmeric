@@ -1,5 +1,33 @@
 # A closure stored where it outlives its `let` is never freed
 
+**A call that hands back one of its arguments, 2026-11-30 (later again).**
+`(Holder (pick f g c) 1)` with `pick`'s body `(if c a b)` leaked both
+lambdas even when the struct stayed in its `let`. The escape walk now treats
+such a call's value as another name for each argument it may hand back
+(`call_hands_back_mask`, `src/compiler/emit_core.c`). Those are the
+type-variable parameters the body names only as a bare value in a tail
+position: the body itself, a `do`'s last item, a branch of an `if`, a
+`let`'s body, a `match` arm. Any other mention drops the parameter: an
+argument, an init, a capture, a `set!`. The callee keeps none of them, and
+wherever the call's value goes, each may have gone. That covers a struct
+built around the call, a call head `((pick f g c) 3)`, and a `let` bound to
+it. Other work in the body (`(do (println 1) x)`) does not matter to the
+alias.
+
+Only the escape walk reads it. Ownership still needs `call_hands_back_arg`:
+which argument came back is unknown, and the callee may perform. So a
+struct around such a call owns neither lambda, and when the struct leaves,
+both leak.
+
+`tests/fixtures/closure-handed-back-by-either-argument` (leak-checked; 312
+B in 13 allocations on the previous commit) and `-cps` (a multi-shot
+handler; 96 B in 4) pin it. `-kept` (known-leak) holds what is not freed: a
+struct that leaves holding one of two lambdas, and a callee that binds its
+parameter to a local first. As on any call the walk looks through, the
+other arguments must be names or literals. A `perform` written among them
+is not looked through, so the fixture binds it first. No fixture's emitted
+C changes otherwise, and no turmeric-spices file does.
+
 **A move past a pure call, 2026-11-30 (later again).** The move into the
 next binding's struct needs nothing between the two to be able to perform:
 a multi-shot resume would build two structs around one lambda, a double
@@ -138,9 +166,10 @@ non-retaining now, so the caller frees what it passed.
 
 Still not followed:
 
-- a callee that does more than hand its argument back: `(if c x y)` may hand
-  back either one, `(do (log x) x)` evaluates something else, and a concrete
-  `(fn ...)` parameter may be re-packed into a box;
+- for ownership, a callee that does more than hand its argument back:
+  `(if c x y)` may hand back either one, and `(do (log x) x)` evaluates
+  something else (the escape walk follows both shapes since later the same
+  day, above). A concrete `(fn ...)` parameter may be re-packed into a box;
 - a callee whose body is not elaborated yet when the caller is (mutual
   recursion), which answers no.
 
@@ -296,8 +325,10 @@ there is a double free.
 - repro 2, a closure kept in a global or a vec;
 - `closure-slot-ptr-void-param-sinks`'s closure, pushed into a vec and stored
   in a struct;
-- a generic call's result, when the callee does more than hand its argument
-  back (a callee that does only that is followed since 2026-11-30);
+- a generic call's result that leaves the `let`, when the callee does more
+  than hand its argument back: nothing owns it (since 2026-11-30, a callee
+  that does only that is followed, and one that hands back one of its
+  arguments is an alias for the escape walk);
 - an owner struct whose copy is kept in a global, when that global is then
   overwritten (the copy is reachable until then; a global's initial value is
   no longer a leak, above);
@@ -373,9 +404,12 @@ Two more shapes:
   (24 B). `main` freed it through the struct with nothing proving the struct
   was its last holder; since fnfield-struct-binder-frees-borrowed-closure it
   leaks.
-- **A closure a generic call hands back**, `(Holder (pick f g c))`. The walk
-  does not know whether `pick` returned its argument or something new. (A
-  callee whose body is its parameter, `ident`, is followed since 2026-11-30.)
+- **A closure a generic call hands back**, `(Holder (pick f g c))`. The
+  struct does not know whether `pick` returned its argument or something
+  new, so it owns neither. (Since 2026-11-30, a callee whose body is its
+  parameter, `ident`, is followed. So is, for the escape walk, one that
+  hands back one of its arguments: a struct that stays in its `let` lets
+  both lambdas be freed by their own `let`s.)
 
 A constructor function whose body contains inline C (which can keep its
 closure parameter by its C name) is not trusted either. A closure passed to
@@ -418,13 +452,14 @@ its `let` into whatever it escapes to.
    own its elements, which is a container-ownership question, not this one.
 4. A generic call's result (`(Holder (ident f))`): done (2026-11-30) for a
    callee whose body IS the type-variable parameter (`call_hands_back_arg`).
-   Wider would be a callee that hands back parameter i on every path and
-   names it nowhere else -- `(do (log x) x)` -- which also needs "nothing
-   else it evaluates can perform" before a move may look through it. A
-   callee that may hand back either of two arguments (`(if c x y)`) can only
-   ever be an alias of both in the escape walk (the struct is then the owner
-   of neither); `resalias_fnfield_param_mask` already answers that for a
-   struct argument.
+   A callee that may hand back either of two arguments (`(if c x y)`), or
+   evaluates something else first (`(do (log 1) x)`), is an alias of each
+   in the escape walk since the same day (`call_hands_back_mask`); the
+   struct is then the owner of neither. For ownership through
+   `(do (log 1) x)`, a move or a fresh lambda would also need "nothing else
+   it evaluates can perform" (the purity walk the move now uses could
+   answer it). `resalias_fnfield_param_mask` answers the alias question for
+   a struct argument.
 5. **A parameter the callee CONSUMES** (repro 4; not started). Today a
    fn-typed parameter is either non-retaining
    (`Binding.nonretain_param_mask`: the caller frees what it passed once the

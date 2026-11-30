@@ -1,0 +1,25 @@
+;; closure-stored-beyond-its-let-has-no-owner (fix direction 4), on the CPS
+;; path: a generic call that hands back one of its arguments, in a `let` that
+;; performs under a multi-shot handler.  Each lambda is freed once, after both
+;; resumes, by its own `let`'s reap.  The perform is bound before the call:
+;; one written among the call's arguments is evaluated with it, which the
+;; escape walk does not look through.  Leak-checked.
+(defstruct Holder [run : (fn [int] int)  tag : int])
+(defeffect Pick [] : bool)
+(defn pick [T] [a : T b : T c : bool] : T (if c a b))
+(defn both [k : int] : int
+  (let [f (fn [x : int] : int (+ x k))
+        g (fn [x : int] : int (* x k))
+        c (perform (Pick))
+        h (Holder (pick f g c) 1)]
+    ((.run h) 10)))
+(defn head [k : int] : int
+  (let [f (fn [x : int] : int (+ x k 1))
+        g (fn [x : int] : int (* x k 2))
+        c (perform (Pick))]
+    ((pick f g c) 3)))
+(defn main [] : int
+  (do
+    (println (handle (both 2) (Pick [] ^multishot k) (+ (resume k true) (resume k false))))
+    (println (handle (head 3) (Pick [] ^multishot k) (+ (resume k true) (resume k false))))
+    0))

@@ -1,0 +1,44 @@
+;; closure-stored-beyond-its-let-has-no-owner (fix direction 4): a generic
+;; call that hands back ONE OF its arguments -- `pick`'s body is `(if c a b)`,
+;; `either`'s a `match` over two, `tap`'s evaluates something first -- keeps
+;; neither, so for the escape walk its result is another name for each
+;; (call_hands_back_mask).  Where the result stays in its `let`, every lambda
+;; passed is freed by its own `let`: in a struct, as a call head, as a
+;; let-bound alias.  Leak-checked; the shapes that still leak are in
+;; closure-handed-back-by-either-argument-kept.
+(defstruct Holder [run : (fn [int] int)  tag : int])
+(defn pick [T] [a : T b : T c : bool] : T (if c a b))
+(defn tap [T] [x : T] : T (do (println 1) x))
+(defn either [T] [a : T b : T n : int] : T
+  (let [m (* n 2)]
+    (match (> m 4)
+      true  a
+      false b)))
+(defn both [k : int c : bool] : int
+  (let [f (fn [x : int] : int (+ x k))
+        g (fn [x : int] : int (* x k))
+        h (Holder (pick f g c) 1)]
+    ((.run h) 10)))
+(defn head [k : int c : bool] : int
+  (let [f (fn [x : int] : int (+ x k 1))
+        g (fn [x : int] : int (* x k 2))]
+    ((pick f g c) 3)))
+(defn aliased [k : int n : int] : int
+  (let [f (fn [x : int] : int (+ x k 2))
+        g (fn [x : int] : int (* x k 3))
+        r (either f g n)]
+    (r 4)))
+(defn tapped [k : int] : int
+  (let [f (fn [x : int] : int (- x k))
+        h (Holder (tap f) 2)]
+    ((.run h) 5)))
+(defn main [] : int
+  (do
+    (println (both 2 true))
+    (println (both 2 false))
+    (println (head 3 true))
+    (println (head 3 false))
+    (println (aliased 4 1))
+    (println (aliased 4 9))
+    (println (tapped 6))
+    0))

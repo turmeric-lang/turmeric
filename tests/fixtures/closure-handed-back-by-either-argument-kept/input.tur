@@ -1,0 +1,25 @@
+;; closure-stored-beyond-its-let-has-no-owner (fix direction 4): what a call
+;; handing back one of its arguments does NOT free.  `out` hands its struct
+;; back, so neither lambda may be freed by its own `let` -- the struct holds
+;; one of them and does not own it, so both leak; a wrong free would be a
+;; use-after-free when `main` calls through the struct.  `dup` binds its
+;; parameter to a local before handing it back, which is not followed.  See
+;; known-leak.
+(defstruct Holder [run : (fn [int] int)  tag : int])
+(defn pick [T] [a : T b : T c : bool] : T (if c a b))
+(defn dup [T] [a : T] : T (let [y a] y))
+(defn out [k : int c : bool] : Holder
+  (let [f (fn [x : int] : int (+ x k 100))
+        g (fn [x : int] : int (* x k 100))]
+    (Holder (pick f g c) 1)))
+(defn duped [k : int] : int
+  (let [f (fn [x : int] : int (+ x k 7))
+        h (Holder (dup f) 3)]
+    ((.run h) 1)))
+(defn main [] : int
+  (let [o (out 2 true)
+        p (out 2 false)]
+    (println ((.run o) 1))
+    (println ((.run p) 1))
+    (println (duped 1)))
+  0)
