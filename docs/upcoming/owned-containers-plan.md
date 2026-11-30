@@ -4,8 +4,10 @@
 > push moves the value in, a read borrows, a container local is dropped at
 > scope exit); a violation is an error, not a warning (the language is still
 > beta); the same rules should apply to the other containers, not only
-> `Vec`; and phase P1 does not ship on its own, it goes under the flag with
-> the rest. The open questions at the end are not settled.
+> `Vec`; phase P1 does not ship on its own, it goes under the flag with the
+> rest; a consuming parameter is written `^own`; and sharing an element is
+> done with `rc<T>`, with nothing new at first. The open questions at the end
+> are not settled.
 
 This plan is where two open reports end:
 
@@ -89,12 +91,46 @@ caller still owns, a global, another container's element.
 ```
 
 The refusal names the two ways out: move the value (use it once), or share it
-(`rc<T>`, which a container already counts).
+with `rc<T>`.
+
+**Sharing is `rc<T>`, and nothing else at first** (decided 2026-11-30). The
+element type becomes `rc<(fn [int] int)>`, each holder pushes its own
+`(rc/clone r)`, and a call unwraps with `rc-payload`. A container already
+counts `rc` elements (bit 1 of `owned`), so P2 needs no new runtime work. A
+`share` on closures themselves, which would keep the element type a plain
+`(fn ...)`, needs every shared env to carry a count and is not part of this
+plan. The refused-site count from the flag run says whether it is wanted
+later; adding it would not change the rules. Cloning a closure is not
+sharing: a captured `^mut` cell would stop being shared.
+
+#### `^own`: a parameter that takes ownership
 
 The stdlib primitives are inline C, so the compiler cannot infer that they
-take ownership. Their signatures have to say so. That is a **declared
-consuming parameter**: the same idea as the inferred consume mask in the
-closure report's fix direction 5, written down instead of derived.
+take ownership. Their signatures say so with `^own` (decided 2026-11-30):
+
+```turmeric
+(defn vec-push! [A] [v : (Vec A) ^own val : A] ...)
+```
+
+- **It is the mirror of `^borrow`.** `^borrow` says the callee never owns
+  the value and the caller keeps it; `^own` says the callee takes it and
+  the caller may not use it again.
+- **Nothing is written at the call.** A use after the call is the existing
+  use-after-move error (TUR-E0201).
+- **It takes ownership only when there is some to take.** `^own val : A`
+  with `A` an `int` is still a copy.
+- **A Turmeric body is checked; inline C is trusted.** A Turmeric function
+  that declares `^own` must hand the parameter on, store it, return it or
+  drop it on every path, as a `^borrow` one is checked not to keep it. An
+  inline-C body is taken at its word, as `#reads` is.
+- **Declared at the leaves, inferred above them.** A function that passes
+  its parameter to an `^own` slot consumes it too, with no annotation:
+  `(defn add [A] [v : (Vec A) x : A] (vec-push! v x))` is inferred to
+  consume `x`. That inference is the consume mask of the closure report's
+  fix direction 5, which now has declared leaves to start from.
+- **An unannotated parameter keeps today's meaning.** Flipping the default
+  for every function that takes a closure, or making closures `^affine`,
+  were the alternatives; both change far more code than containers do.
 
 ### R2. A read borrows
 
@@ -223,8 +259,6 @@ Each phase lands with a leak-checked fixture for what it frees and an
    or another thread is calling through it. The choices are to defer the
    drop, to count such values, or to require `rc<T>` for a global that is
    reassigned. The move-in and borrow-out rules apply either way.
-2. **How a consuming parameter is written**, and how an explicit share is
-   written at a push.
-3. **Does the call-head read stay as it is?** `((vec-get v 0) x)` borrows for
+2. **Does the call-head read stay as it is?** `((vec-get v 0) x)` borrows for
    the length of one call and is the common spelling. It should need no
    annotation.
