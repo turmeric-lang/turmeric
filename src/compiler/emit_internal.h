@@ -2181,6 +2181,9 @@ void emit_set_escape_walk_program(const Expr *program);
  * body: kept nowhere once it returns.  Emission only; adds to the elaborator's
  * nonretain_param_mask, never contradicts it. */
 bool emit_param_spawn_settled_nonretain(const Binding *fb, uint32_t i);
+/* emit_core.c: does static call `c` hand back its argument `*idx` itself --
+ * a callee whose body is that type-variable parameter, `(defn ident [x] x)`? */
+bool call_hands_back_arg(const Expr *c, uint32_t *idx);
 
 /* closure-returning-affine-capture-drops-it-twice (emit_core.c). */
 bool type_is_plain_data(const Type *t);

@@ -3043,6 +3043,20 @@ static bool let_binding_env_freeable(const Expr *e, uint32_t idx) {
     const Expr *init = e->as.let_.bindings[idx].init;
     const Binding *b = e->as.let_.bindings[idx].binding;
     if (!init || !b) return false;
+    /* closure-stored-beyond-its-let-has-no-owner: `(let [g (ident (fn ...))]
+     * ...)` binds the lambda's own word (call_hands_back_arg), exactly as
+     * `(let [g (fn ...)] ...)` does.  The call's other arguments cannot hold
+     * a lambda written in its handed-back slot. */
+    for (int d = 0; d < 16; d++) {
+        const Expr *h = init;
+        while (h && h->kind == EX_ASCRIBE) h = h->as.ascribe_.inner;
+        uint32_t hi = 0;
+        if (!h || !call_hands_back_arg(h, &hi)) break;
+        const Expr *a = h->as.call_.args[hi];
+        while (a && a->kind == EX_ASCRIBE) a = a->as.ascribe_.inner;
+        if (!a || (a->kind != EX_CLOSURE && a->kind != EX_CALL)) break;
+        init = a;
+    }
     {
         const Expr *j = init;
         while (j && j->kind == EX_ASCRIBE) j = j->as.ascribe_.inner;

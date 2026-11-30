@@ -11,6 +11,7 @@
 #include "cps.h"          /* cps_expr_uses_control -- the control-widen hoist */
 bool sum_box_reader_name(const char *nm);  /* emit_core.c; see emit_internal.h */
 bool expr_is_fresh_any_closure(const Expr *x);  /* emit_core.c; see emit_internal.h */
+bool call_hands_back_arg(const Expr *c, uint32_t *idx);  /* emit_core.c; see emit_internal.h */
 #include "experiments.h"  /* Slice 3 (constrained-hkt-forall): hkt-hrt gate */
 #include "mono_specs.h"   /* VBM1 (van-laarhoven-monomorphization): spec registry */
 
@@ -701,7 +702,7 @@ static bool saffron_operand_has_call(const Expr *op) {
      * seam for it to cross. */
     if (op->type.kind == TY_NIL) return false;
     switch (op->kind) {
-        case EX_CALL:
+        case EX_CALL: {
             /* effect-row-lost-through-a-constructor-argument: a CONSTRUCTOR call
              * is NOT a call for hoisting purposes.  It stores its
              * (independently-elaborated) argument values into a fresh aggregate
@@ -720,12 +721,20 @@ static bool saffron_operand_has_call(const Expr *op) {
              * errors/sized-return-claim-gadt-reject, on the INTERPRETED path
              * only -- `tur check` still reported it, which is why run.sh stayed
              * green and only run-turi.sh caught it). */
-            if (op->as.call_.ctor) {
+            /* closure-stored-beyond-its-let-has-no-owner: neither is a call
+             * that only hands its argument back (call_hands_back_arg,
+             * emit_core.c: the callee's body IS that parameter), so it cannot
+             * perform either.  Hoisted, `(Holder (ident f) 1)` became
+             * `(let [t (ident f)] (Holder t 1))`, which hid from the closure
+             * walks that the struct holds `f`, in every unit with an effect. */
+            uint32_t hi = 0;
+            if (op->as.call_.ctor || call_hands_back_arg(op, &hi)) {
                 for (uint32_t i = 0; i < op->as.call_.n_args; i++)
                     if (saffron_operand_has_call(op->as.call_.args[i])) return true;
                 return false;
             }
             return true;
+        }
         case EX_REINTERPRET:      return saffron_operand_has_call(op->as.reinterpret_.expr);
         case EX_ASCRIBE:      return saffron_operand_has_call(op->as.ascribe_.inner);
         case EX_UNION_INJECT: return saffron_operand_has_call(op->as.union_inject_.value);

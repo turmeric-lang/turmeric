@@ -17,6 +17,7 @@ bool expr_contains_inline_c_block(const Expr *e);
 bool closure_let_binding_escapes(const Expr *let, uint32_t idx);
 bool closure_let_binding_escapes_reaped(const Expr *let, uint32_t idx);
 bool closure_capture_can_be_owned(const Expr *let, uint32_t idx, const Expr *lam);
+bool call_hands_back_arg(const Expr *c, uint32_t *idx);
 
 /* ---- file-local helper forward declarations ---- */
 static Expr *elab_set_deref(Elab *e, const Form *call, const Form *deref_form);
@@ -668,6 +669,24 @@ static bool fnfield_use_visit(const Expr *x, void *ud) {
     return cps_visit_children(x, fnfield_use_visit, ud);
 }
 
+/* `x` with ascriptions and hand-back calls peeled (call_hands_back_arg,
+ * emit_core.c: `(ident f)` evaluates to `f`'s word): the expression whose
+ * word `x` evaluates to.  `*pure` is cleared when a peeled call has an
+ * argument besides the handed-back one that is not a name, a literal or a
+ * lambda (fnfield_move_pure_arg). */
+static bool fnfield_move_pure_arg(const Expr *a);
+static const Expr *fnfield_peel_handback(const Expr *x, bool *pure) {
+    for (int d = 0; x && d < 16; d++) {
+        while (x && x->kind == EX_ASCRIBE) x = x->as.ascribe_.inner;
+        uint32_t hi = 0;
+        if (!x || !call_hands_back_arg(x, &hi)) return x;
+        for (uint32_t i = 0; pure && i < x->as.call_.n_args; i++)
+            if (i != hi && !fnfield_move_pure_arg(x->as.call_.args[i])) *pure = false;
+        x = x->as.call_.args[hi];
+    }
+    return NULL;
+}
+
 static bool fnfield_closure_is_fresh(const Expr *a, Binding **params,
                                      uint32_t n_params, uint32_t *need,
                                      const Expr *fn_body) {
@@ -690,9 +709,17 @@ static bool fnfield_closure_is_fresh(const Expr *a, Binding **params,
                 if (!a->as.fn_to_fat_.inner_is_fat) return true;
                 a = a->as.fn_to_fat_.inner;
                 continue;
-            case EX_CALL:
+            case EX_CALL: {
+                /* closure-stored-beyond-its-let-has-no-owner: `(ident f)`
+                 * is `f`'s word, as fresh as `f` is. */
+                uint32_t hi = 0;
+                if (call_hands_back_arg(a, &hi)) {
+                    a = a->as.call_.args[hi];
+                    continue;
+                }
                 return !a->as.call_.ctor && a->as.call_.fn_binding &&
                        a->as.call_.fn_binding->returns_fresh_closure;
+            }
             case EX_VAR: {
                 /* The stamp walk: a closure PARAMETER stored in the result is
                  * the caller's argument, so the call is fresh when that is --
@@ -788,8 +815,7 @@ static bool fnfield_fresh_walk(const Expr *e, bool tail, Binding **params,
                     if (!elab_field_is_boxed_fnfield(ctor, fi)) continue;
                     /* closure-stored-beyond-its-let-has-no-owner: a lambda
                      * moved into THIS call is the call's own. */
-                    const Expr *mv = e->as.call_.args[fi];
-                    while (mv && mv->kind == EX_ASCRIBE) mv = mv->as.ascribe_.inner;
+                    const Expr *mv = fnfield_peel_handback(e->as.call_.args[fi], NULL);
                     if (mv && mv->kind == EX_VAR && mv->as.var.binding &&
                         mv->as.var.binding->fnfield_moved_into == e)
                         continue;
@@ -1165,7 +1191,7 @@ void elab_fnfield_note_moves(Elab *e, const Expr *let) {
         if (!ni || ni->kind != EX_CALL || !ni->as.call_.ctor) continue;
         bool names = false;
         for (uint32_t a = 0; a < ni->as.call_.n_args; a++) {
-            const Expr *av = fnfield_peel_ascribe(ni->as.call_.args[a]);
+            const Expr *av = fnfield_peel_handback(ni->as.call_.args[a], NULL);
             if (av && av->kind == EX_VAR && av->as.var.binding == cb) names = true;
         }
         if (!names) continue;
@@ -1303,9 +1329,14 @@ static void fnfield_decide_move(const FnfieldPendingMove *m) {
     uint32_t at = UINT32_MAX;
     for (uint32_t fi = 0; fi < ctor->n_fields; fi++) {
         const Expr *a = c->as.call_.args[fi];
-        const Expr *av = fnfield_peel_ascribe(a);
+        /* `(Holder (ident cap) 1)` puts `cap` in the field as `(Holder cap 1)`
+         * does (call_hands_back_arg); the call's other arguments must be as
+         * pure as the constructor's. */
+        bool pure = true;
+        const Expr *av = fnfield_peel_handback(a, &pure);
         if (av && av->kind == EX_VAR && av->as.var.binding == cb) {
-            if (at != UINT32_MAX || !elab_field_is_boxed_fnfield(ctor, fi)) return;
+            if (at != UINT32_MAX || !pure || !elab_field_is_boxed_fnfield(ctor, fi))
+                return;
             at = fi;
             continue;
         }

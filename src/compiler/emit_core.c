@@ -1460,10 +1460,88 @@ static bool esc_is_tail(const EscAlias *a, const Expr *x) {
     return false;
 }
 
+/* closure-stored-beyond-its-let-has-no-owner (fix direction 4): is `c` a
+ * static call that hands back its argument `*idx` itself?  The callee is a
+ * global Turmeric defn whose body IS its type-variable parameter i --
+ * `(defn ident [T] [x : T] : T x)` -- so the call's value is the very word
+ * that was passed: no box is minted, and the callee keeps nothing and
+ * evaluates nothing else.  A closure handed through it is then wherever the
+ * call's result goes, as `(Holder f 1)` puts `f` in the struct, and a lambda
+ * written there is as fresh as one written at the constructor.
+ *
+ * A parameter of a concrete fn type is not taken: the callee may re-pack it
+ * (an EX_POLY_TO_FAT mints a box), so its result need not be the argument's
+ * word.  A callee with inline C is not either (it is opaque).  Read from the
+ * callee's FnDef, so a call elaborated before its callee answers no, which
+ * costs a leak, never a free. */
+bool call_hands_back_arg(const Expr *c, uint32_t *idx) {
+    while (c && c->kind == EX_ASCRIBE) c = c->as.ascribe_.inner;
+    if (!c || c->kind != EX_CALL || c->as.call_.ctor || c->as.call_.fn_expr ||
+        c->as.call_.dict_arg || !call_dispatch_is_static(c))
+        return false;
+    const Binding *fb = c->as.call_.fn_binding;
+    if (!fb || !fb->is_global || fb->body_is_inline_c || fb->type.kind != TY_FN ||
+        fb->type.as.fn.is_variadic)
+        return false;
+    const FnDef *fd = fb->source_fn_def;
+    if (!fd || !fd->body || !fd->params || fd->n_params != c->as.call_.n_args)
+        return false;
+    const Expr *x = fd->body;
+    for (int d = 0; x && d < 16; d++) {
+        if (x->kind == EX_ASCRIBE) x = x->as.ascribe_.inner;
+        else if (x->kind == EX_DO && x->as.do_.n == 1) x = x->as.do_.items[0];
+        else break;
+    }
+    if (!x || x->kind != EX_VAR || !x->as.var.binding) return false;
+    for (uint32_t i = 0; i < fd->n_params; i++) {
+        const Binding *p = fd->params[i];
+        if (!p || p != x->as.var.binding) continue;
+        if (p->type.kind != TY_TYVAR || p->is_mut || p->is_mut_cell || p->is_fat ||
+            p->is_poly_fn)
+            return false;
+        *idx = i;
+        return true;
+    }
+    return false;
+}
+
+/* `c` hands back argument `hi` (call_hands_back_arg), and none of its other
+ * arguments can carry `b`'s word anywhere: each is a literal or a variable
+ * that is no alias.  The walk then skips the whole call where it would skip
+ * a bare `b`, so it must have nothing else in it to see. */
+static bool esc_handback_rest_clear(const EscAlias *a, const Expr *c, uint32_t hi) {
+    while (c && c->kind == EX_ASCRIBE) c = c->as.ascribe_.inner;
+    for (uint32_t i = 0; i < c->as.call_.n_args; i++) {
+        if (i == hi) continue;
+        const Expr *x = c->as.call_.args[i];
+        while (x && x->kind == EX_ASCRIBE) x = x->as.ascribe_.inner;
+        if (!x) return false;
+        switch (x->kind) {
+            case EX_NIL_LIT: case EX_BOOL_LIT: case EX_INT_LIT: case EX_FLOAT_LIT:
+            case EX_CSTR_LIT: case EX_SYM_LIT:
+                continue;
+            case EX_VAR:
+                if (!x->as.var.binding || esc_alias_any(a, x->as.var.binding)) return false;
+                continue;
+            default:
+                return false;
+        }
+    }
+    return true;
+}
+
 /* Does `x` evaluate to `b`'s closure word: `b`, a closure alias, or a
- * closure field of a struct alias (wraps peeled)? */
+ * closure field of a struct alias (wraps peeled), or one of those handed
+ * back by a call (call_hands_back_arg)? */
 static bool esc_alias_names_b(const EscAlias *a, const Expr *x) {
     x = esc_peel_wraps(x);
+    for (int d = 0; x && d < 16; d++) {
+        uint32_t hi = 0;
+        if (x->kind != EX_CALL || !call_hands_back_arg(x, &hi) ||
+            !esc_handback_rest_clear(a, x, hi))
+            break;
+        x = esc_peel_wraps(x->as.call_.args[hi]);
+    }
     if (!x) return false;
     if (x->kind == EX_VAR) return esc_alias_is_cl(a, x->as.var.binding);
     bool is_fn = false;
@@ -2116,6 +2194,14 @@ static bool binding_escapes_impl_x(const Expr *e, const Binding *b,
                                 al.cl[al.n_cl++] = lb;
                                 continue;
                             }
+                        }
+                        /* `(let [g (ident f)] ...)`: the call hands `b`'s
+                         * word back (call_hands_back_arg), so `g` is another
+                         * name for it. */
+                        if (pv && pv->kind == EX_CALL && al.n_cl < ESC_MAX_ALIAS &&
+                            lb->type.kind == TY_FN && esc_alias_names_b(&al, pv)) {
+                            al.cl[al.n_cl++] = lb;
+                            continue;
                         }
                         if (al.n_st > 0 && al.n_cl < ESC_MAX_ALIAS) {
                             bool is_fn = false;

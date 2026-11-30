@@ -1,5 +1,67 @@
 # A closure stored where it outlives its `let` is never freed
 
+**Narrowed again 2026-11-30: a closure a generic call hands back.**
+`(Holder (ident f) 1)` puts `f` in the struct exactly as `(Holder f 1)`
+does when `ident`'s body IS its type-variable parameter --
+`(defn ident [T] [x : T] : T x)`. The call's value is then the very word
+passed: no box is minted, and the callee keeps nothing and evaluates nothing
+else (`call_hands_back_arg`, `src/compiler/emit_core.c`). Each place that
+asks where a closure went now looks through such a call:
+
+- the escape walk (`esc_alias_names_b`; a `let` bound to the call is an
+  alias);
+- the struct's "did it mint this closure" check (`fnfield_closure_is_fresh`);
+- the move into the next binding's struct (`fnfield_decide_move`);
+- a `let`'s own free of `(let [g (ident (fn ...))] ...)`;
+- a factory whose tail is `(ident (fn ...))`.
+
+So the closure is freed by its own `let` when the struct stays in scope, by
+the struct when the lambda is written at the call or moved in, and by the
+caller of such a factory.
+
+In a unit that declares an effect, a constructor argument holding a call is
+hoisted into a `let` first (effect-row-lost-through-a-constructor-argument),
+and that hid the struct from all of the above. A hand-back call cannot
+perform, so it is no longer hoisted (`saffron_operand_has_call`,
+`src/compiler/elab_call.c`).
+
+`tests/fixtures/closure-handed-back-by-generic-call` pins it (leak-checked;
+2136 B in 89 allocations on the previous commit, including a multi-shot
+perform on the CPS path). It also checks that the closure is kept when a
+second argument stores it or a copy of the struct goes to a global.
+`fn-param-through-type-variable-slot` and `fn-value-matrix-ok-rows` leak 48
+and 24 B less: a fn parameter only ever called through `((ident d) 10)` is
+non-retaining now, so the caller frees what it passed.
+
+Still not followed:
+
+- a callee that does more than hand its argument back: `(if c x y)` may hand
+  back either one, `(do (log x) x)` evaluates something else, and a concrete
+  `(fn ...)` parameter may be re-packed into a box;
+- a callee whose body is not elaborated yet when the caller is (mutual
+  recursion), which answers no;
+- on the CPS path, a struct that owns its lambda or has one moved in. That
+  leaks the same 24 B without the call, on the previous commit too.
+
+Found on the way, and filed separately:
+[effect-unit-field-read-hoist-leaks-returned-struct](effect-unit-field-read-hoist-leaks-returned-struct.md).
+In a unit with an effect, `((.run (mk 2)) 5)` leaks the closure of the
+struct `mk` returns.
+
+Checked against the previous commit:
+
+- Fixtures: 17 emit different C. Two are the sixteenth async narrowing's and
+  one is the new fixture. Ten differ only in `#line` paths (main's checkout
+  is elsewhere).
+- `cps-byvalue-struct-closure-field-value` renames a temp: a hoist it no
+  longer makes.
+- `fn-value-at-tyvar-slot-static-box` now drops its struct's fn fields. The
+  box is static, so the drop is a no-op, and the fixture is leak-clean before
+  and after.
+- `fn-param-through-type-variable-slot` and `fn-value-matrix-ok-rows` free
+  one more env each (above).
+- turmeric-spices (`880604a`, 823 files that emit): none changes.
+
 **Narrowed 2026-11-30: a callee that spawns its parameter as a settled body
 keeps nothing.** The `spawn-it` shape below is freed by the caller when the
 thunk `(async f)` elaborates to is a body the CPS backend does not emit. Such
@@ -128,7 +190,8 @@ there is a double free.
 - repro 2, a closure kept in a global or a vec;
 - `closure-slot-ptr-void-param-sinks`'s closure, pushed into a vec and stored
   in a struct;
-- a generic call's result;
+- a generic call's result, when the callee does more than hand its argument
+  back (a callee that does only that is followed since 2026-11-30);
 - an owner struct whose copy is kept in a global, when that global is then
   overwritten (the copy is reachable until then; a global's initial value is
   no longer a leak, above);
@@ -203,8 +266,9 @@ Two more shapes:
   (24 B). `main` freed it through the struct with nothing proving the struct
   was its last holder; since fnfield-struct-binder-frees-borrowed-closure it
   leaks.
-- **A closure a generic call hands back**, `(Holder (ident f))`. The walk
-  does not know whether `ident` returned its argument or something new.
+- **A closure a generic call hands back**, `(Holder (pick f g c))`. The walk
+  does not know whether `pick` returned its argument or something new. (A
+  callee whose body is its parameter, `ident`, is followed since 2026-11-30.)
 
 A constructor function whose body contains inline C (which can keep its
 closure parameter by its C name) is not trusted either. A closure passed to
@@ -242,10 +306,15 @@ its `let` into whatever it escapes to.
    lambda dies in its scope.
 3. A closure stored in a vec or a global (repro 2) needs the container to
    own its elements, which is a container-ownership question, not this one.
-4. A generic call's result (`(Holder (ident f))`): `ident` keeps its argument
-   nowhere but its result (`resalias_fnfield_param_mask` has the bit when the
-   argument is a struct), so the same inference for a closure argument would
-   let the struct's init be fresh when `f` is moved in.
+4. A generic call's result (`(Holder (ident f))`): done (2026-11-30) for a
+   callee whose body IS the type-variable parameter (`call_hands_back_arg`).
+   Wider would be a callee that hands back parameter i on every path and
+   names it nowhere else -- `(do (log x) x)` -- which also needs "nothing
+   else it evaluates can perform" before a move may look through it. A
+   callee that may hand back either of two arguments (`(if c x y)`) can only
+   ever be an alias of both in the escape walk (the struct is then the owner
+   of neither); `resalias_fnfield_param_mask` already answers that for a
+   struct argument.
 5. **A parameter the callee CONSUMES** (repro 4; not started). Today a
    fn-typed parameter is either non-retaining
    (`Binding.nonretain_param_mask`: the caller frees what it passed once the
