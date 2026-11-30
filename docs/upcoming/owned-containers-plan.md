@@ -9,8 +9,9 @@
 > with `rc<T>`, with nothing new at first; the call-head read
 > `((vec-get v 0) x)` needs no annotation; and a place the running code can
 > reach (a `^mut` global, an `rc`-shared container) defers a drop until no
-> call through it is running. No design question is open. Two facts are still
-> to be checked before P6; they are listed at the end.
+> call through it is running. The two facts P6 depended on were checked
+> 2026-11-30 (at the end); one of them leaves a question open: what a plain
+> `^mut` global does when the program can start threads.
 
 This plan is where two open reports end:
 
@@ -270,8 +271,8 @@ Each phase lands with a leak-checked fixture for what it frees and an
 7. **P6: `^mut` globals and `rc`-shared containers.** A store moves and a
    read borrows, as for a container, and a drop is deferred while a call
    through the place is running (R2, above). Until this phase a reassigned
-   global leaks its old value, as it does today. The two checks at the end of
-   this plan come first.
+   global leaks its old value, as it does today. What the checks at the end
+   of this plan found shapes how it is built.
 8. **P7: graduation.** The refused-site counts, the migrations, and the flag
    becomes the default.
 
@@ -306,15 +307,74 @@ Each phase lands with a leak-checked fixture for what it frees and an
   mask. R1's declared consuming parameter is the same mechanism, so the
   calling convention it settles should be the one that work reuses.
 
-## To check before P6
+## Checked for P6, 2026-11-30
 
-No design question is open. Two facts decide how the deferred drop is built,
-and neither has been checked:
+Both facts the deferred drop depended on, measured on this branch.
 
-1. **Threads.** If a spawned thread can call through a global while another
-   thread reassigns it, the in-use counter has to be atomic. The reassignment
-   is then already a race on the global itself.
-2. **Continuations.** A call that captures a multi-shot continuation can
-   return more than once, or not at all, so its count cannot be trusted. Such
-   a call should leave the old value undropped (the leak it is today), never
-   drop it early.
+### Threads
+
+- **A plain `^mut` global is reachable from every thread, unsynchronized.**
+  The [mutable-globals guide](../guides/mutable-globals-guide.md) says so
+  ("no synchronization of any kind ... nothing diagnoses it"), and a probe
+  agrees: a closure run by `async` calls through a global while `main`
+  reassigns it, and it compiles and runs.
+- **An atomic counter would not make that safe.** A caller reads the
+  global's value and then bumps the counter. Between the two, another thread
+  can replace the value and drop it. Closing that gap needs a lock around
+  every call, which is not what a global is.
+- **`^atomic` cannot hold a function.** It takes eight-byte scalars only
+  (`int`, `float`, `cstr`, `ptr`), and refuses a `(fn ...)` type.
+- **`^thread-local` has one copy per thread**, so a plain counter is exact
+  for it. Calling one that holds a function does not compile today:
+  [thread-local-fn-global-call-names-an-undeclared-variable](../reported/thread-local-fn-global-call-names-an-undeclared-variable.md).
+- **`rc<T>` is not `Send`.** Capturing one in `thread-spawn` or `async` is
+  TUR-E0010. So an `rc`-shared container cannot reach a second thread by
+  capture, only through a plain global.
+- **The default `async` scheduler runs every fiber on one OS thread.** The
+  multi-threaded one is opt-in (`stdlib/scheduler_mt.tur`).
+
+So the counter is a plain one, kept per thread. That is exact for a
+`^thread-local` global, for an `rc`-shared container, and for a plain global
+in a program with one thread. It is not safe for a plain `^mut` global that
+two threads use: today that race leaks the old closure and otherwise works;
+with a drop it becomes a use-after-free. See the open question below.
+
+### Continuations
+
+- **A call through a stored closure cannot return twice.** A closure that
+  performs an effect its caller would have to handle, or takes a
+  continuation with `shift`, is refused when it is stored in a global or
+  pushed into a vec ("escapes this function value: it is returned, stored
+  ..."). `cloneable-shift` needs its `cloneable-reset` in lexical scope
+  (TUR-E0016). The worry the plan recorded, a count that a second return
+  would get wrong, cannot arise.
+- **It can park.** A stored closure may `await` inside its body, and other
+  fibers run in the meantime. So the record has to be a count per place,
+  not a stack: with a count, a reassignment made while the call is parked
+  waits for it, which is the wanted behaviour.
+- **It can be abandoned.** Three ways, all of which compile and run today
+  through a stored closure:
+  - `escape` / `call/cc`: `(k v)` unwinds with `longjmp`;
+  - an abortive `shift`: the same, to its `reset`;
+  - a panic caught by `catch-unwind`: this one returns through each frame,
+    so code placed right after the call still runs.
+
+  After a `longjmp` the decrement is skipped, and that place's count stays
+  raised. Every later drop from it is then parked for good: the leak it is
+  today, never an early free. Restoring the counts where the jump lands is
+  possible and can come later.
+
+## Open question
+
+**A plain `^mut` global when the program can start a thread.** The choices:
+
+1. Drop anyway. The guide already calls a cross-thread `^mut` global a data
+   race; this makes that race corrupt memory where it used to leak.
+2. Drop only where it is provably single-threaded: a `^thread-local` global
+   always, and a plain one when the whole program names no thread-starting
+   primitive. Otherwise leak as today, with a warning that says why and
+   points at `^thread-local`.
+3. Never drop a plain `^mut` global; only `^thread-local` ones are owned.
+
+Option 2 is the recommendation: no program gets less safe than it is today,
+and a single-threaded program, which is most of them, gets the free.
