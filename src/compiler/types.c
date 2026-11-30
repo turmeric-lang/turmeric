@@ -5110,6 +5110,17 @@ Type type_app(Arena *a, Type fn, Type arg, Span span) {
 
     propagate_app_discipline(&t, &fn);
 
+    /* vec-fn-element-bound-by-let-is-called-as-a-bare-fn: a type argument is
+     * a type-variable slot of the head, and a function value in such a slot
+     * is always a fat handle (a capturing lambda is its env; a named defn, a
+     * captureless lambda and a `(fn ...)` parameter are boxed on the way in).
+     * So `(Vec (fn [int] int))` IS `(Vec <fat fn>)`, however it was spelled.
+     * An annotation used to leave the argument a plain fn type, and whatever
+     * read it back out -- a field of a generic struct, an element -- treated
+     * the handle as a thin function pointer and jumped into the env box.  A
+     * C function pointer type is not a closure and stays as it is. */
+    if (arg.kind == TY_FN && !arg.as.fn.cfnptr) arg.as.fn.boxed = true;
+
     /* Allocate memory for fn and arg on the arena */
     t.as.app.fn = (Type *)arena_alloc(a, sizeof(Type));
     memcpy(t.as.app.fn, &fn, sizeof(Type));

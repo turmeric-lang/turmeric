@@ -30,7 +30,7 @@ Measured 2026-11-30 under `tests/run-leak-check.sh`'s flags.
 | The same, wrapped in `with-region` instead | 56 B, as without it |
 | One `let`-bound closure pushed into two vecs, both freed with `vec-free` | compiles; the closure's env leaks (24 B) |
 | A by-value struct element read with `vec-get`, used after `(vec-free v)` | correct: the read is a copy |
-| A closure element read into a `let` and called | segfault, with or without the free: [vec-fn-element-bound-by-let-is-called-as-a-bare-fn](../reported/vec-fn-element-bound-by-let-is-called-as-a-bare-fn.md) |
+| A closure element read into a `let` and called | segfaulted, with or without the free; fixed 2026-11-30: [vec-fn-element-bound-by-let-is-called-as-a-bare-fn](../archive/vec-fn-element-bound-by-let-is-called-as-a-bare-fn.md) |
 
 Three facts sit under those numbers.
 
@@ -150,10 +150,12 @@ decides how much migration help graduation needs.
 Each phase lands with a leak-checked fixture for what it frees and an
 `errors/` or `-kept` fixture for what it refuses.
 
-1. **P0, a prerequisite: fix the `let`-bound closure read.** R2 is about
-   reading closures out of containers, and today the plainest spelling of
-   that crashes
-   ([vec-fn-element-bound-by-let-is-called-as-a-bare-fn](../reported/vec-fn-element-bound-by-let-is-called-as-a-bare-fn.md)).
+1. **P0, a prerequisite: fix the `let`-bound closure read. Done 2026-11-30.** R2 is
+   about reading closures out of containers, and the plainest spelling of
+   that crashed
+   ([vec-fn-element-bound-by-let-is-called-as-a-bare-fn](../archive/vec-fn-element-bound-by-let-is-called-as-a-bare-fn.md)).
+   A function type in a type-variable slot is a fat handle now, so a read
+   bound by `let` calls it as one.
 2. **P1: drop a `Vec` local at scope exit (R3), for elements that own
    nothing.** `(Vec int)`, a vec of plain structs. This needs no new rule
    and rejects nothing: it frees only when a walk proves the handle does not

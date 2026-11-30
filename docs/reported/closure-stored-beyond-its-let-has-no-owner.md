@@ -52,9 +52,9 @@ and needs no new design. None has shown up in real code.
   `closure-struct-partly-owned-kept`,
   `mut-cell-shared-by-struct-lambdas-kept`).
 
-**Found on the way, filed separately:**
-[vec-fn-element-bound-by-let-is-called-as-a-bare-fn](vec-fn-element-bound-by-let-is-called-as-a-bare-fn.md),
-a segfault when a closure read out of a `Vec` is bound by `let` and called.
+**Found on the way, and fixed 2026-11-30:**
+[vec-fn-element-bound-by-let-is-called-as-a-bare-fn](../archive/vec-fn-element-bound-by-let-is-called-as-a-bare-fn.md),
+a segfault when a closure read out of a `Vec` was bound by `let` and called.
 
 **When this report can be archived.** Item 1 leaves with its plan. Items 2
 and 3 each want a report or plan of their own once someone starts them; item

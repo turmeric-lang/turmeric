@@ -1,0 +1,79 @@
+;; vec-fn-element-bound-by-let-is-called-as-a-bare-fn: a function value read
+;; out of a type-variable slot is a fat closure handle, and a binding of it
+;; has to call it as one.  `(let [g (vec-get v 0)] (g 1))` on a `(Vec (fn
+;; [int] int))` bound the handle as a thin function pointer and jumped into
+;; the env box -- a segfault with no diagnostic -- because the element type
+;; came from an annotation, which spelled a plain fn type.  The call-head
+;; spelling `((vec-get v 0) 1)` always worked.
+;;
+;; Covered: a `let` bound to `vec-get` and `vec-pop!` (a capturing lambda and
+;; a named function), in a loop, as an `if` arm, handed on to a plain and a
+;; `^fat` parameter, stored in a struct, returned from a function, wrapped in
+;; an Option; a float signature and a two-argument one; and a field read of a
+;; generic struct that a generic function built from an element.
+(defstruct Holder [run : (fn [int] int)  tag : int])
+(defstruct Bx [T] [v : T])
+(defn unbx [T] [b : (Bx T)] : T (.v b))
+(defn zero [x : int] : int (* x 100))
+(defn apply-plain [f : (fn [int] int) x : int] : int (f x))
+(defn apply-fat [^fat f : (fn [int] int) x : int] : int (f x))
+(defn first-of [v : (Vec (fn [int] int))] : (fn [int] int) (vec-get v 0))
+(defn first-opt [A] [v : (Vec A)] : (Option A)
+  (if (> (vec-len v) 0) (some (vec-get v 0)) (none)))
+(defn box-first [A] [v : (Vec A)] : (Bx A) (Bx (vec-get v 0)))
+(defn call-boxed [b : (Bx (fn [int] int)) x : int] : int
+  (let [g (unbx b)]
+    (g x)))
+(defn nth-call [v : (Vec (fn [int] int)) i : int x : int] : int
+  (let [g (vec-get v i)]
+    (g x)))
+(defn sum-all [v : (Vec (fn [int] int)) x : int] : int
+  (let [^mut acc 0
+        ^mut i   0]
+    (while (< i (vec-len v))
+      (let [g (vec-get v i)]
+        (set! acc (+ acc (g x))))
+      (set! i (+ i 1)))
+    acc))
+(defn scaled [k : float] : float
+  (let [fs : (Vec (fn [float] float)) (vec-new)]
+    (vec-push! fs (fn [x : float] : float (* x k)))
+    (let [h (vec-get fs 0)]
+      (h 7.1))))
+(defn two-arg [k : int] : int
+  (let [fs : (Vec (fn [int int] int)) (vec-new)]
+    (vec-push! fs (fn [a : int b : int] : int (+ a b k)))
+    (let [h (vec-get fs 0)]
+      (h 1 2))))
+(defn main [] : int
+  (let [k                        3
+        v : (Vec (fn [int] int)) (vec-new)]
+    (vec-push! v (fn [x : int] : int (+ x k)))
+    (vec-push! v zero)
+    (let [g (vec-get v 0)]
+      (println (g 1)))
+    (println ((vec-get v 0) 1))
+    (println (nth-call v 1 1))
+    (println (sum-all v 2))
+    (let [g (if (> k 0) (vec-get v 0) zero)]
+      (println (g 5)))
+    (let [g (vec-get v 0)
+          h (vec-get v 1)]
+      (println (apply-plain g 10))
+      (println (apply-fat g 10))
+      (println (apply-plain h 10))
+      (println (apply-fat h 10))
+      (println ((.run (Holder h 1)) 5)))
+    (let [f (first-of v)]
+      (println (f 20)))
+    (println (match (first-opt v) (Some g) (g 30) (None) 0))
+    (let [b (box-first v)
+          g (.v b)]
+      (println (g 40)))
+    (println ((.v (box-first v)) 41))
+    (println (call-boxed (Bx (fn [x : int] : int (* x k))) 5))
+    (println (scaled 0.5))
+    (println (two-arg 4))
+    (let [g (vec-pop! v)]
+      (println (g 7)))
+    0))

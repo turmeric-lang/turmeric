@@ -13565,6 +13565,23 @@ static Expr *elab_call_fn_inner(Elab *e, const Form *call, Binding *fn_binding) 
             call_result_type = TYPE_INT;
             wrap_generic_result = (result_type.kind != TY_INT);
         }
+        /* vec-fn-element-bound-by-let-is-called-as-a-bare-fn: a function
+         * value that comes OUT of a type-variable slot is a fat handle.
+         * Every way in makes it one -- a capturing lambda is its env, a named
+         * defn or a captureless lambda is boxed at the slot (EX_FN_TO_FAT),
+         * a `(fn ...)` parameter is re-packed (EX_POLY_TO_FAT) -- and the word
+         * the callee hands back is that handle.  The resolved type did not
+         * say so when it came from an annotation: `(Vec (fn [int] int))`
+         * spells a plain fn type, so `(let [g (vec-get v 0)] (g 1))` bound
+         * the handle as a thin function pointer and jumped into the env box
+         * (a segfault with no diagnostic), where the call-head spelling
+         * `((vec-get v 0) 1)` dispatched fat and worked.  A type that came
+         * from the argument itself (`(ident f)`, a struct built around a
+         * lambda) was already boxed.  A C function pointer type is not a
+         * closure and stays as it is. */
+        if (call_result_type.kind == TY_FN && !call_result_type.as.fn.boxed &&
+            !call_result_type.as.fn.cfnptr)
+            call_result_type.as.fn.boxed = true;
     }
 
     /* poly-closure-result-specialization (Stage B-D): a generic closure-returning
