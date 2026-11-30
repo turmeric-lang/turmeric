@@ -2726,6 +2726,18 @@ bool fnfield_struct_escapes(const Expr *scope, const Binding *h, const Expr *ign
     g_esc_struct_root = false;
     return esc;
 }
+/* closure-stored-beyond-its-let-has-no-owner: the same walk with a `perform`
+ * not an escape, as closure_let_binding_escapes_reaped is for a closure --
+ * for the CPS backend, which frees at the outermost DK entry's exit, after
+ * every resume that entry sees (Binding.drops_fn_fields_reaped). */
+bool fnfield_struct_escapes_reaped(const Expr *scope, const Binding *h,
+                                   const Expr *ignore) {
+    bool save = g_esc_perform_ok;
+    g_esc_perform_ok = true;
+    bool esc = fnfield_struct_escapes(scope, h, ignore);
+    g_esc_perform_ok = save;
+    return esc;
+}
 
 /* Is there an inline-C block anywhere in `e`, nested lambdas included?  The
  * precise question, for the closure-struct parameter masks: unlike

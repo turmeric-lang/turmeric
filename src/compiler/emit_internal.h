@@ -1281,6 +1281,8 @@ bool closure_let_binding_escapes_reaped(const Expr *let, uint32_t idx);
 /* fnfield-owner-struct-copy-outlives-scope: may a copy of the closure-owning
  * by-value struct `h` outlive `scope`? */
 bool fnfield_struct_escapes(const Expr *scope, const Binding *h, const Expr *ignore);
+bool fnfield_struct_escapes_reaped(const Expr *scope, const Binding *h,
+                                   const Expr *ignore);
 void fnfield_struct_param_uses(const Expr *body, const Binding *p,
                                bool *reads, bool *result_only);
 bool fnfield_struct_leaves_only_as_result(const Expr *body, const Binding *h);

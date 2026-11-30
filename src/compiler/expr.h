@@ -232,6 +232,14 @@ struct Binding {
      * there exactly as it did before local fn-field drops existed) while
      * uncolored functions release it. */
     bool          drops_fn_fields;
+    /* closure-stored-beyond-its-let-has-no-owner (the CPS half): the same
+     * answer with a `perform` in the `let` not counted as an escape
+     * (fnfield_struct_escapes_reaped).  Read ONLY by the CPS backend, which
+     * frees through the entry boundary's reap list -- after every resume the
+     * entry sees, so a multi-shot resume re-running the body finds the
+     * closure alive.  The direct emitter's scope-end free has no such
+     * guarantee and keeps reading drops_fn_fields. */
+    bool          drops_fn_fields_reaped;
     /* async-capturing-body-env-never-freed: this let-bound fresh capturing
      * closure's only use is as the body of one `async` spawn, so the SPAWN
      * owns its env box (tur_async_owns_env, dropped when the body settles)

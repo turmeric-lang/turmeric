@@ -1,5 +1,52 @@
 # A closure stored where it outlives its `let` is never freed
 
+**The CPS half, 2026-11-30 (the same day, later).** A struct that owns its
+closure leaked on the CPS path whenever its `let` performed. The free
+(`Binding.drops_fn_fields`) is decided by the strict escape walk, where a
+`perform` is an escape. That is right for the direct emitter's scope-end
+free: a multi-shot resume could re-run the body after it. The CPS backend
+frees through the entry boundary's reap list instead (`emit_fnfield_reap`),
+after every resume the entry sees, as it already did for a closure
+(`cps_closure_env_freeable`). So a second answer,
+`Binding.drops_fn_fields_reaped`, is decided with a `perform` not an escape
+(`fnfield_struct_escapes_reaped`), and only the CPS reap reads it. A
+perform's arguments are still walked, so a struct handed to `perform` stays
+kept.
+
+What this frees:
+
+- a struct built before a multi-shot perform: freed once, after both
+  resumes;
+- a struct built after a perform: each resume builds and frees its own;
+- a struct from a fresh call;
+- a struct in a function that handles its own effect;
+- one struct per turn of a performing loop.
+
+A `let` bound to a deep `handle` also owns a struct when the handled body
+and every clause produce a fresh one (`fnfield_clause_fresh`,
+`src/compiler/elab_forms.c`). A clause's `(resume k v)` of its own `k` is the
+value the resumed body goes on to produce. The handle's continuation now
+registers that local's closures as it reads the value out of its slot, as a
+heap join's local does (`emit_handle`, `src/compiler/emit_cps_ir.c`). A
+shallow handler, and a clause handing back anything else (a global's
+struct), are not followed. A move-only struct live across a perform answered
+by a `^multishot` handler is already refused by the type checker
+(TUR-E0500), so a handle cannot deliver one struct twice.
+
+`tests/fixtures/closure-owner-struct-cps-reaped` pins it (leak-checked; 1656
+B in 69 allocations on the previous commit). Each handle sits in its own
+function, so its reap runs when that function returns. A struct a handler
+keeps is called through after that, and is not freed. No other fixture's
+emitted C and no turmeric-spices file changes.
+
+The same fixture pins the fix for
+[effect-unit-field-read-hoist-leaks-returned-struct](../archive/effect-unit-field-read-hoist-leaks-returned-struct.md),
+filed and fixed the same day. In a unit with an effect, `((.run (mk 2)) 5)`
+arrived at the call-head path with its receiver already bound out by a
+`let` that ended before the call. That binding now moves out around the
+call and owns the receiver (`elab_call_head_expr`,
+`src/compiler/elab_call.c`).
+
 **Narrowed again 2026-11-30: a closure a generic call hands back.**
 `(Holder (ident f) 1)` puts `f` in the struct exactly as `(Holder f 1)`
 does when `ident`'s body IS its type-variable parameter --
@@ -39,14 +86,14 @@ Still not followed:
   back either one, `(do (log x) x)` evaluates something else, and a concrete
   `(fn ...)` parameter may be re-packed into a box;
 - a callee whose body is not elaborated yet when the caller is (mutual
-  recursion), which answers no;
-- on the CPS path, a struct that owns its lambda or has one moved in. That
-  leaks the same 24 B without the call, on the previous commit too.
+  recursion), which answers no.
 
-Found on the way, and filed separately:
-[effect-unit-field-read-hoist-leaks-returned-struct](effect-unit-field-read-hoist-leaks-returned-struct.md).
-In a unit with an effect, `((.run (mk 2)) 5)` leaks the closure of the
-struct `mk` returns.
+On the CPS path, a struct that owns its lambda or has one moved in leaked
+the same 24 B without the call. That is fixed by the CPS half above.
+
+Found on the way:
+[effect-unit-field-read-hoist-leaks-returned-struct](../archive/effect-unit-field-read-hoist-leaks-returned-struct.md),
+since fixed (above).
 
 Checked against the previous commit:
 

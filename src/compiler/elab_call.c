@@ -4081,6 +4081,37 @@ static Expr *elab_call_head_expr_inner(Elab *e, const Form *call, Expr *head_exp
 static Expr *elab_call_head_expr(Elab *e, const Form *call, Expr *head_expr) {
     Expr *gf = head_expr;
     while (gf && gf->kind == EX_ASCRIBE) gf = gf->as.ascribe_.inner;
+    /* effect-unit-field-read-hoist-leaks-returned-struct: in a unit that
+     * declares an effect the field read arrives with its receiver already
+     * bound out -- `(let [t (mk n)] (.run t))`, elab_hoist_control_operands --
+     * and that `let` ended before the call, so it could not free the closure
+     * the call runs.  Move the binding out around the call instead, which is
+     * the shape below makes, and let it own the receiver as below. */
+    if (gf && gf->kind == EX_LET && gf->as.let_.n == 1 && gf->as.let_.bindings &&
+        gf->as.let_.bindings[0].binding && gf->as.let_.bindings[0].init &&
+        gf->as.let_.body) {
+        LetBinding *lb = &gf->as.let_.bindings[0];
+        Expr *rd = gf->as.let_.body;
+        while (rd && rd->kind == EX_ASCRIBE) rd = rd->as.ascribe_.inner;
+        const Expr *se = rd && rd->kind == EX_GET_FIELD ? rd->as.get_field_.struct_expr : NULL;
+        while (se && se->kind == EX_ASCRIBE) se = se->as.ascribe_.inner;
+        const Expr *ro = lb->init;
+        while (ro && ro->kind == EX_ASCRIBE) ro = ro->as.ascribe_.inner;
+        if (se && se->kind == EX_VAR && se->as.var.binding == lb->binding &&
+            ro && ro->kind == EX_CALL && elab_type_owns_boxed_fnfield(lb->init->type)) {
+            Expr *inner = elab_call_head_expr_inner(e, call, gf->as.let_.body);
+            if (!inner) return NULL;
+            bool ok = !fnfield_result_can_carry(inner->type);
+            lb->binding->fnfield_owner = elab_fnfield_init_is_fresh(lb->init);
+            lb->binding->drops_fn_fields = ok && lb->binding->fnfield_owner;
+            elab_fnfield_note_let(e, lb->binding, lb->init, NULL, ok);
+            Expr *let_expr = expr_new(e->arena, EX_LET, inner->type, call->span);
+            let_expr->as.let_.bindings = lb;
+            let_expr->as.let_.n = 1;
+            let_expr->as.let_.body = inner;
+            return let_expr;
+        }
+    }
     if (gf && gf->kind == EX_GET_FIELD && gf->as.get_field_.struct_expr) {
         Expr *obj = gf->as.get_field_.struct_expr;
         const Expr *ro = obj;

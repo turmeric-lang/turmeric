@@ -10,6 +10,8 @@ bool closure_binding_escapes(const Expr *e, const Binding *b);
 bool expr_subtree_has_inline_c(const Expr *e);
 /* emit_core.c: may a copy of the closure-owning struct `h` outlive `scope`? */
 bool fnfield_struct_escapes(const Expr *scope, const Binding *h, const Expr *ignore);
+bool fnfield_struct_escapes_reaped(const Expr *scope, const Binding *h,
+                                   const Expr *ignore);
 void fnfield_struct_param_uses(const Expr *body, const Binding *p,
                                bool *reads, bool *result_only);
 bool fnfield_struct_leaves_only_as_result(const Expr *body, const Binding *h);
@@ -757,9 +759,71 @@ static bool fnfield_struct_is_copy(Type t) {
 
 static bool fnfield_fresh_walk(const Expr *e, bool tail, Binding **params,
                                uint32_t n_params, uint32_t *need,
+                               const Expr *fn_body, int depth);
+/* closure-stored-beyond-its-let-has-no-owner: is every value clause body `e`
+ * of a deep `handle` can produce fresh?  A `(resume k v)` of the clause's own
+ * `k` in a tail position is the value the resumed body goes on to produce --
+ * the handle's result again -- so it is fresh when the body is, which the
+ * caller has checked.  Anything else is asked as any other value is. */
+static bool fnfield_clause_fresh(const Expr *e, const Binding *k, bool tail,
+                                 Binding **params, uint32_t n_params, uint32_t *need,
+                                 const Expr *fn_body, int depth) {
+    if (!e || depth > 64) return false;
+    switch (e->kind) {
+        case EX_ASCRIBE:
+            return fnfield_clause_fresh(e->as.ascribe_.inner, k, tail, params, n_params,
+                                        need, fn_body, depth + 1);
+        case EX_DO:
+            return e->as.do_.n > 0 &&
+                   fnfield_clause_fresh(e->as.do_.items[e->as.do_.n - 1], k, tail,
+                                        params, n_params, need, fn_body, depth + 1);
+        case EX_LET:
+        case EX_LETREC:
+            return fnfield_clause_fresh(e->as.let_.body, k, tail, params, n_params,
+                                        need, fn_body, depth + 1);
+        case EX_IF:
+            return e->as.if_.else_or_null &&
+                   fnfield_clause_fresh(e->as.if_.then_, k, tail, params, n_params,
+                                        need, fn_body, depth + 1) &&
+                   fnfield_clause_fresh(e->as.if_.else_or_null, k, tail, params,
+                                        n_params, need, fn_body, depth + 1);
+        case EX_MATCH:
+            if (e->as.match_.n_arms == 0) return false;
+            for (uint32_t i = 0; i < e->as.match_.n_arms; i++)
+                if (!fnfield_clause_fresh(e->as.match_.arms[i].body, k, tail, params,
+                                          n_params, need, fn_body, depth + 1))
+                    return false;
+            return true;
+        case EX_RESUME: {
+            const Expr *kv = e->as.resume_.resume ? e->as.resume_.resume->k : NULL;
+            while (kv && kv->kind == EX_ASCRIBE) kv = kv->as.ascribe_.inner;
+            return k && kv && kv->kind == EX_VAR && kv->as.var.binding == k;
+        }
+        default:
+            return fnfield_fresh_walk(e, tail, params, n_params, need, fn_body,
+                                      depth + 1);
+    }
+}
+
+static bool fnfield_fresh_walk(const Expr *e, bool tail, Binding **params,
+                               uint32_t n_params, uint32_t *need,
                                const Expr *fn_body, int depth) {
     if (!e || depth > 64) return false;
     switch (e->kind) {
+        /* closure-stored-beyond-its-let-has-no-owner: a deep `handle`'s value
+         * is its body's or one of its clauses' (fnfield_clause_fresh). */
+        case EX_HANDLE: {
+            const HandleExpr *h = e->as.handle_.handle;
+            if (!h || !h->body || h->shallow) return false;
+            if (!fnfield_fresh_walk(h->body, tail, params, n_params, need, fn_body,
+                                    depth + 1))
+                return false;
+            for (uint8_t i = 0; i < h->n_cases; i++)
+                if (!fnfield_clause_fresh(h->cases[i].body, h->cases[i].k_binding, tail,
+                                          params, n_params, need, fn_body, depth + 1))
+                    return false;
+            return true;
+        }
         case EX_ASCRIBE:
             return fnfield_fresh_walk(e->as.ascribe_.inner, tail, params, n_params,
                                       need, fn_body, depth + 1);
@@ -1312,6 +1376,7 @@ static void fnfield_decide_capture(const FnfieldPendingMove *m) {
         if (c->captures[i] == cb) c->owned_capture_mask |= 1u << i;
     cb->owned_by_capture = true;
     cb->drops_fn_fields = false;
+    cb->drops_fn_fields_reaped = false;
 }
 
 static void fnfield_decide_move(const FnfieldPendingMove *m) {
@@ -1488,6 +1553,10 @@ static void fnfield_resolve_ownership(FnfieldPendingLet *lets, FnfieldPendingFn 
         if (l->b->fnfield_owner && l->guards_ok && !l->b->drops_fn_fields &&
             !(l->scope && fnfield_struct_escapes(l->scope, l->b, l->init)))
             l->b->drops_fn_fields = true;
+        if (l->b->fnfield_owner && l->guards_ok && !l->b->drops_fn_fields_reaped &&
+            !l->b->owned_by_capture &&
+            !(l->scope && fnfield_struct_escapes_reaped(l->scope, l->b, l->init)))
+            l->b->drops_fn_fields_reaped = true;
     }
 }
 
@@ -4544,6 +4613,13 @@ Expr *elab_let(Elab *e, const Form *call) {
         if (guards_ok && binds[k].binding->fnfield_owner && fnfield_scope &&
             !fnfield_struct_escapes(fnfield_scope, binds[k].binding, binds[k].init))
             binds[k].binding->drops_fn_fields = true;
+        /* closure-stored-beyond-its-let-has-no-owner: and the CPS backend's
+         * answer, where a `perform` in the `let` is no escape (its reap runs
+         * after every resume). */
+        if (guards_ok && binds[k].binding->fnfield_owner && fnfield_scope &&
+            !fnfield_struct_escapes_reaped(fnfield_scope, binds[k].binding,
+                                           binds[k].init))
+            binds[k].binding->drops_fn_fields_reaped = true;
     }
 
     /* byvalue-recursive-adt-boxes-are-never-freed: the same flagging for a

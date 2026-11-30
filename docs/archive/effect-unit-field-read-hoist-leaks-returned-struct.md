@@ -1,9 +1,12 @@
 # In a unit with an effect, `((.run (mk)) x)` leaks the returned struct's closure
 
+**Status: RESOLVED 2026-11-30**, filed and fixed the same day -- see
+[Resolution](#resolution).
+
 **Severity: low (leak, one closure env per call, 24 B in the repro).** Found
 2026-11-30 while executing
-[closure-stored-beyond-its-let-has-no-owner](closure-stored-beyond-its-let-has-no-owner.md).
-It reproduces on `main` (`b5e8cc94`) as well.
+[closure-stored-beyond-its-let-has-no-owner](../reported/closure-stored-beyond-its-let-has-no-owner.md).
+It reproduced on `main` (`b5e8cc94`) as well.
 
 A function returns a struct that owns its closure, and the caller reads the
 closure out and calls it in one expression. Without an effect in the file, the
@@ -21,7 +24,8 @@ closure is never freed.
   (do (println ((.run (mk 2)) 5)) 0))
 ```
 
-Built under `tests/run-leak-check.sh`'s flags: 24 B in 1 allocation, from `mk`.
+Built under `tests/run-leak-check.sh`'s flags: 24 B in 1 allocation, from `mk`
+(before the fix).
 Binding the struct first, `(let [h (mk 2)] ((.run h) 5))`, frees it.
 
 ## Root cause
@@ -46,3 +50,19 @@ call head now holds a bare closure word, which owns nothing.
    elaboration, which is why the probe is syntactic (`saffron_operand_has_call`).
    A call that only hands its argument back is already exempt, since
    closure-stored-beyond-its-let-has-no-owner.
+
+## Resolution
+
+Fix direction 1. The call-head path, `elab_call_head_expr`
+(`src/compiler/elab_call.c`), already bound an owning call receiver around the
+whole call -- `(let [t (mk 2)] ((.run t) 5))` -- and freed it after the call,
+but only when the head was a plain field read. In a unit with an effect the
+head arrived already rewritten into `(let [t (mk 2)] (.run t))`. That shape is
+now recognised: the hoisted binding moves out around the call and gets the
+same owner flags.
+
+`tests/fixtures/closure-owner-struct-cps-reaped` (leak-checked) carries the
+call-head spelling and the method spelling `(.run (make n) 2)`, in a loop. It
+also has a struct handed back from a global, called through twice, which no
+receiver owns. No other fixture's emitted C changes, and no turmeric-spices
+file does.
