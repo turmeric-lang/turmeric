@@ -1,5 +1,42 @@
 # A closure stored where it outlives its `let` is never freed
 
+**Lambdas moved into the struct a `let` returns, 2026-11-30 (last of the
+day).** `(let [f (fn [x : int] : int (+ x k))] (Holder f 1))` leaked `f`. The
+struct leaves with the `let`'s value, so `f`'s own `let` may not free it, and
+the move into a struct only looked at the next binding's constructor, never
+at the one the `let` returns. Now every lambda the `let` binds and names only
+as an argument of the returned constructor is moved into it, all of them or
+none (`fnfield_decide_body_move`, `src/compiler/elab_forms.c`). The struct is
+then owned exactly as `(Holder (fn ...) 1)` would be, by whoever takes the
+`let`'s value.
+
+The same conditions as the move into the next binding apply:
+- each lambda is named exactly once in the whole `let`;
+- every other closure field is fresh;
+- the constructor's other arguments, and every binding after the first
+  lambda, are pure, so a multi-shot resume cannot build two structs around
+  one lambda;
+- each lambda escapes by the more permissive walk.
+
+The let-bound counter, `(let [^mut n 0 inc (fn ...) get (fn ...)] (Counter inc
+get))`, then shares its cell as the counter above does: the first lambda
+moved into the struct owns it (`closure_cell_capture_can_be_owned`). The cell
+may now be bound anywhere before them, as long as every binding after it is
+pure.
+
+`tests/fixtures/closure-moved-into-result-struct` and `-cps` pin it
+(leak-checked; 6600 B in 309 allocations and 120 B in 5 on the previous
+commit). They cover a single lambda, two, one through `ident`, a `^copy`
+struct, an outer `let` that takes the result, a counter, and 50 factories in
+a loop. `-kept` (known-leak) holds the refusals:
+- a lambda named twice;
+- a lambda captured by its sibling;
+- a caller's closure beside it;
+- a perform bound after it;
+- a third lambda that captures the cell outside the struct.
+
+No fixture's emitted C changes otherwise, and no turmeric-spices file does.
+
 **A `^mut` cell shared by a struct's lambdas, 2026-11-30 (later again).** A
 counter's cell leaked:
 
@@ -385,8 +422,9 @@ there is a double free.
 - the refused moves and captures (a lambda only called again is moved
   since 2026-11-30);
 - a `^mut` cell shared by two lambdas in one `let`, or captured by a lambda
-  that is not the `let`'s result -- except lambdas written in the struct the
-  `let` returns, which share it since 2026-11-30;
+  that is not the `let`'s result -- except lambdas that end up in the struct
+  the `let` returns (written there, or bound and moved in), which share it
+  since 2026-11-30;
 - a lambda handed to a function that keeps its parameter past the call --
   spawns it without awaiting it as a body that can park, or under a result
   that may view a capture (`async-fn-param-spawn-held`; a settled spawn is
@@ -487,7 +525,8 @@ its `let` into whatever it escapes to.
 ## Fix directions
 
 1. ~~**Move a closure into the struct that takes it.**~~ Done for the
-   adjacent-binding shape (above). Other arguments that are calls are
+   adjacent-binding shape and, since 2026-11-30, for the struct the `let`
+   returns (above). Other arguments that are calls are
    accepted when proven pure (2026-11-30, `rt_expr_is_pure`). It could widen
    to a constructor further down the `let`, which needs the same "nothing
    between could perform" answer for every binding in between. A conditional

@@ -1,0 +1,1 @@
+the interpreter cannot take a multi-shot continuation past the let-bound struct (falls back to the single-shot fiber runtime)

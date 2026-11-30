@@ -1,0 +1,29 @@
+;; closure-stored-beyond-its-let-has-no-owner: closure-moved-into-result-
+;; struct on the CPS path.  A perform BEFORE the lambdas is fine: each resume
+;; of the multi-shot handler builds and returns its own struct, which its
+;; caller frees.  A counter built in a performing function is handed back
+;; through a `handle`.  Leak-checked.
+(defstruct Holder [run : (fn [int] int)  tag : int])
+(defstruct Counter [inc : (fn [] int)  get : (fn [] int)])
+(defeffect Pick [] : bool)
+(defn picked [k : int] : Holder
+  (let [p (perform (Pick))
+        f (fn [x : int] : int (if p (+ x k) (- x k)))]
+    (Holder f 1)))
+(defn use-picked [k : int] : int
+  (let [h (picked k)] ((.run h) 10)))
+(defn counter [k : int] : Counter
+  (let [p (perform (Pick))
+        ^mut n (if p k (* k 2))
+        inc (fn [] : int (do (set! n (+ n 1)) n))
+        get (fn [] : int n)]
+    (Counter inc get)))
+(defn run-counter [] : int
+  (let [c (handle (counter 5) (Pick [] k) (resume k false))]
+    ((.inc c))
+    ((.get c))))
+(defn main [] : int
+  (do
+    (println (handle (use-picked 3) (Pick [] ^multishot k) (+ (resume k true) (resume k false))))
+    (println (run-counter))
+    0))
