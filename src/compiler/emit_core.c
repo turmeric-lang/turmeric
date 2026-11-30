@@ -2957,6 +2957,42 @@ static bool esc_body_captures(const Expr *e, const Binding *b) {
     esc_body_captures_visit(e, &u);
     return u.hit;
 }
+/* What any owning capture needs of `lam` and capture `b`, wherever they are:
+ * a plain lambda that captures `b`, with no drop instance on it, no inline C
+ * touching its env, and a result that cannot view it. */
+static bool closure_capture_common_ok(const Expr *lam, const Binding *b) {
+    if (!lam || lam->kind != EX_CLOSURE || !b) return false;
+    const struct Closure *c = lam->as.closure_.closure;
+    if (!c || !c->fn || !c->fn->body) return false;
+    if (c->is_shift_receiver || c->is_effect_payload || c->fat_captures_borrowed) return false;
+    uint32_t at = UINT32_MAX;
+    for (uint32_t i = 0; i < c->n_captures; i++)
+        if (c->captures[i] == b) at = i;
+    if (at == UINT32_MAX || at >= 32) return false;
+    if (c->capture_drop_insts && c->capture_drop_insts[at]) return false;
+    if (b->is_fat || b->is_global || b->type.kind == TY_RC) return false;
+    if (closure_body_inline_c_touches_env(c)) return false;
+    switch (c->fn->return_type.kind) {
+        case TY_INT: case TY_INT64: case TY_FLOAT: case TY_FLOAT64: case TY_FLOAT32:
+        case TY_BOOL: case TY_NIL: case TY_INT8: case TY_INT16: case TY_INT32:
+        case TY_UINT8: case TY_UINT16: case TY_UINT32: case TY_UINT64:
+            break;
+        default:
+            g_crv_n = 0;
+            if (closure_result_may_view_capture(c->fn->body, c, 0)) return false;
+            break;
+    }
+    return true;
+}
+/* closure-stored-beyond-its-let-has-no-owner (a shared `^mut` cell): may
+ * `lam`'s env own `^mut` cell `cell` for the struct whose closure fields it
+ * shares the cell with?  The common checks, and no lambda, nested defn or
+ * defer inside `lam` captures the cell again.  The caller has checked where
+ * the lambdas and the cell are. */
+bool closure_cell_capture_can_be_owned(const Expr *lam, const Binding *cell) {
+    if (!cell || !cell->is_mut_cell || !closure_capture_common_ok(lam, cell)) return false;
+    return !esc_body_captures(lam->as.closure_.closure->fn->body, cell);
+}
 bool closure_capture_can_be_owned(const Expr *let, uint32_t idx, const Expr *lam) {
     if (!let || !lam || lam->kind != EX_CLOSURE || idx >= let->as.let_.n) return false;
     const struct Closure *c = lam->as.closure_.closure;
