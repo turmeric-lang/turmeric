@@ -1,0 +1,55 @@
+;; closure-stored-beyond-its-let-has-no-owner: what the move to a lambda's one
+;; destination refuses -- each a leak, never a free:
+;;   `branchy`        one constructor per branch (a move has one destination);
+;;   `impure-between` a binding between the two that prints, so is not proven
+;;                    pure;
+;;   `impure-arg`     the constructor function's other argument prints;
+;;   `twice-named`    the lambda in two fields of one struct;
+;;   `called`         the lambda called after its struct was handed on (it is
+;;                    reachable through the global, and `main` calls through
+;;                    that afterwards).
+;; A wrong move here is a double free or a use-after-free, which the
+;; leak-check gate fails on.  See known-leak.
+(defstruct Holder [run : (fn [int] int)  tag : int])
+(defstruct Two [a : (fn [int] int)  b : (fn [int] int)])
+(defn zero [x : int] : int 0)
+(def ^mut kept : Holder (Holder zero 0))
+(defn keep [h : Holder] : Holder h)
+(defn keep2 [t : Two] : Two t)
+(defn side [] : int (do (println 7) 7))
+(defn wrap [f : (fn [int] int)] : Holder (Holder f 1))
+(defn wrap-tag [f : (fn [int] int) t : int] : Holder (Holder f t))
+(defn branchy [k : int c : bool] : Holder
+  (let [cap (fn [x : int] : int (+ x k))]
+    (if c (Holder cap 1) (Holder cap 2))))
+(defn impure-between [k : int] : Holder
+  (let [cap (fn [x : int] : int (- x k))
+        n   (side)
+        t   (+ n 1)
+        h   (Holder cap t)]
+    (keep h)))
+(defn impure-arg [k : int] : Holder
+  (let [cap (fn [x : int] : int (+ x k 50))]
+    (wrap-tag cap (side))))
+(defn twice-named [k : int] : Two
+  (let [cap (fn [x : int] : int (+ x k k))
+        n   (+ k 1)]
+    (keep2 (Two cap cap))))
+(defn called [k : int] : int
+  (let [cap (fn [x : int] : int (* x k))]
+    (set! kept (wrap cap))
+    (cap 5)))
+(defn main [] : int
+  (let [a (branchy 1 true)
+        b (branchy 2 false)
+        c (impure-between 3)
+        d (impure-arg 4)
+        e (twice-named 6)]
+    (println ((.run a) 10))
+    (println ((.run b) 10))
+    (println ((.run c) 10))
+    (println ((.run d) 10))
+    (println (+ ((.a e) 10) ((.b e) 10)))
+    (println (called 4))
+    (println ((.run kept) 10)))
+  0)

@@ -8143,6 +8143,68 @@ static void clo_pending_drain(EmitCtx *ctx, Buf *body, uint32_t mark) {
     }
 }
 
+/* closure-stored-beyond-its-let-has-no-owner (a parameter the callee's result
+ * takes over): the pending adoptions (EmitCtx.adopt_pending).  `env` is the C
+ * expression of a fresh closure env handed to `call`, a constructor function
+ * whose result holds it behind a re-pack box and keeps it nowhere else
+ * (elab_call_result_takes_closure_arg).  Once the call's value is in its hoist
+ * temp, each boxed closure field of that struct is offered the env; the one
+ * whose box holds it becomes its owner (__tur_polybox_adopt), so whoever
+ * frees the struct's closures frees the lambda with them.  Nothing else frees
+ * it: a lambda written at the call has no binder. */
+static void adopt_pending_push(EmitCtx *ctx, const char *env, const Expr *call) {
+    if (ctx->n_adopt_pending >= ctx->cap_adopt_pending) {
+        uint32_t nc = ctx->cap_adopt_pending ? ctx->cap_adopt_pending * 2 : 8;
+        char **nn = (char **)realloc(ctx->adopt_pending, nc * sizeof(char *));
+        const Expr **ne = (const Expr **)realloc((void *)ctx->adopt_pending_call,
+                                                 nc * sizeof(Expr *));
+        if (!nn || !ne) { fprintf(stderr, "tur: oom\n"); abort(); }
+        ctx->adopt_pending = nn;
+        ctx->adopt_pending_call = ne;
+        ctx->cap_adopt_pending = nc;
+    }
+    ctx->adopt_pending[ctx->n_adopt_pending] = strdup(env);
+    ctx->adopt_pending_call[ctx->n_adopt_pending] = call;
+    ctx->n_adopt_pending++;
+}
+
+/* The by-value single-constructor struct a call's value is, when its hoist
+ * temp is spelled as that struct (`ret_ct`); NULL otherwise. */
+static const AdtDef *adopt_result_struct(EmitCtx *ctx, const Expr *e, const char *ret_ct) {
+    if (!e || !ret_ct || strchr(ret_ct, '*')) return NULL;
+    Type t = emit_resolve_type(ctx, e->type);
+    const AdtDef *def = t.kind == TY_ADT ? t.as.adt_.def : NULL;
+    if (!def || def->is_heap || def->n_ctors != 1 || !def->ctors[0]) return NULL;
+    const char *want = emit_type_c_name(ctx, t);
+    return (want && strcmp(want, ret_ct) == 0) ? def : NULL;
+}
+
+static void adopt_pending_drain(EmitCtx *ctx, Buf *body, uint32_t mark, const Expr *e,
+                                const char *tmp, const char *ret_ct) {
+    const AdtDef *def = (ctx->n_adopt_pending > mark)
+        ? adopt_result_struct(ctx, e, ret_ct) : NULL;
+    while (ctx->n_adopt_pending > mark) {
+        --ctx->n_adopt_pending;
+        char *env = ctx->adopt_pending[ctx->n_adopt_pending];
+        if (def && tmp && ctx->adopt_pending_call[ctx->n_adopt_pending] == e) {
+            const CtorDef *ctor = def->ctors[0];
+            for (uint32_t fi = 0; fi < ctor->n_fields; fi++) {
+                if (ctor->fields[fi].kind != TY_FN || !ctor->fields[fi].full_type ||
+                    ctor->fields[fi].full_type->kind != TY_FN ||
+                    !ctor->fields[fi].full_type->as.fn.boxed)
+                    continue;
+                char *mp = adt_field_member_path(def, ctor, fi);
+                indent_buf(body, ctx->indent);
+                buf_printf(body,
+                           "__tur_polybox_adopt((int64_t)(intptr_t)((%s).%s), (void *)(%s));\n",
+                           tmp, mp, env);
+                free(mp);
+            }
+        }
+        free(env);
+    }
+}
+
 /* carrier-sum-option-boxes-have-no-owner (dictionary dispatch): is `e` a
  * dict-dispatched call inside a PINNED dict clone whose pinned method is `rc`
  * (the re-resolved callee the argument loop already holds), and does that
@@ -8996,6 +9058,7 @@ char *emit_value(EmitCtx *ctx, Buf *body, const Expr *e) {
     uint32_t sum_mark = ctx->n_sum_pending;
     uint32_t vsp_mark = ctx->n_vsp_pending;
     uint32_t clo_mark = ctx->n_clo_pending;
+    uint32_t adopt_mark = ctx->n_adopt_pending;
     char *v = emit_value_dispatch(ctx, body, e);
     g_emit_expr_depth--;
     /* S1/findings 16: capture-and-clear the builder's ret-type note
@@ -9169,6 +9232,7 @@ char *emit_value(EmitCtx *ctx, Buf *body, const Expr *e) {
         rgn_id < 0 && !e->any_drop_after &&
         ctx->n_any_pending == any_mark && ctx->n_sum_pending == sum_mark &&
         ctx->n_vsp_pending == vsp_mark && ctx->n_clo_pending == clo_mark &&
+        ctx->n_adopt_pending == adopt_mark &&
         !emit_call_is_raw_slot_read(e) &&
         !(emit_call_drop_after_stamped(ctx, e) &&
           emit_call_returns_fresh_sum_box(ctx, e))) {
@@ -9464,6 +9528,7 @@ char *emit_value(EmitCtx *ctx, Buf *body, const Expr *e) {
     sum_pending_drain(ctx, body, sum_mark);
     vsp_pending_drain(ctx, body, vsp_mark);
     clo_pending_drain(ctx, body, clo_mark);
+    adopt_pending_drain(ctx, body, adopt_mark, e, tmp, ret_ct);
     /* And if THIS call is itself an owned `any` argument, its temp is what the
      * enclosing call will drop.  Pushed after the drain so it belongs to the
      * PARENT's mark, not this node's. */
@@ -15163,7 +15228,44 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                               closure_env_drop_ok_under_scalar_result(ca->as.closure_.closure)) &&
                              emit_param_spawn_settled_nonretain(fn_binding, i))
                         clo_pending_push(ctx, clo_env_tmp);
+                    /* closure-stored-beyond-its-let-has-no-owner: a
+                     * constructor function that keeps this parameter nowhere
+                     * but the struct it returns -- `(wrap (fn ...))` with
+                     * `(defn wrap [f] (Holder f 1))`.  The lambda has no
+                     * binder, and the struct's re-pack box owned nothing, so
+                     * the env leaked whether the struct stayed or left.  The
+                     * struct takes it over once the call has returned. */
+                    else if (ca && ca->kind == EX_CLOSURE && ca->as.closure_.closure &&
+                             ca->as.closure_.closure->n_captures > 0 &&
+                             (!reresolved_callee || reresolved_callee->binding == fn_binding) &&
+                             elab_call_result_takes_closure_arg(e, i) &&
+                             ensure_polybox(ctx))
+                        adopt_pending_push(ctx, clo_env_tmp, e);
                     free(clo_env_tmp);
+                } else {
+                    /* ...and a `let`-bound lambda MOVED into this call
+                     * (fnfield_decide_far_move: this argument is its only
+                     * mention, and its own `let` no longer frees it).  The
+                     * binding holds the env handle. */
+                    const Expr *ca = emit_arg;
+                    while (ca && (ca->kind == EX_ASCRIBE || ca->kind == EX_POLY_WRAP))
+                        ca = ca->kind == EX_ASCRIBE ? ca->as.ascribe_.inner
+                                                    : ca->as.poly_wrap_.inner;
+                    const Binding *mb = (ca && ca->kind == EX_VAR) ? ca->as.var.binding : NULL;
+                    if (mb && mb->fnfield_moved_into &&
+                        mb->fnfield_moved_into->kind == EX_CALL &&
+                        !mb->fnfield_moved_into->as.call_.ctor &&
+                        !mb->is_param && !mb->is_global && !mb->is_poly_fn &&
+                        (!reresolved_callee || reresolved_callee->binding == fn_binding) &&
+                        elab_call_result_takes_closure_arg(e, i) && ensure_polybox(ctx)) {
+                        char *ev = emit_value(ctx, body, ca);
+                        Buf eb; buf_init(&eb);
+                        buf_printf(&eb, "(intptr_t)(%s)", ev);
+                        buf_putc(&eb, '\0');
+                        adopt_pending_push(ctx, eb.data, e);
+                        buf_free(&eb);
+                        free(ev);
+                    }
                 }
                 if (rgn_erased && raw) {
                     if (emit_str_is_bare_ident(raw)) {
@@ -21594,7 +21696,15 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                 buf_printf(body, "void *%s = malloc(sizeof(void *) + 3 * sizeof(int64_t));\n",
                            pbase);
                 indent_buf(body, ctx->indent);
-                buf_printf(body, "*(void (**)(void *))%s = 0;\n", pbase);
+                /* closure-stored-beyond-its-let-has-no-owner: a box stored in
+                 * a struct field by a constructor function (field_sink) gets
+                 * a NAMED header that does what NULL does (free the box) and
+                 * says the handle is a re-pack box, so the caller that minted
+                 * the env can hand it over (ensure_polybox,
+                 * __tur_polybox_adopt). */
+                buf_printf(body, "*(void (**)(void *))%s = %s;\n", pbase,
+                           (e->as.poly_to_fat_.field_sink && ensure_polybox(ctx))
+                               ? "__tur_polybox_drop" : "0");
                 indent_buf(body, ctx->indent);
                 buf_printf(body, "int64_t *%s = (int64_t *)((char *)%s + sizeof(void *));\n",
                            box, pbase);

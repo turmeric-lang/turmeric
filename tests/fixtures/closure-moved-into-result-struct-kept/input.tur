@@ -1,7 +1,10 @@
 ;; closure-stored-beyond-its-let-has-no-owner: what the move into the
 ;; constructor a `let` returns refuses -- each a leak, never a free:
 ;; `twice` names its lambda twice (the struct would free one env twice);
-;; `sib`'s second lambda captures the first; `borrowed` puts a caller's
+;; `sib`'s second lambda captures the first, which is therefore named twice
+;; and kept (the second is named once, and is moved in alone since the move
+;; to a lambda's one destination: the struct owns that field, and `main`'s
+;; binder frees it); `borrowed` puts a caller's
 ;; closure beside it (the struct would free that too); `performs` binds a
 ;; perform after the lambda, so a multi-shot resume would build two structs
 ;; around it; `counter3` has a third lambda, outside the struct, that captures

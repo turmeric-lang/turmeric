@@ -1,0 +1,45 @@
+;; closure-stored-beyond-its-let-has-no-owner (a parameter the callee's result
+;; takes over): what the hand-over refuses -- each a leak, never a free.  The
+;; caller gives a lambda's env to the struct only when the callee is proven to
+;; return exactly once and its result is checked, at run time, to hold that
+;; env behind a re-pack box:
+;;   `loud`  prints before it builds (not proven to return once);
+;;   `probe` calls its parameter (the lambda could perform);
+;;   `maybe` holds the lambda on one path only: the other path's is not freed;
+;;   `stash` keeps a copy of its struct in a global as well;
+;;   `park`  puts the struct in a global, which the second `park` overwrites.
+;; `main` calls through every one of them afterwards, so a wrong free is a
+;; use-after-free the leak-check gate fails on.  See known-leak.
+(defstruct Holder [run : (fn [int] int)  tag : int])
+(defstruct ^copy CH [run : (fn [int] int)  tag : int])
+(defn zero [x : int] : int 0)
+(def ^mut kept : CH (CH zero 0))
+(def ^mut kept2 : Holder (Holder zero 0))
+(defn loud [f : (fn [int] int)] : Holder (do (println 7) (Holder f 1)))
+(defn probe [f : (fn [int] int)] : Holder (let [n (f 1)] (Holder f n)))
+(defn maybe [c : bool f : (fn [int] int)] : Holder
+  (if c (Holder f 1) (Holder zero 0)))
+(defn stash [f : (fn [int] int)] : CH
+  (let [h (CH f 1)] (set! kept h) h))
+(defn wrap [f : (fn [int] int)] : Holder (Holder f 1))
+(defn park [k : int] : int
+  (do (set! kept2 (wrap (fn [x : int] : int (+ x k)))) 0))
+(defn main [] : int
+  (let [k 5
+        a (loud (fn [x : int] : int (+ x k)))
+        b (probe (fn [x : int] : int (* x k)))
+        c (maybe true (fn [x : int] : int (- x k)))
+        d (maybe false (fn [x : int] : int (- x k 1)))
+        e (stash (fn [x : int] : int (+ x k k)))]
+    (println ((.run a) 10))
+    (println ((.run b) 10))
+    (println (.tag b))
+    (println ((.run c) 10))
+    (println ((.run d) 10))
+    (println ((.run e) 10)))
+  (println ((.run kept) 10))
+  (park 9)
+  (println ((.run kept2) 10))
+  (park 10)
+  (println ((.run kept2) 10))
+  0)

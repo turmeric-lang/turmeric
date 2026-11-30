@@ -479,6 +479,17 @@ typedef struct EmitCtx {
     char    **clo_pending;
     uint32_t  n_clo_pending;
     uint32_t  cap_clo_pending;
+    /* closure-stored-beyond-its-let-has-no-owner (a parameter the callee's
+     * result takes over): pending ADOPTIONS.  A capturing closure handed to a
+     * constructor function that keeps it nowhere but the struct it returns
+     * (elab_call_result_takes_closure_arg) is given to that struct once the
+     * call has returned: the hoist temp's re-pack box takes the env over
+     * (__tur_polybox_adopt).  Each entry is the env's C expression and the
+     * call it belongs to; an entry whose call never materialized is dropped. */
+    char    **adopt_pending;
+    const struct Expr **adopt_pending_call;
+    uint32_t  n_adopt_pending;
+    uint32_t  cap_adopt_pending;
     /* The env temp (past-header pointer) of the most recent heap closure env
      * the EX_CLOSURE emission allocated, or NULL; the call argument loop
      * clears it before emitting an argument and reads it after. */
@@ -552,6 +563,7 @@ typedef struct EmitCtx {
      * docs/archive/c-name-accessors-share-static-buffers.md. */
     char    **fatbox_keys;
     bool      fatbox_keep_emitted;   /* __tur_fatbox_keep glue is in thunk_typedefs */
+    bool      polybox_emitted;       /* __tur_polybox_* glue is in thunk_typedefs */
     char    **fatbox_names;
     uint32_t  n_fatbox_keys;
     uint32_t  cap_fatbox_keys;
@@ -1286,6 +1298,10 @@ bool fnfield_struct_escapes_reaped(const Expr *scope, const Binding *h,
 void fnfield_struct_param_uses(const Expr *body, const Binding *p,
                                bool *reads, bool *result_only);
 bool fnfield_struct_leaves_only_as_result(const Expr *body, const Binding *h);
+/* elab_forms.c: does the struct call `c` returns take closure argument `i`
+ * over -- held behind a re-pack box in the result and kept nowhere else, by a
+ * callee that returns exactly once? */
+bool elab_call_result_takes_closure_arg(const Expr *c, uint32_t i);
 /* Any inline-C block anywhere in `e`, nested lambdas included (precise). */
 bool expr_contains_inline_c_block(const Expr *e);
 /* closure-stored-beyond-its-let-has-no-owner: may `lam`'s env own binding
@@ -1677,6 +1693,7 @@ const char *ensure_static_fatbox_dual(EmitCtx *ctx, const char *win_shim,
 /* Emit the no-op drop glue the static / stack fat boxes carry as their
  * header, once.  False when there is nowhere to put it. */
 bool ensure_fatbox_keep(EmitCtx *ctx);
+bool ensure_polybox(EmitCtx *ctx);
 /* catch-unwind-aggregate-return-miscompiled: per-type boxing trampoline for an
  * aggregate-returning catch-unwind / catch-panic-of thunk. */
 /* type-of-cast-kind-granularity: the `any` box tag for a type -- its TypeKind

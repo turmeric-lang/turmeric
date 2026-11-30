@@ -2397,8 +2397,17 @@ struct Expr {
          * is dead when the call returns and lives on the stack.  Only the
          * argument-position conversion sets it; a tail-leaf or join
          * conversion hands the box out and keeps the heap. */
+        /* closure-stored-beyond-its-let-has-no-owner: field_sink, the box
+         * is a constructor's boxed closure-field argument in a function that
+         * returns such a struct (elab_stamp_fnfield_freshness marks it).  Its
+         * header then NAMES it a re-pack box, so a caller that handed the
+         * function a fresh lambda can give the env to it
+         * (__tur_polybox_adopt).  Only a STORED fn value is so marked: one
+         * that carries an effect is refused there, so the CPS fat dispatch,
+         * which probes slot 1 of a NULL-headered box, never needs to
+         * recognise this header. */
         struct { struct Expr *inner; const struct Type *sink_fn_type;
-                 bool stack_ok; } poly_to_fat_;
+                 bool stack_ok; bool field_sink; } poly_to_fat_;
         /* EX_BYVAL_CLONE: the shared view being copied. */
         struct { struct Expr *expr; } byval_clone_;
         /* Phase HRT2: Existential types.
