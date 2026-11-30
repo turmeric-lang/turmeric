@@ -1222,27 +1222,45 @@ static bool fnfield_move_pure_arg(const Expr *a) {
     }
 }
 /* Every mention of `b`, a call of it included (`(b x)` carries it in the
- * call's fn_binding, which the use count above leaves out on purpose). */
-typedef struct { const Binding *b; int n; } FnfieldMentionUd;
-static bool fnfield_mention_visit(const Expr *x, void *ud) {
-    FnfieldMentionUd *u = (FnfieldMentionUd *)ud;
-    if (x->kind == EX_CALL && x->as.call_.fn_binding == u->b) u->n++;
-    FnfieldUseUd uu = { u->b, 0 };
-    /* fnfield_use_visit counts vars, captures, set!, inline C and defers --
-     * for this node only, so ask it about the node and recurse here. */
+ * call's fn_binding, which the use count above leaves out on purpose), and
+ * how many of them are such a call. */
+typedef struct { const Binding *b; int n; int calls; } FnfieldCallUseUd;
+static bool fnfield_call_use_visit(const Expr *x, void *ud) {
+    FnfieldCallUseUd *u = (FnfieldCallUseUd *)ud;
+    if (x->kind == EX_CALL && x->as.call_.fn_binding == u->b) {
+        u->n++;
+        u->calls++;
+    }
     switch (x->kind) {
         case EX_VAR: case EX_CLOSURE: case EX_FN_DEF: case EX_DEFER:
-        case EX_INLINE_C: case EX_SET:
+        case EX_INLINE_C: case EX_SET: {
+            FnfieldUseUd uu = { u->b, 0 };
             (void)fnfield_use_visit(x, &uu);
             u->n += uu.n;
             if (x->kind == EX_VAR || x->kind == EX_CLOSURE || x->kind == EX_FN_DEF)
-                return u->n > 1;
+                return false;
             break;
+        }
         default:
             break;
     }
-    if (u->n > 1) return true;
-    return cps_visit_children(x, fnfield_mention_visit, ud);
+    return cps_visit_children(x, fnfield_call_use_visit, ud);
+}
+
+/* Does a `let` in `x` bind anything from `h` -- an init that names it? */
+typedef struct { const Binding *h; bool found; } FnfieldRebindUd;
+static bool fnfield_rebind_visit(const Expr *x, void *ud) {
+    FnfieldRebindUd *r = (FnfieldRebindUd *)ud;
+    if (x->kind == EX_LET || x->kind == EX_LETREC) {
+        for (uint32_t j = 0; j < x->as.let_.n && !r->found; j++) {
+            FnfieldUseUd uu = { r->h, 0 };
+            if (x->as.let_.bindings[j].init)
+                (void)fnfield_use_visit(x->as.let_.bindings[j].init, &uu);
+            if (uu.n > 0) r->found = true;
+        }
+        if (r->found) return true;
+    }
+    return cps_visit_children(x, fnfield_rebind_visit, ud);
 }
 
 void elab_fnfield_note_moves(Elab *e, const Expr *let) {
@@ -1340,7 +1358,6 @@ typedef struct { const Binding *b; int n; const Expr *skip; } FnfieldSkipUd;
 static bool fnfield_skip_visit(const Expr *x, void *ud) {
     FnfieldSkipUd *u = (FnfieldSkipUd *)ud;
     if (x == u->skip) return false;
-    FnfieldMentionUd m = { u->b, 0 };
     if (x->kind == EX_CALL && x->as.call_.fn_binding == u->b) u->n++;
     switch (x->kind) {
         case EX_VAR: case EX_CLOSURE: case EX_FN_DEF: case EX_DEFER:
@@ -1355,7 +1372,6 @@ static bool fnfield_skip_visit(const Expr *x, void *ud) {
         default:
             break;
     }
-    (void)m;
     if (u->n > 0) return true;
     return cps_visit_children(x, fnfield_skip_visit, ud);
 }
@@ -1411,12 +1427,32 @@ static void fnfield_decide_move(const FnfieldPendingMove *m) {
             return;
     }
     if (at == UINT32_MAX) return;
-    /* `cap` named once in the whole `let` -- that argument. */
-    FnfieldMentionUd u = { cb, 0 };
-    for (uint32_t j = 0; j < let->as.let_.n && u.n <= 1; j++)
-        if (j != i) fnfield_mention_visit(let->as.let_.bindings[j].init, &u);
-    if (u.n <= 1) fnfield_mention_visit(let->as.let_.body, &u);
-    if (u.n != 1) return;
+    /* `cap` named once in the whole `let` -- that argument -- apart from
+     * direct calls `(cap x)` after the struct is built (the constructor's
+     * other arguments are pure, so none is in there).  Such a call reaches the
+     * env the struct now holds, as `((.run h) x)` would, and keeps nothing.
+     *
+     * It must not run after the struct's closures are freed.  This `let`'s
+     * own frees come after its body, and a binding of this `let` that takes
+     * `h` over encloses everything after it.  What could free them earlier
+     * is a `let` NESTED in the scope whose binding takes `h` over -- a
+     * let-bound move of a move-only struct is an owner (fnfield_fresh_walk),
+     * as is a call-head temp `((.run (keep h)) 1)` -- after which `h` is not
+     * named again, but `cap` still could be called.  `((.run h) x)` would be
+     * a use after the move there; `(cap x)` is not.  So calls are allowed
+     * only when no nested `let` binds anything from `h`. */
+    FnfieldCallUseUd u = { cb, 0, 0 };
+    for (uint32_t j = 0; j < let->as.let_.n; j++)
+        if (j != i) fnfield_call_use_visit(let->as.let_.bindings[j].init, &u);
+    fnfield_call_use_visit(let->as.let_.body, &u);
+    if (u.n - u.calls != 1) return;
+    if (u.calls > 0) {
+        FnfieldRebindUd r = { hb, false };
+        for (uint32_t j = i + 2; j < let->as.let_.n && !r.found; j++)
+            fnfield_rebind_visit(let->as.let_.bindings[j].init, &r);
+        if (!r.found) fnfield_rebind_visit(let->as.let_.body, &r);
+        if (r.found) return;
+    }
     /* The more permissive of the two walks the closure's own `let` may use: a
      * CPS `let` frees through the reap list, where a `perform` is not an
      * escape (cps_closure_env_freeable).  Escaping even there, no `let` would

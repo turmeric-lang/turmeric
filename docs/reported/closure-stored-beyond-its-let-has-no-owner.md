@@ -1,5 +1,30 @@
 # A closure stored where it outlives its `let` is never freed
 
+**A moved lambda that is also called, 2026-11-30 (later still).** The move
+into the next binding's struct required the lambda to be named nowhere else
+in its `let`. A direct call `(cap x)` after the struct is built is allowed
+now (`fnfield_decide_move`, `src/compiler/elab_forms.c`). It reaches the env
+the struct holds, as `((.run h) x)` would, and keeps nothing.
+
+The call must not run after the struct's closures are freed. The `let`'s own
+frees come after its body, and a binding of the same `let` that takes the
+struct over encloses everything after it. A `let` NESTED in the scope can
+free them earlier: a let-bound move of a move-only struct owns it, and so
+does a call-head temp such as `((.run (keep h)) 1)`. After that `h` cannot
+be named again, but `cap` can still be called, which is a use-after-free.
+So a lambda that is called is moved only when no nested `let` binds anything
+from the struct.
+
+`tests/fixtures/closure-moved-and-called` pins the freed shapes
+(leak-checked; 96 B in 4 allocations on the previous commit): a call before
+the struct leaves, in a later binding, in a nested `let` that binds nothing
+of the struct, in a loop, and through a `^copy` struct.
+`closure-moved-and-called-cps` does the same in a `let` that performs (144 B
+in 6). `closure-move-refused` swaps its old "used again" shape, now freed,
+for the nested-`let` one (`rebound`), still refused. With the refusal
+switched off, `rebound` is a heap-use-after-free under the leak-check build.
+No other fixture's emitted C changes, and no turmeric-spices file does.
+
 **The CPS half, 2026-11-30 (the same day, later).** A struct that owns its
 closure leaked on the CPS path whenever its `let` performed. The free
 (`Binding.drops_fn_fields`) is decided by the strict escape walk, where a
@@ -224,7 +249,9 @@ now initialises it.
 
 The move is refused, and the lambda still leaks, when:
 
-- the lambda is used again;
+- the lambda is used again, other than by a direct call (a call is allowed
+  since 2026-11-30, unless a nested `let` may take the struct over first:
+  above);
 - another closure field of the struct is borrowed, since the struct would
   then free that one too;
 - something evaluated between the two could perform, since a multi-shot
@@ -242,7 +269,8 @@ there is a double free.
 - an owner struct whose copy is kept in a global, when that global is then
   overwritten (the copy is reachable until then; a global's initial value is
   no longer a leak, above);
-- the refused moves and captures;
+- the refused moves and captures (a lambda only called again is moved
+  since 2026-11-30);
 - a `^mut` cell shared by two lambdas in one `let`, or captured by a lambda
   that is not the `let`'s result;
 - a lambda handed to a function that keeps its parameter past the call --

@@ -1,0 +1,52 @@
+;; closure-stored-beyond-its-let-has-no-owner: a `let`-bound lambda moved into
+;; the struct the next binding builds may also be CALLED directly afterwards,
+;; `(cap x)`: that reaches the env the struct now holds, as `((.run h) x)`
+;; would, and keeps nothing.  The struct's last owner frees it -- `main`'s
+;; binders here.  Called before the struct leaves, in a later binding, in a
+;; nested `let` that binds nothing of the struct, in a loop, and through a
+;; ^copy struct.  `stays` keeps its struct in scope, so nothing moves and the
+;; lambda's own `let` frees it.  Leak-checked.
+(defstruct Holder [run : (fn [int] int)  tag : int])
+(defstruct ^copy CH [run : (fn [int] int)  tag : int])
+(defn keep [h : Holder] : Holder h)
+(defn twice [k : int] : Holder
+  (let [cap (fn [x : int] : int (+ x k))
+        h   (Holder cap 1)]
+    (println (cap 1))
+    (keep h)))
+(defn later [k : int] : Holder
+  (let [cap (fn [x : int] : int (* x k))
+        h   (Holder cap 2)
+        y   (cap 3)]
+    (let [t (cap y)]
+      (println t))
+    h))
+(defn spin [k : int n : int] : Holder
+  (let [cap (fn [x : int] : int (+ x k))
+        h   (Holder cap 3)]
+    (let [^mut acc 0 ^mut i 0]
+      (while (< i n)
+        (set! acc (cap acc))
+        (set! i (+ i 1)))
+      (println acc))
+    h))
+(defn copied [k : int] : CH
+  (let [cap (fn [x : int] : int (- x k))
+        h   (CH cap 4)]
+    (println (cap 100))
+    h))
+(defn stays [k : int] : int
+  (let [cap (fn [x : int] : int (+ x k))
+        h   (Holder cap 5)]
+    (+ (cap 1) ((.run h) 2))))
+(defn main [] : int
+  (let [a (twice 3)
+        b (later 4)
+        c (spin 2 5)
+        d (copied 7)]
+    (println ((.run a) 10))
+    (println ((.run b) 10))
+    (println ((.run c) 10))
+    (println ((.run d) 10))
+    (println (stays 6)))
+  0)
