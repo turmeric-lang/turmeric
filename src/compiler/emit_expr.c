@@ -2879,6 +2879,18 @@ static char *bridge_control_result_int_ptr(EmitCtx *ctx, char *v, Type ltype,
      * else its representation -- the int64->void* straddle of a closure
      * carrier declared int64 is only visible in the recorded one. */
     const char *vcty = emit_value_spelled_ctype(ctx, v, tail, true);
+    /* closure-field-read-as-let-tail-assigns-int-to-void-ptr: a closure
+     * field's read is always spelled as its int64 word (the EX_GET_FIELD
+     * emitter forces `cty` to int64_t for a fn-typed field), whatever the
+     * fn type's representation says -- `(let [h (mk)] (.run h))` stored
+     * `(int64_t)(h).run` into the `void *` result temp as is. */
+    {
+        const Expr *tp = tail;
+        while (tp && tp->kind == EX_ASCRIBE) tp = tp->as.ascribe_.inner;
+        if (tp && tp->kind == EX_GET_FIELD && tp->type.kind == TY_FN &&
+            strncmp(v, "(int64_t)", 9) == 0)
+            vcty = "int64_t";
+    }
     if (!vcty) return v;
     size_t vL = strlen(vcty);
     bool val_is_i64 = strcmp(vcty, "int64_t") == 0;
@@ -6157,6 +6169,13 @@ static bool expr_is_pbp_param(EmitCtx *ctx, const Expr *struct_expr);
  * emitted as.  NULL when no cast is needed. */
 static const char *if_arm_word_ptr_cast(EmitCtx *ctx, const char *temp_c,
                                         const char *arm) {
+    /* closure-field-read-as-let-tail-assigns-int-to-void-ptr: an arm spelled
+     * as an int64 word by its own leading cast -- a closure field's read,
+     * `(int64_t)(h).run` -- into a pointer temp. */
+    if (temp_c && arm && strncmp(arm, "(int64_t)", 9) == 0) {
+        size_t tl0 = strlen(temp_c);
+        if (tl0 > 0 && temp_c[tl0 - 1] == '*') return temp_c;
+    }
     if (!temp_c || !arm || !emit_str_is_bare_ident(arm)) return NULL;
     /* heap-adt-word-slot-missing-cast: a parameter arm too (`(if c e e)` on a
      * `:heap` parameter `e`, the word, into a `tur_adt_X *` merge temp). */

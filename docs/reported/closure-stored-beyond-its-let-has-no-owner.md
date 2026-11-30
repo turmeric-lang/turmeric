@@ -84,8 +84,9 @@ Found on the way, both reproducing on `main`:
   storing a capture-free lambda or a named defn into a boxed closure field
   with `set!` stored the bare C function, and calling the field crashed.
   Fixed the same day;
-- [closure-field-read-as-let-tail-assigns-int-to-void-ptr](closure-field-read-as-let-tail-assigns-int-to-void-ptr.md),
-  a C warning that keeps `(let [c ...] (.inc c))` out of a fixture.
+- [closure-field-read-as-let-tail-assigns-int-to-void-ptr](../archive/closure-field-read-as-let-tail-assigns-int-to-void-ptr.md),
+  a C warning that kept `(let [c ...] (.inc c))` out of a fixture. Fixed the
+  same day.
 
 **A call that hands back one of its arguments, 2026-11-30 (later again).**
 `(Holder (pick f g c) 1)` with `pick`'s body `(if c a b)` leaked both
