@@ -5,9 +5,12 @@
 > scope exit); a violation is an error, not a warning (the language is still
 > beta); the same rules should apply to the other containers, not only
 > `Vec`; phase P1 does not ship on its own, it goes under the flag with the
-> rest; a consuming parameter is written `^own`; and sharing an element is
-> done with `rc<T>`, with nothing new at first. The open questions at the end
-> are not settled.
+> rest; a consuming parameter is written `^own`; sharing an element is done
+> with `rc<T>`, with nothing new at first; the call-head read
+> `((vec-get v 0) x)` needs no annotation; and a place the running code can
+> reach (a `^mut` global, an `rc`-shared container) defers a drop until no
+> call through it is running. No design question is open. Two facts are still
+> to be checked before P6; they are listed at the end.
 
 This plan is where two open reports end:
 
@@ -158,6 +161,55 @@ The escape walk that follows a closure through a struct (`EscAlias`,
 `src/compiler/emit_core.c`) is the starting point: a `let` bound to a read is
 an alias of the element, and the container is its scope.
 
+#### The call-head read needs no annotation
+
+`((vec-get v 0) x)` is the common spelling, and it stays as it is (decided
+2026-11-30). It is a borrow that lasts exactly one call, and it is legal
+wherever a `let`-bound read would be.
+
+One check applies, the same one a `let`-bound read gets. The arguments are
+evaluated after the element is read, so they may not drop or replace it:
+
+```turmeric
+((vec-get v 0) (vec-pop! v))   ; refused: the argument drops what the head borrowed
+```
+
+For a container held by a local this is all that is needed. The container
+has one owner, so a closure stored in it cannot also hold it: capturing the
+container either moves it (and then nothing more can be pushed into it) or
+borrows it (and then the closure may not leave). The called closure has no
+way to reach the container it lives in.
+
+#### A place the running code can reach defers its drops
+
+A `^mut` global, and a container shared through `rc`, are different: the
+called closure can name the global, or hold another `rc` to the container,
+and replace the very element that is running.
+
+```turmeric
+(def ^mut handler : (fn [int] int) start)
+
+(defn next-state [x : int] : int
+  (do (set! handler other)     ; would drop the closure we are inside
+      (+ x k)))                ; ...and then read a freed capture
+```
+
+Such a place **defers the drop** (decided 2026-11-30). A call through it is
+counted while it runs. A `set!`, a `vec-set!` or a removal that would drop
+an element while that count is not zero parks the old value instead, and it
+is dropped when the count returns to zero. A handler that replaces or
+removes itself, which is a legitimate pattern, keeps working, and user code
+does not change.
+
+- **It costs a counter** on each owning `^mut` global and each `rc`-shared
+  container, touched around every call through one of its elements, and a
+  slot for a parked value. The compiler knows statically which reads go
+  through such a place; a local container pays nothing.
+- **The alternatives were** to never drop (today: 24 B leaked per
+  reassignment), to panic on a reassignment during a call (cheaper, but it
+  turns the self-replacing handler into a crash), and to require `rc<T>`
+  with a count held for the call (a type change in user code).
+
 ### R3. A container local is dropped at scope exit
 
 A `let` that binds a fresh container owns it, and frees it when the `let` ends
@@ -215,8 +267,11 @@ Each phase lands with a leak-checked fixture for what it frees and an
 6. **P5: the other containers.** The same three rules for `Set`, `Map`,
    `mutmap` and `grid`, and for a struct field that holds a container (the
    struct's drop glue drops it).
-7. **P6: `^mut` globals.** A store moves and a read borrows, as for a
-   container. When the old value is dropped is the open question below.
+7. **P6: `^mut` globals and `rc`-shared containers.** A store moves and a
+   read borrows, as for a container, and a drop is deferred while a call
+   through the place is running (R2, above). Until this phase a reassigned
+   global leaks its old value, as it does today. The two checks at the end of
+   this plan come first.
 8. **P7: graduation.** The refused-site counts, the migrations, and the flag
    becomes the default.
 
@@ -251,14 +306,15 @@ Each phase lands with a leak-checked fixture for what it frees and an
   mask. R1's declared consuming parameter is the same mechanism, so the
   calling convention it settles should be the one that work reuses.
 
-## Open questions
+## To check before P6
 
-1. **When a reassigned global drops its old value.** `(set! g new)` on a
-   `^mut` global of an owning type would drop the old value. That is unsafe
-   if the old closure is running at the time (it reassigned its own global),
-   or another thread is calling through it. The choices are to defer the
-   drop, to count such values, or to require `rc<T>` for a global that is
-   reassigned. The move-in and borrow-out rules apply either way.
-2. **Does the call-head read stay as it is?** `((vec-get v 0) x)` borrows for
-   the length of one call and is the common spelling. It should need no
-   annotation.
+No design question is open. Two facts decide how the deferred drop is built,
+and neither has been checked:
+
+1. **Threads.** If a spawned thread can call through a global while another
+   thread reassigns it, the in-use counter has to be atomic. The reassignment
+   is then already a race on the global itself.
+2. **Continuations.** A call that captures a multi-shot continuation can
+   return more than once, or not at all, so its count cannot be trusted. Such
+   a call should leave the old value undropped (the leak it is today), never
+   drop it early.
