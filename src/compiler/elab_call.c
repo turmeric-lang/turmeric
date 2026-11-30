@@ -11,6 +11,7 @@
 #include "cps.h"          /* cps_expr_uses_control -- the control-widen hoist */
 bool sum_box_reader_name(const char *nm);  /* emit_core.c; see emit_internal.h */
 bool expr_is_fresh_any_closure(const Expr *x);  /* emit_core.c; see emit_internal.h */
+bool call_hands_back_arg(const Expr *c, uint32_t *idx);  /* emit_core.c; see emit_internal.h */
 #include "experiments.h"  /* Slice 3 (constrained-hkt-forall): hkt-hrt gate */
 #include "mono_specs.h"   /* VBM1 (van-laarhoven-monomorphization): spec registry */
 
@@ -701,7 +702,7 @@ static bool saffron_operand_has_call(const Expr *op) {
      * seam for it to cross. */
     if (op->type.kind == TY_NIL) return false;
     switch (op->kind) {
-        case EX_CALL:
+        case EX_CALL: {
             /* effect-row-lost-through-a-constructor-argument: a CONSTRUCTOR call
              * is NOT a call for hoisting purposes.  It stores its
              * (independently-elaborated) argument values into a fresh aggregate
@@ -720,12 +721,20 @@ static bool saffron_operand_has_call(const Expr *op) {
              * errors/sized-return-claim-gadt-reject, on the INTERPRETED path
              * only -- `tur check` still reported it, which is why run.sh stayed
              * green and only run-turi.sh caught it). */
-            if (op->as.call_.ctor) {
+            /* closure-stored-beyond-its-let-has-no-owner: neither is a call
+             * that only hands its argument back (call_hands_back_arg,
+             * emit_core.c: the callee's body IS that parameter), so it cannot
+             * perform either.  Hoisted, `(Holder (ident f) 1)` became
+             * `(let [t (ident f)] (Holder t 1))`, which hid from the closure
+             * walks that the struct holds `f`, in every unit with an effect. */
+            uint32_t hi = 0;
+            if (op->as.call_.ctor || call_hands_back_arg(op, &hi)) {
                 for (uint32_t i = 0; i < op->as.call_.n_args; i++)
                     if (saffron_operand_has_call(op->as.call_.args[i])) return true;
                 return false;
             }
             return true;
+        }
         case EX_REINTERPRET:      return saffron_operand_has_call(op->as.reinterpret_.expr);
         case EX_ASCRIBE:      return saffron_operand_has_call(op->as.ascribe_.inner);
         case EX_UNION_INJECT: return saffron_operand_has_call(op->as.union_inject_.value);
@@ -840,10 +849,20 @@ Expr *elab_hoist_control_operands(Elab *e, Expr *node) {
     bool lazy_op = node->kind == EX_DYN_OP && node->as.dyn_op_.op &&
                    (strcmp(node->as.dyn_op_.op->name, "and") == 0 ||
                     strcmp(node->as.dyn_op_.op->name, "or")  == 0);
+    /* closure-stored-beyond-its-let-has-no-owner: a constructor's argument
+     * that is proven pure (rt_expr_is_pure: it computes a value and touches
+     * nothing, so it performs nothing) is not a call that needs the hoist.
+     * Hoisted, `(Holder cap (side))` became `(let [t (side)] (Holder cap t))`,
+     * which hid from the move into the struct that the struct holds `cap`.
+     * Asked of constructor arguments only, which is where that matters, so
+     * the purity walk does not run for every operand of every dynamic node.
+     * A callee whose body is not elaborated yet reads as not pure. */
+    bool ctor_node = node->kind == EX_CALL && node->as.call_.ctor;
     #define SAFFRON_HOIST_OPERAND(OP)                                          \
         ((OP) && (cps_expr_uses_control(OP)                                    \
                   || (!lazy_op && e->unit_has_user_effect                       \
-                      && saffron_operand_has_call(OP))))
+                      && saffron_operand_has_call(OP)                           \
+                      && !(ctor_node && rt_expr_is_pure(OP)))))
     /* compiled-args-not-evaluated-left-to-right: the hoisted operands run in
      * a `let` BEFORE the node, so an earlier operand left in place would be
      * read after them -- `(P counter (bump))` built P from the counter bump
@@ -1736,6 +1755,63 @@ static bool call_type_has_named_tyvar(const Type *t) {
         default:
             return false;
     }
+}
+
+/* set-closure-field-stores-bare-fn: a value stored into a concrete boxed
+ * `(fn ...)` field by `(set! (.f s) v)` must be the fat handle the field
+ * holds, as a constructor argument is (the ctor arm of the call path,
+ * "capturing-closure-in-struct-field-segv" / "fn-param-stored-in-struct-
+ * field-miscompiles").  A capture-free lambda or a named defn is a bare C
+ * function there, and the store copied it in as is: calling the field then
+ * read the function's code as the box's slot 0 and jumped through it.  Box
+ * it the same way -- a thin fn through EX_FN_TO_FAT, a `(fn ...)` parameter
+ * (the poly carrier, ptr<void>) through EX_POLY_TO_FAT; a capturing lambda
+ * (ptr<void>, already a box), a boxed fn and a `^fat` or fat-normalized
+ * parameter are left alone. */
+void elab_box_fn_value_for_field(Elab *e, Expr **slot, const Type *ft_in) {
+    Expr *fa = slot ? *slot : NULL;
+    if (!fa || !ft_in || ft_in->kind != TY_FN || !ft_in->as.fn.boxed || ft_in->as.fn.cfnptr)
+        return;
+    /* The box keeps its sink type for emission, long after this returns: the
+     * caller's field type may be a local (elab_set_field's `expected_field`),
+     * so keep an arena copy -- a pointer to the caller's frame was a
+     * stack-use-after-return that read garbage on macOS. */
+    Type *ft = (Type *)arena_alloc(e->arena, sizeof(Type));
+    *ft = *ft_in;
+    if (fa->type.kind == TY_PTR_VOID) {
+        const Expr *pv = fa;
+        while (pv && pv->kind == EX_ASCRIBE) pv = pv->as.ascribe_.inner;
+        const Binding *pb = (pv && pv->kind == EX_VAR) ? pv->as.var.binding : NULL;
+        if (pb && pb->is_param && pb->is_poly_fn && pb->poly_type &&
+            pb->poly_type->kind == TY_FN && !pb->poly_type->as.fn.cfnptr &&
+            pb->poly_type->as.fn.arity <= TUR_FAT_SHIM_MAX_ARITY) {
+            const Type *sink = !call_type_has_named_tyvar(ft) ? ft : pb->poly_type;
+            Type *bt = (Type *)arena_alloc(e->arena, sizeof(Type));
+            *bt = *sink;
+            bt->as.fn.boxed = true;
+            Expr *conv = expr_new(e->arena, EX_POLY_TO_FAT, *bt, fa->span);
+            conv->as.poly_to_fat_.inner = fa;
+            conv->as.poly_to_fat_.sink_fn_type = sink;
+            *slot = conv;
+        }
+        return;
+    }
+    if (fa->type.kind != TY_FN || fa->type.as.fn.boxed) return;
+    /* A `^fat` or fat-normalized parameter already holds the handle: the
+     * representation decision says so (repr_of_binding), as the argument
+     * loop asks it for a type-variable slot. */
+    if (fa->kind == EX_VAR && fa->as.var.binding &&
+        (fa->as.var.binding->is_fat || fa->as.var.binding->is_param) &&
+        repr_of_binding(fa->as.var.binding, REPR_POS_PARAM) == REPR_FAT_HANDLE)
+        return;
+    if (fa->type.as.fn.arity > TUR_FAT_SHIM_MAX_ARITY) return;
+    Type *bt = (Type *)arena_alloc(e->arena, sizeof(Type));
+    *bt = fa->type;
+    bt->as.fn.boxed = true;
+    Expr *shim = expr_new(e->arena, EX_FN_TO_FAT, *bt, fa->span);
+    shim->as.fn_to_fat_.inner = fa;
+    if (!call_type_has_named_tyvar(ft)) shim->as.fn_to_fat_.sink_fn_type = ft;
+    *slot = shim;
 }
 
 /* True when `t` mentions a named type variable equal to `name` anywhere in its
@@ -4072,6 +4148,37 @@ static Expr *elab_call_head_expr_inner(Elab *e, const Form *call, Expr *head_exp
 static Expr *elab_call_head_expr(Elab *e, const Form *call, Expr *head_expr) {
     Expr *gf = head_expr;
     while (gf && gf->kind == EX_ASCRIBE) gf = gf->as.ascribe_.inner;
+    /* effect-unit-field-read-hoist-leaks-returned-struct: in a unit that
+     * declares an effect the field read arrives with its receiver already
+     * bound out -- `(let [t (mk n)] (.run t))`, elab_hoist_control_operands --
+     * and that `let` ended before the call, so it could not free the closure
+     * the call runs.  Move the binding out around the call instead, which is
+     * the shape below makes, and let it own the receiver as below. */
+    if (gf && gf->kind == EX_LET && gf->as.let_.n == 1 && gf->as.let_.bindings &&
+        gf->as.let_.bindings[0].binding && gf->as.let_.bindings[0].init &&
+        gf->as.let_.body) {
+        LetBinding *lb = &gf->as.let_.bindings[0];
+        Expr *rd = gf->as.let_.body;
+        while (rd && rd->kind == EX_ASCRIBE) rd = rd->as.ascribe_.inner;
+        const Expr *se = rd && rd->kind == EX_GET_FIELD ? rd->as.get_field_.struct_expr : NULL;
+        while (se && se->kind == EX_ASCRIBE) se = se->as.ascribe_.inner;
+        const Expr *ro = lb->init;
+        while (ro && ro->kind == EX_ASCRIBE) ro = ro->as.ascribe_.inner;
+        if (se && se->kind == EX_VAR && se->as.var.binding == lb->binding &&
+            ro && ro->kind == EX_CALL && elab_type_owns_boxed_fnfield(lb->init->type)) {
+            Expr *inner = elab_call_head_expr_inner(e, call, gf->as.let_.body);
+            if (!inner) return NULL;
+            bool ok = !fnfield_result_can_carry(inner->type);
+            lb->binding->fnfield_owner = elab_fnfield_init_is_fresh(lb->init);
+            lb->binding->drops_fn_fields = ok && lb->binding->fnfield_owner;
+            elab_fnfield_note_let(e, lb->binding, lb->init, NULL, ok);
+            Expr *let_expr = expr_new(e->arena, EX_LET, inner->type, call->span);
+            let_expr->as.let_.bindings = lb;
+            let_expr->as.let_.n = 1;
+            let_expr->as.let_.body = inner;
+            return let_expr;
+        }
+    }
     if (gf && gf->kind == EX_GET_FIELD && gf->as.get_field_.struct_expr) {
         Expr *obj = gf->as.get_field_.struct_expr;
         const Expr *ro = obj;

@@ -12019,7 +12019,19 @@ static void emit_letraw(CE *ce, const CTerm *t) {
  * that site registers through __dk_reap_closure_once. */
 static void emit_fnfield_reap(CE *ce, Buf *out, CVar x, const char *bn, bool once) {
     const Binding *xb = x.bind;
-    if (!xb || !xb->drops_fn_fields || xb->type.kind != TY_ADT) return;
+    /* closure-stored-beyond-its-let-has-no-owner: drops_fn_fields_reaped is
+     * the answer for this backend, where a `perform` in the `let` is no
+     * escape -- this reap runs after every resume. */
+    if (!xb || xb->owned_by_capture || xb->type.kind != TY_ADT) return;
+    /* closure-stored-beyond-its-let-has-no-owner (partial ownership): a
+     * binder that owns only some of its closure fields reaps those. */
+    uint32_t mask = UINT32_MAX;
+    if (!(xb->drops_fn_fields || xb->drops_fn_fields_reaped)) {
+        if (!(xb->drops_fn_field_part || xb->drops_fn_field_part_reaped) ||
+            !xb->fnfield_part_mask)
+            return;
+        mask = xb->fnfield_part_mask;
+    }
     const AdtDef *def = xb->type.as.adt_.def;
     if (!def || def->n_ctors < 1 || !def->ctors[0]) return;
     if (x.ty == TY_NIL || x.ty == TY_NEVER || x.ty == TY_FN) return;
@@ -12034,6 +12046,7 @@ static void emit_fnfield_reap(CE *ce, Buf *out, CVar x, const char *bn, bool onc
         if (ctor->fields[fi].kind != TY_FN || !ft || ft->kind != TY_FN ||
             !ft->as.fn.boxed)
             continue;
+        if (mask != UINT32_MAX && (fi >= 32 || !(mask & (1u << fi)))) continue;
         char *mp = adt_field_member_path(def, ctor, fi);
         if (out) {
             indent_buf(out, 4);
@@ -15179,6 +15192,12 @@ static void emit_handle(CE *ce, const CTerm *t) {
      * (__dk_group_release): the env is then the list's last entry, and only
      * when the frame was never copied. */
     g_lh_join_release = true;
+    /* closure-stored-beyond-its-let-has-no-owner: a `let` local bound to the
+     * handle's value -- a struct that owns its closures, when the handled
+     * body and every clause produce a fresh one -- registers them as the
+     * continuation reads it out of its slot, as a heap join's local does
+     * (emit_fnfield_reap; once: a multi-shot resume delivers it again). */
+    g_lh_x_bind = t->as.handle.x.bind;
     emit_lifted(ce, kname, LH_RESUME_CONT, hxn, t->as.handle.x.ty, t->as.handle.x.type,
                 t->as.handle.body, NULL, caps);
     char uw[48], uwc[360]; unw_take(uw, sizeof uw, uwc, sizeof uwc);

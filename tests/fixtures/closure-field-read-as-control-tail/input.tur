@@ -1,0 +1,31 @@
+;; closure-field-read-as-let-tail-assigns-int-to-void-ptr: a closure field's
+;; read is spelled as its int64 word, and as the value of a `let`, a `do`, an
+;; `if` arm or a `match` arm it was stored into the control form's `void *`
+;; result temp with no cast (-Wint-conversion, which run.sh's representation
+;; check rejects).  Each getter here hands its closure back through one of
+;; those, and `main` calls what comes back.
+(defstruct Holder [run : (fn [int] int)  tag : int])
+(defn mk [k : int] : Holder (Holder (fn [x : int] : int (+ x k)) 1))
+(defn via-let [k : int] : (fn [int] int)
+  (let [h (mk k)]
+    (.run h)))
+(defn via-do [k : int] : (fn [int] int)
+  (let [h (mk k)]
+    (println 0)
+    (.run h)))
+(defn via-if [k : int c : bool] : (fn [int] int)
+  (let [h (mk k)
+        g (mk (+ k 1))]
+    (if c (.run h) (.run g))))
+(defn via-match [k : int] : (fn [int] int)
+  (let [h (mk k)]
+    (match (> k 2)
+      true  (.run h)
+      false (.run h))))
+(defn main [] : int
+  (println ((via-let 3) 4))
+  (println ((via-do 3) 4))
+  (println ((via-if 3 true) 4))
+  (println ((via-if 3 false) 4))
+  (println ((via-match 3) 4))
+  0)

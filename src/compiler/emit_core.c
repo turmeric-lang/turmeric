@@ -1263,6 +1263,14 @@ static bool esc_spawned_env_drop_ok(const Binding *b) {
            closure_env_drop_ok_under_scalar_result(c);
 }
 
+/* async-capturing-body-env-never-freed (sixteenth narrowing): set while
+ * emit_param_spawn_settled_nonretain walks a callee's body for one of its
+ * fn parameters.  A parameter's env is its caller's, so whether that env's
+ * drop may release something the spawned body's result views is the
+ * caller's question, asked where it frees (see the function). */
+static bool g_esc_param_spawn_ok = false;
+bool emit_param_spawn_settled_nonretain(const Binding *fb, uint32_t i);
+
 /* closure-let-in-self-tail-loop-leaks: when set, the only use that is not an
  * escape is an invocation -- the `^borrow` / inferred non-retaining parameter
  * and borrowed-rest relaxations are off.  Those are sound for a free at scope
@@ -1452,10 +1460,238 @@ static bool esc_is_tail(const EscAlias *a, const Expr *x) {
     return false;
 }
 
+/* closure-stored-beyond-its-let-has-no-owner (fix direction 4): is `c` a
+ * static call that hands back its argument `*idx` itself?  The callee is a
+ * global Turmeric defn whose body IS its type-variable parameter i --
+ * `(defn ident [T] [x : T] : T x)` -- so the call's value is the very word
+ * that was passed: no box is minted, and the callee keeps nothing and
+ * evaluates nothing else.  A closure handed through it is then wherever the
+ * call's result goes, as `(Holder f 1)` puts `f` in the struct, and a lambda
+ * written there is as fresh as one written at the constructor.
+ *
+ * A parameter of a concrete fn type is not taken: the callee may re-pack it
+ * (an EX_POLY_TO_FAT mints a box), so its result need not be the argument's
+ * word.  A callee with inline C is not either (it is opaque).  Read from the
+ * callee's FnDef, so a call elaborated before its callee answers no, which
+ * costs a leak, never a free. */
+bool call_hands_back_arg(const Expr *c, uint32_t *idx) {
+    while (c && c->kind == EX_ASCRIBE) c = c->as.ascribe_.inner;
+    if (!c || c->kind != EX_CALL || c->as.call_.ctor || c->as.call_.fn_expr ||
+        c->as.call_.dict_arg || !call_dispatch_is_static(c))
+        return false;
+    const Binding *fb = c->as.call_.fn_binding;
+    if (!fb || !fb->is_global || fb->body_is_inline_c || fb->type.kind != TY_FN ||
+        fb->type.as.fn.is_variadic)
+        return false;
+    const FnDef *fd = fb->source_fn_def;
+    if (!fd || !fd->body || !fd->params || fd->n_params != c->as.call_.n_args)
+        return false;
+    const Expr *x = fd->body;
+    for (int d = 0; x && d < 16; d++) {
+        if (x->kind == EX_ASCRIBE) x = x->as.ascribe_.inner;
+        else if (x->kind == EX_DO && x->as.do_.n == 1) x = x->as.do_.items[0];
+        else break;
+    }
+    if (!x || x->kind != EX_VAR || !x->as.var.binding) return false;
+    for (uint32_t i = 0; i < fd->n_params; i++) {
+        const Binding *p = fd->params[i];
+        if (!p || p != x->as.var.binding) continue;
+        if (p->type.kind != TY_TYVAR || p->is_mut || p->is_mut_cell || p->is_fat ||
+            p->is_poly_fn)
+            return false;
+        *idx = i;
+        return true;
+    }
+    return false;
+}
+
+/* closure-stored-beyond-its-let-has-no-owner (fix direction 4, wider, for the
+ * escape walk only): the type-variable parameters of `c`'s callee that its
+ * body names ONLY as a bare value in a tail position.  `(if c a b)` hands
+ * back `a` or `b`; `(do (log 1) x)` hands back `x`.  The call's value is one
+ * of those words, or something else, and the callee keeps none of them.
+ *
+ * That is enough for an alias: wherever the call's value goes, the argument
+ * may have gone.  It is NOT enough for ownership -- which argument came back
+ * is not known, and the callee may evaluate (and perform) other things -- so
+ * the freshness and move walks keep call_hands_back_arg.
+ *
+ * A tail is the body itself, the last item of a `do`, a branch of an `if`,
+ * the body of a `let`, an arm of a `match` (ascriptions peeled).  Any other
+ * mention of a parameter -- an argument, an init, a capture, a `set!`, a
+ * `return` -- drops it from the mask.  Bounded: a body of more than
+ * HANDBACK_MASK_BUDGET nodes answers 0. */
+#define HANDBACK_MASK_BUDGET 1024
+typedef struct {
+    const FnDef *fd;
+    uint32_t     cand;    /* the parameters that may be handed back */
+    uint32_t     tails;   /* ...seen as a bare tail value */
+    uint32_t     bad;     /* ...seen anywhere else */
+    int          budget;
+} HandbackMaskUd;
+static void hb_mask_bit(HandbackMaskUd *u, const Binding *b, uint32_t *into) {
+    for (uint32_t i = 0; b && i < u->fd->n_params && i < 32; i++)
+        if ((u->cand & (1u << i)) && u->fd->params[i] == b) *into |= 1u << i;
+}
+static bool hb_mask_other_visit(const Expr *x, void *ud) {
+    HandbackMaskUd *u = (HandbackMaskUd *)ud;
+    if (--u->budget < 0) return true;
+    switch (x->kind) {
+        case EX_VAR:
+            hb_mask_bit(u, x->as.var.binding, &u->bad);
+            return false;
+        case EX_CLOSURE: {
+            const struct Closure *c = x->as.closure_.closure;
+            for (uint32_t i = 0; c && i < c->n_captures; i++)
+                hb_mask_bit(u, c->captures[i], &u->bad);
+            return false;
+        }
+        case EX_FN_DEF: {
+            const struct Closure *c = x->as.fn_def_.fn ? x->as.fn_def_.fn->closure : NULL;
+            for (uint32_t i = 0; c && i < c->n_captures; i++)
+                hb_mask_bit(u, c->captures[i], &u->bad);
+            return false;
+        }
+        case EX_DEFER:
+            for (uint8_t i = 0; i < x->as.defer_.n_captures; i++)
+                hb_mask_bit(u, x->as.defer_.captures[i], &u->bad);
+            break;
+        case EX_INLINE_C: {
+            const InlineC *ic = x->as.inline_c_.inline_c;
+            for (uint8_t i = 0; ic && i < ic->n_captures; i++)
+                hb_mask_bit(u, ic->captures[i], &u->bad);
+            break;
+        }
+        case EX_SET:
+            hb_mask_bit(u, x->as.set_.target, &u->bad);
+            break;
+        default:
+            break;
+    }
+    return cps_visit_children(x, hb_mask_other_visit, ud);
+}
+static void hb_mask_tail(HandbackMaskUd *u, const Expr *x, int depth) {
+    if (!x || u->budget < 0) return;
+    if (depth > 64) { (void)hb_mask_other_visit(x, u); return; }
+    switch (x->kind) {
+        case EX_ASCRIBE:
+            u->budget--;
+            hb_mask_tail(u, x->as.ascribe_.inner, depth + 1);
+            return;
+        case EX_VAR:
+            u->budget--;
+            hb_mask_bit(u, x->as.var.binding, &u->tails);
+            return;
+        case EX_DO:
+            u->budget--;
+            if (x->as.do_.n == 0) return;
+            for (uint32_t i = 0; i + 1 < x->as.do_.n; i++)
+                (void)hb_mask_other_visit(x->as.do_.items[i], u);
+            hb_mask_tail(u, x->as.do_.items[x->as.do_.n - 1], depth + 1);
+            return;
+        case EX_IF:
+            u->budget--;
+            (void)hb_mask_other_visit(x->as.if_.cond, u);
+            hb_mask_tail(u, x->as.if_.then_, depth + 1);
+            hb_mask_tail(u, x->as.if_.else_or_null, depth + 1);
+            return;
+        case EX_LET:
+            u->budget--;
+            for (uint32_t i = 0; i < x->as.let_.n; i++)
+                if (x->as.let_.bindings[i].init)
+                    (void)hb_mask_other_visit(x->as.let_.bindings[i].init, u);
+            hb_mask_tail(u, x->as.let_.body, depth + 1);
+            return;
+        case EX_MATCH:
+            u->budget--;
+            if (x->as.match_.scrutinee)
+                (void)hb_mask_other_visit(x->as.match_.scrutinee, u);
+            for (uint32_t i = 0; i < x->as.match_.n_arms; i++) {
+                if (x->as.match_.arms[i].guard)
+                    (void)hb_mask_other_visit(x->as.match_.arms[i].guard, u);
+                hb_mask_tail(u, x->as.match_.arms[i].body, depth + 1);
+            }
+            return;
+        default:
+            (void)hb_mask_other_visit(x, u);
+            return;
+    }
+}
+static uint32_t call_hands_back_mask(const Expr *c) {
+    while (c && c->kind == EX_ASCRIBE) c = c->as.ascribe_.inner;
+    if (!c || c->kind != EX_CALL || c->as.call_.ctor || c->as.call_.fn_expr ||
+        c->as.call_.dict_arg || !call_dispatch_is_static(c))
+        return 0;
+    const Binding *fb = c->as.call_.fn_binding;
+    if (!fb || !fb->is_global || fb->body_is_inline_c || fb->type.kind != TY_FN ||
+        fb->type.as.fn.is_variadic)
+        return 0;
+    const FnDef *fd = fb->source_fn_def;
+    if (!fd || !fd->body || !fd->params || fd->n_params != c->as.call_.n_args ||
+        fd->n_params > 32)
+        return 0;
+    HandbackMaskUd u = { fd, 0, 0, 0, HANDBACK_MASK_BUDGET };
+    for (uint32_t i = 0; i < fd->n_params; i++) {
+        const Binding *p = fd->params[i];
+        if (p && p->type.kind == TY_TYVAR && !p->is_mut && !p->is_mut_cell &&
+            !p->is_fat && !p->is_poly_fn)
+            u.cand |= 1u << i;
+    }
+    if (!u.cand) return 0;
+    hb_mask_tail(&u, fd->body, 0);
+    if (u.budget < 0) return 0;
+    return u.tails & ~u.bad;
+}
+
+/* `c` hands back argument `hi` (call_hands_back_arg), and none of its other
+ * arguments can carry `b`'s word anywhere: each is a literal or a variable
+ * that is no alias.  The walk then skips the whole call where it would skip
+ * a bare `b`, so it must have nothing else in it to see. */
+static bool esc_handback_rest_clear(const EscAlias *a, const Expr *c, uint32_t hi) {
+    while (c && c->kind == EX_ASCRIBE) c = c->as.ascribe_.inner;
+    for (uint32_t i = 0; i < c->as.call_.n_args; i++) {
+        if (i == hi) continue;
+        const Expr *x = c->as.call_.args[i];
+        while (x && x->kind == EX_ASCRIBE) x = x->as.ascribe_.inner;
+        if (!x) return false;
+        switch (x->kind) {
+            case EX_NIL_LIT: case EX_BOOL_LIT: case EX_INT_LIT: case EX_FLOAT_LIT:
+            case EX_CSTR_LIT: case EX_SYM_LIT:
+                continue;
+            case EX_VAR:
+                if (!x->as.var.binding || esc_alias_any(a, x->as.var.binding)) return false;
+                continue;
+            default:
+                return false;
+        }
+    }
+    return true;
+}
+
 /* Does `x` evaluate to `b`'s closure word: `b`, a closure alias, or a
- * closure field of a struct alias (wraps peeled)? */
+ * closure field of a struct alias (wraps peeled), or one of those handed
+ * back by a call (call_hands_back_arg)?  "May evaluate to" is enough -- each
+ * caller treats a yes as "this is `b`, wherever it goes" -- so a call that
+ * hands back one of several arguments counts when the one naming `b` does
+ * (call_hands_back_mask); the others must be clear as for a single one. */
 static bool esc_alias_names_b(const EscAlias *a, const Expr *x) {
     x = esc_peel_wraps(x);
+    for (int d = 0; x && d < 16; d++) {
+        if (x->kind != EX_CALL) break;
+        uint32_t hi = 0;
+        if (call_hands_back_arg(x, &hi)) {
+            if (!esc_handback_rest_clear(a, x, hi)) break;
+            x = esc_peel_wraps(x->as.call_.args[hi]);
+            continue;
+        }
+        uint32_t m = call_hands_back_mask(x);
+        const Expr *c = esc_peel_wraps(x);
+        for (uint32_t i = 0; m && c && i < c->as.call_.n_args && i < 32; i++)
+            if ((m & (1u << i)) && esc_handback_rest_clear(a, c, i) &&
+                esc_alias_names_b(a, c->as.call_.args[i]))
+                return true;
+        break;
+    }
     if (!x) return false;
     if (x->kind == EX_VAR) return esc_alias_is_cl(a, x->as.var.binding);
     bool is_fn = false;
@@ -1915,6 +2151,21 @@ static bool binding_escapes_impl_x(const Expr *e, const Binding *b,
                         if (fb && i < 32 && g_esc_perform_ok &&
                             (fb->nonretain_box_param_mask & (1u << i)))
                             continue;
+                        /* async-capturing-body-env-never-freed (sixteenth
+                         * narrowing): a parameter the callee only spawns, as a
+                         * body that has settled when the spawn returns, is
+                         * invoked, not kept -- a fact of the emitted program
+                         * the elaborator's mask cannot see.  `b`'s drop must
+                         * release nothing the spawn's result (the future's
+                         * value) can view. */
+                        if (fb && i < 32 && g_esc_program &&
+                            !(fb->nonretain_param_mask & (1u << i)) &&
+                            fb->type.kind == TY_FN && !fb->type.as.fn.is_variadic &&
+                            fb->type.as.fn.arity == cur->as.call_.n_args &&
+                            ((g_esc_param_spawn_ok && b->is_param) ||
+                             esc_spawned_env_drop_ok(b)) &&
+                            emit_param_spawn_settled_nonretain(fb, i))
+                            continue;
                     }
                     /* closure-drop-glue (mw-compose-of): a `^borrow & rest` callee
                      * reads/invokes each rest element but retains none.  The rest
@@ -2093,6 +2344,14 @@ static bool binding_escapes_impl_x(const Expr *e, const Binding *b,
                                 al.cl[al.n_cl++] = lb;
                                 continue;
                             }
+                        }
+                        /* `(let [g (ident f)] ...)`: the call hands `b`'s
+                         * word back (call_hands_back_arg), so `g` is another
+                         * name for it. */
+                        if (pv && pv->kind == EX_CALL && al.n_cl < ESC_MAX_ALIAS &&
+                            lb->type.kind == TY_FN && esc_alias_names_b(&al, pv)) {
+                            al.cl[al.n_cl++] = lb;
+                            continue;
                         }
                         if (al.n_st > 0 && al.n_cl < ESC_MAX_ALIAS) {
                             bool is_fn = false;
@@ -2410,6 +2669,26 @@ static bool binding_escapes_impl_x(const Expr *e, const Binding *b,
                     esc_spawned_env_drop_ok(b) &&
                     emit_async_spawn_settles_inline(g_esc_program, cur, false))
                     break;
+                /* ...and of a lambda written at the spawn, when its body has
+                 * settled by then too: what the lambda did with `b` while it
+                 * ran is what its body does, as for the awaited spawn above --
+                 * `(async f)` on a `(fn [] T)` parameter is the thunk `(fn []
+                 * (f))`, which invokes `f`.  The lambda's box drop must free the
+                 * box alone (it owns none of its captures, `b` included), and
+                 * its result -- `b`'s, through a call -- is the future's value
+                 * now, so `b`'s own drop must release nothing that value can
+                 * view: checked here for a closure `b`, and by the caller that
+                 * frees the env for a parameter (g_esc_param_spawn_ok). */
+                if (fe && fe->kind == EX_CLOSURE && fe->as.closure_.closure &&
+                    fe->as.closure_.closure->fn &&
+                    fe->as.closure_.closure->fn->body &&
+                    !g_esc_call_head_only && g_esc_program &&
+                    closure_env_drop_frees_box_only(fe->as.closure_.closure) &&
+                    ((g_esc_param_spawn_ok && b->is_param) || esc_spawned_env_drop_ok(b)) &&
+                    emit_async_spawn_settles_inline(g_esc_program, cur, false)) {
+                    ESC_PUSH(fe->as.closure_.closure->fn->body);
+                    break;
+                }
                 ESC_PUSH(cur->as.async_.fn_expr);   /* a bare `b` here escapes */
                 break;
             }
@@ -2451,6 +2730,123 @@ bool closure_binding_escapes_reaped(const Expr *e, const Binding *b) {
     return esc;
 }
 
+/* Does `body` hold an `(async ...)` anywhere, nested lambdas included -- or
+ * hand the parameter `pb` to a global function whose body does, up to
+ * `depth` calls down (a function that passes its parameter on to the
+ * spawner)?  Only following calls that receive `pb` keeps this a cheap
+ * filter; the walk below is what decides. */
+typedef struct { const Binding *pb; int depth; } EscReach;
+static bool esc_param_reaches_async(const Expr *body, const Binding *pb, int depth);
+static bool esc_reach_visit(const Expr *x, void *ud) {
+    const EscReach *r = (const EscReach *)ud;
+    if (!x) return false;
+    if (x->kind == EX_ASYNC) return true;
+    if (x->kind == EX_CLOSURE && x->as.closure_.closure && x->as.closure_.closure->fn)
+        return esc_reach_visit(x->as.closure_.closure->fn->body, ud);
+    if (x->kind == EX_CALL && r->depth > 0 && !x->as.call_.fn_expr) {
+        const Binding *cb = x->as.call_.fn_binding;
+        const FnDef *cfd = (cb && cb->is_global) ? cb->source_fn_def : NULL;
+        if (cfd && cfd->body && cfd->params) {
+            for (uint32_t a = 0; a < x->as.call_.n_args && a < cfd->n_params; a++) {
+                const Expr *arg = x->as.call_.args[a];
+                while (arg && (arg->kind == EX_ASCRIBE || arg->kind == EX_POLY_WRAP ||
+                               arg->kind == EX_FN_TO_FAT || arg->kind == EX_POLY_TO_FAT))
+                    arg = arg->kind == EX_ASCRIBE ? arg->as.ascribe_.inner
+                        : arg->kind == EX_POLY_WRAP ? arg->as.poly_wrap_.inner
+                        : arg->kind == EX_FN_TO_FAT ? arg->as.fn_to_fat_.inner
+                        : arg->as.poly_to_fat_.inner;
+                if (arg && arg->kind == EX_VAR && arg->as.var.binding == r->pb &&
+                    cfd->params[a] &&
+                    esc_param_reaches_async(cfd->body, cfd->params[a], r->depth - 1))
+                    return true;
+            }
+        }
+    }
+    return cps_visit_children(x, esc_reach_visit, ud);
+}
+static bool esc_param_reaches_async(const Expr *body, const Binding *pb, int depth) {
+    EscReach r = { pb, depth };
+    return esc_reach_visit(body, &r);
+}
+
+/* async-capturing-body-env-never-freed (sixteenth narrowing): does the global
+ * function `fb` keep nothing of its fn parameter `i` once it returns, given
+ * what the CPS backend chose for the program being emitted?
+ *
+ * `(defn spawn-it [f : (fn [] int)] : ptr<void> (async f))` spawns the thunk
+ * `(fn [] (f))`.  The elaborator's mask (nonretain_param_mask) reads that as a
+ * retention -- the body may still be parked when the callee returns -- and it
+ * has to: it is inferred before the backend has chosen anything, and a thunk
+ * the backend emits CAN park, when the lambda handed in awaits (a rank-2
+ * awaiter, await-parks-only-to-the-nearest-c-frame).  But a thunk it does not
+ * emit runs inline and has returned by the time the spawn does (the fifteenth
+ * narrowing's emit_async_spawn_settles_inline), so the spawn is a call of `f`,
+ * and nothing runs `f`'s env after `fb` returns.
+ *
+ * So this re-asks the mask's question during emission, where the escape walk
+ * reads such a spawn as its body (EX_ASYNC above).  It only ever ADDS a bit
+ * the elaborator left clear, and only the two emission-time owners read it:
+ * the escape walk's call arm (a let-bound closure handed here is freed at its
+ * scope exit) and the call site of a lambda written at the call (dropped after
+ * the call, emit_expr.c).  Both check the env they free: its drop must release
+ * nothing the spawn's result can view, since that result lives on in the
+ * future (esc_spawned_env_drop_ok's test).
+ *
+ * The same gates as the elaborator's: no inline C in the body (it can keep a
+ * parameter by its C name), a `perform` is an escape (a resume could re-run
+ * the spawn after the caller freed).  A body that neither spawns nor hands the
+ * parameter to something that does, a few calls down, has nothing to add and
+ * answers no; so does a function asked about while its own walk is running (a
+ * recursive spawner keeps the elaborator's answer). */
+#define ESC_SETTLED_MAX_DEPTH 8
+static const Binding *g_esc_settled_active[ESC_SETTLED_MAX_DEPTH];
+static int g_esc_settled_depth = 0;
+bool emit_param_spawn_settled_nonretain(const Binding *fb, uint32_t i) {
+    if (!g_esc_program || !fb || i >= 32 || !fb->is_global || fb->body_is_inline_c)
+        return false;
+    if (fb->nonretain_param_mask & (1u << i)) return true;
+    const FnDef *fd = fb->source_fn_def;
+    if (!fd || !fd->body || !fd->params || i >= fd->n_params || !fd->params[i])
+        return false;
+    const Binding *pb = fd->params[i];
+    if (!(pb->is_fat || pb->is_poly_fn || pb->type.kind == TY_FN)) return false;
+    if (!esc_param_reaches_async(fd->body, pb, 3)) return false;
+    if (expr_contains_inline_c_block(fd->body)) return false;
+    if (g_esc_settled_depth >= ESC_SETTLED_MAX_DEPTH) return false;
+    for (int d = 0; d < g_esc_settled_depth; d++)
+        if (g_esc_settled_active[d] == fb) return false;
+    /* The walk is not reentrant: this one starts from a clean slate and puts
+     * the caller's back. */
+    bool sv_sum = g_esc_allow_sum_accessors, sv_match = g_esc_copying_match_ok;
+    bool sv_head = g_esc_call_head_only, sv_perform = g_esc_perform_ok;
+    bool sv_root = g_esc_struct_root, sv_param = g_esc_param_spawn_ok;
+    uint32_t sv_self = g_esc_self_apply_mask;
+    const Expr *const *sv_tails = g_esc_tails;
+    uint32_t sv_ntails = g_esc_n_tails;
+    g_esc_allow_sum_accessors = false;
+    g_esc_copying_match_ok = false;
+    g_esc_call_head_only = false;
+    g_esc_perform_ok = false;
+    g_esc_struct_root = false;
+    g_esc_self_apply_mask = 0;
+    g_esc_tails = NULL;
+    g_esc_n_tails = 0;
+    g_esc_param_spawn_ok = true;
+    g_esc_settled_active[g_esc_settled_depth++] = fb;
+    bool esc = binding_escapes_impl(fd->body, pb, /*allow_box_accessors=*/false, NULL);
+    g_esc_settled_depth--;
+    g_esc_allow_sum_accessors = sv_sum;
+    g_esc_copying_match_ok = sv_match;
+    g_esc_call_head_only = sv_head;
+    g_esc_perform_ok = sv_perform;
+    g_esc_struct_root = sv_root;
+    g_esc_self_apply_mask = sv_self;
+    g_esc_tails = sv_tails;
+    g_esc_n_tails = sv_ntails;
+    g_esc_param_spawn_ok = sv_param;
+    return !esc;
+}
+
 /* fnfield-ctor-param-closure-leaks-in-caller: does binding `idx` of the
  * `let` (or `letrec`) `let` escape anywhere in it -- its body or a sibling's
  * init?  The walk over the whole `let` node, the binding's own init skipped,
@@ -2478,6 +2874,18 @@ bool fnfield_struct_escapes(const Expr *scope, const Binding *h, const Expr *ign
     g_esc_struct_root = true;
     bool esc = binding_escapes_impl(scope, h, /*allow_box_accessors=*/false, ignore);
     g_esc_struct_root = false;
+    return esc;
+}
+/* closure-stored-beyond-its-let-has-no-owner: the same walk with a `perform`
+ * not an escape, as closure_let_binding_escapes_reaped is for a closure --
+ * for the CPS backend, which frees at the outermost DK entry's exit, after
+ * every resume that entry sees (Binding.drops_fn_fields_reaped). */
+bool fnfield_struct_escapes_reaped(const Expr *scope, const Binding *h,
+                                   const Expr *ignore) {
+    bool save = g_esc_perform_ok;
+    g_esc_perform_ok = true;
+    bool esc = fnfield_struct_escapes(scope, h, ignore);
+    g_esc_perform_ok = save;
     return esc;
 }
 
@@ -2548,6 +2956,42 @@ static bool esc_body_captures(const Expr *e, const Binding *b) {
     EscCapUd u = { b, false };
     esc_body_captures_visit(e, &u);
     return u.hit;
+}
+/* What any owning capture needs of `lam` and capture `b`, wherever they are:
+ * a plain lambda that captures `b`, with no drop instance on it, no inline C
+ * touching its env, and a result that cannot view it. */
+static bool closure_capture_common_ok(const Expr *lam, const Binding *b) {
+    if (!lam || lam->kind != EX_CLOSURE || !b) return false;
+    const struct Closure *c = lam->as.closure_.closure;
+    if (!c || !c->fn || !c->fn->body) return false;
+    if (c->is_shift_receiver || c->is_effect_payload || c->fat_captures_borrowed) return false;
+    uint32_t at = UINT32_MAX;
+    for (uint32_t i = 0; i < c->n_captures; i++)
+        if (c->captures[i] == b) at = i;
+    if (at == UINT32_MAX || at >= 32) return false;
+    if (c->capture_drop_insts && c->capture_drop_insts[at]) return false;
+    if (b->is_fat || b->is_global || b->type.kind == TY_RC) return false;
+    if (closure_body_inline_c_touches_env(c)) return false;
+    switch (c->fn->return_type.kind) {
+        case TY_INT: case TY_INT64: case TY_FLOAT: case TY_FLOAT64: case TY_FLOAT32:
+        case TY_BOOL: case TY_NIL: case TY_INT8: case TY_INT16: case TY_INT32:
+        case TY_UINT8: case TY_UINT16: case TY_UINT32: case TY_UINT64:
+            break;
+        default:
+            g_crv_n = 0;
+            if (closure_result_may_view_capture(c->fn->body, c, 0)) return false;
+            break;
+    }
+    return true;
+}
+/* closure-stored-beyond-its-let-has-no-owner (a shared `^mut` cell): may
+ * `lam`'s env own `^mut` cell `cell` for the struct whose closure fields it
+ * shares the cell with?  The common checks, and no lambda, nested defn or
+ * defer inside `lam` captures the cell again.  The caller has checked where
+ * the lambdas and the cell are. */
+bool closure_cell_capture_can_be_owned(const Expr *lam, const Binding *cell) {
+    if (!cell || !cell->is_mut_cell || !closure_capture_common_ok(lam, cell)) return false;
+    return !esc_body_captures(lam->as.closure_.closure->fn->body, cell);
 }
 bool closure_capture_can_be_owned(const Expr *let, uint32_t idx, const Expr *lam) {
     if (!let || !lam || lam->kind != EX_CLOSURE || idx >= let->as.let_.n) return false;

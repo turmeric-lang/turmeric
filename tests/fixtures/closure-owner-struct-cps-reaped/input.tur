@@ -1,0 +1,103 @@
+;; closure-stored-beyond-its-let-has-no-owner, the CPS half: a struct that
+;; owns its closure, bound by a `let` that performs, is freed through the
+;; entry boundary's reap list -- after every resume that entry sees -- where
+;; a perform in the `let` is no escape (Binding.drops_fn_fields_reaped).
+;; The direct emitter's scope-end free still refuses it.  A `let` bound to a
+;; deep `handle` whose body and clauses all produce a fresh struct owns it
+;; too, and the handle's continuation reaps it.  Leak-checked.
+;;
+;; The call-head spelling, `((.run (make n)) x)`: in a unit with an effect
+;; the receiver's hoisted `let` used to end before the call
+;; (effect-unit-field-read-hoist-leaks-returned-struct); it now wraps the call
+;; and frees the closure after it.  A struct handed back from a global is no
+;; receiver's own, and `main` calls through the global again afterwards.
+;;
+;; Each handle sits in its own function, so its reap runs when that function
+;; returns.  `stasher` hands its struct to a perform whose handler keeps it:
+;; that must NOT be reaped, and `main` calls through it afterwards.
+(defstruct Holder [run : (fn [int] int)  tag : int])
+(defeffect Pick [] : bool)
+(defeffect Stash [h : Holder] : int)
+(def ^mut stashed : Holder (Holder (fn [x : int] : int x) 0))
+(defn keep [h : Holder] : Holder h)
+(defn make [k : int] : Holder (Holder (fn [x : int] : int (+ x k 1000)) 2))
+
+;; built before a multi-shot perform: freed once, after both resumes
+(defn before [k : int] : int
+  (let [h (Holder (fn [x : int] : int (* x k)) 0)]
+    (if (perform (Pick)) ((.run h) 3) ((.run h) 4))))
+;; built after the perform: each resume builds and frees its own
+(defn after [k : int] : int
+  (let [p (perform (Pick))
+        h (Holder (fn [x : int] : int (* x k)) 0)]
+    (if p ((.run h) 3) ((.run h) 4))))
+;; from a fresh call
+(defn from-call [k : int] : int
+  (let [h (make k)]
+    (if (perform (Pick)) ((.run h) 1) ((.run h) 2))))
+;; handled inside the function itself
+(defn inner-handle [k : int] : int
+  (let [h (Holder (fn [x : int] : int (- x k)) 0)]
+    (handle (if (perform (Pick)) ((.run h) 10) ((.run h) 20))
+      (Pick [] ^multishot r) (+ (resume r true) (resume r false)))))
+;; one struct per turn of a performing loop
+(defn turns [n : int acc : int] : int
+  (if (= n 0)
+    acc
+    (let [h (Holder (fn [x : int] : int (+ x n)) 0)]
+      (turns (- n 1) (+ acc (if (perform (Pick)) ((.run h) 1) ((.run h) 2)))))))
+;; kept by the handler: not reaped
+(defn stasher [k : int] : int
+  (let [h (Holder (fn [x : int] : int (+ x (* 100 k))) 0)]
+    (+ (perform (Stash h)) ((.run h) 1))))
+
+;; a struct that leaves through a perform-bearing function and a handle
+(defn mover [k : int] : Holder
+  (let [cap (fn [x : int] : int (- x k))
+        h   (Holder cap 0)]
+    (if (perform (Pick)) (keep h) h)))
+(defn ready [k : int] : Holder
+  (let [h (Holder (fn [x : int] : int (+ x k)) 2)]
+    (do (perform (Pick)) h)))
+
+(defn run-before [] : int
+  (handle (before 5) (Pick [] ^multishot k) (+ (resume k true) (resume k false))))
+(defn run-after [] : int
+  (handle (after 5) (Pick [] ^multishot k) (+ (resume k true) (resume k false))))
+(defn run-from-call [] : int
+  (handle (from-call 5) (Pick [] ^multishot k) (+ (resume k true) (resume k false))))
+(defn run-turns [n : int] : int
+  (handle (turns n 0) (Pick [] k) (resume k true)))
+(defn run-stash [] : int
+  (handle (stasher 2) (Stash [h] k) (do (set! stashed h) (resume k 7))))
+(defn run-mover [] : int
+  (let [h (handle (mover 2) (Pick [] k) (resume k true))] ((.run h) 10)))
+(defn run-ready [] : int
+  (let [h (handle (ready 8) (Pick [] k) (resume k true))] ((.run h) 2)))
+(defn run-inert [] : int
+  (let [h (handle (make 9) (Pick [] k) (resume k true))] ((.run h) 2)))
+
+(def ^mut g-h : Holder (Holder (fn [x : int] : int (* x 3)) 0))
+(defn ret-g [] : Holder g-h)
+(defn heads [n : int acc : int] : int
+  (if (= n 0)
+    acc
+    (heads (- n 1) (+ acc ((.run (make n)) 1) (.run (make n) 2)))))
+
+(defn main [] : int
+  (do
+    (println (run-before))
+    (println (run-after))
+    (println (run-from-call))
+    (println (inner-handle 3))
+    (println (run-turns 50))
+    (println (run-stash))
+    (println ((.run stashed) 1))
+    (println (run-mover))
+    (println (run-ready))
+    (println (run-inert))
+    (println ((.run (make 2)) 5))
+    (println ((.run (ret-g)) 4))
+    (println ((.run (ret-g)) 6))
+    (println (heads 10 0))
+    0))

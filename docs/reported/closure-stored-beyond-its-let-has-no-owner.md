@@ -1,5 +1,372 @@
 # A closure stored where it outlives its `let` is never freed
 
+**A parameter handed to the result once per path, 2026-11-30.** `(if c
+(borrowed k f) (direct k f))` puts `f` in the struct it returns on either
+path, but `fnfield_ret_param_mask` -- the escape walk's "this argument is
+in the result and nowhere else" -- wanted `f` named exactly once in the
+body, so the caller's closure read as kept and leaked. A parameter named
+more than once now counts when every mention is one through which a tail
+holds it: one per branch of an `if` or a `match`
+(`fnfield_tail_hold_nodes`). The mentions are counted as distinct nodes, so
+a struct returned on both paths cannot cover for a second one stored
+elsewhere. `closure-struct-partly-owned` gains `either`, `by-match`, and two
+refused shapes whose closure lives on in a global (24 B on the previous
+commit). No fixture's emitted C changes otherwise, and no turmeric-spices
+file does.
+
+**A struct that owns some of its closure fields, 2026-11-30 (later still).**
+A struct built from a lambda of its own beside a caller's closure was owned
+by nobody:
+
+```turmeric
+(defn borrowed [k : int ^fat f : (fn [int] int)] : P
+  (let [cap (fn [x : int] : int (* x k))
+        h   (P cap f)]
+    h))
+```
+
+Ownership was all or nothing. `h` could free `cap` only by also freeing
+`f`, which is the caller's, so the move of `cap` into `h` was refused and
+`cap` leaked, 24 B a call. A plain `(fn ...)` parameter never had the
+problem: it is stored through a fresh box (`EX_POLY_TO_FAT`), which counts
+as the struct's own. A `^fat` parameter, or one of a type the backend passes
+as a fat handle, is the caller's handle itself.
+
+Now ownership can be partial:
+- **A binder owns a mask of fields** (`Binding.fnfield_part_mask`): those
+  its init built or had moved in.
+- **A function hands a mask to its caller** (`fresh_fnfield_part_mask`):
+  the fields fresh on every path of its result.
+- **The masks are settled as the whole-struct answers are:** a greatest
+  fixed point over every `let` and function (`fnfield_resolve_partial`,
+  `src/compiler/elab_forms.c`).
+- **A binder that owns a mask frees exactly those fields** when no copy
+  outlives its scope and the body moves none out. The direct emitter writes
+  `if ((h).run) TUR_CLOSURE_DROP((h).run);` per field, and the CPS reap
+  registers just those fields (`drops_fn_field_part`, `_reaped`).
+- **The move no longer needs the other closure fields to be fresh**, so
+  `cap` moves into `h`, and `borrowed`'s caller frees it.
+
+A full owner is unchanged, and a struct capture-owned by a lambda's env must
+still be a full owner.
+
+`tests/fixtures/closure-struct-partly-owned` (leak-checked; 792 B in 33
+allocations on the previous commit) covers:
+- a moved lambda;
+- one written at the constructor;
+- one through a second call;
+- one built per turn of a loop the CPS backend lowers.
+
+`closure-move-refused`'s `borrowed` is freed now, and that is the only other
+fixture whose emitted C changes. No turmeric-spices file changes.
+`closure-struct-partly-owned-kept` (known-leak) holds what is still not
+freed:
+- a field replaced with `set!`;
+- an owned field kept in a global;
+- the struct kept in a global;
+- `either`, which names its parameter on two paths
+  (`(if c (borrowed k f) (direct k f))`), before the next narrowing (above)
+  made the caller's closure free too.
+
+**Lambdas moved into the struct a `let` returns, 2026-11-30 (last of the
+day).** `(let [f (fn [x : int] : int (+ x k))] (Holder f 1))` leaked `f`. The
+struct leaves with the `let`'s value, so `f`'s own `let` may not free it, and
+the move into a struct only looked at the next binding's constructor, never
+at the one the `let` returns. Now every lambda the `let` binds and names only
+as an argument of the returned constructor is moved into it, all of them or
+none (`fnfield_decide_body_move`, `src/compiler/elab_forms.c`). The struct is
+then owned exactly as `(Holder (fn ...) 1)` would be, by whoever takes the
+`let`'s value.
+
+The same conditions as the move into the next binding apply:
+- each lambda is named exactly once in the whole `let`;
+- every other closure field is fresh;
+- the constructor's other arguments, and every binding after the first
+  lambda, are pure, so a multi-shot resume cannot build two structs around
+  one lambda;
+- each lambda escapes by the more permissive walk.
+
+The let-bound counter, `(let [^mut n 0 inc (fn ...) get (fn ...)] (Counter inc
+get))`, then shares its cell as the counter above does: the first lambda
+moved into the struct owns it (`closure_cell_capture_can_be_owned`). The cell
+may now be bound anywhere before them, as long as every binding after it is
+pure.
+
+`tests/fixtures/closure-moved-into-result-struct` and `-cps` pin it
+(leak-checked; 6600 B in 309 allocations and 120 B in 5 on the previous
+commit). They cover a single lambda, two, one through `ident`, a `^copy`
+struct, an outer `let` that takes the result, a counter, and 50 factories in
+a loop. `-kept` (known-leak) holds the refusals:
+- a lambda named twice;
+- a lambda captured by its sibling;
+- a caller's closure beside it;
+- a perform bound after it;
+- a third lambda that captures the cell outside the struct.
+
+No fixture's emitted C changes otherwise, and no turmeric-spices file does.
+
+**A `^mut` cell shared by a struct's lambdas, 2026-11-30 (later again).** A
+counter's cell leaked:
+
+```turmeric
+(defn make-counter [start : int] : Counter
+  (let [^mut n start]
+    (Counter (fn [] : int (do (set! n (+ n 1)) n))
+             (fn [] : int n))))
+```
+
+The struct owns both lambdas and its caller frees them. But a cell can be
+owned only by the env of the lambda the `let` returns, and here no single
+lambda is the result, so the cell (8 B) was never freed. A struct's
+closure fields are released together, though: one `drop_fnfields_<T>` by
+whichever binder owns the struct. None is released alone, because a field
+read out is an alias of the struct, not an owner, and `set!` of a field
+drops nothing. So the first capturing lambda's env owns the cell for all of
+them, and the others' envs never touch it when they go
+(`fnfield_decide_cell_share`, `src/compiler/elab_forms.c`).
+
+That holds when:
+- every capturer of the cell is a lambda written directly as an argument of
+  the constructor the `let` returns, in a boxed closure field;
+- the cell is named nowhere else in the `let`;
+- the constructor's other arguments are pure, so a multi-shot resume cannot
+  build two structs around one cell;
+- each capturer passes what one owning lambda would
+  (`closure_capture_can_be_owned`).
+
+A single capturing lambda in a struct is covered too.
+
+`tests/fixtures/mut-cell-shared-by-struct-lambdas` and `-cps` pin it
+(leak-checked; 840 B in 105 allocations and 16 B in 2 on the previous
+commit). The first covers a counter, a three-field struct, a single
+capturer, a `^copy` copy, a field read out and called, and 100 counters in
+a loop. `-kept` (known-leak) holds what still leaks: a closure field read
+out and returned, a struct whose field was replaced with `set!` (which drops
+nothing, so the struct is no owner), and a struct built around a call that
+is not proven pure.
+
+No other fixture's emitted C changes, and no turmeric-spices file does.
+
+Found on the way, both reproducing on `main`:
+- [set-closure-field-stores-bare-fn](../archive/set-closure-field-stores-bare-fn.md):
+  storing a capture-free lambda or a named defn into a boxed closure field
+  with `set!` stored the bare C function, and calling the field crashed.
+  Fixed the same day;
+- [closure-field-read-as-let-tail-assigns-int-to-void-ptr](../archive/closure-field-read-as-let-tail-assigns-int-to-void-ptr.md),
+  a C warning that kept `(let [c ...] (.inc c))` out of a fixture. Fixed the
+  same day.
+
+**A call that hands back one of its arguments, 2026-11-30 (later again).**
+`(Holder (pick f g c) 1)` with `pick`'s body `(if c a b)` leaked both
+lambdas even when the struct stayed in its `let`. The escape walk now treats
+such a call's value as another name for each argument it may hand back
+(`call_hands_back_mask`, `src/compiler/emit_core.c`). Those are the
+type-variable parameters the body names only as a bare value in a tail
+position: the body itself, a `do`'s last item, a branch of an `if`, a
+`let`'s body, a `match` arm. Any other mention drops the parameter: an
+argument, an init, a capture, a `set!`. The callee keeps none of them, and
+wherever the call's value goes, each may have gone. That covers a struct
+built around the call, a call head `((pick f g c) 3)`, and a `let` bound to
+it. Other work in the body (`(do (println 1) x)`) does not matter to the
+alias.
+
+Only the escape walk reads it. Ownership still needs `call_hands_back_arg`:
+which argument came back is unknown, and the callee may perform. So a
+struct around such a call owns neither lambda, and when the struct leaves,
+both leak.
+
+`tests/fixtures/closure-handed-back-by-either-argument` (leak-checked; 312
+B in 13 allocations on the previous commit) and `-cps` (a multi-shot
+handler; 96 B in 4) pin it. `-kept` (known-leak) holds what is not freed: a
+struct that leaves holding one of two lambdas, and a callee that binds its
+parameter to a local first. As on any call the walk looks through, the
+other arguments must be names or literals. A `perform` written among them
+is not looked through, so the fixture binds it first. No fixture's emitted
+C changes otherwise, and no turmeric-spices file does.
+
+**A move past a pure call, 2026-11-30 (later again).** The move into the
+next binding's struct needs nothing between the two to be able to perform:
+a multi-shot resume would build two structs around one lambda, a double
+free. That used to mean the constructor's other arguments were names,
+literals or lambdas, so `(Holder cap (side))` and `(Holder cap (+ k 1))`
+leaked. An argument proven pure is accepted now. The purity walk the
+refinement checker already had (`rt_expr_is_pure`, `src/compiler/elab_fns.c`)
+proves it: arithmetic, an `if`, a call of a function that computes a value
+and touches nothing. A `perform` there is impure, and a form the walk does
+not model reads as not pure.
+
+A call that prints, or any inline C, stays refused. Inline C cannot perform,
+but `call/cc` is inline C, and re-entering a continuation captured in that
+argument would rebuild the struct. An indirect call stays refused too: it
+could reach a `perform`.
+
+In a unit that declares an effect, a constructor argument holding a call is
+hoisted into a `let` first (effect-row-lost-through-a-constructor-argument),
+and that hid the lambda from the move. A proven-pure argument cannot
+perform, so a constructor's is no longer hoisted
+(`elab_hoist_control_operands`, `src/compiler/elab_call.c`). The purity walk
+is asked only of constructor arguments.
+
+`tests/fixtures/closure-moved-past-pure-call` and `-cps` pin it
+(leak-checked; 72 B in 3 and 96 B in 4 allocations on the previous commit).
+`closure-move-refused`'s `called` now passes a call that prints, and `via`
+passes an indirect one; both are still refused. One other fixture emits
+different C: `cps-match-carrier-sum-struct-payload`'s `(PO (mk-str) 7 1)`
+no longer binds `(mk-str)`, which is `(:: 0 Str)`, to a hoist temp. No
+turmeric-spices file changes.
+
+**A moved lambda that is also called, 2026-11-30 (later still).** The move
+into the next binding's struct required the lambda to be named nowhere else
+in its `let`. A direct call `(cap x)` after the struct is built is allowed
+now (`fnfield_decide_move`, `src/compiler/elab_forms.c`). It reaches the env
+the struct holds, as `((.run h) x)` would, and keeps nothing.
+
+The call must not run after the struct's closures are freed. The `let`'s own
+frees come after its body, and a binding of the same `let` that takes the
+struct over encloses everything after it. A `let` NESTED in the scope can
+free them earlier: a let-bound move of a move-only struct owns it, and so
+does a call-head temp such as `((.run (keep h)) 1)`. After that `h` cannot
+be named again, but `cap` can still be called, which is a use-after-free.
+So a lambda that is called is moved only when no nested `let` binds anything
+from the struct.
+
+`tests/fixtures/closure-moved-and-called` pins the freed shapes
+(leak-checked; 96 B in 4 allocations on the previous commit): a call before
+the struct leaves, in a later binding, in a nested `let` that binds nothing
+of the struct, in a loop, and through a `^copy` struct.
+`closure-moved-and-called-cps` does the same in a `let` that performs (144 B
+in 6). `closure-move-refused` swaps its old "used again" shape, now freed,
+for the nested-`let` one (`rebound`), still refused. With the refusal
+switched off, `rebound` is a heap-use-after-free under the leak-check build.
+No other fixture's emitted C changes, and no turmeric-spices file does.
+
+**The CPS half, 2026-11-30 (the same day, later).** A struct that owns its
+closure leaked on the CPS path whenever its `let` performed. The free
+(`Binding.drops_fn_fields`) is decided by the strict escape walk, where a
+`perform` is an escape. That is right for the direct emitter's scope-end
+free: a multi-shot resume could re-run the body after it. The CPS backend
+frees through the entry boundary's reap list instead (`emit_fnfield_reap`),
+after every resume the entry sees, as it already did for a closure
+(`cps_closure_env_freeable`). So a second answer,
+`Binding.drops_fn_fields_reaped`, is decided with a `perform` not an escape
+(`fnfield_struct_escapes_reaped`), and only the CPS reap reads it. A
+perform's arguments are still walked, so a struct handed to `perform` stays
+kept.
+
+What this frees:
+
+- a struct built before a multi-shot perform: freed once, after both
+  resumes;
+- a struct built after a perform: each resume builds and frees its own;
+- a struct from a fresh call;
+- a struct in a function that handles its own effect;
+- one struct per turn of a performing loop.
+
+A `let` bound to a deep `handle` also owns a struct when the handled body
+and every clause produce a fresh one (`fnfield_clause_fresh`,
+`src/compiler/elab_forms.c`). A clause's `(resume k v)` of its own `k` is the
+value the resumed body goes on to produce. The handle's continuation now
+registers that local's closures as it reads the value out of its slot, as a
+heap join's local does (`emit_handle`, `src/compiler/emit_cps_ir.c`). A
+shallow handler, and a clause handing back anything else (a global's
+struct), are not followed. A move-only struct live across a perform answered
+by a `^multishot` handler is already refused by the type checker
+(TUR-E0500), so a handle cannot deliver one struct twice.
+
+`tests/fixtures/closure-owner-struct-cps-reaped` pins it (leak-checked; 1656
+B in 69 allocations on the previous commit). Each handle sits in its own
+function, so its reap runs when that function returns. A struct a handler
+keeps is called through after that, and is not freed. No other fixture's
+emitted C and no turmeric-spices file changes.
+
+The same fixture pins the fix for
+[effect-unit-field-read-hoist-leaks-returned-struct](../archive/effect-unit-field-read-hoist-leaks-returned-struct.md),
+filed and fixed the same day. In a unit with an effect, `((.run (mk 2)) 5)`
+arrived at the call-head path with its receiver already bound out by a
+`let` that ended before the call. That binding now moves out around the
+call and owns the receiver (`elab_call_head_expr`,
+`src/compiler/elab_call.c`).
+
+**Narrowed again 2026-11-30: a closure a generic call hands back.**
+`(Holder (ident f) 1)` puts `f` in the struct exactly as `(Holder f 1)`
+does when `ident`'s body IS its type-variable parameter --
+`(defn ident [T] [x : T] : T x)`. The call's value is then the very word
+passed: no box is minted, and the callee keeps nothing and evaluates nothing
+else (`call_hands_back_arg`, `src/compiler/emit_core.c`). Each place that
+asks where a closure went now looks through such a call:
+
+- the escape walk (`esc_alias_names_b`; a `let` bound to the call is an
+  alias);
+- the struct's "did it mint this closure" check (`fnfield_closure_is_fresh`);
+- the move into the next binding's struct (`fnfield_decide_move`);
+- a `let`'s own free of `(let [g (ident (fn ...))] ...)`;
+- a factory whose tail is `(ident (fn ...))`.
+
+So the closure is freed by its own `let` when the struct stays in scope, by
+the struct when the lambda is written at the call or moved in, and by the
+caller of such a factory.
+
+In a unit that declares an effect, a constructor argument holding a call is
+hoisted into a `let` first (effect-row-lost-through-a-constructor-argument),
+and that hid the struct from all of the above. A hand-back call cannot
+perform, so it is no longer hoisted (`saffron_operand_has_call`,
+`src/compiler/elab_call.c`).
+
+`tests/fixtures/closure-handed-back-by-generic-call` pins it (leak-checked;
+2136 B in 89 allocations on the previous commit, including a multi-shot
+perform on the CPS path). It also checks that the closure is kept when a
+second argument stores it or a copy of the struct goes to a global.
+`fn-param-through-type-variable-slot` and `fn-value-matrix-ok-rows` leak 48
+and 24 B less: a fn parameter only ever called through `((ident d) 10)` is
+non-retaining now, so the caller frees what it passed.
+
+Still not followed:
+
+- for ownership, a callee that does more than hand its argument back:
+  `(if c x y)` may hand back either one, and `(do (log x) x)` evaluates
+  something else (the escape walk follows both shapes since later the same
+  day, above). A concrete `(fn ...)` parameter may be re-packed into a box;
+- a callee whose body is not elaborated yet when the caller is (mutual
+  recursion), which answers no.
+
+On the CPS path, a struct that owns its lambda or has one moved in leaked
+the same 24 B without the call. That is fixed by the CPS half above.
+
+Found on the way:
+[effect-unit-field-read-hoist-leaks-returned-struct](../archive/effect-unit-field-read-hoist-leaks-returned-struct.md),
+since fixed (above).
+
+Checked against the previous commit:
+
+- Fixtures: 17 emit different C. Two are the sixteenth async narrowing's and
+  one is the new fixture. Ten differ only in `#line` paths (main's checkout
+  is elsewhere).
+- `cps-byvalue-struct-closure-field-value` renames a temp: a hoist it no
+  longer makes.
+- `fn-value-at-tyvar-slot-static-box` now drops its struct's fn fields. The
+  box is static, so the drop is a no-op, and the fixture is leak-clean before
+  and after.
+- `fn-param-through-type-variable-slot` and `fn-value-matrix-ok-rows` free
+  one more env each (above).
+- turmeric-spices (`880604a`, 823 files that emit): none changes.
+
+**Narrowed 2026-11-30: a callee that spawns its parameter as a settled body
+keeps nothing.** The `spawn-it` shape below is freed by the caller when the
+thunk `(async f)` elaborates to is a body the CPS backend does not emit. Such
+a body runs inline and has settled by the time the spawn returns, so the spawn
+is a call of `f`. The elaborator's mask could not say so: it is inferred
+before the backend chooses, and a thunk the backend DOES emit can park (a
+rank-2 awaiter). Emission re-asks it
+(`emit_param_spawn_settled_nonretain`, `src/compiler/emit_core.c`). A lambda
+written at the call is dropped after the call, and a let-bound one at its
+let's exit. Pinned by `tests/fixtures/async-settled-lambda-spawn-freed`
+(leak-checked). Still kept, by
+[async-capturing-body-env-never-freed](async-capturing-body-env-never-freed.md)'s
+rules, and pinned by `async-fn-param-spawn-held` (still a known leak): a
+lambda that may await, a result that may view a Drop capture, a `^fat`
+parameter (its body cannot be named, so the callee cannot know it settles),
+and a let the CPS backend lowers. Fix direction 5 is still what those need.
+
 **A closure a callee keeps, 2026-11-29.** The same hole seen from a call: a
 lambda handed to a function that KEEPS its `(fn ...)` parameter past the call.
 Found executing
@@ -98,11 +465,15 @@ now initialises it.
 
 The move is refused, and the lambda still leaks, when:
 
-- the lambda is used again;
+- the lambda is used again, other than by a direct call (a call is allowed
+  since 2026-11-30, unless a nested `let` may take the struct over first:
+  above);
 - another closure field of the struct is borrowed, since the struct would
-  then free that one too;
+  then free that one too (moved since 2026-11-30: the struct owns just the
+  moved lambda's field, above);
 - something evaluated between the two could perform, since a multi-shot
-  resume would build two structs around one lambda.
+  resume would build two structs around one lambda (a call proven pure is
+  accepted since 2026-11-30: above).
 
 `tests/fixtures/closure-move-refused` pins those (known-leak); a wrong move
 there is a double free.
@@ -111,16 +482,23 @@ there is a double free.
 - repro 2, a closure kept in a global or a vec;
 - `closure-slot-ptr-void-param-sinks`'s closure, pushed into a vec and stored
   in a struct;
-- a generic call's result;
+- a generic call's result that leaves the `let`, when the callee does more
+  than hand its argument back: nothing owns it (since 2026-11-30, a callee
+  that does only that is followed, and one that hands back one of its
+  arguments is an alias for the escape walk);
 - an owner struct whose copy is kept in a global, when that global is then
   overwritten (the copy is reachable until then; a global's initial value is
   no longer a leak, above);
-- the refused moves and captures;
+- the refused moves and captures (a lambda only called again is moved
+  since 2026-11-30);
 - a `^mut` cell shared by two lambdas in one `let`, or captured by a lambda
-  that is not the `let`'s result;
+  that is not the `let`'s result -- except lambdas that end up in the struct
+  the `let` returns (written there, or bound and moved in), which share it
+  since 2026-11-30;
 - a lambda handed to a function that keeps its parameter past the call --
-  spawns it without awaiting it (`async-fn-param-spawn-held`), or stores it
-  (repro 2 from the callee's side).
+  spawns it without awaiting it as a body that can park, or under a result
+  that may view a capture (`async-fn-param-spawn-held`; a settled spawn is
+  freed since 2026-11-30), or stores it (repro 2 from the callee's side).
 
 **Checked for the move:** every fixture's closure frees, emitted against the
 previous commit, changed only in `closure-in-escaping-struct-kept`.
@@ -171,9 +549,11 @@ closure is reachable through the global; see the notes above).
 
 ```turmeric
 ;; 4. the callee keeps its parameter: the spawned body may outlive the call
+;;    (it may await, so the thunk `(async f)` builds is one the CPS backend
+;;    emits; a lambda that cannot await is freed since 2026-11-30)
 (defn spawn-it [f : (fn [] int)] : ptr<void> (async f))
 (defn held [k : int] : ptr<void>
-  (spawn-it (fn [] : int (+ k 1))))
+  (spawn-it (fn [] : int (if (< k 0) (next-value) (+ k 1)))))
 ```
 
 Two more shapes:
@@ -183,8 +563,12 @@ Two more shapes:
   (24 B). `main` freed it through the struct with nothing proving the struct
   was its last holder; since fnfield-struct-binder-frees-borrowed-closure it
   leaks.
-- **A closure a generic call hands back**, `(Holder (ident f))`. The walk
-  does not know whether `ident` returned its argument or something new.
+- **A closure a generic call hands back**, `(Holder (pick f g c))`. The
+  struct does not know whether `pick` returned its argument or something
+  new, so it owns neither. (Since 2026-11-30, a callee whose body is its
+  parameter, `ident`, is followed. So is, for the escape walk, one that
+  hands back one of its arguments: a struct that stays in its `let` lets
+  both lambdas be freed by their own `let`s.)
 
 A constructor function whose body contains inline C (which can keep its
 closure parameter by its C name) is not trusted either. A closure passed to
@@ -211,21 +595,33 @@ its `let` into whatever it escapes to.
 ## Fix directions
 
 1. ~~**Move a closure into the struct that takes it.**~~ Done for the
-   adjacent-binding shape (above). It could widen: a constructor further
-   down the `let`, or one whose other arguments are calls, needs a "nothing
-   between could perform" check that does not exist yet. A conditional
-   constructor would then leak on the branch not taken.
+   adjacent-binding shape and, since 2026-11-30, for the struct the `let`
+   returns (above). Other arguments that are calls are
+   accepted when proven pure (2026-11-30, `rt_expr_is_pure`). It could widen
+   to a constructor further down the `let`, which needs the same "nothing
+   between could perform" answer for every binding in between. A conditional
+   constructor would then leak on the branch not taken. A "cannot perform"
+   walk weaker than purity would also let a call that prints through. It
+   would have to keep inline C out, since `call/cc` is inline C.
 2. ~~**Let a lambda's env own a struct it captures.**~~ Done (above) for a
-   capture bound right before the lambda. A `^mut` cell a returned lambda
-   captures is still never freed: its owner is the cell machinery
-   (mut-cell-is-never-freed), which frees a cell only when every capturing
-   lambda dies in its scope.
+   capture bound right before the lambda. A `^mut` cell is owned by the
+   returned lambda that captures it, or, since 2026-11-30, by the first of
+   the lambdas in the returned struct that capture it. Any other cell's
+   owner is the cell machinery (mut-cell-is-never-freed), which frees a cell
+   only when every capturing lambda dies in its scope. Two lambdas that live
+   apart -- one returned, one stored -- would need a counted cell.
 3. A closure stored in a vec or a global (repro 2) needs the container to
    own its elements, which is a container-ownership question, not this one.
-4. A generic call's result (`(Holder (ident f))`): `ident` keeps its argument
-   nowhere but its result (`resalias_fnfield_param_mask` has the bit when the
-   argument is a struct), so the same inference for a closure argument would
-   let the struct's init be fresh when `f` is moved in.
+4. A generic call's result (`(Holder (ident f))`): done (2026-11-30) for a
+   callee whose body IS the type-variable parameter (`call_hands_back_arg`).
+   A callee that may hand back either of two arguments (`(if c x y)`), or
+   evaluates something else first (`(do (log 1) x)`), is an alias of each
+   in the escape walk since the same day (`call_hands_back_mask`); the
+   struct is then the owner of neither. For ownership through
+   `(do (log 1) x)`, a move or a fresh lambda would also need "nothing else
+   it evaluates can perform" (the purity walk the move now uses could
+   answer it). `resalias_fnfield_param_mask` answers the alias question for
+   a struct argument.
 5. **A parameter the callee CONSUMES** (repro 4; not started). Today a
    fn-typed parameter is either non-retaining
    (`Binding.nonretain_param_mask`: the caller frees what it passed once the
@@ -272,5 +668,7 @@ its `let` into whatever it escapes to.
 
    A narrower first step that needs none of the indirect-call work: consume
    only for a `defn` that is never taken as a value, called directly with a
-   lambda written at the call. That covers `spawn-it`'s `held` and leaves
-   `named` leaking as it does now.
+   lambda written at the call. (`spawn-it`'s `held` and `named`, the shapes
+   this was first written for, are freed without it since 2026-11-30: their
+   thunk settles. What still needs it is a spawn that can park or whose
+   result may view a capture -- `async-fn-param-spawn-held`.)

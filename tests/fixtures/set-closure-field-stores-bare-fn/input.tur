@@ -1,0 +1,51 @@
+;; set-closure-field-stores-bare-fn: `(set! (.f s) v)` into a boxed closure
+;; field stores the fat handle the field holds, as a constructor argument
+;; does.  A capture-free lambda and a named defn used to be stored as the bare
+;; C function, so calling the field jumped through the function's code as if
+;; it were the box (a SEGV); a capturing lambda and a `(fn ...)` parameter
+;; were stored as a `void *` into the field's `int64_t` word (a C warning,
+;; which run.sh's representation check rejects).  By-value and `^heap`
+;; structs, every kind of value.
+(defstruct Counter [inc : (fn [] int)  get : (fn [] int)])
+(defstruct Op [run : (fn [int] int)  tag : int])
+(defstruct ^heap HOp [run : (fn [int] int)  tag : int])
+(defn ninety-nine [] : int 99)
+(defn dbl [x : int] : int (* x 2))
+(defn mk [] : Counter (Counter (fn [] : int 1) (fn [] : int 2)))
+(defn mk-op [] : Op (Op (fn [x : int] : int (+ x 1)) 0))
+(defn bare [] : int
+  (let [^mut c (mk)]
+    (set! (.inc c) (fn [] : int 99))
+    (+ ((.inc c)) ((.get c)))))
+(defn named [] : int
+  (let [^mut c (mk)]
+    (set! (.inc c) ninety-nine)
+    ((.inc c))))
+(defn capturing [k : int] : int
+  (let [^mut c (mk)]
+    (set! (.inc c) (fn [] : int (+ k 90)))
+    ((.inc c))))
+(defn from-param [f : (fn [int] int)] : int
+  (let [^mut o (mk-op)]
+    (set! (.run o) f)
+    ((.run o) 21)))
+(defn from-fat [^fat f : (fn [int] int)] : int
+  (let [^mut o (mk-op)]
+    (set! (.run o) f)
+    ((.run o) 5)))
+(defn on-heap [] : int
+  (let [^mut o (HOp (fn [x : int] : int (+ x 1)) 0)]
+    (set! (.run o) dbl)
+    (let [a ((.run o) 10)]
+      (set! (.run o) (fn [x : int] : int (- x 1)))
+      (+ a ((.run o) 10)))))
+(defn main [] : int
+  (do
+    (println (bare))
+    (println (named))
+    (println (capturing 9))
+    (println (from-param dbl))
+    (println (from-param (fn [x : int] : int (- x 1))))
+    (println (from-fat dbl))
+    (println (on-heap))
+    0))

@@ -16,6 +16,7 @@
 bool closure_binding_escapes(const Expr *e, const Binding *b);
 bool expr_subtree_has_inline_c(const Expr *e);
 bool closure_env_drop_frees_box_only(const struct Closure *c);   /* emit_core.c */
+bool call_hands_back_arg(const Expr *c, uint32_t *idx);               /* emit_core.c */
 /* dynamic-returned-closure-env-is-never-freed: the `any` walk with the
  * self-application slots admitted, defined emit-side. */
 bool any_box_binding_escapes_self_apply(const Expr *e, const Binding *b,
@@ -1355,6 +1356,10 @@ static RtPurity rt_classify_binding_top(Binding *b) {
  * equal results with no observable side effect.  UNKNOWN reads as "no". */
 bool rt_binding_is_pure(Binding *b) {
     return rt_classify_binding_top(b) == RT_P_PURE;
+}
+bool rt_expr_is_pure(const Expr *x) {
+    RtPureCtx c = { { 0 }, 0, UINT32_MAX, RT_PURE_MAX_NODES, false, false };
+    return rt_classify_expr(&c, x) == RT_P_PURE;
 }
 
 /* CT1/RT: does evaluating this elaborated predicate DO something observable?
@@ -14966,11 +14971,18 @@ Expr *elab_defn(Elab *e, const Form *call) {
          * captures/result are still checked scalar-Copy below. */
         /* ...and a one-item `do`, which a `let` binding a closure-owning
          * struct wraps its body in (local-struct-drop). */
-        while (_fc && (_fc->kind == EX_LET || _fc->kind == EX_ASCRIBE ||
-                       (_fc->kind == EX_DO && _fc->as.do_.n == 1)))
-            _fc = (_fc->kind == EX_ASCRIBE) ? _fc->as.ascribe_.inner
-                : (_fc->kind == EX_DO)      ? _fc->as.do_.items[0]
-                                            : _fc->as.let_.body;
+        /* ...and a hand-back call, `(ident (fn ...))`, whose value is the
+         * lambda's own word (call_hands_back_arg, emit_core.c:
+         * closure-stored-beyond-its-let-has-no-owner). */
+        for (int _d = 0; _fc && _d < 64; _d++) {
+            uint32_t _hi = 0;
+            if (_fc->kind == EX_ASCRIBE) _fc = _fc->as.ascribe_.inner;
+            else if (_fc->kind == EX_DO && _fc->as.do_.n == 1) _fc = _fc->as.do_.items[0];
+            else if (_fc->kind == EX_LET) _fc = _fc->as.let_.body;
+            else if (_fc->kind == EX_CALL && call_hands_back_arg(_fc, &_hi))
+                _fc = _fc->as.call_.args[_hi];
+            else break;
+        }
         if (_fc && _fc->kind == EX_CLOSURE && _fc->as.closure_.closure &&
             _fc->as.closure_.closure->n_captures > 0 &&
             _fc->as.closure_.closure->fn) {

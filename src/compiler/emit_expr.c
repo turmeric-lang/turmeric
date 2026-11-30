@@ -2879,6 +2879,18 @@ static char *bridge_control_result_int_ptr(EmitCtx *ctx, char *v, Type ltype,
      * else its representation -- the int64->void* straddle of a closure
      * carrier declared int64 is only visible in the recorded one. */
     const char *vcty = emit_value_spelled_ctype(ctx, v, tail, true);
+    /* closure-field-read-as-let-tail-assigns-int-to-void-ptr: a closure
+     * field's read is always spelled as its int64 word (the EX_GET_FIELD
+     * emitter forces `cty` to int64_t for a fn-typed field), whatever the
+     * fn type's representation says -- `(let [h (mk)] (.run h))` stored
+     * `(int64_t)(h).run` into the `void *` result temp as is. */
+    {
+        const Expr *tp = tail;
+        while (tp && tp->kind == EX_ASCRIBE) tp = tp->as.ascribe_.inner;
+        if (tp && tp->kind == EX_GET_FIELD && tp->type.kind == TY_FN &&
+            strncmp(v, "(int64_t)", 9) == 0)
+            vcty = "int64_t";
+    }
     if (!vcty) return v;
     size_t vL = strlen(vcty);
     bool val_is_i64 = strcmp(vcty, "int64_t") == 0;
@@ -3043,6 +3055,20 @@ static bool let_binding_env_freeable(const Expr *e, uint32_t idx) {
     const Expr *init = e->as.let_.bindings[idx].init;
     const Binding *b = e->as.let_.bindings[idx].binding;
     if (!init || !b) return false;
+    /* closure-stored-beyond-its-let-has-no-owner: `(let [g (ident (fn ...))]
+     * ...)` binds the lambda's own word (call_hands_back_arg), exactly as
+     * `(let [g (fn ...)] ...)` does.  The call's other arguments cannot hold
+     * a lambda written in its handed-back slot. */
+    for (int d = 0; d < 16; d++) {
+        const Expr *h = init;
+        while (h && h->kind == EX_ASCRIBE) h = h->as.ascribe_.inner;
+        uint32_t hi = 0;
+        if (!h || !call_hands_back_arg(h, &hi)) break;
+        const Expr *a = h->as.call_.args[hi];
+        while (a && a->kind == EX_ASCRIBE) a = a->as.ascribe_.inner;
+        if (!a || (a->kind != EX_CLOSURE && a->kind != EX_CALL)) break;
+        init = a;
+    }
     {
         const Expr *j = init;
         while (j && j->kind == EX_ASCRIBE) j = j->as.ascribe_.inner;
@@ -5271,6 +5297,32 @@ static bool let_binding_fnfld_freeable(const Expr *e, uint32_t i) {
            sb->type.as.adt_.def && !let_binding_env_freeable(e, i) &&
            !let_binding_box_freeable(e, i);
 }
+/* closure-stored-beyond-its-let-has-no-owner (partial ownership): a binder
+ * that owns only some of its closure fields (Binding.fnfield_part_mask) frees
+ * those at scope exit. */
+static bool let_binding_fnfld_part_freeable(const Expr *e, uint32_t i) {
+    const Binding *sb = e->as.let_.bindings[i].binding;
+    return sb && sb->drops_fn_field_part && !sb->drops_fn_fields &&
+           sb->fnfield_part_mask && sb->type.kind == TY_ADT &&
+           sb->type.as.adt_.def && sb->type.as.adt_.def->n_ctors == 1 &&
+           sb->type.as.adt_.def->ctors[0] && !let_binding_env_freeable(e, i) &&
+           !let_binding_box_freeable(e, i);
+}
+/* Those fields of `bn`, released as drop_fnfields_<T> releases each of a
+ * full owner's (last field first), one `if (...) ...;` statement per field. */
+static void emit_fnfield_part_drop(Buf *out, const Binding *b, const char *bn,
+                                   int indent) {
+    const AdtDef *def = b->type.as.adt_.def;
+    const CtorDef *ctor = def->ctors[0];
+    for (int32_t fi = (int32_t)ctor->n_fields - 1; fi >= 0; fi--) {
+        if (fi >= 32 || !(b->fnfield_part_mask & (1u << fi))) continue;
+        char *mp = adt_field_member_path(def, ctor, (uint32_t)fi);
+        if (indent >= 0) indent_buf(out, indent);
+        buf_printf(out, "if ((%s).%s) TUR_CLOSURE_DROP((%s).%s);%s",
+                   bn, mp, bn, mp, indent >= 0 ? "\n" : " ");
+        free(mp);
+    }
+}
 
 bool let_binding_may_need_scope_free(EmitCtx *ctx, const Expr *e, uint32_t i) {
     const Binding *b = e->as.let_.bindings[i].binding;
@@ -5343,6 +5395,11 @@ void let_binding_push_scope_frees(EmitCtx *ctx, const Expr *e, uint32_t i,
         char *mn = mangle_adt_name(b->type.as.adt_.def->name);
         buf_printf(&st, "drop_fnfields_tur_adt_%s((void *)&%s)", mn, bn);
         free(mn);
+    } else if (let_binding_fnfld_part_freeable(e, i)) {
+        Buf r; buf_init(&r);
+        emit_fnfield_part_drop(&r, b, bn, -1);
+        push_rendered_drop(ctx, &r);
+        buf_free(&r);
     } else if (emit_let_binding_ccont_owned(e, i)) {
         /* cloneable-cont-escaped-chain-leaks */
         buf_printf(&st, "tur_cloneable_cont_drop((int64_t)(intptr_t)(%s))", bn);
@@ -5472,6 +5529,10 @@ static char *emit_let_value(EmitCtx *ctx, Buf *body, const Expr *e) {
     char **fnfld_names = NULL;
     char **fnfld_types = NULL;
     uint32_t n_fnfld = 0;
+    /* ...and partial owners (Binding.fnfield_part_mask): name + binding. */
+    char **fnpart_names = NULL;
+    const Binding **fnpart_binds = NULL;
+    uint32_t n_fnpart = 0;
     /* byvalue-recursive-adt-boxes-are-never-freed: C names + type names of
      * let-bound by-value RECURSIVE locals the elaborator flagged
      * `drops_local_owned` -- their box chain is freed via
@@ -5561,6 +5622,15 @@ static char *emit_let_value(EmitCtx *ctx, Buf *body, const Expr *e) {
                                                     (n_ccont_free + 1) * sizeof(char *));
                 ccont_free_names[n_ccont_free++] =
                     name_for_binding(ctx, e->as.let_.bindings[i].binding);
+            } else if (let_binding_fnfld_part_freeable(e, i)) {
+                const Binding *sb = e->as.let_.bindings[i].binding;
+                fnpart_names = (char **)realloc(fnpart_names,
+                                                (n_fnpart + 1) * sizeof(char *));
+                fnpart_binds = (const Binding **)realloc(fnpart_binds,
+                                                         (n_fnpart + 1) * sizeof(Binding *));
+                fnpart_names[n_fnpart] = name_for_binding(ctx, sb);
+                fnpart_binds[n_fnpart] = sb;
+                n_fnpart++;
             } else {
                 const Binding *sb = e->as.let_.bindings[i].binding;
                 if (!sb || !sb->drops_fn_fields || sb->type.kind != TY_ADT ||
@@ -5821,6 +5891,12 @@ static char *emit_let_value(EmitCtx *ctx, Buf *body, const Expr *e) {
     }
     free(fnfld_names);
     free(fnfld_types);
+    for (uint32_t i = 0; i < n_fnpart; i++) {
+        emit_fnfield_part_drop(body, fnpart_binds[i], fnpart_names[i], ctx->indent);
+        free(fnpart_names[i]);
+    }
+    free(fnpart_names);
+    free(fnpart_binds);
 
     /* byvalue-recursive-adt-boxes-are-never-freed: free the spine of flagged
      * non-escaping by-value recursive locals, after the body -- their last use
@@ -6143,6 +6219,13 @@ static bool expr_is_pbp_param(EmitCtx *ctx, const Expr *struct_expr);
  * emitted as.  NULL when no cast is needed. */
 static const char *if_arm_word_ptr_cast(EmitCtx *ctx, const char *temp_c,
                                         const char *arm) {
+    /* closure-field-read-as-let-tail-assigns-int-to-void-ptr: an arm spelled
+     * as an int64 word by its own leading cast -- a closure field's read,
+     * `(int64_t)(h).run` -- into a pointer temp. */
+    if (temp_c && arm && strncmp(arm, "(int64_t)", 9) == 0) {
+        size_t tl0 = strlen(temp_c);
+        if (tl0 > 0 && temp_c[tl0 - 1] == '*') return temp_c;
+    }
     if (!temp_c || !arm || !emit_str_is_bare_ident(arm)) return NULL;
     /* heap-adt-word-slot-missing-cast: a parameter arm too (`(if c e e)` on a
      * `:heap` parameter `e`, the word, into a `tur_adt_X *` merge temp). */
@@ -9068,10 +9151,10 @@ char *emit_value(EmitCtx *ctx, Buf *body, const Expr *e) {
      * The other conditions are the post-call bookkeeping below, each of which IS
      * work after the call and so would falsify the tail position:
      *
-     *   - the three pending drains: an argument that contributed an owned
-     *     `any` / fresh sum-carrier box / vec spill leaves an entry behind, and
-     *     the drain that frees it hangs off this hoist (it is the statement
-     *     boundary the temporary case needs);
+     *   - the four pending drains: an argument that contributed an owned
+     *     `any` / fresh sum-carrier box / vec spill / closure env leaves an
+     *     entry behind, and the drain that frees it hangs off this hoist (it
+     *     is the statement boundary the temporary case needs);
      *   - `any_drop_after` / the fresh-sum-box drop, which name THIS call's temp
      *     as the thing an enclosing site must release -- there is no temp to
      *     name without the hoist;
@@ -9085,7 +9168,7 @@ char *emit_value(EmitCtx *ctx, Buf *body, const Expr *e) {
         strcmp(ret_ct, ctx->current_fn_ret_ctype) == 0 &&
         rgn_id < 0 && !e->any_drop_after &&
         ctx->n_any_pending == any_mark && ctx->n_sum_pending == sum_mark &&
-        ctx->n_vsp_pending == vsp_mark &&
+        ctx->n_vsp_pending == vsp_mark && ctx->n_clo_pending == clo_mark &&
         !emit_call_is_raw_slot_read(e) &&
         !(emit_call_drop_after_stamped(ctx, e) &&
           emit_call_returns_fresh_sum_box(ctx, e))) {
@@ -15055,6 +15138,30 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                         ca->as.closure_.closure->n_captures > 0 && i < 32 &&
                         emit_pinned_dispatch_callee(ctx, e, reresolved_callee) &&
                         (reresolved_callee->binding->nonretain_param_mask & (1u << i)))
+                        clo_pending_push(ctx, clo_env_tmp);
+                    /* async-capturing-body-env-never-freed (sixteenth
+                     * narrowing): a static callee that only SPAWNS this
+                     * parameter, as a body that has settled when the spawn
+                     * returns, keeps nothing of it once it returns -- a fact
+                     * of the emitted program, so the elaborator's let hoist
+                     * (which wants nonretain_param_mask) never saw it.  Drop
+                     * the env after the call.  The spawn's result is the
+                     * future's value and may outlive the call, so the env's
+                     * drop must release nothing it can view: the gate a spawn
+                     * that owns its box passes. */
+                    else if (ca && ca->kind == EX_CLOSURE && ca->as.closure_.closure &&
+                             ca->as.closure_.closure->n_captures > 0 && i < 32 &&
+                             !e->as.call_.fn_expr && fn_binding &&
+                             call_dispatch_is_static(e) &&
+                             (!reresolved_callee || reresolved_callee->binding == fn_binding) &&
+                             fn_binding->type.kind == TY_FN &&
+                             !fn_binding->type.as.fn.is_variadic &&
+                             fn_binding->type.as.fn.arity == e->as.call_.n_args &&
+                             !(fn_binding->nonretain_param_mask & (1u << i)) &&
+                             (closure_env_drop_is_shallow(ca->as.closure_.closure) ||
+                              closure_env_drop_frees_box_only(ca->as.closure_.closure) ||
+                              closure_env_drop_ok_under_scalar_result(ca->as.closure_.closure)) &&
+                             emit_param_spawn_settled_nonretain(fn_binding, i))
                         clo_pending_push(ctx, clo_env_tmp);
                     free(clo_env_tmp);
                 }

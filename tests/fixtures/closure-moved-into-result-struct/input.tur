@@ -1,0 +1,56 @@
+;; closure-stored-beyond-its-let-has-no-owner: lambdas a `let` binds and names
+;; only as arguments of the constructor the `let` returns are moved into it,
+;; so the struct owns them as if they were written there -- and whoever takes
+;; the `let`'s value frees them: a factory's caller, an outer `let`, every
+;; turn of a loop.  A `^mut` cell bound earlier in the same `let` and captured
+;; by those lambdas (a counter's `inc` and `get`) is owned by the first of
+;; them, since a struct's closure fields are released together.  Leak-checked;
+;; the shapes that still leak are in closure-moved-into-result-struct-kept.
+(defstruct Holder [run : (fn [int] int)  tag : int])
+(defstruct Two [a : (fn [] int)  b : (fn [] int)])
+(defstruct Counter [inc : (fn [] int)  get : (fn [] int)  name : (fn [] int)])
+(defstruct ^copy CH [run : (fn [int] int)  tag : int])
+(defn ident [T] [x : T] : T x)
+(defn make-holder [k : int] : Holder
+  (let [f (fn [x : int] : int (+ x k))]
+    (Holder f 1)))
+(defn make-two [k : int] : Two
+  (let [a (fn [] : int (+ k 1))
+        b (fn [] : int (* k 2))]
+    (Two a b)))
+(defn make-ch [k : int] : CH
+  (let [f (fn [x : int] : int (- x k))]
+    (CH (ident f) (* k 10))))
+(defn make-counter [start : int] : Counter
+  (let [^mut n start
+        inc (fn [] : int (do (set! n (+ n 1)) n))
+        get (fn [] : int n)]
+    (Counter inc get (fn [] : int 7))))
+(defn outer [k : int] : int
+  (let [h (let [f (fn [x : int] : int (* x k))] (Holder f 5))]
+    ((.run h) (.tag h))))
+(defn turns [n : int acc : int] : int
+  (if (= n 0)
+    acc
+    (let [c (make-counter n)
+          t (make-two n)]
+      ((.inc c))
+      (turns (- n 1) (+ acc ((.get c)) ((.a t)) ((.b t)))))))
+(defn main [] : int
+  (let [h (make-holder 2)
+        t (make-two 3)
+        x (make-ch 4)
+        y x
+        c (make-counter 5)]
+    (println ((.run h) 1))
+    (println ((.a t)))
+    (println ((.b t)))
+    (println ((.run y) 50))
+    (println (.tag x))
+    ((.inc c))
+    ((.inc c))
+    (println ((.get c)))
+    (println ((.name c))))
+  (println (outer 3))
+  (println (turns 50 0))
+  0)

@@ -10,6 +10,8 @@ bool closure_binding_escapes(const Expr *e, const Binding *b);
 bool expr_subtree_has_inline_c(const Expr *e);
 /* emit_core.c: may a copy of the closure-owning struct `h` outlive `scope`? */
 bool fnfield_struct_escapes(const Expr *scope, const Binding *h, const Expr *ignore);
+bool fnfield_struct_escapes_reaped(const Expr *scope, const Binding *h,
+                                   const Expr *ignore);
 void fnfield_struct_param_uses(const Expr *body, const Binding *p,
                                bool *reads, bool *result_only);
 bool fnfield_struct_leaves_only_as_result(const Expr *body, const Binding *h);
@@ -17,6 +19,8 @@ bool expr_contains_inline_c_block(const Expr *e);
 bool closure_let_binding_escapes(const Expr *let, uint32_t idx);
 bool closure_let_binding_escapes_reaped(const Expr *let, uint32_t idx);
 bool closure_capture_can_be_owned(const Expr *let, uint32_t idx, const Expr *lam);
+bool closure_cell_capture_can_be_owned(const Expr *lam, const Binding *cell);
+bool call_hands_back_arg(const Expr *c, uint32_t *idx);
 
 /* ---- file-local helper forward declarations ---- */
 static Expr *elab_set_deref(Elab *e, const Form *call, const Form *deref_form);
@@ -668,6 +672,24 @@ static bool fnfield_use_visit(const Expr *x, void *ud) {
     return cps_visit_children(x, fnfield_use_visit, ud);
 }
 
+/* `x` with ascriptions and hand-back calls peeled (call_hands_back_arg,
+ * emit_core.c: `(ident f)` evaluates to `f`'s word): the expression whose
+ * word `x` evaluates to.  `*pure` is cleared when a peeled call has an
+ * argument besides the handed-back one that is not a name, a literal or a
+ * lambda (fnfield_move_pure_arg). */
+static bool fnfield_move_pure_arg(const Expr *a);
+static const Expr *fnfield_peel_handback(const Expr *x, bool *pure) {
+    for (int d = 0; x && d < 16; d++) {
+        while (x && x->kind == EX_ASCRIBE) x = x->as.ascribe_.inner;
+        uint32_t hi = 0;
+        if (!x || !call_hands_back_arg(x, &hi)) return x;
+        for (uint32_t i = 0; pure && i < x->as.call_.n_args; i++)
+            if (i != hi && !fnfield_move_pure_arg(x->as.call_.args[i])) *pure = false;
+        x = x->as.call_.args[hi];
+    }
+    return NULL;
+}
+
 static bool fnfield_closure_is_fresh(const Expr *a, Binding **params,
                                      uint32_t n_params, uint32_t *need,
                                      const Expr *fn_body) {
@@ -690,9 +712,17 @@ static bool fnfield_closure_is_fresh(const Expr *a, Binding **params,
                 if (!a->as.fn_to_fat_.inner_is_fat) return true;
                 a = a->as.fn_to_fat_.inner;
                 continue;
-            case EX_CALL:
+            case EX_CALL: {
+                /* closure-stored-beyond-its-let-has-no-owner: `(ident f)`
+                 * is `f`'s word, as fresh as `f` is. */
+                uint32_t hi = 0;
+                if (call_hands_back_arg(a, &hi)) {
+                    a = a->as.call_.args[hi];
+                    continue;
+                }
                 return !a->as.call_.ctor && a->as.call_.fn_binding &&
                        a->as.call_.fn_binding->returns_fresh_closure;
+            }
             case EX_VAR: {
                 /* The stamp walk: a closure PARAMETER stored in the result is
                  * the caller's argument, so the call is fresh when that is --
@@ -730,9 +760,71 @@ static bool fnfield_struct_is_copy(Type t) {
 
 static bool fnfield_fresh_walk(const Expr *e, bool tail, Binding **params,
                                uint32_t n_params, uint32_t *need,
+                               const Expr *fn_body, int depth);
+/* closure-stored-beyond-its-let-has-no-owner: is every value clause body `e`
+ * of a deep `handle` can produce fresh?  A `(resume k v)` of the clause's own
+ * `k` in a tail position is the value the resumed body goes on to produce --
+ * the handle's result again -- so it is fresh when the body is, which the
+ * caller has checked.  Anything else is asked as any other value is. */
+static bool fnfield_clause_fresh(const Expr *e, const Binding *k, bool tail,
+                                 Binding **params, uint32_t n_params, uint32_t *need,
+                                 const Expr *fn_body, int depth) {
+    if (!e || depth > 64) return false;
+    switch (e->kind) {
+        case EX_ASCRIBE:
+            return fnfield_clause_fresh(e->as.ascribe_.inner, k, tail, params, n_params,
+                                        need, fn_body, depth + 1);
+        case EX_DO:
+            return e->as.do_.n > 0 &&
+                   fnfield_clause_fresh(e->as.do_.items[e->as.do_.n - 1], k, tail,
+                                        params, n_params, need, fn_body, depth + 1);
+        case EX_LET:
+        case EX_LETREC:
+            return fnfield_clause_fresh(e->as.let_.body, k, tail, params, n_params,
+                                        need, fn_body, depth + 1);
+        case EX_IF:
+            return e->as.if_.else_or_null &&
+                   fnfield_clause_fresh(e->as.if_.then_, k, tail, params, n_params,
+                                        need, fn_body, depth + 1) &&
+                   fnfield_clause_fresh(e->as.if_.else_or_null, k, tail, params,
+                                        n_params, need, fn_body, depth + 1);
+        case EX_MATCH:
+            if (e->as.match_.n_arms == 0) return false;
+            for (uint32_t i = 0; i < e->as.match_.n_arms; i++)
+                if (!fnfield_clause_fresh(e->as.match_.arms[i].body, k, tail, params,
+                                          n_params, need, fn_body, depth + 1))
+                    return false;
+            return true;
+        case EX_RESUME: {
+            const Expr *kv = e->as.resume_.resume ? e->as.resume_.resume->k : NULL;
+            while (kv && kv->kind == EX_ASCRIBE) kv = kv->as.ascribe_.inner;
+            return k && kv && kv->kind == EX_VAR && kv->as.var.binding == k;
+        }
+        default:
+            return fnfield_fresh_walk(e, tail, params, n_params, need, fn_body,
+                                      depth + 1);
+    }
+}
+
+static bool fnfield_fresh_walk(const Expr *e, bool tail, Binding **params,
+                               uint32_t n_params, uint32_t *need,
                                const Expr *fn_body, int depth) {
     if (!e || depth > 64) return false;
     switch (e->kind) {
+        /* closure-stored-beyond-its-let-has-no-owner: a deep `handle`'s value
+         * is its body's or one of its clauses' (fnfield_clause_fresh). */
+        case EX_HANDLE: {
+            const HandleExpr *h = e->as.handle_.handle;
+            if (!h || !h->body || h->shallow) return false;
+            if (!fnfield_fresh_walk(h->body, tail, params, n_params, need, fn_body,
+                                    depth + 1))
+                return false;
+            for (uint8_t i = 0; i < h->n_cases; i++)
+                if (!fnfield_clause_fresh(h->cases[i].body, h->cases[i].k_binding, tail,
+                                          params, n_params, need, fn_body, depth + 1))
+                    return false;
+            return true;
+        }
         case EX_ASCRIBE:
             return fnfield_fresh_walk(e->as.ascribe_.inner, tail, params, n_params,
                                       need, fn_body, depth + 1);
@@ -788,8 +880,7 @@ static bool fnfield_fresh_walk(const Expr *e, bool tail, Binding **params,
                     if (!elab_field_is_boxed_fnfield(ctor, fi)) continue;
                     /* closure-stored-beyond-its-let-has-no-owner: a lambda
                      * moved into THIS call is the call's own. */
-                    const Expr *mv = e->as.call_.args[fi];
-                    while (mv && mv->kind == EX_ASCRIBE) mv = mv->as.ascribe_.inner;
+                    const Expr *mv = fnfield_peel_handback(e->as.call_.args[fi], NULL);
                     if (mv && mv->kind == EX_VAR && mv->as.var.binding &&
                         mv->as.var.binding->fnfield_moved_into == e)
                         continue;
@@ -914,6 +1005,118 @@ static bool fnfield_tail_holds_param(const Expr *t, const Binding *p,
             return false;
     }
 }
+/* Every mention of `b`, a call of it included (`(b x)` carries it in the
+ * call's fn_binding, which the use count above leaves out on purpose), and
+ * how many of them are such a call. */
+typedef struct { const Binding *b; int n; int calls; } FnfieldCallUseUd;
+static bool fnfield_call_use_visit(const Expr *x, void *ud) {
+    FnfieldCallUseUd *u = (FnfieldCallUseUd *)ud;
+    if (x->kind == EX_CALL && x->as.call_.fn_binding == u->b) {
+        u->n++;
+        u->calls++;
+    }
+    switch (x->kind) {
+        case EX_VAR: case EX_CLOSURE: case EX_FN_DEF: case EX_DEFER:
+        case EX_INLINE_C: case EX_SET: {
+            FnfieldUseUd uu = { u->b, 0 };
+            (void)fnfield_use_visit(x, &uu);
+            u->n += uu.n;
+            if (x->kind == EX_VAR || x->kind == EX_CLOSURE || x->kind == EX_FN_DEF)
+                return false;
+            break;
+        }
+        default:
+            break;
+    }
+    return cps_visit_children(x, fnfield_call_use_visit, ud);
+}
+
+/* closure-stored-beyond-its-let-has-no-owner: the mention of `p` through
+ * which constructor call `c` holds it (fnfield_ctor_holds_param), or NULL. */
+static const Expr *fnfield_ctor_param_node(const Expr *c, const Binding *p) {
+    while (c && c->kind == EX_ASCRIBE) c = c->as.ascribe_.inner;
+    if (!c || c->kind != EX_CALL || !c->as.call_.ctor) return NULL;
+    const CtorDef *ctor = c->as.call_.ctor;
+    const AdtDef *ad = elab_byval_drop_adt(c->type);
+    if (!ad || ad->ctors[0] != ctor || c->as.call_.n_args != ctor->n_fields) return NULL;
+    for (uint32_t fi = 0; fi < ctor->n_fields; fi++) {
+        if (!elab_field_is_boxed_fnfield(ctor, fi)) continue;
+        const Expr *a = c->as.call_.args[fi];
+        while (a) {
+            if (a->kind == EX_ASCRIBE) a = a->as.ascribe_.inner;
+            else if (a->kind == EX_POLY_TO_FAT) a = a->as.poly_to_fat_.inner;
+            else if (a->kind == EX_POLY_WRAP) a = a->as.poly_wrap_.inner;
+            else break;
+        }
+        if (a && a->kind == EX_VAR && a->as.var.binding == p) return a;
+    }
+    return NULL;
+}
+/* Every mention of `p` through which a tail value of `body` holds it, as
+ * fnfield_tail_holds_param finds one -- on EVERY branch, not the first:
+ * `(if c (borrowed k f) (direct k f))` holds `f` through two mentions, one
+ * per path.  Distinct nodes only; false when the walk gives up. */
+#define FNFIELD_HOLD_MAX 16
+typedef struct { const Expr *v[FNFIELD_HOLD_MAX]; uint32_t n; bool full; } FnfieldHolds;
+static void fnfield_hold_add(FnfieldHolds *h, const Expr *x) {
+    if (!x) return;
+    for (uint32_t i = 0; i < h->n; i++) if (h->v[i] == x) return;
+    if (h->n < FNFIELD_HOLD_MAX) h->v[h->n++] = x; else h->full = true;
+}
+static void fnfield_tail_hold_nodes(const Expr *t, const Binding *p, const Expr *body,
+                                    FnfieldHolds *h, int depth) {
+    if (!t || depth > 64) return;
+    switch (t->kind) {
+        case EX_ASCRIBE:
+            fnfield_tail_hold_nodes(t->as.ascribe_.inner, p, body, h, depth + 1);
+            return;
+        case EX_DO:
+            if (t->as.do_.n > 0)
+                fnfield_tail_hold_nodes(t->as.do_.items[t->as.do_.n - 1], p, body, h, depth + 1);
+            return;
+        case EX_LET: case EX_LETREC:
+            fnfield_tail_hold_nodes(t->as.let_.body, p, body, h, depth + 1);
+            return;
+        case EX_IF:
+            fnfield_tail_hold_nodes(t->as.if_.then_, p, body, h, depth + 1);
+            fnfield_tail_hold_nodes(t->as.if_.else_or_null, p, body, h, depth + 1);
+            return;
+        case EX_MATCH:
+            for (uint32_t i = 0; i < t->as.match_.n_arms; i++)
+                fnfield_tail_hold_nodes(t->as.match_.arms[i].body, p, body, h, depth + 1);
+            return;
+        case EX_CALL: {
+            if (t->as.call_.ctor) { fnfield_hold_add(h, fnfield_ctor_param_node(t, p)); return; }
+            const Binding *fb = t->as.call_.fn_binding;
+            if (!fb || t->as.call_.fn_expr || t->as.call_.dict_arg ||
+                !fb->fnfield_ret_param_mask)
+                return;
+            for (uint32_t i = 0; i < t->as.call_.n_args && i < 32; i++) {
+                if (!(fb->fnfield_ret_param_mask & (1u << i))) continue;
+                const Expr *a = t->as.call_.args[i];
+                while (a) {
+                    if (a->kind == EX_ASCRIBE) a = a->as.ascribe_.inner;
+                    else if (a->kind == EX_POLY_WRAP) a = a->as.poly_wrap_.inner;
+                    else break;
+                }
+                if (a && a->kind == EX_VAR && a->as.var.binding == p) fnfield_hold_add(h, a);
+            }
+            return;
+        }
+        case EX_VAR: {
+            const Binding *hb = t->as.var.binding;
+            if (!hb || hb->is_param || hb->is_global || hb->is_mut) return;
+            FnfieldFindInit f = { hb, NULL };
+            fnfield_find_init_visit(body, &f);
+            const Expr *node = f.init ? fnfield_ctor_param_node(f.init, p) : NULL;
+            if (node && fnfield_struct_leaves_only_as_result(body, hb))
+                fnfield_hold_add(h, node);
+            return;
+        }
+        default:
+            return;
+    }
+}
 /* Binding.fnfield_ret_param_mask for a body over `params`. */
 static uint32_t fnfield_ret_param_mask_of(Binding **params, uint32_t n_params,
                                           const Expr *body) {
@@ -925,8 +1128,22 @@ static uint32_t fnfield_ret_param_mask_of(Binding **params, uint32_t n_params,
         if (!p || p->is_mut || !(p->type.kind == TY_FN || p->is_poly_fn)) continue;
         FnfieldUseUd u = { p, 0 };
         fnfield_use_visit(body, &u);
-        if (u.n != 1) continue;
-        if (fnfield_tail_holds_param(body, p, body, 0)) m |= 1u << i;
+        if (u.n == 1) {
+            if (fnfield_tail_holds_param(body, p, body, 0)) m |= 1u << i;
+            continue;
+        }
+        /* closure-stored-beyond-its-let-has-no-owner: named more than once,
+         * but every mention is one through which a tail holds it -- one per
+         * path of an `if` or a `match`.  fnfield_use_visit stops counting
+         * once it passes 1, so count every mention here. */
+        if (u.n < 2) continue;
+        FnfieldCallUseUd all = { p, 0, 0 };
+        fnfield_call_use_visit(body, &all);
+        if (all.calls != 0) continue;
+        FnfieldHolds h;
+        memset(&h, 0, sizeof h);
+        fnfield_tail_hold_nodes(body, p, body, &h, 0);
+        if (!h.full && h.n >= 2 && (int)h.n == all.n) m |= 1u << i;
     }
     return m;
 }
@@ -1094,10 +1311,13 @@ void elab_stamp_fnfield_param_mask(Elab *e, Binding *b, Binding **params,
  *   - binding i is a lambda literal, binding i+1 a by-value constructor call
  *     with `cap` in exactly one boxed closure field;
  *   - nothing is evaluated between them that could perform: the
- *     constructor's other arguments are names, literals or lambdas, so a
- *     multi-shot resume cannot run the constructor twice over one lambda;
- *   - every other closure field of the constructor is fresh, so the struct
- *     really is the owner (else `cap` would have no owner at all);
+ *     constructor's other arguments are names, literals, lambdas or proven
+ *     pure (rt_expr_is_pure: arithmetic, a call of a function that computes
+ *     a value and touches nothing), so a multi-shot resume cannot run the
+ *     constructor twice over one lambda;
+ *   - the struct then owns `cap`'s field: as a whole when every other
+ *     closure field is fresh too, else that field alone (partial ownership,
+ *     Binding.fnfield_part_mask) beside a caller's closure;
  *   - `cap` is named nowhere else in the `let` -- not called, captured,
  *     rebound or `set!`;
  *   - `cap` escapes anyway, by the more permissive walk (a `perform` is
@@ -1110,6 +1330,9 @@ typedef struct FnfieldPendingMove {
     uint32_t    idx;
     const Expr *lam;   /* non-NULL: a capture candidate -- this lambda's env
                         * may own binding idx (closure_capture_can_be_owned) */
+    const Expr *ctor;  /* non-NULL: `lam` is the first of the lambdas in this
+                        * constructor (the `let`'s result) that capture the
+                        * `^mut` cell binding idx (fnfield_decide_cell_share) */
 } FnfieldPendingMove;
 
 static const Expr *fnfield_peel_ascribe(const Expr *x) {
@@ -1131,28 +1354,92 @@ static bool fnfield_move_pure_arg(const Expr *a) {
             return false;
     }
 }
-/* Every mention of `b`, a call of it included (`(b x)` carries it in the
- * call's fn_binding, which the use count above leaves out on purpose). */
-typedef struct { const Binding *b; int n; } FnfieldMentionUd;
-static bool fnfield_mention_visit(const Expr *x, void *ud) {
-    FnfieldMentionUd *u = (FnfieldMentionUd *)ud;
-    if (x->kind == EX_CALL && x->as.call_.fn_binding == u->b) u->n++;
-    FnfieldUseUd uu = { u->b, 0 };
-    /* fnfield_use_visit counts vars, captures, set!, inline C and defers --
-     * for this node only, so ask it about the node and recurse here. */
-    switch (x->kind) {
-        case EX_VAR: case EX_CLOSURE: case EX_FN_DEF: case EX_DEFER:
-        case EX_INLINE_C: case EX_SET:
-            (void)fnfield_use_visit(x, &uu);
-            u->n += uu.n;
-            if (x->kind == EX_VAR || x->kind == EX_CLOSURE || x->kind == EX_FN_DEF)
-                return u->n > 1;
-            break;
-        default:
-            break;
+
+static bool fnfield_lambda_captures(const Expr *x, const Binding *b) {
+    if (!x || x->kind != EX_CLOSURE || !x->as.closure_.closure) return false;
+    const struct Closure *cc = x->as.closure_.closure;
+    for (uint32_t i = 0; i < cc->n_captures; i++)
+        if (cc->captures[i] == b) return true;
+    return false;
+}
+/* closure-stored-beyond-its-let-has-no-owner: the constructor call that is
+ * `let`'s result (ascriptions and one-item `do`s peeled), or NULL. */
+static const Expr *fnfield_let_result_ctor(const Expr *let) {
+    const Expr *x = let->as.let_.body;
+    for (int d = 0; x && d < 16; d++) {
+        x = fnfield_peel_ascribe(x);
+        if (x && x->kind == EX_DO && x->as.do_.n == 1) { x = x->as.do_.items[0]; continue; }
+        break;
     }
-    if (u->n > 1) return true;
-    return cps_visit_children(x, fnfield_mention_visit, ud);
+    return (x && x->kind == EX_CALL && x->as.call_.ctor) ? x : NULL;
+}
+/* The index of binding `b` in `let`, or UINT32_MAX. */
+static uint32_t fnfield_let_index_of(const Expr *let, const Binding *b) {
+    for (uint32_t j = 0; b && j < let->as.let_.n; j++)
+        if (let->as.let_.bindings[j].binding == b) return j;
+    return UINT32_MAX;
+}
+/* Is binding j of `let` a lambda literal (a candidate to move)? */
+static bool fnfield_let_binds_lambda(const Expr *let, uint32_t j) {
+    const Binding *b = let->as.let_.bindings[j].binding;
+    const Expr *init = fnfield_peel_ascribe(let->as.let_.bindings[j].init);
+    return b && init && init->kind == EX_CLOSURE && b->type.kind == TY_FN &&
+           !b->is_letrec_binding;
+}
+/* The smallest index of a lambda binding of `let` that constructor `c` names
+ * as an argument, or UINT32_MAX. */
+static uint32_t fnfield_body_ctor_first_lambda(const Expr *let, const Expr *c) {
+    uint32_t first = UINT32_MAX;
+    for (uint32_t a = 0; a < c->as.call_.n_args; a++) {
+        const Expr *av = fnfield_peel_handback(c->as.call_.args[a], NULL);
+        if (!av || av->kind != EX_VAR) continue;
+        uint32_t j = fnfield_let_index_of(let, av->as.var.binding);
+        if (j != UINT32_MAX && fnfield_let_binds_lambda(let, j) && j < first) first = j;
+    }
+    return first;
+}
+
+/* closure-stored-beyond-its-let-has-no-owner (a shared `^mut` cell): the
+ * lambda in argument `fi` of constructor call `c` (the result of `let`) that
+ * captures `cell` -- the argument itself, or the lambda a binding of `let`
+ * named there was bound to (when `need_moved`, only one moved into `c`) --
+ * or NULL. */
+static const Expr *fnfield_field_cell_lambda(const Expr *let, const Expr *c, uint32_t fi,
+                                             const Binding *cell, bool need_moved) {
+    const Expr *a = fnfield_peel_ascribe(c->as.call_.args[fi]);
+    if (!a) return NULL;
+    if (a->kind == EX_CLOSURE) return fnfield_lambda_captures(a, cell) ? a : NULL;
+    if (a->kind != EX_VAR || !let) return NULL;
+    uint32_t j = fnfield_let_index_of(let, a->as.var.binding);
+    if (j == UINT32_MAX || !fnfield_let_binds_lambda(let, j)) return NULL;
+    if (need_moved && a->as.var.binding->fnfield_moved_into != c) return NULL;
+    const Expr *init = fnfield_peel_ascribe(let->as.let_.bindings[j].init);
+    return fnfield_lambda_captures(init, cell) ? init : NULL;
+}
+/* The first such lambda in field order, or NULL. */
+static const Expr *fnfield_cell_share_first(const Expr *let, const Expr *c,
+                                            const Binding *cell) {
+    for (uint32_t fi = 0; fi < c->as.call_.n_args; fi++) {
+        const Expr *l = fnfield_field_cell_lambda(let, c, fi, cell, false);
+        if (l) return l;
+    }
+    return NULL;
+}
+
+/* Does a `let` in `x` bind anything from `h` -- an init that names it? */
+typedef struct { const Binding *h; bool found; } FnfieldRebindUd;
+static bool fnfield_rebind_visit(const Expr *x, void *ud) {
+    FnfieldRebindUd *r = (FnfieldRebindUd *)ud;
+    if (x->kind == EX_LET || x->kind == EX_LETREC) {
+        for (uint32_t j = 0; j < x->as.let_.n && !r->found; j++) {
+            FnfieldUseUd uu = { r->h, 0 };
+            if (x->as.let_.bindings[j].init)
+                (void)fnfield_use_visit(x->as.let_.bindings[j].init, &uu);
+            if (uu.n > 0) r->found = true;
+        }
+        if (r->found) return true;
+    }
+    return cps_visit_children(x, fnfield_rebind_visit, ud);
 }
 
 void elab_fnfield_note_moves(Elab *e, const Expr *let) {
@@ -1165,7 +1452,7 @@ void elab_fnfield_note_moves(Elab *e, const Expr *let) {
         if (!ni || ni->kind != EX_CALL || !ni->as.call_.ctor) continue;
         bool names = false;
         for (uint32_t a = 0; a < ni->as.call_.n_args; a++) {
-            const Expr *av = fnfield_peel_ascribe(ni->as.call_.args[a]);
+            const Expr *av = fnfield_peel_handback(ni->as.call_.args[a], NULL);
             if (av && av->kind == EX_VAR && av->as.var.binding == cb) names = true;
         }
         if (!names) continue;
@@ -1174,8 +1461,25 @@ void elab_fnfield_note_moves(Elab *e, const Expr *let) {
         n->let = let;
         n->idx = i;
         n->lam = NULL;
+        n->ctor = NULL;
         n->next = e->fnfield_pending_moves;
         e->fnfield_pending_moves = n;
+    }
+    /* ...and the constructor the `let` returns, holding lambdas bound by the
+     * `let` -- `(let [f (fn ...) g (fn ...)] (Pair f g))`
+     * (fnfield_decide_body_move). One entry for the `let`. */
+    {
+        const Expr *rc = fnfield_let_result_ctor(let);
+        if (rc && fnfield_body_ctor_first_lambda(let, rc) != UINT32_MAX) {
+            FnfieldPendingMove *n =
+                (FnfieldPendingMove *)arena_alloc(e->arena, sizeof(FnfieldPendingMove));
+            n->let = let;
+            n->idx = fnfield_body_ctor_first_lambda(let, rc);
+            n->lam = NULL;
+            n->ctor = rc;
+            n->next = e->fnfield_pending_moves;
+            e->fnfield_pending_moves = n;
+        }
     }
     /* closure-stored-beyond-its-let-has-no-owner (env ownership): binding i a
      * lambda or a closure-owning struct, and the very next thing evaluated a
@@ -1229,6 +1533,15 @@ void elab_fnfield_note_moves(Elab *e, const Expr *let) {
                 break;
             }
         }
+        /* A `^mut` cell whose capturers are lambdas written in the closure
+         * fields of the struct the `let` returns -- `(Counter (fn ...) (fn
+         * ...))`: the first of them is the candidate, and the constructor
+         * rides along (fnfield_decide_cell_share). */
+        const Expr *share = NULL;
+        if (cell && lam && lam->kind == EX_CALL && lam->as.call_.ctor) {
+            const Expr *first = fnfield_cell_share_first(let, lam, cb);
+            if (first) { share = lam; lam = first; }
+        }
         if (!lam || lam->kind != EX_CLOSURE || !lam->as.closure_.closure) continue;
         bool captures = false;
         const struct Closure *cc = lam->as.closure_.closure;
@@ -1240,8 +1553,30 @@ void elab_fnfield_note_moves(Elab *e, const Expr *let) {
         n->let = let;
         n->idx = i;
         n->lam = lam;
+        n->ctor = share;
         n->next = e->fnfield_pending_moves;
         e->fnfield_pending_moves = n;
+    }
+    /* A `^mut` cell bound BEFORE other bindings, captured by lambdas that end
+     * up in the constructor the `let` returns -- written there, or bound by
+     * the `let` and moved in (fnfield_decide_body_move):
+     * `(let [^mut n 0 inc (fn ...) get (fn ...)] (Counter inc get))`. */
+    {
+        const Expr *rc = fnfield_let_result_ctor(let);
+        for (uint32_t i = 0; rc && i + 1 < let->as.let_.n; i++) {
+            const Binding *cb = let->as.let_.bindings[i].binding;
+            if (!cb || !cb->is_mut_cell || cb->is_letrec_binding) continue;
+            const Expr *first = fnfield_cell_share_first(let, rc, cb);
+            if (!first) continue;
+            FnfieldPendingMove *n =
+                (FnfieldPendingMove *)arena_alloc(e->arena, sizeof(FnfieldPendingMove));
+            n->let = let;
+            n->idx = i;
+            n->lam = first;
+            n->ctor = rc;
+            n->next = e->fnfield_pending_moves;
+            e->fnfield_pending_moves = n;
+        }
     }
 }
 
@@ -1250,7 +1585,6 @@ typedef struct { const Binding *b; int n; const Expr *skip; } FnfieldSkipUd;
 static bool fnfield_skip_visit(const Expr *x, void *ud) {
     FnfieldSkipUd *u = (FnfieldSkipUd *)ud;
     if (x == u->skip) return false;
-    FnfieldMentionUd m = { u->b, 0 };
     if (x->kind == EX_CALL && x->as.call_.fn_binding == u->b) u->n++;
     switch (x->kind) {
         case EX_VAR: case EX_CLOSURE: case EX_FN_DEF: case EX_DEFER:
@@ -1265,12 +1599,106 @@ static bool fnfield_skip_visit(const Expr *x, void *ud) {
         default:
             break;
     }
-    (void)m;
     if (u->n > 0) return true;
     return cps_visit_children(x, fnfield_skip_visit, ud);
 }
 
+/* closure-stored-beyond-its-let-has-no-owner (a shared `^mut` cell): the
+ * `let`'s result is constructor call `m->ctor`, and some of its arguments are
+ * lambdas capturing the cell -- a counter's `inc` and `get`:
+ *
+ *     (let [^mut n 0]
+ *       (Counter (fn [] (do (set! n (+ n 1)) n)) (fn [] n)))
+ *
+ * No single lambda is the `let`'s result, so none could own the cell, and it
+ * leaked.  But a struct's closure fields are released together, by one
+ * drop_fnfields_<T> of whichever binder owns it, and none is released alone:
+ * a field read out is an alias of the struct, not an owner.  So ONE of them
+ * may own the cell for all of them, and the others' envs never touch it when
+ * they go.  The first capturing lambda takes it.
+ *
+ * What makes "released together" true here:
+ *   - every capturer of the cell is a lambda written directly as an argument
+ *     of the constructor, in a boxed closure field -- the fields the drop
+ *     releases.  The cell is named nowhere else in the `let`;
+ *   - the constructor builds the by-value single-constructor struct whose
+ *     fields those are;
+ *   - its other arguments are pure (they could not perform), so a multi-shot
+ *     resume cannot build two structs around one cell;
+ *   - each capturer passes what one owning lambda would
+ *     (closure_capture_can_be_owned: no nested capture of the cell, no inline
+ *     C touching its env, a result that cannot view the capture). */
+typedef struct { const Binding *b; int n; const Expr *const *skips; uint32_t n_skips; } FnfieldSkipSetUd;
+static bool fnfield_skip_set_visit(const Expr *x, void *ud) {
+    FnfieldSkipSetUd *u = (FnfieldSkipSetUd *)ud;
+    for (uint32_t i = 0; i < u->n_skips; i++)
+        if (x == u->skips[i]) return false;
+    switch (x->kind) {
+        case EX_VAR: case EX_CLOSURE: case EX_FN_DEF: case EX_DEFER:
+        case EX_INLINE_C: case EX_SET: {
+            FnfieldUseUd uu = { u->b, 0 };
+            (void)fnfield_use_visit(x, &uu);
+            u->n += uu.n;
+            if (x->kind == EX_VAR || x->kind == EX_CLOSURE || x->kind == EX_FN_DEF)
+                return u->n > 0;
+            break;
+        }
+        default:
+            break;
+    }
+    if (x->kind == EX_CALL && x->as.call_.fn_binding == u->b) u->n++;
+    if (u->n > 0) return true;
+    return cps_visit_children(x, fnfield_skip_set_visit, ud);
+}
+static void fnfield_decide_cell_share(const FnfieldPendingMove *m) {
+    const Expr *let = m->let;
+    const Expr *c = m->ctor;
+    Binding *cb = let->as.let_.bindings[m->idx].binding;
+    if (!cb || !cb->is_mut_cell || cb->owned_by_capture || cb->is_letrec_binding) return;
+    const CtorDef *ctor = c->as.call_.ctor;
+    const AdtDef *ad = elab_byval_drop_adt(c->type);
+    if (!ad || ad->ctors[0] != ctor || c->as.call_.n_args != ctor->n_fields ||
+        c->as.call_.n_args > 32 || c->as.call_.fn_expr || c->as.call_.dict_arg)
+        return;
+    /* Nothing evaluated after the cell, up to the constructor, could perform:
+     * the later bindings are lambdas (moved in) or pure. */
+    for (uint32_t j = m->idx + 1; j < let->as.let_.n; j++) {
+        const Expr *init = let->as.let_.bindings[j].init;
+        if (!fnfield_move_pure_arg(init) && !rt_expr_is_pure(init)) return;
+    }
+    const Expr *caps[32];
+    uint32_t n_caps = 0;
+    for (uint32_t fi = 0; fi < ctor->n_fields; fi++) {
+        const Expr *l = fnfield_field_cell_lambda(let, c, fi, cb, true);
+        if (l) {
+            if (!elab_field_is_boxed_fnfield(ctor, fi)) return;
+            if (!closure_cell_capture_can_be_owned(l, cb)) return;
+            for (uint32_t k = 0; k < n_caps; k++) if (caps[k] == l) return;
+            caps[n_caps++] = l;
+            continue;
+        }
+        if (!fnfield_move_pure_arg(c->as.call_.args[fi]) &&
+            !rt_expr_is_pure(c->as.call_.args[fi]))
+            return;
+    }
+    if (n_caps == 0 || caps[0] != m->lam) return;
+    /* Named nowhere in the `let` outside those lambdas -- the constructor's
+     * other arguments, the other bindings and whatever wraps the constructor
+     * included.  A lambda bound by the `let` that captures the cell but was
+     * not moved in is seen here, and refuses it. */
+    FnfieldSkipSetUd u = { cb, 0, caps, n_caps };
+    for (uint32_t j = 0; j < let->as.let_.n && u.n == 0; j++)
+        if (j != m->idx) fnfield_skip_set_visit(let->as.let_.bindings[j].init, &u);
+    if (u.n == 0) fnfield_skip_set_visit(let->as.let_.body, &u);
+    if (u.n != 0) return;
+    struct Closure *oc = m->lam->as.closure_.closure;
+    for (uint32_t i = 0; i < oc->n_captures && i < 32; i++)
+        if (oc->captures[i] == cb) oc->owned_capture_mask |= 1u << i;
+    cb->owned_by_capture = true;
+}
+
 static void fnfield_decide_capture(const FnfieldPendingMove *m) {
+    if (m->ctor) { fnfield_decide_cell_share(m); return; }
     const Expr *let = m->let;
     Binding *cb = let->as.let_.bindings[m->idx].binding;
     if (!cb || cb->owned_by_capture || cb->fnfield_moved_into) return;
@@ -1286,9 +1714,84 @@ static void fnfield_decide_capture(const FnfieldPendingMove *m) {
         if (c->captures[i] == cb) c->owned_capture_mask |= 1u << i;
     cb->owned_by_capture = true;
     cb->drops_fn_fields = false;
+    cb->drops_fn_fields_reaped = false;
+}
+
+/* closure-stored-beyond-its-let-has-no-owner: the `let`'s result is
+ * constructor call `m->ctor`, and some of its arguments are lambdas the `let`
+ * binds:
+ *
+ *     (let [f (fn [x : int] : int (+ x k))]
+ *       (Holder f 1))
+ *
+ * The struct leaves with the `let`'s value, so `f`'s own `let` may not free
+ * it, and the struct did not mint it -- nobody did.  Move each such lambda
+ * into the constructor, as the next binding's constructor takes one
+ * (fnfield_decide_move): the struct is then owned exactly as
+ * `(Holder (fn ...) 1)` would be, by whoever receives the `let`'s value.
+ *
+ * All of them or none, since the struct is the owner only when every closure
+ * field is its own:
+ *   - each is named exactly once in the whole `let` -- that argument -- and
+ *     sits in a boxed closure field;
+ *   - the constructor's other arguments are pure, and every other closure
+ *     field is fresh;
+ *   - nothing evaluated after the first of them, up to the constructor, could
+ *     perform: the later bindings' inits are pure (a multi-shot resume would
+ *     otherwise build two structs around one lambda);
+ *   - each escapes by the more permissive walk, so its own `let` would not
+ *     free it anyway. */
+static void fnfield_decide_body_move(const FnfieldPendingMove *m) {
+    const Expr *let = m->let;
+    const Expr *c = m->ctor;
+    const CtorDef *ctor = c->as.call_.ctor;
+    const AdtDef *ad = elab_byval_drop_adt(c->type);
+    if (!ad || ad->ctors[0] != ctor || c->as.call_.n_args != ctor->n_fields ||
+        c->as.call_.n_args > 32 || c->as.call_.fn_expr || c->as.call_.dict_arg)
+        return;
+    uint32_t idx[32];
+    uint32_t n_mv = 0, first = UINT32_MAX;
+    for (uint32_t fi = 0; fi < ctor->n_fields; fi++) {
+        const Expr *a = c->as.call_.args[fi];
+        bool pure = true;
+        const Expr *av = fnfield_peel_handback(a, &pure);
+        uint32_t j = (av && av->kind == EX_VAR)
+            ? fnfield_let_index_of(let, av->as.var.binding) : UINT32_MAX;
+        if (j != UINT32_MAX && fnfield_let_binds_lambda(let, j)) {
+            const Binding *b = let->as.let_.bindings[j].binding;
+            if (!pure || !elab_field_is_boxed_fnfield(ctor, fi) ||
+                b->fnfield_moved_into || b->owned_by_capture)
+                return;
+            for (uint32_t k = 0; k < n_mv; k++) if (idx[k] == j) return;
+            idx[n_mv++] = j;
+            if (j < first) first = j;
+            continue;
+        }
+        if (!fnfield_move_pure_arg(a) && !rt_expr_is_pure(a)) return;
+        if (elab_field_is_boxed_fnfield(ctor, fi) &&
+            !fnfield_closure_is_fresh(a, NULL, 0, NULL, NULL))
+            return;
+    }
+    if (n_mv == 0) return;
+    for (uint32_t j = first + 1; j < let->as.let_.n; j++) {
+        const Expr *init = let->as.let_.bindings[j].init;
+        if (!fnfield_move_pure_arg(init) && !rt_expr_is_pure(init)) return;
+    }
+    for (uint32_t k = 0; k < n_mv; k++) {
+        const Binding *b = let->as.let_.bindings[idx[k]].binding;
+        FnfieldCallUseUd u = { b, 0, 0 };
+        for (uint32_t j = 0; j < let->as.let_.n; j++)
+            if (j != idx[k]) fnfield_call_use_visit(let->as.let_.bindings[j].init, &u);
+        fnfield_call_use_visit(let->as.let_.body, &u);
+        if (u.n != 1 || u.calls != 0) return;
+        if (!closure_let_binding_escapes_reaped(let, idx[k])) return;
+    }
+    for (uint32_t k = 0; k < n_mv; k++)
+        let->as.let_.bindings[idx[k]].binding->fnfield_moved_into = c;
 }
 
 static void fnfield_decide_move(const FnfieldPendingMove *m) {
+    if (m->ctor) { fnfield_decide_body_move(m); return; }
     const Expr *let = m->let;
     uint32_t i = m->idx;
     Binding *cb = let->as.let_.bindings[i].binding;
@@ -1303,24 +1806,49 @@ static void fnfield_decide_move(const FnfieldPendingMove *m) {
     uint32_t at = UINT32_MAX;
     for (uint32_t fi = 0; fi < ctor->n_fields; fi++) {
         const Expr *a = c->as.call_.args[fi];
-        const Expr *av = fnfield_peel_ascribe(a);
+        /* `(Holder (ident cap) 1)` puts `cap` in the field as `(Holder cap 1)`
+         * does (call_hands_back_arg); the call's other arguments must be as
+         * pure as the constructor's. */
+        bool pure = true;
+        const Expr *av = fnfield_peel_handback(a, &pure);
         if (av && av->kind == EX_VAR && av->as.var.binding == cb) {
-            if (at != UINT32_MAX || !elab_field_is_boxed_fnfield(ctor, fi)) return;
+            if (at != UINT32_MAX || !pure || !elab_field_is_boxed_fnfield(ctor, fi))
+                return;
             at = fi;
             continue;
         }
-        if (!fnfield_move_pure_arg(a)) return;
-        if (elab_field_is_boxed_fnfield(ctor, fi) &&
-            !fnfield_closure_is_fresh(a, NULL, 0, NULL, NULL))
-            return;
+        /* Another closure field need not be fresh: a struct beside a
+         * caller's closure owns just the fields it was built from
+         * (Binding.fnfield_part_mask), and frees, or hands out, those. */
+        if (!fnfield_move_pure_arg(a) && !rt_expr_is_pure(a)) return;
     }
     if (at == UINT32_MAX) return;
-    /* `cap` named once in the whole `let` -- that argument. */
-    FnfieldMentionUd u = { cb, 0 };
-    for (uint32_t j = 0; j < let->as.let_.n && u.n <= 1; j++)
-        if (j != i) fnfield_mention_visit(let->as.let_.bindings[j].init, &u);
-    if (u.n <= 1) fnfield_mention_visit(let->as.let_.body, &u);
-    if (u.n != 1) return;
+    /* `cap` named once in the whole `let` -- that argument -- apart from
+     * direct calls `(cap x)` after the struct is built (the constructor's
+     * other arguments are pure, so none is in there).  Such a call reaches the
+     * env the struct now holds, as `((.run h) x)` would, and keeps nothing.
+     *
+     * It must not run after the struct's closures are freed.  This `let`'s
+     * own frees come after its body, and a binding of this `let` that takes
+     * `h` over encloses everything after it.  What could free them earlier
+     * is a `let` NESTED in the scope whose binding takes `h` over -- a
+     * let-bound move of a move-only struct is an owner (fnfield_fresh_walk),
+     * as is a call-head temp `((.run (keep h)) 1)` -- after which `h` is not
+     * named again, but `cap` still could be called.  `((.run h) x)` would be
+     * a use after the move there; `(cap x)` is not.  So calls are allowed
+     * only when no nested `let` binds anything from `h`. */
+    FnfieldCallUseUd u = { cb, 0, 0 };
+    for (uint32_t j = 0; j < let->as.let_.n; j++)
+        if (j != i) fnfield_call_use_visit(let->as.let_.bindings[j].init, &u);
+    fnfield_call_use_visit(let->as.let_.body, &u);
+    if (u.n - u.calls != 1) return;
+    if (u.calls > 0) {
+        FnfieldRebindUd r = { hb, false };
+        for (uint32_t j = i + 2; j < let->as.let_.n && !r.found; j++)
+            fnfield_rebind_visit(let->as.let_.bindings[j].init, &r);
+        if (!r.found) fnfield_rebind_visit(let->as.let_.body, &r);
+        if (r.found) return;
+    }
     /* The more permissive of the two walks the closure's own `let` may use: a
      * CPS `let` frees through the reap list, where a `perform` is not an
      * escape (cps_closure_env_freeable).  Escaping even there, no `let` would
@@ -1393,6 +1921,117 @@ void elab_fnfield_resolve_pending(Elab *e) {
         if (m->lam) fnfield_decide_capture(m);
 }
 
+/* closure-stored-beyond-its-let-has-no-owner (partial ownership): the boxed
+ * closure fields of by-value struct type `t`, as a mask (bit fi). */
+static uint32_t fnfield_all_mask(Type t) {
+    const AdtDef *ad = elab_byval_drop_adt(t);
+    if (!ad) return 0;
+    const CtorDef *ctor = ad->ctors[0];
+    uint32_t m = 0;
+    for (uint32_t fi = 0; ctor && fi < ctor->n_fields && fi < 32; fi++)
+        if (elab_field_is_boxed_fnfield(ctor, fi)) m |= 1u << fi;
+    return m;
+}
+/* Which boxed closure fields of the struct `e` evaluates to are fresh on
+ * every path -- the field-wise twin of fnfield_fresh_walk, for a value that
+ * is not fresh as a whole.  A constructor's field is fresh when its argument
+ * is (fnfield_closure_is_fresh) or was moved into it; a local is worth its
+ * own mask; a call is worth its callee's.  Parameters count for nothing
+ * here.  `fn_body`, for a function's result: a local handed out must leave
+ * only as the result, as fnfield_fresh_walk asks. */
+static uint32_t fnfield_part_walk(const Expr *e, bool tail, const Expr *fn_body, int depth) {
+    if (!e || depth > 64) return 0;
+    switch (e->kind) {
+        case EX_ASCRIBE:
+            return fnfield_part_walk(e->as.ascribe_.inner, tail, fn_body, depth + 1);
+        case EX_DO:
+            return e->as.do_.n > 0
+                ? fnfield_part_walk(e->as.do_.items[e->as.do_.n - 1], tail, fn_body, depth + 1)
+                : 0;
+        case EX_LET: case EX_LETREC:
+            return fnfield_part_walk(e->as.let_.body, tail, fn_body, depth + 1);
+        case EX_IF:
+            if (!e->as.if_.else_or_null) return 0;
+            return fnfield_part_walk(e->as.if_.then_, tail, fn_body, depth + 1) &
+                   fnfield_part_walk(e->as.if_.else_or_null, tail, fn_body, depth + 1);
+        case EX_MATCH: {
+            if (e->as.match_.n_arms == 0) return 0;
+            uint32_t m = UINT32_MAX;
+            for (uint32_t i = 0; i < e->as.match_.n_arms && m; i++)
+                m &= fnfield_part_walk(e->as.match_.arms[i].body, tail, fn_body, depth + 1);
+            return m;
+        }
+        case EX_VAR: {
+            const Binding *b = e->as.var.binding;
+            if (!b) return 0;
+            uint32_t m = b->fnfield_owner ? fnfield_all_mask(b->type) : b->fnfield_part_mask;
+            if (!m) return 0;
+            if (fn_body && !fnfield_struct_leaves_only_as_result(fn_body, b)) return 0;
+            if (!fnfield_struct_is_copy(b->type)) return m;
+            return (tail && !b->drops_fn_fields && !b->drops_fn_field_part) ? m : 0;
+        }
+        case EX_CALL: {
+            const CtorDef *ctor = e->as.call_.ctor;
+            if (ctor) {
+                const AdtDef *ad = elab_byval_drop_adt(e->type);
+                if (!ad || ad->ctors[0] != ctor || e->as.call_.n_args != ctor->n_fields)
+                    return 0;
+                uint32_t m = 0;
+                for (uint32_t fi = 0; fi < ctor->n_fields && fi < 32; fi++) {
+                    if (!elab_field_is_boxed_fnfield(ctor, fi)) continue;
+                    const Expr *mv = fnfield_peel_handback(e->as.call_.args[fi], NULL);
+                    if ((mv && mv->kind == EX_VAR && mv->as.var.binding &&
+                         mv->as.var.binding->fnfield_moved_into == e) ||
+                        fnfield_closure_is_fresh(e->as.call_.args[fi], NULL, 0, NULL, NULL))
+                        m |= 1u << fi;
+                }
+                return m;
+            }
+            const Binding *fb = e->as.call_.fn_binding;
+            if (!fb || e->as.call_.dict_arg || e->as.call_.fn_expr) return 0;
+            if (fb->returns_fresh_fnfield) return fnfield_all_mask(e->type);
+            return fb->fresh_fnfield_part_mask & fnfield_all_mask(e->type);
+        }
+        default:
+            return 0;
+    }
+}
+/* Settle every partial mask together, as the whole-struct answers were: start
+ * each at "every field", lower what a walk does not confirm, repeat.  A mask
+ * only ever loses bits, so this terminates; a run that does not settle keeps
+ * none. */
+static void fnfield_resolve_partial(FnfieldPendingLet *lets, FnfieldPendingFn *fns) {
+    for (FnfieldPendingFn *f = fns; f; f = f->next) {
+        const Type *rt = (f->b->type.kind == TY_FN) ? f->b->type.as.fn.result_full_type : NULL;
+        f->b->fresh_fnfield_part_mask =
+            (f->b->returns_fresh_fnfield || !rt) ? 0 : fnfield_all_mask(*rt);
+    }
+    for (FnfieldPendingLet *l = lets; l; l = l->next)
+        l->b->fnfield_part_mask = l->b->fnfield_owner ? 0 : fnfield_all_mask(l->b->type);
+    bool changed = true;
+    for (int r = 0; changed && r < 4096; r++) {
+        changed = false;
+        for (FnfieldPendingLet *l = lets; l; l = l->next) {
+            if (l->b->fnfield_owner || !l->b->fnfield_part_mask) continue;
+            uint32_t m = fnfield_part_walk(l->init, false, NULL, 0) & l->b->fnfield_part_mask;
+            if (m != l->b->fnfield_part_mask) { l->b->fnfield_part_mask = m; changed = true; }
+        }
+        for (FnfieldPendingFn *f = fns; f; f = f->next) {
+            if (f->b->returns_fresh_fnfield || !f->b->fresh_fnfield_part_mask) continue;
+            uint32_t m = fnfield_part_walk(f->body, true, f->body, 0) &
+                         f->b->fresh_fnfield_part_mask;
+            if (m != f->b->fresh_fnfield_part_mask) {
+                f->b->fresh_fnfield_part_mask = m;
+                changed = true;
+            }
+        }
+    }
+    if (changed) {
+        for (FnfieldPendingFn *f = fns; f; f = f->next) f->b->fresh_fnfield_part_mask = 0;
+        for (FnfieldPendingLet *l = lets; l; l = l->next) l->b->fnfield_part_mask = 0;
+    }
+}
+
 static void fnfield_resolve_ownership(FnfieldPendingLet *lets, FnfieldPendingFn *fns) {
     if (!lets && !fns) return;
     for (FnfieldPendingFn *f = fns; f; f = f->next) {
@@ -1457,6 +2096,30 @@ static void fnfield_resolve_ownership(FnfieldPendingLet *lets, FnfieldPendingFn 
         if (l->b->fnfield_owner && l->guards_ok && !l->b->drops_fn_fields &&
             !(l->scope && fnfield_struct_escapes(l->scope, l->b, l->init)))
             l->b->drops_fn_fields = true;
+        if (l->b->fnfield_owner && l->guards_ok && !l->b->drops_fn_fields_reaped &&
+            !l->b->owned_by_capture &&
+            !(l->scope && fnfield_struct_escapes_reaped(l->scope, l->b, l->init)))
+            l->b->drops_fn_fields_reaped = true;
+    }
+    /* closure-stored-beyond-its-let-has-no-owner (partial ownership): a binder
+     * that owns some of its closure fields frees those -- only through a
+     * scope the copy walk can see, and never when the body moves a field
+     * out. */
+    fnfield_resolve_partial(lets, fns);
+    for (FnfieldPendingLet *l = lets; l; l = l->next) {
+        Binding *b = l->b;
+        if (b->fnfield_owner || !b->fnfield_part_mask || !l->guards_ok ||
+            b->owned_by_capture || !l->scope || l->scope->kind != EX_LET)
+            continue;
+        bool consumed = false;
+        for (uint32_t fi = 0; fi < 32 && !consumed; fi++)
+            if ((b->fnfield_part_mask & (1u << fi)) &&
+                is_field_consumed(l->scope->as.let_.body, b, fi))
+                consumed = true;
+        if (consumed) continue;
+        if (!fnfield_struct_escapes(l->scope, b, l->init)) b->drops_fn_field_part = true;
+        if (!fnfield_struct_escapes_reaped(l->scope, b, l->init))
+            b->drops_fn_field_part_reaped = true;
     }
 }
 
@@ -4513,6 +5176,13 @@ Expr *elab_let(Elab *e, const Form *call) {
         if (guards_ok && binds[k].binding->fnfield_owner && fnfield_scope &&
             !fnfield_struct_escapes(fnfield_scope, binds[k].binding, binds[k].init))
             binds[k].binding->drops_fn_fields = true;
+        /* closure-stored-beyond-its-let-has-no-owner: and the CPS backend's
+         * answer, where a `perform` in the `let` is no escape (its reap runs
+         * after every resume). */
+        if (guards_ok && binds[k].binding->fnfield_owner && fnfield_scope &&
+            !fnfield_struct_escapes_reaped(fnfield_scope, binds[k].binding,
+                                           binds[k].init))
+            binds[k].binding->drops_fn_fields_reaped = true;
     }
 
     /* byvalue-recursive-adt-boxes-are-never-freed: the same flagging for a
@@ -6703,6 +7373,11 @@ static Expr *elab_set_field(Elab *e, const Form *call, Form *target) {
                   fname, type_name(value->type), type_name(expected_field));
         return NULL;
     }
+    /* set-closure-field-stores-bare-fn: a boxed closure field holds a fat
+     * handle, so a bare fn stored into it is boxed as a constructor
+     * argument would be. */
+    if (expected_field.kind == TY_FN)
+        elab_box_fn_value_for_field(e, &value, &expected_field);
 
     /* Move-at-set for rc-managed payloads, mirroring the DS2 scan
      * in elab_make_struct. */

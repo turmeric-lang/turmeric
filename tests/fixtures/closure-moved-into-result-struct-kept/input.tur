@@ -1,0 +1,55 @@
+;; closure-stored-beyond-its-let-has-no-owner: what the move into the
+;; constructor a `let` returns refuses -- each a leak, never a free:
+;; `twice` names its lambda twice (the struct would free one env twice);
+;; `sib`'s second lambda captures the first; `borrowed` puts a caller's
+;; closure beside it (the struct would free that too); `performs` binds a
+;; perform after the lambda, so a multi-shot resume would build two structs
+;; around it; `counter3` has a third lambda, outside the struct, that captures
+;; the cell.  `stash` keeps its struct in a global, reachable until exit.  A
+;; wrong free here is a double free or a use-after-free, which the leak-check
+;; gate fails on.  See known-leak.
+(defstruct Two [a : (fn [] int)  b : (fn [] int)])
+(defstruct Holder [run : (fn [int] int)  tag : int])
+(defstruct Counter [inc : (fn [] int)  get : (fn [] int)])
+(defeffect Pick [] : bool)
+(def ^mut g-h : Holder (Holder (fn [x : int] : int x) 0))
+(defn twice [k : int] : Two
+  (let [f (fn [] : int (+ k 1))]
+    (Two f f)))
+(defn sib [k : int] : Two
+  (let [f (fn [] : int (+ k 2))
+        g (fn [] : int (* (f) 10))]
+    (Two f g)))
+(defn borrowed [k : int h : (fn [] int)] : Two
+  (let [f (fn [] : int (+ k 3))]
+    (Two f h)))
+(defn performs [k : int] : Holder
+  (let [f (fn [x : int] : int (+ x k))
+        p (perform (Pick))]
+    (Holder f (if p 1 2))))
+(defn outer [k : int] : int
+  (let [h (let [f (fn [x : int] : int (* x k))] (Holder f 5))]
+    ((.run h) (.tag h))))
+(defn stash [k : int] : int
+  (do (set! g-h (let [f (fn [x : int] : int (- x k))] (Holder f 6))) 0))
+(defn counter3 [s : int] : Counter
+  (let [^mut n s
+        inc (fn [] : int (do (set! n (+ n 1)) n))
+        peek (fn [] : int (* n 100))
+        get (fn [] : int n)]
+    (println (peek))
+    (Counter inc get)))
+(defn three [] : int
+  (let [c (counter3 1)] ((.inc c)) ((.get c))))
+(defn main [] : int
+  (do
+    (let [t (twice 1)] (println ((.a t))) (println ((.b t))))
+    (let [t (sib 1)] (println ((.a t))) (println ((.b t))))
+    (let [t (borrowed 1 (fn [] : int 7))] (println ((.a t))) (println ((.b t))))
+    (println (handle (let [h (performs 4)] ((.run h) 10))
+               (Pick [] ^multishot k) (+ (resume k true) (resume k false))))
+    (println (outer 3))
+    (stash 2)
+    (println ((.run g-h) 10))
+    (println (three))
+    0))

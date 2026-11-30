@@ -1,26 +1,39 @@
 ;; closure-stored-beyond-its-let-has-no-owner (a closure a callee keeps): a
 ;; lambda handed to a function that spawns its `(fn [] T)` parameter WITHOUT
-;; awaiting the spawn there.  The parameter outlives the call -- the spawned
-;; body may still be running when the callee returns -- so the caller cannot
-;; free the env it passed, and the callee did not mint it, so nothing does
-;; (24 B a call).  The awaited twin, where the body has settled by the time
-;; the callee returns, is freed by the caller: async-fn-param-spawn-awaited.
+;; awaiting it there, in the shapes where the caller still KEEPS the env.
+;; Since async-capturing-body-env-never-freed's sixteenth narrowing a spawned
+;; thunk the CPS backend does not emit has settled when the callee returns,
+;; and the caller frees what it passed (async-settled-lambda-spawn-freed).
+;; Here it may not:
 ;;
-;;   held  -- the callee returns the future;
-;;   named -- the caller passes a local it uses again, which a callee that
-;;            took ownership of its parameter could not simply be handed.
+;;   may-park -- the lambda may await, so the thunk `(async f)` elaborates to
+;;               is a rank-2 awaiter the backend emits, and its body could
+;;               still be parked when the callee returns (this one never
+;;               awaits at run time; the env is kept all the same, because
+;;               neither side can know that);
+;;   view     -- the thunk settles, but the lambda's result may point into
+;;               its Drop capture (`name-of` is inline C), and that result
+;;               lives on in the future: releasing the capture with the env
+;;               would leave the future's value dangling;
+;;   parked   -- a spawned lambda that calls a let-bound closure and awaits
+;;               is a body the backend emits: it is still parked when the let
+;;               exits and calls the closure once resumed, so the let keeps
+;;               it -- before the call (`then-call`) and after (`call-first`).
+;;               A wrong free here is a use-after-free under the gate.
 ;;
-;; (A body that PARKS through such a parameter is refused at run time, the
-;; limit await-parks-only-to-the-nearest-c-frame documents, so the bodies
-;; here have settled by the time the future is driven; the env is kept all
-;; the same, because the callee cannot know that.)
+;; (A body that does park through such a parameter is refused at run time,
+;; the limit await-parks-only-to-the-nearest-c-frame documents.)
 ;;
-;; Leak-checked as a known leak: the gate still fails it on any memory error.
+;; Leak-checked as a known leak: the gate still fails it on any memory
+;; error.  The live count pins the kept `Res` (one per `view` call).
 ;;
 ;; Expected output:
 ;;   6
-;;   14
-;;   730
+;;   name
+;;   11
+;;   12
+;;   230
+;;   21
 (defn cur-cell [fresh : bool] : ptr<void>
   ```c
   static void *g = NULL;
@@ -68,24 +81,47 @@
 (definstance Drop [Res] (drop [x] : void (rel x)))
 (defn peek [^borrow r : Res] : int (:: r int))
 (defn live [] : int (- (ctr 2) (ctr 3)))
-
+;; opaque: its result may point into r's resource
+(defn name-of [^borrow r : Res] : cstr
+  ```c
+  return "name";
+  ```)
+(defn future-cstr [f : ptr<void>] : cstr
+  ```c
+  return (const char *)(intptr_t)tur_future_get((TurFuture *)f);
+  ```)
 
 (defn spawn-it [f : (fn [] int)] : ptr<void> (async f))
+(defn spawn-s [f : (fn [] cstr)] : ptr<void> (async f))
 
-(defn held [k : int] : int
-  (drive (spawn-it (fn [] : int (+ k 1)))))
-(defn named [k : int] : int
-  (let [g (fn [] : int (+ k 2))]
-    (+ (drive (spawn-it g)) (g))))
+(defn may-park [k : int] : int
+  (drive (spawn-it (fn [] : int (if (< k 0) (next-value) (+ k 1))))))
+(defn view [k : int] : cstr
+  (let [w  (mk k)
+        fu (spawn-s (fn [] : cstr (name-of w)))
+        s  (future-cstr fu)]
+    (free-future fu)
+    s))
+
+(defn then-call [k : int] : ptr<void>
+  (let [g (fn [] : int (+ k 4))]
+    (async (fn [] : int (+ (next-value) (g))))))
+(defn call-first [k : int] : ptr<void>
+  (let [g (fn [] : int (+ k 5))]
+    (async (fn [] : int (+ (g) (next-value))))))
 
 (defn turns [i : int acc : int] : int
   (if (= i 0)
     acc
-    (turns (- i 1) (+ acc (+ (held i) (named i))))))
+    (do (view i)
+        (turns (- i 1) (+ acc (may-park i))))))
 
 (defn main [] : nil
   (cur-cell true)
-  (println (held 5))       ; 6
-  (println (named 5))      ; 14
-  (println (turns 20 0))   ; sum of 3i + 5 for i = 1..20 = 730
+  (println (may-park 5))   ; 6
+  (println (view 5))       ; name
+  (println (drive (then-call 5)))    ; 2 + 9 = 11
+  (println (drive (call-first 5)))   ; 10 + 2 = 12
+  (println (turns 20 0))   ; sum of i + 1 for i = 1..20 = 230
+  (println (live))         ; 21: every `view` keeps its Res
   (free-future (cur-cell false)))

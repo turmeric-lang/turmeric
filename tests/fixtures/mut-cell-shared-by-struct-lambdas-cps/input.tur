@@ -1,0 +1,28 @@
+;; closure-stored-beyond-its-let-has-no-owner: mut-cell-shared-by-struct-
+;; lambdas on the CPS path.  A counter built before a multi-shot perform is
+;; freed once, after both resumes; one built by a function that performs is
+;; handed back through a `handle` and freed by its caller.  Leak-checked.
+(defstruct Counter [inc : (fn [] int)  get : (fn [] int)])
+(defeffect Pick [] : bool)
+(defn make-counter [start : int] : Counter
+  (let [^mut n start]
+    (Counter (fn [] : int (do (set! n (+ n 1)) n))
+             (fn [] : int n))))
+(defn before [k : int] : int
+  (let [c (make-counter k)]
+    ((.inc c))
+    (if (perform (Pick)) ((.get c)) (+ 100 ((.get c))))))
+(defn make-picked [k : int] : Counter
+  (let [p (perform (Pick))
+        ^mut n (if p k (* k 2))]
+    (Counter (fn [] : int (do (set! n (+ n 1)) n))
+             (fn [] : int n))))
+(defn run-picked [] : int
+  (let [c (handle (make-picked 5) (Pick [] k) (resume k false))]
+    ((.inc c))
+    ((.get c))))
+(defn main [] : int
+  (do
+    (println (handle (before 3) (Pick [] ^multishot k) (+ (resume k true) (resume k false))))
+    (println (run-picked))
+    0))

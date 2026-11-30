@@ -1281,6 +1281,8 @@ bool closure_let_binding_escapes_reaped(const Expr *let, uint32_t idx);
 /* fnfield-owner-struct-copy-outlives-scope: may a copy of the closure-owning
  * by-value struct `h` outlive `scope`? */
 bool fnfield_struct_escapes(const Expr *scope, const Binding *h, const Expr *ignore);
+bool fnfield_struct_escapes_reaped(const Expr *scope, const Binding *h,
+                                   const Expr *ignore);
 void fnfield_struct_param_uses(const Expr *body, const Binding *p,
                                bool *reads, bool *result_only);
 bool fnfield_struct_leaves_only_as_result(const Expr *body, const Binding *h);
@@ -1289,6 +1291,7 @@ bool expr_contains_inline_c_block(const Expr *e);
 /* closure-stored-beyond-its-let-has-no-owner: may `lam`'s env own binding
  * `idx` of `let` (Closure.owned_capture_mask)? */
 bool closure_capture_can_be_owned(const Expr *let, uint32_t idx, const Expr *lam);
+bool closure_cell_capture_can_be_owned(const Expr *lam, const Binding *cell);
 /* ...and the env drop glue's release of such a capture (emit_expr.c). */
 void emit_owned_capture_release(Buf *out, const Binding *cap);
 /* cloneable-cont-escaped-chain-leaks (emit_cps_ir.c): a fresh cloneable
@@ -2177,6 +2180,13 @@ bool any_expr_is_owned_temp(const Expr *x, int depth);
 bool emit_async_spawn_settles_inline(const Expr *program, const Expr *async_expr,
                                      bool classify);
 void emit_set_escape_walk_program(const Expr *program);
+/* ...and a global function's fn parameter `i` that it only spawns as such a
+ * body: kept nowhere once it returns.  Emission only; adds to the elaborator's
+ * nonretain_param_mask, never contradicts it. */
+bool emit_param_spawn_settled_nonretain(const Binding *fb, uint32_t i);
+/* emit_core.c: does static call `c` hand back its argument `*idx` itself --
+ * a callee whose body is that type-variable parameter, `(defn ident [x] x)`? */
+bool call_hands_back_arg(const Expr *c, uint32_t *idx);
 
 /* closure-returning-affine-capture-drops-it-twice (emit_core.c). */
 bool type_is_plain_data(const Type *t);

@@ -1,0 +1,103 @@
+;; closure-stored-beyond-its-let-has-no-owner, fix direction 4: a closure a
+;; generic call hands back -- `(Holder (ident f) 1)` -- sits where the call's
+;; result goes, because `ident`'s body IS its type-variable parameter
+;; (call_hands_back_arg, src/compiler/emit_core.c).  Each closure below is
+;; freed exactly once: by its own `let` when the struct stays in scope, by the
+;; struct when the lambda is written at the call or moved into it, by the
+;; caller of a factory whose tail is `(ident (fn ...))`.  Leak-checked.
+;;
+;; The `defeffect` makes this a unit whose constructor arguments are hoisted
+;; into a `let` when they hold a call; a hand-back call cannot perform, so it
+;; is not, and `chooser` keeps its multi-shot perform on the CPS path.
+;;
+;; The last group must NOT free its closure: a second argument stores it in a
+;; global, or a copy of the struct goes to one.  Freed there, the calls
+;; through the globals at the end would be a use-after-free.
+(defstruct Holder [run : (fn [int] int)  tag : int])
+(defeffect Pick [] : bool)
+(defn ident [T] [x : T] : T x)
+(defn first2 [T U] [x : T y : U] : T x)
+(defn keep [h : Holder] : Holder h)
+
+;; the struct stays in scope: the closure's own `let` frees it
+(defn in-scope [k : int] : int
+  (let [f (fn [x : int] : int (+ x k))
+        h (Holder (ident f) 1)]
+    ((.run h) 3)))
+(defn nested [k : int] : int
+  (let [f (fn [x : int] : int (+ x k))
+        h (Holder (ident (ident f)) 1)]
+    ((.run h) 4)))
+(defn alias [k : int] : int
+  (let [f (fn [x : int] : int (* x k))
+        g (ident f)]
+    (g 5)))
+
+;; written at the call: the struct (or the let) minted it
+(defn at-call [k : int] : int
+  (let [h (Holder (ident (fn [x : int] : int (+ x k))) 1)]
+    ((.run h) 6)))
+(defn at-call-2 [k : int] : int
+  (let [h (Holder (first2 (fn [x : int] : int (+ x k 100)) 7) 1)]
+    ((.run h) 1)))
+(defn let-at [k : int] : int
+  (let [g (ident (fn [x : int] : int (- x k)))]
+    (g 30)))
+
+;; moved into a struct that leaves; the caller's binder frees it
+(defn leak-out [k : int] : Holder
+  (let [f (fn [x : int] : int (* x k))
+        h (Holder (ident f) 1)]
+    (keep h)))
+
+;; a factory: its result is the lambda's own env
+(defn mk [k : int] : (fn [int] int)
+  (ident (fn [x : int] : int (* x (+ k 1)))))
+(defn use-mk [k : int] : int
+  (let [g (mk k)]
+    (g 2)))
+
+;; across a multi-shot perform: freed after both resumes
+(defn chooser [k : int] : int
+  (let [cap (fn [x : int] : int (+ x k))
+        h   (Holder (ident cap) 0)]
+    (if (perform (Pick)) ((.run h) 1) ((.run h) 2))))
+
+;; kept: these must stay alive
+(def ^mut saved-h : Holder (Holder (fn [x : int] : int x) 0))
+(def ^mut saved-f : (fn [int] int) (fn [x : int] : int x))
+(defn stash [f : (fn [int] int)] : int (do (set! saved-f f) 0))
+(defn stores [k : int] : int
+  (let [f (fn [x : int] : int (- x k))
+        h (Holder (first2 f (stash f)) 1)]
+    ((.run h) 10)))
+(defn copied [k : int] : int
+  (let [f (fn [x : int] : int (+ x (* 2 k)))
+        h (Holder (ident f) 1)]
+    (do (set! saved-h h) 0)))
+
+(defn turns [n : int acc : int] : int
+  (if (= n 0)
+    acc
+    (turns (- n 1)
+           (+ acc (in-scope n) (nested n) (alias n) (at-call n) (at-call-2 n)
+              (let-at n) (let [h (leak-out n)] ((.run h) 2)) (use-mk n)))))
+
+(defn main [] : int
+  (do
+    (println (in-scope 1))
+    (println (nested 2))
+    (println (alias 3))
+    (println (at-call 4))
+    (println (at-call-2 5))
+    (println (let-at 6))
+    (println (let [h (leak-out 7)] ((.run h) 3)))
+    (println (use-mk 8))
+    (println (handle (chooser 7)
+               (Pick [] ^multishot k) (+ (resume k true) (resume k false))))
+    (println (stores 3))
+    (println (saved-f 20))
+    (println (copied 4))
+    (println ((.run saved-h) 1))
+    (println (turns 10 0))
+    0))

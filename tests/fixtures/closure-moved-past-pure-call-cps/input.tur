@@ -1,0 +1,46 @@
+;; closure-stored-beyond-its-let-has-no-owner: closure-moved-past-pure-call in
+;; a unit that declares an effect.  There a constructor argument holding a
+;; call is hoisted into a `let` first (effect-row-lost-through-a-constructor-
+;; argument), which hid the lambda from the move; a proven-pure argument
+;; cannot perform, so it is no longer hoisted.  `cps-called` builds its
+;; struct in a `let` that performs and calls the lambda on both sides.
+;; Leak-checked.
+(defstruct Holder [run : (fn [int] int)  tag : int])
+(defstruct Named [run : (fn [int] int)  name : cstr  tag : int])
+(defeffect Pick [] : bool)
+(defn keep [h : Holder] : Holder h)
+(defn side [] : int 7)
+(defn sq [n : int] : int (* n n))
+(defn fact [n : int] : int (if (< n 2) 1 (* n (fact (- n 1)))))
+(defn called [k : int] : Holder
+  (let [cap (fn [x : int] : int (- x k))
+        h   (Holder cap (side))]
+    (keep h)))
+(defn arith [k : int] : Holder
+  (let [cap (fn [x : int] : int (+ x k))
+        h   (Holder cap (+ (sq k) (fact 4)))]
+    h))
+(defn named [k : int] : Named
+  (let [cap (fn [x : int] : int (* x k))
+        h   (Named cap "n" (if (> k 2) (sq k) 0))]
+    h))
+(defn cps-called [k : int] : Holder
+  (let [cap (fn [x : int] : int (- x k 100))
+        h   (Holder cap (sq 3))
+        y   (if (perform (Pick)) (cap 1) (cap 2))]
+    (println y)
+    (keep h)))
+(defn run-cps [] : int
+  (let [h (handle (cps-called 2) (Pick [] k) (resume k true))] ((.run h) 10)))
+(defn main [] : int
+  (println (run-cps))
+  (let [a (called 5)
+        b (arith 2)
+        c (named 3)]
+    (println ((.run a) 10))
+    (println (.tag a))
+    (println ((.run b) 10))
+    (println (.tag b))
+    (println ((.run c) 10))
+    (println (.tag c)))
+  0)
