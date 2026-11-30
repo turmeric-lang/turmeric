@@ -1,0 +1,34 @@
+;; closure-stored-beyond-its-let-has-no-owner: what a `^mut` cell shared by a
+;; struct's lambdas still leaks.  `get-inc` returns a closure field read out
+;; of the struct, so the struct may not free its closures (or the cell they
+;; share); `loud` builds the struct around a call that is not proven pure (a
+;; multi-shot resume of it would build two structs around one cell), so no
+;; lambda owns the cell.  `kept` is held by a global until exit.  A wrong free here is a use-after-free when `main`
+;; calls through what is left, which the leak-check gate fails on.  See
+;; known-leak.
+(defstruct Counter [inc : (fn [] int)  get : (fn [] int)])
+(defstruct Holder [run : (fn [int] int)  tag : int])
+(def ^mut kept : Counter (Counter (fn [] : int 0) (fn [] : int 0)))
+(defn noisy [] : int (do (println 9) 9))
+(defn make-counter [start : int] : Counter
+  (let [^mut n start]
+    (Counter (fn [] : int (do (set! n (+ n 1)) n))
+             (fn [] : int n))))
+(defn get-inc [] : (fn [] int)
+  (let [c (make-counter 100)
+        i (.inc c)]
+    i))
+(defn loud [start : int] : Holder
+  (let [^mut n start]
+    (Holder (fn [x : int] : int (do (set! n (+ n x)) n)) (noisy))))
+(defn main [] : int
+  (let [g (get-inc)]
+    (println (g))
+    (println (g)))
+  (let [h (loud 1)]
+    (println ((.run h) 2))
+    (println ((.run h) 3)))
+  (set! kept (make-counter 50))
+  (println ((.inc kept)))
+  (println ((.get kept)))
+  0)

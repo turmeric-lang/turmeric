@@ -1202,6 +1202,9 @@ typedef struct FnfieldPendingMove {
     uint32_t    idx;
     const Expr *lam;   /* non-NULL: a capture candidate -- this lambda's env
                         * may own binding idx (closure_capture_can_be_owned) */
+    const Expr *ctor;  /* non-NULL: `lam` is the first of the lambdas in this
+                        * constructor (the `let`'s result) that capture the
+                        * `^mut` cell binding idx (fnfield_decide_cell_share) */
 } FnfieldPendingMove;
 
 static const Expr *fnfield_peel_ascribe(const Expr *x) {
@@ -1249,6 +1252,20 @@ static bool fnfield_call_use_visit(const Expr *x, void *ud) {
     return cps_visit_children(x, fnfield_call_use_visit, ud);
 }
 
+/* closure-stored-beyond-its-let-has-no-owner (a shared `^mut` cell): the
+ * first argument of constructor call `c` that is a lambda literal capturing
+ * `cell`, or NULL. */
+static const Expr *fnfield_cell_share_first(const Expr *c, const Binding *cell) {
+    for (uint32_t a = 0; a < c->as.call_.n_args; a++) {
+        const Expr *x = fnfield_peel_ascribe(c->as.call_.args[a]);
+        if (!x || x->kind != EX_CLOSURE || !x->as.closure_.closure) continue;
+        const struct Closure *cc = x->as.closure_.closure;
+        for (uint32_t i = 0; i < cc->n_captures; i++)
+            if (cc->captures[i] == cell) return x;
+    }
+    return NULL;
+}
+
 /* Does a `let` in `x` bind anything from `h` -- an init that names it? */
 typedef struct { const Binding *h; bool found; } FnfieldRebindUd;
 static bool fnfield_rebind_visit(const Expr *x, void *ud) {
@@ -1284,6 +1301,7 @@ void elab_fnfield_note_moves(Elab *e, const Expr *let) {
         n->let = let;
         n->idx = i;
         n->lam = NULL;
+        n->ctor = NULL;
         n->next = e->fnfield_pending_moves;
         e->fnfield_pending_moves = n;
     }
@@ -1339,6 +1357,15 @@ void elab_fnfield_note_moves(Elab *e, const Expr *let) {
                 break;
             }
         }
+        /* A `^mut` cell whose capturers are lambdas written in the closure
+         * fields of the struct the `let` returns -- `(Counter (fn ...) (fn
+         * ...))`: the first of them is the candidate, and the constructor
+         * rides along (fnfield_decide_cell_share). */
+        const Expr *share = NULL;
+        if (cell && lam && lam->kind == EX_CALL && lam->as.call_.ctor) {
+            const Expr *first = fnfield_cell_share_first(lam, cb);
+            if (first) { share = lam; lam = first; }
+        }
         if (!lam || lam->kind != EX_CLOSURE || !lam->as.closure_.closure) continue;
         bool captures = false;
         const struct Closure *cc = lam->as.closure_.closure;
@@ -1350,6 +1377,7 @@ void elab_fnfield_note_moves(Elab *e, const Expr *let) {
         n->let = let;
         n->idx = i;
         n->lam = lam;
+        n->ctor = share;
         n->next = e->fnfield_pending_moves;
         e->fnfield_pending_moves = n;
     }
@@ -1378,7 +1406,100 @@ static bool fnfield_skip_visit(const Expr *x, void *ud) {
     return cps_visit_children(x, fnfield_skip_visit, ud);
 }
 
+/* closure-stored-beyond-its-let-has-no-owner (a shared `^mut` cell): the
+ * `let`'s result is constructor call `m->ctor`, and some of its arguments are
+ * lambdas capturing the cell -- a counter's `inc` and `get`:
+ *
+ *     (let [^mut n 0]
+ *       (Counter (fn [] (do (set! n (+ n 1)) n)) (fn [] n)))
+ *
+ * No single lambda is the `let`'s result, so none could own the cell, and it
+ * leaked.  But a struct's closure fields are released together, by one
+ * drop_fnfields_<T> of whichever binder owns it, and none is released alone:
+ * a field read out is an alias of the struct, not an owner.  So ONE of them
+ * may own the cell for all of them, and the others' envs never touch it when
+ * they go.  The first capturing lambda takes it.
+ *
+ * What makes "released together" true here:
+ *   - every capturer of the cell is a lambda written directly as an argument
+ *     of the constructor, in a boxed closure field -- the fields the drop
+ *     releases.  The cell is named nowhere else in the `let`;
+ *   - the constructor builds the by-value single-constructor struct whose
+ *     fields those are;
+ *   - its other arguments are pure (they could not perform), so a multi-shot
+ *     resume cannot build two structs around one cell;
+ *   - each capturer passes what one owning lambda would
+ *     (closure_capture_can_be_owned: no nested capture of the cell, no inline
+ *     C touching its env, a result that cannot view the capture). */
+typedef struct { const Binding *b; int n; const Expr *const *skips; uint32_t n_skips; } FnfieldSkipSetUd;
+static bool fnfield_skip_set_visit(const Expr *x, void *ud) {
+    FnfieldSkipSetUd *u = (FnfieldSkipSetUd *)ud;
+    for (uint32_t i = 0; i < u->n_skips; i++)
+        if (x == u->skips[i]) return false;
+    switch (x->kind) {
+        case EX_VAR: case EX_CLOSURE: case EX_FN_DEF: case EX_DEFER:
+        case EX_INLINE_C: case EX_SET: {
+            FnfieldUseUd uu = { u->b, 0 };
+            (void)fnfield_use_visit(x, &uu);
+            u->n += uu.n;
+            if (x->kind == EX_VAR || x->kind == EX_CLOSURE || x->kind == EX_FN_DEF)
+                return u->n > 0;
+            break;
+        }
+        default:
+            break;
+    }
+    if (x->kind == EX_CALL && x->as.call_.fn_binding == u->b) u->n++;
+    if (u->n > 0) return true;
+    return cps_visit_children(x, fnfield_skip_set_visit, ud);
+}
+static void fnfield_decide_cell_share(const FnfieldPendingMove *m) {
+    const Expr *let = m->let;
+    const Expr *c = m->ctor;
+    Binding *cb = let->as.let_.bindings[m->idx].binding;
+    if (!cb || !cb->is_mut_cell || cb->owned_by_capture || cb->is_letrec_binding) return;
+    if (m->idx + 1 != let->as.let_.n) return;
+    const CtorDef *ctor = c->as.call_.ctor;
+    const AdtDef *ad = elab_byval_drop_adt(c->type);
+    if (!ad || ad->ctors[0] != ctor || c->as.call_.n_args != ctor->n_fields ||
+        c->as.call_.n_args > 32 || c->as.call_.fn_expr || c->as.call_.dict_arg)
+        return;
+    const Expr *caps[32];
+    uint32_t n_caps = 0;
+    for (uint32_t fi = 0; fi < ctor->n_fields; fi++) {
+        const Expr *a = fnfield_peel_ascribe(c->as.call_.args[fi]);
+        bool captures = false;
+        if (a && a->kind == EX_CLOSURE && a->as.closure_.closure) {
+            const struct Closure *cc = a->as.closure_.closure;
+            for (uint32_t i = 0; i < cc->n_captures; i++)
+                if (cc->captures[i] == cb) captures = true;
+        }
+        if (captures) {
+            if (!elab_field_is_boxed_fnfield(ctor, fi)) return;
+            if (!closure_capture_can_be_owned(let, m->idx, a)) return;
+            caps[n_caps++] = a;
+            continue;
+        }
+        if (!fnfield_move_pure_arg(c->as.call_.args[fi]) &&
+            !rt_expr_is_pure(c->as.call_.args[fi]))
+            return;
+    }
+    if (n_caps == 0 || caps[0] != m->lam) return;
+    /* Named nowhere in the `let` outside those lambdas -- the constructor's
+     * other arguments and whatever wraps it included. */
+    FnfieldSkipSetUd u = { cb, 0, caps, n_caps };
+    for (uint32_t j = 0; j < let->as.let_.n && u.n == 0; j++)
+        if (j != m->idx) fnfield_skip_set_visit(let->as.let_.bindings[j].init, &u);
+    if (u.n == 0) fnfield_skip_set_visit(let->as.let_.body, &u);
+    if (u.n != 0) return;
+    struct Closure *oc = m->lam->as.closure_.closure;
+    for (uint32_t i = 0; i < oc->n_captures && i < 32; i++)
+        if (oc->captures[i] == cb) oc->owned_capture_mask |= 1u << i;
+    cb->owned_by_capture = true;
+}
+
 static void fnfield_decide_capture(const FnfieldPendingMove *m) {
+    if (m->ctor) { fnfield_decide_cell_share(m); return; }
     const Expr *let = m->let;
     Binding *cb = let->as.let_.bindings[m->idx].binding;
     if (!cb || cb->owned_by_capture || cb->fnfield_moved_into) return;

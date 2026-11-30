@@ -1,0 +1,62 @@
+;; closure-stored-beyond-its-let-has-no-owner: a `^mut` cell captured by the
+;; lambdas a struct is built from -- a counter's `inc` and `get` -- is owned
+;; by the first of them, because a struct's closure fields are released
+;; together (one drop_fnfields of its owner) and none alone.  The others'
+;; envs never touch the cell when they go.  So the cell is freed with the
+;; struct: here by `main`'s binders, a copy's owner, and every turn of a
+;; loop.  `three` has a field that does not capture the cell, and `acc` a
+;; single capturing lambda.  Leak-checked; what still leaks is in
+;; mut-cell-shared-by-struct-lambdas-kept.
+(defstruct Counter [inc : (fn [] int)  get : (fn [] int)])
+(defstruct Three [inc : (fn [] int)  get : (fn [] int)  name : (fn [] int)])
+(defstruct Holder [run : (fn [int] int)  tag : int])
+(defstruct ^copy CC [inc : (fn [] int)  get : (fn [] int)])
+(defn make-counter [start : int] : Counter
+  (let [^mut n start]
+    (Counter (fn [] : int (do (set! n (+ n 1)) n))
+             (fn [] : int n))))
+(defn make-three [start : int] : Three
+  (let [^mut n start]
+    (Three (fn [] : int (do (set! n (+ n 2)) n))
+           (fn [] : int n)
+           (fn [] : int 3))))
+(defn make-acc [start : int] : Holder
+  (let [^mut n start]
+    (Holder (fn [x : int] : int (do (set! n (+ n x)) n)) (+ start 1))))
+(defn make-cc [start : int] : CC
+  (let [^mut n start]
+    (CC (fn [] : int (do (set! n (+ n 10)) n))
+        (fn [] : int (* n 2)))))
+;; a field read out and called while the struct is still held
+(defn read-out [] : int
+  (let [c (make-counter 0)
+        i (.inc c)]
+    (i)
+    (i)
+    ((.get c))))
+(defn turns [n : int acc : int] : int
+  (if (= n 0)
+    acc
+    (let [c (make-counter n)]
+      ((.inc c))
+      (turns (- n 1) (+ acc ((.get c)))))))
+(defn main [] : int
+  (let [c (make-counter 5)]
+    ((.inc c))
+    ((.inc c))
+    (println ((.get c))))
+  (let [t (make-three 1)]
+    ((.inc t))
+    (println ((.get t)))
+    (println ((.name t))))
+  (let [a (make-acc 3)]
+    (println ((.run a) 4))
+    (println ((.run a) 5))
+    (println (.tag a)))
+  (let [x (make-cc 1)
+        y x]
+    (println ((.inc x)))
+    (println ((.get y))))
+  (println (read-out))
+  (println (turns 100 0))
+  0)

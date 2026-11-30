@@ -1,0 +1,1 @@
+the interpreter cannot take a multi-shot continuation past the counter's let-bound struct (falls back to the single-shot fiber runtime)
