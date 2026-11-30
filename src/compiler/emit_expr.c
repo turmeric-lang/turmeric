@@ -9068,10 +9068,10 @@ char *emit_value(EmitCtx *ctx, Buf *body, const Expr *e) {
      * The other conditions are the post-call bookkeeping below, each of which IS
      * work after the call and so would falsify the tail position:
      *
-     *   - the three pending drains: an argument that contributed an owned
-     *     `any` / fresh sum-carrier box / vec spill leaves an entry behind, and
-     *     the drain that frees it hangs off this hoist (it is the statement
-     *     boundary the temporary case needs);
+     *   - the four pending drains: an argument that contributed an owned
+     *     `any` / fresh sum-carrier box / vec spill / closure env leaves an
+     *     entry behind, and the drain that frees it hangs off this hoist (it
+     *     is the statement boundary the temporary case needs);
      *   - `any_drop_after` / the fresh-sum-box drop, which name THIS call's temp
      *     as the thing an enclosing site must release -- there is no temp to
      *     name without the hoist;
@@ -9085,7 +9085,7 @@ char *emit_value(EmitCtx *ctx, Buf *body, const Expr *e) {
         strcmp(ret_ct, ctx->current_fn_ret_ctype) == 0 &&
         rgn_id < 0 && !e->any_drop_after &&
         ctx->n_any_pending == any_mark && ctx->n_sum_pending == sum_mark &&
-        ctx->n_vsp_pending == vsp_mark &&
+        ctx->n_vsp_pending == vsp_mark && ctx->n_clo_pending == clo_mark &&
         !emit_call_is_raw_slot_read(e) &&
         !(emit_call_drop_after_stamped(ctx, e) &&
           emit_call_returns_fresh_sum_box(ctx, e))) {
@@ -15055,6 +15055,30 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                         ca->as.closure_.closure->n_captures > 0 && i < 32 &&
                         emit_pinned_dispatch_callee(ctx, e, reresolved_callee) &&
                         (reresolved_callee->binding->nonretain_param_mask & (1u << i)))
+                        clo_pending_push(ctx, clo_env_tmp);
+                    /* async-capturing-body-env-never-freed (sixteenth
+                     * narrowing): a static callee that only SPAWNS this
+                     * parameter, as a body that has settled when the spawn
+                     * returns, keeps nothing of it once it returns -- a fact
+                     * of the emitted program, so the elaborator's let hoist
+                     * (which wants nonretain_param_mask) never saw it.  Drop
+                     * the env after the call.  The spawn's result is the
+                     * future's value and may outlive the call, so the env's
+                     * drop must release nothing it can view: the gate a spawn
+                     * that owns its box passes. */
+                    else if (ca && ca->kind == EX_CLOSURE && ca->as.closure_.closure &&
+                             ca->as.closure_.closure->n_captures > 0 && i < 32 &&
+                             !e->as.call_.fn_expr && fn_binding &&
+                             call_dispatch_is_static(e) &&
+                             (!reresolved_callee || reresolved_callee->binding == fn_binding) &&
+                             fn_binding->type.kind == TY_FN &&
+                             !fn_binding->type.as.fn.is_variadic &&
+                             fn_binding->type.as.fn.arity == e->as.call_.n_args &&
+                             !(fn_binding->nonretain_param_mask & (1u << i)) &&
+                             (closure_env_drop_is_shallow(ca->as.closure_.closure) ||
+                              closure_env_drop_frees_box_only(ca->as.closure_.closure) ||
+                              closure_env_drop_ok_under_scalar_result(ca->as.closure_.closure)) &&
+                             emit_param_spawn_settled_nonretain(fn_binding, i))
                         clo_pending_push(ctx, clo_env_tmp);
                     free(clo_env_tmp);
                 }

@@ -1,5 +1,22 @@
 # A closure stored where it outlives its `let` is never freed
 
+**Narrowed 2026-11-30: a callee that spawns its parameter as a settled body
+keeps nothing.** The `spawn-it` shape below is freed by the caller when the
+thunk `(async f)` elaborates to is a body the CPS backend does not emit. Such
+a body runs inline and has settled by the time the spawn returns, so the spawn
+is a call of `f`. The elaborator's mask could not say so: it is inferred
+before the backend chooses, and a thunk the backend DOES emit can park (a
+rank-2 awaiter). Emission re-asks it
+(`emit_param_spawn_settled_nonretain`, `src/compiler/emit_core.c`). A lambda
+written at the call is dropped after the call, and a let-bound one at its
+let's exit. Pinned by `tests/fixtures/async-settled-lambda-spawn-freed`
+(leak-checked). Still kept, by
+[async-capturing-body-env-never-freed](async-capturing-body-env-never-freed.md)'s
+rules, and pinned by `async-fn-param-spawn-held` (still a known leak): a
+lambda that may await, a result that may view a Drop capture, a `^fat`
+parameter (its body cannot be named, so the callee cannot know it settles),
+and a let the CPS backend lowers. Fix direction 5 is still what those need.
+
 **A closure a callee keeps, 2026-11-29.** The same hole seen from a call: a
 lambda handed to a function that KEEPS its `(fn ...)` parameter past the call.
 Found executing
@@ -119,8 +136,9 @@ there is a double free.
 - a `^mut` cell shared by two lambdas in one `let`, or captured by a lambda
   that is not the `let`'s result;
 - a lambda handed to a function that keeps its parameter past the call --
-  spawns it without awaiting it (`async-fn-param-spawn-held`), or stores it
-  (repro 2 from the callee's side).
+  spawns it without awaiting it as a body that can park, or under a result
+  that may view a capture (`async-fn-param-spawn-held`; a settled spawn is
+  freed since 2026-11-30), or stores it (repro 2 from the callee's side).
 
 **Checked for the move:** every fixture's closure frees, emitted against the
 previous commit, changed only in `closure-in-escaping-struct-kept`.
@@ -171,9 +189,11 @@ closure is reachable through the global; see the notes above).
 
 ```turmeric
 ;; 4. the callee keeps its parameter: the spawned body may outlive the call
+;;    (it may await, so the thunk `(async f)` builds is one the CPS backend
+;;    emits; a lambda that cannot await is freed since 2026-11-30)
 (defn spawn-it [f : (fn [] int)] : ptr<void> (async f))
 (defn held [k : int] : ptr<void>
-  (spawn-it (fn [] : int (+ k 1))))
+  (spawn-it (fn [] : int (if (< k 0) (next-value) (+ k 1)))))
 ```
 
 Two more shapes:
@@ -272,5 +292,7 @@ its `let` into whatever it escapes to.
 
    A narrower first step that needs none of the indirect-call work: consume
    only for a `defn` that is never taken as a value, called directly with a
-   lambda written at the call. That covers `spawn-it`'s `held` and leaves
-   `named` leaking as it does now.
+   lambda written at the call. (`spawn-it`'s `held` and `named`, the shapes
+   this was first written for, are freed without it since 2026-11-30: their
+   thunk settles. What still needs it is a spawn that can park or whose
+   result may view a capture -- `async-fn-param-spawn-held`.)

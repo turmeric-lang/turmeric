@@ -1,5 +1,65 @@
 # A capturing `async` body's closure env is never freed
 
+**Narrowed a sixteenth time 2026-11-30 (later the same day): a spawn of a
+lambda written at the spawn, when that body settles, is a run of it.** The
+fifteenth narrowing read a settled spawn of a LOCAL as a call. The same holds
+for a lambda written right at the spawn: what it does with a closure it
+captures while it runs is what its body does, as the fourteenth narrowing
+already read for an awaited one (`EX_ASYNC` over an `EX_CLOSURE`,
+`binding_escapes_impl`, `src/compiler/emit_core.c`). The lambda's box drop
+must free the box alone, and a let-bound closure it captures must pass the
+settled spawn's drop gate, since its result is the future's value now. So
+`(let [g (fn [] ...)] (drive (async (fn [] (+ (g) 1)))))` frees `g` at the
+let's exit.
+
+The shape this was for is the one the fourteenth narrowing left:
+`(defn spawn-it [f : (fn [] int)] : ptr<void> (async f))`. `(async f)` on such
+a parameter is the thunk `(fn [] (f))`, and when the backend does not emit
+that thunk, it has run `f` and returned by the time `spawn-it` does. The
+elaborator's mask cannot know that. It is inferred before the backend
+chooses, and a thunk the backend DOES emit can park: a lambda handed in that
+may await makes it a rank-2 awaiter
+([await-parks-only-to-the-nearest-c-frame](../archive/await-parks-only-to-the-nearest-c-frame.md),
+sixth pass). So emission re-asks the mask's question for a callee's fn
+parameter (`emit_param_spawn_settled_nonretain`), under the elaborator's
+gates (no inline C, a `perform` is an escape), following a function that
+hands the parameter on, a few calls down. It only adds bits. Two owners read
+it, both during emission:
+
+- the escape walk's call arm: a let-bound closure handed there is freed at
+  its let's exit;
+- the call site of a lambda written at the call: dropped after the call
+  through the closure pending list (`clo_pending_push`,
+  `src/compiler/emit_expr.c`). The proper-tail-call spelling now refuses
+  while such an entry is pending, as it does for the other three lists.
+
+Each checks the env it frees: its drop must release nothing the spawned
+result can view.
+
+Pinned by `tests/fixtures/async-settled-lambda-spawn-freed` (leak-checked,
+with the live count). It covers a lambda at the call, a local called again, a
+function that forwards its parameter, a Drop capture under a scalar result, a
+`(fn [int] int)` parameter a spawned lambda calls, and a let-bound closure a
+spawned lambda calls. Before, each leaked 24 B, and a `Res`, a call.
+`async-fn-param-spawn-held` is the counter-case now, still a known leak:
+
+- a lambda that may await (the backend emits the thunk);
+- a result that may view a Drop capture;
+- a spawned lambda that parks after, or before, calling a let-bound closure.
+  A wrong free there is a use-after-free under the gate.
+
+`async-of-fn-param`'s `run-held`, which spawns into a let and reads the
+future later, frees its lambdas too. Checked against the previous commit:
+every fixture's emitted C differs only in those two, and none of the 823
+turmeric-spices files that emit (`880604a`) changes.
+
+Not reached: a let the CPS backend lowers decides its frees while that
+backend is still classifying (`cps_closure_env_freeable`), when "known
+direct" answers no. So a closure such a let hands to `spawn-it` is still
+kept. A lambda written at the call in such a function is freed, because the
+direct emitter emits that call. A `^fat` parameter is spawned as the caller's
+own box, whose body cannot be named, so the callee cannot know it settles.
+
 **Narrowed a fifteenth time 2026-11-30: a spawn whose body has settled when
 it returns is a call.** Every narrowing so far treated a spawn not awaited
 where it is written as a possible escape: the body may be parked when the
@@ -366,7 +426,7 @@ settles. Pinned by `tests/fixtures/async-capturing-body-env-dropped`
 (leak-checked: inline, parking every turn, and 200 spawns in a loop -- 4848 B
 in 202 allocations before, 0 now).
 
-**What is left (2026-11-30, after the fifteenth narrowing):** a capture
+**What is left (2026-11-30, after the sixteenth narrowing):** a capture
 whose drop glue releases something -- an owned `^fat` closure, a Drop
 instance -- under a result that may view a capture: the capture itself, or a
 value derived from it through a call that hands it to a parameter its result
@@ -386,11 +446,13 @@ compiler itself wrote can: see
 which also carries the design for what a hand-written block and an inline-C
 callee could say); a lambda handed to
 a function that spawns its parameter WITHOUT awaiting it there
-(`(defn spawn-it [f : (fn [] int)] : ptr<void> (async f))`: the caller keeps
-the env, since no one holder outlives the others -- the callee would have to
-take the parameter over, which is
+(`(defn spawn-it [f : (fn [] int)] : ptr<void> (async f))`) when that spawn
+can park (the lambda may await), its result may view a capture, the
+parameter is `^fat`, or the caller's let is one the CPS backend lowers: the
+caller keeps the env, since no one holder outlives the others -- the callee
+would have to take the parameter over, which is
 [closure-stored-beyond-its-let-has-no-owner](closure-stored-beyond-its-let-has-no-owner.md)'s
-fix direction 5; `async-fn-param-spawn-held`, known-leak); and a closure
+fix direction 5; `async-fn-param-spawn-held`, known-leak; and a closure
 spawned from a lambda that captured it when the closure came from a factory
 call, is captured through an alias, or the capturing lambda outlives the let
 (`async-captured-spawn-box-kept`, known-leak).

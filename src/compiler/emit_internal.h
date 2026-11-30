@@ -2177,6 +2177,10 @@ bool any_expr_is_owned_temp(const Expr *x, int depth);
 bool emit_async_spawn_settles_inline(const Expr *program, const Expr *async_expr,
                                      bool classify);
 void emit_set_escape_walk_program(const Expr *program);
+/* ...and a global function's fn parameter `i` that it only spawns as such a
+ * body: kept nowhere once it returns.  Emission only; adds to the elaborator's
+ * nonretain_param_mask, never contradicts it. */
+bool emit_param_spawn_settled_nonretain(const Binding *fb, uint32_t i);
 
 /* closure-returning-affine-capture-drops-it-twice (emit_core.c). */
 bool type_is_plain_data(const Type *t);

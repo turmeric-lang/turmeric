@@ -1,0 +1,140 @@
+;; async-capturing-body-env-never-freed (sixteenth narrowing): a spawn of a
+;; lambda written at the spawn, when its body is one the CPS backend does not
+;; emit, is a run of that body.  Such a body runs inline and has settled by
+;; the time `(async ...)` returns (the fifteenth narrowing), so what it does
+;; with a closure it captures is what its body does: here, call it.
+;;
+;; A function that spawns its `(fn [] T)` parameter WITHOUT awaiting it there
+;; therefore keeps nothing of it once it returns -- `(async f)` is the thunk
+;; `(fn [] (f))` -- and the caller frees what it passed.  The elaborator's
+;; mask cannot say so (it is inferred before the backend chooses), so
+;; emission re-asks it (emit_param_spawn_settled_nonretain).  Before: 24 B a
+;; call, and a `Res` kept per call.
+;;
+;;   held        -- the lambda is written at the call: dropped after it;
+;;   named       -- a local the caller calls again: dropped at its let's exit;
+;;   via         -- through a function that hands its parameter on;
+;;   res         -- a Drop capture under a scalar result: released with it;
+;;   res-named   -- the same through a local;
+;;   arg         -- a `(fn [int] int)` parameter a spawned lambda calls;
+;;   local-spawn -- a let-bound closure a spawned lambda calls, in its own
+;;                  function: dropped at the let's exit;
+;;   local-res   -- the same over a Drop capture.
+;;
+;; Leak-checked, with the live `Res` count.  The counter-cases -- a lambda
+;; that may await, a result that may view a capture, a spawned lambda that
+;; parks -- keep the env: async-fn-param-spawn-held.
+;;
+;; Expected output:
+;;   6
+;;   14
+;;   15
+;;   10
+;;   6
+;;   8
+;;   10
+;;   15
+;;   3220
+;;   0
+(defn cur-cell [fresh : bool] : ptr<void>
+  ```c
+  static void *g = NULL;
+  if (fresh) { g = tur_future_new(); }
+  return g;
+  ```)
+(defn pending? [f : ptr<void>] : bool
+  ```c
+  return ((TurFuture *)f)->status == FUTURE_PENDING;
+  ```)
+(defn fulfill-future [f : ptr<void> v : int] : nil
+  ```c
+  tur_future_fulfill((TurFuture *)f, (int64_t)v);
+  ```)
+(defn future-value [f : ptr<void>] : int
+  ```c
+  return (int64_t)tur_future_get((TurFuture *)f);
+  ```)
+(defn free-future [f : ptr<void>] : nil
+  ```c
+  tur_future_free((TurFuture *)f);
+  ```)
+(defn next-value [] : int (await (cur-cell false)))
+(defn drive [f : ptr<void>] : int
+  (while (pending? f)
+    (let [old (cur-cell false)]
+      (cur-cell true)
+      (fulfill-future old 2)
+      (free-future old)))
+  (let [v (future-value f)]
+    (free-future f)
+    v))
+
+(defn ctr [op : int] : int
+  ```c
+  static int64_t a = 0, f = 0;
+  if (op == 0) return ++a;
+  if (op == 1) return ++f;
+  if (op == 2) return a;
+  return f;
+  ```)
+(defopaque ^affine Res :int)
+(defn mk [v : int] : Res (ctr 0) (:: v Res))
+(defn rel [r : Res] : void (ctr 1) (:: r int) nil)
+(definstance Drop [Res] (drop [x] : void (rel x)))
+(defn peek [^borrow r : Res] : int (:: r int))
+(defn live [] : int (- (ctr 2) (ctr 3)))
+
+(defn spawn-it [f : (fn [] int)] : ptr<void> (async f))
+(defn spawn-via [f : (fn [] int)] : ptr<void> (spawn-it f))
+(defn spawn-with [f : (fn [int] int) x : int] : ptr<void>
+  (async (fn [] : int (f x))))
+
+(defn held [k : int] : int
+  (drive (spawn-it (fn [] : int (+ k 1)))))
+(defn named [k : int] : int
+  (let [g (fn [] : int (+ k 2))]
+    (+ (drive (spawn-it g)) (g))))
+(defn via [k : int] : int
+  (drive (spawn-via (fn [] : int (* k 3)))))
+(defn res [k : int] : int
+  (let [w (mk k)]
+    (drive (spawn-it (fn [] : int (* (peek w) 2))))))
+(defn res-named [k : int] : int
+  (let [w (mk k)
+        g (fn [] : int (+ (peek w) 1))]
+    (drive (spawn-it g))))
+(defn arg [k : int] : int
+  (drive (spawn-with (fn [x : int] : int (+ x k)) 3)))
+(defn local-spawn [k : int] : int
+  (let [g (fn [] : int (+ k 4))]
+    (drive (async (fn [] : int (+ (g) 1))))))
+(defn local-res [k : int] : int
+  (let [w (mk k)
+        g (fn [] : int (peek w))]
+    (drive (async (fn [] : int (* (g) 3))))))
+
+(defn turns [i : int acc : int] : int
+  (if (= i 0)
+    acc
+    (turns (- i 1) (+ acc (+ (held i)
+                             (+ (named i)
+                                (+ (via i)
+                                   (+ (res i)
+                                      (+ (res-named i)
+                                         (+ (arg i)
+                                            (+ (local-spawn i)
+                                               (local-res i))))))))))))
+
+(defn main [] : nil
+  (cur-cell true)
+  (println (held 5))        ; 6
+  (println (named 5))       ; 14
+  (println (via 5))         ; 15
+  (println (res 5))         ; 10
+  (println (res-named 5))   ; 6
+  (println (arg 5))         ; 8
+  (println (local-spawn 5)) ; 10
+  (println (local-res 5))   ; 15
+  (println (turns 20 0))    ; sum of 14i + 14 for i = 1..20 = 3220
+  (println (live))          ; 0
+  (free-future (cur-cell false)))

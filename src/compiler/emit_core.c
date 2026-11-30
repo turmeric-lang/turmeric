@@ -1263,6 +1263,14 @@ static bool esc_spawned_env_drop_ok(const Binding *b) {
            closure_env_drop_ok_under_scalar_result(c);
 }
 
+/* async-capturing-body-env-never-freed (sixteenth narrowing): set while
+ * emit_param_spawn_settled_nonretain walks a callee's body for one of its
+ * fn parameters.  A parameter's env is its caller's, so whether that env's
+ * drop may release something the spawned body's result views is the
+ * caller's question, asked where it frees (see the function). */
+static bool g_esc_param_spawn_ok = false;
+bool emit_param_spawn_settled_nonretain(const Binding *fb, uint32_t i);
+
 /* closure-let-in-self-tail-loop-leaks: when set, the only use that is not an
  * escape is an invocation -- the `^borrow` / inferred non-retaining parameter
  * and borrowed-rest relaxations are off.  Those are sound for a free at scope
@@ -1915,6 +1923,21 @@ static bool binding_escapes_impl_x(const Expr *e, const Binding *b,
                         if (fb && i < 32 && g_esc_perform_ok &&
                             (fb->nonretain_box_param_mask & (1u << i)))
                             continue;
+                        /* async-capturing-body-env-never-freed (sixteenth
+                         * narrowing): a parameter the callee only spawns, as a
+                         * body that has settled when the spawn returns, is
+                         * invoked, not kept -- a fact of the emitted program
+                         * the elaborator's mask cannot see.  `b`'s drop must
+                         * release nothing the spawn's result (the future's
+                         * value) can view. */
+                        if (fb && i < 32 && g_esc_program &&
+                            !(fb->nonretain_param_mask & (1u << i)) &&
+                            fb->type.kind == TY_FN && !fb->type.as.fn.is_variadic &&
+                            fb->type.as.fn.arity == cur->as.call_.n_args &&
+                            ((g_esc_param_spawn_ok && b->is_param) ||
+                             esc_spawned_env_drop_ok(b)) &&
+                            emit_param_spawn_settled_nonretain(fb, i))
+                            continue;
                     }
                     /* closure-drop-glue (mw-compose-of): a `^borrow & rest` callee
                      * reads/invokes each rest element but retains none.  The rest
@@ -2410,6 +2433,26 @@ static bool binding_escapes_impl_x(const Expr *e, const Binding *b,
                     esc_spawned_env_drop_ok(b) &&
                     emit_async_spawn_settles_inline(g_esc_program, cur, false))
                     break;
+                /* ...and of a lambda written at the spawn, when its body has
+                 * settled by then too: what the lambda did with `b` while it
+                 * ran is what its body does, as for the awaited spawn above --
+                 * `(async f)` on a `(fn [] T)` parameter is the thunk `(fn []
+                 * (f))`, which invokes `f`.  The lambda's box drop must free the
+                 * box alone (it owns none of its captures, `b` included), and
+                 * its result -- `b`'s, through a call -- is the future's value
+                 * now, so `b`'s own drop must release nothing that value can
+                 * view: checked here for a closure `b`, and by the caller that
+                 * frees the env for a parameter (g_esc_param_spawn_ok). */
+                if (fe && fe->kind == EX_CLOSURE && fe->as.closure_.closure &&
+                    fe->as.closure_.closure->fn &&
+                    fe->as.closure_.closure->fn->body &&
+                    !g_esc_call_head_only && g_esc_program &&
+                    closure_env_drop_frees_box_only(fe->as.closure_.closure) &&
+                    ((g_esc_param_spawn_ok && b->is_param) || esc_spawned_env_drop_ok(b)) &&
+                    emit_async_spawn_settles_inline(g_esc_program, cur, false)) {
+                    ESC_PUSH(fe->as.closure_.closure->fn->body);
+                    break;
+                }
                 ESC_PUSH(cur->as.async_.fn_expr);   /* a bare `b` here escapes */
                 break;
             }
@@ -2449,6 +2492,123 @@ bool closure_binding_escapes_reaped(const Expr *e, const Binding *b) {
     bool esc = binding_escapes_impl(e, b, /*allow_box_accessors=*/false, NULL);
     g_esc_perform_ok = false;
     return esc;
+}
+
+/* Does `body` hold an `(async ...)` anywhere, nested lambdas included -- or
+ * hand the parameter `pb` to a global function whose body does, up to
+ * `depth` calls down (a function that passes its parameter on to the
+ * spawner)?  Only following calls that receive `pb` keeps this a cheap
+ * filter; the walk below is what decides. */
+typedef struct { const Binding *pb; int depth; } EscReach;
+static bool esc_param_reaches_async(const Expr *body, const Binding *pb, int depth);
+static bool esc_reach_visit(const Expr *x, void *ud) {
+    const EscReach *r = (const EscReach *)ud;
+    if (!x) return false;
+    if (x->kind == EX_ASYNC) return true;
+    if (x->kind == EX_CLOSURE && x->as.closure_.closure && x->as.closure_.closure->fn)
+        return esc_reach_visit(x->as.closure_.closure->fn->body, ud);
+    if (x->kind == EX_CALL && r->depth > 0 && !x->as.call_.fn_expr) {
+        const Binding *cb = x->as.call_.fn_binding;
+        const FnDef *cfd = (cb && cb->is_global) ? cb->source_fn_def : NULL;
+        if (cfd && cfd->body && cfd->params) {
+            for (uint32_t a = 0; a < x->as.call_.n_args && a < cfd->n_params; a++) {
+                const Expr *arg = x->as.call_.args[a];
+                while (arg && (arg->kind == EX_ASCRIBE || arg->kind == EX_POLY_WRAP ||
+                               arg->kind == EX_FN_TO_FAT || arg->kind == EX_POLY_TO_FAT))
+                    arg = arg->kind == EX_ASCRIBE ? arg->as.ascribe_.inner
+                        : arg->kind == EX_POLY_WRAP ? arg->as.poly_wrap_.inner
+                        : arg->kind == EX_FN_TO_FAT ? arg->as.fn_to_fat_.inner
+                        : arg->as.poly_to_fat_.inner;
+                if (arg && arg->kind == EX_VAR && arg->as.var.binding == r->pb &&
+                    cfd->params[a] &&
+                    esc_param_reaches_async(cfd->body, cfd->params[a], r->depth - 1))
+                    return true;
+            }
+        }
+    }
+    return cps_visit_children(x, esc_reach_visit, ud);
+}
+static bool esc_param_reaches_async(const Expr *body, const Binding *pb, int depth) {
+    EscReach r = { pb, depth };
+    return esc_reach_visit(body, &r);
+}
+
+/* async-capturing-body-env-never-freed (sixteenth narrowing): does the global
+ * function `fb` keep nothing of its fn parameter `i` once it returns, given
+ * what the CPS backend chose for the program being emitted?
+ *
+ * `(defn spawn-it [f : (fn [] int)] : ptr<void> (async f))` spawns the thunk
+ * `(fn [] (f))`.  The elaborator's mask (nonretain_param_mask) reads that as a
+ * retention -- the body may still be parked when the callee returns -- and it
+ * has to: it is inferred before the backend has chosen anything, and a thunk
+ * the backend emits CAN park, when the lambda handed in awaits (a rank-2
+ * awaiter, await-parks-only-to-the-nearest-c-frame).  But a thunk it does not
+ * emit runs inline and has returned by the time the spawn does (the fifteenth
+ * narrowing's emit_async_spawn_settles_inline), so the spawn is a call of `f`,
+ * and nothing runs `f`'s env after `fb` returns.
+ *
+ * So this re-asks the mask's question during emission, where the escape walk
+ * reads such a spawn as its body (EX_ASYNC above).  It only ever ADDS a bit
+ * the elaborator left clear, and only the two emission-time owners read it:
+ * the escape walk's call arm (a let-bound closure handed here is freed at its
+ * scope exit) and the call site of a lambda written at the call (dropped after
+ * the call, emit_expr.c).  Both check the env they free: its drop must release
+ * nothing the spawn's result can view, since that result lives on in the
+ * future (esc_spawned_env_drop_ok's test).
+ *
+ * The same gates as the elaborator's: no inline C in the body (it can keep a
+ * parameter by its C name), a `perform` is an escape (a resume could re-run
+ * the spawn after the caller freed).  A body that neither spawns nor hands the
+ * parameter to something that does, a few calls down, has nothing to add and
+ * answers no; so does a function asked about while its own walk is running (a
+ * recursive spawner keeps the elaborator's answer). */
+#define ESC_SETTLED_MAX_DEPTH 8
+static const Binding *g_esc_settled_active[ESC_SETTLED_MAX_DEPTH];
+static int g_esc_settled_depth = 0;
+bool emit_param_spawn_settled_nonretain(const Binding *fb, uint32_t i) {
+    if (!g_esc_program || !fb || i >= 32 || !fb->is_global || fb->body_is_inline_c)
+        return false;
+    if (fb->nonretain_param_mask & (1u << i)) return true;
+    const FnDef *fd = fb->source_fn_def;
+    if (!fd || !fd->body || !fd->params || i >= fd->n_params || !fd->params[i])
+        return false;
+    const Binding *pb = fd->params[i];
+    if (!(pb->is_fat || pb->is_poly_fn || pb->type.kind == TY_FN)) return false;
+    if (!esc_param_reaches_async(fd->body, pb, 3)) return false;
+    if (expr_contains_inline_c_block(fd->body)) return false;
+    if (g_esc_settled_depth >= ESC_SETTLED_MAX_DEPTH) return false;
+    for (int d = 0; d < g_esc_settled_depth; d++)
+        if (g_esc_settled_active[d] == fb) return false;
+    /* The walk is not reentrant: this one starts from a clean slate and puts
+     * the caller's back. */
+    bool sv_sum = g_esc_allow_sum_accessors, sv_match = g_esc_copying_match_ok;
+    bool sv_head = g_esc_call_head_only, sv_perform = g_esc_perform_ok;
+    bool sv_root = g_esc_struct_root, sv_param = g_esc_param_spawn_ok;
+    uint32_t sv_self = g_esc_self_apply_mask;
+    const Expr *const *sv_tails = g_esc_tails;
+    uint32_t sv_ntails = g_esc_n_tails;
+    g_esc_allow_sum_accessors = false;
+    g_esc_copying_match_ok = false;
+    g_esc_call_head_only = false;
+    g_esc_perform_ok = false;
+    g_esc_struct_root = false;
+    g_esc_self_apply_mask = 0;
+    g_esc_tails = NULL;
+    g_esc_n_tails = 0;
+    g_esc_param_spawn_ok = true;
+    g_esc_settled_active[g_esc_settled_depth++] = fb;
+    bool esc = binding_escapes_impl(fd->body, pb, /*allow_box_accessors=*/false, NULL);
+    g_esc_settled_depth--;
+    g_esc_allow_sum_accessors = sv_sum;
+    g_esc_copying_match_ok = sv_match;
+    g_esc_call_head_only = sv_head;
+    g_esc_perform_ok = sv_perform;
+    g_esc_struct_root = sv_root;
+    g_esc_self_apply_mask = sv_self;
+    g_esc_tails = sv_tails;
+    g_esc_n_tails = sv_ntails;
+    g_esc_param_spawn_ok = sv_param;
+    return !esc;
 }
 
 /* fnfield-ctor-param-closure-leaks-in-caller: does binding `idx` of the
