@@ -372,7 +372,11 @@ instance -- under a result that may view a capture: the capture itself, or a
 value derived from it through a call that hands it to a parameter its result
 may view (a bare return, inline C, a callee the walk cannot see), whether
 directly in tail position or through a local, binder or constructor (an `rc` cannot be captured by an async body at all,
-TUR-E0010); for a body that can PARK or runs on its own thread, a let-bound
+TUR-E0010) -- two lifts are written up for this: the capture itself moved
+out wants [call-once-closures-missing](call-once-closures-missing.md), and
+the cases that are only the walk's caution are
+[closure-result-view-walk-gives-up-early](closure-result-view-walk-gives-up-early.md);
+for a body that can PARK or runs on its own thread, a let-bound
 lambda spawned more than once with some spawn not awaited whose Drop / owned
 `^fat` capture a spawn result may view (a thread-backed one also when it
 shares a `^mut` cell with another closure or captures one from an outer

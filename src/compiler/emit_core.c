@@ -3647,6 +3647,61 @@ bool closure_env_drop_ok_under_scalar_result(const struct Closure *c) {
     return !closure_body_inline_c_touches_env(c);
 }
 
+/* closure-returning-affine-capture-drops-it-twice: can a value of type `t`
+ * OWN nothing that needs releasing -- is it numbers, strings, and sums or
+ * records of those, all the way down?  Such a result cannot BE (or hold) a
+ * Drop-instance or closure capture, whatever expression produced it, so an
+ * env whose glue releases one may still be dropped under it.  Anything this
+ * cannot see through -- an opaque or substructural type, a fn, a pointer,
+ * `any`, a bare type variable -- answers no.  (Whether the result may point
+ * INTO a capture's memory is a different question: the caller's inline-C
+ * gate, and closure_result_may_view_capture.) */
+static bool plain_data_kind(TypeKind k) {
+    switch (k) {
+    case TY_INT: case TY_INT64: case TY_FLOAT: case TY_FLOAT64: case TY_FLOAT32:
+    case TY_BOOL: case TY_NIL: case TY_INT8: case TY_INT16: case TY_INT32:
+    case TY_UINT8: case TY_UINT16: case TY_UINT32: case TY_UINT64: case TY_CSTR:
+        return true;
+    default:
+        return false;
+    }
+}
+static bool type_is_plain_data_d(const Type *t, const AdtDef **seen, int n_seen) {
+    if (!t) return false;
+    if (plain_data_kind(t->kind)) return true;
+    if (t->kind == TY_APP)
+        return t->as.app.fn && t->as.app.arg &&
+               type_is_plain_data_d(t->as.app.fn, seen, n_seen) &&
+               type_is_plain_data_d(t->as.app.arg, seen, n_seen);
+    if (t->kind != TY_ADT) return false;
+    const AdtDef *d = t->as.adt_.def;
+    if (!d || d->is_linear || d->is_affine || d->needs_drop_glue) return false;
+    for (int i = 0; i < n_seen; i++)
+        if (seen[i] == d) return true;      /* a recursive mention of itself */
+    if (n_seen >= 8) return false;
+    seen[n_seen++] = d;
+    for (uint32_t ci = 0; ci < d->n_ctors; ci++) {
+        const CtorDef *cd = d->ctors[ci];
+        if (!cd) return false;
+        for (uint32_t fi = 0; fi < cd->n_fields; fi++) {
+            const CtorField *f = &cd->fields[fi];
+            if (f->full_type) {
+                /* A type parameter: what fills it is an argument of the
+                 * application, checked there. */
+                if (f->full_type->kind == TY_TYVAR) continue;
+                if (!type_is_plain_data_d(f->full_type, seen, n_seen)) return false;
+            } else if (!plain_data_kind(f->kind)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+bool type_is_plain_data(const Type *t) {
+    const AdtDef *seen[8];
+    return type_is_plain_data_d(t, seen, 0);
+}
+
 /* dynamic-returned-closure-env-is-never-freed: does `x` evaluate to an `any`
  * holding a capturing closure's env that nothing but this value owns?  Two
  * shapes: a widen of a capturing lambda written right here, and a call to a

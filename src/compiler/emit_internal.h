@@ -2178,4 +2178,7 @@ bool emit_async_spawn_settles_inline(const Expr *program, const Expr *async_expr
                                      bool classify);
 void emit_set_escape_walk_program(const Expr *program);
 
+/* closure-returning-affine-capture-drops-it-twice (emit_core.c). */
+bool type_is_plain_data(const Type *t);
+
 #endif

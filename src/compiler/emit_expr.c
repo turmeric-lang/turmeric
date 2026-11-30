@@ -3132,12 +3132,21 @@ static bool let_binding_env_freeable(const Expr *e, uint32_t idx) {
          * not run while a result that may BE that capture is live -- and an
          * opaque newtype over int reads as TY_INT here.  `(fn [] : Res w)`
          * called once had `w` dropped by the let and again by whoever held
-         * the result. */
+         * the result.  A result TYPE that can own nothing releasable
+         * (type_is_plain_data: `(Option int)`, a cstr) is not that, whatever
+         * the walk makes of the expression: the walk gives up on a call
+         * through a value, a class method, a field read, and such a closure
+         * was freed -- its capture released -- before this gate, so it still
+         * is. */
         {
             const struct Closure *c = init->as.closure_.closure;
-            if (c && !closure_env_drop_is_shallow(c) &&
+            if (c && c->fn && !closure_env_drop_is_shallow(c) &&
                 !closure_env_drop_frees_box_only(c) &&
-                !closure_env_drop_ok_under_scalar_result(c))
+                !closure_env_drop_ok_under_scalar_result(c) &&
+                /* The body's type carries the definition a bare return
+                 * annotation may lack. */
+                !type_is_plain_data(c->fn->body ? &c->fn->body->type
+                                                : &c->fn->return_type))
                 return false;
         }
     }

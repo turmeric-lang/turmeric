@@ -56,13 +56,32 @@ env whose glue releases a capture when the result may view one
 already used). The env box is then kept: 24 B with no owner, since the
 capture left through the result.
 
+That gate's walk gives up on common call forms
+([closure-result-view-walk-gives-up-early](closure-result-view-walk-gives-up-early.md)),
+and as first pushed (`5938f2b6`) the let believed it: a lambda returning an
+`(Option int)` or a cstr through a function value, a class method, an
+inline-C callee or a field read kept its env and never released its capture,
+where the let had freed it before. Fixed the same day: a result whose TYPE
+can own nothing releasable (`type_is_plain_data`: numbers, strings, and sums
+or records of those) is not the capture, so such a closure is freed as it
+was. `tests/fixtures/closure-plain-result-env-freed` pins the four forms.
+
+A result that WRAPS the capture, `(fn [] : (Option Res) (Some w))`, is kept
+by the gate as it should be; that shape now shows
+[matched-drop-payload-of-temporary-never-dropped](matched-drop-payload-of-temporary-never-dropped.md)
+(the arm's binder never drops the payload), which the let's drop used to
+hide.
+
+On `main` at `a3102ddf` the single call still drops twice.
+
 Pinned by `tests/fixtures/closure-returning-affine-capture-once`
 (leak-checked as a known leak: the call and the spawned form, with the live
 count).
 
 Not checked against turmeric-spices: a closure with a Drop or owned `^fat`
-capture whose result the walk cannot clear is kept now where it was freed
-before, which is a leak, never a memory error.
+capture whose result type is not plain data AND whose result the walk cannot
+clear is kept now where it was freed before, which is a leak, never a memory
+error.
 
 ## Fix directions
 
@@ -71,7 +90,8 @@ before, which is a leak, never a memory error.
    once. Without a call-once fn type, the simplest sound rule is an error at
    the lambda: "moves captured `w` out; a closure may be called more than
    once". `^copy` captures and borrows are unaffected.
-2. **A call-once closure.** Type such a lambda as consumed by its call, so
+2. **A call-once closure**
+   ([call-once-closures-missing](call-once-closures-missing.md)). Type such a lambda as consumed by its call, so
    `(body)` twice is the use-after-move the checker already reports for a
    moved local. Its env then owns nothing after the call and the box can be
    freed by the call itself, which also closes the 24 B above.
