@@ -380,7 +380,11 @@ for a body that can PARK or runs on its own thread, a let-bound
 lambda spawned more than once with some spawn not awaited whose Drop / owned
 `^fat` capture a spawn result may view (a thread-backed one also when it
 shares a `^mut` cell with another closure or captures one from an outer
-let); an inline-C block in the body that names a capture; a lambda handed to
+let); an inline-C block in the body that names a capture (only a block the
+compiler itself wrote can: see
+[inline-c-cannot-vouch-for-captures-or-params](inline-c-cannot-vouch-for-captures-or-params.md),
+which also carries the design for what a hand-written block and an inline-C
+callee could say); a lambda handed to
 a function that spawns its parameter WITHOUT awaiting it there
 (`(defn spawn-it [f : (fn [] int)] : ptr<void> (async f))`: the caller keeps
 the env, since no one holder outlives the others -- the callee would have to

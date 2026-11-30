@@ -90,7 +90,9 @@ In `closure_result_may_view_capture`:
 5. **An inline-C callee handed a capture stays as it is** (form d) until C
    can promise something -- an annotation on the callee saying its result
    keeps nothing of a parameter. Today `^borrow` on the parameter promises
-   only that the callee does not CONSUME it.
+   only that the callee does not CONSUME it. Designed in
+   [inline-c-cannot-vouch-for-captures-or-params](inline-c-cannot-vouch-for-captures-or-params.md),
+   part B.
 
 Each of 2-4 turns a kept env into a freed one, so each wants its own
 leak-checked fixture with the live count, on the three async paths that
