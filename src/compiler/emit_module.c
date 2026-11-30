@@ -23632,6 +23632,7 @@ static int emit_program_inner(Buf *out, const Expr *program) {
     for (uint32_t i = 0; i < ctx.n_env_struct_names; i++) free(ctx.env_struct_cap_ctypes[i]);
     free(ctx.env_struct_cap_ctypes);
     free(ctx.env_struct_names);
+    free(ctx.share_glue_names);   /* async-capturing-body-env-never-freed (shared env) */
     for (uint32_t gi = 0; gi < ctx.n_emitted_gen_defs; gi++) free((void *)ctx.emitted_gen_defs[gi]);
     free(ctx.emitted_gen_defs);
     free(ctx.pbp_param_ptrs);
@@ -25776,6 +25777,7 @@ static int emit_implementation_inner(Buf *out, const char *module_name, const Ex
     for (uint32_t i = 0; i < ctx.n_env_struct_names; i++) free(ctx.env_struct_cap_ctypes[i]);
     free(ctx.env_struct_cap_ctypes);
     free(ctx.env_struct_names);
+    free(ctx.share_glue_names);   /* async-capturing-body-env-never-freed (shared env) */
     for (uint32_t gi = 0; gi < ctx.n_emitted_gen_defs; gi++) free((void *)ctx.emitted_gen_defs[gi]);
     free(ctx.emitted_gen_defs);
     free(ctx.pbp_param_ptrs);
@@ -25844,7 +25846,9 @@ static void emission_leave(void) { if (--g_emission_depth == 0) emit_cps_ir_forg
 static int emit_program_job(void *p) {
     EmitProgArgs *a = (EmitProgArgs *)p;
     emission_enter();
+    emit_set_escape_walk_program(a->program);
     int rc = emit_program_inner(a->out, a->program);
+    emit_set_escape_walk_program(NULL);
     emit_write_inline_c_fns(a->out);
     emission_leave();
     return rc;
@@ -25895,10 +25899,12 @@ int emit_header(Buf *out, const char *module_name, const Expr *program,
 static int emit_implementation_job(void *p) {
     EmitModArgs *a = (EmitModArgs *)p;
     emission_enter();
+    emit_set_escape_walk_program(a->program);
     int rc = emit_implementation_inner(a->out, a->module_name, a->program,
                                        a->separate_compilation, a->forced,
                                        a->n_forced, a->out_borrow_specs,
                                        a->out_n_borrow_specs);
+    emit_set_escape_walk_program(NULL);
     emission_leave();
     return rc;
 }

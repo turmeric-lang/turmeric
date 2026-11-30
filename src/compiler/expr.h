@@ -193,6 +193,14 @@ struct Binding {
      * TUR-E0201; only the drop decision reads these. */
     bool          moved_owning;
     bool          lent_to_nonretaining;
+    /* byval-adt-lend-across-mutual-recursion: some use handed the value to a
+     * direct callee whose mask did not say "lends" when the call was
+     * elaborated -- a forward reference, or a member of a cycle the masks of
+     * which are only final once the whole program is in.  Neither a lend nor
+     * a move yet: elab_adt_lend_resolve_pending reads the callee's final mask
+     * and turns it into one or the other (lent_to_nonretaining / moved_owning),
+     * then decides the let's spine drop the let could not. */
+    bool          lent_pending;
     /* affine-drop-handle-consumed-in-one-branch-double-frees: the Drop
      * instance this let-bound local is released through at scope exit, when
      * it is a fresh sole owner of a move-only Drop opaque (what
@@ -239,6 +247,21 @@ struct Binding {
      * direct emitter's let (let_mark_spawn_owned), read at the spawn and by
      * the escape walk.  The closure, for its env struct's name. */
     const struct Closure *spawn_copy_closure;
+    /* async-capturing-body-env-never-freed (shared env): a let-bound lambda
+     * spawned more than once, some spawn not awaited, whose env a byte copy
+     * does NOT describe (a Drop-instance or owned `^fat` capture: a copy would
+     * release it twice).  Its box carries a reference count after the env
+     * struct and a share glue that releases only at zero; each spawn retains
+     * it and owns that reference, and the let's own scope-exit drop is the
+     * let's release.  Set by the direct emitter's let (let_mark_spawn_owned)
+     * only when every spawn is in the let's own function, so each is emitted
+     * after the mark.  The closure, for its env struct's name. */
+    const struct Closure *spawn_share_closure;
+    /* A lambda that captured this closure local emitted a spawn of it that
+     * owns nothing of its box (not copyable, not counted).  Such a lambda may
+     * be emitted before the let that binds the local, so the let reads this
+     * before it treats the local's spawns as no escape. */
+    bool          capture_spawn_unowned;
     /* byvalue-recursive-adt-boxes-are-never-freed: this local is a by-value
      * recursive ADT that does not escape, so the direct emitter frees its SPINE
      * at scope exit (`drop_localowned_<T>(&xs)`).  Emitted directly rather than as
@@ -529,6 +552,11 @@ struct Binding {
      * let that binds it may free it at scope exit once every capturing closure
      * is provably dead by then (mut_cell_escapes, emit_expr.c). */
     bool          is_mut_cell;
+    /* async-capturing-body-env-never-freed (shared env): this `^mut` cell is
+     * freed by the share glue of the one closure that captures it
+     * (Binding.spawn_share_closure) when its last reference goes, not by its
+     * `let` -- a spawn may still be running on it when the let exits. */
+    bool          cell_owned_by_share;
     /* r7rs-procedure-body-forward-reference: a `(def ^mut name : any init)`
      * the Pass-1 pre-pass declared ahead of the bodies, so a procedure
      * written above the def can name it; elab_def fills this binding in
@@ -930,6 +958,13 @@ struct Binding {
      * run for this function (a forward reference's mask is still 0 because it
      * is not known yet, not because its body retains). */
     bool                nonretain_inferred;
+    /* byval-adt-lend-across-mutual-recursion: a by-value recursive ADT
+     * parameter of this function lost its non-retaining bit against a callee
+     * whose mask was not final (a forward reference in a cycle, or another
+     * function waiting the same way), so its ADT bits are solved again with
+     * the cycle once the program is in (elab_adt_mask_resolve_forward).  A
+     * call into it moves tentatively until then. */
+    bool                adt_mask_pending;
     /* catch-box-reader-confinement-whitelist: bit i set when parameter i is a
      * POINTER-CARRYING SCALAR (cstr / ptr<void>) that the body provably does
      * not retain -- every use of it is discarded or flows into another
@@ -1552,6 +1587,16 @@ struct InlineC {
 };
 
 /* Phase 3: Closure represents a fn with captured environment. */
+/* See Closure.emit_state. */
+struct ClosureEmitState {
+    /* Allocate the box with a trailing reference count and the share glue
+     * (Binding.spawn_share_closure, or a capturing lambda's spawn). */
+    bool spawn_shared;
+    /* The box's allocation has been emitted: a spawn inside a lambda that
+     * captured the box may only ask for a counted box before then. */
+    bool alloc_emitted;
+};
+
 struct Closure {
     FnDef         *fn;           /* the function definition (modified with env param) */
     Binding      **captures;     /* captured bindings from enclosing scope */
@@ -1594,6 +1639,14 @@ struct Closure {
      * build (CT_LETRAW) even though it captures.  Its boxed env is reaped at the
      * handler case (the generalized __Shift P3.d reap). */
     bool           is_effect_payload;
+    /* async-capturing-body-env-never-freed (shared env): what the emitter
+     * has decided about this lambda's box.  One record per lambda, shared by
+     * every copy of this struct -- the CPS mark pass clones the Closure of an
+     * EX_CLOSURE (cps_mark_expr), so the copy a let's init holds is not the
+     * one a capturing lambda reaches through the binding
+     * (closure_fn_binding->source_fn_def->closure), and a flag kept by value
+     * would be set on one and read from the other. */
+    struct ClosureEmitState *emit_state;
     /* closure-stored-beyond-its-let-has-no-owner: bit i set when this env OWNS
      * capture i -- a lambda or a closure-owning struct bound right before this
      * lambda, captured by it and by nothing else, which its own `let` would

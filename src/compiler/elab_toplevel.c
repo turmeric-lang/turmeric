@@ -3344,6 +3344,9 @@ Expr *elaborate_program_session(Arena *arena, SymbolTable *st,
         e.fnfield_pending_fns  = NULL;
         e.fnfield_pending_params = NULL;
         e.fnfield_pending_moves = NULL;
+        e.adt_lend_pending_moves = NULL;
+        e.adt_lend_pending_lets  = NULL;
+        e.adt_mask_pending_fns   = NULL;
         /* PS4: everything defined so far belongs to earlier turns. */
         e.turn_continues_session = true;
         e.turn_start_n_globals   = e.global.n;
@@ -4075,7 +4078,14 @@ Expr *elaborate_program_session(Arena *arena, SymbolTable *st,
 
     /* byvalue-recursive-shared-copies-leak: every callee is elaborated and
      * inferred now, so the deferred shared-view arguments can be judged. */
+    /* byval-adt-lend-across-mutual-recursion: a cycle's by-value recursive
+     * ADT masks, solved together now that every member is inferred -- before
+     * the spine clones, which read them. */
+    elab_adt_mask_resolve_forward(&e);
     elab_resolve_pending_spine_clones(&e);
+    /* byval-adt-lend-across-mutual-recursion: and every mask is final, so a
+     * move into a forward callee can be read as the lend it may be. */
+    elab_adt_lend_resolve_pending(&e);
     prof_exit(PROF_TYPECLASS);
 
     /* cps-backend-n6 cross-function resume: gated whole-program reset-wrapping.

@@ -1,5 +1,181 @@
 # A capturing `async` body's closure env is never freed
 
+**Narrowed a fifteenth time 2026-11-30: a spawn whose body has settled when
+it returns is a call.** Every narrowing so far treated a spawn not awaited
+where it is written as a possible escape: the body may be parked when the
+let exits. But only a body the CPS backend emits can park. Any other runs
+inline on the spawning thread and has returned by the time `(async f)` does:
+the emitter already writes that into the program (`tur_async_direct_body =
+1`, `emit_async_direct_body`) and the runtime enforces it -- an await under
+such a body finds `__dk_entry_depth` off the body's root and refuses the park
+("would park below a direct-style call"). So the escape walk reads that spawn
+as an invocation (`emit_async_spawn_settles_inline`, `EX_ASYNC` in
+`binding_escapes_impl`, `src/compiler/emit_core.c`), under the gate a spawn
+that owns its box passes (the env's drop releases nothing the result can
+view), and the let frees the box at its scope exit: no copy, no count.
+
+The walk asks only while a program is being emitted
+(`emit_set_escape_walk_program`), and only of a classification that is
+finished and current (`emit_cps_ir_known_direct`): the walk also runs from
+inside the backend's classification, which it must neither start nor read
+half-built. A thread-backed spawn (`on_thread`) and a body whose function
+cannot be named answer no and keep the earlier rules.
+
+A body that captures a `^mut` cell is never CPS-emitted, so this closes the
+cell shapes the counted box could not take -- a cell bound in an outer let,
+and a cell-capturing closure a lambda in the scope also spawns -- with no
+counted cell. Pinned by `tests/fixtures/async-settled-spawn-is-a-call`
+(leak-checked, with the live count; 1680 B in 84 allocations before). The
+copy and the counted box remain what a PARKING body and a thread-backed one
+take. The thirteenth narrowing's cell hand-over (`cell_owned_by_share`) is
+now reached only by a thread-backed body that captures a cell, which no
+fixture drives: `async-shared-env-mut-cell` takes this rule instead.
+
+Found on the way:
+[closure-returning-affine-capture-drops-it-twice](closure-returning-affine-capture-drops-it-twice.md)
+-- a let-bound lambda that hands back its own Drop capture, called once, had
+the capture dropped by the let and again by the result's holder. Not an async
+bug (a plain call does it), but the new rule would have brought the spawned
+form to the same double drop, which is how it was seen; the let's free is
+gated now, and the report stays open for its root.
+
+**Narrowed a fourteenth time 2026-11-29 (later the same day): a counted box
+a lambda in the scope captures, and a lambda handed to a function that spawns
+its parameter.** Two shapes.
+
+*A multi-spawned local another lambda captures.* The shared env refused a
+local some lambda in its scope captured: that lambda is a lifted function,
+emitted before the let that marks the box counted, so its spawn could not
+take a reference. The spawn asks for the counted box itself now: a spawn of a
+CAPTURE of the current lambda whose env a copy does not describe marks the
+lambda counted (`Closure.emit_state->spawn_shared`) when the box's allocation
+has not been emitted yet (`alloc_emitted`) and the closure qualifies on its
+own (`closure_env_spawn_shareable`, no `^mut` cell), then retains and owns its
+reference. That decision sits in one record every copy of the `Closure`
+shares: the CPS mark pass clones the `Closure` of an `EX_CLOSURE`
+(`cps_mark_expr`), so the copy a let's init holds is not the one the spawn
+reaches through the binding. (As first pushed, `6a59fb7d`, the flag was kept
+by value, and a spawn of a closure a FACTORY built retained a count the
+factory never allocated -- a heap-buffer-overflow, fixed the same day; a box a
+call handed back is now left alone, `closure_head_init`. Pinned by
+`tests/fixtures/async-captured-spawn-box-kept`.) The let, emitted later, finds the box counted and releases its own
+reference at scope exit; a let that cannot free it simply never releases, the
+leak it was before. Every spawn of a closure local that owns nothing of its
+box records that on the binding (`Binding.capture_spawn_unowned`), which the
+let reads instead of the old "is it captured at all" walk. And a helper lambda
+that RETURNS the future, `(fn [] : ptr<void> (async body))`, is freed by its
+let: a future is the runtime's allocation and never points into the env of
+the lambda that spawned it (`closure_tail_is_spawn`). Pinned by
+`tests/fixtures/async-shared-env-captured-spawn` (leak-checked, with the live
+count: a spawn in the capturing lambda and one in the let, a body still
+parked when the let exits, a spawn two lambdas down, a let inside a lambda, a
+spawn from a `while`; 1224 B in 51 allocations for 51 calls of the first).
+
+*A lambda handed to a function that spawns its parameter.* `(defn run [f :
+(fn [] int)] : int (await (async f)))` -- `(async f)` on such a parameter is a
+thunk `(fn [] (f))` that captures `f`, so the parameter read as retained and
+each caller kept the env it passed (24 B a call). An awaited spawn of a lambda
+written right there has settled when the await returns and the spawn dropped
+its box, so when that drop frees the box alone the escape walk reads the
+lambda's BODY (`EX_AWAIT` over an `EX_ASYNC` of an `EX_CLOSURE`,
+`binding_escapes_impl`): it calls the parameter, which retains nothing. Pinned
+by `tests/fixtures/async-fn-param-spawn-awaited` (leak-checked: once, twice,
+through an outer function, a Drop capture, a named local passed twice).
+
+Found on the way and fixed with it, both memory errors:
+[async-spawn-copy-double-frees-instance-boxed-capture](../archive/async-spawn-copy-double-frees-instance-boxed-capture.md)
+(the eighth narrowing's per-spawn copy double-freed a capture a generic
+instance boxed, on `main`; and the twelfth's share glue was overwritten by the
+same instance's glue variant, a use-after-free on this branch only) and
+[async-of-fat-fn-param-jumps-into-the-box](../archive/async-of-fat-fn-param-jumps-into-the-box.md)
+(`(async f)` on a `^fat` parameter called the box as code).
+
+**Narrowed a thirteenth time 2026-11-29 (later the same day): the shared env
+takes a `^mut` cell.** The shared env refused a `^mut` cell capture because
+the cell is its let's to free, and a counted box may outlive the let. When
+the cell is bound in the same let and the closure is its only holder
+(`let_binding_mut_cell_freeable` with the closure counted dead), the let now
+hands it over (`Binding.cell_owned_by_share`, `let_share_cells`): the share
+glue frees it with the last reference, and the let's cell free skips it. The
+let's own body may still read it, holding its reference until its exit. A
+cell two closures capture stays the let's and both boxes are kept. Pinned by
+`tests/fixtures/async-shared-env-mut-cell` (leak-checked: both spawns update
+the same cell, the let reads it after them, 50 turns; 1664 B in 104
+allocations before); `async-let-bound-body-env-kept`'s `cell` takes this path
+now. A body that PARKS while capturing a cell is compiled direct-style --
+TUR-W0044 says so at compile time -- and its park is refused at run time, a
+CPS-coverage limit, not this report's.
+
+**Narrowed a twelfth time 2026-11-29: a multi-spawned local whose env a copy
+does not describe.** A let-bound lambda spawned more than once, some spawn
+not awaited, capturing a Drop-instance value (or an owned `^fat` closure)
+kept its box, the capture with it: no one spawn may own the box, a byte copy
+per spawn would release the capture twice, and the let could not drop a box a
+parked body may still run. Such a box is now counted
+(`Binding.spawn_share_closure`, `Closure.spawn_shared`; `let_mark_spawn_owned`,
+`src/compiler/emit_expr.c`): it is allocated with a `uint64_t` reference
+count after the env struct, set to 1 for the let, and a header glue
+(`__share_glue_<env>`) that drops one reference and runs the env's own glue
+when it was the last -- so every existing drop site, the async runtime's
+included, is a release with no runtime change. Each spawn retains
+(`TUR_ATOMIC_ADD_FETCH_U64`, so a thread-backed spawn is covered) and owns its
+reference; the let's scope-exit drop is the let's. Refused, keeping the box as
+before: a `^mut` cell capture (the let frees the cell itself), a result that
+may view a capture (the last release may come when a spawn settles, while its
+future's value lives on), and a local some lambda in the scope captures (that
+lambda's spawns are emitted before the let marks the box). Pinned by
+`tests/fixtures/async-shared-env-multi-spawn` (leak-checked, with the live
+count: two spawns driven where written, a body still parked when the let
+exits, 50 turns; 1248 B in 52 allocations and 52 live `Res` before).
+
+Found on the way and fixed with it: `(async f)` on a `(fn [] T)` PARAMETER
+emitted C that did not compile -- such a parameter is a rank-2 poly fn value,
+not a TY_FN, so `elab_async` wrapped it in a thunk that returned it instead
+of calling it (`tests/fixtures/async-of-fn-param`).
+
+**Narrowed an eleventh time 2026-11-29 (later the same day): locals,
+binders and constructors in the result.** `closure_result_may_view_capture`
+read any let-bound local or match binder in result position as a possible
+alias of a capture, and any constructor as keeping one. It follows them now:
+a `let` binding to its init, a match binder to the scrutinee (a `^mut` one
+answers "it may": a `set!` could have replaced it), a constructor to its
+arguments, and the erasing wrappers (`cast`, reinterpret, poly-wrap) to their
+operand. A call's argument is asked only if it names a capture or one of
+those locals -- which also closes a hole the old walk had: `(let [r
+(view-of w)] (id r))` named no capture at the call, so it read as no view.
+Pinned by `tests/fixtures/async-drop-capturing-local-result-dropped`
+(leak-checked: a local, a constructor over a number read from the capture, a
+match binder; 4848 B in 202 allocations and 202 live `Res` before) and the
+counter-case `async-drop-capturing-viewing-result-kept` (the same shapes over
+an inline-C reader: both envs kept, 2 live).
+
+Two holes in the tenth narrowing, found while writing that counter-case and
+fixed with it: `callee_param_result_may_view` trusted the callee's declared
+result KIND, and a carrier sum (`some`'s `(Option A)`) reads as a plain
+integer there, so `(match (some (name-of w)) (Some s) s ...)` dropped the env
+under a live view; and the plain-number test read a node's type without
+looking under it, where `some`'s generic argument reaches the carrier as an
+`int` reinterpret of the `cstr`. The call's own type is the caller's to check
+now, and a plain number is one only when no erasing wrapper under it holds
+something else (`crv_is_plain_number`).
+
+**Narrowed a tenth time 2026-11-29: a tail call whose arguments name a
+capture.** `(fn [] : cstr (size-of (peek w)))`, with `w` a Drop value, kept
+its env: `closure_result_may_view_capture` read any call that names a capture
+as a view of it, though `size-of` returns a literal. It asks the callee now
+(`src/compiler/emit_core.c`): a direct call to a named global function views
+a capture only through an argument that names one, can carry a pointer (not a
+plain number), and lands in a parameter the callee's result may view --
+`callee_param_result_may_view` (`src/compiler/elab_call.c`), the borrow
+hoist's body walk: a bare use of the parameter, inline C, or a callee it
+cannot see answers "it may". A constructor, a closure, an indirect or a
+dictionary call still counts as a view. The predicate is shared with
+`sum-closure-payload-never-dropped`'s let-bound closures, which gain the same.
+Pinned by `tests/fixtures/async-drop-capturing-call-result-dropped`
+(leak-checked, with the live count: a number read out of the capture, and the
+capture itself handed to a `^borrow` reader; 4872 B in 203 allocations and
+203 live `Res` before, none now).
+
 **Narrowed a ninth time 2026-11-28 (later the same day): any box-only env,
 and the CPS backend's let.** The per-spawn copy below no longer needs plain
 numbers: any env whose drop glue frees the box and nothing else
@@ -190,18 +366,52 @@ settles. Pinned by `tests/fixtures/async-capturing-body-env-dropped`
 (leak-checked: inline, parking every turn, and 200 spawns in a loop -- 4848 B
 in 202 allocations before, 0 now).
 
-**What is left (2026-11-28, after the ninth narrowing):** a capture whose
-drop glue releases something -- an owned `^fat` closure, a Drop instance --
-under a result that may view a capture: the capture itself, a let-bound local
-or match binder, a constructor, or a call whose arguments name a capture, in
-tail position (an `rc` cannot be captured by an async body at all,
-TUR-E0010); a let-bound lambda spawned more than once with some spawn not
-awaited whose env is not box-only (a Drop or owned `^fat` capture: a copy
-would need the capture's own clone) or that captures a `^mut` cell (copies
-would need the cell refcounted); a local captured by another lambda that
-spawns it (`async-let-bound-body-env-kept`'s `captured`: the capture reads as
-an escape, and proving otherwise needs the capturing lambda's own lifetime);
-an inline-C block in the body that names a capture.
+**What is left (2026-11-30, after the fifteenth narrowing):** a capture
+whose drop glue releases something -- an owned `^fat` closure, a Drop
+instance -- under a result that may view a capture: the capture itself, or a
+value derived from it through a call that hands it to a parameter its result
+may view (a bare return, inline C, a callee the walk cannot see), whether
+directly in tail position or through a local, binder or constructor (an `rc` cannot be captured by an async body at all,
+TUR-E0010) -- two lifts are written up for this: the capture itself moved
+out wants [call-once-closures-missing](call-once-closures-missing.md), and
+the cases that are only the walk's caution are
+[closure-result-view-walk-gives-up-early](closure-result-view-walk-gives-up-early.md);
+for a body that can PARK or runs on its own thread, a let-bound
+lambda spawned more than once with some spawn not awaited whose Drop / owned
+`^fat` capture a spawn result may view (a thread-backed one also when it
+shares a `^mut` cell with another closure or captures one from an outer
+let); an inline-C block in the body that names a capture (only a block the
+compiler itself wrote can: see
+[inline-c-cannot-vouch-for-captures-or-params](inline-c-cannot-vouch-for-captures-or-params.md),
+which also carries the design for what a hand-written block and an inline-C
+callee could say); a lambda handed to
+a function that spawns its parameter WITHOUT awaiting it there
+(`(defn spawn-it [f : (fn [] int)] : ptr<void> (async f))`: the caller keeps
+the env, since no one holder outlives the others -- the callee would have to
+take the parameter over, which is
+[closure-stored-beyond-its-let-has-no-owner](closure-stored-beyond-its-let-has-no-owner.md)'s
+fix direction 5; `async-fn-param-spawn-held`, known-leak); and a closure
+spawned from a lambda that captured it when the closure came from a factory
+call, is captured through an alias, or the capturing lambda outlives the let
+(`async-captured-spawn-box-kept`, known-leak).
+
+(Checked 2026-11-29: "a local captured by another lambda that spawns it" --
+`async-let-bound-body-env-kept`'s `captured`, listed here until now -- is
+not left, though not for the reason first written here. The let's escape
+walk follows the capturing lambda `go` and walks its body, where `(async
+body)` reads as no escape once `body` carries the per-spawn copy mark
+(`spawn_copy_closure`, the eighth narrowing); so the let marks it and drops
+the original at its exit. But `go` is a lifted function, emitted BEFORE the
+enclosing function's let sets that mark, so its spawn never copied: it ran
+the original box, which the let then freed. That was survivable only because
+a body that can park is CPS-lowered and its entry copies the captures it
+needs past a suspension into its own frame; a thread-backed body reads its
+env for as long as it runs, and with the
+[async-session-body-through-local-deadlocks](../archive/async-session-body-through-local-deadlocks.md)
+fix routing such a spawn to a thread it was a heap-use-after-free. Fixed with
+that report: a spawn of a CAPTURE of the current lambda whose env is box-only
+runs a copy it owns, whatever the let decides (`emit_expr.c`, EX_ASYNC);
+`async-session-body-through-local` pins it.)
 
 **Narrowed 2026-11-06: a scalar result admits a capture whose drop releases
 something.** `async_spawn_owns_env` (`src/compiler/emit_expr.c`) takes a

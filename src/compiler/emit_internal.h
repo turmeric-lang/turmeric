@@ -404,6 +404,11 @@ typedef struct EmitCtx {
     char     **env_struct_cap_ctypes;
     uint32_t  n_env_struct_names;
     uint32_t  cap_env_struct_names;
+    /* async-capturing-body-env-never-freed (shared env): env structs whose
+     * share glue (`__share_glue_<env>`) has been emitted. */
+    const Symbol **share_glue_names;
+    uint32_t  n_share_glue_names;
+    uint32_t  cap_share_glue_names;
     /* TS1: per-signature thunk typedef tracking */
     char    **thunk_typedef_names;
     uint32_t  n_thunk_typedef_names;
@@ -2166,5 +2171,14 @@ bool emit_binding_is_byref_cell(const Binding *b);
  * returns_fresh_any call, or a passthrough of an owned argument)?  Defined in
  * elab_call.c; the scope-exit drop asks it of a call initializer. */
 bool any_expr_is_owned_temp(const Expr *x, int depth);
+
+/* async-capturing-body-env-never-freed (emit_core.c): the spawn whose body
+ * has settled when it returns, and the program the escape walk asks it of. */
+bool emit_async_spawn_settles_inline(const Expr *program, const Expr *async_expr,
+                                     bool classify);
+void emit_set_escape_walk_program(const Expr *program);
+
+/* closure-returning-affine-capture-drops-it-twice (emit_core.c). */
+bool type_is_plain_data(const Type *t);
 
 #endif

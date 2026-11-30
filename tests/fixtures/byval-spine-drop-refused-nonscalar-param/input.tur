@@ -12,9 +12,12 @@
 ;; So both gates refuse: the confinement walk sees the binder alias leave as an
 ;; argument, and no drop is flagged for `xs`; the emitter's own exit check
 ;; (`tco_drop_use_ok`, and for a `return` `emit_spine_exits_unaliased`) refuses
-;; besides, since `t` is bound inside the let.  The loop leaks its spine every turn, and that leak is the open
-;; residue `known-leak` names; a wrongly admitted free would show here as a
-;; use-after-free, which a marker does not excuse.
+;; besides, since `t` is bound inside the let.  `xs`'s spine becomes
+;; `carry`'s, and the back-edge overwrites the old `carry`, whose cells then
+;; have no holder: that leak (2 allocations a turn) is shape 4 of
+;; saffron-static-ownership-residue, which `known-leak` names; a wrongly
+;; admitted free would show here as a use-after-free, which a marker does not
+;; excuse.
 ;;
 ;; This fixture is asserting a NON-optimisation.  What passing means: the right
 ;; answer is printed (the last turn's second cell holds 7), and nothing is

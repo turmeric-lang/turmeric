@@ -1,0 +1,119 @@
+;; async-capturing-body-env-never-freed (fifteenth narrowing): a spawn whose
+;; body has SETTLED by the time the spawn returns is a call.  Only a body the
+;; CPS backend emits can park; any other runs inline on the spawning thread
+;; and has returned when `(async f)` does -- the emitter already says so in
+;; the program (tur_async_direct_body = 1) and the runtime refuses a park
+;; under such a body.  So the let's escape walk reads that spawn as an
+;; invocation (emit_async_spawn_settles_inline), and the let frees the box,
+;; and a `^mut` cell with it, at its scope exit: no copy, no count.
+;;
+;; A body that captures a `^mut` cell is never CPS-emitted, which closes the
+;; cell shapes the counted box could not take:
+;;
+;;   outer-cell  -- the cell is bound in an OUTER let;
+;;   cell-cap    -- a lambda that captured the closure spawns it too;
+;;   shared-cell -- another closure reads the same cell;
+;;   held        -- the second future leaves the let and is driven later.
+;;
+;; Leak-checked, with the live count (1680 B in 84 allocations before, for
+;; 21 calls each of the first two).
+;;
+;; Expected output:
+;;   40
+;;   40
+;;   40
+;;   15
+;;   5670
+;;   0
+(defn cur-cell [fresh : bool] : ptr<void>
+  ```c
+  static void *g = NULL;
+  if (fresh) { g = tur_future_new(); }
+  return g;
+  ```)
+(defn pending? [f : ptr<void>] : bool
+  ```c
+  return ((TurFuture *)f)->status == FUTURE_PENDING;
+  ```)
+(defn fulfill-future [f : ptr<void> v : int] : nil
+  ```c
+  tur_future_fulfill((TurFuture *)f, (int64_t)v);
+  ```)
+(defn future-value [f : ptr<void>] : int
+  ```c
+  return (int64_t)tur_future_get((TurFuture *)f);
+  ```)
+(defn free-future [f : ptr<void>] : nil
+  ```c
+  tur_future_free((TurFuture *)f);
+  ```)
+(defn next-value [] : int (await (cur-cell false)))
+(defn drive [f : ptr<void>] : int
+  (while (pending? f)
+    (let [old (cur-cell false)]
+      (cur-cell true)
+      (fulfill-future old 2)
+      (free-future old)))
+  (let [v (future-value f)]
+    (free-future f)
+    v))
+
+(defn ctr [op : int] : int
+  ```c
+  static int64_t a = 0, f = 0;
+  if (op == 0) return ++a;
+  if (op == 1) return ++f;
+  if (op == 2) return a;
+  return f;
+  ```)
+(defopaque ^affine Res :int)
+(defn mk [v : int] : Res (ctr 0) (:: v Res))
+(defn rel [r : Res] : void (ctr 1) (:: r int) nil)
+(definstance Drop [Res] (drop [x] : void (rel x)))
+(defn peek [^borrow r : Res] : int (:: r int))
+(defn live [] : int (- (ctr 2) (ctr 3)))
+
+
+(defn outer-cell [k : int] : int
+  (let [^mut n k]
+    (let [w    (mk k)
+          bump (fn [] : int (do (set! n (+ n (peek w))) n))]
+      (+ (drive (async bump)) (+ (drive (async bump)) n)))))
+
+(defn cell-cap [k : int] : int
+  (let [^mut n k
+        w    (mk k)
+        bump (fn [] : int (do (set! n (+ n (peek w))) n))
+        go   (fn [] : int (drive (async bump)))]
+    (+ (go) (+ (drive (async bump)) n))))
+
+(defn shared-cell [k : int] : int
+  (let [^mut n k
+        w    (mk k)
+        bump (fn [] : int (do (set! n (+ n (peek w))) n))
+        rd   (fn [] : int n)]
+    (+ (drive (async bump)) (+ (drive (async bump)) (rd)))))
+
+(defn held [k : int] : ptr<void>
+  (let [^mut n k
+        w    (mk k)
+        bump (fn [] : int (do (set! n (+ n (peek w))) n))
+        f1   (async bump)]
+    (do (drive f1) (async bump))))
+
+(defn turns [i : int acc : int] : int
+  (if (= i 0)
+    acc
+    (turns (- i 1)
+           (+ acc (+ (outer-cell i)
+                     (+ (cell-cap i) (+ (shared-cell i) (drive (held i)))))))))
+
+(defn main [] : nil
+  (cur-cell true)
+  (println (outer-cell 5))     ; 10 + 15 + 15 = 40
+  (println (cell-cap 5))       ; 40
+  (println (shared-cell 5))    ; 40
+  (println (drive (held 5)))   ; 15
+  (println (turns 20 0))       ; 27 * (1..20) = 5670
+  (println (live))             ; 0
+  (free-future (cur-cell false)))

@@ -1,0 +1,44 @@
+;; async-of-fn-param: `(async f)` where `f` is a `(fn [] T)` PARAMETER.  Such
+;; a parameter is carried as a rank-2 poly fn value (tur_poly_fn_t), not a
+;; TY_FN, so elab_async took it for an expression body and wrapped it in a
+;; thunk that RETURNED the value: the emitted C did not compile ("returning
+;; tur_poly_fn_t but void * was expected").  The thunk calls it now.  Found
+;; 2026-11-29 while testing async-capturing-body-env-never-freed's shared env.
+;;
+;; Not leak-checked: a capturing lambda handed to `run-held` is captured by
+;; the spawn's thunk, so the parameter reads as retained and the caller keeps
+;; its env (the ordinary retained-parameter leak).  And a body that PARKS
+;; through such a parameter is refused at run time with the message
+;; await-parks-only-to-the-nearest-c-frame documents: a poly fn call is a
+;; direct-style call.
+;;
+;; Expected output:
+;;   7
+;;   15
+;;   7
+;;   420
+(defn free-future [f : ptr<void>] : nil
+  ```c
+  tur_future_free((TurFuture *)f);
+  ```)
+(defn future-value [f : ptr<void>] : int
+  ```c
+  return (int64_t)tur_future_get((TurFuture *)f);
+  ```)
+(defn run-async [f : (fn [] int)] : int (await (async f)))
+(defn run-held [f : (fn [] int)] : int
+  (let [t (async f)
+        v (future-value t)]
+    (free-future t)
+    v))
+(defn seven [] : int 7)
+(defn turns [i : int acc : int] : int
+  (if (= i 0)
+    acc
+    (turns (- i 1) (+ acc (run-held (fn [] : int (* i 2)))))))
+(defn main [] : int
+  (println (run-async seven))
+  (let [k 5] (println (run-async (fn [] : int (* k 3)))))
+  (println (run-held seven))
+  (println (turns 20 0))
+  0)

@@ -1,0 +1,139 @@
+;; async-capturing-body-env-never-freed (shared env, fourteenth narrowing): a
+;; let-bound lambda whose env a copy does not describe (it captures a
+;; Drop-instance value), spawned from inside ANOTHER lambda that captured it.
+;; That lambda is a lifted function, emitted before the let that would mark
+;; the box counted, so the let refused any local a lambda in its scope
+;; captured and the box, `Res` and all, was kept (1224 B in 51 allocations for
+;; 51 calls of `cap`).
+;;
+;; The capturing lambda's spawn now asks for the counted box itself
+;; (Closure.spawn_shared, set before the box's allocation is emitted) and
+;; takes a reference it owns; the let, emitted later, finds the box counted
+;; and releases its own reference at scope exit.
+;;
+;;   cap      -- one spawn in the capturing lambda, one in the let's body;
+;;   parked   -- the capturing lambda returns the future (and is itself
+;;               freed by the let: a future never points into the env of the
+;;               lambda that spawned it), the body still parked at let exit;
+;;   nested   -- the spawn sits two lambdas down;
+;;   in-lam   -- the let is itself inside a lambda;
+;;   in-while -- the capturing lambda spawns from a `while`.
+;;
+;; Leak-checked, with the live count.
+;;
+;; Expected output:
+;;   20
+;;   42
+;;   30
+;;   20
+;;   15
+;;   3820
+;;   0
+(defn cur-cell [fresh : bool] : ptr<void>
+  ```c
+  static void *g = NULL;
+  if (fresh) { g = tur_future_new(); }
+  return g;
+  ```)
+(defn pending? [f : ptr<void>] : bool
+  ```c
+  return ((TurFuture *)f)->status == FUTURE_PENDING;
+  ```)
+(defn fulfill-future [f : ptr<void> v : int] : nil
+  ```c
+  tur_future_fulfill((TurFuture *)f, (int64_t)v);
+  ```)
+(defn future-value [f : ptr<void>] : int
+  ```c
+  return (int64_t)tur_future_get((TurFuture *)f);
+  ```)
+(defn free-future [f : ptr<void>] : nil
+  ```c
+  tur_future_free((TurFuture *)f);
+  ```)
+(defn next-value [] : int (await (cur-cell false)))
+(defn drive [f : ptr<void>] : int
+  (while (pending? f)
+    (let [old (cur-cell false)]
+      (cur-cell true)
+      (fulfill-future old 2)
+      (free-future old)))
+  (let [v (future-value f)]
+    (free-future f)
+    v))
+
+(defn ctr [op : int] : int
+  ```c
+  static int64_t a = 0, f = 0;
+  if (op == 0) return ++a;
+  if (op == 1) return ++f;
+  if (op == 2) return a;
+  return f;
+  ```)
+(defopaque ^affine Res :int)
+(defn mk [v : int] : Res (ctr 0) (:: v Res))
+(defn rel [r : Res] : void (ctr 1) (:: r int) nil)
+(definstance Drop [Res] (drop [x] : void (rel x)))
+(defn peek [^borrow r : Res] : int (:: r int))
+(defn live [] : int (- (ctr 2) (ctr 3)))
+
+
+(defn cap [k : int] : int
+  (let [w    (mk k)
+        body (fn [] : int (* (peek w) 2))
+        go   (fn [] : int (drive (async body)))]
+    (+ (go) (drive (async body)))))
+
+(defn parked [k : int] : ptr<void>
+  (let [w    (mk k)
+        body (fn [] : int (+ (next-value) (peek w)))
+        go   (fn [] : ptr<void> (async body))
+        f1   (go)]
+    (do (drive f1) (go))))
+
+(defn nested [k : int] : int
+  (let [w    (mk k)
+        body (fn [] : int (* (peek w) 3))
+        go   (fn [] : int
+               (let [h (fn [] : ptr<void> (async body))]
+                 (+ (drive (h)) (drive (h)))))]
+    (go)))
+
+(defn in-lam [k : int] : int
+  (let [m (fn [j : int] : int
+            (let [w    (mk j)
+                  body (fn [] : int (* (peek w) 2))
+                  go   (fn [] : int (drive (async body)))]
+              (+ (go) (drive (async body)))))]
+    (m k)))
+
+(defn in-while [k : int] : int
+  (let [w    (mk k)
+        body (fn [] : int (peek w))
+        go   (fn [] : int
+               (let [^mut i   0
+                     ^mut acc 0]
+                 (while (< i 3)
+                   (set! acc (+ acc (drive (async body))))
+                   (set! i (+ i 1)))
+                 acc))]
+    (go)))
+
+(defn turns [i : int acc : int] : int
+  (if (= i 0)
+    acc
+    (turns (- i 1)
+           (+ acc (+ (cap i)
+                     (+ (drive (parked i))
+                        (+ (nested i) (+ (in-lam i) (in-while i)))))))))
+
+(defn main [] : nil
+  (cur-cell true)
+  (println (cap 5))              ; 20
+  (println (drive (parked 40)))  ; 42
+  (println (nested 5))           ; 30
+  (println (in-lam 5))           ; 20
+  (println (in-while 5))         ; 15
+  (println (turns 20 0))         ; sum of 18i + 2 for i = 1..20 = 3820
+  (println (live))               ; 0
+  (free-future (cur-cell false)))

@@ -9817,6 +9817,31 @@ static void elab_infer_nonretain_box_mask(Binding *b, Binding *const *params,
     b->nonretain_box_param_mask = m;
 }
 
+/* byvalue-recursive-adt-boxes-are-never-freed (Residue 1): the by-value
+ * RECURSIVE ADT parameters the inference below starts set -- only when the
+ * function's result is a non-pointer scalar (an aggregate result could carry a
+ * sub-spine back out, and the strict walk does not model which). */
+static uint32_t nonretain_adt_candidates(const Binding *b, Binding *const *params,
+                                         uint32_t n_params) {
+    TypeKind rk = (b->type.kind == TY_FN) ? b->type.as.fn.result_kind : TY_UNKNOWN;
+    switch (rk) {
+        case TY_NIL: case TY_BOOL: case TY_INT: case TY_FLOAT:
+        case TY_INT8: case TY_INT16: case TY_INT32: case TY_INT64:
+        case TY_UINT8: case TY_UINT16: case TY_UINT32: case TY_UINT64:
+        case TY_FLOAT32: case TY_FLOAT64:
+            break;
+        default:
+            return 0;
+    }
+    uint32_t m = 0;
+    for (uint32_t i = 0; i < n_params && i < 32; i++) {
+        const Binding *pb = params[i];
+        if (pb && !pb->is_borrow && elab_byval_localowned_adt(pb->type))
+            m |= 1u << i;
+    }
+    return m;
+}
+
 void elab_infer_nonretain_masks(Binding *b, Binding **params, uint32_t n_params,
                                 Expr *body) {
     b->nonretain_param_mask = 0;
@@ -9884,28 +9909,7 @@ void elab_infer_nonretain_masks(Binding *b, Binding **params, uint32_t n_params,
        * clear, so this terminates.  The bits ride nonretain_ptr_param_mask
        * because that is the mask the walk's hand-off check consults, and a
        * TY_ADT parameter never enters the pointer-scalar rule below. */
-      uint32_t _adt_bits = 0;
-      {
-          TypeKind _ark = (b->type.kind == TY_FN) ? b->type.as.fn.result_kind
-                                                  : TY_UNKNOWN;
-          bool _ares_scalar;
-          switch (_ark) {
-              case TY_NIL: case TY_BOOL: case TY_INT: case TY_FLOAT:
-              case TY_INT8: case TY_INT16: case TY_INT32: case TY_INT64:
-              case TY_UINT8: case TY_UINT16: case TY_UINT32: case TY_UINT64:
-              case TY_FLOAT32: case TY_FLOAT64:
-                  _ares_scalar = true; break;
-              default:
-                  _ares_scalar = false; break;
-          }
-          if (_ares_scalar)
-              for (uint32_t _pi = 0; _pi < n_params && _pi < 32; _pi++) {
-                  Binding *_pb = params[_pi];
-                  if (_pb && !_pb->is_borrow &&
-                      elab_byval_localowned_adt(_pb->type))
-                      _adt_bits |= (1u << _pi);
-              }
-      }
+      uint32_t _adt_bits = nonretain_adt_candidates(b, params, n_params);
       /* byvalue-recursive-shared-copies-leak: a `^borrow` recursive-ADT
        * parameter kept nowhere but the result (resalias_param_mask).  The same
        * strict walk with the result position CONFINED -- a bare `x` there is
@@ -10213,6 +10217,101 @@ void elab_nonretain_resolve_forward(Elab *e, Binding *b, Binding **params,
      * inferred (a longer cycle, `c1 -> c2 -> c3 -> c1`) is solved again with
      * it when that one arrives, and must bring the rest of its group. */
     free(in);
+}
+
+/* byval-adt-lend-across-mutual-recursion: the ADT-bit twin of the forward
+ * resolution above.
+ *
+ * fwd_gen_order elaborates a callee with a by-value recursive ADT parameter
+ * before its callers, so the strict walk reads the callee's final mask -- but
+ * a cycle cannot be ordered.  `q1` hands its parameter to `q2`, defined after
+ * it, whose mask is still 0, so `q1`'s bit clears; `q2` then hands its own
+ * parameter back to `q1`, whose bit is clear, and its bit clears too.  Both
+ * then "own" a parameter they only ever lend on, which nothing frees.
+ *
+ * So a function that lost a candidate bit while its body calls a function
+ * whose mask is not final -- not inferred yet, or itself waiting here -- is
+ * noted, and once the program is in, every noted function is solved TOGETHER
+ * as one greatest fixed point: every candidate bit set, then cleared against
+ * the others' current masks until nothing changes.  The walk is monotone in
+ * the callees' masks, so the fixed point keeps every bit the eager inference
+ * set.  A call into a noted function moved tentatively (elab_call.c), and the
+ * lend resolution that runs after this reads the final masks. */
+typedef struct AdtMaskPending {
+    struct AdtMaskPending *next;
+    Binding   *fn;
+    Binding  **params;
+    uint32_t   n_params;
+    Expr      *body;
+    uint32_t   cand;
+    uint32_t   eager;
+} AdtMaskPending;
+
+typedef struct { const Binding *self; bool found; } AdtFwdScan;
+static bool adt_fwd_visit(const Expr *x, void *ud) {
+    AdtFwdScan *u = (AdtFwdScan *)ud;
+    if (u->found) return true;
+    if (x->kind == EX_CALL && x->as.call_.fn_binding && !x->as.call_.fn_expr) {
+        const Binding *fb = x->as.call_.fn_binding;
+        if (fb != u->self && fb->type.kind == TY_FN && fb->is_global &&
+            !fb->is_param && (!fb->nonretain_inferred || fb->adt_mask_pending)) {
+            u->found = true;
+            return true;
+        }
+    }
+    return cps_visit_children(x, adt_fwd_visit, ud);
+}
+
+void elab_adt_mask_note_forward(Elab *e, Binding *b, Binding **params,
+                                uint32_t n_params, Expr *body) {
+    if (!e || !b || !body || expr_subtree_has_inline_c(body)) return;
+    uint32_t cand = nonretain_adt_candidates(b, params, n_params);
+    if (!(cand & ~b->nonretain_ptr_param_mask)) return;
+    AdtFwdScan u = { b, false };
+    adt_fwd_visit(body, &u);
+    if (!u.found) return;
+    b->adt_mask_pending = true;
+    AdtMaskPending *p = (AdtMaskPending *)arena_alloc(e->arena, sizeof(AdtMaskPending));
+    p->fn = b;
+    p->params = params;
+    p->n_params = n_params;
+    p->body = body;
+    p->cand = cand;
+    p->eager = b->nonretain_ptr_param_mask & cand;
+    p->next = e->adt_mask_pending_fns;
+    e->adt_mask_pending_fns = p;
+}
+
+void elab_adt_mask_resolve_forward(Elab *e) {
+    AdtMaskPending *ps = e->adt_mask_pending_fns;
+    e->adt_mask_pending_fns = NULL;
+    if (!ps) return;
+    for (AdtMaskPending *p = ps; p; p = p->next)
+        p->fn->nonretain_ptr_param_mask |= p->cand;
+    bool changed = true;
+    int rounds = 0;
+    for (; changed && rounds < 4096; rounds++) {
+        changed = false;
+        for (AdtMaskPending *p = ps; p; p = p->next) {
+            for (uint32_t i = 0; i < p->n_params && i < 32; i++) {
+                if (!(p->cand & (1u << i)) ||
+                    !(p->fn->nonretain_ptr_param_mask & (1u << i)) || !p->params[i])
+                    continue;
+                if (!localowned_param_is_nonretaining(p->body, p->params[i])) {
+                    p->fn->nonretain_ptr_param_mask &= ~(1u << i);
+                    changed = true;
+                }
+            }
+        }
+    }
+    /* No fixed point inside the budget: keep what the eager inference said. */
+    for (AdtMaskPending *p = ps; p; p = p->next) {
+        if (changed)
+            p->fn->nonretain_ptr_param_mask =
+                (p->fn->nonretain_ptr_param_mask & ~p->cand) | p->eager;
+        else
+            p->fn->nonretain_ptr_param_mask |= p->eager;
+    }
 }
 
 /* saffron-lang-plan S2/D3: the declared type of an UNANNOTATED positional
@@ -14844,6 +14943,7 @@ Expr *elab_defn(Elab *e, const Form *call) {
      * clears the bit (a false "escapes" merely preserves the status-quo leak). */
     elab_infer_nonretain_masks(b, params, n_params, body);
     elab_nonretain_resolve_forward(e, b, params, n_params, body);
+    elab_adt_mask_note_forward(e, b, params, n_params, body);
     elab_stamp_self_call_sum_drops(b, body);
     b->returns_closure_fn_binding = expr_closure_fn_binding(body);
 
@@ -16637,6 +16737,9 @@ static Expr *elab_fn_impl(Elab *e, const Form *call) {
         struct Closure *closure = (struct Closure *)arena_alloc(e->arena, sizeof(struct Closure));
         closure->fn = fd;
         closure->fat_captures_borrowed = false;   /* arena mem is not zeroed */
+        closure->emit_state = (struct ClosureEmitState *)arena_alloc(e->arena, sizeof(struct ClosureEmitState));
+        closure->emit_state->spawn_shared = false;
+        closure->emit_state->alloc_emitted = false;
         closure->owned_capture_mask = 0;
         /* Copy captures into arena memory so it shares the closure's lifetime. */
         Binding **arena_captures = (Binding **)arena_alloc(e->arena, n_captures * sizeof(Binding *));

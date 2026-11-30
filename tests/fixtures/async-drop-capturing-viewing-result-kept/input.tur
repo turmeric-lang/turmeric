@@ -1,0 +1,51 @@
+;; async-capturing-body-env-never-freed: the counter-case to
+;; async-drop-capturing-local-result-dropped.  `name-of` is inline C, so what
+;; it returns may point into the capture's resource, and an async body whose
+;; result reaches it -- through a let-bound local handed to `id-s`, or through
+;; a match binder of `(some (name-of w))` -- must KEEP its env, `Res` and all.
+;; The second shape is the one that went wrong while the result walk was
+;; narrowed: `some`'s generic argument reaches the carrier reinterpreted as
+;; an `int`, and reading that as a plain number dropped the env under a live
+;; view.  The live count pins both refusals (2: neither `Res` released).
+;; Not leak-checked -- keeping the env is the point.
+;;
+;; Expected output:
+;;   name
+;;   name
+;;   2
+(load "stdlib/cstr.tur")
+(defn ctr [op : int] : int
+  ```c
+  static int64_t a = 0, f = 0;
+  if (op == 0) return ++a;
+  if (op == 1) return ++f;
+  if (op == 2) return a;
+  return f;
+  ```)
+(defopaque ^affine Res :int)
+(defn mk [v : int] : Res (ctr 0) (:: v Res))
+(defn rel [r : Res] : void (ctr 1) (:: r int) nil)
+(definstance Drop [Res] (drop [x] : void (rel x)))
+;; opaque: its result may point into r's resource
+(defn name-of [^borrow r : Res] : cstr
+  ```c
+  return "name";
+  ```)
+(defn id-s [s : cstr] : cstr s)
+(defn live [] : int (- (ctr 2) (ctr 3)))
+
+(defn kept-let [k : int] : cstr
+  (let [w (mk k)]
+    (await (async (fn [] : cstr (let [s (name-of w)] (id-s s)))))))
+
+(defn kept-match [k : int] : cstr
+  (let [w (mk k)]
+    (await (async (fn [] : cstr
+                    (match (some (name-of w))
+                      (Some s) s
+                      (None)   "none"))))))
+
+(defn main [] : nil
+  (println (kept-let 1))
+  (println (kept-match 1))
+  (println (live)))

@@ -1209,6 +1209,60 @@ static bool g_esc_allow_sum_accessors = false;
  * carrier walk's binders may BORROW (the SR4 pbp read), so it keeps treating
  * the scrutinee as an escape. */
 static bool g_esc_copying_match_ok = false;
+/* async-capturing-body-env-never-freed: the program being emitted, for the
+ * one question the walk asks of the backend (below).  NULL outside an
+ * emission -- during elaboration, where the backend has chosen nothing yet. */
+static const Expr *g_esc_program = NULL;
+void emit_set_escape_walk_program(const Expr *program) { g_esc_program = program; }
+
+/* Has the body of this `(async f)` SETTLED by the time the spawn returns?
+ * Yes when it runs inline on the spawning thread (not `on_thread`) and its
+ * function is one the CPS backend does not emit: only a CPS body can park.
+ * This is the test emit_async_direct_body writes into the program
+ * (tur_async_direct_body = 1), and the runtime enforces it -- an await under
+ * a direct-style body finds __dk_entry_depth off the body's root and refuses
+ * the park ("would park below a direct-style call").  So such a body has
+ * returned, or the program has stopped; either way nothing runs its env once
+ * the spawn has returned.  A body whose function cannot be named here answers
+ * no. */
+bool emit_async_spawn_settles_inline(const Expr *program, const Expr *async_expr,
+                                     bool classify) {
+    if (!program || !async_expr || async_expr->kind != EX_ASYNC) return false;
+    if (async_expr->as.async_.on_thread) return false;
+    const Expr *f = async_expr->as.async_.fn_expr;
+    if (!f || f->type.kind != TY_FN) return false;
+    while (f && (f->kind == EX_ASCRIBE || f->kind == EX_FN_TO_FAT))
+        f = f->kind == EX_ASCRIBE ? f->as.ascribe_.inner : f->as.fn_to_fat_.inner;
+    const Binding *b = NULL;
+    if (f && f->kind == EX_VAR) b = f->as.var.binding;
+    else if (f && f->kind == EX_CLOSURE && f->as.closure_.closure
+             && f->as.closure_.closure->fn)
+        b = f->as.closure_.closure->fn->binding;
+    if (b && !b->is_global && b->closure_fn_binding) b = b->closure_fn_binding;
+    if (!b || !b->is_global || !b->source_fn_def) return false;
+    /* `classify`: the spawn's own emission, which may run the backend's
+     * classification to get its answer.  The escape walk passes false and
+     * reads only a finished one (emit_cps_ir_known_direct) -- the same table
+     * the spawn then reads, a moment later, in the same function's emission. */
+    return classify ? !emit_cps_ir_emits_binding(program, b)
+                    : emit_cps_ir_known_direct(program, b);
+}
+
+/* The settled spawn above stands for a call whose result lives on in the
+ * future, so the env's drop must release nothing that result can still view:
+ * the gate a spawn that OWNS its box passes (async_spawn_owns_env). */
+bool closure_env_drop_is_shallow(const struct Closure *c);
+bool closure_env_drop_frees_box_only(const struct Closure *c);
+bool closure_env_drop_ok_under_scalar_result(const struct Closure *c);
+static bool esc_spawned_env_drop_ok(const Binding *b) {
+    const struct Closure *c = (b && b->closure_fn_binding &&
+                               b->closure_fn_binding->source_fn_def)
+        ? b->closure_fn_binding->source_fn_def->closure : NULL;
+    if (!c) return false;
+    return closure_env_drop_is_shallow(c) || closure_env_drop_frees_box_only(c) ||
+           closure_env_drop_ok_under_scalar_result(c);
+}
+
 /* closure-let-in-self-tail-loop-leaks: when set, the only use that is not an
  * escape is an invocation -- the `^borrow` / inferred non-retaining parameter
  * and borrowed-rest relaxations are off.  Those are sound for a free at scope
@@ -2316,6 +2370,21 @@ static bool binding_escapes_impl_x(const Expr *e, const Binding *b,
                                                     : fe->as.fn_to_fat_.inner;
                     if (fe && fe->kind == EX_VAR && fe->as.var.binding == b)
                         break;   /* the awaited spawn of `b` itself */
+                    /* ...and of a lambda written at the spawn: it has
+                     * settled too, and the spawn dropped its box.  When that
+                     * drop frees the box alone (it owns none of its
+                     * captures), what the lambda did with `b` while it ran
+                     * is what its body does -- `(await (async (fn [] (f))))`
+                     * invokes `f`, the thunk `(async f)` on a `(fn [] T)`
+                     * parameter elaborates to. */
+                    if (fe && fe->kind == EX_CLOSURE && fe->as.closure_.closure &&
+                        fe->as.closure_.closure->fn &&
+                        fe->as.closure_.closure->fn->body &&
+                        !g_esc_call_head_only &&
+                        closure_env_drop_frees_box_only(fe->as.closure_.closure)) {
+                        ESC_PUSH(fe->as.closure_.closure->fn->body);
+                        break;
+                    }
                 }
                 ESC_PUSH(cur->as.await_.fut_expr);
                 break;
@@ -2329,7 +2398,17 @@ static bool binding_escapes_impl_x(const Expr *e, const Binding *b,
                     fe = fe->kind == EX_ASCRIBE ? fe->as.ascribe_.inner
                                                 : fe->as.fn_to_fat_.inner;
                 if (fe && fe->kind == EX_VAR && fe->as.var.binding == b &&
-                    b->spawn_copy_closure)
+                    (b->spawn_copy_closure || b->spawn_share_closure))
+                    break;
+                /* ...and a spawn of `b` whose body has SETTLED by the time
+                 * the spawn returns (emit_async_spawn_settles_inline) is an
+                 * invocation, as a direct call is: nothing runs `b`'s env
+                 * afterwards.  Asked only while a program is being emitted,
+                 * when the backend's choice for the body is known. */
+                if (fe && fe->kind == EX_VAR && fe->as.var.binding == b &&
+                    !g_esc_call_head_only && g_esc_program &&
+                    esc_spawned_env_drop_ok(b) &&
+                    emit_async_spawn_settles_inline(g_esc_program, cur, false))
                     break;
                 ESC_PUSH(cur->as.async_.fn_expr);   /* a bare `b` here escapes */
                 break;
@@ -2435,6 +2514,9 @@ bool expr_contains_inline_c_block(const Expr *e) {
  *
  * A lambda capture must be a lambda literal (a fresh env of its own); a
  * struct capture must own its closures (Binding.fnfield_owner). */
+typedef struct { const Binding *b; const Expr *src; } CrvSrc;
+static CrvSrc   g_crv_src[128];
+static uint32_t g_crv_n;
 static bool closure_result_may_view_capture(const Expr *x, const struct Closure *c,
                                             int depth);
 /* Does a lambda, nested defn or defer anywhere in `e` (nested ones included)
@@ -2491,6 +2573,7 @@ bool closure_capture_can_be_owned(const Expr *let, uint32_t idx, const Expr *lam
         case TY_UINT8: case TY_UINT16: case TY_UINT32: case TY_UINT64:
             break;
         default:
+            g_crv_n = 0;
             if (closure_result_may_view_capture(c->fn->body, c, 0)) return false;
             break;
     }
@@ -3338,6 +3421,18 @@ bool closure_env_drop_frees_box_only(const struct Closure *c) {
  * expression `x` -- a value the closure's body can return -- name any of its
  * captures?  Any EX_VAR bound to one, at any depth (a nested lambda that
  * captures it names it too, through the same binding). */
+bool callee_param_result_may_view(const Binding *fb, uint32_t pi);   /* elab_call.c */
+/* Can a value of kind `k` carry anything of a capture?  Not a plain number. */
+static bool cap_kind_can_carry(TypeKind k) {
+    switch (k) {
+    case TY_INT: case TY_INT64: case TY_FLOAT: case TY_FLOAT64: case TY_FLOAT32:
+    case TY_BOOL: case TY_NIL: case TY_INT8: case TY_INT16: case TY_INT32:
+    case TY_UINT8: case TY_UINT16: case TY_UINT32: case TY_UINT64:
+        return false;
+    default:
+        return true;
+    }
+}
 typedef struct { const struct Closure *c; } CapMentionUd;
 static bool expr_mentions_capture(const Expr *x, const struct Closure *c);
 static bool cap_mention_visit(const Expr *x, void *ud) {
@@ -3370,12 +3465,94 @@ static bool expr_mentions_capture(const Expr *x, const struct Closure *c) {
  * `do` / `let` bodies and `match` arms.  Anything else -- a capture itself, a
  * let-bound local or a match binder (either may alias one), a constructor --
  * may. */
+/* async-capturing-body-env-never-freed (the eleventh narrowing): where a
+ * local bound on the way to the result got its value.  A `let` binding maps
+ * to its init, a match binder to the scrutinee; a mutable binding to NULL
+ * (a `set!` may have replaced it -- "it may").  Read only by the walk below,
+ * which pushes on the way down and pops on the way back. */
+static bool crv_push(const Binding *b, const Expr *src) {
+    if (!b) return true;
+    if (g_crv_n == sizeof g_crv_src / sizeof g_crv_src[0]) return false;
+    g_crv_src[g_crv_n].b = b;
+    g_crv_src[g_crv_n].src = b->is_mut ? NULL : src;
+    g_crv_n++;
+    return true;
+}
+
+/* Is `x` a plain number?  Its type says so, and no erasing wrapper under it
+ * holds something that is not: a generic argument reaches the carrier as a
+ * word -- `(some (name-of w))` reinterprets the `cstr` to `int` -- and that
+ * word is the pointer. */
+static bool crv_is_plain_number(const Expr *x) {
+    while (x) {
+        if (cap_kind_can_carry(x->type.kind)) return false;
+        switch (x->kind) {
+            case EX_ASCRIBE:     x = x->as.ascribe_.inner;     continue;
+            case EX_CAST:        x = x->as.cast_.expr;         continue;
+            case EX_REINTERPRET: x = x->as.reinterpret_.expr;  continue;
+            case EX_POLY_WRAP:   x = x->as.poly_wrap_.inner;   continue;
+            case EX_FN_TO_FAT:   x = x->as.fn_to_fat_.inner;   continue;
+            case EX_POLY_TO_FAT: x = x->as.poly_to_fat_.inner; continue;
+            default:             return true;
+        }
+    }
+    return true;
+}
+
+/* Does `x` name a local of the table above?  Such a local may hold a view
+ * of a capture without naming one (`(let [r (view-of w)] (id r))`), so a
+ * subtree that names one is asked, not skipped. */
+static bool crv_mention_visit(const Expr *x, void *ud);
+static bool crv_mentions_local(const Expr *x) {
+    if (!x || g_crv_n == 0) return false;
+    if (x->kind == EX_VAR) {
+        for (uint32_t k = 0; k < g_crv_n; k++)
+            if (g_crv_src[k].b == x->as.var.binding) return true;
+        return false;
+    }
+    if (x->kind == EX_CLOSURE) {
+        const struct Closure *in = x->as.closure_.closure;
+        if (!in) return true;
+        for (uint32_t i = 0; i < in->n_captures; i++)
+            for (uint32_t k = 0; k < g_crv_n; k++)
+                if (in->captures[i] == g_crv_src[k].b) return true;
+        return false;
+    }
+    if (x->kind == EX_INLINE_C || x->kind == EX_FN_DEF) return true;
+    return cps_visit_children(x, crv_mention_visit, NULL);
+}
+static bool crv_mention_visit(const Expr *x, void *ud) {
+    (void)ud;
+    return crv_mentions_local(x);
+}
+
+static bool closure_result_may_view_capture(const Expr *x, const struct Closure *c,
+                                            int depth);
+/* May argument `a` of a call in the result's position hand on a view of a
+ * capture?  Not when it names neither a capture nor a local that may hold
+ * one; otherwise as its own value would. */
+static bool crv_arg_may_view(const Expr *a, const struct Closure *c, int depth) {
+    if (!a) return false;
+    if (!expr_mentions_capture(a, c) && !crv_mentions_local(a)) return false;
+    return closure_result_may_view_capture(a, c, depth + 1);
+}
+
 static bool closure_result_may_view_capture(const Expr *x, const struct Closure *c,
                                             int depth) {
     if (!x || depth > 64) return true;
+    /* A plain number carries nothing of a capture, wherever it sits. */
+    if (crv_is_plain_number(x)) return false;
     switch (x->kind) {
     case EX_ASCRIBE:
         return closure_result_may_view_capture(x->as.ascribe_.inner, c, depth + 1);
+    /* Erasing wrappers re-tag or re-type their operand; what it views, they
+     * view. */
+    case EX_CAST:
+        return closure_result_may_view_capture(x->as.cast_.expr, c, depth + 1);
+    case EX_REINTERPRET:
+        return closure_result_may_view_capture(x->as.reinterpret_.expr, c, depth + 1);
+    case EX_POLY_WRAP:
+        return closure_result_may_view_capture(x->as.poly_wrap_.inner, c, depth + 1);
     case EX_NIL_LIT: case EX_BOOL_LIT: case EX_INT_LIT: case EX_FLOAT_LIT:
     case EX_CSTR_LIT:
         return false;
@@ -3383,6 +3560,12 @@ static bool closure_result_may_view_capture(const Expr *x, const struct Closure 
         for (uint32_t i = 0; i < c->fn->n_params; i++)
             if (c->fn->params[i] && c->fn->params[i] == x->as.var.binding)
                 return false;
+        /* A local bound in the body views a capture only through what it
+         * was bound to (a capture itself is never in this table). */
+        for (uint32_t k = g_crv_n; k-- > 0; )
+            if (g_crv_src[k].b == x->as.var.binding)
+                return !g_crv_src[k].src ||
+                       closure_result_may_view_capture(g_crv_src[k].src, c, depth + 1);
         return true;
     case EX_IF:   /* the condition's value is not returned */
         return closure_result_may_view_capture(x->as.if_.then_, c, depth + 1) ||
@@ -3392,15 +3575,62 @@ static bool closure_result_may_view_capture(const Expr *x, const struct Closure 
         if (x->as.do_.n == 0) return false;
         return closure_result_may_view_capture(x->as.do_.items[x->as.do_.n - 1], c,
                                                depth + 1);
-    case EX_LET:
-        return closure_result_may_view_capture(x->as.let_.body, c, depth + 1);
+    case EX_LET: {
+        uint32_t saved = g_crv_n;
+        bool ok = true;
+        for (uint32_t i = 0; i < x->as.let_.n && ok; i++)
+            ok = crv_push(x->as.let_.bindings[i].binding, x->as.let_.bindings[i].init);
+        bool r = !ok || closure_result_may_view_capture(x->as.let_.body, c, depth + 1);
+        g_crv_n = saved;
+        return r;
+    }
     case EX_MATCH:
-        for (uint32_t i = 0; i < x->as.match_.n_arms; i++)
-            if (closure_result_may_view_capture(x->as.match_.arms[i].body, c, depth + 1))
-                return true;
+        for (uint32_t i = 0; i < x->as.match_.n_arms; i++) {
+            const MatchPattern *pt = &x->as.match_.arms[i].pattern;
+            const Expr *sc = x->as.match_.scrutinee;
+            uint32_t saved = g_crv_n;
+            bool ok = true;
+            for (uint32_t j = 0; j < pt->n_bindings && ok; j++)
+                ok = crv_push(pt->bindings[j], sc);
+            if (ok && pt->is_var) ok = crv_push(pt->var_binding, sc);
+            bool r = !ok || closure_result_may_view_capture(x->as.match_.arms[i].body,
+                                                            c, depth + 1);
+            g_crv_n = saved;
+            if (r) return true;
+        }
         return false;
-    case EX_CALL:
-        return expr_mentions_capture(x, c);
+    case EX_CALL: {
+        /* async-capturing-body-env-never-freed: `(size-of (peek w))` names
+         * the capture `w`, but what `size-of` returns is a literal.  A
+         * direct call to a named function views a capture only through a
+         * parameter whose argument names one AND whose value the callee's
+         * result may view (callee_param_result_may_view: its body hands the
+         * parameter back bare, or reaches it through inline C or a callee
+         * it cannot see).  A constructor keeps its arguments; a closure, an
+         * indirect or dictionary call is not looked into. */
+        /* A constructor keeps its arguments: it views a capture exactly
+         * when one of them may (the eleventh narrowing; `(Some (peek w))`
+         * holds a number). */
+        if (x->as.call_.ctor && !x->as.call_.fn_expr && !x->as.call_.dict_arg) {
+            for (uint32_t i = 0; i < x->as.call_.n_args; i++)
+                if (crv_arg_may_view(x->as.call_.args[i], c, depth))
+                    return true;
+            return false;
+        }
+        const Binding *fb = x->as.call_.fn_binding;
+        if (!fb || x->as.call_.fn_expr || x->as.call_.dict_arg ||
+            x->as.call_.ctor || fb->closure_fn_binding || fb->is_param ||
+            !fb->is_global || fb->type.kind != TY_FN)
+            return expr_mentions_capture(x, c) || crv_mentions_local(x);
+        for (uint32_t i = 0; i < x->as.call_.n_args; i++) {
+            /* An argument whose value cannot view a capture (a number, a
+             * literal, a parameter, a local bound to one, a call that keeps
+             * nothing of one) hands the callee nothing to return. */
+            if (!crv_arg_may_view(x->as.call_.args[i], c, depth)) continue;
+            if (callee_param_result_may_view(fb, i)) return true;
+        }
+        return false;
+    }
     default:
         return true;
     }
@@ -3419,11 +3649,67 @@ bool closure_env_drop_ok_under_scalar_result(const struct Closure *c) {
         /* sum-closure-payload-never-dropped item 4: a non-scalar result is
          * as safe when nothing the body can return was reached from a
          * capture (closure_result_may_view_capture). */
+        g_crv_n = 0;
         if (!c->fn->body || closure_result_may_view_capture(c->fn->body, c, 0))
             return false;
         break;
     }
     return !closure_body_inline_c_touches_env(c);
+}
+
+/* closure-returning-affine-capture-drops-it-twice: can a value of type `t`
+ * OWN nothing that needs releasing -- is it numbers, strings, and sums or
+ * records of those, all the way down?  Such a result cannot BE (or hold) a
+ * Drop-instance or closure capture, whatever expression produced it, so an
+ * env whose glue releases one may still be dropped under it.  Anything this
+ * cannot see through -- an opaque or substructural type, a fn, a pointer,
+ * `any`, a bare type variable -- answers no.  (Whether the result may point
+ * INTO a capture's memory is a different question: the caller's inline-C
+ * gate, and closure_result_may_view_capture.) */
+static bool plain_data_kind(TypeKind k) {
+    switch (k) {
+    case TY_INT: case TY_INT64: case TY_FLOAT: case TY_FLOAT64: case TY_FLOAT32:
+    case TY_BOOL: case TY_NIL: case TY_INT8: case TY_INT16: case TY_INT32:
+    case TY_UINT8: case TY_UINT16: case TY_UINT32: case TY_UINT64: case TY_CSTR:
+        return true;
+    default:
+        return false;
+    }
+}
+static bool type_is_plain_data_d(const Type *t, const AdtDef **seen, int n_seen) {
+    if (!t) return false;
+    if (plain_data_kind(t->kind)) return true;
+    if (t->kind == TY_APP)
+        return t->as.app.fn && t->as.app.arg &&
+               type_is_plain_data_d(t->as.app.fn, seen, n_seen) &&
+               type_is_plain_data_d(t->as.app.arg, seen, n_seen);
+    if (t->kind != TY_ADT) return false;
+    const AdtDef *d = t->as.adt_.def;
+    if (!d || d->is_linear || d->is_affine || d->needs_drop_glue) return false;
+    for (int i = 0; i < n_seen; i++)
+        if (seen[i] == d) return true;      /* a recursive mention of itself */
+    if (n_seen >= 8) return false;
+    seen[n_seen++] = d;
+    for (uint32_t ci = 0; ci < d->n_ctors; ci++) {
+        const CtorDef *cd = d->ctors[ci];
+        if (!cd) return false;
+        for (uint32_t fi = 0; fi < cd->n_fields; fi++) {
+            const CtorField *f = &cd->fields[fi];
+            if (f->full_type) {
+                /* A type parameter: what fills it is an argument of the
+                 * application, checked there. */
+                if (f->full_type->kind == TY_TYVAR) continue;
+                if (!type_is_plain_data_d(f->full_type, seen, n_seen)) return false;
+            } else if (!plain_data_kind(f->kind)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+bool type_is_plain_data(const Type *t) {
+    const AdtDef *seen[8];
+    return type_is_plain_data_d(t, seen, 0);
 }
 
 /* dynamic-returned-closure-env-is-never-freed: does `x` evaluate to an `any`
@@ -3593,6 +3879,40 @@ static bool bc_unmodelled(const Expr *e, const Binding *b) {
     return true;
 }
 
+/* byval-spine-drop-past-early-exit (a local captured by a lambda): a
+ * lambda bound in the local's scope that captures it holds a copy of its
+ * header -- the boxes are shared -- and its env glue frees none of them.  So
+ * the capture keeps nothing of the spine past the scope when the lambda's
+ * body keeps nothing of it (the walk, with the lambda's own result position
+ * confined only for a non-pointer result) and the lambda itself never leaves
+ * the scope: every later use in `rest` is a call, which
+ * closure_binding_escapes reads as an invocation.  Inline C in the body, a
+ * shift receiver and an effect payload are refused. */
+static bool box_uses_confined(const Expr *e, const Binding *b, bool confined);
+static const struct Closure *bc_init_closure(const Expr *init) {
+    while (init && (init->kind == EX_ASCRIBE || init->kind == EX_FN_TO_FAT))
+        init = init->kind == EX_ASCRIBE ? init->as.ascribe_.inner
+                                        : init->as.fn_to_fat_.inner;
+    return (init && init->kind == EX_CLOSURE) ? init->as.closure_.closure : NULL;
+}
+static bool bc_closure_captures_b(const struct Closure *cl, const Binding *b) {
+    for (uint32_t i = 0; i < cl->n_captures; i++)
+        if (cl->captures[i] && bc_is_b(cl->captures[i], b)) return true;
+    return false;
+}
+static bool bc_capturing_closure_ok(const struct Closure *cl, const Binding *lb,
+                                    const Binding *b, const Expr *const *rest,
+                                    uint32_t n_rest) {
+    if (!cl || !lb || !cl->fn || !cl->fn->body) return false;
+    if (cl->is_shift_receiver || cl->is_effect_payload) return false;
+    if (expr_subtree_has_inline_c(cl->fn->body)) return false;
+    bool rscalar = !bc_kind_can_alias(cl->fn->return_type.kind);
+    if (!box_uses_confined(cl->fn->body, b, rscalar)) return false;
+    for (uint32_t k = 0; k < n_rest; k++)
+        if (rest[k] && closure_binding_escapes(rest[k], lb)) return false;
+    return true;
+}
+
 static bool box_uses_confined(const Expr *e, const Binding *b, bool confined) {
     if (!e) return true;
     switch (e->kind) {
@@ -3712,6 +4032,24 @@ static bool box_uses_confined(const Expr *e, const Binding *b, bool confined) {
         case EX_RETURN:
             if (!g_bc_strict_handoff) return bc_unmodelled(e, b);
             return box_uses_confined(e->as.return_.value, b, /*confined=*/false);
+        /* byval-spine-drop-past-early-exit (a body with a loop): a `while`
+         * discards its condition's and body's values, so both are confined;
+         * a `set!` keeps its value in the target, which outlives the
+         * expression -- confined only when the target is a non-pointer
+         * scalar.  Assigning `b` itself (or an alias) is refused: the spine
+         * the scope frees would no longer be the one it built.  Strict mode
+         * only, as `return` above. */
+        case EX_WHILE:
+            if (!g_bc_strict_handoff) return bc_unmodelled(e, b);
+            return box_uses_confined(e->as.while_.cond, b, /*confined=*/true) &&
+                   box_uses_confined(e->as.while_.body, b, /*confined=*/true);
+        case EX_SET: {
+            if (!g_bc_strict_handoff) return bc_unmodelled(e, b);
+            const Binding *t = e->as.set_.target;
+            if (!t || bc_is_b(t, b)) return false;
+            return box_uses_confined(e->as.set_.value, b,
+                                     !bc_kind_can_alias(t->type.kind));
+        }
         case EX_DYN_CALL:
             if (!box_uses_confined(e->as.dyn_call_.fn, b, /*confined=*/false))
                 return false;
@@ -3768,6 +4106,25 @@ static bool box_uses_confined(const Expr *e, const Binding *b, bool confined) {
             for (uint32_t i = 0; i < e->as.let_.n; i++) {
                 const Expr *init = e->as.let_.bindings[i].init;
                 const Binding *lb = e->as.let_.bindings[i].binding;
+                /* byval-spine-drop-past-early-exit: a lambda capturing `b`
+                 * that stays in this let (bc_capturing_closure_ok). */
+                const struct Closure *icl = g_bc_strict_handoff && e->kind == EX_LET
+                                            ? bc_init_closure(init) : NULL;
+                if (icl && bc_closure_captures_b(icl, b)) {
+                    const Expr *rest[64];
+                    uint32_t nr = 0;
+                    bool fits = true;
+                    for (uint32_t j = i + 1; j < e->as.let_.n; j++) {
+                        if (nr == 63) { fits = false; break; }
+                        rest[nr++] = e->as.let_.bindings[j].init;
+                    }
+                    rest[nr++] = e->as.let_.body;
+                    if (!fits || !bc_capturing_closure_ok(icl, lb, b, rest, nr)) {
+                        g_bc_n_alias = saved_n;
+                        return false;
+                    }
+                    continue;
+                }
                 if (g_bc_strict_handoff && lb && bc_kind_can_alias(lb->type.kind) &&
                     (g_bc_root_unowned || bc_call_result_aliases_b(init, b))) {
                     if (!box_uses_confined(init, b, /*confined=*/true)) {
@@ -3893,6 +4250,30 @@ bool localowned_binding_is_confined(const Expr *body, const Binding *b,
     g_bc_n_alias = 0;
     g_bc_alias_overflow = false;
     bool r = box_uses_confined(body, b, /*confined=*/result_cannot_carry);
+    if (g_bc_alias_overflow) r = false;
+    g_bc_strict_handoff = false;
+    g_bc_root_unowned = false;
+    g_bc_n_alias = 0;
+    g_bc_alias_overflow = false;
+    return r;
+}
+
+/* byval-spine-drop-past-early-exit: a let's later init that is a lambda
+ * capturing the local `b`, for the sibling-init walk in elab_forms.c
+ * (localowned_scope_confined).  `rest` is the lambda binding's scope: the
+ * inits after it and the let's body. */
+bool localowned_capturing_closure_confined(const Expr *init, const Binding *lb,
+                                           const Binding *b,
+                                           const Expr *const *rest,
+                                           uint32_t n_rest) {
+    const struct Closure *cl = bc_init_closure(init);
+    if (!cl || !b) return false;
+    g_bc_strict_handoff = true;
+    g_bc_root_unowned = b->is_borrow;
+    g_bc_n_alias = 0;
+    g_bc_alias_overflow = false;
+    bool r = bc_closure_captures_b(cl, b) &&
+             bc_capturing_closure_ok(cl, lb, b, rest, n_rest);
     if (g_bc_alias_overflow) r = false;
     g_bc_strict_handoff = false;
     g_bc_root_unowned = false;
@@ -9947,6 +10328,9 @@ static OwnFn      *g_own_fns;
 static uint32_t    g_own_n;
 static OwnMap      g_own_fn_ix;     /* fn Binding -> index into g_own_fns */
 static OwnMap      g_own_set;       /* let-locals / binders proven owned */
+static OwnMap      g_own_captured;  /* locals some lambda captures: never owners */
+static OwnMap      g_own_bdepth;    /* local -> the loop depth it is bound at, +1 */
+static uint32_t    g_own_loop_depth;/* `while`s around the node being walked */
 static OwnFn      *g_own_cur;       /* function whose body is being walked */
 static bool        g_own_changed;
 
@@ -9987,6 +10371,41 @@ static const Expr *own_peel(const Expr *e) {
     return e;
 }
 
+/* byval-spine-drop-past-early-exit (found while narrowing it): a local a
+ * lambda captures is copied into the lambda's env, boxes shared, and the
+ * lambda may run any number of times -- so no use of it, inside or outside
+ * the lambda, consumes the spine.  Read as an owner, a `match` on it inside
+ * `(fn [] (llen (match xs (Cons h t) t ...)))` freed the copy of `t` as a
+ * lent temporary on every call, and the second call read it freed. */
+static bool own_collect_captures_cb(const Expr *c, void *ud);
+static void own_collect_captures(const Expr *e) {
+    if (!e) return;
+    switch (e->kind) {
+        case EX_CLOSURE:
+            if (e->as.closure_.closure) {
+                const struct Closure *cl = e->as.closure_.closure;
+                for (uint32_t i = 0; i < cl->n_captures; i++)
+                    if (cl->captures[i]) own_map_put(&g_own_captured, cl->captures[i], 1);
+                if (cl->fn) own_collect_captures(cl->fn->body);
+            }
+            return;
+        case EX_FN:
+            if (e->as.fn_.fn) own_collect_captures(e->as.fn_.fn->body);
+            return;
+        case EX_FN_DEF:
+            if (e->as.fn_def_.fn) own_collect_captures(e->as.fn_def_.fn->body);
+            return;
+        default:
+            cps_visit_children(e, own_collect_captures_cb, NULL);
+            return;
+    }
+}
+static bool own_collect_captures_cb(const Expr *c, void *ud) {
+    (void)ud;
+    own_collect_captures(c);
+    return false;
+}
+
 static bool own_expr(const Expr *e) {
     e = own_peel(e);
     if (!e) return false;
@@ -9994,6 +10413,7 @@ static bool own_expr(const Expr *e) {
         case EX_VAR: {
             const Binding *b = e->as.var.binding;
             if (!b || b->is_global || b->is_borrow) return false;
+            if (own_map_get(&g_own_captured, b, NULL)) return false;
             if (own_map_get(&g_own_set, b, NULL)) return true;
             if (g_own_cur) {
                 int i = own_param_index(g_own_cur->fd, b);
@@ -10044,11 +10464,14 @@ static bool own_walk_cb(const Expr *c, void *ud) { (void)ud; own_walk(c); return
 static void own_walk_nested_fn(const FnDef *fd) {
     if (!fd || !fd->body) return;
     OwnFn *saved = g_own_cur;
+    uint32_t saved_depth = g_own_loop_depth;
     /* A nested fn's own params are called through a value: never owned. */
     g_own_cur = fd->binding ? own_fn_for(fd->binding) : NULL;
     if (g_own_cur && g_own_cur->fd != fd) g_own_cur = NULL;
+    g_own_loop_depth = 0;
     own_walk(fd->body);
     g_own_cur = saved;
+    g_own_loop_depth = saved_depth;
 }
 
 static void own_walk(const Expr *e) {
@@ -10065,6 +10488,10 @@ static void own_walk(const Expr *e) {
                 const Expr *init = e->as.let_.bindings[i].init;
                 own_walk(init);
                 const Binding *lb = e->as.let_.bindings[i].binding;
+                if (lb) own_map_put(&g_own_bdepth, lb, g_own_loop_depth + 1);
+                /* A captured local still owns its spine at its scope's exit
+                 * (the lambda's env glue frees none of it); own_expr is what
+                 * refuses to hand that ownership on. */
                 if (lb && emit_own_adt_of(lb->type) && own_expr(init))
                     own_map_put(&g_own_set, lb, 1);
             }
@@ -10074,14 +10501,49 @@ static void own_walk(const Expr *e) {
             const Expr *sc = e->as.match_.scrutinee;
             own_walk(sc);
             bool os = sc && emit_own_adt_of(sc->type) && own_expr(sc);
+            /* byval-spine-drop-past-early-exit (found while narrowing it): a
+             * local whose scope frees its spine (drops_local_owned) still
+             * owns it after the match, so the binders are views into it, not
+             * owners.  Read as owners, `(llen (match xs (Cons h t) t ...))`
+             * freed the copy of `t` as a lent temporary -- `xs`'s third box
+             * with it -- and a later `(llen xs)` read it freed (ASan
+             * heap-use-after-free), then `xs`'s drop freed it again. */
+            {
+                const Expr *scp = own_peel(sc);
+                if (os && scp && scp->kind == EX_VAR && scp->as.var.binding &&
+                    scp->as.var.binding->drops_local_owned)
+                    os = false;
+                /* Nor does a match inside a `while` that the local was bound
+                 * outside of: every turn matches the same spine, and the
+                 * first turn's binders, read as owners, freed what the next
+                 * turn reads (`(while ... (llen (match xs (Cons h t) t
+                 * ...)))`: heap-use-after-free on the second turn).  A
+                 * parameter is bound at depth 0. */
+                if (os && scp && scp->kind == EX_VAR && scp->as.var.binding &&
+                    g_own_loop_depth > 0) {
+                    uint32_t bd = 0;
+                    (void)own_map_get(&g_own_bdepth, scp->as.var.binding, &bd);
+                    if (bd == 0 || bd - 1 < g_own_loop_depth) os = false;
+                }
+            }
             for (uint32_t i = 0; i < e->as.match_.n_arms; i++) {
                 const MatchArm *arm = &e->as.match_.arms[i];
+                {
+                    const MatchPattern *pt = &arm->pattern;
+                    for (uint32_t j = 0; j < pt->n_bindings; j++)
+                        if (pt->bindings[j])
+                            own_map_put(&g_own_bdepth, pt->bindings[j], g_own_loop_depth + 1);
+                    if (pt->is_var && pt->var_binding)
+                        own_map_put(&g_own_bdepth, pt->var_binding, g_own_loop_depth + 1);
+                }
                 if (os) {
                     const MatchPattern *pt = &arm->pattern;
                     for (uint32_t j = 0; j < pt->n_bindings; j++)
-                        if (pt->bindings[j] && emit_own_adt_of(pt->bindings[j]->type))
+                        if (pt->bindings[j] && emit_own_adt_of(pt->bindings[j]->type) &&
+                            !own_map_get(&g_own_captured, pt->bindings[j], NULL))
                             own_map_put(&g_own_set, pt->bindings[j], 1);
-                    if (pt->is_var && pt->var_binding)
+                    if (pt->is_var && pt->var_binding &&
+                        !own_map_get(&g_own_captured, pt->var_binding, NULL))
                         own_map_put(&g_own_set, pt->var_binding, 1);
                 }
                 own_walk(arm->guard);
@@ -10131,6 +10593,11 @@ static void own_walk(const Expr *e) {
         case EX_FN_DEF:
             own_walk_nested_fn(e->as.fn_def_.fn);
             return;
+        case EX_WHILE:
+            g_own_loop_depth++;
+            cps_visit_children(e, own_walk_cb, NULL);
+            g_own_loop_depth--;
+            return;
         default:
             cps_visit_children(e, own_walk_cb, NULL);
             return;
@@ -10142,11 +10609,15 @@ static void own_compute(EmitCtx *ctx, const Expr *prog) {
     free(g_own_fns); g_own_fns = NULL; g_own_n = 0;
     own_map_free(&g_own_fn_ix);
     own_map_free(&g_own_set);
+    own_map_free(&g_own_captured);
+    own_map_free(&g_own_bdepth);
+    g_own_loop_depth = 0;
     g_own_prog = prog;
     if (!prog || prog->kind != EX_PROGRAM) return;
 
     uint32_t np = 0;
     const Expr **items = flatten_program_items(prog, &np);
+    for (uint32_t i = 0; i < np; i++) own_collect_captures(items[i]);
     g_own_fns = (OwnFn *)calloc(np ? np : 1, sizeof(OwnFn));
     for (uint32_t i = 0; i < np; i++) {
         const Expr *it = items[i];
@@ -10410,6 +10881,155 @@ static bool own_moved_once(const Expr *e, const Binding *b, bool top) {
     }
 }
 
+/* byval-spine-drop-past-early-exit (the aliasing shape, a by-value field):
+ * the same discharge for an owned LET local that one `match` consumes.
+ *
+ *     (let [xs (Cons i (Cons 7 (Nil)))]
+ *       (drive (+ i 1) n (match xs (Cons h t) t (Nil) xs)))
+ *
+ * The scope-exit spine drop refuses `xs` -- `t` leaves, and with it the cells
+ * past the first box -- and nothing else freed it, so the box `t`'s contents
+ * were copied out of leaked once per turn.  That box is exactly what the arm
+ * discharge frees for an owned parameter (SHALLOW: moved out once), so a let
+ * local qualifies when, as for the parameter, the match is the one consumer:
+ *   - the local owns its spine (built fresh: emit_own_binding_owned) and its
+ *     scope does not free it (no drops_local_owned);
+ *   - every other use of it is inside an arm whose constructor has no
+ *     recursive field (no discharge runs on that path, so a whole `xs`
+ *     handed on there owns what it always did);
+ *   - the match runs at most once per evaluation of the scope: reached only
+ *     through calls, ifs, dos, lets and matches, never a loop or a lambda;
+ *   - and nothing in the scope can capture a continuation (no control form,
+ *     no indirect or effectful call), which a multi-shot resume would use to
+ *     run the match -- and free the box -- twice. */
+typedef struct { const Binding *b; const Expr *let; uint32_t idx; } OwnLetFind;
+static bool own_find_let_cb(const Expr *x, void *ud) {
+    OwnLetFind *u = (OwnLetFind *)ud;
+    if (u->let) return true;
+    if (x->kind == EX_LET) {
+        for (uint32_t i = 0; i < x->as.let_.n; i++)
+            if (x->as.let_.bindings[i].binding == u->b) {
+                u->let = x;
+                u->idx = i;
+                return true;
+            }
+    }
+    return cps_visit_children(x, own_find_let_cb, ud);
+}
+
+/* 0: `m` is not under `e`; 1: it is, once, reached only through forms that
+ * evaluate each operand at most once; 2: anything else. */
+typedef struct { const Expr *m; int r; } OwnOnce;
+static int own_once_path(const Expr *e, const Expr *m);
+static bool own_once_cb(const Expr *c, void *ud) {
+    OwnOnce *u = (OwnOnce *)ud;
+    int r = own_once_path(c, u->m);
+    if (r) u->r = (u->r || r == 2) ? 2 : 1;
+    return u->r == 2;
+}
+static bool own_contains_cb(const Expr *c, void *ud) {
+    OwnOnce *u = (OwnOnce *)ud;
+    if (c == u->m || own_once_path(c, u->m)) { u->r = 2; return true; }
+    return false;
+}
+static int own_once_path(const Expr *e, const Expr *m) {
+    if (!e) return 0;
+    if (e == m) return 1;
+    OwnOnce u = { m, 0 };
+    switch (e->kind) {
+        case EX_CALL: case EX_BUILTIN: case EX_IF: case EX_DO: case EX_LET:
+        case EX_MATCH: case EX_ASCRIBE: case EX_CAST:
+            cps_visit_children(e, own_once_cb, &u);
+            return u.r;
+        default:
+            cps_visit_children(e, own_contains_cb, &u);
+            return u.r;
+    }
+}
+
+typedef struct { bool bad; } OwnCtlScan;
+static bool own_ctl_cb(const Expr *x, void *ud) {
+    OwnCtlScan *u = (OwnCtlScan *)ud;
+    switch (x->kind) {
+        case EX_PERFORM: case EX_HANDLE: case EX_HANDLER_LIT: case EX_WITH_HANDLER:
+        case EX_SHIFT: case EX_SHIFT0: case EX_RESET: case EX_RESUME:
+        case EX_CALLCC: case EX_CLONEABLE_RESET: case EX_CLONEABLE_SHIFT:
+        case EX_SERIAL_RESET: case EX_SERIAL_SHIFT: case EX_AWAIT:
+        case EX_DYN_CALL: case EX_DYN_METHOD:
+            u->bad = true;
+            return true;
+        case EX_CALL:
+            if (!x->as.call_.ctor) {
+                const Binding *fb = x->as.call_.fn_binding;
+                if (x->as.call_.fn_expr || !fb || fb->type.kind != TY_FN ||
+                    !effect_row_is_empty(fb->type.as.fn.effect_row)) {
+                    u->bad = true;
+                    return true;
+                }
+            }
+            break;
+        case EX_BUILTIN: {
+            /* The continuation primitives (`tur_cloneable_cont_resume`,
+             * `tur_escape_resume`, ...) are control too. */
+            const char *bn = x->as.builtin.spec ? x->as.builtin.spec->name : NULL;
+            if (!bn || strncmp(bn, "tur_", 4) == 0 || strncmp(bn, "__tur_", 6) == 0) {
+                u->bad = true;
+                return true;
+            }
+            break;
+        }
+        case EX_CLOSURE: case EX_FN: case EX_FN_DEF:
+            return false;   /* runs only when called, and a call is checked */
+        default:
+            break;
+    }
+    return cps_visit_children(x, own_ctl_cb, ud);
+}
+
+static bool own_let_match_discharges(EmitCtx *ctx, const FnDef *fd, const Expr *m,
+                                     const Binding *xs) {
+    if (!xs || xs->is_param || xs->is_global || xs->is_borrow ||
+        xs->drops_local_owned)
+        return false;
+    if (!emit_own_binding_owned(ctx, xs)) return false;
+    if (own_map_get(&g_own_captured, xs, NULL)) return false;
+    OwnLetFind lf = { xs, NULL, 0 };
+    own_find_let_cb(fd->body, &lf);
+    const Expr *let = lf.let;
+    if (!let) return false;
+    uint32_t n = let->as.let_.n;
+    /* The match, once, in the scope after the binding. */
+    int where = 0;
+    for (uint32_t j = lf.idx + 1; j <= n; j++) {
+        const Expr *piece = j < n ? let->as.let_.bindings[j].init : let->as.let_.body;
+        int r = own_once_path(piece, m);
+        if (r == 2 || (r && where)) return false;
+        if (r) where = 1;
+    }
+    if (!where) return false;
+    /* Every use but the scrutinee in an arm that discharges nothing. */
+    uint32_t total = 0;
+    for (uint32_t j = lf.idx + 1; j <= n; j++)
+        total += own_uses(j < n ? let->as.let_.bindings[j].init : let->as.let_.body, xs);
+    uint32_t safe = 1;   /* the scrutinee */
+    for (uint32_t a = 0; a < m->as.match_.n_arms; a++) {
+        const MatchArm *arm = &m->as.match_.arms[a];
+        const CtorDef *ctor = arm->pattern.ctor;
+        if (!ctor) continue;
+        bool rec = false;
+        for (uint32_t fi = 0; fi < ctor->n_fields && !rec; fi++)
+            rec = ctor->fields[fi].drop_inner_def == ctor->adt;
+        if (rec) continue;
+        safe += own_uses(arm->body, xs) + own_uses(arm->guard, xs);
+    }
+    if (total != safe) return false;
+    /* No continuation captured in the scope. */
+    OwnCtlScan cs = { false };
+    for (uint32_t j = lf.idx + 1; j <= n && !cs.bad; j++)
+        own_ctl_cb(j < n ? let->as.let_.bindings[j].init : let->as.let_.body, &cs);
+    return !cs.bad;
+}
+
 bool emit_own_match_discharges(EmitCtx *ctx, const Expr *m) {
     if (!ctx || !m || m->kind != EX_MATCH || !ctx->own_cur_fn) return false;
     if (getenv("TUR_NO_OWN_DISCHARGE")) return false;
@@ -10419,7 +11039,8 @@ bool emit_own_match_discharges(EmitCtx *ctx, const Expr *m) {
     const Binding *p = sc->as.var.binding;
     if (!emit_own_adt_of(p->type)) return false;
     int pi = own_param_index(fd, p);
-    if (pi < 0 || !emit_own_param_owned(ctx, fd, (uint32_t)pi)) return false;
+    if (pi < 0) return own_let_match_discharges(ctx, fd, m, p);
+    if (!emit_own_param_owned(ctx, fd, (uint32_t)pi)) return false;
     if (!own_on_spine(fd->body, m)) return false;
     return own_uses(fd->body, p) == 1;
 }

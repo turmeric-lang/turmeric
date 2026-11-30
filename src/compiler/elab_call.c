@@ -3663,6 +3663,17 @@ static bool borrow_param_result_may_view(const Binding *fb, uint32_t pi, int dep
     return may;
 }
 
+/* async-capturing-body-env-never-freed: the same question for the emitter's
+ * closure-result walk -- may the result of a call to `fb` view what its
+ * parameter `pi` was given?  The callee's body answers, as above (a bare use,
+ * inline C, an unknown callee: "it may").  The CALL's own type is the
+ * caller's to check: the declared result KIND is not, since a carrier sum
+ * (`some`'s `(Option A)`) reads as a plain integer there. */
+bool callee_param_result_may_view(const Binding *fb, uint32_t pi) {
+    if (!fb || fb->type.kind != TY_FN) return true;
+    return borrow_param_result_may_view(fb, pi, 0);
+}
+
 static Expr *hoist_borrowed_closure_args(Elab *e, Expr *call, Span span) {
     if (!call || call->kind != EX_CALL) return call;
     const Binding *fb = call->as.call_.fn_binding;
@@ -8281,6 +8292,9 @@ static Expr *elab_partial_apply(Elab *e, const Form *call, Binding *fn_binding,
     struct Closure *pap_closure = (struct Closure *)arena_alloc(e->arena, sizeof(struct Closure));
     pap_closure->fn = pap_fd;
     pap_closure->owned_capture_mask = 0;   /* arena mem is not zeroed */
+    pap_closure->emit_state = (struct ClosureEmitState *)arena_alloc(e->arena, sizeof(struct ClosureEmitState));
+    pap_closure->emit_state->spawn_shared = false;
+    pap_closure->emit_state->alloc_emitted = false;
     pap_closure->captures = pap_captures;
     pap_closure->n_captures = (uint8_t)n_pap_captures;
     pap_closure->env_name = pap_env_sym;
@@ -12841,8 +12855,27 @@ static Expr *elab_call_fn_inner(Elab *e, const Form *call, Binding *fn_binding) 
                             (fn_binding->nonretain_ptr_param_mask & (1u << i)) &&
                             effect_row_is_empty(fn_type.as.fn.effect_row) &&
                             elab_byval_localowned_adt(arg_b2->type) != NULL;
+                /* byval-adt-lend-across-mutual-recursion: a callee not
+                 * inferred yet -- a forward reference inside a cycle, which
+                 * fwd_gen_order cannot put first -- or one whose ADT bits wait
+                 * on such a callee (adt_mask_pending) may still turn out to
+                 * lend.  Its mask is final at the end of the program, so the
+                 * move is decided there (elab_adt_lend_resolve_pending). */
+                bool tentative = !lend && fn_binding &&
+                                 (!fn_binding->nonretain_inferred ||
+                                  fn_binding->adt_mask_pending) &&
+                                 !fn_binding->closure_fn_binding &&
+                                 !fn_binding->is_param && fn_binding->is_global &&
+                                 !fn_binding->is_extern_c &&
+                                 !fn_binding->is_instance_method &&
+                                 !arg_b2->is_param &&
+                                 i < 32 && fn_type.kind == TY_FN &&
+                                 elab_byval_localowned_adt(arg_b2->type) != NULL;
                 if (lend)
                     binding_mark_lent(arg_b2, args[i]->span);
+                else if (tentative)
+                    elab_adt_lend_note_move(e, arg_b2, fn_binding, i,
+                                            args[i]->span);
                 else
                     binding_mark_moved(arg_b2, args[i]->span);
             }
@@ -14250,6 +14283,9 @@ static bool convert_mapper_to_dict_closure(Elab *e, Expr *pw, FnDef *M,
     struct Closure *clo = (struct Closure *)arena_alloc(e->arena, sizeof(struct Closure));
     clo->fn = M;
     clo->fat_captures_borrowed = false;   /* arena mem is not zeroed */
+    clo->emit_state = (struct ClosureEmitState *)arena_alloc(e->arena, sizeof(struct ClosureEmitState));
+    clo->emit_state->spawn_shared = false;
+    clo->emit_state->alloc_emitted = false;
     clo->owned_capture_mask = 0;
     Binding **caps = (Binding **)arena_alloc(e->arena, n_cap * sizeof(Binding *));
     for (uint8_t k = 0; k < n_cap; k++) caps[k] = cap_dicts[k];

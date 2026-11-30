@@ -1,0 +1,76 @@
+;; byval-spine-drop-past-early-exit, the aliasing shape with a by-value field:
+;; a let local whose spine is handed on through a match binder.
+;;
+;;   drive    -- the report's loop, typed: each turn hands `t` (a copy of the
+;;               second cell, whose own tail is the third box) to the next.
+;;               The scope-exit drop is refused -- `t` leaves -- and the box
+;;               `t` was copied out of leaked once per turn (24 B, 50 turns).
+;;               The match is the local's one consumer, so its arm frees that
+;;               box after the copy, as it does for an owned parameter
+;;               (emit_own_match_discharges, own_let_match_discharges);
+;;   rewrap   -- the binder goes into a SIBLING binding's constructor.  The
+;;               scope-exit drop's alias walk read only the let body, so `xs`
+;;               and `ys` both freed the cells they share: a heap
+;;               use-after-free in drop_glue.  The walk covers the later
+;;               inits now (localowned_scope_confined), and the arm discharge
+;;               frees `xs`'s first box instead;
+;;   head-only -- the tail unused: the arm frees the whole sub-spine;
+;;   after    -- `xs` is read after the match, so the match must not consume
+;;               it.  The let's own drop frees `xs` -- and the provenance walk
+;;               read the binder `t` as an owner anyway, so the copy of it lent
+;;               to `llen` was freed as a temporary, third box included, and
+;;               `(llen xs)` read it freed (heap-use-after-free, before this
+;;               change too).  A match on a local whose scope drops it makes
+;;               no owners now.
+;;
+;; byval-spine-drop-let-match-repeated has the shapes whose match runs more
+;; than once (a lambda, a `while`).  Leak-checked.
+;;
+;; Expected output:
+;;   7
+;;   1150
+;;   45
+;;   3
+
+(defdata Lst [] (Cons [hd : int tl : Lst]) (Nil))
+
+(defn llen [xs : Lst] : int
+  (match xs
+    (Cons h t) (+ 1 (llen t))
+    (Nil)      0))
+
+(defn sum [xs : Lst] : int
+  (match xs
+    (Cons h t) (+ h (sum t))
+    (Nil)      0))
+
+(defn drive [i : int n : int carry : Lst] : int
+  (if (= i n)
+    (match carry (Cons h t) h (Nil) 0)
+    (let [xs (Cons i (Cons 7 (Nil)))]
+      (drive (+ i 1) n (match xs (Cons h t) t (Nil) xs)))))
+
+(defn rewrap [i : int n : int acc : int] : int
+  (if (= i n)
+    acc
+    (let [xs (Cons i (Cons 7 (Cons 8 (Nil))))
+          ys (match xs (Cons h t) (Cons 100 t) (Nil) (Nil))]
+      (rewrap (+ i 1) n (+ acc (sum ys))))))
+
+(defn head-only [i : int n : int acc : int] : int
+  (if (= i n)
+    acc
+    (let [xs (Cons i (Cons 7 (Cons 8 (Nil))))]
+      (head-only (+ i 1) n (+ acc (match xs (Cons h t) h (Nil) 0))))))
+
+(defn after [i : int] : int
+  (let [xs (Cons i (Cons 7 (Nil)))
+        a  (llen (match xs (Cons h t) t (Nil) (Nil)))]
+    (+ a (llen xs))))
+
+(defn main [] : int
+  (println (drive 0 50 (Nil)))
+  (println (rewrap 0 10 0))
+  (println (head-only 0 10 0))
+  (println (after 3))
+  0)

@@ -1,0 +1,51 @@
+;; byval-spine-drop-past-early-exit: the counter-cases to
+;; byval-spine-drop-let-match-discharge -- a `match` on a let local that runs
+;; more than once must not consume the local's spine.
+;;
+;;   twice  -- the match is inside a lambda called twice.  The lambda's env
+;;             holds a copy of `xs` (boxes shared), and the provenance walk
+;;             read the binder `t` as an owner, so each call freed the copy
+;;             of `t` it lent to `llen`: the second call read it freed
+;;             (heap-use-after-free).  A local a lambda captures never hands
+;;             ownership on now.
+;;   looped -- the match is inside a `while`; the first turn freed what the
+;;             second read, the same way.  A match inside a loop the local
+;;             was bound outside of makes no owners now.
+;;
+;; And the scope-exit drop frees both spines now.  The strict alias walk
+;; models a `while` (its condition and body are discarded values) and a
+;; `set!` (confined only into a non-pointer scalar), and admits a lambda
+;; bound in the scope that captures the local, keeps nothing of it, and is
+;; only ever called (bc_capturing_closure_ok); the lambda's env glue frees
+;; none of the shared boxes.  Leak-checked: 96 B in 4 allocations kept
+;; before, none now, and no use-after-free.
+;;
+;; Expected output:
+;;   2
+;;   3
+
+(defdata Lst [] (Cons [hd : int tl : Lst]) (Nil))
+
+(defn llen [xs : Lst] : int
+  (match xs
+    (Cons h t) (+ 1 (llen t))
+    (Nil)      0))
+
+(defn twice [i : int] : int
+  (let [xs (Cons i (Cons 7 (Nil)))
+        f  (fn [] : int (llen (match xs (Cons h t) t (Nil) (Nil))))]
+    (+ (f) (f))))
+
+(defn looped [i : int] : int
+  (let [xs     (Cons i (Cons 7 (Nil)))
+        ^mut k 0
+        ^mut s 0]
+    (while (< k 3)
+      (set! s (+ s (llen (match xs (Cons h t) t (Nil) (Nil)))))
+      (set! k (+ k 1)))
+    s))
+
+(defn main [] : int
+  (println (twice 3))
+  (println (looped 3))
+  0)

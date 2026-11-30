@@ -1,0 +1,117 @@
+;; closure-returning-affine-capture-drops-it-twice (its gate, kept narrow): a
+;; let-bound lambda with a Drop-instance capture whose result is plain data.
+;; The gate that stops the let dropping a capture the result may BE asks the
+;; syntactic walk first (closure_result_may_view_capture), and that walk gives
+;; up on a call through a value, a class method, an inline-C callee and a
+;; field read.  As first written the gate believed it, so each of these kept
+;; its env and never released `w` (the live count climbed by one a call),
+;; where the let had freed them before.  A result whose TYPE can own nothing
+;; releasable -- `(Option int)`, a cstr -- is not the capture, whatever the
+;; walk makes of the expression (type_is_plain_data), so these are freed.
+;;
+;; Leak-checked, with the live count after each.
+;;
+;; Expected output:
+;;   5
+;;   0
+;;   an-int
+;;   0
+;;   pos
+;;   0
+;;   r
+;;   0
+(defn cur-cell [fresh : bool] : ptr<void>
+  ```c
+  static void *g = NULL;
+  if (fresh) { g = tur_future_new(); }
+  return g;
+  ```)
+(defn pending? [f : ptr<void>] : bool
+  ```c
+  return ((TurFuture *)f)->status == FUTURE_PENDING;
+  ```)
+(defn fulfill-future [f : ptr<void> v : int] : nil
+  ```c
+  tur_future_fulfill((TurFuture *)f, (int64_t)v);
+  ```)
+(defn future-value [f : ptr<void>] : int
+  ```c
+  return (int64_t)tur_future_get((TurFuture *)f);
+  ```)
+(defn free-future [f : ptr<void>] : nil
+  ```c
+  tur_future_free((TurFuture *)f);
+  ```)
+(defn next-value [] : int (await (cur-cell false)))
+(defn drive [f : ptr<void>] : int
+  (while (pending? f)
+    (let [old (cur-cell false)]
+      (cur-cell true)
+      (fulfill-future old 2)
+      (free-future old)))
+  (let [v (future-value f)]
+    (free-future f)
+    v))
+
+(defn ctr [op : int] : int
+  ```c
+  static int64_t a = 0, f = 0;
+  if (op == 0) return ++a;
+  if (op == 1) return ++f;
+  if (op == 2) return a;
+  return f;
+  ```)
+(defopaque ^affine Res :int)
+(defn mk [v : int] : Res (ctr 0) (:: v Res))
+(defn rel [r : Res] : void (ctr 1) (:: r int) nil)
+(definstance Drop [Res] (drop [x] : void (rel x)))
+(defn peek [^borrow r : Res] : int (:: r int))
+(defn live [] : int (- (ctr 2) (ctr 3)))
+
+
+(defstruct Rec [name : cstr n : int])
+(defclass Tag [a] (tag-of [x : a] : cstr))
+(definstance Tag [int] (tag-of [x : int] : cstr "an-int"))
+(defn label [^borrow r : Res] : cstr
+  ```c
+  return r > 0 ? "pos" : "neg";
+  ```)
+(defn wrap [n : int] : (Option int) (Some n))
+
+;; a call through a function value
+(defn via-value [g : (fn [int] (Option int)) k : int] : int
+  (let [w    (mk k)
+        body (fn [] : (Option int) (g (peek w)))]
+    (match (body)
+      (Some v) v
+      (None)   0)))
+
+;; a class method
+(defn via-method [k : int] : cstr
+  (let [w    (mk k)
+        body (fn [] : cstr (tag-of (peek w)))]
+    (body)))
+
+;; a callee whose body is inline C, handed the capture
+(defn via-inline-c [k : int] : cstr
+  (let [w    (mk k)
+        body (fn [] : cstr (label w))]
+    (body)))
+
+;; a field read
+(defn via-field [k : int] : cstr
+  (let [w    (mk k)
+        body (fn [] : cstr (.name (Rec "r" (peek w))))]
+    (body)))
+
+(defn main [] : nil
+  (cur-cell true)
+  (println (via-value wrap 5))
+  (println (live))
+  (println (via-method 5))
+  (println (live))
+  (println (via-inline-c 5))
+  (println (live))
+  (println (via-field 5))
+  (println (live))
+  (free-future (cur-cell false)))

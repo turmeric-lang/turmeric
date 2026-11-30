@@ -1,0 +1,54 @@
+;; async-capturing-body-env-never-freed: an async body that captures a
+;; Drop-instance value and returns a NON-scalar result computed by a CALL
+;; whose arguments name the capture -- `(size-of (peek w))`.  The call's
+;; result is a literal from `size-of`'s body, which never hands its parameter
+;; back, so nothing the async body returns views the capture and the spawn
+;; owns the env (closure_result_may_view_capture asks the callee:
+;; callee_param_result_may_view) and drops it, capture included, when the body
+;; settles.  Before, the run leaked 4872 B in 203 allocations and left 203
+;; `Res` live.
+(load "stdlib/cstr.tur")
+
+(defn ctr [op : int] : int
+  ```c
+  static int64_t a = 0, f = 0;
+  if (op == 0) return ++a;
+  if (op == 1) return ++f;
+  if (op == 2) return a;
+  return f;
+  ```)
+(defopaque ^affine Res :int)
+(defn mk [v : int] : Res (ctr 0) (:: v Res))
+(defn rel [r : Res] : void (ctr 1) (:: r int) nil)
+(definstance Drop [Res] (drop [x] : void (rel x)))
+(defn peek [^borrow r : Res] : int (:: r int))
+(defn live [] : int (- (ctr 2) (ctr 3)))
+
+;; never hands its parameter back
+(defn size-of [n : int] : cstr
+  (if (> n 2) "big" "small"))
+
+(defn describe [^borrow r : Res] : cstr
+  (if (> (peek r) 2) "big" "small"))
+
+;; the call's argument is a number read out of the capture
+(defn tag [k : int] : cstr
+  (let [w (mk k)]
+    (await (async (fn [] : cstr (size-of (peek w)))))))
+
+;; the capture itself is the argument; the callee only reads it
+(defn tag-borrow [k : int] : cstr
+  (let [w (mk k)]
+    (await (async (fn [] : cstr (describe w))))))
+
+(defn turns [i : int acc : int] : int
+  (if (= i 0)
+    acc
+    (turns (- i 1) (+ acc (+ (cstr-len (tag i)) (cstr-len (tag-borrow i)))))))
+
+(defn main [] : nil
+  (println (tag 4))              ; big
+  (println (tag 1))              ; small
+  (println (tag-borrow 3))       ; big
+  (println (turns 100 0))        ; 608
+  (println (live)))              ; 0

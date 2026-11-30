@@ -1,0 +1,73 @@
+;; async-capturing-body-env-never-freed (the eleventh narrowing): an async
+;; body capturing a Drop-instance value whose NON-scalar result is a local
+;; bound in the body, or a match binder.  `closure_result_may_view_capture`
+;; read any such local as a possible alias of a capture and kept the env; it
+;; follows the local to what it was bound to now (a `let` init, a match's
+;; scrutinee), and a constructor to its arguments:
+;;
+;;   via-let   -- `(let [s (describe w)] s)`: `describe` returns a literal;
+;;   via-ctor  -- `(some (peek w))` in a let-bound lambda: a number;
+;;   via-match -- `(match (some (describe w)) (Some s) s ...)`.
+;;
+;; Each env is dropped, capture included, when the body settles.  Before, the
+;; run leaked 4848 B in 202 allocations and left 202 `Res` live.
+;; async-drop-capturing-viewing-result-kept is the counter-case.  Leak-checked.
+;;
+;; Expected output:
+;;   big
+;;   5
+;;   small
+;;   5658
+;;   0
+(load "stdlib/cstr.tur")
+(load "stdlib/option.tur")
+
+(defn ctr [op : int] : int
+  ```c
+  static int64_t a = 0, f = 0;
+  if (op == 0) return ++a;
+  if (op == 1) return ++f;
+  if (op == 2) return a;
+  return f;
+  ```)
+(defopaque ^affine Res :int)
+(defn mk [v : int] : Res (ctr 0) (:: v Res))
+(defn rel [r : Res] : void (ctr 1) (:: r int) nil)
+(definstance Drop [Res] (drop [x] : void (rel x)))
+(defn peek [^borrow r : Res] : int (:: r int))
+(defn live [] : int (- (ctr 2) (ctr 3)))
+
+(defn describe [^borrow r : Res] : cstr
+  (if (> (peek r) 2) "big" "small"))
+
+;; a let-bound local whose init keeps nothing of the capture
+(defn via-let [k : int] : cstr
+  (let [w (mk k)]
+    (await (async (fn [] : cstr (let [s (describe w)] s))))))
+
+;; a constructor over a number read out of the capture (a let-bound lambda)
+(defn via-ctor [k : int] : int
+  (let [w (mk k)
+        f (fn [] : (Option int) (some (peek w)))]
+    (unwrap-or (f) 0)))
+
+;; a match binder over a scrutinee that keeps nothing of the capture
+(defn via-match [k : int] : cstr
+  (let [w (mk k)]
+    (await (async (fn [] : cstr
+                    (match (some (describe w))
+                      (Some s) s
+                      (None)   "none"))))))
+
+(defn turns [i : int acc : int] : int
+  (if (= i 0)
+    acc
+    (turns (- i 1) (+ acc (+ (cstr-len (via-let i))
+                             (+ (via-ctor i) (cstr-len (via-match i))))))))
+
+(defn main [] : nil
+  (println (via-let 4))
+  (println (via-ctor 5))
+  (println (via-match 1))
+  (println (turns 100 0))
+  (println (live)))

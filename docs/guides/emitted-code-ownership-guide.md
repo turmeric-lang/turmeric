@@ -151,7 +151,13 @@ anything. A value is owned when it is:
 
 - a constructor call whose recursive-type arguments are owned;
 - a let-local or match binder proven owned (binders inherit from an owned
-  scrutinee), or a parameter every caller passes owned (`OwnFn.owned`);
+  scrutinee), or a parameter every caller passes owned (`OwnFn.owned`).
+  Binders inherit only from a scrutinee the match can consume: not a local
+  whose own scope frees it (`drops_local_owned`), not one matched inside a
+  `while` it was bound outside of, and not a local a lambda captures
+  (`g_own_captured`: such a local still owns its spine at its own scope's
+  exit, but `own_expr` never lets it hand that on) -- each of those runs the
+  match on a spine something else still reads;
 - the result of a direct call to a function whose every returned value is
   owned (`OwnFn.fresh`);
 - an `if` / `match` / `do` / `let` whose value positions are all owned.
@@ -352,7 +358,24 @@ field. Their spine is freed at one of three points.
 - is **confined**: `localowned_binding_is_confined` walks every match binder
   and field read rooted at the local as an alias, and refuses if any alias
   reaches a store, a closure, a `let`, a retaining callee, or the scope's
-  value (unless that value is a non-pointer scalar).
+  value (unless that value is a non-pointer scalar). The scope is the body
+  **and the inits bound after the local** (`localowned_scope_confined`): a
+  later binding's value lives to the scope's end, so an alias reaching it is
+  an escape unless that binding is a non-pointer scalar. A `while` is walked
+  with its condition and body confined (their values are discarded); a
+  `set!` confines its value only into a non-pointer scalar target; and a
+  lambda bound in the scope that captures the local is no escape when its
+  body keeps nothing of the spine and every later use of it is a call
+  (`bc_capturing_closure_ok`) -- its env holds a copy of the header, and its
+  glue frees none of the shared boxes.
+
+A local handed to a callee whose mask is not final yet -- a forward
+reference inside a cycle of functions, which Pass 2 cannot elaborate
+callee-first -- is neither lent nor moved at the call
+(`elab_adt_lend_note_move`, `Binding.lent_pending`). Its `let` waits too, and
+both are decided once the program is in (`elab_adt_lend_resolve_pending`),
+after the cycle's by-value ADT masks have been solved together
+(`elab_adt_mask_resolve_forward`).
 
 `emit_let_value` then also asks `emit_own_binding_owned`. Both must agree.
 
@@ -376,6 +399,19 @@ not pass on. `emit_own_match_discharges` admits a `match` when:
 - the match is on the body's straight-line spine (`own_on_spine`: evaluated
   once per call, as the body's value);
 - the parameter is used exactly once (`own_uses == 1`);
+
+or, for a **let local** (`own_let_match_discharges`), when:
+
+- the local is owned (`emit_own_binding_owned`) and its scope does not free it
+  (no `drops_local_owned` -- the scope-exit walk refused it);
+- every other use of it is inside an arm whose constructor has no recursive
+  field (no discharge runs on that path);
+- the match is reached at most once per evaluation of the scope -- only
+  through calls, `if`, `do`, `let` and `match`, never a loop or a lambda;
+- nothing in the scope can capture a continuation (no control form, no
+  indirect, dynamic or effectful call);
+
+and in either case:
 - the match is **not** being emitted on the tail path (`emit_match_in_tail`);
 - `TUR_NO_OWN_DISCHARGE` is unset in the compiler's environment.
 
@@ -516,6 +552,8 @@ drops.
 | an argument to a non-retaining fn parameter | `hoist_borrowed_closure_args` (`elab_call.c`) binds it to a `__borrowc_N` let, so the rule above applies |
 | a confined `letrec` group | `letrec_members_confined`: each member only calls the others |
 | an `async` body bound to a local and spawned once | the spawn (`spawn_owns_env`), when the body settles |
+| an `async` body bound to a local and spawned more than once, some spawn not awaited, box-only env | each spawn runs a copy it owns (`spawn_copy_closure`); the `let` drops the original. A spawn of a CAPTURE of the current lambda copies too, whatever the let decides (the lambda is emitted before the let) |
+| the same, env not box-only (a Drop-instance or owned `^fat` capture) | one box with a reference count after the env struct and a `__share_glue_<env>` header (`spawn_share_closure`): each spawn retains and owns a reference, the `let`'s drop is its own release, the last runs the env's glue. A `^mut` cell bound in the same `let` and held by this closure alone is handed to that glue (`cell_owned_by_share`), and the `let` does not free it. Refused for any other `^mut` capture, a result that may view a capture, and a local some lambda in the scope captures |
 | a boxed fn field of a by-value struct local | `drop_fnfields_<T>` at scope exit (`drops_fn_fields`) |
 | a closure inside an Option/Result local | `sum_closure_payload_walk`, in the simplest shapes ([report](https://github.com/turmeric-lang/turmeric/blob/main/docs/reported/sum-closure-payload-never-dropped.md)) |
 | a closure widened to `any` by a `returns_fresh_any_closure` producer | `__tur_any_closure_drop` |

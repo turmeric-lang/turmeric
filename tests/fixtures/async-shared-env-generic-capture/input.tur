@@ -1,0 +1,113 @@
+;; Two memory errors in a generic function's multi-spawned lambda, both from
+;; the same cause: a capture typed by a type variable is one carrier word in
+;; the env layout every instance shares, and an instance at a by-value struct
+;; heap-boxes it there, pointing the box's HEADER at a glue variant that
+;; frees that box too (erased-capture-aggregate-box-never-freed).
+;;
+;;   copied -- async-spawn-copy-double-frees-instance-boxed-capture: the
+;;             per-spawn byte copy carried the same pointer under the same
+;;             header, so two envs freed one box (a double free).  A capture
+;;             whose type mentions a type variable is no longer copyable; the
+;;             env is counted instead.
+;;   shared -- the counted box's share glue was OVERWRITTEN by that variant,
+;;             so the first spawn to settle freed a box the let and the other
+;;             spawn still held (a heap-use-after-free).  The header is now a
+;;             share glue that runs the variant at zero.
+;;   via-go -- the same, with one spawn inside a lambda that captured it.
+;;
+;; Leak-checked, with the live count.
+;;
+;; Expected output:
+;;   20
+;;   20
+;;   20
+;;   20
+;;   20
+;;   20
+;;   2520
+;;   0
+(defn cur-cell [fresh : bool] : ptr<void>
+  ```c
+  static void *g = NULL;
+  if (fresh) { g = tur_future_new(); }
+  return g;
+  ```)
+(defn pending? [f : ptr<void>] : bool
+  ```c
+  return ((TurFuture *)f)->status == FUTURE_PENDING;
+  ```)
+(defn fulfill-future [f : ptr<void> v : int] : nil
+  ```c
+  tur_future_fulfill((TurFuture *)f, (int64_t)v);
+  ```)
+(defn future-value [f : ptr<void>] : int
+  ```c
+  return (int64_t)tur_future_get((TurFuture *)f);
+  ```)
+(defn free-future [f : ptr<void>] : nil
+  ```c
+  tur_future_free((TurFuture *)f);
+  ```)
+(defn next-value [] : int (await (cur-cell false)))
+(defn drive [f : ptr<void>] : int
+  (while (pending? f)
+    (let [old (cur-cell false)]
+      (cur-cell true)
+      (fulfill-future old 2)
+      (free-future old)))
+  (let [v (future-value f)]
+    (free-future f)
+    v))
+
+(defn ctr [op : int] : int
+  ```c
+  static int64_t a = 0, f = 0;
+  if (op == 0) return ++a;
+  if (op == 1) return ++f;
+  if (op == 2) return a;
+  return f;
+  ```)
+(defopaque ^affine Res :int)
+(defn mk [v : int] : Res (ctr 0) (:: v Res))
+(defn rel [r : Res] : void (ctr 1) (:: r int) nil)
+(definstance Drop [Res] (drop [x] : void (rel x)))
+(defn peek [^borrow r : Res] : int (:: r int))
+(defn live [] : int (- (ctr 2) (ctr 3)))
+
+
+(defstruct P [a : int b : int])
+(defn gid [T] [x : T] : T x)
+
+(defn copied [T] [v : T k : int] : int
+  (let [body (fn [] : int (let [q (gid v)] (* k 2)))]
+    (+ (drive (async body)) (drive (async body)))))
+
+(defn shared [T] [v : T k : int] : int
+  (let [w    (mk k)
+        body (fn [] : int (let [q (gid v)] (* (peek w) 2)))]
+    (+ (drive (async body)) (drive (async body)))))
+
+(defn via-go [T] [v : T k : int] : int
+  (let [w    (mk k)
+        body (fn [] : int (let [q (gid v)] (* (peek w) 2)))
+        go   (fn [] : int (drive (async body)))]
+    (+ (go) (drive (async body)))))
+
+(defn turns [i : int acc : int] : int
+  (if (= i 0)
+    acc
+    (turns (- i 1)
+           (+ acc (+ (copied (P i 1) i)
+                     (+ (shared (P i 2) i) (via-go (P i 3) i)))))))
+
+(defn main [] : nil
+  (cur-cell true)
+  (println (copied (P 3 4) 5))   ; 20
+  (println (copied 7 5))         ; 20
+  (println (shared (P 3 4) 5))   ; 20
+  (println (shared 7 5))         ; 20
+  (println (via-go (P 3 4) 5))   ; 20
+  (println (via-go 7 5))         ; 20
+  (println (turns 20 0))         ; 12 * (1..20) = 2520
+  (println (live))               ; 0
+  (free-future (cur-cell false)))

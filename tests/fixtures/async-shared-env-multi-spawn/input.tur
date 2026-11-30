@@ -1,0 +1,94 @@
+;; async-capturing-body-env-never-freed (shared env): a let-bound lambda
+;; capturing a Drop-instance value, spawned more than once with some spawn
+;; not awaited where it is written.  No one spawn may own the box, a byte copy
+;; per spawn would release the capture twice, and the let could not drop it
+;; while a body may still be parked -- so the box, `Res` and all, was kept
+;; (1248 B in 52 allocations, 52 `Res` live at the end).
+;;
+;; Such a box now carries a reference count after its env struct and a share
+;; glue that releases only at zero (Binding.spawn_share_closure): each spawn
+;; takes a reference it owns, dropped when its body settles, and the let's
+;; scope-exit drop is the let's.  The last holder runs the env's own glue.
+;;
+;;   twice     -- two spawns, each driven where it is written;
+;;   spawn-two -- the let exits while the second body is still parked: that
+;;                body's reference keeps the box, and its settle releases it.
+;;
+;; Leak-checked, with the live count.
+;;
+;; Expected output:
+;;   20
+;;   42
+;;   5100
+;;   0
+(defn cur-cell [fresh : bool] : ptr<void>
+  ```c
+  static void *g = NULL;
+  if (fresh) { g = tur_future_new(); }
+  return g;
+  ```)
+(defn pending? [f : ptr<void>] : bool
+  ```c
+  return ((TurFuture *)f)->status == FUTURE_PENDING;
+  ```)
+(defn fulfill-future [f : ptr<void> v : int] : nil
+  ```c
+  tur_future_fulfill((TurFuture *)f, (int64_t)v);
+  ```)
+(defn future-value [f : ptr<void>] : int
+  ```c
+  return (int64_t)tur_future_get((TurFuture *)f);
+  ```)
+(defn free-future [f : ptr<void>] : nil
+  ```c
+  tur_future_free((TurFuture *)f);
+  ```)
+(defn next-value [] : int (await (cur-cell false)))
+(defn drive [f : ptr<void>] : int
+  (while (pending? f)
+    (let [old (cur-cell false)]
+      (cur-cell true)
+      (fulfill-future old 2)
+      (free-future old)))
+  (let [v (future-value f)]
+    (free-future f)
+    v))
+
+(defn ctr [op : int] : int
+  ```c
+  static int64_t a = 0, f = 0;
+  if (op == 0) return ++a;
+  if (op == 1) return ++f;
+  if (op == 2) return a;
+  return f;
+  ```)
+(defopaque ^affine Res :int)
+(defn mk [v : int] : Res (ctr 0) (:: v Res))
+(defn rel [r : Res] : void (ctr 1) (:: r int) nil)
+(definstance Drop [Res] (drop [x] : void (rel x)))
+(defn peek [^borrow r : Res] : int (:: r int))
+(defn live [] : int (- (ctr 2) (ctr 3)))
+
+;; spawned twice, each future driven where it is written
+(defn twice [k : int] : int
+  (let [w    (mk k)
+        body (fn [] : int (* (peek w) 2))]
+    (+ (drive (async body)) (drive (async body)))))
+
+;; the let exits while the bodies are still parked
+(defn spawn-two [k : int] : ptr<void>
+  (let [w    (mk k)
+        body (fn [] : int (+ (next-value) (peek w)))
+        f1   (async body)]
+    (do (drive f1) (async body))))
+
+(defn turns [i : int acc : int] : int
+  (if (= i 0) acc (turns (- i 1) (+ acc (twice i)))))
+
+(defn main [] : nil
+  (cur-cell true)
+  (println (twice 5))              ; 20
+  (println (drive (spawn-two 40))) ; 42
+  (println (turns 50 0))           ; 2 * 2 * (1..50) = 5100
+  (println (live))                 ; 0
+  (free-future (cur-cell false)))

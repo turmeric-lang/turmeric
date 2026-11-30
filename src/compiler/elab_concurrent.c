@@ -107,6 +107,21 @@ Expr *elab_async(Elab *e, const Form *call) {
         fnitems[0] = form_sym(e->arena, sp, e->sym_fn);
         fnitems[1] = form_vec(e->arena, sp, NULL, 0);      /* [] -- no params */
         fnitems[2] = (Form *)call->as.list.items[1];        /* the original body */
+        /* async-of-fn-param-emits-bad-c: a `(fn [] T)` PARAMETER is carried
+         * as a rank-2 poly fn value (tur_poly_fn_t), not a TY_FN, so it
+         * landed here and the thunk RETURNED the value -- C that does not
+         * compile ("returning tur_poly_fn_t but void * was expected").  It is
+         * the function to run: the thunk calls it. */
+        {
+            const Expr *pv = fn_expr;
+            while (pv && pv->kind == EX_ASCRIBE) pv = pv->as.ascribe_.inner;
+            if (pv && pv->kind == EX_VAR && pv->as.var.binding &&
+                pv->as.var.binding->is_poly_fn) {
+                Form **ci = (Form **)arena_alloc(e->arena, 1 * sizeof(Form *));
+                ci[0] = (Form *)call->as.list.items[1];
+                fnitems[2] = form_list(e->arena, sp, ci, 1);   /* (f) */
+            }
+        }
         Form *thunk = form_list(e->arena, sp, fnitems, 3);
         Expr *wrapped = elab_form(e, thunk);
         if (!wrapped) return NULL;
@@ -170,9 +185,23 @@ Expr *elab_async(Elab *e, const Form *call) {
     bool async_on_thread = false;
     if (!g_interpret_mode) {
         const char *cap_name = NULL;
-        if (cl) {
-            for (uint8_t i = 0; i < cl->n_captures; i++) {
-                Binding *cap = cl->captures[i];
+        /* async-session-body-through-local-deadlocks: a lambda bound to a
+         * local first -- `(let [body (fn [] ...)] (async body))`, or `body`
+         * spawned from a lambda that captured it -- is the same body, and
+         * its captures are on the closure its binding was lifted from.
+         * Without this it ran inline and blocked in its first session op. */
+        const struct Closure *rcl = cl;
+        if (!rcl) {
+            const Expr *v = fn_expr;
+            while (v && (v->kind == EX_ASCRIBE || v->kind == EX_FN_TO_FAT))
+                v = v->kind == EX_ASCRIBE ? v->as.ascribe_.inner : v->as.fn_to_fat_.inner;
+            const Binding *vb = (v && v->kind == EX_VAR) ? v->as.var.binding : NULL;
+            if (vb && vb->closure_fn_binding && vb->closure_fn_binding->source_fn_def)
+                rcl = vb->closure_fn_binding->source_fn_def->closure;
+        }
+        if (rcl) {
+            for (uint8_t i = 0; i < rcl->n_captures; i++) {
+                Binding *cap = rcl->captures[i];
                 if (cap->type.kind == TY_SESSION || cap->type.kind == TY_ROLE) {
                     cap_name = cap->name->name;
                     break;

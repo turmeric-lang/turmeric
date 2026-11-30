@@ -131,7 +131,7 @@ let-init machinery, so the clone node only ever names a plain local.
   nobody freed it) and a borrow handed to one (an escape);
   `tests/fixtures/byval-recursive-adt-forward-callee-lent`. What a cycle of
   such functions cannot be ordered around is
-  [byval-adt-lend-across-mutual-recursion](../reported/byval-adt-lend-across-mutual-recursion.md).
+  [byval-adt-lend-across-mutual-recursion](byval-adt-lend-across-mutual-recursion.md).
 - **Found on the way.** A `^borrow` handed to a result-alias parameter
   (`resalias_param_mask`) whose call returns a non-pointer scalar read as an
   escape outside a print: `(+ acc (via-borrow ys))` kept `ys`'s spine. Such a
