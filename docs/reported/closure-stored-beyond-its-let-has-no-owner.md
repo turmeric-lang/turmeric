@@ -1,5 +1,60 @@
 # A closure stored where it outlives its `let` is never freed
 
+**A struct that owns some of its closure fields, 2026-11-30 (later still).**
+A struct built from a lambda of its own beside a caller's closure was owned
+by nobody:
+
+```turmeric
+(defn borrowed [k : int ^fat f : (fn [int] int)] : P
+  (let [cap (fn [x : int] : int (* x k))
+        h   (P cap f)]
+    h))
+```
+
+Ownership was all or nothing. `h` could free `cap` only by also freeing
+`f`, which is the caller's, so the move of `cap` into `h` was refused and
+`cap` leaked, 24 B a call. A plain `(fn ...)` parameter never had the
+problem: it is stored through a fresh box (`EX_POLY_TO_FAT`), which counts
+as the struct's own. A `^fat` parameter, or one of a type the backend passes
+as a fat handle, is the caller's handle itself.
+
+Now ownership can be partial:
+- **A binder owns a mask of fields** (`Binding.fnfield_part_mask`): those
+  its init built or had moved in.
+- **A function hands a mask to its caller** (`fresh_fnfield_part_mask`):
+  the fields fresh on every path of its result.
+- **The masks are settled as the whole-struct answers are:** a greatest
+  fixed point over every `let` and function (`fnfield_resolve_partial`,
+  `src/compiler/elab_forms.c`).
+- **A binder that owns a mask frees exactly those fields** when no copy
+  outlives its scope and the body moves none out. The direct emitter writes
+  `if ((h).run) TUR_CLOSURE_DROP((h).run);` per field, and the CPS reap
+  registers just those fields (`drops_fn_field_part`, `_reaped`).
+- **The move no longer needs the other closure fields to be fresh**, so
+  `cap` moves into `h`, and `borrowed`'s caller frees it.
+
+A full owner is unchanged, and a struct capture-owned by a lambda's env must
+still be a full owner.
+
+`tests/fixtures/closure-struct-partly-owned` (leak-checked; 792 B in 33
+allocations on the previous commit) covers:
+- a moved lambda;
+- one written at the constructor;
+- one through a second call;
+- one built per turn of a loop the CPS backend lowers.
+
+`closure-move-refused`'s `borrowed` is freed now, and that is the only other
+fixture whose emitted C changes. No turmeric-spices file changes.
+`closure-struct-partly-owned-kept` (known-leak) holds what is still not
+freed:
+- a field replaced with `set!`;
+- an owned field kept in a global;
+- the struct kept in a global;
+- `either`, which names its parameter on two paths
+  (`(if c (borrowed k f) (direct k f))`). The struct's own field is freed,
+  but the caller's closure reads as kept, since `fnfield_ret_param_mask`
+  wants the parameter named once.
+
 **Lambdas moved into the struct a `let` returns, 2026-11-30 (last of the
 day).** `(let [f (fn [x : int] : int (+ x k))] (Holder f 1))` leaked `f`. The
 struct leaves with the `let`'s value, so `f`'s own `let` may not free it, and
@@ -401,7 +456,8 @@ The move is refused, and the lambda still leaks, when:
   since 2026-11-30, unless a nested `let` may take the struct over first:
   above);
 - another closure field of the struct is borrowed, since the struct would
-  then free that one too;
+  then free that one too (moved since 2026-11-30: the struct owns just the
+  moved lambda's field, above);
 - something evaluated between the two could perform, since a multi-shot
   resume would build two structs around one lambda (a call proven pure is
   accepted since 2026-11-30: above).

@@ -1,0 +1,55 @@
+;; closure-stored-beyond-its-let-has-no-owner (partial ownership): what a
+;; struct that owns some of its closure fields does NOT free -- each a leak,
+;; never a free of a field it does not own.  `swap-part` and `swap-full`
+;; replace a field with `set!` (which drops nothing, so the binder is no
+;; owner); `keep-field` stores an owned field in a global; `keep-whole` stores
+;; the struct.  `either` returns the struct of one of two producers, and its
+;; own field is freed by the caller -- but the caller's `g2` leaks: `either`
+;; names its parameter on two paths, and the parameter-into-the-result mask
+;; (fnfield_ret_param_mask) wants it named once, so `g2` reads as kept.
+;; `main` calls through every one of them afterwards, so a wrong free is a
+;; use-after-free the leak-check gate fails on.  See known-leak.
+(defstruct P [run : (fn [int] int)  alt : (fn [int] int)])
+(def ^mut kept : P (P (fn [x : int] : int x) (fn [x : int] : int x)))
+(def ^mut kept-fn : (fn [int] int) (fn [x : int] : int x))
+(defn borrowed [k : int ^fat f : (fn [int] int)] : P
+  (let [cap (fn [x : int] : int (* x k))
+        h   (P cap f)]
+    h))
+(defn full [k : int] : P
+  (P (fn [x : int] : int (+ x k)) (fn [x : int] : int (- x k))))
+(defn direct [k : int ^fat f : (fn [int] int)] : P
+  (P (fn [x : int] : int (- x k)) f))
+(defn either [k : int ^fat f : (fn [int] int)] : P
+  (if (> k 0) (borrowed k f) (direct k f)))
+(defn swap-part [^fat g : (fn [int] int) ^fat g2 : (fn [int] int)] : int
+  (let [^mut h (borrowed 4 g)]
+    (set! (.run h) g2)
+    ((.run h) 1)))
+(defn swap-full [^fat g2 : (fn [int] int)] : int
+  (let [^mut h (full 4)]
+    (set! (.run h) g2)
+    ((.run h) 1)))
+(defn keep-field [^fat g : (fn [int] int)] : int
+  (let [h (borrowed 5 g)]
+    (set! kept-fn (.run h))
+    ((.alt h) 1)))
+(defn keep-whole [^fat g : (fn [int] int)] : int
+  (let [h (borrowed 6 g)]
+    (do (set! kept h) 0)))
+(defn main [] : int
+  (let [base 100
+        g    (fn [x : int] : int (+ x base))
+        g2   (fn [x : int] : int (+ x base base))]
+    (println (swap-part g g2))
+    (println (swap-full g2))
+    (println (keep-field g))
+    (println (kept-fn 10))
+    (println (keep-whole g))
+    (println ((.run kept) 10))
+    (println ((.alt kept) 10))
+    (println (g2 1))
+    (let [e (either 0 g2)]
+      (println ((.run e) 10))
+      (println ((.alt e) 10))))
+  0)

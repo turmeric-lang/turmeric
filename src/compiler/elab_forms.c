@@ -1189,8 +1189,9 @@ void elab_stamp_fnfield_param_mask(Elab *e, Binding *b, Binding **params,
  *     pure (rt_expr_is_pure: arithmetic, a call of a function that computes
  *     a value and touches nothing), so a multi-shot resume cannot run the
  *     constructor twice over one lambda;
- *   - every other closure field of the constructor is fresh, so the struct
- *     really is the owner (else `cap` would have no owner at all);
+ *   - the struct then owns `cap`'s field: as a whole when every other
+ *     closure field is fresh too, else that field alone (partial ownership,
+ *     Binding.fnfield_part_mask) beside a caller's closure;
  *   - `cap` is named nowhere else in the `let` -- not called, captured,
  *     rebound or `set!`;
  *   - `cap` escapes anyway, by the more permissive walk (a `perform` is
@@ -1715,10 +1716,10 @@ static void fnfield_decide_move(const FnfieldPendingMove *m) {
             at = fi;
             continue;
         }
+        /* Another closure field need not be fresh: a struct beside a
+         * caller's closure owns just the fields it was built from
+         * (Binding.fnfield_part_mask), and frees, or hands out, those. */
         if (!fnfield_move_pure_arg(a) && !rt_expr_is_pure(a)) return;
-        if (elab_field_is_boxed_fnfield(ctor, fi) &&
-            !fnfield_closure_is_fresh(a, NULL, 0, NULL, NULL))
-            return;
     }
     if (at == UINT32_MAX) return;
     /* `cap` named once in the whole `let` -- that argument -- apart from
@@ -1819,6 +1820,117 @@ void elab_fnfield_resolve_pending(Elab *e) {
         if (m->lam) fnfield_decide_capture(m);
 }
 
+/* closure-stored-beyond-its-let-has-no-owner (partial ownership): the boxed
+ * closure fields of by-value struct type `t`, as a mask (bit fi). */
+static uint32_t fnfield_all_mask(Type t) {
+    const AdtDef *ad = elab_byval_drop_adt(t);
+    if (!ad) return 0;
+    const CtorDef *ctor = ad->ctors[0];
+    uint32_t m = 0;
+    for (uint32_t fi = 0; ctor && fi < ctor->n_fields && fi < 32; fi++)
+        if (elab_field_is_boxed_fnfield(ctor, fi)) m |= 1u << fi;
+    return m;
+}
+/* Which boxed closure fields of the struct `e` evaluates to are fresh on
+ * every path -- the field-wise twin of fnfield_fresh_walk, for a value that
+ * is not fresh as a whole.  A constructor's field is fresh when its argument
+ * is (fnfield_closure_is_fresh) or was moved into it; a local is worth its
+ * own mask; a call is worth its callee's.  Parameters count for nothing
+ * here.  `fn_body`, for a function's result: a local handed out must leave
+ * only as the result, as fnfield_fresh_walk asks. */
+static uint32_t fnfield_part_walk(const Expr *e, bool tail, const Expr *fn_body, int depth) {
+    if (!e || depth > 64) return 0;
+    switch (e->kind) {
+        case EX_ASCRIBE:
+            return fnfield_part_walk(e->as.ascribe_.inner, tail, fn_body, depth + 1);
+        case EX_DO:
+            return e->as.do_.n > 0
+                ? fnfield_part_walk(e->as.do_.items[e->as.do_.n - 1], tail, fn_body, depth + 1)
+                : 0;
+        case EX_LET: case EX_LETREC:
+            return fnfield_part_walk(e->as.let_.body, tail, fn_body, depth + 1);
+        case EX_IF:
+            if (!e->as.if_.else_or_null) return 0;
+            return fnfield_part_walk(e->as.if_.then_, tail, fn_body, depth + 1) &
+                   fnfield_part_walk(e->as.if_.else_or_null, tail, fn_body, depth + 1);
+        case EX_MATCH: {
+            if (e->as.match_.n_arms == 0) return 0;
+            uint32_t m = UINT32_MAX;
+            for (uint32_t i = 0; i < e->as.match_.n_arms && m; i++)
+                m &= fnfield_part_walk(e->as.match_.arms[i].body, tail, fn_body, depth + 1);
+            return m;
+        }
+        case EX_VAR: {
+            const Binding *b = e->as.var.binding;
+            if (!b) return 0;
+            uint32_t m = b->fnfield_owner ? fnfield_all_mask(b->type) : b->fnfield_part_mask;
+            if (!m) return 0;
+            if (fn_body && !fnfield_struct_leaves_only_as_result(fn_body, b)) return 0;
+            if (!fnfield_struct_is_copy(b->type)) return m;
+            return (tail && !b->drops_fn_fields && !b->drops_fn_field_part) ? m : 0;
+        }
+        case EX_CALL: {
+            const CtorDef *ctor = e->as.call_.ctor;
+            if (ctor) {
+                const AdtDef *ad = elab_byval_drop_adt(e->type);
+                if (!ad || ad->ctors[0] != ctor || e->as.call_.n_args != ctor->n_fields)
+                    return 0;
+                uint32_t m = 0;
+                for (uint32_t fi = 0; fi < ctor->n_fields && fi < 32; fi++) {
+                    if (!elab_field_is_boxed_fnfield(ctor, fi)) continue;
+                    const Expr *mv = fnfield_peel_handback(e->as.call_.args[fi], NULL);
+                    if ((mv && mv->kind == EX_VAR && mv->as.var.binding &&
+                         mv->as.var.binding->fnfield_moved_into == e) ||
+                        fnfield_closure_is_fresh(e->as.call_.args[fi], NULL, 0, NULL, NULL))
+                        m |= 1u << fi;
+                }
+                return m;
+            }
+            const Binding *fb = e->as.call_.fn_binding;
+            if (!fb || e->as.call_.dict_arg || e->as.call_.fn_expr) return 0;
+            if (fb->returns_fresh_fnfield) return fnfield_all_mask(e->type);
+            return fb->fresh_fnfield_part_mask & fnfield_all_mask(e->type);
+        }
+        default:
+            return 0;
+    }
+}
+/* Settle every partial mask together, as the whole-struct answers were: start
+ * each at "every field", lower what a walk does not confirm, repeat.  A mask
+ * only ever loses bits, so this terminates; a run that does not settle keeps
+ * none. */
+static void fnfield_resolve_partial(FnfieldPendingLet *lets, FnfieldPendingFn *fns) {
+    for (FnfieldPendingFn *f = fns; f; f = f->next) {
+        const Type *rt = (f->b->type.kind == TY_FN) ? f->b->type.as.fn.result_full_type : NULL;
+        f->b->fresh_fnfield_part_mask =
+            (f->b->returns_fresh_fnfield || !rt) ? 0 : fnfield_all_mask(*rt);
+    }
+    for (FnfieldPendingLet *l = lets; l; l = l->next)
+        l->b->fnfield_part_mask = l->b->fnfield_owner ? 0 : fnfield_all_mask(l->b->type);
+    bool changed = true;
+    for (int r = 0; changed && r < 4096; r++) {
+        changed = false;
+        for (FnfieldPendingLet *l = lets; l; l = l->next) {
+            if (l->b->fnfield_owner || !l->b->fnfield_part_mask) continue;
+            uint32_t m = fnfield_part_walk(l->init, false, NULL, 0) & l->b->fnfield_part_mask;
+            if (m != l->b->fnfield_part_mask) { l->b->fnfield_part_mask = m; changed = true; }
+        }
+        for (FnfieldPendingFn *f = fns; f; f = f->next) {
+            if (f->b->returns_fresh_fnfield || !f->b->fresh_fnfield_part_mask) continue;
+            uint32_t m = fnfield_part_walk(f->body, true, f->body, 0) &
+                         f->b->fresh_fnfield_part_mask;
+            if (m != f->b->fresh_fnfield_part_mask) {
+                f->b->fresh_fnfield_part_mask = m;
+                changed = true;
+            }
+        }
+    }
+    if (changed) {
+        for (FnfieldPendingFn *f = fns; f; f = f->next) f->b->fresh_fnfield_part_mask = 0;
+        for (FnfieldPendingLet *l = lets; l; l = l->next) l->b->fnfield_part_mask = 0;
+    }
+}
+
 static void fnfield_resolve_ownership(FnfieldPendingLet *lets, FnfieldPendingFn *fns) {
     if (!lets && !fns) return;
     for (FnfieldPendingFn *f = fns; f; f = f->next) {
@@ -1887,6 +1999,26 @@ static void fnfield_resolve_ownership(FnfieldPendingLet *lets, FnfieldPendingFn 
             !l->b->owned_by_capture &&
             !(l->scope && fnfield_struct_escapes_reaped(l->scope, l->b, l->init)))
             l->b->drops_fn_fields_reaped = true;
+    }
+    /* closure-stored-beyond-its-let-has-no-owner (partial ownership): a binder
+     * that owns some of its closure fields frees those -- only through a
+     * scope the copy walk can see, and never when the body moves a field
+     * out. */
+    fnfield_resolve_partial(lets, fns);
+    for (FnfieldPendingLet *l = lets; l; l = l->next) {
+        Binding *b = l->b;
+        if (b->fnfield_owner || !b->fnfield_part_mask || !l->guards_ok ||
+            b->owned_by_capture || !l->scope || l->scope->kind != EX_LET)
+            continue;
+        bool consumed = false;
+        for (uint32_t fi = 0; fi < 32 && !consumed; fi++)
+            if ((b->fnfield_part_mask & (1u << fi)) &&
+                is_field_consumed(l->scope->as.let_.body, b, fi))
+                consumed = true;
+        if (consumed) continue;
+        if (!fnfield_struct_escapes(l->scope, b, l->init)) b->drops_fn_field_part = true;
+        if (!fnfield_struct_escapes_reaped(l->scope, b, l->init))
+            b->drops_fn_field_part_reaped = true;
     }
 }
 

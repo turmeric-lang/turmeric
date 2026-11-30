@@ -240,6 +240,20 @@ struct Binding {
      * closure alive.  The direct emitter's scope-end free has no such
      * guarantee and keeps reading drops_fn_fields. */
     bool          drops_fn_fields_reaped;
+    /* closure-stored-beyond-its-let-has-no-owner (partial ownership): a struct
+     * binder that owns SOME of its boxed closure fields but not all -- a
+     * lambda it was built from beside a caller's closure, `(P cap f)`.  Bit
+     * fi: field fi is this binder's to free.  Zero for a full owner
+     * (fnfield_owner, which owns them all) and for a binder that owns none.
+     * Decided at the end of elaboration (fnfield_resolve_ownership). */
+    uint32_t      fnfield_part_mask;
+    /* ...and the direct emitter frees exactly those fields at scope end: no
+     * copy outlives the `let`, as for drops_fn_fields.  The CPS backend does
+     * not read it (a partial owner there leaks, as before). */
+    bool          drops_fn_field_part;
+    /* ...and the CPS backend's answer, a `perform` in the `let` no escape,
+     * as drops_fn_fields_reaped is for a full owner (emit_fnfield_reap). */
+    bool          drops_fn_field_part_reaped;
     /* async-capturing-body-env-never-freed: this let-bound fresh capturing
      * closure's only use is as the body of one `async` spawn, so the SPAWN
      * owns its env box (tur_async_owns_env, dropped when the body settles)
@@ -661,6 +675,12 @@ struct Binding {
      * function not yet elaborated, which is a leak, never a double free. */
     bool          returns_fresh_fnfield;
     uint32_t      fresh_fnfield_via_param_mask;
+    /* closure-stored-beyond-its-let-has-no-owner (partial ownership): when
+     * returns_fresh_fnfield is false, the boxed closure fields of the result
+     * that are fresh on every path anyway (bit fi) -- `(P (fn ...) f)` with
+     * `f` a parameter hands the caller field 0.  A let bound to a call then
+     * owns those fields (Binding.fnfield_part_mask). */
+    uint32_t      fresh_fnfield_part_mask;
     /* let-bound-closure-shared-with-fnfield-struct-leaks: bit i set when
      * closure parameter i is named once in the body, in a boxed fn-field of
      * the struct the function returns -- `(defn wrap [f] (H 2 f))`, or a local

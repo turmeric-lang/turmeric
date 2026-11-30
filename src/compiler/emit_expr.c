@@ -5297,6 +5297,32 @@ static bool let_binding_fnfld_freeable(const Expr *e, uint32_t i) {
            sb->type.as.adt_.def && !let_binding_env_freeable(e, i) &&
            !let_binding_box_freeable(e, i);
 }
+/* closure-stored-beyond-its-let-has-no-owner (partial ownership): a binder
+ * that owns only some of its closure fields (Binding.fnfield_part_mask) frees
+ * those at scope exit. */
+static bool let_binding_fnfld_part_freeable(const Expr *e, uint32_t i) {
+    const Binding *sb = e->as.let_.bindings[i].binding;
+    return sb && sb->drops_fn_field_part && !sb->drops_fn_fields &&
+           sb->fnfield_part_mask && sb->type.kind == TY_ADT &&
+           sb->type.as.adt_.def && sb->type.as.adt_.def->n_ctors == 1 &&
+           sb->type.as.adt_.def->ctors[0] && !let_binding_env_freeable(e, i) &&
+           !let_binding_box_freeable(e, i);
+}
+/* Those fields of `bn`, released as drop_fnfields_<T> releases each of a
+ * full owner's (last field first), one `if (...) ...;` statement per field. */
+static void emit_fnfield_part_drop(Buf *out, const Binding *b, const char *bn,
+                                   int indent) {
+    const AdtDef *def = b->type.as.adt_.def;
+    const CtorDef *ctor = def->ctors[0];
+    for (int32_t fi = (int32_t)ctor->n_fields - 1; fi >= 0; fi--) {
+        if (fi >= 32 || !(b->fnfield_part_mask & (1u << fi))) continue;
+        char *mp = adt_field_member_path(def, ctor, (uint32_t)fi);
+        if (indent >= 0) indent_buf(out, indent);
+        buf_printf(out, "if ((%s).%s) TUR_CLOSURE_DROP((%s).%s);%s",
+                   bn, mp, bn, mp, indent >= 0 ? "\n" : " ");
+        free(mp);
+    }
+}
 
 bool let_binding_may_need_scope_free(EmitCtx *ctx, const Expr *e, uint32_t i) {
     const Binding *b = e->as.let_.bindings[i].binding;
@@ -5369,6 +5395,11 @@ void let_binding_push_scope_frees(EmitCtx *ctx, const Expr *e, uint32_t i,
         char *mn = mangle_adt_name(b->type.as.adt_.def->name);
         buf_printf(&st, "drop_fnfields_tur_adt_%s((void *)&%s)", mn, bn);
         free(mn);
+    } else if (let_binding_fnfld_part_freeable(e, i)) {
+        Buf r; buf_init(&r);
+        emit_fnfield_part_drop(&r, b, bn, -1);
+        push_rendered_drop(ctx, &r);
+        buf_free(&r);
     } else if (emit_let_binding_ccont_owned(e, i)) {
         /* cloneable-cont-escaped-chain-leaks */
         buf_printf(&st, "tur_cloneable_cont_drop((int64_t)(intptr_t)(%s))", bn);
@@ -5498,6 +5529,10 @@ static char *emit_let_value(EmitCtx *ctx, Buf *body, const Expr *e) {
     char **fnfld_names = NULL;
     char **fnfld_types = NULL;
     uint32_t n_fnfld = 0;
+    /* ...and partial owners (Binding.fnfield_part_mask): name + binding. */
+    char **fnpart_names = NULL;
+    const Binding **fnpart_binds = NULL;
+    uint32_t n_fnpart = 0;
     /* byvalue-recursive-adt-boxes-are-never-freed: C names + type names of
      * let-bound by-value RECURSIVE locals the elaborator flagged
      * `drops_local_owned` -- their box chain is freed via
@@ -5587,6 +5622,15 @@ static char *emit_let_value(EmitCtx *ctx, Buf *body, const Expr *e) {
                                                     (n_ccont_free + 1) * sizeof(char *));
                 ccont_free_names[n_ccont_free++] =
                     name_for_binding(ctx, e->as.let_.bindings[i].binding);
+            } else if (let_binding_fnfld_part_freeable(e, i)) {
+                const Binding *sb = e->as.let_.bindings[i].binding;
+                fnpart_names = (char **)realloc(fnpart_names,
+                                                (n_fnpart + 1) * sizeof(char *));
+                fnpart_binds = (const Binding **)realloc(fnpart_binds,
+                                                         (n_fnpart + 1) * sizeof(Binding *));
+                fnpart_names[n_fnpart] = name_for_binding(ctx, sb);
+                fnpart_binds[n_fnpart] = sb;
+                n_fnpart++;
             } else {
                 const Binding *sb = e->as.let_.bindings[i].binding;
                 if (!sb || !sb->drops_fn_fields || sb->type.kind != TY_ADT ||
@@ -5847,6 +5891,12 @@ static char *emit_let_value(EmitCtx *ctx, Buf *body, const Expr *e) {
     }
     free(fnfld_names);
     free(fnfld_types);
+    for (uint32_t i = 0; i < n_fnpart; i++) {
+        emit_fnfield_part_drop(body, fnpart_binds[i], fnpart_names[i], ctx->indent);
+        free(fnpart_names[i]);
+    }
+    free(fnpart_names);
+    free(fnpart_binds);
 
     /* byvalue-recursive-adt-boxes-are-never-freed: free the spine of flagged
      * non-escaping by-value recursive locals, after the body -- their last use
