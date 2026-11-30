@@ -51,6 +51,13 @@ jumped through it. The store itself (`emit_set_field_stmt`,
 in by-value and `^heap` structs, and its emitted C has no warning. No other
 fixture's emitted C changes, and no turmeric-spices file does.
 
+The first version of the helper kept the field's type as the box's sink
+type by pointer. For `set!` that type is a local in `elab_set_field`, so
+emission read a dead stack frame: a stack-use-after-return that ASan shows
+under `detect_stack_use_after_return=1`. On Linux it happened to read the
+right bytes; on the macOS JIT job the two new fixtures printed the wrong
+output. The helper keeps an arena copy now.
+
 `set!` of a field still drops nothing: the closure it replaces is not freed.
 A struct whose field is replaced is therefore no owner, and its closures
 leak. That is one of the shapes `mut-cell-shared-by-struct-lambdas-kept`

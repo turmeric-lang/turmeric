@@ -1768,9 +1768,16 @@ static bool call_type_has_named_tyvar(const Type *t) {
  * (the poly carrier, ptr<void>) through EX_POLY_TO_FAT; a capturing lambda
  * (ptr<void>, already a box), a boxed fn and a `^fat` or fat-normalized
  * parameter are left alone. */
-void elab_box_fn_value_for_field(Elab *e, Expr **slot, const Type *ft) {
+void elab_box_fn_value_for_field(Elab *e, Expr **slot, const Type *ft_in) {
     Expr *fa = slot ? *slot : NULL;
-    if (!fa || !ft || ft->kind != TY_FN || !ft->as.fn.boxed || ft->as.fn.cfnptr) return;
+    if (!fa || !ft_in || ft_in->kind != TY_FN || !ft_in->as.fn.boxed || ft_in->as.fn.cfnptr)
+        return;
+    /* The box keeps its sink type for emission, long after this returns: the
+     * caller's field type may be a local (elab_set_field's `expected_field`),
+     * so keep an arena copy -- a pointer to the caller's frame was a
+     * stack-use-after-return that read garbage on macOS. */
+    Type *ft = (Type *)arena_alloc(e->arena, sizeof(Type));
+    *ft = *ft_in;
     if (fa->type.kind == TY_PTR_VOID) {
         const Expr *pv = fa;
         while (pv && pv->kind == EX_ASCRIBE) pv = pv->as.ascribe_.inner;
@@ -1790,9 +1797,12 @@ void elab_box_fn_value_for_field(Elab *e, Expr **slot, const Type *ft) {
         return;
     }
     if (fa->type.kind != TY_FN || fa->type.as.fn.boxed) return;
-    if (fa->kind == EX_VAR && fa->as.var.binding && fa->as.var.binding->is_param &&
-        (fa->as.var.binding->is_fat ||
-         fn_param_type_is_fat_normalized(&fa->as.var.binding->type)))
+    /* A `^fat` or fat-normalized parameter already holds the handle: the
+     * representation decision says so (repr_of_binding), as the argument
+     * loop asks it for a type-variable slot. */
+    if (fa->kind == EX_VAR && fa->as.var.binding &&
+        (fa->as.var.binding->is_fat || fa->as.var.binding->is_param) &&
+        repr_of_binding(fa->as.var.binding, REPR_POS_PARAM) == REPR_FAT_HANDLE)
         return;
     if (fa->type.as.fn.arity > TUR_FAT_SHIM_MAX_ARITY) return;
     Type *bt = (Type *)arena_alloc(e->arena, sizeof(Type));
