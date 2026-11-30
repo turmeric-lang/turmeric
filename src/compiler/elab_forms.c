@@ -1005,6 +1005,118 @@ static bool fnfield_tail_holds_param(const Expr *t, const Binding *p,
             return false;
     }
 }
+/* Every mention of `b`, a call of it included (`(b x)` carries it in the
+ * call's fn_binding, which the use count above leaves out on purpose), and
+ * how many of them are such a call. */
+typedef struct { const Binding *b; int n; int calls; } FnfieldCallUseUd;
+static bool fnfield_call_use_visit(const Expr *x, void *ud) {
+    FnfieldCallUseUd *u = (FnfieldCallUseUd *)ud;
+    if (x->kind == EX_CALL && x->as.call_.fn_binding == u->b) {
+        u->n++;
+        u->calls++;
+    }
+    switch (x->kind) {
+        case EX_VAR: case EX_CLOSURE: case EX_FN_DEF: case EX_DEFER:
+        case EX_INLINE_C: case EX_SET: {
+            FnfieldUseUd uu = { u->b, 0 };
+            (void)fnfield_use_visit(x, &uu);
+            u->n += uu.n;
+            if (x->kind == EX_VAR || x->kind == EX_CLOSURE || x->kind == EX_FN_DEF)
+                return false;
+            break;
+        }
+        default:
+            break;
+    }
+    return cps_visit_children(x, fnfield_call_use_visit, ud);
+}
+
+/* closure-stored-beyond-its-let-has-no-owner: the mention of `p` through
+ * which constructor call `c` holds it (fnfield_ctor_holds_param), or NULL. */
+static const Expr *fnfield_ctor_param_node(const Expr *c, const Binding *p) {
+    while (c && c->kind == EX_ASCRIBE) c = c->as.ascribe_.inner;
+    if (!c || c->kind != EX_CALL || !c->as.call_.ctor) return NULL;
+    const CtorDef *ctor = c->as.call_.ctor;
+    const AdtDef *ad = elab_byval_drop_adt(c->type);
+    if (!ad || ad->ctors[0] != ctor || c->as.call_.n_args != ctor->n_fields) return NULL;
+    for (uint32_t fi = 0; fi < ctor->n_fields; fi++) {
+        if (!elab_field_is_boxed_fnfield(ctor, fi)) continue;
+        const Expr *a = c->as.call_.args[fi];
+        while (a) {
+            if (a->kind == EX_ASCRIBE) a = a->as.ascribe_.inner;
+            else if (a->kind == EX_POLY_TO_FAT) a = a->as.poly_to_fat_.inner;
+            else if (a->kind == EX_POLY_WRAP) a = a->as.poly_wrap_.inner;
+            else break;
+        }
+        if (a && a->kind == EX_VAR && a->as.var.binding == p) return a;
+    }
+    return NULL;
+}
+/* Every mention of `p` through which a tail value of `body` holds it, as
+ * fnfield_tail_holds_param finds one -- on EVERY branch, not the first:
+ * `(if c (borrowed k f) (direct k f))` holds `f` through two mentions, one
+ * per path.  Distinct nodes only; false when the walk gives up. */
+#define FNFIELD_HOLD_MAX 16
+typedef struct { const Expr *v[FNFIELD_HOLD_MAX]; uint32_t n; bool full; } FnfieldHolds;
+static void fnfield_hold_add(FnfieldHolds *h, const Expr *x) {
+    if (!x) return;
+    for (uint32_t i = 0; i < h->n; i++) if (h->v[i] == x) return;
+    if (h->n < FNFIELD_HOLD_MAX) h->v[h->n++] = x; else h->full = true;
+}
+static void fnfield_tail_hold_nodes(const Expr *t, const Binding *p, const Expr *body,
+                                    FnfieldHolds *h, int depth) {
+    if (!t || depth > 64) return;
+    switch (t->kind) {
+        case EX_ASCRIBE:
+            fnfield_tail_hold_nodes(t->as.ascribe_.inner, p, body, h, depth + 1);
+            return;
+        case EX_DO:
+            if (t->as.do_.n > 0)
+                fnfield_tail_hold_nodes(t->as.do_.items[t->as.do_.n - 1], p, body, h, depth + 1);
+            return;
+        case EX_LET: case EX_LETREC:
+            fnfield_tail_hold_nodes(t->as.let_.body, p, body, h, depth + 1);
+            return;
+        case EX_IF:
+            fnfield_tail_hold_nodes(t->as.if_.then_, p, body, h, depth + 1);
+            fnfield_tail_hold_nodes(t->as.if_.else_or_null, p, body, h, depth + 1);
+            return;
+        case EX_MATCH:
+            for (uint32_t i = 0; i < t->as.match_.n_arms; i++)
+                fnfield_tail_hold_nodes(t->as.match_.arms[i].body, p, body, h, depth + 1);
+            return;
+        case EX_CALL: {
+            if (t->as.call_.ctor) { fnfield_hold_add(h, fnfield_ctor_param_node(t, p)); return; }
+            const Binding *fb = t->as.call_.fn_binding;
+            if (!fb || t->as.call_.fn_expr || t->as.call_.dict_arg ||
+                !fb->fnfield_ret_param_mask)
+                return;
+            for (uint32_t i = 0; i < t->as.call_.n_args && i < 32; i++) {
+                if (!(fb->fnfield_ret_param_mask & (1u << i))) continue;
+                const Expr *a = t->as.call_.args[i];
+                while (a) {
+                    if (a->kind == EX_ASCRIBE) a = a->as.ascribe_.inner;
+                    else if (a->kind == EX_POLY_WRAP) a = a->as.poly_wrap_.inner;
+                    else break;
+                }
+                if (a && a->kind == EX_VAR && a->as.var.binding == p) fnfield_hold_add(h, a);
+            }
+            return;
+        }
+        case EX_VAR: {
+            const Binding *hb = t->as.var.binding;
+            if (!hb || hb->is_param || hb->is_global || hb->is_mut) return;
+            FnfieldFindInit f = { hb, NULL };
+            fnfield_find_init_visit(body, &f);
+            const Expr *node = f.init ? fnfield_ctor_param_node(f.init, p) : NULL;
+            if (node && fnfield_struct_leaves_only_as_result(body, hb))
+                fnfield_hold_add(h, node);
+            return;
+        }
+        default:
+            return;
+    }
+}
 /* Binding.fnfield_ret_param_mask for a body over `params`. */
 static uint32_t fnfield_ret_param_mask_of(Binding **params, uint32_t n_params,
                                           const Expr *body) {
@@ -1016,8 +1128,22 @@ static uint32_t fnfield_ret_param_mask_of(Binding **params, uint32_t n_params,
         if (!p || p->is_mut || !(p->type.kind == TY_FN || p->is_poly_fn)) continue;
         FnfieldUseUd u = { p, 0 };
         fnfield_use_visit(body, &u);
-        if (u.n != 1) continue;
-        if (fnfield_tail_holds_param(body, p, body, 0)) m |= 1u << i;
+        if (u.n == 1) {
+            if (fnfield_tail_holds_param(body, p, body, 0)) m |= 1u << i;
+            continue;
+        }
+        /* closure-stored-beyond-its-let-has-no-owner: named more than once,
+         * but every mention is one through which a tail holds it -- one per
+         * path of an `if` or a `match`.  fnfield_use_visit stops counting
+         * once it passes 1, so count every mention here. */
+        if (u.n < 2) continue;
+        FnfieldCallUseUd all = { p, 0, 0 };
+        fnfield_call_use_visit(body, &all);
+        if (all.calls != 0) continue;
+        FnfieldHolds h;
+        memset(&h, 0, sizeof h);
+        fnfield_tail_hold_nodes(body, p, body, &h, 0);
+        if (!h.full && h.n >= 2 && (int)h.n == all.n) m |= 1u << i;
     }
     return m;
 }
@@ -1227,31 +1353,6 @@ static bool fnfield_move_pure_arg(const Expr *a) {
         default:
             return false;
     }
-}
-/* Every mention of `b`, a call of it included (`(b x)` carries it in the
- * call's fn_binding, which the use count above leaves out on purpose), and
- * how many of them are such a call. */
-typedef struct { const Binding *b; int n; int calls; } FnfieldCallUseUd;
-static bool fnfield_call_use_visit(const Expr *x, void *ud) {
-    FnfieldCallUseUd *u = (FnfieldCallUseUd *)ud;
-    if (x->kind == EX_CALL && x->as.call_.fn_binding == u->b) {
-        u->n++;
-        u->calls++;
-    }
-    switch (x->kind) {
-        case EX_VAR: case EX_CLOSURE: case EX_FN_DEF: case EX_DEFER:
-        case EX_INLINE_C: case EX_SET: {
-            FnfieldUseUd uu = { u->b, 0 };
-            (void)fnfield_use_visit(x, &uu);
-            u->n += uu.n;
-            if (x->kind == EX_VAR || x->kind == EX_CLOSURE || x->kind == EX_FN_DEF)
-                return false;
-            break;
-        }
-        default:
-            break;
-    }
-    return cps_visit_children(x, fnfield_call_use_visit, ud);
 }
 
 static bool fnfield_lambda_captures(const Expr *x, const Binding *b) {

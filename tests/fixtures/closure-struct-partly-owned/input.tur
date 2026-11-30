@@ -6,8 +6,12 @@
 ;; binder frees just that field when its scope ends; the caller's closure
 ;; stays its own.  The lambda may be moved in from a `let` or written at the
 ;; constructor; the struct may come through a second call, or be built on
-;; every turn of a loop.  Leak-checked; the shapes that still leak are in
-;; closure-struct-partly-owned-kept.
+;; every turn of a loop.  `either` and `by-match` name their parameter once
+;; per path, which still hands it to the result alone, so the caller's
+;; closure is freed by its own `let`.  `stores` and `twice-held` name it once
+;; more, keeping it in a global: there it must stay alive, and `main` calls
+;; through the globals after its `let` has ended.  Leak-checked; the shapes
+;; that still leak are in closure-struct-partly-owned-kept.
 (defstruct P [run : (fn [int] int)  alt : (fn [int] int)])
 (defn borrowed [k : int ^fat f : (fn [int] int)] : P
   (let [cap (fn [x : int] : int (* x k))
@@ -17,6 +21,24 @@
   (P (fn [x : int] : int (- x k)) f))
 (defn relay [k : int ^fat f : (fn [int] int)] : P
   (borrowed (if (> k 0) k (- 0 k)) f))
+(defstruct Q [run : (fn [int] int)  alt : (fn [int] int)])
+(def ^mut kept : Q (Q (fn [x : int] : int x) (fn [x : int] : int x)))
+(def ^mut kept-fn : (fn [int] int) (fn [x : int] : int x))
+(defn either [k : int ^fat f : (fn [int] int)] : P
+  (if (> k 0) (borrowed k f) (direct k f)))
+(defn by-match [n : int ^fat f : (fn [int] int)] : P
+  (match (> n 0)
+    true  (P (fn [x : int] : int (* x n)) f)
+    false (P (fn [x : int] : int (- x n)) f)))
+(defn stores [c : bool ^fat f : (fn [int] int)] : P
+  (if c
+    (P (fn [x : int] : int (+ x 1)) f)
+    (do (set! kept-fn f) (P (fn [x : int] : int (+ x 2)) f))))
+(defn twice-held [c : bool ^fat f : (fn [int] int)] : P
+  (let [h (P (fn [x : int] : int (+ x 3)) f)
+        k (Q (fn [x : int] : int (+ x 4)) f)]
+    (set! kept k)
+    (if c h h)))
 (defn turns [n : int ^fat g : (fn [int] int) acc : int] : int
   (if (= n 0)
     acc
@@ -35,4 +57,20 @@
     (println ((.run c) 10))
     (println (turns 30 g 0))
     (println (g 1)))
+  (let [base 200
+        g2   (fn [x : int] : int (+ x base))
+        e    (either 0 g2)
+        m    (by-match 2 g2)]
+    (println ((.run e) 10))
+    (println ((.alt e) 10))
+    (println ((.run m) 10))
+    (println ((.alt m) 10)))
+  (let [base 300
+        g3   (fn [x : int] : int (+ x base))
+        s1   (stores false g3)
+        t1   (twice-held true g3)]
+    (println ((.run s1) 10))
+    (println ((.run t1) 10)))
+  (println (kept-fn 1))
+  (println ((.alt kept) 1))
   0)

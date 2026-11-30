@@ -3,10 +3,8 @@
 ;; never a free of a field it does not own.  `swap-part` and `swap-full`
 ;; replace a field with `set!` (which drops nothing, so the binder is no
 ;; owner); `keep-field` stores an owned field in a global; `keep-whole` stores
-;; the struct.  `either` returns the struct of one of two producers, and its
-;; own field is freed by the caller -- but the caller's `g2` leaks: `either`
-;; names its parameter on two paths, and the parameter-into-the-result mask
-;; (fnfield_ret_param_mask) wants it named once, so `g2` reads as kept.
+;; the struct.  `either` returns the struct of one of two producers: its own
+;; field is freed by the caller, and here `g2` is kept anyway by the `set!`s.
 ;; `main` calls through every one of them afterwards, so a wrong free is a
 ;; use-after-free the leak-check gate fails on.  See known-leak.
 (defstruct P [run : (fn [int] int)  alt : (fn [int] int)])

@@ -1,5 +1,19 @@
 # A closure stored where it outlives its `let` is never freed
 
+**A parameter handed to the result once per path, 2026-11-30.** `(if c
+(borrowed k f) (direct k f))` puts `f` in the struct it returns on either
+path, but `fnfield_ret_param_mask` -- the escape walk's "this argument is
+in the result and nowhere else" -- wanted `f` named exactly once in the
+body, so the caller's closure read as kept and leaked. A parameter named
+more than once now counts when every mention is one through which a tail
+holds it: one per branch of an `if` or a `match`
+(`fnfield_tail_hold_nodes`). The mentions are counted as distinct nodes, so
+a struct returned on both paths cannot cover for a second one stored
+elsewhere. `closure-struct-partly-owned` gains `either`, `by-match`, and two
+refused shapes whose closure lives on in a global (24 B on the previous
+commit). No fixture's emitted C changes otherwise, and no turmeric-spices
+file does.
+
 **A struct that owns some of its closure fields, 2026-11-30 (later still).**
 A struct built from a lambda of its own beside a caller's closure was owned
 by nobody:
@@ -51,9 +65,8 @@ freed:
 - an owned field kept in a global;
 - the struct kept in a global;
 - `either`, which names its parameter on two paths
-  (`(if c (borrowed k f) (direct k f))`). The struct's own field is freed,
-  but the caller's closure reads as kept, since `fnfield_ret_param_mask`
-  wants the parameter named once.
+  (`(if c (borrowed k f) (direct k f))`), before the next narrowing (above)
+  made the caller's closure free too.
 
 **Lambdas moved into the struct a `let` returns, 2026-11-30 (last of the
 day).** `(let [f (fn [x : int] : int (+ x k))] (Holder f 1))` leaked `f`. The
