@@ -324,6 +324,19 @@ the flag forced on (a user experiments file enabling it for every fixture):
 - **With P5's struct fields: the same.** 5 fixtures refused, the
   `map-typed-consumer` snapshot, the leak-check gate forced on 385 pass, 24
   known, 0 fail; turmeric-spices unchanged (822 clean, 108 failing alike).
+- **With P6 (2026-12-01): 13 fixtures refused, all genuine.** The 5 above,
+  and 8 of the 18 fixtures with a closure-typed `^mut` global: each stores a
+  closure a struct field, a caller or another global still holds. The run
+  first refused two `#lang r7rs` fixtures as well -- false refusals: a
+  Scheme `define` after the program's first expression lowers to a
+  `^mut ^deferred-init` global set by an internal `set!`, which is not a
+  place now. The leak-check gate forced on: 378 pass, 24 known, and the 8
+  refused fixtures fail to build (no ASan error anywhere). turmeric-spices
+  (no closure-typed global): unchanged, 822 clean, 108 failing alike.
+- **Found by P6's probes:** an annotated fn-typed global initialised from a
+  `let` that yields a capturing lambda segfaults at its first call, with or
+  without the flag
+  ([fn-global-let-yielded-closure-boxed-twice](../reported/fn-global-let-yielded-closure-boxed-twice.md)).
 - **Found by P5's probes, fixed the same day:** a block whose last item is an
   inner local's drop glue had that drop taken for its value, so an outer
   `Vec` local returned from under an inner one was dropped anyway -- a
