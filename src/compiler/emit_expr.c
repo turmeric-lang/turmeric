@@ -20634,7 +20634,7 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                                  ctx->poly_wrap_callee_carrier);
                             bare_shim = ensure_bare_fnptr_poly_shim(
                                 ctx, bres, bn ? bparams : NULL, bn,
-                                bare_erased_result);
+                                bare_erased_result, e->as.poly_wrap_.own_slot);
                         }
                     }
                     indent_buf(body, ctx->indent);
@@ -20656,6 +20656,23 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                             "(tur_poly_fn_t){ %s, "
                             "(int64_t(*)(void*,int64_t))(*( %s *)(%s)) }",
                             tmp, thunk_typedef, tmp);
+                    } else if (bare_shim && e->as.poly_wrap_.own_slot) {
+                        /* owned-containers-plan P6: a consumed parameter's
+                         * env is dropped by the callee, and a function
+                         * pointer is not a box.  Put it in one (header NULL:
+                         * the drop frees it) and let the boxed shim read it
+                         * from slot 0. */
+                        char *bx = fresh_tmp(ctx);
+                        indent_buf(body, ctx->indent);
+                        buf_printf(body, "void **%s = (void **)malloc(2 * sizeof(void *));\n", bx);
+                        indent_buf(body, ctx->indent);
+                        buf_printf(body, "%s[0] = 0;\n", bx);
+                        indent_buf(body, ctx->indent);
+                        buf_printf(body, "%s[1] = %s;\n", bx, tmp);
+                        buf_printf(&out, "(tur_poly_fn_t){ (void *)(%s + 1), "
+                                         "(int64_t(*)(void*,int64_t))%s }",
+                                   bx, bare_shim);
+                        free(bx);
                     } else if (bare_shim) {
                         /* The value is a bare C function pointer, not a box:
                          * carry it in the env slot and let the shim cast it
@@ -20831,11 +20848,32 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                             char *orig = emit_value(ctx, body, e->as.poly_wrap_.inner);
                             char *tmp = fresh_tmp(ctx);
                             indent_buf(body, ctx->indent);
-                            buf_printf(body, "tur_poly_fn_t %s = %s;\n", tmp, orig);
                             Buf out; buf_init(&out);
-                            buf_printf(&out, "(tur_poly_fn_t){ (void *)&%s, "
-                                             "(int64_t(*)(void*,int64_t))%s }",
-                                       tmp, bridge);
+                            if (e->as.poly_wrap_.own_slot && ensure_polycopy(ctx)) {
+                                /* owned-containers-plan P6: the callee keeps
+                                 * and drops this env, so it cannot be the
+                                 * address of a local.  Copy the carrier to
+                                 * the heap, under a header that drops the
+                                 * env it carries and then the copy. */
+                                char *cb = fresh_tmp(ctx);
+                                buf_printf(body, "void *%s = malloc(sizeof(void *) + sizeof(tur_poly_fn_t));\n", cb);
+                                indent_buf(body, ctx->indent);
+                                buf_printf(body, "*(void (**)(void *))%s = __tur_polycopy_drop;\n", cb);
+                                indent_buf(body, ctx->indent);
+                                buf_printf(body, "tur_poly_fn_t *%s = (tur_poly_fn_t *)((char *)%s + sizeof(void *));\n",
+                                           tmp, cb);
+                                indent_buf(body, ctx->indent);
+                                buf_printf(body, "*%s = %s;\n", tmp, orig);
+                                buf_printf(&out, "(tur_poly_fn_t){ (void *)%s, "
+                                                 "(int64_t(*)(void*,int64_t))%s }",
+                                           tmp, bridge);
+                                free(cb);
+                            } else {
+                                buf_printf(body, "tur_poly_fn_t %s = %s;\n", tmp, orig);
+                                buf_printf(&out, "(tur_poly_fn_t){ (void *)&%s, "
+                                                 "(int64_t(*)(void*,int64_t))%s }",
+                                           tmp, bridge);
+                            }
                             buf_putc(&out, '\0');
                             char *result = strdup(out.data);
                             buf_free(&out);
@@ -21671,7 +21709,11 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
             buf_printf(body, "tur_poly_fn_t %s = %s;\n", pf, pv);
             char *box = fresh_tmp(ctx);
             indent_buf(body, ctx->indent);
-            if (e->as.poly_to_fat_.stack_ok && !ctx->in_cps_fn &&
+            /* owned-containers-plan P6: the box a consumed parameter is
+             * moved into owns the env it wraps (expr.h poly_to_fat_.owns_env),
+             * so its header drops the env with the box. */
+            bool owns_env = e->as.poly_to_fat_.owns_env && ensure_polybox(ctx);
+            if (e->as.poly_to_fat_.stack_ok && !owns_env && !ctx->in_cps_fn &&
                 ensure_fatbox_keep(ctx)) {
                 /* poly-to-fat-box-leaks-per-call: the ^fat sink was proven not
                  * to retain (or drop) this value, so the { shim, fn, env } box
@@ -21706,14 +21748,15 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                  * the env can hand it over (ensure_polybox,
                  * __tur_polybox_adopt). */
                 buf_printf(body, "*(void (**)(void *))%s = %s;\n", pbase,
-                           (e->as.poly_to_fat_.field_sink && ensure_polybox(ctx))
+                           owns_env ? "__tur_polybox_drop_env"
+                           : (e->as.poly_to_fat_.field_sink && ensure_polybox(ctx))
                                ? "__tur_polybox_drop" : "0");
                 indent_buf(body, ctx->indent);
                 buf_printf(body, "int64_t *%s = (int64_t *)((char *)%s + sizeof(void *));\n",
                            box, pbase);
                 /* A non-retaining sink in a DK body: dead once every
                  * continuation of this entry has run -- the entry's reaper. */
-                if (e->as.poly_to_fat_.stack_ok && ctx->in_cps_fn) {
+                if (e->as.poly_to_fat_.stack_ok && !owns_env && ctx->in_cps_fn) {
                     indent_buf(body, ctx->indent);
                     buf_printf(body, "(void)__dk_reap_ptr((intptr_t)%s);\n", pbase);
                 }

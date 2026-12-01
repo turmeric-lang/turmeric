@@ -34,6 +34,12 @@ sentence above does not cover them. If you touch this file, check
 `ls docs/reported/` against it -- an index that silently omits a quarter of the
 directory is worse for triage than no index.
 
+## Found executing owned-containers-plan P6, the parameter box (filed 2026-12-01)
+
+| Report | Severity | One line |
+| --- | --- | --- |
+| [fn-with-fn-param-passed-as-value-segfaults](fn-with-fn-param-passed-as-value-segfaults.md) | medium (segfault, compiled and JIT) | `(apply-to install c)`, where `install` takes a plain `(fn ...)` parameter, segfaults: the static fat box's shim is picked from the declared signature (`__tur_fatshim_void_int64_t`) and forwards one word where `install` takes the two-word `tur_poly_fn_t` carrier. The interpreter is right. Fixing it must refuse (or check) a consuming function passed as a value under `--enable=owned-containers` in the same change. |
+
 ## Found executing three reports (filed 2026-11-29)
 
 | Report | Severity | One line |

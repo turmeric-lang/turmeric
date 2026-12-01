@@ -5,9 +5,9 @@
 ;; - The program can start threads (it loads stdlib/thread.tur): a plain
 ;;   global is reachable from every thread, so a `set!` does not drop
 ;;   (TUR-W0721 says so, once per global).
-;; - A closure handed in through a parameter is stored in a box that does not
-;;   own it, so dropping the box leaves the closure (the same gap as a
-;;   closure pushed into a Vec through a parameter).
+;; - `install` stores a closure handed in through a parameter.  Its box owns
+;;   the closure (owned-param-box-dropped frees it), but in this program the
+;;   thread rule keeps it too.
 
 (load "stdlib/thread.tur")
 

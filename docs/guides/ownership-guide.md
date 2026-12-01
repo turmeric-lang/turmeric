@@ -138,7 +138,10 @@ so far:
 - **A function that pushes its parameter consumes it.** `(defn stash [v f]
   (vec-push! v f))` takes `f` over, so its callers give `f` up as they would
   to `vec-push!`, and so does a function that passes its parameter on to
-  `stash`. Generic code that copies an element from one Vec into another --
+  `stash` or stores it in a global that owns its closure (below). The closure
+  is then freed with the Vec, or by the global's next `set!`, exactly as one
+  pushed or stored directly is. A `let` alias of the parameter is the same
+  closure, so moving the alias moves the parameter too. Generic code that copies an element from one Vec into another --
   `(vec-push! w (vec-get v i))` over an `A` -- is fine for scalars and refused
   (TUR-E0719) when the call makes `A` a closure.
 - **A read borrows.** `(vec-get v i)` of a closure may be called -- directly,

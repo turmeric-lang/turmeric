@@ -1356,6 +1356,9 @@ bool elab_call_result_takes_closure_arg(const Expr *c, uint32_t i) {
     if (!(fb->fnfield_ret_param_mask & (1u << i)) ||
         (fb->nonretain_param_mask & (1u << i)))
         return false;
+    /* owned-containers-plan P6: a consumed parameter's env is owned by the
+     * box the callee moved it into (poly_to_fat_.owns_env), not the struct. */
+    if (g_opt_owned_containers && (fb->own_param_mask & (1u << i))) return false;
     /* Only a parameter carried as a { env, fn } pair is re-packed.  A `^fat`
      * one, or one of a type the backend passes as a fat handle, is stored as
      * the handle it is. */
@@ -8214,6 +8217,11 @@ Expr *elab_set(Elab *e, const Form *call) {
                 conv->as.poly_to_fat_.inner = value;
                 conv->as.poly_to_fat_.sink_fn_type = bt;
                 value = conv;
+                /* owned-containers-plan P6: stored into a place, a consumed
+                 * parameter's box owns the closure it wraps, so the place's
+                 * drop frees both (R1 above made the value an owner). */
+                if (g_opt_owned_containers && b->owned_place_id)
+                    elab_owned_box_takes_env(value);
             }
         }
     }

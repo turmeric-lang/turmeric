@@ -1,0 +1,16 @@
+;; owned-containers-plan P6, the parameter box: a `let` alias of a `(fn ...)`
+;; parameter is the same closure.  Storing the alias into a place moves the
+;; parameter with it -- the place's box now owns the closure and drops it on
+;; the next `set!` -- so the parameter may not be called afterwards.
+
+(defn zero [x : int] : int 0)
+(def ^mut handler : (fn [int] int) zero)
+
+(defn install-then-call [f : (fn [int] int)] : int
+  (let [h f]
+    (set! handler h)
+    (f 1)))
+
+(defn main [] : int
+  (println (install-then-call (fn [x : int] : int (* x 2))))
+  0)

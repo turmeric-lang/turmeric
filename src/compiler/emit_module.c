@@ -1801,6 +1801,22 @@ bool ensure_polybox(EmitCtx *ctx) {
     return true;
 }
 
+/* owned-containers-plan P6 (the parameter box): the drop glue of a heap copy
+ * of a { env, fn } carrier handed to a consumed `(fn ...)` parameter through
+ * a bridging shim -- the copy owns the env it carries. */
+bool ensure_polycopy(EmitCtx *ctx) {
+    if (!ctx || !ctx->thunk_typedefs) return false;
+    if (ctx->polycopy_emitted) return true;
+    ctx->polycopy_emitted = true;
+    buf_puts(ctx->thunk_typedefs,
+        "static void __tur_polycopy_drop(void *__e) __attribute__((unused));\n"
+        "static void __tur_polycopy_drop(void *__e) {\n"
+        "    TUR_CLOSURE_DROP(((tur_poly_fn_t *)__e)->env);\n"
+        "    free((void *)(((void **)__e) - 1));\n"
+        "}\n");
+    return true;
+}
+
 /* Intern the box for `key`, writing its declaration, definition and fill the
  * first time.  `win_shim` is NULL for the single-shim form; otherwise the
  * dual-slot-0 form, where the preprocessor picks slot 0 (`win_shim` under
@@ -3774,7 +3790,7 @@ char *ensure_poly_float_carrier_shim(EmitCtx *ctx, Type result_type,
  * spill shims above. */
 char *ensure_bare_fnptr_poly_shim(EmitCtx *ctx, Type result_type,
                                   Type *param_types, uint8_t n_params,
-                                  bool erased_result) {
+                                  bool erased_result, bool boxed) {
     const char *rc = type_c_name(result_type);
     if (!rc) return NULL;
     /* narrow-closure-result-read-through-int64-carrier: an erased sink reads
@@ -3795,6 +3811,9 @@ char *ensure_bare_fnptr_poly_shim(EmitCtx *ctx, Type result_type,
         append_sanitized_c_token(&nb, pc);
     }
     if (rk || rw) buf_puts(&nb, "_wr");
+    /* owned-containers-plan P6: `boxed`, the env is a { header, fnptr } box
+     * (a consumed parameter's argument), so the pointer is read from it. */
+    if (boxed) buf_puts(&nb, "_bx");
     buf_putc(&nb, '\0');
     char *name = strdup(nb.data);
     buf_free(&nb);
@@ -3830,7 +3849,8 @@ char *ensure_bare_fnptr_poly_shim(EmitCtx *ctx, Type result_type,
         if (i) buf_puts(target, ", ");
         buf_puts(target, type_c_name(param_types[i]));
     }
-    buf_puts(target, "))(intptr_t)__e;\n    return ");
+    buf_puts(target, boxed ? "))(intptr_t)*(void **)__e;\n    return "
+                           : "))(intptr_t)__e;\n    return ");
     if (rk) buf_printf(target, "tur_sc_bits_%s(", rk);
     else if (rw) buf_puts(target, "(int64_t)(");
     buf_puts(target, "__f(");
@@ -24135,6 +24155,10 @@ static bool ffi_cb_param_supported(const Expr *e, const FnDef *fd, uint32_t j) {
      * one whose signature is not scalar (a scalar one became the poly
      * carrier instead). */
     const Binding *pb = fd->params ? fd->params[j] : NULL;
+    /* owned-containers-plan P6: a consumed parameter is dropped by the
+     * callee, and the box the host passes is the host's.  Keep the
+     * interpreted defn for such an export. */
+    if (pb && pb->own_consumed_param) return false;
     bool fat = pty->as.fn.boxed
             || (pb && (pb->is_fat ||
                        (pb->type.kind == TY_FN && emit_fn_binding_invokes_fat(pb))))

@@ -2577,6 +2577,9 @@ Form *elab_owned_place_rewrite_call(Elab *e, Form *call);
 const Form *elab_owned_place_skip_set(const Form *f);
 Form *elab_owned_place_rewrite_set(Elab *e, const Form *call, const Binding *b);
 bool elab_owned_check_place_value(const Binding *g, const Expr *value);
+/* owned-containers-plan P6 (the parameter box): the box `a` puts a consumed
+ * `(fn ...)` parameter in, where it is moved, owns the closure it wraps. */
+void elab_owned_box_takes_env(Expr *a);
 extern const Form *g_ov_place_tail_form;
 extern const Binding *g_ov_place_set_target;
 void owned_vec_infer_masks(Binding *b, Binding *const *params, uint32_t n_params,

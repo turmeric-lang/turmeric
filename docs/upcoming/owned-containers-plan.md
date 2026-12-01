@@ -507,10 +507,10 @@ Each phase lands with a leak-checked fixture for what it frees and an
    do not drop the value they discard yet (they take no `owned` word).
    Fixture: `owned-vec-closures-discarded` (leak-checked; flag off it
    leaks 824 B in 31 allocations).
-   Known leaks it leaves (`owned-vec-local-dropped-kept`): a closure taken
-   out with `vec-pop!` has no owner that frees it, and a closure handed to a
-   callee's `(fn ...)` parameter reaches the Vec inside the box made at the
-   type-variable slot, which does not own what it wraps.
+   Known leak it leaves (`owned-vec-local-dropped-kept`): a closure taken
+   out with `vec-pop!` has no owner that frees it. (A closure handed to a
+   callee's `(fn ...)` parameter used to reach the Vec inside a box that did
+   not own it; P6's parameter box, below, made that box the owner.)
    Fixture: `owned-vec-closures-dropped` (leak-checked). Flag forced on, the
    leak-check gate passes every fixture it passed before (383 pass, 22
    known), with no ASan error from an element drop.
@@ -746,10 +746,40 @@ Each phase lands with a leak-checked fixture for what it frees and an
    - **Not yet: an `rc`-shared container.** Nothing to refuse today: `deref`
      of an `rc` holding a `Vec` does not type-check, so no program shares
      one (checked 2026-12-01).
-   - **Not yet: a closure stored through a `defn` parameter.** It reaches
-     the global inside the parameter's non-owning box, so dropping the box
-     leaves the closure: it leaks, silently (the same gap as a closure
-     pushed into a Vec through a parameter).
+   - **A closure stored through a `defn` parameter** (built 2026-12-01; it
+     leaked silently before). A `(fn ...)` parameter arrives as an `{ env,
+     fn }` pair, and storing it -- into a place, a Vec slot, a `MutableMap`
+     value -- puts the pair in a box (EX_POLY_TO_FAT) whose header was NULL:
+     dropping it freed the box and left the closure. Where the parameter is
+     moved (a `^own` slot or a place store, `elab_owned_box_takes_env`), it
+     is consumed (P4), so its callers have given the closure up, and the box
+     now owns the env: its header is `__tur_polybox_drop_env`, which drops
+     the env and then the box. Three things keep that sound:
+     - **The env is always a box.** The caller packs the argument of a
+       consumed `(fn ...)` parameter (`poly_wrap_.own_slot`). Most shapes
+       already carry a box or NULL (a named function's wrapper); a
+       capture-free lambda bound by `let` is a bare C function pointer, which
+       is now put in a `{ NULL, fnptr }` box and called through a shim that
+       reads it from there (`ensure_bare_fnptr_poly_shim`, `boxed`). A
+       carrier bridged by address for an erased sink is copied to the heap
+       under `__tur_polycopy_drop` instead of pointing into the caller's
+       frame.
+     - **A `let` alias moves with the parameter.** A `(fn ...)` parameter is
+       typed as its carrier (`is_poly_fn`), and the alias rule used to look
+       only for a function type, so `(let [h f] (set! g h) (f 1))` compiled;
+       it is TUR-E0005 now (`errors/owned-param-alias-used-again`).
+     - **Nothing else takes the env.** A constructor function's adoption of
+       a lambda into a struct field (`__tur_polybox_adopt`) skips a consumed
+       parameter, and an export the REPL calls through its FFI shim keeps
+       its interpreted defn when it consumes a parameter: the box the host
+       passes is the host's.
+     A call through a value of a consuming function is checked when it is
+     a `let` alias of the function (the call resolves to it). Passed to a
+     generic function as a value, such a function does not run today: its
+     fat shim passes one word where it takes the two-word pair, which
+     segfaults with the flag off too
+     ([fn-with-fn-param-passed-as-value-segfaults](../reported/fn-with-fn-param-passed-as-value-segfaults.md)).
+     That path must check the consume before it is fixed.
    - **Flag run.** 8 of the 18 fixtures with a closure-typed `^mut` global
      are refused, all genuine: each stores a closure that a struct field, a
      caller or another global still holds (`closure-in-escaping-struct-kept`,
@@ -757,7 +787,9 @@ Each phase lands with a leak-checked fixture for what it frees and an
      turmeric-spices has no such global.
    - Fixtures: `owned-global-closure-dropped` (leak-checked; the same output
      on all three engines), `owned-global-closure-kept` (known-leak: the
-     thread rule, with its warning, and the parameter box),
+     thread rule, with its warning), `owned-param-box-dropped` (leak-checked,
+     the same output on all three engines; flag off it leaks 672 B in 23
+     allocations), `errors/owned-param-alias-used-again`,
      `errors/owned-global-set-from-global`, `-set-lambda-param`,
      `-stored-local-used-again`, `-read-bound`, `-read-passed`,
      `owned-global-thread-local-dropped` (leak-checked, two threads each

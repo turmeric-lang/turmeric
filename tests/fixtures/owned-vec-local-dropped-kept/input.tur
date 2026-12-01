@@ -11,9 +11,9 @@
 ;;               block's tail once per resume, so its drop would run twice
 ;;   taken    -- a closure taken out with vec-pop! belongs to the local
 ;;               that holds it, and nothing frees a call result's closure yet
-;;   boxed    -- a closure handed to a callee's `(fn ...)` parameter reaches
-;;               the Vec inside the box the parameter is put in at the type-
-;;               variable slot, and that box does not own what it wraps
+;;
+;; (A closure handed to a callee's `(fn ...)` parameter and pushed there used
+;; to be the sixth case; its box owns it now: owned-param-box-dropped.)
 
 (defeffect Pick [] : int)
 
@@ -59,15 +59,6 @@
     (let [t (vec-pop! v)]
       (t 1))))
 
-(defn stash-fn [v : (Vec (fn [int] int)) f : (fn [int] int)] : int
-  (vec-push! v f)
-  1)
-
-(defn boxed [k : int] : int
-  (let [v : (Vec (fn [int] int)) (vec-new)]
-    (stash-fn v (fn [x : int] : int (- x k)))
-    ((vec-get v 0) 10)))
-
 (defn main [] : int
   (println (captured))
   (println (stored))
@@ -75,5 +66,4 @@
   (println (total (aliased)))
   (println (handle (twice 1) (Pick [] ^multishot k) (+ (resume k 10) (resume k 20))))
   (println (taken 41))
-  (println (boxed 3))
   0)

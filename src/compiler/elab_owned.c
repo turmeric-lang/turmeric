@@ -1111,6 +1111,48 @@ static bool ov_check_copier_call(Elab *e, const Expr *x, const Binding *fb) {
     return true;
 }
 
+/* P6, the parameter box.  A `(fn ...)` parameter arrives as an { env, fn }
+ * pair, and a slot that holds a closure word gets a box around the pair
+ * (EX_POLY_TO_FAT).  That box owned nothing, so a container or a place that
+ * dropped it freed the box and leaked the closure.  Where the parameter is
+ * MOVED -- handed to a `^own` slot, stored into a place -- the caller gave it
+ * up (P4: the parameter is consumed, so its callers pass an owner), and the
+ * box takes the env over.  `a` is the moved value; the parameter may be
+ * reached through `let` aliases, which move with it. */
+void elab_owned_box_takes_env(Expr *a) {
+    if (!g_opt_owned_containers || !a) return;
+    Expr *box = NULL;
+    Expr *x = a;
+    for (int guard = 0; x && guard < 16; guard++) {
+        if (x->kind == EX_POLY_TO_FAT) { box = x; x = x->as.poly_to_fat_.inner; }
+        else if (x->kind == EX_ASCRIBE) x = x->as.ascribe_.inner;
+        else if (x->kind == EX_REINTERPRET) x = x->as.reinterpret_.expr;
+        else break;
+    }
+    if (!box || !x || x->kind != EX_VAR) return;
+    for (const Binding *vb = x->as.var.binding; vb && !vb->is_global;
+         vb = vb->owned_alias_of) {
+        if (vb->is_param) {
+            if (!vb->owned_lambda_param && !vb->is_borrow)
+                box->as.poly_to_fat_.owns_env = true;
+            return;
+        }
+    }
+}
+
+/* P6, the parameter box, from the caller's side: an argument packed into an
+ * { env, fn } pair for a consumed `(fn ...)` parameter (EX_POLY_WRAP).  The
+ * callee drops its env, so the env must be a box: poly_wrap_.own_slot makes
+ * the emitter box a bare function pointer instead of carrying it as is. */
+static void ov_mark_own_slot(Expr *a) {
+    for (int guard = 0; a && guard < 16; guard++) {
+        if (a->kind == EX_POLY_WRAP) { a->as.poly_wrap_.own_slot = true; return; }
+        if (a->kind == EX_ASCRIBE) a = a->as.ascribe_.inner;
+        else if (a->kind == EX_REINTERPRET) a = a->as.reinterpret_.expr;
+        else return;
+    }
+}
+
 bool elab_owned_check_own_args(Elab *e, Expr *call_expr, const Binding *fb) {
     if (!g_opt_owned_containers || !fb || !call_expr) return true;
     const Expr *x = ov_peel(call_expr);
@@ -1137,6 +1179,7 @@ bool elab_owned_check_own_args(Elab *e, Expr *call_expr, const Binding *fb) {
         if (!(fb->own_param_mask & (1u << i))) continue;
         const Expr *a = x->as.call_.args[i];
         if (!a) continue;
+        ov_mark_own_slot((Expr *)a);
         const Expr *pa = ov_peel_fn_arg(a);
         /* P4: a read of a type-variable element handed to a `^own` slot is a
          * copy from one owner into another for any owning instance. */
@@ -1161,13 +1204,19 @@ bool elab_owned_check_own_args(Elab *e, Expr *call_expr, const Binding *fb) {
                     pb->own_moved = true;
                     binding_mark_moved(pb, a->span);
                 }
+                elab_owned_box_takes_env((Expr *)a);
                 continue;
             }
         }
         if (!ov_owning_type(&a->type) && !(pa && ov_owning_type(&pa->type))) continue;
         experiment_warn_if_used("owned-containers");
         const char *why = ov_own_arg_refusal(a, a->span);
-        if (!why) continue;
+        if (!why) {
+            /* A local moved here: a `let` alias of a consumed parameter
+             * hands its box the env, as the parameter itself would. */
+            elab_owned_box_takes_env((Expr *)a);
+            continue;
+        }
         const char *an = (pa && pa->kind == EX_VAR && pa->as.var.binding &&
                           pa->as.var.binding->name)
                              ? pa->as.var.binding->name->name : NULL;
@@ -1631,9 +1680,13 @@ void elab_owned_note_let_init(Binding *b, const Expr *init) {
         b->owned_tyvar_read = true;
     {
         const Expr *pi = ov_peel_fn_arg(init);
+        /* A `(fn ...)` parameter is typed as its { env, fn } carrier
+         * (is_poly_fn, the fn type in poly_type); an alias of one is the
+         * same closure too (P6, the parameter box). */
         if (pi && pi->kind == EX_VAR && pi->as.var.binding &&
             !pi->as.var.binding->is_global && pi->as.var.binding != b &&
-            (ov_owning_type(&b->type) || ov_owning_type(&pi->type)))
+            (ov_owning_type(&b->type) || ov_owning_type(&pi->type) ||
+             pi->as.var.binding->is_poly_fn))
             b->owned_alias_of = pi->as.var.binding;
     }
     bool is_read = false;

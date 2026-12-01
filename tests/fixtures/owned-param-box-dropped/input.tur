@@ -1,0 +1,71 @@
+;; owned-containers-plan P6, the parameter box (--enable=owned-containers): a
+;; closure handed in through a `(fn ...)` parameter and moved on -- stored
+;; into a `^mut` global, pushed into a Vec, passed to a function that does
+;; either -- is owned by the box the parameter is put in, so the drop that
+;; frees the box frees the closure too.  Before, the box owned nothing and
+;; the closure leaked.
+;;
+;; The shapes: a capturing lambda, a call that returns one, a named
+;; function, a capture-free lambda bound by `let` (a bare function pointer,
+;; which the caller boxes for the consumed slot), a `let` alias of the
+;; parameter, a parameter passed on, and a call through a `let` alias of the
+;; consuming function.
+;;
+;; Leak-checked: flag off, every closure stored here leaks.
+
+(defn start [x : int] : int x)
+(defn twice [x : int] : int (* 2 x))
+(def ^mut handler : (fn [int] int) start)
+
+(defn install [f : (fn [int] int)] : nil
+  (set! handler f))
+
+(defn install-alias [f : (fn [int] int)] : nil
+  (let [h f]
+    (set! handler h)))
+
+(defn relay [f : (fn [int] int)] : nil
+  (install f))
+
+(defn stash [v : (Vec (fn [int] int)) f : (fn [int] int)] : nil
+  (vec-push! v f))
+
+(defn plain [k : int] : (fn [int] int)
+  (fn [x : int] : int (+ x k)))
+
+(defn main [] : int
+  (install twice)
+  (println (handler 1))
+  (let [g twice]
+    (install g)
+    (println (handler 2)))
+  (install (plain 5))
+  (println (handler 3))
+  (install-alias (plain 6))
+  (println (handler 3))
+  (relay (plain 100))
+  (println (handler 3))
+  (let [c (fn [x : int] : int (+ x 7))]
+    (install c))
+  (println (handler 4))
+  (let [h install
+        c (fn [x : int] : int (+ x 8))]
+    (h c))
+  (println (handler 4))
+  (let [^mut i 0]
+    (while (< i 3)
+      (install (plain i))
+      (println (handler 1))
+      (set! i (+ i 1))))
+  (let [v : (Vec (fn [int] int)) (vec-new)]
+    (stash v (plain 1))
+    (stash v (fn [x : int] : int (* x 3)))
+    (stash v twice)
+    (let [c (fn [x : int] : int (- x 1))]
+      (stash v c))
+    (println ((vec-get v 0) 2))
+    (println ((vec-get v 1) 2))
+    (println ((vec-get v 2) 2))
+    (println ((vec-get v 3) 2)))
+  (install start)
+  0)

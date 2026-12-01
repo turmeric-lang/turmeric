@@ -564,6 +564,7 @@ typedef struct EmitCtx {
     char    **fatbox_keys;
     bool      fatbox_keep_emitted;   /* __tur_fatbox_keep glue is in thunk_typedefs */
     bool      polybox_emitted;       /* __tur_polybox_* glue is in thunk_typedefs */
+    bool      polycopy_emitted;      /* __tur_polycopy_drop is in thunk_typedefs */
     char    **fatbox_names;
     uint32_t  n_fatbox_keys;
     uint32_t  cap_fatbox_keys;
@@ -1695,6 +1696,7 @@ const char *ensure_static_fatbox_dual(EmitCtx *ctx, const char *win_shim,
  * header, once.  False when there is nowhere to put it. */
 bool ensure_fatbox_keep(EmitCtx *ctx);
 bool ensure_polybox(EmitCtx *ctx);
+bool ensure_polycopy(EmitCtx *ctx);
 /* catch-unwind-aggregate-return-miscompiled: per-type boxing trampoline for an
  * aggregate-returning catch-unwind / catch-panic-of thunk. */
 /* type-of-cast-kind-granularity: the `any` box tag for a type -- its TypeKind
@@ -1804,7 +1806,7 @@ char *ensure_aggregate_spill_shim(EmitCtx *ctx, const char *real_fn,
  * definition in emit_module.c. */
 char *ensure_bare_fnptr_poly_shim(EmitCtx *ctx, Type result_type,
                                   Type *param_types, uint8_t n_params,
-                                  bool erased_result);
+                                  bool erased_result, bool boxed);
 /* narrow-closure-result-read-through-int64-carrier: the C spelling of a fat
  * closure's slot-0 RESULT (a narrow integer is widened to int64_t), and the
  * widening wrapper a capturing closure's slot 0 holds for such a result.  See

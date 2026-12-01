@@ -10370,12 +10370,16 @@ static Expr *elab_call_fn_inner(Elab *e, const Form *call, Binding *fn_binding) 
          * d)` cast the struct to an integer (a C error), and `(vec-push! v d)`
          * into a `(Vec (fn ...))` was a type mismatch.  Box it into a fat
          * handle as a `^fat` sink does (EX_POLY_TO_FAT), typed with the
-         * parameter's declared signature so A binds to the function type. */
+         * parameter's declared signature so A binds to the function type.
+         * A `let` alias of the parameter is the same carrier (it inherits
+         * is_poly_fn and poly_type): `vec-set!` binds its value to one, so
+         * `(vec-set! v i f)` was refused as "expected (fn [int] : int), got
+         * (fn [int] : int)" until the alias was boxed too. */
         if (expected_arg_kind == TY_TYVAR && args[i]->type.kind == TY_PTR_VOID) {
             const Expr *pv = args[i];
             while (pv && pv->kind == EX_ASCRIBE) pv = pv->as.ascribe_.inner;
             const Binding *pb = (pv && pv->kind == EX_VAR) ? pv->as.var.binding : NULL;
-            if (pb && pb->is_param && pb->is_poly_fn && pb->poly_type &&
+            if (pb && pb->is_poly_fn && pb->poly_type &&
                 pb->poly_type->kind == TY_FN && !pb->poly_type->as.fn.cfnptr) {
                 Type *bt = (Type *)arena_alloc(e->arena, sizeof(Type));
                 *bt = *pb->poly_type;

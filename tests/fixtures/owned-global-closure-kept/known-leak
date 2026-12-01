@@ -1,2 +1,2 @@
 docs/upcoming/owned-containers-plan.md
-P6: a global in a program that can start threads keeps what set! replaces (TUR-W0721), and a closure stored through a parameter sits in a non-owning box.
+P6: a global in a program that can start threads keeps what set! replaces (TUR-W0721).

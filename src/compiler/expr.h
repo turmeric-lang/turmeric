@@ -2384,6 +2384,12 @@ struct Expr {
              * word as well.  Separate from carrier_erased_result, whose
              * readers (the float shims) only ever see a bare variable. */
             bool            carrier_erased_result_hkt;
+            /* owned-containers-plan P6 (the parameter box): the argument of
+             * a `^own` (consumed) `(fn ...)` parameter.  The callee's box
+             * then owns the env (poly_to_fat_.owns_env), so the env must be
+             * one TUR_CLOSURE_DROP can take: a bare function pointer is
+             * boxed first rather than carried in the env slot as is. */
+            bool            own_slot;
         } poly_wrap_;
         struct {
             struct Expr *inner;
@@ -2474,8 +2480,13 @@ struct Expr {
          * that carries an effect is refused there, so the CPS fat dispatch,
          * which probes slot 1 of a NULL-headered box, never needs to
          * recognise this header. */
+        /* owned-containers-plan P6 (the parameter box): owns_env, the box
+         * minted where a consumed `(fn ...)` parameter is moved -- handed to
+         * a `^own` slot or stored into a place.  Its header then drops the
+         * env with the box (__tur_polybox_drop_env): the caller gave the
+         * closure up, and the parameter is not used again. */
         struct { struct Expr *inner; const struct Type *sink_fn_type;
-                 bool stack_ok; bool field_sink; } poly_to_fat_;
+                 bool stack_ok; bool field_sink; bool owns_env; } poly_to_fat_;
         /* EX_BYVAL_CLONE: the shared view being copied. */
         struct { struct Expr *expr; } byval_clone_;
         /* Phase HRT2: Existential types.
