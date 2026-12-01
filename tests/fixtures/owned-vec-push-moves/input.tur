@@ -5,12 +5,28 @@
 ;;   a lambda written at the push, capturing or not;
 ;;   a named function (each use mints its own handle);
 ;;   a let-bound lambda whose last use is the push;
-;;   a fresh lambda per loop turn.
+;;   a fresh lambda per loop turn;
+;;   a call to a function every return of which is a fresh closure: a lambda
+;;   written in its body (through a `let`, an `if`), or a call to another
+;;   such function -- the shape turmeric-spices' signal stages have
+;;   (`(vec-of (gain 0.8) (biquad-lp ...))`).
 ;;
 ;; Not leak-checked: the container does not drop its closure elements yet
 ;; (that waits for R2's borrowed reads and P4's generic push).
 
 (defn plus1 [x : int] : int (+ x 1))
+
+(defn scale [k : int] : (fn [int] int)
+  (let [kv k]
+    (fn [x : int] : int (* x kv))))
+
+(defn scale-twice [k : int] : (fn [int] int)
+  (scale (* k 2)))
+
+(defn pick [up : bool k : int] : (fn [int] int)
+  (if up
+    (fn [x : int] : int (+ x k))
+    (scale k)))
 
 (defn main [] : int
   (let [k 5
@@ -30,4 +46,9 @@
     (println ((vec-get v 3) 1))
     (println ((vec-get v 4) 10))
     (println (vec-len v)))
+  (let [w (vec-of (scale 3) (scale-twice 3) (pick true 1) (pick false 4))]
+    (println ((vec-get w 0) 2))
+    (println ((vec-get w 1) 2))
+    (println ((vec-get w 2) 2))
+    (println ((vec-get w 3) 2)))
   0)

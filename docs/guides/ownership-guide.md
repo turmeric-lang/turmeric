@@ -125,7 +125,8 @@ so far:
   (TUR-E0005).
 - **A push moves a closure in.** `vec-push!` and `vec-set!` take their
   element `^own`, the mirror of `^borrow`: the callee takes the value and the
-  caller gives it up. A lambda written at the push, a named function, or a
+  caller gives it up. A lambda written at the push, a named function, a call
+  to a function that returns a lambda it builds (`(vec-of (gain 0.8))`), or a
   local whose last use is the push are accepted (the local is moved, so
   calling or pushing it again is TUR-E0005, and so is pushing it once per loop
   turn). A parameter, a global or another container's element is refused with

@@ -257,6 +257,8 @@ the flag forced on (a user experiments file enabling it for every fixture):
   fresh closure (TUR-E0719) and uses a pushed local again (TUR-E0005);
   `closure-slot-ptr-void-param-sinks` uses a pushed local again (TUR-E0005).
   These are lower bounds: elaboration can stop at a function's first error.
+  Rerun after `owned_returns_fresh_fn` landed: the same 5 sites, all
+  genuine (`unwrap` reads a closure its `Option` still owns).
 - **Found and fixed by the run:** P1's drop made a `^tailcall` that reads
   the Vec TUR-E0716 (now no drop there), and stdlib/markdown/block.tur's
   free-then-refill loop needed `set!` to revive a freed local.
@@ -273,12 +275,12 @@ the flag forced on (a user experiments file enabling it for every fixture):
   are newly refused, both false refusals of one shape**: `(vec-of (gain 0.8)
   (biquad-lp ...))` in signal's `05_simple_voice` example and
   `test_compose`. `gain` and `offset` return a lambda written in their body,
-  and `biquad-lp` delegates to a function that does, but R1 accepts a call's
-  result only when `returns_fresh_closure` is set, and that bit is narrower
-  (a bare capturing lambda with scalar captures). The fix is an inferred
-  "every tail of the body is a lambda written there, a named function, or a
-  call to such a function" bit for R1 to read. As in the fixtures, a file
-  that fails for another reason can hide a site behind its first error.
+  and `biquad-lp` delegates to a function that does, but R1 accepted a call's
+  result only when `returns_fresh_closure` was set, and that bit is narrower.
+  **Fixed the same day** with an inferred bit (`owned_returns_fresh_fn`,
+  below); the rerun refuses nothing: 822 files clean both ways, the same 108
+  failing with identical errors. As in the fixtures, a file that fails for
+  another reason can hide a site behind its first error.
 
 ## Phases
 
@@ -360,11 +362,22 @@ Each phase lands with a leak-checked fixture for what it frees and an
      it is TUR-E0005, and a move inside a loop body is refused as a Drop
      owner's is. A parameter, a global, a borrowed view and `vec-get`'s
      result are TUR-E0719, which names the two ways out.
+   - **Which calls return a fresh closure.** `Binding.owned_returns_fresh_fn`
+     is inferred beside the other masks: every value the function returns
+     (each tail, and each `return`) is a lambda written in its body that
+     captures no closure, a named function, or a call to another such
+     function -- through `let`, `do`, `if` and `match`. A call to a function
+     with the older `returns_fresh_closure` bit is accepted too, but that box
+     may hold closures the callee was handed (`(defn ident [f] f)` boxes
+     `f`; `fresh_closure_captured_params` names which), and those arguments
+     must be owners in turn, so `(ident f)` moves a local `f` and refuses a
+     parameter.
    - Not caught yet: a local the macro aliases first. `vec-set!` and the
      first element of `vec-of` bind their value to a macro local, which is
      what reaches the `^own` slot, so the user's local is not moved there.
    - Fixtures: `owned-vec-push-moves` (the accepted shapes) and
-     `errors/owned-vec-push-param`, `-used-again`, `-in-loop`.
+     `errors/owned-vec-push-param`, `-used-again`, `-in-loop`,
+     `-handed-back`.
 
    **Why the element drop waits for P3 and P4.** Every closure word in a
    `Vec` slot is a fat handle with a drop-glue header (a capturing env, the

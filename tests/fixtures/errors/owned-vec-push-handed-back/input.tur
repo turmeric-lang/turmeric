@@ -1,0 +1,17 @@
+;; owned-containers-plan R1 (--enable=owned-containers): a call's result is
+;; an owner a `^own` slot accepts only when everything it holds is one too.
+;; `(ident f)` returns a box around the closure it was handed, and here that
+;; closure is `keep`'s parameter, which its caller still owns -- so the push
+;; is refused (TUR-E0719).
+
+(defn ident [f : (fn [int] int)] : (fn [int] int) f)
+
+(defn keep [v : (Vec (fn [int] int)) f : (fn [int] int)] : int
+  (vec-push! v (ident f))
+  1)
+
+(defn main [] : int
+  (let [v : (Vec (fn [int] int)) (vec-new)]
+    (keep v (fn [x : int] : int (+ x 1)))
+    (println ((vec-get v 0) 1)))
+  0)

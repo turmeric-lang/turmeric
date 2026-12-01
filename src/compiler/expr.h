@@ -1038,6 +1038,13 @@ struct Binding {
     uint32_t            owned_vec_nonretain_mask;
     /* owned-containers-plan: bit i set when parameter i is declared `^own`. */
     uint32_t            own_param_mask;
+    /* owned-containers-plan R1: every value this function returns is a
+     * closure nobody else holds -- a lambda written in its body, a named
+     * function, or the result of a call to another such function -- so R1
+     * accepts a call of it as an owner (owned_infer_returns_fresh_fn).  Wider
+     * than returns_fresh_closure, which is the env-free shape the scope-exit
+     * free needs. */
+    bool                owned_returns_fresh_fn;
     /* owned-containers-plan P1: this function returns a fresh `(Vec A)` on
      * every path -- one it built and kept nowhere else -- so a let bound to a
      * call of it owns the container. */

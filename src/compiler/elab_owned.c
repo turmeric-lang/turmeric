@@ -520,12 +520,16 @@ static bool ov_param_candidate(const Binding *p) {
     return ov_type_is_vec(&p->type, NULL) || p->type.kind == TY_TYVAR;
 }
 
+static bool owned_infer_returns_fresh_fn(const Binding *b, const Expr *body);
+
 void owned_vec_infer_masks(Binding *b, Binding *const *params, uint32_t n_params,
                            const Expr *body) {
     if (!b) return;
     b->owned_vec_nonretain_mask = 0;
     b->owned_vec_returns_fresh = false;
+    b->owned_returns_fresh_fn = false;
     if (!g_opt_owned_containers || !body || b->body_is_inline_c) return;
+    b->owned_returns_fresh_fn = owned_infer_returns_fresh_fn(b, body);
     /* A greatest fixed point, as the other masks: a body that hands its
      * parameter to its own recursive call keeps the bit. */
     uint32_t m = 0;
@@ -631,12 +635,148 @@ static const char *ov_own_arg_refusal(const Expr *a, Span at) {
             const char *nm = fb && fb->name ? fb->name->name : NULL;
             if (nm && (strcmp(nm, "vec-get") == 0 || strcmp(nm, "vec-get-byval") == 0))
                 return "it is another container's element, which that container owns";
-            if (fb && fb->returns_fresh_closure) return NULL;
+            if (!fb || !fb->is_global)
+                return "it is the result of a call not known to return a fresh closure";
+            if (fb->owned_returns_fresh_fn) return NULL;
+            if (fb->returns_fresh_closure) {
+                /* A box the callee made on this call -- which may hold the
+                 * closures it was handed (`(defn ident [f] f)` boxes `f`).
+                 * Those must be owners the caller gives up as well. */
+                uint32_t held = fb->fresh_closure_captured_params;
+                for (uint32_t i = 0; i < a->as.call_.n_args && i < 32; i++) {
+                    if (!(held & (1u << i))) continue;
+                    if (ov_own_arg_refusal(a->as.call_.args[i], at))
+                        return "it holds a closure argument of the call that is not "
+                               "an owner either";
+                }
+                return NULL;
+            }
             return "it is the result of a call not known to return a fresh closure";
         }
         default:
             return "it is not a value this call can take";
     }
+}
+
+/* ------------------------------------------------------------------------- *
+ * Which calls return a fresh closure
+ * ------------------------------------------------------------------------- */
+
+static bool ov_fresh_fn(const Expr *x, int depth);
+
+/* A `let` yields a fresh closure when its body does, or when its value is one
+ * of its own locals initialised fresh and kept nowhere else in it. */
+static bool ov_let_yields_fresh_fn(const Expr *x, int depth) {
+    const Expr *body = x->as.let_.body;
+    const Expr *tail = ov_peel_fn_arg(body);
+    while (tail && tail->kind == EX_DO && tail->as.do_.n > 0) {
+        uint32_t n = ov_do_value_items(tail);
+        if (n == 0) break;
+        tail = ov_peel_fn_arg(tail->as.do_.items[n - 1]);
+    }
+    if (tail && tail->kind == EX_VAR) {
+        for (uint32_t i = 0; i < x->as.let_.n; i++) {
+            const Binding *lb = x->as.let_.bindings[i].binding;
+            if (lb != tail->as.var.binding) continue;
+            if (lb->is_mut || !ov_fresh_fn(x->as.let_.bindings[i].init, depth + 1))
+                return false;
+            const Expr *later[64];
+            uint32_t nl = 0;
+            for (uint32_t j = i + 1; j < x->as.let_.n; j++) {
+                if (nl == 64) return false;
+                later[nl++] = x->as.let_.bindings[j].init;
+            }
+            bool freed = false;
+            return ov_scope_ok(lb, later, nl, body, /*body_value_free=*/true, &freed);
+        }
+    }
+    return ov_fresh_fn(body, depth + 1);
+}
+
+static bool ov_fresh_fn(const Expr *x, int depth) {
+    if (!x || depth > 32) return false;
+    x = ov_peel_fn_arg(x);
+    if (!x) return false;
+    switch (x->kind) {
+        case EX_FN:
+            return true;
+        case EX_CLOSURE: {
+            /* A lambda whose env holds another closure shares that one with
+             * whoever owns it, so it is not a fresh owner as a whole. */
+            const struct Closure *c = x->as.closure_.closure;
+            if (!c) return false;
+            for (uint32_t i = 0; i < c->n_captures; i++) {
+                const Binding *cb = c->captures[i];
+                if (!cb || cb->is_fat || cb->is_poly_fn || ov_owning_type(&cb->type))
+                    return false;
+            }
+            return true;
+        }
+        case EX_VAR: {
+            const Binding *b = x->as.var.binding;
+            return b && b->is_global && b->source_fn_def && !b->is_mut;
+        }
+        case EX_CALL: {
+            if (x->as.call_.fn_expr || x->as.call_.ctor) return false;
+            const Binding *fb = x->as.call_.fn_binding;
+            return fb && fb->is_global &&
+                   (fb->owned_returns_fresh_fn ||
+                    (fb->returns_fresh_closure && !fb->fresh_closure_captured_params));
+        }
+        case EX_DO: {
+            uint32_t n = ov_do_value_items(x);
+            return n > 0 && ov_fresh_fn(x->as.do_.items[n - 1], depth + 1);
+        }
+        case EX_LET:
+            return ov_let_yields_fresh_fn(x, depth);
+        case EX_IF: {
+            const Expr *arms[2] = { x->as.if_.then_, x->as.if_.else_or_null };
+            if (!arms[1]) return false;
+            bool any = false;
+            for (int a = 0; a < 2; a++) {
+                const Expr *y = arms[a];
+                if (y->type.kind == TY_NEVER || y->kind == EX_RETURN ||
+                    y->kind == EX_PANIC || y->kind == EX_PANIC_WITH)
+                    continue;
+                if (!ov_fresh_fn(y, depth + 1)) return false;
+                any = true;
+            }
+            return any;
+        }
+        case EX_MATCH: {
+            bool any = false;
+            for (uint32_t i = 0; i < x->as.match_.n_arms; i++) {
+                const Expr *y = x->as.match_.arms[i].body;
+                if (y->type.kind == TY_NEVER || y->kind == EX_RETURN ||
+                    y->kind == EX_PANIC || y->kind == EX_PANIC_WITH)
+                    continue;
+                if (!ov_fresh_fn(y, depth + 1)) return false;
+                any = true;
+            }
+            return any;
+        }
+        default:
+            return false;
+    }
+}
+
+/* Every `return` under `x` hands out a fresh closure too. */
+static bool ov_returns_fresh_visit(const Expr *c, void *ud) {
+    if (c->kind == EX_RETURN && !ov_fresh_fn(c->as.return_.value, 0)) {
+        *(bool *)ud = false;
+        return true;
+    }
+    return cps_visit_children(c, ov_returns_fresh_visit, ud);
+}
+
+static bool owned_infer_returns_fresh_fn(const Binding *b, const Expr *body) {
+    if (!b || b->type.kind != TY_FN) return false;
+    const Type *rt = b->type.as.fn.result_full_type;
+    bool fn_result = rt ? ov_owning_type(rt) : ov_owning_type(&body->type);
+    if (!fn_result || !ov_fresh_fn(body, 0)) return false;
+    bool ok = true;
+    ov_returns_fresh_visit(body, &ok);
+    return ok;
 }
 
 bool elab_owned_check_own_args(Elab *e, Expr *call_expr, const Binding *fb) {
