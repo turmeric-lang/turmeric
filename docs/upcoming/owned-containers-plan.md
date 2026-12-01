@@ -276,6 +276,10 @@ the flag forced on (a user experiments file enabling it for every fixture):
   closures (TUR-E0719). The rest are unchanged: `sum-closure-payload-kept`
   (3), `closure-slot-ptr-void-param-sinks` (1), `vec-fn-element-bound-by-let`
   (2). turmeric-spices: still none.
+- **With generic reads noted: 5 fixtures.** `generic-fn-element-word-pointer-crossings`'s
+  `pick-if` returns a read of an `A` and is called with closures, and so
+  does `vec-fn-element-bound-by-let`'s `first-opt` -- the generic form of the
+  accessor R2 refuses. turmeric-spices: still none.
 - **Found and fixed by the run:** P1's drop made a `^tailcall` that reads
   the Vec TUR-E0716 (now no drop there), and stdlib/markdown/block.tur's
   free-then-refill loop needed `set!` to revive a freed local.
@@ -389,9 +393,11 @@ Each phase lands with a leak-checked fixture for what it frees and an
      `f`; `fresh_closure_captured_params` names which), and those arguments
      must be owners in turn, so `(ident f)` moves a local `f` and refuses a
      parameter.
-   - Not caught yet: a local the macro aliases first. `vec-set!` and the
-     first element of `vec-of` bind their value to a macro local, which is
-     what reaches the `^own` slot, so the user's local is not moved there.
+   - **Aliases move together** (`Binding.owned_alias_of`): a closure local
+     bound to another local is the same closure, so moving one moves the
+     other. That covers `(let [h f] ...)` and the macro locals `vec-set!` and
+     the first element of `vec-of` bind their value to
+     (`errors/owned-vec-set-alias-used-again`, `-of-alias-used-again`).
    - Fixtures: `owned-vec-push-moves` (the accepted shapes) and
      `errors/owned-vec-push-param`, `-used-again`, `-in-loop`,
      `-handed-back`.
@@ -471,8 +477,10 @@ Each phase lands with a leak-checked fixture for what it frees and an
      parameter is still refused (`owned_lambda_param`): a call through a
      lambda is not checked against its parameters.
    - **A generic element copy is refused where it matters.** A body that
-     hands a read of a type-variable element (`(vec-get v i)`, directly or
-     through a `let`) to a `^own` slot copies from one owner into another
+     keeps a read of a type-variable element (`(vec-get v i)`, directly or
+     through a `let`) -- hands it to a `^own` slot, returns it, stores it,
+     passes it where it may be kept, or uses it after a replace: R2's rules,
+     walked in a noting mode -- copies from one owner into another
      (`Binding.owned_copies_tyvar_elem`). For a scalar `A` that is fine; a
      call that makes `A` a closure -- read off the callee's `A` or `(Vec A)`
      parameters -- is TUR-E0719, and a generic caller passing its own `A`
@@ -485,7 +493,7 @@ Each phase lands with a leak-checked fixture for what it frees and an
      for a closure); recorded for the element-drop work.
    - Fixtures: `owned-vec-push-consumes-param`, `owned-vec-generic-copy-scalars`,
      `errors/owned-vec-consumed-arg-used-again`, `-consumed-param-used-again`,
-     `-generic-copy-closures`; `errors/owned-vec-push-param` is now the
+     `-generic-copy-closures`, `-generic-accessor-closures`; `errors/owned-vec-push-param` is now the
      lambda-parameter case.
 6. **P5: the other containers.** The same three rules for `Set`, `Map`,
    `mutmap` and `grid`, and for a struct field that holds a container (the
