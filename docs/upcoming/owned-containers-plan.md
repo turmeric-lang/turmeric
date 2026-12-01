@@ -10,10 +10,11 @@
 > TUR-E0005 for a moved local used again). **P3 (R2) is built for closure
 > elements**: a `vec-get` read borrows (TUR-E0720 when it is kept, or used
 > after its element is dropped or replaced), and `vec-remove!` /
-> `vec-replace!` join `vec-pop!` as the ways to take an element out. The
-> element drop is not built: it is sound only once the generic push (P4) is
-> too, which is a change to the phase order (see P2 below). P4 onwards are
-> not started.
+> `vec-replace!` join `vec-pop!` as the ways to take an element out. **P4's
+> checks are built**: a pushed `defn` parameter is inferred consuming, and
+> generic code copying a type-variable element between containers is refused
+> where the variable is a closure. The element drop itself (the rest of P2)
+> is not built yet; P5 onwards are not started.
 >
 > Drafted 2026-11-30. Decided so far: the model (a
 > push moves the value in, a read borrows, a container local is dropped at
@@ -268,6 +269,13 @@ the flag forced on (a user experiments file enabling it for every fixture):
   `(Holder h 1)`. turmeric-spices: still none. Adding `vec-remove!` and
   `vec-replace!` to stdlib/vec.tur shifted the elaborator's internal name
   counters, so every `expected.c` snapshot was regenerated with them.
+- **With P4: 7 sites in 4 fixtures, all genuine.** The inferred consuming
+  parameter turns `fn-param-through-type-variable-slot`'s pushed parameter
+  into a check at its callers, which pass; `generic-spec-carrier-crossings-4`'s
+  `via-vec` copies an element of `v` into a new Vec and is called with
+  closures (TUR-E0719). The rest are unchanged: `sum-closure-payload-kept`
+  (3), `closure-slot-ptr-void-param-sinks` (1), `vec-fn-element-bound-by-let`
+  (2). turmeric-spices: still none.
 - **Found and fixed by the run:** P1's drop made a `^tailcall` that reads
   the Vec TUR-E0716 (now no drop there), and stdlib/markdown/block.tur's
   free-then-refill loop needed `set!` to revive a freed local.
@@ -450,6 +458,35 @@ Each phase lands with a leak-checked fixture for what it frees and an
    specializes a generic body after elaboration (`mono_specs.c`), so this is
    where the container report found no elaboration-time copy could be
    inserted. It is the hardest phase.
+
+   **Built 2026-12-01, the checks** (no copy is inserted anywhere: the
+   question was settled by refusing instead):
+   - **Consuming parameters are inferred.** A `defn` parameter -- a closure,
+     or a type variable some instance makes one -- handed to a `^own` slot
+     is consumed (`Binding.own_consumed_param`): it is moved in the body
+     (a later use is TUR-E0005) and the function's `own_param_mask` gains
+     its bit, so its callers owe it an owner exactly as `vec-push!`'s do.
+     It composes: `relay` passing its parameter to `stash` consumes it too.
+     This replaces R1's refusal of a pushed `defn` parameter. A lambda's
+     parameter is still refused (`owned_lambda_param`): a call through a
+     lambda is not checked against its parameters.
+   - **A generic element copy is refused where it matters.** A body that
+     hands a read of a type-variable element (`(vec-get v i)`, directly or
+     through a `let`) to a `^own` slot copies from one owner into another
+     (`Binding.owned_copies_tyvar_elem`). For a scalar `A` that is fine; a
+     call that makes `A` a closure -- read off the callee's `A` or `(Vec A)`
+     parameters -- is TUR-E0719, and a generic caller passing its own `A`
+     on is recorded as a copier in turn. `vec-remove!`'s shift is exempt: it
+     moves each handle within one owner.
+   - **Order matters**, as for every inferred mask here: a callee defined
+     later than its caller has no bits yet when the caller is checked.
+   - **Not covered**: a generic body that uses a consumed type-variable
+     parameter again after pushing it (harmless for scalars, a second holder
+     for a closure); recorded for the element-drop work.
+   - Fixtures: `owned-vec-push-consumes-param`, `owned-vec-generic-copy-scalars`,
+     `errors/owned-vec-consumed-arg-used-again`, `-consumed-param-used-again`,
+     `-generic-copy-closures`; `errors/owned-vec-push-param` is now the
+     lambda-parameter case.
 6. **P5: the other containers.** The same three rules for `Set`, `Map`,
    `mutmap` and `grid`, and for a struct field that holds a container (the
    struct's drop glue drops it).

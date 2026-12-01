@@ -1,0 +1,38 @@
+;; owned-containers-plan P4 (--enable=owned-containers), declared at the
+;; leaves and inferred above them: a defn that hands its parameter to a `^own`
+;; slot consumes it, and its callers owe it an owner.
+;;
+;;   stash -- pushes a closure parameter; called with a lambda written at
+;;            the call and with a local (which is moved);
+;;   add   -- generic: pushes an `A`, so a closure argument is moved and an
+;;            int is untouched;
+;;   relay -- hands its parameter to stash, so it consumes it too.
+
+(defn stash [v : (Vec (fn [int] int)) f : (fn [int] int)] : int
+  (vec-push! v f)
+  1)
+
+(defn add [A] [v : (Vec A) x : A] : nil
+  (vec-push! v x))
+
+(defn relay [v : (Vec (fn [int] int)) g : (fn [int] int)] : int
+  (stash v g))
+
+(defn main [] : int
+  (let [k 5
+        v : (Vec (fn [int] int)) (vec-new)
+        f (fn [x : int] : int (+ x k))
+        g (fn [x : int] : int (* x k))
+        h (fn [x : int] : int (- x k))
+        ns (vec-of 1 2)]
+    (stash v (fn [x : int] : int (+ x 100)))
+    (stash v f)
+    (add v g)
+    (relay v h)
+    (add ns 3)
+    (println ((vec-get v 0) 1))
+    (println ((vec-get v 1) 1))
+    (println ((vec-get v 2) 1))
+    (println ((vec-get v 3) 1))
+    (println (vec-len ns)))
+  0)

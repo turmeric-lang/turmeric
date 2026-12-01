@@ -1,0 +1,24 @@
+;; owned-containers-plan P4 (--enable=owned-containers): generic code that
+;; copies an element from one Vec into another -- directly, through a `let`,
+;; or through another generic function -- is fine when the element is a
+;; scalar.  (The same calls with closures are refused:
+;; errors/owned-vec-generic-copy-closures.)
+
+(defn copy-first [A] [v : (Vec A) w : (Vec A)] : nil
+  (vec-push! w (vec-get v 0)))
+
+(defn copy-via-let [A] [v : (Vec A) w : (Vec A)] : nil
+  (let [x (vec-get v 0)]
+    (vec-push! w x)))
+
+(defn copy-all [A] [v : (Vec A) w : (Vec A)] : nil
+  (copy-first v w))
+
+(defn main [] : int
+  (let [a (vec-of 1 2)
+        b (vec-of 3)]
+    (copy-first a b)
+    (copy-via-let a b)
+    (copy-all a b)
+    (println (vec-len b)))
+  0)

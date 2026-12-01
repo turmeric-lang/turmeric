@@ -1,0 +1,7 @@
+;; owned-containers-plan P4: inside `stash`, the parameter it pushed is
+;; moved, so calling it afterwards is TUR-E0005.
+
+(defn stash [v : (Vec (fn [int] int)) f : (fn [int] int)] : int
+  (vec-push! v f)
+  (f 0))
+(defn main [] : int 0)

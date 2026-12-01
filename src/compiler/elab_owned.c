@@ -537,6 +537,7 @@ static bool ov_param_candidate(const Binding *p) {
 
 static bool owned_infer_returns_fresh_fn(const Binding *b, const Expr *body);
 static bool ov_may_drop_elems(const Binding *c, const Expr *x);
+static bool ov_is_copier(const Symbol *fn);
 
 void owned_vec_infer_masks(Binding *b, Binding *const *params, uint32_t n_params,
                            const Expr *body) {
@@ -545,8 +546,13 @@ void owned_vec_infer_masks(Binding *b, Binding *const *params, uint32_t n_params
     b->owned_vec_returns_fresh = false;
     b->owned_returns_fresh_fn = false;
     b->owned_vec_keeps_elems_mask = 0;
+    b->owned_copies_tyvar_elem = false;
     if (!g_opt_owned_containers || !body || b->body_is_inline_c) return;
     b->owned_returns_fresh_fn = owned_infer_returns_fresh_fn(b, body);
+    b->owned_copies_tyvar_elem = ov_is_copier(b->name);
+    /* P4: the parameters the body consumed through a `^own` slot. */
+    for (uint32_t i = 0; i < n_params && i < 32; i++)
+        if (params[i] && params[i]->own_consumed_param) b->own_param_mask |= 1u << i;
     {
         uint32_t k = 0, kp;
         for (uint32_t i = 0; i < n_params && i < 32; i++)
@@ -629,6 +635,7 @@ static const Expr *ov_peel_fn_arg(const Expr *a) {
             case EX_FN_TO_FAT:   a = a->as.fn_to_fat_.inner; break;
             case EX_POLY_TO_FAT: a = a->as.poly_to_fat_.inner; break;
             case EX_POLY_WRAP:   a = a->as.poly_wrap_.inner; break;
+            case EX_REINTERPRET: a = a->as.reinterpret_.expr; break;
             default:             return a;
         }
     }
@@ -815,18 +822,120 @@ static bool owned_infer_returns_fresh_fn(const Binding *b, const Expr *body) {
     return ok;
 }
 
+/* P4: the generic functions whose body copies an element of type-variable
+ * type into a `^own` slot, by name, recorded while the body is elaborated
+ * and stamped on the binding at its end (owned_vec_infer_masks). */
+#define OV_MAX_COPIERS 256
+static const Symbol *g_ov_copiers[OV_MAX_COPIERS];
+static uint32_t g_ov_n_copiers;
+static void ov_note_copier(const Symbol *fn) {
+    if (!fn) return;
+    /* vec-remove! shifts each element down one slot and then shrinks the Vec
+     * without freeing: every handle ends where exactly one was.  A move
+     * inside one owner, not a copy between two. */
+    if (ov_take_op_name(fn->name)) return;
+    for (uint32_t i = 0; i < g_ov_n_copiers; i++)
+        if (g_ov_copiers[i] == fn) return;
+    if (g_ov_n_copiers < OV_MAX_COPIERS) g_ov_copiers[g_ov_n_copiers++] = fn;
+}
+static bool ov_is_copier(const Symbol *fn) {
+    for (uint32_t i = 0; fn && i < g_ov_n_copiers; i++)
+        if (g_ov_copiers[i] == fn) return true;
+    return false;
+}
+
+/* Is `pa` a read of a container element of type-variable type -- directly,
+ * or through a local bound to one? */
+static bool ov_is_tyvar_read(const Expr *pa) {
+    if (!pa) return false;
+    if (pa->kind == EX_VAR) return pa->as.var.binding && pa->as.var.binding->owned_tyvar_read;
+    if (pa->kind != EX_CALL || pa->as.call_.fn_expr) return false;
+    /* The read itself is typed as the carrier word under the reinterpret
+     * that makes it an `A`; the caller checks the type variable. */
+    const char *nm = ov_fn_name(pa->as.call_.fn_binding);
+    return nm && strcmp(nm, "vec-get") == 0;
+}
+
+/* The concrete type a call gives the callee's parameter type `pt` -- itself
+ * a type variable, or a `(Vec A)` whose element is one -- or NULL. */
+static const Type *ov_instantiated_elem(const Type *pt, const Expr *arg, Type *tmp) {
+    if (!pt || !arg) return NULL;
+    if (pt->kind == TY_TYVAR) return &arg->type;
+    Type pe;
+    if (ov_type_is_vec(pt, &pe) && pe.kind == TY_TYVAR && ov_type_is_vec(&arg->type, tmp))
+        return tmp;
+    return NULL;
+}
+
+/* A call to a generic element copier: refused when it makes the copied type
+ * an owning one; passed on when the caller is generic itself. */
+static bool ov_check_copier_call(Elab *e, const Expr *x, const Binding *fb) {
+    const FnDef *fd = fb->source_fn_def;
+    if (!fd) return true;
+    for (uint32_t i = 0; i < x->as.call_.n_args && i < fd->n_params; i++) {
+        const Binding *p = fd->params[i];
+        if (!p) continue;
+        Type tmp;
+        const Type *it = ov_instantiated_elem(&p->type, x->as.call_.args[i], &tmp);
+        if (!it) continue;
+        if (it->kind == TY_TYVAR) {
+            ov_note_copier(e->current_fn_name);
+            continue;
+        }
+        if (!ov_owning_type(it)) continue;
+        experiment_warn_if_used("owned-containers");
+        diag_emit_with_code(DIAG_ERROR, x->as.call_.args[i]->span,
+                            TUR_E0719_OWN_ARG_NOT_AN_OWNER,
+                            "'%s' copies a container's element into a `^own` slot "
+                            "(its code is generic over the element type), and this "
+                            "call makes the element a closure, which a container "
+                            "owns -- two containers would hold one closure; take the "
+                            "element out (vec-pop!, vec-remove!, vec-replace!) "
+                            "instead of copying it, or share it with rc<T>",
+                            fb->name ? fb->name->name : "?");
+        return false;
+    }
+    return true;
+}
+
 bool elab_owned_check_own_args(Elab *e, Expr *call_expr, const Binding *fb) {
-    (void)e;
-    if (!g_opt_owned_containers || !fb || !fb->own_param_mask || !call_expr)
-        return true;
+    if (!g_opt_owned_containers || !fb || !call_expr) return true;
     const Expr *x = ov_peel(call_expr);
     if (!x || x->kind != EX_CALL) return true;
+    if (fb->owned_copies_tyvar_elem && !ov_check_copier_call(e, x, fb)) return false;
+    if (!fb->own_param_mask) return true;
     bool ok = true;
     for (uint32_t i = 0; i < x->as.call_.n_args && i < 32; i++) {
         if (!(fb->own_param_mask & (1u << i))) continue;
         const Expr *a = x->as.call_.args[i];
         if (!a) continue;
         const Expr *pa = ov_peel_fn_arg(a);
+        /* P4: a read of a type-variable element handed to a `^own` slot is a
+         * copy from one owner into another for any owning instance. */
+        if ((a->type.kind == TY_TYVAR || (pa && pa->type.kind == TY_TYVAR)) &&
+            ov_is_tyvar_read(pa)) {
+            ov_note_copier(e->current_fn_name);
+            continue;
+        }
+        /* P4, declared at the leaves and inferred above them: a defn's own
+         * parameter handed on to a `^own` slot -- a closure, or a type
+         * variable some instance makes one -- is consumed by this function.
+         * Its callers owe it an owner (owned_vec_infer_masks stamps the
+         * bit); in the body it is moved. */
+        if (pa && pa->kind == EX_VAR && pa->as.var.binding) {
+            Binding *pb = pa->as.var.binding;
+            bool owning = ov_owning_type(&a->type) || ov_owning_type(&pa->type);
+            if (pb->is_param && !pb->owned_lambda_param && !pb->is_borrow &&
+                !pb->is_global && (owning || pb->type.kind == TY_TYVAR)) {
+                pb->own_consumed_param = true;
+                if (owning) {
+                    experiment_warn_if_used("owned-containers");
+                    pb->own_moved = true;
+                    binding_mark_moved(pb, a->span);
+                }
+                continue;
+            }
+        }
         if (!ov_owning_type(&a->type) && !(pa && ov_owning_type(&pa->type))) continue;
         experiment_warn_if_used("owned-containers");
         const char *why = ov_own_arg_refusal(a, a->span);
@@ -1055,6 +1164,8 @@ static const Binding *ov_container_binding(const Expr *c) {
 
 void elab_owned_note_let_init(Binding *b, const Expr *init) {
     if (!g_opt_owned_containers || !b || !init) return;
+    if (b->type.kind == TY_TYVAR && ov_is_tyvar_read(ov_peel_fn_arg(init)))
+        b->owned_tyvar_read = true;
     bool is_read = false;
     (void)ov_init_borrow(init, &is_read);
     if (is_read) b->owned_is_read = true;

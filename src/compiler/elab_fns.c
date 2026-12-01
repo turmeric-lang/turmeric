@@ -15864,6 +15864,10 @@ static Expr *elab_fn_impl(Elab *e, const Form *call) {
             b->is_borrow = true;
             next_param_borrow = false;
         }
+        /* owned-containers-plan P4: a call through a lambda is not checked
+         * against its parameters, so a lambda's parameter is never inferred
+         * consuming the way a defn's is. */
+        b->owned_lambda_param = true;
         /* A#1 (bare-fat-lambda-param-plan): a bare ^fat lambda param holds a
          * fat-closure box.  Default it to :ptr<void> + is_fat so (g x) routes
          * through the fat-dispatch path; a later `:(fn [...] :T)` annotation

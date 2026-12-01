@@ -452,6 +452,15 @@ struct Binding {
      * container's owning element (`(let [g (vec-get v 0)] ...)`), so it is
      * not an owner R1 can move into a `^own` slot. */
     bool          owned_is_read;
+    /* owned-containers-plan P4: a lambda's parameter (owned_lambda_param),
+     * and a defn parameter the body hands to a `^own` slot
+     * (own_consumed_param) -- inferred consuming, so the function's own
+     * own_param_mask gains its bit and its callers owe it an owner. */
+    bool          owned_lambda_param;
+    bool          own_consumed_param;
+    /* owned-containers-plan P4: a local bound to `(vec-get v i)` of a
+     * TYPE-VARIABLE element -- an element some instance makes an owner. */
+    bool          owned_tyvar_read;
     /* UT0: Uniqueness type -- whether this binding holds a unique value */
     bool          is_unique;
     /* UT0: whether the unique value has been consumed (moved/aliased) */
@@ -1053,6 +1062,12 @@ struct Binding {
      * never has an element dropped or replaced by this body, so a borrow of
      * one of its elements a caller holds survives the call. */
     uint32_t            owned_vec_keeps_elems_mask;
+    /* owned-containers-plan P4: this generic function hands a container's
+     * element of type-variable type to a `^own` slot -- it copies an element
+     * from one owner into another.  Harmless for a scalar `A`; for an owning
+     * one two containers would hold one value, so a call that instantiates
+     * the variable with an owning type is refused (TUR-E0719). */
+    bool                owned_copies_tyvar_elem;
     /* owned-containers-plan P1: this function returns a fresh `(Vec A)` on
      * every path -- one it built and kept nowhere else -- so a let bound to a
      * call of it owns the container. */

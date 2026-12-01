@@ -132,6 +132,12 @@ so far:
   turn). A parameter, a global or another container's element is refused with
   TUR-E0719: move a value you own, or share it with `rc<T>`. The container does
   not yet drop its closure elements; that waits for the plan's generic push.
+- **A function that pushes its parameter consumes it.** `(defn stash [v f]
+  (vec-push! v f))` takes `f` over, so its callers give `f` up as they would
+  to `vec-push!`, and so does a function that passes its parameter on to
+  `stash`. Generic code that copies an element from one Vec into another --
+  `(vec-push! w (vec-get v i))` over an `A` -- is fine for scalars and refused
+  (TUR-E0719) when the call makes `A` a closure.
 - **A read borrows.** `(vec-get v i)` of a closure may be called -- directly,
   `((vec-get v 0) x)`, or through a `let` -- or passed to a parameter that
   only calls it. Returning it, storing it, capturing it in a lambda, or
