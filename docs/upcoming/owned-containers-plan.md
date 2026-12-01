@@ -336,6 +336,14 @@ the flag forced on (a user experiments file enabling it for every fixture):
   place now. The leak-check gate forced on: 378 pass, 24 known, and the 8
   refused fixtures fail to build (no ASan error anywhere). turmeric-spices
   (no closure-typed global): unchanged, 822 clean, 108 failing alike.
+- **With `^thread-local` places, the discard drops and TUR-E0722
+  (2026-12-01): 15 fixtures refused, all genuine.** The 13 above, plus
+  `r7rs-threads-stress` (its shared persistent `Map` is reassigned with
+  `map-assoc`: TUR-E0722, which P7 lifts) and `thread-local-fn-global-call`
+  (it binds a `^thread-local` closure global with `let` to test that path
+  flag off: TUR-E0720). The two other differences are as before:
+  `cli-run-program-args` prints the flag's warning, and `map-typed-consumer`'s
+  snapshot moves because its map is now dropped.
 - **Found by P6's probes:** an annotated fn-typed global initialised from a
   `let` that yields a capturing lambda segfaults at its first call, with or
   without the flag
