@@ -6850,8 +6850,8 @@ static int64_t __tur_adapt0_const_char___int64_t_as_int64_t_int64_t(void *__e, i
     const char * r = ((const char * (*)(void *, int64_t))(intptr_t)((int64_t *)__e)[0])(__e, a0);
     return (int64_t)(intptr_t)(r);
 }
-static const tur_site_t __tur_site_138 = { "vec.tur", 628 };
-static const tur_site_t __tur_site_140 = { "vec.tur", 628 };
+static const tur_site_t __tur_site_138 = { "vec.tur", 637 };
+static const tur_site_t __tur_site_140 = { "vec.tur", 637 };
 typedef int64_t (*tur_thunk_int64_t_int64_t_t)(void *, int64_t);
 static int64_t __tur_bare2word_int64_t_bool(void *__e, int64_t a0) {
     bool p0 = (bool)a0;
@@ -9232,8 +9232,35 @@ static bool vec_hyeq_hyloop(int64_t x, int64_t y, int64_t i, int64_t len) {
 static void tur_hyowned_hyplace_hyop(int64_t op, int64_t id, int64_t word) {
         typedef struct { int64_t busy; int64_t n; int64_t cap; int64_t *parked; } tur_owned_place_t;
   static tur_owned_place_t places[256];
-  if (id < 1 || id > 255) return;
-  tur_owned_place_t *p = &places[id];
+  static pthread_key_t tl_key;
+  static int tl_state;
+  tur_owned_place_t *p;
+  if (id >= 257 && id <= 511) {
+      if (TUR_ATOMIC_LOAD_INT(&tl_state, __ATOMIC_ACQUIRE) != 2) {
+          int expect = 0;
+          if (TUR_ATOMIC_CAS_INT(&tl_state, &expect, 1, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+              if (pthread_key_create(&tl_key, free) != 0) {
+                  fprintf(stderr, "tur: pthread_key_create failed for ^thread-local places\n");
+                  abort();
+              }
+              expect = 1;
+              (void)TUR_ATOMIC_CAS_INT(&tl_state, &expect, 2, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+          } else {
+              while (TUR_ATOMIC_LOAD_INT(&tl_state, __ATOMIC_ACQUIRE) != 2) { }
+          }
+      }
+      tur_owned_place_t *rows = (tur_owned_place_t *)pthread_getspecific(tl_key);
+      if (!rows) {
+          rows = (tur_owned_place_t *)calloc(256, sizeof *rows);
+          if (!rows) { fprintf(stderr, "tur: oom\n"); abort(); }
+          pthread_setspecific(tl_key, rows);
+      }
+      p = &rows[id - 256];
+  } else if (id >= 1 && id <= 255) {
+      p = &places[id];
+  } else {
+      return;
+  }
   if (op == 0) { p->busy++; return; }
   if (op == 1) {
       if (p->busy > 0) p->busy--;

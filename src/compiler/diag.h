@@ -571,6 +571,10 @@ typedef enum DiagCode {
      * holding a closure, in a program that can start a thread, is not freed
      * on reassignment -- another thread may be calling what it would drop. */
     TUR_W0721_PLACE_NOT_DROPPED_THREADS,
+    /* owned-containers-plan P6 (--enable=owned-containers): a `set!` of a
+     * global that holds a container (or a struct that holds one) would leak
+     * the one it replaces; dropping it is not built, so it is refused. */
+    TUR_E0722_CONTAINER_GLOBAL_REASSIGNED,
 } DiagCode;
 
 typedef enum DiagLevel {

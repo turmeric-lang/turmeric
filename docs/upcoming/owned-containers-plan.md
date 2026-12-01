@@ -25,8 +25,9 @@
 > `set!` drops the closure it overwrites, deferred while a call through the
 > global runs, and kept (with TUR-W0721) in a program that can start a
 > thread. A `^thread-local` one drops in any program, each thread counting
-> its own calls, and a thread's exit drops its value. A global holding a
-> container and an `rc`-shared container are P6's open part.
+> its own calls, and a thread's exit drops its value. A `set!` of a global
+> holding a container is refused (TUR-E0722) rather than leaked; dropping
+> it, and an `rc`-shared container, are P6's open part.
 >
 > Drafted 2026-11-30. Decided so far: the model (a
 > push moves the value in, a read borrows, a container local is dropped at
@@ -715,13 +716,26 @@ Each phase lands with a leak-checked fixture for what it frees and an
      destructor (`__tur_tl_block_free`, emitted) drops each thread-local
      place that drops. The main thread's value is still held at exit, as a
      plain global's is.
-   - **Not yet.** A global holding a container (its elements' drops,
-     deferred the same way); an `rc`-shared container. Deferred on purpose
-     (2026-12-01): 2 fixtures and no spice keep a container in a `^mut`
-     global, and its R2 would have to count every read of the global, not
-     only calls -- the stdlib's `vec-set!`, `vec-free` and
+   - **A global holding a container is refused, not dropped** (decided
+     2026-12-01: refuse rather than leak). A `set!` of a global that holds
+     a `Vec`, `MutableMap`, `Map` or `Set` -- or a struct that holds one --
+     is TUR-E0722 under the flag, since nothing drops the container it
+     replaces (`elab_owned_check_container_global_set`). Change it in
+     place; a persistent `Map` or `Set` keeps its versions in a local or
+     becomes a `MutableMap`. Its initial value and in-place changes are
+     unaffected, and a never-reassigned global is not a leak. Dropping on
+     reassignment instead is deferred: 2 fixtures and no spice reassign
+     such a global, and the drop would need every read of the global
+     counted, not only calls -- the stdlib's `vec-set!`, `vec-free` and
      `vec-drop-last!` macros bind the container to a `let` first, and a
-     later argument of the same macro can run code that reassigns it. A closure stored
+     later argument of the same macro can run code that reassigns it.
+     Forced on, the two that reassign are `r7rs-threads-stress` (a
+     persistent `Map` updated with `map-assoc`) and
+     `owned-vec-local-dropped-kept`, whose "stored" case now pushes into
+     a global's `Vec` instead. Fixture: `errors/owned-global-container-set`.
+   - **Not yet: an `rc`-shared container.** Nothing to refuse today: `deref`
+     of an `rc` holding a `Vec` does not type-check, so no program shares
+     one (checked 2026-12-01). A closure stored
      through a `defn` parameter is the parameter's non-owning box, so
      dropping it leaves the closure (the same gap as a closure pushed into a
      Vec through a parameter).

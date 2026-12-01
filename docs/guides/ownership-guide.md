@@ -180,6 +180,13 @@ so far:
   not freed (TUR-W0721) -- unless the global is `^thread-local`: each thread
   then has its own value and calls only its own, so a `set!` frees what it
   replaces in any program, and a thread's exit frees its last value.
+- **A global that holds a container cannot be reassigned.** A `Vec`,
+  `MutableMap`, `Map` or `Set` in a global -- or a struct holding one -- is
+  not freed when a `set!` replaces it, so the flag refuses the `set!`
+  (TUR-E0722) rather than leak it. Change the container in place
+  (`vec-push!`, `vec-set!`, `mutmap-set!`, ...). A persistent `Map` or `Set`
+  makes a new version at every `map-assoc` or `set-add`: keep the versions in
+  a local, or hold a `MutableMap` instead.
 
 ## Reassigning an `rc<T>` binding with `set!`
 

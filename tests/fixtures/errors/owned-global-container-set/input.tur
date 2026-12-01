@@ -1,0 +1,21 @@
+;; owned-containers-plan P6 (--enable=owned-containers): a global that holds
+;; a container is not dropped yet, so a `set!` would leak the container it
+;; replaces -- and every closure in it.  The flag refuses the reassignment
+;; instead (TUR-E0722): change the container in place, or, for a persistent
+;; map, keep its versions in a local or hold a MutableMap.
+
+(defstruct Bag [items : (Vec int) n : int])
+
+(defn fresh-ints [] : (Vec int) (vec-new))
+
+(def ^mut pending : (Vec int) (vec-new))
+(def ^mut index : (Map int int) (map-new))
+(def ^mut bag : Bag (Bag (vec-new) 0))
+
+(defn main [] : int
+  (vec-push! pending 1)
+  (set! pending (fresh-ints))
+  (set! index (map-assoc index 1 2))
+  (set! bag (Bag (fresh-ints) 1))
+  (println (vec-len pending))
+  0)

@@ -1,0 +1,4 @@
+TUR-E0722
+'pending' is a global that holds a Vec
+'index' is a global that holds a persistent Map
+'bag' is a global that holds a struct with a container in it

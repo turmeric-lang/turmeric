@@ -473,6 +473,7 @@ const char *diag_code_to_string(DiagCode code) {
         case TUR_E0719_OWN_ARG_NOT_AN_OWNER:       return "TUR-E0719";
         case TUR_E0720_ELEMENT_BORROW_KEPT:        return "TUR-E0720";
         case TUR_W0721_PLACE_NOT_DROPPED_THREADS:  return "TUR-W0721";
+        case TUR_E0722_CONTAINER_GLOBAL_REASSIGNED: return "TUR-E0722";
         case TUR_E0400_CONTRACT_VIOLATED:          return "TUR-E0400";
         case TUR_E0401_POSTCOND_VIOLATED:          return "TUR-E0401";
         /* No `default:` -- a member added to the enum without a case is a
@@ -691,6 +692,7 @@ DiagCode diag_code_from_string(const char *s) {
     if (strcmp(s, "TUR-E0719") == 0) return TUR_E0719_OWN_ARG_NOT_AN_OWNER;
     if (strcmp(s, "TUR-E0720") == 0) return TUR_E0720_ELEMENT_BORROW_KEPT;
     if (strcmp(s, "TUR-W0721") == 0) return TUR_W0721_PLACE_NOT_DROPPED_THREADS;
+    if (strcmp(s, "TUR-E0722") == 0) return TUR_E0722_CONTAINER_GLOBAL_REASSIGNED;
     if (strcmp(s, "TUR-E0400") == 0) return TUR_E0400_CONTRACT_VIOLATED;
     if (strcmp(s, "TUR-E0401") == 0) return TUR_E0401_POSTCOND_VIOLATED;
     return DIAG_CODE_NONE;
@@ -3742,6 +3744,25 @@ static const DiagExplanation diag_explanations_[] = {
       "thread counts its own calls, a `set!` drops what it replaces in any\n"
       "program, and a thread's exit drops the value it last held.\n"
       "See docs/upcoming/owned-containers-plan.md.\n",
+    },
+    { TUR_E0722_CONTAINER_GLOBAL_REASSIGNED,
+      "TUR-E0722: a global that holds a container is reassigned\n"
+      "\n"
+      "Under --enable=owned-containers a container owns what it holds and is\n"
+      "freed when its owner is done with it.  A global that holds a Vec, a\n"
+      "MutableMap, a Map or a Set -- or a struct that holds one -- is not freed\n"
+      "yet when a `set!` gives it a new value, so the old container, and every\n"
+      "closure in it, would leak.  The flag refuses that rather than leak:\n"
+      "\n"
+      "    (def ^mut pending : (Vec int) (vec-new))\n"
+      "    (set! pending (fresh))      ; TUR-E0722\n"
+      "\n"
+      "Change the container in place instead (vec-push!, vec-set!,\n"
+      "vec-drop-last!, mutmap-set!, mutmap-delete!).  A persistent Map or Set\n"
+      "makes a new version at every map-assoc or set-add, so a global cannot\n"
+      "follow it: keep the versions in a local, where each is dropped at scope\n"
+      "exit, or hold a MutableMap and change it with mutmap-set!.\n"
+      "See docs/upcoming/owned-containers-plan.md (P6).\n",
     },
     { TUR_E0006_OPERATOR_LOOKUP_FAILED,
       "TUR-E0006: Operator lookup failed\n"

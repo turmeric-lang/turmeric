@@ -8080,6 +8080,12 @@ Expr *elab_set(Elab *e, const Form *call) {
         return out;
     }
 
+    /* owned-containers-plan P6: a global that holds a container would leak
+     * the one a `set!` replaces; the flag refuses it (TUR-E0722), and goes
+     * on elaborating so every such `set!` is reported. */
+    if (g_opt_owned_containers)
+        (void)elab_owned_check_container_global_set(b, call->span);
+
     /* owned-containers-plan P6: a `set!` of a place (a `^mut` global that
      * owns the closure it holds) drops the value it overwrites, deferred
      * while a call through the place runs. */

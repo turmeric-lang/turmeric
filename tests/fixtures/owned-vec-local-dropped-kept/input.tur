@@ -4,7 +4,8 @@
 ;; wrong free fails the leak-check gate as an ASan error rather than a leak.
 ;;
 ;;   captured -- a lambda captures the local (it could be called later)
-;;   stored   -- a callee keeps the handle in a global
+;;   stored   -- a callee keeps the handle in a global's Vec (pushed: a
+;;               `set!` of a global holding a container is TUR-E0722)
 ;;   aliased  -- a second local holds the same handle past the first's use
 ;;   twice    -- a perform answered twice: a CPS-colored body re-runs the
 ;;               block's tail once per resume, so its drop would run twice
@@ -16,7 +17,7 @@
 
 (defeffect Pick [] : int)
 
-(def ^mut keep-v : (Vec int) (vec-new))
+(def keep-all : (Vec (Vec int)) (vec-new))
 
 (defn total [v : (Vec int)] : int
   (let [^mut i 0
@@ -27,7 +28,7 @@
     s))
 
 (defn stash [v : (Vec int)] : int
-  (set! keep-v v)
+  (vec-push! keep-all v)
   1)
 
 (defn captured [] : int
@@ -70,7 +71,7 @@
 (defn main [] : int
   (println (captured))
   (println (stored))
-  (println (total keep-v))
+  (println (total (vec-get keep-all 0)))
   (println (total (aliased)))
   (println (handle (twice 1) (Pick [] ^multishot k) (+ (resume k 10) (resume k 20))))
   (println (taken 41))
