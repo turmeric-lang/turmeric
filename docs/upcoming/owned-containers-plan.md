@@ -267,7 +267,18 @@ the flag forced on (a user experiments file enabling it for every fixture):
 - **The leak-check gate with the flag forced on**: all 404 leak-checked
   fixtures pass or leak what their marker records (382 pass, 22 known), with
   no ASan error from any new drop.
-- turmeric-spices was not in this container; it is still to be run.
+- **turmeric-spices (`880604a`)**: `tur check` on all 930 source files with
+  the flag off and on. 820 are clean both ways and 108 fail the same way with
+  and without it (unrelated: linear-value errors, unfetched deps). **2 files
+  are newly refused, both false refusals of one shape**: `(vec-of (gain 0.8)
+  (biquad-lp ...))` in signal's `05_simple_voice` example and
+  `test_compose`. `gain` and `offset` return a lambda written in their body,
+  and `biquad-lp` delegates to a function that does, but R1 accepts a call's
+  result only when `returns_fresh_closure` is set, and that bit is narrower
+  (a bare capturing lambda with scalar captures). The fix is an inferred
+  "every tail of the body is a lambda written there, a named function, or a
+  call to such a function" bit for R1 to read. As in the fixtures, a file
+  that fails for another reason can hide a site behind its first error.
 
 ## Phases
 
