@@ -1,0 +1,4 @@
+TUR-E0720
+'handlers' is a `^mut` global that owns its Vec
+binds one of its closures with `let`
+the `set!` is here

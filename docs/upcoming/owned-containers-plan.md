@@ -28,10 +28,11 @@
 > its own calls, and a thread's exit drops its value. A closure stored
 > through a `defn` parameter is owned by the box it is stored in. **P7, added
 > 2026-12-01 to replace the refusal of a `set!` of a global holding a
-> container (TUR-E0722), is built for a `Vec`, `MutableMap`, `Map` or `Set`
-> whose elements own nothing**: a `set!` frees the one it replaces, deferred
-> while a use holding it runs. Closure elements and a struct holding a
-> container are still refused (TUR-E0722); P8 (graduation) waits for them.
+> container (TUR-E0722), is built for a `Vec` or `MutableMap` (closures
+> included) and a `Map` or `Set` whose elements own nothing**: a `set!`
+> frees the one it replaces, deferred while a use holding it runs. A `Map`
+> of closures and a struct holding a container are still refused
+> (TUR-E0722); P8 (graduation) waits for them.
 > An `rc`-shared container is P6's open part.
 >
 > Drafted 2026-11-30. Decided so far: the model (a
@@ -917,8 +918,27 @@ Each phase lands with a leak-checked fixture for what it frees and an
      container, and only for a global that is reassigned). A
      `^thread-local` one frees what a `set!` replaces in any program.
    - **The interpreter** neither counts nor frees; R1 and R2 apply.
-   - **Not yet**: closure elements (the reads of an element must be counted
-     too, and the element drops follow), a struct holding a container, a
+   - **Closure elements** (built the same day, after the rest): a `Vec` or
+     `MutableMap` global of closures is a place too, and its free runs each
+     closure's drop glue (`vec-free-o` bit 2, `mutmap-free-o` bit 0). A
+     closure read out of it may be running when the global is reassigned
+     -- a handler that installs a new table -- so these count as well: a
+     call whose head is a read of an element, `((vec-get g i) x)`, and a
+     read handed to code that may call it. A read kept in a `let` of the
+     program's own would outlive a free that no count covers, so once the
+     global is reassigned it is TUR-E0720: call the element in place
+     (`errors/owned-global-closure-elem-let-bound`). The compiler's own
+     locals (`__` names, the hidden call head among them) are not refused.
+     A persistent `Map` of closures stays TUR-E0722: its versions share
+     their entries, and freeing a Map does not free its closures.
+     Fixture: `owned-global-closures-dropped` (leak-checked, the same
+     output on all three engines; flag off it leaks 1272 B in 30
+     allocations): a handler reassigns the very global it was called
+     through, then reads its own capture.
+   - **Not yet**: the discards on a global's container -- a closure that
+     `vec-set!`, `vec-drop-last!`, `mutmap-set!` over an existing key or
+     `mutmap-delete!` removes from a global is not freed (it leaks, as it
+     always has; P2 frees them for a local), a `Map` of closures, a struct holding a container, a
      `^thread-local` container freed at its thread's exit (the per-thread
      block's destructor only drops closures; the thread's last container
      leaks), and the TCO caveat P6 has: a counted call in tail position is
@@ -927,8 +947,8 @@ Each phase lands with a leak-checked fixture for what it frees and an
      output on all three engines; flag off it leaks 1688 B in 37
      allocations), `owned-global-container-kept` (known-leak: the thread
      rule, with its warning, and the thread-exit gap),
-     `errors/owned-global-container-set` (now the closure-element and
-     struct cases), `errors/owned-global-container-not-lent`,
+     `errors/owned-global-container-set` (now a `Map` of closures and a
+     struct), `errors/owned-global-container-not-lent`,
      `errors/owned-global-container-set-not-owner`.
 9. **P8: graduation.** The refused-site counts, the migrations, and the flag
    becomes the default. Not before P7: the flag does not graduate with a

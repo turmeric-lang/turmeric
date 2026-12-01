@@ -1,26 +1,26 @@
 ;; owned-containers-plan P6/P7 (--enable=owned-containers): a global whose
-;; container a `set!` cannot free yet.  P7 frees a reassigned `Vec`,
-;; `MutableMap`, `Map` or `Set` whose elements own nothing
-;; (owned-global-container-dropped); these two still leak the one a `set!`
-;; replaces, so the flag refuses the reassignment instead (TUR-E0722):
+;; container a `set!` cannot free yet.  P7 frees a reassigned `Vec` or
+;; `MutableMap` (closures included), and a `Map` or `Set` whose elements own
+;; nothing (owned-global-container-dropped, owned-global-closures-dropped);
+;; these two would still leak the one a `set!` replaces, so the flag refuses
+;; the reassignment instead (TUR-E0722):
 ;;
-;;   handlers -- a Vec of closures: freeing it means freeing each closure,
-;;               and a read of one may still be running
-;;   bag      -- a struct that holds a container
+;;   routes -- a persistent Map of closures: its versions share their
+;;             entries, and a closure carries no count, so freeing a Map does
+;;             not free its closures
+;;   bag    -- a struct that holds a container
 ;;
 ;; Change the container in place instead.
 
 (defstruct Bag [items : (Vec int) n : int])
 
 (defn fresh-ints [] : (Vec int) (vec-new))
-(defn fresh-handlers [] : (Vec (fn [int] int)) (vec-new))
 
-(def ^mut handlers : (Vec (fn [int] int)) (vec-new))
+(def ^mut routes : (Map int (fn [int] int)) (map-new))
 (def ^mut bag : Bag (Bag (vec-new) 0))
 
 (defn main [] : int
-  (vec-push! handlers (fn [x : int] : int (+ x 1)))
-  (set! handlers (fresh-handlers))
+  (set! routes (map-assoc routes 1 (fn [x : int] : int (+ x 1))))
   (set! bag (Bag (fresh-ints) 1))
-  (println (vec-len handlers))
+  (println (map-count routes))
   0)

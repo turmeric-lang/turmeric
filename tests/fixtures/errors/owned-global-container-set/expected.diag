@@ -1,4 +1,4 @@
 TUR-E0722
-'handlers' is a global that holds a Vec
-its elements are closures
+'routes' is a global that holds a persistent Map
+its values are closures
 'bag' is a global that holds a struct with a container in it

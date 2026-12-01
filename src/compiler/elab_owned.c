@@ -2341,8 +2341,9 @@ bool elab_owned_check_container_global_set(const Binding *b, Span at) {
     const char *why =
         k == OC_NONE ? "it is a struct that holds a container, which a `set!` does "
                        "not free yet"
-        : ov_owning_type(&val) ? "its elements are closures, which a `set!` of the "
-                                 "global does not free yet"
+        : (k == OC_MAP && ov_owning_type(&val))
+            ? "its values are closures, which freeing a persistent "
+                                 "Map does not free (its versions share them)"
         : ov_container_place_kind(b) == OC_NONE
             ? "its elements own something (a boxed key or value), which a `set!` "
               "of the global does not free"
@@ -2505,7 +2506,9 @@ Form *elab_owned_place_rewrite_call(Elab *e, Form *call) {
         call->as.list.len == 0 || call == g_ov_place_skip)
         return NULL;
     const Form *head = call->as.list.items[0];
-    if (!head || head->tag != F_SYM) return NULL;
+    if (!head || head->tag != F_SYM)
+        return g_ov_any_container_place && head ? ov_container_place_rewrite_call(e, call)
+                                                : NULL;
     Binding *b = scope_lookup(e->scope, head->as.sym);
     if (!b || !b->owned_place_id || b->owned_place_kind)
         return g_ov_any_container_place ? ov_container_place_rewrite_call(e, call) : NULL;
@@ -2656,11 +2659,25 @@ static OvKind ov_container_place_kind(const Binding *b) {
     memset(&val, 0, sizeof val);
     memset(&key, 0, sizeof key);
     OvKind k = ov_container_kind(&b->type, &val, &key);
-    if (k == OC_NONE || ov_owning_type(&val)) return OC_NONE;
+    if (k == OC_NONE) return OC_NONE;
+    /* Closure elements: a Vec's and a MutableMap's are freed with it (their
+     * reads are counted, below); a persistent Map's versions share theirs,
+     * and a closure carries no count, so a Map of closures is not a place. */
+    if (ov_owning_type(&val) && k != OC_VEC && k != OC_MUTMAP) return OC_NONE;
     bool closures = false;
     OvKind k2 = OC_NONE;
-    if (!ov_drop_eligible(&b->type, &k2, &closures) || closures) return OC_NONE;
+    if (!ov_drop_eligible(&b->type, &k2, &closures)) return OC_NONE;
     return k;
+}
+
+/* Does container place `b` own closure elements (freed with it)? */
+static bool ov_place_closures(const Binding *b) {
+    if (!b || !b->owned_place_kind) return false;
+    Type val, key;
+    memset(&val, 0, sizeof val);
+    memset(&key, 0, sizeof key);
+    (void)ov_container_kind(&b->type, &val, &key);
+    return ov_owning_type(&val);
 }
 
 /* Called from elab_owned_note_global_def: make `b` a container place when
@@ -2771,6 +2788,7 @@ static Form *ov_container_place_rewrite_set(Elab *e, const Form *call, const Bin
     Arena *a = e->arena;
     Span sp = call->span;
     OvKind k = (OvKind)b->owned_place_kind;
+    bool cl = ov_place_closures(b);   /* free each closure with it */
     Form *id = form_int(a, sp, ov_place_wire_id(b));
     /* The new value is bound before the store, where nothing gives it the
      * global's type: `(mutmap-new)` alone leaves K and V open.  Ascribe it. */
@@ -2795,13 +2813,13 @@ static Form *ov_container_place_rewrite_set(Elab *e, const Form *call, const Bin
                        form_int(a, sp, 1) };
     Form *now_i[3] = { form_sym(a, sp, intern_cstr(e->st, "when")),
                        form_list(a, sp, eq1_i, 3),
-                       ov_drop_form(e, ov_sym_target, "__ov_place_old", k, false, sp) };
+                       ov_drop_form(e, ov_sym_target, "__ov_place_old", k, cl, sp) };
     /* (when (= s 2) (tur-owned-place-park ID (fn [] : int (do FREE 0)))) */
     Form *eq2_i[3] = { form_sym(a, sp, intern_cstr(e->st, "=")),
                        form_sym(a, sp, intern_cstr(e->st, "__ov_place_s")),
                        form_int(a, sp, 2) };
     Form *tdo_i[3] = { form_sym(a, sp, intern_cstr(e->st, "do")),
-                       ov_drop_form(e, ov_sym_target, "__ov_place_old", k, false, sp),
+                       ov_drop_form(e, ov_sym_target, "__ov_place_old", k, cl, sp),
                        form_int(a, sp, 0) };
     Form *fn_i[3] = { form_sym(a, sp, intern_cstr(e->st, "fn")),
                       form_vec(a, sp, NULL, 0),
@@ -2838,6 +2856,17 @@ static Binding *ov_form_container_place(Elab *e, const Form *f) {
         return NULL;
     }
     return NULL;
+}
+
+/* `(vec-get G i)` / `(mutmap-get G h k)` of a place whose elements are
+ * closures: a read that hands out a closure the place's free would free. */
+static Binding *ov_form_elem_read_place(Elab *e, const Form *f) {
+    if (!f || f->tag != F_LIST || f->as.list.len < 2) return NULL;
+    const Form *h = f->as.list.items[0];
+    if (!h || h->tag != F_SYM || !h->as.sym || !ov_read_op_name(h->as.sym->name))
+        return NULL;
+    Binding *pb = ov_form_container_place(e, f->as.list.items[1]);
+    return (pb && ov_place_closures(pb)) ? pb : NULL;
 }
 
 /* Wrap `inner` so the places in `ids` count while it runs:
@@ -2877,8 +2906,18 @@ static void ov_add_place_id(int64_t *ids, uint32_t *n, uint32_t cap, const Bindi
  * is an argument and the callee is a Turmeric function (or an inline-C one
  * that takes a function), or a later argument is itself a call. */
 static Form *ov_container_place_rewrite_call(Elab *e, Form *call) {
-    if (call->as.list.len < 2) return NULL;
+    if (call->as.list.len < 1) return NULL;
     const Form *head = call->as.list.items[0];
+    /* `((vec-get G i) x)`: a call through a closure element runs it while
+     * the place holds it. */
+    {
+        Binding *hb = ov_form_elem_read_place(e, head);
+        if (hb) {
+            int64_t ids[1] = { ov_place_wire_id(hb) };
+            return ov_wrap_counted(e, call, ids, 1);
+        }
+    }
+    if (call->as.list.len < 2) return NULL;
     Binding *fb = (head && head->tag == F_SYM) ? scope_lookup(e->scope, head->as.sym) : NULL;
     /* A macro (no binding) expands to calls and `let`s, which count. */
     if (!fb) return NULL;
@@ -2903,6 +2942,11 @@ static Form *ov_container_place_rewrite_call(Elab *e, Form *call) {
     for (uint32_t i = 1; i < call->as.list.len; i++) {
         const Form *a = call->as.list.items[i];
         Binding *pb = ov_form_container_place(e, a);
+        /* A closure element handed to code that may call it. */
+        if (!pb && runs_code) {
+            Binding *rb = ov_form_elem_read_place(e, a);
+            if (rb) { seen = true; ov_add_place_id(ids, &n, 8, rb); continue; }
+        }
         if (pb) {
             seen = true;
             if (runs_code) ov_add_place_id(ids, &n, 8, pb);
@@ -3051,6 +3095,19 @@ static void ov_gp_walk(OvGp *w, const Expr *x, bool value_free) {
                                        "binds it with `let` -- use the global itself");
                     ov_gp_walk(w, init, true);
                     continue;
+                }
+                /* A closure element of a place, kept by a local of the
+                 * program's own: the place's free would free it under the
+                 * local.  (The compiler's own locals -- `__` names, such as
+                 * the hidden call head -- are counted where they are.) */
+                {
+                    const Expr *rc = ov_read_container(init);
+                    const Binding *rg = rc ? ov_gp_place(w, rc) : NULL;
+                    if (rg && ov_place_closures(rg) && lb && lb->name &&
+                        strncmp(lb->name->name, "__", 2) != 0)
+                        ov_place_note_keep((Binding *)rg, init->span,
+                                           "binds one of its closures with `let` -- "
+                                           "call it in place, `((vec-get g i) x)`");
                 }
                 ov_gp_walk(w, init, false);
             }

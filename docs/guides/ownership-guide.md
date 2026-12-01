@@ -184,11 +184,13 @@ so far:
   then has its own value and calls only its own, so a `set!` frees what it
   replaces in any program, and a thread's exit frees its last value.
 - **A `^mut` global that holds a container owns it.** When it holds a
-  `Vec`, `MutableMap`, `Map` or `Set` whose elements own nothing (scalars,
-  `cstr`, plain structs; a map's or set's keys scalars) and starts from a
-  fresh one, a `set!` frees the container it replaces -- after any use that
-  holds the old one is done, so a function you lend the global to may
-  reassign it. `(set! seen (map-assoc seen k v))` keeps one version alive,
+  `Vec` or `MutableMap` (of closures too), or a `Map` or `Set` whose
+  elements own nothing (scalars, `cstr`, plain structs; a map's or set's
+  keys scalars), and starts from a fresh one, a `set!` frees the container
+  it replaces, closures included -- after any use that holds the old one is
+  done, so a function you lend the global to, or a closure you call out of
+  it, may reassign it. Keep a closure read out of it by calling it in
+  place, `((vec-get handlers i) x)`, not in a `let`. `(set! seen (map-assoc seen k v))` keeps one version alive,
   not all of them. What you store must be a container it can own, a fresh
   one or a local (TUR-E0719), and once the global is reassigned anywhere it
   can only be lent: returning it, storing it, binding it with your own
@@ -197,8 +199,8 @@ so far:
   global that is never reassigned is not restricted. In a program that can
   start threads the old one is not freed (TUR-W0721), unless the global is
   `^thread-local`.
-- **Some globals that hold a container cannot be reassigned yet.** One
-  whose elements are closures, or a struct that holds a container, is not
+- **Some globals that hold a container cannot be reassigned yet.** A
+  persistent `Map` of closures, or a struct that holds a container, is not
   freed when a `set!` replaces it, so for now the flag refuses the `set!`
   (TUR-E0722) rather than leak it. Change the container in place
   (`vec-push!`, `vec-set!`, `mutmap-set!`, ...). The rest of phase P7 of the

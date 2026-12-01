@@ -1,0 +1,55 @@
+;; owned-containers-plan P7 (--enable=owned-containers): a `^mut` global
+;; holding a `Vec` or a `MutableMap` of closures owns it, closures included.
+;; A `set!` frees the container it replaces and every closure in it --
+;; deferred while a call through one of its closures runs.  The handler
+;; `arm` installs reassigns `handlers` from inside its own call, then reads
+;; its capture `k`: the old Vec, and the closure running, are parked until
+;; the call returns, then freed.
+;;
+;; Leak-checked: flag off, every replaced container leaks with its closures.
+
+(def ^mut handlers : (Vec (fn [int] int)) (vec-new))
+(def ^mut table : (MutableMap int (fn [int] int)) (mutmap-new))
+
+(defn plain [k : int] : (fn [int] int)
+  (fn [x : int] : int (+ x k)))
+
+(defn fresh-handlers [base : int] : (Vec (fn [int] int))
+  (let [v : (Vec (fn [int] int)) (vec-new)]
+    (vec-push! v (plain base))
+    (vec-push! v (plain (+ base 1)))
+    v))
+
+(defn install-defaults [] : nil
+  (set! handlers (fresh-handlers 100)))
+
+(defn arm [k : int] : nil
+  (let [v : (Vec (fn [int] int)) (vec-new)]
+    (vec-push! v (fn [x : int] : int
+                   (do (install-defaults)
+                       (+ x k))))
+    (set! handlers v)))
+
+(defn apply-first [x : int] : int
+  ((vec-get handlers 0) x))
+
+(defn main [] : int
+  (set! handlers (fresh-handlers 0))
+  (println ((vec-get handlers 0) 1))
+  (arm 40)
+  (println ((vec-get handlers 0) 1))
+  (println ((vec-get handlers 1) 1))
+  (arm 50)
+  (println (apply-first 2))
+  (println (apply-first 2))
+  (let [^mut i 0]
+    (while (< i 3)
+      (set! handlers (fresh-handlers i))
+      (println ((vec-get handlers 1) 10))
+      (set! i (+ i 1))))
+  (mutmap-set! table (hash 1) 1 (plain 7))
+  (println ((mutmap-get table (hash 1) 1) 1))
+  (set! table (:: (mutmap-new) (MutableMap int (fn [int] int))))
+  (mutmap-set! table (hash 2) 2 (plain 8))
+  (println ((mutmap-get table (hash 2) 2) 1))
+  0)
