@@ -2569,6 +2569,7 @@ bool elab_owned_check_own_args(Elab *e, Expr *call_expr, const Binding *fn_bindi
 void elab_owned_note_let_init(Binding *b, const Expr *init);
 bool elab_owned_check_reads(Elab *e, Binding *fn, const Expr *body);
 /* owned-containers-plan P6: a `^mut` global holding a closure is a place. */
+void elab_owned_reset_places(void);
 void elab_owned_note_global_def(Elab *e, Binding *b, const Expr *init,
                                 bool had_forward_refs);
 Form *elab_owned_place_rewrite_call(Elab *e, Form *call);

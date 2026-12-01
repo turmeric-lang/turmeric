@@ -1,0 +1,59 @@
+;; owned-containers-plan P2's element drop (--enable=owned-containers), at the
+;; operations that discard an element of a local Vec of closures the compiler
+;; proves owns them: `vec-set!` drops the closure it overwrites,
+;; `vec-drop-last!` the one it removes, and an explicit `vec-free` every
+;; closure left (the scope-exit drop then does not run).  R2 refuses a read
+;; used after any of them, so nothing else holds what they drop.
+;; Leak-checked: before, each discarded capturing env leaked.
+
+(defn plus1 [x : int] : int (+ x 1))
+
+(defn adder [k : int] : (fn [int] int)
+  (fn [x : int] : int (+ x k)))
+
+;; Overwrites each slot twice, then removes two.
+(defn churn [k : int] : int
+  (let [v : (Vec (fn [int] int)) (vec-new)
+        ^mut i 0
+        ^mut s 0]
+    (while (< i 4)
+      (vec-push! v (adder (* i k)))
+      (set! i (+ i 1)))
+    (set! i 0)
+    (while (< i 4)
+      (let [c i]
+        (vec-set! v i (fn [x : int] : int (* x (+ c k)))))
+      (set! s (+ s ((vec-get v i) 2)))
+      (vec-set! v i (adder i))
+      (set! s (+ s ((vec-get v i) 3)))
+      (set! i (+ i 1)))
+    (vec-drop-last! v)
+    (vec-drop-last! v)
+    (+ s (vec-len v))))
+
+;; Frees its Vec early: every closure in it goes with it.
+(defn early [k : int] : int
+  (let [v : (Vec (fn [int] int)) (vec-new)]
+    (vec-push! v (adder k))
+    (vec-push! v plus1)
+    (vec-push! v (fn [x : int] : int (- x k)))
+    (let [r (+ ((vec-get v 0) 1) ((vec-get v 2) 10))]
+      (vec-free v)
+      r)))
+
+;; A free on one path only: the other path keeps today's behaviour.
+(defn maybe-free [k : int] : int
+  (let [v : (Vec (fn [int] int)) (vec-new)]
+    (vec-push! v (adder k))
+    (if (> k 0)
+      (let [r ((vec-get v 0) 1)]
+        (vec-free v)
+        r)
+      0)))
+
+(defn main [] : int
+  (println (churn 1))
+  (println (churn 5))
+  (println (early 7))
+  (println (maybe-free 3))
+  0)

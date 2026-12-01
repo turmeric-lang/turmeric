@@ -131,8 +131,10 @@ so far:
   calling or pushing it again is TUR-E0005, and so is pushing it once per loop
   turn). A parameter, a global or another container's element is refused with
   TUR-E0719: move a value you own, or share it with `rc<T>`. A local Vec that
-  stays in its `let` drops its closures with it; an explicit `vec-free`, or a
-  Vec kept in a struct or a global, does not drop its elements yet.
+  stays in its `let` drops its closures with it, and so do its discards: the
+  closure a `vec-set!` overwrites, the one `vec-drop-last!` removes, and every
+  closure left at an explicit `vec-free`. A Vec kept in a struct or a global
+  does not drop its elements yet.
 - **A function that pushes its parameter consumes it.** `(defn stash [v f]
   (vec-push! v f))` takes `f` over, so its callers give `f` up as they would
   to `vec-push!`, and so does a function that passes its parameter on to
@@ -175,7 +177,9 @@ so far:
   owner, as for a push (TUR-E0719), and the global can only be called: binding
   it to a local, passing it or returning it is TUR-E0720 -- pass a lambda that
   calls it instead. In a program that can start threads the old closure is
-  not freed (TUR-W0721).
+  not freed (TUR-W0721) -- unless the global is `^thread-local`: each thread
+  then has its own value and calls only its own, so a `set!` frees what it
+  replaces in any program, and a thread's exit frees its last value.
 
 ## Reassigning an `rc<T>` binding with `set!`
 

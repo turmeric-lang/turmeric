@@ -1,0 +1,81 @@
+;; thread-local-fn-global-call-names-an-undeclared-variable: a `^thread-local`
+;; global that holds a function is called through its per-thread getter.
+;;
+;; The call used to name the C variable a plain global would have, and a
+;; thread-local global has none (it lives in a per-thread block), so the
+;; program did not compile.  Each thread here installs its own closure and
+;; calls it; main keeps the initial one.  A shared slot would let a worker's
+;; closure answer for main or the other worker:
+;;
+;;   worker A: hook adds 10 -> 11, then 1000 + 3 = 1003 after its set!
+;;   worker B: hook adds 10 -> 12, then 2000 + 5 = 2005 after its set!
+;;   main:     hook adds 10 -> 17, after both workers joined
+;;
+;; Nothing races: each thread touches only its own copy, and results go to
+;; distinct malloc'd slots.
+
+(defn thread-spawn-fn [fn-ptr : ptr<void> arg : ptr<void>] : ptr<void>
+  ```c
+  pthread_t *t = (pthread_t *)malloc(sizeof(pthread_t));
+  if (!t) { fprintf(stderr, "oom\n"); abort(); }
+  pthread_create(t, NULL, (void *(*)(void *))fn_ptr, arg);
+  return (void *)t;
+  ```)
+(defn thread-join [t : ptr<void>] : nil
+  ```c
+  pthread_join(*(pthread_t *)t, NULL);
+  free(t);
+  ```)
+(defn slots-new [] : ptr<void>
+  ```c
+  int64_t *p = (int64_t *)calloc(2, sizeof(int64_t)); return (void *)p;
+  ```)
+(defn slot-set [p : ptr<void> i : int v : int] : nil
+  ```c
+  ((int64_t *)p)[i] = v;
+  ```)
+(defn slot-get [p : ptr<void> i : int] : int
+  ```c
+  return ((int64_t *)p)[i];
+  ```)
+(defn slots-free [p : ptr<void>] : nil
+  ```c
+  free(p);
+  ```)
+
+(defn add10 [x : int] : int (+ x 10))
+
+(def ^thread-local ^mut hook : (fn [int] int) add10)
+
+(defn install [base : int] : void
+  (set! hook (fn [x : int] : int (+ base x))))
+
+(defn worker-a [arg : ptr<void>] : ptr<void>
+  (slot-set arg 0 (hook 1))
+  (install 1000)
+  (slot-set arg 1 (hook 3))
+  arg)
+
+(defn worker-b [arg : ptr<void>] : ptr<void>
+  (slot-set arg 0 (hook 2))
+  (install 2000)
+  (slot-set arg 1 (hook 5))
+  arg)
+
+(defn main [] : int
+  (let [sa (slots-new)
+        sb (slots-new)]
+    (let [ta (thread-spawn-fn worker-a sa)
+          tb (thread-spawn-fn worker-b sb)]
+      (thread-join ta)
+      (thread-join tb)
+      (println (slot-get sa 0))
+      (println (slot-get sa 1))
+      (println (slot-get sb 0))
+      (println (slot-get sb 1))
+      (println (hook 7))
+      (let [h hook]
+        (println (h 8)))
+      (slots-free sa)
+      (slots-free sb)))
+  0)

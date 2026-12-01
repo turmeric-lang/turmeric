@@ -24,8 +24,9 @@
 > not yet. **P6 is built for a `^mut` global that holds a closure**: a
 > `set!` drops the closure it overwrites, deferred while a call through the
 > global runs, and kept (with TUR-W0721) in a program that can start a
-> thread. A `^thread-local` global, a global holding a container and an
-> `rc`-shared container are P6's open part.
+> thread. A `^thread-local` one drops in any program, each thread counting
+> its own calls, and a thread's exit drops its value. A global holding a
+> container and an `rc`-shared container are P6's open part.
 >
 > Drafted 2026-11-30. Decided so far: the model (a
 > push moves the value in, a read borrows, a container local is dropped at
@@ -470,14 +471,30 @@ Each phase lands with a leak-checked fixture for what it frees and an
    a plain free of a parameter's box). Elements taken out with `vec-pop!`,
    `vec-remove!` or `vec-replace!` are no longer in the Vec and are not
    dropped. Everything else keeps today's behaviour, deliberately:
-   - **an explicit `vec-free`**, a Vec in a struct field or a global, a
-     returned Vec: the element drop there needs P5's and P6's rules (a
-     callee that frees a field container behind a live borrow is outside
-     R2's walk);
-   - `vec-set!` and `vec-drop-last!` do not drop the element they discard
-     (they still free a by-value box or release an `rc`);
+   - a Vec in a struct field or a global, a returned Vec: the element drop
+     there needs P5's and P6's rules (a callee that frees a field container
+     behind a live borrow is outside R2's walk);
    - the interpreter (no drop at all) and a colored function in a program
      with a multi-shot construct (stripped, above).
+
+   **At the discards, built 2026-12-01.** The same local Vec -- fresh, its
+   closures owned, proved by the same walk to stay in its `let` -- also
+   drops what `vec-set!` overwrites, what `vec-drop-last!` removes and,
+   for an explicit `vec-free` (which then replaces the scope-exit drop),
+   every closure left. Their macros pass `vec-set-o!`, `vec-drop-last-o!`
+   and `vec-free-o` an `owned` word computed from the element type (0 for a
+   closure); the elaborator rewrites it to 4 on the calls whose Vec is that
+   local or a `let` alias of it (`ov_elem_patch`), and both helpers gained
+   bit 2 as `vec-free-o` has it. R2 already refuses a read used after any
+   of them. `vec-remove!` and `vec-replace!` are Turmeric over the same
+   helpers on their own parameter, so they still hand the element out. In
+   a program with a multi-shot construct the CPS pass turns the 4 back to
+   0 in a colored body, as it strips the scope-exit drop: a continuation
+   resumed twice would run the `vec-set!` twice over one moved closure.
+   A `MutableMap`'s `mutmap-set!` over an existing key and `mutmap-delete!`
+   do not drop the value they discard yet (they take no `owned` word).
+   Fixture: `owned-vec-closures-discarded` (leak-checked; flag off it
+   leaks 824 B in 31 allocations).
    Known leaks it leaves (`owned-vec-local-dropped-kept`): a closure taken
    out with `vec-pop!` has no owner that frees it, and a closure handed to a
    callee's `(fn ...)` parameter reaches the Vec inside the box made at the
@@ -644,9 +661,10 @@ Each phase lands with a leak-checked fixture for what it frees and an
    through the place is running (R2, above). Until this phase a reassigned
    global leaks its old value, as it does today. The checks at the end of
    this plan, and the rule for a program that can start a thread, shape how
-   it is built. A `^thread-local` global holding a function has to be
+   it is built. A `^thread-local` global holding a function had to be
    callable first
-   ([thread-local-fn-global-call-names-an-undeclared-variable](../reported/thread-local-fn-global-call-names-an-undeclared-variable.md)).
+   ([thread-local-fn-global-call-names-an-undeclared-variable](../archive/thread-local-fn-global-call-names-an-undeclared-variable.md),
+   fixed 2026-12-01).
 
    **Built 2026-12-01, for a plain `^mut` global that holds a closure**
    (`elab_owned.c`, "P6"; a global of a boxed `(fn ...)` type, so not a
@@ -678,18 +696,35 @@ Each phase lands with a leak-checked fixture for what it frees and an
      uncounted through (a use elaborated before its `def`), and for every
      place in a program that can start a thread: one that defines anything
      from stdlib `thread`, `threadpool`, `future`, `taskgroup`, `session` or
-     `httpd`. That last one warns once per global, TUR-W0721.
+     `httpd`. That last one warns once per global, TUR-W0721, and names
+     `^thread-local` as the way out. A place that keeps does not count
+     either: its enter, leave and replace name id 0, which the table
+     ignores, so two threads never write a plain global's unsynchronized
+     count.
    - **The interpreter** neither counts nor drops (the rewrites are compiled
      only); R1 and R2 apply on every engine.
    - **A tail call through a place** is no longer a tail call: the leave runs
      after it. A `^tailcall` through a global was already TUR-E0716.
-   - **Not yet.** A `^thread-local` global (its counts would need no
-     synchronization, but one holding a function cannot be called:
-     thread-local-fn-global-call-names-an-undeclared-variable); a global
-     holding a container (its elements' drops, deferred the same way); an
-     `rc`-shared container. A closure stored through a `defn` parameter is
-     the parameter's non-owning box, so dropping it leaves the closure (the
-     same gap as a closure pushed into a Vec through a parameter).
+   - **A `^thread-local` global** (built 2026-12-01, once calling one
+     compiled) is a place in any program, threads or not. Each thread has
+     its own value and calls only its own, so each thread counts its own
+     calls, in a table of its own: `tur-owned-place-op` reaches it through
+     a pthread key (made once, behind an atomic flag) and frees it when the
+     thread exits. Its rows are numbered from 257 on the wire. The thread's
+     exit also drops the value the global last held: the per-thread block's
+     destructor (`__tur_tl_block_free`, emitted) drops each thread-local
+     place that drops. The main thread's value is still held at exit, as a
+     plain global's is.
+   - **Not yet.** A global holding a container (its elements' drops,
+     deferred the same way); an `rc`-shared container. Deferred on purpose
+     (2026-12-01): 2 fixtures and no spice keep a container in a `^mut`
+     global, and its R2 would have to count every read of the global, not
+     only calls -- the stdlib's `vec-set!`, `vec-free` and
+     `vec-drop-last!` macros bind the container to a `let` first, and a
+     later argument of the same macro can run code that reassigns it. A closure stored
+     through a `defn` parameter is the parameter's non-owning box, so
+     dropping it leaves the closure (the same gap as a closure pushed into a
+     Vec through a parameter).
    - **Flag run.** 8 of the 18 fixtures with a closure-typed `^mut` global
      are refused, all genuine: each stores a closure that a struct field, a
      caller or another global still holds (`closure-in-escaping-struct-kept`,
@@ -699,7 +734,10 @@ Each phase lands with a leak-checked fixture for what it frees and an
      on all three engines), `owned-global-closure-kept` (known-leak: the
      thread rule, with its warning, and the parameter box),
      `errors/owned-global-set-from-global`, `-set-lambda-param`,
-     `-stored-local-used-again`, `-read-bound`, `-read-passed`.
+     `-stored-local-used-again`, `-read-bound`, `-read-passed`,
+     `owned-global-thread-local-dropped` (leak-checked, two threads each
+     replacing their own handler, in a program that loads stdlib
+     `thread`; flag off it leaks 840 B in 35 allocations).
 8. **P7: graduation.** The refused-site counts, the migrations, and the flag
    becomes the default.
 
@@ -752,8 +790,9 @@ Both facts the deferred drop depended on, measured on this branch.
 - **`^atomic` cannot hold a function.** It takes eight-byte scalars only
   (`int`, `float`, `cstr`, `ptr`), and refuses a `(fn ...)` type.
 - **`^thread-local` has one copy per thread**, so a plain counter is exact
-  for it. Calling one that holds a function does not compile today:
-  [thread-local-fn-global-call-names-an-undeclared-variable](../reported/thread-local-fn-global-call-names-an-undeclared-variable.md).
+  for it. Calling one that holds a function did not compile then
+  ([thread-local-fn-global-call-names-an-undeclared-variable](../archive/thread-local-fn-global-call-names-an-undeclared-variable.md),
+  fixed 2026-12-01).
 - **`rc<T>` is not `Send`.** Capturing one in `thread-spawn` or `async` is
   TUR-E0010. So an `rc`-shared container cannot reach a second thread by
   capture, only through a plain global.

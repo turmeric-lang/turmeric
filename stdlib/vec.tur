@@ -192,7 +192,10 @@
 ;;; Parameters:
 ;;;   v     -- Vec[A] pointer
 ;;;   owned -- bit 0: the last slot is an owned element box; bit 1: the
-;;;            last slot holds a strong rc<T> reference the Vec owns
+;;;            last slot holds a strong rc<T> reference the Vec owns; bit 2:
+;;;            the last slot is a closure the Vec owns, dropped
+;;;            (owned-containers-plan, set by the compiler for a local Vec it
+;;;            proves owns its closures)
 ;;;
 ;;; Since: multiword-element-box-lifecycle
 
@@ -212,6 +215,7 @@
     RcControlBlock *__e = (RcControlBlock *)(intptr_t)vec->data[vec->len];
     if (__e) { rc_strong_decrement(__e); rc_free_queue_drain(); }
   }
+  if (owned & 4) TUR_CLOSURE_DROP(vec->data[vec->len]);
   ```)
 ;;; vec-drop-last! -- remove the last element of a Vec[A], freeing its box.
 ;;;
@@ -256,7 +260,10 @@
 ;;;   i     -- zero-based index
 ;;;   val   -- new element value of type A (`^own`: see vec-push!)
 ;;;   owned -- bit 0: the slot is an owned element box; bit 1: the slot holds
-;;;            a strong rc<T> reference the Vec owns
+;;;            a strong rc<T> reference the Vec owns; bit 2: the slot is a
+;;;            closure the Vec owns, dropped once the new one is stored
+;;;            (owned-containers-plan, set by the compiler for a local Vec it
+;;;            proves owns its closures)
 ;;;
 ;;; Since: multiword-element-box-lifecycle
 
@@ -275,8 +282,10 @@
       RcControlBlock *__o = (RcControlBlock *)(intptr_t)vec->data[i];
       if (__o) { rc_strong_decrement(__o); rc_free_queue_drain(); }
     }
+    int64_t prev = vec->data[i];
     TUR_REGION_NOTE(val);   /* region-lock-hardening: see vec-push! */
     vec->data[i] = (int64_t)val;
+    if ((owned & 4) && prev) TUR_CLOSURE_DROP(prev);
     return;
   }
   tur_panic("vec-set! index out of bounds");
@@ -709,14 +718,44 @@
 ;;; op 0 enters a call, op 1 leaves one (dropping the parked values when the
 ;;; count returns to zero), op 2 hands over a replaced value (dropped now, or
 ;;; parked while a call is in flight), op 3 keeps it (the place does not drop:
-;;; a threaded program, a multi-shot one, an uncounted call).  One table for
-;;; the program: a place drops only in a program that cannot start a thread.
+;;; a multi-shot program, an uncounted call).  Ids 1-255 are plain globals,
+;;; one table for the program, which drop only in a program that cannot start
+;;; a thread.  Ids 257-511 are `^thread-local` globals: each thread has its
+;;; own value, so each has its own table, reached through a pthread key and
+;;; freed when the thread exits.  Id 0 is a place that does not count.
 (defn tur-owned-place-op [op : int id : int word : int] : nil
   ```c
   typedef struct { int64_t busy; int64_t n; int64_t cap; int64_t *parked; } tur_owned_place_t;
   static tur_owned_place_t places[256];
-  if (id < 1 || id > 255) return;
-  tur_owned_place_t *p = &places[id];
+  static pthread_key_t tl_key;
+  static int tl_state;
+  tur_owned_place_t *p;
+  if (id >= 257 && id <= 511) {
+      if (TUR_ATOMIC_LOAD_INT(&tl_state, __ATOMIC_ACQUIRE) != 2) {
+          int expect = 0;
+          if (TUR_ATOMIC_CAS_INT(&tl_state, &expect, 1, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+              if (pthread_key_create(&tl_key, free) != 0) {
+                  fprintf(stderr, "tur: pthread_key_create failed for ^thread-local places\n");
+                  abort();
+              }
+              expect = 1;
+              (void)TUR_ATOMIC_CAS_INT(&tl_state, &expect, 2, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+          } else {
+              while (TUR_ATOMIC_LOAD_INT(&tl_state, __ATOMIC_ACQUIRE) != 2) { }
+          }
+      }
+      tur_owned_place_t *rows = (tur_owned_place_t *)pthread_getspecific(tl_key);
+      if (!rows) {
+          rows = (tur_owned_place_t *)calloc(256, sizeof *rows);
+          if (!rows) { fprintf(stderr, "tur: oom\n"); abort(); }
+          pthread_setspecific(tl_key, rows);
+      }
+      p = &rows[id - 256];
+  } else if (id >= 1 && id <= 255) {
+      p = &places[id];
+  } else {
+      return;
+  }
   if (op == 0) { p->busy++; return; }
   if (op == 1) {
       if (p->busy > 0) p->busy--;

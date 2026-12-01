@@ -7810,6 +7810,26 @@ char *emit_fn_value_spec_clone(EmitCtx *ctx, const Binding *b) {
     return emit_reresolve_fn_value(ctx, b);
 }
 
+/* thread-local-fn-global-call-names-an-undeclared-variable: the CALLEE of a
+ * call through a function-typed global.  The call paths spell it by C name
+ * (they read slot 0 of the box and pass the box as the env), which is right
+ * for every global but a `^thread-local` one: that has no C variable, only
+ * the per-thread block its accessors reach.  So read it through the getter,
+ * as a value read does.  The getter is idempotent after its first call, so
+ * the two reads a fat dispatch makes see the same box. */
+char *callee_name_for_binding(EmitCtx *ctx, const Binding *b) {
+    if (b && b->is_global && b->is_thread_local) {
+        char *nm = name_for_binding(ctx, b);
+        size_t n = strlen(nm) + 32;
+        char *out = (char *)malloc(n);
+        if (!out) { fprintf(stderr, "tur: oom\n"); abort(); }
+        snprintf(out, n, "__tur_tl_get_%s()", nm);
+        free(nm);
+        return out;
+    }
+    return name_for_binding(ctx, b);
+}
+
 char *atom_var(EmitCtx *ctx, const Binding *b) {
     char *reresolved = emit_reresolve_fn_value(ctx, b);
     if (reresolved) return reresolved;

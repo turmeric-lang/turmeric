@@ -1519,6 +1519,7 @@ char *atom_int_typed(int64_t i, TypeKind k);
 char *atom_float32(double f);
 char *atom_float(double f);
 char *atom_var(EmitCtx *ctx, const Binding *b);
+char *callee_name_for_binding(EmitCtx *ctx, const Binding *b);
 /* The clone of generic fn value `b` interned under the active specialization's
  * bindings (emit_abi_scan_fn_values), or NULL. */
 char *emit_fn_value_spec_clone(EmitCtx *ctx, const Binding *b);

@@ -28,9 +28,14 @@ void emit_set_stmt(EmitCtx *ctx, Buf *body, const Expr *e) {
      * owns a refcounted value there is an old reference to release. */
     /* G4b: a write to a `^thread-local` goes through its setter. */
     if (e->as.set_.target && e->as.set_.target->is_thread_local) {
+        /* The setter's parameter has the slot's C type; a function value
+         * held in an int64_t local crosses into a `void *` slot, as the
+         * initializer's return does (emit_module.c). */
+        char *bv = emit_store_int_ptr_bridge(ctx, type_c_name(e->as.set_.target->type),
+                                             v, e->as.set_.value);
         indent_buf(body, ctx->indent);
-        buf_printf(body, "__tur_tl_set_%s(%s);\n", bn, v);
-        free(bn); free(v);
+        buf_printf(body, "__tur_tl_set_%s(%s);\n", bn, bv ? bv : v);
+        free(bv); free(bn); free(v);
         return;
     }
     if (e->as.set_.target && e->as.set_.target->is_atomic) {

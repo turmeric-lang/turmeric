@@ -10,6 +10,9 @@
 #include "stack_guard.h" /* tur_run_on_big_stack -- emission runs on a sized stack */
 #include "rc.h"        /* DEDUP-4b: RC_VT_* -- pinned against TypeKind below */
 
+/* owned-containers-plan P6 (elab_owned.c): does this place drop? */
+bool owned_place_drops(const Binding *b);
+
 /* ------------ program-level emit ------------ */
 
 /* file-scope-inline-c-dedup: a top-level ```c ... ``` block lowers to file-scope
@@ -22436,7 +22439,32 @@ static int emit_program_inner(Buf *out, const Expr *program) {
             buf_write(&file, tlfields.data, tlfields.len);
             buf_puts(&file, "} TurTLBlock;\n");
             buf_puts(&file, "static pthread_key_t __tur_tl_key;\n");
-            buf_puts(&file, "static void __tur_tl_block_free(void *p) { free(p); }\n");
+            /* owned-containers-plan P6: a `^thread-local` place owns its
+             * value, so the thread's exit drops it -- nothing on that thread
+             * is calling it any more, and no other thread can reach it. */
+            {
+                Buf drops; buf_init(&drops);
+                for (uint32_t i2 = 0; i2 < n_items; i2++) {
+                    const Expr *e2 = items[i2];
+                    if (!e2 || e2->kind != EX_DEF || !e2->as.def_.binding ||
+                        !e2->as.def_.binding->is_thread_local ||
+                        !owned_place_drops(e2->as.def_.binding)) continue;
+                    if (def_is_opaque_type_decl(e2)) continue;
+                    char *bn2 = name_for_binding(&ctx, e2->as.def_.binding);
+                    buf_printf(&drops, "    if (b->i_%s && b->v_%s) TUR_CLOSURE_DROP(b->v_%s);\n",
+                               bn2, bn2, bn2);
+                    free(bn2);
+                }
+                if (drops.len) {
+                    buf_puts(&file, "static void __tur_tl_block_free(void *p) {\n");
+                    buf_puts(&file, "    TurTLBlock *b = (TurTLBlock *)p;\n");
+                    buf_write(&file, drops.data, drops.len);
+                    buf_puts(&file, "    free(p);\n}\n");
+                } else {
+                    buf_puts(&file, "static void __tur_tl_block_free(void *p) { free(p); }\n");
+                }
+                buf_free(&drops);
+            }
             buf_puts(&file, "static void __tur_tl_key_init(void) {\n");
             /* The one failure mode of this mechanism, checked rather than
              * ignored -- an unchecked pthread_key_create leaves the key
@@ -22451,7 +22479,21 @@ static int emit_program_inner(Buf *out, const Expr *program) {
             buf_puts(&file, "        b = (TurTLBlock *)calloc(1, sizeof *b);\n");
             buf_puts(&file, "        if (!b) { fprintf(stderr, \"tur: oom\\n\"); abort(); }\n");
             buf_puts(&file, "        pthread_setspecific(__tur_tl_key, b);\n");
-            buf_puts(&file, "    }\n    return b;\n}\n\n");
+            buf_puts(&file, "    }\n    return b;\n}\n");
+            /* The accessors are defined with their globals, after the lifted
+             * lambdas -- and a lambda may read or `set!` a thread-local. */
+            for (uint32_t i = 0; i < n_items; i++) {
+                const Expr *e2 = items[i];
+                if (e2->kind != EX_DEF || !e2->as.def_.binding ||
+                    !e2->as.def_.binding->is_thread_local) continue;
+                if (def_is_opaque_type_decl(e2)) continue;
+                char *bn2 = name_for_binding(&ctx, e2->as.def_.binding);
+                const char *tcn2 = type_c_name(e2->as.def_.binding->type);
+                buf_printf(&file, "static %s __tur_tl_get_%s(void);\n", tcn2, bn2);
+                buf_printf(&file, "static void __tur_tl_set_%s(%s v);\n", bn2, tcn2);
+                free(bn2);
+            }
+            buf_puts(&file, "\n");
             /* KEYS band: the key must exist before any accessor runs, and the
              * DEFS band (which runs user code) is strictly later. */
             static_init_register("__tur_tl_key_init", STATIC_INIT_KEYS);

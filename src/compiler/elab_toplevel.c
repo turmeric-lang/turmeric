@@ -3357,6 +3357,7 @@ Expr *elaborate_program_session(Arena *arena, SymbolTable *st,
         e.turn_start_n_refine_call_sites = e.n_refine_call_sites;
     } else {
         elab_init_state(&e, arena, st);
+        elab_owned_reset_places();
     }
     e.user_macros = user_macros;
     e.module_base_dir = module_base_dir ? module_base_dir : ".";

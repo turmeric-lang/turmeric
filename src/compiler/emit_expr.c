@@ -12871,7 +12871,7 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                     ctx->closure->fn->n_params > 0) {
                     closure_val = raw_name_for_binding(ctx->closure->fn->params[0]);
                 } else {
-                    closure_val = name_for_binding(ctx, fn_binding);
+                    closure_val = callee_name_for_binding(ctx, fn_binding);
                 }
 
                 char **arg_strs = (char **)malloc((e->as.call_.n_args + 1) * sizeof(char *));
@@ -13144,7 +13144,7 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
 
             /* Callback call through ptr<void> parameter. */
             if (fn_binding->type.kind == TY_PTR_VOID) {
-                char *fn_ptr = name_for_binding(ctx, fn_binding);
+                char *fn_ptr = callee_name_for_binding(ctx, fn_binding);
                 uint32_t n = e->as.call_.n_args;
                 if (n == 0 && !fn_binding->is_fat) {
                     /* Raw :ptr<void> callback (NOT a fat sink): treat fn_ptr as a
@@ -13278,7 +13278,7 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                  * call.  Scoped to parameters; let-bound TY_FN locals keep
                  * their existing paths. */
                 if (emit_fn_binding_invokes_fat(fn_binding)) {
-                    char *raw_ptr = name_for_binding(ctx, fn_binding);
+                    char *raw_ptr = callee_name_for_binding(ctx, fn_binding);
                     /* A TY_FN parameter is stored as int64_t in C; the fat-call
                      * protocol wants the box as a void *, so coerce once. */
                     Buf fnb; buf_init(&fnb);
@@ -13598,7 +13598,7 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                     note_call_ret(ctx, ret_c);   /* findings 16 */
                     return result;
                 }
-                char *fn_ptr = name_for_binding(ctx, fn_binding);
+                char *fn_ptr = callee_name_for_binding(ctx, fn_binding);
                 uint32_t n = e->as.call_.n_args;
                 /* poly-hof-constrained-result-baked-carrier (symmetric to the
                  * arg-side fix below): resolve the RESULT type through the active

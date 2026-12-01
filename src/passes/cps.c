@@ -1810,10 +1810,23 @@ static bool cps_program_has_multishot(const Expr *program) {
 
 /* owned-containers-plan P1: drop every Vec scope-exit drop (an EX_DEFER with
  * owned_container_drop, elab_owned.c) from the `do` blocks of `e`.  Nested
- * function bodies are colored -- and stripped -- on their own. */
+ * function bodies are colored -- and stripped -- on their own.  P2's element
+ * drop at a discard goes too: a `vec-set!`, `vec-drop-last!` or explicit
+ * `vec-free` the elaborator gave `owned` 4 (bit 2, ov_elem_patch) keeps its
+ * elements again, since a continuation resumed twice would run it twice over
+ * one moved closure. */
 static bool cps_strip_owned_visit(const Expr *c, void *ud);
 static void cps_strip_owned_container_drops(Expr *e) {
     if (!e) return;
+    if (e->kind == EX_CALL && !e->as.call_.fn_expr && e->as.call_.fn_binding &&
+        e->as.call_.fn_binding->name && e->as.call_.n_args >= 2) {
+        const char *nm = e->as.call_.fn_binding->name->name;
+        Expr *last = e->as.call_.args[e->as.call_.n_args - 1];
+        if (last && last->kind == EX_INT_LIT && last->as.i == 4 &&
+            (strcmp(nm, "vec-set-o!") == 0 || strcmp(nm, "vec-drop-last-o!") == 0 ||
+             strcmp(nm, "vec-free-o") == 0))
+            last->as.i = 0;
+    }
     if (e->kind == EX_DO) {
         uint32_t k = 0;
         for (uint32_t i = 0; i < e->as.do_.n; i++) {
@@ -1837,6 +1850,7 @@ static bool cps_strip_owned_visit(const Expr *c, void *ud) {
 uint32_t owned_place_count(void);
 const Binding *owned_place_binding(uint32_t id);
 void owned_place_warn_threads(uint32_t id);
+void owned_place_set_keeps(uint32_t id, bool keeps);
 
 /* Is `file_id` one of the stdlib modules that can start a thread? */
 static bool cps_file_is_thread_module(uint16_t file_id) {
@@ -1854,25 +1868,45 @@ static bool cps_file_is_thread_module(uint16_t file_id) {
 
 /* Each `(tur-owned-place-replace ID old 1)` a place's `set!` became keeps
  * its drop only when the place may drop (see elab_owned.c, P6): its last
- * argument becomes 0 otherwise. */
+ * argument becomes 0 otherwise.  A place that keeps does not count either:
+ * its enter, leave and replace then name id 0, which the table ignores --
+ * in a threaded program that is what keeps a plain global's count, which
+ * is not synchronized, from being written by two threads at once.  A
+ * `^thread-local` place (wire ids 257-511) counts in its thread's own
+ * table, so the thread rule does not apply to it. */
 typedef struct { bool strip_all; bool threads; } CpsPlaceCtx;
 static bool cps_place_visit(const Expr *c, void *ud);
+static bool cps_place_keeps(uint32_t wire, const CpsPlaceCtx *cx, bool warn) {
+    uint32_t id = wire > 256 ? wire - 256 : wire;
+    const Binding *g = owned_place_binding(id);
+    if (cx->strip_all || !g || g->owned_place_uncounted) return true;
+    if ((wire > 256) != g->is_thread_local) return true;
+    if (cx->threads && !g->is_thread_local) {
+        if (warn) owned_place_warn_threads(id);   /* only where a `set!` is */
+        return true;
+    }
+    return false;
+}
+static bool cps_place_call_is(const Expr *x, const char *nm, uint32_t n) {
+    return x->kind == EX_CALL && !x->as.call_.fn_expr && x->as.call_.fn_binding &&
+           x->as.call_.fn_binding->name &&
+           strcmp(x->as.call_.fn_binding->name->name, nm) == 0 &&
+           x->as.call_.n_args == n && x->as.call_.args[0] &&
+           x->as.call_.args[0]->kind == EX_INT_LIT;
+}
 static void cps_place_finalize(Expr *x, const CpsPlaceCtx *cx) {
     if (!x) return;
-    if (x->kind == EX_CALL && !x->as.call_.fn_expr && x->as.call_.fn_binding &&
-        x->as.call_.fn_binding->name &&
-        strcmp(x->as.call_.fn_binding->name->name, "tur-owned-place-replace") == 0 &&
-        x->as.call_.n_args == 3 && x->as.call_.args[0] &&
-        x->as.call_.args[0]->kind == EX_INT_LIT && x->as.call_.args[2] &&
+    if (cps_place_call_is(x, "tur-owned-place-replace", 3) && x->as.call_.args[2] &&
         x->as.call_.args[2]->kind == EX_INT_LIT) {
-        uint32_t id = (uint32_t)x->as.call_.args[0]->as.i;
-        const Binding *g = owned_place_binding(id);
-        bool keep = cx->strip_all || !g || g->owned_place_uncounted;
-        if (!keep && cx->threads && !g->is_thread_local) {
-            owned_place_warn_threads(id);
-            keep = true;
+        if (cps_place_keeps((uint32_t)x->as.call_.args[0]->as.i, cx, true)) {
+            x->as.call_.args[0]->as.i = 0;
+            x->as.call_.args[2]->as.i = 0;
         }
-        if (keep) x->as.call_.args[2]->as.i = 0;
+    } else if (cps_place_call_is(x, "tur-owned-place-enter", 1) ||
+               cps_place_call_is(x, "tur-owned-place-leave", 1)) {
+        if (x->as.call_.args[0]->as.i != 0 &&
+            cps_place_keeps((uint32_t)x->as.call_.args[0]->as.i, cx, false))
+            x->as.call_.args[0]->as.i = 0;
     }
     if (x->kind == EX_CLOSURE && x->as.closure_.closure && x->as.closure_.closure->fn)
         cps_place_finalize(x->as.closure_.closure->fn->body, cx);
@@ -2062,6 +2096,11 @@ void cps_color_program(Arena *a, Expr *program) {
             if (nodes[i].fd->binding &&
                 cps_file_is_thread_module(nodes[i].fd->binding->span.file_id))
                 pc.threads = true;
+        for (uint32_t id = 1; id <= owned_place_count(); id++) {
+            const Binding *g = owned_place_binding(id);
+            uint32_t wire = id + (g && g->is_thread_local ? 256 : 0);
+            owned_place_set_keeps(id, cps_place_keeps(wire, &pc, false));
+        }
         for (uint32_t i = 0; i < n; i++) cps_place_finalize(nodes[i].fd->body, &pc);
         for (uint32_t i = 0; i < program->as.program.n; i++)
             if (program->as.program.items[i] &&

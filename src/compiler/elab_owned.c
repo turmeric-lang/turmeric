@@ -1354,6 +1354,60 @@ static uint32_t ov_struct_field_drops(Elab *e, Binding *v, const Expr *init,
     return n;
 }
 
+/* P2's element drop at the operations that discard an element of a local
+ * Vec the scope walk proved owns its closures: `vec-set!` (the element it
+ * overwrites), `vec-drop-last!` (the one it removes) and an explicit
+ * `vec-free` (all of them).  Their macros pass vec-set-o!, vec-drop-last-o!
+ * and vec-free-o an `owned` word computed from the element type, which is 0
+ * for a closure; it becomes 4 (bit 2: each discarded slot is a closure the
+ * Vec owns).  The calls are found on the local itself or on a `let` alias
+ * of it (the macros bind the Vec to one), in the scope and in the lambdas
+ * the walk let stay in it.  R2 already refuses a read used after any of
+ * them, so nothing else holds what they drop. */
+typedef struct { Arena *arena; const Binding *al[32]; uint32_t n; } OvElemPatch;
+static bool ov_elem_patch_is(const OvElemPatch *p, const Expr *a) {
+    a = ov_peel(a);
+    if (!a || a->kind != EX_VAR) return false;
+    for (uint32_t i = 0; i < p->n; i++)
+        if (a->as.var.binding == p->al[i]) return true;
+    return false;
+}
+static void ov_elem_patch(OvElemPatch *p, Expr *x);
+static bool ov_elem_patch_visit(const Expr *c, void *ud) {
+    ov_elem_patch((OvElemPatch *)ud, (Expr *)c);
+    return false;
+}
+static void ov_elem_patch(OvElemPatch *p, Expr *x) {
+    if (!x) return;
+    if (x->kind == EX_LET) {
+        for (uint32_t i = 0; i < x->as.let_.n; i++) {
+            const Binding *lb = x->as.let_.bindings[i].binding;
+            if (lb && p->n < 32 && ov_elem_patch_is(p, x->as.let_.bindings[i].init))
+                p->al[p->n++] = lb;
+        }
+    }
+    if (x->kind == EX_CALL && !x->as.call_.fn_expr && x->as.call_.fn_binding &&
+        x->as.call_.fn_binding->is_global && x->as.call_.n_args >= 2 &&
+        ov_elem_patch_is(p, x->as.call_.args[0])) {
+        const char *nm = ov_fn_name(x->as.call_.fn_binding);
+        bool set = nm && strcmp(nm, "vec-set-o!") == 0 && x->as.call_.n_args == 4;
+        bool two = nm && x->as.call_.n_args == 2 &&
+                   (strcmp(nm, "vec-drop-last-o!") == 0 || strcmp(nm, "vec-free-o") == 0);
+        if (set || two) {
+            Expr *last = x->as.call_.args[x->as.call_.n_args - 1];
+            Expr *lit = expr_new(p->arena, EX_INT_LIT, TYPE_INT,
+                                 last ? last->span : x->span);
+            lit->as.i = 4;
+            x->as.call_.args[x->as.call_.n_args - 1] = lit;
+        }
+    }
+    if (x->kind == EX_CLOSURE && x->as.closure_.closure && x->as.closure_.closure->fn)
+        ov_elem_patch(p, x->as.closure_.closure->fn->body);
+    if (x->kind == EX_FN && x->as.fn_.fn)
+        ov_elem_patch(p, x->as.fn_.fn->body);
+    cps_visit_children(x, ov_elem_patch_visit, p);
+}
+
 Expr *elab_owned_container_scope_drops(Elab *e, LetBinding *binds, uint32_t n_binds,
                                        const bool *moved_during_init, Expr *body,
                                        Span span) {
@@ -1370,7 +1424,12 @@ Expr *elab_owned_container_scope_drops(Elab *e, LetBinding *binds, uint32_t n_bi
         bool container = ov_is_container(&v->type);
         if (!container && !ov_struct_has_container(&v->type)) continue;
         experiment_warn_if_used("owned-containers");
-        if ((moved_during_init && moved_during_init[k]) || v->is_moved) continue;
+        if (moved_during_init && moved_during_init[k]) continue;
+        /* Moved by an explicit free alone (the walk below then sees the
+         * free and nothing that lets the handle leave): no scope drop, but
+         * the free drops the elements. */
+        bool moved = v->is_moved;
+        if (moved && !container) continue;
         const Expr *later[64];
         uint32_t nl = 0;
         bool fits = true;
@@ -1398,8 +1457,18 @@ Expr *elab_owned_container_scope_drops(Elab *e, LetBinding *binds, uint32_t n_bi
         if (!ov_drop_eligible(&v->type, &kind, &closures)) continue;
         if (!owned_vec_init_is_fresh(binds[k].init)) continue;
         bool freed = false;
-        if (!ov_scope_ok(v, later, nl, body, /*body_value_free=*/false, &freed) || freed)
+        if (!ov_scope_ok(v, later, nl, body, /*body_value_free=*/false, &freed))
             continue;
+        if (moved && !freed) continue;
+        if (closures && kind == OC_VEC) {
+            OvElemPatch ep;
+            memset(&ep, 0, sizeof ep);
+            ep.arena = e->arena;
+            ep.al[ep.n++] = v;
+            for (uint32_t j = 0; j < nl; j++) ov_elem_patch(&ep, (Expr *)later[j]);
+            ov_elem_patch(&ep, body);
+        }
+        if (freed) continue;
         /* The drop is elaborated by name.  When a later binding of the same
          * let shadows this one -- `(let [m (map-new) m (map-assoc m 1 2)] ..)`,
          * the persistent maps' usual spelling -- it is elaborated against
@@ -2128,12 +2197,16 @@ bool elab_owned_check_reads(Elab *e, Binding *fn, const Expr *body) {
  * multi-shot construct or one not compiled whole (as the containers'
  * drops), not for a place some call went uncounted through, and not for a
  * plain global in a program that can start a thread (plan, "A plain global
- * when the program can start a thread"), which is warned about.  A disabled
- * place still counts; its `replace` keeps the old value, as before.
+ * when the program can start a thread"), which is warned about.  A place
+ * that does not drop does not count either: its enter, leave and replace
+ * name id 0, which the table ignores, and the old value is kept, as before.
  *
- * Not yet: a `^thread-local` global (calling one that holds a function does
- * not compile: thread-local-fn-global-call-names-an-undeclared-variable), a
- * global holding a container, an `rc`-shared container. */
+ * A `^thread-local` global is a place in any program: each thread has its
+ * own value and calls only its own, so each thread counts its own calls, in
+ * a table of its own.  Its rows are numbered from 257 on the wire
+ * (ov_place_wire_id), which is how the table tells the two kinds apart.
+ *
+ * Not yet: a global holding a container, an `rc`-shared container. */
 
 #define OV_MAX_PLACES 255
 static Binding *g_ov_places[OV_MAX_PLACES + 1];
@@ -2144,6 +2217,33 @@ static const Form *g_ov_place_skip;   /* the call a rewrite wraps: as written */
 const Binding *g_ov_place_set_target; /* the place a `set!` rewrite stores into */
 
 uint32_t owned_place_count(void) { return g_ov_n_places; }
+
+/* The whole-program decision (cps_place_finalize): does place `id` drop what
+ * it replaces?  Recorded so the emitter can drop a `^thread-local` place's
+ * value when its thread exits. */
+static bool g_ov_place_keeps[OV_MAX_PLACES + 1];
+static bool g_ov_place_decided;
+
+void owned_place_set_keeps(uint32_t id, bool keeps) {
+    if (id < 1 || id > g_ov_n_places) return;
+    g_ov_place_keeps[id] = keeps;
+    g_ov_place_decided = true;
+}
+
+bool owned_place_drops(const Binding *b) {
+    return g_opt_owned_containers && g_ov_place_decided && b && b->owned_place_id &&
+           b->owned_place_id <= g_ov_n_places && g_ov_places[b->owned_place_id] == b &&
+           !g_ov_place_keeps[b->owned_place_id];
+}
+
+/* A fresh compile starts with no places (a REPL turn keeps its session's). */
+void elab_owned_reset_places(void) {
+    memset(g_ov_places, 0, sizeof g_ov_places);
+    memset(g_ov_place_warned, 0, sizeof g_ov_place_warned);
+    memset(g_ov_place_keeps, 0, sizeof g_ov_place_keeps);
+    g_ov_n_places = 0;
+    g_ov_place_decided = false;
+}
 
 const Binding *owned_place_binding(uint32_t id) {
     return (id >= 1 && id <= g_ov_n_places) ? g_ov_places[id] : NULL;
@@ -2158,7 +2258,9 @@ void owned_place_warn_threads(uint32_t id) {
                         "'%s' is not freed when it is reassigned: the program can "
                         "start threads, and another thread may be calling the "
                         "closure a `set!` would drop, so the old closure leaks as "
-                        "before (owned-containers-plan P6; `tur explain TUR-W0721`)",
+                        "before; if each thread can have its own, declare it "
+                        "`^thread-local` (owned-containers-plan P6; "
+                        "`tur explain TUR-W0721`)",
                         b->name ? b->name->name : "?");
 }
 
@@ -2166,9 +2268,15 @@ void owned_place_warn_threads(uint32_t id) {
  * define after the program's first expression): its value arrives through an
  * internal `set!`, and it is not a place. */
 static bool ov_place_candidate(const Binding *b) {
-    return b && b->is_global && b->is_mut && !b->is_atomic && !b->is_thread_local &&
+    return b && b->is_global && b->is_mut && !b->is_atomic &&
            !b->is_dynvar && !b->deferred_init && b->type.kind == TY_FN &&
            !b->type.as.fn.cfnptr && b->type.as.fn.boxed;
+}
+
+/* The id a place's enter, leave and replace calls carry: a `^thread-local`
+ * place's row is in the calling thread's own table, ids 257-511. */
+static int64_t ov_place_wire_id(const Binding *b) {
+    return (int64_t)b->owned_place_id + (b->is_thread_local ? 256 : 0);
 }
 
 /* R1 for a value a place is given: an owner, looking through the blocks
@@ -2258,9 +2366,9 @@ Form *elab_owned_place_rewrite_call(Elab *e, Form *call) {
     Arena *a = e->arena;
     Span sp = call->span;
     Form *enter_i[2] = { form_sym(a, sp, intern_cstr(e->st, "tur-owned-place-enter")),
-                         form_int(a, sp, b->owned_place_id) };
+                         form_int(a, sp, ov_place_wire_id(b)) };
     Form *leave_i[2] = { form_sym(a, sp, intern_cstr(e->st, "tur-owned-place-leave")),
-                         form_int(a, sp, b->owned_place_id) };
+                         form_int(a, sp, ov_place_wire_id(b)) };
     Form *rsym = form_sym(a, sp, intern_cstr(e->st, "__ov_place_r"));
     Form *binds_i[2] = { rsym, call };
     Form *let_i[4] = { form_sym(a, sp, intern_cstr(e->st, "let")),
@@ -2297,7 +2405,7 @@ Form *elab_owned_place_rewrite_set(Elab *e, const Form *call, const Binding *b) 
     Form *set_i[3] = { call->as.list.items[0], form_sym(a, sp, b->name),
                        form_sym(a, sp, intern_cstr(e->st, "__ov_place_new")) };
     Form *rep_i[4] = { form_sym(a, sp, intern_cstr(e->st, "tur-owned-place-replace")),
-                       form_int(a, sp, b->owned_place_id),
+                       form_int(a, sp, ov_place_wire_id(b)),
                        form_sym(a, sp, intern_cstr(e->st, "__ov_place_old")),
                        form_int(a, sp, 1) };
     Form *let_i[4] = { form_sym(a, sp, intern_cstr(e->st, "let")),
