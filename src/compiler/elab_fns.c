@@ -17783,6 +17783,7 @@ Expr *elab_def(Elab *e, const Form *call) {
         while (ai && ai->kind == EX_ASCRIBE) ai = ai->as.ascribe_.inner;
         if (ai && ai->kind == EX_ASYNC) b->async_payload = &ai->as.async_.payload;
     }
+    bool had_fwd = fwd != NULL;
     if (fwd) {
         /* The pre-declared binding becomes this one, in place: every
          * reference elaborated above holds its pointer. */
@@ -17792,6 +17793,10 @@ Expr *elab_def(Elab *e, const Form *call) {
     } else {
         scope_add(&e->global, b);
     }
+    /* owned-containers-plan P6: a `^mut` global holding a closure is a
+     * place; its initial value must be an owner. */
+    if (g_opt_owned_containers)
+        elab_owned_note_global_def(e, b, init, had_fwd);
     /* refine-top-level-def-not-a-fact: an immutable global's literal or
      * constructor-term value is a fact wherever its name resolves to it. */
     if (!is_mut && !is_deferred_init && !is_thread_local && !is_atomic &&

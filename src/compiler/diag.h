@@ -567,6 +567,10 @@ typedef enum DiagCode {
      * outlives the container's hold, or used after the element was dropped
      * or replaced. */
     TUR_E0720_ELEMENT_BORROW_KEPT,
+    /* owned-containers-plan P6 (--enable=owned-containers): a `^mut` global
+     * holding a closure, in a program that can start a thread, is not freed
+     * on reassignment -- another thread may be calling what it would drop. */
+    TUR_W0721_PLACE_NOT_DROPPED_THREADS,
 } DiagCode;
 
 typedef enum DiagLevel {

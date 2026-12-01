@@ -1,0 +1,13 @@
+;; owned-containers-plan P6, R1: a lambda's parameter is still owned by
+;; whoever called the lambda, so storing it in a place is refused (a defn
+;; parameter would be consumed instead; a call through a lambda is not
+;; checked against its parameters).
+
+(defn zero [x : int] : int 0)
+(def ^mut handler : (fn [int] int) zero)
+
+(defn main [] : int
+  (let [put (fn [f : (fn [int] int)] : nil (set! handler f))]
+    (put zero))
+  (println (handler 1))
+  0)

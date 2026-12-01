@@ -60,6 +60,10 @@
  * free it calls is not taken for the program's own explicit free. */
 static bool g_ov_building_drop;
 
+static bool ov_sym_is(const Symbol *s, const char *nm) {
+    return s && strcmp(s->name, nm) == 0;
+}
+
 /* ------------------------------------------------------------------------- *
  * Types
  * ------------------------------------------------------------------------- */
@@ -240,6 +244,8 @@ static uint32_t ov_identity_param(const Binding *fb) {
 }
 
 static bool ov_mentions(const OvWalk *w, const Expr *x);
+extern const Binding *g_ov_place_set_target;
+bool elab_owned_check_place_value(const Binding *g, const Expr *value);
 
 /* Is `x` the handle: the local (or a local bound to it), or a call to an
  * identity function on it whose other arguments do not name it. */
@@ -1549,6 +1555,9 @@ static const Binding *ov_container_binding(const Expr *c) {
 
 void elab_owned_note_let_init(Binding *b, const Expr *init) {
     if (!g_opt_owned_containers || !b || !init) return;
+    /* P6: the value a `set!` of a place is rewritten to bind first. */
+    if (g_ov_place_set_target && ov_sym_is(b->name, "__ov_place_new"))
+        (void)elab_owned_check_place_value(g_ov_place_set_target, init);
     if (b->type.kind == TY_TYVAR && ov_is_tyvar_read(ov_peel_fn_arg(init)))
         b->owned_tyvar_read = true;
     {
@@ -1940,6 +1949,23 @@ static bool ov_r2(const Expr *x, OvPos pos) {
         return true;
     }
     switch (x->kind) {
+        case EX_VAR: {
+            /* P6: a read of a place other than a call through it would
+             * outlive the count that defers the place's drops. */
+            const Binding *gb = x->as.var.binding;
+            if (pos == OVP_KEEP && gb && gb->owned_place_id) {
+                if (g_ov_note_mode) return true;
+                diag_emit_with_code(DIAG_ERROR, x->span, TUR_E0720_ELEMENT_BORROW_KEPT,
+                                    "'%s' is a `^mut` global that owns the closure it "
+                                    "holds, and a `set!` drops it, so it can only be "
+                                    "called here, as `(%s ...)`; to hand it on, pass a "
+                                    "lambda that calls it (owned-containers-plan P6)",
+                                    gb->name ? gb->name->name : "?",
+                                    gb->name ? gb->name->name : "?");
+                return false;
+            }
+            return true;
+        }
         case EX_ASCRIBE: return ov_r2(x->as.ascribe_.inner, pos);
         case EX_FN_TO_FAT: return ov_r2(x->as.fn_to_fat_.inner, pos);
         case EX_POLY_TO_FAT: return ov_r2(x->as.poly_to_fat_.inner, pos);
@@ -1970,6 +1996,13 @@ static bool ov_r2(const Expr *x, OvPos pos) {
             for (uint32_t i = 0; i < x->as.let_.n; i++) {
                 const Expr *init = x->as.let_.bindings[i].init;
                 const Binding *lb = x->as.let_.bindings[i].binding;
+                /* P6: the old value a place's `set!` hands to the place, and
+                 * the new one, which R1 checked as the value of the `set!`. */
+                if (lb && ov_sym_is(lb->name, "__ov_place_old")) continue;
+                if (lb && ov_sym_is(lb->name, "__ov_place_new")) {
+                    if (!ov_r2(init, OVP_FREE)) return false;
+                    continue;
+                }
                 bool is_read = false;
                 const Expr *cx = (x->kind == EX_LET && lb) ? ov_init_borrow(init, &is_read)
                                                            : NULL;
@@ -2060,4 +2093,223 @@ bool elab_owned_check_reads(Elab *e, Binding *fn, const Expr *body) {
     bool ok = ov_r2(body, OVP_KEEP);
     if (fn && ov_is_copier(fn->name)) fn->owned_copies_tyvar_elem = true;
     return ok;
+}
+
+/* ------------------------------------------------------------------------- *
+ * P6: a `^mut` global that holds a closure is a place
+ * ------------------------------------------------------------------------- *
+ *
+ * `(def ^mut handler : (fn [int] int) start)` owns the closure it holds, as a
+ * container owns its elements: the initial value and every `set!` must hand
+ * it an owner (R1), and a `set!` drops the value it overwrites.  A call
+ * through the global may be running the very closure a `set!` replaces --
+ * a handler that installs its successor -- so the drop is DEFERRED while a
+ * call through the place runs (R2, "A place the running code can reach
+ * defers its drops"):
+ *
+ *   (handler x)        =>  (do (tur-owned-place-enter ID)
+ *                              (let [__ov_place_r (handler x)]
+ *                                (tur-owned-place-leave ID)
+ *                                __ov_place_r))
+ *   (set! handler v)   =>  (let [__ov_place_new v
+ *                                __ov_place_old handler]
+ *                            (set! handler __ov_place_new)
+ *                            (tur-owned-place-replace ID __ov_place_old 1))
+ *
+ * The place table (stdlib/vec.tur, tur-owned-place-op) counts the calls in
+ * flight per place, parks a replaced value while the count is not zero and
+ * drops the parked values when it returns to zero.  Any other read of the
+ * global -- bound by `let`, passed, returned, stored -- would outlive that
+ * count, so R2 refuses it (TUR-E0720): call the global, or pass a lambda
+ * that calls it.
+ *
+ * Whether a place drops at all is decided for the whole program, after
+ * elaboration (cps.c, cps_place_finalize): not in a program with a
+ * multi-shot construct or one not compiled whole (as the containers'
+ * drops), not for a place some call went uncounted through, and not for a
+ * plain global in a program that can start a thread (plan, "A plain global
+ * when the program can start a thread"), which is warned about.  A disabled
+ * place still counts; its `replace` keeps the old value, as before.
+ *
+ * Not yet: a `^thread-local` global (calling one that holds a function does
+ * not compile: thread-local-fn-global-call-names-an-undeclared-variable), a
+ * global holding a container, an `rc`-shared container. */
+
+#define OV_MAX_PLACES 255
+static Binding *g_ov_places[OV_MAX_PLACES + 1];
+static bool     g_ov_place_warned[OV_MAX_PLACES + 1];
+static uint32_t g_ov_n_places;
+const Form *g_ov_place_tail_form;     /* the call a `^tailcall` annotates */
+static const Form *g_ov_place_skip;   /* the call a rewrite wraps: as written */
+const Binding *g_ov_place_set_target; /* the place a `set!` rewrite stores into */
+
+uint32_t owned_place_count(void) { return g_ov_n_places; }
+
+const Binding *owned_place_binding(uint32_t id) {
+    return (id >= 1 && id <= g_ov_n_places) ? g_ov_places[id] : NULL;
+}
+
+/* The thread-rule warning, once per place (cps_place_finalize). */
+void owned_place_warn_threads(uint32_t id) {
+    const Binding *b = owned_place_binding(id);
+    if (!b || g_ov_place_warned[id]) return;
+    g_ov_place_warned[id] = true;
+    diag_emit_with_code(DIAG_WARNING, b->span, TUR_W0721_PLACE_NOT_DROPPED_THREADS,
+                        "'%s' is not freed when it is reassigned: the program can "
+                        "start threads, and another thread may be calling the "
+                        "closure a `set!` would drop, so the old closure leaks as "
+                        "before (owned-containers-plan P6; `tur explain TUR-W0721`)",
+                        b->name ? b->name->name : "?");
+}
+
+static bool ov_place_candidate(const Binding *b) {
+    return b && b->is_global && b->is_mut && !b->is_atomic && !b->is_thread_local &&
+           !b->is_dynvar && b->type.kind == TY_FN && !b->type.as.fn.cfnptr &&
+           b->type.as.fn.boxed;
+}
+
+
+static void ov_place_refuse(const Expr *at, const char *gname, const char *why) {
+    experiment_warn_if_used("owned-containers");
+    diag_emit_with_code(DIAG_ERROR, at->span, TUR_E0719_OWN_ARG_NOT_AN_OWNER,
+                        "'%s' is a `^mut` global that owns the closure it holds -- "
+                        "`set!` drops the value it overwrites -- so its value must be "
+                        "an owner, but %s; move a value you own here (create it "
+                        "here, or use the local once), or share it with rc<T>",
+                        gname, why);
+}
+
+void elab_owned_note_global_def(Elab *e, Binding *b, const Expr *init,
+                                bool had_forward_refs) {
+    (void)e;
+    if (!g_opt_owned_containers || !b) return;
+    /* R2 for a global's initial value: it may not keep a borrow (a read out
+     * of a container, another place's closure). */
+    g_ov_cur_fn = NULL;
+    if (init) (void)ov_r2(init, OVP_KEEP);
+    if (!ov_place_candidate(b)) return;
+    experiment_warn_if_used("owned-containers");
+    if (init) {
+        const char *why = ov_own_arg_refusal(init, init->span);
+        if (why) {
+            ov_place_refuse(init, b->name ? b->name->name : "?", why);
+            return;
+        }
+    }
+    if (g_ov_n_places >= OV_MAX_PLACES) return;   /* no row: it leaks, as before */
+    g_ov_places[++g_ov_n_places] = b;
+    b->owned_place_id = (uint16_t)g_ov_n_places;
+    /* A use elaborated before this def did not know the global is a place:
+     * any call through it went uncounted. */
+    if (had_forward_refs) b->owned_place_uncounted = true;
+}
+
+/* `(G args...)` through a place: the call, counted (see above).  NULL when
+ * `call` is not one, or must stay as written. */
+Form *elab_owned_place_rewrite_call(Elab *e, Form *call) {
+    if (!g_opt_owned_containers || g_interpret_mode || !call || call->tag != F_LIST ||
+        call->as.list.len == 0 || call == g_ov_place_skip)
+        return NULL;
+    const Form *head = call->as.list.items[0];
+    if (!head || head->tag != F_SYM) return NULL;
+    Binding *b = scope_lookup(e->scope, head->as.sym);
+    if (!b || !b->owned_place_id) return NULL;
+    if (call == g_ov_place_tail_form) {
+        /* `^tailcall (G x)`: the leave would come after the call, so it
+         * cannot be counted; the place keeps what it replaces. */
+        b->owned_place_uncounted = true;
+        return NULL;
+    }
+    Arena *a = e->arena;
+    Span sp = call->span;
+    Form *enter_i[2] = { form_sym(a, sp, intern_cstr(e->st, "tur-owned-place-enter")),
+                         form_int(a, sp, b->owned_place_id) };
+    Form *leave_i[2] = { form_sym(a, sp, intern_cstr(e->st, "tur-owned-place-leave")),
+                         form_int(a, sp, b->owned_place_id) };
+    Form *rsym = form_sym(a, sp, intern_cstr(e->st, "__ov_place_r"));
+    Form *binds_i[2] = { rsym, call };
+    Form *let_i[4] = { form_sym(a, sp, intern_cstr(e->st, "let")),
+                       form_vec(a, sp, binds_i, 2),
+                       form_list(a, sp, leave_i, 2),
+                       form_sym(a, sp, intern_cstr(e->st, "__ov_place_r")) };
+    Form *do_i[3] = { form_sym(a, sp, intern_cstr(e->st, "do")),
+                      form_list(a, sp, enter_i, 2),
+                      form_list(a, sp, let_i, 4) };
+    return form_list(a, sp, do_i, 3);
+}
+
+/* The skip mark for the wrapped call: set while the rewrite is elaborated. */
+const Form *elab_owned_place_skip_set(const Form *f) {
+    const Form *prev = g_ov_place_skip;
+    g_ov_place_skip = f;
+    return prev;
+}
+
+/* `(set! G v)` on a place: store, then hand the old value to the place. */
+Form *elab_owned_place_rewrite_set(Elab *e, const Form *call, const Binding *b) {
+    if (!g_opt_owned_containers || g_interpret_mode || !b || !b->owned_place_id ||
+        call->as.list.len != 3)
+        return NULL;
+    const Form *v = call->as.list.items[2];
+    if (v && v->tag == F_SYM && ov_sym_is(v->as.sym, "__ov_place_new")) return NULL;
+    Arena *a = e->arena;
+    Span sp = call->span;
+    Form *gsym = form_sym(a, sp, b->name);
+    Form *binds_i[4] = { form_sym(a, sp, intern_cstr(e->st, "__ov_place_new")),
+                         (Form *)v,
+                         form_sym(a, sp, intern_cstr(e->st, "__ov_place_old")),
+                         gsym };
+    Form *set_i[3] = { call->as.list.items[0], form_sym(a, sp, b->name),
+                       form_sym(a, sp, intern_cstr(e->st, "__ov_place_new")) };
+    Form *rep_i[4] = { form_sym(a, sp, intern_cstr(e->st, "tur-owned-place-replace")),
+                       form_int(a, sp, b->owned_place_id),
+                       form_sym(a, sp, intern_cstr(e->st, "__ov_place_old")),
+                       form_int(a, sp, 1) };
+    Form *let_i[4] = { form_sym(a, sp, intern_cstr(e->st, "let")),
+                       form_vec(a, sp, binds_i, 4),
+                       form_list(a, sp, set_i, 3),
+                       form_list(a, sp, rep_i, 4) };
+    return form_list(a, sp, let_i, 4);
+}
+
+/* R1 for a value stored into a place: a `set!` that is not rewritten (the
+ * interpreter), or the value the rewrite binds to `__ov_place_new`.  A local
+ * or a `defn` parameter is moved through the alias chain the inner `set!`
+ * walks (a parameter is then consumed, P4); anything else is checked here. */
+bool elab_owned_check_place_value(const Binding *g, const Expr *value) {
+    if (!g_opt_owned_containers || !g || !value) return true;
+    const Expr *pv = ov_peel_fn_arg(value);
+    if (pv && pv->kind == EX_VAR && pv->as.var.binding && !pv->as.var.binding->is_global) {
+        const Binding *vb = pv->as.var.binding;
+        /* The rewrite's own local was checked where it was bound. */
+        bool internal = ov_sym_is(vb->name, "__ov_place_new");
+        if (!internal && vb->is_param && (vb->owned_lambda_param || vb->is_borrow)) {
+            ov_place_refuse(value, g->name ? g->name->name : "?",
+                            vb->is_borrow ? "it is a borrowed view, owned elsewhere"
+                                          : "it is a parameter of a lambda, which "
+                                            "its caller still owns");
+            return false;
+        }
+        if (!internal && vb->owned_is_read) {
+            ov_place_refuse(value, g->name ? g->name->name : "?",
+                            "it is a borrowed read of a container's element");
+            return false;
+        }
+        if (vb->is_param) {
+            /* P4: a defn parameter stored into a place is consumed. */
+            ((Binding *)vb)->own_consumed_param = true;
+        }
+        ((Binding *)vb)->own_moved = true;
+        binding_mark_moved((Binding *)vb, value->span);
+        for (Binding *r = vb->owned_alias_of; r && !r->is_global; r = r->owned_alias_of) {
+            if (r->is_param && !r->owned_lambda_param) r->own_consumed_param = true;
+            r->own_moved = true;
+            binding_mark_moved(r, value->span);
+        }
+        return true;
+    }
+    const char *why = ov_own_arg_refusal(value, value->span);
+    if (!why) return true;
+    ov_place_refuse(value, g->name ? g->name->name : "?", why);
+    return false;
 }

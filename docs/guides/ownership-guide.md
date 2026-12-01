@@ -169,6 +169,13 @@ so far:
   container itself. A struct holding a container is a unique value, so
   passing it to a function moves it; the function does not drop it yet, so
   that still leaks.
+- **A `^mut` global that holds a closure owns it.** A `set!` drops the
+  closure it overwrites -- after any call through the global that is running
+  returns, so a handler may install its successor. What you store must be an
+  owner, as for a push (TUR-E0719), and the global can only be called: binding
+  it to a local, passing it or returning it is TUR-E0720 -- pass a lambda that
+  calls it instead. In a program that can start threads the old closure is
+  not freed (TUR-W0721).
 
 ## Reassigning an `rc<T>` binding with `set!`
 

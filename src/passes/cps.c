@@ -1832,6 +1832,59 @@ static bool cps_strip_owned_visit(const Expr *c, void *ud) {
     return false;
 }
 
+/* owned-containers-plan P6 (elab_owned.c): the places -- `^mut` globals
+ * that hold a closure -- and the thread-rule warning. */
+uint32_t owned_place_count(void);
+const Binding *owned_place_binding(uint32_t id);
+void owned_place_warn_threads(uint32_t id);
+
+/* Is `file_id` one of the stdlib modules that can start a thread? */
+static bool cps_file_is_thread_module(uint16_t file_id) {
+    const char *path = diag_file_path(file_id);
+    if (!path || !strstr(path, "stdlib/")) return false;
+    const char *base = path;
+    for (const char *q = path; *q; q++)
+        if (*q == '/' || *q == '\\') base = q + 1;
+    static const char *const mods[] = { "thread.tur", "threadpool.tur", "future.tur",
+                                        "taskgroup.tur", "session.tur", "httpd.tur" };
+    for (size_t i = 0; i < sizeof mods / sizeof mods[0]; i++)
+        if (strcmp(base, mods[i]) == 0) return true;
+    return false;
+}
+
+/* Each `(tur-owned-place-replace ID old 1)` a place's `set!` became keeps
+ * its drop only when the place may drop (see elab_owned.c, P6): its last
+ * argument becomes 0 otherwise. */
+typedef struct { bool strip_all; bool threads; } CpsPlaceCtx;
+static bool cps_place_visit(const Expr *c, void *ud);
+static void cps_place_finalize(Expr *x, const CpsPlaceCtx *cx) {
+    if (!x) return;
+    if (x->kind == EX_CALL && !x->as.call_.fn_expr && x->as.call_.fn_binding &&
+        x->as.call_.fn_binding->name &&
+        strcmp(x->as.call_.fn_binding->name->name, "tur-owned-place-replace") == 0 &&
+        x->as.call_.n_args == 3 && x->as.call_.args[0] &&
+        x->as.call_.args[0]->kind == EX_INT_LIT && x->as.call_.args[2] &&
+        x->as.call_.args[2]->kind == EX_INT_LIT) {
+        uint32_t id = (uint32_t)x->as.call_.args[0]->as.i;
+        const Binding *g = owned_place_binding(id);
+        bool keep = cx->strip_all || !g || g->owned_place_uncounted;
+        if (!keep && cx->threads && !g->is_thread_local) {
+            owned_place_warn_threads(id);
+            keep = true;
+        }
+        if (keep) x->as.call_.args[2]->as.i = 0;
+    }
+    if (x->kind == EX_CLOSURE && x->as.closure_.closure && x->as.closure_.closure->fn)
+        cps_place_finalize(x->as.closure_.closure->fn->body, cx);
+    if (x->kind == EX_FN && x->as.fn_.fn)
+        cps_place_finalize(x->as.fn_.fn->body, cx);
+    cps_visit_children(x, cps_place_visit, (void *)cx);
+}
+static bool cps_place_visit(const Expr *c, void *ud) {
+    cps_place_finalize((Expr *)c, (const CpsPlaceCtx *)ud);
+    return false;
+}
+
 void cps_color_program(Arena *a, Expr *program) {
     (void)a;
     if (!program || program->kind != EX_PROGRAM) return;
@@ -2000,6 +2053,21 @@ void cps_color_program(Arena *a, Expr *program) {
     if (g_opt_owned_containers && !g_build_shared_lib &&
         g_emit_split == EMIT_SPLIT_NONE && !cps_program_has_multishot(program))
         strip_owned = false;
+
+    /* owned-containers-plan P6: whether each place drops what a `set!`
+     * replaces, decided for the whole program. */
+    if (g_opt_owned_containers && owned_place_count() > 0) {
+        CpsPlaceCtx pc = { strip_owned, false };
+        for (uint32_t i = 0; i < n && !pc.threads; i++)
+            if (nodes[i].fd->binding &&
+                cps_file_is_thread_module(nodes[i].fd->binding->span.file_id))
+                pc.threads = true;
+        for (uint32_t i = 0; i < n; i++) cps_place_finalize(nodes[i].fd->body, &pc);
+        for (uint32_t i = 0; i < program->as.program.n; i++)
+            if (program->as.program.items[i] &&
+                program->as.program.items[i]->kind != EX_FN_DEF)
+                cps_place_finalize(program->as.program.items[i], &pc);
+    }
 
     /* Write results back as additive IR metadata, then free scratch. */
     for (uint32_t i = 0; i < n; i++) {

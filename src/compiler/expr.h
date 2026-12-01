@@ -1066,6 +1066,14 @@ struct Binding {
      * never has an element dropped or replaced by this body, so a borrow of
      * one of its elements a caller holds survives the call. */
     uint32_t            owned_vec_keeps_elems_mask;
+    /* owned-containers-plan P6: a `^mut` global holding a closure is a
+     * PLACE: `set!` drops the value it overwrites, deferred while a call
+     * through the global runs.  Its 1-based row in the place table
+     * (stdlib/vec.tur's tur-owned-place-op), 0 when it is not one; and
+     * whether some call through it went uncounted (a `^tailcall`, or a use
+     * elaborated before its `def`), which turns its drops off. */
+    uint16_t            owned_place_id;
+    bool                owned_place_uncounted;
     /* owned-containers-plan P4: this generic function hands a container's
      * element of type-variable type to a `^own` slot -- it copies an element
      * from one owner into another.  Harmless for a scalar `A`; for an owning

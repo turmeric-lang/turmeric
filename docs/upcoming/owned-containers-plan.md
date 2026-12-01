@@ -21,7 +21,11 @@
 > scope exit, and a `MutableMap`'s closure values get R1, R2 and the element
 > drop. A struct local that owns the fresh containers its constructor was
 > handed drops them too; a struct handed over (moved) or a parameter does
-> not yet. P6 is not started.
+> not yet. **P6 is built for a `^mut` global that holds a closure**: a
+> `set!` drops the closure it overwrites, deferred while a call through the
+> global runs, and kept (with TUR-W0721) in a program that can start a
+> thread. A `^thread-local` global, a global holding a container and an
+> `rc`-shared container are P6's open part.
 >
 > Drafted 2026-11-30. Decided so far: the model (a
 > push moves the value in, a read borrows, a container local is dropped at
@@ -630,6 +634,59 @@ Each phase lands with a leak-checked fixture for what it frees and an
    it is built. A `^thread-local` global holding a function has to be
    callable first
    ([thread-local-fn-global-call-names-an-undeclared-variable](../reported/thread-local-fn-global-call-names-an-undeclared-variable.md)).
+
+   **Built 2026-12-01, for a plain `^mut` global that holds a closure**
+   (`elab_owned.c`, "P6"; a global of a boxed `(fn ...)` type, so not a
+   bare function pointer):
+   - **A place.** Each such global gets a row in a place table
+     (`tur-owned-place-op`, stdlib/vec.tur): the count of calls through it in
+     flight, and the values a `set!` replaced meanwhile.
+   - **R1.** Its initial value and every value a `set!` gives it must be an
+     owner -- a lambda written there, a named function, a call that returns
+     a fresh closure, a local (moved), a `defn` parameter (consumed, so its
+     callers give theirs up, as for `vec-push!`). Another global, a lambda's
+     parameter, a borrowed view and a container's element are TUR-E0719.
+   - **The drop.** `(set! g v)` becomes: bind `v`, read the old value, store,
+     and hand the old value to the place, which drops it now or parks it
+     while a call through `g` runs. `(g x)` becomes the call between an
+     enter and a leave; the leave that brings the count to zero drops the
+     parked values. So a handler that installs its successor and then reads
+     its own captures stays alive until its call returns -- without the
+     count, `owned-global-closure-dropped` is a use-after-free.
+   - **R2.** Any other read of the global -- bound by `let`, passed, returned,
+     stored, a global's initial value -- would outlive the count, so it is
+     TUR-E0720: call the global, or pass a lambda that calls it. (Counting a
+     `let`-bound read for its scope, or a lent argument for its call, would
+     lift this; neither is built.)
+   - **Decided for the whole program** (`cps_place_finalize`, in the
+     CPS pass): a place keeps what a `set!` replaces -- the replace's last
+     argument becomes 0 -- in a program with a multi-shot construct or not
+     compiled whole (as the containers' drops), for a place some call went
+     uncounted through (a use elaborated before its `def`), and for every
+     place in a program that can start a thread: one that defines anything
+     from stdlib `thread`, `threadpool`, `future`, `taskgroup`, `session` or
+     `httpd`. That last one warns once per global, TUR-W0721.
+   - **The interpreter** neither counts nor drops (the rewrites are compiled
+     only); R1 and R2 apply on every engine.
+   - **A tail call through a place** is no longer a tail call: the leave runs
+     after it. A `^tailcall` through a global was already TUR-E0716.
+   - **Not yet.** A `^thread-local` global (its counts would need no
+     synchronization, but one holding a function cannot be called:
+     thread-local-fn-global-call-names-an-undeclared-variable); a global
+     holding a container (its elements' drops, deferred the same way); an
+     `rc`-shared container. A closure stored through a `defn` parameter is
+     the parameter's non-owning box, so dropping it leaves the closure (the
+     same gap as a closure pushed into a Vec through a parameter).
+   - **Flag run.** 8 of the 18 fixtures with a closure-typed `^mut` global
+     are refused, all genuine: each stores a closure that a struct field, a
+     caller or another global still holds (`closure-in-escaping-struct-kept`,
+     `closure-struct-partly-owned`, `fnfield-read-kept-not-freed`, ...).
+     turmeric-spices has no such global.
+   - Fixtures: `owned-global-closure-dropped` (leak-checked; the same output
+     on all three engines), `owned-global-closure-kept` (known-leak: the
+     thread rule, with its warning, and the parameter box),
+     `errors/owned-global-set-from-global`, `-set-lambda-param`,
+     `-stored-local-used-again`, `-read-bound`, `-read-passed`.
 8. **P7: graduation.** The refused-site counts, the migrations, and the flag
    becomes the default.
 

@@ -8080,6 +8080,20 @@ Expr *elab_set(Elab *e, const Form *call) {
         return out;
     }
 
+    /* owned-containers-plan P6: a `set!` of a place (a `^mut` global that
+     * owns the closure it holds) drops the value it overwrites, deferred
+     * while a call through the place runs. */
+    if (g_opt_owned_containers && b->owned_place_id) {
+        Form *rw = elab_owned_place_rewrite_set(e, call, b);
+        if (rw) {
+            const Binding *saved = g_ov_place_set_target;
+            g_ov_place_set_target = b;
+            Expr *r = elab_form(e, rw);
+            g_ov_place_set_target = saved;
+            return r;
+        }
+    }
+
     /* Phase 11: Check if target binding has been moved */
     /* owned-containers-plan: a `^mut` local moved by the owned-containers
      * rules (freed with vec-free, or pushed into a `^own` slot) may be given a
@@ -8153,6 +8167,10 @@ Expr *elab_set(Elab *e, const Form *call) {
     Expr *value = elab_form(e, value_form);
     if (!value) return NULL;
     if (own_revive) b->is_moved = false;
+    /* owned-containers-plan P6, R1: what a place is given must be an owner. */
+    if (g_opt_owned_containers && b->owned_place_id &&
+        !elab_owned_check_place_value(b, value))
+        return NULL;
     /* ilp32-tvar-float-payload-truncated: an unascribed TVar word stored into
      * a cell is the `ptr<void>` the read used to be typed. */
     if (!type_is_tvar_word(&b->type))
@@ -8716,7 +8734,12 @@ Expr *elab_tailcall(Elab *e, const Form *call) {
                             "`^tailcall (f x)`");
         return NULL;
     }
+    /* owned-containers-plan P6: a call through a place under `^tailcall`
+     * cannot be counted (elab_owned_place_rewrite_call). */
+    const Form *saved_tail = g_ov_place_tail_form;
+    g_ov_place_tail_form = call->as.list.items[1];
     Expr *inner = elab_form(e, call->as.list.items[1]);
+    g_ov_place_tail_form = saved_tail;
     if (!inner) return NULL;
 
     Expr *target = inner;

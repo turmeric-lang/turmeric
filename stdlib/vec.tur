@@ -701,3 +701,51 @@
       (set! j (+ j 1)))
     (vec-drop-last-o! v 0)
     old))
+;;; tur-owned-place-op -- internal (owned-containers-plan P6): the place table.
+;;;
+;;; A `^mut` global that holds a closure is a place under
+;;; `--enable=owned-containers`: each has a row here, by id, with the count of
+;;; calls through it in flight and the values a `set!` replaced meanwhile.
+;;; op 0 enters a call, op 1 leaves one (dropping the parked values when the
+;;; count returns to zero), op 2 hands over a replaced value (dropped now, or
+;;; parked while a call is in flight), op 3 keeps it (the place does not drop:
+;;; a threaded program, a multi-shot one, an uncounted call).  One table for
+;;; the program: a place drops only in a program that cannot start a thread.
+(defn tur-owned-place-op [op : int id : int word : int] : nil
+  ```c
+  typedef struct { int64_t busy; int64_t n; int64_t cap; int64_t *parked; } tur_owned_place_t;
+  static tur_owned_place_t places[256];
+  if (id < 1 || id > 255) return;
+  tur_owned_place_t *p = &places[id];
+  if (op == 0) { p->busy++; return; }
+  if (op == 1) {
+      if (p->busy > 0) p->busy--;
+      if (p->busy == 0 && p->n > 0) {
+          int64_t n = p->n;
+          int64_t *list = p->parked;
+          p->n = 0; p->cap = 0; p->parked = NULL;
+          for (int64_t i = 0; i < n; i++) TUR_CLOSURE_DROP(list[i]);
+          free(list);
+      }
+      return;
+  }
+  if (op != 2 || !word) return;
+  if (p->busy == 0) { TUR_CLOSURE_DROP(word); return; }
+  if (p->n == p->cap) {
+      int64_t cap = p->cap ? p->cap * 2 : 4;
+      int64_t *grown = (int64_t *)realloc(p->parked, (size_t)cap * sizeof(int64_t));
+      if (!grown) return;
+      p->parked = grown;
+      p->cap = cap;
+  }
+  p->parked[p->n++] = word;
+  ```)
+;;; tur-owned-place-enter -- internal: a call through place id starts.
+(defn tur-owned-place-enter [id : int] : nil (tur-owned-place-op 0 id 0))
+;;; tur-owned-place-leave -- internal: a call through place id ends.
+(defn tur-owned-place-leave [id : int] : nil (tur-owned-place-op 1 id 0))
+;;; tur-owned-place-replace -- internal: place id was given a new value; old is the one it held.
+(defn tur-owned-place-replace [A] [id : int old : A may : int] : nil
+  ```c
+  __TUR_CNAME_tur-owned-place-op__(may ? 2 : 3, id, (int64_t)(intptr_t)old);
+  ```)

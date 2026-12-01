@@ -1,0 +1,12 @@
+;; owned-containers-plan P6, R2: a read of a place other than a call through
+;; it would outlive the count that defers the place's drops -- here a `set!`
+;; between the read and the call frees what `h` names.
+
+(defn zero [x : int] : int 0)
+(def ^mut handler : (fn [int] int) zero)
+
+(defn main [] : int
+  (let [h handler]
+    (set! handler (fn [x : int] : int (+ x 1)))
+    (println (h 1)))
+  0)

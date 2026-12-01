@@ -5753,6 +5753,17 @@ Expr *elab_call(Elab *e, Form *call) {
         }
         return NULL;
     }
+    /* owned-containers-plan P6: a call through a place is counted while it
+     * runs, so a `set!` of the place made meanwhile defers its drop. */
+    if (g_opt_owned_containers) {
+        Form *rw = elab_owned_place_rewrite_call(e, call);
+        if (rw) {
+            const Form *saved = elab_owned_place_skip_set(call);
+            Expr *pr = elab_form(e, rw);
+            (void)elab_owned_place_skip_set(saved);
+            return pr;
+        }
+    }
     g_elab_call_depth++;
     Expr *r = elab_call_inner(e, call);
     g_elab_call_depth--;

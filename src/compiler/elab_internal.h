@@ -2568,6 +2568,15 @@ void elab_owned_note_explicit_free(Elab *e, const Symbol *macro_name, const Form
 bool elab_owned_check_own_args(Elab *e, Expr *call_expr, const Binding *fn_binding);
 void elab_owned_note_let_init(Binding *b, const Expr *init);
 bool elab_owned_check_reads(Elab *e, Binding *fn, const Expr *body);
+/* owned-containers-plan P6: a `^mut` global holding a closure is a place. */
+void elab_owned_note_global_def(Elab *e, Binding *b, const Expr *init,
+                                bool had_forward_refs);
+Form *elab_owned_place_rewrite_call(Elab *e, Form *call);
+const Form *elab_owned_place_skip_set(const Form *f);
+Form *elab_owned_place_rewrite_set(Elab *e, const Form *call, const Binding *b);
+bool elab_owned_check_place_value(const Binding *g, const Expr *value);
+extern const Form *g_ov_place_tail_form;
+extern const Binding *g_ov_place_set_target;
 void owned_vec_infer_masks(Binding *b, Binding *const *params, uint32_t n_params,
                            const Expr *body);
 Expr *elab_owned_container_scope_drops(Elab *e, LetBinding *binds, uint32_t n_binds,

@@ -472,6 +472,7 @@ const char *diag_code_to_string(DiagCode code) {
         case TUR_E0718_ATTR_AFTER_NAME:            return "TUR-E0718";
         case TUR_E0719_OWN_ARG_NOT_AN_OWNER:       return "TUR-E0719";
         case TUR_E0720_ELEMENT_BORROW_KEPT:        return "TUR-E0720";
+        case TUR_W0721_PLACE_NOT_DROPPED_THREADS:  return "TUR-W0721";
         case TUR_E0400_CONTRACT_VIOLATED:          return "TUR-E0400";
         case TUR_E0401_POSTCOND_VIOLATED:          return "TUR-E0401";
         /* No `default:` -- a member added to the enum without a case is a
@@ -689,6 +690,7 @@ DiagCode diag_code_from_string(const char *s) {
     if (strcmp(s, "TUR-E0718") == 0) return TUR_E0718_ATTR_AFTER_NAME;
     if (strcmp(s, "TUR-E0719") == 0) return TUR_E0719_OWN_ARG_NOT_AN_OWNER;
     if (strcmp(s, "TUR-E0720") == 0) return TUR_E0720_ELEMENT_BORROW_KEPT;
+    if (strcmp(s, "TUR-W0721") == 0) return TUR_W0721_PLACE_NOT_DROPPED_THREADS;
     if (strcmp(s, "TUR-E0400") == 0) return TUR_E0400_CONTRACT_VIOLATED;
     if (strcmp(s, "TUR-E0401") == 0) return TUR_E0401_POSTCOND_VIOLATED;
     return DIAG_CODE_NONE;
@@ -3711,6 +3713,31 @@ static const DiagExplanation diag_explanations_[] = {
       "\n"
       "Fix: to keep an element, take it out -- `vec-pop!`, `vec-remove!` or\n"
       "`vec-replace!` hand its ownership to you -- or share it with `rc<T>`.\n"
+      "\n"
+      "The same rule covers a `^mut` global that holds a closure (P6): a `set!`\n"
+      "drops the closure it overwrites, so the global can only be called,\n"
+      "`(handler x)`; to hand it on, pass a lambda that calls it.\n"
+      "See docs/upcoming/owned-containers-plan.md.\n",
+    },
+    /* owned-containers-plan P6 */
+    { TUR_W0721_PLACE_NOT_DROPPED_THREADS,
+      "TUR-W0721: a `^mut` global is not freed on reassignment in a program\n"
+      "that can start threads\n"
+      "\n"
+      "Under --enable=owned-containers a `^mut` global that holds a closure owns\n"
+      "it, and a `set!` drops the closure it overwrites -- deferred while a call\n"
+      "through the global runs.  That count is per thread.  A plain global is\n"
+      "reachable from every thread, so in a program that uses a module that can\n"
+      "start a thread (thread, threadpool, future, taskgroup, session, httpd),\n"
+      "another thread may be calling the closure a `set!` would drop.  The\n"
+      "global is not freed on reassignment there: the old closure leaks, as it\n"
+      "did before.\n"
+      "\n"
+      "The way out, when one thread uses the global or each thread should have\n"
+      "its own, is `^thread-local`, whose count needs no synchronization -- but\n"
+      "a thread-local global that holds a function cannot be called yet\n"
+      "(docs/reported/thread-local-fn-global-call-names-an-undeclared-variable.md),\n"
+      "so for now the warning only says where the leak stays.\n"
       "See docs/upcoming/owned-containers-plan.md.\n",
     },
     { TUR_E0006_OPERATOR_LOOKUP_FAILED,
