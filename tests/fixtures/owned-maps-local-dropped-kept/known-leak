@@ -1,0 +1,2 @@
+docs/upcoming/owned-containers-plan.md
+P5 refusals: a returned, stored, captured or raw-read map, an unbound temporary version, the closure values of a Map, and a closure taken out with mutmap-take!, leak.

@@ -1,0 +1,12 @@
+;; owned-containers-plan P5, R2: a closure read with mutmap-get is a borrow
+;; the map owns; mutmap-delete! (like mutmap-set! on the same key) may drop
+;; it, so the read may not be used afterwards.  mutmap-take! keeps one.
+
+(defn f [n : int] : int
+  (let [m (:: (mutmap-new) (MutableMap int (fn [int] int)))]
+    (mutmap-set! m 1 1 (fn [x : int] : int (+ x n)))
+    (let [g (mutmap-get m 1 1)]
+      (mutmap-delete! m 1 1)
+      (g 2))))
+
+(defn main [] : int (do (println (f 1)) 0))

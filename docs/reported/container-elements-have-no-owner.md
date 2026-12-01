@@ -28,6 +28,12 @@ dropped at scope exit when it stays in its `let`
 changes yet: both of its containers hold OWNING elements (a recursive spine,
 a closure), which is P2.
 
+**P2-P5 so far, 2026-12-01.** A local `Vec` of closures drops its closures
+(P2), and `MutableMap`, `Map` and `Set` locals are dropped at scope exit too
+(P5; a `MutableMap` drops its closure values, a `Map` does not). This
+report's first container (a recursive spine) and a container kept in a struct
+or a global are still open.
+
 ## Repro
 
 ```turmeric

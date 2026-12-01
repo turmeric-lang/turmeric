@@ -1,0 +1,10 @@
+;; owned-containers-plan P5, R1: mutmap-set! takes its value `^own`, as
+;; vec-push! does, so a closure local handed to it is moved.
+
+(defn f [n : int] : int
+  (let [m (:: (mutmap-new) (MutableMap int (fn [int] int)))
+        g (fn [x : int] : int (+ x n))]
+    (mutmap-set! m 1 1 g)
+    (g 1)))
+
+(defn main [] : int (do (println (f 1)) 0))

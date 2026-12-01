@@ -86,6 +86,7 @@
 
 (defn mutmap-len [K V] [m : (MutableMap K V)]
   #fx{}
+  #reads m
   : int
   ```c
   struct __tur_mm_storage_l { uint64_t cap; uint64_t len; uint64_t tomb; };
@@ -99,7 +100,7 @@
 ;;;   m   -- MutableMap[K V]
 ;;;   h   -- precomputed hash of key (Hash[K])
 ;;;   key -- key
-;;;   val -- value
+;;;   val -- value (`^own`: the map takes it; owned-containers-plan R1)
 ;;;
 ;;; Returns:
 ;;;   nil.
@@ -109,8 +110,9 @@
 ;;;
 ;;; Since: Phase F5
 
-(defn mutmap-set! [K V] [m : (MutableMap K V) h : int key : K val : V]
+(defn mutmap-set! [K V] [m : (MutableMap K V) h : int key : K ^own val : V]
   #fx{}
+  #writes m
   : nil
   ```c
   enum { TUR_MM_EMPTY=0, TUR_MM_OCCUPIED=1, TUR_MM_DELETED=2 };
@@ -194,6 +196,7 @@
 
 (defn mutmap-get [K V] [m : (MutableMap K V) h : int key : K]
   #fx{}
+  #reads m
   : V
   ```c
   enum { TUR_MM_EMPTY=0, TUR_MM_OCCUPIED=1, TUR_MM_DELETED=2 };
@@ -229,6 +232,7 @@
 
 (defn mutmap-has? [K V] [m : (MutableMap K V) h : int key : K]
   #fx{}
+  #reads m
   : bool
   ```c
   enum { TUR_MM_EMPTY=0, TUR_MM_OCCUPIED=1, TUR_MM_DELETED=2 };
@@ -265,6 +269,7 @@
 
 (defn mutmap-delete! [K V] [m : (MutableMap K V) h : int key : K]
   #fx{}
+  #writes m
   : bool
   ```c
   enum { TUR_MM_EMPTY=0, TUR_MM_OCCUPIED=1, TUR_MM_DELETED=2 };
@@ -287,6 +292,31 @@
       idx = (idx + 1) & mask;
   }
   ```)
+;;; mutmap-take! -- remove the value bound to key and hand it to the caller.
+;;;
+;;; The take operation of owned-containers-plan R2: under
+;;; `--enable=owned-containers` a closure read with mutmap-get is a borrow the
+;;; map still owns, and mutmap-take! is how a caller keeps one.  The map no
+;;; longer holds the value, so its own drop does not release it.
+;;;
+;;; Parameters:
+;;;   m   -- MutableMap[K V]
+;;;   h   -- precomputed hash of key
+;;;   key -- key
+;;;
+;;; Returns:
+;;;   The value that was bound to key, or 0 if key was not present (as
+;;;   mutmap-get; check mutmap-has? first when that matters).
+;;;
+;;; Example:
+;;;   (mutmap-take! mm 1 1)  ; => 100, and mm no longer holds key 1
+;;;
+;;; Since: owned-containers-plan P5
+
+(defn mutmap-take! [K V] [m : (MutableMap K V) h : int key : K] : V
+  (let [v (mutmap-get m h key)]
+    (do (mutmap-delete! m h key)
+        v)))
 ;;; mutmap-cap -- slot-array capacity (number of probe slots, a power of two).
 ;;;
 ;;; Parameters:
@@ -303,6 +333,7 @@
 
 (defn mutmap-cap [K V] [m : (MutableMap K V)]
   #fx{}
+  #reads m
   : int
   ```c
   struct __tur_mm_storage_c { uint64_t cap; uint64_t len; uint64_t tomb; };
@@ -326,6 +357,7 @@
 
 (defn mutmap-slot-occupied? [K V] [m : (MutableMap K V) i : int]
   #fx{}
+  #reads m
   : bool
   ```c
   enum { TUR_MM_OCCUPIED=1 };
@@ -351,6 +383,7 @@
 
 (defn mutmap-slot-hash [K V] [m : (MutableMap K V) i : int]
   #fx{}
+  #reads m
   : int
   ```c
   struct __tur_mm_slot { uint8_t tag; int64_t hash; int64_t key; int64_t value; };
@@ -375,6 +408,7 @@
 
 (defn mutmap-slot-key [K V] [m : (MutableMap K V) i : int]
   #fx{}
+  #reads m
   : K
   ```c
   struct __tur_mm_slot { uint8_t tag; int64_t hash; int64_t key; int64_t value; };
@@ -399,6 +433,7 @@
 
 (defn mutmap-slot-value [K V] [m : (MutableMap K V) i : int]
   #fx{}
+  #reads m
   : V
   ```c
   struct __tur_mm_slot { uint8_t tag; int64_t hash; int64_t key; int64_t value; };
@@ -543,6 +578,39 @@
   ```c
   struct { void *storage; } *mm = (void*)(intptr_t)m;
   if (mm->storage) free(mm->storage);
+  free(mm);
+  ```)
+;;; mutmap-free-o -- free the map; with bit 0 of owned, drop each value too.
+;;;
+;;; Bit 0 runs each occupied slot's value's closure drop glue first: the
+;;; values are closures the map owns.
+;;;
+;;; The scope-exit drop of owned-containers-plan P5 calls this for a
+;;; MutableMap local that stays in its `let`; bit 0 is set when the values are
+;;; closures, whose handles mutmap-set! moved in.
+;;;
+;;; Parameters:
+;;;   m     -- MutableMap[K V] to free
+;;;   owned -- bit 0: run each occupied slot's value's closure drop glue
+;;;
+;;; Example:
+;;;   (mutmap-free-o mm 1)
+;;;
+;;; Since: owned-containers-plan P5
+
+(defn mutmap-free-o [K V] [m : (MutableMap K V) owned : int]
+  #fx{}
+  : void
+  ```c
+  enum { TUR_MM_EMPTY=0, TUR_MM_OCCUPIED=1, TUR_MM_DELETED=2 };
+  struct __tur_mm_slot { uint8_t tag; int64_t hash; int64_t key; int64_t value; };
+  struct __tur_mm_storage { uint64_t cap; uint64_t len; uint64_t tomb; struct __tur_mm_slot slots[]; };
+  struct { void *storage; } *mm = (void*)(intptr_t)m;
+  struct __tur_mm_storage *s = (struct __tur_mm_storage *)mm->storage;
+  if (s && (owned & 1))
+      for (uint64_t i = 0; i < s->cap; i++)
+          if (s->slots[i].tag == TUR_MM_OCCUPIED) TUR_CLOSURE_DROP(s->slots[i].value);
+  if (s) free(s);
   free(mm);
   ```)
 ;;; Eq [MutableMap] -- structural equality using the value type's Eq.

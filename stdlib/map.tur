@@ -105,8 +105,9 @@
 ;;; comparator and ownership flag.
 
 
-(defn map-assoc-eq-o [K V] [m (Map K V) h :int key :int val :V keyeq owned :int] : (Map K
-                                                                                     V)
+(defn map-assoc-eq-o [K V] [m (Map K V) h :int key :int val :V keyeq owned :int]
+  #reads m
+  : (Map K V)
   ```c
   struct { void *hamt; } *map = (void *)(intptr_t)m;
   void *new_hamt;
@@ -131,7 +132,9 @@
   ```)
 ;;; map-get-eq-o -- raw lookup: explicit hash, boxed carrier key, comparator.
 
-(defn map-get-eq-o [K V] [m (Map K V) h :int key :int keyeq owned :int] :V
+(defn map-get-eq-o [K V] [m (Map K V) h :int key :int keyeq owned :int]
+  #reads m
+  : V
   ```c
   struct { void *hamt; } *map = (void *)(intptr_t)m;
   return tur_hamt_get_eq_o(map->hamt, (uint64_t)h,
@@ -140,7 +143,9 @@
   ```)
 ;;; map-has-eq-o? -- raw existence test: explicit hash, boxed carrier key.
 
-(defn map-has-eq-o? [K V] [m (Map K V) h :int key :int keyeq owned :int] :bool
+(defn map-has-eq-o? [K V] [m (Map K V) h :int key :int keyeq owned :int]
+  #reads m
+  : bool
   ```c
   struct { void *hamt; } *map = (void *)(intptr_t)m;
   return tur_hamt_has_eq_o(map->hamt, (uint64_t)h, key,
@@ -148,8 +153,9 @@
   ```)
 ;;; map-dissoc-eq-o -- raw removal: explicit hash, boxed carrier key, comparator.
 
-(defn map-dissoc-eq-o [K V] [m (Map K V) h :int key :int keyeq owned :int] : (Map K
-                                                                               V)
+(defn map-dissoc-eq-o [K V] [m (Map K V) h :int key :int keyeq owned :int]
+  #reads m
+  : (Map K V)
   ```c
   struct { void *hamt; } *map = (void *)(intptr_t)m;
   void *new_hamt = tur_hamt_del_eq_o(map->hamt, (uint64_t)h, key,
@@ -194,7 +200,9 @@
                           h :int
                           key :K
                           val :V
-                          keyeq : (c-fn [K K] bool)] : (Map K V)
+                          keyeq : (c-fn [K K] bool)]
+  #reads m
+  : (Map K V)
   ```c
   struct { void *hamt; } *map = (void *)(intptr_t)m;
   void *new_hamt = tur_hamt_set_eq(map->hamt, (uint64_t)h, key,
@@ -220,7 +228,9 @@
 ;;;
 ;;; Since: TCE4
 
-(defn map-get-eq [K V] [m (Map K V) h :int key :K keyeq : (c-fn [K K] bool)] :V
+(defn map-get-eq [K V] [m (Map K V) h :int key :K keyeq : (c-fn [K K] bool)]
+  #reads m
+  : V
   ```c
   struct { void *hamt; } *map = (void *)(intptr_t)m;
   return tur_hamt_get_eq(map->hamt, (uint64_t)h,
@@ -243,7 +253,9 @@
 ;;;
 ;;; Since: TCE4
 
-(defn map-has-eq? [K V] [m (Map K V) h :int key :K keyeq : (c-fn [K K] bool)] :bool
+(defn map-has-eq? [K V] [m (Map K V) h :int key :K keyeq : (c-fn [K K] bool)]
+  #reads m
+  : bool
   ```c
   struct { void *hamt; } *map = (void *)(intptr_t)m;
   return tur_hamt_has_eq(map->hamt, (uint64_t)h, key,
@@ -265,8 +277,9 @@
 ;;;
 ;;; Since: TCE4
 
-(defn map-dissoc-eq [K V] [m (Map K V) h :int key :K keyeq : (c-fn [K K] bool)] : (Map K
-                                                                                    V)
+(defn map-dissoc-eq [K V] [m (Map K V) h :int key :K keyeq : (c-fn [K K] bool)]
+  #reads m
+  : (Map K V)
   ```c
   struct { void *hamt; } *map = (void *)(intptr_t)m;
   void *new_hamt = tur_hamt_del_eq(map->hamt, (uint64_t)h, key,
@@ -673,6 +686,7 @@
 
 (defn map-count [K V] [m (Map K V)]
   #fx{}
+  #reads m
   :int
   ```c
   struct { void *hamt; } *map = (void*)(intptr_t)m;
@@ -694,6 +708,7 @@
 
 (defn map-merge [K V] [a (Map K V) b (Map K V)]
   #fx{}
+  #reads [a b]
   : (Map K V)
   ```c
   struct { void *hamt; } *ma = (void*)(intptr_t)a;

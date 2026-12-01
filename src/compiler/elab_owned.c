@@ -39,6 +39,12 @@
  * The drop is the scope-exit drop glue every other owned local uses: a
  * `(defer (vec-free-o v ...))` appended to the let's body (is_drop_glue), so a
  * `return` out of the body runs it too (emit_frame_run_pending_drops).
+ *
+ * P5 widens the same walk from `Vec` to a table of container kinds
+ * (ov_container_kind): `MutableMap`, `Map` and `Set` locals with scalar keys
+ * are dropped with their own free (mutmap-free-o, map-free, set-free), and a
+ * `MutableMap`'s closure values follow a `Vec`'s closure elements through
+ * R1, R2 and the element drop.  See ov_drop_eligible for which element types.
  */
 #include "elab_internal.h"
 #include "diag.h"
@@ -49,6 +55,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+/* Set while a scope-exit drop call is elaborated (ov_drop_call), so the
+ * free it calls is not taken for the program's own explicit free. */
+static bool g_ov_building_drop;
 
 /* ------------------------------------------------------------------------- *
  * Types
@@ -69,6 +79,33 @@ static bool ov_type_is_vec(const Type *t, Type *elem) {
 
 bool owned_vec_type(const Type *t) {
     return ov_type_is_vec(t, NULL);
+}
+
+/* P5: the stdlib containers the rules cover -- each a `:heap` struct over one
+ * handle (stdlib/vec.tur, mutmap.tur, map.tur, set.tur).  `*val` receives the
+ * element type (a Vec's or Set's A, a map's V), `*key` a map's K. */
+typedef enum { OC_NONE = 0, OC_VEC, OC_MUTMAP, OC_MAP, OC_SET } OvKind;
+
+static OvKind ov_container_kind(const Type *t, Type *val, Type *key) {
+    if (!t) return OC_NONE;
+    AdtDef *def = NULL;
+    Type args[16];
+    uint8_t n = 0;
+    if (!type_extract_adt_app(t, &def, args, &n) || !def || !def->name || !def->is_heap)
+        return OC_NONE;
+    OvKind k = OC_NONE;
+    if (n == 1 && strcmp(def->name, "Vec") == 0) k = OC_VEC;
+    else if (n == 1 && strcmp(def->name, "Set") == 0) k = OC_SET;
+    else if (n == 2 && strcmp(def->name, "MutableMap") == 0) k = OC_MUTMAP;
+    else if (n == 2 && strcmp(def->name, "Map") == 0) k = OC_MAP;
+    if (k == OC_NONE) return k;
+    if (val) *val = args[n - 1];
+    if (key && n == 2) *key = args[0];
+    return k;
+}
+
+static bool ov_is_container(const Type *t) {
+    return ov_container_kind(t, NULL, NULL) != OC_NONE;
 }
 
 static bool ov_scalar_kind(TypeKind k) {
@@ -139,38 +176,110 @@ static const Expr *ov_peel(const Expr *x) {
     return x;
 }
 
+/* A Turmeric function whose value is one of its parameters, unchanged
+ * (stdlib/map.tur's tur-map-kcheck: the typed identity the map accessor
+ * macros wrap their map argument in, so a wrong-typed key is refused): that
+ * parameter's index + 1, or 0. */
+static uint32_t ov_identity_param(const Binding *fb) {
+    if (!fb || !fb->is_global || fb->body_is_inline_c) return 0;
+    const FnDef *fd = fb->source_fn_def;
+    if (!fd || !fd->body) return 0;
+    const Expr *b = ov_peel(fd->body);
+    while (b && b->kind == EX_DO && b->as.do_.n == 1) b = ov_peel(b->as.do_.items[0]);
+    if (!b || b->kind != EX_VAR || !b->as.var.binding) return 0;
+    for (uint32_t i = 0; i < fd->n_params; i++)
+        if (fd->params[i] && fd->params[i] == b->as.var.binding) return i + 1;
+    return 0;
+}
+
+static bool ov_mentions(const OvWalk *w, const Expr *x);
+
+/* Is `x` the handle: the local (or a local bound to it), or a call to an
+ * identity function on it whose other arguments do not name it. */
 static bool ov_is_v_var(const OvWalk *w, const Expr *x) {
     x = ov_peel(x);
-    return x && x->kind == EX_VAR && ov_is_v(w, x->as.var.binding);
+    if (!x) return false;
+    if (x->kind == EX_VAR) return ov_is_v(w, x->as.var.binding);
+    if (x->kind != EX_CALL || x->as.call_.fn_expr || x->as.call_.ctor ||
+        !call_dispatch_is_static(x))
+        return false;
+    uint32_t k = ov_identity_param(x->as.call_.fn_binding);
+    if (!k || k - 1 >= x->as.call_.n_args || !ov_is_v_var(w, x->as.call_.args[k - 1]))
+        return false;
+    for (uint32_t i = 0; i < x->as.call_.n_args; i++)
+        if (i != k - 1 && ov_mentions(w, x->as.call_.args[i]))
+            return false;
+    return true;
 }
 
 static const char *ov_fn_name(const Binding *fb) {
     return (fb && fb->name) ? fb->name->name : NULL;
 }
 
-/* The operations that hand an element's ownership OUT of a Vec. */
+/* The operations that hand an element's ownership OUT of a container. */
 static bool ov_take_op_name(const char *nm) {
     return nm && (strcmp(nm, "vec-pop!") == 0 || strcmp(nm, "vec-remove!") == 0 ||
-                  strcmp(nm, "vec-replace!") == 0);
+                  strcmp(nm, "vec-replace!") == 0 || strcmp(nm, "mutmap-take!") == 0);
 }
 
-/* The operations that drop or replace an element already in a Vec (the
- * internal `-o` helpers are what vec-set! / vec-drop-last! / vec-free expand
- * to). */
+/* The reads that hand out an element's own handle: a borrow (R2). */
+static bool ov_read_op_name(const char *nm) {
+    return nm && (strcmp(nm, "vec-get") == 0 || strcmp(nm, "mutmap-get") == 0);
+}
+
+/* The operations that free a whole container: the caller's explicit drop
+ * (vec-free expands to vec-free-o). */
+static bool ov_free_op_name(const char *nm) {
+    return nm && (strcmp(nm, "vec-free-o") == 0 || strcmp(nm, "mutmap-free") == 0 ||
+                  strcmp(nm, "mutmap-free-o") == 0 || strcmp(nm, "map-free") == 0 ||
+                  strcmp(nm, "set-free") == 0);
+}
+
+/* The operations that drop or replace an element already in a container
+ * (the internal `-o` helpers are what vec-set! / vec-drop-last! / vec-free
+ * expand to).  `mutmap-set!` counts: it replaces the value of a key that is
+ * already there. */
 static bool ov_drop_op_name(const char *nm) {
     return nm && (ov_take_op_name(nm) || strcmp(nm, "vec-set-o!") == 0 ||
                   strcmp(nm, "vec-drop-last-o!") == 0 ||
-                  strcmp(nm, "vec-free-o") == 0);
+                  strcmp(nm, "vec-free-o") == 0 || strcmp(nm, "mutmap-set!") == 0 ||
+                  strcmp(nm, "mutmap-delete!") == 0 || strcmp(nm, "mutmap-free") == 0 ||
+                  strcmp(nm, "mutmap-free-o") == 0);
+}
+
+/* The stdlib operations whose result is a container nobody else holds: the
+ * constructors, and the persistent map / set operations, each of which
+ * mallocs a new wrapper over a root reference of its own (tur_hamt_set and
+ * tur_hamt_del hand back an owned reference even when nothing changed). */
+static bool ov_fresh_ctor_name(const char *nm) {
+    static const char *const names[] = {
+        "vec-new", "vec-empty-like__", "mutmap-new",
+        "map-new", "map-assoc-eq-o", "map-dissoc-eq-o", "map-assoc-eq",
+        "map-dissoc-eq", "map-merge",
+        "set-new", "set-add-eq-o", "set-del-eq-o", "set-union", "set-intersect",
+        "set-diff",
+    };
+    if (!nm) return false;
+    for (size_t i = 0; i < sizeof names / sizeof names[0]; i++)
+        if (strcmp(nm, names[i]) == 0) return true;
+    return false;
+}
+
+static bool ov_call_is_fresh_ctor(const Expr *x) {
+    x = ov_peel(x);
+    if (!x || x->kind != EX_CALL || x->as.call_.fn_expr || x->as.call_.ctor) return false;
+    const Binding *fb = x->as.call_.fn_binding;
+    return fb && fb->is_global && ov_fresh_ctor_name(ov_fn_name(fb));
 }
 
 /* Does the static callee `fb` keep nothing of argument `i`?  An inline-C
  * body is taken at its frame's word (`#reads` / `#writes` name the
- * parameter); a Turmeric body at its inferred mask.  `vec-free-o` frees what
- * it is handed and is the caller's explicit drop, never a lend. */
+ * parameter); a Turmeric body at its inferred mask.  A free operation frees
+ * what it is handed and is the caller's explicit drop, never a lend. */
 static bool ov_callee_lends(const Binding *fb, uint32_t i) {
     if (!fb || i >= 32) return false;
     const char *nm = ov_fn_name(fb);
-    if (nm && strcmp(nm, "vec-free-o") == 0) return false;
+    if (ov_free_op_name(nm)) return false;
     if (fb->body_is_inline_c) {
         if (i < 64 && (fb->reads_params_mask & ((uint64_t)1 << i))) return true;
         if (fb->writes_declared && (fb->writes_param_mask & (1u << i))) return true;
@@ -180,6 +289,7 @@ static bool ov_callee_lends(const Binding *fb, uint32_t i) {
 }
 
 static bool ov_ok(OvWalk *w, const Expr *x, bool value_free);
+static uint32_t ov_do_value_items(const Expr *d);
 
 typedef struct { OvWalk *w; bool ok; } OvVisit;
 static bool ov_visit_strict(const Expr *c, void *ud) {
@@ -241,13 +351,17 @@ static bool ov_ok(OvWalk *w, const Expr *x, bool value_free) {
                 if (ov_is_v(w, c->captures[i])) return false;
             return true;
         }
-        case EX_DO:
+        case EX_DO: {
+            /* The block's value is its last item before the scope-exit drop
+             * glue a let appends (an inner owned local's drop is not it). */
+            uint32_t nv = ov_do_value_items(x);
             for (uint32_t i = 0; i < x->as.do_.n; i++) {
-                bool last = (i + 1 == x->as.do_.n);
-                if (!ov_ok(w, x->as.do_.items[i], last ? value_free : true))
+                bool val = (i + 1 == nv);
+                if (!ov_ok(w, x->as.do_.items[i], val ? value_free : true))
                     return false;
             }
             return true;
+        }
         case EX_LET:
         case EX_LETREC: {
             uint32_t saved = w->n_alias;
@@ -311,15 +425,17 @@ static bool ov_ok(OvWalk *w, const Expr *x, bool value_free) {
             for (uint32_t i = 0; i < x->as.call_.n_args; i++) {
                 const Expr *a = x->as.call_.args[i];
                 if (ov_is_v_var(w, a)) {
-                    if (fb_static && i == 0 && nm && strcmp(nm, "vec-free-o") == 0) {
+                    if (fb_static && i == 0 && ov_free_op_name(nm)) {
                         w->saw_free = true;
                         continue;
                     }
                     if (!fb_static || !ov_callee_lends(fb, i)) return false;
                     /* A callee that keeps nothing may still hand the handle
-                     * back as its result -- only a result of the container's
-                     * own type can be it. */
-                    if (!value_free && ov_type_is_vec(&x->type, NULL)) return false;
+                     * back as its result -- only a result of a container type
+                     * can be it, and not one a constructor (or a persistent
+                     * map / set operation) made fresh. */
+                    if (!value_free && ov_is_container(&x->type) && !ov_call_is_fresh_ctor(x))
+                        return false;
                     continue;
                 }
                 if (!ov_ok(w, a, false)) return false;
@@ -493,8 +609,7 @@ static bool ov_fresh(const Expr *x, int depth) {
             const Binding *fb = x->as.call_.fn_binding;
             const char *nm = ov_fn_name(fb);
             if (!fb || !fb->is_global || !nm) return false;
-            if (strcmp(nm, "vec-new") == 0 || strcmp(nm, "vec-empty-like__") == 0)
-                return true;
+            if (ov_fresh_ctor_name(nm)) return true;
             return fb->owned_vec_returns_fresh;
         }
         case EX_DO: {
@@ -532,7 +647,7 @@ bool owned_vec_init_is_fresh(const Expr *init) {
 
 static bool ov_param_candidate(const Binding *p) {
     if (!p) return false;
-    return ov_type_is_vec(&p->type, NULL) || p->type.kind == TY_TYVAR;
+    return ov_is_container(&p->type) || p->type.kind == TY_TYVAR;
 }
 
 static bool owned_infer_returns_fresh_fn(const Binding *b, const Expr *body);
@@ -556,7 +671,10 @@ void owned_vec_infer_masks(Binding *b, Binding *const *params, uint32_t n_params
     {
         uint32_t k = 0, kp;
         for (uint32_t i = 0; i < n_params && i < 32; i++)
-            if (params[i] && ov_type_is_vec(&params[i]->type, NULL)) k |= 1u << i;
+            if (params[i]) {
+                OvKind pk = ov_container_kind(&params[i]->type, NULL, NULL);
+                if (pk == OC_VEC || pk == OC_MUTMAP) k |= 1u << i;
+            }
         do {
             kp = k;
             b->owned_vec_keeps_elems_mask = k;
@@ -585,7 +703,7 @@ void owned_vec_infer_masks(Binding *b, Binding *const *params, uint32_t n_params
     b->owned_vec_nonretain_mask = m;
     const Type *rt = (b->type.kind == TY_FN && b->type.as.fn.result_full_type)
                          ? b->type.as.fn.result_full_type : &body->type;
-    if (ov_type_is_vec(rt, NULL))
+    if (ov_is_container(rt))
         b->owned_vec_returns_fresh = ov_fresh(body, 0);
 }
 
@@ -666,7 +784,7 @@ static const char *ov_own_arg_refusal(const Expr *a, Span at) {
             if (b->owned_is_read)
                 return "it is a borrowed read of a container's element, which "
                        "that container owns (take it out with vec-pop!, "
-                       "vec-remove! or vec-replace!)";
+                       "vec-remove!, vec-replace! or mutmap-take!)";
             b->own_moved = true;
             binding_mark_moved(b, at);
             /* The local it was bound from is the same closure. */
@@ -681,7 +799,7 @@ static const char *ov_own_arg_refusal(const Expr *a, Span at) {
             if (a->as.call_.fn_expr) return "it is the result of an unknown call";
             const Binding *fb = a->as.call_.fn_binding;
             const char *nm = fb && fb->name ? fb->name->name : NULL;
-            if (nm && (strcmp(nm, "vec-get") == 0 || strcmp(nm, "vec-get-byval") == 0))
+            if (nm && (ov_read_op_name(nm) || strcmp(nm, "vec-get-byval") == 0))
                 return "it is another container's element, which that container owns";
             if (fb && fb->is_global && ov_take_op_name(nm)) return NULL;
             if (!fb || !fb->is_global)
@@ -858,8 +976,7 @@ static bool ov_is_tyvar_read(const Expr *pa) {
     if (pa->kind != EX_CALL || pa->as.call_.fn_expr) return false;
     /* The read itself is typed as the carrier word under the reinterpret
      * that makes it an `A`; the caller checks the type variable. */
-    const char *nm = ov_fn_name(pa->as.call_.fn_binding);
-    return nm && strcmp(nm, "vec-get") == 0;
+    return ov_read_op_name(ov_fn_name(pa->as.call_.fn_binding));
 }
 
 /* The concrete type a call gives the callee's parameter type `pt` -- itself
@@ -868,7 +985,9 @@ static const Type *ov_instantiated_elem(const Type *pt, const Expr *arg, Type *t
     if (!pt || !arg) return NULL;
     if (pt->kind == TY_TYVAR) return &arg->type;
     Type pe;
-    if (ov_type_is_vec(pt, &pe) && pe.kind == TY_TYVAR && ov_type_is_vec(&arg->type, tmp))
+    OvKind pk = ov_container_kind(pt, &pe, NULL);
+    if ((pk == OC_VEC || pk == OC_MUTMAP) && pe.kind == TY_TYVAR &&
+        ov_container_kind(&arg->type, tmp, NULL) == pk)
         return tmp;
     return NULL;
 }
@@ -908,6 +1027,21 @@ bool elab_owned_check_own_args(Elab *e, Expr *call_expr, const Binding *fb) {
     if (!g_opt_owned_containers || !fb || !call_expr) return true;
     const Expr *x = ov_peel(call_expr);
     if (!x || x->kind != EX_CALL) return true;
+    {
+        /* R3 for the other containers: `(map-free m)`, `(set-free s)` and
+         * `(mutmap-free mm)` are early drops that consume the local, as
+         * `(vec-free v)` does (elab_owned_note_explicit_free). */
+        const char *nm = ov_fn_name(fb);
+        if (!g_ov_building_drop && fb->is_global && ov_free_op_name(nm) &&
+            strcmp(nm, "vec-free-o") != 0 && x->as.call_.n_args >= 1) {
+            const Expr *a0 = ov_peel(x->as.call_.args[0]);
+            Binding *b0 = (a0 && a0->kind == EX_VAR) ? a0->as.var.binding : NULL;
+            if (b0 && !b0->is_global && ov_is_container(&b0->type)) {
+                b0->own_moved = true;
+                binding_mark_moved(b0, x->span);
+            }
+        }
+    }
     if (fb->owned_copies_tyvar_elem && !ov_check_copier_call(e, x, fb)) return false;
     if (!fb->own_param_mask) return true;
     bool ok = true;
@@ -965,11 +1099,85 @@ bool elab_owned_check_own_args(Elab *e, Expr *call_expr, const Binding *fb) {
  * The let's scope-exit drop
  * ------------------------------------------------------------------------- */
 
+/* May the scope-exit drop free a local of type `t`, and does it drop the
+ * closure elements with it (`*closures`)?
+ *   - a Vec whose elements own nothing (vec-free-o releases a by-value box) or
+ *     are closures (P2's element drop);
+ *   - a MutableMap, a Map or a Set whose keys are scalars and whose values
+ *     are scalars or closures.  Each free releases the table (a HAMT's nodes
+ *     by refcount) and nothing a value owns, so a closure value is not
+ *     dropped -- the persistent maps share entries between versions, and a
+ *     closure carries no count -- and a read of one stays valid.  A boxed
+ *     key or value (a struct) is left out: set-intersect and map-merge copy
+ *     those words into a new HAMT without a reference of their own. */
+static bool ov_drop_eligible(const Type *t, OvKind *kind, bool *closures) {
+    Type val, key;
+    memset(&val, 0, sizeof val);
+    memset(&key, 0, sizeof key);
+    OvKind k = ov_container_kind(t, &val, &key);
+    *kind = k;
+    *closures = false;
+    switch (k) {
+        case OC_VEC:
+            if (ov_owning_type(&val)) { *closures = true; return true; }
+            return ov_owns_nothing(val, 0);
+        case OC_MUTMAP:
+            /* A MutableMap is a Vec's twin: one owner, values stored as
+             * words, every way in and out of a closure value checked
+             * (mutmap-set! is ^own, mutmap-get borrows, mutmap-take! takes). */
+            if (!ov_scalar_kind(key.kind)) return false;
+            if (ov_owning_type(&val)) { *closures = true; return true; }
+            return ov_scalar_kind(val.kind);
+        case OC_MAP:
+            if (!ov_scalar_kind(key.kind)) return false;
+            return ov_owning_type(&val) || ov_scalar_kind(val.kind);
+        case OC_SET:
+            return ov_scalar_kind(val.kind);
+        default:
+            return false;
+    }
+}
+
+/* Point every use of `from` in `x` at `to` (the drop of a local a later
+ * binding of the same name shadows is elaborated by name, then retargeted). */
+typedef struct { const Binding *from; Binding *to; } OvRetarget;
+static bool ov_retarget_visit(const Expr *c, void *ud) {
+    OvRetarget *r = (OvRetarget *)ud;
+    if (c->kind == EX_VAR && c->as.var.binding == r->from)
+        ((Expr *)c)->as.var.binding = r->to;
+    cps_visit_children(c, ov_retarget_visit, ud);
+    return false;
+}
+
 /* `(vec-free-o v (+ (tur-vec-elem-wide? v) (* 2 (tur-vec-elem-rc? v))))` --
- * what `(vec-free v)` expands to, without its alias `let`. */
-static Expr *ov_drop_call(Elab *e, const Binding *v, bool closures, Span span) {
+ * what `(vec-free v)` expands to, without its alias `let` -- or the free of
+ * the other containers. */
+static Expr *ov_drop_call(Elab *e, const Binding *v, OvKind kind, bool closures,
+                          Span span) {
     Arena *a = e->arena;
     const Symbol *vs = v->name;
+    if (kind == OC_MUTMAP) {
+        /* `(mutmap-free-o m 1)`: bit 0 drops each value, a closure. */
+        Form *items[3] = { form_sym(a, span, intern_cstr(e->st, "mutmap-free-o")),
+                           form_sym(a, span, vs), form_int(a, span, closures ? 1 : 0) };
+        bool saved = g_ov_building_drop;
+        g_ov_building_drop = true;
+        Expr *r = elab_form(e, form_list(a, span, items, 3));
+        g_ov_building_drop = saved;
+        return r;
+    }
+    if (kind != OC_VEC) {
+        const char *op = kind == OC_MAP ? "map-free" : "set-free";
+        Form *items[2] = { form_sym(a, span, intern_cstr(e->st, op)),
+                           form_sym(a, span, vs) };
+        /* Not the program's explicit free: it must not consume the binding
+         * the name finds (a later one of the same let, when it shadows). */
+        bool saved = g_ov_building_drop;
+        g_ov_building_drop = true;
+        Expr *r = elab_form(e, form_list(a, span, items, 2));
+        g_ov_building_drop = saved;
+        return r;
+    }
     Form *wide_items[2] = { form_sym(a, span, intern_cstr(e->st, "tur-vec-elem-wide?")),
                             form_sym(a, span, vs) };
     Form *rc_items[2] = { form_sym(a, span, intern_cstr(e->st, "tur-vec-elem-rc?")),
@@ -1001,16 +1209,16 @@ Expr *elab_owned_container_scope_drops(Elab *e, LetBinding *binds, uint32_t n_bi
     for (uint32_t k = 0; k < n_binds && n_drops < 16; k++) {
         Binding *v = binds[k].binding;
         if (!v || !v->name || v->is_global) continue;
-        if (!ov_type_is_vec(&v->type, NULL)) continue;
+        if (!ov_is_container(&v->type)) continue;
         experiment_warn_if_used("owned-containers");
-        /* P2's drop, for the one container it is sound for so far: a local
-         * the walk below proves stays in its `let`, whose closure elements
-         * every way in and out of is checked (R1 moves, R2 borrows, P4's
-         * generic copies).  An explicit vec-free, a field or a global keep
-         * today's behaviour. */
-        Type elem;
-        bool closures = ov_type_is_vec(&v->type, &elem) && ov_owning_type(&elem);
-        if (!closures && !owned_vec_elem_owns_nothing(&v->type)) continue;
+        /* P2's drop of closure elements, for the one container it is sound
+         * for so far: a local Vec the walk below proves stays in its `let`,
+         * whose closure elements every way in and out of is checked (R1
+         * moves, R2 borrows, P4's generic copies).  An explicit vec-free, a
+         * field or a global keep today's behaviour. */
+        OvKind kind;
+        bool closures;
+        if (!ov_drop_eligible(&v->type, &kind, &closures)) continue;
         if ((moved_during_init && moved_during_init[k]) || v->is_moved) continue;
         if (!owned_vec_init_is_fresh(binds[k].init)) continue;
         const Expr *later[64];
@@ -1026,11 +1234,21 @@ Expr *elab_owned_container_scope_drops(Elab *e, LetBinding *binds, uint32_t n_bi
             continue;
         g_ov_cur_fn = e->current_fn_name;
         if (ov_scope_has_tail_use(v, body)) continue;
-        /* The name must still find this binding (a later binding of the same
-         * let may shadow it). */
-        if (scope_lookup(e->scope, v->name) != v) continue;
-        Expr *call = ov_drop_call(e, v, closures, span);
+        /* The drop is elaborated by name.  When a later binding of the same
+         * let shadows this one -- `(let [m (map-new) m (map-assoc m 1 2)] ..)`,
+         * the persistent maps' usual spelling -- it is elaborated against
+         * that binding (the same type, not moved) and retargeted. */
+        Binding *named = scope_lookup(e->scope, v->name);
+        if (!named || named->is_global) continue;
+        if (named != v && (named->is_moved || named->own_moved ||
+                           !type_eq(named->type, v->type)))
+            continue;
+        Expr *call = ov_drop_call(e, v, kind, closures, span);
         if (!call) continue;
+        if (named != v) {
+            OvRetarget r = { named, v };
+            ov_retarget_visit(call, &r);
+        }
         Expr *d = expr_new(e->arena, EX_DEFER, TYPE_NIL, span);
         d->as.defer_.body = call;
         uint32_t n_free = 0;
@@ -1104,8 +1322,8 @@ static void ov_r2_report(const Expr *at, const char *what, const char *why) {
     if (g_ov_note_mode) { ov_note_copier(g_ov_cur_fn); return; }
     diag_emit_with_code(DIAG_ERROR, at->span, TUR_E0720_ELEMENT_BORROW_KEPT,
                         "%s borrows a container's element, so it cannot be %s; "
-                        "take the element out with vec-pop!, vec-remove! or "
-                        "vec-replace!, or share it with rc<T>",
+                        "take the element out with vec-pop!, vec-remove!, "
+                        "vec-replace! or mutmap-take!, or share it with rc<T>",
                         what, why);
 }
 
@@ -1118,7 +1336,7 @@ static const Expr *ov_read_container(const Expr *x) {
         return NULL;
     const Binding *fb = p->as.call_.fn_binding;
     const char *nm = ov_fn_name(fb);
-    if (!fb || !fb->is_global || !nm || strcmp(nm, "vec-get") != 0) return NULL;
+    if (!fb || !fb->is_global || !ov_read_op_name(nm)) return NULL;
     if (!ov_owning_type(&x->type) && !ov_owning_type(&p->type)) return NULL;
     return ov_peel(p->as.call_.args[0]);
 }
@@ -1332,12 +1550,13 @@ static bool ov_g_ok(OvWalk *g, const Expr *x, bool value_free) {
                 }
             return true;
         }
-        case EX_DO:
+        case EX_DO: {
+            uint32_t nv = ov_do_value_items(x);
             for (uint32_t i = 0; i < x->as.do_.n; i++)
-                if (!ov_g_ok(g, x->as.do_.items[i],
-                             i + 1 == x->as.do_.n ? value_free : true))
+                if (!ov_g_ok(g, x->as.do_.items[i], i + 1 == nv ? value_free : true))
                     return false;
             return true;
+        }
         case EX_LET:
         case EX_LETREC: {
             uint32_t saved = g->n_alias;
@@ -1568,7 +1787,7 @@ static bool ov_r2(const Expr *x, OvPos pos) {
     const Expr *cexpr = ov_read_container(x);
     if (cexpr) {
         if (pos == OVP_KEEP) {
-            ov_r2_report(x, "this `vec-get`", "returned, stored or passed where it may be kept");
+            ov_r2_report(x, "this read", "returned, stored or passed where it may be kept");
             return false;
         }
         const Expr *p = ov_peel_fn_arg(x);
@@ -1581,11 +1800,13 @@ static bool ov_r2(const Expr *x, OvPos pos) {
         case EX_FN_TO_FAT: return ov_r2(x->as.fn_to_fat_.inner, pos);
         case EX_POLY_TO_FAT: return ov_r2(x->as.poly_to_fat_.inner, pos);
         case EX_POLY_WRAP: return ov_r2(x->as.poly_wrap_.inner, pos);
-        case EX_DO:
+        case EX_DO: {
+            uint32_t nv = ov_do_value_items(x);
             for (uint32_t i = 0; i < x->as.do_.n; i++)
-                if (!ov_r2(x->as.do_.items[i], i + 1 == x->as.do_.n ? pos : OVP_FREE))
+                if (!ov_r2(x->as.do_.items[i], i + 1 == nv ? pos : OVP_FREE))
                     return false;
             return true;
+        }
         case EX_IF:
             return ov_r2(x->as.if_.cond, OVP_KEEP) &&
                    ov_r2(x->as.if_.then_, pos) &&

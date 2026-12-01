@@ -146,6 +146,23 @@ so far:
   `vec-set!`, `vec-pop!`, ...) is TUR-E0720. To keep an element, take it out:
   `vec-pop!`, `vec-remove!` (by index) and `vec-replace!` (store a new one,
   get the old one back) hand you its ownership.
+- **`MutableMap`, `Map` and `Set` locals are dropped too**, under the same
+  conditions as a `Vec`, when their keys are scalars (`int`, `cstr`,
+  `float`, ...) and their values are scalars or closures.
+  - **A persistent `Map` or `Set`.** Each version a `let` binds is dropped on
+    its own: `map-assoc`, `set-add` and the like return a new map that shares
+    structure with the old one by count, so dropping one never disturbs
+    another. A chain that rebinds one name -- `(let [m (map-new) m
+    (map-assoc m 1 2)] ...)` -- drops every version. A version that is never
+    bound to a name, such as the inner `map-assoc` of a nested call, still
+    leaks.
+  - **Closure values.** A `Map` does not drop its closure values (versions
+    share entries, and a closure has no count). A `MutableMap` does, and its
+    closure values follow the `Vec` rules: `mutmap-set!` takes its value
+    `^own`, a `mutmap-get` read borrows (it may not outlive a `mutmap-set!`,
+    `mutmap-delete!` or the map's drop), and `mutmap-take!` hands one out.
+  - **Explicit frees.** `(map-free m)`, `(set-free s)` and `(mutmap-free mm)`
+    consume the local, as `vec-free` does.
 
 ## Reassigning an `rc<T>` binding with `set!`
 

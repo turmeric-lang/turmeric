@@ -68,7 +68,9 @@
 ;;; set-add-eq-o -- raw insert: explicit hash, boxed carrier element,
 ;;; comparator and ownership flag.
 
-(defn set-add-eq-o [A] [s (Set A) h :int x :int keyeq owned :int] : (Set A)
+(defn set-add-eq-o [A] [s (Set A) h :int x :int keyeq owned :int]
+  #reads s
+  : (Set A)
   ```c
   struct { void *hamt; } *set = (void*)(intptr_t)s;
   void *new_hamt = tur_hamt_set_eq_o(set->hamt, (uint64_t)h, x,
@@ -79,7 +81,9 @@
   ```)
 ;;; set-has-eq-o? -- raw membership test: explicit hash, boxed carrier element.
 
-(defn set-has-eq-o? [A] [s (Set A) h :int x :int keyeq owned :int] : bool
+(defn set-has-eq-o? [A] [s (Set A) h :int x :int keyeq owned :int]
+  #reads s
+  : bool
   ```c
   struct { void *hamt; } *set = (void*)(intptr_t)s;
   return tur_hamt_has_eq_o(set->hamt, (uint64_t)h, x,
@@ -87,7 +91,9 @@
   ```)
 ;;; set-del-eq-o -- raw removal: explicit hash, boxed carrier element.
 
-(defn set-del-eq-o [A] [s (Set A) h :int x :int keyeq owned :int] : (Set A)
+(defn set-del-eq-o [A] [s (Set A) h :int x :int keyeq owned :int]
+  #reads s
+  : (Set A)
   ```c
   struct { void *hamt; } *set = (void*)(intptr_t)s;
   void *new_hamt = tur_hamt_del_eq_o(set->hamt, (uint64_t)h, x,
@@ -193,6 +199,7 @@
 
 (defn set-count [A] [s (Set A)]
   #fx{}
+  #reads s
   : int
   ```c
   struct { void *hamt; } *set = (void*)(intptr_t)s;
@@ -222,8 +229,14 @@
 ;; owned String) would need the boxes retained here.
 
 
+;; The union owns a root reference of its own.  Every tur_hamt_set_eq_o call
+;; hands one back (even for an element already there); with b empty the result
+;; is still a's root, so it is retained -- the bare alias made freeing both
+;; sets release that root two times.  (Comments stay out of the C block: the
+;; reachability scan reads inline-C text for function names.)
 (defn set-union [A] [a (Set A) b (Set A)]
   #fx{}
+  #reads [a b]
   : (Set A)
   ```c
   struct { void *hamt; } *sa = (void*)(intptr_t)a;
@@ -231,6 +244,7 @@
   void *keyeq = tur_hamt_keyeq(sa->hamt);
   if (!keyeq) keyeq = tur_hamt_keyeq(sb->hamt);
   void *result = sa->hamt;
+  int took_ref = 0;
   uint64_t iter_buf[32];
   for (int __i = 0; __i < 32; __i++) iter_buf[__i] = 0;
   tur_hamt_iter_init((void*)iter_buf, sb->hamt);
@@ -239,8 +253,10 @@
   while (tur_hamt_iter_next((void*)iter_buf, &hash_out, &key_out, &val_out)) {
       result = tur_hamt_set_eq_o(result, hash_out, key_out, (int64_t)1,
                                  keyeq, (int64_t)0);
+      took_ref = 1;
   }
   tur_hamt_iter_free((void*)iter_buf);
+  if (!took_ref) tur_hamt_retain(result);
   struct { void *hamt; } *r = malloc(sizeof(*r));
   r->hamt = result;
   return (__TUR_RET__)(intptr_t)r;
@@ -259,8 +275,11 @@
 ;;;
 ;;; Since: Phase TC2
 
+;; Each step's previous root is released: it started as this function's own
+;; fresh tur_hamt_new, so it carries no key-release ops (it used to leak).
 (defn set-intersect [A] [a (Set A) b (Set A)]
   #fx{}
+  #reads [a b]
   : (Set A)
   ```c
   struct { void *hamt; } *sa = (void*)(intptr_t)a;
@@ -275,8 +294,10 @@
   int64_t key_out = 0, val_out = 0;
   while (tur_hamt_iter_next((void*)iter_buf, &hash_out, &key_out, &val_out)) {
       if (tur_hamt_has_dynamic(sb->hamt, (int64_t)hash_out, key_out, keyeq)) {
-          result = tur_hamt_set_eq_o(result, hash_out, key_out, (int64_t)1,
-                                     keyeq, (int64_t)0);
+          void *next = tur_hamt_set_eq_o(result, hash_out, key_out, (int64_t)1,
+                                         keyeq, (int64_t)0);
+          tur_hamt_free(result);
+          result = next;
       }
   }
   tur_hamt_iter_free((void*)iter_buf);
@@ -298,8 +319,10 @@
 ;;;
 ;;; Since: Phase TC2
 
+;; As set-intersect: each step's previous root is released.
 (defn set-diff [A] [a (Set A) b (Set A)]
   #fx{}
+  #reads [a b]
   : (Set A)
   ```c
   struct { void *hamt; } *sa = (void*)(intptr_t)a;
@@ -314,8 +337,10 @@
   int64_t key_out = 0, val_out = 0;
   while (tur_hamt_iter_next((void*)iter_buf, &hash_out, &key_out, &val_out)) {
       if (!tur_hamt_has_dynamic(sb->hamt, (int64_t)hash_out, key_out, keyeq)) {
-          result = tur_hamt_set_eq_o(result, hash_out, key_out, (int64_t)1,
-                                     keyeq, (int64_t)0);
+          void *next = tur_hamt_set_eq_o(result, hash_out, key_out, (int64_t)1,
+                                         keyeq, (int64_t)0);
+          tur_hamt_free(result);
+          result = next;
       }
   }
   tur_hamt_iter_free((void*)iter_buf);

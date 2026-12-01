@@ -16,7 +16,11 @@
 > where the variable is a closure. **P2's element drop is built for a local
 > Vec** that stays in its `let`: its closures are dropped with it (an
 > explicit `vec-free`, a field and a global keep today's behaviour until
-> P5/P6). P5 onwards are not started.
+> P5/P6). **P5 is built for the other containers' locals**: a
+> `MutableMap`, `Map` or `Set` local that stays in its `let` is dropped at
+> scope exit, and a `MutableMap`'s closure values get R1, R2 and the element
+> drop. A container held in a struct field is P5's open part; P6 is not
+> started.
 >
 > Drafted 2026-11-30. Decided so far: the model (a
 > push moves the value in, a read borrows, a container local is dropped at
@@ -305,6 +309,21 @@ the flag forced on (a user experiments file enabling it for every fixture):
   failing with identical errors. As in the fixtures, a file that fails for
   another reason can hide a site behind its first error.
 
+- **With P5 (2026-12-01): the same 5 fixtures, nothing new refused.** One
+  more snapshot differs with the flag on, `map-typed-consumer`: its `Map`
+  local is now dropped (the program prints the same, and nothing in it is
+  freed early under the leak-check flags). The leak-check gate with the
+  flag forced on: 384 pass, 23 known, 0 fail. turmeric-spices (`880604a`,
+  930 source files, manifests excluded): 822 clean both ways, the same 108
+  failing with identical output, none newly refused.
+- **Found by P5's probes, fixed the same day:** a block whose last item is an
+  inner local's drop glue had that drop taken for its value, so an outer
+  `Vec` local returned from under an inner one was dropped anyway -- a
+  use-after-free since P1 (now `inner-drop` in `owned-maps-local-dropped`).
+- **The forced-on runs need `TUR_FORCE=1`**: `tests/run.sh`'s pass-stamp
+  cache does not key on the user experiments file, so a forced-on run right
+  after a flag-off one reuses its passes.
+
 ## Phases
 
 Each phase lands with a leak-checked fixture for what it frees and an
@@ -530,6 +549,59 @@ Each phase lands with a leak-checked fixture for what it frees and an
 6. **P5: the other containers.** The same three rules for `Set`, `Map`,
    `mutmap` and `grid`, and for a struct field that holds a container (the
    struct's drop glue drops it).
+
+   **Built 2026-12-01, for locals** (the same `elab_owned.c` walk, over a
+   table of container kinds):
+   - **Which locals.** A `MutableMap`, `Map` or `Set` whose keys are scalars
+     (`int`, `cstr`, `float`, `bool`, ...) and whose values are scalars or
+     closures, initialised fresh and kept in its `let` exactly as P1 asks of
+     a `Vec`. A boxed key or value (a struct) is left out: `set-intersect`
+     and `map-merge` copy those words into a new HAMT without a reference of
+     their own, so a drop there could free a box another version still reads.
+   - **Persistent versions.** Every persistent operation (`map-assoc`,
+     `map-dissoc`, `map-merge`, `set-add`, `set-remove`, `set-union`,
+     `set-intersect`, `set-diff`) mallocs a new wrapper over a root
+     reference of its own -- `tur_hamt_set` and `tur_hamt_del` hand back an
+     owned reference even when nothing changed -- so each version is a fresh
+     container and each `let`-bound version is dropped on its own. Two fixes
+     made that true: `set-union` with an empty second set returned the
+     first set's root without a reference (dropping both freed it twice),
+     and `set-intersect` / `set-diff` leaked each intermediate root.
+   - **Rebinding one name.** A chain such as `(let [m (map-new) m (map-assoc
+     m 1 2)] ...)` drops every version: a drop is elaborated by name, so a
+     shadowed binding's drop is elaborated against the binding that shadows
+     it and retargeted.
+   - **The stdlib frames.** The map, set and mutmap readers now carry
+     `#reads` frames (`#writes m` on `mutmap-set!` and `mutmap-delete!`), so
+     the walk can tell a lend from a keep, and the accessor macros' typed
+     identity `tur-map-kcheck` is seen through (a function whose value is
+     one of its parameters).
+   - **Explicit frees.** `map-free`, `set-free` and `mutmap-free` consume
+     the local (R3), as `vec-free` does.
+   - **`MutableMap` closure values** are a `Vec`'s twin: `mutmap-set!`
+     takes its value `^own` (R1), `mutmap-get` borrows (R2; `mutmap-set!`,
+     `mutmap-delete!` and the free count as a drop or replace), the new
+     `mutmap-take!` takes one out, and the scope-exit drop is `(mutmap-free-o
+     m 1)`, which runs each value's closure drop glue. A generic body over
+     `(MutableMap K V)` is checked as P4 checks one over `(Vec A)`.
+   - **A `Map`'s closure values are not dropped.** The persistent versions
+     share entries (a collision node copied on assoc duplicates its
+     entries), and a closure carries no count, so the map is freed and its
+     closures leak as before. A read of one stays valid, so R1 and R2 are not
+     applied to a `Map` either. A counted box for closure values is the
+     follow-up.
+   - **`grid` is left out**: its handle and its elements are `:int`, so
+     there is nothing to own and no type to recognise the handle by.
+   - **Not yet: a struct field that holds a container.** The narrow form --
+     a struct local built around a fresh container, whose every mention is a
+     field read lent like the container itself -- needs a field-mode walk;
+     passing the struct to a function needs a per-field non-retain mask on
+     struct parameters, as `drop_localowned_` has for recursive ADTs.
+   - Fixtures: `owned-maps-local-dropped` (leak-checked; the same output on
+     all three engines), `owned-maps-local-dropped-kept` (known-leak),
+     `errors/owned-map-use-after-free`, `-set-free-in-loop`,
+     `-mutmap-set-used-again`, `-mutmap-read-used-after-delete`,
+     `-mutmap-read-returned`.
 7. **P6: `^mut` globals and `rc`-shared containers.** A store moves and a
    read borrows, as for a container, and a drop is deferred while a call
    through the place is running (R2, above). Until this phase a reassigned

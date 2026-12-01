@@ -1,0 +1,96 @@
+;; owned-containers-plan P5 (--enable=owned-containers): a MutableMap, Map or
+;; Set local that stays in its `let` is dropped at scope exit, as a Vec is.
+;;
+;; - A persistent map or set: each version is a wrapper over a root reference
+;;   of its own (map-assoc, map-dissoc, set-add, set-union ... each mallocs a
+;;   new one), so each version a `let` binds is dropped on its own, and the
+;;   HAMT's node counts free what no version still holds.  A chain that
+;;   rebinds one name drops every version, not only the last.
+;; - A MutableMap of closures drops each value with it: mutmap-set! moves the
+;;   closure in (R1) and a mutmap-get read is a borrow (R2).
+;; - A container read by a function that keeps nothing of it is lent, and a
+;;   function that builds and returns a fresh one hands it to the caller's
+;;   `let`.
+;;
+;; Leak-checked: before, every call below leaked its containers.
+
+(defn total [m : (Map int int)] : int
+  (+ (map-get m 1) (map-count m)))
+
+(defn build [n : int] : (Map int int)
+  (let [m0 (:: (map-new) (Map int int))
+        m1 (map-assoc m0 1 n)]
+    (map-assoc m1 2 (* n 2))))
+
+(defn versions [n : int] : int
+  (let [m  (:: (map-new) (Map int int))
+        m2 (map-assoc m 1 10)
+        m3 (map-assoc m2 2 20)
+        m4 (map-dissoc m3 1)]
+    (+ (map-count m3) (+ (map-get m3 2) (+ (map-count m4) (total m2))))))
+
+(defn rebound [n : int] : int
+  (let [m (:: (map-new) (Map cstr int))
+        m (map-assoc m "a" n)
+        m (map-assoc m "b" (+ n 1))]
+    (+ (map-get m "a") (map-get m "b"))))
+
+(defn literal [n : int] : int
+  (let [m #map{1 10 2 20}]
+    (+ n (map-get m 2))))
+
+(defn from-callee [n : int] : int
+  (let [m (build n)]
+    (total m)))
+
+(defn sets [n : int] : int
+  (let [s  (:: (set-new) (Set int))
+        s2 (set-add s (hash 1) 1)
+        s3 (set-add s2 (hash n) n)
+        u  (set-union s3 s)
+        i  (set-intersect s3 s2)
+        d  (set-diff s3 s2)]
+    (+ (set-count u) (+ (set-count i) (set-count d)))))
+
+(defn counts [n : int] : int
+  (let [m (:: (mutmap-new) (MutableMap int int))]
+    (mutmap-set! m (hash 1) 1 n)
+    (mutmap-set! m (hash 2) 2 (+ n 5))
+    (+ (mutmap-get m (hash 1) 1) (mutmap-len m))))
+
+(defn add-to [k : int] : (fn [int] int)
+  (fn [x : int] : int (+ x k)))
+
+(defn handlers [n : int] : int
+  (let [m (:: (mutmap-new) (MutableMap int (fn [int] int)))
+        f (fn [x : int] : int (* x n))]
+    (mutmap-set! m 1 1 f)
+    (mutmap-set! m 2 2 (add-to n))
+    (mutmap-set! m 3 3 (fn [x : int] : int (- x n)))
+    (let [g (mutmap-get m 2 2)]
+      (+ ((mutmap-get m 1 1) 10) (+ (g 1) ((mutmap-get m 3 3) 100))))))
+
+;; A block whose last item is an inner local's drop still has the item before
+;; it as its value: `v` is returned, so it is not dropped here.
+(defn inner-drop [n : int] : (Vec int)
+  (let [v (:: (vec-new) (Vec int))]
+    (vec-push! v n)
+    (let [w (:: (vec-new) (Vec int))]
+      (vec-push! w 1)
+      v)))
+
+(defn main [] : int
+  (let [^mut i 0]
+    (while (< i 3)
+      (println (versions i))
+      (println (rebound i))
+      (println (literal i))
+      (println (from-callee i))
+      (println (sets 7))
+      (println (counts i))
+      (println (handlers 2))
+      (set! i (+ i 1))))
+  (let [r (inner-drop 9)]
+    (println (vec-get r 0))
+    (vec-free r))
+  0)
