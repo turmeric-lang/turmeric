@@ -292,6 +292,108 @@
       idx = (idx + 1) & mask;
   }
   ```)
+;;; mutmap-set-o! -- internal (owned-containers-plan): mutmap-set! that frees the value it replaces -- owned bit 0 drops it, bit 3 hands it to the place table row in the bits from 8 up.
+(defn mutmap-set-o! [K V] [m : (MutableMap K V) h : int key : K ^own val : V owned : int]
+  #fx{}
+  #writes m
+  : nil
+  ```c
+  enum { TUR_MM_EMPTY=0, TUR_MM_OCCUPIED=1, TUR_MM_DELETED=2 };
+  struct __tur_mm_slot { uint8_t tag; int64_t hash; int64_t key; int64_t value; };
+  struct __tur_mm_storage { uint64_t cap; uint64_t len; uint64_t tomb; struct __tur_mm_slot slots[]; };
+  struct { void *storage; } *mm = (void*)(intptr_t)m;
+  struct __tur_mm_storage *s = (struct __tur_mm_storage *)mm->storage;
+  /* Resize when load factor (len + tomb) / cap >= 0.75. */
+  if ((s->len + s->tomb) * 4 >= s->cap * 3) {
+      uint64_t new_cap = s->cap * 2;
+      struct __tur_mm_storage *ns = (struct __tur_mm_storage *)
+          malloc(sizeof(*ns) + new_cap * sizeof(struct __tur_mm_slot));
+      ns->cap = new_cap; ns->len = 0; ns->tomb = 0;
+      for (uint64_t i = 0; i < new_cap; i++) {
+          ns->slots[i].tag = TUR_MM_EMPTY;
+          ns->slots[i].hash = 0; ns->slots[i].key = 0; ns->slots[i].value = 0;
+      }
+      uint64_t mask = new_cap - 1;
+      for (uint64_t i = 0; i < s->cap; i++) {
+          if (s->slots[i].tag != TUR_MM_OCCUPIED) continue;
+          uint64_t idx = ((uint64_t)s->slots[i].hash) & mask;
+          while (ns->slots[idx].tag == TUR_MM_OCCUPIED) idx = (idx + 1) & mask;
+          ns->slots[idx] = s->slots[i];
+          ns->len++;
+      }
+      free(s);
+      mm->storage = ns;
+      s = ns;
+  }
+  uint64_t mask = s->cap - 1;
+  uint64_t idx = ((uint64_t)h) & mask;
+  int64_t first_tomb = -1;
+  /* region-lock-hardening: slot storage is malloc'd and outlives any region
+     bracket; a region-allocated key or value is an escape.  See vec-push!. */
+  TUR_REGION_NOTE(key);
+  TUR_REGION_NOTE(val);
+  for (;;) {
+      struct __tur_mm_slot *slot = &s->slots[idx];
+      if (slot->tag == TUR_MM_EMPTY) {
+          /* Not present: insert at first tombstone if any, else here. */
+          if (first_tomb >= 0) {
+              struct __tur_mm_slot *ts = &s->slots[first_tomb];
+              ts->tag = TUR_MM_OCCUPIED;
+              ts->hash = h; ts->key = key; ts->value = val;
+              s->tomb--;
+              s->len++;
+          } else {
+              slot->tag = TUR_MM_OCCUPIED;
+              slot->hash = h; slot->key = key; slot->value = val;
+              s->len++;
+          }
+          return;
+      }
+      if (slot->tag == TUR_MM_OCCUPIED && slot->hash == h && slot->key == key) {
+          /* Update existing: the value it replaces is discarded. */
+          int64_t prev = slot->value;
+          slot->value = val;
+          if ((owned & 1) && prev) TUR_CLOSURE_DROP(prev);
+          else if ((owned & 8) && prev)
+              (void)__TUR_CNAME_tur-owned-place-op__(2, owned >> 8, prev);
+          return;
+      }
+      if (slot->tag == TUR_MM_DELETED && first_tomb < 0) {
+          first_tomb = (int64_t)idx;
+      }
+      idx = (idx + 1) & mask;
+  }
+  ```)
+;;; mutmap-delete-o! -- internal (owned-containers-plan): mutmap-delete! that frees the value it removes, as mutmap-set-o! does.
+(defn mutmap-delete-o! [K V] [m : (MutableMap K V) h : int key : K owned : int]
+  #fx{}
+  #writes m
+  : bool
+  ```c
+  enum { TUR_MM_EMPTY=0, TUR_MM_OCCUPIED=1, TUR_MM_DELETED=2 };
+  struct __tur_mm_slot { uint8_t tag; int64_t hash; int64_t key; int64_t value; };
+  struct __tur_mm_storage { uint64_t cap; uint64_t len; uint64_t tomb; struct __tur_mm_slot slots[]; };
+  struct { void *storage; } *mm = (void*)(intptr_t)m;
+  struct __tur_mm_storage *s = (struct __tur_mm_storage *)mm->storage;
+  uint64_t mask = s->cap - 1;
+  uint64_t idx = ((uint64_t)h) & mask;
+  for (;;) {
+      struct __tur_mm_slot *slot = &s->slots[idx];
+      if (slot->tag == TUR_MM_EMPTY) return false;
+      if (slot->tag == TUR_MM_OCCUPIED && slot->hash == h && slot->key == key) {
+          int64_t prev = slot->value;
+          slot->tag = TUR_MM_DELETED;
+          slot->hash = 0; slot->key = 0; slot->value = 0;
+          if ((owned & 1) && prev) TUR_CLOSURE_DROP(prev);
+          else if ((owned & 8) && prev)
+              (void)__TUR_CNAME_tur-owned-place-op__(2, owned >> 8, prev);
+          s->len--;
+          s->tomb++;
+          return true;
+      }
+      idx = (idx + 1) & mask;
+  }
+  ```)
 ;;; mutmap-take! -- remove the value bound to key and hand it to the caller.
 ;;;
 ;;; The take operation of owned-containers-plan R2: under

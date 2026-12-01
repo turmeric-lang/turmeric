@@ -1826,6 +1826,11 @@ static void cps_strip_owned_container_drops(Expr *e) {
             (strcmp(nm, "vec-set-o!") == 0 || strcmp(nm, "vec-drop-last-o!") == 0 ||
              strcmp(nm, "vec-free-o") == 0))
             last->as.i = 0;
+        /* The MutableMap twins (bit 0 frees the value discarded). */
+        if (last && last->kind == EX_INT_LIT && last->as.i == 1 &&
+            (strcmp(nm, "mutmap-set-o!") == 0 || strcmp(nm, "mutmap-delete-o!") == 0 ||
+             strcmp(nm, "mutmap-free-o") == 0))
+            last->as.i = 0;
     }
     if (e->kind == EX_DO) {
         uint32_t k = 0;
@@ -1931,7 +1936,9 @@ static void cps_place_finalize(Expr *x, const CpsPlaceCtx *cx) {
         uint32_t n = x->as.call_.n_args;
         Expr *last = x->as.call_.args[n - 1];
         if (((strcmp(nm, "vec-set-o!") == 0 && n == 4) ||
-             (strcmp(nm, "vec-drop-last-o!") == 0 && n == 2)) &&
+             (strcmp(nm, "vec-drop-last-o!") == 0 && n == 2) ||
+             (strcmp(nm, "mutmap-set-o!") == 0 && n == 5) ||
+             (strcmp(nm, "mutmap-delete-o!") == 0 && n == 4)) &&
             last && last->kind == EX_INT_LIT && (last->as.i & 8) && last->as.i >= 256 &&
             cps_place_keeps((uint32_t)(last->as.i >> 8), cx, true))
             last->as.i = 0;

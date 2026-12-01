@@ -252,6 +252,7 @@ static Form *ov_container_place_rewrite_set(Elab *e, const Form *call, const Bin
 static Form *ov_container_place_rewrite_call(Elab *e, Form *call);
 static void ov_container_places_r2(Elab *e, const Expr *body, bool value_free);
 static Arena *g_ov_arena;   /* the R2 walk's, for the discard patch */
+static Elab  *g_ov_elab;
 static const char *ov_kind_noun(OvKind k);
 static OvKind ov_container_place_kind(const Binding *b);
 static bool g_ov_any_container_place;
@@ -1435,7 +1436,28 @@ static uint32_t ov_struct_field_drops(Elab *e, Binding *v, const Expr *init,
  * of it (the macros bind the Vec to one), in the scope and in the lambdas
  * the walk let stay in it.  R2 already refuses a read used after any of
  * them, so nothing else holds what they drop. */
-typedef struct { Arena *arena; const Binding *al[32]; uint32_t n; } OvElemPatch;
+typedef struct { Elab *e; Arena *arena; const Binding *al[32]; uint32_t n; } OvElemPatch;
+
+/* Point the call `x` at the `-o` twin `to` of its callee, which takes one
+ * more argument, the `owned` word.  The stdlib's helpers are inline C over
+ * erased words, so the twin is the same C call with one more argument. */
+static bool ov_retarget_owned(Elab *e, Expr *x, const char *to, int64_t owned) {
+    /* The interpreter has natives for the plain operations, not the twins,
+     * and frees nothing itself. */
+    if (!e || !x || x->kind != EX_CALL || g_interpret_mode) return false;
+    Binding *nb = scope_lookup(e->scope, intern_cstr(e->st, to));
+    if (!nb || !nb->is_global || !nb->body_is_inline_c) return false;
+    uint32_t n = x->as.call_.n_args;
+    Expr **na = (Expr **)arena_alloc(e->arena, (n + 1) * sizeof(Expr *));
+    for (uint32_t i = 0; i < n; i++) na[i] = x->as.call_.args[i];
+    Expr *lit = expr_new(e->arena, EX_INT_LIT, TYPE_INT, x->span);
+    lit->as.i = owned;
+    na[n] = lit;
+    x->as.call_.args = na;
+    x->as.call_.n_args = n + 1;
+    x->as.call_.fn_binding = nb;
+    return true;
+}
 static bool ov_elem_patch_is(const OvElemPatch *p, const Expr *a) {
     a = ov_peel(a);
     if (!a || a->kind != EX_VAR) return false;
@@ -1464,6 +1486,15 @@ static void ov_elem_patch(OvElemPatch *p, Expr *x) {
         bool set = nm && strcmp(nm, "vec-set-o!") == 0 && x->as.call_.n_args == 4;
         bool two = nm && x->as.call_.n_args == 2 &&
                    (strcmp(nm, "vec-drop-last-o!") == 0 || strcmp(nm, "vec-free-o") == 0);
+        /* A MutableMap's: `mutmap-set!` over a key, `mutmap-delete!`, and an
+         * explicit `mutmap-free`, retargeted to the twins that take an
+         * `owned` word (bit 0 drops the value they discard). */
+        if (nm && strcmp(nm, "mutmap-set!") == 0 && x->as.call_.n_args == 4)
+            (void)ov_retarget_owned(p->e, x, "mutmap-set-o!", 1);
+        else if (nm && strcmp(nm, "mutmap-delete!") == 0 && x->as.call_.n_args == 3)
+            (void)ov_retarget_owned(p->e, x, "mutmap-delete-o!", 1);
+        else if (nm && strcmp(nm, "mutmap-free") == 0 && x->as.call_.n_args == 1)
+            (void)ov_retarget_owned(p->e, x, "mutmap-free-o", 1);
         if (set || two) {
             Expr *last = x->as.call_.args[x->as.call_.n_args - 1];
             Expr *lit = expr_new(p->arena, EX_INT_LIT, TYPE_INT,
@@ -1531,9 +1562,10 @@ Expr *elab_owned_container_scope_drops(Elab *e, LetBinding *binds, uint32_t n_bi
         if (!ov_scope_ok(v, later, nl, body, /*body_value_free=*/false, &freed))
             continue;
         if (moved && !freed) continue;
-        if (closures && kind == OC_VEC) {
+        if (closures && (kind == OC_VEC || kind == OC_MUTMAP)) {
             OvElemPatch ep;
             memset(&ep, 0, sizeof ep);
+            ep.e = e;
             ep.arena = e->arena;
             ep.al[ep.n++] = v;
             for (uint32_t j = 0; j < nl; j++) ov_elem_patch(&ep, (Expr *)later[j]);
@@ -2721,7 +2753,7 @@ static void ov_place_keep_error(const Binding *g, Span at, const char *what) {
                         ov_kind_noun((OvKind)g->owned_place_kind), what);
     diag_emit(DIAG_NOTE, g->owned_place_set_at,
               g->owned_place_set_is_discard
-                  ? "this frees one of its closures (the global's Vec owns them)"
+                  ? "this frees one of its closures (the global's container owns them)"
                   : "the `set!` is here");
 }
 
@@ -3079,6 +3111,18 @@ static void ov_gp_walk(OvGp *w, const Expr *x, bool value_free) {
                 const char *nm = ov_fn_name(fb);
                 bool set = nm && strcmp(nm, "vec-set-o!") == 0 && x->as.call_.n_args == 4;
                 bool drop = nm && strcmp(nm, "vec-drop-last-o!") == 0 && x->as.call_.n_args == 2;
+                bool mset = nm && strcmp(nm, "mutmap-set!") == 0 && x->as.call_.n_args == 4;
+                bool mdel = nm && strcmp(nm, "mutmap-delete!") == 0 && x->as.call_.n_args == 3;
+                if (mset || mdel) {
+                    const Binding *mg = ov_gp_place(w, x->as.call_.args[0]);
+                    if (mg && ov_place_closures(mg) &&
+                        ov_retarget_owned(g_ov_elab, (Expr *)x,
+                                          mset ? "mutmap-set-o!" : "mutmap-delete-o!",
+                                          8 + 256 * ov_place_wire_id(mg))) {
+                        ov_place_note_free((Binding *)mg, x->span, true);
+                        fb = x->as.call_.fn_binding;
+                    }
+                }
                 const Binding *dg = (set || drop) ? ov_gp_place(w, x->as.call_.args[0]) : NULL;
                 if (dg && ov_place_closures(dg)) {
                     Expr *last = x->as.call_.args[x->as.call_.n_args - 1];
@@ -3181,6 +3225,7 @@ static void ov_gp_walk(OvGp *w, const Expr *x, bool value_free) {
 static void ov_container_places_r2(Elab *e, const Expr *body, bool value_free) {
     if (!g_ov_any_container_place || !body) return;
     g_ov_arena = e->arena;
+    g_ov_elab = e;
     OvGp w;
     memset(&w, 0, sizeof w);
     ov_gp_walk(&w, body, value_free);

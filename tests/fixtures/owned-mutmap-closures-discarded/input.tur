@@ -1,0 +1,39 @@
+;; owned-containers-plan P2/P7 (--enable=owned-containers): a MutableMap of
+;; closures frees the closure `mutmap-set!` replaces over an existing key and
+;; the one `mutmap-delete!` removes -- a local's at once, a global's now or,
+;; when a call through the map is running, once it returns.  The handler
+;; `self-replacing` installs replaces its own entry while it runs, then reads
+;; its capture `k`: it is parked until its call returns, then freed.
+;;
+;; Leak-checked: flag off, every discarded closure leaks.
+
+(def ^mut table : (MutableMap int (fn [int] int)) (mutmap-new))
+
+(defn plain [k : int] : (fn [int] int)
+  (fn [x : int] : int (+ x k)))
+
+;; A handler that replaces its own entry while it runs, then reads `k`.
+(defn self-replacing [k : int] : (fn [int] int)
+  (fn [x : int] : int
+    (do (mutmap-set! table (hash 1) 1 (plain 1000))
+        (+ x k))))
+
+(defn local-map [n : int] : int
+  (let [m : (MutableMap int (fn [int] int)) (mutmap-new)]
+    (mutmap-set! m (hash 1) 1 (plain n))
+    (mutmap-set! m (hash 1) 1 (plain (+ n 1)))
+    (mutmap-set! m (hash 2) 2 (plain 50))
+    (mutmap-delete! m (hash 2) 2)
+    ((mutmap-get m (hash 1) 1) 10)))
+
+(defn main [] : int
+  (mutmap-set! table (hash 1) 1 (self-replacing 5))
+  (println ((mutmap-get table (hash 1) 1) 1))
+  (println ((mutmap-get table (hash 1) 1) 1))
+  (mutmap-set! table (hash 2) 2 (plain 7))
+  (mutmap-set! table (hash 2) 2 (plain 8))
+  (println ((mutmap-get table (hash 2) 2) 1))
+  (mutmap-delete! table (hash 2) 2)
+  (println (mutmap-len table))
+  (println (local-map 3))
+  0)

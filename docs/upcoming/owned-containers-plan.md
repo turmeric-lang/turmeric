@@ -519,7 +519,7 @@ Each phase lands with a leak-checked fixture for what it frees and an
    0 in a colored body, as it strips the scope-exit drop: a continuation
    resumed twice would run the `vec-set!` twice over one moved closure.
    A `MutableMap`'s `mutmap-set!` over an existing key and `mutmap-delete!`
-   do not drop the value they discard yet (they take no `owned` word).
+   drop the value they discard since P7 (their `-o` twins take the word).
    Fixture: `owned-vec-closures-discarded` (leak-checked; flag off it
    leaks 824 B in 31 allocations).
    Known leak it leaves (`owned-vec-local-dropped-kept`): a closure taken
@@ -951,10 +951,19 @@ Each phase lands with a leak-checked fixture for what it frees and an
      thread). Fixture: `owned-global-closures-discarded` (leak-checked,
      the same output on all three engines; flag off it leaks 120 B in 5
      allocations).
-   - **Not yet**: `mutmap-set!` over an existing key and `mutmap-delete!`
-     do not free the closure they discard, for a global or a local (they
-     take no `owned` word; it leaks, as it always has), a `Map` of
-     closures, a struct holding a container, a
+   - **A MutableMap's discards** (built the same day, for a local and a
+     global): `mutmap-set!` over an existing key and `mutmap-delete!` --
+     and a local's explicit `mutmap-free` -- are retargeted to twins that
+     take an `owned` word (`mutmap-set-o!`, `mutmap-delete-o!`,
+     `mutmap-free-o`; `ov_retarget_owned`). For a local that owns its
+     closures (P2's walk) bit 0 frees the value at once; for a global's
+     map, bit 3 hands it to the place, as a Vec's discards do. The
+     interpreter keeps the plain operations (it has natives for them and
+     frees nothing), and a multi-shot program's colored bodies turn bit 0
+     back to 0. Fixture: `owned-mutmap-closures-discarded` (leak-checked,
+     the same output on all three engines; flag off it leaks 664 B in 7
+     allocations).
+   - **Not yet**: a `Map` of closures, a struct holding a container, a
      `^thread-local` container freed at its thread's exit (the per-thread
      block's destructor only drops closures; the thread's last container
      leaks), and the TCO caveat P6 has: a counted call in tail position is
