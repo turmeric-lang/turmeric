@@ -1,0 +1,63 @@
+;; owned-containers-plan P1: the Vec locals P1 does NOT drop, because the
+;; handle may leave the `let` or the drop could run twice.  Each leaks as it
+;; did before the flag (known-leak); `main` uses every one afterwards, so a
+;; wrong free fails the leak-check gate as an ASan error rather than a leak.
+;;
+;;   captured -- a lambda captures the local (it could be called later)
+;;   stored   -- a callee keeps the handle in a global
+;;   aliased  -- a second local holds the same handle past the first's use
+;;   twice    -- a perform answered twice: a CPS-colored body re-runs the
+;;               block's tail once per resume, so its drop would run twice
+;;   owning   -- the elements are closures, which own their envs (P2)
+
+(defeffect Pick [] : int)
+
+(def ^mut keep-v : (Vec int) (vec-new))
+
+(defn total [v : (Vec int)] : int
+  (let [^mut i 0
+        ^mut s 0]
+    (while (< i (vec-len v))
+      (set! s (+ s (vec-get v i)))
+      (set! i (+ i 1)))
+    s))
+
+(defn stash [v : (Vec int)] : int
+  (set! keep-v v)
+  1)
+
+(defn captured [] : int
+  (let [v (vec-of 7 8)
+        f (fn [] : int (vec-len v))]
+    (f)))
+
+(defn stored [] : int
+  (let [v (vec-of 20 21)]
+    (stash v)
+    (total v)))
+
+(defn aliased [] : (Vec int)
+  (let [v (vec-of 3 4)
+        w v]
+    (vec-push! w 5)
+    w))
+
+(defn twice [k : int] : int
+  (let [v (vec-of k 2 3)
+        c (perform (Pick))]
+    (vec-push! v c)
+    (+ (vec-len v) (vec-get v 3))))
+
+(defn owning [k : int] : int
+  (let [v : (Vec (fn [int] int)) (vec-new)]
+    (vec-push! v (fn [x : int] : int (+ x k)))
+    ((vec-get v 0) 1)))
+
+(defn main [] : int
+  (println (captured))
+  (println (stored))
+  (println (total keep-v))
+  (println (total (aliased)))
+  (println (handle (twice 1) (Pick [] ^multishot k) (+ (resume k 10) (resume k 20))))
+  (println (owning 41))
+  0)

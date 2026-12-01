@@ -1022,6 +1022,16 @@ struct Binding {
      * it at scope exit.  ^borrow only: such a callee frees none of what it is
      * handed, where a consuming one may discharge part of it. */
     uint32_t            resalias_param_mask;
+    /* owned-containers-plan P1 (--enable=owned-containers): bit i set when
+     * parameter i -- a `(Vec A)` or a type variable -- is kept nowhere by this
+     * Turmeric body: not returned, stored, captured or handed to a callee that
+     * may keep or free it (owned_vec_infer_masks, elab_owned.c).  A caller's
+     * fresh Vec local passed there stays its own to drop at scope exit. */
+    uint32_t            owned_vec_nonretain_mask;
+    /* owned-containers-plan P1: this function returns a fresh `(Vec A)` on
+     * every path -- one it built and kept nowhere else -- so a let bound to a
+     * call of it owns the container. */
+    bool                owned_vec_returns_fresh;
     /* closure-drop-glue S1c (fresh-closure-returning fn): true when this function
      * binding's body is a bare capturing EX_CLOSURE with only scalar (Copy)
      * captures and a scalar result -- so every call mallocs a FRESH, uniquely
@@ -2089,6 +2099,12 @@ struct Expr {
              * the active specialization and runs that type's Drop method when
              * it is a move-only Drop opaque (emit_defer_body), else nothing. */
             struct Binding *spec_drop_of;
+            /* owned-containers-plan P1: the scope-exit drop of a fresh Vec
+             * local (elab_owned.c).  A CPS-colored function re-runs a block's
+             * tail on every resume of a multi-shot continuation, so its drop
+             * could run twice; cps_color_program strips these from every
+             * colored body (the container leaks there, as before). */
+            bool owned_container_drop;
         } defer_;
         /* Phase 3/4: (return) or (return expr) - early return with defer firing */
         struct {

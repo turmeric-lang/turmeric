@@ -5,7 +5,10 @@
 As of 2026-11-30. Everything under "What was fixed" is the dated record of
 the narrowings so far; this section is the whole of what is still open.
 
-**1. A closure kept in a vec or a global.** Not started. Tracked by
+**1. A closure kept in a vec or a global.** Not started for closures; the
+plan's first phase (P1, a non-escaping `Vec` local of non-owning elements
+dropped at scope exit) is built under `--enable=owned-containers` as of
+2026-12-01. Tracked by
 [owned-containers-plan](../upcoming/owned-containers-plan.md): a container
 owns its elements by type (a store moves the value in, a read borrows, a
 container local is dropped at scope exit). This covers:

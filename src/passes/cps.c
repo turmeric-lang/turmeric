@@ -1754,6 +1754,30 @@ static void cps_color_fixpoint(CpsNode *nodes, uint32_t n) {
     }
 }
 
+/* owned-containers-plan P1: drop every Vec scope-exit drop (an EX_DEFER with
+ * owned_container_drop, elab_owned.c) from the `do` blocks of `e`.  Nested
+ * function bodies are colored -- and stripped -- on their own. */
+static bool cps_strip_owned_visit(const Expr *c, void *ud);
+static void cps_strip_owned_container_drops(Expr *e) {
+    if (!e) return;
+    if (e->kind == EX_DO) {
+        uint32_t k = 0;
+        for (uint32_t i = 0; i < e->as.do_.n; i++) {
+            Expr *it = e->as.do_.items[i];
+            if (it && it->kind == EX_DEFER && it->as.defer_.owned_container_drop)
+                continue;
+            e->as.do_.items[k++] = it;
+        }
+        e->as.do_.n = k;
+    }
+    cps_visit_children(e, cps_strip_owned_visit, NULL);
+}
+static bool cps_strip_owned_visit(const Expr *c, void *ud) {
+    (void)ud;
+    cps_strip_owned_container_drops((Expr *)c);
+    return false;
+}
+
 void cps_color_program(Arena *a, Expr *program) {
     (void)a;
     if (!program || program->kind != EX_PROGRAM) return;
@@ -1914,6 +1938,9 @@ void cps_color_program(Arena *a, Expr *program) {
     /* Write results back as additive IR metadata, then free scratch. */
     for (uint32_t i = 0; i < n; i++) {
         nodes[i].fd->cps_colored = nodes[i].colored;
+        /* owned-containers-plan P1: a colored body's block tails can run once
+         * per resume, so a container's scope-exit drop there is not sound. */
+        if (nodes[i].colored) cps_strip_owned_container_drops(nodes[i].fd->body);
         free(nodes[i].edges);
     }
     /* cps-catch-unwind-cannot-cross-an-effect-capture: the thunks a colored
@@ -2368,6 +2395,7 @@ static Expr *cps_mark_expr(Arena *a, Expr *e) {
             out->as.defer_.n_captures = e->as.defer_.n_captures;
             out->as.defer_.is_drop_glue = e->as.defer_.is_drop_glue;
             out->as.defer_.spec_drop_of = e->as.defer_.spec_drop_of;
+            out->as.defer_.owned_container_drop = e->as.defer_.owned_container_drop;
             return out;
         }
         

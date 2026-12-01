@@ -5957,6 +5957,13 @@ Expr *elab_let(Elab *e, const Form *call) {
         }
     }
 
+    /* owned-containers-plan P1: a fresh Vec local that does not leave the
+     * let is dropped at scope exit (--enable=owned-containers). */
+    if (rc == 0 && body && g_opt_owned_containers)
+        body = elab_owned_container_scope_drops(e, binds, n_binds,
+                                                binding_moved_during_init, body,
+                                                call->span);
+
     /* LT1: At scope exit, verify all linear bindings were consumed */
     if (rc == 0) {
         for (uint32_t k = 0; k < n_binds; k++) {

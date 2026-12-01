@@ -21,6 +21,13 @@ notes that plan starts from; its phase P1 is the scope-exit release of a
 non-escaping `Vec` local, and P4 is the generic push this report found
 hardest.
 
+**P1 built, 2026-12-01, under `--enable=owned-containers`.** A fresh `Vec`
+local whose elements own nothing (scalars, `cstr`, plain by-value structs) is
+dropped at scope exit when it stays in its `let`
+(`tests/fixtures/owned-vec-local-dropped`). Nothing in this report's repro
+changes yet: both of its containers hold OWNING elements (a recursive spine,
+a closure), which is P2.
+
 ## Repro
 
 ```turmeric

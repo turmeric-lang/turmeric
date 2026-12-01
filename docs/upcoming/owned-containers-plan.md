@@ -1,6 +1,12 @@
 # Plan: containers that own their elements
 
-> **Status:** Draft, 2026-11-30. Not started. Decided so far: the model (a
+> **Status:** In progress, 2026-12-01. The `owned-containers` experiment is
+> registered (`--enable=owned-containers`, prototype) and **P1 is built**: a
+> fresh `Vec` local whose elements own nothing is dropped at scope exit when
+> a walk proves the handle stays in its `let` (see P1 below for what it does
+> and does not drop). P2 onwards are not started.
+>
+> Drafted 2026-11-30. Decided so far: the model (a
 > push moves the value in, a read borrows, a container local is dropped at
 > scope exit); a violation is an error, not a warning (the language is still
 > beta); the same rules should apply to the other containers, not only
@@ -248,7 +254,7 @@ Each phase lands with a leak-checked fixture for what it frees and an
    A function value read out of a type-variable slot is typed as the fat
    handle it is, so a read bound by `let` calls it as one.
 2. **P1: drop a `Vec` local at scope exit (R3), for elements that own
-   nothing.** `(Vec int)`, a vec of plain structs. This needs no new rule
+   nothing. Built 2026-12-01, under the flag.** `(Vec int)`, a vec of plain structs. This needs no new rule
    and rejects nothing: it frees only when a walk proves the handle does not
    leave, and leaks on doubt. It still ships under the flag with the rest
    (decided 2026-11-30), so containers get one ownership story, not an
@@ -256,6 +262,39 @@ Each phase lands with a leak-checked fixture for what it frees and an
    stdlib vec operations to declare what they do with `v` (read, mutate,
    never keep), as `vec-len` and `vec-get` already do with `#reads v`, and a
    non-retaining mask for user functions that take a `Vec`.
+
+   **What was built** (`src/compiler/elab_owned.c`, called from `elab_let`):
+   - **The element owns nothing**: a scalar, a `cstr`, or a plain
+     by-value struct of those. For those `vec-free` already releases all the
+     container holds, and a read out of it is a copy.
+   - **The initialiser is fresh**: `vec-new`, `vec-of` (its
+     `vec-empty-like__`), a block or `if` yielding a fresh one, or a call to a
+     function inferred to return a fresh one it kept nowhere else
+     (`Binding.owned_vec_returns_fresh`).
+   - **The handle stays.** Every mention of the local, or of a local bound
+     to it, is an argument a callee lends: an inline-C callee whose `#reads`
+     / `#writes` frame names that parameter (the vec operations already carry
+     one; no stdlib change was needed), or a Turmeric callee whose body was
+     inferred not to keep, return or free it (`Binding.owned_vec_nonretain_mask`,
+     a greatest fixed point beside the other non-retain masks). Returned,
+     stored, captured by a lambda, bound to a local that leaves, reassigned,
+     destructured, or handed to an unknown or indirect callee: no drop.
+   - **An explicit `vec-free`** of the local leaves the drop to the program.
+     It is not yet refused as an early drop with a use after it (R3's last
+     paragraph); that comes with P2's moves.
+   - **The drop** is ordinary scope-exit drop glue, `(defer (vec-free-o v
+     ...))`, so a `return` out of the body runs it too.
+   - **A CPS-colored function gets no drop** (`cps_strip_owned_container_drops`,
+     `src/passes/cps.c`): its block tails run once per resume of a multi-shot
+     continuation, so the drop could run twice. The container leaks there, as
+     before. Dropping it once after every resume (the CPS reap list) is the
+     follow-up.
+   - **The interpreter gets no drop**: it manages its collections itself,
+     and an appended drop takes a multi-shot handler off its work-stack path.
+
+   Fixtures: `owned-vec-local-dropped` (leak-checked) and
+   `owned-vec-local-dropped-kept` (known-leak: captured, stored, aliased,
+   multi-shot, and a Vec of closures).
 3. **P2: owning elements, R1 and R3 together, for `Vec`.** Under the flag: a
    push moves, and the drop runs each element's glue. Monomorphic code first.
 4. **P3: R2.** Borrowed reads, the take and replace operations, and the

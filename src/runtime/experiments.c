@@ -505,6 +505,20 @@ static const ExperimentDescriptor EXPERIMENTS[] = {
       "0.78.0",                  /* expires_at -- advisory; never blocks a release */
       XF_LIFECYCLE_PROTOTYPE,
       &g_opt_compiled_repl },
+    /* owned-containers (owned-containers-plan): a container owns its
+     * elements by type -- a store moves the value in, a read borrows, and a
+     * container local is dropped at scope exit.  Gated because R1/R2 reject
+     * programs that compile today and the frees are only sound once they
+     * hold; the flag run over stdlib, fixtures and turmeric-spices counts the
+     * refused sites before graduation.  Prototype: P1 (a non-escaping `Vec`
+     * local is dropped at scope exit) is the first phase built. */
+    { "owned-containers",
+      "a container owns its elements: a push moves the value in, a read borrows, a container local is dropped at scope exit",
+      "docs/upcoming/owned-containers-plan.md",
+      "0.74.0",                  /* introduced */
+      "0.80.0",                  /* expires_at -- advisory; never blocks a release */
+      XF_LIFECYCLE_PROTOTYPE,
+      &g_opt_owned_containers },
     /* simd GRADUATED 2026-10-30, in the 0.72 line (shipped behind the flag in
      * v0.72.1, its row labeled introduced 0.73.0, prototype, advisory
      * expires_at 0.77.0).  `(load "stdlib/simd.tur")` gives the 16-byte vector types and

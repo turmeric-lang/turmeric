@@ -2559,6 +2559,15 @@ Expr *elab_tailcall(Elab *e, const Form *call);
  * drop glue that releases such a local at scope exit. */
 struct TypeClassInstance *elab_sole_owner_drop_inst(Elab *e, const Type *t);
 Expr *elab_body_under_scope_drops(Elab *e, Expr *body, Span span);
+/* owned-containers-plan (elab_owned.c), --enable=owned-containers. */
+bool owned_vec_type(const Type *t);
+bool owned_vec_elem_owns_nothing(const Type *vec_type);
+bool owned_vec_init_is_fresh(const Expr *init);
+void owned_vec_infer_masks(Binding *b, Binding *const *params, uint32_t n_params,
+                           const Expr *body);
+Expr *elab_owned_container_scope_drops(Elab *e, LetBinding *binds, uint32_t n_binds,
+                                       const bool *moved_during_init, Expr *body,
+                                       Span span);
 /* owned-drop-parameter-is-never-dropped (elab_fns.c). */
 void elab_owned_params_mark(Elab *e, const Form *call, uint32_t body_start,
                             const Symbol *fn_name,
