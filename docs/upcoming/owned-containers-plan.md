@@ -975,6 +975,52 @@ Each phase lands with a leak-checked fixture for what it frees and an
      `errors/owned-global-container-set` (now a `Map` of closures and a
      struct), `errors/owned-global-container-not-lent`,
      `errors/owned-global-container-set-not-owner`.
+
+   **Designed 2026-12-01, not built: a struct that holds a container.** The
+   idiom it has to serve is a game or app state reassigned every frame and
+   handed whole to the code that reads it:
+
+   ```turmeric
+   (def ^mut state : State (State (vec-new) 0))
+   (defn step [s : State dt : int] : State
+     (State (. s items) (+ (. s ticks) dt)))
+   (set! state (step state 16))
+   (render state)
+   ```
+
+   - **The place**: a `^mut` global of a by-value struct whose fields are
+     plain values or containers a container place may hold (the rules
+     above), initialised with its constructor over fresh containers.
+   - **The free keeps what the new value shares.** A `set!` frees each
+     container field of the old struct that no container field of the new
+     struct holds -- a pointer comparison at run time, so `step` handing
+     `items` straight back keeps it, and a container moved from one field
+     to another is kept too. The rest is the container places' machinery:
+     state 1 frees now, 2 parks a thunk, 0 keeps.
+   - **R1, statically:** the new value's container fields must each be
+     fresh, a local that is moved, or a container field of the global
+     itself -- so nothing else holds what the place may later free. The
+     value is the constructor written at the `set!`, a local bound to one
+     (moved), or a call to a function inferred to rebuild its struct
+     parameter that way (`step` above: each container field of its result
+     is fresh or a container field of that parameter), with the global
+     passed as that argument.
+   - **R2:** a scalar field read is free; a container field read `(. g f)`
+     is lent as a container place is; the whole struct handed to a
+     function needs that function's parameter inferred not to keep it --
+     its container fields only lent, the struct not stored or returned
+     except through a rebuild the caller stores straight back into the
+     global. Returning the global, binding it or a container field of it
+     with a `let` of the program's own, or storing it is TUR-E0720 once it
+     is reassigned. Uses count as the container places' do.
+   - **Steps.** S1: the place, the identity-checked free, R1 for a
+     constructor written at the `set!` or a moved local, and field-only
+     uses (the whole struct handed on stays refused, pointing at the
+     fields). S2: the two inferences -- a struct parameter that is lent,
+     and a function that rebuilds its struct parameter -- which together
+     admit the idiom above. A struct with a closure field, or a nested
+     struct that owns something, stays refused until its own drop is
+     settled.
 9. **P8: graduation.** The refused-site counts, the migrations, and the flag
    becomes the default. Not before P7: the flag does not graduate with a
    refusal that limits what a global can hold.
