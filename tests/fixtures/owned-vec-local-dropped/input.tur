@@ -13,6 +13,9 @@
 ;;   pts        -- by-value struct elements: the element boxes go with it
 ;;   strs       -- `cstr` elements: a read stays valid (the Vec owns no text)
 ;;   branchy    -- an `if` whose arms are both fresh
+;;   refill     -- R3: `vec-free` consumes a `^mut` local and `set!` makes it
+;;                 live again (the shape stdlib/markdown/block.tur uses); the
+;;                 program frees every one itself
 
 (defstruct Pt [x : int y : int])
 
@@ -76,6 +79,19 @@
   (let [v (if c (vec-of 1) (mk 3))]
     (total v)))
 
+(defn refill [n : int] : int
+  (let [^mut open (vec-of 1)
+        ^mut i    0
+        ^mut s    0]
+    (while (< i n)
+      (set! s (+ s (total open)))
+      (vec-free open)
+      (set! open (vec-of i i))
+      (set! i (+ i 1)))
+    (set! s (+ s (total open)))
+    (vec-free open)
+    s))
+
 (defn main [] : int
   (println (lit))
   (println (fresh-call))
@@ -88,4 +104,5 @@
   (println (strs))
   (println (branchy true))
   (println (branchy false))
+  (println (refill 3))
   0)

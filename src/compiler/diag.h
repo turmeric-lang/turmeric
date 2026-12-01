@@ -557,6 +557,11 @@ typedef enum DiagCode {
      * name; the earlier spellings are no longer accepted.  (Its warning stage
      * was TUR-D0008, which is gone.) */
     TUR_E0718_ATTR_AFTER_NAME,
+    /* owned-containers-plan R1 (--enable=owned-containers): a value handed to
+     * a `^own` parameter -- a push into a container that owns its elements --
+     * is not an owner the caller can give up: a parameter the caller's caller
+     * still owns, a global, another container's element. */
+    TUR_E0719_OWN_ARG_NOT_AN_OWNER,
 } DiagCode;
 
 typedef enum DiagLevel {

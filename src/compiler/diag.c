@@ -470,6 +470,7 @@ const char *diag_code_to_string(DiagCode code) {
         case TUR_E0716_TAILCALL_NOT_TAIL:          return "TUR-E0716";
         case TUR_E0717_TYPE_DECL_KEYWORD_FLAG:     return "TUR-E0717";
         case TUR_E0718_ATTR_AFTER_NAME:            return "TUR-E0718";
+        case TUR_E0719_OWN_ARG_NOT_AN_OWNER:       return "TUR-E0719";
         case TUR_E0400_CONTRACT_VIOLATED:          return "TUR-E0400";
         case TUR_E0401_POSTCOND_VIOLATED:          return "TUR-E0401";
         /* No `default:` -- a member added to the enum without a case is a
@@ -685,6 +686,7 @@ DiagCode diag_code_from_string(const char *s) {
     if (strcmp(s, "TUR-E0716") == 0) return TUR_E0716_TAILCALL_NOT_TAIL;
     if (strcmp(s, "TUR-E0717") == 0) return TUR_E0717_TYPE_DECL_KEYWORD_FLAG;
     if (strcmp(s, "TUR-E0718") == 0) return TUR_E0718_ATTR_AFTER_NAME;
+    if (strcmp(s, "TUR-E0719") == 0) return TUR_E0719_OWN_ARG_NOT_AN_OWNER;
     if (strcmp(s, "TUR-E0400") == 0) return TUR_E0400_CONTRACT_VIOLATED;
     if (strcmp(s, "TUR-E0401") == 0) return TUR_E0401_POSTCOND_VIOLATED;
     return DIAG_CODE_NONE;
@@ -3654,6 +3656,32 @@ static const DiagExplanation diag_explanations_[] = {
       "error once per attribute and goes on as though it had been written\n"
       "correctly, so one mistake does not bury the rest of the file in follow-on\n"
       "errors.\n",
+    },
+    /* owned-containers-plan R1 */
+    { TUR_E0719_OWN_ARG_NOT_AN_OWNER,
+      "TUR-E0719: a value handed to a `^own` parameter must be one you can give up\n"
+      "\n"
+      "Under --enable=owned-containers a container owns its elements, so a push\n"
+      "(`vec-push!`, `vec-set!`, `vec-of`) MOVES the value in: its parameter is\n"
+      "declared `^own`.  When the value owns memory a copy would share -- a\n"
+      "closure's environment -- the argument must be an owner the caller can\n"
+      "give up:\n"
+      "\n"
+      "  - a fresh value: a lambda written there, a named function, a call that\n"
+      "    returns a fresh closure;\n"
+      "  - a local, whose last use this is.  Using it again afterwards is\n"
+      "    TUR-E0005, and pushing it once per loop turn is refused.\n"
+      "\n"
+      "Anything else is refused: a parameter (the caller still owns it), a\n"
+      "global, another container's element.\n"
+      "\n"
+      "Example triggering this error:\n"
+      "  (defn stash [v : (Vec (fn [int] int)) f : (fn [int] int)] : nil\n"
+      "    (vec-push! v f))   ; f belongs to stash's caller\n"
+      "\n"
+      "Fix: move the value (create it here, or use the local once), or share it\n"
+      "with `rc<T>`: make the element type `rc<(fn [int] int)>` and push each\n"
+      "holder its own `(rc/clone r)`.  See docs/upcoming/owned-containers-plan.md.\n",
     },
     { TUR_E0006_OPERATOR_LOOKUP_FAILED,
       "TUR-E0006: Operator lookup failed\n"

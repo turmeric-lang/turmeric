@@ -1,0 +1,9 @@
+;; owned-containers-plan R3 (--enable=owned-containers): `(vec-free v)` is an
+;; early drop that consumes `v`, so reading `v` after it is a use-after-move
+;; rather than a read of freed memory.
+
+(defn main [] : int
+  (let [v (vec-of 1 2 3)]
+    (vec-free v)
+    (println (vec-len v)))
+  0)

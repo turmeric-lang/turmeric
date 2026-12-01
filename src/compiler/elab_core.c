@@ -2609,6 +2609,7 @@ void elab_init_state(Elab *e, Arena *arena, SymbolTable *st) {
     e->sym_deferred_init       = intern_cstr(st, "__tur-deferred-init__");
     /* LB1: ^borrow -- non-consuming linear/affine handle accessor parameter */
     e->sym_caret_borrow    = intern_cstr(st, "^borrow");
+    e->sym_caret_own       = intern_cstr(st, "^own");
     e->sym_caret_fat       = intern_cstr(st, "^fat");  /* A#1: fat-closure param */
     e->sym_caret_extends   = intern_cstr(st, "^extends");  /* ET4: effect hierarchy */
     e->sym_caret_capability = intern_cstr(st, "^capability");  /* stdlib-effect-rows */

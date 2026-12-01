@@ -6682,6 +6682,9 @@ static Expr *elab_call_inner(Elab *e, Form *call) {
         const Form *saved_tl_stmt = e->toplevel_stmt;
         if (e->toplevel_stmt == call) e->toplevel_stmt = expanded;
         Expr *out = elab_form(e, expanded);
+        /* owned-containers-plan R3: `(vec-free v)` is an early drop that
+         * consumes `v` (--enable=owned-containers). */
+        if (out) elab_owned_note_explicit_free(e, name, call);
         e->toplevel_stmt = saved_tl_stmt;
         e->macro_expansion_module = saved_expansion;
         if (e->n_macro_expansion_stack > 0) e->n_macro_expansion_stack--;
@@ -14096,7 +14099,16 @@ static bool call_consume_linear_callable(Binding *fn_binding, const Form *call) 
 
 static Expr *elab_call_fn(Elab *e, const Form *call, Binding *fn_binding) {
     if (!call_consume_linear_callable(fn_binding, call)) return NULL;
+    /* owned-containers-plan R1: a local moved into a `^own` slot cannot be
+     * called afterwards either -- the call head does not pass the var-use
+     * path's use-after-move check. */
+    if (fn_binding && fn_binding->own_moved &&
+        !binding_check_not_moved(fn_binding, call->span, "binding"))
+        return NULL;
     Expr *r = elab_call_fn_inner(e, call, fn_binding);
+    /* owned-containers-plan R1: what a `^own` parameter takes must be an
+     * owner the caller gives up (--enable=owned-containers). */
+    if (r && !elab_owned_check_own_args(e, r, fn_binding)) return NULL;
     return r ? hoist_borrowed_closure_args(e, r, call->span) : r;
 }
 

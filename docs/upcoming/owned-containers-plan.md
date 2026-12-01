@@ -4,7 +4,13 @@
 > registered (`--enable=owned-containers`, prototype) and **P1 is built**: a
 > fresh `Vec` local whose elements own nothing is dropped at scope exit when
 > a walk proves the handle stays in its `let` (see P1 below for what it does
-> and does not drop). P2 onwards are not started.
+> and does not drop). R3's early drop is built too: `(vec-free v)` consumes
+> `v`. **P2 is half built**: `^own` parses, `vec-push!` and `vec-set!` take
+> their element `^own`, and R1 checks a closure handed to it (TUR-E0719, and
+> TUR-E0005 for a moved local used again). The element drop is not built: it
+> is only sound once R2's borrowed reads (P3) and the generic push (P4) are,
+> which is a change to the phase order (see P2 below). P3 onwards are not
+> started.
 >
 > Drafted 2026-11-30. Decided so far: the model (a
 > push moves the value in, a read borrows, a container local is dropped at
@@ -242,6 +248,27 @@ Before graduation, the flag is run over the stdlib, the fixtures and
 turmeric-spices, and the count of refused sites is recorded here. That count
 decides how much migration help graduation needs.
 
+**Flag run, 2026-12-01 (P1, R3 and R1 for closures).** The whole suite with
+the flag forced on (a user experiments file enabling it for every fixture):
+- **Refused: 5 sites in 3 fixtures, none in the stdlib.**
+  `fn-param-through-type-variable-slot` pushes a closure parameter
+  (TUR-E0719, P4's inferred consumer would take it);
+  `sum-closure-payload-kept` pushes two call results not known to return a
+  fresh closure (TUR-E0719) and uses a pushed local again (TUR-E0005);
+  `closure-slot-ptr-void-param-sinks` uses a pushed local again (TUR-E0005).
+  These are lower bounds: elaboration can stop at a function's first error.
+- **Found and fixed by the run:** P1's drop made a `^tailcall` that reads
+  the Vec TUR-E0716 (now no drop there), and stdlib/markdown/block.tur's
+  free-then-refill loop needed `set!` to revive a freed local.
+- **Everything else builds and prints the same.** The one other difference is
+  the TUR-W0060 line in a fixture that captures stderr. All 162 `expected.c`
+  snapshots are byte-identical with the flag on: no snapshot program has a
+  Vec local the drop applies to.
+- **The leak-check gate with the flag forced on**: all 404 leak-checked
+  fixtures pass or leak what their marker records (382 pass, 22 known), with
+  no ASan error from any new drop.
+- turmeric-spices was not in this container; it is still to be run.
+
 ## Phases
 
 Each phase lands with a leak-checked fixture for what it frees and an
@@ -279,11 +306,23 @@ Each phase lands with a leak-checked fixture for what it frees and an
      a greatest fixed point beside the other non-retain masks). Returned,
      stored, captured by a lambda, bound to a local that leaves, reassigned,
      destructured, or handed to an unknown or indirect callee: no drop.
-   - **An explicit `vec-free`** of the local leaves the drop to the program.
-     It is not yet refused as an early drop with a use after it (R3's last
-     paragraph); that comes with P2's moves.
+   - **An explicit `vec-free`** of the local leaves the drop to the program,
+     and (R3's last paragraph, built the same day) consumes the local: a use
+     after it is TUR-E0005, path-sensitive through `if` and `match` like every
+     move (`elab_owned_note_explicit_free`, a local or a parameter). A
+     `^mut` local may be given a new value with `set!` after the free, which
+     makes it live again (stdlib/markdown/block.tur frees and refills `open`
+     in a loop); a loop body that frees an outer local without refilling it
+     is refused, as a Drop owner's move is.
    - **The drop** is ordinary scope-exit drop glue, `(defer (vec-free-o v
      ...))`, so a `return` out of the body runs it too.
+   - **No drop when a backedge reads the handle**: a `^tailcall`, or a self
+     call, in tail position (or under a `return`) whose arguments mention the
+     local. The drop could not move ahead of the call, so it would make the
+     `^tailcall` TUR-E0716 and cost an unannotated loop its constant stack
+     (`tailcall-carrier-let-deep`, found by the flag run). Any other tail
+     call reading it is emitted as a call followed by the drop, as for every
+     owned local.
    - **A CPS-colored function gets no drop** (`cps_strip_owned_container_drops`,
      `src/passes/cps.c`): its block tails run once per resume of a multi-shot
      continuation, so the drop could run twice. The container leaks there, as
@@ -297,6 +336,36 @@ Each phase lands with a leak-checked fixture for what it frees and an
    multi-shot, and a Vec of closures).
 3. **P2: owning elements, R1 and R3 together, for `Vec`.** Under the flag: a
    push moves, and the drop runs each element's glue. Monomorphic code first.
+
+   **R1 built 2026-12-01, for closures; the drop is not.**
+   - `^own` parses on a `defn` parameter (`Binding.is_own`, the function's
+     `own_param_mask`), always; it means something only under the flag.
+     `vec-push!` and `vec-set-o!` (so `vec-set!` and `vec-of`) declare their
+     `val` `^own`.
+   - At a call, a closure handed to a `^own` slot must be an owner
+     (`elab_owned_check_own_args`): a lambda written there, a named function
+     (each use mints its own handle), a call to a function that returns a
+     fresh closure, or a local, which is then moved -- a later use or call of
+     it is TUR-E0005, and a move inside a loop body is refused as a Drop
+     owner's is. A parameter, a global, a borrowed view and `vec-get`'s
+     result are TUR-E0719, which names the two ways out.
+   - Not caught yet: a local the macro aliases first. `vec-set!` and the
+     first element of `vec-of` bind their value to a macro local, which is
+     what reaches the `^own` slot, so the user's local is not moved there.
+   - Fixtures: `owned-vec-push-moves` (the accepted shapes) and
+     `errors/owned-vec-push-param`, `-used-again`, `-in-loop`.
+
+   **Why the element drop waits for P3 and P4.** Every closure word in a
+   `Vec` slot is a fat handle with a drop-glue header (a capturing env, the
+   static no-op box of a named function, or the header-0 box a parameter is
+   wrapped in at a type-variable slot), so `TUR_CLOSURE_DROP` per slot would
+   be the right release. It is only sound when no other holder can reach the
+   handle, and two paths still reach it: a read (`vec-get` hands the handle
+   out, and nothing refuses keeping it until R2) and generic code
+   (`(vec-push! w (vec-get v i))` in a body over `A`, specialised to a
+   closure, puts one handle in two containers, and R1 only sees concrete
+   types). So the drop should land with P3's refusals and P4's generic
+   push, not before them.
 4. **P3: R2.** Borrowed reads, the take and replace operations, and the
    refusals.
 5. **P4: generic code.** `(defn add [A] [v : (Vec A) x : A] (vec-push! v x))`

@@ -440,6 +440,14 @@ struct Binding {
      * op (fs/tmpfile-free) remains the single legal consumption.  See
      * docs/archive/history/stdlib-linear-handle-borrows.md. */
     bool          is_borrow;
+    /* owned-containers-plan: a `^own` parameter -- the mirror of ^borrow.
+     * The callee takes ownership of what it is handed, so the caller may not
+     * use it again.  Recorded on the function as own_param_mask; checked at
+     * a call under --enable=owned-containers (elab_owned_check_own_args). */
+    bool          is_own;
+    /* owned-containers-plan R1: this local was moved into a `^own` slot, so a
+     * loop body that does it is refused the way a Drop owner's move is. */
+    bool          own_moved;
     /* UT0: Uniqueness type -- whether this binding holds a unique value */
     bool          is_unique;
     /* UT0: whether the unique value has been consumed (moved/aliased) */
@@ -1028,6 +1036,8 @@ struct Binding {
      * may keep or free it (owned_vec_infer_masks, elab_owned.c).  A caller's
      * fresh Vec local passed there stays its own to drop at scope exit. */
     uint32_t            owned_vec_nonretain_mask;
+    /* owned-containers-plan: bit i set when parameter i is declared `^own`. */
+    uint32_t            own_param_mask;
     /* owned-containers-plan P1: this function returns a fresh `(Vec A)` on
      * every path -- one it built and kept nowhere else -- so a let bound to a
      * call of it owns the container. */

@@ -119,14 +119,14 @@
 ;;;
 ;;; Parameters:
 ;;;   v   -- Vec[A] pointer
-;;;   val -- element of type A to append
+;;;   val -- element of type A to append (`^own`: the Vec takes it; owned-containers-plan R1)
 ;;;
 ;;; Example:
 ;;;   (vec-push! my-vec 42)
 ;;;
 ;;; Since: Phase TC1
 
-(defn vec-push! [A] [v : (Vec A) val :A]
+(defn vec-push! [A] [v : (Vec A) ^own val :A]
   #fx{}
   #writes v
   :nil
@@ -254,13 +254,13 @@
 ;;; Parameters:
 ;;;   v     -- Vec[A] pointer
 ;;;   i     -- zero-based index
-;;;   val   -- new element value of type A
+;;;   val   -- new element value of type A (`^own`: see vec-push!)
 ;;;   owned -- bit 0: the slot is an owned element box; bit 1: the slot holds
 ;;;            a strong rc<T> reference the Vec owns
 ;;;
 ;;; Since: multiword-element-box-lifecycle
 
-(defn vec-set-o! [A] [v : (Vec A) i :int val :A owned :int]
+(defn vec-set-o! [A] [v : (Vec A) i :int ^own val :A owned :int]
   #fx{}
   #writes v
   :void

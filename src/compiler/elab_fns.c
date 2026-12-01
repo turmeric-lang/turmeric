@@ -11323,6 +11323,7 @@ Expr *elab_defn(Elab *e, const Form *call) {
     bool next_param_relevant  = false;
     /* LB1: ^borrow annotation marks the next parameter as a non-consuming borrow */
     bool next_param_borrow    = false;
+    bool next_param_own       = false;   /* owned-containers-plan: ^own */
     /* A#1: ^fat annotation marks the next parameter as a fat-closure consumer */
     bool next_param_fat       = false;
     /* AR5: variadic rest parameter state */
@@ -11514,6 +11515,14 @@ Expr *elab_defn(Elab *e, const Form *call) {
          * accessors (fs/tmpfile-path, mutex-lock, ...). */
         if (p->tag == F_SYM && p->as.sym == e->sym_caret_borrow) {
             next_param_borrow = true;
+            continue;
+        }
+
+        /* owned-containers-plan: ^own marks the next parameter as one the
+         * callee takes ownership of (the mirror of ^borrow).  Accepted always;
+         * checked at calls under --enable=owned-containers. */
+        if (p->tag == F_SYM && p->as.sym == e->sym_caret_own) {
+            next_param_own = true;
             continue;
         }
 
@@ -12192,6 +12201,10 @@ Expr *elab_defn(Elab *e, const Form *call) {
         if (next_param_borrow) {
             b->is_borrow = true;
             next_param_borrow = false;
+        }
+        if (next_param_own) {
+            b->is_own = true;
+            next_param_own = false;
         }
         /* A#1: If the previous ^fat annotation applied to this parameter, mark it
          * as a fat-closure consumer so call sites auto-shim bare fn arguments.
@@ -14762,6 +14775,10 @@ Expr *elab_defn(Elab *e, const Form *call) {
     /* C2 / #reads: unconditional -- a `#reads` measure need not carry param
      * refinements, so this must not sit inside the block above. */
     b->reads_params_mask = reads_params_mask_defn;
+    /* owned-containers-plan: the declared `^own` parameters. */
+    b->own_param_mask = 0;
+    for (uint32_t _oi = 0; _oi < n_params && _oi < 32; _oi++)
+        if (params[_oi] && params[_oi]->is_own) b->own_param_mask |= 1u << _oi;
     /* R4 slice 2/3: register the frame for the deferred verification pass.
      * Clones register too -- the pass stamps call-shape EXCEEDED evidence,
      * and the encoder's refusal must see it whichever binding a call

@@ -336,6 +336,91 @@ static bool ov_scope_ok(const Binding *v, const Expr *const *later, uint32_t n_l
     return true;
 }
 
+/* Does a call in TAIL position of `x` -- or the value of any `return` under
+ * it -- that may become a backedge mention the handle?  A `^tailcall`, or a
+ * call to the function being defined, which the emitter loops.  A scope-exit
+ * drop of a value the call's arguments read cannot move ahead of the call:
+ * it would turn a `^tailcall` into TUR-E0716 and quietly cost an unannotated
+ * loop its constant stack.  So the drop is not added; the container leaks,
+ * as before.  (Any other tail call reading the value is emitted as a call
+ * followed by the drop, as for every other owned local.) */
+static const Symbol *g_ov_cur_fn;
+typedef struct { OvWalk *w; bool found; } OvRet;
+static bool ov_tail_mentions(OvWalk *w, const Expr *x);
+static bool ov_ret_visit(const Expr *c, void *ud) {
+    OvRet *u = (OvRet *)ud;
+    if (c->kind == EX_RETURN && ov_tail_mentions(u->w, c->as.return_.value)) {
+        u->found = true;
+        return true;
+    }
+    if (c->kind == EX_LET || c->kind == EX_LETREC) {
+        /* follow aliases into the nested scope */
+        uint32_t saved = u->w->n_alias;
+        for (uint32_t i = 0; i < c->as.let_.n; i++) {
+            const Binding *lb = c->as.let_.bindings[i].binding;
+            if (lb && ov_is_v_var(u->w, c->as.let_.bindings[i].init) &&
+                u->w->n_alias < OV_MAX_ALIAS)
+                u->w->alias[u->w->n_alias++] = lb;
+        }
+        bool stop = cps_visit_children(c, ov_ret_visit, ud);
+        u->w->n_alias = saved;
+        return stop;
+    }
+    return cps_visit_children(c, ov_ret_visit, ud);
+}
+static bool ov_tail_mentions(OvWalk *w, const Expr *x) {
+    if (!x) return false;
+    switch (x->kind) {
+        case EX_ASCRIBE: return ov_tail_mentions(w, x->as.ascribe_.inner);
+        case EX_DO: {
+            uint32_t n = x->as.do_.n;
+            while (n > 0 && x->as.do_.items[n - 1] &&
+                   x->as.do_.items[n - 1]->kind == EX_DEFER)
+                n--;
+            return n > 0 && ov_tail_mentions(w, x->as.do_.items[n - 1]);
+        }
+        case EX_LET:
+        case EX_LETREC: {
+            uint32_t saved = w->n_alias;
+            for (uint32_t i = 0; i < x->as.let_.n; i++) {
+                const Binding *lb = x->as.let_.bindings[i].binding;
+                if (lb && ov_is_v_var(w, x->as.let_.bindings[i].init) &&
+                    w->n_alias < OV_MAX_ALIAS)
+                    w->alias[w->n_alias++] = lb;
+            }
+            bool r = ov_tail_mentions(w, x->as.let_.body);
+            w->n_alias = saved;
+            return r;
+        }
+        case EX_IF:
+            return ov_tail_mentions(w, x->as.if_.then_) ||
+                   ov_tail_mentions(w, x->as.if_.else_or_null);
+        case EX_MATCH:
+            for (uint32_t i = 0; i < x->as.match_.n_arms; i++)
+                if (ov_tail_mentions(w, x->as.match_.arms[i].body)) return true;
+            return false;
+        case EX_CALL: {
+            const Binding *fb = x->as.call_.fn_binding;
+            bool backedge = x->as.call_.wants_tailcall ||
+                            (fb && g_ov_cur_fn && fb->name == g_ov_cur_fn);
+            return backedge && ov_mentions(w, x);
+        }
+        default:
+            return false;
+    }
+}
+
+static bool ov_scope_has_tail_use(const Binding *v, const Expr *body) {
+    OvWalk w;
+    memset(&w, 0, sizeof w);
+    w.v = v;
+    if (ov_tail_mentions(&w, body)) return true;
+    w.n_alias = 0;
+    OvRet u = { &w, false };
+    ov_ret_visit(body, &u);
+    return u.found;
+}
+
 /* ------------------------------------------------------------------------- *
  * Freshness
  * ------------------------------------------------------------------------- */
@@ -465,6 +550,127 @@ void owned_vec_infer_masks(Binding *b, Binding *const *params, uint32_t n_params
 }
 
 /* ------------------------------------------------------------------------- *
+ * R3: an explicit `vec-free` consumes the local
+ * ------------------------------------------------------------------------- */
+
+/* `(vec-free v)` releases what `v` names, so the plan's R3 makes it an early
+ * drop that CONSUMES `v`: the binding is marked moved, a later use is the
+ * ordinary use-after-move error (TUR-E0005, path-sensitive through `if` and
+ * `match` like every move), and P1's scope-exit drop is skipped for it.  A
+ * local or a parameter alike: a use after the free is a use of freed memory
+ * either way.  Called after the macro's expansion was elaborated; the stdlib
+ * macro's own alias `let` is why this cannot be read off the expansion. */
+void elab_owned_note_explicit_free(Elab *e, const Symbol *macro_name, const Form *call) {
+    if (!g_opt_owned_containers || !macro_name || !call) return;
+    if (strcmp(macro_name->name, "vec-free") != 0) return;
+    if (call->tag != F_LIST || call->as.list.len != 2) return;
+    const Form *arg = call->as.list.items[1];
+    if (!arg || arg->tag != F_SYM) return;
+    Binding *b = scope_lookup(e->scope, arg->as.sym);
+    if (!b || b->is_global || !ov_type_is_vec(&b->type, NULL)) return;
+    /* own_moved: a loop body that frees an outer local without giving it a
+     * new value is refused, and a `set!` may give it one. */
+    b->own_moved = true;
+    binding_mark_moved(b, call->span);
+}
+
+/* ------------------------------------------------------------------------- *
+ * R1: a `^own` argument must be an owner the caller gives up
+ * ------------------------------------------------------------------------- */
+
+/* Does a value of `t` own memory a copy of it would share?  P2 starts with
+ * closures (the element type real code stores: route tables, reactors,
+ * spawned bodies); the other owning element types (a by-value struct with a
+ * closure field, a recursive spine, a container) join as their drops do. */
+static bool ov_owning_type(const Type *t) {
+    return t && t->kind == TY_FN && !t->as.fn.cfnptr;
+}
+
+/* The argument under the wrappers a call puts around a function value it
+ * hands to a type-variable or ^fat slot. */
+static const Expr *ov_peel_fn_arg(const Expr *a) {
+    for (int guard = 0; a && guard < 16; guard++) {
+        switch (a->kind) {
+            case EX_ASCRIBE:     a = a->as.ascribe_.inner; break;
+            case EX_FN_TO_FAT:   a = a->as.fn_to_fat_.inner; break;
+            case EX_POLY_TO_FAT: a = a->as.poly_to_fat_.inner; break;
+            default:             return a;
+        }
+    }
+    return a;
+}
+
+/* Why `a` is not an owner the caller can give up, or NULL when it is.  A
+ * local that is one is marked moved (its later uses are TUR-E0005). */
+static const char *ov_own_arg_refusal(const Expr *a, Span at) {
+    a = ov_peel_fn_arg(a);
+    if (!a) return "it is not a value this call can take";
+    switch (a->kind) {
+        case EX_CLOSURE:
+        case EX_FN:
+            return NULL;   /* a lambda written here */
+        case EX_VAR: {
+            Binding *b = a->as.var.binding;
+            if (!b) return "it is not a value this call can take";
+            if (b->is_global) {
+                /* A named function: each use mints its own handle. */
+                if (b->source_fn_def && !b->is_mut) return NULL;
+                return "it is a global, which keeps it";
+            }
+            if (b->is_param)
+                return "it is a parameter, which the caller still owns";
+            if (b->is_borrow)
+                return "it is a borrowed view, owned elsewhere";
+            b->own_moved = true;
+            binding_mark_moved(b, at);
+            return NULL;
+        }
+        case EX_CALL: {
+            if (a->as.call_.fn_expr) return "it is the result of an unknown call";
+            const Binding *fb = a->as.call_.fn_binding;
+            const char *nm = fb && fb->name ? fb->name->name : NULL;
+            if (nm && (strcmp(nm, "vec-get") == 0 || strcmp(nm, "vec-get-byval") == 0))
+                return "it is another container's element, which that container owns";
+            if (fb && fb->returns_fresh_closure) return NULL;
+            return "it is the result of a call not known to return a fresh closure";
+        }
+        default:
+            return "it is not a value this call can take";
+    }
+}
+
+bool elab_owned_check_own_args(Elab *e, Expr *call_expr, const Binding *fb) {
+    (void)e;
+    if (!g_opt_owned_containers || !fb || !fb->own_param_mask || !call_expr)
+        return true;
+    const Expr *x = ov_peel(call_expr);
+    if (!x || x->kind != EX_CALL) return true;
+    bool ok = true;
+    for (uint32_t i = 0; i < x->as.call_.n_args && i < 32; i++) {
+        if (!(fb->own_param_mask & (1u << i))) continue;
+        const Expr *a = x->as.call_.args[i];
+        if (!a) continue;
+        const Expr *pa = ov_peel_fn_arg(a);
+        if (!ov_owning_type(&a->type) && !(pa && ov_owning_type(&pa->type))) continue;
+        experiment_warn_if_used("owned-containers");
+        const char *why = ov_own_arg_refusal(a, a->span);
+        if (!why) continue;
+        const char *an = (pa && pa->kind == EX_VAR && pa->as.var.binding &&
+                          pa->as.var.binding->name)
+                             ? pa->as.var.binding->name->name : NULL;
+        diag_emit_with_code(DIAG_ERROR, a->span, TUR_E0719_OWN_ARG_NOT_AN_OWNER,
+                            "%s%s%sargument %u of '%s' is `^own` -- the call takes "
+                            "ownership of it -- but %s; move a value you own here "
+                            "(create it here, or use the local once), or share it "
+                            "with rc<T>",
+                            an ? "'" : "", an ? an : "", an ? "': " : "",
+                            i + 1, fb->name ? fb->name->name : "?", why);
+        ok = false;
+    }
+    return ok;
+}
+
+/* ------------------------------------------------------------------------- *
  * The let's scope-exit drop
  * ------------------------------------------------------------------------- */
 
@@ -518,6 +724,8 @@ Expr *elab_owned_container_scope_drops(Elab *e, LetBinding *binds, uint32_t n_bi
         bool freed = false;
         if (!ov_scope_ok(v, later, nl, body, /*body_value_free=*/false, &freed) || freed)
             continue;
+        g_ov_cur_fn = e->current_fn_name;
+        if (ov_scope_has_tail_use(v, body)) continue;
         /* The name must still find this binding (a later binding of the same
          * let may shadow it). */
         if (scope_lookup(e->scope, v->name) != v) continue;

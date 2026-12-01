@@ -351,6 +351,7 @@ typedef struct Elab {
     const Symbol *sym_deferred_init;
     /* LB1: ^borrow -- non-consuming parameter annotation for linear/affine handles */
     const Symbol *sym_caret_borrow;     /* ^borrow -- borrow (read without consuming) annotation */
+    const Symbol *sym_caret_own;        /* ^own -- the callee takes ownership (owned-containers-plan) */
     const Symbol *sym_caret_fat;        /* ^fat -- fat-closure-consuming parameter (A#1) */
     const Symbol *sym_caret_extends;    /* ^extends -- effect hierarchy parent annotation (ET4) */
     const Symbol *sym_caret_capability; /* ^capability -- coarse capability effect tag (stdlib-effect-rows) */
@@ -2563,6 +2564,8 @@ Expr *elab_body_under_scope_drops(Elab *e, Expr *body, Span span);
 bool owned_vec_type(const Type *t);
 bool owned_vec_elem_owns_nothing(const Type *vec_type);
 bool owned_vec_init_is_fresh(const Expr *init);
+void elab_owned_note_explicit_free(Elab *e, const Symbol *macro_name, const Form *call);
+bool elab_owned_check_own_args(Elab *e, Expr *call_expr, const Binding *fn_binding);
 void owned_vec_infer_masks(Binding *b, Binding *const *params, uint32_t n_params,
                            const Expr *body);
 Expr *elab_owned_container_scope_drops(Elab *e, LetBinding *binds, uint32_t n_binds,

@@ -8079,7 +8079,13 @@ Expr *elab_set(Elab *e, const Form *call) {
     }
 
     /* Phase 11: Check if target binding has been moved */
-    if (b->is_moved) {
+    /* owned-containers-plan: a `^mut` local moved by the owned-containers
+     * rules (freed with vec-free, or pushed into a `^own` slot) may be given a
+     * new value -- `(vec-free open) (set! open (fresh))` -- which makes it
+     * live again once the value is elaborated. */
+    bool own_revive = b->is_moved && b->own_moved && b->is_mut &&
+                      g_opt_owned_containers;
+    if (b->is_moved && !own_revive) {
         diag_emit_with_code(DIAG_ERROR, target->span, TUR_E0005_USE_AFTER_MOVE,
                             "use-after-move: cannot set! '%s' because it was moved",
                             b->name->name);
@@ -8144,6 +8150,7 @@ Expr *elab_set(Elab *e, const Form *call) {
     UsageState usage_before_set = b->usage_state;
     Expr *value = elab_form(e, value_form);
     if (!value) return NULL;
+    if (own_revive) b->is_moved = false;
     /* ilp32-tvar-float-payload-truncated: an unascribed TVar word stored into
      * a cell is the `ptr<void>` the read used to be typed. */
     if (!type_is_tvar_word(&b->type))
@@ -8413,7 +8420,8 @@ static Expr *elab_while_inner(Elab *e, const Form *call, WhileLinear *wl) {
         bool leaves = elab_tail_leaves(body);
         for (uint32_t i = 0; !leaves && i < n_loop_bindings; i++) {
             Binding *lb = loop_bindings[i];
-            if (!lb->scope_drop_inst || loop_moved_before[i]) continue;
+            if ((!lb->scope_drop_inst && !lb->own_moved) || loop_moved_before[i])
+                continue;
             if (!elab_path_consumed(lb, loop_moved_before[i], lb->is_moved,
                                     loop_usage_before[i], lb->usage_state))
                 continue;

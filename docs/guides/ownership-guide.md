@@ -110,6 +110,29 @@ Three things follow from how that is decided:
 A plain `Drop` opaque without `^affine` works the other way round: passing a
 local by value does not hand it over, and the caller still drops it.
 
+## Containers that own their elements (experimental)
+
+Under `--enable=owned-containers` a container owns what is stored in it
+([owned-containers-plan](../upcoming/owned-containers-plan.md)). What is built
+so far:
+
+- **A `Vec` local is dropped at scope exit** when it was created fresh, its
+  elements own nothing (scalars, `cstr`, plain by-value structs), and it stays
+  in its `let`: lent to the vec operations or to functions that do not keep
+  it, never returned, stored or captured. Anything the compiler cannot prove
+  keeps today's behaviour, a leak, and `tur --interpret` never adds the drop.
+- **`(vec-free v)` consumes `v`**: a later use of `v` is a use-after-move
+  (TUR-E0005).
+- **A push moves a closure in.** `vec-push!` and `vec-set!` take their
+  element `^own`, the mirror of `^borrow`: the callee takes the value and the
+  caller gives it up. A lambda written at the push, a named function, or a
+  local whose last use is the push are accepted (the local is moved, so
+  calling or pushing it again is TUR-E0005, and so is pushing it once per loop
+  turn). A parameter, a global or another container's element is refused with
+  TUR-E0719: move a value you own, or share it with `rc<T>`. The container does
+  not yet drop its closure elements; that waits for the plan's borrowed reads
+  and generic push.
+
 ## Reassigning an `rc<T>` binding with `set!`
 
 `set!` on an `^mut` binding that holds an `rc<T>` **releases the value it
