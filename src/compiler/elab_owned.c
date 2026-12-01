@@ -2162,10 +2162,45 @@ void owned_place_warn_threads(uint32_t id) {
                         b->name ? b->name->name : "?");
 }
 
+/* A `^deferred-init` global is the Scheme lowering's (a `#lang r7rs`
+ * define after the program's first expression): its value arrives through an
+ * internal `set!`, and it is not a place. */
 static bool ov_place_candidate(const Binding *b) {
     return b && b->is_global && b->is_mut && !b->is_atomic && !b->is_thread_local &&
-           !b->is_dynvar && b->type.kind == TY_FN && !b->type.as.fn.cfnptr &&
-           b->type.as.fn.boxed;
+           !b->is_dynvar && !b->deferred_init && b->type.kind == TY_FN &&
+           !b->type.as.fn.cfnptr && b->type.as.fn.boxed;
+}
+
+/* R1 for a value a place is given: an owner, looking through the blocks
+ * that yield one -- `(let [x 4] (fn ...))` is the lambda written there. */
+static const char *ov_place_owner_refusal(const Expr *x, int depth) {
+    const Expr *p = ov_peel_fn_arg(x);
+    if (!p || depth > 32) return ov_own_arg_refusal(x, x ? x->span : (Span){0});
+    switch (p->kind) {
+        case EX_LET:
+        case EX_LETREC:
+            return ov_place_owner_refusal(p->as.let_.body, depth + 1);
+        case EX_DO: {
+            uint32_t n = ov_do_value_items(p);
+            return n ? ov_place_owner_refusal(p->as.do_.items[n - 1], depth + 1)
+                     : "it is not a value this call can take";
+        }
+        case EX_IF: {
+            const Expr *arms[2] = { p->as.if_.then_, p->as.if_.else_or_null };
+            for (int a = 0; a < 2; a++) {
+                const Expr *y = arms[a];
+                if (!y) return "it is not a value this call can take";
+                if (y->type.kind == TY_NEVER || y->kind == EX_RETURN ||
+                    y->kind == EX_PANIC || y->kind == EX_PANIC_WITH)
+                    continue;
+                const char *why = ov_place_owner_refusal(y, depth + 1);
+                if (why) return why;
+            }
+            return NULL;
+        }
+        default:
+            return ov_own_arg_refusal(x, x->span);
+    }
 }
 
 
@@ -2190,7 +2225,7 @@ void elab_owned_note_global_def(Elab *e, Binding *b, const Expr *init,
     if (!ov_place_candidate(b)) return;
     experiment_warn_if_used("owned-containers");
     if (init) {
-        const char *why = ov_own_arg_refusal(init, init->span);
+        const char *why = ov_place_owner_refusal(init, 0);
         if (why) {
             ov_place_refuse(init, b->name ? b->name->name : "?", why);
             return;
@@ -2308,7 +2343,7 @@ bool elab_owned_check_place_value(const Binding *g, const Expr *value) {
         }
         return true;
     }
-    const char *why = ov_own_arg_refusal(value, value->span);
+    const char *why = ov_place_owner_refusal(value, 0);
     if (!why) return true;
     ov_place_refuse(value, g->name ? g->name->name : "?", why);
     return false;

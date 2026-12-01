@@ -17793,10 +17793,6 @@ Expr *elab_def(Elab *e, const Form *call) {
     } else {
         scope_add(&e->global, b);
     }
-    /* owned-containers-plan P6: a `^mut` global holding a closure is a
-     * place; its initial value must be an owner. */
-    if (g_opt_owned_containers)
-        elab_owned_note_global_def(e, b, init, had_fwd);
     /* refine-top-level-def-not-a-fact: an immutable global's literal or
      * constructor-term value is a fact wherever its name resolves to it. */
     if (!is_mut && !is_deferred_init && !is_thread_local && !is_atomic &&
@@ -17814,5 +17810,9 @@ Expr *elab_def(Elab *e, const Form *call) {
     } else {
         out->as.def_.init = init;
     }
+    /* owned-containers-plan P6: a `^mut` global holding a closure is a
+     * place; its initial value must be an owner. */
+    if (g_opt_owned_containers)
+        elab_owned_note_global_def(e, b, init, had_fwd);
     return out;
 }
