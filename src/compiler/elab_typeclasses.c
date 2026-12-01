@@ -8195,6 +8195,18 @@ static Expr *elab_method_call_impl(Elab *e, const Form *call) {
                                     break;
                                 }
                             }
+                            /* vec-fn-element-bound-by-let-is-called-as-a-bare-fn:
+                             * a field declared as a type variable holds a
+                             * function value as a fat handle, as every
+                             * type-variable slot does.  When the receiver's
+                             * type argument came from an annotation it spells
+                             * a plain fn type, and `(.v (box-first v))` then
+                             * called the handle as a thin function pointer.
+                             * Say what the value is, at the read. */
+                            if (ftype.kind == TY_FN && !ftype.as.fn.boxed &&
+                                !ftype.as.fn.cfnptr && ctor->fields[i].full_type &&
+                                ctor->fields[i].full_type->kind == TY_TYVAR)
+                                ftype.as.fn.boxed = true;
                             Expr *out = expr_new(e->arena, EX_GET_FIELD, ftype,
                                                  call->span);
                             out->as.get_field_.struct_expr = obj;

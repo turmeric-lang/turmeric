@@ -13,6 +13,14 @@ reports were left with once everything else in them was fixed:
 Neither is a hole in an analysis. A container does not own what its elements
 own, so there is nobody to free it.
 
+**Planned, 2026-11-30:**
+[owned-containers-plan](../upcoming/owned-containers-plan.md). A container
+owns its elements by type: a push moves the value in, a read borrows, and a
+container local is dropped at scope exit. The fix directions below are the
+notes that plan starts from; its phase P1 is the scope-exit release of a
+non-escaping `Vec` local, and P4 is the generic push this report found
+hardest.
+
 ## Repro
 
 ```turmeric

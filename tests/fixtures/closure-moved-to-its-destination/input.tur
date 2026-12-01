@@ -1,0 +1,103 @@
+;; closure-stored-beyond-its-let-has-no-owner: a `let`-bound lambda is moved
+;; into the struct that takes it wherever its one mention is, not only in the
+;; next binding or the constructor the `let` returns.  `(let [cap (fn ...)
+;; ...] BODY)` is `BODY` with the lambda written where `cap` is named, when
+;; `cap` is named once and everything evaluated before that mention is pure.
+;; Leak-checked.
+;;
+;; Covered: a constructor two bindings down, in a nested `let`, as an argument
+;; of the call the `let` returns, as the last item of a `do`; a constructor
+;; function (the struct takes the env over), bound or returned, defined above
+;; or below its caller, with a `^fat` parameter; two lambdas; a `^copy` struct
+;; and its copy; 50 of each in a loop; and a struct built before a multi-shot
+;; perform (the CPS path).
+(defstruct Holder [run : (fn [int] int)  tag : int])
+(defstruct ^copy CH [run : (fn [int] int)  tag : int])
+(defstruct P [run : (fn [int] int)  alt : (fn [int] int)])
+(defeffect Pick [] : bool)
+(defn keep [h : Holder] : Holder h)
+(defn twice [n : int] : int (* n 2))
+(defn wrap [f : (fn [int] int)] : Holder (Holder f 1))
+(defn wrap-fat [^fat f : (fn [int] int)] : Holder (Holder f 2))
+(defn wrapc [f : (fn [int] int)] : CH (CH f 3))
+
+(defn further [k : int] : Holder
+  (let [cap (fn [x : int] : int (+ x k))
+        n   (twice k)
+        h   (Holder cap n)]
+    (keep h)))
+(defn nested [k : int] : Holder
+  (let [cap (fn [x : int] : int (- x k))]
+    (let [n (+ k 1)
+          h (Holder cap n)]
+      (keep h))))
+(defn as-arg [k : int] : Holder
+  (let [cap (fn [x : int] : int (* x k))]
+    (keep (Holder cap 4))))
+(defn in-do [k : int] : Holder
+  (let [cap (fn [x : int] : int (+ x k k))]
+    (do (twice k) (Holder cap 5))))
+(defn by-fn [k : int] : Holder
+  (let [cap (fn [x : int] : int (+ x k 10))]
+    (wrap cap)))
+(defn by-fn-bound [k : int] : Holder
+  (let [cap (fn [x : int] : int (+ x k 20))
+        t   (twice k)
+        h   (wrap cap)]
+    (keep h)))
+(defn by-fat [k : int] : Holder
+  (let [cap (fn [x : int] : int (+ x k 30))]
+    (wrap-fat cap)))
+(defn forward [k : int] : Holder
+  (let [cap (fn [x : int] : int (+ x k 100))]
+    (later cap)))
+(defn later [f : (fn [int] int)] : Holder (Holder f 9))
+(defn both [k : int] : P
+  (let [f (fn [x : int] : int (+ x k))
+        g (fn [x : int] : int (- x k))
+        n (twice k)]
+    (P f g)))
+(defn copy-out [k : int] : CH
+  (let [cap (fn [x : int] : int (+ x k 40))]
+    (wrapc cap)))
+(defn looped [n : int] : int
+  (let [^mut acc 0
+        ^mut i   0]
+    (while (< i n)
+      (let [j i
+            h (by-fn j)
+            g (further j)]
+        (set! acc (+ acc ((.run h) 1) ((.run g) 1))))
+      (set! i (+ i 1)))
+    acc))
+(defn performing [k : int] : int
+  (let [h (by-fn k)]
+    (if (perform (Pick)) ((.run h) 10) ((.run h) 20))))
+(defn handled [k : int] : int
+  (handle (performing k)
+    (Pick [] ^multishot r) (+ (resume r true) (resume r false))))
+(defn main [] : int
+  (let [a (further 3)
+        b (nested 4)
+        c (as-arg 5)
+        d (in-do 6)
+        e (by-fn 7)
+        f (by-fn-bound 8)
+        g (by-fat 9)
+        w (forward 1)
+        p (both 2)
+        q (copy-out 1)
+        r q]
+    (println (+ ((.run a) 10) (.tag a)))
+    (println (+ ((.run b) 10) (.tag b)))
+    (println ((.run c) 10))
+    (println ((.run d) 10))
+    (println ((.run e) 10))
+    (println ((.run f) 10))
+    (println ((.run g) 10))
+    (println ((.run w) 10))
+    (println (+ ((.run p) 10) ((.alt p) 10)))
+    (println (+ ((.run q) 10) ((.run r) 10))))
+  (println (looped 50))
+  (println (handled 5))
+  0)

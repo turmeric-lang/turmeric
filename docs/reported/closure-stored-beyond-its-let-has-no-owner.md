@@ -1,5 +1,283 @@
 # A closure stored where it outlives its `let` is never freed
 
+## What remains
+
+As of 2026-11-30. Everything under "What was fixed" is the dated record of
+the narrowings so far; this section is the whole of what is still open.
+
+**1. A closure kept in a vec or a global.** Not started. Tracked by
+[owned-containers-plan](../upcoming/owned-containers-plan.md): a container
+owns its elements by type (a store moves the value in, a read borrows, a
+container local is dropped at scope exit). This covers:
+- repro 2 below, a closure stored in a global or pushed into a vec;
+- `closure-slot-ptr-void-param-sinks`'s closure, pushed into a vec and stored
+  in a struct (24 B);
+- a struct or closure in a global that is then overwritten: 24 B per
+  overwrite (`closure-arg-owned-by-result-struct-kept`'s `park`);
+- [container-elements-have-no-owner](container-elements-have-no-owner.md),
+  the same question for an element's spine.
+
+It is the item real code needs: the closures turmeric-spices keeps go to
+reactors, route tables and spawned bodies, and none of the work below
+changed a spice's frees except one cell.
+
+**2. Two lambdas over one `^mut` cell that live apart.** Not started, no
+plan yet. One returned and one stored cannot share an owner statically, so
+the cell needs a reference count: taken when a capturing env is built,
+released by the env's drop glue and by the cell's `let`. Pinned by
+`mut-cell-owned-by-its-one-lambda-kept` (`apart`). The same count would
+cover the other cell refusals there: a lambda per loop turn, a lambda built
+on one branch, and a `let` that reads the cell after handing its lambda on.
+
+**3. A lambda handed to a callee that keeps it somewhere other than its
+result.** Not started. A spawn that can park, or whose result may view a
+capture, needs the consume mask of fix direction 5 below. Pinned by
+`async-fn-param-spawn-held`. The plan in item 1 settles how a consuming
+parameter is declared; this is the inferred form of the same thing and
+should reuse its calling convention.
+
+**4. Small refusals.** Each is a leak that is pinned in a known-leak fixture
+and needs no new design. None has shown up in real code.
+- One constructor per branch of an `if` or `match` for a `let`-bound lambda
+  (`closure-moved-to-its-destination-kept`, `branchy`).
+- A constructor function not proven to return once: it calls inline C, or
+  calls a function not proven to (`closure-arg-owned-by-result-struct-kept`,
+  `stamped` and `probe`).
+- A constructor function that holds the lambda on one path only: the other
+  path's env is not freed (same fixture, `maybe`).
+- A generic call that does more than hand its argument back, for ownership
+  (`closure-handed-back-by-either-argument-kept`).
+- The remaining refused moves and captures (`closure-move-refused`,
+  `closure-env-owns-capture-refused`, `closure-moved-into-result-struct-kept`,
+  `closure-struct-partly-owned-kept`,
+  `mut-cell-shared-by-struct-lambdas-kept`).
+
+**Found on the way, and fixed 2026-11-30:**
+[vec-fn-element-bound-by-let-is-called-as-a-bare-fn](../archive/vec-fn-element-bound-by-let-is-called-as-a-bare-fn.md),
+a segfault when a closure read out of a `Vec` was bound by `let` and called.
+
+**When this report can be archived.** Item 1 leaves with its plan. Items 2
+and 3 each want a report or plan of their own once someone starts them; item
+4 can stay behind as known-leak fixtures. When 2 and 3 have a home, this
+report is done.
+
+## What was fixed
+
+**A `^mut` cell and its one lambda, 2026-11-30 (after the two below).** A
+cell captured by a lambda that leaves its `let` had an owner only when that
+lambda was the `let`'s result, or sat in the struct the `let` returns.
+Anywhere else it leaked, 8 B a call:
+
+```turmeric
+(defn acc [start : int] : Holder
+  (let [^mut n start]
+    (wrap (fn [x : int] : int (do (set! n (+ n x)) n)))))
+```
+
+The cell's own `let` cannot free it, because the lambda still reads it, and
+nothing else did. Where the lambda goes never mattered, though. Its env is a
+sound owner when it is the cell's only holder and is built exactly once per
+cell (`fnfield_decide_cell_single`, `src/compiler/elab_forms.c`):
+- **One lambda captures the cell, and the cell is named nowhere else in the
+  `let`.** The checks the other owned cells pass apply
+  (`closure_cell_capture_can_be_owned`): nothing inside that lambda captures
+  the cell again, no inline C touches its env, and its result cannot view
+  the capture.
+- **The lambda is evaluated exactly once on the way from the cell's
+  binding** (`fnfield_cell_lambda_at`): a later binding's init or the body,
+  through a `do`, a nested `let` and the arguments of a call, with
+  everything else evaluated there pure. So neither a loop nor a multi-shot
+  resume can build two envs over one cell. An `if`, a `match` or a loop
+  around the lambda is not followed: on a path that builds no lambda the
+  cell would have no owner.
+
+Whoever drops the env then frees the cell: the lambda's own `let`, a struct
+it was moved into or handed to (below), a caller it was returned to. If
+nothing drops the env, both leak, as the cell alone did.
+
+That includes a lambda its own `let` frees. The cell's scope-end free
+(mut-cell-is-never-freed) already required that env to be freed, and every
+env is freed through its drop glue, so the cell goes exactly when it did.
+It also goes on the CPS path now, where it never did: the entry boundary
+reaped the env and left the cell. `(let [^mut n 0 f (fn ...)] (call3 f))`
+leaked 8 B whenever the backend lowered the `let`.
+
+A cell its env owns needs no hand-over to a shared spawn env either: the
+share glue runs the env's own glue at zero (`let_share_cells`,
+`src/compiler/emit_expr.c`).
+
+**Checked against the previous commit:** every fixture's emitted C.
+- In `async-let-bound-body-env-kept`, `async-shared-env-mut-cell` and
+  `sum-closure-payload-dropped` the cell's free moves from the `let`'s
+  scope end into the env's glue. All three were leak-clean and still are.
+- `seq-builders-repeatedly` gains the free in an env's glue. That env is
+  never dropped, so it leaks the 112 B it did.
+- `errors/tailcall-let-release-live` pins WHY a `^tailcall` is refused: its
+  `let` releases a cell. That cell had one lambda, so the env owns it now,
+  and the refusal (still TUR-E0716) named the `fn`-typed binding instead.
+  The fixture's `let` now reads the cell itself, which keeps the cell the
+  `let`'s to free; both compilers give the pinned text for it.
+- No `expected.c` snapshot changes, `bash tests/run.sh` passes, and every
+  `requires.leak-check` fixture is clean or leaks what its marker records.
+- turmeric-spices (`880604a`): one file changes, `html/tests/transform.tur`.
+  `no-scripts` binds `^mut in-script` and hands its one lambda to
+  `html-sax-transform`; the cell's free joins that env's glue. Only the
+  glue changes, so the cell goes when the env already did. Not run under a
+  sanitizer here: the html spice's lexbor dependency was not fetched.
+
+`tests/fixtures/mut-cell-owned-by-its-one-lambda` pins it (leak-checked; 856
+B in 107 allocations on the previous commit). `-kept` (known-leak, 232 B
+before and after) holds the refusals, and `main` calls through every lambda
+afterwards:
+- two lambdas over one cell that live apart (that needs a counted cell);
+- a lambda per turn of a loop over one cell;
+- a lambda built on one branch only;
+- a `let` that reads the cell after handing the lambda on;
+- a perform between the cell and the lambda, answered twice.
+
+**A move to the lambda's one destination, 2026-11-30 (after the struct that
+takes its argument over, below).** The move into a struct looked in two
+places: the next binding's constructor and the constructor the `let`
+returns. Nothing in the reasoning needs the constructor to be there. `(let
+[cap (fn ...) ...] BODY)` is `BODY` with the lambda written where `cap` is
+named, when `cap` is named exactly once and nothing evaluated between the
+binding and that mention could run it twice. So a lambda is now moved
+wherever its one mention is (`fnfield_decide_far_move`,
+`src/compiler/elab_forms.c`):
+
+```turmeric
+(let [cap (fn ...)  n (twice k)  h (Holder cap n)] (keep h))  ;; further down
+(let [cap (fn ...)] (let [h (Holder cap 1)] (keep h)))        ;; a nested let
+(let [cap (fn ...)] (keep (Holder cap 4)))                    ;; an argument
+(let [cap (fn ...)] (do (twice k) (Holder cap 5)))            ;; a do's last item
+(let [cap (fn ...)] (wrap cap))                               ;; a constructor function
+```
+
+`fnfield_far_holder` finds the call that takes `cap` in. It walks only what
+is evaluated exactly once on the way:
+- later bindings and the body;
+- a `do`'s items;
+- a nested `let`;
+- the argument of a call whose result is fresh when that argument is
+  (`fresh_fnfield_via_param_mask`: `(keep (Holder cap 4))`).
+
+Everything evaluated before the mention must be a name, a literal, a lambda
+or proven pure (`rt_expr_is_pure`), and so must the holder's other
+arguments. The holder is one of:
+- a by-value struct constructor with `cap` in one boxed closure field;
+- a call that stores a `^fat` parameter's handle in the struct it returns,
+  when the callee returns exactly once;
+- a call whose result takes the parameter over behind a re-pack box
+  (below). The emitter hands it the env, as it does for a lambda written at
+  the call.
+
+`cap` must be named once in the whole `let`, never called, and must escape
+by the more permissive walk, so its own `let` would not free it anyway.
+
+`tests/fixtures/closure-moved-to-its-destination` pins it (leak-checked; 2640
+B in 110 allocations on the previous commit), including a struct built
+before a multi-shot perform. `-kept` (known-leak, 120 B before and after)
+holds the refusals:
+- one constructor per branch of an `if` (a move has one destination);
+- a binding in between that prints;
+- a constructor function whose other argument prints;
+- the lambda in two fields of one struct;
+- a lambda called after its struct was handed on.
+
+One existing fixture leaks less: `closure-moved-into-result-struct-kept`'s
+`sib`, `(let [f (fn ...) g (fn [] (* (f) 10))] (Two f g))`, went from 48 to
+24 B. `g` is named once, so it is moved in alone and the struct owns that
+field; `f`, which `g` captures, is named twice and still has no owner.
+
+**Checked for both changes, against the previous commit:** every fixture's
+emitted C.
+- The four new fixtures and `closure-moved-into-result-struct-kept` (above)
+  differ.
+- `fn-param-stored-in-struct-field` hands one lambda to its struct: 24 B
+  before, leak-clean now, and it carries `requires.leak-check`.
+- `carrier-fn-param-in-ctor-fn-field` hands over one of three: 80 B before,
+  56 B now.
+- `fnfield-read-kept-not-freed` and `fnfield-struct-holder-closure-freed`
+  differ only in the box's header name. Both were leak-clean and still are.
+- The two `r7rs-tail-calls` fixtures differ only in `#line` paths.
+- No `expected.c` snapshot changes (`regen-snapshots --check`: 162 up to
+  date), `bash tests/run.sh` passes (4464), and every `requires.leak-check`
+  fixture is clean or leaks what its `known-leak` marker records.
+- turmeric-spices (`880604a`, 822 files that emit): none changes. The
+  closures the spices keep go to a reactor, a route table or a spawned
+  body, not to a by-value struct a function returns, so those still wait on
+  the vec/global and consume items below.
+
+**A struct that takes its argument over, 2026-11-30 (fix direction 5, the
+caller's half).** The commonest way a closure gets into a struct had no
+owner at all:
+
+```turmeric
+(defn wrap [f : (fn [int] int)] : Holder (Holder f 1))
+(let [h (wrap (fn [x : int] : int (+ x k)))]
+  ((.run h) 10))
+```
+
+`wrap` stores its `(fn ...)` parameter behind a fresh re-pack box
+(`EX_POLY_TO_FAT`: `{ shim, fn, env }`). The box is the struct's own, and
+`h` frees it, but it owned nothing: the env stayed "the caller's". A lambda
+written at the call has no binder to be that caller. So the env leaked, 24
+B a call, whether the struct stayed in its `let` or left.
+
+Now the caller hands the env to the struct once the call has returned:
+- **The box says what it is.** A re-pack box that a constructor function
+  stores in a struct field (`poly_to_fat_.field_sink`) gets a named header,
+  `__tur_polybox_drop`, where it had NULL. Both free the box.
+- **The caller adopts.** After the call, each boxed closure field of the
+  hoisted result is offered the env (`__tur_polybox_adopt`,
+  `adopt_pending`, `src/compiler/emit_expr.c`). The one whose box holds it
+  gets the header `__tur_polybox_drop_env`, which drops the env and then the
+  box. Whoever frees the struct's closures then frees the lambda.
+- **The check is made at run time.** The handle must be a re-pack box, and
+  must hold that very env. A struct that turned out not to hold the lambda
+  adopts nothing: a leak, never a second free. A `^fat` parameter is stored
+  as the handle itself, which the struct already owns
+  (`fresh_fnfield_via_param_mask`).
+
+The caller adopts when (`elab_call_result_takes_closure_arg`,
+`src/compiler/elab_forms.c`):
+- the call is a static call of a global Turmeric defn whose result is a
+  by-value struct with a boxed closure field;
+- the callee keeps that parameter nowhere but its result
+  (`fnfield_ret_param_mask`), and does not merely call it;
+- the callee returns exactly once (`fnfield_returns_once`). A body that
+  could perform, or reach a re-entrant continuation, could return twice:
+  two structs, each with a box over the one env. The walk admits values,
+  constructors, lambdas, the control forms over those, printing and
+  arithmetic, anything proven pure, and a static call of a defn whose own
+  body passes. It also admits a direct call of one of the callee's own
+  parameters, `(let [n (f 1)] (Holder f n))`, when the function the caller
+  passed there returns once by the same walk;
+- the argument is a capturing lambda written at the call, or a `let`-bound
+  one moved into it (above).
+
+Only a box stored in a struct field is named. An fn value that carries an
+effect is refused there, so the CPS fat dispatch, which probes slot 1 of a
+NULL-headered box, never needs to recognise the new header, and no
+`expected.c` snapshot changes.
+
+`tests/fixtures/closure-arg-owned-by-result-struct` pins it (leak-checked;
+1464 B in 61 allocations on the commit before this work). It covers the
+struct returned, kept in a `let`, built through a second constructor
+function, bound to a local first, two lambdas into one struct, one
+constructor per branch, a `^copy` struct and its copy, 50 in a loop, a
+struct built before a multi-shot perform, a callee that prints before it
+builds, and one that calls the function it was handed. `-kept` (known-leak;
+160 B before, 136 B now) holds what is not handed over:
+- a callee that calls an inline-C function before it builds (inline C is
+  not proven to return once);
+- a callee that calls its parameter, handed a lambda that calls a closure
+  it captured (that call is not proven to return once);
+- a callee that holds the lambda on one path only: on the other path the
+  env is not freed;
+- a callee that keeps a copy of its struct in a global;
+- a struct the caller puts in a global that is then overwritten.
+
 **A parameter handed to the result once per path, 2026-11-30.** `(if c
 (borrowed k f) (direct k f))` puts `f` in the struct it returns on either
 path, but `fnfield_ret_param_mask` -- the escape walk's "this argument is
@@ -478,7 +756,8 @@ The move is refused, and the lambda still leaks, when:
 `tests/fixtures/closure-move-refused` pins those (known-leak); a wrong move
 there is a double free.
 
-**Still open after all of the above:**
+**Still open after all of the above** (as written on 2026-11-28 and amended
+since; the current list is "What remains" at the top):
 - repro 2, a closure kept in a global or a vec;
 - `closure-slot-ptr-void-param-sinks`'s closure, pushed into a vec and stored
   in a struct;
@@ -490,15 +769,24 @@ there is a double free.
   overwritten (the copy is reachable until then; a global's initial value is
   no longer a leak, above);
 - the refused moves and captures (a lambda only called again is moved
-  since 2026-11-30);
-- a `^mut` cell shared by two lambdas in one `let`, or captured by a lambda
-  that is not the `let`'s result -- except lambdas that end up in the struct
-  the `let` returns (written there, or bound and moved in), which share it
-  since 2026-11-30;
+  since 2026-11-30, and one whose constructor is further down, nested, or a
+  constructor function's: above). A lambda named once per branch of an `if`
+  is still refused;
+- a lambda handed to a constructor function that is not proven to return
+  once (it calls inline C, or calls a function not proven to), or that
+  holds it on one path only (`closure-arg-owned-by-result-struct-kept`);
+- a `^mut` cell shared by two lambdas in one `let` -- except lambdas that
+  end up in the struct the `let` returns (written there, or bound and moved
+  in), which share it since 2026-11-30. A cell with ONE capturing lambda is
+  owned by that lambda's env wherever it goes (2026-11-30, above), unless
+  the `let` also names the cell, or the lambda is built in a loop or on one
+  branch;
 - a lambda handed to a function that keeps its parameter past the call --
   spawns it without awaiting it as a body that can park, or under a result
   that may view a capture (`async-fn-param-spawn-held`; a settled spawn is
-  freed since 2026-11-30), or stores it (repro 2 from the callee's side).
+  freed since 2026-11-30), or stores it in a global or a vec (repro 2 from
+  the callee's side; a callee that stores it in the struct it returns hands
+  it to that struct since 2026-11-30, above).
 
 **Checked for the move:** every fixture's closure frees, emitted against the
 previous commit, changed only in `closure-in-escaping-struct-kept`.
@@ -596,22 +884,25 @@ its `let` into whatever it escapes to.
 
 1. ~~**Move a closure into the struct that takes it.**~~ Done for the
    adjacent-binding shape and, since 2026-11-30, for the struct the `let`
-   returns (above). Other arguments that are calls are
-   accepted when proven pure (2026-11-30, `rt_expr_is_pure`). It could widen
-   to a constructor further down the `let`, which needs the same "nothing
-   between could perform" answer for every binding in between. A conditional
-   constructor would then leak on the branch not taken. A "cannot perform"
-   walk weaker than purity would also let a call that prints through. It
-   would have to keep inline C out, since `call/cc` is inline C.
+   returns and for a constructor anywhere the lambda's one mention is
+   evaluated exactly once (`fnfield_decide_far_move`, above). Other
+   arguments that are calls are accepted when proven pure (2026-11-30,
+   `rt_expr_is_pure`). Left: a constructor per branch of an `if` or `match`
+   (each branch would need its own destination, and a branch that builds
+   none would leak). A "cannot perform" walk weaker than purity would also
+   let a call that prints through. It would have to keep inline C out,
+   since `call/cc` is inline C.
 2. ~~**Let a lambda's env own a struct it captures.**~~ Done (above) for a
    capture bound right before the lambda. A `^mut` cell is owned by the
    returned lambda that captures it, or, since 2026-11-30, by the first of
-   the lambdas in the returned struct that capture it. Any other cell's
-   owner is the cell machinery (mut-cell-is-never-freed), which frees a cell
-   only when every capturing lambda dies in its scope. Two lambdas that live
-   apart -- one returned, one stored -- would need a counted cell.
+   the lambdas in the returned struct that capture it, or by its one
+   capturing lambda wherever that goes. Any other cell's owner is the cell
+   machinery (mut-cell-is-never-freed), which frees a cell only when every
+   capturing lambda dies in its scope. Two lambdas that live apart -- one
+   returned, one stored -- would need a counted cell.
 3. A closure stored in a vec or a global (repro 2) needs the container to
    own its elements, which is a container-ownership question, not this one.
+   Planned: [owned-containers-plan](../upcoming/owned-containers-plan.md).
 4. A generic call's result (`(Holder (ident f))`): done (2026-11-30) for a
    callee whose body IS the type-variable parameter (`call_hands_back_arg`).
    A callee that may hand back either of two arguments (`(if c x y)`), or
@@ -672,3 +963,12 @@ its `let` into whatever it escapes to.
    this was first written for, are freed without it since 2026-11-30: their
    thunk settles. What still needs it is a spawn that can park or whose
    result may view a capture -- `async-fn-param-spawn-held`.)
+
+   **Done from the caller's side, 2026-11-30, for a callee that stores the
+   parameter in the struct it returns** (above). It needs no consume mask
+   and no convention: the callee is compiled as before, an indirect call of
+   it is the leak it was, and the caller decides alone, after the call,
+   with a run-time check that the result holds the env. That works because
+   the new owner is the call's own result. A callee that keeps the
+   parameter anywhere else (a spawned body, a global, a vec) has no result
+   to hand it to, and still needs the mask above.

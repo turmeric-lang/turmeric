@@ -1,0 +1,79 @@
+;; closure-stored-beyond-its-let-has-no-owner (a `^mut` cell and its one
+;; lambda): a cell captured by a lambda that leaves its `let` had an owner
+;; only when that lambda was the `let`'s result or sat in the struct the `let`
+;; returns.  Bound and handed on, or written as an argument, it leaked 8 B a
+;; call.  The env of a cell's ONLY capturing lambda now owns it wherever the
+;; lambda goes, when the lambda is built exactly once per cell and the cell is
+;; named nowhere else: whoever drops the env frees the cell.  Leak-checked.
+;;
+;; Covered: the lambda written at a constructor function's call, in the
+;; constructor the `let` returns, bound and moved into a struct further down,
+;; bound and handed to a constructor function, in a nested `let`; a lambda
+;; that stays in its `let` and one lent to a function that only calls it (the
+;; CPS path, whose reap freed the env and not the cell); 50 of each in a loop;
+;; and a struct built before a multi-shot perform.
+(defstruct Holder [run : (fn [int] int)  tag : int])
+(defeffect Pick [] : bool)
+(defn keep [h : Holder] : Holder h)
+(defn wrap [f : (fn [int] int)] : Holder (Holder f 1))
+(defn call3 [f : (fn [int] int)] : int (+ (f 1) (f 2) (f 3)))
+
+(defn acc-by-fn [start : int] : Holder
+  (let [^mut n start]
+    (wrap (fn [x : int] : int (do (set! n (+ n x)) n)))))
+(defn acc-by-ctor [start : int] : Holder
+  (let [^mut n start]
+    (Holder (fn [x : int] : int (do (set! n (+ n x)) n)) 2)))
+(defn acc-bound [start : int] : Holder
+  (let [^mut n start
+        f      (fn [x : int] : int (do (set! n (+ n x)) n))
+        t      (+ start 1)
+        h      (Holder f t)]
+    (keep h)))
+(defn acc-arg [start : int] : Holder
+  (let [^mut n start
+        f      (fn [x : int] : int (do (set! n (+ n x)) n))]
+    (wrap f)))
+(defn acc-nested [start : int] : Holder
+  (let [^mut n start]
+    (let [f (fn [x : int] : int (do (set! n (+ n x)) n))]
+      (keep (Holder f 5)))))
+(defn stays [start : int] : int
+  (let [^mut n start
+        f      (fn [x : int] : int (do (set! n (+ n x)) n))]
+    (call3 f)))
+(defn lent [start : int] : int
+  (let [^mut n start]
+    (call3 (fn [x : int] : int (do (set! n (+ n x)) n)))))
+(defn looped [k : int] : int
+  (let [^mut acc 0
+        ^mut i   0]
+    (while (< i k)
+      (let [j i
+            a (acc-by-fn j)
+            b (acc-bound j)]
+        (set! acc (+ acc ((.run a) 1) ((.run b) 2))))
+      (set! i (+ i 1)))
+    acc))
+(defn performing [k : int] : int
+  (let [h (acc-arg k)]
+    (if (perform (Pick)) ((.run h) 10) ((.run h) 20))))
+(defn handled [k : int] : int
+  (handle (performing k)
+    (Pick [] ^multishot r) (+ (resume r true) (resume r false))))
+(defn main [] : int
+  (let [a (acc-by-fn 1)
+        b (acc-by-ctor 2)
+        c (acc-bound 3)
+        d (acc-arg 4)
+        e (acc-nested 5)]
+    (println (+ ((.run a) 10) ((.run a) 10)))
+    (println (+ ((.run b) 10) ((.run b) 10)))
+    (println (+ ((.run c) 10) ((.run c) 10) (.tag c)))
+    (println (+ ((.run d) 10) ((.run d) 10)))
+    (println (+ ((.run e) 10) ((.run e) 10))))
+  (println (stays 1))
+  (println (lent 1))
+  (println (looped 50))
+  (println (handled 5))
+  0)

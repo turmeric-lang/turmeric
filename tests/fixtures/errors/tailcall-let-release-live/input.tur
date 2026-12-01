@@ -3,11 +3,14 @@
 ;; call keeps the `let` off the tail path.  Here the `^mut` cell `c` is freed
 ;; when the `let` ends (mut-cell-is-never-freed), and the closure that reads it
 ;; produces a `cstr` the backedge carries into the next iteration -- not a
-;; plain number, so the release is not provably dead by then.
+;; plain number, so the release is not provably dead by then.  The `let` reads
+;; `c` itself too: a cell named only by its one lambda is that lambda's env's
+;; to free, not the `let`'s (closure-stored-beyond-its-let-has-no-owner), and
+;; the refusal would then name the `fn`-typed binding instead.
 (defn spin [n : int s : cstr] : int
   (let [^mut c n]
     (let [g (fn [] : cstr (if (> c 0) "p" "z"))]
-      (if (= n 0) n ^tailcall (spin (- n 1) (g))))))
+      (if (= n 0) c ^tailcall (spin (- n 1) (g))))))
 
 (defn main [] : int
   (println (spin 10 "a"))

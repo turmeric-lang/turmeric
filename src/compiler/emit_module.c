@@ -1756,6 +1756,48 @@ bool ensure_fatbox_keep(EmitCtx *ctx) {
     return true;
 }
 
+/* closure-stored-beyond-its-let-has-no-owner (a parameter the callee's result
+ * takes over): the drop glue of a malloc'd { shim, fn, env } RE-PACK box, the
+ * fat handle EX_POLY_TO_FAT mints over a `(fn ...)` parameter's { env, fn }
+ * pair, when a constructor function stores it in a struct field
+ * (poly_to_fat_.field_sink).
+ *
+ * The box owns nothing when it is minted -- the env is the caller's -- and its
+ * header is otherwise NULL, which tur_closure_drop reads as "free the base".
+ * `__tur_polybox_drop` does exactly that, but as a NAMED header it also says
+ * what the box is: three slots, the env in slot 2.  That is what lets a caller
+ * who handed over a fresh lambda give its env to the box afterwards
+ * (`__tur_polybox_adopt`: the header becomes `__tur_polybox_drop_env`, which
+ * drops the env and then the box).  The adoption is checked at run time --
+ * the handle must be a re-pack box and must hold that very env -- so a struct
+ * that turned out not to hold the lambda adopts nothing: a leak, never a
+ * second free. */
+bool ensure_polybox(EmitCtx *ctx) {
+    if (!ctx || !ctx->thunk_typedefs) return false;
+    if (ctx->polybox_emitted) return true;
+    ctx->polybox_emitted = true;
+    buf_puts(ctx->thunk_typedefs,
+        "/* closure-stored-beyond-its-let-has-no-owner: a malloc'd { shim, fn, env }\n"
+        " * re-pack box.  It owns nothing (drop frees the box) until the caller that\n"
+        " * minted the env hands it over (adopt), after which it drops the env too. */\n"
+        "static void __tur_polybox_drop(void *__e) __attribute__((unused));\n"
+        "static void __tur_polybox_drop(void *__e) { free((void *)(((void **)__e) - 1)); }\n"
+        "static void __tur_polybox_drop_env(void *__e) __attribute__((unused));\n"
+        "static void __tur_polybox_drop_env(void *__e) {\n"
+        "    TUR_CLOSURE_DROP(((int64_t *)__e)[2]);\n"
+        "    free((void *)(((void **)__e) - 1));\n"
+        "}\n"
+        "static void __tur_polybox_adopt(int64_t __box, void *__env) __attribute__((unused));\n"
+        "static void __tur_polybox_adopt(int64_t __box, void *__env) {\n"
+        "    if (!__box || !__env) return;\n"
+        "    void (**__h)(void *) = ((void (**)(void *))(intptr_t)__box) - 1;\n"
+        "    if (*__h == __tur_polybox_drop &&\n"
+        "        (void *)(intptr_t)((int64_t *)(intptr_t)__box)[2] == __env)\n"
+        "        *__h = __tur_polybox_drop_env;\n"
+        "}\n");
+    return true;
+}
+
 /* Intern the box for `key`, writing its declaration, definition and fill the
  * first time.  `win_shim` is NULL for the single-shim form; otherwise the
  * dual-slot-0 form, where the preprocessor picks slot 0 (`win_shim` under
@@ -23608,6 +23650,9 @@ static int emit_program_inner(Buf *out, const Expr *program) {
     free(ctx.sum_pending_owned);
     for (uint32_t _i = 0; _i < ctx.n_clo_pending; _i++) free(ctx.clo_pending[_i]);
     free(ctx.clo_pending);
+    for (uint32_t _i = 0; _i < ctx.n_adopt_pending; _i++) free(ctx.adopt_pending[_i]);
+    free(ctx.adopt_pending);
+    free((void *)ctx.adopt_pending_call);
     free(ctx.last_closure_env_tmp);
     for (uint32_t _i = 0; _i < ctx.n_vsp_pending; _i++) free(ctx.vsp_pending[_i]);
     free(ctx.vsp_pending);
@@ -25753,6 +25798,9 @@ static int emit_implementation_inner(Buf *out, const char *module_name, const Ex
     free(ctx.sum_pending_owned);
     for (uint32_t _i = 0; _i < ctx.n_clo_pending; _i++) free(ctx.clo_pending[_i]);
     free(ctx.clo_pending);
+    for (uint32_t _i = 0; _i < ctx.n_adopt_pending; _i++) free(ctx.adopt_pending[_i]);
+    free(ctx.adopt_pending);
+    free((void *)ctx.adopt_pending_call);
     free(ctx.last_closure_env_tmp);
     for (uint32_t _i = 0; _i < ctx.n_vsp_pending; _i++) free(ctx.vsp_pending[_i]);
     free(ctx.vsp_pending);
