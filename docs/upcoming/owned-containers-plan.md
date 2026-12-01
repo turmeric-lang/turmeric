@@ -350,6 +350,13 @@ the flag forced on (a user experiments file enabling it for every fixture):
   snapshot moves because its map is now dropped. The leak-check gate forced
   on: 381 pass, 24 known, and the same 8 refused fixtures fail to build (no
   ASan error anywhere).
+- **With the parameter box and P7's first step (2026-12-01): the same 15
+  refused.** `r7rs-threads-stress` stays refused, now for the reason P7
+  leaves: its shared `(Map int any)` holds boxed values (TUR-E0722 says so).
+  Suite forced on: 4504 passed, 17 failed -- the 15 and the two as before.
+  The leak-check gate forced on: 383 pass, 25 known, the same 8 refused
+  fixtures fail to build, and no ASan error anywhere. Flag off: 4521 passed,
+  0 failed.
 - **Found by P6's probes:** an annotated fn-typed global initialised from a
   `let` that yields a capturing lambda segfaults at its first call, with or
   without the flag
