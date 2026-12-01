@@ -1,0 +1,4 @@
+TUR-E0719
+'items' is a `^mut` global that owns its Vec
+it is a parameter, which the caller still owns
+it is a global, which keeps it

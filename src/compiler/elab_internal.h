@@ -2580,6 +2580,10 @@ bool elab_owned_check_place_value(const Binding *g, const Expr *value);
 /* owned-containers-plan P6 (the parameter box): the box `a` puts a consumed
  * `(fn ...)` parameter in, where it is moved, owns the closure it wraps. */
 void elab_owned_box_takes_env(Expr *a);
+/* owned-containers-plan P7: a `set!` of a container place (R2's second
+ * order), and the counted `let` a stdlib macro wrote over one. */
+void elab_owned_note_container_set(Binding *g, Span at);
+Form *elab_owned_place_rewrite_let(Elab *e, Form *let_form);
 extern const Form *g_ov_place_tail_form;
 extern const Binding *g_ov_place_set_target;
 void owned_vec_infer_masks(Binding *b, Binding *const *params, uint32_t n_params,

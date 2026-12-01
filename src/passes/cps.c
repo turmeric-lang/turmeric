@@ -1887,6 +1887,14 @@ static bool cps_place_keeps(uint32_t wire, const CpsPlaceCtx *cx, bool warn) {
     }
     return false;
 }
+/* P7: a container place that is never reassigned needs no count -- nothing
+ * can free its container while a use runs -- so its uses' enter and leave
+ * name id 0.  (Every `set!` counts as a reassignment, top-level or not.) */
+static bool cps_place_counts(uint32_t wire) {
+    uint32_t id = wire > 256 ? wire - 256 : wire;
+    const Binding *g = owned_place_binding(id);
+    return !g || !g->owned_place_kind || g->owned_place_has_set;
+}
 static bool cps_place_call_is(const Expr *x, const char *nm, uint32_t n) {
     return x->kind == EX_CALL && !x->as.call_.fn_expr && x->as.call_.fn_binding &&
            x->as.call_.fn_binding->name &&
@@ -1904,8 +1912,14 @@ static void cps_place_finalize(Expr *x, const CpsPlaceCtx *cx) {
         }
     } else if (cps_place_call_is(x, "tur-owned-place-enter", 1) ||
                cps_place_call_is(x, "tur-owned-place-leave", 1)) {
-        if (x->as.call_.args[0]->as.i != 0 &&
-            cps_place_keeps((uint32_t)x->as.call_.args[0]->as.i, cx, false))
+        uint32_t wire = (uint32_t)x->as.call_.args[0]->as.i;
+        if (wire != 0 && (cps_place_keeps(wire, cx, false) || !cps_place_counts(wire)))
+            x->as.call_.args[0]->as.i = 0;
+    } else if (cps_place_call_is(x, "tur-owned-place-state", 1) ||
+               cps_place_call_is(x, "tur-owned-place-park", 2)) {
+        /* P7: a container place's `set!`.  State 0 keeps the old one. */
+        uint32_t wire = (uint32_t)x->as.call_.args[0]->as.i;
+        if (wire != 0 && cps_place_keeps(wire, cx, x->as.call_.n_args == 1))
             x->as.call_.args[0]->as.i = 0;
     }
     if (x->kind == EX_CLOSURE && x->as.closure_.closure && x->as.closure_.closure->fn)

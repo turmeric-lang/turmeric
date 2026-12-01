@@ -1,0 +1,61 @@
+;; owned-containers-plan P7 (--enable=owned-containers): a `^mut` global
+;; that holds a `Vec`, `MutableMap`, `Map` or `Set` whose elements own
+;; nothing owns it.  A `set!` frees the container it replaces -- deferred
+;; while a use that holds the old one is running: `sum-then-reset` is lent
+;; `items` and reassigns it mid-call, and `vec-set!` binds `items` before it
+;; evaluates a value that reassigns it.  The old Vec stays readable until
+;; that use is done, then it is freed.
+;;
+;; `(set! seen (map-assoc seen k v))` is the idiom this exists for: each
+;; persistent version shares structure with the next by count, so freeing
+;; the old one frees only what the new one does not share.
+;;
+;; Leak-checked: flag off, every replaced container leaks.
+
+(def ^mut items : (Vec int) (vec-new))
+(def ^mut seen : (Map int int) (map-new))
+(def ^mut counts : (MutableMap int int) (mutmap-new))
+(def ^mut tags : (Set int) (set-new))
+
+(defn total [v : (Vec int)] : int
+  (let [^mut i 0
+        ^mut s 0]
+    (while (< i (vec-len v))
+      (set! s (+ s (vec-get v i)))
+      (set! i (+ i 1)))
+    s))
+
+(defn reset-items [] : int
+  (set! items (vec-of 100 200))
+  0)
+
+(defn sum-then-reset [v : (Vec int)] : int
+  (let [before (vec-len v)]
+    (reset-items)
+    (+ before (vec-len v))))
+
+(defn remember [k : int] : nil
+  (set! seen (map-assoc seen k (* k k))))
+
+(defn main [] : int
+  (let [^mut i 0]
+    (while (< i 5)
+      (set! items (vec-of i (+ i 1) (+ i 2)))
+      (println (total items))
+      (remember i)
+      (set! i (+ i 1))))
+  (println (map-get seen 3))
+  (println (sum-then-reset items))
+  (println (total items))
+  (vec-set! items 0 (reset-items))
+  (println (total items))
+  (mutmap-set! counts (hash 1) 1 10)
+  (set! counts (:: (mutmap-new) (MutableMap int int)))
+  (mutmap-set! counts (hash 2) 2 20)
+  (println (mutmap-get counts (hash 2) 2))
+  (println (mutmap-len counts))
+  (set! tags (set-add tags (hash 4) 4))
+  (set! tags (set-add tags (hash 5) 5))
+  (set! tags (set-add tags (hash 4) 4))
+  (println (set-count tags))
+  0)

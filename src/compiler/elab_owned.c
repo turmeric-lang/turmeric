@@ -246,6 +246,14 @@ static uint32_t ov_identity_param(const Binding *fb) {
 static bool ov_mentions(const OvWalk *w, const Expr *x);
 extern const Binding *g_ov_place_set_target;
 bool elab_owned_check_place_value(const Binding *g, const Expr *value);
+static bool ov_container_place_def(Binding *b, const Expr *init, bool had_forward_refs);
+static bool ov_container_place_value_ok(const Binding *g, const Expr *value);
+static Form *ov_container_place_rewrite_set(Elab *e, const Form *call, const Binding *b);
+static Form *ov_container_place_rewrite_call(Elab *e, Form *call);
+static void ov_container_places_r2(const Expr *body, bool value_free);
+static const char *ov_kind_noun(OvKind k);
+static OvKind ov_container_place_kind(const Binding *b);
+static bool g_ov_any_container_place;
 
 /* Is `x` the handle: the local (or a local bound to it), or a call to an
  * identity function on it whose other arguments do not name it. */
@@ -1301,38 +1309,51 @@ static Form *ov_cform(Elab *e, const Binding *v, const char *field, Span span) {
     return form_list(a, span, items, 3);
 }
 
-static Expr *ov_drop_call(Elab *e, const Binding *v, const char *field, OvKind kind,
-                          bool closures, Span span) {
+/* The drop of the container `target` names (a Form, read once per use):
+ * what ov_drop_call elaborates, and what a P7 place's `set!` runs on the
+ * container it replaced. */
+static Form *ov_drop_form(Elab *e, Form *(*target)(Elab *, const void *, Span),
+                          const void *ud, OvKind kind, bool closures, Span span) {
     Arena *a = e->arena;
-    Form *f;
     if (kind == OC_MUTMAP) {
         /* `(mutmap-free-o m 1)`: bit 0 drops each value, a closure. */
         Form *items[3] = { form_sym(a, span, intern_cstr(e->st, "mutmap-free-o")),
-                           ov_cform(e, v, field, span), form_int(a, span, closures ? 1 : 0) };
-        f = form_list(a, span, items, 3);
-    } else if (kind != OC_VEC) {
-        const char *op = kind == OC_MAP ? "map-free" : "set-free";
-        Form *items[2] = { form_sym(a, span, intern_cstr(e->st, op)),
-                           ov_cform(e, v, field, span) };
-        f = form_list(a, span, items, 2);
-    } else {
-        Form *wide_items[2] = { form_sym(a, span, intern_cstr(e->st, "tur-vec-elem-wide?")),
-                                ov_cform(e, v, field, span) };
-        Form *rc_items[2] = { form_sym(a, span, intern_cstr(e->st, "tur-vec-elem-rc?")),
-                              ov_cform(e, v, field, span) };
-        Form *mul_items[3] = { form_sym(a, span, intern_cstr(e->st, "*")),
-                               form_int(a, span, 2),
-                               form_list(a, span, rc_items, 2) };
-        Form *add_items[4] = { form_sym(a, span, intern_cstr(e->st, "+")),
-                               form_list(a, span, wide_items, 2),
-                               form_list(a, span, mul_items, 3),
-                               /* bit 2: each slot is a closure the Vec owns */
-                               form_int(a, span, closures ? 4 : 0) };
-        Form *call_items[3] = { form_sym(a, span, intern_cstr(e->st, "vec-free-o")),
-                                ov_cform(e, v, field, span),
-                                form_list(a, span, add_items, 4) };
-        f = form_list(a, span, call_items, 3);
+                           target(e, ud, span), form_int(a, span, closures ? 1 : 0) };
+        return form_list(a, span, items, 3);
     }
+    if (kind != OC_VEC) {
+        const char *op = kind == OC_MAP ? "map-free" : "set-free";
+        Form *items[2] = { form_sym(a, span, intern_cstr(e->st, op)), target(e, ud, span) };
+        return form_list(a, span, items, 2);
+    }
+    Form *wide_items[2] = { form_sym(a, span, intern_cstr(e->st, "tur-vec-elem-wide?")),
+                            target(e, ud, span) };
+    Form *rc_items[2] = { form_sym(a, span, intern_cstr(e->st, "tur-vec-elem-rc?")),
+                          target(e, ud, span) };
+    Form *mul_items[3] = { form_sym(a, span, intern_cstr(e->st, "*")),
+                           form_int(a, span, 2),
+                           form_list(a, span, rc_items, 2) };
+    Form *add_items[4] = { form_sym(a, span, intern_cstr(e->st, "+")),
+                           form_list(a, span, wide_items, 2),
+                           form_list(a, span, mul_items, 3),
+                           /* bit 2: each slot is a closure the Vec owns */
+                           form_int(a, span, closures ? 4 : 0) };
+    Form *call_items[3] = { form_sym(a, span, intern_cstr(e->st, "vec-free-o")),
+                            target(e, ud, span),
+                            form_list(a, span, add_items, 4) };
+    return form_list(a, span, call_items, 3);
+}
+
+typedef struct { const Binding *v; const char *field; } OvCformUd;
+static Form *ov_cform_target(Elab *e, const void *ud, Span span) {
+    const OvCformUd *u = (const OvCformUd *)ud;
+    return ov_cform(e, u->v, u->field, span);
+}
+
+static Expr *ov_drop_call(Elab *e, const Binding *v, const char *field, OvKind kind,
+                          bool closures, Span span) {
+    OvCformUd ud = { v, field };
+    Form *f = ov_drop_form(e, ov_cform_target, &ud, kind, closures, span);
     /* Not the program's explicit free: it must not consume the binding the
      * name finds (a later one of the same let, when it shadows). */
     bool saved = g_ov_building_drop;
@@ -2075,7 +2096,7 @@ static bool ov_r2(const Expr *x, OvPos pos) {
             /* P6: a read of a place other than a call through it would
              * outlive the count that defers the place's drops. */
             const Binding *gb = x->as.var.binding;
-            if (pos == OVP_KEEP && gb && gb->owned_place_id) {
+            if (pos == OVP_KEEP && gb && gb->owned_place_id && !gb->owned_place_kind) {
                 if (g_ov_note_mode) return true;
                 diag_emit_with_code(DIAG_ERROR, x->span, TUR_E0720_ELEMENT_BORROW_KEPT,
                                     "'%s' is a `^mut` global that owns the closure it "
@@ -2213,6 +2234,8 @@ bool elab_owned_check_reads(Elab *e, Binding *fn, const Expr *body) {
     if (!g_opt_owned_containers || !body) return true;
     g_ov_cur_fn = fn && fn->name ? fn->name : e->current_fn_name;
     bool ok = ov_r2(body, OVP_KEEP);
+    /* P7: a container place is only lent. */
+    ov_container_places_r2(body, false);
     if (fn && ov_is_copier(fn->name)) fn->owned_copies_tyvar_elem = true;
     return ok;
 }
@@ -2263,6 +2286,13 @@ bool elab_owned_check_reads(Elab *e, Binding *fn, const Expr *body) {
 
 #define OV_MAX_PLACES 255
 static Binding *g_ov_places[OV_MAX_PLACES + 1];
+/* P7: the uses of a container place that do not lend it, recorded before
+ * its first `set!` (ov_place_note_keep). */
+#define OV_MAX_KEEPS 8
+static Span        g_ov_keep_at[OV_MAX_PLACES + 1][OV_MAX_KEEPS];
+static const char *g_ov_keep_what[OV_MAX_PLACES + 1][OV_MAX_KEEPS];
+static uint8_t     g_ov_n_keeps[OV_MAX_PLACES + 1];
+
 static bool     g_ov_place_warned[OV_MAX_PLACES + 1];
 static uint32_t g_ov_n_places;
 const Form *g_ov_place_tail_form;     /* the call a `^tailcall` annotates */
@@ -2285,6 +2315,7 @@ void owned_place_set_keeps(uint32_t id, bool keeps) {
 
 bool owned_place_drops(const Binding *b) {
     return g_opt_owned_containers && g_ov_place_decided && b && b->owned_place_id &&
+           !b->owned_place_kind &&
            b->owned_place_id <= g_ov_n_places && g_ov_places[b->owned_place_id] == b &&
            !g_ov_place_keeps[b->owned_place_id];
 }
@@ -2297,6 +2328,8 @@ bool owned_place_drops(const Binding *b) {
 bool elab_owned_check_container_global_set(const Binding *b, Span at) {
     if (!g_opt_owned_containers || !b || !b->is_global || b->deferred_init || b->is_dynvar)
         return true;
+    /* P7: a container place frees the one a `set!` replaces. */
+    if (b->owned_place_id && b->owned_place_kind) return true;
     Type val, key;
     memset(&val, 0, sizeof val);
     memset(&key, 0, sizeof key);
@@ -2304,24 +2337,33 @@ bool elab_owned_check_container_global_set(const Binding *b, Span at) {
     if (k == OC_NONE && !ov_struct_has_container(&b->type)) return true;
     experiment_warn_if_used("owned-containers");
     const char *nm = b->name ? b->name->name : "?";
+    /* Why this global is not a place (ov_container_place_kind, the def). */
+    const char *why =
+        k == OC_NONE ? "it is a struct that holds a container, which a `set!` does "
+                       "not free yet"
+        : ov_owning_type(&val) ? "its elements are closures, which a `set!` of the "
+                                 "global does not free yet"
+        : ov_container_place_kind(b) == OC_NONE
+            ? "its elements own something (a boxed key or value), which a `set!` "
+              "of the global does not free"
+            : "its initial value is not one it owns -- start it from a fresh "
+              "container (vec-new, map-new, ...)";
     if (k == OC_MAP || k == OC_SET)
         diag_emit_with_code(DIAG_ERROR, at, TUR_E0722_CONTAINER_GLOBAL_REASSIGNED,
                             "'%s' is a global that holds a %s, and a `set!` would leak "
-                            "the version it replaces (a global's container is not "
-                            "dropped on reassignment until owned-containers-plan P7); "
+                            "the version it replaces: %s (owned-containers-plan P7); "
                             "for now keep the versions in a local, where each is "
                             "dropped at scope exit, or hold a MutableMap and change it "
                             "with mutmap-set!",
-                            nm, k == OC_MAP ? "persistent Map" : "persistent Set");
+                            nm, k == OC_MAP ? "persistent Map" : "persistent Set", why);
     else
         diag_emit_with_code(DIAG_ERROR, at, TUR_E0722_CONTAINER_GLOBAL_REASSIGNED,
                             "'%s' is a global that holds %s, and a `set!` would leak "
-                            "the one it replaces (a global's container is not dropped "
-                            "on reassignment until owned-containers-plan P7); for now "
-                            "change it in place instead (vec-push!, vec-set!, "
+                            "the one it replaces: %s (owned-containers-plan P7); for "
+                            "now change it in place instead (vec-push!, vec-set!, "
                             "vec-drop-last!, mutmap-set!, mutmap-delete!)",
                             nm, k == OC_NONE ? "a struct with a container in it"
-                                : k == OC_VEC ? "a Vec" : "a MutableMap");
+                                : k == OC_VEC ? "a Vec" : "a MutableMap", why);
     return false;
 }
 
@@ -2332,6 +2374,8 @@ void elab_owned_reset_places(void) {
     memset(g_ov_place_keeps, 0, sizeof g_ov_place_keeps);
     g_ov_n_places = 0;
     g_ov_place_decided = false;
+    g_ov_any_container_place = false;
+    memset(g_ov_n_keeps, 0, sizeof g_ov_n_keeps);
 }
 
 const Binding *owned_place_binding(uint32_t id) {
@@ -2343,6 +2387,18 @@ void owned_place_warn_threads(uint32_t id) {
     const Binding *b = owned_place_binding(id);
     if (!b || g_ov_place_warned[id]) return;
     g_ov_place_warned[id] = true;
+    if (b->owned_place_kind) {
+        diag_emit_with_code(DIAG_WARNING, b->span, TUR_W0721_PLACE_NOT_DROPPED_THREADS,
+                            "'%s' is not freed when it is reassigned: the program can "
+                            "start threads, and another thread may be reading the "
+                            "%s a `set!` would free, so the old one leaks as before; "
+                            "if each thread can have its own, declare it "
+                            "`^thread-local` (owned-containers-plan P7; "
+                            "`tur explain TUR-W0721`)",
+                            b->name ? b->name->name : "?",
+                            ov_kind_noun((OvKind)b->owned_place_kind));
+        return;
+    }
     diag_emit_with_code(DIAG_WARNING, b->span, TUR_W0721_PLACE_NOT_DROPPED_THREADS,
                         "'%s' is not freed when it is reassigned: the program can "
                         "start threads, and another thread may be calling the "
@@ -2419,7 +2475,13 @@ void elab_owned_note_global_def(Elab *e, Binding *b, const Expr *init,
      * of a container, another place's closure). */
     g_ov_cur_fn = NULL;
     if (init) (void)ov_r2(init, OVP_KEEP);
-    if (!ov_place_candidate(b)) return;
+    if (init) ov_container_places_r2(init, false);
+    if (!ov_place_candidate(b)) {
+        /* P7: a global that holds a container. */
+        if (ov_container_place_def(b, init, had_forward_refs))
+            g_ov_any_container_place = true;
+        return;
+    }
     experiment_warn_if_used("owned-containers");
     if (init) {
         const char *why = ov_place_owner_refusal(init, 0);
@@ -2445,7 +2507,8 @@ Form *elab_owned_place_rewrite_call(Elab *e, Form *call) {
     const Form *head = call->as.list.items[0];
     if (!head || head->tag != F_SYM) return NULL;
     Binding *b = scope_lookup(e->scope, head->as.sym);
-    if (!b || !b->owned_place_id) return NULL;
+    if (!b || !b->owned_place_id || b->owned_place_kind)
+        return g_ov_any_container_place ? ov_container_place_rewrite_call(e, call) : NULL;
     if (call == g_ov_place_tail_form) {
         /* `^tailcall (G x)`: the leave would come after the call, so it
          * cannot be counted; the place keeps what it replaces. */
@@ -2484,6 +2547,7 @@ Form *elab_owned_place_rewrite_set(Elab *e, const Form *call, const Binding *b) 
         return NULL;
     const Form *v = call->as.list.items[2];
     if (v && v->tag == F_SYM && ov_sym_is(v->as.sym, "__ov_place_new")) return NULL;
+    if (b->owned_place_kind) return ov_container_place_rewrite_set(e, call, b);
     Arena *a = e->arena;
     Span sp = call->span;
     Form *gsym = form_sym(a, sp, b->name);
@@ -2510,6 +2574,7 @@ Form *elab_owned_place_rewrite_set(Elab *e, const Form *call, const Binding *b) 
  * walks (a parameter is then consumed, P4); anything else is checked here. */
 bool elab_owned_check_place_value(const Binding *g, const Expr *value) {
     if (!g_opt_owned_containers || !g || !value) return true;
+    if (g->owned_place_kind) return ov_container_place_value_ok(g, value);
     const Expr *pv = ov_peel_fn_arg(value);
     if (pv && pv->kind == EX_VAR && pv->as.var.binding && !pv->as.var.binding->is_global) {
         const Binding *vb = pv->as.var.binding;
@@ -2544,4 +2609,489 @@ bool elab_owned_check_place_value(const Binding *g, const Expr *value) {
     if (!why) return true;
     ov_place_refuse(value, g->name ? g->name->name : "?", why);
     return false;
+}
+
+/* ------------------------------------------------------------------------- *
+ * P7: a `^mut` global that holds a container is a place
+ * ------------------------------------------------------------------------- *
+ *
+ * `(def ^mut cache (map-new))` owns its container: a `set!` frees the one it
+ * replaces.  The first step covers a `Vec`, `MutableMap`, `Map` or `Set`
+ * whose elements own nothing (scalars, `cstr`, plain by-value structs; a
+ * map's or set's keys scalars), initialised fresh.  Elements that own
+ * something -- closures -- and a struct holding a container keep TUR-E0722
+ * until their reads are counted too.
+ *
+ * The free is deferred while a use that holds the old container runs
+ * Turmeric code (which may reassign the global): a call that lends it to a
+ * Turmeric function, and a stdlib macro's `let` that binds it before its
+ * later arguments run (`vec-set!` binds the Vec, then its value).  Both are
+ * counted with the place's enter and leave.  A `set!` then frees the old
+ * container now, or parks a thunk that frees it until the count is zero:
+ *
+ *   (set! g v)  =>  (let [__ov_place_new v
+ *                         __ov_place_old g]
+ *                     (set! g __ov_place_new)
+ *                     (let [__ov_place_s (tur-owned-place-state ID)]
+ *                       (when (= __ov_place_s 1) (FREE __ov_place_old))
+ *                       (when (= __ov_place_s 2)
+ *                         (tur-owned-place-park ID (fn [] (FREE __ov_place_old) 0)))))
+ *
+ * State 0 is "keep" -- the whole-program decision (cps_place_finalize)
+ * turned the place's drops off -- and the old container leaks, as before.
+ *
+ * R1: what a `set!` stores is an owner -- a fresh container, or a local,
+ * which is moved.  R2: the global is only lent.  Any other use -- returned,
+ * stored, bound by a `let` of the program's own, handed to a callee that
+ * keeps or frees it -- is refused once the global is also reassigned,
+ * whichever of the two the compiler meets second (TUR-E0720).  A global
+ * that is never reassigned is not restricted, and its uses are not counted
+ * (cps_place_finalize names id 0 for them). */
+
+static OvKind ov_container_place_kind(const Binding *b) {
+    if (!b || !b->is_global || !b->is_mut || b->is_atomic || b->is_dynvar ||
+        b->deferred_init)
+        return OC_NONE;
+    Type val, key;
+    memset(&val, 0, sizeof val);
+    memset(&key, 0, sizeof key);
+    OvKind k = ov_container_kind(&b->type, &val, &key);
+    if (k == OC_NONE || ov_owning_type(&val)) return OC_NONE;
+    bool closures = false;
+    OvKind k2 = OC_NONE;
+    if (!ov_drop_eligible(&b->type, &k2, &closures) || closures) return OC_NONE;
+    return k;
+}
+
+/* Called from elab_owned_note_global_def: make `b` a container place when
+ * it is one.  True when it is (or was already) a place of either kind. */
+static bool ov_container_place_def(Binding *b, const Expr *init, bool had_forward_refs) {
+    OvKind k = ov_container_place_kind(b);
+    if (k == OC_NONE || !init || !ov_fresh(init, 0)) return false;
+    if (g_ov_n_places >= OV_MAX_PLACES) return false;   /* no row: E0722 stays */
+    g_ov_places[++g_ov_n_places] = b;
+    b->owned_place_id = (uint16_t)g_ov_n_places;
+    b->owned_place_kind = (uint8_t)k;
+    if (had_forward_refs) b->owned_place_uncounted = true;
+    return true;
+}
+
+static const char *ov_kind_noun(OvKind k) {
+    switch (k) {
+        case OC_VEC:    return "Vec";
+        case OC_MUTMAP: return "MutableMap";
+        case OC_MAP:    return "Map";
+        case OC_SET:    return "Set";
+        default:        return "container";
+    }
+}
+
+/* R2's two orders: a use that does not lend the global, and a `set!` of it.
+ * Whichever is met second is refused -- each such use at its own place, so
+ * one compile names them all. */
+
+static void ov_place_keep_error(const Binding *g, Span at, const char *what) {
+    experiment_warn_if_used("owned-containers");
+    diag_emit_with_code(DIAG_ERROR, at, TUR_E0720_ELEMENT_BORROW_KEPT,
+                        "'%s' is a `^mut` global that owns its %s, and a `set!` of "
+                        "it frees the one it replaces, so it can only be lent here "
+                        "(to the container operations, or to a function that does "
+                        "not keep it); this use %s (owned-containers-plan P7)",
+                        g->name ? g->name->name : "?",
+                        ov_kind_noun((OvKind)g->owned_place_kind), what);
+    diag_emit(DIAG_NOTE, g->owned_place_set_at, "the `set!` is here");
+}
+
+static void ov_place_note_keep(Binding *g, Span at, const char *what) {
+    if (!g || !g->owned_place_kind) return;
+    if (g->owned_place_has_set) { ov_place_keep_error(g, at, what); return; }
+    uint32_t id = g->owned_place_id;
+    if (id > OV_MAX_PLACES) return;
+    g->owned_place_has_keep = true;
+    if (g_ov_n_keeps[id] < OV_MAX_KEEPS) {
+        g_ov_keep_at[id][g_ov_n_keeps[id]] = at;
+        g_ov_keep_what[id][g_ov_n_keeps[id]] = what;
+        g_ov_n_keeps[id]++;
+    }
+}
+
+void elab_owned_note_container_set(Binding *g, Span at) {
+    if (!g_opt_owned_containers || !g || !g->owned_place_kind) return;
+    experiment_warn_if_used("owned-containers");
+    if (!g->owned_place_has_set) {
+        g->owned_place_has_set = true;
+        g->owned_place_set_at = at;
+    }
+    uint32_t id = g->owned_place_id;
+    if (g->owned_place_has_keep && id <= OV_MAX_PLACES) {
+        for (uint32_t i = 0; i < g_ov_n_keeps[id]; i++)
+            ov_place_keep_error(g, g_ov_keep_at[id][i], g_ov_keep_what[id][i]);
+        g_ov_n_keeps[id] = 0;
+        g->owned_place_has_keep = false;
+    }
+}
+
+/* R1 for the value a container place's `set!` stores. */
+static bool ov_container_place_value_ok(const Binding *g, const Expr *value) {
+    const char *gn = g->name ? g->name->name : "?";
+    if (ov_fresh(value, 0)) return true;
+    const Expr *pv = ov_peel(value);
+    const char *why = "it is not a container this `set!` can own -- a fresh one "
+                      "(vec-new, map-assoc, ...) or a local, which is moved";
+    if (pv && pv->kind == EX_VAR && pv->as.var.binding) {
+        Binding *vb = pv->as.var.binding;
+        if (ov_sym_is(vb->name, "__ov_place_new")) return true;
+        if (vb->is_global)
+            why = "it is a global, which keeps it";
+        else if (vb->is_param)
+            why = "it is a parameter, which the caller still owns";
+        else if (vb->is_borrow)
+            why = "it is a borrowed view, owned elsewhere";
+        else {
+            vb->own_moved = true;
+            binding_mark_moved(vb, value->span);
+            return true;
+        }
+    }
+    experiment_warn_if_used("owned-containers");
+    diag_emit_with_code(DIAG_ERROR, value->span, TUR_E0719_OWN_ARG_NOT_AN_OWNER,
+                        "'%s' is a `^mut` global that owns its %s -- `set!` frees the "
+                        "one it replaces -- so its new value must be one it can own, "
+                        "but %s (owned-containers-plan P7)",
+                        gn, ov_kind_noun((OvKind)g->owned_place_kind), why);
+    return false;
+}
+
+static Form *ov_sym_target(Elab *e, const void *ud, Span span) {
+    return form_sym(e->arena, span, intern_cstr(e->st, (const char *)ud));
+}
+
+/* `(set! G v)` on a container place (see above). */
+static Form *ov_container_place_rewrite_set(Elab *e, const Form *call, const Binding *b) {
+    Arena *a = e->arena;
+    Span sp = call->span;
+    OvKind k = (OvKind)b->owned_place_kind;
+    Form *id = form_int(a, sp, ov_place_wire_id(b));
+    /* The new value is bound before the store, where nothing gives it the
+     * global's type: `(mutmap-new)` alone leaves K and V open.  Ascribe it. */
+    Form *nv = (Form *)call->as.list.items[2];
+    Form *tf = type_to_form(e, &b->type, sp);
+    if (tf) {
+        Form *asc_i[3] = { form_sym(a, nv->span, e->sym_ascribe), nv, tf };
+        nv = form_list(a, nv->span, asc_i, 3);
+    }
+    Form *binds_i[4] = { form_sym(a, sp, intern_cstr(e->st, "__ov_place_new")),
+                         nv,
+                         form_sym(a, sp, intern_cstr(e->st, "__ov_place_old")),
+                         form_sym(a, sp, b->name) };
+    Form *set_i[3] = { call->as.list.items[0], form_sym(a, sp, b->name),
+                       form_sym(a, sp, intern_cstr(e->st, "__ov_place_new")) };
+    Form *state_i[2] = { form_sym(a, sp, intern_cstr(e->st, "tur-owned-place-state")), id };
+    Form *sbind_i[2] = { form_sym(a, sp, intern_cstr(e->st, "__ov_place_s")),
+                         form_list(a, sp, state_i, 2) };
+    /* (when (= s 1) FREE) */
+    Form *eq1_i[3] = { form_sym(a, sp, intern_cstr(e->st, "=")),
+                       form_sym(a, sp, intern_cstr(e->st, "__ov_place_s")),
+                       form_int(a, sp, 1) };
+    Form *now_i[3] = { form_sym(a, sp, intern_cstr(e->st, "when")),
+                       form_list(a, sp, eq1_i, 3),
+                       ov_drop_form(e, ov_sym_target, "__ov_place_old", k, false, sp) };
+    /* (when (= s 2) (tur-owned-place-park ID (fn [] : int (do FREE 0)))) */
+    Form *eq2_i[3] = { form_sym(a, sp, intern_cstr(e->st, "=")),
+                       form_sym(a, sp, intern_cstr(e->st, "__ov_place_s")),
+                       form_int(a, sp, 2) };
+    Form *tdo_i[3] = { form_sym(a, sp, intern_cstr(e->st, "do")),
+                       ov_drop_form(e, ov_sym_target, "__ov_place_old", k, false, sp),
+                       form_int(a, sp, 0) };
+    Form *fn_i[3] = { form_sym(a, sp, intern_cstr(e->st, "fn")),
+                      form_vec(a, sp, NULL, 0),
+                      form_list(a, sp, tdo_i, 3) };
+    Form *park_i[3] = { form_sym(a, sp, intern_cstr(e->st, "tur-owned-place-park")),
+                        form_int(a, sp, ov_place_wire_id(b)),
+                        form_list(a, sp, fn_i, 3) };
+    Form *later_i[3] = { form_sym(a, sp, intern_cstr(e->st, "when")),
+                         form_list(a, sp, eq2_i, 3),
+                         form_list(a, sp, park_i, 3) };
+    Form *slet_i[4] = { form_sym(a, sp, intern_cstr(e->st, "let")),
+                        form_vec(a, sp, sbind_i, 2),
+                        form_list(a, sp, now_i, 3),
+                        form_list(a, sp, later_i, 3) };
+    Form *let_i[4] = { form_sym(a, sp, intern_cstr(e->st, "let")),
+                       form_vec(a, sp, binds_i, 4),
+                       form_list(a, sp, set_i, 3),
+                       form_list(a, sp, slet_i, 4) };
+    return form_list(a, sp, let_i, 4);
+}
+
+/* The container place a Form names: the bare symbol, or `(:: g T)`. */
+static Binding *ov_form_container_place(Elab *e, const Form *f) {
+    for (int guard = 0; f && guard < 4; guard++) {
+        if (f->tag == F_SYM) {
+            Binding *b = scope_lookup(e->scope, f->as.sym);
+            return (b && b->owned_place_id && b->owned_place_kind) ? b : NULL;
+        }
+        if (f->tag == F_LIST && f->as.list.len == 3 && f->as.list.items[0] &&
+            f->as.list.items[0]->tag == F_SYM && f->as.list.items[0]->as.sym == e->sym_ascribe) {
+            f = f->as.list.items[1];
+            continue;
+        }
+        return NULL;
+    }
+    return NULL;
+}
+
+/* Wrap `inner` so the places in `ids` count while it runs:
+ *   (do (enter a) (enter b) (defer (leave a) (leave b)) inner)
+ * The `do` is a scope, so the leaves run when `inner` is done -- after its
+ * value is computed, whatever its type, and on a `return` out of it. */
+static Form *ov_wrap_counted(Elab *e, Form *inner, const int64_t *ids, uint32_t n) {
+    Arena *a = e->arena;
+    Span sp = inner->span;
+    Form **do_i = (Form **)arena_alloc(a, (n + 3) * sizeof(Form *));
+    Form **def_i = (Form **)arena_alloc(a, (n + 1) * sizeof(Form *));
+    do_i[0] = form_sym(a, sp, intern_cstr(e->st, "do"));
+    def_i[0] = form_sym(a, sp, intern_cstr(e->st, "defer"));
+    for (uint32_t i = 0; i < n; i++) {
+        Form **en = (Form **)arena_alloc(a, 2 * sizeof(Form *));
+        en[0] = form_sym(a, sp, intern_cstr(e->st, "tur-owned-place-enter"));
+        en[1] = form_int(a, sp, ids[i]);
+        do_i[1 + i] = form_list(a, sp, en, 2);
+        Form **lv = (Form **)arena_alloc(a, 2 * sizeof(Form *));
+        lv[0] = form_sym(a, sp, intern_cstr(e->st, "tur-owned-place-leave"));
+        lv[1] = form_int(a, sp, ids[i]);
+        def_i[1 + i] = form_list(a, sp, lv, 2);
+    }
+    do_i[1 + n] = form_list(a, sp, def_i, n + 1);
+    do_i[2 + n] = inner;
+    return form_list(a, sp, do_i, n + 3);
+}
+
+/* Add `b`'s wire id to `ids` once. */
+static void ov_add_place_id(int64_t *ids, uint32_t *n, uint32_t cap, const Binding *b) {
+    int64_t w = ov_place_wire_id(b);
+    for (uint32_t i = 0; i < *n; i++) if (ids[i] == w) return;
+    if (*n < cap) ids[(*n)++] = w;
+}
+
+/* A call that holds a container place while Turmeric code runs: the place
+ * is an argument and the callee is a Turmeric function (or an inline-C one
+ * that takes a function), or a later argument is itself a call. */
+static Form *ov_container_place_rewrite_call(Elab *e, Form *call) {
+    if (call->as.list.len < 2) return NULL;
+    const Form *head = call->as.list.items[0];
+    Binding *fb = (head && head->tag == F_SYM) ? scope_lookup(e->scope, head->as.sym) : NULL;
+    /* A macro (no binding) expands to calls and `let`s, which count. */
+    if (!fb) return NULL;
+    bool runs_code = true;
+    if (fb->body_is_inline_c) {
+        runs_code = false;
+        if (fb->type.kind == TY_FN)
+            for (uint32_t i = 0; i < fb->type.as.fn.arity && !runs_code; i++) {
+                const Type *at = (fb->type.as.fn.arg_full_types &&
+                                  fb->type.as.fn.arg_full_types[i])
+                                     ? fb->type.as.fn.arg_full_types[i] : NULL;
+                if ((at && at->kind == TY_FN) ||
+                    (!at && fb->type.as.fn.arg_kinds[i] == TY_FN))
+                    runs_code = true;
+            }
+    } else if (ov_identity_param(fb)) {
+        runs_code = false;   /* tur-map-kcheck: its value is its argument */
+    }
+    int64_t ids[8];
+    uint32_t n = 0;
+    bool seen = false;
+    for (uint32_t i = 1; i < call->as.list.len; i++) {
+        const Form *a = call->as.list.items[i];
+        Binding *pb = ov_form_container_place(e, a);
+        if (pb) {
+            seen = true;
+            if (runs_code) ov_add_place_id(ids, &n, 8, pb);
+            else if (!ov_identity_param(fb) && i + 1 < call->as.list.len) {
+                /* A later argument that is a call runs after the read (an
+                 * address-of or an ascription runs nothing). */
+                for (uint32_t j = i + 1; j < call->as.list.len; j++) {
+                    const Form *f = call->as.list.items[j];
+                    if (!f || f->tag != F_LIST || f->as.list.len == 0) continue;
+                    const Form *h = f->as.list.items[0];
+                    if (h && h->tag == F_SYM && h->as.sym &&
+                        (strcmp(h->as.sym->name, "&") == 0 || h->as.sym == e->sym_ascribe))
+                        continue;
+                    ov_add_place_id(ids, &n, 8, pb);
+                    break;
+                }
+            }
+        }
+    }
+    if (!seen || n == 0) return NULL;
+    return ov_wrap_counted(e, call, ids, n);
+}
+
+/* A `let` a stdlib macro wrote (its locals are `__tur_` names) that binds a
+ * container place: counted for its scope, since its later bindings and its
+ * body run while the local holds the container.  A `let` of the program's
+ * own that binds one is R2's (it is refused once the global is reassigned). */
+Form *elab_owned_place_rewrite_let(Elab *e, Form *let_form) {
+    if (!g_opt_owned_containers || g_interpret_mode || !let_form ||
+        let_form->tag != F_LIST || let_form->as.list.len < 3 || let_form == g_ov_place_skip)
+        return NULL;
+    const Form *bv = let_form->as.list.items[1];
+    if (!bv || bv->tag != F_VEC) return NULL;
+    int64_t ids[8];
+    uint32_t n = 0;
+    for (uint32_t i = 0; i + 1 < bv->as.list.len; i += 2) {
+        const Form *nm = bv->as.list.items[i];
+        if (!nm || nm->tag != F_SYM || !nm->as.sym ||
+            strncmp(nm->as.sym->name, "__tur_", 6) != 0)
+            continue;
+        Binding *pb = ov_form_container_place(e, bv->as.list.items[i + 1]);
+        if (pb) ov_add_place_id(ids, &n, 8, pb);
+    }
+    if (n == 0) return NULL;
+    return ov_wrap_counted(e, let_form, ids, n);
+}
+
+/* ---- R2 for a container place: every use lends it ---- */
+
+typedef struct {
+    const Binding *alias[16];   /* `__tur_` macro locals bound to a place */
+    const Binding *of[16];      /* ...and the place each names */
+    uint32_t n;
+} OvGp;
+
+/* `(do (tur-owned-place-enter ID) ... (defer ...) X)`: ov_wrap_counted's. */
+static bool ov_counted_wrapper(const Expr *x) {
+    if (!x || x->kind != EX_DO || x->as.do_.n < 3) return false;
+    const Expr *c = ov_peel(x->as.do_.items[0]);
+    return c && c->kind == EX_CALL && !c->as.call_.fn_expr && c->as.call_.fn_binding &&
+           ov_sym_is(c->as.call_.fn_binding->name, "tur-owned-place-enter");
+}
+
+static const Binding *ov_gp_place(const OvGp *w, const Expr *x) {
+    x = ov_peel(x);
+    if (!x) return NULL;
+    if (x->kind == EX_VAR && x->as.var.binding) {
+        const Binding *b = x->as.var.binding;
+        if (b->owned_place_id && b->owned_place_kind) return b;
+        for (uint32_t i = 0; i < w->n; i++) if (w->alias[i] == b) return w->of[i];
+        return NULL;
+    }
+    if (x->kind == EX_CALL && !x->as.call_.fn_expr && !x->as.call_.ctor &&
+        call_dispatch_is_static(x)) {
+        uint32_t k = ov_identity_param(x->as.call_.fn_binding);
+        if (k && k - 1 < x->as.call_.n_args) return ov_gp_place(w, x->as.call_.args[k - 1]);
+    }
+    if (ov_counted_wrapper(x)) return ov_gp_place(w, x->as.do_.items[x->as.do_.n - 1]);
+    return NULL;
+}
+
+static void ov_gp_walk(OvGp *w, const Expr *x, bool value_free);
+
+typedef struct { OvGp *w; } OvGpVisit;
+static bool ov_gp_visit(const Expr *c, void *ud) {
+    ov_gp_walk(((OvGpVisit *)ud)->w, c, false);
+    return false;
+}
+
+static void ov_gp_walk(OvGp *w, const Expr *x, bool value_free) {
+    if (!x) return;
+    const Binding *g = ov_gp_place(w, x);
+    if (g) {
+        if (!value_free)
+            ov_place_note_keep((Binding *)g, x->span,
+                               "is returned, stored, or passed where it may be kept");
+        /* An identity call's other arguments still need checking. */
+        const Expr *p = ov_peel(x);
+        if (ov_counted_wrapper(p)) {
+            ov_gp_walk(w, p->as.do_.items[p->as.do_.n - 1], true);
+        } else if (p && p->kind == EX_CALL) {
+            for (uint32_t i = 0; i < p->as.call_.n_args; i++)
+                ov_gp_walk(w, p->as.call_.args[i], true);
+        }
+        return;
+    }
+    switch (x->kind) {
+        case EX_CALL: {
+            const Binding *fb = (!x->as.call_.fn_expr && call_dispatch_is_static(x))
+                                    ? x->as.call_.fn_binding : NULL;
+            if (x->as.call_.fn_expr) ov_gp_walk(w, x->as.call_.fn_expr, true);
+            for (uint32_t i = 0; i < x->as.call_.n_args; i++) {
+                const Expr *a = x->as.call_.args[i];
+                const Binding *ag = ov_gp_place(w, a);
+                if (ag) {
+                    if (!fb || x->as.call_.ctor || !ov_callee_lends(fb, i))
+                        ov_place_note_keep((Binding *)ag, a->span,
+                                           fb && ov_free_op_name(ov_fn_name(fb))
+                                               ? "frees it -- reassign it instead"
+                                               : "hands it to a callee that may keep it");
+                    ov_gp_walk(w, a, true);
+                    continue;
+                }
+                ov_gp_walk(w, a, false);
+            }
+            ov_gp_walk(w, x->as.call_.dict_arg, false);
+            return;
+        }
+        case EX_LET:
+        case EX_LETREC: {
+            uint32_t saved = w->n;
+            for (uint32_t i = 0; i < x->as.let_.n; i++) {
+                const Expr *init = x->as.let_.bindings[i].init;
+                const Binding *lb = x->as.let_.bindings[i].binding;
+                const Binding *ig = ov_gp_place(w, init);
+                if (ig && lb && lb->name) {
+                    const char *nm = lb->name->name;
+                    /* The place `set!` rewrite's own copy of the old value. */
+                    if (strcmp(nm, "__ov_place_old") == 0) continue;
+                    if (strncmp(nm, "__tur_", 6) == 0) {
+                        if (w->n < 16) { w->alias[w->n] = lb; w->of[w->n] = ig; w->n++; }
+                        ov_gp_walk(w, init, true);
+                        continue;
+                    }
+                    ov_place_note_keep((Binding *)ig, init->span,
+                                       "binds it with `let` -- use the global itself");
+                    ov_gp_walk(w, init, true);
+                    continue;
+                }
+                ov_gp_walk(w, init, false);
+            }
+            ov_gp_walk(w, x->as.let_.body, value_free);
+            w->n = saved;
+            return;
+        }
+        case EX_DO: {
+            uint32_t nv = ov_do_value_items(x);
+            for (uint32_t i = 0; i < x->as.do_.n; i++)
+                ov_gp_walk(w, x->as.do_.items[i], i + 1 == nv ? value_free : true);
+            return;
+        }
+        case EX_IF:
+            ov_gp_walk(w, x->as.if_.cond, true);
+            ov_gp_walk(w, x->as.if_.then_, value_free);
+            ov_gp_walk(w, x->as.if_.else_or_null, value_free);
+            return;
+        case EX_WHILE:
+            ov_gp_walk(w, x->as.while_.cond, true);
+            ov_gp_walk(w, x->as.while_.body, true);
+            return;
+        case EX_CLOSURE:
+            if (x->as.closure_.closure && x->as.closure_.closure->fn)
+                ov_gp_walk(w, x->as.closure_.closure->fn->body, false);
+            return;
+        case EX_FN:
+            if (x->as.fn_.fn) ov_gp_walk(w, x->as.fn_.fn->body, false);
+            return;
+        case EX_FN_DEF:
+            return;
+        default:
+            break;
+    }
+    OvGpVisit u = { w };
+    cps_visit_children(x, ov_gp_visit, &u);
+}
+
+static void ov_container_places_r2(const Expr *body, bool value_free) {
+    if (!g_ov_any_container_place || !body) return;
+    OvGp w;
+    memset(&w, 0, sizeof w);
+    ov_gp_walk(&w, body, value_free);
 }

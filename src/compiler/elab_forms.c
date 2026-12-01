@@ -3907,6 +3907,17 @@ Expr *elab_let(Elab *e, const Form *call) {
         call->as.list.items[2]->tag == F_VEC) {
         return elab_named_let(e, call);
     }
+    /* owned-containers-plan P7: a stdlib macro's `let` that binds a global
+     * container is counted for its scope (elab_owned_place_rewrite_let). */
+    if (g_opt_owned_containers) {
+        Form *rw = elab_owned_place_rewrite_let(e, (Form *)call);
+        if (rw) {
+            const Form *saved = elab_owned_place_skip_set(call);
+            Expr *r = elab_form(e, rw);
+            (void)elab_owned_place_skip_set(saved);
+            return r;
+        }
+    }
     Form *bindings_form = call->as.list.items[1];
     if (bindings_form->tag != F_VEC) {
         diag_emit(DIAG_ERROR, bindings_form->span,
@@ -8092,6 +8103,13 @@ Expr *elab_set(Elab *e, const Form *call) {
     /* owned-containers-plan P6: a `set!` of a place (a `^mut` global that
      * owns the closure it holds) drops the value it overwrites, deferred
      * while a call through the place runs. */
+    /* owned-containers-plan P7: R2 refuses a use that does not lend a
+     * container place once the place is also reassigned. */
+    if (g_opt_owned_containers && b->owned_place_kind && call->as.list.len == 3 &&
+        !(call->as.list.items[2] && call->as.list.items[2]->tag == F_SYM &&
+          call->as.list.items[2]->as.sym &&
+          strcmp(call->as.list.items[2]->as.sym->name, "__ov_place_new") == 0))
+        elab_owned_note_container_set(b, call->span);
     if (g_opt_owned_containers && b->owned_place_id) {
         Form *rw = elab_owned_place_rewrite_set(e, call, b);
         if (rw) {

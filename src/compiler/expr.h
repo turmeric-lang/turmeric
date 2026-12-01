@@ -1074,6 +1074,20 @@ struct Binding {
      * elaborated before its `def`), which turns its drops off. */
     uint16_t            owned_place_id;
     bool                owned_place_uncounted;
+    /* owned-containers-plan P7: a `^mut` global holding a container (its
+     * OvKind, 0 for a closure place) whose elements own nothing.  A `set!`
+     * frees the container it replaces, deferred while a use that lends it
+     * runs.  owned_place_nested_set: some `set!` of it is not a top-level
+     * form of its own, so it can run while a use is in flight and the uses
+     * must count.  owned_place_set_at / owned_place_keep_at: the first
+     * `set!` and the first use that does not lend it (R2), whichever comes
+     * second is refused. */
+    uint8_t             owned_place_kind;
+    bool                owned_place_nested_set;
+    bool                owned_place_has_set;
+    bool                owned_place_has_keep;
+    Span                owned_place_set_at;
+    Span                owned_place_keep_at;
     /* owned-containers-plan P4: this generic function hands a container's
      * element of type-variable type to a `^own` slot -- it copies an element
      * from one owner into another.  Harmless for a scalar `A`; for an owning

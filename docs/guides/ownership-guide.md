@@ -183,15 +183,26 @@ so far:
   not freed (TUR-W0721) -- unless the global is `^thread-local`: each thread
   then has its own value and calls only its own, so a `set!` frees what it
   replaces in any program, and a thread's exit frees its last value.
-- **A global that holds a container cannot be reassigned yet.** A `Vec`,
-  `MutableMap`, `Map` or `Set` in a global -- or a struct holding one -- is
-  not freed when a `set!` replaces it, so for now the flag refuses the `set!`
+- **A `^mut` global that holds a container owns it.** When it holds a
+  `Vec`, `MutableMap`, `Map` or `Set` whose elements own nothing (scalars,
+  `cstr`, plain structs; a map's or set's keys scalars) and starts from a
+  fresh one, a `set!` frees the container it replaces -- after any use that
+  holds the old one is done, so a function you lend the global to may
+  reassign it. `(set! seen (map-assoc seen k v))` keeps one version alive,
+  not all of them. What you store must be a container it can own, a fresh
+  one or a local (TUR-E0719), and once the global is reassigned anywhere it
+  can only be lent: returning it, storing it, binding it with your own
+  `let`, freeing it or handing it to a function that may keep it is
+  TUR-E0720 (use the global itself, or reassign it rather than free it). A
+  global that is never reassigned is not restricted. In a program that can
+  start threads the old one is not freed (TUR-W0721), unless the global is
+  `^thread-local`.
+- **Some globals that hold a container cannot be reassigned yet.** One
+  whose elements are closures, or a struct that holds a container, is not
+  freed when a `set!` replaces it, so for now the flag refuses the `set!`
   (TUR-E0722) rather than leak it. Change the container in place
-  (`vec-push!`, `vec-set!`, `mutmap-set!`, ...). A persistent `Map` or `Set`
-  makes a new version at every `map-assoc` or `set-add`: keep the versions in
-  a local, or hold a `MutableMap` instead. This is temporary: phase P7 of
-  the plan frees the old container on reassignment and lifts the refusal,
-  and the flag does not become the default before it does.
+  (`vec-push!`, `vec-set!`, `mutmap-set!`, ...). The rest of phase P7 of the
+  plan lifts this, and the flag does not become the default before it does.
 
 ## Reassigning an `rc<T>` binding with `set!`
 

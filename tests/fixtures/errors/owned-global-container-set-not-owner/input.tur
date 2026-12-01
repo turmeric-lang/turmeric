@@ -1,0 +1,18 @@
+;; owned-containers-plan P7, R1: a `set!` of a global that owns its
+;; container frees the one it replaces, so what it stores must be a
+;; container it can own -- a fresh one, or a local, which is moved.
+;; Another global keeps its own, and a parameter's caller still owns it.
+
+(def ^mut items : (Vec int) (vec-new))
+(def ^mut spare : (Vec int) (vec-new))
+
+(defn take-over [p : (Vec int)] : nil
+  (set! items p))
+
+(defn swap-in [] : nil
+  (set! items spare))
+
+(defn main [] : int
+  (take-over (vec-new))
+  (swap-in)
+  0)

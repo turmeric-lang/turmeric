@@ -1,0 +1,2 @@
+docs/upcoming/owned-containers-plan.md
+P7: a global in a program that can start threads keeps what set! replaces (TUR-W0721), and a thread-local container global is not freed at thread exit.
