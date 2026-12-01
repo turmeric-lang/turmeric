@@ -513,8 +513,9 @@ static const ExperimentDescriptor EXPERIMENTS[] = {
      * refused sites before graduation.  Prototype: built so far are P1 (a
      * non-escaping `Vec` local is dropped at scope exit), R3's early drop
      * (`vec-free` consumes the local) and R1 for closures (a `^own` push
-     * moves the value in, TUR-E0719 refuses what the caller cannot give up);
-     * the element drop waits for R2 and the generic push (P3, P4). */
+     * moves the value in, TUR-E0719 refuses what the caller cannot give up)
+     * and R2 for closures (a read borrows, TUR-E0720); the element drop
+     * waits for the generic push (P4). */
     { "owned-containers",
       "a container owns its elements: a push moves the value in, a read borrows, a container local is dropped at scope exit",
       "docs/upcoming/owned-containers-plan.md",

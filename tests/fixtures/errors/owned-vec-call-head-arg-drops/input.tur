@@ -1,0 +1,10 @@
+;; owned-containers-plan R2: in `((vec-get v 0) arg)` the argument runs
+;; after the read, so it may not drop or replace v's elements (TUR-E0720).
+
+(defn main [] : int
+  (let [k 5
+        v : (Vec (fn [int] int)) (vec-new)]
+    (vec-push! v (fn [x : int] : int (+ x k)))
+    (vec-push! v (fn [x : int] : int (* x k)))
+    (println ((vec-get v 0) (do (vec-drop-last! v) 1))))
+  0)

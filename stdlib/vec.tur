@@ -647,3 +647,57 @@
   (eq? [x y]
     (and (= (vec-len (:: x (Vec A))) (vec-len (:: y (Vec A))))
       (vec-eq-loop (:: x (Vec A)) (:: y (Vec A)) 0 (vec-len (:: x (Vec A)))))))
+;;; vec-replace! -- store a new element at index i and hand back the old one.
+;;;
+;;; The replace half of owned-containers-plan R2: a read borrows, so the way
+;;; to KEEP an element is to take it out.  The old element's ownership moves
+;;; to the caller (nothing is freed); the new one is taken `^own`.  Like
+;;; vec-pop!, a wide by-value element comes back as its box pointer, which an
+;;; ascription deref-copies and then leaks -- the take is for closures and
+;;; single-word elements.  Panics when i is out of bounds.
+;;;
+;;; Parameters:
+;;;   v   -- Vec[A] pointer
+;;;   i   -- zero-based index
+;;;   val -- the new element (`^own`: see vec-push!)
+;;;
+;;; Returns:
+;;;   The element that was at index i.
+;;;
+;;; Example:
+;;;   (let [old (vec-replace! handlers 0 new-handler)]
+;;;     (old req))
+;;;
+;;; Since: owned-containers-plan P3
+(defn vec-replace! [A] [v : (Vec A) i : int ^own val : A] : A
+  (let [old (vec-get v i)]
+    (vec-set-o! v i val 0)
+    old))
+;;; vec-remove! -- remove the element at index i and hand it back.
+;;;
+;;; The take half of owned-containers-plan R2: the element's ownership moves
+;;; to the caller, and the elements after it shift down one place.  As with
+;;; vec-pop!, a wide by-value element comes back as its box pointer.  Panics
+;;; when i is out of bounds.
+;;;
+;;; Parameters:
+;;;   v -- Vec[A] pointer
+;;;   i -- zero-based index
+;;;
+;;; Returns:
+;;;   The element that was at index i.
+;;;
+;;; Example:
+;;;   (let [h (vec-remove! handlers 2)]
+;;;     (h req))
+;;;
+;;; Since: owned-containers-plan P3
+(defn vec-remove! [A] [v : (Vec A) i : int] : A
+  (let [old (vec-get v i)
+        n   (vec-len v)
+        ^mut j i]
+    (while (< j (- n 1))
+      (vec-set-o! v j (vec-get v (+ j 1)) 0)
+      (set! j (+ j 1)))
+    (vec-drop-last-o! v 0)
+    old))

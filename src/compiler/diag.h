@@ -562,6 +562,11 @@ typedef enum DiagCode {
      * is not an owner the caller can give up: a parameter the caller's caller
      * still owns, a global, another container's element. */
     TUR_E0719_OWN_ARG_NOT_AN_OWNER,
+    /* owned-containers-plan R2 (--enable=owned-containers): a read out of a
+     * container that owns its elements is a BORROW, kept somewhere that
+     * outlives the container's hold, or used after the element was dropped
+     * or replaced. */
+    TUR_E0720_ELEMENT_BORROW_KEPT,
 } DiagCode;
 
 typedef enum DiagLevel {

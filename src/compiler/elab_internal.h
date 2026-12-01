@@ -2566,6 +2566,8 @@ bool owned_vec_elem_owns_nothing(const Type *vec_type);
 bool owned_vec_init_is_fresh(const Expr *init);
 void elab_owned_note_explicit_free(Elab *e, const Symbol *macro_name, const Form *call);
 bool elab_owned_check_own_args(Elab *e, Expr *call_expr, const Binding *fn_binding);
+void elab_owned_note_let_init(Binding *b, const Expr *init);
+bool elab_owned_check_reads(Elab *e, const Expr *body);
 void owned_vec_infer_masks(Binding *b, Binding *const *params, uint32_t n_params,
                            const Expr *body);
 Expr *elab_owned_container_scope_drops(Elab *e, LetBinding *binds, uint32_t n_binds,

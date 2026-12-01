@@ -1,0 +1,11 @@
+;; owned-containers-plan R2: a lambda capturing a borrowed read could be
+;; called after the container dropped the element (TUR-E0720).
+
+(defn main [] : int
+  (let [k 5
+        v : (Vec (fn [int] int)) (vec-new)]
+    (vec-push! v (fn [x : int] : int (+ x k)))
+    (let [g (vec-get v 0)
+          h (fn [y : int] : int (g y))]
+      (h 1)))
+  0)

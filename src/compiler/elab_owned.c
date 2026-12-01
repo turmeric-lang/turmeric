@@ -148,6 +148,21 @@ static const char *ov_fn_name(const Binding *fb) {
     return (fb && fb->name) ? fb->name->name : NULL;
 }
 
+/* The operations that hand an element's ownership OUT of a Vec. */
+static bool ov_take_op_name(const char *nm) {
+    return nm && (strcmp(nm, "vec-pop!") == 0 || strcmp(nm, "vec-remove!") == 0 ||
+                  strcmp(nm, "vec-replace!") == 0);
+}
+
+/* The operations that drop or replace an element already in a Vec (the
+ * internal `-o` helpers are what vec-set! / vec-drop-last! / vec-free expand
+ * to). */
+static bool ov_drop_op_name(const char *nm) {
+    return nm && (ov_take_op_name(nm) || strcmp(nm, "vec-set-o!") == 0 ||
+                  strcmp(nm, "vec-drop-last-o!") == 0 ||
+                  strcmp(nm, "vec-free-o") == 0);
+}
+
 /* Does the static callee `fb` keep nothing of argument `i`?  An inline-C
  * body is taken at its frame's word (`#reads` / `#writes` name the
  * parameter); a Turmeric body at its inferred mask.  `vec-free-o` frees what
@@ -521,6 +536,7 @@ static bool ov_param_candidate(const Binding *p) {
 }
 
 static bool owned_infer_returns_fresh_fn(const Binding *b, const Expr *body);
+static bool ov_may_drop_elems(const Binding *c, const Expr *x);
 
 void owned_vec_infer_masks(Binding *b, Binding *const *params, uint32_t n_params,
                            const Expr *body) {
@@ -528,8 +544,22 @@ void owned_vec_infer_masks(Binding *b, Binding *const *params, uint32_t n_params
     b->owned_vec_nonretain_mask = 0;
     b->owned_vec_returns_fresh = false;
     b->owned_returns_fresh_fn = false;
+    b->owned_vec_keeps_elems_mask = 0;
     if (!g_opt_owned_containers || !body || b->body_is_inline_c) return;
     b->owned_returns_fresh_fn = owned_infer_returns_fresh_fn(b, body);
+    {
+        uint32_t k = 0, kp;
+        for (uint32_t i = 0; i < n_params && i < 32; i++)
+            if (params[i] && ov_type_is_vec(&params[i]->type, NULL)) k |= 1u << i;
+        do {
+            kp = k;
+            b->owned_vec_keeps_elems_mask = k;
+            for (uint32_t i = 0; i < n_params && i < 32; i++)
+                if ((k & (1u << i)) && ov_may_drop_elems(params[i], body))
+                    k &= ~(1u << i);
+        } while (k != kp);
+        b->owned_vec_keeps_elems_mask = k;
+    }
     /* A greatest fixed point, as the other masks: a body that hands its
      * parameter to its own recursive call keeps the bit. */
     uint32_t m = 0;
@@ -598,6 +628,7 @@ static const Expr *ov_peel_fn_arg(const Expr *a) {
             case EX_ASCRIBE:     a = a->as.ascribe_.inner; break;
             case EX_FN_TO_FAT:   a = a->as.fn_to_fat_.inner; break;
             case EX_POLY_TO_FAT: a = a->as.poly_to_fat_.inner; break;
+            case EX_POLY_WRAP:   a = a->as.poly_wrap_.inner; break;
             default:             return a;
         }
     }
@@ -625,6 +656,10 @@ static const char *ov_own_arg_refusal(const Expr *a, Span at) {
                 return "it is a parameter, which the caller still owns";
             if (b->is_borrow)
                 return "it is a borrowed view, owned elsewhere";
+            if (b->owned_is_read)
+                return "it is a borrowed read of a container's element, which "
+                       "that container owns (take it out with vec-pop!, "
+                       "vec-remove! or vec-replace!)";
             b->own_moved = true;
             binding_mark_moved(b, at);
             return NULL;
@@ -635,6 +670,7 @@ static const char *ov_own_arg_refusal(const Expr *a, Span at) {
             const char *nm = fb && fb->name ? fb->name->name : NULL;
             if (nm && (strcmp(nm, "vec-get") == 0 || strcmp(nm, "vec-get-byval") == 0))
                 return "it is another container's element, which that container owns";
+            if (fb && fb->is_global && ov_take_op_name(nm)) return NULL;
             if (!fb || !fb->is_global)
                 return "it is the result of a call not known to return a fresh closure";
             if (fb->owned_returns_fresh_fn) return NULL;
@@ -720,7 +756,7 @@ static bool ov_fresh_fn(const Expr *x, int depth) {
             if (x->as.call_.fn_expr || x->as.call_.ctor) return false;
             const Binding *fb = x->as.call_.fn_binding;
             return fb && fb->is_global &&
-                   (fb->owned_returns_fresh_fn ||
+                   (fb->owned_returns_fresh_fn || ov_take_op_name(ov_fn_name(fb)) ||
                     (fb->returns_fresh_closure && !fb->fresh_closure_captured_params));
         }
         case EX_DO: {
@@ -903,4 +939,583 @@ Expr *elab_owned_container_scope_drops(Elab *e, LetBinding *binds, uint32_t n_bi
     body->as.do_.items = items;
     body->as.do_.n = n + n_drops;
     return body;
+}
+
+/* ------------------------------------------------------------------------- *
+ * R2: a read borrows
+ * ------------------------------------------------------------------------- *
+ *
+ * `vec-get` of an OWNING element -- a closure, for now -- hands out the
+ * element's own handle, usable while the container holds it.  So under the
+ * flag (elab_owned_check_reads, once per defn body, its lambdas included):
+ *
+ *   - the read may be called (`((vec-get v 0) x)`), bound by `let`, passed
+ *     to a parameter that only calls it (nonretain_param_mask, or ^borrow),
+ *     or discarded -- anything else keeps it: TUR-E0720;
+ *   - a `let`-bound read obeys the same rules through its name, and may not
+ *     be used after an operation that drops or replaces an element of the
+ *     container it was read from (evaluation order, both arms of a branch,
+ *     two turns of a loop);
+ *   - in `((vec-get v 0) args...)` the arguments, evaluated after the read,
+ *     may not drop or replace one of v's elements.
+ *
+ * "Drops or replaces" (ov_may_drop_elems): a call to vec-set!, vec-pop!,
+ * vec-drop-last!, vec-free, vec-remove! or vec-replace! on the container (or
+ * a local bound to it), the container handed to a callee that may do one
+ * (an inline-C callee other than a `#reads` frame or vec-push!, a Turmeric
+ * callee without the inferred owned_vec_keeps_elems_mask bit, an indirect
+ * callee), or a lambda that captures it.  A container that is not a local or
+ * a parameter -- a field, a global -- is P6's (a place the running code can
+ * reach); for it, only an explicit drop operation counts.
+ */
+
+static void ov_r2_report(const Expr *at, const char *what, const char *why) {
+    diag_emit_with_code(DIAG_ERROR, at->span, TUR_E0720_ELEMENT_BORROW_KEPT,
+                        "%s borrows a container's element, so it cannot be %s; "
+                        "take the element out with vec-pop!, vec-remove! or "
+                        "vec-replace!, or share it with rc<T>",
+                        what, why);
+}
+
+/* The container of a borrowed read `x` -- `(vec-get c i)` of an owning
+ * element, under the wrappers a function value read out of a type-variable
+ * slot gets -- or NULL when `x` is not one. */
+static const Expr *ov_read_container(const Expr *x) {
+    const Expr *p = ov_peel_fn_arg(x);
+    if (!p || p->kind != EX_CALL || p->as.call_.fn_expr || p->as.call_.n_args < 1)
+        return NULL;
+    const Binding *fb = p->as.call_.fn_binding;
+    const char *nm = ov_fn_name(fb);
+    if (!fb || !fb->is_global || !nm || strcmp(nm, "vec-get") != 0) return NULL;
+    if (!ov_owning_type(&x->type) && !ov_owning_type(&p->type)) return NULL;
+    return ov_peel(p->as.call_.args[0]);
+}
+
+/* The value positions of a `let` initialiser (through `if`, `match`, `do`
+ * and `let`): when at least one is a borrowed read and every other is an
+ * owner (a fresh closure, a named function), the local is a borrow --
+ * `(let [g (if c (vec-get v 0) zero)] ...)`.  Sets *cont to the container
+ * of the first read found (NULL is fine: an unknown container).  Returns
+ * 1 for a borrow, 0 for no read at all, -1 for a read mixed with a value
+ * that is neither. */
+static int ov_init_reads(const Expr *x, const Expr **cont, int depth) {
+    if (!x || depth > 32) return -1;
+    const Expr *c = ov_read_container(x);
+    if (c) {
+        if (!*cont) *cont = c;
+        return 1;
+    }
+    x = ov_peel_fn_arg(x);
+    if (!x) return -1;
+    switch (x->kind) {
+        case EX_IF: {
+            int a = ov_init_reads(x->as.if_.then_, cont, depth + 1);
+            int b = x->as.if_.else_or_null
+                        ? ov_init_reads(x->as.if_.else_or_null, cont, depth + 1) : 0;
+            if (a < 0 || b < 0) return -1;
+            return (a || b) ? 1 : 0;
+        }
+        case EX_MATCH: {
+            int any = 0;
+            for (uint32_t i = 0; i < x->as.match_.n_arms; i++) {
+                int r = ov_init_reads(x->as.match_.arms[i].body, cont, depth + 1);
+                if (r < 0) return -1;
+                any |= r;
+            }
+            return any;
+        }
+        case EX_DO: {
+            uint32_t n = ov_do_value_items(x);
+            return n ? ov_init_reads(x->as.do_.items[n - 1], cont, depth + 1) : 0;
+        }
+        case EX_LET:
+            return ov_init_reads(x->as.let_.body, cont, depth + 1);
+        default:
+            /* Not a read: fine when it is an owner (or not a closure at
+             * all); a mix with anything else is not something R2 can name. */
+            return 0;
+    }
+}
+
+/* The container a `let` local initialised from `init` borrows from, when it
+ * is a borrow (see ov_init_reads); *is_read says whether it is one. */
+static const Expr *ov_init_borrow(const Expr *init, bool *is_read) {
+    const Expr *cont = NULL;
+    int r = ov_init_reads(init, &cont, 0);
+    *is_read = (r == 1);
+    return cont;
+}
+
+static const Binding *ov_container_binding(const Expr *c) {
+    c = ov_peel(c);
+    if (!c || c->kind != EX_VAR || !c->as.var.binding) return NULL;
+    const Binding *b = c->as.var.binding;
+    return b->is_global ? NULL : b;
+}
+
+void elab_owned_note_let_init(Binding *b, const Expr *init) {
+    if (!g_opt_owned_containers || !b || !init) return;
+    bool is_read = false;
+    (void)ov_init_borrow(init, &is_read);
+    if (is_read) b->owned_is_read = true;
+}
+
+/* ---- does `x` drop or replace one of the elements of container `c`? ---- */
+
+static bool ov_call_drops_direct(OvWalk *w, const Expr *x) {
+    /* The call node itself, its arguments' own effects aside. */
+    if (x->as.call_.fn_expr) {
+        for (uint32_t i = 0; i < x->as.call_.n_args; i++)
+            if (ov_is_v_var(w, x->as.call_.args[i])) return true;
+        return false;
+    }
+    const Binding *fb = x->as.call_.fn_binding;
+    const char *nm = ov_fn_name(fb);
+    for (uint32_t i = 0; i < x->as.call_.n_args; i++) {
+        if (!ov_is_v_var(w, x->as.call_.args[i])) continue;
+        if (!fb) return true;
+        if (ov_drop_op_name(nm)) return true;
+        if (fb->body_is_inline_c) {
+            if (nm && strcmp(nm, "vec-push!") == 0) continue;
+            if (i < 64 && (fb->reads_params_mask & ((uint64_t)1 << i))) continue;
+            return true;
+        }
+        if (i < 32 && (fb->owned_vec_keeps_elems_mask & (1u << i))) continue;
+        /* A local closure called with the container may do anything. */
+        return true;
+    }
+    return false;
+}
+
+typedef struct { OvWalk *w; bool found; } OvDrop;
+static bool ov_drops_in(OvWalk *w, const Expr *x);
+static bool ov_drop_visit(const Expr *c, void *ud) {
+    OvDrop *u = (OvDrop *)ud;
+    if (ov_drops_in(u->w, c)) { u->found = true; return true; }
+    return false;
+}
+static bool ov_drops_in(OvWalk *w, const Expr *x) {
+    if (!x) return false;
+    switch (x->kind) {
+        case EX_CALL:
+            if (ov_call_drops_direct(w, x)) return true;
+            break;
+        case EX_CLOSURE: {
+            const struct Closure *c = x->as.closure_.closure;
+            if (!c) return true;
+            for (uint32_t i = 0; i < c->n_captures; i++)
+                if (ov_is_v(w, c->captures[i])) return true;
+            return false;
+        }
+        case EX_FN: case EX_FN_DEF: return false;
+        case EX_INLINE_C: return true;
+        case EX_LET:
+        case EX_LETREC: {
+            uint32_t saved = w->n_alias;
+            bool r = false;
+            for (uint32_t i = 0; !r && i < x->as.let_.n; i++) {
+                const Expr *init = x->as.let_.bindings[i].init;
+                const Binding *lb = x->as.let_.bindings[i].binding;
+                if (lb && ov_is_v_var(w, init) && w->n_alias < OV_MAX_ALIAS) {
+                    w->alias[w->n_alias++] = lb;
+                    continue;
+                }
+                r = ov_drops_in(w, init);
+            }
+            if (!r) r = ov_drops_in(w, x->as.let_.body);
+            w->n_alias = saved;
+            return r;
+        }
+        default:
+            break;
+    }
+    OvDrop u = { w, false };
+    cps_visit_children(x, ov_drop_visit, &u);
+    return u.found;
+}
+
+static bool ov_may_drop_elems(const Binding *c, const Expr *x) {
+    OvWalk w;
+    memset(&w, 0, sizeof w);
+    w.v = c;
+    return ov_drops_in(&w, x);
+}
+
+/* ---- a let-bound read: its uses, and the order against drops ---- */
+
+/* Is `x` a call through the borrow (`(g a)`)? */
+static bool ov_calls_through(const OvWalk *g, const Expr *x) {
+    return x && x->kind == EX_CALL && !x->as.call_.fn_expr &&
+           ov_is_v(g, x->as.call_.fn_binding);
+}
+
+/* May argument `i` of the static call `x` be a borrowed closure: the callee
+ * only calls that parameter, or borrows it. */
+static bool ov_arg_lends_fn(const Expr *x, uint32_t i) {
+    if (x->as.call_.fn_expr || i >= 32) return false;
+    const Binding *fb = x->as.call_.fn_binding;
+    if (!fb || !fb->is_global) return false;
+    if (fb->nonretain_param_mask & (1u << i)) return true;
+    const Type *ft = &fb->type;
+    return ft->kind == TY_FN && ft->as.fn.arg_flags && i < ft->as.fn.arity &&
+           FN_ARG_FLAG(ft->as.fn, i, FA_BORROW);
+}
+
+typedef struct { OvWalk *g; bool ok; } OvGVisit;
+static bool ov_g_visit(const Expr *c, void *ud);
+
+/* Every use of the borrow `g` in `x` keeps nothing: a call through it, an
+ * argument a callee lends, a discarded value.  Reports and returns false at
+ * the first that keeps it. */
+static bool ov_g_ok(OvWalk *g, const Expr *x, bool value_free) {
+    if (!x) return true;
+    switch (x->kind) {
+        case EX_VAR:
+            if (!ov_is_v(g, x->as.var.binding) || value_free) return true;
+            ov_r2_report(x, x->as.var.binding->name ? x->as.var.binding->name->name
+                                                    : "this value",
+                         "returned, stored or passed where it may be kept");
+            return false;
+        case EX_ASCRIBE: return ov_g_ok(g, x->as.ascribe_.inner, value_free);
+        case EX_FN_TO_FAT: return ov_g_ok(g, x->as.fn_to_fat_.inner, value_free);
+        case EX_POLY_TO_FAT: return ov_g_ok(g, x->as.poly_to_fat_.inner, value_free);
+        case EX_POLY_WRAP: return ov_g_ok(g, x->as.poly_wrap_.inner, value_free);
+        case EX_CLOSURE: {
+            const struct Closure *c = x->as.closure_.closure;
+            for (uint32_t i = 0; c && i < c->n_captures; i++)
+                if (ov_is_v(g, c->captures[i])) {
+                    ov_r2_report(x, c->captures[i]->name ? c->captures[i]->name->name
+                                                         : "this value",
+                                 "captured by a lambda");
+                    return false;
+                }
+            return true;
+        }
+        case EX_DO:
+            for (uint32_t i = 0; i < x->as.do_.n; i++)
+                if (!ov_g_ok(g, x->as.do_.items[i],
+                             i + 1 == x->as.do_.n ? value_free : true))
+                    return false;
+            return true;
+        case EX_LET:
+        case EX_LETREC: {
+            uint32_t saved = g->n_alias;
+            bool ok = true;
+            for (uint32_t i = 0; ok && i < x->as.let_.n; i++) {
+                const Expr *init = x->as.let_.bindings[i].init;
+                const Binding *lb = x->as.let_.bindings[i].binding;
+                if (x->kind == EX_LET && lb && ov_is_v_var(g, init)) {
+                    if (g->n_alias < OV_MAX_ALIAS) g->alias[g->n_alias++] = lb;
+                    ((Binding *)lb)->owned_is_read = true;
+                    continue;
+                }
+                ok = ov_g_ok(g, init, false);
+            }
+            if (ok) ok = ov_g_ok(g, x->as.let_.body, value_free);
+            g->n_alias = saved;
+            return ok;
+        }
+        case EX_IF:
+            return ov_g_ok(g, x->as.if_.cond, true) &&
+                   ov_g_ok(g, x->as.if_.then_, value_free) &&
+                   ov_g_ok(g, x->as.if_.else_or_null, value_free);
+        case EX_WHILE:
+            return ov_g_ok(g, x->as.while_.cond, true) &&
+                   ov_g_ok(g, x->as.while_.body, true);
+        case EX_CALL: {
+            if (x->as.call_.fn_expr && !ov_g_ok(g, x->as.call_.fn_expr, false))
+                return false;
+            for (uint32_t i = 0; i < x->as.call_.n_args; i++) {
+                const Expr *a = x->as.call_.args[i];
+                const Expr *pa = ov_peel_fn_arg(a);
+                if (pa && pa->kind == EX_VAR && ov_is_v(g, pa->as.var.binding) &&
+                    ov_arg_lends_fn(x, i))
+                    continue;
+                if (!ov_g_ok(g, a, false)) return false;
+            }
+            return ov_g_ok(g, x->as.call_.dict_arg, false);
+        }
+        default: break;
+    }
+    OvGVisit u = { g, true };
+    cps_visit_children(x, ov_g_visit, &u);
+    return u.ok;
+}
+static bool ov_g_visit(const Expr *c, void *ud) {
+    OvGVisit *u = (OvGVisit *)ud;
+    if (!ov_g_ok(u->g, c, false)) { u->ok = false; return true; }
+    return false;
+}
+
+/* Evaluation-order walk: is the borrow `g` used after an operation that drops
+ * or replaces an element of its container?  `c` is the container (a local or
+ * a parameter, with its own aliases), or NULL for one this cannot name, when
+ * only an explicit drop operation counts. */
+typedef struct {
+    OvWalk  g;          /* the borrow and the locals bound to it */
+    OvWalk  c;          /* the container and the locals bound to it */
+    bool    c_known;
+    bool    dropped;
+    bool    failed;
+} OvOrder;
+
+static bool ov_order_drops_here(OvOrder *o, const Expr *x) {
+    if (x->kind == EX_CALL) {
+        if (o->c_known) return ov_call_drops_direct(&o->c, x);
+        if (!x->as.call_.fn_expr && ov_drop_op_name(ov_fn_name(x->as.call_.fn_binding)))
+            return true;
+        return false;
+    }
+    if (x->kind == EX_CLOSURE && o->c_known) {
+        const struct Closure *cl = x->as.closure_.closure;
+        for (uint32_t i = 0; cl && i < cl->n_captures; i++)
+            if (ov_is_v(&o->c, cl->captures[i])) return true;
+    }
+    return false;
+}
+
+static void ov_order(OvOrder *o, const Expr *x);
+static bool ov_order_visit(const Expr *c, void *ud) {
+    OvOrder *o = (OvOrder *)ud;
+    ov_order(o, c);
+    return o->failed;
+}
+
+static void ov_order(OvOrder *o, const Expr *x) {
+    if (!x || o->failed) return;
+    if (o->dropped && x->kind == EX_VAR && ov_is_v(&o->g, x->as.var.binding)) {
+        const Binding *gb = x->as.var.binding;
+        ov_r2_report(x, gb->name ? gb->name->name : "this value",
+                     "used after its container dropped or replaced an element");
+        o->failed = true;
+        return;
+    }
+    switch (x->kind) {
+        case EX_IF: {
+            ov_order(o, x->as.if_.cond);
+            bool start = o->dropped;
+            ov_order(o, x->as.if_.then_);
+            bool d1 = o->dropped;
+            o->dropped = start;
+            ov_order(o, x->as.if_.else_or_null);
+            o->dropped = o->dropped || d1;
+            return;
+        }
+        case EX_MATCH: {
+            ov_order(o, x->as.match_.scrutinee);
+            bool start = o->dropped, any = start;
+            for (uint32_t i = 0; i < x->as.match_.n_arms && !o->failed; i++) {
+                o->dropped = start;
+                ov_order(o, x->as.match_.arms[i].guard);
+                ov_order(o, x->as.match_.arms[i].body);
+                any = any || o->dropped;
+            }
+            o->dropped = any;
+            return;
+        }
+        case EX_WHILE:
+            /* Two turns: a drop late in the body reaches a use early in it. */
+            for (int turn = 0; turn < 2 && !o->failed; turn++) {
+                ov_order(o, x->as.while_.cond);
+                ov_order(o, x->as.while_.body);
+            }
+            return;
+        case EX_LET:
+        case EX_LETREC: {
+            uint32_t sg = o->g.n_alias, sc = o->c.n_alias;
+            for (uint32_t i = 0; i < x->as.let_.n && !o->failed; i++) {
+                const Expr *init = x->as.let_.bindings[i].init;
+                const Binding *lb = x->as.let_.bindings[i].binding;
+                ov_order(o, init);
+                if (!lb) continue;
+                if (ov_is_v_var(&o->g, init) && o->g.n_alias < OV_MAX_ALIAS)
+                    o->g.alias[o->g.n_alias++] = lb;
+                else if (o->c_known && ov_is_v_var(&o->c, init) &&
+                         o->c.n_alias < OV_MAX_ALIAS)
+                    o->c.alias[o->c.n_alias++] = lb;
+            }
+            ov_order(o, x->as.let_.body);
+            o->g.n_alias = sg;
+            o->c.n_alias = sc;
+            return;
+        }
+        case EX_FN: case EX_FN_DEF:
+            return;
+        default:
+            break;
+    }
+    /* Operands first, in order, then the node's own effect: a call through
+     * the borrow happens after its arguments ran. */
+    cps_visit_children(x, ov_order_visit, o);
+    if (o->failed) return;
+    if (o->dropped && ov_calls_through(&o->g, x)) {
+        const Binding *gb = x->as.call_.fn_binding;
+        const bool hidden = gb && gb->name &&
+                            strncmp(gb->name->name, "__call_head", 11) == 0;
+        if (hidden)
+            diag_emit_with_code(DIAG_ERROR, x->span, TUR_E0720_ELEMENT_BORROW_KEPT,
+                "an argument of this call drops or replaces an element of the "
+                "container the call head was read from, and the arguments run "
+                "after the read; evaluate it before the call, or take the element "
+                "out with vec-pop!, vec-remove! or vec-replace!");
+        else
+            ov_r2_report(x, gb && gb->name ? gb->name->name : "this value",
+                         "used after its container dropped or replaced an element");
+        o->failed = true;
+        return;
+    }
+    if (ov_order_drops_here(o, x)) o->dropped = true;
+}
+
+/* A `let` binding `lb` bound to a read of container `cexpr`; `later` and
+ * `body` are its scope. */
+static bool ov_check_let_read(const Binding *lb, const Expr *cexpr,
+                              const Expr *const *later, uint32_t n_later,
+                              const Expr *body) {
+    OvWalk g;
+    memset(&g, 0, sizeof g);
+    g.v = lb;
+    for (uint32_t i = 0; i < n_later; i++)
+        if (!ov_g_ok(&g, later[i], false)) return false;
+    if (!ov_g_ok(&g, body, false)) return false;
+    OvOrder o;
+    memset(&o, 0, sizeof o);
+    o.g.v = lb;
+    const Binding *cb = ov_container_binding(cexpr);
+    o.c_known = cb != NULL;
+    o.c.v = cb;
+    for (uint32_t i = 0; i < n_later && !o.failed; i++) ov_order(&o, later[i]);
+    if (!o.failed) ov_order(&o, body);
+    return !o.failed;
+}
+
+/* ---- the walk over a body: where may a read stand? ---- */
+
+typedef enum { OVP_KEEP, OVP_FREE } OvPos;
+
+static bool ov_r2(const Expr *x, OvPos pos);
+typedef struct { bool ok; } OvR2Visit;
+static bool ov_r2_visit(const Expr *c, void *ud) {
+    OvR2Visit *u = (OvR2Visit *)ud;
+    if (!ov_r2(c, OVP_KEEP)) { u->ok = false; return true; }
+    return false;
+}
+
+static bool ov_r2_fn_body(const FnDef *fd) {
+    return !fd || ov_r2(fd->body, OVP_KEEP);
+}
+
+static bool ov_r2(const Expr *x, OvPos pos) {
+    if (!x) return true;
+    const Expr *cexpr = ov_read_container(x);
+    if (cexpr) {
+        if (pos == OVP_KEEP) {
+            ov_r2_report(x, "this `vec-get`", "returned, stored or passed where it may be kept");
+            return false;
+        }
+        const Expr *p = ov_peel_fn_arg(x);
+        for (uint32_t i = 0; i < p->as.call_.n_args; i++)
+            if (!ov_r2(p->as.call_.args[i], OVP_FREE)) return false;
+        return true;
+    }
+    switch (x->kind) {
+        case EX_ASCRIBE: return ov_r2(x->as.ascribe_.inner, pos);
+        case EX_FN_TO_FAT: return ov_r2(x->as.fn_to_fat_.inner, pos);
+        case EX_POLY_TO_FAT: return ov_r2(x->as.poly_to_fat_.inner, pos);
+        case EX_POLY_WRAP: return ov_r2(x->as.poly_wrap_.inner, pos);
+        case EX_DO:
+            for (uint32_t i = 0; i < x->as.do_.n; i++)
+                if (!ov_r2(x->as.do_.items[i], i + 1 == x->as.do_.n ? pos : OVP_FREE))
+                    return false;
+            return true;
+        case EX_IF:
+            return ov_r2(x->as.if_.cond, OVP_KEEP) &&
+                   ov_r2(x->as.if_.then_, pos) &&
+                   ov_r2(x->as.if_.else_or_null, pos);
+        case EX_MATCH:
+            if (!ov_r2(x->as.match_.scrutinee, OVP_KEEP)) return false;
+            for (uint32_t i = 0; i < x->as.match_.n_arms; i++)
+                if (!ov_r2(x->as.match_.arms[i].guard, OVP_KEEP) ||
+                    !ov_r2(x->as.match_.arms[i].body, pos))
+                    return false;
+            return true;
+        case EX_WHILE:
+            return ov_r2(x->as.while_.cond, OVP_KEEP) &&
+                   ov_r2(x->as.while_.body, OVP_FREE);
+        case EX_LET:
+        case EX_LETREC:
+            for (uint32_t i = 0; i < x->as.let_.n; i++) {
+                const Expr *init = x->as.let_.bindings[i].init;
+                const Binding *lb = x->as.let_.bindings[i].binding;
+                bool is_read = false;
+                const Expr *cx = (x->kind == EX_LET && lb) ? ov_init_borrow(init, &is_read)
+                                                           : NULL;
+                if (is_read) {
+                    if (!ov_r2(init, OVP_FREE)) return false;
+                    const Expr *later[64];
+                    uint32_t nl = 0;
+                    for (uint32_t j = i + 1; j < x->as.let_.n && nl < 64; j++)
+                        later[nl++] = x->as.let_.bindings[j].init;
+                    if (!ov_check_let_read(lb, cx, later, nl, x->as.let_.body))
+                        return false;
+                    continue;
+                }
+                if (!ov_r2(init, OVP_KEEP)) return false;
+            }
+            return ov_r2(x->as.let_.body, pos);
+        case EX_CALL: {
+            const Expr *head = x->as.call_.fn_expr;
+            const Expr *hc = head ? ov_read_container(head) : NULL;
+            if (head && !ov_r2(head, OVP_FREE)) return false;
+            if (hc) {
+                /* `((vec-get c i) args...)`: the arguments run after the read
+                 * and may not drop or replace c's elements. */
+                const Binding *cb = ov_container_binding(hc);
+                for (uint32_t i = 0; i < x->as.call_.n_args; i++) {
+                    const Expr *a = x->as.call_.args[i];
+                    bool drops;
+                    if (cb) {
+                        drops = ov_may_drop_elems(cb, a);
+                    } else {
+                        OvOrder o;
+                        memset(&o, 0, sizeof o);
+                        ov_order(&o, a);
+                        drops = o.dropped;
+                    }
+                    if (drops) {
+                        diag_emit_with_code(DIAG_ERROR, a->span,
+                            TUR_E0720_ELEMENT_BORROW_KEPT,
+                            "this argument drops or replaces an element of the "
+                            "container the call head borrowed from -- it runs after "
+                            "the read; evaluate it before the call, or take the "
+                            "element out with vec-pop!, vec-remove! or vec-replace!");
+                        return false;
+                    }
+                }
+            }
+            for (uint32_t i = 0; i < x->as.call_.n_args; i++) {
+                const Expr *a = x->as.call_.args[i];
+                bool lend = ov_read_container(a) && ov_arg_lends_fn(x, i);
+                if (!ov_r2(a, lend ? OVP_FREE : OVP_KEEP)) return false;
+            }
+            return ov_r2(x->as.call_.dict_arg, OVP_KEEP);
+        }
+        case EX_CLOSURE:
+            return ov_r2_fn_body(x->as.closure_.closure ? x->as.closure_.closure->fn : NULL);
+        case EX_FN:
+            return ov_r2_fn_body(x->as.fn_.fn);
+        case EX_FN_DEF:
+            return true;
+        default:
+            break;
+    }
+    OvR2Visit u = { true };
+    cps_visit_children(x, ov_r2_visit, &u);
+    return u.ok;
+}
+
+bool elab_owned_check_reads(Elab *e, const Expr *body) {
+    (void)e;
+    if (!g_opt_owned_containers || !body) return true;
+    return ov_r2(body, OVP_KEEP);
 }

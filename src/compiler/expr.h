@@ -448,6 +448,10 @@ struct Binding {
     /* owned-containers-plan R1: this local was moved into a `^own` slot, so a
      * loop body that does it is refused the way a Drop owner's move is. */
     bool          own_moved;
+    /* owned-containers-plan R2: this local is bound to a borrowed read of a
+     * container's owning element (`(let [g (vec-get v 0)] ...)`), so it is
+     * not an owner R1 can move into a `^own` slot. */
+    bool          owned_is_read;
     /* UT0: Uniqueness type -- whether this binding holds a unique value */
     bool          is_unique;
     /* UT0: whether the unique value has been consumed (moved/aliased) */
@@ -1045,6 +1049,10 @@ struct Binding {
      * than returns_fresh_closure, which is the env-free shape the scope-exit
      * free needs. */
     bool                owned_returns_fresh_fn;
+    /* owned-containers-plan R2: bit i set when parameter i -- a `(Vec A)` --
+     * never has an element dropped or replaced by this body, so a borrow of
+     * one of its elements a caller holds survives the call. */
+    uint32_t            owned_vec_keeps_elems_mask;
     /* owned-containers-plan P1: this function returns a fresh `(Vec A)` on
      * every path -- one it built and kept nowhere else -- so a let bound to a
      * call of it owns the container. */

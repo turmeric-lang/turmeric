@@ -1,0 +1,12 @@
+;; owned-containers-plan R2: a read that reaches a `let` through an `if` makes
+;; the local a borrow, so it may not be called after the free (TUR-E0720).
+
+(defn zero [x : int] : int (* x 100))
+(defn main [] : int
+  (let [k 5
+        v : (Vec (fn [int] int)) (vec-new)]
+    (vec-push! v (fn [x : int] : int (+ x k)))
+    (let [g (if (> k 0) (vec-get v 0) zero)]
+      (vec-free v)
+      (g 1)))
+  0)

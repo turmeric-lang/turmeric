@@ -5067,6 +5067,8 @@ Expr *elab_let(Elab *e, const Form *call) {
         /* What the scope-exit pass below will ask of this binding, recorded
          * now so a branch join inside the body can ask it too. */
         b->scope_drop_inst = binding_closure_drop_inst(e, b, init);
+        /* owned-containers-plan R2: a local bound to a borrowed read. */
+        elab_owned_note_let_init(b, init);
         /* fnfield-struct-binder-frees-borrowed-closure: decided now, before the
          * body, so a binder in the body initialised from this one can ask. */
         if (elab_byval_drop_adt(b->type))

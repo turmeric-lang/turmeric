@@ -7,10 +7,13 @@
 > and does not drop). R3's early drop is built too: `(vec-free v)` consumes
 > `v`. **P2 is half built**: `^own` parses, `vec-push!` and `vec-set!` take
 > their element `^own`, and R1 checks a closure handed to it (TUR-E0719, and
-> TUR-E0005 for a moved local used again). The element drop is not built: it
-> is only sound once R2's borrowed reads (P3) and the generic push (P4) are,
-> which is a change to the phase order (see P2 below). P3 onwards are not
-> started.
+> TUR-E0005 for a moved local used again). **P3 (R2) is built for closure
+> elements**: a `vec-get` read borrows (TUR-E0720 when it is kept, or used
+> after its element is dropped or replaced), and `vec-remove!` /
+> `vec-replace!` join `vec-pop!` as the ways to take an element out. The
+> element drop is not built: it is sound only once the generic push (P4) is
+> too, which is a change to the phase order (see P2 below). P4 onwards are
+> not started.
 >
 > Drafted 2026-11-30. Decided so far: the model (a
 > push moves the value in, a read borrows, a container local is dropped at
@@ -259,6 +262,12 @@ the flag forced on (a user experiments file enabling it for every fixture):
   These are lower bounds: elaboration can stop at a function's first error.
   Rerun after `owned_returns_fresh_fn` landed: the same 5 sites, all
   genuine (`unwrap` reads a closure its `Option` still owns).
+- **With R2 (P3), 2 more sites in 1 fixture**, both by design:
+  `vec-fn-element-bound-by-let`'s `first-of` returns `(vec-get v 0)` (an
+  accessor handing out a borrow), and it stores a read in a struct,
+  `(Holder h 1)`. turmeric-spices: still none. Adding `vec-remove!` and
+  `vec-replace!` to stdlib/vec.tur shifted the elaborator's internal name
+  counters, so every `expected.c` snapshot was regenerated with them.
 - **Found and fixed by the run:** P1's drop made a `^tailcall` that reads
   the Vec TUR-E0716 (now no drop there), and stdlib/markdown/block.tur's
   free-then-refill loop needed `set!` to revive a freed local.
@@ -389,9 +398,52 @@ Each phase lands with a leak-checked fixture for what it frees and an
    (`(vec-push! w (vec-get v i))` in a body over `A`, specialised to a
    closure, puts one handle in two containers, and R1 only sees concrete
    types). So the drop should land with P3's refusals and P4's generic
-   push, not before them.
+   push, not before them. (P3 is built; P4 is what is left.)
 4. **P3: R2.** Borrowed reads, the take and replace operations, and the
    refusals.
+
+   **Built 2026-12-01, for closure elements** (`elab_owned_check_reads`,
+   run once per `defn` body, its lambdas included):
+   - **Where a read may stand.** `(vec-get v i)` of a closure element may be
+     called (`((vec-get v 0) x)`), bound by `let`, passed to a parameter
+     that only calls it (`nonretain_param_mask`, or `^borrow`), or
+     discarded. Returned, stored (a struct field, a global), passed where it
+     may be kept, or the value of a block that is: TUR-E0720. A push of one
+     is R1's TUR-E0719, and so is a push of a `let`-bound read
+     (`Binding.owned_is_read`): it is a borrow, not an owner.
+   - **A `let`-bound read** -- the init a read, or an `if` / `match` /
+     block whose values are reads and owners (`(if c (vec-get v 0) zero)`) --
+     follows the same rules through its name and its aliases, may not be captured by a lambda, and may not be used after an
+     operation that drops or replaces an element of its container --
+     evaluation order, both arms of a branch, two turns of a loop
+     (`ov_order`). The call-head read is the same rule: the compiler binds
+     the head to a hidden local before evaluating the arguments, so
+     `((vec-get v 0) (do (vec-drop-last! v) 1))` is refused at the call.
+   - **"Drops or replaces"** (`ov_may_drop_elems`): `vec-set!`, `vec-pop!`,
+     `vec-drop-last!`, `vec-free`, `vec-remove!` or `vec-replace!` on the
+     container or a local bound to it; the container handed to an inline-C
+     callee other than a `#reads` frame or `vec-push!`, to a Turmeric callee
+     without the inferred `owned_vec_keeps_elems_mask` bit (a greatest fixed
+     point beside the other masks), or to an indirect callee; a lambda that
+     captures it. A push keeps every element (the buffer may move, the
+     handles do not), so a read survives one.
+   - **A container that is not a local or a parameter** -- a field, a
+     global -- is P6's: only an explicit drop operation on some container
+     counts for it here.
+   - **Take and replace.** `vec-remove!` (by index, shifting the rest down)
+     and `vec-replace!` (store a new element, hand back the old) join
+     `vec-pop!`; all three hand ownership to the caller, and R1 accepts their
+     results as owners. They are Turmeric over `vec-get` / `vec-set-o!` /
+     `vec-drop-last-o!`, so no new raw store joins the region-hook list and
+     the interpreter runs them as written.
+   - **Not covered yet**: a wide by-value element with a closure field (the
+     read is a copy that shares the closure) and generic code, where the
+     element is only an `A` (P4).
+   - Fixtures: `owned-vec-borrowed-reads` (the accepted uses, same output on
+     all three engines) and `errors/owned-vec-read-returned`,
+     `-read-used-after-free` (the example above), `-call-head-arg-drops`,
+     `-read-captured`, `-read-stored-in-struct`, `-read-pushed`,
+     `-read-used-across-loop`, `-read-through-if-used-after-free`.
 5. **P4: generic code.** `(defn add [A] [v : (Vec A) x : A] (vec-push! v x))`
    passes its `x` on. A type-variable parameter that is pushed is a consuming
    parameter of `add`, and its callers owe it an owner. The emitter

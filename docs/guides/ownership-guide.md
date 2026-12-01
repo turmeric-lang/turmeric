@@ -131,8 +131,14 @@ so far:
   calling or pushing it again is TUR-E0005, and so is pushing it once per loop
   turn). A parameter, a global or another container's element is refused with
   TUR-E0719: move a value you own, or share it with `rc<T>`. The container does
-  not yet drop its closure elements; that waits for the plan's borrowed reads
-  and generic push.
+  not yet drop its closure elements; that waits for the plan's generic push.
+- **A read borrows.** `(vec-get v i)` of a closure may be called -- directly,
+  `((vec-get v 0) x)`, or through a `let` -- or passed to a parameter that
+  only calls it. Returning it, storing it, capturing it in a lambda, or
+  calling it after `v` dropped or replaced that element (`vec-free`,
+  `vec-set!`, `vec-pop!`, ...) is TUR-E0720. To keep an element, take it out:
+  `vec-pop!`, `vec-remove!` (by index) and `vec-replace!` (store a new one,
+  get the old one back) hand you its ownership.
 
 ## Reassigning an `rc<T>` binding with `set!`
 

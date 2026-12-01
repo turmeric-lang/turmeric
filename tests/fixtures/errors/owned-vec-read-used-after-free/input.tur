@@ -1,0 +1,11 @@
+;; owned-containers-plan R2: `g` borrows v's element; `(vec-free v)` drops
+;; it, so calling `g` afterwards is refused (TUR-E0720) -- the plan's example.
+
+(defn main [] : int
+  (let [k 5
+        v : (Vec (fn [int] int)) (vec-new)]
+    (vec-push! v (fn [x : int] : int (+ x k)))
+    (let [g (vec-get v 0)]
+      (vec-free v)
+      (g 1)))
+  0)

@@ -471,6 +471,7 @@ const char *diag_code_to_string(DiagCode code) {
         case TUR_E0717_TYPE_DECL_KEYWORD_FLAG:     return "TUR-E0717";
         case TUR_E0718_ATTR_AFTER_NAME:            return "TUR-E0718";
         case TUR_E0719_OWN_ARG_NOT_AN_OWNER:       return "TUR-E0719";
+        case TUR_E0720_ELEMENT_BORROW_KEPT:        return "TUR-E0720";
         case TUR_E0400_CONTRACT_VIOLATED:          return "TUR-E0400";
         case TUR_E0401_POSTCOND_VIOLATED:          return "TUR-E0401";
         /* No `default:` -- a member added to the enum without a case is a
@@ -687,6 +688,7 @@ DiagCode diag_code_from_string(const char *s) {
     if (strcmp(s, "TUR-E0717") == 0) return TUR_E0717_TYPE_DECL_KEYWORD_FLAG;
     if (strcmp(s, "TUR-E0718") == 0) return TUR_E0718_ATTR_AFTER_NAME;
     if (strcmp(s, "TUR-E0719") == 0) return TUR_E0719_OWN_ARG_NOT_AN_OWNER;
+    if (strcmp(s, "TUR-E0720") == 0) return TUR_E0720_ELEMENT_BORROW_KEPT;
     if (strcmp(s, "TUR-E0400") == 0) return TUR_E0400_CONTRACT_VIOLATED;
     if (strcmp(s, "TUR-E0401") == 0) return TUR_E0401_POSTCOND_VIOLATED;
     return DIAG_CODE_NONE;
@@ -3682,6 +3684,34 @@ static const DiagExplanation diag_explanations_[] = {
       "Fix: move the value (create it here, or use the local once), or share it\n"
       "with `rc<T>`: make the element type `rc<(fn [int] int)>` and push each\n"
       "holder its own `(rc/clone r)`.  See docs/upcoming/owned-containers-plan.md.\n",
+    },
+    /* owned-containers-plan R2 */
+    { TUR_E0720_ELEMENT_BORROW_KEPT,
+      "TUR-E0720: a read out of a container borrows the element\n"
+      "\n"
+      "Under --enable=owned-containers a container owns its elements, so\n"
+      "`vec-get` of an element that owns memory -- a closure -- hands out a\n"
+      "BORROW: the element's own handle, usable while the container holds it.\n"
+      "\n"
+      "Allowed: call it, as `((vec-get v 0) x)` or through a `let`; pass it to a\n"
+      "parameter that only calls it.  Refused:\n"
+      "\n"
+      "  - keeping it: returning it, storing it (in a struct, a global, another\n"
+      "    container), passing it to a parameter that may keep it, capturing\n"
+      "    it in a lambda;\n"
+      "  - using it after the container dropped or replaced that element\n"
+      "    (`vec-free`, `vec-set!`, `vec-pop!`, `vec-drop-last!`, `vec-remove!`,\n"
+      "    `vec-replace!`, or a function that may do one of those);\n"
+      "  - in `((vec-get v 0) arg)`, an argument that drops or replaces it.\n"
+      "\n"
+      "Example triggering this error:\n"
+      "  (let [g (vec-get v 0)]\n"
+      "    (vec-free v)\n"
+      "    (g 1))            ; g was borrowed from v\n"
+      "\n"
+      "Fix: to keep an element, take it out -- `vec-pop!`, `vec-remove!` or\n"
+      "`vec-replace!` hand its ownership to you -- or share it with `rc<T>`.\n"
+      "See docs/upcoming/owned-containers-plan.md.\n",
     },
     { TUR_E0006_OPERATOR_LOOKUP_FAILED,
       "TUR-E0006: Operator lookup failed\n"

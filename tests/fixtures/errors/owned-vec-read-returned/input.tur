@@ -1,0 +1,6 @@
+;; owned-containers-plan R2: returning a read of a closure element hands out
+;; a borrow the container still owns (TUR-E0720).
+
+(defn first-of [v : (Vec (fn [int] int))] : (fn [int] int)
+  (vec-get v 0))
+(defn main [] : int 0)
