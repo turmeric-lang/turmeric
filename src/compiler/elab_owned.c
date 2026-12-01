@@ -2237,9 +2237,9 @@ bool owned_place_drops(const Binding *b) {
 }
 
 /* A `set!` of a global that holds a container (or a struct that holds one)
- * would leak the one it replaces: a global's container is not dropped yet
- * (plan P6, "Not yet"), so the flag refuses the reassignment instead
- * (TUR-E0722).  A Scheme-lowered global's internal `set!` is its first
+ * would leak the one it replaces: a global's container is not dropped on
+ * reassignment yet, so the flag refuses it instead (TUR-E0722).  A stopgap:
+ * plan P7 replaces the refusal with the drop.  A Scheme-lowered global's internal `set!` is its first
  * value, not a reassignment. */
 bool elab_owned_check_container_global_set(const Binding *b, Span at) {
     if (!g_opt_owned_containers || !b || !b->is_global || b->deferred_init || b->is_dynvar)
@@ -2255,17 +2255,18 @@ bool elab_owned_check_container_global_set(const Binding *b, Span at) {
         diag_emit_with_code(DIAG_ERROR, at, TUR_E0722_CONTAINER_GLOBAL_REASSIGNED,
                             "'%s' is a global that holds a %s, and a `set!` would leak "
                             "the version it replaces (a global's container is not "
-                            "dropped yet: owned-containers-plan P6); keep the versions "
-                            "in a local, where each is dropped at scope exit, or hold "
-                            "a MutableMap and change it with mutmap-set!",
+                            "dropped on reassignment until owned-containers-plan P7); "
+                            "for now keep the versions in a local, where each is "
+                            "dropped at scope exit, or hold a MutableMap and change it "
+                            "with mutmap-set!",
                             nm, k == OC_MAP ? "persistent Map" : "persistent Set");
     else
         diag_emit_with_code(DIAG_ERROR, at, TUR_E0722_CONTAINER_GLOBAL_REASSIGNED,
                             "'%s' is a global that holds %s, and a `set!` would leak "
                             "the one it replaces (a global's container is not dropped "
-                            "yet: owned-containers-plan P6); change it in place instead "
-                            "(vec-push!, vec-set!, vec-drop-last!, mutmap-set!, "
-                            "mutmap-delete!)",
+                            "on reassignment until owned-containers-plan P7); for now "
+                            "change it in place instead (vec-push!, vec-set!, "
+                            "vec-drop-last!, mutmap-set!, mutmap-delete!)",
                             nm, k == OC_NONE ? "a struct with a container in it"
                                 : k == OC_VEC ? "a Vec" : "a MutableMap");
     return false;

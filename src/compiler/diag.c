@@ -3752,7 +3752,9 @@ static const DiagExplanation diag_explanations_[] = {
       "freed when its owner is done with it.  A global that holds a Vec, a\n"
       "MutableMap, a Map or a Set -- or a struct that holds one -- is not freed\n"
       "yet when a `set!` gives it a new value, so the old container, and every\n"
-      "closure in it, would leak.  The flag refuses that rather than leak:\n"
+      "closure in it, would leak.  Until that drop is built\n"
+      "(owned-containers-plan P7), the flag refuses the reassignment rather\n"
+      "than leak:\n"
       "\n"
       "    (def ^mut pending : (Vec int) (vec-new))\n"
       "    (set! pending (fresh))      ; TUR-E0722\n"
@@ -3761,8 +3763,10 @@ static const DiagExplanation diag_explanations_[] = {
       "vec-drop-last!, mutmap-set!, mutmap-delete!).  A persistent Map or Set\n"
       "makes a new version at every map-assoc or set-add, so a global cannot\n"
       "follow it: keep the versions in a local, where each is dropped at scope\n"
-      "exit, or hold a MutableMap and change it with mutmap-set!.\n"
-      "See docs/upcoming/owned-containers-plan.md (P6).\n",
+      "exit, or hold a MutableMap and change it with mutmap-set!.  P7 lifts\n"
+      "this: a reassigned global's old container is then freed, as a local's\n"
+      "is at scope exit.\n"
+      "See docs/upcoming/owned-containers-plan.md (P6, P7).\n",
     },
     { TUR_E0006_OPERATOR_LOOKUP_FAILED,
       "TUR-E0006: Operator lookup failed\n"

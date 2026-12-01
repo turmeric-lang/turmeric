@@ -26,8 +26,9 @@
 > global runs, and kept (with TUR-W0721) in a program that can start a
 > thread. A `^thread-local` one drops in any program, each thread counting
 > its own calls, and a thread's exit drops its value. A `set!` of a global
-> holding a container is refused (TUR-E0722) rather than leaked; dropping
-> it, and an `rc`-shared container, are P6's open part.
+> holding a container is refused for now (TUR-E0722) rather than leaked;
+> **P7**, added 2026-12-01, replaces that refusal with the drop, and P8
+> (graduation) waits for it. An `rc`-shared container is P6's open part.
 >
 > Drafted 2026-11-30. Decided so far: the model (a
 > push moves the value in, a read borrows, a container local is dropped at
@@ -716,29 +717,29 @@ Each phase lands with a leak-checked fixture for what it frees and an
      destructor (`__tur_tl_block_free`, emitted) drops each thread-local
      place that drops. The main thread's value is still held at exit, as a
      plain global's is.
-   - **A global holding a container is refused, not dropped** (decided
-     2026-12-01: refuse rather than leak). A `set!` of a global that holds
-     a `Vec`, `MutableMap`, `Map` or `Set` -- or a struct that holds one --
-     is TUR-E0722 under the flag, since nothing drops the container it
-     replaces (`elab_owned_check_container_global_set`). Change it in
-     place; a persistent `Map` or `Set` keeps its versions in a local or
-     becomes a `MutableMap`. Its initial value and in-place changes are
-     unaffected, and a never-reassigned global is not a leak. Dropping on
-     reassignment instead is deferred: 2 fixtures and no spice reassign
-     such a global, and the drop would need every read of the global
-     counted, not only calls -- the stdlib's `vec-set!`, `vec-free` and
-     `vec-drop-last!` macros bind the container to a `let` first, and a
-     later argument of the same macro can run code that reassigns it.
-     Forced on, the two that reassign are `r7rs-threads-stress` (a
-     persistent `Map` updated with `map-assoc`) and
-     `owned-vec-local-dropped-kept`, whose "stored" case now pushes into
-     a global's `Vec` instead. Fixture: `errors/owned-global-container-set`.
+   - **A global holding a container is refused for now, not dropped**
+     (2026-12-01: refuse rather than leak, until P7 drops it). A `set!` of
+     a global that holds a `Vec`, `MutableMap`, `Map` or `Set` -- or a
+     struct that holds one -- is TUR-E0722 under the flag, since nothing
+     drops the container it replaces
+     (`elab_owned_check_container_global_set`). Change it in place; a
+     persistent `Map` or `Set` keeps its versions in a local or becomes a
+     `MutableMap`. Its initial value and in-place changes are unaffected,
+     and a never-reassigned global is not a leak. This is a stopgap, not
+     the design: a limit on what a global may hold is not something users
+     should have to accept, and P7 replaces it with the drop. Forced on,
+     the two fixtures that reassign such a global are
+     `r7rs-threads-stress` (a persistent `Map` updated with `map-assoc`)
+     and `owned-vec-local-dropped-kept`, whose "stored" case now pushes
+     into a global's `Vec` instead. No spice does. Fixture:
+     `errors/owned-global-container-set`.
    - **Not yet: an `rc`-shared container.** Nothing to refuse today: `deref`
      of an `rc` holding a `Vec` does not type-check, so no program shares
-     one (checked 2026-12-01). A closure stored
-     through a `defn` parameter is the parameter's non-owning box, so
-     dropping it leaves the closure (the same gap as a closure pushed into a
-     Vec through a parameter).
+     one (checked 2026-12-01).
+   - **Not yet: a closure stored through a `defn` parameter.** It reaches
+     the global inside the parameter's non-owning box, so dropping the box
+     leaves the closure: it leaks, silently (the same gap as a closure
+     pushed into a Vec through a parameter).
    - **Flag run.** 8 of the 18 fixtures with a closure-typed `^mut` global
      are refused, all genuine: each stores a closure that a struct field, a
      caller or another global still holds (`closure-in-escaping-struct-kept`,
@@ -752,8 +753,68 @@ Each phase lands with a leak-checked fixture for what it frees and an
      `owned-global-thread-local-dropped` (leak-checked, two threads each
      replacing their own handler, in a program that loads stdlib
      `thread`; flag off it leaks 840 B in 35 allocations).
-8. **P7: graduation.** The refused-site counts, the migrations, and the flag
-   becomes the default.
+8. **P7: a global that holds a container drops on reassignment.** Added
+   2026-12-01 to replace P6's stopgap refusal (TUR-E0722): a `set!` of a
+   global holding a `Vec`, `MutableMap`, `Map` or `Set` -- or a struct
+   holding one -- is accepted and frees the container it replaces, as a
+   closure place frees its closure. Nothing about what a global may hold
+   is restricted once this lands.
+   - **The global is a place**, as in P6: a row in the place table, a
+     count of uses in flight, and a `set!` that frees the old container
+     now or parks it until the count returns to zero.
+   - **What is counted is every use that can run Turmeric code while it
+     holds the old value** -- more than P6 counts, because a container is
+     read in more ways than a closure is called:
+     - a call that lends the global to a Turmeric function, or to an
+       inline-C one that takes a closure;
+     - a call through one of its closure elements, `((vec-get g i) x)`;
+     - a `let` that binds the global, for the `let`'s scope. The stdlib's
+       `vec-set!`, `vec-free`, `vec-drop-last!` and `map-assoc` macros bind
+       the container before they evaluate their later arguments, and a
+       later argument can reassign the global -- this is the case that made
+       P6 refuse instead;
+     - a `let`-bound read of one of its closure elements, for that read's
+       scope.
+     An inline-C container operation that takes no closure runs no
+     Turmeric code and is not counted.
+   - **Counting only where it can matter.** A global that no function
+     reassigns -- it has no `set!`, or only top-level ones, which never run
+     inside a call -- needs no count at all, and that is most of them. The
+     whole-program pass that already decides each place's drop
+     (`cps_place_finalize`) removes their enters and leaves.
+   - **Parking a container.** The table parks words and drops them with
+     `TUR_CLOSURE_DROP`. A container is parked as a thunk that frees it
+     -- `(fn [] (vec-free-o old 4))`, built by the elaborator with the
+     container's own drop (`ov_drop_call`) -- which the leave that brings
+     the count to zero runs and then drops. The runtime needs no per-kind
+     drop.
+   - **R1:** what a `set!` stores must be an owner -- a fresh container (a
+     constructor, a persistent map or set operation, a function inferred to
+     return a fresh one), or a local moved in. `(set! m (map-assoc m k v))`
+     is the case this exists for: each version shares nodes with the next
+     by count, so freeing the old one is exactly what makes the idiom stop
+     leaking.
+   - **R2:** the global may be lent and read, not returned, stored or
+     captured -- as for a closure place, and through the same walk. An
+     explicit free of the global (`(vec-free g)`) becomes `(set! g` *an
+     empty one* `)` rather than a refusal, so the next `set!` cannot free
+     it twice.
+   - **The element drops follow.** With every read of the global counted,
+     P2's discard drops (`vec-set!`, `vec-drop-last!`) apply to a global's
+     Vec as they do to a local's, and `mutmap-set!` / `mutmap-delete!`
+     gain theirs.
+   - **The same whole-program rules as P6**: kept in a program with a
+     multi-shot construct or not compiled whole, kept for a plain global
+     in a program that can start a thread (TUR-W0721), dropped for a
+     `^thread-local` one, whose thread's exit then frees its container too.
+   - **Done when** TUR-E0722 is gone, `errors/owned-global-container-set`
+     becomes a leak-checked fixture that reassigns a `Vec` global, a
+     persistent `Map` global through `map-assoc` and a struct global, and
+     one more fixture has a closure element reassign the very global it
+     was called through (parked, then freed).
+9. **P8: graduation.** The refused-site counts, the migrations, and the flag
+   becomes the default. Not before P7: the flag does not graduate with a
+   refusal that limits what a global can hold.
 
 ## Where it can go wrong
 

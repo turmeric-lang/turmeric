@@ -573,7 +573,8 @@ typedef enum DiagCode {
     TUR_W0721_PLACE_NOT_DROPPED_THREADS,
     /* owned-containers-plan P6 (--enable=owned-containers): a `set!` of a
      * global that holds a container (or a struct that holds one) would leak
-     * the one it replaces; dropping it is not built, so it is refused. */
+     * the one it replaces; dropping it is not built, so it is refused --
+     * a stopgap until plan P7 drops it instead. */
     TUR_E0722_CONTAINER_GLOBAL_REASSIGNED,
 } DiagCode;
 
