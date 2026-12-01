@@ -1,15 +1,17 @@
 # A closure read out of a `Vec` and bound by `let` is called as a bare function
 
-**RESOLVED 2026-11-30.** A function type in a type-variable slot is a fat closure
-handle, and the type now says so:
+**RESOLVED 2026-11-30, narrowed 2026-12-01.** A function value that comes out
+of a type-variable slot is a fat closure handle, and the two places that read
+one out now say so:
 
-- **A type argument that is a function type is a fat handle** (`type_app`,
-  `src/compiler/types.c`). `(Vec (fn [int] int))` is `(Vec <fat fn>)` however
-  it was spelled, so an element, a field of a generic struct and a pattern
-  binding all read it back as one.
 - **A generic call whose bare type-variable result resolves to a function
-  type yields a fat handle** (`src/compiler/elab_call.c`), wherever the
-  binding of that variable came from.
+  type** (`vec-get`, `vec-pop!`, any `[A] ... : A`) is wrapped in an
+  ascription to the fat form of that type (`src/compiler/elab_call.c`). A
+  `let` bound to it, an `if` arm, an argument and a struct field all see a
+  fat handle.
+- **A field read of a generic struct whose field is declared as a type
+  variable** (`(.v b)` on a `(Bx (fn [int] int))`) is typed fat
+  (`src/compiler/elab_typeclasses.c`).
 - A C function pointer type (`cfnptr`) is not a closure and is left alone.
 
 Every way into such a slot already made the value fat (a capturing lambda is
@@ -19,20 +21,28 @@ the type. So the repro below, the `vec-pop!` twin, an `if` over a read, and a
 field read of a generic struct that a generic function built from an element
 (`(.v (box-first v))`, which crashed even as a call head) all work.
 
+**Why the value is marked where it is read, not in the type.** The first
+version of this fix (2026-11-30) made the TYPE say it: a function type used
+as a type argument was marked fat when the application was built, and the
+generic call's own result type was marked too. That changed how a
+specialized generic's signature is spelled (`void *` where it was `int64_t`)
+without changing what its body resolves the variable to, because type
+applications are built in many places and only one was changed. CI's generic
+spec matrix caught it under clang: `mx__spec` declared `void *` and returned
+its body's `int64_t` (cells `vecget/gen/fn` and `okval/gen/fn`). Wrapping
+the call's RESULT leaves the call, its bindings and the callee's signature
+exactly as they were, so nothing but the consumer of the value changes.
+
 `tests/fixtures/vec-fn-element-bound-by-let` pins it on all three engines
 (compiled, `tur jit`, `tur --interpret`); it segfaulted before printing
-anything on the previous commit.
+anything on the commit before the fix.
 
-Checked against the previous commit:
-- 13 other fixtures emit different C, all the same respelling: a function
-  value in a monomorph's field, parameter or result is declared `void *`
-  where it was `int64_t` (one word either way). Their output is unchanged.
-- No `expected.c` snapshot changes. `bash tests/run.sh` passes (4467), as
-  does `tests/run-turi.sh` (3319 run), and every `requires.leak-check`
-  fixture is clean or leaks what its marker records.
-- The 14 changed fixtures build with clang 18 with no error or warning, and
-  run clean under `-fsanitize=function`.
-- No turmeric-spices file changes (`880604a`).
+Checked against the commit before the fix:
+- No other fixture's emitted C changes (the two `r7rs-tail-calls` fixtures
+  differ only in `#line` paths), and no `expected.c` snapshot does.
+- The generic spec matrix passes under clang, all 4066 cells.
+- `bash tests/run.sh` and `tests/run-turi.sh` pass, and every
+  `requires.leak-check` fixture is clean or leaks what its marker records.
 
 The original report follows.
 

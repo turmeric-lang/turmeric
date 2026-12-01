@@ -21,7 +21,7 @@
 (defn wrap-fat [^fat f : (fn [int] int)] : Holder (Holder f 2))
 (defn wrapc [f : (fn [int] int)] : CH (CH f 3))
 
-(defn far [k : int] : Holder
+(defn further [k : int] : Holder
   (let [cap (fn [x : int] : int (+ x k))
         n   (twice k)
         h   (Holder cap n)]
@@ -66,7 +66,7 @@
     (while (< i n)
       (let [j i
             h (by-fn j)
-            g (far j)]
+            g (further j)]
         (set! acc (+ acc ((.run h) 1) ((.run g) 1))))
       (set! i (+ i 1)))
     acc))
@@ -77,7 +77,7 @@
   (handle (performing k)
     (Pick [] ^multishot r) (+ (resume r true) (resume r false))))
 (defn main [] : int
-  (let [a (far 3)
+  (let [a (further 3)
         b (nested 4)
         c (as-arg 5)
         d (in-do 6)

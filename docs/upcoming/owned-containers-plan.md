@@ -245,8 +245,8 @@ Each phase lands with a leak-checked fixture for what it frees and an
    about reading closures out of containers, and the plainest spelling of
    that crashed
    ([vec-fn-element-bound-by-let-is-called-as-a-bare-fn](../archive/vec-fn-element-bound-by-let-is-called-as-a-bare-fn.md)).
-   A function type in a type-variable slot is a fat handle now, so a read
-   bound by `let` calls it as one.
+   A function value read out of a type-variable slot is typed as the fat
+   handle it is, so a read bound by `let` calls it as one.
 2. **P1: drop a `Vec` local at scope exit (R3), for elements that own
    nothing.** `(Vec int)`, a vec of plain structs. This needs no new rule
    and rejects nothing: it frees only when a walk proves the handle does not

@@ -13510,6 +13510,7 @@ static Expr *elab_call_fn_inner(Elab *e, const Form *call, Binding *fn_binding) 
 
     Type call_result_type = result_type;
     bool wrap_generic_result = false;
+    bool fn_out_of_tyvar_slot = false;
     if (fn_type.kind == TY_FN &&
         fn_type.as.fn.result_kind == TY_TYVAR) {
         /* The declared result is a bare type variable, lowered to the int64
@@ -13578,10 +13579,17 @@ static Expr *elab_call_fn_inner(Elab *e, const Form *call, Binding *fn_binding) 
          * `((vec-get v 0) 1)` dispatched fat and worked.  A type that came
          * from the argument itself (`(ident f)`, a struct built around a
          * lambda) was already boxed.  A C function pointer type is not a
-         * closure and stays as it is. */
+         * closure and stays as it is.
+         *
+         * The CALL keeps the type it resolved to: a specialized callee's
+         * signature is spelled from it, and must agree with what its body
+         * resolves the variable to.  The result is wrapped in an ascription
+         * to the fat type below, so only whoever consumes the value sees it
+         * (generic spec matrix, vecget/gen/fn: a `void *` spec returning its
+         * body's int64 word). */
         if (call_result_type.kind == TY_FN && !call_result_type.as.fn.boxed &&
             !call_result_type.as.fn.cfnptr)
-            call_result_type.as.fn.boxed = true;
+            fn_out_of_tyvar_slot = true;
     }
 
     /* poly-closure-result-specialization (Stage B-D): a generic closure-returning
@@ -14031,6 +14039,13 @@ static Expr *elab_call_fn_inner(Elab *e, const Form *call, Binding *fn_binding) 
             e, out, result_type.kind, call->span,
             own_carry_for_result(fn_binding && fn_binding->name
                                      ? fn_binding->name->name : NULL));
+    }
+    if (fn_out_of_tyvar_slot && out->type.kind == TY_FN) {
+        Type fat = out->type;
+        fat.as.fn.boxed = true;
+        Expr *asc = expr_new(e->arena, EX_ASCRIBE, fat, call->span);
+        asc->as.ascribe_.inner = out;
+        return asc;
     }
     return out;
 }
