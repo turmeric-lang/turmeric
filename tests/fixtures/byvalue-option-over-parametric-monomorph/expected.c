@@ -7004,8 +7004,8 @@ static void __tur_fatbox_keep(void *__e) { (void)__e; }
 #endif
 TUR_FATBOX_DECL(__tur_fatbox_0);
 TUR_FATBOX_DECL(__tur_fatbox_1);
-static const tur_site_t __tur_site_114 = { "vec.tur", 637 };
-static const tur_site_t __tur_site_116 = { "vec.tur", 637 };
+static const tur_site_t __tur_site_114 = { "vec.tur", 645 };
+static const tur_site_t __tur_site_116 = { "vec.tur", 645 };
 typedef int64_t (*tur_thunk_int64_t_int64_t_t)(void *, int64_t);
 static const tur_site_t __tur_site_229 = { "input.tur", 48 };
 #if defined(__GNUC__) && !defined(__clang__)
