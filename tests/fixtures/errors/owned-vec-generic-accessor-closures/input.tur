@@ -1,0 +1,13 @@
+;; owned-containers-plan P4 + R2: `first` returns a read of an `A`
+;; element -- a borrow when A owns memory -- so the call that makes A a
+;; closure is refused (TUR-E0719); the same call over ints is fine.
+
+(defn first [A] [v : (Vec A)] : A (vec-get v 0))
+(defn main [] : int
+  (let [ns (vec-of 4 5)]
+    (println (first ns)))
+  (let [k 5
+        v : (Vec (fn [int] int)) (vec-new)]
+    (vec-push! v (fn [x : int] : int (+ x k)))
+    (println ((first v) 1)))
+  0)

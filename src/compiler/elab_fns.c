@@ -14967,7 +14967,7 @@ Expr *elab_defn(Elab *e, const Form *call) {
     elab_infer_nonretain_masks(b, params, n_params, body);
     /* owned-containers-plan R2: the borrowed-read refusals, over the whole
      * body and its lambdas (--enable=owned-containers). */
-    (void)elab_owned_check_reads(e, body);
+    (void)elab_owned_check_reads(e, b, body);
     elab_nonretain_resolve_forward(e, b, params, n_params, body);
     elab_adt_mask_note_forward(e, b, params, n_params, body);
     elab_stamp_self_call_sum_drops(b, body);

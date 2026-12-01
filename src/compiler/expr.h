@@ -461,6 +461,10 @@ struct Binding {
     /* owned-containers-plan P4: a local bound to `(vec-get v i)` of a
      * TYPE-VARIABLE element -- an element some instance makes an owner. */
     bool          owned_tyvar_read;
+    /* owned-containers-plan R1: the local this closure local was bound to
+     * (`(let [h f] ...)`, and the alias `vec-set!` / `vec-of` bind their
+     * value to), so moving one moves the other. */
+    struct Binding *owned_alias_of;
     /* UT0: Uniqueness type -- whether this binding holds a unique value */
     bool          is_unique;
     /* UT0: whether the unique value has been consumed (moved/aliased) */

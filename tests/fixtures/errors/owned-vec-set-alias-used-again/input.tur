@@ -1,0 +1,12 @@
+;; owned-containers-plan R1: `vec-set!` binds its value to a macro local
+;; before the `^own` slot takes it; moving that local moves `f` too, so
+;; calling `f` afterwards is TUR-E0005.
+
+(defn main [] : int
+  (let [k 5
+        v : (Vec (fn [int] int)) (vec-new)
+        f (fn [x : int] : int (+ x k))]
+    (vec-push! v (fn [x : int] : int x))
+    (vec-set! v 0 f)
+    (println (f 1)))
+  0)

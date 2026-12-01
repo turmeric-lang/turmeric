@@ -2,7 +2,8 @@
 ;; copies an element from one Vec into another -- directly, through a `let`,
 ;; or through another generic function -- is fine when the element is a
 ;; scalar.  (The same calls with closures are refused:
-;; errors/owned-vec-generic-copy-closures.)
+;; errors/owned-vec-generic-copy-closures.)  So is a generic accessor that
+;; returns a read, `first-of` (errors/owned-vec-generic-accessor-closures).
 
 (defn copy-first [A] [v : (Vec A) w : (Vec A)] : nil
   (vec-push! w (vec-get v 0)))
@@ -14,11 +15,14 @@
 (defn copy-all [A] [v : (Vec A) w : (Vec A)] : nil
   (copy-first v w))
 
+(defn first-of [A] [v : (Vec A)] : A (vec-get v 0))
+
 (defn main [] : int
   (let [a (vec-of 1 2)
         b (vec-of 3)]
     (copy-first a b)
     (copy-via-let a b)
     (copy-all a b)
-    (println (vec-len b)))
+    (println (vec-len b))
+    (println (first-of b)))
   0)

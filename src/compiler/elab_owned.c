@@ -669,6 +669,12 @@ static const char *ov_own_arg_refusal(const Expr *a, Span at) {
                        "vec-remove! or vec-replace!)";
             b->own_moved = true;
             binding_mark_moved(b, at);
+            /* The local it was bound from is the same closure. */
+            for (Binding *r = b->owned_alias_of; r && !r->is_global; r = r->owned_alias_of) {
+                if (r->is_param && !r->owned_lambda_param) r->own_consumed_param = true;
+                r->own_moved = true;
+                binding_mark_moved(r, at);
+            }
             return NULL;
         }
         case EX_CALL: {
@@ -886,12 +892,12 @@ static bool ov_check_copier_call(Elab *e, const Expr *x, const Binding *fb) {
         experiment_warn_if_used("owned-containers");
         diag_emit_with_code(DIAG_ERROR, x->as.call_.args[i]->span,
                             TUR_E0719_OWN_ARG_NOT_AN_OWNER,
-                            "'%s' copies a container's element into a `^own` slot "
-                            "(its code is generic over the element type), and this "
-                            "call makes the element a closure, which a container "
-                            "owns -- two containers would hold one closure; take the "
+                            "'%s' keeps or copies an element it reads out of a "
+                            "container (its code is generic over the element type), "
+                            "and this call makes the element a closure, which the "
+                            "container owns -- two holders of one closure; take the "
                             "element out (vec-pop!, vec-remove!, vec-replace!) "
-                            "instead of copying it, or share it with rc<T>",
+                            "instead of keeping a read, or share it with rc<T>",
                             fb->name ? fb->name->name : "?");
         return false;
     }
@@ -1078,7 +1084,15 @@ Expr *elab_owned_container_scope_drops(Elab *e, LetBinding *binds, uint32_t n_bi
  * reach); for it, only an explicit drop operation counts.
  */
 
+/* Noting mode: the same walks over a read of a TYPE-VARIABLE element in a
+ * generic body, where keeping it is harmless for a scalar instance and a
+ * second holder for a closure one -- so instead of an error the function is
+ * recorded as a copier (ov_note_copier) and a call that makes the variable
+ * a closure is refused. */
+static bool g_ov_note_mode;
+
 static void ov_r2_report(const Expr *at, const char *what, const char *why) {
+    if (g_ov_note_mode) { ov_note_copier(g_ov_cur_fn); return; }
     diag_emit_with_code(DIAG_ERROR, at->span, TUR_E0720_ELEMENT_BORROW_KEPT,
                         "%s borrows a container's element, so it cannot be %s; "
                         "take the element out with vec-pop!, vec-remove! or "
@@ -1166,6 +1180,13 @@ void elab_owned_note_let_init(Binding *b, const Expr *init) {
     if (!g_opt_owned_containers || !b || !init) return;
     if (b->type.kind == TY_TYVAR && ov_is_tyvar_read(ov_peel_fn_arg(init)))
         b->owned_tyvar_read = true;
+    {
+        const Expr *pi = ov_peel_fn_arg(init);
+        if (pi && pi->kind == EX_VAR && pi->as.var.binding &&
+            !pi->as.var.binding->is_global && pi->as.var.binding != b &&
+            (ov_owning_type(&b->type) || ov_owning_type(&pi->type)))
+            b->owned_alias_of = pi->as.var.binding;
+    }
     bool is_read = false;
     (void)ov_init_borrow(init, &is_read);
     if (is_read) b->owned_is_read = true;
@@ -1463,7 +1484,9 @@ static void ov_order(OvOrder *o, const Expr *x) {
         const Binding *gb = x->as.call_.fn_binding;
         const bool hidden = gb && gb->name &&
                             strncmp(gb->name->name, "__call_head", 11) == 0;
-        if (hidden)
+        if (g_ov_note_mode)
+            ov_note_copier(g_ov_cur_fn);
+        else if (hidden)
             diag_emit_with_code(DIAG_ERROR, x->span, TUR_E0720_ELEMENT_BORROW_KEPT,
                 "an argument of this call drops or replaces an element of the "
                 "container the call head was read from, and the arguments run "
@@ -1516,8 +1539,23 @@ static bool ov_r2_fn_body(const FnDef *fd) {
     return !fd || ov_r2(fd->body, OVP_KEEP);
 }
 
+/* A read of a type-variable element (the read itself is the carrier word;
+ * the type variable is on the expression around it). */
+static bool ov_tyvar_read_node(const Expr *x) {
+    if (!x || x->type.kind != TY_TYVAR) return false;
+    const Expr *p = ov_peel_fn_arg(x);
+    return p && p->kind == EX_CALL && ov_is_tyvar_read(p);
+}
+
 static bool ov_r2(const Expr *x, OvPos pos) {
     if (!x) return true;
+    if (ov_tyvar_read_node(x)) {
+        if (pos == OVP_KEEP) ov_note_copier(g_ov_cur_fn);
+        const Expr *p = ov_peel_fn_arg(x);
+        for (uint32_t i = 0; i < p->as.call_.n_args; i++)
+            if (!ov_r2(p->as.call_.args[i], OVP_FREE)) return false;
+        return true;
+    }
     const Expr *cexpr = ov_read_container(x);
     if (cexpr) {
         if (pos == OVP_KEEP) {
@@ -1571,6 +1609,22 @@ static bool ov_r2(const Expr *x, OvPos pos) {
                         return false;
                     continue;
                 }
+                if (x->kind == EX_LET && lb && lb->owned_tyvar_read) {
+                    /* A generic body's read of an `A`: the same rules, noted. */
+                    if (!ov_r2(init, OVP_FREE)) return false;
+                    const Expr *later[64];
+                    uint32_t nl = 0;
+                    for (uint32_t j = i + 1; j < x->as.let_.n && nl < 64; j++)
+                        later[nl++] = x->as.let_.bindings[j].init;
+                    const Expr *rc = ov_peel_fn_arg(init);
+                    const Expr *cx2 = (rc && rc->kind == EX_CALL && rc->as.call_.n_args)
+                                          ? ov_peel(rc->as.call_.args[0]) : NULL;
+                    bool saved = g_ov_note_mode;
+                    g_ov_note_mode = true;
+                    (void)ov_check_let_read(lb, cx2, later, nl, x->as.let_.body);
+                    g_ov_note_mode = saved;
+                    continue;
+                }
                 if (!ov_r2(init, OVP_KEEP)) return false;
             }
             return ov_r2(x->as.let_.body, pos);
@@ -1606,7 +1660,8 @@ static bool ov_r2(const Expr *x, OvPos pos) {
             }
             for (uint32_t i = 0; i < x->as.call_.n_args; i++) {
                 const Expr *a = x->as.call_.args[i];
-                bool lend = ov_read_container(a) && ov_arg_lends_fn(x, i);
+                bool lend = (ov_read_container(a) || ov_tyvar_read_node(a)) &&
+                            ov_arg_lends_fn(x, i);
                 if (!ov_r2(a, lend ? OVP_FREE : OVP_KEEP)) return false;
             }
             return ov_r2(x->as.call_.dict_arg, OVP_KEEP);
@@ -1625,8 +1680,10 @@ static bool ov_r2(const Expr *x, OvPos pos) {
     return u.ok;
 }
 
-bool elab_owned_check_reads(Elab *e, const Expr *body) {
-    (void)e;
+bool elab_owned_check_reads(Elab *e, Binding *fn, const Expr *body) {
     if (!g_opt_owned_containers || !body) return true;
-    return ov_r2(body, OVP_KEEP);
+    g_ov_cur_fn = fn && fn->name ? fn->name : e->current_fn_name;
+    bool ok = ov_r2(body, OVP_KEEP);
+    if (fn && ov_is_copier(fn->name)) fn->owned_copies_tyvar_elem = true;
+    return ok;
 }
