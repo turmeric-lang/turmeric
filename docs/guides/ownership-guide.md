@@ -163,6 +163,12 @@ so far:
     `mutmap-delete!` or the map's drop), and `mutmap-take!` hands one out.
   - **Explicit frees.** `(map-free m)`, `(set-free s)` and `(mutmap-free mm)`
     consume the local, as `vec-free` does.
+- **A struct local drops the containers it was built with.** `(let [b (Bag
+  (vec-new) (set-new) 0)] ...)` frees `b`'s `Vec` and `Set` at scope exit when
+  the body only reads those fields and lends them, as it would lend the
+  container itself. A struct holding a container is a unique value, so
+  passing it to a function moves it; the function does not drop it yet, so
+  that still leaks.
 
 ## Reassigning an `rc<T>` binding with `set!`
 

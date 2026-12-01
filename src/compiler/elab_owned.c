@@ -108,6 +108,40 @@ static bool ov_is_container(const Type *t) {
     return ov_container_kind(t, NULL, NULL) != OC_NONE;
 }
 
+static bool ov_drop_eligible(const Type *t, OvKind *kind, bool *closures);
+
+/* A by-value struct (one constructor, not generic, not a `:heap` node or an
+ * opaque handle) whose fields can hold containers: its def, or NULL. */
+static const AdtDef *ov_byval_struct(const Type *t) {
+    if (!t || t->kind != TY_ADT) return NULL;
+    const AdtDef *def = t->as.adt_.def;
+    if (!def || def->is_heap || def->is_opaque || def->n_type_params != 0 ||
+        def->n_ctors != 1 || !def->ctors[0])
+        return NULL;
+    return def;
+}
+
+/* Field `fi` of `def` is a named container field the scope-exit drop may free
+ * (*kind).  Its elements are never dropped through a field: a borrow read out
+ * of a field's container is checked only against explicit drop operations
+ * (R2 for a container that is not a local), so a callee that replaced an
+ * element behind it could not be seen. */
+static bool ov_struct_field_container(const AdtDef *def, uint32_t fi, OvKind *kind) {
+    const CtorDef *c = def->ctors[0];
+    if (fi >= c->n_fields || !c->fields[fi].name || !c->fields[fi].full_type) return false;
+    bool closures;
+    return ov_drop_eligible(c->fields[fi].full_type, kind, &closures);
+}
+
+static bool ov_struct_has_container(const Type *t) {
+    const AdtDef *def = ov_byval_struct(t);
+    if (!def) return false;
+    OvKind k;
+    for (uint32_t fi = 0; fi < def->ctors[0]->n_fields; fi++)
+        if (ov_struct_field_container(def, fi, &k)) return true;
+    return false;
+}
+
 static bool ov_scalar_kind(TypeKind k) {
     switch (k) {
         case TY_NIL: case TY_BOOL: case TY_INT: case TY_FLOAT:
@@ -161,7 +195,20 @@ typedef struct {
     uint32_t       n_alias;
     bool           overflow;
     bool           saw_free;   /* an explicit vec-free of the handle */
+    /* P5's field mode: the handle is field `sfield` of the struct local `sv`
+     * (`v` is NULL; the aliases are locals bound to a read of that field).
+     * A mention of `sv` itself is allowed only as a field read or a
+     * discarded value: a struct holding a container is a unique value, so
+     * handing it anywhere moves it. */
+    const Binding *sv;
+    uint32_t       sfield;
 } OvWalk;
+
+/* Is `x` the struct of a field-mode walk? */
+static bool ov_is_sv_var(const OvWalk *w, const Expr *x) {
+    while (x && x->kind == EX_ASCRIBE) x = x->as.ascribe_.inner;
+    return w->sv && x && x->kind == EX_VAR && x->as.var.binding == w->sv;
+}
 
 static bool ov_is_v(const OvWalk *w, const Binding *b) {
     if (!b) return false;
@@ -200,6 +247,9 @@ static bool ov_is_v_var(const OvWalk *w, const Expr *x) {
     x = ov_peel(x);
     if (!x) return false;
     if (x->kind == EX_VAR) return ov_is_v(w, x->as.var.binding);
+    if (x->kind == EX_GET_FIELD)
+        return ov_is_sv_var(w, x->as.get_field_.struct_expr) &&
+               x->as.get_field_.field_idx == w->sfield;
     if (x->kind != EX_CALL || x->as.call_.fn_expr || x->as.call_.ctor ||
         !call_dispatch_is_static(x))
         return false;
@@ -304,12 +354,15 @@ static bool ov_mention_visit(const Expr *c, void *ud);
 static bool ov_mentions(const OvWalk *w, const Expr *x) {
     if (!x) return false;
     switch (x->kind) {
-        case EX_VAR: return ov_is_v(w, x->as.var.binding);
+        case EX_VAR:
+            return ov_is_v(w, x->as.var.binding) ||
+                   (w->sv && x->as.var.binding == w->sv);
         case EX_CLOSURE: {
             const struct Closure *c = x->as.closure_.closure;
             if (!c) return true;
             for (uint32_t i = 0; i < c->n_captures; i++)
-                if (ov_is_v(w, c->captures[i])) return true;
+                if (ov_is_v(w, c->captures[i]) || (w->sv && c->captures[i] == w->sv))
+                    return true;
             return false;
         }
         case EX_INLINE_C: return true;
@@ -333,7 +386,19 @@ static bool ov_ok(OvWalk *w, const Expr *x, bool value_free) {
     if (!x) return true;
     switch (x->kind) {
         case EX_VAR:
+            if (w->sv && x->as.var.binding == w->sv) return value_free;
             return !ov_is_v(w, x->as.var.binding) || value_free;
+        case EX_GET_FIELD:
+            if (ov_is_sv_var(w, x->as.get_field_.struct_expr))
+                /* The container field is the handle; any other field is a
+                 * value of its own. */
+                return x->as.get_field_.field_idx != w->sfield || value_free;
+            break;
+        case EX_SET_FIELD:
+            if (ov_is_sv_var(w, x->as.set_field_.receiver))
+                return x->as.set_field_.field_idx != w->sfield &&
+                       ov_ok(w, x->as.set_field_.value, false);
+            break;
         case EX_ASCRIBE:
             return ov_ok(w, x->as.ascribe_.inner, value_free);
         case EX_INT_LIT: case EX_FLOAT_LIT: case EX_CSTR_LIT:
@@ -348,7 +413,8 @@ static bool ov_ok(OvWalk *w, const Expr *x, bool value_free) {
             const struct Closure *c = x->as.closure_.closure;
             if (!c) return false;
             for (uint32_t i = 0; i < c->n_captures; i++)
-                if (ov_is_v(w, c->captures[i])) return false;
+                if (ov_is_v(w, c->captures[i]) || (w->sv && c->captures[i] == w->sv))
+                    return false;
             return true;
         }
         case EX_DO: {
@@ -401,7 +467,8 @@ static bool ov_ok(OvWalk *w, const Expr *x, bool value_free) {
         case EX_SET:
             /* Reassigning the handle: the container the scope frees would no
              * longer be the one it built. */
-            if (ov_is_v(w, x->as.set_.target)) return false;
+            if (ov_is_v(w, x->as.set_.target) || (w->sv && x->as.set_.target == w->sv))
+                return false;
             return ov_ok(w, x->as.set_.value, false);
         case EX_RETURN:
             return ov_ok(w, x->as.return_.value, false);
@@ -442,29 +509,44 @@ static bool ov_ok(OvWalk *w, const Expr *x, bool value_free) {
             }
             return ov_ok(w, x->as.call_.dict_arg, false);
         }
-        default: {
-            /* Everything else: the handle may not be any operand's value. */
-            OvVisit u = { w, true };
-            cps_visit_children(x, ov_visit_strict, &u);
-            return u.ok;
-        }
+        default:
+            break;
     }
+    /* Everything else: the handle may not be any operand's value. */
+    OvVisit u = { w, true };
+    cps_visit_children(x, ov_visit_strict, &u);
+    return u.ok;
 }
 
 /* Does `scope` (the inits after the binding, then the body) keep `v` in the
  * let?  `body_value_free`: the let's own value may be the handle (the caller
  * asks this for "the let yields its local").  Sets *saw_free. */
+static bool ov_scope_walk(OvWalk *w, const Expr *const *later, uint32_t n_later,
+                          const Expr *body, bool body_value_free, bool *saw_free) {
+    for (uint32_t i = 0; i < n_later; i++)
+        if (!ov_ok(w, later[i], false)) return false;
+    if (!ov_ok(w, body, body_value_free)) return false;
+    if (w->overflow) return false;
+    if (saw_free) *saw_free = w->saw_free;
+    return true;
+}
+
 static bool ov_scope_ok(const Binding *v, const Expr *const *later, uint32_t n_later,
                         const Expr *body, bool body_value_free, bool *saw_free) {
     OvWalk w;
     memset(&w, 0, sizeof w);
     w.v = v;
-    for (uint32_t i = 0; i < n_later; i++)
-        if (!ov_ok(&w, later[i], false)) return false;
-    if (!ov_ok(&w, body, body_value_free)) return false;
-    if (w.overflow) return false;
-    if (saw_free) *saw_free = w.saw_free;
-    return true;
+    return ov_scope_walk(&w, later, n_later, body, body_value_free, saw_free);
+}
+
+/* The same question for field `field` of the struct `sv` (P5's field mode). */
+static bool ov_scope_ok_field(const Binding *sv, uint32_t field, const Expr *const *later,
+                              uint32_t n_later, const Expr *body, bool *saw_free) {
+    OvWalk w;
+    memset(&w, 0, sizeof w);
+    w.sv = sv;
+    w.sfield = field;
+    return ov_scope_walk(&w, later, n_later, body, /*body_value_free=*/false, saw_free);
 }
 
 /* Does a call in TAIL position of `x` -- or the value of any `return` under
@@ -1152,48 +1234,118 @@ static bool ov_retarget_visit(const Expr *c, void *ud) {
 /* `(vec-free-o v (+ (tur-vec-elem-wide? v) (* 2 (tur-vec-elem-rc? v))))` --
  * what `(vec-free v)` expands to, without its alias `let` -- or the free of
  * the other containers. */
-static Expr *ov_drop_call(Elab *e, const Binding *v, OvKind kind, bool closures,
-                          Span span) {
+/* The container a drop frees, as a form: the local `v` itself, or its field
+ * `field` -- `(. v field)` -- for a struct local that owns it.  A fresh form
+ * per use. */
+static Form *ov_cform(Elab *e, const Binding *v, const char *field, Span span) {
     Arena *a = e->arena;
-    const Symbol *vs = v->name;
+    if (!field) return form_sym(a, span, v->name);
+    Form *items[3] = { form_sym(a, span, intern_cstr(e->st, ".")),
+                       form_sym(a, span, v->name),
+                       form_sym(a, span, intern_cstr(e->st, field)) };
+    return form_list(a, span, items, 3);
+}
+
+static Expr *ov_drop_call(Elab *e, const Binding *v, const char *field, OvKind kind,
+                          bool closures, Span span) {
+    Arena *a = e->arena;
+    Form *f;
     if (kind == OC_MUTMAP) {
         /* `(mutmap-free-o m 1)`: bit 0 drops each value, a closure. */
         Form *items[3] = { form_sym(a, span, intern_cstr(e->st, "mutmap-free-o")),
-                           form_sym(a, span, vs), form_int(a, span, closures ? 1 : 0) };
-        bool saved = g_ov_building_drop;
-        g_ov_building_drop = true;
-        Expr *r = elab_form(e, form_list(a, span, items, 3));
-        g_ov_building_drop = saved;
-        return r;
-    }
-    if (kind != OC_VEC) {
+                           ov_cform(e, v, field, span), form_int(a, span, closures ? 1 : 0) };
+        f = form_list(a, span, items, 3);
+    } else if (kind != OC_VEC) {
         const char *op = kind == OC_MAP ? "map-free" : "set-free";
         Form *items[2] = { form_sym(a, span, intern_cstr(e->st, op)),
-                           form_sym(a, span, vs) };
-        /* Not the program's explicit free: it must not consume the binding
-         * the name finds (a later one of the same let, when it shadows). */
-        bool saved = g_ov_building_drop;
-        g_ov_building_drop = true;
-        Expr *r = elab_form(e, form_list(a, span, items, 2));
-        g_ov_building_drop = saved;
-        return r;
+                           ov_cform(e, v, field, span) };
+        f = form_list(a, span, items, 2);
+    } else {
+        Form *wide_items[2] = { form_sym(a, span, intern_cstr(e->st, "tur-vec-elem-wide?")),
+                                ov_cform(e, v, field, span) };
+        Form *rc_items[2] = { form_sym(a, span, intern_cstr(e->st, "tur-vec-elem-rc?")),
+                              ov_cform(e, v, field, span) };
+        Form *mul_items[3] = { form_sym(a, span, intern_cstr(e->st, "*")),
+                               form_int(a, span, 2),
+                               form_list(a, span, rc_items, 2) };
+        Form *add_items[4] = { form_sym(a, span, intern_cstr(e->st, "+")),
+                               form_list(a, span, wide_items, 2),
+                               form_list(a, span, mul_items, 3),
+                               /* bit 2: each slot is a closure the Vec owns */
+                               form_int(a, span, closures ? 4 : 0) };
+        Form *call_items[3] = { form_sym(a, span, intern_cstr(e->st, "vec-free-o")),
+                                ov_cform(e, v, field, span),
+                                form_list(a, span, add_items, 4) };
+        f = form_list(a, span, call_items, 3);
     }
-    Form *wide_items[2] = { form_sym(a, span, intern_cstr(e->st, "tur-vec-elem-wide?")),
-                            form_sym(a, span, vs) };
-    Form *rc_items[2] = { form_sym(a, span, intern_cstr(e->st, "tur-vec-elem-rc?")),
-                          form_sym(a, span, vs) };
-    Form *mul_items[3] = { form_sym(a, span, intern_cstr(e->st, "*")),
-                           form_int(a, span, 2),
-                           form_list(a, span, rc_items, 2) };
-    Form *add_items[4] = { form_sym(a, span, intern_cstr(e->st, "+")),
-                           form_list(a, span, wide_items, 2),
-                           form_list(a, span, mul_items, 3),
-                           /* bit 2: each slot is a closure the Vec owns */
-                           form_int(a, span, closures ? 4 : 0) };
-    Form *call_items[3] = { form_sym(a, span, intern_cstr(e->st, "vec-free-o")),
-                            form_sym(a, span, vs),
-                            form_list(a, span, add_items, 4) };
-    return elab_form(e, form_list(a, span, call_items, 3));
+    /* Not the program's explicit free: it must not consume the binding the
+     * name finds (a later one of the same let, when it shadows). */
+    bool saved = g_ov_building_drop;
+    g_ov_building_drop = true;
+    Expr *r = elab_form(e, f);
+    g_ov_building_drop = saved;
+    return r;
+}
+
+/* Wrap `call` as scope-exit drop glue. */
+static Expr *ov_drop_defer(Elab *e, Expr *call, Span span) {
+    Expr *d = expr_new(e->arena, EX_DEFER, TYPE_NIL, span);
+    d->as.defer_.body = call;
+    uint32_t n_free = 0;
+    Binding **fv = collect_free_vars(call, NULL, 0, NULL, 0, &n_free);
+    if (n_free > 0) {
+        d->as.defer_.captures = (Binding **)arena_alloc(e->arena, n_free * sizeof(Binding *));
+        memcpy(d->as.defer_.captures, fv, n_free * sizeof(Binding *));
+        d->as.defer_.n_captures = (uint8_t)n_free;
+    }
+    free(fv);
+    d->as.defer_.is_drop_glue = true;
+    d->as.defer_.owned_container_drop = true;
+    return d;
+}
+
+/* The name `v` is elaborated by: `v` itself, or -- when a later binding of
+ * the same let shadows it -- that binding, if it has the same type and is not
+ * moved (the drop is then retargeted); NULL when neither works. */
+static Binding *ov_drop_name_target(Elab *e, const Binding *v) {
+    Binding *named = scope_lookup(e->scope, v->name);
+    if (!named || named->is_global) return NULL;
+    if (named != v && (named->is_moved || named->own_moved || !type_eq(named->type, v->type)))
+        return NULL;
+    return named;
+}
+
+/* P5: drops for the container fields of a struct local `v` built by a
+ * constructor call that hands each one a fresh container, where every
+ * mention of `v` in its scope reads the field and lends it. */
+static uint32_t ov_struct_field_drops(Elab *e, Binding *v, const Expr *init,
+                                      const Expr *const *later, uint32_t nl,
+                                      const Expr *body, Expr **out, uint32_t room,
+                                      Span span) {
+    const AdtDef *def = ov_byval_struct(&v->type);
+    const Expr *c = ov_peel(init);
+    if (!def || !c || c->kind != EX_CALL || c->as.call_.ctor != def->ctors[0] ||
+        c->as.call_.n_args != def->ctors[0]->n_fields)
+        return 0;
+    uint32_t n = 0;
+    for (uint32_t fi = 0; fi < c->as.call_.n_args && n < room; fi++) {
+        OvKind kind;
+        if (!ov_struct_field_container(def, fi, &kind)) continue;
+        if (!ov_fresh(c->as.call_.args[fi], 0)) continue;
+        bool freed = false;
+        if (!ov_scope_ok_field(v, fi, later, nl, body, &freed) || freed) continue;
+        Binding *named = ov_drop_name_target(e, v);
+        if (!named) continue;
+        Expr *call = ov_drop_call(e, v, def->ctors[0]->fields[fi].name, kind,
+                                  /*closures=*/false, span);
+        if (!call) continue;
+        if (named != v) {
+            OvRetarget r = { named, v };
+            ov_retarget_visit(call, &r);
+        }
+        out[n++] = ov_drop_defer(e, call, span);
+    }
+    return n;
 }
 
 Expr *elab_owned_container_scope_drops(Elab *e, LetBinding *binds, uint32_t n_binds,
@@ -1209,18 +1361,10 @@ Expr *elab_owned_container_scope_drops(Elab *e, LetBinding *binds, uint32_t n_bi
     for (uint32_t k = 0; k < n_binds && n_drops < 16; k++) {
         Binding *v = binds[k].binding;
         if (!v || !v->name || v->is_global) continue;
-        if (!ov_is_container(&v->type)) continue;
+        bool container = ov_is_container(&v->type);
+        if (!container && !ov_struct_has_container(&v->type)) continue;
         experiment_warn_if_used("owned-containers");
-        /* P2's drop of closure elements, for the one container it is sound
-         * for so far: a local Vec the walk below proves stays in its `let`,
-         * whose closure elements every way in and out of is checked (R1
-         * moves, R2 borrows, P4's generic copies).  An explicit vec-free, a
-         * field or a global keep today's behaviour. */
-        OvKind kind;
-        bool closures;
-        if (!ov_drop_eligible(&v->type, &kind, &closures)) continue;
         if ((moved_during_init && moved_during_init[k]) || v->is_moved) continue;
-        if (!owned_vec_init_is_fresh(binds[k].init)) continue;
         const Expr *later[64];
         uint32_t nl = 0;
         bool fits = true;
@@ -1229,40 +1373,40 @@ Expr *elab_owned_container_scope_drops(Elab *e, LetBinding *binds, uint32_t n_bi
             later[nl++] = binds[j].init;
         }
         if (!fits) continue;
+        g_ov_cur_fn = e->current_fn_name;
+        if (ov_scope_has_tail_use(v, body)) continue;
+        if (!container) {
+            /* P5: a struct local that owns the fresh containers its
+             * constructor was handed drops them with it. */
+            n_drops += ov_struct_field_drops(e, v, binds[k].init, later, nl, body,
+                                             drops + n_drops, 16 - n_drops, span);
+            continue;
+        }
+        /* P2's drop of closure elements, for the containers it is sound for
+         * so far: a local Vec or MutableMap the walk below proves stays in
+         * its `let`, whose closure elements every way in and out of is
+         * checked (R1 moves, R2 borrows, P4's generic copies).  An explicit
+         * free, a field or a global keep today's behaviour. */
+        OvKind kind;
+        bool closures;
+        if (!ov_drop_eligible(&v->type, &kind, &closures)) continue;
+        if (!owned_vec_init_is_fresh(binds[k].init)) continue;
         bool freed = false;
         if (!ov_scope_ok(v, later, nl, body, /*body_value_free=*/false, &freed) || freed)
             continue;
-        g_ov_cur_fn = e->current_fn_name;
-        if (ov_scope_has_tail_use(v, body)) continue;
         /* The drop is elaborated by name.  When a later binding of the same
          * let shadows this one -- `(let [m (map-new) m (map-assoc m 1 2)] ..)`,
          * the persistent maps' usual spelling -- it is elaborated against
          * that binding (the same type, not moved) and retargeted. */
-        Binding *named = scope_lookup(e->scope, v->name);
-        if (!named || named->is_global) continue;
-        if (named != v && (named->is_moved || named->own_moved ||
-                           !type_eq(named->type, v->type)))
-            continue;
-        Expr *call = ov_drop_call(e, v, kind, closures, span);
+        Binding *named = ov_drop_name_target(e, v);
+        if (!named) continue;
+        Expr *call = ov_drop_call(e, v, NULL, kind, closures, span);
         if (!call) continue;
         if (named != v) {
             OvRetarget r = { named, v };
             ov_retarget_visit(call, &r);
         }
-        Expr *d = expr_new(e->arena, EX_DEFER, TYPE_NIL, span);
-        d->as.defer_.body = call;
-        uint32_t n_free = 0;
-        Binding **fv = collect_free_vars(call, NULL, 0, NULL, 0, &n_free);
-        if (n_free > 0) {
-            d->as.defer_.captures = (Binding **)arena_alloc(e->arena,
-                                                             n_free * sizeof(Binding *));
-            memcpy(d->as.defer_.captures, fv, n_free * sizeof(Binding *));
-            d->as.defer_.n_captures = (uint8_t)n_free;
-        }
-        free(fv);
-        d->as.defer_.is_drop_glue = true;
-        d->as.defer_.owned_container_drop = true;
-        drops[n_drops++] = d;
+        drops[n_drops++] = ov_drop_defer(e, call, span);
     }
     if (n_drops == 0) return body;
     if (body->kind != EX_DO) {

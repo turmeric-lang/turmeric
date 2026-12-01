@@ -19,8 +19,9 @@
 > P5/P6). **P5 is built for the other containers' locals**: a
 > `MutableMap`, `Map` or `Set` local that stays in its `let` is dropped at
 > scope exit, and a `MutableMap`'s closure values get R1, R2 and the element
-> drop. A container held in a struct field is P5's open part; P6 is not
-> started.
+> drop. A struct local that owns the fresh containers its constructor was
+> handed drops them too; a struct handed over (moved) or a parameter does
+> not yet. P6 is not started.
 >
 > Drafted 2026-11-30. Decided so far: the model (a
 > push moves the value in, a read borrows, a container local is dropped at
@@ -316,6 +317,9 @@ the flag forced on (a user experiments file enabling it for every fixture):
   flag forced on: 384 pass, 23 known, 0 fail. turmeric-spices (`880604a`,
   930 source files, manifests excluded): 822 clean both ways, the same 108
   failing with identical output, none newly refused.
+- **With P5's struct fields: the same.** 5 fixtures refused, the
+  `map-typed-consumer` snapshot, the leak-check gate forced on 385 pass, 24
+  known, 0 fail; turmeric-spices unchanged (822 clean, 108 failing alike).
 - **Found by P5's probes, fixed the same day:** a block whose last item is an
   inner local's drop glue had that drop taken for its value, so an outer
   `Vec` local returned from under an inner one was dropped anyway -- a
@@ -592,13 +596,29 @@ Each phase lands with a leak-checked fixture for what it frees and an
      follow-up.
    - **`grid` is left out**: its handle and its elements are `:int`, so
      there is nothing to own and no type to recognise the handle by.
-   - **Not yet: a struct field that holds a container.** The narrow form --
-     a struct local built around a fresh container, whose every mention is a
-     field read lent like the container itself -- needs a field-mode walk;
-     passing the struct to a function needs a per-field non-retain mask on
-     struct parameters, as `drop_localowned_` has for recursive ADTs.
-   - Fixtures: `owned-maps-local-dropped` (leak-checked; the same output on
-     all three engines), `owned-maps-local-dropped-kept` (known-leak),
+   - **A struct field that holds a container, for a struct local.** A
+     by-value struct local whose constructor was handed a fresh container in
+     a field drops it at scope exit (`(map-free (. b seen))`, ...) when every
+     mention of the struct reads a field, and each read of that field is lent
+     as the container itself would be (a field-mode walk: the field read is
+     the handle, and a local bound to one is an alias). The elements are not
+     dropped through a field: a borrow read out of a field's container is
+     checked against explicit drop operations only (R2 for a container that
+     is not a local), so a callee replacing an element behind it would not be
+     seen.
+   - **Not yet: a struct handed over.** A struct holding a container is a
+     unique value, so passing it moves it, and the caller then has nothing to
+     drop. Dropping in the callee needs three more pieces: a constructor
+     field and `set-field!` that move their container in (R1 -- today a
+     field may share a container with a live local), a field read that is a
+     borrow of the struct (R2 -- a local bound to `(. b items)` must not
+     outlive `b`'s move), and a rule for partial application: an
+     auto-curried `(f b)` captures `b` and may be applied twice, so a
+     callee's drop of a parameter that is not its last would run twice.
+   - Fixtures: `owned-maps-local-dropped` and
+     `owned-struct-field-containers-dropped` (leak-checked; the same output on
+     all three engines), `owned-maps-local-dropped-kept` and
+     `owned-struct-field-containers-kept` (known-leak),
      `errors/owned-map-use-after-free`, `-set-free-in-loop`,
      `-mutmap-set-used-again`, `-mutmap-read-used-after-delete`,
      `-mutmap-read-returned`.
