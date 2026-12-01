@@ -250,7 +250,8 @@ static bool ov_container_place_def(Binding *b, const Expr *init, bool had_forwar
 static bool ov_container_place_value_ok(const Binding *g, const Expr *value);
 static Form *ov_container_place_rewrite_set(Elab *e, const Form *call, const Binding *b);
 static Form *ov_container_place_rewrite_call(Elab *e, Form *call);
-static void ov_container_places_r2(const Expr *body, bool value_free);
+static void ov_container_places_r2(Elab *e, const Expr *body, bool value_free);
+static Arena *g_ov_arena;   /* the R2 walk's, for the discard patch */
 static const char *ov_kind_noun(OvKind k);
 static OvKind ov_container_place_kind(const Binding *b);
 static bool g_ov_any_container_place;
@@ -2235,7 +2236,7 @@ bool elab_owned_check_reads(Elab *e, Binding *fn, const Expr *body) {
     g_ov_cur_fn = fn && fn->name ? fn->name : e->current_fn_name;
     bool ok = ov_r2(body, OVP_KEEP);
     /* P7: a container place is only lent. */
-    ov_container_places_r2(body, false);
+    ov_container_places_r2(e, body, false);
     if (fn && ov_is_copier(fn->name)) fn->owned_copies_tyvar_elem = true;
     return ok;
 }
@@ -2390,9 +2391,10 @@ void owned_place_warn_threads(uint32_t id) {
     g_ov_place_warned[id] = true;
     if (b->owned_place_kind) {
         diag_emit_with_code(DIAG_WARNING, b->span, TUR_W0721_PLACE_NOT_DROPPED_THREADS,
-                            "'%s' is not freed when it is reassigned: the program can "
-                            "start threads, and another thread may be reading the "
-                            "%s a `set!` would free, so the old one leaks as before; "
+                            "'%s' frees neither the %s a `set!` replaces nor the "
+                            "closures a `vec-set!` removes from it: the program can "
+                            "start threads, and another thread may be reading what "
+                            "would be freed, so it leaks as before; "
                             "if each thread can have its own, declare it "
                             "`^thread-local` (owned-containers-plan P7; "
                             "`tur explain TUR-W0721`)",
@@ -2476,7 +2478,7 @@ void elab_owned_note_global_def(Elab *e, Binding *b, const Expr *init,
      * of a container, another place's closure). */
     g_ov_cur_fn = NULL;
     if (init) (void)ov_r2(init, OVP_KEEP);
-    if (init) ov_container_places_r2(init, false);
+    if (init) ov_container_places_r2(e, init, false);
     if (!ov_place_candidate(b)) {
         /* P7: a global that holds a container. */
         if (ov_container_place_def(b, init, had_forward_refs))
@@ -2710,13 +2712,17 @@ static const char *ov_kind_noun(OvKind k) {
 static void ov_place_keep_error(const Binding *g, Span at, const char *what) {
     experiment_warn_if_used("owned-containers");
     diag_emit_with_code(DIAG_ERROR, at, TUR_E0720_ELEMENT_BORROW_KEPT,
-                        "'%s' is a `^mut` global that owns its %s, and a `set!` of "
-                        "it frees the one it replaces, so it can only be lent here "
-                        "(to the container operations, or to a function that does "
-                        "not keep it); this use %s (owned-containers-plan P7)",
+                        "'%s' is a `^mut` global that owns its %s, and the program "
+                        "frees it while it runs (a `set!` frees the one it replaces, "
+                        "a `vec-set!` the closure it overwrites), so it can only be "
+                        "lent here (to the container operations, or to a function "
+                        "that does not keep it); this use %s (owned-containers-plan P7)",
                         g->name ? g->name->name : "?",
                         ov_kind_noun((OvKind)g->owned_place_kind), what);
-    diag_emit(DIAG_NOTE, g->owned_place_set_at, "the `set!` is here");
+    diag_emit(DIAG_NOTE, g->owned_place_set_at,
+              g->owned_place_set_is_discard
+                  ? "this frees one of its closures (the global's Vec owns them)"
+                  : "the `set!` is here");
 }
 
 static void ov_place_note_keep(Binding *g, Span at, const char *what) {
@@ -2732,12 +2738,16 @@ static void ov_place_note_keep(Binding *g, Span at, const char *what) {
     }
 }
 
-void elab_owned_note_container_set(Binding *g, Span at) {
+/* A `set!` of a container place, or a discard that frees one of its
+ * closures (`discard`): from here on the place frees what it held while the
+ * program runs, so its uses count and R2 holds. */
+static void ov_place_note_free(Binding *g, Span at, bool discard) {
     if (!g_opt_owned_containers || !g || !g->owned_place_kind) return;
     experiment_warn_if_used("owned-containers");
     if (!g->owned_place_has_set) {
         g->owned_place_has_set = true;
         g->owned_place_set_at = at;
+        g->owned_place_set_is_discard = discard;
     }
     uint32_t id = g->owned_place_id;
     if (g->owned_place_has_keep && id <= OV_MAX_PLACES) {
@@ -2746,6 +2756,10 @@ void elab_owned_note_container_set(Binding *g, Span at) {
         g_ov_n_keeps[id] = 0;
         g->owned_place_has_keep = false;
     }
+}
+
+void elab_owned_note_container_set(Binding *g, Span at) {
+    ov_place_note_free(g, at, false);
 }
 
 /* R1 for the value a container place's `set!` stores. */
@@ -3057,6 +3071,24 @@ static void ov_gp_walk(OvGp *w, const Expr *x, bool value_free) {
         case EX_CALL: {
             const Binding *fb = (!x->as.call_.fn_expr && call_dispatch_is_static(x))
                                     ? x->as.call_.fn_binding : NULL;
+            /* A closure `vec-set!` overwrites, or `vec-drop-last!` removes,
+             * from a global's Vec: the place frees it -- now, or once no
+             * call through the Vec is running (bit 3 of the helpers'
+             * `owned`, the place's id from bit 8). */
+            {
+                const char *nm = ov_fn_name(fb);
+                bool set = nm && strcmp(nm, "vec-set-o!") == 0 && x->as.call_.n_args == 4;
+                bool drop = nm && strcmp(nm, "vec-drop-last-o!") == 0 && x->as.call_.n_args == 2;
+                const Binding *dg = (set || drop) ? ov_gp_place(w, x->as.call_.args[0]) : NULL;
+                if (dg && ov_place_closures(dg)) {
+                    Expr *last = x->as.call_.args[x->as.call_.n_args - 1];
+                    Expr *lit = expr_new(g_ov_arena, EX_INT_LIT, TYPE_INT,
+                                         last ? last->span : x->span);
+                    lit->as.i = 8 + 256 * ov_place_wire_id(dg);
+                    ((Expr *)x)->as.call_.args[x->as.call_.n_args - 1] = lit;
+                    ov_place_note_free((Binding *)dg, x->span, true);
+                }
+            }
             if (x->as.call_.fn_expr) ov_gp_walk(w, x->as.call_.fn_expr, true);
             for (uint32_t i = 0; i < x->as.call_.n_args; i++) {
                 const Expr *a = x->as.call_.args[i];
@@ -3146,8 +3178,9 @@ static void ov_gp_walk(OvGp *w, const Expr *x, bool value_free) {
     cps_visit_children(x, ov_gp_visit, &u);
 }
 
-static void ov_container_places_r2(const Expr *body, bool value_free) {
+static void ov_container_places_r2(Elab *e, const Expr *body, bool value_free) {
     if (!g_ov_any_container_place || !body) return;
+    g_ov_arena = e->arena;
     OvGp w;
     memset(&w, 0, sizeof w);
     ov_gp_walk(&w, body, value_free);

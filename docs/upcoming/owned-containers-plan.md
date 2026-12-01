@@ -938,10 +938,23 @@ Each phase lands with a leak-checked fixture for what it frees and an
      output on all three engines; flag off it leaks 1272 B in 30
      allocations): a handler reassigns the very global it was called
      through, then reads its own capture.
-   - **Not yet**: the discards on a global's container -- a closure that
-     `vec-set!`, `vec-drop-last!`, `mutmap-set!` over an existing key or
-     `mutmap-delete!` removes from a global is not freed (it leaks, as it
-     always has; P2 frees them for a local), a `Map` of closures, a struct holding a container, a
+   - **The discards on a global's Vec** (built the same day): the closure
+     `vec-set!` overwrites and the one `vec-drop-last!` removes from a
+     global's Vec go to its place (bit 3 of `vec-set-o!`'s and
+     `vec-drop-last-o!`'s `owned`, the place's wire id from bit 8, patched
+     on the calls by the R2 walk), which frees them now or parks them while
+     a call through the Vec runs -- a handler may put its successor in its
+     own slot. A discard makes the place free what it holds as a `set!`
+     does, so its uses count and R2 holds even when the global is never
+     reassigned; `cps_place_finalize` turns the literal back to 0 for a
+     place that keeps (and warns, TUR-W0721, in a program that can start a
+     thread). Fixture: `owned-global-closures-discarded` (leak-checked,
+     the same output on all three engines; flag off it leaks 120 B in 5
+     allocations).
+   - **Not yet**: `mutmap-set!` over an existing key and `mutmap-delete!`
+     do not free the closure they discard, for a global or a local (they
+     take no `owned` word; it leaks, as it always has), a `Map` of
+     closures, a struct holding a container, a
      `^thread-local` container freed at its thread's exit (the per-thread
      block's destructor only drops closures; the thread's last container
      leaks), and the TCO caveat P6 has: a counted call in tail position is

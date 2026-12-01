@@ -1084,7 +1084,8 @@ struct Binding {
      * second is refused. */
     uint8_t             owned_place_kind;
     bool                owned_place_nested_set;
-    bool                owned_place_has_set;
+    bool                owned_place_has_set;   /* a set!, or a discard (below) */
+    bool                owned_place_set_is_discard; /* ...the first was a vec-set! */
     bool                owned_place_has_keep;
     Span                owned_place_set_at;
     Span                owned_place_keep_at;

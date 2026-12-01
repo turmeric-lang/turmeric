@@ -1922,6 +1922,20 @@ static void cps_place_finalize(Expr *x, const CpsPlaceCtx *cx) {
         if (wire != 0 && cps_place_keeps(wire, cx, x->as.call_.n_args == 1))
             x->as.call_.args[0]->as.i = 0;
     }
+    /* P7: a closure a global's Vec discards goes to the place (bit 3 of the
+     * helper's `owned`, the place's wire id from bit 8); a place that keeps
+     * keeps it too. */
+    if (x->kind == EX_CALL && !x->as.call_.fn_expr && x->as.call_.fn_binding &&
+        x->as.call_.fn_binding->name && x->as.call_.n_args >= 2) {
+        const char *nm = x->as.call_.fn_binding->name->name;
+        uint32_t n = x->as.call_.n_args;
+        Expr *last = x->as.call_.args[n - 1];
+        if (((strcmp(nm, "vec-set-o!") == 0 && n == 4) ||
+             (strcmp(nm, "vec-drop-last-o!") == 0 && n == 2)) &&
+            last && last->kind == EX_INT_LIT && (last->as.i & 8) && last->as.i >= 256 &&
+            cps_place_keeps((uint32_t)(last->as.i >> 8), cx, true))
+            last->as.i = 0;
+    }
     if (x->kind == EX_CLOSURE && x->as.closure_.closure && x->as.closure_.closure->fn)
         cps_place_finalize(x->as.closure_.closure->fn->body, cx);
     if (x->kind == EX_FN && x->as.fn_.fn)

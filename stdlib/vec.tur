@@ -195,7 +195,10 @@
 ;;;            last slot holds a strong rc<T> reference the Vec owns; bit 2:
 ;;;            the last slot is a closure the Vec owns, dropped
 ;;;            (owned-containers-plan, set by the compiler for a local Vec it
-;;;            proves owns its closures)
+;;;            proves owns its closures); bit 3: the closure goes to the
+;;;            place table row in the bits from 8 up, which drops it now or
+;;;            once no call through the global's Vec is running (P7, a
+;;;            global's Vec)
 ;;;
 ;;; Since: multiword-element-box-lifecycle
 
@@ -216,6 +219,8 @@
     if (__e) { rc_strong_decrement(__e); rc_free_queue_drain(); }
   }
   if (owned & 4) TUR_CLOSURE_DROP(vec->data[vec->len]);
+  else if ((owned & 8) && vec->data[vec->len])
+      (void)__TUR_CNAME_tur-owned-place-op__(2, owned >> 8, vec->data[vec->len]);
   ```)
 ;;; vec-drop-last! -- remove the last element of a Vec[A], freeing its box.
 ;;;
@@ -263,7 +268,8 @@
 ;;;            a strong rc<T> reference the Vec owns; bit 2: the slot is a
 ;;;            closure the Vec owns, dropped once the new one is stored
 ;;;            (owned-containers-plan, set by the compiler for a local Vec it
-;;;            proves owns its closures)
+;;;            proves owns its closures); bit 3: the old closure goes to the
+;;;            place table row in the bits from 8 up (P7, a global's Vec)
 ;;;
 ;;; Since: multiword-element-box-lifecycle
 
@@ -286,6 +292,8 @@
     TUR_REGION_NOTE(val);   /* region-lock-hardening: see vec-push! */
     vec->data[i] = (int64_t)val;
     if ((owned & 4) && prev) TUR_CLOSURE_DROP(prev);
+    else if ((owned & 8) && prev)
+        (void)__TUR_CNAME_tur-owned-place-op__(2, owned >> 8, prev);
     return;
   }
   tur_panic("vec-set! index out of bounds");

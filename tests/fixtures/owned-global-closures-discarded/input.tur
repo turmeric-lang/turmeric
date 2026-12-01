@@ -1,0 +1,37 @@
+;; owned-containers-plan P7 (--enable=owned-containers): a global Vec of
+;; closures frees the closure `vec-set!` overwrites and the one
+;; `vec-drop-last!` removes -- now, or, when a call through the Vec is
+;; running, once it returns.  The handler `self-replacing` installs puts a
+;; new handler in its own slot while it runs, then reads its capture `k`:
+;; it is parked until its call returns, then freed.  The global is never
+;; reassigned; the discards alone make it free what it holds.
+;;
+;; Leak-checked: flag off, every discarded closure leaks.
+
+(def ^mut handlers : (Vec (fn [int] int)) (vec-new))
+
+(defn plain [k : int] : (fn [int] int)
+  (fn [x : int] : int (+ x k)))
+
+;; A handler that overwrites its own slot, then reads its capture.
+(defn self-replacing [k : int] : (fn [int] int)
+  (fn [x : int] : int
+    (do (vec-set! handlers 0 (plain 1000))
+        (+ x k))))
+
+(defn main [] : int
+  (vec-push! handlers (self-replacing 5))
+  (vec-push! handlers (plain 20))
+  (vec-push! handlers (plain 30))
+  (println ((vec-get handlers 0) 1))
+  (println ((vec-get handlers 0) 1))
+  (vec-set! handlers 1 (plain 21))
+  (println ((vec-get handlers 1) 1))
+  (vec-drop-last! handlers)
+  (println (vec-len handlers))
+  (let [^mut i 0]
+    (while (< i 3)
+      (vec-set! handlers 1 (plain i))
+      (println ((vec-get handlers 1) 100))
+      (set! i (+ i 1))))
+  0)
