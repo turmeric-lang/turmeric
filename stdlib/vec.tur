@@ -812,6 +812,11 @@
 (defn tur-owned-place-enter [id : int] : nil (do (tur-owned-place-op 0 id 0) nil))
 ;;; tur-owned-place-leave -- internal: a call through place id ends.
 (defn tur-owned-place-leave [id : int] : nil (do (tur-owned-place-op 1 id 0) nil))
+;;; tur-owned-same? -- internal (P7): do two values hold the same word (a struct place keeps a container its new value shares)?
+(defn tur-owned-same? [A B] [a : A b : B] : bool
+  ```c
+  return (int64_t)(intptr_t)a == (int64_t)(intptr_t)b;
+  ```)
 ;;; tur-owned-place-state -- internal (P7): what a container place does with the one a set! replaced: 0 keep, 1 free now, 2 park.
 (defn tur-owned-place-state [id : int] : int (tur-owned-place-op 4 id 0))
 ;;; tur-owned-place-park -- internal (P7): park a thunk that frees a replaced container until the place's count is zero.

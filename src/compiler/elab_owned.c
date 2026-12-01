@@ -249,6 +249,7 @@ bool elab_owned_check_place_value(const Binding *g, const Expr *value);
 static bool ov_container_place_def(Binding *b, const Expr *init, bool had_forward_refs);
 static bool ov_container_place_value_ok(const Binding *g, const Expr *value);
 static Form *ov_container_place_rewrite_set(Elab *e, const Form *call, const Binding *b);
+static Form *ov_struct_place_rewrite_set(Elab *e, const Form *call, const Binding *b);
 static Form *ov_container_place_rewrite_call(Elab *e, Form *call);
 static void ov_container_places_r2(Elab *e, const Expr *body, bool value_free);
 static Arena *g_ov_arena;   /* the R2 walk's, for the discard patch */
@@ -256,6 +257,9 @@ static Elab  *g_ov_elab;
 static const char *ov_kind_noun(OvKind k);
 static OvKind ov_container_place_kind(const Binding *b);
 static bool g_ov_any_container_place;
+/* P7 S1: owned_place_kind of a struct global that owns its containers. */
+#define OV_STRUCT_PLACE 8
+static const AdtDef *ov_struct_place_def(const Binding *b);
 
 /* Is `x` the handle: the local (or a local bound to it), or a call to an
  * identity function on it whose other arguments do not name it. */
@@ -2372,8 +2376,14 @@ bool elab_owned_check_container_global_set(const Binding *b, Span at) {
     const char *nm = b->name ? b->name->name : "?";
     /* Why this global is not a place (ov_container_place_kind, the def). */
     const char *why =
-        k == OC_NONE ? "it is a struct that holds a container, which a `set!` does "
-                       "not free yet"
+        k == OC_NONE
+            ? (ov_struct_place_def(b)
+                   ? "its initial value is not its constructor over fresh "
+                     "containers, so it does not own them"
+                   : "it is a struct with a field that owns more than a plain "
+                     "container (a closure, a container of closures, a nested "
+                     "struct that owns something), which a `set!` does not free "
+                     "yet")
         : (k == OC_MAP && ov_owning_type(&val))
             ? "its values are closures, which freeing a persistent "
                                  "Map does not free (its versions share them)"
@@ -2584,6 +2594,7 @@ Form *elab_owned_place_rewrite_set(Elab *e, const Form *call, const Binding *b) 
         return NULL;
     const Form *v = call->as.list.items[2];
     if (v && v->tag == F_SYM && ov_sym_is(v->as.sym, "__ov_place_new")) return NULL;
+    if (b->owned_place_kind == OV_STRUCT_PLACE) return ov_struct_place_rewrite_set(e, call, b);
     if (b->owned_place_kind) return ov_container_place_rewrite_set(e, call, b);
     Arena *a = e->arena;
     Span sp = call->span;
@@ -2716,9 +2727,91 @@ static bool ov_place_closures(const Binding *b) {
 
 /* Called from elab_owned_note_global_def: make `b` a container place when
  * it is one.  True when it is (or was already) a place of either kind. */
+/* P7 S1: a `^mut` global of a by-value struct whose fields are plain values
+ * or containers whose elements own nothing, at least one of them a
+ * container.  (A container of closures in a struct, a closure field, or a
+ * nested struct that owns something stays TUR-E0722 for now.) */
+static const AdtDef *ov_struct_place_def(const Binding *b) {
+    if (!b || !b->is_global || !b->is_mut || b->is_atomic || b->is_dynvar ||
+        b->deferred_init)
+        return NULL;
+    const AdtDef *def = ov_byval_struct(&b->type);
+    if (!def) return NULL;
+    const CtorDef *c = def->ctors[0];
+    bool any = false;
+    for (uint32_t fi = 0; fi < c->n_fields; fi++) {
+        const Type *ft = c->fields[fi].full_type;
+        if (!ft) {
+            /* A scalar field carries its kind alone. */
+            if (ov_scalar_kind(c->fields[fi].kind)) continue;
+            return NULL;
+        }
+        OvKind k;
+        if (ov_struct_field_container(def, fi, &k)) {
+            Type val, key;
+            memset(&val, 0, sizeof val);
+            memset(&key, 0, sizeof key);
+            (void)ov_container_kind(ft, &val, &key);
+            if (ov_owning_type(&val)) return NULL;
+            any = true;
+            continue;
+        }
+        if (!ov_owns_nothing(*ft, 0)) return NULL;
+    }
+    return any ? def : NULL;
+}
+
+/* Is field `fi` of a struct place one of its containers? */
+static bool ov_struct_place_field_is_container(const Binding *g, uint32_t fi) {
+    const AdtDef *def = g ? ov_byval_struct(&g->type) : NULL;
+    OvKind k;
+    return def && ov_struct_field_container(def, fi, &k);
+}
+
+/* The constructor call `init` builds `def` over fresh containers.  The
+ * interpreter's elaboration binds the arguments in a `let` first, so a
+ * `let` whose body is the call is looked through: an argument that is one
+ * of its locals counts when that local's init is fresh. */
+static bool ov_struct_ctor_fresh(const AdtDef *def, const Expr *init) {
+    const Expr *c = ov_peel(init);
+    const Expr *lt = NULL;
+    if (c && c->kind == EX_LET) {
+        lt = c;
+        c = ov_peel(c->as.let_.body);
+    }
+    if (!c || c->kind != EX_CALL || !c->as.call_.ctor ||
+        c->as.call_.n_args != def->ctors[0]->n_fields ||
+        c->type.kind != TY_ADT || c->type.as.adt_.def != def)
+        return false;
+    for (uint32_t fi = 0; fi < c->as.call_.n_args; fi++) {
+        OvKind k;
+        if (!ov_struct_field_container(def, fi, &k)) continue;
+        const Expr *a = ov_peel(c->as.call_.args[fi]);
+        if (lt && a && a->kind == EX_VAR) {
+            const Expr *li = NULL;
+            for (uint32_t j = 0; j < lt->as.let_.n; j++)
+                if (lt->as.let_.bindings[j].binding == a->as.var.binding)
+                    li = lt->as.let_.bindings[j].init;
+            if (li && ov_fresh(li, 0)) continue;
+        }
+        if (!ov_fresh(a, 0)) return false;
+    }
+    return true;
+}
+
 static bool ov_container_place_def(Binding *b, const Expr *init, bool had_forward_refs) {
     OvKind k = ov_container_place_kind(b);
-    if (k == OC_NONE || !init || !ov_fresh(init, 0)) return false;
+    if (k == OC_NONE) {
+        const AdtDef *sd = ov_struct_place_def(b);
+        if (!sd || !init || !ov_struct_ctor_fresh(sd, init)) return false;
+        if (g_ov_n_places >= OV_MAX_PLACES) return false;
+        g_ov_places[++g_ov_n_places] = b;
+        b->owned_place_id = (uint16_t)g_ov_n_places;
+        b->owned_place_kind = OV_STRUCT_PLACE;
+        if (had_forward_refs) b->owned_place_uncounted = true;
+        return true;
+    }
+    if (!init || !ov_fresh(init, 0)) return false;
     if (g_ov_n_places >= OV_MAX_PLACES) return false;   /* no row: E0722 stays */
     g_ov_places[++g_ov_n_places] = b;
     b->owned_place_id = (uint16_t)g_ov_n_places;
@@ -2728,6 +2821,7 @@ static bool ov_container_place_def(Binding *b, const Expr *init, bool had_forwar
 }
 
 static const char *ov_kind_noun(OvKind k) {
+    if ((int)k == OV_STRUCT_PLACE) return "struct (with its containers)";
     switch (k) {
         case OC_VEC:    return "Vec";
         case OC_MUTMAP: return "MutableMap";
@@ -2795,8 +2889,73 @@ void elab_owned_note_container_set(Binding *g, Span at) {
 }
 
 /* R1 for the value a container place's `set!` stores. */
+/* R1 for a struct place: the constructor written at the `set!`, each
+ * container field fresh, a local (moved) or one of the global's own
+ * container fields -- the free keeps those (a pointer comparison). */
+static bool ov_struct_place_value_ok(const Binding *g, const Expr *value) {
+    const char *gn = g->name ? g->name->name : "?";
+    const AdtDef *def = ov_byval_struct(&g->type);
+    const Expr *c = ov_peel(value);
+    if (c && c->kind == EX_VAR && c->as.var.binding &&
+        ov_sym_is(c->as.var.binding->name, "__ov_place_new"))
+        return true;
+    /* The interpreter's shape: the arguments bound in a `let` around it. */
+    const Expr *lt = NULL;
+    if (c && c->kind == EX_LET) {
+        lt = c;
+        c = ov_peel(c->as.let_.body);
+    }
+    if (!def || !c || c->kind != EX_CALL || !c->as.call_.ctor ||
+        c->as.call_.n_args != def->ctors[0]->n_fields) {
+        experiment_warn_if_used("owned-containers");
+        diag_emit_with_code(DIAG_ERROR, value->span, TUR_E0719_OWN_ARG_NOT_AN_OWNER,
+                            "'%s' is a `^mut` global that owns the containers in its "
+                            "fields -- `set!` frees the ones the new value does not "
+                            "hold -- so its new value must be built with its "
+                            "constructor here, over containers it can own "
+                            "(owned-containers-plan P7)", gn);
+        return false;
+    }
+    for (uint32_t fi = 0; fi < c->as.call_.n_args; fi++) {
+        OvKind k;
+        if (!ov_struct_field_container(def, fi, &k)) continue;
+        const Expr *a = c->as.call_.args[fi];
+        if (lt) {
+            const Expr *pv = ov_peel(a);
+            for (uint32_t j = 0; pv && pv->kind == EX_VAR && j < lt->as.let_.n; j++)
+                if (lt->as.let_.bindings[j].binding == pv->as.var.binding) {
+                    a = lt->as.let_.bindings[j].init;
+                    break;
+                }
+        }
+        if (ov_fresh(a, 0)) continue;
+        const Expr *pa = ov_peel(a);
+        if (pa && pa->kind == EX_GET_FIELD) {
+            const Expr *se = ov_peel(pa->as.get_field_.struct_expr);
+            if (se && se->kind == EX_VAR && se->as.var.binding == g) continue;
+        }
+        if (pa && pa->kind == EX_VAR && pa->as.var.binding &&
+            !pa->as.var.binding->is_global && !pa->as.var.binding->is_param &&
+            !pa->as.var.binding->is_borrow) {
+            pa->as.var.binding->own_moved = true;
+            binding_mark_moved(pa->as.var.binding, a->span);
+            continue;
+        }
+        experiment_warn_if_used("owned-containers");
+        diag_emit_with_code(DIAG_ERROR, a->span, TUR_E0719_OWN_ARG_NOT_AN_OWNER,
+                            "'%s' is a `^mut` global that owns the containers in its "
+                            "fields, so field '%s' of its new value must be one it can "
+                            "own: a fresh container, a local (moved), or one of the "
+                            "global's own fields (owned-containers-plan P7)",
+                            gn, def->ctors[0]->fields[fi].name ? def->ctors[0]->fields[fi].name : "?");
+        return false;
+    }
+    return true;
+}
+
 static bool ov_container_place_value_ok(const Binding *g, const Expr *value) {
     const char *gn = g->name ? g->name->name : "?";
+    if (g->owned_place_kind == OV_STRUCT_PLACE) return ov_struct_place_value_ok(g, value);
     if (ov_fresh(value, 0)) return true;
     const Expr *pv = ov_peel(value);
     const char *why = "it is not a container this `set!` can own -- a fresh one "
@@ -2827,6 +2986,106 @@ static bool ov_container_place_value_ok(const Binding *g, const Expr *value) {
 
 static Form *ov_sym_target(Elab *e, const void *ud, Span span) {
     return form_sym(e->arena, span, intern_cstr(e->st, (const char *)ud));
+}
+
+/* P7 S1: `(set! G v)` on a struct place.  The struct is a unique value,
+ * so the old one is not bound whole: each of its container fields is, with
+ * whether the new value holds it -- decided at the `set!`, so a parked
+ * free frees exactly what this `set!` let go of:
+ *
+ *   (let [__ov_place_new (:: v T)
+ *         __ov_old_0     (. G f0)
+ *         __ov_dead_0    (not (or (tur-owned-same? __ov_old_0 (. __ov_place_new f0)) ...))
+ *         ...]
+ *     (set! G __ov_place_new)
+ *     (let [__ov_place_s (tur-owned-place-state ID)]
+ *       (when (= __ov_place_s 1) FREE)
+ *       (when (= __ov_place_s 2) (tur-owned-place-park ID (fn [] (do FREE 0))))))
+ *
+ * FREE is `(do (when __ov_dead_0 (free __ov_old_0)) ...)`. */
+static Form *ov_struct_place_rewrite_set(Elab *e, const Form *call, const Binding *b) {
+    Arena *a = e->arena;
+    Span sp = call->span;
+    const AdtDef *def = ov_byval_struct(&b->type);
+    const CtorDef *c = def->ctors[0];
+    uint32_t nc = 0;
+    for (uint32_t fi = 0; fi < c->n_fields; fi++)
+        if (ov_struct_place_field_is_container(b, fi)) nc++;
+    Form **binds = (Form **)arena_alloc(a, (2 + 4 * nc) * sizeof(Form *));
+    uint32_t nb = 0;
+    Form *nv = (Form *)call->as.list.items[2];
+    Form *tf = type_to_form(e, &b->type, sp);
+    if (tf) {
+        Form *asc_i[3] = { form_sym(a, nv->span, e->sym_ascribe), nv, tf };
+        nv = form_list(a, nv->span, asc_i, 3);
+    }
+    binds[nb++] = form_sym(a, sp, intern_cstr(e->st, "__ov_place_new"));
+    binds[nb++] = nv;
+    Form **free_i = (Form **)arena_alloc(a, (nc + 2) * sizeof(Form *));
+    uint32_t nf = 0;
+    free_i[nf++] = form_sym(a, sp, intern_cstr(e->st, "do"));
+    for (uint32_t fi = 0; fi < c->n_fields; fi++) {
+        OvKind k;
+        if (!ov_struct_field_container(def, fi, &k)) continue;
+        char oldn[32], deadn[32];
+        snprintf(oldn, sizeof oldn, "__ov_old_%u", (unsigned)fi);
+        snprintf(deadn, sizeof deadn, "__ov_dead_%u", (unsigned)fi);
+        const char *oldi = intern_cstr(e->st, oldn)->name;
+        Form *rd_i[3] = { form_sym(a, sp, intern_cstr(e->st, ".")),
+                          form_sym(a, sp, b->name),
+                          form_sym(a, sp, intern_cstr(e->st, c->fields[fi].name)) };
+        binds[nb++] = form_sym(a, sp, intern_cstr(e->st, oldn));
+        binds[nb++] = form_list(a, sp, rd_i, 3);
+        Form **cmps = (Form **)arena_alloc(a, (nc + 1) * sizeof(Form *));
+        uint32_t ncmp = 0;
+        cmps[ncmp++] = form_sym(a, sp, intern_cstr(e->st, "or"));
+        for (uint32_t fj = 0; fj < c->n_fields; fj++) {
+            if (!ov_struct_place_field_is_container(b, fj)) continue;
+            Form *nr_i[3] = { form_sym(a, sp, intern_cstr(e->st, ".")),
+                              form_sym(a, sp, intern_cstr(e->st, "__ov_place_new")),
+                              form_sym(a, sp, intern_cstr(e->st, c->fields[fj].name)) };
+            Form *same_i[3] = { form_sym(a, sp, intern_cstr(e->st, "tur-owned-same?")),
+                                form_sym(a, sp, intern_cstr(e->st, oldn)),
+                                form_list(a, sp, nr_i, 3) };
+            cmps[ncmp++] = form_list(a, sp, same_i, 3);
+        }
+        Form *shared = ncmp == 2 ? cmps[1] : form_list(a, sp, cmps, ncmp);
+        Form *not_i[2] = { form_sym(a, sp, intern_cstr(e->st, "not")), shared };
+        binds[nb++] = form_sym(a, sp, intern_cstr(e->st, deadn));
+        binds[nb++] = form_list(a, sp, not_i, 2);
+        Form *when_i[3] = { form_sym(a, sp, intern_cstr(e->st, "when")),
+                            form_sym(a, sp, intern_cstr(e->st, deadn)),
+                            ov_drop_form(e, ov_sym_target, oldi, k, false, sp) };
+        free_i[nf++] = form_list(a, sp, when_i, 3);
+    }
+    free_i[nf++] = form_int(a, sp, 0);
+    Form *free_now = form_list(a, sp, free_i, nf);
+    Form *free_later = form_list(a, sp, free_i, nf);
+    Form *set_i[3] = { call->as.list.items[0], form_sym(a, sp, b->name),
+                       form_sym(a, sp, intern_cstr(e->st, "__ov_place_new")) };
+    Form *state_i[2] = { form_sym(a, sp, intern_cstr(e->st, "tur-owned-place-state")),
+                         form_int(a, sp, ov_place_wire_id(b)) };
+    Form *sbind_i[2] = { form_sym(a, sp, intern_cstr(e->st, "__ov_place_s")),
+                         form_list(a, sp, state_i, 2) };
+    Form *eq1_i[3] = { form_sym(a, sp, intern_cstr(e->st, "=")),
+                       form_sym(a, sp, intern_cstr(e->st, "__ov_place_s")), form_int(a, sp, 1) };
+    Form *now_i[3] = { form_sym(a, sp, intern_cstr(e->st, "when")),
+                       form_list(a, sp, eq1_i, 3), free_now };
+    Form *eq2_i[3] = { form_sym(a, sp, intern_cstr(e->st, "=")),
+                       form_sym(a, sp, intern_cstr(e->st, "__ov_place_s")), form_int(a, sp, 2) };
+    Form *fn_i[3] = { form_sym(a, sp, intern_cstr(e->st, "fn")), form_vec(a, sp, NULL, 0),
+                      free_later };
+    Form *park_i[3] = { form_sym(a, sp, intern_cstr(e->st, "tur-owned-place-park")),
+                        form_int(a, sp, ov_place_wire_id(b)), form_list(a, sp, fn_i, 3) };
+    Form *later_i[3] = { form_sym(a, sp, intern_cstr(e->st, "when")),
+                         form_list(a, sp, eq2_i, 3), form_list(a, sp, park_i, 3) };
+    Form *slet_i[4] = { form_sym(a, sp, intern_cstr(e->st, "let")),
+                        form_vec(a, sp, sbind_i, 2),
+                        form_list(a, sp, now_i, 3), form_list(a, sp, later_i, 3) };
+    Form *let_i[4] = { form_sym(a, sp, intern_cstr(e->st, "let")),
+                       form_vec(a, sp, binds, nb),
+                       form_list(a, sp, set_i, 3), form_list(a, sp, slet_i, 4) };
+    return form_list(a, sp, let_i, 4);
 }
 
 /* `(set! G v)` on a container place (see above). */
@@ -2887,12 +3146,44 @@ static Form *ov_container_place_rewrite_set(Elab *e, const Form *call, const Bin
     return form_list(a, sp, let_i, 4);
 }
 
-/* The container place a Form names: the bare symbol, or `(:: g T)`. */
+/* Field `name` of struct place `g`, when it is one of its containers. */
+static bool ov_struct_place_field_named(const Binding *g, const char *name) {
+    const AdtDef *def = g ? ov_byval_struct(&g->type) : NULL;
+    if (!def || !name) return false;
+    const CtorDef *c = def->ctors[0];
+    for (uint32_t fi = 0; fi < c->n_fields; fi++)
+        if (c->fields[fi].name && strcmp(c->fields[fi].name, name) == 0)
+            return ov_struct_place_field_is_container(g, fi);
+    return false;
+}
+
+/* The container place a Form names: the bare symbol, `(:: g T)`, or a
+ * container field of a struct place, `(. g f)` / `(.f g)`. */
 static Binding *ov_form_container_place(Elab *e, const Form *f) {
     for (int guard = 0; f && guard < 4; guard++) {
         if (f->tag == F_SYM) {
             Binding *b = scope_lookup(e->scope, f->as.sym);
             return (b && b->owned_place_id && b->owned_place_kind) ? b : NULL;
+        }
+        if (f->tag == F_LIST && f->as.list.len >= 2 && f->as.list.items[0] &&
+            f->as.list.items[0]->tag == F_SYM && f->as.list.items[0]->as.sym) {
+            const char *h = f->as.list.items[0]->as.sym->name;
+            const Form *sv = NULL, *fld = NULL;
+            if (strcmp(h, ".") == 0 && f->as.list.len == 3) {
+                sv = f->as.list.items[1];
+                fld = f->as.list.items[2];
+            } else if (h[0] == '.' && h[1] && f->as.list.len == 2) {
+                sv = f->as.list.items[1];
+            }
+            if (sv && sv->tag == F_SYM) {
+                Binding *b = scope_lookup(e->scope, sv->as.sym);
+                const char *fname = fld && fld->tag == F_SYM && fld->as.sym ? fld->as.sym->name
+                                  : (!fld ? h + 1 : NULL);
+                if (b && b->owned_place_kind == OV_STRUCT_PLACE &&
+                    ov_struct_place_field_named(b, fname))
+                    return b;
+                if (b && b->owned_place_kind == OV_STRUCT_PLACE) return NULL;
+            }
         }
         if (f->tag == F_LIST && f->as.list.len == 3 && f->as.list.items[0] &&
             f->as.list.items[0]->tag == F_SYM && f->as.list.items[0]->as.sym == e->sym_ascribe) {
@@ -2967,6 +3258,8 @@ static Form *ov_container_place_rewrite_call(Elab *e, Form *call) {
     Binding *fb = (head && head->tag == F_SYM) ? scope_lookup(e->scope, head->as.sym) : NULL;
     /* A macro (no binding) expands to calls and `let`s, which count. */
     if (!fb) return NULL;
+    /* A constructor runs no code: it only stores what it is handed. */
+    if (head->as.sym && elab_lookup_ctor(e, head->as.sym)) return NULL;
     bool runs_code = true;
     if (fb->body_is_inline_c) {
         runs_code = false;
@@ -3059,6 +3352,14 @@ static bool ov_counted_wrapper(const Expr *x) {
 static const Binding *ov_gp_place(const OvGp *w, const Expr *x) {
     x = ov_peel(x);
     if (!x) return NULL;
+    if (x->kind == EX_GET_FIELD) {
+        const Expr *se = ov_peel(x->as.get_field_.struct_expr);
+        const Binding *sb = (se && se->kind == EX_VAR) ? se->as.var.binding : NULL;
+        if (sb && sb->owned_place_kind == OV_STRUCT_PLACE &&
+            ov_struct_place_field_is_container(sb, x->as.get_field_.field_idx))
+            return sb;
+        return NULL;
+    }
     if (x->kind == EX_VAR && x->as.var.binding) {
         const Binding *b = x->as.var.binding;
         if (b->owned_place_id && b->owned_place_kind) return b;
@@ -3076,10 +3377,39 @@ static const Binding *ov_gp_place(const OvGp *w, const Expr *x) {
 
 static void ov_gp_walk(OvGp *w, const Expr *x, bool value_free);
 
+/* The value a struct place's `set!` stores: R1 let its constructor take the
+ * global's own container fields, which are not kept by that (the free keeps
+ * what the new value holds).  The interpreter's elaboration binds the
+ * arguments in a `let` around the call; both shapes are seen. */
+static bool ov_gp_struct_field_read(const OvGp *w, const Expr *a);
+static void ov_gp_walk_struct_value(OvGp *w, const Expr *v) {
+    const Expr *c = ov_peel(v);
+    if (c && c->kind == EX_LET) {
+        for (uint32_t j = 0; j < c->as.let_.n; j++) {
+            const Expr *li = c->as.let_.bindings[j].init;
+            if (!ov_gp_struct_field_read(w, li)) ov_gp_walk(w, li, false);
+        }
+        c = ov_peel(c->as.let_.body);
+    }
+    if (c && c->kind == EX_CALL && c->as.call_.ctor) {
+        for (uint32_t k = 0; k < c->as.call_.n_args; k++)
+            if (!ov_gp_struct_field_read(w, c->as.call_.args[k]))
+                ov_gp_walk(w, c->as.call_.args[k], false);
+        return;
+    }
+    ov_gp_walk(w, v, false);
+}
+
 typedef struct { OvGp *w; } OvGpVisit;
 static bool ov_gp_visit(const Expr *c, void *ud) {
     ov_gp_walk(((OvGpVisit *)ud)->w, c, false);
     return false;
+}
+
+static bool ov_gp_struct_field_read(const OvGp *w, const Expr *a) {
+    const Binding *fg = ov_gp_place(w, a);
+    const Expr *pk = ov_peel(a);
+    return fg && fg->owned_place_kind == OV_STRUCT_PLACE && pk && pk->kind == EX_GET_FIELD;
 }
 
 static void ov_gp_walk(OvGp *w, const Expr *x, bool value_free) {
@@ -3100,6 +3430,37 @@ static void ov_gp_walk(OvGp *w, const Expr *x, bool value_free) {
         return;
     }
     switch (x->kind) {
+        case EX_GET_FIELD: {
+            /* A plain field of a struct place is a copy: no use of it. */
+            const Expr *se = ov_peel(x->as.get_field_.struct_expr);
+            if (se && se->kind == EX_VAR && se->as.var.binding &&
+                se->as.var.binding->owned_place_kind == OV_STRUCT_PLACE)
+                return;
+            break;
+        }
+        case EX_SET: {
+            /* A `set!` the interpreter does not rewrite. */
+            const Binding *tb = x->as.set_.target;
+            if (tb && tb->owned_place_kind == OV_STRUCT_PLACE) {
+                ov_gp_walk_struct_value(w, x->as.set_.value);
+                return;
+            }
+            break;
+        }
+        case EX_SET_FIELD: {
+            const Expr *se = ov_peel(x->as.set_field_.receiver);
+            const Binding *sb = (se && se->kind == EX_VAR) ? se->as.var.binding : NULL;
+            if (sb && sb->owned_place_kind == OV_STRUCT_PLACE) {
+                if (ov_struct_place_field_is_container(sb, x->as.set_field_.field_idx))
+                    ov_place_note_keep((Binding *)sb, x->span,
+                                       "stores into one of its container fields (the "
+                                       "container there would leak) -- change the "
+                                       "container in place, or reassign the global");
+                ov_gp_walk(w, x->as.set_field_.value, false);
+                return;
+            }
+            break;
+        }
         case EX_CALL: {
             const Binding *fb = (!x->as.call_.fn_expr && call_dispatch_is_static(x))
                                     ? x->as.call_.fn_binding : NULL;
@@ -3138,9 +3499,14 @@ static void ov_gp_walk(OvGp *w, const Expr *x, bool value_free) {
                 const Expr *a = x->as.call_.args[i];
                 const Binding *ag = ov_gp_place(w, a);
                 if (ag) {
-                    if (!fb || x->as.call_.ctor || !ov_callee_lends(fb, i))
+                    const Expr *pa = ov_peel(a);
+                    bool whole = ag->owned_place_kind == OV_STRUCT_PLACE &&
+                                 pa && pa->kind == EX_VAR;
+                    if (!fb || x->as.call_.ctor || whole || !ov_callee_lends(fb, i))
                         ov_place_note_keep((Binding *)ag, a->span,
-                                           fb && ov_free_op_name(ov_fn_name(fb))
+                                           whole ? "hands the whole struct on -- pass "
+                                                   "the fields it needs instead"
+                                           : fb && ov_free_op_name(ov_fn_name(fb))
                                                ? "frees it -- reassign it instead"
                                                : "hands it to a callee that may keep it");
                     ov_gp_walk(w, a, true);
@@ -3158,10 +3524,15 @@ static void ov_gp_walk(OvGp *w, const Expr *x, bool value_free) {
                 const Expr *init = x->as.let_.bindings[i].init;
                 const Binding *lb = x->as.let_.bindings[i].binding;
                 const Binding *ig = ov_gp_place(w, init);
+                /* The new value a struct place's `set!` stores. */
+                if (lb && lb->name && strcmp(lb->name->name, "__ov_place_new") == 0) {
+                    ov_gp_walk_struct_value(w, init);
+                    continue;
+                }
                 if (ig && lb && lb->name) {
                     const char *nm = lb->name->name;
-                    /* The place `set!` rewrite's own copy of the old value. */
-                    if (strcmp(nm, "__ov_place_old") == 0) continue;
+                    /* The place `set!` rewrites' own copies of the old value. */
+                    if (strncmp(nm, "__ov_", 5) == 0) continue;
                     if (strncmp(nm, "__tur_", 6) == 0) {
                         if (w->n < 16) { w->alias[w->n] = lb; w->of[w->n] = ig; w->n++; }
                         ov_gp_walk(w, init, true);

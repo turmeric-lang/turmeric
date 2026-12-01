@@ -199,9 +199,17 @@ so far:
   global that is never reassigned is not restricted. In a program that can
   start threads the old one is not freed (TUR-W0721), unless the global is
   `^thread-local`.
+- **A `^mut` global struct owns the containers in its fields** when its
+  fields are plain values and containers whose elements own nothing. A
+  `set!` frees each container the new value does not hold, so `(set! state
+  (State (. state items) (+ (. state ticks) 1)))` keeps `items`. Build the
+  new value with the constructor at the `set!` (its containers fresh, a
+  local, or the global's own fields), and read the global through its
+  fields: once it is reassigned, handing the whole struct to a function or
+  storing into a container field is TUR-E0720 (for now).
 - **Some globals that hold a container cannot be reassigned yet.** A
-  persistent `Map` of closures, or a struct that holds a container, is not
-  freed when a `set!` replaces it, so for now the flag refuses the `set!`
+  persistent `Map` of closures, or a struct holding closures, is not freed
+  when a `set!` replaces it, so for now the flag refuses the `set!`
   (TUR-E0722) rather than leak it. Change the container in place
   (`vec-push!`, `vec-set!`, `mutmap-set!`, ...). The rest of phase P7 of the
   plan lifts this, and the flag does not become the default before it does.

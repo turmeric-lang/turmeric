@@ -1,0 +1,31 @@
+;; owned-containers-plan P7 S1: a global struct that owns its containers and
+;; is reassigned can only be read through its fields.  Each use below is
+;; refused at its own place:
+;;
+;;   show   -- hands the whole struct to a function (pass its fields)
+;;   stash  -- stores a new container into a container field (the one there
+;;             would leak)
+;;   reload -- a new value not built with the constructor at the `set!`
+;;   adopt  -- a field the global cannot own (another global's container)
+;;
+;; Plain fields are read and written freely (`bump`).
+
+(defstruct State [items : (Vec int) ticks : int])
+
+(def ^mut state : State (State (vec-new) 0))
+(def ^mut spare : (Vec int) (vec-new))
+
+(defn make-state [] : State (State (vec-new) 0))
+(defn show [s : State] : int (. s ticks))
+(defn stash [] : nil (set! (.items state) (:: (vec-new) (Vec int))))
+(defn bump [] : nil (set! (.ticks state) (+ (. state ticks) 1)))
+(defn reload [] : nil (set! state (make-state)))
+(defn adopt [] : nil (set! state (State spare 0)))
+
+(defn main [] : int
+  (bump)
+  (println (show state))
+  (stash)
+  (reload)
+  (adopt)
+  0)

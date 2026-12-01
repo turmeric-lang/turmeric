@@ -29,10 +29,12 @@
 > through a `defn` parameter is owned by the box it is stored in. **P7, added
 > 2026-12-01 to replace the refusal of a `set!` of a global holding a
 > container (TUR-E0722), is built for a `Vec` or `MutableMap` (closures
-> included) and a `Map` or `Set` whose elements own nothing**: a `set!`
-> frees the one it replaces, deferred while a use holding it runs. A `Map`
-> of closures and a struct holding a container are still refused
-> (TUR-E0722); P8 (graduation) waits for them.
+> included), a `Map` or `Set` whose elements own nothing, and a struct of
+> plain fields and such containers (S1: read through its fields)**: a
+> `set!` frees what it replaces, deferred while a use holding it runs. A
+> `Map` of closures and a struct holding closures are still refused
+> (TUR-E0722), and a struct handed whole to a function or rebuilt by one is
+> S2; P8 (graduation) waits for them.
 > An `rc`-shared container is P6's open part.
 >
 > Drafted 2026-11-30. Decided so far: the model (a
@@ -981,7 +983,8 @@ Each phase lands with a leak-checked fixture for what it frees and an
      struct), `errors/owned-global-container-not-lent`,
      `errors/owned-global-container-set-not-owner`.
 
-   **Designed 2026-12-01, not built: a struct that holds a container.** The
+   **Designed 2026-12-01, S1 built the same day: a struct that holds a
+   container.** The
    idiom it has to serve is a game or app state reassigned every frame and
    handed whole to the code that reads it:
 
@@ -1026,6 +1029,27 @@ Each phase lands with a leak-checked fixture for what it frees and an
      admit the idiom above. A struct with a closure field, or a nested
      struct that owns something, stays refused until its own drop is
      settled.
+   - **S1, as built** (`ov_struct_place_def`, `ov_struct_place_rewrite_set`):
+     a struct whose fields are plain values and containers whose elements
+     own nothing (a container of closures in a struct stays TUR-E0722),
+     initialised with its constructor over fresh containers. The struct is
+     a unique value, so the `set!` does not bind the old one whole: it
+     binds each old container field, and whether the new value holds it
+     (`tur-owned-same?`, a word compare), before the store; the free then
+     frees the ones let go of, now or from a parked thunk. R1 takes the
+     constructor written at the `set!`, its container fields fresh, a
+     moved local, or one of the global's own (TUR-E0719 otherwise, naming
+     the field). R2: a plain field is read and written freely; a container
+     field read is lent and counted like a container place (a constructor
+     call is not counted -- it runs no code); handing the whole struct to a
+     function, or storing into a container field, is TUR-E0720 once the
+     global is reassigned. The interpreter elaborates a constructor's
+     arguments into a `let` around it; R1, R2 and the initial value's
+     check look through that shape. Fixtures:
+     `owned-global-struct-dropped` (leak-checked, the same output on all
+     three engines; flag off it leaks 680 B in 21 allocations),
+     `errors/owned-global-struct-not-lent`; `errors/owned-global-container-set`'s
+     struct case is now a struct holding a Vec of closures.
 9. **P8: graduation.** The refused-site counts, the migrations, and the flag
    becomes the default. Not before P7: the flag does not graduate with a
    refusal that limits what a global can hold.

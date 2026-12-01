@@ -1,0 +1,50 @@
+;; owned-containers-plan P7 S1 (--enable=owned-containers): a `^mut` global
+;; struct owns the containers in its fields.  A `set!` frees each container
+;; of the old value that the new value does not hold -- so `tick`, which
+;; hands `items` and `seen` straight back, frees nothing, and `restart`
+;; frees both.  `(map-assoc (. state seen) i i)` makes a new version and the
+;; old one is freed.  `sum-then-restart` is lent `items` and reassigns the
+;; global mid-call: the old Vec is parked until the call returns.
+;;
+;; Leak-checked: flag off, every replaced container leaks.
+
+(defstruct State [items : (Vec int) seen : (Map int int) ticks : int])
+
+(def ^mut state : State (State (vec-new) (map-new) 0))
+
+(defn total [v : (Vec int)] : int
+  (let [^mut i 0
+        ^mut s 0]
+    (while (< i (vec-len v))
+      (set! s (+ s (vec-get v i)))
+      (set! i (+ i 1)))
+    s))
+
+(defn tick [] : nil
+  (set! state (State (. state items) (. state seen) (+ (. state ticks) 1))))
+
+(defn restart [] : nil
+  (set! state (State (vec-of 1 2 3) (map-new) 0)))
+
+(defn sum-then-restart [v : (Vec int)] : int
+  (let [before (vec-len v)]
+    (restart)
+    (+ before (vec-len v))))
+
+(defn main [] : int
+  (vec-push! (. state items) 5)
+  (tick)
+  (tick)
+  (println (. state ticks))
+  (println (total (. state items)))
+  (restart)
+  (println (total (. state items)))
+  (let [^mut i 0]
+    (while (< i 3)
+      (set! state (State (vec-of i (+ i 1)) (map-assoc (. state seen) i i) i))
+      (set! i (+ i 1))))
+  (println (map-count (. state seen)))
+  (println (total (. state items)))
+  (println (sum-then-restart (. state items)))
+  (println (total (. state items)))
+  0)

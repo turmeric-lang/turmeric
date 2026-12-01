@@ -3761,7 +3761,9 @@ static const DiagExplanation diag_explanations_[] = {
       "\n"
       "  - it is a persistent Map of closures (its versions share their\n"
       "    entries, and freeing a Map does not free its closures);\n"
-      "  - it is a struct that holds a container;\n"
+      "  - it is a struct with a field that owns more than a plain container\n"
+      "    (a closure, a container of closures, a nested struct that owns\n"
+      "    something) -- a struct of plain fields and containers is freed;\n"
       "  - its elements own something else (a boxed key or value);\n"
       "  - its initial value is not a fresh container (start it from vec-new,\n"
       "    map-new, ...).\n"
@@ -3771,8 +3773,7 @@ static const DiagExplanation diag_explanations_[] = {
       "\n"
       "Change the container in place instead (vec-push!, vec-set!,\n"
       "vec-drop-last!, mutmap-set!, mutmap-delete!), or hold a MutableMap of\n"
-      "closures, which is freed with them.  The rest of P7 lifts this for a\n"
-      "struct.\n"
+      "closures, which is freed with them.\n"
       "See docs/upcoming/owned-containers-plan.md (P6, P7).\n",
     },
     { TUR_E0006_OPERATOR_LOOKUP_FAILED,

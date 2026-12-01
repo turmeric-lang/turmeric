@@ -1,4 +1,5 @@
 TUR-E0722
 'routes' is a global that holds a persistent Map
 its values are closures
-'bag' is a global that holds a struct with a container in it
+'hooks' is a global that holds a struct with a container in it
+a container of closures
