@@ -130,8 +130,9 @@ so far:
   local whose last use is the push are accepted (the local is moved, so
   calling or pushing it again is TUR-E0005, and so is pushing it once per loop
   turn). A parameter, a global or another container's element is refused with
-  TUR-E0719: move a value you own, or share it with `rc<T>`. The container does
-  not yet drop its closure elements; that waits for the plan's generic push.
+  TUR-E0719: move a value you own, or share it with `rc<T>`. A local Vec that
+  stays in its `let` drops its closures with it; an explicit `vec-free`, or a
+  Vec kept in a struct or a global, does not drop its elements yet.
 - **A function that pushes its parameter consumes it.** `(defn stash [v f]
   (vec-push! v f))` takes `f` over, so its callers give `f` up as they would
   to `vec-push!`, and so does a function that passes its parameter on to

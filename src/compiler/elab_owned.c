@@ -967,7 +967,7 @@ bool elab_owned_check_own_args(Elab *e, Expr *call_expr, const Binding *fb) {
 
 /* `(vec-free-o v (+ (tur-vec-elem-wide? v) (* 2 (tur-vec-elem-rc? v))))` --
  * what `(vec-free v)` expands to, without its alias `let`. */
-static Expr *ov_drop_call(Elab *e, const Binding *v, Span span) {
+static Expr *ov_drop_call(Elab *e, const Binding *v, bool closures, Span span) {
     Arena *a = e->arena;
     const Symbol *vs = v->name;
     Form *wide_items[2] = { form_sym(a, span, intern_cstr(e->st, "tur-vec-elem-wide?")),
@@ -977,12 +977,14 @@ static Expr *ov_drop_call(Elab *e, const Binding *v, Span span) {
     Form *mul_items[3] = { form_sym(a, span, intern_cstr(e->st, "*")),
                            form_int(a, span, 2),
                            form_list(a, span, rc_items, 2) };
-    Form *add_items[3] = { form_sym(a, span, intern_cstr(e->st, "+")),
+    Form *add_items[4] = { form_sym(a, span, intern_cstr(e->st, "+")),
                            form_list(a, span, wide_items, 2),
-                           form_list(a, span, mul_items, 3) };
+                           form_list(a, span, mul_items, 3),
+                           /* bit 2: each slot is a closure the Vec owns */
+                           form_int(a, span, closures ? 4 : 0) };
     Form *call_items[3] = { form_sym(a, span, intern_cstr(e->st, "vec-free-o")),
                             form_sym(a, span, vs),
-                            form_list(a, span, add_items, 3) };
+                            form_list(a, span, add_items, 4) };
     return elab_form(e, form_list(a, span, call_items, 3));
 }
 
@@ -1001,7 +1003,14 @@ Expr *elab_owned_container_scope_drops(Elab *e, LetBinding *binds, uint32_t n_bi
         if (!v || !v->name || v->is_global) continue;
         if (!ov_type_is_vec(&v->type, NULL)) continue;
         experiment_warn_if_used("owned-containers");
-        if (!owned_vec_elem_owns_nothing(&v->type)) continue;
+        /* P2's drop, for the one container it is sound for so far: a local
+         * the walk below proves stays in its `let`, whose closure elements
+         * every way in and out of is checked (R1 moves, R2 borrows, P4's
+         * generic copies).  An explicit vec-free, a field or a global keep
+         * today's behaviour. */
+        Type elem;
+        bool closures = ov_type_is_vec(&v->type, &elem) && ov_owning_type(&elem);
+        if (!closures && !owned_vec_elem_owns_nothing(&v->type)) continue;
         if ((moved_during_init && moved_during_init[k]) || v->is_moved) continue;
         if (!owned_vec_init_is_fresh(binds[k].init)) continue;
         const Expr *later[64];
@@ -1020,7 +1029,7 @@ Expr *elab_owned_container_scope_drops(Elab *e, LetBinding *binds, uint32_t n_bi
         /* The name must still find this binding (a later binding of the same
          * let may shadow it). */
         if (scope_lookup(e->scope, v->name) != v) continue;
-        Expr *call = ov_drop_call(e, v, span);
+        Expr *call = ov_drop_call(e, v, closures, span);
         if (!call) continue;
         Expr *d = expr_new(e->arena, EX_DEFER, TYPE_NIL, span);
         d->as.defer_.body = call;

@@ -13,8 +13,10 @@
 > `vec-replace!` join `vec-pop!` as the ways to take an element out. **P4's
 > checks are built**: a pushed `defn` parameter is inferred consuming, and
 > generic code copying a type-variable element between containers is refused
-> where the variable is a closure. The element drop itself (the rest of P2)
-> is not built yet; P5 onwards are not started.
+> where the variable is a closure. **P2's element drop is built for a local
+> Vec** that stays in its `let`: its closures are dropped with it (an
+> explicit `vec-free`, a field and a global keep today's behaviour until
+> P5/P6). P5 onwards are not started.
 >
 > Drafted 2026-11-30. Decided so far: the model (a
 > push moves the value in, a read borrows, a container local is dropped at
@@ -357,11 +359,17 @@ Each phase lands with a leak-checked fixture for what it frees and an
      (`tailcall-carrier-let-deep`, found by the flag run). Any other tail
      call reading it is emitted as a call followed by the drop, as for every
      owned local.
-   - **A CPS-colored function gets no drop** (`cps_strip_owned_container_drops`,
-     `src/passes/cps.c`): its block tails run once per resume of a multi-shot
-     continuation, so the drop could run twice. The container leaks there, as
-     before. Dropping it once after every resume (the CPS reap list) is the
-     follow-up.
+   - **A CPS-colored function gets no drop when a continuation can be
+     resumed twice** (`cps_strip_owned_container_drops`, `src/passes/cps.c`):
+     its block tails run once per resume, so the drop could run twice. The
+     strip runs only when the program has a multi-shot construct (a
+     `^multishot` or resumable-payload handler case, a cloneable or serial
+     capture, `call/cc`) or is not compiled whole (`--shared`, a split
+     unit). Without one, a tail runs at most once, and most colored
+     functions are colored only because an indirect call MIGHT reach a
+     control op -- every function that calls through a closure, so this is
+     what lets P2's drop fire at all. Dropping once after every resume (the
+     CPS reap list) is the follow-up for programs that do have one.
    - **The interpreter gets no drop**: it manages its collections itself,
      and an appended drop takes a multi-shot handler off its work-stack path.
 
@@ -413,6 +421,30 @@ Each phase lands with a leak-checked fixture for what it frees and an
    closure, puts one handle in two containers, and R1 only sees concrete
    types). So the drop should land with P3's refusals and P4's generic
    push, not before them. (P3 is built; P4 is what is left.)
+
+   **The drop, built 2026-12-01 for a local container.** With R1, R2, P4's
+   checks and the alias moves in place, P1's scope-exit drop of a local Vec
+   that stays in its `let` now covers closure elements too: it passes bit 2
+   of `vec-free-o`'s `owned`, which runs `TUR_CLOSURE_DROP` on each slot (a
+   capturing env's glue, the no-op glue of a named function's static box,
+   a plain free of a parameter's box). Elements taken out with `vec-pop!`,
+   `vec-remove!` or `vec-replace!` are no longer in the Vec and are not
+   dropped. Everything else keeps today's behaviour, deliberately:
+   - **an explicit `vec-free`**, a Vec in a struct field or a global, a
+     returned Vec: the element drop there needs P5's and P6's rules (a
+     callee that frees a field container behind a live borrow is outside
+     R2's walk);
+   - `vec-set!` and `vec-drop-last!` do not drop the element they discard
+     (they still free a by-value box or release an `rc`);
+   - the interpreter (no drop at all) and a colored function in a program
+     with a multi-shot construct (stripped, above).
+   Known leaks it leaves (`owned-vec-local-dropped-kept`): a closure taken
+   out with `vec-pop!` has no owner that frees it, and a closure handed to a
+   callee's `(fn ...)` parameter reaches the Vec inside the box made at the
+   type-variable slot, which does not own what it wraps.
+   Fixture: `owned-vec-closures-dropped` (leak-checked). Flag forced on, the
+   leak-check gate passes every fixture it passed before (383 pass, 22
+   known), with no ASan error from an element drop.
 4. **P3: R2.** Borrowed reads, the take and replace operations, and the
    refusals.
 

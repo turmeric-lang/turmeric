@@ -10393,11 +10393,11 @@ static void vec_hypush_ex(int64_t v, int64_t val) {
 
 static void vec_hyfree_hyo(int64_t v, int64_t owned) {
         struct { int64_t *data; int64_t len; int64_t cap; } *vec = (void*)(intptr_t)v;
-  if (vec->data) {
+  if (vec->data) { /* bit 2 (owned-containers-plan): each slot is a closure the Vec owns */
+    if (owned & 4) for (int64_t i = 0; i < vec->len; i++) TUR_CLOSURE_DROP(vec->data[i]);
     if (owned & 1) {
       for (int64_t i = 0; i < vec->len; i++) {
-        void *box = (void*)(intptr_t)vec->data[i];
-        if (box) free(box);
+        void *box = (void*)(intptr_t)vec->data[i]; if (box) free(box);
       }
     }
     if (owned & 2) {

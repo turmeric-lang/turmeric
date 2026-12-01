@@ -581,6 +581,7 @@ int cmd_build_main(int argc, char **argv) {
             out = argv[++i];
         } else if (strcmp(argv[i], "--shared") == 0) {
             shared = true;
+            g_build_shared_lib = true;
         } else if (strcmp(argv[i], "--bundle-deps") == 0) {
             g_build_bundle_deps = true;
         } else if (strcmp(argv[i], "--release") == 0) {

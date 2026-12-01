@@ -1,0 +1,44 @@
+;; owned-containers-plan P2's drop (--enable=owned-containers): a local Vec
+;; of closures that stays in its `let` drops each element at scope exit,
+;; through its drop glue.  Every way a closure gets in is a move (R1: a
+;; lambda written at the push, a named function, a local's last use) and
+;; every read of one is a borrow that ends before the drop (R2), so the
+;; container is the closures' one owner.  Leak-checked: before, each call
+;; leaked the Vec, its buffer and both capturing envs.
+;;
+;; The functions call through their closures, which makes them CPS-colored;
+;; the program has no multi-shot handler, so no block tail can run twice and
+;; the drop stays.
+
+(defn plus1 [x : int] : int (+ x 1))
+
+(defn apply-to [f : (fn [int] int) x : int] : int (f x))
+
+(defn run [k : int] : int
+  (let [v : (Vec (fn [int] int)) (vec-new)
+        f (fn [x : int] : int (* x k))]
+    (vec-push! v (fn [x : int] : int (+ x k)))
+    (vec-push! v plus1)
+    (vec-push! v f)
+    (let [g (vec-get v 0)]
+      (+ (g 1) ((vec-get v 1) 2) (apply-to (vec-get v 2) 3)))))
+
+(defn sum-all [n : int] : int
+  (let [v : (Vec (fn [int] int)) (vec-new)
+        ^mut i 0
+        ^mut s 0]
+    (while (< i n)
+      (let [c i]
+        (vec-push! v (fn [x : int] : int (+ x c))))
+      (set! i (+ i 1)))
+    (set! i 0)
+    (while (< i (vec-len v))
+      (set! s (+ s ((vec-get v i) 100)))
+      (set! i (+ i 1)))
+    s))
+
+(defn main [] : int
+  (println (run 5))
+  (println (run 6))
+  (println (sum-all 4))
+  0)

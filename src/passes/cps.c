@@ -11,6 +11,8 @@
 #include "typeclass.h"
 #include "effect.h"   /* effect_row_is_empty */
 #include "globals.h"
+#include "emit_split.h"   /* owned-containers-plan: g_emit_split */
+extern EmitSplitMode g_emit_split;
 #include "diag.h"     /* diag_file_path, for TUR_CPS_CENSUS */
 
 /* Phase 18: CPS transformation for delimited continuations
@@ -1754,6 +1756,58 @@ static void cps_color_fixpoint(CpsNode *nodes, uint32_t n) {
     }
 }
 
+/* owned-containers-plan: does anything in the program let a continuation be
+ * resumed more than once -- a `^multishot` (or resumable-payload) handler
+ * case, a cloneable or serializable capture, or `call/cc`? */
+static bool cps_multishot_visit(const Expr *c, void *ud);
+static bool cps_expr_has_multishot(const Expr *e) {
+    if (!e) return false;
+    switch (e->kind) {
+        case EX_CLONEABLE_RESET: case EX_CLONEABLE_SHIFT:
+        case EX_SERIAL_RESET: case EX_SERIAL_SHIFT:
+        case EX_CALLCC:
+            return true;
+        case EX_HANDLE: {
+            const struct HandleExpr *h = e->as.handle_.handle;
+            if (!h) return true;
+            for (uint8_t i = 0; i < h->n_cases; i++)
+                if (h->cases[i].cont_kind == CK_MULTISHOT || h->cases[i].resumable_payload)
+                    return true;
+            break;
+        }
+        case EX_FN:
+            return e->as.fn_.fn && cps_expr_has_multishot(e->as.fn_.fn->body);
+        case EX_CLOSURE:
+            return e->as.closure_.closure && e->as.closure_.closure->fn &&
+                   cps_expr_has_multishot(e->as.closure_.closure->fn->body);
+        case EX_FN_DEF:
+            return e->as.fn_def_.fn && cps_expr_has_multishot(e->as.fn_def_.fn->body);
+        default:
+            break;
+    }
+    bool found = false;
+    cps_visit_children(e, cps_multishot_visit, &found);
+    return found;
+}
+static bool cps_multishot_visit(const Expr *c, void *ud) {
+    if (cps_expr_has_multishot(c)) { *(bool *)ud = true; return true; }
+    return false;
+}
+static bool cps_program_has_multishot(const Expr *program) {
+    for (uint32_t i = 0; i < program->as.program.n; i++) {
+        const Expr *it = program->as.program.items[i];
+        if (!it) continue;
+        if (it->kind == EX_DEFMODULE && it->as.defmodule_.mod) {
+            const DefModule *m = it->as.defmodule_.mod;
+            for (uint32_t j = 0; j < m->n_body; j++)
+                if (cps_expr_has_multishot(m->body[j])) return true;
+            continue;
+        }
+        if (cps_expr_has_multishot(it)) return true;
+    }
+    return false;
+}
+
 /* owned-containers-plan P1: drop every Vec scope-exit drop (an EX_DEFER with
  * owned_container_drop, elab_owned.c) from the `do` blocks of `e`.  Nested
  * function bodies are colored -- and stripped -- on their own. */
@@ -1935,12 +1989,23 @@ void cps_color_program(Arena *a, Expr *program) {
         }
     }
 
+    /* owned-containers-plan: a colored body's block tails run once per
+     * resume, so a container's scope-exit drop there is sound only when no
+     * continuation can be resumed twice.  That needs a multi-shot construct
+     * somewhere in the program; a whole-program compile with none (the
+     * usual case -- most functions are colored only because an indirect call
+     * MIGHT reach a control op) keeps its drops.  A library or split unit
+     * cannot see every handler, so it strips as before. */
+    bool strip_owned = true;
+    if (g_opt_owned_containers && !g_build_shared_lib &&
+        g_emit_split == EMIT_SPLIT_NONE && !cps_program_has_multishot(program))
+        strip_owned = false;
+
     /* Write results back as additive IR metadata, then free scratch. */
     for (uint32_t i = 0; i < n; i++) {
         nodes[i].fd->cps_colored = nodes[i].colored;
-        /* owned-containers-plan P1: a colored body's block tails can run once
-         * per resume, so a container's scope-exit drop there is not sound. */
-        if (nodes[i].colored) cps_strip_owned_container_drops(nodes[i].fd->body);
+        if (nodes[i].colored && strip_owned)
+            cps_strip_owned_container_drops(nodes[i].fd->body);
         free(nodes[i].edges);
     }
     /* cps-catch-unwind-cannot-cross-an-effect-capture: the thunks a colored
