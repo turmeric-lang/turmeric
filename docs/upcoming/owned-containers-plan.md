@@ -343,7 +343,9 @@ the flag forced on (a user experiments file enabling it for every fixture):
   (it binds a `^thread-local` closure global with `let` to test that path
   flag off: TUR-E0720). The two other differences are as before:
   `cli-run-program-args` prints the flag's warning, and `map-typed-consumer`'s
-  snapshot moves because its map is now dropped.
+  snapshot moves because its map is now dropped. The leak-check gate forced
+  on: 381 pass, 24 known, and the same 8 refused fixtures fail to build (no
+  ASan error anywhere).
 - **Found by P6's probes:** an annotated fn-typed global initialised from a
   `let` that yields a capturing lambda segfaults at its first call, with or
   without the flag
