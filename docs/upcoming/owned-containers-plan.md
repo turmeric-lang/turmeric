@@ -403,6 +403,13 @@ the flag forced on (a user experiments file enabling it for every fixture):
   passed, 19 failed (the 17 and the two). The leak-check gate forced on:
   391 pass, 25 known, the same 8 refused, no ASan error. Flag off: 4535
   passed, 0 failed.
+- **With a persistent Map of containers (2026-12-02): the same 17
+  refused.** One more snapshot moves with the flag on, `data-literal-nested`:
+  its Map of Sets now passes the container bit to map-assoc (the program
+  prints the same; under the leak-check flags it leaks less and frees
+  nothing early). Suite forced on: 4516 passed, 20 failed (the 19 and that
+  snapshot). The leak-check gate forced on: 392 pass, 25 known, the same 8
+  refused, no ASan error. Flag off: 4536 passed, 0 failed.
 - **Found by P6's probes:** an annotated fn-typed global initialised from a
   `let` that yields a capturing lambda segfaults at its first call, with or
   without the flag
