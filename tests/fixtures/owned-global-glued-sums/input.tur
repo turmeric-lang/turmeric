@@ -74,8 +74,8 @@
       (add! a m))
     (println (y-of (vec-get a 1))))                               ;; 5
   (let [m1 : (Map int (Option Pos)) (map-new)
-        m2 (map-assoc m1 1 (make 7))
-        m3 (map-assoc m2 2 (make 8))
-        m4 (map-merge m2 m3)]
+        m2                          (map-assoc m1 1 (make 7))
+        m3                          (map-assoc m2 2 (make 8))
+        m4                          (map-merge m2 m3)]
     (println (+ (map-count m4) (y-of (:: (map-get m4 2) (Option Pos)))))) ;; 11
   0)

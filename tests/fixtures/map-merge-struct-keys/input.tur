@@ -51,7 +51,7 @@
         i  (set-intersect a b)
         d  (set-diff a b)]
     (set-free s0) (set-free a1) (set-free a) (set-free b) (set-free c)
-    (println (set-count u))                          ;; 3
+    (println (set-count u))                                                   ;; 3
     (println (if (set-member? u (hash (Point 3 4)) (Point 3 4)) "in" "out"))  ;; in
     (println (if (set-member? i (hash (Point 1 2)) (Point 1 2)) "in" "out"))  ;; in
     (println (if (set-member? d (hash (Point 3 4)) (Point 3 4)) "in" "out"))  ;; in

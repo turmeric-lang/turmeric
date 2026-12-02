@@ -462,6 +462,16 @@ the flag forced on (a user experiments file enabling it for every fixture):
   failed (the 22 and those two). The leak-check gate forced on: 403 pass,
   25 known, the same 8 refused, no ASan error. Flag off: 4548 passed, 0
   failed.
+- **With the returns-read inference (2026-12-02): 18 refused** -- the 19
+  less `generic-vec-read-wrapper-spec`, which compiles again. Suite forced
+  on: 4525 passed, 23 failed. The leak-check gate forced on: 403 pass, 25
+  known, the same 8 refused, no ASan error. Flag off: 4545 passed and the
+  three error fixtures that pinned "a returned read is refused", since
+  moved to a read mixed with an owner (`owned-nested-container-not-owned`,
+  `owned-vec-read-returned`) and a generic function that stores a read
+  (`owned-vec-generic-accessor-closures`). New fixtures:
+  `owned-returns-read` (leak-checked; flag off it leaks 456 B in 17
+  allocations), `errors/owned-returns-read-kept`.
 - **Found by P6's probes:** an annotated fn-typed global initialised from a
   `let` that yields a capturing lambda segfaults at its first call, with or
   without the flag
@@ -1580,7 +1590,17 @@ Each phase lands with a leak-checked fixture for what it frees and an
      `k` stays refused: its value is a read of a local Vec its own scope
      frees. Found on the way (not changed): the copier refusal has the
      same order gap -- a generic copier defined after its caller is not
-     refused there.
+     refused there. Fixtures: `owned-returns-read` (leak-checked),
+     `errors/owned-returns-read-kept`.
+   - **Not taken: a sum whose payload is a container or a closure**
+     (`(Vec (Option (Vec int)))`, a Vec of optional callbacks). The glue
+     would free such a field by its descriptor or its drop as easily as a
+     struct box, but its reads hand the payload out where a struct box's
+     do not: a `match` binder of a read, `unwrap` / `ok-val` of one, a
+     helper that returns its binder -- each an alias the push rule would
+     take for an owner, two holders of one container or closure. Each would
+     need the borrow tracking a read itself has; until then it stays
+     TUR-E0722.
    - Not yet: a discard on an inner container of a local or global
      (`(vec-set! (vec-get g y) x (vec-new))` on a Vec of Vecs of Vecs)
      leaks what it discards -- the patch reaches the place or the local,

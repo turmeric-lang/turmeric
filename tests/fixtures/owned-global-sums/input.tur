@@ -42,7 +42,7 @@
 (def ^mut game : Game (Game (vec-new) (none) (ok 0)))
 
 (defn queue-demo [] : int
-  (let [q : (Vec Shape) (vec-new)
+  (let [q : (Vec Shape)                     (vec-new)
         m : (MutableMap int (Option float)) (mutmap-new)]
     (vec-push! q (Circle 1.5))
     (vec-push! q (Rect 2.5 4.0))
