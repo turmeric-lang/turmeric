@@ -445,6 +445,10 @@ the flag forced on (a user experiments file enabling it for every fixture):
   on: 4522 passed, 22 failed (the 20 and those two). The leak-check gate
   forced on: 399 pass, 25 known, the same 8 refused, no ASan error. Flag
   off: 4544 passed, 0 failed.
+- **With sums of scalars and the pass-by-pointer bridge fix (2026-12-02):
+  the same 17 refused.** Suite forced on: 4523 passed, the same 22 failed.
+  The leak-check gate forced on: 400 pass, 25 known, the same 8 refused,
+  no ASan error. Flag off: 4545 passed, 0 failed.
 - **Found by P6's probes:** an annotated fn-typed global initialised from a
   `let` that yields a capturing lambda segfaults at its first call, with or
   without the flag
