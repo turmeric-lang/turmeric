@@ -159,8 +159,11 @@ so far:
     structure with the old one by count, so dropping one never disturbs
     another. A chain that rebinds one name -- `(let [m (map-new) m
     (map-assoc m 1 2)] ...)` -- drops every version. A version that is never
-    bound to a name, such as the inner `map-assoc` of a nested call, still
-    leaks.
+    bound to a name, such as the inner `map-assoc` of a nested call, is
+    freed once the call it was handed to is done, and so is any fresh
+    container handed straight to a function that only reads it, `(vec-len
+    (vec-of 1 2 3))`. (A bare `(map-new)` handed straight to `map-assoc`
+    still leaks: its key and value types are not known yet there.)
   - **Closure values.** A `MutableMap` drops its closure values with it,
     and they follow the `Vec` rules: `mutmap-set!` takes its value `^own`,
     a `mutmap-get` read borrows (it may not outlive a `mutmap-set!`,

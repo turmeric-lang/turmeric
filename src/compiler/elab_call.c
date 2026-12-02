@@ -5767,6 +5767,9 @@ Expr *elab_call(Elab *e, Form *call) {
     g_elab_call_depth++;
     Expr *r = elab_call_inner(e, call);
     g_elab_call_depth--;
+    /* owned-containers-plan P5: a fresh container handed straight to a
+     * callee that only reads it is freed once the call is done. */
+    if (g_opt_owned_containers && r) r = elab_owned_hoist_fresh_args(e, r);
     /* panic-location-names-the-runtime-not-the-call-site: a call written in
      * a macro's TEMPLATE (`vec-set!` expanding to `vec-set-o!`) carries the
      * macro use the program wrote, so a panic its callee raises names that

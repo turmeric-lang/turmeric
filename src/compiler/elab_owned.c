@@ -859,6 +859,13 @@ static bool ov_fresh(const Expr *x, int depth) {
             const char *nm = ov_fn_name(fb);
             if (!fb || !fb->is_global || !nm) return false;
             if (ov_fresh_ctor_name(nm)) return true;
+            /* An identity function's value is its argument (tur-map-kcheck,
+             * which map-assoc wraps its map in). */
+            if (call_dispatch_is_static(x)) {
+                uint32_t k = ov_identity_param(fb);
+                if (k && k - 1 < x->as.call_.n_args)
+                    return ov_fresh(x->as.call_.args[k - 1], depth + 1);
+            }
             return fb->owned_vec_returns_fresh;
         }
         case EX_DO: {
@@ -5257,4 +5264,98 @@ static void ov_container_places_r2(Elab *e, const Expr *body, bool value_free) {
     OvGp w;
     memset(&w, 0, sizeof w);
     ov_gp_walk(&w, body, value_free);
+}
+
+/* ------------------------------------------------------------------------- *
+ * P5's argument temporaries
+ * ------------------------------------------------------------------------- *
+ *
+ * `(f (vec-of 1 2) x)` where f only reads its argument: nothing holds the
+ * fresh container after the call, and nothing freed it.  After the call is
+ * elaborated (its arguments typed -- a bare `(map-new)` gets its K and V from
+ * the parameter it meets), the leading run of such arguments is bound to the
+ * compiler's own locals and freed when the call is done:
+ *
+ *   (let [__ov_arg_N (vec-of 1 2)] (do (f __ov_arg_N x) (defer FREE)))
+ *
+ * Only a leading run (literals may sit among them), so nothing is evaluated
+ * in a new order; not when the call's value may be one of the arguments (a
+ * container result other than a persistent operation's), and not for a call
+ * that may become a loop's backedge, which must stay a tail call. */
+Expr *elab_owned_hoist_fresh_args(Elab *e, Expr *call) {
+    if (!g_opt_owned_containers || g_interpret_mode || !call || call->kind != EX_CALL ||
+        call->as.call_.fn_expr || call->as.call_.ctor || !call_dispatch_is_static(call))
+        return call;
+    const Binding *fb = call->as.call_.fn_binding;
+    if (!fb || !fb->is_global || call->as.call_.wants_tailcall ||
+        (e->current_fn_name && fb->name == e->current_fn_name))
+        return call;
+    if (ov_is_container(&call->type) && !ov_call_is_fresh_ctor(call) &&
+        !fb->owned_vec_returns_fresh)
+        return call;
+    uint32_t n = call->as.call_.n_args;
+    bool hoist[32] = { false };
+    uint32_t nh = 0;
+    for (uint32_t i = 0; i < n && i < 32; i++) {
+        const Expr *a = ov_peel(call->as.call_.args[i]);
+        if (!a) break;
+        if (a->kind == EX_INT_LIT || a->kind == EX_FLOAT_LIT || a->kind == EX_CSTR_LIT)
+            continue;
+        OvKind k;
+        bool cl;
+        /* The argument as the call took it (an ascription the call put
+         * around it carries the type it resolved). */
+        const Expr *ra = call->as.call_.args[i];
+        if (!ov_drop_eligible(&ra->type, &k, &cl) || !ov_fresh(a, 0) ||
+            !ov_callee_lends(fb, i))
+            break;
+        hoist[i] = true;
+        nh++;
+    }
+    if (nh == 0) return call;
+    Span sp = call->span;
+    LetBinding *lbs = (LetBinding *)arena_alloc(e->arena, nh * sizeof(LetBinding));
+    Expr **drops = (Expr **)arena_alloc(e->arena, nh * sizeof(Expr *));
+    uint32_t nl = 0, nd = 0;
+    Scope tmp;
+    scope_init(&tmp, e->scope);
+    for (uint32_t i = 0; i < n && i < 32; i++) {
+        if (!hoist[i]) continue;
+        Expr *a = call->as.call_.args[i];
+        char nm[40];
+        snprintf(nm, sizeof nm, "__ov_arg_%u", elab_fresh_id(e));
+        const Symbol *sym = intern_cstr(e->st, nm);
+        Binding *tb = binding_new(e, sym, a->type, false, false, sp);
+        lbs[nl].binding = tb;
+        lbs[nl].init = a;
+        nl++;
+        Expr *v = expr_new(e->arena, EX_VAR, a->type, sp);
+        v->as.var.binding = tb;
+        call->as.call_.args[i] = v;
+        scope_add(&tmp, tb);
+    }
+    Scope *saved = e->scope;
+    e->scope = &tmp;
+    for (uint32_t j = 0; j < nl; j++) {
+        Binding *tb = lbs[j].binding;
+        OvKind k;
+        bool cl;
+        (void)ov_drop_eligible(&tb->type, &k, &cl);
+        Expr *dc = ov_drop_call(e, tb, NULL, k, cl, ov_elem_desc(&tb->type),
+                                ov_mm_boxed_vals(&tb->type), sp);
+        if (dc) drops[nd++] = ov_drop_defer(e, dc, sp);
+    }
+    e->scope = saved;
+    scope_free(&tmp);
+    experiment_warn_if_used("owned-containers");
+    Expr *body = expr_new(e->arena, EX_DO, call->type, sp);
+    body->as.do_.n = 1 + nd;
+    body->as.do_.items = (Expr **)arena_alloc(e->arena, (1 + nd) * sizeof(Expr *));
+    body->as.do_.items[0] = call;
+    for (uint32_t j = 0; j < nd; j++) body->as.do_.items[1 + j] = drops[j];
+    Expr *let = expr_new(e->arena, EX_LET, call->type, sp);
+    let->as.let_.bindings = lbs;
+    let->as.let_.n = nl;
+    let->as.let_.body = body;
+    return let;
 }

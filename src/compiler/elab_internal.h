@@ -2563,6 +2563,7 @@ Expr *elab_body_under_scope_drops(Elab *e, Expr *body, Span span);
 /* owned-containers-plan (elab_owned.c), --enable=owned-containers. */
 bool owned_vec_type(const Type *t);
 int64_t elab_owned_value_desc(const Type *t);
+Expr *elab_owned_hoist_fresh_args(Elab *e, Expr *call);
 bool owned_vec_elem_owns_nothing(const Type *vec_type);
 bool owned_vec_init_is_fresh(const Expr *init);
 void elab_owned_note_explicit_free(Elab *e, const Symbol *macro_name, const Form *call);

@@ -1417,6 +1417,27 @@ Each phase lands with a leak-checked fixture for what it frees and an
      leaked without a word. The check now follows `drop_inner_def`; such a
      global is refused until the boxed field is a nested part
      (`errors/owned-global-container-set`'s struct case).
+   - **Argument temporaries** (built 2026-12-02): a fresh container handed
+     straight to a callee that only reads it -- `(vec-len (vec-of 1 2 3))`,
+     `(total (make 5))`, the map an inner `map-assoc` builds -- had no name,
+     so no scope-exit drop, and nothing freed it. After a call is
+     elaborated, its arguments typed, `elab_owned_hoist_fresh_args` binds
+     the leading run of such arguments (literals may sit among them) to the
+     compiler's own `__ov_arg_N` locals around the call and adds each one's
+     drop after it -- a container that is drop-eligible, fresh (`ov_fresh`,
+     which now looks through an identity call such as `tur-map-kcheck`), and
+     lent by the callee (`ov_callee_lends`). Only a leading run, so nothing
+     is evaluated in a new order; not when the call's value may be one of
+     its arguments (a container result from a callee not known to return a
+     fresh one), and not for a `^tailcall` or a self-call, which must stay a
+     loop's backedge. A bare `(map-new)` handed straight to `map-assoc`
+     still leaks: its key and value types are open when the inner call is
+     elaborated, so its type is not yet one the drop can free. Found on the
+     way, flag off: `set-union` dropped every intermediate root but the
+     first (one per element of its second set); it now releases each, as
+     `set-intersect` does. Fixture: `owned-arg-temporaries-dropped`
+     (leak-checked, the same output on all three engines; flag off it leaks
+     1704 B in 52 allocations).
    - Not yet: a discard on an inner container of a local or global
      (`(vec-set! (vec-get g y) x (vec-new))` on a Vec of Vecs of Vecs)
      leaks what it discards -- the patch reaches the place or the local,

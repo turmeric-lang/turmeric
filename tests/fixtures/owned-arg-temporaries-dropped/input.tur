@@ -1,0 +1,40 @@
+;; owned-containers-plan P5 (--enable=owned-containers): a fresh container
+;; handed straight to a callee that only reads it -- `(vec-len (vec-of 1 2
+;; 3))`, `(total (make 5))`, the map a nested `map-assoc` builds -- had no
+;; name, so no scope-exit drop, and nothing freed it.  After the call is
+;; elaborated (its arguments typed), the leading run of such arguments is
+;; bound to the compiler's own locals and freed once the call is done
+;; (elab_owned_hoist_fresh_args).  A persistent operation's result shares
+;; nodes with its argument by count, so freeing the argument leaves the
+;; result whole.
+;;
+;; Leak-checked: flag off, every temporary leaks (1704 B in 52 allocations).
+;; A bare `(map-new)` handed straight to `map-assoc` is not freed yet: its
+;; key and value types are still open when the inner call is elaborated.
+
+(defn total [v : (Vec int)] : int
+  (let [^mut s 0
+        ^mut i 0]
+    (while (< i (vec-len v))
+      (set! s (+ s (vec-get v i)))
+      (set! i (+ i 1)))
+    s))
+
+(defn make [n : int] : (Vec int)
+  (let [v (vec-new)
+        ^mut i 0]
+    (while (< i n)
+      (vec-push! v i)
+      (set! i (+ i 1)))
+    v))
+
+(defn main [] : int
+  (println (vec-len (vec-of 1 2 3)))
+  (println (total (make 5)))
+  (println (total (vec-of 4 5)))
+  (let [m0 : (Map int int) (map-new)
+        m  (map-assoc (map-assoc m0 1 10) 2 20)]
+    (println (map-count m)))
+  (println (set-count (set-union (set-of 1 2) (set-of 2 3))))
+  (println (map-count (map-assoc (:: (map-new) (Map int int)) 7 8)))
+  0)
