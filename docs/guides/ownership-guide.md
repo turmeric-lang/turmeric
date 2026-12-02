@@ -204,9 +204,28 @@ so far:
   `set!` frees each container the new value does not hold, so `(set! state
   (State (. state items) (+ (. state ticks) 1)))` keeps `items`. Build the
   new value with the constructor at the `set!` (its containers fresh, a
-  local, or the global's own fields), and read the global through its
-  fields: once it is reassigned, handing the whole struct to a function or
-  storing into a container field is TUR-E0720 (for now).
+  local, or the global's own fields, each in one field), and read the
+  global through its fields. To hand it whole to a function, lend it by
+  reference: a struct holding a container is moved when it is passed
+  itself, so a function that reads it takes `[s : &State]`, reads
+  `(. @s items)`, and is called `(render (& state))`. Such a function may
+  lend the containers on but not keep them. A function that rebuilds the
+  struct from that parameter is a new value too:
+
+  ```turmeric
+  (defn step [s : &State dt : int] : State
+    (State (. @s items) (+ (. @s ticks) dt)))
+
+  (set! state (step (& state) 16))
+  ```
+
+  The compiler infers it: each of its results is the constructor over fresh
+  containers or the container fields of that one parameter (each once), or
+  `@s` itself, and it never reassigns `state` -- nor calls through a
+  function value, or performs an effect, which might. Once the global is
+  reassigned, handing the struct itself on, lending it to a function that
+  keeps one of its containers, or storing into a container field is
+  TUR-E0720, and a `set!` value that is neither is TUR-E0719.
 - **Some globals that hold a container cannot be reassigned yet.** A
   persistent `Map` of closures, or a struct holding closures, is not freed
   when a `set!` replaces it, so for now the flag refuses the `set!`

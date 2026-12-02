@@ -1089,6 +1089,22 @@ struct Binding {
     bool                owned_place_has_keep;
     Span                owned_place_set_at;
     Span                owned_place_keep_at;
+    /* owned-containers-plan P7 S2 (elab_owned.c, owned_vec_infer_masks).
+     * owned_struct_lend_mask: bit i set when parameter i is a `&T` borrow of
+     * a struct holding containers that this body only lends -- its container
+     * fields read and lent, the struct itself handed only to other such
+     * parameters.  owned_rebuilds: every value this function returns is its
+     * struct result type built over fresh containers or the container fields
+     * of ONE `&T` parameter, owned_rebuild_param (its index + 1; 0 when they
+     * are all fresh), each at most once -- so `(set! g (step (& g) dt))`
+     * stores containers g owns.  owned_sets_places: the places a call of it
+     * may reassign (bit id & 63), when owned_sets_known; unknown when it can
+     * run code the walk cannot see (a call through a value, a `perform`). */
+    uint32_t            owned_struct_lend_mask;
+    bool                owned_rebuilds;
+    uint8_t             owned_rebuild_param;
+    bool                owned_sets_known;
+    uint64_t            owned_sets_places;
     /* owned-containers-plan P4: this generic function hands a container's
      * element of type-variable type to a `^own` slot -- it copies an element
      * from one owner into another.  Harmless for a scalar `A`; for an owning

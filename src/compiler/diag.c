@@ -3719,6 +3719,18 @@ static const DiagExplanation diag_explanations_[] = {
       "The same rule covers a `^mut` global that holds a closure (P6): a `set!`\n"
       "drops the closure it overwrites, so the global can only be called,\n"
       "`(handler x)`; to hand it on, pass a lambda that calls it.\n"
+      "\n"
+      "And a `^mut` global that holds a container (P7): once some `set!`\n"
+      "reassigns it, it can only be lent -- to the container operations, or to\n"
+      "a function that does not keep it.  A global struct of containers is\n"
+      "read through its fields, `(. state items)`, or lent whole by reference\n"
+      "to a `&State` parameter that does not keep its containers:\n"
+      "\n"
+      "    (defn render [s : &State] : nil (println (vec-len (. @s items))))\n"
+      "    (render (& state))\n"
+      "\n"
+      "(handing the struct itself on moves it).  A function that rebuilds it,\n"
+      "`(set! state (step (& state) dt))`, may take `(& state)` too.\n"
       "See docs/upcoming/owned-containers-plan.md.\n",
     },
     /* owned-containers-plan P6 */

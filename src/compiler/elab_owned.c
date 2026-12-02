@@ -206,12 +206,42 @@ typedef struct {
      * handing it anywhere moves it. */
     const Binding *sv;
     uint32_t       sfield;
+    /* P7 S2: nodes the walk takes as given -- the struct a rebuild returns,
+     * and its container fields where its result's constructor takes them
+     * (ov_infer_rebuild checks those itself). */
+    const Expr    *exempt[OV_MAX_ALIAS];
+    uint32_t       n_exempt;
 } OvWalk;
 
-/* Is `x` the struct of a field-mode walk? */
+/* Is `x` the struct of a field-mode walk?  A `&T` parameter's struct is read
+ * through its deref, `(. @s f)`. */
 static bool ov_is_sv_var(const OvWalk *w, const Expr *x) {
     while (x && x->kind == EX_ASCRIBE) x = x->as.ascribe_.inner;
+    if (x && x->kind == EX_DEREF) {
+        x = x->as.deref_.expr;
+        while (x && x->kind == EX_ASCRIBE) x = x->as.ascribe_.inner;
+    }
     return w->sv && x && x->kind == EX_VAR && x->as.var.binding == w->sv;
+}
+
+/* P7 S2: is `x` the field-mode struct handed on by reference -- `(& sv)`, or
+ * the `&T` parameter itself? */
+static bool ov_is_sv_ref(const OvWalk *w, const Expr *x) {
+    while (x && x->kind == EX_ASCRIBE) x = x->as.ascribe_.inner;
+    if (!w->sv || !x) return false;
+    if (x->kind == EX_BORROW_IMMUT) {
+        const Expr *in = x->as.borrow_immut_.expr;
+        while (in && in->kind == EX_ASCRIBE) in = in->as.ascribe_.inner;
+        return in && in->kind == EX_VAR && in->as.var.binding == w->sv;
+    }
+    return x->kind == EX_VAR && x->as.var.binding == w->sv &&
+           x->as.var.binding->type.kind == TY_REF_IMMUT;
+}
+
+static bool ov_is_exempt(const OvWalk *w, const Expr *x) {
+    for (uint32_t i = 0; i < w->n_exempt; i++)
+        if (w->exempt[i] == x) return true;
+    return false;
 }
 
 static bool ov_is_v(const OvWalk *w, const Binding *b) {
@@ -260,6 +290,8 @@ static bool g_ov_any_container_place;
 /* P7 S1: owned_place_kind of a struct global that owns its containers. */
 #define OV_STRUCT_PLACE 8
 static const AdtDef *ov_struct_place_def(const Binding *b);
+static const AdtDef *ov_struct_place_type(const Type *t);
+static bool ov_counted_wrapper(const Expr *x);
 
 /* Is `x` the handle: the local (or a local bound to it), or a call to an
  * identity function on it whose other arguments do not name it. */
@@ -404,6 +436,7 @@ static bool ov_mention_visit(const Expr *c, void *ud) {
  * returned, stored or passed on, so it must not be. */
 static bool ov_ok(OvWalk *w, const Expr *x, bool value_free) {
     if (!x) return true;
+    if (w->n_exempt && ov_is_exempt(w, x)) return true;
     switch (x->kind) {
         case EX_VAR:
             if (w->sv && x->as.var.binding == w->sv) return value_free;
@@ -511,6 +544,14 @@ static bool ov_ok(OvWalk *w, const Expr *x, bool value_free) {
             const char *nm = ov_fn_name(fb);
             for (uint32_t i = 0; i < x->as.call_.n_args; i++) {
                 const Expr *a = x->as.call_.args[i];
+                if (w->n_exempt && ov_is_exempt(w, a)) continue;
+                /* P7 S2: the struct lent by reference to a `&T` parameter
+                 * the callee only lends. */
+                if (ov_is_sv_ref(w, a)) {
+                    if (fb_static && i < 32 && (fb->owned_struct_lend_mask & (1u << i)))
+                        continue;
+                    return false;
+                }
                 if (ov_is_v_var(w, a)) {
                     if (fb_static && i == 0 && ov_free_op_name(nm)) {
                         w->saw_free = true;
@@ -756,6 +797,303 @@ static bool owned_infer_returns_fresh_fn(const Binding *b, const Expr *body);
 static bool ov_may_drop_elems(const Binding *c, const Expr *x);
 static bool ov_is_copier(const Symbol *fn);
 
+/* ---- P7 S2: a struct lent by reference, and a function that rebuilds it ----
+ *
+ * A struct place is handed whole to a function by reference, `(render (& g))`
+ * to `[s : &State]` (handing the struct itself moves it).  Three facts about
+ * a function, each inferred from its body:
+ *
+ *   owned_struct_lend_mask  a `&T` parameter is only lent: each container
+ *                           field read is lent (P5's field walk), the struct
+ *                           handed on only to other such parameters.
+ *   owned_rebuilds          its result is the struct rebuilt over fresh
+ *                           containers or the container fields of one `&T`
+ *                           parameter, each at most once, so the free at
+ *                           `(set! g (step (& g) dt))` keeps what it hands
+ *                           back.
+ *   owned_sets_places       the places a call of it may reassign: a rebuild
+ *                           that reassigned g itself would park a free of the
+ *                           containers it is about to hand back. */
+
+/* The struct a `&T` parameter borrows, when T is one a struct place may
+ * have. */
+static const AdtDef *ov_ref_struct_param(const Binding *p) {
+    if (!p || p->type.kind != TY_REF_IMMUT || !p->type.as.ref_borrow.target_full)
+        return NULL;
+    return ov_struct_place_type(p->type.as.ref_borrow.target_full);
+}
+
+/* Does `body` only lend the struct `p` borrows?  `ex`: nodes taken as given
+ * (a rebuild's, checked by ov_rb_tail). */
+static bool ov_ref_param_lent(const Binding *p, const Expr *body, const Expr *const *ex,
+                              uint32_t n_ex) {
+    const AdtDef *def = ov_ref_struct_param(p);
+    if (!def || n_ex > OV_MAX_ALIAS) return false;
+    for (uint32_t fi = 0; fi < def->ctors[0]->n_fields; fi++) {
+        OvKind k;
+        if (!ov_struct_field_container(def, fi, &k)) continue;
+        OvWalk w;
+        memset(&w, 0, sizeof w);
+        w.sv = p;
+        w.sfield = fi;
+        for (uint32_t i = 0; i < n_ex; i++) w.exempt[w.n_exempt++] = ex[i];
+        bool freed = false;
+        if (!ov_scope_walk(&w, NULL, 0, body, false, &freed) || freed) return false;
+    }
+    return true;
+}
+
+typedef struct {
+    const AdtDef  *def;               /* the result's struct */
+    const Binding *src;               /* the `&T` parameter it takes fields of */
+    const Expr    *exempt[OV_MAX_ALIAS];
+    uint32_t       n_exempt;
+    const Expr    *lets[16];          /* the tail `let`s around the position */
+    uint32_t       n_lets;
+} OvRb;
+
+static bool ov_rb_exempt(OvRb *r, const Expr *x) {
+    if (r->n_exempt >= OV_MAX_ALIAS) return false;
+    r->exempt[r->n_exempt++] = x;
+    return true;
+}
+
+static bool ov_rb_src(OvRb *r, const Binding *p) {
+    if (!r->src) r->src = p;
+    return r->src == p;
+}
+
+/* The `&T` parameter `p` of the result's struct type that `x` names. */
+static const Binding *ov_rb_param(const OvRb *r, const Expr *x) {
+    x = ov_peel(x);
+    if (!x || x->kind != EX_VAR || !x->as.var.binding || !x->as.var.binding->is_param ||
+        ov_ref_struct_param(x->as.var.binding) != r->def)
+        return NULL;
+    return x->as.var.binding;
+}
+
+/* `(. @p f)`: p, with f's index in *fi. */
+static const Binding *ov_rb_param_field(const OvRb *r, const Expr *a, uint32_t *fi) {
+    a = ov_peel(a);
+    if (!a || a->kind != EX_GET_FIELD) return NULL;
+    const Expr *d = ov_peel(a->as.get_field_.struct_expr);
+    if (!d || d->kind != EX_DEREF) return NULL;
+    const Binding *p = ov_rb_param(r, d->as.deref_.expr);
+    if (p) *fi = a->as.get_field_.field_idx;
+    return p;
+}
+
+/* Take field `fi` of `p` once per constructor call. */
+static bool ov_rb_take(OvRb *r, const Binding *p, uint32_t fi, uint64_t *used, const Expr *at) {
+    if (!ov_rb_src(r, p) || fi >= 64 || (*used & ((uint64_t)1 << fi))) return false;
+    *used |= (uint64_t)1 << fi;
+    return ov_rb_exempt(r, at);
+}
+
+/* A container argument of the result's constructor: fresh, a field of the
+ * source, or a local of a tail `let` bound to either (a fresh one kept
+ * nowhere but here).  The interpreter's elaboration binds a constructor's
+ * arguments in such a `let`. */
+static bool ov_rb_ctor_arg(OvRb *r, const Expr *a, uint64_t *used, const Binding **locals,
+                           uint32_t *n_locals) {
+    uint32_t fi = 0;
+    const Binding *p = ov_rb_param_field(r, a, &fi);
+    if (p) return ov_rb_take(r, p, fi, used, a);
+    if (ov_fresh(a, 0)) return true;
+    const Expr *pa = ov_peel(a);
+    if (!pa || pa->kind != EX_VAR || !pa->as.var.binding) return false;
+    const Binding *lb = pa->as.var.binding;
+    for (uint32_t li = r->n_lets; li-- > 0;) {
+        const Expr *lt = r->lets[li];
+        for (uint32_t j = 0; j < lt->as.let_.n; j++) {
+            if (lt->as.let_.bindings[j].binding != lb) continue;
+            for (uint32_t q = 0; q < *n_locals; q++)
+                if (locals[q] == lb) return false;
+            if (*n_locals >= 16) return false;
+            locals[(*n_locals)++] = lb;
+            const Expr *init = lt->as.let_.bindings[j].init;
+            p = ov_rb_param_field(r, init, &fi);
+            if (p) return ov_rb_take(r, p, fi, used, a);   /* the field walk follows the alias */
+            if (!ov_fresh(init, 0)) return false;
+            OvWalk w;
+            memset(&w, 0, sizeof w);
+            w.v = lb;
+            w.exempt[w.n_exempt++] = a;
+            const Expr *later[64];
+            uint32_t nl = 0;
+            for (uint32_t k = j + 1; k < lt->as.let_.n; k++) {
+                if (nl == 64) return false;
+                later[nl++] = lt->as.let_.bindings[k].init;
+            }
+            bool freed = false;
+            return ov_scope_walk(&w, later, nl, lt->as.let_.body, false, &freed) && !freed;
+        }
+    }
+    return false;
+}
+
+/* Every value `x` yields is the result's struct rebuilt (above), or the
+ * source's own struct, `@s`. */
+static bool ov_rb_tail(OvRb *r, const Expr *x, int depth) {
+    x = ov_peel(x);
+    if (!x || depth > 32) return false;
+    switch (x->kind) {
+        case EX_LET: {
+            if (r->n_lets >= 16) return false;
+            r->lets[r->n_lets++] = x;
+            bool ok = ov_rb_tail(r, x->as.let_.body, depth + 1);
+            r->n_lets--;
+            return ok;
+        }
+        case EX_DO: {
+            uint32_t n = ov_do_value_items(x);
+            return n > 0 && ov_rb_tail(r, x->as.do_.items[n - 1], depth + 1);
+        }
+        case EX_IF: {
+            const Expr *arms[2] = { x->as.if_.then_, x->as.if_.else_or_null };
+            if (!arms[1]) return false;
+            for (int a = 0; a < 2; a++) {
+                const Expr *y = arms[a];
+                if (y->kind == EX_PANIC || y->kind == EX_PANIC_WITH) continue;
+                if (!ov_rb_tail(r, y, depth + 1)) return false;
+            }
+            return true;
+        }
+        case EX_MATCH:
+            for (uint32_t i = 0; i < x->as.match_.n_arms; i++) {
+                const Expr *y = x->as.match_.arms[i].body;
+                if (y && (y->kind == EX_PANIC || y->kind == EX_PANIC_WITH)) continue;
+                if (!ov_rb_tail(r, y, depth + 1)) return false;
+            }
+            return x->as.match_.n_arms > 0;
+        case EX_DEREF: {
+            const Binding *p = ov_rb_param(r, x->as.deref_.expr);
+            return p && ov_rb_src(r, p) && ov_rb_exempt(r, x);
+        }
+        case EX_CALL: {
+            if (!x->as.call_.ctor || x->type.kind != TY_ADT || x->type.as.adt_.def != r->def ||
+                x->as.call_.n_args != r->def->ctors[0]->n_fields)
+                return false;
+            uint64_t used = 0;
+            const Binding *locals[16];
+            uint32_t nloc = 0;
+            for (uint32_t fi = 0; fi < x->as.call_.n_args; fi++) {
+                OvKind k;
+                if (!ov_struct_field_container(r->def, fi, &k)) continue;
+                if (!ov_rb_ctor_arg(r, x->as.call_.args[fi], &used, locals, &nloc))
+                    return false;
+            }
+            return true;
+        }
+        default:
+            return false;
+    }
+}
+
+/* A `return` under `x` (not in a lambda it writes): a value ov_rb_tail does
+ * not see. */
+static bool ov_has_return_visit(const Expr *c, void *ud) {
+    (void)ud;
+    if (c->kind == EX_RETURN) return true;
+    if (c->kind == EX_FN || c->kind == EX_FN_DEF || c->kind == EX_CLOSURE) return false;
+    return cps_visit_children(c, ov_has_return_visit, NULL);
+}
+
+static void ov_infer_rebuild(Binding *b, Binding *const *params, uint32_t n_params,
+                             const Expr *body) {
+    const Type *rt = (b->type.kind == TY_FN && b->type.as.fn.result_full_type)
+                         ? b->type.as.fn.result_full_type : &body->type;
+    OvRb r;
+    memset(&r, 0, sizeof r);
+    r.def = ov_struct_place_type(rt);
+    if (!r.def || ov_has_return_visit(body, NULL) || !ov_rb_tail(&r, body, 0)) return;
+    uint32_t k = 0;
+    if (r.src) {
+        for (uint32_t i = 0; i < n_params && i < 32; i++)
+            if (params[i] == r.src) k = i + 1;
+        if (!k || !ov_ref_param_lent(r.src, body, r.exempt, r.n_exempt)) return;
+    }
+    b->owned_rebuilds = true;
+    b->owned_rebuild_param = (uint8_t)k;
+}
+
+/* The places a call may reassign, as a bit set (bit id & 63; all bits when
+ * it can run code the walk cannot see). */
+#define OV_SETS_ALL (~(uint64_t)0)
+typedef struct { const Binding *self; uint64_t m; } OvSets;
+
+static void ov_sets_callee(OvSets *s, const Binding *fb) {
+    if (!fb || fb == s->self) return;
+    /* A local function value, or a global that holds a closure. */
+    if (!fb->is_global || fb->is_mut ||
+        (fb->type.kind == TY_FN && fb->type.as.fn.boxed)) {
+        s->m = OV_SETS_ALL;
+        return;
+    }
+    const FnDef *fd = fb->source_fn_def;
+    if (fb->body_is_inline_c || !fd || !fd->body) return;   /* C, or a builtin */
+    if (!fb->owned_sets_known) { s->m = OV_SETS_ALL; return; }
+    s->m |= fb->owned_sets_places;
+}
+
+static void ov_sets_walk(OvSets *s, const Expr *x);
+static bool ov_sets_visit(const Expr *c, void *ud) {
+    OvSets *s = (OvSets *)ud;
+    ov_sets_walk(s, c);
+    return s->m == OV_SETS_ALL;
+}
+
+static void ov_sets_walk(OvSets *s, const Expr *x) {
+    if (!x || s->m == OV_SETS_ALL) return;
+    switch (x->kind) {
+        case EX_SET:
+            if (x->as.set_.target && x->as.set_.target->owned_place_id)
+                s->m |= (uint64_t)1 << (x->as.set_.target->owned_place_id & 63);
+            break;
+        case EX_CALL:
+            if (x->as.call_.fn_expr) { s->m = OV_SETS_ALL; return; }
+            if (!x->as.call_.ctor) {
+                if (!call_dispatch_is_static(x)) { s->m = OV_SETS_ALL; return; }
+                ov_sets_callee(s, x->as.call_.fn_binding);
+            }
+            break;
+        case EX_VAR:
+            /* A function handed on as a value may be called. */
+            if (x->as.var.binding && x->as.var.binding->type.kind == TY_FN)
+                ov_sets_callee(s, x->as.var.binding);
+            break;
+        case EX_PERFORM: case EX_RESUME: case EX_DISCONTINUE: case EX_CALLCC:
+        case EX_SHIFT: case EX_SHIFT0: case EX_CLONEABLE_SHIFT: case EX_SERIAL_SHIFT:
+        case EX_AWAIT: case EX_YIELD: case EX_DYN_CALL: case EX_DYN_METHOD:
+        case EX_CPS_CONT_APP: case EX_INLINE_C:
+            s->m = OV_SETS_ALL;
+            return;
+        default:
+            break;
+    }
+    cps_visit_children(x, ov_sets_visit, s);
+}
+
+static void ov_infer_struct_masks(Binding *b, Binding *const *params, uint32_t n_params,
+                                  const Expr *body) {
+    OvSets s = { b, 0 };
+    ov_sets_walk(&s, body);
+    b->owned_sets_places = s.m;
+    b->owned_sets_known = true;
+    uint32_t m = 0, prev;
+    for (uint32_t i = 0; i < n_params && i < 32; i++)
+        if (ov_ref_struct_param(params[i])) m |= 1u << i;
+    do {
+        prev = m;
+        b->owned_struct_lend_mask = m;
+        for (uint32_t i = 0; i < n_params && i < 32; i++)
+            if ((m & (1u << i)) && !ov_ref_param_lent(params[i], body, NULL, 0))
+                m &= ~(1u << i);
+    } while (m != prev);
+    b->owned_struct_lend_mask = m;
+    ov_infer_rebuild(b, params, n_params, body);
+}
+
 void owned_vec_infer_masks(Binding *b, Binding *const *params, uint32_t n_params,
                            const Expr *body) {
     if (!b) return;
@@ -764,7 +1102,13 @@ void owned_vec_infer_masks(Binding *b, Binding *const *params, uint32_t n_params
     b->owned_returns_fresh_fn = false;
     b->owned_vec_keeps_elems_mask = 0;
     b->owned_copies_tyvar_elem = false;
+    b->owned_struct_lend_mask = 0;
+    b->owned_rebuilds = false;
+    b->owned_rebuild_param = 0;
+    b->owned_sets_known = false;
+    b->owned_sets_places = 0;
     if (!g_opt_owned_containers || !body || b->body_is_inline_c) return;
+    ov_infer_struct_masks(b, params, n_params, body);
     b->owned_returns_fresh_fn = owned_infer_returns_fresh_fn(b, body);
     b->owned_copies_tyvar_elem = ov_is_copier(b->name);
     /* P4: the parameters the body consumed through a `^own` slot. */
@@ -2735,7 +3079,12 @@ static const AdtDef *ov_struct_place_def(const Binding *b) {
     if (!b || !b->is_global || !b->is_mut || b->is_atomic || b->is_dynvar ||
         b->deferred_init)
         return NULL;
-    const AdtDef *def = ov_byval_struct(&b->type);
+    return ov_struct_place_type(&b->type);
+}
+
+/* The struct type a struct place may have (above), or NULL. */
+static const AdtDef *ov_struct_place_type(const Type *t) {
+    const AdtDef *def = ov_byval_struct(t);
     if (!def) return NULL;
     const CtorDef *c = def->ctors[0];
     bool any = false;
@@ -2892,6 +3241,48 @@ void elab_owned_note_container_set(Binding *g, Span at) {
 /* R1 for a struct place: the constructor written at the `set!`, each
  * container field fresh, a local (moved) or one of the global's own
  * container fields -- the free keeps those (a pointer comparison). */
+/* P7 S2: `(f ... (& g) ...)` where f rebuilds the struct from that
+ * parameter (or from fresh containers alone) and never reassigns g. */
+static bool ov_struct_place_rebuild_ok(const Binding *g, const Expr *c) {
+    const char *gn = g->name ? g->name->name : "?";
+    const Binding *fb = c->as.call_.fn_binding;
+    const char *fnm = ov_fn_name(fb) ? ov_fn_name(fb) : "?";
+    const char *why = NULL;
+    char whybuf[160];
+    if (!fb || !fb->owned_rebuilds) {
+        why = "it is not a call of a function that rebuilds it: one whose every result "
+              "is the struct's constructor over fresh containers or the container "
+              "fields of one `&T` parameter, each once, and that keeps that "
+              "parameter's containers nowhere else";
+    } else if (!fb->owned_sets_known ||
+               (fb->owned_sets_places & ((uint64_t)1 << (g->owned_place_id & 63)))) {
+        why = "the function may reassign the global itself (or run code the compiler "
+              "cannot see, such as a call through a function value or a `perform`), "
+              "which would free the containers it hands back";
+    } else if (fb->owned_rebuild_param) {
+        uint32_t k = fb->owned_rebuild_param - 1;
+        const Expr *a = k < c->as.call_.n_args ? ov_peel(c->as.call_.args[k]) : NULL;
+        const Expr *in = (a && a->kind == EX_BORROW_IMMUT) ? ov_peel(a->as.borrow_immut_.expr)
+                                                           : NULL;
+        if (!in || in->kind != EX_VAR || in->as.var.binding != g) {
+            snprintf(whybuf, sizeof whybuf,
+                     "the parameter whose containers it hands back is given something "
+                     "other than `(& %s)`", gn);
+            why = whybuf;
+        }
+    }
+    if (!why) return true;
+    experiment_warn_if_used("owned-containers");
+    diag_emit_with_code(DIAG_ERROR, c->span, TUR_E0719_OWN_ARG_NOT_AN_OWNER,
+                        "'%s' is a `^mut` global that owns the containers in its "
+                        "fields -- `set!` frees the ones the new value does not hold -- "
+                        "so its new value must be built with its constructor here, or "
+                        "by a function that rebuilds it from `(& %s)`; '%s' cannot "
+                        "be: %s (owned-containers-plan P7)",
+                        gn, gn, fnm, why);
+    return false;
+}
+
 static bool ov_struct_place_value_ok(const Binding *g, const Expr *value) {
     const char *gn = g->name ? g->name->name : "?";
     const AdtDef *def = ov_byval_struct(&g->type);
@@ -2899,6 +3290,11 @@ static bool ov_struct_place_value_ok(const Binding *g, const Expr *value) {
     if (c && c->kind == EX_VAR && c->as.var.binding &&
         ov_sym_is(c->as.var.binding->name, "__ov_place_new"))
         return true;
+    /* A call the place's uses count (ov_wrap_counted). */
+    if (ov_counted_wrapper(c)) c = ov_peel(c->as.do_.items[c->as.do_.n - 1]);
+    if (def && c && c->kind == EX_CALL && !c->as.call_.ctor && !c->as.call_.fn_expr &&
+        call_dispatch_is_static(c) && c->type.kind == TY_ADT && c->type.as.adt_.def == def)
+        return ov_struct_place_rebuild_ok(g, c);
     /* The interpreter's shape: the arguments bound in a `let` around it. */
     const Expr *lt = NULL;
     if (c && c->kind == EX_LET) {
@@ -2912,10 +3308,16 @@ static bool ov_struct_place_value_ok(const Binding *g, const Expr *value) {
                             "'%s' is a `^mut` global that owns the containers in its "
                             "fields -- `set!` frees the ones the new value does not "
                             "hold -- so its new value must be built with its "
-                            "constructor here, over containers it can own "
-                            "(owned-containers-plan P7)", gn);
+                            "constructor here, over containers it can own, or by a "
+                            "function that rebuilds it from `(& %s)` "
+                            "(owned-containers-plan P7)", gn, gn);
         return false;
     }
+    /* Each container the new value holds is in one field only: the free
+     * frees each field of the old value that the new one does not hold. */
+    uint64_t own_fields = 0;
+    const Binding *moved[16];
+    uint32_t n_moved = 0;
     for (uint32_t fi = 0; fi < c->as.call_.n_args; fi++) {
         OvKind k;
         if (!ov_struct_field_container(def, fi, &k)) continue;
@@ -2930,16 +3332,42 @@ static bool ov_struct_place_value_ok(const Binding *g, const Expr *value) {
         }
         if (ov_fresh(a, 0)) continue;
         const Expr *pa = ov_peel(a);
+        const char *twice = NULL;
         if (pa && pa->kind == EX_GET_FIELD) {
             const Expr *se = ov_peel(pa->as.get_field_.struct_expr);
-            if (se && se->kind == EX_VAR && se->as.var.binding == g) continue;
+            if (se && se->kind == EX_VAR && se->as.var.binding == g) {
+                uint32_t gf = pa->as.get_field_.field_idx;
+                if (gf >= 64 || !(own_fields & ((uint64_t)1 << gf))) {
+                    if (gf < 64) own_fields |= (uint64_t)1 << gf;
+                    continue;
+                }
+                twice = "one of the global's own fields";
+            }
         }
-        if (pa && pa->kind == EX_VAR && pa->as.var.binding &&
+        if (!twice && pa && pa->kind == EX_VAR && pa->as.var.binding &&
             !pa->as.var.binding->is_global && !pa->as.var.binding->is_param &&
             !pa->as.var.binding->is_borrow) {
-            pa->as.var.binding->own_moved = true;
-            binding_mark_moved(pa->as.var.binding, a->span);
-            continue;
+            bool seen = false;
+            for (uint32_t q = 0; q < n_moved; q++)
+                if (moved[q] == pa->as.var.binding) seen = true;
+            if (!seen && n_moved < 16) {
+                moved[n_moved++] = pa->as.var.binding;
+                pa->as.var.binding->own_moved = true;
+                binding_mark_moved(pa->as.var.binding, a->span);
+                continue;
+            }
+            twice = "a local";
+        }
+        if (twice) {
+            experiment_warn_if_used("owned-containers");
+            diag_emit_with_code(DIAG_ERROR, a->span, TUR_E0719_OWN_ARG_NOT_AN_OWNER,
+                                "'%s' is a `^mut` global that owns the containers in its "
+                                "fields, so each must be in one field only, but field "
+                                "'%s' of its new value is %s that another field already "
+                                "holds (owned-containers-plan P7)",
+                                gn, def->ctors[0]->fields[fi].name ? def->ctors[0]->fields[fi].name : "?",
+                                twice);
+            return false;
         }
         experiment_warn_if_used("owned-containers");
         diag_emit_with_code(DIAG_ERROR, a->span, TUR_E0719_OWN_ARG_NOT_AN_OWNER,
@@ -3169,6 +3597,12 @@ static Binding *ov_form_container_place(Elab *e, const Form *f) {
             f->as.list.items[0]->tag == F_SYM && f->as.list.items[0]->as.sym) {
             const char *h = f->as.list.items[0]->as.sym->name;
             const Form *sv = NULL, *fld = NULL;
+            /* P7 S2: `(& g)`, a struct place lent whole by reference. */
+            if (strcmp(h, "&") == 0 && f->as.list.len == 2 && f->as.list.items[1] &&
+                f->as.list.items[1]->tag == F_SYM) {
+                Binding *b = scope_lookup(e->scope, f->as.list.items[1]->as.sym);
+                return (b && b->owned_place_kind == OV_STRUCT_PLACE) ? b : NULL;
+            }
             if (strcmp(h, ".") == 0 && f->as.list.len == 3) {
                 sv = f->as.list.items[1];
                 fld = f->as.list.items[2];
@@ -3352,6 +3786,11 @@ static bool ov_counted_wrapper(const Expr *x) {
 static const Binding *ov_gp_place(const OvGp *w, const Expr *x) {
     x = ov_peel(x);
     if (!x) return NULL;
+    if (x->kind == EX_BORROW_IMMUT) {
+        const Expr *in = ov_peel(x->as.borrow_immut_.expr);
+        const Binding *sb = (in && in->kind == EX_VAR) ? in->as.var.binding : NULL;
+        return (sb && sb->owned_place_kind == OV_STRUCT_PLACE) ? sb : NULL;
+    }
     if (x->kind == EX_GET_FIELD) {
         const Expr *se = ov_peel(x->as.get_field_.struct_expr);
         const Binding *sb = (se && se->kind == EX_VAR) ? se->as.var.binding : NULL;
@@ -3382,8 +3821,21 @@ static void ov_gp_walk(OvGp *w, const Expr *x, bool value_free);
  * what the new value holds).  The interpreter's elaboration binds the
  * arguments in a `let` around the call; both shapes are seen. */
 static bool ov_gp_struct_field_read(const OvGp *w, const Expr *a);
+/* P7 S2: the call a struct place's `set!` stores the value of, which may
+ * take `(& g)` at its rebuild parameter (R1 checked the rest). */
+static const Expr *g_ov_rebuild_call;
 static void ov_gp_walk_struct_value(OvGp *w, const Expr *v) {
     const Expr *c = ov_peel(v);
+    {
+        const Expr *in = ov_counted_wrapper(c) ? ov_peel(c->as.do_.items[c->as.do_.n - 1]) : c;
+        if (in && in->kind == EX_CALL && !in->as.call_.ctor) {
+            const Expr *saved = g_ov_rebuild_call;
+            g_ov_rebuild_call = in;
+            ov_gp_walk(w, v, false);
+            g_ov_rebuild_call = saved;
+            return;
+        }
+    }
     if (c && c->kind == EX_LET) {
         for (uint32_t j = 0; j < c->as.let_.n; j++) {
             const Expr *li = c->as.let_.bindings[j].init;
@@ -3502,10 +3954,23 @@ static void ov_gp_walk(OvGp *w, const Expr *x, bool value_free) {
                     const Expr *pa = ov_peel(a);
                     bool whole = ag->owned_place_kind == OV_STRUCT_PLACE &&
                                  pa && pa->kind == EX_VAR;
-                    if (!fb || x->as.call_.ctor || whole || !ov_callee_lends(fb, i))
+                    /* P7 S2: `(& g)` to a `&T` parameter that only lends it,
+                     * or to the one a rebuild at the `set!` takes it at. */
+                    bool by_ref = pa && pa->kind == EX_BORROW_IMMUT;
+                    bool ref_lent =
+                        by_ref && fb && !x->as.call_.ctor && i < 32 &&
+                        ((fb->owned_struct_lend_mask & (1u << i)) ||
+                         (x == g_ov_rebuild_call && fb->owned_rebuilds &&
+                          fb->owned_rebuild_param == i + 1));
+                    if (by_ref ? !ref_lent
+                               : (!fb || x->as.call_.ctor || whole || !ov_callee_lends(fb, i)))
                         ov_place_note_keep((Binding *)ag, a->span,
-                                           whole ? "hands the whole struct on -- pass "
-                                                   "the fields it needs instead"
+                                           whole ? "hands the whole struct on, which moves "
+                                                   "it -- lend it by reference instead, "
+                                                   "`(f (& global))` to a `&T` parameter, "
+                                                   "or pass the fields it needs"
+                                           : by_ref ? "lends it to a function that may keep "
+                                                      "it or one of its containers"
                                            : fb && ov_free_op_name(ov_fn_name(fb))
                                                ? "frees it -- reassign it instead"
                                                : "hands it to a callee that may keep it");

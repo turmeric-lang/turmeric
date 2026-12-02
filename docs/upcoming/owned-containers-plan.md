@@ -1,6 +1,6 @@
 # Plan: containers that own their elements
 
-> **Status:** In progress, 2026-12-01. The `owned-containers` experiment is
+> **Status:** In progress, 2026-12-02. The `owned-containers` experiment is
 > registered (`--enable=owned-containers`, prototype) and **P1 is built**: a
 > fresh `Vec` local whose elements own nothing is dropped at scope exit when
 > a walk proves the handle stays in its `let` (see P1 below for what it does
@@ -30,11 +30,12 @@
 > 2026-12-01 to replace the refusal of a `set!` of a global holding a
 > container (TUR-E0722), is built for a `Vec` or `MutableMap` (closures
 > included), a `Map` or `Set` whose elements own nothing, and a struct of
-> plain fields and such containers (S1: read through its fields)**: a
-> `set!` frees what it replaces, deferred while a use holding it runs. A
-> `Map` of closures and a struct holding closures are still refused
-> (TUR-E0722), and a struct handed whole to a function or rebuilt by one is
-> S2; P8 (graduation) waits for them.
+> plain fields and such containers (S1: read through its fields; S2: lent
+> whole by reference, `(render (& state))`, and rebuilt by a function,
+> `(set! state (step (& state) dt))`)**: a `set!` frees what it replaces,
+> deferred while a use holding it runs. A `Map` of closures and a struct
+> holding closures are still refused (TUR-E0722); P8 (graduation) waits for
+> them.
 > An `rc`-shared container is P6's open part.
 >
 > Drafted 2026-11-30. Decided so far: the model (a
@@ -974,11 +975,11 @@ Each phase lands with a leak-checked fixture for what it frees and an
      back to 0. Fixture: `owned-mutmap-closures-discarded` (leak-checked,
      the same output on all three engines; flag off it leaks 664 B in 7
      allocations).
-   - **Not yet**: a `Map` of closures, a struct holding a container, a
-     `^thread-local` container freed at its thread's exit (the per-thread
-     block's destructor only drops closures; the thread's last container
-     leaks), and the TCO caveat P6 has: a counted call in tail position is
-     no longer a tail call.
+   - **Not yet**: a `Map` of closures, a struct holding closures (a struct
+     of plain containers is S1 and S2 below), a `^thread-local` container
+     freed at its thread's exit (the per-thread block's destructor only
+     drops closures; the thread's last container leaks), and the TCO caveat
+     P6 has: a counted call in tail position is no longer a tail call.
    - Fixtures: `owned-global-container-dropped` (leak-checked, the same
      output on all three engines; flag off it leaks 1688 B in 37
      allocations), `owned-global-container-kept` (known-leak: the thread
@@ -987,18 +988,24 @@ Each phase lands with a leak-checked fixture for what it frees and an
      struct), `errors/owned-global-container-not-lent`,
      `errors/owned-global-container-set-not-owner`.
 
-   **Designed 2026-12-01, S1 built the same day: a struct that holds a
-   container.** The
+   **Designed 2026-12-01, S1 built the same day, S2 on 2026-12-02: a struct
+   that holds a container.** The
    idiom it has to serve is a game or app state reassigned every frame and
    handed whole to the code that reads it:
 
    ```turmeric
    (def ^mut state : State (State (vec-new) 0))
-   (defn step [s : State dt : int] : State
-     (State (. s items) (+ (. s ticks) dt)))
-   (set! state (step state 16))
-   (render state)
+   (defn step [s : &State dt : int] : State
+     (State (. @s items) (+ (. @s ticks) dt)))
+   (set! state (step (& state) 16))
+   (render (& state))
    ```
+
+   (The design first wrote `[s : State]` and `(step state 16)`. That does
+   not compile, flag on or off: a struct with a container field is a move
+   type, so handing the global itself moves it, and the next use is
+   TUR-E0005 -- a moved global is not revived by a `set!` either. The
+   language's way to lend a struct is the `&` borrow, so S2 is built on it.)
 
    - **The place**: a `^mut` global of a by-value struct whose fields are
      plain values or containers a container place may hold (the rules
@@ -1015,11 +1022,11 @@ Each phase lands with a leak-checked fixture for what it frees and an
      value is the constructor written at the `set!`, a local bound to one
      (moved), or a call to a function inferred to rebuild its struct
      parameter that way (`step` above: each container field of its result
-     is fresh or a container field of that parameter), with the global
-     passed as that argument.
+     is fresh or a container field of that parameter), with `(& g)` passed
+     as that argument.
    - **R2:** a scalar field read is free; a container field read `(. g f)`
-     is lent as a container place is; the whole struct handed to a
-     function needs that function's parameter inferred not to keep it --
+     is lent as a container place is; the whole struct lent by reference
+     needs that function's parameter inferred not to keep it --
      its container fields only lent, the struct not stored or returned
      except through a rebuild the caller stores straight back into the
      global. Returning the global, binding it or a container field of it
@@ -1028,8 +1035,8 @@ Each phase lands with a leak-checked fixture for what it frees and an
    - **Steps.** S1: the place, the identity-checked free, R1 for a
      constructor written at the `set!` or a moved local, and field-only
      uses (the whole struct handed on stays refused, pointing at the
-     fields). S2: the two inferences -- a struct parameter that is lent,
-     and a function that rebuilds its struct parameter -- which together
+     fields). S2: the two inferences -- a `&T` parameter that is lent,
+     and a function that rebuilds the struct from one -- which together
      admit the idiom above. A struct with a closure field, or a nested
      struct that owns something, stays refused until its own drop is
      settled.
@@ -1054,6 +1061,45 @@ Each phase lands with a leak-checked fixture for what it frees and an
      three engines; flag off it leaks 680 B in 21 allocations),
      `errors/owned-global-struct-not-lent`; `errors/owned-global-container-set`'s
      struct case is now a struct holding a Vec of closures.
+   - **S2, as built** (`ov_infer_struct_masks`, `ov_struct_place_rebuild_ok`):
+     three facts inferred for each function, with its other masks.
+     *A `&T` parameter that is lent* (`owned_struct_lend_mask`; T a struct a
+     place may have): P5's field walk, once per container field, with the
+     struct read through its deref, `(. @s f)`, and handed on only to another
+     such parameter (a greatest fixed point, so a recursive call keeps the
+     bit). *A rebuild* (`owned_rebuilds`, `owned_rebuild_param`): every
+     value the body yields -- through `let`, `do`, `if` and `match`; a
+     `return` anywhere refuses it -- is `@s`, or T's constructor whose
+     container fields are fresh, a field of that one parameter, or a local
+     of a tail `let` bound to either (a fresh one kept nowhere else), each
+     at most once; every other use of the parameter lends it. A function
+     whose result is all fresh containers is a rebuild with no parameter.
+     *The places it may reassign* (`owned_sets_places`, bit `id & 63`): its
+     `set!`s and its callees', all of them when it can run code the walk
+     cannot see -- a call through a value, a function-typed local or
+     `^mut` global, a non-static dispatch, `perform` and the other control
+     operators, an inline-C expression, or a callee whose facts are not
+     known yet (a forward reference).
+     R1 takes a call of a rebuild that does not reassign the global, with
+     `(& g)` at its parameter; R2 takes `(& g)` handed to a lent parameter,
+     or to that rebuild at the `set!` (both calls are counted, so a lent
+     function that reassigns the global mid-call frees the old containers
+     when it returns). `(& g)` anywhere else, and the struct itself handed
+     on (which moves it), are TUR-E0720 once the global is reassigned; any
+     other value is TUR-E0719, naming the function and why it is not a
+     rebuild. R1 for a constructor now also refuses one container in two
+     fields (`(State (. state a) (. state a))`), which S1 let through: the
+     next `set!` would have freed it twice.
+     The lend fact widens P5 too: a struct local lent with `(& l)` to such
+     a parameter is dropped at its scope exit.
+     Fixtures: `owned-global-struct-rebuilt` (leak-checked, the same output
+     on all three engines; flag off it leaks 792 B in 25 allocations),
+     `errors/owned-global-struct-not-rebuilt`, and
+     `errors/owned-global-struct-not-lent` (now: the struct itself handed
+     on, lent to a function that keeps a container, and a call that is not
+     a rebuild).
+     Not covered: a `&mut T` parameter (`(set! @s v)` through it would
+     store without the free), and a by-value `T` parameter.
 9. **P8: graduation.** The refused-site counts, the migrations, and the flag
    becomes the default. Not before P7: the flag does not graduate with a
    refusal that limits what a global can hold.

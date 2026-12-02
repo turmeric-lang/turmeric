@@ -1,6 +1,7 @@
 TUR-E0720
-hands the whole struct on -- pass the fields it needs instead
+hands the whole struct on, which moves it
+lends it to a function that may keep it or one of its containers
 stores into one of its container fields
 TUR-E0719
-must be built with its constructor here
+'other-state' cannot be: it is not a call of a function that rebuilds it
 field 'items' of its new value must be one it can own
