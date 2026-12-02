@@ -244,9 +244,10 @@ so far:
   store in a closure field must be a closure it can own -- a lambda, a
   named function, a local (moved), a parameter (consumed) or the global's
   own -- else TUR-E0719.
-- **A container of containers owns them.** A `Vec` or `MutableMap` whose
-  elements are containers -- a grid `(Vec (Vec int))`, buckets `(MutableMap
-  int (Vec int))`, three levels deep, or a `Vec` of `Map`s or `Set`s --
+- **A container of containers owns them.** A `Vec`, `MutableMap` or `Map`
+  whose elements are containers -- a grid `(Vec (Vec int))`, buckets
+  `(MutableMap int (Vec int))` or `(Map int (Vec int))`, three levels deep,
+  or a `Vec` of `Map`s or `Set`s --
   follows the closure rules one level down: a push moves the inner container
   in, so the local you pushed is gone (TUR-E0005 if you use it again), and
   what you push must be fresh or a local (TUR-E0719). A read borrows: grow
@@ -255,16 +256,18 @@ so far:
   storing or freeing it, or using it after `vec-set!` replaced it, is
   TUR-E0720. Freeing the outer frees every inner one, and `vec-set!`,
   `vec-drop-last!`, `mutmap-set!` and `mutmap-delete!` free the one they
-  discard. As a `^mut` global it is a place like any other container: a
+  discard. A persistent `Map`'s versions share their values, so it frees
+  each inner container with the last version that holds it, as it does a
+  closure. As a `^mut` global it is a place like any other container: a
   `set!` frees the old grid with its rows, after any use holding one of
   them -- a row lent to a function, or bound by your `let` -- is done.
   Two outer containers can no longer share one inner container; copy the
   values into a new one instead.
 - **Some globals that hold a container cannot be reassigned yet.** A struct
-  nesting a struct that holds a container, or a persistent `Map` whose
-  values are containers (its versions share them), is not freed when a
-  `set!` replaces it, so for now the flag refuses the `set!` (TUR-E0722)
-  rather than leak it. Change the container in place (`vec-push!`,
+  nesting a struct that holds a container, or a container whose elements
+  own something else (a by-value struct as a `Map`'s value, an `rc`), is
+  not freed when a `set!` replaces it, so for now the flag refuses the
+  `set!` (TUR-E0722) rather than leak it. Change the container in place (`vec-push!`,
   `vec-set!`, `mutmap-set!`, ...). The rest of phase P7 of the plan lifts
   this, and the flag does not become the default before it does.
 

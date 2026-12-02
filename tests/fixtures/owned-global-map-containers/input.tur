@@ -1,0 +1,65 @@
+;; owned-containers-plan P7 N (--enable=owned-containers): a persistent Map
+;; owns the containers in it.  Its versions share entries, so hamt.c counts
+;; the entries holding each container (bits 3 and 4 of map-assoc's `owned`,
+;; with the container's descriptor from bit 24, folded by the emitter under
+;; the flag) and frees it with the last version holding it.
+;;
+;; A `^mut` global Map of Vecs -- groups of ids -- is a container place:
+;; `set!` frees the version it replaces, and with it each Vec no other
+;; version holds (the group `regroup!` replaced, the one `ungroup!`
+;; removed).  A group read out of it and lent to a function that reassigns
+;; the global is freed once the call is done.  The locals in `versions`
+;; share Vecs between versions; each is freed with the last one.
+;;
+;; Leak-checked: flag off, every replaced Vec and version leaks (1568 B in
+;; 50 allocations).
+
+(def ^mut groups : (Map int (Vec int)) (map-new))
+
+(defn ids [a : int b : int] : (Vec int)
+  (let [v (vec-new)]
+    (vec-push! v a)
+    (vec-push! v b)
+    v))
+
+(defn total [v : (Vec int)] : int
+  (let [^mut s 0
+        ^mut i 0]
+    (while (< i (vec-len v))
+      (set! s (+ s (vec-get v i)))
+      (set! i (+ i 1)))
+    s))
+
+(defn regroup! [k : int v : (Vec int)] : nil
+  (set! groups (map-assoc groups k v)))
+
+(defn ungroup! [k : int] : nil
+  (set! groups (map-dissoc groups k)))
+
+;; Lent a group, and reassigns the global while it holds it.
+(defn churn [v : (Vec int)] : int
+  (regroup! 1 (ids 100 200))
+  (total v))
+
+(defn versions [] : int
+  (let [m0 : (Map int (Vec int)) (map-new)
+        m1 (map-assoc m0 1 (ids 1 2))
+        m2 (map-assoc m1 2 (ids 3 4))
+        m3 (map-assoc m2 1 (ids 5 6))
+        m4 (map-dissoc m3 2)]
+    (+ (total (map-get m1 1))
+       (+ (total (map-get m2 2))
+          (+ (total (map-get m3 1)) (map-count m4))))))
+
+(defn main [] : int
+  (regroup! 1 (ids 1 2))
+  (regroup! 2 (ids 3 4))
+  (regroup! 1 (ids 5 6))
+  (ungroup! 2)
+  (println (total (map-get groups 1)))
+  (println (churn (map-get groups 1)))
+  (vec-push! (map-get groups 1) 7)
+  (println (total (map-get groups 1)))
+  (println (map-count groups))
+  (println (versions))
+  0)

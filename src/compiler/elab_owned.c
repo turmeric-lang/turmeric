@@ -1704,6 +1704,9 @@ static int64_t ov_container_desc(const Type *t, int depth) {
             return (k == OC_VEC ? 1 : 2) | (fl << 3) | (sub << 8);
         case OC_MAP:
             if (!ov_scalar_kind(key.kind)) return 0;
+            /* Containers as values are counted per entry by the HAMT, and
+             * dropped by their own descriptor with the last entry. */
+            if (ov_is_container(&val)) return ov_container_desc(&val, depth + 1) ? 3 : 0;
             return (ov_owning_type(&val) || ov_scalar_kind(val.kind)) ? 3 : 0;
         case OC_SET:
             return ov_scalar_kind(val.kind) ? 4 : 0;
@@ -1712,16 +1715,24 @@ static int64_t ov_container_desc(const Type *t, int depth) {
     }
 }
 
-/* P7 N: the descriptor of the elements of a Vec or MutableMap of type `t`
- * that are containers it owns, or 0 when its elements are not containers
- * (or not ones it can free). */
+/* P7 N: the descriptor of a container VALUE a persistent Map is handed
+ * (map-assoc's probe, folded by the emitter: hamt.c counts the entries
+ * holding it and frees it by this descriptor with the last), or 0. */
+int64_t elab_owned_value_desc(const Type *t) {
+    return (t && ov_is_container(t)) ? ov_container_desc(t, 1) : 0;
+}
+
+/* P7 N: the descriptor of the elements of a Vec, MutableMap or Map of type
+ * `t` that are containers it owns, or 0 when its elements are not containers
+ * (or not ones it can free).  (A Map's are freed through the HAMT's count,
+ * not by a bit of an operation's `owned` word.) */
 static int64_t ov_elem_desc(const Type *t) {
     Type val, key;
     memset(&val, 0, sizeof val);
     memset(&key, 0, sizeof key);
     OvKind k = ov_container_kind(t, &val, &key);
-    if (k != OC_VEC && k != OC_MUTMAP) return 0;
-    if (k == OC_MUTMAP && !ov_scalar_kind(key.kind)) return 0;
+    if (k != OC_VEC && k != OC_MUTMAP && k != OC_MAP) return 0;
+    if (k != OC_VEC && !ov_scalar_kind(key.kind)) return 0;
     return ov_is_container(&val) ? ov_container_desc(&val, 1) : 0;
 }
 
@@ -1760,6 +1771,8 @@ static bool ov_drop_eligible(const Type *t, OvKind *kind, bool *closures) {
             return ov_scalar_kind(val.kind);
         case OC_MAP:
             if (!ov_scalar_kind(key.kind)) return false;
+            /* P7 N: containers as values, counted per entry (hamt.c). */
+            if (ov_is_container(&val)) return ov_elem_desc(t) != 0;
             return ov_owning_type(&val) || ov_scalar_kind(val.kind);
         case OC_SET:
             return ov_scalar_kind(val.kind);
@@ -2952,12 +2965,8 @@ bool elab_owned_check_container_global_set(const Binding *b, Span at) {
                    : "it is a struct with a field that holds something a `set!` "
                      "does not free yet (a nested struct that holds a container)")
         : ov_container_place_kind(b) == OC_NONE
-            ? (k == OC_MAP && ov_is_container(&val)
-                   ? "its values are containers, which the versions of a persistent "
-                     "Map share, and a `set!` does not free them yet"
-                   : "its elements own something a `set!` of the global does not "
-                     "free (a boxed key or value, an rc, or a container that holds "
-                     "one)")
+            ? "its elements own something a `set!` of the global does not free "
+              "(a boxed key or value, an rc, or a container that holds one)"
             : "its initial value is not one it owns -- start it from a fresh "
               "container (vec-new, map-new, ...)";
     if (k == OC_MAP || k == OC_SET)

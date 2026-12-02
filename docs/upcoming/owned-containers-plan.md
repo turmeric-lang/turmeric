@@ -30,16 +30,17 @@
 > 2026-12-01 to replace the refusal of a `set!` of a global holding a
 > container (TUR-E0722), is built for a `Vec`, `MutableMap` or `Map`
 > (closures included -- a Map's are counted per entry, since its versions
-> share them), a `Vec` or `MutableMap` of containers (N, 2026-12-02: a
-> push moves the inner container in, a read borrows it, and the outer's free
-> frees it -- locals too), a `Map` or `Set` whose elements own nothing, and
+> share them), a `Vec`, `MutableMap` or `Map` of containers (N,
+> 2026-12-02: a push moves the inner container in, a read borrows it, and
+> the outer's free frees it -- locals too; a Map's are counted per entry as
+> its closures are), a `Map` or `Set` whose elements own nothing, and
 > a struct of plain fields, such containers and closures (S1: read through
 > its fields; S2: lent whole by reference, `(render (& state))`, and rebuilt
 > by a function, `(set! state (step (& state) dt))`; S3: closures in it,
 > called in place)**: a `set!` frees what it replaces, deferred while a use
 > holding it runs. A struct nesting a struct that holds a container, and a
-> persistent Map whose values are containers (a Map of Vecs), are still
-> refused (TUR-E0722).
+> container whose elements own something else (a boxed struct value, an
+> `rc`), are still refused (TUR-E0722).
 > An `rc`-shared container is P6's open part.
 >
 > Drafted 2026-11-30. Decided so far: the model (a
@@ -1258,13 +1259,29 @@ Each phase lands with a leak-checked fixture for what it frees and an
      later push into a typed container gives its element type is refused,
      and `(vec-set! g 0 (vec-new))` with it
      ([vec-new-element-type-not-inferred-from-outer-container](../reported/vec-new-element-type-not-inferred-from-outer-container.md)).
+   - **A persistent `Map` of containers** (built the same day): its
+     versions share entries, so it counts them as it counts closures (M).
+     The emitter folds map-assoc's `(tur-rc-value? v)` probe to 6 plus the
+     value's descriptor from bit 22 for a container value
+     (`elab_owned_value_desc`), which map-assoc turns into bits 3 and 4 of
+     `owned` and the descriptor from bit 24; hamt.c's count table keeps the
+     descriptor beside the count, and the last release frees the container
+     through the program's own `tur-owned-drop-word`, which map-assoc-eq-o
+     registers (`tur_hamt_set_container_drop`) before such an insert -- the
+     runtime cannot link a program's stdlib. So a `Map` local of `Vec`s is
+     dropped with its Vecs, a `^mut` global one is a container place, and a
+     `Vec` of such Maps frees through them. `map-get` already borrows. The
+     interpreter's probe stays 0. Fixture: `owned-global-map-containers`
+     (leak-checked, the same output on all three engines; flag off it leaks
+     1568 B in 50 allocations); `errors/owned-global-container-set`'s Map
+     case is now a Map of by-value structs.
    - Not yet: a discard on an inner container of a local or global
      (`(vec-set! (vec-get g y) x (vec-new))` on a Vec of Vecs of Vecs)
      leaks what it discards -- the patch reaches the place or the local,
-     not the containers inside it; a persistent `Map` of containers
-     (TUR-E0722; its values would need the HAMT's per-entry count with a
-     descriptor); a struct local's field that is a container of containers
-     frees only the outer one.
+     not the containers inside it; a container stored into a Map other than
+     through `map-assoc` (`map-assoc-eq`) is not counted, and leaks; a
+     struct local's field that is a container of containers frees only the
+     outer one.
    - Fixtures: `owned-global-nested-containers` (leak-checked, the same
      output on all three engines; flag off it leaks 3504 B in 88
      allocations), `errors/owned-nested-container-not-owned`;

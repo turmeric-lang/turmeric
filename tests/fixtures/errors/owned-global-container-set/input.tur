@@ -1,15 +1,14 @@
 ;; owned-containers-plan P6/P7 (--enable=owned-containers): a global whose
 ;; container a `set!` cannot free yet.  P7 frees a reassigned `Vec`,
-;; `MutableMap` or `Map` (closures included), a `Vec` or `MutableMap` of
-;; containers, and a `Map` or `Set` whose elements own nothing
-;; (owned-global-container-dropped, owned-global-closures-dropped,
-;; owned-global-map-closures, owned-global-nested-containers);
+;; `MutableMap` or `Map` (closures and containers included), and a `Map` or
+;; `Set` whose elements own nothing (owned-global-container-dropped,
+;; owned-global-closures-dropped, owned-global-map-closures,
+;; owned-global-nested-containers, owned-global-map-containers);
 ;; these two would still leak the one a `set!` replaces, so the flag refuses
 ;; the reassignment instead (TUR-E0722):
 ;;
-;;   groups -- a persistent Map of Vecs: its versions share its values, and
-;;             a Map counts only the closures its entries hold (a Map of
-;;             closures is freed with them: owned-global-map-closures)
+;;   points -- a persistent Map of by-value structs: each value is a box
+;;             its entries share, which a Map does not count
 ;;   world  -- a struct that holds a struct that holds a Vec (a struct of
 ;;             containers and closures is freed: owned-global-struct-dropped,
 ;;             owned-global-struct-closures)
@@ -18,12 +17,13 @@
 
 (defstruct Inner [items : (Vec int)])
 (defstruct World [inner : Inner n : int])
+(defstruct Pt [x : int y : int])
 
-(def ^mut groups : (Map int (Vec int)) (map-new))
+(def ^mut points : (Map int Pt) (map-new))
 (def ^mut world : World (World (Inner (vec-new)) 0))
 
 (defn main [] : int
-  (set! groups (map-assoc groups 1 (:: (vec-new) (Vec int))))
+  (set! points (map-assoc points 1 (Pt 1 2)))
   (set! world (World (Inner (vec-new)) 1))
-  (println (map-count groups))
+  (println (map-count points))
   0)

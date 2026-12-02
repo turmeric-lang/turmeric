@@ -8,6 +8,10 @@
 #include "mono_specs.h" /* VBM3: van Laarhoven lens dispatch redirect */
 #include "stack_guard.h" /* emit-depth-guard-loses-race-with-asan-stack */
 
+/* elab_owned.c: the descriptor a persistent Map's container value is freed
+ * by (owned-containers-plan P7 N). */
+int64_t elab_owned_value_desc(const Type *t);
+
 /* S1/findings 16: hand the panic-hoist the return C type this builder just
  * spelled into its own call text (cast fn-ptr, thunk typedef, member fn).
  * Call as the LAST thing before returning the composed string -- nested
@@ -11919,6 +11923,19 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                               pb->poly_type->kind == TY_FN && !pb->poly_type->as.fn.cfnptr);
                 if (!is_rc && g_opt_owned_containers && is_fn)
                     return strdup("INT64_C(2)");
+                /* P7 N: a container value -- 6 plus its descriptor from bit
+                 * 22, which map-assoc's `(* 4 ...)` turns into bits 3 and 4
+                 * and the descriptor from bit 24 (hamt.c counts it and frees
+                 * it by the descriptor with the last entry). */
+                if (!is_rc && g_opt_owned_containers) {
+                    int64_t desc = elab_owned_value_desc(&pt);
+                    if (desc) {
+                        char buf[64];
+                        snprintf(buf, sizeof buf, "INT64_C(%lld)",
+                                 (long long)(6 + (desc << 22)));
+                        return strdup(buf);
+                    }
+                }
                 return strdup(is_rc ? "INT64_C(1)" : "INT64_C(0)");
             }
 

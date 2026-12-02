@@ -61,6 +61,11 @@
   :ptr)
 
 (extern-c tur_hamt_del_eq_o [m :ptr hash :int key :int eq :ptr owned :int] :ptr)
+; owned-containers-plan P7 N: the program's own container free
+; (tur-owned-drop-word), which the count of a Map's container values calls
+; with the last entry holding one.  map-assoc-eq-o registers it.
+
+(extern-c tur_hamt_set_container_drop [drop :ptr] :void)
 ; collections-cannot-hold-rc-values (map side, step c): the _vo variants take
 ; the value retain/release ops explicitly instead of hardcoding the boxed-value
 ; refcount, so a map can own rc<T> values.  The ops must be EMITTED functions

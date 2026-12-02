@@ -436,7 +436,7 @@ static inline void val_release_hook(int64_t v) {
  * stored without bit 3 -- is never dropped (it leaks, as before).  Only the
  * compiled program sets bit 3 (map.tur's map-assoc, folded by the emitter
  * under the flag); the interpreter's closures never reach here. */
-typedef struct { int64_t key; int64_t count; } HamtFnSlot;
+typedef struct { int64_t key; int64_t count; int64_t desc; } HamtFnSlot;
 #define HAMT_FN_EMPTY ((int64_t)0)
 #define HAMT_FN_TOMB  ((int64_t)-1)
 static HamtFnSlot *g_hamt_fn_tab;
@@ -500,8 +500,21 @@ static void hamt_fn_drop(int64_t h) {
     if (d) d((void *)(intptr_t)h); else free((void *)hdr);
 }
 
-/* An entry now holds closure `v`, which the map was handed (an owner). */
-void tur_hamt_fn_val_adopt(int64_t v) {
+/* owned-containers-plan P7 N: a container value is counted in the same
+ * table, with the descriptor its free goes by (bit 4 of `owned`, the
+ * descriptor from bit 24).  The free itself is the program's own
+ * (stdlib/vec.tur's tur-owned-drop-word), which map-assoc registers here
+ * before it inserts one; with none registered the container leaks. */
+static int64_t (*g_hamt_container_drop)(int64_t, int64_t);
+void tur_hamt_set_container_drop(void *drop) {
+    /* An object pointer carrying a function's address (ISO C has no direct
+     * conversion between the two). */
+    memcpy(&g_hamt_container_drop, &drop, sizeof g_hamt_container_drop);
+}
+
+/* An entry now holds `v` -- a closure (desc 0) or a container -- which the
+ * map was handed (an owner). */
+static void hamt_fn_adopt(int64_t v, int64_t desc) {
     if (!v || v == HAMT_FN_TOMB) return;
     hamt_fn_lock();
     HamtFnSlot *s = hamt_fn_find(v);
@@ -514,8 +527,13 @@ void tur_hamt_fn_val_adopt(int64_t v) {
         if (g_hamt_fn_tab[i].key == HAMT_FN_EMPTY) g_hamt_fn_used++;
         g_hamt_fn_tab[i].key = v;
         g_hamt_fn_tab[i].count = 1;
+        g_hamt_fn_tab[i].desc = desc;
     }
     hamt_fn_unlock();
+}
+
+void tur_hamt_fn_val_adopt(int64_t v) {
+    hamt_fn_adopt(v, 0);
 }
 
 /* A structural copy of an entry holding `p`. */
@@ -531,15 +549,20 @@ static void hamt_fn_val_retain(void *p) {
 static void hamt_fn_val_release(void *p) {
     int64_t v = (int64_t)(intptr_t)p;
     bool drop = false;
+    int64_t desc = 0;
     hamt_fn_lock();
     HamtFnSlot *s = hamt_fn_find(v);
     if (s && --s->count <= 0) {
+        desc = s->desc;
         s->key = HAMT_FN_TOMB;
         s->count = 0;
+        s->desc = 0;
         drop = true;
     }
     hamt_fn_unlock();
-    if (drop) hamt_fn_drop(v);
+    if (!drop) return;
+    if (!desc) hamt_fn_drop(v);
+    else if (g_hamt_container_drop) (void)g_hamt_container_drop(v, desc);
 }
 
 static bool hamt_is_fn(const Hamt *m) {
@@ -1623,9 +1646,10 @@ Hamt *tur_hamt_set_eq_vo(Hamt *m, uint64_t hash, int64_t key, int64_t val,
 
 Hamt *tur_hamt_set_eq_o(Hamt *m, uint64_t hash, int64_t key, int64_t val,
                         tur_hamt_keyeq_fn eq, int64_t owned) {
-    /* Bit 3: a closure value, counted in the table above. */
+    /* Bit 3: a closure value, counted in the table above; with bit 4 a
+     * container, freed by the descriptor from bit 24. */
     if (owned & 8) {
-        tur_hamt_fn_val_adopt(val);
+        hamt_fn_adopt(val, (owned & 16) ? (owned >> 24) : 0);
         return tur_hamt_set_eq_vo(m, hash, key, val, eq, owned & ~(int64_t)6,
                                   hamt_fn_val_retain, hamt_fn_val_release);
     }

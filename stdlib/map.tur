@@ -122,6 +122,9 @@
                                   (int64_t)owned,
                                   __tur_rc_val_retain, __tur_rc_val_release);
   } else {
+    /* owned-containers-plan P7 N: a container value (bit 4) is freed by the
+       program's own drop when its last entry goes; hamt.c holds the hook. */
+    if (owned & 16) tur_hamt_set_container_drop((void *)__TUR_CNAME_tur-owned-drop-word__);
     new_hamt = tur_hamt_set_eq_o(map->hamt, (uint64_t)h, key,
                                  val, (void *)(intptr_t)keyeq,
                                  (int64_t)owned);
@@ -591,7 +594,10 @@
 ;;; `--enable=owned-containers` it folds to 2 for a closure value, which
 ;;; map-assoc turns into bit 3: the map owns its closures, counted per entry in
 ;;; hamt.c and dropped with the last version holding them (owned-containers-plan
-;;; P7).
+;;; P7).  For a container value it folds to 6 plus the container's descriptor
+;;; from bit 22, which map-assoc turns into bits 3 and 4 and the descriptor
+;;; from bit 24: counted the same way, and freed by that descriptor
+;;; (tur-owned-drop-word) with the last version holding it.
 ;;;
 ;;; Since: collections-cannot-hold-rc-values (map side, step c)
 
