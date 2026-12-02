@@ -7954,6 +7954,44 @@ static void emit_boxed_struct_payload_free(EmitCtx *ctx, Buf *body,
     boxed_struct_payload_walk(ctx, body, name, t, true, NULL);
 }
 
+/* owned-containers-plan P7: `__tur_owned_glue(id, w)`, the payload drop of
+ * a glued sum a container holds -- `w` is the element's box (a by-value sum
+ * such as `(Option Pos)`), whose payload struct is a box of its own.  One
+ * case per type the elaborator registered (elab_owned_glue_type), each
+ * freeing the payload the way the drop of a local of that type does; the
+ * caller frees the box (a malloc'd element box, or a Map's HAMT box).
+ * tur-owned-drop-word calls it for kind 5 of a descriptor; it is written
+ * just before that function, wherever that one is emitted (an empty switch
+ * when nothing registered a type). */
+int elab_owned_glue_count(void);
+const Type *elab_owned_glue_type(int i);
+void emit_owned_glue_dispatch(EmitCtx *ctx, Buf *file) {
+    int n = elab_owned_glue_count();
+    buf_puts(file, "static void __tur_owned_glue(int64_t id, int64_t w) {\n");
+    if (n == 0) {
+        buf_puts(file, "    (void)id; (void)w;\n}\n\n");
+        return;
+    }
+    buf_puts(file, "    switch (id) {\n");
+    bool saved_reap = g_vsp_free_reap_once;
+    int saved_indent = ctx->indent;
+    g_vsp_free_reap_once = false;
+    ctx->indent = 2;
+    for (int i = 0; i < n; i++) {
+        const Type *t = elab_owned_glue_type(i);
+        if (!t) continue;
+        Type rt = emit_resolve_type(ctx, *t);
+        const char *cn = emit_type_c_name(ctx, rt);
+        buf_printf(file, "    case %d: {\n", i);
+        buf_printf(file, "        %s *__g = (%s *)(intptr_t)w;\n", cn, cn);
+        boxed_struct_payload_walk(ctx, file, NULL, rt, true, "__g->");
+        buf_puts(file, "        break;\n    }\n");
+    }
+    ctx->indent = saved_indent;
+    g_vsp_free_reap_once = saved_reap;
+    buf_puts(file, "    default: break;\n    }\n}\n\n");
+}
+
 /* sum-payload-box-leaks-at-match (fix 1): does this match own its scrutinee's
  * boxed value-struct payload?  `(match (parse i) (Ok d) ... (Err e) ...)`
  * hoists a fresh producer into the match's own temp, and nothing else ever
@@ -11889,6 +11927,13 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                  * insert-side boxing decision for narrow elements. */
                 bool wide = !type_is_heap_struct(at) && !type_is_heap_adt(at) &&
                             type_is_boxed_container_elem(at);
+                /* owned-containers-plan P7: under the flag a glued sum's box
+                 * is counted as a container (tur-rc-value?, below) and freed
+                 * with its payload by its glue, so the map's value ops must
+                 * not free it as well. */
+                if (wide && g_opt_owned_containers &&
+                    (elab_owned_value_desc(&at) & 7) == 5)
+                    wide = false;
                 return strdup(wide ? "INT64_C(1)" : "INT64_C(0)");
             }
 

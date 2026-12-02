@@ -44,10 +44,11 @@
 > a `set!` frees what it replaces, deferred while a use holding it runs,
 > and a `^thread-local` one's thread exit frees its last value. A nested
 > struct that holds a closure field beside its containers, and a container
-> whose elements own something else (a sum carrying a struct, such as an
-> Option of one; a key or Set element that owns something), are still
-> refused (TUR-E0722). A sum of scalars (an Option of an int) is freed, and
-> so is a Set of plain structs or a Map keyed by them.
+> whose elements own something else (a sum carrying a container, such as
+> an Option of a Vec; a key or Set element that owns something), are still
+> refused (TUR-E0722). A sum of scalars or of a plain struct (an Option of
+> an int or of a Pos) is freed, and so is a Set of plain structs or a Map
+> keyed by them.
 > An `rc`-shared container is P6's open part.
 >
 > Drafted 2026-11-30. Decided so far: the model (a
@@ -1503,6 +1504,41 @@ Each phase lands with a leak-checked fixture for what it frees and an
      off: `(set! xs (vec-new))` for a `(Vec int)` binding is refused
      ([set-bang-open-constructor-refused](../reported/set-bang-open-constructor-refused.md));
      a place's rewritten `set!` hides it with the flag on.
+   - **Sums of a plain struct** (built 2026-12-02): an `Option` or a
+     `Result` holds a plain struct through a pointer -- a box of its own
+     inside the element's box -- which no container free followed, flag on
+     or off. Each payload field is classed (`ov_sum_field_class`): a scalar
+     or a plain struct held inline owns nothing (so a non-generic `defdata`
+     such as `(Click [pos : Pos])`, which holds its struct inline, now joins
+     the sums of scalars); an `Option`/`Result` payload box
+     (`adt_field_is_ros_pointer_box`) is freed by glue; anything else -- a
+     generic sum's wide int64 box, a container, a closure -- is still
+     refused. A glued sum (`ov_glued_sum`) gets an id in a registry the
+     elaborator fills (`ov_glue_id`), and kind 5 of the descriptor, the id
+     from bit 8; the emitter writes `__tur_owned_glue(id, w)` right before
+     `tur-owned-drop-word` wherever that is emitted (an empty switch when
+     nothing registered a type), one case per type, freeing the payload as
+     the drop of a local of that type does (`boxed_struct_payload_walk`).
+     `tur-owned-drop-word` then frees the element's box: a malloc'd Vec or
+     MutableMap element box, or, with flag 1 of the kind-5 byte, a Map
+     value's HAMT box (`tur_hamt_box_release`; map-assoc boxes a by-value
+     value with `tur_hamt_box_key`). So every path that frees a container
+     element by its descriptor -- a free, a discard, a place's deferred
+     drop, a Map's last entry, a nested level -- frees these too. A Vec's
+     own drop then leaves the wide-box bit off (the glue frees the box), and
+     `tur-wide-byval?` folds to 0 for such a Map value, which the HAMT
+     counts as it does a container. The element follows a container
+     element's rules (`ov_owning_elem_type`): a push moves a fresh one --
+     a constructor, a function the base compiler already treats as
+     returning a fresh box (`call_returns_fresh_sum_box`), a local used
+     once, a parameter (then consumed) -- and refuses another container's
+     element (TUR-E0719); a read borrows (TUR-E0720 once its element is
+     replaced). A parameter of such a type is lent when its function only
+     matches on it (the arms copy the plain struct out), so
+     `(y-of (vec-get v i))` is a borrow. Fixture: `owned-global-glued-sums`
+     (leak-checked; flag off it leaks 1920 B in 73 allocations);
+     `errors/owned-global-container-set`'s container case is now a Vec of
+     Options of a Vec.
    - Not yet: a discard on an inner container of a local or global
      (`(vec-set! (vec-get g y) x (vec-new))` on a Vec of Vecs of Vecs)
      leaks what it discards -- the patch reaches the place or the local,

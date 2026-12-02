@@ -5954,6 +5954,14 @@ static void emit_seg_check(Buf *file, int indent, const char *cname,
  * names its own line only when none is (emit_direct_call_site_mode). */
 void emit_fn_def(EmitCtx *ctx, Buf *file, const Expr *e) {
     FnDef *fd = e ? e->as.fn_def_.fn : NULL;
+    /* owned-containers-plan P7: tur-owned-drop-word calls the glue dispatch
+     * for a glued sum (kind 5 of a descriptor); it is written right before
+     * the function, so it exists exactly where that one does. */
+    if (fd && !fd->skip_emission && fd->binding && fd->binding->name &&
+        fd->binding->name->name &&
+        strcmp(fd->binding->name->name, "tur-owned-drop-word") == 0 &&
+        !ctx->current_abi_specialization)
+        emit_owned_glue_dispatch(ctx, file);
     bool saved = ctx->in_forwarding_wrapper;
     ctx->in_forwarding_wrapper = fd && fd->binding &&
                                  fd->binding->synth_kind == SYNTH_FORWARDING_WRAPPER;

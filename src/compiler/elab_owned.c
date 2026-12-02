@@ -200,16 +200,56 @@ static bool ov_scalar_kind(TypeKind k) {
     }
 }
 
-/* P7: a by-value sum -- `(Option int)`, `(Result int cstr)`, a defdata of
- * scalars -- whose every arm's fields are scalars once its type arguments
- * are put in.  It is laid out as a tag and a union of words, copied whole,
+/* P7: how a by-value sum's payload is held, field by field, once its type
+ * arguments are put in -- the question both ov_scalar_sum and
+ * ov_glued_sum ask.  A sum is laid out as a tag and a union, copied whole,
  * and a container rides it in a box of its own (the wide by-value element
- * box vec-free frees), so it owns nothing a copy would share.  A wide
- * payload is left out: it may be boxed inside the union. */
-static bool ov_scalar_sum(const Type *t) {
+ * box vec-free frees):
+ *   0  owns nothing a copy would share -- a scalar, or a plain struct (one
+ *      that owns nothing itself) stored inline in the union, as a
+ *      non-generic defdata stores `(Click [pos : Pos])`;
+ *   1  a plain struct an Option or a Result holds through a pointer
+ *      (adt_field_is_ros_pointer_box) -- a box of its own, which the base
+ *      compiler's drop of a local frees (boxed_struct_payload_walk) and a
+ *      container's glue frees too (P7, ov_glued_sum);
+ *   2  anything else: a generic sum's wide int64 box, a closure, a
+ *      container, a struct that owns something -- nothing frees it yet. */
+static bool ov_owns_nothing(Type t, int depth);
+static int ov_sum_field_class(const AdtDef *def, const CtorField *f,
+                              const Type *args, uint8_t n) {
+    if (f->drop_inner_def) return 2;
+    const Type *ft = f->full_type;
+    if (!ft) return ov_scalar_kind(f->kind) ? 0 : 2;
+    Type sub = *ft;
+    bool param = false;
+    if (ft->kind == TY_TYVAR) {
+        bool found = false;
+        for (uint8_t p = 0; ft->as.tyvar_.name && p < def->n_type_params && p < n; p++)
+            if (def->type_params[p] &&
+                strcmp(def->type_params[p], ft->as.tyvar_.name) == 0) {
+                sub = args[p];
+                found = true;
+                break;
+            }
+        if (!found) return 2;
+        param = true;
+    }
+    if (ov_scalar_kind(sub.kind)) return 0;
+    if (!ov_owns_nothing(sub, 1)) return 2;
+    if (adt_field_is_ros_pointer_box(def, &sub)) return 1;
+    /* A type argument wider than a word rides an int64 box in a generic
+     * sum's union (adt_field_is_wide_box), which nothing frees. */
+    if (param && adt_field_is_wide_box(def, &sub)) return 2;
+    return 0;
+}
+
+/* The sum `t` names (not a `:heap` node, an opaque handle or a recursive
+ * sum), and the field classes of its arms, or false when `t` is not one. */
+static bool ov_sum_classes(const Type *t, bool *any_box, bool *any_other) {
     AdtDef *def = NULL;
     Type args[16];
     uint8_t n = 0;
+    *any_box = *any_other = false;
     if (!type_extract_adt_app(t, &def, args, &n) || !def) {
         if (t->kind != TY_ADT || !t->as.adt_.def) return false;
         def = (AdtDef *)t->as.adt_.def;
@@ -221,30 +261,59 @@ static bool ov_scalar_sum(const Type *t) {
         const CtorDef *c = def->ctors[ci];
         if (!c) return false;
         for (uint32_t fi = 0; fi < c->n_fields; fi++) {
-            const CtorField *f = &c->fields[fi];
-            if (f->drop_inner_def) return false;
-            const Type *ft = f->full_type;
-            if (!ft) {
-                if (!ov_scalar_kind(f->kind)) return false;
-                continue;
-            }
-            Type sub = *ft;
-            if (ft->kind == TY_TYVAR) {
-                bool found = false;
-                for (uint8_t p = 0; ft->as.tyvar_.name && p < def->n_type_params && p < n; p++)
-                    if (def->type_params[p] &&
-                        strcmp(def->type_params[p], ft->as.tyvar_.name) == 0) {
-                        sub = args[p];
-                        found = true;
-                        break;
-                    }
-                if (!found) return false;
-            }
-            if (!ov_scalar_kind(sub.kind)) return false;
+            int k = ov_sum_field_class(def, &c->fields[fi], args, n);
+            if (k == 1) *any_box = true;
+            else if (k == 2) *any_other = true;
         }
     }
     return true;
 }
+
+/* P7: a by-value sum -- `(Option int)`, `(Result int cstr)`, a defdata of
+ * scalars or of plain structs held inline -- that owns nothing a copy of it
+ * would share. */
+static bool ov_scalar_sum(const Type *t) {
+    bool box = false, other = false;
+    return ov_sum_classes(t, &box, &other) && !box && !other;
+}
+
+/* P7: a by-value sum whose payload holds a plain struct through a pointer
+ * -- `(Option Pos)`, `(Result Pos cstr)` -- and nothing else that owns
+ * memory.  An element of one is a box (the container's) holding the sum,
+ * whose payload is a box of its own: the container frees both through the
+ * program's glue for the type (ov_glue_id, kind 5 of the descriptor, which
+ * tur-owned-drop-word hands to `__tur_owned_glue`). */
+static bool ov_glued_sum(const Type *t) {
+    bool box = false, other = false;
+    return t && ov_sum_classes(t, &box, &other) && box && !other;
+}
+
+/* The glue registry: each type a container frees through glue, by id.  The
+ * emitter writes `__tur_owned_glue` from it (emit_owned_glue_dispatch). */
+#define OV_GLUE_MAX 1024
+static Type g_ov_glue_types[OV_GLUE_MAX];
+static int g_ov_glue_n;
+static int64_t ov_glue_id(const Type *t) {
+    for (int i = 0; i < g_ov_glue_n; i++)
+        if (type_eq(g_ov_glue_types[i], *t)) return i;
+    if (g_ov_glue_n >= OV_GLUE_MAX) return -1;
+    g_ov_glue_types[g_ov_glue_n] = *t;
+    return g_ov_glue_n++;
+}
+int elab_owned_glue_count(void) { return g_ov_glue_n; }
+const Type *elab_owned_glue_type(int i) {
+    return (i >= 0 && i < g_ov_glue_n) ? &g_ov_glue_types[i] : NULL;
+}
+/* The descriptor of a glued sum: kind 5, the glue id from bit 8; 0 when it
+ * is not one (or the registry is full).  Bit 3 (flag 1) says the element's
+ * box is a Map's -- `tur_hamt_box_key`, released by its count -- rather
+ * than a malloc'd Vec or MutableMap element box. */
+static int64_t ov_glue_desc_as(const Type *t, bool hamt_box) {
+    if (!ov_glued_sum(t)) return 0;
+    int64_t id = ov_glue_id(t);
+    return id < 0 ? 0 : (5 | (hamt_box ? 8 : 0) | (id << 8));
+}
+static int64_t ov_glue_desc(const Type *t) { return ov_glue_desc_as(t, false); }
 
 /* Does a value of `t` own nothing a copy of it would share?  Conservative:
  * an unrecognised type owns something. */
@@ -654,8 +723,20 @@ static bool ov_ok(OvWalk *w, const Expr *x, bool value_free) {
                    ov_ok(w, x->as.if_.else_or_null, value_free);
         case EX_MATCH: {
             /* Destructuring the handle hands out its fields (the data
-             * pointer): strict. */
-            if (!ov_ok(w, x->as.match_.scrutinee, false)) return false;
+             * pointer): strict.  P7: a glued sum's arms copy its payload
+             * struct out (a plain struct, which owns nothing), so matching
+             * one keeps nothing -- unless an arm binds the whole value. */
+            bool glued_scrut = false;
+            {
+                const Expr *sc = ov_peel(x->as.match_.scrutinee);
+                if (sc && sc->kind == EX_VAR && ov_is_v(w, sc->as.var.binding) &&
+                    ov_glued_sum(&sc->type)) {
+                    glued_scrut = true;
+                    for (uint32_t i = 0; i < x->as.match_.n_arms; i++)
+                        if (x->as.match_.arms[i].pattern.is_var) glued_scrut = false;
+                }
+            }
+            if (!glued_scrut && !ov_ok(w, x->as.match_.scrutinee, false)) return false;
             for (uint32_t i = 0; i < x->as.match_.n_arms; i++)
                 if (!ov_ok(w, x->as.match_.arms[i].guard, true) ||
                     !ov_ok(w, x->as.match_.arms[i].body, value_free))
@@ -952,7 +1033,8 @@ bool owned_vec_init_is_fresh(const Expr *init) {
 
 static bool ov_param_candidate(const Binding *p) {
     if (!p) return false;
-    return ov_is_container(&p->type) || p->type.kind == TY_TYVAR;
+    return ov_is_container(&p->type) || ov_glued_sum(&p->type) ||
+           p->type.kind == TY_TYVAR;
 }
 
 static bool owned_infer_returns_fresh_fn(const Binding *b, const Expr *body);
@@ -1513,6 +1595,24 @@ static const char *ov_own_arg_refusal(const Expr *a, Span at) {
         return "it is not a container known to be fresh (a constructor such as "
                "vec-new, or a function that returns a new one)";
     }
+    /* P7: a glued sum moved into a container -- one built here or returned
+     * fresh (the base compiler's own notion, which decides that a local
+     * bound to it is dropped), or a local (moved, below). */
+    if (ov_glued_sum(&a->type) && a->kind != EX_VAR) {
+        const Expr *c = ov_peel(a);
+        if (c && c->kind == EX_CALL && !c->as.call_.fn_expr) {
+            const char *nm = ov_fn_name(c->as.call_.fn_binding);
+            if (nm && (ov_read_op_name(nm) || strcmp(nm, "vec-get-byval") == 0))
+                return "it is another container's element, which that container owns";
+            if (c->as.call_.fn_binding && c->as.call_.fn_binding->is_global &&
+                ov_take_op_name(nm))
+                return NULL;
+        }
+        if (c && c->kind == EX_CALL && (c->as.call_.ctor || call_returns_fresh_sum_box(c)))
+            return NULL;
+        return "it is not a value known to be fresh (a constructor such as "
+               "some, or a function that returns a new one)";
+    }
     switch (a->kind) {
         case EX_CLOSURE:
         case EX_FN:
@@ -1757,7 +1857,9 @@ static bool ov_check_copier_call(Elab *e, const Expr *x, const Binding *fb) {
         }
         if (!ov_owning_elem_type(it)) continue;
         experiment_warn_if_used("owned-containers");
-        bool cl = ov_owning_type(it);
+        const char *what = ov_owning_type(it) ? "closure"
+                           : ov_is_container(it) ? "container"
+                                                 : "value holding a boxed struct";
         diag_emit_with_code(DIAG_ERROR, x->as.call_.args[i]->span,
                             TUR_E0719_OWN_ARG_NOT_AN_OWNER,
                             "'%s' keeps or copies an element it reads out of a "
@@ -1766,8 +1868,7 @@ static bool ov_check_copier_call(Elab *e, const Expr *x, const Binding *fb) {
                             "container owns -- two holders of one %s; take the "
                             "element out (vec-pop!, vec-remove!, vec-replace!) "
                             "instead of keeping a read, or share it with rc<T>",
-                            fb->name ? fb->name->name : "?",
-                            cl ? "closure" : "container", cl ? "closure" : "container");
+                            fb->name ? fb->name->name : "?", what, what);
         return false;
     }
     return true;
@@ -1960,6 +2061,11 @@ static int64_t ov_container_desc(const Type *t, int depth) {
                 sub = ov_container_desc(&val, depth + 1);
                 if (!sub) return 0;
                 fl = 8;
+            } else if (ov_glued_sum(&val)) {
+                /* P7: each element's box and its payload's, through glue. */
+                sub = ov_glue_desc(&val);
+                if (!sub) return 0;
+                fl = 8;
             } else if (k == OC_VEC && ov_owns_nothing(val, 0)) {
                 /* The element-box predicate vec-free's tur-vec-elem-wide?
                  * folds by (emit_expr.c). */
@@ -1977,6 +2083,9 @@ static int64_t ov_container_desc(const Type *t, int depth) {
             /* Containers as values are counted per entry by the HAMT, and
              * dropped by their own descriptor with the last entry. */
             if (ov_is_container(&val)) return ov_container_desc(&val, depth + 1) ? 3 : 0;
+            /* P7: a glued sum's box is counted as a container is, and freed
+             * with its payload by its glue. */
+            if (ov_glued_sum(&val)) return ov_glue_desc_as(&val, true) ? 3 : 0;
             /* A plain by-value struct value rides a box the HAMT counts; an
              * rc value is released by its rc ops. */
             return (ov_owning_type(&val) || ov_owns_nothing(val, 0) || val.kind == TY_RC)
@@ -1992,6 +2101,8 @@ static int64_t ov_container_desc(const Type *t, int depth) {
  * (map-assoc's probe, folded by the emitter: hamt.c counts the entries
  * holding it and frees it by this descriptor with the last), or 0. */
 int64_t elab_owned_value_desc(const Type *t) {
+    /* A Map value's box is the HAMT's (map-assoc's tur_hamt_box_key). */
+    if (t && ov_glued_sum(t)) return ov_glue_desc_as(t, true);
     return (t && ov_is_container(t)) ? ov_container_desc(t, 1) : 0;
 }
 
@@ -2007,6 +2118,7 @@ static int64_t ov_elem_desc(const Type *t) {
     if (k != OC_VEC && k != OC_MUTMAP && k != OC_MAP) return 0;
     if (k == OC_MUTMAP && !ov_scalar_kind(key.kind)) return 0;
     if (k == OC_MAP && !ov_hamt_key_ok(key)) return 0;
+    if (ov_glued_sum(&val)) return ov_glue_desc_as(&val, k == OC_MAP);
     return ov_is_container(&val) ? ov_container_desc(&val, 1) : 0;
 }
 
@@ -2019,7 +2131,7 @@ static int64_t ov_elem_desc_bits(int64_t edesc) {
 /* P7 N: an element a container owns -- a closure, or (since P7 N) another
  * container.  Pushing one moves it in (R1), a read of one borrows (R2). */
 static bool ov_owning_elem_type(const Type *t) {
-    return ov_owning_type(t) || (t && ov_is_container(t));
+    return ov_owning_type(t) || (t && ov_is_container(t)) || ov_glued_sum(t);
 }
 
 static bool ov_drop_eligible(const Type *t, OvKind *kind, bool *closures) {
@@ -2032,8 +2144,9 @@ static bool ov_drop_eligible(const Type *t, OvKind *kind, bool *closures) {
     switch (k) {
         case OC_VEC:
             if (ov_owning_type(&val)) { *closures = true; return true; }
-            /* P7 N: containers it owns, freed with it (ov_elem_desc). */
-            if (ov_is_container(&val)) return ov_elem_desc(t) != 0;
+            /* P7 N: containers it owns, freed with it (ov_elem_desc); P7: a
+             * glued sum's boxes, through its glue. */
+            if (ov_is_container(&val) || ov_glued_sum(&val)) return ov_elem_desc(t) != 0;
             /* P7: an rc<T> slot holds a count the free releases (bit 1 of
              * vec-free-o's `owned`, tur-vec-elem-rc?), and a read mints the
              * caller's own (own_carry_for_result), so nothing borrows it. */
@@ -2044,15 +2157,16 @@ static bool ov_drop_eligible(const Type *t, OvKind *kind, bool *closures) {
              * (mutmap-set! is ^own, mutmap-get borrows, mutmap-take! takes). */
             if (!ov_scalar_kind(key.kind)) return false;
             if (ov_owning_type(&val)) { *closures = true; return true; }
-            if (ov_is_container(&val)) return ov_elem_desc(t) != 0;
+            if (ov_is_container(&val) || ov_glued_sum(&val)) return ov_elem_desc(t) != 0;
             /* P7: a plain by-value struct value rides a box only the map
              * holds -- a read copies out of it -- freed with it and by a
              * discard (bit 1 of the -o twins' `owned`, ov_mm_boxed_vals). */
             return ov_owns_nothing(val, 0);
         case OC_MAP:
             if (!ov_hamt_key_ok(key)) return false;
-            /* P7 N: containers as values, counted per entry (hamt.c). */
-            if (ov_is_container(&val)) return ov_elem_desc(t) != 0;
+            /* P7 N: containers as values, counted per entry (hamt.c); P7: a
+             * glued sum's box the same way. */
+            if (ov_is_container(&val) || ov_glued_sum(&val)) return ov_elem_desc(t) != 0;
             /* P7: a plain by-value struct value (a wide one rides a box the
              * HAMT counts by the map's value ops; map-merge retains what it
              * copies), read back as a copy; an rc<T> value, whose entry holds
@@ -2107,6 +2221,14 @@ static Form *ov_drop_form(Elab *e, Form *(*target)(Elab *, const void *, Span),
                            target(e, ud, span),
                            form_int(a, span, closures ? 1 : mmbox ? 2
                                                      : ov_elem_desc_bits(edesc)) };
+        return form_list(a, span, items, 3);
+    }
+    if (kind == OC_VEC && (edesc & 7) == 5) {
+        /* P7: glued elements -- the glue frees each element's box with its
+         * payload, so the wide-box bit stays off. */
+        Form *items[3] = { form_sym(a, span, intern_cstr(e->st, "vec-free-o")),
+                           target(e, ud, span),
+                           form_int(a, span, ov_elem_desc_bits(edesc)) };
         return form_list(a, span, items, 3);
     }
     if (kind != OC_VEC) {
@@ -2653,8 +2775,11 @@ static bool ov_arg_lends_fn(const Expr *x, uint32_t i) {
     if (!fb || !fb->is_global) return false;
     /* P7 N: a container element, lent as P1's walk lends a container -- an
      * inline-C frame (`#reads` / `#writes`) or an inferred mask. */
-    if (i < x->as.call_.n_args && ov_is_container(&ov_peel_fn_arg(x->as.call_.args[i])->type))
-        return ov_callee_lends(fb, i);
+    if (i < x->as.call_.n_args) {
+        const Type *at = &ov_peel_fn_arg(x->as.call_.args[i])->type;
+        /* P7: a glued sum's read, lent the same way. */
+        if (ov_is_container(at) || ov_glued_sum(at)) return ov_callee_lends(fb, i);
+    }
     if (fb->nonretain_param_mask & (1u << i)) return true;
     const Type *ft = &fb->type;
     return ft->kind == TY_FN && ft->as.fn.arg_flags && i < ft->as.fn.arity &&
@@ -3283,8 +3408,8 @@ bool elab_owned_check_container_global_set(const Binding *b, Span at) {
                      "its containers)")
         : ov_container_place_kind(b) == OC_NONE
             ? "its elements own something a `set!` of the global does not free "
-              "(a sum that carries a struct, a container or itself, such as "
-              "an Option of a struct; a key or set element that owns "
+              "(a sum that carries a container, a closure or itself, such as "
+              "an Option of a Vec; a key or set element that owns "
               "something; or a container that holds one)"
             : "its initial value is not one it owns -- start it from a fresh "
               "container (vec-new, map-new, ...)";

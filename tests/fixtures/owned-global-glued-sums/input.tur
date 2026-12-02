@@ -1,0 +1,81 @@
+;; owned-containers-plan P7 (--enable=owned-containers): containers of sums
+;; whose payload is a plain struct.  An `(Option Pos)` holds its Pos through
+;; a pointer -- a box of its own inside the element's box -- so a container
+;; frees each element through the program's glue for the type: the payload
+;; box the way the drop of a local of that type frees it, then the element's
+;; box (`__tur_owned_glue`, kind 5 of tur-owned-drop-word's descriptor).  A
+;; defdata that holds its struct inline (`Event`) owns nothing more than its
+;; element box.
+;;
+;; Such an element follows the rules a container element does: a push moves
+;; a fresh value in (`make`, `some`, a local used once, or a parameter, which
+;; `add!` then consumes), and a read borrows -- `y-of` only matches on it, so
+;; it is lent.  `slots`, `by-id`, `saved` and `events` are places, `world` a
+;; struct place with a Vec of them, `grid` a Vec of such Vecs; the locals are
+;; dropped at scope exit, and the Map versions share their boxes.
+;;
+;; Leak-checked: flag off, every payload, box and replaced container leaks
+;; (1920 B in 73 allocations).
+
+(defstruct Pos [x : int y : int])
+(defdata Event (Click [pos : Pos]) (Key [code : int]))
+(defstruct World [slots : (Vec (Option Pos)) n : int])
+
+(defn make [x : int] : (Option Pos) (some (Pos x (+ x 1))))
+
+(defn y-of [o : (Option Pos)] : int
+  (match o
+    (Some p) (. p y)
+    (None) -1))
+
+(defn add! [q : (Vec (Option Pos)) o : (Option Pos)] : nil
+  (vec-push! q o))
+
+(def ^mut slots : (Vec (Option Pos)) (vec-new))
+(def ^mut by-id : (MutableMap int (Option Pos)) (mutmap-new))
+(def ^mut saved : (Map int (Option Pos)) (map-new))
+(def ^mut events : (Vec Event) (vec-new))
+(def ^mut world : World (World (vec-new) 0))
+(def ^mut grid : (Vec (Vec (Option Pos))) (vec-new))
+
+(defn main [] : int
+  (vec-push! slots (some (Pos 1 2)))
+  (vec-push! slots (none))
+  (vec-push! slots (make 5))
+  (let [o (make 7)]
+    (vec-push! slots o))
+  (println (y-of (vec-get slots 3)))                              ;; 8
+  (vec-set! slots 0 (make 9))
+  (vec-drop-last! slots)
+  (println (vec-len slots))                                       ;; 3
+  (set! slots (:: (vec-new) (Vec (Option Pos))))
+  (mutmap-set! by-id (hash 1) 1 (make 2))
+  (mutmap-set! by-id (hash 1) 1 (make 3))
+  (println (y-of (:: (mutmap-get by-id (hash 1) 1) (Option Pos)))) ;; 4
+  (mutmap-delete! by-id (hash 1) 1)
+  (set! saved (map-assoc saved 1 (make 4)))
+  (set! saved (map-assoc saved 2 (make 6)))
+  (set! saved (map-assoc saved 1 (:: (none) (Option Pos))))
+  (println (y-of (:: (map-get saved 2) (Option Pos))))            ;; 7
+  (set! saved (map-dissoc saved 2))
+  (vec-push! events (Click (Pos 1 1)))
+  (vec-push! events (Key 4))
+  (set! events (:: (vec-new) (Vec Event)))
+  (vec-push! (. world slots) (make 3))
+  (set! world (World (vec-new) 1))
+  (let [row : (Vec (Option Pos)) (vec-new)]
+    (vec-push! row (make 5))
+    (vec-push! grid row))
+  (println (y-of (vec-get (vec-get grid 0) 0)))                   ;; 6
+  (set! grid (:: (vec-new) (Vec (Vec (Option Pos)))))
+  (let [a : (Vec (Option Pos)) (vec-new)]
+    (add! a (make 1))
+    (let [m (make 4)]
+      (add! a m))
+    (println (y-of (vec-get a 1))))                               ;; 5
+  (let [m1 : (Map int (Option Pos)) (map-new)
+        m2 (map-assoc m1 1 (make 7))
+        m3 (map-assoc m2 2 (make 8))
+        m4 (map-merge m2 m3)]
+    (println (+ (map-count m4) (y-of (:: (map-get m4 2) (Option Pos)))))) ;; 11
+  0)

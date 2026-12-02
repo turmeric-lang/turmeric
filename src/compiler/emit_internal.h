@@ -2131,6 +2131,8 @@ void tcg_reset_group_registry(void);
 void emit_note_inline_c_fn(const char *cname);
 void emit_write_inline_c_fns(Buf *out);
 void emit_fn_def(EmitCtx *ctx, Buf *file, const Expr *e);
+/* owned-containers-plan P7: the glue dispatch tur-owned-drop-word calls. */
+void emit_owned_glue_dispatch(EmitCtx *ctx, Buf *file);
 /* G4: reset the per-module shared-driver group registry. */
 void gs_reset_group_registry(void);
 
