@@ -7,10 +7,11 @@
 ;; these two would still leak the one a `set!` replaces, so the flag refuses
 ;; the reassignment instead (TUR-E0722):
 ;;
-;;   maybes -- a Vec of Options: each element is a sum whose payload the
-;;             Vec's free does not know (a Vec of by-value structs or of rc
-;;             handles is freed with them: owned-global-container-dropped,
-;;             owned-global-rc-containers)
+;;   maybes -- a Vec of Options of a struct: the struct rides a pointer
+;;             in the Option's payload, which the Vec's free does not know
+;;             (a Vec of by-value structs, of rc handles or of sums of
+;;             scalars is freed with them: owned-global-container-dropped,
+;;             owned-global-rc-containers, owned-global-sums)
 ;;   world  -- a struct that holds a struct holding a closure beside its
 ;;             Vec: such a struct is stored boxed
 ;;             (closure-struct-field-boxed-reads-as-int), and its `set!` used
@@ -22,15 +23,16 @@
 ;;
 ;; Change the container in place instead.
 
+(defstruct Pos [x : int y : int])
 (defstruct Inner [items : (Vec int) on-tick : (fn [int] int)])
 (defstruct World [inner : Inner n : int])
 
-(def ^mut maybes : (Vec (Option int)) (vec-new))
+(def ^mut maybes : (Vec (Option Pos)) (vec-new))
 (defn tick [x : int] : int x)
 (def ^mut world : World (World (Inner (vec-new) tick) 0))
 
 (defn main [] : int
-  (set! maybes (:: (vec-new) (Vec (Option int))))
+  (set! maybes (:: (vec-new) (Vec (Option Pos))))
   (set! world (World (Inner (vec-new) tick) 1))
   (println (vec-len maybes))
   0)

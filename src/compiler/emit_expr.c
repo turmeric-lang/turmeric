@@ -17017,8 +17017,19 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                      * initializer -- deref the carrier into the aggregate first,
                      * the same CK_CARRIER->CK_CONCRETE bridge the by-value-param
                      * branch above and the `let` binder apply. */
+                    /* Only a DIRECT producer call leaves the carrier in `raw`:
+                     * a do / let / if / match around it declares its result
+                     * temp by the tail's by-value type and has bridged the tail
+                     * already -- the rule the by-value-param arm below states
+                     * (byvalue-sum-from-vec-get-bridged-twice).  Bridging that
+                     * temp again derefs an aggregate:
+                     * `(area (do (println "x") (mutmap-get m k 1)))`. */
                     Type _pbp_bv = fn_body_tail_byvalue_carrier_type(ctx, emit_arg);
+                    const Expr *_pbp_prod = expr_strip_ascribe(emit_arg);
                     if (_pbp_bv.kind != TY_UNKNOWN &&
+                        _pbp_prod && _pbp_prod->kind == EX_CALL &&
+                        !emit_value_is_recorded_as(raw,
+                                                   emit_type_c_name(ctx, _pbp_bv)) &&
                         !fn_body_tail_emits_byvalue_carrier_abi(ctx, emit_arg))
                         raw = emit_carrier_bridge(ctx, body, raw,
                                                   CK_CARRIER, CK_CONCRETE, _pbp_bv);

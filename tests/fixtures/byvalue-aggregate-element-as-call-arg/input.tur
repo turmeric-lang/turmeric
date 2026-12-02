@@ -6,8 +6,14 @@
 ;; expected").  `vec-get` hit it through the multiword-element-boxing arm plus
 ;; the inline-C straddle forward mirror; `map-get`, a macro around a let,
 ;; through the let's own tail bridge plus the forward mirror.  Wider
-;; aggregates are passed by pointer and never hit it; they are here as the
-;; control.  See docs/archive/byvalue-sum-from-vec-get-bridged-twice.md.
+;; aggregates are passed by pointer and never hit it there; they are here as
+;; the control.  See docs/archive/byvalue-sum-from-vec-get-bridged-twice.md.
+;;
+;; The pass-by-pointer arm had the same double dereference one level out
+;; (2026-12-02, found while executing owned-containers-plan P7): a do / let /
+;; if around the read declares its result temp by the aggregate type and
+;; bridges the tail itself, and the spill for the `const T *` formal bridged
+;; that temp again.  Only a direct producer call leaves the carrier.
 
 (defdata ^copy E
   (D :int)
@@ -66,5 +72,8 @@
     (println (and (d? (vec-get es 0) 3) (d? (vec-get es 1) 3)))   ;; false
     (println (e-val (map-get m 1)))                               ;; 42
     (println (e-val (let [k 0] (vec-get es k))))                  ;; 3
-    (println (e-val (if (> 2 1) (vec-get es 0) (vec-get es 1))))) ;; 3
+    (println (e-val (if (> 2 1) (vec-get es 0) (vec-get es 1))))  ;; 3
+    (println (w-sum (do (println "do") (vec-get ws 0))))          ;; do, 7
+    (println (w-sum (let [k 0] (vec-get ws k))))                  ;; 7
+    (println (w-sum (if (> 2 1) (vec-get ws 0) (Wn)))))           ;; 7
   0)

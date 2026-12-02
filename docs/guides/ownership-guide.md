@@ -282,7 +282,8 @@ so far:
   containers included.
 - **Some globals that hold a container cannot be reassigned yet.** A struct
   nesting a struct that holds a closure field beside its containers, or a
-  container whose elements own something else (a sum such as an `Option`,
+  container whose elements own something else (a sum that carries a
+  struct, such as an `Option` of one -- an `Option` of an `int` is freed;
   a struct as a `Set`'s element or a `Map`'s key), is not freed when a
   `set!` replaces it, so for now the flag refuses the `set!` (TUR-E0722)
   rather than leak it. Change the container in place (`vec-push!`,

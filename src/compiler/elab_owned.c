@@ -200,16 +200,65 @@ static bool ov_scalar_kind(TypeKind k) {
     }
 }
 
+/* P7: a by-value sum -- `(Option int)`, `(Result int cstr)`, a defdata of
+ * scalars -- whose every arm's fields are scalars once its type arguments
+ * are put in.  It is laid out as a tag and a union of words, copied whole,
+ * and a container rides it in a box of its own (the wide by-value element
+ * box vec-free frees), so it owns nothing a copy would share.  A wide
+ * payload is left out: it may be boxed inside the union. */
+static bool ov_scalar_sum(const Type *t) {
+    AdtDef *def = NULL;
+    Type args[16];
+    uint8_t n = 0;
+    if (!type_extract_adt_app(t, &def, args, &n) || !def) {
+        if (t->kind != TY_ADT || !t->as.adt_.def) return false;
+        def = (AdtDef *)t->as.adt_.def;
+        n = 0;
+    }
+    if (def->is_heap || def->is_opaque || def->is_self_recursive || def->n_ctors < 1)
+        return false;
+    for (uint32_t ci = 0; ci < def->n_ctors; ci++) {
+        const CtorDef *c = def->ctors[ci];
+        if (!c) return false;
+        for (uint32_t fi = 0; fi < c->n_fields; fi++) {
+            const CtorField *f = &c->fields[fi];
+            if (f->drop_inner_def) return false;
+            const Type *ft = f->full_type;
+            if (!ft) {
+                if (!ov_scalar_kind(f->kind)) return false;
+                continue;
+            }
+            Type sub = *ft;
+            if (ft->kind == TY_TYVAR) {
+                bool found = false;
+                for (uint8_t p = 0; ft->as.tyvar_.name && p < def->n_type_params && p < n; p++)
+                    if (def->type_params[p] &&
+                        strcmp(def->type_params[p], ft->as.tyvar_.name) == 0) {
+                        sub = args[p];
+                        found = true;
+                        break;
+                    }
+                if (!found) return false;
+            }
+            if (!ov_scalar_kind(sub.kind)) return false;
+        }
+    }
+    return true;
+}
+
 /* Does a value of `t` own nothing a copy of it would share?  Conservative:
  * an unrecognised type owns something. */
 static bool ov_owns_nothing(Type t, int depth) {
     if (depth > 8) return false;
     if (ov_scalar_kind(t.kind)) return true;
+    if (t.kind == TY_APP) return ov_scalar_sum(&t);
     if (t.kind != TY_ADT || !t.as.adt_.def) return false;
     const AdtDef *def = t.as.adt_.def;
-    /* A `:heap` node is shared memory; an opaque handle hides what it owns;
-     * a sum's arms are boxes of their own. */
-    if (def->is_heap || def->is_opaque || def->n_ctors != 1 || !def->ctors[0])
+    /* A sum whose arms hold only scalars (P7); any other sum's arms may be
+     * boxes of their own. */
+    if (def->n_ctors != 1) return ov_scalar_sum(&t);
+    /* A `:heap` node is shared memory; an opaque handle hides what it owns. */
+    if (def->is_heap || def->is_opaque || !def->ctors[0])
         return false;
     const CtorDef *c = def->ctors[0];
     for (uint32_t i = 0; i < c->n_fields; i++) {
@@ -3222,7 +3271,8 @@ bool elab_owned_check_container_global_set(const Binding *b, Span at) {
                      "its containers)")
         : ov_container_place_kind(b) == OC_NONE
             ? "its elements own something a `set!` of the global does not free "
-              "(a sum such as an Option, a boxed key or set element, or a "
+              "(a sum that carries a struct, a container or itself, such as "
+              "an Option of a struct; a boxed key or set element; or a "
               "container that holds one)"
             : "its initial value is not one it owns -- start it from a fresh "
               "container (vec-new, map-new, ...)";

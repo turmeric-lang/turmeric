@@ -44,8 +44,9 @@
 > a `set!` frees what it replaces, deferred while a use holding it runs,
 > and a `^thread-local` one's thread exit frees its last value. A nested
 > struct that holds a closure field beside its containers, and a container
-> whose elements own something else (a sum such as an Option, a boxed Map
-> key or Set element), are still refused (TUR-E0722).
+> whose elements own something else (a sum carrying a struct, such as an
+> Option of one; a boxed Map key or Set element), are still refused
+> (TUR-E0722). A sum of scalars (an Option of an int) is freed.
 > An `rc`-shared container is P6's open part.
 >
 > Drafted 2026-11-30. Decided so far: the model (a
@@ -1447,6 +1448,29 @@ Each phase lands with a leak-checked fixture for what it frees and an
      `set-intersect` does. Fixture: `owned-arg-temporaries-dropped`
      (leak-checked, the same output on all three engines; flag off it leaks
      1704 B in 52 allocations).
+   - **Sums of scalars** (built 2026-12-02): an `Option`, a `Result` or a
+     `defdata` whose payloads are all scalars -- `(Option int)`,
+     `(Result int cstr)`, `(defdata Shape (Circle [r : float]) ...)` -- is
+     a by-value aggregate, so a container stores each element in a box, as
+     it does a plain struct, and the box owns nothing else. Freeing the
+     container frees the boxes (vec-free's own `tur-vec-elem-byval?`), so
+     `ov_owns_nothing` now takes such a sum (`ov_scalar_sum`: not heap,
+     opaque or self-recursive, every field a scalar once the type
+     arguments are substituted, none stored boxed). A Vec, MutableMap or
+     Map of them is a place, a struct field of one rides along, and a local
+     is dropped. An `Option` of a struct is still refused: the struct rides
+     a pointer in the payload, which no free follows. Found on the way, flag
+     off: a `do` / `let` around a read of a wide by-value sum passed to a
+     pass-by-pointer parameter, `(area (do (println "x") (mutmap-get m k
+     1)))`, dereferenced the aggregate twice -- the spill for the
+     `const T *` formal bridged the block's result temp, which the block
+     had bridged already (the by-value arm learned the same rule in
+     byvalue-sum-from-vec-get-bridged-twice); the counted wrapper of a place
+     is such a `do`. Fixture: `owned-global-sums` (leak-checked; flag off it
+     leaks 1720 B in 27 allocations), and the do/let cases in
+     `byvalue-aggregate-element-as-call-arg`;
+     `errors/owned-global-container-set`'s container case is now a Vec of
+     Options of a struct.
    - Not yet: a discard on an inner container of a local or global
      (`(vec-set! (vec-get g y) x (vec-new))` on a Vec of Vecs of Vecs)
      leaks what it discards -- the patch reaches the place or the local,
