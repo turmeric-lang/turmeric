@@ -8114,6 +8114,14 @@ static Expr *elab_method_call_impl(Elab *e, const Form *call) {
                                     ftype.as.ref.inner = ctor->fields[i].inner_kind;
                                 else
                                     ftype.as.rc.inner = ctor->fields[i].inner_kind;
+                            } else if (ctor->fields[i].drop_inner_def) {
+                                /* closure-struct-field-boxed-reads-as-int: a
+                                 * nested by-value struct that owns a closure is
+                                 * stored as a box (no full_type, its def in
+                                 * drop_inner_def); the read is the struct, which
+                                 * the emitter derefs out of the box, as a match
+                                 * binder of the field does. */
+                                ftype = type_adt((AdtDef *)ctor->fields[i].drop_inner_def);
                             } else {
                                 ftype = type_from_kind(ctor->fields[i].kind);
                             }

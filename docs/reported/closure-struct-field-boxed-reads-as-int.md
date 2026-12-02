@@ -1,18 +1,26 @@
 # A struct field whose type is a closure-owning struct is a boxed word that reads back as `int` and is never freed
 
-**Severity: medium (a typecheck refusal of ordinary code, and a leak of one
-box plus its closure per construction).** A `defstruct` field whose type is a
+**Severity: low now (a leak of one box plus its closure per construction;
+the typecheck refusal is fixed).** A `defstruct` field whose type is a
 by-value struct with drop glue -- one that owns a closure field, such as
 `(defstruct ^copy C [run : (fn [int] int) tag : int])` -- is not stored inline.
 The owner keeps it as an `int64_t` slot holding a pointer to a heap box of the
 inner struct. Two things go wrong:
 
-1. **The field reads back as `int`.** `(.a t)` has no struct type, so a field
-   read through it -- `(.tag (.a t))`, `((.run (.a t)) 10)` -- fails with
-   `error: no typeclass method found for 'tag'`. A `match` on the owner binds
-   the field with its real type (`(match t (Two a n) (.tag a))` works).
+1. **The field reads back as `int`** -- **fixed 2026-12-02.** `(.a t)` had
+   no struct type, so a field read through it -- `(.tag (.a t))`,
+   `((.run (.a t)) 10)` -- failed with `error: no typeclass method found
+   for 'tag'`. The read is typed as the inner struct now (its def is the
+   field's `drop_inner_def`, `elab_typeclasses.c`) and the emitter derefs
+   the box (the end of `EX_GET_FIELD` in `emit_expr.c`), the copy a `match`
+   binder of the field already took; copies are never dropped, so the
+   closure the owner holds is not freed under it. Pinned by
+   `tests/fixtures/closure-struct-field-read`.
 2. **The box is never freed**, nor the closure the inner struct owns: 16 B
-   plus 24 B per construction.
+   plus 24 B per construction. **Still open**, and narrower than it looked:
+   the owner's drop glue (`drop_glue_tur_adt_Two`) does run the inner glue,
+   which drops the closure and frees the box (`tur_region_free`) -- but
+   nothing drops the owner local at scope exit, so the glue never runs.
 
 Found 2026-11-29 while writing the fixture for the global-initializer half of
 [closure-stored-beyond-its-let-has-no-owner](closure-stored-beyond-its-let-has-no-owner.md).

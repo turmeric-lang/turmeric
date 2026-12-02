@@ -20092,7 +20092,12 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                     cty && strcmp(cty, "int64_t") == 0 &&
                     fld_rcty && strcmp(fld_rcty, "int64_t") != 0 &&
                     strchr(fld_rcty, '*') == NULL &&
-                    (fld_rty.kind == TY_APP || fld_rty.kind == TY_STRUCT) &&
+                    (fld_rty.kind == TY_APP || fld_rty.kind == TY_STRUCT ||
+                     /* closure-struct-field-boxed-reads-as-int: a nested
+                      * closure-owning struct rides a box of its own. */
+                     (fld_rty.kind == TY_ADT && ctor &&
+                      e->as.get_field_.field_idx < ctor->n_fields &&
+                      ctor->fields[e->as.get_field_.field_idx].drop_inner_def)) &&
                     !type_is_heap_struct(fld_rty) && !type_is_heap_adt(fld_rty) &&
                     ctor && e->as.get_field_.field_idx < ctor->n_fields &&
                     !adt_field_is_inline_byval(&ctor->fields[e->as.get_field_.field_idx]);
@@ -20464,6 +20469,24 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                     size_t cl = strlen(cty);
                     if (r[0] == '(' && strncmp(r + 1, cty, cl) == 0 && r[1 + cl] == ')')
                         memmove(r, r + cl + 2, strlen(r + cl + 2) + 1);
+                }
+                /* closure-struct-field-boxed-reads-as-int: a nested struct that
+                 * owns a closure is stored as a box (the slot is the int64
+                 * word); the read is typed as the struct, so deref the box --
+                 * the copy a match binder of the field takes. */
+                if (!gf_lvalue && ctor && e->as.get_field_.field_idx < ctor->n_fields &&
+                    ctor->fields[e->as.get_field_.field_idx].drop_inner_def &&
+                    !ctor->fields[e->as.get_field_.field_idx].full_type &&
+                    e->type.kind == TY_ADT &&
+                    e->type.as.adt_.def ==
+                        ctor->fields[e->as.get_field_.field_idx].drop_inner_def) {
+                    const char *icn = emit_type_c_name(ctx, e->type);
+                    Buf ub; buf_init(&ub);
+                    buf_printf(&ub, "(*(%s *)(intptr_t)(%s))", icn, r);
+                    buf_putc(&ub, '\0');
+                    free(r);
+                    r = strdup(ub.data);
+                    buf_free(&ub);
                 }
                 buf_free(&hb);
                 return r;
