@@ -282,11 +282,20 @@ so far:
   `((. (. world inner) on-tick) x)`; a `set!` frees each closure the new
   value no longer holds, wherever it sits, and the box such a struct is
   stored in.
+- **A `^mut` global struct may hold an `rc` handle beside its containers**,
+  and a `set!` releases the count it held. The new value may hold any handle
+  with a count of its own -- a fresh `(rc/of ...)`, a clone, a call's
+  result, a local -- and the global's own handle, `(set! g (S items (. g
+  h)))`, which is cloned where the constructor takes it. Read the handle in
+  place -- `(rc/strong-count (. g h))`, a plain field through it,
+  `(. @(. g h) tag)` -- or hand it to a function that only reads it; once
+  the global is reassigned, handing it to one that keeps it (binds, returns
+  or stores it) is TUR-E0720: give that one `(rc/clone (. g h))` instead.
 - **A `^thread-local` global's last value is freed when its thread exits**,
   containers included.
 - **Some globals that hold a container cannot be reassigned yet.** A struct
   with a field that owns something else (a sum that carries a container or
-  a struct, an `rc` handle), or a
+  a struct, a nested struct that holds an `rc` handle), or a
   container whose elements own something else (a sum that carries a
   container, such as an `Option` of a `Vec` -- an `Option` of an `int` or
   of a plain struct is freed;

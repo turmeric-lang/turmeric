@@ -1,0 +1,94 @@
+;; owned-containers-plan P7 (--enable=owned-containers): a struct global
+;; with an rc handle field beside its Vec.  The global owns one count of the
+;; handle, and a `set!` releases it whatever the new value holds, since every
+;; handle the new value holds carries a count of its own: a fresh one, a
+;; clone (a constructor clones one read out of the global or through `@w`,
+;; and `@w` handed back whole clones its handles), a call's result, or a
+;; local moved in.  So the counts below are the global's one plus each other
+;; holder's.
+;;
+;;   fresh / carry / from-local / bind-then-set / share -- the shapes of a
+;;              constructor; `share` stores another global's handle, whose
+;;              count is 2 while the struct holds it and back to 1 after
+;;   step / same -- rebuilds from `(& g)`, one that reads the handle through
+;;              `@w`, one that hands `@w` back whole
+;;   peek / swap-and-read -- the handle lent to a function that only reads
+;;              it; `swap-and-read` reassigns the global while it holds the
+;;              handle, so the release waits until it returns (the call is
+;;              counted) and the read after the `set!` sees the old payload
+;;   read-copy -- `@(. g count)` of a plain struct is a copy
+;;
+;; Passing the handle to a function that keeps it, binding the payload of a
+;; non-plain one, or `rc/drop` of it are TUR-E0720.  Without the flag the old
+;; count leaks at each `set!`.
+;;
+;; Compiled only (the interpreter does not release the count).  Leak-checked:
+;; ASan sees no use of a released handle.
+
+(defstruct ^move Blob [tag : int])
+(defstruct Shared [items : (Vec int) count : rc<Blob> n : int])
+
+(def ^mut g : Shared (Shared (vec-of 1 2) (rc/of (make-struct Blob 7)) 0))
+(def ^mut keep : rc<Blob> (rc/of (make-struct Blob 1)))
+
+(defn fresh [] : int
+  (set! g (Shared (vec-of 3) (rc/of (make-struct Blob 8)) 0))
+  (rc/strong-count (.count g)))
+
+(defn carry [] : int
+  (set! g (Shared (vec-of 4) (.count g) 0))
+  (rc/strong-count (.count g)))
+
+(defn from-local [] : int
+  (let [x (rc/of (make-struct Blob 9))]
+    (set! g (Shared (vec-of 5) x 0)))
+  (rc/strong-count (.count g)))
+
+(defn bind-then-set [] : int
+  (let [x (.count g)]
+    (set! g (Shared (vec-of 6) x 0)))
+  (rc/strong-count (.count g)))
+
+(defn share [] : int
+  (set! g (Shared (vec-of 7) keep 0))
+  (rc/strong-count keep))
+
+(defn step [w : &Shared] : Shared
+  (Shared (. @w items) (. @w count) (+ (. @w n) 1)))
+
+(defn same [w : &Shared] : Shared
+  (if (> (. @w n) 100) (Shared (vec-new) (rc/of (make-struct Blob 1)) 0) @w))
+
+(defn peek [x : rc<Blob>] : int (rc/strong-count x))
+
+(defn swap-and-read [x : rc<Blob>] : int
+  (set! g (Shared (vec-of 3) (rc/of (make-struct Blob 12)) 0))
+  (.tag @x))
+
+(defn read-copy [] : int
+  (let [b @(.count g)]
+    (set! g (Shared (vec-of 9) (rc/of (make-struct Blob 11)) 0))
+    (.tag b)))
+
+(defn main [] : int
+  (println (fresh))                        ; 1
+  (println (carry))                        ; 1
+  (println (from-local))                   ; 1
+  (println (bind-then-set))                ; 1
+  (println (share))                        ; 2
+  (println (fresh))                        ; 1
+  (println (rc/strong-count keep))         ; 1
+  (set! g (step (& g)))
+  (set! g (step (& g)))
+  (println (rc/strong-count (.count g)))   ; 1
+  (set! g (same (& g)))
+  (println (rc/strong-count (.count g)))   ; 1
+  (println (. g n))                        ; 2
+  (println (peek (.count g)))              ; 1
+  (println (swap-and-read (.count g)))     ; 8
+  (println (.tag @(.count g)))             ; 12
+  (println (read-copy))                    ; 12
+  (println (.tag @(.count g)))             ; 11
+  (println (vec-len (.items g)))           ; 1
+  (println (rc/strong-count (.count g)))   ; 1
+  0)

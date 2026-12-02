@@ -13,23 +13,26 @@
 ;;             struct is freed with them: owned-global-container-dropped,
 ;;             owned-global-rc-containers, owned-global-sums,
 ;;             owned-global-glued-sums)
-;;   shared -- a struct that holds an rc handle beside its Vec: a struct of
-;;             containers and closures is freed, and so is one nesting
-;;             structs of those -- a nested struct that holds a closure is
-;;             stored boxed, and its box is freed too
+;;   shared -- a struct nesting a struct that holds an rc handle beside its
+;;             Vec: a struct of containers, closures and rc handles is freed
+;;             (each handle's count released), and so is one nesting structs
+;;             of containers and closures -- a nested struct that holds a
+;;             closure is stored boxed, and its box is freed too
 ;;             (owned-global-struct-dropped, owned-global-struct-closures,
-;;             owned-global-nested-struct, owned-global-nested-closures,
-;;             owned-global-boxed-part)
+;;             owned-global-struct-rc, owned-global-nested-struct,
+;;             owned-global-nested-closures, owned-global-boxed-part); a copy
+;;             of a nested struct copies its handles without a count
 ;;
 ;; Change the container in place instead.
 
-(defstruct Shared [items : (Vec int) count : rc<int>])
+(defstruct Counted [items : (Vec int) count : rc<int>])
+(defstruct Shared [inner : Counted n : int])
 
 (def ^mut maybes : (Vec (Option (Vec int))) (vec-new))
-(def ^mut shared : Shared (Shared (vec-new) (rc/of 0)))
+(def ^mut shared : Shared (Shared (Counted (vec-new) (rc/of 0)) 0))
 
 (defn main [] : int
   (set! maybes (:: (vec-new) (Vec (Option (Vec int)))))
-  (set! shared (Shared (vec-new) (rc/of 1)))
+  (set! shared (Shared (Counted (vec-new) (rc/of 1)) 1))
   (println (vec-len maybes))
   0)

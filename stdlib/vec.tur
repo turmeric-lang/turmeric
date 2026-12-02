@@ -931,6 +931,11 @@
   ```c
   if (w) tur_region_free((void *)(intptr_t)w);
   ```)
+;;; tur-owned-rc-release -- internal (P7): release the count an rc handle field held, which a struct place's set! let go of.
+(defn tur-owned-rc-release [w : int] : nil
+  ```c
+  if (w) { rc_strong_decrement((RcControlBlock *)(intptr_t)w); rc_free_queue_drain(); }
+  ```)
 ;;; tur-owned-place-state -- internal (P7): what a container place does with the one a set! replaced: 0 keep, 1 free now, 2 park.
 (defn tur-owned-place-state [id : int] : int (tur-owned-place-op 4 id 0))
 ;;; tur-owned-place-park -- internal (P7): park a thunk that frees a replaced container until the place's count is zero.

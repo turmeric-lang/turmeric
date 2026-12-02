@@ -42,11 +42,11 @@
 > called in place; S4: nested structs of containers, closure containers
 > included, read by their path; and a nested struct that holds a closure,
 > which is stored boxed -- its closures and its box are the place's
-> too)**:
+> too; and an rc handle field, whose count a `set!` releases)**:
 > a `set!` frees what it replaces, deferred while a use holding it runs,
 > and a `^thread-local` one's thread exit frees its last value. A struct
 > field that owns something else (a sum carrying a container or a struct,
-> an rc handle), and a container whose elements own something else (a sum
+> a nested struct holding an rc handle), and a container whose elements own something else (a sum
 > carrying a container or a closure, such as an Option of a Vec; a key or
 > Set element that owns something), are still refused (TUR-E0722). A sum of scalars or of a plain
 > struct (an Option of an int or of a Pos) is freed, and so is a Set of
@@ -488,6 +488,17 @@ the flag forced on (a user experiments file enabling it for every fixture):
   ASan error. Flag off: 4552 passed, 0 failed. New fixture:
   `owned-global-boxed-part` (leak-checked; flag off it leaks 472 B in 22
   allocations).
+- **With an rc handle field (2026-12-02): the same 18 refused.** A struct
+  global with an `rc` field beside its containers is a place, and its
+  `set!` releases the old count; `errors/owned-global-container-set`'s
+  struct case is now a nested struct that holds an rc handle. Suite forced
+  on: 4531 passed, the same 23 failed. The leak-check gate forced on: 407
+  pass, 25 known, the same 8 refused, no ASan error. Flag off: 4554
+  passed, 0 failed. New fixture: `owned-global-struct-rc` (leak-checked,
+  compiled only; flag off the old count leaks at each `set!`). Found on the
+  way and fixed flag independent: an rc field read through a reference,
+  `(. @w count)`, returned or stored took no count of its own
+  ([rc-field-read-through-a-reference-uncounted](../archive/rc-field-read-through-a-reference-uncounted.md)).
 - **Found by P6's probes:** an annotated fn-typed global initialised from a
   `let` that yields a capturing lambda segfaults at its first call, with or
   without the flag
@@ -1643,13 +1654,48 @@ Each phase lands with a leak-checked fixture for what it frees and an
      A struct of closures alone, at any depth, is still not a place (it
      keeps today's behaviour); the place needs a container somewhere.
      Still refused (TUR-E0722): a struct field that owns something else --
-     a sum that carries a container or a struct, an rc handle.
+     a sum that carries a container or a struct, an rc handle (since
+     taken: the next item).
      Fixtures: `owned-global-boxed-part` (leak-checked, the same output on
      all three engines; flag off it leaks 472 B in 22 allocations): rebuilds
      that keep the old struct whole, move a closure into a fresh part and
      swap two boxed parts, a lend through the boxes, and a closure that
      replaces the whole world while it runs; `errors/owned-global-container-set`'s
      struct case is now a struct with an rc handle beside its Vec.
+   - **An rc handle field** (built 2026-12-02): a struct global's own
+     `rc<T>` field holds one count, and the place owns it
+     (`ov_struct_rcs`). The `set!` reads the old handle's word before the
+     store (`tur-owned-box-word` folds to a TY_RC field's word too) and
+     releases it whatever the new value holds, through
+     `tur-owned-rc-release` -- now, or parked while a use is running. That
+     is sound because every handle the new value holds carries a count of
+     its own, which R1 checks (`ov_sv_rc`): a fresh one, a clone, a call's
+     result, a local moved in, or a parameter. A handle read out of the
+     global, or through `@w` in a rebuild, is cloned where a constructor
+     takes it (`elab_clone_shared_rc`, rc-global-read-moves-out-of-the-global
+     and rc-field-read-through-a-reference-uncounted), and `@w` handed back
+     whole clones its handles (`elab_clone_rc_fields`; `ov_rb_tail` looks
+     through the wrapper). A word compare would have been wrong both ways:
+     `(set! g (S items (. g h)))` holds the same handle with a count more.
+     R2 (`ov_gp_walk`): the field read is the handle without a count, so
+     it is a use unless its value is discarded -- `(rc/clone (. g h))`,
+     `(rc/strong-count (. g h))` and a plain read through it, `@(. g h)` or
+     `(. @(. g h) f)` of a scalar or a plain struct (`ov_rc_plain_read`),
+     are reads; a `let` of it is cloned already. Handing it to a function
+     is a lend when the function keeps nothing of it: an rc parameter joins
+     the non-retain inference (`ov_rc_lend_ok`: read its count, read a
+     plain value through it, clone it, or lend it on), and the call is
+     counted (`ov_form_rc_leaf`), so a `set!` under it parks the release.
+     Anything else -- a callee that binds, returns or stores it, `rc/drop`,
+     `rc->ptr`, a non-plain payload read kept -- is TUR-E0720.
+     Only the struct's own fields: a nested struct copies its handles by
+     word, with no count (the default model counts a by-value product's
+     direct rc fields only), so a nested struct that holds one keeps the
+     global from being a place (TUR-E0722), as before. A struct of rc
+     handles and scalars alone is not a place either (the place needs a
+     container); its `set!` leaks the old count, as without the flag.
+     Fixture: `owned-global-struct-rc` (leak-checked, compiled only -- the
+     interpreter's box word is 0, so it releases nothing).
    - **Not taken: a sum whose payload is a container or a closure**
      (`(Vec (Option (Vec int)))`, a Vec of optional callbacks). The glue
      would free such a field by its descriptor or its drop as easily as a

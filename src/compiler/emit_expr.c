@@ -11970,8 +11970,11 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                 uint32_t fi = gf ? gf->as.get_field_.field_idx : UINT32_MAX;
                 bool boxed = sd && sd->n_ctors == 1 && sd->ctors[0] &&
                              fi < sd->ctors[0]->n_fields &&
-                             sd->ctors[0]->fields[fi].drop_inner_def &&
-                             !sd->ctors[0]->fields[fi].full_type;
+                             ((sd->ctors[0]->fields[fi].drop_inner_def &&
+                               !sd->ctors[0]->fields[fi].full_type) ||
+                              /* P7: an rc handle field's word, its control
+                               * block, which the `set!` releases a count of */
+                              sd->ctors[0]->fields[fi].kind == TY_RC);
                 if (!boxed || !root || root->kind != EX_VAR)
                     return strdup("INT64_C(0)");
                 char *slot = emit_value(ctx, body, bw);

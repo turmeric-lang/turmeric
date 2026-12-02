@@ -299,6 +299,11 @@ bool elab_expr_is_shared_view(const Expr *x) {
             }
             case EX_CALL:
                 return elab_call_reads_container_element(x);
+            /* rc-field-read-through-a-reference-uncounted: what a deref reads
+             * -- through a `&T` parameter, a `ref`, a `ptr`, an rc's payload --
+             * is owned by what it points into, never by the reader. */
+            case EX_DEREF:
+                return true;
             default:
                 return false;
         }

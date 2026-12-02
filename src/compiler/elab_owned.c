@@ -1355,6 +1355,18 @@ static bool ov_rb_tail(OvRb *r, const Expr *x, int depth) {
     if (!x || depth > 32) return false;
     switch (x->kind) {
         case EX_LET: {
+            /* `@w` handed back whole takes a count of each of its rc
+             * handles: `(let [__shv_N @w] (do (rc/clone (. __shv_N h)) ...
+             * __shv_N))` (elab_clone_rc_fields). */
+            if (x->as.let_.n == 1 && x->as.let_.bindings[0].binding &&
+                x->as.let_.bindings[0].binding->name &&
+                strncmp(x->as.let_.bindings[0].binding->name->name, "__shv_", 6) == 0) {
+                const Expr *v = ov_peel(x->as.let_.body);
+                if (v && v->kind == EX_DO && ov_do_value_items(v) > 0)
+                    v = ov_peel(v->as.do_.items[ov_do_value_items(v) - 1]);
+                if (v && v->kind == EX_VAR && v->as.var.binding == x->as.let_.bindings[0].binding)
+                    return ov_rb_tail(r, x->as.let_.bindings[0].init, depth + 1);
+            }
             if (r->n_lets >= 16) return false;
             r->lets[r->n_lets++] = x;
             bool ok = ov_rb_tail(r, x->as.let_.body, depth + 1);
@@ -1504,6 +1516,78 @@ static void ov_infer_struct_masks(Binding *b, Binding *const *params, uint32_t n
     ov_infer_rebuild(b, params, n_params, body);
 }
 
+/* P7: does `x` only lend rc parameter `p` -- read its count, read a plain
+ * value through it, take a count of its own, or lend it on to a callee that
+ * does the same?  Under the rc calling convention the callee owns the
+ * parameter and releases nothing it does not hand on, so a `let` of it (whose
+ * scope exit releases it), a return, a store or a capture keeps it. */
+static bool ov_rc_plain_read(const Type *t, int d);
+static bool ov_rc_is_p(const Binding *p, const Expr *x) {
+    x = ov_peel(x);
+    return x && x->kind == EX_VAR && x->as.var.binding == p;
+}
+typedef struct { const Binding *p; bool ok; } OvRcLend;
+static bool ov_rc_lend_ok(const Binding *p, const Expr *x);
+static bool ov_rc_lend_visit(const Expr *c, void *ud) {
+    OvRcLend *u = (OvRcLend *)ud;
+    if (!ov_rc_lend_ok(u->p, c)) { u->ok = false; return true; }
+    return false;
+}
+static bool ov_rc_lend_ok(const Binding *p, const Expr *x) {
+    if (!x) return true;
+    switch (x->kind) {
+        case EX_VAR:
+            return x->as.var.binding != p;
+        case EX_RC_COUNT:
+            if (ov_rc_is_p(p, x->as.rc_count_.expr)) return true;
+            break;
+        case EX_RC_CLONE:
+            if (ov_rc_is_p(p, x->as.rc_clone_.expr)) return true;
+            break;
+        case EX_DEREF:
+            if (ov_rc_is_p(p, x->as.deref_.expr)) return ov_rc_plain_read(&x->type, 0);
+            break;
+        case EX_GET_FIELD: {
+            const Expr *y = ov_peel(x);
+            for (int d = 0; y && y->kind == EX_GET_FIELD && d < 8; d++)
+                y = ov_peel(y->as.get_field_.struct_expr);
+            if (y && y->kind == EX_DEREF && ov_rc_is_p(p, y->as.deref_.expr))
+                return ov_rc_plain_read(&x->type, 0);
+            break;
+        }
+        case EX_CLOSURE: {
+            const struct Closure *c = x->as.closure_.closure;
+            if (!c) return false;
+            for (uint32_t i = 0; i < c->n_captures; i++)
+                if (c->captures[i] == p) return false;
+            return true;
+        }
+        case EX_FN: case EX_FN_DEF:
+            return true;
+        case EX_INLINE_C:
+            return false;
+        case EX_CALL: {
+            const Binding *fb = (!x->as.call_.fn_expr && call_dispatch_is_static(x))
+                                    ? x->as.call_.fn_binding : NULL;
+            if (!ov_rc_lend_ok(p, x->as.call_.fn_expr)) return false;
+            for (uint32_t i = 0; i < x->as.call_.n_args; i++) {
+                const Expr *a = x->as.call_.args[i];
+                if (ov_rc_is_p(p, a)) {
+                    if (!fb || x->as.call_.ctor || !ov_callee_lends(fb, i)) return false;
+                    continue;
+                }
+                if (!ov_rc_lend_ok(p, a)) return false;
+            }
+            return ov_rc_lend_ok(p, x->as.call_.dict_arg);
+        }
+        default:
+            break;
+    }
+    OvRcLend u = { p, true };
+    cps_visit_children(x, ov_rc_lend_visit, &u);
+    return u.ok;
+}
+
 void owned_vec_infer_masks(Binding *b, Binding *const *params, uint32_t n_params,
                            const Expr *body) {
     if (!b) return;
@@ -1544,13 +1628,19 @@ void owned_vec_infer_masks(Binding *b, Binding *const *params, uint32_t n_params
      * parameter to its own recursive call keeps the bit. */
     uint32_t m = 0;
     for (uint32_t i = 0; i < n_params && i < 32; i++)
-        if (ov_param_candidate(params[i])) m |= 1u << i;
+        if (ov_param_candidate(params[i]) || (params[i] && params[i]->type.kind == TY_RC))
+            m |= 1u << i;
     uint32_t prev;
     do {
         prev = m;
         b->owned_vec_nonretain_mask = m;
         for (uint32_t i = 0; i < n_params && i < 32; i++) {
             if (!(m & (1u << i))) continue;
+            /* P7: an rc handle parameter (a struct place's rc field lent). */
+            if (params[i]->type.kind == TY_RC) {
+                if (!ov_rc_lend_ok(params[i], body)) m &= ~(1u << i);
+                continue;
+            }
             bool freed = false;
             if (!ov_scope_ok(params[i], NULL, 0, body, false, &freed) || freed)
                 m &= ~(1u << i);
@@ -3539,7 +3629,8 @@ bool elab_owned_check_container_global_set(const Binding *b, Span at) {
                      "containers and closures, so it does not own them"
                    : "it is a struct with a field that holds something a `set!` "
                      "does not free yet (a sum that carries a container or a "
-                     "struct, such as an Option of a Vec, or an rc handle)")
+                     "struct, such as an Option of a Vec, or a nested struct "
+                     "that holds an rc handle)")
         : ov_container_place_kind(b) == OC_NONE
             ? "its elements own something a `set!` of the global does not free "
               "(a sum that carries a container, a closure or itself, such as "
@@ -4060,6 +4151,26 @@ static uint32_t ov_struct_boxes(const AdtDef *def, OvLeaf *out) {
     return n;
 }
 
+/* P7: the rc handle fields of struct `def`, as one-step paths.  Each holds
+ * a count the struct owns, which a `set!` releases
+ * (ov_struct_place_rewrite_set).  Only its own: a nested struct holding one
+ * keeps the global from being a place (ov_struct_place_type), since a copy
+ * of a nested struct copies its handles without a count. */
+static uint32_t ov_struct_rcs(const AdtDef *def, OvLeaf *out) {
+    uint32_t n = 0;
+    if (!def) return 0;
+    const CtorDef *c = def->ctors[0];
+    for (uint32_t fi = 0; fi < c->n_fields && fi < 256 && n < OV_MAX_LEAVES; fi++) {
+        if (c->fields[fi].kind != TY_RC) continue;
+        memset(&out[n], 0, sizeof out[n]);
+        out[n].n = 1;
+        out[n].idx[0] = (uint8_t)fi;
+        out[n].type = c->fields[fi].full_type;
+        n++;
+    }
+    return n;
+}
+
 /* The def that holds the last field of path `p` into `def` (each step but
  * the last a nested part), or NULL. */
 static const AdtDef *ov_path_holder(const AdtDef *def, const OvLeaf *p) {
@@ -4104,6 +4215,8 @@ static const AdtDef *ov_struct_place_type(const Type *t) {
         /* P7 S4: a nested struct that holds containers or closures, stored
          * inline or boxed. */
         if (ov_field_part(def, fi, 1)) continue;
+        /* P7: an rc handle, released by a `set!` (ov_struct_rcs). */
+        if (c->fields[fi].kind == TY_RC) continue;
         const Type *ft = c->fields[fi].full_type;
         if (!ft) {
             /* A scalar field carries its kind alone. */
@@ -4430,6 +4543,58 @@ static const char *ov_sv_closure(OvSv *s, Expr *ca, const Expr *lt) {
     return why;
 }
 
+/* P7: does `x` carry a count of its own, for an rc handle field of a struct
+ * place's new value?  A fresh handle, a clone (a constructor clones one read
+ * out of a global, elab_clone_shared_rc), a call's result, or a local or a
+ * parameter (each owns one, and a constructor moves it in). */
+static bool ov_rc_counted(const Expr *x, int d) {
+    x = ov_peel(x);
+    if (!x || d > 8) return false;
+    switch (x->kind) {
+        case EX_RC_OF: case EX_RC_CLONE: case EX_RC_FROM_REF:
+            return true;
+        case EX_CALL:
+            return !x->as.call_.ctor;
+        case EX_VAR: {
+            const Binding *vb = x->as.var.binding;
+            return vb && !vb->is_global && !vb->is_borrow && !vb->shared_view;
+        }
+        case EX_IF:
+            return x->as.if_.else_or_null && ov_rc_counted(x->as.if_.then_, d + 1) &&
+                   ov_rc_counted(x->as.if_.else_or_null, d + 1);
+        case EX_MATCH:
+            for (uint32_t i = 0; i < x->as.match_.n_arms; i++)
+                if (!ov_rc_counted(x->as.match_.arms[i].body, d + 1)) return false;
+            return x->as.match_.n_arms > 0;
+        case EX_LET: case EX_LETREC:
+            return ov_rc_counted(x->as.let_.body, d + 1);
+        case EX_DO: {
+            uint32_t nv = ov_do_value_items(x);
+            return nv > 0 && ov_rc_counted(x->as.do_.items[nv - 1], d + 1);
+        }
+        default:
+            return false;
+    }
+}
+
+/* P7: the argument at an rc handle field of the new value: why it holds no
+ * count of its own (the `set!` releases the old one whatever it holds), or
+ * NULL. */
+static const char *ov_sv_rc(OvSv *s, const Expr *a, const Expr *lt) {
+    if (lt) {
+        const Expr *pv = ov_peel(a);
+        for (uint32_t j = 0; pv && pv->kind == EX_VAR && j < lt->as.let_.n; j++)
+            if (lt->as.let_.bindings[j].binding == pv->as.var.binding) {
+                a = lt->as.let_.bindings[j].init;
+                break;
+            }
+    }
+    if (ov_rc_counted(a, 0)) return NULL;
+    s->at = a->span; s->has_at = true;
+    return "an rc handle with a count of its own -- `(rc/of ...)`, `(rc/clone ...)`, a "
+           "call's result, or a local (moved)";
+}
+
 static const char *ov_sv_arg(OvSv *s, const Expr *a, const Type *at, const AdtDef *part,
                              const Expr *lt, int depth) {
     if (lt) {
@@ -4568,6 +4733,19 @@ static bool ov_struct_place_value_ok(const Binding *g, const Expr *value) {
                                 gn, fname, why);
             return false;
         }
+        /* P7: an rc handle field -- one with a count of its own. */
+        if (def->ctors[0]->fields[fi].kind == TY_RC) {
+            const char *why = ov_sv_rc(&sv, c->as.call_.args[fi], lt);
+            if (!why) continue;
+            experiment_warn_if_used("owned-containers");
+            diag_emit_with_code(DIAG_ERROR, sv.has_at ? sv.at : c->as.call_.args[fi]->span,
+                                TUR_E0719_OWN_ARG_NOT_AN_OWNER,
+                                "'%s' is a `^mut` global whose `set!` releases the count "
+                                "its rc field '%s' held, so that field of its new value "
+                                "must be %s (owned-containers-plan P7)",
+                                gn, fname, why);
+            return false;
+        }
         /* P7 S4: a container field, or a nested part (inline or boxed),
          * checked by path. */
         const Type *ft = def->ctors[0]->fields[fi].full_type;
@@ -4638,6 +4816,54 @@ static Form *ov_sym_target(Elab *e, const void *ud, Span span) {
  *       (when (= __ov_place_s 2) (tur-owned-place-park ID (fn [] (do FREE 0))))))
  *
  * FREE is `(do (when __ov_dead_0 (free __ov_old_0)) ...)`. */
+/* P7: the old words of `ls` (the boxed parts), each released by `rel`
+ * when the new value holds it at none of them:
+ *   __ov_old_<p>i  (tur-owned-box-word (& PATH-in-g))
+ *   __ov_dead_<p>i (not (or (tur-owned-same? __ov_old_<p>i
+ *                                            (tur-owned-box-word (& PATH-in-new))) ...))
+ * and `(when __ov_dead_<p>i (rel __ov_old_<p>i))` among the frees. */
+static void ov_word_leaves_free(Elab *e, const AdtDef *def, const Binding *b, Span sp,
+                                const OvLeaf *ls, uint32_t n, const char *pfx,
+                                const char *rel, Form **binds, uint32_t *nb,
+                                Form **free_i, uint32_t *nf) {
+    Arena *a = e->arena;
+    const Symbol *newsym = intern_cstr(e->st, "__ov_place_new");
+    for (uint32_t bi = 0; bi < n; bi++) {
+        char oldn[32], deadn[32];
+        snprintf(oldn, sizeof oldn, "__ov_old_%s%u", pfx, (unsigned)bi);
+        snprintf(deadn, sizeof deadn, "__ov_dead_%s%u", pfx, (unsigned)bi);
+        Form *ow_b[2] = { form_sym(a, sp, intern_cstr(e->st, "&")),
+                          ov_leaf_form(e, def, &ls[bi], b->name, sp) };
+        Form *ow_i[2] = { form_sym(a, sp, intern_cstr(e->st, "tur-owned-box-word")),
+                          form_list(a, sp, ow_b, 2) };
+        binds[(*nb)++] = form_sym(a, sp, intern_cstr(e->st, oldn));
+        binds[(*nb)++] = form_list(a, sp, ow_i, 2);
+        Form **cmps = (Form **)arena_alloc(a, (n + 1) * sizeof(Form *));
+        uint32_t ncmp = 0;
+        cmps[ncmp++] = form_sym(a, sp, intern_cstr(e->st, "or"));
+        for (uint32_t bj = 0; bj < n; bj++) {
+            Form *nw_b[2] = { form_sym(a, sp, intern_cstr(e->st, "&")),
+                              ov_leaf_form(e, def, &ls[bj], newsym, sp) };
+            Form *nw_i[2] = { form_sym(a, sp, intern_cstr(e->st, "tur-owned-box-word")),
+                              form_list(a, sp, nw_b, 2) };
+            Form *same_i[3] = { form_sym(a, sp, intern_cstr(e->st, "tur-owned-same?")),
+                                form_sym(a, sp, intern_cstr(e->st, oldn)),
+                                form_list(a, sp, nw_i, 2) };
+            cmps[ncmp++] = form_list(a, sp, same_i, 3);
+        }
+        Form *shared = ncmp == 2 ? cmps[1] : form_list(a, sp, cmps, ncmp);
+        Form *not_i[2] = { form_sym(a, sp, intern_cstr(e->st, "not")), shared };
+        binds[(*nb)++] = form_sym(a, sp, intern_cstr(e->st, deadn));
+        binds[(*nb)++] = form_list(a, sp, not_i, 2);
+        Form *rel_i[2] = { form_sym(a, sp, intern_cstr(e->st, rel)),
+                           form_sym(a, sp, intern_cstr(e->st, oldn)) };
+        Form *when_i[3] = { form_sym(a, sp, intern_cstr(e->st, "when")),
+                            form_sym(a, sp, intern_cstr(e->st, deadn)),
+                            form_list(a, sp, rel_i, 2) };
+        free_i[(*nf)++] = form_list(a, sp, when_i, 3);
+    }
+}
+
 static Form *ov_struct_place_rewrite_set(Elab *e, const Form *call, const Binding *b) {
     Arena *a = e->arena;
     Span sp = call->span;
@@ -4654,7 +4880,9 @@ static Form *ov_struct_place_rewrite_set(Elab *e, const Form *call, const Bindin
         else leaves[nc++] = all[li];
     }
     uint32_t nbx = ov_struct_boxes(def, boxes);
-    Form **binds = (Form **)arena_alloc(a, (2 + 4 * (nc + ncl + nbx)) * sizeof(Form *));
+    OvLeaf rcs[OV_MAX_LEAVES];
+    uint32_t nrc = ov_struct_rcs(def, rcs);
+    Form **binds = (Form **)arena_alloc(a, (2 + 4 * (nc + ncl + nbx + nrc)) * sizeof(Form *));
     /* P7 S3: each closure field the new value lets go of goes to the place,
      * which drops it now or once no use of the global is running:
      * `(when __ov_dead_i (tur-owned-place-replace ID __ov_old_i 1))`. */
@@ -4670,7 +4898,7 @@ static Form *ov_struct_place_rewrite_set(Elab *e, const Form *call, const Bindin
     }
     binds[nb++] = form_sym(a, sp, intern_cstr(e->st, "__ov_place_new"));
     binds[nb++] = nv;
-    Form **free_i = (Form **)arena_alloc(a, (nc + nbx + 2) * sizeof(Form *));
+    Form **free_i = (Form **)arena_alloc(a, (nc + nbx + nrc + 2) * sizeof(Form *));
     uint32_t nf = 0;
     free_i[nf++] = form_sym(a, sp, intern_cstr(e->st, "do"));
     const Symbol *newsym = intern_cstr(e->st, "__ov_place_new");
@@ -4743,39 +4971,28 @@ static Form *ov_struct_place_rewrite_set(Elab *e, const Form *call, const Bindin
      * the old struct back whole.  The box's word is the field's own
      * (`tur-owned-box-word` folds to it), read before the store; what was in
      * the box is the leaves' business above. */
-    for (uint32_t bi = 0; bi < nbx; bi++) {
-        char oldn[32], deadn[32];
-        snprintf(oldn, sizeof oldn, "__ov_old_b%u", (unsigned)bi);
-        snprintf(deadn, sizeof deadn, "__ov_dead_b%u", (unsigned)bi);
+    ov_word_leaves_free(e, def, b, sp, boxes, nbx, "b", "tur-owned-box-release",
+                        binds, &nb, free_i, &nf);
+    /* P7: each rc handle field's count.  Every handle the new value holds
+     * carries a count of its own (R1: a fresh one, a clone -- a constructor
+     * takes one for a handle read out of the global or through `@w`,
+     * elab_clone_shared_rc; `@w` handed back whole takes one for each,
+     * elab_clone_rc_fields -- a call's result, or a local moved in), so the
+     * old one is released whatever the new value holds:
+     *   __ov_old_ri  (tur-owned-box-word (& (. g h)))
+     *   (tur-owned-rc-release __ov_old_ri) */
+    for (uint32_t ri = 0; ri < nrc; ri++) {
+        char oldn[32];
+        snprintf(oldn, sizeof oldn, "__ov_old_r%u", (unsigned)ri);
         Form *ow_b[2] = { form_sym(a, sp, intern_cstr(e->st, "&")),
-                          ov_leaf_form(e, def, &boxes[bi], b->name, sp) };
+                          ov_leaf_form(e, def, &rcs[ri], b->name, sp) };
         Form *ow_i[2] = { form_sym(a, sp, intern_cstr(e->st, "tur-owned-box-word")),
                           form_list(a, sp, ow_b, 2) };
         binds[nb++] = form_sym(a, sp, intern_cstr(e->st, oldn));
         binds[nb++] = form_list(a, sp, ow_i, 2);
-        Form **cmps = (Form **)arena_alloc(a, (nbx + 1) * sizeof(Form *));
-        uint32_t ncmp = 0;
-        cmps[ncmp++] = form_sym(a, sp, intern_cstr(e->st, "or"));
-        for (uint32_t bj = 0; bj < nbx; bj++) {
-            Form *nw_b[2] = { form_sym(a, sp, intern_cstr(e->st, "&")),
-                              ov_leaf_form(e, def, &boxes[bj], newsym, sp) };
-            Form *nw_i[2] = { form_sym(a, sp, intern_cstr(e->st, "tur-owned-box-word")),
-                              form_list(a, sp, nw_b, 2) };
-            Form *same_i[3] = { form_sym(a, sp, intern_cstr(e->st, "tur-owned-same?")),
-                                form_sym(a, sp, intern_cstr(e->st, oldn)),
-                                form_list(a, sp, nw_i, 2) };
-            cmps[ncmp++] = form_list(a, sp, same_i, 3);
-        }
-        Form *shared = ncmp == 2 ? cmps[1] : form_list(a, sp, cmps, ncmp);
-        Form *not_i[2] = { form_sym(a, sp, intern_cstr(e->st, "not")), shared };
-        binds[nb++] = form_sym(a, sp, intern_cstr(e->st, deadn));
-        binds[nb++] = form_list(a, sp, not_i, 2);
-        Form *rel_i[2] = { form_sym(a, sp, intern_cstr(e->st, "tur-owned-box-release")),
+        Form *rel_i[2] = { form_sym(a, sp, intern_cstr(e->st, "tur-owned-rc-release")),
                            form_sym(a, sp, intern_cstr(e->st, oldn)) };
-        Form *when_i[3] = { form_sym(a, sp, intern_cstr(e->st, "when")),
-                            form_sym(a, sp, intern_cstr(e->st, deadn)),
-                            form_list(a, sp, rel_i, 2) };
-        free_i[nf++] = form_list(a, sp, when_i, 3);
+        free_i[nf++] = form_list(a, sp, rel_i, 2);
     }
     free_i[nf++] = form_int(a, sp, 0);
     Form *free_now = form_list(a, sp, free_i, nf);
@@ -4932,6 +5149,16 @@ static Binding *ov_form_place_field(Elab *e, const Form *f, const AdtDef **holde
         d = ov_field_part(d, (uint32_t)hit, 1);
     }
     return NULL;
+}
+
+/* P7: a Form that reads an rc handle field of a struct place, `(. g h)` /
+ * `(.h g)`, at any depth: the place. */
+static Binding *ov_form_rc_leaf(Elab *e, const Form *f) {
+    const AdtDef *hd = NULL;
+    uint32_t hfi = 0, hn = 0;
+    Binding *pb = ov_form_place_field(e, f, &hd, &hfi, &hn);
+    return (pb && hd && hfi < hd->ctors[0]->n_fields &&
+            hd->ctors[0]->fields[hfi].kind == TY_RC) ? pb : NULL;
 }
 
 static Binding *ov_form_struct_leaf(Elab *e, const Form *f, const Type **t) {
@@ -5175,6 +5402,9 @@ static Form *ov_container_place_rewrite_call(Elab *e, Form *call) {
     for (uint32_t i = 1; i < call->as.list.len; i++) {
         const Form *a = call->as.list.items[i];
         Binding *pb = ov_form_container_place(e, a);
+        /* P7: an rc handle field, lent: a `set!` under the call parks the
+         * release of its count. */
+        if (!pb) pb = ov_form_rc_leaf(e, a);
         /* A closure element handed to code that may call it. */
         if (!pb && runs_code) {
             Binding *rb = ov_form_elem_read_place(e, a);
@@ -5282,6 +5512,47 @@ static const Binding *ov_struct_place_leaf(const Expr *x) {
     for (uint32_t li = 0; li < n; li++)
         if (!ls[li].cl && ls[li].n == p.n && memcmp(ls[li].idx, p.idx, p.n) == 0) return g;
     return NULL;
+}
+
+/* P7: `x` reads one of a struct place's rc handle fields: that place. */
+static const Binding *ov_struct_place_rc_leaf(const Expr *x) {
+    OvLeaf p;
+    const Binding *g = ov_struct_place_path(x, &p);
+    if (!g) return NULL;
+    OvLeaf ls[OV_MAX_LEAVES];
+    uint32_t n = ov_struct_rcs(ov_byval_struct(&g->type), ls);
+    for (uint32_t li = 0; li < n; li++)
+        if (ls[li].n == p.n && memcmp(ls[li].idx, p.idx, p.n) == 0) return g;
+    return NULL;
+}
+
+/* P7: a value read out of an rc payload that holds nothing of the block --
+ * a scalar, or a by-value struct of them -- so a `set!` that releases the
+ * handle cannot free it under its reader. */
+static bool ov_rc_plain_read(const Type *t, int d) {
+    if (!t || d > 4) return false;
+    if (ov_scalar_kind(t->kind)) return true;
+    const AdtDef *def = ov_byval_struct(t);
+    if (!def) return false;
+    const CtorDef *c = def->ctors[0];
+    for (uint32_t fi = 0; fi < c->n_fields; fi++) {
+        if (c->fields[fi].full_type) {
+            if (!ov_rc_plain_read(c->fields[fi].full_type, d + 1)) return false;
+        } else if (!ov_scalar_kind(c->fields[fi].kind) || c->fields[fi].drop_inner_def) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* P7: `x` reads through a struct place's rc handle, `@(. g h)`, perhaps a
+ * field of what it reads, `(. @(. g h) f)`: that place. */
+static const Binding *ov_rc_payload_read(const Expr *x) {
+    x = ov_peel(x);
+    for (int d = 0; x && x->kind == EX_GET_FIELD && d < OV_LEAF_DEPTH; d++)
+        x = ov_peel(x->as.get_field_.struct_expr);
+    if (!x || x->kind != EX_DEREF) return NULL;
+    return ov_struct_place_rc_leaf(x->as.deref_.expr);
 }
 
 /* `x` reads a nested part of a struct place -- a struct that holds some of
@@ -5457,10 +5728,55 @@ static void ov_gp_walk(OvGp *w, const Expr *x, bool value_free) {
                     return;
                 }
             }
+            /* P7: an rc handle field hands on the place's count: kept by
+             * whatever holds it, and released under it by a `set!`. */
+            {
+                const Binding *rg = ov_struct_place_rc_leaf(x);
+                if (rg) {
+                    if (!value_free)
+                        ov_place_note_keep((Binding *)rg, x->span,
+                                           "hands on one of its rc handles, whose count a "
+                                           "`set!` releases -- read it in place, "
+                                           "`(rc/strong-count (. g h))` or `@(. g h)`, or "
+                                           "take a count of your own, `(rc/clone (. g h))`");
+                    return;
+                }
+            }
+            /* P7: a field read through one, `(. @(. g h) f)`, copies it. */
+            {
+                const Binding *rg = ov_rc_payload_read(x);
+                if (rg) {
+                    if (!value_free && !ov_rc_plain_read(&x->type, 0))
+                        ov_place_note_keep((Binding *)rg, x->span,
+                                           "reads out of the payload of one of its rc "
+                                           "handles something a `set!` that releases the "
+                                           "handle may free -- read a plain field of it");
+                    return;
+                }
+            }
             /* A plain field of a struct place is a copy: no use of it. */
             {
                 OvLeaf pp;
                 if (ov_struct_place_path(x, &pp)) return;
+            }
+            break;
+        }
+        /* P7: a count of its own, or a read of the count. */
+        case EX_RC_CLONE:
+            if (ov_struct_place_rc_leaf(x->as.rc_clone_.expr)) return;
+            break;
+        case EX_RC_COUNT:
+            if (ov_struct_place_rc_leaf(x->as.rc_count_.expr)) return;
+            break;
+        case EX_DEREF: {
+            const Binding *rg = ov_rc_payload_read(x);
+            if (rg) {
+                if (!value_free && !ov_rc_plain_read(&x->type, 0))
+                    ov_place_note_keep((Binding *)rg, x->span,
+                                       "reads the payload of one of its rc handles out "
+                                       "where it may be kept, and a `set!` that releases "
+                                       "the handle may free it -- read a plain field of it");
+                return;
             }
             break;
         }
@@ -5552,6 +5868,12 @@ static void ov_gp_walk(OvGp *w, const Expr *x, bool value_free) {
             if (x->as.call_.fn_expr) ov_gp_walk(w, x->as.call_.fn_expr, true);
             for (uint32_t i = 0; i < x->as.call_.n_args; i++) {
                 const Expr *a = x->as.call_.args[i];
+                /* P7: an rc handle field lent to a callee that keeps nothing
+                 * of it (the call is counted: a `set!` under it parks the
+                 * release, ov_container_place_rewrite_call). */
+                if (ov_struct_place_rc_leaf(a) && fb && !x->as.call_.ctor &&
+                    ov_callee_lends(fb, i))
+                    continue;
                 const Binding *ag = ov_gp_place(w, a);
                 if (ag) {
                     const Expr *pa = ov_peel(a);
