@@ -378,6 +378,12 @@ the flag forced on (a user experiments file enabling it for every fixture):
   same 15 refused.** Suite forced on: 4512 passed, the same 17 failed. The
   leak-check gate forced on: 388 pass, 25 known, the same 8 refused, no
   ASan error. Flag off: 4529 passed, 0 failed.
+- **With P7 S3, closures beside a struct place's containers (2026-12-02):
+  the same 15 refused.** Suite forced on: 4514 passed, the same 17 failed
+  (S3's first cut, which made a struct of closures alone a place too,
+  failed 8 more: see S3 below). The leak-check gate forced on: 389 pass,
+  25 known, the same 8 refused, no ASan error. Flag off: 4531 passed, 0
+  failed.
 - **Found by P6's probes:** an annotated fn-typed global initialised from a
   `let` that yields a capturing lambda segfaults at its first call, with or
   without the flag
