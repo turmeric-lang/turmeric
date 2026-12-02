@@ -12,6 +12,8 @@
 
 /* owned-containers-plan P6 (elab_owned.c): does this place drop? */
 bool owned_place_drops(const Binding *b);
+int64_t owned_place_exit_desc(const Binding *b);
+int64_t owned_place_exit_field_desc(const Binding *b, uint32_t fi);
 
 /* ------------ program-level emit ------------ */
 
@@ -22464,17 +22466,61 @@ static int emit_program_inner(Buf *out, const Expr *program) {
              * is calling it any more, and no other thread can reach it. */
             {
                 Buf drops; buf_init(&drops);
+                /* P7: a container place frees its value by its descriptor,
+                 * through the program's own free (stdlib/vec.tur's
+                 * tur-owned-drop-word); without that function nothing is
+                 * freed (it leaks, as before). */
+                char *dropw = NULL;
+                for (uint32_t i2 = 0; i2 < n_items && !dropw; i2++) {
+                    const Expr *e2 = items[i2];
+                    const Binding *fb2 = (e2 && e2->kind == EX_FN_DEF && e2->as.fn_def_.fn)
+                                             ? e2->as.fn_def_.fn->binding : NULL;
+                    if (fb2 && fb2->name &&
+                        strcmp(fb2->name->name, "tur-owned-drop-word") == 0)
+                        dropw = name_for_binding(&ctx, fb2);
+                }
                 for (uint32_t i2 = 0; i2 < n_items; i2++) {
                     const Expr *e2 = items[i2];
                     if (!e2 || e2->kind != EX_DEF || !e2->as.def_.binding ||
-                        !e2->as.def_.binding->is_thread_local ||
-                        !owned_place_drops(e2->as.def_.binding)) continue;
+                        !e2->as.def_.binding->is_thread_local) continue;
                     if (def_is_opaque_type_decl(e2)) continue;
-                    char *bn2 = name_for_binding(&ctx, e2->as.def_.binding);
-                    buf_printf(&drops, "    if (b->i_%s && b->v_%s) TUR_CLOSURE_DROP(b->v_%s);\n",
-                               bn2, bn2, bn2);
-                    free(bn2);
+                    const Binding *tb = e2->as.def_.binding;
+                    if (owned_place_drops(tb)) {
+                        char *bn2 = name_for_binding(&ctx, tb);
+                        buf_printf(&drops, "    if (b->i_%s && b->v_%s) TUR_CLOSURE_DROP(b->v_%s);\n",
+                                   bn2, bn2, bn2);
+                        free(bn2);
+                        continue;
+                    }
+                    if (!dropw) continue;
+                    int64_t desc = owned_place_exit_desc(tb);
+                    if (desc) {
+                        char *bn2 = name_for_binding(&ctx, tb);
+                        buf_printf(&drops, "    if (b->i_%s) (void)%s((int64_t)(intptr_t)b->v_%s, INT64_C(%lld));\n",
+                                   bn2, dropw, bn2, (long long)desc);
+                        free(bn2);
+                        continue;
+                    }
+                    const AdtDef *sd = (tb->type.kind == TY_ADT) ? tb->type.as.adt_.def : NULL;
+                    if (!sd || sd->n_ctors != 1 || !sd->ctors[0]) continue;
+                    for (uint32_t fi = 0; fi < sd->ctors[0]->n_fields; fi++) {
+                        int64_t fd = owned_place_exit_field_desc(tb, fi);
+                        if (!fd || !sd->ctors[0]->fields[fi].name) continue;
+                        char *bn2 = name_for_binding(&ctx, tb);
+                        char *fn2 = mangle_field_name(sd->ctors[0]->fields[fi].name);
+                        buf_printf(&drops, "    if (b->i_%s) (void)%s((int64_t)(intptr_t)b->v_%s.%s, INT64_C(%lld));\n",
+                                   bn2, dropw, bn2, fn2, (long long)fd);
+                        free(fn2);
+                        free(bn2);
+                    }
                 }
+                if (dropw && drops.len) {
+                    /* Declared with the stdlib's functions further down. */
+                    char decl[256];
+                    snprintf(decl, sizeof decl, "static int64_t %s(int64_t, int64_t);\n", dropw);
+                    buf_puts(&file, decl);
+                }
+                free(dropw);
                 if (drops.len) {
                     buf_puts(&file, "static void __tur_tl_block_free(void *p) {\n");
                     buf_puts(&file, "    TurTLBlock *b = (TurTLBlock *)p;\n");

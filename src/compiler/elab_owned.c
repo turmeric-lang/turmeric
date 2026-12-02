@@ -2939,6 +2939,34 @@ bool owned_place_drops(const Binding *b) {
            !g_ov_place_keeps[b->owned_place_id];
 }
 
+/* P7: a `^thread-local` container place that drops frees its thread's last
+ * value when the thread exits, as a closure place drops its closure.  The
+ * descriptor its free goes by (stdlib/vec.tur's tur-owned-drop-word), or 0
+ * when `b` is not such a place.  A struct place's container fields are
+ * answered by owned_place_exit_field_desc. */
+static bool ov_place_exit_drops(const Binding *b) {
+    return g_opt_owned_containers && g_ov_place_decided && b && b->is_thread_local &&
+           b->owned_place_id && b->owned_place_kind &&
+           b->owned_place_id <= g_ov_n_places && g_ov_places[b->owned_place_id] == b &&
+           !g_ov_place_keeps[b->owned_place_id];
+}
+
+int64_t owned_place_exit_desc(const Binding *b) {
+    if (!ov_place_exit_drops(b) || b->owned_place_kind == OV_STRUCT_PLACE) return 0;
+    return ov_container_desc(&b->type, 0);
+}
+
+/* Field `fi` of a `^thread-local` struct place that drops: the descriptor of
+ * the container it holds, or 0 (not a container field; a closure field is
+ * left to leak at thread exit for now). */
+int64_t owned_place_exit_field_desc(const Binding *b, uint32_t fi) {
+    if (!ov_place_exit_drops(b) || b->owned_place_kind != OV_STRUCT_PLACE) return 0;
+    const AdtDef *def = ov_byval_struct(&b->type);
+    OvKind k;
+    if (!def || !ov_struct_field_container(def, fi, &k)) return 0;
+    return ov_container_desc(def->ctors[0]->fields[fi].full_type, 0);
+}
+
 /* A `set!` of a global that holds a container (or a struct that holds one)
  * would leak the one it replaces: a global's container is not dropped on
  * reassignment yet, so the flag refuses it instead (TUR-E0722).  A stopgap:
