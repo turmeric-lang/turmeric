@@ -924,6 +924,13 @@
   ```c
   return (int64_t)(intptr_t)a == (int64_t)(intptr_t)b;
   ```)
+;;; tur-owned-box-word -- internal (P7): the word of a boxed struct field, `(& (. g inner))` -- folded by the compiled backend; 0 elsewhere.
+(defn tur-owned-box-word [A] [x : A] : int 0)
+;;; tur-owned-box-release -- internal (P7): free the box of a boxed struct field a struct place's set! let go of (what was in it is freed by path).
+(defn tur-owned-box-release [w : int] : nil
+  ```c
+  if (w) tur_region_free((void *)(intptr_t)w);
+  ```)
 ;;; tur-owned-place-state -- internal (P7): what a container place does with the one a set! replaced: 0 keep, 1 free now, 2 park.
 (defn tur-owned-place-state [id : int] : int (tur-owned-place-op 4 id 0))
 ;;; tur-owned-place-park -- internal (P7): park a thunk that frees a replaced container until the place's count is zero.

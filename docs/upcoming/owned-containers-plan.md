@@ -40,13 +40,15 @@
 > its fields; S2: lent whole by reference, `(render (& state))`, and rebuilt
 > by a function, `(set! state (step (& state) dt))`; S3: closures in it,
 > called in place; S4: nested structs of containers, closure containers
-> included, read by their path)**:
+> included, read by their path; and a nested struct that holds a closure,
+> which is stored boxed -- its closures and its box are the place's
+> too)**:
 > a `set!` frees what it replaces, deferred while a use holding it runs,
-> and a `^thread-local` one's thread exit frees its last value. A nested
-> struct that holds a closure field beside its containers, and a container
-> whose elements own something else (a sum carrying a container or a
-> closure, such as an Option of a Vec; a key or Set element that owns
-> something), are still refused (TUR-E0722). A sum of scalars or of a plain
+> and a `^thread-local` one's thread exit frees its last value. A struct
+> field that owns something else (a sum carrying a container or a struct,
+> an rc handle), and a container whose elements own something else (a sum
+> carrying a container or a closure, such as an Option of a Vec; a key or
+> Set element that owns something), are still refused (TUR-E0722). A sum of scalars or of a plain
 > struct (an Option of an int or of a Pos) is freed, and so is a Set of
 > plain structs or a Map keyed by them; a function whose value is only ever
 > a read of a parameter's element is a read itself.
@@ -1459,8 +1461,8 @@ Each phase lands with a leak-checked fixture for what it frees and an
      `drop_inner_def` rather than `full_type`, so TUR-E0722's check
      (`ov_struct_holds_owner`) never saw the container in it and the `set!`
      leaked without a word. The check now follows `drop_inner_def`; such a
-     global is refused until the boxed field is a nested part
-     (`errors/owned-global-container-set`'s struct case).
+     global was refused until the boxed field became a nested part (a
+     boxed nested part, below).
    - **Argument temporaries** (built 2026-12-02): a fresh container handed
      straight to a callee that only reads it -- `(vec-len (vec-of 1 2 3))`,
      `(total (make 5))`, the map an inner `map-assoc` builds -- had no name,
@@ -1598,6 +1600,48 @@ Each phase lands with a leak-checked fixture for what it frees and an
      same order gap -- a generic copier defined after its caller is not
      refused there. Fixtures: `owned-returns-read` (leak-checked),
      `errors/owned-returns-read-kept`.
+   - **A boxed nested part** (built 2026-12-02): a nested struct that
+     holds a closure needs drop glue, so it is stored boxed -- the field
+     holds the box's address (its def in `drop_inner_def`, no `full_type`),
+     a read of the field copies the struct out, and a constructor boxes the
+     struct it is handed afresh. Such a field is a nested part now
+     (`ov_field_part`: inline through `full_type`, boxed through
+     `drop_inner_def`), and a part may hold closures and boxed parts as well
+     as containers, up to 4 deep; a struct that nests a boxed part is boxed
+     itself. What the place owns grows to match:
+     *Closures at any depth are leaves* (`OvLeaf.cl`), the struct's own
+     closure fields with them, so R1 claims each once by its path
+     (`ov_sv_closure`, `ov_rb_ctor_arg`) wherever the new value puts it --
+     `(World (Inner (vec-new) (. (. @w inner) on-tick)) ...)` moves the
+     closure, and taking it twice is refused. A call through one,
+     `((. (. world inner) on-tick) x)`, is counted as a call through a
+     field is (`ov_form_closure_field_place` through
+     `ov_form_place_field`), and binding or handing one on is TUR-E0720
+     (`ov_closure_field_read` follows the path). The `&T` lend walk follows
+     a closure leaf by its path as it does a container's.
+     *The boxes are the place's too* (`ov_struct_boxes`): the `set!` binds
+     each old box's word, `(tur-owned-box-word (& (. world inner)))` -- an
+     emit-time fold to the field's own word, since a read derefs it; 0 on
+     the interpreter, which keeps no boxes -- and frees, with the
+     containers, the boxes no box of the new value is (a rebuild may hand
+     the old struct back whole, `@w`, and then keeps them all), through
+     `tur-owned-box-release`. What was in a box is the leaves' business, so
+     the drop glue of the part (which would free the closures again) is not
+     run.
+     Found on the way: a boxed field's slot kind is a scalar's, so an
+     inline nested part with a boxed field read it as a plain value and its
+     `set!` would have leaked the box; `ov_part_fields` and
+     `ov_struct_place_type` now look at `drop_inner_def` first.
+     A struct of closures alone, at any depth, is still not a place (it
+     keeps today's behaviour); the place needs a container somewhere.
+     Still refused (TUR-E0722): a struct field that owns something else --
+     a sum that carries a container or a struct, an rc handle.
+     Fixtures: `owned-global-boxed-part` (leak-checked, the same output on
+     all three engines; flag off it leaks 472 B in 22 allocations): rebuilds
+     that keep the old struct whole, move a closure into a fresh part and
+     swap two boxed parts, a lend through the boxes, and a closure that
+     replaces the whole world while it runs; `errors/owned-global-container-set`'s
+     struct case is now a struct with an rc handle beside its Vec.
    - **Not taken: a sum whose payload is a container or a closure**
      (`(Vec (Option (Vec int)))`, a Vec of optional callbacks). The glue
      would free such a field by its descriptor or its drop as easily as a

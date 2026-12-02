@@ -277,11 +277,16 @@ so far:
   whole, `(let [p (. game player)] ...)`, would be a second holder of its
   containers, so once the global is reassigned it is TUR-E0720: read
   through it instead (a scalar field of it, `(. (. game player) hp)`, is
-  fine).
+  fine). A nested struct may hold closures too -- a world whose inner
+  struct holds its tick callback beside its items. Call one in place,
+  `((. (. world inner) on-tick) x)`; a `set!` frees each closure the new
+  value no longer holds, wherever it sits, and the box such a struct is
+  stored in.
 - **A `^thread-local` global's last value is freed when its thread exits**,
   containers included.
 - **Some globals that hold a container cannot be reassigned yet.** A struct
-  nesting a struct that holds a closure field beside its containers, or a
+  with a field that owns something else (a sum that carries a container or
+  a struct, an `rc` handle), or a
   container whose elements own something else (a sum that carries a
   container, such as an `Option` of a `Vec` -- an `Option` of an `int` or
   of a plain struct is freed;

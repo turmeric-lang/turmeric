@@ -1100,6 +1100,7 @@ static bool ov_is_copier(const Symbol *fn);
 /* The struct a `&T` parameter borrows, when T is one a struct place may
  * have. */
 static const AdtDef *ov_nested_part(const Type *t, int depth);
+static const AdtDef *ov_field_part(const AdtDef *def, uint32_t fi, int depth);
 static const AdtDef *ov_ref_struct_param(const Binding *p) {
     if (!p || p->type.kind != TY_REF_IMMUT || !p->type.as.ref_borrow.target_full)
         return NULL;
@@ -1238,8 +1239,9 @@ static bool ov_rb_ctor_arg(OvRb *r, const Expr *a, bool cl, uint64_t *used,
                            uint32_t *n_locals) {
     uint32_t fi = 0;
     const Binding *p;
-    if (!cl) {
-        /* A container: one of the source's, by its path (P7 S4). */
+    {
+        /* A container or closure: one of the source's, by its path (P7 S4;
+         * a closure is a leaf too, so one is taken once at any depth). */
         uint8_t path[4];
         uint32_t pn = 0;
         p = ov_rb_param_path(r, a, path, &pn);
@@ -1260,7 +1262,7 @@ static bool ov_rb_ctor_arg(OvRb *r, const Expr *a, bool cl, uint64_t *used,
             if (*n_locals >= 16) return false;
             locals[(*n_locals)++] = lb;
             const Expr *init = lt->as.let_.bindings[j].init;
-            if (!cl) {
+            {
                 uint8_t path[4];
                 uint32_t pn = 0;
                 p = ov_rb_param_path(r, init, path, &pn);
@@ -1297,8 +1299,10 @@ static bool ov_rb_ctor_fields(OvRb *r, const AdtDef *def, const Expr *x, uint64_
     for (uint32_t fi = 0; fi < x->as.call_.n_args; fi++) {
         OvKind k;
         const Expr *a = x->as.call_.args[fi];
-        bool cl = depth == 0 && ov_struct_closure_field(def, fi);   /* P7 S3 */
-        const AdtDef *nd = ov_nested_part(def->ctors[0]->fields[fi].full_type, 1);
+        /* P7 S3: a closure field -- the struct's own, or (P7) a boxed
+         * part's. */
+        bool cl = ov_struct_closure_field(def, fi);
+        const AdtDef *nd = ov_field_part(def, fi, 1);
         if (nd) {
             /* P7 S4: a nested part -- the source's, by its path, or its own
              * constructor.  The interpreter's elaboration binds a
@@ -3534,8 +3538,8 @@ bool elab_owned_check_container_global_set(const Binding *b, Span at) {
                    ? "its initial value is not its constructor over fresh "
                      "containers and closures, so it does not own them"
                    : "it is a struct with a field that holds something a `set!` "
-                     "does not free yet (a nested struct that holds a closure beside "
-                     "its containers)")
+                     "does not free yet (a sum that carries a container or a "
+                     "struct, such as an Option of a Vec, or an rc handle)")
         : ov_container_place_kind(b) == OC_NONE
             ? "its elements own something a `set!` of the global does not free "
               "(a sum that carries a container, a closure or itself, such as "
@@ -3938,57 +3942,103 @@ static const AdtDef *ov_struct_place_def(const Binding *b) {
  * (closure-struct-field-boxed-reads-as-int).
  * Its containers are the place's too, each read by its path,
  * `(. (. g inner) items)`. */
-static const AdtDef *ov_nested_part(const Type *t, int depth) {
-    if (!t || depth > 3) return NULL;
-    const AdtDef *def = ov_byval_struct(t);
-    if (!def) return NULL;
+/* The fields of a nested part `def`: plain values, containers it may free
+ * (closures in them too: their reads are counted and their discards go to
+ * the place by its path, as a field's are), closures (a boxed part's, below),
+ * and nested parts again.  *owns: one of them owns something. */
+static bool ov_part_fields(const AdtDef *def, int depth, bool *owns) {
     const CtorDef *c = def->ctors[0];
-    bool any = false;
+    *owns = false;
     for (uint32_t fi = 0; fi < c->n_fields; fi++) {
+        if (ov_field_part(def, fi, depth + 1)) { *owns = true; continue; }
         const Type *ft = c->fields[fi].full_type;
         if (!ft) {
-            if (ov_scalar_kind(c->fields[fi].kind)) continue;
-            return NULL;
+            if (ov_scalar_kind(c->fields[fi].kind) && !c->fields[fi].drop_inner_def) continue;
+            return false;
         }
         OvKind k;
         bool cl = false;
-        /* A container of closures too (P7 S4): its reads are counted and
-         * its discards go to the place by its path, as a field's are. */
-        if (ov_drop_eligible(ft, &k, &cl)) {
-            any = true;
+        if (ov_drop_eligible(ft, &k, &cl) || ov_struct_closure_field(def, fi)) {
+            *owns = true;
             continue;
         }
-        if (ov_nested_part(ft, depth + 1)) { any = true; continue; }
-        if (!ov_owns_nothing(*ft, 0)) return NULL;
+        if (!ov_owns_nothing(*ft, 0)) return false;
     }
-    return any ? def : NULL;
+    return true;
+}
+
+static const AdtDef *ov_nested_part(const Type *t, int depth) {
+    if (!t || depth > 3) return NULL;
+    const AdtDef *def = ov_byval_struct(t);
+    bool owns = false;
+    return def && ov_part_fields(def, depth, &owns) && owns ? def : NULL;
+}
+
+/* P7: field `fi` of `def` holds a nested struct stored boxed: one that needs
+ * drop glue -- a closure field, say -- is kept behind the field's word, its
+ * def in drop_inner_def (closure-struct-field-boxed-reads-as-int).  A read
+ * of the field copies the struct out of the box; a constructor boxes the
+ * struct it is handed afresh. */
+static const AdtDef *ov_field_boxed(const AdtDef *def, uint32_t fi) {
+    if (!def || fi >= def->ctors[0]->n_fields) return NULL;
+    const CtorField *f = &def->ctors[0]->fields[fi];
+    const AdtDef *d = f->drop_inner_def;
+    if (!d || f->full_type || d == def || d->is_heap || d->is_opaque ||
+        d->n_type_params != 0 || d->n_ctors != 1 || !d->ctors[0])
+        return NULL;
+    return d;
+}
+
+/* P7: the nested part field `fi` of `def` holds -- a struct stored inline
+ * (ov_nested_part), or one stored boxed whose fields a part may have (its
+ * box is the place's to free, its closures and containers too). */
+static const AdtDef *ov_field_part(const AdtDef *def, uint32_t fi, int depth) {
+    if (!def || depth > 3 || fi >= def->ctors[0]->n_fields) return NULL;
+    const AdtDef *bd = ov_field_boxed(def, fi);
+    if (bd) {
+        bool owns = false;
+        return ov_part_fields(bd, depth, &owns) ? bd : NULL;
+    }
+    if (def->ctors[0]->fields[fi].drop_inner_def) return NULL;
+    return ov_nested_part(def->ctors[0]->fields[fi].full_type, depth);
 }
 
 /* P7 S4: a container of a struct place, by its path of field indices
  * (outermost first): a container field of the struct (n == 1) or of a
- * nested part. */
+ * nested part.  P7: a closure field too (`cl`), the struct's own or a boxed
+ * part's -- each is claimed once by a new value, as a container is. */
 #define OV_LEAF_DEPTH 4
 #define OV_MAX_LEAVES 32
-typedef struct { uint8_t n; uint8_t idx[OV_LEAF_DEPTH]; const Type *type; } OvLeaf;
+typedef struct { uint8_t n; uint8_t idx[OV_LEAF_DEPTH]; const Type *type; bool cl; } OvLeaf;
 
-static void ov_leaves_rec(const AdtDef *def, OvLeaf *cur, OvLeaf *out, uint32_t *n) {
+/* `boxes`: collect the paths of the boxed parts instead. */
+static void ov_leaves_rec(const AdtDef *def, OvLeaf *cur, OvLeaf *out, uint32_t *n, bool boxes) {
     const CtorDef *c = def->ctors[0];
     for (uint32_t fi = 0; fi < c->n_fields && *n < OV_MAX_LEAVES; fi++) {
+        if (cur->n >= OV_LEAF_DEPTH || fi > 255) continue;
+        const AdtDef *nd = ov_field_part(def, fi, 1);
+        if (nd) {
+            cur->idx[cur->n++] = (uint8_t)fi;
+            if (boxes && ov_field_boxed(def, fi)) {
+                OvLeaf l = *cur;
+                l.type = NULL;
+                l.cl = false;
+                out[(*n)++] = l;
+            }
+            ov_leaves_rec(nd, cur, out, n, boxes);
+            cur->n--;
+            continue;
+        }
         const Type *ft = c->fields[fi].full_type;
-        if (!ft || cur->n >= OV_LEAF_DEPTH || fi > 255) continue;
+        if (!ft || boxes) continue;
         OvKind k;
-        if (ov_struct_field_container(def, fi, &k)) {
+        bool cl = ov_struct_closure_field(def, fi);
+        if (cl || ov_struct_field_container(def, fi, &k)) {
             OvLeaf l = *cur;
             l.idx[l.n++] = (uint8_t)fi;
             l.type = ft;
+            l.cl = cl;
             out[(*n)++] = l;
-            continue;
-        }
-        const AdtDef *nd = ov_nested_part(ft, 1);
-        if (nd) {
-            cur->idx[cur->n++] = (uint8_t)fi;
-            ov_leaves_rec(nd, cur, out, n);
-            cur->n--;
         }
     }
 }
@@ -3997,8 +4047,25 @@ static uint32_t ov_struct_leaves(const AdtDef *def, OvLeaf *out) {
     OvLeaf cur;
     memset(&cur, 0, sizeof cur);
     uint32_t n = 0;
-    if (def) ov_leaves_rec(def, &cur, out, &n);
+    if (def) ov_leaves_rec(def, &cur, out, &n, false);
     return n;
+}
+
+/* P7: the boxed parts of struct `def`, by path, outermost first. */
+static uint32_t ov_struct_boxes(const AdtDef *def, OvLeaf *out) {
+    OvLeaf cur;
+    memset(&cur, 0, sizeof cur);
+    uint32_t n = 0;
+    if (def) ov_leaves_rec(def, &cur, out, &n, true);
+    return n;
+}
+
+/* The def that holds the last field of path `p` into `def` (each step but
+ * the last a nested part), or NULL. */
+static const AdtDef *ov_path_holder(const AdtDef *def, const OvLeaf *p) {
+    for (uint32_t i = 0; def && i + 1 < p->n; i++)
+        def = ov_field_part(def, p->idx[i], 1);
+    return (def && p->n && p->idx[p->n - 1] < def->ctors[0]->n_fields) ? def : NULL;
 }
 
 /* The leaves' paths, for code above OvLeaf's definition. */
@@ -4022,7 +4089,7 @@ static Form *ov_leaf_form(Elab *e, const AdtDef *def, const OvLeaf *l, const Sym
         Form *it[3] = { form_sym(a, sp, intern_cstr(e->st, ".")), f,
                         form_sym(a, sp, intern_cstr(e->st, fname ? fname : "?")) };
         f = form_list(a, sp, it, 3);
-        def = ov_byval_struct(def->ctors[0]->fields[l->idx[i]].full_type);
+        def = ov_field_part(def, l->idx[i], 1);   /* inline or boxed */
     }
     return f;
 }
@@ -4034,10 +4101,13 @@ static const AdtDef *ov_struct_place_type(const Type *t) {
     const CtorDef *c = def->ctors[0];
     bool any = false;
     for (uint32_t fi = 0; fi < c->n_fields; fi++) {
+        /* P7 S4: a nested struct that holds containers or closures, stored
+         * inline or boxed. */
+        if (ov_field_part(def, fi, 1)) continue;
         const Type *ft = c->fields[fi].full_type;
         if (!ft) {
             /* A scalar field carries its kind alone. */
-            if (ov_scalar_kind(c->fields[fi].kind)) continue;
+            if (ov_scalar_kind(c->fields[fi].kind) && !c->fields[fi].drop_inner_def) continue;
             return NULL;
         }
         OvKind k;
@@ -4056,9 +4126,14 @@ static const AdtDef *ov_struct_place_type(const Type *t) {
          * fn-field glue's -- closure-stored-beyond-its-let-has-no-owner --
          * and a `^copy` one is copied freely; it keeps today's behaviour.) */
         if (ov_struct_closure_field(def, fi)) continue;
-        /* P7 S4: a nested struct that holds containers. */
-        if (ov_nested_part(ft, 1)) { any = true; continue; }
         if (!ov_owns_nothing(*ft, 0)) return NULL;
+    }
+    /* At least one container, here or in a nested part: a struct of
+     * closures alone keeps today's behaviour (above). */
+    if (!any) {
+        OvLeaf ls[OV_MAX_LEAVES];
+        uint32_t n = ov_struct_leaves(def, ls);
+        for (uint32_t li = 0; li < n && !any; li++) any = !ls[li].cl;
     }
     return any ? def : NULL;
 }
@@ -4069,13 +4144,17 @@ static bool ov_struct_place_field_is_closure(const Binding *g, uint32_t fi) {
            ov_struct_closure_field(ov_byval_struct(&g->type), fi);
 }
 
-/* `(. g f)` of a closure field of struct place g: g, else NULL. */
+/* `(. g f)` of a closure field of struct place g -- or (P7) a boxed part's,
+ * `(. (. g inner) f)`: g, else NULL. */
+static const Binding *ov_struct_place_path(const Expr *x, OvLeaf *p);
 static const Binding *ov_closure_field_read(const Expr *x) {
     x = ov_peel(x);
     if (!x || x->kind != EX_GET_FIELD) return NULL;
-    const Expr *se = ov_peel(x->as.get_field_.struct_expr);
-    const Binding *sb = (se && se->kind == EX_VAR) ? se->as.var.binding : NULL;
-    return ov_struct_place_field_is_closure(sb, x->as.get_field_.field_idx) ? sb : NULL;
+    OvLeaf p;
+    const Binding *g = ov_struct_place_path(x, &p);
+    if (!g) return NULL;
+    const AdtDef *h = ov_path_holder(ov_byval_struct(&g->type), &p);
+    return (h && ov_struct_closure_field(h, p.idx[p.n - 1])) ? g : NULL;
 }
 
 /* Is field `fi` of a struct place one of its containers? */
@@ -4103,8 +4182,9 @@ static bool ov_struct_ctor_fresh(const AdtDef *def, const Expr *init) {
     for (uint32_t fi = 0; fi < c->as.call_.n_args; fi++) {
         OvKind k;
         bool cl = ov_struct_closure_field(def, fi);
-        /* P7 S4: a nested part is its own constructor over fresh containers. */
-        const AdtDef *nd = ov_nested_part(def->ctors[0]->fields[fi].full_type, 1);
+        /* P7 S4: a nested part is its own constructor over fresh containers
+         * (and closures, a boxed part's). */
+        const AdtDef *nd = ov_field_part(def, fi, 1);
         if (nd) {
             const Expr *a = ov_peel(c->as.call_.args[fi]);
             if (lt && a && a->kind == EX_VAR)
@@ -4278,6 +4358,7 @@ typedef struct {
     uint32_t       n_moved;
     Span           at;             /* where a refusal points, when deeper */
     bool           has_at;
+    char           whybuf[256];
 } OvSv;
 
 /* `x` reads the global at a path: `(. (. g f0) f1)`, into *p. */
@@ -4326,8 +4407,31 @@ static const char *ov_sv_move(OvSv *s, const Expr *pa, Span at) {
 /* The argument `a` of a constructor, at a position of type `at`: why it is
  * not one the place can own, or NULL.  `lt` is the interpreter's `let` around
  * the constructor (its arguments bound first). */
-static const char *ov_sv_arg(OvSv *s, const Expr *a, const Type *at, const Expr *lt,
-                             int depth) {
+/* P7: a closure the new value holds at a closure field (the struct's own, or
+ * a boxed part's): one of the global's own, by its path, once; or one it can
+ * own.  Why it is neither, or NULL. */
+static const char *ov_sv_closure(OvSv *s, Expr *ca, const Expr *lt) {
+    if (lt) {
+        const Expr *pv = ov_peel_fn_arg(ca);
+        for (uint32_t j = 0; pv && pv->kind == EX_VAR && j < lt->as.let_.n; j++)
+            if (lt->as.let_.bindings[j].binding == pv->as.var.binding) {
+                ca = lt->as.let_.bindings[j].init;
+                break;
+            }
+    }
+    OvLeaf p;
+    if (ov_own_path(s->g, ov_peel_fn_arg(ca), &p)) {
+        if (ov_sv_claim(s, &p)) return NULL;
+        s->at = ca->span; s->has_at = true;
+        return "one of the global's own closures, which another field already holds";
+    }
+    const char *why = ov_closure_owner_refusal(ca);
+    if (why) { s->at = ca->span; s->has_at = true; }
+    return why;
+}
+
+static const char *ov_sv_arg(OvSv *s, const Expr *a, const Type *at, const AdtDef *part,
+                             const Expr *lt, int depth) {
     if (lt) {
         const Expr *pv = ov_peel(a);
         for (uint32_t j = 0; pv && pv->kind == EX_VAR && j < lt->as.let_.n; j++)
@@ -4341,7 +4445,7 @@ static const char *ov_sv_arg(OvSv *s, const Expr *a, const Type *at, const Expr 
                  !pa->as.var.binding->is_global && !pa->as.var.binding->is_param &&
                  !pa->as.var.binding->is_borrow;
     OvLeaf p;
-    if (ov_is_container(at)) {
+    if (!part && at && ov_is_container(at)) {
         if (ov_fresh(a, 0)) return NULL;
         if (ov_own_path(s->g, a, &p)) {
             if (ov_sv_claim(s, &p)) return NULL;
@@ -4358,7 +4462,7 @@ static const char *ov_sv_arg(OvSv *s, const Expr *a, const Type *at, const Expr 
         return "one it can own: a fresh container, a local (moved), or one of the "
                "global's own fields";
     }
-    const AdtDef *nd = ov_nested_part(at, 1);
+    const AdtDef *nd = part;
     if (!nd || depth > 4) {
         s->at = a->span; s->has_at = true;
         return "one it can own";
@@ -4376,8 +4480,19 @@ static const char *ov_sv_arg(OvSv *s, const Expr *a, const Type *at, const Expr 
         for (uint32_t fi = 0; fi < cc->as.call_.n_args; fi++) {
             OvKind k;
             const Type *ft = nd->ctors[0]->fields[fi].full_type;
-            if (!ov_struct_field_container(nd, fi, &k) && !ov_nested_part(ft, 1)) continue;
-            const char *why = ov_sv_arg(s, cc->as.call_.args[fi], ft, nlt, depth + 1);
+            /* P7: a boxed part's closure. */
+            if (ov_struct_closure_field(nd, fi)) {
+                const char *why = ov_sv_closure(s, cc->as.call_.args[fi], nlt);
+                if (!why) continue;
+                const char *cfn = nd->ctors[0]->fields[fi].name;
+                snprintf(s->whybuf, sizeof s->whybuf,
+                         "a struct whose field '%s' is a closure it can own, but %s",
+                         cfn ? cfn : "?", why);
+                return s->whybuf;
+            }
+            const AdtDef *fp = ov_field_part(nd, fi, 1);
+            if (!ov_struct_field_container(nd, fi, &k) && !fp) continue;
+            const char *why = ov_sv_arg(s, cc->as.call_.args[fi], ft, fp, nlt, depth + 1);
             if (why) return why;
         }
         return NULL;
@@ -4430,7 +4545,6 @@ static bool ov_struct_place_value_ok(const Binding *g, const Expr *value) {
     }
     /* Each container the new value holds is in one field only: the free
      * frees each field of the old value that the new one does not hold. */
-    uint64_t own_fields = 0;
     OvSv sv;
     memset(&sv, 0, sizeof sv);
     sv.g = g;
@@ -4439,36 +4553,14 @@ static bool ov_struct_place_value_ok(const Binding *g, const Expr *value) {
     for (uint32_t fi = 0; fi < c->as.call_.n_args; fi++) {
         OvKind k;
         const char *fname = def->ctors[0]->fields[fi].name ? def->ctors[0]->fields[fi].name : "?";
-        /* P7 S3: a closure field -- one of the global's own (each once), or
-         * a closure it can own. */
+        /* P7 S3: a closure field -- one of the global's own (each once, at
+         * any depth), or a closure it can own. */
         if (ov_struct_closure_field(def, fi)) {
-            Expr *ca = c->as.call_.args[fi];
-            if (lt) {
-                const Expr *pv = ov_peel_fn_arg(ca);
-                for (uint32_t j = 0; pv && pv->kind == EX_VAR && j < lt->as.let_.n; j++)
-                    if (lt->as.let_.bindings[j].binding == pv->as.var.binding) {
-                        ca = lt->as.let_.bindings[j].init;
-                        break;
-                    }
-            }
-            const Expr *pc = ov_peel_fn_arg(ca);
-            const char *why = NULL;
-            if (pc && pc->kind == EX_GET_FIELD) {
-                const Expr *se = ov_peel(pc->as.get_field_.struct_expr);
-                if (se && se->kind == EX_VAR && se->as.var.binding == g) {
-                    uint32_t gf = pc->as.get_field_.field_idx;
-                    if (gf < 64 && !(own_fields & ((uint64_t)1 << gf))) {
-                        own_fields |= (uint64_t)1 << gf;
-                        continue;
-                    }
-                    why = "one of the global's own closures, which another field "
-                          "already holds";
-                }
-            }
-            if (!why) why = ov_closure_owner_refusal(ca);
+            const char *why = ov_sv_closure(&sv, c->as.call_.args[fi], lt);
             if (!why) continue;
             experiment_warn_if_used("owned-containers");
-            diag_emit_with_code(DIAG_ERROR, ca->span, TUR_E0719_OWN_ARG_NOT_AN_OWNER,
+            diag_emit_with_code(DIAG_ERROR, sv.has_at ? sv.at : c->as.call_.args[fi]->span,
+                                TUR_E0719_OWN_ARG_NOT_AN_OWNER,
                                 "'%s' is a `^mut` global that owns the closures in its "
                                 "fields -- `set!` frees the ones the new value does not "
                                 "hold -- so field '%s' of its new value must be a closure "
@@ -4476,10 +4568,12 @@ static bool ov_struct_place_value_ok(const Binding *g, const Expr *value) {
                                 gn, fname, why);
             return false;
         }
-        /* P7 S4: a container field, or a nested part, checked by path. */
+        /* P7 S4: a container field, or a nested part (inline or boxed),
+         * checked by path. */
         const Type *ft = def->ctors[0]->fields[fi].full_type;
-        if (!ov_struct_field_container(def, fi, &k) && !ov_nested_part(ft, 1)) continue;
-        const char *why = ov_sv_arg(&sv, c->as.call_.args[fi], ft, lt, 0);
+        const AdtDef *fp = ov_field_part(def, fi, 1);
+        if (!ov_struct_field_container(def, fi, &k) && !fp) continue;
+        const char *why = ov_sv_arg(&sv, c->as.call_.args[fi], ft, fp, lt, 0);
         if (!why) continue;
         experiment_warn_if_used("owned-containers");
         diag_emit_with_code(DIAG_ERROR, sv.has_at ? sv.at : c->as.call_.args[fi]->span,
@@ -4550,12 +4644,17 @@ static Form *ov_struct_place_rewrite_set(Elab *e, const Form *call, const Bindin
     const AdtDef *def = ov_byval_struct(&b->type);
     const CtorDef *c = def->ctors[0];
     /* P7 S4: the containers are the struct's leaves -- its container fields
-     * and those of its nested parts, each read by its path. */
-    OvLeaf leaves[OV_MAX_LEAVES];
-    uint32_t nc = ov_struct_leaves(def, leaves), ncl = 0;
-    for (uint32_t fi = 0; fi < c->n_fields; fi++)
-        if (ov_struct_place_field_is_closure(b, fi)) ncl++;
-    Form **binds = (Form **)arena_alloc(a, (2 + 4 * (nc + ncl)) * sizeof(Form *));
+     * and those of its nested parts, each read by its path.  P7: so are its
+     * closures, its own and its boxed parts', and the boxes. */
+    (void)c;
+    OvLeaf all[OV_MAX_LEAVES], leaves[OV_MAX_LEAVES], cls[OV_MAX_LEAVES], boxes[OV_MAX_LEAVES];
+    uint32_t na = ov_struct_leaves(def, all), nc = 0, ncl = 0;
+    for (uint32_t li = 0; li < na; li++) {
+        if (all[li].cl) cls[ncl++] = all[li];
+        else leaves[nc++] = all[li];
+    }
+    uint32_t nbx = ov_struct_boxes(def, boxes);
+    Form **binds = (Form **)arena_alloc(a, (2 + 4 * (nc + ncl + nbx)) * sizeof(Form *));
     /* P7 S3: each closure field the new value lets go of goes to the place,
      * which drops it now or once no use of the global is running:
      * `(when __ov_dead_i (tur-owned-place-replace ID __ov_old_i 1))`. */
@@ -4571,31 +4670,23 @@ static Form *ov_struct_place_rewrite_set(Elab *e, const Form *call, const Bindin
     }
     binds[nb++] = form_sym(a, sp, intern_cstr(e->st, "__ov_place_new"));
     binds[nb++] = nv;
-    Form **free_i = (Form **)arena_alloc(a, (nc + 2) * sizeof(Form *));
+    Form **free_i = (Form **)arena_alloc(a, (nc + nbx + 2) * sizeof(Form *));
     uint32_t nf = 0;
     free_i[nf++] = form_sym(a, sp, intern_cstr(e->st, "do"));
     const Symbol *newsym = intern_cstr(e->st, "__ov_place_new");
-    for (uint32_t fi = 0; fi < c->n_fields; fi++) {
-        if (!ov_struct_place_field_is_closure(b, fi)) continue;
+    for (uint32_t li = 0; li < ncl; li++) {
         char oldn[32], deadn[32];
-        snprintf(oldn, sizeof oldn, "__ov_old_%u", (unsigned)fi);
-        snprintf(deadn, sizeof deadn, "__ov_dead_%u", (unsigned)fi);
-        Form *rd_i[3] = { form_sym(a, sp, intern_cstr(e->st, ".")),
-                          form_sym(a, sp, b->name),
-                          form_sym(a, sp, intern_cstr(e->st, c->fields[fi].name)) };
+        snprintf(oldn, sizeof oldn, "__ov_old_%u", (unsigned)li);
+        snprintf(deadn, sizeof deadn, "__ov_dead_%u", (unsigned)li);
         binds[nb++] = form_sym(a, sp, intern_cstr(e->st, oldn));
-        binds[nb++] = form_list(a, sp, rd_i, 3);
+        binds[nb++] = ov_leaf_form(e, def, &cls[li], b->name, sp);
         Form **cmps = (Form **)arena_alloc(a, (ncl + 1) * sizeof(Form *));
         uint32_t ncmp = 0;
         cmps[ncmp++] = form_sym(a, sp, intern_cstr(e->st, "or"));
-        for (uint32_t fj = 0; fj < c->n_fields; fj++) {
-            if (!ov_struct_place_field_is_closure(b, fj)) continue;
-            Form *nr_i[3] = { form_sym(a, sp, intern_cstr(e->st, ".")),
-                              form_sym(a, sp, (Symbol *)newsym),
-                              form_sym(a, sp, intern_cstr(e->st, c->fields[fj].name)) };
+        for (uint32_t lj = 0; lj < ncl; lj++) {
             Form *same_i[3] = { form_sym(a, sp, intern_cstr(e->st, "tur-owned-same?")),
                                 form_sym(a, sp, intern_cstr(e->st, oldn)),
-                                form_list(a, sp, nr_i, 3) };
+                                ov_leaf_form(e, def, &cls[lj], newsym, sp) };
             cmps[ncmp++] = form_list(a, sp, same_i, 3);
         }
         Form *shared = ncmp == 2 ? cmps[1] : form_list(a, sp, cmps, ncmp);
@@ -4645,6 +4736,45 @@ static Form *ov_struct_place_rewrite_set(Elab *e, const Form *call, const Bindin
                                          ov_type_elem_closures(leaves[li].type),
                                          ov_elem_desc(leaves[li].type),
                                          ov_mm_boxed_vals(leaves[li].type), sp) };
+        free_i[nf++] = form_list(a, sp, when_i, 3);
+    }
+    /* P7: each box of a boxed part the new value does not hold.  A
+     * constructor boxes the part it is handed afresh, but a rebuild may hand
+     * the old struct back whole.  The box's word is the field's own
+     * (`tur-owned-box-word` folds to it), read before the store; what was in
+     * the box is the leaves' business above. */
+    for (uint32_t bi = 0; bi < nbx; bi++) {
+        char oldn[32], deadn[32];
+        snprintf(oldn, sizeof oldn, "__ov_old_b%u", (unsigned)bi);
+        snprintf(deadn, sizeof deadn, "__ov_dead_b%u", (unsigned)bi);
+        Form *ow_b[2] = { form_sym(a, sp, intern_cstr(e->st, "&")),
+                          ov_leaf_form(e, def, &boxes[bi], b->name, sp) };
+        Form *ow_i[2] = { form_sym(a, sp, intern_cstr(e->st, "tur-owned-box-word")),
+                          form_list(a, sp, ow_b, 2) };
+        binds[nb++] = form_sym(a, sp, intern_cstr(e->st, oldn));
+        binds[nb++] = form_list(a, sp, ow_i, 2);
+        Form **cmps = (Form **)arena_alloc(a, (nbx + 1) * sizeof(Form *));
+        uint32_t ncmp = 0;
+        cmps[ncmp++] = form_sym(a, sp, intern_cstr(e->st, "or"));
+        for (uint32_t bj = 0; bj < nbx; bj++) {
+            Form *nw_b[2] = { form_sym(a, sp, intern_cstr(e->st, "&")),
+                              ov_leaf_form(e, def, &boxes[bj], newsym, sp) };
+            Form *nw_i[2] = { form_sym(a, sp, intern_cstr(e->st, "tur-owned-box-word")),
+                              form_list(a, sp, nw_b, 2) };
+            Form *same_i[3] = { form_sym(a, sp, intern_cstr(e->st, "tur-owned-same?")),
+                                form_sym(a, sp, intern_cstr(e->st, oldn)),
+                                form_list(a, sp, nw_i, 2) };
+            cmps[ncmp++] = form_list(a, sp, same_i, 3);
+        }
+        Form *shared = ncmp == 2 ? cmps[1] : form_list(a, sp, cmps, ncmp);
+        Form *not_i[2] = { form_sym(a, sp, intern_cstr(e->st, "not")), shared };
+        binds[nb++] = form_sym(a, sp, intern_cstr(e->st, deadn));
+        binds[nb++] = form_list(a, sp, not_i, 2);
+        Form *rel_i[2] = { form_sym(a, sp, intern_cstr(e->st, "tur-owned-box-release")),
+                           form_sym(a, sp, intern_cstr(e->st, oldn)) };
+        Form *when_i[3] = { form_sym(a, sp, intern_cstr(e->st, "when")),
+                            form_sym(a, sp, intern_cstr(e->st, deadn)),
+                            form_list(a, sp, rel_i, 2) };
         free_i[nf++] = form_list(a, sp, when_i, 3);
     }
     free_i[nf++] = form_int(a, sp, 0);
@@ -4754,7 +4884,11 @@ static bool ov_struct_place_field_named(const Binding *g, const char *name) {
  * part -- `(. (. g inner) items)`, `(.items (.inner g))`: the place, with
  * the container's type in *t.  Two steps or more (one is the field case of
  * ov_form_container_place). */
-static Binding *ov_form_struct_leaf(Elab *e, const Form *f, const Type **t) {
+/* A Form that reads field `*fi` of `*holder` through a struct place's
+ * nested parts (inline or boxed) -- `(. (. g a) b)`, `(.b (.a g))`, `*n`
+ * steps: the place, or NULL. */
+static Binding *ov_form_place_field(Elab *e, const Form *f, const AdtDef **holder,
+                                    uint32_t *fi_out, uint32_t *n_out) {
     const char *names[OV_LEAF_DEPTH + 1];
     uint32_t n = 0;
     for (int guard = 0; guard < 16; guard++) {
@@ -4778,25 +4912,39 @@ static Binding *ov_form_struct_leaf(Elab *e, const Form *f, const Type **t) {
             return NULL;
         f = f->as.list.items[1];
     }
-    if (n < 2 || !f || f->tag != F_SYM) return NULL;
+    if (n < 1 || !f || f->tag != F_SYM) return NULL;
     Binding *b = scope_lookup(e->scope, f->as.sym);
     if (!b || b->owned_place_kind != OV_STRUCT_PLACE) return NULL;
     const AdtDef *d = ov_byval_struct(&b->type);
-    const Type *ft = NULL;
     for (int i = (int)n - 1; i >= 0; i--) {
         if (!d) return NULL;
-        ft = NULL;
+        int64_t hit = -1;
         for (uint32_t fi = 0; fi < d->ctors[0]->n_fields; fi++)
             if (d->ctors[0]->fields[fi].name && strcmp(d->ctors[0]->fields[fi].name, names[i]) == 0)
-                ft = d->ctors[0]->fields[fi].full_type;
-        if (!ft) return NULL;
-        if (i > 0) d = ov_nested_part(ft, 1);
+                hit = fi;
+        if (hit < 0) return NULL;
+        if (i == 0) {
+            *holder = d;
+            *fi_out = (uint32_t)hit;
+            *n_out = n;
+            return b;
+        }
+        d = ov_field_part(d, (uint32_t)hit, 1);
     }
+    return NULL;
+}
+
+static Binding *ov_form_struct_leaf(Elab *e, const Form *f, const Type **t) {
+    const AdtDef *hd = NULL;
+    uint32_t hfi = 0, hn = 0;
+    Binding *pb = ov_form_place_field(e, f, &hd, &hfi, &hn);
+    if (!pb || hn < 2) return NULL;
+    const Type *ft = hd->ctors[0]->fields[hfi].full_type;
     OvKind k;
     bool cl;
     if (!ft || !ov_drop_eligible(ft, &k, &cl)) return NULL;
     if (t) *t = ft;
-    return b;
+    return pb;
 }
 
 /* The container place a Form names: the bare symbol, `(:: g T)`, or a
@@ -4880,33 +5028,13 @@ static bool ov_form_closures(Elab *e, const Form *f) {
     return false;
 }
 
-/* P7 S3: `(. g f)` / `(.f g)` naming a closure field of struct place g. */
+/* P7 S3: `(. g f)` / `(.f g)` naming a closure field of struct place g --
+ * or (P7) a boxed part's, `(. (. g inner) f)`. */
 static Binding *ov_form_closure_field_place(Elab *e, const Form *f) {
-    while (f && f->tag == F_LIST && f->as.list.len == 3 && f->as.list.items[0] &&
-           f->as.list.items[0]->tag == F_SYM && f->as.list.items[0]->as.sym == e->sym_ascribe)
-        f = f->as.list.items[1];
-    if (!f || f->tag != F_LIST || f->as.list.len < 2 || !f->as.list.items[0] ||
-        f->as.list.items[0]->tag != F_SYM || !f->as.list.items[0]->as.sym)
-        return NULL;
-    const char *h = f->as.list.items[0]->as.sym->name;
-    const Form *sv = NULL;
-    const char *fname = NULL;
-    if (strcmp(h, ".") == 0 && f->as.list.len == 3 && f->as.list.items[2] &&
-        f->as.list.items[2]->tag == F_SYM && f->as.list.items[2]->as.sym) {
-        sv = f->as.list.items[1];
-        fname = f->as.list.items[2]->as.sym->name;
-    } else if (h[0] == '.' && h[1] && f->as.list.len == 2) {
-        sv = f->as.list.items[1];
-        fname = h + 1;
-    }
-    if (!sv || sv->tag != F_SYM || !fname) return NULL;
-    Binding *b = scope_lookup(e->scope, sv->as.sym);
-    if (!b || b->owned_place_kind != OV_STRUCT_PLACE) return NULL;
-    const AdtDef *def = ov_byval_struct(&b->type);
-    for (uint32_t fi = 0; def && fi < def->ctors[0]->n_fields; fi++)
-        if (def->ctors[0]->fields[fi].name && strcmp(def->ctors[0]->fields[fi].name, fname) == 0)
-            return ov_struct_closure_field(def, fi) ? b : NULL;
-    return NULL;
+    const AdtDef *hd = NULL;
+    uint32_t hfi = 0, hn = 0;
+    Binding *b = ov_form_place_field(e, f, &hd, &hfi, &hn);
+    return (b && ov_struct_closure_field(hd, hfi)) ? b : NULL;
 }
 
 /* P7 N: does the place container Form `f` names own containers (freed with
@@ -5152,7 +5280,7 @@ static const Binding *ov_struct_place_leaf(const Expr *x) {
     OvLeaf ls[OV_MAX_LEAVES];
     uint32_t n = ov_struct_leaves(ov_byval_struct(&g->type), ls);
     for (uint32_t li = 0; li < n; li++)
-        if (ls[li].n == p.n && memcmp(ls[li].idx, p.idx, p.n) == 0) return g;
+        if (!ls[li].cl && ls[li].n == p.n && memcmp(ls[li].idx, p.idx, p.n) == 0) return g;
     return NULL;
 }
 
@@ -5164,9 +5292,9 @@ static const Binding *ov_struct_place_part(const Expr *x) {
     const AdtDef *d = g ? ov_byval_struct(&g->type) : NULL;
     for (uint32_t i = 0; d && i < p.n; i++) {
         if (p.idx[i] >= d->ctors[0]->n_fields) return NULL;
-        const Type *ft = d->ctors[0]->fields[p.idx[i]].full_type;
-        if (i + 1 == p.n) return ov_nested_part(ft, 1) ? g : NULL;
-        d = ov_byval_struct(ft);
+        const AdtDef *nd = ov_field_part(d, p.idx[i], 1);   /* inline or boxed */
+        if (i + 1 == p.n) return nd ? g : NULL;
+        d = nd;
     }
     return NULL;
 }
@@ -5261,6 +5389,8 @@ static void ov_gp_walk_struct_arg(OvGp *w, const Expr *ak) {
     if (ov_gp_struct_field_read(w, ak)) return;
     const Expr *pk = ov_peel(ak);
     if (pk && pk->kind == EX_LET) pk = ov_peel(pk->as.let_.body);
+    /* (a boxed part's constructor too: ov_nested_part takes a struct of
+     * closures by its type) */
     if (pk && pk->kind == EX_CALL && pk->as.call_.ctor && ov_nested_part(&pk->type, 1)) {
         ov_gp_walk_struct_value(w, ak);
         return;
@@ -5322,8 +5452,8 @@ static void ov_gp_walk(OvGp *w, const Expr *x, bool value_free) {
                     if (!value_free)
                         ov_place_note_keep((Binding *)pg, x->span,
                                            "hands on a nested struct of it, which holds "
-                                           "its containers -- read what you need through "
-                                           "it, `(. (. g inner) items)`");
+                                           "its containers or closures -- read what you "
+                                           "need through it, `(. (. g inner) items)`");
                     return;
                 }
             }
@@ -5376,6 +5506,9 @@ static void ov_gp_walk(OvGp *w, const Expr *x, bool value_free) {
         case EX_CALL: {
             const Binding *fb = (!x->as.call_.fn_expr && call_dispatch_is_static(x))
                                     ? x->as.call_.fn_binding : NULL;
+            /* P7: a struct place's `set!` reads a boxed part's word -- an
+             * address, not a holder of what is in the box. */
+            if (ov_fn_name(fb) && strcmp(ov_fn_name(fb), "tur-owned-box-word") == 0) return;
             /* A closure `vec-set!` overwrites, or `vec-drop-last!` removes,
              * from a global's Vec: the place frees it -- now, or once no
              * call through the Vec is running (bit 3 of the helpers'

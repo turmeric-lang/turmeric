@@ -4464,6 +4464,8 @@
     {"tur-owned-place-enter", "tur-owned-place-enter -- internal: a call through place id starts."},
     {"tur-owned-place-leave", "tur-owned-place-leave -- internal: a call through place id ends."},
     {"tur-owned-same?", "tur-owned-same? -- internal (P7): do two values hold the same word (a struct place keeps a container its new value shares)?"},
+    {"tur-owned-box-word", "tur-owned-box-word -- internal (P7): the word of a boxed struct field, `(& (. g inner))` -- folded by the compiled backend; 0 elsewhere."},
+    {"tur-owned-box-release", "tur-owned-box-release -- internal (P7): free the box of a boxed struct field a struct place's set! let go of (what was in it is freed by path)."},
     {"tur-owned-place-state", "tur-owned-place-state -- internal (P7): what a container place does with the one a set! replaced: 0 keep, 1 free now, 2 park."},
     {"tur-owned-place-park", "tur-owned-place-park -- internal (P7): park a thunk that frees a replaced container until the place's count is zero."},
     {"tur-owned-place-replace", "tur-owned-place-replace -- internal: place id was given a new value; old is the one it held."},

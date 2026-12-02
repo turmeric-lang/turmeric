@@ -11937,6 +11937,53 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                 return strdup(wide ? "INT64_C(1)" : "INT64_C(0)");
             }
 
+            /* owned-containers-plan P7: `(tur-owned-box-word (& (. v f)))`
+             * reads the word of field f, a nested struct stored boxed (it
+             * needs drop glue: drop_inner_def, no full_type) -- the box's
+             * address, which a struct place's `set!` frees when the new
+             * value does not hold it.  A plain read of the field derefs the
+             * box (the copy a binder takes); `&` of it is the slot.  Only a
+             * field of a variable is folded; anything else is 0, which
+             * frees nothing.  The pure-Turmeric fallback body (0) covers the
+             * interpreter, which keeps no boxes. */
+            if (fn_binding && fn_binding->name && fn_binding->name->name &&
+                strcmp(fn_binding->name->name, "tur-owned-box-word") == 0 &&
+                e->as.call_.n_args == 1) {
+                const Expr *bw = e->as.call_.args[0];
+                while (bw && bw->kind == EX_ASCRIBE) bw = bw->as.ascribe_.inner;
+                const Expr *gf = (bw && bw->kind == EX_BORROW_IMMUT) ? bw->as.borrow_immut_.expr
+                                                                     : NULL;
+                while (gf && gf->kind == EX_ASCRIBE) gf = gf->as.ascribe_.inner;
+                const Expr *sv = (gf && gf->kind == EX_GET_FIELD) ? gf->as.get_field_.struct_expr
+                                                                 : NULL;
+                while (sv && sv->kind == EX_ASCRIBE) sv = sv->as.ascribe_.inner;
+                /* The struct the field is read out of: a variable, or a
+                 * field of one (a nested part inline, or boxed -- read
+                 * through its deref). */
+                const Expr *root = sv;
+                while (root && root->kind == EX_GET_FIELD) {
+                    root = root->as.get_field_.struct_expr;
+                    while (root && root->kind == EX_ASCRIBE) root = root->as.ascribe_.inner;
+                }
+                Type st = sv ? emit_resolve_type(ctx, sv->type) : (Type){0};
+                const AdtDef *sd = st.kind == TY_ADT ? st.as.adt_.def : NULL;
+                uint32_t fi = gf ? gf->as.get_field_.field_idx : UINT32_MAX;
+                bool boxed = sd && sd->n_ctors == 1 && sd->ctors[0] &&
+                             fi < sd->ctors[0]->n_fields &&
+                             sd->ctors[0]->fields[fi].drop_inner_def &&
+                             !sd->ctors[0]->fields[fi].full_type;
+                if (!boxed || !root || root->kind != EX_VAR)
+                    return strdup("INT64_C(0)");
+                char *slot = emit_value(ctx, body, bw);
+                Buf wb; buf_init(&wb);
+                buf_printf(&wb, "(int64_t)(*(int64_t *)(%s))", slot);
+                buf_putc(&wb, '\0');
+                free(slot);
+                char *r = strdup(wb.data);
+                buf_free(&wb);
+                return r;
+            }
+
             /* collections-cannot-hold-rc-values (map side, step c):
              * `(tur-rc-value? x)` is the refcount-side twin of
              * `tur-wide-byval?` -- it folds to 1 when the argument's

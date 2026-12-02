@@ -1,0 +1,84 @@
+;; owned-containers-plan P7 (--enable=owned-containers): a struct global
+;; whose nested struct holds a closure beside its Vec.  Such a struct needs
+;; drop glue, so it is stored boxed: the field holds the box's address, a
+;; read of the field copies the struct out, and a constructor boxes the
+;; struct it is handed afresh (closure-struct-field-boxed-reads-as-int).
+;; The place owns the box as it owns the containers and closures in it: a
+;; `set!` frees each closure and container the new value does not hold, by
+;; its path, `(. (. world inner) on-tick)`, and each box it does not hold --
+;; a rebuild may hand the old struct back whole, which keeps them all.
+;;
+;; A call through a boxed part's closure is counted, as one through a field
+;; of the struct is, so `restart` -- which replaces the whole world while it
+;; runs -- has its own closure freed once the call through it returns.
+;; Hooks nest a second box inside the first.
+;;
+;; Leak-checked: flag off, every replaced box, Vec and closure leaks (472 B
+;; in 22 allocations).
+
+(defstruct Hooks [on-a : (fn [int] int) on-b : (fn [int] int)])
+(defstruct Inner [items : (Vec int) on-tick : (fn [int] int) hooks : Hooks])
+(defstruct World [inner : Inner n : int log : (Vec int) spare : Hooks])
+
+(defn adder [k : int] : (fn [int] int) (fn [x : int] : int (+ x k)))
+(defn scaler [k : int] : (fn [int] int) (fn [x : int] : int (* x k)))
+
+(def ^mut world : World
+  (World (Inner (vec-new) (adder 1) (Hooks (adder 10) (scaler 2))) 0 (vec-new)
+         (Hooks (scaler 3) (adder 100))))
+
+;; A rebuild that hands the old world back whole once n reaches 2.
+(defn bump [w : &World] : World
+  (if (> (. @w n) 1)
+    @w
+    (World (. @w inner) (+ (. @w n) 1) (. @w log) (. @w spare))))
+
+;; A rebuild that keeps the inner closures but gives it a fresh Vec.
+(defn reset-items [w : &World] : World
+  (World (Inner (vec-new) (. (. @w inner) on-tick) (. (. @w inner) hooks))
+         (. @w n) (. @w log) (. @w spare)))
+
+;; A rebuild that swaps the inner hooks with the spare ones.
+(defn swap-hooks [w : &World] : World
+  (World (Inner (. (. @w inner) items) (. (. @w inner) on-tick) (. @w spare))
+         (+ (. @w n) 1) (. @w log) (. (. @w inner) hooks)))
+
+;; Lent by reference: reads through the boxes.
+(defn total [w : &World] : int
+  ((. (. @w inner) on-tick) (vec-len (. (. @w inner) items))))
+
+;; A closure that replaces the whole world while it runs.
+(defn restart [x : int] : int
+  (set! world (World (Inner (vec-new) (scaler 5) (Hooks (adder 1) (adder 2))) 7
+                     (vec-new) (Hooks (adder 3) (adder 4))))
+  (+ x 1000))
+
+(defn tick [x : int] : int ((. (. world inner) on-tick) x))
+(defn hook-a [x : int] : int ((. (. (. world inner) hooks) on-a) x))
+
+(defn main [] : int
+  (vec-push! (. (. world inner) items) 5)
+  (println (tick 1))                                ; 2
+  (println (hook-a 1))                              ; 11
+  (set! world (bump (& world)))
+  (set! world (bump (& world)))
+  (set! world (bump (& world)))
+  (set! world (bump (& world)))
+  (println (. world n))                             ; 2
+  (println (vec-len (. (. world inner) items)))     ; 1
+  (set! world (reset-items (& world)))
+  (println (vec-len (. (. world inner) items)))     ; 0
+  (vec-push! (. (. world inner) items) 1)
+  (vec-push! (. (. world inner) items) 2)
+  (vec-push! (. world log) 3)
+  (println (total (& world)))                       ; 3
+  (set! world (swap-hooks (& world)))
+  (println (hook-a 1))                              ; 3
+  (println ((. (. world spare) on-b) 1))            ; 2
+  (set! world (World (Inner (vec-new) restart (Hooks (adder 20) (adder 30))) 4
+                     (vec-new) (Hooks (adder 40) (adder 50))))
+  (println (tick 1))                                ; 1001
+  (println (tick 3))                                ; 15
+  (println (hook-a 1))                              ; 2
+  (println (. world n))                             ; 7
+  0)
