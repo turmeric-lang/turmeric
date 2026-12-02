@@ -2232,7 +2232,10 @@ void elab_set_rc_release(Arena *arena, Expr *body, Binding *binding) {
             Expr *inner = v;
             while (inner && inner->kind == EX_ASCRIBE)
                 inner = inner->as.ascribe_.inner;
-            if (inner && inner->kind == EX_GET_FIELD && inner->type.kind == TY_RC) {
+            /* rc-global-read-moves-out-of-the-global: an rc global or borrow
+             * is not moved out of either -- it keeps its count. */
+            if (inner && ((inner->kind == EX_GET_FIELD && inner->type.kind == TY_RC) ||
+                          elab_rc_shared_view_var(inner))) {
                 Expr *clone = expr_new(arena, EX_RC_CLONE, v->type, v->span);
                 clone->as.rc_clone_.expr = v;
                 clone->as.rc_clone_.elide = false;

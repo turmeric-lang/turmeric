@@ -34,6 +34,13 @@ sentence above does not cover them. If you touch this file, check
 `ls docs/reported/` against it -- an index that silently omits a quarter of the
 directory is worse for triage than no index.
 
+## Found scoping owned-containers-plan P7, an rc field in a struct global (filed 2026-12-02)
+
+| Report | Severity | One line |
+| --- | --- | --- |
+| [rc-param-handed-back-or-kept-from-a-global](rc-param-handed-back-or-kept-from-a-global.md) | high (heap-use-after-free, default build) | A callee that hands back (`(defn id [x : rc<T>] : rc<T> x)`) or `let`-binds its `rc` parameter, passed an rc global, releases the global's own count: the convention moves an `rc` argument in and never releases it in the callee, and a global has no count to hand over. The same convention leaks a count per call into a read-only callee. Fix direction: the callee releases what it does not hand on, and a caller clones a shared view it passes. |
+| ~~[rc-global-read-moves-out-of-the-global](../archive/rc-global-read-moves-out-of-the-global.md)~~ | high (heap-use-after-free, default build) | **RESOLVED 2026-12-02** (archived): `(let [x g]` of an rc global moved out of the global and a getter returning `g` or `(.f g)` handed out a count nobody took; a shared view becoming an owner now takes one (`elab_clone_shared_rc`), and a use of a global no longer moves it (a second use was TUR-E0005). Pinned by `rc-global-read-cloned` (leak-checked). |
+
 ## Found executing owned-containers-plan P7 N, containers of containers (filed 2026-12-02)
 
 | Report | Severity | One line |

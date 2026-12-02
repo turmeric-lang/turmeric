@@ -426,6 +426,65 @@ Expr *elab_clone_shared_spine(Elab *e, Expr *v) {
     return let;
 }
 
+/* rc-global-read-moves-out-of-the-global: an `rc` handle read out of a shared
+ * view -- a global, a `^borrow`, a binder of one, or a field of one -- holds
+ * no count of its own: the view's owner releases it.  Where it becomes an
+ * owner (a let-local, a function's result, a `return`) it takes a +1, so the
+ * owner's release balances.  Before this a `(let [x g])` of an rc global
+ * MOVED out of the global -- the let's auto-drop released the global's own
+ * count, and the next read of the global was a use-after-free -- and
+ * `(defn get [] : rc<T> g)` handed its caller a count nobody had taken.
+ *
+ * Every value position is followed (if / match / do / let), as for a
+ * product.  `field_left` leaves a let-init that IS a field read to the
+ * rc-field-read-into-var-double-free loop in elab_let, which clones it unless
+ * the field is moved out explicitly. */
+Expr *elab_clone_shared_rc(Elab *e, Expr *v, bool field_left) {
+    if (!v || v->type.kind != TY_RC) return v;
+    switch (v->kind) {
+        case EX_IF:
+            v->as.if_.then_ = elab_clone_shared_rc(e, v->as.if_.then_, false);
+            if (v->as.if_.else_or_null)
+                v->as.if_.else_or_null =
+                    elab_clone_shared_rc(e, v->as.if_.else_or_null, false);
+            return v;
+        case EX_MATCH:
+            for (uint32_t i = 0; i < v->as.match_.n_arms; i++)
+                v->as.match_.arms[i].body =
+                    elab_clone_shared_rc(e, v->as.match_.arms[i].body, false);
+            return v;
+        case EX_DO:
+            if (v->as.do_.n > 0)
+                v->as.do_.items[v->as.do_.n - 1] =
+                    elab_clone_shared_rc(e, v->as.do_.items[v->as.do_.n - 1], false);
+            return v;
+        case EX_LET:
+        case EX_LETREC:
+            v->as.let_.body = elab_clone_shared_rc(e, v->as.let_.body, false);
+            return v;
+        default: {
+            const Expr *x = v;
+            while (x && x->kind == EX_ASCRIBE) x = x->as.ascribe_.inner;
+            if (!x || (field_left && x->kind == EX_GET_FIELD)) return v;
+            if (x->kind != EX_VAR && x->kind != EX_GET_FIELD) return v;
+            if (!elab_expr_is_shared_view(x)) return v;
+            Expr *cl = expr_new(e->arena, EX_RC_CLONE, v->type, v->span);
+            cl->as.rc_clone_.expr = v;
+            cl->as.rc_clone_.elide = false;
+            return cl;
+        }
+    }
+}
+
+/* A read of an rc-typed shared-view binding -- one elab_clone_shared_rc
+ * clones where it becomes an owner, so it is not moved out. */
+bool elab_rc_shared_view_var(const Expr *x) {
+    while (x && x->kind == EX_ASCRIBE) x = x->as.ascribe_.inner;
+    if (!x || x->kind != EX_VAR || x->type.kind != TY_RC) return false;
+    const Binding *b = x->as.var.binding;
+    return b && (b->is_global || b->is_borrow || b->shared_view);
+}
+
 /* The first value position of `v` that produces a shared view, or NULL.  (The
  * ref-field question: a `ref` cannot be cloned, so a value that may hold one
  * it does not own must leave that field to its owner.) */
@@ -459,6 +518,8 @@ static const Expr *elab_shared_view_leaf(const Expr *v) {
  * a borrow". */
 Expr *elab_own_byval_copy(Elab *e, Expr *v, Binding *local) {
     if (!v) return v;
+    /* rc-global-read-moves-out-of-the-global: the bare-handle twin. */
+    if (v->type.kind == TY_RC) return elab_clone_shared_rc(e, v, local != NULL);
     if (elab_byval_product_with(v->type, TY_REF) ||
         elab_byval_product_with(v->type, TY_LREF)) {
         const Expr *leaf = elab_shared_view_leaf(v);
@@ -4560,8 +4621,11 @@ Expr *elab_let(Elab *e, const Form *call) {
             }
         }
 
-        /* Phase 11: Move tracking - if init is a CK_MOVE binding reference, poison it */
-        if (init->kind == EX_VAR && type_is_move(init->as.var.binding->type)) {
+        /* Phase 11: Move tracking - if init is a CK_MOVE binding reference, poison it.
+         * rc-global-read-moves-out-of-the-global: not an rc global or
+         * borrow -- the local takes a count of its own (elab_own_byval_copy). */
+        if (init->kind == EX_VAR && type_is_move(init->as.var.binding->type) &&
+            !elab_rc_shared_view_var(init)) {
             binding_mark_moved(init->as.var.binding, init_form->span);
         }
 
@@ -7956,7 +8020,10 @@ static Expr *elab_set_field(Elab *e, const Form *call, Form *target) {
 
     /* Move-at-set for rc-managed payloads, mirroring the DS2 scan
      * in elab_make_struct. */
-    if (value->kind == EX_VAR && value->as.var.binding) {
+    /* rc-global-read-moves-out-of-the-global: an rc global or borrow is
+     * cloned below instead, and keeps its count. */
+    bool rc_view_value = elab_rc_shared_view_var(value);
+    if (value->kind == EX_VAR && value->as.var.binding && !rc_view_value) {
         TypeKind vk = value->type.kind;
         if (vk == TY_RC || vk == TY_WEAK || vk == TY_EXISTS) {
             (void)binding_mark_moved(value->as.var.binding, value->span);
@@ -7976,7 +8043,8 @@ static Expr *elab_set_field(Elab *e, const Form *call, Form *target) {
         Expr *inner = value;
         while (inner && inner->kind == EX_ASCRIBE)
             inner = inner->as.ascribe_.inner;
-        if (inner && inner->kind == EX_GET_FIELD && inner->type.kind == TY_RC) {
+        if (inner && ((inner->kind == EX_GET_FIELD && inner->type.kind == TY_RC) ||
+                      rc_view_value)) {
             Expr *clone = expr_new(e->arena, EX_RC_CLONE, value->type, value->span);
             clone->as.rc_clone_.expr = value;
             clone->as.rc_clone_.elide = false;
@@ -8283,8 +8351,11 @@ Expr *elab_set(Elab *e, const Form *call) {
         }
     }
 
-    /* Phase 11: Move tracking - if value is a CK_MOVE binding reference, poison it */
-    if (value->kind == EX_VAR && type_is_move(value->as.var.binding->type)) {
+    /* Phase 11: Move tracking - if value is a CK_MOVE binding reference, poison it.
+     * rc-global-read-moves-out-of-the-global: not an rc global or borrow --
+     * a target that releases takes a count of its own (elab_set_rc_release). */
+    if (value->kind == EX_VAR && type_is_move(value->as.var.binding->type) &&
+        !elab_rc_shared_view_var(value)) {
         binding_mark_moved(value->as.var.binding, value->span);
     }
 
@@ -8824,8 +8895,10 @@ Expr *elab_return(Elab *e, const Form *call) {
         e->expected_type = saved_expected;
         if (!value) return NULL;
 
-        /* Phase 11: returning a move-only binding transfers ownership. */
-        if (value->kind == EX_VAR && type_is_move(value->as.var.binding->type)) {
+        /* Phase 11: returning a move-only binding transfers ownership (an rc
+         * global or borrow is cloned instead, below). */
+        if (value->kind == EX_VAR && type_is_move(value->as.var.binding->type) &&
+            !elab_rc_shared_view_var(value)) {
             binding_mark_moved(value->as.var.binding, value->span);
         }
         /* byvalue-recursive-shared-copies-leak: a result is owned by the

@@ -2265,6 +2265,8 @@ bool elab_expr_is_shared_view(const Expr *x);
 Expr *elab_clone_shared_spine(Elab *e, Expr *v);
 Expr *elab_clone_shared_rc_product(Elab *e, Expr *v, bool *had_shared);
 Expr *elab_own_byval_copy(Elab *e, Expr *v, Binding *local);
+Expr *elab_clone_shared_rc(Elab *e, Expr *v, bool field_left);
+bool elab_rc_shared_view_var(const Expr *x);
 /* cps-coloring-walk-has-no-arm-for-union-inject: hoist a control-bearing
  * operand into a `let` so the node above it sees a variable.  The CPS IR can
  * lower a control op in a let INIT but only delegates the nodes below, and a

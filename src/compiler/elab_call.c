@@ -7173,6 +7173,27 @@ static Expr *elab_call_inner(Elab *e, Form *call) {
                 /* SZ8: record the CtorDef and infer the type-level size index of
                  * this constructed value (sized GADTs only; erased in codegen). */
                 call_expr->as.call_.ctor = ctor;
+                /* rc-global-read-moves-out-of-the-global: an rc field the
+                 * value owns, initialised from a shared view (a global, a
+                 * `^borrow`, a field of one), takes a count of its own. */
+                if (call_expr->kind == EX_CALL) {
+                    for (uint32_t fi = 0; fi < ctor->n_fields &&
+                                          fi < call_expr->as.call_.n_args; fi++) {
+                        Expr *fa = call_expr->as.call_.args[fi];
+                        if (ctor->fields[fi].kind != TY_RC || !fa ||
+                            fa->type.kind != TY_RC)
+                            continue;
+                        const Expr *x = fa;
+                        while (x && x->kind == EX_ASCRIBE) x = x->as.ascribe_.inner;
+                        if (!x || (x->kind != EX_VAR && x->kind != EX_GET_FIELD) ||
+                            !elab_expr_is_shared_view(x))
+                            continue;
+                        Expr *cl = expr_new(e->arena, EX_RC_CLONE, fa->type, fa->span);
+                        cl->as.rc_clone_.expr = fa;
+                        cl->as.rc_clone_.elide = false;
+                        call_expr->as.call_.args[fi] = cl;
+                    }
+                }
                 SizeTerm *inferred = sz8_infer_ctor_size_index(e, ctor, call_expr);
                 call_expr->as.call_.size_index = inferred;
                 sz8_dump_ctor_size(e, ctor, inferred);
@@ -12967,8 +12988,12 @@ static Expr *elab_call_fn_inner(Elab *e, const Form *call, Binding *fn_binding) 
                 (fn_binding->nonretain_inferred
                      ? call_arg_needs_spine_clone(fn_binding, &fn_type, i, args[i])
                      : call_arg_may_need_spine_clone(fn_binding, args[i]));
+            /* rc-global-read-moves-out-of-the-global: an rc global (or
+             * borrow) handed to a parameter is not moved out of -- the
+             * global keeps its count, and a second use is no E0005. */
+            bool rc_view = elab_rc_shared_view_var(args[i]);
             if (!param_is_unique_mut && !arg_is_unique_mut && !param_is_borrow &&
-                !spine_cloned) {
+                !spine_cloned && !rc_view) {
                 /* byvalue-recursive-adt-boxes-are-never-freed (Residue 1): a
                  * by-value recursive ADT local passed to a callee whose mask
                  * says it does not retain the parameter is LENT, not moved:
