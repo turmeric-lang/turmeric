@@ -373,6 +373,10 @@ the flag forced on (a user experiments file enabling it for every fixture):
   forced on: 4510 passed, the same 17 failed. The leak-check gate forced
   on: 387 pass, 25 known, the same 8 refused, no ASan error. Flag off: 4527
   passed, 0 failed.
+- **With P7 S2, a struct lent and rebuilt by reference (2026-12-02): the
+  same 15 refused.** Suite forced on: 4512 passed, the same 17 failed. The
+  leak-check gate forced on: 388 pass, 25 known, the same 8 refused, no
+  ASan error. Flag off: 4529 passed, 0 failed.
 - **Found by P6's probes:** an annotated fn-typed global initialised from a
   `let` that yields a capturing lambda segfaults at its first call, with or
   without the flag
