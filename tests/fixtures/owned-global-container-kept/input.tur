@@ -7,7 +7,8 @@
 ;;   the one it replaces (TUR-W0721 says so).  `never` is not reassigned and
 ;;   is not warned about.
 ;; - mine: a `^thread-local` global frees each one a `set!` replaces, in any
-;;   program; but a thread's exit does not free its last one yet.
+;;   program, and its thread's exit frees its last one (since 2026-12-02;
+;;   owned-global-thread-local-containers) -- here for contrast.
 
 (load "stdlib/thread.tur")
 

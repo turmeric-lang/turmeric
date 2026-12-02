@@ -1,0 +1,89 @@
+;; owned-containers-plan P7 (--enable=owned-containers): a `^thread-local`
+;; global that holds a container owns it, in a program that starts threads.
+;; Each thread has its own value, so a `set!` frees the one it replaces in
+;; any program, and the thread's exit frees the one it last held -- by the
+;; container's descriptor (stdlib/vec.tur's tur-owned-drop-word), so a grid
+;; goes with its rows, a Map with its Vecs, and a struct with the containers
+;; in its fields.
+;;
+;; A plain `^mut` global in this program would keep what it replaces, with
+;; TUR-W0721 (owned-global-container-kept).  Leak-checked: every container
+;; each worker thread builds is freed; flag off, they leak (3504 B in 118
+;; allocations), and before the thread's exit freed them its last ones
+;; leaked (1008 B in 34).
+
+(load "stdlib/thread.tur")
+
+(defn slots-new [] : ptr<void>
+  ```c
+  int64_t *p = (int64_t *)calloc(1, sizeof(int64_t)); return (void *)p;
+  ```)
+(defn slot-set [p : ptr<void> v : int] : nil
+  ```c
+  *(int64_t *)p = v;
+  ```)
+(defn slot-get [p : ptr<void>] : int
+  ```c
+  return *(int64_t *)p;
+  ```)
+(defn slots-free [p : ptr<void>] : nil
+  ```c
+  free(p);
+  ```)
+
+(defn row [k : int] : (Vec int)
+  (let [v (vec-new)]
+    (vec-push! v k)
+    (vec-push! v (+ k 1))
+    v))
+
+(defn grid-of [k : int] : (Vec (Vec int))
+  (let [g (vec-new)]
+    (vec-push! g (row k))
+    (vec-push! g (row (* k 10)))
+    g))
+
+(defstruct Stats [seen : (Vec int) total : int])
+
+(def ^mut ^thread-local grid : (Vec (Vec int)) (vec-new))
+(def ^mut ^thread-local index : (Map int (Vec int)) (map-new))
+(def ^mut ^thread-local stats : Stats (Stats (vec-new) 0))
+
+(defn sum [v : (Vec int)] : int
+  (let [^mut s 0
+        ^mut i 0]
+    (while (< i (vec-len v))
+      (set! s (+ s (vec-get v i)))
+      (set! i (+ i 1)))
+    s))
+
+(defn work [k : int] : int
+  (let [^mut i 0]
+    (while (< i 3)
+      (set! grid (grid-of (+ k i)))
+      (set! index (map-assoc index i (row (+ k i))))
+      (set! stats (Stats (row i) (+ (. stats total) i)))
+      (set! i (+ i 1))))
+  (+ (sum (vec-get grid 1))
+     (+ (sum (map-get index 2)) (+ (sum (. stats seen)) (. stats total)))))
+
+(defn worker [arg : ptr<void>] : ptr<void>
+  (slot-set arg (work (slot-get arg)))
+  arg)
+
+(defn main [] : int
+  (println (work 1))
+  (let [sa (slots-new)
+        sb (slots-new)]
+    (slot-set sa 5)
+    (slot-set sb 7)
+    (unsafe
+      (let [ta (thread-spawn-fn worker sa)
+            tb (thread-spawn-fn worker sb)]
+        (thread-join ta)
+        (thread-join tb)))
+    (println (slot-get sa))
+    (println (slot-get sb))
+    (slots-free sa)
+    (slots-free sb))
+  0)
