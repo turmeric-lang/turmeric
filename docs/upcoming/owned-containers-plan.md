@@ -430,6 +430,11 @@ the flag forced on (a user experiments file enabling it for every fixture):
   Suite forced on: 4521 passed, the same 20 failed. The leak-check gate
   forced on: 396 pass, 25 known, the same 8 refused, no ASan error. Flag
   off: 4541 passed, 0 failed.
+- **With a MutableMap of structs, closure containers in a nested part, and
+  the boxed nested struct refused (2026-12-02): the same 17 refused.**
+  Suite forced on: 4523 passed, the same 20 failed. The leak-check gate
+  forced on: 398 pass, 25 known, the same 8 refused, no ASan error. Flag
+  off: 4543 passed, 0 failed.
 - **Found by P6's probes:** an annotated fn-typed global initialised from a
   `let` that yields a capturing lambda segfaults at its first call, with or
   without the flag
