@@ -480,6 +480,14 @@ the flag forced on (a user experiments file enabling it for every fixture):
   that struct now (half of closure-struct-field-boxed-reads-as-int, flag
   independent). Suite forced on: 4528 passed, the same 23 failed. Flag off:
   4551 passed, 0 failed.
+- **With the boxed nested part (2026-12-02): the same 18 refused.** A struct
+  global nesting a closure-holding (boxed) struct beside its containers is a
+  place; `errors/owned-global-container-set`'s struct case is now one with
+  an rc handle. Suite forced on: 4529 passed, the same 23 failed. The
+  leak-check gate forced on: 405 pass, 25 known, the same 8 refused, no
+  ASan error. Flag off: 4552 passed, 0 failed. New fixture:
+  `owned-global-boxed-part` (leak-checked; flag off it leaks 472 B in 22
+  allocations).
 - **Found by P6's probes:** an annotated fn-typed global initialised from a
   `let` that yields a capturing lambda segfaults at its first call, with or
   without the flag
