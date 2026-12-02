@@ -44,11 +44,12 @@
 > a `set!` frees what it replaces, deferred while a use holding it runs,
 > and a `^thread-local` one's thread exit frees its last value. A nested
 > struct that holds a closure field beside its containers, and a container
-> whose elements own something else (a sum carrying a container, such as
-> an Option of a Vec; a key or Set element that owns something), are still
-> refused (TUR-E0722). A sum of scalars or of a plain struct (an Option of
-> an int or of a Pos) is freed, and so is a Set of plain structs or a Map
-> keyed by them.
+> whose elements own something else (a sum carrying a container or a
+> closure, such as an Option of a Vec; a key or Set element that owns
+> something), are still refused (TUR-E0722). A sum of scalars or of a plain
+> struct (an Option of an int or of a Pos) is freed, and so is a Set of
+> plain structs or a Map keyed by them; a function whose value is only ever
+> a read of a parameter's element is a read itself.
 > An `rc`-shared container is P6's open part.
 >
 > Drafted 2026-11-30. Decided so far: the model (a
@@ -472,6 +473,11 @@ the flag forced on (a user experiments file enabling it for every fixture):
   (`owned-vec-generic-accessor-closures`). New fixtures:
   `owned-returns-read` (leak-checked; flag off it leaks 456 B in 17
   allocations), `errors/owned-returns-read-kept`.
+- **With the boxed nested-struct field read (2026-12-02): the same 18
+  refused.** A struct field whose type is a closure-owning struct reads as
+  that struct now (half of closure-struct-field-boxed-reads-as-int, flag
+  independent). Suite forced on: 4528 passed, the same 23 failed. Flag off:
+  4551 passed, 0 failed.
 - **Found by P6's probes:** an annotated fn-typed global initialised from a
   `let` that yields a capturing lambda segfaults at its first call, with or
   without the flag
