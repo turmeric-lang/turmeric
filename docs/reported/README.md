@@ -34,6 +34,12 @@ sentence above does not cover them. If you touch this file, check
 `ls docs/reported/` against it -- an index that silently omits a quarter of the
 directory is worse for triage than no index.
 
+## Found executing owned-containers-plan P7 N, containers of containers (filed 2026-12-02)
+
+| Report | Severity | One line |
+| --- | --- | --- |
+| [vec-new-element-type-not-inferred-from-outer-container](vec-new-element-type-not-inferred-from-outer-container.md) | low (spurious type error) | A `let`-bound `(vec-new)` whose element type is fixed only by being put into a typed container -- `(vec-push! g x)` with `g : (Vec (Vec int))` -- is refused ("expected (Vec int), got (Vec A)") instead of unifying. `(vec-set! g 0 (vec-new))` hits it through the macro's `let`. Flag-independent; an ascription works around it. |
+
 ## Found executing owned-containers-plan P6, the parameter box (filed 2026-12-01)
 
 | Report | Severity | One line |

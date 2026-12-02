@@ -1,0 +1,12 @@
+TUR-E0005
+use-after-move: binding 'row' was moved
+argument 2 of 'vec-push!' is `^own`
+it is another container's element, which that container owns
+this read borrows a container's element, so it cannot be returned
+cannot be freed (its container frees it)
+r borrows a container's element, so it cannot be used after its container dropped or replaced an element
+use-after-move: binding 'r' was moved
+this call makes the element a container
+binds one of its containers with a `let` whose value picks between reads
+TUR-E0719
+TUR-E0720

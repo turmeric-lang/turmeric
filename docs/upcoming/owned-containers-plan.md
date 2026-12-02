@@ -30,13 +30,15 @@
 > 2026-12-01 to replace the refusal of a `set!` of a global holding a
 > container (TUR-E0722), is built for a `Vec`, `MutableMap` or `Map`
 > (closures included -- a Map's are counted per entry, since its versions
-> share them), a `Map` or `Set` whose elements own nothing, and a struct of
-> plain fields, such containers and closures (S1: read through its fields;
-> S2: lent whole by reference, `(render (& state))`, and rebuilt by a
-> function, `(set! state (step (& state) dt))`; S3: closures in it, called
-> in place)**: a `set!` frees what it replaces, deferred while a use
+> share them), a `Vec` or `MutableMap` of containers (N, 2026-12-02: a
+> push moves the inner container in, a read borrows it, and the outer's free
+> frees it -- locals too), a `Map` or `Set` whose elements own nothing, and
+> a struct of plain fields, such containers and closures (S1: read through
+> its fields; S2: lent whole by reference, `(render (& state))`, and rebuilt
+> by a function, `(set! state (step (& state) dt))`; S3: closures in it,
+> called in place)**: a `set!` frees what it replaces, deferred while a use
 > holding it runs. A struct nesting a struct that holds a container, and a
-> container whose elements own something else (a Map of Vecs), are still
+> persistent Map whose values are containers (a Map of Vecs), are still
 > refused (TUR-E0722).
 > An `rc`-shared container is P6's open part.
 >
@@ -1192,6 +1194,72 @@ Each phase lands with a leak-checked fixture for what it frees and an
      `errors/owned-map-closure-not-owned`; `owned-maps-local-dropped-kept`
      no longer lists a Map's closures among its leaks;
      `errors/owned-global-container-set`'s Map case is now a Map of Vecs.
+   **N, as built 2026-12-02: a container of containers owns them.** A
+   `Vec` or `MutableMap` whose elements are containers -- `(Vec (Vec int))`,
+   `(MutableMap int (Vec int))`, deeper, or a `Vec` of `Map`s or `Set`s --
+   follows the closure-element rules one level down, for a local and for a
+   global alike.
+   - **The free, by a descriptor** (`ov_container_desc`; stdlib/vec.tur's
+     `tur-owned-drop-word`): one byte per level, the outermost lowest --
+     the kind (Vec, MutableMap, Map, Set) and what its elements own (a
+     by-value box, a closure, or a container described by the next byte).
+     Five levels fit the `owned` word's bits from 24 up. Bit 4 (16) of
+     `vec-free-o`, `vec-set-o!`, `vec-drop-last-o!`, `mutmap-free-o`,
+     `mutmap-set-o!` and `mutmap-delete-o!` says the elements are
+     containers: the free frees each, the discards the one they replace.
+     With bit 3 a global's discard goes to the place: op 6 of the place
+     table frees it now, or parks a `{word, descriptor}` record tagged 2 in
+     the low bits until the count returns to zero. A Map or Set inside is
+     freed through its HAMT, which releases what its entries own (closures
+     included). `ov_drop_eligible` accepts a Vec or MutableMap whose
+     element type has a descriptor, so the scope-exit drop (P1/P5), the
+     discards (P2, `ov_elem_patch`) and a container place (P7) all apply,
+     and a struct place's field of that type too. A struct local's field
+     stays shallow, as its closures do (an inner container leaks).
+   - **R1** (`ov_owning_elem_type`, `ov_own_arg_refusal`): a container
+     handed to a `^own` slot -- `vec-push!`, `vec-set!`, `mutmap-set!`,
+     `map-assoc` -- must be fresh (`ov_fresh`), taken out (`vec-pop!`, ...)
+     or a local, which is moved; a `defn` parameter pushed is consumed. A
+     read is TUR-E0719. P4's generic copiers are refused when the call
+     makes the element a container.
+   - **R2** (`ov_read_container`): a read of a container element borrows.
+     It may be lent to a callee that keeps nothing of it -- an inline-C
+     frame or an inferred mask, as P1 lends a container (`ov_callee_lends`)
+     -- through the `let` a macro wraps a read in (`map-get`), an identity
+     call (`tur-map-kcheck`) or the counting wrapper (`ov_borrow_value`).
+     Returned, stored, captured or freed (`(vec-free (vec-get g 0))`), or
+     used after its container replaced it, is TUR-E0720. P1's walk no
+     longer takes a read's result for the handle itself.
+   - **A global's reads are counted.** An inner container read out of a
+     place and handed to code that may run Turmeric -- a Turmeric callee,
+     or an inline-C operation whose later argument is a call, such as
+     `(vec-push! (vec-get g 0) (f))` -- and a `let` that binds one (the
+     program's or a macro's, `vec-set!`'s `__tur_sv__`) are counted for
+     their scope (`ov_form_elem_container_read_place`, also for a read out
+     of a read). So a `set!` of the global, or a discard of its elements,
+     while a `let` holds a row parks the free, and R2 does not refuse the
+     row's later use (`ov_check_let_read`). A `let` whose value picks
+     between reads with `if` or `match` is not counted, and is TUR-E0720
+     once the global is reassigned. Unlike a closure element, a container
+     element bound by the program's own `let` is allowed: a grid's row is
+     read that way more often than not.
+   - Found on the way, flag off: a `let`-bound `(vec-new)` that only a
+     later push into a typed container gives its element type is refused,
+     and `(vec-set! g 0 (vec-new))` with it
+     ([vec-new-element-type-not-inferred-from-outer-container](../reported/vec-new-element-type-not-inferred-from-outer-container.md)).
+   - Not yet: a discard on an inner container of a local or global
+     (`(vec-set! (vec-get g y) x (vec-new))` on a Vec of Vecs of Vecs)
+     leaks what it discards -- the patch reaches the place or the local,
+     not the containers inside it; a persistent `Map` of containers
+     (TUR-E0722; its values would need the HAMT's per-entry count with a
+     descriptor); a struct local's field that is a container of containers
+     frees only the outer one.
+   - Fixtures: `owned-global-nested-containers` (leak-checked, the same
+     output on all three engines; flag off it leaks 3504 B in 88
+     allocations), `errors/owned-nested-container-not-owned`;
+     `errors/owned-global-container-set`'s Map case says why it is still
+     refused; `owned-vec-local-dropped-kept`'s `stored` no longer reads the
+     Vec it pushed into a global (the push moves it).
 9. **P8: graduation.** The refused-site counts, the migrations, and the flag
    becomes the default. Not before P7: the flag does not graduate with a
    refusal that limits what a global can hold.

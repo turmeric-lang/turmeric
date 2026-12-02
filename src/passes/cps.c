@@ -1831,6 +1831,13 @@ static void cps_strip_owned_container_drops(Expr *e) {
             (strcmp(nm, "mutmap-set-o!") == 0 || strcmp(nm, "mutmap-delete-o!") == 0 ||
              strcmp(nm, "mutmap-free-o") == 0))
             last->as.i = 0;
+        /* P7: a local's container elements (bit 4, the descriptor from bit
+         * 24; a global's carry bit 3 too and are the place's to keep). */
+        if (last && last->kind == EX_INT_LIT && (last->as.i & 16) && !(last->as.i & 8) &&
+            (strcmp(nm, "vec-set-o!") == 0 || strcmp(nm, "vec-drop-last-o!") == 0 ||
+             strcmp(nm, "vec-free-o") == 0 || strcmp(nm, "mutmap-set-o!") == 0 ||
+             strcmp(nm, "mutmap-delete-o!") == 0 || strcmp(nm, "mutmap-free-o") == 0))
+            last->as.i = 0;
     }
     if (e->kind == EX_DO) {
         uint32_t k = 0;
@@ -1940,7 +1947,7 @@ static void cps_place_finalize(Expr *x, const CpsPlaceCtx *cx) {
              (strcmp(nm, "mutmap-set-o!") == 0 && n == 5) ||
              (strcmp(nm, "mutmap-delete-o!") == 0 && n == 4)) &&
             last && last->kind == EX_INT_LIT && (last->as.i & 8) && last->as.i >= 256 &&
-            cps_place_keeps((uint32_t)(last->as.i >> 8), cx, true))
+            cps_place_keeps((uint32_t)((last->as.i >> 8) & 0xFFFF), cx, true))
             last->as.i = 0;
     }
     if (x->kind == EX_CLOSURE && x->as.closure_.closure && x->as.closure_.closure->fn)

@@ -1,0 +1,69 @@
+;; owned-containers-plan P7 N (--enable=owned-containers): a container owns
+;; the containers in it, so each way of sharing one is refused -- the outer's
+;; free would free it under the other holder.
+;;
+;;   moved-then-used   -- a push moves the local in (TUR-E0005 after)
+;;   read-pushed       -- a read is a borrow, not an owner (TUR-E0719)
+;;   read-returned     -- a borrow may not leave (TUR-E0720)
+;;   read-freed        -- a borrow is its container's to free (TUR-E0720)
+;;   read-after-replace -- a borrow used after vec-set! replaced it (TUR-E0720)
+;;   param-pushed      -- a pushed parameter is consumed (TUR-E0005 after)
+;;   copies            -- generic code copying reads between containers,
+;;                        made to copy containers (TUR-E0719)
+;;   picked            -- a global's row bound through an `if` is not
+;;                        counted for the `let` (TUR-E0720)
+
+(defn moved-then-used [] : int
+  (let [g   : (Vec (Vec int)) (vec-new)
+        row (vec-of 1 2)]
+    (vec-push! g row)
+    (vec-len row)))
+
+(defn read-pushed [] : int
+  (let [g : (Vec (Vec int)) (vec-new)
+        h : (Vec (Vec int)) (vec-new)]
+    (vec-push! g (vec-new))
+    (vec-push! h (vec-get g 0))
+    (vec-len h)))
+
+(defn read-returned [g : (Vec (Vec int))] : (Vec int)
+  (vec-get g 0))
+
+(defn read-freed [] : int
+  (let [g : (Vec (Vec int)) (vec-new)]
+    (vec-push! g (vec-new))
+    (vec-free (vec-get g 0))
+    0))
+
+(defn read-after-replace [] : int
+  (let [g : (Vec (Vec int)) (vec-new)]
+    (vec-push! g (vec-of 1))
+    (let [r (vec-get g 0)]
+      (vec-set! g 0 (vec-of 2))
+      (vec-len r))))
+
+(defn param-pushed [g : (Vec (Vec int)) r : (Vec int)] : int
+  (vec-push! g r)
+  (vec-len r))
+
+(defn copy-all [A] [src : (Vec A) dst : (Vec A)] : int
+  (let [^mut i 0]
+    (while (< i (vec-len src))
+      (vec-push! dst (vec-get src i))
+      (set! i (+ i 1)))
+    i))
+
+(defn copies [] : int
+  (let [a : (Vec (Vec int)) (vec-new)
+        b : (Vec (Vec int)) (vec-new)]
+    (copy-all a b)))
+
+(def ^mut grid : (Vec (Vec int)) (vec-new))
+
+(defn picked [c : bool] : int
+  (let [r (if c (vec-get grid 0) (vec-get grid 1))]
+    (vec-len r)))
+
+(defn main [] : int
+  (set! grid (vec-new))
+  0)
