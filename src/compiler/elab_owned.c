@@ -3562,16 +3562,22 @@ static bool ov_place_closures(const Binding *b) {
     return ov_owning_type(&val);
 }
 
+/* Is `t` a Vec, MutableMap or Map of closures (freed with it)? */
+static bool ov_type_elem_closures(const Type *t) {
+    if (!t) return false;
+    Type val, key;
+    memset(&val, 0, sizeof val);
+    memset(&key, 0, sizeof key);
+    OvKind k = ov_container_kind(t, &val, &key);
+    return (k == OC_VEC || k == OC_MUTMAP || k == OC_MAP) && ov_owning_type(&val);
+}
+
 /* P7 S3: does field `fi` of struct `def` hold a Vec or MutableMap of
  * closures (freed with it)? */
 static bool ov_field_closures(const AdtDef *def, uint32_t fi) {
     if (!def || fi >= def->ctors[0]->n_fields || !def->ctors[0]->fields[fi].full_type)
         return false;
-    Type val, key;
-    memset(&val, 0, sizeof val);
-    memset(&key, 0, sizeof key);
-    OvKind k = ov_container_kind(def->ctors[0]->fields[fi].full_type, &val, &key);
-    return (k == OC_VEC || k == OC_MUTMAP || k == OC_MAP) && ov_owning_type(&val);
+    return ov_type_elem_closures(def->ctors[0]->fields[fi].full_type);
 }
 
 /* Called from elab_owned_note_global_def: make `b` a container place when
@@ -3588,8 +3594,10 @@ static const AdtDef *ov_struct_place_def(const Binding *b) {
 }
 
 /* P7 S4: a nested part of a struct place -- a by-value struct field whose
- * fields are plain values, containers it may free (whose elements are not
- * closures), and nested parts again, at least one container among them.
+ * fields are plain values, containers it may free (closures in them too),
+ * and nested parts again, at least one container among them.  A closure
+ * field is not one: such a struct is stored boxed
+ * (closure-struct-field-boxed-reads-as-int).
  * Its containers are the place's too, each read by its path,
  * `(. (. g inner) items)`. */
 static const AdtDef *ov_nested_part(const Type *t, int depth) {
@@ -3606,11 +3614,9 @@ static const AdtDef *ov_nested_part(const Type *t, int depth) {
         }
         OvKind k;
         bool cl = false;
+        /* A container of closures too (P7 S4): its reads are counted and
+         * its discards go to the place by its path, as a field's are. */
         if (ov_drop_eligible(ft, &k, &cl)) {
-            Type val;
-            memset(&val, 0, sizeof val);
-            (void)ov_container_kind(ft, &val, NULL);
-            if (cl || ov_owning_type(&val)) return NULL;
             any = true;
             continue;
         }
@@ -4298,8 +4304,7 @@ static Form *ov_struct_place_rewrite_set(Elab *e, const Form *call, const Bindin
                             /* P7 S3: a Vec or MutableMap of closures
                              * frees them with it. */
                             ov_drop_form(e, ov_sym_target, oldi, k,
-                                         leaves[li].n == 1 &&
-                                             ov_field_closures(def, leaves[li].idx[0]),
+                                         ov_type_elem_closures(leaves[li].type),
                                          ov_elem_desc(leaves[li].type),
                                          ov_mm_boxed_vals(leaves[li].type), sp) };
         free_i[nf++] = form_list(a, sp, when_i, 3);
@@ -4509,6 +4514,10 @@ static Binding *ov_form_container_place(Elab *e, const Form *f) {
 /* Does the place container Form `f` names own closures?  A container
  * place's elements, or (P7 S3) a struct place field's, `(. g f)` / `(.f g)`. */
 static bool ov_form_closures(Elab *e, const Form *f) {
+    {
+        const Type *lt = NULL;   /* P7 S4: through a nested part */
+        if (ov_form_struct_leaf(e, f, &lt)) return ov_type_elem_closures(lt);
+    }
     Binding *b = ov_form_container_place(e, f);
     if (!b) return false;
     if (b->owned_place_kind != OV_STRUCT_PLACE) return ov_place_closures(b);
@@ -4866,8 +4875,8 @@ static bool ov_gp_closures(const OvGp *w, const Expr *x) {
     const Binding *g = ov_gp_place(w, p);
     if (!g) return false;
     if (g->owned_place_kind != OV_STRUCT_PLACE) return ov_place_closures(g);
-    return p->kind == EX_GET_FIELD &&
-           ov_field_closures(ov_byval_struct(&g->type), p->as.get_field_.field_idx);
+    /* The leaf's own type, at any depth (P7 S4). */
+    return p->kind == EX_GET_FIELD && ov_type_elem_closures(&p->type);
 }
 
 static void ov_gp_walk(OvGp *w, const Expr *x, bool value_free);
