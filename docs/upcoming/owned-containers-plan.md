@@ -33,16 +33,17 @@
 > share them), a `Vec`, `MutableMap` or `Map` of containers (N,
 > 2026-12-02: a push moves the inner container in, a read borrows it, and
 > the outer's free frees it -- locals too; a Map's are counted per entry as
-> its closures are), a `Map` whose values are plain by-value structs, a
-> `Vec` or `Map` of `rc` handles, a `Map` or `Set` whose elements are
-> scalars, and
+> its closures are), a `MutableMap` or `Map` whose values are plain by-value
+> structs, a `Vec` or `Map` of `rc` handles, a `Map` or `Set` whose elements
+> are scalars, and
 > a struct of plain fields, such containers and closures (S1: read through
 > its fields; S2: lent whole by reference, `(render (& state))`, and rebuilt
 > by a function, `(set! state (step (& state) dt))`; S3: closures in it,
-> called in place; S4: nested structs of containers, read by their path)**:
+> called in place; S4: nested structs of containers, closure containers
+> included, read by their path)**:
 > a `set!` frees what it replaces, deferred while a use holding it runs,
 > and a `^thread-local` one's thread exit frees its last value. A nested
-> struct that holds a closure (or a container of closures), and a container
+> struct that holds a closure field beside its containers, and a container
 > whose elements own something else (a sum such as an Option, a boxed Map
 > key or Set element), are still refused (TUR-E0722).
 > An `rc`-shared container is P6's open part.
@@ -1380,6 +1381,37 @@ Each phase lands with a leak-checked fixture for what it frees and an
      container case is now a Vec of Options. Found on the way, flag off:
      `@r` on an `rc` read out of a Vec emits invalid C (an unknown payload
      type), even when the local is ascribed `rc<int>`.
+   - **A MutableMap of plain by-value structs** (built the same day): each
+     value rides a box the carrier bridge mallocs at the store, which only
+     the map holds -- a read copies out of it -- and nothing ever freed it,
+     flag on or off (`mutmap-free` left them all). Bit 1 of the `-o` twins'
+     `owned` frees them: `mutmap-free-o` each value's box, `mutmap-set-o!`
+     the box it replaces, `mutmap-delete-o!` the one it removes; and
+     `tur-owned-drop-word`'s MutableMap level takes the by-value bit, so a
+     Vec of such maps frees through them. The elaborator sets it where the
+     value type is boxed (`ov_mm_boxed_vals`, vec-free's own predicate):
+     the scope-exit drop and a local's discards (`ov_elem_patch`), and a
+     global's discards, which free at once since nothing borrows a box (no
+     parking, no place bit). Fixture: `owned-global-mutmap-structs`
+     (leak-checked, the same output on all three engines; flag off it leaks
+     1808 B in 15 allocations).
+   - **Closure containers in a nested part** (S4, built the same day): a
+     nested struct may hold a Vec, MutableMap or Map of closures. The checks
+     that asked whether a struct field holds closures ask it of the leaf's
+     own type (`ov_type_elem_closures`): the form-level counting of a call
+     through an element (`ov_form_closures` through `ov_form_struct_leaf`),
+     the R2 walk's refusal of a `let`-bound element and its discard patches
+     (`ov_gp_closures`), and the `set!`'s free of a leaf with its closures.
+     Fixture: `owned-global-nested-closures` (leak-checked, the same output
+     on all three engines; flag off it leaks 208 B in 8 allocations): a hook
+     that replaces the whole app while it runs.
+   - **The silent case refused** (the same day): a nested struct with a
+     closure field is stored boxed, its def kept in the field's
+     `drop_inner_def` rather than `full_type`, so TUR-E0722's check
+     (`ov_struct_holds_owner`) never saw the container in it and the `set!`
+     leaked without a word. The check now follows `drop_inner_def`; such a
+     global is refused until the boxed field is a nested part
+     (`errors/owned-global-container-set`'s struct case).
    - Not yet: a discard on an inner container of a local or global
      (`(vec-set! (vec-get g y) x (vec-new))` on a Vec of Vecs of Vecs)
      leaks what it discards -- the patch reaches the place or the local,

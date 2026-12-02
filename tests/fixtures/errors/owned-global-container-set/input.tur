@@ -11,21 +11,26 @@
 ;;             Vec's free does not know (a Vec of by-value structs or of rc
 ;;             handles is freed with them: owned-global-container-dropped,
 ;;             owned-global-rc-containers)
-;;   world  -- a struct that holds a struct that holds a Vec of closures (a
-;;             struct of containers and closures is freed, and so is one
-;;             nesting structs of containers: owned-global-struct-dropped,
-;;             owned-global-struct-closures, owned-global-nested-struct)
+;;   world  -- a struct that holds a struct holding a closure beside its
+;;             Vec: such a struct is stored boxed
+;;             (closure-struct-field-boxed-reads-as-int), and its `set!` used
+;;             to leak without a word (a struct of containers and closures is
+;;             freed, and so is one nesting structs of containers, closure
+;;             containers included: owned-global-struct-dropped,
+;;             owned-global-struct-closures, owned-global-nested-struct,
+;;             owned-global-nested-closures)
 ;;
 ;; Change the container in place instead.
 
-(defstruct Inner [hooks : (Vec (fn [int] int))])
+(defstruct Inner [items : (Vec int) on-tick : (fn [int] int)])
 (defstruct World [inner : Inner n : int])
 
 (def ^mut maybes : (Vec (Option int)) (vec-new))
-(def ^mut world : World (World (Inner (vec-new)) 0))
+(defn tick [x : int] : int x)
+(def ^mut world : World (World (Inner (vec-new) tick) 0))
 
 (defn main [] : int
   (set! maybes (:: (vec-new) (Vec (Option int))))
-  (set! world (World (Inner (vec-new)) 1))
+  (set! world (World (Inner (vec-new) tick) 1))
   (println (vec-len maybes))
   0)

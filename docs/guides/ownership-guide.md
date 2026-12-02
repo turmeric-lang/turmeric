@@ -187,9 +187,9 @@ so far:
   then has its own value and calls only its own, so a `set!` frees what it
   replaces in any program, and a thread's exit frees its last value.
 - **A `^mut` global that holds a container owns it.** When it holds a
-  `Vec`, `MutableMap` or `Map` (of closures too), a `Map` whose values are
-  plain structs, a `Vec` or `Map` of `rc` handles, or a `Set` of scalars (a
-  map's keys scalars too), and
+  `Vec`, `MutableMap` or `Map` (of closures too), a `MutableMap` or `Map`
+  whose values are plain structs, a `Vec` or `Map` of `rc` handles, or a
+  `Set` of scalars (a map's keys scalars too), and
   starts from a fresh one, a `set!` frees the container
   it replaces, closures included -- after any use that holds the old one is
   done, so a function you lend the global to, or a closure you call out of
@@ -278,7 +278,7 @@ so far:
 - **A `^thread-local` global's last value is freed when its thread exits**,
   containers included.
 - **Some globals that hold a container cannot be reassigned yet.** A struct
-  nesting a struct that holds a closure (or a container of closures), or a
+  nesting a struct that holds a closure field beside its containers, or a
   container whose elements own something else (a sum such as an `Option`,
   a struct as a `Set`'s element or a `Map`'s key), is not freed when a
   `set!` replaces it, so for now the flag refuses the `set!` (TUR-E0722)

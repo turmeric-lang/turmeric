@@ -144,13 +144,27 @@ static bool ov_struct_closure_field(const AdtDef *def, uint32_t fi);
 /* A by-value struct holding a container, directly or through a nested
  * by-value struct: what a `set!` of a global would leak.  (A struct of
  * closures alone keeps today's behaviour; see ov_struct_place_type.) */
+static bool ov_def_holds_owner(const AdtDef *def, int depth);
 static bool ov_struct_holds_owner(const Type *t, int depth) {
-    const AdtDef *def = ov_byval_struct(t);
-    if (!def || depth > 8) return false;
+    return ov_def_holds_owner(ov_byval_struct(t), depth);
+}
+
+static bool ov_def_holds_owner(const AdtDef *def, int depth) {
+    if (!def || depth > 8 || def->is_heap || def->is_opaque || def->n_ctors != 1 ||
+        !def->ctors[0])
+        return false;
     const CtorDef *c = def->ctors[0];
     for (uint32_t fi = 0; fi < c->n_fields; fi++) {
         const Type *ft = c->fields[fi].full_type;
-        if (!ft) continue;
+        /* A nested struct with drop glue (a closure field, say) is stored
+         * boxed and keeps its def here, not in full_type
+         * (closure-struct-field-boxed-reads-as-int). */
+        if (!ft) {
+            if (c->fields[fi].drop_inner_def &&
+                ov_def_holds_owner(c->fields[fi].drop_inner_def, depth + 1))
+                return true;
+            continue;
+        }
         if (ov_is_container(ft) || ov_struct_holds_owner(ft, depth + 1)) return true;
     }
     return false;
@@ -3197,8 +3211,8 @@ bool elab_owned_check_container_global_set(const Binding *b, Span at) {
                    ? "its initial value is not its constructor over fresh "
                      "containers and closures, so it does not own them"
                    : "it is a struct with a field that holds something a `set!` "
-                     "does not free yet (a nested struct that holds a closure, or a "
-                     "container of closures)")
+                     "does not free yet (a nested struct that holds a closure beside "
+                     "its containers)")
         : ov_container_place_kind(b) == OC_NONE
             ? "its elements own something a `set!` of the global does not free "
               "(a sum such as an Option, a boxed key or set element, or a "
