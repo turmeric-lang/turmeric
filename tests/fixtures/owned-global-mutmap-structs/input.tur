@@ -1,0 +1,50 @@
+;; owned-containers-plan P7 (--enable=owned-containers): a MutableMap whose
+;; values are plain by-value structs -- an entity table.  Each value rides a
+;; box the store mallocs and only the map holds (a read copies out of it),
+;; so the map's free frees the boxes, and so do the discards: mutmap-set!
+;; over a key frees the value it replaces, mutmap-delete! the one it
+;; removes (bit 1 of the -o twins' `owned`).  Nothing borrows a box, so a
+;; `^mut` global's discards free at once, and its `set!` frees the table it
+;; replaces with its boxes.  A Vec of such maps frees through them.
+;;
+;; Leak-checked: flag off, every box leaks (1808 B in 15 allocations; even
+;; mutmap-free leaves them).
+
+(defstruct Pos [x : int y : int z : int])
+(defstruct Tag [n : int])
+
+(def ^mut table : (MutableMap int Pos) (mutmap-new))
+
+(defn put! [id : int x : int] : nil
+  (mutmap-set! table (hash id) id (Pos x (* 2 x) 0)))
+
+(defn x-at [m : (MutableMap int Pos) id : int] : int
+  (. (:: (mutmap-get m (hash id) id) Pos) x))
+
+(defn local-table [] : int
+  (let [m : (MutableMap int Tag) (mutmap-new)]
+    (mutmap-set! m (hash 1) 1 (Tag 1))
+    (mutmap-set! m (hash 1) 1 (Tag 4))
+    (mutmap-set! m (hash 2) 2 (Tag 7))
+    (mutmap-delete! m (hash 2) 2)
+    (. (:: (mutmap-get m (hash 1) 1) Tag) n)))
+
+(defn tables [] : int
+  (let [v : (Vec (MutableMap int Pos)) (vec-new)
+        a : (MutableMap int Pos) (mutmap-new)]
+    (mutmap-set! a (hash 5) 5 (Pos 5 5 5))
+    (vec-push! v a)
+    (x-at (vec-get v 0) 5)))
+
+(defn main [] : int
+  (put! 1 10)
+  (put! 2 20)
+  (put! 1 30)
+  (mutmap-delete! table (hash 2) 2)
+  (println (x-at table 1))
+  (set! table (:: (mutmap-new) (MutableMap int Pos)))
+  (put! 3 40)
+  (println (x-at table 3))
+  (println (local-table))
+  (println (tables))
+  0)

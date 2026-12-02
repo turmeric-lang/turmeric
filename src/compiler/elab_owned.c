@@ -1850,6 +1850,19 @@ bool elab_owned_check_own_args(Elab *e, Expr *call_expr, const Binding *fb) {
  * Set frees through its HAMT, which releases what its entries own itself
  * (a Map's closures included).  Five levels fit the `owned` word's bits from
  * 24 up. */
+/* P7: a MutableMap whose values are by-value structs, each riding a box
+ * the carrier bridge mallocs at the store (the predicate vec-free's
+ * tur-vec-elem-wide? folds by): the map's frees and discards free them. */
+static bool ov_mm_boxed_vals(const Type *t) {
+    Type val, key;
+    memset(&val, 0, sizeof val);
+    memset(&key, 0, sizeof key);
+    if (ov_container_kind(t, &val, &key) != OC_MUTMAP) return false;
+    if (ov_scalar_kind(val.kind) || !ov_owns_nothing(val, 0)) return false;
+    return !type_is_heap_struct(val) && !type_is_heap_adt(val) &&
+           type_is_boxed_container_elem(val);
+}
+
 static int64_t ov_container_desc(const Type *t, int depth) {
     if (!t || depth >= 5) return 0;
     Type val, key;
@@ -1871,8 +1884,9 @@ static int64_t ov_container_desc(const Type *t, int depth) {
                  * folds by (emit_expr.c). */
                 fl = (!type_is_heap_struct(val) && !type_is_heap_adt(val) &&
                       type_is_boxed_container_elem(val)) ? 1 : 0;
-            } else if (k == OC_MUTMAP && ov_scalar_kind(val.kind)) {
-                fl = 0;
+            } else if (k == OC_MUTMAP && ov_owns_nothing(val, 0)) {
+                /* A by-value struct value rides a box only the map holds. */
+                fl = ov_mm_boxed_vals(t) ? 1 : 0;
             } else {
                 return 0;
             }
@@ -1949,7 +1963,10 @@ static bool ov_drop_eligible(const Type *t, OvKind *kind, bool *closures) {
             if (!ov_scalar_kind(key.kind)) return false;
             if (ov_owning_type(&val)) { *closures = true; return true; }
             if (ov_is_container(&val)) return ov_elem_desc(t) != 0;
-            return ov_scalar_kind(val.kind);
+            /* P7: a plain by-value struct value rides a box only the map
+             * holds -- a read copies out of it -- freed with it and by a
+             * discard (bit 1 of the -o twins' `owned`, ov_mm_boxed_vals). */
+            return ov_owns_nothing(val, 0);
         case OC_MAP:
             if (!ov_scalar_kind(key.kind)) return false;
             /* P7 N: containers as values, counted per entry (hamt.c). */
@@ -1998,14 +2015,16 @@ static Form *ov_cform(Elab *e, const Binding *v, const char *field, Span span) {
  * container it replaced. */
 static Form *ov_drop_form(Elab *e, Form *(*target)(Elab *, const void *, Span),
                           const void *ud, OvKind kind, bool closures, int64_t edesc,
-                          Span span) {
+                          bool mmbox, Span span) {
     Arena *a = e->arena;
     if (kind == OC_MUTMAP) {
-        /* `(mutmap-free-o m 1)`: bit 0 drops each value, a closure; bit 4
-         * frees each, a container (P7 N, the descriptor from bit 24). */
+        /* `(mutmap-free-o m 1)`: bit 0 drops each value, a closure; bit 1
+         * frees each, a by-value struct's box; bit 4 frees each, a
+         * container (P7 N, the descriptor from bit 24). */
         Form *items[3] = { form_sym(a, span, intern_cstr(e->st, "mutmap-free-o")),
                            target(e, ud, span),
-                           form_int(a, span, closures ? 1 : ov_elem_desc_bits(edesc)) };
+                           form_int(a, span, closures ? 1 : mmbox ? 2
+                                                     : ov_elem_desc_bits(edesc)) };
         return form_list(a, span, items, 3);
     }
     if (kind != OC_VEC) {
@@ -2039,9 +2058,9 @@ static Form *ov_cform_target(Elab *e, const void *ud, Span span) {
 }
 
 static Expr *ov_drop_call(Elab *e, const Binding *v, const char *field, OvKind kind,
-                          bool closures, int64_t edesc, Span span) {
+                          bool closures, int64_t edesc, bool mmbox, Span span) {
     OvCformUd ud = { v, field };
-    Form *f = ov_drop_form(e, ov_cform_target, &ud, kind, closures, edesc, span);
+    Form *f = ov_drop_form(e, ov_cform_target, &ud, kind, closures, edesc, mmbox, span);
     /* Not the program's explicit free: it must not consume the binding the
      * name finds (a later one of the same let, when it shadows). */
     bool saved = g_ov_building_drop;
@@ -2103,7 +2122,7 @@ static uint32_t ov_struct_field_drops(Elab *e, Binding *v, const Expr *init,
         /* A field's elements are not dropped (ov_struct_field_container):
          * shallow, closures and containers alike. */
         Expr *call = ov_drop_call(e, v, def->ctors[0]->fields[fi].name, kind,
-                                  /*closures=*/false, /*edesc=*/0, span);
+                                  /*closures=*/false, /*edesc=*/0, /*mmbox=*/false, span);
         if (!call) continue;
         if (named != v) {
             OvRetarget r = { named, v };
@@ -2256,13 +2275,14 @@ Expr *elab_owned_container_scope_drops(Elab *e, LetBinding *binds, uint32_t n_bi
             continue;
         if (moved && !freed) continue;
         int64_t edesc = ov_elem_desc(&v->type);
-        if ((closures || edesc) && (kind == OC_VEC || kind == OC_MUTMAP)) {
+        bool mmbox = ov_mm_boxed_vals(&v->type);
+        if ((closures || edesc || mmbox) && (kind == OC_VEC || kind == OC_MUTMAP)) {
             OvElemPatch ep;
             memset(&ep, 0, sizeof ep);
             ep.e = e;
             ep.arena = e->arena;
             ep.vec_owned = closures ? 4 : ov_elem_desc_bits(edesc);
-            ep.mm_owned = closures ? 1 : ov_elem_desc_bits(edesc);
+            ep.mm_owned = closures ? 1 : mmbox ? 2 : ov_elem_desc_bits(edesc);
             ep.al[ep.n++] = v;
             for (uint32_t j = 0; j < nl; j++) ov_elem_patch(&ep, (Expr *)later[j]);
             ov_elem_patch(&ep, body);
@@ -2274,7 +2294,7 @@ Expr *elab_owned_container_scope_drops(Elab *e, LetBinding *binds, uint32_t n_bi
          * that binding (the same type, not moved) and retargeted. */
         Binding *named = ov_drop_name_target(e, v);
         if (!named) continue;
-        Expr *call = ov_drop_call(e, v, NULL, kind, closures, edesc, span);
+        Expr *call = ov_drop_call(e, v, NULL, kind, closures, edesc, mmbox, span);
         if (!call) continue;
         if (named != v) {
             OvRetarget r = { named, v };
@@ -4280,7 +4300,8 @@ static Form *ov_struct_place_rewrite_set(Elab *e, const Form *call, const Bindin
                             ov_drop_form(e, ov_sym_target, oldi, k,
                                          leaves[li].n == 1 &&
                                              ov_field_closures(def, leaves[li].idx[0]),
-                                         ov_elem_desc(leaves[li].type), sp) };
+                                         ov_elem_desc(leaves[li].type),
+                                         ov_mm_boxed_vals(leaves[li].type), sp) };
         free_i[nf++] = form_list(a, sp, when_i, 3);
     }
     free_i[nf++] = form_int(a, sp, 0);
@@ -4346,14 +4367,14 @@ static Form *ov_container_place_rewrite_set(Elab *e, const Form *call, const Bin
     Form *now_i[3] = { form_sym(a, sp, intern_cstr(e->st, "when")),
                        form_list(a, sp, eq1_i, 3),
                        ov_drop_form(e, ov_sym_target, "__ov_place_old", k, cl,
-                                    ov_elem_desc(&b->type), sp) };
+                                    ov_elem_desc(&b->type), ov_mm_boxed_vals(&b->type), sp) };
     /* (when (= s 2) (tur-owned-place-park ID (fn [] : int (do FREE 0)))) */
     Form *eq2_i[3] = { form_sym(a, sp, intern_cstr(e->st, "=")),
                        form_sym(a, sp, intern_cstr(e->st, "__ov_place_s")),
                        form_int(a, sp, 2) };
     Form *tdo_i[3] = { form_sym(a, sp, intern_cstr(e->st, "do")),
                        ov_drop_form(e, ov_sym_target, "__ov_place_old", k, cl,
-                                    ov_elem_desc(&b->type), sp),
+                                    ov_elem_desc(&b->type), ov_mm_boxed_vals(&b->type), sp),
                        form_int(a, sp, 0) };
     Form *fn_i[3] = { form_sym(a, sp, intern_cstr(e->st, "fn")),
                       form_vec(a, sp, NULL, 0),
@@ -5023,7 +5044,13 @@ static void ov_gp_walk(OvGp *w, const Expr *x, bool value_free) {
                 int64_t edesc = x->as.call_.n_args ? ov_elem_desc(&x->as.call_.args[0]->type) : 0;
                 if (mset || mdel) {
                     const Binding *mg = ov_gp_place(w, x->as.call_.args[0]);
-                    if (mg && (ov_gp_closures(w, x->as.call_.args[0]) || edesc) &&
+                    /* P7: a by-value struct's box: nothing but the map holds
+                     * it, so the discard frees it at once (bit 1). */
+                    if (mg && ov_mm_boxed_vals(&x->as.call_.args[0]->type) &&
+                        ov_retarget_owned(g_ov_elab, (Expr *)x,
+                                          mset ? "mutmap-set-o!" : "mutmap-delete-o!", 2))
+                        fb = x->as.call_.fn_binding;
+                    else if (mg && (ov_gp_closures(w, x->as.call_.args[0]) || edesc) &&
                         ov_retarget_owned(g_ov_elab, (Expr *)x,
                                           mset ? "mutmap-set-o!" : "mutmap-delete-o!",
                                           8 + 256 * ov_place_wire_id(mg) +

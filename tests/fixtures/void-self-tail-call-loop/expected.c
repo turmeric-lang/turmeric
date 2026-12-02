@@ -9095,7 +9095,8 @@ static int64_t tur_hyowned_hydrop_hyword(int64_t w, int64_t desc) {
       if (s) {
           for (uint64_t i = 0; i < s->cap; i++) {
               if (s->slots[i].tag != TUR_MM_OCCUPIED || !s->slots[i].value) continue;
-              if (fl & 4) TUR_CLOSURE_DROP(s->slots[i].value);
+              if (fl & 1) free((void*)(intptr_t)s->slots[i].value);
+              else if (fl & 4) TUR_CLOSURE_DROP(s->slots[i].value);
               else if (fl & 8) (void)tur_hyowned_hydrop_hyword(s->slots[i].value, sub);
           }
           free(s);
