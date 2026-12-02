@@ -30,11 +30,12 @@
 > 2026-12-01 to replace the refusal of a `set!` of a global holding a
 > container (TUR-E0722), is built for a `Vec` or `MutableMap` (closures
 > included), a `Map` or `Set` whose elements own nothing, and a struct of
-> plain fields and such containers (S1: read through its fields; S2: lent
-> whole by reference, `(render (& state))`, and rebuilt by a function,
-> `(set! state (step (& state) dt))`)**: a `set!` frees what it replaces,
-> deferred while a use holding it runs. A `Map` of closures and a struct
-> holding closures are still refused (TUR-E0722); P8 (graduation) waits for
+> plain fields, such containers and closures (S1: read through its fields;
+> S2: lent whole by reference, `(render (& state))`, and rebuilt by a
+> function, `(set! state (step (& state) dt))`; S3: closures in it, called
+> in place)**: a `set!` frees what it replaces, deferred while a use
+> holding it runs. A `Map` of closures, and a struct nesting a struct that
+> owns something, are still refused (TUR-E0722); P8 (graduation) waits for
 > them.
 > An `rc`-shared container is P6's open part.
 >
@@ -979,8 +980,8 @@ Each phase lands with a leak-checked fixture for what it frees and an
      back to 0. Fixture: `owned-mutmap-closures-discarded` (leak-checked,
      the same output on all three engines; flag off it leaks 664 B in 7
      allocations).
-   - **Not yet**: a `Map` of closures, a struct holding closures (a struct
-     of plain containers is S1 and S2 below), a `^thread-local` container
+   - **Not yet**: a `Map` of closures (a struct holding containers and
+     closures is S1-S3 below), a `^thread-local` container
      freed at its thread's exit (the per-thread block's destructor only
      drops closures; the thread's last container leaks), and the TCO caveat
      P6 has: a counted call in tail position is no longer a tail call.
@@ -1041,9 +1042,8 @@ Each phase lands with a leak-checked fixture for what it frees and an
      uses (the whole struct handed on stays refused, pointing at the
      fields). S2: the two inferences -- a `&T` parameter that is lent,
      and a function that rebuilds the struct from one -- which together
-     admit the idiom above. A struct with a closure field, or a nested
-     struct that owns something, stays refused until its own drop is
-     settled.
+     admit the idiom above. S3: closures in the struct. A nested struct
+     that owns something stays refused until its own drop is settled.
    - **S1, as built** (`ov_struct_place_def`, `ov_struct_place_rewrite_set`):
      a struct whose fields are plain values and containers whose elements
      own nothing (a container of closures in a struct stays TUR-E0722),
@@ -1104,6 +1104,47 @@ Each phase lands with a leak-checked fixture for what it frees and an
      a rebuild).
      Not covered: a `&mut T` parameter (`(set! @s v)` through it would
      store without the free), and a by-value `T` parameter.
+   - **S3, as built 2026-12-02: closures in the struct.** Two shapes, each
+     the machinery of an earlier place, per field:
+     *A Vec or MutableMap of closures as a field* is a closure container
+     place's (P7b): the `set!` frees the old container with its closures;
+     a call through an element, `((vec-get (. g f) i) x)`, and an element
+     handed to code that may call it are counted; `vec-set!`,
+     `vec-drop-last!` and `mutmap-set!` / `mutmap-delete!` hand the closure
+     they discard to the place (bit 3 of `owned`); a `let` of the program's
+     own that binds an element is TUR-E0720. The checks that asked "does
+     this place own closures" now ask it of the field (`ov_gp_closures`,
+     `ov_form_closures`), through a macro's `__tur_` alias too, which now
+     records the field it names. *A closure field* is a closure place's
+     (P6): the `set!` compares each old closure field with the new value's
+     (`tur-owned-same?`) and hands the ones let go of to
+     `tur-owned-place-replace`, which drops them now or once the uses in
+     flight are done; a call through it, `((. g f) x)`, is counted; any
+     other use of it -- bound by the program's `let`, handed to a function,
+     stored into with `set!` -- is TUR-E0720 once the global is reassigned.
+     R1 takes for a closure field a closure the place can own: a lambda, a
+     named function, a fresh-closure call, a local (moved), a `defn`
+     parameter (consumed, its box owning its env), or one of the global's
+     own closure fields, each once (TUR-E0719 otherwise). The initial value
+     must be the constructor over fresh closures and containers.
+     S2's inference covers closure fields: a lent `&T` parameter may call
+     its closure field (calling the handle keeps nothing), and a rebuild's
+     closure fields are fresh closures or the parameter's own, each once.
+     A rebuild that calls a closure field is not one: the closure may
+     reassign the global.
+     Found on the way: R2 took a macro's `__tur_` alias of a struct
+     place's field for the whole struct, so `vec-set!` and `vec-drop-last!`
+     on a field were refused as "hands the whole struct on" (S1); and a
+     struct global nesting a struct that holds a container was neither a
+     place nor refused, so its `set!` leaked silently -- TUR-E0722 now looks
+     through nested by-value structs.
+     Fixtures: `owned-global-struct-closures` (leak-checked, the same output
+     on all three engines; flag off it leaks 928 B in 17 allocations),
+     `errors/owned-global-struct-closure-not-lent`;
+     `errors/owned-global-container-set`'s struct case is now a nested
+     struct that holds a Vec.
+     Not yet: `(set! (. g f) v)` on a closure field (refused; reassign the
+     global), a closure field handed to a parameter that only calls it.
 9. **P8: graduation.** The refused-site counts, the migrations, and the flag
    becomes the default. Not before P7: the flag does not graduate with a
    refusal that limits what a global can hold.

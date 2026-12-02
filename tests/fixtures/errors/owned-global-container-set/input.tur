@@ -8,20 +8,20 @@
 ;;   routes -- a persistent Map of closures: its versions share their
 ;;             entries, and a closure carries no count, so freeing a Map does
 ;;             not free its closures
-;;   hooks  -- a struct that holds a Vec of closures (a struct of plain
-;;             containers is freed: owned-global-struct-dropped)
+;;   world  -- a struct that holds a struct that holds a Vec (a struct of
+;;             containers and closures is freed: owned-global-struct-dropped,
+;;             owned-global-struct-closures)
 ;;
 ;; Change the container in place instead.
 
-(defstruct Hooks [items : (Vec (fn [int] int)) n : int])
-
-(defn fresh-hooks [] : (Vec (fn [int] int)) (vec-new))
+(defstruct Inner [items : (Vec int)])
+(defstruct World [inner : Inner n : int])
 
 (def ^mut routes : (Map int (fn [int] int)) (map-new))
-(def ^mut hooks : Hooks (Hooks (vec-new) 0))
+(def ^mut world : World (World (Inner (vec-new)) 0))
 
 (defn main [] : int
   (set! routes (map-assoc routes 1 (fn [x : int] : int (+ x 1))))
-  (set! hooks (Hooks (fresh-hooks) 1))
+  (set! world (World (Inner (vec-new)) 1))
   (println (map-count routes))
   0)

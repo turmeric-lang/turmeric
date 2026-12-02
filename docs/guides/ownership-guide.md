@@ -226,9 +226,21 @@ so far:
   reassigned, handing the struct itself on, lending it to a function that
   keeps one of its containers, or storing into a container field is
   TUR-E0720, and a `set!` value that is neither is TUR-E0719.
+- **A `^mut` global struct owns the closures in it too**: a closure field,
+  and a `Vec` or `MutableMap` of closures. A `set!` frees each closure the
+  new value does not hold, and `vec-set!` the closure it overwrites. Call
+  a closure in it in place -- `((. app on-tick) x)`,
+  `((vec-get (. app handlers) i) x)` -- or from a function you lend the
+  struct to; once the global is reassigned, binding one with your own
+  `let`, handing it to a function, or `(set! (. app on-tick) f)` is
+  TUR-E0720 (reassign the global with the new closure instead). What you
+  store in a closure field must be a closure it can own -- a lambda, a
+  named function, a local (moved), a parameter (consumed) or the global's
+  own -- else TUR-E0719.
 - **Some globals that hold a container cannot be reassigned yet.** A
-  persistent `Map` of closures, or a struct holding closures, is not freed
-  when a `set!` replaces it, so for now the flag refuses the `set!`
+  persistent `Map` of closures, or a struct nesting a struct that holds a
+  container or a closure, is not freed when a `set!` replaces it, so for
+  now the flag refuses the `set!`
   (TUR-E0722) rather than leak it. Change the container in place
   (`vec-push!`, `vec-set!`, `mutmap-set!`, ...). The rest of phase P7 of the
   plan lifts this, and the flag does not become the default before it does.

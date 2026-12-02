@@ -1,0 +1,8 @@
+TUR-E0720
+binds one of its closures with `let` -- call it in place, `((. g f) x)`
+binds one of its closures with `let` -- call it in place, `((vec-get g i) x)`
+hands on one of its closures -- call it in place
+lends it to a function that may keep it or one of its containers
+stores into one of its closure fields
+TUR-E0719
+field 'on-tick' of its new value must be a closure it can own, but it is a global, which keeps it

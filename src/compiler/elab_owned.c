@@ -137,6 +137,34 @@ static bool ov_struct_field_container(const AdtDef *def, uint32_t fi, OvKind *ki
     return ov_drop_eligible(c->fields[fi].full_type, kind, &closures);
 }
 
+/* P7 S3: field `fi` of `def` holds a closure (a boxed function value). */
+static bool ov_struct_closure_field(const AdtDef *def, uint32_t fi);
+
+/* A by-value struct holding, directly or through a nested by-value struct,
+ * a container or a closure: what a `set!` of a global would leak. */
+static bool ov_struct_holds_owner(const Type *t, int depth) {
+    const AdtDef *def = ov_byval_struct(t);
+    if (!def || depth > 8) return false;
+    const CtorDef *c = def->ctors[0];
+    for (uint32_t fi = 0; fi < c->n_fields; fi++) {
+        const Type *ft = c->fields[fi].full_type;
+        if (!ft) continue;
+        if (ov_is_container(ft) || ov_struct_closure_field(def, fi) ||
+            ov_struct_holds_owner(ft, depth + 1))
+            return true;
+    }
+    return false;
+}
+
+/* P7 S3: field `fi` of `def` holds a closure (a boxed function value). */
+static bool ov_struct_closure_field(const AdtDef *def, uint32_t fi) {
+    if (!def) return false;
+    const CtorDef *c = def->ctors[0];
+    if (fi >= c->n_fields || !c->fields[fi].name || !c->fields[fi].full_type) return false;
+    const Type *ft = c->fields[fi].full_type;
+    return ft->kind == TY_FN && !ft->as.fn.cfnptr;
+}
+
 static bool ov_struct_has_container(const Type *t) {
     const AdtDef *def = ov_byval_struct(t);
     if (!def) return false;
@@ -292,6 +320,8 @@ static bool g_ov_any_container_place;
 static const AdtDef *ov_struct_place_def(const Binding *b);
 static const AdtDef *ov_struct_place_type(const Type *t);
 static bool ov_counted_wrapper(const Expr *x);
+static const Expr *ov_peel_fn_arg(const Expr *a);
+static bool ov_fresh_fn(const Expr *x, int depth);
 
 /* Is `x` the handle: the local (or a local bound to it), or a call to an
  * identity function on it whose other arguments do not name it. */
@@ -532,8 +562,12 @@ static bool ov_ok(OvWalk *w, const Expr *x, bool value_free) {
             return !ov_mentions(w, x->as.defer_.body);
         case EX_CALL: {
             if (x->as.call_.fn_expr) {
-                /* An indirect callee may keep anything it is handed. */
-                if (!ov_ok(w, x->as.call_.fn_expr, false)) return false;
+                /* An indirect callee may keep anything it is handed.  (P7 S3:
+                 * calling the handle itself -- a struct's closure field --
+                 * keeps nothing.) */
+                if (!ov_is_v_var(w, x->as.call_.fn_expr) &&
+                    !ov_ok(w, x->as.call_.fn_expr, false))
+                    return false;
                 for (uint32_t i = 0; i < x->as.call_.n_args; i++)
                     if (!ov_ok(w, x->as.call_.args[i], false)) return false;
                 return ov_ok(w, x->as.call_.dict_arg, false);
@@ -831,7 +865,8 @@ static bool ov_ref_param_lent(const Binding *p, const Expr *body, const Expr *co
     if (!def || n_ex > OV_MAX_ALIAS) return false;
     for (uint32_t fi = 0; fi < def->ctors[0]->n_fields; fi++) {
         OvKind k;
-        if (!ov_struct_field_container(def, fi, &k)) continue;
+        if (!ov_struct_field_container(def, fi, &k) && !ov_struct_closure_field(def, fi))
+            continue;
         OvWalk w;
         memset(&w, 0, sizeof w);
         w.sv = p;
@@ -874,7 +909,7 @@ static const Binding *ov_rb_param(const OvRb *r, const Expr *x) {
 
 /* `(. @p f)`: p, with f's index in *fi. */
 static const Binding *ov_rb_param_field(const OvRb *r, const Expr *a, uint32_t *fi) {
-    a = ov_peel(a);
+    a = ov_peel_fn_arg(a);
     if (!a || a->kind != EX_GET_FIELD) return NULL;
     const Expr *d = ov_peel(a->as.get_field_.struct_expr);
     if (!d || d->kind != EX_DEREF) return NULL;
@@ -894,13 +929,13 @@ static bool ov_rb_take(OvRb *r, const Binding *p, uint32_t fi, uint64_t *used, c
  * source, or a local of a tail `let` bound to either (a fresh one kept
  * nowhere but here).  The interpreter's elaboration binds a constructor's
  * arguments in such a `let`. */
-static bool ov_rb_ctor_arg(OvRb *r, const Expr *a, uint64_t *used, const Binding **locals,
-                           uint32_t *n_locals) {
+static bool ov_rb_ctor_arg(OvRb *r, const Expr *a, bool cl, uint64_t *used,
+                           const Binding **locals, uint32_t *n_locals) {
     uint32_t fi = 0;
     const Binding *p = ov_rb_param_field(r, a, &fi);
     if (p) return ov_rb_take(r, p, fi, used, a);
-    if (ov_fresh(a, 0)) return true;
-    const Expr *pa = ov_peel(a);
+    if (cl ? ov_fresh_fn(a, 0) : ov_fresh(a, 0)) return true;
+    const Expr *pa = ov_peel_fn_arg(a);
     if (!pa || pa->kind != EX_VAR || !pa->as.var.binding) return false;
     const Binding *lb = pa->as.var.binding;
     for (uint32_t li = r->n_lets; li-- > 0;) {
@@ -914,7 +949,7 @@ static bool ov_rb_ctor_arg(OvRb *r, const Expr *a, uint64_t *used, const Binding
             const Expr *init = lt->as.let_.bindings[j].init;
             p = ov_rb_param_field(r, init, &fi);
             if (p) return ov_rb_take(r, p, fi, used, a);   /* the field walk follows the alias */
-            if (!ov_fresh(init, 0)) return false;
+            if (!(cl ? ov_fresh_fn(init, 0) : ov_fresh(init, 0))) return false;
             OvWalk w;
             memset(&w, 0, sizeof w);
             w.v = lb;
@@ -979,8 +1014,9 @@ static bool ov_rb_tail(OvRb *r, const Expr *x, int depth) {
             uint32_t nloc = 0;
             for (uint32_t fi = 0; fi < x->as.call_.n_args; fi++) {
                 OvKind k;
-                if (!ov_struct_field_container(r->def, fi, &k)) continue;
-                if (!ov_rb_ctor_arg(r, x->as.call_.args[fi], &used, locals, &nloc))
+                bool cl = ov_struct_closure_field(r->def, fi);   /* P7 S3 */
+                if (!cl && !ov_struct_field_container(r->def, fi, &k)) continue;
+                if (!ov_rb_ctor_arg(r, x->as.call_.args[fi], cl, &used, locals, &nloc))
                     return false;
             }
             return true;
@@ -2715,7 +2751,7 @@ bool elab_owned_check_container_global_set(const Binding *b, Span at) {
     memset(&val, 0, sizeof val);
     memset(&key, 0, sizeof key);
     OvKind k = ov_container_kind(&b->type, &val, &key);
-    if (k == OC_NONE && !ov_struct_has_container(&b->type)) return true;
+    if (k == OC_NONE && !ov_struct_holds_owner(&b->type, 0)) return true;
     experiment_warn_if_used("owned-containers");
     const char *nm = b->name ? b->name->name : "?";
     /* Why this global is not a place (ov_container_place_kind, the def). */
@@ -2723,11 +2759,10 @@ bool elab_owned_check_container_global_set(const Binding *b, Span at) {
         k == OC_NONE
             ? (ov_struct_place_def(b)
                    ? "its initial value is not its constructor over fresh "
-                     "containers, so it does not own them"
-                   : "it is a struct with a field that owns more than a plain "
-                     "container (a closure, a container of closures, a nested "
-                     "struct that owns something), which a `set!` does not free "
-                     "yet")
+                     "containers and closures, so it does not own them"
+                   : "it is a struct with a field that holds something a `set!` "
+                     "does not free yet (a persistent Map of closures, a nested "
+                     "struct that owns something)")
         : (k == OC_MAP && ov_owning_type(&val))
             ? "its values are closures, which freeing a persistent "
                                  "Map does not free (its versions share them)"
@@ -2750,7 +2785,7 @@ bool elab_owned_check_container_global_set(const Binding *b, Span at) {
                             "the one it replaces: %s (owned-containers-plan P7); for "
                             "now change it in place instead (vec-push!, vec-set!, "
                             "vec-drop-last!, mutmap-set!, mutmap-delete!)",
-                            nm, k == OC_NONE ? "a struct with a container in it"
+                            nm, k == OC_NONE ? "a struct with a container or closure in it"
                                 : k == OC_VEC ? "a Vec" : "a MutableMap", why);
     return false;
 }
@@ -2845,6 +2880,31 @@ static const char *ov_place_owner_refusal(const Expr *x, int depth) {
     }
 }
 
+
+/* P7 S3: why `a` is not a closure a struct place's closure field can own,
+ * or NULL (a local is moved, a `defn` parameter consumed, as for a closure
+ * place's `set!`). */
+static const char *ov_closure_owner_refusal(Expr *a) {
+    const Expr *pv = ov_peel_fn_arg(a);
+    if (pv && pv->kind == EX_VAR && pv->as.var.binding && !pv->as.var.binding->is_global) {
+        Binding *vb = pv->as.var.binding;
+        if (vb->is_borrow) return "it is a borrowed view, owned elsewhere";
+        if (vb->is_param && vb->owned_lambda_param)
+            return "it is a parameter of a lambda, which its caller still owns";
+        if (vb->owned_is_read) return "it is a borrowed read of a container's element";
+        if (vb->is_param) vb->own_consumed_param = true;
+        vb->own_moved = true;
+        binding_mark_moved(vb, a->span);
+        for (Binding *r = vb->owned_alias_of; r && !r->is_global; r = r->owned_alias_of) {
+            if (r->is_param && !r->owned_lambda_param) r->own_consumed_param = true;
+            r->own_moved = true;
+            binding_mark_moved(r, a->span);
+        }
+        elab_owned_box_takes_env(a);
+        return NULL;
+    }
+    return ov_place_owner_refusal(a, 0);
+}
 
 static void ov_place_refuse(const Expr *at, const char *gname, const char *why) {
     experiment_warn_if_used("owned-containers");
@@ -3061,12 +3121,24 @@ static OvKind ov_container_place_kind(const Binding *b) {
 
 /* Does container place `b` own closure elements (freed with it)? */
 static bool ov_place_closures(const Binding *b) {
-    if (!b || !b->owned_place_kind) return false;
+    if (!b || !b->owned_place_kind || b->owned_place_kind == OV_STRUCT_PLACE) return false;
     Type val, key;
     memset(&val, 0, sizeof val);
     memset(&key, 0, sizeof key);
     (void)ov_container_kind(&b->type, &val, &key);
     return ov_owning_type(&val);
+}
+
+/* P7 S3: does field `fi` of struct `def` hold a Vec or MutableMap of
+ * closures (freed with it)? */
+static bool ov_field_closures(const AdtDef *def, uint32_t fi) {
+    if (!def || fi >= def->ctors[0]->n_fields || !def->ctors[0]->fields[fi].full_type)
+        return false;
+    Type val, key;
+    memset(&val, 0, sizeof val);
+    memset(&key, 0, sizeof key);
+    OvKind k = ov_container_kind(def->ctors[0]->fields[fi].full_type, &val, &key);
+    return (k == OC_VEC || k == OC_MUTMAP) && ov_owning_type(&val);
 }
 
 /* Called from elab_owned_note_global_def: make `b` a container place when
@@ -3101,13 +3173,33 @@ static const AdtDef *ov_struct_place_type(const Type *t) {
             memset(&val, 0, sizeof val);
             memset(&key, 0, sizeof key);
             (void)ov_container_kind(ft, &val, &key);
-            if (ov_owning_type(&val)) return NULL;
+            /* P7 S3: a Vec's or MutableMap's closures are freed with it, as
+             * a container place's are; a persistent Map's versions share
+             * theirs. */
+            if (ov_owning_type(&val) && k != OC_VEC && k != OC_MUTMAP) return NULL;
             any = true;
             continue;
         }
+        /* P7 S3: a closure field, freed when a `set!` lets go of it. */
+        if (ov_struct_closure_field(def, fi)) { any = true; continue; }
         if (!ov_owns_nothing(*ft, 0)) return NULL;
     }
     return any ? def : NULL;
+}
+
+/* P7 S3: is field `fi` of struct place `g` a closure? */
+static bool ov_struct_place_field_is_closure(const Binding *g, uint32_t fi) {
+    return g && g->owned_place_kind == OV_STRUCT_PLACE &&
+           ov_struct_closure_field(ov_byval_struct(&g->type), fi);
+}
+
+/* `(. g f)` of a closure field of struct place g: g, else NULL. */
+static const Binding *ov_closure_field_read(const Expr *x) {
+    x = ov_peel(x);
+    if (!x || x->kind != EX_GET_FIELD) return NULL;
+    const Expr *se = ov_peel(x->as.get_field_.struct_expr);
+    const Binding *sb = (se && se->kind == EX_VAR) ? se->as.var.binding : NULL;
+    return ov_struct_place_field_is_closure(sb, x->as.get_field_.field_idx) ? sb : NULL;
 }
 
 /* Is field `fi` of a struct place one of its containers? */
@@ -3134,16 +3226,17 @@ static bool ov_struct_ctor_fresh(const AdtDef *def, const Expr *init) {
         return false;
     for (uint32_t fi = 0; fi < c->as.call_.n_args; fi++) {
         OvKind k;
-        if (!ov_struct_field_container(def, fi, &k)) continue;
-        const Expr *a = ov_peel(c->as.call_.args[fi]);
+        bool cl = ov_struct_closure_field(def, fi);
+        if (!cl && !ov_struct_field_container(def, fi, &k)) continue;
+        const Expr *a = cl ? ov_peel_fn_arg(c->as.call_.args[fi]) : ov_peel(c->as.call_.args[fi]);
         if (lt && a && a->kind == EX_VAR) {
             const Expr *li = NULL;
             for (uint32_t j = 0; j < lt->as.let_.n; j++)
                 if (lt->as.let_.bindings[j].binding == a->as.var.binding)
                     li = lt->as.let_.bindings[j].init;
-            if (li && ov_fresh(li, 0)) continue;
+            if (li && (cl ? ov_fresh_fn(li, 0) : ov_fresh(li, 0))) continue;
         }
-        if (!ov_fresh(a, 0)) return false;
+        if (!(cl ? ov_fresh_fn(a, 0) : ov_fresh(a, 0))) return false;
     }
     return true;
 }
@@ -3170,7 +3263,7 @@ static bool ov_container_place_def(Binding *b, const Expr *init, bool had_forwar
 }
 
 static const char *ov_kind_noun(OvKind k) {
-    if ((int)k == OV_STRUCT_PLACE) return "struct (with its containers)";
+    if ((int)k == OV_STRUCT_PLACE) return "struct (the containers and closures in it)";
     switch (k) {
         case OC_VEC:    return "Vec";
         case OC_MUTMAP: return "MutableMap";
@@ -3274,7 +3367,7 @@ static bool ov_struct_place_rebuild_ok(const Binding *g, const Expr *c) {
     if (!why) return true;
     experiment_warn_if_used("owned-containers");
     diag_emit_with_code(DIAG_ERROR, c->span, TUR_E0719_OWN_ARG_NOT_AN_OWNER,
-                        "'%s' is a `^mut` global that owns the containers in its "
+                        "'%s' is a `^mut` global that owns the containers and closures in its "
                         "fields -- `set!` frees the ones the new value does not hold -- "
                         "so its new value must be built with its constructor here, or "
                         "by a function that rebuilds it from `(& %s)`; '%s' cannot "
@@ -3305,7 +3398,7 @@ static bool ov_struct_place_value_ok(const Binding *g, const Expr *value) {
         c->as.call_.n_args != def->ctors[0]->n_fields) {
         experiment_warn_if_used("owned-containers");
         diag_emit_with_code(DIAG_ERROR, value->span, TUR_E0719_OWN_ARG_NOT_AN_OWNER,
-                            "'%s' is a `^mut` global that owns the containers in its "
+                            "'%s' is a `^mut` global that owns the containers and closures in its "
                             "fields -- `set!` frees the ones the new value does not "
                             "hold -- so its new value must be built with its "
                             "constructor here, over containers it can own, or by a "
@@ -3320,6 +3413,44 @@ static bool ov_struct_place_value_ok(const Binding *g, const Expr *value) {
     uint32_t n_moved = 0;
     for (uint32_t fi = 0; fi < c->as.call_.n_args; fi++) {
         OvKind k;
+        const char *fname = def->ctors[0]->fields[fi].name ? def->ctors[0]->fields[fi].name : "?";
+        /* P7 S3: a closure field -- one of the global's own (each once), or
+         * a closure it can own. */
+        if (ov_struct_closure_field(def, fi)) {
+            Expr *ca = c->as.call_.args[fi];
+            if (lt) {
+                const Expr *pv = ov_peel_fn_arg(ca);
+                for (uint32_t j = 0; pv && pv->kind == EX_VAR && j < lt->as.let_.n; j++)
+                    if (lt->as.let_.bindings[j].binding == pv->as.var.binding) {
+                        ca = lt->as.let_.bindings[j].init;
+                        break;
+                    }
+            }
+            const Expr *pc = ov_peel_fn_arg(ca);
+            const char *why = NULL;
+            if (pc && pc->kind == EX_GET_FIELD) {
+                const Expr *se = ov_peel(pc->as.get_field_.struct_expr);
+                if (se && se->kind == EX_VAR && se->as.var.binding == g) {
+                    uint32_t gf = pc->as.get_field_.field_idx;
+                    if (gf < 64 && !(own_fields & ((uint64_t)1 << gf))) {
+                        own_fields |= (uint64_t)1 << gf;
+                        continue;
+                    }
+                    why = "one of the global's own closures, which another field "
+                          "already holds";
+                }
+            }
+            if (!why) why = ov_closure_owner_refusal(ca);
+            if (!why) continue;
+            experiment_warn_if_used("owned-containers");
+            diag_emit_with_code(DIAG_ERROR, ca->span, TUR_E0719_OWN_ARG_NOT_AN_OWNER,
+                                "'%s' is a `^mut` global that owns the closures in its "
+                                "fields -- `set!` frees the ones the new value does not "
+                                "hold -- so field '%s' of its new value must be a closure "
+                                "it can own, but %s (owned-containers-plan P7)",
+                                gn, fname, why);
+            return false;
+        }
         if (!ov_struct_field_container(def, fi, &k)) continue;
         const Expr *a = c->as.call_.args[fi];
         if (lt) {
@@ -3361,7 +3492,7 @@ static bool ov_struct_place_value_ok(const Binding *g, const Expr *value) {
         if (twice) {
             experiment_warn_if_used("owned-containers");
             diag_emit_with_code(DIAG_ERROR, a->span, TUR_E0719_OWN_ARG_NOT_AN_OWNER,
-                                "'%s' is a `^mut` global that owns the containers in its "
+                                "'%s' is a `^mut` global that owns the containers and closures in its "
                                 "fields, so each must be in one field only, but field "
                                 "'%s' of its new value is %s that another field already "
                                 "holds (owned-containers-plan P7)",
@@ -3371,7 +3502,7 @@ static bool ov_struct_place_value_ok(const Binding *g, const Expr *value) {
         }
         experiment_warn_if_used("owned-containers");
         diag_emit_with_code(DIAG_ERROR, a->span, TUR_E0719_OWN_ARG_NOT_AN_OWNER,
-                            "'%s' is a `^mut` global that owns the containers in its "
+                            "'%s' is a `^mut` global that owns the containers and closures in its "
                             "fields, so field '%s' of its new value must be one it can "
                             "own: a fresh container, a local (moved), or one of the "
                             "global's own fields (owned-containers-plan P7)",
@@ -3436,10 +3567,18 @@ static Form *ov_struct_place_rewrite_set(Elab *e, const Form *call, const Bindin
     Span sp = call->span;
     const AdtDef *def = ov_byval_struct(&b->type);
     const CtorDef *c = def->ctors[0];
-    uint32_t nc = 0;
-    for (uint32_t fi = 0; fi < c->n_fields; fi++)
+    uint32_t nc = 0, ncl = 0;
+    for (uint32_t fi = 0; fi < c->n_fields; fi++) {
         if (ov_struct_place_field_is_container(b, fi)) nc++;
-    Form **binds = (Form **)arena_alloc(a, (2 + 4 * nc) * sizeof(Form *));
+        if (ov_struct_place_field_is_closure(b, fi)) ncl++;
+    }
+    Form **binds = (Form **)arena_alloc(a, (2 + 4 * (nc + ncl)) * sizeof(Form *));
+    /* P7 S3: each closure field the new value lets go of goes to the place,
+     * which drops it now or once no use of the global is running:
+     * `(when __ov_dead_i (tur-owned-place-replace ID __ov_old_i 1))`. */
+    Form **cl_i = (Form **)arena_alloc(a, (ncl + 2) * sizeof(Form *));
+    uint32_t ncli = 0;
+    cl_i[ncli++] = form_sym(a, sp, intern_cstr(e->st, "do"));
     uint32_t nb = 0;
     Form *nv = (Form *)call->as.list.items[2];
     Form *tf = type_to_form(e, &b->type, sp);
@@ -3453,8 +3592,9 @@ static Form *ov_struct_place_rewrite_set(Elab *e, const Form *call, const Bindin
     uint32_t nf = 0;
     free_i[nf++] = form_sym(a, sp, intern_cstr(e->st, "do"));
     for (uint32_t fi = 0; fi < c->n_fields; fi++) {
-        OvKind k;
-        if (!ov_struct_field_container(def, fi, &k)) continue;
+        OvKind k = OC_NONE;
+        bool is_cl = ov_struct_place_field_is_closure(b, fi);
+        if (!is_cl && !ov_struct_field_container(def, fi, &k)) continue;
         char oldn[32], deadn[32];
         snprintf(oldn, sizeof oldn, "__ov_old_%u", (unsigned)fi);
         snprintf(deadn, sizeof deadn, "__ov_dead_%u", (unsigned)fi);
@@ -3464,11 +3604,13 @@ static Form *ov_struct_place_rewrite_set(Elab *e, const Form *call, const Bindin
                           form_sym(a, sp, intern_cstr(e->st, c->fields[fi].name)) };
         binds[nb++] = form_sym(a, sp, intern_cstr(e->st, oldn));
         binds[nb++] = form_list(a, sp, rd_i, 3);
-        Form **cmps = (Form **)arena_alloc(a, (nc + 1) * sizeof(Form *));
+        Form **cmps = (Form **)arena_alloc(a, (nc + ncl + 1) * sizeof(Form *));
         uint32_t ncmp = 0;
         cmps[ncmp++] = form_sym(a, sp, intern_cstr(e->st, "or"));
         for (uint32_t fj = 0; fj < c->n_fields; fj++) {
-            if (!ov_struct_place_field_is_container(b, fj)) continue;
+            if (is_cl ? !ov_struct_place_field_is_closure(b, fj)
+                      : !ov_struct_place_field_is_container(b, fj))
+                continue;
             Form *nr_i[3] = { form_sym(a, sp, intern_cstr(e->st, ".")),
                               form_sym(a, sp, intern_cstr(e->st, "__ov_place_new")),
                               form_sym(a, sp, intern_cstr(e->st, c->fields[fj].name)) };
@@ -3481,9 +3623,23 @@ static Form *ov_struct_place_rewrite_set(Elab *e, const Form *call, const Bindin
         Form *not_i[2] = { form_sym(a, sp, intern_cstr(e->st, "not")), shared };
         binds[nb++] = form_sym(a, sp, intern_cstr(e->st, deadn));
         binds[nb++] = form_list(a, sp, not_i, 2);
+        if (is_cl) {
+            Form *rep_i[4] = { form_sym(a, sp, intern_cstr(e->st, "tur-owned-place-replace")),
+                               form_int(a, sp, ov_place_wire_id(b)),
+                               form_sym(a, sp, intern_cstr(e->st, oldn)),
+                               form_int(a, sp, 1) };
+            Form *cw_i[3] = { form_sym(a, sp, intern_cstr(e->st, "when")),
+                              form_sym(a, sp, intern_cstr(e->st, deadn)),
+                              form_list(a, sp, rep_i, 4) };
+            cl_i[ncli++] = form_list(a, sp, cw_i, 3);
+            continue;
+        }
         Form *when_i[3] = { form_sym(a, sp, intern_cstr(e->st, "when")),
                             form_sym(a, sp, intern_cstr(e->st, deadn)),
-                            ov_drop_form(e, ov_sym_target, oldi, k, false, sp) };
+                            /* P7 S3: a Vec or MutableMap of closures
+                             * frees them with it. */
+                            ov_drop_form(e, ov_sym_target, oldi, k,
+                                         ov_field_closures(def, fi), sp) };
         free_i[nf++] = form_list(a, sp, when_i, 3);
     }
     free_i[nf++] = form_int(a, sp, 0);
@@ -3510,10 +3666,12 @@ static Form *ov_struct_place_rewrite_set(Elab *e, const Form *call, const Bindin
     Form *slet_i[4] = { form_sym(a, sp, intern_cstr(e->st, "let")),
                         form_vec(a, sp, sbind_i, 2),
                         form_list(a, sp, now_i, 3), form_list(a, sp, later_i, 3) };
-    Form *let_i[4] = { form_sym(a, sp, intern_cstr(e->st, "let")),
+    cl_i[ncli++] = form_int(a, sp, 0);
+    Form *let_i[5] = { form_sym(a, sp, intern_cstr(e->st, "let")),
                        form_vec(a, sp, binds, nb),
-                       form_list(a, sp, set_i, 3), form_list(a, sp, slet_i, 4) };
-    return form_list(a, sp, let_i, 4);
+                       form_list(a, sp, set_i, 3), form_list(a, sp, cl_i, ncli),
+                       form_list(a, sp, slet_i, 4) };
+    return form_list(a, sp, let_i, 5);
 }
 
 /* `(set! G v)` on a container place (see above). */
@@ -3631,13 +3789,69 @@ static Binding *ov_form_container_place(Elab *e, const Form *f) {
 
 /* `(vec-get G i)` / `(mutmap-get G h k)` of a place whose elements are
  * closures: a read that hands out a closure the place's free would free. */
+/* Does the place container Form `f` names own closures?  A container
+ * place's elements, or (P7 S3) a struct place field's, `(. g f)` / `(.f g)`. */
+static bool ov_form_closures(Elab *e, const Form *f) {
+    Binding *b = ov_form_container_place(e, f);
+    if (!b) return false;
+    if (b->owned_place_kind != OV_STRUCT_PLACE) return ov_place_closures(b);
+    while (f && f->tag == F_LIST && f->as.list.len == 3 && f->as.list.items[0] &&
+           f->as.list.items[0]->tag == F_SYM && f->as.list.items[0]->as.sym == e->sym_ascribe)
+        f = f->as.list.items[1];
+    if (!f || f->tag != F_LIST || f->as.list.len < 2 || !f->as.list.items[0] ||
+        f->as.list.items[0]->tag != F_SYM || !f->as.list.items[0]->as.sym)
+        return false;
+    const char *h = f->as.list.items[0]->as.sym->name;
+    const char *fname = NULL;
+    if (strcmp(h, ".") == 0 && f->as.list.len == 3 && f->as.list.items[2] &&
+        f->as.list.items[2]->tag == F_SYM && f->as.list.items[2]->as.sym)
+        fname = f->as.list.items[2]->as.sym->name;
+    else if (h[0] == '.' && h[1] && f->as.list.len == 2)
+        fname = h + 1;
+    const AdtDef *def = ov_byval_struct(&b->type);
+    if (!def || !fname) return false;
+    for (uint32_t fi = 0; fi < def->ctors[0]->n_fields; fi++)
+        if (def->ctors[0]->fields[fi].name && strcmp(def->ctors[0]->fields[fi].name, fname) == 0)
+            return ov_field_closures(def, fi);
+    return false;
+}
+
+/* P7 S3: `(. g f)` / `(.f g)` naming a closure field of struct place g. */
+static Binding *ov_form_closure_field_place(Elab *e, const Form *f) {
+    while (f && f->tag == F_LIST && f->as.list.len == 3 && f->as.list.items[0] &&
+           f->as.list.items[0]->tag == F_SYM && f->as.list.items[0]->as.sym == e->sym_ascribe)
+        f = f->as.list.items[1];
+    if (!f || f->tag != F_LIST || f->as.list.len < 2 || !f->as.list.items[0] ||
+        f->as.list.items[0]->tag != F_SYM || !f->as.list.items[0]->as.sym)
+        return NULL;
+    const char *h = f->as.list.items[0]->as.sym->name;
+    const Form *sv = NULL;
+    const char *fname = NULL;
+    if (strcmp(h, ".") == 0 && f->as.list.len == 3 && f->as.list.items[2] &&
+        f->as.list.items[2]->tag == F_SYM && f->as.list.items[2]->as.sym) {
+        sv = f->as.list.items[1];
+        fname = f->as.list.items[2]->as.sym->name;
+    } else if (h[0] == '.' && h[1] && f->as.list.len == 2) {
+        sv = f->as.list.items[1];
+        fname = h + 1;
+    }
+    if (!sv || sv->tag != F_SYM || !fname) return NULL;
+    Binding *b = scope_lookup(e->scope, sv->as.sym);
+    if (!b || b->owned_place_kind != OV_STRUCT_PLACE) return NULL;
+    const AdtDef *def = ov_byval_struct(&b->type);
+    for (uint32_t fi = 0; def && fi < def->ctors[0]->n_fields; fi++)
+        if (def->ctors[0]->fields[fi].name && strcmp(def->ctors[0]->fields[fi].name, fname) == 0)
+            return ov_struct_closure_field(def, fi) ? b : NULL;
+    return NULL;
+}
+
 static Binding *ov_form_elem_read_place(Elab *e, const Form *f) {
     if (!f || f->tag != F_LIST || f->as.list.len < 2) return NULL;
     const Form *h = f->as.list.items[0];
     if (!h || h->tag != F_SYM || !h->as.sym || !ov_read_op_name(h->as.sym->name))
         return NULL;
     Binding *pb = ov_form_container_place(e, f->as.list.items[1]);
-    return (pb && ov_place_closures(pb)) ? pb : NULL;
+    return (pb && ov_form_closures(e, f->as.list.items[1])) ? pb : NULL;
 }
 
 /* Wrap `inner` so the places in `ids` count while it runs:
@@ -3680,9 +3894,11 @@ static Form *ov_container_place_rewrite_call(Elab *e, Form *call) {
     if (call->as.list.len < 1) return NULL;
     const Form *head = call->as.list.items[0];
     /* `((vec-get G i) x)`: a call through a closure element runs it while
-     * the place holds it. */
+     * the place holds it.  P7 S3: so does `((. G f) x)`, through a closure
+     * field. */
     {
         Binding *hb = ov_form_elem_read_place(e, head);
+        if (!hb) hb = ov_form_closure_field_place(e, head);
         if (hb) {
             int64_t ids[1] = { ov_place_wire_id(hb) };
             return ov_wrap_counted(e, call, ids, 1);
@@ -3772,6 +3988,7 @@ Form *elab_owned_place_rewrite_let(Elab *e, Form *let_form) {
 typedef struct {
     const Binding *alias[16];   /* `__tur_` macro locals bound to a place */
     const Binding *of[16];      /* ...and the place each names */
+    bool closures[16];          /* ...and whether its container owns closures */
     uint32_t n;
 } OvGp;
 
@@ -3812,6 +4029,28 @@ static const Binding *ov_gp_place(const OvGp *w, const Expr *x) {
     }
     if (ov_counted_wrapper(x)) return ov_gp_place(w, x->as.do_.items[x->as.do_.n - 1]);
     return NULL;
+}
+
+/* Does the place container `x` names own closures (freed with it)?  A
+ * container place's elements, or (P7 S3) a struct place's field's. */
+static bool ov_gp_closures(const OvGp *w, const Expr *x) {
+    const Expr *p = ov_peel(x);
+    if (!p) return false;
+    if (p->kind == EX_VAR) {
+        for (uint32_t i = 0; i < w->n; i++)
+            if (w->alias[i] == p->as.var.binding) return w->closures[i];
+    }
+    if (ov_counted_wrapper(p)) return ov_gp_closures(w, p->as.do_.items[p->as.do_.n - 1]);
+    if (p->kind == EX_CALL && !p->as.call_.fn_expr && !p->as.call_.ctor &&
+        call_dispatch_is_static(p)) {
+        uint32_t k = ov_identity_param(p->as.call_.fn_binding);
+        if (k && k - 1 < p->as.call_.n_args) return ov_gp_closures(w, p->as.call_.args[k - 1]);
+    }
+    const Binding *g = ov_gp_place(w, p);
+    if (!g) return false;
+    if (g->owned_place_kind != OV_STRUCT_PLACE) return ov_place_closures(g);
+    return p->kind == EX_GET_FIELD &&
+           ov_field_closures(ov_byval_struct(&g->type), p->as.get_field_.field_idx);
 }
 
 static void ov_gp_walk(OvGp *w, const Expr *x, bool value_free);
@@ -3859,6 +4098,7 @@ static bool ov_gp_visit(const Expr *c, void *ud) {
 }
 
 static bool ov_gp_struct_field_read(const OvGp *w, const Expr *a) {
+    if (ov_closure_field_read(ov_peel_fn_arg(a))) return true;   /* P7 S3 */
     const Binding *fg = ov_gp_place(w, a);
     const Expr *pk = ov_peel(a);
     return fg && fg->owned_place_kind == OV_STRUCT_PLACE && pk && pk->kind == EX_GET_FIELD;
@@ -3883,6 +4123,19 @@ static void ov_gp_walk(OvGp *w, const Expr *x, bool value_free) {
     }
     switch (x->kind) {
         case EX_GET_FIELD: {
+            /* P7 S3: a closure field of a struct place is only called in
+             * place, `((. g f) x)` (the call is counted). */
+            {
+                const Binding *cg = ov_closure_field_read(x);
+                if (cg) {
+                    if (!value_free)
+                        ov_place_note_keep((Binding *)cg, x->span,
+                                           "hands on one of its closures -- call it in "
+                                           "place, `((. g f) x)`, or pass a lambda that "
+                                           "calls it");
+                    return;
+                }
+            }
             /* A plain field of a struct place is a copy: no use of it. */
             const Expr *se = ov_peel(x->as.get_field_.struct_expr);
             if (se && se->kind == EX_VAR && se->as.var.binding &&
@@ -3908,6 +4161,11 @@ static void ov_gp_walk(OvGp *w, const Expr *x, bool value_free) {
                                        "stores into one of its container fields (the "
                                        "container there would leak) -- change the "
                                        "container in place, or reassign the global");
+                if (ov_struct_place_field_is_closure(sb, x->as.set_field_.field_idx))
+                    ov_place_note_keep((Binding *)sb, x->span,
+                                       "stores into one of its closure fields (the "
+                                       "closure there would leak) -- reassign the "
+                                       "global instead");
                 ov_gp_walk(w, x->as.set_field_.value, false);
                 return;
             }
@@ -3928,7 +4186,7 @@ static void ov_gp_walk(OvGp *w, const Expr *x, bool value_free) {
                 bool mdel = nm && strcmp(nm, "mutmap-delete!") == 0 && x->as.call_.n_args == 3;
                 if (mset || mdel) {
                     const Binding *mg = ov_gp_place(w, x->as.call_.args[0]);
-                    if (mg && ov_place_closures(mg) &&
+                    if (mg && ov_gp_closures(w, x->as.call_.args[0]) &&
                         ov_retarget_owned(g_ov_elab, (Expr *)x,
                                           mset ? "mutmap-set-o!" : "mutmap-delete-o!",
                                           8 + 256 * ov_place_wire_id(mg))) {
@@ -3937,7 +4195,7 @@ static void ov_gp_walk(OvGp *w, const Expr *x, bool value_free) {
                     }
                 }
                 const Binding *dg = (set || drop) ? ov_gp_place(w, x->as.call_.args[0]) : NULL;
-                if (dg && ov_place_closures(dg)) {
+                if (dg && ov_gp_closures(w, x->as.call_.args[0])) {
                     Expr *last = x->as.call_.args[x->as.call_.n_args - 1];
                     Expr *lit = expr_new(g_ov_arena, EX_INT_LIT, TYPE_INT,
                                          last ? last->span : x->span);
@@ -3952,8 +4210,10 @@ static void ov_gp_walk(OvGp *w, const Expr *x, bool value_free) {
                 const Binding *ag = ov_gp_place(w, a);
                 if (ag) {
                     const Expr *pa = ov_peel(a);
+                    /* The global itself -- not a macro's `__tur_` alias of
+                     * one of its fields. */
                     bool whole = ag->owned_place_kind == OV_STRUCT_PLACE &&
-                                 pa && pa->kind == EX_VAR;
+                                 pa && pa->kind == EX_VAR && pa->as.var.binding == ag;
                     /* P7 S2: `(& g)` to a `&T` parameter that only lends it,
                      * or to the one a rebuild at the `set!` takes it at. */
                     bool by_ref = pa && pa->kind == EX_BORROW_IMMUT;
@@ -3989,6 +4249,19 @@ static void ov_gp_walk(OvGp *w, const Expr *x, bool value_free) {
                 const Expr *init = x->as.let_.bindings[i].init;
                 const Binding *lb = x->as.let_.bindings[i].binding;
                 const Binding *ig = ov_gp_place(w, init);
+                /* P7 S3: a closure field bound by the compiler's own local
+                 * (a `set!` rewrite's old value, a call head) is its own
+                 * business; by the program's, it is kept. */
+                {
+                    const Binding *cg = ov_closure_field_read(ov_peel_fn_arg(init));
+                    if (cg) {
+                        if (!lb || !lb->name || strncmp(lb->name->name, "__", 2) != 0)
+                            ov_place_note_keep((Binding *)cg, init->span,
+                                               "binds one of its closures with `let` -- "
+                                               "call it in place, `((. g f) x)`");
+                        continue;
+                    }
+                }
                 /* The new value a struct place's `set!` stores. */
                 if (lb && lb->name && strcmp(lb->name->name, "__ov_place_new") == 0) {
                     ov_gp_walk_struct_value(w, init);
@@ -3999,7 +4272,12 @@ static void ov_gp_walk(OvGp *w, const Expr *x, bool value_free) {
                     /* The place `set!` rewrites' own copies of the old value. */
                     if (strncmp(nm, "__ov_", 5) == 0) continue;
                     if (strncmp(nm, "__tur_", 6) == 0) {
-                        if (w->n < 16) { w->alias[w->n] = lb; w->of[w->n] = ig; w->n++; }
+                        if (w->n < 16) {
+                            w->closures[w->n] = ov_gp_closures(w, init);
+                            w->alias[w->n] = lb;
+                            w->of[w->n] = ig;
+                            w->n++;
+                        }
                         ov_gp_walk(w, init, true);
                         continue;
                     }
@@ -4015,7 +4293,7 @@ static void ov_gp_walk(OvGp *w, const Expr *x, bool value_free) {
                 {
                     const Expr *rc = ov_read_container(init);
                     const Binding *rg = rc ? ov_gp_place(w, rc) : NULL;
-                    if (rg && ov_place_closures(rg) && lb && lb->name &&
+                    if (rg && ov_gp_closures(w, rc) && lb && lb->name &&
                         strncmp(lb->name->name, "__", 2) != 0)
                         ov_place_note_keep((Binding *)rg, init->span,
                                            "binds one of its closures with `let` -- "
