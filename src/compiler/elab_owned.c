@@ -140,8 +140,9 @@ static bool ov_struct_field_container(const AdtDef *def, uint32_t fi, OvKind *ki
 /* P7 S3: field `fi` of `def` holds a closure (a boxed function value). */
 static bool ov_struct_closure_field(const AdtDef *def, uint32_t fi);
 
-/* A by-value struct holding, directly or through a nested by-value struct,
- * a container or a closure: what a `set!` of a global would leak. */
+/* A by-value struct holding a container, directly or through a nested
+ * by-value struct: what a `set!` of a global would leak.  (A struct of
+ * closures alone keeps today's behaviour; see ov_struct_place_type.) */
 static bool ov_struct_holds_owner(const Type *t, int depth) {
     const AdtDef *def = ov_byval_struct(t);
     if (!def || depth > 8) return false;
@@ -149,9 +150,7 @@ static bool ov_struct_holds_owner(const Type *t, int depth) {
     for (uint32_t fi = 0; fi < c->n_fields; fi++) {
         const Type *ft = c->fields[fi].full_type;
         if (!ft) continue;
-        if (ov_is_container(ft) || ov_struct_closure_field(def, fi) ||
-            ov_struct_holds_owner(ft, depth + 1))
-            return true;
+        if (ov_is_container(ft) || ov_struct_holds_owner(ft, depth + 1)) return true;
     }
     return false;
 }
@@ -2762,7 +2761,7 @@ bool elab_owned_check_container_global_set(const Binding *b, Span at) {
                      "containers and closures, so it does not own them"
                    : "it is a struct with a field that holds something a `set!` "
                      "does not free yet (a persistent Map of closures, a nested "
-                     "struct that owns something)")
+                     "struct that holds a container)")
         : (k == OC_MAP && ov_owning_type(&val))
             ? "its values are closures, which freeing a persistent "
                                  "Map does not free (its versions share them)"
@@ -2785,7 +2784,7 @@ bool elab_owned_check_container_global_set(const Binding *b, Span at) {
                             "the one it replaces: %s (owned-containers-plan P7); for "
                             "now change it in place instead (vec-push!, vec-set!, "
                             "vec-drop-last!, mutmap-set!, mutmap-delete!)",
-                            nm, k == OC_NONE ? "a struct with a container or closure in it"
+                            nm, k == OC_NONE ? "a struct with a container in it"
                                 : k == OC_VEC ? "a Vec" : "a MutableMap", why);
     return false;
 }
@@ -3180,8 +3179,11 @@ static const AdtDef *ov_struct_place_type(const Type *t) {
             any = true;
             continue;
         }
-        /* P7 S3: a closure field, freed when a `set!` lets go of it. */
-        if (ov_struct_closure_field(def, fi)) { any = true; continue; }
+        /* P7 S3: a closure field, freed when a `set!` lets go of it.  (A
+         * struct of closures alone is not a place: its closures are the
+         * fn-field glue's -- closure-stored-beyond-its-let-has-no-owner --
+         * and a `^copy` one is copied freely; it keeps today's behaviour.) */
+        if (ov_struct_closure_field(def, fi)) continue;
         if (!ov_owns_nothing(*ft, 0)) return NULL;
     }
     return any ? def : NULL;

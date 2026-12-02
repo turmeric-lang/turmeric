@@ -1104,8 +1104,14 @@ Each phase lands with a leak-checked fixture for what it frees and an
      a rebuild).
      Not covered: a `&mut T` parameter (`(set! @s v)` through it would
      store without the free), and a by-value `T` parameter.
-   - **S3, as built 2026-12-02: closures in the struct.** Two shapes, each
-     the machinery of an earlier place, per field:
+   - **S3, as built 2026-12-02: closures in the struct.** In a struct place
+     -- one that holds a container -- closures may sit beside the
+     containers. A struct of closures alone is not a place: its closures
+     are the fn-field glue's (closure-stored-beyond-its-let-has-no-owner),
+     a `^copy` one is copied freely, and making it a place refused eight
+     fixtures that pass today, so it keeps today's behaviour (its `set!`
+     is not refused, and the closure it replaces leaks as before). Two
+     shapes, each the machinery of an earlier place, per field:
      *A Vec or MutableMap of closures as a field* is a closure container
      place's (P7b): the `set!` frees the old container with its closures;
      a call through an element, `((vec-get (. g f) i) x)`, and an element
@@ -1137,7 +1143,7 @@ Each phase lands with a leak-checked fixture for what it frees and an
      on a field were refused as "hands the whole struct on" (S1); and a
      struct global nesting a struct that holds a container was neither a
      place nor refused, so its `set!` leaked silently -- TUR-E0722 now looks
-     through nested by-value structs.
+     through nested by-value structs for a container.
      Fixtures: `owned-global-struct-closures` (leak-checked, the same output
      on all three engines; flag off it leaks 928 B in 17 allocations),
      `errors/owned-global-struct-closure-not-lent`;
