@@ -4,7 +4,11 @@
 ;;
 ;;   moved-then-used   -- a push moves the local in (TUR-E0005 after)
 ;;   read-pushed       -- a read is a borrow, not an owner (TUR-E0719)
-;;   read-returned     -- a borrow may not leave (TUR-E0720)
+;;   read-returned     -- a borrow may not leave mixed with an owner: a
+;;                        function whose value is only ever a read of a
+;;                        parameter is a read itself (owned-returns-read),
+;;                        but this one returns a read or a fresh row, and
+;;                        its callers could not tell which (TUR-E0720)
 ;;   read-freed        -- a borrow is its container's to free (TUR-E0720)
 ;;   read-after-replace -- a borrow used after vec-set! replaced it (TUR-E0720)
 ;;   param-pushed      -- a pushed parameter is consumed (TUR-E0005 after)
@@ -27,7 +31,9 @@
     (vec-len h)))
 
 (defn read-returned [g : (Vec (Vec int))] : (Vec int)
-  (vec-get g 0))
+  (if (> (vec-len g) 0)
+    (vec-get g 0)
+    (vec-new)))
 
 (defn read-freed [] : int
   (let [g : (Vec (Vec int)) (vec-new)]

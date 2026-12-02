@@ -1,13 +1,19 @@
-;; owned-containers-plan P4 + R2: `first` returns a read of an `A`
-;; element -- a borrow when A owns memory -- so the call that makes A a
-;; closure is refused (TUR-E0719); the same call over ints is fine.
+;; owned-containers-plan P4 + R2: `stash-first` keeps a read of an `A`
+;; element -- it pushes it into another Vec, a second holder when A owns
+;; memory -- so the call that makes A a closure is refused (TUR-E0719); the
+;; same call over ints is fine.  (A generic function that only returns the
+;; read is a read operation instead: owned-returns-read.)
 
-(defn first [A] [v : (Vec A)] : A (vec-get v 0))
+(defn stash-first [A] [v : (Vec A) w : (Vec A)] : int
+  (vec-push! w (vec-get v 0))
+  (vec-len w))
 (defn main [] : int
-  (let [ns (vec-of 4 5)]
-    (println (first ns)))
+  (let [ns (vec-of 4 5)
+        ms : (Vec int) (vec-new)]
+    (println (stash-first ns ms)))
   (let [k 5
-        v : (Vec (fn [int] int)) (vec-new)]
+        v : (Vec (fn [int] int)) (vec-new)
+        w : (Vec (fn [int] int)) (vec-new)]
     (vec-push! v (fn [x : int] : int (+ x k)))
-    (println ((first v) 1)))
+    (println (stash-first v w)))
   0)
