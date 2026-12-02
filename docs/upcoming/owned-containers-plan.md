@@ -425,6 +425,10 @@ the flag forced on (a user experiments file enabling it for every fixture):
   refused.** Suite forced on: 4520 passed, the same 20 failed. The
   leak-check gate forced on: 395 pass, 25 known, the same 8 refused, no ASan
   error. Flag off: 4540 passed, 0 failed.
+- **With a Vec or Map of rc handles (2026-12-02): the same 17 refused.**
+  Suite forced on: 4521 passed, the same 20 failed. The leak-check gate
+  forced on: 396 pass, 25 known, the same 8 refused, no ASan error. Flag
+  off: 4541 passed, 0 failed.
 - **Found by P6's probes:** an annotated fn-typed global initialised from a
   `let` that yields a capturing lambda segfaults at its first call, with or
   without the flag
