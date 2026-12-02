@@ -263,11 +263,24 @@ so far:
   them -- a row lent to a function, or bound by your `let` -- is done.
   Two outer containers can no longer share one inner container; copy the
   values into a new one instead.
+- **A `^mut` global struct may nest structs of containers** -- a game
+  holding a player holding an inventory. Read a container through its path,
+  `(vec-push! (. (. (. game player) inv) items) 5)`, and the rules above
+  apply to it. A `set!` frees each container the new value no longer holds,
+  and the new value may reuse the global's own nested structs whole --
+  `(set! game (Game (. game player) (vec-new) 2))` -- or be built by a
+  function that rebuilds it from `(& game)`. Reading a nested struct out
+  whole, `(let [p (. game player)] ...)`, would be a second holder of its
+  containers, so once the global is reassigned it is TUR-E0720: read
+  through it instead (a scalar field of it, `(. (. game player) hp)`, is
+  fine).
+- **A `^thread-local` global's last value is freed when its thread exits**,
+  containers included.
 - **Some globals that hold a container cannot be reassigned yet.** A struct
-  nesting a struct that holds a container, or a container whose elements
-  own something else (a by-value struct as a `Map`'s value, an `rc`), is
-  not freed when a `set!` replaces it, so for now the flag refuses the
-  `set!` (TUR-E0722) rather than leak it. Change the container in place (`vec-push!`,
+  nesting a struct that holds a closure (or a container of closures), or a
+  container whose elements own something else (a by-value struct as a
+  `Map`'s value, an `rc`), is not freed when a `set!` replaces it, so for
+  now the flag refuses the `set!` (TUR-E0722) rather than leak it. Change the container in place (`vec-push!`,
   `vec-set!`, `mutmap-set!`, ...). The rest of phase P7 of the plan lifts
   this, and the flag does not become the default before it does.
 

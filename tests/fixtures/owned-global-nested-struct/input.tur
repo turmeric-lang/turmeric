@@ -1,0 +1,75 @@
+;; owned-containers-plan P7 S4 (--enable=owned-containers): a `^mut` global
+;; struct that nests structs holding containers -- a game holding a player
+;; holding an inventory.  Its containers are the struct's leaves, each read
+;; by its path, `(. (. (. game player) inv) items)`, and a `set!` frees each
+;; one the new value does not hold (a word compare against every leaf), now
+;; or once the uses holding it are done.
+;;
+;; The new value is the constructor written at the `set!` -- nested
+;; constructors over fresh containers, the global's own leaves or nested
+;; structs (each once), or a local (moved) -- or a function that rebuilds
+;; it from `(& game)` (`next-turn`, `hurt`, `respawn`).  A function lent the
+;; whole struct by reference (`show`) reads through it.  A leaf lent to a
+;; function that reassigns the global (`restart`) is freed once the call is
+;; done.
+;;
+;; Leak-checked: flag off, every replaced inventory and log leaks (392 B in
+;; 14 allocations).
+
+(defstruct Inv [items : (Vec int) count : int])
+(defstruct Player [inv : Inv hp : int])
+(defstruct Game [player : Player log : (Vec int) turn : int])
+
+(def ^mut game : Game (Game (Player (Inv (vec-new) 0) 10) (vec-new) 0))
+
+(defn total [v : (Vec int)] : int
+  (let [^mut s 0
+        ^mut i 0]
+    (while (< i (vec-len v))
+      (set! s (+ s (vec-get v i)))
+      (set! i (+ i 1)))
+    s))
+
+(defn show [g : &Game] : int
+  (+ (total (. (. (. @g player) inv) items))
+     (+ (. (. @g player) hp) (total (. @g log)))))
+
+;; Keeps the player whole, a fresh log.
+(defn next-turn [g : &Game] : Game
+  (Game (. @g player) (vec-new) (+ 1 (. @g turn))))
+
+;; Keeps the inventory, rebuilds the player around it, keeps the log.
+(defn hurt [g : &Game d : int] : Game
+  (Game (Player (. (. @g player) inv) (- (. (. @g player) hp) d))
+        (. @g log)
+        (. @g turn)))
+
+;; A new inventory: the old one is freed.
+(defn respawn [g : &Game] : Game
+  (Game (Player (Inv (vec-of 1 1) 2) 10) (. @g log) (. @g turn)))
+
+;; Lent the inventory, and reassigns the global while it holds it.
+(defn restart [v : (Vec int)] : int
+  (set! game (Game (Player (Inv (vec-of 100) 1) 1) (vec-new) 0))
+  (total v))
+
+(defn main [] : int
+  (vec-push! (. (. (. game player) inv) items) 5)
+  ;; a new player: the old inventory goes, the log stays
+  (set! game (Game (Player (Inv (vec-of 1 2) 2) 9) (. game log) 1))
+  (vec-push! (. game log) 7)
+  ;; the same player, a new log: the old log goes
+  (set! game (Game (. game player) (vec-of 3) 2))
+  ;; a player built in a local, moved in
+  (let [p (Player (Inv (vec-of 4 5 6) 3) 8)]
+    (set! game (Game p (. game log) 3)))
+  (println (show (& game)))
+  (set! game (next-turn (& game)))
+  (vec-push! (. game log) 2)
+  (set! game (hurt (& game) 3))
+  (println (show (& game)))
+  (set! game (respawn (& game)))
+  (println (show (& game)))
+  (println (restart (. (. (. game player) inv) items)))
+  (println (+ (total (. game log)) (. game turn)))
+  0)

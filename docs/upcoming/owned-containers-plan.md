@@ -37,10 +37,12 @@
 > a struct of plain fields, such containers and closures (S1: read through
 > its fields; S2: lent whole by reference, `(render (& state))`, and rebuilt
 > by a function, `(set! state (step (& state) dt))`; S3: closures in it,
-> called in place)**: a `set!` frees what it replaces, deferred while a use
-> holding it runs. A struct nesting a struct that holds a container, and a
-> container whose elements own something else (a boxed struct value, an
-> `rc`), are still refused (TUR-E0722).
+> called in place; S4: nested structs of containers, read by their path)**:
+> a `set!` frees what it replaces, deferred while a use holding it runs,
+> and a `^thread-local` one's thread exit frees its last value. A nested
+> struct that holds a closure (or a container of closures), and a container
+> whose elements own something else (a boxed struct value, an `rc`), are
+> still refused (TUR-E0722).
 > An `rc`-shared container is P6's open part.
 >
 > Drafted 2026-11-30. Decided so far: the model (a
@@ -1012,9 +1014,20 @@ Each phase lands with a leak-checked fixture for what it frees and an
      back to 0. Fixture: `owned-mutmap-closures-discarded` (leak-checked,
      the same output on all three engines; flag off it leaks 664 B in 7
      allocations).
-   - **Not yet**: a `^thread-local` container freed at its thread's exit (the per-thread block's destructor only
-     drops closures; the thread's last container leaks), and the TCO caveat
-     P6 has: a counted call in tail position is no longer a tail call.
+   - **A `^thread-local` container's thread exit** (built 2026-12-02): the
+     per-thread block's destructor dropped only a closure place's value, so
+     a thread's last container leaked. It now frees a container place's
+     value by its descriptor (`owned_place_exit_desc`, through the
+     program's own `tur-owned-drop-word`), and each container field of a
+     struct place (`owned_place_exit_field_desc`); a struct place's closure
+     fields and nested parts are still left at thread exit. Fixture:
+     `owned-global-thread-local-containers` (leak-checked, the same output
+     on both compiled engines -- the interpreter cannot spawn the threads;
+     flag off it leaks 3504 B in 118 allocations, and before this the
+     threads' last values leaked 1008 B in 34);
+     `owned-global-container-kept` keeps only the thread rule's leak.
+   - **Not yet**: the TCO caveat P6 has: a counted call in tail position is
+     no longer a tail call.
    - Fixtures: `owned-global-container-dropped` (leak-checked, the same
      output on all three engines; flag off it leaks 1688 B in 37
      allocations), `owned-global-container-kept` (known-leak: the thread
@@ -1072,7 +1085,8 @@ Each phase lands with a leak-checked fixture for what it frees and an
      uses (the whole struct handed on stays refused, pointing at the
      fields). S2: the two inferences -- a `&T` parameter that is lent,
      and a function that rebuilds the struct from one -- which together
-     admit the idiom above. S3: closures in the struct. A nested struct
+     admit the idiom above. S3: closures in the struct. S4 (added when it
+     was built): nested structs of containers. A nested struct
      that owns something stays refused until its own drop is settled.
    - **S1, as built** (`ov_struct_place_def`, `ov_struct_place_rewrite_set`):
      a struct whose fields are plain values and containers whose elements
@@ -1181,6 +1195,43 @@ Each phase lands with a leak-checked fixture for what it frees and an
      struct that holds a Vec.
      Not yet: `(set! (. g f) v)` on a closure field (refused; reassign the
      global), a closure field handed to a parameter that only calls it.
+   - **S4, as built 2026-12-02: nested structs of containers.** A field of
+     a struct place may be a *nested part*: a by-value struct whose fields
+     are plain values, containers (whose elements are not closures) and
+     nested parts again (`ov_nested_part`). The place's containers are its
+     *leaves* -- each container field of the struct or of a nested part,
+     by its path of field indices (`ov_struct_leaves`, up to 4 deep), read
+     `(. (. (. game player) inv) items)`. Each piece of S1-S3 follows the
+     path:
+     *The free*: the `set!` binds each old leaf (`__ov_old_cN`) and frees
+     the ones no leaf of the new value holds (a word compare against every
+     leaf, so a container moved from one path to another is kept).
+     *R1* (`ov_sv_arg`, over the constructor tree): a container position is
+     fresh, a local (moved), or one of the global's own leaves; a nested
+     position is its constructor written there (checked the same way), the
+     global's own nested part (claiming every leaf under it), or a local
+     (moved). Each of the global's leaves is claimed once. The initial value
+     is the constructor tree over fresh containers.
+     *R2*: a leaf read is a container place's read -- lent, and counted,
+     through the form-level path too (`ov_form_struct_leaf`); a nested part
+     read out whole, `(. game player)`, holds the place's containers, so
+     binding it, handing it on or storing into it is TUR-E0720 once the
+     global is reassigned (a scalar field of one is a copy, read freely).
+     *S2*: the `&T` lend inference walks each leaf in *path mode*
+     (`OvWalk.spath`: the handle is the read at the path, and a nested part
+     holding it read out whole keeps it), so `(show (& game))` lends; a
+     rebuild may hand back the parameter's nested parts by their path, or
+     rebuild them with their constructors (`ov_rb_ctor_fields`), each leaf
+     once -- the interpreter's `let`-bound constructor arguments included.
+     Found on the way: a struct field whose type has a closure field is
+     stored boxed (closure-struct-field-boxed-reads-as-int), so a global
+     whose nested struct holds a closure and a container is neither a place
+     nor refused -- its `set!` still leaks silently.
+     Fixtures: `owned-global-nested-struct` (leak-checked, the same output
+     on all three engines; flag off it leaks 392 B in 14 allocations),
+     `errors/owned-global-nested-struct-not-lent`;
+     `errors/owned-global-container-set`'s struct case is now a nested
+     struct that holds a Vec of closures.
    - **M, as built 2026-12-02: a persistent Map owns its closures.** A
      Map's versions share entries, and a closure carries no count, which
      is why a Map of closures was refused. The HAMT already counts what

@@ -9,13 +9,14 @@
 ;;
 ;;   points -- a persistent Map of by-value structs: each value is a box
 ;;             its entries share, which a Map does not count
-;;   world  -- a struct that holds a struct that holds a Vec (a struct of
-;;             containers and closures is freed: owned-global-struct-dropped,
-;;             owned-global-struct-closures)
+;;   world  -- a struct that holds a struct that holds a Vec of closures (a
+;;             struct of containers and closures is freed, and so is one
+;;             nesting structs of containers: owned-global-struct-dropped,
+;;             owned-global-struct-closures, owned-global-nested-struct)
 ;;
 ;; Change the container in place instead.
 
-(defstruct Inner [items : (Vec int)])
+(defstruct Inner [hooks : (Vec (fn [int] int))])
 (defstruct World [inner : Inner n : int])
 (defstruct Pt [x : int y : int])
 

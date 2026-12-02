@@ -1,0 +1,50 @@
+;; owned-containers-plan P7 S4 (--enable=owned-containers): a struct global
+;; that nests structs holding containers frees the containers a `set!` lets
+;; go of, so once it is reassigned each way of keeping one is refused.
+;;
+;;   bound    -- a nested struct read out whole and bound: a second holder
+;;               of its containers (TUR-E0720)
+;;   handed   -- a nested struct handed to a function (TUR-E0720)
+;;   keeper   -- the whole struct lent to a function that keeps a nested
+;;               struct of it (TUR-E0720)
+;;   twice    -- one container in two fields of the new value (TUR-E0719)
+;;   doubled  -- a function handing back the same container twice is not a
+;;               rebuild (TUR-E0719)
+
+(defstruct Inv [items : (Vec int) count : int])
+(defstruct Player [inv : Inv hp : int])
+(defstruct Game [player : Player log : (Vec int) turn : int])
+
+(def ^mut game : Game (Game (Player (Inv (vec-new) 0) 10) (vec-new) 0))
+(def keep : (Vec Player) (vec-new))
+
+(defn bound [] : int
+  (let [p (. game player)]
+    (. p hp)))
+
+(defn stash [p : Player] : int
+  (vec-push! keep p)
+  1)
+
+(defn handed [] : int
+  (stash (. game player)))
+
+(defn keeps [g : &Game] : int
+  (vec-push! keep (. @g player))
+  1)
+
+(defn keeper [] : int
+  (keeps (& game)))
+
+(defn twice [] : nil
+  (set! game (Game (. game player) (. (. (. game player) inv) items) 1)))
+
+(defn doubles [g : &Game] : Game
+  (Game (. @g player) (. (. (. @g player) inv) items) 1))
+
+(defn doubled [] : nil
+  (set! game (doubles (& game))))
+
+(defn main [] : int
+  (set! game (Game (Player (Inv (vec-new) 0) 1) (vec-new) 1))
+  0)

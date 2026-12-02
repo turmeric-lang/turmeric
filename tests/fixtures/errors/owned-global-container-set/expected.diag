@@ -2,4 +2,4 @@ TUR-E0722
 'points' is a global that holds a persistent Map
 its elements own something a `set!` of the global does not free
 'world' is a global that holds a struct with a container in it
-a nested struct that holds a container
+a nested struct that holds a closure, or a container of closures

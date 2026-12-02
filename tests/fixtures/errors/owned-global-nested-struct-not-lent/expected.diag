@@ -1,0 +1,6 @@
+TUR-E0720
+TUR-E0719
+hands on a nested struct of it, which holds its containers
+lends it to a function that may keep it or one of its containers
+it is one of the global's own containers that another field already holds
+'doubles' cannot be: it is not a call of a function that rebuilds it
