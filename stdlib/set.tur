@@ -232,7 +232,9 @@
 ;; The union owns a root reference of its own.  Every tur_hamt_set_eq_o call
 ;; hands one back (even for an element already there); with b empty the result
 ;; is still a's root, so it is retained -- the bare alias made freeing both
-;; sets release that root two times.  (Comments stay out of the C block: the
+;; sets release that root two times.  Each step after the first releases the
+;; root the step before handed back, as set-intersect does (it used to leak
+;; one root per element of b).  (Comments stay out of the C block: the
 ;; reachability scan reads inline-C text for function names.)
 (defn set-union [A] [a (Set A) b (Set A)]
   #fx{}
@@ -251,8 +253,10 @@
   uint64_t hash_out;
   int64_t key_out = 0, val_out = 0;
   while (tur_hamt_iter_next((void*)iter_buf, &hash_out, &key_out, &val_out)) {
-      result = tur_hamt_set_eq_o(result, hash_out, key_out, (int64_t)1,
-                                 keyeq, (int64_t)0);
+      void *next = tur_hamt_set_eq_o(result, hash_out, key_out, (int64_t)1,
+                                     keyeq, (int64_t)0);
+      if (took_ref) tur_hamt_free(result);
+      result = next;
       took_ref = 1;
   }
   tur_hamt_iter_free((void*)iter_buf);
