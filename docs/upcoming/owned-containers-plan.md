@@ -368,6 +368,10 @@ the flag forced on (a user experiments file enabling it for every fixture):
   The leak-check gate forced on: 386 pass, 25 known, the same 8 refused, no
   ASan error. Flag off: 4525 passed, 0 failed (`cli-serve` timed out its
   server start once under load and passed alone).
+- **With P7 S1, a struct global (2026-12-01): the same 15 refused.** Suite
+  forced on: 4510 passed, the same 17 failed. The leak-check gate forced
+  on: 387 pass, 25 known, the same 8 refused, no ASan error. Flag off: 4527
+  passed, 0 failed.
 - **Found by P6's probes:** an annotated fn-typed global initialised from a
   `let` that yields a capturing lambda segfaults at its first call, with or
   without the flag
