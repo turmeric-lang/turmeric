@@ -1,0 +1,8 @@
+TUR-E0720
+'hook' is a `^mut` global that owns the closure it holds
+this read borrows a container's element, so it cannot be returned
+argument 4 of 'map-assoc-eq-o' is `^own`
+it is a borrowed read of a container's element
+f borrows a container's element, so it cannot be used after its container dropped
+binds one of its closures with `let`
+TUR-E0719

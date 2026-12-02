@@ -267,6 +267,8 @@ int64_t tur_hamt_get_eq_owned(Hamt *m, uint64_t hash, int64_t key, tur_hamt_keye
  * program can declare them via (extern-c ...) without a by-value ops struct.
  * `owned` is int64_t so the extern-c `:int` prototype matches exactly. */
 Hamt *tur_hamt_set_eq_o(Hamt *m, uint64_t hash, int64_t key, int64_t val, tur_hamt_keyeq_fn eq, int64_t owned);
+/* owned-containers-plan P7: an entry now holds closure v (bit 3 of `owned`). */
+void tur_hamt_fn_val_adopt(int64_t v);
 Hamt *tur_hamt_set_eq_vo(Hamt *m, uint64_t hash, int64_t key, int64_t val, tur_hamt_keyeq_fn eq, int64_t owned,
                          void (*val_retain)(void *), void (*val_release)(void *));
 Hamt *tur_hamt_del_eq_o(Hamt *m, uint64_t hash, int64_t key, tur_hamt_keyeq_fn eq, int64_t owned);

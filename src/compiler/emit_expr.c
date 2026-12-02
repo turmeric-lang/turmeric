@@ -11906,7 +11906,19 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                 if (probe && probe->kind == EX_BORROW_IMMUT &&
                     probe->as.borrow_immut_.expr)
                     probe = probe->as.borrow_immut_.expr;
-                bool is_rc = emit_resolve_type(ctx, probe->type).kind == TY_RC;
+                Type pt = emit_resolve_type(ctx, probe->type);
+                bool is_rc = pt.kind == TY_RC;
+                /* owned-containers-plan P7: under the flag a Map owns the
+                 * closures it holds -- 2, which map-assoc turns into bit 3 of
+                 * `owned` (hamt.c counts them).  The interpreter keeps 0. */
+                /* A `(fn ...)` parameter rides the ptr<void> carrier; its
+                 * function type is on the binding. */
+                const Binding *pb = (probe->kind == EX_VAR) ? probe->as.var.binding : NULL;
+                bool is_fn = (pt.kind == TY_FN && !pt.as.fn.cfnptr) ||
+                             (pb && pb->is_poly_fn && pb->poly_type &&
+                              pb->poly_type->kind == TY_FN && !pb->poly_type->as.fn.cfnptr);
+                if (!is_rc && g_opt_owned_containers && is_fn)
+                    return strdup("INT64_C(2)");
                 return strdup(is_rc ? "INT64_C(1)" : "INT64_C(0)");
             }
 

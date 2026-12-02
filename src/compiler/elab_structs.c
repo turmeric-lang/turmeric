@@ -6086,8 +6086,13 @@ Expr *elab_borrow_immut(Elab *e, const Form *call) {
             target->is_linear_consumed = false;
     }
 
-    /* Phase U: Borrowing from ptr<void> requires an unsafe context. */
-    if (inner->type.kind == TY_PTR_VOID && e->unsafe_depth == 0) {
+    /* Phase U: Borrowing from ptr<void> requires an unsafe context.  A
+     * function-typed parameter rides the same word (is_poly_fn) but is no raw
+     * pointer: `(& f)` of one is the type probe map-assoc makes of its value
+     * (map-assoc-of-fn-param-refused). */
+    if (inner->type.kind == TY_PTR_VOID && e->unsafe_depth == 0 &&
+        !(inner->kind == EX_VAR && inner->as.var.binding &&
+          inner->as.var.binding->is_poly_fn)) {
         diag_emit(DIAG_ERROR, call->span,
                   "cannot borrow from ptr<void> outside (unsafe ...)");
         return NULL;

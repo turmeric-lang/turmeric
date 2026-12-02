@@ -28,15 +28,16 @@
 > its own calls, and a thread's exit drops its value. A closure stored
 > through a `defn` parameter is owned by the box it is stored in. **P7, added
 > 2026-12-01 to replace the refusal of a `set!` of a global holding a
-> container (TUR-E0722), is built for a `Vec` or `MutableMap` (closures
-> included), a `Map` or `Set` whose elements own nothing, and a struct of
+> container (TUR-E0722), is built for a `Vec`, `MutableMap` or `Map`
+> (closures included -- a Map's are counted per entry, since its versions
+> share them), a `Map` or `Set` whose elements own nothing, and a struct of
 > plain fields, such containers and closures (S1: read through its fields;
 > S2: lent whole by reference, `(render (& state))`, and rebuilt by a
 > function, `(set! state (step (& state) dt))`; S3: closures in it, called
 > in place)**: a `set!` frees what it replaces, deferred while a use
-> holding it runs. A `Map` of closures, and a struct nesting a struct that
-> owns something, are still refused (TUR-E0722); P8 (graduation) waits for
-> them.
+> holding it runs. A struct nesting a struct that holds a container, and a
+> container whose elements own something else (a Map of Vecs), are still
+> refused (TUR-E0722).
 > An `rc`-shared container is P6's open part.
 >
 > Drafted 2026-11-30. Decided so far: the model (a
@@ -986,9 +987,7 @@ Each phase lands with a leak-checked fixture for what it frees and an
      back to 0. Fixture: `owned-mutmap-closures-discarded` (leak-checked,
      the same output on all three engines; flag off it leaks 664 B in 7
      allocations).
-   - **Not yet**: a `Map` of closures (a struct holding containers and
-     closures is S1-S3 below), a `^thread-local` container
-     freed at its thread's exit (the per-thread block's destructor only
+   - **Not yet**: a `^thread-local` container freed at its thread's exit (the per-thread block's destructor only
      drops closures; the thread's last container leaks), and the TCO caveat
      P6 has: a counted call in tail position is no longer a tail call.
    - Fixtures: `owned-global-container-dropped` (leak-checked, the same
@@ -1157,6 +1156,38 @@ Each phase lands with a leak-checked fixture for what it frees and an
      struct that holds a Vec.
      Not yet: `(set! (. g f) v)` on a closure field (refused; reassign the
      global), a closure field handed to a parameter that only calls it.
+   - **M, as built 2026-12-02: a persistent Map owns its closures.** A
+     Map's versions share entries, and a closure carries no count, which
+     is why a Map of closures was refused. The HAMT already counts what
+     an entry owns when asked to -- bit 1 of the `owned` word for a boxed
+     value, bit 2 for an `rc` -- through value ops it calls when a node
+     copy duplicates an entry and when an entry is freed. Bit 3 is a
+     closure: `hamt.c` keeps a table from the closure word to the number of
+     entries holding it (an insert adopts it, a copy retains it, a freed
+     entry releases it, the last release drops the closure); the word is
+     read back as it is, so no read path changes, and a word the table does
+     not know is never dropped. `map-merge` retains what it copies from
+     its second map. Only the compiled program sets bit 3: `map-assoc`'s
+     `(tur-rc-value? v)` probe folds to 2 for a closure under the flag (to 0
+     in the interpreter, which frees nothing). R1: `map-assoc-eq-o` and
+     `map-assoc-eq` take their value `^own`. R2: `map-get` is a borrowing
+     read like `vec-get` (kept, or used after `map-free`, is TUR-E0720).
+     So a Map local of closures (P5) frees them with its last version, and a
+     `^mut` global one is a container place: `set!` frees the version it
+     replaces, and with it the closures no other version holds; a call
+     through a read, `((map-get routes k) x)`, is counted; binding a read
+     with the program's own `let` is TUR-E0720 once the global is
+     reassigned (the check now looks through the `let` a macro read
+     expands to). A struct field may be a Map of closures too (S3).
+     Found on the way, flag off: `(map-assoc m k f)` with `f` a function
+     parameter did not compile -- the probe's `(& v)` refused the
+     `ptr<void>` carrier a function parameter rides
+     ([map-assoc-of-fn-param-refused](../archive/map-assoc-of-fn-param-refused.md)).
+     Fixtures: `owned-global-map-closures` (leak-checked, the same output
+     on all three engines; flag off it leaks 1984 B in 63 allocations),
+     `errors/owned-map-closure-not-owned`; `owned-maps-local-dropped-kept`
+     no longer lists a Map's closures among its leaks;
+     `errors/owned-global-container-set`'s Map case is now a Map of Vecs.
 9. **P8: graduation.** The refused-site counts, the migrations, and the flag
    becomes the default. Not before P7: the flag does not graduate with a
    refusal that limits what a global can hold.

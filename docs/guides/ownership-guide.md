@@ -161,11 +161,14 @@ so far:
     (map-assoc m 1 2)] ...)` -- drops every version. A version that is never
     bound to a name, such as the inner `map-assoc` of a nested call, still
     leaks.
-  - **Closure values.** A `Map` does not drop its closure values (versions
-    share entries, and a closure has no count). A `MutableMap` does, and its
-    closure values follow the `Vec` rules: `mutmap-set!` takes its value
-    `^own`, a `mutmap-get` read borrows (it may not outlive a `mutmap-set!`,
+  - **Closure values.** A `MutableMap` drops its closure values with it,
+    and they follow the `Vec` rules: `mutmap-set!` takes its value `^own`,
+    a `mutmap-get` read borrows (it may not outlive a `mutmap-set!`,
     `mutmap-delete!` or the map's drop), and `mutmap-take!` hands one out.
+    A persistent `Map`'s versions share their entries, so it counts the
+    entries holding each closure and drops one with the last version that
+    holds it: `map-assoc` takes its value `^own`, and a `map-get` read
+    borrows (it may not be kept, or used after `map-free` of its map).
   - **Explicit frees.** `(map-free m)`, `(set-free s)` and `(mutmap-free mm)`
     consume the local, as `vec-free` does.
 - **A struct local drops the containers it was built with.** `(let [b (Bag
@@ -184,13 +187,14 @@ so far:
   then has its own value and calls only its own, so a `set!` frees what it
   replaces in any program, and a thread's exit frees its last value.
 - **A `^mut` global that holds a container owns it.** When it holds a
-  `Vec` or `MutableMap` (of closures too), or a `Map` or `Set` whose
+  `Vec`, `MutableMap` or `Map` (of closures too), or a `Map` or `Set` whose
   elements own nothing (scalars, `cstr`, plain structs; a map's or set's
   keys scalars), and starts from a fresh one, a `set!` frees the container
   it replaces, closures included -- after any use that holds the old one is
   done, so a function you lend the global to, or a closure you call out of
   it, may reassign it. Keep a closure read out of it by calling it in
-  place, `((vec-get handlers i) x)`, not in a `let`. `(set! seen (map-assoc seen k v))` keeps one version alive,
+  place, `((vec-get handlers i) x)` or `((map-get routes k) x)`, not in a
+  `let`. `(set! seen (map-assoc seen k v))` keeps one version alive,
   not all of them. What you store must be a container it can own, a fresh
   one or a local (TUR-E0719), and once the global is reassigned anywhere it
   can only be lent: returning it, storing it, binding it with your own
@@ -227,7 +231,8 @@ so far:
   keeps one of its containers, or storing into a container field is
   TUR-E0720, and a `set!` value that is neither is TUR-E0719.
 - **A `^mut` global struct that owns containers owns the closures beside
-  them too**: a closure field, and a `Vec` or `MutableMap` of closures. (A
+  them too**: a closure field, and a `Vec`, `MutableMap` or `Map` of
+  closures. (A
   struct of closures alone is not covered yet: its `set!` keeps today's
   behaviour.) A `set!` frees each closure the
   new value does not hold, and `vec-set!` the closure it overwrites. Call
@@ -239,10 +244,10 @@ so far:
   store in a closure field must be a closure it can own -- a lambda, a
   named function, a local (moved), a parameter (consumed) or the global's
   own -- else TUR-E0719.
-- **Some globals that hold a container cannot be reassigned yet.** A
-  persistent `Map` of closures, or a struct nesting a struct that holds a
-  container, is not freed when a `set!` replaces it, so for
-  now the flag refuses the `set!`
+- **Some globals that hold a container cannot be reassigned yet.** A struct
+  nesting a struct that holds a container, or a container whose elements
+  own something other than closures (a `Map` of `Vec`s), is not freed when
+  a `set!` replaces it, so for now the flag refuses the `set!`
   (TUR-E0722) rather than leak it. Change the container in place
   (`vec-push!`, `vec-set!`, `mutmap-set!`, ...). The rest of phase P7 of the
   plan lifts this, and the flag does not become the default before it does.

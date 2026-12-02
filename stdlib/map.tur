@@ -105,7 +105,7 @@
 ;;; comparator and ownership flag.
 
 
-(defn map-assoc-eq-o [K V] [m (Map K V) h :int key :int val :V keyeq owned :int]
+(defn map-assoc-eq-o [K V] [m (Map K V) h :int key :int ^own val :V keyeq owned :int]
   #reads m
   : (Map K V)
   ```c
@@ -199,7 +199,7 @@
 (defn map-assoc-eq [K V] [m (Map K V)
                           h :int
                           key :K
-                          val :V
+                          ^own val :V
                           keyeq : (c-fn [K K] bool)]
   #reads m
   : (Map K V)
@@ -587,7 +587,11 @@
 ;;; call the backend does not intercept.  map-assoc threads it as bit 2 of the
 ;;; `owned` flag so a Map[K rc<T>] takes a strong reference on insert and
 ;;; releases it when the entry dies.  Bits 1 and 2 are mutually exclusive -- a
-;;; value is either a by-value box or an rc handle, never both.
+;;; value is either a by-value box or an rc handle, never both.  Under
+;;; `--enable=owned-containers` it folds to 2 for a closure value, which
+;;; map-assoc turns into bit 3: the map owns its closures, counted per entry in
+;;; hamt.c and dropped with the last version holding them (owned-containers-plan
+;;; P7).
 ;;;
 ;;; Since: collections-cannot-hold-rc-values (map side, step c)
 

@@ -355,7 +355,10 @@ static bool ov_take_op_name(const char *nm) {
 
 /* The reads that hand out an element's own handle: a borrow (R2). */
 static bool ov_read_op_name(const char *nm) {
-    return nm && (strcmp(nm, "vec-get") == 0 || strcmp(nm, "mutmap-get") == 0);
+    /* P7: a persistent Map owns its closures too (hamt.c counts them), so
+     * `map-get` (the macro, and the bridge it expands to) is a borrow. */
+    return nm && (strcmp(nm, "vec-get") == 0 || strcmp(nm, "mutmap-get") == 0 ||
+                  strcmp(nm, "map-get") == 0 || strcmp(nm, "map-get-eq-o") == 0);
 }
 
 /* The operations that free a whole container: the caller's explicit drop
@@ -375,7 +378,7 @@ static bool ov_drop_op_name(const char *nm) {
                   strcmp(nm, "vec-drop-last-o!") == 0 ||
                   strcmp(nm, "vec-free-o") == 0 || strcmp(nm, "mutmap-set!") == 0 ||
                   strcmp(nm, "mutmap-delete!") == 0 || strcmp(nm, "mutmap-free") == 0 ||
-                  strcmp(nm, "mutmap-free-o") == 0);
+                  strcmp(nm, "mutmap-free-o") == 0 || strcmp(nm, "map-free") == 0);
 }
 
 /* The stdlib operations whose result is a container nobody else holds: the
@@ -2043,7 +2046,14 @@ static const Expr *ov_read_container(const Expr *x) {
     const char *nm = ov_fn_name(fb);
     if (!fb || !fb->is_global || !ov_read_op_name(nm)) return NULL;
     if (!ov_owning_type(&x->type) && !ov_owning_type(&p->type)) return NULL;
-    return ov_peel(p->as.call_.args[0]);
+    const Expr *c = ov_peel(p->as.call_.args[0]);
+    /* map-get wraps the map in its typed identity, tur-map-kcheck. */
+    if (c && c->kind == EX_CALL && !c->as.call_.fn_expr && !c->as.call_.ctor &&
+        call_dispatch_is_static(c)) {
+        uint32_t k = ov_identity_param(c->as.call_.fn_binding);
+        if (k && k - 1 < c->as.call_.n_args) c = ov_peel(c->as.call_.args[k - 1]);
+    }
+    return c;
 }
 
 /* The value positions of a `let` initialiser (through `if`, `match`, `do`
@@ -2760,11 +2770,7 @@ bool elab_owned_check_container_global_set(const Binding *b, Span at) {
                    ? "its initial value is not its constructor over fresh "
                      "containers and closures, so it does not own them"
                    : "it is a struct with a field that holds something a `set!` "
-                     "does not free yet (a persistent Map of closures, a nested "
-                     "struct that holds a container)")
-        : (k == OC_MAP && ov_owning_type(&val))
-            ? "its values are closures, which freeing a persistent "
-                                 "Map does not free (its versions share them)"
+                     "does not free yet (a nested struct that holds a container)")
         : ov_container_place_kind(b) == OC_NONE
             ? "its elements own something (a boxed key or value), which a `set!` "
               "of the global does not free"
@@ -3108,10 +3114,9 @@ static OvKind ov_container_place_kind(const Binding *b) {
     memset(&key, 0, sizeof key);
     OvKind k = ov_container_kind(&b->type, &val, &key);
     if (k == OC_NONE) return OC_NONE;
-    /* Closure elements: a Vec's and a MutableMap's are freed with it (their
-     * reads are counted, below); a persistent Map's versions share theirs,
-     * and a closure carries no count, so a Map of closures is not a place. */
-    if (ov_owning_type(&val) && k != OC_VEC && k != OC_MUTMAP) return OC_NONE;
+    /* Closure elements are freed with it (their reads are counted, below):
+     * a Vec's and a MutableMap's directly, a persistent Map's when the last
+     * version holding one goes (hamt.c counts them under the flag). */
     bool closures = false;
     OvKind k2 = OC_NONE;
     if (!ov_drop_eligible(&b->type, &k2, &closures)) return OC_NONE;
@@ -3137,7 +3142,7 @@ static bool ov_field_closures(const AdtDef *def, uint32_t fi) {
     memset(&val, 0, sizeof val);
     memset(&key, 0, sizeof key);
     OvKind k = ov_container_kind(def->ctors[0]->fields[fi].full_type, &val, &key);
-    return (k == OC_VEC || k == OC_MUTMAP) && ov_owning_type(&val);
+    return (k == OC_VEC || k == OC_MUTMAP || k == OC_MAP) && ov_owning_type(&val);
 }
 
 /* Called from elab_owned_note_global_def: make `b` a container place when
@@ -3172,10 +3177,8 @@ static const AdtDef *ov_struct_place_type(const Type *t) {
             memset(&val, 0, sizeof val);
             memset(&key, 0, sizeof key);
             (void)ov_container_kind(ft, &val, &key);
-            /* P7 S3: a Vec's or MutableMap's closures are freed with it, as
-             * a container place's are; a persistent Map's versions share
-             * theirs. */
-            if (ov_owning_type(&val) && k != OC_VEC && k != OC_MUTMAP) return NULL;
+            /* P7 S3: its closures are freed with it, as a container place's
+             * are. */
             any = true;
             continue;
         }
@@ -4293,7 +4296,16 @@ static void ov_gp_walk(OvGp *w, const Expr *x, bool value_free) {
                  * local.  (The compiler's own locals -- `__` names, such as
                  * the hidden call head -- are counted where they are.) */
                 {
-                    const Expr *rc = ov_read_container(init);
+                    /* A macro's read (map-get) is the value of the `let` it
+                     * expands to. */
+                    const Expr *rv = ov_peel(init);
+                    for (int guard = 0; rv && guard < 8; guard++) {
+                        if (rv->kind == EX_LET) rv = ov_peel(rv->as.let_.body);
+                        else if (rv->kind == EX_DO && ov_do_value_items(rv) > 0)
+                            rv = ov_peel(rv->as.do_.items[ov_do_value_items(rv) - 1]);
+                        else break;
+                    }
+                    const Expr *rc = ov_read_container(rv);
                     const Binding *rg = rc ? ov_gp_place(w, rc) : NULL;
                     if (rg && ov_gp_closures(w, rc) && lb && lb->name &&
                         strncmp(lb->name->name, "__", 2) != 0)

@@ -1,13 +1,14 @@
 ;; owned-containers-plan P6/P7 (--enable=owned-containers): a global whose
-;; container a `set!` cannot free yet.  P7 frees a reassigned `Vec` or
-;; `MutableMap` (closures included), and a `Map` or `Set` whose elements own
-;; nothing (owned-global-container-dropped, owned-global-closures-dropped);
+;; container a `set!` cannot free yet.  P7 frees a reassigned `Vec`,
+;; `MutableMap` or `Map` (closures included), and a `Map` or `Set` whose
+;; elements own nothing (owned-global-container-dropped,
+;; owned-global-closures-dropped, owned-global-map-closures);
 ;; these two would still leak the one a `set!` replaces, so the flag refuses
 ;; the reassignment instead (TUR-E0722):
 ;;
-;;   routes -- a persistent Map of closures: its versions share their
-;;             entries, and a closure carries no count, so freeing a Map does
-;;             not free its closures
+;;   groups -- a persistent Map of Vecs: its values own something a Map's
+;;             free does not free (a Map of closures is freed with them:
+;;             owned-global-map-closures)
 ;;   world  -- a struct that holds a struct that holds a Vec (a struct of
 ;;             containers and closures is freed: owned-global-struct-dropped,
 ;;             owned-global-struct-closures)
@@ -17,11 +18,11 @@
 (defstruct Inner [items : (Vec int)])
 (defstruct World [inner : Inner n : int])
 
-(def ^mut routes : (Map int (fn [int] int)) (map-new))
+(def ^mut groups : (Map int (Vec int)) (map-new))
 (def ^mut world : World (World (Inner (vec-new)) 0))
 
 (defn main [] : int
-  (set! routes (map-assoc routes 1 (fn [x : int] : int (+ x 1))))
+  (set! groups (map-assoc groups 1 (:: (vec-new) (Vec int))))
   (set! world (World (Inner (vec-new)) 1))
-  (println (map-count routes))
+  (println (map-count groups))
   0)

@@ -6,9 +6,9 @@
 ;; - returned, stored in a struct, captured by a lambda: the handle leaves;
 ;; - read through map-hamt: the raw HAMT pointer is handed out;
 ;; - a temporary version never bound to a name (the inner map-assoc below);
-;; - a Map of closures: the map is dropped, its closure values are not -- the
-;;   persistent maps share entries between versions and a closure carries no
-;;   count;
+;; - (since P7, a Map of closures is dropped with its closures: hamt.c counts
+;;   the entries holding each one -- `closure-values` below checks that its
+;;   read is still callable before the drop);
 ;; - a closure taken out with mutmap-take!: the caller owns it, and nothing
 ;;   frees it yet (as for vec-pop!).
 
