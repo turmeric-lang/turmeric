@@ -34,7 +34,8 @@
 > 2026-12-02: a push moves the inner container in, a read borrows it, and
 > the outer's free frees it -- locals too; a Map's are counted per entry as
 > its closures are), a `Map` whose values are plain by-value structs, a
-> `Map` or `Set` whose elements are scalars, and
+> `Vec` or `Map` of `rc` handles, a `Map` or `Set` whose elements are
+> scalars, and
 > a struct of plain fields, such containers and closures (S1: read through
 > its fields; S2: lent whole by reference, `(render (& state))`, and rebuilt
 > by a function, `(set! state (step (& state) dt))`; S3: closures in it,
@@ -42,8 +43,8 @@
 > a `set!` frees what it replaces, deferred while a use holding it runs,
 > and a `^thread-local` one's thread exit frees its last value. A nested
 > struct that holds a closure (or a container of closures), and a container
-> whose elements own something else (an `rc`, a boxed Map key or Set
-> element), are still refused (TUR-E0722).
+> whose elements own something else (a sum such as an Option, a boxed Map
+> key or Set element), are still refused (TUR-E0722).
 > An `rc`-shared container is P6's open part.
 >
 > Drafted 2026-11-30. Decided so far: the model (a
@@ -1359,6 +1360,22 @@ Each phase lands with a leak-checked fixture for what it frees and an
      (leak-checked, the same output on all three engines; flag off it leaks
      1400 B in 42 allocations); `errors/owned-global-container-set`'s Map
      case is now a Map of `rc` handles.
+   - **A Vec or Map of `rc` handles** (built the same day): a store takes a
+     count of its own and a read mints the caller's
+     (`own_carry_for_arg` / `own_carry_for_result`), and the frees and
+     discards release the slot's count (`vec-free-o` bit 1 through
+     `tur-vec-elem-rc?`, the HAMT's rc ops for a Map, which `map-merge` now
+     retains by too), so nothing borrows a slot and freeing the container is
+     always safe. `ov_drop_eligible` takes them: a local is dropped, a
+     `^mut` global is a container place. (A Vec of rc inside another
+     container is not described yet -- `tur-owned-drop-word` has no rc bit
+     -- so such a nesting keeps today's leak.) Fixture:
+     `owned-global-rc-containers` (leak-checked and compiled only -- its
+     output is the strong counts the frees bring down; flag off it leaks
+     592 B in 19 allocations); `errors/owned-global-container-set`'s
+     container case is now a Vec of Options. Found on the way, flag off:
+     `@r` on an `rc` read out of a Vec emits invalid C (an unknown payload
+     type), even when the local is ascribed `rc<int>`.
    - Not yet: a discard on an inner container of a local or global
      (`(vec-set! (vec-get g y) x (vec-new))` on a Vec of Vecs of Vecs)
      leaks what it discards -- the patch reaches the place or the local,

@@ -1882,8 +1882,10 @@ static int64_t ov_container_desc(const Type *t, int depth) {
             /* Containers as values are counted per entry by the HAMT, and
              * dropped by their own descriptor with the last entry. */
             if (ov_is_container(&val)) return ov_container_desc(&val, depth + 1) ? 3 : 0;
-            /* A plain by-value struct value rides a box the HAMT counts. */
-            return (ov_owning_type(&val) || ov_owns_nothing(val, 0)) ? 3 : 0;
+            /* A plain by-value struct value rides a box the HAMT counts; an
+             * rc value is released by its rc ops. */
+            return (ov_owning_type(&val) || ov_owns_nothing(val, 0) || val.kind == TY_RC)
+                       ? 3 : 0;
         case OC_SET:
             return ov_scalar_kind(val.kind) ? 4 : 0;
         default:
@@ -1936,7 +1938,10 @@ static bool ov_drop_eligible(const Type *t, OvKind *kind, bool *closures) {
             if (ov_owning_type(&val)) { *closures = true; return true; }
             /* P7 N: containers it owns, freed with it (ov_elem_desc). */
             if (ov_is_container(&val)) return ov_elem_desc(t) != 0;
-            return ov_owns_nothing(val, 0);
+            /* P7: an rc<T> slot holds a count the free releases (bit 1 of
+             * vec-free-o's `owned`, tur-vec-elem-rc?), and a read mints the
+             * caller's own (own_carry_for_result), so nothing borrows it. */
+            return ov_owns_nothing(val, 0) || val.kind == TY_RC;
         case OC_MUTMAP:
             /* A MutableMap is a Vec's twin: one owner, values stored as
              * words, every way in and out of a closure value checked
@@ -1951,8 +1956,10 @@ static bool ov_drop_eligible(const Type *t, OvKind *kind, bool *closures) {
             if (ov_is_container(&val)) return ov_elem_desc(t) != 0;
             /* P7: a plain by-value struct value (a wide one rides a box the
              * HAMT counts by the map's value ops; map-merge retains what it
-             * copies), read back as a copy. */
-            return ov_owning_type(&val) || ov_owns_nothing(val, 0);
+             * copies), read back as a copy; an rc<T> value, whose entry holds
+             * a count the HAMT's rc ops release and whose read mints the
+             * caller's own. */
+            return ov_owning_type(&val) || ov_owns_nothing(val, 0) || val.kind == TY_RC;
         case OC_SET:
             return ov_scalar_kind(val.kind);
         default:
@@ -3174,7 +3181,8 @@ bool elab_owned_check_container_global_set(const Binding *b, Span at) {
                      "container of closures)")
         : ov_container_place_kind(b) == OC_NONE
             ? "its elements own something a `set!` of the global does not free "
-              "(a boxed key or set element, an rc, or a container that holds one)"
+              "(a sum such as an Option, a boxed key or set element, or a "
+              "container that holds one)"
             : "its initial value is not one it owns -- start it from a fresh "
               "container (vec-new, map-new, ...)";
     if (k == OC_MAP || k == OC_SET)

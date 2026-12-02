@@ -188,7 +188,8 @@ so far:
   replaces in any program, and a thread's exit frees its last value.
 - **A `^mut` global that holds a container owns it.** When it holds a
   `Vec`, `MutableMap` or `Map` (of closures too), a `Map` whose values are
-  plain structs, or a `Set` of scalars (a map's keys scalars too), and
+  plain structs, a `Vec` or `Map` of `rc` handles, or a `Set` of scalars (a
+  map's keys scalars too), and
   starts from a fresh one, a `set!` frees the container
   it replaces, closures included -- after any use that holds the old one is
   done, so a function you lend the global to, or a closure you call out of
@@ -278,10 +279,10 @@ so far:
   containers included.
 - **Some globals that hold a container cannot be reassigned yet.** A struct
   nesting a struct that holds a closure (or a container of closures), or a
-  container whose elements own something else (an `rc`, a struct as a
-  `Set`'s element or a `Map`'s key), is not freed when a `set!` replaces
-  it, so for now the flag refuses the `set!` (TUR-E0722) rather than leak
-  it. Change the container in place (`vec-push!`,
+  container whose elements own something else (a sum such as an `Option`,
+  a struct as a `Set`'s element or a `Map`'s key), is not freed when a
+  `set!` replaces it, so for now the flag refuses the `set!` (TUR-E0722)
+  rather than leak it. Change the container in place (`vec-push!`,
   `vec-set!`, `mutmap-set!`, ...). The rest of phase P7 of the plan lifts
   this, and the flag does not become the default before it does.
 

@@ -1,0 +1,38 @@
+;; owned-containers-plan P7 (--enable=owned-containers): a Vec or Map of rc
+;; handles.  A store takes a count of its own and a read mints the caller's
+;; (collections-cannot-hold-rc-values), so nothing borrows a slot: freeing
+;; the container just releases its counts.  A local is dropped at scope exit,
+;; and a `^mut` global is a container place, whose `set!` releases the
+;; counts the version it replaces held -- the strong counts below come back
+;; down to the handle's own.
+;;
+;; Leak-checked: flag off, every replaced container (and the counts it held)
+;; leaks (592 B in 19 allocations), and the counts read 3 3 4 4 6 6 6.
+;; Compiled only: the interpreter frees no container.
+
+(defstruct ^move Blob [tag : int])
+
+(def ^mut held : (Vec rc<Blob>) (vec-new))
+(def ^mut shares : (Map int rc<Blob>) (map-new))
+
+(defn main [] : int
+  (let [a (rc/of (make-struct Blob 1))]
+    (let [local (:: (vec-new) (Vec rc<Blob>))]
+      (vec-push! local a)
+      (vec-push! local a)
+      (println (rc/strong-count a)))        ; 3
+    (println (rc/strong-count a))           ; 1: the local was dropped
+    (set! held (:: (vec-new) (Vec rc<Blob>)))
+    (vec-push! held a)
+    (println (rc/strong-count a))           ; 2
+    (set! held (:: (vec-new) (Vec rc<Blob>)))
+    (println (rc/strong-count a))           ; 1: the old Vec was freed
+    (set! shares (map-assoc shares 1 (rc/clone a)))
+    (set! shares (map-assoc shares 2 (rc/clone a)))
+    (println (rc/strong-count a))           ; 3
+    (set! shares (map-dissoc shares 1))
+    (println (rc/strong-count a))           ; 2
+    (set! shares (:: (map-new) (Map int rc<Blob>)))
+    (println (rc/strong-count a))           ; 1
+    (rc/drop a))
+  0)

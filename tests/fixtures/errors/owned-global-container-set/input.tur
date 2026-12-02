@@ -7,9 +7,10 @@
 ;; these two would still leak the one a `set!` replaces, so the flag refuses
 ;; the reassignment instead (TUR-E0722):
 ;;
-;;   shares -- a persistent Map of rc handles: what a version's free does
-;;             with the counts they hold is not settled (a Map of by-value
-;;             structs is freed with its boxes: owned-global-map-structs)
+;;   maybes -- a Vec of Options: each element is a sum whose payload the
+;;             Vec's free does not know (a Vec of by-value structs or of rc
+;;             handles is freed with them: owned-global-container-dropped,
+;;             owned-global-rc-containers)
 ;;   world  -- a struct that holds a struct that holds a Vec of closures (a
 ;;             struct of containers and closures is freed, and so is one
 ;;             nesting structs of containers: owned-global-struct-dropped,
@@ -20,11 +21,11 @@
 (defstruct Inner [hooks : (Vec (fn [int] int))])
 (defstruct World [inner : Inner n : int])
 
-(def ^mut shares : (Map int rc<int>) (map-new))
+(def ^mut maybes : (Vec (Option int)) (vec-new))
 (def ^mut world : World (World (Inner (vec-new)) 0))
 
 (defn main [] : int
-  (set! shares (map-assoc shares 1 (rc/of 5)))
+  (set! maybes (:: (vec-new) (Vec (Option int))))
   (set! world (World (Inner (vec-new)) 1))
-  (println (map-count shares))
+  (println (vec-len maybes))
   0)
