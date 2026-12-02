@@ -33,7 +33,8 @@
 > share them), a `Vec`, `MutableMap` or `Map` of containers (N,
 > 2026-12-02: a push moves the inner container in, a read borrows it, and
 > the outer's free frees it -- locals too; a Map's are counted per entry as
-> its closures are), a `Map` or `Set` whose elements own nothing, and
+> its closures are), a `Map` whose values are plain by-value structs, a
+> `Map` or `Set` whose elements are scalars, and
 > a struct of plain fields, such containers and closures (S1: read through
 > its fields; S2: lent whole by reference, `(render (& state))`, and rebuilt
 > by a function, `(set! state (step (& state) dt))`; S3: closures in it,
@@ -41,8 +42,8 @@
 > a `set!` frees what it replaces, deferred while a use holding it runs,
 > and a `^thread-local` one's thread exit frees its last value. A nested
 > struct that holds a closure (or a container of closures), and a container
-> whose elements own something else (a boxed struct value, an `rc`), are
-> still refused (TUR-E0722).
+> whose elements own something else (an `rc`, a boxed Map key or Set
+> element), are still refused (TUR-E0722).
 > An `rc`-shared container is P6's open part.
 >
 > Drafted 2026-11-30. Decided so far: the model (a
@@ -1340,6 +1341,20 @@ Each phase lands with a leak-checked fixture for what it frees and an
      (leak-checked, the same output on all three engines; flag off it leaks
      1568 B in 50 allocations); `errors/owned-global-container-set`'s Map
      case is now a Map of by-value structs.
+   - **A Map of plain by-value structs** (built the same day): a wide
+     value rides a box the HAMT counts by the map's value ops (bit 1), and
+     a read is a copy, so the one reason it was left out was `map-merge`,
+     which copied the second map's value words into the result without a
+     reference of their own -- the two maps' frees would have released each
+     box twice. `tur_hamt_merge` now retains every value it copies by the
+     ops its source counts them with (box, `rc` or the closure and container
+     count) and stamps those ops on the result. `ov_drop_eligible` takes a
+     Map whose values own nothing, so a local is dropped with its boxes and
+     a `^mut` global is a container place. A Set's boxed elements stay out
+     (set-intersect still copies them). Fixture: `owned-global-map-structs`
+     (leak-checked, the same output on all three engines; flag off it leaks
+     1400 B in 42 allocations); `errors/owned-global-container-set`'s Map
+     case is now a Map of `rc` handles.
    - Not yet: a discard on an inner container of a local or global
      (`(vec-set! (vec-get g y) x (vec-new))` on a Vec of Vecs of Vecs)
      leaks what it discards -- the patch reaches the place or the local,

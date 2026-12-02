@@ -1831,15 +1831,17 @@ bool elab_owned_check_own_args(Elab *e, Expr *call_expr, const Binding *fb) {
 
 /* May the scope-exit drop free a local of type `t`, and does it drop the
  * closure elements with it (`*closures`)?
- *   - a Vec whose elements own nothing (vec-free-o releases a by-value box) or
- *     are closures (P2's element drop);
- *   - a MutableMap, a Map or a Set whose keys are scalars and whose values
- *     are scalars or closures.  Each free releases the table (a HAMT's nodes
- *     by refcount) and nothing a value owns, so a closure value is not
- *     dropped -- the persistent maps share entries between versions, and a
- *     closure carries no count -- and a read of one stays valid.  A boxed
- *     key or value (a struct) is left out: set-intersect and map-merge copy
- *     those words into a new HAMT without a reference of their own. */
+ *   - a Vec whose elements own nothing (vec-free-o releases a by-value box),
+ *     are closures (P2's element drop) or containers (P7 N);
+ *   - a MutableMap whose keys are scalars and whose values are scalars,
+ *     closures or containers;
+ *   - a Map whose keys are scalars and whose values are scalars, plain
+ *     by-value structs (each rides a box the HAMT counts), closures or
+ *     containers (counted per entry, P7 M and N): each free releases the
+ *     table by refcount, and an entry what it owns;
+ *   - a Set whose elements are scalars.  A boxed set element (a struct) is
+ *     left out: set-intersect copies those words into a new HAMT without a
+ *     reference of its own. */
 /* P7 N: the descriptor stdlib/vec.tur's tur-owned-drop-word frees a
  * container of type `t` by, or 0 when its free cannot be described.  One
  * byte per level, the outermost lowest: bits 0-2 the kind (1 Vec, 2
@@ -1880,7 +1882,8 @@ static int64_t ov_container_desc(const Type *t, int depth) {
             /* Containers as values are counted per entry by the HAMT, and
              * dropped by their own descriptor with the last entry. */
             if (ov_is_container(&val)) return ov_container_desc(&val, depth + 1) ? 3 : 0;
-            return (ov_owning_type(&val) || ov_scalar_kind(val.kind)) ? 3 : 0;
+            /* A plain by-value struct value rides a box the HAMT counts. */
+            return (ov_owning_type(&val) || ov_owns_nothing(val, 0)) ? 3 : 0;
         case OC_SET:
             return ov_scalar_kind(val.kind) ? 4 : 0;
         default:
@@ -1946,7 +1949,10 @@ static bool ov_drop_eligible(const Type *t, OvKind *kind, bool *closures) {
             if (!ov_scalar_kind(key.kind)) return false;
             /* P7 N: containers as values, counted per entry (hamt.c). */
             if (ov_is_container(&val)) return ov_elem_desc(t) != 0;
-            return ov_owning_type(&val) || ov_scalar_kind(val.kind);
+            /* P7: a plain by-value struct value (a wide one rides a box the
+             * HAMT counts by the map's value ops; map-merge retains what it
+             * copies), read back as a copy. */
+            return ov_owning_type(&val) || ov_owns_nothing(val, 0);
         case OC_SET:
             return ov_scalar_kind(val.kind);
         default:
@@ -3168,7 +3174,7 @@ bool elab_owned_check_container_global_set(const Binding *b, Span at) {
                      "container of closures)")
         : ov_container_place_kind(b) == OC_NONE
             ? "its elements own something a `set!` of the global does not free "
-              "(a boxed key or value, an rc, or a container that holds one)"
+              "(a boxed key or set element, an rc, or a container that holds one)"
             : "its initial value is not one it owns -- start it from a fresh "
               "container (vec-new, map-new, ...)";
     if (k == OC_MAP || k == OC_SET)

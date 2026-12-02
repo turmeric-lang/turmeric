@@ -565,9 +565,6 @@ static void hamt_fn_val_release(void *p) {
     else if (g_hamt_container_drop) (void)g_hamt_container_drop(v, desc);
 }
 
-static bool hamt_is_fn(const Hamt *m) {
-    return m && m->val_ops.release == hamt_fn_val_release;
-}
 
 /* ============================================================================
  * Entry lookup in collision nodes
@@ -1733,12 +1730,17 @@ Hamt *tur_hamt_merge(Hamt *a, Hamt *b) {
     if (!a) return tur_hamt_retain(b);
     if (!b) return tur_hamt_retain(a);
 
-    /* P7: a map of counted closures (bit 3) -- each entry copied from b is
-     * one more holder, and the result counts them as its sources do. */
-    bool fn = hamt_is_fn(a) || hamt_is_fn(b);
+    /* P7: a map whose values it owns -- counted closures and containers
+     * (bit 3), boxed by-value structs (bit 1), rc handles (bit 2) -- holds
+     * each entry copied from b once more, and the result counts its values
+     * by the same ops as its sources. */
+    tur_hamt_val_ops ops = { 0, 0 };
+    if (b->val_owned && b->val_ops.retain) ops = b->val_ops;
+    else if (a->val_owned && a->val_ops.retain) ops = a->val_ops;
+    bool owned = ops.retain != 0;
     void (*svr)(void *) = g_hamt_val_retain, (*svl)(void *) = g_hamt_val_release;
-    if (fn) { g_hamt_val_retain = hamt_fn_val_retain;
-              g_hamt_val_release = hamt_fn_val_release; }
+    if (owned) { g_hamt_val_retain = ops.retain;
+                 g_hamt_val_release = ops.release; }
 
     Hamt *result = tur_hamt_retain(a);
 
@@ -1749,13 +1751,12 @@ Hamt *tur_hamt_merge(Hamt *a, Hamt *b) {
     int64_t key, val;
     while (tur_hamt_iter_next(&iter, &hash, &key, &val)) {
         Hamt *old = result;
-        if (fn) hamt_fn_val_retain((void *)(intptr_t)val);
+        if (owned && val) ops.retain((void *)(intptr_t)val);
         result = tur_hamt_set(result, hash, key, val);
         if (old != result) {
-            if (fn) {
+            if (owned) {
                 result->val_owned = true;
-                result->val_ops.retain = hamt_fn_val_retain;
-                result->val_ops.release = hamt_fn_val_release;
+                result->val_ops = ops;
             }
             tur_hamt_free(old);
         }

@@ -1,0 +1,44 @@
+;; owned-containers-plan P7 (--enable=owned-containers): a persistent Map
+;; whose values are plain by-value structs.  A wide value rides a box the
+;; HAMT counts by the map's value ops (bit 1 of map-assoc's `owned`), so a
+;; version's free releases the boxes no other version holds; map-merge now
+;; retains each value it copies from its second map, as it does a closure.
+;; A read is a copy.
+;;
+;; A `^mut` global Map of positions is a container place: `set!` frees the
+;; version it replaces.  The locals in `versions` share boxes between
+;; versions and a merge; each is freed with the last one holding it.
+;;
+;; Leak-checked: flag off, every replaced version and its boxes leak (1400 B
+;; in 42 allocations).
+
+(defstruct Pos [x : int y : int z : int])
+
+(def ^mut where : (Map int Pos) (map-new))
+
+(defn place! [id : int x : int y : int] : nil
+  (set! where (map-assoc where id (Pos x y 0))))
+
+(defn forget! [id : int] : nil
+  (set! where (map-dissoc where id)))
+
+(defn x-of [m : (Map int Pos) id : int] : int
+  (. (:: (map-get m id) Pos) x))
+
+(defn versions [] : int
+  (let [m0 : (Map int Pos) (map-new)
+        m1 (map-assoc m0 1 (Pos 1 2 3))
+        m2 (map-assoc m1 2 (Pos 4 5 6))
+        m3 (map-assoc m2 1 (Pos 7 8 9))
+        m4 (map-merge m1 m3)]
+    (+ (x-of m1 1) (+ (x-of m2 2) (+ (x-of m3 1) (+ (x-of m4 2) (map-count m4)))))))
+
+(defn main [] : int
+  (place! 1 10 11)
+  (place! 2 20 21)
+  (place! 1 30 31)
+  (forget! 2)
+  (println (x-of where 1))
+  (println (map-count where))
+  (println (versions))
+  0)

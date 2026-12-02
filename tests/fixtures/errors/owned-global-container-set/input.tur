@@ -7,8 +7,9 @@
 ;; these two would still leak the one a `set!` replaces, so the flag refuses
 ;; the reassignment instead (TUR-E0722):
 ;;
-;;   points -- a persistent Map of by-value structs: each value is a box
-;;             its entries share, which a Map does not count
+;;   shares -- a persistent Map of rc handles: what a version's free does
+;;             with the counts they hold is not settled (a Map of by-value
+;;             structs is freed with its boxes: owned-global-map-structs)
 ;;   world  -- a struct that holds a struct that holds a Vec of closures (a
 ;;             struct of containers and closures is freed, and so is one
 ;;             nesting structs of containers: owned-global-struct-dropped,
@@ -18,13 +19,12 @@
 
 (defstruct Inner [hooks : (Vec (fn [int] int))])
 (defstruct World [inner : Inner n : int])
-(defstruct Pt [x : int y : int])
 
-(def ^mut points : (Map int Pt) (map-new))
+(def ^mut shares : (Map int rc<int>) (map-new))
 (def ^mut world : World (World (Inner (vec-new)) 0))
 
 (defn main [] : int
-  (set! points (map-assoc points 1 (Pt 1 2)))
+  (set! shares (map-assoc shares 1 (rc/of 5)))
   (set! world (World (Inner (vec-new)) 1))
-  (println (map-count points))
+  (println (map-count shares))
   0)
