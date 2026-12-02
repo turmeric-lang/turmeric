@@ -420,6 +420,10 @@ the flag forced on (a user experiments file enabling it for every fixture):
   turmeric-spices (`880604a`, 931 source files, manifests excluded), checked
   with containers of containers moving in: 823 clean both ways, the same
   108 failing with identical output, none newly refused.
+- **With a Map of plain by-value structs (2026-12-02): the same 17
+  refused.** Suite forced on: 4520 passed, the same 20 failed. The
+  leak-check gate forced on: 395 pass, 25 known, the same 8 refused, no ASan
+  error. Flag off: 4540 passed, 0 failed.
 - **Found by P6's probes:** an annotated fn-typed global initialised from a
   `let` that yields a capturing lambda segfaults at its first call, with or
   without the flag
