@@ -391,6 +391,17 @@ the flag forced on (a user experiments file enabling it for every fixture):
   forced on: 4516 passed, the same 17 failed. The leak-check gate forced on:
   390 pass, 25 known, the same 8 refused, no ASan error. Flag off: 4533
   passed, 0 failed.
+- **With P7 N, containers of containers (2026-12-02): 17 refused, all
+  genuine.** The 15 above, and `vec-of-tvec-eq` and `vec-of-tvec-eq-manual`:
+  each pushes one inner Vec into two outer Vecs (or reads it after pushing
+  it), which the move now refuses (TUR-E0005) -- both outers would free it.
+  The first run refused two more, falsely: a `map-get` read of a Map's Set
+  handed to `set-count` (the read is the value of the macro's `let`), and a
+  Vec's Map handed to `map-get` (through `tur-map-kcheck`, an identity);
+  R2 now looks through both (`ov_borrow_value`). Suite forced on: 4516
+  passed, 19 failed (the 17 and the two). The leak-check gate forced on:
+  391 pass, 25 known, the same 8 refused, no ASan error. Flag off: 4535
+  passed, 0 failed.
 - **Found by P6's probes:** an annotated fn-typed global initialised from a
   `let` that yields a capturing lambda segfaults at its first call, with or
   without the flag
