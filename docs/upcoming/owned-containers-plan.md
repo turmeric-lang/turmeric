@@ -435,6 +435,15 @@ the flag forced on (a user experiments file enabling it for every fixture):
   Suite forced on: 4523 passed, the same 20 failed. The leak-check gate
   forced on: 398 pass, 25 known, the same 8 refused, no ASan error. Flag
   off: 4543 passed, 0 failed.
+- **With argument temporaries and the set-union fix (2026-12-02): the same
+  17 refused.** Two more snapshots move with the flag on,
+  `map-multiword-struct-value` and `set-typed-consumer`: their temporaries
+  are now freed (the programs print the same; under the leak-check flags
+  the first is leak-clean and the second leaks 560 B in 18 allocations
+  where flag off leaks 920 B in 28, with nothing freed early). Suite forced
+  on: 4522 passed, 22 failed (the 20 and those two). The leak-check gate
+  forced on: 399 pass, 25 known, the same 8 refused, no ASan error. Flag
+  off: 4544 passed, 0 failed.
 - **Found by P6's probes:** an annotated fn-typed global initialised from a
   `let` that yields a capturing lambda segfaults at its first call, with or
   without the flag
