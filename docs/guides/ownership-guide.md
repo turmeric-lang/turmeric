@@ -284,7 +284,8 @@ so far:
   nesting a struct that holds a closure field beside its containers, or a
   container whose elements own something else (a sum that carries a
   struct, such as an `Option` of one -- an `Option` of an `int` is freed;
-  a struct as a `Set`'s element or a `Map`'s key), is not freed when a
+  a `Set` element or `Map` key that owns something -- a plain struct is
+  freed), is not freed when a
   `set!` replaces it, so for now the flag refuses the `set!` (TUR-E0722)
   rather than leak it. Change the container in place (`vec-push!`,
   `vec-set!`, `mutmap-set!`, ...). The rest of phase P7 of the plan lifts

@@ -45,8 +45,9 @@
 > and a `^thread-local` one's thread exit frees its last value. A nested
 > struct that holds a closure field beside its containers, and a container
 > whose elements own something else (a sum carrying a struct, such as an
-> Option of one; a boxed Map key or Set element), are still refused
-> (TUR-E0722). A sum of scalars (an Option of an int) is freed.
+> Option of one; a key or Set element that owns something), are still
+> refused (TUR-E0722). A sum of scalars (an Option of an int) is freed, and
+> so is a Set of plain structs or a Map keyed by them.
 > An `rc`-shared container is P6's open part.
 >
 > Drafted 2026-11-30. Decided so far: the model (a
@@ -708,7 +709,8 @@ Each phase lands with a leak-checked fixture for what it frees and an
    - **Which locals.** A `MutableMap`, `Map` or `Set` whose keys are scalars
      (`int`, `cstr`, `float`, `bool`, ...) and whose values are scalars or
      closures, initialised fresh and kept in its `let` exactly as P1 asks of
-     a `Vec`. A boxed key or value (a struct) is left out: `set-intersect`
+     a `Vec`. A boxed key or value (a struct) is left out (until P7 --
+     see "Struct keys" there): `set-intersect`
      and `map-merge` copy those words into a new HAMT without a reference of
      their own, so a drop there could free a box another version still reads.
    - **Persistent versions.** Every persistent operation (`map-assoc`,
@@ -1475,6 +1477,28 @@ Each phase lands with a leak-checked fixture for what it frees and an
      `byvalue-aggregate-element-as-call-arg`;
      `errors/owned-global-container-set`'s container case is now a Vec of
      Options of a struct.
+   - **Struct keys** (built 2026-12-02): a `Set` of plain structs and a
+     persistent `Map` keyed by them. The struct's `MapKey` boxes it
+     (`mk-owned?`), and the HAMT counts each box by the key ops it stamps,
+     so a version's free releases the boxes no other version holds. What
+     kept them out: `set-union`, `set-intersect` and `set-diff` copied each
+     box into the set they build without a count of their own, so freeing a
+     source let the result read a released box, and `map-merge` copied keys
+     the same way -- and with no comparator installed, so two equal struct
+     keys from its maps became two entries (flag off too). Each copy now
+     goes through `tur_hamt_set_from`, which takes a count when the source
+     owns its keys, and `tur_hamt_merge` installs the maps' comparator and
+     key ops for its inserts. `ov_hamt_key_ok` lets such a key through
+     `ov_drop_eligible` and `ov_container_desc`, so a local is dropped, a
+     `^mut` global is a place, a struct field or a Vec of such sets rides
+     along. A MutableMap's key stays a scalar (it is a word the map
+     compares by identity). Fixtures: `owned-global-struct-keys`
+     (leak-checked; flag off it leaks 5272 B in 161 allocations) and, flag
+     off, `map-merge-struct-keys` (leak-checked: the merged count, and the
+     set algebra read after its sources are freed). Found on the way, flag
+     off: `(set! xs (vec-new))` for a `(Vec int)` binding is refused
+     ([set-bang-open-constructor-refused](../reported/set-bang-open-constructor-refused.md));
+     a place's rewritten `set!` hides it with the flag on.
    - Not yet: a discard on an inner container of a local or global
      (`(vec-set! (vec-get g y) x (vec-new))` on a Vec of Vecs of Vecs)
      leaks what it discards -- the patch reaches the place or the local,

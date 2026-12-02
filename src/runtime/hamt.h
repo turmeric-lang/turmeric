@@ -226,6 +226,10 @@ void *tur_hamt_box_key(const void *src, size_t n);
 /* Retain / release a boxed key by its payload pointer.  release frees the box
  * when the refcount reaches zero.  NULL-safe. */
 void  tur_hamt_box_retain(void *boxed_key);
+/* Insert a key / value read out of `src`, taking a reference of the new
+ * version's own to a key `src` owns (set-union, set-intersect, set-diff). */
+Hamt *tur_hamt_set_from(Hamt *m, uint64_t hash, int64_t key, int64_t val,
+                        tur_hamt_keyeq_fn keyeq, Hamt *src);
 void  tur_hamt_box_release(void *boxed_key);
 
 /* Convenience: the standard ops vector for tur_hamt_box_key-allocated keys. */

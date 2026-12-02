@@ -39,6 +39,7 @@ directory is worse for triage than no index.
 | Report | Severity | One line |
 | --- | --- | --- |
 | [vec-new-element-type-not-inferred-from-outer-container](vec-new-element-type-not-inferred-from-outer-container.md) | low (spurious type error) | A `let`-bound `(vec-new)` whose element type is fixed only by being put into a typed container -- `(vec-push! g x)` with `g : (Vec (Vec int))` -- is refused ("expected (Vec int), got (Vec A)") instead of unifying. `(vec-set! g 0 (vec-new))` hits it through the macro's `let`. Flag-independent; an ascription works around it. |
+| [set-bang-open-constructor-refused](set-bang-open-constructor-refused.md) | low (spurious type error) | `(set! xs (vec-new))` with `xs : (Vec int)` is refused ("value type (Vec A) does not match binding type (Vec int)"): `set!` compares with `type_eq`, where an annotated `let` lets the open argument match. Flag-independent (a container place's rewritten `set!` hides it under `--enable=owned-containers`); an ascription works around it. |
 
 ## Found executing owned-containers-plan P6, the parameter box (filed 2026-12-01)
 

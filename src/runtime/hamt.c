@@ -1726,9 +1726,38 @@ bool tur_hamt_eq_dynamic(int64_t a_handle, int64_t b_handle, int64_t val_cmp) {
     return true;
 }
 
+/* Insert `key` / `val` read out of `src` into `m`, as set-union,
+ * set-intersect and set-diff do.  A map that owns its keys (boxed by
+ * tur_hamt_box_key, released by its stamped key_ops) shares each key with the
+ * new version: the new one takes a reference of its own and the same ops, so
+ * freeing `src` first leaves the copy intact and freeing the copy releases
+ * what it took.  An un-owned key (a scalar, an interned symbol) is copied as a
+ * word, as before.  `keyeq` is the comparator, NULL for identity. */
+Hamt *tur_hamt_set_from(Hamt *m, uint64_t hash, int64_t key, int64_t val,
+                        tur_hamt_keyeq_fn keyeq, Hamt *src) {
+    if (src && src->key_ops.release) {
+        if (src->key_ops.retain && key)
+            src->key_ops.retain((void *)(intptr_t)key);
+        return tur_hamt_set_eq_owned(m, hash, key, val, keyeq, src->key_ops);
+    }
+    return tur_hamt_set_eq_o(m, hash, key, val, keyeq, 0);
+}
+
 Hamt *tur_hamt_merge(Hamt *a, Hamt *b) {
     if (!a) return tur_hamt_retain(b);
     if (!b) return tur_hamt_retain(a);
+
+    /* Keys are compared by the maps' comparator (a struct or string key is
+     * content-keyed: without it two equal keys from a and b were two
+     * entries), and a map that owns its boxed keys gives the result a
+     * reference of its own to each key it copies from b (the key already in
+     * a is kept when they are equal). */
+    tur_hamt_keyeq_fn keq = a->key_ops.eq ? a->key_ops.eq : b->key_ops.eq;
+    tur_hamt_key_ops kops = b->key_ops.release ? b->key_ops : a->key_ops;
+    bool kown = kops.release != NULL;
+    if (!kown) { kops.retain = NULL; kops.release = NULL; }
+    kops.eq = keq;
+    hamt_key_hook_save ksave = hamt_install_key_hooks(keq, kops);
 
     /* P7: a map whose values it owns -- counted closures and containers
      * (bit 3), boxed by-value structs (bit 1), rc handles (bit 2) -- holds
@@ -1752,17 +1781,21 @@ Hamt *tur_hamt_merge(Hamt *a, Hamt *b) {
     while (tur_hamt_iter_next(&iter, &hash, &key, &val)) {
         Hamt *old = result;
         if (owned && val) ops.retain((void *)(intptr_t)val);
+        if (kown && key && !tur_hamt_has(result, hash, key))
+            kops.retain((void *)(intptr_t)key);
         result = tur_hamt_set(result, hash, key, val);
         if (old != result) {
             if (owned) {
                 result->val_owned = true;
                 result->val_ops = ops;
             }
+            if (kown || keq) result->key_ops = kops;
             tur_hamt_free(old);
         }
     }
 
     tur_hamt_iter_free(&iter);
+    hamt_restore_key_hooks(ksave);
     g_hamt_val_retain = svr; g_hamt_val_release = svl;
     return result;
 }

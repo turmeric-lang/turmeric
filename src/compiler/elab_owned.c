@@ -1933,6 +1933,17 @@ static bool ov_mm_boxed_vals(const Type *t) {
            type_is_boxed_container_elem(val);
 }
 
+/* P7: a persistent Map's key or a Set's element the container may own: a
+ * scalar, or a value that owns nothing else -- a plain struct, which its
+ * MapKey boxes (mk-owned?).  The HAMT holds a count on each boxed key by the
+ * key ops it stamps, and set-union / set-intersect / set-diff / map-merge
+ * take a count of their own for each key they copy (tur_hamt_set_from), so
+ * freeing a version releases only the keys no other version holds.  (A
+ * MutableMap's key is a word it compares by identity: scalars only.) */
+static bool ov_hamt_key_ok(Type key) {
+    return ov_scalar_kind(key.kind) || ov_owns_nothing(key, 0);
+}
+
 static int64_t ov_container_desc(const Type *t, int depth) {
     if (!t || depth >= 5) return 0;
     Type val, key;
@@ -1962,7 +1973,7 @@ static int64_t ov_container_desc(const Type *t, int depth) {
             }
             return (k == OC_VEC ? 1 : 2) | (fl << 3) | (sub << 8);
         case OC_MAP:
-            if (!ov_scalar_kind(key.kind)) return 0;
+            if (!ov_hamt_key_ok(key)) return 0;
             /* Containers as values are counted per entry by the HAMT, and
              * dropped by their own descriptor with the last entry. */
             if (ov_is_container(&val)) return ov_container_desc(&val, depth + 1) ? 3 : 0;
@@ -1971,7 +1982,7 @@ static int64_t ov_container_desc(const Type *t, int depth) {
             return (ov_owning_type(&val) || ov_owns_nothing(val, 0) || val.kind == TY_RC)
                        ? 3 : 0;
         case OC_SET:
-            return ov_scalar_kind(val.kind) ? 4 : 0;
+            return ov_hamt_key_ok(val) ? 4 : 0;
         default:
             return 0;
     }
@@ -1994,7 +2005,8 @@ static int64_t ov_elem_desc(const Type *t) {
     memset(&key, 0, sizeof key);
     OvKind k = ov_container_kind(t, &val, &key);
     if (k != OC_VEC && k != OC_MUTMAP && k != OC_MAP) return 0;
-    if (k != OC_VEC && !ov_scalar_kind(key.kind)) return 0;
+    if (k == OC_MUTMAP && !ov_scalar_kind(key.kind)) return 0;
+    if (k == OC_MAP && !ov_hamt_key_ok(key)) return 0;
     return ov_is_container(&val) ? ov_container_desc(&val, 1) : 0;
 }
 
@@ -2038,7 +2050,7 @@ static bool ov_drop_eligible(const Type *t, OvKind *kind, bool *closures) {
              * discard (bit 1 of the -o twins' `owned`, ov_mm_boxed_vals). */
             return ov_owns_nothing(val, 0);
         case OC_MAP:
-            if (!ov_scalar_kind(key.kind)) return false;
+            if (!ov_hamt_key_ok(key)) return false;
             /* P7 N: containers as values, counted per entry (hamt.c). */
             if (ov_is_container(&val)) return ov_elem_desc(t) != 0;
             /* P7: a plain by-value struct value (a wide one rides a box the
@@ -2048,7 +2060,7 @@ static bool ov_drop_eligible(const Type *t, OvKind *kind, bool *closures) {
              * caller's own. */
             return ov_owning_type(&val) || ov_owns_nothing(val, 0) || val.kind == TY_RC;
         case OC_SET:
-            return ov_scalar_kind(val.kind);
+            return ov_hamt_key_ok(val);
         default:
             return false;
     }
@@ -3272,8 +3284,8 @@ bool elab_owned_check_container_global_set(const Binding *b, Span at) {
         : ov_container_place_kind(b) == OC_NONE
             ? "its elements own something a `set!` of the global does not free "
               "(a sum that carries a struct, a container or itself, such as "
-              "an Option of a struct; a boxed key or set element; or a "
-              "container that holds one)"
+              "an Option of a struct; a key or set element that owns "
+              "something; or a container that holds one)"
             : "its initial value is not one it owns -- start it from a fresh "
               "container (vec-new, map-new, ...)";
     if (k == OC_MAP || k == OC_SET)

@@ -224,9 +224,10 @@
 ;; content-keyed elements (cstr, ...) stays content-keyed under set operations
 ;; rather than falling back to pointer identity.  A NULL comparator (int/Sym
 ;; identity sets) makes the _eq_o path behave exactly like the old plain path.
-;; owned=0: these re-insert existing element pointers borrowed from the sources
-;; (matching how the sources hold them); an owned-key element type (a future
-;; owned String) would need the boxes retained here.
+;; tur_hamt_set_from: an element a source owns (a boxed struct, by its
+;; MapKey's mk-owned?) is shared with the new set, which takes a reference of
+;; its own, so freeing a source first leaves the result intact; a scalar is
+;; copied as a word.
 
 
 ;; The union owns a root reference of its own.  Every tur_hamt_set_eq_o call
@@ -253,8 +254,8 @@
   uint64_t hash_out;
   int64_t key_out = 0, val_out = 0;
   while (tur_hamt_iter_next((void*)iter_buf, &hash_out, &key_out, &val_out)) {
-      void *next = tur_hamt_set_eq_o(result, hash_out, key_out, (int64_t)1,
-                                     keyeq, (int64_t)0);
+      void *next = tur_hamt_set_from(result, hash_out, key_out, (int64_t)1,
+                                     keyeq, sb->hamt);
       if (took_ref) tur_hamt_free(result);
       result = next;
       took_ref = 1;
@@ -298,8 +299,8 @@
   int64_t key_out = 0, val_out = 0;
   while (tur_hamt_iter_next((void*)iter_buf, &hash_out, &key_out, &val_out)) {
       if (tur_hamt_has_dynamic(sb->hamt, (int64_t)hash_out, key_out, keyeq)) {
-          void *next = tur_hamt_set_eq_o(result, hash_out, key_out, (int64_t)1,
-                                         keyeq, (int64_t)0);
+          void *next = tur_hamt_set_from(result, hash_out, key_out, (int64_t)1,
+                                         keyeq, sa->hamt);
           tur_hamt_free(result);
           result = next;
       }
@@ -341,8 +342,8 @@
   int64_t key_out = 0, val_out = 0;
   while (tur_hamt_iter_next((void*)iter_buf, &hash_out, &key_out, &val_out)) {
       if (!tur_hamt_has_dynamic(sb->hamt, (int64_t)hash_out, key_out, keyeq)) {
-          void *next = tur_hamt_set_eq_o(result, hash_out, key_out, (int64_t)1,
-                                         keyeq, (int64_t)0);
+          void *next = tur_hamt_set_from(result, hash_out, key_out, (int64_t)1,
+                                         keyeq, sa->hamt);
           tur_hamt_free(result);
           result = next;
       }

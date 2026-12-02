@@ -1,0 +1,94 @@
+;; owned-containers-plan P7 (--enable=owned-containers): a Set of structs
+;; and a Map keyed by structs.  The struct's MapKey boxes it (mk-owned? 1), and
+;; the HAMT counts each box by the key ops it stamps; set-union /
+;; set-intersect / set-diff and map-merge now take a count of their own for
+;; every key they copy (tur_hamt_set_from), so a version's free releases only
+;; the boxes no other version holds.
+;;
+;; `seen` and `cost` are container places: a `set!` frees the version it
+;; replaces.  `board` is a struct place with a Set field, `layers` a Vec of
+;; Sets.  The locals in `algebra` and `merged` are dropped at scope exit,
+;; whichever version still shares a box with another.  Each temporary is
+;; let-bound: one handed straight to set-union after the global it combines
+;; with is not an argument temporary (only a leading run is hoisted, so the
+;; global is not read after it), and would leak.
+;;
+;; Leak-checked: flag off, every version and box leaks (5272 B in 161
+;; allocations).
+(load "stdlib/typeclass.tur")
+(defstruct ^copy Point [x : int y : int])
+
+(definstance Hash [Point]
+  (hash [p] : int
+    #?(:tur ```c return (int64_t)tur_hamt_hash_xxh64((const void*)&p, sizeof(p)); ```
+       :turi (struct-hash p))))
+(definstance Eq [Point]
+  (eq? [a b] (and (= (.x a) (.x b)) (= (.y a) (.y b)))))
+(definstance MapKey [Point]
+  (mk-box [p] : int
+    #?(:tur ```c return (int64_t)(intptr_t)tur_hamt_box_key((const void*)&p, sizeof(p)); ```
+       :turi p))
+  (mk-cmp [p] : int
+    #?(:tur ```c return (int64_t)(intptr_t)&tur_hamt_box_key_eq; ```
+       :turi (struct-key-cmp)))
+  (mk-owned? [p] #?(:tur 1 :turi 0)))
+
+(def ^mut seen : (Set Point) (set-new))
+(def ^mut cost : (Map Point int) (map-new))
+(defstruct Board [marks : (Set Point) turn : int])
+(def ^mut board : Board (Board (set-new) 0))
+(def ^mut layers : (Vec (Set Point)) (vec-new))
+
+(defn visit! [p : Point] : nil
+  (set! seen (set-add1 seen p)))
+
+(defn price! [p : Point c : int] : nil
+  (set! cost (map-assoc cost p c)))
+
+(defn algebra [] : int
+  (let [a (set-add1 (set-add1 (:: (set-new) (Set Point)) (Point 1 2)) (Point 3 4))
+        b (set-add1 (:: (set-new) (Set Point)) (Point 1 2))
+        u (set-union a b)
+        i (set-intersect a b)
+        d (set-diff a b)]
+    (+ (set-count u) (+ (* 10 (set-count i)) (* 100 (set-count d))))))
+
+(defn merged [] : int
+  (let [m1 : (Map Point int) (map-assoc (:: (map-new) (Map Point int)) (Point 1 2) 10)
+        m2 : (Map Point int) (map-assoc (:: (map-new) (Map Point int)) (Point 1 2) 20)
+        m3 (map-assoc m2 (Point 5 6) 30)
+        m4 (map-merge m1 m3)]
+    (+ (map-count m4) (* 10 (:: (map-get m4 (Point 1 2)) int)))))
+
+(defn main [] : int
+  (visit! (Point 1 2))
+  (visit! (Point 3 4))
+  (visit! (Point 1 2))
+  (println (set-count seen))                                  ;; 2
+  (let [more (set-of (Point 7 8))]
+    (set! seen (set-union seen more)))
+  (println (set-count seen))                                  ;; 3
+  (let [gone (set-of (Point 1 2))]
+    (set! seen (set-diff seen gone)))
+  (println (if (set-member? seen (hash (Point 1 2)) (Point 1 2)) "in" "out"))  ;; out
+  (price! (Point 1 2) 5)
+  (price! (Point 1 2) 6)
+  (price! (Point 9 9) 7)
+  (let [extra (map-assoc (:: (map-new) (Map Point int)) (Point 9 9) 8)]
+    (set! cost (map-merge cost extra)))
+  (println (map-count cost))                                  ;; 2
+  (println (map-get cost (Point 9 9)))                        ;; 8
+  (set! cost (map-dissoc cost (Point 1 2)))
+  (println (map-count cost))                                  ;; 1
+  (println (algebra))                                         ;; 112
+  (println (merged))                                          ;; 202
+  (vec-push! layers (set-of (Point 1 1) (Point 2 2)))
+  (vec-push! layers (set-of (Point 3 3)))
+  (vec-set! layers 0 (set-of (Point 4 4)))
+  (println (set-count (vec-get layers 0)))                    ;; 1
+  (set! board (Board (set-add1 (. board marks) (Point 1 2)) 1))
+  (set! board (Board (set-of (Point 5 5) (Point 6 6)) 2))
+  (println (set-count (. board marks)))                       ;; 2
+  (set! layers (:: (vec-new) (Vec (Set Point))))
+  (println (vec-len layers))                                  ;; 0
+  0)
