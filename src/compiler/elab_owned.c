@@ -216,7 +216,7 @@ static bool ov_scalar_kind(TypeKind k) {
  *      container, a struct that owns something -- nothing frees it yet. */
 static bool ov_owns_nothing(Type t, int depth);
 static int ov_sum_field_class(const AdtDef *def, const CtorField *f,
-                              const Type *args, uint8_t n) {
+                              const Type *args, uint8_t n, int depth) {
     if (f->drop_inner_def) return 2;
     const Type *ft = f->full_type;
     if (!ft) return ov_scalar_kind(f->kind) ? 0 : 2;
@@ -235,7 +235,7 @@ static int ov_sum_field_class(const AdtDef *def, const CtorField *f,
         param = true;
     }
     if (ov_scalar_kind(sub.kind)) return 0;
-    if (!ov_owns_nothing(sub, 1)) return 2;
+    if (!ov_owns_nothing(sub, depth + 1)) return 2;
     if (adt_field_is_ros_pointer_box(def, &sub)) return 1;
     /* A type argument wider than a word rides an int64 box in a generic
      * sum's union (adt_field_is_wide_box), which nothing frees. */
@@ -245,11 +245,12 @@ static int ov_sum_field_class(const AdtDef *def, const CtorField *f,
 
 /* The sum `t` names (not a `:heap` node, an opaque handle or a recursive
  * sum), and the field classes of its arms, or false when `t` is not one. */
-static bool ov_sum_classes(const Type *t, bool *any_box, bool *any_other) {
+static bool ov_sum_classes(const Type *t, bool *any_box, bool *any_other, int depth) {
     AdtDef *def = NULL;
     Type args[16];
     uint8_t n = 0;
     *any_box = *any_other = false;
+    if (depth > 8) return false;
     if (!type_extract_adt_app(t, &def, args, &n) || !def) {
         if (t->kind != TY_ADT || !t->as.adt_.def) return false;
         def = (AdtDef *)t->as.adt_.def;
@@ -261,7 +262,7 @@ static bool ov_sum_classes(const Type *t, bool *any_box, bool *any_other) {
         const CtorDef *c = def->ctors[ci];
         if (!c) return false;
         for (uint32_t fi = 0; fi < c->n_fields; fi++) {
-            int k = ov_sum_field_class(def, &c->fields[fi], args, n);
+            int k = ov_sum_field_class(def, &c->fields[fi], args, n, depth);
             if (k == 1) *any_box = true;
             else if (k == 2) *any_other = true;
         }
@@ -272,9 +273,9 @@ static bool ov_sum_classes(const Type *t, bool *any_box, bool *any_other) {
 /* P7: a by-value sum -- `(Option int)`, `(Result int cstr)`, a defdata of
  * scalars or of plain structs held inline -- that owns nothing a copy of it
  * would share. */
-static bool ov_scalar_sum(const Type *t) {
+static bool ov_scalar_sum_d(const Type *t, int depth) {
     bool box = false, other = false;
-    return ov_sum_classes(t, &box, &other) && !box && !other;
+    return ov_sum_classes(t, &box, &other, depth) && !box && !other;
 }
 
 /* P7: a by-value sum whose payload holds a plain struct through a pointer
@@ -285,7 +286,24 @@ static bool ov_scalar_sum(const Type *t) {
  * tur-owned-drop-word hands to `__tur_owned_glue`). */
 static bool ov_glued_sum(const Type *t) {
     bool box = false, other = false;
-    return t && ov_sum_classes(t, &box, &other) && box && !other;
+    return t && ov_sum_classes(t, &box, &other, 0) && box && !other;
+}
+
+/* P7: a by-value sum applied to a type variable -- `(Option A)` in a
+ * generic helper such as unwrap.  An instance that makes it a glued sum
+ * holds a plain struct in its payload, so matching one keeps nothing (its
+ * arms copy the struct out); the lend inference asks it of such a
+ * parameter, and the answer is only consulted for a glued argument. */
+static bool ov_sum_over_tyvars(const Type *t) {
+    AdtDef *def = NULL;
+    Type args[16];
+    uint8_t n = 0;
+    if (!t || !type_extract_adt_app(t, &def, args, &n) || !def) return false;
+    if (def->is_heap || def->is_opaque || def->is_self_recursive || def->n_ctors < 1)
+        return false;
+    for (uint8_t i = 0; i < n; i++)
+        if (args[i].kind == TY_TYVAR) return true;
+    return false;
 }
 
 /* The glue registry: each type a container frees through glue, by id.  The
@@ -320,12 +338,12 @@ static int64_t ov_glue_desc(const Type *t) { return ov_glue_desc_as(t, false); }
 static bool ov_owns_nothing(Type t, int depth) {
     if (depth > 8) return false;
     if (ov_scalar_kind(t.kind)) return true;
-    if (t.kind == TY_APP) return ov_scalar_sum(&t);
+    if (t.kind == TY_APP) return ov_scalar_sum_d(&t, depth);
     if (t.kind != TY_ADT || !t.as.adt_.def) return false;
     const AdtDef *def = t.as.adt_.def;
     /* A sum whose arms hold only scalars (P7); any other sum's arms may be
      * boxes of their own. */
-    if (def->n_ctors != 1) return ov_scalar_sum(&t);
+    if (def->n_ctors != 1) return ov_scalar_sum_d(&t, depth);
     /* A `:heap` node is shared memory; an opaque handle hides what it owns. */
     if (def->is_heap || def->is_opaque || !def->ctors[0])
         return false;
@@ -730,7 +748,7 @@ static bool ov_ok(OvWalk *w, const Expr *x, bool value_free) {
             {
                 const Expr *sc = ov_peel(x->as.match_.scrutinee);
                 if (sc && sc->kind == EX_VAR && ov_is_v(w, sc->as.var.binding) &&
-                    ov_glued_sum(&sc->type)) {
+                    (ov_glued_sum(&sc->type) || ov_sum_over_tyvars(&sc->type))) {
                     glued_scrut = true;
                     for (uint32_t i = 0; i < x->as.match_.n_arms; i++)
                         if (x->as.match_.arms[i].pattern.is_var) glued_scrut = false;
@@ -1034,7 +1052,7 @@ bool owned_vec_init_is_fresh(const Expr *init) {
 static bool ov_param_candidate(const Binding *p) {
     if (!p) return false;
     return ov_is_container(&p->type) || ov_glued_sum(&p->type) ||
-           p->type.kind == TY_TYVAR;
+           ov_sum_over_tyvars(&p->type) || p->type.kind == TY_TYVAR;
 }
 
 static bool owned_infer_returns_fresh_fn(const Binding *b, const Expr *body);

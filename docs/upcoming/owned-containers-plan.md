@@ -1535,7 +1535,20 @@ Each phase lands with a leak-checked fixture for what it frees and an
      element (TUR-E0719); a read borrows (TUR-E0720 once its element is
      replaced). A parameter of such a type is lent when its function only
      matches on it (the arms copy the plain struct out), so
-     `(y-of (vec-get v i))` is a borrow. Fixture: `owned-global-glued-sums`
+     `(y-of (vec-get v i))` is a borrow; so is a generic helper's
+     parameter of a sum over a type variable, `(Option A)`, that it only
+     matches on (`ov_sum_over_tyvars`: `unwrap`, `unwrap-or`, `ok-val`), so
+     `(unwrap (vec-get v i))` is too. Two fixtures are newly refused with
+     the flag forced on, as they would be with container elements: a
+     generic function that returns a read of an element is a copier
+     (TUR-E0719) -- `generic-vec-read-wrapper-spec`'s `get-it`, and
+     `cps-typed-pointer-into-carrier-slot`'s `k`, which returns a read of a
+     local Vec its scope frees (a use-after-free with the flag on). A
+     "returns a borrow" inference would accept the first. Found on the
+     way: the field classes recursed without a bound through a recursive
+     type the def does not mark self-recursive (the `hkt-cata-*` fixtures
+     crashed the compiler with the flag on); the depth is threaded through
+     now. Fixture: `owned-global-glued-sums`
      (leak-checked; flag off it leaks 1920 B in 73 allocations);
      `errors/owned-global-container-set`'s container case is now a Vec of
      Options of a Vec.
