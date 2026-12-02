@@ -1559,6 +1559,28 @@ Each phase lands with a leak-checked fixture for what it frees and an
      (leak-checked; flag off it leaks 1920 B in 73 allocations);
      `errors/owned-global-container-set`'s container case is now a Vec of
      Options of a Vec.
+   - **A function that returns a read** (built 2026-12-02): a function
+     whose value is, on every path, a read of an element of one of its
+     parameters -- `(defn get-it [A] [v : (Vec A) i : int] : A (vec-get v
+     i))`, or a concrete `first-of` -- is a read operation of that
+     argument (`owned_returns_read_param`, inferred by
+     `ov_value_reads_param` through `if`, `match`, `do` and `let` bodies).
+     Its own body may return the read (a tail position, `OVP_TAIL`, which
+     is a keep for anything else), so it is neither TUR-E0720 nor a generic
+     copier; its callers take each call for a borrow of their argument
+     (`ov_call_read_arg`, which every read check now asks): a `let` of it is
+     a read local, a push of it is TUR-E0719, a use after its element is
+     replaced is TUR-E0720. Order: the inference runs when the function's
+     body is checked, so a caller checked first could not know -- a call of
+     a function not checked yet marks it (`owned_seen_unchecked`), and a
+     marked function is never inferred, keeping the refusal of its returned
+     read. A forward reference costs a refusal, never a missed borrow.
+     `generic-vec-read-wrapper-spec` compiles with the flag on again (the
+     same output; no ASan error). `cps-typed-pointer-into-carrier-slot`'s
+     `k` stays refused: its value is a read of a local Vec its own scope
+     frees. Found on the way (not changed): the copier refusal has the
+     same order gap -- a generic copier defined after its caller is not
+     refused there.
    - Not yet: a discard on an inner container of a local or global
      (`(vec-set! (vec-get g y) x (vec-new))` on a Vec of Vecs of Vecs)
      leaks what it discards -- the patch reaches the place or the local,

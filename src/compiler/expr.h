@@ -1115,6 +1115,16 @@ struct Binding {
      * every path -- one it built and kept nowhere else -- so a let bound to a
      * call of it owns the container. */
     bool                owned_vec_returns_fresh;
+    /* owned-containers-plan P7: this function's value is, on every path, a
+     * read of an element of parameter (owned_returns_read_param - 1) --
+     * `(defn get-it [A] [v : (Vec A) i : int] : A (vec-get v i))` -- so a
+     * call of it is a read of that argument (a borrow), as vec-get is.  0:
+     * not one.  Inferred when its body is checked (elab_owned_check_reads),
+     * and only when no caller looked at it before that (owned_seen_unchecked):
+     * a caller checked first took its value for an owner. */
+    uint8_t             owned_returns_read_param;
+    bool                owned_reads_checked;
+    bool                owned_seen_unchecked;
     /* closure-drop-glue S1c (fresh-closure-returning fn): true when this function
      * binding's body is a bare capturing EX_CLOSURE with only scalar (Copy)
      * captures and a scalar result -- so every call mallocs a FRESH, uniquely

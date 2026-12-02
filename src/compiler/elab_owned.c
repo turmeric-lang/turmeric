@@ -540,6 +540,26 @@ static bool ov_read_op_name(const char *nm) {
                   strcmp(nm, "mutmap-slot-value") == 0);
 }
 
+/* P7: the argument a call reads an element out of -- argument 0 of a read
+ * operation (vec-get, map-get, ...), or the parameter a function's value is
+ * a read of (owned_returns_read_param) -- or -1 when the call is not a read.
+ * A function whose body is not checked yet is noted (owned_seen_unchecked):
+ * this caller takes its value for an owner, so it must not become a read. */
+static int ov_call_read_arg(const Expr *c) {
+    if (!c || c->kind != EX_CALL || c->as.call_.fn_expr) return -1;
+    Binding *fb = (Binding *)c->as.call_.fn_binding;
+    if (!fb || !fb->is_global) return -1;
+    if (ov_read_op_name(fb->name ? fb->name->name : NULL)) return 0;
+    if (!fb->owned_reads_checked) {
+        fb->owned_seen_unchecked = true;
+        return -1;
+    }
+    if (fb->owned_returns_read_param > 0 &&
+        (uint32_t)(fb->owned_returns_read_param - 1) < c->as.call_.n_args)
+        return fb->owned_returns_read_param - 1;
+    return -1;
+}
+
 /* The operations that free a whole container: the caller's explicit drop
  * (vec-free expands to vec-free-o). */
 static bool ov_free_op_name(const char *nm) {
@@ -816,7 +836,7 @@ static bool ov_ok(OvWalk *w, const Expr *x, bool value_free) {
                     if (!value_free && ov_is_container(&x->type) && !ov_call_is_fresh_ctor(x) &&
                         /* P7 N: a read or take hands out an element, not the
                          * container. */
-                        !(i == 0 && (ov_read_op_name(nm) || ov_take_op_name(nm))))
+                        !((int)i == ov_call_read_arg(x) || (i == 0 && ov_take_op_name(nm))))
                         return false;
                     continue;
                 }
@@ -1603,7 +1623,7 @@ static const char *ov_own_arg_refusal(const Expr *a, Span at) {
         const Expr *c = ov_peel(a);
         if (c && c->kind == EX_CALL && !c->as.call_.fn_expr) {
             const char *nm = ov_fn_name(c->as.call_.fn_binding);
-            if (nm && (ov_read_op_name(nm) || strcmp(nm, "vec-get-byval") == 0))
+            if ((nm && strcmp(nm, "vec-get-byval") == 0) || ov_call_read_arg(c) >= 0)
                 return "it is another container's element, which that container owns";
             if (c->as.call_.fn_binding && c->as.call_.fn_binding->is_global &&
                 ov_take_op_name(nm))
@@ -1620,7 +1640,7 @@ static const char *ov_own_arg_refusal(const Expr *a, Span at) {
         const Expr *c = ov_peel(a);
         if (c && c->kind == EX_CALL && !c->as.call_.fn_expr) {
             const char *nm = ov_fn_name(c->as.call_.fn_binding);
-            if (nm && (ov_read_op_name(nm) || strcmp(nm, "vec-get-byval") == 0))
+            if ((nm && strcmp(nm, "vec-get-byval") == 0) || ov_call_read_arg(c) >= 0)
                 return "it is another container's element, which that container owns";
             if (c->as.call_.fn_binding && c->as.call_.fn_binding->is_global &&
                 ov_take_op_name(nm))
@@ -1665,7 +1685,7 @@ static const char *ov_own_arg_refusal(const Expr *a, Span at) {
             if (a->as.call_.fn_expr) return "it is the result of an unknown call";
             const Binding *fb = a->as.call_.fn_binding;
             const char *nm = fb && fb->name ? fb->name->name : NULL;
-            if (nm && (ov_read_op_name(nm) || strcmp(nm, "vec-get-byval") == 0))
+            if ((nm && strcmp(nm, "vec-get-byval") == 0) || ov_call_read_arg(a) >= 0)
                 return "it is another container's element, which that container owns";
             if (fb && fb->is_global && ov_take_op_name(nm)) return NULL;
             if (!fb || !fb->is_global)
@@ -1842,7 +1862,7 @@ static bool ov_is_tyvar_read(const Expr *pa) {
     if (pa->kind != EX_CALL || pa->as.call_.fn_expr) return false;
     /* The read itself is typed as the carrier word under the reinterpret
      * that makes it an `A`; the caller checks the type variable. */
-    return ov_read_op_name(ov_fn_name(pa->as.call_.fn_binding));
+    return ov_call_read_arg(pa) >= 0;
 }
 
 /* The concrete type a call gives the callee's parameter type `pt` -- itself
@@ -2597,11 +2617,10 @@ static const Expr *ov_read_container(const Expr *x) {
     if (p && ov_counted_wrapper(p)) return ov_read_container(p->as.do_.items[p->as.do_.n - 1]);
     if (!p || p->kind != EX_CALL || p->as.call_.fn_expr || p->as.call_.n_args < 1)
         return NULL;
-    const Binding *fb = p->as.call_.fn_binding;
-    const char *nm = ov_fn_name(fb);
-    if (!fb || !fb->is_global || !ov_read_op_name(nm)) return NULL;
+    int ra = ov_call_read_arg(p);
+    if (ra < 0) return NULL;
     if (!ov_owning_elem_type(&x->type) && !ov_owning_elem_type(&p->type)) return NULL;
-    const Expr *c = ov_peel(p->as.call_.args[0]);
+    const Expr *c = ov_peel(p->as.call_.args[ra]);
     /* map-get wraps the map in its typed identity, tur-map-kcheck. */
     if (c && c->kind == EX_CALL && !c->as.call_.fn_expr && !c->as.call_.ctor &&
         call_dispatch_is_static(c)) {
@@ -3063,7 +3082,11 @@ static bool ov_check_let_read(const Binding *lb, const Expr *cexpr,
 
 /* ---- the walk over a body: where may a read stand? ---- */
 
-typedef enum { OVP_KEEP, OVP_FREE } OvPos;
+/* OVP_TAIL: the function's own value, a keep -- except that a read of the
+ * parameter its value is a read of (g_ov_ret_read) may stand there, since
+ * its callers take the call for that read (owned_returns_read_param). */
+typedef enum { OVP_KEEP, OVP_FREE, OVP_TAIL } OvPos;
+static const Binding *g_ov_ret_read;
 
 static bool ov_r2(const Expr *x, OvPos pos);
 typedef struct { bool ok; } OvR2Visit;
@@ -3106,10 +3129,87 @@ static bool ov_borrow_value(const Expr *x) {
     return false;
 }
 
+/* P7: the container argument of the read `x` (through what a macro wraps
+ * one in, and map-get's typed identity), whatever the element type, or
+ * NULL when `x` is not a read. */
+static const Expr *ov_read_arg_expr(const Expr *x) {
+    const Expr *p = ov_peel_fn_arg(x);
+    if (p && ov_counted_wrapper(p)) return ov_read_arg_expr(p->as.do_.items[p->as.do_.n - 1]);
+    int ra = ov_call_read_arg(p);
+    if (ra < 0) return NULL;
+    const Expr *c = ov_peel(p->as.call_.args[ra]);
+    if (c && c->kind == EX_CALL && !c->as.call_.fn_expr && !c->as.call_.ctor &&
+        call_dispatch_is_static(c)) {
+        uint32_t k = ov_identity_param(c->as.call_.fn_binding);
+        if (k && k - 1 < c->as.call_.n_args) c = ov_peel(c->as.call_.args[k - 1]);
+    }
+    return c;
+}
+
+/* Is `x` a read of an element of the local `b`? */
+static bool ov_read_of(const Expr *x, const Binding *b) {
+    if (!b) return false;
+    const Expr *c = ov_read_arg_expr(x);
+    return c && c->kind == EX_VAR && c->as.var.binding == b;
+}
+
+/* P7, the returns-read inference: the parameter (of `fd`) every value of
+ * `x` is a read of an element of, -2 when `x` has no value (a panic), or
+ * -1 when some value is anything else. */
+static int ov_value_reads_param(Binding *const *params, uint32_t n_params,
+                                const Expr *x, int depth) {
+    if (!x || depth > 32) return -1;
+    if (x->type.kind == TY_NEVER || x->kind == EX_PANIC || x->kind == EX_PANIC_WITH)
+        return -2;
+    const Expr *c = ov_read_arg_expr(x);
+    if (c) {
+        if (c->kind != EX_VAR) return -1;
+        for (uint32_t i = 0; i < n_params && i < 32; i++)
+            if (params[i] && params[i] == c->as.var.binding) return (int)i;
+        return -1;
+    }
+    const Expr *p = ov_peel_fn_arg(x);
+    if (!p) return -1;
+    int got = -2;
+    const Expr *sub[64];
+    uint32_t n = 0;
+    switch (p->kind) {
+        case EX_IF:
+            if (!p->as.if_.else_or_null) return -1;
+            sub[n++] = p->as.if_.then_;
+            sub[n++] = p->as.if_.else_or_null;
+            break;
+        case EX_MATCH:
+            for (uint32_t i = 0; i < p->as.match_.n_arms && n < 64; i++)
+                sub[n++] = p->as.match_.arms[i].body;
+            break;
+        case EX_DO: {
+            uint32_t nv = ov_do_value_items(p);
+            if (!nv) return -1;
+            sub[n++] = p->as.do_.items[nv - 1];
+            break;
+        }
+        case EX_LET:
+            sub[n++] = p->as.let_.body;
+            break;
+        default:
+            return -1;
+    }
+    for (uint32_t i = 0; i < n; i++) {
+        int r = ov_value_reads_param(params, n_params, sub[i], depth + 1);
+        if (r == -1) return -1;
+        if (r == -2) continue;
+        if (got >= 0 && got != r) return -1;
+        got = r;
+    }
+    return got;
+}
+
 static bool ov_r2(const Expr *x, OvPos pos) {
     if (!x) return true;
     if (ov_tyvar_read_node(x)) {
-        if (pos == OVP_KEEP) ov_note_copier(g_ov_cur_fn);
+        if (pos != OVP_FREE && !(pos == OVP_TAIL && ov_read_of(x, g_ov_ret_read)))
+            ov_note_copier(g_ov_cur_fn);
         const Expr *p = ov_peel_fn_arg(x);
         for (uint32_t i = 0; i < p->as.call_.n_args; i++)
             if (!ov_r2(p->as.call_.args[i], OVP_FREE)) return false;
@@ -3117,7 +3217,7 @@ static bool ov_r2(const Expr *x, OvPos pos) {
     }
     const Expr *cexpr = ov_read_container(x);
     if (cexpr) {
-        if (pos == OVP_KEEP) {
+        if (pos != OVP_FREE && !(pos == OVP_TAIL && ov_read_of(x, g_ov_ret_read))) {
             ov_r2_report(x, "this read", "returned, stored or passed where it may be kept");
             return false;
         }
@@ -3131,7 +3231,7 @@ static bool ov_r2(const Expr *x, OvPos pos) {
             /* P6: a read of a place other than a call through it would
              * outlive the count that defers the place's drops. */
             const Binding *gb = x->as.var.binding;
-            if (pos == OVP_KEEP && gb && gb->owned_place_id && !gb->owned_place_kind) {
+            if (pos != OVP_FREE && gb && gb->owned_place_id && !gb->owned_place_kind) {
                 if (g_ov_note_mode) return true;
                 diag_emit_with_code(DIAG_ERROR, x->span, TUR_E0720_ELEMENT_BORROW_KEPT,
                                     "'%s' is a `^mut` global that owns the closure it "
@@ -3201,9 +3301,7 @@ static bool ov_r2(const Expr *x, OvPos pos) {
                     uint32_t nl = 0;
                     for (uint32_t j = i + 1; j < x->as.let_.n && nl < 64; j++)
                         later[nl++] = x->as.let_.bindings[j].init;
-                    const Expr *rc = ov_peel_fn_arg(init);
-                    const Expr *cx2 = (rc && rc->kind == EX_CALL && rc->as.call_.n_args)
-                                          ? ov_peel(rc->as.call_.args[0]) : NULL;
+                    const Expr *cx2 = ov_read_arg_expr(init);
                     bool saved = g_ov_note_mode;
                     g_ov_note_mode = true;
                     (void)ov_check_let_read(lb, cx2, later, nl, x->as.let_.body);
@@ -3280,10 +3378,24 @@ static bool ov_r2(const Expr *x, OvPos pos) {
     return u.ok;
 }
 
-bool elab_owned_check_reads(Elab *e, Binding *fn, const Expr *body) {
+bool elab_owned_check_reads(Elab *e, Binding *fn, Binding *const *params,
+                            uint32_t n_params, const Expr *body) {
     if (!g_opt_owned_containers || !body) return true;
     g_ov_cur_fn = fn && fn->name ? fn->name : e->current_fn_name;
-    bool ok = ov_r2(body, OVP_KEEP);
+    /* P7: a function whose value is, on every path, a read of an element of
+     * one parameter returns that read -- its callers take the call for it,
+     * a borrow of their argument.  Not when a caller was checked first: it
+     * took the value for an owner. */
+    int rp = -1;
+    if (fn && params && !fn->owned_seen_unchecked && !fn->body_is_inline_c)
+        rp = ov_value_reads_param(params, n_params, body, 0);
+    if (rp < 0) rp = -1;
+    if (fn) fn->owned_returns_read_param = rp >= 0 ? (uint8_t)(rp + 1) : 0;
+    const Binding *saved_ret = g_ov_ret_read;
+    g_ov_ret_read = rp >= 0 ? params[rp] : NULL;
+    bool ok = ov_r2(body, rp >= 0 ? OVP_TAIL : OVP_KEEP);
+    g_ov_ret_read = saved_ret;
+    if (fn) fn->owned_reads_checked = true;
     /* P7: a container place is only lent. */
     ov_container_places_r2(e, body, false);
     if (fn && ov_is_copier(fn->name)) fn->owned_copies_tyvar_elem = true;

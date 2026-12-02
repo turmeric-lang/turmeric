@@ -2569,7 +2569,8 @@ bool owned_vec_init_is_fresh(const Expr *init);
 void elab_owned_note_explicit_free(Elab *e, const Symbol *macro_name, const Form *call);
 bool elab_owned_check_own_args(Elab *e, Expr *call_expr, const Binding *fn_binding);
 void elab_owned_note_let_init(Binding *b, const Expr *init);
-bool elab_owned_check_reads(Elab *e, Binding *fn, const Expr *body);
+bool elab_owned_check_reads(Elab *e, Binding *fn, Binding *const *params,
+                            uint32_t n_params, const Expr *body);
 /* owned-containers-plan P6: a `^mut` global holding a closure is a place. */
 void elab_owned_reset_places(void);
 bool elab_owned_check_container_global_set(const Binding *b, Span at);
