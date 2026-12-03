@@ -1,0 +1,23 @@
+;; owned-containers-plan P7: a global that holds a closure inside a sum no
+;; place frees yet -- a generic defdata, a recursive one, a struct holding
+;; the closure inside a sum -- is refused a `set!` (TUR-E0722), which would
+;; leak the closures it replaces.  So is a sum place's whose initial value
+;; is not one it owns.
+(defdata Hook [A] (On (fn [A] A)) (Off))
+(defdata Chain (Link (fn [int] int) Chain) (End))
+(defstruct Handler [f : (fn [int] int) n : int])
+(defdata Slot (Full Handler) (Empty))
+(defdata Act (Run (fn [int] int)) (Stop))
+
+(def ^mut hook : (Hook int) (Off))
+(def ^mut chain : Chain (End))
+(def ^mut slot : Slot (Empty))
+(def keep-me : (fn [int] int) (fn [x : int] : int x))
+(def ^mut act : Act (Run keep-me))
+
+(defn main [] : int
+  (set! hook (On (fn [x : int] : int (+ x 1))))
+  (set! chain (Link (fn [x : int] : int x) (End)))
+  (set! slot (Full (Handler (fn [x : int] : int x) 1)))
+  (set! act (Stop))
+  0)

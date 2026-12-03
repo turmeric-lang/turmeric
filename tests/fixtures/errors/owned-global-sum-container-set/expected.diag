@@ -4,4 +4,4 @@ TUR-E0722
 its initial value is not one it owns
 'shape' is a global of a sum whose constructors hold containers
 'held' is a global that holds a struct with a container in it
-a sum that carries a container and is generic or recursive, or also holds a struct or a closure
+a sum that carries a container or a closure and is generic or recursive, or also holds a struct

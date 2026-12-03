@@ -1,0 +1,76 @@
+;; owned-containers-plan P7: a `^thread-local` global of a sum whose
+;; constructors hold closures is a place, as one on the main thread is
+;; (fixture owned-global-closure-sums): a defdata of closures and plain
+;; values (a by-value tagged struct), one that also holds a container (a
+;; node on the int64 carrier), an `(Option (fn ...))`, a
+;; `(Result (fn ...) E)`, and a struct field of one.  A `set!` drops the
+;; closure it replaces, and the thread's exit drops the last one -- its
+;; env, here a captured int -- with the containers beside it.
+(load "stdlib/thread.tur")
+
+(defn slots-new [] : ptr<void>
+  ```c
+  int64_t *p = (int64_t *)calloc(1, sizeof(int64_t)); return (void *)p;
+  ```)
+(defn slot-set [p : ptr<void> v : int] : nil
+  ```c
+  *(int64_t *)p = v;
+  ```)
+(defn slot-get [p : ptr<void>] : int
+  ```c
+  return *(int64_t *)p;
+  ```)
+(defn slots-free [p : ptr<void>] : nil
+  ```c
+  free(p);
+  ```)
+
+(defdata Act (Run (fn [int] int) int) (Stop))
+(defdata Job (Task (Vec int) (fn [int] int)) (Done))
+(defstruct Panel [on : (Option (fn [int] int)) n : int])
+
+(def ^mut ^thread-local act : Act (Stop))
+(def ^mut ^thread-local job : Job (Done))
+(def ^mut ^thread-local cb : (Option (fn [int] int)) (None))
+(def ^mut ^thread-local rr : (Result (fn [int] int) int) (Err 0))
+(def ^mut ^thread-local panel : Panel (Panel (None) 0))
+
+(defn work [k : int] : int
+  (let [^mut i 0]
+    (while (< i 3)
+      ;; (the lambdas capture `j`, not the `^mut i`: a closure that
+      ;; leaves its `let` keeps a captured `^mut`'s shared cell, which
+      ;; nothing frees when the closure is dropped)
+      (let [j i]
+        (set! act (Run (fn [x : int] : int (+ x k j)) j))
+        (set! job (Task (vec-of k j) (fn [x : int] : int (* x k))))
+        (set! cb (Some (fn [x : int] : int (- x k))))
+        (set! rr (Ok (fn [x : int] : int (+ x j))))
+        (set! panel (Panel (Some (fn [x : int] : int (+ x x k))) j)))
+      (set! i (+ i 1))))
+  (+ (match act (Run f n) (+ (f 10) n) (Stop) 0)
+     (match job (Task v f) (+ (vec-len v) (f 2)) (Done) 0)
+     (match cb (Some f) (f 100) (None) 0)
+     (match rr (Ok f) (f 1000) (Err e) e)
+     (match (. panel on) (Some f) (f 1) (None) 0)))
+
+(defn worker [arg : ptr<void>] : ptr<void>
+  (slot-set arg (work (slot-get arg)))
+  arg)
+
+(defn main [] : int
+  (println (work 1))
+  (let [sa (slots-new)
+        sb (slots-new)]
+    (slot-set sa 5)
+    (slot-set sb 7)
+    (unsafe
+      (let [ta (thread-spawn-fn worker sa)
+            tb (thread-spawn-fn worker sb)]
+        (thread-join ta)
+        (thread-join tb)))
+    (println (slot-get sa))
+    (println (slot-get sb))
+    (slots-free sa)
+    (slots-free sb))
+  0)

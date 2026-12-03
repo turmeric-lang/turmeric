@@ -1,0 +1,22 @@
+;; owned-containers-plan P7: a closure a sum place's constructor holds is
+;; only called in place, through a `match` on the global; one handed out of
+;; the arm -- returned, or kept in a local the arm returns -- could outlive
+;; the `set!` that drops it (TUR-E0720).
+(defdata Act (Run (fn [int] int)) (Stop))
+(def ^mut act : Act (Stop))
+(def ^mut cb : (Option (fn [int] int)) (None))
+
+(defn current [] : (fn [int] int)
+  (match act (Run f) f (Stop) (fn [x : int] : int x)))
+
+(defn current-cb [] : (Option (fn [int] int))
+  (match cb (Some f) (Some f) (None) (None)))
+
+(defn main [] : int
+  (set! act (Run (fn [x : int] : int (+ x 1))))
+  (set! cb (Some (fn [x : int] : int (+ x 2))))
+  (let [f (current)]
+    (set! act (Stop))
+    (println (f 1)))
+  (println (match (current-cb) (Some g) (g 1) (None) 0))
+  0)

@@ -1,0 +1,17 @@
+;; owned-containers-plan P7: a sum place's `set!` drops the closures the
+;; old value held, so the new value's closures must be ones it can own: a
+;; lambda written there, a named function, a call that returns a new one,
+;; or a local (moved) -- not another global's, nor a lambda's parameter,
+;; which its caller still owns (TUR-E0719).
+(defdata Act (Run (fn [int] int)) (Stop))
+(def ^mut act : Act (Stop))
+(def ^mut cb : (Option (fn [int] int)) (None))
+(def ^mut other : (fn [int] int) (fn [x : int] : int x))
+
+(defn apply-all [g : (fn [(fn [int] int)] nil)] : nil
+  (g (fn [x : int] : int x)))
+
+(defn main [] : int
+  (set! act (Run other))
+  (apply-all (fn [f : (fn [int] int)] : nil (set! cb (Some f))))
+  0)

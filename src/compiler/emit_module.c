@@ -30,7 +30,7 @@ static void emit_owned_csum_exit_free(Buf *drops, const char *guard, const char 
                                       const Type *t, const char *dropw) {
     bool node = false;
     const AdtDef *def = owned_csum_exit_def(t, &node);
-    if (!def || !dropw) return;
+    if (!def) return;
     buf_printf(drops, "    if (%s) {\n", guard);
     if (node) {
         char *mn = mangle_adt_name(def->name);
@@ -46,12 +46,17 @@ static void emit_owned_csum_exit_free(Buf *drops, const char *guard, const char 
         bool any = false;
         for (uint32_t fi = 0; fi < c->n_fields; fi++) {
             int64_t d = owned_csum_exit_desc(t, ci, fi);
-            if (!d) continue;
+            /* (a container's free is the stdlib's; without it, it leaks) */
+            if (!d || (d > 0 && !dropw)) continue;
             if (!any) buf_printf(drops, "        case %u:\n", c->tag);
             any = true;
             char *mp = adt_field_member_path(def, c, fi);
-            buf_printf(drops, "            (void)%s((int64_t)(intptr_t)__s->%s, INT64_C(%lld));\n",
-                       dropw, mp, (long long)d);
+            if (d < 0)   /* a closure: its own header drops it */
+                buf_printf(drops, "            if (__s->%s) TUR_CLOSURE_DROP(__s->%s);\n",
+                           mp, mp);
+            else
+                buf_printf(drops, "            (void)%s((int64_t)(intptr_t)__s->%s, INT64_C(%lld));\n",
+                           dropw, mp, (long long)d);
             free(mp);
         }
         if (any) buf_puts(drops, "            break;\n");
@@ -22593,7 +22598,10 @@ static int emit_program_inner(Buf *out, const Expr *program) {
                     for (uint32_t li = 0;
                          owned_place_exit_leaf(tb, li, &lk, lnames, lthru, &ln, &fd, &lt, &lbox);
                          li++) {
-                        if (!ln || ((lk == 0 || lk == 5) && !dropw)) continue;
+                        /* (a sum leaf frees its closures without the
+                         * stdlib's container free, and skips its
+                         * containers) */
+                        if (!ln || (lk == 0 && !dropw)) continue;
                         char *bn2 = name_for_binding(&ctx, tb);
                         Buf xb; buf_init(&xb);
                         buf_printf(&xb, "b->v_%s", bn2);

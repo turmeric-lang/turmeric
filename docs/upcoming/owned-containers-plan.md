@@ -53,11 +53,12 @@
 > constructors hold plain values and containers (2026-12-03: its `set!`
 > frees the old constructor's containers and a defdata's node, its `match`
 > arms borrow them), as a struct's field too, in the struct or a nested
-> one**:
+> one, and closures in such a sum's constructors (2026-12-03: a defdata
+> of closures, an `(Option (fn ...))`, a `(Result (fn ...) E)`)**:
 > a `set!` frees what it replaces, deferred while a use holding it runs,
-> and a `^thread-local` one's thread exit frees its last value. A struct
-> field that owns something else (a sum carrying a container that is
-> generic or recursive, or also holds a struct or a closure; a nested
+> and a `^thread-local` one's thread exit frees its last value. A global
+> or struct field that owns something else (a sum carrying a container or
+> a closure that is generic or recursive, or also holds a struct; a nested
 > struct holding an rc handle), and a container whose elements own something else (a sum
 > carrying a container or a closure, such as an Option of a Vec; a key or
 > Set element that owns something), are still refused (TUR-E0722). A sum of scalars or of a plain
@@ -2155,8 +2156,42 @@ Each phase lands with a leak-checked fixture for what it frees and an
      runs. A sum with a container field that has no descriptor stays
      refused (`ov_csum_exit_ok`). Fixture: `owned-global-thread-local-sums`
      (leak-checked; flag off it leaks); `errors/owned-global-sum-container-set`
-     now refuses a generic defdata and a struct whose sum also holds a
-     closure in place of the two `^thread-local` cases.
+     now refuses a generic defdata and a struct whose sum also held a
+     closure (a struct field of a generic sum since closures joined, below)
+     in place of the two `^thread-local` cases.
+   - **A global sum whose constructors hold closures** (built 2026-12-03):
+     the same place, `OV_CSUM_PLACE`, now counting a closure as an owner
+     beside a container (`ov_csum_type_owner`). Taken: a defdata of
+     closures and plain values (`(defdata Act (Run (fn [int] int) int)
+     (Stop))`, a by-value tagged struct with drop glue, so
+     `adt_is_byvalue_product` replaces the old `needs_drop_glue` refusal in
+     `ov_csum_def` and decides `ov_csum_is_node`), one that also holds a
+     container (a node), an `(Option (fn ...))`, a `(Result (fn ...) E)`,
+     and a struct field of any of them. A `set!` drops the old constructor's
+     closures through `(tur-owned-place-replace ID __ov_cs_N 1)`
+     (`ov_csum_free_named`, which now takes the place's id): now when no
+     call through the place runs, parked while one does, as P6's fn global.
+     A thread's exit drops them (`TUR_CLOSURE_DROP`, `owned_csum_exit_desc`
+     returning -1 for a closure field; a sum of closures alone needs no
+     stdlib drop). R1: a closure argument of the constructor is a fresh
+     lambda (`ov_csum_arg_fresh_fn`) or goes through
+     `ov_closure_owner_refusal` -- a local moves, a consuming `defn`
+     parameter is consumed, another global or a lambda's parameter is
+     TUR-E0719. R2: an arm's closure binder is the place's
+     (`ov_csum_binder`): calling it in place is fine, keeping or returning
+     it is TUR-E0720. Refused (TUR-E0722, `ov_type_reaches_sum_closure`): a
+     closure inside a sum that is generic or recursive, or held in a struct
+     inside the sum, and an Option or a Result of a struct that holds one --
+     before, such a global was not refused at all, and a `set!` leaked the
+     closure it replaced. A closure the place drops leaves a `^mut` it
+     captured behind
+     ([owned-place-drop-orphans-captured-mut-cell](../reported/owned-place-drop-orphans-captured-mut-cell.md),
+     as P6's fn global does). Fixtures: `owned-global-closure-sums`,
+     `owned-global-thread-local-closure-sums` (both leak-checked; the
+     interpreter prints the same for the first),
+     `errors/owned-global-closure-sum-set`,
+     `errors/owned-global-closure-sum-kept`,
+     `errors/owned-global-closure-sum-not-owner`.
    - **Not taken: a sum whose payload is a container or a closure, as an
      element** (`(Vec (Option (Vec int)))`, a Vec of optional callbacks).
      The global itself and a struct global's field are taken (above): each
