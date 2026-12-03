@@ -1819,10 +1819,7 @@ Each phase lands with a leak-checked fixture for what it frees and an
      of the chain is consumed, as a pushed parameter is. Not yet:
      `vec-pop!` of one hands its containers out but not the element's box
      ([vec-set-pop-element-box-leak](../archive/vec-set-pop-element-box-leak.md)'s
-     limitation), and a struct with a closure field beside its containers
-     (or alone: `(Vec Row)` of `(defstruct Row [f : (fn [int] int)])`)
-     keeps today's behaviour, which leaks the whole local Vec, flag on or
-     off. Under `--interpret` a `MutableMap` of them
+     limitation; `mutmap-take!` the same). Under `--interpret` a `MutableMap` of them
      reads back wrong
      ([mutmap-any-value-tag-lost-in-interpreter](../reported/mutmap-any-value-tag-lost-in-interpreter.md)).
      Fixtures: `owned-struct-elements`, `owned-global-struct-elements`,
@@ -1831,6 +1828,31 @@ Each phase lands with a leak-checked fixture for what it frees and an
      engines and flag off), `errors/owned-struct-element-not-owner`,
      `errors/owned-struct-element-read-kept`,
      `errors/owned-container-alias-moved`.
+   - **Structs of closures as elements** (built 2026-12-03): the same,
+     for a struct whose fields include boxed closures, beside containers
+     or alone -- `(Vec Act)` of `(defstruct Act [n : int items : (Vec int)
+     f : (fn [int] int)])`, `(Vec Only)` of `(defstruct Only [g : (fn [int]
+     int)])`. Before, the whole local container leaked, flag on or off (the
+     element type owned something no drop knew), and a global's `set!` was
+     refused. The closure fields are what makes such a struct need drop
+     glue, so `ov_cstruct_elem` no longer refuses that; the glue drops a
+     closure field with `TUR_CLOSURE_DROP` (`elab_owned_glue_struct_field`
+     answers -1 for one), as the struct's own `drop_fnfields_<T>` would.
+     R1: each closure argument of the constructor is an owner (a lambda
+     written here, a named function, a moved local); a `let` of a closure
+     field lends the struct's field (`owned_field_lent`), and a closure
+     field of a read is a borrow -- callable in place, refused when pushed
+     or used after its element was replaced. A take of one (`vec-pop!`,
+     `mutmap-take!`) hands the caller its closures: the base compiler's
+     fn-field drop counts such a `let` as fresh
+     (`elab_owned_take_hands_over`, in `fnfield_fresh_walk`). Not yet: a
+     struct passed whole to a function is moved and not dropped there (the
+     P5 struct-local gap), and `--interpret` crashes calling a closure field
+     of a `MutableMap` read
+     ([mutmap-any-value-tag-lost-in-interpreter](../reported/mutmap-any-value-tag-lost-in-interpreter.md)).
+     Fixtures: `owned-closure-struct-elements` (leak-checked, the same
+     output on all three engines and flag off), the closure case of
+     `owned-mutmap-struct-elements`, `errors/owned-closure-struct-element-refused`.
    - **Sums of scalars** (built 2026-12-02): an `Option`, a `Result` or a
      `defdata` whose payloads are all scalars -- `(Option int)`,
      `(Result int cstr)`, `(defdata Shape (Circle [r : float]) ...)` -- is

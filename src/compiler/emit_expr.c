@@ -8014,10 +8014,13 @@ void emit_owned_glue_dispatch(EmitCtx *ctx, Buf *file, const char *dropw) {
              * element box. */
             const AdtDef *sd = rt.kind == TY_ADT ? rt.as.adt_.def : NULL;
             for (uint32_t fi = 0; sd && elab_owned_glue_struct_field(i, fi, &desc); fi++) {
-                if (!desc || !dropw) continue;
+                if (!desc || (desc > 0 && !dropw)) continue;
                 char *mp = adt_field_member_path(sd, sd->ctors[0], fi);
-                buf_printf(file, "        (void)%s((int64_t)(intptr_t)__g->%s, INT64_C(%lld));\n",
-                           dropw, mp, (long long)desc);
+                if (desc < 0)   /* a closure field, as drop_fnfields_<T> drops it */
+                    buf_printf(file, "        if (__g->%s) TUR_CLOSURE_DROP(__g->%s);\n", mp, mp);
+                else
+                    buf_printf(file, "        (void)%s((int64_t)(intptr_t)__g->%s, INT64_C(%lld));\n",
+                               dropw, mp, (long long)desc);
                 free(mp);
             }
         } else {

@@ -877,10 +877,14 @@ static bool fnfield_clause_fresh(const Expr *e, const Binding *k, bool tail,
     }
 }
 
+bool elab_owned_take_hands_over(const Expr *x);
 static bool fnfield_fresh_walk(const Expr *e, bool tail, Binding **params,
                                uint32_t n_params, uint32_t *need,
                                const Expr *fn_body, int depth) {
     if (!e || depth > 64) return false;
+    /* owned-containers-plan P7: a take of a struct a container owned
+     * (vec-pop!, mutmap-take!, ...) hands the caller its closures. */
+    if (g_opt_owned_containers && elab_owned_take_hands_over(e)) return true;
     switch (e->kind) {
         /* closure-stored-beyond-its-let-has-no-owner: a deep `handle`'s value
          * is its body's or one of its clauses' (fnfield_clause_fresh). */

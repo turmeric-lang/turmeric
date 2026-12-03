@@ -291,8 +291,11 @@ so far:
   `(. (vec-get rows i) items)` borrows the row's container: grow it in
   place, bind it or lend it, but do not keep it, free it, or use it after
   the row was replaced (TUR-E0720). Scalar and plain-struct fields of a read
-  are copies. A row with a closure field beside its containers is not owned
-  yet (it leaks, as it does without the flag).
+  are copies. A closure field is owned the same way -- beside containers or
+  alone, `(defstruct Act [n : int f : (fn [int] int)])`: build the row over
+  a lambda, a named function or a closure local you then stop using (not a
+  parameter); a closure field of a read may be called in place but not kept,
+  pushed, or called after the row was replaced.
 - **A `let` alias of a container moves its source.** `(let [b a] (vec-push!
   outer b))` moves `a` too, so using `a` afterwards is TUR-E0005; an alias
   of a global's container still belongs to the global (TUR-E0719).

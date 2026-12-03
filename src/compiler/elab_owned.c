@@ -784,6 +784,23 @@ static bool ov_take_op_name(const char *nm) {
                   strcmp(nm, "vec-replace!") == 0 || strcmp(nm, "mutmap-take!") == 0);
 }
 
+/* P7: is `x` a take (vec-pop!, vec-remove!, vec-replace!, mutmap-take!) of
+ * a struct of containers (ov_cstruct_elem) a container owned?  It hands the
+ * caller everything the struct holds: its containers (ov_struct_field_drops'
+ * `whole`), and its closures, which the base compiler's fn-field drop then
+ * frees with the local (elab_forms.c fnfield_fresh_walk). */
+static bool ov_cstruct_elem(const Type *t);
+static const Expr *ov_peel_fn_arg(const Expr *a);
+static const char *ov_fn_name(const Binding *b);
+bool elab_owned_take_hands_over(const Expr *x) {
+    if (!g_opt_owned_containers || !x) return false;
+    const Expr *c = ov_peel_fn_arg(x);
+    if (!c || c->kind != EX_CALL || c->as.call_.fn_expr || c->as.call_.ctor) return false;
+    const Binding *fb = c->as.call_.fn_binding;
+    return fb && fb->is_global && ov_take_op_name(ov_fn_name(fb)) &&
+           (ov_cstruct_elem(&x->type) || ov_cstruct_elem(&c->type));
+}
+
 /* The reads that hand out an element's own handle: a borrow (R2). */
 static bool ov_read_op_name(const char *nm) {
     /* P7: a persistent Map owns its closures too (hamt.c counts them), so
@@ -2191,13 +2208,15 @@ static const char *ov_cstruct_value_refusal(const Expr *a, Span at) {
     if (c->as.call_.ctor && sd && c->as.call_.ctor == sd->ctors[0]) {
         for (uint32_t i = 0; i < c->as.call_.n_args; i++) {
             const Expr *fa = c->as.call_.args[i];
-            if (!fa || !ov_is_container(&ov_peel_fn_arg(fa)->type)) continue;
+            /* (a closure field too: the container drops it with the struct) */
+            bool clo = ov_struct_closure_field(sd, i);
+            if (!fa || (!ov_is_container(&ov_peel_fn_arg(fa)->type) && !clo)) continue;
             const char *why = ov_own_arg_refusal(ov_csum_arg_value(fa, lt), at);
             if (why) {
                 static char buf[512];
                 snprintf(buf, sizeof buf,
-                         "field %u of the struct it builds is not a container it can give "
-                         "up: %s", i + 1, why);
+                         "field %u of the struct it builds is not a %s it can give "
+                         "up: %s", i + 1, clo ? "closure" : "container", why);
                 return buf;
             }
         }
@@ -2223,8 +2242,8 @@ static const char *ov_cstruct_local_refusal(const Binding *b, Span at, int depth
         return "it is a `^mut` local, which a `set!` may point at another struct's "
                "containers";
     if (b->owned_field_lent)
-        return "a `let` holds one of its containers (`(let [xs (. r items)] ...)`), "
-               "which would share what the container now owns";
+        return "a `let` holds one of its containers or closures (`(let [xs (. r "
+               "items)] ...)`), which would share what the container now owns";
     if (!b->owned_init)
         return "it is not a struct known to own its containers (a `let` of one built "
                "here, or returned by a function that builds it over fresh ones)";
@@ -2281,6 +2300,10 @@ static const char *ov_own_arg_refusal(const Expr *a, Span at) {
         return "it is not a value known to be fresh (a constructor such as "
                "some, or a function that returns a new one)";
     }
+    /* P7: a closure field of a read, `(. (vec-get v i) f)` (or as the
+     * interpreter hoists it, a `let` of the read). */
+    if ((a->kind == EX_GET_FIELD || a->kind == EX_LET) && ov_borrow_value(a))
+        return "it is held by another container's element, which that container owns";
     switch (a->kind) {
         case EX_CLOSURE:
         case EX_FN:
@@ -2838,14 +2861,19 @@ static int64_t ov_elem_desc(const Type *t) {
  * field, a `^copy` struct or one a word wide keeps today's behaviour.) */
 static bool ov_cstruct_elem(const Type *t) {
     if (!t || !ov_csum_type_cstruct(t)) return false;
+    /* (ov_csum_type_cstruct admits scalars, plain structs, containers and
+     * boxed closures alone, so a struct's drop glue here is its closures'.) */
     const AdtDef *d = ov_byval_struct(t);
-    if (!d || d->needs_drop_glue || d->is_copy) return false;
+    if (!d || d->is_copy) return false;
     if (type_is_heap_struct(*t) || type_is_heap_adt(*t) || !type_is_boxed_container_elem(*t))
         return false;
     const CtorDef *c = d->ctors[0];
     for (uint32_t fi = 0; fi < c->n_fields; fi++) {
         const Type *ft = c->fields[fi].full_type;
         if (!ft || ov_scalar_kind(ft->kind) || ov_csum_type_plain_struct(ft)) continue;
+        /* P7: a closure field, dropped by the glue as the struct's own drop
+         * glue would (TUR_CLOSURE_DROP). */
+        if (ov_struct_closure_field(d, fi) && ov_csum_type_closure(ft)) continue;
         if (!ov_is_container(ft) || ov_container_desc(ft, 1) == 0) return false;
     }
     return true;
@@ -2854,13 +2882,18 @@ static bool ov_cstruct_elem(const Type *t) {
 /* P7: field `fi` of the struct of containers the glue registry holds at `i`:
  * false past its last field (or when it is a glued sum), else true, with the
  * descriptor of the container the field holds in *desc (0: it owns nothing
- * there).  The emitter writes the glue's case for the struct from it. */
+ * there; -1: a closure, TUR_CLOSURE_DROP).  The emitter writes the glue's
+ * case for the struct from it. */
 bool elab_owned_glue_struct_field(int i, uint32_t fi, int64_t *desc) {
     const Type *t = elab_owned_glue_type(i);
     if (!t || !ov_cstruct_elem(t)) return false;
     const AdtDef *d = ov_byval_struct(t);
     if (fi >= d->ctors[0]->n_fields) return false;
     const Type *ft = d->ctors[0]->fields[fi].full_type;
+    if (ft && ov_struct_closure_field(d, fi) && ov_csum_type_closure(ft)) {
+        *desc = -1;
+        return true;
+    }
     *desc = (ft && ov_is_container(ft)) ? ov_container_desc(ft, 1) : 0;
     return true;
 }
@@ -3361,9 +3394,11 @@ static void ov_r2_report(const Expr *at, const char *what, const char *why) {
  * slot gets -- or NULL when `x` is not one. */
 static const Expr *ov_macro_value(const Expr *x);
 
-/* P7: `p` is a container field of a struct of containers, `(. r items)`. */
+/* P7: `p` is a container (or closure) field of a struct of containers,
+ * `(. r items)`. */
 static bool ov_cstruct_field_of(const Expr *p) {
-    return p && p->kind == EX_GET_FIELD && ov_is_container(&p->type) &&
+    return p && p->kind == EX_GET_FIELD &&
+           (ov_is_container(&p->type) || ov_owning_type(&p->type)) &&
            p->as.get_field_.struct_expr &&
            ov_cstruct_elem(&p->as.get_field_.struct_expr->type);
 }
@@ -3505,7 +3540,10 @@ void elab_owned_note_let_init(Binding *b, const Expr *init) {
             b->owned_alias_of = pi->as.var.binding;
         /* P7: a `let` of a container field of a struct local shares what the
          * struct holds, so the struct may not move into a container. */
-        if (pi && pi->kind == EX_GET_FIELD && ov_is_container(&pi->type)) {
+        if (pi && pi->kind == EX_GET_FIELD &&
+            (ov_is_container(&pi->type) ||
+             (ov_owning_type(&pi->type) && pi->as.get_field_.struct_expr &&
+              ov_cstruct_elem(&pi->as.get_field_.struct_expr->type)))) {
             const Expr *se = ov_peel(pi->as.get_field_.struct_expr);
             if (se && se->kind == EX_VAR && se->as.var.binding &&
                 !se->as.var.binding->is_global)

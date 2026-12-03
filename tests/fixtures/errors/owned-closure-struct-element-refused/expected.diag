@@ -1,0 +1,6 @@
+TUR-E0719
+field 3 of the struct it builds is not a closure it can give up: it is a parameter, which the caller still owns
+a `let` holds one of its containers or closures
+it is held by another container's element, which that container owns
+TUR-E0720
+h borrows a container's element, so it cannot be used after its container dropped or replaced an element

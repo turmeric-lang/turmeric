@@ -46,6 +46,13 @@ Pos))` read for owned-containers-plan P7:
 
 The struct case is a silent wrong answer. A float value reads back right.
 
+A struct with a closure field crashes: calling the field of a read, `((.
+(mutmap-get m (hash 1) 1) f) 1)` over a `(MutableMap int Act)` of `(defstruct
+Act [n : int items : (Vec int) f : (fn [int] int)])`, is a SEGV under
+`--interpret` (the compiled path prints the answer). Found 2026-12-03, P7's
+closure-struct elements; `owned-mutmap-struct-elements` carries
+`requires.compiled` for it.
+
 ## Root cause
 
 `native_mutmap_set` (`src/turi/interpreter_natives.c`) stores the value's
