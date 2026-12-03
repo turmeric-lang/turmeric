@@ -40,6 +40,12 @@ directory is worse for triage than no index.
 | --- | --- | --- |
 | [sum-with-container-arm-node-never-freed](sum-with-container-arm-node-never-freed.md) | medium (a leak per call) | A `defdata` with a container in any constructor rides the malloc'd carrier, and a let-bound node of it -- `(Pick n)` included -- is never freed (24 B per call); the all-scalar twin is by value and costs nothing. Flag-independent, compiled path. |
 
+## Found running owned-containers-plan P7's leak-check gate (filed 2026-12-03)
+
+| Report | Severity | One line |
+| --- | --- | --- |
+| [rc-release-on-two-threads-races](rc-release-on-two-threads-races.md) | medium (an intermittent crash) | Two threads releasing their own rc counts at once race on the rc free queue and the collector's block registry, which are process-wide and unlocked ("v1 is single-threaded"): a SEGV in `rc_free_queue_drain` / `gc_unregister_block` or a double free, about one run in 36 of a fixture whose two workers' thread exits each release a `^thread-local` rc field. Flag-independent. |
+
 ## Found executing owned-containers-plan P7, an optional-container global (filed 2026-12-03)
 
 | Report | Severity | One line |

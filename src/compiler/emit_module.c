@@ -17,6 +17,49 @@ bool owned_place_exit_leaf(const Binding *b, uint32_t i, uint8_t *kind, const ch
                            const AdtDef **thru, uint32_t *n, int64_t *desc,
                            const Type **type, const AdtDef **boxdef);
 const Type *owned_place_exit_sum(const Binding *b);
+const Type *owned_place_exit_csum(const Binding *b);
+const AdtDef *owned_csum_exit_def(const Type *t, bool *node);
+int64_t owned_csum_exit_desc(const Type *t, uint32_t ci, uint32_t fi);
+
+/* owned-containers-plan P7: free the sum of containers the C lvalue `x` (of
+ * type `t`) holds, at a `^thread-local` place's thread exit, under `guard`:
+ * switch on its tag, drop each container field by its descriptor through
+ * the program's tur-owned-drop-word (`dropw`), then release a node (a
+ * defdata on the int64 carrier; a `(Result C E)` is a by-value struct). */
+static void emit_owned_csum_exit_free(Buf *drops, const char *guard, const char *x,
+                                      const Type *t, const char *dropw) {
+    bool node = false;
+    const AdtDef *def = owned_csum_exit_def(t, &node);
+    if (!def || !dropw) return;
+    buf_printf(drops, "    if (%s) {\n", guard);
+    if (node) {
+        char *mn = mangle_adt_name(def->name);
+        buf_printf(drops, "        tur_adt_%s *__s = (tur_adt_%s *)(intptr_t)(%s);\n",
+                   mn, mn, x);
+        free(mn);
+    } else {
+        buf_printf(drops, "        %s *__s = &(%s);\n", type_c_name(*t), x);
+    }
+    buf_puts(drops, "        if (__s) switch (__s->tag) {\n");
+    for (uint32_t ci = 0; ci < def->n_ctors; ci++) {
+        const CtorDef *c = def->ctors[ci];
+        bool any = false;
+        for (uint32_t fi = 0; fi < c->n_fields; fi++) {
+            int64_t d = owned_csum_exit_desc(t, ci, fi);
+            if (!d) continue;
+            if (!any) buf_printf(drops, "        case %u:\n", c->tag);
+            any = true;
+            char *mp = adt_field_member_path(def, c, fi);
+            buf_printf(drops, "            (void)%s((int64_t)(intptr_t)__s->%s, INT64_C(%lld));\n",
+                       dropw, mp, (long long)d);
+            free(mp);
+        }
+        if (any) buf_puts(drops, "            break;\n");
+    }
+    buf_puts(drops, "        default: break;\n        }\n");
+    if (node) buf_puts(drops, "        if (__s) tur_region_free((void *)__s);\n");
+    buf_puts(drops, "    }\n");
+}
 
 /* ------------ program-level emit ------------ */
 
@@ -22513,6 +22556,18 @@ static int emit_program_inner(Buf *out, const Expr *program) {
                         free(bn2);
                         continue;
                     }
+                    /* P7: a sum of containers: its constructor's
+                     * containers, then a node. */
+                    const Type *cst = owned_place_exit_csum(tb);
+                    if (cst) {
+                        char *bn2 = name_for_binding(&ctx, tb);
+                        char guard[256], slot[256];
+                        snprintf(guard, sizeof guard, "b->i_%s", bn2);
+                        snprintf(slot, sizeof slot, "b->v_%s", bn2);
+                        emit_owned_csum_exit_free(&drops, guard, slot, cst, dropw);
+                        free(bn2);
+                        continue;
+                    }
                     int64_t desc = dropw ? owned_place_exit_desc(tb) : 0;
                     if (desc) {
                         char *bn2 = name_for_binding(&ctx, tb);
@@ -22538,7 +22593,7 @@ static int emit_program_inner(Buf *out, const Expr *program) {
                     for (uint32_t li = 0;
                          owned_place_exit_leaf(tb, li, &lk, lnames, lthru, &ln, &fd, &lt, &lbox);
                          li++) {
-                        if (!ln || (lk == 0 && !dropw)) continue;
+                        if (!ln || ((lk == 0 || lk == 5) && !dropw)) continue;
                         char *bn2 = name_for_binding(&ctx, tb);
                         Buf xb; buf_init(&xb);
                         buf_printf(&xb, "b->v_%s", bn2);
@@ -22581,6 +22636,10 @@ static int emit_program_inner(Buf *out, const Expr *program) {
                                            "if (__w) tur_region_free((void *)(intptr_t)__w); }\n",
                                            bn2, w);
                             free(w);
+                        } else if (lk == 5 && lt) {
+                            char guard[256];
+                            snprintf(guard, sizeof guard, "b->i_%s", bn2);
+                            emit_owned_csum_exit_free(&drops, guard, x, lt, dropw);
                         } else if (lk == 4 && lbox) {
                             char *gmn = mangle_adt_name(lbox->name);
                             buf_printf(&glue_decls, "static void drop_glue_tur_adt_%s(void *);\n",

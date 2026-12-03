@@ -55,10 +55,14 @@
         sb (slots-new)]
     (slot-set sa 5)
     (slot-set sb 7)
+;; One worker at a time: the rc runtime's free queue and block registry
+    ;; are process-wide and unsynchronized, so two threads releasing rc counts
+    ;; at once race (docs/reported/rc-release-on-two-threads-races.md).
     (unsafe
-      (let [ta (thread-spawn-fn worker sa)
-            tb (thread-spawn-fn worker sb)]
-        (thread-join ta)
+      (let [ta (thread-spawn-fn worker sa)]
+        (thread-join ta)))
+    (unsafe
+      (let [tb (thread-spawn-fn worker sb)]
         (thread-join tb)))
     (println (slot-get sa))
     (println (slot-get sb))

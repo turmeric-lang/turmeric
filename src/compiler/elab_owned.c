@@ -607,6 +607,8 @@ static bool g_ov_any_container_place;
 #define OV_CSUM_PLACE 11
 static const AdtDef *ov_csum_def(const Type *t);
 static bool ov_csum_fresh(const Expr *x, int d);
+static bool ov_csum_exit_ok(const Type *t);
+static bool ov_struct_csum_exit_ok(const AdtDef *def);
 static bool ov_csum_place_value_ok(const Binding *g, const Expr *value);
 static bool ov_csum_binder(const Binding *b);
 static bool ov_optc_inner(const Type *t, Type *inner);
@@ -4028,7 +4030,6 @@ int64_t owned_place_exit_desc(const Binding *b) {
  * reassignment yet, so the flag refuses it instead (TUR-E0722).  A stopgap:
  * plan P7 replaces the refusal with the drop.  A Scheme-lowered global's internal `set!` is its first
  * value, not a reassignment. */
-static bool ov_struct_has_csum(const AdtDef *def);
 bool elab_owned_check_container_global_set(const Binding *b, Span at) {
     if (!g_opt_owned_containers || !b || !b->is_global || b->deferred_init || b->is_dynvar)
         return true;
@@ -4080,7 +4081,8 @@ bool elab_owned_check_container_global_set(const Binding *b, Span at) {
                                       "in it");
         return false;
     }
-    if (in_sum && b->is_mut && !b->is_thread_local && ov_csum_def(&b->type)) {
+    if (in_sum && b->is_mut && ov_csum_def(&b->type) &&
+        (!b->is_thread_local || ov_csum_exit_ok(&b->type))) {
         diag_emit_with_code(DIAG_ERROR, at, TUR_E0722_CONTAINER_GLOBAL_REASSIGNED,
                             "'%s' is a global of a sum whose constructors hold "
                             "containers, and a `set!` would leak the ones it replaces: "
@@ -4094,10 +4096,11 @@ bool elab_owned_check_container_global_set(const Binding *b, Span at) {
     if (in_sum) {
         diag_emit_with_code(DIAG_ERROR, at, TUR_E0722_CONTAINER_GLOBAL_REASSIGNED,
                             "'%s' is a global whose value holds a container inside a "
-                            "sum that a `set!` does not free yet (a sum in a "
-                            "`^thread-local` global, or a defdata that is generic or "
-                            "recursive, or also holds a struct or a closure -- in a "
-                            "struct field too), and a `set!` would leak the one it "
+                            "sum that a `set!` does not free yet (a defdata that is "
+                            "generic or recursive, or also holds a struct or a closure, "
+                            "or one in a `^thread-local` global that holds a container "
+                            "its thread's exit cannot free -- in a struct field too), "
+                            "and a `set!` would leak the one it "
                             "replaces (owned-containers-plan P7); for now change the "
                             "container in place, through a `match` on the global",
                             nm);
@@ -4107,10 +4110,10 @@ bool elab_owned_check_container_global_set(const Binding *b, Span at) {
     const char *why =
         k == OC_NONE
             ? (ov_struct_place_def(b)
-                   ? (b->is_thread_local && ov_struct_has_csum(ov_struct_place_def(b))
+                   ? (b->is_thread_local && !ov_struct_csum_exit_ok(ov_struct_place_def(b))
                           ? "it is `^thread-local` and holds a sum whose constructors "
-                            "hold containers, which its thread's exit does not free "
-                            "yet -- make it a plain `^mut` global"
+                            "hold a container its thread's exit cannot free yet -- "
+                            "make it a plain `^mut` global"
                           : "its initial value is not its constructor over fresh "
                             "containers, optional containers, sums of containers, "
                             "closures, optional structs and rc handles, so it does "
@@ -4678,15 +4681,6 @@ static uint32_t ov_struct_leaves(const AdtDef *def, OvLeaf *out) {
     return n;
 }
 
-/* P7: does struct `def` hold a sum of containers, here or in a part? */
-static bool ov_struct_has_csum(const AdtDef *def) {
-    OvLeaf ls[OV_MAX_LEAVES];
-    uint32_t n = ov_struct_leaves(def, ls);
-    for (uint32_t i = 0; i < n; i++)
-        if (ls[i].csum) return true;
-    return false;
-}
-
 /* P7: the boxed parts of struct `def`, by path, outermost first. */
 static uint32_t ov_struct_boxes(const AdtDef *def, OvLeaf *out) {
     OvLeaf cur;
@@ -4775,8 +4769,10 @@ static uint32_t ov_struct_leaf_paths(const AdtDef *def, uint8_t (*paths)[4], uin
  * optional container (*desc, the container's descriptor), 1 a closure, 2 an
  * rc handle, 3 a glued sum, `(Option Pos)` (*type: its payload box), 4 a
  * boxed part (*boxdef: its glue frees its closures, the boxes in it and the
- * box).  Its path by field names, outermost first (names / *n), thru[k] the
- * part step k's field points to when that part is boxed.  *n 0: nothing to
+ * box), 5 a sum whose constructors hold containers (*type, valid until the
+ * next call: owned_csum_exit_desc frees its containers, a node after).
+ * Its path by field names, outermost first (names / *n), thru[k] the part
+ * step k's field points to when that part is boxed.  *n 0: nothing to
  * free here (a closure or a box inside a box, which the outer box's glue
  * frees).  Containers and sums come first, boxes last, so what is in a box
  * is freed before the box. */
@@ -4796,12 +4792,10 @@ bool owned_place_exit_leaf(const Binding *b, uint32_t i, uint8_t *kind, const ch
     uint32_t nr = ov_struct_rcs(def, rs), nb = ov_struct_boxes(def, bs);
     const OvLeaf *l;
     uint8_t k;
+    static Type csum_t;
     if (i < nl) {
         l = &ls[i];
-        k = l->cl ? 1 : 0;
-        /* (a sum leaf: such a struct is no `^thread-local` place --
-         * ov_container_place_def) */
-        if (l->csum) return true;
+        k = l->cl ? 1 : l->csum ? 5 : 0;
     } else if (i - nl < ns) {
         l = &ss[i - nl];
         k = 3;
@@ -4851,6 +4845,9 @@ bool owned_place_exit_leaf(const Binding *b, uint32_t i, uint8_t *kind, const ch
     } else if (k == 3) {
         if (!l->type) return true;
         *type = l->type;
+    } else if (k == 5) {
+        csum_t = l->ct;
+        *type = &csum_t;
     }
     *n = l->n;
     return true;
@@ -5087,11 +5084,12 @@ static bool ov_container_place_def(Binding *b, const Expr *init, bool had_forwar
             if (had_forward_refs) b->owned_place_uncounted = true;
             return true;
         }
-        /* P7: a carrier sum whose constructors hold containers.  (Not a
-         * `^thread-local` one: its thread exit frees nothing yet.) */
+        /* P7: a carrier sum whose constructors hold containers.  A
+         * `^thread-local` one's thread exit frees its last value by the
+         * containers' descriptors (owned_csum_exit_desc). */
         if (!ov_struct_place_def(b) && b->is_global && b->is_mut && !b->is_atomic &&
-            !b->is_dynvar && !b->deferred_init && !b->is_thread_local &&
-            ov_csum_def(&b->type)) {
+            !b->is_dynvar && !b->deferred_init && ov_csum_def(&b->type) &&
+            (!b->is_thread_local || ov_csum_exit_ok(&b->type))) {
             if (!init || !ov_csum_fresh(init, 0)) return false;
             if (g_ov_n_places >= OV_MAX_PLACES) return false;
             g_ov_places[++g_ov_n_places] = b;
@@ -5102,9 +5100,10 @@ static bool ov_container_place_def(Binding *b, const Expr *init, bool had_forwar
         }
         const AdtDef *sd = ov_struct_place_def(b);
         if (!sd || !init || !ov_struct_ctor_fresh(sd, init)) return false;
-        /* P7: a sum leaf's thread exit frees nothing yet, so a
-         * `^thread-local` one is no place (TUR-E0722 says so). */
-        if (b->is_thread_local && ov_struct_has_csum(sd)) return false;
+        /* P7: a `^thread-local` one's thread exit frees its sum leaves by
+         * the containers' descriptors; one it could not is no place
+         * (TUR-E0722 says so). */
+        if (b->is_thread_local && !ov_struct_csum_exit_ok(sd)) return false;
         if (g_ov_n_places >= OV_MAX_PLACES) return false;
         g_ov_places[++g_ov_n_places] = b;
         b->owned_place_id = (uint16_t)g_ov_n_places;
@@ -6165,6 +6164,57 @@ static const AdtDef *ov_csum_def(const Type *t) {
         }
     }
     return any ? def : NULL;
+}
+
+/* P7: a `^thread-local` sum place's thread exit frees its last value in C
+ * (emit_module.c, __tur_tl_block_free): a switch on the tag drops each
+ * container field by its descriptor, then releases a node.  Each
+ * container field must have one. */
+static bool ov_csum_exit_ok(const Type *t) {
+    const AdtDef *def = ov_csum_def(t);
+    if (!def) return false;
+    for (uint32_t ci = 0; ci < def->n_ctors; ci++) {
+        const CtorDef *c = def->ctors[ci];
+        for (uint32_t fi = 0; fi < c->n_fields; fi++) {
+            Type ft = ov_csum_field_type(t, c, fi);
+            bool ok = !ov_csum_type_container(&ft) || ov_container_desc(&ft, 0) != 0;
+            free_struct_app_type(ft);
+            if (!ok) return false;
+        }
+    }
+    return true;
+}
+
+static bool ov_struct_csum_exit_ok(const AdtDef *def) {
+    OvLeaf ls[OV_MAX_LEAVES];
+    uint32_t n = ov_struct_leaves(def, ls);
+    for (uint32_t i = 0; i < n; i++)
+        if (ls[i].csum && !ov_csum_exit_ok(&ls[i].ct)) return false;
+    return true;
+}
+
+/* P7: a `^thread-local` sum place that drops: its type, or NULL. */
+const Type *owned_place_exit_csum(const Binding *b) {
+    if (!ov_place_exit_drops(b) || b->owned_place_kind != OV_CSUM_PLACE) return NULL;
+    return &b->type;
+}
+
+/* P7: the sum of containers `t` a thread exit frees (ov_csum_def): its def,
+ * and whether its value is a node (*node) -- NULL when it is not one. */
+const AdtDef *owned_csum_exit_def(const Type *t, bool *node) {
+    *node = ov_csum_is_node(t);
+    return ov_csum_def(t);
+}
+
+/* The descriptor of the container constructor `ci` of the sum `t` holds at
+ * field `fi` (tur-owned-drop-word's), or 0: not a container. */
+int64_t owned_csum_exit_desc(const Type *t, uint32_t ci, uint32_t fi) {
+    const AdtDef *def = ov_csum_def(t);
+    if (!def || ci >= def->n_ctors || fi >= def->ctors[ci]->n_fields) return 0;
+    Type ft = ov_csum_field_type(t, def->ctors[ci], fi);
+    int64_t d = ov_csum_type_container(&ft) ? ov_container_desc(&ft, 0) : 0;
+    free_struct_app_type(ft);
+    return d;
 }
 
 /* A `match` binder of a carrier sum's container field. */

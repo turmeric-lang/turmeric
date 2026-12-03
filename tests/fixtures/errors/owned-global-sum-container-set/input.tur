@@ -4,9 +4,9 @@
 ;; the Vec the `set!` replaces; the flag refuses the reassignment instead
 ;; (TUR-E0722):
 ;;
-;;   res   -- a `^thread-local` `(Result (Vec int) int)`: its thread exit
-;;            would free nothing yet (a plain one is a place, fixture
-;;            owned-global-result-container-place)
+;;   bag   -- a generic defdata with a Vec in a constructor (a Result
+;;            of a Vec is a place, fixture owned-global-result-container-place;
+;;            other generic sums are not yet)
 ;;   maybe -- an `(Option (Vec int))` that starts from another global's Vec:
 ;;            such a global frees the container a `set!` replaces only when
 ;;            it owns its initial value (`None`, or `(Some C)` of a fresh
@@ -15,9 +15,9 @@
 ;;            another global's Vec: such a global frees the containers a
 ;;            `set!` replaces only when it owns its initial value (a
 ;;            constructor over fresh containers), and this one does not
-;;   held  -- a `^thread-local` struct whose field is such a defdata: its
-;;            thread exit would not free the sum's containers yet (a plain
-;;            one is a place, fixture owned-global-struct-sum-field)
+;;   held  -- a struct whose field is a defdata that holds a closure
+;;            beside its Vec (one of plain values and containers is a
+;;            place, fixture owned-global-struct-sum-field)
 ;;
 ;; Change the container in place instead, through a `match` on the global.
 ;; A sum or a field that reaches no container (an enum, an `(Option int)`)
@@ -26,18 +26,20 @@
 ;; does (fixture owned-global-sum-container-place).
 
 (defdata Shape (Poly (Vec int)) (Dot))
-(defstruct Held [items : (Vec int) sh : Shape])
+(defdata Bag [A] (Full (Vec A)) (Empty))
+(defdata Act (Run (Vec int) (fn [int] int)) (Stop))
+(defstruct Held [items : (Vec int) act : Act])
 
 (def keep : (Vec int) (vec-new))
-(def ^mut ^thread-local res : (Result (Vec int) int) (Err 0))
+(def ^mut bag : (Bag int) (Empty))
 (def ^mut maybe : (Option (Vec int)) (Some keep))
 (def ^mut shape : Shape (Poly keep))
-(def ^mut ^thread-local held : Held (Held (vec-new) (Dot)))
+(def ^mut held : Held (Held (vec-new) (Stop)))
 
 (defn main [] : int
-  (set! res (Ok (:: (vec-new) (Vec int))))
+  (set! bag (Full (vec-of 1)))
   (set! maybe (:: (None) (Option (Vec int))))
   (set! shape (Poly (vec-new)))
-  (set! held (Held (vec-new) (Poly (vec-new))))
+  (set! held (Held (vec-new) (Run (vec-new) (fn [x : int] : int x))))
   (println 1)
   0)

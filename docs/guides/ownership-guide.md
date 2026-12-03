@@ -355,8 +355,8 @@ so far:
   that same sum (`(. g f)`, once -- swapping two fields frees nothing),
   `(set! (.f g) v)` frees the one the field held, `(match (. g f) ...)`
   reads it in place and `(total (& (. g f)))` lends it. Not yet: a
-  `^thread-local` one, a generic or recursive `defdata`, and one that also
-  holds a struct or a closure.
+  generic or recursive `defdata`, and one that also holds a struct or a
+  closure.
 - **A global owns only an initial value nothing else holds.** Start it
   from a constructor, a fresh container, `(rc/of ...)`, or a call of a
   function that builds one -- not from another global's option or
@@ -364,19 +364,19 @@ so far:
   `other-sel` still holds, and `(Some keep)` a `Vec` the global `keep`
   holds, so their `set!` is TUR-E0722.
 - **A `^thread-local` global's last value is freed when its thread exits**,
-  with all it owns: containers, closures, rc counts, optional structs and
-  the boxed parts of a struct.
+  with all it owns: containers, closures, rc counts, optional structs, the
+  containers a sum's constructor holds (and a defdata's node) and the boxed
+  parts of a struct.
 - **Some globals that hold a container cannot be reassigned yet.** A struct
   with a field that owns something else (a sum that carries a container and
-  is `^thread-local`, generic or recursive, or also holds a struct or a
-  closure; a nested struct that holds an `rc` handle), a
+  is generic or recursive, or also holds a struct or a closure; a nested
+  struct that holds an `rc` handle), a
   container whose elements own something else (a sum that carries a
   container, such as an `Option` of a `Vec` -- an `Option` of an `int` or
   of a plain struct is freed; a `Set` element or `Map` key that owns
   something -- a plain struct is freed), or a sum that carries a container
-  (a `(Result (Vec int) E)` or a defdata with a `Vec` in a constructor that
-  is `^thread-local`; a defdata that is generic or recursive, or also holds
-  a struct or a closure) is not freed when a `set!` replaces it, so for now the flag refuses the `set!`
+  (a defdata that is generic or recursive, or also holds a struct or a
+  closure) is not freed when a `set!` replaces it, so for now the flag refuses the `set!`
   (TUR-E0722) rather than leak it. Change the container in place (`vec-push!`,
   `vec-set!`, `mutmap-set!`, ...). The rest of phase P7 of the plan lifts
   this, and the flag does not become the default before it does.

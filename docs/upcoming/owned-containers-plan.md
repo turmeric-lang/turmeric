@@ -57,8 +57,8 @@
 > a `set!` frees what it replaces, deferred while a use holding it runs,
 > and a `^thread-local` one's thread exit frees its last value. A struct
 > field that owns something else (a sum carrying a container that is
-> `^thread-local`, generic or recursive, or also holds a struct or a
-> closure; a nested struct holding an rc handle), and a container whose elements own something else (a sum
+> generic or recursive, or also holds a struct or a closure; a nested
+> struct holding an rc handle), and a container whose elements own something else (a sum
 > carrying a container or a closure, such as an Option of a Vec; a key or
 > Set element that owns something), are still refused (TUR-E0722). A sum of scalars or of a plain
 > struct (an Option of an int or of a Pos) is freed, and so is a Set of
@@ -640,6 +640,19 @@ the flag forced on (a user experiments file enabling it for every fixture):
   [struct-field-of-carrier-sum-reads-as-int](../archive/struct-field-of-carrier-sum-reads-as-int.md)
   and
   [match-on-borrowed-sum-reads-the-pointer-as-the-node](../archive/match-on-borrowed-sum-reads-the-pointer-as-the-node.md).
+- **A `^thread-local` sum of containers (2026-12-03): the same 18
+  refused.** A bare `^thread-local` defdata or Result global of
+  containers, or a `^thread-local` struct with one in a field, is a place
+  whose thread exit frees its last value. Suite forced on: 4564 passed, the
+  same 23 failed. The leak-check gate forced on: 422 pass, 25 known, the
+  same 8 refused, and one intermittent crash:
+  `owned-global-thread-local-struct-leaves`' two workers released their
+  `rc` fields on two threads at once, which races on the rc runtime's
+  process-wide free queue (about one run in 36, flag-independent:
+  [rc-release-on-two-threads-races](../reported/rc-release-on-two-threads-races.md)).
+  The fixture now runs its workers one after the other (no crash in 150
+  ASan runs); no other ASan error. Flag off: 4587 passed, 0 failed. New
+  fixture: `owned-global-thread-local-sums` (leak-checked).
 - **Found by P6's probes:** an annotated fn-typed global initialised from a
   `let` that yields a capturing lambda segfaults at its first call, with or
   without the flag
@@ -2080,8 +2093,9 @@ Each phase lands with a leak-checked fixture for what it frees and an
      another global's container is TUR-E0719. R2: a `match` on the global
      is counted, and its container binders are the place for the arm
      (`ov_csum_binder`), as in `ov_ok` for a `Mode` or `(& Mode)` parameter,
-     so a function that matches `@m` and keeps nothing is a lend. Not yet:
-     a `^thread-local` one (its thread exit would free nothing). Fixtures: `owned-global-sum-container-place`
+     so a function that matches `@m` and keeps nothing is a lend. (A
+     `^thread-local` one was refused until its thread exit could free it;
+     see below.) Fixtures: `owned-global-sum-container-place`
      (leak-checked; the interpreter prints the same),
      `errors/owned-global-sum-container-place-kept`,
      `errors/owned-global-sum-container-place-not-owner`;
@@ -2118,8 +2132,8 @@ Each phase lands with a leak-checked fixture for what it frees and an
      path (once), or what `ov_csum_value_kind` takes, its locals moved; a
      store is checked by `ov_csum_value_why`. R2: `(match (. g f) ...)`
      binds the arm's containers as the place's, and `(f (& (. g f)))` is a
-     lend when `f`'s `&Mode` parameter is. A `^thread-local` struct with a
-     sum leaf is refused: its thread exit frees no sum yet. Two
+     lend when `f`'s `&Mode` parameter is. (A `^thread-local` struct with a
+     sum leaf was refused until its thread exit could free it; below.) Two
      flag-independent gaps found and fixed on the way:
      [struct-field-of-carrier-sum-reads-as-int](../archive/struct-field-of-carrier-sum-reads-as-int.md)
      and
@@ -2129,6 +2143,20 @@ Each phase lands with a leak-checked fixture for what it frees and an
      `errors/owned-global-struct-sum-field-not-owner`,
      `struct-field-carrier-sum-read` (flag off);
      `errors/owned-global-sum-container-set`'s struct is now `^thread-local`.
+   - **A `^thread-local` sum of containers** (built 2026-12-03), a bare
+     global or a struct's sum leaf (in a nested part stored boxed too):
+     its thread exit frees the last value in C, in the thread-local block's
+     destructor (`__tur_tl_block_free`, `emit_owned_csum_exit_free`): a
+     switch on the tag drops each container field by its descriptor through
+     `tur-owned-drop-word` (`owned_csum_exit_desc`), then releases a node --
+     the destructor cannot call back into Turmeric for the
+     `ov_csum_free_named` match, because the thread's block is already off
+     its key. A sum leaf in a boxed part is freed before the box's glue
+     runs. A sum with a container field that has no descriptor stays
+     refused (`ov_csum_exit_ok`). Fixture: `owned-global-thread-local-sums`
+     (leak-checked; flag off it leaks); `errors/owned-global-sum-container-set`
+     now refuses a generic defdata and a struct whose sum also holds a
+     closure in place of the two `^thread-local` cases.
    - **Not taken: a sum whose payload is a container or a closure, as an
      element** (`(Vec (Option (Vec int)))`, a Vec of optional callbacks).
      The global itself and a struct global's field are taken (above): each

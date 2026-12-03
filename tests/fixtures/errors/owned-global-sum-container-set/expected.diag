@@ -1,7 +1,7 @@
 TUR-E0722
-'res' is a global whose value holds a container inside a sum
+'bag' is a global whose value holds a container inside a sum
 'maybe' is a global that holds an optional container
 its initial value is not one it owns
 'shape' is a global of a sum whose constructors hold containers
 'held' is a global that holds a struct with a container in it
-it is `^thread-local` and holds a sum whose constructors hold containers
+a sum that carries a container and is generic or recursive, or also holds a struct or a closure

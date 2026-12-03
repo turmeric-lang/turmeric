@@ -1,0 +1,73 @@
+;; owned-containers-plan P7: a `^thread-local` global of a sum whose
+;; constructors hold containers -- a defdata on the int64 carrier (a node)
+;; or a `(Result C E)` (a by-value tagged struct) -- is a place, and so is a
+;; `^thread-local` struct global with such a sum in a field, in the struct
+;; or in a nested part stored boxed (it holds a closure).  A `set!` frees
+;; what it replaces, and the thread's exit frees the last value: each
+;; constructor's containers, then a node, then the box around it.  The
+;; `set!` of each was refused (TUR-E0722) before.
+(load "stdlib/thread.tur")
+
+(defn slots-new [] : ptr<void>
+  ```c
+  int64_t *p = (int64_t *)calloc(1, sizeof(int64_t)); return (void *)p;
+  ```)
+(defn slot-set [p : ptr<void> v : int] : nil
+  ```c
+  *(int64_t *)p = v;
+  ```)
+(defn slot-get [p : ptr<void>] : int
+  ```c
+  return *(int64_t *)p;
+  ```)
+(defn slots-free [p : ptr<void>] : nil
+  ```c
+  free(p);
+  ```)
+
+(defdata Mode (Idle) (Drag (Vec int) int) (Two (Vec int) (Vec int)))
+(defstruct Hold [m : Mode r : (Result (Vec int) int) n : int])
+(defstruct Box1 [f : (fn [int] int) m : Mode])
+(defstruct Hub [b : Box1 k : int])
+
+(def ^mut ^thread-local mode : Mode (Idle))
+(def ^mut ^thread-local res : (Result (Vec int) int) (Err 0))
+(def ^mut ^thread-local hold : Hold (Hold (Idle) (Err 0) 0))
+(def ^mut ^thread-local hub : Hub (Hub (Box1 (fn [x : int] : int x) (Idle)) 0))
+
+(defn size [m : (& Mode)] : int
+  (match m (Idle) 0 (Drag v k) (+ k (vec-len v)) (Two a b) (+ (vec-len a) (vec-len b))))
+
+(defn work [k : int] : int
+  (let [^mut i 0]
+    (while (< i 3)
+      (set! mode (Two (vec-of k i) (vec-of i)))
+      (set! res (Ok (vec-of k k k)))
+      (set! hold (Hold (Drag (vec-of i) k) (Ok (vec-of 1 2)) i))
+      (set! hub (Hub (Box1 (fn [x : int] : int (+ x k)) (Drag (vec-of k) i)) i))
+      (set! i (+ i 1))))
+  (+ (size (& mode))
+     (match res (Ok v) (vec-len v) (Err e) e)
+     (size (& (. hold m)))
+     (size (& (. (. hub b) m)))))
+
+(defn worker [arg : ptr<void>] : ptr<void>
+  (slot-set arg (work (slot-get arg)))
+  arg)
+
+(defn main [] : int
+  (println (work 1))
+  (let [sa (slots-new)
+        sb (slots-new)]
+    (slot-set sa 5)
+    (slot-set sb 7)
+    (unsafe
+      (let [ta (thread-spawn-fn worker sa)
+            tb (thread-spawn-fn worker sb)]
+        (thread-join ta)
+        (thread-join tb)))
+    (println (slot-get sa))
+    (println (slot-get sb))
+    (slots-free sa)
+    (slots-free sb))
+  0)
