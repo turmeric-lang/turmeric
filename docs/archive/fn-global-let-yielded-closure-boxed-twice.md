@@ -1,8 +1,9 @@
-# A fn-typed global initialised from a block that yields a capturing lambda crashes when called
+# A fn-typed global initialised from a block that yields a capturing lambda crashed when called
 
 **Severity: high (a segfault at the first call, no diagnostic).** Found
 2026-12-01 while checking owned-containers-plan P6's R1 for a place's
-initial value. Independent of `--enable=owned-containers`.
+initial value. Independent of `--enable=owned-containers`. **RESOLVED
+2026-12-03** (see Fix, below).
 
 ## Repro
 
@@ -46,3 +47,20 @@ global's fat cell (`elab_fn_value_to_fat` or the def's own init path in
   is.
 - Or have the def's conversion look through the block to the lambda it
   yields, as the unannotated path already ends up doing.
+
+## Fix
+
+The block's type was not the problem: the `let`, an `if` over one, and a
+call of a function that returns a capturing closure are all typed `boxed`
+already. The def's annotation dropped it -- `elab_def` (src/compiler/elab_fns.c)
+wraps the value in an `EX_ASCRIBE` of the declared type, the thin
+`(fn [int] int)` -- and everything downstream read the ascription: a `^mut`
+global passed it to `elab_fn_value_to_fat` as a thin value (the second box),
+and an immutable one was called as a bare code pointer. The same crash
+followed `(def g : (fn [int] int) (mk 3))` with `mk` returning a capturing
+closure, immutable or not, found 2026-12-03 probing owned-containers-plan P7.
+
+The ascription now keeps `boxed` when the value under it is already a fat
+handle (not for a `cfnptr` annotation). Pinned by
+`tests/fixtures/fn-global-closure-init-boxed` (a call, a `let` and an `if`,
+`^mut` and not; both engines).

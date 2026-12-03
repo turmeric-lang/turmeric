@@ -513,7 +513,9 @@ the flag forced on (a user experiments file enabling it for every fixture):
 - **Found by P6's probes:** an annotated fn-typed global initialised from a
   `let` that yields a capturing lambda segfaults at its first call, with or
   without the flag
-  ([fn-global-let-yielded-closure-boxed-twice](../reported/fn-global-let-yielded-closure-boxed-twice.md)).
+  ([fn-global-let-yielded-closure-boxed-twice](../archive/fn-global-let-yielded-closure-boxed-twice.md);
+  fixed 2026-12-03, with the same crash for a call that returns a closure:
+  the def's ascription dropped `boxed`).
 - **Found by P5's probes, fixed the same day:** a block whose last item is an
   inner local's drop glue had that drop taken for its value, so an outer
   `Vec` local returned from under an inner one was dropped anyway -- a

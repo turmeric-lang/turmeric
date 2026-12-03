@@ -17688,6 +17688,15 @@ Expr *elab_def(Elab *e, const Form *call) {
             (src_kind == TY_INT || src_kind == TY_PTR_VOID)) {
             asc->type.as.fn.boxed = true;
         }
+        /* fn-global-let-yielded-closure-boxed-twice: a value that is already
+         * a fat handle -- a call of a function returning a capturing closure,
+         * a block or a branch yielding one -- keeps `boxed` under a thin
+         * annotation.  Dropped, the global was typed a bare code pointer: a
+         * `^mut` one wrapped the handle in a second box (its shim then jumped
+         * into the env), and an immutable one was called as code. */
+        if (declared_type->kind == TY_FN && !declared_type->as.fn.cfnptr &&
+            init->type.kind == TY_FN && init->type.as.fn.boxed)
+            asc->type.as.fn.boxed = true;
         init = asc;
     }
 
