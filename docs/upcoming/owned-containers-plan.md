@@ -696,6 +696,17 @@ the flag forced on (a user experiments file enabling it for every fixture):
   `bare-nullary-ctor-arg-under-tyvar-param`,
   `errors/owned-global-cstruct-sum-not-owner`,
   `errors/owned-global-cstruct-sum-kept`.
+- **A sum's struct of closures, a `^thread-local` one, and containers of
+  `any` (2026-12-03): no corpus fixture refused TUR-E0722 any more.**
+  Suite forced on: no failure outside the 23 but codegen snapshots, and
+  `r7rs-threads-stress` (its shared `(Map int any)`) passes now. The
+  leak-check gate forced on: 433 pass, 25 known, the same 8 refused (P6's
+  closure fixtures: a `^fat` closure moved by a consuming parameter,
+  TUR-E0005, or a closure global's R1, TUR-E0719 -- none TUR-E0722), no
+  ASan error. Flag off: 4606
+  passed, 0 failed. New fixtures: `owned-global-closure-struct-sums`,
+  `owned-global-thread-local-cstruct-sums`, `owned-global-any-containers`
+  (the last two leak-checked), `errors/owned-global-closure-struct-sum-kept`.
 - **Found by P6's probes:** an annotated fn-typed global initialised from a
   `let` that yields a capturing lambda segfaults at its first call, with or
   without the flag
