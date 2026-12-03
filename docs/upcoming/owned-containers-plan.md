@@ -503,8 +503,9 @@ the flag forced on (a user experiments file enabling it for every fixture):
 - **With an `(Option Pos)` field (2026-12-03): the same 18 refused.** A
   struct global with an optional struct beside its containers is a place,
   and its `set!` frees the old payload box. Suite forced on: 4533 passed,
-  the same 23 failed. Flag off: 4556 passed, 0 failed. New fixture:
-  `owned-global-struct-option` (leak-checked, compiled only).
+  the same 23 failed. The leak-check gate forced on: 409 pass, 25 known,
+  the same 8 refused, no ASan error. Flag off: 4556 passed, 0 failed. New
+  fixture: `owned-global-struct-option` (leak-checked, compiled only).
   `errors/owned-global-container-set`'s struct case says what is still
   refused. Found on the way: a local whose option a `set!` took, read again
   after a later `set!`, read the freed box (q2 of the probes) -- the reason
