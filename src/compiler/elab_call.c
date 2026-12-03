@@ -1966,6 +1966,22 @@ static bool ng_bare_nullary_ctor(const Expr *arg) {
     return arg->type.kind == TY_ADT && arg->type.as.adt_.def == c->adt;
 }
 
+/* bare-nullary-ctor-arg-under-tyvar-param-refused, the `let`-bound twin: a
+ * local whose initializer is such a constructor and whose type is still the
+ * bare sum -- the `__tur_sx__` that `(vec-set! v 0 (None))` binds before its
+ * `vec-set-o!` call.  NULL when `arg` is not one. */
+static Binding *ng_bare_nullary_local(const Expr *arg) {
+    if (!arg || arg->kind != EX_VAR) return NULL;
+    Binding *vb = arg->as.var.binding;
+    if (!vb || vb->is_global || vb->is_param || !vb->let_init) return NULL;
+    const Expr *li = vb->let_init;
+    if (!ng_bare_nullary_ctor(li)) return NULL;
+    if (vb->type.kind != TY_ADT || vb->type.as.adt_.def != li->as.call_.ctor->adt ||
+        arg->type.kind != TY_ADT || arg->type.as.adt_.def != li->as.call_.ctor->adt)
+        return NULL;
+    return vb;
+}
+
 /* nullary-generic-call-under-tyvar-expectation / M7: is `name` a type
  * variable quantified by the ENCLOSING signature?  Inside a generic body a
  * tyvar of that name in an argument's type is the body's own abstract `A`,
@@ -11144,6 +11160,24 @@ static Expr *elab_call_fn_inner(Elab *e, const Form *call, Binding *fn_binding) 
                                                       type_bindings, n_type_bindings);
                     if (inst.kind == TY_APP && !call_type_has_named_tyvar(&inst) &&
                         type_adt_app_def(&inst) == args[i]->as.call_.ctor->adt) {
+                        args[i]->type = inst;
+                        arg_ok = true;
+                    }
+                } else if (!arg_ok &&
+                           (expected_full->kind == TY_TYVAR || expected_full->kind == TY_APP) &&
+                           ng_bare_nullary_local(args[i])) {
+                    /* ...bound by a `let` first, as `vec-set!`'s macro binds
+                     * its value: the local, its initializer and this use take
+                     * the application together, so the local is built at it. */
+                    Binding *vb = ng_bare_nullary_local(args[i]);
+                    Type inst = call_instantiate_type(e, expected_full,
+                                                      type_bindings, n_type_bindings);
+                    if (inst.kind == TY_APP && !call_type_has_named_tyvar(&inst) &&
+                        type_adt_app_def(&inst) == vb->let_init->as.call_.ctor->adt) {
+                        inst.copy_kind = vb->type.copy_kind;
+                        inst.substruct = vb->type.substruct;
+                        vb->type = inst;
+                        vb->let_init->type = inst;
                         args[i]->type = inst;
                         arg_ok = true;
                     }

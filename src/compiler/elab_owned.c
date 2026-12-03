@@ -3386,6 +3386,18 @@ static bool ov_arg_lends_fn(const Expr *x, uint32_t i) {
            FN_ARG_FLAG(ft->as.fn, i, FA_BORROW);
 }
 
+/* P7: does the `match` `m` only lend its scrutinee, a glued sum -- `(Option
+ * Pos)` read out of a container?  Its binders are copies (a pointer-box
+ * slot's binder copies the struct out of the box, and the rest are scalars),
+ * so the arms keep nothing of it, unless an arm binds the whole scrutinee. */
+static bool ov_match_lends_glued(const Expr *m) {
+    if (!m || m->kind != EX_MATCH || !m->as.match_.scrutinee) return false;
+    if (!ov_glued_sum(&m->as.match_.scrutinee->type)) return false;
+    for (uint32_t i = 0; i < m->as.match_.n_arms; i++)
+        if (m->as.match_.arms[i].pattern.is_var) return false;
+    return true;
+}
+
 typedef struct { OvWalk *g; bool ok; } OvGVisit;
 static bool ov_g_visit(const Expr *c, void *ud);
 
@@ -3448,6 +3460,16 @@ static bool ov_g_ok(OvWalk *g, const Expr *x, bool value_free) {
         case EX_WHILE:
             return ov_g_ok(g, x->as.while_.cond, true) &&
                    ov_g_ok(g, x->as.while_.body, true);
+        case EX_MATCH: {
+            /* P7: matching a borrowed glued sum copies its payload out. */
+            bool lend = ov_is_v_var(g, x->as.match_.scrutinee) && ov_match_lends_glued(x);
+            if (!ov_g_ok(g, x->as.match_.scrutinee, lend)) return false;
+            for (uint32_t i = 0; i < x->as.match_.n_arms; i++)
+                if (!ov_g_ok(g, x->as.match_.arms[i].guard, true) ||
+                    !ov_g_ok(g, x->as.match_.arms[i].body, value_free))
+                    return false;
+            return true;
+        }
         case EX_CALL: {
             if (x->as.call_.fn_expr && !ov_g_ok(g, x->as.call_.fn_expr, false))
                 return false;
@@ -3824,7 +3846,11 @@ static bool ov_r2(const Expr *x, OvPos pos) {
                    ov_r2(x->as.if_.then_, pos) &&
                    ov_r2(x->as.if_.else_or_null, pos);
         case EX_MATCH:
-            if (!ov_r2(x->as.match_.scrutinee, OVP_KEEP)) return false;
+            /* P7: a match on a read of a glued sum lends the read. */
+            if (!ov_r2(x->as.match_.scrutinee,
+                       ov_match_lends_glued(x) && ov_borrow_value(x->as.match_.scrutinee)
+                           ? OVP_FREE : OVP_KEEP))
+                return false;
             for (uint32_t i = 0; i < x->as.match_.n_arms; i++)
                 if (!ov_r2(x->as.match_.arms[i].guard, OVP_KEEP) ||
                     !ov_r2(x->as.match_.arms[i].body, pos))

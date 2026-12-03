@@ -1,8 +1,10 @@
 # The interpreter loses an `any` value's tag through a MutableMap
 
-**Severity: low (`tur --interpret` panics on a program the compiled path
-runs).** Flag-independent, interpreter only. Filed 2026-12-03, executing
-owned-containers-plan P7.
+**Severity: medium (`tur --interpret` reads a struct value back wrong, and
+panics on a sum or an `any` value the compiled path runs).**
+Flag-independent, interpreter only. Filed 2026-12-03, executing
+owned-containers-plan P7; widened the same day (a struct or a sum value,
+not only `any`).
 
 ## Repro
 
@@ -24,6 +26,25 @@ panic at mm.tur:5: cast: any holds int, not float
 
 A `(MutableMap int float)` reads back 3.75 on both engines; only an `any`
 value loses its tag.
+
+It is not only `any`. Any value the interpreter does not hold as an int
+word loses itself the same way -- found matching a `(MutableMap int (Option
+Pos))` read for owned-containers-plan P7:
+
+```turmeric
+(defstruct Pos [x : int y : int])
+(defn main [] : int
+  (let [m (mutmap-new)]
+    (mutmap-set! m (hash 1) 1 (Pos 3 4))
+    (println (. (mutmap-get m (hash 1) 1) y)))      ; compiled 4, --interpret 2
+  (let [m (mutmap-new)]
+    (mutmap-set! m (hash 1) 1 (Some 5))
+    (println (match (mutmap-get m (hash 1) 1)       ; compiled 5, --interpret
+               (Some p) p (None) -1)))              ; "match: no arm matched"
+  0)
+```
+
+The struct case is a silent wrong answer. A float value reads back right.
 
 ## Root cause
 

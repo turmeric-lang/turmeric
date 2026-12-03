@@ -2,7 +2,9 @@
 ;; parametric sum, `(None)`, handed to a parameter typed by a bare type
 ;; variable was built at the bare sum and refused ("expected (Option int),
 ;; got Option"), where `(none)` and `(Some 3)` passed.  It takes the
-;; application its siblings ground the parameter to, before it or after it.
+;; application its siblings ground the parameter to, before it or after it,
+;; and so does one a `let` binds first -- `(vec-set! v 1 (None))`, whose
+;; macro binds the value before its `vec-set-o!` call.
 
 (defdata Slot [A] (Full A) (Empty))
 (defstruct Pos [x : int y : int])
@@ -44,4 +46,15 @@
              (None)   41))
   (println (slot-or (keep (Full 3) (Empty)) 42))
   (println (slot-or (keep (Empty) (Full 4)) 43))
+  ;; bound by a `let` first (vec-set!'s macro): 7 + 100, then 6
+  (let [v : (Vec (Option int)) (vec-new)]
+    (vec-push! v (Some 7))
+    (vec-push! v (Some 8))
+    (vec-set! v 1 (None))
+    (println (+ (match (vec-get v 0) (Some n) n (None) 0)
+                (match (vec-get v 1) (Some n) n (None) 100))))
+  (let [w : (Vec (Slot Pos)) (vec-new)]
+    (vec-push! w (Full (Pos 1 2)))
+    (vec-set! w 0 (Empty))
+    (println (. (slot-or (vec-get w 0) (Pos 6 5)) x)))
   0)

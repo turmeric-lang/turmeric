@@ -1742,6 +1742,29 @@ Each phase lands with a leak-checked fixture for what it frees and an
      a `[A]` function may be specialized to an element with an owner.
      Fixture: `owned-open-element-containers` (leak-checked, the same output
      on all three engines and flag off).
+   - **A `match` on a glued element's read** (built 2026-12-03): under the
+     flag, `(match (vec-get v i) (Some p) ...)` over a `(Vec (Option Pos))`
+     was refused (TUR-E0720) -- R2 took a `match`'s scrutinee as a keep, so
+     the read could neither be matched directly nor through a `let`. A
+     glued sum's binders are copies (a pointer-box slot's binder copies the
+     struct out of the box; the rest are scalars), so a `match` with no arm
+     that binds the whole scrutinee only lends it (`ov_match_lends_glued`,
+     in `ov_r2` and in the `let` walk `ov_g_ok`); the order walk still
+     refuses a `let`-bound read matched after `vec-set!` replaced its
+     element. **Found on the way, flag-independent:** `(vec-set! v 0
+     (None))` on a `(Vec (Option int))` was refused ("vec-set-o! arg 3:
+     expected (Option int), got Option"): `vec-set!`'s macro binds the value
+     in a `let` first, so the bare `(None)` reached the type-variable
+     parameter as a local, which the bare-nullary grounding
+     (`ng_bare_nullary_ctor`) did not look through. A `let`-bound one is
+     grounded now too -- the local, its initializer and the use
+     (`ng_bare_nullary_local`). And `tur --interpret` reads a
+     `MutableMap`'s struct or sum value back wrong
+     ([mutmap-any-value-tag-lost-in-interpreter](../reported/mutmap-any-value-tag-lost-in-interpreter.md),
+     widened). Fixtures: `owned-glued-sum-read-matched` (leak-checked, the
+     same output on all three engines and flag off),
+     `errors/owned-glued-sum-read-kept`, and `bare-nullary-ctor-arg-under-tyvar-param`'s
+     `vec-set!` cases.
    - **Sums of scalars** (built 2026-12-02): an `Option`, a `Result` or a
      `defdata` whose payloads are all scalars -- `(Option int)`,
      `(Result int cstr)`, `(defdata Shape (Circle [r : float]) ...)` -- is

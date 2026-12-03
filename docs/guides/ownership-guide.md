@@ -174,6 +174,14 @@ so far:
     borrows (it may not be kept, or used after `map-free` of its map).
   - **Explicit frees.** `(map-free m)`, `(set-free s)` and `(mutmap-free mm)`
     consume the local, as `vec-free` does.
+- **A `match` on an element read copies its payload out.** Over a container
+  of a sum whose payload is a plain struct -- `(Vec (Option Pos))`, `(Vec
+  (Result Pos cstr))` -- `(match (vec-get v i) (Some p) ...)` copies `p` out
+  of the element, so the arms may keep `p`, directly or through a `let` of
+  the read. The read itself is still a borrow: an arm that binds the whole
+  scrutinee, `(match (vec-get v i) o ...)`, may not keep `o`, and a
+  `let`-bound read may not be matched after `vec-set!` replaced its element
+  (TUR-E0720).
 - **A struct local drops the containers it was built with.** `(let [b (Bag
   (vec-new) (set-new) 0)] ...)` frees `b`'s `Vec` and `Set` at scope exit when
   the body only reads those fields and lends them, as it would lend the
