@@ -1,0 +1,68 @@
+;; owned-containers-plan P7: a global that is an optional container --
+;; `(Option (Vec int))`, carried as the Vec's pointer or 0 -- owns the Vec.
+;; A `set!` frees the one it replaces; one an arm of a `match` is using when
+;; a call reassigns the global is parked until the match is done.
+(def ^mut path : (Option (Vec int)) None)
+(def ^mut cbs : (Option (Vec (fn [int] int))) None)
+
+(defn plen [] : int
+  (match path
+    (Some v) (vec-len v)
+    (None)   -1))
+
+(defn add! [x : int] : int
+  (match path
+    (Some v) (do (vec-push! v x) 0)
+    (None)   (do (set! path (Some (vec-of x))) 0)))
+
+(defn reset! [] : int
+  (do (set! path None)
+      0))
+
+(defn len-across-reset [] : int
+  (match path
+    (Some v) (let [a (vec-len v)]
+               (reset!)
+               (+ a (vec-len v)))
+    (None)   0))
+
+(defn sum-path [p : (Option (Vec int))] : int
+  (match p
+    (Some v) (vec-get v 0)
+    (None)   0))
+
+(defn has [] : int
+  (if (some? path) 1 0))
+
+(defn run-cbs [x : int] : int
+  (match cbs
+    (Some fs) ((vec-get fs 0) x)
+    (None)    -1))
+
+(defn main [] : int
+  (println (plen))
+  (add! 1)
+  (add! 2)
+  (println (plen))
+  (set! path (Some (vec-of 7 8 9)))
+  (println (plen))
+  (println (sum-path path))
+  (println (len-across-reset))
+  (println (plen))
+  (let [mine (vec-new)]
+    (vec-push! mine 40)
+    (vec-push! mine 2)
+    (set! path (Some mine)))
+  (println (plen))
+  (let [k 5]
+    (set! cbs (Some (vec-of (fn [n : int] : int (+ n k)))))
+    (println (run-cbs 10))
+    (set! cbs (Some (vec-of (fn [n : int] : int (* n k)))))
+    (println (run-cbs 10)))
+  (set! cbs None)
+  (println (run-cbs 10))
+  (println (has))
+  (set! path None)
+  (println (plen))
+  (println (has))
+  0)

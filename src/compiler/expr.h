@@ -1053,6 +1053,11 @@ struct Binding {
      * may keep or free it (owned_vec_infer_masks, elab_owned.c).  A caller's
      * fresh Vec local passed there stays its own to drop at scope exit. */
     uint32_t            owned_vec_nonretain_mask;
+    /* owned-containers-plan P7: the same, with a generic body's `match`
+     * binder of a type-variable payload taken for the parameter itself (for
+     * an `(Option (Vec int))` argument the payload is the container, not a
+     * copy).  A call that hands such an argument in reads this mask. */
+    uint32_t            owned_payload_nonretain_mask;
     /* owned-containers-plan: bit i set when parameter i is declared `^own`. */
     uint32_t            own_param_mask;
     /* owned-containers-plan R1: every value this function returns is a

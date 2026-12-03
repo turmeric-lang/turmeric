@@ -1,5 +1,7 @@
 TUR-E0722
-'maybe' is a global whose value holds a container inside a sum
+'res' is a global whose value holds a container inside a sum
+'maybe' is a global that holds an optional container
+its initial value is not one it owns
 'shape' is a global whose value holds a container inside a sum
 'held' is a global that holds a struct with a container in it
 a sum that carries a container

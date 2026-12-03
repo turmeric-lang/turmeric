@@ -4,7 +4,11 @@
 ;; the Vec the `set!` replaces; the flag refuses the reassignment instead
 ;; (TUR-E0722):
 ;;
-;;   maybe -- an `(Option (Vec int))`
+;;   res   -- a `(Result (Vec int) int)`
+;;   maybe -- an `(Option (Vec int))` that starts from another global's Vec:
+;;            such a global frees the container a `set!` replaces only when
+;;            it owns its initial value (`None`, or `(Some C)` of a fresh
+;;            container), and this one does not
 ;;   shape -- a defdata with a Vec in a constructor (a node: its value is a
 ;;            pointer word)
 ;;   held  -- a struct whose field is such a defdata, which the struct
@@ -14,16 +18,20 @@
 ;;
 ;; Change the container in place instead, through a `match` on the global.
 ;; A sum or a field that reaches no container (an enum, an `(Option int)`)
-;; is not refused.
+;; is not refused, and neither is an `(Option (Vec int))` that owns its
+;; initial value (fixture owned-global-option-container).
 
 (defdata Shape (Poly (Vec int)) (Dot))
 (defstruct Held [items : (Vec int) sh : Shape])
 
-(def ^mut maybe : (Option (Vec int)) (Some (:: (vec-new) (Vec int))))
+(def keep : (Vec int) (vec-new))
+(def ^mut res : (Result (Vec int) int) (Err 0))
+(def ^mut maybe : (Option (Vec int)) (Some keep))
 (def ^mut shape : Shape (Dot))
 (def ^mut held : Held (Held (vec-new) (Dot)))
 
 (defn main [] : int
+  (set! res (Ok (:: (vec-new) (Vec int))))
   (set! maybe (:: (None) (Option (Vec int))))
   (set! shape (Poly (vec-new)))
   (set! held (Held (vec-new) (Poly (vec-new))))

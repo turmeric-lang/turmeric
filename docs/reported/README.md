@@ -34,6 +34,12 @@ sentence above does not cover them. If you touch this file, check
 `ls docs/reported/` against it -- an index that silently omits a quarter of the
 directory is worse for triage than no index.
 
+## Found executing owned-containers-plan P7, an optional-container global (filed 2026-12-03)
+
+| Report | Severity | One line |
+| --- | --- | --- |
+| [set-bang-of-local-with-open-type-refused](set-bang-of-local-with-open-type-refused.md) | low (a refusal) | `(let [v (vec-new)] (set! cur v))` -- a local whose type keeps the open variable of `(vec-new)` -- is refused by `set!` (`(Vec A)` vs `(Vec int)`), though the constructor inline or an ascription is accepted. Flag-independent, both engines. |
+
 ## Found executing owned-containers-plan P7, a nested optional struct (filed 2026-12-03)
 
 | Report | Severity | One line |

@@ -2591,6 +2591,7 @@ void elab_owned_box_takes_env(Expr *a);
  * order), and the counted `let` a stdlib macro wrote over one. */
 void elab_owned_note_container_set(Binding *g, Span at);
 Form *elab_owned_place_rewrite_let(Elab *e, Form *let_form);
+Form *elab_owned_place_rewrite_match(Elab *e, Form *m);
 extern const Form *g_ov_place_tail_form;
 extern const Binding *g_ov_place_set_target;
 void owned_vec_infer_masks(Binding *b, Binding *const *params, uint32_t n_params,

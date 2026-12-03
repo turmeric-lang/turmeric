@@ -3993,6 +3993,17 @@ Expr *elab_match(Elab *e, const Form *call) {
                   "match requires a scrutinee: (match scrutinee pattern body ...)");
         return NULL;
     }
+    /* owned-containers-plan P7: a match on an optional container place is
+     * counted while it runs (elab_owned_place_rewrite_match). */
+    if (g_opt_owned_containers) {
+        Form *rw = elab_owned_place_rewrite_match(e, (Form *)call);
+        if (rw) {
+            const Form *saved = elab_owned_place_skip_set(call);
+            Expr *r = elab_form(e, rw);
+            (void)elab_owned_place_skip_set(saved);
+            return r;
+        }
+    }
     /* Sum-types plan T6: optional `^non-exhaustive` opt-out marker.
      * Placed immediately after `match`, before the scrutinee:
      *   (match ^non-exhaustive scrutinee (Left l) ... )

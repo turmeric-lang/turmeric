@@ -314,11 +314,27 @@ so far:
   it. A getter, `(defn selected [] : (Option Pos) sel)`, reads it the same
   way: `(match (selected) ...)` and `(show (selected))` are fine,
   `(let [s (selected)] ...)` is TUR-E0720 once `sel` is reassigned.
+- **A `^mut` global may be an optional container** -- `(def ^mut path :
+  (Option (Vec int)) None)`, carried as the `Vec`'s pointer or 0 -- and a
+  `set!` frees the container it replaces, with what it holds (closures
+  included: `(Option (Vec (fn [int] int)))`). Its new value is `None`,
+  `(Some C)` of a fresh container or of a local (which it moves), or a
+  local option (moved); another global's, or a parameter's, is TUR-E0719.
+  Read it with a `match`, `(match path (Some v) (vec-len v) (None) 0)`:
+  the arm's `v` is the global's own container, so push into it and read it
+  there, or lend it to a function that only reads it -- binding it by `let`,
+  returning it, storing it, or putting it back with `(set! path (Some v))`
+  is TUR-E0720. A call in an arm that reassigns the global leaves `v`
+  alive until the `match` is done; the container is freed then. `some?`
+  and `none?` only look at the global, but `unwrap`, `unwrap-or` and
+  `option-map` hand its container out, so once it is reassigned they are
+  refused it (TUR-E0720) -- `match` it instead.
 - **A global owns only an initial value nothing else holds.** Start it
   from a constructor, a fresh container, `(rc/of ...)`, or a call of a
   function that builds one -- not from another global's option or
   container: `(def ^mut sel : (Option Pos) other-sel)` would share a box
-  `other-sel` still holds, so its `set!` is TUR-E0722.
+  `other-sel` still holds, and `(Some keep)` a `Vec` the global `keep`
+  holds, so their `set!` is TUR-E0722.
 - **A `^thread-local` global's last value is freed when its thread exits**,
   containers included.
 - **Some globals that hold a container cannot be reassigned yet.** A struct
@@ -328,7 +344,8 @@ so far:
   container, such as an `Option` of a `Vec` -- an `Option` of an `int` or
   of a plain struct is freed; a `Set` element or `Map` key that owns
   something -- a plain struct is freed), or a sum that carries a container
-  (an `(Option (Vec int))`, a defdata with a `Vec` in a constructor) is not
+  (a defdata with a `Vec` in a constructor, a `(Result (Vec int) E)`, an
+  `(Option (Vec int))` struct field) is not
   freed when a `set!` replaces it, so for now the flag refuses the `set!`
   (TUR-E0722) rather than leak it. Change the container in place (`vec-push!`,
   `vec-set!`, `mutmap-set!`, ...). The rest of phase P7 of the plan lifts
