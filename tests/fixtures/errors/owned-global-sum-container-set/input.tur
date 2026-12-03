@@ -4,9 +4,11 @@
 ;; the Vec the `set!` replaces; the flag refuses the reassignment instead
 ;; (TUR-E0722):
 ;;
-;;   bag   -- a recursive generic defdata with a Vec in a constructor (a
-;;            generic one that flows by value is a place, fixture
-;;            owned-global-generic-sums)
+;;   nest  -- a generic defdata that holds itself at another type (polymorphic
+;;            recursion, `(Nest (Vec A))` in a `(Nest A)`), whose nodes no one
+;;            table describes (a generic one that flows by value is a place,
+;;            fixture owned-global-generic-sums, and so is one that holds
+;;            itself at its own type, fixture owned-global-generic-recursive-sums)
 ;;   maybe -- an `(Option (Vec int))` that starts from another global's Vec:
 ;;            such a global frees the container a `set!` replaces only when
 ;;            it owns its initial value (`None`, or `(Some C)` of a fresh
@@ -34,20 +36,20 @@
 
 (defdata Shape (Poly (Vec int)) (Dot))
 (defdata Chain (Link (Vec int) Chain) (End))
-(defdata Bag [A] (Full (Vec A) (Bag A)) (Empty))
+(defdata Nest [A] (NCons A (Nest (Vec A))) (NNil))
 (defstruct Pocket [items : (Vec int) o : (Option (Vec int))])
 (defdata Kit (Has (Vec int) Pocket) (Bare))
 (defstruct Held [items : (Vec int) kit : Kit])
 
 (def keep : (Vec int) (vec-new))
-(def ^mut bag : (Bag int) (Empty))
+(def ^mut nest : (Nest (Vec int)) (NNil))
 (def ^mut maybe : (Option (Vec int)) (Some keep))
 (def ^mut shape : Shape (Poly keep))
 (def ^mut chain : Chain (Link keep (End)))
 (def ^mut held : Held (Held (vec-new) (Bare)))
 
 (defn main [] : int
-  (set! bag (Full (vec-of 1) (Empty)))
+  (set! nest (NCons (vec-of 1) (NNil)))
   (set! maybe (:: (None) (Option (Vec int))))
   (set! shape (Poly (vec-new)))
   (set! chain (End))

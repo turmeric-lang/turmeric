@@ -1018,6 +1018,8 @@ char *emit_localowned_drop_call(Type t, const char *lv);
  * stdlib/vec.tur's tur-owned-sum-walk frees a deep sum place's nodes by. */
 bool owned_dsum_walkable(const struct AdtDef *d);
 void emit_owned_dsum_table(Buf *out, const struct AdtDef *d, int depth);
+bool owned_dsum_type_walkable(const Type *t);
+void emit_owned_dsum_type_table(Buf *out, const Type *t);
 bool emit_own_match_discharges(EmitCtx *ctx, const Expr *m);
 int  emit_own_arm_field_discharge(EmitCtx *ctx, const Expr *m,
                                   const struct MatchArm *arm, uint32_t fi);

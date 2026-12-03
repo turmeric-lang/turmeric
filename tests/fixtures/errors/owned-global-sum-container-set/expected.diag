@@ -1,5 +1,5 @@
 TUR-E0722
-'bag' is a global whose value holds a container inside a sum
+'nest' is a global whose value holds a container inside a sum
 'maybe' is a global that holds an optional container
 its initial value is not one it owns
 'shape' is a global of a sum whose constructors hold containers

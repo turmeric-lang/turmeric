@@ -1,0 +1,89 @@
+;; owned-containers-plan P7 (--enable=owned-containers): a `^mut` global of a
+;; generic defdata that holds itself at its own type -- `(Stk (Vec int))`,
+;; `(Tree (Vec int))`, `(Bag int)` of `(Full (Vec A) (Bag A))` -- is a deep
+;; sum place, as a non-generic one is (fixture owned-global-recursive-sums).
+;; Its nodes are its instance's monomorph, so the walk that frees them on a
+;; `set!` follows a table of that instance: `T` is `(Vec int)` there, a
+;; `(Map int int)`, or another def's recursive sum, `L`, which the walk
+;; frees by L's own table.  A push, a pop and a replace each free exactly
+;; what the new value lets go of.  Each of these globals' `set!` was refused
+;; (TUR-E0722) before.
+(defdata Stk [T] (Push T (Stk T)) (Empty))
+(defdata Tree [T] (Node T (Tree T) (Tree T)) (Leaf))
+(defdata Bag [A] (Full (Vec A) (Bag A)) (Nothing))
+(defdata L (Cons (Vec int) L) (Nil))
+
+(def ^mut stack : (Stk (Vec int)) (Empty))
+(def ^mut tree : (Tree (Vec int)) (Leaf))
+(def ^mut bag : (Bag int) (Nothing))
+(def ^mut lists : (Stk L) (Empty))
+(def ^mut maps : (Stk (Map int int)) (Empty))
+
+(defn depth [s : (& (Stk (Vec int)))] : int
+  (match s
+    (Push v r) (+ 1 (depth (& r)))
+    (Empty)    0))
+
+(defn size [t : (& (Tree (Vec int)))] : int
+  (match t
+    (Node v l r) (+ (vec-len v) (+ (size (& l)) (size (& r))))
+    (Leaf)       0))
+
+;; A function that builds a new tree on every path: its result is fresh.
+(defn grow [n : int] : (Tree (Vec int))
+  (if (= n 0)
+    (Leaf)
+    (Node (vec-of n n) (grow (- n 1)) (Leaf))))
+
+(defn llen [l : (& L)] : int
+  (match l
+    (Cons v r) (+ (vec-len v) (llen (& r)))
+    (Nil)      0))
+
+(defn lsum [s : (& (Stk L))] : int
+  (match s
+    (Push l r) (+ (llen (& l)) (lsum (& r)))
+    (Empty)    0))
+
+(defn bag-total [b : (& (Bag int))] : int
+  (match b
+    (Full v r) (+ (vec-len v) (bag-total (& r)))
+    (Nothing)  0))
+
+(defn main [] : int
+  ;; push, push two deep, pop, replace
+  (set! stack (Push (vec-of 1 2) stack))
+  (set! stack (Push (:: (vec-new) (Vec int)) (Push (vec-of 3) stack)))
+  (println (depth (& stack)))
+  (set! stack (match stack (Push v r) r (Empty) (Empty)))
+  (println (depth (& stack)))
+  (set! stack (Empty))
+  (println (depth (& stack)))
+  ;; a tree: grow under the old one, take a subtree, rebuild
+  (set! tree (Node (vec-of 1 2) (Leaf) (Leaf)))
+  (set! tree (Node (vec-of 3) tree (Leaf)))
+  (println (size (& tree)))
+  (set! tree (match tree (Node v l r) l (Leaf) (Leaf)))
+  (println (size (& tree)))
+  (set! tree (grow 3))
+  (println (size (& tree)))
+  (set! tree (Leaf))
+  (println (size (& tree)))
+  ;; a generic one whose field is (Vec A)
+  (set! bag (Full (vec-of 1 2 3) bag))
+  (set! bag (Full (vec-of 4) bag))
+  (println (bag-total (& bag)))
+  (set! bag (Nothing))
+  ;; a stack of another def's recursive sums
+  (set! lists (Push (Cons (vec-of 1 2) (Nil)) lists))
+  (set! lists (Push (Cons (vec-of 3) (Cons (vec-of 4 5) (Nil))) lists))
+  (println (lsum (& lists)))
+  (set! lists (match lists (Push l r) r (Empty) (Empty)))
+  (println (lsum (& lists)))
+  (set! lists (Empty))
+  ;; a stack of persistent maps
+  (set! maps (Push (map-assoc (:: (map-new) (Map int int)) 1 2) maps))
+  (set! maps (Push (:: (map-new) (Map int int)) maps))
+  (println (match maps (Push m r) (map-count m) (Empty) -1))
+  (set! maps (Empty))
+  0)

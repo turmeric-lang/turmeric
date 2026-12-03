@@ -2433,12 +2433,42 @@ Each phase lands with a leak-checked fixture for what it frees and an
      drop-glued struct (a struct holding a closure) is not a node: such a
      def is refused, and `ov_csum_def`'s "another sum in a field" refusal
      leaves it to `drop_inner_def`, as before. Still refused (TUR-E0722): a
-     recursive sum that holds a closure, a generic one (`(List (Vec
-     int))`), one in a struct's field, and one started from another
-     global's container (`(Link keep (End))`, fixture
+     recursive sum that holds a closure, one in a struct's field, and one
+     started from another global's container (`(Link keep (End))`, fixture
      `errors/owned-global-sum-container-set`). Fixtures:
      `owned-global-recursive-sums` (leak-checked; the interpreter and the
      JIT print the same) and `errors/owned-global-recursive-sum-not-owner`.
+   - **A generic recursive sum of containers** (built 2026-12-03): `(def
+     ^mut stack : (Stk (Vec int)) (Empty))` of `(defdata Stk [T] (Push T
+     (Stk T)) (Empty))`, a `(Tree (Vec int))`, a `(Bag int)` of `(Full (Vec
+     A) (Bag A))`, a `(Stk (Map int int))`, and a `(Stk L)` of the
+     non-generic `L` above. Such an application is on the int64 carrier
+     (not `adt_app_is_byvalue_product`), and its node is the instance's
+     monomorph, `tur_adt_Stk__Vec__int`, laid out word for word as the
+     def's own. `ov_dsum_def` now takes it (`ov_dsum_gen_head`): each
+     field's code comes from its `full_type` with the type arguments put in
+     (`ov_dsum_gen_code`) -- the instance's own type is SELF, by
+     `type_eq`, so a field of another application of the def (polymorphic
+     recursion, `(Nest (Vec A))` in a `(Nest A)`) is no node of this table
+     and refused; a container its descriptor; a non-generic deep sum the
+     other table (-6). The backend emits the table at the monomorph's C name
+     (`emit_owned_dsum_type_table`, `type_register_adt_app`), in the
+     `set!`'s walk and at a `^thread-local` one's thread exit. R1 reads a
+     generic constructor's argument by the value under its erasing
+     ascription. The rest -- R2, the lend, the rebuild -- is the
+     non-generic place's. Still refused (TUR-E0722): polymorphic recursion,
+     a generic node that holds another generic one's nodes (`(Stk (Stk (Vec
+     int)))`), and a closure or a struct in one. Fixtures:
+     `owned-global-generic-recursive-sums` (leak-checked; the interpreter
+     and the JIT print the same), and generic cases in
+     `errors/owned-global-recursive-sum-not-owner` and
+     `errors/owned-global-sum-container-set` (whose `bag` -- `(Bag int)` --
+     was refused before and is taken now; `nest` replaces it). **Found on
+     the way:** `(set! s (Push (vec-new) s))` and `(set! o (Some
+     (vec-new)))` are refused flag-independently
+     ([set-bang-nested-open-constructor-refused](../reported/set-bang-nested-open-constructor-refused.md));
+     the flag's `(:: v T)` rewrite hides it in the compiled program, not
+     under `--interpret`.
      **Found and fixed on the way, flag-independent:** a global of a
      recursive defdata that holds a Vec, passed by value to a function that
      consumes it, emitted `tur_adt_L x = <int64>` -- a C compile error. The

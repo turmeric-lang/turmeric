@@ -34,6 +34,12 @@ sentence above does not cover them. If you touch this file, check
 `ls docs/reported/` against it -- an index that silently omits a quarter of the
 directory is worse for triage than no index.
 
+## Found executing owned-containers-plan P7, a generic recursive sum global (filed 2026-12-03)
+
+| Report | Severity | One line |
+| --- | --- | --- |
+| [set-bang-nested-open-constructor-refused](set-bang-nested-open-constructor-refused.md) | low (spurious type error) | `(set! o (Some (vec-new)))` into an `(Option (Vec int))`, and `(set! s (Push (vec-new) s))` into a `(Stk (Vec int))`, are refused: the binding's expected type grounds the outer constructor only, and an open constructor in an argument stays `(Vec A)`. An ascription works around it; relabelling the value is no fix (a niche option is a different representation) |
+
 ## Found executing owned-containers-plan P7, a global sum that holds a plain struct (filed 2026-12-03)
 
 | Report | Severity | One line |

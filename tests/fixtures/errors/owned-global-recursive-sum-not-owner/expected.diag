@@ -5,6 +5,7 @@ it is a global's, which keeps it
 it puts a part of the global's own value in a new node
 'tree' is a `^mut` global that owns the nodes of its recursive sum
 it holds the global's old value twice
+'gstack' is a `^mut` global that owns the nodes of its recursive sum
 TUR-E0720
 'stack' is a `^mut` global that owns its recursive sum
 is returned, stored, or passed where it may be kept

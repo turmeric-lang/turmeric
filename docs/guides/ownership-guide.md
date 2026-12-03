@@ -408,8 +408,11 @@ so far:
   it would move out of the global; an arm's node or container is the
   global's, so binding one by `let`, returning it or storing it is
   TUR-E0720. A `^thread-local` one's last value is freed at its thread's
-  exit. Not yet: a recursive `defdata` that holds a closure, a generic one
-  (`(List (Vec int))`), and one in a struct's field.
+  exit. A generic one is the same, at its instance -- `(Stk (Vec int))` of
+  `(defdata Stk [T] (Push T (Stk T)) (Empty))`, a `(Tree (Vec int))`. Not
+  yet: a recursive `defdata` that holds a closure, a generic one that holds
+  itself at another type (`(Nest (Vec A))` in a `(Nest A)`) or another
+  generic one's nodes, and one in a struct's field.
 - **A global owns only an initial value nothing else holds.** Start it
   from a constructor, a fresh container, `(rc/of ...)`, or a call of a
   function that builds one -- not from another global's option or
@@ -430,7 +433,8 @@ so far:
   container, such as an `Option` of a `Vec` -- an `Option` of an `int` or
   of a plain struct is freed; a `Set` element or `Map` key that owns
   something -- a plain struct is freed), or a sum that carries a container
-  or a closure (a recursive defdata that holds a closure or is generic, or
+  or a closure (a recursive defdata that holds a closure, a generic one
+  that holds itself at another type, or
   a defdata that also holds a struct that owns something besides
   containers and closures) is not
   freed when a `set!` replaces it, so for now the flag refuses the `set!`

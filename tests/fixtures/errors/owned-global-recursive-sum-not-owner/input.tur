@@ -12,21 +12,26 @@
 ;;                 holds it
 ;;   reuse      -- the old head's Vec and rest in a new node
 ;;   twice      -- the old tree in both branches of a new node
+;;   gstack     -- a generic one, `(Stk (Vec int))`: the old head's Vec in
+;;                 a new node, as `reuse`
 ;;
 ;; And keeping a part is TUR-E0720: `held` would point into a list the next
 ;; `set!` of `stack` frees.
 (defdata L (Cons (Vec int) L) (Nil))
 (defdata Tree (Node (Vec int) Tree Tree) (Leaf))
+(defdata Stk [T] (Push T (Stk T)) (Empty))
 
 (def ^mut stack : L (Nil))
 (def ^mut other : L (Nil))
 (def ^mut held : L (Nil))
 (def ^mut tree : Tree (Leaf))
+(def ^mut gstack : (Stk (Vec int)) (Empty))
 
 (defn main [] : int
   (set! stack (Cons (vec-new) (match stack (Cons v r) r (Nil) (Nil))))
   (set! stack (Cons (vec-new) other))
   (set! stack (match stack (Cons v r) (Cons v r) (Nil) (Nil)))
   (set! tree (Node (vec-new) tree tree))
+  (set! gstack (match gstack (Push v r) (Push v (Empty)) (Empty) (Empty)))
   (match stack (Cons v r) (set! held r) (Nil) nil)
   0)

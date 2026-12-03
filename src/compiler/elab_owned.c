@@ -4258,8 +4258,9 @@ bool elab_owned_check_container_global_set(const Binding *b, Span at) {
                             "recursive and also holds a closure, or that holds a "
                             "struct that owns something besides containers and "
                             "closures; one sum inside another that also holds a "
-                            "closure or holds the outer one back; a generic one that "
-                            "does not flow by value; a recursive one in a struct's "
+                            "closure or holds the outer one back; a generic one on "
+                            "the int64 carrier that holds itself at another type, or "
+                            "the nodes of another generic one; a recursive one in a struct's "
                             "field; or one in a `^thread-local` global that holds a "
                             "container its thread's exit cannot free -- in a struct "
                             "field too), "
@@ -7250,12 +7251,126 @@ static bool ov_dsum_walkable(const AdtDef *d, const AdtDef **path, int depth) {
  * two or more constructors on the int64 carrier, not generic, that reaches
  * a container and that ov_csum_def leaves out -- it holds itself, or another
  * such sum -- with every field one the walk frees (ov_dsum_code). */
+static bool ov_dsum_gen_walkable(const Type *t);
+static const AdtDef *ov_dsum_gen_head(const Type *t, Type *args, uint8_t *n);
+
 static const AdtDef *ov_dsum_def(const Type *t) {
+    if (t && t->kind == TY_APP) {
+        Type args[16];
+        uint8_t n = 0;
+        const AdtDef *gd = ov_dsum_gen_head(t, args, &n);
+        return (gd && ov_dsum_gen_walkable(t)) ? gd : NULL;
+    }
     if (!t || t->kind != TY_ADT || !t->as.adt_.def) return NULL;
     const AdtDef *d = t->as.adt_.def;
     if (d->n_ctors < 2 || !ov_def_reaches_container(d) || ov_csum_def(t)) return NULL;
     const AdtDef *path[8];
     return ov_dsum_walkable(d, path, 0) ? d : NULL;
+}
+
+/* P7: a generic deep sum -- an application of a generic defdata on the int64
+ * carrier (its node a monomorph, `tur_adt_Stk__Vec__int`, laid out word for
+ * word as the def's own), not a by-value one, a Result or an Option -- its
+ * type arguments in args[0..*n). */
+static const AdtDef *ov_dsum_gen_head(const Type *t, Type *args, uint8_t *n) {
+    *n = 0;
+    AdtDef *def = NULL;
+    if (!t || t->kind != TY_APP || !type_extract_adt_app(t, &def, args, n) || !def ||
+        !def->name || *n == 0 || *n != def->n_type_params)
+        return NULL;
+    if (strcmp(def->name, "Result") == 0 || strcmp(def->name, "Option") == 0) return NULL;
+    if (def->n_ctors < 2 || !def->ctors || def->is_heap || def->is_opaque ||
+        def->has_result_types || def->is_refined || adt_app_is_byvalue_product(*t))
+        return NULL;
+    for (uint8_t i = 0; i < *n; i++)
+        if (args[i].kind == TY_TYVAR || args[i].kind == TY_UNKNOWN) return NULL;
+    return def;
+}
+
+/* The code of a non-generic def's node `sd` the walk meets (in a generic
+ * node, or as a generic node's argument): -6 with *sub, 0 for one that
+ * reaches no container and holds no closure, else OV_DS_BAD. */
+static int64_t ov_dsum_other_code(const AdtDef *sd, const AdtDef **sub) {
+    if (!sd || sd->n_type_params != 0 || adt_is_byvalue_product(sd)) return OV_DS_BAD;
+    if (!ov_def_reaches_container(sd)) {
+        const AdtDef *p2[8];
+        return ov_reaches_sum_closure_d(sd, NULL, 0, true, p2, 0) ? OV_DS_BAD : 0;
+    }
+    const AdtDef *path[8];
+    if (!ov_dsum_walkable(sd, path, 0)) return OV_DS_BAD;
+    if (sub) *sub = sd;
+    return OV_DS_OTHER;
+}
+
+/* The walk's code for field `fi` of constructor `ci` of the generic node
+ * `t` (def `d`, type arguments `args`), by the field's type with the
+ * arguments put in: -5 for `t` itself (a field of another application of
+ * the def -- polymorphic recursion -- is no node of this table), a
+ * container's descriptor, 0 a scalar, -6 a non-generic deep sum's node. */
+static int64_t ov_dsum_gen_code(const Type *t, const AdtDef *d, const Type *args, uint32_t ci,
+                                uint32_t fi, const AdtDef **sub) {
+    const CtorField *f = &d->ctors[ci]->fields[fi];
+    if (sub) *sub = NULL;
+    if (!f->full_type) {
+        if (f->drop_inner_def) return OV_DS_BAD;
+        if (f->erased_adt) return ov_dsum_other_code(f->erased_adt, sub);
+        return ov_scalar_kind(f->kind) ? 0 : OV_DS_BAD;
+    }
+    Type ft = substitute_adt_app_type_owned(f->full_type, d, args);
+    int64_t code = OV_DS_BAD;
+    if (type_eq(ft, *t)) {
+        code = OV_DS_SELF;
+    } else if (ov_scalar_kind(ft.kind)) {
+        code = 0;
+    } else if (ov_csum_type_container(&ft)) {
+        int64_t ds = ov_container_desc(&ft, 0);
+        if (ds > 0) code = ds;
+    } else if (ft.kind == TY_ADT && ft.as.adt_.def) {
+        code = ov_dsum_other_code(ft.as.adt_.def, sub);
+    }
+    free_struct_app_type(ft);
+    return code;
+}
+
+/* Every field of the generic node `t` has a code, and one of them frees
+ * something (a container, or another def's nodes). */
+static bool ov_dsum_gen_walkable(const Type *t) {
+    Type args[16];
+    uint8_t n = 0;
+    const AdtDef *d = ov_dsum_gen_head(t, args, &n);
+    if (!d) return false;
+    bool any = false;
+    for (uint32_t ci = 0; ci < d->n_ctors; ci++) {
+        if (!d->ctors[ci]) return false;
+        for (uint32_t fi = 0; fi < d->ctors[ci]->n_fields; fi++) {
+            int64_t c = ov_dsum_gen_code(t, d, args, ci, fi, NULL);
+            if (c == OV_DS_BAD) return false;
+            if (c > 0 || c == OV_DS_OTHER) any = true;
+        }
+    }
+    return any;
+}
+
+bool owned_dsum_walkable(const AdtDef *d);
+int64_t owned_dsum_field_code(const AdtDef *d, uint32_t ci, uint32_t fi, const AdtDef **sub);
+
+/* For the backend: a deep sum type `t` (a def's, or a generic one's
+ * application) has a table, and the code of its field `fi` of constructor
+ * `ci`, with a non-generic other def's in *sub. */
+bool owned_dsum_type_walkable(const Type *t) {
+    if (t && t->kind == TY_APP) return ov_dsum_gen_walkable(t);
+    return t && t->kind == TY_ADT && t->as.adt_.def && owned_dsum_walkable(t->as.adt_.def);
+}
+
+int64_t owned_dsum_type_field_code(const Type *t, uint32_t ci, uint32_t fi, const AdtDef **sub) {
+    *sub = NULL;
+    if (t && t->kind == TY_ADT) return owned_dsum_field_code(t->as.adt_.def, ci, fi, sub);
+    Type args[16];
+    uint8_t n = 0;
+    const AdtDef *d = ov_dsum_gen_head(t, args, &n);
+    if (!d || ci >= d->n_ctors || !d->ctors[ci] || fi >= d->ctors[ci]->n_fields) return 0;
+    int64_t c = ov_dsum_gen_code(t, d, args, ci, fi, sub);
+    return c == OV_DS_BAD ? 0 : c;
 }
 
 /* P7: for the table the backend folds `tur-owned-sum-table` to -- whether
@@ -7275,10 +7390,10 @@ int64_t owned_dsum_field_code(const AdtDef *d, uint32_t ci, uint32_t fi, const A
     return c == OV_DS_BAD ? 0 : c;
 }
 
-/* P7: a `^thread-local` deep sum place that drops: its def, or NULL. */
-const AdtDef *owned_place_exit_dsum(const Binding *b) {
+/* P7: a `^thread-local` deep sum place that drops: its type, or NULL. */
+const Type *owned_place_exit_dsum(const Binding *b) {
     if (!ov_place_exit_drops(b) || b->owned_place_kind != OV_DSUM_PLACE) return NULL;
-    return ov_dsum_def(&b->type);
+    return ov_dsum_def(&b->type) ? &b->type : NULL;
 }
 
 /* A `match` binder R2 takes for a deep sum place in its arm: a node that
@@ -7286,6 +7401,7 @@ const AdtDef *owned_place_exit_dsum(const Binding *b) {
  * node), or a container. */
 static bool ov_dsum_binder_type(const Type *t) {
     if (!t) return false;
+    if (t->kind == TY_APP && ov_dsum_def(t)) return true;
     if (t->kind == TY_ADT && t->as.adt_.def && !adt_is_byvalue_product(t->as.adt_.def) &&
         t->as.adt_.def->n_ctors >= 1 && ov_def_reaches_container(t->as.adt_.def))
         return true;
@@ -7378,7 +7494,12 @@ static bool ov_ds_ctor(OvDs *s, const Expr *c, const Expr *lt, int d, int *gs) {
     for (uint32_t i = 0; i < c->as.call_.n_args && i < cd->n_fields; i++) {
         const Expr *a = c->as.call_.args[i];
         const Expr *v = ov_peel(ov_csum_arg_value(a, lt));
-        if (ov_csum_type_container(&a->type)) {
+        /* (a generic node's argument is erased to its word: its type is the
+         * value's under the ascription) */
+        const Type *at = &a->type;
+        if (v && (at->kind == TY_INT || at->kind == TY_UNKNOWN || at->kind == TY_TYVAR))
+            at = &v->type;
+        if (ov_csum_type_container(at)) {
             if (ov_csum_arg_fresh(a, lt)) continue;
             if (!v || v->kind != EX_VAR) {
                 s->why = "its containers are not fresh or locals";
@@ -7387,7 +7508,7 @@ static bool ov_ds_ctor(OvDs *s, const Expr *c, const Expr *lt, int d, int *gs) {
             if (!ov_ds_local(s, v, false, d + 1, gs)) return false;
             continue;
         }
-        if (cd->fields[i].erased_adt || ov_dsum_binder_type(&a->type)) {
+        if (cd->fields[i].erased_adt || ov_dsum_binder_type(at)) {
             if (!ov_ds_node(s, v, d + 1, gs)) return false;
         }
     }

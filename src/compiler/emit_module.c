@@ -23,7 +23,8 @@ int64_t owned_csum_exit_desc(const Type *t, uint32_t ci, uint32_t fi);
 bool owned_csum_exit_cstruct_leaf(const Type *t, uint32_t ci, uint32_t fi, uint32_t li,
                                   const AdtDef **sdef, const char **name, int64_t *desc);
 int64_t owned_dsum_field_code(const AdtDef *d, uint32_t ci, uint32_t fi, const AdtDef **sub);
-const AdtDef *owned_place_exit_dsum(const Binding *b);
+int64_t owned_dsum_type_field_code(const Type *t, uint32_t ci, uint32_t fi, const AdtDef **sub);
+const Type *owned_place_exit_dsum(const Binding *b);
 
 /* owned-containers-plan P7: the table stdlib/vec.tur's tur-owned-sum-walk
  * frees the nodes of the deep sum def `d` by -- a C expression, the address
@@ -36,36 +37,38 @@ const AdtDef *owned_place_exit_dsum(const Binding *b);
  * (elab_owned.c's ov_dsum_code: > 0 a container's descriptor, -2 a plain
  * struct's box, -5 a node of `d`, -6 a node of another def, whose own table
  * is aux).  Every visited node is freed after its fields. */
-void emit_owned_dsum_table(Buf *out, const AdtDef *d, int depth) {
-    if (!d || depth > 8) {
-        buf_puts(out, "INT64_C(0)");
-        return;
-    }
-    char *mn = mangle_adt_name(d->name);
+/* The table of the node def `d` -- or, given `t`, of the generic node `t`,
+ * an application of `d` whose fields' codes follow its type arguments --
+ * laid out in the C struct `cname`. */
+static void emit_dsum_table_of(Buf *out, const char *cname, const AdtDef *d, const Type *t,
+                               int depth) {
+#define DSUM_CODE(ci, fi, sub) \
+    (t ? owned_dsum_type_field_code(t, (ci), (fi), (sub)) \
+       : owned_dsum_field_code(d, (ci), (fi), (sub)))
     uint32_t n = 0;
     for (uint32_t ci = 0; ci < d->n_ctors; ci++) {
         const AdtDef *sub = NULL;
         for (uint32_t fi = 0; d->ctors[ci] && fi < d->ctors[ci]->n_fields; fi++)
-            if (owned_dsum_field_code(d, ci, fi, &sub)) { n++; break; }
+            if (DSUM_CODE(ci, fi, &sub)) { n++; break; }
     }
-    buf_printf(out, "(int64_t)(intptr_t)(const int64_t[]){ (int64_t)offsetof(tur_adt_%s, tag), %u",
-               mn, (unsigned)n);
+    buf_printf(out, "(int64_t)(intptr_t)(const int64_t[]){ (int64_t)offsetof(%s, tag), %u",
+               cname, (unsigned)n);
     for (uint32_t ci = 0; ci < d->n_ctors; ci++) {
         const CtorDef *c = d->ctors[ci];
         if (!c) continue;
         uint32_t m = 0;
         for (uint32_t fi = 0; fi < c->n_fields; fi++) {
             const AdtDef *sub = NULL;
-            if (owned_dsum_field_code(d, ci, fi, &sub)) m++;
+            if (DSUM_CODE(ci, fi, &sub)) m++;
         }
         if (!m) continue;
         buf_printf(out, ", %u, %u", (unsigned)c->tag, (unsigned)m);
         for (uint32_t fi = 0; fi < c->n_fields; fi++) {
             const AdtDef *sub = NULL;
-            int64_t code = owned_dsum_field_code(d, ci, fi, &sub);
+            int64_t code = DSUM_CODE(ci, fi, &sub);
             if (!code) continue;
             char *mp = adt_field_member_path(d, c, fi);
-            buf_printf(out, ", (int64_t)offsetof(tur_adt_%s, %s), INT64_C(%lld), ", mn, mp,
+            buf_printf(out, ", (int64_t)offsetof(%s, %s), INT64_C(%lld), ", cname, mp,
                        (long long)code);
             free(mp);
             if (code == -6 && sub)
@@ -75,7 +78,43 @@ void emit_owned_dsum_table(Buf *out, const AdtDef *d, int depth) {
         }
     }
     buf_puts(out, " }");
+#undef DSUM_CODE
+}
+
+void emit_owned_dsum_table(Buf *out, const AdtDef *d, int depth) {
+    if (!d || depth > 8) {
+        buf_puts(out, "INT64_C(0)");
+        return;
+    }
+    char *mn = mangle_adt_name(d->name);
+    size_t len = strlen(mn) + 9;
+    char *cname = (char *)malloc(len);
+    snprintf(cname, len, "tur_adt_%s", mn);
+    emit_dsum_table_of(out, cname, d, NULL, depth);
+    free(cname);
     free(mn);
+}
+
+/* The table of a deep sum type: a def's (emit_owned_dsum_table), or a
+ * generic def's application, laid out in its monomorph. */
+void emit_owned_dsum_type_table(Buf *out, const Type *t) {
+    if (t && t->kind == TY_ADT && t->as.adt_.def) {
+        emit_owned_dsum_table(out, t->as.adt_.def, 0);
+        return;
+    }
+    AdtDef *d = NULL;
+    Type args[16];
+    uint8_t n = 0;
+    if (!t || !type_extract_adt_app(t, &d, args, &n) || !d || !owned_dsum_type_walkable(t)) {
+        buf_puts(out, "INT64_C(0)");
+        return;
+    }
+    const char *cname = type_register_adt_app(*t);
+    if (!cname) {
+        buf_puts(out, "INT64_C(0)");
+        return;
+    }
+    emit_dsum_table_of(out, cname, d, t, 0);
 }
 
 /* owned-containers-plan P7: free the sum of containers the C lvalue `x` (of
@@ -22692,12 +22731,12 @@ static int emit_program_inner(Buf *out, const Expr *program) {
                     }
                     /* P7: a deep sum (a list, a tree of containers): every
                      * node of its last value, by the walk. */
-                    const AdtDef *dsd = owned_place_exit_dsum(tb);
-                    if (dsd) {
+                    const Type *dst = owned_place_exit_dsum(tb);
+                    if (dst) {
                         if (walkw) {
                             char *bn2 = name_for_binding(&ctx, tb);
                             buf_printf(&drops, "    if (b->i_%s) (void)%s(", bn2, walkw);
-                            emit_owned_dsum_table(&drops, dsd, 0);
+                            emit_owned_dsum_type_table(&drops, dst);
                             buf_printf(&drops, ", (int64_t)(intptr_t)b->v_%s, 0, 0);\n", bn2);
                             free(bn2);
                             walk_used = true;

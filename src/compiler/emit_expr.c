@@ -12104,13 +12104,17 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                 if (sx && sx->kind == EX_BORROW_IMMUT) sx = sx->as.borrow_immut_.expr;
                 while (sx && sx->kind == EX_ASCRIBE) sx = sx->as.ascribe_.inner;
                 Type st = sx ? emit_resolve_type(ctx, sx->type) : (Type){0};
-                const AdtDef *sd = st.kind == TY_ADT ? st.as.adt_.def : NULL;
-                if (!sd || sd->is_heap || adt_is_byvalue_product(sd) ||
-                    (table && !owned_dsum_walkable(sd)))
+                /* (a def's node, or a generic def's on the int64 carrier) */
+                const AdtDef *sd = st.kind == TY_ADT ? st.as.adt_.def
+                                   : st.kind == TY_APP ? type_adt_app_def(&st) : NULL;
+                if (!sd || sd->is_heap ||
+                    (st.kind == TY_ADT ? adt_is_byvalue_product(sd)
+                                       : adt_app_is_byvalue_product(st)) ||
+                    (table && !owned_dsum_type_walkable(&st)))
                     return strdup("INT64_C(0)");
                 Buf wb; buf_init(&wb);
                 if (table) {
-                    emit_owned_dsum_table(&wb, sd, 0);
+                    emit_owned_dsum_type_table(&wb, &st);
                 } else {
                     char *v = emit_value(ctx, body, sx);
                     buf_printf(&wb, "((int64_t)(intptr_t)(%s))", v);
