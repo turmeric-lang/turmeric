@@ -678,6 +678,15 @@ the flag forced on (a user experiments file enabling it for every fixture):
   `owned-global-generic-sums` and `generic-sum-nullary-ctor-node-freed`
   (both leak-checked). Fixed on the way, flag-independent:
   [generic-sum-nullary-ctor-node-leaks](../archive/generic-sum-nullary-ctor-node-leaks.md).
+- **A sum whose constructors also hold a plain struct (2026-12-03): the
+  same refused.** Suite forced on: no failure outside the 23 (the rest
+  were codegen snapshots, below). The leak-check gate forced on: 429 pass,
+  25 known, the same 8 refused, no ASan error. Flag off: no failure but
+  163 codegen snapshots, regenerated in their own commit -- the stdlib
+  helper `tur-owned-sum-field-word` shifts the gensym counter of every
+  program that loads `vec.tur`. New fixtures: `owned-global-struct-sums`,
+  `owned-global-thread-local-struct-sums` (both leak-checked),
+  `generic-sum-wide-struct-field-match`, `thread-local-struct-field-set`.
 - **Found by P6's probes:** an annotated fn-typed global initialised from a
   `let` that yields a capturing lambda segfaults at its first call, with or
   without the flag
