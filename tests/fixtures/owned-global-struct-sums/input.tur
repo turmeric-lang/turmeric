@@ -1,0 +1,83 @@
+;; owned-containers-plan P7: a global of a sum whose constructors hold a
+;; plain struct beside their containers and closures is a sum place, as
+;; one of plain values is (fixtures owned-global-sum-container-place,
+;; owned-global-closure-sums, owned-global-generic-sums).  The struct may
+;; sit in a box of its own -- a node's (a defdata on the int64 carrier)
+;; boxes every struct field, a generic monomorph one wider than a word, a
+;; Result its payload -- and a `set!` frees that box with the containers
+;; and closures the old value held.  A `match` binder of the struct takes
+;; a copy, which outlives the `set!`.  Each of these globals' `set!` was
+;; refused (TUR-E0722) before.
+;;
+;;   act   -- a by-value defdata: a closure and a struct held inline
+;;   shape -- a node: structs (a one-word one too) beside a Vec, boxed
+;;   hold  -- `(Hold (Vec int))`: a generic monomorph that boxes its Pos
+;;            and holds its one-word Id inline
+;;   rr    -- `(Result (Vec int) Pos)`: the Err payload's box
+;;   re    -- `(Result Pos (fn [int] int))`
+;;   scene -- a struct whose fields are such sums; a new value that hands
+;;            the old sums back frees nothing, and a field `set!` frees the
+;;            field's old sum
+(defstruct Pos [x : int y : int])
+(defstruct Id [v : int])
+(defdata Act (Run (fn [int] int) Pos) (Stop))
+(defdata Shape (Circle Pos (Vec int)) (Tag Id (Vec int) Pos) (Dot Pos) (Nil))
+(defdata Hold [A] (Has Pos A Id) (Gone))
+(defstruct Scene [r : (Result (Vec int) Pos) s : Shape h : (Hold (Vec int)) n : int])
+
+(def ^mut act : Act (Stop))
+(def ^mut shape : Shape (Nil))
+(def ^mut hold : (Hold (Vec int)) (Gone))
+(def ^mut rr : (Result (Vec int) Pos) (Err (Pos 0 0)))
+(def ^mut re : (Result Pos (fn [int] int)) (Ok (Pos 0 0)))
+(def ^mut scene : Scene (Scene (Err (Pos 0 0)) (Nil) (Gone) 0))
+
+;; lent: matches its parameter and keeps nothing
+(defn area [s : (& Shape)] : int
+  (match s (Circle p v) (+ (. p x) (. p y) (vec-len v))
+           (Tag i v p) (+ (. i v) (vec-len v) (. p x))
+           (Dot p) (. p y)
+           (Nil) 0))
+
+(defn main [] : int
+  (let [^mut i 0]
+    (while (< i 30)
+      (let [j i]
+        (set! act (Run (fn [x : int] : int (+ x j)) (Pos j j)))
+        (set! re (if (= 0 (mod j 2)) (Ok (Pos j 2)) (Err (fn [x : int] : int (+ x j))))))
+      (set! shape (if (= 0 (mod i 3))
+                    (Circle (Pos i 1) (vec-of i))
+                    (if (= 1 (mod i 3)) (Tag (Id i) (vec-of 1 2) (Pos 5 6)) (Dot (Pos 1 i)))))
+      (set! hold (Has (Pos i i) (vec-of i i i) (Id 7)))
+      (set! rr (if (= 0 (mod i 2)) (Ok (vec-of i)) (Err (Pos i i))))
+      (let [loc : (Result (Vec int) Pos) (Err (Pos i 5))]
+        (set! rr loc))
+      (set! scene (Scene (Err (Pos 1 i)) (Tag (Id 1) (vec-new) (Pos i 0)) (Has (Pos 5 6) (vec-of 1) (Id 2)) i))
+      (set! i (+ i 1))))
+  (println (match act (Run f p) (f (. p x)) (Stop) 0))
+  (println (area (& shape)))
+  (println (match hold (Has p v d) (+ (. p y) (vec-len v) (. d v)) (Gone) 0))
+  (println (match rr (Ok v) (vec-len v) (Err p) (+ (. p x) (. p y))))
+  (println (match re (Ok p) (. p x) (Err f) (f 100)))
+  (println (match (. scene s) (Tag d v p) (+ (. d v) (. p x)) (Circle p v) 0 (Dot p) 0 (Nil) 0))
+  ;; the new value hands the old sums back: nothing is freed
+  (set! scene (Scene (. scene r) (. scene s) (. scene h) 100))
+  (println (+ (match (. scene r) (Ok v) 0 (Err p) (. p y))
+              (match (. scene h) (Has p v d) (+ (. p x) (vec-len v)) (Gone) 0)
+              (. scene n)))
+  ;; a binder of the struct is a copy: it outlives the set!
+  (let [p (match shape (Circle p v) p (Tag d v p) p (Dot p) p (Nil) (Pos 0 0))
+        q (match hold (Has p v d) p (Gone) (Pos 0 0))
+        u (match (. scene r) (Ok v) (Pos 0 0) (Err p) p)]
+    (set! shape (Nil))
+    (set! hold (Gone))
+    (set! scene (Scene (Ok (vec-of 1 2 3)) (Circle (Pos 7 8) (vec-new)) (Gone) 3))
+    (println (+ (. p x) (. p y) (. q x) (. u y))))
+  ;; a field set! frees the field's old sum
+  (set! (.r scene) (Err (Pos 9 9)))
+  (set! (.s scene) (Dot (Pos 1 1)))
+  (set! (.h scene) (Has (Pos 2 2) (vec-of 4 4) (Id 3)))
+  (println (+ (match (. scene r) (Ok v) (vec-len v) (Err p) (. p x))
+              (area (& (. scene s)))
+              (match (. scene h) (Has p v d) (vec-len v) (Gone) 0)))
+  0)

@@ -4156,8 +4156,8 @@ bool elab_owned_check_container_global_set(const Binding *b, Span at) {
         diag_emit_with_code(DIAG_ERROR, at, TUR_E0722_CONTAINER_GLOBAL_REASSIGNED,
                             "'%s' is a global whose value holds a container inside a "
                             "sum that a `set!` does not free yet (a defdata that is "
-                            "recursive or also holds a struct, a generic one that "
-                            "does not flow by value, or one in a "
+                            "recursive or also holds a struct that owns something, a "
+                            "generic one that does not flow by value, or one in a "
                             "`^thread-local` global that holds a container its "
                             "thread's exit cannot free -- in a struct field too), "
                             "and a `set!` would leak the one it "
@@ -4193,7 +4193,8 @@ bool elab_owned_check_container_global_set(const Binding *b, Span at) {
                             "not own them")
                    : "it is a struct with a field that holds something a `set!` "
                      "does not free yet (a sum that carries a container or a "
-                     "closure and is recursive or also holds a struct; "
+                     "closure and is recursive or also holds a struct that owns "
+                     "something; "
                      "two boxed structs in one constructor; or a nested struct "
                      "that holds an rc handle)")
         : ov_container_place_kind(b) == OC_NONE
@@ -6177,6 +6178,18 @@ static bool ov_csum_type_owner(const Type *ft) {
     return ov_csum_type_container(ft) || ov_csum_type_closure(ft);
 }
 
+/* `ft` is a plain struct -- one constructor, not `:heap` or opaque, not
+ * generic, owning nothing itself (`Pos`).  A sum's constructor holds it
+ * inline or in a box of its own (ov_csum_field_boxed), copied in by the
+ * constructor and copied out by a `match` binder, so nothing else holds the
+ * box: the sum place frees it with the rest. */
+static bool ov_csum_type_plain_struct(const Type *ft) {
+    if (!ft || ft->kind != TY_ADT || !ft->as.adt_.def) return false;
+    const AdtDef *d = ft->as.adt_.def;
+    return d->n_ctors == 1 && d->ctors && d->ctors[0] && !d->is_heap && !d->is_opaque &&
+           d->n_type_params == 0 && ov_owns_nothing(*ft, 0);
+}
+
 /* Argument `i` of the constructor call `call` fills a container field: its
  * own type says (the field's may be a type parameter, `(Ok x)`'s). */
 static bool ov_csum_arg_container(const Expr *call, uint32_t i) {
@@ -6249,9 +6262,11 @@ static bool ov_csum_is_node(const Type *t) {
 /* A carrier sum a place may be: a non-generic defdata of two or more
  * constructors -- on the int64 carrier (a node), or by value -- a `(Result C
  * E)` or an `(Option F)` of a closure (by-value tagged structs), not
- * recursive, whose fields are plain values and containers or closures the
- * drop can free -- at least one.  (Drop glue a closure field gives the type
- * is the only kind admitted: an rc or a boxed struct field is neither.) */
+ * recursive, whose fields are plain values, plain structs (inline, or in a
+ * box the drop frees: ov_csum_field_boxed) and containers or closures the
+ * drop can free -- at least one of those.  (Drop glue a closure field gives
+ * the type is the only kind admitted: an rc or a drop-glued struct field is
+ * neither.) */
 static const AdtDef *ov_csum_def(const Type *t) {
     Type args[16];
     uint8_t n = 0;
@@ -6269,13 +6284,29 @@ static const AdtDef *ov_csum_def(const Type *t) {
             Type ft = ov_csum_field_type(t, c, fi);
             bool scalar = ov_scalar_kind(ft.kind);
             bool owner = !scalar && ov_csum_type_owner(&ft);
+            /* A plain struct -- inline, or a box the place frees -- except
+             * an Option's or a Result's pointer box, which a local's drop
+             * frees too (boxed_struct_payload_walk). */
+            bool plain = !scalar && !owner && ov_csum_type_plain_struct(&ft);
             free_struct_app_type(ft);
-            if (scalar) continue;
+            if (scalar || plain) continue;
             if (!owner) return NULL;
             any = true;
         }
     }
     return any ? def : NULL;
+}
+
+/* Field type `ft` of the sum `t` (whose def is `def`) is a plain struct in a
+ * box of its own, which the sum place frees: a node's struct fields are
+ * boxed by the caller (`tur_region_alloc_or_malloc`) and stored on the int64
+ * carrier; a generic monomorph boxes a struct wider than a word
+ * (adt_field_is_wide_box); a non-generic by-value defdata holds it inline. */
+static bool ov_csum_field_boxed(const Type *t, const AdtDef *def, const Type *ft) {
+    if (!ov_csum_type_plain_struct(ft)) return false;
+    if (ov_csum_is_node(t) || adt_field_is_ros_pointer_box(def, ft)) return true;
+    if (t->kind == TY_ADT) return false;
+    return adt_field_is_wide_box(def, ft);
 }
 
 /* P7: a `^thread-local` sum place's thread exit frees its last value in C
@@ -6320,13 +6351,14 @@ const AdtDef *owned_csum_exit_def(const Type *t, bool *node) {
 
 /* The descriptor of the container constructor `ci` of the sum `t` holds at
  * field `fi` (tur-owned-drop-word's), -1 for a closure (dropped by its own
- * header), or 0: neither. */
+ * header), -2 for a plain struct's box (freed), or 0: none of them. */
 int64_t owned_csum_exit_desc(const Type *t, uint32_t ci, uint32_t fi) {
     const AdtDef *def = ov_csum_def(t);
     if (!def || ci >= def->n_ctors || fi >= def->ctors[ci]->n_fields) return 0;
     Type ft = ov_csum_field_type(t, def->ctors[ci], fi);
-    int64_t d = ov_csum_type_container(&ft) ? ov_container_desc(&ft, 0)
-              : ov_csum_type_closure(&ft)   ? -1 : 0;
+    int64_t d = ov_csum_type_container(&ft)        ? ov_container_desc(&ft, 0)
+              : ov_csum_type_closure(&ft)          ? -1
+              : ov_csum_field_boxed(t, def, &ft)   ? -2 : 0;
     free_struct_app_type(ft);
     return d;
 }
@@ -6594,6 +6626,23 @@ static Form *ov_csum_free_named(Elab *e, const Type *t, const char *old, int64_t
                 body[nbody++] = form_list(a, sp, rep_i, 4);
                 continue;
             }
+            if (ov_csum_field_boxed(t, def, &fty)) {
+                /* a plain struct's box: its word, read out of OLD (a binder
+                 * would take a copy of the struct, not the box) */
+                free_struct_app_type(fty);
+                pat[fi + 1] = form_sym(a, sp, intern_cstr(e->st, "_"));
+                /* lent, not read: a node is a move type, released below */
+                Form *ref_i[2] = { form_sym(a, sp, intern_cstr(e->st, "&")),
+                                   form_sym(a, sp, intern_cstr(e->st, old)) };
+                Form *w_i[4] = { form_sym(a, sp, intern_cstr(e->st, "tur-owned-sum-field-word")),
+                                 form_list(a, sp, ref_i, 2),
+                                 form_int(a, sp, (int64_t)ci),
+                                 form_int(a, sp, (int64_t)fi) };
+                Form *rel_i[2] = { form_sym(a, sp, intern_cstr(e->st, "tur-owned-box-release")),
+                                   form_list(a, sp, w_i, 4) };
+                body[nbody++] = form_list(a, sp, rel_i, 2);
+                continue;
+            }
             if (!ov_csum_type_container(&fty)) {
                 free_struct_app_type(fty);
                 pat[fi + 1] = form_sym(a, sp, intern_cstr(e->st, "_"));
@@ -6650,15 +6699,19 @@ static Form *ov_csum_same_form(Elab *e, const Type *t, Form *old, Form *nw, Span
         Form *same_i[3] = { form_sym(a, sp, intern_cstr(e->st, "tur-owned-same?")), old, nw };
         return form_list(a, sp, same_i, 3);
     }
-    /* Each constructor's pattern binding its first container as `nm`. */
+    /* Each constructor's pattern binding its first container as `nm`; an
+     * arm with none compares its first struct box instead (box[ci]). */
     uint32_t nci = def->n_ctors;
     int32_t *first = (int32_t *)arena_alloc(a, nci * sizeof(int32_t));
+    int32_t *box = (int32_t *)arena_alloc(a, nci * sizeof(int32_t));
     for (uint32_t ci = 0; ci < nci; ci++) {
         first[ci] = -1;
+        box[ci] = -1;
         const CtorDef *c = def->ctors[ci];
         for (uint32_t fi = 0; fi < c->n_fields && first[ci] < 0; fi++) {
             Type fty = ov_csum_field_type(t, c, fi);
             if (ov_csum_type_owner(&fty)) first[ci] = (int32_t)fi;
+            else if (box[ci] < 0 && ov_csum_field_boxed(t, def, &fty)) box[ci] = (int32_t)fi;
             free_struct_app_type(fty);
         }
     }
@@ -6673,6 +6726,23 @@ static Form *ov_csum_same_form(Elab *e, const Type *t, Form *old, Form *nw, Span
             pa[fi + 1] = form_sym(a, sp, intern_cstr(e->st, (int32_t)fi == first[ci]
                                                              ? "__ov_ca" : "_"));
         outer[2 + 2 * ci] = form_list(a, sp, pa, c->n_fields + 1);
+        if (first[ci] < 0 && box[ci] >= 0) {
+            /* No container: the same value holds the same struct box, and a
+             * new constructor boxes a copy.  The word is 0 unless the sum is
+             * constructor ci (tur-owned-sum-field-word's tag check). */
+            Form *wd[2];
+            Form *sides[2] = { old, nw };
+            for (int k = 0; k < 2; k++) {
+                Form *ref_i[2] = { form_sym(a, sp, intern_cstr(e->st, "&")), sides[k] };
+                Form *w_i[4] = { form_sym(a, sp, intern_cstr(e->st, "tur-owned-sum-field-word")),
+                                 form_list(a, sp, ref_i, 2), form_int(a, sp, (int64_t)ci),
+                                 form_int(a, sp, (int64_t)box[ci]) };
+                wd[k] = form_list(a, sp, w_i, 4);
+            }
+            Form *eq_i[3] = { form_sym(a, sp, intern_cstr(e->st, "=")), wd[0], wd[1] };
+            outer[3 + 2 * ci] = form_list(a, sp, eq_i, 3);
+            continue;
+        }
         if (first[ci] < 0) {
             outer[3 + 2 * ci] = form_bool(a, sp, true);
             continue;

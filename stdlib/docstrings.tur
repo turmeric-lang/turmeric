@@ -4465,6 +4465,7 @@
     {"tur-owned-place-leave", "tur-owned-place-leave -- internal: a call through place id ends."},
     {"tur-owned-same?", "tur-owned-same? -- internal (P7): do two values hold the same word (a struct place keeps a container its new value shares)?"},
     {"tur-owned-box-word", "tur-owned-box-word -- internal (P7): the word of a boxed struct field, `(& (. g inner))` -- folded by the compiled backend; 0 elsewhere."},
+    {"tur-owned-sum-field-word", "tur-owned-sum-field-word -- internal (P7): the word field FI of constructor CI of the sum X (a variable or a field of one) holds when X is that constructor (a plain struct's box) -- folded by the compiled backend; 0 elsewhere."},
     {"tur-owned-box-release", "tur-owned-box-release -- internal (P7): free the box of a boxed struct field a struct place's set! let go of (what was in it is freed by path)."},
     {"tur-owned-node-release", "tur-owned-node-release -- internal (P7): free the node of a carrier sum a sum place's set! let go of (the containers in it are freed first)."},
     {"tur-owned-rc-release", "tur-owned-rc-release -- internal (P7): release the count an rc handle field held, which a struct place's set! let go of."},

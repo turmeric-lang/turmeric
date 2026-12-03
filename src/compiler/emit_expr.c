@@ -7286,6 +7286,21 @@ static bool match_field_is_ros_pointer_box(EmitCtx *ctx, const CtorDef *ctor,
     return adt_field_is_ros_pointer_box(ctor->adt, &rfb);
 }
 
+/* generic-sum-wide-struct-field-match-binds-the-box: a parametric owner's
+ * by-value monomorph (`tur_adt_Hold__int`) stores a WIDE by-value field --
+ * a concrete `Pos` beside the type argument as much as an `A` instantiated
+ * at one -- as an int64 heap box (types.c's monomorph typedef keys off
+ * adt_field_is_wide_box), so it is not inline: the binder derefs it.
+ * `adt_field_is_inline_byval` reads the generic field's own declaration,
+ * which says inline, and the raw read bound the box word into a
+ * `tur_adt_Pos` (invalid initializer). */
+static bool match_field_is_monomorph_wide_box(EmitCtx *ctx, const AdtDef *adt,
+                                              bool scrut_is_app_monomorph, Type fbt) {
+    if (!adt || adt->n_type_params == 0 || !scrut_is_app_monomorph) return false;
+    Type rfb = emit_resolve_type(ctx, fbt);
+    return adt_field_is_wide_box(adt, &rfb);
+}
+
 static bool emit_var_spec_arg_type(EmitCtx *ctx, const Expr *var_expr,
                                    Type *out) {
     if (!ctx || !var_expr || var_expr->kind != EX_VAR) return false;
@@ -12001,6 +12016,75 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                     (elab_owned_value_desc(&at) & 7) == 5)
                     wide = false;
                 return strdup(wide ? "INT64_C(1)" : "INT64_C(0)");
+            }
+
+            /* owned-containers-plan P7: `(tur-owned-sum-field-word X CI FI)`
+             * reads the word field FI of constructor CI of the sum variable X
+             * holds -- a plain struct's box, which a sum place's `set!` frees
+             * in the arm that matched CI (the binder takes a copy of the
+             * struct, not the box).  A node is read through its pointer, a
+             * by-value sum in place.  Anything else is 0, which frees
+             * nothing; the interpreter's fallback body is 0 too. */
+            if (fn_binding && fn_binding->name && fn_binding->name->name &&
+                strcmp(fn_binding->name->name, "tur-owned-sum-field-word") == 0 &&
+                e->as.call_.n_args == 3) {
+                const Expr *sx = e->as.call_.args[0];
+                while (sx && sx->kind == EX_ASCRIBE) sx = sx->as.ascribe_.inner;
+                /* `(& OLD)`: a node is a move type, so the free lends it */
+                if (sx && sx->kind == EX_BORROW_IMMUT) sx = sx->as.borrow_immut_.expr;
+                while (sx && sx->kind == EX_ASCRIBE) sx = sx->as.ascribe_.inner;
+                const Expr *cx = e->as.call_.args[1];
+                const Expr *fx = e->as.call_.args[2];
+                while (cx && cx->kind == EX_ASCRIBE) cx = cx->as.ascribe_.inner;
+                while (fx && fx->kind == EX_ASCRIBE) fx = fx->as.ascribe_.inner;
+                /* X is a variable, or a field of one (a struct place's sum
+                 * field): side-effect free, as the template reads it twice. */
+                const Expr *sroot = sx;
+                while (sroot && (sroot->kind == EX_GET_FIELD || sroot->kind == EX_ASCRIBE))
+                    sroot = sroot->kind == EX_GET_FIELD ? sroot->as.get_field_.struct_expr
+                                                        : sroot->as.ascribe_.inner;
+                if (!sroot || sroot->kind != EX_VAR || !cx || cx->kind != EX_INT_LIT || !fx ||
+                    fx->kind != EX_INT_LIT)
+                    return strdup("INT64_C(0)");
+                Type st = emit_resolve_type(ctx, sx->type);
+                AdtDef *sdef = NULL;
+                Type sargs[16];
+                uint8_t sn = 0;
+                bool app = type_extract_adt_app(&st, &sdef, sargs, &sn) && sdef;
+                if (!app) sdef = (st.kind == TY_ADT) ? (AdtDef *)st.as.adt_.def : NULL;
+                int64_t ci = cx->as.i, fi = fx->as.i;
+                if (!sdef || sdef->is_heap || ci < 0 || (uint64_t)ci >= sdef->n_ctors ||
+                    !sdef->ctors[ci] || fi < 0 || (uint64_t)fi >= sdef->ctors[ci]->n_fields)
+                    return strdup("INT64_C(0)");
+                bool node = !app && !adt_is_byvalue_product(sdef);
+                char *v = emit_value(ctx, body, sx);
+                char *mp = adt_field_member_path(sdef, sdef->ctors[ci], (uint32_t)fi);
+                Buf wb; buf_init(&wb);
+                /* Only when X is constructor CI: the read sits in CI's arm,
+                 * and the check keeps it honest anywhere else. */
+                bool tagged = sdef->n_ctors > 1;
+                if (node) {
+                    char *mn = mangle_adt_name(sdef->name);
+                    if (tagged)
+                        buf_printf(&wb, "((%s) && ((tur_adt_%s *)(intptr_t)(%s))->tag == %u"
+                                        " ? (int64_t)(intptr_t)(((tur_adt_%s *)(intptr_t)(%s))->%s)"
+                                        " : INT64_C(0))", v, mn, v, (unsigned)ci, mn, v, mp);
+                    else
+                        buf_printf(&wb, "((%s) ? (int64_t)(intptr_t)(((tur_adt_%s *)(intptr_t)(%s))->%s)"
+                                        " : INT64_C(0))", v, mn, v, mp);
+                    free(mn);
+                } else if (tagged) {
+                    buf_printf(&wb, "((%s).tag == %u ? (int64_t)(intptr_t)((%s).%s) : INT64_C(0))",
+                               v, (unsigned)ci, v, mp);
+                } else {
+                    buf_printf(&wb, "((int64_t)(intptr_t)((%s).%s))", v, mp);
+                }
+                buf_putc(&wb, '\0');
+                free(mp);
+                free(v);
+                char *r = strdup(wb.data);
+                buf_free(&wb);
+                return r;
             }
 
             /* owned-containers-plan P7: `(tur-owned-box-word (& (. v f)))`
@@ -23783,7 +23867,9 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                              * `hdr_byval`), so its by-value field is inline. */
                             bool inline_byval = (adt_byval || (adt && adt->is_heap)) &&
                                 bi < pat->ctor->n_fields &&
-                                adt_field_is_inline_byval(&pat->ctor->fields[bi]);
+                                adt_field_is_inline_byval(&pat->ctor->fields[bi]) &&
+                                !match_field_is_monomorph_wide_box(ctx, adt,
+                                                                   scrut_is_app_monomorph, fb_eff);
                             if (adt_niche) {
                                 /* SR3 slice B: `Some`'s payload IS the
                                  * scrutinee -- there is no member to read.
@@ -24322,7 +24408,9 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                              * the if-chain twin. */
                             bool inline_byval = (adt_byval || (adt && adt->is_heap)) &&
                                 bi < pat->ctor->n_fields &&
-                                adt_field_is_inline_byval(&pat->ctor->fields[bi]);
+                                adt_field_is_inline_byval(&pat->ctor->fields[bi]) &&
+                                !match_field_is_monomorph_wide_box(ctx, adt,
+                                                                   scrut_is_app_monomorph, fb->type);
                             /* CONV-S1/B3: a by-value ADT field is stored boxed
                              * (int64 heap pointer) in the carrier tagged union;
                              * unbox it by deref. */

@@ -34,6 +34,15 @@ sentence above does not cover them. If you touch this file, check
 `ls docs/reported/` against it -- an index that silently omits a quarter of the
 directory is worse for triage than no index.
 
+## Found executing owned-containers-plan P7, a global sum that holds a plain struct (filed 2026-12-03)
+
+| Report | Severity | One line |
+| --- | --- | --- |
+| [generic-sum-wide-struct-box-has-no-owner](generic-sum-wide-struct-box-has-no-owner.md) | low-medium (16+ B per construction) | A generic defdata's by-value monomorph (`(Hold int)`) stores a struct wider than a word in a malloc'd box, and the sum is a copy type, so its copies share the box and nothing frees it -- a local, and a global's every `set!`. Under the flag a sum that also holds a container or closure is a move type and a place, and frees it. Flag-independent. |
+| [let-generalized-sum-local-ascribed-not-bridged](let-generalized-sum-local-ascribed-not-bridged.md) | low (cc refuses a correct program) | `(let [loc (Err (Pos 3 5)) r (:: loc (Result (Vec int) Pos))] ...)`: `loc` keeps an unsolved type argument and rides the int64 carrier; the ascription to the by-value monomorph assigns the word without the carrier->concrete bridge (`invalid initializer`). Under the flag a sum place's `set!` of such a local reaches cc the same way, where without it `set!` refuses the type. Flag-independent. |
+| ~~[generic-sum-wide-struct-field-match-binds-the-box](../archive/generic-sum-wide-struct-field-match-binds-the-box.md)~~ | medium (cc refused a correct program) | **RESOLVED 2026-12-03** (archived): a `match` binder of a generic monomorph's wide struct field derefs its box (`match_field_is_monomorph_wide_box`). Pinned by `generic-sum-wide-struct-field-match` |
+| ~~[thread-local-struct-field-set-not-an-lvalue](../archive/thread-local-struct-field-set-not-an-lvalue.md)~~ | medium (cc refused a correct program) | **RESOLVED 2026-12-03** (archived): `(set! (.x g) v)` on a `^thread-local` struct global writes this thread's slot, `(*__tur_tl_ref_g())`. Pinned by `thread-local-struct-field-set` |
+
 ## Found scoping owned-containers-plan P7, a global that is a sum carrying a container (filed 2026-12-03)
 
 | Report | Severity | One line |

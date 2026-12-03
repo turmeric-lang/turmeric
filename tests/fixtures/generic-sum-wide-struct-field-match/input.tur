@@ -1,0 +1,25 @@
+;; generic-sum-wide-struct-field-match-binds-the-box: a generic defdata's
+;; by-value monomorph (`tur_adt_Hold__int`) stores a struct wider than a
+;; word -- a concrete `Pos` beside the type argument, or the type argument
+;; instantiated at one -- as a pointer to a box, so a `match` binder reads
+;; the struct out of the box.  The binder bound the box's address into a
+;; `tur_adt_Pos` instead, which cc refused (invalid initializer).  Both
+;; match paths: a sum of two constructors (a switch on the tag) and one of
+;; a single constructor.
+(defstruct Pos [x : int y : int])
+(defdata Hold [A] (Has Pos A) (Gone))
+(defdata Wrap [A] (W Pos A))
+(defdata Two [A] (Both A Pos) (Neither))
+
+(defn hold-sum [h : (Hold int)] : int
+  (match h (Has p v) (+ (. p x) (. p y) v) (Gone) 0))
+
+(defn main [] : int
+  (let [h (Has (Pos 3 4) 5)
+        w (W (Pos 10 20) 7)
+        t (Both (Pos 1 2) (Pos 30 40))]
+    (println (match h (Has p v) (+ (. p y) v) (Gone) 0))
+    (println (hold-sum h))
+    (println (match w (W p v) (+ (. p x) (. p y) v)))
+    (println (match t (Both a b) (+ (. a x) (. b y)) (Neither) 0)))
+  0)

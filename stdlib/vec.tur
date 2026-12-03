@@ -926,6 +926,8 @@
   ```)
 ;;; tur-owned-box-word -- internal (P7): the word of a boxed struct field, `(& (. g inner))` -- folded by the compiled backend; 0 elsewhere.
 (defn tur-owned-box-word [A] [x : A] : int 0)
+;;; tur-owned-sum-field-word -- internal (P7): the word field FI of constructor CI of the sum X (a variable or a field of one) holds when X is that constructor (a plain struct's box) -- folded by the compiled backend; 0 elsewhere.
+(defn tur-owned-sum-field-word [A] [x : A ci : int fi : int] : int 0)
 ;;; tur-owned-box-release -- internal (P7): free the box of a boxed struct field a struct place's set! let go of (what was in it is freed by path).
 (defn tur-owned-box-release [w : int] : nil
   ```c

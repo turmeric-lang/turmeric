@@ -203,7 +203,13 @@ void emit_set_deref_stmt(EmitCtx *ctx, Buf *body, const Expr *e) {
  * accesses the field through the rc-block's value pointer. */
 void emit_set_field_stmt(EmitCtx *ctx, Buf *body, const Expr *e) {
     uint32_t fi = e->as.set_field_.field_idx;
+    /* thread-local-struct-field-set-not-an-lvalue: a `^thread-local`
+     * receiver is written through this thread's slot, `(*__tur_tl_ref_g())`,
+     * not the by-value read `__tur_tl_get_g()` (as a borrow's operand is). */
+    bool saved_tl = ctx->tl_lvalue;
+    ctx->tl_lvalue = true;
     char *rv = emit_value(ctx, body, e->as.set_field_.receiver);
+    ctx->tl_lvalue = saved_tl;
     char *vv = emit_value(ctx, body, e->as.set_field_.value);
 
     /* CONV-S1 seam 4: a lowered record-ADT receiver -- write the field through

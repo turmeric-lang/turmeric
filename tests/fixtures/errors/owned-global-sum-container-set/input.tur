@@ -15,10 +15,11 @@
 ;;            another global's Vec: such a global frees the containers a
 ;;            `set!` replaces only when it owns its initial value (a
 ;;            constructor over fresh containers), and this one does not
-;;   held  -- a struct whose field is a defdata that holds a struct beside
-;;            its Vec (a defdata of containers and closures, generic or
-;;            not, is a place, fixtures owned-global-struct-sum-field and
-;;            owned-global-generic-sums)
+;;   held  -- a struct whose field is a defdata that holds, beside its
+;;            Vec, a struct that owns a Vec of its own (a defdata of plain
+;;            values, plain structs, containers and closures, generic or
+;;            not, is a place, fixtures owned-global-struct-sum-field,
+;;            owned-global-generic-sums and owned-global-struct-sums)
 ;;
 ;; Change the container in place instead, through a `match` on the global.
 ;; A sum or a field that reaches no container (an enum, an `(Option int)`)
@@ -28,8 +29,8 @@
 
 (defdata Shape (Poly (Vec int)) (Dot))
 (defdata Bag [A] (Full (Vec A) (Bag A)) (Empty))
-(defstruct Pos [x : int y : int])
-(defdata Kit (Has (Vec int) Pos) (Bare))
+(defstruct Pocket [items : (Vec int)])
+(defdata Kit (Has (Vec int) Pocket) (Bare))
 (defstruct Held [items : (Vec int) kit : Kit])
 
 (def keep : (Vec int) (vec-new))
@@ -42,6 +43,6 @@
   (set! bag (Full (vec-of 1) (Empty)))
   (set! maybe (:: (None) (Option (Vec int))))
   (set! shape (Poly (vec-new)))
-  (set! held (Held (vec-new) (Has (vec-of 2) (Pos 1 2))))
+  (set! held (Held (vec-new) (Has (vec-of 2) (Pocket (vec-of 3)))))
   (println 1)
   0)

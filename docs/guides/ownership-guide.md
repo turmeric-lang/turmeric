@@ -356,8 +356,11 @@ so far:
   `(set! (.f g) v)` frees the one the field held, `(match (. g f) ...)`
   reads it in place and `(total (& (. g f)))` lends it. A generic
   `defdata` is the same, `(def ^mut bag : (Bag int) (Empty))` of `(defdata
-  Bag [A] (Full (Vec A) int) (Empty))`. Not yet: a recursive `defdata`, and
-  one that also holds a struct.
+  Bag [A] (Full (Vec A) int) (Empty))`. So is one whose constructors also
+  hold a plain struct, `(defdata Shape (Circle Pos (Vec int)) (Nil))` or a
+  `(Result (Vec int) Pos)`: a `match` binder of the struct takes a copy, and
+  a `set!` frees the box the struct sits in, if it has one. Not yet: a
+  recursive `defdata`, and one that holds a struct that owns something.
 - **The constructors may hold closures too** -- `(defdata Act (Run (fn
   [int] int)) (Stop))`, one with a `Vec` and a closure in an arm, an
   `(Option (fn [int] int))` or a `(Result (fn [int] int) E)` global, and a
@@ -380,17 +383,19 @@ so far:
   holds, so their `set!` is TUR-E0722.
 - **A `^thread-local` global's last value is freed when its thread exits**,
   with all it owns: containers, closures, rc counts, optional structs, the
-  containers and closures a sum's constructor holds (and a defdata's node)
+  containers, closures and struct boxes a sum's constructor holds (and a
+  defdata's node)
   and the boxed parts of a struct.
 - **Some globals that hold a container cannot be reassigned yet.** A struct
   with a field that owns something else (a sum that carries a container or
-  a closure and is recursive or also holds a struct; a nested struct that
-  holds an `rc` handle), a
+  a closure and is recursive or also holds a struct that owns something; a
+  nested struct that holds an `rc` handle), a
   container whose elements own something else (a sum that carries a
   container, such as an `Option` of a `Vec` -- an `Option` of an `int` or
   of a plain struct is freed; a `Set` element or `Map` key that owns
   something -- a plain struct is freed), or a sum that carries a container
-  or a closure (a defdata that is recursive or also holds a struct) is not
+  or a closure (a defdata that is recursive or also holds a struct that
+  owns something) is not
   freed when a `set!` replaces it, so for now the flag refuses the `set!`
   (TUR-E0722) rather than leak it. Change the container in place (`vec-push!`,
   `vec-set!`, `mutmap-set!`, ...). The rest of phase P7 of the plan lifts

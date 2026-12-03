@@ -51,7 +51,10 @@ static void emit_owned_csum_exit_free(Buf *drops, const char *guard, const char 
             if (!any) buf_printf(drops, "        case %u:\n", c->tag);
             any = true;
             char *mp = adt_field_member_path(def, c, fi);
-            if (d < 0)   /* a closure: its own header drops it */
+            if (d == -2)   /* a plain struct's box */
+                buf_printf(drops, "            if (__s->%s) tur_region_free((void *)(intptr_t)"
+                                  "__s->%s);\n", mp, mp);
+            else if (d < 0)   /* a closure: its own header drops it */
                 buf_printf(drops, "            if (__s->%s) TUR_CLOSURE_DROP(__s->%s);\n",
                            mp, mp);
             else

@@ -1,0 +1,83 @@
+;; owned-containers-plan P7: a `^thread-local` global of a sum whose
+;; constructors hold a plain struct beside their containers and closures is
+;; a place, as one on the main thread is (fixture owned-global-struct-sums):
+;; a by-value defdata holding a closure and a struct inline, a node whose
+;; struct fields are boxed, a generic monomorph (`(Hold (Vec int))`) that
+;; boxes its wide struct, a `(Result (Vec int) Pos)` whose Err payload is
+;; boxed, and a struct whose fields are such sums -- set whole and field by
+;; field (`(set! (.r rs) ...)` writes this thread's slot).  A `set!` frees
+;; the boxes and containers it replaces, and the thread's exit frees the
+;; last value's.
+(load "stdlib/thread.tur")
+
+(defn slots-new [] : ptr<void>
+  ```c
+  int64_t *p = (int64_t *)calloc(1, sizeof(int64_t)); return (void *)p;
+  ```)
+(defn slot-set [p : ptr<void> v : int] : nil
+  ```c
+  *(int64_t *)p = v;
+  ```)
+(defn slot-get [p : ptr<void>] : int
+  ```c
+  return *(int64_t *)p;
+  ```)
+(defn slots-free [p : ptr<void>] : nil
+  ```c
+  free(p);
+  ```)
+(defstruct Pos [x : int y : int])
+(defstruct Id [v : int])
+(defdata Act (Run (fn [int] int) Pos) (Stop))
+(defdata Shape (Circle Pos (Vec int)) (Tag Id (Vec int) Pos) (Nil))
+(defdata Hold [A] (Has Pos A Id) (Gone))
+(defstruct Scene [s : Shape n : int])
+(defstruct Rs [r : (Result (Vec int) Pos) n : int])
+
+(def ^mut ^thread-local act : Act (Stop))
+(def ^mut ^thread-local shape : Shape (Nil))
+(def ^mut ^thread-local hold : (Hold (Vec int)) (Gone))
+(def ^mut ^thread-local scene : Scene (Scene (Nil) 0))
+(def ^mut ^thread-local rr : (Result (Vec int) Pos) (Err (Pos 0 0)))
+(def ^mut ^thread-local rs : Rs (Rs (Err (Pos 0 0)) 0))
+
+(defn work [k : int] : int
+  (let [^mut i 0]
+    (while (< i 3)
+      (let [j i]
+        (set! act (Run (fn [x : int] : int (+ x k j)) (Pos j k)))
+        (set! shape (if (= 0 (mod j 2)) (Circle (Pos j 1) (vec-of j)) (Tag (Id j) (vec-of 1 2) (Pos 5 k))))
+        (set! hold (Has (Pos j k) (vec-of j j j) (Id 7)))
+        (set! scene (Scene (Tag (Id 1) (vec-new) (Pos k 0)) j))
+        (set! (.s scene) (Circle (Pos k k) (vec-of 1)))
+        (set! rr (if (= 0 (mod j 2)) (Err (Pos j k)) (Ok (vec-of 1 2))))
+        (set! rs (Rs (Err (Pos k j)) j))
+        (set! (.r rs) (Err (Pos j j))))
+      (set! i (+ i 1))))
+  (+ (match act (Run f p) (f (. p y)) (Stop) 0)
+     (match shape (Circle p v) (+ (. p x) (vec-len v)) (Tag d v p) (+ (. d v) (. p y)) (Nil) 0)
+     (match hold (Has p v d) (+ (. p y) (vec-len v) (. d v)) (Gone) 0)
+     (match (. scene s) (Circle p v) (+ (. p x) (. scene n)) (Tag d v p) 0 (Nil) 0)
+     (match rr (Ok v) (vec-len v) (Err p) (* 100 (. p y)))
+     (match (. rs r) (Ok v) 0 (Err p) (* 1000 (. p x)))))
+
+(defn worker [arg : ptr<void>] : ptr<void>
+  (slot-set arg (work (slot-get arg)))
+  arg)
+
+(defn main [] : int
+  (println (work 1))
+  (let [sa (slots-new)
+        sb (slots-new)]
+    (slot-set sa 5)
+    (slot-set sb 7)
+    (unsafe
+      (let [ta (thread-spawn-fn worker sa)
+            tb (thread-spawn-fn worker sb)]
+        (thread-join ta)
+        (thread-join tb)))
+    (println (slot-get sa))
+    (println (slot-get sb))
+    (slots-free sa)
+    (slots-free sb))
+  0)

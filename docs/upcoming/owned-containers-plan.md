@@ -55,11 +55,12 @@
 > arms borrow them), as a struct's field too, in the struct or a nested
 > one, and closures in such a sum's constructors (2026-12-03: a defdata
 > of closures, an `(Option (fn ...))`, a `(Result (fn ...) E)`), and a
-> generic defdata of them that flows by value (2026-12-03: `(Bag int)`)**:
+> generic defdata of them that flows by value (2026-12-03: `(Bag int)`),
+> with plain structs beside them (2026-12-03)**:
 > a `set!` frees what it replaces, deferred while a use holding it runs,
 > and a `^thread-local` one's thread exit frees its last value. A global
 > or struct field that owns something else (a sum carrying a container or
-> a closure that is recursive or also holds a struct; a nested struct
+> a closure that is recursive or also holds a struct that owns something; a nested struct
 > holding an rc handle), and a container whose elements own something else (a sum
 > carrying a container or a closure, such as an Option of a Vec; a key or
 > Set element that owns something), are still refused (TUR-E0722). A sum of scalars or of a plain
@@ -2239,6 +2240,44 @@ Each phase lands with a leak-checked fixture for what it frees and an
      `errors/owned-global-closure-sum-set` refuse a recursive generic
      defdata (and a struct field of a sum that also holds a struct) in
      place of the generic ones.
+   - **A sum whose constructors also hold a plain struct** (built
+     2026-12-03): the same place -- `(defdata Shape (Circle Pos (Vec int))
+     (Nil))`, a by-value `(defdata Act (Run (fn [int] int) Pos) (Stop))`, a
+     generic `(Hold (Vec int))` of `(Has Pos A Id)`, a `(Result (Vec int)
+     Pos)` -- and a struct global's field of one. `ov_csum_def` takes a
+     field of a plain struct (one constructor, owns nothing:
+     `ov_csum_type_plain_struct`). Held inline (a non-generic by-value sum,
+     or a generic monomorph's one-word struct) it needs nothing; held in a
+     box of its own (`ov_csum_field_boxed`: every struct field of a node,
+     which its caller boxes; a generic monomorph's struct wider than a word,
+     `adt_field_is_wide_box`; a Result's payload, its pointer box) the
+     `set!` frees the box in that constructor's arm. A `match` binder takes
+     a copy of the struct, not the box, so the box's word is read out of
+     the old value instead: `(tur-owned-sum-field-word (& OLD) CI FI)`,
+     folded by the compiled backend (the word when OLD is constructor CI, 0
+     otherwise; the interpreter's body is 0, it keeps no boxes), then
+     `tur-owned-box-release`. A node is lent (`&`): it is a move type, and
+     `tur-owned-node-release` consumes it after. A struct place compares
+     an arm that holds no container by its first box word
+     (`ov_csum_same_form`): a new value that hands the old sum back holds
+     the same box, and a new constructor boxes a copy. A thread's exit
+     frees the box (`owned_csum_exit_desc` -2). Still refused (TUR-E0722):
+     a struct in the sum that owns something itself. A sum of plain values
+     and structs alone is no place: a generic one's monomorph is a copy
+     type whose copies share the box
+     ([generic-sum-wide-struct-box-has-no-owner](../reported/generic-sum-wide-struct-box-has-no-owner.md)).
+     Found and fixed on the way, flag-independent:
+     [generic-sum-wide-struct-field-match-binds-the-box](../archive/generic-sum-wide-struct-field-match-binds-the-box.md)
+     (a `match` on `(Hold int)` did not compile) and
+     [thread-local-struct-field-set-not-an-lvalue](../archive/thread-local-struct-field-set-not-an-lvalue.md)
+     (`(set! (.x g) v)` on a `^thread-local` struct did not compile).
+     Filed: [let-generalized-sum-local-ascribed-not-bridged](../reported/let-generalized-sum-local-ascribed-not-bridged.md).
+     Fixtures: `owned-global-struct-sums`,
+     `owned-global-thread-local-struct-sums` (both leak-checked; the
+     interpreter prints the same for the first),
+     `generic-sum-wide-struct-field-match`, `thread-local-struct-field-set`;
+     `errors/owned-global-sum-container-set`'s `held` now holds a struct
+     that owns a Vec.
    - **Not taken: a sum whose payload is a container or a closure, as an
      element** (`(Vec (Option (Vec int)))`, a Vec of optional callbacks).
      The global itself and a struct global's field are taken (above): each
