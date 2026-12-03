@@ -372,9 +372,12 @@ so far:
   `(score-of g)` of `[g : Game]`. Returning one of its containers out of
   the arm, or handing the binder to a function that keeps, returns or frees
   one, is TUR-E0720.
-  Not yet: a recursive `defdata`, one that holds a struct that owns
-  something besides containers, and a `^thread-local` one that holds a
-  struct of containers.
+  The struct may hold closures as well, or closures alone -- `(defdata Slot
+  (Full Handler) (Empty))` of `(defstruct Handler [f : (fn [int] int) n :
+  int])`: call one through the binder in place, `((. h f) x)`, as an arm's
+  own closure (below). Not yet: a recursive `defdata`, one that holds a
+  struct that owns something besides containers and closures, and a
+  `^copy` struct of closures, whose copies share them.
 - **The constructors may hold closures too** -- `(defdata Act (Run (fn
   [int] int)) (Stop))`, one with a `Vec` and a closure in an arm, an
   `(Option (fn [int] int))` or a `(Result (fn [int] int) E)` global, and a
@@ -387,7 +390,7 @@ so far:
   parameter is TUR-E0719. Call an arm's closure in place, `(match act (Run
   f) (f x) (Stop) 0)`; returning it or keeping it is TUR-E0720. A sum that
   holds a closure where no place frees it -- a recursive `defdata`, or a
-  closure inside a struct inside the sum -- is refused its `set!`
+  closure inside a `^copy` struct inside the sum -- is refused its `set!`
   (TUR-E0722), which would leak the closure.
 - **A global owns only an initial value nothing else holds.** Start it
   from a constructor, a fresh container, `(rc/of ...)`, or a call of a
@@ -397,19 +400,20 @@ so far:
   holds, so their `set!` is TUR-E0722.
 - **A `^thread-local` global's last value is freed when its thread exits**,
   with all it owns: containers, closures, rc counts, optional structs, the
-  containers, closures and struct boxes a sum's constructor holds (and a
-  defdata's node)
+  containers, closures and struct boxes a sum's constructor holds -- the
+  containers and closures of a struct in it too -- (and a defdata's node)
   and the boxed parts of a struct.
 - **Some globals that hold a container cannot be reassigned yet.** A struct
   with a field that owns something else (a sum that carries a container or
   a closure and is recursive or also holds a struct that owns something
-  besides containers; a nested struct that holds an `rc` handle), a
+  besides containers and closures; a nested struct that holds an `rc`
+  handle), a
   container whose elements own something else (a sum that carries a
   container, such as an `Option` of a `Vec` -- an `Option` of an `int` or
   of a plain struct is freed; a `Set` element or `Map` key that owns
   something -- a plain struct is freed), or a sum that carries a container
   or a closure (a defdata that is recursive or also holds a struct that
-  owns something besides containers) is not
+  owns something besides containers and closures) is not
   freed when a `set!` replaces it, so for now the flag refuses the `set!`
   (TUR-E0722) rather than leak it. Change the container in place (`vec-push!`,
   `vec-set!`, `mutmap-set!`, ...). The rest of phase P7 of the plan lifts

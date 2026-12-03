@@ -16,16 +16,12 @@
 ;;            `set!` replaces only when it owns its initial value (a
 ;;            constructor over fresh containers), and this one does not
 ;;   held  -- a struct whose field is a defdata that holds, beside its
-;;            Vec, a struct that owns a closure as well as a Vec (a
+;;            Vec, a struct that owns an optional Vec as well as a Vec (a
 ;;            defdata of plain values, plain structs, structs of
-;;            containers, containers and closures, generic or not, is a
-;;            place, fixtures owned-global-struct-sum-field,
-;;            owned-global-generic-sums, owned-global-struct-sums and
-;;            owned-global-cstruct-sums)
-;;   tl    -- a `^thread-local` global of a defdata whose constructor holds
-;;            a struct of containers: its thread's exit frees no container
-;;            inside a struct yet (one of plain values and containers is
-;;            freed there, fixture owned-global-thread-local-sums)
+;;            containers and closures, containers and closures, generic or
+;;            not, is a place, fixtures owned-global-struct-sum-field,
+;;            owned-global-generic-sums, owned-global-struct-sums,
+;;            owned-global-cstruct-sums and owned-global-closure-struct-sums)
 ;;
 ;; Change the container in place instead, through a `match` on the global.
 ;; A sum or a field that reaches no container (an enum, an `(Option int)`)
@@ -35,24 +31,20 @@
 
 (defdata Shape (Poly (Vec int)) (Dot))
 (defdata Bag [A] (Full (Vec A) (Bag A)) (Empty))
-(defstruct Pocket [items : (Vec int) f : (fn [int] int)])
+(defstruct Pocket [items : (Vec int) o : (Option (Vec int))])
 (defdata Kit (Has (Vec int) Pocket) (Bare))
 (defstruct Held [items : (Vec int) kit : Kit])
-(defstruct Bin [items : (Vec int) n : int])
-(defdata Kit2 (Got Bin) (Gone))
 
 (def keep : (Vec int) (vec-new))
 (def ^mut bag : (Bag int) (Empty))
 (def ^mut maybe : (Option (Vec int)) (Some keep))
 (def ^mut shape : Shape (Poly keep))
 (def ^mut held : Held (Held (vec-new) (Bare)))
-(def ^mut ^thread-local tl : Kit2 (Gone))
 
 (defn main [] : int
   (set! bag (Full (vec-of 1) (Empty)))
   (set! maybe (:: (None) (Option (Vec int))))
   (set! shape (Poly (vec-new)))
-  (set! held (Held (vec-new) (Has (vec-of 2) (Pocket (vec-of 3) (fn [x : int] : int x)))))
-  (set! tl (Got (Bin (vec-of 4) 0)))
+  (set! held (Held (vec-new) (Has (vec-of 2) (Pocket (vec-of 3) (Some (vec-of 4))))))
   (println 1)
   0)

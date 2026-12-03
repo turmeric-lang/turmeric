@@ -20,6 +20,8 @@ const Type *owned_place_exit_sum(const Binding *b);
 const Type *owned_place_exit_csum(const Binding *b);
 const AdtDef *owned_csum_exit_def(const Type *t, bool *node);
 int64_t owned_csum_exit_desc(const Type *t, uint32_t ci, uint32_t fi);
+bool owned_csum_exit_cstruct_leaf(const Type *t, uint32_t ci, uint32_t fi, uint32_t li,
+                                  const AdtDef **sdef, const char **name, int64_t *desc);
 
 /* owned-containers-plan P7: free the sum of containers the C lvalue `x` (of
  * type `t`) holds, at a `^thread-local` place's thread exit, under `guard`:
@@ -51,7 +53,51 @@ static void emit_owned_csum_exit_free(Buf *drops, const char *guard, const char 
             if (!any) buf_printf(drops, "        case %u:\n", c->tag);
             any = true;
             char *mp = adt_field_member_path(def, c, fi);
-            if (d == -2)   /* a plain struct's box */
+            if (d == -3 || d == -4) {
+                /* a struct of containers, inline or in a box: each
+                 * container by its field, then the box */
+                const AdtDef *sd = NULL;
+                const char *ln = NULL;
+                int64_t ld = 0;
+                for (uint32_t li = 0;
+                     owned_csum_exit_cstruct_leaf(t, ci, fi, li, &sd, &ln, &ld); li++) {
+                    if (!ld || (ld > 0 && !dropw)) continue;
+                    char *fn = mangle_field_name(ln);
+                    if (ld < 0) {   /* a closure: its own header drops it */
+                        Buf lb; buf_init(&lb);
+                        if (d == -4) {
+                            char *smn = mangle_adt_name(sd->name);
+                            buf_printf(&lb, "((tur_adt_%s *)(intptr_t)__s->%s)->%s", smn, mp, fn);
+                            free(smn);
+                        } else {
+                            buf_printf(&lb, "__s->%s.%s", mp, fn);
+                        }
+                        buf_putc(&lb, '\0');
+                        if (d == -4)
+                            buf_printf(drops, "            if (__s->%s && %s) TUR_CLOSURE_DROP(%s);\n",
+                                       mp, lb.data, lb.data);
+                        else
+                            buf_printf(drops, "            if (%s) TUR_CLOSURE_DROP(%s);\n",
+                                       lb.data, lb.data);
+                        buf_free(&lb);
+                    } else if (d == -4) {
+                        char *smn = mangle_adt_name(sd->name);
+                        buf_printf(drops, "            if (__s->%s) (void)%s((int64_t)(intptr_t)"
+                                          "((tur_adt_%s *)(intptr_t)__s->%s)->%s, "
+                                          "INT64_C(%lld));\n",
+                                   mp, dropw, smn, mp, fn, (long long)ld);
+                        free(smn);
+                    } else {
+                        buf_printf(drops, "            (void)%s((int64_t)(intptr_t)__s->%s.%s, "
+                                          "INT64_C(%lld));\n",
+                                   dropw, mp, fn, (long long)ld);
+                    }
+                    free(fn);
+                }
+                if (d == -4)
+                    buf_printf(drops, "            if (__s->%s) tur_region_free((void *)(intptr_t)"
+                                      "__s->%s);\n", mp, mp);
+            } else if (d == -2)   /* a plain struct's box */
                 buf_printf(drops, "            if (__s->%s) tur_region_free((void *)(intptr_t)"
                                   "__s->%s);\n", mp, mp);
             else if (d < 0)   /* a closure: its own header drops it */

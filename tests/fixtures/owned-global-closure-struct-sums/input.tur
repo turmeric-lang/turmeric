@@ -1,0 +1,94 @@
+;; owned-containers-plan P7: a global of a sum whose constructor holds a
+;; struct of closures -- alone, or beside containers and plain values -- is
+;; a sum place, as one that holds a struct of containers is (fixture
+;; owned-global-cstruct-sums).  Such a struct needs drop glue, so the sum
+;; holds it boxed.  A `set!` frees the containers the old struct holds,
+;; drops its closures once no call through the global is running, and
+;; frees the box.  A `match` binder of the struct is an alias of the place:
+;; its closures are called in place, `((. h f) x)`.  Each of these globals'
+;; `set!` was refused (TUR-E0722) before.
+;;
+;;   slot  -- a defdata of a struct of a closure and an int.  Its new value
+;;            builds the struct there over a fresh closure or a local
+;;            (moved), or comes from a function that builds it (mkh)
+;;   cur   -- `(Option Handler)`
+;;   kit   -- a defdata of a Vec and a struct of a Vec and a closure
+;;   held  -- a struct whose field is such a sum; a field `set!` frees the
+;;            field's old sum
+;;   once  -- its closure reassigns the global while it runs: the closure is
+;;            dropped when the call returns
+(defstruct Handler [f : (fn [int] int) n : int])
+(defstruct Pocket [items : (Vec int) f : (fn [int] int)])
+(defdata Slot (Full Handler) (Empty))
+(defdata Kit (Has (Vec int) Pocket) (Bare))
+(defstruct Held [items : (Vec int) kit : Kit])
+
+(def ^mut slot : Slot (Empty))
+(def ^mut cur : (Option Handler) (None))
+(def ^mut kit : Kit (Bare))
+(def ^mut held : Held (Held (vec-new) (Bare)))
+(def ^mut once : Slot (Empty))
+
+(defn mkh [k : int] : Handler
+  (Handler (fn [x : int] : int (+ x k)) k))
+
+(defn run-slot [x : int] : int
+  (match slot
+    (Full h) (+ ((. h f) x) (. h n))
+    (Empty)  -1))
+
+(defn run-cur [x : int] : int
+  (match cur
+    (Some h) ((. h f) x)
+    (None)   -1))
+
+(defn run-kit [x : int] : int
+  (match kit
+    (Has v p) (+ (vec-len v) (vec-len (. p items)) ((. p f) x))
+    (Bare)    -1))
+
+(defn run-held [x : int] : int
+  (match (. held kit)
+    (Has v p) (+ (vec-len v) ((. p f) x))
+    (Bare)    -1))
+
+(defn clear-once [x : int] : int
+  (set! once (Empty))
+  x)
+
+(defn run-once [x : int] : int
+  (match once
+    (Full h) ((. h f) x)
+    (Empty)  -1))
+
+(defn main [] : int
+  (let [k 10]
+    (set! slot (Full (Handler (fn [x : int] : int (* x k)) 1))))
+  (println (run-slot 3))                               ; 30+1 = 31
+  (set! slot (Full (mkh 5)))
+  (println (run-slot 3))                               ; 8+5 = 13
+  (let [g (fn [x : int] : int (- x 1))]
+    (set! slot (Full (Handler g 2))))
+  (println (run-slot 3))                               ; 2+2 = 4
+  (set! slot (Empty))
+  (println (run-slot 3))                               ; -1
+  (set! cur (Some (Handler (fn [x : int] : int (+ x 100)) 0)))
+  (println (run-cur 1))                                ; 101
+  (set! cur (None))
+  (println (run-cur 1))                                ; -1
+  (set! kit (Has (vec-of 1 2) (Pocket (vec-of 3) (fn [x : int] : int (* 2 x)))))
+  (println (run-kit 4))                                ; 2+1+8 = 11
+  (set! kit (Bare))
+  (println (run-kit 4))                                ; -1
+  (set! held (Held (vec-new) (Has (vec-of 2) (Pocket (vec-of 3) (fn [x : int] : int x)))))
+  (println (run-held 7))                               ; 1+7 = 8
+  (set! (.kit held) (Has (vec-of 1 1 1) (Pocket (vec-new) (fn [x : int] : int (+ x 1)))))
+  (println (run-held 7))                               ; 3+8 = 11
+  (let [k 10]
+    (set! once (Full (Handler (fn [x : int] : int (+ (clear-once x) k)) 0))))
+  (println (run-once 3))                               ; 3+10 = 13
+  (println (run-once 3))                               ; -1
+  (set! slot (Full (mkh 1)))
+  (set! cur (Some (mkh 2)))
+  (set! kit (Has (vec-of 1) (Pocket (vec-of 1) (fn [x : int] : int x))))
+  0)

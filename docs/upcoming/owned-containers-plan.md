@@ -56,7 +56,8 @@
 > one, and closures in such a sum's constructors (2026-12-03: a defdata
 > of closures, an `(Option (fn ...))`, a `(Result (fn ...) E)`), and a
 > generic defdata of them that flows by value (2026-12-03: `(Bag int)`),
-> with plain structs beside them (2026-12-03)**:
+> with plain structs beside them, and structs of containers and closures
+> in them (2026-12-03: `(Running Game)`, `(Full Handler)`)**:
 > a `set!` frees what it replaces, deferred while a use holding it runs,
 > and a `^thread-local` one's thread exit frees its last value. A global
 > or struct field that owns something else (a sum carrying a container or
@@ -2329,6 +2330,33 @@ Each phase lands with a leak-checked fixture for what it frees and an
      `errors/owned-global-sum-container-set`'s `held` now holds a struct
      that owns a closure beside its Vec, and its `tl` is a `^thread-local`
      one.
+   - **A struct of containers and closures in a sum, and a `^thread-local`
+     one** (built 2026-12-03): `(defdata Slot (Full Handler) (Empty))` of
+     `(defstruct Handler [f : (fn [int] int) n : int])`, and the struct of
+     containers above in a `^thread-local` global. `ov_csum_type_cstruct`
+     also takes a closure field when the struct is not `^copy`
+     (`ov_cstruct_owner_field`); such a struct `needs_drop_glue`, so a
+     non-generic one is boxed (`ov_csum_field_boxed`) and its CtorField,
+     which carries no `full_type`, is typed from its def
+     (`ov_csum_field_type`). The free arm hands each closure leaf to
+     `tur-owned-place-replace`, deferred while a call through the place
+     runs, as a closure sum's arm does. R1: a closure argument of the
+     struct's constructor is a fresh lambda or a local moved; a function
+     that returns such a struct is a rebuild too (`ov_infer_rebuild`). R2:
+     a closure field of the binder is the place's -- `((. h f) 5)` calls it
+     in place, a program `let` of it, a return of it or a store of it is
+     TUR-E0720. The thread's exit frees it by `owned_csum_exit_desc` -3
+     (inline) or -4 (boxed): each container leaf by its descriptor, each
+     closure by `TUR_CLOSURE_DROP` (`owned_csum_exit_cstruct_leaf`,
+     `emit_owned_csum_exit_free`). Still refused (TUR-E0722): a `^copy`
+     struct of closures (copies share the env), and a struct that also
+     owns an rc handle or a sum (`(Option (Vec int))`). Fixtures:
+     `owned-global-closure-struct-sums` (the interpreter prints the same),
+     `owned-global-thread-local-cstruct-sums` (leak-checked),
+     `errors/owned-global-closure-struct-sum-kept`;
+     `errors/owned-global-cstruct-sum-not-owner` gains a struct of a kept
+     closure; `errors/owned-global-sum-container-set`'s `held` now owns an
+     optional Vec, and its `tl` is gone.
    - **Not taken: a sum whose payload is a container or a closure, as an
      element** (`(Vec (Option (Vec int)))`, a Vec of optional callbacks).
      The global itself and a struct global's field are taken (above): each

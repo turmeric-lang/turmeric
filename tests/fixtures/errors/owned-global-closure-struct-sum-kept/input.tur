@@ -1,0 +1,27 @@
+;; owned-containers-plan P7: a closure of a sum place's struct is only
+;; called in place, through a `match` binder of the struct, `((. h f) x)`
+;; (fixture owned-global-closure-struct-sums).  One handed out of the arm
+;; -- returned, or bound by a `let` of the program's -- could outlive the
+;; `set!` that drops it (TUR-E0720).
+(defstruct Handler [f : (fn [int] int) n : int])
+(defdata Slot (Full Handler) (Empty))
+
+(def ^mut slot : Slot (Empty))
+
+(defn current [] : (fn [int] int)
+  (match slot
+    (Full h) (. h f)
+    (Empty)  (fn [x : int] : int x)))
+
+(defn bound [] : int
+  (match slot
+    (Full h) (let [g (. h f)]
+               (set! slot (Empty))
+               (g 1))
+    (Empty)  0))
+
+(defn main [] : int
+  (set! slot (Full (Handler (fn [x : int] : int (+ x 1)) 0)))
+  (println ((current) 1))
+  (println (bound))
+  0)

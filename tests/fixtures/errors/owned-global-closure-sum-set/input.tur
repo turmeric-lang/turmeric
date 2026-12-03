@@ -1,12 +1,14 @@
 ;; owned-containers-plan P7: a global that holds a closure inside a sum no
-;; place frees yet -- a recursive defdata, generic or not, a struct holding
-;; the closure inside a sum -- is refused a `set!` (TUR-E0722), which would
-;; leak the closures it replaces.  So is a sum place's whose initial value
-;; is not one it owns.  (A generic defdata that flows by value is a place:
-;; fixture owned-global-generic-sums.)
+;; place frees yet -- a recursive defdata, generic or not, a `^copy` struct
+;; holding the closure inside a sum, whose copies share it -- is refused a
+;; `set!` (TUR-E0722), which would leak the closures it replaces.  So is a
+;; sum place's whose initial value is not one it owns.  (A generic defdata
+;; that flows by value is a place: fixture owned-global-generic-sums; and so
+;; is a sum of a struct that holds a closure: fixture
+;; owned-global-closure-struct-sums.)
 (defdata Hook [A] (On (fn [A] A) (Hook A)) (Off))
 (defdata Chain (Link (fn [int] int) Chain) (End))
-(defstruct Handler [f : (fn [int] int) n : int])
+(defstruct ^copy Handler [f : (fn [int] int) n : int])
 (defdata Slot (Full Handler) (Empty))
 (defdata Act (Run (fn [int] int)) (Stop))
 

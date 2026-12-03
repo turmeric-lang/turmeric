@@ -1,0 +1,4 @@
+TUR-E0720
+'slot' is a `^mut` global that owns its sum (the containers and closures its constructor holds)
+this use is returned, stored, or passed where it may be kept
+binds one of its closures with `let` -- call it in place
