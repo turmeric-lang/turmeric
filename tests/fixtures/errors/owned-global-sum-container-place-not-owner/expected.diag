@@ -2,3 +2,4 @@ TUR-E0719
 'mode' is a `^mut` global that owns the containers and closures its constructor holds
 but it is a global's, which keeps it
 'res' is a `^mut` global that owns the containers and closures its constructor holds
+'bag' is a `^mut` global that owns the containers and closures its constructor holds

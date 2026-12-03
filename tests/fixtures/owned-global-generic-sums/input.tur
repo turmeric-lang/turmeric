@@ -1,0 +1,60 @@
+;; owned-containers-plan P7: a global of a generic defdata whose application
+;; flows by value (a monomorph, `tur_adt_Bag__int`, as a Result's does) and
+;; whose constructors hold plain values, containers and closures is a sum
+;; place, as a non-generic one is (fixtures owned-global-sum-container-place,
+;; owned-global-closure-sums).  A `set!` frees the containers and drops the
+;; closures the old value held; a `match` on the global borrows them for the
+;; arm.  Each of these globals' `set!` was refused (TUR-E0722) before.
+;;
+;;   bag    -- `(Bag int)`: a Vec and an int in one constructor
+;;   ei     -- `(Either2 (Vec int) (Vec int))`: both type arguments containers
+;;   hook   -- `(Hook int)`: a closure and a value
+;;   holder -- a struct whose field is a `(Bag int)`, started from a
+;;             nullary `(Empty)` (minted as the erased node, copied into the
+;;             field, and freed: it leaked, with or without the flag)
+(defdata Bag [A] (Full (Vec A) int) (Empty))
+(defdata Either2 [L R] (Lft L) (Rgt R))
+(defdata Hook [A] (On (fn [A] A) A) (Off))
+(defstruct Holder [b : (Bag int) n : int])
+
+(def ^mut bag : (Bag int) (Empty))
+(def ^mut ei : (Either2 (Vec int) (Vec int)) (Lft (vec-new)))
+(def ^mut hook : (Hook int) (Off))
+(def ^mut holder : Holder (Holder (Empty) 0))
+
+;; lent: matches its parameter and keeps nothing
+(defn bag-size [b : (& (Bag int))] : int
+  (match b (Full v n) (+ n (vec-len v)) (Empty) -1))
+
+;; builds a fresh one: its result is the caller's
+(defn fill [k : int] : (Bag int)
+  (Full (vec-of k k k) k))
+
+(defn main [] : int
+  (println (bag-size (& bag)))
+  (let [^mut i 0]
+    (while (< i 20)
+      (set! bag (Full (vec-of i i) i))
+      (set! ei (if (= 0 (mod i 2)) (Lft (vec-of 1 2 3)) (Rgt (vec-of i))))
+      (let [j i]
+        (set! hook (On (fn [x : int] : int (+ x j)) j)))
+      (set! holder (Holder (Full (vec-of 1) i) i))
+      (set! i (+ i 1))))
+  (println (bag-size (& bag)))
+  (println (match ei (Lft v) (vec-len v) (Rgt v) (+ 100 (vec-len v))))
+  (println (match hook (On f a) (f a) (Off) 0))
+  (println (match (. holder b) (Full v n) (+ n (vec-len v)) (Empty) 0))
+  ;; a local moves in; a call's fresh result too
+  (let [v (vec-of 7 8)]
+    (set! bag (Full v 1)))
+  (println (bag-size (& bag)))
+  (set! bag (fill 4))
+  (println (bag-size (& bag)))
+  ;; change the container in place through the arm
+  (match bag (Full v n) (vec-push! v 9) (Empty) nil)
+  (println (bag-size (& bag)))
+  (set! bag (Empty))
+  (println (bag-size (& bag)))
+  (set! holder (Holder (Empty) 5))
+  (println (match (. holder b) (Full v n) n (Empty) (. holder n)))
+  0)

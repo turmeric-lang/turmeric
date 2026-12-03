@@ -9482,6 +9482,20 @@ char *emit_value(EmitCtx *ctx, Buf *body, const Expr *e) {
         bool _ok = _rd && _rd->name &&
             (strcmp(_rd->name, "Option") == 0 ||
              strcmp(_rd->name, "Result") == 0);
+        /* A user generic sum whose application is a by-value monomorph (SR2's
+         * `tur_adt_Bag__int`): a constructor the elaborator could not type
+         * from its arguments -- a nullary `(Empty)` handed to a `(Bag int)`
+         * parameter or field -- is minted as the erased node and read back by
+         * value at the bridge, which copies it; the node is the caller's, as
+         * a Result's box is (the freshness analysis said so), and nothing
+         * else holds it.  Unmarked it leaked (24 bytes per
+         * `(Holder (Empty) 0)`).  The call's own type may still carry the
+         * unsolved variable (`(Bag A)`), so a constructor is marked on its
+         * own: the mark does something only where the bridge copies the node
+         * out by value, which happens only for a by-value monomorph. */
+        if (!_ok && _rd && _rd->n_type_params > 0 && !_rd->is_heap &&
+            (e->as.call_.ctor || adt_app_is_byvalue_product(_rt)))
+            _ok = true;
         if (_ok)
             emit_owned_carrier_mark(tmp);
     }

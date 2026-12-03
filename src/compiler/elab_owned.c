@@ -4156,7 +4156,8 @@ bool elab_owned_check_container_global_set(const Binding *b, Span at) {
         diag_emit_with_code(DIAG_ERROR, at, TUR_E0722_CONTAINER_GLOBAL_REASSIGNED,
                             "'%s' is a global whose value holds a container inside a "
                             "sum that a `set!` does not free yet (a defdata that is "
-                            "generic or recursive, or also holds a struct, or one in a "
+                            "recursive or also holds a struct, a generic one that "
+                            "does not flow by value, or one in a "
                             "`^thread-local` global that holds a container its "
                             "thread's exit cannot free -- in a struct field too), "
                             "and a `set!` would leak the one it "
@@ -4168,9 +4169,10 @@ bool elab_owned_check_container_global_set(const Binding *b, Span at) {
     if (cl_sum) {
         diag_emit_with_code(DIAG_ERROR, at, TUR_E0722_CONTAINER_GLOBAL_REASSIGNED,
                             "'%s' is a global whose value holds a closure inside a sum "
-                            "that a `set!` does not free yet (a defdata that is generic "
-                            "or recursive, or holds the closure in a struct; an Option "
-                            "or a Result of a struct that holds one), and a `set!` "
+                            "that a `set!` does not free yet (a defdata that is "
+                            "recursive or holds the closure in a struct, a generic one "
+                            "that does not flow by value; an Option or a Result of a "
+                            "struct that holds one), and a `set!` "
                             "would leak the one it replaces (owned-containers-plan P7); "
                             "for now hold the closure in a global of its own function "
                             "type, or in a struct's field",
@@ -4191,7 +4193,7 @@ bool elab_owned_check_container_global_set(const Binding *b, Span at) {
                             "not own them")
                    : "it is a struct with a field that holds something a `set!` "
                      "does not free yet (a sum that carries a container or a "
-                     "closure and is generic or recursive, or also holds a struct; "
+                     "closure and is recursive or also holds a struct; "
                      "two boxed structs in one constructor; or a nested struct "
                      "that holds an rc handle)")
         : ov_container_place_kind(b) == OC_NONE
@@ -6198,9 +6200,11 @@ static const Expr *ov_csum_arg_value(const Expr *a, const Expr *lt) {
     return a;
 }
 
-/* The sum `t` names: a defdata, a `(Result C E)` monomorph, or an `(Option
- * F)` of a closure (an Option of a container is OV_OPTC_PLACE's) -- its type
- * arguments in args[0..*n). */
+/* The sum `t` names: a defdata, a `(Result C E)` monomorph, an `(Option F)`
+ * of a closure (an Option of a container is OV_OPTC_PLACE's), or another
+ * generic defdata's application that is a by-value monomorph (SR2's
+ * `tur_adt_Bag__int`, as a Result's is; one on the int64 carrier is no place
+ * here) -- its type arguments in args[0..*n). */
 static const AdtDef *ov_csum_head(const Type *t, Type *args, uint8_t *n) {
     *n = 0;
     if (!t) return NULL;
@@ -6213,9 +6217,9 @@ static const AdtDef *ov_csum_head(const Type *t, Type *args, uint8_t *n) {
         *n != def->n_type_params)
         return NULL;
     if (strcmp(def->name, "Result") == 0) return def;
-    if (strcmp(def->name, "Option") == 0 && *n == 1 && ov_csum_type_closure(&args[0]))
-        return def;
-    return NULL;
+    if (strcmp(def->name, "Option") == 0)
+        return (*n == 1 && ov_csum_type_closure(&args[0])) ? def : NULL;
+    return adt_app_is_byvalue_product(*t) ? def : NULL;
 }
 
 /* Field `fi` of `c`, with the type arguments of the sum `t` put in -- an

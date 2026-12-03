@@ -3,9 +3,11 @@
 ;; (fixture owned-global-closure-sums): a defdata of closures and plain
 ;; values (a by-value tagged struct), one that also holds a container (a
 ;; node on the int64 carrier), an `(Option (fn ...))`, a
-;; `(Result (fn ...) E)`, and a struct field of one.  A `set!` drops the
-;; closure it replaces, and the thread's exit drops the last one -- its
-;; env, here a captured int -- with the containers beside it.
+;; `(Result (fn ...) E)`, a generic defdata of a Vec and a closure
+;; (`(Bag int)`, a by-value monomorph), and a struct field of one.  A
+;; `set!` drops the closure it replaces, and the thread's exit drops the
+;; last one -- its env, here a captured int -- with the containers beside
+;; it.
 (load "stdlib/thread.tur")
 
 (defn slots-new [] : ptr<void>
@@ -27,12 +29,14 @@
 
 (defdata Act (Run (fn [int] int) int) (Stop))
 (defdata Job (Task (Vec int) (fn [int] int)) (Done))
+(defdata Bag [A] (Full (Vec A) (fn [A] A)) (Empty))
 (defstruct Panel [on : (Option (fn [int] int)) n : int])
 
 (def ^mut ^thread-local act : Act (Stop))
 (def ^mut ^thread-local job : Job (Done))
 (def ^mut ^thread-local cb : (Option (fn [int] int)) (None))
 (def ^mut ^thread-local rr : (Result (fn [int] int) int) (Err 0))
+(def ^mut ^thread-local gbag : (Bag int) (Empty))
 (def ^mut ^thread-local panel : Panel (Panel (None) 0))
 
 (defn work [k : int] : int
@@ -46,13 +50,15 @@
         (set! job (Task (vec-of k j) (fn [x : int] : int (* x k))))
         (set! cb (Some (fn [x : int] : int (- x k))))
         (set! rr (Ok (fn [x : int] : int (+ x j))))
-        (set! panel (Panel (Some (fn [x : int] : int (+ x x k))) j)))
+        (set! panel (Panel (Some (fn [x : int] : int (+ x x k))) j))
+        (set! gbag (Full (vec-of j k) (fn [x : int] : int (* 2 x)))))
       (set! i (+ i 1))))
   (+ (match act (Run f n) (+ (f 10) n) (Stop) 0)
      (match job (Task v f) (+ (vec-len v) (f 2)) (Done) 0)
      (match cb (Some f) (f 100) (None) 0)
      (match rr (Ok f) (f 1000) (Err e) e)
-     (match (. panel on) (Some f) (f 1) (None) 0)))
+     (match (. panel on) (Some f) (f 1) (None) 0)
+     (match gbag (Full v f) (f (vec-len v)) (Empty) 0)))
 
 (defn worker [arg : ptr<void>] : ptr<void>
   (slot-set arg (work (slot-get arg)))

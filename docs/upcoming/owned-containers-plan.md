@@ -54,12 +54,13 @@
 > frees the old constructor's containers and a defdata's node, its `match`
 > arms borrow them), as a struct's field too, in the struct or a nested
 > one, and closures in such a sum's constructors (2026-12-03: a defdata
-> of closures, an `(Option (fn ...))`, a `(Result (fn ...) E)`)**:
+> of closures, an `(Option (fn ...))`, a `(Result (fn ...) E)`), and a
+> generic defdata of them that flows by value (2026-12-03: `(Bag int)`)**:
 > a `set!` frees what it replaces, deferred while a use holding it runs,
 > and a `^thread-local` one's thread exit frees its last value. A global
 > or struct field that owns something else (a sum carrying a container or
-> a closure that is generic or recursive, or also holds a struct; a nested
-> struct holding an rc handle), and a container whose elements own something else (a sum
+> a closure that is recursive or also holds a struct; a nested struct
+> holding an rc handle), and a container whose elements own something else (a sum
 > carrying a container or a closure, such as an Option of a Vec; a key or
 > Set element that owns something), are still refused (TUR-E0722). A sum of scalars or of a plain
 > struct (an Option of an int or of a Pos) is freed, and so is a Set of
@@ -2193,8 +2194,9 @@ Each phase lands with a leak-checked fixture for what it frees and an
      TUR-E0719. R2: an arm's closure binder is the place's
      (`ov_csum_binder`): calling it in place is fine, keeping or returning
      it is TUR-E0720. Refused (TUR-E0722, `ov_type_reaches_sum_closure`): a
-     closure inside a sum that is generic or recursive, or held in a struct
-     inside the sum, and an Option or a Result of a struct that holds one --
+     closure inside a sum that is generic or recursive (a generic one that
+     flows by value is a place since; below), or held in a struct inside
+     the sum, and an Option or a Result of a struct that holds one --
      before, such a global was not refused at all, and a `set!` leaked the
      closure it replaced. A closure the place drops leaves a `^mut` it
      captured behind
@@ -2205,6 +2207,29 @@ Each phase lands with a leak-checked fixture for what it frees and an
      `errors/owned-global-closure-sum-set`,
      `errors/owned-global-closure-sum-kept`,
      `errors/owned-global-closure-sum-not-owner`.
+   - **A global of a generic defdata** (built 2026-12-03): the same place.
+     SR2 (`adt_app_is_byvalue_product`) gives a generic sum's application a
+     by-value monomorph, `tur_adt_Bag__int`, as it gives a Result's, so
+     `ov_csum_head` takes any generic defdata's application it says flows by
+     value (`(Bag int)`, `(Either2 (Vec int) (Vec int))`, `(Hook int)` of a
+     closure), with its arguments put into each field as a Result's are; an
+     Option keeps its own rule (a closure only), and one on the int64
+     carrier is no place. Nothing else was generic-specific: the `set!`
+     free, R1, R2, the struct leaf and the thread exit took it as they take
+     a Result. A recursive defdata, generic or not, stays refused. Found
+     and fixed on the way, flag-independent:
+     [generic-sum-nullary-ctor-node-leaks](../archive/generic-sum-nullary-ctor-node-leaks.md)
+     -- `(Holder (Empty) 0)` minted `(Empty)` as the erased node, copied it
+     into the `(Bag int)` field and leaked the node. Fixtures:
+     `owned-global-generic-sums` (leak-checked; the interpreter prints the
+     same), `generic-sum-nullary-ctor-node-freed` (flag off, leak-checked);
+     `owned-global-thread-local-closure-sums` gained a `^thread-local`
+     `(Bag int)` of a Vec and a closure, the two
+     `errors/owned-global-sum-container-place-*` fixtures a `(Bag int)`
+     case, and `errors/owned-global-sum-container-set` and
+     `errors/owned-global-closure-sum-set` refuse a recursive generic
+     defdata (and a struct field of a sum that also holds a struct) in
+     place of the generic ones.
    - **Not taken: a sum whose payload is a container or a closure, as an
      element** (`(Vec (Option (Vec int)))`, a Vec of optional callbacks).
      The global itself and a struct global's field are taken (above): each

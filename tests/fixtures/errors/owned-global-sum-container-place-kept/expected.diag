@@ -1,3 +1,4 @@
 TUR-E0720
 'mode' is a `^mut` global that owns its sum (the containers and closures its constructor holds)
 'res' is a `^mut` global that owns its sum (the containers and closures its constructor holds)
+'bag' is a `^mut` global that owns its sum (the containers and closures its constructor holds)

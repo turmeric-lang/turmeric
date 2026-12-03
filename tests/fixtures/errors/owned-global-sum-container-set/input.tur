@@ -4,9 +4,9 @@
 ;; the Vec the `set!` replaces; the flag refuses the reassignment instead
 ;; (TUR-E0722):
 ;;
-;;   bag   -- a generic defdata with a Vec in a constructor (a Result
-;;            of a Vec is a place, fixture owned-global-result-container-place;
-;;            other generic sums are not yet)
+;;   bag   -- a recursive generic defdata with a Vec in a constructor (a
+;;            generic one that flows by value is a place, fixture
+;;            owned-global-generic-sums)
 ;;   maybe -- an `(Option (Vec int))` that starts from another global's Vec:
 ;;            such a global frees the container a `set!` replaces only when
 ;;            it owns its initial value (`None`, or `(Some C)` of a fresh
@@ -15,10 +15,10 @@
 ;;            another global's Vec: such a global frees the containers a
 ;;            `set!` replaces only when it owns its initial value (a
 ;;            constructor over fresh containers), and this one does not
-;;   held  -- a struct whose field is a generic defdata with a Vec in a
-;;            constructor (a non-generic one of containers and closures is
-;;            a place, fixtures owned-global-struct-sum-field and
-;;            owned-global-closure-sums)
+;;   held  -- a struct whose field is a defdata that holds a struct beside
+;;            its Vec (a defdata of containers and closures, generic or
+;;            not, is a place, fixtures owned-global-struct-sum-field and
+;;            owned-global-generic-sums)
 ;;
 ;; Change the container in place instead, through a `match` on the global.
 ;; A sum or a field that reaches no container (an enum, an `(Option int)`)
@@ -27,19 +27,21 @@
 ;; does (fixture owned-global-sum-container-place).
 
 (defdata Shape (Poly (Vec int)) (Dot))
-(defdata Bag [A] (Full (Vec A)) (Empty))
-(defstruct Held [items : (Vec int) bag : (Bag int)])
+(defdata Bag [A] (Full (Vec A) (Bag A)) (Empty))
+(defstruct Pos [x : int y : int])
+(defdata Kit (Has (Vec int) Pos) (Bare))
+(defstruct Held [items : (Vec int) kit : Kit])
 
 (def keep : (Vec int) (vec-new))
 (def ^mut bag : (Bag int) (Empty))
 (def ^mut maybe : (Option (Vec int)) (Some keep))
 (def ^mut shape : Shape (Poly keep))
-(def ^mut held : Held (Held (vec-new) (Empty)))
+(def ^mut held : Held (Held (vec-new) (Bare)))
 
 (defn main [] : int
-  (set! bag (Full (vec-of 1)))
+  (set! bag (Full (vec-of 1) (Empty)))
   (set! maybe (:: (None) (Option (Vec int))))
   (set! shape (Poly (vec-new)))
-  (set! held (Held (vec-new) (Full (vec-of 2))))
+  (set! held (Held (vec-new) (Has (vec-of 2) (Pos 1 2))))
   (println 1)
   0)

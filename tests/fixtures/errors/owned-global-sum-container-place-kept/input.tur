@@ -9,12 +9,16 @@
 ;;             global keeps the container
 ;;   r      -- binds the Vec out of a `match` on a `(Result (Vec int) int)`
 ;;             global, past the `set!` that frees it
+;;   g      -- binds the Vec out of a `match` on a `(Bag int)` global (a
+;;             generic defdata), past the `set!` that frees it
 ;;
 ;; A new value that holds another global's Vec is refused too (fixture
 ;; owned-global-sum-container-place-not-owner).
 (defdata Mode (Idle) (Drag (Vec int) int))
 (def ^mut mode : Mode (Idle))
 (def ^mut res : (Result (Vec int) int) (Err 0))
+(defdata Bag [A] (Full (Vec A)) (Empty))
+(def ^mut bag : (Bag int) (Empty))
 (defn get-v [m : (& Mode)] : (Vec int)
   (match @m (Drag v k) v (Idle) (vec-new)))
 (defn main [] : int
@@ -27,4 +31,8 @@
   (let [r (match res (Ok v) v (Err e) (vec-new))]
     (set! res (Err 1))
     (println (vec-len r)))
+  (set! bag (Full (vec-of 1)))
+  (let [g (match bag (Full v) v (Empty) (vec-new))]
+    (set! bag (Empty))
+    (println (vec-len g)))
   0)
