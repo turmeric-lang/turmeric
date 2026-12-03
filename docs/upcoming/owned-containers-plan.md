@@ -552,6 +552,14 @@ the flag forced on (a user experiments file enabling it for every fixture):
   `errors/owned-global-unowned-init`; `errors/owned-global-sum-place-kept`
   gained the field-store refusals, and `set-bang-open-constructor` (flag
   off) a field store of `None`.
+- **An `(Option Pos)` in a nested struct, and getters of a struct's
+  optional struct (2026-12-03): the same 18 refused.** A struct global
+  whose nested struct holds an optional struct is a place; a getter of a
+  struct place's optional struct is a read. Suite forced on: 4543 passed,
+  the same 23 failed. The leak-check gate forced on: 413 pass, 25 known,
+  the same 8 refused, no ASan error. Flag off: 4566 passed, 0 failed. New
+  fixtures: `owned-global-nested-option` (leak-checked; the interpreter
+  prints the same), `errors/owned-global-nested-option-kept`.
 - **Found by P6's probes:** an annotated fn-typed global initialised from a
   `let` that yields a capturing lambda segfaults at its first call, with or
   without the flag
