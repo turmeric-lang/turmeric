@@ -11979,14 +11979,21 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                  * inline, its payload struct a box of its own: the word is
                  * the live constructor's payload box (one at most per
                  * constructor, ov_glued_sum_one_box), 0 when it has none. */
+                /* (A variable of one too, `(& g)` -- a global the sum place
+                 * of the plan's P7 owns: a sum of more than one constructor.) */
+                const Expr *sumx = NULL;
                 if (!boxed && sd && root && root->kind == EX_VAR && fi < sd->ctors[0]->n_fields &&
-                    sd->n_ctors == 1 && sd->ctors[0] && gf) {
-                    Type ft = emit_resolve_type(ctx, gf->type);
+                    sd->n_ctors == 1 && sd->ctors[0] && gf)
+                    sumx = gf;
+                else if (gf && gf->kind == EX_VAR)
+                    sumx = gf;
+                if (sumx) {
+                    Type ft = emit_resolve_type(ctx, sumx->type);
                     AdtDef *sdef = NULL;
                     Type sargs[16];
                     uint8_t sn = 0;
                     if (type_extract_adt_app(&ft, &sdef, sargs, &sn) && sdef && !sdef->is_heap &&
-                        sdef->n_ctors > 0) {
+                        sdef->n_ctors > (sumx == gf && gf->kind == EX_VAR ? 1u : 0u)) {
                         char *slot = emit_value(ctx, body, bw);
                         const char *cn = emit_type_c_name(ctx, ft);
                         Buf wb; buf_init(&wb);

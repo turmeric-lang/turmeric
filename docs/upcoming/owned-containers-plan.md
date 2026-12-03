@@ -43,7 +43,9 @@
 > included, read by their path; and a nested struct that holds a closure,
 > which is stored boxed -- its closures and its box are the place's
 > too; an rc handle field, whose count a `set!` releases; and an
-> `(Option Pos)` field, whose payload box a `set!` frees)**:
+> `(Option Pos)` field, whose payload box a `set!` frees -- either one
+> enough on its own to make the struct a place), and a global that is an
+> `(Option Pos)` itself (a getter's call reads it)**:
 > a `set!` frees what it replaces, deferred while a use holding it runs,
 > and a `^thread-local` one's thread exit frees its last value. A struct
 > field that owns something else (a sum carrying a container, a nested
@@ -524,6 +526,19 @@ the flag forced on (a user experiments file enabling it for every fixture):
   An enum or an `(Option int)` field reaches none and is not refused.
   Suite forced on: 4535 passed, the same 23 failed. Flag off: 4558 passed,
   0 failed. New fixture: `errors/owned-global-sum-container-set`.
+- **A global that is an `(Option Pos)`, and a struct of sums or rc handles
+  alone (2026-12-03): the same 18 refused.** A `(def ^mut sel : (Option
+  Pos) ...)` global is a place of its own (`OV_SUM_PLACE`), whose `set!`
+  frees the old payload box, and a getter of one is a read of it; a struct
+  global whose only owning fields are optional structs or rc handles is a
+  struct place (it needed a container before). Both leaked a box or a count
+  per `set!`. Suite forced on: 4539 passed, the same 23 failed. The
+  leak-check gate forced on: 411 pass, 25 known, the same 8 refused, no
+  ASan error. Flag off: 4562 passed, 0 failed. New fixtures:
+  `owned-global-sum-place`, `owned-global-struct-sums-only` (both
+  leak-checked, compiled only), `errors/owned-global-sum-place-kept`, and,
+  flag off, `set-bang-open-constructor` -- `(set! sel None)` was a type
+  error ([set-bang-open-constructor-refused](../archive/set-bang-open-constructor-refused.md)).
 - **Found by P6's probes:** an annotated fn-typed global initialised from a
   `let` that yields a capturing lambda segfaults at its first call, with or
   without the flag
@@ -1572,9 +1587,9 @@ Each phase lands with a leak-checked fixture for what it frees and an
      (leak-checked; flag off it leaks 5272 B in 161 allocations) and, flag
      off, `map-merge-struct-keys` (leak-checked: the merged count, and the
      set algebra read after its sources are freed). Found on the way, flag
-     off: `(set! xs (vec-new))` for a `(Vec int)` binding is refused
-     ([set-bang-open-constructor-refused](../reported/set-bang-open-constructor-refused.md));
-     a place's rewritten `set!` hides it with the flag on.
+     off: `(set! xs (vec-new))` for a `(Vec int)` binding was refused
+     ([set-bang-open-constructor-refused](../archive/set-bang-open-constructor-refused.md),
+     fixed 2026-12-03); a place's rewritten `set!` hid it with the flag on.
    - **Sums of a plain struct** (built 2026-12-02): an `Option` or a
      `Result` holds a plain struct through a pointer -- a box of its own
      inside the element's box -- which no container free followed, flag on
@@ -1719,8 +1734,9 @@ Each phase lands with a leak-checked fixture for what it frees and an
      word, with no count (the default model counts a by-value product's
      direct rc fields only), so a nested struct that holds one keeps the
      global from being a place (TUR-E0722), as before. A struct of rc
-     handles and scalars alone is not a place either (the place needs a
-     container); its `set!` leaks the old count, as without the flag.
+     handles and scalars alone is a place too since 2026-12-03 (the place
+     used to need a container, and its `set!` leaked the old count:
+     `owned-global-struct-sums-only`).
      Fixture: `owned-global-struct-rc` (leak-checked, compiled only -- the
      interpreter's box word is 0, so it releases nothing).
    - **An `(Option Pos)` field** (built 2026-12-03): a glued sum -- the
@@ -1748,13 +1764,41 @@ Each phase lands with a leak-checked fixture for what it frees and an
      TUR-E0720. Still refused: a nested struct that holds an optional
      struct (a copy of the part would copy the box word), and a sum with
      two boxed structs in one constructor. A struct of options and scalars
-     alone is not a place (the place needs a container); its `set!` leaks
-     the old box as without the flag. The fold leads with its `int64_t`
+     alone is a place too since 2026-12-03 (it leaked the old box before;
+     `owned-global-struct-sums-only`). The fold leads with its `int64_t`
      cast, since a call hoist reads a leading cast as its temp's C type.
      Fixture: `owned-global-struct-option` (leak-checked, compiled only --
      the interpreter frees nothing, and prints the same;
      `(set! g (let [o ...] (S ... o)))` looks through the interpreter's own
      argument `let` inside the program's).
+   - **A global that is an `(Option Pos)`** (built 2026-12-03): the same
+     glued sum, not in a struct -- `(def ^mut sel : (Option Pos) None)` --
+     is a place of its own kind (`OV_SUM_PLACE`, `ov_sum_place_type`: more
+     than one constructor, one payload box each at most), when its initial
+     value is one whose box nothing else holds (`ov_sum_fresh`). Its `set!`
+     is the struct place's for a path of no fields
+     (`ov_sum_place_rewrite_set` over `ov_word_leaves_free`):
+     `tur-owned-box-word (& sel)` folds over the variable as over a field,
+     and the old box is freed when the new value does not hold it, now or
+     parked while a use runs. R1 (`ov_sum_place_value_ok`): the new value
+     holds a box nothing else does, as a field's must, or is the global
+     itself; a local that hands its box over is held to that one use
+     (`ov_sum_stored_walk`). R2: the global is lent to a function that only
+     reads it (a counted call, so a `set!` inside it parks the free) or
+     matched in place; binding it by `let`, storing it, returning it, and a
+     match arm that binds it whole are TUR-E0720. A getter --
+     `(defn selected [] : (Option Pos) sel)`, no parameters, its value on
+     every path the global's -- is inferred as a read of it
+     (`owned_returns_place`, under the `owned_seen_unchecked` rule of the
+     returns-read inference): a call of it is lent or matched in place as
+     the global is, and its own body's read is its callers'. A getter checked
+     after a caller that kept its value is not one, and its read is refused.
+     Not yet: a `^thread-local` one's thread exit leaks its last box.
+     Fixtures: `owned-global-sum-place` (leak-checked, compiled only; flag
+     off it leaks a box per `set!`) and `errors/owned-global-sum-place-kept`.
+     Found on the way, flag off: `(set! sel None)` was a type error
+     ([set-bang-open-constructor-refused](../archive/set-bang-open-constructor-refused.md),
+     fixed: a `set!` elaborates its value against the binding's type).
    - **Not taken: a sum whose payload is a container or a closure**
      (`(Vec (Option (Vec int)))`, a Vec of optional callbacks). The glue
      would free such a field by its descriptor or its drop as easily as a

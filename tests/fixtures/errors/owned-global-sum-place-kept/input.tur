@@ -1,0 +1,30 @@
+;; owned-containers-plan P7: a `^mut` global of an `(Option Pos)` owns its
+;; payload box, which a `set!` frees -- so its value may only be lent or
+;; matched in place.  Each use below would hold the box past a `set!`.
+
+(defstruct Pos [x : int y : int])
+(def ^mut o : (Option Pos) (Some (Pos 1 2)))
+(def ^mut q : (Option Pos) None)
+
+(defn sx [v : (Option Pos)] : int (match v (Some p) (.x p) (None) -1))
+
+;; bound by `let`
+(defn bound [] : int
+  (let [s o]
+    (set! o None)
+    (sx s)))
+
+;; another global's option: `q` still holds its box
+(defn shared [] : int (do (set! o q) 0))
+
+;; a local the `set!` took, used again
+(defn reused [] : int
+  (let [n (Some (Pos 4 4))]
+    (set! o n)
+    (sx n)))
+
+(defn main [] : int
+  (println (bound))
+  (println (shared))
+  (println (reused))
+  0)

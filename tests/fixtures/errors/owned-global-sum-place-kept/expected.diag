@@ -1,0 +1,5 @@
+TUR-E0720
+'o' is a `^mut` global that owns its optional struct (the payload box it holds)
+this use binds it with `let`
+'o' is a `^mut` global whose `set!` frees the payload of the optional struct it holds
+'n' handed the payload of its optional struct to a `^mut` global's `set!`

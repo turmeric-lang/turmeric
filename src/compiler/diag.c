@@ -3731,6 +3731,12 @@ static const DiagExplanation diag_explanations_[] = {
       "\n"
       "(handing the struct itself on moves it).  A function that rebuilds it,\n"
       "`(set! state (step (& state) dt))`, may take `(& state)` too.\n"
+      "\n"
+      "An optional struct -- a global `(Option Pos)`, or a field of one -- is\n"
+      "read by a `match` in place, `(match sel (Some p) (. p x) (None) 0)`,\n"
+      "whose arms may copy the plain struct out, or lent to a function that\n"
+      "only reads it: a `set!` frees the payload box it replaces.  A getter,\n"
+      "`(defn selected [] : (Option Pos) sel)`, is a read of the global.\n"
       "See docs/upcoming/owned-containers-plan.md.\n",
     },
     /* owned-containers-plan P6 */

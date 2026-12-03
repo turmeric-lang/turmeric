@@ -8264,7 +8264,14 @@ Expr *elab_set(Elab *e, const Form *call) {
      * may consume the target itself, as `(set! acc (step acc))` does. */
     bool lin_consumed_before = b->is_linear_consumed;
     UsageState usage_before_set = b->usage_state;
+    /* set-bang-open-constructor-refused: the binding's type is the value's
+     * expected type, as an annotated `let`'s is its initializer's, so a
+     * constructor whose type arguments only the destination decides --
+     * `None`, `(vec-new)` -- takes them from it. */
+    Type *set_prev_expected = e->expected_type;
+    if (b->type.kind == TY_ADT || b->type.kind == TY_APP) e->expected_type = &b->type;
     Expr *value = elab_form(e, value_form);
+    e->expected_type = set_prev_expected;
     if (!value) return NULL;
     if (own_revive) b->is_moved = false;
     /* owned-containers-plan P6, R1: what a place is given must be an owner. */

@@ -1135,6 +1135,13 @@ struct Binding {
      * and only when no caller looked at it before that (owned_seen_unchecked):
      * a caller checked first took its value for an owner. */
     uint8_t             owned_returns_read_param;
+    /* owned-containers-plan P7: this function takes no parameters and its
+     * value is, on every path, the value of the sum place with this id (a
+     * getter of an `(Option Pos)` global), so a call of it is a read of that
+     * global -- lent, matched in place, or refused where it may be kept, as
+     * the global itself is.  0: not one.  Inferred as owned_returns_read_param
+     * is, under the same owned_seen_unchecked rule. */
+    uint16_t            owned_returns_place;
     bool                owned_reads_checked;
     bool                owned_seen_unchecked;
     /* closure-drop-glue S1c (fresh-closure-returning fn): true when this function

@@ -2,7 +2,8 @@
 
 **Severity: low (a spurious type error; an ascription works around it).**
 Flag-independent. Found 2026-12-02 while executing owned-containers-plan P7
-(the struct-key Set and Map probes).
+(the struct-key Set and Map probes). **RESOLVED 2026-12-03** (see Fix,
+below).
 
 `(set! xs (vec-new))` with `xs : (Vec int)` is refused: the constructor's
 result is `(Vec A)` with `A` open, and `set!` compares it to the binding's
@@ -49,3 +50,22 @@ match a ground one.
    type is open, wrap it in `(:: v T)` with `T` from `type_to_form` of the
    binding type. Only for an application type; never for a value whose type
    is already ground, or the ascription becomes an unchecked cast.
+
+## Fix
+
+2026-12-03, fix direction 1: the `set!` elaboration in
+`src/compiler/elab_forms.c` pushes the binding's type onto
+`e->expected_type` while it elaborates the value, when that type is an ADT
+or a type application -- as an annotated `let` does for its initializer.
+A constructor whose type arguments only the destination decides takes them
+from it, so the value arrives already ground and the `type_eq` check is
+unchanged: a real mismatch, `(set! o (Some 7.1))` into `(Option int)`, is
+still refused.
+
+It also closed the same refusal for `None`, which the report did not name:
+`(set! o None)` for an `(Option Pos)` or `(Option int)` global or `^mut`
+local was refused as "value type Option does not match binding type".
+
+Pinned by `tests/fixtures/set-bang-open-constructor` (flag off: `None` into
+an `(Option Pos)` and an `(Option int)` global and an `(Option Pos)` local,
+`(vec-new)` into a `(Vec int)` global, `(mutmap-new)` into a local).

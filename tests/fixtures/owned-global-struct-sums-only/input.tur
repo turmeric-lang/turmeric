@@ -1,0 +1,36 @@
+;; owned-containers-plan P7 (--enable=owned-containers): a struct global
+;; whose only owning fields are an `(Option Pos)` and an rc handle -- no
+;; container.  Either is enough to make the global own what it holds: a
+;; `set!` frees the old payload box when the new value does not hold it, and
+;; releases the old handle's count.  (Before, a struct needed a container
+;; field to be a place, and the `set!` leaked both.)
+
+(defstruct Pos [x : int y : int])
+(defstruct S [sel : (Option Pos) n : int])
+(defstruct H [h : rc<Pos> n : int])
+(def ^mut g : S (S None 0))
+(def ^mut k : H (H (rc/of (Pos 1 2)) 0))
+
+(defn sx [v : (Option Pos)] : int (match v (Some p) (.x p) (None) -1))
+(defn kx [] : int (. @(. k h) x))
+
+(defn main [] : int
+  (println (sx (. g sel)))                 ; -1
+  (set! g (S (Some (Pos 3 3)) 1))
+  (println (sx (. g sel)))                 ; 3
+  (set! g (S (. g sel) 2))
+  (println (match (. g sel) (Some p) (.y p) (None) -1))   ; 3
+  (set! g (S (Some (Pos 7 8)) 3))
+  (println (sx (. g sel)))                 ; 7
+  (set! g (S None 4))
+  (println (sx (. g sel)))                 ; -1
+  (println (. g n))                        ; 4
+  (println (kx))                           ; 1
+  (set! k (H (rc/of (Pos 3 4)) 1))
+  (println (kx))                           ; 3
+  (println (rc/strong-count (. k h)))      ; 1
+  (let [c (rc/clone (. k h))]
+    (set! k (H (rc/of (Pos 5 6)) 2))
+    (println (. @c x))                     ; 3
+    (println (kx)))                        ; 5
+  0)

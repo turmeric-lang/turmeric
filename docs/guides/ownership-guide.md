@@ -282,8 +282,8 @@ so far:
   `((. (. world inner) on-tick) x)`; a `set!` frees each closure the new
   value no longer holds, wherever it sits, and the box such a struct is
   stored in.
-- **A `^mut` global struct may hold an `rc` handle beside its containers**,
-  and a `set!` releases the count it held. The new value may hold any handle
+- **A `^mut` global struct may hold an `rc` handle**, beside its
+  containers or on its own, and a `set!` releases the count it held. The new value may hold any handle
   with a count of its own -- a fresh `(rc/of ...)`, a clone, a call's
   result, a local -- and the global's own handle, `(set! g (S items (. g
   h)))`, which is cloned where the constructor takes it. Read the handle in
@@ -291,9 +291,9 @@ so far:
   `(. @(. g h) tag)` -- or hand it to a function that only reads it; once
   the global is reassigned, handing it to one that keeps it (binds, returns
   or stores it) is TUR-E0720: give that one `(rc/clone (. g h))` instead.
-- **A `^mut` global struct may hold an optional struct beside its
-  containers** -- `sel : (Option Pos)` -- and a `set!` frees the `Pos` box
-  of the option it replaces. The new value's option must be one nothing
+- **A `^mut` global struct may hold an optional struct**, beside its
+  containers or on its own -- `sel : (Option Pos)` -- and a `set!` frees the
+  `Pos` box of the option it replaces. The new value's option must be one nothing
   else holds: a constructor, `(Some (Pos 1 2))`, a call of a function that
   builds one, a local bound to one of those, or the global's own,
   `(set! g (S items (. g sel) n))`. A local that hands its option over may
@@ -302,6 +302,13 @@ so far:
   with a `match` in place, `(match (. g sel) (Some p) (. p x) (None) 0)`,
   whose arms may copy the plain `Pos` out, or hand it to a function that
   only reads it; binding it by `let`, returning or storing it is TUR-E0720.
+- **A `^mut` global may be an optional struct itself** -- `(def ^mut sel :
+  (Option Pos) None)` -- with the same rules: a `set!` frees the `Pos` box
+  it replaces, its new value is one nothing else holds (or `sel` itself),
+  and it is read by a `match` in place or lent to a function that only reads
+  it. A getter, `(defn selected [] : (Option Pos) sel)`, reads it the same
+  way: `(match (selected) ...)` and `(show (selected))` are fine,
+  `(let [s (selected)] ...)` is TUR-E0720 once `sel` is reassigned.
 - **A `^thread-local` global's last value is freed when its thread exits**,
   containers included.
 - **Some globals that hold a container cannot be reassigned yet.** A struct
