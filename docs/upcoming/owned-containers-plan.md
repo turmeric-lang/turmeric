@@ -710,6 +710,13 @@ the flag forced on (a user experiments file enabling it for every fixture):
   passed, 0 failed. New fixtures: `owned-global-closure-struct-sums`,
   `owned-global-thread-local-cstruct-sums`, `owned-global-any-containers`
   (the last two leak-checked), `errors/owned-global-closure-struct-sum-kept`.
+- **A recursive sum of containers (2026-12-03).** Suite forced on: no
+  failure outside the 23 but codegen snapshots (18 of them still fail). The
+  leak-check gate forced on: 434 pass, 25 known, the same 8 refused, no ASan
+  error. Flag off: 4609 passed, 0 failed. New fixtures:
+  `owned-global-recursive-sums` (leak-checked),
+  `errors/owned-global-recursive-sum-not-owner`, and, flag-independent,
+  `recursive-adt-vec-global-consumed`.
 - **Found by P6's probes:** an annotated fn-typed global initialised from a
   `let` that yields a capturing lambda segfaults at its first call, with or
   without the flag
