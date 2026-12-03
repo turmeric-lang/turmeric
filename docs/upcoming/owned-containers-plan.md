@@ -738,6 +738,16 @@ the flag forced on (a user experiments file enabling it for every fixture):
   `errors/owned-struct-element-not-owner`,
   `errors/owned-struct-element-read-kept`,
   `errors/owned-container-alias-moved`.
+- **Structs of closures as elements (2026-12-03).** Suite forced on: one
+  new failure outside the known set but codegen snapshots,
+  `fnfield-struct-holder-closure-freed`, a refusal by design: it pushes a
+  struct built over a `let`-bound closure into a global `(Vec H)` and calls
+  the closure afterwards, which is TUR-E0005 now that the Vec owns the
+  struct's closure -- the same error a `(Vec (fn [int] int))` has given that
+  program since P2. The leak-check gate forced on: 441 pass, 25 known, 9
+  refused (the 8 and that one), no ASan error. Flag off: 4622 passed, 0
+  failed. New fixtures: `owned-closure-struct-elements` (leak-checked),
+  `errors/owned-closure-struct-element-refused`.
 - **Found by P6's probes:** an annotated fn-typed global initialised from a
   `let` that yields a capturing lambda segfaults at its first call, with or
   without the flag
