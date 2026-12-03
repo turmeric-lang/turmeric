@@ -1,10 +1,10 @@
 ;; owned-containers-plan P7 S1/S2: a global struct that owns its containers
-;; and is reassigned is read through its fields, or lent whole by reference
-;; to a function that only lends it.  Each use below is refused at its own
-;; place:
+;; and is reassigned is read through its fields, or lent whole -- by value
+;; or by reference -- to a function that only lends it.  Each use below is
+;; refused at its own place:
 ;;
-;;   show   -- hands the struct itself to a function, which moves it (lend
-;;             it with `(& state)` to a `&State` parameter)
+;;   show   -- hands the struct itself to a function that captures it in
+;;             a closure, so may keep it (one that only reads it is lent it)
 ;;   keep   -- lent by reference, but keeps one of its containers
 ;;   stash  -- stores a new container into a container field (the one there
 ;;             would leak)
@@ -21,7 +21,7 @@
 (def ^mut kept : (Vec (Vec int)) (vec-new))
 
 (defn other-state [] : State (State spare 0))
-(defn show [s : State] : int (. s ticks))
+(defn show [s : State] : int (let [f (fn [] : int (. s ticks))] (f)))
 (defn keep [s : &State] : nil (vec-push! kept (. @s items)))
 (defn stash [] : nil (set! (.items state) (:: (vec-new) (Vec int))))
 (defn bump [] : nil (set! (.ticks state) (+ (. state ticks) 1)))

@@ -1,5 +1,5 @@
 TUR-E0720
-hands the whole struct on, which moves it
+hands the whole struct to a function that may keep it
 lends it to a function that may keep it or one of its containers
 stores into one of its container fields
 TUR-E0719
