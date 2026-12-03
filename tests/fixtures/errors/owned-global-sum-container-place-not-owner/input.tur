@@ -1,0 +1,11 @@
+;; owned-containers-plan P7 (--enable=owned-containers): a `^mut` global of a
+;; defdata whose constructors hold containers frees them on `set!`, so its
+;; new value must own its containers: a constructor over fresh containers or
+;; locals (moved), or a call of a function that builds one.  `(Drag keep 1)`
+;; holds another global's Vec, which that global still owns (TUR-E0719).
+(defdata Mode (Idle) (Drag (Vec int) int))
+(def ^mut mode : Mode (Idle))
+(def ^mut keep : (Vec int) (vec-new))
+(defn main [] : int
+  (set! mode (Drag keep 1))
+  0)

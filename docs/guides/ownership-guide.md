@@ -335,6 +335,21 @@ so far:
   same rules: a `set!` of the global frees the container the new value
   does not hold, `(set! (.path g) v)` the one the field held, and
   `(match (. g path) ...)` reads it in place.
+- **A `^mut` global may be a `defdata` whose constructors hold
+  containers** -- `(defdata Mode (Idle) (Drag (Vec int) int) (Pick int))`,
+  `(def ^mut mode : Mode (Idle))` -- and a `set!` frees the containers the
+  old constructor held, then its node. Its new value is a constructor whose
+  containers are fresh or locals (moved), `(Drag (vec-of 1 2) 0)`, a call of
+  a function that builds one, or a local of the sum (moved); another
+  global's `Vec` in it is TUR-E0719. Reading the global moves it, as it does
+  without the flag, so read it with a `match` in place --
+  `(match mode (Drag v k) (vec-push! v k) (Idle) nil (Pick n) nil)`, whose
+  arms' containers are the global's own, as an optional container's are --
+  or lend it, `(total (& mode))` to a `[m : (& Mode)]` that matches `@m` and
+  keeps nothing of it. Binding an arm's container by `let`, returning it or
+  storing it is TUR-E0720, and so is lending the global to a function that
+  does. Not yet: a `^thread-local` one, a generic or recursive `defdata`, one
+  that also holds a struct or a closure, and a struct field of such a sum.
 - **A global owns only an initial value nothing else holds.** Start it
   from a constructor, a fresh container, `(rc/of ...)`, or a call of a
   function that builds one -- not from another global's option or
@@ -351,8 +366,9 @@ so far:
   container, such as an `Option` of a `Vec` -- an `Option` of an `int` or
   of a plain struct is freed; a `Set` element or `Map` key that owns
   something -- a plain struct is freed), or a sum that carries a container
-  (a defdata with a `Vec` in a constructor, a `(Result (Vec int) E)`) is not
-  freed when a `set!` replaces it, so for now the flag refuses the `set!`
+  (a `(Result (Vec int) E)`, or a defdata with a `Vec` in a constructor that
+  is `^thread-local`, generic or recursive, or also holds a struct or a
+  closure) is not freed when a `set!` replaces it, so for now the flag refuses the `set!`
   (TUR-E0722) rather than leak it. Change the container in place (`vec-push!`,
   `vec-set!`, `mutmap-set!`, ...). The rest of phase P7 of the plan lifts
   this, and the flag does not become the default before it does.

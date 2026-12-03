@@ -931,6 +931,11 @@
   ```c
   if (w) tur_region_free((void *)(intptr_t)w);
   ```)
+;;; tur-owned-node-release -- internal (P7): free the node of a carrier sum a sum place's set! let go of (the containers in it are freed first).
+(defn tur-owned-node-release [A] [x : A] : nil
+  ```c
+  if (x) tur_region_free((void *)(intptr_t)x);
+  ```)
 ;;; tur-owned-rc-release -- internal (P7): release the count an rc handle field held, which a struct place's set! let go of.
 (defn tur-owned-rc-release [w : int] : nil
   ```c

@@ -4629,8 +4629,15 @@ Expr *elab_let(Elab *e, const Form *call) {
         /* Phase 11: Move tracking - if init is a CK_MOVE binding reference, poison it.
          * rc-global-read-moves-out-of-the-global: not an rc global or
          * borrow -- the local takes a count of its own (elab_own_byval_copy). */
+        /* owned-containers-plan P7: a sum place's `set!` rewrite snapshots
+         * the old value, `[__ov_place_old G]`, to free what it holds once
+         * the store is done.  That read is not a move of the place. */
+        bool ov_old_snapshot = g_ov_place_set_target &&
+                               init->kind == EX_VAR &&
+                               init->as.var.binding == g_ov_place_set_target &&
+                               strcmp(name->name, "__ov_place_old") == 0;
         if (init->kind == EX_VAR && type_is_move(init->as.var.binding->type) &&
-            !elab_rc_shared_view_var(init)) {
+            !elab_rc_shared_view_var(init) && !ov_old_snapshot) {
             binding_mark_moved(init->as.var.binding, init_form->span);
         }
 

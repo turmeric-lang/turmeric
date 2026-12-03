@@ -1,0 +1,23 @@
+;; owned-containers-plan P7 (--enable=owned-containers): a `^mut` global of a
+;; defdata whose constructors hold containers owns them, and a `set!` frees
+;; the ones it replaces.  So each of these keeps a container the program
+;; may free, and is refused (TUR-E0720):
+;;
+;;   k      -- binds the Vec out of a `match` on the global, past the `set!`
+;;             that frees it
+;;   get-v  -- returns the Vec of the sum it is lent, so lending it the
+;;             global keeps the container
+;;
+;; A new value that holds another global's Vec is refused too (fixture
+;; owned-global-sum-container-place-not-owner).
+(defdata Mode (Idle) (Drag (Vec int) int))
+(def ^mut mode : Mode (Idle))
+(defn get-v [m : (& Mode)] : (Vec int)
+  (match @m (Drag v k) v (Idle) (vec-new)))
+(defn main [] : int
+  (set! mode (Drag (vec-of 1) 2))
+  (let [k (match mode (Drag v n) v (Idle) (vec-new))]
+    (set! mode (Idle))
+    (println (vec-len k)))
+  (println (vec-len (get-v (& mode))))
+  0)

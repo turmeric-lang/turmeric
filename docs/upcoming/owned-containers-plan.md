@@ -49,7 +49,9 @@
 > reads it, as it reads a struct's optional struct field), and a global
 > that is an `(Option C)` of such a container (2026-12-03: its `set!` frees
 > the container, its `match` arms borrow it), as a struct's field too, in the
-> struct or a nested one**:
+> struct or a nested one, and a global of a `defdata` whose constructors
+> hold plain values and containers (2026-12-03: its `set!` frees the old
+> constructor's containers and its node, its `match` arms borrow them)**:
 > a `set!` frees what it replaces, deferred while a use holding it runs,
 > and a `^thread-local` one's thread exit frees its last value. A struct
 > field that owns something else (a sum carrying a container, a nested
@@ -602,6 +604,17 @@ the flag forced on (a user experiments file enabling it for every fixture):
   [thread-local-global-borrow-not-an-lvalue](../archive/thread-local-global-borrow-not-an-lvalue.md)
   and [tail-call-borrow-of-local](../archive/tail-call-borrow-of-local.md);
   filed: [sum-with-container-arm-node-never-freed](../reported/sum-with-container-arm-node-never-freed.md).
+- **A global of a `defdata` whose constructors hold containers
+  (2026-12-03): the same 18 refused.** `(def ^mut mode : Mode (Idle))` of
+  a sum with a `Vec` in a constructor is a place: a `set!` frees the old
+  constructor's containers and its node, a `match` on it borrows them for
+  the arm, and a function lent `(& mode)` that matches `@m` and keeps
+  nothing reads it. Suite forced on: 4558 passed, the same 23 failed. The
+  leak-check gate forced on: 420 pass, 25 known, the same 8 refused, no
+  ASan error. Flag off: 4581 passed, 0 failed. New fixtures:
+  `owned-global-sum-container-place` (leak-checked; the interpreter prints
+  the same), `errors/owned-global-sum-container-place-kept`,
+  `errors/owned-global-sum-container-place-not-owner`.
 - **Found by P6's probes:** an annotated fn-typed global initialised from a
   `let` that yields a capturing lambda segfaults at its first call, with or
   without the flag
@@ -2019,6 +2032,37 @@ Each phase lands with a leak-checked fixture for what it frees and an
      Fixtures: `owned-global-borrow-lent` (leak-checked; both engines),
      `errors/owned-global-borrow-kept`, `tail-call-borrow-of-local`,
      `errors/tailcall-borrow-of-local`.
+   - **A global of a `defdata` whose constructors hold containers**
+     (built 2026-12-03): `(def ^mut mode : Mode (Idle))` of `(defdata Mode
+     (Idle) (Drag (Vec int) int) (Pick int))` was refused (TUR-E0722, a sum
+     that carries a container). Such a sum rides the int64 carrier as a
+     malloc'd node (`adt_is_byvalue_product` is false), so the global is a
+     place of its own kind (`OV_CSUM_PLACE`, `ov_csum_def`: not generic,
+     recursive, refined or `^heap`, no drop glue, every field a scalar or a
+     container the drop frees, at least one container) when its initial
+     value is owned (`ov_csum_fresh`: a constructor whose containers are
+     fresh, or a call of a function that builds one --
+     `owned_returns_fresh_sum`, which `ov_csum_let_fresh` infers for `(let
+     [v (vec-new)] ... (Drag v n))` when the let keeps `v` nowhere but the
+     constructor). Its `set!` goes through the optional container's rewrite
+     with another free (`ov_csum_free_named`): the old node is matched,
+     each constructor's containers dropped by their own drop, then the node
+     freed (`tur-owned-node-release`), now or parked while a use runs. The
+     rewrite's snapshot of the old value, `[__ov_place_old G]`, is not a
+     move of the global (reading a global of such a sum moves it, flag off
+     too). R1 (`ov_csum_place_value_ok`): a constructor whose containers are
+     fresh or locals (moved, each once), or a local of the sum (moved);
+     another global's container is TUR-E0719. R2: a `match` on the global
+     is counted, and its container binders are the place for the arm
+     (`ov_csum_binder`), as in `ov_ok` for a `Mode` or `(& Mode)` parameter,
+     so a function that matches `@m` and keeps nothing is a lend. Not yet:
+     a `^thread-local` one (its thread exit would free nothing), and a
+     struct field of such a sum. Fixtures: `owned-global-sum-container-place`
+     (leak-checked; the interpreter prints the same),
+     `errors/owned-global-sum-container-place-kept`,
+     `errors/owned-global-sum-container-place-not-owner`;
+     `errors/owned-global-sum-container-set`'s defdata now starts from
+     another global's Vec.
    - **Not taken: a sum whose payload is a container or a closure, as an
      element** (`(Vec (Option (Vec int)))`, a Vec of optional callbacks).
      The global itself and a struct global's field are taken (above): each
