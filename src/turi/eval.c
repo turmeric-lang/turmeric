@@ -8770,6 +8770,41 @@ static void frame_release(TuriEnv *env, EvalFrame *f) {
     }
 }
 
+/* tail-call-borrow-of-local: does a binding of `callee` (a tail
+ * call's new frame: its arguments) borrow a slot of `f` or of a frame it
+ * owns -- `(ilen (& n))` in tail position, where `n` is the caller's local or
+ * parameter?  A borrow is a TURI_REF to the binding's value. */
+static bool frame_ref_into(const EvalFrame *callee, const EvalFrame *f) {
+    if (!f || f == callee) return false;
+    for (const EvalBinding *a = callee->bindings; a; a = a->next) {
+        if (a->value.tag != TURI_REF || !a->value.as_ref) continue;
+        for (const EvalFrame *o = f; o; o = (o == f) ? f->owned : o->owned_next)
+            for (const EvalBinding *b = o->bindings; b; b = b->next)
+                if ((const void *)&b->value == a->value.as_ref) return true;
+    }
+    return false;
+}
+
+/* Hand the replaced activation `f`, and the frames it owns, to `callee`:
+ * released when the callee's activation is (frame_release). */
+static void frame_hand_to(EvalFrame *callee, EvalFrame *f) {
+    if (!f || !f->reclaimable || f->escaped) return;   /* never released anyway */
+    /* A capture since `f` was made may complete it again: keep it (as
+     * frame_release would defer it, but nothing then sees the borrow). */
+    if (f->epoch != g_turi_cont_epoch) { f->reclaimable = false; return; }
+    f->reclaimable = false;
+    EvalFrame *chain = f->owned;
+    f->owned = NULL;
+    f->owned_next = chain;
+    /* The callee's body has not run, so its list is empty (or short): `f`'s
+     * chain -- every activation handed down a tail loop -- goes after it,
+     * not walked. */
+    if (!callee->owned) { callee->owned = f; return; }
+    EvalFrame *t = callee->owned;
+    while (t->owned_next) t = t->owned_next;
+    t->owned_next = f;
+}
+
 /* A DK_CALL_ARG frame evaluates the arguments of an EX_CALL or of an
  * EX_DYN_CALL (a call through a procedure VALUE -- `(k v)` in CPS code), so
  * that both get the driver's proper tail calls. */
@@ -12860,7 +12895,13 @@ static TuriValue eval_drive_ex(TuriEnv *env, EvalFrame *frame, const Expr *e,
                      * chain's end); was_returning / was_no_unwind are recaptured
                      * per iteration, as the retired trampoline loop did. */
                     env->current_module = cl->module;
-                    frame_release(env, ret->frame);   /* the replaced activation */
+                    /* the replaced activation -- unless an argument borrows
+                     * one of its slots, `(f (& x))`: then it goes with the
+                     * callee's (tail-call-borrow-of-local). */
+                    if (call_frame && frame_ref_into(call_frame, ret->frame))
+                        frame_hand_to(call_frame, ret->frame);
+                    else
+                        frame_release(env, ret->frame);
                     ret->frame         = call_frame;
                     ret->aux           = (void *)env->defer_stack; /* new defer mark */
                     ret->was_returning = env->returning;

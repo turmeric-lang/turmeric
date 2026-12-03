@@ -831,6 +831,11 @@ typedef struct EmitCtx {
      * operand.  Read-and-cleared at EX_GET_FIELD entry so only the outermost
      * field access of the borrow operand is affected, not nested reads. */
     bool         lvalue_mode;
+    /* thread-local-global-borrow-not-an-lvalue: set over the whole operand
+     * of a borrow, so a `^thread-local` global read in it is spelled
+     * `(*__tur_tl_ref_X())` -- an lvalue in this thread's block -- rather
+     * than its getter's rvalue, which `&` cannot take. */
+    bool         tl_lvalue;
     /* G3 (compiled-catch-unwind-general-lowering): the general stackless
      * catch-unwind segment splitter fills expression "holes" -- a suspended
      * sub-expression (a self-call or catch-unwind whose value is delivered on a
@@ -2050,6 +2055,7 @@ bool emit_type_is_byvalue_adt(EmitCtx *ctx, Type t);
  * fills the slot and by the analysis that relies on it (arg_fat_has_fn_cps). */
 const Binding *emit_poly_wrap_fncps_closure(const Expr *pw);
 char *emit_value(EmitCtx *ctx, Buf *body, const Expr *e);
+char *emit_glued_sum_box_word(EmitCtx *ctx, Type ft, const char *slot);
 /* any-struct-box-leak-per-widen: enclosing-scope `any` drops (see emit_expr.c). */
 void any_scope_drops_push(EmitCtx *ctx, const char *name);
 void any_scope_drops_pop(EmitCtx *ctx, uint32_t mark);

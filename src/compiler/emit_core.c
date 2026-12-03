@@ -7854,7 +7854,12 @@ char *atom_var(EmitCtx *ctx, const Binding *b) {
         size_t n = strlen(nm) + 32;
         char *out = (char *)malloc(n);
         if (!out) { fprintf(stderr, "tur: oom\n"); abort(); }
-        snprintf(out, n, "__tur_tl_get_%s()", nm);
+        /* The operand of a borrow: this thread's slot itself, an lvalue
+         * (thread-local-global-borrow-not-an-lvalue). */
+        if (ctx && ctx->tl_lvalue)
+            snprintf(out, n, "(*__tur_tl_ref_%s())", nm);
+        else
+            snprintf(out, n, "__tur_tl_get_%s()", nm);
         free(nm);
         return out;
     }

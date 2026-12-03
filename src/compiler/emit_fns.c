@@ -883,6 +883,38 @@ static int tco_mark_do(EmitCtx *ctx, FnDef *fd, const char *fn_cname, Expr *e,
     return n;
 }
 
+/* tail-call-borrow-of-local: does self call `call` hand on a borrow
+ * that points into this activation -- `(& m)` of a local or a parameter, or
+ * a ref-typed local (which may be bound to one)?  The backedge ends a
+ * local's scope, and reassigns a parameter, before the next turn reads
+ * through the borrow.  A borrow of a global, or a ref parameter passed on,
+ * points outside the frame.  Such a call is left an ordinary call. */
+static bool tco_arg_borrows_frame(const Expr *a) {
+    while (a && a->kind == EX_ASCRIBE) a = a->as.ascribe_.inner;
+    if (!a) return false;
+    if (a->kind == EX_BORROW_IMMUT || a->kind == EX_BORROW_MUT) {
+        const Expr *in = a->kind == EX_BORROW_IMMUT ? a->as.borrow_immut_.expr
+                                                    : a->as.borrow_mut_.expr;
+        for (int d = 0; in && d < 16; d++) {
+            if (in->kind == EX_ASCRIBE) in = in->as.ascribe_.inner;
+            else if (in->kind == EX_GET_FIELD) in = in->as.get_field_.struct_expr;
+            else break;
+        }
+        return !(in && in->kind == EX_VAR && in->as.var.binding &&
+                 in->as.var.binding->is_global);
+    }
+    if (a->type.kind == TY_REF_IMMUT || a->type.kind == TY_REF_MUT)
+        return !(a->kind == EX_VAR && a->as.var.binding &&
+                 (a->as.var.binding->is_param || a->as.var.binding->is_global));
+    return false;
+}
+
+static bool tco_self_call_borrows_frame(const Expr *call) {
+    for (uint32_t i = 0; i < call->as.call_.n_args; i++)
+        if (tco_arg_borrows_frame(call->as.call_.args[i])) return true;
+    return false;
+}
+
 static int tco_mark(EmitCtx *ctx, FnDef *fd, const char *fn_cname, Expr *e,
                     int *n_ok) {
     if (!e) return 0;
@@ -890,14 +922,15 @@ static int tco_mark(EmitCtx *ctx, FnDef *fd, const char *fn_cname, Expr *e,
         case EX_CALL: {
             e->as.call_.tail_group_idx = 0;
             if (tco_is_self_call(fd, fn_cname, e) &&
-                tco_self_call_keeps_fn_params(ctx, fd, e)) {
+                tco_self_call_keeps_fn_params(ctx, fd, e) &&
+                !tco_self_call_borrows_frame(e)) {
                 e->as.call_.is_tail_self_call = true;
                 return 1;
             }
             /* T5: a tail call to another member of this function's mutual
              * tail-call group is a jump, and counts as a backedge. */
             int gi = tcg_call_target(ctx, e);
-            if (gi >= 0) {
+            if (gi >= 0 && !tco_self_call_borrows_frame(e)) {
                 e->as.call_.tail_group_idx = (uint8_t)(gi + 1);
                 return 1;
             }
@@ -1090,6 +1123,13 @@ static void tc_check(EmitCtx *ctx, FnDef *fd, const char *fn_cname, Expr *e,
                            "than itself.  A backedge keeps `fn`-typed "
                            "parameters as they are, so a self call that loops "
                            "must pass each one through unchanged";
+                if (!cwhy && tco_is_self_call(fd, fn_cname, e) &&
+                    tco_self_call_borrows_frame(e))
+                    cwhy = "it passes a borrow of one of this call's own locals "
+                           "or parameters, `(& x)`.  A backedge ends the local "
+                           "(and reassigns the parameter) before the next turn "
+                           "reads through it -- pass the value, or a borrow of "
+                           "something outside the call";
                 tc_report(fd, fn_cname, e, cwhy, fn_block);
             }
             for (uint32_t i = 0; i < e->as.call_.n_args; i++)

@@ -34,6 +34,12 @@ sentence above does not cover them. If you touch this file, check
 `ls docs/reported/` against it -- an index that silently omits a quarter of the
 directory is worse for triage than no index.
 
+## Found scoping owned-containers-plan P7, a global that is a sum carrying a container (filed 2026-12-03)
+
+| Report | Severity | One line |
+| --- | --- | --- |
+| [sum-with-container-arm-node-never-freed](sum-with-container-arm-node-never-freed.md) | medium (a leak per call) | A `defdata` with a container in any constructor rides the malloc'd carrier, and a let-bound node of it -- `(Pick n)` included -- is never freed (24 B per call); the all-scalar twin is by value and costs nothing. Flag-independent, compiled path. |
+
 ## Found executing owned-containers-plan P7, an optional-container global (filed 2026-12-03)
 
 | Report | Severity | One line |

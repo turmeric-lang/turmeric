@@ -203,7 +203,9 @@ so far:
   one or a local (TUR-E0719), and once the global is reassigned anywhere it
   can only be lent: returning it, storing it, binding it with your own
   `let`, freeing it or handing it to a function that may keep it is
-  TUR-E0720 (use the global itself, or reassign it rather than free it). A
+  TUR-E0720 (use the global itself, or reassign it rather than free it).
+  Lending it by reference is lending too: `(count-of (& handlers))` to a
+  `[v : (& (Vec Handler))]` that reads `@v` and keeps nothing of it. A
   global that is never reassigned is not restricted. In a program that can
   start threads the old one is not freed (TUR-W0721), unless the global is
   `^thread-local`.
@@ -340,7 +342,8 @@ so far:
   `other-sel` still holds, and `(Some keep)` a `Vec` the global `keep`
   holds, so their `set!` is TUR-E0722.
 - **A `^thread-local` global's last value is freed when its thread exits**,
-  containers included.
+  with all it owns: containers, closures, rc counts, optional structs and
+  the boxed parts of a struct.
 - **Some globals that hold a container cannot be reassigned yet.** A struct
   with a field that owns something else (a sum that carries a container,
   a nested struct that holds an `rc` handle), a

@@ -489,6 +489,9 @@ typedef struct {
      * (ov_infer_rebuild checks those itself). */
     const Expr    *exempt[OV_MAX_ALIAS];
     uint32_t       n_exempt;
+    /* P7: `v` is a `&C` parameter that borrows the handle: `@v` is the
+     * handle, `v` itself the handle lent on by reference. */
+    bool           v_ref;
 } OvWalk;
 
 /* Is `x` the struct of a field-mode walk?  A `&T` parameter's struct is read
@@ -612,7 +615,15 @@ static uint32_t ov_sv_chain(const OvWalk *w, const Expr *x, uint8_t *out) {
 static bool ov_is_v_var(const OvWalk *w, const Expr *x) {
     x = ov_peel(x);
     if (!x) return false;
-    if (x->kind == EX_VAR) return ov_is_v(w, x->as.var.binding);
+    /* P7: through a `&C` parameter, `@v`. */
+    if (w->v_ref && x->kind == EX_DEREF) {
+        const Expr *in = ov_peel(x->as.deref_.expr);
+        return in && in->kind == EX_VAR && ov_is_v(w, in->as.var.binding) &&
+               in->as.var.binding->type.kind == TY_REF_IMMUT;
+    }
+    if (x->kind == EX_VAR)
+        return ov_is_v(w, x->as.var.binding) &&
+               !(w->v_ref && x->as.var.binding->type.kind == TY_REF_IMMUT);
     if (x->kind == EX_GET_FIELD && w->spath_n) {
         uint8_t p[4];
         uint32_t n = ov_sv_chain(w, x, p);
@@ -631,6 +642,16 @@ static bool ov_is_v_var(const OvWalk *w, const Expr *x) {
         if (i != k - 1 && ov_mentions(w, x->as.call_.args[i]))
             return false;
     return true;
+}
+
+/* P7: is `x` the handle lent by reference -- `(& v)`, or the `&C` parameter
+ * of a v_ref walk itself? */
+static bool ov_is_v_ref(const OvWalk *w, const Expr *x) {
+    x = ov_peel(x);
+    if (!x) return false;
+    if (x->kind == EX_BORROW_IMMUT) return ov_is_v_var(w, x->as.borrow_immut_.expr);
+    return w->v_ref && x->kind == EX_VAR && ov_is_v(w, x->as.var.binding) &&
+           x->as.var.binding->type.kind == TY_REF_IMMUT;
 }
 
 static const char *ov_fn_name(const Binding *fb) {
@@ -900,7 +921,8 @@ static bool ov_ok(OvWalk *w, const Expr *x, bool value_free) {
             bool glued_scrut = false;
             {
                 const Expr *sc = ov_peel(x->as.match_.scrutinee);
-                if (sc && sc->kind == EX_VAR && ov_is_v(w, sc->as.var.binding) &&
+                if (sc && ((sc->kind == EX_VAR && ov_is_v(w, sc->as.var.binding)) ||
+                           (w->v_ref && sc->kind == EX_DEREF && ov_is_v_var(w, sc))) &&
                     (ov_glued_sum(&sc->type) || ov_sum_over_tyvars(&sc->type))) {
                     glued_scrut = true;
                     for (uint32_t i = 0; i < x->as.match_.n_arms; i++)
@@ -982,6 +1004,13 @@ static bool ov_ok(OvWalk *w, const Expr *x, bool value_free) {
                 /* P7 S2: the struct lent by reference to a `&T` parameter
                  * the callee only lends. */
                 if (ov_is_sv_ref(w, a)) {
+                    if (fb_static && i < 32 && (fb->owned_struct_lend_mask & (1u << i)))
+                        continue;
+                    return false;
+                }
+                /* P7: the handle lent by reference, `(& v)`, to a `&C`
+                 * parameter the callee only lends. */
+                if (ov_is_v_ref(w, a)) {
                     if (fb_static && i < 32 && (fb->owned_struct_lend_mask & (1u << i)))
                         continue;
                     return false;
@@ -1670,6 +1699,26 @@ static void ov_sets_walk(OvSets *s, const Expr *x) {
     cps_visit_children(x, ov_sets_visit, s);
 }
 
+/* P7: a `&C` parameter that borrows a container, an optional container or a
+ * glued sum -- what `(& g)` of a container, optional or sum place (or of a
+ * struct place's leaf) hands a function. */
+static bool ov_ref_container_param(const Binding *p) {
+    if (!p || p->type.kind != TY_REF_IMMUT || !p->type.as.ref_borrow.target_full) return false;
+    const Type *t = p->type.as.ref_borrow.target_full;
+    return ov_is_container(t) || ov_optc_inner(t, NULL) || ov_glued_sum(t);
+}
+
+/* Does `body` only lend what the `&C` parameter `p` borrows?  The walk
+ * follows `@p` as the handle. */
+static bool ov_ref_container_lent(const Binding *p, const Expr *body) {
+    OvWalk w;
+    memset(&w, 0, sizeof w);
+    w.v = p;
+    w.v_ref = true;
+    bool freed = false;
+    return ov_scope_walk(&w, NULL, 0, body, false, &freed) && !freed;
+}
+
 static void ov_infer_struct_masks(Binding *b, Binding *const *params, uint32_t n_params,
                                   const Expr *body) {
     OvSets s = { b, 0 };
@@ -1678,12 +1727,14 @@ static void ov_infer_struct_masks(Binding *b, Binding *const *params, uint32_t n
     b->owned_sets_known = true;
     uint32_t m = 0, prev;
     for (uint32_t i = 0; i < n_params && i < 32; i++)
-        if (ov_ref_struct_param(params[i])) m |= 1u << i;
+        if (ov_ref_struct_param(params[i]) || ov_ref_container_param(params[i])) m |= 1u << i;
     do {
         prev = m;
         b->owned_struct_lend_mask = m;
         for (uint32_t i = 0; i < n_params && i < 32; i++)
-            if ((m & (1u << i)) && !ov_ref_param_lent(params[i], body, NULL, 0))
+            if ((m & (1u << i)) &&
+                !(ov_ref_struct_param(params[i]) ? ov_ref_param_lent(params[i], body, NULL, 0)
+                                                 : ov_ref_container_lent(params[i], body)))
                 m &= ~(1u << i);
     } while (m != prev);
     b->owned_struct_lend_mask = m;
@@ -4619,39 +4670,94 @@ static uint32_t ov_struct_leaf_paths(const AdtDef *def, uint8_t (*paths)[4], uin
     return n;
 }
 
-/* P7: leaf `i` of a `^thread-local` struct place that drops -- a container
- * or an optional container (plain or) in a nested part stored inline -- by
- * its field names, outermost first (names / *n), with the descriptor of the
- * container it holds in *desc.  False past the last leaf; *desc 0 for a leaf
- * the thread's exit leaves (a closure, one under a boxed part, for now). */
-bool owned_place_exit_leaf(const Binding *b, uint32_t i, const char **names, uint32_t *n,
-                           int64_t *desc) {
-    *desc = 0;
+/* P7: what a `^thread-local` struct place that drops frees when its thread
+ * exits, item `i` of it (false past the last): *kind 0 a container or an
+ * optional container (*desc, the container's descriptor), 1 a closure, 2 an
+ * rc handle, 3 a glued sum, `(Option Pos)` (*type: its payload box), 4 a
+ * boxed part (*boxdef: its glue frees its closures, the boxes in it and the
+ * box).  Its path by field names, outermost first (names / *n), thru[k] the
+ * part step k's field points to when that part is boxed.  *n 0: nothing to
+ * free here (a closure or a box inside a box, which the outer box's glue
+ * frees).  Containers and sums come first, boxes last, so what is in a box
+ * is freed before the box. */
+bool owned_place_exit_leaf(const Binding *b, uint32_t i, uint8_t *kind, const char **names,
+                           const AdtDef **thru, uint32_t *n, int64_t *desc,
+                           const Type **type, const AdtDef **boxdef) {
+    *kind = 0;
     *n = 0;
+    *desc = 0;
+    *type = NULL;
+    *boxdef = NULL;
     if (!ov_place_exit_drops(b) || b->owned_place_kind != OV_STRUCT_PLACE) return false;
     const AdtDef *def = ov_byval_struct(&b->type);
-    OvLeaf ls[OV_MAX_LEAVES];
-    uint32_t nl = def ? ov_struct_leaves(def, ls) : 0;
-    if (i >= nl) return false;
-    const OvLeaf *l = &ls[i];
-    if (l->cl || !l->type) return true;
-    const AdtDef *d = def;
-    for (uint32_t k = 0; k < l->n; k++) {
-        if (!d || l->idx[k] >= d->ctors[0]->n_fields || !d->ctors[0]->fields[l->idx[k]].name)
-            return true;
-        if (k + 1 < l->n && ov_field_boxed(d, l->idx[k])) return true;
-        names[k] = d->ctors[0]->fields[l->idx[k]].name;
-        if (k + 1 < l->n) d = ov_field_part(d, l->idx[k], 1);
-    }
-    Type in;
-    if (l->opt) {
-        if (!ov_optc_inner(l->type, &in)) return true;
-        *desc = ov_container_desc(&in, 0);
+    if (!def) return false;
+    OvLeaf ls[OV_MAX_LEAVES], ss[OV_MAX_LEAVES], rs[OV_MAX_LEAVES], bs[OV_MAX_LEAVES];
+    uint32_t nl = ov_struct_leaves(def, ls), ns = ov_struct_sums(def, ss);
+    uint32_t nr = ov_struct_rcs(def, rs), nb = ov_struct_boxes(def, bs);
+    const OvLeaf *l;
+    uint8_t k;
+    if (i < nl) {
+        l = &ls[i];
+        k = l->cl ? 1 : 0;
+    } else if (i - nl < ns) {
+        l = &ss[i - nl];
+        k = 3;
+    } else if (i - nl - ns < nr) {
+        l = &rs[i - nl - ns];
+        k = 2;
+    } else if (i - nl - ns - nr < nb) {
+        l = &bs[i - nl - ns - nr];
+        k = 4;
     } else {
-        *desc = ov_container_desc(l->type, 0);
+        return false;
+    }
+    *kind = k;
+    const AdtDef *d = def;
+    bool in_box = false;
+    const AdtDef *last_box = NULL;
+    for (uint32_t s2 = 0; s2 < l->n; s2++) {
+        if (!d || l->idx[s2] >= d->ctors[0]->n_fields || !d->ctors[0]->fields[l->idx[s2]].name)
+            return true;
+        names[s2] = d->ctors[0]->fields[l->idx[s2]].name;
+        thru[s2] = NULL;
+        const AdtDef *bd = ov_field_boxed(d, l->idx[s2]);
+        if (s2 + 1 < l->n) {
+            if (bd) {
+                thru[s2] = bd;
+                in_box = true;
+            }
+            d = ov_field_part(d, l->idx[s2], 1);
+        } else {
+            last_box = bd;
+        }
+    }
+    if ((k == 1 || k == 4) && in_box) return true;
+    if (k == 4) {
+        if (!last_box) return true;
+        *boxdef = last_box;
+    } else if (k == 0) {
+        Type in;
+        if (l->opt) {
+            if (!l->type || !ov_optc_inner(l->type, &in)) return true;
+            *desc = ov_container_desc(&in, 0);
+        } else {
+            if (!l->type) return true;
+            *desc = ov_container_desc(l->type, 0);
+        }
+        if (!*desc) return true;
+    } else if (k == 3) {
+        if (!l->type) return true;
+        *type = l->type;
     }
     *n = l->n;
     return true;
+}
+
+/* P7: an optional struct place, `(Option Pos)`, that drops frees the box
+ * its last value holds when its thread exits: its type, or NULL. */
+const Type *owned_place_exit_sum(const Binding *b) {
+    if (!ov_place_exit_drops(b) || b->owned_place_kind != OV_SUM_PLACE) return NULL;
+    return &b->type;
 }
 
 /* `(. (. ROOT f0) f1)`: the read of leaf `l` of `def` out of `root`. */
@@ -6575,11 +6681,19 @@ static Binding *ov_form_container_place(Elab *e, const Form *f) {
             f->as.list.items[0]->tag == F_SYM && f->as.list.items[0]->as.sym) {
             const char *h = f->as.list.items[0]->as.sym->name;
             const Form *sv = NULL, *fld = NULL;
-            /* P7 S2: `(& g)`, a struct place lent whole by reference. */
-            if (strcmp(h, "&") == 0 && f->as.list.len == 2 && f->as.list.items[1] &&
-                f->as.list.items[1]->tag == F_SYM) {
-                Binding *b = scope_lookup(e->scope, f->as.list.items[1]->as.sym);
-                return (b && b->owned_place_kind == OV_STRUCT_PLACE) ? b : NULL;
+            /* P7 S2: `(& g)`, a struct place lent whole by reference; P7, any
+             * place, or a struct place's container, `(& (. g f))`. */
+            if (strcmp(h, "&") == 0 && f->as.list.len == 2 && f->as.list.items[1]) {
+                const Form *in = f->as.list.items[1];
+                if (in->tag == F_SYM) {
+                    Binding *b = scope_lookup(e->scope, in->as.sym);
+                    return (b && b->owned_place_id && b->owned_place_kind) ? b : NULL;
+                }
+                if (in->tag == F_LIST && in->as.list.len >= 2 && in->as.list.items[0] &&
+                    in->as.list.items[0]->tag == F_SYM && in->as.list.items[0]->as.sym &&
+                    strcmp(in->as.list.items[0]->as.sym->name, "&") != 0)
+                    return ov_form_container_place(e, in);
+                return NULL;
             }
             if (strcmp(h, ".") == 0 && f->as.list.len == 3) {
                 sv = f->as.list.items[1];
@@ -7018,9 +7132,12 @@ static const Binding *ov_gp_place(const OvGp *w, const Expr *x) {
     x = ov_peel(x);
     if (!x) return NULL;
     if (x->kind == EX_BORROW_IMMUT) {
+        /* `(& g)` of a place, or (P7) `(& (. g f))` of a struct place's
+         * container: lent by reference. */
         const Expr *in = ov_peel(x->as.borrow_immut_.expr);
         const Binding *sb = (in && in->kind == EX_VAR) ? in->as.var.binding : NULL;
-        return (sb && sb->owned_place_kind == OV_STRUCT_PLACE) ? sb : NULL;
+        if (sb) return (sb->owned_place_id && sb->owned_place_kind) ? sb : NULL;
+        return (in && in->kind == EX_GET_FIELD) ? ov_struct_place_leaf(in) : NULL;
     }
     if (x->kind == EX_GET_FIELD) return ov_struct_place_leaf(x);
     if (x->kind == EX_VAR && x->as.var.binding) {

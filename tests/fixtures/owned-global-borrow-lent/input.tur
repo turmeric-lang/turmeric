@@ -1,0 +1,49 @@
+;; owned-containers-plan P7: a container global lent by reference.  `(& xs)`
+;; to a `&(Vec int)` parameter the callee only lends (reads through `@v`,
+;; hands `v` on to another such parameter) is a lend, not a keep -- the call
+;; is counted, so a `set!` of the global under it parks the free until the
+;; call is done (swap-under reads the old Vec after replacing it).  The same
+;; holds for an optional container, an optional struct, a struct place's
+;; container field, and a local Vec (now freed at its scope exit).
+(defstruct Pos [x : int y : int])
+(defstruct Hub [n : int xs : (Vec int)])
+(def ^mut xs : (Vec int) (vec-new))
+(def ^mut ox : (Option (Vec int)) (None))
+(def ^mut sel : (Option Pos) (None))
+(def ^mut h : Hub (Hub 1 (vec-new)))
+
+(defn vlen [v : (& (Vec int))] : int (vec-len @v))
+(defn vlen2 [v : (& (Vec int))] : int (+ (vlen v) 1))
+(defn olen [o : (& (Option (Vec int)))] : int
+  (match @o (Some c) (vec-len c) (None) -1))
+(defn sx [o : (& (Option Pos))] : int
+  (match @o (Some p) (. p x) (None) -1))
+;; reassigns the global while a local reads what the borrow pointed at
+(defn swap-under [v : (& (Vec int))] : int
+  (let [c @v]
+    (set! xs (vec-of 7 8 9))
+    (vec-len c)))
+(defn local-lend [] : int
+  (let [v (vec-of 1 2 3 4)]
+    (vlen (& v))))
+
+(defn main [] : int
+  (vec-push! xs 1)
+  (println (vlen (& xs)))
+  (println (vlen2 (& xs)))
+  (set! xs (vec-of 1 2))
+  (println (vlen (& xs)))
+  (println (swap-under (& xs)))
+  (println (vlen (& xs)))
+  (println (olen (& ox)))
+  (set! ox (Some (vec-of 5 6)))
+  (println (olen (& ox)))
+  (println (sx (& sel)))
+  (set! sel (Some (Pos 3 4)))
+  (println (sx (& sel)))
+  (vec-push! (. h xs) 4)
+  (println (vlen (& (. h xs))))
+  (set! h (Hub 2 (vec-of 1 1 1)))
+  (println (vlen (& (. h xs))))
+  (println (local-lend))
+  0)

@@ -9021,6 +9021,53 @@ static char *fat_closure_tyvar_sink_adapter(EmitCtx *ctx, const Expr *inner,
     return ad;
 }
 
+/* owned-containers-plan P7: the word of the payload box a glued sum of type
+ * `ft` -- `(Option Pos)`, one box per constructor at most -- holds, read
+ * through `slot` (a C pointer to the sum): its live constructor's box, 0
+ * when that one has none.  NULL when `ft` is not a sum this reads. */
+char *emit_glued_sum_box_word(EmitCtx *ctx, Type ft, const char *slot) {
+    AdtDef *sdef = NULL;
+    Type sargs[16];
+    uint8_t sn = 0;
+    if (!type_extract_adt_app(&ft, &sdef, sargs, &sn) || !sdef || sdef->is_heap) return NULL;
+    const char *cn = emit_type_c_name(ctx, ft);
+    Buf wb; buf_init(&wb);
+    bool tagged = sdef->n_ctors > 1, any = false;
+    for (uint32_t ci = 0; ci < sdef->n_ctors; ci++) {
+        const CtorDef *c = sdef->ctors[ci];
+        if (!c) continue;
+        for (uint32_t k = 0; k < c->n_fields; k++) {
+            const CtorField *fld = &c->fields[k];
+            if (!fld->full_type) continue;
+            Type res = substitute_adt_app_type_owned(fld->full_type, sdef, sargs);
+            bool bx = adt_field_is_ros_pointer_box(sdef, &res);
+            free_struct_app_type(res);
+            if (!bx) continue;
+            char *mp = adt_field_member_path(sdef, c, k);
+            if (tagged)
+                buf_printf(&wb, "((%s *)(%s))->tag == %u ? ", cn, slot, ci);
+            buf_printf(&wb, "(int64_t)(intptr_t)((%s *)(%s))->%s", cn, slot, mp);
+            if (tagged) buf_puts(&wb, " : ");
+            free(mp);
+            any = true;
+            break;
+        }
+        if (!tagged && any) break;
+    }
+    if (tagged || !any) buf_puts(&wb, "INT64_C(0)");
+    buf_putc(&wb, '\0');
+    /* Lead with the int64_t cast: a call hoist reads a leading `(T)(` as
+     * the temp's C type, and the first cast inside is the sum's pointer
+     * type. */
+    Buf ob; buf_init(&ob);
+    buf_printf(&ob, "((int64_t)(%s))", wb.data);
+    buf_putc(&ob, '\0');
+    buf_free(&wb);
+    char *r = strdup(ob.data);
+    buf_free(&ob);
+    return r;
+}
+
 char *emit_value(EmitCtx *ctx, Buf *body, const Expr *e) {
     /* G3 general catch-unwind splitter: a registered hole emits its C temp name
      * verbatim (the suspended sub-expression's already-delivered value). */
@@ -11995,43 +12042,9 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                     if (type_extract_adt_app(&ft, &sdef, sargs, &sn) && sdef && !sdef->is_heap &&
                         sdef->n_ctors > (sumx == gf && gf->kind == EX_VAR ? 1u : 0u)) {
                         char *slot = emit_value(ctx, body, bw);
-                        const char *cn = emit_type_c_name(ctx, ft);
-                        Buf wb; buf_init(&wb);
-                        bool tagged = sdef->n_ctors > 1, any = false;
-                        for (uint32_t ci = 0; ci < sdef->n_ctors; ci++) {
-                            const CtorDef *c = sdef->ctors[ci];
-                            if (!c) continue;
-                            for (uint32_t k = 0; k < c->n_fields; k++) {
-                                const CtorField *fld = &c->fields[k];
-                                if (!fld->full_type) continue;
-                                Type res = substitute_adt_app_type_owned(fld->full_type, sdef, sargs);
-                                bool bx = adt_field_is_ros_pointer_box(sdef, &res);
-                                free_struct_app_type(res);
-                                if (!bx) continue;
-                                char *mp = adt_field_member_path(sdef, c, k);
-                                if (tagged)
-                                    buf_printf(&wb, "((%s *)(%s))->tag == %u ? ", cn, slot, ci);
-                                buf_printf(&wb, "(int64_t)(intptr_t)((%s *)(%s))->%s", cn, slot, mp);
-                                if (tagged) buf_puts(&wb, " : ");
-                                free(mp);
-                                any = true;
-                                break;
-                            }
-                            if (!tagged && any) break;
-                        }
-                        if (tagged || !any) buf_puts(&wb, "INT64_C(0)");
-                        buf_putc(&wb, '\0');
+                        char *r = emit_glued_sum_box_word(ctx, ft, slot);
                         free(slot);
-                        /* Lead with the int64_t cast: a call hoist reads a
-                         * leading `(T)(` as the temp's C type, and the first
-                         * cast inside is the sum's pointer type. */
-                        Buf ob; buf_init(&ob);
-                        buf_printf(&ob, "((int64_t)(%s))", wb.data);
-                        buf_putc(&ob, '\0');
-                        buf_free(&wb);
-                        char *r = strdup(ob.data);
-                        buf_free(&ob);
-                        return r;
+                        if (r) return r;
                     }
                 }
                 if (!boxed || !root || root->kind != EX_VAR)
@@ -19769,9 +19782,12 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
             if (spilled) return spilled;
             Type inner_type = e->as.borrow_immut_.expr->type;
             bool saved_lv = ctx->lvalue_mode;
+            bool saved_tl = ctx->tl_lvalue;
             ctx->lvalue_mode = true;  /* borrow-struct-field: field operand as lvalue */
+            ctx->tl_lvalue = true;
             char *inner = emit_value(ctx, body, e->as.borrow_immut_.expr);
             ctx->lvalue_mode = saved_lv;
+            ctx->tl_lvalue = saved_tl;
             if (inner_type.kind == TY_REF_IMMUT || inner_type.kind == TY_REF_MUT) {
                 /* Reborrow: the pointer value IS the borrow — return as-is */
                 return inner;
@@ -19797,9 +19813,12 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
             if (spilled) return spilled;
             Type inner_type = e->as.borrow_mut_.expr->type;
             bool saved_lv_m = ctx->lvalue_mode;
+            bool saved_tl_m = ctx->tl_lvalue;
             ctx->lvalue_mode = true;  /* borrow-struct-field: field operand as lvalue */
+            ctx->tl_lvalue = true;
             char *inner = emit_value(ctx, body, e->as.borrow_mut_.expr);
             ctx->lvalue_mode = saved_lv_m;
+            ctx->tl_lvalue = saved_tl_m;
             if (inner_type.kind == TY_REF_MUT) {
                 /* Mutable reborrow: return pointer directly */
                 return inner;

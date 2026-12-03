@@ -13,8 +13,10 @@
 /* owned-containers-plan P6 (elab_owned.c): does this place drop? */
 bool owned_place_drops(const Binding *b);
 int64_t owned_place_exit_desc(const Binding *b);
-bool owned_place_exit_leaf(const Binding *b, uint32_t i, const char **names, uint32_t *n,
-                           int64_t *desc);
+bool owned_place_exit_leaf(const Binding *b, uint32_t i, uint8_t *kind, const char **names,
+                           const AdtDef **thru, uint32_t *n, int64_t *desc,
+                           const Type **type, const AdtDef **boxdef);
+const Type *owned_place_exit_sum(const Binding *b);
 
 /* ------------ program-level emit ------------ */
 
@@ -22467,6 +22469,8 @@ static int emit_program_inner(Buf *out, const Expr *program) {
              * is calling it any more, and no other thread can reach it. */
             {
                 Buf drops; buf_init(&drops);
+                /* P7: the glue of a boxed part the exit frees. */
+                Buf glue_decls; buf_init(&glue_decls);
                 /* P7: a container place frees its value by its descriptor,
                  * through the program's own free (stdlib/vec.tur's
                  * tur-owned-drop-word); without that function nothing is
@@ -22493,8 +22497,23 @@ static int emit_program_inner(Buf *out, const Expr *program) {
                         free(bn2);
                         continue;
                     }
-                    if (!dropw) continue;
-                    int64_t desc = owned_place_exit_desc(tb);
+                    /* P7: an `(Option Pos)` place: the box its last value
+                     * holds. */
+                    const Type *sumt = owned_place_exit_sum(tb);
+                    if (sumt) {
+                        char *bn2 = name_for_binding(&ctx, tb);
+                        char slot[256];
+                        snprintf(slot, sizeof slot, "&b->v_%s", bn2);
+                        char *w = emit_glued_sum_box_word(&ctx, *sumt, slot);
+                        if (w)
+                            buf_printf(&drops, "    if (b->i_%s) { int64_t __w = %s; "
+                                       "if (__w) tur_region_free((void *)(intptr_t)__w); }\n",
+                                       bn2, w);
+                        free(w);
+                        free(bn2);
+                        continue;
+                    }
+                    int64_t desc = dropw ? owned_place_exit_desc(tb) : 0;
                     if (desc) {
                         char *bn2 = name_for_binding(&ctx, tb);
                         buf_printf(&drops, "    if (b->i_%s) (void)%s((int64_t)(intptr_t)b->v_%s, INT64_C(%lld));\n",
@@ -22504,23 +22523,73 @@ static int emit_program_inner(Buf *out, const Expr *program) {
                     }
                     const AdtDef *sd = (tb->type.kind == TY_ADT) ? tb->type.as.adt_.def : NULL;
                     if (!sd || sd->n_ctors != 1 || !sd->ctors[0]) continue;
-                    /* P7: each container (or optional container) leaf, a
-                     * field of the struct or of a nested part stored inline,
-                     * by its path. */
+                    /* P7: each thing the struct owns, by its path through
+                     * its nested parts -- a part stored boxed is read
+                     * through its pointer: containers (and optional ones),
+                     * glued sums' payload boxes, closures, rc counts, then
+                     * the outermost boxes (by their glue). */
                     const char *lnames[4];
+                    const AdtDef *lthru[4];
                     uint32_t ln = 0;
                     int64_t fd = 0;
-                    for (uint32_t li = 0; owned_place_exit_leaf(tb, li, lnames, &ln, &fd); li++) {
-                        if (!fd || !ln) continue;
+                    uint8_t lk = 0;
+                    const Type *lt = NULL;
+                    const AdtDef *lbox = NULL;
+                    for (uint32_t li = 0;
+                         owned_place_exit_leaf(tb, li, &lk, lnames, lthru, &ln, &fd, &lt, &lbox);
+                         li++) {
+                        if (!ln || (lk == 0 && !dropw)) continue;
                         char *bn2 = name_for_binding(&ctx, tb);
-                        buf_printf(&drops, "    if (b->i_%s) (void)%s((int64_t)(intptr_t)b->v_%s",
-                                   bn2, dropw, bn2);
+                        Buf xb; buf_init(&xb);
+                        buf_printf(&xb, "b->v_%s", bn2);
                         for (uint32_t k = 0; k < ln; k++) {
                             char *fn2 = mangle_field_name(lnames[k]);
-                            buf_printf(&drops, ".%s", fn2);
+                            if (k > 0 && lthru[k - 1]) {
+                                char *pmn = mangle_adt_name(lthru[k - 1]->name);
+                                Buf nb; buf_init(&nb);
+                                buf_printf(&nb, "((tur_adt_%s *)(intptr_t)(", pmn);
+                                buf_write(&nb, xb.data, xb.len);
+                                buf_printf(&nb, "))->%s", fn2);
+                                buf_free(&xb);
+                                xb = nb;
+                                free(pmn);
+                            } else {
+                                buf_printf(&xb, ".%s", fn2);
+                            }
                             free(fn2);
                         }
-                        buf_printf(&drops, ", INT64_C(%lld));\n", (long long)fd);
+                        buf_putc(&xb, '\0');
+                        const char *x = xb.data;
+                        if (lk == 0) {
+                            buf_printf(&drops, "    if (b->i_%s) (void)%s((int64_t)(intptr_t)%s, "
+                                       "INT64_C(%lld));\n", bn2, dropw, x, (long long)fd);
+                        } else if (lk == 1) {
+                            buf_printf(&drops, "    if (b->i_%s && %s) TUR_CLOSURE_DROP(%s);\n",
+                                       bn2, x, x);
+                        } else if (lk == 2) {
+                            buf_printf(&drops, "    if (b->i_%s && %s) { rc_strong_decrement("
+                                       "(RcControlBlock *)(%s)); rc_free_queue_drain(); }\n",
+                                       bn2, x, x);
+                        } else if (lk == 3 && lt) {
+                            Buf sb; buf_init(&sb);
+                            buf_printf(&sb, "&%s", x);
+                            buf_putc(&sb, '\0');
+                            char *w = emit_glued_sum_box_word(&ctx, *lt, sb.data);
+                            buf_free(&sb);
+                            if (w)
+                                buf_printf(&drops, "    if (b->i_%s) { int64_t __w = %s; "
+                                           "if (__w) tur_region_free((void *)(intptr_t)__w); }\n",
+                                           bn2, w);
+                            free(w);
+                        } else if (lk == 4 && lbox) {
+                            char *gmn = mangle_adt_name(lbox->name);
+                            buf_printf(&glue_decls, "static void drop_glue_tur_adt_%s(void *);\n",
+                                       gmn);
+                            buf_printf(&drops, "    if (b->i_%s && %s) drop_glue_tur_adt_%s("
+                                       "(void *)(intptr_t)(%s));\n", bn2, x, gmn, x);
+                            free(gmn);
+                        }
+                        buf_free(&xb);
                         free(bn2);
                     }
                 }
@@ -22531,6 +22600,8 @@ static int emit_program_inner(Buf *out, const Expr *program) {
                     buf_puts(&file, decl);
                 }
                 free(dropw);
+                if (glue_decls.len) buf_write(&file, glue_decls.data, glue_decls.len);
+                buf_free(&glue_decls);
                 if (drops.len) {
                     buf_puts(&file, "static void __tur_tl_block_free(void *p) {\n");
                     buf_puts(&file, "    TurTLBlock *b = (TurTLBlock *)p;\n");
@@ -22566,6 +22637,8 @@ static int emit_program_inner(Buf *out, const Expr *program) {
                 char *bn2 = name_for_binding(&ctx, e2->as.def_.binding);
                 const char *tcn2 = type_c_name(e2->as.def_.binding->type);
                 buf_printf(&file, "static %s __tur_tl_get_%s(void);\n", tcn2, bn2);
+                buf_printf(&file, "static %s *__tur_tl_ref_%s(void) __attribute__((unused));\n",
+                           tcn2, bn2);
                 buf_printf(&file, "static void __tur_tl_set_%s(%s v);\n", bn2, tcn2);
                 free(bn2);
             }
@@ -22634,6 +22707,11 @@ static int emit_program_inner(Buf *out, const Expr *program) {
                 buf_printf(&file, "    if (!b->i_%s) { b->i_%s = 1; b->v_%s = __tur_tl_initfn_%s(); }\n",
                            bn, bn, bn, bn);
                 buf_printf(&file, "    return b->v_%s;\n}\n", bn);
+                /* The slot, for a borrow (`(& g)`, `(& (. g f))`): valid
+                 * while this thread lives. */
+                buf_printf(&file, "static %s *__tur_tl_ref_%s(void) {\n", tcn, bn);
+                buf_printf(&file, "    (void)__tur_tl_get_%s();\n", bn);
+                buf_printf(&file, "    return &__tur_tl_block()->v_%s;\n}\n", bn);
                 buf_printf(&file, "static void __tur_tl_set_%s(%s v) {\n", bn, tcn);
                 buf_puts(&file,   "    TurTLBlock *b = __tur_tl_block();\n");
                 /* A write counts as initialization: it replaces the value the

@@ -588,6 +588,20 @@ the flag forced on (a user experiments file enabling it for every fixture):
   `errors/owned-global-struct-option-container-kept`. Found on the way: a
   `^thread-local` struct place's thread exit freed only its own container
   fields, so a nested part's `Vec` leaked at every thread exit.
+- **A thread-local struct's exit frees all it owns; a place lent by
+  reference (2026-12-03): the same 18 refused.** A `^thread-local` struct
+  place's thread exit frees its closures, rc counts, optional structs and
+  boxed parts too, and `(f (& xs))` of a place to a `&C` parameter that only
+  lends it is a lend. Suite forced on: 4555 passed, the same 23 failed. The
+  leak-check gate forced on: 419 pass, 25 known, the same 8 refused, no ASan
+  error. Flag off: 4578 passed, 0 failed. New fixtures:
+  `owned-global-thread-local-struct-leaves`, `owned-global-borrow-lent`
+  (both leak-checked), `errors/owned-global-borrow-kept`,
+  `thread-local-global-borrow`, `tail-call-borrow-of-local`,
+  `errors/tailcall-borrow-of-local`. Fixed on the way, flag-independent:
+  [thread-local-global-borrow-not-an-lvalue](../archive/thread-local-global-borrow-not-an-lvalue.md)
+  and [tail-call-borrow-of-local](../archive/tail-call-borrow-of-local.md);
+  filed: [sum-with-container-arm-node-never-freed](../reported/sum-with-container-arm-node-never-freed.md).
 - **Found by P6's probes:** an annotated fn-typed global initialised from a
   `let` that yields a capturing lambda segfaults at its first call, with or
   without the flag
@@ -1961,6 +1975,50 @@ Each phase lands with a leak-checked fixture for what it frees and an
      `owned-global-struct-option-container` (leak-checked; the interpreter
      prints the same), `owned-global-thread-local-struct-option`
      (leak-checked), `errors/owned-global-struct-option-container-kept`.
+   - **A `^thread-local` struct place's thread exit frees all it owns**
+     (built 2026-12-03): before, it freed only containers, so a worker's
+     last closure, rc count, `(Option Pos)` payload box and boxed part
+     leaked at every thread exit, and a bare `^thread-local` `(Option Pos)`
+     global's box did too. `owned_place_exit_leaf` hands the emitter every
+     thing the struct owns by its path, a boxed part's fields read through
+     its pointer: containers and optional containers (by their descriptor),
+     glued sums (their live constructor's box, `emit_glued_sum_box_word`,
+     factored out of the `tur-owned-box-word` fold), closures
+     (`TUR_CLOSURE_DROP`), rc counts, then each outermost boxed part by its
+     glue, which frees its closures, the boxes in it and the box -- what is
+     in a box is freed first. `owned_place_exit_sum` does a bare optional
+     struct place's box. Found on the way, flag independent: a borrow of a
+     `^thread-local` global, `(& h)`, was `&` of its getter's value, which
+     C refuses -- and a thread-local struct place with an rc, sum or boxed
+     field did not compile under the flag, since its `set!` reads those
+     words through a borrow
+     ([thread-local-global-borrow-not-an-lvalue](../archive/thread-local-global-borrow-not-an-lvalue.md)).
+     Fixtures: `owned-global-thread-local-struct-leaves` (leak-checked; flag
+     off it leaks 1664 B in 72 allocations), `thread-local-global-borrow`.
+   - **A place lent by reference, `(f (& xs))`** (built 2026-12-03): before,
+     only a whole struct place could be lent by reference (S2); `(& xs)` of
+     a container, optional-container or optional-struct place, or `(& (. g
+     items))` of a struct place's container, to a `&(Vec int)` parameter was
+     E0720 "may be kept" whenever the program reassigned the global -- and a
+     local Vec lent that way was never freed. A `&C` parameter whose target
+     is a container, an optional container or a glued sum now joins
+     `owned_struct_lend_mask` when its body only lends what it borrows
+     (`ov_ref_container_lent`: the walk follows `@p` as the handle,
+     `OvWalk.v_ref`, and `p` handed on only to another such parameter,
+     `ov_is_v_ref`). R2's `ov_gp_place` takes `(& G)` of any place and `(&
+     (. g f))` of a struct place's container, so the existing by-reference
+     branch accepts the lend; the call is counted
+     (`ov_form_container_place` reads the same borrows), so a `set!` under
+     it parks the free until it returns. A callee that returns `@v`, or
+     stores it, is not a lend: still refused. Found on the way, both flag
+     independent: a borrow of the caller's local handed to a call in tail
+     position read 0 in the interpreter (the frame was handed back first),
+     and a compiled self tail call that passed one looped, ending the local
+     before the next turn read it
+     ([tail-call-borrow-of-local](../archive/tail-call-borrow-of-local.md)).
+     Fixtures: `owned-global-borrow-lent` (leak-checked; both engines),
+     `errors/owned-global-borrow-kept`, `tail-call-borrow-of-local`,
+     `errors/tailcall-borrow-of-local`.
    - **Not taken: a sum whose payload is a container or a closure, as an
      element** (`(Vec (Option (Vec int)))`, a Vec of optional callbacks).
      The global itself and a struct global's field are taken (above): each
