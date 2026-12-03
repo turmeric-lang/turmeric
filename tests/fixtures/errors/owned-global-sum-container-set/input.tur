@@ -4,7 +4,9 @@
 ;; the Vec the `set!` replaces; the flag refuses the reassignment instead
 ;; (TUR-E0722):
 ;;
-;;   res   -- a `(Result (Vec int) int)`
+;;   res   -- a `^thread-local` `(Result (Vec int) int)`: its thread exit
+;;            would free nothing yet (a plain one is a place, fixture
+;;            owned-global-result-container-place)
 ;;   maybe -- an `(Option (Vec int))` that starts from another global's Vec:
 ;;            such a global frees the container a `set!` replaces only when
 ;;            it owns its initial value (`None`, or `(Some C)` of a fresh
@@ -28,7 +30,7 @@
 (defstruct Held [items : (Vec int) sh : Shape])
 
 (def keep : (Vec int) (vec-new))
-(def ^mut res : (Result (Vec int) int) (Err 0))
+(def ^mut ^thread-local res : (Result (Vec int) int) (Err 0))
 (def ^mut maybe : (Option (Vec int)) (Some keep))
 (def ^mut shape : Shape (Poly keep))
 (def ^mut held : Held (Held (vec-new) (Dot)))

@@ -2,10 +2,15 @@
 ;; defdata whose constructors hold containers frees them on `set!`, so its
 ;; new value must own its containers: a constructor over fresh containers or
 ;; locals (moved), or a call of a function that builds one.  `(Drag keep 1)`
-;; holds another global's Vec, which that global still owns (TUR-E0719).
+;; holds another global's Vec, which that global still owns (TUR-E0719), and
+;; so does `(Ok keep)` for a `(Result (Vec int) int)` global.
 (defdata Mode (Idle) (Drag (Vec int) int))
 (def ^mut mode : Mode (Idle))
 (def ^mut keep : (Vec int) (vec-new))
+(def ^mut res : (Result (Vec int) int) (Err 0))
+(defn put-res [] : nil
+  (set! res (Ok keep)))
 (defn main [] : int
   (set! mode (Drag keep 1))
+  (put-res)
   0)

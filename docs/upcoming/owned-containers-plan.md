@@ -49,9 +49,10 @@
 > reads it, as it reads a struct's optional struct field), and a global
 > that is an `(Option C)` of such a container (2026-12-03: its `set!` frees
 > the container, its `match` arms borrow it), as a struct's field too, in the
-> struct or a nested one, and a global of a `defdata` whose constructors
-> hold plain values and containers (2026-12-03: its `set!` frees the old
-> constructor's containers and its node, its `match` arms borrow them)**:
+> struct or a nested one, and a global of a `defdata` or a `Result` whose
+> constructors hold plain values and containers (2026-12-03: its `set!`
+> frees the old constructor's containers and a defdata's node, its `match`
+> arms borrow them)**:
 > a `set!` frees what it replaces, deferred while a use holding it runs,
 > and a `^thread-local` one's thread exit frees its last value. A struct
 > field that owns something else (a sum carrying a container, a nested
@@ -615,6 +616,13 @@ the flag forced on (a user experiments file enabling it for every fixture):
   `owned-global-sum-container-place` (leak-checked; the interpreter prints
   the same), `errors/owned-global-sum-container-place-kept`,
   `errors/owned-global-sum-container-place-not-owner`.
+- **A global of a `(Result C E)` whose arms hold containers (2026-12-03):
+  the same 18 refused.** `(def ^mut res : (Result (Vec int) int) (Err 0))`
+  is the same kind of place, freeing the container the old arm held. Suite
+  forced on: 4559 passed, the same 23 failed. The leak-check gate forced
+  on: 421 pass, 25 known, the same 8 refused, no ASan error. Flag off: 4582
+  passed, 0 failed. New fixture: `owned-global-result-container-place`
+  (leak-checked; the interpreter prints the same).
 - **Found by P6's probes:** an annotated fn-typed global initialised from a
   `let` that yields a capturing lambda segfaults at its first call, with or
   without the flag
@@ -2063,6 +2071,20 @@ Each phase lands with a leak-checked fixture for what it frees and an
      `errors/owned-global-sum-container-place-not-owner`;
      `errors/owned-global-sum-container-set`'s defdata now starts from
      another global's Vec.
+   - **A global of a `(Result C E)` whose arms hold containers** (built
+     2026-12-03): the same place, `OV_CSUM_PLACE`. A Result monomorph is a
+     by-value tagged struct (`tur_adt_Result__Vec__int__int`), not a node,
+     and its constructor fields are type parameters: `ov_csum_head` takes
+     the `Result` application with its arguments, `ov_csum_field_type` puts
+     them into each field (`substitute_adt_app_type_owned`), a constructor
+     call's container arguments are judged by their own type
+     (`ov_csum_arg_container`), and the free drops the old arm's containers
+     with no node to release (`ov_csum_is_node`). Other generic sums stay
+     refused: their representation is not settled here. Fixtures:
+     `owned-global-result-container-place` (leak-checked; the interpreter
+     prints the same); the two `errors/owned-global-sum-container-place-*`
+     fixtures gained a Result case, and `errors/owned-global-sum-container-set`
+     now refuses a `^thread-local` Result.
    - **Not taken: a sum whose payload is a container or a closure, as an
      element** (`(Vec (Option (Vec int)))`, a Vec of optional callbacks).
      The global itself and a struct global's field are taken (above): each

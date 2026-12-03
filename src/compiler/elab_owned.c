@@ -4063,10 +4063,10 @@ bool elab_owned_check_container_global_set(const Binding *b, Span at) {
     if (in_sum) {
         diag_emit_with_code(DIAG_ERROR, at, TUR_E0722_CONTAINER_GLOBAL_REASSIGNED,
                             "'%s' is a global whose value holds a container inside a "
-                            "sum that a `set!` does not free yet (a Result of a Vec, "
-                            "or a defdata with a Vec in a constructor that is "
-                            "`^thread-local`, generic or recursive, or also holds a "
-                            "struct or a closure), and a `set!` would leak the one it "
+                            "sum that a `set!` does not free yet (a sum in a struct "
+                            "field or a `^thread-local` global, or a defdata that is "
+                            "generic or recursive, or also holds a struct or a "
+                            "closure), and a `set!` would leak the one it "
                             "replaces (owned-containers-plan P7); for now change the "
                             "container in place, through a `match` on the global",
                             nm);
@@ -5920,23 +5920,70 @@ static bool ov_optc_place_value_ok(const Binding *g, const Expr *value) {
  * containers or locals (moved).  The program reads it with a `match`, whose
  * container binders are the place for the arm. */
 
-/* Field `fi` of `c` holds a container the place owns. */
-static bool ov_csum_field_container(const CtorDef *c, uint32_t fi) {
-    if (!c || fi >= c->n_fields || !c->fields[fi].full_type) return false;
+/* `ft` is a container the place owns. */
+static bool ov_csum_type_container(const Type *ft) {
+    if (!ft) return false;
     OvKind k;
     bool cl;
-    return ov_drop_eligible(c->fields[fi].full_type, &k, &cl) && k != OC_NONE;
+    return ov_drop_eligible(ft, &k, &cl) && k != OC_NONE;
+}
+
+/* Argument `i` of the constructor call `call` fills a container field: its
+ * own type says (the field's may be a type parameter, `(Ok x)`'s). */
+static bool ov_csum_arg_container(const Expr *call, uint32_t i) {
+    return i < call->as.call_.n_args && call->as.call_.args[i] &&
+           ov_csum_type_container(&call->as.call_.args[i]->type);
+}
+
+/* The sum `t` names: a defdata, or a `(Result C E)` monomorph (its type
+ * arguments in args[0..*n)). */
+static const AdtDef *ov_csum_head(const Type *t, Type *args, uint8_t *n) {
+    *n = 0;
+    if (!t) return NULL;
+    if (t->kind == TY_ADT) {
+        const AdtDef *def = t->as.adt_.def;
+        return (def && def->n_type_params == 0) ? def : NULL;
+    }
+    AdtDef *def = NULL;
+    if (!type_extract_adt_app(t, &def, args, n) || !def || !def->name || *n == 0 ||
+        *n != def->n_type_params || strcmp(def->name, "Result") != 0)
+        return NULL;
+    return def;
+}
+
+/* Field `fi` of `c`, with the type arguments of the sum `t` put in -- an
+ * owned spine (free_struct_app_type). */
+static Type ov_csum_field_type(const Type *t, const CtorDef *c, uint32_t fi) {
+    Type args[16];
+    uint8_t n = 0;
+    const AdtDef *def = ov_csum_head(t, args, &n);
+    const Type *ft = c->fields[fi].full_type;
+    if (!ft) {
+        Type z;
+        memset(&z, 0, sizeof z);
+        z.kind = c->fields[fi].kind;
+        return z;
+    }
+    return n ? substitute_adt_app_type_owned(ft, def, args) : clone_struct_app_type(*ft);
+}
+
+/* The sum's value is a malloc'd node (a defdata on the int64 carrier); a
+ * Result monomorph is a by-value tagged struct. */
+static bool ov_csum_is_node(const Type *t) {
+    return t && t->kind == TY_ADT;
 }
 
 /* A carrier sum a place may be: a non-generic defdata of two or more
- * constructors on the int64 carrier (a node), not recursive, whose fields are
- * plain values and containers the drop can free -- at least one. */
+ * constructors on the int64 carrier (a node), or a `(Result C E)` (a by-value
+ * tagged struct), not recursive, whose fields are plain values and containers
+ * the drop can free -- at least one. */
 static const AdtDef *ov_csum_def(const Type *t) {
-    if (!t || t->kind != TY_ADT) return NULL;
-    const AdtDef *def = t->as.adt_.def;
+    Type args[16];
+    uint8_t n = 0;
+    const AdtDef *def = ov_csum_head(t, args, &n);
     if (!def || def->n_ctors < 2 || !def->ctors || def->is_heap || def->is_opaque ||
-        def->n_type_params != 0 || def->is_self_recursive || def->needs_drop_glue ||
-        def->has_result_types || def->is_refined || adt_is_byvalue_product(def))
+        def->is_self_recursive || def->needs_drop_glue || def->has_result_types ||
+        def->is_refined || (n == 0 && adt_is_byvalue_product(def)))
         return NULL;
     bool any = false;
     for (uint32_t ci = 0; ci < def->n_ctors; ci++) {
@@ -5945,9 +5992,12 @@ static const AdtDef *ov_csum_def(const Type *t) {
         for (uint32_t fi = 0; fi < c->n_fields; fi++) {
             const CtorField *f = &c->fields[fi];
             if (f->drop_inner_def) return NULL;
-            if (f->full_type ? ov_scalar_kind(f->full_type->kind) : ov_scalar_kind(f->kind))
-                continue;
-            if (!ov_csum_field_container(c, fi)) return NULL;
+            Type ft = ov_csum_field_type(t, c, fi);
+            bool scalar = ov_scalar_kind(ft.kind);
+            bool cont = !scalar && ov_csum_type_container(&ft);
+            free_struct_app_type(ft);
+            if (scalar) continue;
+            if (!cont) return NULL;
             any = true;
         }
     }
@@ -5977,7 +6027,7 @@ static bool ov_csum_ctor_fresh(const Expr *c, const Expr *lt) {
     const CtorDef *cd = c->as.call_.ctor;
     if (!cd) return false;
     for (uint32_t i = 0; i < c->as.call_.n_args && i < cd->n_fields; i++)
-        if (ov_csum_field_container(cd, i) && !ov_csum_arg_fresh(c->as.call_.args[i], lt))
+        if (ov_csum_arg_container(c, i) && !ov_csum_arg_fresh(c->as.call_.args[i], lt))
             return false;
     return true;
 }
@@ -6002,7 +6052,7 @@ static bool ov_csum_let_fresh(const Expr *x, int d) {
         return ov_csum_fresh(x->as.let_.body, d + 1);
     const CtorDef *cd = tail->as.call_.ctor;
     for (uint32_t i = 0; i < tail->as.call_.n_args && i < cd->n_fields; i++) {
-        if (!ov_csum_field_container(cd, i)) continue;
+        if (!ov_csum_arg_container(tail, i)) continue;
         const Expr *a = tail->as.call_.args[i];
         if (ov_csum_arg_fresh(a, lt)) continue;
         const Expr *v = ov_peel(a);
@@ -6105,7 +6155,7 @@ static const char *ov_csum_value_why(const Expr *value) {
     const Expr *locs[16];
     uint32_t nl = 0;
     for (uint32_t i = 0; i < c->as.call_.n_args && i < cd->n_fields; i++) {
-        if (!ov_csum_field_container(cd, i)) continue;
+        if (!ov_csum_arg_container(c, i)) continue;
         if (ov_csum_arg_fresh(c->as.call_.args[i], lt)) continue;
         const Expr *x = ov_peel(c->as.call_.args[i]);
         for (uint32_t j = 0; lt && x && x->kind == EX_VAR && j < lt->as.let_.n; j++)
@@ -6162,14 +6212,16 @@ static Form *ov_csum_free_named(Elab *e, const Type *t, const char *old, Span sp
         body[nbody++] = form_sym(a, sp, intern_cstr(e->st, "do"));
         pat[0] = form_sym(a, sp, intern_cstr(e->st, c->name));
         for (uint32_t fi = 0; fi < c->n_fields; fi++) {
-            if (!ov_csum_field_container(c, fi)) {
+            Type fty = ov_csum_field_type(t, c, fi);
+            if (!ov_csum_type_container(&fty)) {
+                free_struct_app_type(fty);
                 pat[fi + 1] = form_sym(a, sp, intern_cstr(e->st, "_"));
                 continue;
             }
             char *nm = (char *)arena_alloc(a, 24);
             snprintf(nm, 24, "__ov_cs_%u", fi);
             pat[fi + 1] = form_sym(a, sp, intern_cstr(e->st, nm));
-            const Type *ft = c->fields[fi].full_type;
+            const Type *ft = &fty;
             OvKind k = OC_NONE;
             bool cl = false;
             (void)ov_drop_eligible(ft, &k, &cl);
@@ -6180,11 +6232,13 @@ static Form *ov_csum_free_named(Elab *e, const Type *t, const char *old, Span sp
             cl = ov_owning_type(&val);
             body[nbody++] = ov_drop_form(e, ov_sym_target, nm, k, cl, ov_elem_desc(ft),
                                          ov_mm_boxed_vals(ft), sp);
+            free_struct_app_type(fty);
         }
         body[nbody++] = form_int(a, sp, 0);
         m_i[2 + 2 * ci] = form_list(a, sp, pat, c->n_fields + 1);
         m_i[3 + 2 * ci] = form_list(a, sp, body, nbody);
     }
+    if (!ov_csum_is_node(t)) return form_list(a, sp, m_i, nm_items);
     Form *rel_i[2] = { form_sym(a, sp, intern_cstr(e->st, "tur-owned-node-release")),
                        form_sym(a, sp, intern_cstr(e->st, old)) };
     Form *do_i[4] = { form_sym(a, sp, intern_cstr(e->st, "do")),

@@ -7,11 +7,14 @@
 ;;             that frees it
 ;;   get-v  -- returns the Vec of the sum it is lent, so lending it the
 ;;             global keeps the container
+;;   r      -- binds the Vec out of a `match` on a `(Result (Vec int) int)`
+;;             global, past the `set!` that frees it
 ;;
 ;; A new value that holds another global's Vec is refused too (fixture
 ;; owned-global-sum-container-place-not-owner).
 (defdata Mode (Idle) (Drag (Vec int) int))
 (def ^mut mode : Mode (Idle))
+(def ^mut res : (Result (Vec int) int) (Err 0))
 (defn get-v [m : (& Mode)] : (Vec int)
   (match @m (Drag v k) v (Idle) (vec-new)))
 (defn main [] : int
@@ -20,4 +23,8 @@
     (set! mode (Idle))
     (println (vec-len k)))
   (println (vec-len (get-v (& mode))))
+  (set! res (Ok (vec-of 1)))
+  (let [r (match res (Ok v) v (Err e) (vec-new))]
+    (set! res (Err 1))
+    (println (vec-len r)))
   0)

@@ -1,0 +1,40 @@
+;; owned-containers-plan P7 (--enable=owned-containers): a `^mut` global of a
+;; `(Result C E)` whose arms hold containers is a place, as a defdata's is
+;; (fixture owned-global-sum-container-place).  The Result is a by-value
+;; tagged struct, so a `set!` frees the container the old arm held (there is
+;; no node); a `match` on the global binds it for the arm, counted, so a
+;; `set!` under it parks the free until the arm is done.  The new value is a
+;; constructor over a fresh container or a local (moved), or a call of a
+;; function that builds one.
+(def ^mut res : (Result (Vec int) int) (Err 0))
+(def ^mut both : (Result (Vec int) (Vec int)) (Err (vec-new)))
+
+(defn count-of [r : (& (Result (Vec int) int))] : int
+  (match @r (Ok v) (vec-len v) (Err e) e))
+(defn fetch-items [n : int] : (Result (Vec int) int)
+  (if (> n 0)
+    (let [v (vec-new)]
+      (vec-push! v n)
+      (Ok v))
+    (Err n)))
+(defn clear! [] : nil (set! res (Err -1)))
+
+(defn main [] : int
+  (println (count-of (& res)))                     ; 0
+  (set! res (Ok (vec-of 1 2)))
+  (println (count-of (& res)))                     ; 2
+  (match res (Ok v) (vec-push! v 3) (Err e) nil)
+  (println (count-of (& res)))                     ; 3
+  (println (match res (Ok v) (do (clear!) (vec-len v)) (Err e) e)) ; 3
+  (println (count-of (& res)))                     ; -1
+  (set! res (fetch-items 4))
+  (println (count-of (& res)))                     ; 1
+  (set! res (fetch-items -5))
+  (println (count-of (& res)))                     ; -5
+  (let [w (vec-of 9 9 9)]
+    (set! res (Ok w)))
+  (println (count-of (& res)))                     ; 3
+  (set! both (Ok (vec-of 1)))
+  (set! both (Err (vec-of 1 2)))
+  (println (match both (Ok v) (vec-len v) (Err v) (+ 10 (vec-len v)))) ; 12
+  0)

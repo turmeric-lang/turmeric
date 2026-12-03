@@ -348,8 +348,10 @@ so far:
   or lend it, `(total (& mode))` to a `[m : (& Mode)]` that matches `@m` and
   keeps nothing of it. Binding an arm's container by `let`, returning it or
   storing it is TUR-E0720, and so is lending the global to a function that
-  does. Not yet: a `^thread-local` one, a generic or recursive `defdata`, one
-  that also holds a struct or a closure, and a struct field of such a sum.
+  does. A `(Result (Vec int) E)` global follows the same rules: a `set!`
+  frees the container the old `Ok` (or `Err`) held. Not yet: a
+  `^thread-local` one, a generic or recursive `defdata`, one that also holds
+  a struct or a closure, and a struct field of such a sum.
 - **A global owns only an initial value nothing else holds.** Start it
   from a constructor, a fresh container, `(rc/of ...)`, or a call of a
   function that builds one -- not from another global's option or
@@ -366,9 +368,9 @@ so far:
   container, such as an `Option` of a `Vec` -- an `Option` of an `int` or
   of a plain struct is freed; a `Set` element or `Map` key that owns
   something -- a plain struct is freed), or a sum that carries a container
-  (a `(Result (Vec int) E)`, or a defdata with a `Vec` in a constructor that
-  is `^thread-local`, generic or recursive, or also holds a struct or a
-  closure) is not freed when a `set!` replaces it, so for now the flag refuses the `set!`
+  (a `(Result (Vec int) E)` or a defdata with a `Vec` in a constructor that
+  is `^thread-local`; a defdata that is generic or recursive, or also holds
+  a struct or a closure) is not freed when a `set!` replaces it, so for now the flag refuses the `set!`
   (TUR-E0722) rather than leak it. Change the container in place (`vec-push!`,
   `vec-set!`, `mutmap-set!`, ...). The rest of phase P7 of the plan lifts
   this, and the flag does not become the default before it does.
