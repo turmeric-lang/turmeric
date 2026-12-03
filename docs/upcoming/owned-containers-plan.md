@@ -728,6 +728,16 @@ the flag forced on (a user experiments file enabling it for every fixture):
   on: 437 pass, 25 known, the same 8 refused, no ASan error. Flag off: 4613
   passed, 0 failed. New fixtures: `owned-glued-sum-read-matched`
   (leak-checked), `errors/owned-glued-sum-read-kept`.
+- **Structs of containers as elements, and a container alias's move
+  (2026-12-03).** Suite forced on: no failure outside the known set but
+  codegen snapshots (22 now). The leak-check gate forced on: 441 pass, 25
+  known, the same 8 refused, no ASan error. Flag off: 4620 passed, 0
+  failed. New fixtures: `owned-struct-elements`,
+  `owned-global-struct-elements`, `owned-mutmap-struct-elements`,
+  `owned-map-struct-elements` (all leak-checked),
+  `errors/owned-struct-element-not-owner`,
+  `errors/owned-struct-element-read-kept`,
+  `errors/owned-container-alias-moved`.
 - **Found by P6's probes:** an annotated fn-typed global initialised from a
   `let` that yields a capturing lambda segfaults at its first call, with or
   without the flag
