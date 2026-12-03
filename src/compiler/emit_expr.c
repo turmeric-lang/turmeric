@@ -1175,6 +1175,11 @@ static bool expr_emits_byvalue_carrier_abi(EmitCtx *ctx, const Expr *e) {
      * Vec) is still carried as the int64 pointer, so it is excluded. */
     if (e->kind == EX_GET_FIELD) {
         Type ft = emit_resolve_type(ctx, e->type);
+        /* struct-field-of-carrier-sum-reads-as-int: a defdata on the int64
+         * carrier (a malloc'd node) is stored in the field as its word and
+         * reads back as that word -- not an aggregate to spill. */
+        if (ft.kind == TY_ADT && strcmp(emit_type_c_name(ctx, ft), "int64_t") == 0)
+            return false;
         return !type_is_heap_struct(ft) && type_has_concrete_codegen_layout(&ft);
     }
     if (e->kind == EX_VAR)

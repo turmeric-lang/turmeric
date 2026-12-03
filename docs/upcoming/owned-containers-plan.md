@@ -52,11 +52,13 @@
 > struct or a nested one, and a global of a `defdata` or a `Result` whose
 > constructors hold plain values and containers (2026-12-03: its `set!`
 > frees the old constructor's containers and a defdata's node, its `match`
-> arms borrow them)**:
+> arms borrow them), as a struct's field too, in the struct or a nested
+> one**:
 > a `set!` frees what it replaces, deferred while a use holding it runs,
 > and a `^thread-local` one's thread exit frees its last value. A struct
-> field that owns something else (a sum carrying a container, a nested
-> struct holding an rc handle), and a container whose elements own something else (a sum
+> field that owns something else (a sum carrying a container that is
+> `^thread-local`, generic or recursive, or also holds a struct or a
+> closure; a nested struct holding an rc handle), and a container whose elements own something else (a sum
 > carrying a container or a closure, such as an Option of a Vec; a key or
 > Set element that owns something), are still refused (TUR-E0722). A sum of scalars or of a plain
 > struct (an Option of an int or of a Pos) is freed, and so is a Set of
@@ -623,6 +625,21 @@ the flag forced on (a user experiments file enabling it for every fixture):
   on: 421 pass, 25 known, the same 8 refused, no ASan error. Flag off: 4582
   passed, 0 failed. New fixture: `owned-global-result-container-place`
   (leak-checked; the interpreter prints the same).
+- **A struct global's field of a sum of containers (2026-12-03): the same
+  18 refused.** `(defstruct H [m : Mode n : int])` held in a `^mut` global,
+  or a `(Result (Vec int) int)` field, is a leaf of the struct place. Suite
+  forced on: 4563 passed, the same 23 failed. The leak-check gate forced
+  on: 422 pass, 25 known, the same 8 refused, no ASan error. Flag off: 4586
+  passed, 0 failed (two `errors/` fixtures' expected text followed E0722's
+  reworded reasons). New fixtures: `owned-global-struct-sum-field`
+  (leak-checked; the interpreter prints the same),
+  `errors/owned-global-struct-sum-field-kept`,
+  `errors/owned-global-struct-sum-field-not-owner`,
+  `struct-field-carrier-sum-read` (flag off). Fixed on the way,
+  flag-independent:
+  [struct-field-of-carrier-sum-reads-as-int](../archive/struct-field-of-carrier-sum-reads-as-int.md)
+  and
+  [match-on-borrowed-sum-reads-the-pointer-as-the-node](../archive/match-on-borrowed-sum-reads-the-pointer-as-the-node.md).
 - **Found by P6's probes:** an annotated fn-typed global initialised from a
   `let` that yields a capturing lambda segfaults at its first call, with or
   without the flag
@@ -2064,8 +2081,7 @@ Each phase lands with a leak-checked fixture for what it frees and an
      is counted, and its container binders are the place for the arm
      (`ov_csum_binder`), as in `ov_ok` for a `Mode` or `(& Mode)` parameter,
      so a function that matches `@m` and keeps nothing is a lend. Not yet:
-     a `^thread-local` one (its thread exit would free nothing), and a
-     struct field of such a sum. Fixtures: `owned-global-sum-container-place`
+     a `^thread-local` one (its thread exit would free nothing). Fixtures: `owned-global-sum-container-place`
      (leak-checked; the interpreter prints the same),
      `errors/owned-global-sum-container-place-kept`,
      `errors/owned-global-sum-container-place-not-owner`;
@@ -2085,6 +2101,34 @@ Each phase lands with a leak-checked fixture for what it frees and an
      prints the same); the two `errors/owned-global-sum-container-place-*`
      fixtures gained a Result case, and `errors/owned-global-sum-container-set`
      now refuses a `^thread-local` Result.
+   - **A struct global's field of such a sum** (built 2026-12-03), a
+     defdata or a Result, in the struct or a nested one: a leaf of the
+     struct place, as an optional container is (`OvLeaf.csum`,
+     `ov_struct_field_csum`, which also reads a field stored erased --
+     `erased_adt` on the int64 carrier). The struct's initial value must
+     own it (`ov_csum_fresh` on that argument). The `set!` rewrite binds
+     each sum leaf's old value, `__ov_old_uN`, and frees its containers
+     (and a node) with `ov_csum_free_named` unless one of the new value's
+     sum leaves of the same type is that same sum (`ov_csum_same_form`: a
+     node's word compared by `tur-owned-same?`, read afresh from the global
+     since a node is a move type; a Result's by a `match` comparing the
+     first container of the same constructor) -- so `(set! g (G (. g b)
+     (. g a)))` swaps two fields and frees nothing. `(set! (.f g) v)` frees
+     the old one always. R1 (`ov_sv_csum`): the global's own sum at that
+     path (once), or what `ov_csum_value_kind` takes, its locals moved; a
+     store is checked by `ov_csum_value_why`. R2: `(match (. g f) ...)`
+     binds the arm's containers as the place's, and `(f (& (. g f)))` is a
+     lend when `f`'s `&Mode` parameter is. A `^thread-local` struct with a
+     sum leaf is refused: its thread exit frees no sum yet. Two
+     flag-independent gaps found and fixed on the way:
+     [struct-field-of-carrier-sum-reads-as-int](../archive/struct-field-of-carrier-sum-reads-as-int.md)
+     and
+     [match-on-borrowed-sum-reads-the-pointer-as-the-node](../archive/match-on-borrowed-sum-reads-the-pointer-as-the-node.md).
+     Fixtures: `owned-global-struct-sum-field` (leak-checked; the
+     interpreter prints the same), `errors/owned-global-struct-sum-field-kept`,
+     `errors/owned-global-struct-sum-field-not-owner`,
+     `struct-field-carrier-sum-read` (flag off);
+     `errors/owned-global-sum-container-set`'s struct is now `^thread-local`.
    - **Not taken: a sum whose payload is a container or a closure, as an
      element** (`(Vec (Option (Vec int)))`, a Vec of optional callbacks).
      The global itself and a struct global's field are taken (above): each

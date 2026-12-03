@@ -1,0 +1,43 @@
+;; struct-field-of-carrier-sum-reads-as-int: a struct field of a defdata on
+;; the int64 carrier (one with a Vec in a constructor) is stored as the
+;; node's word.  It read back as a plain `int`, so it could not be handed to
+;; a `Mode` parameter, matched without a cast, or stored with
+;; `(set! (.m h) ...)` ("value type Mode does not match field type int").
+;; It reads, and is stored, as the sum.
+;;
+;; match-on-borrowed-sum-reads-the-pointer-as-the-node: a `match` straight
+;; on a `(& Mode)` parameter matched the reference word itself -- the
+;; address of the node's word, read as the node -- and took the first arm
+;; with garbage fields.  It reads through the reference, as `(match @m ...)`
+;; does.
+(defdata Mode (Idle) (Drag (Vec int) int))
+(defdata Shape (Circle float) (Rect float float))
+(defstruct H [m : Mode n : int])
+
+(defn by-val [m : Mode] : int
+  (match m
+    (Drag v k) (+ (* 10 k) (vec-len v))
+    (Idle)     0))
+
+(defn by-ref [m : (& Mode)] : int
+  (match m
+    (Drag v k) (+ (* 10 k) (vec-len v))
+    (Idle)     0))
+
+(defn area [s : (& Shape)] : float
+  (match s
+    (Circle r) (* 3.0 (* r r))
+    (Rect w h) (* w h)))
+
+(defn main [] : int
+  (let [^mut h (H (Drag (vec-of 1 2) 3) 1)
+             x (Drag (vec-of 4 5 6) 7)
+             s (Rect 2.5 3.1)]
+    (println (by-ref (& (. h m))))
+    (println (match (. h m) (Drag v k) (vec-len v) (Idle) -1))
+    (set! (.m h) (Idle))
+    (println (by-ref (& (. h m))))
+    (println (by-ref (& x)))
+    (println (by-val x))
+    (println (area (& s))))
+  0)

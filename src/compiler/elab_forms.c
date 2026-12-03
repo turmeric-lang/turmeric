@@ -7980,6 +7980,12 @@ static Expr *elab_set_field(Elab *e, const Form *call, Form *target) {
         const CtorField *cf = &adt_ctor->fields[fi];
         expected_field = cf->full_type ? *cf->full_type
                                        : type_from_kind(cf->kind);
+        /* struct-field-of-carrier-sum-reads-as-int: a field of a sum on the
+         * int64 carrier holds its word, and is read back as the sum
+         * (elab_typeclasses.c get-field); a store gives it the sum. */
+        if (!cf->full_type && cf->erased_adt && cf->kind == TY_INT &&
+            cf->erased_adt->n_type_params == 0 && cf->erased_adt->n_ctors > 1)
+            expected_field = type_adt((AdtDef *)cf->erased_adt);
         if (cf->full_type && adt->n_type_params > 0 && rt.kind == TY_APP) {
             Type *type_args = (Type *)arena_alloc(e->arena,
                                   adt->n_type_params * sizeof(Type));

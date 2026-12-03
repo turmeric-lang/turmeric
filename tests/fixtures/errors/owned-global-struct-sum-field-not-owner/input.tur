@@ -1,0 +1,24 @@
+;; owned-containers-plan P7 (--enable=owned-containers): a `^mut` struct
+;; global whose field holds a sum of containers frees the ones a `set!`
+;; replaces, so the sum its new value holds there must be one it can own: a
+;; constructor whose containers are fresh or locals (moved), a local
+;; (moved), a call of a function that builds one, or the global's own sum
+;; (once).  Each of these is refused (TUR-E0719):
+;;
+;;   keep    -- a constructor over another global's Vec
+;;   twice   -- the global's own sum in both of its fields
+;;   (.m h)  -- a store of a parameter's sum, which the caller still owns
+(defdata Mode (Idle) (Drag (Vec int) int))
+(defstruct H [m : Mode n : int])
+(defstruct Two [a : Mode b : Mode])
+(def keep : (Vec int) (vec-new))
+(def ^mut h : H (H (Idle) 0))
+(def ^mut two : Two (Two (Idle) (Idle)))
+(defn put [m : Mode] : int
+  (set! (.m h) m)
+  0)
+(defn main [] : int
+  (set! h (H (Drag keep 1) 1))
+  (set! two (Two (. two a) (. two a)))
+  (put (Idle))
+  0)

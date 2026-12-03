@@ -8122,6 +8122,18 @@ static Expr *elab_method_call_impl(Elab *e, const Form *call) {
                                  * the emitter derefs out of the box, as a match
                                  * binder of the field does. */
                                 ftype = type_adt((AdtDef *)ctor->fields[i].drop_inner_def);
+                            } else if (ctor->fields[i].erased_adt &&
+                                       ctor->fields[i].kind == TY_INT &&
+                                       ctor->fields[i].erased_adt->n_type_params == 0 &&
+                                       ctor->fields[i].erased_adt->n_ctors > 1) {
+                                /* struct-field-of-carrier-sum-reads-as-int: a
+                                 * field of a sum that rides the int64 carrier
+                                 * (a defdata with a Vec in a constructor) is
+                                 * stored as that word; the read is the sum, so
+                                 * `(f (. h mode))` takes a `Mode` parameter and
+                                 * a `match` on it binds its fields.  The word
+                                 * is the sum's own C spelling: no conversion. */
+                                ftype = type_adt((AdtDef *)ctor->fields[i].erased_adt);
                             } else {
                                 ftype = type_from_kind(ctor->fields[i].kind);
                             }

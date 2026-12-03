@@ -4823,7 +4823,22 @@ Expr *elab_match(Elab *e, const Form *call) {
                     if (cd) inferred_adt = cd->adt;
                 }
             }
-            if (inferred_adt) {
+            /* match-on-borrowed-sum-reads-the-pointer-as-the-node: a `&T` /
+             * `&mut T` scrutinee of that ADT is read through, as `(match @m
+             * ...)` is.  Patching the type alone matched the reference word
+             * itself: for a carrier sum the address of the node's word, read
+             * as the node -- every match on a `(& Mode)` parameter took its
+             * first arm with garbage fields. */
+            const Type *rtf = (scrutinee->type.kind == TY_REF_IMMUT ||
+                               scrutinee->type.kind == TY_REF_MUT)
+                                  ? scrutinee->type.as.ref_borrow.target_full : NULL;
+            const Type *rtb = rtf;
+            while (rtb && rtb->kind == TY_APP && rtb->as.app.fn) rtb = rtb->as.app.fn;
+            if (inferred_adt && rtb && rtb->kind == TY_ADT && rtb->as.adt_.def == inferred_adt) {
+                Expr *d = expr_new(e->arena, EX_DEREF, *rtf, scrutinee->span);
+                d->as.deref_.expr = scrutinee;
+                scrutinee = d;
+            } else if (inferred_adt) {
                 /* Patch the scrutinee type to the inferred ADT */
                 scrutinee->type = type_adt(inferred_adt);
                 /* CONV-S1/B2: when the scrutinee is a bare variable whose binding

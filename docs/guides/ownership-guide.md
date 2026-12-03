@@ -345,13 +345,18 @@ so far:
   without the flag, so read it with a `match` in place --
   `(match mode (Drag v k) (vec-push! v k) (Idle) nil (Pick n) nil)`, whose
   arms' containers are the global's own, as an optional container's are --
-  or lend it, `(total (& mode))` to a `[m : (& Mode)]` that matches `@m` and
+  or lend it, `(total (& mode))` to a `[m : (& Mode)]` that matches it and
   keeps nothing of it. Binding an arm's container by `let`, returning it or
   storing it is TUR-E0720, and so is lending the global to a function that
   does. A `(Result (Vec int) E)` global follows the same rules: a `set!`
-  frees the container the old `Ok` (or `Err`) held. Not yet: a
-  `^thread-local` one, a generic or recursive `defdata`, one that also holds
-  a struct or a closure, and a struct field of such a sum.
+  frees the container the old `Ok` (or `Err`) held. So does a struct
+  global's field of such a sum, its own or a nested struct's: a `set!` of
+  the global frees the containers of the old sum unless the new value holds
+  that same sum (`(. g f)`, once -- swapping two fields frees nothing),
+  `(set! (.f g) v)` frees the one the field held, `(match (. g f) ...)`
+  reads it in place and `(total (& (. g f)))` lends it. Not yet: a
+  `^thread-local` one, a generic or recursive `defdata`, and one that also
+  holds a struct or a closure.
 - **A global owns only an initial value nothing else holds.** Start it
   from a constructor, a fresh container, `(rc/of ...)`, or a call of a
   function that builds one -- not from another global's option or
@@ -362,8 +367,9 @@ so far:
   with all it owns: containers, closures, rc counts, optional structs and
   the boxed parts of a struct.
 - **Some globals that hold a container cannot be reassigned yet.** A struct
-  with a field that owns something else (a sum that carries a container,
-  a nested struct that holds an `rc` handle), a
+  with a field that owns something else (a sum that carries a container and
+  is `^thread-local`, generic or recursive, or also holds a struct or a
+  closure; a nested struct that holds an `rc` handle), a
   container whose elements own something else (a sum that carries a
   container, such as an `Option` of a `Vec` -- an `Option` of an `int` or
   of a plain struct is freed; a `Set` element or `Map` key that owns

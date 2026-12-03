@@ -1,0 +1,32 @@
+;; owned-containers-plan P7 (--enable=owned-containers): a `^mut` struct
+;; global whose field holds a sum of containers owns them, and a `set!`
+;; frees the ones it replaces.  So each of these keeps a container the
+;; program may free, and is refused (TUR-E0720):
+;;
+;;   k      -- binds the Vec out of a `match` on the field, past the `set!`
+;;             that frees it
+;;   get-v  -- returns the Vec of the sum it is lent, so lending it the
+;;             field keeps the container
+;;   r      -- binds the Vec out of a `match` on a `(Result (Vec int) int)`
+;;             field, past the `set!` that frees it
+;;
+;; A new value that holds a sum the program does not own is refused too
+;; (fixture owned-global-struct-sum-field-not-owner).
+(defdata Mode (Idle) (Drag (Vec int) int))
+(defstruct H [m : Mode n : int])
+(defstruct R [res : (Result (Vec int) int) n : int])
+(def ^mut h : H (H (Idle) 0))
+(def ^mut rg : R (R (Err 0) 0))
+(defn get-v [m : (& Mode)] : (Vec int)
+  (match m (Drag v k) v (Idle) (vec-new)))
+(defn main [] : int
+  (set! h (H (Drag (vec-of 1) 2) 1))
+  (let [k (match (. h m) (Drag v n) v (Idle) (vec-new))]
+    (set! h (H (Idle) 2))
+    (println (vec-len k)))
+  (println (vec-len (get-v (& (. h m)))))
+  (set! rg (R (Ok (vec-of 1)) 1))
+  (let [r (match (. rg res) (Ok v) v (Err e) (vec-new))]
+    (set! rg (R (Err 1) 2))
+    (println (vec-len r)))
+  0)

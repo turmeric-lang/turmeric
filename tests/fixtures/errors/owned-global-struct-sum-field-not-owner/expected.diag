@@ -1,0 +1,4 @@
+TUR-E0719
+it is a parameter, which the caller still owns
+it is a global's, which keeps it
+it is the global's own, which another field already holds
