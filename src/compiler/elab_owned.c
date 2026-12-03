@@ -138,6 +138,19 @@ static bool ov_struct_field_container(const AdtDef *def, uint32_t fi, OvKind *ki
     return ov_drop_eligible(c->fields[fi].full_type, kind, &closures);
 }
 
+/* P7: field `fi` of `def` is an optional container, `(Option (Vec int))`:
+ * one word, the container's own pointer or 0 (a niche option).  A struct
+ * place owns the container, as it owns a container field's. */
+static bool ov_optc_inner(const Type *t, Type *inner);
+static bool ov_struct_field_optc(const AdtDef *def, uint32_t fi) {
+    if (!def) return false;
+    const CtorDef *c = def->ctors[0];
+    if (fi >= c->n_fields || !c->fields[fi].name || !c->fields[fi].full_type ||
+        c->fields[fi].drop_inner_def)
+        return false;
+    return ov_optc_inner(c->fields[fi].full_type, NULL);
+}
+
 /* P7 S3: field `fi` of `def` holds a closure (a boxed function value). */
 static bool ov_struct_closure_field(const AdtDef *def, uint32_t fi);
 
@@ -165,7 +178,9 @@ static bool ov_def_holds_owner(const AdtDef *def, int depth) {
                 return true;
             continue;
         }
-        if (ov_is_container(ft) || ov_struct_holds_owner(ft, depth + 1)) return true;
+        if (ov_is_container(ft) || ov_optc_inner(ft, NULL) ||
+            ov_struct_holds_owner(ft, depth + 1))
+            return true;
     }
     return false;
 }
@@ -899,7 +914,7 @@ static bool ov_ok(OvWalk *w, const Expr *x, bool value_free) {
             {
                 const Expr *sc = ov_peel(x->as.match_.scrutinee);
                 bool optc = sc && ov_optc_inner(&sc->type, NULL);
-                if (sc && sc->kind == EX_VAR && ov_is_v(w, sc->as.var.binding) &&
+                if (sc && ov_is_v_var(w, sc) &&
                     (optc || (g_ov_payload_alias && ov_sum_over_tyvars(&sc->type)))) {
                     for (uint32_t i = 0; i < x->as.match_.n_arms; i++) {
                         const MatchPattern *pt = &x->as.match_.arms[i].pattern;
@@ -1282,7 +1297,8 @@ static bool ov_ref_param_lent(const Binding *p, const Expr *body, const Expr *co
     }
     for (uint32_t fi = 0; fi < def->ctors[0]->n_fields; fi++) {
         OvKind k;
-        if (!ov_struct_field_container(def, fi, &k) && !ov_struct_closure_field(def, fi))
+        if (!ov_struct_field_container(def, fi, &k) && !ov_struct_closure_field(def, fi) &&
+            !ov_struct_field_optc(def, fi))
             continue;
         OvWalk w;
         memset(&w, 0, sizeof w);
@@ -1383,7 +1399,14 @@ static bool ov_rb_take_path(OvRb *r, const Binding *p, const uint8_t *path, uint
  * source, or a local of a tail `let` bound to either (a fresh one kept
  * nowhere but here).  The interpreter's elaboration binds a constructor's
  * arguments in such a `let`. */
-static bool ov_rb_ctor_arg(OvRb *r, const Expr *a, bool cl, uint64_t *used,
+/* A value of a leaf of `kind` nothing else holds: 0 a container, 1 a
+ * closure, 2 (P7) an optional container. */
+static bool ov_optc_fresh(const Expr *x, int d);
+static bool ov_rb_fresh(const Expr *x, int kind) {
+    return kind == 1 ? ov_fresh_fn(x, 0) : kind == 2 ? ov_optc_fresh(x, 0) : ov_fresh(x, 0);
+}
+
+static bool ov_rb_ctor_arg(OvRb *r, const Expr *a, int kind, uint64_t *used,
                            uint64_t *used_leaves, const Binding **locals,
                            uint32_t *n_locals) {
     uint32_t fi = 0;
@@ -1398,7 +1421,7 @@ static bool ov_rb_ctor_arg(OvRb *r, const Expr *a, bool cl, uint64_t *used,
     }
     p = ov_rb_param_field(r, a, &fi);
     if (p) return ov_rb_take(r, p, fi, used, a);
-    if (cl ? ov_fresh_fn(a, 0) : ov_fresh(a, 0)) return true;
+    if (ov_rb_fresh(a, kind)) return true;
     const Expr *pa = ov_peel_fn_arg(a);
     if (!pa || pa->kind != EX_VAR || !pa->as.var.binding) return false;
     const Binding *lb = pa->as.var.binding;
@@ -1419,7 +1442,7 @@ static bool ov_rb_ctor_arg(OvRb *r, const Expr *a, bool cl, uint64_t *used,
             }
             p = ov_rb_param_field(r, init, &fi);
             if (p) return ov_rb_take(r, p, fi, used, a);   /* the field walk follows the alias */
-            if (!(cl ? ov_fresh_fn(init, 0) : ov_fresh(init, 0))) return false;
+            if (!ov_rb_fresh(init, kind)) return false;
             OvWalk w;
             memset(&w, 0, sizeof w);
             w.v = lb;
@@ -1491,8 +1514,10 @@ static bool ov_rb_ctor_fields(OvRb *r, const AdtDef *def, const Expr *x, uint64_
             if (!ok) return false;
             continue;
         }
-        if (!cl && !ov_struct_field_container(def, fi, &k)) continue;
-        if (!ov_rb_ctor_arg(r, a, cl, used, used_leaves, locals, nloc)) return false;
+        bool opt = !cl && ov_struct_field_optc(def, fi);
+        if (!cl && !opt && !ov_struct_field_container(def, fi, &k)) continue;
+        if (!ov_rb_ctor_arg(r, a, cl ? 1 : opt ? 2 : 0, used, used_leaves, locals, nloc))
+            return false;
     }
     return true;
 }
@@ -2964,6 +2989,10 @@ void elab_owned_note_let_init(Binding *b, const Expr *init) {
     /* P6: the value a `set!` of a place is rewritten to bind first. */
     if (g_ov_place_set_target && ov_sym_is(b->name, "__ov_place_new"))
         (void)elab_owned_check_place_value(g_ov_place_set_target, init);
+    /* P7: the value a field store's rewrite binds first, which the store's
+     * check reads (elab_owned_check_field_value). */
+    if (ov_sym_is(b->name, "__ov_fs_new") && ov_optc_inner(&b->type, NULL))
+        b->owned_optc_init = init;
     if (b->type.kind == TY_TYVAR && ov_is_tyvar_read(ov_peel_fn_arg(init)))
         b->owned_tyvar_read = true;
     {
@@ -3875,7 +3904,7 @@ bool owned_place_drops(const Binding *b) {
  * value when the thread exits, as a closure place drops its closure.  The
  * descriptor its free goes by (stdlib/vec.tur's tur-owned-drop-word), or 0
  * when `b` is not such a place.  A struct place's container fields are
- * answered by owned_place_exit_field_desc. */
+ * answered by owned_place_exit_leaf. */
 static bool ov_place_exit_drops(const Binding *b) {
     return g_opt_owned_containers && g_ov_place_decided && b && b->is_thread_local &&
            b->owned_place_id && b->owned_place_kind &&
@@ -3893,17 +3922,6 @@ int64_t owned_place_exit_desc(const Binding *b) {
         return ov_optc_inner(&b->type, &in) ? ov_container_desc(&in, 0) : 0;
     }
     return ov_container_desc(&b->type, 0);
-}
-
-/* Field `fi` of a `^thread-local` struct place that drops: the descriptor of
- * the container it holds, or 0 (not a container field; a closure field is
- * left to leak at thread exit for now). */
-int64_t owned_place_exit_field_desc(const Binding *b, uint32_t fi) {
-    if (!ov_place_exit_drops(b) || b->owned_place_kind != OV_STRUCT_PLACE) return 0;
-    const AdtDef *def = ov_byval_struct(&b->type);
-    OvKind k;
-    if (!def || !ov_struct_field_container(def, fi, &k)) return 0;
-    return ov_container_desc(def->ctors[0]->fields[fi].full_type, 0);
 }
 
 /* A `set!` of a global that holds a container (or a struct that holds one)
@@ -3978,11 +3996,11 @@ bool elab_owned_check_container_global_set(const Binding *b, Span at) {
         k == OC_NONE
             ? (ov_struct_place_def(b)
                    ? "its initial value is not its constructor over fresh "
-                     "containers, closures, optional structs and rc handles, so "
-                     "it does not own them"
+                     "containers, optional containers, closures, optional "
+                     "structs and rc handles, so it does not own them"
                    : "it is a struct with a field that holds something a `set!` "
                      "does not free yet (a sum that carries a container, such "
-                     "as an Option of a Vec, or two boxed structs in one "
+                     "as a Result of a Vec, or two boxed structs in one "
                      "constructor; or a nested struct that holds an rc handle)")
         : ov_container_place_kind(b) == OC_NONE
             ? "its elements own something a `set!` of the global does not free "
@@ -4412,7 +4430,8 @@ static bool ov_part_fields(const AdtDef *def, int depth, bool *owns) {
         }
         OvKind k;
         bool cl = false;
-        if (ov_drop_eligible(ft, &k, &cl) || ov_struct_closure_field(def, fi)) {
+        if (ov_drop_eligible(ft, &k, &cl) || ov_struct_closure_field(def, fi) ||
+            ov_struct_field_optc(def, fi)) {
             *owns = true;
             continue;
         }
@@ -4469,7 +4488,10 @@ static const AdtDef *ov_field_part(const AdtDef *def, uint32_t fi, int depth) {
  * part's -- each is claimed once by a new value, as a container is. */
 #define OV_LEAF_DEPTH 4
 #define OV_MAX_LEAVES 32
-typedef struct { uint8_t n; uint8_t idx[OV_LEAF_DEPTH]; const Type *type; bool cl; } OvLeaf;
+typedef struct {
+    uint8_t n; uint8_t idx[OV_LEAF_DEPTH]; const Type *type; bool cl;
+    bool opt;   /* P7: an optional container, `(Option (Vec int))` */
+} OvLeaf;
 
 /* `boxes`: collect the paths of the boxed parts instead. */
 static void ov_leaves_rec(const AdtDef *def, OvLeaf *cur, OvLeaf *out, uint32_t *n, bool boxes) {
@@ -4483,6 +4505,7 @@ static void ov_leaves_rec(const AdtDef *def, OvLeaf *cur, OvLeaf *out, uint32_t 
                 OvLeaf l = *cur;
                 l.type = NULL;
                 l.cl = false;
+                l.opt = false;
                 out[(*n)++] = l;
             }
             ov_leaves_rec(nd, cur, out, n, boxes);
@@ -4493,11 +4516,13 @@ static void ov_leaves_rec(const AdtDef *def, OvLeaf *cur, OvLeaf *out, uint32_t 
         if (!ft || boxes) continue;
         OvKind k;
         bool cl = ov_struct_closure_field(def, fi);
-        if (cl || ov_struct_field_container(def, fi, &k)) {
+        bool opt = !cl && ov_struct_field_optc(def, fi);
+        if (cl || opt || ov_struct_field_container(def, fi, &k)) {
             OvLeaf l = *cur;
             l.idx[l.n++] = (uint8_t)fi;
             l.type = ft;
             l.cl = cl;
+            l.opt = opt;
             out[(*n)++] = l;
         }
     }
@@ -4594,6 +4619,41 @@ static uint32_t ov_struct_leaf_paths(const AdtDef *def, uint8_t (*paths)[4], uin
     return n;
 }
 
+/* P7: leaf `i` of a `^thread-local` struct place that drops -- a container
+ * or an optional container (plain or) in a nested part stored inline -- by
+ * its field names, outermost first (names / *n), with the descriptor of the
+ * container it holds in *desc.  False past the last leaf; *desc 0 for a leaf
+ * the thread's exit leaves (a closure, one under a boxed part, for now). */
+bool owned_place_exit_leaf(const Binding *b, uint32_t i, const char **names, uint32_t *n,
+                           int64_t *desc) {
+    *desc = 0;
+    *n = 0;
+    if (!ov_place_exit_drops(b) || b->owned_place_kind != OV_STRUCT_PLACE) return false;
+    const AdtDef *def = ov_byval_struct(&b->type);
+    OvLeaf ls[OV_MAX_LEAVES];
+    uint32_t nl = def ? ov_struct_leaves(def, ls) : 0;
+    if (i >= nl) return false;
+    const OvLeaf *l = &ls[i];
+    if (l->cl || !l->type) return true;
+    const AdtDef *d = def;
+    for (uint32_t k = 0; k < l->n; k++) {
+        if (!d || l->idx[k] >= d->ctors[0]->n_fields || !d->ctors[0]->fields[l->idx[k]].name)
+            return true;
+        if (k + 1 < l->n && ov_field_boxed(d, l->idx[k])) return true;
+        names[k] = d->ctors[0]->fields[l->idx[k]].name;
+        if (k + 1 < l->n) d = ov_field_part(d, l->idx[k], 1);
+    }
+    Type in;
+    if (l->opt) {
+        if (!ov_optc_inner(l->type, &in)) return true;
+        *desc = ov_container_desc(&in, 0);
+    } else {
+        *desc = ov_container_desc(l->type, 0);
+    }
+    *n = l->n;
+    return true;
+}
+
 /* `(. (. ROOT f0) f1)`: the read of leaf `l` of `def` out of `root`. */
 static Form *ov_leaf_form(Elab *e, const AdtDef *def, const OvLeaf *l, const Symbol *root,
                           Span sp) {
@@ -4627,6 +4687,11 @@ static const AdtDef *ov_struct_place_type(const Type *t) {
         /* P7: an Option of a plain struct, its payload box freed by a `set!`
          * (ov_struct_sums) -- on its own too, as an rc handle is. */
         if (ft && !c->fields[fi].drop_inner_def && ov_glued_sum_one_box(ft)) {
+            any = true;
+            continue;
+        }
+        /* P7: an optional container, its container freed by a `set!`. */
+        if (ov_struct_field_optc(def, fi)) {
             any = true;
             continue;
         }
@@ -4731,6 +4796,18 @@ static bool ov_struct_ctor_fresh(const AdtDef *def, const Expr *init) {
                 continue;
             }
         }
+        /* P7: an optional container: `None`, or `(Some C)` of a fresh
+         * container. */
+        if (ov_struct_field_optc(def, fi)) {
+            const Expr *a = c->as.call_.args[fi];
+            const Expr *pa = ov_peel(a);
+            if (lt && pa && pa->kind == EX_VAR)
+                for (uint32_t j = 0; j < lt->as.let_.n; j++)
+                    if (lt->as.let_.bindings[j].binding == pa->as.var.binding)
+                        a = lt->as.let_.bindings[j].init;
+            if (!ov_optc_fresh(a, 0)) return false;
+            continue;
+        }
         /* P7 S4: a nested part is its own constructor over fresh containers
          * (and closures, a boxed part's). */
         const AdtDef *nd = ov_field_part(def, fi, 1);
@@ -4803,7 +4880,8 @@ static bool ov_container_place_def(Binding *b, const Expr *init, bool had_forwar
 
 static const char *ov_kind_noun(OvKind k) {
     if ((int)k == OV_STRUCT_PLACE)
-        return "struct (the containers, closures, rc handles and optional structs in it)";
+        return "struct (the containers, optional containers, closures, rc handles and optional "
+               "structs in it)";
     if ((int)k == OV_SUM_PLACE) return "optional struct (the payload box it holds)";
     if ((int)k == OV_OPTC_PLACE) return "optional container (the container it holds)";
     switch (k) {
@@ -5185,6 +5263,48 @@ static const char *ov_sv_sum(OvSv *s, const Expr *a, const Expr *lt) {
            "that builds one, a local bound to one of those, or the global's own";
 }
 
+/* P7: the argument at an optional container field of the new value: the
+ * global's own field at that path (once), or one ov_optc_value_kind takes
+ * (a local moved once).  Why it is not, or NULL. */
+static int ov_optc_value_kind(const Expr *value, const Expr **loc, const char **why);
+static const char *ov_sv_optc(OvSv *s, const Expr *a, const Expr *lt) {
+    if (lt) {
+        const Expr *pv = ov_peel(a);
+        for (uint32_t j = 0; pv && pv->kind == EX_VAR && j < lt->as.let_.n; j++)
+            if (lt->as.let_.bindings[j].binding == pv->as.var.binding) {
+                a = lt->as.let_.bindings[j].init;
+                break;
+            }
+    }
+    OvLeaf p;
+    if (ov_own_path(s->g, a, &p)) {
+        for (uint32_t li = 0; li < s->nl && li < 64; li++) {
+            const OvLeaf *l = &s->leaves[li];
+            if (!l->opt || l->n != p.n || memcmp(l->idx, p.idx, p.n) != 0) continue;
+            if (s->own & ((uint64_t)1 << li)) break;
+            s->own |= (uint64_t)1 << li;
+            return NULL;
+        }
+        s->at = a->span; s->has_at = true;
+        return "one it can own, but it is the global's own, which another field already "
+               "holds";
+    }
+    const Expr *loc = NULL;
+    const char *why = NULL;
+    int k = ov_optc_value_kind(a, &loc, &why);
+    if (k == 0) return NULL;
+    if (k == 1) why = ov_sv_move(s, loc, loc->span);
+    else {
+        static char buf[256];
+        snprintf(buf, sizeof buf,
+                 "`None`, `(Some C)` of a fresh container or of a local (moved), a "
+                 "local (moved), or the global's own, but %s", why);
+        why = buf;
+    }
+    if (why) { s->at = a->span; s->has_at = true; }
+    return why;
+}
+
 static const char *ov_sv_arg(OvSv *s, const Expr *a, const Type *at, const AdtDef *part,
                              const Expr *lt, int depth) {
     if (lt) {
@@ -5253,6 +5373,16 @@ static const char *ov_sv_arg(OvSv *s, const Expr *a, const Type *at, const AdtDe
                 snprintf(s->whybuf, sizeof s->whybuf,
                          "a struct whose optional struct field '%s' holds %s",
                          sfn ? sfn : "?", why);
+                return s->whybuf;
+            }
+            /* P7: an optional container of the part. */
+            if (ov_struct_field_optc(nd, fi)) {
+                const char *why = ov_sv_optc(s, cc->as.call_.args[fi], nlt);
+                if (!why) continue;
+                const char *ofn = nd->ctors[0]->fields[fi].name;
+                snprintf(s->whybuf, sizeof s->whybuf,
+                         "a struct whose optional container field '%s' holds %s",
+                         ofn ? ofn : "?", why);
                 return s->whybuf;
             }
             const AdtDef *fp = ov_field_part(nd, fi, 1);
@@ -5352,6 +5482,21 @@ static bool ov_struct_place_value_ok(const Binding *g, const Expr *value) {
                                     gn, fname, why);
                 return false;
             }
+        }
+        /* P7: an optional container field -- the global's own, or one it
+         * can own. */
+        if (ov_struct_field_optc(def, fi)) {
+            const char *why = ov_sv_optc(&sv, c->as.call_.args[fi], lt);
+            if (!why) continue;
+            experiment_warn_if_used("owned-containers");
+            diag_emit_with_code(DIAG_ERROR, sv.has_at ? sv.at : c->as.call_.args[fi]->span,
+                                TUR_E0719_OWN_ARG_NOT_AN_OWNER,
+                                "'%s' is a `^mut` global whose `set!` frees the container "
+                                "its field '%s' holds when the new value does not hold it, "
+                                "so that field of its new value must be %s "
+                                "(owned-containers-plan P7)",
+                                gn, fname, why);
+            return false;
         }
         /* P7: an rc handle field -- one with a count of its own. */
         if (def->ctors[0]->fields[fi].kind == TY_RC) {
@@ -5545,14 +5690,14 @@ static bool ov_optc_fresh(const Expr *x, int d) {
 /* P7 R1: the new value of an optional container place -- `None`, `(Some C)`
  * of a fresh container or of a local (moved), or a local optional container
  * (moved). */
-static bool ov_optc_place_value_ok(const Binding *g, const Expr *value) {
-    const char *gn = g->name ? g->name->name : "?";
+/* P7 R1: what an optional container value is to a place that would own
+ * it: 0 one nothing else holds (ov_optc_fresh), 1 a local's -- `(Some v)` of
+ * a local container, or a local option -- to be moved (*loc, the local's
+ * read), or -1 not one it can own (*why). */
+static int ov_optc_value_kind(const Expr *value, const Expr **loc, const char **why) {
+    *why = "it is not one it can own";
+    if (ov_optc_fresh(value, 0)) return 0;
     const Expr *c = ov_peel(value);
-    if (c && c->kind == EX_VAR && c->as.var.binding &&
-        ov_sym_is(c->as.var.binding->name, "__ov_place_new"))
-        return true;
-    if (ov_optc_fresh(value, 0)) return true;
-    const char *why = "it is not one it can own";
     const Expr *x = c;
     const Expr *lt = NULL;
     if (c && c->kind == EX_LET) {   /* the interpreter's argument `let` */
@@ -5568,19 +5713,42 @@ static bool ov_optc_place_value_ok(const Binding *g, const Expr *value) {
             break;
         }
     if (x && x->kind == EX_VAR && x->as.var.binding) {
-        Binding *vb = x->as.var.binding;
+        const Binding *vb = x->as.var.binding;
         if (vb->is_global)
-            why = "it is a global's, which keeps it";
+            *why = "it is a global's, which keeps it";
         else if (vb->is_param)
-            why = "it is a parameter, which the caller still owns";
+            *why = "it is a parameter, which the caller still owns";
         else if (vb->is_borrow)
-            why = "it is a borrowed view, owned elsewhere";
+            *why = "it is a borrowed view, owned elsewhere";
         else {
-            vb->own_moved = true;
-            binding_mark_moved(vb, x->span);
-            return true;
+            *loc = x;
+            return 1;
         }
     }
+    return -1;
+}
+
+/* ov_optc_value_kind, a local moved: why `value` is not one, or NULL. */
+static const char *ov_optc_value_why(const Expr *value) {
+    const Expr *loc = NULL;
+    const char *why = NULL;
+    int k = ov_optc_value_kind(value, &loc, &why);
+    if (k == 1) {
+        Binding *vb = (Binding *)loc->as.var.binding;
+        vb->own_moved = true;
+        binding_mark_moved(vb, loc->span);
+    }
+    return k < 0 ? why : NULL;
+}
+
+static bool ov_optc_place_value_ok(const Binding *g, const Expr *value) {
+    const char *gn = g->name ? g->name->name : "?";
+    const Expr *c = ov_peel(value);
+    if (c && c->kind == EX_VAR && c->as.var.binding &&
+        ov_sym_is(c->as.var.binding->name, "__ov_place_new"))
+        return true;
+    const char *why = ov_optc_value_why(value);
+    if (!why) return true;
     experiment_warn_if_used("owned-containers");
     diag_emit_with_code(DIAG_ERROR, value->span, TUR_E0719_OWN_ARG_NOT_AN_OWNER,
                         "'%s' is a `^mut` global that owns the container its option holds "
@@ -5594,10 +5762,17 @@ static bool ov_optc_place_value_ok(const Binding *g, const Expr *value) {
 /* P7: `(set! G v)` on an optional container place: the container place's
  * rewrite, with the free looking inside the old option,
  *   (match __ov_place_old (Some __ov_place_c) (do FREE(__ov_place_c) 0) (None) 0). */
+static Form *ov_optc_free_named(Elab *e, const Type *t, const char *old, Span sp);
 static Form *ov_optc_free_form(Elab *e, const Binding *b, Span sp) {
+    return ov_optc_free_named(e, &b->type, "__ov_place_old", sp);
+}
+
+/* `(match OLD (Some __ov_place_c) (do FREE(__ov_place_c) 0) (None) 0)` for
+ * an optional container of type `t` bound to OLD. */
+static Form *ov_optc_free_named(Elab *e, const Type *t, const char *old, Span sp) {
     Arena *a = e->arena;
     Type in;
-    if (!ov_optc_inner(&b->type, &in)) return form_int(a, sp, 0);
+    if (!ov_optc_inner(t, &in)) return form_int(a, sp, 0);
     OvKind k = OC_NONE;
     bool cl = false;
     (void)ov_drop_eligible(&in, &k, &cl);
@@ -5613,12 +5788,39 @@ static Form *ov_optc_free_form(Elab *e, const Binding *b, Span sp) {
                         form_sym(a, sp, intern_cstr(e->st, "__ov_place_c")) };
     Form *none_i[1] = { form_sym(a, sp, intern_cstr(e->st, "None")) };
     Form *m_i[6] = { form_sym(a, sp, intern_cstr(e->st, "match")),
-                     form_sym(a, sp, intern_cstr(e->st, "__ov_place_old")),
+                     form_sym(a, sp, intern_cstr(e->st, old)),
                      form_list(a, sp, some_i, 2),
                      form_list(a, sp, do_i, 3),
                      form_list(a, sp, none_i, 1),
                      form_int(a, sp, 0) };
     return form_list(a, sp, m_i, 6);
+}
+
+/* P7: whether optional container OLD's container is NEW's -- true when OLD
+ * is `None` (nothing to free):
+ *   (match OLD (Some __ov_oc_a) (match NEW (Some __ov_oc_b)
+ *                                 (tur-owned-same? __ov_oc_a __ov_oc_b) (None) false)
+ *              (None) true)
+ * Matched out rather than handed to `tur-owned-same?` whole: a niche
+ * option passed to a type-variable parameter is boxed (`tur_box_some`). */
+static Form *ov_optc_same_form(Elab *e, Form *old, Form *nw, Span sp) {
+    Arena *a = e->arena;
+    Form *same_i[3] = { form_sym(a, sp, intern_cstr(e->st, "tur-owned-same?")),
+                        form_sym(a, sp, intern_cstr(e->st, "__ov_oc_a")),
+                        form_sym(a, sp, intern_cstr(e->st, "__ov_oc_b")) };
+    Form *sb_i[2] = { form_sym(a, sp, intern_cstr(e->st, "Some")),
+                      form_sym(a, sp, intern_cstr(e->st, "__ov_oc_b")) };
+    Form *nb_i[1] = { form_sym(a, sp, intern_cstr(e->st, "None")) };
+    Form *inner_i[6] = { form_sym(a, sp, intern_cstr(e->st, "match")), nw,
+                         form_list(a, sp, sb_i, 2), form_list(a, sp, same_i, 3),
+                         form_list(a, sp, nb_i, 1), form_bool(a, sp, false) };
+    Form *sa_i[2] = { form_sym(a, sp, intern_cstr(e->st, "Some")),
+                      form_sym(a, sp, intern_cstr(e->st, "__ov_oc_a")) };
+    Form *na_i[1] = { form_sym(a, sp, intern_cstr(e->st, "None")) };
+    Form *outer_i[6] = { form_sym(a, sp, intern_cstr(e->st, "match")), old,
+                         form_list(a, sp, sa_i, 2), form_list(a, sp, inner_i, 6),
+                         form_list(a, sp, na_i, 1), form_bool(a, sp, true) };
+    return form_list(a, sp, outer_i, 6);
 }
 
 static Form *ov_optc_place_rewrite_set(Elab *e, const Form *call, const Binding *b) {
@@ -5758,7 +5960,10 @@ Form *elab_owned_field_set_rewrite(Elab *e, const Form *call, const Form *target
     for (uint32_t i = 0; i < def->ctors[0]->n_fields; i++)
         if (def->ctors[0]->fields[i].name && strcmp(def->ctors[0]->fields[i].name, fname) == 0)
             fi = i;
-    if (fi == UINT32_MAX || !ov_struct_place_sum_field(b, fi)) return NULL;
+    /* P7: an optional container field too: the old word is the container
+     * (or 0), freed by its type's free. */
+    bool optc = fi != UINT32_MAX && ov_struct_field_optc(def, fi);
+    if (fi == UINT32_MAX || (!optc && !ov_struct_place_sum_field(b, fi))) return NULL;
     Arena *a = e->arena;
     Span sp = call->span;
     Form *nv = (Form *)v;
@@ -5776,16 +5981,24 @@ Form *elab_owned_field_set_rewrite(Elab *e, const Form *call, const Form *target
                       form_list(a, sp, nw_b, 2) };
     Form *same_i[3] = { form_sym(a, sp, intern_cstr(e->st, "tur-owned-same?")),
                         form_sym(a, sp, intern_cstr(e->st, "__ov_old_f")),
-                        form_list(a, sp, nw_i, 2) };
-    Form *not_i[2] = { form_sym(a, sp, intern_cstr(e->st, "not")), form_list(a, sp, same_i, 3) };
+                        optc ? form_sym(a, sp, intern_cstr(e->st, "__ov_fs_new"))
+                             : form_list(a, sp, nw_i, 2) };
+    Form *not_i[2] = { form_sym(a, sp, intern_cstr(e->st, "not")),
+                       optc ? ov_optc_same_form(e, form_sym(a, sp, intern_cstr(e->st, "__ov_old_f")),
+                                                form_sym(a, sp, intern_cstr(e->st, "__ov_fs_new")),
+                                                sp)
+                            : form_list(a, sp, same_i, 3) };
     Form *binds[6] = { form_sym(a, sp, intern_cstr(e->st, "__ov_fs_new")), nv,
-                       form_sym(a, sp, intern_cstr(e->st, "__ov_old_f")), form_list(a, sp, ow_i, 2),
+                       form_sym(a, sp, intern_cstr(e->st, "__ov_old_f")),
+                       optc ? (Form *)target : form_list(a, sp, ow_i, 2),
                        form_sym(a, sp, intern_cstr(e->st, "__ov_dead_f")), form_list(a, sp, not_i, 2) };
     Form *rel_i[2] = { form_sym(a, sp, intern_cstr(e->st, "tur-owned-box-release")),
                        form_sym(a, sp, intern_cstr(e->st, "__ov_old_f")) };
     Form *when_i[3] = { form_sym(a, sp, intern_cstr(e->st, "when")),
                         form_sym(a, sp, intern_cstr(e->st, "__ov_dead_f")),
-                        form_list(a, sp, rel_i, 2) };
+                        optc ? ov_optc_free_named(e, def->ctors[0]->fields[fi].full_type,
+                                                  "__ov_old_f", sp)
+                             : form_list(a, sp, rel_i, 2) };
     Form *free_i[3] = { form_sym(a, sp, intern_cstr(e->st, "do")), form_list(a, sp, when_i, 3),
                         form_int(a, sp, 0) };
     Form *free_now = form_list(a, sp, free_i, 3);
@@ -5827,6 +6040,29 @@ bool elab_owned_check_field_value(const Expr *receiver, uint32_t fi, const Expr 
     if (!g_opt_owned_containers || !receiver || !value) return true;
     const Expr *rv = ov_peel(receiver);
     const Binding *g = (rv && rv->kind == EX_VAR) ? rv->as.var.binding : NULL;
+    /* P7: an optional container field: one ov_optc_value_kind takes (the
+     * compiled rewrite stores its own `__ov_fs_new`, which answers with the
+     * value bound to it). */
+    if (g && g->owned_place_id && g->owned_place_kind == OV_STRUCT_PLACE &&
+        ov_struct_field_optc(ov_byval_struct(&g->type), fi)) {
+        const Expr *pv = ov_peel(value);
+        const Binding *vb = (pv && pv->kind == EX_VAR) ? pv->as.var.binding : NULL;
+        const Expr *v = (vb && ov_sym_is(vb->name, "__ov_fs_new")) ? vb->owned_optc_init : value;
+        const char *why = v ? ov_optc_value_why(v) : "it is not one it can own";
+        if (!why) return true;
+        const AdtDef *def = ov_byval_struct(&g->type);
+        experiment_warn_if_used("owned-containers");
+        diag_emit_with_code(DIAG_ERROR, value->span, TUR_E0719_OWN_ARG_NOT_AN_OWNER,
+                            "'%s' is a `^mut` global that owns the container its field '%s' "
+                            "holds, which a store frees when it replaces it, so the value "
+                            "stored there must be `None`, `(Some C)` of a fresh container "
+                            "or of a local (moved), or a local (moved), but %s "
+                            "(owned-containers-plan P7)",
+                            g->name ? g->name->name : "?",
+                            def->ctors[0]->fields[fi].name ? def->ctors[0]->fields[fi].name : "?",
+                            why);
+        return false;
+    }
     if (!g || !g->owned_place_id || !ov_struct_place_sum_field(g, fi)) return true;
     const Expr *pv = ov_peel(value);
     const Binding *vb = (pv && pv->kind == EX_VAR) ? pv->as.var.binding : NULL;
@@ -5963,16 +6199,18 @@ static Form *ov_struct_place_rewrite_set(Elab *e, const Form *call, const Bindin
      * closures, its own and its boxed parts', and the boxes. */
     (void)c;
     OvLeaf all[OV_MAX_LEAVES], leaves[OV_MAX_LEAVES], cls[OV_MAX_LEAVES], boxes[OV_MAX_LEAVES];
-    uint32_t na = ov_struct_leaves(def, all), nc = 0, ncl = 0;
+    OvLeaf opts[OV_MAX_LEAVES];
+    uint32_t na = ov_struct_leaves(def, all), nc = 0, ncl = 0, nop = 0;
     for (uint32_t li = 0; li < na; li++) {
         if (all[li].cl) cls[ncl++] = all[li];
+        else if (all[li].opt) opts[nop++] = all[li];
         else leaves[nc++] = all[li];
     }
     uint32_t nbx = ov_struct_boxes(def, boxes);
     OvLeaf rcs[OV_MAX_LEAVES], sums[OV_MAX_LEAVES];
     uint32_t nrc = ov_struct_rcs(def, rcs);
     uint32_t nsm = ov_struct_sums(def, sums);
-    Form **binds = (Form **)arena_alloc(a, (2 + 4 * (nc + ncl + nbx + nrc + nsm)) *
+    Form **binds = (Form **)arena_alloc(a, (2 + 4 * (nc + ncl + nbx + nrc + nsm + nop)) *
                                                sizeof(Form *));
     /* P7 S3: each closure field the new value lets go of goes to the place,
      * which drops it now or once no use of the global is running:
@@ -5989,7 +6227,7 @@ static Form *ov_struct_place_rewrite_set(Elab *e, const Form *call, const Bindin
     }
     binds[nb++] = form_sym(a, sp, intern_cstr(e->st, "__ov_place_new"));
     binds[nb++] = nv;
-    Form **free_i = (Form **)arena_alloc(a, (nc + nbx + nrc + nsm + 2) * sizeof(Form *));
+    Form **free_i = (Form **)arena_alloc(a, (nc + nbx + nrc + nsm + nop + 2) * sizeof(Form *));
     uint32_t nf = 0;
     free_i[nf++] = form_sym(a, sp, intern_cstr(e->st, "do"));
     const Symbol *newsym = intern_cstr(e->st, "__ov_place_new");
@@ -6055,6 +6293,32 @@ static Form *ov_struct_place_rewrite_set(Elab *e, const Form *call, const Bindin
                                          ov_type_elem_closures(leaves[li].type),
                                          ov_elem_desc(leaves[li].type),
                                          ov_mm_boxed_vals(leaves[li].type), sp) };
+        free_i[nf++] = form_list(a, sp, when_i, 3);
+    }
+    /* P7: each optional container the new value holds in none of its
+     * optional container fields (word compare: `None` is 0, `(Some v)` the
+     * container's pointer), freed with the free of the container's type:
+     *   (when __ov_dead_oi
+     *     (match __ov_old_oi (Some __ov_place_c) (do FREE 0) (None) 0)) */
+    for (uint32_t oi = 0; oi < nop; oi++) {
+        char oldn[32], deadn[32];
+        snprintf(oldn, sizeof oldn, "__ov_old_o%u", (unsigned)oi);
+        snprintf(deadn, sizeof deadn, "__ov_dead_o%u", (unsigned)oi);
+        binds[nb++] = form_sym(a, sp, intern_cstr(e->st, oldn));
+        binds[nb++] = ov_leaf_form(e, def, &opts[oi], b->name, sp);
+        Form **cmps = (Form **)arena_alloc(a, (nop + 1) * sizeof(Form *));
+        uint32_t ncmp = 0;
+        cmps[ncmp++] = form_sym(a, sp, intern_cstr(e->st, "or"));
+        for (uint32_t oj = 0; oj < nop; oj++)
+            cmps[ncmp++] = ov_optc_same_form(e, form_sym(a, sp, intern_cstr(e->st, oldn)),
+                                             ov_leaf_form(e, def, &opts[oj], newsym, sp), sp);
+        Form *shared = ncmp == 2 ? cmps[1] : form_list(a, sp, cmps, ncmp);
+        Form *not_i[2] = { form_sym(a, sp, intern_cstr(e->st, "not")), shared };
+        binds[nb++] = form_sym(a, sp, intern_cstr(e->st, deadn));
+        binds[nb++] = form_list(a, sp, not_i, 2);
+        Form *when_i[3] = { form_sym(a, sp, intern_cstr(e->st, "when")),
+                            form_sym(a, sp, intern_cstr(e->st, deadn)),
+                            ov_optc_free_named(e, opts[oi].type, oldn, sp) };
         free_i[nf++] = form_list(a, sp, when_i, 3);
     }
     /* P7: each box of a boxed part the new value does not hold.  A
@@ -6190,7 +6454,7 @@ static bool ov_struct_place_field_named(const Binding *g, const char *name) {
     const CtorDef *c = def->ctors[0];
     for (uint32_t fi = 0; fi < c->n_fields; fi++)
         if (c->fields[fi].name && strcmp(c->fields[fi].name, name) == 0)
-            return ov_struct_place_field_is_container(g, fi);
+            return ov_struct_place_field_is_container(g, fi) || ov_struct_field_optc(def, fi);
     return false;
 }
 
@@ -6280,7 +6544,7 @@ static Binding *ov_form_struct_leaf(Elab *e, const Form *f, const Type **t) {
     const Type *ft = hd->ctors[0]->fields[hfi].full_type;
     OvKind k;
     bool cl;
-    if (!ft || !ov_drop_eligible(ft, &k, &cl)) return NULL;
+    if (!ft || (!ov_drop_eligible(ft, &k, &cl) && !ov_struct_field_optc(hd, hfi))) return NULL;
     if (t) *t = ft;
     return pb;
 }
@@ -6494,7 +6758,15 @@ Form *elab_owned_place_rewrite_match(Elab *e, Form *m) {
     if (s && s->tag == F_SYM && s->as.sym == e->sym_caret_non_exhaustive && m->as.list.len >= 4)
         s = m->as.list.items[2];
     Binding *pb = ov_form_container_place(e, s);
-    if (!pb || pb->owned_place_kind != OV_OPTC_PLACE) return NULL;
+    if (pb && pb->owned_place_kind == OV_STRUCT_PLACE) {
+        /* P7: a struct place's optional container field. */
+        const AdtDef *hd = NULL;
+        uint32_t hfi = 0, hn = 0;
+        if (ov_form_place_field(e, s, &hd, &hfi, &hn) != pb || !ov_struct_field_optc(hd, hfi))
+            return NULL;
+    } else if (!pb || pb->owned_place_kind != OV_OPTC_PLACE) {
+        return NULL;
+    }
     int64_t ids[1];
     uint32_t n = 0;
     ov_add_place_id(ids, &n, 1, pb);
@@ -6971,9 +7243,15 @@ static void ov_gp_walk(OvGp *w, const Expr *x, bool value_free) {
             const Binding *msb = ov_gp_place(w, x->as.match_.scrutinee);
             /* P7: an optional container place's arms bind its container --
              * each binder is the place for the arm (the match is counted,
-             * elab_owned_place_rewrite_match). */
-            if (msb && msb->owned_place_kind == OV_OPTC_PLACE) {
-                bool mcl = ov_place_closures(msb);
+             * elab_owned_place_rewrite_match).  So do a struct place's
+             * optional container field's, `(match (. g sel) (Some v) ...)`. */
+            Type optc_in;
+            bool optc_leaf = msb && msb->owned_place_kind == OV_STRUCT_PLACE &&
+                             ov_peel(x->as.match_.scrutinee) &&
+                             ov_peel(x->as.match_.scrutinee)->kind == EX_GET_FIELD &&
+                             ov_optc_inner(&ov_peel(x->as.match_.scrutinee)->type, &optc_in);
+            if (msb && (msb->owned_place_kind == OV_OPTC_PLACE || optc_leaf)) {
+                bool mcl = optc_leaf ? ov_type_elem_closures(&optc_in) : ov_place_closures(msb);
                 for (uint32_t i = 0; i < x->as.match_.n_arms; i++) {
                     const MatchPattern *pt = &x->as.match_.arms[i].pattern;
                     uint32_t saved = w->n;

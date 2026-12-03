@@ -13,7 +13,8 @@
 /* owned-containers-plan P6 (elab_owned.c): does this place drop? */
 bool owned_place_drops(const Binding *b);
 int64_t owned_place_exit_desc(const Binding *b);
-int64_t owned_place_exit_field_desc(const Binding *b, uint32_t fi);
+bool owned_place_exit_leaf(const Binding *b, uint32_t i, const char **names, uint32_t *n,
+                           int64_t *desc);
 
 /* ------------ program-level emit ------------ */
 
@@ -22503,14 +22504,23 @@ static int emit_program_inner(Buf *out, const Expr *program) {
                     }
                     const AdtDef *sd = (tb->type.kind == TY_ADT) ? tb->type.as.adt_.def : NULL;
                     if (!sd || sd->n_ctors != 1 || !sd->ctors[0]) continue;
-                    for (uint32_t fi = 0; fi < sd->ctors[0]->n_fields; fi++) {
-                        int64_t fd = owned_place_exit_field_desc(tb, fi);
-                        if (!fd || !sd->ctors[0]->fields[fi].name) continue;
+                    /* P7: each container (or optional container) leaf, a
+                     * field of the struct or of a nested part stored inline,
+                     * by its path. */
+                    const char *lnames[4];
+                    uint32_t ln = 0;
+                    int64_t fd = 0;
+                    for (uint32_t li = 0; owned_place_exit_leaf(tb, li, lnames, &ln, &fd); li++) {
+                        if (!fd || !ln) continue;
                         char *bn2 = name_for_binding(&ctx, tb);
-                        char *fn2 = mangle_field_name(sd->ctors[0]->fields[fi].name);
-                        buf_printf(&drops, "    if (b->i_%s) (void)%s((int64_t)(intptr_t)b->v_%s.%s, INT64_C(%lld));\n",
-                                   bn2, dropw, bn2, fn2, (long long)fd);
-                        free(fn2);
+                        buf_printf(&drops, "    if (b->i_%s) (void)%s((int64_t)(intptr_t)b->v_%s",
+                                   bn2, dropw, bn2);
+                        for (uint32_t k = 0; k < ln; k++) {
+                            char *fn2 = mangle_field_name(lnames[k]);
+                            buf_printf(&drops, ".%s", fn2);
+                            free(fn2);
+                        }
+                        buf_printf(&drops, ", INT64_C(%lld));\n", (long long)fd);
                         free(bn2);
                     }
                 }

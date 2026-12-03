@@ -1,0 +1,42 @@
+;; owned-containers-plan P7: a struct global's `(Option (Vec int))` field
+;; is owned by the global, and a `set!` of the global frees the container
+;; it held -- so where the global is reassigned, a use that would keep the
+;; field's option or its container past that is refused (TUR-E0720):
+;; binding it with `let`, unwrapping it, returning it, pushing it, handing
+;; an arm's container back.  A store into the field takes `None` or a fresh
+;; container, never another global's (TUR-E0719).  Handing the field back
+;; in the new value (`shared-new`) is fine: it keeps it.
+(defstruct Sel [items : (Vec int) path : (Option (Vec int)) n : int])
+
+(def ^mut st : Sel (Sel (vec-new) None 0))
+(def ^mut keep : (Vec (Option (Vec int))) (vec-new))
+
+(defn let-bound [] : int
+  (let [p (. st path)]
+    (match p (Some v) (vec-len v) (None) 0)))
+
+(defn unwrapped [] : int
+  (vec-len (unwrap (. st path))))
+
+(defn returned [] : (Option (Vec int))
+  (. st path))
+
+(defn pushed [] : int
+  (do (vec-push! keep (. st path)) 0))
+
+(defn arm-kept [] : (Vec int)
+  (match (. st path)
+    (Some v) v
+    (None)   (vec-new)))
+
+(defn shared-new [] : int
+  (do (set! st (Sel (vec-new) (. st path) 1)) 0))
+
+(defn from-global [] : int
+  (do (set! (.path st) (vec-get keep 0)) 0))
+
+(defn reassign [] : int
+  (do (set! st (Sel (vec-new) None 2)) 0))
+
+(defn main [] : int
+  (reassign))

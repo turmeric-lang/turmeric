@@ -1058,6 +1058,9 @@ struct Binding {
      * an `(Option (Vec int))` argument the payload is the container, not a
      * copy).  A call that hands such an argument in reads this mask. */
     uint32_t            owned_payload_nonretain_mask;
+    /* owned-containers-plan P7: the value a field store's rewrite binds to
+     * this `__ov_fs_new` local, for an optional container field. */
+    const struct Expr  *owned_optc_init;
     /* owned-containers-plan: bit i set when parameter i is declared `^own`. */
     uint32_t            own_param_mask;
     /* owned-containers-plan R1: every value this function returns is a

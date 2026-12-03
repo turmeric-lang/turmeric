@@ -48,7 +48,8 @@
 > place), a global that is an `(Option Pos)` itself (a getter's call
 > reads it, as it reads a struct's optional struct field), and a global
 > that is an `(Option C)` of such a container (2026-12-03: its `set!` frees
-> the container, its `match` arms borrow it)**:
+> the container, its `match` arms borrow it), as a struct's field too, in the
+> struct or a nested one**:
 > a `set!` frees what it replaces, deferred while a use holding it runs,
 > and a `^thread-local` one's thread exit frees its last value. A struct
 > field that owns something else (a sum carrying a container, a nested
@@ -575,6 +576,18 @@ the flag forced on (a user experiments file enabling it for every fixture):
   an optional container that starts from another global's Vec. Filed on
   the way, flag-independent:
   [set-bang-of-local-with-open-type-refused](../reported/set-bang-of-local-with-open-type-refused.md).
+- **A struct global's optional container field (2026-12-03): the same 18
+  refused.** A struct global with an `(Option (Vec int))` field, its own or
+  a nested part's, is a place; a `set!` frees the container the new value
+  does not hold, a field store the one it replaces. Suite forced on: 4549
+  passed, the same 23 failed. The leak-check gate forced on: 417 pass, 25
+  known, the same 8 refused, no ASan error. Flag off: 4572 passed, 0
+  failed. New fixtures: `owned-global-struct-option-container`
+  (leak-checked; the interpreter prints the same),
+  `owned-global-thread-local-struct-option` (leak-checked),
+  `errors/owned-global-struct-option-container-kept`. Found on the way: a
+  `^thread-local` struct place's thread exit freed only its own container
+  fields, so a nested part's `Vec` leaked at every thread exit.
 - **Found by P6's probes:** an annotated fn-typed global initialised from a
   `let` that yields a capturing lambda segfaults at its first call, with or
   without the flag
@@ -1921,10 +1934,37 @@ Each phase lands with a leak-checked fixture for what it frees and an
      value had no spelling for a fn type (`type_to_form` has no case for
      TY_FN), so `(set! cbs None)` on an optional Vec of closures failed to
      type; `ov_type_form` spells it, for every place's rewrite.
+   - **A struct global's optional container field** (built 2026-12-03):
+     `(defstruct Sel [items : (Vec int) path : (Option (Vec int)) n : int])`
+     as a `^mut` global was refused (TUR-E0722). The field is a leaf of the
+     struct place like a container field (`OvLeaf.opt`,
+     `ov_struct_field_optc`), its own or a nested part's: the place's
+     initial value and every new value hold `None` or `(Some C)` of a fresh
+     container there (`ov_struct_ctor_fresh`, `ov_sv_optc`, a claim per
+     leaf as for a container), or the source's field in a rebuild
+     (`ov_rb_ctor_fields`, kind 2 of `ov_rb_fresh`). A `set!` of the global
+     frees each optional container the new value does not hold, a field
+     store `(set! (.path g) v)` the one it replaces
+     (`elab_owned_field_set_rewrite`; R1 in `elab_owned_check_field_value`,
+     reading the value its rewrite binds through `owned_optc_init`). The two
+     words are compared by matching the containers out
+     (`ov_optc_same_form`): a niche option handed to `tur-owned-same?`'s
+     type-variable parameter is boxed (`tur_box_some`), which leaked one
+     box per compare in the first cut. A `match` on the field is a counted
+     use and its binders aliases of the place (`ov_gp_walk`'s `optc_leaf`),
+     and a function handed `(& g)` may match it and lend it
+     (`ov_ref_param_lent`, `ov_ok` matching `ov_is_v_var`). A
+     `^thread-local` one is freed at thread exit by its path
+     (`owned_place_exit_leaf`), which also frees a container in a nested
+     part stored inline -- before, only the struct's own fields were, and a
+     nested part's `Vec` leaked at every thread exit. Fixtures:
+     `owned-global-struct-option-container` (leak-checked; the interpreter
+     prints the same), `owned-global-thread-local-struct-option`
+     (leak-checked), `errors/owned-global-struct-option-container-kept`.
    - **Not taken: a sum whose payload is a container or a closure, as an
-     element or a field** (`(Vec (Option (Vec int)))`, a Vec of optional
-     callbacks, an `(Option (Vec int))` struct field). The global itself is
-     taken (above): it is one name, whose arm binders the walk can follow. The glue
+     element** (`(Vec (Option (Vec int)))`, a Vec of optional callbacks).
+     The global itself and a struct global's field are taken (above): each
+     is one name or path, whose arm binders the walk can follow. The glue
      would free such a field by its descriptor or its drop as easily as a
      struct box, but its reads hand the payload out where a struct box's
      do not: a `match` binder of a read, `unwrap` / `ok-val` of one, a

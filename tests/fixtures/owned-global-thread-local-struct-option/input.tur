@@ -1,0 +1,66 @@
+;; owned-containers-plan P7: a `^thread-local` struct global owns its
+;; optional containers -- its own `(Option (Vec int))` field and a nested
+;; part's: a `set!` frees the ones it replaces, and the thread's exit frees
+;; the ones it last held (by their paths, a nested part's included).
+(load "stdlib/thread.tur")
+
+(defn slots-new [] : ptr<void>
+  ```c
+  int64_t *p = (int64_t *)calloc(1, sizeof(int64_t)); return (void *)p;
+  ```)
+(defn slot-set [p : ptr<void> v : int] : nil
+  ```c
+  *(int64_t *)p = v;
+  ```)
+(defn slot-get [p : ptr<void>] : int
+  ```c
+  return *(int64_t *)p;
+  ```)
+(defn slots-free [p : ptr<void>] : nil
+  ```c
+  free(p);
+  ```)
+
+(defstruct Inner [tag : int path : (Option (Vec int))])
+(defstruct Trail [in : Inner seen : (Vec int) last : (Option (Vec int))])
+(def ^mut ^thread-local trail : Trail (Trail (Inner 0 None) (vec-new) None))
+
+(defn trail-sum [] : int
+  (match (. (. trail in) path)
+    (Some v) (let [^mut s 0
+                   ^mut i 0]
+               (while (< i (vec-len v))
+                 (set! s (+ s (vec-get v i)))
+                 (set! i (+ i 1)))
+               s)
+    (None)   0))
+
+(defn work [k : int] : int
+  (let [^mut i 0]
+    (while (< i 3)
+      (set! trail (Trail (Inner i (Some (vec-of k i))) (vec-of i) (Some (vec-of i i i))))
+      (set! i (+ i 1))))
+  (trail-sum))
+
+(defn worker [arg : ptr<void>] : ptr<void>
+  (slot-set arg (work (slot-get arg)))
+  arg)
+
+(defn main [] : int
+  (println (work 1))
+  (let [sa (slots-new)
+        sb (slots-new)]
+    (slot-set sa 5)
+    (slot-set sb 7)
+    (unsafe
+      (let [ta (thread-spawn-fn worker sa)
+            tb (thread-spawn-fn worker sb)]
+        (thread-join ta)
+        (thread-join tb)))
+    (println (slot-get sa))
+    (println (slot-get sb))
+    (slots-free sa)
+    (slots-free sb))
+  (set! trail (Trail (Inner 0 None) (vec-new) None))
+  (println (trail-sum))
+  0)

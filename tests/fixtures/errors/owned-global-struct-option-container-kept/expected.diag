@@ -1,0 +1,8 @@
+TUR-E0720
+'st' is a `^mut` global that owns its struct (the containers, optional containers
+this use binds it with `let`
+this use hands it to a callee that may keep it
+this use is returned, stored, or passed where it may be kept
+TUR-E0719
+owns the container its field 'path' holds, which a store frees when it replaces it
+but it is not one it can own
