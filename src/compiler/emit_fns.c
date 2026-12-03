@@ -6000,8 +6000,11 @@ void emit_fn_def(EmitCtx *ctx, Buf *file, const Expr *e) {
     if (fd && !fd->skip_emission && fd->binding && fd->binding->name &&
         fd->binding->name->name &&
         strcmp(fd->binding->name->name, "tur-owned-drop-word") == 0 &&
-        !ctx->current_abi_specialization)
-        emit_owned_glue_dispatch(ctx, file);
+        !ctx->current_abi_specialization) {
+        char *dropw = name_for_binding(ctx, fd->binding);
+        emit_owned_glue_dispatch(ctx, file, dropw);
+        free(dropw);
+    }
     bool saved = ctx->in_forwarding_wrapper;
     ctx->in_forwarding_wrapper = fd && fd->binding &&
                                  fd->binding->synth_kind == SYNTH_FORWARDING_WRAPPER;

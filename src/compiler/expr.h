@@ -452,6 +452,17 @@ struct Binding {
      * container's owning element (`(let [g (vec-get v 0)] ...)`), so it is
      * not an owner R1 can move into a `^own` slot. */
     bool          owned_is_read;
+    /* owned-containers-plan P7: a `let` bound one of this struct local's
+     * container fields (`(let [xs (. r items)] ...)`), so moving the struct
+     * into a container would leave that local sharing what the container now
+     * owns: R1 refuses the move. */
+    bool          owned_field_lent;
+    /* owned-containers-plan P7: this `let` local's initializer, whatever its
+     * kind (let_init holds a call only), so R1 can tell what a container,
+     * glued sum or struct of containers moved into another owner was bound
+     * to -- a global's, a parameter's, a field's or an element's value is
+     * still that holder's.  Set under --enable=owned-containers only. */
+    const struct Expr *owned_init;
     /* owned-containers-plan P4: a lambda's parameter (owned_lambda_param),
      * and a defn parameter the body hands to a `^own` slot
      * (own_consumed_param) -- inferred consuming, so the function's own

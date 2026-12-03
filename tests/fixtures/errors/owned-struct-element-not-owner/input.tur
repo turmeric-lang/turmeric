@@ -1,0 +1,37 @@
+;; owned-containers-plan P7 (--enable=owned-containers): a struct holding
+;; containers moved into a Vec must own them -- not a parameter's container,
+;; not one a `let` still holds through the struct's field, not a container
+;; another element holds -- and a Map's value, read and assoc'd into
+;; another Map, is still the first Map's.
+(defstruct Row [n : int items : (Vec int)])
+
+(defn from-param [xs : (Vec int)] : int
+  (let [v (vec-new)]
+    (vec-push! v (Row 1 xs))
+    (vec-len v)))
+
+(defn field-lent [k : int] : int
+  (let [v  (vec-new)
+        r  (Row 1 (vec-of 1 2))
+        xs (. r items)]
+    (vec-push! v r)
+    (vec-len xs)))
+
+(defn field-of-read [k : int] : int
+  (let [v    (vec-new)
+        keep (vec-new)]
+    (vec-push! v (Row 1 (vec-of 1 2)))
+    (vec-push! keep (. (vec-get v 0) items))
+    (vec-len keep)))
+
+(defn map-copied [k : int] : int
+  (let [m1 (map-assoc (map-new) 1 (Row 1 (vec-of 1 2)))
+        m2 (map-assoc (map-new) 1 (map-get m1 1))]
+    (map-count m2)))
+
+(defn main [] : int
+  (println (from-param (vec-of 1)))
+  (println (field-lent 1))
+  (println (field-of-read 1))
+  (println (map-copied 1))
+  0)

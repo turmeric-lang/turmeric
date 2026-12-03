@@ -1,0 +1,40 @@
+;; owned-containers-plan P7 (--enable=owned-containers): a global Vec of
+;; structs holding containers is a place -- a `set!` of it frees each
+;; element's containers through the struct's glue -- and so is a struct
+;; global with such a field, and a `^thread-local` one, freed at thread
+;; exit too.  Before, the `set!` was refused (TUR-E0722).
+(defstruct Row [n : int items : (Vec int)])
+(defstruct Db [count : int rows : (Vec Row)])
+
+(def ^mut rows : (Vec Row) (vec-new))
+(def ^mut db : Db (Db 0 (vec-new)))
+(def ^mut ^thread-local tl : (Vec Row) (vec-new))
+
+(defn add-row [k : int] : nil
+  (let [r (Row k (vec-of 1 2 3))]
+    (vec-push! rows r)))
+
+(defn add-db! [k : int] : nil
+  (vec-push! (. db rows) (Row k (vec-of k k k))))
+
+(defn main [] : int
+  (add-row 1)
+  (add-row 2)
+  (println (vec-len (. (vec-get rows 0) items)))
+  (println (vec-len rows))
+  (set! rows (vec-new))
+  (add-row 3)
+  (println (. (vec-get rows 0) n))
+  (vec-set! rows 0 (Row 4 (vec-of 1)))
+  (println (vec-len (. (vec-get rows 0) items)))
+  (add-db! 1)
+  (add-db! 2)
+  (println (vec-len (. (vec-get (. db rows) 1) items)))
+  (set! db (Db 1 (vec-new)))
+  (add-db! 3)
+  (println (. (vec-get (. db rows) 0) n))
+  (vec-push! tl (Row 1 (vec-of 1)))
+  (set! tl (vec-new))
+  (vec-push! tl (Row 2 (vec-of 1 2)))
+  (println (vec-len (. (vec-get tl 0) items)))
+  0)

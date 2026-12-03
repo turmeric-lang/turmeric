@@ -723,6 +723,11 @@ the flag forced on (a user experiments file enabling it for every fixture):
   refused, no ASan error. Flag off: 4611 passed, 0 failed. New fixtures:
   `owned-global-generic-recursive-sums`, `owned-open-element-containers`
   (both leak-checked).
+- **A `match` on a glued element's read (2026-12-03).** Suite forced on: no
+  failure outside the 23 but codegen snapshots. The leak-check gate forced
+  on: 437 pass, 25 known, the same 8 refused, no ASan error. Flag off: 4613
+  passed, 0 failed. New fixtures: `owned-glued-sum-read-matched`
+  (leak-checked), `errors/owned-glued-sum-read-kept`.
 - **Found by P6's probes:** an annotated fn-typed global initialised from a
   `let` that yields a capturing lambda segfaults at its first call, with or
   without the flag
@@ -1765,6 +1770,57 @@ Each phase lands with a leak-checked fixture for what it frees and an
      same output on all three engines and flag off),
      `errors/owned-glued-sum-read-kept`, and `bare-nullary-ctor-arg-under-tyvar-param`'s
      `vec-set!` cases.
+   - **Structs of containers as elements** (built 2026-12-03): a `Vec`,
+     `MutableMap` or `Map` whose elements are by-value structs holding containers --
+     `(Vec Row)` of `(defstruct Row [n : int items : (Vec int)])`, a struct
+     nesting a plain struct, a `Map`, a `(Vec Inner)` or a `(Vec (Vec int))`
+     beside its scalars -- owns those containers. The element is the
+     container's box holding a copy of the struct, so the struct joins the
+     glue registry (`ov_cstruct_elem`): the glue drops each container field
+     through `tur-owned-drop-word` with that field's descriptor
+     (`elab_owned_glue_struct_field`, emitted by `emit_owned_glue_dispatch`),
+     and the container's free, `vec-set!`, `vec-drop-last!`, `mutmap-set!`
+     and `mutmap-delete!` run it before freeing the box. A `Map`'s value is
+     a box the HAMT counts per entry, as a glued sum's is (descriptor flag
+     1), so its versions share it and the last one drops it. As a `^mut` global
+     it is a place like any other container, a struct global's field of one
+     rides along, and a `^thread-local` one is freed at thread exit. R1: a
+     push moves the struct in, so what is pushed must own its containers --
+     a constructor over owners (`ov_cstruct_value_refusal` runs R1 on each
+     container argument), a local bound to one that no `let` lends a field
+     of (`owned_field_lent`), a take, or a call of a function that builds
+     one over fresh containers (`owned_rebuilds`; `ov_rb_tail` now looks
+     through a `let` whose value is its last binding). R2: a read borrows,
+     and so does a container field of it -- `(. (vec-get v i) items)`, also
+     as the interpreter hoists it (`ov_hoisted_field_read`), and through
+     `map-get`'s macro `let` (`ov_macro_value`) -- so it may be grown in
+     place, lent or bound, and a function whose value is one is a read; any
+     other field is copied out. A struct local built over owners,
+     or taken or built by such a function, drops all its container fields
+     at scope exit (`ov_struct_field_drops`'s `whole`). **Found on the way,
+     with the flag on:** a `let` alias of a container local, `(let [b a]
+     (vec-push! outer b))`, moved only `b`, so `a` stayed usable and read
+     the Vec `outer` freed (a use after free), and an alias of a global's
+     container was pushed as if the `let` owned it. The alias chain
+     (`owned_alias_of`) now covers containers and glued values, and a new
+     `owned_init` records every `let` initializer (the old `let_init` holds
+     only calls), so the move reaches `a` (TUR-E0005 after) and the
+     global's alias is refused (TUR-E0719). A `defn` parameter at the end
+     of the chain is consumed, as a pushed parameter is. Not yet:
+     `vec-pop!` of one hands its containers out but not the element's box
+     ([vec-set-pop-element-box-leak](../archive/vec-set-pop-element-box-leak.md)'s
+     limitation), and a struct with a closure field beside its containers
+     (or alone: `(Vec Row)` of `(defstruct Row [f : (fn [int] int)])`)
+     keeps today's behaviour, which leaks the whole local Vec, flag on or
+     off. Under `--interpret` a `MutableMap` of them
+     reads back wrong
+     ([mutmap-any-value-tag-lost-in-interpreter](../reported/mutmap-any-value-tag-lost-in-interpreter.md)).
+     Fixtures: `owned-struct-elements`, `owned-global-struct-elements`,
+     `owned-mutmap-struct-elements`, `owned-map-struct-elements`
+     (leak-checked; all but the `MutableMap` one the same on all three
+     engines and flag off), `errors/owned-struct-element-not-owner`,
+     `errors/owned-struct-element-read-kept`,
+     `errors/owned-container-alias-moved`.
    - **Sums of scalars** (built 2026-12-02): an `Option`, a `Result` or a
      `defdata` whose payloads are all scalars -- `(Option int)`,
      `(Result int cstr)`, `(defdata Shape (Circle [r : float]) ...)` -- is

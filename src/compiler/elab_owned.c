@@ -496,12 +496,23 @@ int elab_owned_glue_count(void) { return g_ov_glue_n; }
 const Type *elab_owned_glue_type(int i) {
     return (i >= 0 && i < g_ov_glue_n) ? &g_ov_glue_types[i] : NULL;
 }
-/* The descriptor of a glued sum: kind 5, the glue id from bit 8; 0 when it
- * is not one (or the registry is full).  Bit 3 (flag 1) says the element's
- * box is a Map's -- `tur_hamt_box_key`, released by its count -- rather
- * than a malloc'd Vec or MutableMap element box. */
+/* P7: a struct of containers a Vec or MutableMap element may be (defined
+ * after ov_container_desc, whose descriptors its glue frees by). */
+static bool ov_cstruct_elem(const Type *t);
+static bool ov_csum_type_plain_struct(const Type *ft);
+
+/* A type a container frees through glue: a glued sum, or a struct of
+ * containers (ov_cstruct_elem). */
+static bool ov_glue_type(const Type *t) {
+    return t && (ov_glued_sum(t) || ov_cstruct_elem(t));
+}
+
+/* The descriptor of a type freed through glue: kind 5, the glue id from bit
+ * 8; 0 when it is not one (or the registry is full).  Bit 3 (flag 1) says
+ * the element's box is a Map's -- `tur_hamt_box_key`, released by its count
+ * -- rather than a malloc'd Vec or MutableMap element box. */
 static int64_t ov_glue_desc_as(const Type *t, bool hamt_box) {
-    if (!ov_glued_sum(t)) return 0;
+    if (!ov_glue_type(t)) return 0;
     int64_t id = ov_glue_id(t);
     return id < 0 ? 0 : (5 | (hamt_box ? 8 : 0) | (id << 8));
 }
@@ -1707,7 +1718,15 @@ static bool ov_rb_tail(OvRb *r, const Expr *x, int depth) {
             }
             if (r->n_lets >= 16) return false;
             r->lets[r->n_lets++] = x;
-            bool ok = ov_rb_tail(r, x->as.let_.body, depth + 1);
+            /* P7: `(let [... o (T ...)] o)` -- the value is the last binding,
+             * which nothing else in the `let` can name. */
+            const Expr *lv = ov_peel(x->as.let_.body);
+            uint32_t nb = x->as.let_.n;
+            const Binding *last = nb ? x->as.let_.bindings[nb - 1].binding : NULL;
+            bool ok = (lv && lv->kind == EX_VAR && last && !last->is_mut &&
+                       lv->as.var.binding == last)
+                          ? ov_rb_tail(r, x->as.let_.bindings[nb - 1].init, depth + 1)
+                          : ov_rb_tail(r, x->as.let_.body, depth + 1);
             r->n_lets--;
             return ok;
         }
@@ -2113,11 +2132,118 @@ static const Expr *ov_peel_fn_arg(const Expr *a) {
     return a;
 }
 
+/* P7: why the local `b` -- a container, a glued sum or a struct of
+ * containers about to be moved into another owner -- does not own its value:
+ * a `let` bound it to a global's, a parameter's, a struct field's or another
+ * container's element, which still holds it and frees it in its turn.  NULL
+ * when it may own it (a fresh value, a take, a call's result).  A closure
+ * local is not asked: a named function's every use mints its own handle. */
+static const char *ov_local_shares(const Binding *b, int depth) {
+    if (!b || depth > 16 || !b->owned_init) return NULL;
+    const Expr *x = ov_peel_fn_arg(b->owned_init);
+    if (!x) return NULL;
+    if (x->kind == EX_VAR && x->as.var.binding) {
+        const Binding *s = x->as.var.binding;
+        if (s->is_global) return "it is bound to a global's value, which the global still owns";
+        /* A `defn` parameter moved through its alias is consumed, as one
+         * moved itself is (P4: the move marks it, owned_alias_of); a lambda's
+         * or a borrowed one is its caller's. */
+        if (s->is_param && (s->owned_lambda_param || s->is_borrow))
+            return "it is bound to a parameter, which the caller still owns";
+        if (s->is_param) return NULL;
+        if (s->owned_is_read)
+            return "it is bound to a borrowed read of a container's element, which "
+                   "that container owns";
+        return ov_local_shares(s, depth + 1);
+    }
+    if (x->kind == EX_GET_FIELD || x->kind == EX_DEREF)
+        return "it is bound to a struct's field, which the struct still owns";
+    if (x->kind == EX_CALL && !x->as.call_.fn_expr && ov_call_read_arg(x) >= 0)
+        return "it is bound to another container's element, which that container owns";
+    return NULL;
+}
+
+static const char *ov_own_arg_refusal(const Expr *a, Span at);
+static const Expr *ov_csum_arg_value(const Expr *a, const Expr *lt);
+static bool ov_borrow_value(const Expr *x);
+
+/* P7: why the struct of containers `c` -- a value about to be moved into a
+ * container, not a local -- does not own its containers, or NULL when it
+ * does: built here (each container argument an owner the caller gives up,
+ * moved by R1 in its turn), taken out of a container, or returned by a
+ * function that builds it over fresh ones (ov_infer_rebuild, from no
+ * parameter). */
+static const char *ov_cstruct_value_refusal(const Expr *a, Span at) {
+    const Expr *c = ov_peel(a);
+    const Expr *lt = NULL;
+    if (c && c->kind == EX_LET) {   /* the interpreter's argument `let` */
+        lt = c;
+        c = ov_peel(c->as.let_.body);
+        if (!c || c->kind != EX_CALL || !c->as.call_.ctor) c = NULL;
+    }
+    if (!c || c->kind != EX_CALL || c->as.call_.fn_expr)
+        return "it is not a struct known to own its containers (one built here, or "
+               "returned by a function that builds it over fresh ones)";
+    const char *nm = ov_fn_name(c->as.call_.fn_binding);
+    if ((nm && strcmp(nm, "vec-get-byval") == 0) || ov_call_read_arg(c) >= 0)
+        return "it is another container's element, which that container owns";
+    const AdtDef *sd = ov_byval_struct(&c->type);
+    if (c->as.call_.ctor && sd && c->as.call_.ctor == sd->ctors[0]) {
+        for (uint32_t i = 0; i < c->as.call_.n_args; i++) {
+            const Expr *fa = c->as.call_.args[i];
+            if (!fa || !ov_is_container(&ov_peel_fn_arg(fa)->type)) continue;
+            const char *why = ov_own_arg_refusal(ov_csum_arg_value(fa, lt), at);
+            if (why) {
+                static char buf[512];
+                snprintf(buf, sizeof buf,
+                         "field %u of the struct it builds is not a container it can give "
+                         "up: %s", i + 1, why);
+                return buf;
+            }
+        }
+        return NULL;
+    }
+    const Binding *fb = c->as.call_.fn_binding;
+    if (fb && fb->is_global && ov_take_op_name(nm)) return NULL;
+    if (fb && fb->is_global && !c->as.call_.ctor && call_dispatch_is_static(c) &&
+        fb->owned_rebuilds && fb->owned_rebuild_param == 0 && sd &&
+        c->type.kind == TY_ADT && c->type.as.adt_.def == sd)
+        return NULL;
+    return "it is not a struct known to own its containers (one built here, or "
+           "returned by a function that builds it over fresh ones)";
+}
+
+/* P7: why the struct-of-containers local `b` does not own the containers it
+ * holds, or NULL when it does: bound (through other locals) to a value
+ * ov_cstruct_value_refusal accepts, which that check moves out of what it
+ * was built from. */
+static const char *ov_cstruct_local_refusal(const Binding *b, Span at, int depth) {
+    if (!b || depth > 16) return "it is not a struct known to own its containers";
+    if (b->is_mut)
+        return "it is a `^mut` local, which a `set!` may point at another struct's "
+               "containers";
+    if (b->owned_field_lent)
+        return "a `let` holds one of its containers (`(let [xs (. r items)] ...)`), "
+               "which would share what the container now owns";
+    if (!b->owned_init)
+        return "it is not a struct known to own its containers (a `let` of one built "
+               "here, or returned by a function that builds it over fresh ones)";
+    const Expr *x = ov_peel_fn_arg(b->owned_init);
+    if (x && x->kind == EX_VAR && x->as.var.binding && !x->as.var.binding->is_global &&
+        !x->as.var.binding->is_param && !x->as.var.binding->owned_is_read)
+        return ov_cstruct_local_refusal(x->as.var.binding, at, depth + 1);
+    return ov_cstruct_value_refusal(b->owned_init, at);
+}
+
 /* Why `a` is not an owner the caller can give up, or NULL when it is.  A
  * local that is one is marked moved (its later uses are TUR-E0005). */
 static const char *ov_own_arg_refusal(const Expr *a, Span at) {
     a = ov_peel_fn_arg(a);
     if (!a) return "it is not a value this call can take";
+    /* P7: a struct of containers moved into a container (ov_cstruct_elem) --
+     * one built here over owners, or a local (moved, below). */
+    if (ov_cstruct_elem(&a->type) && a->kind != EX_VAR)
+        return ov_cstruct_value_refusal(a, at);
     /* P7 N: a container moved into another -- a fresh one, or a local (moved,
      * below). */
     if (ov_is_container(&a->type) && a->kind != EX_VAR) {
@@ -2131,6 +2257,9 @@ static const char *ov_own_arg_refusal(const Expr *a, Span at) {
                 return NULL;
         }
         if (ov_fresh(a, 0)) return NULL;
+        /* P7: `(. (vec-get rows i) items)`, a container field of a read. */
+        if (ov_borrow_value(a))
+            return "it is held by another container's element, which that container owns";
         return "it is not a container known to be fresh (a constructor such as "
                "vec-new, or a function that returns a new one)";
     }
@@ -2172,6 +2301,20 @@ static const char *ov_own_arg_refusal(const Expr *a, Span at) {
                 return "it is a borrowed read of a container's element, which "
                        "that container owns (take it out with vec-pop!, "
                        "vec-remove!, vec-replace! or mutmap-take!)";
+            /* P7: a container (or a glued sum, or a struct of containers) a
+             * `let` took from a global, a parameter, a field or an element is
+             * that holder's still. */
+            if (ov_is_container(&b->type) || ov_glued_sum(&b->type) ||
+                ov_cstruct_elem(&b->type)) {
+                const char *why = ov_local_shares(b, 0);
+                if (why) return why;
+            }
+            /* ...and a struct of containers owns them only when it was built
+             * over owners, which its move moves in their turn. */
+            if (ov_cstruct_elem(&b->type)) {
+                const char *why = ov_cstruct_local_refusal(b, at, 0);
+                if (why) return why;
+            }
             b->own_moved = true;
             binding_mark_moved(b, at);
             /* The local it was bound from is the same closure. */
@@ -2398,6 +2541,7 @@ static bool ov_check_copier_call(Elab *e, const Expr *x, const Binding *fb) {
         experiment_warn_if_used("owned-containers");
         const char *what = ov_owning_type(it) ? "closure"
                            : ov_is_container(it) ? "container"
+                           : ov_cstruct_elem(it) ? "struct holding containers"
                                                  : "value holding a boxed struct";
         diag_emit_with_code(DIAG_ERROR, x->as.call_.args[i]->span,
                             TUR_E0719_OWN_ARG_NOT_AN_OWNER,
@@ -2611,8 +2755,9 @@ static int64_t ov_container_desc(const Type *t, int depth) {
                 sub = ov_container_desc(&val, depth + 1);
                 if (!sub) return 0;
                 fl = 8;
-            } else if (ov_glued_sum(&val)) {
-                /* P7: each element's box and its payload's, through glue. */
+            } else if (ov_glue_type(&val)) {
+                /* P7: each element's box and its payload's (a glued sum) or
+                 * its containers (a struct of them), through glue. */
                 sub = ov_glue_desc(&val);
                 if (!sub) return 0;
                 fl = 8;
@@ -2640,7 +2785,7 @@ static int64_t ov_container_desc(const Type *t, int depth) {
             if (ov_is_container(&val)) return ov_container_desc(&val, depth + 1) ? 3 : 0;
             /* P7: a glued sum's box is counted as a container is, and freed
              * with its payload by its glue. */
-            if (ov_glued_sum(&val)) return ov_glue_desc_as(&val, true) ? 3 : 0;
+            if (ov_glue_type(&val)) return ov_glue_desc_as(&val, true) ? 3 : 0;
             /* A plain by-value struct value rides a box the HAMT counts; an
              * rc value is released by its rc ops. */
             return (ov_owning_type(&val) || ov_owns_nothing(val, 0) || val.kind == TY_RC ||
@@ -2658,7 +2803,7 @@ static int64_t ov_container_desc(const Type *t, int depth) {
  * holding it and frees it by this descriptor with the last), or 0. */
 int64_t elab_owned_value_desc(const Type *t) {
     /* A Map value's box is the HAMT's (map-assoc's tur_hamt_box_key). */
-    if (t && ov_glued_sum(t)) return ov_glue_desc_as(t, true);
+    if (t && ov_glue_type(t)) return ov_glue_desc_as(t, true);
     return (t && ov_is_container(t)) ? ov_container_desc(t, 1) : 0;
 }
 
@@ -2674,8 +2819,50 @@ static int64_t ov_elem_desc(const Type *t) {
     if (k != OC_VEC && k != OC_MUTMAP && k != OC_MAP) return 0;
     if (k == OC_MUTMAP && !ov_scalar_kind(key.kind)) return 0;
     if (k == OC_MAP && !ov_hamt_key_ok(key)) return 0;
-    if (ov_glued_sum(&val)) return ov_glue_desc_as(&val, k == OC_MAP);
+    /* A glued sum or a struct of containers (P7). */
+    if (ov_glue_type(&val)) return ov_glue_desc_as(&val, k == OC_MAP);
     return ov_is_container(&val) ? ov_container_desc(&val, 1) : 0;
+}
+
+/* P7: a struct of containers a Vec or MutableMap may own as its element --
+ * `(defstruct Row [n : int items : (Vec int)])`: a by-value struct (one
+ * constructor, not `:heap`, opaque or generic) whose fields are plain values,
+ * plain structs and containers, at least one, each of which has a descriptor.
+ * The element is a box of the container's own (a struct wider than a word),
+ * holding a copy that shares those containers, so the container owns them:
+ * its free and its discards drop each one by its descriptor through the
+ * program's glue for the struct (kind 5, `__tur_owned_glue`), then the box.
+ * A push moves the struct in (R1: built here over owners it gives up, or a
+ * local bound to such a value), and a read of one borrows (R2) -- a container
+ * field of the read borrows with it, any other field is a copy.  (A closure
+ * field, a `^copy` struct or one a word wide keeps today's behaviour.) */
+static bool ov_cstruct_elem(const Type *t) {
+    if (!t || !ov_csum_type_cstruct(t)) return false;
+    const AdtDef *d = ov_byval_struct(t);
+    if (!d || d->needs_drop_glue || d->is_copy) return false;
+    if (type_is_heap_struct(*t) || type_is_heap_adt(*t) || !type_is_boxed_container_elem(*t))
+        return false;
+    const CtorDef *c = d->ctors[0];
+    for (uint32_t fi = 0; fi < c->n_fields; fi++) {
+        const Type *ft = c->fields[fi].full_type;
+        if (!ft || ov_scalar_kind(ft->kind) || ov_csum_type_plain_struct(ft)) continue;
+        if (!ov_is_container(ft) || ov_container_desc(ft, 1) == 0) return false;
+    }
+    return true;
+}
+
+/* P7: field `fi` of the struct of containers the glue registry holds at `i`:
+ * false past its last field (or when it is a glued sum), else true, with the
+ * descriptor of the container the field holds in *desc (0: it owns nothing
+ * there).  The emitter writes the glue's case for the struct from it. */
+bool elab_owned_glue_struct_field(int i, uint32_t fi, int64_t *desc) {
+    const Type *t = elab_owned_glue_type(i);
+    if (!t || !ov_cstruct_elem(t)) return false;
+    const AdtDef *d = ov_byval_struct(t);
+    if (fi >= d->ctors[0]->n_fields) return false;
+    const Type *ft = d->ctors[0]->fields[fi].full_type;
+    *desc = (ft && ov_is_container(ft)) ? ov_container_desc(ft, 1) : 0;
+    return true;
 }
 
 /* P7 N: the `owned` bits a discard or a free of a container whose elements
@@ -2687,7 +2874,8 @@ static int64_t ov_elem_desc_bits(int64_t edesc) {
 /* P7 N: an element a container owns -- a closure, or (since P7 N) another
  * container.  Pushing one moves it in (R1), a read of one borrows (R2). */
 static bool ov_owning_elem_type(const Type *t) {
-    return ov_owning_type(t) || (t && ov_is_container(t)) || ov_glued_sum(t);
+    return ov_owning_type(t) || (t && ov_is_container(t)) || ov_glued_sum(t) ||
+           ov_cstruct_elem(t);
 }
 
 /* P5: the function whose fresh locals and arguments ov_drop_eligible is
@@ -2725,8 +2913,8 @@ static bool ov_drop_eligible(const Type *t, OvKind *kind, bool *closures) {
             if (vopen) return true;
             if (ov_owning_type(&val)) { *closures = true; return true; }
             /* P7 N: containers it owns, freed with it (ov_elem_desc); P7: a
-             * glued sum's boxes, through its glue. */
-            if (ov_is_container(&val) || ov_glued_sum(&val)) return ov_elem_desc(t) != 0;
+             * glued sum's boxes, or a struct's containers, through glue. */
+            if (ov_is_container(&val) || ov_glue_type(&val)) return ov_elem_desc(t) != 0;
             /* P7: an rc<T> slot holds a count the free releases (bit 1 of
              * vec-free-o's `owned`, tur-vec-elem-rc?), and a read mints the
              * caller's own (own_carry_for_result), so nothing borrows it. */
@@ -2738,7 +2926,7 @@ static bool ov_drop_eligible(const Type *t, OvKind *kind, bool *closures) {
             if (!ov_scalar_kind(key.kind) && !kopen) return false;
             if (vopen) return true;
             if (ov_owning_type(&val)) { *closures = true; return true; }
-            if (ov_is_container(&val) || ov_glued_sum(&val)) return ov_elem_desc(t) != 0;
+            if (ov_is_container(&val) || ov_glue_type(&val)) return ov_elem_desc(t) != 0;
             /* P7: a plain by-value struct value rides a box only the map
              * holds -- a read copies out of it -- freed with it and by a
              * discard (bit 1 of the -o twins' `owned`, ov_mm_boxed_vals). */
@@ -2747,8 +2935,8 @@ static bool ov_drop_eligible(const Type *t, OvKind *kind, bool *closures) {
             if (!ov_hamt_key_ok(key) && !kopen) return false;
             if (vopen) return true;
             /* P7 N: containers as values, counted per entry (hamt.c); P7: a
-             * glued sum's box the same way. */
-            if (ov_is_container(&val) || ov_glued_sum(&val)) return ov_elem_desc(t) != 0;
+             * glued sum's box, or a struct of containers', the same way. */
+            if (ov_is_container(&val) || ov_glue_type(&val)) return ov_elem_desc(t) != 0;
             /* P7: a plain by-value struct value (a wide one rides a box the
              * HAMT counts by the map's value ops; map-merge retains what it
              * copies), read back as a copy; an rc<T> value, whose entry holds
@@ -2894,14 +3082,27 @@ static uint32_t ov_struct_field_drops(Elab *e, Binding *v, const Expr *init,
                                       Span span) {
     const AdtDef *def = ov_byval_struct(&v->type);
     const Expr *c = ov_peel(init);
-    if (!def || !c || c->kind != EX_CALL || c->as.call_.ctor != def->ctors[0] ||
-        c->as.call_.n_args != def->ctors[0]->n_fields)
+    if (!def || !c || c->kind != EX_CALL) return 0;
+    /* P7: a struct of containers taken out of a container (vec-pop!, ...), or
+     * returned by a function that builds it over fresh ones, owns every
+     * container it holds. */
+    bool whole = false;
+    if (!c->as.call_.fn_expr && !c->as.call_.ctor && ov_cstruct_elem(&v->type)) {
+        const Binding *fb = c->as.call_.fn_binding;
+        whole = fb && fb->is_global &&
+                (ov_take_op_name(ov_fn_name(fb)) ||
+                 (call_dispatch_is_static(c) && fb->owned_rebuilds &&
+                  fb->owned_rebuild_param == 0 && c->type.kind == TY_ADT &&
+                  c->type.as.adt_.def == def));
+    }
+    if (!whole && (c->as.call_.ctor != def->ctors[0] ||
+                   c->as.call_.n_args != def->ctors[0]->n_fields))
         return 0;
     uint32_t n = 0;
-    for (uint32_t fi = 0; fi < c->as.call_.n_args && n < room; fi++) {
+    for (uint32_t fi = 0; fi < def->ctors[0]->n_fields && n < room; fi++) {
         OvKind kind;
         if (!ov_struct_field_container(def, fi, &kind)) continue;
-        if (!ov_fresh(c->as.call_.args[fi], 0)) continue;
+        if (!whole && !ov_fresh(c->as.call_.args[fi], 0)) continue;
         bool freed = false;
         if (!ov_scope_ok_field(v, fi, later, nl, body, &freed) || freed) continue;
         Binding *named = ov_drop_name_target(e, v);
@@ -3158,11 +3359,40 @@ static void ov_r2_report(const Expr *at, const char *what, const char *why) {
 /* The container of a borrowed read `x` -- `(vec-get c i)` of an owning
  * element, under the wrappers a function value read out of a type-variable
  * slot gets -- or NULL when `x` is not one. */
+static const Expr *ov_macro_value(const Expr *x);
+
+/* P7: `p` is a container field of a struct of containers, `(. r items)`. */
+static bool ov_cstruct_field_of(const Expr *p) {
+    return p && p->kind == EX_GET_FIELD && ov_is_container(&p->type) &&
+           p->as.get_field_.struct_expr &&
+           ov_cstruct_elem(&p->as.get_field_.struct_expr->type);
+}
+
+/* P7: the read under the interpreter's hoist of a field read's operand --
+ * `(let [__ctlhoist (vec-get rows i)] (. __ctlhoist items))`, a container
+ * field of the read -- or NULL. */
+static const Expr *ov_hoisted_field_read(const Expr *p) {
+    if (!p || p->kind != EX_LET || p->as.let_.n != 1 || !p->as.let_.bindings[0].binding)
+        return NULL;
+    const Expr *b = ov_peel(p->as.let_.body);
+    if (!ov_cstruct_field_of(b)) return NULL;
+    const Expr *se = ov_peel(b->as.get_field_.struct_expr);
+    return (se && se->kind == EX_VAR && se->as.var.binding == p->as.let_.bindings[0].binding)
+               ? p->as.let_.bindings[0].init : NULL;
+}
+
 static const Expr *ov_read_container(const Expr *x) {
     const Expr *p = ov_peel_fn_arg(x);
     /* A read of a place whose later argument runs code is counted:
      * `(do (enter ID) (defer (leave ID)) (mutmap-get g (hash k) k))`. */
     if (p && ov_counted_wrapper(p)) return ov_read_container(p->as.do_.items[p->as.do_.n - 1]);
+    /* P7: a container field of a read of a struct of containers is that
+     * element's container, a borrow of the same element:
+     * `(. (vec-get rows i) items)`. */
+    if (p && p->kind == EX_GET_FIELD && ov_cstruct_field_of(p))
+        return ov_read_container(ov_macro_value(p->as.get_field_.struct_expr));
+    if (ov_hoisted_field_read(p))
+        return ov_read_container(ov_macro_value(ov_hoisted_field_read(p)));
     if (!p || p->kind != EX_CALL || p->as.call_.fn_expr || p->as.call_.n_args < 1)
         return NULL;
     int ra = ov_call_read_arg(p);
@@ -3242,6 +3472,7 @@ static const Binding *ov_container_binding(const Expr *c) {
 
 void elab_owned_note_let_init(Binding *b, const Expr *init) {
     if (!g_opt_owned_containers || !b || !init) return;
+    b->owned_init = init;
     /* P6: the value a `set!` of a place is rewritten to bind first. */
     if (g_ov_place_set_target && ov_sym_is(b->name, "__ov_place_new"))
         (void)elab_owned_check_place_value(g_ov_place_set_target, init);
@@ -3265,8 +3496,21 @@ void elab_owned_note_let_init(Binding *b, const Expr *init) {
         if (pi && pi->kind == EX_VAR && pi->as.var.binding &&
             !pi->as.var.binding->is_global && pi->as.var.binding != b &&
             (ov_owning_type(&b->type) || ov_owning_type(&pi->type) ||
-             pi->as.var.binding->is_poly_fn))
+             pi->as.var.binding->is_poly_fn ||
+             /* P7: a container, a glued sum or a struct of containers: moving
+              * the alias (`(let [b a] (vec-push! outer b))`, or the alias a
+              * vec-set! binds its value to) moves the local it is too, so a
+              * later use of that one is a use after the move. */
+             ov_is_container(&b->type) || ov_glue_type(&b->type)))
             b->owned_alias_of = pi->as.var.binding;
+        /* P7: a `let` of a container field of a struct local shares what the
+         * struct holds, so the struct may not move into a container. */
+        if (pi && pi->kind == EX_GET_FIELD && ov_is_container(&pi->type)) {
+            const Expr *se = ov_peel(pi->as.get_field_.struct_expr);
+            if (se && se->kind == EX_VAR && se->as.var.binding &&
+                !se->as.var.binding->is_global)
+                se->as.var.binding->owned_field_lent = true;
+        }
     }
     bool is_read = false;
     (void)ov_init_borrow(init, &is_read);
@@ -3377,8 +3621,9 @@ static bool ov_arg_lends_fn(const Expr *x, uint32_t i) {
      * inline-C frame (`#reads` / `#writes`) or an inferred mask. */
     if (i < x->as.call_.n_args) {
         const Type *at = &ov_peel_fn_arg(x->as.call_.args[i])->type;
-        /* P7: a glued sum's read, lent the same way. */
-        if (ov_is_container(at) || ov_glued_sum(at)) return ov_callee_lends(fb, i);
+        /* P7: a glued sum's read, or a struct of containers', lent the same
+         * way. */
+        if (ov_is_container(at) || ov_glue_type(at)) return ov_callee_lends(fb, i);
     }
     if (fb->nonretain_param_mask & (1u << i)) return true;
     const Type *ft = &fb->type;
@@ -3460,6 +3705,14 @@ static bool ov_g_ok(OvWalk *g, const Expr *x, bool value_free) {
         case EX_WHILE:
             return ov_g_ok(g, x->as.while_.cond, true) &&
                    ov_g_ok(g, x->as.while_.body, true);
+        case EX_GET_FIELD:
+            /* P7: a field of the borrowed struct of containers -- a container
+             * field is the borrow itself (ov_is_v_var), any other is copied
+             * out. */
+            if (ov_is_v_var(g, x->as.get_field_.struct_expr))
+                return ov_is_v_var(g, x) ? ov_g_ok(g, x->as.get_field_.struct_expr, value_free)
+                                         : true;
+            break;
         case EX_MATCH: {
             /* P7: matching a borrowed glued sum copies its payload out. */
             bool lend = ov_is_v_var(g, x->as.match_.scrutinee) && ov_match_lends_glued(x);
@@ -3476,17 +3729,23 @@ static bool ov_g_ok(OvWalk *g, const Expr *x, bool value_free) {
             for (uint32_t i = 0; i < x->as.call_.n_args; i++) {
                 const Expr *a = x->as.call_.args[i];
                 const Expr *pa = ov_peel_fn_arg(a);
+                /* (P7: or a container field of the borrowed struct) */
+                const Expr *rv = pa;
+                for (int d = 0; rv && rv->kind == EX_GET_FIELD && d < 8; d++)
+                    rv = ov_peel(rv->as.get_field_.struct_expr);
+                bool isv = pa && rv && rv->kind == EX_VAR &&
+                           (pa->kind == EX_VAR ? ov_is_v(g, pa->as.var.binding)
+                                               : (pa->kind == EX_GET_FIELD && ov_is_v_var(g, pa)));
                 /* P7 N: freeing a borrowed container frees what its
                  * container still holds. */
-                if (pa && pa->kind == EX_VAR && ov_is_v(g, pa->as.var.binding) &&
-                    !x->as.call_.fn_expr && ov_free_op_name(ov_fn_name(x->as.call_.fn_binding))) {
-                    ov_r2_report(pa, pa->as.var.binding->name ? pa->as.var.binding->name->name
+                if (isv && !x->as.call_.fn_expr &&
+                    ov_free_op_name(ov_fn_name(x->as.call_.fn_binding))) {
+                    ov_r2_report(pa, rv->as.var.binding->name ? rv->as.var.binding->name->name
                                                               : "this value",
                                  "freed (its container frees it)");
                     return false;
                 }
-                if (pa && pa->kind == EX_VAR && ov_is_v(g, pa->as.var.binding) &&
-                    ov_arg_lends_fn(x, i))
+                if (isv && ov_arg_lends_fn(x, i))
                     continue;
                 if (!ov_g_ok(g, a, false)) return false;
             }
@@ -3694,6 +3953,24 @@ static bool ov_tyvar_read_node(const Expr *x) {
     return p && p->kind == EX_CALL && ov_is_tyvar_read(p);
 }
 
+/* P7: the read call under a borrowed read `x` -- through what a counted
+ * place wraps one in, and the container field of a struct of containers
+ * read (ov_read_container) -- or NULL. */
+static const Expr *ov_read_call(const Expr *x) {
+    for (int guard = 0; x && guard < 16; guard++) {
+        const Expr *p = ov_peel_fn_arg(x);
+        if (!p) return NULL;
+        if (ov_counted_wrapper(p)) { x = p->as.do_.items[p->as.do_.n - 1]; continue; }
+        if (p->kind == EX_GET_FIELD && ov_cstruct_field_of(p)) {
+            x = ov_macro_value(p->as.get_field_.struct_expr);
+            continue;
+        }
+        if (ov_hoisted_field_read(p)) { x = ov_macro_value(ov_hoisted_field_read(p)); continue; }
+        return p->kind == EX_CALL ? p : NULL;
+    }
+    return NULL;
+}
+
 /* P7 N: is the value of `x` a borrowed read -- the read itself, or under
  * what a macro wraps one in: its `let` (map-get), a `do`, the counting
  * wrapper, or an identity call (tur-map-kcheck)? */
@@ -3718,9 +3995,29 @@ static bool ov_borrow_value(const Expr *x) {
 /* P7: the container argument of the read `x` (through what a macro wraps
  * one in, and map-get's typed identity), whatever the element type, or
  * NULL when `x` is not a read. */
+/* The value `x` stands for under what a macro wraps it in: its `let`
+ * (map-get's), a `do`'s last value. */
+static const Expr *ov_macro_value(const Expr *x) {
+    for (int guard = 0; x && guard < 16; guard++) {
+        const Expr *p = ov_peel_fn_arg(x);
+        if (!p) return NULL;
+        if (p->kind == EX_LET) x = p->as.let_.body;
+        else if (p->kind == EX_DO && !ov_counted_wrapper(p) && ov_do_value_items(p) > 0)
+            x = p->as.do_.items[ov_do_value_items(p) - 1];
+        else return x;
+    }
+    return x;
+}
+
 static const Expr *ov_read_arg_expr(const Expr *x) {
     const Expr *p = ov_peel_fn_arg(x);
     if (p && ov_counted_wrapper(p)) return ov_read_arg_expr(p->as.do_.items[p->as.do_.n - 1]);
+    /* P7: a container field of a read (ov_read_container), the read
+     * perhaps under its macro's `let` (map-get). */
+    if (p && p->kind == EX_GET_FIELD && ov_cstruct_field_of(p))
+        return ov_read_arg_expr(ov_macro_value(p->as.get_field_.struct_expr));
+    if (ov_hoisted_field_read(p))
+        return ov_read_arg_expr(ov_macro_value(ov_hoisted_field_read(p)));
     int ra = ov_call_read_arg(p);
     if (ra < 0) return NULL;
     const Expr *c = ov_peel(p->as.call_.args[ra]);
@@ -3807,8 +4104,8 @@ static bool ov_r2(const Expr *x, OvPos pos) {
             ov_r2_report(x, "this read", "returned, stored or passed where it may be kept");
             return false;
         }
-        const Expr *p = ov_peel_fn_arg(x);
-        for (uint32_t i = 0; i < p->as.call_.n_args; i++)
+        const Expr *p = ov_read_call(x);
+        for (uint32_t i = 0; p && i < p->as.call_.n_args; i++)
             if (!ov_r2(p->as.call_.args[i], OVP_FREE)) return false;
         return true;
     }
@@ -3859,6 +4156,13 @@ static bool ov_r2(const Expr *x, OvPos pos) {
         case EX_WHILE:
             return ov_r2(x->as.while_.cond, OVP_KEEP) &&
                    ov_r2(x->as.while_.body, OVP_FREE);
+        case EX_GET_FIELD:
+            /* P7: any other field of a read of a struct of containers is
+             * copied out of it (a container field is the read itself,
+             * above). */
+            if (ov_borrow_value(x->as.get_field_.struct_expr))
+                return ov_r2(x->as.get_field_.struct_expr, OVP_FREE);
+            break;
         case EX_LET:
         case EX_LETREC:
             for (uint32_t i = 0; i < x->as.let_.n; i++) {

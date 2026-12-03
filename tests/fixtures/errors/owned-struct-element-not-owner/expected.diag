@@ -1,0 +1,5 @@
+TUR-E0719
+field 2 of the struct it builds is not a container it can give up: it is a parameter, which the caller still owns
+a `let` holds one of its containers
+it is held by another container's element, which that container owns
+it is a borrowed read of a container's element, which that container owns

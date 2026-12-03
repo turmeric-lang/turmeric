@@ -7985,7 +7985,8 @@ static void emit_boxed_struct_payload_free(EmitCtx *ctx, Buf *body,
  * when nothing registered a type). */
 int elab_owned_glue_count(void);
 const Type *elab_owned_glue_type(int i);
-void emit_owned_glue_dispatch(EmitCtx *ctx, Buf *file) {
+bool elab_owned_glue_struct_field(int i, uint32_t fi, int64_t *desc);
+void emit_owned_glue_dispatch(EmitCtx *ctx, Buf *file, const char *dropw) {
     int n = elab_owned_glue_count();
     buf_puts(file, "static void __tur_owned_glue(int64_t id, int64_t w) {\n");
     if (n == 0) {
@@ -7997,14 +7998,31 @@ void emit_owned_glue_dispatch(EmitCtx *ctx, Buf *file) {
     int saved_indent = ctx->indent;
     g_vsp_free_reap_once = false;
     ctx->indent = 2;
-    for (int i = 0; i < n; i++) {
+    /* (the count is read each turn: a struct's container field may register
+     * the glue of its own elements as its descriptor is asked for) */
+    for (int i = 0; i < elab_owned_glue_count(); i++) {
         const Type *t = elab_owned_glue_type(i);
         if (!t) continue;
         Type rt = emit_resolve_type(ctx, *t);
         const char *cn = emit_type_c_name(ctx, rt);
         buf_printf(file, "    case %d: {\n", i);
         buf_printf(file, "        %s *__g = (%s *)(intptr_t)w;\n", cn, cn);
-        boxed_struct_payload_walk(ctx, file, NULL, rt, true, "__g->");
+        int64_t desc = 0;
+        if (elab_owned_glue_struct_field(i, 0, &desc)) {
+            /* P7: a struct of containers -- each container field dropped by
+             * its descriptor (tur-owned-drop-word); the caller frees the
+             * element box. */
+            const AdtDef *sd = rt.kind == TY_ADT ? rt.as.adt_.def : NULL;
+            for (uint32_t fi = 0; sd && elab_owned_glue_struct_field(i, fi, &desc); fi++) {
+                if (!desc || !dropw) continue;
+                char *mp = adt_field_member_path(sd, sd->ctors[0], fi);
+                buf_printf(file, "        (void)%s((int64_t)(intptr_t)__g->%s, INT64_C(%lld));\n",
+                           dropw, mp, (long long)desc);
+                free(mp);
+            }
+        } else {
+            boxed_struct_payload_walk(ctx, file, NULL, rt, true, "__g->");
+        }
         buf_puts(file, "        break;\n    }\n");
     }
     ctx->indent = saved_indent;

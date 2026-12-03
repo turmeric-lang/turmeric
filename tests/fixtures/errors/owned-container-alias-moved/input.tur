@@ -1,0 +1,25 @@
+;; owned-containers-plan P7 (--enable=owned-containers): moving a `let`
+;; alias of a container into another owner moves the local it aliases too,
+;; so a later use of that local is a use after the move -- before, it read
+;; the Vec the other owner had freed.  And an alias of a global's container
+;; is the global's: it cannot be moved into another owner.
+(def gv : (Vec int) (vec-of 1 2 3))
+
+(defn alias-moved [k : int] : int
+  (let [outer (vec-new)
+        a     (vec-of 1 2 3)
+        b     a]
+    (vec-push! outer b)
+    (vec-set! outer 0 (vec-of 7))
+    (vec-len a)))
+
+(defn global-alias [k : int] : int
+  (let [vv (vec-new)]
+    (let [w gv]
+      (vec-push! vv w))
+    (vec-len vv)))
+
+(defn main [] : int
+  (println (alias-moved 1))
+  (println (global-alias 1))
+  0)

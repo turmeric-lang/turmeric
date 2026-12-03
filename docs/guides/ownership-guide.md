@@ -279,6 +279,23 @@ so far:
   them -- a row lent to a function, or bound by your `let` -- is done.
   Two outer containers can no longer share one inner container; copy the
   values into a new one instead.
+- **A container of structs that hold containers owns those too.** A `Vec`,
+  `MutableMap` or `Map` of `(defstruct Row [n : int items : (Vec int)])` --
+  fields of containers, plain structs and scalars, at any depth -- frees each
+  row's containers with the row: when it is freed, when `vec-set!`,
+  `vec-drop-last!`, `mutmap-set!` or `mutmap-delete!` discards the row, and
+  with the last `Map` version holding it. A push moves the row in, so build
+  it over containers you own (fresh ones, or locals you then stop using) --
+  not over a parameter's or a global's, and not while a `let` still holds
+  one of its fields (TUR-E0719). A read borrows the row, and
+  `(. (vec-get rows i) items)` borrows the row's container: grow it in
+  place, bind it or lend it, but do not keep it, free it, or use it after
+  the row was replaced (TUR-E0720). Scalar and plain-struct fields of a read
+  are copies. A row with a closure field beside its containers is not owned
+  yet (it leaks, as it does without the flag).
+- **A `let` alias of a container moves its source.** `(let [b a] (vec-push!
+  outer b))` moves `a` too, so using `a` afterwards is TUR-E0005; an alias
+  of a global's container still belongs to the global (TUR-E0719).
 - **A `^mut` global struct may nest structs of containers** -- a game
   holding a player holding an inventory. Read a container through its path,
   `(vec-push! (. (. (. game player) inv) items) 5)`, and the rules above

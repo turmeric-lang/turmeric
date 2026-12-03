@@ -1,0 +1,80 @@
+;; owned-containers-plan P7 (--enable=owned-containers): a Vec whose
+;; elements are structs holding containers owns those containers.  Each
+;; element is a box of the Vec's own holding a copy of the struct; freeing
+;; the Vec, `vec-set!` and `vec-drop-last!` drop each container the struct
+;; holds through the program's glue for the struct, then the box.  A push
+;; moves the struct in (built here over owners, a local bound to one, a
+;; function that builds one over fresh containers, a consumed parameter),
+;; and a read borrows: a container field of the read borrows with it, any
+;; other field is copied out.  Before, every element's containers leaked.
+(defstruct P [x : int y : int])
+(defstruct Row [n : int items : (Vec int)])
+(defstruct Inner [k : int xs : (Vec int)])
+(defstruct Outer [n : int p : P inner : (Vec Inner) tags : (Map int int)
+                  grid : (Vec (Vec int))])
+
+;; A struct read lent whole to a function that reads it.
+(defn total [r : Row] : int
+  (+ (. r n) (vec-len (. r items))))
+
+;; A builder: its result owns the containers it was built over.
+(defn mk [k : int] : Row
+  (Row k (vec-of k k)))
+
+(defn mk-outer [n : int] : Outer
+  (let [o (Outer n (P n n) (vec-new) (map-assoc (map-new) n 1)
+                 (vec-of (vec-of 1 2) (vec-new)))]
+    o))
+
+;; A consumed parameter: its callers hand over an owner.
+(defn add [v : (Vec Inner) r : Inner] : nil
+  (vec-push! v r))
+
+;; A function whose value is a container field of a read is a read itself.
+(defn items-of [v : (Vec Row) i : int] : (Vec int)
+  (. (vec-get v i) items))
+
+(defn rows [k : int] : int
+  (let [v  (vec-new)
+        r  (Row 2 (vec-of 4 5))
+        xs (vec-of 7 8 9)]
+    (vec-push! v (Row 1 (vec-of 1 2 3)))
+    (vec-push! v r)
+    (vec-push! v (Row 3 xs))
+    (vec-push! v (mk k))
+    (vec-push! (. (vec-get v 0) items) 10)
+    (let [a (vec-len (. (vec-get v 0) items))
+          b (. (vec-get v 1) n)
+          c (total (vec-get v 2))
+          g (vec-get v 3)
+          d (vec-len (. g items))
+          e (vec-len (items-of v 2))]
+      (vec-set! v 1 (Row 9 (vec-new)))
+      (vec-drop-last! v)
+      (+ (* 10000 e) (+ (* 1000 a) (+ (* 100 b) (+ (* 10 c) d)))))))
+
+(defn nested [k : int] : int
+  (let [v  : (Vec Outer) (vec-new)
+        iv : (Vec Inner) (vec-new)
+        r  (Inner 2 (vec-of 1))]
+    (add iv (Inner 1 (vec-of 1 2)))
+    (add iv r)
+    (vec-push! v (Outer k (P 1 2) (vec-new) (map-new) (vec-new)))
+    (vec-push! v (mk-outer 3))
+    (add (. (vec-get v 0) inner) (Inner 9 (vec-of 9 9 9)))
+    (vec-push! (. (vec-get v 1) grid) (vec-of 5 5 5 5))
+    (let [o (vec-get v 1)
+          a (vec-len (. (vec-get (. (vec-get v 0) inner) 0) xs))
+          b (vec-len (vec-get (. o grid) 2))
+          c (. (. o p) x)
+          d (map-count (. o tags))]
+      (vec-set! v 0 (mk-outer 4))
+      (+ (* 1000 a) (+ (* 100 b) (+ (* 10 c) (+ d (vec-len iv))))))))
+
+(defn main [] : int
+  (let [^mut i 0]
+    (while (< i 3)
+      (println (rows i))
+      (println (nested i))
+      (set! i (+ i 1))))
+  0)
