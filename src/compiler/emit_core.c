@@ -9429,7 +9429,7 @@ static bool emit_src_is_pending_sum_box(const EmitCtx *ctx, const char *src) {
  * a sum, or a constructor has more than one field (no builder makes one), so
  * every other shape keeps the plain deref.  A null carrier is the zeroed
  * aggregate, which is None for an Option-shaped outer. */
-static bool emit_nested_sum_box_applies(EmitCtx *ctx, Type concrete_ty) {
+bool emit_nested_sum_box_applies(EmitCtx *ctx, Type concrete_ty) {
     Type rty = emit_resolve_type(ctx, concrete_ty);
     AdtDef *adt = NULL;
     Type args[16];

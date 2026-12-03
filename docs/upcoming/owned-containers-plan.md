@@ -1861,10 +1861,9 @@ Each phase lands with a leak-checked fixture for what it frees and an
      `owned_init` records every `let` initializer (the old `let_init` holds
      only calls), so the move reaches `a` (TUR-E0005 after) and the
      global's alias is refused (TUR-E0719). A `defn` parameter at the end
-     of the chain is consumed, as a pushed parameter is. Not yet:
-     `vec-pop!` of one hands its containers out but not the element's box
-     ([vec-set-pop-element-box-leak](../archive/vec-set-pop-element-box-leak.md)'s
-     limitation; `mutmap-take!` the same). Under `--interpret` a `MutableMap` of them
+     of the chain is consumed, as a pushed parameter is. A take of one
+     (`vec-pop!`, ...) hands out its containers, and frees the element's box
+     since 2026-12-03 (the takes bullet below). Under `--interpret` a `MutableMap` of them
      reads back wrong
      ([mutmap-any-value-tag-lost-in-interpreter](../reported/mutmap-any-value-tag-lost-in-interpreter.md)).
      Fixtures: `owned-struct-elements`, `owned-global-struct-elements`,
@@ -1899,6 +1898,32 @@ Each phase lands with a leak-checked fixture for what it frees and an
      Fixtures: `owned-closure-struct-elements` (leak-checked, the same
      output on all three engines and flag off), the closure case of
      `owned-mutmap-struct-elements`, `errors/owned-closure-struct-element-refused`.
+   - **A take frees the element's box** (built 2026-12-03). A by-value
+     element -- a struct, a scalar-payload sum, a glued sum -- is stored in
+     a box, and a take used to hand the caller the box with nothing to free
+     it: 16-24 bytes per `vec-pop!`, `vec-remove!`, `vec-replace!` or
+     `mutmap-take!`, the limitation
+     [vec-set-pop-element-box-leak](../archive/vec-set-pop-element-box-leak.md)
+     recorded. The carrier word `vec-pop!` (and a carrier instantiation of
+     the others) returns is now marked owned
+     (`emit_call_takes_boxed_elem`, keyed on the container argument's
+     element type, CE_BOX), so the readback that copies the element out
+     frees the box -- in a `let`, a generic wrapper's return, a field read
+     off `(:: (vec-pop! v) Pos)`, and an effect unit's operand hoist (whose
+     binder now takes the mark only when its readback did not consume it).
+     The other three free the box in their by-value specializations, once
+     the element is copied out: `vec-replace!` and `vec-remove!` thread
+     `tur-vec-elem-wide?` to the store or drop over the slot, `mutmap-take!`
+     `tur-wide-byval?` to `mutmap-delete-o!` (both 0 where the element is a
+     word, and under `--interpret`). A take also counts as a fresh owner of
+     a glued sum's payload box (`emit_init_owns_fresh_sum`). Flag off the
+     same frees apply; the container itself is still not dropped there. Not
+     yet: a sum nesting a sum, `(Option (Option int))`, whose box the owned
+     readback would read with a builder's layout, keeps the leak
+     ([take-of-nested-sum-element-box-leaks](../reported/take-of-nested-sum-element-box-leaks.md)).
+     Fixtures: `owned-take-element-box-freed` (leak-checked, the same output
+     on all three engines and flag off), `owned-mutmap-take-box-freed`
+     (leak-checked, compiled only).
    - **Sums of scalars** (built 2026-12-02): an `Option`, a `Result` or a
      `defdata` whose payloads are all scalars -- `(Option int)`,
      `(Result int cstr)`, `(defdata Shape (Circle [r : float]) ...)` -- is

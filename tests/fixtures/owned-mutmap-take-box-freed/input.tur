@@ -1,0 +1,40 @@
+;; owned-containers-plan P7: `mutmap-take!` of a by-value value hands the
+;; caller the value, and the box the map stored it in is freed once the
+;; value is copied out (before, each take leaked it):
+;;
+;;   pos  -- a struct value
+;;   opt  -- an (Option int) value, Some and None
+;;   wrap -- a generic wrapper over mutmap-take!
+
+(defstruct Pos [x : int y : int])
+
+(defn pos [k : int] : int
+  (let [m (:: (mutmap-new) (MutableMap int Pos))]
+    (mutmap-set! m 1 1 (Pos k 1))
+    (mutmap-set! m 2 2 (Pos 2 2))
+    (let [p (mutmap-take! m 1 1)
+          q (mutmap-take! m 2 2)]
+      (+ (. p x) (+ (. q y) (mutmap-len m))))))
+
+(defn opt [k : int] : int
+  (let [m (:: (mutmap-new) (MutableMap int (Option int)))]
+    (mutmap-set! m 1 1 (some k))
+    (mutmap-set! m 2 2 (none))
+    (let [a (mutmap-take! m 1 1)
+          b (mutmap-take! m 2 2)]
+      (+ (match a (Some x) x (None) 100)
+         (match b (Some x) x (None) 100)))))
+
+(defn gtake [V] [m : (MutableMap int V) key : int] : V
+  (mutmap-take! m key key))
+
+(defn wrap [k : int] : int
+  (let [m (:: (mutmap-new) (MutableMap int Pos))]
+    (mutmap-set! m 3 3 (Pos k 9))
+    (. (gtake m 3) y)))
+
+(defn main [] : int
+  (println (pos 5))
+  (println (opt 5))
+  (println (wrap 5))
+  0)

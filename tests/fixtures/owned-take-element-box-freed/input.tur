@@ -1,0 +1,124 @@
+;; owned-containers-plan P7: a take hands the caller the element, and the
+;; box the Vec stored a by-value element in is freed once the element is
+;; copied out.  Before, every take of a struct, an Option or a defdata
+;; element leaked that box (16-24 bytes a call):
+;;
+;;   pop     -- `vec-pop!` bound by a `let`
+;;   asc     -- a field read straight off `(:: (vec-pop! v) Pos)`
+;;   rem     -- `vec-remove!` of the first element, and of the last
+;;   rep     -- `vec-replace!`
+;;   move    -- a popped element pushed into another Vec
+;;   wrap    -- a generic wrapper returning `vec-pop!`
+;;   opt     -- `(Option int)` elements, Some and None
+;;   shp     -- a defdata of scalars
+;;   one     -- a one-field struct (boxed too)
+;;   gl      -- `(Option Pos)`, whose payload box the taker owns as well
+;;   eff     -- a take after a `perform` in a function that performs
+
+(defeffect Ask [] : int)
+(defstruct Pos [x : int y : int])
+(defstruct One [a : int])
+(defdata Shape (Circle [r : int]) (Sq [s : int]))
+
+(defn mk [k : int] : (Vec Pos)
+  (let [v (vec-new)]
+    (vec-push! v (Pos k 2))
+    (vec-push! v (Pos 3 k))
+    (vec-push! v (Pos 4 4))
+    v))
+
+(defn pop [k : int] : int
+  (let [v (mk k)
+        p (vec-pop! v)]
+    (+ (. p x) (. p y))))
+
+(defn asc [k : int] : int
+  (let [v (mk k)]
+    (. (:: (vec-pop! v) Pos) x)))
+
+(defn rem [k : int] : int
+  (let [v (mk k)
+        p (vec-remove! v 0)
+        q (vec-remove! v 1)]
+    (+ (. p x) (+ (. q y) (vec-len v)))))
+
+(defn rep [k : int] : int
+  (let [v (mk k)
+        p (vec-replace! v 1 (Pos 7 7))]
+    (+ (. p y) (. (vec-get v 1) x))))
+
+(defn move [k : int] : int
+  (let [v (mk k)
+        w (vec-new)]
+    (vec-push! w (vec-pop! v))
+    (. (vec-get w 0) x)))
+
+(defn gpop [A] [v : (Vec A)] : A (vec-pop! v))
+
+(defn wrap [k : int] : int
+  (let [v (mk k)
+        p (gpop v)]
+    (. p x)))
+
+(defn opt [k : int] : int
+  (let [v (vec-new)]
+    (vec-push! v (some k))
+    (vec-push! v (none))
+    (vec-push! v (some 9))
+    (let [a (vec-pop! v)
+          b (vec-remove! v 0)
+          c (vec-replace! v 0 (some 4))]
+      (+ (match a (Some x) x (None) 100)
+         (+ (match b (Some x) x (None) 100)
+            (match c (Some x) x (None) 100))))))
+
+(defn shp [k : int] : int
+  (let [v (vec-new)]
+    (vec-push! v (Circle k))
+    (vec-push! v (Sq 3))
+    (vec-push! v (Sq 5))
+    (let [a (vec-pop! v)
+          b (vec-remove! v 0)
+          c (vec-replace! v 0 (Circle 1))]
+      (+ (match a (Circle r) r (Sq s) (* 10 s))
+         (+ (match b (Circle r) r (Sq s) (* 10 s))
+            (match c (Circle r) r (Sq s) (* 10 s)))))))
+
+(defn one [k : int] : int
+  (let [v (vec-new)]
+    (vec-push! v (One k))
+    (vec-push! v (One 2))
+    (let [a (vec-pop! v)
+          b (vec-replace! v 0 (One 8))]
+      (+ (. a a) (. b a)))))
+
+(defn gl [k : int] : int
+  (let [v (vec-new)]
+    (vec-push! v (some (Pos k 1)))
+    (vec-push! v (none))
+    (vec-push! v (some (Pos 2 2)))
+    (let [a (vec-pop! v)
+          b (vec-remove! v 0)]
+      (+ (match a (Some p) (. p x) (None) 100)
+         (match b (Some p) (. p y) (None) 100)))))
+
+(defn eff [k : int] : int
+  (let [v (mk k)
+        a (perform (Ask))
+        p (vec-pop! v)
+        q (vec-remove! v 0)]
+    (+ a (+ (. p x) (. q y)))))
+
+(defn main [] : int
+  (println (pop 5))
+  (println (asc 5))
+  (println (rem 5))
+  (println (rep 5))
+  (println (move 5))
+  (println (wrap 5))
+  (println (opt 5))
+  (println (shp 5))
+  (println (one 5))
+  (println (gl 5))
+  (println (handle (eff 5) (Ask [] k) (resume k 100)))
+  0)

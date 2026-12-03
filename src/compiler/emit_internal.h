@@ -1609,6 +1609,9 @@ void emit_localvar_restore_ctype(const char *cname, char *prev);
  * the table's comment in emit_module.c. */
 void emit_owned_carrier_mark(const char *cname);
 bool emit_owned_carrier_is(const char *cname);
+/* Does a sum's owned carrier box nest a sum's builder box in its payload word
+ * (the readback the owned-carrier bridge then runs)?  emit_core.c. */
+bool emit_nested_sum_box_applies(EmitCtx *ctx, Type concrete_ty);
 void emit_owned_carrier_clear(const char *cname);
 bool emit_call_result_is_owned_carrier(EmitCtx *ctx, const Expr *e, const char *ret_ct);
 /* CE2: raw Vec slot-word temps (see emit_module.c). */

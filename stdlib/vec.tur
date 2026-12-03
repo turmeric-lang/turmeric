@@ -695,10 +695,10 @@
 ;;;
 ;;; The replace half of owned-containers-plan R2: a read borrows, so the way
 ;;; to KEEP an element is to take it out.  The old element's ownership moves
-;;; to the caller (nothing is freed); the new one is taken `^own`.  Like
-;;; vec-pop!, a wide by-value element comes back as its box pointer, which an
-;;; ascription deref-copies and then leaks -- the take is for closures and
-;;; single-word elements.  Panics when i is out of bounds.
+;;; to the caller; the new one is taken `^own`.  A by-value element (a struct,
+;;; an Option or a defdata, which the Vec stores in a box) comes back as the
+;;; element, and its box is freed once it is copied out.  Panics when i is out
+;;; of bounds.
 ;;;
 ;;; Parameters:
 ;;;   v   -- Vec[A] pointer
@@ -715,14 +715,17 @@
 ;;; Since: owned-containers-plan P3
 (defn vec-replace! [A] [v : (Vec A) i : int ^own val : A] : A
   (let [old (vec-get v i)]
-    (vec-set-o! v i val 0)
+    ;; A by-value element was copied out of its box just above, so the store
+    ;; frees the box (tur-vec-elem-wide? is 0 where A stays a word, and the
+    ;; caller's read of the word frees it).
+    (vec-set-o! v i val (tur-vec-elem-wide? v))
     old))
 ;;; vec-remove! -- remove the element at index i and hand it back.
 ;;;
 ;;; The take half of owned-containers-plan R2: the element's ownership moves
 ;;; to the caller, and the elements after it shift down one place.  As with
-;;; vec-pop!, a wide by-value element comes back as its box pointer.  Panics
-;;; when i is out of bounds.
+;;; vec-replace!, a by-value element comes back as the element and its box is
+;;; freed.  Panics when i is out of bounds.
 ;;;
 ;;; Parameters:
 ;;;   v -- Vec[A] pointer
@@ -739,11 +742,15 @@
 (defn vec-remove! [A] [v : (Vec A) i : int] : A
   (let [old (vec-get v i)
         n   (vec-len v)
+        w   (tur-vec-elem-wide? v)
         ^mut j i]
+    ;; A by-value element was copied out of its box just above, so the first
+    ;; store over slot i frees the box, or the drop does when i was the last
+    ;; slot (w is 0 where A stays a word; see vec-replace!).
     (while (< j (- n 1))
-      (vec-set-o! v j (vec-get v (+ j 1)) 0)
+      (vec-set-o! v j (vec-get v (+ j 1)) (if (= j i) w 0))
       (set! j (+ j 1)))
-    (vec-drop-last-o! v 0)
+    (vec-drop-last-o! v (if (= i (- n 1)) w 0))
     old))
 ;;; tur-owned-place-op -- internal (owned-containers-plan P6): the place table.
 ;;;

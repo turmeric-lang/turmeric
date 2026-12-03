@@ -150,7 +150,9 @@ so far:
   calling it after `v` dropped or replaced that element (`vec-free`,
   `vec-set!`, `vec-pop!`, ...) is TUR-E0720. To keep an element, take it out:
   `vec-pop!`, `vec-remove!` (by index) and `vec-replace!` (store a new one,
-  get the old one back) hand you its ownership.
+  get the old one back) hand you its ownership. A struct, `Option` or
+  `defdata` element comes back as the value, and the box the `Vec` kept it
+  in is freed once it is copied out (`mutmap-take!` likewise).
 - **`MutableMap`, `Map` and `Set` locals are dropped too**, under the same
   conditions as a `Vec`, when their keys are scalars (`int`, `cstr`,
   `float`, ...) and their values are scalars or closures.

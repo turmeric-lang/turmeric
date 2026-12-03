@@ -3911,11 +3911,15 @@ bool emit_call_owes_sum_drop(EmitCtx *ctx, const Expr *e) {
  * reach the inner's box and no drop is duplicated.  `unwrap-or` is not a
  * copying reader in this sense -- its None path returns the DEFAULT argument,
  * which may be a live binding -- and stays out. */
+static bool emit_call_takes_boxed_elem(EmitCtx *ctx, const Expr *e);
 static bool emit_init_owns_fresh_sum(EmitCtx *ctx, const Expr *init) {
     for (int depth = 0; depth < 8; depth++) {
         while (init && init->kind == EX_ASCRIBE) init = init->as.ascribe_.inner;
         if (!init || init->kind != EX_CALL) return false;
         if (emit_call_returns_fresh_sum_box(ctx, init)) return true;
+        /* A take of a boxed element (`vec-pop!`, ...) hands its payload over
+         * with it: the container no longer holds the element. */
+        if (emit_call_takes_boxed_elem(ctx, init)) return true;
         if (!call_dispatch_is_static(init) || init->as.call_.n_args < 1) return false;
         const Binding *fb = init->as.call_.fn_binding;
         const char *nm = (fb && fb->name) ? fb->name->name : NULL;
@@ -5691,12 +5695,21 @@ static char *emit_let_value(EmitCtx *ctx, Buf *body, const Expr *e) {
          * copies it into a by-value field frees it (emit_owned_carrier_is).
          * Left on the call's own temp, `(Game (err "no"))` leaked the box in
          * every unit with a `defeffect`. */
-        bool hoist_owns_box = emit_let_is_ctl_hoist(e) && iv &&
-                              emit_str_is_bare_ident(iv) && emit_owned_carrier_is(iv);
-        if (hoist_owns_box) emit_owned_carrier_clear(iv);
+        /* Unless the binding's own readback consumed the mark: a by-value
+         * binder copies the element out of the box and frees it there --
+         * `(. (:: (vec-pop! v) Pos) x)` hoisted. */
+        char *hoist_src = (emit_let_is_ctl_hoist(e) && iv &&
+                           emit_str_is_bare_ident(iv) && emit_owned_carrier_is(iv))
+            ? strdup(iv) : NULL;
         LetBindDecl d;
         iv = emit_let_binding_decl(ctx, body, e, i, bn, iv, &d);
-        if (hoist_owns_box) emit_owned_carrier_mark(bn);
+        if (hoist_src) {
+            if (emit_owned_carrier_is(hoist_src)) {
+                emit_owned_carrier_clear(hoist_src);
+                emit_owned_carrier_mark(bn);
+            }
+            free(hoist_src);
+        }
         if (d.plain && !body_has_return_or_throw) {
             if (let_binding_sum_box_freeable(ctx, e, i, &d)) {
                 sum_free_names = (char **)realloc(sum_free_names,
@@ -9145,7 +9158,49 @@ char *emit_glued_sum_box_word(EmitCtx *ctx, Type ft, const char *slot) {
  * the caller owns (inline-c-option-carrier-box-leaks, RM1)?  emit_value marks
  * its temp from this; the CPS emitter's cps->direct call asks the same of its
  * binder (emit_cps_ir.c). */
+/* A take hands the caller the element's box: `vec-pop!` returns the slot's
+ * word and shortens the Vec past it, and the carrier instantiations of
+ * `vec-remove!`, `vec-replace!` and `mutmap-take!` return the word the
+ * container no longer holds.  For a by-value element stored boxed (CE_BOX)
+ * that word is a malloc'd box nothing else frees, so the readback bridge
+ * that copies the element out frees it, as it frees an inline-C body's fresh
+ * Option box.  Keyed on the call's own resolved type, the element in the
+ * caller's frame: a type variable (a carrier body passing the box on)
+ * resolves to no box, so nothing is marked.  Their by-value specializations
+ * return the element itself and free the box in their bodies (stdlib
+ * vec.tur, mutmap.tur). */
+static bool emit_call_takes_boxed_elem(EmitCtx *ctx, const Expr *e) {
+    if (!e || e->kind != EX_CALL || e->as.call_.fn_expr || e->as.call_.ctor)
+        return false;
+    const Binding *fb = e->as.call_.fn_binding;
+    if (!fb || !fb->is_global || !fb->name || !fb->name->name) return false;
+    const char *n = fb->name->name;
+    if (strcmp(n, "vec-pop!") != 0 && strcmp(n, "vec-remove!") != 0 &&
+        strcmp(n, "vec-replace!") != 0 && strcmp(n, "mutmap-take!") != 0)
+        return false;
+    /* The element type, read off the container argument (its last type
+     * argument: a Vec's element, a MutableMap's value).  The call's own type
+     * is no help inside a generic wrapper's specialization, where it is
+     * already lowered to the carrier `int`. */
+    if (e->as.call_.n_args < 1 || !e->as.call_.args[0]) return false;
+    Type ct = emit_resolve_type(ctx, e->as.call_.args[0]->type);
+    AdtDef *cd = NULL;
+    Type ca[16];
+    uint8_t cn = 0;
+    if (!type_extract_adt_app(&ct, &cd, ca, &cn) || !cd || cn < 1) return false;
+    Type t = emit_resolve_type(ctx, ca[cn - 1]);
+    if (t.kind == TY_TYVAR || type_is_heap_struct(t) || type_is_heap_adt(t))
+        return false;
+    /* A sum nesting a sum: the owned bridge reads that as a builder's box,
+     * whose payload word is the inner box, but an element box holds the
+     * by-value layout.  Left unmarked (its box leaks, as before). */
+    if (emit_nested_sum_box_applies(ctx, t)) return false;
+    return container_elem_form(t) == CE_BOX;
+}
+
 bool emit_call_result_is_owned_carrier(EmitCtx *ctx, const Expr *e, const char *ret_ct) {
+    if (ret_ct && strcmp(ret_ct, "int64_t") == 0 && emit_call_takes_boxed_elem(ctx, e))
+        return true;
     if (ret_ct && strcmp(ret_ct, "int64_t") == 0 &&
         e->kind == EX_CALL && e->as.call_.fn_binding &&
         e->as.call_.fn_binding->body_is_inline_c &&
@@ -20564,8 +20619,26 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                      * the receiver's concrete monomorph pointer and deref (above). */
                     const char *recv_cn = emit_type_c_name(ctx,
                         emit_resolve_type(ctx, e->as.get_field_.struct_expr->type));
-                    buf_printf(&hb, "(%s)((%s *)(intptr_t)(%s))->%s",
-                               cty, recv_cn, sv, mp);
+                    if (!gf_lvalue && cty && emit_str_is_bare_ident(sv) &&
+                        emit_owned_carrier_is(sv)) {
+                        /* A box the receiver's call handed over (a take of a
+                         * boxed element, `(. (:: (vec-pop! v) Pos) x)`): read
+                         * the field out, then free the box, as the readback
+                         * bridge frees one it copies. */
+                        char *ft = fresh_tmp(ctx);
+                        indent_buf(body, ctx->indent);
+                        buf_printf(body, "%s %s = ((%s *)(intptr_t)(%s))->%s;\n",
+                                   cty, ft, recv_cn, sv, mp);
+                        indent_buf(body, ctx->indent);
+                        buf_printf(body, "if (%s) free((void *)(intptr_t)(%s));\n",
+                                   sv, sv);
+                        emit_owned_carrier_clear(sv);
+                        buf_printf(&hb, "%s", ft);
+                        free(ft);
+                    } else {
+                        buf_printf(&hb, "(%s)((%s *)(intptr_t)(%s))->%s",
+                                   cty, recv_cn, sv, mp);
+                    }
                 } else if (adt_recv_byvalue) {
                     /* CONV-S1: by-value receiver -- read the field directly off the
                      * aggregate, no carrier pointer deref.  Gated by

@@ -419,7 +419,9 @@
 ;;; The take operation of owned-containers-plan R2: under
 ;;; `--enable=owned-containers` a closure read with mutmap-get is a borrow the
 ;;; map still owns, and mutmap-take! is how a caller keeps one.  The map no
-;;; longer holds the value, so its own drop does not release it.
+;;; longer holds the value, so its own drop does not release it.  A by-value
+;;; value (a struct, which the map stores in a box) comes back as the value,
+;;; and its box is freed once it is copied out.
 ;;;
 ;;; Parameters:
 ;;;   m   -- MutableMap[K V]
@@ -437,7 +439,13 @@
 
 (defn mutmap-take! [K V] [m : (MutableMap K V) h : int key : K] : V
   (let [v (mutmap-get m h key)]
-    (do (mutmap-delete! m h key)
+    ;; A by-value value was copied out of its box just above, so the delete
+    ;; frees the box.  tur-wide-byval? is 0 where V stays a word (the caller's
+    ;; read of the word frees it) and under --interpret, which has no
+    ;; mutmap-delete-o!.
+    (do (if (= (tur-wide-byval? (& v)) 0)
+          (mutmap-delete! m h key)
+          (mutmap-delete-o! m h key 2))
         v)))
 ;;; mutmap-cap -- slot-array capacity (number of probe slots, a power of two).
 ;;;
