@@ -1,0 +1,73 @@
+;; A struct that owns its closures (a move-only struct, its constructor
+;; handed a fresh lambda) and is handed whole to a function is moved -- and
+;; the callee frees none of its parameter's closures.  When every move is
+;; such a hand-off, to a function whose result is a scalar, the `let` is
+;; still the closures' only owner: it frees them at scope exit unless a
+;; callee keeps the struct (the escape walk, nonretain_fnfield_param_mask).
+;; Before, every call below leaked the closure env.  A callee that stores
+;; the struct, or returns it, keeps it: the closure stays callable.
+(defeffect Ask [] : int)
+(defstruct Only [g : (fn [int] int)])
+(defstruct Two [g : (fn [int] int) n : int])
+
+(defn zero [x : int] : int 0)
+(def ^mut kept : Only (Only zero))
+(def ^mut kv : (Vec Only) (vec-new))
+
+;; only read
+(defn use1 [o : Only] : int ((. o g) 3))
+(defn two [o : Only n : int] : int (+ n ((. o g) n)))
+(defn via-let [o : Only] : int (let [p o] ((. p g) 1)))
+(defn lp [o : Only n : int acc : int] : int
+  (if (= n 0) acc (let [v ((. o g) n)] (lp o (- n 1) (+ acc v)))))
+(defn lp2 [o : Two n : int acc : int] : int
+  (if (= n 0) acc (let [v ((. o g) (. o n))] (lp2 o (- n 1) (+ acc v)))))
+;; kept
+(defn keep! [o : Only] : int (do (set! kept o) 1))
+(defn push [o : Only] : int (do (vec-push! kv o) 1))
+(defn idd [o : Only] : Only o)
+
+(defn t1 [k : int] : int (let [o (Only (fn [x : int] : int (+ x k)))] (use1 o)))
+(defn t2 [k : int] : int (let [o (Only (fn [x : int] : int (+ x k)))] (+ 1 (use1 o))))
+(defn t3 [k : int] : int
+  (let [o (Only (fn [x : int] : int (+ x k)))
+        r (use1 o)]
+    r))
+(defn t4 [k : int] : int (let [o (Only (fn [x : int] : int (+ x k)))] (two o 5)))
+(defn t5 [k : int] : int (let [o (Only (fn [x : int] : int (+ x k)))] (via-let o)))
+(defn t6 [k : int c : bool] : int
+  (let [o (Only (fn [x : int] : int (+ x k)))] (if c (two o 1) 0)))
+(defn t7 [k : int] : int (let [o (Only (fn [x : int] : int (+ x k)))] (lp o 3 0)))
+(defn t8 [k : int] : int (let [o (Two (fn [x : int] : int (* x k)) 2)] (lp2 o 4 0)))
+(defn t9 [k : int] : int
+  (let [o (Only (fn [x : int] : int (+ x k)))
+        a (perform (Ask))]
+    (+ a (lp o 2 0))))
+
+(defn k1 [k : int] : int (let [o (Only (fn [x : int] : int (+ x k)))] (keep! o)))
+(defn k2 [k : int] : int (let [o (Only (fn [x : int] : int (+ x k)))] (push o)))
+(defn k3 [k : int] : int
+  (let [o (Only (fn [x : int] : int (+ x k)))
+        p (idd o)]
+    ((. p g) 1)))
+
+(defn main [] : int
+  (let [^mut i 0]
+    (while (< i 2)
+      (println (t1 i))
+      (println (t2 i))
+      (println (t3 i))
+      (println (t4 i))
+      (println (t5 i))
+      (println (t6 i true))
+      (println (t6 i false))
+      (println (t7 i))
+      (println (t8 i))
+      (println (handle (t9 i) (Ask [] k) (resume k 100)))
+      (set! i (+ i 1))))
+  (println (k1 7))
+  (println ((. kept g) 10))
+  (println (k2 8))
+  (println ((. (vec-get kv 0) g) 10))
+  (println (k3 9))
+  0)

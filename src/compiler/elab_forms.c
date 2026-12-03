@@ -665,6 +665,77 @@ static bool fnfield_local_leaves_scope(const Expr *body, const Binding *b) {
     return fnfield_value_carries(body, b, 0) || fnfield_return_carries(body, b);
 }
 
+/* fnfield-moved-struct-lent-to-reader-leaks: is every by-value use of the
+ * move-only struct `b` in `x` either a field read or a whole argument of a
+ * statically dispatched call (not a constructor) whose result is a scalar?  Then a move of `b` was
+ * only ever a hand-off to a callee, which frees none of its parameter's
+ * closures; whether that callee keeps the struct is the escape walk's
+ * question (fnfield_struct_escapes reads nonretain_fnfield_param_mask), so
+ * the binder can stay the owner.  Anything else -- a `let` of `b`, a
+ * constructor argument, a capture, a `defer`, inline C, `set!` -- answers
+ * no: a move there hands the closures to a new owner. */
+static bool fnfield_moves_are_call_args(const Expr *x, const Binding *b);
+static bool fnfield_moves_visit(const Expr *c, void *ud) {
+    return !fnfield_moves_are_call_args(c, (const Binding *)ud);
+}
+static bool fnfield_moves_are_call_args(const Expr *x, const Binding *b) {
+    if (!x) return true;
+    switch (x->kind) {
+        case EX_VAR:
+            return x->as.var.binding != b;
+        case EX_GET_FIELD: {
+            const Expr *se = x->as.get_field_.struct_expr;
+            while (se && se->kind == EX_ASCRIBE) se = se->as.ascribe_.inner;
+            if (se && se->kind == EX_VAR && se->as.var.binding == b) return true;
+            break;
+        }
+        case EX_CALL:
+            if (!x->as.call_.fn_expr && !x->as.call_.ctor && x->as.call_.fn_binding &&
+                call_dispatch_is_static(x)) {
+                for (uint32_t i = 0; i < x->as.call_.n_args; i++) {
+                    const Expr *a = x->as.call_.args[i];
+                    while (a && a->kind == EX_ASCRIBE) a = a->as.ascribe_.inner;
+                    /* ...and whose result cannot hand it back: `(idd o)`
+                     * returning its parameter would give the closures to
+                     * the result's binder too. */
+                    if (a && a->kind == EX_VAR && a->as.var.binding == b) {
+                        if (fnfield_result_can_carry(x->type)) return false;
+                        continue;
+                    }
+                    if (!fnfield_moves_are_call_args(a, b)) return false;
+                }
+                return fnfield_moves_are_call_args(x->as.call_.dict_arg, b);
+            }
+            break;
+        case EX_CLOSURE: {
+            const struct Closure *c = x->as.closure_.closure;
+            if (!c) return false;
+            for (uint32_t i = 0; i < c->n_captures; i++)
+                if (c->captures[i] == b) return false;
+            break;
+        }
+        case EX_FN_DEF: {
+            const struct Closure *c = x->as.fn_def_.fn ? x->as.fn_def_.fn->closure : NULL;
+            if (c)
+                for (uint32_t i = 0; i < c->n_captures; i++)
+                    if (c->captures[i] == b) return false;
+            break;
+        }
+        case EX_DEFER:
+            for (uint8_t i = 0; i < x->as.defer_.n_captures; i++)
+                if (x->as.defer_.captures[i] == b) return false;
+            break;
+        case EX_INLINE_C:
+            return false;
+        case EX_SET:
+            if (x->as.set_.target == b) return false;
+            break;
+        default:
+            break;
+    }
+    return !cps_visit_children(x, fnfield_moves_visit, (void *)b);
+}
+
 /* fnfield-struct-binder-frees-borrowed-closure: does `e` produce a struct whose
  * boxed closure fields belong to whoever binds it?
  *
@@ -5806,8 +5877,20 @@ Expr *elab_let(Elab *e, const Form *call) {
             fnfield_scope->as.let_.body = body;
         }
         bool guards_ok = false;
-        if (!(binding_moved_during_init[k] || binds[k].binding->is_moved ||
-              is_binding_consumed(body, binds[k].binding)) &&
+        /* fnfield-moved-struct-lent-to-reader-leaks: a move-only struct
+         * handed whole to a function is moved, but the callee frees none of
+         * its closures -- so when every move is such a hand-off the binder
+         * is still their only owner, and the escape walk below decides
+         * whether a callee keeps them. */
+        bool moved_k = binding_moved_during_init[k] || binds[k].binding->is_moved;
+        if (moved_k && fnfield_scope && elab_type_owns_boxed_fnfield(binds[k].binding->type)) {
+            bool calls_only = fnfield_moves_are_call_args(body, binds[k].binding);
+            for (uint32_t j = 0; calls_only && j < n_binds; j++)
+                if (j != k && !fnfield_moves_are_call_args(binds[j].init, binds[k].binding))
+                    calls_only = false;
+            if (calls_only) moved_k = false;
+        }
+        if (!(moved_k || is_binding_consumed(body, binds[k].binding)) &&
             !fnfield_local_leaves_scope(body, binds[k].binding)) {
             const CtorDef *ctor = ad->ctors[0];
             for (uint32_t fi = 0; fi < ctor->n_fields; fi++) {
