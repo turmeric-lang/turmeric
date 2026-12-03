@@ -290,6 +290,7 @@ static bool ov_def_reaches_container(const AdtDef *def) {
  * but a sum place (OV_CSUM_PLACE) frees it, so a `set!` of a global that is
  * no place would leak it, and TUR-E0722 refuses it. */
 static bool ov_csum_type_closure(const Type *ft);
+static bool ov_csum_type_cstruct(const Type *ft);
 static bool ov_reaches_sum_closure_t(const Type *t, bool in_sum, const AdtDef **path,
                                      int depth);
 static bool ov_reaches_sum_closure_d(const AdtDef *def, const Type *args, uint8_t n,
@@ -716,9 +717,17 @@ static bool ov_is_v_var(const OvWalk *w, const Expr *x) {
         uint32_t n = ov_sv_chain(w, x, p);
         return n == w->spath_n && memcmp(p, w->spath, n) == 0;
     }
-    if (x->kind == EX_GET_FIELD)
+    if (x->kind == EX_GET_FIELD) {
+        /* P7: a container field of a by-value struct of containers that is
+         * the handle (a carrier sum's binder, or a parameter of one) is the
+         * container the handle holds. */
+        const Expr *se = ov_peel(x->as.get_field_.struct_expr);
+        if (se && se->kind == EX_VAR && ov_is_v(w, se->as.var.binding) &&
+            ov_csum_type_cstruct(&se->as.var.binding->type) && ov_is_container(&x->type))
+            return true;
         return ov_is_sv_var(w, x->as.get_field_.struct_expr) &&
                x->as.get_field_.field_idx == w->sfield;
+    }
     if (x->kind != EX_CALL || x->as.call_.fn_expr || x->as.call_.ctor ||
         !call_dispatch_is_static(x))
         return false;
@@ -915,6 +924,15 @@ static bool ov_ok(OvWalk *w, const Expr *x, bool value_free) {
             if (w->sv && x->as.var.binding == w->sv) return value_free;
             return !ov_is_v(w, x->as.var.binding) || value_free;
         case EX_GET_FIELD:
+            {
+                /* P7: a field of a carrier sum's binder of a struct of
+                 * containers (ov_csum_binder), or of such a parameter: a
+                 * container is the handle, a plain field a value of its own. */
+                const Expr *se = ov_peel(x->as.get_field_.struct_expr);
+                const Binding *sb = (se && se->kind == EX_VAR) ? se->as.var.binding : NULL;
+                if (sb && ov_is_v(w, sb) && ov_csum_type_cstruct(&sb->type))
+                    return !ov_is_container(&x->type) || value_free;
+            }
             if (w->spath_n) {
                 /* P7 S4: the handle at its path, or a nested part holding it
                  * read out whole, is kept unless its value is discarded; any
@@ -1357,7 +1375,10 @@ static bool ov_param_candidate(const Binding *p) {
     if (!p) return false;
     return ov_is_container(&p->type) || ov_glued_sum(&p->type) ||
            ov_sum_over_tyvars(&p->type) || p->type.kind == TY_TYVAR ||
-           ov_optc_inner(&p->type, NULL) || ov_csum_def(&p->type);
+           ov_optc_inner(&p->type, NULL) || ov_csum_def(&p->type) ||
+           /* a by-value struct of containers: a carrier sum's binder of one
+            * is handed to it whole (ov_csum_binder) */
+           ov_csum_type_cstruct(&p->type);
 }
 
 static bool owned_infer_returns_fresh_fn(const Binding *b, const Expr *body);
@@ -4156,10 +4177,11 @@ bool elab_owned_check_container_global_set(const Binding *b, Span at) {
         diag_emit_with_code(DIAG_ERROR, at, TUR_E0722_CONTAINER_GLOBAL_REASSIGNED,
                             "'%s' is a global whose value holds a container inside a "
                             "sum that a `set!` does not free yet (a defdata that is "
-                            "recursive or also holds a struct that owns something, a "
-                            "generic one that does not flow by value, or one in a "
-                            "`^thread-local` global that holds a container its "
-                            "thread's exit cannot free -- in a struct field too), "
+                            "recursive or also holds a struct that owns something "
+                            "besides containers, a generic one that does not flow by "
+                            "value, or one in a `^thread-local` global that holds a "
+                            "container its thread's exit cannot free, such as one in a "
+                            "struct -- in a struct field too), "
                             "and a `set!` would leak the one it "
                             "replaces (owned-containers-plan P7); for now change the "
                             "container in place, through a `match` on the global",
@@ -4194,7 +4216,7 @@ bool elab_owned_check_container_global_set(const Binding *b, Span at) {
                    : "it is a struct with a field that holds something a `set!` "
                      "does not free yet (a sum that carries a container or a "
                      "closure and is recursive or also holds a struct that owns "
-                     "something; "
+                     "something besides containers; "
                      "two boxed structs in one constructor; or a nested struct "
                      "that holds an rc handle)")
         : ov_container_place_kind(b) == OC_NONE
@@ -6190,6 +6212,39 @@ static bool ov_csum_type_plain_struct(const Type *ft) {
            d->n_type_params == 0 && ov_owns_nothing(*ft, 0);
 }
 
+/* P7: `ft` is a struct of containers -- a by-value struct (one constructor,
+ * not `:heap` or opaque, not generic) whose fields are plain values, plain
+ * structs and containers, at least one (`(Game items score)`).  A sum's
+ * constructor holds it inline or in a box of its own (ov_csum_field_boxed)
+ * as it holds a plain struct; the sum place frees its containers through a
+ * `match` binder of it, each read by its field (its leaves,
+ * ov_struct_leaves), and then the box.  A `match` binder of it is a copy
+ * that shares those containers: R2 takes it for the place in the arm, and a
+ * field of it for the place's container (ov_cstruct_alias_read). */
+static bool ov_csum_type_cstruct(const Type *ft) {
+    const AdtDef *d = ov_byval_struct(ft);
+    if (!d) return false;
+    const CtorDef *c = d->ctors[0];
+    bool any = false;
+    for (uint32_t fi = 0; fi < c->n_fields; fi++) {
+        const CtorField *f = &c->fields[fi];
+        if (!f->name || f->drop_inner_def || f->erased_adt) return false;
+        if (!f->full_type) {
+            if (ov_scalar_kind(f->kind)) continue;
+            return false;
+        }
+        const Type *t = f->full_type;
+        if (ov_scalar_kind(t->kind) || ov_csum_type_plain_struct(t)) continue;
+        OvKind k;
+        if (ov_struct_field_container(d, fi, &k) && k != OC_NONE) {
+            any = true;
+            continue;
+        }
+        return false;
+    }
+    return any;
+}
+
 /* Argument `i` of the constructor call `call` fills a container field: its
  * own type says (the field's may be a type parameter, `(Ok x)`'s). */
 static bool ov_csum_arg_container(const Expr *call, uint32_t i) {
@@ -6231,7 +6286,8 @@ static const AdtDef *ov_csum_head(const Type *t, Type *args, uint8_t *n) {
         return NULL;
     if (strcmp(def->name, "Result") == 0) return def;
     if (strcmp(def->name, "Option") == 0)
-        return (*n == 1 && ov_csum_type_closure(&args[0])) ? def : NULL;
+        return (*n == 1 && (ov_csum_type_closure(&args[0]) || ov_csum_type_cstruct(&args[0])))
+                   ? def : NULL;
     return adt_app_is_byvalue_product(*t) ? def : NULL;
 }
 
@@ -6283,7 +6339,8 @@ static const AdtDef *ov_csum_def(const Type *t) {
             if (f->drop_inner_def) return NULL;
             Type ft = ov_csum_field_type(t, c, fi);
             bool scalar = ov_scalar_kind(ft.kind);
-            bool owner = !scalar && ov_csum_type_owner(&ft);
+            /* (a struct of containers owns them: ov_csum_type_cstruct) */
+            bool owner = !scalar && (ov_csum_type_owner(&ft) || ov_csum_type_cstruct(&ft));
             /* A plain struct -- inline, or a box the place frees -- except
              * an Option's or a Result's pointer box, which a local's drop
              * frees too (boxed_struct_payload_walk). */
@@ -6303,7 +6360,7 @@ static const AdtDef *ov_csum_def(const Type *t) {
  * carrier; a generic monomorph boxes a struct wider than a word
  * (adt_field_is_wide_box); a non-generic by-value defdata holds it inline. */
 static bool ov_csum_field_boxed(const Type *t, const AdtDef *def, const Type *ft) {
-    if (!ov_csum_type_plain_struct(ft)) return false;
+    if (!ov_csum_type_plain_struct(ft) && !ov_csum_type_cstruct(ft)) return false;
     if (ov_csum_is_node(t) || adt_field_is_ros_pointer_box(def, ft)) return true;
     if (t->kind == TY_ADT) return false;
     return adt_field_is_wide_box(def, ft);
@@ -6320,7 +6377,9 @@ static bool ov_csum_exit_ok(const Type *t) {
         const CtorDef *c = def->ctors[ci];
         for (uint32_t fi = 0; fi < c->n_fields; fi++) {
             Type ft = ov_csum_field_type(t, c, fi);
-            bool ok = !ov_csum_type_container(&ft) || ov_container_desc(&ft, 0) != 0;
+            /* (a struct of containers has no exit free yet) */
+            bool ok = (!ov_csum_type_container(&ft) || ov_container_desc(&ft, 0) != 0) &&
+                      !ov_csum_type_cstruct(&ft);
             free_struct_app_type(ft);
             if (!ok) return false;
         }
@@ -6366,7 +6425,8 @@ int64_t owned_csum_exit_desc(const Type *t, uint32_t ci, uint32_t fi) {
 /* A `match` binder of a carrier sum's container or closure field. */
 static bool ov_csum_binder(const Binding *b) {
     if (!b) return false;
-    if (ov_csum_type_closure(&b->type)) return true;
+    /* (a struct of containers: a copy that shares them) */
+    if (ov_csum_type_closure(&b->type) || ov_csum_type_cstruct(&b->type)) return true;
     OvKind k;
     bool cl;
     return ov_drop_eligible(&b->type, &k, &cl) && k != OC_NONE;
@@ -6389,11 +6449,34 @@ static bool ov_csum_arg_fresh_fn(const Expr *a, const Expr *lt) {
     return ov_fresh_fn(ov_csum_arg_value(a, lt), 0);
 }
 
+/* ...a struct of containers (ov_csum_type_cstruct). */
+static bool ov_csum_arg_cstruct(const Expr *call, uint32_t i) {
+    return i < call->as.call_.n_args && call->as.call_.args[i] &&
+           ov_csum_type_cstruct(&call->as.call_.args[i]->type);
+}
+
+/* ...a struct of containers built here over fresh ones, or by a call of a
+ * function that builds it so (ov_infer_rebuild, from no parameter). */
+static bool ov_csum_arg_cstruct_fresh(const Expr *call, uint32_t i, const Expr *lt) {
+    const Expr *a = call->as.call_.args[i];
+    const AdtDef *sd = ov_byval_struct(&a->type);
+    const Expr *v = ov_csum_arg_value(a, lt);
+    if (ov_struct_ctor_fresh(sd, v)) return true;
+    const Expr *c = ov_peel(v);
+    const Binding *fb = (c && c->kind == EX_CALL && !c->as.call_.ctor &&
+                         !c->as.call_.fn_expr && call_dispatch_is_static(c))
+                            ? c->as.call_.fn_binding : NULL;
+    return fb && fb->owned_rebuilds && fb->owned_rebuild_param == 0 &&
+           c->type.kind == TY_ADT && c->type.as.adt_.def == sd;
+}
+
 static bool ov_csum_ctor_fresh(const Expr *c, const Expr *lt) {
     const CtorDef *cd = c->as.call_.ctor;
     if (!cd) return false;
     for (uint32_t i = 0; i < c->as.call_.n_args && i < cd->n_fields; i++) {
         if (ov_csum_arg_container(c, i) && !ov_csum_arg_fresh(c->as.call_.args[i], lt))
+            return false;
+        if (ov_csum_arg_cstruct(c, i) && !ov_csum_arg_cstruct_fresh(c, i, lt))
             return false;
         if (ov_csum_arg_closure(c, i) && !ov_csum_arg_fresh_fn(c->as.call_.args[i], lt))
             return false;
@@ -6422,6 +6505,8 @@ static bool ov_csum_let_fresh(const Expr *x, int d) {
     const CtorDef *cd = tail->as.call_.ctor;
     for (uint32_t i = 0; i < tail->as.call_.n_args && i < cd->n_fields; i++) {
         if (ov_csum_arg_closure(tail, i) && !ov_csum_arg_fresh_fn(tail->as.call_.args[i], lt))
+            return false;
+        if (ov_csum_arg_cstruct(tail, i) && !ov_csum_arg_cstruct_fresh(tail, i, lt))
             return false;
         if (!ov_csum_arg_container(tail, i)) continue;
         const Expr *a = tail->as.call_.args[i];
@@ -6556,6 +6641,51 @@ static int ov_csum_value_kind(const Expr *value, const Expr **locs, uint32_t *nl
         if (*nl == 16) return -1;
         locs[(*nl)++] = x;
     }
+    /* A struct of containers: its constructor, written here, whose
+     * containers are fresh or locals (moved) -- the interpreter binds each
+     * constructor's arguments in a `let` of its own. */
+    for (uint32_t i = 0; i < c->as.call_.n_args && i < cd->n_fields; i++) {
+        if (!ov_csum_arg_cstruct(c, i) || ov_csum_arg_cstruct_fresh(c, i, lt)) continue;
+        const AdtDef *sd = ov_byval_struct(&c->as.call_.args[i]->type);
+        const Expr *sc = ov_peel(ov_csum_arg_value(c->as.call_.args[i], lt));
+        const Expr *slt = NULL;
+        if (sc && sc->kind == EX_LET) {
+            slt = sc;
+            sc = ov_peel(sc->as.let_.body);
+        }
+        if (!sc || sc->kind != EX_CALL || !sc->as.call_.ctor || sc->type.kind != TY_ADT ||
+            sc->type.as.adt_.def != sd || sc->as.call_.n_args != sd->ctors[0]->n_fields) {
+            *why = "its struct of containers is not built there, by its constructor, over "
+                   "fresh containers or locals";
+            return -1;
+        }
+        for (uint32_t k = 0; k < sc->as.call_.n_args; k++) {
+            OvKind kk;
+            if (!ov_struct_field_container(sd, k, &kk)) continue;
+            if (ov_csum_arg_fresh(sc->as.call_.args[k], slt)) continue;
+            const Expr *x = ov_peel(sc->as.call_.args[k]);
+            for (uint32_t j = 0; slt && x && x->kind == EX_VAR && j < slt->as.let_.n; j++)
+                if (slt->as.let_.bindings[j].binding == x->as.var.binding) {
+                    x = ov_peel(slt->as.let_.bindings[j].init);
+                    break;
+                }
+            for (uint32_t j = 0; lt && x && x->kind == EX_VAR && j < lt->as.let_.n; j++)
+                if (lt->as.let_.bindings[j].binding == x->as.var.binding) {
+                    x = ov_peel(lt->as.let_.bindings[j].init);
+                    break;
+                }
+            if (x && x->kind != EX_VAR && ov_fresh(x, 0)) continue;
+            const char *w = ov_csum_local_why(x);
+            if (w) { *why = w; return -1; }
+            for (uint32_t j = 0; j < *nl; j++)
+                if (locs[j]->as.var.binding == x->as.var.binding) {
+                    *why = "it holds one local's container twice";
+                    return -1;
+                }
+            if (*nl == 16) return -1;
+            locs[(*nl)++] = x;
+        }
+    }
     return 1;
 }
 
@@ -6624,6 +6754,55 @@ static Form *ov_csum_free_named(Elab *e, const Type *t, const char *old, int64_t
                                    form_sym(a, sp, intern_cstr(e->st, nm)),
                                    form_int(a, sp, 1) };
                 body[nbody++] = form_list(a, sp, rep_i, 4);
+                continue;
+            }
+            if (ov_csum_type_cstruct(&fty)) {
+                /* a struct of containers: each container, read through the
+                 * binder (a copy of the struct, sharing them), freed by its
+                 * type's free --
+                 *   (let [__ov_csl_FI_LI (. __ov_cs_FI f)] FREE(__ov_csl_FI_LI))
+                 * -- then its box, when it has one, as a plain struct's */
+                const AdtDef *sd = ov_byval_struct(&fty);
+                char *nm = (char *)arena_alloc(a, 24);
+                snprintf(nm, 24, "__ov_cs_%u", fi);
+                const Symbol *bsym = intern_cstr(e->st, nm);
+                pat[fi + 1] = form_sym(a, sp, (Symbol *)bsym);
+                OvLeaf ls[OV_MAX_LEAVES];
+                uint32_t nls = ov_struct_leaves(sd, ls);
+                Form **sub = (Form **)arena_alloc(a, (nls + 3) * sizeof(Form *));
+                uint32_t nsub = 0;
+                sub[nsub++] = form_sym(a, sp, intern_cstr(e->st, "do"));
+                for (uint32_t li = 0; li < nls; li++) {
+                    if (!ls[li].type || ls[li].cl || ls[li].opt || ls[li].csum) continue;
+                    char *ln = (char *)arena_alloc(a, 32);
+                    snprintf(ln, 32, "__ov_csl_%u_%u", fi, li);
+                    OvKind k = OC_NONE;
+                    bool lcl = false;
+                    (void)ov_drop_eligible(ls[li].type, &k, &lcl);
+                    Form *lb_i[2] = { form_sym(a, sp, intern_cstr(e->st, ln)),
+                                      ov_leaf_form(e, sd, &ls[li], bsym, sp) };
+                    Form *let_i[3] = {
+                        form_sym(a, sp, intern_cstr(e->st, "let")), form_vec(a, sp, lb_i, 2),
+                        ov_drop_form(e, ov_sym_target, intern_cstr(e->st, ln)->name, k,
+                                     ov_type_elem_closures(ls[li].type),
+                                     ov_elem_desc(ls[li].type),
+                                     ov_mm_boxed_vals(ls[li].type), sp) };
+                    sub[nsub++] = form_list(a, sp, let_i, 3);
+                }
+                if (ov_csum_field_boxed(t, def, &fty)) {
+                    Form *ref_i[2] = { form_sym(a, sp, intern_cstr(e->st, "&")),
+                                       form_sym(a, sp, intern_cstr(e->st, old)) };
+                    Form *w_i[4] = { form_sym(a, sp, intern_cstr(e->st, "tur-owned-sum-field-word")),
+                                     form_list(a, sp, ref_i, 2),
+                                     form_int(a, sp, (int64_t)ci),
+                                     form_int(a, sp, (int64_t)fi) };
+                    Form *rel_i[2] = { form_sym(a, sp, intern_cstr(e->st, "tur-owned-box-release")),
+                                       form_list(a, sp, w_i, 4) };
+                    sub[nsub++] = form_list(a, sp, rel_i, 2);
+                }
+                sub[nsub++] = form_int(a, sp, 0);
+                body[nbody++] = form_list(a, sp, sub, nsub);
+                free_struct_app_type(fty);
                 continue;
             }
             if (ov_csum_field_boxed(t, def, &fty)) {
@@ -6704,14 +6883,27 @@ static Form *ov_csum_same_form(Elab *e, const Type *t, Form *old, Form *nw, Span
     uint32_t nci = def->n_ctors;
     int32_t *first = (int32_t *)arena_alloc(a, nci * sizeof(int32_t));
     int32_t *box = (int32_t *)arena_alloc(a, nci * sizeof(int32_t));
+    /* (a struct of containers compares its first container: leaf[ci]) */
+    const char **leaf = (const char **)arena_alloc(a, nci * sizeof(const char *));
     for (uint32_t ci = 0; ci < nci; ci++) {
         first[ci] = -1;
         box[ci] = -1;
+        leaf[ci] = NULL;
         const CtorDef *c = def->ctors[ci];
         for (uint32_t fi = 0; fi < c->n_fields && first[ci] < 0; fi++) {
             Type fty = ov_csum_field_type(t, c, fi);
-            if (ov_csum_type_owner(&fty)) first[ci] = (int32_t)fi;
-            else if (box[ci] < 0 && ov_csum_field_boxed(t, def, &fty)) box[ci] = (int32_t)fi;
+            if (ov_csum_type_owner(&fty)) {
+                first[ci] = (int32_t)fi;
+            } else if (ov_csum_type_cstruct(&fty)) {
+                const AdtDef *sd = ov_byval_struct(&fty);
+                OvKind k;
+                for (uint32_t sf = 0; sf < sd->ctors[0]->n_fields && !leaf[ci]; sf++)
+                    if (ov_struct_field_container(sd, sf, &k))
+                        leaf[ci] = sd->ctors[0]->fields[sf].name;
+                if (leaf[ci]) first[ci] = (int32_t)fi;
+            } else if (box[ci] < 0 && ov_csum_field_boxed(t, def, &fty)) {
+                box[ci] = (int32_t)fi;
+            }
             free_struct_app_type(fty);
         }
     }
@@ -6759,9 +6951,17 @@ static Form *ov_csum_same_form(Elab *e, const Type *t, Form *old, Form *nw, Span
                                                                  ? "__ov_cb" : "_"));
             inner[2 + 2 * cj] = form_list(a, sp, pb, d->n_fields + 1);
             if (cj == ci) {
-                Form *same_i[3] = { form_sym(a, sp, intern_cstr(e->st, "tur-owned-same?")),
-                                    form_sym(a, sp, intern_cstr(e->st, "__ov_ca")),
-                                    form_sym(a, sp, intern_cstr(e->st, "__ov_cb")) };
+                Form *ca = form_sym(a, sp, intern_cstr(e->st, "__ov_ca"));
+                Form *cb = form_sym(a, sp, intern_cstr(e->st, "__ov_cb"));
+                if (leaf[ci]) {
+                    Form *ga[3] = { form_sym(a, sp, intern_cstr(e->st, ".")), ca,
+                                    form_sym(a, sp, intern_cstr(e->st, leaf[ci])) };
+                    Form *gb[3] = { form_sym(a, sp, intern_cstr(e->st, ".")), cb,
+                                    form_sym(a, sp, intern_cstr(e->st, leaf[ci])) };
+                    ca = form_list(a, sp, ga, 3);
+                    cb = form_list(a, sp, gb, 3);
+                }
+                Form *same_i[3] = { form_sym(a, sp, intern_cstr(e->st, "tur-owned-same?")), ca, cb };
                 inner[3 + 2 * cj] = form_list(a, sp, same_i, 3);
             } else {
                 inner[3 + 2 * cj] = form_bool(a, sp, false);
@@ -8122,6 +8322,25 @@ static const Binding *ov_sum_getter_call(const Expr *x) {
     return g_ov_places[fb->owned_returns_place];
 }
 
+/* P7: `se` is a carrier sum place's `match` binder of a struct of containers
+ * -- `g` in `(match mode (Running g) ...)`, a copy sharing them: that place. */
+static const Binding *ov_gp_cstruct_alias(const OvGp *w, const Expr *se) {
+    se = ov_peel(se);
+    if (!se || se->kind != EX_VAR || !se->as.var.binding ||
+        !ov_csum_type_cstruct(&se->as.var.binding->type))
+        return NULL;
+    for (uint32_t i = 0; i < w->n; i++)
+        if (w->alias[i] == se->as.var.binding) return w->of[i];
+    return NULL;
+}
+
+/* ...and `x` reads a container of it, `(. g items)`: the place's own. */
+static const Binding *ov_gp_cstruct_leaf(const OvGp *w, const Expr *x) {
+    x = ov_peel(x);
+    if (!x || x->kind != EX_GET_FIELD || !ov_is_container(&x->type)) return NULL;
+    return ov_gp_cstruct_alias(w, x->as.get_field_.struct_expr);
+}
+
 static const Binding *ov_gp_place(const OvGp *w, const Expr *x) {
     x = ov_peel(x);
     if (!x) return NULL;
@@ -8131,9 +8350,16 @@ static const Binding *ov_gp_place(const OvGp *w, const Expr *x) {
         const Expr *in = ov_peel(x->as.borrow_immut_.expr);
         const Binding *sb = (in && in->kind == EX_VAR) ? in->as.var.binding : NULL;
         if (sb) return (sb->owned_place_id && sb->owned_place_kind) ? sb : NULL;
-        return (in && in->kind == EX_GET_FIELD) ? ov_struct_place_leaf(in) : NULL;
+        if (in && in->kind == EX_GET_FIELD) {
+            const Binding *lg = ov_struct_place_leaf(in);
+            return lg ? lg : ov_gp_cstruct_leaf(w, in);
+        }
+        return NULL;
     }
-    if (x->kind == EX_GET_FIELD) return ov_struct_place_leaf(x);
+    if (x->kind == EX_GET_FIELD) {
+        const Binding *lg = ov_struct_place_leaf(x);
+        return lg ? lg : ov_gp_cstruct_leaf(w, x);
+    }
     if (x->kind == EX_VAR && x->as.var.binding) {
         const Binding *b = x->as.var.binding;
         if (b->owned_place_id && b->owned_place_kind) return b;
@@ -8172,6 +8398,8 @@ static bool ov_gp_closures(const OvGp *w, const Expr *x) {
         uint32_t k = ov_identity_param(p->as.call_.fn_binding);
         if (k && k - 1 < p->as.call_.n_args) return ov_gp_closures(w, p->as.call_.args[k - 1]);
     }
+    /* P7: a container of a sum place's struct binder, by its own type. */
+    if (ov_gp_cstruct_leaf(w, p)) return ov_type_elem_closures(&p->type);
     const Binding *g = ov_gp_place(w, p);
     if (!g) return false;
     if (g->owned_place_kind != OV_STRUCT_PLACE) return ov_place_closures(g);
@@ -8345,6 +8573,9 @@ static void ov_gp_walk(OvGp *w, const Expr *x, bool value_free) {
                 OvLeaf pp;
                 if (ov_struct_place_path(x, &pp)) return;
             }
+            /* P7: so is one of a sum place's struct binder (its containers
+             * are ov_gp_place's). */
+            if (ov_gp_cstruct_alias(w, x->as.get_field_.struct_expr)) return;
             break;
         }
         /* P7: a match on a glued sum field copies the payload struct out of

@@ -1,0 +1,36 @@
+;; owned-containers-plan P7: a `match` binder of a sum place's struct of
+;; containers is an alias of the place: a container operation, or a
+;; function that keeps nothing of the struct, may be lent it (fixture
+;; owned-global-cstruct-sums).  One that returns a container out of the
+;; arm, or hands the struct to a function that returns or frees one of its
+;; containers, could leave it outliving the `set!` that frees it
+;; (TUR-E0720).
+(defstruct Game [items : (Vec int) score : int])
+(defdata Mode (Running Game) (Menu int))
+
+(def ^mut mode : Mode (Menu 0))
+
+(defn items-of [g : Game] : (Vec int)
+  (. g items))
+
+(defn drop-items [g : Game] : int
+  (vec-free (. g items))
+  0)
+
+(defn current [] : (Vec int)
+  (match mode
+    (Running g) (. g items)
+    (Menu k)    (vec-new)))
+
+(defn main [] : int
+  (set! mode (Running (Game (vec-of 1 2) 3)))
+  (println (match mode
+             (Running g) (vec-len (items-of g))
+             (Menu k)    k))
+  (println (match mode
+             (Running g) (drop-items g)
+             (Menu k)    k))
+  (let [v (current)]
+    (set! mode (Menu 0))
+    (println (vec-len v)))
+  0)

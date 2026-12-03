@@ -1,0 +1,3 @@
+TUR-E0720
+'mode' is a `^mut` global that owns its sum (the containers and closures its constructor holds)
+this use hands it to a callee that may keep it

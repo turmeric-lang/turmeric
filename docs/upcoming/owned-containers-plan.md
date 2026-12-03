@@ -2287,6 +2287,40 @@ Each phase lands with a leak-checked fixture for what it frees and an
      `generic-sum-wide-struct-field-match`, `thread-local-struct-field-set`;
      `errors/owned-global-sum-container-set`'s `held` now holds a struct
      that owns a Vec.
+   - **A sum whose constructor holds a struct of containers** (built
+     2026-12-03): `(defdata Mode (Running Game) (Menu int))` of `(defstruct
+     Game [items : (Vec int) at : Pos score : int])`, an `(Option Game)`, a
+     `(Result Game E)`, a node holding a Game beside a Vec, and a struct
+     global's field of one. `ov_csum_def` takes a field of a struct whose
+     fields are scalars, plain structs and containers, at least one of them
+     a container (`ov_csum_type_cstruct`), boxed or inline as a plain
+     struct is (`ov_csum_field_boxed`). The free arm binds a copy of the
+     struct and drops each container leaf (`(. __ov_cs_FI f)`) before it
+     releases the box; a struct place compares an arm by its struct's
+     first container (`ov_csum_same_form`). R1: the struct is built there
+     by its constructor over fresh containers or locals (moved), or comes
+     from a function that rebuilds it (`owned_rebuilds`, parameter 0, as
+     `(mk 3)`); else TUR-E0719. R2: a `match` binder of the struct is an
+     alias of the place (`ov_csum_binder`): `(. g items)` is the place's
+     container (`ov_gp_cstruct_leaf`), a plain field a copy, and the binder
+     whole may be lent to a function that keeps nothing of it -- a by-value
+     struct-of-containers parameter is now a lend candidate
+     (`ov_param_candidate`; its container fields are the handle,
+     `ov_is_v_var`). Passing the binder is still a move in the language
+     (a later use of it is TUR-E0005), so the arm reads its plain fields
+     first. Still refused
+     (TUR-E0722): a `^thread-local` one (its thread's exit frees no
+     container inside a struct yet), and a struct that also owns a closure,
+     an rc handle or a sum. Fixed on the way, flag-independent:
+     [bare-nullary-ctor-arg-under-tyvar-param-refused](../archive/bare-nullary-ctor-arg-under-tyvar-param-refused.md)
+     (`(keep (None) (Some 3))` did not type). Fixtures:
+     `owned-global-cstruct-sums` (leak-checked; the interpreter prints the
+     same), `bare-nullary-ctor-arg-under-tyvar-param`,
+     `errors/owned-global-cstruct-sum-not-owner`,
+     `errors/owned-global-cstruct-sum-kept`;
+     `errors/owned-global-sum-container-set`'s `held` now holds a struct
+     that owns a closure beside its Vec, and its `tl` is a `^thread-local`
+     one.
    - **Not taken: a sum whose payload is a container or a closure, as an
      element** (`(Vec (Option (Vec int)))`, a Vec of optional callbacks).
      The global itself and a struct global's field are taken (above): each
