@@ -1954,6 +1954,18 @@ static bool w2_arg_is_free_poly_call(const Expr *arg) {
                                   arg->as.call_.args, arg->as.call_.n_args);
 }
 
+/* bare-nullary-ctor-arg-under-tyvar-param-refused: a nullary constructor of
+ * a parametric sum built at the bare sum (`(None)` : `Option`), no
+ * expected application having pinned it. */
+static bool ng_bare_nullary_ctor(const Expr *arg) {
+    if (!arg || arg->kind != EX_CALL || arg->as.call_.n_args != 0) return false;
+    const CtorDef *c = arg->as.call_.ctor;
+    /* A GADT constructor's own result annotation pins its index; leave it. */
+    if (!c || !c->adt || c->adt->n_type_params == 0 || c->n_fields != 0 ||
+        c->result_type_form) return false;
+    return arg->type.kind == TY_ADT && arg->type.as.adt_.def == c->adt;
+}
+
 /* nullary-generic-call-under-tyvar-expectation / M7: is `name` a type
  * variable quantified by the ENCLOSING signature?  Inside a generic body a
  * tyvar of that name in an argument's type is the body's own abstract `A`,
@@ -2381,6 +2393,20 @@ static bool call_collect_type_bindings_inner(const Type *expected, Type actual,
                      (g_call_cb_elab && bindings[idx].type.as.tyvar_.name &&
                       !ng_tyvar_in_sig(g_call_cb_elab,
                                        bindings[idx].type.as.tyvar_.name)))) {
+                    bindings[idx].type = actual;
+                    return true;
+                }
+                /* bare-nullary-ctor-arg-under-tyvar-param-refused: a binding
+                 * to a parametric sum left bare -- what an earlier bare
+                 * nullary constructor, `(None)`, was built at -- is as
+                 * provisional: `(keep (None) (Some 3))` against `[x : A y :
+                 * A]` takes `(Option int)` for `A`, and the pass below the
+                 * argument loop gives `(None)` that application. */
+                if (bindings[idx].type.kind == TY_ADT && bindings[idx].type.as.adt_.def &&
+                    bindings[idx].type.as.adt_.def->n_type_params > 0 &&
+                    actual.kind == TY_APP &&
+                    type_adt_app_def(&actual) == bindings[idx].type.as.adt_.def &&
+                    !call_type_has_named_tyvar(&actual)) {
                     bindings[idx].type = actual;
                     return true;
                 }
@@ -11099,6 +11125,28 @@ static Expr *elab_call_fn_inner(Elab *e, const Form *call, Binding *fn_binding) 
                             arg_ok = true;
                         }
                     }
+                } else if (!arg_ok &&
+                           (expected_full->kind == TY_TYVAR || expected_full->kind == TY_APP) &&
+                           ng_bare_nullary_ctor(args[i])) {
+                    /* bare-nullary-ctor-arg-under-tyvar-param-refused: a
+                     * nullary constructor of a parametric sum, `(None)`,
+                     * takes its application from the expected type when that
+                     * is one already (elab of the constructor call); under a
+                     * type-variable parameter it is not, so it is built at
+                     * the bare sum.  `(vec-push! v (None))` with `v : (Vec
+                     * (Option int))` bound `A := (Option int)` from `v` and
+                     * then refused the bare `Option` ("expected (Option
+                     * int), got Option") -- where `(none)` and `(Some 3)`
+                     * pass.  It has no field to disagree with: when the
+                     * siblings ground the parameter to an application of the
+                     * same sum, the constructor is that application. */
+                    Type inst = call_instantiate_type(e, expected_full,
+                                                      type_bindings, n_type_bindings);
+                    if (inst.kind == TY_APP && !call_type_has_named_tyvar(&inst) &&
+                        type_adt_app_def(&inst) == args[i]->as.call_.ctor->adt) {
+                        args[i]->type = inst;
+                        arg_ok = true;
+                    }
                 }
             } else if (arg_ok && expected_arg_kind == TY_APP &&
                        args[i]->type.kind == TY_APP &&
@@ -13069,6 +13117,22 @@ static Expr *elab_call_fn_inner(Elab *e, const Form *call, Binding *fn_binding) 
      * float` (or `int`, from an unannotated lambda's parameters) while the
      * argument still said `(Option A)`, and a CPS caller named a spec that was
      * never emitted. */
+    /* bare-nullary-ctor-arg-under-tyvar-param-refused: a bare nullary
+     * constructor checked before the sibling that grounded its parameter --
+     * `(keep (None) (Some 3))` -- takes that sibling's application now. */
+    if (fn_type.kind == TY_FN && fn_type.as.fn.arg_full_types) {
+        for (uint32_t i = 0; i < n_args; i++) {
+            if (!args[i] || !ng_bare_nullary_ctor(args[i])) continue;
+            uint32_t pidx = fn_binding->closure_fn_binding ? i + 1 : i;
+            if (pidx >= fn_type.as.fn.arity) continue;
+            const Type *pf = fn_type.as.fn.arg_full_types[pidx];
+            if (!pf || (pf->kind != TY_TYVAR && pf->kind != TY_APP)) continue;
+            Type inst = call_instantiate_type(e, pf, type_bindings, n_type_bindings);
+            if (inst.kind == TY_APP && !call_type_has_named_tyvar(&inst) &&
+                type_adt_app_def(&inst) == args[i]->as.call_.ctor->adt)
+                args[i]->type = inst;
+        }
+    }
     if (open_first && fn_type.kind == TY_FN && fn_type.as.fn.arg_full_types) {
         for (uint32_t i = 0; i < n_args; i++) {
             if (!open_first[i] || !args[i] || !w2_arg_is_free_poly_call(args[i]))
