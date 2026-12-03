@@ -1081,6 +1081,17 @@ Each phase lands with a leak-checked fixture for what it frees and an
      (`elab_hoist_control_operands`); the drop sees through it
      (`ov_unhoist_ctor`). Fixture: `owned-struct-byval-lend`
      (leak-checked, the same output flag off and on the JIT).
+   - **A struct global lent by value** (built 2026-12-03). The same
+     inference makes `(render state)` a lend of a struct global -- a place,
+     a global never reassigned, or a `^thread-local` one -- when `render`'s
+     by-value parameter is a lender (`elab_owned_global_struct_lent`): the
+     call does not move the global, and the place walk takes the whole
+     struct there as it takes `(& state)`. The call is counted like any
+     lend, so a callee that reassigns the global reads the old containers
+     until it returns. A callee not elaborated yet (defined below the
+     call) is still a move, TUR-E0005. Fixture:
+     `owned-global-struct-byval-lend` (leak-checked, the same output on all
+     three engines).
    - **Not yet: a struct handed over.** A function that keeps the struct or
      a field takes it, and the caller then has nothing to
      drop. Dropping in the callee needs three more pieces: a constructor

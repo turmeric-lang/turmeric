@@ -2577,6 +2577,7 @@ void elab_owned_note_let_init(Binding *b, const Expr *init);
  * own `set!`'s value (pushed under a new node, or lent)?  That stays the
  * place's -- R1 and R2 allow nothing else -- so it is not a move. */
 bool elab_owned_place_self_move(const Binding *b);
+bool elab_owned_global_struct_lent(const Binding *fb, uint32_t i, const Expr *arg);
 extern const Binding *g_ov_place_self_value;
 bool elab_owned_check_reads(Elab *e, Binding *fn, Binding *const *params,
                             uint32_t n_params, const Expr *body);

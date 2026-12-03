@@ -1,0 +1,40 @@
+;; owned-containers-plan P7 (--enable=owned-containers): a struct global
+;; handed whole, by value, to a function that only reads it is lent, as
+;; `(f (& g))` is -- not moved.  The callee's by-value parameter is
+;; inferred a lender (owned_struct_lend_mask): its container and closure
+;; fields only read or lent on.  The call is counted like any lend of the
+;; place, so a callee that reassigns the global mid-call still reads the
+;; old containers, freed when it returns.  A `^mut` global (a place), a
+;; global never reassigned and a `^thread-local` one alike.  Before, the
+;; first call moved the global and its next use was TUR-E0005, flag on or
+;; off.
+(defeffect Ask [] : int)
+(defstruct Stats [n : int items : (Vec int) f : (fn [int] int)])
+(def ^mut g : Stats (Stats 0 (vec-of 1 2 3) (fn [x : int] : int (+ x 1))))
+(def fixed : Stats (Stats 9 (vec-of 7 8) (fn [x : int] : int (* x 2))))
+(def ^mut ^thread-local tl : Stats (Stats 1 (vec-of 5) (fn [x : int] : int x)))
+
+(defn total [s : Stats] : int
+  (+ (. s n) (vec-len (. s items)) ((. s f) 10)))
+(defn via [s : Stats] : int (* 2 (total s)))
+;; reassigns the global while it reads its copy
+(defn swap-mid [s : Stats] : int
+  (let [before (vec-len (. s items))]
+    (set! g (Stats 100 (vec-of 1) (fn [x : int] : int (- x 1))))
+    (+ before (vec-len (. s items)) (vec-get (. s items) 0) ((. s f) 1))))
+(defn asky [s : Stats] : int (+ (perform (Ask)) (total s)))
+
+(defn main [] : int
+  (println (total g))
+  (println (via g))
+  (println (total fixed))
+  (println (total fixed))
+  (println (total tl))
+  (println (swap-mid g))
+  (println (total g))
+  (println (handle (asky g) (Ask [] k) (resume k 1000)))
+  (set! g (Stats 5 (vec-of 4 5) (fn [x : int] : int (+ x 5))))
+  (set! tl (Stats 2 (vec-of 6 7) (fn [x : int] : int (+ x 2))))
+  (println (total g))
+  (println (total tl))
+  0)

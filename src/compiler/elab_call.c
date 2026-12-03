@@ -13083,8 +13083,12 @@ static Expr *elab_call_fn_inner(Elab *e, const Form *call, Binding *fn_binding) 
              * borrow) handed to a parameter is not moved out of -- the
              * global keeps its count, and a second use is no E0005. */
             bool rc_view = elab_rc_shared_view_var(args[i]);
+            /* owned-containers P7: a struct global handed to a parameter the
+             * callee only lends is lent, as `(f (& g))` is -- the global
+             * keeps its containers. */
+            bool global_lent = elab_owned_global_struct_lent(fn_binding, i, args[i]);
             if (!param_is_unique_mut && !arg_is_unique_mut && !param_is_borrow &&
-                !spine_cloned && !rc_view) {
+                !spine_cloned && !rc_view && !global_lent) {
                 /* byvalue-recursive-adt-boxes-are-never-freed (Residue 1): a
                  * by-value recursive ADT local passed to a callee whose mask
                  * says it does not retain the parameter is LENT, not moved:

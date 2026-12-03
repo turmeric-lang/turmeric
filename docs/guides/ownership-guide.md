@@ -230,11 +230,13 @@ so far:
   (State (. state items) (+ (. state ticks) 1)))` keeps `items`. Build the
   new value with the constructor at the `set!` (its containers fresh, a
   local, or the global's own fields, each in one field), and read the
-  global through its fields. To hand it whole to a function, lend it by
-  reference: a struct holding a container is moved when it is passed
-  itself, so a function that reads it takes `[s : &State]`, reads
-  `(. @s items)`, and is called `(render (& state))`. Such a function may
-  lend the containers on but not keep them. A function that rebuilds the
+  global through its fields. To hand it whole to a function, pass it to one
+  that only reads it -- `(render state)` to a `[s : State]` that reads
+  `(. s items)` and lends the containers on but keeps none of them is a
+  lend, not a move, when `render` is defined above the call. Or lend it by
+  reference: `(render (& state))` to a `[s : &State]` that reads
+  `(. @s items)`. A function that keeps the struct or a container, or one
+  defined below its caller, takes it: that moves the global (TUR-E0005). A function that rebuilds the
   struct from that parameter is a new value too:
 
   ```turmeric

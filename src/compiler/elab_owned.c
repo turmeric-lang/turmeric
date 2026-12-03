@@ -3330,6 +3330,23 @@ static void ov_struct_moved_fnfields(Binding *v, const Expr *const *later, uint3
     v->drops_fn_fields = true;
 }
 
+/* P7: a struct global handed whole, by value, to parameter `i` of `fb` that
+ * the callee only lends (owned_struct_lend_mask, inferred for a by-value
+ * struct parameter as for a `&T` one): the call lends the global, as
+ * `(f (& g))` does, rather than moving it.  The global is a struct a place
+ * may have -- reassigned (a place, whose count covers the call) or never. */
+bool elab_owned_global_struct_lent(const Binding *fb, uint32_t i, const Expr *arg) {
+    if (!g_opt_owned_containers || !fb || !arg || i >= 32) return false;
+    const Expr *a = ov_peel(arg);
+    if (!a || a->kind != EX_VAR || !a->as.var.binding) return false;
+    const Binding *g = a->as.var.binding;
+    if (!g->is_global || g->type.kind != TY_ADT || !ov_struct_place_type(&g->type))
+        return false;
+    if (g->is_mut && g->owned_place_kind != OV_STRUCT_PLACE) return false;
+    if (!fb->is_global || fb->body_is_inline_c || !fb->nonretain_inferred) return false;
+    return (fb->owned_struct_lend_mask & (1u << i)) != 0;
+}
+
 Expr *elab_owned_container_scope_drops(Elab *e, LetBinding *binds, uint32_t n_binds,
                                        const bool *moved_during_init, Expr *body,
                                        Span span) {
@@ -10172,12 +10189,18 @@ static void ov_gp_walk(OvGp *w, const Expr *x, bool value_free) {
                         ((fb->owned_struct_lend_mask & (1u << i)) ||
                          (x == g_ov_rebuild_call && fb->owned_rebuilds &&
                           fb->owned_rebuild_param == i + 1));
+                    /* P7: the whole struct, by value, to a parameter the
+                     * callee only lends: lent, as `(& g)` is. */
+                    bool whole_lent = whole && fb && !x->as.call_.ctor && i < 32 &&
+                                      (fb->owned_struct_lend_mask & (1u << i));
                     if (by_ref ? !ref_lent
-                               : (!fb || x->as.call_.ctor || whole ||
+                               : !whole_lent &&
+                                 (!fb || x->as.call_.ctor || whole ||
                                   !ov_callee_lends_arg(fb, i, &ov_peel_fn_arg(a)->type)))
                         ov_place_note_keep((Binding *)ag, a->span,
-                                           whole ? "hands the whole struct on, which moves "
-                                                   "it -- lend it by reference instead, "
+                                           whole ? "hands the whole struct to a function "
+                                                   "that may keep it -- pass it to one that "
+                                                   "only reads it, lend it by reference, "
                                                    "`(f (& global))` to a `&T` parameter, "
                                                    "or pass the fields it needs"
                                            : by_ref ? "lends it to a function that may keep "
