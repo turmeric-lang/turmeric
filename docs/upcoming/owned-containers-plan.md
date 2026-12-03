@@ -654,6 +654,19 @@ the flag forced on (a user experiments file enabling it for every fixture):
   The fixture now runs its workers one after the other (no crash in 150
   ASan runs); no other ASan error. Flag off: 4587 passed, 0 failed. New
   fixture: `owned-global-thread-local-sums` (leak-checked).
+- **A global sum whose constructors hold closures (2026-12-03): the same
+  18 refused.** A defdata of closures (by value or a node), an `(Option (fn
+  ...))`, a `(Result (fn ...) E)` and a struct field of one are places; a
+  closure in a generic or recursive sum, or in a struct inside the sum, is
+  refused where it used to leak. Suite forced on: 4569 passed, the same 23
+  failed. The leak-check gate forced on: 425 pass, 25 known, the same 8
+  refused, no ASan error (the thread-exit fixture clean in 40 ASan runs).
+  Flag off: 4592 passed, 0 failed. New fixtures:
+  `owned-global-closure-sums`, `owned-global-thread-local-closure-sums`
+  (both leak-checked), `errors/owned-global-closure-sum-set`,
+  `errors/owned-global-closure-sum-kept`,
+  `errors/owned-global-closure-sum-not-owner`. Filed:
+  [owned-place-drop-orphans-captured-mut-cell](../reported/owned-place-drop-orphans-captured-mut-cell.md).
 - **Found by P6's probes:** an annotated fn-typed global initialised from a
   `let` that yields a capturing lambda segfaults at its first call, with or
   without the flag
