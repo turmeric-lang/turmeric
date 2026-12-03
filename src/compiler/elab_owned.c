@@ -2537,7 +2537,8 @@ static bool ov_mm_boxed_vals(const Type *t) {
     memset(&val, 0, sizeof val);
     memset(&key, 0, sizeof key);
     if (ov_container_kind(t, &val, &key) != OC_MUTMAP) return false;
-    if (ov_scalar_kind(val.kind) || !ov_owns_nothing(val, 0)) return false;
+    if (ov_scalar_kind(val.kind) || (!ov_owns_nothing(val, 0) && val.kind != TY_ANY))
+        return false;
     return !type_is_heap_struct(val) && !type_is_heap_adt(val) &&
            type_is_boxed_container_elem(val);
 }
@@ -2551,6 +2552,16 @@ static bool ov_mm_boxed_vals(const Type *t) {
  * MutableMap's key is a word it compares by identity: scalars only.) */
 static bool ov_hamt_key_ok(Type key) {
     return ov_scalar_kind(key.kind) || ov_owns_nothing(key, 0);
+}
+
+/* P7: an `any` element is a tagged value a container stores and hands back
+ * by copy (CK_COPY), in an element box of the container's own (repr_of's
+ * BOXED_AGG, as a plain struct's).  What its payload points to -- a widen's
+ * box -- is the `any` value's and no container's (let_binding_any_freeable),
+ * so freeing the container frees its storage and those element boxes, and
+ * nothing a copy still reads. */
+static bool ov_any_word(const Type *t) {
+    return t && t->kind == TY_ANY;
 }
 
 static int64_t ov_container_desc(const Type *t, int depth) {
@@ -2582,6 +2593,11 @@ static int64_t ov_container_desc(const Type *t, int depth) {
             } else if (k == OC_MUTMAP && ov_owns_nothing(val, 0)) {
                 /* A by-value struct value rides a box only the map holds. */
                 fl = ov_mm_boxed_vals(t) ? 1 : 0;
+            } else if (ov_any_word(&val)) {
+                /* The tagged value rides an element box the container
+                 * holds alone (a read copies it out), as a plain struct's. */
+                fl = (k == OC_VEC ? type_is_boxed_container_elem(val) : ov_mm_boxed_vals(t))
+                         ? 1 : 0;
             } else {
                 return 0;
             }
@@ -2596,7 +2612,8 @@ static int64_t ov_container_desc(const Type *t, int depth) {
             if (ov_glued_sum(&val)) return ov_glue_desc_as(&val, true) ? 3 : 0;
             /* A plain by-value struct value rides a box the HAMT counts; an
              * rc value is released by its rc ops. */
-            return (ov_owning_type(&val) || ov_owns_nothing(val, 0) || val.kind == TY_RC)
+            return (ov_owning_type(&val) || ov_owns_nothing(val, 0) || val.kind == TY_RC ||
+                    ov_any_word(&val))
                        ? 3 : 0;
         case OC_SET:
             return ov_hamt_key_ok(val) ? 4 : 0;
@@ -2658,7 +2675,7 @@ static bool ov_drop_eligible(const Type *t, OvKind *kind, bool *closures) {
             /* P7: an rc<T> slot holds a count the free releases (bit 1 of
              * vec-free-o's `owned`, tur-vec-elem-rc?), and a read mints the
              * caller's own (own_carry_for_result), so nothing borrows it. */
-            return ov_owns_nothing(val, 0) || val.kind == TY_RC;
+            return ov_owns_nothing(val, 0) || val.kind == TY_RC || ov_any_word(&val);
         case OC_MUTMAP:
             /* A MutableMap is a Vec's twin: one owner, values stored as
              * words, every way in and out of a closure value checked
@@ -2669,7 +2686,7 @@ static bool ov_drop_eligible(const Type *t, OvKind *kind, bool *closures) {
             /* P7: a plain by-value struct value rides a box only the map
              * holds -- a read copies out of it -- freed with it and by a
              * discard (bit 1 of the -o twins' `owned`, ov_mm_boxed_vals). */
-            return ov_owns_nothing(val, 0);
+            return ov_owns_nothing(val, 0) || ov_any_word(&val);
         case OC_MAP:
             if (!ov_hamt_key_ok(key)) return false;
             /* P7 N: containers as values, counted per entry (hamt.c); P7: a
@@ -2680,7 +2697,8 @@ static bool ov_drop_eligible(const Type *t, OvKind *kind, bool *closures) {
              * copies), read back as a copy; an rc<T> value, whose entry holds
              * a count the HAMT's rc ops release and whose read mints the
              * caller's own. */
-            return ov_owning_type(&val) || ov_owns_nothing(val, 0) || val.kind == TY_RC;
+            return ov_owning_type(&val) || ov_owns_nothing(val, 0) || val.kind == TY_RC ||
+                   ov_any_word(&val);
         case OC_SET:
             return ov_hamt_key_ok(val);
         default:
@@ -6006,6 +6024,8 @@ static void ov_word_leaves_free(Elab *e, const AdtDef *def, const Binding *b, Sp
  * part cannot be spelled. */
 static Form *ov_type_form(Elab *e, const Type *t, Span sp, int d) {
     if (!t || d > 8) return NULL;
+    /* (type_to_form spells no `any`: `(Vec any)`'s element) */
+    if (t->kind == TY_ANY) return form_sym(e->arena, sp, intern_cstr(e->st, "any"));
     if (t->kind == TY_FN) {
         if (t->as.fn.effect_row || t->as.fn.arity > 16) return NULL;
         Form **args = (Form **)arena_alloc(e->arena, (t->as.fn.arity + 1) * sizeof(Form *));

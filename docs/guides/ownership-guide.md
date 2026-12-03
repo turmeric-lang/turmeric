@@ -191,7 +191,9 @@ so far:
   replaces in any program, and a thread's exit frees its last value.
 - **A `^mut` global that holds a container owns it.** When it holds a
   `Vec`, `MutableMap` or `Map` (of closures too), a `MutableMap` or `Map`
-  whose values are plain structs, a `Vec` or `Map` of `rc` handles, or a
+  whose values are plain structs, a `Vec` or `Map` of `rc` handles, a
+  `Vec`, `MutableMap` or `Map` of `any` values (each a copy the container
+  keeps in a box of its own; what it points to is not the container's), or a
   `Set` of scalars (a map's keys scalars too), and
   starts from a fresh one, a `set!` frees the container
   it replaces, closures included -- after any use that holds the old one is

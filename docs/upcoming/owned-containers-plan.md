@@ -2357,6 +2357,23 @@ Each phase lands with a leak-checked fixture for what it frees and an
      `errors/owned-global-cstruct-sum-not-owner` gains a struct of a kept
      closure; `errors/owned-global-sum-container-set`'s `held` now owns an
      optional Vec, and its `tl` is gone.
+   - **A container of `any` values** (built 2026-12-03): a `(Map int any)`,
+     `(Vec any)` or `(MutableMap int any)` global is a place, and such a
+     local is dropped at scope exit. `any` is a copy type: the container
+     keeps each tagged value in an element box of its own (repr_of's
+     BOXED_AGG) and hands back a copy, so it owns the box and nothing the
+     value points to (a widen's box is the `any` value's,
+     `let_binding_any_freeable`). `ov_drop_eligible` and
+     `ov_container_desc` take it as they take a plain struct
+     (`ov_any_word`; the Vec's element boxes by `type_is_boxed_container_elem`,
+     the MutableMap's by `ov_mm_boxed_vals`, the Map's by the HAMT's value
+     ops), and `ov_type_form` spells `any` for the `set!`'s ascription.
+     This was the last corpus fixture refused TUR-E0722:
+     `r7rs-threads-stress`'s shared `(Map int any)`, reassigned by
+     `map-assoc` under a mutex. Filed, flag-independent:
+     [mutmap-any-value-tag-lost-in-interpreter](../reported/mutmap-any-value-tag-lost-in-interpreter.md).
+     Fixture: `owned-global-any-containers` (leak-checked; the interpreter
+     prints the same).
    - **Not taken: a sum whose payload is a container or a closure, as an
      element** (`(Vec (Option (Vec int)))`, a Vec of optional callbacks).
      The global itself and a struct global's field are taken (above): each
