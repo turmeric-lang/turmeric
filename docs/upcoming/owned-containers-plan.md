@@ -687,6 +687,14 @@ the flag forced on (a user experiments file enabling it for every fixture):
   program that loads `vec.tur`. New fixtures: `owned-global-struct-sums`,
   `owned-global-thread-local-struct-sums` (both leak-checked),
   `generic-sum-wide-struct-field-match`, `thread-local-struct-field-set`.
+- **A sum whose constructor holds a struct of containers (2026-12-03): the
+  same refused.** Suite forced on: no failure outside the 23. The
+  leak-check gate forced on: 430 pass, 25 known, the same 8 refused, no
+  ASan error. Flag off: 4602 passed, 0 failed (no codegen snapshot moved).
+  New fixtures: `owned-global-cstruct-sums` (leak-checked),
+  `bare-nullary-ctor-arg-under-tyvar-param`,
+  `errors/owned-global-cstruct-sum-not-owner`,
+  `errors/owned-global-cstruct-sum-kept`.
 - **Found by P6's probes:** an annotated fn-typed global initialised from a
   `let` that yields a capturing lambda segfaults at its first call, with or
   without the flag
