@@ -757,6 +757,14 @@ the flag forced on (a user experiments file enabling it for every fixture):
   and, flag-independent, `effect-ctor-operand-hoist-box-freed`
   (leak-checked) for the two bugs the effect-unit variant found
   ([effect-unit-ctor-operand-hoist-box-leaks](../archive/effect-unit-ctor-operand-hoist-box-leaks.md)).
+- **A struct global lent, and takes that free the element's box
+  (2026-12-03).** Suite forced on: no new failure outside the known set but
+  codegen snapshots. The leak-check gate forced on: 447 pass, 25 known, the
+  same 9 refused, no ASan error. Flag off: no failure but 162 codegen
+  snapshots, all renumbered by the `mutmap-take!` fold and regenerated. The
+  effect-unit sweep: only the five known leaks. New fixtures:
+  `owned-global-struct-byval-lend`, `owned-take-element-box-freed` and
+  `owned-mutmap-take-box-freed` (the last two leak-checked).
 - **Found by P6's probes:** an annotated fn-typed global initialised from a
   `let` that yields a capturing lambda segfaults at its first call, with or
   without the flag
