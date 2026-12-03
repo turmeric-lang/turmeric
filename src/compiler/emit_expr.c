@@ -11975,6 +11975,58 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                               /* P7: an rc handle field's word, its control
                                * block, which the `set!` releases a count of */
                               sd->ctors[0]->fields[fi].kind == TY_RC);
+                /* P7: a glued sum field, `(Option Pos)` -- its value is
+                 * inline, its payload struct a box of its own: the word is
+                 * the live constructor's payload box (one at most per
+                 * constructor, ov_glued_sum_one_box), 0 when it has none. */
+                if (!boxed && sd && root && root->kind == EX_VAR && fi < sd->ctors[0]->n_fields &&
+                    sd->n_ctors == 1 && sd->ctors[0] && gf) {
+                    Type ft = emit_resolve_type(ctx, gf->type);
+                    AdtDef *sdef = NULL;
+                    Type sargs[16];
+                    uint8_t sn = 0;
+                    if (type_extract_adt_app(&ft, &sdef, sargs, &sn) && sdef && !sdef->is_heap &&
+                        sdef->n_ctors > 0) {
+                        char *slot = emit_value(ctx, body, bw);
+                        const char *cn = emit_type_c_name(ctx, ft);
+                        Buf wb; buf_init(&wb);
+                        bool tagged = sdef->n_ctors > 1, any = false;
+                        for (uint32_t ci = 0; ci < sdef->n_ctors; ci++) {
+                            const CtorDef *c = sdef->ctors[ci];
+                            if (!c) continue;
+                            for (uint32_t k = 0; k < c->n_fields; k++) {
+                                const CtorField *fld = &c->fields[k];
+                                if (!fld->full_type) continue;
+                                Type res = substitute_adt_app_type_owned(fld->full_type, sdef, sargs);
+                                bool bx = adt_field_is_ros_pointer_box(sdef, &res);
+                                free_struct_app_type(res);
+                                if (!bx) continue;
+                                char *mp = adt_field_member_path(sdef, c, k);
+                                if (tagged)
+                                    buf_printf(&wb, "((%s *)(%s))->tag == %u ? ", cn, slot, ci);
+                                buf_printf(&wb, "(int64_t)(intptr_t)((%s *)(%s))->%s", cn, slot, mp);
+                                if (tagged) buf_puts(&wb, " : ");
+                                free(mp);
+                                any = true;
+                                break;
+                            }
+                            if (!tagged && any) break;
+                        }
+                        if (tagged || !any) buf_puts(&wb, "INT64_C(0)");
+                        buf_putc(&wb, '\0');
+                        free(slot);
+                        /* Lead with the int64_t cast: a call hoist reads a
+                         * leading `(T)(` as the temp's C type, and the first
+                         * cast inside is the sum's pointer type. */
+                        Buf ob; buf_init(&ob);
+                        buf_printf(&ob, "((int64_t)(%s))", wb.data);
+                        buf_putc(&ob, '\0');
+                        buf_free(&wb);
+                        char *r = strdup(ob.data);
+                        buf_free(&ob);
+                        return r;
+                    }
+                }
                 if (!boxed || !root || root->kind != EX_VAR)
                     return strdup("INT64_C(0)");
                 char *slot = emit_value(ctx, body, bw);

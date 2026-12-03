@@ -2,4 +2,4 @@ TUR-E0722
 'maybes' is a global that holds a Vec
 its elements own something a `set!` of the global does not free
 'shared' is a global that holds a struct with a container in it
-a sum that carries a container or a struct, such as an Option of a Vec, or a nested struct that holds an rc handle
+a sum that carries a container, such as an Option of a Vec, or two boxed structs in one constructor; or a nested struct that holds an rc handle or a sum that carries a struct

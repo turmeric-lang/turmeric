@@ -291,11 +291,22 @@ so far:
   `(. @(. g h) tag)` -- or hand it to a function that only reads it; once
   the global is reassigned, handing it to one that keeps it (binds, returns
   or stores it) is TUR-E0720: give that one `(rc/clone (. g h))` instead.
+- **A `^mut` global struct may hold an optional struct beside its
+  containers** -- `sel : (Option Pos)` -- and a `set!` frees the `Pos` box
+  of the option it replaces. The new value's option must be one nothing
+  else holds: a constructor, `(Some (Pos 1 2))`, a call of a function that
+  builds one, a local bound to one of those, or the global's own,
+  `(set! g (S items (. g sel) n))`. A local that hands its option over may
+  be used only there -- the next `set!` frees what it points at -- so a
+  second use, or one in a loop or a closure, is TUR-E0719. Read the field
+  with a `match` in place, `(match (. g sel) (Some p) (. p x) (None) 0)`,
+  whose arms may copy the plain `Pos` out, or hand it to a function that
+  only reads it; binding it by `let`, returning or storing it is TUR-E0720.
 - **A `^thread-local` global's last value is freed when its thread exits**,
   containers included.
 - **Some globals that hold a container cannot be reassigned yet.** A struct
-  with a field that owns something else (a sum that carries a container or
-  a struct, a nested struct that holds an `rc` handle), or a
+  with a field that owns something else (a sum that carries a container,
+  a nested struct that holds an `rc` handle or an optional struct), or a
   container whose elements own something else (a sum that carries a
   container, such as an `Option` of a `Vec` -- an `Option` of an `int` or
   of a plain struct is freed;

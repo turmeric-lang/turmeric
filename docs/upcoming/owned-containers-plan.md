@@ -42,11 +42,12 @@
 > called in place; S4: nested structs of containers, closure containers
 > included, read by their path; and a nested struct that holds a closure,
 > which is stored boxed -- its closures and its box are the place's
-> too; and an rc handle field, whose count a `set!` releases)**:
+> too; an rc handle field, whose count a `set!` releases; and an
+> `(Option Pos)` field, whose payload box a `set!` frees)**:
 > a `set!` frees what it replaces, deferred while a use holding it runs,
 > and a `^thread-local` one's thread exit frees its last value. A struct
-> field that owns something else (a sum carrying a container or a struct,
-> a nested struct holding an rc handle), and a container whose elements own something else (a sum
+> field that owns something else (a sum carrying a container, a nested
+> struct holding an rc handle or an optional struct), and a container whose elements own something else (a sum
 > carrying a container or a closure, such as an Option of a Vec; a key or
 > Set element that owns something), are still refused (TUR-E0722). A sum of scalars or of a plain
 > struct (an Option of an int or of a Pos) is freed, and so is a Set of
@@ -499,6 +500,15 @@ the flag forced on (a user experiments file enabling it for every fixture):
   way and fixed flag independent: an rc field read through a reference,
   `(. @w count)`, returned or stored took no count of its own
   ([rc-field-read-through-a-reference-uncounted](../archive/rc-field-read-through-a-reference-uncounted.md)).
+- **With an `(Option Pos)` field (2026-12-03): the same 18 refused.** A
+  struct global with an optional struct beside its containers is a place,
+  and its `set!` frees the old payload box. Suite forced on: 4533 passed,
+  the same 23 failed. Flag off: 4556 passed, 0 failed. New fixture:
+  `owned-global-struct-option` (leak-checked, compiled only).
+  `errors/owned-global-container-set`'s struct case says what is still
+  refused. Found on the way: a local whose option a `set!` took, read again
+  after a later `set!`, read the freed box (q2 of the probes) -- the reason
+  for the one-use rule, refused before it shipped.
 - **Found by P6's probes:** an annotated fn-typed global initialised from a
   `let` that yields a capturing lambda segfaults at its first call, with or
   without the flag
@@ -1685,7 +1695,7 @@ Each phase lands with a leak-checked fixture for what it frees and an
      is a lend when the function keeps nothing of it: an rc parameter joins
      the non-retain inference (`ov_rc_lend_ok`: read its count, read a
      plain value through it, clone it, or lend it on), and the call is
-     counted (`ov_form_rc_leaf`), so a `set!` under it parks the release.
+     counted (`ov_form_word_leaf`), so a `set!` under it parks the release.
      Anything else -- a callee that binds, returns or stores it, `rc/drop`,
      `rc->ptr`, a non-plain payload read kept -- is TUR-E0720.
      Only the struct's own fields: a nested struct copies its handles by
@@ -1696,6 +1706,38 @@ Each phase lands with a leak-checked fixture for what it frees and an
      container); its `set!` leaks the old count, as without the flag.
      Fixture: `owned-global-struct-rc` (leak-checked, compiled only -- the
      interpreter's box word is 0, so it releases nothing).
+   - **An `(Option Pos)` field** (built 2026-12-03): a glued sum -- the
+     option stored in the struct, its plain struct payload in a box of its
+     own (one boxed field per constructor at most, `ov_glued_sum_one_box`)
+     -- directly in a struct place (`ov_struct_sums`). Its word is the live
+     constructor's payload box, 0 for `None` (`tur-owned-box-word` folds a
+     tag test over the field), and the `set!` frees it through
+     `tur-owned-box-release` when no sum field of the new value holds the
+     same box (`ov_word_leaves_free`, as for a boxed part) -- now, or parked
+     while a use runs. R1 (`ov_sv_sum`): the new value's option must hold a
+     box nothing else does -- its constructor, a call of a function that
+     returns one built so (`owned_returns_fresh_sum`, inferred over every
+     path), a local bound to one of those, or the global's own field, once.
+     A local that hands its box over may be used only there: it still
+     points at the box the next `set!` frees, so a second use, or the one
+     use under a `while`, a closure or a `defer`, is TUR-E0719
+     (`ov_sum_stored_walk`, over the finished body, following the locals
+     the box came through). A parameter's or another global's option is
+     TUR-E0719. R2 (`ov_gp_walk`): the field read is the box without an
+     owner, so a `match` on it in place reads it -- its arms may copy the
+     plain payload out -- and handing it to a function that only reads it
+     is a counted lend (`ov_form_word_leaf`); binding it by `let`,
+     returning or storing it, and a match arm that binds it whole are
+     TUR-E0720. Still refused: a nested struct that holds an optional
+     struct (a copy of the part would copy the box word), and a sum with
+     two boxed structs in one constructor. A struct of options and scalars
+     alone is not a place (the place needs a container); its `set!` leaks
+     the old box as without the flag. The fold leads with its `int64_t`
+     cast, since a call hoist reads a leading cast as its temp's C type.
+     Fixture: `owned-global-struct-option` (leak-checked, compiled only --
+     the interpreter frees nothing, and prints the same;
+     `(set! g (let [o ...] (S ... o)))` looks through the interpreter's own
+     argument `let` inside the program's).
    - **Not taken: a sum whose payload is a container or a closure**
      (`(Vec (Option (Vec int)))`, a Vec of optional callbacks). The glue
      would free such a field by its descriptor or its drop as easily as a

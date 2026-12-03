@@ -289,6 +289,30 @@ static bool ov_glued_sum(const Type *t) {
     return t && ov_sum_classes(t, &box, &other, 0) && box && !other;
 }
 
+/* P7: a glued sum each of whose constructors holds one payload box at most,
+ * so the live constructor's box names the value (`tur-owned-box-word` folds
+ * a field of one to it): a struct place's field of one is a leaf. */
+static bool ov_glued_sum_one_box(const Type *t) {
+    if (!ov_glued_sum(t)) return false;
+    AdtDef *def = NULL;
+    Type args[16];
+    uint8_t n = 0;
+    if (!type_extract_adt_app(t, &def, args, &n) || !def) {
+        if (t->kind != TY_ADT || !t->as.adt_.def) return false;
+        def = (AdtDef *)t->as.adt_.def;
+        n = 0;
+    }
+    for (uint32_t ci = 0; ci < def->n_ctors; ci++) {
+        uint32_t nb = 0;
+        for (uint32_t fi = 0; fi < def->ctors[ci]->n_fields; fi++)
+            if (ov_sum_field_class(def, &def->ctors[ci]->fields[fi], args, n, 0) == 1) nb++;
+        if (nb > 1) return false;
+    }
+    return true;
+}
+
+static bool ov_sum_fresh(const Expr *x, int d);
+
 /* P7: a by-value sum applied to a type variable -- `(Option A)` in a
  * generic helper such as unwrap.  An instance that makes it a glued sum
  * holds a plain struct in its payload, so matching one keeps nothing (its
@@ -1593,6 +1617,7 @@ void owned_vec_infer_masks(Binding *b, Binding *const *params, uint32_t n_params
     if (!b) return;
     b->owned_vec_nonretain_mask = 0;
     b->owned_vec_returns_fresh = false;
+    b->owned_returns_fresh_sum = false;
     b->owned_returns_fresh_fn = false;
     b->owned_vec_keeps_elems_mask = 0;
     b->owned_copies_tyvar_elem = false;
@@ -1651,6 +1676,9 @@ void owned_vec_infer_masks(Binding *b, Binding *const *params, uint32_t n_params
                          ? b->type.as.fn.result_full_type : &body->type;
     if (ov_is_container(rt))
         b->owned_vec_returns_fresh = ov_fresh(body, 0);
+    /* P7: a function that builds the glued sum it returns. */
+    if (ov_glued_sum_one_box(rt) && !ov_has_return_visit(body, NULL))
+        b->owned_returns_fresh_sum = ov_sum_fresh(body, 0);
 }
 
 /* ------------------------------------------------------------------------- *
@@ -2807,6 +2835,11 @@ void elab_owned_note_let_init(Binding *b, const Expr *init) {
     bool is_read = false;
     (void)ov_init_borrow(init, &is_read);
     if (is_read) b->owned_is_read = true;
+    /* P7: a local bound to a glued sum built afresh. */
+    if (ov_glued_sum_one_box(&b->type) && ov_sum_fresh(init, 0)) {
+        b->owned_sum_fresh = true;
+        b->owned_sum_init = init;
+    }
 }
 
 /* ---- does `x` drop or replace one of the elements of container `c`? ---- */
@@ -3472,9 +3505,88 @@ static bool ov_r2(const Expr *x, OvPos pos) {
     return u.ok;
 }
 
+/* P7: a local whose glued sum a struct place's `set!` took (owned_sum_stored,
+ * ov_sv_sum) has handed over its payload box: the place frees it on a later
+ * `set!`, and the local still points at it.  So it may be used that once --
+ * a second read, or the one read run again by a loop, a closure or a
+ * `defer`, could read the freed box.  Uses are counted over the rest of the
+ * binding's `let`, after the whole body is elaborated. */
+typedef struct { const Binding *b; uint32_t uses; bool rep; const Expr *bad; } OvSumUse;
+static bool ov_sum_use_visit(const Expr *c, void *ud);
+static void ov_sum_uses(OvSumUse *u, const Expr *x) {
+    if (!x) return;
+    switch (x->kind) {
+        case EX_VAR:
+            if (x->as.var.binding == u->b) {
+                if (++u->uses > 1 || u->rep) { if (!u->bad) u->bad = x; }
+            }
+            return;
+        case EX_CLOSURE: {
+            const struct Closure *c = x->as.closure_.closure;
+            for (uint32_t i = 0; c && i < c->n_captures; i++)
+                if (c->captures[i] == u->b) { u->uses += 2; if (!u->bad) u->bad = x; }
+            return;
+        }
+        case EX_FN: case EX_FN_DEF: return;
+        case EX_WHILE: case EX_DEFER: {
+            bool saved = u->rep;
+            u->rep = true;
+            cps_visit_children(x, ov_sum_use_visit, u);
+            u->rep = saved;
+            return;
+        }
+        default: break;
+    }
+    cps_visit_children(x, ov_sum_use_visit, u);
+}
+static bool ov_sum_use_visit(const Expr *c, void *ud) {
+    ov_sum_uses((OvSumUse *)ud, c);
+    return false;
+}
+
+static bool ov_sum_stored_visit(const Expr *c, void *ud);
+static void ov_sum_stored_walk(bool *ok, const Expr *x) {
+    if (!x) return;
+    if (x->kind == EX_LET || x->kind == EX_LETREC) {
+        for (uint32_t j = 0; j < x->as.let_.n; j++) {
+            const Binding *lb = x->as.let_.bindings[j].binding;
+            if (!lb || !lb->owned_sum_stored) continue;
+            OvSumUse u = { lb, 0, false, NULL };
+            for (uint32_t i = x->kind == EX_LETREC ? 0 : j + 1; i < x->as.let_.n; i++)
+                ov_sum_uses(&u, x->as.let_.bindings[i].init);
+            ov_sum_uses(&u, x->as.let_.body);
+            if (!u.bad) continue;
+            const char *nm = lb->name && lb->name->name ? lb->name->name : "?";
+            experiment_warn_if_used("owned-containers");
+            diag_emit_with_code(DIAG_ERROR, u.bad->span, TUR_E0719_OWN_ARG_NOT_AN_OWNER,
+                                "'%s' handed the payload of its optional struct to a `^mut` "
+                                "global's `set!`, which frees it when a later `set!` "
+                                "replaces it, so '%s' may be used only there, once -- this "
+                                "use %s; build a fresh one for the `set!`, or read the "
+                                "global's field instead (owned-containers-plan P7)",
+                                nm, nm, u.uses > 1 ? "is another" : "runs again (a loop or a `defer`)");
+            *ok = false;
+        }
+    }
+    if (x->kind == EX_CLOSURE && x->as.closure_.closure && x->as.closure_.closure->fn)
+        ov_sum_stored_walk(ok, x->as.closure_.closure->fn->body);
+    else if (x->kind == EX_FN && x->as.fn_.fn)
+        ov_sum_stored_walk(ok, x->as.fn_.fn->body);
+    cps_visit_children(x, ov_sum_stored_visit, ok);
+}
+static bool ov_sum_stored_visit(const Expr *c, void *ud) {
+    ov_sum_stored_walk((bool *)ud, c);
+    return false;
+}
+
 bool elab_owned_check_reads(Elab *e, Binding *fn, Binding *const *params,
                             uint32_t n_params, const Expr *body) {
     if (!g_opt_owned_containers || !body) return true;
+    {
+        bool sok = true;
+        ov_sum_stored_walk(&sok, body);
+        if (!sok) return false;
+    }
     g_ov_cur_fn = fn && fn->name ? fn->name : e->current_fn_name;
     /* P7: a function whose value is, on every path, a read of an element of
      * one parameter returns that read -- its callers take the call for it,
@@ -3628,9 +3740,10 @@ bool elab_owned_check_container_global_set(const Binding *b, Span at) {
                    ? "its initial value is not its constructor over fresh "
                      "containers and closures, so it does not own them"
                    : "it is a struct with a field that holds something a `set!` "
-                     "does not free yet (a sum that carries a container or a "
-                     "struct, such as an Option of a Vec, or a nested struct "
-                     "that holds an rc handle)")
+                     "does not free yet (a sum that carries a container, such "
+                     "as an Option of a Vec, or two boxed structs in one "
+                     "constructor; or a nested struct that holds an rc handle "
+                     "or a sum that carries a struct)")
         : ov_container_place_kind(b) == OC_NONE
             ? "its elements own something a `set!` of the global does not free "
               "(a sum that carries a container, a closure or itself, such as "
@@ -4171,6 +4284,26 @@ static uint32_t ov_struct_rcs(const AdtDef *def, OvLeaf *out) {
     return n;
 }
 
+/* P7: the glued sum fields of struct `def` -- `(Option Pos)`, one payload
+ * box per constructor at most -- as one-step paths.  Each holds its payload
+ * box, which a `set!` frees when the new value holds it in none of them
+ * (ov_struct_place_rewrite_set).  Only its own, as with rc handles. */
+static uint32_t ov_struct_sums(const AdtDef *def, OvLeaf *out) {
+    uint32_t n = 0;
+    if (!def) return 0;
+    const CtorDef *c = def->ctors[0];
+    for (uint32_t fi = 0; fi < c->n_fields && fi < 256 && n < OV_MAX_LEAVES; fi++) {
+        const Type *ft = c->fields[fi].full_type;
+        if (!ft || c->fields[fi].drop_inner_def || !ov_glued_sum_one_box(ft)) continue;
+        memset(&out[n], 0, sizeof out[n]);
+        out[n].n = 1;
+        out[n].idx[0] = (uint8_t)fi;
+        out[n].type = ft;
+        n++;
+    }
+    return n;
+}
+
 /* The def that holds the last field of path `p` into `def` (each step but
  * the last a nested part), or NULL. */
 static const AdtDef *ov_path_holder(const AdtDef *def, const OvLeaf *p) {
@@ -4218,6 +4351,9 @@ static const AdtDef *ov_struct_place_type(const Type *t) {
         /* P7: an rc handle, released by a `set!` (ov_struct_rcs). */
         if (c->fields[fi].kind == TY_RC) continue;
         const Type *ft = c->fields[fi].full_type;
+        /* P7: an Option of a plain struct, its payload box freed by a `set!`
+         * (ov_struct_sums). */
+        if (ft && !c->fields[fi].drop_inner_def && ov_glued_sum_one_box(ft)) continue;
         if (!ft) {
             /* A scalar field carries its kind alone. */
             if (ov_scalar_kind(c->fields[fi].kind) && !c->fields[fi].drop_inner_def) continue;
@@ -4469,6 +4605,7 @@ typedef struct {
     uint64_t       own;            /* the global's own leaves claimed */
     const Binding *moved[16];
     uint32_t       n_moved;
+    uint64_t       sum_own;        /* P7: the glued sum fields claimed */
     Span           at;             /* where a refusal points, when deeper */
     bool           has_at;
     char           whybuf[256];
@@ -4595,6 +4732,123 @@ static const char *ov_sv_rc(OvSv *s, const Expr *a, const Expr *lt) {
            "call's result, or a local (moved)";
 }
 
+/* P7: does `x` hold a payload box nothing else does, for a glued sum field
+ * of a struct place's new value?  Its constructor (which boxes the payload
+ * afresh), a call of a function that returns one, or a local bound to one
+ * (the store keeps it from freeing the box). */
+static bool ov_sum_fresh(const Expr *x, int d) {
+    x = ov_peel(x);
+    if (!x || d > 8) return false;
+    switch (x->kind) {
+        case EX_CALL: {
+            /* Its constructor, which boxes the payload afresh, or a call of
+             * a function that returns one built so (owned_returns_fresh_sum)
+             * -- not any call: a getter of another global's field would hand
+             * over a box that global still holds. */
+            if (x->as.call_.ctor) return true;
+            const Binding *fb = (!x->as.call_.fn_expr && call_dispatch_is_static(x))
+                                    ? x->as.call_.fn_binding : NULL;
+            return fb && fb->owned_returns_fresh_sum;
+        }
+        case EX_VAR: {
+            const Binding *vb = x->as.var.binding;
+            return vb && !vb->is_global && !vb->is_param && vb->owned_sum_fresh;
+        }
+        case EX_IF:
+            return x->as.if_.else_or_null && ov_sum_fresh(x->as.if_.then_, d + 1) &&
+                   ov_sum_fresh(x->as.if_.else_or_null, d + 1);
+        case EX_MATCH:
+            for (uint32_t i = 0; i < x->as.match_.n_arms; i++)
+                if (!ov_sum_fresh(x->as.match_.arms[i].body, d + 1)) return false;
+            return x->as.match_.n_arms > 0;
+        case EX_LET: case EX_LETREC:
+            return ov_sum_fresh(x->as.let_.body, d + 1);
+        case EX_DO: {
+            uint32_t nv = ov_do_value_items(x);
+            return nv > 0 && ov_sum_fresh(x->as.do_.items[nv - 1], d + 1);
+        }
+        default:
+            return false;
+    }
+}
+
+/* P7: the locals a glued sum field of a struct place's new value takes its
+ * payload from -- ov_sum_fresh's EX_VAR answers, and the locals their own
+ * inits were -- marked owned_sum_stored, so ov_sum_stored_walk holds each
+ * to that one use: the place frees the payload on a later `set!`. */
+static void ov_sum_mark_stored(const Expr *x, int d) {
+    x = ov_peel(x);
+    if (!x || d > 8) return;
+    switch (x->kind) {
+        case EX_VAR: {
+            Binding *vb = (Binding *)x->as.var.binding;
+            if (!vb || vb->is_global || vb->is_param || vb->owned_sum_stored) return;
+            vb->owned_sum_stored = true;
+            if (vb->owned_sum_init) ov_sum_mark_stored(vb->owned_sum_init, d + 1);
+            return;
+        }
+        case EX_IF:
+            ov_sum_mark_stored(x->as.if_.then_, d + 1);
+            ov_sum_mark_stored(x->as.if_.else_or_null, d + 1);
+            return;
+        case EX_MATCH:
+            for (uint32_t i = 0; i < x->as.match_.n_arms; i++)
+                ov_sum_mark_stored(x->as.match_.arms[i].body, d + 1);
+            return;
+        case EX_LET: case EX_LETREC:
+            ov_sum_mark_stored(x->as.let_.body, d + 1);
+            return;
+        case EX_DO: {
+            uint32_t nv = ov_do_value_items(x);
+            if (nv > 0) ov_sum_mark_stored(x->as.do_.items[nv - 1], d + 1);
+            return;
+        }
+        default:
+            return;
+    }
+}
+
+/* P7: the argument at glued sum field `fi` of the new value: why it is not
+ * one the place can own, or NULL.  The global's own field (any of them,
+ * once) keeps its box. */
+static const char *ov_sv_sum(OvSv *s, const Expr *a, const Expr *lt) {
+    const Expr *a0 = a;
+    if (lt) {
+        const Expr *pv = ov_peel(a);
+        for (uint32_t j = 0; pv && pv->kind == EX_VAR && j < lt->as.let_.n; j++)
+            if (lt->as.let_.bindings[j].binding == pv->as.var.binding) {
+                a = lt->as.let_.bindings[j].init;
+                break;
+            }
+    }
+    OvLeaf p;
+    if (ov_own_path(s->g, a, &p)) {
+        OvLeaf sm[OV_MAX_LEAVES];
+        uint32_t ns = ov_struct_sums(s->gdef, sm);
+        for (uint32_t si = 0; si < ns && si < 64; si++) {
+            if (sm[si].n != p.n || memcmp(sm[si].idx, p.idx, p.n) != 0) continue;
+            if (s->sum_own & ((uint64_t)1 << si)) break;
+            s->sum_own |= (uint64_t)1 << si;
+            return NULL;
+        }
+        s->at = a->span; s->has_at = true;
+        return "one it can own, but it is the global's own, which another field already holds";
+    }
+    if (ov_sum_fresh(a, 0)) {
+        /* The let local the value was named by (`lt`), and every local the
+         * payload came through, may be used only here. */
+        const Expr *pv = ov_peel(a0);
+        if (a0 != a && pv && pv->kind == EX_VAR && pv->as.var.binding &&
+            !pv->as.var.binding->is_global && !pv->as.var.binding->is_param)
+            ((Binding *)pv->as.var.binding)->owned_sum_stored = true;
+        ov_sum_mark_stored(a, 0);
+        return NULL;
+    }
+    s->at = a->span; s->has_at = true;
+    return "one it can own: its constructor, `(Some (Pos 1 2))`, a call of a function "
+           "that builds one, a local bound to one of those, or the global's own";
+}
+
 static const char *ov_sv_arg(OvSv *s, const Expr *a, const Type *at, const AdtDef *part,
                              const Expr *lt, int depth) {
     if (lt) {
@@ -4690,9 +4944,12 @@ static bool ov_struct_place_value_ok(const Binding *g, const Expr *value) {
     if (def && c && c->kind == EX_CALL && !c->as.call_.ctor && !c->as.call_.fn_expr &&
         call_dispatch_is_static(c) && c->type.kind == TY_ADT && c->type.as.adt_.def == def)
         return ov_struct_place_rebuild_ok(g, c);
-    /* The interpreter's shape: the arguments bound in a `let` around it. */
+    /* The interpreter's shape: the arguments bound in a `let` around it --
+     * inside one the program wrote, `(set! g (let [o ...] (S ... o)))`.
+     * The innermost names the arguments; a local of an outer one answers
+     * for itself (a fresh sum's flag, a container moved). */
     const Expr *lt = NULL;
-    if (c && c->kind == EX_LET) {
+    for (int ld = 0; c && c->kind == EX_LET && ld < 4; ld++) {
         lt = c;
         c = ov_peel(c->as.let_.body);
     }
@@ -4732,6 +4989,23 @@ static bool ov_struct_place_value_ok(const Binding *g, const Expr *value) {
                                 "it can own, but %s (owned-containers-plan P7)",
                                 gn, fname, why);
             return false;
+        }
+        /* P7: a glued sum field -- a payload box it can own. */
+        {
+            const Type *sft = def->ctors[0]->fields[fi].full_type;
+            if (sft && !def->ctors[0]->fields[fi].drop_inner_def && ov_glued_sum_one_box(sft)) {
+                const char *why = ov_sv_sum(&sv, c->as.call_.args[fi], lt);
+                if (!why) continue;
+                experiment_warn_if_used("owned-containers");
+                diag_emit_with_code(DIAG_ERROR, sv.has_at ? sv.at : c->as.call_.args[fi]->span,
+                                    TUR_E0719_OWN_ARG_NOT_AN_OWNER,
+                                    "'%s' is a `^mut` global whose `set!` frees the payload "
+                                    "of its field '%s' when the new value does not hold it, "
+                                    "so that field of its new value must be %s "
+                                    "(owned-containers-plan P7)",
+                                    gn, fname, why);
+                return false;
+            }
         }
         /* P7: an rc handle field -- one with a count of its own. */
         if (def->ctors[0]->fields[fi].kind == TY_RC) {
@@ -4816,8 +5090,8 @@ static Form *ov_sym_target(Elab *e, const void *ud, Span span) {
  *       (when (= __ov_place_s 2) (tur-owned-place-park ID (fn [] (do FREE 0))))))
  *
  * FREE is `(do (when __ov_dead_0 (free __ov_old_0)) ...)`. */
-/* P7: the old words of `ls` (the boxed parts), each released by `rel`
- * when the new value holds it at none of them:
+/* P7: the old words of `ls` (the boxed parts, or the glued sum fields),
+ * each released by `rel` when the new value holds it at none of them:
  *   __ov_old_<p>i  (tur-owned-box-word (& PATH-in-g))
  *   __ov_dead_<p>i (not (or (tur-owned-same? __ov_old_<p>i
  *                                            (tur-owned-box-word (& PATH-in-new))) ...))
@@ -4880,9 +5154,11 @@ static Form *ov_struct_place_rewrite_set(Elab *e, const Form *call, const Bindin
         else leaves[nc++] = all[li];
     }
     uint32_t nbx = ov_struct_boxes(def, boxes);
-    OvLeaf rcs[OV_MAX_LEAVES];
+    OvLeaf rcs[OV_MAX_LEAVES], sums[OV_MAX_LEAVES];
     uint32_t nrc = ov_struct_rcs(def, rcs);
-    Form **binds = (Form **)arena_alloc(a, (2 + 4 * (nc + ncl + nbx + nrc)) * sizeof(Form *));
+    uint32_t nsm = ov_struct_sums(def, sums);
+    Form **binds = (Form **)arena_alloc(a, (2 + 4 * (nc + ncl + nbx + nrc + nsm)) *
+                                               sizeof(Form *));
     /* P7 S3: each closure field the new value lets go of goes to the place,
      * which drops it now or once no use of the global is running:
      * `(when __ov_dead_i (tur-owned-place-replace ID __ov_old_i 1))`. */
@@ -4898,7 +5174,7 @@ static Form *ov_struct_place_rewrite_set(Elab *e, const Form *call, const Bindin
     }
     binds[nb++] = form_sym(a, sp, intern_cstr(e->st, "__ov_place_new"));
     binds[nb++] = nv;
-    Form **free_i = (Form **)arena_alloc(a, (nc + nbx + nrc + 2) * sizeof(Form *));
+    Form **free_i = (Form **)arena_alloc(a, (nc + nbx + nrc + nsm + 2) * sizeof(Form *));
     uint32_t nf = 0;
     free_i[nf++] = form_sym(a, sp, intern_cstr(e->st, "do"));
     const Symbol *newsym = intern_cstr(e->st, "__ov_place_new");
@@ -4972,6 +5248,12 @@ static Form *ov_struct_place_rewrite_set(Elab *e, const Form *call, const Bindin
      * (`tur-owned-box-word` folds to it), read before the store; what was in
      * the box is the leaves' business above. */
     ov_word_leaves_free(e, def, b, sp, boxes, nbx, "b", "tur-owned-box-release",
+                        binds, &nb, free_i, &nf);
+    /* P7: each payload box of a glued sum field the new value holds in none
+     * of them -- the word `tur-owned-box-word` folds the field to is the
+     * live constructor's box (0 for one without, `None`), and the box holds
+     * a plain struct, so freeing it frees all. */
+    ov_word_leaves_free(e, def, b, sp, sums, nsm, "s", "tur-owned-box-release",
                         binds, &nb, free_i, &nf);
     /* P7: each rc handle field's count.  Every handle the new value holds
      * carries a count of its own (R1: a fresh one, a clone -- a constructor
@@ -5151,14 +5433,18 @@ static Binding *ov_form_place_field(Elab *e, const Form *f, const AdtDef **holde
     return NULL;
 }
 
-/* P7: a Form that reads an rc handle field of a struct place, `(. g h)` /
- * `(.h g)`, at any depth: the place. */
-static Binding *ov_form_rc_leaf(Elab *e, const Form *f) {
+/* P7: a Form that reads an rc handle field or a glued sum field of a
+ * struct place, `(. g h)` / `(.h g)`: the place. */
+static bool ov_glued_sum_one_box(const Type *t);
+static Binding *ov_form_word_leaf(Elab *e, const Form *f) {
     const AdtDef *hd = NULL;
     uint32_t hfi = 0, hn = 0;
     Binding *pb = ov_form_place_field(e, f, &hd, &hfi, &hn);
-    return (pb && hd && hfi < hd->ctors[0]->n_fields &&
-            hd->ctors[0]->fields[hfi].kind == TY_RC) ? pb : NULL;
+    if (!pb || !hd || hfi >= hd->ctors[0]->n_fields || hn != 1) return NULL;
+    const CtorField *fl = &hd->ctors[0]->fields[hfi];
+    if (fl->kind == TY_RC) return pb;
+    if (fl->full_type && !fl->drop_inner_def && ov_glued_sum_one_box(fl->full_type)) return pb;
+    return NULL;
 }
 
 static Binding *ov_form_struct_leaf(Elab *e, const Form *f, const Type **t) {
@@ -5402,9 +5688,10 @@ static Form *ov_container_place_rewrite_call(Elab *e, Form *call) {
     for (uint32_t i = 1; i < call->as.list.len; i++) {
         const Form *a = call->as.list.items[i];
         Binding *pb = ov_form_container_place(e, a);
-        /* P7: an rc handle field, lent: a `set!` under the call parks the
-         * release of its count. */
-        if (!pb) pb = ov_form_rc_leaf(e, a);
+        /* P7: an rc handle field or a glued sum field, lent: a `set!` under
+         * the call parks the release of its count or the free of its
+         * payload. */
+        if (!pb) pb = ov_form_word_leaf(e, a);
         /* A closure element handed to code that may call it. */
         if (!pb && runs_code) {
             Binding *rb = ov_form_elem_read_place(e, a);
@@ -5521,6 +5808,20 @@ static const Binding *ov_struct_place_rc_leaf(const Expr *x) {
     if (!g) return NULL;
     OvLeaf ls[OV_MAX_LEAVES];
     uint32_t n = ov_struct_rcs(ov_byval_struct(&g->type), ls);
+    for (uint32_t li = 0; li < n; li++)
+        if (ls[li].n == p.n && memcmp(ls[li].idx, p.idx, p.n) == 0) return g;
+    return NULL;
+}
+
+/* P7: `x` reads one of a struct place's glued sum fields, `(. g sel)` of an
+ * `(Option Pos)`: that place.  The value is inline, but its payload box is
+ * the place's. */
+static const Binding *ov_struct_place_sum_leaf(const Expr *x) {
+    OvLeaf p;
+    const Binding *g = ov_struct_place_path(x, &p);
+    if (!g) return NULL;
+    OvLeaf ls[OV_MAX_LEAVES];
+    uint32_t n = ov_struct_sums(ov_byval_struct(&g->type), ls);
     for (uint32_t li = 0; li < n; li++)
         if (ls[li].n == p.n && memcmp(ls[li].idx, p.idx, p.n) == 0) return g;
     return NULL;
@@ -5677,6 +5978,7 @@ static bool ov_gp_visit(const Expr *c, void *ud) {
 
 static bool ov_gp_struct_field_read(const OvGp *w, const Expr *a) {
     if (ov_closure_field_read(ov_peel_fn_arg(a))) return true;   /* P7 S3 */
+    if (ov_struct_place_sum_leaf(a)) return true;                 /* P7 (R1 claims it) */
     if (ov_struct_place_part(a)) return true;                     /* P7 S4 */
     const Binding *fg = ov_gp_place(w, a);
     const Expr *pk = ov_peel(a);
@@ -5742,6 +6044,20 @@ static void ov_gp_walk(OvGp *w, const Expr *x, bool value_free) {
                     return;
                 }
             }
+            /* P7: a glued sum field shares its payload box with whatever
+             * holds the value read. */
+            {
+                const Binding *sg = ov_struct_place_sum_leaf(x);
+                if (sg) {
+                    if (!value_free)
+                        ov_place_note_keep((Binding *)sg, x->span,
+                                           "hands on one of its optional structs, whose "
+                                           "payload a `set!` frees -- match on it in place, "
+                                           "`(match (. g sel) (Some p) ...)`, or pass it to a "
+                                           "function that only reads it");
+                    return;
+                }
+            }
             /* P7: a field read through one, `(. @(. g h) f)`, copies it. */
             {
                 const Binding *rg = ov_rc_payload_read(x);
@@ -5760,6 +6076,20 @@ static void ov_gp_walk(OvGp *w, const Expr *x, bool value_free) {
                 if (ov_struct_place_path(x, &pp)) return;
             }
             break;
+        }
+        /* P7: a match on a glued sum field copies the payload struct out of
+         * its box (unless an arm binds the whole value). */
+        case EX_MATCH: {
+            if (!ov_struct_place_sum_leaf(x->as.match_.scrutinee)) break;
+            bool whole = false;
+            for (uint32_t i = 0; i < x->as.match_.n_arms; i++)
+                if (x->as.match_.arms[i].pattern.is_var) whole = true;
+            if (whole) break;
+            for (uint32_t i = 0; i < x->as.match_.n_arms; i++) {
+                ov_gp_walk(w, x->as.match_.arms[i].guard, true);
+                ov_gp_walk(w, x->as.match_.arms[i].body, value_free);
+            }
+            return;
         }
         /* P7: a count of its own, or a read of the count. */
         case EX_RC_CLONE:
@@ -5871,8 +6201,8 @@ static void ov_gp_walk(OvGp *w, const Expr *x, bool value_free) {
                 /* P7: an rc handle field lent to a callee that keeps nothing
                  * of it (the call is counted: a `set!` under it parks the
                  * release, ov_container_place_rewrite_call). */
-                if (ov_struct_place_rc_leaf(a) && fb && !x->as.call_.ctor &&
-                    ov_callee_lends(fb, i))
+                if ((ov_struct_place_rc_leaf(a) || ov_struct_place_sum_leaf(a)) && fb &&
+                    !x->as.call_.ctor && ov_callee_lends(fb, i))
                     continue;
                 const Binding *ag = ov_gp_place(w, a);
                 if (ag) {

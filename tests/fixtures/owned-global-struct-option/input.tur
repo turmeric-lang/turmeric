@@ -1,0 +1,74 @@
+;; owned-containers-plan P7 (--enable=owned-containers): a struct global
+;; with an `(Option Pos)` field beside its Vec.  The option is stored in the
+;; struct, its `Pos` in a box of its own, so the global owns that box, and a
+;; `set!` frees it when the new value does not hold it.  The new value's
+;; option must be one whose box nothing else holds: its constructor, a call
+;; of a function that builds one (`mk`), a local bound to one of those and
+;; used only there (`put-local`, `fresh-each-turn`), or the global's own
+;; (`keep-sel`, `step`).
+;;
+;;   sel-x / opt-x -- a match on the field in place, and the field lent to a
+;;              function that only reads it
+;;   swap-and-read -- the field lent to a function that reassigns the global
+;;              while it holds the option, so the free waits until it
+;;              returns (the call is counted) and the read after the `set!`
+;;              sees the old payload
+;;   copy-out -- a match arm that copies the plain `Pos` out, which stays
+;;              readable after the `set!` frees the box
+;;   in-let -- a `let` inside the `set!` value
+;;
+;; Refused instead (TUR-E0719 / TUR-E0720): a local used again after the
+;; `set!` took its option, or stored from a loop or a closure; a parameter's
+;; or another global's option; and the field bound by `let`, returned,
+;; stored, or bound whole by a match arm.
+
+(defstruct Pos [x : int y : int])
+(defstruct S [items : (Vec int) sel : (Option Pos) n : int])
+(def ^mut g : S (S (vec-new) (Some (Pos 1 2)) 0))
+
+(defn sel-x [] : int (match (.sel g) (Some p) (.x p) (None) -1))
+(defn mk [k : int] : (Option Pos) (if (> k 0) (Some (Pos k k)) (None)))
+(defn opt-x [o : (Option Pos)] : int (match o (Some p) (.x p) (None) -1))
+(defn swap-and-read [o : (Option Pos)] : int
+  (set! g (S (vec-new) (Some (Pos 50 50)) 9))
+  (opt-x o))
+(defn step [w : &S] : S (S (. @w items) (. @w sel) (+ (. @w n) 1)))
+(defn put-local [] : int
+  (let [o (Some (Pos 5 6))]
+    (set! g (S (vec-new) o 1)))
+  0)
+(defn fresh-each-turn [] : int
+  (let [^mut i 0]
+    (while (< i 3)
+      (let [o (mk i)]
+        (set! g (S (vec-new) o i)))
+      (set! i (+ i 1))))
+  0)
+(defn copy-out [] : int
+  (let [p (match (.sel g) (Some q) q (None) (Pos 0 0))]
+    (set! g (S (vec-new) (None) 0))
+    (.y p)))
+
+(defn main [] : int
+  (println (sel-x))                          ; 1
+  (put-local)
+  (println (sel-x))                          ; 5
+  (set! g (S (vec-new) (mk 9) 2))
+  (println (sel-x))                          ; 9
+  (set! g (S (vec-new) (.sel g) 3))          ; keep-sel: the global's own
+  (println (sel-x))                          ; 9
+  (set! g (S (vec-new) (mk 0) 4))
+  (println (sel-x))                          ; -1
+  (set! g (S (vec-new) (Some (Pos 7 7)) 5))
+  (set! g (step (& g)))
+  (println (sel-x))                          ; 7
+  (println (. g n))                          ; 6
+  (println (opt-x (.sel g)))                 ; 7
+  (println (swap-and-read (.sel g)))         ; 7
+  (println (sel-x))                          ; 50
+  (fresh-each-turn)
+  (println (sel-x))                          ; 2
+  (set! g (let [o (Some (Pos 8 3))] (S (vec-new) o 7)))
+  (println (copy-out))                       ; 3
+  (println (sel-x))                          ; -1
+  0)

@@ -1115,6 +1115,18 @@ struct Binding {
      * every path -- one it built and kept nowhere else -- so a let bound to a
      * call of it owns the container. */
     bool                owned_vec_returns_fresh;
+    /* owned-containers-plan P7: this function returns, on every path, a
+     * glued sum (`(Option Pos)`) whose payload box it built -- a constructor
+     * or a call of another such function -- so a struct place's field may
+     * own it. */
+    bool                owned_returns_fresh_sum;
+    /* ...and this local was bound to one (elab_owned_note_let_init), from
+     * `owned_sum_init`.  A struct place's `set!` that took it marks it
+     * `owned_sum_stored`: the place frees the payload on a later `set!`,
+     * so the local may be used only that once (ov_sum_stored_walk). */
+    bool                owned_sum_fresh;
+    bool                owned_sum_stored;
+    const struct Expr  *owned_sum_init;
     /* owned-containers-plan P7: this function's value is, on every path, a
      * read of an element of parameter (owned_returns_read_param - 1) --
      * `(defn get-it [A] [v : (Vec A) i : int] : A (vec-get v i))` -- so a
