@@ -1,0 +1,32 @@
+;; owned-containers-plan P7 (--enable=owned-containers): a global of a
+;; recursive sum of containers is a deep sum place, and a `set!` frees the
+;; old value's nodes except what the new value holds -- the old value
+;; whole (a push) or a part of it on its own (a pop).  These new values
+;; take something else of it, so the walk would free what they hold or
+;; free it twice; each is refused (TUR-E0719):
+;;
+;;   pushed-pop -- a pop of the old value inside a new node: the old
+;;                 value's head is freed, its rest kept, and only R1's
+;;                 tail rule can tell the two apart
+;;   other      -- another global's list in a new node: that global still
+;;                 holds it
+;;   reuse      -- the old head's Vec and rest in a new node
+;;   twice      -- the old tree in both branches of a new node
+;;
+;; And keeping a part is TUR-E0720: `held` would point into a list the next
+;; `set!` of `stack` frees.
+(defdata L (Cons (Vec int) L) (Nil))
+(defdata Tree (Node (Vec int) Tree Tree) (Leaf))
+
+(def ^mut stack : L (Nil))
+(def ^mut other : L (Nil))
+(def ^mut held : L (Nil))
+(def ^mut tree : Tree (Leaf))
+
+(defn main [] : int
+  (set! stack (Cons (vec-new) (match stack (Cons v r) r (Nil) (Nil))))
+  (set! stack (Cons (vec-new) other))
+  (set! stack (match stack (Cons v r) (Cons v r) (Nil) (Nil)))
+  (set! tree (Node (vec-new) tree tree))
+  (match stack (Cons v r) (set! held r) (Nil) nil)
+  0)

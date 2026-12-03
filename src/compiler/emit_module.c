@@ -22,6 +22,61 @@ const AdtDef *owned_csum_exit_def(const Type *t, bool *node);
 int64_t owned_csum_exit_desc(const Type *t, uint32_t ci, uint32_t fi);
 bool owned_csum_exit_cstruct_leaf(const Type *t, uint32_t ci, uint32_t fi, uint32_t li,
                                   const AdtDef **sdef, const char **name, int64_t *desc);
+int64_t owned_dsum_field_code(const AdtDef *d, uint32_t ci, uint32_t fi, const AdtDef **sub);
+const AdtDef *owned_place_exit_dsum(const Binding *b);
+
+/* owned-containers-plan P7: the table stdlib/vec.tur's tur-owned-sum-walk
+ * frees the nodes of the deep sum def `d` by -- a C expression, the address
+ * of a compound literal of int64 words, so it lives to the end of the block
+ * it is written in:
+ *
+ *   [ offsetof(tag), N,  (tag, M, (offset, code, aux) * M) * N ]
+ *
+ * one entry per constructor with a field to free, each field by its code
+ * (elab_owned.c's ov_dsum_code: > 0 a container's descriptor, -2 a plain
+ * struct's box, -5 a node of `d`, -6 a node of another def, whose own table
+ * is aux).  Every visited node is freed after its fields. */
+void emit_owned_dsum_table(Buf *out, const AdtDef *d, int depth) {
+    if (!d || depth > 8) {
+        buf_puts(out, "INT64_C(0)");
+        return;
+    }
+    char *mn = mangle_adt_name(d->name);
+    uint32_t n = 0;
+    for (uint32_t ci = 0; ci < d->n_ctors; ci++) {
+        const AdtDef *sub = NULL;
+        for (uint32_t fi = 0; d->ctors[ci] && fi < d->ctors[ci]->n_fields; fi++)
+            if (owned_dsum_field_code(d, ci, fi, &sub)) { n++; break; }
+    }
+    buf_printf(out, "(int64_t)(intptr_t)(const int64_t[]){ (int64_t)offsetof(tur_adt_%s, tag), %u",
+               mn, (unsigned)n);
+    for (uint32_t ci = 0; ci < d->n_ctors; ci++) {
+        const CtorDef *c = d->ctors[ci];
+        if (!c) continue;
+        uint32_t m = 0;
+        for (uint32_t fi = 0; fi < c->n_fields; fi++) {
+            const AdtDef *sub = NULL;
+            if (owned_dsum_field_code(d, ci, fi, &sub)) m++;
+        }
+        if (!m) continue;
+        buf_printf(out, ", %u, %u", (unsigned)c->tag, (unsigned)m);
+        for (uint32_t fi = 0; fi < c->n_fields; fi++) {
+            const AdtDef *sub = NULL;
+            int64_t code = owned_dsum_field_code(d, ci, fi, &sub);
+            if (!code) continue;
+            char *mp = adt_field_member_path(d, c, fi);
+            buf_printf(out, ", (int64_t)offsetof(tur_adt_%s, %s), INT64_C(%lld), ", mn, mp,
+                       (long long)code);
+            free(mp);
+            if (code == -6 && sub)
+                emit_owned_dsum_table(out, sub, depth + 1);
+            else
+                buf_puts(out, "0");
+        }
+    }
+    buf_puts(out, " }");
+    free(mn);
+}
 
 /* owned-containers-plan P7: free the sum of containers the C lvalue `x` (of
  * type `t`) holds, at a `^thread-local` place's thread exit, under `guard`:
@@ -22581,6 +22636,19 @@ static int emit_program_inner(Buf *out, const Expr *program) {
                         strcmp(fb2->name->name, "tur-owned-drop-word") == 0)
                         dropw = name_for_binding(&ctx, fb2);
                 }
+                /* P7: a deep sum place's nodes go by stdlib/vec.tur's
+                 * tur-owned-sum-walk (which reaches tur-owned-drop-word
+                 * itself). */
+                char *walkw = NULL;
+                for (uint32_t i2 = 0; i2 < n_items && !walkw; i2++) {
+                    const Expr *e2 = items[i2];
+                    const Binding *fb2 = (e2 && e2->kind == EX_FN_DEF && e2->as.fn_def_.fn)
+                                             ? e2->as.fn_def_.fn->binding : NULL;
+                    if (fb2 && fb2->name &&
+                        strcmp(fb2->name->name, "tur-owned-sum-walk") == 0)
+                        walkw = name_for_binding(&ctx, fb2);
+                }
+                bool walk_used = false;
                 for (uint32_t i2 = 0; i2 < n_items; i2++) {
                     const Expr *e2 = items[i2];
                     if (!e2 || e2->kind != EX_DEF || !e2->as.def_.binding ||
@@ -22620,6 +22688,20 @@ static int emit_program_inner(Buf *out, const Expr *program) {
                         snprintf(slot, sizeof slot, "b->v_%s", bn2);
                         emit_owned_csum_exit_free(&drops, guard, slot, cst, dropw);
                         free(bn2);
+                        continue;
+                    }
+                    /* P7: a deep sum (a list, a tree of containers): every
+                     * node of its last value, by the walk. */
+                    const AdtDef *dsd = owned_place_exit_dsum(tb);
+                    if (dsd) {
+                        if (walkw) {
+                            char *bn2 = name_for_binding(&ctx, tb);
+                            buf_printf(&drops, "    if (b->i_%s) (void)%s(", bn2, walkw);
+                            emit_owned_dsum_table(&drops, dsd, 0);
+                            buf_printf(&drops, ", (int64_t)(intptr_t)b->v_%s, 0, 0);\n", bn2);
+                            free(bn2);
+                            walk_used = true;
+                        }
                         continue;
                     }
                     int64_t desc = dropw ? owned_place_exit_desc(tb) : 0;
@@ -22715,6 +22797,10 @@ static int emit_program_inner(Buf *out, const Expr *program) {
                     snprintf(decl, sizeof decl, "static int64_t %s(int64_t, int64_t);\n", dropw);
                     buf_puts(&file, decl);
                 }
+                if (walk_used)
+                    buf_printf(&file, "static int64_t %s(int64_t, int64_t, int64_t, int64_t);\n",
+                               walkw);
+                free(walkw);
                 free(dropw);
                 if (glue_decls.len) buf_write(&file, glue_decls.data, glue_decls.len);
                 buf_free(&glue_decls);

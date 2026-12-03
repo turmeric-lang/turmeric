@@ -394,6 +394,22 @@ so far:
   holds a closure where no place frees it -- a recursive `defdata`, or a
   closure inside a `^copy` struct inside the sum -- is refused its `set!`
   (TUR-E0722), which would leak the closure.
+- **A `^mut` global may be a recursive `defdata` of containers** -- a
+  stack, `(def ^mut stack : L (Nil))` of `(defdata L (Cons (Vec int) L)
+  (Nil))`, or a tree. A `set!` frees the nodes of the old value and the
+  containers they hold, except what the new value still holds, so the new
+  value may push onto the old one, `(set! stack (Cons (vec-of 1) stack))`,
+  pop it, `(set! stack (match stack (Cons v r) r (Nil) (Nil)))`, or replace
+  it: a constructor over fresh containers and nodes or locals (moved), or a
+  call of a function that builds one. Putting any other part of the old
+  value in a new node, or the old value twice, is TUR-E0719. Read it with a
+  `match` in place, or lend it by reference to a function that keeps
+  nothing of it, `(depth (& stack))` of `[s : (& L)]` -- passed by value
+  it would move out of the global; an arm's node or container is the
+  global's, so binding one by `let`, returning it or storing it is
+  TUR-E0720. A `^thread-local` one's last value is freed at its thread's
+  exit. Not yet: a recursive `defdata` that holds a closure, a generic one
+  (`(List (Vec int))`), and one in a struct's field.
 - **A global owns only an initial value nothing else holds.** Start it
   from a constructor, a fresh container, `(rc/of ...)`, or a call of a
   function that builds one -- not from another global's option or
@@ -414,8 +430,9 @@ so far:
   container, such as an `Option` of a `Vec` -- an `Option` of an `int` or
   of a plain struct is freed; a `Set` element or `Map` key that owns
   something -- a plain struct is freed), or a sum that carries a container
-  or a closure (a defdata that is recursive or also holds a struct that
-  owns something besides containers and closures) is not
+  or a closure (a recursive defdata that holds a closure or is generic, or
+  a defdata that also holds a struct that owns something besides
+  containers and closures) is not
   freed when a `set!` replaces it, so for now the flag refuses the `set!`
   (TUR-E0722) rather than leak it. Change the container in place (`vec-push!`,
   `vec-set!`, `mutmap-set!`, ...). The rest of phase P7 of the plan lifts

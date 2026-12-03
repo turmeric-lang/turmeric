@@ -659,6 +659,18 @@ static bool g_ov_any_container_place;
  * containers -- `(defdata Mode (Idle) (Drag (Vec int) int))`, a malloc'd node
  * the global's word points at (ov_csum_def). */
 #define OV_CSUM_PLACE 11
+/* P7: owned_place_kind of a global of a carrier sum that holds itself (a
+ * list, a tree) or another sum of containers -- `(defdata L (Cons (Vec
+ * int) L) (Nil))` -- freed by a walk of its nodes (ov_dsum_def). */
+#define OV_DSUM_PLACE 12
+static const AdtDef *ov_dsum_def(const Type *t);
+static bool ov_dsum_fresh(const Expr *x);
+static bool ov_dsum_binder_type(const Type *t);
+static bool ov_dsum_place_value_ok(const Binding *g, const Expr *value);
+static Form *ov_dsum_place_rewrite_set(Elab *e, const Form *call, const Binding *b);
+/* The push depth R1 of the last deep sum place's `set!` value found, which
+ * elab_owned_note_let_init hands to the rewrite's `__ov_place_d`. */
+static int64_t g_ov_dsum_depth;
 static const AdtDef *ov_csum_def(const Type *t);
 static bool ov_csum_fresh(const Expr *x, int d);
 static bool ov_csum_exit_ok(const Type *t);
@@ -860,7 +872,7 @@ static bool g_ov_payload_alias;
  * payload mask) a sum over type variables. */
 static bool ov_payload_owner_arg(const Type *at) {
     if (!at) return false;
-    return ov_optc_inner(at, NULL) || ov_csum_def(at) ||
+    return ov_optc_inner(at, NULL) || ov_csum_def(at) || ov_dsum_def(at) ||
            (g_ov_payload_alias && ov_sum_over_tyvars(at));
 }
 
@@ -1044,8 +1056,10 @@ static bool ov_ok(OvWalk *w, const Expr *x, bool value_free) {
             {
                 const Expr *sc = ov_peel(x->as.match_.scrutinee);
                 bool optc = sc && ov_optc_inner(&sc->type, NULL);
-                /* (a carrier sum's container binders, OV_CSUM_PLACE's) */
-                bool csum = sc && ov_csum_def(&sc->type);
+                /* (a carrier sum's container binders, OV_CSUM_PLACE's; a deep
+                 * sum's node binders too, OV_DSUM_PLACE's) */
+                bool dsum = sc && ov_dsum_def(&sc->type);
+                bool csum = sc && (ov_csum_def(&sc->type) || dsum);
                 if (sc && ov_is_v_var(w, sc) &&
                     (optc || csum || (g_ov_payload_alias && ov_sum_over_tyvars(&sc->type)))) {
                     for (uint32_t i = 0; i < x->as.match_.n_arms; i++) {
@@ -1057,7 +1071,8 @@ static bool ov_ok(OvWalk *w, const Expr *x, bool value_free) {
                         }
                         for (uint32_t j = 0; pt->bindings && j < pt->n_bindings; j++) {
                             if (!pt->bindings[j]) continue;
-                            if (csum ? !ov_csum_binder(pt->bindings[j])
+                            if (csum ? !(ov_csum_binder(pt->bindings[j]) ||
+                                         (dsum && ov_dsum_binder_type(&pt->bindings[j]->type)))
                                      : (!optc && pt->bindings[j]->type.kind != TY_TYVAR))
                                 continue;
                             if (w->n_alias == OV_MAX_ALIAS) { w->overflow = true; return false; }
@@ -1377,7 +1392,7 @@ static bool ov_param_candidate(const Binding *p) {
     if (!p) return false;
     return ov_is_container(&p->type) || ov_glued_sum(&p->type) ||
            ov_sum_over_tyvars(&p->type) || p->type.kind == TY_TYVAR ||
-           ov_optc_inner(&p->type, NULL) || ov_csum_def(&p->type) ||
+           ov_optc_inner(&p->type, NULL) || ov_csum_def(&p->type) || ov_dsum_def(&p->type) ||
            /* a by-value struct of containers: a carrier sum's binder of one
             * is handed to it whole (ov_csum_binder) */
            ov_csum_type_cstruct(&p->type);
@@ -1829,7 +1844,7 @@ static bool ov_ref_container_param(const Binding *p) {
     if (!p || p->type.kind != TY_REF_IMMUT || !p->type.as.ref_borrow.target_full) return false;
     const Type *t = p->type.as.ref_borrow.target_full;
     return ov_is_container(t) || ov_optc_inner(t, NULL) || ov_glued_sum(t) ||
-           ov_csum_def(t);
+           ov_csum_def(t) || ov_dsum_def(t);
 }
 
 /* Does `body` only lend what the `&C` parameter `p` borrows?  The walk
@@ -1981,27 +1996,35 @@ void owned_vec_infer_masks(Binding *b, Binding *const *params, uint32_t n_params
     for (uint32_t i = 0; i < n_params && i < 32; i++)
         if (ov_param_candidate(params[i]) || (params[i] && params[i]->type.kind == TY_RC))
             m |= 1u << i;
-    uint32_t prev;
+    /* P7: and the payload mask -- the same walk, a type-variable payload's
+     * `match` binder taken for the parameter (ov_callee_lends_arg).  The two
+     * are one fixed point: a recursive call that hands on a parameter whose
+     * payload owns something (a deep sum's rest, `(total r)`) asks for both
+     * bits. */
+    uint32_t pm = m, mprev, pmprev;
     do {
-        prev = m;
-        b->owned_vec_nonretain_mask = m;
-        for (uint32_t i = 0; i < n_params && i < 32; i++) {
-            if (!(m & (1u << i))) continue;
-            /* P7: an rc handle parameter (a struct place's rc field lent). */
-            if (params[i]->type.kind == TY_RC) {
-                if (!ov_rc_lend_ok(params[i], body)) m &= ~(1u << i);
-                continue;
+        mprev = m;
+        pmprev = pm;
+        b->owned_payload_nonretain_mask = pm;
+        uint32_t prev;
+        do {
+            prev = m;
+            b->owned_vec_nonretain_mask = m;
+            for (uint32_t i = 0; i < n_params && i < 32; i++) {
+                if (!(m & (1u << i))) continue;
+                /* P7: an rc handle parameter (a struct place's rc field lent). */
+                if (params[i]->type.kind == TY_RC) {
+                    if (!ov_rc_lend_ok(params[i], body)) m &= ~(1u << i);
+                    continue;
+                }
+                bool freed = false;
+                if (!ov_scope_ok(params[i], NULL, 0, body, false, &freed) || freed)
+                    m &= ~(1u << i);
             }
-            bool freed = false;
-            if (!ov_scope_ok(params[i], NULL, 0, body, false, &freed) || freed)
-                m &= ~(1u << i);
-        }
-    } while (m != prev);
-    b->owned_vec_nonretain_mask = m;
-    /* P7: the payload mask -- the same walk, a type-variable payload's
-     * `match` binder taken for the parameter (ov_callee_lends_arg). */
-    {
-        uint32_t pm = m, pprev;
+        } while (m != prev);
+        b->owned_vec_nonretain_mask = m;
+        pm &= m;
+        uint32_t pprev;
         bool saved_pa = g_ov_payload_alias;
         g_ov_payload_alias = true;
         do {
@@ -2015,8 +2038,9 @@ void owned_vec_infer_masks(Binding *b, Binding *const *params, uint32_t n_params
             }
         } while (pm != pprev);
         g_ov_payload_alias = saved_pa;
-        b->owned_payload_nonretain_mask = pm;
-    }
+    } while (m != mprev || pm != pmprev);
+    b->owned_vec_nonretain_mask = m;
+    b->owned_payload_nonretain_mask = pm;
     const Type *rt = (b->type.kind == TY_FN && b->type.as.fn.result_full_type)
                          ? b->type.as.fn.result_full_type : &body->type;
     if (ov_is_container(rt))
@@ -2027,6 +2051,13 @@ void owned_vec_infer_masks(Binding *b, Binding *const *params, uint32_t n_params
     /* P7: a function that builds the carrier sum it returns. */
     else if (ov_csum_def(rt) && !ov_has_return_visit(body, NULL))
         b->owned_returns_fresh_sum = ov_csum_fresh(body, 0);
+    /* P7: ...or the deep sum: a greatest fixed point, so a builder that
+     * recurses -- `(Cons (vec-new) (build (- n 1)))` -- takes its own calls
+     * for fresh. */
+    else if (ov_dsum_def(rt) && !ov_has_return_visit(body, NULL)) {
+        b->owned_returns_fresh_sum = true;
+        b->owned_returns_fresh_sum = ov_dsum_fresh(body);
+    }
 }
 
 /* ------------------------------------------------------------------------- *
@@ -3185,6 +3216,11 @@ void elab_owned_note_let_init(Binding *b, const Expr *init) {
     /* P6: the value a `set!` of a place is rewritten to bind first. */
     if (g_ov_place_set_target && ov_sym_is(b->name, "__ov_place_new"))
         (void)elab_owned_check_place_value(g_ov_place_set_target, init);
+    /* P7: a deep sum place's push depth, which R1 of the value bound just
+     * before found (ov_dsum_place_value_ok). */
+    if (g_ov_place_set_target && g_ov_place_set_target->owned_place_kind == OV_DSUM_PLACE &&
+        ov_sym_is(b->name, "__ov_place_d") && init->kind == EX_INT_LIT)
+        ((Expr *)init)->as.i = g_ov_dsum_depth;
     /* P7: the value a field store's rewrite binds first, which the store's
      * check reads (elab_owned_check_field_value). */
     if (ov_sym_is(b->name, "__ov_fs_new") &&
@@ -3565,7 +3601,7 @@ static bool ov_check_let_read(const Binding *lb, const Expr *cexpr,
         }
         if (pb && pb->is_global && pb->owned_place_id && pb->owned_place_kind &&
             pb->owned_place_kind != OV_SUM_PLACE && pb->owned_place_kind != OV_CSUM_PLACE &&
-            ov_elem_desc(&cp->type))
+            pb->owned_place_kind != OV_DSUM_PLACE && ov_elem_desc(&cp->type))
             return true;
     }
     OvOrder o;
@@ -4077,6 +4113,14 @@ const Form *g_ov_place_tail_form;     /* the call a `^tailcall` annotates */
 static const Form *g_ov_place_skip;   /* the call a rewrite wraps: as written */
 const Binding *g_ov_place_set_target; /* the place a `set!` rewrite stores into */
 
+const Binding *g_ov_place_self_value; /* the place whose plain `set!` value is elaborated */
+
+bool elab_owned_place_self_move(const Binding *b) {
+    return b && g_opt_owned_containers &&
+           (g_ov_place_set_target == b || g_ov_place_self_value == b) &&
+           b->owned_place_kind == OV_DSUM_PLACE;
+}
+
 uint32_t owned_place_count(void) { return g_ov_n_places; }
 
 /* The whole-program decision (cps_place_finalize): does place `id` drop what
@@ -4112,7 +4156,7 @@ static bool ov_place_exit_drops(const Binding *b) {
 
 int64_t owned_place_exit_desc(const Binding *b) {
     if (!ov_place_exit_drops(b) || b->owned_place_kind == OV_STRUCT_PLACE ||
-        b->owned_place_kind == OV_SUM_PLACE)
+        b->owned_place_kind == OV_SUM_PLACE || b->owned_place_kind == OV_DSUM_PLACE)
         return 0;
     if (b->owned_place_kind == OV_OPTC_PLACE) {
         /* The niche word is the container or 0, which the drop skips. */
@@ -4196,15 +4240,29 @@ bool elab_owned_check_container_global_set(const Binding *b, Span at) {
                             nm);
         return false;
     }
+    if (in_sum && b->is_mut && ov_dsum_def(&b->type)) {
+        diag_emit_with_code(DIAG_ERROR, at, TUR_E0722_CONTAINER_GLOBAL_REASSIGNED,
+                            "'%s' is a global of a recursive sum whose nodes hold "
+                            "containers, and a `set!` would leak the ones it replaces: "
+                            "its initial value is not one it owns "
+                            "(owned-containers-plan P7) -- start it from a constructor "
+                            "whose containers are fresh (`(vec-new)`, a call of a "
+                            "function that builds one), not another global's",
+                            nm);
+        return false;
+    }
     if (in_sum) {
         diag_emit_with_code(DIAG_ERROR, at, TUR_E0722_CONTAINER_GLOBAL_REASSIGNED,
                             "'%s' is a global whose value holds a container inside a "
                             "sum that a `set!` does not free yet (a defdata that is "
-                            "recursive or also holds a struct that owns something "
-                            "besides containers and closures, a generic one that does "
-                            "not flow by value, or one in a `^thread-local` global "
-                            "that holds a container its thread's exit cannot free -- "
-                            "in a struct field too), "
+                            "recursive and also holds a closure, or that holds a "
+                            "struct that owns something besides containers and "
+                            "closures; one sum inside another that also holds a "
+                            "closure or holds the outer one back; a generic one that "
+                            "does not flow by value; a recursive one in a struct's "
+                            "field; or one in a `^thread-local` global that holds a "
+                            "container its thread's exit cannot free -- in a struct "
+                            "field too), "
                             "and a `set!` would leak the one it "
                             "replaces (owned-containers-plan P7); for now change the "
                             "container in place, through a `match` on the global",
@@ -4480,6 +4538,7 @@ Form *elab_owned_place_rewrite_set(Elab *e, const Form *call, const Binding *b) 
     if (b->owned_place_kind == OV_SUM_PLACE) return ov_sum_place_rewrite_set(e, call, b);
     if (b->owned_place_kind == OV_OPTC_PLACE || b->owned_place_kind == OV_CSUM_PLACE)
         return ov_optc_place_rewrite_set(e, call, b);
+    if (b->owned_place_kind == OV_DSUM_PLACE) return ov_dsum_place_rewrite_set(e, call, b);
     if (b->owned_place_kind) return ov_container_place_rewrite_set(e, call, b);
     Arena *a = e->arena;
     Span sp = call->span;
@@ -4602,7 +4661,8 @@ static OvKind ov_container_place_kind(const Binding *b) {
 /* Does container place `b` own closure elements (freed with it)? */
 static bool ov_place_closures(const Binding *b) {
     if (!b || !b->owned_place_kind || b->owned_place_kind == OV_STRUCT_PLACE ||
-        b->owned_place_kind == OV_SUM_PLACE || b->owned_place_kind == OV_CSUM_PLACE)
+        b->owned_place_kind == OV_SUM_PLACE || b->owned_place_kind == OV_CSUM_PLACE ||
+        b->owned_place_kind == OV_DSUM_PLACE)
         return false;
     Type val, key;
     memset(&val, 0, sizeof val);
@@ -5217,6 +5277,18 @@ static bool ov_container_place_def(Binding *b, const Expr *init, bool had_forwar
             if (had_forward_refs) b->owned_place_uncounted = true;
             return true;
         }
+        /* P7: a carrier sum that holds itself, or another sum of
+         * containers: freed by a walk of its nodes (tur-owned-sum-walk). */
+        if (!ov_struct_place_def(b) && b->is_global && b->is_mut && !b->is_atomic &&
+            !b->is_dynvar && !b->deferred_init && ov_dsum_def(&b->type)) {
+            if (!init || !ov_dsum_fresh(init)) return false;
+            if (g_ov_n_places >= OV_MAX_PLACES) return false;
+            g_ov_places[++g_ov_n_places] = b;
+            b->owned_place_id = (uint16_t)g_ov_n_places;
+            b->owned_place_kind = OV_DSUM_PLACE;
+            if (had_forward_refs) b->owned_place_uncounted = true;
+            return true;
+        }
         const AdtDef *sd = ov_struct_place_def(b);
         if (!sd || !init || !ov_struct_ctor_fresh(sd, init)) return false;
         /* P7: a `^thread-local` one's thread exit frees its sum leaves by
@@ -5247,6 +5319,8 @@ static const char *ov_kind_noun(OvKind k) {
     if ((int)k == OV_OPTC_PLACE) return "optional container (the container it holds)";
     if ((int)k == OV_CSUM_PLACE)
         return "sum (the containers and closures its constructor holds)";
+    if ((int)k == OV_DSUM_PLACE)
+        return "recursive sum (its nodes and the containers they hold)";
     switch (k) {
         case OC_VEC:    return "Vec";
         case OC_MUTMAP: return "MutableMap";
@@ -6381,6 +6455,17 @@ static const AdtDef *ov_csum_def(const Type *t) {
         if (!c) return NULL;
         for (uint32_t fi = 0; fi < c->n_fields; fi++) {
             const CtorField *f = &c->fields[fi];
+            /* A field erased to its carrier -- another sum, `(Ah (Vec int) B)`
+             * of a `B` that holds a Vec -- reads as a plain word here, and the
+             * free would leave what it reaches behind: not a place.  (A
+             * drop-glued struct is erased too; drop_inner_def below says
+             * whether the place frees it.) */
+            if (f->erased_adt && !adt_is_byvalue_product(f->erased_adt)) {
+                const AdtDef *path[8];
+                if (ov_def_reaches_container(f->erased_adt) ||
+                    ov_reaches_sum_closure_d(f->erased_adt, NULL, 0, true, path, 0))
+                    return NULL;
+            }
             Type ft = ov_csum_field_type(t, c, fi);
             /* (a boxed struct: one of containers and closures only) */
             if (f->drop_inner_def && !ov_csum_type_cstruct(&ft)) {
@@ -7079,6 +7164,441 @@ static Form *ov_csum_same_form(Elab *e, const Type *t, Form *old, Form *nw, Span
     return form_list(a, sp, outer, 2 + 2 * nci);
 }
 
+/* ---- P7: a deep sum place (OV_DSUM_PLACE) ----
+ *
+ * `(def ^mut stack : L (Nil))` of `(defdata L (Cons (Vec int) L) (Nil))`: a
+ * carrier sum that holds itself -- a list, a tree -- or another carrier sum
+ * of containers, which ov_csum_def leaves out (its free has to follow the
+ * nodes).  The free is stdlib/vec.tur's tur-owned-sum-walk, driven by a
+ * table of the type that the backend folds `tur-owned-sum-table` to (the
+ * codes of ov_dsum_code): each node's containers, plain structs' boxes and
+ * nodes, then the node itself -- except what the new value still holds.  So
+ * a `set!` may push onto the old value, `(Cons v stack)` (the walk frees
+ * nothing when the old value sits within the push's depth of the new one),
+ * and pop it, `(match stack (Cons v r) r (Nil) (Nil))` (the walk stops at
+ * the new value), as well as replace it.  R1 (ov_ds_tail) lets the new
+ * value take nothing else of the old one; R2 takes each `match` binder of a
+ * node or a container of it for the place, so nothing keeps one. */
+
+#define OV_DS_SELF  (-5)
+#define OV_DS_OTHER (-6)
+#define OV_DS_BAD   INT64_MIN
+
+static bool ov_dsum_walkable(const AdtDef *d, const AdtDef **path, int depth);
+
+/* The walk's code for field `fi` of constructor `ci` of the node def `d`: a
+ * container's descriptor (> 0, tur-owned-drop-word's), -2 a plain struct's
+ * box, -5 a node of `d` itself, -6 a node of another def the walk frees by
+ * its own table (*sub), 0 a value the walk leaves alone -- or OV_DS_BAD, one
+ * it cannot free (a closure, a struct that owns, a by-value sum, a def that
+ * holds `d` back). */
+static int64_t ov_dsum_code(const AdtDef *d, uint32_t ci, uint32_t fi, const AdtDef **sub,
+                            const AdtDef **path, int depth) {
+    const CtorField *f = &d->ctors[ci]->fields[fi];
+    if (sub) *sub = NULL;
+    /* (a drop-glued struct is erased to its word too: not a node) */
+    if (f->erased_adt && adt_is_byvalue_product(f->erased_adt)) return OV_DS_BAD;
+    if (f->erased_adt) {
+        if (f->erased_adt == d) return OV_DS_SELF;
+        /* A def that reaches no container is not unique: its nodes may be
+         * shared, so the walk leaves them (as a `set!` always has) -- unless
+         * a closure is in them, which would leak. */
+        if (!ov_def_reaches_container(f->erased_adt)) {
+            const AdtDef *p2[8];
+            return ov_reaches_sum_closure_d(f->erased_adt, NULL, 0, true, p2, 0) ? OV_DS_BAD
+                                                                                 : 0;
+        }
+        if (!ov_dsum_walkable(f->erased_adt, path, depth + 1)) return OV_DS_BAD;
+        if (sub) *sub = f->erased_adt;
+        return OV_DS_OTHER;
+    }
+    if (f->drop_inner_def) return OV_DS_BAD;
+    Type tt = type_adt((AdtDef *)d);
+    Type ft = ov_csum_field_type(&tt, d->ctors[ci], fi);
+    int64_t code = OV_DS_BAD;
+    if (ov_scalar_kind(ft.kind)) {
+        code = 0;
+    } else if (ov_csum_type_container(&ft)) {
+        int64_t ds = ov_container_desc(&ft, 0);
+        if (ds > 0) code = ds;
+    } else if (ov_csum_type_plain_struct(&ft)) {
+        code = -2;   /* (a node holds its struct fields in boxes of their own) */
+    }
+    free_struct_app_type(ft);
+    return code;
+}
+
+/* Every field of the node def `d` has a code the walk frees by; `path`
+ * holds the defs that hold `d` (one that holds `d` back has none). */
+static bool ov_dsum_walkable(const AdtDef *d, const AdtDef **path, int depth) {
+    if (!d || depth >= 8 || d->n_type_params != 0 || d->is_heap || d->is_opaque ||
+        d->has_result_types || d->is_refined || !d->ctors || d->n_ctors == 0 ||
+        adt_is_byvalue_product(d))
+        return false;
+    for (int i = 0; i < depth; i++)
+        if (path[i] == d) return false;
+    path[depth] = d;
+    for (uint32_t ci = 0; ci < d->n_ctors; ci++) {
+        if (!d->ctors[ci]) return false;
+        for (uint32_t fi = 0; fi < d->ctors[ci]->n_fields; fi++)
+            if (ov_dsum_code(d, ci, fi, NULL, path, depth) == OV_DS_BAD) return false;
+    }
+    return true;
+}
+
+/* P7: a carrier sum a deep sum place may be (OV_DSUM_PLACE): a defdata of
+ * two or more constructors on the int64 carrier, not generic, that reaches
+ * a container and that ov_csum_def leaves out -- it holds itself, or another
+ * such sum -- with every field one the walk frees (ov_dsum_code). */
+static const AdtDef *ov_dsum_def(const Type *t) {
+    if (!t || t->kind != TY_ADT || !t->as.adt_.def) return NULL;
+    const AdtDef *d = t->as.adt_.def;
+    if (d->n_ctors < 2 || !ov_def_reaches_container(d) || ov_csum_def(t)) return NULL;
+    const AdtDef *path[8];
+    return ov_dsum_walkable(d, path, 0) ? d : NULL;
+}
+
+/* P7: for the table the backend folds `tur-owned-sum-table` to -- whether
+ * the node def `d` has one, and the code of field `fi` of constructor `ci`
+ * (ov_dsum_code), with the other def's in *sub. */
+bool owned_dsum_walkable(const AdtDef *d) {
+    const AdtDef *path[8];
+    return ov_dsum_walkable(d, path, 0);
+}
+
+int64_t owned_dsum_field_code(const AdtDef *d, uint32_t ci, uint32_t fi, const AdtDef **sub) {
+    *sub = NULL;
+    if (!d || ci >= d->n_ctors || !d->ctors[ci] || fi >= d->ctors[ci]->n_fields) return 0;
+    const AdtDef *path[8];
+    path[0] = d;
+    int64_t c = ov_dsum_code(d, ci, fi, sub, path, 0);
+    return c == OV_DS_BAD ? 0 : c;
+}
+
+/* P7: a `^thread-local` deep sum place that drops: its def, or NULL. */
+const AdtDef *owned_place_exit_dsum(const Binding *b) {
+    if (!ov_place_exit_drops(b) || b->owned_place_kind != OV_DSUM_PLACE) return NULL;
+    return ov_dsum_def(&b->type);
+}
+
+/* A `match` binder R2 takes for a deep sum place in its arm: a node that
+ * reaches a container (the list's rest, a subtree, a sum of containers in a
+ * node), or a container. */
+static bool ov_dsum_binder_type(const Type *t) {
+    if (!t) return false;
+    if (t->kind == TY_ADT && t->as.adt_.def && !adt_is_byvalue_product(t->as.adt_.def) &&
+        t->as.adt_.def->n_ctors >= 1 && ov_def_reaches_container(t->as.adt_.def))
+        return true;
+    OvKind k;
+    bool cl;
+    return ov_drop_eligible(t, &k, &cl) && k != OC_NONE;
+}
+
+/* R1 of a deep sum value: what the new value takes of the place's old one. */
+typedef struct {
+    const Binding *g;                    /* the place (NULL: a value nothing holds) */
+    bool           strict;               /* a local must be bound fresh in the value */
+    const Binding *parts[OV_MAX_ALIAS];  /* `match` binders of the old value's nodes */
+    uint32_t       np;
+    const Binding *let_b[OV_MAX_ALIAS];  /* the value's own `let` locals... */
+    const Expr    *let_i[OV_MAX_ALIAS];  /* ...and what they are bound to */
+    uint32_t       nlet;
+    const Expr    *locs[16];             /* locals moved into it */
+    uint32_t       nl;
+    int            depth;                /* how deep the old value is pushed */
+    const char    *why;
+} OvDs;
+
+static bool ov_ds_is_g(const OvDs *s, const Expr *x) {
+    x = ov_peel(x);
+    return s->g && x && x->kind == EX_VAR && x->as.var.binding == s->g;
+}
+
+static bool ov_ds_part(const OvDs *s, const Expr *x) {
+    x = ov_peel(x);
+    if (!x || x->kind != EX_VAR) return false;
+    for (uint32_t i = 0; i < s->np; i++)
+        if (s->parts[i] == x->as.var.binding) return true;
+    return false;
+}
+
+static const Expr *ov_ds_let_init(const OvDs *s, const Binding *b) {
+    for (uint32_t i = s->nlet; i-- > 0;)
+        if (s->let_b[i] == b) return s->let_i[i];
+    return NULL;
+}
+
+static const char *const OV_DS_PART_WHY =
+    "it puts a part of the global's own value in a new node -- a new value may "
+    "hold the old one whole, pushed (`(Cons v g)`), or be a part of it on its "
+    "own, popped (`(match g (Cons v r) r ...)`)";
+
+static bool ov_ds_node(OvDs *s, const Expr *v, int d, int *gs);
+
+/* The local `x` moved into the value: once, not a part of the old value --
+ * and, strict, bound fresh by the value's own `let`.  `node`: it is a node
+ * (else a container). */
+static bool ov_ds_local(OvDs *s, const Expr *x, bool node, int d, int *gs) {
+    if (ov_ds_part(s, x)) { s->why = OV_DS_PART_WHY; return false; }
+    const char *w = ov_csum_local_why(x);
+    if (w) { s->why = w; return false; }
+    if (s->strict) {
+        const Expr *init = ov_ds_let_init(s, x->as.var.binding);
+        if (!init || !(node ? ov_ds_node(s, init, d, gs) : ov_fresh(init, 0))) {
+            if (!s->why) s->why = "it holds a local not built fresh there";
+            return false;
+        }
+        return true;
+    }
+    for (uint32_t j = 0; j < s->nl; j++)
+        if (s->locs[j]->as.var.binding == x->as.var.binding) {
+            s->why = "it holds one local twice";
+            return false;
+        }
+    if (s->nl == 16) { s->why = "it moves too many locals into it"; return false; }
+    s->locs[s->nl++] = x;
+    return true;
+}
+
+/* A call that builds a new sum of type `t` on every path. */
+static bool ov_ds_fresh_call(const Expr *c) {
+    const Binding *fb = (c && c->kind == EX_CALL && !c->as.call_.ctor && !c->as.call_.fn_expr &&
+                         call_dispatch_is_static(c))
+                            ? c->as.call_.fn_binding : NULL;
+    return fb && fb->owned_returns_fresh_sum &&
+           (ov_dsum_def(&c->type) || ov_csum_def(&c->type));
+}
+
+/* The constructor `c` builds a new node `d` levels below the value's top
+ * (its arguments bound, maybe, by the interpreter's `let` `lt`): its
+ * containers fresh or locals moved, its nodes built the same way, or the
+ * old value itself -- a push, counted in *gs. */
+static bool ov_ds_ctor(OvDs *s, const Expr *c, const Expr *lt, int d, int *gs) {
+    const CtorDef *cd = c->as.call_.ctor;
+    for (uint32_t i = 0; i < c->as.call_.n_args && i < cd->n_fields; i++) {
+        const Expr *a = c->as.call_.args[i];
+        const Expr *v = ov_peel(ov_csum_arg_value(a, lt));
+        if (ov_csum_type_container(&a->type)) {
+            if (ov_csum_arg_fresh(a, lt)) continue;
+            if (!v || v->kind != EX_VAR) {
+                s->why = "its containers are not fresh or locals";
+                return false;
+            }
+            if (!ov_ds_local(s, v, false, d + 1, gs)) return false;
+            continue;
+        }
+        if (cd->fields[i].erased_adt || ov_dsum_binder_type(&a->type)) {
+            if (!ov_ds_node(s, v, d + 1, gs)) return false;
+        }
+    }
+    return true;
+}
+
+/* A node argument `d` levels below the value's top. */
+static bool ov_ds_node(OvDs *s, const Expr *v, int d, int *gs) {
+    v = ov_peel(v);
+    if (!v || d > 64) { s->why = "it is not one it can own"; return false; }
+    if (ov_ds_is_g(s, v)) {
+        if (++*gs > 1) { s->why = "it holds the global's old value twice"; return false; }
+        if (d > s->depth) s->depth = d;
+        return true;
+    }
+    if (ov_ds_part(s, v)) { s->why = OV_DS_PART_WHY; return false; }
+    switch (v->kind) {
+        case EX_CALL:
+            if (v->as.call_.ctor) return ov_ds_ctor(s, v, NULL, d, gs);
+            if (ov_ds_fresh_call(v)) return true;
+            break;
+        case EX_LET: {
+            /* the interpreter's argument `let` around a constructor */
+            const Expr *b = ov_peel(v->as.let_.body);
+            if (b && b->kind == EX_CALL && b->as.call_.ctor) return ov_ds_ctor(s, b, v, d, gs);
+            break;
+        }
+        case EX_VAR:
+            return ov_ds_local(s, v, true, d, gs);
+        default:
+            break;
+    }
+    if (!s->why)
+        s->why = "a node in it is not a constructor, a fresh local or a call that builds one";
+    return false;
+}
+
+/* The value at a tail of the new value: the old value itself (kept), a part
+ * of it (a pop), or a new node over fresh parts and maybe the old value (a
+ * push). */
+static bool ov_ds_tail(OvDs *s, const Expr *x, int k) {
+    x = ov_peel(x);
+    if (!x || k > 32) { s->why = "it is not one it can own"; return false; }
+    if (ov_counted_wrapper(x)) return ov_ds_tail(s, x->as.do_.items[x->as.do_.n - 1], k + 1);
+    if (ov_ds_is_g(s, x) || ov_ds_part(s, x)) return true;
+    int gs = 0;
+    switch (x->kind) {
+        case EX_VAR:
+            return ov_ds_local(s, x, true, 0, &gs);
+        case EX_CALL:
+            if (x->as.call_.ctor) return ov_ds_ctor(s, x, NULL, 0, &gs);
+            if (ov_ds_fresh_call(x)) return true;
+            s->why = "it is a call of a function that does not build a new one on every path";
+            return false;
+        case EX_IF:
+            if (!x->as.if_.else_or_null) break;
+            return ov_ds_tail(s, x->as.if_.then_, k + 1) &&
+                   ov_ds_tail(s, x->as.if_.else_or_null, k + 1);
+        case EX_DO: {
+            uint32_t nv = ov_do_value_items(x);
+            if (nv == 0) break;
+            return ov_ds_tail(s, x->as.do_.items[nv - 1], k + 1);
+        }
+        case EX_LET:
+        case EX_LETREC: {
+            const Expr *b = ov_peel(x->as.let_.body);
+            if (b && b->kind == EX_CALL && b->as.call_.ctor) return ov_ds_ctor(s, b, x, 0, &gs);
+            uint32_t saved = s->nlet;
+            for (uint32_t i = 0; i < x->as.let_.n && s->nlet < OV_MAX_ALIAS; i++) {
+                s->let_b[s->nlet] = x->as.let_.bindings[i].binding;
+                s->let_i[s->nlet++] = x->as.let_.bindings[i].init;
+            }
+            bool ok = ov_ds_tail(s, x->as.let_.body, k + 1);
+            s->nlet = saved;
+            return ok;
+        }
+        case EX_MATCH: {
+            const Expr *sc = x->as.match_.scrutinee;
+            bool own = ov_ds_is_g(s, sc) || ov_ds_part(s, sc);
+            for (uint32_t i = 0; i < x->as.match_.n_arms; i++) {
+                const MatchPattern *pt = &x->as.match_.arms[i].pattern;
+                uint32_t saved = s->np;
+                if (own && pt->is_var && pt->var_binding && s->np < OV_MAX_ALIAS)
+                    s->parts[s->np++] = pt->var_binding;
+                for (uint32_t j = 0; own && pt->bindings && j < pt->n_bindings; j++)
+                    if (pt->bindings[j] && ov_dsum_binder_type(&pt->bindings[j]->type) &&
+                        s->np < OV_MAX_ALIAS)
+                        s->parts[s->np++] = pt->bindings[j];
+                bool ok = ov_ds_tail(s, x->as.match_.arms[i].body, k + 1);
+                s->np = saved;
+                if (!ok) return false;
+            }
+            return true;
+        }
+        default:
+            break;
+    }
+    s->why = "it is not a constructor, a part of the global's value or a call that builds one";
+    return false;
+}
+
+/* A deep sum value nothing else holds: a constructor over fresh parts, its
+ * locals bound fresh in it, or a call that builds one (on every path). */
+static bool ov_dsum_fresh(const Expr *x) {
+    OvDs s;
+    memset(&s, 0, sizeof s);
+    s.strict = true;
+    return ov_ds_tail(&s, x, 0);
+}
+
+/* R1 of a deep sum place's `set!`, which also finds the push depth the free
+ * walks with (g_ov_dsum_depth). */
+static bool ov_dsum_place_value_ok(const Binding *g, const Expr *value) {
+    const char *gn = g->name ? g->name->name : "?";
+    const Expr *c = ov_peel(value);
+    if (c && c->kind == EX_VAR && c->as.var.binding &&
+        ov_sym_is(c->as.var.binding->name, "__ov_place_new"))
+        return true;
+    OvDs s;
+    memset(&s, 0, sizeof s);
+    s.g = g;
+    if (ov_ds_tail(&s, value, 0)) {
+        for (uint32_t j = 0; j < s.nl; j++) ov_csum_move(s.locs[j]);
+        g_ov_dsum_depth = s.depth;
+        return true;
+    }
+    experiment_warn_if_used("owned-containers");
+    diag_emit_with_code(DIAG_ERROR, value->span, TUR_E0719_OWN_ARG_NOT_AN_OWNER,
+                        "'%s' is a `^mut` global that owns the nodes of its recursive sum "
+                        "and the containers they hold -- `set!` frees the ones its new "
+                        "value lets go of -- so its new value must be a constructor over "
+                        "fresh containers and nodes or locals (moved), which may hold the "
+                        "old value whole (a push), or a part of the old value on its own "
+                        "(a pop, `(match %s (Cons v r) r ...)`), but %s "
+                        "(owned-containers-plan P7)",
+                        gn, gn, s.why ? s.why : "it is not one it can own");
+    return false;
+}
+
+/* `(tur-owned-sum-walk (tur-owned-sum-table (& OLD)) (tur-owned-sum-word OLD)
+ *                      __ov_place_kw __ov_place_d)` */
+static Form *ov_dsum_free_form(Elab *e, Span sp) {
+    Arena *a = e->arena;
+    Form *ref_i[2] = { form_sym(a, sp, intern_cstr(e->st, "&")),
+                       form_sym(a, sp, intern_cstr(e->st, "__ov_place_old")) };
+    Form *tab_i[2] = { form_sym(a, sp, intern_cstr(e->st, "tur-owned-sum-table")),
+                       form_list(a, sp, ref_i, 2) };
+    Form *w_i[2] = { form_sym(a, sp, intern_cstr(e->st, "tur-owned-sum-word")),
+                     form_sym(a, sp, intern_cstr(e->st, "__ov_place_old")) };
+    Form *walk_i[5] = { form_sym(a, sp, intern_cstr(e->st, "tur-owned-sum-walk")),
+                        form_list(a, sp, tab_i, 2), form_list(a, sp, w_i, 2),
+                        form_sym(a, sp, intern_cstr(e->st, "__ov_place_kw")),
+                        form_sym(a, sp, intern_cstr(e->st, "__ov_place_d")) };
+    return form_list(a, sp, walk_i, 5);
+}
+
+/* P7: `(set! G v)` on a deep sum place:
+ *   (let [__ov_place_new (:: v T)
+ *         __ov_place_d   0     ; R1's push depth, put in by elab_owned_note_let_init
+ *         __ov_place_kw  (tur-owned-sum-word (& __ov_place_new))
+ *         __ov_place_old G]
+ *     (set! G __ov_place_new)
+ *     (let [__ov_place_s (tur-owned-place-state ID)]
+ *       (when (= __ov_place_s 1) FREE)
+ *       (when (= __ov_place_s 2) (tur-owned-place-park ID (fn [] FREE)))))
+ * FREE (ov_dsum_free_form) walks the old value's nodes, keeping what the new
+ * value, whose word is __ov_place_kw, holds. */
+static Form *ov_dsum_place_rewrite_set(Elab *e, const Form *call, const Binding *b) {
+    Arena *a = e->arena;
+    Span sp = call->span;
+    Form *nv = (Form *)call->as.list.items[2];
+    Form *tf = ov_type_form(e, &b->type, sp, 0);
+    if (tf) {
+        Form *asc_i[3] = { form_sym(a, nv->span, e->sym_ascribe), nv, tf };
+        nv = form_list(a, nv->span, asc_i, 3);
+    }
+    Form *nref_i[2] = { form_sym(a, sp, intern_cstr(e->st, "&")),
+                        form_sym(a, sp, intern_cstr(e->st, "__ov_place_new")) };
+    Form *kw_i[2] = { form_sym(a, sp, intern_cstr(e->st, "tur-owned-sum-word")),
+                      form_list(a, sp, nref_i, 2) };
+    Form *binds_i[8] = { form_sym(a, sp, intern_cstr(e->st, "__ov_place_new")), nv,
+                         form_sym(a, sp, intern_cstr(e->st, "__ov_place_d")), form_int(a, sp, 0),
+                         form_sym(a, sp, intern_cstr(e->st, "__ov_place_kw")),
+                         form_list(a, sp, kw_i, 2),
+                         form_sym(a, sp, intern_cstr(e->st, "__ov_place_old")),
+                         form_sym(a, sp, b->name) };
+    Form *set_i[3] = { call->as.list.items[0], form_sym(a, sp, b->name),
+                       form_sym(a, sp, intern_cstr(e->st, "__ov_place_new")) };
+    Form *id = form_int(a, sp, ov_place_wire_id(b));
+    Form *state_i[2] = { form_sym(a, sp, intern_cstr(e->st, "tur-owned-place-state")), id };
+    Form *sbind_i[2] = { form_sym(a, sp, intern_cstr(e->st, "__ov_place_s")),
+                         form_list(a, sp, state_i, 2) };
+    Form *eq1_i[3] = { form_sym(a, sp, intern_cstr(e->st, "=")),
+                       form_sym(a, sp, intern_cstr(e->st, "__ov_place_s")), form_int(a, sp, 1) };
+    Form *now_i[3] = { form_sym(a, sp, intern_cstr(e->st, "when")), form_list(a, sp, eq1_i, 3),
+                       ov_dsum_free_form(e, sp) };
+    Form *eq2_i[3] = { form_sym(a, sp, intern_cstr(e->st, "=")),
+                       form_sym(a, sp, intern_cstr(e->st, "__ov_place_s")), form_int(a, sp, 2) };
+    Form *fn_i[3] = { form_sym(a, sp, intern_cstr(e->st, "fn")), form_vec(a, sp, NULL, 0),
+                      ov_dsum_free_form(e, sp) };
+    Form *park_i[3] = { form_sym(a, sp, intern_cstr(e->st, "tur-owned-place-park")),
+                        form_int(a, sp, ov_place_wire_id(b)), form_list(a, sp, fn_i, 3) };
+    Form *later_i[3] = { form_sym(a, sp, intern_cstr(e->st, "when")), form_list(a, sp, eq2_i, 3),
+                         form_list(a, sp, park_i, 3) };
+    Form *slet_i[4] = { form_sym(a, sp, intern_cstr(e->st, "let")), form_vec(a, sp, sbind_i, 2),
+                        form_list(a, sp, now_i, 3), form_list(a, sp, later_i, 3) };
+    Form *let_i[4] = { form_sym(a, sp, intern_cstr(e->st, "let")), form_vec(a, sp, binds_i, 8),
+                       form_list(a, sp, set_i, 3), form_list(a, sp, slet_i, 4) };
+    return form_list(a, sp, let_i, 4);
+}
+
 /* P7: `(set! G v)` on an optional container place: the container place's
  * rewrite, with the free looking inside the old option,
  *   (match __ov_place_old (Some __ov_place_c) (do FREE(__ov_place_c) 0) (None) 0). */
@@ -7454,6 +7974,7 @@ static bool ov_container_place_value_ok(const Binding *g, const Expr *value) {
     if (g->owned_place_kind == OV_SUM_PLACE) return ov_sum_place_value_ok(g, value);
     if (g->owned_place_kind == OV_OPTC_PLACE) return ov_optc_place_value_ok(g, value);
     if (g->owned_place_kind == OV_CSUM_PLACE) return ov_csum_place_value_ok(g, value);
+    if (g->owned_place_kind == OV_DSUM_PLACE) return ov_dsum_place_value_ok(g, value);
     if (ov_fresh(value, 0)) return true;
     const Expr *pv = ov_peel(value);
     const char *why = "it is not a container this `set!` can own -- a fresh one "
@@ -8070,7 +8591,8 @@ static bool ov_form_elem_containers(Elab *e, const Form *f) {
     }
     Binding *b = ov_form_container_place(e, f);
     if (!b) return false;
-    if (b->owned_place_kind == OV_SUM_PLACE || b->owned_place_kind == OV_CSUM_PLACE)
+    if (b->owned_place_kind == OV_SUM_PLACE || b->owned_place_kind == OV_CSUM_PLACE ||
+        b->owned_place_kind == OV_DSUM_PLACE)
         return false;
     if (b->owned_place_kind == OV_OPTC_PLACE) {
         Type in;
@@ -8179,7 +8701,8 @@ Form *elab_owned_place_rewrite_match(Elab *e, Form *m) {
             (!ov_struct_field_optc(hd, hfi) && !ov_struct_field_csum(hd, hfi, NULL)))
             return NULL;
     } else if (!pb || (pb->owned_place_kind != OV_OPTC_PLACE &&
-                       pb->owned_place_kind != OV_CSUM_PLACE)) {
+                       pb->owned_place_kind != OV_CSUM_PLACE &&
+                       pb->owned_place_kind != OV_DSUM_PLACE)) {
         return NULL;
     }
     int64_t ids[1];
@@ -8588,6 +9111,135 @@ static bool ov_gp_struct_field_read(const OvGp *w, const Expr *a) {
     return fg && fg->owned_place_kind == OV_STRUCT_PLACE && pk && pk->kind == EX_GET_FIELD;
 }
 
+/* P7: the value a deep sum place g's `set!` stores, as R1 took it
+ * (ov_ds_tail): g itself where a new node holds it (a push), and a part of
+ * g on its own as the whole value (a pop), are not kept by that -- the walk
+ * keeps what the new value holds.  The rest is an ordinary use. */
+static void ov_gp_walk_dsum_node(OvGp *w, const Expr *a, const Binding *g, const Expr *lt,
+                                 int k);
+
+/* A constructor's arguments (bound, maybe, by the interpreter's `let` `lt`,
+ * which also walks: one bound to g is g, for its other uses). */
+static void ov_gp_walk_dsum_ctor(OvGp *w, const Expr *c, const Binding *g, const Expr *lt,
+                                 int k) {
+    uint32_t saved = w->n;
+    for (uint32_t j = 0; lt && j < lt->as.let_.n; j++) {
+        const Expr *init = lt->as.let_.bindings[j].init;
+        const Expr *pi = ov_peel(init);
+        const Binding *lb = lt->as.let_.bindings[j].binding;
+        if (pi && pi->kind == EX_VAR && pi->as.var.binding == g) {
+            if (lb && w->n < 16) {
+                w->closures[w->n] = false;
+                w->alias[w->n] = lb;
+                w->of[w->n] = g;
+                w->n++;
+            }
+            continue;
+        }
+        ov_gp_walk_dsum_node(w, init, g, NULL, k + 1);
+    }
+    for (uint32_t i = 0; i < c->as.call_.n_args; i++)
+        ov_gp_walk_dsum_node(w, c->as.call_.args[i], g, lt, k + 1);
+    w->n = saved;
+}
+
+static void ov_gp_walk_dsum_node(OvGp *w, const Expr *a, const Binding *g, const Expr *lt,
+                                 int k) {
+    const Expr *c = ov_peel(a);
+    if (!c) return;
+    if (c->kind == EX_VAR && c->as.var.binding == g) return;
+    if (c->kind == EX_VAR && lt)
+        for (uint32_t j = 0; j < lt->as.let_.n; j++)
+            if (lt->as.let_.bindings[j].binding == c->as.var.binding) {
+                const Expr *pi = ov_peel(lt->as.let_.bindings[j].init);
+                if (pi && pi->kind == EX_VAR && pi->as.var.binding == g) return;
+            }
+    if (k < 64 && c->kind == EX_CALL && c->as.call_.ctor) {
+        ov_gp_walk_dsum_ctor(w, c, g, NULL, k);
+        return;
+    }
+    if (k < 64 && c->kind == EX_LET) {
+        const Expr *b = ov_peel(c->as.let_.body);
+        if (b && b->kind == EX_CALL && b->as.call_.ctor) {
+            ov_gp_walk_dsum_ctor(w, b, g, c, k);
+            return;
+        }
+    }
+    ov_gp_walk(w, a, false);
+}
+
+static void ov_gp_walk_dsum_value(OvGp *w, const Expr *v, const Binding *g, int k) {
+    const Expr *c = ov_peel(v);
+    if (!c) return;
+    if (k > 32) { ov_gp_walk(w, v, false); return; }
+    if (ov_counted_wrapper(c)) {
+        for (uint32_t i = 0; i + 1 < c->as.do_.n; i++) ov_gp_walk(w, c->as.do_.items[i], true);
+        ov_gp_walk_dsum_value(w, c->as.do_.items[c->as.do_.n - 1], g, k + 1);
+        return;
+    }
+    /* kept whole, or popped */
+    if (c->kind == EX_VAR && (c->as.var.binding == g || ov_gp_place(w, c) == g)) return;
+    switch (c->kind) {
+        case EX_CALL:
+            if (c->as.call_.ctor) { ov_gp_walk_dsum_ctor(w, c, g, NULL, k); return; }
+            break;
+        case EX_LET:
+        case EX_LETREC: {
+            const Expr *b = ov_peel(c->as.let_.body);
+            if (c->kind == EX_LET && b && b->kind == EX_CALL && b->as.call_.ctor) {
+                ov_gp_walk_dsum_ctor(w, b, g, c, k);
+                return;
+            }
+            for (uint32_t i = 0; i < c->as.let_.n; i++)
+                ov_gp_walk(w, c->as.let_.bindings[i].init, false);
+            ov_gp_walk_dsum_value(w, c->as.let_.body, g, k + 1);
+            return;
+        }
+        case EX_IF:
+            ov_gp_walk(w, c->as.if_.cond, true);
+            ov_gp_walk_dsum_value(w, c->as.if_.then_, g, k + 1);
+            ov_gp_walk_dsum_value(w, c->as.if_.else_or_null, g, k + 1);
+            return;
+        case EX_DO: {
+            uint32_t nv = ov_do_value_items(c);
+            for (uint32_t i = 0; i < c->as.do_.n; i++) {
+                if (i + 1 == nv) ov_gp_walk_dsum_value(w, c->as.do_.items[i], g, k + 1);
+                else ov_gp_walk(w, c->as.do_.items[i], true);
+            }
+            return;
+        }
+        case EX_MATCH: {
+            bool own = ov_gp_place(w, c->as.match_.scrutinee) == g;
+            if (!own) ov_gp_walk(w, c->as.match_.scrutinee, false);
+            for (uint32_t i = 0; i < c->as.match_.n_arms; i++) {
+                const MatchPattern *pt = &c->as.match_.arms[i].pattern;
+                uint32_t saved = w->n;
+                if (own && pt->is_var && pt->var_binding && w->n < 16) {
+                    w->closures[w->n] = false;
+                    w->alias[w->n] = pt->var_binding;
+                    w->of[w->n] = g;
+                    w->n++;
+                }
+                for (uint32_t j = 0; own && pt->bindings && j < pt->n_bindings && w->n < 16; j++) {
+                    if (!pt->bindings[j] || !ov_dsum_binder_type(&pt->bindings[j]->type))
+                        continue;
+                    w->closures[w->n] = false;
+                    w->alias[w->n] = pt->bindings[j];
+                    w->of[w->n] = g;
+                    w->n++;
+                }
+                ov_gp_walk(w, c->as.match_.arms[i].guard, true);
+                ov_gp_walk_dsum_value(w, c->as.match_.arms[i].body, g, k + 1);
+                w->n = saved;
+            }
+            return;
+        }
+        default:
+            break;
+    }
+    ov_gp_walk(w, v, false);
+}
+
 static void ov_gp_walk(OvGp *w, const Expr *x, bool value_free) {
     if (!x) return;
     const Binding *g = ov_gp_place(w, x);
@@ -8732,7 +9384,10 @@ static void ov_gp_walk(OvGp *w, const Expr *x, bool value_free) {
                              ov_peel(x->as.match_.scrutinee) &&
                              ov_peel(x->as.match_.scrutinee)->kind == EX_GET_FIELD &&
                              ov_csum_def(&ov_peel(x->as.match_.scrutinee)->type);
-            if (msb && (msb->owned_place_kind == OV_CSUM_PLACE || csum_leaf)) {
+            /* (a deep sum place's too, and of each node of it a binder
+             * names: a node binder is the place as well) */
+            bool dsum = msb && msb->owned_place_kind == OV_DSUM_PLACE;
+            if (msb && (msb->owned_place_kind == OV_CSUM_PLACE || csum_leaf || dsum)) {
                 for (uint32_t i = 0; i < x->as.match_.n_arms; i++) {
                     const MatchPattern *pt = &x->as.match_.arms[i].pattern;
                     uint32_t saved = w->n;
@@ -8743,7 +9398,11 @@ static void ov_gp_walk(OvGp *w, const Expr *x, bool value_free) {
                         w->n++;
                     }
                     for (uint32_t j = 0; j < pt->n_bindings && w->n < 16; j++) {
-                        if (!pt->bindings || !ov_csum_binder(pt->bindings[j])) continue;
+                        if (!pt->bindings ||
+                            !(ov_csum_binder(pt->bindings[j]) ||
+                              (dsum && pt->bindings[j] &&
+                               ov_dsum_binder_type(&pt->bindings[j]->type))))
+                            continue;
                         w->closures[w->n] = ov_type_elem_closures(&pt->bindings[j]->type);
                         w->alias[w->n] = pt->bindings[j];
                         w->of[w->n] = msb;
@@ -8790,6 +9449,10 @@ static void ov_gp_walk(OvGp *w, const Expr *x, bool value_free) {
         case EX_SET: {
             /* A `set!` the interpreter does not rewrite. */
             const Binding *tb = x->as.set_.target;
+            if (tb && tb->owned_place_kind == OV_DSUM_PLACE) {
+                ov_gp_walk_dsum_value(w, x->as.set_.value, tb, 0);
+                return;
+            }
             if (tb && (tb->owned_place_kind == OV_STRUCT_PLACE ||
                        tb->owned_place_kind == OV_SUM_PLACE ||
                        tb->owned_place_kind == OV_OPTC_PLACE ||
@@ -8955,9 +9618,21 @@ static void ov_gp_walk(OvGp *w, const Expr *x, bool value_free) {
                         continue;
                     }
                 }
-                /* The new value a struct place's `set!` stores. */
+                /* The new value a struct place's `set!` stores -- or a deep
+                 * sum place's, whose place the rewrite's `__ov_place_old`
+                 * names. */
                 if (lb && lb->name && strcmp(lb->name->name, "__ov_place_new") == 0) {
-                    ov_gp_walk_struct_value(w, init);
+                    const Binding *dg = NULL;
+                    for (uint32_t j = i + 1; j < x->as.let_.n && !dg; j++) {
+                        const Binding *ob = x->as.let_.bindings[j].binding;
+                        const Expr *oi = ov_peel(x->as.let_.bindings[j].init);
+                        if (ob && ob->name && strcmp(ob->name->name, "__ov_place_old") == 0 &&
+                            oi && oi->kind == EX_VAR && oi->as.var.binding &&
+                            oi->as.var.binding->owned_place_kind == OV_DSUM_PLACE)
+                            dg = oi->as.var.binding;
+                    }
+                    if (dg) ov_gp_walk_dsum_value(w, init, dg, 0);
+                    else ov_gp_walk_struct_value(w, init);
                     continue;
                 }
                 /* A place `set!` rewrite's compare of the old value with the

@@ -1014,6 +1014,10 @@ bool emit_own_expr_owned(EmitCtx *ctx, const Expr *e);
 bool emit_call_arg_temp_is_lent_fresh_spine(EmitCtx *ctx, const Expr *call,
                                             uint32_t i);
 char *emit_localowned_drop_call(Type t, const char *lv);
+/* owned-containers-plan P7 (emit_module.c / elab_owned.c): the walk table
+ * stdlib/vec.tur's tur-owned-sum-walk frees a deep sum place's nodes by. */
+bool owned_dsum_walkable(const struct AdtDef *d);
+void emit_owned_dsum_table(Buf *out, const struct AdtDef *d, int depth);
 bool emit_own_match_discharges(EmitCtx *ctx, const Expr *m);
 int  emit_own_arm_field_discharge(EmitCtx *ctx, const Expr *m,
                                   const struct MatchArm *arm, uint32_t fi);

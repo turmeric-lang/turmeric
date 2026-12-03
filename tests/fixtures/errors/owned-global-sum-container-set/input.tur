@@ -15,6 +15,9 @@
 ;;            another global's Vec: such a global frees the containers a
 ;;            `set!` replaces only when it owns its initial value (a
 ;;            constructor over fresh containers), and this one does not
+;;   chain -- a recursive defdata of Vecs (a deep sum place, fixture
+;;            owned-global-recursive-sums) that starts from another
+;;            global's Vec
 ;;   held  -- a struct whose field is a defdata that holds, beside its
 ;;            Vec, a struct that owns an optional Vec as well as a Vec (a
 ;;            defdata of plain values, plain structs, structs of
@@ -30,6 +33,7 @@
 ;; does (fixture owned-global-sum-container-place).
 
 (defdata Shape (Poly (Vec int)) (Dot))
+(defdata Chain (Link (Vec int) Chain) (End))
 (defdata Bag [A] (Full (Vec A) (Bag A)) (Empty))
 (defstruct Pocket [items : (Vec int) o : (Option (Vec int))])
 (defdata Kit (Has (Vec int) Pocket) (Bare))
@@ -39,12 +43,14 @@
 (def ^mut bag : (Bag int) (Empty))
 (def ^mut maybe : (Option (Vec int)) (Some keep))
 (def ^mut shape : Shape (Poly keep))
+(def ^mut chain : Chain (Link keep (End)))
 (def ^mut held : Held (Held (vec-new) (Bare)))
 
 (defn main [] : int
   (set! bag (Full (vec-of 1) (Empty)))
   (set! maybe (:: (None) (Option (Vec int))))
   (set! shape (Poly (vec-new)))
+  (set! chain (End))
   (set! held (Held (vec-new) (Has (vec-of 2) (Pocket (vec-of 3) (Some (vec-of 4))))))
   (println 1)
   0)

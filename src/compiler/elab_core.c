@@ -1751,6 +1751,7 @@ const Symbol *intern_cstr(SymbolTable *st, const char *s) {
 /* Mark a binding as moved (poisoned). Returns true if successfully marked,
  * false if it was already moved (use-after-move). */
 bool binding_mark_moved(Binding *b, Span use_span) {
+    if (elab_owned_place_self_move(b)) return true;
     b->moved_owning = true;   /* sticky; see Binding.moved_owning */
     if (b->is_moved) {
         return false; /* Already moved - use-after-move */
@@ -1766,6 +1767,7 @@ bool binding_mark_moved(Binding *b, Span use_span) {
  * not change), but ownership stays with this scope, which the scope-exit
  * spine drop reads through `lent_to_nonretaining`. */
 bool binding_mark_lent(Binding *b, Span use_span) {
+    if (elab_owned_place_self_move(b)) return true;
     b->lent_to_nonretaining = true;
     if (b->is_moved) return false;
     b->is_moved = true;

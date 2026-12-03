@@ -76,6 +76,11 @@ const AdtDef *elab_byval_localowned_adt(Type t) {
     else if (t.kind == TY_APP) def = type_adt_app_def(&t);
     else                       return NULL;
     if (!def || def->is_heap || !def->needs_drop_glue) return NULL;
+    /* A def on the int64 carrier is not a by-value aggregate, whatever its
+     * fields say: a recursive defdata that holds a container is a node, and
+     * its `drop_inner_def` self-reference, recorded while its ctors were
+     * elaborated, does not make it one. */
+    if (t.kind == TY_ADT && !adt_is_byvalue_product(def)) return NULL;
     /* A parametric monomorph's glue carries a mangled per-instantiation name;
      * threading that through is separate work, as the sibling nested-aggregate
      * rule already records. */
@@ -8298,7 +8303,13 @@ Expr *elab_set(Elab *e, const Form *call) {
      * `None`, `(vec-new)` -- takes them from it. */
     Type *set_prev_expected = e->expected_type;
     if (b->type.kind == TY_ADT || b->type.kind == TY_APP) e->expected_type = &b->type;
+    /* owned-containers-plan P7: a deep sum place pushed under its own new
+     * value is not moved by that (elab_owned_place_self_move) -- here too,
+     * where no rewrite runs (the interpreter). */
+    const Binding *saved_self = g_ov_place_self_value;
+    if (g_opt_owned_containers && b->owned_place_id) g_ov_place_self_value = b;
     Expr *value = elab_form(e, value_form);
+    g_ov_place_self_value = saved_self;
     e->expected_type = set_prev_expected;
     if (!value) return NULL;
     if (own_revive) b->is_moved = false;

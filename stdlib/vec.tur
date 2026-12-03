@@ -928,6 +928,77 @@
 (defn tur-owned-box-word [A] [x : A] : int 0)
 ;;; tur-owned-sum-field-word -- internal (P7): the word field FI of constructor CI of the sum X (a variable or a field of one) holds when X is that constructor (a plain struct's box) -- folded by the compiled backend; 0 elsewhere.
 (defn tur-owned-sum-field-word [A] [x : A ci : int fi : int] : int 0)
+;;; tur-owned-sum-word -- internal (P7): the node a deep sum place's value (or `(& value)`) is, as a word -- folded by the compiled backend; 0 elsewhere.
+(defn tur-owned-sum-word [A] [x : A] : int 0)
+;;; tur-owned-sum-table -- internal (P7): the table tur-owned-sum-walk frees the nodes of `(& value)`'s deep sum type by -- folded by the compiled backend; 0 elsewhere.
+(defn tur-owned-sum-table [A] [x : A] : int 0)
+;;; tur-owned-sum-holds -- internal (P7): is the node `w` the node `keep` or one of its own nodes within `depth` levels (the table's -5 fields)?
+(defn tur-owned-sum-holds [tab : int keep : int w : int depth : int] : int
+  ```c
+  const int64_t *t = (const int64_t *)(intptr_t)tab;
+  if (!keep || !w) return 0;
+  if (keep == w) return 1;
+  if (depth <= 0 || !t) return 0;
+  const char *node = (const char *)(intptr_t)keep;
+  int tag = *(const int *)(node + t[0]);
+  const int64_t *p = t + 2;
+  for (int64_t c = 0; c < t[1]; c++) {
+      int64_t m = p[1];
+      if (p[0] == tag) {
+          for (int64_t j = 0; j < m; j++)
+              if (p[3 + 3 * j] == -5 &&
+                  __TUR_CNAME_tur-owned-sum-holds__(tab, *(const int64_t *)(node + p[2 + 3 * j]),
+                                                    w, depth - 1))
+                  return 1;
+          return 0;
+      }
+      p += 2 + 3 * m;
+  }
+  return 0;
+  ```)
+;;; tur-owned-sum-walk -- internal (owned-containers-plan P7): free the nodes of the deep sum `w` and what they hold, by the table `tab` (tur-owned-sum-table), except the value `keep` -- a set!'s new value.
+;;;
+;;; The table is `[offsetof(tag), N, (tag, M, (offset, code, aux) * M) * N]`:
+;;; per constructor, each field to free by its code -- > 0 a container's
+;;; descriptor (tur-owned-drop-word), -2 a plain struct's box, -5 a node of
+;;; the same sum, -6 a node of another sum, freed by its own table `aux`.
+;;; Nothing is freed when `w` sits within `depth` levels of `keep` (the new
+;;; value pushed onto the old one); else the walk stops at `keep` (the new
+;;; value a part of the old one, popped).  The last -5 field of a node is
+;;; walked in the loop, the others by recursion.
+(defn tur-owned-sum-walk [tab : int w : int keep : int depth : int] : int
+  ```c
+  const int64_t *t = (const int64_t *)(intptr_t)tab;
+  if (!t || !w) return 0;
+  if (__TUR_CNAME_tur-owned-sum-holds__(tab, keep, w, depth)) return 0;
+  while (w && w != keep) {
+      char *node = (char *)(intptr_t)w;
+      int tag = *(int *)(node + t[0]);
+      int64_t next = 0;
+      const int64_t *p = t + 2;
+      for (int64_t c = 0; c < t[1]; c++) {
+          int64_t m = p[1];
+          if (p[0] == tag) {
+              for (int64_t j = 0; j < m; j++) {
+                  int64_t v = *(int64_t *)(node + p[2 + 3 * j]), code = p[3 + 3 * j];
+                  if (!v) continue;
+                  if (code > 0) (void)__TUR_CNAME_tur-owned-drop-word__(v, code);
+                  else if (code == -2) tur_region_free((void *)(intptr_t)v);
+                  else if (code == -6) (void)__TUR_CNAME_tur-owned-sum-walk__(p[4 + 3 * j], v, 0, 0);
+                  else if (code == -5) {
+                      if (next) (void)__TUR_CNAME_tur-owned-sum-walk__(tab, next, keep, 0);
+                      next = v;
+                  }
+              }
+              break;
+          }
+          p += 2 + 3 * m;
+      }
+      tur_region_free(node);
+      w = next;
+  }
+  return 0;
+  ```)
 ;;; tur-owned-box-release -- internal (P7): free the box of a boxed struct field a struct place's set! let go of (what was in it is freed by path).
 (defn tur-owned-box-release [w : int] : nil
   ```c

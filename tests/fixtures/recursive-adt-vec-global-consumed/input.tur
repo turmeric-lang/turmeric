@@ -1,0 +1,14 @@
+;; A global of a recursive defdata whose nodes hold a Vec, passed by value
+;; to a function that consumes it.  The node is an int64 carrier, not a
+;; by-value product: the shared-spine clone used to take it for one (the
+;; self field's drop_inner_def) and emit `tur_adt_L x = <int64>`, a C
+;; compile error.  No flag needed.
+(defdata L (Cons (Vec int) L) (Nil))
+(def lst : L (Cons (vec-of 1 2) (Cons (vec-of 3) (Nil))))
+(defn total [l : L] : int
+  (match l
+    (Cons v r) (+ (vec-len v) (total r))
+    (Nil)      0))
+(defn main [] : int
+  (println (total lst))
+  0)

@@ -12087,6 +12087,41 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                 return r;
             }
 
+            /* owned-containers-plan P7: a deep sum place's `set!`.
+             * `(tur-owned-sum-word X)` is the node X (or `(& X)`) names, as
+             * a word -- the walk's start, or what it keeps; and
+             * `(tur-owned-sum-table (& X))` the table the walk frees X's
+             * nodes by (emit_owned_dsum_table), 0 for a def it cannot walk,
+             * which frees nothing.  The interpreter keeps no place, and the
+             * stdlib's fallback bodies are 0. */
+            if (fn_binding && fn_binding->name && fn_binding->name->name &&
+                (strcmp(fn_binding->name->name, "tur-owned-sum-word") == 0 ||
+                 strcmp(fn_binding->name->name, "tur-owned-sum-table") == 0) &&
+                e->as.call_.n_args == 1) {
+                bool table = fn_binding->name->name[14] == 't';
+                const Expr *sx = e->as.call_.args[0];
+                while (sx && sx->kind == EX_ASCRIBE) sx = sx->as.ascribe_.inner;
+                if (sx && sx->kind == EX_BORROW_IMMUT) sx = sx->as.borrow_immut_.expr;
+                while (sx && sx->kind == EX_ASCRIBE) sx = sx->as.ascribe_.inner;
+                Type st = sx ? emit_resolve_type(ctx, sx->type) : (Type){0};
+                const AdtDef *sd = st.kind == TY_ADT ? st.as.adt_.def : NULL;
+                if (!sd || sd->is_heap || adt_is_byvalue_product(sd) ||
+                    (table && !owned_dsum_walkable(sd)))
+                    return strdup("INT64_C(0)");
+                Buf wb; buf_init(&wb);
+                if (table) {
+                    emit_owned_dsum_table(&wb, sd, 0);
+                } else {
+                    char *v = emit_value(ctx, body, sx);
+                    buf_printf(&wb, "((int64_t)(intptr_t)(%s))", v);
+                    free(v);
+                }
+                buf_putc(&wb, '\0');
+                char *r = strdup(wb.data);
+                buf_free(&wb);
+                return r;
+            }
+
             /* owned-containers-plan P7: `(tur-owned-box-word (& (. v f)))`
              * reads the word of field f, a nested struct stored boxed (it
              * needs drop glue: drop_inner_def, no full_type) -- the box's

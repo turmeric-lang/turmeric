@@ -1,0 +1,84 @@
+;; owned-containers-plan P7: a global of a recursive defdata whose nodes
+;; hold containers -- a stack, a tree -- or of a node that holds another
+;; sum of containers which is a node itself, is a deep sum place.  A `set!`
+;; walks the old value's nodes (stdlib/vec.tur's tur-owned-sum-walk) and
+;; frees each node and the containers it holds, except what the new value
+;; still holds: the new value may push onto the old one, pop it, or replace
+;; it.  The global is lent by reference, `(total (& stack))` to a `[l : (& L)]`
+;; that keeps nothing of it; a `match` binder of a node or a container is the
+;; place's, read or lent in its arm, and a `set!` inside such a match is
+;; deferred until the match is done.  Each of these globals' `set!` was
+;; refused (TUR-E0722) before.
+;;
+;;   stack -- a list: pushes, pops, a replace by a function that builds one
+;;   tree  -- a tree: a push two levels down, pops of a subtree and of a
+;;            grandchild, a set! while a match on it holds its Vec
+;;   outer -- a node whose constructor holds another sum of containers
+(defdata L (Cons (Vec int) L) (Nil))
+(defdata Tree (Node (Vec int) Tree Tree) (Leaf))
+(defdata B (Bh (Vec int)) (Bn))
+(defdata A (Ah (Vec int) B) (An))
+
+(def ^mut stack : L (Nil))
+(def ^mut tree : Tree (Leaf))
+(def ^mut outer : A (An))
+
+(defn total [l : (& L)] : int
+  (match l
+    (Cons v r) (+ (vec-len v) (total (& r)))
+    (Nil) 0))
+
+(defn size [t : (& Tree)] : int
+  (match t
+    (Node v l r) (+ (vec-len v) (+ (size (& l)) (size (& r))))
+    (Leaf) 0))
+
+(defn count-down [n : int] : L
+  (if (= n 0)
+    (Nil)
+    (Cons (vec-of n) (count-down (- n 1)))))
+
+(defn grow [n : int] : Tree
+  (if (= n 0)
+    (Leaf)
+    (Node (vec-of n) (grow (- n 1)) (Leaf))))
+
+(defn main [] : int
+  (set! stack (Cons (vec-of 1 2) stack))
+  (set! stack (Cons (vec-of 3) stack))
+  (let [v (vec-of 4 5 6)]
+    (set! stack (Cons v stack)))
+  (println (total (& stack)))
+  (set! stack (match stack (Cons v r) r (Nil) (Nil)))
+  (println (total (& stack)))
+  (match stack
+    (Cons v r) (vec-push! v 7)
+    (Nil) nil)
+  (println (total (& stack)))
+  (set! stack (count-down 3))
+  (println (total (& stack)))
+  (set! stack (Nil))
+  (println (total (& stack)))
+  (set! tree (Node (vec-of 1) tree (Leaf)))
+  (set! tree (Node (vec-of 2 3) (Leaf) tree))
+  (set! tree (Node (vec-of 4) tree (Node (vec-of 5) (Leaf) (Leaf))))
+  (println (size (& tree)))
+  (set! tree (match tree (Node v l r) l (Leaf) (Leaf)))
+  (println (size (& tree)))
+  (set! tree (match tree
+               (Node v l r) (match r (Node v2 l2 r2) l2 (Leaf) (Leaf))
+               (Leaf) (Leaf)))
+  (println (size (& tree)))
+  (set! tree (grow 4))
+  (set! tree (Node (vec-new) (Node (vec-of 9) tree (Leaf)) (grow 2)))
+  (println (size (& tree)))
+  (match tree
+    (Node v l r) (do (set! tree (Leaf))
+                     (println (vec-len v)))
+    (Leaf) nil)
+  (println (size (& tree)))
+  (set! outer (Ah (vec-of 1) (Bh (vec-of 2 3))))
+  (set! outer (Ah (vec-of 4) (Bn)))
+  (println (match outer (Ah v b) (vec-len v) (An) 0))
+  (set! outer (An))
+  0)

@@ -57,11 +57,14 @@
 > of closures, an `(Option (fn ...))`, a `(Result (fn ...) E)`), and a
 > generic defdata of them that flows by value (2026-12-03: `(Bag int)`),
 > with plain structs beside them, and structs of containers and closures
-> in them (2026-12-03: `(Running Game)`, `(Full Handler)`)**:
+> in them (2026-12-03: `(Running Game)`, `(Full Handler)`), and a
+> recursive defdata of containers, a stack or a tree (2026-12-03: a `set!`
+> may push onto the old value or pop it)**:
 > a `set!` frees what it replaces, deferred while a use holding it runs,
 > and a `^thread-local` one's thread exit frees its last value. A global
 > or struct field that owns something else (a sum carrying a container or
-> a closure that is recursive or also holds a struct that owns something; a nested struct
+> a closure that is recursive and generic or holds a closure, or also
+> holds a struct that owns something; a recursive one in a struct field; a nested struct
 > holding an rc handle), and a container whose elements own something else (a sum
 > carrying a container or a closure, such as an Option of a Vec; a key or
 > Set element that owns something), are still refused (TUR-E0722). A sum of scalars or of a plain
@@ -2385,6 +2388,57 @@ Each phase lands with a leak-checked fixture for what it frees and an
      [mutmap-any-value-tag-lost-in-interpreter](../reported/mutmap-any-value-tag-lost-in-interpreter.md).
      Fixture: `owned-global-any-containers` (leak-checked; the interpreter
      prints the same).
+   - **A recursive sum of containers** (built 2026-12-03): `(def ^mut stack
+     : L (Nil))` of `(defdata L (Cons (Vec int) L) (Nil))`, a tree of them,
+     and a node that holds a sum of containers which is a node itself
+     (`(defdata A (Ah (Vec int) B) (An))` of `(defdata B (Bh (Vec int))
+     (Bn))`, which `ov_csum_def` leaves out: its free has to follow the
+     nodes). Such a def (`ov_dsum_def`: two or more constructors on the
+     int64 carrier, not generic, every field a scalar, a container, a plain
+     struct, or a node of the def itself or of another such def that does
+     not hold it back) makes a deep sum place, `OV_DSUM_PLACE`. Its `set!`
+     frees the old value's nodes by stdlib/vec.tur's `tur-owned-sum-walk`,
+     driven by a table of the type that the backend folds
+     `tur-owned-sum-table` to (`emit_owned_dsum_table`): each node's
+     containers by their descriptor, its plain structs' boxes, its nodes,
+     then the node -- except what the new value holds. R1 (`ov_ds_tail`)
+     lets the new value hold the old one whole, once, inside new nodes (a
+     push, `(Cons v stack)`: the walk frees nothing when the old value sits
+     within the push's depth of the new one), be a part of it on its own (a
+     pop, `(match stack (Cons v r) r (Nil) (Nil))`: the walk stops where it
+     meets the new value), or neither (a replace). Any other part of the
+     old value in a new node is TUR-E0719, as is the old value twice. A
+     function that builds one on every path is a rebuild
+     (`owned_returns_fresh_sum`). R2 takes a `match` binder of a node or a
+     container for the place: a `let` of one, a return or a store is
+     TUR-E0720, and lending one to a function that keeps nothing of it is a
+     read. The global is lent by reference, `(size (& tree))` of `[t : (&
+     Tree)]` (`ov_ref_container_param` takes the deep sum), as a csum place
+     is: passed by value, it would move. The place inside its own `set!`
+     value is not a move either (`elab_owned_place_self_move`, in the
+     rewrite and in the interpreter's plain `set!`), so a push leaves the
+     global usable after it. The lend and payload masks are now one joint
+     greatest fixed point, so a recursive `(size (& r))` of an arm's binder
+     is a lend on the first pass. A `^thread-local` one's last value is
+     walked at its thread's exit. The nodes of a def that reaches no
+     container are not unique -- two values may share them -- so the walk
+     leaves them, as a `set!` always has. A field erased to the word of a
+     drop-glued struct (a struct holding a closure) is not a node: such a
+     def is refused, and `ov_csum_def`'s "another sum in a field" refusal
+     leaves it to `drop_inner_def`, as before. Still refused (TUR-E0722): a
+     recursive sum that holds a closure, a generic one (`(List (Vec
+     int))`), one in a struct's field, and one started from another
+     global's container (`(Link keep (End))`, fixture
+     `errors/owned-global-sum-container-set`). Fixtures:
+     `owned-global-recursive-sums` (leak-checked; the interpreter and the
+     JIT print the same) and `errors/owned-global-recursive-sum-not-owner`.
+     **Found and fixed on the way, flag-independent:** a global of a
+     recursive defdata that holds a Vec, passed by value to a function that
+     consumes it, emitted `tur_adt_L x = <int64>` -- a C compile error. The
+     self field's stale `drop_inner_def` made `elab_byval_localowned_adt`
+     take the int64-carrier node for a by-value product and clone its
+     spine as one; it now takes only a by-value product
+     (`adt_is_byvalue_product`).
    - **Not taken: a sum whose payload is a container or a closure, as an
      element** (`(Vec (Option (Vec int)))`, a Vec of optional callbacks).
      The global itself and a struct global's field are taken (above): each
