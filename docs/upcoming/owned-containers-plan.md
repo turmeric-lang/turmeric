@@ -1716,13 +1716,26 @@ Each phase lands with a leak-checked fixture for what it frees and an
      its arguments (a container result from a callee not known to return a
      fresh one), and not for a `^tailcall` or a self-call, which must stay a
      loop's backedge. A bare `(map-new)` handed straight to `map-assoc`
-     still leaks: its key and value types are open when the inner call is
-     elaborated, so its type is not yet one the drop can free. Found on the
+     leaked until 2026-12-03 (open elements, below). Found on the
      way, flag off: `set-union` dropped every intermediate root but the
      first (one per element of its second set); it now releases each, as
      `set-intersect` does. Fixture: `owned-arg-temporaries-dropped`
      (leak-checked, the same output on all three engines; flag off it leaks
      1704 B in 52 allocations).
+   - **Open elements** (built 2026-12-03): a container whose element type
+     is a type variable nothing pinned -- the K and V of a `(map-new)` that
+     only `map-assoc` reads, the A of a `(set-new)` or `(vec-new)` nothing
+     typed went into -- was not drop-eligible, so `(map-assoc (map-new) k
+     v)` leaked the empty map on every call and `(let [m (map-new)] ...)`
+     leaked it at scope exit. No value of such a type was ever stored, so
+     the container owns no element and its drop frees only its storage:
+     `ov_drop_eligible` now takes an open element (`ov_open_elem`: a
+     `TY_TYVAR` that is not one of the enclosing signature's own variables)
+     as owning nothing, for the scope-exit drop and for argument
+     temporaries. A signature's own `A` is still left alone: a `(Vec A)` in
+     a `[A]` function may be specialized to an element with an owner.
+     Fixture: `owned-open-element-containers` (leak-checked, the same output
+     on all three engines and flag off).
    - **Sums of scalars** (built 2026-12-02): an `Option`, a `Result` or a
      `defdata` whose payloads are all scalars -- `(Option int)`,
      `(Result int cstr)`, `(defdata Shape (Circle [r : float]) ...)` -- is

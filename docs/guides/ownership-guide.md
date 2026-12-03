@@ -162,8 +162,8 @@ so far:
     bound to a name, such as the inner `map-assoc` of a nested call, is
     freed once the call it was handed to is done, and so is any fresh
     container handed straight to a function that only reads it, `(vec-len
-    (vec-of 1 2 3))`. (A bare `(map-new)` handed straight to `map-assoc`
-    still leaks: its key and value types are not known yet there.)
+    (vec-of 1 2 3))` or the bare `(map-new)` of `(map-assoc (map-new) 1
+    2)`.
   - **Closure values.** A `MutableMap` drops its closure values with it,
     and they follow the `Vec` rules: `mutmap-set!` takes its value `^own`,
     a `mutmap-get` read borrows (it may not outlive a `mutmap-set!`,

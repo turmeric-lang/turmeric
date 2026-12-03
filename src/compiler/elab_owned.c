@@ -2690,6 +2690,27 @@ static bool ov_owning_elem_type(const Type *t) {
     return ov_owning_type(t) || (t && ov_is_container(t)) || ov_glued_sum(t);
 }
 
+/* P5: the function whose fresh locals and arguments ov_drop_eligible is
+ * deciding for, when an open element type may count as owning nothing
+ * (ov_open_elem); NULL elsewhere -- a place, a struct field. */
+static const Elab *g_ov_open_elab;
+
+/* An element type nothing pinned -- a type variable that is not one the
+ * enclosing signature declares: the K and V of a `(map-new)` no use fixed,
+ * the T of a `(vec-new)` nothing was pushed to.  Nothing of a type went in,
+ * so the container owns nothing; one that did get a value its type does not
+ * say (an erased path) is left to leak, as it did, never freed twice: the
+ * free takes no element's ownership from an open type. */
+static bool ov_open_elem(const Type *t) {
+    const Elab *e = g_ov_open_elab;
+    if (!e || !t || t->kind != TY_TYVAR || t->as.tyvar_.assoc_of || !t->as.tyvar_.name)
+        return false;
+    for (uint8_t i = 0; i < e->n_sig_tyvars && i < 32; i++)
+        if (e->sig_tyvars[i] && strcmp(e->sig_tyvars[i], t->as.tyvar_.name) == 0)
+            return false;
+    return true;
+}
+
 static bool ov_drop_eligible(const Type *t, OvKind *kind, bool *closures) {
     Type val, key;
     memset(&val, 0, sizeof val);
@@ -2697,8 +2718,11 @@ static bool ov_drop_eligible(const Type *t, OvKind *kind, bool *closures) {
     OvKind k = ov_container_kind(t, &val, &key);
     *kind = k;
     *closures = false;
+    /* P5: an open element type owns nothing (ov_open_elem) */
+    bool vopen = ov_open_elem(&val), kopen = ov_open_elem(&key);
     switch (k) {
         case OC_VEC:
+            if (vopen) return true;
             if (ov_owning_type(&val)) { *closures = true; return true; }
             /* P7 N: containers it owns, freed with it (ov_elem_desc); P7: a
              * glued sum's boxes, through its glue. */
@@ -2711,7 +2735,8 @@ static bool ov_drop_eligible(const Type *t, OvKind *kind, bool *closures) {
             /* A MutableMap is a Vec's twin: one owner, values stored as
              * words, every way in and out of a closure value checked
              * (mutmap-set! is ^own, mutmap-get borrows, mutmap-take! takes). */
-            if (!ov_scalar_kind(key.kind)) return false;
+            if (!ov_scalar_kind(key.kind) && !kopen) return false;
+            if (vopen) return true;
             if (ov_owning_type(&val)) { *closures = true; return true; }
             if (ov_is_container(&val) || ov_glued_sum(&val)) return ov_elem_desc(t) != 0;
             /* P7: a plain by-value struct value rides a box only the map
@@ -2719,7 +2744,8 @@ static bool ov_drop_eligible(const Type *t, OvKind *kind, bool *closures) {
              * discard (bit 1 of the -o twins' `owned`, ov_mm_boxed_vals). */
             return ov_owns_nothing(val, 0) || ov_any_word(&val);
         case OC_MAP:
-            if (!ov_hamt_key_ok(key)) return false;
+            if (!ov_hamt_key_ok(key) && !kopen) return false;
+            if (vopen) return true;
             /* P7 N: containers as values, counted per entry (hamt.c); P7: a
              * glued sum's box the same way. */
             if (ov_is_container(&val) || ov_glued_sum(&val)) return ov_elem_desc(t) != 0;
@@ -2731,7 +2757,7 @@ static bool ov_drop_eligible(const Type *t, OvKind *kind, bool *closures) {
             return ov_owning_type(&val) || ov_owns_nothing(val, 0) || val.kind == TY_RC ||
                    ov_any_word(&val);
         case OC_SET:
-            return ov_hamt_key_ok(val);
+            return ov_hamt_key_ok(val) || vopen;
         default:
             return false;
     }
@@ -3029,7 +3055,10 @@ Expr *elab_owned_container_scope_drops(Elab *e, LetBinding *binds, uint32_t n_bi
          * free, a field or a global keep today's behaviour. */
         OvKind kind;
         bool closures;
-        if (!ov_drop_eligible(&v->type, &kind, &closures)) continue;
+        g_ov_open_elab = e;
+        bool elig = ov_drop_eligible(&v->type, &kind, &closures);
+        g_ov_open_elab = NULL;
+        if (!elig) continue;
         if (!owned_vec_init_is_fresh(binds[k].init)) continue;
         bool freed = false;
         if (!ov_scope_ok(v, later, nl, body, /*body_value_free=*/false, &freed))
@@ -9903,8 +9932,10 @@ Expr *elab_owned_hoist_fresh_args(Elab *e, Expr *call) {
         /* The argument as the call took it (an ascription the call put
          * around it carries the type it resolved). */
         const Expr *ra = call->as.call_.args[i];
-        if (!ov_drop_eligible(&ra->type, &k, &cl) || !ov_fresh(a, 0) ||
-            !ov_callee_lends(fb, i))
+        g_ov_open_elab = e;
+        bool elig = ov_drop_eligible(&ra->type, &k, &cl);
+        g_ov_open_elab = NULL;
+        if (!elig || !ov_fresh(a, 0) || !ov_callee_lends(fb, i))
             break;
         hoist[i] = true;
         nh++;
