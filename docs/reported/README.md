@@ -34,6 +34,12 @@ sentence above does not cover them. If you touch this file, check
 `ls docs/reported/` against it -- an index that silently omits a quarter of the
 directory is worse for triage than no index.
 
+## Found executing owned-containers-plan P7, a nested optional struct (filed 2026-12-03)
+
+| Report | Severity | One line |
+| --- | --- | --- |
+| [ctor-struct-field-arg-not-type-checked](ctor-struct-field-arg-not-type-checked.md) | medium (cc error, no `.tur` diagnostic) | `(Box 5 4)` and `(Box (Pos 3) 4)` -- an `int`, or a partly applied constructor, for a by-value struct field -- pass `tur check` and fail in `cc`. A scalar field and a function parameter of the struct type are checked. Flag-independent. |
+
 ## Found scoping owned-containers-plan P7, an rc field in a struct global (filed 2026-12-02)
 
 | Report | Severity | One line |

@@ -43,13 +43,14 @@
 > included, read by their path; and a nested struct that holds a closure,
 > which is stored boxed -- its closures and its box are the place's
 > too; an rc handle field, whose count a `set!` releases; and an
-> `(Option Pos)` field, whose payload box a `set!` frees -- either one
-> enough on its own to make the struct a place), and a global that is an
-> `(Option Pos)` itself (a getter's call reads it)**:
+> `(Option Pos)` field, whose payload box a `set!` frees, in the struct or
+> in a nested one -- either one enough on its own to make the struct a
+> place), and a global that is an `(Option Pos)` itself (a getter's call
+> reads it, as it reads a struct's optional struct field)**:
 > a `set!` frees what it replaces, deferred while a use holding it runs,
 > and a `^thread-local` one's thread exit frees its last value. A struct
 > field that owns something else (a sum carrying a container, a nested
-> struct holding an rc handle or an optional struct), and a container whose elements own something else (a sum
+> struct holding an rc handle), and a container whose elements own something else (a sum
 > carrying a container or a closure, such as an Option of a Vec; a key or
 > Set element that owns something), are still refused (TUR-E0722). A sum of scalars or of a plain
 > struct (an Option of an int or of a Pos) is freed, and so is a Set of
@@ -1773,9 +1774,9 @@ Each phase lands with a leak-checked fixture for what it frees and an
      plain payload out -- and handing it to a function that only reads it
      is a counted lend (`ov_form_word_leaf`); binding it by `let`,
      returning or storing it, and a match arm that binds it whole are
-     TUR-E0720. Still refused: a nested struct that holds an optional
-     struct (a copy of the part would copy the box word), and a sum with
-     two boxed structs in one constructor. A struct of options and scalars
+     TUR-E0720. Still refused: a sum with two boxed structs in one
+     constructor. A nested struct that holds an optional struct is a place's
+     too since 2026-12-03 (below). A struct of options and scalars
      alone is a place too since 2026-12-03 (it leaked the old box before;
      `owned-global-struct-sums-only`). The fold leads with its `int64_t`
      cast, since a call hoist reads a leading cast as its temp's C type.
@@ -1832,6 +1833,31 @@ Each phase lands with a leak-checked fixture for what it frees and an
      Found on the way, flag off: `(set! sel None)` was a type error
      ([set-bang-open-constructor-refused](../archive/set-bang-open-constructor-refused.md),
      fixed: a `set!` elaborates its value against the binding's type).
+   - **An `(Option Pos)` in a nested struct** (built 2026-12-03):
+     `(Game (Player items target hp) turn)`, `target : (Option Pos)`, was
+     refused (TUR-E0722): a copy of the part copies the box word. The
+     struct's sums are found by path now (`ov_struct_sums` walks the nested
+     parts, `ov_part_fields` counts a glued sum as something a part owns),
+     so the box at `(. (. game player) target)` is a leaf of the place like
+     the field's of the struct itself. R1: each sum of the new value, at any
+     depth, is the global's own sum at most once (`ov_sv_claim` claims the
+     sums under a part reused whole, and a sum read by path through
+     `ov_sv_sum`), or one nothing else holds, as for a field. A part reused
+     whole may move -- `(Outer (. o b) (. o a) k)` swaps two parts and frees
+     nothing. R2: a nested part read out whole is a second holder of its
+     box, TUR-E0720 as for its containers. A store into a nested part's
+     field is not a form the language has (`set!` takes a symbol, a borrow
+     or one field). Fixtures: `owned-global-nested-option` (leak-checked;
+     the interpreter prints the same) and
+     `errors/owned-global-nested-option-kept`.
+     A getter of a struct place's optional struct, `(defn cur [] : (Option
+     Pos) (. h sel))` or a nested one's, is a read of it now as a sum
+     place's getter is (`ov_value_sum_place` takes a sum leaf; a call of it
+     is a counted lend, `ov_form_word_leaf`, or a `match` in place,
+     `ov_sum_getter_call`). Before, the getter's own body was TUR-E0720.
+     Found on the way, flag independent: a constructor's struct-typed field
+     takes an argument of any type, `(Box 5 4)`
+     ([ctor-struct-field-arg-not-type-checked](../reported/ctor-struct-field-arg-not-type-checked.md)).
    - **Not taken: a sum whose payload is a container or a closure**
      (`(Vec (Option (Vec int)))`, a Vec of optional callbacks). The glue
      would free such a field by its descriptor or its drop as easily as a

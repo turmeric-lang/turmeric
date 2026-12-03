@@ -303,7 +303,10 @@ so far:
   whose arms may copy the plain `Pos` out, or hand it to a function that
   only reads it; binding it by `let`, returning or storing it is TUR-E0720.
   A store into the field, `(set! (.sel g) (Some (Pos 3 3)))`, frees the
-  box it replaces too, and takes the same kind of value.
+  box it replaces too, and takes the same kind of value. A nested struct
+  may hold one as well, `(. (. game player) target)`; read it by its path
+  the same way. A getter of one, `(defn target [] : (Option Pos) (. (.
+  game player) target))`, is read like the field.
 - **A `^mut` global may be an optional struct itself** -- `(def ^mut sel :
   (Option Pos) None)` -- with the same rules: a `set!` frees the `Pos` box
   it replaces, its new value is one nothing else holds (or `sel` itself),
@@ -320,7 +323,7 @@ so far:
   containers included.
 - **Some globals that hold a container cannot be reassigned yet.** A struct
   with a field that owns something else (a sum that carries a container,
-  a nested struct that holds an `rc` handle or an optional struct), a
+  a nested struct that holds an `rc` handle), a
   container whose elements own something else (a sum that carries a
   container, such as an `Option` of a `Vec` -- an `Option` of an `int` or
   of a plain struct is freed; a `Set` element or `Map` key that owns
