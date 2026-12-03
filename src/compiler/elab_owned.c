@@ -3335,6 +3335,18 @@ static void ov_struct_moved_fnfields(Binding *v, const Expr *const *later, uint3
  * struct parameter as for a `&T` one): the call lends the global, as
  * `(f (& g))` does, rather than moving it.  The global is a struct a place
  * may have -- reassigned (a place, whose count covers the call) or never. */
+/* P7: does a parameter of the registered ADT `def` (an imported module's, by
+ * name) carry facts its forward decl cannot -- whether the callee lends it?
+ * A struct or sum that reaches a container, or a struct whose closures the
+ * flag owns.  fwd_gen_order elaborates such a callee before its callers. */
+bool elab_owned_def_needs_order(const AdtDef *def) {
+    if (!g_opt_owned_containers || !def) return false;
+    Type t = type_from_kind(TY_ADT);
+    t.as.adt_.def = (AdtDef *)def;
+    return ov_struct_has_container(&t) || ov_type_reaches_container(&t) ||
+           elab_type_owns_boxed_fnfield(t);
+}
+
 bool elab_owned_global_struct_lent(const Binding *fb, uint32_t i, const Expr *arg) {
     if (!g_opt_owned_containers || !fb || !arg || i >= 32) return false;
     const Expr *a = ov_peel(arg);
@@ -4680,6 +4692,10 @@ int64_t owned_place_exit_desc(const Binding *b) {
 bool elab_owned_check_container_global_set(const Binding *b, Span at) {
     if (!g_opt_owned_containers || !b || !b->is_global || b->deferred_init || b->is_dynvar)
         return true;
+    /* A global without `^mut` cannot be `set!` at all, and the base check
+     * after this one says so and how to fix it; a reason about leaking would
+     * send the reader after the wrong fix. */
+    if (!b->is_mut) return true;
     /* P7: a container place frees the one a `set!` replaces. */
     if (b->owned_place_id && b->owned_place_kind) return true;
     Type val, key;

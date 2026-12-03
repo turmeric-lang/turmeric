@@ -1,0 +1,11 @@
+;; owned-containers: a `set!` of a global declared without `^mut` gets the
+;; base language's error, which names the fix.  The flag used to answer
+;; first with TUR-E0722's reason about leaking the replaced container,
+;; which sent the reader after the wrong fix.
+(def gv : (Vec int) (vec-of 1 2 3))
+
+(defn main [] : int
+  (println (vec-len gv))
+  (set! gv (vec-of 4))
+  (println (vec-len gv))
+  0)

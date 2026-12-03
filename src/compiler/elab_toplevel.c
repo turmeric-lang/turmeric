@@ -2503,6 +2503,58 @@ static bool fgo_ann_is_rec_adt(const Elab *e, const Form *a) {
     return false;
 }
 
+/* owned-containers P7: the type names of the statement list being ordered
+ * that own something under `--enable=owned-containers` -- each `defstruct` /
+ * `defdata` whose body mentions a container, a closure type or another such
+ * name -- set by fwd_gen_order_init for fgo_defn_name.  Whether a callee
+ * lends a parameter of such a type (owned_struct_lend_mask, the container
+ * lend masks, returns-read) is inferred from its body, which its forward
+ * decl does not carry: a caller elaborated first moved a local it only lent,
+ * and nobody freed it, or refused a global it only read. */
+static const Symbol **g_fgo_owned_types;
+static uint32_t       g_fgo_n_owned_types;
+
+static bool fgo_form_has_list_payload(const Form *f);
+
+static bool fgo_sym_names_container(const Symbol *s) {
+    const char *n = s->name;
+    return n && (strcmp(n, "Vec") == 0 || strcmp(n, "MutableMap") == 0 ||
+                 strcmp(n, "Map") == 0 || strcmp(n, "Set") == 0);
+}
+
+static bool fgo_sym_is_owned_type(const Elab *e, const Symbol *s) {
+    if (fgo_sym_names_container(s)) return true;
+    for (uint32_t i = 0; i < g_fgo_n_owned_types; i++)
+        if (g_fgo_owned_types[i] == s) return true;
+    for (uint32_t i = 0; i < e->n_adt_defs; i++) {
+        const AdtDef *d = e->adt_defs[i];
+        if (d && d->name && strcmp(d->name, s->name) == 0)
+            return elab_owned_def_needs_order(d);
+    }
+    return false;
+}
+
+/* Does the form `f` mention an owning type (a closure type too when
+ * `with_fn`, for a type definition's fields)? */
+static bool fgo_form_mentions_owned(const Elab *e, const Form *f, bool with_fn,
+                                    int depth) {
+    if (!f || depth > 16) return false;
+    if (f->tag == F_SYM || f->tag == F_KEYWORD)
+        return (with_fn && f->as.sym == e->sym_fn) || fgo_sym_is_owned_type(e, f->as.sym);
+    if (!fgo_form_has_list_payload(f)) return false;
+    for (uint32_t k = 0; k < f->as.list.len; k++)
+        if (fgo_form_mentions_owned(e, f->as.list.items[k], with_fn, depth + 1)) return true;
+    return false;
+}
+
+/* Is the parameter annotation `a` a type that owns something under the
+ * flag (fgo_sym_is_owned_type, anywhere in it)? */
+static bool fgo_ann_is_owned(const Elab *e, const Form *a) {
+    if (!g_opt_owned_containers) return false;
+    if (a->tag == F_TYPE_ANN && a->as.list.len >= 1) a = a->as.list.items[0];
+    return fgo_form_mentions_owned(e, a, false, 0);
+}
+
 /* forward-call-to-unannotated-return-typed-int: does the defn whose params
  * vector is item `pi` leave its return type to inference?  Its pass-1 forward
  * decl then returns the `int` placeholder, so a caller elaborated before the
@@ -2575,7 +2627,8 @@ static const Symbol *fgo_defn_name(const Elab *e, const Form *f, bool *lossy) {
         for (uint32_t pi = 0; pi < pv->as.list.len && !*lossy; pi++) {
             const Form *p = pv->as.list.items[pi];
             if ((p->tag == F_TYPE_ANN || p->tag == F_KEYWORD) &&
-                (fgo_ann_is_fn_type(e, p) || fgo_ann_is_rec_adt(e, p)))
+                (fgo_ann_is_fn_type(e, p) || fgo_ann_is_rec_adt(e, p) ||
+                 fgo_ann_is_owned(e, p)))
                 *lossy = true;
         }
         if (!*lossy && fgo_return_unannotated(e, f, k + 1))
@@ -2637,6 +2690,30 @@ void fwd_gen_order_init(FwdGenOrder *o, const Elab *e, Form *const *forms,
                 break;
             }
     }
+    /* owned-containers P7: this list's type definitions that own something,
+     * to a fixed point (a struct of a struct of a Vec). */
+    g_fgo_n_owned_types = 0;
+    g_fgo_owned_types = (g_opt_owned_containers && n)
+        ? (const Symbol **)calloc(n, sizeof *g_fgo_owned_types) : NULL;
+    for (bool grew = g_fgo_owned_types != NULL; grew; ) {
+        grew = false;
+        for (uint32_t i = 0; i < n; i++) {
+            const Form *f = forms[i];
+            if (!f || f->tag != F_LIST || f->as.list.len < 3) continue;
+            const Form *h = f->as.list.items[0];
+            const Form *nm = f->as.list.items[1];
+            if (h->tag != F_SYM || nm->tag != F_SYM ||
+                (h->as.sym != e->sym_defdata && h->as.sym != e->sym_defstruct))
+                continue;
+            if (fgo_sym_is_owned_type(e, nm->as.sym)) continue;
+            for (uint32_t k = 2; k < f->as.list.len; k++)
+                if (fgo_form_mentions_owned(e, f->as.list.items[k], true, 0)) {
+                    g_fgo_owned_types[g_fgo_n_owned_types++] = nm->as.sym;
+                    grew = true;
+                    break;
+                }
+        }
+    }
     for (uint32_t i = 0; i < n; i++) {
         bool g;
         if (!fgo_defn_name(e, forms[i], &g)) continue;
@@ -2649,6 +2726,9 @@ void fwd_gen_order_init(FwdGenOrder *o, const Elab *e, Form *const *forms,
         free(g_fgo_rec_adts);
         g_fgo_rec_adts = NULL;
         g_fgo_n_rec_adts = 0;
+        free(g_fgo_owned_types);
+        g_fgo_owned_types = NULL;
+        g_fgo_n_owned_types = 0;
         return;
     }
     o->name   = (const Symbol **)calloc(n, sizeof *o->name);
@@ -2681,6 +2761,9 @@ void fwd_gen_order_init(FwdGenOrder *o, const Elab *e, Form *const *forms,
     free(g_fgo_rec_adts);
     g_fgo_rec_adts = NULL;
     g_fgo_n_rec_adts = 0;
+    free(g_fgo_owned_types);
+    g_fgo_owned_types = NULL;
+    g_fgo_n_owned_types = 0;
 }
 
 /* Does `f` bind `s` in a vector -- a parameter, a let or loop binding? */
