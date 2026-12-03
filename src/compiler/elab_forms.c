@@ -8002,6 +8002,11 @@ static Expr *elab_set_field(Elab *e, const Form *call, Form *target) {
     bool rf_field = g_opt_refined_fn_types && type_fn_refinements_of(&expected_field);
     Type *rf_saved_expected = e->expected_type;
     if (rf_field) e->expected_type = &expected_field;
+    /* set-bang-open-constructor-refused: a constructor whose type arguments
+     * only the field decides -- `None`, `(vec-new)` -- takes them from it, as
+     * a `set!` of a binding does. */
+    if (expected_field.kind == TY_ADT || expected_field.kind == TY_APP)
+        e->expected_type = &expected_field;
     Expr *value = elab_form(e, value_form);
     e->expected_type = rf_saved_expected;
     if (!value) return NULL;
@@ -8017,6 +8022,10 @@ static Expr *elab_set_field(Elab *e, const Form *call, Form *target) {
                   fname, type_name(value->type), type_name(expected_field));
         return NULL;
     }
+    /* owned-containers-plan P7: what a struct place's optional struct field
+     * is given must be an owner. */
+    if (g_opt_owned_containers && !elab_owned_check_field_value(receiver, fi, value))
+        return NULL;
     /* set-closure-field-stores-bare-fn: a boxed closure field holds a fat
      * handle, so a bare fn stored into it is boxed as a constructor
      * argument would be. */
@@ -8089,6 +8098,12 @@ Expr *elab_set(Elab *e, const Form *call) {
         && target->as.list.items[0]->tag == F_SYM
         && target->as.list.items[0]->as.sym->len > 1
         && target->as.list.items[0]->as.sym->name[0] == '.') {
+        /* owned-containers-plan P7: a store into a struct place's optional
+         * struct field frees the payload box it replaces. */
+        if (g_opt_owned_containers) {
+            Form *rw = elab_owned_field_set_rewrite(e, call, target);
+            if (rw) return elab_form(e, rw);
+        }
         return elab_set_field(e, call, target);
     }
 

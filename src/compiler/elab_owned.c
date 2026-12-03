@@ -3832,9 +3832,29 @@ bool elab_owned_check_container_global_set(const Binding *b, Span at) {
      * is no place either, and its `set!` would leak the container. */
     bool in_sum = k == OC_NONE && !ov_struct_holds_owner(&b->type, 0) &&
                   ov_type_reaches_container(&b->type);
-    if (k == OC_NONE && !ov_struct_holds_owner(&b->type, 0) && !in_sum) return true;
+    /* P7: a global whose type a place may have (a struct of optional
+     * structs or rc handles, an `(Option Pos)`) that is no place: its
+     * initial value is not one it owns, so its `set!` frees nothing. */
+    bool unowned_init = k == OC_NONE && !in_sum && b->is_mut &&
+                        (ov_struct_place_def(b) || ov_sum_place_type(&b->type));
+    if (k == OC_NONE && !ov_struct_holds_owner(&b->type, 0) && !in_sum && !unowned_init)
+        return true;
     experiment_warn_if_used("owned-containers");
     const char *nm = b->name ? b->name->name : "?";
+    if (unowned_init && !ov_struct_holds_owner(&b->type, 0)) {
+        diag_emit_with_code(DIAG_ERROR, at, TUR_E0722_CONTAINER_GLOBAL_REASSIGNED,
+                            "'%s' is a global that holds %s, and a `set!` would leak "
+                            "the one it replaces: its initial value is not one it "
+                            "owns (owned-containers-plan P7) -- start it from a "
+                            "constructor, `(Some (Pos 1 2))` or `None`, a call of a "
+                            "function that builds one, or a fresh `(rc/of ...)`, not "
+                            "another global's",
+                            nm, ov_sum_place_type(&b->type)
+                                    ? "an optional struct"
+                                    : "a struct with an optional struct or an rc handle "
+                                      "in it");
+        return false;
+    }
     if (in_sum) {
         diag_emit_with_code(DIAG_ERROR, at, TUR_E0722_CONTAINER_GLOBAL_REASSIGNED,
                             "'%s' is a global whose value holds a container inside a "
@@ -3851,7 +3871,8 @@ bool elab_owned_check_container_global_set(const Binding *b, Span at) {
         k == OC_NONE
             ? (ov_struct_place_def(b)
                    ? "its initial value is not its constructor over fresh "
-                     "containers and closures, so it does not own them"
+                     "containers, closures, optional structs and rc handles, so "
+                     "it does not own them"
                    : "it is a struct with a field that holds something a `set!` "
                      "does not free yet (a sum that carries a container, such "
                      "as an Option of a Vec, or two boxed structs in one "
@@ -4543,6 +4564,7 @@ static bool ov_struct_place_field_is_container(const Binding *g, uint32_t fi) {
  * interpreter's elaboration binds the arguments in a `let` first, so a
  * `let` whose body is the call is looked through: an argument that is one
  * of its locals counts when that local's init is fresh. */
+static bool ov_rc_counted(const Expr *x, int d);
 static bool ov_struct_ctor_fresh(const AdtDef *def, const Expr *init) {
     const Expr *c = ov_peel(init);
     const Expr *lt = NULL;
@@ -4557,6 +4579,23 @@ static bool ov_struct_ctor_fresh(const AdtDef *def, const Expr *init) {
     for (uint32_t fi = 0; fi < c->as.call_.n_args; fi++) {
         OvKind k;
         bool cl = ov_struct_closure_field(def, fi);
+        /* P7: an optional struct's payload box, and an rc handle's count,
+         * must be its own too, or the first `set!` frees what another
+         * holder still reads -- `(S (vec-new) q 0)`, q another global. */
+        {
+            const CtorField *f = &def->ctors[0]->fields[fi];
+            bool sum = f->full_type && !f->drop_inner_def && ov_glued_sum_one_box(f->full_type);
+            if (sum || f->kind == TY_RC) {
+                const Expr *a = c->as.call_.args[fi];
+                const Expr *pa = ov_peel(a);
+                if (lt && pa && pa->kind == EX_VAR)
+                    for (uint32_t j = 0; j < lt->as.let_.n; j++)
+                        if (lt->as.let_.bindings[j].binding == pa->as.var.binding)
+                            a = lt->as.let_.bindings[j].init;
+                if (sum ? !ov_sum_fresh(a, 0) : !ov_rc_counted(a, 0)) return false;
+                continue;
+            }
+        }
         /* P7 S4: a nested part is its own constructor over fresh containers
          * (and closures, a boxed part's). */
         const AdtDef *nd = ov_field_part(def, fi, 1);
@@ -5281,6 +5320,140 @@ static Form *ov_sum_place_rewrite_set(Elab *e, const Form *call, const Binding *
                        form_vec(a, sp, binds, nb),
                        form_list(a, sp, set_i, 3), form_list(a, sp, slet_i, 4) };
     return form_list(a, sp, let_i, 4);
+}
+
+/* P7: field `fi` of struct place `g` is one of its own glued sum fields. */
+static bool ov_struct_place_sum_field(const Binding *g, uint32_t fi) {
+    if (!g || g->owned_place_kind != OV_STRUCT_PLACE) return false;
+    OvLeaf sm[OV_MAX_LEAVES];
+    uint32_t ns = ov_struct_sums(ov_byval_struct(&g->type), sm);
+    for (uint32_t i = 0; i < ns; i++)
+        if (sm[i].n == 1 && sm[i].idx[0] == fi) return true;
+    return false;
+}
+
+/* P7: `(set! (.f G) v)` into a glued sum field of struct place G, `(Option
+ * Pos)`: the box the field held is freed (now, or parked while a use of G
+ * runs) when the new value does not hold it -- a field store is a `set!`
+ * of one leaf:
+ *   (let [__ov_fs_new  (:: v T)
+ *         __ov_old_f   (tur-owned-box-word (& (.f G)))
+ *         __ov_dead_f  (not (tur-owned-same? __ov_old_f
+ *                                            (tur-owned-box-word (& __ov_fs_new))))]
+ *     (set! (.f G) __ov_fs_new)
+ *     (let [__ov_place_s (tur-owned-place-state ID)] ...))
+ * The value is bound first, so a `set!` of G it runs frees the box before
+ * the old word is read.  What it may be is elab_owned_check_field_value's. */
+Form *elab_owned_field_set_rewrite(Elab *e, const Form *call, const Form *target) {
+    if (!g_opt_owned_containers || g_interpret_mode || !call || call->tag != F_LIST ||
+        call->as.list.len != 3 || !target || target->tag != F_LIST || target->as.list.len != 2)
+        return NULL;
+    const Form *h = target->as.list.items[0], *r = target->as.list.items[1];
+    const Form *v = call->as.list.items[2];
+    if (!h || h->tag != F_SYM || !h->as.sym || !r || r->tag != F_SYM || !v) return NULL;
+    if (v->tag == F_SYM && ov_sym_is(v->as.sym, "__ov_fs_new")) return NULL;
+    Binding *b = scope_lookup(e->scope, r->as.sym);
+    if (!b || !b->owned_place_id || b->owned_place_kind != OV_STRUCT_PLACE) return NULL;
+    const AdtDef *def = ov_byval_struct(&b->type);
+    if (!def) return NULL;
+    const char *fname = h->as.sym->name + 1;
+    uint32_t fi = UINT32_MAX;
+    for (uint32_t i = 0; i < def->ctors[0]->n_fields; i++)
+        if (def->ctors[0]->fields[i].name && strcmp(def->ctors[0]->fields[i].name, fname) == 0)
+            fi = i;
+    if (fi == UINT32_MAX || !ov_struct_place_sum_field(b, fi)) return NULL;
+    Arena *a = e->arena;
+    Span sp = call->span;
+    Form *nv = (Form *)v;
+    Form *tf = type_to_form(e, def->ctors[0]->fields[fi].full_type, sp);
+    if (tf) {
+        Form *asc_i[3] = { form_sym(a, nv->span, e->sym_ascribe), nv, tf };
+        nv = form_list(a, nv->span, asc_i, 3);
+    }
+    Form *ow_b[2] = { form_sym(a, sp, intern_cstr(e->st, "&")), (Form *)target };
+    Form *ow_i[2] = { form_sym(a, sp, intern_cstr(e->st, "tur-owned-box-word")),
+                      form_list(a, sp, ow_b, 2) };
+    Form *nw_b[2] = { form_sym(a, sp, intern_cstr(e->st, "&")),
+                      form_sym(a, sp, intern_cstr(e->st, "__ov_fs_new")) };
+    Form *nw_i[2] = { form_sym(a, sp, intern_cstr(e->st, "tur-owned-box-word")),
+                      form_list(a, sp, nw_b, 2) };
+    Form *same_i[3] = { form_sym(a, sp, intern_cstr(e->st, "tur-owned-same?")),
+                        form_sym(a, sp, intern_cstr(e->st, "__ov_old_f")),
+                        form_list(a, sp, nw_i, 2) };
+    Form *not_i[2] = { form_sym(a, sp, intern_cstr(e->st, "not")), form_list(a, sp, same_i, 3) };
+    Form *binds[6] = { form_sym(a, sp, intern_cstr(e->st, "__ov_fs_new")), nv,
+                       form_sym(a, sp, intern_cstr(e->st, "__ov_old_f")), form_list(a, sp, ow_i, 2),
+                       form_sym(a, sp, intern_cstr(e->st, "__ov_dead_f")), form_list(a, sp, not_i, 2) };
+    Form *rel_i[2] = { form_sym(a, sp, intern_cstr(e->st, "tur-owned-box-release")),
+                       form_sym(a, sp, intern_cstr(e->st, "__ov_old_f")) };
+    Form *when_i[3] = { form_sym(a, sp, intern_cstr(e->st, "when")),
+                        form_sym(a, sp, intern_cstr(e->st, "__ov_dead_f")),
+                        form_list(a, sp, rel_i, 2) };
+    Form *free_i[3] = { form_sym(a, sp, intern_cstr(e->st, "do")), form_list(a, sp, when_i, 3),
+                        form_int(a, sp, 0) };
+    Form *free_now = form_list(a, sp, free_i, 3);
+    Form *free_later = form_list(a, sp, free_i, 3);
+    /* (the value's span, for elab_owned_check_field_value's refusal) */
+    Form *set_i[3] = { call->as.list.items[0], (Form *)target,
+                       form_sym(a, v->span, intern_cstr(e->st, "__ov_fs_new")) };
+    Form *state_i[2] = { form_sym(a, sp, intern_cstr(e->st, "tur-owned-place-state")),
+                         form_int(a, sp, ov_place_wire_id(b)) };
+    Form *sbind_i[2] = { form_sym(a, sp, intern_cstr(e->st, "__ov_place_s")),
+                         form_list(a, sp, state_i, 2) };
+    Form *eq1_i[3] = { form_sym(a, sp, intern_cstr(e->st, "=")),
+                       form_sym(a, sp, intern_cstr(e->st, "__ov_place_s")), form_int(a, sp, 1) };
+    Form *now_i[3] = { form_sym(a, sp, intern_cstr(e->st, "when")),
+                       form_list(a, sp, eq1_i, 3), free_now };
+    Form *eq2_i[3] = { form_sym(a, sp, intern_cstr(e->st, "=")),
+                       form_sym(a, sp, intern_cstr(e->st, "__ov_place_s")), form_int(a, sp, 2) };
+    Form *fn_i[3] = { form_sym(a, sp, intern_cstr(e->st, "fn")), form_vec(a, sp, NULL, 0),
+                      free_later };
+    Form *park_i[3] = { form_sym(a, sp, intern_cstr(e->st, "tur-owned-place-park")),
+                        form_int(a, sp, ov_place_wire_id(b)), form_list(a, sp, fn_i, 3) };
+    Form *later_i[3] = { form_sym(a, sp, intern_cstr(e->st, "when")),
+                         form_list(a, sp, eq2_i, 3), form_list(a, sp, park_i, 3) };
+    Form *slet_i[4] = { form_sym(a, sp, intern_cstr(e->st, "let")),
+                        form_vec(a, sp, sbind_i, 2),
+                        form_list(a, sp, now_i, 3), form_list(a, sp, later_i, 3) };
+    Form *let_i[4] = { form_sym(a, sp, intern_cstr(e->st, "let")),
+                       form_vec(a, sp, binds, 6),
+                       form_list(a, sp, set_i, 3), form_list(a, sp, slet_i, 4) };
+    return form_list(a, sp, let_i, 4);
+}
+
+/* P7: the value stored by `(set! (.f G) v)` into a glued sum field of
+ * struct place G (both engines; the compiled one stores the rewrite's own
+ * `__ov_fs_new`, which answers for the value bound to it): one whose
+ * payload box nothing else holds, as a `set!` of G must give that field --
+ * and a local it came through is held to that one use. */
+bool elab_owned_check_field_value(const Expr *receiver, uint32_t fi, const Expr *value) {
+    if (!g_opt_owned_containers || !receiver || !value) return true;
+    const Expr *rv = ov_peel(receiver);
+    const Binding *g = (rv && rv->kind == EX_VAR) ? rv->as.var.binding : NULL;
+    if (!g || !g->owned_place_id || !ov_struct_place_sum_field(g, fi)) return true;
+    const Expr *pv = ov_peel(value);
+    const Binding *vb = (pv && pv->kind == EX_VAR) ? pv->as.var.binding : NULL;
+    if (vb && ov_sym_is(vb->name, "__ov_fs_new")) {
+        if (vb->owned_sum_fresh) {
+            if (vb->owned_sum_init) ov_sum_mark_stored(vb->owned_sum_init, 0);
+            return true;
+        }
+    } else if (ov_sum_fresh(value, 0)) {
+        ov_sum_mark_stored(value, 0);
+        return true;
+    }
+    const AdtDef *def = ov_byval_struct(&g->type);
+    const char *fname = def && fi < def->ctors[0]->n_fields && def->ctors[0]->fields[fi].name
+                            ? def->ctors[0]->fields[fi].name : "?";
+    experiment_warn_if_used("owned-containers");
+    diag_emit_with_code(DIAG_ERROR, value->span, TUR_E0719_OWN_ARG_NOT_AN_OWNER,
+                        "'%s' is a `^mut` global that owns the payload of its field '%s', "
+                        "which a store frees when it replaces it, so the value stored there "
+                        "must be one it can own: its constructor, `(Some (Pos 1 2))`, a call "
+                        "of a function that builds one, or a local bound to one of those "
+                        "(owned-containers-plan P7)",
+                        g->name ? g->name->name : "?", fname);
+    return false;
 }
 
 static bool ov_container_place_value_ok(const Binding *g, const Expr *value) {

@@ -302,6 +302,8 @@ so far:
   with a `match` in place, `(match (. g sel) (Some p) (. p x) (None) 0)`,
   whose arms may copy the plain `Pos` out, or hand it to a function that
   only reads it; binding it by `let`, returning or storing it is TUR-E0720.
+  A store into the field, `(set! (.sel g) (Some (Pos 3 3)))`, frees the
+  box it replaces too, and takes the same kind of value.
 - **A `^mut` global may be an optional struct itself** -- `(def ^mut sel :
   (Option Pos) None)` -- with the same rules: a `set!` frees the `Pos` box
   it replaces, its new value is one nothing else holds (or `sel` itself),
@@ -309,6 +311,11 @@ so far:
   it. A getter, `(defn selected [] : (Option Pos) sel)`, reads it the same
   way: `(match (selected) ...)` and `(show (selected))` are fine,
   `(let [s (selected)] ...)` is TUR-E0720 once `sel` is reassigned.
+- **A global owns only an initial value nothing else holds.** Start it
+  from a constructor, a fresh container, `(rc/of ...)`, or a call of a
+  function that builds one -- not from another global's option or
+  container: `(def ^mut sel : (Option Pos) other-sel)` would share a box
+  `other-sel` still holds, so its `set!` is TUR-E0722.
 - **A `^thread-local` global's last value is freed when its thread exits**,
   containers included.
 - **Some globals that hold a container cannot be reassigned yet.** A struct

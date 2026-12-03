@@ -66,6 +66,11 @@ It also closed the same refusal for `None`, which the report did not name:
 `(set! o None)` for an `(Option Pos)` or `(Option int)` global or `^mut`
 local was refused as "value type Option does not match binding type".
 
+A store into a struct field, `(set! (.sel s) None)`, had the same
+refusal ("value type Option does not match field type"); `elab_set_field`
+pushes the field's type the same way.
+
 Pinned by `tests/fixtures/set-bang-open-constructor` (flag off: `None` into
 an `(Option Pos)` and an `(Option int)` global and an `(Option Pos)` local,
-`(vec-new)` into a `(Vec int)` global, `(mutmap-new)` into a local).
+`(vec-new)` into a `(Vec int)` global, `(mutmap-new)` into a local, `None`
+into a struct local's field).

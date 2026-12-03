@@ -539,6 +539,18 @@ the flag forced on (a user experiments file enabling it for every fixture):
   leak-checked, compiled only), `errors/owned-global-sum-place-kept`, and,
   flag off, `set-bang-open-constructor` -- `(set! sel None)` was a type
   error ([set-bang-open-constructor-refused](../archive/set-bang-open-constructor-refused.md)).
+- **A store into an `(Option Pos)` field, and owned initial values
+  (2026-12-03): the same 18 refused.** `(set! (.sel g) v)` frees the box
+  the field held; a struct place's initial value must own its options and
+  rc counts (a use-after-free before, when it held another global's), and
+  a global that could be a place but does not own its initial value has
+  its `set!` refused. Suite forced on: 4541 passed, the same 23 failed.
+  The leak-check gate forced on: 412 pass, 25 known, the same 8 refused,
+  no ASan error. Flag off: 4564 passed, 0 failed. New fixtures:
+  `owned-global-option-field-store` (leak-checked, compiled only),
+  `errors/owned-global-unowned-init`; `errors/owned-global-sum-place-kept`
+  gained the field-store refusals, and `set-bang-open-constructor` (flag
+  off) a field store of `None`.
 - **Found by P6's probes:** an annotated fn-typed global initialised from a
   `let` that yields a capturing lambda segfaults at its first call, with or
   without the flag
@@ -1771,6 +1783,27 @@ Each phase lands with a leak-checked fixture for what it frees and an
      the interpreter frees nothing, and prints the same;
      `(set! g (let [o ...] (S ... o)))` looks through the interpreter's own
      argument `let` inside the program's).
+   - **A store into an `(Option Pos)` field** (built 2026-12-03):
+     `(set! (.sel g) v)` on a struct place's own glued sum field leaked the
+     box the field held. It is a `set!` of that one leaf now
+     (`elab_owned_field_set_rewrite`): the value is bound first, the old
+     word read, and the box freed when the value does not hold it, now or
+     parked while a use runs. The value must hold a box nothing else does
+     (`elab_owned_check_field_value`, both engines): its constructor,
+     `None`, a call of a function that builds one, or a local bound to one,
+     held to that one use. Another field's or global's option is TUR-E0719.
+     A store into a nested part is still refused (TUR-E0720: reassign the
+     global). Fixture: `owned-global-option-field-store` (leak-checked,
+     compiled only).
+     Found on the way: a struct place's initial value was checked for fresh
+     containers and closures only, so `(S (vec-new) q 0)`, `q` another
+     global's option, made a place whose first `set!` freed `q`'s box -- a
+     use-after-free. `ov_struct_ctor_fresh` checks each optional struct
+     field (`ov_sum_fresh`) and rc field (`ov_rc_counted`) too, and a global
+     a place's type fits whose initial value it does not own -- a struct of
+     options or rc handles, or an `(Option Pos)` -- has its `set!` refused
+     (TUR-E0722, `errors/owned-global-unowned-init`) rather than freeing
+     nothing and leaking each later box.
    - **A global that is an `(Option Pos)`** (built 2026-12-03): the same
      glued sum, not in a struct -- `(def ^mut sel : (Option Pos) None)` --
      is a place of its own kind (`OV_SUM_PLACE`, `ov_sum_place_type`: more

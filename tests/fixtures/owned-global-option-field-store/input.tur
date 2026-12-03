@@ -1,0 +1,48 @@
+;; owned-containers-plan P7 (--enable=owned-containers): a store into a
+;; struct global's `(Option Pos)` field, `(set! (.sel g) v)`, is a `set!` of
+;; that one field: the payload box the field held is freed when the new
+;; value does not hold it -- now, or once a use of the global that holds it
+;; returns -- and the value stored must hold a box nothing else does (its
+;; constructor, `None`, a call of a function that builds one, or a local
+;; bound to one of those, used only there).
+;;
+;;   lend-and-store -- the field lent to a function that stores into it
+;;          while it holds the option: the free waits until it returns, and
+;;          the read after the store sees the old payload
+;;
+;; Refused instead (errors/owned-global-sum-place-kept): another field's or
+;; another global's option, and a local used again after the store.
+
+(defstruct Pos [x : int y : int])
+(defstruct S [items : (Vec int) sel : (Option Pos) n : int])
+(def ^mut g : S (S (vec-new) (Some (Pos 1 2)) 0))
+
+(defn sx [v : (Option Pos)] : int (match v (Some p) (.x p) (None) -1))
+(defn mk [k : int] : (Option Pos) (if (> k 0) (Some (Pos k k)) None))
+(defn store-in-call! [] : int (do (set! (.sel g) (Some (Pos 50 0))) 0))
+(defn lend-and-store [v : (Option Pos)] : int
+  (let [a (sx v)]
+    (store-in-call!)
+    (+ a (sx v))))
+
+(defn main [] : int
+  (set! (.sel g) (Some (Pos 3 3)))
+  (println (sx (. g sel)))                 ; 3
+  (set! (.sel g) None)
+  (println (sx (. g sel)))                 ; -1
+  (set! (.sel g) (mk 4))
+  (println (sx (. g sel)))                 ; 4
+  (let [l (Some (Pos 5 5))]
+    (set! (.sel g) l))
+  (println (sx (. g sel)))                 ; 5
+  (println (lend-and-store (. g sel)))     ; 10
+  (println (sx (. g sel)))                 ; 50
+  (set! g (S (. g items) (Some (Pos 6 6)) 1))
+  (set! (.sel g) (Some (Pos 7 7)))
+  (println (sx (. g sel)))                 ; 7
+  (let [^mut i 0]
+    (while (< i 3)
+      (set! (.sel g) (Some (Pos i 0)))
+      (set! i (+ i 1))))
+  (println (sx (. g sel)))                 ; 2
+  0)
