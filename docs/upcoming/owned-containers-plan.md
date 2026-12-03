@@ -748,6 +748,15 @@ the flag forced on (a user experiments file enabling it for every fixture):
   refused (the 8 and that one), no ASan error. Flag off: 4622 passed, 0
   failed. New fixtures: `owned-closure-struct-elements` (leak-checked),
   `errors/owned-closure-struct-element-refused`.
+- **A struct lent by value (2026-12-03).** Suite forced on: no new failure
+  outside the known set but codegen snapshots (five of the known set now
+  pass). The leak-check gate forced on: 443 pass, 25 known, the same 9
+  refused, no ASan error. Flag off: 4624 passed, 0 failed. The effect-unit
+  sweep (every owned-containers fixture with a `defeffect` added): only the
+  five known leaks. New fixtures: `owned-struct-byval-lend` (leak-checked)
+  and, flag-independent, `effect-ctor-operand-hoist-box-freed`
+  (leak-checked) for the two bugs the effect-unit variant found
+  ([effect-unit-ctor-operand-hoist-box-leaks](../archive/effect-unit-ctor-operand-hoist-box-leaks.md)).
 - **Found by P6's probes:** an annotated fn-typed global initialised from a
   `let` that yields a capturing lambda segfaults at its first call, with or
   without the flag
@@ -1057,8 +1066,23 @@ Each phase lands with a leak-checked fixture for what it frees and an
      checked against explicit drop operations only (R2 for a container that
      is not a local), so a callee replacing an element behind it would not be
      seen.
-   - **Not yet: a struct handed over.** A struct holding a container is a
-     unique value, so passing it moves it, and the caller then has nothing to
+   - **A struct lent by value** (built 2026-12-03). A struct holding a
+     container is a unique value, so passing it moves it -- but a by-value
+     struct parameter the callee only reads is inferred a lender
+     (`owned_struct_lend_mask`, as for a `&T` parameter: each container or
+     closure field read is lent, the struct handed on only to another
+     lender, a closure field only called or handed to a fn parameter the
+     callee only calls, `nonretain_param_mask`). The call then lends the
+     struct: the caller's scope exit drops its containers and closure
+     fields (`ov_struct_moved_fnfields` for the closures the base compiler
+     stops owning at the move). The move check still applies, so the
+     struct is not used after the call. In a unit with a `defeffect` the
+     constructor's operands are hoisted into a `let` first
+     (`elab_hoist_control_operands`); the drop sees through it
+     (`ov_unhoist_ctor`). Fixture: `owned-struct-byval-lend`
+     (leak-checked, the same output flag off and on the JIT).
+   - **Not yet: a struct handed over.** A function that keeps the struct or
+     a field takes it, and the caller then has nothing to
      drop. Dropping in the callee needs three more pieces: a constructor
      field and `set-field!` that move their container in (R1 -- today a
      field may share a container with a live local), a field read that is a
@@ -1856,8 +1880,9 @@ Each phase lands with a leak-checked fixture for what it frees and an
      `mutmap-take!`) hands the caller its closures: the base compiler's
      fn-field drop counts such a `let` as fresh
      (`elab_owned_take_hands_over`, in `fnfield_fresh_walk`). Not yet: a
-     struct passed whole to a function is moved and not dropped there (the
-     P5 struct-local gap), and `--interpret` crashes calling a closure field
+     struct passed whole to a function that keeps it is moved and not
+     dropped there (the P5 struct-local gap; one the function only reads is
+     lent since 2026-12-03), and `--interpret` crashes calling a closure field
      of a `MutableMap` read
      ([mutmap-any-value-tag-lost-in-interpreter](../reported/mutmap-any-value-tag-lost-in-interpreter.md)).
      Fixtures: `owned-closure-struct-elements` (leak-checked, the same

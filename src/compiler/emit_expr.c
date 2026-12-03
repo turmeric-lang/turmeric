@@ -5467,6 +5467,18 @@ void let_binding_push_scope_frees(EmitCtx *ctx, const Expr *e, uint32_t i,
     free(bn);
 }
 
+/* A `let` of elab_bind_control_temp binders alone: the operand hoist that
+ * binds a constructor's call arguments out ahead of it in a unit that
+ * declares an effect (elab_hoist_control_operands). */
+static bool emit_let_is_ctl_hoist(const Expr *e) {
+    if (!e || e->kind != EX_LET || e->as.let_.n == 0) return false;
+    for (uint32_t i = 0; i < e->as.let_.n; i++) {
+        const Binding *b = e->as.let_.bindings[i].binding;
+        if (!b || !b->name || strncmp(b->name->name, "__ctlhoist_", 11) != 0) return false;
+    }
+    return true;
+}
+
 static char *emit_let_value(EmitCtx *ctx, Buf *body, const Expr *e) {
     /* async-capturing-body-env-never-freed: before the body is emitted. */
     let_mark_spawn_owned(e);
@@ -5672,8 +5684,19 @@ static char *emit_let_value(EmitCtx *ctx, Buf *body, const Expr *e) {
         char *bn = name_for_binding(ctx, b);
         if (knot) letrec_knot_owner(ctx, e, i);
         char *iv = emit_value(ctx, body, e->as.let_.bindings[i].init);
+        /* A unit that declares an effect binds a constructor's call arguments
+         * out ahead of it (elab_hoist_control_operands), each into a temp the
+         * constructor reads once.  A fresh box the call handed back is the
+         * temp's to give up as it was the call's: the readback bridge that
+         * copies it into a by-value field frees it (emit_owned_carrier_is).
+         * Left on the call's own temp, `(Game (err "no"))` leaked the box in
+         * every unit with a `defeffect`. */
+        bool hoist_owns_box = emit_let_is_ctl_hoist(e) && iv &&
+                              emit_str_is_bare_ident(iv) && emit_owned_carrier_is(iv);
+        if (hoist_owns_box) emit_owned_carrier_clear(iv);
         LetBindDecl d;
         iv = emit_let_binding_decl(ctx, body, e, i, bn, iv, &d);
+        if (hoist_owns_box) emit_owned_carrier_mark(bn);
         if (d.plain && !body_has_return_or_throw) {
             if (let_binding_sum_box_freeable(ctx, e, i, &d)) {
                 sum_free_names = (char **)realloc(sum_free_names,
@@ -5800,6 +5823,15 @@ static char *emit_let_value(EmitCtx *ctx, Buf *body, const Expr *e) {
         bv = bridge_control_result_int_ptr(ctx, bv, e->type, e->as.let_.body);
         indent_buf(body, ctx->indent);
         buf_printf(body, "%s = %s;\n", tmp, bv);
+        /* An operand hoist's value is its constructor's: a fresh box that
+         * call handed back is the let's result to give up in its turn (a
+         * hoisted argument of a hoisted argument -- `(Run (Ok (vec-of 1)))`).
+         * See the binder half above. */
+        if (emit_let_is_ctl_hoist(e) && emit_str_is_bare_ident(bv) &&
+            emit_owned_carrier_is(bv)) {
+            emit_owned_carrier_clear(bv);
+            emit_owned_carrier_mark(tmp);
+        }
         free(bv);
     }
 
@@ -9109,6 +9141,122 @@ char *emit_glued_sum_box_word(EmitCtx *ctx, Type ft, const char *slot) {
     return r;
 }
 
+/* Does the hoisted result of call `e`, spelled `ret_ct`, hold a carrier box
+ * the caller owns (inline-c-option-carrier-box-leaks, RM1)?  emit_value marks
+ * its temp from this; the CPS emitter's cps->direct call asks the same of its
+ * binder (emit_cps_ir.c). */
+bool emit_call_result_is_owned_carrier(EmitCtx *ctx, const Expr *e, const char *ret_ct) {
+    if (ret_ct && strcmp(ret_ct, "int64_t") == 0 &&
+        e->kind == EX_CALL && e->as.call_.fn_binding &&
+        e->as.call_.fn_binding->body_is_inline_c &&
+        !(emit_call_drop_after_stamped(ctx, e) &&
+          emit_call_returns_fresh_sum_box(ctx, e))) {
+        /* Ask the callee's DECLARED result, never the call's resolved type.
+         * That distinction is the whole safety argument, and getting it wrong
+         * is a double free rather than a leak: `vec-get [A] (v : (Vec A)) : A`
+         * is ALSO an inline-C function, and `(:: (vec-get v 0) (Option int))`
+         * resolves its call type to an Option app -- but the box it returns
+         * belongs to the VECTOR, which frees it in `vec-free`.  Keying on the
+         * resolved type marked it owned and `vec-app-element-box-lifecycle`
+         * aborted with "double free detected in tcache 2".
+         *
+         * A declared `: A` is a borrow-shaped signature: the box came from
+         * somewhere the callee does not own.  A declared `: (Option T)` is the
+         * minting shape -- the body's only way to produce one is
+         * `tur_some_ptr` / `tur_box_*`, which malloc.  `result_full_type` is
+         * NULL exactly when the result is monomorphic, and then the declared
+         * type IS `e->type`, so the fallback is the same question asked of the
+         * only type available. */
+        const Type *_decl = (e->as.call_.fn_binding->type.kind == TY_FN)
+            ? e->as.call_.fn_binding->type.as.fn.result_full_type : NULL;
+        /* ...and a declared BARE tyvar is that borrow shape, full stop.  It
+         * must not be resolved through the ACTIVE spec: the callee's `A` is
+         * not the enclosing generic's `A`, it only shares the name, and a
+         * spec binding `A := (Option float)` made `vec-get`'s element box
+         * read as a fresh owned Option -- the read-back freed the vector's
+         * element, and the second read double-freed it. */
+        Type _rt = (_decl && _decl->kind == TY_TYVAR)
+            ? *_decl
+            : emit_resolve_type(ctx, _decl ? *_decl : e->type);
+        AdtDef *_rd = NULL;
+        Type _ra[16];
+        uint8_t _rn = 0;
+        if (type_extract_adt_app(&_rt, &_rd, _ra, &_rn) && _rd && _rd->name &&
+            (strcmp(_rd->name, "Option") == 0 ||
+             strcmp(_rd->name, "Result") == 0))
+            return true;
+        return false;
+    }
+    /* RM1 (bind chains): the Turmeric-level twin.  A call the freshness
+     * analysis proves mints its box (a ctor, a flagged defn, or a `bind`
+     * whose continuation is itself fresh) hands the caller a box to own just
+     * as the inline-C contract above does, so the same bridge consumption
+     * applies when the carrier is read back by value -- `explicit-r`'s
+     * `return *(T *)box` tail, which is where every chained `bind` leaked.
+     * Not when the call is already a stamped accessor argument
+     * (sum_box_drop_after): that path frees the temp after the consuming
+     * call, and a second owner would be a double free.  Keyed on the call's
+     * own type being an Option/Result: the analysis counts any ctor as
+     * fresh, and the bridge's free is specific to the sum carrier. */
+    else if (ret_ct && strcmp(ret_ct, "int64_t") == 0 &&
+             e->kind == EX_CALL && !emit_call_drop_after_stamped(ctx, e) &&
+             emit_call_returns_fresh_sum_box(ctx, e)) {
+        /* The call's own type first; a class-method dispatch carries the
+         * class variable's application (a NULL-headed app), so fall back to
+         * the callee's declared result, which for an instance method is the
+         * instance head applied (`(Result A B)`).  A bare TY_ADT is the
+         * erased, argument-free spelling of the same sum. */
+        const Type *_declt = (e->as.call_.fn_binding &&
+                              e->as.call_.fn_binding->type.kind == TY_FN)
+            ? e->as.call_.fn_binding->type.as.fn.result_full_type : NULL;
+        AdtDef *_rd = NULL;
+        Type _ra[16];
+        uint8_t _rn = 0;
+        Type _rt = emit_resolve_type(ctx, e->type);
+        if (!type_extract_adt_app(&_rt, &_rd, _ra, &_rn)) {
+            _rd = (_rt.kind == TY_ADT) ? _rt.as.adt_.def : NULL;
+            if (!_rd && _declt) {
+                Type _dt = emit_resolve_type(ctx, *_declt);
+                if (!type_extract_adt_app(&_dt, &_rd, _ra, &_rn))
+                    _rd = (_dt.kind == TY_ADT) ? _dt.as.adt_.def : NULL;
+            }
+            /* carrier-sum-option-boxes-have-no-owner (dictionary dispatch): a
+             * PINNED dict clone is typed as the bare carrier at its call and
+             * its signature spells `(m int)`; the sum it stands for is the
+             * by-value aggregate the Route B site recorded on the clone. */
+            if (!_rd && e->as.call_.fn_binding &&
+                e->as.call_.fn_binding->source_fn_def &&
+                e->as.call_.fn_binding->source_fn_def->n_dict_clone > 0 &&
+                e->as.call_.fn_binding->source_fn_def->dict_clone_pinned_result.kind
+                    != TY_UNKNOWN) {
+                Type _pt = emit_resolve_type(
+                    ctx, e->as.call_.fn_binding->source_fn_def->dict_clone_pinned_result);
+                if (!type_extract_adt_app(&_pt, &_rd, _ra, &_rn))
+                    _rd = (_pt.kind == TY_ADT) ? _pt.as.adt_.def : NULL;
+            }
+        }
+        bool _ok = _rd && _rd->name &&
+            (strcmp(_rd->name, "Option") == 0 ||
+             strcmp(_rd->name, "Result") == 0);
+        /* A user generic sum whose application is a by-value monomorph (SR2's
+         * `tur_adt_Bag__int`): a constructor the elaborator could not type
+         * from its arguments -- a nullary `(Empty)` handed to a `(Bag int)`
+         * parameter or field -- is minted as the erased node and read back by
+         * value at the bridge, which copies it; the node is the caller's, as
+         * a Result's box is (the freshness analysis said so), and nothing
+         * else holds it.  Unmarked it leaked (24 bytes per
+         * `(Holder (Empty) 0)`).  The call's own type may still carry the
+         * unsolved variable (`(Bag A)`), so a constructor is marked on its
+         * own: the mark does something only where the bridge copies the node
+         * out by value, which happens only for a by-value monomorph. */
+        if (!_ok && _rd && _rd->n_type_params > 0 && !_rd->is_heap &&
+            (e->as.call_.ctor || adt_app_is_byvalue_product(_rt)))
+            _ok = true;
+        return _ok;
+    }
+    return false;
+}
+
 char *emit_value(EmitCtx *ctx, Buf *body, const Expr *e) {
     /* G3 general catch-unwind splitter: a registered hole emits its C temp name
      * verbatim (the suspended sub-expression's already-delivered value). */
@@ -9427,114 +9575,8 @@ char *emit_value(EmitCtx *ctx, Buf *body, const Expr *e) {
      * AND boxed arm, after the consumer) exactly as a Turmeric producer does;
      * marking it owned here as well would have the readback bridge free the
      * cell a second time.  Unstamped ones keep the bridge consumption. */
-    if (ret_ct && strcmp(ret_ct, "int64_t") == 0 &&
-        e->kind == EX_CALL && e->as.call_.fn_binding &&
-        e->as.call_.fn_binding->body_is_inline_c &&
-        !(emit_call_drop_after_stamped(ctx, e) &&
-          emit_call_returns_fresh_sum_box(ctx, e))) {
-        /* Ask the callee's DECLARED result, never the call's resolved type.
-         * That distinction is the whole safety argument, and getting it wrong
-         * is a double free rather than a leak: `vec-get [A] (v : (Vec A)) : A`
-         * is ALSO an inline-C function, and `(:: (vec-get v 0) (Option int))`
-         * resolves its call type to an Option app -- but the box it returns
-         * belongs to the VECTOR, which frees it in `vec-free`.  Keying on the
-         * resolved type marked it owned and `vec-app-element-box-lifecycle`
-         * aborted with "double free detected in tcache 2".
-         *
-         * A declared `: A` is a borrow-shaped signature: the box came from
-         * somewhere the callee does not own.  A declared `: (Option T)` is the
-         * minting shape -- the body's only way to produce one is
-         * `tur_some_ptr` / `tur_box_*`, which malloc.  `result_full_type` is
-         * NULL exactly when the result is monomorphic, and then the declared
-         * type IS `e->type`, so the fallback is the same question asked of the
-         * only type available. */
-        const Type *_decl = (e->as.call_.fn_binding->type.kind == TY_FN)
-            ? e->as.call_.fn_binding->type.as.fn.result_full_type : NULL;
-        /* ...and a declared BARE tyvar is that borrow shape, full stop.  It
-         * must not be resolved through the ACTIVE spec: the callee's `A` is
-         * not the enclosing generic's `A`, it only shares the name, and a
-         * spec binding `A := (Option float)` made `vec-get`'s element box
-         * read as a fresh owned Option -- the read-back freed the vector's
-         * element, and the second read double-freed it. */
-        Type _rt = (_decl && _decl->kind == TY_TYVAR)
-            ? *_decl
-            : emit_resolve_type(ctx, _decl ? *_decl : e->type);
-        AdtDef *_rd = NULL;
-        Type _ra[16];
-        uint8_t _rn = 0;
-        if (type_extract_adt_app(&_rt, &_rd, _ra, &_rn) && _rd && _rd->name &&
-            (strcmp(_rd->name, "Option") == 0 ||
-             strcmp(_rd->name, "Result") == 0))
-            emit_owned_carrier_mark(tmp);
-    }
-    /* RM1 (bind chains): the Turmeric-level twin.  A call the freshness
-     * analysis proves mints its box (a ctor, a flagged defn, or a `bind`
-     * whose continuation is itself fresh) hands the caller a box to own just
-     * as the inline-C contract above does, so the same bridge consumption
-     * applies when the carrier is read back by value -- `explicit-r`'s
-     * `return *(T *)box` tail, which is where every chained `bind` leaked.
-     * Not when the call is already a stamped accessor argument
-     * (sum_box_drop_after): that path frees the temp after the consuming
-     * call, and a second owner would be a double free.  Keyed on the call's
-     * own type being an Option/Result: the analysis counts any ctor as
-     * fresh, and the bridge's free is specific to the sum carrier. */
-    else if (ret_ct && strcmp(ret_ct, "int64_t") == 0 &&
-             e->kind == EX_CALL && !emit_call_drop_after_stamped(ctx, e) &&
-             emit_call_returns_fresh_sum_box(ctx, e)) {
-        /* The call's own type first; a class-method dispatch carries the
-         * class variable's application (a NULL-headed app), so fall back to
-         * the callee's declared result, which for an instance method is the
-         * instance head applied (`(Result A B)`).  A bare TY_ADT is the
-         * erased, argument-free spelling of the same sum. */
-        const Type *_declt = (e->as.call_.fn_binding &&
-                              e->as.call_.fn_binding->type.kind == TY_FN)
-            ? e->as.call_.fn_binding->type.as.fn.result_full_type : NULL;
-        AdtDef *_rd = NULL;
-        Type _ra[16];
-        uint8_t _rn = 0;
-        Type _rt = emit_resolve_type(ctx, e->type);
-        if (!type_extract_adt_app(&_rt, &_rd, _ra, &_rn)) {
-            _rd = (_rt.kind == TY_ADT) ? _rt.as.adt_.def : NULL;
-            if (!_rd && _declt) {
-                Type _dt = emit_resolve_type(ctx, *_declt);
-                if (!type_extract_adt_app(&_dt, &_rd, _ra, &_rn))
-                    _rd = (_dt.kind == TY_ADT) ? _dt.as.adt_.def : NULL;
-            }
-            /* carrier-sum-option-boxes-have-no-owner (dictionary dispatch): a
-             * PINNED dict clone is typed as the bare carrier at its call and
-             * its signature spells `(m int)`; the sum it stands for is the
-             * by-value aggregate the Route B site recorded on the clone. */
-            if (!_rd && e->as.call_.fn_binding &&
-                e->as.call_.fn_binding->source_fn_def &&
-                e->as.call_.fn_binding->source_fn_def->n_dict_clone > 0 &&
-                e->as.call_.fn_binding->source_fn_def->dict_clone_pinned_result.kind
-                    != TY_UNKNOWN) {
-                Type _pt = emit_resolve_type(
-                    ctx, e->as.call_.fn_binding->source_fn_def->dict_clone_pinned_result);
-                if (!type_extract_adt_app(&_pt, &_rd, _ra, &_rn))
-                    _rd = (_pt.kind == TY_ADT) ? _pt.as.adt_.def : NULL;
-            }
-        }
-        bool _ok = _rd && _rd->name &&
-            (strcmp(_rd->name, "Option") == 0 ||
-             strcmp(_rd->name, "Result") == 0);
-        /* A user generic sum whose application is a by-value monomorph (SR2's
-         * `tur_adt_Bag__int`): a constructor the elaborator could not type
-         * from its arguments -- a nullary `(Empty)` handed to a `(Bag int)`
-         * parameter or field -- is minted as the erased node and read back by
-         * value at the bridge, which copies it; the node is the caller's, as
-         * a Result's box is (the freshness analysis said so), and nothing
-         * else holds it.  Unmarked it leaked (24 bytes per
-         * `(Holder (Empty) 0)`).  The call's own type may still carry the
-         * unsolved variable (`(Bag A)`), so a constructor is marked on its
-         * own: the mark does something only where the bridge copies the node
-         * out by value, which happens only for a by-value monomorph. */
-        if (!_ok && _rd && _rd->n_type_params > 0 && !_rd->is_heap &&
-            (e->as.call_.ctor || adt_app_is_byvalue_product(_rt)))
-            _ok = true;
-        if (_ok)
-            emit_owned_carrier_mark(tmp);
-    }
+    if (emit_call_result_is_owned_carrier(ctx, e, ret_ct))
+        emit_owned_carrier_mark(tmp);
     /* SR2b: the RETURNED string is now just `tmp`, so the caller can no longer
      * read the value's emitted C type off the text.  Leave the note set to the
      * temp's declared type: an ARGUMENT emission that cleared the note before

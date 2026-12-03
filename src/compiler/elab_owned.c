@@ -1163,6 +1163,15 @@ static bool ov_ok(OvWalk *w, const Expr *x, bool value_free) {
                         continue;
                     return false;
                 }
+                /* P5: the struct itself, handed by value to a parameter the
+                 * callee only lends -- a move in the base language, so it
+                 * is not read again, but its containers stay this scope's
+                 * to free. */
+                if (ov_is_sv_var(w, a) && ov_peel(a)->kind == EX_VAR) {
+                    if (fb_static && i < 32 && (fb->owned_struct_lend_mask & (1u << i)))
+                        continue;
+                    return false;
+                }
                 /* P7: the handle lent by reference, `(& v)`, to a `&C`
                  * parameter the callee only lends. */
                 if (ov_is_v_ref(w, a)) {
@@ -1186,6 +1195,14 @@ static bool ov_ok(OvWalk *w, const Expr *x, bool value_free) {
                         !((int)i == ov_call_read_arg(x) || (i == 0 && ov_take_op_name(nm))))
                         return false;
                     continue;
+                }
+                /* A closure handed to a fn-typed parameter the callee only
+                 * calls (closure-drop-glue S1c), through the fat/poly wrap
+                 * the call site adds: lent. */
+                if (fb_static && i < 32 && fb->nonretain_inferred &&
+                    (fb->nonretain_param_mask & (1u << i))) {
+                    const Expr *pa = ov_peel_fn_arg(a);
+                    if (pa && ov_is_v_var(w, pa)) continue;
                 }
                 if (!ov_ok(w, a, false)) return false;
             }
@@ -1458,12 +1475,23 @@ static const AdtDef *ov_ref_struct_param(const Binding *p) {
     return ov_struct_place_type(p->type.as.ref_borrow.target_full);
 }
 
-/* Does `body` only lend the struct `p` borrows?  `ex`: nodes taken as given
- * (a rebuild's, checked by ov_rb_tail). */
+/* P5: the struct a by-value parameter holds, when it is one whose containers
+ * a caller's scope-exit drop frees (a struct a place may have).  Handing such
+ * a struct whole to a function moves it in the base language, so the caller
+ * cannot read it afterwards -- but the CONTAINERS stay the caller's to free
+ * when the callee only lends them (owned_struct_lend_mask). */
+static const AdtDef *ov_byval_struct_param(const Binding *p) {
+    if (!p || !p->is_param || p->type.kind != TY_ADT) return NULL;
+    return ov_struct_place_type(&p->type);
+}
+
+/* Does `body` only lend the struct `p` borrows (or, by value, holds)?  `ex`:
+ * nodes taken as given (a rebuild's, checked by ov_rb_tail). */
 static uint32_t ov_struct_leaf_paths(const AdtDef *def, uint8_t (*paths)[4], uint8_t *lens);
 static bool ov_ref_param_lent(const Binding *p, const Expr *body, const Expr *const *ex,
                               uint32_t n_ex) {
     const AdtDef *def = ov_ref_struct_param(p);
+    if (!def) def = ov_byval_struct_param(p);
     if (!def || n_ex > OV_MAX_ALIAS) return false;
     /* P7 S4: a container of a nested part, by its path. */
     {
@@ -1902,14 +1930,17 @@ static void ov_infer_struct_masks(Binding *b, Binding *const *params, uint32_t n
     b->owned_sets_known = true;
     uint32_t m = 0, prev;
     for (uint32_t i = 0; i < n_params && i < 32; i++)
-        if (ov_ref_struct_param(params[i]) || ov_ref_container_param(params[i])) m |= 1u << i;
+        if (ov_ref_struct_param(params[i]) || ov_ref_container_param(params[i]) ||
+            ov_byval_struct_param(params[i]))
+            m |= 1u << i;
     do {
         prev = m;
         b->owned_struct_lend_mask = m;
         for (uint32_t i = 0; i < n_params && i < 32; i++)
             if ((m & (1u << i)) &&
-                !(ov_ref_struct_param(params[i]) ? ov_ref_param_lent(params[i], body, NULL, 0)
-                                                 : ov_ref_container_lent(params[i], body)))
+                !(ov_ref_struct_param(params[i]) || ov_byval_struct_param(params[i])
+                      ? ov_ref_param_lent(params[i], body, NULL, 0)
+                      : ov_ref_container_lent(params[i], body)))
                 m &= ~(1u << i);
     } while (m != prev);
     b->owned_struct_lend_mask = m;
@@ -3109,12 +3140,36 @@ static Binding *ov_drop_name_target(Elab *e, const Binding *v) {
 /* P5: drops for the container fields of a struct local `v` built by a
  * constructor call that hands each one a fresh container, where every
  * mention of `v` in its scope reads the field and lends it. */
+/* A unit that declares an effect binds a constructor's call arguments out
+ * ahead of it, in order (elab_call.c, saffron_operand_has_call):
+ * `(let [__ctlhoist_N (vec-of 1 2)] (Act 1 __ctlhoist_N))`.  The constructor
+ * under such a `let`, or `x` itself. */
+static const Expr *ov_unhoist_ctor(const Expr *x, const Expr **hoist) {
+    const Expr *p = ov_peel(x);
+    *hoist = NULL;
+    if (!elab_let_is_ctl_hoist(p)) return p;
+    const Expr *b = ov_peel(p->as.let_.body);
+    if (!b || b->kind != EX_CALL || !b->as.call_.ctor) return p;
+    *hoist = p;
+    return b;
+}
+/* A constructor argument, the hoisted value when it is one of `hoist`'s. */
+static const Expr *ov_unhoist_arg(const Expr *hoist, const Expr *a) {
+    const Expr *p = ov_peel(a);
+    if (!hoist || !p || p->kind != EX_VAR) return a;
+    for (uint32_t i = 0; i < hoist->as.let_.n; i++)
+        if (hoist->as.let_.bindings[i].binding == p->as.var.binding)
+            return hoist->as.let_.bindings[i].init;
+    return a;
+}
+
 static uint32_t ov_struct_field_drops(Elab *e, Binding *v, const Expr *init,
                                       const Expr *const *later, uint32_t nl,
                                       const Expr *body, Expr **out, uint32_t room,
                                       Span span) {
     const AdtDef *def = ov_byval_struct(&v->type);
-    const Expr *c = ov_peel(init);
+    const Expr *hoist;
+    const Expr *c = ov_unhoist_ctor(init, &hoist);
     if (!def || !c || c->kind != EX_CALL) return 0;
     /* P7: a struct of containers taken out of a container (vec-pop!, ...), or
      * returned by a function that builds it over fresh ones, owns every
@@ -3135,15 +3190,23 @@ static uint32_t ov_struct_field_drops(Elab *e, Binding *v, const Expr *init,
     for (uint32_t fi = 0; fi < def->ctors[0]->n_fields && n < room; fi++) {
         OvKind kind;
         if (!ov_struct_field_container(def, fi, &kind)) continue;
-        if (!whole && !ov_fresh(c->as.call_.args[fi], 0)) continue;
+        if (!whole && !ov_fresh(ov_unhoist_arg(hoist, c->as.call_.args[fi]), 0)) continue;
         bool freed = false;
         if (!ov_scope_ok_field(v, fi, later, nl, body, &freed) || freed) continue;
         Binding *named = ov_drop_name_target(e, v);
         if (!named) continue;
         /* A field's elements are not dropped (ov_struct_field_container):
-         * shallow, closures and containers alike. */
+         * shallow, closures and containers alike.  The struct may be moved
+         * (handed whole to a parameter the callee only lends, which the walk
+         * accepted): the drop's read of its field is the scope's own, not a
+         * use after the move. */
+        bool was_moved = named->is_moved;
+        Span moved_at = named->moved_at;
+        named->is_moved = false;
         Expr *call = ov_drop_call(e, v, def->ctors[0]->fields[fi].name, kind,
                                   /*closures=*/false, /*edesc=*/0, /*mmbox=*/false, span);
+        named->is_moved = was_moved;
+        named->moved_at = moved_at;
         if (!call) continue;
         if (named != v) {
             OvRetarget r = { named, v };
@@ -3243,6 +3306,30 @@ static void ov_elem_patch(OvElemPatch *p, Expr *x) {
     cps_visit_children(x, ov_elem_patch_visit, p);
 }
 
+/* P5: the closure fields of a struct local the base language counts as moved
+ * because it was handed whole to functions that only lend it (the field walk
+ * accepts nothing else).  The base compiler's binder drop of a struct's
+ * closures (Binding.drops_fn_fields) skips a moved struct, and the callee
+ * frees nothing it was lent, so they leaked; the binder frees them after all,
+ * when its init gave them to it (fnfield_owner, the base compiler's own
+ * test) and no field is moved out. */
+static void ov_struct_moved_fnfields(Binding *v, const Expr *const *later, uint32_t nl,
+                                     const Expr *body) {
+    const AdtDef *def = ov_byval_struct(&v->type);
+    if (!def || !v->fnfield_owner || v->drops_fn_fields || v->owned_by_capture ||
+        !elab_type_owns_boxed_fnfield(v->type))
+        return;
+    for (uint32_t fi = 0; fi < def->ctors[0]->n_fields; fi++) {
+        if (!ov_struct_closure_field(def, fi)) continue;
+        if (is_field_consumed(body, v, fi)) return;
+        for (uint32_t j = 0; j < nl; j++)
+            if (later[j] && is_field_consumed(later[j], v, fi)) return;
+        bool freed = false;
+        if (!ov_scope_ok_field(v, fi, later, nl, body, &freed) || freed) return;
+    }
+    v->drops_fn_fields = true;
+}
+
 Expr *elab_owned_container_scope_drops(Elab *e, LetBinding *binds, uint32_t n_binds,
                                        const bool *moved_during_init, Expr *body,
                                        Span span) {
@@ -3259,12 +3346,15 @@ Expr *elab_owned_container_scope_drops(Elab *e, LetBinding *binds, uint32_t n_bi
         bool container = ov_is_container(&v->type);
         if (!container && !ov_struct_has_container(&v->type)) continue;
         experiment_warn_if_used("owned-containers");
-        if (moved_during_init && moved_during_init[k]) continue;
+        /* A struct local handed whole to a function is moved in the base
+         * language; the field walk below accepts that only for a parameter
+         * the callee lends (owned_struct_lend_mask), so its containers are
+         * still this scope's.  Every other move fails the walk. */
+        if (moved_during_init && moved_during_init[k] && container) continue;
         /* Moved by an explicit free alone (the walk below then sees the
          * free and nothing that lets the handle leave): no scope drop, but
          * the free drops the elements. */
         bool moved = v->is_moved;
-        if (moved && !container) continue;
         const Expr *later[64];
         uint32_t nl = 0;
         bool fits = true;
@@ -3280,6 +3370,8 @@ Expr *elab_owned_container_scope_drops(Elab *e, LetBinding *binds, uint32_t n_bi
              * constructor was handed drops them with it. */
             n_drops += ov_struct_field_drops(e, v, binds[k].init, later, nl, body,
                                              drops + n_drops, 16 - n_drops, span);
+            if (moved || (moved_during_init && moved_during_init[k]))
+                ov_struct_moved_fnfields(v, later, nl, body);
             continue;
         }
         /* P2's drop of closure elements, for the containers it is sound for

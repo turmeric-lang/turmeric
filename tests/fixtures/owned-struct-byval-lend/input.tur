@@ -1,0 +1,85 @@
+;; owned-containers-plan P5 (--enable=owned-containers): a struct local
+;; passed BY VALUE to a function that only reads it is lent, not moved.
+;; The callee's parameter is inferred a lender (it reads the fields, hands
+;; them to another lender, calls a closure field), so the caller keeps the
+;; struct and drops its containers -- and its closure fields -- at scope
+;; exit.  Before, the base language counted the call as a move and nothing
+;; dropped them: every call leaked the Vec, the Map and the closure.  Also
+;; in a unit with a `defeffect`, whose constructor arguments are hoisted
+;; into a `let`, and across a `perform`.
+(defstruct Stats [n : int items : (Vec int) names : (Map int int)])
+(defstruct Act [n : int items : (Vec int) f : (fn [int] int)])
+(defeffect Ask [] : int)
+
+(defn total [s : Stats] : int
+  (let [^mut t 0 ^mut i 0]
+    (while (< i (vec-len (. s items)))
+      (set! t (+ t (vec-get (. s items) i)))
+      (set! i (+ i 1)))
+    (+ t (. s n) (map-count (. s names)))))
+
+;; hands its struct on to another lender
+(defn via [s : Stats] : int (* 2 (total s)))
+
+(defn local-read [k : int] : int
+  (let [s (Stats k (vec-of 1 2 3) (map-assoc (map-new) 1 2))]
+    (total s)))
+
+(defn local-via [k : int] : int
+  (let [s (Stats k (vec-of 4 5) (map-new))
+        r (via s)]
+    (+ r 1)))
+
+(defn apply1 [g : (fn [int] int) v : int] : int (g v))
+(defn ex-let [a : Act] : int
+  (let [g (. a f)]
+    (+ (g 1) (vec-len (. a items)))))
+(defn via-param [a : Act] : int
+  (apply1 (. a f) (vec-len (. a items))))
+(defn nested [a : Act] : int (* 2 (ex-let a)))
+(defn branchy [a : Act c : bool] : int
+  (if c ((. a f) 7) (vec-len (. a items))))
+
+(defn t1 [k : int] : int
+  (let [b k r (Act 1 (vec-of 1 2 3) (fn [x : int] : int (* x b)))]
+    (ex-let r)))
+(defn t2 [k : int] : int
+  (let [b k r (Act 1 (vec-of 1 2) (fn [x : int] : int (+ x b)))]
+    (via-param r)))
+(defn t3 [k : int] : int
+  (let [b k r (Act 1 (vec-of 1) (fn [x : int] : int (- x b)))]
+    (nested r)))
+(defn t4 [k : int c : bool] : int
+  (let [b k r (Act 1 (vec-of 1 2 3 4) (fn [x : int] : int (+ x b 100)))]
+    (if c (branchy r c) 5)))
+(defn t5 [k : int] : int
+  (let [b k
+        r (Act 1 (vec-of 9) (fn [x : int] : int (+ x b)))
+        s (ex-let r)]
+    (+ s 1)))
+
+;; the lender performs; the caller's struct outlives the resume
+(defn asky [a : Act] : int
+  (+ ((. a f) (perform (Ask))) (vec-len (. a items))))
+(defn e1 [k : int] : int
+  (let [b k r (Act 1 (vec-of 1 2 3) (fn [x : int] : int (* x b)))]
+    (asky r)))
+(defn e2 [k : int] : int
+  (let [r (Stats k (vec-of 1 2 3) (map-new))]
+    (+ (perform (Ask)) (total r))))
+
+(defn main [] : int
+  (let [^mut i 0]
+    (while (< i 2)
+      (println (local-read i))
+      (println (local-via i))
+      (println (t1 i))
+      (println (t2 i))
+      (println (t3 i))
+      (println (t4 i true))
+      (println (t4 i false))
+      (println (t5 i))
+      (println (handle (e1 i) (Ask [] k) (resume k 10)))
+      (println (handle (e2 i) (Ask [] k) (resume k 20)))
+      (set! i (+ i 1))))
+  0)

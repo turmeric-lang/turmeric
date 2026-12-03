@@ -185,9 +185,14 @@ so far:
 - **A struct local drops the containers it was built with.** `(let [b (Bag
   (vec-new) (set-new) 0)] ...)` frees `b`'s `Vec` and `Set` at scope exit when
   the body only reads those fields and lends them, as it would lend the
-  container itself. A struct holding a container is a unique value, so
-  passing it to a function moves it; the function does not drop it yet, so
-  that still leaks.
+  container itself. Its closure fields drop with them. A struct holding a
+  container is a unique value, so passing it to a function moves it -- but
+  when the function only reads it (reads the fields, calls a closure field,
+  hands the struct or a field on to another such function), the call lends
+  it instead: the struct stays yours to drop, and you still may not use it
+  after the call. A function that keeps the struct or a field -- stores it,
+  returns it, frees a field -- takes it, and does not drop it yet, so that
+  still leaks.
 - **A `^mut` global that holds a closure owns it.** A `set!` drops the
   closure it overwrites -- after any call through the global that is running
   returns, so a handler may install its successor. What you store must be an

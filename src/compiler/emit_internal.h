@@ -1610,6 +1610,7 @@ void emit_localvar_restore_ctype(const char *cname, char *prev);
 void emit_owned_carrier_mark(const char *cname);
 bool emit_owned_carrier_is(const char *cname);
 void emit_owned_carrier_clear(const char *cname);
+bool emit_call_result_is_owned_carrier(EmitCtx *ctx, const Expr *e, const char *ret_ct);
 /* CE2: raw Vec slot-word temps (see emit_module.c). */
 void emit_slot_word_mark(const char *cname);
 bool emit_slot_word_is(const char *cname);

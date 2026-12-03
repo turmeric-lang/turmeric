@@ -17623,15 +17623,31 @@ Expr *elab_def(Elab *e, const Form *call) {
             if (!init) return NULL;
         }
 
-        /* Align with elab_ascribe */
-        if (declared_type->kind == TY_APP && init->kind == EX_CALL &&
-            init->as.call_.ctor &&
-            (init->type.kind == TY_ADT || init->type.kind == TY_APP)) {
+        /* Align with elab_ascribe.  A unit that declares an effect binds a
+         * constructor's call arguments out ahead of it (elab_call.c,
+         * saffron_operand_has_call): `(let [__ctlhoist_N (vec-new)] (Err
+         * __ctlhoist_N))`.  The `let` carries the constructor's type, so it
+         * is retyped with it -- left as it was, `(def g : (Result (Vec int)
+         * (Vec int)) (Err (vec-new)))` assigned the let's erased word to the
+         * global's struct (a cc error against generated code). */
+        Expr *ctor_x = init;
+        Expr *hoists[8];
+        uint32_t n_hoists = 0;
+        while (ctor_x && ctor_x->kind == EX_LET && n_hoists < 8 && ctor_x->as.let_.n > 0 &&
+               elab_let_is_ctl_hoist(ctor_x)) {
+            hoists[n_hoists++] = ctor_x;
+            ctor_x = ctor_x->as.let_.body;
+        }
+        if (declared_type->kind == TY_APP && ctor_x && ctor_x->kind == EX_CALL &&
+            ctor_x->as.call_.ctor &&
+            (ctor_x->type.kind == TY_ADT || ctor_x->type.kind == TY_APP)) {
             AdtDef *asc_def = type_adt_app_def(declared_type);
-            AdtDef *inner_def = (init->type.kind == TY_ADT)
-                ? init->type.as.adt_.def : type_adt_app_def(&init->type);
-            if (asc_def && asc_def == inner_def)
-                init->type = *declared_type;
+            AdtDef *inner_def = (ctor_x->type.kind == TY_ADT)
+                ? ctor_x->type.as.adt_.def : type_adt_app_def(&ctor_x->type);
+            if (asc_def && asc_def == inner_def) {
+                ctor_x->type = *declared_type;
+                for (uint32_t h = 0; h < n_hoists; h++) hoists[h]->type = *declared_type;
+            }
         }
 
         TypeKind src_kind = init->type.kind;

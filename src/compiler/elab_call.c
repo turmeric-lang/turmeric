@@ -655,6 +655,15 @@ Expr *elab_bind_control_temp(Elab *e, Expr *value, LetBinding *lb) {
     return v;
 }
 
+bool elab_let_is_ctl_hoist(const Expr *x) {
+    if (!x || x->kind != EX_LET || x->as.let_.n == 0) return false;
+    for (uint32_t i = 0; i < x->as.let_.n; i++) {
+        const Binding *b = x->as.let_.bindings[i].binding;
+        if (!b || !b->name || strncmp(b->name->name, "__ctlhoist_", 11) != 0) return false;
+    }
+    return true;
+}
+
 /* cps-coloring-walk-has-no-arm-for-union-inject: hoist every control-bearing
  * operand of a Saffron dynamic node into an enclosing `let`, so what remains at
  * the node is a variable.

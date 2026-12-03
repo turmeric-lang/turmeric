@@ -2298,6 +2298,8 @@ void elab_fnfield_note_moves(Elab *e, const Expr *let);
  * reference; called once the whole program is elaborated. */
 void elab_fnfield_resolve_pending(Elab *e);
 Expr *elab_bind_control_temp(Elab *e, Expr *value, LetBinding *lb);
+/* Is `x` a `let` of elab_bind_control_temp binders alone (an operand hoist)? */
+bool elab_let_is_ctl_hoist(const Expr *x);
 Expr *elab_hoist_control_operands(Elab *e, Expr *node);
 /* union-tagged-union-c-emission: tag a member value flowing into a union slot.
  * The union twin of elab_coerce_to_any; see its comment in elab_call.c for why

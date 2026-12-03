@@ -1,0 +1,49 @@
+;; A unit that declares an effect hoists each constructor's call operands
+;; into a `let` (elab_hoist_control_operands), so a `perform` among them
+;; runs before the constructor.  Two things went wrong with a hoisted
+;; operand that returns an Option / Result box, in every build:
+;;
+;;   - the box the call minted was never freed -- the constructor's
+;;     read-back copied it into the struct and dropped the pointer, on the
+;;     direct path and in a CPS-colored function alike;
+;;   - a global `def` whose declared type is a sum application did not
+;;     compile when its constructor's operand was hoisted (the hoisting
+;;     `let` kept the constructor's open type, and cc refused the
+;;     initializer).
+(defeffect Ask [] : int)
+(defstruct Game [n : int last : (Result int cstr)])
+
+(def both : (Option (Vec int)) (Some (vec-new)))
+(def either : (Result (Vec int) (Vec int)) (Err (vec-of 1 2)))
+
+;; direct path: no perform in the function
+(defn plain [k : int] : int
+  (let [g (Game k (err "no"))
+        h (Game k (ok 5))]
+    (+ (match (. g last) (Ok v) v (Err e) k) (match (. h last) (Ok v) v (Err e) k))))
+
+;; colored: the constructor runs after a resume
+(defn after [k : int] : int
+  (let [a (perform (Ask))
+        g (Game k (err "no"))]
+    (+ a (match (. g last) (Ok v) v (Err e) k))))
+
+;; colored: a perform among the hoisted operands, before and after the box
+(defn among [k : int] : int
+  (let [g (Game (perform (Ask)) (err "no"))
+        h (Game k (ok (perform (Ask))))
+        i (Game k (ok (perform (Ask))))]
+    (+ (. g n) (match (. g last) (Ok v) v (Err e) k)
+       (match (. h last) (Ok v) v (Err e) k)
+       (match (. i last) (Ok v) v (Err e) (+ k 1)))))
+
+(defn main [] : int
+  (println (match both (Some v) (vec-len v) (None) 7))
+  (println (match either (Ok v) (vec-len v) (Err v) (+ 10 (vec-len v))))
+  (let [^mut i 0]
+    (while (< i 3)
+      (println (plain i))
+      (println (handle (after i) (Ask [] k) (resume k 10)))
+      (println (handle (among i) (Ask [] k) (resume k 100)))
+      (set! i (+ i 1))))
+  0)

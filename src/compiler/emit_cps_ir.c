@@ -10537,6 +10537,25 @@ static void cps_deferred_capture(CE *ce, const CTerm *t,
  * registered.  The leak this closes surfaced once that call stopped resolving,
  * by accident, to a spec another call in the unit had minted at the carrier
  * argument (typed/result-basic under tests/run-leak-check.sh). */
+/* An effect unit's constructor-operand hoist (elab_hoist_control_operands):
+ * `(let [__ctlhoist_N <call>] (Ctor ... __ctlhoist_N))`, lowered to a letraw
+ * per hoisted operand followed by the letraw that builds the constructor. */
+static bool cvar_is_ctl_hoist(const CVar *x) {
+    return x && x->bind && x->bind->name &&
+           strncmp(x->bind->name->name, "__ctlhoist_", 11) == 0;
+}
+
+/* The hoist's box is consumed in this same C function only when the chain
+ * from the hoist letraw to the constructor's letraw is letraws alone: a
+ * colored call or a `perform` between them splits the chain across a resume
+ * point, and a continuation resumed twice would bridge (and free) the box
+ * twice. */
+static bool hoist_consumed_inline(const CTerm *b) {
+    while (b && b->kind == CT_LETRAW && cvar_is_ctl_hoist(&b->as.letraw.x))
+        b = b->as.letraw.body;
+    return b && b->kind == CT_LETRAW;
+}
+
 static void cps_deferred_note_producer(CE *ce, const Expr *call, const char *ret_cty,
                                        uint32_t cvar_id, const Binding *bind) {
     if (!call || !ret_cty || strcmp(ret_cty, "int64_t") != 0) return;
@@ -10845,6 +10864,24 @@ static void emit_term_inner(CE *ce, const CTerm *t) {
              * statement sits in a continuation a multi-shot resume can run
              * again, and a callee may hand back a struct it was given. */
             emit_fnfield_reap(ce, NULL, t->as.letcall.x, bn, true);
+            /* An effect unit's hoisted constructor operand bound by a plain
+             * call (`__ctlhoist_N = ok(x)`): the call's fresh box is the
+             * constructor's to copy out and free, as emit_value marks the
+             * same call's temp on the direct path. */
+            if (!mclone_lc && !rr_lc && t->as.letcall.x.ty != TY_NIL &&
+                t->as.letcall.call_expr && cvar_is_ctl_hoist(&t->as.letcall.x) &&
+                emit_str_is_bare_ident(bn) &&
+                !emit_call_owes_sum_drop(ce->ctx, t->as.letcall.call_expr)) {
+                const char *bct_h = binder_ctype_full(ce->ctx, t->as.letcall.x.ty,
+                                                      t->as.letcall.x.type);
+                const char *rct_h = emit_sig_lookup_ret_ctype(fn);
+                if (bct_h && strcmp(bct_h, "int64_t") == 0 &&
+                    rct_h && strcmp(rct_h, "int64_t") == 0 &&
+                    hoist_consumed_inline(t->as.letcall.body) &&
+                    emit_call_result_is_owned_carrier(ce->ctx, t->as.letcall.call_expr,
+                                                      "int64_t"))
+                    emit_owned_carrier_mark(bn);
+            }
             /* A by-value clone result is boxed and reaped above, so only the
              * unresolved callee's carrier word can owe the reader's drop. */
             if (!mclone_lc && !rr_lc && t->as.letcall.x.ty != TY_NIL)
@@ -11937,6 +11974,18 @@ static void emit_letraw(CE *ce, const CTerm *t) {
         }
         if (!bridged_ok)
             ce_line(ce, "%s = %s;", bn, rhs ? rhs : "0");
+        /* An effect unit's hoisted constructor operand: the call's fresh box
+         * (marked on its result temp by emit_value) now lives in the hoist
+         * binder, which the constructor's carrier->concrete bridge reads.
+         * Move the mark so that bridge frees the box after copying it out --
+         * the direct emitter's EX_LET does the same (emit_expr.c). */
+        if (!bridged_ok && rhs && bct && strcmp(bct, "int64_t") == 0 &&
+            cvar_is_ctl_hoist(&t->as.letraw.x) && emit_str_is_bare_ident(rhs) &&
+            emit_str_is_bare_ident(bn) && emit_owned_carrier_is(rhs) &&
+            hoist_consumed_inline(t->as.letraw.body)) {
+            emit_owned_carrier_clear(rhs);
+            emit_owned_carrier_mark(bn);
+        }
     }
     /* reap_env (cps_closure_env_freeable): a leaf-admitted, provably non-escaping
      * capturing closure whose heap fat-env the direct emitter did NOT free at
