@@ -1043,6 +1043,10 @@ typedef struct Elab {
      * lists. */
     struct AdtLendPendingMove *adt_lend_pending_moves;
     struct AdtLendPendingLet  *adt_lend_pending_lets;
+    /* owned-containers P7: scope drops that took a lend to a callee not
+     * inferred yet (a cycle's forward reference), checked once every body
+     * is (elab_owned_resolve_tentative_lends).  Arena memory. */
+    void *owned_tent_pending;
     struct AdtMaskPending     *adt_mask_pending_fns;
     uint64_t          borrow_clock;
     uint64_t         *borrow_loop_marks;
@@ -2579,6 +2583,7 @@ void elab_owned_note_let_init(Binding *b, const Expr *init);
 bool elab_owned_place_self_move(const Binding *b);
 bool elab_owned_global_struct_lent(const Binding *fb, uint32_t i, const Expr *arg);
 bool elab_owned_def_needs_order(const AdtDef *def);
+void elab_owned_resolve_tentative_lends(Elab *e);
 extern const Binding *g_ov_place_self_value;
 bool elab_owned_check_reads(Elab *e, Binding *fn, Binding *const *params,
                             uint32_t n_params, const Expr *body);

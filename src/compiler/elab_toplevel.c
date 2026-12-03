@@ -3430,6 +3430,7 @@ Expr *elaborate_program_session(Arena *arena, SymbolTable *st,
         e.adt_lend_pending_moves = NULL;
         e.adt_lend_pending_lets  = NULL;
         e.adt_mask_pending_fns   = NULL;
+        e.owned_tent_pending     = NULL;
         /* PS4: everything defined so far belongs to earlier turns. */
         e.turn_continues_session = true;
         e.turn_start_n_globals   = e.global.n;
@@ -4170,6 +4171,9 @@ Expr *elaborate_program_session(Arena *arena, SymbolTable *st,
     /* byval-adt-lend-across-mutual-recursion: and every mask is final, so a
      * move into a forward callee can be read as the lend it may be. */
     elab_adt_lend_resolve_pending(&e);
+    /* owned-containers P7: the same for a scope drop that took a lend to a
+     * cycle's forward callee. */
+    elab_owned_resolve_tentative_lends(&e);
     prof_exit(PROF_TYPECLASS);
 
     /* cps-backend-n6 cross-function resume: gated whole-program reset-wrapping.

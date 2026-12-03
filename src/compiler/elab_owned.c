@@ -954,6 +954,87 @@ static bool ov_mention_visit(const Expr *c, void *ud) {
     return false;
 }
 
+/* P7: a tentative lend.  fwd_gen_order elaborates a callee with an owning
+ * parameter before its callers, but a cycle cannot be ordered: its first
+ * member sees the others' forward declarations, whose lend facts are not
+ * inferred yet.  So while a scope-drop walk runs (g_ov_tent set), a local
+ * handed to such a callee counts as lent, and the lend is recorded with the
+ * drop the walk allows.  Once every body is inferred,
+ * elab_owned_resolve_tentative_lends checks each one against the callee's
+ * final facts; a drop with one the callee does not grant is emptied, which
+ * is the move the call was before.  The cycle's other members see this one
+ * inferred, as before. */
+#define OV_MAX_TENT 8
+typedef struct {
+    const Binding *callee;
+    uint32_t       param;
+    bool           whole_struct;   /* owned_struct_lend_mask, not the container masks */
+    Type           at;
+} OvTent;
+typedef struct {
+    OvTent   t[OV_MAX_TENT];
+    uint32_t n;
+} OvTentSet;
+static OvTentSet *g_ov_tent;
+
+typedef struct OvTentPending {
+    struct OvTentPending *next;
+    Expr                 *drop;    /* the EX_DEFER the walk allowed */
+    uint32_t              n;
+    OvTent                t[OV_MAX_TENT];
+} OvTentPending;
+
+/* A Turmeric function whose lend facts are not inferred yet but will be: a
+ * global defn reached before its body. */
+static bool ov_callee_uninferred(const Binding *fb) {
+    return fb && fb->is_global && !fb->nonretain_inferred && !fb->body_is_inline_c &&
+           !fb->is_extern_c && !fb->closure_fn_binding && !fb->is_param &&
+           !fb->is_instance_method;
+}
+
+static bool ov_tent_take(const Binding *fb, uint32_t i, bool whole_struct, const Type *at) {
+    if (!g_ov_tent || i >= 32 || !ov_callee_uninferred(fb) || g_ov_tent->n == OV_MAX_TENT)
+        return false;
+    OvTent *t = &g_ov_tent->t[g_ov_tent->n++];
+    t->callee = fb;
+    t->param = i;
+    t->whole_struct = whole_struct;
+    if (at) t->at = *at;
+    else memset(&t->at, 0, sizeof t->at);
+    return true;
+}
+
+static void ov_tent_register(Elab *e, Expr *drop, const OvTentSet *s) {
+    if (!s || s->n == 0 || !drop) return;
+    OvTentPending *p = (OvTentPending *)arena_alloc(e->arena, sizeof *p);
+    memset(p, 0, sizeof *p);
+    p->drop = drop;
+    p->n = s->n;
+    memcpy(p->t, s->t, s->n * sizeof s->t[0]);
+    p->next = (OvTentPending *)e->owned_tent_pending;
+    e->owned_tent_pending = p;
+}
+
+static bool ov_callee_lends_arg(const Binding *fb, uint32_t i, const Type *at);
+
+void elab_owned_resolve_tentative_lends(Elab *e) {
+    OvTentPending *p = (OvTentPending *)e->owned_tent_pending;
+    e->owned_tent_pending = NULL;
+    for (; p; p = p->next) {
+        bool ok = true;
+        for (uint32_t k = 0; k < p->n && ok; k++) {
+            const OvTent *t = &p->t[k];
+            const Binding *fb = t->callee;
+            if (!fb->nonretain_inferred) ok = false;
+            else if (t->whole_struct) ok = (fb->owned_struct_lend_mask & (1u << t->param)) != 0;
+            else ok = ov_callee_lends_arg(fb, t->param, &t->at);
+        }
+        if (ok || !p->drop || p->drop->kind != EX_DEFER) continue;
+        p->drop->as.defer_.body = expr_new(e->arena, EX_NIL_LIT, TYPE_NIL, p->drop->span);
+        p->drop->as.defer_.n_captures = 0;
+    }
+}
+
 /* `value_free`: this expression's VALUE is discarded (or read by something
  * that keeps nothing), so it may BE the handle.  False: the value is bound,
  * returned, stored or passed on, so it must not be. */
@@ -1170,6 +1251,7 @@ static bool ov_ok(OvWalk *w, const Expr *x, bool value_free) {
                 if (ov_is_sv_var(w, a) && ov_peel(a)->kind == EX_VAR) {
                     if (fb_static && i < 32 && (fb->owned_struct_lend_mask & (1u << i)))
                         continue;
+                    if (fb_static && ov_tent_take(fb, i, true, NULL)) continue;
                     return false;
                 }
                 /* P7: the handle lent by reference, `(& v)`, to a `&C`
@@ -1184,7 +1266,9 @@ static bool ov_ok(OvWalk *w, const Expr *x, bool value_free) {
                         w->saw_free = true;
                         continue;
                     }
-                    if (!fb_static || !ov_callee_lends_arg(fb, i, &a->type)) return false;
+                    if (!fb_static || (!ov_callee_lends_arg(fb, i, &a->type) &&
+                                       !ov_tent_take(fb, i, false, &a->type)))
+                        return false;
                     /* A callee that keeps nothing may still hand the handle
                      * back as its result -- only a result of a container type
                      * can be it, and not one a constructor (or a persistent
@@ -3192,7 +3276,12 @@ static uint32_t ov_struct_field_drops(Elab *e, Binding *v, const Expr *init,
         if (!ov_struct_field_container(def, fi, &kind)) continue;
         if (!whole && !ov_fresh(ov_unhoist_arg(hoist, c->as.call_.args[fi]), 0)) continue;
         bool freed = false;
-        if (!ov_scope_ok_field(v, fi, later, nl, body, &freed) || freed) continue;
+        OvTentSet tent;
+        tent.n = 0;
+        g_ov_tent = &tent;
+        bool fok = ov_scope_ok_field(v, fi, later, nl, body, &freed);
+        g_ov_tent = NULL;
+        if (!fok || freed) continue;
         Binding *named = ov_drop_name_target(e, v);
         if (!named) continue;
         /* A field's elements are not dropped (ov_struct_field_container):
@@ -3212,7 +3301,9 @@ static uint32_t ov_struct_field_drops(Elab *e, Binding *v, const Expr *init,
             OvRetarget r = { named, v };
             ov_retarget_visit(call, &r);
         }
-        out[n++] = ov_drop_defer(e, call, span);
+        out[n] = ov_drop_defer(e, call, span);
+        ov_tent_register(e, out[n], &tent);
+        n++;
     }
     return n;
 }
@@ -3416,9 +3507,16 @@ Expr *elab_owned_container_scope_drops(Elab *e, LetBinding *binds, uint32_t n_bi
         if (!elig) continue;
         if (!owned_vec_init_is_fresh(binds[k].init)) continue;
         bool freed = false;
-        if (!ov_scope_ok(v, later, nl, body, /*body_value_free=*/false, &freed))
-            continue;
+        OvTentSet tent;
+        tent.n = 0;
+        g_ov_tent = &tent;
+        bool sok = ov_scope_ok(v, later, nl, body, /*body_value_free=*/false, &freed);
+        g_ov_tent = NULL;
+        if (!sok) continue;
         if (moved && !freed) continue;
+        /* An explicit free in the scope is the program's own drop: a
+         * tentative lend before it is not one this scope can take back. */
+        if (freed && tent.n) continue;
         int64_t edesc = ov_elem_desc(&v->type);
         bool mmbox = ov_mm_boxed_vals(&v->type);
         if ((closures || edesc || mmbox) && (kind == OC_VEC || kind == OC_MUTMAP)) {
@@ -3445,7 +3543,9 @@ Expr *elab_owned_container_scope_drops(Elab *e, LetBinding *binds, uint32_t n_bi
             OvRetarget r = { named, v };
             ov_retarget_visit(call, &r);
         }
-        drops[n_drops++] = ov_drop_defer(e, call, span);
+        drops[n_drops] = ov_drop_defer(e, call, span);
+        ov_tent_register(e, drops[n_drops], &tent);
+        n_drops++;
     }
     if (n_drops == 0) return body;
     if (body->kind != EX_DO) {

@@ -1509,7 +1509,8 @@ Each phase lands with a leak-checked fixture for what it frees and an
      cannot see -- a call through a value, a function-typed local or
      `^mut` global, a non-static dispatch, `perform` and the other control
      operators, an inline-C expression, or a callee whose facts are not
-     known yet (a forward reference).
+     known yet (a forward reference; since 2026-12-03 only one inside a
+     cycle, as such a callee is elaborated before its callers).
      R1 takes a call of a rebuild that does not reassign the global, with
      `(& g)` at its parameter; R2 takes `(& g)` handed to a lent parameter,
      or to that rebuild at the `set!` (both calls are counted, so a lent
@@ -1932,6 +1933,33 @@ Each phase lands with a leak-checked fixture for what it frees and an
      Fixtures: `owned-take-element-box-freed` (leak-checked, the same output
      on all three engines and flag off), `owned-mutmap-take-box-freed`
      (leak-checked, compiled only).
+   - **A callee defined after its caller** (built 2026-12-03). Every lend
+     fact above -- `owned_struct_lend_mask`, the container lend masks,
+     returns-read -- is inferred from the callee's body, which its pass-1
+     forward declaration does not carry. A caller elaborated first therefore
+     took a `Vec`, `Map` or struct local it only lent for moved, and nobody
+     freed it (56 bytes for a `(Vec int)` of two), and moved a struct global
+     out of itself (TUR-E0005 at the next read). Under the flag,
+     `fwd_gen_order` now orders a defn with a parameter of an owning type --
+     a container, or a `defstruct`/`defdata` of the unit (or an imported
+     one, `elab_owned_def_needs_order`) that reaches one or holds a closure
+     -- like a lossy one: its callers wait for it, as they already do for a
+     by-value recursive ADT parameter. A cycle cannot be ordered; its first
+     member sees the others' forward declarations. There a scope-drop walk
+     takes a local handed to a callee not inferred yet for lent, and records
+     the lend with the drop (`ov_tent_take`); once every body is inferred,
+     `elab_owned_resolve_tentative_lends` (beside the base compiler's
+     `elab_adt_lend_resolve_pending`) checks it against the callee's final
+     facts and empties the drop of one the callee keeps -- the move it was
+     before. Not yet: a struct global handed to such a callee is still moved
+     (TUR-E0005 at the next use), and a function's own parameter masks are
+     inferred against the forward declaration, so a parameter it hands to a
+     later cycle member reads as kept. Also: a `set!` of a global without
+     `^mut` gets the base error naming the fix again, where TUR-E0722 had
+     answered first with a reason about leaking. Fixtures:
+     `owned-forward-callee-lends`, `owned-forward-callee-cycle` (both
+     leak-checked, the same output on all three engines),
+     `errors/owned-global-set-not-mut`.
    - **Sums of scalars** (built 2026-12-02): an `Option`, a `Result` or a
      `defdata` whose payloads are all scalars -- `(Option int)`,
      `(Result int cstr)`, `(defdata Shape (Circle [r : float]) ...)` -- is
@@ -2040,7 +2068,9 @@ Each phase lands with a leak-checked fixture for what it frees and an
      body is checked, so a caller checked first could not know -- a call of
      a function not checked yet marks it (`owned_seen_unchecked`), and a
      marked function is never inferred, keeping the refusal of its returned
-     read. A forward reference costs a refusal, never a missed borrow.
+     read. A forward reference costs a refusal, never a missed borrow
+     (since 2026-12-03 only one inside a cycle: a function with a container
+     parameter is elaborated before its callers).
      `generic-vec-read-wrapper-spec` compiles with the flag on again (the
      same output; no ASan error). `cps-typed-pointer-into-carrier-slot`'s
      `k` stays refused: its value is a read of a local Vec its own scope

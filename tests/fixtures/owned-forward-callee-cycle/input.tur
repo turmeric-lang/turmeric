@@ -1,0 +1,64 @@
+;; owned-containers P7: a callee in a cycle with its caller.  Under the
+;; flag a callee with an owning parameter is elaborated before its callers,
+;; but a cycle cannot be ordered: its first member sees the others' forward
+;; declarations, whose lend facts are not inferred yet.  A local handed to
+;; one counts as lent there, and the scope's drop is checked once every body
+;; is inferred: kept when the callee only lent it, emptied when it kept it.
+;; Before, the local was taken for moved and nobody freed it.
+
+(defstruct S [k : int items : (Vec int)])
+
+(def ^mut store : (Vec (Vec int)) (vec-new))
+(def ^mut sstore : (Vec S) (vec-new))
+
+;; f sees g's forward declaration; g only lends: f frees each w.
+(defn f [v : (Vec int) n : int] : int
+  (if (= n 0) (vec-len v)
+    (let [w (vec-of n)]
+      (+ (g w (- n 1)) (vec-len v)))))
+(defn g [v : (Vec int) n : int] : int
+  (let [w (vec-of n 7)]
+    (+ (f w n) (vec-len v))))
+
+;; The same with a struct of containers.
+(defn fs [s : S n : int] : int
+  (if (= n 0) (vec-len (. s items))
+    (let [w (S n (vec-of n))]
+      (+ (gs w (- n 1)) (. s k)))))
+(defn gs [s : S n : int] : int
+  (let [w (S n (vec-of n 7))]
+    (+ (fs w n) (. s k))))
+
+;; A callee in the cycle that keeps what it is handed: fk sees gk's forward
+;; declaration (both take an owning parameter, and fk comes first), so its
+;; drop of w is tentative, and emptied once gk turns out to keep it; the
+;; global owns each one.  (Not a tail call, which the emitter would loop,
+;; and a looped call takes no drop at all.)
+(defn fk [u : (Vec int) n : int] : int
+  (if (= n 0) (vec-len store)
+    (let [w (vec-of n 1)]
+      (+ (vec-len u) (gk w n)))))
+(defn gk [v : (Vec int) n : int] : int
+  (do (vec-push! store v)
+      (fk (vec-of 5) (- n 1))))
+
+(defn fks [u : S n : int] : int
+  (if (= n 0) (vec-len sstore)
+    (let [s (S n (vec-of n 1))]
+      (+ (. u k) (gks s n)))))
+(defn gks [s : S n : int] : int
+  (do (vec-push! sstore s)
+      (let [z (S 0 (vec-of 5))]
+        (fks z (- n 1)))))
+
+(defn main [] : int
+  (let [v (vec-of 1)]
+    (println (f v 3)))
+  (let [s (S 1 (vec-of 1))]
+    (println (fs s 3)))
+  (println (fk (vec-of 9) 3))
+  (println (vec-len (vec-get store 0)))
+  (let [s (S 1 (vec-of 9))]
+    (println (fks s 3)))
+  (println (vec-len (. (vec-get sstore 2) items)))
+  0)
