@@ -1,0 +1,31 @@
+;; owned-containers-plan P7 (--enable=owned-containers): a global whose value
+;; holds a container inside a sum.  A `set!` drops the old value's word, and
+;; no glue frees a container a sum carries yet, so each of these would leak
+;; the Vec the `set!` replaces; the flag refuses the reassignment instead
+;; (TUR-E0722):
+;;
+;;   maybe -- an `(Option (Vec int))`
+;;   shape -- a defdata with a Vec in a constructor (a node: its value is a
+;;            pointer word)
+;;   held  -- a struct whose field is such a defdata, which the struct
+;;            stores erased to its carrier word -- it read as a plain `int`
+;;            field, so the struct global was taken for a place and its
+;;            `set!` freed the Vec beside it and leaked this one
+;;
+;; Change the container in place instead, through a `match` on the global.
+;; A sum or a field that reaches no container (an enum, an `(Option int)`)
+;; is not refused.
+
+(defdata Shape (Poly (Vec int)) (Dot))
+(defstruct Held [items : (Vec int) sh : Shape])
+
+(def ^mut maybe : (Option (Vec int)) (Some (:: (vec-new) (Vec int))))
+(def ^mut shape : Shape (Dot))
+(def ^mut held : Held (Held (vec-new) (Dot)))
+
+(defn main [] : int
+  (set! maybe (:: (None) (Option (Vec int))))
+  (set! shape (Poly (vec-new)))
+  (set! held (Held (vec-new) (Poly (vec-new))))
+  (println 1)
+  0)

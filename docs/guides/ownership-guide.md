@@ -306,14 +306,14 @@ so far:
   containers included.
 - **Some globals that hold a container cannot be reassigned yet.** A struct
   with a field that owns something else (a sum that carries a container,
-  a nested struct that holds an `rc` handle or an optional struct), or a
+  a nested struct that holds an `rc` handle or an optional struct), a
   container whose elements own something else (a sum that carries a
   container, such as an `Option` of a `Vec` -- an `Option` of an `int` or
-  of a plain struct is freed;
-  a `Set` element or `Map` key that owns something -- a plain struct is
-  freed), is not freed when a
-  `set!` replaces it, so for now the flag refuses the `set!` (TUR-E0722)
-  rather than leak it. Change the container in place (`vec-push!`,
+  of a plain struct is freed; a `Set` element or `Map` key that owns
+  something -- a plain struct is freed), or a sum that carries a container
+  (an `(Option (Vec int))`, a defdata with a `Vec` in a constructor) is not
+  freed when a `set!` replaces it, so for now the flag refuses the `set!`
+  (TUR-E0722) rather than leak it. Change the container in place (`vec-push!`,
   `vec-set!`, `mutmap-set!`, ...). The rest of phase P7 of the plan lifts
   this, and the flag does not become the default before it does.
 

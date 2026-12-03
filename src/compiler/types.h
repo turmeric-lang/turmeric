@@ -230,6 +230,12 @@ typedef struct CtorField {
      * `walk_glue_<Inner>` instead of leaking it.  NULL for a directly-owning
      * (rc/ref/weak) field or a non-owning inline aggregate. */
     const struct AdtDef *drop_inner_def;
+    /* A field of a carrier ADT (a sum, a parametric or drop-glue one) is
+     * erased to its int64 carrier: `kind` TY_INT, `full_type` NULL, so it
+     * reads exactly as an `:int` field.  The ADT it names, for the
+     * owned-containers flag to ask what the carrier reaches (a container
+     * in a sum's arm leaks when a struct global's `set!` drops the word). */
+    const struct AdtDef *erased_adt;
 } CtorField;
 
 /* Phase SZ6: Type-level size index term.

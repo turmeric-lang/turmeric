@@ -1,0 +1,5 @@
+TUR-E0722
+'maybe' is a global whose value holds a container inside a sum
+'shape' is a global whose value holds a container inside a sum
+'held' is a global that holds a struct with a container in it
+a sum that carries a container

@@ -188,6 +188,63 @@ static bool ov_struct_has_container(const Type *t) {
     return false;
 }
 
+/* P7: does a value of `t` reach a container -- itself one, or through a
+ * by-value struct's fields, a sum's or a node's payload (a defdata with a
+ * Vec in an arm, an `(Option (Vec int))`), or a field a struct erased to its
+ * int64 carrier (CtorField.erased_adt)?  What a `set!` of a global that is
+ * not a place would leak with the value it drops, so TUR-E0722 refuses it.
+ * `path` holds the defs being walked, so a recursive one is walked once. */
+static bool ov_reaches_container_t(const Type *t, const AdtDef **path, int depth);
+static bool ov_reaches_container_d(const AdtDef *def, const Type *args, uint8_t n,
+                                   const AdtDef **path, int depth) {
+    if (!def || depth >= 8) return false;
+    for (int i = 0; i < depth; i++)
+        if (path[i] == def) return false;
+    path[depth] = def;
+    for (uint32_t ci = 0; ci < def->n_ctors; ci++) {
+        const CtorDef *c = def->ctors[ci];
+        for (uint32_t fi = 0; c && fi < c->n_fields; fi++) {
+            const CtorField *f = &c->fields[fi];
+            if (f->erased_adt &&
+                ov_reaches_container_d(f->erased_adt, NULL, 0, path, depth + 1))
+                return true;
+            if (f->drop_inner_def &&
+                ov_reaches_container_d(f->drop_inner_def, NULL, 0, path, depth + 1))
+                return true;
+            if (!f->full_type) continue;
+            if (n > 0) {
+                Type sub = substitute_adt_app_type_owned(f->full_type, def, args);
+                bool r = ov_reaches_container_t(&sub, path, depth + 1);
+                free_struct_app_type(sub);
+                if (r) return true;
+            } else if (ov_reaches_container_t(f->full_type, path, depth + 1)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+static bool ov_reaches_container_t(const Type *t, const AdtDef **path, int depth) {
+    if (!t || depth >= 8) return false;
+    if (ov_is_container(t)) return true;
+    AdtDef *def = NULL;
+    Type args[16];
+    uint8_t n = 0;
+    if (type_extract_adt_app(t, &def, args, &n) && def)
+        return ov_reaches_container_d(def, args, n, path, depth);
+    if (t->kind == TY_ADT && t->as.adt_.def)
+        return ov_reaches_container_d(t->as.adt_.def, NULL, 0, path, depth);
+    return false;
+}
+static bool ov_type_reaches_container(const Type *t) {
+    const AdtDef *path[8];
+    return ov_reaches_container_t(t, path, 0);
+}
+static bool ov_def_reaches_container(const AdtDef *def) {
+    const AdtDef *path[8];
+    return ov_reaches_container_d(def, NULL, 0, path, 0);
+}
+
 static bool ov_scalar_kind(TypeKind k) {
     switch (k) {
         case TY_NIL: case TY_BOOL: case TY_INT: case TY_FLOAT:
@@ -3730,9 +3787,25 @@ bool elab_owned_check_container_global_set(const Binding *b, Span at) {
     memset(&val, 0, sizeof val);
     memset(&key, 0, sizeof key);
     OvKind k = ov_container_kind(&b->type, &val, &key);
-    if (k == OC_NONE && !ov_struct_holds_owner(&b->type, 0)) return true;
+    /* A sum or a node that reaches a container -- `(Option (Vec int))`, a
+     * defdata with a Vec in an arm, a struct field erased to its carrier --
+     * is no place either, and its `set!` would leak the container. */
+    bool in_sum = k == OC_NONE && !ov_struct_holds_owner(&b->type, 0) &&
+                  ov_type_reaches_container(&b->type);
+    if (k == OC_NONE && !ov_struct_holds_owner(&b->type, 0) && !in_sum) return true;
     experiment_warn_if_used("owned-containers");
     const char *nm = b->name ? b->name->name : "?";
+    if (in_sum) {
+        diag_emit_with_code(DIAG_ERROR, at, TUR_E0722_CONTAINER_GLOBAL_REASSIGNED,
+                            "'%s' is a global whose value holds a container inside a "
+                            "sum (such as an Option of a Vec, or a defdata with a Vec "
+                            "in a constructor), and a `set!` would leak the one it "
+                            "replaces: a `set!` does not free a container a sum "
+                            "carries yet (owned-containers-plan P7); for now change "
+                            "the container in place, through a `match` on the global",
+                            nm);
+        return false;
+    }
     /* Why this global is not a place (ov_container_place_kind, the def). */
     const char *why =
         k == OC_NONE
@@ -4355,6 +4428,10 @@ static const AdtDef *ov_struct_place_type(const Type *t) {
          * (ov_struct_sums). */
         if (ft && !c->fields[fi].drop_inner_def && ov_glued_sum_one_box(ft)) continue;
         if (!ft) {
+            /* A field erased to its carrier (a sum, say) whose arms reach a
+             * container: the `set!` would drop the word and leak it. */
+            if (c->fields[fi].erased_adt && ov_def_reaches_container(c->fields[fi].erased_adt))
+                return NULL;
             /* A scalar field carries its kind alone. */
             if (ov_scalar_kind(c->fields[fi].kind) && !c->fields[fi].drop_inner_def) continue;
             return NULL;

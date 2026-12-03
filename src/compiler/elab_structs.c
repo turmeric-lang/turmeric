@@ -1655,6 +1655,8 @@ static bool resolve_ctor_field(Elab *e, AdtDef *def, CtorDef *ctor, uint32_t fi,
                 Type *ft = (Type *)arena_alloc(e->arena, sizeof(Type));
                 *ft = tb->type;
                 ctor->fields[fi].full_type = ft;
+            } else {
+                ctor->fields[fi].erased_adt = ad;
             }
             /* drop-glue-shallow-nested-owning-aggregate: a nested by-value
              * aggregate field whose inner def itself `needs_drop_glue` is stored

@@ -510,6 +510,20 @@ the flag forced on (a user experiments file enabling it for every fixture):
   refused. Found on the way: a local whose option a `set!` took, read again
   after a later `set!`, read the freed box (q2 of the probes) -- the reason
   for the one-use rule, refused before it shipped.
+- **A global holding a container inside a sum (2026-12-03): refused.** A
+  global of an `(Option (Vec int))` or of a defdata with a `Vec` in a
+  constructor was no place and not refused either: its `set!` leaked the
+  container. Worse, a struct field of such a defdata is erased to its int64
+  carrier (`full_type` NULL, `kind` TY_INT), so a struct global holding one
+  beside a `Vec` was taken for a place and its `set!` freed the `Vec` and
+  leaked the sum's. `defstruct` now records the erased ADT on the field
+  (`CtorField.erased_adt`), a struct place refuses a field whose erased
+  type reaches a container, and TUR-E0722 refuses a `set!` of any global
+  whose type reaches one (`ov_type_reaches_container`: through struct
+  fields, sum and node payloads, type arguments put in, and erased fields).
+  An enum or an `(Option int)` field reaches none and is not refused.
+  Suite forced on: 4535 passed, the same 23 failed. Flag off: 4558 passed,
+  0 failed. New fixture: `errors/owned-global-sum-container-set`.
 - **Found by P6's probes:** an annotated fn-typed global initialised from a
   `let` that yields a capturing lambda segfaults at its first call, with or
   without the flag
