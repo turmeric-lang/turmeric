@@ -1960,6 +1960,37 @@ Each phase lands with a leak-checked fixture for what it frees and an
      `owned-forward-callee-lends`, `owned-forward-callee-cycle` (both
      leak-checked, the same output on all three engines),
      `errors/owned-global-set-not-mut`.
+   - **Three more struct-local and argument shapes freed** (built
+     2026-12-03), each a leak with or without the flag before:
+     - *A struct local nesting a struct of containers*, `(let [o (Outer k
+       (State k (vec-of 1 2)))] ...)`. Only a direct container field was
+       dropped; the scope drop now takes every inline leaf of depth two or
+       more the constructor tree hands a fresh container
+       (`ov_struct_nested_drops`, through the effect unit's operand hoist
+       at each level), with the path walk P7 S4 runs for a parameter. A
+       nested part handed whole to a parameter the callee lends, `(show (.
+       o inner))`, lends the container with it -- in a caller's walk and in
+       the callee's own lend inference. A boxed part is left to its glue.
+     - *A container handed back*. A parameter a function only lends or
+       returns -- the builder `(defn add [v x] (do (vec-push! v x) v))` --
+       is `owned_vec_returns_param_mask`, read only by the scope walk,
+       which takes the call's value for the handle: `(add (add w 1) k)` as a
+       statement, or `(vec-len (same w))`, lends `w`. A container-valued
+       argument a callee lends (or hands back) may be the handle when the
+       call's own value is discarded or a plain scalar -- not a closure or
+       container read out through it, which R2 does not follow. The global
+       place walk does not read the new mask: an alias of a global returned
+       that way would outlive a `set!`.
+     - *A fresh struct argument*, `(rs (S 1 (vec-of 9)))` to a parameter in
+       `owned_struct_lend_mask`: `elab_owned_hoist_fresh_args` binds it as
+       it binds a fresh container and frees the fields it was handed fresh
+       containers for, once the call returns.
+     Not yet: a builder's result returned out of the local's scope (the
+     local is kept, and its container leaks as before); a nested part
+     bound to a `let` or captured; a struct argument built over a local.
+     Fixtures: `owned-nested-struct-local-dropped`,
+     `owned-returns-param-lent`, `owned-fresh-struct-arg-freed` (all
+     leak-checked, the same output on all three engines and flag off).
    - **Sums of scalars** (built 2026-12-02): an `Option`, a `Result` or a
      `defdata` whose payloads are all scalars -- `(Option int)`,
      `(Result int cstr)`, `(defdata Shape (Circle [r : float]) ...)` -- is
