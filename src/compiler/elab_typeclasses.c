@@ -7978,7 +7978,15 @@ static Expr *elab_method_call_impl(Elab *e, const Form *call) {
      * This replaces the old "name-only / first-match" approach with a lookup
      * that distinguishes multiple instances of the same typeclass for
      * different types (e.g. MyShow[int] vs MyShow[bool]). */
+    /* owned-containers P5: a scalar field of a match binder one of whose
+     * container fields an arm took (elab_owned_taken_binder_read). */
+    Binding *taken_b = call->as.list.len == 2
+                           ? elab_owned_taken_binder_read(e, call->as.list.items[1], method_name,
+                                                          method_name_len)
+                           : NULL;
+    if (taken_b) taken_b->is_moved = false;
     Expr *obj = elab_form(e, call->as.list.items[1]);
+    if (taken_b) taken_b->is_moved = true;
     if (!obj) return NULL;
     method_arg_release_if_borrowed(e, call, 0, obj);
 

@@ -5348,9 +5348,12 @@ Expr *elab_let(Elab *e, const Form *call) {
         /* owned-containers-plan P5: a fresh container handed to a parameter
          * the callee's returned lambda views gets a local of its own, bound
          * just ahead of this one, for the scope walk to drop. */
-        if (g_opt_owned_containers && b->type.kind == TY_FN) {
+        /* ...and one handed to a parameter the callee may hand back, `(let
+         * [v (take-it (maybe 7))] ...)`, which v then is. */
+        if (g_opt_owned_containers) {
             LetBinding hb;
-            if (elab_owned_view_arg_hoist(e, init, &hb)) {
+            if (b->type.kind == TY_FN ? elab_owned_view_arg_hoist(e, init, &hb)
+                                      : elab_owned_returns_arg_hoist(e, init, &hb)) {
                 scope_add(&inner, hb.binding);
                 binds[n_binds] = hb;
                 binding_moved_during_init[n_binds] = false;

@@ -165,7 +165,11 @@ so far:
     freed once the call it was handed to is done, and so is any fresh
     container handed straight to a function that only reads it, `(vec-len
     (vec-of 1 2 3))` or the bare `(map-new)` of `(map-assoc (map-new) 1
-    2)`.
+    2)`. One handed to a function that may hand it back -- `unwrap`, or a
+    builder that pushes and returns its argument -- is freed with what the
+    call returns: after the call that reads that, `(vec-len (unwrap (maybe
+    5)))`, or with the `let` binding it, `(let [v (add (vec-of 1) 2)] ...)`,
+    once nothing keeps `v`.
   - **Closure values.** A `MutableMap` drops its closure values with it,
     and they follow the `Vec` rules: `mutmap-set!` takes its value `^own`,
     a `mutmap-get` read borrows (it may not outlive a `mutmap-set!`,
@@ -228,9 +232,11 @@ so far:
   which is fresh to the caller; the other arms drop the sum, and the taking
   arm frees the struct's other containers. An arm may instead move one into
   another owner in a statement of its body, `(Ok p) (do (vec-push! kept
-  (.toks p)) 1)`: the binder is moved then, so read its other fields first.
-  A move under an `if` inside the arm, or out of a binder of a `let` local
-  rather than of a call, is accepted but frees nothing else of the sum.
+  (.toks p)) (.n p))`, also under an `if`, a `let` or another `match` of the
+  arm: the leaves after it free the struct's other containers. The binder
+  is moved then, all but its scalar fields -- read another container field
+  of it first. A move in an `if` condition is accepted but frees nothing
+  else of the sum.
 - **A lambda may capture a container.** A lambda that is only called while
   the container's scope lasts -- passed to a parameter the callee only calls,
   or bound to a local that is only ever called -- borrows what it captures,

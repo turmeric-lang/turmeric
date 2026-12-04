@@ -1177,6 +1177,10 @@ struct Binding {
      * every path -- one it built and kept nowhere else -- so a let bound to a
      * call of it owns the container. */
     bool                owned_vec_returns_fresh;
+    /* ...or, on each path, either a fresh one or one of its parameters
+     * (owned_vec_returns_param_mask), or that parameter's payload: a call
+     * whose every such argument is fresh is fresh (`(take-it (maybe 7))`). */
+    bool                owned_vec_returns_fresh_or_param;
     /* owned-containers-plan P7: this function returns, on every path, a
      * glued sum (`(Option Pos)`) whose payload box it built -- a constructor
      * or a call of another such function -- so a struct place's field may

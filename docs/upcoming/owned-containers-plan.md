@@ -2341,16 +2341,94 @@ Each phase lands with a leak-checked fixture for what it frees and an
        ([return-in-let-init-skips-earlier-drops](../archive/return-in-let-init-skips-earlier-drops.md)).
        Fixture `owned-return-in-later-init` (2056 B leaked before, 0 now;
        4344 B flag off).
-     Still open: a payload a callee returns, `(vec-len (unwrap (maybe 5)))`,
-     leaks; so does a container local of a generic function whose element
-     type is its type variable, and a `Result` or `Option` of a struct a
-     builder call makes, `(Ok (inv-add s n "z"))` -- its producer is not
-     seen as fresh, so neither it nor its caller frees the struct's
-     containers. A move out of a
-     `match` binder makes the binder moved, so `(do (vec-push! kept (.toks
-     p)) (.n p))` is a TUR-E0005 (read `.n` first). A move under an `if` in
-     the arm, or out of a `let` local's binder, refuses the scrutinee's drop:
-     what else it held leaks.
+     - *A fresh argument a callee may hand back* (2026-12-04). `(vec-len
+       (unwrap (maybe 5)))`, `(vec-len (add (vec-of 1) 2))`, `(let [v
+       (take-it (maybe 7))] ...)` leaked: the callee may return its argument
+       (or, for an optional container, its payload), so the call could not
+       free it once it returned, and nothing else named it. The returns-param
+       inference (`owned_vec_returns_param_mask`) now also marks a parameter
+       of an optional container whose payload is the result, and of a sum
+       over a type variable whose payload is (`unwrap`). Written into a call
+       that lends the result, the fresh argument is bound to a local of that
+       call and freed after it (`ov_nested_fresh_arg`); bound by a `let`, it
+       is bound first to a hidden local of the same `let`
+       (`elab_owned_returns_arg_hoist`), and the binding of the call is that
+       local for the scope walk (`ov_returns_call_alias`), so it is dropped
+       once nothing keeps the binding -- a binding handed out keeps it, as
+       for any local. Fixture `owned-returns-param-fresh-arg` (536 B leaked
+       before, 0 now; the same flag off).
+     - *A `Result` or `Option` of a struct a builder call makes*
+       (2026-12-04). `(Ok (inv-add s n "z"))`, `(Some (inv-add (inv-new) k
+       "x"))`: the sum was not fresh to its caller, so neither side freed the
+       struct's containers. A constructor of a carrier sum with one struct
+       argument is now fresh when that argument is a fresh struct
+       (`ov_csum_arg_cstruct_fresh`, `ov_struct_whole_fresh`); a struct local
+       handed to it whole is handed on (`ov_struct_whole_xfer` looks through
+       the sum, `ov_sum_struct_slot`), so a `?` before it drops its
+       containers; and what a rebuild in the value replaced -- the old `Map`
+       of an `inv-add` -- is freed at each leaf of an `if`, `match`, `do` or
+       `let` that makes the value (`ov_leaf_leftovers`). Fixture
+       `owned-sum-struct-rebuild` (35656 B leaked before, 0 now; 43728 B
+       flag off).
+     - *The local itself as one leaf* (2026-12-04). `(let [v (vec-of 1 2)]
+       (if c v (vec-of 9 9 9)))` leaked `v` on the path that does not hand
+       it out: the one-arm hand-off above read only constructor leaves. A
+       leaf that is the local itself now hands it out too (`ov_hand_leaves`),
+       so each other leaf drops it after its own value. The value is fresh
+       when each leaf is fresh or such a local, through `if`s and `match`
+       arms, the walk exempting the handing leaves and the drops that trail
+       the others (`ov_let_leaves_yield_fresh`), so the caller frees it. A
+       function whose result is fresh whenever the arguments a callee may hand
+       back are fresh -- `take-it`, returning a fresh `(vec-new)` for `None`
+       and the payload otherwise -- is fresh at a call that passes fresh ones
+       (`owned_vec_returns_fresh_or_param`), so `(let [v (take-it (maybe
+       0))] ...)` drops what it gets back on both paths. Fixture
+       `owned-cond-handoff-leaf` (1400 B leaked before, 0 now; the same flag
+       off). Two regressions the suite caught on the way, both fixed before
+       landing: reading a `match`-tailed `let` by its leaves first lost the
+       take hand-off's own answer for it (`(vec-push! kept (match (parse k)
+       (Ok p) (.toks p) ...))` was a TUR-E0719), and the sum-of-a-struct
+       freshness above first read a struct of closures by its containers
+       alone, so `(set! slot (Full (Handler keep-fn 1)))` -- a global's
+       closure -- was accepted. It reads only a struct of plain containers
+       now (`ov_struct_depth1_containers`).
+     - *A move out of a binder under an `if` or `let` of the arm, and the
+       scalars beside it* (2026-12-04). The take hand-off found a move of a
+       binder's container field, `(vec-push! kept (.toks p))`, only as a
+       statement of the arm's top-level `do`; under an `if`, a `let` or
+       another `match` of the arm it refused the scrutinee's drop, and what
+       else the scrutinee held leaked. It now finds the move on the way down
+       to each leaf, as a statement of a `do` or a `let` init on the path
+       (`ov_take_leaves`): the leaves after it free the rest of the struct,
+       and the others all of the scrutinee. The move is one node of the
+       tree, so it runs on exactly those leaves; one anywhere else (an `if`
+       condition) still refuses the drop. And the move made the whole binder
+       moved, so `(do (vec-push! kept (.toks p)) (.n p))` was a TUR-E0005
+       under the flag: a read of a scalar field it did not take now reads
+       the binder still (`elab_owned_taken_binder_read`), in the arm's own
+       function -- from a lambda, which would capture the binder whole, it
+       is still refused, as is the field it moved and the binder whole.
+       Fixtures `owned-match-take-scalar-read` (1096 B leaked flag off, 0
+       on) and `errors/owned-match-take-field-reread`.
+     Still open: a container local of a generic function whose element type
+     is its type variable leaks. A drop guarded per specialization (an
+     emit-time probe folding to 1 where the element is a scalar or a string)
+     was tried and dropped: the emitter gives a generic body a
+     specialization of its own only for an instantiation off the one-word
+     carrier (a string, a float), so every one-word one -- `int`, and a
+     closure -- shares the unspecialized body, where what an element owns is
+     unknown; and a `defer` body is emitted as a function of its own, outside
+     the specialization, so even there the probe could not see the type. A
+     leaf whose value is the local through a call that hands it back, `(if c
+     v (add v 3))`, keeps the hand-off off, and a `let` alias of a container
+     local, `(let [v (vec-of 1) u v] ...)`, leaks it, flag off as on (the
+     base compiler marks `v` moved, so neither is dropped). After a move out
+     of a `match` binder, a read of another container field of it, `(vec-len
+     (.errs p))`, is still a TUR-E0005 (read it first), and so is a second
+     move on another branch; a move out of a `let` alias of the binder,
+     `(let [q p] (vec-push! kept (.toks q)))`, is a TUR-E0719; and a move in
+     an `if` condition refuses the scrutinee's drop: what else it held
+     leaks.
      Fixtures: `owned-ctor-arg-lent`, `owned-byval-builder-chain`,
      `owned-struct-handoff`, `owned-struct-world-rebuild`,
      `owned-struct-field-discards`, `owned-struct-rebuild-leftovers`,
@@ -2363,7 +2441,9 @@ Each phase lands with a leak-checked fixture for what it frees and an
      `owned-lambda-capture-lend`, `owned-lambda-capture-env-owned`,
      `owned-lambda-capture-env-owned-pre`, `owned-lambda-param-view`,
      `owned-lambda-param-view-fresh`, `owned-nested-let-after-statements`,
-     `owned-return-in-later-init`,
+     `owned-return-in-later-init`, `owned-returns-param-fresh-arg`,
+     `owned-sum-struct-rebuild`, `owned-cond-handoff-leaf`,
+     `owned-match-take-scalar-read`,
      `owned-global-struct-byval-rebuild`, `owned-pipeline-let-dropped` (all
      leak-checked, the same output on all three engines). The builder probe also turned up a base-language
      cc error -- a wide struct parameter (`const T *`) as the value of a

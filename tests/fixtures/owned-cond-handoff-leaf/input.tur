@@ -1,0 +1,74 @@
+;; owned-containers-plan P5: a container local that is itself one leaf of
+;; its `let`'s value -- `(if c v (vec-of 9))` -- is handed out on that path
+;; and dropped on the others (ov_cond_handoff), and the `let`'s value counts
+;; as fresh, so the caller frees what it gets back.
+
+(defn maybe [n : int] : (Option (Vec int))
+  (if (> n 0) (Some (vec-of n 2 3)) (None)))
+
+(defn take-it [o : (Option (Vec int))] : (Vec int)
+  (match o (Some v) v (None) (:: (vec-new) (Vec int))))
+
+(defn add [xs : (Vec int) n : int] : (Vec int)
+  (vec-push! xs n)
+  xs)
+
+(defn leaf0 [c : int] : (Vec int)
+  (let [v (vec-of 1 2)]
+    (if (> c 0) v (vec-of 9 9 9))))
+
+;; Built through a call that hands its fresh argument back.
+(defn leaf1 [c : int] : (Vec int)
+  (let [v (add (vec-of 1) 2)]
+    (if (> c 0) v (vec-of 9 9 9))))
+
+(defn leaf2 [c : int] : (Vec int)
+  (let [v (take-it (maybe 7))]
+    (if (> c 0) v (vec-of 9 9 9))))
+
+;; Handed out on two leaves of nested `if`s.
+(defn nested [c : int d : int] : (Vec int)
+  (let [v (vec-of 1 2)]
+    (if (> c 0) v (if (> d 0) v (vec-of 5)))))
+
+;; A `match` arm hands it out; the other drops it.
+(defn arm [o : (Option int)] : (Vec int)
+  (let [v (vec-of 1 2)]
+    (match o (Some x) (do (vec-push! v x) v) (None) (vec-of 0))))
+
+(defn arm-if [o : (Option int)] : (Vec int)
+  (let [v (vec-of 1 2)]
+    (match o
+      (Some x) (if (> x 3) v (vec-of 7))
+      (None)   (do (vec-push! v 9) v))))
+
+;; The other leaf reads it before its own value: the drop follows the value.
+(defn reads [c : int] : (Vec int)
+  (let [v (vec-of 1 2)]
+    (if (> c 0) v (let [y (vec-of 8)] (vec-push! y (vec-len v)) y))))
+
+(defn early [c : int] : (Vec int)
+  (let [v (add (vec-of 1) 2)]
+    (when (> c 0) (return v))
+    (vec-of 4 4)))
+
+(defn main [] : int
+  (println (vec-len (leaf0 1)))
+  (println (vec-len (leaf0 0)))
+  (println (vec-len (leaf1 1)))
+  (println (vec-len (leaf1 0)))
+  (println (vec-len (leaf2 1)))
+  (println (vec-len (leaf2 0)))
+  (println (vec-len (nested 1 0)))
+  (println (vec-len (nested 0 1)))
+  (println (vec-len (nested 0 0)))
+  (println (vec-len (arm (Some 5))))
+  (println (vec-len (arm (None))))
+  (println (vec-len (arm-if (Some 5))))
+  (println (vec-len (arm-if (Some 1))))
+  (println (vec-len (arm-if (None))))
+  (println (vec-len (reads 1)))
+  (println (vec-get (reads 0) 1))
+  (println (vec-len (early 1)))
+  (println (vec-len (early 0)))
+  0)

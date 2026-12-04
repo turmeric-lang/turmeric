@@ -1,0 +1,52 @@
+;; owned-containers-plan P5 (--enable=owned-containers): a fresh container,
+;; or an optional container, handed to a parameter its callee may hand back
+;; (owned_vec_returns_param_mask) -- `unwrap`, a `take-it` that returns the
+;; payload, an `add` that pushes and returns its argument.  Written into a
+;; call that lends the result, `(vec-len (take-it (maybe 5)))`, it is bound
+;; to a local of that call and freed once the call is done.  Bound by a
+;; `let`, `(let [v (take-it (maybe 7))] ...)`, it gets a local of the `let`
+;; first, and `v` is that local (ov_returns_call_alias): dropped once nothing
+;; keeps `v`.  Before, nothing named it to free it.  Leak-checked.
+(defn maybe [n : int] : (Option (Vec int))
+  (if (> n 0) (Some (vec-of n 2 3)) (None)))
+(defn take-it [o : (Option (Vec int))] : (Vec int)
+  (match o (Some v) v (None) (:: (vec-new) (Vec int))))
+(defn add [xs : (Vec int) n : int] : (Vec int)
+  (vec-push! xs n)
+  xs)
+
+;; straight into a lending call
+(defn nested [] : int
+  (+ (vec-len (take-it (maybe 5)))
+     (+ (vec-len (unwrap (maybe 5)))
+        (vec-len (add (:: (vec-of 1) (Vec int)) 2)))))
+
+;; an optional container local handed to one
+(defn local-opt [] : int
+  (let [o (maybe 6)
+        p (maybe 2)]
+    (+ (vec-len (take-it o)) (vec-len (unwrap p)))))
+
+;; bound by a let
+(defn bound [] : int
+  (let [v (take-it (maybe 7))
+        w (unwrap (maybe 4))
+        x (add (vec-of 1 2) 3)]
+    (+ (vec-len v) (+ (vec-len w) (vec-len x)))))
+
+;; written through, handed on to another, captured by a lambda called here
+(defn through [] : int
+  (let [v (take-it (maybe 7))]
+    (vec-push! v 9)
+    (vec-push! v 10)
+    (let [a (add (vec-of 1) 2)
+          b (add a 3)
+          f (fn [] : int (vec-len b))]
+      (+ (vec-len v) (f)))))
+
+(defn main [] : int
+  (println (nested))
+  (println (local-opt))
+  (println (bound))
+  (println (through))
+  0)
