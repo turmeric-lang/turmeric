@@ -1,0 +1,38 @@
+;; owned-containers-plan P5/P7: a function that holds a read of an element
+;; of one container parameter (or of a global it names) while it pops
+;; another is fine handed two different containers: two locals, two fields
+;; of one struct, a local beside the global. Each pop frees what it takes
+;; (run with leak checking).
+(defstruct S [xs : (Vec (Vec int)) ys : (Vec (Vec int))])
+
+(def ^mut G (vec-of (vec-of 1 2)))
+
+(defn f [a : (Vec (Vec int)) b : (Vec (Vec int))] : int
+  (let [x (vec-get a 0)]
+    (vec-pop! b)
+    (vec-len x)))
+
+(defn fg [b : (Vec (Vec int))] : int
+  (let [x (vec-get G 0)]
+    (vec-pop! b)
+    (vec-len x)))
+
+(defn go [k : int] : int
+  (let [v (vec-of (vec-of 1 2))
+        w (vec-of (vec-of 3) (vec-of 4 5))
+        s (S (vec-of (vec-of 6 7 8)) (vec-of (vec-of 9)))]
+    (+ (f v w)
+       (f (.xs s) (.ys s))
+       (fg w)
+       (vec-len w)
+       (vec-len (.ys s)))))
+
+(defn main [] : int
+  (let [^mut i   0
+        ^mut acc 0]
+    (while (< i 100)
+      (set! acc (+ acc (go i)))
+      (set! i (+ i 1)))
+    (println acc)
+    (println (vec-len G)))
+  0)

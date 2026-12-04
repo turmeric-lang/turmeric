@@ -6923,8 +6923,8 @@ static void __tur_fatbox_keep(void *__e) { (void)__e; }
 #endif
 TUR_FATBOX_DECL(__tur_fatbox_0);
 TUR_FATBOX_DECL(__tur_fatbox_1);
-static const tur_site_t __tur_site_156 = { "vec.tur", 672 };
-static const tur_site_t __tur_site_158 = { "vec.tur", 672 };
+static const tur_site_t __tur_site_156 = { "vec.tur", 673 };
+static const tur_site_t __tur_site_158 = { "vec.tur", 673 };
 typedef int64_t (*tur_thunk_int64_t_int64_t_t)(void *, int64_t);
 static const tur_site_t __tur_site_374 = { "string.tur", 705 };
 static const tur_site_t __tur_site_383 = { "string.tur", 732 };
@@ -10183,6 +10183,7 @@ static int64_t map_hycount(int64_t m) {
 
 static void map_hyfree(int64_t m) {
         struct { void *hamt; } *map = (void*)(intptr_t)m;
+  if (!map) return;  /* the nothing a take found (vec-pop! of an empty Vec) */
   /* Deep-free: release the backing HAMT before the wrapper.  tur_hamt_free is
    * refcount-safe under structural sharing (it decrements each node's ref_count
    * and frees only at zero, so nodes shared with a still-live sibling map
@@ -10415,6 +10416,7 @@ static void vec_hypush_ex(int64_t v, int64_t val) {
 
 static void vec_hyfree_hyo(int64_t v, int64_t owned) {
         struct { int64_t *data; int64_t len; int64_t cap; } *vec = (void*)(intptr_t)v;
+  if (!vec) return;  /* the nothing a take found (vec-pop! of an empty Vec) */
   if (vec->data) { /* bit 2 (owned-containers-plan): each slot is a closure the Vec owns */
     if (owned & 4) for (int64_t i = 0; i < vec->len; i++) TUR_CLOSURE_DROP(vec->data[i]);
     /* bit 4: each slot is a container the Vec owns (tur-owned-drop-word) */

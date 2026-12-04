@@ -1,0 +1,14 @@
+;; owned-containers-plan P7: a read held out of a struct local's field
+;; across a call handed the whole struct by value, which pops the field's
+;; container: the struct's copy shares the container.
+(defstruct S [tag : int xs : (Vec (Vec int))])
+
+(defn popf [s : S] : int (do (vec-pop! (.xs s)) 0))
+
+(defn run [k : int] : int
+  (let [s (S 1 (vec-of (vec-of 1 2)))]
+    (let [x (vec-get (.xs s) 0)]
+      (popf s)
+      (vec-len x))))
+
+(defn main [] : int (do (println (run 1)) 0))

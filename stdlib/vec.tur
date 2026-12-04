@@ -407,6 +407,7 @@
   : void
   ```c
   struct { int64_t *data; int64_t len; int64_t cap; } *vec = (void*)(intptr_t)v;
+  if (!vec) return;  /* the nothing a take found (vec-pop! of an empty Vec) */
   if (vec->data) { /* bit 2 (owned-containers-plan): each slot is a closure the Vec owns */
     if (owned & 4) for (int64_t i = 0; i < vec->len; i++) TUR_CLOSURE_DROP(vec->data[i]);
     /* bit 4: each slot is a container the Vec owns (tur-owned-drop-word) */

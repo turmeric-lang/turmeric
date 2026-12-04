@@ -1,0 +1,2 @@
+owned-global-map-read-held-across-take/input.tur:14:23: error [TUR-E0720]
+x borrows a container's element, so it cannot be used after an element is taken out of the global it was read from

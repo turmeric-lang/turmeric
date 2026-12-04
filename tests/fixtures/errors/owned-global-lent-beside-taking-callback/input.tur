@@ -1,0 +1,12 @@
+;; owned-containers-plan P7: the same global lent to `run` while the
+;; callback it calls under its read pops the global by name.
+(def ^mut G (vec-of (vec-of 1 2)))
+
+(defn run [vs : (Vec (Vec int)) f : (fn [] int)] : int
+  (let [x (vec-get vs 0)]
+    (f)
+    (vec-len x)))
+
+(defn main [] : int
+  (do (println (run G (fn [] : int (do (vec-pop! G) 0))))
+      0))

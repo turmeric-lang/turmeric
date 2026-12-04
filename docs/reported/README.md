@@ -34,6 +34,12 @@ sentence above does not cover them. If you touch this file, check
 `ls docs/reported/` against it -- an index that silently omits a quarter of the
 directory is worse for triage than no index.
 
+## Found closing owned-containers-plan P5's held-read holes (filed 2026-12-04)
+
+| Report | Severity | One line |
+| --- | --- | --- |
+| ~~[owned-fn-param-call-under-held-read-uaf](../archive/owned-fn-param-call-under-held-read-uaf.md)~~ | high (heap use after free, no diagnostic; flag only) | **RESOLVED 2026-12-04** (archived): a function that holds or lends a read of an element of a container parameter while it calls a function-valued parameter now records that (`owned_held_callp`), and so do wrappers that hand both on. Once every function's facts are final, a call that hands it that container beside a lambda that may drop, replace or take one of its elements is TUR-E0720, and so is a global handed to it when it (or that callback) may take out of that global under the read. Pinned by `errors/owned-callback-drops-under-held-read`, `-under-lent-read`, `-through-wrapper`, `errors/owned-global-lent-taken-by-callee`, `errors/owned-global-lent-beside-taking-callback` and `owned-callbacks-beside-read-containers` |
+
 ## Found checking the fresh-closure rule for owned-containers-plan P5 (filed 2026-12-04)
 
 | Report | Severity | One line |

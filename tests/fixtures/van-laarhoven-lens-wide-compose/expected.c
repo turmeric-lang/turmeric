@@ -6914,8 +6914,8 @@ static int64_t __tur_adapt0_tur_adt_Line___tur_adt_Point___as_int64_t_int64_t(vo
     tur_adt_Line * r = ((tur_adt_Line * (*)(void *, tur_adt_Point *))(intptr_t)((int64_t *)__e)[0])(__e, (tur_adt_Point *)(intptr_t)(a0));
     return (int64_t)(intptr_t)(r);
 }
-static const tur_site_t __tur_site_150 = { "vec.tur", 672 };
-static const tur_site_t __tur_site_152 = { "vec.tur", 672 };
+static const tur_site_t __tur_site_150 = { "vec.tur", 673 };
+static const tur_site_t __tur_site_152 = { "vec.tur", 673 };
 typedef int64_t (*tur_thunk_int64_t_int64_t_t)(void *, int64_t);
 TUR_FATBOX_DECL(__tur_fatbox_2);
 #if defined(__GNUC__) && !defined(__clang__)

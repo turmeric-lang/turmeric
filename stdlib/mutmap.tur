@@ -739,6 +739,7 @@
   struct __tur_mm_slot { uint8_t tag; int64_t hash; int64_t key; int64_t value; };
   struct __tur_mm_storage { uint64_t cap; uint64_t len; uint64_t tomb; struct __tur_mm_slot slots[]; };
   struct { void *storage; } *mm = (void*)(intptr_t)m;
+  if (!mm) return;  /* the nothing a take found (mutmap-take! of a missing key) */
   struct __tur_mm_storage *s = (struct __tur_mm_storage *)mm->storage;
   if (s && (owned & 1))
       for (uint64_t i = 0; i < s->cap; i++)

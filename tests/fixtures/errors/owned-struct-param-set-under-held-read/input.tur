@@ -1,0 +1,16 @@
+;; `f` replaces an element of its struct parameter's container field, which
+;; frees the element it replaces, so a read of that element held across the
+;; call would read freed memory: TUR-E0720.
+
+(defstruct Box [xs : (Vec (Vec int)) n : int])
+
+(defn f [s : Box] : int
+  (vec-set! (.xs s) 0 (vec-of 7 8))
+  0)
+
+(defn main [] : int
+  (let [b (Box (vec-of (vec-of 1 2 3)) 1)
+        x (vec-get (.xs b) 0)]
+    (f b)
+    (println (vec-len x)))
+  0)

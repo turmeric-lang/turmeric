@@ -1,0 +1,2 @@
+owned-read-lent-beside-its-container/input.tur:10:17: error [TUR-E0720]
+this read is lent to a call that is also handed its container and may drop or replace one of its elements

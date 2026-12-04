@@ -1,0 +1,10 @@
+;; owned-containers-plan P7: a read lent to a call borrows its element until
+;; the call returns, and the call's later arguments run after the read -- one
+;; that replaces the element frees it before the callee reads it (a heap use
+;; after free before this was refused).
+(defn use2 [x : (Vec int) n : int] : int (+ (vec-len x) n))
+
+(defn main [] : int
+  (let [v (vec-of (vec-of 1 2) (vec-of 3 4 5))]
+    (println (use2 (vec-get v 1) (do (vec-set! v 1 (vec-of 9)) 0))))
+  0)

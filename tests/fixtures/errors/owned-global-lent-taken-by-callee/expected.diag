@@ -1,0 +1,2 @@
+owned-global-lent-taken-by-callee/input.tur:14:39: error [TUR-E0720]
+this global is lent to `run`, which holds a read of one of its elements while it calls something that may take one out of the global

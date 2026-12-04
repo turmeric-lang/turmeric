@@ -1,0 +1,11 @@
+;; owned-containers-plan P7: a read lent to a call that is handed its
+;; container too, and pops it: the pop frees the element while the callee
+;; still holds the read.
+(defn h [x : (Vec int) v : (Vec (Vec int))] : int
+  (do (vec-pop! v)
+      (vec-len x)))
+
+(defn main [] : int
+  (let [v (vec-of (vec-of 1 2) (vec-of 3 4 5))]
+    (println (h (vec-get v 1) v)))
+  0)

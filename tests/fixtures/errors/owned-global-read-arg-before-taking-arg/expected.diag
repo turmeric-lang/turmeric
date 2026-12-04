@@ -1,0 +1,2 @@
+owned-global-read-arg-before-taking-arg/input.tur:10:32: error [TUR-E0720]
+this argument may take an element out of the global that a read passed before it (to the same call) came from

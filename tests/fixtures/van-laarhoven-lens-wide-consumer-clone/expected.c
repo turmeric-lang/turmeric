@@ -6853,8 +6853,8 @@ static int64_t __tur_adapt0_tur_adt_Point___int64_t_as_int64_t_int64_t(void *__e
     tur_adt_Point * r = ((tur_adt_Point * (*)(void *, int64_t))(intptr_t)((int64_t *)__e)[0])(__e, a0);
     return (int64_t)(intptr_t)(r);
 }
-static const tur_site_t __tur_site_143 = { "vec.tur", 672 };
-static const tur_site_t __tur_site_145 = { "vec.tur", 672 };
+static const tur_site_t __tur_site_143 = { "vec.tur", 673 };
+static const tur_site_t __tur_site_145 = { "vec.tur", 673 };
 typedef int64_t (*tur_thunk_int64_t_int64_t_t)(void *, int64_t);
 #if defined(__GNUC__) && !defined(__clang__)
 #define TUR_ANY_DROP_ATTR __attribute__((noinline, noclone))

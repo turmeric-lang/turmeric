@@ -6803,8 +6803,8 @@ TUR_FATBOX_DECL(__tur_fatbox_1);
 typedef int64_t (*tur_thunk_int64_t_int64_t_t)(void *, int64_t);
 typedef double (*tur_thunk_double_double_t)(void *, double);
 typedef void * (*tur_thunk_void___int64_t_t)(void *, int64_t);
-static const tur_site_t __tur_site_170 = { "vec.tur", 672 };
-static const tur_site_t __tur_site_172 = { "vec.tur", 672 };
+static const tur_site_t __tur_site_170 = { "vec.tur", 673 };
+static const tur_site_t __tur_site_172 = { "vec.tur", 673 };
 #if defined(__GNUC__) && !defined(__clang__)
 #define TUR_ANY_DROP_ATTR __attribute__((noinline, noclone))
 #else

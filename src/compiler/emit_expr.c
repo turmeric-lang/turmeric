@@ -2703,6 +2703,28 @@ static char *match_arm_pbp_deref(EmitCtx *ctx, const Expr *arm_body,
     return out;
 }
 
+/* fn-param-call-element-read-passes-the-word: a fat-dispatch slot spelled as
+ * a pointer (`tur_adt_Vec__int *`) fed an argument of a heap ADT type.  The
+ * argument may be held as the int64 carrier word -- an element read, `(f
+ * (vec-get vs 0))` through a `(fn [(Vec int)] int)` parameter -- which went
+ * into the pointer slot uncast: -Wint-conversion, an error under clang 15+
+ * and gcc 14.  Only a value the emitter knows it holds as that word -- a
+ * hoisted temp or local recorded as `int64_t` -- is bridged.
+ * Returns the slot's spelling when the argument wants the bridge, else NULL. */
+static const char *fat_dispatch_ptr_slot_bridge(EmitCtx *ctx, Type slot_t, const Expr *arg,
+                                                const char *val) {
+    if (!arg || (arg->type.kind != TY_ADT && arg->type.kind != TY_APP)) return NULL;
+    if (!val || !emit_str_is_bare_ident(val)) return NULL;
+    const char *vct = emit_localvar_lookup_ctype(val);
+    if (!vct || strcmp(vct, "int64_t") != 0) return NULL;
+    Type rt = emit_resolve_type(ctx, slot_t);
+    if (rt.kind != TY_ADT && rt.kind != TY_APP) return NULL;
+    if (type_is_b4box_closure_slot(rt)) return NULL;
+    const char *cty = thunk_param_slot_c_name(rt);
+    size_t n = cty ? strlen(cty) : 0;
+    return n > 0 && cty[n - 1] == '*' ? cty : NULL;
+}
+
 /* SR-fat-abi: convert one fat-dispatch ARGUMENT into the int64 box-pointer
  * slot the typed-thunk typedef now spells for a wide by-value aggregate param
  * (thunk_param_slot_c_name).  A pass-by-pointer param is already a pointer to
@@ -13808,12 +13830,16 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                             (arg->type.kind == TY_FN || arg->type.kind == TY_PTR_VOID)) {
                             needs_ptr_cast = true;
                         }
+                        const char *ptr_slot =
+                            fat_dispatch_ptr_slot_bridge(ctx, arg_types[i], arg, arg_strs[i]);
                         if (type_is_word_closure_slot(arg_types[i])) {
                             /* fnsan-ptr-void-fn-slot-word: the slot is the
                              * word. */
                             buf_printf(&out, ", (int64_t)(intptr_t)(%s)", arg_strs[i]);
                         } else if (needs_ptr_cast) {
                             buf_printf(&out, ", (void *)(intptr_t)(%s)", arg_strs[i]);
+                        } else if (ptr_slot) {
+                            buf_printf(&out, ", (%s)(intptr_t)(%s)", ptr_slot, arg_strs[i]);
                         } else {
                             buf_printf(&out, ", %s", arg_strs[i]);
                         }
@@ -14160,6 +14186,12 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                             buf_printf(&out, ", (int64_t)(intptr_t)(%s)", arg_strs[i]);
                         } else if (slot_is_ptr && var_is_int64_carrier) {
                             buf_printf(&out, ", (%s)(intptr_t)(%s)", emit_type_c_name(ctx, arg_types[i]), arg_strs[i]);
+                        } else if (fat_dispatch_ptr_slot_bridge(ctx, arg_types[i], arg,
+                                                                arg_strs[i])) {
+                            buf_printf(&out, ", (%s)(intptr_t)(%s)",
+                                       fat_dispatch_ptr_slot_bridge(ctx, arg_types[i], arg,
+                                                                    arg_strs[i]),
+                                       arg_strs[i]);
                         } else if (!slot_is_ptr && (arg_is_fat_box || ptr_into_carrier)) {
                             buf_printf(&out, ", (int64_t)(intptr_t)(%s)", arg_strs[i]);
                         } else {

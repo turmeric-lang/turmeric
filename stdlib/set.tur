@@ -463,6 +463,7 @@
   : void
   ```c
   struct { void *hamt; } *set = (void*)(intptr_t)s;
+  if (!set) return;  /* the nothing a take found (vec-pop! of an empty Vec) */
   /* Deep-free: release the backing HAMT before the wrapper (see map-free).
    * tur_hamt_free is refcount-safe under structural sharing and releases every
    * OWNED element box via the set's stamped key_ops -- so a Set[Point] with

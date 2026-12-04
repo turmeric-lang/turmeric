@@ -1,0 +1,88 @@
+;; owned-containers-plan P5/P7: a fresh owning value that a `do`, a `while`
+;; body or a branch discards is freed where it falls, and a take of a
+;; container's element -- vec-pop!, vec-remove! -- is a fresh value: a `let`
+;; of it, a lending callee's argument and a function that returns one own
+;; it.  Each leaked before (run with leak checking).
+(defstruct Inner [ys : (Vec int)])
+(defstruct Outer [inn : Inner tag : (Vec int)])
+
+(defn mk0 [k : int] : Outer (Outer (Inner (vec-of k 2 3)) (vec-of 1)))
+(defn mkv [k : int] : (Vec int) (vec-of k 2))
+(defn tk [vs : (Vec Outer)] : Outer (vec-remove! vs 0))
+
+;; Discarded by a `do`: a container, a struct of containers, a literal.
+(defn d-call [k : int] : int (do (mkv k) k))
+(defn d-struct [k : int] : int (do (mk0 k) k))
+(defn d-lit [k : int] : int (do (vec-of k 1) k))
+
+;; Discarded takes, and takes on one branch or the other.
+(defn d-remove [k : int] : int
+  (let [vv (vec-of (vec-of 1 2) (vec-of 3))]
+    (vec-remove! vv 0)
+    (vec-len vv)))
+(defn d-pop [k : int] : int
+  (let [vv (vec-of (vec-of 1 2) (vec-of 3))]
+    (vec-pop! vv)
+    (vec-len vv)))
+(defn d-remove-struct [k : int] : int
+  (let [vs (vec-of (mk0 1) (mk0 2))]
+    (vec-remove! vs 0)
+    (vec-len vs)))
+(defn d-branch [k : int] : int
+  (let [vv (vec-of (vec-of 1 2) (vec-of 3))]
+    (if (> k 3) (vec-pop! vv) (vec-remove! vv 0))
+    (vec-len vv)))
+
+;; A `while` body's discards.
+(defn d-while [n : int] : int
+  (let [^mut i 0]
+    (while (< i n)
+      (mkv i)
+      (set! i (+ i 1)))
+    i))
+
+;; A take read through, bound, pushed or handed to a lending callee.
+(defn t-read [k : int] : int
+  (let [vv (vec-of (vec-of 1 2) (vec-of 3))]
+    (vec-len (vec-remove! vv 0))))
+(defn t-field [k : int] : int
+  (let [vs (vec-of (mk0 1) (mk0 2))]
+    (vec-len (.tag (vec-remove! vs 0)))))
+(defn t-part [k : int] : int
+  (let [vs (vec-of (mk0 1) (mk0 2))]
+    (vec-len (.ys (.inn (vec-remove! vs 0))))))
+(defn t-let [k : int] : int
+  (let [vv (vec-of (vec-of 1 2) (vec-of 3))
+        o  (vec-remove! vv 0)]
+    (vec-len o)))
+(defn t-let-field [k : int] : int
+  (let [vs (vec-of (mk0 1) (mk0 2))
+        t  (.tag (vec-pop! vs))]
+    (vec-len t)))
+(defn t-fn [k : int] : int
+  (let [vs (vec-of (mk0 1) (mk0 2))]
+    (tk vs)
+    (vec-len (.tag (tk vs)))))
+(defn t-push [k : int] : int
+  (let [vs (vec-of (mk0 1) (mk0 2))
+        g  (vec-new)]
+    (vec-push! g (.tag (vec-remove! vs 0)))
+    (vec-len g)))
+(defn t-push-when [k : int] : int
+  (let [vv (vec-of (vec-of 1 2) (vec-of 3))
+        g  (vec-new)]
+    (vec-push! g (vec-remove! vv 0))
+    (when (> k 3) (vec-pop! vv))
+    (vec-len g)))
+
+(defn round [k : int] : int
+  (+ (d-call k) (d-struct k) (d-lit k) (d-remove k) (d-pop k) (d-remove-struct k)
+     (d-branch k) (d-while 3) (t-read k) (t-field k) (t-part k) (t-let k)
+     (t-let-field k) (t-fn k) (t-push k) (t-push-when k)))
+
+(defn rounds [k : int acc : int] : int
+  (if (= k 0) acc (rounds (- k 1) (+ acc (round k)))))
+
+(defn main [] : int
+  (println (rounds 200 0))
+  0)

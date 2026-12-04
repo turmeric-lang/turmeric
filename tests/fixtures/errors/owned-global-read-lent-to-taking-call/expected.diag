@@ -1,0 +1,2 @@
+owned-global-read-lent-to-taking-call/input.tur:11:15: error [TUR-E0720]
+this read of a global's element is lent to a call that may take an element out of that global

@@ -1,0 +1,11 @@
+;; owned-containers-plan P7: a read held out of a nested element across a
+;; call handed that element's Vec, which replaces the element read.
+(defn setin [vs : (Vec (Vec int))] : int (do (vec-set! vs 0 (vec-of 9)) 0))
+
+(defn run [k : int] : int
+  (let [o (vec-of (vec-of (vec-of 1 2)))]
+    (let [x (vec-get (vec-get o 0) 0)]
+      (setin (vec-get o 0))
+      (vec-len x))))
+
+(defn main [] : int (do (println (run 1)) 0))

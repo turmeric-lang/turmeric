@@ -1,0 +1,11 @@
+;; owned-containers-plan P7: a read of a global's element lent to a call, with
+;; a later argument that takes an element out of the global (here through a
+;; call): the take runs after the read and may free it.
+(def ^mut G (vec-of (vec-of 1 2) (vec-of 3 4 5)))
+
+(defn pop-g [] : int (do (vec-pop! G) 0))
+(defn use2 [x : (Vec int) n : int] : int (+ (vec-len x) n))
+
+(defn main [] : int
+  (println (use2 (vec-get G 1) (pop-g)))
+  0)

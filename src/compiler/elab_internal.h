@@ -1052,6 +1052,12 @@ typedef struct Elab {
      * once every fact is final (elab_owned_resolve_deferred_reads). */
     void *owned_reinfer_pending;
     void *owned_r2_pending;
+    /* P7: reads of a global place's element held in a `let`, checked
+     * against takes once every callee's facts are final. */
+    void *owned_place_reads;
+    /* P5/P7: calls to check against their callee's owned_held_* facts (a
+     * callback or a global handed beside a container the callee reads). */
+    void *owned_held_calls;
     struct AdtMaskPending     *adt_mask_pending_fns;
     uint64_t          borrow_clock;
     uint64_t         *borrow_loop_marks;

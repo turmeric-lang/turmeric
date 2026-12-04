@@ -1,0 +1,40 @@
+;; owned-containers-plan P5/P7: callbacks handed beside a container whose
+;; element the callee holds or lends a read of, that leave its elements be:
+;; one that reads the container, one that replaces an element of another
+;; container, one that captures nothing owning, one lent the element itself,
+;; and a global lent while the callee takes out of a different global.
+;; Each is accepted (and freed: run with leak checking).
+(def ^mut G (vec-of (vec-of 1 2)))
+(def ^mut H (vec-of (vec-of 1 2) (vec-of 3)))
+
+(defn run [vs : (Vec (Vec int)) f : (fn [] int)] : int
+  (let [x (vec-get vs 0)]
+    (+ (f) (vec-len x))))
+
+(defn app [vs : (Vec (Vec int)) f : (fn [^borrow (Vec int)] int)] : int
+  (f (vec-get vs 0)))
+
+(defn take-h [] : int (vec-len (vec-pop! H)))
+
+(defn run-g [vs : (Vec (Vec int))] : int
+  (let [x (vec-get vs 0)]
+    (+ (take-h) (vec-len x))))
+
+(defn go [k : int] : int
+  (let [v (vec-of (vec-of 1 2))
+        w (vec-of (vec-of 5))]
+    (+ (run v (fn [] : int (vec-len (vec-get v 0))))
+       (run v (fn [] : int (do (vec-set! w 0 (vec-of 9 9)) (vec-len (vec-get w 0)))))
+       (run v (fn [] : int k))
+       (app v (fn [^borrow x : (Vec int)] : int (+ k (vec-len x)))))))
+
+(defn main [] : int
+  (let [^mut i   0
+        ^mut acc 0]
+    (while (< i 100)
+      (set! acc (+ acc (go i)))
+      (set! i (+ i 1)))
+    (println acc)
+    (println (run-g G))
+    (println (vec-len H)))
+  0)

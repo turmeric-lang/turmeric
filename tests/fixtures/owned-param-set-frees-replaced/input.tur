@@ -1,0 +1,69 @@
+;; Under --enable=owned-containers a container owns its elements whoever
+;; owns the container, so a `vec-set!`, `vec-drop-last!`, `mutmap-set!` or
+;; `mutmap-delete!` through a parameter -- the caller's container, lent --
+;; frees what it replaces or removes, as one through a local does.  The
+;; caller's read held across such a call is refused (see
+;; errors/owned-struct-param-set-under-held-read).
+
+(defstruct Box [xs : (Vec (Vec int)) n : int])
+
+;; A Vec parameter.
+(defn set-first [a : (Vec (Vec int)) n : int] : int
+  (vec-set! a 0 (vec-of n n))
+  (vec-len (vec-get a 0)))
+
+;; A let alias of one, and a lambda that captures one.
+(defn set-via-alias [a : (Vec (Vec int))] : int
+  (let [b a]
+    (vec-set! b 0 (vec-of 7 8 9))
+    (vec-len (vec-get b 0))))
+
+(defn set-via-lambda [a : (Vec (Vec int))] : int
+  (let [g (fn [] : int (do (vec-set! a 0 (vec-of 1)) 0))]
+    (g)
+    (vec-len (vec-get a 0))))
+
+;; The last element removed.
+(defn trim [a : (Vec (Vec int))] : int
+  (vec-drop-last! a)
+  (vec-len a))
+
+;; A struct parameter's container field.
+(defn set-field [s : Box] : int
+  (vec-set! (.xs s) 0 (vec-of 4 5))
+  (vec-len (vec-get (.xs s) 0)))
+
+;; A Vec of closures.
+(defn set-callback [a : (Vec (fn [] int)) k : int] : int
+  (vec-set! a 0 (fn [] : int (+ k 1)))
+  ((vec-get a 0)))
+
+;; A MutableMap's value replaced and another deleted.
+(defn put [m : (MutableMap int (Vec int)) k : int n : int] : int
+  (mutmap-set! m k k (vec-of n n n))
+  (mutmap-delete! m 99 99)
+  (mutmap-len m))
+
+(defn main [] : int
+  (let [^mut i   0
+        ^mut acc 0]
+    (while (< i 10)
+      (let [v (vec-of (vec-of 1 2) (vec-of 3))
+            w (vec-of (vec-of 1 2 3))
+            b (Box (vec-of (vec-of 1 2 3)) 1)
+            z i
+            c (vec-new)
+            m (mutmap-new)]
+        (vec-push! c (fn [] : int z))
+        (mutmap-set! m 1 1 (vec-of 1))
+        (mutmap-set! m 99 99 (vec-of 5 6 7))
+        (set! acc (+ acc (set-first v 2)))
+        (set! acc (+ acc (set-via-alias w)))
+        (set! acc (+ acc (set-via-lambda w)))
+        (set! acc (+ acc (trim v)))
+        (set! acc (+ acc (set-field b)))
+        (set! acc (+ acc (set-callback c i)))
+        (set! acc (+ acc (put m 1 4))))
+      (set! i (+ i 1)))
+    (println acc))
+  0)

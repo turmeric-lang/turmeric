@@ -1180,6 +1180,43 @@ struct Binding {
     uint8_t             owned_rebuild_param;
     bool                owned_sets_known;
     uint64_t            owned_sets_places;
+    /* owned-containers-plan P7: the places a call of it may take an element
+     * out of (vec-pop!, vec-remove!, vec-replace!, mutmap-take! on the
+     * global, or the global handed to a parameter that may), bit id & 63,
+     * known with owned_sets_known.  A read of the global's element held
+     * across such a call would outlive what the taker frees. */
+    uint64_t            owned_takes_places;
+    /* ...and the parameters (bit i) it calls, or hands to a parameter of a
+     * callee that calls it: a call site adds what the function value it
+     * passes there may take (a lambda's body, a function's own set). */
+    uint32_t            owned_takes_callp;
+    /* ...and the parameters (bit i) from which its body may drop, take,
+     * replace or free something reachable -- the parameter's own elements, a
+     * container field's, a nested element's, itself or through a callee
+     * (ov_deep_drops).  A caller holding a read of an element of a container
+     * it cannot name -- a field of a local, a nested element -- counts a call
+     * that hands such a parameter anything that may reach that container. */
+    uint32_t            owned_deep_drops_mask;
+    /* owned-containers-plan P5/P7: while this function holds (or lends) a
+     * read of an element of a container parameter (owned_held_readp, a
+     * mask), it calls function parameters (owned_held_callp) and may take
+     * elements out of global places (owned_held_takes, bit id & 63).  Its
+     * body cannot see what a caller hands it there, so a caller that passes
+     * a function value that drops through the container, or a global it
+     * takes from, is refused (TUR-E0720).  Set by R2; a wrapper inherits a
+     * callee's through its own parameters. */
+    uint32_t            owned_held_readp;
+    uint32_t            owned_held_callp;
+    uint64_t            owned_held_takes;
+    /* ...and while it holds a read of an element of a container parameter
+     * (owned_held_dreadp) or of a global it names (owned_held_gread, bit id
+     * & 63), it may drop, replace or take an element through these other
+     * parameters (owned_held_dropp).  A caller handing it one container for
+     * both, `(f v v)`, or that global for the second, frees the element
+     * under the read: refused at the call. */
+    uint32_t            owned_held_dreadp;
+    uint32_t            owned_held_dropp;
+    uint64_t            owned_held_gread;
     /* owned-containers-plan P4: this generic function hands a container's
      * element of type-variable type to a `^own` slot -- it copies an element
      * from one owner into another.  Harmless for a scalar `A`; for an owning

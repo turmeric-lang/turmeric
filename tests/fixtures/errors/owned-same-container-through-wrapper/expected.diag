@@ -1,0 +1,2 @@
+owned-same-container-through-wrapper/input.tur:16:20: error [TUR-E0720]
+this container is also handed to `w2` as an earlier or later argument

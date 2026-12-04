@@ -743,6 +743,7 @@
   :void
   ```c
   struct { void *hamt; } *map = (void*)(intptr_t)m;
+  if (!map) return;  /* the nothing a take found (vec-pop! of an empty Vec) */
   /* Deep-free: release the backing HAMT before the wrapper.  tur_hamt_free is
    * refcount-safe under structural sharing (it decrements each node's ref_count
    * and frees only at zero, so nodes shared with a still-live sibling map

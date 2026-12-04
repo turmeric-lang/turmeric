@@ -1,0 +1,2 @@
+owned-field-read-held-across-callee-pop/input.tur:12:16: error [TUR-E0720]
+x borrows a container's element, so it cannot be used after its container dropped or replaced an element

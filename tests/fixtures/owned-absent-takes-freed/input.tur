@@ -1,0 +1,44 @@
+;; owned-containers-plan P5/P7: a take that finds nothing -- vec-pop! of an
+;; empty Vec, mutmap-take! of a missing key -- hands back an empty handle.
+;; A discarded or let-bound take is freed now, so the free of an element
+;; that owns a container (a Map, a Set, a Vec of Vecs, a MutableMap's Map
+;; value) must allow for it: it crashed in vec-free-o on that empty handle
+;; before.  Run with leak checking: the elements a take did find are freed.
+(defn f [k : int] : int
+  (let [vv (:: (vec-new) (Vec (Map int int)))
+        ss (:: (vec-new) (Vec (Set int)))
+        nn (:: (vec-new) (Vec (Vec (Vec int))))
+        mm (:: (mutmap-new) (MutableMap int (Map int int)))]
+    (vec-push! vv #map{1 2})
+    (vec-pop! vv)
+    (vec-pop! vv)
+    (vec-pop! ss)
+    (let [s (vec-pop! ss)] 0)
+    (vec-pop! nn)
+    (vec-push! nn (vec-of (vec-of 1 2)))
+    (vec-pop! nn)
+    (vec-pop! nn)
+    (mutmap-take! mm 3 3)
+    (mutmap-set! mm 3 3 #map{5 6})
+    (let [t (mutmap-take! mm 3 3)
+          u (mutmap-take! mm 3 3)]
+      0)
+    (+ k (vec-len vv) (mutmap-len mm))))
+
+(defn g [k : int] : int
+  (let [m (:: (mutmap-new) (MutableMap int (Vec int)))
+        v (:: (vec-new) (Vec (Vec int)))]
+    (mutmap-set! m 1 1 (vec-of 1 2))
+    (mutmap-take! m 7 7)
+    (vec-pop! v)
+    (let [x (mutmap-take! m 7 7)] 0)
+    (+ k (mutmap-len m))))
+
+(defn main [] : int
+  (let [^mut i   0
+        ^mut acc 0]
+    (while (< i 200)
+      (set! acc (+ acc (f i) (g 0)))
+      (set! i (+ i 1)))
+    (println acc))
+  0)

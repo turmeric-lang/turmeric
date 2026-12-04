@@ -6854,8 +6854,8 @@ static void __tur_fatbox_keep(void *__e) { (void)__e; }
 #endif
 TUR_FATBOX_DECL(__tur_fatbox_0);
 TUR_FATBOX_DECL(__tur_fatbox_1);
-static const tur_site_t __tur_site_114 = { "vec.tur", 672 };
-static const tur_site_t __tur_site_116 = { "vec.tur", 672 };
+static const tur_site_t __tur_site_114 = { "vec.tur", 673 };
+static const tur_site_t __tur_site_116 = { "vec.tur", 673 };
 typedef int64_t (*tur_thunk_int64_t_int64_t_t)(void *, int64_t);
 #if defined(__GNUC__) && !defined(__clang__)
 #define TUR_ANY_DROP_ATTR __attribute__((noinline, noclone))
@@ -8823,6 +8823,7 @@ static int64_t map_hycount(int64_t m) {
 
 static void map_hyfree(int64_t m) {
         struct { void *hamt; } *map = (void*)(intptr_t)m;
+  if (!map) return;  /* the nothing a take found (vec-pop! of an empty Vec) */
   /* Deep-free: release the backing HAMT before the wrapper.  tur_hamt_free is
    * refcount-safe under structural sharing (it decrements each node's ref_count
    * and frees only at zero, so nodes shared with a still-live sibling map

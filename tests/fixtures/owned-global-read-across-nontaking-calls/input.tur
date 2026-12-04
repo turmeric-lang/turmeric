@@ -1,0 +1,62 @@
+;; owned-containers-plan P7: a read of a global's element held across code
+;; that takes nothing out of the global stands: a higher-order call whose
+;; function takes nothing, a `vec-set!` and a `vec-push!` of the global
+;; (parked while the read is counted), a MutableMap's `mutmap-set!`, a take
+;; of another global, and a take after the read's last use.
+(def ^mut G (vec-of (vec-of 1 2) (vec-of 3)))
+(def ^mut H (vec-of (vec-of 4) (vec-of 5)))
+(def ^mut M (:: (mutmap-new) (MutableMap int (Vec int))))
+
+(defn app [f : (fn [int] int) n : int] : int (f n))
+(defn twice [f : (fn [int] int)] : int (+ (app f 1) (app f 2)))
+(defn pop-h [] : int (do (vec-pop! H) 0))
+(defn pop-g [] : int (do (vec-pop! G) 0))
+
+(defn via-lambda [] : int
+  (let [x (vec-get G 0)]
+    (twice (fn [k : int] : int (+ k 1)))
+    (vec-len x)))
+
+(defn via-set [] : int
+  (let [x (vec-get G 0)]
+    (vec-set! G 1 (vec-of 7 7 7))
+    (vec-len x)))
+
+(defn via-push [] : int
+  (let [x (vec-get G 0)]
+    (vec-push! G (vec-of 9))
+    (vec-len x)))
+
+(defn via-map-set [] : int
+  (let [x (mutmap-get M 1 1)]
+    (mutmap-set! M 2 2 (vec-of 5))
+    (mutmap-set! M 1 1 (vec-of 6 6 6))
+    (vec-len x)))
+
+(defn via-other [] : int
+  (let [x (vec-get G 0)]
+    (pop-h)
+    (app (fn [k : int] : int (+ k (pop-h))) 1)
+    (vec-len x)))
+
+(defn after-use [] : int
+  (let [x (vec-get G 0)
+        n (vec-len x)]
+    (pop-g)
+    n))
+
+(defn main [] : int
+  (println (via-lambda))
+  (println (via-set))
+  (println (via-push))
+  (println (vec-len G))
+  (mutmap-set! M 1 1 (vec-of 1 2))
+  (println (via-map-set))
+  (println (vec-len (mutmap-get M 1 1)))
+  (vec-push! H (vec-of 6))
+  (vec-push! H (vec-of 6))
+  (println (via-other))
+  (println (vec-len H))
+  (println (after-use))
+  (println (vec-len G))
+  0)

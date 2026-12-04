@@ -1,0 +1,2 @@
+owned-global-named-and-param-taken/input.tur:11:37: error [TUR-E0720]
+this global is handed to `f`, which may drop, replace or take an element through this parameter

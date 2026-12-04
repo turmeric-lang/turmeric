@@ -3116,12 +3116,159 @@ Each phase lands with a leak-checked fixture for what it frees and an
        false TUR-E0720 there alone (`ov_macro_value` stops at a hoisted field
        read). Fixtures `owned-element-part-reads`,
        `errors/owned-element-part-held-across-set`.
-       Still open, leaking as at 68ebdaf5: a `vec-set!` through a Vec
-       *parameter* does not free the element it replaces (112 B a call); a
-       local Vec's does. The caller already refuses a read of the Vec held
-       across the call, but `(g (vec-get vs 0) vs)` hands the callee an
-       element and its container at once, so freeing there needs that call
-       refused first.
+       A `vec-set!` through a Vec *parameter*, which leaked the element it
+       replaced as at 68ebdaf5 (112 B a call), frees it since 2026-12-04
+       (below, "Two parameters bound to one container").
+     - **What a `do` discards, and takes** (2026-12-04, P5/P7). A fresh
+       owning value that a `do`, a `while` body or a branch of either
+       discards -- `(do (mk0 1) 0)`, `(do (vec-of k 1) k)`, `(vec-pop! vv)`
+       as a statement -- is bound where it falls and freed there
+       (`ov_free_discarded`); it leaked before. A take of a container's
+       element, `(vec-remove! vv 0)`, is a fresh value: a `let` of it drops
+       it, a lending callee's argument is freed after the call, a read
+       through it frees the rest, and a function that returns one is a fresh
+       source (`ov_rb_tail`, `ov_struct_whole_fresh`). Pushing one, `(vec-push!
+       g (vec-remove! vv 0))` or `(vec-push! g (.tag (vec-remove! vs 0)))`,
+       was a false TUR-E0719. Fixture `owned-discarded-fresh-values` (268800
+       B in 9600 allocations leaked at ff798fcd with its pushes left out,
+       which it refused).
+     - **A global's element held across a take** (2026-12-04, P7). A read
+       straight out of a global's container is counted for its `let`'s
+       scope, which parks the global's `set!` and its discards -- but a take
+       hands the element to the taker, which frees it (now more than ever,
+       above). So `(let [x (vec-get G 0)] (vec-pop! G) (vec-len x))` read
+       freed memory once takes were freed, and with a `let` of the pop in a
+       callee, `(let [y (vec-pop! G)] ..)`, it already did at ff798fcd (a
+       struct element). Each function now records the global places it may
+       take from (`owned_takes_places`: a take on the global, a struct
+       place's container field or a `let` alias of either, the global handed
+       to a parameter that may take, and its callees'), and the parameters it
+       calls (`owned_takes_callp`), so that a call site adds what the function
+       value it passes there takes -- `(vec-each xs (fn ..))` takes what the
+       lambda's body does, nothing for most. A held read used after a take,
+       or after a call that may take, from its global is TUR-E0720, checked
+       once every callee's facts are final, so a taker defined after its
+       caller is seen (`elab_owned_resolve_deferred_reads`). A call through a
+       function value the function cannot see into (a parameter of its own,
+       a closure read out of a container) is taken to take. A Vec or
+       MutableMap global only: a persistent Map or Set has no take. Fixtures
+       `owned-global-read-across-nontaking-calls`,
+       `errors/owned-global-read-held-across-take`,
+       `errors/owned-global-read-held-across-taking-call`,
+       `errors/owned-global-read-held-across-taking-lambda`,
+       `errors/owned-global-map-read-held-across-take`.
+     - **A read lent to a call, and the rest of the call** (2026-12-04, P7).
+       A read passed to a lending callee borrows its element until the call
+       returns, and the call's later arguments run after the read. Only a
+       call *head*, `((vec-get c i) args...)`, was checked against its
+       arguments; now every lent read is (`ov_lent_read_ok`): a later
+       argument may not drop or replace one of the read's container's
+       elements -- `(use2 (vec-get v 1) (do (vec-set! v 1 ..) 0))` read the
+       freed element at ff798fcd -- nor, for a global, take one (`(use2
+       (vec-get G 1) (pop-g))`); and the call itself, run while the read is
+       lent, may not drop one through the container handed to it beside the
+       read, `(h (vec-get v 1) v)` with `h` popping `v`, nor take one out of
+       the global the read came from (the callee's `owned_takes_places`).
+       The last three leaked at ff798fcd and read freed memory once takes
+       were freed. Fixtures `errors/owned-read-arg-before-replacing-arg`,
+       `errors/owned-global-read-arg-before-taking-arg`,
+       `errors/owned-read-lent-beside-its-container`,
+       `errors/owned-global-read-lent-to-taking-call`.
+     - **A take that finds nothing** (2026-12-04, P5). `(vec-pop! v)` of an
+       empty Vec and `(mutmap-take! ..)` of a missing key hand back a NULL
+       handle, and a discarded or `let`-bound take is freed now (above), so
+       the free of a container element type read through NULL. The owning
+       frees (`vec-free-o`, `mutmap-free-o`, `map-free`, `set-free`) return
+       on NULL. Fixture `owned-absent-takes-freed`.
+     - **A read held across a call that drops deeper** (2026-12-04, P5/P7).
+       R2 knew what a callee drops only of a container handed to it
+       directly (`owned_vec_keeps_elems_mask`). A read out of a container
+       that is not a binding -- a field of a struct local, `(vec-get (.xs
+       s) 0)`, or an element, `(vec-get (vec-get o 0) 0)` -- counted only
+       explicit drop ops between it and its last use, so a callee handed
+       the struct, the field or the outer Vec could pop the element under
+       it: `(popper (.xs s))`, `(popf s)`, `(popin o)` read freed memory
+       once takes were freed. Each function now carries
+       `owned_deep_drops_mask`: parameter i may have anything reachable from
+       it dropped, taken, replaced or freed, by itself or by its callees (a
+       least fixed point; a callee whose facts are not final counts as
+       dropping, an inline-C body as dropping what it reads). Such a read is
+       TUR-E0720 when a call between it and its last use hands an argument
+       whose type reaches the container's type (`ov_type_reaches`, through
+       constructor fields and type arguments) to a parameter that deep-drops
+       (`ov_unknown_call_drops`); a reader, a recursive walk, a pop out of
+       another level is still accepted, which the blanket drop-op rule
+       refused before. Fixtures `owned-held-read-across-reaching-calls`,
+       `errors/owned-field-read-held-across-callee-pop`,
+       `errors/owned-nested-read-held-across-callee-pop`,
+       `errors/owned-struct-read-held-across-callee-pop`,
+       `errors/owned-nested-read-held-across-param-set`.
+     - **A `let`-bound lambda called while a read is held** (2026-12-04,
+       P5). `(let [f (fn [] (vec-set! v 0 ..)) x (vec-get v 0)] (f) (vec-len
+       x))` replaced the element under the read at ff798fcd. A call through
+       a lambda bound in the function, or through one that captures such a
+       lambda, now drops what the lambda's body may drop through what it
+       captures (`ov_lam_call_drops`). Fixture
+       `errors/owned-read-held-across-capturing-lambda-call`.
+       Through a closure read out of a container it leaks (168 B) as at
+       ff798fcd. A closure take a `do` discards, `(vec-pop! G)` on a Vec of
+       closures, is not freed (the running closure may be the one taken).
+     - **A callback called while a read is held** (2026-12-04, P5/P7).
+       `(defn run [vs f] (let [x (vec-get vs 0)] (f) (vec-len x)))` called
+       as `(run v (fn [] (vec-set! v 0 ..)))` freed the element under `x`;
+       `run`'s body cannot see what `f` is
+       ([owned-fn-param-call-under-held-read-uaf](../archive/owned-fn-param-call-under-held-read-uaf.md)).
+       R2 now records, per function, which function parameters it calls
+       and which global places it may take from while it holds or lends a
+       read of an element of a container parameter (`owned_held_readp`,
+       `owned_held_callp`, `owned_held_takes`); a wrapper that hands both on
+       inherits them. Once every function's facts are final
+       (`ov_held_calls_resolve`), a call that hands such a function the
+       container beside a lambda that may drop, replace or take one of its
+       elements is TUR-E0720, and so is a global handed in as the container
+       when the callee or that callback may take out of the global. The
+       second closes a use after free the freed takes above opened: a take
+       of a global lent to a reader freed the element the reader held. A
+       replace (`vec-set!`) of a lent global is parked, as before. A reader
+       callback, one that drops through another container, one lent the
+       element itself, and `vec-each`-shaped walks are accepted. Fixtures
+       `errors/owned-callback-drops-under-held-read`,
+       `errors/owned-callback-drops-under-lent-read`,
+       `errors/owned-callback-drops-through-wrapper`,
+       `errors/owned-global-lent-taken-by-callee`,
+       `errors/owned-global-lent-beside-taking-callback`,
+       `owned-callbacks-beside-read-containers`.
+       A `let` rename of the container parameter, `(let [ws vs x (vec-get
+       ws 0)] (f) ..)`, is followed (below). Still open, leaking (168 B,
+       80 B) rather than freeing under the read: a callback reached through
+       a struct field, `((.f h))`, and a local lambda that takes a callback
+       (it carries no facts) -- the lambda's `vec-set!` frees nothing there.
+     - **Two parameters bound to one container, and a drop through a
+       parameter** (2026-12-04, P5/P7). `(defn f [a b] (let [x (vec-get a
+       0)] (vec-set! b 0 ..) (vec-len x)))` is sound for two containers and
+       a use after free for `(f v v)`; `f`'s body cannot tell. Nor can it
+       when it reads a global by name and is handed that global to drop
+       through. R2 now records, per function, the parameters whose element
+       it holds a read of across a drop through another parameter, the
+       global places it so reads by name, and the parameters it drops
+       through (`owned_held_dreadp`, `owned_held_gread`, `owned_held_dropp`;
+       a wrapper that hands its parameters on inherits them). A call that
+       binds two such parameters to one container -- the same local, a `let`
+       rename of it, a field path over it -- or hands a dropped-through
+       parameter a global the callee reads by name, is TUR-E0720. With both
+       holes closed, a `vec-set!`, `vec-drop-last!`, `mutmap-set!` or
+       `mutmap-delete!` through a container parameter, a `let` alias of one,
+       or a by-value struct parameter's container field frees what it
+       replaces or removes, as a local's does (`ov_param_elem_patch`); the
+       container stays its caller's, so an explicit free of it is not
+       patched. Fixtures `owned-params-distinct-containers`,
+       `owned-param-set-frees-replaced` (4160 B in 150 allocations leaked
+       before),
+       `errors/owned-same-container-two-params`,
+       `errors/owned-same-container-lent-read`,
+       `errors/owned-same-container-through-wrapper`,
+       `errors/owned-global-named-and-param-taken`,
+       `errors/owned-struct-param-set-under-held-read`.
      - **Cycles under the interpreter** (2026-12-04). The owned facts of a
        function that calls one defined after it are inferred again once that
        one's are (`elab_owned_reinfer_forward`); that second pass was off

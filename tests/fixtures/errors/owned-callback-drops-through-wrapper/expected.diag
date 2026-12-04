@@ -1,0 +1,2 @@
+owned-callback-drops-through-wrapper/input.tur:14:13: error [TUR-E0720]
+this function value may drop, replace or take an element of the container passed beside it

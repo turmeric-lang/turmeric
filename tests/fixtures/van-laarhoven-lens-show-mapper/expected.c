@@ -6851,8 +6851,8 @@ static int64_t __tur_adapt0_const_char___int64_t_as_int64_t_int64_t(void *__e, i
     const char * r = ((const char * (*)(void *, int64_t))(intptr_t)((int64_t *)__e)[0])(__e, a0);
     return (int64_t)(intptr_t)(r);
 }
-static const tur_site_t __tur_site_135 = { "vec.tur", 672 };
-static const tur_site_t __tur_site_137 = { "vec.tur", 672 };
+static const tur_site_t __tur_site_135 = { "vec.tur", 673 };
+static const tur_site_t __tur_site_137 = { "vec.tur", 673 };
 typedef int64_t (*tur_thunk_int64_t_int64_t_t)(void *, int64_t);
 static int64_t __tur_bare2word_int64_t_bool(void *__e, int64_t a0) {
     bool p0 = (bool)a0;
