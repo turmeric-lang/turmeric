@@ -1276,6 +1276,99 @@ jobs:
           path: ${{ github.workspace }}/.ccache
           key: ccache-nojit-${{ runner.os }}-${{ github.sha }}
 
+  # Build against an older glibc.  Every other Linux job runs on
+  # `ubuntu-latest`, so a source that leans on something only a newer glibc
+  # declares without a feature macro builds green here and fails for whoever
+  # builds on an older distribution.  v0.73.0 shipped one: `RTLD_DEFAULT`, which
+  # glibc before 2.36 puts behind `_GNU_SOURCE`, in the two JIT sources.  It
+  # was found by turmeric-godot, whose Linux legs build `libturi.a` on 22.04
+  # so its extension loads on an older glibc
+  # (docs/archive/linux-glibc-baseline-untested-in-ci.md).
+  #
+  # The failure this catches is a compile error, so the job builds every
+  # target with the default options and stops at a smoke test: the suites
+  # already run on `ubuntu-latest`.  The smoke test compiles one program, which
+  # puts the EMITTED preamble through the older headers too -- the half of the
+  # C that the build of `tur` itself never compiles -- and runs one under the
+  # JIT, whose c2mir reads those headers itself.
+  #
+  # ubuntu-22.04 is glibc 2.35, and the "which glibc" step fails the job if
+  # that stops being true: an image label that moves to a newer release would
+  # otherwise leave this a second copy of the ubuntu-latest build.  When 22.04
+  # is retired from the hosted runners, move to a container with a pinned
+  # glibc rather than to the next image.
+  glibc-baseline:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    name: Older glibc build (ubuntu-22.04, glibc 2.35)
+    runs-on: ubuntu-22.04
+    # A cold build is a few minutes; 30 is a diagnostic, not a budget.
+    timeout-minutes: 30
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 500M
+      CCACHE_NOHASHDIR: "1"
+      CCACHE_BASEDIR: ${{ github.workspace }}
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Which glibc
+        run: |
+          v=$(getconf GNU_LIBC_VERSION)
+          echo "$v"; cc --version | head -1; cmake --version | head -1
+          case "$v" in
+            "glibc 2.35") ;;
+            *)
+              echo "::error::this runner has '$v', not glibc 2.35 -- the job no longer tests the baseline it is named for."
+              exit 1 ;;
+          esac
+
+      - name: Install dependencies
+        run: |
+          # Drop the runner image's Google Chrome apt source and retry the
+          # update once -- see the `test` job's dependency step for why.
+          sudo rm -f /etc/apt/sources.list.d/google-chrome*
+          sudo apt-get update || { sleep 20; sudo apt-get update; }
+          sudo apt-get install -y libedit-dev ccache
+
+      - name: Restore ccache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ github.workspace }}/.ccache
+          key: ccache-glibc-baseline-${{ runner.os }}-${{ github.sha }}
+          restore-keys: |
+            ccache-glibc-baseline-${{ runner.os }}-
+
+      # Release with the default options: what someone building turmeric from
+      # source on this distribution runs, and what turmeric-godot links.
+      - name: Configure (Release, default options)
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DCMAKE_C_COMPILER_LAUNCHER=ccache
+
+      # ALL targets: libturi.a is the one a downstream embedder builds, and
+      # `--target tur` does not produce it.
+      - name: Build
+        run: cmake --build build -j
+
+      - name: Smoke test (compiled and JIT)
+        run: |
+          ./build/tur --version
+          test -f build/src/libturi.a
+          printf '(defn main [] : int (do (println (+ 40 2)) 0))\n' > /tmp/glibc-probe.tur
+          out=$(perl -e 'alarm 120; exec @ARGV' ./build/tur run /tmp/glibc-probe.tur)
+          echo "compiled: $out"
+          [ "$out" = 42 ]
+          out=$(perl -e 'alarm 120; exec @ARGV' ./build/tur jit /tmp/glibc-probe.tur)
+          echo "jit: $out"
+          [ "$out" = 42 ]
+
+      - name: Save ccache
+        if: always()
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ github.workspace }}/.ccache
+          key: ccache-glibc-baseline-${{ runner.os }}-${{ github.sha }}
+
   # cc-path-preamble-split-plan: run the corpus with the WHOLE preamble.
   #
   # This job used to be `split`, running the suite under TUR_RUNTIME=split when

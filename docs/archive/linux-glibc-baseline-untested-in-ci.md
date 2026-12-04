@@ -6,6 +6,27 @@ without a feature macro therefore builds green here and fails for anyone on an
 older distribution. One such case shipped in `v0.73.0`; it is fixed, but the
 gap that let it through is not.
 
+**Status: RESOLVED 2026-12-04.** CI has a `glibc-baseline` job ("Older glibc
+build", `.github/workflows/ci.yml`) on `ubuntu-22.04`, glibc 2.35. It builds
+every target in Release with the default options, then compiles and runs one
+program and runs one under the JIT, so the emitted preamble and c2mir's read
+of the system headers go through the older glibc too. It runs no suite. Its
+first step fails the job if the runner's glibc is not 2.35, so an image label
+that moves cannot quietly turn it into a second `ubuntu-latest` build.
+
+Checked before it landed, on a glibc 2.39 machine with Ubuntu 22.04's
+`libc6-dev` 2.35 headers put in front of the host's: the tree builds with
+`-Werror`, and with those headers bound over `/usr/include` the compiled
+program and the JIT one both print their answer. The same headers refuse the
+instance below once `_GNU_SOURCE` is taken out, so the check has teeth. That
+was gcc 13 against older headers; gcc 11, the compiler `ubuntu-22.04` ships,
+is first exercised by the job itself.
+
+**Left open, as a decision and not a defect:** what the oldest supported glibc
+is. The release tarballs are still built on `ubuntu-latest` and carry that
+glibc's symbol versions, so a tarball does not run on 22.04 even though the
+source now provably builds there.
+
 **Severity:** Low. It bites downstream builders, not users of the release
 tarballs, and each instance is a one-line fix once seen.
 
