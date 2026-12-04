@@ -5868,6 +5868,43 @@ static int cmake_major_version(void) {
     return cached;
 }
 
+/* How many jobs `cmake --build` gets: the `--parallel <n>` to pass, or 0 to
+ * pass none and leave the choice to CMake.
+ *
+ * With no argument CMake's default generator on Linux and macOS (Unix
+ * Makefiles) compiles one file at a time however many cores there are: a cold
+ * fetch of Manifold, Clipper2 and oneTBB took 3 min 44 s on four cores and
+ * 1 min 5 s with four jobs (docs/archive/tur-fetch-builds-cmake-deps-serially.md).
+ *
+ * The number is always given.  A bare `--parallel` becomes `make -j` under
+ * that generator, which has no limit at all.
+ *
+ * Precedence: `tur fetch -j <n>` (which sets TUR_FETCH_JOBS, so the builds
+ * `tur build` and `tur run` start read it too), then CMake's own
+ * CMAKE_BUILD_PARALLEL_LEVEL -- left for CMake to read, hence 0 -- then one
+ * job per online processor. */
+static long cmake_build_jobs(void) {
+    const char *e = getenv("TUR_FETCH_JOBS");
+    if (e && *e) {
+        char *end = NULL;
+        long n = strtol(e, &end, 10);
+        if (end && *end == '\0' && n >= 1) return n;
+        fprintf(stderr, "spice: TUR_FETCH_JOBS='%s' is not a job count; "
+                        "ignoring it\n", e);
+    }
+    e = getenv("CMAKE_BUILD_PARALLEL_LEVEL");
+    if (e && *e) return 0;
+    long n = 0;
+#ifdef _WIN32
+    /* MinGW has no sysconf(); Windows sets this for every process. */
+    e = getenv("NUMBER_OF_PROCESSORS");
+    if (e && *e) n = strtol(e, NULL, 10);
+#else
+    n = sysconf(_SC_NPROCESSORS_ONLN);
+#endif
+    return n >= 1 ? n : 1;
+}
+
 bool pkg_cmake_build(const char *project_dir,
                      const PkgManifest *manifest,
                      PkgLockFile *lock,
@@ -5937,13 +5974,35 @@ bool pkg_cmake_build(const char *project_dir,
     }
 
     /* Build */
+    long jobs = cmake_build_jobs();
     buf_init(&cmd);
     buf_puts(&cmd, "cmake --build ");
     cmake_ok = pkg_cmd_arg(&cmd, cmake_bld) && cmake_ok;
+    if (jobs > 0) buf_printf(&cmd, " --parallel %ld", jobs);
     buf_putc(&cmd, '\0');
-    fprintf(stderr, "spice: cmake build ...\n");
+    if (jobs > 1)
+        fprintf(stderr, "spice: cmake build (%ld jobs) ...\n", jobs);
+    else
+        fprintf(stderr, "spice: cmake build ...\n");
     rc = cmake_ok ? system(cmd.data) : -1;
     buf_free(&cmd);
+    if (rc != 0 && cmake_ok && jobs > 1) {
+        /* Several compilers wrote to one terminal, so the error that stopped
+         * the build is somewhere above, between the output of the jobs that
+         * were still running.  Everything that did compile is kept, so a
+         * second pass one job at a time goes straight to what failed and
+         * ends on its error. */
+        fprintf(stderr, "spice: cmake build failed (status %d); building "
+                        "again with one job, so the error is the last thing "
+                        "printed ...\n", rc);
+        buf_init(&cmd);
+        buf_puts(&cmd, "cmake --build ");
+        cmake_ok = pkg_cmd_arg(&cmd, cmake_bld) && cmake_ok;
+        buf_puts(&cmd, " --parallel 1");
+        buf_putc(&cmd, '\0');
+        rc = cmake_ok ? system(cmd.data) : -1;
+        buf_free(&cmd);
+    }
     if (rc != 0) {
         fprintf(stderr, "spice: cmake build failed (status %d)\n", rc);
         return false;
@@ -8066,6 +8125,7 @@ int cmd_pkg_fetch(int argc, char **argv) {
     bool refetch = false;
     bool frozen  = false;
     const char *script = NULL;
+    const char *jobs   = NULL;
     bool        lock_script = false;
     for (int i = 2; i < argc; i++) {
         if (strcmp(argv[i], "--update") == 0) update = true;
@@ -8074,6 +8134,30 @@ int cmd_pkg_fetch(int argc, char **argv) {
         else if (strcmp(argv[i], "--frozen") == 0) frozen = true;
         else if (strcmp(argv[i], "--script") == 0 && i + 1 < argc) script = argv[++i];
         else if (strcmp(argv[i], "--lock") == 0) lock_script = true;
+        else if (strcmp(argv[i], "-j") == 0 || strcmp(argv[i], "--jobs") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "tur fetch: %s needs a job count\n", argv[i]);
+                return 2;
+            }
+            jobs = argv[++i];
+        }
+        else if (strncmp(argv[i], "-j", 2) == 0 && argv[i][2] != '\0')
+            jobs = argv[i] + 2;
+        else if (strncmp(argv[i], "--jobs=", 7) == 0)
+            jobs = argv[i] + 7;
+    }
+    /* -j <n>: how many jobs a :cmake-deps build runs.  Through the
+     * environment, as --refetch below goes, so pkg_cmake_build needs no
+     * parameter the `tur build` / `tur run` callers would have to invent. */
+    if (jobs) {
+        char *end = NULL;
+        long n = strtol(jobs, &end, 10);
+        if (!*jobs || !end || *end != '\0' || n < 1) {
+            fprintf(stderr, "tur fetch: -j takes a job count of 1 or more, "
+                            "not '%s'\n", jobs);
+            return 2;
+        }
+        setenv("TUR_FETCH_JOBS", jobs, 1);
     }
     /* script-spice-deps-plan SD4: a script's header, not a project. */
     if (script) {

@@ -1031,7 +1031,7 @@ static const DrvCommand COMMANDS[] = {
       "  tur add-cmake <url> [--ref <tag>] add a C/CMake dependency\n" },
     { "fetch", cmd_pkg_fetch, DRV_CMD_PACKAGE,
       "download or update declared spices",
-      "  tur fetch [--update|--frozen|--dry-run|--refetch]  download/update spices (--frozen: fail if tur.lock would change; --refetch bypasses system pkgs)\n"
+      "  tur fetch [--update|--frozen|--dry-run|--refetch] [-j <n>]  download/update spices (--frozen: fail if tur.lock would change; --refetch bypasses system pkgs; -j: jobs for a :cmake-deps build, default one per core)\n"
       "  tur fetch --script <f> [--update] [--lock]  fetch a script header's spices (--lock: write <f>.lock)\n" },
     { "audit", cmd_pkg_audit, DRV_CMD_PACKAGE,
       "list every origin the build fetches code from",

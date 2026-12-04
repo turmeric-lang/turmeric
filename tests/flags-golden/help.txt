@@ -43,7 +43,7 @@ package management (Spice, Phase PKG-1):
   tur add --workspace <name>        assert a workspace sibling (no manifest entry)
   tur add --script <f> <url> --ref <r>  add a spice to a script's defscript header
   tur add-cmake <url> [--ref <tag>] add a C/CMake dependency
-  tur fetch [--update|--frozen|--dry-run|--refetch]  download/update spices (--frozen: fail if tur.lock would change; --refetch bypasses system pkgs)
+  tur fetch [--update|--frozen|--dry-run|--refetch] [-j <n>]  download/update spices (--frozen: fail if tur.lock would change; --refetch bypasses system pkgs; -j: jobs for a :cmake-deps build, default one per core)
   tur fetch --script <f> [--update] [--lock]  fetch a script header's spices (--lock: write <f>.lock)
   tur audit                         list every origin the build fetches code from
   tur emit-cmake [--output-dir <d>] generate CMakeLists.txt + config for CMake consumers

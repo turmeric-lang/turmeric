@@ -90,7 +90,7 @@ _tur() {
                         $(compgen -d -- "$cur") )
             ;;
         fetch)
-            COMPREPLY=( $(compgen -W "--update --dry-run --refetch" -- "$cur") )
+            COMPREPLY=( $(compgen -W "--update --dry-run --refetch --frozen --jobs" -- "$cur") )
             ;;
         install|uninstall|upgrade)
             COMPREPLY=( $(compgen -W "--path --all" -- "$cur")
