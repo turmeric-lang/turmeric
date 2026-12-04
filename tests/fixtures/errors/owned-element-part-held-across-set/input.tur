@@ -1,0 +1,16 @@
+;; owned-containers-plan P7: a copy of an element's inline part shares the
+;; part's containers with the element, so it borrows the element as a
+;; container field of it does -- a `vec-set!` while it is live frees them
+;; under the copy (a heap use after free before this was refused).
+(defstruct Inner [ys : (Vec int)])
+(defstruct Outer [inn : Inner tag : (Vec int)])
+
+(defn mk0 [k : int] : Outer (Outer (Inner (vec-of k 2 3)) (vec-of 1)))
+
+(defn main [] : int
+  (let [vs (vec-new)]
+    (vec-push! vs (mk0 4))
+    (let [i (.inn (vec-get vs 0))]
+      (vec-set! vs 0 (mk0 9))
+      (println (vec-len (.ys i)))))
+  0)

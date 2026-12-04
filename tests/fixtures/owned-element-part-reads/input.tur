@@ -1,0 +1,40 @@
+;; owned-containers-plan P7: an inline part of a Vec's element, read as a
+;; value -- `(.inn (vec-get vs i))`, through a `^borrow` getter `(binn ..)`
+;; or a by-value one `(inn-of ..)` -- borrows the element, as a container
+;; field of it does: lent, bound and read here, and the Vec still frees
+;; every element whole.  A `vec-set!` after the borrow's last use frees the
+;; element it replaces.
+
+(defstruct Inner [ys : (Vec int)])
+(defstruct Outer [inn : Inner tag : (Vec int)])
+
+(defn mk0 [k : int] : Outer (Outer (Inner (vec-of k 2 3)) (vec-of 1)))
+(defn inn-of [o : Outer] : Inner (.inn o))
+(defn binn [^borrow o : Outer] : Inner (.inn o))
+(defn ilen [^borrow i : Inner] : int (vec-len (.ys i)))
+
+(defn reads [vs : (Vec Outer)] : int
+  (let [a (ilen (.inn (vec-get vs 0)))
+        b (ilen (binn (vec-get vs 0)))
+        c (ilen (inn-of (vec-get vs 0)))
+        d (vec-len (.ys (binn (vec-get vs 0))))
+        e (let [i (.inn (vec-get vs 0))] (vec-get (.ys i) 0))
+        f (let [i (binn (vec-get vs 0))] (ilen i))]
+    (+ a (+ b (+ c (+ d (+ e f)))))))
+
+(defn round [k : int] : int
+  (let [vs (vec-new)]
+    (vec-push! vs (mk0 k))
+    (let [r (reads vs)
+          i (.inn (vec-get vs 0))
+          n (vec-get (.ys i) 0)]
+      (vec-set! vs 0 (mk0 (+ k 1)))
+      (+ r (+ n (vec-get (.ys (.inn (vec-get vs 0))) 0))))))
+
+(defn rounds [k : int acc : int] : int
+  (if (= k 0) acc (rounds (- k 1) (+ acc (round k)))))
+
+(defn main [] : int
+  (println (rounds 200 0))
+  (println (round 7))
+  0)

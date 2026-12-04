@@ -1,0 +1,63 @@
+;; owned-containers-plan P5: a getter of an inline part of its one
+;; parameter -- `(inn-of o)` by value, `(binn o)` over a `^borrow` one -- is
+;; the read `(.inn o)` of its argument, as a getter of a container field is
+;; (ov_part_projection_body).  Over a struct local it is that local's part
+;; (a let of it, a lend of it, a field of it), so the local still frees
+;; everything; over a fresh struct the call binds the struct and frees what
+;; the part does not take, so a binding or a push of it owns the part.  A
+;; getter of the getter, `(inn2 o)`, is the same read.  Every form runs in a
+;; loop; under the leak check none of it stays.
+
+(defstruct Inner [ys : (Vec int)])
+(defstruct Outer [inn : Inner tag : (Vec int)])
+
+(defn mk0 [k : int] : Outer (Outer (Inner (vec-of k 2 3)) (vec-of 1)))
+(defn inn-of [o : Outer] : Inner (.inn o))
+(defn inn2 [o : Outer] : Inner (inn-of o))
+(defn binn [^borrow o : Outer] : Inner (.inn o))
+(defn ilen [^borrow i : Inner] : int (vec-len (.ys i)))
+(defn ys-of [i : Inner] : (Vec int) (.ys i))
+
+;; over a struct local
+(defn local-forms [k : int acc : int] : int
+  (if (= k 0)
+    acc
+    (let [o (mk0 k)
+          i (inn-of o)
+          a (ilen i)
+          b (let [p (mk0 k)] (ilen (inn-of p)))
+          c (let [p (mk0 k) j (inn2 p)] (vec-len (.ys j)))
+          d (let [p (mk0 k)] (vec-len (ys-of (inn-of p))))
+          e (let [p (mk0 k)] (vec-get (.ys (binn p)) 0))]
+      (local-forms (- k 1) (+ acc (+ a (+ b (+ c (+ d e)))))))))
+
+;; a leaf handed out as the value beside aliases of its part, unused
+(defn ys-beside [k : int] : (Vec int)
+  (let [o (mk0 k) i (.inn o) j (binn o)] (.ys (.inn o))))
+
+;; over a fresh struct
+(defn fresh-forms [k : int keep : (Vec (Vec int)) out : (Vec Inner) acc : int] : int
+  (if (= k 0)
+    acc
+    (let [i (inn-of (mk0 k))
+          a (vec-len (.ys i))
+          b (ilen (inn-of (mk0 k)))
+          c (vec-len (.ys (inn-of (mk0 k))))
+          d (vec-len (ys-of (inn-of (mk0 k))))
+          e (vec-len (ys-of (.inn (mk0 k))))
+          f (vec-len (ys-beside k))]
+      (vec-push! keep (.ys (inn-of (mk0 k))))
+      (vec-push! keep (ys-of (inn-of (mk0 k))))
+      (vec-push! out (inn-of (mk0 k)))
+      (vec-push! out (inn2 (mk0 k)))
+      (fresh-forms (- k 1) keep out (+ acc (+ a (+ b (+ c (+ d (+ e f))))))))))
+
+(defn main [] : int
+  (println (local-forms 200 0))
+  (let [keep (vec-new) out (vec-new)]
+    (println (fresh-forms 200 keep out 0))
+    (println (vec-len keep))
+    (println (vec-len out))
+    (println (vec-get (vec-get keep 7) 0))
+    (println (ilen (vec-get out 9))))
+  0)

@@ -1,0 +1,17 @@
+;; owned-containers-plan P5: a getter of a struct local's part is that
+;; part's read -- the struct still owns what the part holds, so pushing the
+;; part into another owner would free it twice.
+(defstruct Inner [ys : (Vec int)])
+(defstruct Outer [inn : Inner tag : (Vec int)])
+
+(defn mk0 [] : Outer (Outer (Inner (vec-of 1 2 3)) (vec-of 1)))
+
+(defn inn-of [o : Outer] : Inner (.inn o))
+
+(defn main [] : int
+  (let [out (vec-new)]
+    (let [o (mk0)]
+      (let [i (inn-of o)]
+        (vec-push! out i)))
+    (println (vec-len out)))
+  0)

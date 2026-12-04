@@ -889,6 +889,7 @@ static bool ov_counted_wrapper(const Expr *x);
 static const Expr *ov_peel_fn_arg(const Expr *a);
 static bool ov_fresh_fn(const Expr *x, int depth);
 static const Expr *ov_projection_body(const Expr *c);
+static const Expr *ov_part_projection_body(const Expr *c);
 
 /* P5: the field a `^borrow` getter call `x` of the walk's struct `sv` reads,
  * `(tag-of o)` -- that field read, `(.tag o)` -- + 1, or 0. */
@@ -906,14 +907,52 @@ static uint32_t ov_sv_chain(const OvWalk *w, const Expr *x, uint8_t *out) {
     uint8_t rev[4];
     uint32_t n = 0;
     x = ov_peel(x);
-    while (x && x->kind == EX_GET_FIELD && n < 4) {
-        if (x->as.get_field_.field_idx > 255) return 0;
-        rev[n++] = (uint8_t)x->as.get_field_.field_idx;
-        if (ov_is_sv_var(w, x->as.get_field_.struct_expr)) {
+    /* (the control hoist's `let` of a read's receiver in a unit with an
+     * effect, `(let [__ctlhoist_N (inn-of o)] (.ys __ctlhoist_N))`, is the
+     * read `(.ys (inn-of o))`: its local is the receiver, by value) */
+    const Binding *sub_b = NULL;
+    const Expr *sub_init = NULL;
+    for (int guard = 0; x && n < 4 && guard < 8; guard++) {
+        if (elab_let_is_ctl_hoist(x) && x->as.let_.n == 1 && x->as.let_.body && !sub_b) {
+            sub_b = x->as.let_.bindings[0].binding;
+            sub_init = x->as.let_.bindings[0].init;
+            x = ov_peel(x->as.let_.body);
+            continue;
+        }
+        uint32_t fi;
+        const Expr *se;
+        const Expr *g;
+        if (x->kind == EX_GET_FIELD) {
+            fi = x->as.get_field_.field_idx;
+            se = x->as.get_field_.struct_expr;
+        } else if (x->kind == EX_CALL &&
+                   /* P5: a getter of the struct's part, `(inn-of o)`, or (the
+                    * last step) of its container, `(ys-of (inn-of o))`, is
+                    * that field read. */
+                   ((g = ov_part_projection_body(x)) != NULL ||
+                    (n == 0 && (g = ov_projection_body(x)) != NULL))) {
+            fi = g->as.get_field_.field_idx;
+            se = x->as.call_.args[0];
+        } else {
+            break;
+        }
+        if (fi > 255) return 0;
+        rev[n++] = (uint8_t)fi;
+        if (sub_b) {
+            const Expr *pse = ov_peel(se);
+            if (pse && pse->kind == EX_VAR && pse->as.var.binding == sub_b) {
+                se = sub_init;
+                sub_b = NULL;
+                sub_init = NULL;
+            }
+        }
+        if (ov_is_sv_var(w, se)) {
+            /* (not past a hoisted receiver the read does not read) */
+            if (sub_b) return 0;
             for (uint32_t i = 0; i < n; i++) out[i] = rev[n - 1 - i];
             return n;
         }
-        x = ov_peel(x->as.get_field_.struct_expr);
+        x = ov_peel(se);
     }
     return 0;
 }
@@ -936,6 +975,13 @@ static bool ov_is_v_var(const OvWalk *w, const Expr *x) {
         uint8_t p[4];
         uint32_t n = ov_sv_chain(w, x, p);
         return n == w->spath_n && memcmp(p, w->spath, n) == 0;
+    }
+    if ((x->kind == EX_CALL || x->kind == EX_LET) && w->spath_n) {
+        /* P5: through a part's getter, `(.ys (inn-of o))`, `(ys-of (inn-of o))`
+         * (or the control hoist's `let` of one: ov_sv_chain). */
+        uint8_t p[4];
+        uint32_t n = ov_sv_chain(w, x, p);
+        if (n) return n == w->spath_n && memcmp(p, w->spath, n) == 0;
     }
     if (x->kind == EX_GET_FIELD) {
         /* P7: a container field of a by-value struct of containers that is
@@ -2288,6 +2334,17 @@ static bool ov_ok(OvWalk *w, const Expr *x, bool value_free) {
                     if (w->spath_n) return w->spath[0] == pf - 1 ? value_free : true;
                     return pf - 1 != w->sfield || value_free;
                 }
+                /* ...and a getter of its part, `(inn-of o)`, the read `(.inn
+                 * o)`: the part holding the handle is kept unless its value
+                 * is discarded; another part is a value of its own. */
+                uint8_t pp[4];
+                uint32_t pn = w->sv ? ov_sv_chain(w, x, pp) : 0;
+                if (pn) {
+                    if (w->spath_n)
+                        return (pn <= w->spath_n && memcmp(pp, w->spath, pn) == 0)
+                                   ? value_free : true;
+                    return pp[0] != w->sfield || value_free;
+                }
             }
             const Binding *fb = x->as.call_.fn_binding;
             bool fb_static = fb && fb->is_global && call_dispatch_is_static(x) &&
@@ -2914,6 +2971,7 @@ static uint32_t ov_let_rename_root(const Expr *x, uint32_t bi) {
 static uint32_t ov_struct_leaf_paths(const AdtDef *def, uint8_t (*paths)[4], uint8_t *lens);
 static bool ov_struct_deep_fresh(const Expr *x, const AdtDef *def, int depth);
 static bool ov_def_has_nested_container(const AdtDef *def);
+static bool ov_cstruct_part_fields(const AdtDef *pd, int depth);
 static bool ov_let_yields_fresh(const Expr *x, int depth) {
     const Expr *body = x->as.let_.body;
     const Expr *tail = ov_peel(body);
@@ -2974,11 +3032,19 @@ static bool ov_let_yields_fresh(const Expr *x, int depth) {
     /* ...or a container leaf of a nested part of one, `(. (. o inn) ys)`:
      * the struct and its parts fresh, and the rest of the `let` lending that
      * leaf (the walk at its path). */
-    if (tail && tail->kind == EX_GET_FIELD && ov_is_container(&tail->type)) {
-        const Expr *se = ov_peel(tail->as.get_field_.struct_expr);
-        uint32_t depth_n = 1;
-        while (se && se->kind == EX_GET_FIELD && depth_n < 4) {
-            se = ov_peel(se->as.get_field_.struct_expr);
+    if (tail && (tail->kind == EX_GET_FIELD || gtail) && ov_is_container(&tail->type)) {
+        /* (through getters of the parts on the way, `(.ys (inn-of o))`,
+         * `(ys-of (inn-of o))`: the same reads -- ov_sv_chain) */
+        const Expr *se = tail;
+        uint32_t depth_n = 0;
+        while (se && depth_n < 4) {
+            if (se->kind == EX_GET_FIELD)
+                se = ov_peel(se->as.get_field_.struct_expr);
+            else if (se->kind == EX_CALL &&
+                     (ov_part_projection_body(se) || (depth_n == 0 && gtail)))
+                se = ov_peel(se->as.call_.args[0]);
+            else
+                break;
             depth_n++;
         }
         const Binding *sb = se && se->kind == EX_VAR ? se->as.var.binding : NULL;
@@ -3013,7 +3079,15 @@ static bool ov_let_yields_fresh(const Expr *x, int depth) {
             memcpy(w.spath, path, pn);
             w.spath_n = (uint8_t)pn;
             bool freed = false;
+            /* (the later bindings by name: an alias of a part, `(let [o (mk0)
+             * i (.inn o)] (.ys (.inn o)))`, is walked as one) */
+            const LetBinding *sll = g_ov_later_lb;
+            uint32_t sln = g_ov_later_n;
+            g_ov_later_lb = x->as.let_.bindings + i + 1;
+            g_ov_later_n = nl;
             bool ok = ov_scope_walk(&w, later, nl, body, /*body_value_free=*/true, &freed);
+            g_ov_later_lb = sll;
+            g_ov_later_n = sln;
             return ok && !freed && !w.n_sets;
         }
         if (depth_n >= 2) return false;
@@ -3053,7 +3127,13 @@ static bool ov_let_yields_fresh(const Expr *x, int depth) {
             w.sv = lb;
             w.sfield = fi;
             bool freed = false;
+            const LetBinding *sll = g_ov_later_lb;
+            uint32_t sln = g_ov_later_n;
+            g_ov_later_lb = x->as.let_.bindings + i + 1;
+            g_ov_later_n = nl;
             bool ok = ov_scope_walk(&w, later, nl, body, /*body_value_free=*/true, &freed);
+            g_ov_later_lb = sll;
+            g_ov_later_n = sln;
             return ok && !freed && !w.n_sets;
         }
         return false;
@@ -3063,6 +3143,94 @@ static bool ov_let_yields_fresh(const Expr *x, int depth) {
      * -- `(let [v (vec-of 1)] (if c v (vec-of 9)))`, the other leaves
      * dropping `v` (ov_cond_handoff). */
     return ov_let_leaves_yield_fresh(x, body, depth + 1);
+}
+
+/* P5: an inline part of a struct local of this `let` as its value, `(let [o
+ * (mk0)] (.inn o))` (the field read hoist's shape for `(.inn (mk0))`): the
+ * struct and its parts fresh, and the rest of the `let` lending every
+ * container under that part (the walk at each leaf path) -- `o`'s scope frees
+ * the rest and leaves these to the value, a struct of type `pd` that owns
+ * them all.  A struct of plain values, containers and parts of them only. */
+static bool ov_let_yields_part(const Expr *x, const AdtDef *pd, int depth) {
+    if (!x || x->kind != EX_LET || !pd || depth > 16 || elab_let_is_ctl_hoist(x)) return false;
+    const Expr *body = x->as.let_.body;
+    const Expr *tail = ov_peel(body);
+    while (tail && tail->kind == EX_DO && tail->as.do_.n > 0) {
+        uint32_t n = ov_do_value_items(tail);
+        if (n == 0) break;
+        tail = ov_peel(tail->as.do_.items[n - 1]);
+    }
+    /* (or a getter of the part, `(inn-of o)`: the same read) */
+    if (!tail || ov_byval_struct(&tail->type) != pd ||
+        !(tail->kind == EX_GET_FIELD || ov_part_projection_body(tail)))
+        return false;
+    const Expr *se = tail;
+    uint32_t depth_n = 0;
+    while (se && depth_n < 3) {
+        if (se->kind == EX_GET_FIELD)
+            se = ov_peel(se->as.get_field_.struct_expr);
+        else if (ov_part_projection_body(se))
+            se = ov_peel(se->as.call_.args[0]);
+        else
+            break;
+        depth_n++;
+    }
+    const Binding *sb = se && se->kind == EX_VAR ? se->as.var.binding : NULL;
+    for (uint32_t i = 0; sb && i < x->as.let_.n; i++) {
+        const Binding *lb = x->as.let_.bindings[i].binding;
+        if (lb != sb) continue;
+        const AdtDef *def = ov_byval_struct(&lb->type);
+        if (!def || lb->is_mut || lb->is_mut_cell || !ov_def_has_nested_container(def) ||
+            !ov_cstruct_part_fields(def, 0))
+            return false;
+        OvWalk w;
+        memset(&w, 0, sizeof w);
+        w.sv = lb;
+        uint8_t path[4];
+        uint32_t pn = ov_sv_chain(&w, tail, path);
+        if (pn != depth_n || pn > 3) return false;
+        /* (inline parts all the way down to it) */
+        const AdtDef *d = def;
+        for (uint32_t k = 0; k < pn; k++) {
+            if (ov_field_boxed(d, path[k])) return false;
+            d = ov_field_part(d, path[k], 1);
+            if (!d) return false;
+        }
+        if (d != pd) return false;
+        const Expr *init = x->as.let_.bindings[i].init;
+        if (!ov_struct_whole_fresh(init, def, depth + 1) ||
+            !ov_struct_deep_fresh(init, def, depth + 1))
+            return false;
+        const Expr *later[64];
+        uint32_t nl = 0;
+        for (uint32_t j = i + 1; j < x->as.let_.n; j++) {
+            if (nl == 64) return false;
+            later[nl++] = x->as.let_.bindings[j].init;
+        }
+        uint8_t paths[32][4], lens[32];
+        uint32_t np = ov_struct_leaf_paths(def, paths, lens), under = 0;
+        for (uint32_t li = 0; li < np; li++) {
+            if (lens[li] <= pn || memcmp(paths[li], path, pn) != 0) continue;
+            OvWalk lw;
+            memset(&lw, 0, sizeof lw);
+            lw.sv = lb;
+            lw.sfield = UINT32_MAX;
+            memcpy(lw.spath, paths[li], lens[li]);
+            lw.spath_n = lens[li];
+            bool freed = false;
+            const LetBinding *sll = g_ov_later_lb;
+            uint32_t sln = g_ov_later_n;
+            g_ov_later_lb = x->as.let_.bindings + i + 1;
+            g_ov_later_n = nl;
+            bool ok = ov_scope_walk(&lw, later, nl, body, /*body_value_free=*/true, &freed);
+            g_ov_later_lb = sll;
+            g_ov_later_n = sln;
+            if (!ok || freed || lw.n_sets) return false;
+            under++;
+        }
+        return under > 0;
+    }
+    return false;
 }
 
 static const Binding *ov_take_value(const MatchArm *arm, const Expr *y, uint32_t *field);
@@ -3592,6 +3760,9 @@ static bool ov_rb_tail(OvRb *r, const Expr *x, int depth) {
                 if (v && v->kind == EX_VAR && v->as.var.binding == x->as.let_.bindings[0].binding)
                     return ov_rb_tail(r, x->as.let_.bindings[0].init, depth + 1);
             }
+            /* P5: a part of a fresh struct local, the rest freed there --
+             * `(.inn (mk0))` as the field read hoist binds it -- is fresh. */
+            if (r->def && ov_let_yields_part(x, r->def, depth + 1)) return true;
             if (r->n_lets >= 16) return false;
             r->lets[r->n_lets++] = x;
             /* P7: `(let [... o (T ...)] o)` -- the value is the last binding,
@@ -6440,6 +6611,8 @@ static bool ov_struct_whole_fresh(const Expr *x, const AdtDef *def, int depth) {
         return n > 0 && ov_struct_whole_fresh(c->as.do_.items[n - 1], def, depth + 1);
     }
     if (c && c->kind == EX_LET && c != hoist) {
+        /* (a part of its own struct local, the rest freed there) */
+        if (ov_let_yields_part(c, def, depth + 1)) return true;
         /* `(let [... h X] h)`: the value is X. */
         const Expr *lx = ov_let_last_value(c);
         return ov_struct_whole_fresh(lx ? lx : c->as.let_.body, def, depth + 1);
@@ -6533,6 +6706,7 @@ static bool ov_struct_deep_fresh(const Expr *x, const AdtDef *def, int depth) {
         return n > 0 && ov_struct_deep_fresh(c->as.do_.items[n - 1], def, depth + 1);
     }
     if (c && c->kind == EX_LET && c != hoist) {
+        if (ov_let_yields_part(c, def, depth + 1)) return true;
         /* (the last binding's value, or the local itself handing it on) */
         const Expr *lx = ov_let_last_value(c);
         return (lx && ov_struct_deep_fresh(lx, def, depth + 1)) ||
@@ -9287,7 +9461,21 @@ static const Expr *ov_macro_value(const Expr *x);
  * local the same view of it as `(.tag o)` (ov_is_v_var, ov_ok).  The
  * getter's field read, or NULL.  (One parameter: a borrow's other arguments
  * would run while it is live, unwalked.) */
+static const Expr *ov_projection_body_k(const Expr *c, bool part);
 static const Expr *ov_projection_body(const Expr *c) {
+    return ov_projection_body_k(c, false);
+}
+
+/* P5: a getter of an inline part of its one parameter, `(defn inn-of [o :
+ * Outer] : Inner (.inn o))`, a part holding containers: a call of it is the
+ * read `(.inn o)` of its argument, a step of a field chain (ov_sv_chain), on
+ * the same terms as a container field's getter above.  Its field read, or
+ * NULL. */
+static const Expr *ov_part_projection_body(const Expr *c) {
+    return ov_projection_body_k(c, true);
+}
+
+static const Expr *ov_projection_body_k(const Expr *c, bool part) {
     if (!c || c->kind != EX_CALL || c->as.call_.fn_expr || c->as.call_.ctor ||
         c->as.call_.n_args != 1 || !call_dispatch_is_static(c))
         return NULL;
@@ -9319,11 +9507,21 @@ static const Expr *ov_projection_body(const Expr *c) {
         const Expr *a = ov_peel(b->as.call_.args[0]);
         if (!a || a->kind != EX_VAR || a->as.var.binding != p) return NULL;
         s_depth++;
-        const Expr *g = ov_projection_body(b);
+        const Expr *g = ov_projection_body_k(b, part);
         s_depth--;
         return g;
     }
-    if (!b || b->kind != EX_GET_FIELD || !ov_is_container(&b->type)) return NULL;
+    if (!b || b->kind != EX_GET_FIELD) return NULL;
+    if (part) {
+        const AdtDef *sd = ov_byval_struct(&p->type);
+        const AdtDef *pd = ov_byval_struct(&b->type);
+        uint32_t fi = b->as.get_field_.field_idx;
+        if (!sd || !pd || ov_field_boxed(sd, fi) || ov_field_part(sd, fi, 1) != pd ||
+            !(ov_struct_has_container(&b->type) || ov_def_has_nested_container(pd)))
+            return NULL;
+    } else if (!ov_is_container(&b->type)) {
+        return NULL;
+    }
     const Expr *se = ov_peel(b->as.get_field_.struct_expr);
     if (!se || se->kind != EX_VAR || se->as.var.binding != p) return NULL;
     return b;
@@ -9331,16 +9529,25 @@ static const Expr *ov_projection_body(const Expr *c) {
 
 /* The parameter's index + 1 (1) for such a getter, or 0. */
 static uint32_t ov_projection_param(const Expr *c) {
-    return ov_projection_body(c) ? 1 : 0;
+    /* (a getter of a part too, `(binn (vec-get g i))`: the element's part,
+     * a borrow of the same element, as `(.inn (vec-get g i))` is) */
+    return (ov_projection_body(c) || ov_part_projection_body(c)) ? 1 : 0;
 }
 
 /* P7: `p` is a container (or closure) field of a struct of containers,
- * `(. r items)`. */
+ * `(. r items)` -- or an inline part of one that holds containers, `(. r
+ * inn)`: a copy of the part shares them with the element, so a read of it
+ * borrows the same element (its `vec-set!` frees them under the copy). */
 static bool ov_cstruct_field_of(const Expr *p) {
-    return p && p->kind == EX_GET_FIELD &&
-           (ov_is_container(&p->type) || ov_owning_type(&p->type)) &&
-           p->as.get_field_.struct_expr &&
-           ov_cstruct_elem(&p->as.get_field_.struct_expr->type);
+    if (!p || p->kind != EX_GET_FIELD || !p->as.get_field_.struct_expr ||
+        !ov_cstruct_elem(&p->as.get_field_.struct_expr->type))
+        return false;
+    if (ov_is_container(&p->type) || ov_owning_type(&p->type)) return true;
+    const AdtDef *sd = ov_byval_struct(&p->as.get_field_.struct_expr->type);
+    const AdtDef *pd = ov_byval_struct(&p->type);
+    uint32_t fi = p->as.get_field_.field_idx;
+    return sd && pd && !ov_field_boxed(sd, fi) && ov_field_part(sd, fi, 1) == pd &&
+           ov_cstruct_elem(&p->type);
 }
 
 /* P7: the read under the interpreter's hoist of a field read's operand --
@@ -10050,6 +10257,11 @@ static const Expr *ov_macro_value(const Expr *x) {
     for (int guard = 0; x && guard < 16; guard++) {
         const Expr *p = ov_peel_fn_arg(x);
         if (!p) return NULL;
+        /* (The interpreter's hoist of a field read is the read itself, not
+         * its body: `(.ys (.inn (vec-get vs 0)))` hoists twice, and the
+         * inner `let`'s body, `(.inn __ctlhoist_N)`, no longer names the
+         * element it reads.) */
+        if (p->kind == EX_LET && ov_hoisted_field_read(p)) return p;
         if (p->kind == EX_LET) x = p->as.let_.body;
         else if (p->kind == EX_DO && !ov_counted_wrapper(p) && ov_do_value_items(p) > 0)
             x = p->as.do_.items[ov_do_value_items(p) - 1];
@@ -10608,7 +10820,10 @@ static OvFacts ov_facts_of(const Binding *b) {
 
 void elab_owned_reinfer_forward(Elab *e, Binding *b, Binding *const *params,
                                 uint32_t n_params, const Expr *body) {
-    if (!g_opt_owned_containers || g_interpret_mode || !e || !b) return;
+    /* (Under --interpret too: the interpreter frees nothing, but it runs the
+     * R2 refusals, which read these facts -- without the second pass a cycle
+     * like `eval-ex`/`sum-at` was a false TUR-E0720 there alone.) */
+    if (!g_opt_owned_containers || !e || !b) return;
     /* 1. Does b wait?  (A function elaborated again replaces its entry.) */
     OvReinfer **pp = (OvReinfer **)&e->owned_reinfer_pending;
     for (OvReinfer **q = pp; *q; q = &(*q)->next)
@@ -17466,6 +17681,14 @@ Expr *elab_owned_hoist_fresh_scrutinee(Elab *e, Expr *m) {
     return let;
 }
 
+/* The part reads elab_owned_hoist_fresh_field_src bound out, most recent
+ * last: the `let` it made, the read (its struct now the `let`'s local) and
+ * the struct it bound -- so a field read of the part, `(.ys (.inn (mk0)))`,
+ * reads through to the container leaf (a ring; reads nest within one form). */
+#define OV_FSRC_PARTS 64
+static struct { const Expr *let; Expr *read; Expr **rslot; Expr *src; } s_fsrc_parts[OV_FSRC_PARTS];
+static uint32_t s_fsrc_part_next;
+
 /* P5: a field read of a struct built fresh right there -- `(let [t (.tag
  * (mk))] ...)`, `(.n (mk))`, or a getter of one, `(tag-of (mk))`
  * (ov_projection_body) -- left every container of the struct unowned: the
@@ -17485,65 +17708,97 @@ Expr *elab_owned_hoist_fresh_field_src(Elab *e, Expr *x) {
     /* (through the parts read on the way: `(. (. (make) inn) ys)` binds
      * `(make)`, a container leaf of a part its value) */
     uint32_t chain = 0;
-    /* A part read the control hoist bound out on the way (a unit with an
-     * effect of its own: `(let [__ctlhoist_N (make)] (.inn __ctlhoist_N))`)
-     * is read through as the read it was, and put back when nothing comes of
-     * it, so the hoist's `let` binds the struct once, here. */
-    Expr **undo_at[4];
-    Expr *undo_was[4];
+    /* A part read bound out on the way is read through as the read it was --
+     * the control hoist's (a unit with an effect of its own: `(let
+     * [__ctlhoist_N (make)] (.inn __ctlhoist_N))`), or this hoist's own for
+     * the part (`(.inn (make))`, s_fsrc_parts) -- and put back when nothing
+     * comes of it, so the struct is bound once, here. */
+    Expr **undo_at[4], **undo_rs[4];
+    Expr *undo_was[4], *undo_se[4];
     uint32_t n_undo = 0;
-    if (x->kind == EX_GET_FIELD) {
+    if (x->kind == EX_GET_FIELD)
         slot = &x->as.get_field_.struct_expr;
+    else if (x->kind == EX_CALL && (ov_projection_body(x) || ov_part_projection_body(x)))
+        slot = &x->as.call_.args[0];
+    if (slot) {
         ft = &x->type;
         while (*slot && chain < 3 && ov_is_container(ft)) {
             Expr *in = *slot;
+            Expr *gf = NULL, *src = NULL, **rs = NULL;
             if (n_undo < 4 && elab_let_is_ctl_hoist(in) && in->as.let_.n == 1 &&
-                in->as.let_.body && in->as.let_.body->kind == EX_GET_FIELD) {
-                Expr *gf = in->as.let_.body;
-                const Expr *gv = gf->as.get_field_.struct_expr;
-                if (!gv || gv->kind != EX_VAR ||
-                    gv->as.var.binding != in->as.let_.bindings[0].binding)
-                    break;
+                in->as.let_.body) {
+                Expr *bd = in->as.let_.body;
+                Expr **bs = bd->kind == EX_GET_FIELD ? &bd->as.get_field_.struct_expr
+                            : ov_part_projection_body(bd) ? &bd->as.call_.args[0]
+                                                          : NULL;
+                const Expr *gv = bs ? *bs : NULL;
+                if (gv && gv->kind == EX_VAR &&
+                    gv->as.var.binding == in->as.let_.bindings[0].binding) {
+                    gf = bd;
+                    rs = bs;
+                    src = in->as.let_.bindings[0].init;
+                }
+            }
+            for (uint32_t k = 0; !gf && n_undo < 4 && k < OV_FSRC_PARTS; k++)
+                if (s_fsrc_parts[k].let == in) {
+                    gf = s_fsrc_parts[k].read;
+                    rs = s_fsrc_parts[k].rslot;
+                    src = s_fsrc_parts[k].src;
+                }
+            if (gf) {
                 undo_at[n_undo] = slot;
-                undo_was[n_undo++] = in;
-                gf->as.get_field_.struct_expr = in->as.let_.bindings[0].init;
+                undo_was[n_undo] = in;
+                undo_rs[n_undo] = rs;
+                undo_se[n_undo++] = *rs;
+                *rs = src;
                 *slot = gf;
                 in = gf;
             }
-            if (in->kind != EX_GET_FIELD) break;
-            slot = &in->as.get_field_.struct_expr;
+            /* (a part read, or a getter of one) */
+            if (in->kind == EX_GET_FIELD)
+                slot = &in->as.get_field_.struct_expr;
+            else if (ov_part_projection_body(in))
+                slot = &in->as.call_.args[0];
+            else
+                break;
             chain++;
         }
-    } else if (x->kind == EX_CALL && ov_projection_body(x)) {
-        slot = &x->as.call_.args[0];
-        ft = &x->type;
     }
 #define OV_FSRC_DECLINE()                                                         \
     do {                                                                          \
         while (n_undo) {                                                          \
             n_undo--;                                                             \
-            Expr *l = undo_was[n_undo];                                           \
-            Expr *gf = l->as.let_.body;                                           \
-            l->as.let_.bindings[0].init = gf->as.get_field_.struct_expr;          \
-            Expr *gv = expr_new(e->arena, EX_VAR, l->as.let_.bindings[0].binding->type, \
-                                gf->span);                                        \
-            gv->as.var.binding = l->as.let_.bindings[0].binding;                  \
-            gf->as.get_field_.struct_expr = gv;                                   \
-            *undo_at[n_undo] = l;                                                 \
+            *undo_rs[n_undo] = undo_se[n_undo];                                   \
+            *undo_at[n_undo] = undo_was[n_undo];                                  \
         }                                                                         \
         return x;                                                                 \
     } while (0)
     if (!slot || !*slot || !ft) OV_FSRC_DECLINE();
-    if (!ov_is_container(ft) && !ov_scalar_kind(ft->kind)) OV_FSRC_DECLINE();
+    /* (...or an inline part of it, `(.inn (mk0))`: a struct that owns what
+     * the part holds, the rest freed -- ov_let_yields_part) */
+    const Expr *pg = x->kind == EX_CALL ? ov_part_projection_body(x) : NULL;
+    const AdtDef *part = ((x->kind == EX_GET_FIELD && !chain) || pg) ? ov_byval_struct(ft) : NULL;
+    if (part && (!ov_struct_has_container(ft) && !ov_def_has_nested_container(part)))
+        part = NULL;
+    if (!ov_is_container(ft) && !ov_scalar_kind(ft->kind) && !part) OV_FSRC_DECLINE();
     Expr *sx = *slot;
     const Expr *ps = ov_peel(sx);
     const AdtDef *sd = ov_byval_struct(&sx->type);
-    if (!ps || ps->kind == EX_VAR || ps->kind == EX_LET || !sd ||
+    /* (a constructor whose arguments the control hoist bound, in a unit
+     * with an effect, `(let [__ctlhoist_N (vec-of 1)] (H __ctlhoist_N ..))`,
+     * is the constructor: ov_unhoist_ctor) */
+    const Expr *uh = NULL;
+    bool ctl_ctor = ps && ps->kind == EX_LET && ov_unhoist_ctor(ps, &uh) != ps;
+    if (!ps || ps->kind == EX_VAR || (ps->kind == EX_LET && !ctl_ctor) || !sd ||
         !ov_struct_has_container(&sx->type) || !ov_cstruct_part_fields(sd, 0) ||
         !ov_struct_whole_fresh(sx, sd, 0))
         OV_FSRC_DECLINE();
-    if (chain && (!ov_def_has_nested_container(sd) || !ov_struct_deep_fresh(sx, sd, 0)))
+    if ((chain || part) && (!ov_def_has_nested_container(sd) || !ov_struct_deep_fresh(sx, sd, 0)))
         OV_FSRC_DECLINE();
+    if (part) {
+        uint32_t fi = pg ? pg->as.get_field_.field_idx : x->as.get_field_.field_idx;
+        if (ov_field_boxed(sd, fi) || ov_field_part(sd, fi, 1) != part) OV_FSRC_DECLINE();
+    }
     /* (a container field it reads: one the struct holds, not an optional) */
     if (x->kind == EX_GET_FIELD && ov_is_container(ft) && !chain) {
         OvKind k;
@@ -17579,11 +17834,19 @@ Expr *elab_owned_hoist_fresh_field_src(Elab *e, Expr *x) {
      * there would leave the value no owner, where the read left in place is
      * still the call's argument hoist's (elab_owned_hoist_fresh_args, which
      * binds and frees the whole struct). */
-    if (ov_is_container(ft) ? !ov_let_yields_fresh(let, 0) : body == x) {
+    if (part ? !ov_let_yields_part(let, part, 0)
+             : ov_is_container(ft) ? !ov_let_yields_fresh(let, 0) : body == x) {
         *slot = sx;
         OV_FSRC_DECLINE();
     }
 #undef OV_FSRC_DECLINE
+    if (part) {
+        uint32_t k = s_fsrc_part_next++ % OV_FSRC_PARTS;
+        s_fsrc_parts[k].let = let;
+        s_fsrc_parts[k].read = x;
+        s_fsrc_parts[k].rslot = slot;
+        s_fsrc_parts[k].src = sx;
+    }
     experiment_warn_if_used("owned-containers");
     return let;
 }

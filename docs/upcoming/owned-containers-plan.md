@@ -3055,15 +3055,79 @@ Each phase lands with a leak-checked fixture for what it frees and an
        alone -- a struct with a closure field -- stays TUR-E0719 when pushed
        there, as it is with no effect. A container read whose `let` would not
        yield it fresh is left as it was too, for the call's argument hoist
-       (`(sum2 (.ys (keep (make-box 7))))`). Engines answer alike: the
-       interpreter keeps the hand-off and adds no drops. Fixtures
+       (`(sum2 (.ys (keep (make-box 7))))`). A constructor written there in
+       such a unit, `(.tag (H (vec-of 1) (vec-of 2 2) 0))`, comes with its
+       arguments bound by the control hoist, `(let [__ctlhoist_N (vec-of 1)
+       ..] (H __ctlhoist_N ..))`, and is that constructor (`ov_unhoist_ctor`;
+       112 B a read before). Engines answer alike: the interpreter keeps the
+       hand-off and adds no drops. Fixtures
        `owned-fresh-struct-field-read` (672 B in 24 allocations leaked at
        68ebdaf5, the push refused), `owned-fresh-field-read-effect-unit`
-       (both pushes refused at 68ebdaf5), `errors/owned-ctlhoist-field-read-not-owner`. Still open: a part of a fresh
-       struct as the value itself, `(.inn (mk0))` or a getter of it, keeps
-       the rest of the struct (56 B a read); an unused alias of a part (56 B,
-       as at 68ebdaf5); a branch returning different leaves of one local (112
-       B, as at 68ebdaf5).
+       (both pushes refused at 68ebdaf5),
+       `errors/owned-ctlhoist-field-read-not-owner`.
+     - **A part of a struct built right there** (2026-12-04, P5). `(let [i
+       (.inn (mk0))] ...)`, `(ilen (.inn (mk0)))`, `(vec-push! g (.inn
+       (mk0)))` and a function returning `(.inn (mk0))` leaked the struct's
+       other containers and the part's, and the push was TUR-E0719. The read
+       of an inline part binds the struct as a container read does; its
+       `let` yields the part whole (`ov_let_yields_part`: the struct and its
+       parts fresh, every container under the part only lent there), so
+       `ov_struct_whole_fresh`, `ov_struct_deep_fresh` and a function's
+       rebuild tail (`ov_rb_tail`) take it for a fresh struct: a local of it
+       drops it, a Vec of parts owns it, and the function is a fresh source.
+       A field read of the part, `(.ys (.inn (mk0)))`, reads back through the
+       part's `let` (`s_fsrc_parts`) and takes the container leaf alone.
+       Fixture `owned-fresh-struct-part-read` (5488 B in 196 allocations
+       leaked at 68ebdaf5 with the pushes left out, which it refused).
+       Still open: a branch returning different leaves of one local,
+       `(if c (.ys (.inn o)) (.tag o))` (112 B, as at 68ebdaf5).
+     - **A getter of a part** (2026-12-04, P5). `(defn inn-of [o : Outer] :
+       Inner (.inn o))`, by value or over a `^borrow` parameter, and a getter
+       of it, `(inn2 o)`, are the read `(.inn o)` of their argument
+       (`ov_part_projection_body`), as a container field's getter is: a step
+       of a struct's field chain (`ov_sv_chain`), so `(.ys (inn-of o))`,
+       `(ys-of (inn-of o))` and a `let` of `(inn-of o)` are that local's
+       part and leaf; over a fresh struct the call binds it as the part read
+       does (`ov_let_yields_part`, `s_fsrc_parts`). The chain also reads
+       through the control hoist's `let` of a receiver in a unit with an
+       effect, `(let [__ctlhoist_N (binn o)] (.ys __ctlhoist_N))`, which left
+       the local undropped there (56 B a read, also at 68ebdaf5 without the
+       effect). A function whose value is a leaf of its struct local beside
+       an alias of the leaf's part, `(let [o (mk0) i (.inn o)] (.ys (.inn
+       o)))`, is a fresh source too: the field-read branches of
+       `ov_let_yields_fresh` walk the later bindings by name, as its local
+       branch does (56 B a call before). A part alias or getter pushed into
+       another owner stays TUR-E0719. Fixtures `owned-part-getter` (224000 B in 8000 allocations
+       leaked at 68ebdaf5 with its pushes left out, which it refused),
+       `errors/owned-part-getter-alias-pushed`.
+     - **A part of an element** (2026-12-04, P7). An inline part of an
+       element read, `(.inn (vec-get vs 0))`, is a borrow of that element,
+       as a container field of it is (`ov_cstruct_field_of`). Since a Vec
+       frees the parts its elements nest, `(let [i (.inn (vec-get vs 0))]
+       (vec-set! vs 0 (mk0 9)) (ilen i))` read the freed part (a heap use
+       after free under ASan; a leak at 68ebdaf5); it is TUR-E0720 now, and
+       so is storing the part in a new struct, `(Outer (.inn (vec-get vs 0))
+       ..)`, which built cleanly before only because nothing freed it under
+       the copy. A getter of a part over an element read, `(ilen (binn
+       (vec-get vs 0)))`, by value or `^borrow`, is a read as the field's is
+       (`ov_projection_param`; a false TUR-E0720 before). Under the
+       interpreter's hoist, `(.ys (.inn (vec-get vs 0)))` hoists twice, and
+       the inner `let`'s body no longer named the element: the read was a
+       false TUR-E0720 there alone (`ov_macro_value` stops at a hoisted field
+       read). Fixtures `owned-element-part-reads`,
+       `errors/owned-element-part-held-across-set`.
+       Still open, leaking as at 68ebdaf5: a `vec-set!` through a Vec
+       *parameter* does not free the element it replaces (112 B a call); a
+       local Vec's does. The caller already refuses a read of the Vec held
+       across the call, but `(g (vec-get vs 0) vs)` hands the callee an
+       element and its container at once, so freeing there needs that call
+       refused first.
+     - **Cycles under the interpreter** (2026-12-04). The owned facts of a
+       function that calls one defined after it are inferred again once that
+       one's are (`elab_owned_reinfer_forward`); that second pass was off
+       under `--interpret`, which still runs the R2 refusals, so
+       `owned-deep-sum-built-over-arg`'s `eval-ex`/`sum-at` cycle was a false
+       TUR-E0720 there alone. It runs on every engine now.
      - **A consuming getter** (2026-12-04, P5). `(defn tagc [o : H] : (Vec
        int) (.tag o))` -- a by-value parameter, not `^borrow` -- is a field
        read of its argument too (`ov_projection_body`), and so is a getter

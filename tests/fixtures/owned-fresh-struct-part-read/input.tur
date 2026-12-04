@@ -1,0 +1,40 @@
+;; owned-containers P5: an inline part of a struct built fresh right there,
+;; read out as a value -- `(.inn (mk))`, bound, handed to a reader, pushed,
+;; or returned from a function.  The read binds the struct to a `let` of its
+;; own, whose scope frees the containers outside the part and hands the part
+;; out whole (ov_let_yields_part): its owner frees the rest.  Before, the
+;; struct's other containers and the part's leaked on every read, and a push
+;; of the part was TUR-E0719.  A field read of the part, `(.ys (.inn (mk)))`,
+;; still takes the container leaf alone.
+(defstruct Inner [ys : (Vec int)])
+(defstruct Outer [inn : Inner tag : (Vec int)])
+
+(defn mk [n : int] : Outer (Outer (Inner (vec-of n 1 2)) (vec-of 1)))
+(defn ilen [i : Inner] : int (vec-len (.ys i)))
+(defn inn-fresh [n : int] : Inner (.inn (mk n)))
+(defn pick [c : bool] : Inner (if c (.inn (mk 1)) (Inner (vec-of 9))))
+
+(defn round [g : (Vec Inner) n : int] : int
+  (let [i (.inn (mk n))
+        j i
+        k (inn-fresh n)
+        p (pick (> n 2))]
+    (vec-push! g (.inn (mk n)))
+    (vec-push! g (inn-fresh n))
+    (+ (vec-len (.ys j))
+       (ilen (.inn (mk n)))
+       (vec-len (.ys k))
+       (vec-len (.ys p))
+       (vec-len (.ys (.inn (mk n)))))))
+
+(defn loop [g : (Vec Inner) n : int acc : int] : int
+  (if (= n 0)
+    acc
+    (loop g (- n 1) (+ acc (round g n)))))
+
+(defn main [] : int
+  (let [g (vec-new)]
+    (println (loop g 10 0))
+    (println (vec-len g))
+    (println (ilen (vec-get g 3))))
+  0)
