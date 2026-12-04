@@ -49,3 +49,13 @@ nodes.
 - Or free a let-bound carrier node at scope exit when the walk that proves a
   container local stays in its `let` (owned-containers P1) proves the node
   does too -- a shallow free: the container in it is not the node's.
+
+## Status (2026-12-04)
+
+Under `--enable=owned-containers` the repro no longer leaks: a let-bound
+local of a carrier sum whose fields are plain values and containers is
+dropped at scope exit, node and containers together, when its value is
+fresh and the walk keeps it in the `let` (owned-containers-plan, "An
+optional container or a sum of containers, local or matched"). Flag off, it
+leaks as described; a node handed to a function that keeps it, or matched
+under a self-recursive tail call, still leaks with the flag on.

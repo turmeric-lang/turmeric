@@ -2572,6 +2572,7 @@ Expr *elab_body_under_scope_drops(Elab *e, Expr *body, Span span);
 bool owned_vec_type(const Type *t);
 int64_t elab_owned_value_desc(const Type *t);
 Expr *elab_owned_hoist_fresh_args(Elab *e, Expr *call);
+Expr *elab_owned_hoist_fresh_scrutinee(Elab *e, Expr *m);
 bool owned_vec_elem_owns_nothing(const Type *vec_type);
 bool owned_vec_init_is_fresh(const Expr *init);
 void elab_owned_note_explicit_free(Elab *e, const Symbol *macro_name, const Form *call);
@@ -2585,6 +2586,9 @@ bool elab_owned_global_struct_lent(const Binding *fb, uint32_t i, const Expr *ar
 bool elab_owned_def_needs_order(const AdtDef *def);
 void elab_owned_resolve_tentative_lends(Elab *e);
 extern const Binding *g_ov_place_self_value;
+/* owned-containers-plan P5: a function value that rebuilds a fresh struct
+ * frees what each rebuild replaced of it; returns the body to store. */
+Expr *elab_owned_fn_value_leftovers(Elab *e, const Binding *fn, Expr *body);
 bool elab_owned_check_reads(Elab *e, Binding *fn, Binding *const *params,
                             uint32_t n_params, const Expr *body);
 /* owned-containers-plan P6: a `^mut` global holding a closure is a place. */

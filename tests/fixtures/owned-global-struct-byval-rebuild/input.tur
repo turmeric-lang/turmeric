@@ -1,0 +1,40 @@
+;; owned-containers P7: a struct place updated by value, `(set! world (step
+;; world))`, where `step` takes the struct by value and hands its containers
+;; back (whole, or rebuilt over its fields).  At the place's own `set!` the
+;; global is lent to that parameter, as `(& world)` is to a `&World` one, and
+;; the `set!` frees each old container the new value does not hold.
+(defstruct World [ents : (Vec int) log : (Vec int) tick : int])
+
+(def ^mut world : World
+  (World (:: (vec-new) (Vec int)) (:: (vec-new) (Vec int)) 0))
+
+;; hands its parameter back whole
+(defn spawn [w : World] : World
+  (do (vec-push! (. w ents) (. w tick))
+      w))
+
+;; rebuilds over its parameter's fields
+(defn advance [w : World] : World
+  (do (vec-push! (. w log) (vec-len (. w ents)))
+      (World (. w ents) (. w log) (+ (. w tick) 1))))
+
+;; keeps one container and replaces the other with a fresh one
+(defn clear-log [w : World] : World
+  (World (. w ents) (vec-of 0) (. w tick)))
+
+(defn total [w : World] : int
+  (+ (vec-len (. w ents)) (vec-len (. w log))))
+
+(defn main [] : int
+  (let [^mut i 0]
+    (while (< i 3)
+      (set! world (spawn world))
+      (set! world (advance world))
+      (set! i (+ i 1))))
+  (println (vec-len (. world ents)))
+  (println (vec-len (. world log)))
+  (println (. world tick))
+  (set! world (clear-log world))
+  (println (total world))
+  (println (vec-get (. world ents) 2))
+  0)

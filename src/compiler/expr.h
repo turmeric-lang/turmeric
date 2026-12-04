@@ -457,6 +457,12 @@ struct Binding {
      * into a container would leave that local sharing what the container now
      * owns: R1 refuses the move. */
     bool          owned_field_lent;
+    /* owned-containers-plan P5: this struct local owns every container it
+     * holds (built fresh) and hands them all on to one rebuild chain -- a
+     * later binding's init or its `let`'s value, `(let [s (make) s (add s
+     * 1)] ...)` -- every other use lending them.  That value owns them; this
+     * local drops none (ov_struct_whole_xfer). */
+    bool          owned_whole_xfer;
     /* owned-containers-plan P7: this `let` local's initializer, whatever its
      * kind (let_init holds a call only), so R1 can tell what a container,
      * glued sum or struct of containers moved into another owner was bound

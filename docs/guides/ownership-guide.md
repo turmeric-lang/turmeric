@@ -176,6 +176,47 @@ so far:
     borrows (it may not be kept, or used after `map-free` of its map).
   - **Explicit frees.** `(map-free m)`, `(set-free s)` and `(mutmap-free mm)`
     consume the local, as `vec-free` does.
+- **A `^mut` container local may be reassigned.** When its elements own
+  nothing -- scalars, strings, plain structs, `rc` handles -- `(set! m
+  (map-assoc m k x))` or `(set! v (vec-new))` frees the container it
+  replaces, and the scope frees the last one or hands it on as its value: a
+  function that builds a map in a loop with `set!` and returns it gives its
+  caller a fresh one to drop. The new value must be fresh: a constructor, a
+  persistent update, a function that returns one, or a local of an inner
+  `let` handed over as that `let`'s last act -- the double buffer `(let [nx
+  (step cur)] (set! cur nx))`. A `set!` while another name for the old
+  container is live (`(let [a v] (set! v (vec-new)) ...)`), of a value that
+  is not fresh, after an explicit free, or of a local captured by a lambda
+  frees nothing, and the local is then not dropped either (it leaks, as
+  before). A `^mut` struct local of such containers works the same way:
+  `(set! inv (inv-add inv 1 "a"))`, with `inv-add` a rebuild (it returns
+  the struct over its parameter's containers or fresh ones), or `(set! inv
+  (inv-new))`, frees each container of the old struct the new one does not
+  hold, and the scope drops the last struct's containers.
+- **An optional container, or a sum of containers, is dropped too.** A
+  local of an `(Option (Vec int))`, a `(Result (Vec int) cstr)` or a
+  `defdata` whose constructors hold containers -- `(let [o (maybe-vec 3)]
+  (match o (Some v) (vec-len v) None 0))` -- frees its container at scope
+  exit, and so does a `match` straight on a call, `(match (parse s) (Ok
+  toks) (vec-len toks) (Err e) 0)`. Each arm's binder is the container: it
+  may be read and lent, and handing it out as the arm's value makes the
+  `match` a fresh container for its caller, `(match (maybe-vec n) (Some v) v
+  None (vec-new))`. The value must be fresh -- `None`, `(Some C)` of a fresh
+  container, or a call of a function that builds one on every path -- and a
+  binder pushed into another owner, stored, captured or returned leaves the
+  container to it (nothing is dropped here). A sum with a closure field is
+  not dropped yet, nor is one matched in an arm that calls its own function
+  in tail position (the loop keeps its constant stack). Such a value passed
+  straight to a function that only reads its parameter, `(count-toks (lex
+  s))`, is freed after the call.
+- **A container handed out on one path is dropped on the others.** A
+  builder that returns its local in one arm and something else in the other,
+  `(let [out (vec-new)] ... (if bad (Err "bad char") (Ok out)))`, frees `out`
+  on the `Err` path, after that arm's value is computed, and its result is
+  fresh to the caller. The local may be handed to one constructor per path,
+  once; any other way it leaves (an alias handed out, a store) keeps the old
+  behaviour, and so does a hand-off through a nested constructor, `(Some (Box
+  out n))`.
 - **A `match` on an element read copies its payload out.** Over a container
   of a sum whose payload is a plain struct -- `(Vec (Option Pos))`, `(Vec
   (Result Pos cstr))` -- `(match (vec-get v i) (Some p) ...)` copies `p` out
@@ -194,7 +235,21 @@ so far:
   it instead: the struct stays yours to drop, and you still may not use it
   after the call. A function that keeps the struct or a field -- stores it,
   returns it, frees a field -- takes it, and does not drop it yet, so that
-  still leaks.
+  still leaks. Two shapes are not a keep: a constructor handed straight to a
+  function that only reads it, `(show (Pair 1 v))`, lends `v` with the
+  struct; and a struct built by a chain of builders that hand it back,
+  `(let [inv (inv-add (inv-add (inv-new) 1 5) 2 7)] ...)` with `[inv : Inv]`
+  returned as `inv` (or rebuilt over its fields), owns every container it
+  holds, as the struct `inv-new` made did. So does a function that returns
+  such a chain, and the last of a run of `let` bindings that each hand the
+  previous one on -- `(let [inv (inv-new) inv (inv-add inv 1 5) inv
+  (inv-add inv 2 7)] ...)` -- as long as each is only lent before it is
+  handed on. A field read bound in the same `let`, `(let [inv (make) its
+  (. inv items)] ...)`, is the field: lending `its` lends it. Each step's
+  leftovers are freed -- a builder that `map-assoc`s a field leaves the old
+  Map version behind, and the chain frees it -- and so is the element a
+  `vec-set!` or `mutmap-set!` through a field, `(vec-set! (. inv items) 0
+  x)`, replaces, as on a container local.
 - **A `^mut` global that holds a closure owns it.** A `set!` drops the
   closure it overwrites -- after any call through the global that is running
   returns, so a handler may install its successor. What you store must be an
@@ -232,7 +287,10 @@ so far:
   (State (. state items) (+ (. state ticks) 1)))` keeps `items`. Build the
   new value with the constructor at the `set!` (its containers fresh, a
   local, or the global's own fields, each in one field), and read the
-  global through its fields. To hand it whole to a function, pass it to one
+  global through its fields. The initial value may come from a function
+  too, `(def ^mut state (state-new))`, when that function builds the struct
+  over fresh containers (a constructor, or a chain of builders that hand
+  it back). To hand it whole to a function, pass it to one
   that only reads it -- `(render state)` to a `[s : State]` that reads
   `(. s items)` and lends the containers on but keeps none of them is a
   lend, not a move, wherever `render` is defined (a function with a
@@ -253,7 +311,12 @@ so far:
   The compiler infers it: each of its results is the constructor over fresh
   containers or the container fields of that one parameter (each once), or
   `@s` itself, and it never reassigns `state` -- nor calls through a
-  function value, or performs an effect, which might. Once the global is
+  function value, or performs an effect, which might. The parameter may take
+  the struct by value as well: `(set! state (step state 16))` with `[s :
+  State]`, the struct handed back whole (`(do (vec-push! (. s items) 1) s)`)
+  or rebuilt over `(. s items)`. At the global's own `set!` that is a lend,
+  as `(& state)` is; anywhere else handing the struct to such a function
+  moves it. Once the global is
   reassigned, handing the struct itself on, lending it to a function that
   keeps one of its containers, or storing into a container field is
   TUR-E0720, and a `set!` value that is neither is TUR-E0719.
@@ -301,7 +364,9 @@ so far:
   one of its fields (TUR-E0719). A read borrows the row, and
   `(. (vec-get rows i) items)` borrows the row's container: grow it in
   place, bind it or lend it, but do not keep it, free it, or use it after
-  the row was replaced (TUR-E0720). Scalar and plain-struct fields of a read
+  the row was replaced (TUR-E0720). A reference to the row,
+  `(weight (& (vec-get rows i)))`, may be handed to a function that only
+  reads its `&Row` parameter. Scalar and plain-struct fields of a read
   are copies. A closure field is owned the same way -- beside containers or
   alone, `(defstruct Act [n : int f : (fn [int] int)])`: build the row over
   a lambda, a named function or a closure local you then stop using (not a

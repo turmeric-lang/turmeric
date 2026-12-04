@@ -1,0 +1,71 @@
+;; A `^mut` struct local of containers reassigned with `set!` -- a rebuild
+;; of itself, `(set! inv (inv-add inv 1 "a"))`, or a fresh struct: each
+;; `set!` frees the containers of the old struct the new one does not hold,
+;; and the scope drops the last struct's (or hands it on as its value).
+;; Under requires.leak-check every container here is freed exactly once.
+
+(defstruct Inv [items : (Vec int) names : (Map int cstr)])
+
+(defn inv-new [] : Inv
+  (Inv (:: (vec-new) (Vec int)) (:: (map-new) (Map int cstr))))
+
+;; Keeps `items` (pushed in place), replaces `names` with a new version.
+(defn inv-add [inv : Inv k : int n : cstr] : Inv
+  (vec-push! (. inv items) k)
+  (Inv (. inv items) (map-assoc (. inv names) k n)))
+
+;; Replaces `items` with a fresh Vec, keeps `names`.
+(defn reset-items [inv : Inv] : Inv
+  (Inv (:: (vec-new) (Vec int)) (. inv names)))
+
+(defn total [inv : &Inv] : int
+  (+ (vec-len (. @inv items)) (* 10 (map-count (. @inv names)))))
+
+(defn rebuild-twice [] : int
+  (let [^mut inv (inv-new)]
+    (set! inv (inv-add inv 1 "a"))
+    (set! inv (inv-add inv 2 "b"))
+    (total (& inv))))
+
+(defn fresh-set [] : int
+  (let [^mut inv (inv-new)]
+    (set! inv (inv-add inv 1 "a"))
+    (set! inv (inv-new))
+    (set! inv (inv-add inv 2 "b"))
+    (total (& inv))))
+
+;; Handed on as the function's value: a fresh struct for the caller.
+(defn build [n : int] : Inv
+  (let [^mut s (inv-new)
+        ^mut i 0]
+    (while (< i n)
+      (set! s (inv-add s i "x"))
+      (set! i (+ i 1)))
+    s))
+
+(defn branchy [c : bool] : int
+  (let [^mut inv (inv-new)]
+    (set! inv (inv-add inv 1 "a"))
+    (if c (set! inv (reset-items inv)) nil)
+    (set! inv (inv-add inv 2 "b"))
+    (total (& inv))))
+
+(defn early [n : int] : int
+  (let [^mut inv (inv-new)
+        ^mut i 0]
+    (while (< i n)
+      (when (= i 2) (return (total (& inv))))
+      (set! inv (inv-add inv i "y"))
+      (set! i (+ i 1)))
+    (total (& inv))))
+
+(defn main [] : int
+  (println (rebuild-twice))
+  (println (fresh-set))
+  (let [b (build 3)]
+    (println (total (& b))))
+  (println (branchy true))
+  (println (branchy false))
+  (println (early 5))
+  (println (early 1))
+  0)

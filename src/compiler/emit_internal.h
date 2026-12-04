@@ -1480,6 +1480,10 @@ void emit_heap_ctor_body(Buf *out, const AdtDef *def, const CtorDef *ctor,
                          const char *c_name, bool flat,
                          const bool *wide_box, const char *const *val_ctype);
 char *raw_name_for_binding(const Binding *b);
+/* A defer thunk's env member for capture `j`: its binding's raw name, made
+ * unique (`_dN`) when an earlier capture has the same one -- two shadowing
+ * `let` bindings of one name, which a compiler-built drop may read both of. */
+char *defer_env_field_name(Binding *const *captures, uint8_t n, uint8_t j);
 char *gen_field_name(const Binding *b);
 size_t binding_module_prefix(const Binding *b, char *out, size_t cap);
 char *emit_call_name(EmitCtx *ctx, const Expr *call, const Binding *b);

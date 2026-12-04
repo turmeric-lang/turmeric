@@ -1668,7 +1668,8 @@ Each phase lands with a leak-checked fixture for what it frees and an
      element type has a descriptor, so the scope-exit drop (P1/P5), the
      discards (P2, `ov_elem_patch`) and a container place (P7) all apply,
      and a struct place's field of that type too. A struct local's field
-     stays shallow, as its closures do (an inner container leaks).
+     is freed through the same descriptor, its closures through their glue
+     (`ov_field_drop_call`), so an inner container no longer leaks.
    - **R1** (`ov_owning_elem_type`, `ov_own_arg_refusal`): a container
      handed to a `^own` slot -- `vec-push!`, `vec-set!`, `mutmap-set!`,
      `map-assoc` -- must be fresh (`ov_fresh`), taken out (`vec-pop!`, ...)
@@ -1987,10 +1988,208 @@ Each phase lands with a leak-checked fixture for what it frees and an
        containers for, once the call returns.
      Not yet: a builder's result returned out of the local's scope (the
      local is kept, and its container leaks as before); a nested part
-     bound to a `let` or captured; a struct argument built over a local.
+     bound to a `let` or captured.
      Fixtures: `owned-nested-struct-local-dropped`,
      `owned-returns-param-lent`, `owned-fresh-struct-arg-freed` (all
      leak-checked, the same output on all three engines and flag off).
+   - **A struct built over a local, and a struct handed back by value**
+     (built 2026-12-04):
+     - *A constructor over a local*, `(rs (S 3 v))` to a parameter in
+       `owned_struct_lend_mask`: the struct is a temporary the call lends,
+       so the scope walk lends whatever it holds of the handle -- a
+       container local, a field read of a struct local, a struct local
+       whole, through nested constructors and the fresh-argument hoist
+       above (`ov_ctor_lends`; a callee defined below takes it
+       tentatively). A function that does it lends its own parameter.
+     - *A by-value rebuild*. Rebuild inference (`ov_infer_rebuild`) took
+       its source only as a `&T` parameter, `@s` and `(. @s f)`; a by-value
+       parameter of the result's struct type is one now, handed back whole
+       (the builder `(do (vec-push! (. s items) x) s)`) or rebuilt over
+       `(. s f)`. A struct local built by such a call over a struct that
+       owns every container it holds (a constructor over fresh ones, a
+       rebuild over fresh ones alone, or another such call) owns them too
+       (`ov_struct_whole_fresh`): `(inv-add (inv-add (inv-new) 1 5) 2 7)`.
+       Pushing one into a container is an owner moving in, as for the
+       struct `inv-new` made.
+     - *A struct place updated by value*, `(set! world (step world))` with
+       `[w : World]` a by-value rebuild source: inside the place's own
+       `set!` the global is lent to that parameter (no TUR-E0005), and R1
+       and the place walk accept it as they accept `(& world)` to a `&World`
+       one. Anywhere else -- a `let` of `(step world)`, a nested `(step
+       (step world))` -- it is still refused (TUR-E0720 / TUR-E0719).
+     - *A pipeline `let`*, `(let [src (vec-of ...) toks (lex src) h
+       (histogram toks)] ...)`: a container-typed call whose value is kept
+       may be handing the handle back, so the walk kept every stage but the
+       last. A function that returns a container it built on every path
+       (`owned_vec_returns_fresh`) cannot, so each stage is lent and
+       dropped.
+     - *A struct handed on whole*. A function whose value is a builder
+       chain, `(inv-tag (inv-add (inv-new) ...) "x")`, is a fresh rebuild
+       (`ov_rb_tail` takes another rebuild's call: fresh, or over its
+       by-value source). A struct local built fresh that hands its whole
+       struct to exactly one value -- a later binding's rebuild chain, the
+       `let`'s own value, an `if` whose arms do -- and lends its
+       containers everywhere else passes them on (`ov_struct_whole_xfer`,
+       `Binding.owned_whole_xfer`): the shadowing style `(let [s (new) s
+       (add s 1) s (add s 2)] ...)` drops the last `s`, a function ending
+       in it is a fresh rebuild, and a `let` whose value it is may be
+       pushed into an owner. The flag is computed on the interpreter too
+       (no drops), so R1 answers the same there. A later binding of the
+       same `let` bound to a struct local's field, `(let [s (make) xs (.
+       s items)] ...)`, is followed as the field (a nested `let`'s
+       already was). A persistent Map field leaves its old version behind
+       at each `map-assoc` step, so the hand-off frees what the old binding
+       holds and the new one does not (`ov_xfer_leftover_drops`, one
+       `tur-owned-same?` test per container field).
+     - *A struct place built by a function*, `(def ^mut world
+       (world-new))`: the initializer may be a static call of a fresh
+       rebuild when every field the struct holds is one a rebuild covers --
+       a container, a closure, a nullable container, a sum of containers,
+       or a nested struct of those, but not an rc handle or a glued sum
+       (`ov_struct_init_rebuilt`). The interpreter skips the place `set!`
+       rewrite, so it now names the place as the target of its own plain
+       `set!` too, and `(set! world (spawn world ...))` lends the global
+       there as well (it read as moved, TUR-E0005). Found on the way, flag
+       off: a `defer` thunk capturing two shadowed bindings of one name (the
+       shadowing style above) declared two env members of that name, a cc
+       error; the members are named `s`, `s_d1`, ... now
+       (`defer_env_field_name`, `src/compiler/emit_core.c`).
+     - *What a rebuild leaves behind*. A rebuild whose source nothing
+       keeps -- a struct local handed on as the `let`'s own value, or a
+       fresh struct built right in the call, `(spawn (spawn (world-new) 1)
+       2)`, in a `let` binding, a `let`'s value or a function's value --
+       becomes `(let [t SRC r CALL[t]] r <drops>)`, the drops freeing each
+       container of `t` that `r` does not hold, as the hand-off's leftover
+       drops do (`ov_rebuild_leftovers`; not a `^tailcall` or a call to the
+       function being defined, which the drops would take out of tail
+       position).
+     - *Discards through a field*. `vec-set!`, `vec-drop-last!`,
+       `mutmap-set!` over a key and `mutmap-delete!` on a struct local's
+       container field -- `(. s xs)` or a `let` alias of it -- free what
+       they replace, as on a container local (`ov_field_elem_patch`), when
+       the field walk proved the struct owns the field or the struct is
+       handed on whole. R2 already refuses a read used after one.
+     - *A reference to an element*. `(weight (& (vec-get (. @g players)
+       i)))` -- a `&T` of a struct element handed to a function that only
+       reads that parameter (`owned_struct_lend_mask`, as for `(& p)` of a
+       struct local) -- is a lend in R2, not TUR-E0720. Found on the way,
+       flag off: `&` of such a read took the address of the element's
+       carrier word, not the box it points to, so the callee read the word
+       as the struct (`borrow-of-container-element`; the emitter now casts
+       the word, `emit_borrow_of_boxed_word`).
+     - *A `^mut` container local reassigned* (2026-12-04). A `^mut` Vec,
+       MutableMap, Map or Set local whose elements own nothing
+       (`ov_mut_set_type`) may take a `set!` of a fresh owner: the walk
+       (`mut_set_ok`) records each `(set! v NEW)` reached with no alias of
+       `v` live and no explicit free before it, and each becomes `(let
+       [__ov_mut_old v] (set! v NEW) DROP(__ov_mut_old))`
+       (`ov_mut_set_patch`) -- NEW is computed while the old container is
+       alive, and being fresh is never it. The scope drop frees the last;
+       a `let` that hands the local on as its value patches the `set!`s and
+       yields a fresh container, so `(set! m (map-assoc m k x))` in a loop
+       followed by `m` makes the function a fresh source. A fresh local of
+       an inner `let` handed over as that `let`'s last act, the double
+       buffer `(let [nx (step cur)] (set! cur nx))`, is a fresh value too
+       (`ov_note_set_from_local`, decided while the inner `let` is and
+       recorded per `set!` node). A `set!` beside an explicit free or a
+       lend still tentative frees nothing and no drop is added, as before.
+       Elements that own anything (a closure, a container, a boxed sum)
+       keep the old refusal: a read of one would dangle. A `^mut` struct
+       local of such containers (`ov_mut_struct_type`: the other fields own
+       nothing), built fresh, takes a `set!` of a fresh struct or of a
+       rebuild over itself (`ov_mut_set_accept`, the rebuild's source
+       exempt as in the hand-off) when every container field's walk allows
+       it (`ov_mut_struct_local`); the patch frees each container of the
+       old struct the new one does not hold, by the hand-off's word compare
+       (`ov_leftover_drops`, run at the `set!`), and the scope drops the
+       last struct's, or hands it on whole (owned_whole_xfer) when it is
+       the `let`'s value.
+     - *Early returns* (2026-12-04, a use after free). A function returned a
+       fresh container (owned_vec_returns_fresh) when its body's value was
+       one, whatever its `return`s handed back: `(if c (return gv) nil)
+       (vec-new)` let the caller free the global `gv`. Every `return` value
+       must now be fresh too (`ov_vret_visit`), as `owned_returns_fresh_fn`
+       already required of closures -- or the `let`'s own fresh local, `(let
+       [v (vec-new)] (when c (return v)) ... v)`, whose walk takes `(return
+       v)` as handing it out (`ret_free`, `ov_local_returned_fresh`).
+       Fixture `owned-early-return-fresh`.
+     - *An optional container or a sum of containers, local or matched*
+       (2026-12-04). `(let [o (maybe-vec 3)] (match o (Some v) (vec-len v)
+       None 0))` leaked the Vec, and so did `(match (parse 2) (Ok v) ...)`
+       on a `(Result (Vec int) cstr)`: only globals of these types were
+       owned. A local of an `(Option C)` or of a carrier sum whose fields are
+       plain values, inline plain structs and containers
+       (`ov_csum_local_type`; a closure field or a box is left alone) is now
+       dropped at scope exit by the global place's free
+       (`ov_optc_free_named`, `ov_csum_free_named`; a defdata node is
+       released with it) when its value is fresh and the walk keeps it in
+       the `let` -- each match arm's binders are the handle, as for a
+       parameter. Fresh is `None`, `(Some C)` of a fresh container or of the
+       `let`'s own fresh local handed nowhere else (`ov_let_leaves_fresh`),
+       or a call of a function that returns one on every path
+       (`owned_returns_fresh_sum`, now inferred for an optional container
+       too). A `match` on such a call binds it to a `let` of its own
+       (`elab_owned_hoist_fresh_scrutinee`), and a `match` whose arms hand
+       out its container binder, `(match (maybe-vec n) (Some v) v None
+       (vec-new))`, is a fresh container itself (`ov_fresh`). Not added over
+       a backedge in tail position (`ov_has_backedge`): the emitter keeps a
+       loop's jump through drop glue only when the dropped local is not
+       matched (`tco_drop_use_ok`), so a self-recursive arm keeps its
+       constant stack and leaks as before. Under the flag this also frees
+       the let-bound node of
+       [sum-with-container-arm-node-never-freed](../reported/sum-with-container-arm-node-never-freed.md).
+       Fixture `owned-sum-container-local`.
+       Found on the way: in a unit that declares an effect, a constructor's
+       arguments are bound ahead of it (`__ctlhoist`), and the rebuild
+       leftovers of `(spawn (World (vec-new) (map-new) 0) 1 "a")` missed
+       that shape; `ov_rebuild_leftovers` takes it now.
+     - *A nested `let`* (2026-12-04). A struct handed on to a binding of a
+       nested `let`, `(let [s (make)] (let [t (add s 1)] ...))`, was neither
+       dropped nor handed on: the inner `let` settled `t` before the outer
+       one knew `s` hands its struct on. Under the flag, a `let` whose whole
+       body is another `let` is elaborated as the one `let` of both binding
+       vectors (`elab_let`; at most 24 binding forms between them) -- the
+       same scopes in the same order, ending at the same place -- so it is
+       decided as `(let [s (make) t (add s 1)] ...)` is. Fixture
+       `owned-nested-let-handoff`.
+     - *A hand-off on one arm* (2026-12-04). A tokenizer's `(let [out
+       (vec-new) ...] ... (if bad (Err "bad char") (Ok out)))` leaked `out`
+       on both paths: the walk saw `(Ok out)` keep it, so there was no drop,
+       and the value was not fresh, so its caller's `match` did not free it
+       either. The let's value is now read by its leaves -- through `do`s,
+       both arms of each `if` and the arms of an exhaustive `match`
+       (`ov_leaves`). When some leaves hand the local to a constructor and
+       the others do not, each of the others drops it after its own value,
+       the same glue the scope drop would add (`ov_cond_handoff`). The walk is the plain drop's with the handing
+       arguments exempt, so anything else that keeps the local refuses. A
+       constructor taking the same local twice is refused: that would be two
+       owners. The value is then fresh (`ov_let_leaves_fresh`, shared by the
+       optional container and the carrier sum), so `(match (lex s) (Ok toks)
+       ...)` frees the tokens. A fresh `(Option C)` or carrier sum passed
+       straight to a parameter the callee lends, payload and all
+       (`owned_payload_nonretain_mask`), is freed after the call too, as a
+       fresh container argument already was (`elab_owned_hoist_fresh_args`):
+       `(use-res (lex s))`. Fixture `owned-cond-handoff`.
+     Still open: a nested `let` with other forms before it in the outer
+     body, `(let [s (make)] (log 1) (let [t (add s 1)] ...))`, leaks as
+     before. So does a hand-off through a nested constructor, `(if c (Some
+     (Box v n)) None)`, a hand-off by an early `return`, `(when found
+     (return (Some out)))` (the pending drop a `return` runs is skipped only
+     for a drop whose root the emitter reads, `drop_glue_moved_by_return`,
+     and a container's two-argument free is not one), and a payload a callee
+     returns, `(vec-len (unwrap (maybe 5)))`.
+     Fixtures: `owned-ctor-arg-lent`, `owned-byval-builder-chain`,
+     `owned-struct-handoff`, `owned-struct-world-rebuild`,
+     `owned-struct-field-discards`, `owned-struct-rebuild-leftovers`,
+     `owned-element-ref-lent`, `owned-mut-container-set`, `owned-mut-struct-set`,
+     `owned-early-return-fresh`, `owned-sum-container-local`,
+     `owned-sum-container-closures`, `owned-nested-let-handoff`,
+     `owned-cond-handoff`, `owned-global-struct-byval-rebuild`, `owned-pipeline-let-dropped` (all
+     leak-checked, the same output on all three engines). The builder probe also turned up a base-language
+     cc error -- a wide struct parameter (`const T *`) as the value of a
+     `do`, a `let` or a literal `match` arm -- fixed beside it
+     (`wide-struct-param-returned-from-block`); its `^mut` cousin is
+     [mut-wide-struct-param-reassigned-is-cc-error](../reported/mut-wide-struct-param-reassigned-is-cc-error.md).
    - **Sums of scalars** (built 2026-12-02): an `Option`, a `Result` or a
      `defdata` whose payloads are all scalars -- `(Option int)`,
      `(Result int cstr)`, `(defdata Shape (Circle [r : float]) ...)` -- is

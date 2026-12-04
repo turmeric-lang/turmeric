@@ -1427,6 +1427,25 @@ static const Expr *expr_strip_ascribe(const Expr *e) {
     return e;
 }
 
+/* borrow-of-container-element-takes-address-of-the-word: `(& (vec-get v
+ * i))` of a by-value struct element.  The read is spelled as the element's
+ * carrier word -- the pointer to its heap box -- so `&` of it was the
+ * address of that word, which the callee then read as the struct (an ASan
+ * stack-buffer-overflow, a wrong value without one).  The borrow is the box
+ * pointer itself; NULL when `inner` is spelled as the aggregate. */
+static char *emit_borrow_of_boxed_word(EmitCtx *ctx, Type inner_type, const Expr *inner_e,
+                                       const char *inner, bool is_const) {
+    if (!inner || !inner_e || !emit_type_is_byvalue_adt(ctx, inner_type)) return NULL;
+    const char *ct = emit_value_spelled_ctype(ctx, inner, inner_e, false);
+    if (!ct || strcmp(ct, "int64_t") != 0) return NULL;
+    const char *cn = emit_type_c_name(ctx, emit_resolve_type(ctx, inner_type));
+    size_t n = strlen(inner) + strlen(cn) + 40;
+    char *out = (char *)malloc(n);
+    if (!out) { fprintf(stderr, "tur: oom\n"); abort(); }
+    snprintf(out, n, "((%s%s *)(intptr_t)(%s))", is_const ? "const " : "", cn, inner);
+    return out;
+}
+
 static char *emit_agg_unbox(EmitCtx *ctx, Type t, const char *val) {
     const char *cn = emit_type_c_name(ctx, emit_resolve_type(ctx, t));
     /* repr-trace: int64 slot deref'd back to the by-value aggregate. */
@@ -2722,8 +2741,26 @@ static char *fat_dispatch_box_arg(EmitCtx *ctx, Buf *body, const Expr *arg,
  * type-checks.  emit_if_value applies the same bridge per arm inline; this is the
  * do/let companion.  Inert (returns `v` unchanged) when the temp is not by-value
  * or the tail already emits the by-value aggregate. */
+static const char *control_result_temp_ctype(EmitCtx *ctx, Type type, const Expr *tail);
 static char *bridge_control_value_to_byvalue_temp(EmitCtx *ctx, Buf *body,
                                                    char *v, const Expr *last) {
+    /* A large struct PARAMETER arrives as `const T *` (Phase D,
+     * type_struct_pass_by_ptr), so a `do` or `let` whose value is the
+     * parameter itself copies what it points at into the by-value join temp
+     * -- as RSP1 does for an `if` arm.  `(defn f [w : W] : W (do (side) w))`
+     * with a W of three ints was a cc error ("incompatible types when
+     * assigning to type 'tur_adt_W' from type 'const tur_adt_W *'"). */
+    if (expr_is_pbp_param(ctx, last)) {
+        const char *tc = control_result_temp_ctype(ctx, last->type, last);
+        size_t tl = tc ? strlen(tc) : 0;
+        if (tl && tc[tl - 1] != '*') {
+            size_t n = strlen(v) + 4;
+            char *d = (char *)malloc(n);
+            snprintf(d, n, "*(%s)", v);
+            free(v);
+            return d;
+        }
+    }
     Type bv = fn_body_tail_byvalue_carrier_type(ctx, last);
     /* control-form-around-if-double-unboxes-carrier-arms: ask what
      * representation the value in hand HAS here, before asking what its Expr
@@ -6714,7 +6751,7 @@ void emit_frame_push_defer(EmitCtx *ctx, Buf *body, const char *frame_var,
         for (uint8_t j = 0; j < n_captures; j++) {
             if (j > 0) buf_puts(body, ", ");
             char *cn = name_for_binding(ctx, captures[j]);
-            char *field = raw_name_for_binding(captures[j]);
+            char *field = defer_env_field_name(captures, n_captures, j);
             buf_printf(body, ".%s = %s", field, cn);
             free(field);
             free(cn);
@@ -20059,6 +20096,10 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                 free(inner);
                 return result;
             } else {
+                char *boxed = emit_borrow_of_boxed_word(ctx, inner_type,
+                                                        e->as.borrow_immut_.expr,
+                                                        inner, true);
+                if (boxed) { free(inner); return boxed; }
                 /* Plain value borrow: take address */
                 char *result = (char *)malloc(strlen(inner) + 10);
                 if (!result) { fprintf(stderr, "tur: oom\n"); abort(); }
@@ -20090,6 +20131,10 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                 free(inner);
                 return result;
             } else {
+                char *boxed = emit_borrow_of_boxed_word(ctx, inner_type,
+                                                        e->as.borrow_mut_.expr,
+                                                        inner, false);
+                if (boxed) { free(inner); return boxed; }
                 /* Plain value mutable borrow: take address */
                 char *result = (char *)malloc(strlen(inner) + 10);
                 if (!result) { fprintf(stderr, "tur: oom\n"); abort(); }
@@ -23524,6 +23569,7 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                                                       ctx->match_tail->env);
                         } else if (!nil_result && emit_match_arm_yields_value(arm->body)) {
                             char *bv = emit_value(ctx, body, arm->body);
+                            bv = match_arm_pbp_deref(ctx, arm->body, e->type, bv);
                             bv = match_arm_carrier_bridge(ctx, body, arm->body, tmp, e->type, bv);
                             indent_buf(body, ctx->indent);
                             emit_merge_assign_bridged(ctx, body, tmp, bv);

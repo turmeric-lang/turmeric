@@ -1,0 +1,44 @@
+;; owned-containers-plan P5 (--enable=owned-containers): an optional
+;; container whose elements own something -- a Vec of closures, a
+;; MutableMap -- matched straight off a call or bound by a let, frees its
+;; container and what the container owns at scope exit; a call through a
+;; binder's element, or a handler resuming into an arm, keeps it alive until
+;; the arm is done.
+(defeffect Ask [] : int)
+(defn maybe-fns [n : int] : (Option (Vec (fn [int] int)))
+  (if (> n 0)
+    (let [v (:: (vec-new) (Vec (fn [int] int)))]
+      (vec-push! v (fn [x : int] : int (+ x n)))
+      (vec-push! v (fn [x : int] : int (* x n)))
+      (Some v))
+    None))
+(defn maybe-mm [n : int] : (Option (MutableMap int int))
+  (if (> n 0)
+    (let [m (:: (mutmap-new) (MutableMap int int))]
+      (mutmap-set! m (hash 1) 1 n)
+      (Some m))
+    None))
+(defn call-first [n : int] : int
+  (match (maybe-fns n)
+    (Some v) ((vec-get v 0) 10)
+    None 0))
+(defn call-both [n : int] : int
+  (let [o (maybe-fns n)]
+    (match o
+      (Some v) (+ ((vec-get v 0) 1) ((vec-get v 1) 2))
+      None 0)))
+(defn mm-len [n : int] : int
+  (match (maybe-mm n) (Some m) (mutmap-len m) None 0))
+(defn asking [n : int] : int
+  (match (maybe-fns n)
+    (Some v) ((vec-get v 0) (perform (Ask)))
+    None 0))
+(defn ignore [n : int] : int
+  (match (maybe-fns n) (Some _) 1 None 0))
+(defn main [] : int
+  (println (call-first 3))
+  (println (call-both 4))
+  (println (mm-len 2))
+  (println (handle (asking 5) (Ask [] k) (resume k 100)))
+  (println (ignore 2))
+  0)

@@ -1,0 +1,83 @@
+;; A struct of containers handed on whole: a function that returns a builder
+;; chain is a fresh struct (make-inv), a let local handed to a rebuild in a
+;; later binding passes its containers on (the shadowing style), a field read
+;; bound in the same let is the field, and a let whose value is the chain may
+;; be pushed into an owner.  Every container is freed once.
+(defstruct Item [name : cstr qty : int])
+(defstruct Inv [items : (Vec Item) tags : (Vec cstr)])
+
+(defn inv-new [] : Inv
+  (Inv (:: (vec-new) (Vec Item)) (:: (vec-new) (Vec cstr))))
+
+(defn inv-add [inv : Inv n : cstr q : int] : Inv
+  (do (vec-push! (. inv items) (Item n q))
+      inv))
+
+(defn inv-tag [inv : Inv t : cstr] : Inv
+  (do (vec-push! (. inv tags) t)
+      inv))
+
+(defn total [inv : &Inv] : int
+  (let [^mut i   0
+        ^mut acc 0]
+    (while (< i (vec-len (. @inv items)))
+      (set! acc (+ acc (. (vec-get (. @inv items) i) qty)))
+      (set! i (+ i 1)))
+    acc))
+
+;; a builder chain returned out of the function
+(defn make-inv [] : Inv
+  (inv-tag (inv-add (inv-add (inv-new) "a" 2) "b" 5) "x"))
+
+;; the same, built in a let that shadows the struct at each step
+(defn make-inv2 [] : Inv
+  (let [inv (inv-new)
+        inv (inv-add inv "a" 1)
+        inv (inv-tag inv "y")]
+    inv))
+
+(defn run1 [] : int
+  (let [inv (make-inv)]
+    (+ (total (& inv)) (vec-len (. inv tags)))))
+
+;; a field read bound in the same let
+(defn run2 [] : int
+  (let [inv (make-inv)
+        its (. inv items)]
+    (vec-len its)))
+
+;; each branch of an if
+(defn run3 [b : bool] : int
+  (let [inv (if b (make-inv) (inv-new))]
+    (total (& inv))))
+
+;; a local handed on to a rebuild in a later binding, and read before that
+(defn run4 [] : int
+  (let [inv  (make-inv2)
+        n    (total (& inv))
+        inv2 (inv-add inv "c" 10)]
+    (+ n (total (& inv2)))))
+
+;; the hand-off under an if, in a later binding
+(defn run5 [b : bool] : int
+  (let [inv  (inv-new)
+        inv2 (if b (inv-add inv "p" 3) (inv-tag inv "q"))]
+    (+ (total (& inv2)) (vec-len (. inv2 tags)))))
+
+;; a let whose value is the chain, pushed into an owner
+(defn run6 [] : int
+  (let [shelf (:: (vec-new) (Vec Inv))]
+    (vec-push! shelf (let [inv (inv-new)] (inv-add inv "z" 4)))
+    (vec-push! shelf (make-inv2))
+    (vec-len shelf)))
+
+(defn main [] : int
+  (println (run1))
+  (println (run2))
+  (println (run3 true))
+  (println (run3 false))
+  (println (run4))
+  (println (run5 true))
+  (println (run5 false))
+  (println (run6))
+  0)

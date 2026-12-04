@@ -1,0 +1,61 @@
+;; owned-containers-plan P5 (--enable=owned-containers): a discard through
+;; a struct local's container field -- vec-set!, vec-drop-last!,
+;; mutmap-set! over a key, mutmap-delete! -- frees the element it replaces,
+;; as one on a container local does: the field's elements are owned by
+;; their type wherever the container is (R1 moves each one in, R2 borrows
+;; each read).  Through a let alias of the field too, and in a struct that
+;; hands itself on down a builder chain.
+(defstruct Bag [xs : (Vec (Vec int))
+                fs : (Vec (fn [int] int))
+                m  : (MutableMap int (Vec int))
+                n  : int])
+
+(defn bag-new [] : Bag
+  (Bag (:: (vec-new) (Vec (Vec int)))
+       (:: (vec-new) (Vec (fn [int] int)))
+       (:: (mutmap-new) (MutableMap int (Vec int)))
+       0))
+
+(defn bag [k : int] : int
+  (let [b (bag-new)]
+    (vec-push! (. b xs) (vec-of 1 2 3))
+    (vec-push! (. b xs) (vec-of 9))
+    (vec-push! (. b fs) (fn [x : int] : int (+ x k)))
+    (vec-set! (. b fs) 0 (fn [x : int] : int (* x k)))
+    (let [ys (. b xs)]
+      (vec-set! ys 0 (vec-of 4 5)))
+    (vec-drop-last! (. b xs))
+    (mutmap-set! (. b m) (hash 1) 1 (vec-of 1))
+    (mutmap-set! (. b m) (hash 1) 1 (vec-of 2 3))
+    (mutmap-delete! (. b m) (hash 1) 1)
+    (mutmap-set! (. b m) (hash 2) 2 (vec-of 2 3 4))
+    (+ (* 100 (vec-len (vec-get (. b xs) 0)))
+       (* 10 (vec-len (mutmap-get (. b m) (hash 2) 2)))
+       ((vec-get (. b fs) 0) 1))))
+
+(defstruct Inv [xs : (Vec (Vec int)) n : int])
+
+(defn inv-new [] : Inv
+  (Inv (:: (vec-new) (Vec (Vec int))) 0))
+
+(defn inv-add [s : Inv k : int] : Inv
+  (do (vec-push! (. s xs) (vec-of k k))
+      (Inv (. s xs) (+ (. s n) 1))))
+
+(defn prep [s : Inv] : Inv
+  (do (vec-push! (. s xs) (vec-of 1))
+      s))
+
+(defn chain [] : int
+  (let [s (prep (inv-new))
+        n (vec-len (. s xs))
+        t (inv-add s n)]
+    (vec-set! (. t xs) 1 (vec-of 7))
+    (vec-set! (. t xs) 0 (vec-of 1 2 3))
+    (+ (* 10 (vec-len (vec-get (. t xs) 0))) (. t n))))
+
+(defn main [] : int
+  (println (bag 3))
+  (println (bag 5))
+  (println (chain))
+  0)

@@ -1,0 +1,59 @@
+;; owned-containers P5: a pipeline `let` -- each binding a call over the one
+;; before -- drops every stage.  A function that returns a container it built
+;; on every path (owned_vec_returns_fresh) cannot hand its argument back, so
+;; binding its result does not keep the argument.
+(defstruct Tok [kind : int val : int])
+
+(defn lex [src : (Vec int)] : (Vec Tok)
+  (let [out (:: (vec-new) (Vec Tok))
+        ^mut i 0]
+    (while (< i (vec-len src))
+      (let [c (vec-get src i)]
+        (if (< c 10)
+          (vec-push! out (Tok 0 c))
+          (vec-push! out (Tok 1 c))))
+      (set! i (+ i 1)))
+    out))
+
+(defn count-kind [toks : (Vec Tok) k : int] : int
+  (let [^mut i 0
+        ^mut n 0]
+    (while (< i (vec-len toks))
+      (when (= (. (vec-get toks i) kind) k)
+        (set! n (+ n 1)))
+      (set! i (+ i 1)))
+    n))
+
+(defn histogram [toks : (Vec Tok)] : (Vec int)
+  (let [m (vec-of 0 0)
+        ^mut i 0]
+    (while (< i (vec-len toks))
+      (let [k (. (vec-get toks i) kind)]
+        (vec-set! m k (+ 1 (vec-get m k))))
+      (set! i (+ i 1)))
+    m))
+
+(defn doubled [v : (Vec int)] : (Vec int)
+  (let [out (:: (vec-new) (Vec int))
+        ^mut i 0]
+    (while (< i (vec-len v))
+      (vec-push! out (* 2 (vec-get v i)))
+      (set! i (+ i 1)))
+    out))
+
+(defn run [] : int
+  (let [src  (vec-of 1 2 30 4 50)
+        toks (lex src)
+        h    (histogram toks)]
+    (+ (count-kind toks 0) (* 10 (vec-get h 1)))))
+
+(defn chain [] : int
+  (let [a (vec-of 1 2 3)
+        b (doubled a)
+        c (doubled b)]
+    (+ (vec-get a 2) (vec-get b 2) (vec-get c 2))))
+
+(defn main [] : int
+  (println (run))
+  (println (chain))
+  0)

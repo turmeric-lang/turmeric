@@ -1,0 +1,102 @@
+;; owned-containers-plan P5 (--enable=owned-containers): a container local
+;; that one leaf of its let's value hands to a constructor, and the others
+;; do not -- `(if bad (Err "bad") (Ok out))`, or the arms of a `match` -- is
+;; dropped after each leaf that does not hand it on, and the value is fresh
+;; to its caller.  A fresh `(Option (Vec int))` or `(Result (Vec int)
+;; cstr)` passed straight to a parameter the callee only reads is freed
+;; after the call.
+(defdata Mode (Idle) (Drag (Vec int) int) (Pick int))
+(defstruct Tok [kind : int val : int])
+(defn is-dig? [c : int] : bool (and (>= c 48) (<= c 57)))
+;; a tokenizer: the Err leaf drops `out`, the Ok leaf hands it on
+(defn lex [codes : (Vec int)] : (Result (Vec Tok) cstr)
+  (let [out (:: (vec-new) (Vec Tok))
+        ^mut i 0
+        ^mut bad false]
+    (while (< i (vec-len codes))
+      (let [c (vec-get codes i)]
+        (if (is-dig? c)
+          (vec-push! out (Tok 1 (- c 48)))
+          (if (= c 32) nil (set! bad true))))
+      (set! i (+ i 1)))
+    (if bad (Err "bad char") (Ok out))))
+(defn sum-toks [toks : (Vec Tok)] : int
+  (let [^mut s 0 ^mut i 0]
+    (while (< i (vec-len toks))
+      (set! s (+ s (. (vec-get toks i) val)))
+      (set! i (+ i 1)))
+    s))
+(defn run1 [codes : (Vec int)] : int
+  (match (lex codes)
+    (Ok toks) (sum-toks toks)
+    (Err e) -1))
+;; the keep leaf reads the local for its own value first
+(defn lex2 [n : int] : (Result (Vec int) int)
+  (let [out (:: (vec-new) (Vec int))]
+    (vec-push! out n)
+    (vec-push! out (+ n 1))
+    (if (< n 0) (Err (vec-len out)) (Ok out))))
+;; nested: two leaves that keep it
+(defn lex3 [n : int] : (Result (Vec int) cstr)
+  (let [out (:: (vec-new) (Vec int))]
+    (vec-push! out n)
+    (if (< n 0) (Err "neg") (if (= n 0) (Err "zero") (Ok out)))))
+(defn maybe [n : int] : (Option (Vec int))
+  (let [out (:: (vec-new) (Vec int))]
+    (vec-push! out n)
+    (if (> n 3) (Some out) None)))
+(defn mode [n : int] : Mode
+  (let [v (:: (vec-new) (Vec int))]
+    (vec-push! v n)
+    (if (> n 1) (Drag v n) (Pick n))))
+;; the leaves of a match: each arm that does not hand `out` on drops it
+(defdata Kind (KA) (KB) (KC int))
+(defn build [k : Kind] : (Result (Vec int) cstr)
+  (let [out (:: (vec-new) (Vec int))]
+    (vec-push! out 1)
+    (match k
+      (KA) (Ok out)
+      (KB) (Err "b")
+      (KC n) (if (> n 0) (do (vec-push! out n) (Ok out)) (Err "neg")))))
+;; the keep leaf does something first
+(defn side [n : int] : (Result (Vec int) cstr)
+  (let [v (:: (vec-new) (Vec int))]
+    (vec-push! v n)
+    (if (> n 0)
+      (Ok v)
+      (do (println (vec-len v)) (Err "side")))))
+(defn use-res [r : (Result (Vec int) cstr)] : int
+  (match r (Ok v) (vec-len v) (Err e) -1))
+(defn use-res2 [r : (Result (Vec int) int)] : int
+  (match r (Ok v) (vec-get v 1) (Err e) (- 0 e)))
+;; keeps the payload in another owner: not freed after the call
+(defn stash [o : (Option (Vec int)) dst : (Vec (Vec int))] : int
+  (match o (Some v) (do (vec-push! dst v) 1) None 0))
+(defn len-o [o : (Option (Vec int))] : int
+  (match o (Some v) (vec-len v) None 0))
+(defn len-o2 [o : (Option (Vec int))] : int (+ 100 (len-o o)))
+(defn main [] : int
+  (println (run1 (vec-of 49 32 50 32 51)))
+  (println (run1 (vec-of 49 32 120)))
+  (println (use-res2 (lex2 4)))
+  (println (use-res2 (lex2 -4)))
+  (println (use-res (lex3 5)))
+  (println (use-res (lex3 0)))
+  (println (use-res (lex3 -1)))
+  (println (match (maybe 5) (Some v) (vec-get v 0) None 0))
+  (println (match (maybe 2) (Some v) (vec-get v 0) None 0))
+  (println (match (mode 4) (Drag v k) (+ k (vec-len v)) (Pick k) (* 10 k) (Idle) 0))
+  (println (match (mode 1) (Drag v k) (+ k (vec-len v)) (Pick k) (* 10 k) (Idle) 0))
+  (println (use-res (side 1)))
+  (println (use-res (side 0)))
+  (let [dst (:: (vec-new) (Vec (Vec int)))]
+    (println (stash (maybe 7) dst))
+    (println (stash (maybe 1) dst))
+    (println (vec-get (vec-get dst 0) 0)))
+  (println (len-o2 (maybe 9)))
+  (println (len-o2 (maybe 0)))
+  (println (use-res (build (KA))))
+  (println (use-res (build (KB))))
+  (println (use-res (build (KC 3))))
+  (println (use-res (build (KC -3))))
+  0)

@@ -1,0 +1,94 @@
+;; owned-containers-plan P5 (--enable=owned-containers): a local, or a match
+;; scrutinee, that is an optional container `(Option (Vec int))`, a
+;; `(Result (Vec int) cstr)` or a defdata whose constructor holds a Vec,
+;; from a fresh source -- a constructor over fresh containers, or a call of
+;; a function that builds one on every path -- frees its container at scope
+;; exit, each match arm's binder being the handle.  A binder handed out
+;; makes the match's value the container (take-out is fresh to its caller);
+;; one pushed into another owner leaves it to that owner.
+(defdata Mode (Idle) (Drag (Vec int) int) (Pick int))
+(defn maybe-vec [n : int] : (Option (Vec int))
+  (if (> n 0)
+    (let [v (:: (vec-new) (Vec int))]
+      (vec-push! v n)
+      (vec-push! v (+ n 1))
+      (Some v))
+    None))
+(defn parse [n : int] : (Result (Vec int) cstr)
+  (if (> n 0)
+    (let [v (:: (vec-new) (Vec int))]
+      (vec-push! v n)
+      (Ok v))
+    (Err "neg")))
+(defn mk-mode [n : int] : Mode
+  (if (> n 1) (Drag (vec-of 1 2 3) n) (if (= n 1) (Pick 7) (Idle))))
+(defn total [o : (Option (Vec int))] : int
+  (match o
+    (Some v) (vec-len v)
+    None 0))
+;; the binder handed out: no drop (the caller owns it)
+(defn take-out [n : int] : (Vec int)
+  (match (maybe-vec n)
+    (Some v) v
+    None (:: (vec-new) (Vec int))))
+;; the binder pushed into another vec: no drop
+(defn push-in [n : int] : int
+  (let [outer (:: (vec-new) (Vec (Vec int)))]
+    (match (maybe-vec n)
+      (Some v) (vec-push! outer v)
+      None nil)
+    (vec-len outer)))
+(defn lend [n : int] : int
+  (let [o (maybe-vec n)]
+    (+ (total o) (if (some? o) 100 0))))
+(defn two-matches [n : int] : int
+  (let [o (maybe-vec n)]
+    (+ (match o (Some v) (vec-len v) None 0)
+       (match o (Some v) (vec-get v 0) None -1))))
+(defn early [n : int] : int
+  (match (maybe-vec n)
+    (Some v) (do (when (> (vec-len v) 1) (return 7)) 1)
+    None 0))
+(defn branchy [n : int] : int
+  (let [o (if (> n 5) (Some (vec-of 1 2 3)) None)]
+    (match o (Some v) (vec-len v) None 0)))
+(defn opt-map [n : int] : int
+  (let [o (if (> n 0) (Some (map-assoc (map-new) 1 n)) None)]
+    (match o (Some m) (map-count m) None 0)))
+(defn res [n : int] : int
+  (let [r (parse n)]
+    (match r (Ok v) (vec-len v) (Err e) -1)))
+(defn res-direct [n : int] : int
+  (match (parse n) (Ok v) (vec-get v 0) (Err e) -2))
+(defn mode-sum [n : int] : int
+  (let [p (mk-mode n)]
+    (match p (Drag v k) (+ (vec-len v) k) (Idle) 0 (Pick k) k)))
+(defn mode-local [n : int] : int
+  (let [p (Drag (vec-of 4 5) n)]
+    (match p (Drag v k) (+ (vec-len v) k) (Idle) 0 (Pick k) k)))
+(defn loop-sum [n : int] : int
+  (let [^mut acc 0 ^mut i 0]
+    (while (< i n)
+      (set! acc (+ acc (match (maybe-vec i) (Some v) (vec-len v) None 0)))
+      (set! i (+ i 1)))
+    acc))
+(defn main [] : int
+  (println (vec-len (take-out 3)))
+  (println (push-in 3))
+  (println (lend 4))
+  (println (lend 0))
+  (println (two-matches 9))
+  (println (early 3))
+  (println (branchy 6))
+  (println (branchy 1))
+  (println (opt-map 3))
+  (println (res 3))
+  (println (res 0))
+  (println (res-direct 5))
+  (println (res-direct -1))
+  (println (mode-sum 3))
+  (println (mode-sum 1))
+  (println (mode-sum 0))
+  (println (mode-local 10))
+  (println (loop-sum 100))
+  0)

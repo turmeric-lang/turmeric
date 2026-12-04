@@ -5561,6 +5561,23 @@ char *fresh_defer_env(EmitCtx *ctx) {
     return p;
 }
 
+char *defer_env_field_name(Binding *const *captures, uint8_t n, uint8_t j) {
+    char *f = raw_name_for_binding(captures[j]);
+    bool dup = false;
+    for (uint8_t k = 0; k < j && k < n && !dup; k++) {
+        char *g = raw_name_for_binding(captures[k]);
+        dup = strcmp(f, g) == 0;
+        free(g);
+    }
+    if (!dup) return f;
+    size_t sz = strlen(f) + 16;
+    char *r = (char *)malloc(sz);
+    if (!r) { fprintf(stderr, "tur: oom\n"); abort(); }
+    snprintf(r, sz, "%s_d%u", f, (unsigned)j);
+    free(f);
+    return r;
+}
+
 /* Phase 4 v1: Register a defer thunk to be emitted at file scope */
 void register_defer_thunk(EmitCtx *ctx, const char *name, const Expr *body, 
                                   Binding **captures, uint8_t n_captures, 
@@ -5592,7 +5609,7 @@ void emit_pending_defer_thunks(EmitCtx *ctx, Buf *decls, Buf *out) {
             for (uint8_t i = 0; i < thunk->n_captures; i++) {
                 if (i > 0) buf_puts(decls, "; ");
                 Binding *captured = thunk->captures[i];
-                char *field = raw_name_for_binding(captured);
+                char *field = defer_env_field_name(thunk->captures, thunk->n_captures, i);
                 buf_printf(decls, "%s %s",
                            type_c_name(captured->type), field);
                 free(field);
@@ -7521,9 +7538,14 @@ static char *capture_env_access(EmitCtx *ctx, const Binding *b) {
         }
     }
     /* Phase 4 v1: captured binding in a defer thunk -> env_var_name->field. */
+    int defer_idx = -1;
     if (!env && ctx->env_var_name && ctx->defer_captures) {
         for (uint8_t i = 0; i < ctx->n_defer_captures; i++) {
-            if (ctx->defer_captures[i] == b) { env = ctx->env_var_name; break; }
+            if (ctx->defer_captures[i] == b) {
+                env = ctx->env_var_name;
+                defer_idx = i;
+                break;
+            }
         }
     }
     /* Phase 19D: captured binding in a handle body fiber function -> __env->field. */
@@ -7534,7 +7556,10 @@ static char *capture_env_access(EmitCtx *ctx, const Binding *b) {
     }
     if (!env) return NULL;
     char *field_name = (env == ctx->gen_var_name) ? gen_field_name(b)
-                                                  : raw_name_for_binding(b);
+                       : defer_idx >= 0
+                           ? defer_env_field_name(ctx->defer_captures, ctx->n_defer_captures,
+                                                  (uint8_t)defer_idx)
+                           : raw_name_for_binding(b);
     size_t sz = strlen(env) + strlen(sep) + strlen(field_name) + 1;
     char *result = (char *)malloc(sz);
     if (!result) { fprintf(stderr, "tur: oom\n"); abort(); }

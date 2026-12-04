@@ -15277,6 +15277,7 @@ Expr *elab_defn(Elab *e, const Form *call) {
     if (b) b->source_fn_def = fd;  /* MB1: Binding -> FnDef link */
     fd->params = params;
     fd->n_params = n_params;
+    body = elab_owned_fn_value_leftovers(e, b, body);
     fd->body = body;
     hrt_rank2_pending_flush(e, b);
     /* reflected-measures RF0: the eager verdict, now that the purity walk can

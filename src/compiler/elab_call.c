@@ -6323,7 +6323,11 @@ static Expr *elab_call_inner(Elab *e, Form *call) {
     if (name == e->sym_defopaque) return elab_defopaque(e, call);
     /* Phase G0: ADTs */
     if (name == e->sym_defdata) return elab_hoist_nested_type_def(e, call, elab_defdata(e, call));
-    if (name == e->sym_match) return elab_match(e, call);
+    if (name == e->sym_match) {
+        Expr *r = elab_match(e, call);
+        if (g_opt_owned_containers && r) r = elab_owned_hoist_fresh_scrutinee(e, r);
+        return r;
+    }
     if (name == e->sym_defgadt) return elab_hoist_nested_type_def(e, call, elab_defgadt(e, call));
     if (name == e->sym_coerce)  return elab_coerce(e, call);
     /* Phase 12: Borrow traits */

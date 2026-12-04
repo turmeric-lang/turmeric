@@ -34,6 +34,12 @@ sentence above does not cover them. If you touch this file, check
 `ls docs/reported/` against it -- an index that silently omits a quarter of the
 directory is worse for triage than no index.
 
+## Found executing owned-containers-plan P5, a builder that hands its struct back (filed 2026-12-04)
+
+| Report | Severity | One line |
+| --- | --- | --- |
+| [mut-wide-struct-param-reassigned-is-cc-error](mut-wide-struct-param-reassigned-is-cc-error.md) | low (cc error) | `(defn f [^mut w : W] : W (do (set! w (W 7 7 7)) w))` with a W wider than 16 bytes fails in cc: the parameter is a `const T *` (Phase D) and the `set!` assigns a `T` to it. Flag-independent; jit and the interpreter run it. The read-side holes of the same ABI (a `do`/`let`/literal `match` arm yielding the parameter) were fixed the same day |
+
 ## Found executing owned-containers-plan P7, a generic recursive sum global (filed 2026-12-03)
 
 | Report | Severity | One line |

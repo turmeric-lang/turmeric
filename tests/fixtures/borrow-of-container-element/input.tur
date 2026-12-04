@@ -1,0 +1,18 @@
+;; `(& (vec-get v i))` of a by-value struct element lends the element's box:
+;; the read is spelled as the element's carrier word, and `&` used to take
+;; the address of that word, which the callee read as the struct (a wrong
+;; value, an ASan stack-buffer-overflow).  A wide struct and a narrow one.
+(defstruct Item [name : cstr weight : int])
+(defstruct P [a : int b : int c : int])
+(defn w [p : &P] : int (+ (. @p a) (. @p c)))
+(defn w2 [p : &Item] : int (. @p weight))
+(defn main [] : int
+  (let [v (:: (vec-new) (Vec P))
+        u (:: (vec-new) (Vec Item))]
+    (vec-push! v (P 1 2 3))
+    (vec-push! u (Item "x" 5))
+    (let [q (vec-get v 0)]
+      (println (w (& q))))
+    (println (w (& (vec-get v 0))))
+    (println (w2 (& (vec-get u 0)))))
+  0)

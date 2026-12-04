@@ -4063,6 +4063,32 @@ Expr *elab_let(Elab *e, const Form *call) {
             (void)elab_owned_place_skip_set(saved);
             return r;
         }
+        /* P5: a `let` whose whole body is another `let`, `(let [s (make)]
+         * (let [t (add s 1)] ...))`, is the one `let` of both binding
+         * vectors -- the same scopes, in the same order, ending at the same
+         * place -- so the hand-off from `s` to `t` is decided as it is in
+         * `(let [s (make) t (add s 1)] ...)`: the inner `let` would otherwise
+         * settle `t` before the outer one knows `s` hands its struct on. */
+        if (call->as.list.len == 3 && call->as.list.items[1]->tag == F_VEC) {
+            const Form *in = call->as.list.items[2];
+            if (in->tag == F_LIST && in->as.list.len >= 3 &&
+                in->as.list.items[0]->tag == F_SYM &&
+                in->as.list.items[0]->as.sym == e->sym_let &&
+                in->as.list.items[1]->tag == F_VEC &&
+                call->as.list.items[1]->as.list.len + in->as.list.items[1]->as.list.len <= 24) {
+                const Form *ob = call->as.list.items[1], *ib = in->as.list.items[1];
+                uint32_t nb = ob->as.list.len + ib->as.list.len;
+                Form **bi = (Form **)arena_alloc(e->arena, (nb ? nb : 1) * sizeof(Form *));
+                memcpy(bi, ob->as.list.items, ob->as.list.len * sizeof(Form *));
+                memcpy(bi + ob->as.list.len, ib->as.list.items, ib->as.list.len * sizeof(Form *));
+                uint32_t nl = in->as.list.len;
+                Form **li = (Form **)arena_alloc(e->arena, nl * sizeof(Form *));
+                li[0] = call->as.list.items[0];
+                li[1] = form_vec(e->arena, ob->span, bi, nb);
+                for (uint32_t q = 2; q < nl; q++) li[q] = in->as.list.items[q];
+                return elab_let(e, form_list(e->arena, call->span, li, nl));
+            }
+        }
     }
     Form *bindings_form = call->as.list.items[1];
     if (bindings_form->tag != F_VEC) {
@@ -8394,9 +8420,17 @@ Expr *elab_set(Elab *e, const Form *call) {
      * value is not moved by that (elab_owned_place_self_move) -- here too,
      * where no rewrite runs (the interpreter). */
     const Binding *saved_self = g_ov_place_self_value;
-    if (g_opt_owned_containers && b->owned_place_id) g_ov_place_self_value = b;
+    const Binding *saved_target = g_ov_place_set_target;
+    if (g_opt_owned_containers && b->owned_place_id) {
+        g_ov_place_self_value = b;
+        /* The interpreter skips the rewrite, so the place is the target of
+         * its own plain `set!`: a by-value rebuild of it there is lent, as
+         * the compiled rewrite lends it (elab_owned_global_struct_lent). */
+        if (g_interpret_mode) g_ov_place_set_target = b;
+    }
     Expr *value = elab_form(e, value_form);
     g_ov_place_self_value = saved_self;
+    g_ov_place_set_target = saved_target;
     e->expected_type = set_prev_expected;
     if (!value) return NULL;
     if (own_revive) b->is_moved = false;

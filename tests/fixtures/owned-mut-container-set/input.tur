@@ -1,0 +1,97 @@
+;; A `^mut` container local whose elements own nothing may be reassigned a
+;; fresh container with `set!`: each `set!` frees the container it replaces,
+;; and the scope frees the last one (or hands it on as its value).  Under
+;; requires.leak-check, every container here is freed exactly once.
+
+;; A persistent map rebuilt in place.
+(defn assoc-twice [] : int
+  (let [^mut m (:: (map-new) (Map int int))]
+    (set! m (map-assoc m 1 2))
+    (set! m (map-assoc m 3 4))
+    (map-count m)))
+
+;; A Vec replaced after use.
+(defn replace-vec [] : int
+  (let [^mut v (:: (vec-new) (Vec int))]
+    (vec-push! v 1)
+    (set! v (:: (vec-new) (Vec int)))
+    (vec-push! v 2)
+    (vec-len v)))
+
+;; A set! on one arm only.
+(defn in-branch [c : bool] : int
+  (let [^mut v (:: (vec-new) (Vec int))]
+    (vec-push! v 1)
+    (if c (set! v (:: (vec-new) (Vec int))) nil)
+    (vec-push! v 2)
+    (vec-len v)))
+
+;; A set! every turn of a loop, with an early return out of it.
+(defn in-loop [n : int] : int
+  (let [^mut v (:: (vec-new) (Vec int))
+        ^mut i 0]
+    (while (< i n)
+      (when (= i 3) (return (+ 100 (vec-len v))))
+      (set! v (:: (vec-new) (Vec int)))
+      (vec-push! v i)
+      (vec-push! v i)
+      (set! i (+ i 1)))
+    (vec-len v)))
+
+;; A MutableMap and a Set.
+(defn mm [] : int
+  (let [^mut m (:: (mutmap-new) (MutableMap int int))]
+    (mutmap-set! m (hash 1) 1 10)
+    (set! m (:: (mutmap-new) (MutableMap int int)))
+    (mutmap-set! m (hash 2) 2 20)
+    (mutmap-len m)))
+
+(defn st [] : int
+  (let [^mut s (:: (set-new) (Set int))]
+    (set! s (set-add s (hash 1) 1))
+    (set! s (set-add s (hash 2) 2))
+    (set! s (set-add s (hash 2) 2))
+    (set-count s)))
+
+;; The local handed on as the function's value: a fresh map for the caller.
+(defn index [n : int] : (Map int int)
+  (let [^mut m (:: (map-new) (Map int int))
+        ^mut i 0]
+    (while (< i n)
+      (set! m (map-assoc m i (* i i)))
+      (set! i (+ i 1)))
+    m))
+
+;; A double buffer: a fresh local handed over as its let's last act.
+(defn step [cur : (Vec int)] : (Vec int)
+  (let [nx (:: (vec-new) (Vec int))
+        ^mut i 0]
+    (while (< i (vec-len cur))
+      (vec-push! nx (+ (vec-get cur i) 1))
+      (set! i (+ i 1)))
+    nx))
+
+(defn generations [gens : int] : int
+  (let [^mut cur (:: (vec-new) (Vec int))
+        ^mut g 0]
+    (vec-push! cur 1)
+    (vec-push! cur 2)
+    (while (< g gens)
+      (let [nx (step cur)]
+        (set! cur nx))
+      (set! g (+ g 1)))
+    (+ (vec-get cur 0) (vec-get cur 1))))
+
+(defn main [] : int
+  (println (assoc-twice))
+  (println (replace-vec))
+  (println (in-branch true))
+  (println (in-branch false))
+  (println (in-loop 2))
+  (println (in-loop 6))
+  (println (mm))
+  (println (st))
+  (let [ix (index 5)]
+    (println (map-count ix)))
+  (println (generations 5))
+  0)

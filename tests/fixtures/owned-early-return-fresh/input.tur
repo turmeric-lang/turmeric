@@ -1,0 +1,29 @@
+;; A function returns a fresh container only when every value it hands back
+;; is one: the body's and each early `return`'s.  `pick` returns the global
+;; `gv` on one path, so its caller must not free what it got (it used to:
+;; a use after free of `gv`).  `early` returns its own fresh local on both
+;; paths, so its caller frees it.  Leak-checked: everything is freed once.
+
+(def ^mut gv : (Vec int) (:: (vec-new) (Vec int)))
+
+(defn pick [c : bool] : (Vec int)
+  (if c (return gv) nil)
+  (:: (vec-new) (Vec int)))
+
+(defn early [n : int] : (Vec int)
+  (let [v (:: (vec-new) (Vec int))]
+    (when (< n 0) (return v))
+    (vec-push! v n)
+    v))
+
+(defn main [] : int
+  (vec-push! gv 5)
+  (let [r (pick true)]
+    (println (vec-len r)))
+  (vec-push! gv 6)
+  (println (vec-len gv))
+  (let [e (early -1)]
+    (println (vec-len e)))
+  (let [e (early 2)]
+    (println (vec-len e)))
+  0)
