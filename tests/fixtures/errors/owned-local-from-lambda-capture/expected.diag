@@ -1,0 +1,2 @@
+owned-local-from-lambda-capture/input.tur:7:33: error [TUR-E0719]
+function value that may hand back a value something else owns

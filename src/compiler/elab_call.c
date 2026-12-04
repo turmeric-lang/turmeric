@@ -6562,9 +6562,14 @@ static Expr *elab_call_inner(Elab *e, Form *call) {
      * error from elab_atomically. */
     if (name == e->sym_atomically) return elab_atomically(e, call);
     if (name == e->sym_retry) return elab_retry(e, call);
-    if (name == e->sym_check && call->as.list.len == 2)
+    /* `check` and `or-else` are common names: outside an stm block, where
+     * the STM forms mean nothing, a function of the program's own by that
+     * name is the one called (stm-check-shadows-user-defn). */
+    if (name == e->sym_check && call->as.list.len == 2 &&
+        (elab_in_stm || !scope_lookup(e->scope, name)))
         return elab_check(e, call);
-    if (name == e->sym_or_else && call->as.list.len == 3)
+    if (name == e->sym_or_else && call->as.list.len == 3 &&
+        (elab_in_stm || !scope_lookup(e->scope, name)))
         return elab_or_else(e, call);
     if (name == e->sym_tvar_new && call->as.list.len == 2)
         return elab_tvar_new(e, call);

@@ -1,0 +1,2 @@
+owned-forward-builder-not-fresh/input.tur:8:26: error [TUR-E0719]
+it is a call of a function that does not build a new one on every path

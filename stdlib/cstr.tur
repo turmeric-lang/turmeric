@@ -6,7 +6,8 @@
 ;;; you just want to walk a literal like `"1+2*(3+4)"` byte by byte
 ;;; without allocating a view.
 ;;;
-;;; Not autoloaded: `(import cstr :refer [cstr-len cstr-nth])` explicitly.
+;;; Not autoloaded: inside a `defmodule`, `(import cstr :refer [cstr-len
+;;; cstr-nth])`; in a file with no `defmodule`, `(load "stdlib/cstr.tur")`.
 ;;; See docs/archive/history/no-cstr-byte-primitives-pure-turmeric.md for why (an
 ;;; earlier attempt to autoload perturbed Vec element-type inference).
 ;;;

@@ -1,0 +1,40 @@
+;; owned-containers: a builder that recurses takes its own calls for fresh
+;; (a greatest fixed point, as a deep sum's), so its result is pushed and
+;; dropped like any fresh Vec; a function that hands back the Vec it was
+;; given is an owner when that Vec was fresh at the call.
+(defn row [n : int] : (Vec int)
+  (if (= n 0)
+    (vec-new)
+    (let [r (row (- n 1))]
+      (vec-push! r n)
+      r)))
+
+(defn table [n : int] : (Vec (Vec int))
+  (if (= n 0)
+    (vec-new)
+    (let [t (table (- n 1))]
+      (vec-push! t (row n))
+      t)))
+
+(defn collect [n : int acc : (Vec int)] : (Vec int)
+  (if (= n 0) acc (do (vec-push! acc n) (collect (- n 1) acc))))
+
+(defn pick [^borrow v : (Vec int) c : int] : (Vec int)
+  (if (> c 0) v (vec-new)))
+
+(defn main [] : int
+  (let [t     (table 5)
+        ^mut s 0
+        ^mut i 0]
+    (while (< i (vec-len t))
+      (set! s (+ s (vec-len (vec-get t i))))
+      (set! i (+ i 1)))
+    (println s))
+  (let [rows (vec-new)]
+    (vec-push! rows (collect 3 (vec-new)))
+    (vec-push! rows (collect 2 (vec-of 9)))
+    (let [r (pick (vec-of 4 5 6) 1)]
+      (vec-push! rows r))
+    (println (+ (vec-len (vec-get rows 0)) (vec-len (vec-get rows 1))))
+    (println (vec-len (vec-get rows 2))))
+  0)

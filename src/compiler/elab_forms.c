@@ -3591,6 +3591,12 @@ void arm_moves_merge(ArmMoves *am) {
                 all_consumed = false;
         }
         mb->is_moved = before || (any_voter && all_moved);
+        if (g_opt_owned_containers) {
+            bool some = false;
+            for (uint32_t ai = 0; ai < am->n_arms && !some; ai++)
+                some = am->arm_moved[ai] && !am->arm_leaves[ai] && am->arm_moved[ai][i];
+            elab_owned_join_moved(mb, before, some);
+        }
         if (usage_state_is_per_path(mb)) mb->usage_state = usage;
         if (before || !mb->scope_drop_inst || !any_consumed) continue;
         /* Some arm that continues handed it on.  Every arm that did not --
@@ -7724,6 +7730,7 @@ Expr *elab_if(Elab *e, const Form *call) {
                 continue;
             }
             mb->is_moved = before_states[i] || (tm && em);
+            elab_owned_join_moved(mb, before_states[i], tm || em);
             if (pp) mb->usage_state = tu > eu ? tu : eu;
             if (then_diverges || !owes || tc == ec) continue;
             if (tc) drop_in_else[n_drop_in_else++] = mb;
@@ -8018,6 +8025,8 @@ Expr *elab_if(Elab *e, const Form *call) {
     } else {
         /* Without else, then-branch moves are not guaranteed after the if. */
         move_state_restore(move_bindings, before_states, n_move_bindings);
+        for (uint32_t i = 0; !then_diverges && i < n_move_bindings; i++)
+            elab_owned_join_moved(move_bindings[i], before_states[i], then_states[i]);
         /* ...which leaves a local the then-branch handed on with no single
          * answer at scope exit either.  The missing else is the path that
          * still owns it, so it is given one that releases it. */
@@ -8656,7 +8665,10 @@ Expr *elab_set(Elab *e, const Form *call) {
     g_ov_place_set_target = saved_target;
     e->expected_type = set_prev_expected;
     if (!value) return NULL;
-    if (own_revive) b->is_moved = false;
+    if (own_revive) {
+        b->is_moved = false;
+        b->owned_maybe_moved = false;
+    }
     /* owned-containers-plan P6, R1: what a place is given must be an owner. */
     if (g_opt_owned_containers && b->owned_place_id &&
         !elab_owned_check_place_value(b, value))

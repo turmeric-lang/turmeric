@@ -1052,6 +1052,9 @@ typedef struct Elab {
      * once every fact is final (elab_owned_resolve_deferred_reads). */
     void *owned_reinfer_pending;
     void *owned_r2_pending;
+    /* ...and R1 moves of such a callee's result into a `^own` slot (a
+     * recursive or forward builder's), taken as owners until then. */
+    void *owned_r1_pending;
     /* P7: reads of a global place's element held in a `let`, checked
      * against takes once every callee's facts are final. */
     void *owned_place_reads;
@@ -2589,6 +2592,11 @@ Expr *elab_owned_hoist_fresh_args(Elab *e, Expr *call);
 bool elab_owned_view_arg_hoist(Elab *e, Expr *init, struct LetBinding *out);
 bool elab_owned_returns_arg_hoist(Elab *e, Expr *init, struct LetBinding *out);
 bool elab_owned_alias_check_not_moved(const Binding *b, Span use_span, const char *use_desc);
+/* owned-containers: the join of an `if`/`match` some continuing arm of which
+ * moved `b` into an owner, and some did not -- `b` reads as moved after it. */
+void elab_owned_join_moved(Binding *b, bool moved_before, bool moved_on_some_arm);
+bool elab_owned_drop_reads_maybe_moved(const Binding *b);
+bool elab_owned_taken_field_use(const Binding *b, Span use_span);
 Binding *elab_owned_taken_binder_read(Elab *e, const Form *recv, const char *field,
                                       uint32_t len);
 Expr *elab_owned_hoist_fresh_scrutinee(Elab *e, Expr *m);
@@ -2650,9 +2658,14 @@ Expr *elab_owned_container_scope_drops(Elab *e, LetBinding *binds, uint32_t n_bi
                                        const bool *moved_during_init, Expr *body,
                                        Span span);
 /* P7: the parameters of the defn whose body is being elaborated (a call
- * forwarding one of them to a lending generic, ov_check_fnres_call). */
-void elab_owned_body_params(const Symbol *fn_name, Binding *const *params,
+ * forwarding one of them to a lending generic, ov_check_fnres_call; P5: a
+ * builder parameter's result taken for fresh, ov_fnparam_call_fresh). */
+void elab_owned_body_params(Elab *e, const Symbol *fn_name, Binding *const *params,
                             uint32_t n_params);
+/* P5: check every call of a function that moves what a function parameter
+ * returns into an owner against the function handed in, and refuse a use of
+ * one as a value (ov_note_fnfresh), once every fact is final. */
+void elab_owned_check_fnfresh(Elab *e, Expr *const *items, uint32_t n_items);
 /* owned-drop-parameter-is-never-dropped (elab_fns.c). */
 void elab_owned_params_mark(Elab *e, const Form *call, uint32_t body_start,
                             const Symbol *fn_name,

@@ -4805,7 +4805,34 @@ Expr *elab_match(Elab *e, const Form *call) {
                     if (lit_leave_ty.kind == TY_UNKNOWN) lit_leave_ty = body->type;
                     continue;
                 }
-                if (lit_result.kind == TY_UNKNOWN) lit_result = body->type;
+                /* literal-match-nil-arm-beside-value-arm: a `nil` arm beside
+                 * one with a value -- `0 (do .. 1) _ (println 2)` -- is the
+                 * shape the `if` join refuses ("if branches have mismatched
+                 * types"); here the first arm typed the match, and the other
+                 * was assigned to its temporary: `int64_t t = ((void)0)`, a C
+                 * compile error. */
+                if (lit_result.kind != TY_UNKNOWN && body->type.kind != TY_UNKNOWN) {
+                    TypeKind rk = lit_result.kind, bk = body->type.kind;
+                    bool rn = rk == TY_NIL, bn = bk == TY_NIL;
+                    bool open = rk == TY_NEVER || bk == TY_NEVER || rk == TY_ANY ||
+                                bk == TY_ANY || rk == TY_TYVAR || bk == TY_TYVAR;
+                    if (rn != bn && !open) {
+                        diag_emit_with_code(DIAG_ERROR, body_form->span,
+                                            TUR_E0001_TYPE_MISMATCH,
+                                            "match: arm types are incompatible -- "
+                                            "expected %s (from earlier arm), got %s; "
+                                            "end each arm with a value of one type",
+                                            typekind_to_string(rk), typekind_to_string(bk));
+                        arm_moves_free(&lm); arm_linear_free(&ll);
+                        return NULL;
+                    }
+                }
+                /* (an arm that never ends -- `0 (do .. (panic "x"))` -- yields
+                 * nothing either: as the first arm it typed the match `never`,
+                 * and a later `nil` arm was assigned to its temporary) */
+                if (lit_result.kind == TY_UNKNOWN ||
+                    (lit_result.kind == TY_NEVER && body->type.kind != TY_UNKNOWN))
+                    lit_result = body->type;
                 /* match-join-of-ctor-arm-and-byvalue-arm-reaches-cc: the
                  * result is the first arm's type, so `(match c true (Ok 1.25)
                  * false r)` was the carrier `(Result float B)` over a by-value

@@ -1,0 +1,10 @@
+;; owned-containers P5: a local bound to a call of a lambda that returns a
+;; global's container is not its owner; pushing it is refused.
+(def ^mut gv (:: (vec-of 1 2) (Vec int)))
+(defn main [] : int
+  (let [out (vec-new)
+        f   (fn [] : (Vec int) gv)]
+    (let [r (f)] (vec-push! out r))
+    (println (vec-len out)))
+  (println (vec-len gv))
+  0)

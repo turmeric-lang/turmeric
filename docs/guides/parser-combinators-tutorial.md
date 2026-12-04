@@ -65,7 +65,8 @@ equivalent Haskell tutorial would have handed us.
 For a **byte-oriented** parser we want to walk the source one character
 at a time. The natural Turmeric type is a `:cstr` plus `cstr-nth` from
 `stdlib/cstr` (not autoloaded, so it takes a
-`(import cstr :refer [cstr-len cstr-nth])`). For the tutorial we keep
+`(import cstr :refer [cstr-len cstr-nth])` inside a `defmodule`, or a
+`(load "stdlib/cstr.tur")` in a file without one). For the tutorial we keep
 the input as a **list of characters** instead -- a plain cons list
 walked with `stdlib/list`'s `list-head` and `list-tail` -- because it
 lets every combinator take the same input type (an `int` list carrier)

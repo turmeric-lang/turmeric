@@ -1,0 +1,11 @@
+;; owned-containers: a loop whose body moves an outer container local on
+;; one arm of an `if` may move it again on the next pass.
+(defn main [] : int
+  (let [rows (vec-new)
+        xs   (vec-of 1 2)
+        ^mut i 0]
+    (while (< i 3)
+      (if (> i 0) (vec-push! rows xs) (println 0))
+      (set! i (+ i 1)))
+    (println (vec-len rows)))
+  0)

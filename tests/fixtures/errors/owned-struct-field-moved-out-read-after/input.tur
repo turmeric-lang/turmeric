@@ -1,0 +1,12 @@
+;; owned-containers P5: once a container field of a struct local has moved
+;; into an owner, the local no longer has it -- reading it again would read
+;; freed memory once the owner drops it.  (Its other fields may still be read.)
+(defstruct Acc [xs : (Vec int) ys : (Vec int) n : int])
+(defn mk [k : int] : Acc (Acc (vec-of k) (vec-of 1 2 3) k))
+(defn main [] : int
+  (let [rows (vec-new)]
+    (let [a (mk 7)]
+      (vec-push! rows (.xs a))
+      (println (vec-len (.xs a))))
+    (println (vec-len rows)))
+  0)

@@ -1,0 +1,12 @@
+;; owned-containers: a container local one arm of an `if` moved into an
+;; owner reads as moved after the `if` -- moving it again (or reading it)
+;; would use what `rows` now owns, and free it twice.
+(defn main [] : int
+  (let [rows  (vec-new)
+        rows2 (vec-new)
+        xs    (vec-of 1 2)
+        ^mut i 1]
+    (if (> i 0) (vec-push! rows xs) (println 0))
+    (vec-push! rows2 xs)
+    (println (vec-len rows)))
+  0)

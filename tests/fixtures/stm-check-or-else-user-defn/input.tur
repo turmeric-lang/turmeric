@@ -1,0 +1,25 @@
+;; A program's own `check` and `or-else` are called outside an stm block,
+;; where the STM forms of those names mean nothing; inside one, `check` is
+;; still the STM guard.  (stm-check-shadows-user-defn: every call used to
+;; elaborate as the STM form, TUR-E0009.)
+(defn check [x : int] : (Result int cstr)
+  (if (< x 0) (Err "negative") (Ok (* x 2))))
+
+(defn or-else [a : int b : int] : int
+  (if (= a 0) b a))
+
+(defn show [r : (Result int cstr)] : void
+  (match r
+    (Ok n) (println n)
+    (Err e) (println e)))
+
+(defn main [] : int
+  (show (check 4))
+  (show (check -1))
+  (println (or-else 0 7))
+  (println (or-else 3 7))
+  (let [tv (tvar/new 10)]
+    (atomically (stm (or-else (stm (check false) (tvar/write tv 99) (tvar/cas tv 0 0))
+                              (stm (tvar/cas tv 10 23)))))
+    (println (atomically (stm (tvar/cas tv 23 23)))))
+  0)

@@ -1,0 +1,35 @@
+;; owned-containers P5: a function that pushes what a function parameter of
+;; its returns -- `(vec-push! out (mk n))` with `mk : (fn [int] (Vec int))` --
+;; takes the value for fresh, and every call of it is checked to hand in a
+;; function that builds a new container each time: a named builder, a lambda
+;; that builds one (capturing only what it copies), a local bound to either,
+;; or a parameter of the caller's, which then demands the same of ITS
+;; callers.  (TUR-E0719 before: the result might have been a global's.)
+(def ^mut gv (:: (vec-of 1 2) (Vec int)))
+(defn mk-row [n : int] : (Vec int) (vec-of n n n))
+(defn build [mk : (fn [int] (Vec int)) n : int] : int
+  (let [out (vec-new)]
+    (vec-push! out (mk n))
+    (let [r (mk (+ n 1))] (vec-push! out r))
+    (+ (vec-len (vec-get out 0)) (vec-len (vec-get out 1)))))
+;; forwards its own parameter: inherits the demand
+(defn outer [g : (fn [int] (Vec int))] : int (build g 2))
+;; recursive
+(defn fill [mk : (fn [int] (Vec int)) out : (Vec (Vec int)) n : int] : int
+  (if (= n 0)
+    (vec-len out)
+    (do (vec-push! out (mk n)) (fill mk out (- n 1)))))
+(defn main [] : int
+  (let [k 5
+        f (fn [n : int] : (Vec int) (vec-of n k))
+        h mk-row
+        acc (vec-new)]
+    (println (build mk-row 3))
+    (println (build (fn [n : int] : (Vec int) (let [v (vec-new)] (vec-push! v n) v)) 3))
+    (println (build f 1))
+    (println (build h 1))
+    (println (outer mk-row))
+    (println (fill mk-row acc 4))
+    (println (vec-len (vec-get acc 0))))
+  (println (vec-len gv))
+  0)

@@ -2808,6 +2808,225 @@ Each phase lands with a leak-checked fixture for what it frees and an
        neither infers others again from its facts nor defers a refusal,
        since it may be rolled back. Fixtures `owned-deep-sum-built-over-arg`
        (the evaluator first) and `errors/owned-cycle-element-kept`.
+     - **A recursive builder's own call, pushed** (2026-12-04). `(defn build
+       [d] (if (= d 0) (Leaf 1) (Node (vec-of (build (- d 1)) (Leaf d)))))`
+       -- every recursive tree builder, a deep sum or a struct `T [kids :
+       (Vec T)]` alike, and one whose helper is defined after it -- was a
+       false TUR-E0719: R1 asks whether the pushed call builds a new value,
+       and the callee being elaborated (or not yet reached) has no facts.
+       A local bound to the same call was accepted, so only the direct
+       spelling was refused. While a call's `^own` arguments are checked,
+       a call to a function whose facts are not final is now taken for a
+       fresh value and recorded (`ov_r1_defer`); once every body is in, the
+       same question is asked of the final facts
+       (`elab_owned_resolve_deferred_reads`) and a refusal is reported at the
+       argument as it would have been. The deferred questions move nothing:
+       a builder accepted only through the locals it is handed is refused, as
+       before. Fixtures `owned-recursive-tree-builders` and
+       `errors/owned-forward-builder-not-fresh`.
+     - **A local bound to a global's getter, moved** (2026-12-04, a
+       use-after-free). R1 took any call's result for an owner, so `(let [r
+       (getrow 0)] (vec-push! rows r))` with `(defn getrow [d] g-row)` moved
+       the global's Vec into `rows`, which freed it; `(vec-len g-row)` read
+       freed memory. So did a `^mut` global's (a place) handed back, a
+       closure from `(defn get-h [] g-h)`, a node built over such a local,
+       and a field or a `match` binder of a global. A function now records that its value may be, or hold,
+       a value a global still owns (`owned_returns_global`: the global
+       itself, a field, element or binder of one, a constructor over one, or
+       a call that may -- a least fixed point, inferred again across a
+       cycle), and a local bound to a call of it is refused as one bound to
+       the global is (`ov_local_shares`, for a deep sum's node too); a
+       callee whose facts are not final is asked once they are. Fixtures
+       `errors/owned-local-from-global-getter`,
+       `errors/owned-local-from-forward-global-getter`,
+       `errors/owned-closure-from-global-getter` and
+       `errors/owned-node-from-global-getter`.
+     - **A local bound to a call that hands back its argument, moved**
+       (2026-12-04, a use-after-free). The same leniency let `(let [r (pick
+       xs 1)] (vec-push! rows r))` through, with `(defn pick [^borrow v c]
+       (if (> c 0) v (vec-new)))`: `r` may be `xs`, so `rows` freed `xs`'s
+       Vec at its scope's end and a later `(vec-len xs)` read freed memory
+       -- for a lent (unannotated) parameter too, and a field of a borrowed
+       struct (`(.xs h)` on one path). The same walk records which
+       parameters the value may be or hold (`owned_returns_param_may`), and
+       a local bound to such a call is refused unless the function consumes
+       that argument (`own_param_mask`) or it was fresh at the call (then
+       the value owns it: a fresh argument a callee may hand back is not
+       freed after the call). A typed identity over a borrowed parameter is
+       that parameter. Fixtures `errors/owned-local-from-borrowed-handback`,
+       `errors/owned-local-from-lent-handback` and
+       `errors/owned-local-from-borrowed-field`.
+     - **A recursive container builder** (2026-12-04). `(defn row [n] (if (=
+       n 0) (vec-new) (let [r (row (- n 1))] (vec-push! r n) r)))` was not
+       inferred fresh -- its own call read as unknown -- so `(vec-push! t
+       (row n))` was a false TUR-E0719 and `(let [r (row 5)] ...)` leaked.
+       `owned_vec_returns_fresh` is now a greatest fixed point, as the deep
+       sum's is: one pass from `true` settles it. Fixture
+       `owned-recursive-container-builders`.
+     - **Builders that call each other** (2026-12-04). `evens` and `odds`,
+       each building its Vec over the other's result, were inferred against
+       each other's facts as they stood -- not fresh, since neither was yet
+       -- and then waited on each other for good, so `(vec-push! rows (evens
+       4))` was a false TUR-E0719 (a tree pair `ta`/`tb` of a deep sum the
+       same). Once the waiting functions wait only on each other (a closed
+       set: every callee outside it is final), the set is taken at its
+       greatest fixed point -- every member's result fresh to start with,
+       inferred again until nothing moves -- and its facts are final
+       (`ov_reinfer_close_cycle`). A cycle one member of which may hand back
+       a global's container stays refused. Fixtures
+       `owned-mutual-recursive-builders` and
+       `errors/owned-mutual-builder-returns-global`.
+     - **A local moved on one arm, used after the join** (2026-12-04, a
+       use-after-free). The base language reads a value an `if` or `match`
+       moved on one arm only as not moved after it -- the other arm, which
+       still owns it, releases it. For a container local R1 moved into an
+       owner that was a hole: `(if c (vec-push! rows xs) ...)` then
+       `(vec-push! rows2 xs)` freed it twice, a read after `rows`'s scope
+       read freed memory, and a `while` whose body moved an outer local on
+       one arm (or took a field out of a `match` on one) moved it again on
+       the next pass, since the loop's check never saw the move. Such a
+       local now reads as moved after the join (`elab_owned_join_moved`,
+       `owned_maybe_moved`): a later use is TUR-E0005 and so is the loop.
+       The scope exit still drops it on the paths that kept it, asking
+       `owned_maybe_moved` rather than `is_moved` whether it was moved on
+       every path. A `^mut` local reset with `set!` reads as unmoved again.
+       Fixtures `errors/owned-moved-on-one-arm-moved-again`,
+       `errors/owned-moved-on-one-arm-read-after`,
+       `errors/owned-moved-on-one-arm-in-loop` and
+       `errors/owned-binder-take-in-loop`.
+     - **A functional update of a fresh struct local** (2026-12-04). `(defn
+       bump [k] (let [a (mk k)] (Acc (.xs a) (+ (.n a) 1))))` rebuilds the
+       struct it made around the container it already holds. The rebuild
+       inference only took a constructor's container argument from a
+       parameter or a fresh value, so `bump` was no fresh struct source: a
+       push of `(bump i)` was a false TUR-E0719 and a local of it leaked.
+       A constructor argument that is a container field of a fresh, by-value
+       struct local -- built here or by a fresh source, never set or freed
+       later -- is now a take of that field (`ov_rb_local_field`), which the
+       local's own scope then does not drop; each field at most once. A
+       function that recurses on its own update (`count-up`) settles as a
+       greatest fixed point, as the container builder's does. A fresh
+       struct handed to a callee that may hand it back is the value's own
+       (`ov_rg_arg_fresh`), so a builder chain over one stays accepted.
+       Each `if`/`match` arm takes the field on its own path, so the same
+       field taken on every arm is fresh too. An arm whose value is a
+       constructor over the field hands it to that value, and an arm that
+       does not take it drops it after its own value (`ov_sv_hand_leaves`):
+       `(if c (Acc (.xs a) 1) (Acc (vec-new) 2))` leaked `a`'s Vec on the
+       second arm before -- on the committed compiler too, with no push in
+       sight. Fixtures `owned-struct-functional-update` and
+       `owned-struct-field-update-per-arm`.
+     - **A struct local's container field moved out** (2026-12-04). `(let
+       [a (mk 1)] (vec-push! rows (.xs a)) ...)` -- one field of a struct
+       local that owns it, moved into an owner as a statement, or into a
+       struct a push builds (`(vec-push! as (Acc (.xs a) 2))`) -- was a
+       false TUR-E0719. It is now a partial move (`ov_slocal_field_take`):
+       the local reads as moved from there on, but for a read of one of its
+       other fields -- a scalar, a closure field called, another container
+       read, mutated through a `let` alias or handed out as the value -- and
+       its scope drops its other containers as before and the moved field
+       only on the paths that did not take it -- after a leaf's value, in an
+       `if`/`match` arm used as a statement (also one the elaborator
+       flattened into a later `let` binding, or one inside a statement
+       `do`, however deep), or in the `else` a `when` lacks
+       (`ov_sv_hand_leaves`, `ov_sv_hand_stmt`, `ov_sv_hand_arm`).
+       One field per local, taken at most four times, on paths of their
+       own; a second field moved out is TUR-E0719. A `return` that runs
+       after a take on its own path leaves without the field, and one that
+       runs before it (or on a path that kept it) drops it
+       (`ov_sv_after_regions`). A take on an arm that never ends -- `(do
+       (vec-push! rows (.xs a)) (return 5))`, or one that panics -- leaves
+       the field to every path that reaches past the statement: those may
+       still read it, push to it or hand it out, and it is dropped where
+       they end (`ov_sv_dead_visit`; the elaborator's join already skips
+       such an arm). Before that, a field taken on a panicking arm was
+       dropped on the other arms and then read (a use-after-free), and a
+       `return` inside an arm that kept the field dropped it twice: once at
+       the `return` and once by the arm's own trailing drop, which a
+       `return` from inside runs. Whatever follows a take's statement is
+       checked not to read the field, whatever the elaborator let through.
+       Refused where the scope cannot tell (`ov_stake_check`, TUR-E0719): a
+       `return` that may run on either side of a take (after a `when` that
+       may have taken it, on an arm that never ends), a take inside a
+       lambda, a move of the whole struct on another path, a second use of
+       the field that keeps it; a loop around it is TUR-E0005, and so is a
+       read of the field after it, a use of the whole struct, or a lambda
+       that captures it. Fixtures `owned-struct-field-moved-out`,
+       `owned-struct-field-moved-out-other-fields`,
+       `owned-struct-field-moved-out-nested-do`,
+       `owned-struct-field-moved-out-then-leave`,
+       `errors/owned-struct-field-moved-out-read-after`,
+       `errors/owned-struct-field-moved-out-in-loop`,
+       `errors/owned-struct-field-moved-out-maybe-then-return` and
+       `errors/owned-struct-field-moved-out-second-field`.
+     - **A local moved on a path that then returns** (2026-12-04, a leak on
+       the committed compiler too). `(when bad (vec-push! rows xs) (return
+       0))`, then a use of `xs`: the scope walk refused the move, and the
+       per-path hand-off refused the later use, so nothing dropped `xs` on
+       the paths that went on. A move followed by a `return` in the same
+       block, with nothing between them naming the local, now hands it to
+       its new owner and leaves (`ov_move_then_return`): that `return`
+       skips the scope's drop, as an early `return` of the local does, and
+       every other path drops it at the scope's end -- under `if`, `match`,
+       `when`, inside a loop, beside a `return` that leaves with it held.
+       Fixture `owned-move-then-return`.
+     - **A literal `match` with a `nil` arm beside a value arm** (base
+       language, 2026-12-04). `(match k 0 (do .. 1) _ (println 2))` took
+       its type from the first arm and assigned the `nil` arm to that
+       temporary -- `int64_t t = ((void)0)`, a C compile error -- where the
+       same `if` is refused. It is refused too (TUR-E0001). Fixture
+       `errors/literal-match-nil-arm-beside-value-arm`. A first arm that
+       never ends -- `0 (do (println "zero") (panic "boom"))` -- typed the
+       match `never` the same way, so a later `nil` arm met the same C
+       error; such an arm no longer sets the match's type. Fixture
+       `match-literal-never-first-arm`.
+     - **A program's own `check` or `or-else`** (base language,
+       2026-12-04, found writing realistic programs against this plan).
+       Both were taken as the STM forms everywhere, so a validator named
+       `check` could never be called (TUR-E0009 outside an `stm` block).
+       They are the STM forms only inside a transaction, or where no
+       binding of the name is in scope
+       ([stm-check-shadows-user-defn](../archive/stm-check-shadows-user-defn.md)).
+       Fixture `stm-check-or-else-user-defn`. In the same vein, `import`
+       outside a `defmodule` now says how to bring a file in instead:
+       `(load "stdlib/<name>.tur")`.
+     - **A local bound to a call through a function value, moved**
+       (2026-12-04, a use-after-free). `(let [r (f)] (vec-push! out r))`
+       with `f` a let-bound lambda returning a global's Vec (or the Vec it
+       captures, or its argument when that is a borrowed parameter) moved a
+       container something else still owned into `out`; a function
+       returning what its function parameter returns (`(defn via [f] (f))`)
+       handed in a getter did the same through a named call. A call through
+       a value is now read as the function it runs: a lambda's body (its
+       captures counted as held elsewhere, its parameters as the call's
+       arguments) or a named function's facts (`ov_fnvalue_mask`); anything
+       else -- a field, a container's element -- may be a global's. A lambda
+       that builds a new container each call is still an owner's source.
+       Fixtures `owned-fresh-lambda-result-pushed`,
+       `errors/owned-local-from-fnparam-getter`,
+       `errors/owned-local-from-lambda-global`,
+       `errors/owned-local-from-lambda-capture` and
+       `errors/owned-local-from-lambda-handback`.
+     - **A builder handed in as a parameter** (2026-12-04). `(defn build [mk
+       : (fn [int] (Vec int)) n] ... (vec-push! out (mk n)))` was a false
+       TUR-E0719 (the result might be a global's), pushed straight or bound
+       to a local first. Such a push now takes the result for fresh and
+       records the demand on `build`'s parameter (`ov_fnparam_call_fresh`);
+       once every fact is final each call of `build` is checked
+       (`elab_owned_check_fnfresh`): the function handed in must be a named
+       function that returns a new container (`owned_vec_returns_fresh`), a
+       lambda whose body builds one, or a local bound to either. A caller
+       that hands on a parameter of its own inherits the demand (a fixed
+       point), and a use of `build` as a value -- whose calls nobody sees --
+       is refused. An instance method's push stays refused, since its calls
+       go through its class. Fixtures `owned-builder-callback`,
+       `errors/owned-builder-callback-getter`,
+       `errors/owned-builder-callback-capture`,
+       `errors/owned-builder-callback-forwarded` and
+       `errors/owned-builder-callback-as-value`. Still open: a local of such
+       a call that is only read, never moved, is not dropped (it leaks, as
+       before) -- dropping it would refuse every getter handed to a function
+       that only reads what it gets.
      - **A parameter moved on some paths only** (2026-12-04). `(defn
        maybe-keep [keep xs k] (if (= k 0) (do (vec-push! keep xs) 1) (vec-len
        xs)))` consumes `xs` (P4: its callers hand it over), but nothing

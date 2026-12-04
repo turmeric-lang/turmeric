@@ -1,0 +1,38 @@
+;; owned-containers P5: a fresh struct local's container field handed to a
+;; constructor on some arms of an `if`/`match` and not on others.  An arm
+;; that takes it hands it to the struct it builds; an arm that does not
+;; drops it after its own value (it leaked there before: no scope-exit drop
+;; served both).  The same field taken on every arm is a fresh struct
+;; source too (it was a false TUR-E0719 when pushed).
+(defstruct Acc [xs : (Vec int) n : int])
+(defdata Op (Inc) (Dec) (Reset))
+(defn go0 [k : int] : Acc (Acc (vec-of k k) 0))
+(defn twoarm [k : int] : Acc
+  (let [a (go0 k)]
+    (if (> k 1) (Acc (.xs a) 1) (Acc (.xs a) 2))))
+(defn onearm [k : int] : Acc
+  (let [a (go0 k)]
+    (if (> k 1) (Acc (.xs a) 1) (Acc (vec-new) 2))))
+(defn step [op : Op k : int] : Acc
+  (let [a (go0 k)]
+    (match op
+      (Inc) (Acc (.xs a) (+ (.n a) 1))
+      (Dec) (Acc (.xs a) (- (.n a) 1))
+      (Reset) (Acc (vec-new) 0))))
+(defn main [] : int
+  (let [as (vec-new)
+        ^mut i 0]
+    (while (< i 6)
+      (vec-push! as (twoarm i))
+      (vec-push! as (onearm i))
+      (vec-push! as (step (Inc) i))
+      (vec-push! as (step (Reset) i))
+      (let [t (twoarm i) o (onearm i) s (step (Dec) i)]
+        (set! i (+ i (- (+ (.n t) (.n o) (.n s)) (+ (.n t) (.n o) (.n s))))))
+      (set! i (+ i 1)))
+    (println (vec-len as))
+    (println (vec-len (.xs (vec-get as 0))))
+    (println (vec-len (.xs (vec-get as 1))))
+    (println (.n (vec-get as 2)))
+    (println (vec-len (.xs (vec-get as 3)))))
+  0)

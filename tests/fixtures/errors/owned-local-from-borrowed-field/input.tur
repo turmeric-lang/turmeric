@@ -1,0 +1,15 @@
+;; owned-containers: a field of a borrowed struct handed back on one path
+;; is still the struct's.
+(defstruct H [xs : (Vec int)])
+
+(defn xs-of [^borrow h : H c : int] : (Vec int)
+  (if (> c 0) (.xs h) (vec-new)))
+
+(defn main [] : int
+  (let [h (H (vec-of 1 2))]
+    (let [r    (xs-of h 1)
+          rows (vec-new)]
+      (vec-push! rows r)
+      (println (vec-len rows)))
+    (println (vec-len (.xs h))))
+  0)

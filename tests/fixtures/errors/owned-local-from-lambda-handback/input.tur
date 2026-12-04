@@ -1,0 +1,12 @@
+;; owned-containers P5: a lambda that hands back its argument, called on a
+;; borrowed parameter: the local is the caller's container, not an owner.
+(defn h [^borrow v : (Vec int) out : (Vec (Vec int))] : int
+  (let [idf (fn [x : (Vec int)] : (Vec int) x)]
+    (let [r (idf v)] (vec-push! out r))
+    (vec-len out)))
+(defn main [] : int
+  (let [out (vec-new)
+        v   (vec-of 1 2)]
+    (println (h v out))
+    (println (vec-len v)))
+  0)

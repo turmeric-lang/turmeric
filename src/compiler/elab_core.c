@@ -1795,7 +1795,7 @@ static bool binding_has_suspicious_param_annotation(const Binding *b) {
 
 /* Check if a binding has been moved. Emits use-after-move diagnostic if so. */
 bool binding_check_not_moved(Binding *b, Span use_span, const char *use_desc) {
-    if (b->is_moved) {
+    if (b->is_moved && !elab_owned_drop_reads_maybe_moved(b)) {
         /* Emit use-after-move error */
         diag_emit_with_code(DIAG_ERROR, use_span, TUR_E0005_USE_AFTER_MOVE,
                             "use-after-move: %s '%s' was moved and cannot be used again",

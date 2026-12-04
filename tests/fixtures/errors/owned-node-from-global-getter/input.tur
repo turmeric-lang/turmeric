@@ -1,0 +1,20 @@
+;; owned-containers: a node built over a local the global's getter handed
+;; back would hold -- and free -- the global's tree.
+(defdata Tree (Leaf int) (Node (Vec Tree)) (Wrap Tree))
+(def g-tree (Node (vec-of (Leaf 5) (Leaf 6))))
+
+(defn getg [d : int] : Tree g-tree)
+
+(defn size [^borrow t : Tree] : int
+  (match t
+    (Leaf n) 1
+    (Node ks) (vec-len ks)
+    (Wrap u) (+ 1 (size u))))
+
+(defn main [] : int
+  (let [x (getg 0)
+        v (vec-new)]
+    (vec-push! v (Wrap x))
+    (println (vec-len v)))
+  (println (size g-tree))
+  0)

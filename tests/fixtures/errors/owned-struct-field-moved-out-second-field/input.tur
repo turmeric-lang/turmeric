@@ -1,0 +1,17 @@
+;; owned-containers P5: one container field of a struct local may move out
+;; into an owner; a second field moved out after it is refused (TUR-E0719)
+;; -- move the whole struct instead.
+(defstruct G [xs : (Vec int) ys : (Vec int) n : int])
+
+(defn mk [k : int] : G (G (vec-of k) (vec-of k (+ k 1)) k))
+
+(defn run [c : bool rows : (Vec (Vec int))] : int
+  (let [a (mk 2)]
+    (when c (vec-push! rows (.xs a)))
+    (vec-push! rows (.ys a))
+    1))
+
+(defn main [] : int
+  (let [rows (:: (vec-new) (Vec (Vec int)))]
+    (println (run true rows)))
+  0)

@@ -1,0 +1,46 @@
+;; owned-containers P5: a container field of a struct local moved out inside
+;; a `do` used as a statement -- on one arm of a `when` within it, or as one
+;; of its own statements -- and then a `let` the elaborator flattens into the
+;; local's: the scope drops the field on the paths that did not take it.
+(defstruct G [xs : (Vec int) ys : (Vec int) n : int])
+
+(defn mk [k : int] : G (G (vec-of k) (vec-of k (+ k 1)) k))
+
+;; a `when` inside a statement `do`, then a let over another field
+(defn when-in-do [k : int rows : (Vec (Vec int))] : int
+  (let [a (mk 2)]
+    (do (when (= k 0) (vec-push! rows (.xs a))) (println "s"))
+    (let [ys (.ys a)]
+      (vec-len ys))))
+
+;; a `do` nested in an `if` arm
+(defn do-in-arm [k : int rows : (Vec (Vec int))] : int
+  (let [a (mk 3)]
+    (if (= k 0)
+      (do (println "x") (do (vec-push! rows (.xs a)) (println "y")))
+      (println "z"))
+    (.n a)))
+
+;; a `when` two `do`s down
+(defn nested-twice [k : int rows : (Vec (Vec int))] : int
+  (let [a (mk 4)]
+    (do (println "a") (do (when (= k 0) (vec-push! rows (.xs a))) (println "b")))
+    (vec-len (.ys a))))
+
+;; the take as a statement of a `do`, then a let
+(defn take-in-do [rows : (Vec (Vec int))] : int
+  (let [a (mk 5)]
+    (do (vec-push! rows (.xs a)) (println "t"))
+    (let [ys (.ys a)] (vec-len ys))))
+
+(defn main [] : int
+  (let [rows (:: (vec-new) (Vec (Vec int)))]
+    (println (when-in-do 0 rows))
+    (println (when-in-do 1 rows))
+    (println (do-in-arm 0 rows))
+    (println (do-in-arm 1 rows))
+    (println (nested-twice 0 rows))
+    (println (nested-twice 1 rows))
+    (println (take-in-do rows))
+    (println (vec-len rows)))
+  0)

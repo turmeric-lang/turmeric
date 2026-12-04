@@ -1,0 +1,12 @@
+;; A match on literal values whose arms end in a value and in nil -- the
+;; shape an `if` refuses ("if branches have mismatched types") -- typed the
+;; match from its first arm and assigned the nil arm to that temporary:
+;; `int64_t t = ((void)0)`, a C compile error.  It is refused here too.
+(defn f [k : int] : int
+  (match k
+    0 (do (println 1) 1)
+    _ (println 2))
+  5)
+(defn main [] : int
+  (println (+ (f 0) (f 1)))
+  0)

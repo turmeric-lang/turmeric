@@ -1,0 +1,2 @@
+owned-builder-callback-forwarded/input.tur:11:19: error [TUR-E0719]
+'outer' moves what its function parameter 'g' returns into a container it owns

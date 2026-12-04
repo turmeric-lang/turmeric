@@ -1,0 +1,16 @@
+;; owned-containers P5: a local bound to a call of a let-bound lambda whose
+;; body builds a new container -- capturing only scalars -- owns it, and may
+;; be pushed into another owner.  (The lambda's body is read as a callee's
+;; would be: ov_fnvalue_mask.)
+(defn main [] : int
+  (let [out (vec-new)
+        k   3
+        f   (fn [] : (Vec int) (vec-of k k))
+        g   (fn [n : int] : (Vec int) (vec-of n))]
+    (let [r (f)] (vec-push! out r))
+    (let [r (f)] (vec-push! out r))
+    (let [r (g 4)] (vec-push! out r))
+    (println (vec-len out))
+    (println (vec-len (vec-get out 0)))
+    (println (vec-get (vec-get out 2) 0)))
+  0)

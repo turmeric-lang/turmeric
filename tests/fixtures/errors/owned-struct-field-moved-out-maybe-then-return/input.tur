@@ -1,0 +1,18 @@
+;; owned-containers P5: a `return` after a statement that MAY have moved a
+;; container field of a struct local into an owner -- `(when c (push rows
+;; (.xs a)))` then `(return 0)`, on an arm that never ends -- would either
+;; drop the moved field again or leak the kept one.  Refused (TUR-E0719)
+;; rather than guessed.
+(defstruct G [xs : (Vec int) ys : (Vec int) n : int])
+(defn mk [k : int] : G (G (vec-of k) (vec-of k (+ k 1)) k))
+(defn run [k : int rows : (Vec (Vec int))] : int
+  (let [a (mk 2)]
+    (if (< k 2)
+      (do (when (= k 1) (vec-push! rows (.xs a))) (return 0))
+      (println "keep"))
+    (vec-len (.xs a))))
+(defn main [] : int
+  (let [rows (:: (vec-new) (Vec (Vec int)))]
+    (println (run 1 rows))
+    (println (vec-len rows))
+    0))

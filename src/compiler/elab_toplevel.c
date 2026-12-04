@@ -939,6 +939,7 @@ static Expr *elab_form_impl(Elab *e, Form *f) {
                 }
             }
             /* UT1: Check for use-after-consume of a unique binding (more specific than generic move) */
+            if (elab_owned_taken_field_use(b, f->span)) return NULL;
             if (b->is_unique && b->is_moved) {
                 e0201_second_use(b, f->span);
                 return NULL;
@@ -4203,6 +4204,9 @@ Expr *elaborate_program_session(Arena *arena, SymbolTable *st,
      * cycle's forward callee. */
     elab_owned_resolve_tentative_lends(&e);
     elab_owned_resolve_deferred_reads(&e);
+    /* owned-containers P5: and the builders handed to a function that keeps
+     * what they build, now that every function's facts are final. */
+    elab_owned_check_fnfresh(&e, items, nforms);
     prof_exit(PROF_TYPECLASS);
 
     /* cps-backend-n6 cross-function resume: gated whole-program reset-wrapping.

@@ -1,0 +1,2 @@
+owned-local-from-lambda-handback/input.tur:5:37: error [TUR-E0719]
+function value that may hand back an argument

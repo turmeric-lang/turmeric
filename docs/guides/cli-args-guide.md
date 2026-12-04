@@ -350,7 +350,8 @@ defn main [] : int
 ```
 
 `cstr-eq?` is byte-wise content equality on `cstr`, from
-`(import cstr :refer [cstr-eq?])`. It is not optional sugar: `=` has **no**
+`(import cstr :refer [cstr-eq?])` inside a `defmodule` (in a file with no
+`defmodule`, `(load "stdlib/cstr.tur")`). It is not optional sugar: `=` has **no**
 `cstr` overload at all, so `(= sub "build")` is a `TUR-E0006` operator-lookup
 error rather than a comparison. `(eq? sub "build")` is the same comparison
 reached through the auto-loaded `Eq[cstr]` instance, if you would rather not

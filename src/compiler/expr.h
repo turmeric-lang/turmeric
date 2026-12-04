@@ -448,6 +448,12 @@ struct Binding {
     /* owned-containers-plan R1: this local was moved into a `^own` slot, so a
      * loop body that does it is refused the way a Drop owner's move is. */
     bool          own_moved;
+    /* ...on some paths only: an `if` or `match` one arm of which moved it
+     * into an owner (elab_owned_join_moved).  It reads as moved after the
+     * join -- a later use is TUR-E0005, a loop that may run the move twice
+     * is refused -- while the scope exit still drops it on the paths that
+     * kept it (ov_move_handoff). */
+    bool          owned_maybe_moved;
     /* owned-containers-plan R2: this local is bound to a borrowed read of a
      * container's owning element (`(let [g (vec-get v 0)] ...)`), so it is
      * not an owner R1 can move into a `^own` slot. */
@@ -495,6 +501,14 @@ struct Binding {
     /* ...and the container field R1 moved out of it (ov_binder_field_take),
      * which the scrutinee's take hand-off exempts. */
     const struct Expr *owned_binder_taken;
+    /* owned-containers-plan P5: a fresh struct local's container field R1
+     * moved into an owner as a statement, `(vec-push! rows (.xs a))`
+     * (ov_slocal_field_take) -- one field, on up to four paths.  The local
+     * reads as moved after each (owned_binder_taken lets a scalar field be
+     * read still), and its scope drops the field on the paths that kept it
+     * or refuses the take (ov_stake_check). */
+    const struct Expr *owned_stakes[4];
+    uint8_t            owned_n_stakes;
     /* owned-containers-plan P5: the argument nodes R1 moved this local (or
      * an alias of it) into an owner at, which the path move hand-off finds
      * as statements on some paths (ov_move_handoff); owned_n_moves is 5
@@ -1289,6 +1303,17 @@ struct Binding {
      * the global itself is.  0: not one.  Inferred as owned_returns_read_param
      * is, under the same owned_seen_unchecked rule. */
     uint16_t            owned_returns_place;
+    /* owned-containers-plan P5/P7: this function's value may, on some path,
+     * be (or hold) a value a global still owns -- `(defn getrow [] g-row)`,
+     * a field or an element of one, a constructor over one -- so a local
+     * bound to a call of it is not an owner R1 may move into another
+     * (ov_local_shares).  A least fixed point (owned_vec_infer_masks). */
+    bool                owned_returns_global;
+    /* ...or may be, or hold, its parameter i (bit i) -- a borrowed one, a
+     * field of one, a lent one handed back on some path: a local bound to
+     * a call of it shares that argument unless the argument was fresh or
+     * the function consumes it (own_param_mask). */
+    uint32_t            owned_returns_param_may;
     bool                owned_reads_checked;
     bool                owned_seen_unchecked;
     /* closure-drop-glue S1c (fresh-closure-returning fn): true when this function

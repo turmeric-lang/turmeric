@@ -1,0 +1,14 @@
+;; owned-containers: `pick` may hand back the Vec it borrows, so `r` may be
+;; `xs` itself -- moved into `rows`, which frees it when its scope ends, and
+;; `xs` is read after that (owned_returns_param_may).
+(defn pick [^borrow v : (Vec int) c : int] : (Vec int)
+  (if (> c 0) v (vec-new)))
+
+(defn main [] : int
+  (let [xs (vec-of 1 2)]
+    (let [r    (pick xs 1)
+          rows (vec-new)]
+      (vec-push! rows r)
+      (println (vec-len rows)))
+    (println (vec-len xs)))
+  0)

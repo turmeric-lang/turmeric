@@ -1,0 +1,2 @@
+owned-builder-callback-getter/input.tur:8:19: error [TUR-E0719]
+'build' moves what its function parameter 'mk' returns into a container it owns
