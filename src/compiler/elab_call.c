@@ -1991,6 +1991,23 @@ static Binding *ng_bare_nullary_local(const Expr *arg) {
     return vb;
 }
 
+/* open-container-local-passed-before-its-push: a local bound to a return-only
+ * generic call -- `(vec-new)`, `(mutmap-new)` -- whose type is still open,
+ * `cur : (Vec A)`, because the push that pins it comes later in the text.
+ * NULL when `arg` is not one. */
+static bool ng_type_names_rigid_sig_tyvar(const Elab *e, const Type *t);
+static Binding *ng_open_poly_local(const Elab *e, const Expr *arg) {
+    if (!arg || arg->kind != EX_VAR) return NULL;
+    Binding *vb = arg->as.var.binding;
+    if (!vb || vb->is_global || vb->is_param || !vb->let_init) return NULL;
+    if (vb->type.kind != TY_APP || arg->type.kind != TY_APP ||
+        !call_type_has_named_tyvar(&vb->type) ||
+        ng_type_names_rigid_sig_tyvar(e, &vb->type) ||
+        !w2_arg_is_free_poly_call(vb->let_init))
+        return NULL;
+    return vb;
+}
+
 /* nullary-generic-call-under-tyvar-expectation / M7: is `name` a type
  * variable quantified by the ENCLOSING signature?  Inside a generic body a
  * tyvar of that name in an argument's type is the body's own abstract `A`,
@@ -11191,6 +11208,38 @@ static Expr *elab_call_fn_inner(Elab *e, const Form *call, Binding *fn_binding) 
                         inst.substruct = vb->type.substruct;
                         vb->type = inst;
                         vb->let_init->type = inst;
+                        args[i]->type = inst;
+                        arg_ok = true;
+                    }
+                } else if (!arg_ok &&
+                           (expected_full->kind == TY_TYVAR || expected_full->kind == TY_APP) &&
+                           ng_open_poly_local(e, args[i])) {
+                    /* open-container-local-passed-before-its-push: `(vec-push!
+                     * out cur)` with `out : (Vec (Vec int))` and `cur` a
+                     * `(vec-new)` local whose own push comes later.  S4 (below
+                     * the loop) pins a local at the RECEIVER slot from a
+                     * sibling; this is the converse -- the local is the value,
+                     * and the receiver grounds it.  As S4 does, retype the
+                     * binding and its initializer to the grounded type. */
+                    Binding *vb = ng_open_poly_local(e, args[i]);
+                    Type inst = call_instantiate_type(e, expected_full,
+                                                      type_bindings, n_type_bindings);
+                    CallTypeBinding lscratch[16];
+                    uint8_t ln = 0;
+                    if (inst.kind == TY_APP && !call_type_has_named_tyvar(&inst) &&
+                        call_collect_type_bindings(&vb->type, inst, lscratch, &ln)) {
+                        Expr *li = vb->let_init;
+                        if (ln > 0 && !li->as.call_.abi_bindings) {
+                            AbiTypeBinding *saved = (AbiTypeBinding *)arena_alloc(
+                                e->arena, ln * sizeof(AbiTypeBinding));
+                            for (uint8_t bi = 0; bi < ln; bi++) saved[bi] = lscratch[bi];
+                            li->as.call_.abi_bindings   = saved;
+                            li->as.call_.n_abi_bindings = ln;
+                        }
+                        inst.copy_kind = vb->type.copy_kind;
+                        inst.substruct = vb->type.substruct;
+                        vb->type = inst;
+                        li->type = inst;
                         args[i]->type = inst;
                         arg_ok = true;
                     }

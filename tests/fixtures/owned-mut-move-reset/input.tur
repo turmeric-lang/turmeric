@@ -1,0 +1,178 @@
+;; owned-containers P5: a `^mut` container local moved into an owner by a
+;; store primitive and reset at once -- `(vec-push! out cur)` then
+;; `(set! cur (vec-new))` -- owns a container again after the pair, so the
+;; scope (or the move hand-off, for a last conditional flush) drops the one
+;; it holds at the end.  Before, any move of the local made it moved for
+;; good, and its last value leaked.  The reset frees nothing: what it
+;; replaces is the owner's.  The move may be a branch's, `(when c
+;; (vec-push! out cur))` before the reset: the paths that do not move drop
+;; it at their ends.
+
+;; split on spaces: the reset in a loop, then a conditional last flush
+(defn split-words [codes : (Vec int)] : (Vec (Vec int))
+  (let [out (vec-new)
+        ^mut cur (vec-new)
+        ^mut i 0]
+    (while (< i (vec-len codes))
+      (let [c (vec-get codes i)]
+        (if (= c 32)
+          (when (> (vec-len cur) 0)
+            (vec-push! out cur)
+            (set! cur (vec-new)))
+          (vec-push! cur c)))
+      (set! i (+ i 1)))
+    (when (> (vec-len cur) 0) (vec-push! out cur))
+    out))
+
+;; groups of three, the leftover dropped by the scope
+(defn groups [n : int] : (Vec (Vec int))
+  (let [out (vec-new)
+        ^mut cur (vec-new)
+        ^mut i 0]
+    (while (< i n)
+      (vec-push! cur i)
+      (when (= (vec-len cur) 3)
+        (vec-push! out cur)
+        (set! cur (vec-new)))
+      (set! i (+ i 1)))
+    out))
+
+;; the last flush in an `if` whose other arm reads it
+(defn groups-flush [n : int] : (Vec (Vec int))
+  (let [out (vec-new)
+        ^mut cur (vec-new)
+        ^mut i 0]
+    (while (< i n)
+      (vec-push! cur i)
+      (when (= (vec-len cur) 3)
+        (vec-push! out cur)
+        (set! cur (vec-new)))
+      (set! i (+ i 1)))
+    (if (> (vec-len cur) 0)
+      (vec-push! out cur)
+      (println (+ 100 (vec-len cur))))
+    out))
+
+;; a local whose elements own something, reset to a `vec-of`
+(defn nested [n : int] : int
+  (let [out (vec-new)
+        ^mut cur (vec-of (vec-of 1))
+        ^mut i 0]
+    (while (< i n)
+      (vec-push! cur (vec-of i i))
+      (when (= (vec-len cur) 2)
+        (vec-push! out cur)
+        (set! cur (vec-of (vec-of 7))))
+      (set! i (+ i 1)))
+    (+ (vec-len out) (* 10 (vec-len cur)))))
+
+;; a plain reset beside the pair frees what it replaces
+(defn mixed [n : int] : int
+  (let [out (vec-new)
+        ^mut cur (vec-new)
+        ^mut i 0]
+    (while (< i n)
+      (vec-push! cur i)
+      (if (= (mod i 3) 0)
+        (do (vec-push! out cur)
+            (set! cur (vec-new)))
+        (when (= (mod i 3) 1)
+          (set! cur (vec-of 9 9))))
+      (set! i (+ i 1)))
+    (+ (vec-len out) (* 10 (vec-len cur)))))
+
+;; the local handed on as the `let`'s value
+(defn last-group [n : int] : (Vec int)
+  (let [out (vec-new)
+        ^mut cur (vec-new)
+        ^mut i 0]
+    (while (< i n)
+      (vec-push! cur i)
+      (when (= (vec-len cur) 2)
+        (vec-push! out cur)
+        (set! cur (vec-new)))
+      (set! i (+ i 1)))
+    (println (vec-len out))
+    cur))
+
+;; a MutableMap as the owner
+(defn buckets [n : int] : int
+  (let [m (mutmap-new)
+        ^mut cur (vec-new)
+        ^mut i 0]
+    (while (< i n)
+      (vec-push! cur i)
+      (when (= (mod i 2) 1)
+        (mutmap-set! m (hash i) i cur)
+        (set! cur (vec-new)))
+      (set! i (+ i 1)))
+    (+ (mutmap-len m) (* 10 (vec-len cur)))))
+
+;; the move on some branches only, then the reset: the other paths drop it
+(defn every-third [n : int] : (Vec (Vec int))
+  (let [out (vec-new)
+        ^mut cur (vec-new)
+        ^mut i 0]
+    (while (< i n)
+      (vec-push! cur i)
+      (when (= (mod i 3) 2) (vec-push! out cur))
+      (set! cur (vec-new))
+      (set! i (+ i 1)))
+    (when (> (vec-len cur) 0) (vec-push! out cur))
+    out))
+
+;; a `match` whose other arm reads it, and nested `if`s
+(defn by-match [n : int] : int
+  (let [out (vec-new)
+        ^mut cur (vec-new)
+        ^mut i 0]
+    (while (< i n)
+      (vec-push! cur i)
+      (match (if (= (mod i 3) 0) (Some i) None)
+        (Some x) (vec-push! out cur)
+        None     (println (+ 200 (vec-len cur))))
+      (set! cur (vec-new))
+      (set! i (+ i 1)))
+    (vec-len out)))
+
+(defn by-nested-if [n : int] : int
+  (let [out (vec-new)
+        ^mut cur (vec-new)
+        ^mut i 0]
+    (while (< i n)
+      (vec-push! cur i)
+      (if (> i 1)
+        (if (= (mod i 2) 0) (vec-push! out cur) (println 9))
+        (do (println 8) (vec-push! out cur)))
+      (set! cur (vec-of 1))
+      (set! i (+ i 1)))
+    (+ (vec-len out) (* 10 (vec-len cur)))))
+
+(defn codes-of [n : int] : (Vec int)
+  (let [v   (vec-new)
+        ^mut i 0]
+    (while (< i n)
+      (vec-push! v (if (= (mod i 4) 3) 32 (+ 97 (mod i 3))))
+      (set! i (+ i 1)))
+    v))
+
+(defn main [] : int
+  (let [ws (split-words (codes-of 41))]
+    (println (vec-len ws))
+    (println (vec-len (vec-get ws 10))))
+  (let [g (groups 10)]
+    (println (vec-len g)))
+  (let [g (groups-flush 10)]
+    (println (vec-len g)))
+  (let [g (groups-flush 9)]
+    (println (vec-len g)))
+  (println (nested 5))
+  (println (mixed 7))
+  (let [l (last-group 5)]
+    (println (vec-len l)))
+  (println (buckets 5))
+  (let [g (every-third 7)]
+    (println (vec-len g)))
+  (println (by-match 5))
+  (println (by-nested-if 6))
+  0)

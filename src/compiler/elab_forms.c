@@ -3741,6 +3741,33 @@ static const Type *let_use_site_app_type(Elab *e, const Form *f,
     return NULL;
 }
 
+/* let-init-takes-enclosing-expected-type: is `name` what the form `f`
+ * yields -- `f` itself, the tail of a `do`, either branch of an `if`, or the
+ * tail of a `let` that does not bind the name again? */
+static bool let_tail_is_name(const Form *f, const Symbol *name, int depth) {
+    if (!f || depth > 16) return false;
+    if (f->tag == F_SYM) return f->as.sym == name;
+    if (f->tag != F_LIST || f->as.list.len < 2 || f->as.list.items[0]->tag != F_SYM)
+        return false;
+    const char *h = f->as.list.items[0]->as.sym->name;
+    Form *const *it = f->as.list.items;
+    uint32_t n = f->as.list.len;
+    if (strcmp(h, "do") == 0) return let_tail_is_name(it[n - 1], name, depth + 1);
+    if (strcmp(h, "if") == 0)
+        return n >= 3 && (let_tail_is_name(it[2], name, depth + 1) ||
+                          (n >= 4 && let_tail_is_name(it[3], name, depth + 1)));
+    if (strcmp(h, "let") == 0 || strcmp(h, "let*") == 0) {
+        if (n < 3) return false;
+        const Form *bv = it[1];
+        if (bv->tag == F_VEC || bv->tag == F_LIST)
+            for (uint32_t k = 0; k < bv->as.list.len; k++)
+                if (bv->as.list.items[k]->tag == F_SYM && bv->as.list.items[k]->as.sym == name)
+                    return false;
+        return let_tail_is_name(it[n - 1], name, depth + 1);
+    }
+    return false;
+}
+
 /* any-struct-box-leak-per-widen (the early-exit case): move an `any` binding's
  * drop from scope exit to its single consuming call.
  *
@@ -4624,6 +4651,17 @@ Expr *elab_let(Elab *e, const Form *call) {
             let_init_expected = fn_type_from_form(e, type_ann_form, NULL, NULL, 0);
             if (let_init_expected) e->expected_type = let_init_expected;
         }
+        /* let-init-takes-enclosing-expected-type: the type expected of the
+         * let -- a function's declared result -- is its value's, so an init
+         * takes it only when its local is that value (`(let [m (mutmap-new)]
+         * ... m)`, whose uses before the end need it).  A scratch `(vec-new)`
+         * beside it, in a function returning `(Vec int)`, took `(Vec int)`
+         * and refused its own pushes of a float.  (A call argument clears it
+         * the same way.) */
+        if (!let_init_expected && e->expected_type &&
+            !(call->as.list.len >= 3 &&
+              let_tail_is_name(call->as.list.items[call->as.list.len - 1], name, 0)))
+            e->expected_type = NULL;
         /* No annotation, and the initializer is a bare parametric constructor:
          * look ahead to a use in this let's own text for the family.  See
          * let_use_site_app_type. */

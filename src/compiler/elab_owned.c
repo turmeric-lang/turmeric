@@ -636,8 +636,25 @@ typedef struct {
     bool           ret_hand;
     Expr          *rets[8];
     uint32_t       n_rets;
+    /* P5: the moves of a `^mut` container local the next statement re-makes
+     * -- `(vec-push! out cur) (set! cur (vec-new))` -- taken as given, the
+     * reset recorded nowhere (the old value is its new owner's). */
+    const Expr    *reinit[4];
+    uint32_t       n_reinit;
+    /* ...and the statements that move it on some paths only, whose other
+     * paths drop it at their leaves (ov_reinit_cond_patch). */
+    Expr          *reinit_cond[4];
+    uint32_t       n_reinit_cond;
 } OvWalk;
 static bool g_ov_ret_free;
+/* Set by a caller of ov_scope_ok_sets that wants the moves the walk took as
+ * re-made at once (OvWalk.reinit, .reinit_cond). */
+typedef struct {
+    uint32_t n;
+    Expr    *cond[4];
+    uint32_t n_cond;
+} OvReinitOut;
+static OvReinitOut *g_ov_reinit_out;
 /* ov_scope_ok_sets: take early-return hand-offs, into this (NULL: not). */
 typedef struct { Expr *rets[8]; uint32_t n; } OvRetHands;
 static OvRetHands *g_ov_ret_hands;
@@ -1352,6 +1369,282 @@ static int ov_mut_set_accept(OvWalk *w, const Expr *x) {
     return -1;
 }
 
+/* P5: is `b` a reset of the walk's `^mut` container local -- `(set! v NEW)`
+ * of a fresh NEW that cannot panic, `v` itself (no alias live) and no
+ * explicit free seen? */
+static bool ov_reinit_quiet(const Expr *x, int d);
+static bool ov_reinit_set(const OvWalk *w, const Expr *b) {
+    b = ov_peel(b);
+    return w->mut_set_ok && w->v && b && b->kind == EX_SET && b->as.set_.target == w->v &&
+           !w->n_alias && !w->saw_free && owned_vec_init_is_fresh(b->as.set_.value) &&
+           ov_reinit_quiet(b->as.set_.value, 0);
+}
+
+/* The move of `v` (an R1 move, Binding.owned_moves) the statement `a` is --
+ * an argument of a store primitive's call, `(vec-push! out v)` -- or NULL.
+ * (A store primitive stores last: nothing that could panic runs after the
+ * container is the owner's.) */
+static const char *ov_fn_name(const Binding *fb);
+static const Expr *ov_reinit_move(const Binding *v, const Expr *a) {
+    if (!v || v->owned_n_moves == 0 || v->owned_n_moves > 4) return NULL;
+    a = ov_peel(a);
+    if (!a || a->kind != EX_CALL || a->as.call_.fn_expr || a->as.call_.ctor) return NULL;
+    const Binding *fb = a->as.call_.fn_binding;
+    const char *nm = ov_fn_name(fb);
+    if (!fb || !fb->is_global || !nm ||
+        !(strcmp(nm, "vec-push!") == 0 || strcmp(nm, "mutmap-set!") == 0 ||
+          strcmp(nm, "mutmap-set-o!") == 0 || strcmp(nm, "vec-set!") == 0 ||
+          strcmp(nm, "vec-set-o!") == 0 || strcmp(nm, "vec-insert!") == 0))
+        return NULL;
+    const Expr *m = NULL;
+    for (uint32_t k = 0; k < a->as.call_.n_args; k++)
+        for (uint32_t i = 0; i < v->owned_n_moves; i++)
+            if (ov_peel(a->as.call_.args[k]) == v->owned_moves[i]) {
+                if (m) return NULL;   /* (moved twice) */
+                m = v->owned_moves[i];
+            }
+    return m;
+}
+
+/* Is `x` a value that cannot panic -- a literal, a variable, a stdlib
+ * constructor over such values (and what `vec-of` expands to)?  The reset
+ * of ov_reinit_run runs while its local's old value is the owner's, and a
+ * panic there would fire the scope's drop of it. */
+static bool ov_reinit_quiet(const Expr *x, int d) {
+    x = ov_peel(x);
+    if (!x || d > 8) return false;
+    switch (x->kind) {
+        case EX_NIL_LIT: case EX_BOOL_LIT: case EX_INT_LIT: case EX_FLOAT_LIT:
+        case EX_CSTR_LIT: case EX_VAR:
+            return true;
+        case EX_LET:
+            for (uint32_t i = 0; i < x->as.let_.n; i++)
+                if (!ov_reinit_quiet(x->as.let_.bindings[i].init, d + 1)) return false;
+            return ov_reinit_quiet(x->as.let_.body, d + 1);
+        case EX_DO:
+            for (uint32_t i = 0; i < x->as.do_.n; i++)
+                if (!ov_reinit_quiet(x->as.do_.items[i], d + 1)) return false;
+            return true;
+        case EX_CALL: {
+            if (x->as.call_.fn_expr || x->as.call_.ctor) return false;
+            const Binding *fb = x->as.call_.fn_binding;
+            const char *nm = ov_fn_name(fb);
+            if (!fb || !fb->is_global || !nm ||
+                !(strcmp(nm, "vec-new") == 0 || strcmp(nm, "vec-empty-like__") == 0 ||
+                  strcmp(nm, "vec-push!") == 0 || strcmp(nm, "mutmap-new") == 0 ||
+                  strcmp(nm, "map-new") == 0 || strcmp(nm, "set-new") == 0))
+                return false;
+            for (uint32_t k = 0; k < x->as.call_.n_args; k++)
+                if (!ov_reinit_quiet(x->as.call_.args[k], d + 1)) return false;
+            return true;
+        }
+        default:
+            return false;
+    }
+}
+
+/* Could control leave `x` other than by its value -- a `return` (a `?`), a
+ * continuation captured, an effect performed, a transaction retried? */
+static bool ov_reinit_exits_visit(const Expr *c, void *ud) {
+    (void)ud;
+    switch (c->kind) {
+        case EX_RETURN: case EX_SHIFT: case EX_SHIFT0: case EX_CALLCC:
+        case EX_CLONEABLE_SHIFT: case EX_PERFORM: case EX_RETRY: case EX_CHECK:
+            return true;
+        case EX_FN: case EX_FN_DEF: case EX_CLOSURE:
+            return false;
+        default:
+            return cps_visit_children(c, ov_reinit_exits_visit, NULL);
+    }
+}
+static bool ov_reinit_exits(const Expr *x) {
+    return x && ov_reinit_exits_visit(x, NULL);
+}
+
+/* Does `x` hold one of the R1 moves of `v`? */
+typedef struct { const Binding *v; bool hit; } OvHasMove;
+static bool ov_has_move_visit(const Expr *c, void *ud) {
+    OvHasMove *f = (OvHasMove *)ud;
+    for (uint32_t i = 0; i < f->v->owned_n_moves && i < 4; i++)
+        if (c == f->v->owned_moves[i]) { f->hit = true; return true; }
+    return cps_visit_children(c, ov_has_move_visit, ud);
+}
+static bool ov_has_move_of(const Binding *v, const Expr *x) {
+    OvHasMove f = { v, false };
+    if (x && v->owned_n_moves) ov_has_move_visit(x, &f);
+    return f.hit;
+}
+
+/* P5: the paths of a statement that moves the `^mut` container local `v` on
+ * some of them (ov_reinit_run's conditional form): each ends in a move by a
+ * store primitive -- its last act -- or holds no move at all, and then ends
+ * at a leaf (`keep`, dropped after it) or an `if` with no `else` (`els`). */
+typedef struct {
+    const Binding *v;
+    const Expr    *moves[4];
+    uint32_t       n_moves;
+    Expr         **keep[8];
+    uint32_t       n_keep;
+    Expr          *els[8];
+    uint32_t       n_els;
+} OvCondReinit;
+static bool ov_cond_reinit_paths(OvCondReinit *c, Expr **slot, int d) {
+    Expr *x = *slot;
+    if (!x || d > 10) return false;
+    const Expr *m = ov_reinit_move(c->v, x);
+    if (m) {
+        if (c->n_moves == 4) return false;
+        c->moves[c->n_moves++] = m;
+        return true;
+    }
+    switch (x->kind) {
+        case EX_IF:
+            if (ov_has_move_of(c->v, x->as.if_.cond) ||
+                !ov_cond_reinit_paths(c, &x->as.if_.then_, d + 1))
+                return false;
+            if (x->as.if_.else_or_null)
+                return ov_cond_reinit_paths(c, &x->as.if_.else_or_null, d + 1);
+            if (c->n_els == 8) return false;
+            c->els[c->n_els++] = x;
+            return true;
+        case EX_DO: {
+            uint32_t nv = ov_do_value_items(x);
+            if (nv == 0) return false;
+            for (uint32_t i = 0; i < x->as.do_.n; i++)
+                if (i + 1 != nv && ov_has_move_of(c->v, x->as.do_.items[i])) return false;
+            return ov_cond_reinit_paths(c, &x->as.do_.items[nv - 1], d + 1);
+        }
+        case EX_LET:
+            if (elab_let_is_ctl_hoist(x)) break;
+            for (uint32_t i = 0; i < x->as.let_.n; i++)
+                if (ov_has_move_of(c->v, x->as.let_.bindings[i].init)) return false;
+            return ov_cond_reinit_paths(c, &x->as.let_.body, d + 1);
+        case EX_MATCH:
+            if (x->as.match_.n_arms == 0 || ov_has_move_of(c->v, x->as.match_.scrutinee))
+                return false;
+            for (uint32_t a = 0; a < x->as.match_.n_arms; a++)
+                if (ov_has_move_of(c->v, x->as.match_.arms[a].guard) ||
+                    !ov_cond_reinit_paths(c, &x->as.match_.arms[a].body, d + 1))
+                    return false;
+            return true;
+        default:
+            break;
+    }
+    if (ov_has_move_of(c->v, x)) return false;
+    /* (a path that leaves keeps it for the scope's drop) */
+    if (x->type.kind == TY_NEVER || x->kind == EX_RETURN || x->kind == EX_PANIC ||
+        x->kind == EX_PANIC_WITH)
+        return true;
+    if (c->n_keep == 8) return false;
+    c->keep[c->n_keep++] = slot;
+    return true;
+}
+
+/* The conditional form's analysis of the statement `x` (NULL when it is not
+ * one: it must branch, and move `v`). */
+static bool ov_cond_reinit_of(OvCondReinit *c, const Binding *v, Expr *x) {
+    memset(c, 0, sizeof *c);
+    c->v = v;
+    if (!x || !(x->kind == EX_IF || x->kind == EX_DO || x->kind == EX_LET ||
+                x->kind == EX_MATCH))
+        return false;
+    if (!ov_has_move_of(v, x)) return false;
+    Expr *tmp = x;
+    return ov_cond_reinit_paths(c, &tmp, 0) && c->n_moves > 0;
+}
+
+/* P5: two statements of a `do`, items[i] and items[i+1]: a move of the
+ * walk's `^mut` container local into an owner by a store primitive, and a
+ * reset of it at once -- `(vec-push! out cur) (set! cur (vec-new))`.  The
+ * local owns a container at every point but between the two, where nothing
+ * can panic (a panic fires the scope's drop) or leave, so the move is taken
+ * as given and the reset frees nothing (what it replaces is the owner's
+ * now).  The move may be a branch's: `(when c (vec-push! out cur))`, each
+ * path of it ending in a move or naming none (ov_cond_reinit_paths) -- the
+ * others then drop the local at their leaves (ov_reinit_cond_patch).  `nv`:
+ * the `do`'s value items.  Returns i + 1 (the pair walked), 0 when items[i]
+ * starts no such pair, -1 when refused. */
+static int ov_reinit_run(OvWalk *w, Expr *const *items, uint32_t nv, uint32_t i) {
+    if (!w->mut_set_ok || !w->v || i + 1 >= nv) return 0;
+    if (!ov_reinit_set(w, items[i + 1])) return 0;
+    OvCondReinit c;
+    const Expr *m = ov_reinit_move(w->v, items[i]);
+    if (m) {
+        memset(&c, 0, sizeof c);
+        c.moves[c.n_moves++] = m;
+    } else if (!ov_cond_reinit_of(&c, w->v, items[i]) ||
+               w->n_reinit_cond == 4) {
+        return 0;
+    }
+    if (ov_reinit_exits(items[i])) return 0;
+    const Expr *b = ov_peel(items[i + 1]);
+    if (w->n_exempt + c.n_moves > OV_MAX_ALIAS) { w->overflow = true; return -1; }
+    uint32_t ne = w->n_exempt;
+    for (uint32_t q = 0; q < c.n_moves; q++) w->exempt[w->n_exempt++] = c.moves[q];
+    bool ok = ov_ok(w, items[i], /*value_free=*/true);
+    w->n_exempt = ne;
+    /* (an explicit free of it after the move would free the owner's) */
+    if (!ok || w->saw_free || w->n_alias) return -1;
+    if (!ov_ok(w, b->as.set_.value, false)) return -1;
+    for (uint32_t q = 0; q < c.n_moves; q++) {
+        bool dup = false;
+        for (uint32_t r = 0; r < w->n_reinit && !dup; r++) dup = w->reinit[r] == c.moves[q];
+        if (!dup && w->n_reinit < 4) w->reinit[w->n_reinit++] = c.moves[q];
+    }
+    if (!m) {
+        bool dup = false;
+        for (uint32_t r = 0; r < w->n_reinit_cond && !dup; r++) dup = w->reinit_cond[r] == items[i];
+        if (!dup) w->reinit_cond[w->n_reinit_cond++] = items[i];
+    }
+    return (int)(i + 1);
+}
+
+/* Is the move `m` of the `^mut` container local `v` one the next statement
+ * of its `do` re-makes (ov_reinit_run's shape, syntactically; the walk
+ * checks the rest)? */
+typedef struct { const Binding *v; const Expr *m; bool hit; } OvReinitFind;
+static bool ov_reinit_find_visit(const Expr *c, void *ud) {
+    OvReinitFind *f = (OvReinitFind *)ud;
+    if (f->hit || !c) return false;
+    if (c->kind == EX_DO) {
+        uint32_t nv = ov_do_value_items(c);
+        for (uint32_t i = 0; i + 1 < nv; i++) {
+            if (ov_reinit_move(f->v, c->as.do_.items[i]) != f->m) {
+                OvCondReinit cr;
+                bool in = false;
+                if (ov_cond_reinit_of(&cr, f->v, c->as.do_.items[i]))
+                    for (uint32_t q = 0; q < cr.n_moves && !in; q++) in = cr.moves[q] == f->m;
+                if (!in) continue;
+            }
+            const Expr *b = ov_peel(c->as.do_.items[i + 1]);
+            if (b && b->kind == EX_SET && b->as.set_.target == f->v &&
+                owned_vec_init_is_fresh(b->as.set_.value) && ov_reinit_quiet(b->as.set_.value, 0)) {
+                f->hit = true;
+                return false;
+            }
+            break;
+        }
+    }
+    cps_visit_children(c, ov_reinit_find_visit, ud);
+    return false;
+}
+static bool ov_move_reinit_paired(const Binding *v, const Expr *m, const Expr *const *later,
+                                  uint32_t nl, const Expr *body) {
+    OvReinitFind f = { v, m, false };
+    for (uint32_t i = 0; i < nl && !f.hit; i++) ov_reinit_find_visit(later[i], &f);
+    if (!f.hit) ov_reinit_find_visit(body, &f);
+    return f.hit;
+}
+/* Is every move of the `^mut` container local `v` re-made at once? */
+static bool ov_moves_all_reinit(const Binding *v, const Expr *const *later, uint32_t nl,
+                                const Expr *body) {
+    if (!v->is_mut || v->is_mut_cell || v->owned_n_moves == 0 || v->owned_n_moves > 4)
+        return false;
+    for (uint32_t i = 0; i < v->owned_n_moves; i++)
+        if (!ov_move_reinit_paired(v, v->owned_moves[i], later, nl, body)) return false;
+    return true;
+}
+
 /* P5: a lambda that captures the handle lends it while it is called -- when
  * nothing calls it after the scope ends.  The caller has checked that: the
  * lambda is an argument to a parameter the callee only calls
@@ -1561,6 +1854,11 @@ static bool ov_ok(OvWalk *w, const Expr *x, bool value_free) {
              * glue a let appends (an inner owned local's drop is not it). */
             uint32_t nv = ov_do_value_items(x);
             for (uint32_t i = 0; i < x->as.do_.n; i++) {
+                if (i + 1 < nv) {
+                    int r = ov_reinit_run(w, x->as.do_.items, nv, i);
+                    if (r < 0) return false;
+                    if (r > 0) { i = (uint32_t)r; continue; }
+                }
                 bool val = (i + 1 == nv);
                 if (!ov_ok(w, x->as.do_.items[i], val ? value_free : true))
                     return false;
@@ -1922,6 +2220,11 @@ static bool ov_scope_ok_sets(const Binding *v, const Expr *const *later, uint32_
     w.ret_free = g_ov_ret_free;
     w.ret_hand = g_ov_ret_hands != NULL;
     bool ok = ov_scope_walk(&w, later, n_later, body, body_value_free, saw_free);
+    if (g_ov_reinit_out) {
+        g_ov_reinit_out->n = ok ? w.n_reinit : 0;
+        g_ov_reinit_out->n_cond = ok ? w.n_reinit_cond : 0;
+        if (ok) memcpy(g_ov_reinit_out->cond, w.reinit_cond, w.n_reinit_cond * sizeof(Expr *));
+    }
     if (n_sets) *n_sets = ok ? w.n_sets : 0;
     if (ok && sets) memcpy(sets, w.sets, w.n_sets * sizeof(Expr *));
     if (g_ov_ret_hands) {
@@ -5643,6 +5946,8 @@ static bool ov_mv_find_visit(const Expr *c, void *ud) {
     if (f->hit || !c) return false;
     if (f->names_v) {
         if (c->kind == EX_VAR && ov_mv_names_v(f->h, c->as.var.binding)) { f->hit = true; return false; }
+        /* (a `set!` of a `^mut` one names it too) */
+        if (c->kind == EX_SET && ov_mv_names_v(f->h, c->as.set_.target)) { f->hit = true; return false; }
     } else {
         for (uint32_t i = 0; i < f->h->n_moves; i++)
             if (c == f->h->moves[i]) { f->hit = true; return false; }
@@ -5744,16 +6049,81 @@ static bool ov_mv_stmt(OvMovePaths *h, Expr **slot, bool moved, int d) {
     return true;
 }
 
+/* P5: the paths of each conditional move ov_reinit_run took (`stmts`) that
+ * do not move the `^mut` local `v` drop it at their leaves -- after a leaf's
+ * value, or in an `else` the `if` lacked -- so the reset after the
+ * statement replaces a container nobody holds.  The drops join `tent` with
+ * the scope's own.  False (nothing changed) when a drop cannot be built. */
+static bool ov_reinit_cond_patch(Elab *e, Binding *v, Expr *const *stmts, uint32_t n,
+                                 OvKind kind, bool closures, int64_t edesc, bool mmbox,
+                                 OvTentSet *tent, Span span) {
+    if (n == 0) return true;
+    Binding *named = ov_drop_name_target(e, v);
+    if (!named) return false;
+    OvCondReinit cs[4];
+    Expr *calls[4][16];
+    for (uint32_t s = 0; s < n && s < 4; s++) {
+        if (!ov_cond_reinit_of(&cs[s], v, stmts[s])) return false;
+        for (uint32_t k = 0; k < cs[s].n_keep + cs[s].n_els; k++) {
+            calls[s][k] = ov_drop_call(e, v, NULL, kind, closures, edesc, mmbox, span);
+            if (!calls[s][k]) return false;
+            if (named != v) {
+                OvRetarget r = { named, v };
+                ov_retarget_visit(calls[s][k], &r);
+            }
+        }
+    }
+    for (uint32_t s = 0; s < n && s < 4; s++) {
+        OvCondReinit *c = &cs[s];
+        for (uint32_t k = 0; k < c->n_keep + c->n_els; k++) {
+            Expr *dd = ov_drop_defer(e, calls[s][k], span);
+            if (tent) ov_tent_register(e, dd, tent);
+            Expr **items = (Expr **)arena_alloc(e->arena, 2 * sizeof(Expr *));
+            if (k < c->n_keep) {
+                Expr *leaf = *c->keep[k];
+                items[0] = leaf;
+                items[1] = dd;
+                Expr *dw = expr_new(e->arena, EX_DO, leaf->type, leaf->span);
+                dw->as.do_.items = items;
+                dw->as.do_.n = 2;
+                *c->keep[k] = dw;
+            } else {
+                Expr *ifx = c->els[k - c->n_keep];
+                items[0] = expr_new(e->arena, EX_NIL_LIT, TYPE_NIL, ifx->span);
+                items[1] = dd;
+                Expr *dw = expr_new(e->arena, EX_DO, TYPE_NIL, ifx->span);
+                dw->as.do_.items = items;
+                dw->as.do_.n = 2;
+                ifx->as.if_.else_or_null = dw;
+            }
+        }
+    }
+    return true;
+}
+
 static bool ov_move_handoff(Elab *e, Binding *v, const Expr *const *later, uint32_t nl,
                             Expr **bodyp, OvKind kind, bool closures, int64_t edesc,
                             bool mmbox, Span span) {
-    if (v->is_mut || v->is_mut_cell || v->owned_n_moves == 0 || v->owned_n_moves > 4 ||
-        ov_has_backedge(*bodyp))
+    /* A `^mut` local (ov_mut_set_type) may be reset with `set!`: each reset
+     * frees what it replaces, and a move the next statement re-makes
+     * (ov_reinit_pair) is no move of a path -- `(vec-push! out cur) (set!
+     * cur (vec-new))` in a loop, then a last conditional flush. */
+    bool mut = v->is_mut;
+    if ((mut && !ov_mut_set_type(v)) || v->is_mut_cell || v->owned_n_moves == 0 ||
+        v->owned_n_moves > 4 || ov_has_backedge(*bodyp))
         return false;
     OvMovePaths h;
     memset(&h, 0, sizeof h);
     h.v = v;
-    for (uint32_t i = 0; i < v->owned_n_moves; i++) h.moves[h.n_moves++] = v->owned_moves[i];
+    uint32_t n_paired = 0;
+    for (uint32_t i = 0; i < v->owned_n_moves; i++) {
+        if (mut && ov_move_reinit_paired(v, v->owned_moves[i], later, nl, *bodyp)) {
+            n_paired++;
+            continue;
+        }
+        h.moves[h.n_moves++] = v->owned_moves[i];
+    }
+    if (h.n_moves == 0) return false;
     /* (a move in a later binding's init has no path below it here) */
     for (uint32_t i = 0; i < nl; i++)
         if (ov_mv_has(&h, later[i], false)) return false;
@@ -5762,6 +6132,7 @@ static bool ov_move_handoff(Elab *e, Binding *v, const Expr *const *later, uint3
     OvWalk w;
     memset(&w, 0, sizeof w);
     w.v = v;
+    w.mut_set_ok = mut;
     for (uint32_t i = 0; i < h.n_moves; i++) w.exempt[w.n_exempt++] = h.moves[i];
     OvTentSet tent;
     tent.n = 0;
@@ -5769,7 +6140,9 @@ static bool ov_move_handoff(Elab *e, Binding *v, const Expr *const *later, uint3
     bool freed = false;
     bool ok = ov_scope_walk(&w, later, nl, *bodyp, /*body_value_free=*/false, &freed);
     g_ov_tent = NULL;
-    if (!ok || freed || w.n_sets || w.n_rets) return false;
+    if (!ok || freed || w.n_rets || w.n_reinit != n_paired) return false;
+    /* (a `set!` beside a lend still tentative is left alone: no drop) */
+    if (w.n_sets && (!mut || tent.n)) return false;
     Binding *named = ov_drop_name_target(e, v);
     if (!named) return false;
     uint32_t nd = h.n_keep + h.n_els;
@@ -5816,6 +6189,10 @@ static bool ov_move_handoff(Elab *e, Binding *v, const Expr *const *later, uint3
             ifx->as.if_.else_or_null = dw;
         }
     }
+    for (uint32_t i = 0; i < w.n_sets; i++)
+        ov_mut_set_patch(e, w.sets[i], v, kind, closures, edesc, mmbox);
+    (void)ov_reinit_cond_patch(e, v, w.reinit_cond, w.n_reinit_cond, kind, closures, edesc,
+                               mmbox, &tent, span);
     return true;
 }
 
@@ -6597,6 +6974,12 @@ static Expr *ov_scope_drops(Elab *e, LetBinding *binds, uint32_t n_binds,
             later[nl++] = binds[j].init;
         }
         if (!fits) continue;
+        /* P5: a `^mut` local each of whose moves the next statement re-makes
+         * -- `(vec-push! out cur) (set! cur (vec-new))` -- still owns a
+         * container at the scope's end (the walk checks each pair). */
+        bool reinit = moved && container && ov_mut_set_type(v) &&
+                      ov_moves_all_reinit(v, later, nl, body);
+        if (reinit) moved = false;
         g_ov_cur_fn = e->current_fn_name;
         if (container ? ov_scope_has_tail_use_later(v, binds + k + 1, nl, body)
                       : ov_scope_has_tail_use(v, body))
@@ -6671,10 +7054,16 @@ static Expr *ov_scope_drops(Elab *e, LetBinding *binds, uint32_t n_binds,
         OvRetHands rh;
         rh.n = 0;
         g_ov_ret_hands = moved ? NULL : &rh;
+        OvReinitOut ro;
+        memset(&ro, 0, sizeof ro);
+        g_ov_reinit_out = &ro;
         bool sok = ov_scope_ok_sets(v, later, nl, body, /*body_value_free=*/false, &freed,
                                     sets, &n_sets);
+        g_ov_reinit_out = NULL;
         g_ov_ret_hands = NULL;
         g_ov_tent = NULL;
+        /* (each move must have been walked as a pair) */
+        if (sok && reinit && ro.n != v->owned_n_moves) continue;
         int64_t edesc = ov_elem_desc(&v->type);
         bool mmbox = ov_mm_boxed_vals(&v->type);
         if (!sok) {
@@ -6692,12 +7081,18 @@ static Expr *ov_scope_drops(Elab *e, LetBinding *binds, uint32_t n_binds,
             /* P5: a `^mut` local the `let` hands on as its value -- no drop
              * here, but each `set!` of it frees what it replaces, so what the
              * `let` yields is the one container left. */
-            if (ov_mut_set_type(v) && !moved &&
-                ov_scope_ok_sets(v, later, nl, body, /*body_value_free=*/true, &freed, sets,
-                                 &n_sets) &&
-                !freed)
+            memset(&ro, 0, sizeof ro);
+            g_ov_reinit_out = &ro;
+            bool vok = ov_mut_set_type(v) && !moved &&
+                       ov_scope_ok_sets(v, later, nl, body, /*body_value_free=*/true, &freed,
+                                        sets, &n_sets);
+            g_ov_reinit_out = NULL;
+            if (vok && !freed && (!reinit || ro.n == v->owned_n_moves)) {
                 for (uint32_t i = 0; i < n_sets; i++)
                     ov_mut_set_patch(e, sets[i], v, kind, closures, edesc, mmbox);
+                (void)ov_reinit_cond_patch(e, v, ro.cond, ro.n_cond, kind, closures, edesc,
+                                           mmbox, NULL, span);
+            }
             /* ...or a local this `let` ends by handing to an outer one. */
             ov_note_set_from_local(v, later, nl, body);
             continue;
@@ -6728,7 +7123,7 @@ static Expr *ov_scope_drops(Elab *e, LetBinding *binds, uint32_t n_binds,
         Binding *named = ov_drop_name_target(e, v);
         if (!named) continue;
         /* A `return` that hands it over names `v`; the drop must too. */
-        if (rh.n && (named != v || n_sets || tent.n)) continue;
+        if (rh.n && (named != v || n_sets || tent.n || ro.n_cond)) continue;
         Expr *call = ov_drop_call(e, v, NULL, kind, closures, edesc, mmbox, span);
         if (!call) continue;
         if (named != v) {
@@ -6741,6 +7136,8 @@ static Expr *ov_scope_drops(Elab *e, LetBinding *binds, uint32_t n_binds,
         for (uint32_t i = 0; i < rh.n; i++) ov_ret_note_hand(e, rh.rets[i], v);
         for (uint32_t i = 0; i < n_sets; i++)
             ov_mut_set_patch(e, sets[i], v, kind, closures, edesc, mmbox);
+        (void)ov_reinit_cond_patch(e, v, ro.cond, ro.n_cond, kind, closures, edesc, mmbox,
+                                   &tent, span);
     }
     g_ov_later_lb = NULL;
     g_ov_later_n = 0;

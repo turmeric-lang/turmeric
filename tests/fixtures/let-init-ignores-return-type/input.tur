@@ -1,0 +1,78 @@
+;; let-init-takes-enclosing-expected-type: a `let` init is not the let's
+;; value, so the type a function declares for its result is its body's,
+;; never an init's.  A scratch `(vec-new)` in a function returning
+;; `(Vec int)` took `(Vec int)` and refused its own push of a float; a row
+;; `(vec-new)` in a function returning `(Vec (Vec float))` took the whole
+;; matrix type.  A local returned as the value still takes the result type
+;; at its init -- a group-by map whose element reads, before the end, need
+;; it -- through a `do`, an `if` or an inner `let`.
+(defstruct P [x : float y : float])
+
+(defn lengths [] : (Vec int)
+  (let [s   (vec-new)
+        out (vec-new)]
+    (vec-push! s 2.5)
+    (vec-push! s 3.25)
+    (vec-push! out (vec-len s))
+    out))
+
+(defn zeros [r : int c : int] : (Vec (Vec float))
+  (let [m      (vec-new)
+        ^mut i 0]
+    (while (< i r)
+      (let [row    (vec-new)
+            ^mut j 0]
+        (while (< j c) (vec-push! row 0.5) (set! j (+ j 1)))
+        (vec-push! m row))
+      (set! i (+ i 1)))
+    m))
+
+(defn unrelated [] : (Vec (Vec int))
+  (let [m (vec-new)]
+    (let [row (vec-new)]
+      (vec-push! row 5)
+      (println (vec-len row)))
+    m))
+
+(defn empty-floats [] : (Vec float) (let [v (vec-new)] v))
+(defn one-float [] : (Vec float) (let [v (vec-new)] (vec-push! v 1.5) v))
+(defn nothing [] : (Option int) (let [x None] x))
+(defn no-map [] : (Map int float) (let [m (map-new)] m))
+(defn points [] : (Vec P) (let [v (vec-new)] (vec-push! v (P 1.5 2.5)) v))
+
+(defn group-by-mod [xs : (Vec int) k : int] : (MutableMap int (Vec int))
+  (let [g      (mutmap-new)
+        ^mut i 0]
+    (while (< i (vec-len xs))
+      (let [x (vec-get xs i)
+            r (mod x k)]
+        (if (mutmap-has? g (hash r) r)
+          (vec-push! (mutmap-get g (hash r) r) x)
+          (mutmap-set! g (hash r) r (vec-of x))))
+      (set! i (+ i 1)))
+    g))
+
+(defn tail-through [n : int] : (MutableMap int (Vec int))
+  (let [g (mutmap-new)]
+    (mutmap-set! g (hash 1) 1 (vec-of n))
+    (vec-push! (mutmap-get g (hash 1) 1) 7)
+    (if (> n 0)
+      (do (println (vec-len (mutmap-get g (hash 1) 1))) g)
+      (let [q 0] g))))
+
+(defn main [] : int
+  (println (vec-get (lengths) 0))
+  (let [z (zeros 2 3)]
+    (println (vec-len z))
+    (println (vec-get (vec-get z 1) 2)))
+  (println (vec-len (unrelated)))
+  (println (vec-len (empty-floats)))
+  (println (vec-get (one-float) 0))
+  (println (match (nothing) (Some k) k None 9))
+  (println (map-count (no-map)))
+  (println (. (vec-get (points) 0) y))
+  (let [g (group-by-mod (vec-of 1 2 3 4 5 6 7) 3)]
+    (println (vec-len (mutmap-get g (hash 1) 1))))
+  (let [g (tail-through 4)]
+    (println (vec-get (mutmap-get g (hash 1) 1) 1)))
+  0)

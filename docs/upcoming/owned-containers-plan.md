@@ -2541,6 +2541,36 @@ Each phase lands with a leak-checked fixture for what it frees and an
        `owned_vec_keeps_elems_mask` as a `Vec` one is, so a helper that only
        updates the map it is lent keeps its elements too. Fixture
        `owned-map-update-with-borrow`.
+     - *A `^mut` container moved, then reset* (2026-12-04). Splitting into
+       groups, `(vec-push! out cur)` then `(set! cur (vec-new))` in a loop
+       with a last conditional flush, leaked the last `cur`: any move made
+       the local moved for good. A move by a store primitive (`vec-push!`,
+       `vec-set!`, `vec-insert!`, `mutmap-set!`) as a statement, with a reset
+       of the local as the very next one, is now taken as a pair
+       (`ov_reinit_run`): the move is exempt and the reset frees nothing
+       (what it replaces is the owner's), so the local owns a container
+       again and the scope drops it -- or, when a last flush moves it on one
+       path, the move hand-off does (`ov_move_handoff` now takes a `^mut`
+       local, its pairs and its `set!`s). The move may be a branch's,
+       `(when c (vec-push! out cur))` before the reset: each path ends in a
+       move or names none, and the paths that do not move drop the local at
+       their ends (`ov_reinit_cond_patch`). Between the move and the reset
+       the local holds the owner's container, and a panic there would fire
+       the scope's drop of it, so nothing may run between them: the two are
+       adjacent, the store is the move's last act (no statement after it on
+       its path), and the reset is a stdlib constructor over literals and
+       variables (`ov_reinit_quiet`, `vec-of` included); nothing in the pair
+       may `return`, perform or capture. A move inside a `let` statement, a
+       statement between the two, or a reset to a call of the program's own
+       is refused and leaks as before. The hand-off's check that nothing
+       names the local after a branch resolved it now counts a `set!` of it
+       too (it read only variables). Fixture `owned-mut-move-reset` (1104 B
+       leaked before, 0 now; 5728 B flag off). The word splitter that
+       flushes before it pushes, `(vec-push! out cur)` ahead of `(vec-push!
+       cur ch)` in the text, did not type-check at all, flag on or off: the
+       open `(Vec A)` local was refused where the owner wanted `(Vec int)`
+       (`open-container-local-passed-before-push`, fixed in `elab_call.c`);
+       under the flag it is `owned-open-local-passed-before-push`.
      Still open: a container local of a generic function whose element type
      is its type variable leaks. A drop guarded per specialization (an
      emit-time probe folding to 1 where the element is a scalar or a string)
@@ -2582,7 +2612,8 @@ Each phase lands with a leak-checked fixture for what it frees and an
      `owned-move-on-one-path`, `owned-fresh-struct-field-arg`,
      `owned-set-global-on-one-path`, `owned-builder-call-fresh`,
      `owned-recursive-reader-lends`, `owned-mut-set-owning-elems`,
-     `owned-map-update-with-borrow`,
+     `owned-map-update-with-borrow`, `owned-mut-move-reset`,
+     `owned-open-local-passed-before-push`,
      `owned-global-struct-byval-rebuild`, `owned-pipeline-let-dropped` (all
      leak-checked, the same output on all three engines). The builder probe also turned up a base-language
      cc error -- a wide struct parameter (`const T *`) as the value of a

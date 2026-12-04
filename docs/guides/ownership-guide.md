@@ -200,7 +200,17 @@ so far:
   before). A `set!` while a read of one of its elements is still in scope --
   `(let [ns (map-get g a)] (set! g (map-dissoc g a)) (vec-len ns))` -- leaves
   the old container alone, so `ns` stays valid; that one leaks, and the
-  scope still frees the last. A `^mut` struct local of containers whose
+  scope still frees the last. A local moved into an owner and reset at once
+  -- `(vec-push! out cur)` then `(set! cur (vec-new))`, the way words or
+  groups are split in a loop -- owns a container again, so the scope (or a
+  last conditional flush) still drops it; the reset frees nothing, as what
+  it replaces is the owner's. The move may be one branch's, `(when full?
+  (vec-push! out cur))` before the reset, and the paths that do not move it
+  free it there. The two must be adjacent statements, the move a
+  `vec-push!`, `vec-set!`, `vec-insert!` or `mutmap-set!` with nothing after
+  it on its path, and the reset a constructor over literals and variables
+  (`(vec-new)`, `(vec-of 1 2)`): anything else leaks the last value, as
+  before. A `^mut` struct local of containers whose
   elements own nothing works the same way:
   `(set! inv (inv-add inv 1 "a"))`, with `inv-add` a rebuild (it returns
   the struct over its parameter's containers or fresh ones), or `(set! inv
