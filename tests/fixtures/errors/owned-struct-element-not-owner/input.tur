@@ -1,14 +1,20 @@
 ;; owned-containers-plan P7 (--enable=owned-containers): a struct holding
-;; containers moved into a Vec must own them -- not a parameter's container,
-;; not one a `let` still holds through the struct's field, not a container
-;; another element holds -- and a Map's value, read and assoc'd into
-;; another Map, is still the first Map's.
+;; containers moved into a Vec must own them -- not one a `let` still holds
+;; through the struct's field, not a container another element holds -- and
+;; a Map's value, read and assoc'd into another Map, is still the first
+;; Map's.  A parameter given to a field is consumed, so the refusal moves to
+;; a caller that passes what it cannot give up.
 (defstruct Row [n : int items : (Vec int)])
 
 (defn from-param [xs : (Vec int)] : int
   (let [v (vec-new)]
     (vec-push! v (Row 1 xs))
     (vec-len v)))
+
+(defn param-from-element [] : int
+  (let [vs (:: (vec-new) (Vec (Vec int)))]
+    (vec-push! vs (vec-of 1 2))
+    (from-param (vec-get vs 0))))
 
 (defn field-lent [k : int] : int
   (let [v  (vec-new)

@@ -187,6 +187,13 @@ typedef enum DiagCode {
      * prose spelling `option<int>`, silently becomes.  The KB-026 pass that
      * demotes the lone name to an unresolved variable emits this. */
     TUR_W0045_UNKNOWN_TYPE_NAME_IS_TYVAR,
+    /* match-catch-all-arm-before-constructor-arms: an arm follows an
+     * unguarded catch-all (`_` or a bare symbol, which binds the whole
+     * scrutinee -- `None` without parens is one).  Every value reaches the
+     * catch-all first, so the later arm never runs; the compiled `switch`
+     * used to run it anyway (a catch-all is its `default:`), so the engines
+     * disagreed.  The arm is dropped and this warns. */
+    TUR_W0046_MATCH_ARM_AFTER_CATCH_ALL,
     /* MS2: Multi-shot continuation capture analysis */
     TUR_E0500_MULTISHOT_UNIQUE_CAPTURE,       /* ^multishot handler captures a unique/linear value */
     TUR_E0501_MULTISHOT_ANN_OUTSIDE_HANDLER,  /* ^multishot annotation outside a handler continuation */

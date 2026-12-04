@@ -475,6 +475,19 @@ struct Binding {
      * own_param_mask gains its bit and its callers owe it an owner. */
     bool          owned_lambda_param;
     bool          own_consumed_param;
+    /* owned-containers-plan P5: this fresh optional-container or carrier-sum
+     * local's scope hands it out by a `match` arm that takes a container it
+     * binds -- `(match r (Ok p) (.toks p) ...)` -- and drops it on every
+     * other leaf (ov_take_handoff), so such an arm's value is fresh. */
+    bool          owned_take_handoff;
+    /* owned-containers-plan P5: a constructor arm's binder -- the match's
+     * scrutinee, so R1 can move a container out of a fresh one's binder,
+     * `(Ok p) (vec-push! kept (.toks p))`.  Set under --enable=owned-containers
+     * only. */
+    const struct Expr *owned_binder_scrut;
+    /* ...and the container field R1 moved out of it (ov_binder_field_take),
+     * which the scrutinee's take hand-off exempts. */
+    const struct Expr *owned_binder_taken;
     /* owned-containers-plan P4: a local bound to `(vec-get v i)` of a
      * TYPE-VARIABLE element -- an element some instance makes an owner. */
     bool          owned_tyvar_read;

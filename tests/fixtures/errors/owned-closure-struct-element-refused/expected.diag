@@ -1,5 +1,5 @@
 TUR-E0719
-field 3 of the struct it builds is not a closure it can give up: it is a parameter, which the caller still owns
+argument 1 of 'from-param' is `^own` -- the call takes ownership of it -- but it is another container's element
 a `let` holds one of its containers or closures
 it is held by another container's element, which that container owns
 TUR-E0720

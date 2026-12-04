@@ -356,6 +356,7 @@ const char *diag_code_to_string(DiagCode code) {
         case TUR_W0043_SESSION_OP_IN_ASYNC:        return "TUR-W0043";
         case TUR_W0044_AWAITER_COMPILED_DIRECT:    return "TUR-W0044";
         case TUR_W0045_UNKNOWN_TYPE_NAME_IS_TYVAR: return "TUR-W0045";
+        case TUR_W0046_MATCH_ARM_AFTER_CATCH_ALL: return "TUR-W0046";
         /* LT1: Linear type errors */
         case TUR_E0100_LINEAR_DROPPED:             return "TUR-E0100";
         case TUR_E0101_LINEAR_USE_AFTER_CONSUME:   return "TUR-E0101";
@@ -575,6 +576,7 @@ DiagCode diag_code_from_string(const char *s) {
     if (strcmp(s, "TUR-W0043") == 0) return TUR_W0043_SESSION_OP_IN_ASYNC;
     if (strcmp(s, "TUR-W0044") == 0) return TUR_W0044_AWAITER_COMPILED_DIRECT;
     if (strcmp(s, "TUR-W0045") == 0) return TUR_W0045_UNKNOWN_TYPE_NAME_IS_TYVAR;
+    if (strcmp(s, "TUR-W0046") == 0) return TUR_W0046_MATCH_ARM_AFTER_CATCH_ALL;
     /* LT1: Linear type errors */
     if (strcmp(s, "TUR-E0100") == 0) return TUR_E0100_LINEAR_DROPPED;
     if (strcmp(s, "TUR-E0101") == 0) return TUR_E0101_LINEAR_USE_AFTER_CONSUME;
@@ -1344,6 +1346,22 @@ static const DiagExplanation diag_explanations_[] = {
       "intent is on the page: `(defn f [zork] [k : zork] : int 1)`.  The warning\n"
       "then stays quiet.\n"
       "See docs/archive/unknown-type-annotation-becomes-implicit-tyvar.md.\n",
+    },
+    { TUR_W0046_MATCH_ARM_AFTER_CATCH_ALL,
+      "TUR-W0046: A match arm follows a catch-all arm and never runs\n"
+      "\n"
+      "Arms are tried in order, and an arm whose pattern is `_` or a bare\n"
+      "symbol matches every value: a bare symbol binds the whole scrutinee to\n"
+      "that name.  Every arm after it is dead, and the compiler drops it.\n"
+      "\n"
+      "The usual cause is a nullary constructor written without parens.\n"
+      "`None` in a pattern is a variable named None, not the constructor:\n"
+      "\n"
+      "    (match o None -1 (Some p) p)       ; always -1\n"
+      "    (match o (None) -1 (Some p) p)     ; what was meant\n"
+      "\n"
+      "Write the constructor as `(None)`, or move the catch-all to the end.\n"
+      "See docs/archive/match-catch-all-arm-before-constructor-arms.md.\n",
     },
     { TUR_W0042_SHADOWS_SPECIAL_FORM,
       "TUR-W0042: Definition shadows a special form\n"

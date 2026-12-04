@@ -215,8 +215,18 @@ so far:
   on the `Err` path, after that arm's value is computed, and its result is
   fresh to the caller. The local may be handed to one constructor per path,
   once; any other way it leaves (an alias handed out, a store) keeps the old
-  behaviour, and so does a hand-off through a nested constructor, `(Some (Box
-  out n))`.
+  behaviour. The constructor may also be a struct of containers inside the
+  sum, `(Ok (Parsed out n))`, and a `match` on the caller's side then frees
+  the struct's containers when its arms are done.
+- **A `match` arm may take a container out of a fresh sum.** An arm whose
+  value is a container it binds -- `(Some v) v`, or a field of a struct it
+  binds, `(Ok p) (.toks p)` -- hands that container to the match's value,
+  which is fresh to the caller; the other arms drop the sum, and the taking
+  arm frees the struct's other containers. An arm may instead move one into
+  another owner in a statement of its body, `(Ok p) (do (vec-push! kept
+  (.toks p)) 1)`: the binder is moved then, so read its other fields first.
+  A move under an `if` inside the arm, or out of a binder of a `let` local
+  rather than of a call, is accepted but frees nothing else of the sum.
 - **A `match` on an element read copies its payload out.** Over a container
   of a sum whose payload is a plain struct -- `(Vec (Option Pos))`, `(Vec
   (Result Pos cstr))` -- `(match (vec-get v i) (Some p) ...)` copies `p` out

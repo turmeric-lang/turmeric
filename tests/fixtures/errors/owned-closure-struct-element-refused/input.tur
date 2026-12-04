@@ -1,13 +1,18 @@
 ;; owned-containers-plan P7 (--enable=owned-containers): a struct holding a
-;; closure moved into a Vec must own the closure -- not a parameter's, not
-;; one a `let` still holds through the struct's field, not a closure field
-;; of another element -- and a closure field of a read borrows: it may not
-;; be called after its Vec replaced the element.
+;; closure moved into a Vec must own the closure -- not one a `let` still
+;; holds through the struct's field, not a closure field of another element
+;; -- and a closure field of a read borrows: it may not be called after its
+;; Vec replaced the element.  A parameter given to the field is consumed, so
+;; the refusal moves to a caller that passes what it cannot give up.
 (defstruct Act [n : int items : (Vec int) f : (fn [int] int)])
 (defn from-param [h : (fn [int] int)] : int
   (let [v (vec-new)]
     (vec-push! v (Act 1 (vec-new) h))
     (vec-len v)))
+(defn param-from-element [] : int
+  (let [fs (:: (vec-new) (Vec (fn [int] int)))]
+    (vec-push! fs (fn [x : int] : int x))
+    (from-param (vec-get fs 0))))
 (defn field-lent [k : int] : int
   (let [v (vec-new)
         b 2

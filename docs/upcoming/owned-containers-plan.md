@@ -2170,21 +2170,68 @@ Each phase lands with a leak-checked fixture for what it frees and an
        (`owned_payload_nonretain_mask`), is freed after the call too, as a
        fresh container argument already was (`elab_owned_hoist_fresh_args`):
        `(use-res (lex s))`. Fixture `owned-cond-handoff`.
+     - *A Result of a struct of containers* (2026-12-04). A parser's `(if
+       bad (Err "neg") (Ok (Parsed out n)))` hands `out` through a nested
+       constructor. Its leaves now see a struct of containers built over a
+       local, one level down (`ov_struct_depth1_containers`, in
+       `ov_hand_leaves` and `ov_let_leaves_fresh`), so `out` is dropped
+       after the `Err` leaf and the `Result` is fresh. A local or `match`
+       scrutinee of such a sum -- `(Result Parsed E)`, `(Option Parsed)`, the
+       struct inline or in the `Option`/`Result` pointer box -- frees the
+       struct's containers at scope exit (`ov_csum_local_cstruct`). The box
+       stays the base compiler's (`boxed_struct_payload_walk`): the local's
+       free leaves it alone, the base escape walk reads an owned drop of the
+       same local as a read (`vsp_box_binding_escapes`), and its fresh-sum
+       inference skips the drop trailing a leaf (`fresh_do_value`). 56 KB of
+       leaks over 1000 parses went to 0. Fixture
+       `owned-result-struct-handoff`.
+     - *A parameter given to a struct field* (2026-12-04). An event registry's
+       `(defn register! [name : cstr f : (fn [int] int)] (vec-push! handlers
+       (Handler name f)))` was refused (TUR-E0719: "it is a parameter, which
+       the caller still owns"), with or without `^own f`, though `(vec-push!
+       fs f)` straight into a Vec of closures was accepted. A defn's own
+       parameter given to a closure or container field of the struct moved
+       into an owner is now consumed the same way (P4): its callers owe it an
+       owner, so `(register! "copy" (.run (vec-get handlers 0)))` is refused
+       at that call instead, and the field's `{ env, fn }` box takes the env
+       over, so the Vec's drop frees it. Fixture
+       `owned-struct-param-fields` (440 B leaked flag off, 0 on).
+     - *A match arm takes a container its scrutinee binds* (2026-12-04).
+       `(match (parse k) (Ok p) (.toks p) (Err e) (vec-new))` handed out
+       `toks`, but its caller did not take the value for fresh, so it
+       leaked; `(Ok p) (vec-push! kept (.toks p))` was refused (TUR-E0719).
+       The scrutinee's scope (a `let` local, or the one
+       `elab_owned_hoist_fresh_scrutinee` binds) now takes the hand-off
+       (`ov_take_handoff`): a leaf of an arm that takes nothing drops the
+       whole scrutinee after its value, and a leaf of an arm that takes a
+       container -- the binder itself, `(Some v) v`, a container field of a
+       struct binder as the arm's value (through `do` and `if`), or one R1
+       moved into an owner in a statement of the arm's top-level `do`
+       (`ov_binder_field_take`, which moves the binder) -- frees the
+       struct's other containers. The match's value is then fresh
+       (`ov_arm_value_fresh`); the interpreter runs the same check
+       (`ov_take_check`), so all three engines accept the same programs.
+       Fixture `owned-match-take` (113 KB leaked flag off, 0 on).
      Still open: a nested `let` with other forms before it in the outer
      body, `(let [s (make)] (log 1) (let [t (add s 1)] ...))`, leaks as
-     before. So does a hand-off through a nested constructor, `(if c (Some
-     (Box v n)) None)`, a hand-off by an early `return`, `(when found
+     before. So does a hand-off by an early `return`, `(when found
      (return (Some out)))` (the pending drop a `return` runs is skipped only
      for a drop whose root the emitter reads, `drop_glue_moved_by_return`,
      and a container's two-argument free is not one), and a payload a callee
-     returns, `(vec-len (unwrap (maybe 5)))`.
+     returns, `(vec-len (unwrap (maybe 5)))`. A move out of a
+     `match` binder makes the binder moved, so `(do (vec-push! kept (.toks
+     p)) (.n p))` is a TUR-E0005 (read `.n` first). A move under an `if` in
+     the arm, or out of a `let` local's binder, refuses the scrutinee's drop:
+     what else it held leaks.
      Fixtures: `owned-ctor-arg-lent`, `owned-byval-builder-chain`,
      `owned-struct-handoff`, `owned-struct-world-rebuild`,
      `owned-struct-field-discards`, `owned-struct-rebuild-leftovers`,
      `owned-element-ref-lent`, `owned-mut-container-set`, `owned-mut-struct-set`,
      `owned-early-return-fresh`, `owned-sum-container-local`,
      `owned-sum-container-closures`, `owned-nested-let-handoff`,
-     `owned-cond-handoff`, `owned-global-struct-byval-rebuild`, `owned-pipeline-let-dropped` (all
+     `owned-cond-handoff`, `owned-result-struct-handoff`,
+     `owned-struct-param-fields`, `owned-match-take`,
+     `owned-global-struct-byval-rebuild`, `owned-pipeline-let-dropped` (all
      leak-checked, the same output on all three engines). The builder probe also turned up a base-language
      cc error -- a wide struct parameter (`const T *`) as the value of a
      `do`, a `let` or a literal `match` arm -- fixed beside it

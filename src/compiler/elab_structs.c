@@ -1,6 +1,7 @@
 /* elab_structs.c -- struct/ADT/GADT definitions, pattern matching, and borrow traits. */
 #include "elab_internal.h"
 #include "lang_dialects.h"  /* saffron-lang-plan S5: lang_span_is_dynamic */
+#include "cps.h"            /* cps_visit_children: match_arm_mentions */
 #include <assert.h>   /* structdef-retirement slice 5 DS-B: zero-producer guard */
 
 /* ---- file-local helper forward declarations ---- */
@@ -3364,6 +3365,82 @@ bool elab_retype_nullary_ctor_arm(Expr *arm, Type joined) {
  * the `if` join's fn-value normalization (elab_fn_join_to_fat).  Arms that are
  * function values of one signature in more than one representation are each
  * converted to the fat box, and the match is typed `boxed`. */
+/* match-catch-all-arm-before-constructor-arms: does `x` read binder `b`?
+ * Conservative -- inline C, or a nested function this walk does not see
+ * into, counts as a read. */
+static bool match_arm_mentions(const Expr *x, const Binding *b);
+typedef struct { const Binding *b; bool hit; } MatchMentionUd;
+static bool match_arm_mentions_visit(const Expr *c, void *ud) {
+    MatchMentionUd *u = (MatchMentionUd *)ud;
+    if (match_arm_mentions(c, u->b)) u->hit = true;
+    return u->hit;
+}
+static bool match_arm_mentions(const Expr *x, const Binding *b) {
+    if (!x) return false;
+    if (x->kind == EX_VAR && x->as.var.binding == b) return true;
+    if (x->kind == EX_CALL && x->as.call_.fn_binding == b) return true;
+    if (x->kind == EX_INLINE_C || x->kind == EX_FN_DEF || x->kind == EX_FN) return true;
+    if (x->kind == EX_CLOSURE) {
+        const struct Closure *c = x->as.closure_.closure;
+        if (!c) return true;
+        for (uint32_t i = 0; i < c->n_captures; i++)
+            if (c->captures[i] == b) return true;
+        return false;
+    }
+    MatchMentionUd u = { b, false };
+    cps_visit_children(x, match_arm_mentions_visit, &u);
+    return u.hit;
+}
+
+/* match-catch-all-arm-before-constructor-arms: arms are tried in order, so
+ * every arm after an unguarded catch-all -- `_`, or a bare symbol binding the
+ * whole scrutinee -- is dead.  The compiled `switch` made the catch-all its
+ * `default:` wherever it stood, so a later constructor arm still ran there
+ * while the interpreter answered with the catch-all: drop the dead arms (one
+ * TUR-W0046 for them) so every engine runs the arm the order picks.  A bare
+ * symbol is nearly always a nullary constructor written without its parens,
+ * `None`; the help says so.
+ *
+ * And a last catch-all whose binder the body never reads is a wildcard: the
+ * whole-value binder is all that kept the fresh scrutinee's payload box
+ * (match_scrut_owns_vsp_box) from being freed, so `(Some p) .. None -1`
+ * leaked the box `(None) -1` frees. */
+static void match_drop_arms_after_catch_all(Elab *e, const AdtDef *adt, MatchArm *arms,
+                                            uint32_t *n_arms, const Form *call,
+                                            const uint32_t *arm_start,
+                                            const bool *arm_has_guard) {
+    uint32_t n = *n_arms;
+    for (uint32_t ai = 0; ai < n; ai++) {
+        MatchPattern *cp = &arms[ai].pattern;
+        if (!(cp->is_wildcard || cp->is_var) || arms[ai].guard) continue;
+        if (ai + 1 < n) {
+            const Form *dead = call->as.list.items[arm_start[ai + 1]];
+            const Form *catch_f = call->as.list.items[arm_start[ai]];
+            const char *nm = cp->is_var && cp->var_sym ? cp->var_sym->name : "_";
+            diag_emit_with_code(DIAG_WARNING, dead->span, TUR_W0046_MATCH_ARM_AFTER_CATCH_ALL,
+                                "match arm never runs: the arm `%s` before it matches every "
+                                "value (%u arm%s after it dropped)",
+                                nm, n - ai - 1, n - ai - 1 == 1 ? "" : "s");
+            bool is_ctor = false;
+            for (uint32_t ci = 0; cp->is_var && adt && ci < adt->n_ctors; ci++)
+                if (adt->ctors[ci] && adt->ctors[ci]->name &&
+                    strcmp(adt->ctors[ci]->name, nm) == 0)
+                    is_ctor = true;
+            if (is_ctor)
+                diag_emit(DIAG_HELP, catch_f->span,
+                          "`%s` in a pattern binds a variable named %s; write `(%s)` to "
+                          "match the constructor", nm, nm, nm);
+            (void)arm_has_guard;
+            *n_arms = ai + 1;
+        }
+        if (cp->is_var && cp->var_binding && !match_arm_mentions(arms[ai].body, cp->var_binding)) {
+            cp->is_var = false;
+            cp->is_wildcard = true;
+        }
+        return;
+    }
+}
+
 static void match_fn_join(Elab *e, MatchArm *arms, uint32_t n_arms, Type *result_type) {
     if (!arms || n_arms < 2) return;
     Expr ***slots = (Expr ***)malloc(n_arms * sizeof(Expr **));
@@ -5318,6 +5395,7 @@ Expr *elab_match(Elab *e, const Form *call) {
                 }
                 scope_add(&arm_scope, fb);
                 pat->bindings[bi] = fb;
+                if (g_opt_owned_containers) fb->owned_binder_scrut = scrutinee;
             }
 
             /* CONV-S4N: per-arm variant narrowing.  When the scrutinee is a
@@ -5674,6 +5752,7 @@ Expr *elab_match(Elab *e, const Form *call) {
     mark_sum_wrapped_boxes_stack(scrutinee, arms, n_arms);
     arm_moves_apply(e, &mm, arms, call->span);
     arm_moves_free(&mm);
+    match_drop_arms_after_catch_all(e, adt, arms, &n_arms, call, arm_start, arm_has_guard);
     match_fn_join(e, arms, n_arms, &result_type);
     Expr *out = expr_new(e->arena, EX_MATCH, result_type, call->span);
     out->as.match_.scrutinee = scrutinee;

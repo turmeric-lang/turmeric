@@ -160,13 +160,25 @@ static bool fresh_sum_walk(const Expr *e, Binding **params, uint32_t n_params,
  * keeps `r` apart from the tail that returns it.  The tail is peeled through
  * `do` and ascriptions only; an `r` returned from inside an `if` or `match`
  * arm stays not-fresh, the safe answer. */
+/* The value item of a `do`: its last, past the owned-containers drops
+ * trailing it (elab_owned.c's ov_drop_defer -- a container dropped after a
+ * leaf that does not hand it on), which yield nothing.  NULL when empty. */
+static const Expr *fresh_do_value(const Expr *e) {
+    uint32_t n = e->as.do_.n;
+    while (n > 1 && e->as.do_.items[n - 1] &&
+           e->as.do_.items[n - 1]->kind == EX_DEFER &&
+           e->as.do_.items[n - 1]->as.defer_.owned_container_drop)
+        n--;
+    return n ? e->as.do_.items[n - 1] : NULL;
+}
+
 static bool fresh_let_binding_returned(const Expr *e, Binding **params,
                                        uint32_t n_params, uint32_t *need) {
     const Expr *tail = e->as.let_.body;
     while (tail) {
         if (tail->kind == EX_ASCRIBE) tail = tail->as.ascribe_.inner;
         else if (tail->kind == EX_DO && tail->as.do_.n > 0)
-            tail = tail->as.do_.items[tail->as.do_.n - 1];
+            tail = fresh_do_value(tail);
         else break;
     }
     if (!tail || tail->kind != EX_VAR) return false;
@@ -205,7 +217,7 @@ static bool fresh_sum_walk(const Expr *e, Binding **params, uint32_t n_params,
             break;
         case EX_DO:
             r = e->as.do_.n > 0 &&
-                fresh_sum_walk(e->as.do_.items[e->as.do_.n - 1], params, n_params, need);
+                fresh_sum_walk(fresh_do_value(e), params, n_params, need);
             break;
         case EX_LET:
             r = fresh_sum_walk(e->as.let_.body, params, n_params, need) ||

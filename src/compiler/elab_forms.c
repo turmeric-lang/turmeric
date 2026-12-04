@@ -4040,6 +4040,26 @@ static bool elab_let_mut_to_cell(Elab *e, Scope *inner, LetBinding **binds,
     return true;
 }
 
+/* P5: may `(let OB (let IB ...))` be elaborated as one `let`?  Not when
+ * the outer vector holds a `^mut` cell or the inner one binds a lambda: a
+ * cell is released when its own `let` ends and a fn-typed binding takes its
+ * whole `let` off the tail path, so which `let` each sits in decides whether
+ * a `^tailcall` under them is accepted (errors/tailcall-let-release-live). */
+static bool elab_let_merge_ok(Elab *e, const Form *ob, const Form *ib) {
+    for (uint32_t i = 0; i < ob->as.list.len; i++) {
+        const Form *f = ob->as.list.items[i];
+        if (f->tag == F_SYM && f->as.sym == e->sym_caret_mut) return false;
+    }
+    for (uint32_t i = 0; i < ib->as.list.len; i++) {
+        const Form *f = ib->as.list.items[i];
+        if (f->tag == F_LIST && f->as.list.len > 0 && f->as.list.items[0]->tag == F_SYM &&
+            (f->as.list.items[0]->as.sym == e->sym_fn ||
+             f->as.list.items[0]->as.sym == e->sym_lambda))
+            return false;
+    }
+    return true;
+}
+
 Expr *elab_let(Elab *e, const Form *call) {
     /* (let [b1 i1 b2 i2 ...] body...)
      * Named-let: (let name [p1 v1 ...] body...) -- desugar to letrec */
@@ -4075,7 +4095,8 @@ Expr *elab_let(Elab *e, const Form *call) {
                 in->as.list.items[0]->tag == F_SYM &&
                 in->as.list.items[0]->as.sym == e->sym_let &&
                 in->as.list.items[1]->tag == F_VEC &&
-                call->as.list.items[1]->as.list.len + in->as.list.items[1]->as.list.len <= 24) {
+                call->as.list.items[1]->as.list.len + in->as.list.items[1]->as.list.len <= 24 &&
+                elab_let_merge_ok(e, call->as.list.items[1], in->as.list.items[1])) {
                 const Form *ob = call->as.list.items[1], *ib = in->as.list.items[1];
                 uint32_t nb = ob->as.list.len + ib->as.list.len;
                 Form **bi = (Form **)arena_alloc(e->arena, (nb ? nb : 1) * sizeof(Form *));

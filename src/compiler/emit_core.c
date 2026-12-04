@@ -2248,6 +2248,14 @@ static bool binding_escapes_impl_x(const Expr *e, const Binding *b,
              * scalars.  Consulting the capture set fixes that without ever
              * greenlighting a free of an env the defer actually uses. */
             case EX_DEFER:
+                /* owned-containers-plan P5: the vsp walk's let frees a fresh
+                 * `(Result Parsed E)`'s payload box after its body; the
+                 * owned-containers drop of the same local, deferred inside
+                 * that body, fires first and only reads the struct out of the
+                 * box (ov_csum_free_named leaves the box to this free). */
+                if (g_esc_copying_match_ok && cur->as.defer_.is_drop_glue &&
+                    cur->as.defer_.owned_container_drop)
+                    break;
                 for (uint8_t i = 0; i < cur->as.defer_.n_captures; i++)
                     if (cur->as.defer_.captures[i] == b ||
                         esc_alias_any(&al, cur->as.defer_.captures[i])) {
