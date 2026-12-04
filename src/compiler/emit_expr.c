@@ -8127,6 +8127,33 @@ static void emit_owned_sum_glue_dispatch(EmitCtx *ctx, Buf *file) {
     if (any) buf_puts(file, "    default: break;\n    }\n}\n\n");
     else buf_puts(file, "    (void)id; (void)w; (void)walk;\n}\n\n");
 }
+/* P7: the fields of the struct of containers `sd` the glue drops, each by
+ * its member path under `prefix` -- a container by its descriptor, a closure
+ * as drop_fnfields_<T> drops it, and an inline part's own fields in place
+ * (`__g->inn.ys`). */
+int elab_owned_cstruct_field(const AdtDef *d, uint32_t fi, int64_t *desc, const AdtDef **part);
+static void emit_owned_glue_struct_fields(Buf *file, const char *dropw, const AdtDef *sd,
+                                          const char *prefix) {
+    int64_t desc = 0;
+    const AdtDef *pd = NULL;
+    for (uint32_t fi = 0; elab_owned_cstruct_field(sd, fi, &desc, &pd) == 0; fi++) {
+        if (!pd && (!desc || (desc > 0 && !dropw))) continue;
+        char *mp = adt_field_member_path(sd, sd->ctors[0], fi);
+        char path[512];
+        snprintf(path, sizeof path, "%s%s", prefix, mp);
+        free(mp);
+        if (pd) {
+            char sub[520];
+            snprintf(sub, sizeof sub, "%s.", path);
+            emit_owned_glue_struct_fields(file, dropw, pd, sub);
+        } else if (desc < 0) {   /* a closure field, as drop_fnfields_<T> drops it */
+            buf_printf(file, "        if (__g->%s) TUR_CLOSURE_DROP(__g->%s);\n", path, path);
+        } else {
+            buf_printf(file, "        (void)%s((int64_t)(intptr_t)__g->%s, INT64_C(%lld));\n",
+                       dropw, path, (long long)desc);
+        }
+    }
+}
 void emit_owned_glue_dispatch(EmitCtx *ctx, Buf *file, const char *dropw) {
     /* (A deep sum's table asks its fields' descriptors, which may register
      * more glue: ask them all first, so `__tur_owned_glue` has each case.) */
@@ -8165,16 +8192,7 @@ void emit_owned_glue_dispatch(EmitCtx *ctx, Buf *file, const char *dropw) {
              * its descriptor (tur-owned-drop-word); the caller frees the
              * element box. */
             const AdtDef *sd = rt.kind == TY_ADT ? rt.as.adt_.def : NULL;
-            for (uint32_t fi = 0; sd && elab_owned_glue_struct_field(i, fi, &desc); fi++) {
-                if (!desc || (desc > 0 && !dropw)) continue;
-                char *mp = adt_field_member_path(sd, sd->ctors[0], fi);
-                if (desc < 0)   /* a closure field, as drop_fnfields_<T> drops it */
-                    buf_printf(file, "        if (__g->%s) TUR_CLOSURE_DROP(__g->%s);\n", mp, mp);
-                else
-                    buf_printf(file, "        (void)%s((int64_t)(intptr_t)__g->%s, INT64_C(%lld));\n",
-                               dropw, mp, (long long)desc);
-                free(mp);
-            }
+            if (sd) emit_owned_glue_struct_fields(file, dropw, sd, "");
         } else {
             boxed_struct_payload_walk(ctx, file, NULL, rt, true, "__g->");
         }

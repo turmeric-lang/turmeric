@@ -5898,6 +5898,10 @@ Expr *elab_call(Elab *e, Form *call) {
     /* owned-containers-plan P5: a fresh container handed straight to a
      * callee that only reads it is freed once the call is done. */
     if (g_opt_owned_containers && r) r = elab_owned_hoist_fresh_args(e, r);
+    /* ...and a getter of a struct built fresh there binds the struct, so its
+     * scope frees what the getter does not hand out. */
+    if (g_opt_owned_containers && r && r->kind == EX_CALL)
+        r = elab_owned_hoist_fresh_field_src(e, r);
     /* panic-location-names-the-runtime-not-the-call-site: a call written in
      * a macro's TEMPLATE (`vec-set!` expanding to `vec-set-o!`) carries the
      * macro use the program wrote, so a panic its callee raises names that

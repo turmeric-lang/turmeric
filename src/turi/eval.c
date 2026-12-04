@@ -9879,6 +9879,29 @@ static TuriValue try_retag_carrier_struct(TuriEnv *env, EvalFrame *frame,
     return turi_struct_val(s);
 }
 
+/* turi-mutmap-struct-value-read-untagged: a leaf callee (native or inline-C)
+ * whose declared result is a bare type variable -- `mutmap-get`'s `: V` --
+ * hands back the bare word its store kept, because the MutableMap natives keep
+ * a value's word and drop its tag (the compiled layout has no room for one).
+ * Where the call's own type is concrete the elaborator adds no ascription to
+ * re-tag it from, so `(.y (mutmap-get m 1 1))` on a struct value read the
+ * TuriStruct header (its field count) and `(vec-len (.ys ...))` crashed.  Give
+ * a by-value record word the tag the call's static type says it has, as
+ * `(:: w T)` would, through try_retag_carrier_struct and its guards.  Scalars
+ * are left alone: a float, string or bool read is wrapped in the REINTERPRET
+ * or ascription that re-tags it. */
+static TuriValue leaf_call_result_retag(TuriEnv *env, EvalFrame *frame,
+                                        const Expr *call, TuriValue v) {
+    if (v.tag != TURI_INT || !v.as_int || !call || call->kind != EX_CALL) return v;
+    if (call->type.kind != TY_ADT && call->type.kind != TY_APP) return v;
+    const Binding *fb = call->as.call_.fn_binding;
+    if (!fb || fb->type.kind != TY_FN) return v;
+    const Type *rft = fb->type.as.fn.result_full_type;
+    if (!(rft ? rft->kind == TY_TYVAR : fb->type.as.fn.result_kind == TY_TYVAR))
+        return v;
+    return try_retag_carrier_struct(env, frame, &call->type, v);
+}
+
 /* Apply the post-operand logic of a single-operand form whose inner expression
  * has already evaluated to `v` (assumed non-signalled; callers check
  * error/returning/throwing first).  Transparent shims fall through to `return
@@ -10054,6 +10077,12 @@ static TuriValue eval_unary_post(TuriEnv *env, EvalFrame *frame,
          * word printed as the string's address. */
         if (rk == TY_CSTR && v.tag == TURI_INT)
             return turi_cstr_from_carrier(env, v.as_int);   /* S-5 */
+        /* turi-mutmap-struct-value-read-untagged: a generic call whose `V` is
+         * `bool` -- `(mutmap-get m h k)` over bool values -- returns the int64
+         * carrier wrapped in an int->bool REINTERPRET; the word printed as `1`
+         * where the compiled program prints `true`. */
+        if (rk == TY_BOOL && v.tag == TURI_INT)
+            return turi_bool(v.as_int != 0);
         /* turi-null-cstr-ascribed-int-stays-a-cstr: the reverse, for NULL
          * only (the EX_ASCRIBE arm below says why). */
         if ((rk == TY_INT || rk == TY_INT64) && v.tag == TURI_CSTR && !v.as_cstr)
@@ -12647,8 +12676,14 @@ static TuriValue eval_drive_ex(TuriEnv *env, EvalFrame *frame, const Expr *e,
                     Span saved_site = g_panic_site;
                     Span leaf_site = leaf_panic_site(top->expr, saved_site);
                     if (cl->native) g_panic_site = leaf_site;
+                    /* (read before the call: a native that re-enters the
+                     * driver -- an r7rs top-level or call/cc -- may grow the
+                     * work stack, moving `top`) */
+                    EvalFrame *leaf_frame = top->frame;
+                    const Expr *leaf_expr = top->expr;
                     cur = eval_apply(env, cl, acc, n);
                     g_panic_site = saved_site;
+                    if (!is_dyn) cur = leaf_call_result_retag(env, leaf_frame, leaf_expr, cur);
                     TURI_DRIVE_FREE_OWN(acc_epoch, acc, acc_own); len--;
                     break;
                 }

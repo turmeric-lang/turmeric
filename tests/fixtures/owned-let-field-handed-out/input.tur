@@ -1,0 +1,34 @@
+;; owned-containers P5: a `let` whose value is a container field of its own
+;; struct local, `(let [o (H (vec-of 1) (vec-of 2 3))] (.tag o))`, hands out
+;; a fresh container: `o` frees its other fields, and the value is an owner
+;; -- a local of it drops it, a function returning it is a fresh source, a
+;; push may take it.  (The field leaked every time before.)
+(defstruct H [ys : (Vec int) tag : (Vec int)])
+(defstruct Inner [ys : (Vec int)])
+(defstruct Outer [inn : Inner tag : (Vec int)])
+
+(defn hl [^borrow c : H] : int (+ (vec-len (.ys c)) (vec-len (.tag c))))
+(defn mk0 [] : Outer (Outer (Inner (vec-of 1 2 3)) (vec-of 1)))
+(defn get-tag [] : (Vec int) (let [o (H (vec-of 1) (vec-of 2 3))] (.tag o)))
+(defn get-tag2 [n : int] : (Vec int)
+  (let [o (H (vec-of n) (vec-of n n))]
+    (println (hl o))
+    (.tag o)))
+
+(defn main [] : int
+  (let [^mut k   0
+        ^mut acc 0
+        g        (vec-new)]
+    (while (< k 20)
+      (let [t (let [o (H (vec-of 1) (vec-of 2 3))] (.tag o))]
+        (set! acc (+ acc (vec-len t))))
+      (let [t (get-tag)
+            u (get-tag2 k)]
+        (set! acc (+ acc (vec-len t) (vec-len u))))
+      (let [t (let [o (mk0)] (.tag o))]
+        (set! acc (+ acc (vec-len t))))
+      (vec-push! g (let [o (H (vec-of 1) (vec-of 2 3 4))] (.tag o)))
+      (set! k (+ k 1)))
+    (println acc)                                    ; 20 * (2 + 2 + 2 + 1) = 140
+    (println (vec-len g)))                           ; 20
+  0)

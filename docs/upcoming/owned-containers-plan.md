@@ -2912,11 +2912,176 @@ Each phase lands with a leak-checked fixture for what it frees and an
        under a holder, `(let [v .. c (mk v) i (.inn c)] ...)`): only lent,
        `o` still frees the part's containers; handed out of the scope, they
        stay kept. Fixture `owned-struct-nested-fresh` (33600 B leaked
-       before, 0 now). Still open, leaking as before: one local written
-       into two fields, `(mk2 v v)`; a part handed out through a call or a
-       nested `let`, `(idi i)`; a container of such structs, `(vec-push! g
-       (add o 2))` (the element glue walks top-level fields only, so
-       `ov_cstruct_elem` leaves a nested part out).
+       before, 0 now). Still open, leaking as before: a part handed out
+       through a call or a nested `let`, `(idi i)`, or a by-value struct
+       handed to a function that returns its part, `(defn inn-of [o] (.inn
+       o))`. (One local written into two fields: the next bullet.)
+     - **One local in two fields** (2026-12-04, P5). `(let [v (vec-of 1) c
+       (mk2 v v)] ...)`, `(H v v)` or `(Outer (Inner v) v)` leaked `v` every
+       time: the hold took a local written into one field only, so the
+       struct dropped neither and `v`, read as moved, was never freed. The
+       hold now takes each slot the local is written into, down a
+       constructor's nested parts too (`ov_holder_fields`,
+       `ov_ctor_local_slots`, `ov_masked_call_fields`; `(Outer (Inner v)
+       (vec-of 1))` leaked as well), and walks the struct at each: the
+       struct frees none of them, `v`'s scope frees it once. Moved into a
+       container instead -- `(vec-push! g (mk2 v v))`, a local of it, a
+       `mutmap-set!` or `map-assoc` -- the element glue freed the Vec twice
+       (a use after free at 68ebdaf5): now TUR-E0719, "it writes one local
+       into two of its fields" (`ov_value_slot_dup`, over a constructor's
+       arguments and a builder's parameters its value holds, down the
+       parts). Fixtures `owned-struct-local-in-two-fields` (8960 B leaked
+       before, 0 now), `errors/owned-push-local-in-two-fields`.
+     - **A container of structs nesting parts of containers** (2026-12-04,
+       P7). A Vec, MutableMap or Map of `Outer [inn : Inner tag : (Vec
+       int)]` owned nothing: `ov_cstruct_elem` left a nested part out (the
+       glue walked top-level fields only), so every pushed struct leaked,
+       containers and parts alike. Now an element struct may nest inline
+       parts whose fields are plain values, plain structs, containers with a
+       descriptor and such parts again (`ov_nested_cstruct`,
+       `ov_cstruct_part`; no closure, optional or sum inside a part), and the
+       glue walks each part in place, `__g->inn.ys`
+       (`elab_owned_cstruct_field`, `emit_owned_glue_struct_fields`). A push
+       moves a value that owns all of it: a constructor whose part
+       arguments are owners in their turn -- a part built here, or a local
+       of one, moved (`ov_part_arg_refusal`) -- or a call whose result
+       makes its parts fresh or hands on its source's (`owned_struct_deep`;
+       anything else is TUR-E0719, as a top-level field not known fresh
+       is). A `let` of a part or of a container down a part's path, `(let
+       [i (.inn o)] ...)`, marks the local lent (`owned_field_lent`), so it
+       cannot be pushed while the alias lives. A read lends as before, and a
+       function whose parameter of such a struct only reads down its parts,
+       `(sumo (vec-get g 3))` of `(+ (vec-len (.ys (.inn o))) ...)`, lends it
+       (the parameter walk follows the chain of field reads to it). A take,
+       `(vec-pop! g)`, owns every part (`ov_struct_deep_fresh`), handed
+       straight to a reading callee too -- a gap for flat structs of
+       containers as well, `(sumr (vec-pop! g))` leaked the element's
+       containers before. A function that builds the struct over a part it
+       is handed, `(defn mko [i : Inner] (Outer i (vec-of 1)))`, records that
+       parameter (`owned_part_param_mask`: the parameter flows into the value
+       once, and with it taken for an owner of its containers the body makes
+       the value and its parts fresh, as `owned_sum_param_mask` does for a
+       container parameter), so `(vec-push! g (mko (Inner (vec-of 1 2))))`
+       or `(mko i)` of a local `i` moves an owner; a parameter, a global or
+       `(.inn o)` there is TUR-E0719. A builder that calls it, `(defn mk4 []
+       (mko (Inner ..)))`, is a fresh source (`ov_rb_tail`). This was a false
+       refusal the nested check above introduced; before it, a call whose
+       part was not fresh -- `(mk5 (mk0))` of `(defn mk5 [o] (mkb2 (.inn o)
+       (vec-of 1)))` -- was pushed and leaked. Fixture
+       `owned-nested-struct-elems` (Vec, MutableMap and Map; three levels
+       deep; a closure beside a part; a global Vec; a consumed parameter; a
+       part-parameter builder).
+     - **A rebuild handed straight to a push** (2026-12-04, P5). `(vec-push!
+       g (add o 2))` over a local `o` the push moves -- or over a fresh
+       struct, `(add (mk0) 3)` -- leaked what `add` replaced of its source
+       (`o`'s old `tag`), flat or nested: the leftover drops of a rebuild ran
+       only for a `let`'s value. A `^own` slot now rewrites such an argument
+       the same way (`ov_own_arg_leftovers` into `ov_rebuild_leftovers`):
+       the result is built, then each container of the source it does not
+       hold, by a word compare at any depth, is freed before the slot takes
+       it. The source's parts are compared too when the value it was bound
+       to made each fresh (`owned_xfer_deep` for the compare; the move had
+       to check as much), and a fresh source's when it built them fresh, so
+       `(newi o)`, which replaces the part, frees the old one. Fixture
+       `owned-push-rebuild-leftovers` (23680 B leaked before, 0 now).
+     - **A container field of a `let`'s own struct local as its value**
+       (2026-12-04, P5). `(let [o (H (vec-of 1) (vec-of 2 3))] (.tag o))`
+       leaked the field every time: `o` kept it, since the value leaves the
+       scope, and nothing took it for an owner, so a local of it was not
+       dropped and a push of it was TUR-E0719. Such a `let` now yields a
+       fresh container (`ov_let_yields_fresh`): `o` is not `^mut`, the field
+       is a plain container the initializer makes fresh (a constructor's
+       fresh argument, or a call that makes the whole struct fresh, `(mk0)`),
+       and `o` is only lent in the body and never written through
+       (`ov_scope_walk` at that field). `o` frees its other fields, the value
+       is an owner: dropped by a local, pushed, and a function returning it
+       is a fresh source. Fixture `owned-let-field-handed-out` (4480 B leaked
+       in 160 allocations before, the push refused; 0 now).
+     - **A `^borrow` getter is a read** (2026-12-04, P7). `(defn tag-of
+       [^borrow o : H] : (Vec int) (.tag o))` called on an element read,
+       `(tag-of (vec-get g 0))`, was TUR-E0720 wherever the plain field read
+       `(.tag (vec-get g 0))` is a lend -- handed to a reading callee, bound
+       to a local, returned as a read. Such a getter (one `^borrow` parameter
+       of a by-value struct of containers, a body that is that parameter's
+       container field) is taken for the field read it is
+       (`ov_projection_param`, in `ov_read_container`, `ov_read_call` and
+       `ov_read_arg_expr`). Moved into another container it is refused as the
+       field read is. A getter whose parameter is NOT `^borrow`, `(defn
+       keept [o : H] (.tag o))`, consumes its argument, so an element read
+       there stays TUR-E0720 (flat or nested; 68ebdaf5 accepted the nested
+       form only because a Vec of nested-part structs was not owned there).
+       Fixtures `owned-borrow-getter-read` (Vec and MutableMap, a local, a
+       function returning the read), `errors/owned-borrow-getter-read-kept`.
+       Writing it turned up a base interpreter bug, a MutableMap's struct
+       value read back untagged under `--interpret`
+       ([turi-mutmap-struct-value-read-untagged](../archive/turi-mutmap-struct-value-read-untagged.md)).
+     - **A `^borrow` getter of a struct local** (2026-12-04, P5). `(let [o
+       (H ..)] (vec-len (tag-of o)))`, or `(let [t (tag-of o)] ...)`, leaked
+       all of `o`: a struct local handed to a call is lent only to a
+       parameter the callee lends (`owned_struct_lend_mask`), and a getter
+       returns its parameter's field, so `o` was taken as kept. The scope
+       walk now reads `(tag-of o)` as `(.tag o)` (`ov_sv_projection`, in
+       `ov_is_v_var` and `ov_ok`): lent to a reading callee, an alias of the
+       field in a local, written through, or the `let`'s value
+       (`ov_let_yields_fresh`, where `o` frees its other fields and the value
+       owns this one). The alias is a field binding as `(.tag o)`'s is
+       (`ov_local_shares`, `owned_field_lent`), so moving it into a
+       container, or `o` while it lives, is TUR-E0719 -- both a use after
+       free at 68ebdaf5. Fixtures `owned-borrow-getter-local` (11840 B leaked
+       in 400 allocations before, 0 now),
+       `errors/owned-borrow-getter-alias-pushed`,
+       `errors/owned-borrow-getter-owner-pushed`.
+     - **A field read of a struct built right there** (2026-12-04, P5).
+       `(vec-push! g (.tag (mk 3)))`, `(let [t (.tag (mk 3))] ...)` and
+       `(vec-len (.n (mk 3)))` leaked every container of the struct the read
+       did not take, and the push was TUR-E0719: the read is no local whose
+       scope frees them. Such a read now binds the struct to a `let` of its
+       own, `(let [__ov_fsrc_N (mk 3)] (.tag __ov_fsrc_N))`
+       (`elab_owned_hoist_fresh_field_src`, at the dot read and at a getter
+       call), as a program naming it does: the scope frees what the read
+       leaves and hands the field out as the `let`'s value
+       (`ov_let_yields_fresh`). A struct of plain values, containers and
+       parts of them only (`ov_cstruct_part_fields`) that the source makes
+       whole-fresh; a read through parts, `(.ys (.inn (mko 9)))`, takes a
+       container leaf of a deep-fresh one, and so does `ov_let_yields_fresh`
+       for a `let`'s value read through parts of its local. It runs before
+       the control hoist, whose own `let` -- every dot read over a call, in a
+       unit that declares an effect -- bound the struct with no scope to free
+       it (56 B a read) and hid a part read from the chain (a false
+       TUR-E0719); a part read that hoist already bound is read through and
+       put back when nothing comes of it. The control hoist's own `let`, made
+       after the owned pass, is never taken for a struct local handing a
+       field out (its local frees nothing): a read the owned hoist leaves
+       alone -- a struct with a closure field -- stays TUR-E0719 when pushed
+       there, as it is with no effect. A container read whose `let` would not
+       yield it fresh is left as it was too, for the call's argument hoist
+       (`(sum2 (.ys (keep (make-box 7))))`). Engines answer alike: the
+       interpreter keeps the hand-off and adds no drops. Fixtures
+       `owned-fresh-struct-field-read` (672 B in 24 allocations leaked at
+       68ebdaf5, the push refused), `owned-fresh-field-read-effect-unit`
+       (both pushes refused at 68ebdaf5), `errors/owned-ctlhoist-field-read-not-owner`. Still open: a part of a fresh
+       struct as the value itself, `(.inn (mk0))` or a getter of it, keeps
+       the rest of the struct (56 B a read); an unused alias of a part (56 B,
+       as at 68ebdaf5); a branch returning different leaves of one local (112
+       B, as at 68ebdaf5).
+     - **A consuming getter** (2026-12-04, P5). `(defn tagc [o : H] : (Vec
+       int) (.tag o))` -- a by-value parameter, not `^borrow` -- is a field
+       read of its argument too (`ov_projection_body`), and so is a getter
+       of a getter, `(defn tagcc [o : H] (tagc o))`. Over a fresh struct the
+       call binds it as the dot read does, so the push of `(tagc (mk 3))`
+       owns the field and the rest is freed; over a local it is the local's
+       field read (an alias of it pushed stays TUR-E0719); over an element
+       read it consumes the element and stays TUR-E0720. Fixtures
+       `owned-consuming-getter` (784 B in 28 allocations leaked at 68ebdaf5,
+       the element-read form refused), `errors/owned-consuming-getter-alias-pushed`.
+     - **The interpreter's driver** (2026-12-04, base). A native leaf call
+       that re-entered the driver -- an r7rs top-level form, `call/cc` --
+       could grow the work stack, and `eval_drive_ex` then read the moved
+       frame's `frame` and `expr` after the call (a heap use after free under
+       ASan; 13 r7rs and docs fixtures under `run-turi.sh`). They are read
+       before the call now. Seven `errors/owned-global-*` fixtures whose
+       compiled diagnostics name several refusals, where the interpreter halts
+       at the first, join `TURI_ERRORS_DENY` in `tests/run-turi.sh`.
      - **A deep sum over locals of its `let`** (2026-12-04). `(let [v
        (vec-of (Num 5)) t (Sum v)] (eval t))` leaked the node and the Vec
        (72 B a call): `t` was not fresh (its constructor names a local),

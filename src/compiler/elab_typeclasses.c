@@ -8244,6 +8244,17 @@ static Expr *elab_method_call_impl(Elab *e, const Form *call) {
                             /* effect-row-lost-through-a-constructor-argument:
                              * bind a control-bearing receiver out of the field
                              * read -- see elab_hoist_control_operands. */
+                            /* owned-containers-plan P5: a read of a struct
+                             * built fresh there binds it, so its scope frees
+                             * what the read does not take.  Asked first: the
+                             * `let` it makes binds the receiver out as the
+                             * control hoist below would, and in a unit with
+                             * an effect of its own that hoist's `let` would
+                             * otherwise bind it with no scope to free it. */
+                            if (g_opt_owned_containers) {
+                                Expr *ov = elab_owned_hoist_fresh_field_src(e, out);
+                                if (ov != out) return ov;
+                            }
                             return elab_hoist_control_operands(e, out);
                         }
                     }

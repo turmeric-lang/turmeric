@@ -396,10 +396,20 @@ fixture_inline_c_jit_runs() {
 # emits only the primary line.  The one fixture that pinned this,
 # errors/defdata-malformed-ctor-field-type, was retired when a bare type name
 # in a defdata field (`(MkAcc int)`) became legal -- the program it held is no
-# longer an error on either path -- so the list is empty today.  An entry that
-# names no fixture is a startup error (below), so this cannot go stale again.
+# longer an error on either path.  The owned-containers fixtures below pin
+# several refusals of one `main` each (a `set!` of a global place per line);
+# the interpreter reports the first and halts, the compiled path reports them
+# all, so their later needles are compiled-only.  An entry that names no
+# fixture is a startup error (below), so this cannot go stale again.
 # ---------------------------------------------------------------------------
 TURI_ERRORS_DENY="
+owned-global-closure-sum-not-owner          # several set! refusals, interp halts at the first
+owned-global-cstruct-sum-not-owner          # several set! refusals, interp halts at the first
+owned-global-nested-option-kept             # several refusals, interp halts at the first
+owned-global-recursive-sum-not-owner        # several set! refusals, interp halts at the first
+owned-global-struct-not-rebuilt             # several set! refusals, interp halts at the first
+owned-global-struct-sum-field-not-owner     # several set! refusals, interp halts at the first
+owned-global-sum-container-place-not-owner  # several set! refusals, interp halts at the first
 "
 while IFS= read -r _ef; do
     _ef="${_ef%%#*}"                                   # strip trailing comment

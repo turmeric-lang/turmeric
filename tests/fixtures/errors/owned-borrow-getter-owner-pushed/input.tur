@@ -1,0 +1,13 @@
+;; owned-containers P5: while a local holds a `^borrow` getter's view of a
+;; struct local, `t` of `(tag-of o)`, moving `o` into a container would let
+;; the container free what `t` still reads (a use after free at 68ebdaf5,
+;; once the inner Vec's scope ended).  Refused as for `(.tag o)`.
+(defstruct H [ys : (Vec int) tag : (Vec int)])
+(defn tag-of [^borrow o : H] : (Vec int) (.tag o))
+(defn main [] : int
+  (let [o (H (vec-of 1) (vec-of 2 3))
+        t (tag-of o)]
+    (let [g (vec-new)]
+      (vec-push! g o))
+    (println (vec-len t)))
+  0)

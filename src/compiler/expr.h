@@ -1221,6 +1221,11 @@ struct Binding {
      * (ov_struct_deep_fresh), so a local bound to a call of it, where those
      * arguments are fresh, owns them as well. */
     bool                owned_struct_deep;
+    /* P7: the by-value parameters holding parts of containers -- `(defn mko
+     * [i : Inner] (Outer i (vec-of 1)))` -- the struct it returns is built
+     * over, its top level fresh and every part fresh where those arguments
+     * own theirs (owned_struct_deep is set only when it holds regardless). */
+    uint32_t            owned_part_param_mask;
     /* owned-containers-plan P5/P7: the owned facts above were inferred
      * while the body calls a function whose own are not final (a cycle's
      * forward callee), so they may still grow (elab_owned_reinfer_forward). */

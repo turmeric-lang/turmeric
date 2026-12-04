@@ -1,0 +1,59 @@
+;; owned-containers-plan P5: a field read of a struct built fresh right
+;; there -- `(.tag (mk))`, a constructor's, a `^borrow` getter's -- binds the
+;; struct to a `let` of its own, so the containers the read does not take
+;; are freed and the one it takes is owned by whoever binds it.
+(defstruct H [ys : (Vec int) tag : (Vec int) n : int])
+
+(defn mk [k : int] : H (H (vec-of k) (vec-of k k k) k))
+
+(defn tag-of [^borrow o : H] : (Vec int) (.tag o))
+
+;; A struct nesting a part of containers.
+(defstruct Inner [ys : (Vec int)])
+(defstruct Outer [inn : Inner tag : (Vec int)])
+
+(defn mko [k : int] : Outer (Outer (Inner (vec-of k k)) (vec-of k)))
+
+;; A container leaf of a part, handed out of a named local and of a fresh one.
+(defn ys-named [k : int] : (Vec int)
+  (let [o (mko k)]
+    (.ys (.inn o))))
+(defn ys-made [k : int] : (Vec int) (.ys (.inn (mko k))))
+
+;; A function whose value is the field read.
+(defn tag-made [k : int] : (Vec int) (.tag (mk k)))
+
+(defn main [] : int
+  ;; A let of the read.
+  (let [t (.tag (mk 1))]
+    (println (vec-len t)))
+  ;; A scalar field: every container is freed.
+  (let [n (.n (mk 7))]
+    (println n))
+  ;; A constructor written there.
+  (let [t (.tag (H (vec-of 1) (vec-of 2 2) 0))]
+    (println (vec-len t)))
+  ;; Handed straight to a reading callee.
+  (println (vec-len (.ys (mk 2))))
+  ;; Pushed: the container moves into the owner.
+  (let [g (vec-new)]
+    (vec-push! g (.tag (mk 3)))
+    (println (vec-len (vec-get g 0))))
+  ;; Through a function.
+  (let [t (tag-made 4)]
+    (println (vec-len t)))
+  ;; A `^borrow` getter of a fresh struct.
+  (let [t (tag-of (mk 5))]
+    (println (vec-len t)))
+  (println (vec-len (tag-of (mk 6))))
+  ;; A leaf of a part of a fresh struct: read, bound, pushed, returned.
+  (println (vec-len (.ys (.inn (mko 7)))))
+  (let [t (.ys (.inn (mko 8)))]
+    (println (vec-len t)))
+  (let [g (vec-new)]
+    (vec-push! g (.ys (.inn (mko 9))))
+    (println (vec-len (vec-get g 0))))
+  (let [t (ys-named 10)
+        u (ys-made 11)]
+    (println (+ (vec-len t) (vec-len u))))
+  0)

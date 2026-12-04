@@ -1,0 +1,23 @@
+;; owned-containers P7: a getter of a container field of its one `^borrow`
+;; parameter, `(defn tag-of [^borrow o : H] (.tag o))`, called on an element
+;; read is that field of the read -- `(tag-of (vec-get g 0))` borrows the
+;; same element `(. (vec-get g 0) tag)` does: lent to a reading callee,
+;; bound to a local, returned as a read (TUR-E0720 before).  Kept, it is
+;; refused as the field read is: errors/owned-borrow-getter-read-kept.
+(defstruct H [ys : (Vec int) tag : (Vec int)])
+
+(defn tag-of [^borrow o : H] : (Vec int) (.tag o))
+(defn first-tag [g : (Vec H)] : (Vec int) (tag-of (vec-get g 0)))
+
+(defn main [] : int
+  (let [g (vec-new)
+        m (mutmap-new)]
+    (vec-push! g (H (vec-of 1) (vec-of 2 3)))
+    (vec-push! g (H (vec-of 1) (vec-of 4 5 6)))
+    (mutmap-set! m 1 1 (H (vec-of 7) (vec-of 8 8 8 8)))
+    (println (vec-len (tag-of (vec-get g 0))))       ; 2
+    (let [t (tag-of (vec-get g 1))]
+      (println (vec-len t)))                         ; 3
+    (println (vec-len (first-tag g)))                ; 2
+    (println (vec-len (tag-of (mutmap-get m 1 1)))))  ; 4
+  0)

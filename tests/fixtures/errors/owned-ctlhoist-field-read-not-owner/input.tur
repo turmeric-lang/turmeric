@@ -1,0 +1,20 @@
+;; owned-containers P5: in a unit with an effect of its own, a field read of
+;; a struct a call builds binds the receiver out first, `(let
+;; [__ctlhoist_N (mkc 5)] (.ys __ctlhoist_N))`.  That `let` was made after
+;; the owned pass, so its local frees none of the struct's other fields: its
+;; value is no owner, and a push of it is refused, as it is with no effect.
+;; (A struct with a closure field, which the owned field-read hoist leaves
+;; alone.)  Taking it for a fresh hand-off leaked the closure and the other
+;; Vec on every push.
+(defeffect Ping [] : int)
+
+(defstruct C [xs : (Vec int) ys : (Vec int) f : (fn [int] int)])
+
+(defn mkc [n : int] : C
+  (C (vec-of 1 2) (vec-of n n n) (fn [x : int] : int (+ x n))))
+
+(defn main [] : int
+  (let [g (vec-new)]
+    (vec-push! g (.ys (mkc 5)))
+    (println (vec-len g)))
+  0)

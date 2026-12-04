@@ -1,0 +1,37 @@
+;; owned-containers P5: one container local written into two fields of a
+;; struct -- `(H v v)`, or a builder over two container parameters handed the
+;; same local, `(mk2 v v)` -- is held by the struct at both fields: the
+;; struct frees neither, and the local's own scope frees it once.  (Leaked
+;; every iteration before.)  Pushing such a struct is refused:
+;; errors/owned-push-local-in-two-fields.
+(defstruct H [ys : (Vec int) tag : (Vec int)])
+(defstruct Inner [ys : (Vec int)])
+(defstruct Outer [inn : Inner tag : (Vec int)])
+
+(defn mk2 [a : (Vec int) b : (Vec int)] : H (H a b))
+(defn hl [^borrow c : H] : int (+ (vec-len (.ys c)) (vec-len (.tag c))))
+(defn ol [^borrow o : Outer] : int (+ (vec-len (.ys (.inn o))) (vec-len (.tag o))))
+
+(defn main [] : int
+  (let [^mut k   0
+        ^mut acc 0]
+    (while (< k 40)
+      (let [v (vec-of 9 9 9)
+            c (mk2 v v)]
+        (set! acc (+ acc (hl c))))
+      (let [v (vec-of 1 2)
+            c (H v v)]
+        (set! acc (+ acc (hl c))))
+      (let [v (vec-of 1)
+            c (mk2 v v)]
+        (vec-push! (.ys c) 4)
+        (set! acc (+ acc (hl c) (vec-len v))))
+      (let [v (vec-of 5 5 5 5)
+            o (Outer (Inner v) v)]
+        (set! acc (+ acc (ol o))))
+      (set! k (+ k 1)))
+    (println acc))                                   ; 40 * (6 + 4 + 6 + 8) = 960
+  (let [v (vec-of 1 2 3)
+        c (H v v)]
+    (println (hl c)))                                ; 6
+  0)
