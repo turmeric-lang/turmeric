@@ -1,0 +1,56 @@
+;; closure-stored-beyond-its-let-has-no-owner (a factory's statements): a
+;; function whose body runs statements and then makes its lambda --
+;; `(let [q ...] (println ...) (fn ...))` -- returns a fresh env on every
+;; call, as one whose body is the lambda alone does.  The statements run
+;; before the lambda exists, so none of them can keep it, and the caller
+;; frees the env.  A lambda over scalars was already freed this way; one over
+;; a struct (whose env glue frees only the box) after statements leaked.
+;; Leak-checked.
+(defstruct Pt [x : int y : int])
+
+(defn make-adder [n : int] : (fn [int] int)
+  (let [k (* n 2)]
+    (println "made adder")
+    (fn [x : int] : int (+ x k))))
+
+;; statements with no `let` around them
+(defn make-scaler [n : int] : (fn [int] int)
+  (do
+    (println "made scaler")
+    (println n)
+    (fn [x : int] : int (* x n))))
+
+;; a struct capture, statements in a nested `let`
+(defn make-shift [p : Pt] : (fn [int] int)
+  (let [q (Pt (+ (. p x) 1) (. p y))]
+    (let [d (. q y)]
+      (println d)
+      (fn [x : int] : int (+ x (. q x) d)))))
+
+;; a struct capture after statements
+(defn make-offset [p : Pt] : (fn [int] int)
+  (let [q (Pt (* (. p x) 10) (. p y))]
+    (println "made offset")
+    (fn [x : int] : int (+ x (. q x)))))
+
+(defn use-twice [f : (fn [int] int)] : int (+ (f 1) (f 2)))
+
+(defn main [] : int
+  (let [a (make-adder 3)]
+    (println (a 1)))
+  (let [s (make-scaler 4)]
+    (println (s 5)))
+  (println ((make-adder 10) 1))
+  (println (use-twice (make-scaler 2)))
+  (let [h (make-shift (Pt 1 2))]
+    (println (h 3)))
+  (let [o (make-offset (Pt 4 0))]
+    (println (+ (o 1) (o 2))))
+  (let [^mut i   0
+        ^mut acc 0]
+    (while (< i 3)
+      (let [f (make-adder i)]
+        (set! acc (+ acc (f 1)))
+        (set! i (+ i 1))))
+    (println acc))
+  0)

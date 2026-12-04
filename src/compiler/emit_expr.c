@@ -6897,10 +6897,23 @@ static char *emit_do_value(EmitCtx *ctx, Buf *body, const Expr *e) {
                                  e->type.kind != TY_NIL &&
                                  !expr_is_divergent(last_value);
         char *result_tmp = NULL;
+        bool result_vp = false;
         if (last_yields_value) {
+            /* return-of-fn-value-calls-the-tail-lambda: a fn-valued defn's
+             * tail leaf is boxed after the `do` was typed
+             * (elab_normalize_fn_tail_leaves), so the slot takes the value's
+             * own boxed type -- the `do`'s thin one declared an int64_t
+             * that the box was assigned into (-Wint-conversion). */
+            Type rt = e->type;
+            if (rt.kind == TY_FN && !rt.as.fn.boxed &&
+                last_value->type.kind == TY_FN && last_value->type.as.fn.boxed)
+                rt = last_value->type;
             result_tmp = fresh_tmp(ctx);
             indent_buf(body, ctx->indent);
-            buf_printf(body, "%s %s;\n", type_c_name(e->type), result_tmp);
+            buf_printf(body, "%s %s;\n", type_c_name(rt), result_tmp);
+            /* ...and a closure a `let` bound (the int64 carrier) is spelled
+             * into it through intptr_t. */
+            result_vp = strcmp(type_c_name(rt), "void *") == 0;
         }
 
         /* Emit all items, registering defers.  The trailing injected drops
@@ -6924,7 +6937,9 @@ static char *emit_do_value(EmitCtx *ctx, Buf *body, const Expr *e) {
             } else if (last_yields_value && (int)i == last_value_idx) {
                 char *bv = emit_value(ctx, body, it);
                 indent_buf(body, ctx->indent);
-                buf_printf(body, "%s = %s;\n", result_tmp, bv);
+                buf_printf(body, result_vp ? "%s = (void *)(intptr_t)(%s);\n"
+                                           : "%s = %s;\n",
+                           result_tmp, bv);
                 free(bv);
             } else {
                 emit_stmt(ctx, body, it);

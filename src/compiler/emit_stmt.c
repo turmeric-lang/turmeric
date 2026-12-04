@@ -1596,7 +1596,14 @@ void emit_stmt(EmitCtx *ctx, Buf *body, const Expr *e) {
                  * for the whole fixture when it appears.  __auto_type stays as
                  * the last resort for the shapes that do not record a return
                  * ctype, matching the panic-signal hoist next door. */
-                buf_printf(body, "%s %s = (%s);\n",
+                /* return-of-fn-value-calls-the-tail-lambda: a closure a
+                 * `let` bound is the int64 carrier, and a fn-valued
+                 * function returns `void *` -- spelled through intptr_t, as
+                 * a store into a fat slot is (-Wint-conversion otherwise). */
+                bool vp = ctx->current_fn_ret_ctype &&
+                          strcmp(ctx->current_fn_ret_ctype, "void *") == 0;
+                buf_printf(body, vp ? "%s %s = (void *)(intptr_t)(%s);\n"
+                                    : "%s %s = (%s);\n",
                            ctx->current_fn_ret_ctype ? ctx->current_fn_ret_ctype
                                                      : "__auto_type",
                            rv, val);

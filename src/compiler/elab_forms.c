@@ -5278,6 +5278,26 @@ Expr *elab_let(Elab *e, const Form *call) {
             }
             pending_pap_n = 0;
         }
+        /* owned-containers-plan P5: a fresh container handed to a parameter
+         * the callee's returned lambda views gets a local of its own, bound
+         * just ahead of this one, for the scope walk to drop. */
+        if (g_opt_owned_containers && b->type.kind == TY_FN) {
+            LetBinding hb;
+            if (elab_owned_view_arg_hoist(e, init, &hb)) {
+                scope_add(&inner, hb.binding);
+                binds[n_binds] = hb;
+                binding_moved_during_init[n_binds] = false;
+                n_binds++;
+                if (n_binds == cap) {
+                    cap = cap * 2;
+                    binds = (LetBinding *)realloc(binds, cap * sizeof(LetBinding));
+                    if (!binds) { fprintf(stderr, "tur: oom\n"); abort(); }
+                    binding_moved_during_init =
+                        (bool *)realloc(binding_moved_during_init, cap * sizeof(bool));
+                    if (!binding_moved_during_init) { fprintf(stderr, "tur: oom\n"); abort(); }
+                }
+            }
+        }
         binds[n_binds].binding = b;
         binds[n_binds].init = init;
         binding_moved_during_init[n_binds] = false; /* new binding, not yet moved during init */

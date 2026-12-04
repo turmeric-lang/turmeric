@@ -612,6 +612,9 @@ typedef struct {
      * whose views parameters the handle may fill. */
     bool           lam_view;
     const Expr    *view_call;
+    /* P5: the lambda whose env takes the handle (ov_env_takes), taken as
+     * given while the uses before it are walked. */
+    const Expr    *env_lam;
 } OvWalk;
 static bool g_ov_ret_free;
 
@@ -1367,6 +1370,7 @@ static bool ov_ok(OvWalk *w, const Expr *x, bool value_free) {
              * called after the scope ends. */
             const struct Closure *c = x->as.closure_.closure;
             if (!c) return false;
+            if (w->env_lam == x) return true;
             /* (P5: computing owned_result_views_mask, the function's own
              * result -- a lambda whose body lends the handle.) */
             if (w->lam_view && value_free && ov_lam_lends(w, x)) return true;
@@ -5294,9 +5298,12 @@ static bool ov_take_handoff(Elab *e, Binding *v, const Expr *const *later, uint3
  * -- is owned by that lambda's env: its drop glue frees it by its descriptor
  * (tur-owned-drop-word), as it frees a closure it owns
  * (Closure.owned_capture_mask).  So the lambda must be its only holder:
- *   - nothing in the `let` names the local but that one lambda, which is
+ *   - nothing in the `let` names the local after that one lambda, which is
  *     made once -- not under a loop, a `defer` or another lambda (two envs
- *     would hold it);
+ *     would hold it).  A use before it, `(vec-push! xs n)`, runs before the
+ *     env exists; it must lend the local (the scope's own walk, with the
+ *     lambda taken as given), and the elements must own nothing, so no
+ *     borrow of one is left for a later use;
  *   - its body only lends it, and not as its result (the scope's own walk);
  *   - the env's usual checks (closure_container_capture_can_be_owned: no
  *     Drop instance on it, no inline C touching the env, a result that
@@ -5309,6 +5316,7 @@ typedef struct {
     const Expr    *lam;
     bool           bad;
     int            rep;    /* under a loop, a defer or another lambda */
+    uint32_t       n_pre;  /* names of the local before the lambda */
 } OvEnvUd;
 static void ov_env_walk(OvEnvUd *u, const Expr *x);
 static bool ov_env_visit(const Expr *c, void *ud) {
@@ -5325,7 +5333,10 @@ static void ov_env_walk(OvEnvUd *u, const Expr *x) {
     if (!x || u->bad) return;
     switch (x->kind) {
         case EX_VAR:
-            if (x->as.var.binding == u->v) u->bad = true;
+            if (x->as.var.binding == u->v) {
+                if (u->lam) u->bad = true;
+                else u->n_pre++;
+            }
             return;
         case EX_CLOSURE: {
             const struct Closure *c = x->as.closure_.closure;
@@ -5383,6 +5394,21 @@ static bool ov_env_takes(Elab *e, Binding *v, const Expr *const *later, uint32_t
         if (c->captures[i] == v) at = i;
     if (at >= 32 || !c->fn || !c->fn->body) return false;
     if (!closure_container_capture_can_be_owned(u.lam, v)) return false;
+    /* The uses before the lambda lend it. */
+    if (u.n_pre) {
+        if ((desc & 0xF8) != 0) return false;
+        OvWalk pw;
+        memset(&pw, 0, sizeof pw);
+        pw.v = v;
+        pw.env_lam = u.lam;
+        bool pfreed = false;
+        OvTentSet *pst = g_ov_tent;
+        g_ov_tent = NULL;
+        bool pok = ov_scope_walk(&pw, later, nl, body, /*body_value_free=*/false, &pfreed) &&
+                   !pfreed && pw.n_sets == 0;
+        g_ov_tent = pst;
+        if (!pok) return false;
+    }
     /* Its body lends it, and its result is not it. */
     OvWalk w;
     memset(&w, 0, sizeof w);
@@ -13115,6 +13141,55 @@ Expr *elab_owned_hoist_fresh_scrutinee(Elab *e, Expr *m) {
     let->as.let_.n = 1;
     let->as.let_.body = body;
     return let;
+}
+
+/* P5: `(let [s (make-sum (vec-of 1 2 3))] (s 5))` -- a fresh container
+ * handed to a parameter the callee's returned lambda views
+ * (owned_result_views_mask).  The call cannot free it after it returns, as
+ * elab_owned_hoist_fresh_args does for a lending callee: the closure still
+ * reads it.  So the `let` binds it first to a local of its own, `*out`, which
+ * the scope walk then drops when the closure is only called in the `let`
+ * (ov_view_call_lends), and leaves alone otherwise.  The first such argument
+ * only, and only after arguments that are names or literals, so nothing is
+ * evaluated out of order. */
+bool elab_owned_view_arg_hoist(Elab *e, Expr *init, LetBinding *out) {
+    if (!g_opt_owned_containers || g_interpret_mode || !init || !out) return false;
+    Expr *call = (Expr *)ov_peel_fn_arg(init);
+    if (!call || call->kind != EX_CALL || call->as.call_.fn_expr || call->as.call_.ctor ||
+        !call_dispatch_is_static(call))
+        return false;
+    const Binding *fb = call->as.call_.fn_binding;
+    if (!fb || !fb->is_global || !fb->owned_result_views_mask) return false;
+    for (uint32_t i = 0; i < call->as.call_.n_args && i < 32; i++) {
+        Expr *ra = call->as.call_.args[i];
+        const Expr *a = ov_peel(ra);
+        if (!a) return false;
+        if (fb->owned_result_views_mask & (1u << i)) {
+            OvKind k;
+            bool cl;
+            g_ov_open_elab = e;
+            bool elig = ov_drop_eligible(&ra->type, &k, &cl);
+            g_ov_open_elab = NULL;
+            if (elig && ov_fresh(a, 0)) {
+                char nm[40];
+                snprintf(nm, sizeof nm, "__ov_arg_%u", elab_fresh_id(e));
+                Binding *tb = binding_new(e, intern_cstr(e->st, nm), ra->type, false, false,
+                                          ra->span);
+                memset(out, 0, sizeof *out);
+                out->binding = tb;
+                out->init = ra;
+                Expr *v = expr_new(e->arena, EX_VAR, ra->type, ra->span);
+                v->as.var.binding = tb;
+                call->as.call_.args[i] = v;
+                experiment_warn_if_used("owned-containers");
+                return true;
+            }
+        }
+        if (a->kind != EX_VAR && a->kind != EX_INT_LIT && a->kind != EX_FLOAT_LIT &&
+            a->kind != EX_CSTR_LIT)
+            return false;
+    }
+    return false;
 }
 
 Expr *elab_owned_hoist_fresh_args(Elab *e, Expr *call) {

@@ -9607,6 +9607,35 @@ static void elab_normalize_fn_tail_leaves(Elab *e, Expr **slot,
     }
 }
 
+/* return-of-fn-value-calls-the-tail-lambda: a `(return v)` is a result leaf
+ * as much as the tail is, so the three walks above see each one too (outside
+ * the lambdas the body writes, whose `return`s are their own).  Mode 0
+ * classifies (fn_tail_fn_leaf_kinds), 1 boxes a thin leaf
+ * (elab_box_thin_fn_tail_leaves), 2 normalizes (elab_normalize_fn_tail_leaves).
+ * A `(return times100)` of a named function was left a bare code pointer,
+ * which the caller fat-dispatched -> SIGSEGV. */
+typedef struct { Elab *e; int mode; unsigned acc; Type *rft; } FnRetLeafUd;
+static bool fn_ret_leaf_visit(const Expr *c, void *ud) {
+    FnRetLeafUd *u = (FnRetLeafUd *)ud;
+    if (c->kind == EX_FN || c->kind == EX_FN_DEF || c->kind == EX_CLOSURE) return false;
+    if (c->kind == EX_RETURN && c->as.return_.value) {
+        Expr *r = (Expr *)c;
+        if (u->mode == 0)
+            u->acc |= fn_tail_fn_leaf_kinds(r->as.return_.value, NULL);
+        else if (u->mode == 1)
+            elab_box_thin_fn_tail_leaves(u->e, &r->as.return_.value, NULL);
+        else
+            elab_normalize_fn_tail_leaves(u->e, &r->as.return_.value, u->rft, NULL);
+        return false;
+    }
+    return cps_visit_children(c, fn_ret_leaf_visit, ud);
+}
+static unsigned fn_ret_leaf_walk(Elab *e, Expr *body, int mode, Type *rft) {
+    FnRetLeafUd u = { e, mode, 0, rft };
+    if (body) (void)fn_ret_leaf_visit(body, &u);
+    return u.acc;
+}
+
 /* fn-value-through-if-or-match-loses-its-representation, the returned join:
  * is `x` (a defn body, after the join and stage-2 conversions) a fn value
  * every value of which is a box made fresh here -- a carrier parameter's
@@ -9762,6 +9791,41 @@ static bool fn_join_returns_fresh_box(const Expr *body, Binding **params,
  * a performing body never had a mask at all.  This walks the shared operand
  * enumeration, which covers every evaluated form. */
 static bool nr_has_inline_c(const Expr *x);
+/* A `return` in `x` outside any lambda it writes: a value the function
+ * hands back from somewhere other than its tail. */
+static bool fn_body_return_visit(const Expr *c, void *ud) {
+    (void)ud;
+    if (c->kind == EX_RETURN) return true;
+    if (c->kind == EX_FN || c->kind == EX_FN_DEF || c->kind == EX_CLOSURE) return false;
+    return cps_visit_children(c, fn_body_return_visit, NULL);
+}
+
+/* return-of-fn-value-calls-the-tail-lambda: the lambda a function returns,
+ * read from its tail (expr_closure_fn_binding), holds only when every
+ * `return` in the body -- outside the lambdas it writes, whose `return`s are
+ * their own -- hands back that lambda too.  `(when c (return other))`
+ * before a tail `(fn ...)` stamped the tail's lambda, so a caller called its
+ * code directly on `other`'s env (or on a named function's code pointer). */
+typedef struct { Binding *want; bool bad; } FnBodyRetUd;
+static bool fn_body_ret_fn_visit(const Expr *c, void *ud) {
+    FnBodyRetUd *u = (FnBodyRetUd *)ud;
+    if (c->kind == EX_FN || c->kind == EX_FN_DEF || c->kind == EX_CLOSURE) return false;
+    if (c->kind == EX_RETURN &&
+        (!c->as.return_.value ||
+         expr_closure_fn_binding(c->as.return_.value) != u->want)) {
+        u->bad = true;
+        return true;
+    }
+    return cps_visit_children(c, fn_body_ret_fn_visit, ud);
+}
+static Binding *fn_body_closure_fn_binding(const Expr *body) {
+    Binding *b = expr_closure_fn_binding(body);
+    if (!b || !body) return b;
+    FnBodyRetUd u = { b, false };
+    (void)fn_body_ret_fn_visit(body, &u);
+    return u.bad ? NULL : b;
+}
+
 static bool nr_has_inline_c_visit(const Expr *c, void *ud) {
     (void)ud;
     return nr_has_inline_c(c);
@@ -14983,7 +15047,7 @@ Expr *elab_defn(Elab *e, const Form *call) {
     elab_nonretain_resolve_forward(e, b, params, n_params, body);
     elab_adt_mask_note_forward(e, b, params, n_params, body);
     elab_stamp_self_call_sum_drops(b, body);
-    b->returns_closure_fn_binding = expr_closure_fn_binding(body);
+    b->returns_closure_fn_binding = fn_body_closure_fn_binding(body);
 
     /* closure-drop-glue S1c (fresh-closure-returning fn): a fn whose body is a
      * bare capturing EX_CLOSURE constructs a FRESH, uniquely-owned heap env on
@@ -15007,10 +15071,19 @@ Expr *elab_defn(Elab *e, const Form *call) {
         /* ...and a hand-back call, `(ident (fn ...))`, whose value is the
          * lambda's own word (call_hands_back_arg, emit_core.c:
          * closure-stored-beyond-its-let-has-no-owner). */
+        /* ...and a `do` of statements ending in the lambda --
+         * `(let [xs (vec-new) ^mut i 0] (vec-push! xs n) (fn [] ...))`.  The
+         * statements run before the lambda exists, so none of them can keep
+         * it; the value is still a fresh env per call. */
+        /* All of it only when no `return` hands back something else first
+         * -- in a statement or a `let` init alike. */
+        if (fn_body_return_visit(body, NULL)) _fc = NULL;
         for (int _d = 0; _fc && _d < 64; _d++) {
             uint32_t _hi = 0;
             if (_fc->kind == EX_ASCRIBE) _fc = _fc->as.ascribe_.inner;
             else if (_fc->kind == EX_DO && _fc->as.do_.n == 1) _fc = _fc->as.do_.items[0];
+            else if (_fc->kind == EX_DO && _fc->as.do_.n > 1)
+                _fc = _fc->as.do_.items[_fc->as.do_.n - 1];
             else if (_fc->kind == EX_LET) _fc = _fc->as.let_.body;
             else if (_fc->kind == EX_CALL && call_hands_back_arg(_fc, &_hi))
                 _fc = _fc->as.call_.args[_hi];
@@ -15070,6 +15143,17 @@ Expr *elab_defn(Elab *e, const Form *call) {
             }
             b->returns_fresh_closure = _ok;
             b->fresh_closure_captured_params = _ok ? _pmask : 0;
+        } else if (_fc && _fc->kind == EX_CALL && !_fc->as.call_.fn_expr &&
+                   !_fc->as.call_.is_poly_call && _fc->as.call_.fn_binding &&
+                   _fc->as.call_.fn_binding != b &&
+                   _fc->as.call_.fn_binding->returns_fresh_closure) {
+            /* ...and a call of another such factory, `(defn make-sum2 [xs]
+             * (make-sum xs))`: its result is the fresh env that factory
+             * made, handed on untouched.  No parameter is said to die with
+             * it (fresh_closure_captured_params stays 0), so callers keep
+             * their own frees of what they passed. */
+            b->returns_fresh_closure = true;
+            b->fresh_closure_captured_params = 0;
         }
     }
     /* any-struct-box-leak-per-widen: the `any` twin of the above.  A function
@@ -15232,9 +15316,11 @@ Expr *elab_defn(Elab *e, const Form *call) {
              fn_type.as.fn.result_full_type->kind == TY_FN) ||
             (fn_type.as.fn.result_kind == TY_FN);
         if (result_is_fn && body) {
-            unsigned leaves = fn_tail_fn_leaf_kinds(body, NULL);
+            unsigned leaves = fn_tail_fn_leaf_kinds(body, NULL) |
+                              fn_ret_leaf_walk(e, body, 0, NULL);
             if ((leaves & 1u) && (leaves & 2u)) {
                 elab_box_thin_fn_tail_leaves(e, &body, NULL);
+                (void)fn_ret_leaf_walk(e, body, 1, NULL);
             }
         }
     }
@@ -15263,6 +15349,7 @@ Expr *elab_defn(Elab *e, const Form *call) {
             !(b->name && b->name->name &&
               strncmp(b->name->name, "__inst_", 7) == 0)) {
             elab_normalize_fn_tail_leaves(e, &body, rft, NULL);
+            (void)fn_ret_leaf_walk(e, body, 2, rft);
             rft->as.fn.boxed = true;
         }
     }
@@ -16567,7 +16654,7 @@ static Expr *elab_fn_impl(Elab *e, const Form *call) {
             b->diag_label = arena_strdup(e->arena, lbl, (size_t)n);
     }
     if (!b->diag_label) b->diag_label = "anonymous function";
-    b->returns_closure_fn_binding = expr_closure_fn_binding(body);
+    b->returns_closure_fn_binding = fn_body_closure_fn_binding(body);
 
     /* RT1: publish this lambda's contract parameters on its lifted thunk
      * binding.  A `let` bound to the lambda copies them across (elab_forms.c),
@@ -16614,6 +16701,7 @@ static Expr *elab_fn_impl(Elab *e, const Form *call) {
             rft->as.fn.result_kind != TY_UNKNOWN &&
             fn_result_type_is_fat_normalized(rft)) {
             elab_normalize_fn_tail_leaves(e, &body, rft, NULL);
+            (void)fn_ret_leaf_walk(e, body, 2, rft);
             rft->as.fn.boxed = true;
         }
     }

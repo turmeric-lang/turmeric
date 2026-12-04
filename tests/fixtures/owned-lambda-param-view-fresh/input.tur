@@ -1,0 +1,49 @@
+;; owned-containers-plan P5 (--enable=owned-containers): a fresh container
+;; written straight into a call of a function that returns a lambda viewing
+;; that parameter -- `(make-sum (vec-of 1 2 3))` -- is bound first to a
+;; hidden local of the `let` that binds the closure, so the container lives as
+;; long as the closure can be called there, and the `let` drops it.  The
+;; arguments before it keep their order.  Leak-checked.
+(defn make-sum [xs : (Vec int)] : (fn [int] int)
+  (fn [x : int] : int (+ x (vec-len xs))))
+
+(defn make-scaled [k : int xs : (Vec int)] : (fn [int] int)
+  (fn [x : int] : int (* k (+ x (vec-len xs)))))
+
+(defn apply1 [f : (fn [int] int) x : int] : int (f x))
+
+(defn use-fresh [] : int
+  (let [s (make-sum (vec-of 1 2 3))]
+    (s 5)))
+
+;; after an argument that is a name
+(defn use-after-name [k : int] : int
+  (let [s (make-scaled k (vec-of 1 2))]
+    (s 1)))
+
+;; two closures, each over its own fresh container
+(defn use-two [] : int
+  (let [s (make-sum (vec-of 1))
+        t (make-sum (vec-of 1 2 3 4))]
+    (+ (s 10) (t 10))))
+
+;; the closure handed on to a parameter that only calls it
+(defn use-lent [] : int
+  (let [s (make-sum (vec-of 9 9 9))]
+    (apply1 s 100)))
+
+;; a fresh map
+(defn make-count [m : (MutableMap int int)] : (fn [int] int)
+  (fn [x : int] : int (+ x (mutmap-len m))))
+
+(defn use-map [] : int
+  (let [c (make-count (:: (mutmap-new) (MutableMap int int)))]
+    (c 7)))
+
+(defn main [] : int
+  (println (use-fresh))
+  (println (use-after-name 3))
+  (println (use-two))
+  (println (use-lent))
+  (println (use-map))
+  0)

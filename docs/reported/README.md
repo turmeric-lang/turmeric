@@ -34,6 +34,12 @@ sentence above does not cover them. If you touch this file, check
 `ls docs/reported/` against it -- an index that silently omits a quarter of the
 directory is worse for triage than no index.
 
+## Found checking the fresh-closure rule for owned-containers-plan P5 (filed 2026-12-04)
+
+| Report | Severity | One line |
+| --- | --- | --- |
+| ~~[return-of-fn-value-calls-the-tail-lambda](../archive/return-of-fn-value-calls-the-tail-lambda.md)~~ | high (wrong answer or SIGSEGV, no diagnostic) | **RESOLVED 2026-12-04** (archived): a fn-valued function with `(return f)` before a tail lambda was stamped as returning the tail's lambda, so its caller called that lambda's code on `f`'s env (a wrong answer), and a named function returned early stayed a bare code pointer read as a closure box (SIGSEGV). Every `return` now counts as a result leaf: the stamp needs them all to agree, the fat-box normalization boxes them, and the fresh-closure rule declines a body with one. Pinned by `return-of-fn-value` |
+
 ## Found probing owned-containers-plan P5 with a memoizer (filed 2026-12-04)
 
 | Report | Severity | One line |

@@ -2248,11 +2248,43 @@ Each phase lands with a leak-checked fixture for what it frees and an
          is refused, TUR-E0719 (`elab_owned_check_capture_moves`); a lambda
          may move its own parameters and what it builds. Fixture
          `errors/owned-lambda-capture-moved`.
-       Still open: a fresh container handed straight to such a function,
-       `(make-sum (vec-of 1 2 3))`, leaks (nothing names it to drop it later);
-       a closure a function returns through another call (`(defn make-sum2
-       [xs] (make-sum xs))`) is not freed by the base compiler, so its env
-       leaks; and the interpreter frees no closure env, so not what it holds.
+       - A fresh container written straight into such a call --
+         `(let [s (make-sum (vec-of 1 2 3))] ...)` -- is bound first to a
+         hidden local of the same `let` (`elab_owned_view_arg_hoist`; the
+         arguments before it keep their order), which the `let` then drops as
+         above. Fixture `owned-lambda-param-view-fresh` (768 B leaked flag
+         off, 0 on).
+       - A factory that fills or reads its container before the lambda --
+         `(vec-push! xs n)`, then `(fn [] ... xs ...)` -- still hands it to
+         the env when the elements own nothing: the uses before the lambda
+         only lend it (`ov_env_takes`). The base compiler's fresh-closure
+         rule now also reads a `do` of statements down to the lambda at its
+         end (`returns_fresh_closure`; base fixture
+         `fresh-closure-after-statements`), so the caller frees that env.
+         Fixture `owned-lambda-capture-env-owned-pre` (728 B leaked flag
+         off, 0 on). Checking that rule turned up a base miscompile, a
+         `(return f)` of a function value before a tail lambda
+         ([return-of-fn-value-calls-the-tail-lambda](../archive/return-of-fn-value-calls-the-tail-lambda.md)),
+         fixed beside it.
+       - The capture-move refusal turns down two base fixtures in a
+         forced-on run, both rightly: `closure-word-into-void-pointer-slot`
+         returns a lambda that `set!`s a captured closure into a closure
+         global (a second call stores it again, and the `set!` frees the one
+         the global holds), and `fn-param-set-into-fn-global`'s `g` does the
+         same, called once (the rule does not count calls).
+       - A closure a function returns through another factory's call --
+         `(defn make-sum2 [xs : (Vec int)] : (fn [int] int) (make-sum xs))`
+         -- is fresh as well: the base compiler's rule now takes a tail call
+         of a function it already knows returns a fresh closure (base fixture
+         `fresh-closure-from-factory-call`, 176 B leaked before), so the
+         caller frees that env too.
+       Still open: a `^mut` cell a factory's lambda captures
+       after a statement the base compiler cannot prove pure -- a
+       `(vec-push! xs n)` before the lambda, a `set!` of the cell -- has no
+       owner, 8 B a call (`fnfield_decide_cell_single` wants pure statements,
+       so that a multi-shot resume cannot build two envs over one cell); a
+       caller that performs does not free a factory's closure, flag off as
+       on; and the interpreter frees no closure env, so not what it holds.
      Still open: a nested `let` with other forms before it in the outer
      body, `(let [s (make)] (log 1) (let [t (add s 1)] ...))`, leaks as
      before. So does a hand-off by an early `return`, `(when found
@@ -2273,7 +2305,8 @@ Each phase lands with a leak-checked fixture for what it frees and an
      `owned-cond-handoff`, `owned-result-struct-handoff`,
      `owned-struct-param-fields`, `owned-match-take`,
      `owned-lambda-capture-lend`, `owned-lambda-capture-env-owned`,
-     `owned-lambda-param-view`,
+     `owned-lambda-capture-env-owned-pre`, `owned-lambda-param-view`,
+     `owned-lambda-param-view-fresh`,
      `owned-global-struct-byval-rebuild`, `owned-pipeline-let-dropped` (all
      leak-checked, the same output on all three engines). The builder probe also turned up a base-language
      cc error -- a wide struct parameter (`const T *`) as the value of a

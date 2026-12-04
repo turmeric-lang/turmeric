@@ -2572,6 +2572,7 @@ Expr *elab_body_under_scope_drops(Elab *e, Expr *body, Span span);
 bool owned_vec_type(const Type *t);
 int64_t elab_owned_value_desc(const Type *t);
 Expr *elab_owned_hoist_fresh_args(Elab *e, Expr *call);
+bool elab_owned_view_arg_hoist(Elab *e, Expr *init, struct LetBinding *out);
 Expr *elab_owned_hoist_fresh_scrutinee(Elab *e, Expr *m);
 bool owned_vec_elem_owns_nothing(const Type *vec_type);
 bool owned_vec_init_is_fresh(const Expr *init);
