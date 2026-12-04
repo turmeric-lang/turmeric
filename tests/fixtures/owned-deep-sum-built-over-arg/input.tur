@@ -1,0 +1,70 @@
+;; owned-containers-plan P5: a function that builds its deep sum over a
+;; container it was handed -- `(Sum terms)` at the end of a loop that pushes
+;; into `terms` -- returns a fresh tree wherever that argument is fresh, so
+;; the caller's local, argument or match scrutinee frees the whole tree.
+;; Each loop below runs 2000 times; under the leak check none of it stays.
+;; `eval-ex` comes before the helpers it calls, which call it back: its
+;; facts are inferred again once theirs are (a cycle), so their element
+;; reads lend to it and a caller's tree handed to it is freed.
+
+(defdata Ex (Lit int) (Sum (Vec Ex)) (Prod (Vec Ex)))
+
+(defn eval-ex [^borrow e : Ex] : int
+  (match e
+    (Lit n)   n
+    (Sum xs)  (sum-at xs 0 0)
+    (Prod xs) (prod-at xs 0 1)))
+
+(defn sum-at [xs : (Vec Ex) i : int acc : int] : int
+  (if (>= i (vec-len xs)) acc (sum-at xs (+ i 1) (+ acc (eval-ex (vec-get xs i))))))
+
+(defn prod-at [xs : (Vec Ex) i : int acc : int] : int
+  (if (>= i (vec-len xs)) acc (prod-at xs (+ i 1) (* acc (eval-ex (vec-get xs i))))))
+
+;; fills `cur` with k factors; only lends it
+(defn fill-prod [k : int cur : (Vec Ex)] : int
+  (if (= k 0)
+    0
+    (do (vec-push! cur (Lit (+ k 1)))
+        (fill-prod (- k 1) cur))))
+
+;; the tree takes `terms`: pushed into on the way, wrapped at the end
+(defn build-sum [k : int terms : (Vec Ex)] : Ex
+  (if (= k 0)
+    (Sum terms)
+    (let [cur (vec-new)]
+      (fill-prod k cur)
+      (vec-push! terms (Prod cur))
+      (build-sum (- k 1) terms))))
+
+;; only lends `xs` on the way, then wraps it
+(defn wrap-after-len [xs : (Vec Ex) k : int] : Ex
+  (if (= k 0)
+    (Sum xs)
+    (do (vec-len xs)
+        (wrap-after-len xs (- k 1)))))
+
+(defn run-local [i : int acc : int] : int
+  (if (= i 0)
+    acc
+    (let [e (build-sum 3 (vec-new))]
+      (run-local (- i 1) (+ acc (eval-ex e))))))
+
+(defn run-arg [i : int acc : int] : int
+  (if (= i 0)
+    acc
+    (run-arg (- i 1) (+ acc (eval-ex (wrap-after-len (vec-of (Lit i) (Lit 1)) 2))))))
+
+(defn run-scrut [i : int acc : int] : int
+  (if (= i 0)
+    acc
+    (run-scrut (- i 1)
+               (+ acc (match (build-sum 2 (vec-new))
+                        (Sum xs) (vec-len xs)
+                        other    0)))))
+
+(defn main [] : int
+  (println (run-local 2000 0))
+  (println (run-arg 2000 0))
+  (println (run-scrut 2000 0))
+  0)

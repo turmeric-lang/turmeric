@@ -953,6 +953,9 @@ size_t diag_files_capacity(void);
  * re-runs the elaboration with no capture frame active. */
 void     diag_push_capture(void);
 uint32_t diag_pop_capture(void);
+/* Is a capture frame active (a speculative elaboration, whose diagnostics
+ * and results may be rolled back)? */
+bool     diag_capture_active(void);
 
 /* Snippet rendering */
 void diag_render_snippet(const SourceFile *f, Span span, const SnippetOpts *opts);

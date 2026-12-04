@@ -1047,6 +1047,11 @@ typedef struct Elab {
      * inferred yet (a cycle's forward reference), checked once every body
      * is (elab_owned_resolve_tentative_lends).  Arena memory. */
     void *owned_tent_pending;
+    /* ...functions whose owned facts wait on a callee's
+     * (elab_owned_reinfer_forward), and R2 lends to such a callee checked
+     * once every fact is final (elab_owned_resolve_deferred_reads). */
+    void *owned_reinfer_pending;
+    void *owned_r2_pending;
     struct AdtMaskPending     *adt_mask_pending_fns;
     uint64_t          borrow_clock;
     uint64_t         *borrow_loop_marks;
@@ -2600,6 +2605,11 @@ bool elab_owned_place_self_move(const Binding *b);
 bool elab_owned_global_struct_lent(const Binding *fb, uint32_t i, const Expr *arg);
 bool elab_owned_def_needs_order(const AdtDef *def);
 void elab_owned_resolve_tentative_lends(Elab *e);
+void elab_owned_param_handoff(Elab *e, Binding *const *params, uint32_t n_params,
+                              Expr **bodyp);
+void elab_owned_reinfer_forward(Elab *e, Binding *b, Binding *const *params,
+                                uint32_t n_params, const Expr *body);
+void elab_owned_resolve_deferred_reads(Elab *e);
 extern const Binding *g_ov_place_self_value;
 /* owned-containers-plan P5: a function value that rebuilds a fresh struct
  * frees what each rebuild replaced of it; returns the body to store. */

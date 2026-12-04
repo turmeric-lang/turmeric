@@ -14451,6 +14451,11 @@ Expr *elab_defn(Elab *e, const Form *call) {
         }
     }
 
+    /* owned-containers-plan P5: a parameter moved into an owner on some
+     * paths only is dropped on the others (while it is still in scope). */
+    if (body && !lt1_param_fail && !st1_param_fail)
+        elab_owned_param_handoff(e, params, n_params, &body);
+
     /* Pop scope */
     e->scope = inner.parent;
     scope_free(&inner);
@@ -15042,6 +15047,9 @@ Expr *elab_defn(Elab *e, const Form *call) {
      * from the just-elaborated body; the conservative escape analysis only ever
      * clears the bit (a false "escapes" merely preserves the status-quo leak). */
     elab_infer_nonretain_masks(b, params, n_params, body);
+    /* owned-containers-plan P5/P7: the functions whose owned facts waited on
+     * this one's are inferred again. */
+    elab_owned_reinfer_forward(e, b, params, n_params, body);
     /* owned-containers-plan R2: the borrowed-read refusals, over the whole
      * body and its lambdas (--enable=owned-containers). */
     (void)elab_owned_check_reads(e, b, params, n_params, body);

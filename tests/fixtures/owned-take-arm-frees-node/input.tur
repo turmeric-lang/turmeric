@@ -1,0 +1,62 @@
+;; owned-containers-plan P5: a `match` arm that takes a container out of a
+;; fresh defdata value (a node on the carrier) frees the node's box too, and
+;; an arm with a take under an `if` beside a path that takes nothing is not
+;; refused (each path's drop names the scrutinee once).
+
+(defdata Q (QA (Vec int)) (QB int))
+(defn mq [i : int] : Q (if (= i 0) (QB 3) (QA (vec-of i 2))))
+
+;; the scrutinee a call
+(defn take-q [i : int] : (Vec int)
+  (match (mq i)
+    (QA xs) xs
+    (QB n) (vec-new)))
+
+;; the scrutinee a local
+(defn take-let [i : int] : (Vec int)
+  (let [q (mq i)]
+    (match q
+      (QA xs) xs
+      (QB n) (vec-new))))
+
+;; a take under an `if`, and two paths that take nothing
+(defn pick [i : int c : bool] : (Vec int)
+  (match (mq i)
+    (QA xs) (if c xs (vec-of 7))
+    (QB n) (vec-new)))
+
+;; a struct field taken, the other freed
+(defstruct S [a : (Vec int) b : (Vec int)])
+(defdata R (A S) (B int))
+(defn mk [i : int] : R (if (= i 0) (B 3) (A (S (vec-of i 2) (vec-of 1)))))
+(defn take-a [i : int] : (Vec int)
+  (match (mk i)
+    (A s) (.a s)
+    (B n) (vec-new)))
+(defn keep-it [kept : (Vec (Vec int)) i : int c : bool] : int
+  (match (mk i)
+    (A s) (if c (do (vec-push! kept (.a s)) 1) 0)
+    (B n) n))
+
+;; a deep sum
+(defdata Ex (Lit int) (Sum (Vec Ex)))
+(defn mk-ex [i : int] : Ex (Sum (vec-of (Lit i) (Lit 2))))
+(defn take-ex [i : int] : (Vec Ex)
+  (match (mk-ex i)
+    (Sum xs) xs
+    (Lit n) (vec-new)))
+
+(defn main [] : int
+  (let [kept (vec-new)]
+    (println (+ (vec-len (take-q 3)) (vec-len (take-q 0))))
+    (println (+ (vec-len (take-let 3)) (vec-len (take-let 0))))
+    (println (vec-len (pick 5 true)))
+    (println (vec-len (pick 5 false)))
+    (println (vec-len (pick 0 false)))
+    (println (+ (vec-len (take-a 3)) (vec-len (take-a 0))))
+    (println (keep-it kept 2 true))
+    (println (keep-it kept 2 false))
+    (println (keep-it kept 0 true))
+    (println (vec-len (take-ex 4)))
+    (println (vec-len kept))
+    0))

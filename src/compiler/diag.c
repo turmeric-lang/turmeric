@@ -108,6 +108,8 @@ void diag_push_capture(void) {
     capture_depth_++;
 }
 
+bool diag_capture_active(void) { return capture_depth_ > 0; }
+
 uint32_t diag_pop_capture(void) {
     if (capture_depth_ <= 0) return 0;
     capture_depth_--;

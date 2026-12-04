@@ -1,0 +1,42 @@
+;; owned-containers-plan P5: a defn parameter the body moves into an owner
+;; on some paths only.  Its callers hand it over (the parameter is consumed),
+;; so the paths that do not move it drop it -- an `if` arm, a `when` with no
+;; else, a `match` arm, and a caller defined before the callee.
+
+(defn main [] : int
+  (let [keep (vec-new)]
+    (vec-push! keep (vec-of 9))
+    (println (maybe-keep keep (vec-of 1 2 3) 0))
+    (println (maybe-keep keep (vec-of 4 5 6) 1))
+    (println (keep-when keep (vec-of 7) 0))
+    (println (keep-when keep (vec-of 8) 1))
+    (println (relay keep (vec-of 1 2) 0))
+    (println (relay keep (vec-of 1 2 3) 1))
+    (println (relay keep (vec-of 1 2 3 4) 2))
+    (println (count-down keep (vec-of 5 5) 3))
+    (println (vec-len keep))
+    0))
+
+(defn maybe-keep [keep : (Vec (Vec int)) xs : (Vec int) k : int] : int
+  (if (= k 0)
+    (do (vec-push! keep xs) 1)
+    (vec-len xs)))
+
+(defn keep-when [keep : (Vec (Vec int)) xs : (Vec int) k : int] : int
+  (when (= k 0) (vec-push! keep xs))
+  (vec-len keep))
+
+(defn put [keep : (Vec (Vec int)) xs : (Vec int) k : int] : int
+  (match k
+    0 (do (vec-push! keep xs) 1)
+    1 (let [n (vec-len xs)] (+ n 100))
+    _ (vec-len xs)))
+
+(defn relay [keep : (Vec (Vec int)) ys : (Vec int) k : int] : int
+  (put keep ys k))
+
+;; a non-tail self call hands it on
+(defn count-down [keep : (Vec (Vec int)) xs : (Vec int) k : int] : int
+  (if (= k 0)
+    (do (vec-push! keep xs) 1)
+    (let [r (count-down keep xs (- k 1))] (+ r 1))))

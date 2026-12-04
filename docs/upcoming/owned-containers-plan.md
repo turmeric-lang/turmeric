@@ -2761,6 +2761,129 @@ Each phase lands with a leak-checked fixture for what it frees and an
        regions-off line went empty). The stdlib's owned helpers now free
        through `TUR_REGION_FREE`, a preamble macro on both arms (`free` when
        regions are off), as `TUR_REGION_NOTE` is.
+     - **A deep sum built over a container it was handed** (2026-12-04). A
+       parser's `(defn parse-sum [toks i terms : (Vec Ex)] : Ex (if done (Sum
+       terms) (do (vec-push! terms (Prod cur)) (parse-sum toks j terms))))`,
+       called as `(parse-sum toks 0 (vec-new))`, is no fresh deep sum on its
+       own -- its value holds `terms` -- so the caller's local leaked the whole
+       tree (67536 B for a small tokenize-parse-eval loop). Such a function
+       now carries `owned_sum_param_mask`, the container parameters it builds
+       its value over: path by path the value takes each at most once -- into
+       a constructor, or handed on to its own call at the same place -- and
+       every other occurrence only lends it (a reading callee whose result
+       owns nothing, or an element read); with those taken for fresh, the
+       body is a fresh deep sum (`ov_dsum_fresh`, its own calls counting as
+       such calls). A call is then fresh where every masked argument is
+       (`ov_ds_fresh_call`). Refused, and leaking as before: `(Two xs xs)`, a
+       parameter kept elsewhere too, one also handed to its own call in a
+       `let` init. A fresh deep sum call as a `match` scrutinee, `(match
+       (parse src) ...)`, leaked even for a builder fresh on its own; it is
+       now bound and walked as a `let` of it is
+       (`elab_owned_hoist_fresh_scrutinee`). Fixture
+       `owned-deep-sum-built-over-arg` (leak-checked loops; 1.47 MB leaked
+       before). Still open: a path that takes nothing of the parameter, `(if
+       c (Lit 0) (Sum xs))`, leaks the argument on that path; an arm that
+       takes a container out of a deep sum local, `(match (mk) (Sum xs) xs
+       ...)`, leaks the node's box.
+     - **Owned facts across a cycle of functions** (2026-12-04). An
+       evaluator, `(defn eval [^borrow e : Ex] (match e (Sum xs) (sum-at xs
+       0 0) ...))` with `sum-at` -- which calls `eval` on each element --
+       defined after it: fwd_gen_order cannot put every member of a cycle
+       first, so `eval`'s owned facts were inferred while `sum-at`'s were
+       not, read it as keeping `xs`, and stayed that way. `sum-at`'s `(eval
+       (vec-get xs i))` was then a false TUR-E0720, and a caller's tree
+       handed to `eval` leaked; defining the helpers first was the only way
+       out. Now a function whose body calls one whose facts are not final
+       (not inferred, or itself waiting) waits (`owned_facts_waiting`,
+       `elab_owned_reinfer_forward`) and is inferred again whenever one of
+       those arrives or its facts grow. A callee not inferred is read as
+       keeping what it is handed, so every pass is a true answer and a
+       caller checked against a shorter one stays as conservative as it was.
+       An R2 lend to a function whose facts are not final is taken now and
+       checked against the final facts once every body is in
+       (`elab_owned_resolve_deferred_reads`), reported as it would have been
+       at the call -- a callee that really keeps a part of its argument is
+       still refused. A speculative elaboration (fwd_gen_order's priming
+       probe, under a diagnostics capture) only notes that it waits: it
+       neither infers others again from its facts nor defers a refusal,
+       since it may be rolled back. Fixtures `owned-deep-sum-built-over-arg`
+       (the evaluator first) and `errors/owned-cycle-element-kept`.
+     - **A parameter moved on some paths only** (2026-12-04). `(defn
+       maybe-keep [keep xs k] (if (= k 0) (do (vec-push! keep xs) 1) (vec-len
+       xs)))` consumes `xs` (P4: its callers hand it over), but nothing
+       dropped it on the path that does not move it -- a leak for every call
+       taking that path, with `^own` written or inferred. R1 now records a
+       consumed parameter's moves as it does a local's (`ov_note_move`), and
+       the defn's body gets the path move hand-off a local's scope gets
+       (`elab_owned_param_handoff` -> `ov_move_handoff`, while the parameters
+       are still in scope): each path that does not move it drops it after
+       its value, and a `when` gains an `else` that does. The conditions are
+       the local's: every move a statement on the way down, nothing naming
+       the parameter after a branch that resolved it, everything else a lend;
+       a self tail call (a backedge) keeps it out, as for a local. Fixture
+       `owned-param-moved-on-one-path` (224 B leaked before, 0 now). Still open: a
+       parameter a returned struct or deep sum holds on some paths only,
+       `(if c (Holder xs 1) (Holder (vec-new) 0))` -- the result is not fresh,
+       so the argument and the struct both leak, as before.
+     - **A taking arm of a node** (2026-12-04). `(match (mq i) (QA xs) xs
+       (QB n) (vec-new))` over a fresh defdata -- a node on the carrier --
+       handed `xs` out and freed the node on the other arm, but not on the
+       taking one: 16 B a call, a deep sum's arm too. The take hand-off now
+       ends each taking leaf with `(tur-owned-node-release v)` after its
+       value (and after the struct's other containers, for a field take).
+       The same hand-off refused a take under an `if` beside a path that
+       takes nothing, `(QA xs) (if c xs (vec-of 7)) (QB n) (vec-new)`, with
+       TUR-E0005 (or E0201 on a `let` local): the first drop it built read
+       as a move of the scrutinee, so the second was a use after it. Each
+       drop is on a path of its own, so it is built as the plain scope drop
+       is, with the move set aside. Fixture `owned-take-arm-frees-node` (136
+       B leaked before, and `pick` refused; 0 now).
+     - **A macro's own local in a refusal** (2026-12-04). `(Sum (vec-of e))`
+       with `e` a parameter was refused with "'__vw': argument 2 of
+       'vec-push!' ..." pointing into `stdlib/vec.tur` -- the name and place
+       of `vec-of`'s own binding. TUR-E0719 now follows such a `__` local
+       back to the expression it was bound to and reports that: "'e':
+       argument 2 of 'vec-push!' ...", at the `e` the program wrote.
+     - **A struct built over a parameter** (2026-12-04). `(defn wrap [xs]
+       (Holder xs (vec-len xs)))` -- a smart constructor -- returned a struct
+       nobody counted as fresh: `(let [h (wrap (vec-of 1 2))] ...)` leaked
+       both containers, `(vec-push! hs (wrap (vec-of 3)))` was refused
+       (TUR-E0719: the struct is not one the Vec can own), and `(eat (wrap
+       (vec-of 7)))` leaked. The deep sum's parameter mask now covers a
+       struct result too (`ov_struct_param_mask`): the parameters each path
+       builds the struct over, each taken at most once and otherwise only
+       lent. A call whose arguments there are fresh is a fresh struct
+       (`ov_struct_whole_fresh`), so the local owns it, a container may take
+       it (each masked argument must be one it can give up), and a lending
+       callee's argument is bound first and its containers freed after the
+       call (`elab_owned_hoist_fresh_args`). A local handed to it, `(let [v
+       (vec-of 1) h (wrap v)] ...)`, is held by the struct as a constructor
+       written there holds it (`ov_holder_field`, `ov_alias_move_init`):
+       the inference records the one field each parameter lands in on every
+       path (`owned_struct_param_fields`), and `v`'s own scope frees it once
+       `h` is done. A function that hands such a struct back, `(let [v ... h
+       (wrap v)] h)` or `(defn mk [v] (wrap v))`, is in turn one built over
+       its parameter or a fresh source (`ov_rb_tail`, `ov_p_leaf`, and a
+       `let` whose value is its last binding, `ov_let_last_value`); the
+       same reach takes a deep sum through a wrapper, `(defn via [xs]
+       (sum-of xs))` (4400 B leaked over 50 calls before, 0 now). Fixture
+       `owned-struct-built-over-arg`. Still open: a struct nesting a struct
+       built over the parameter, `(Outer (Inner ys) (vec-of 1))` -- a local
+       bound to the call drops its top-level containers only (112 B leaked,
+       as before).
+     - **A deep sum over locals of its `let`** (2026-12-04). `(let [v
+       (vec-of (Num 5)) t (Sum v)] (eval t))` leaked the node and the Vec
+       (72 B a call): `t` was not fresh (its constructor names a local),
+       and `v`'s drop refused (the constructor keeps it). Now a deep sum
+       local whose constructor tree -- or a call that builds the sum over
+       what it is handed, `(sum-of v)` -- takes earlier bindings of its own
+       `let`, each bound fresh, not `^mut`, moved in once and only lent
+       everywhere else (`v` may still be read after), owns them
+       (`ov_dsum_fresh_over_locals`); a local in two sums, or handed to
+       another owner too, still keeps both out. The same reach lets an
+       owning Vec take `(sum-of v)` -- a false TUR-E0719 before -- moving
+       `v` (a later use is TUR-E0005). Fixture `owned-deep-sum-holds-local`
+       (3600 B leaked over 50 calls before, 0 now).
      Still open: a container local of a generic function whose element type
      is its type variable leaks. A drop guarded per specialization (an
      emit-time probe folding to 1 where the element is a scalar or a string)

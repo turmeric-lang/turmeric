@@ -4202,6 +4202,7 @@ Expr *elaborate_program_session(Arena *arena, SymbolTable *st,
     /* owned-containers P7: the same for a scope drop that took a lend to a
      * cycle's forward callee. */
     elab_owned_resolve_tentative_lends(&e);
+    elab_owned_resolve_deferred_reads(&e);
     prof_exit(PROF_TYPECLASS);
 
     /* cps-backend-n6 cross-function resume: gated whole-program reset-wrapping.

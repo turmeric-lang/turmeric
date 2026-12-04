@@ -1202,6 +1202,20 @@ struct Binding {
      * or a call of another such function -- so a struct place's field may
      * own it. */
     bool                owned_returns_fresh_sum;
+    /* owned-containers-plan P5: ...or a deep sum it builds over the
+     * containers of these parameters, each moved into it on its path and
+     * otherwise only lent (`(Sum terms)` of an accumulator): a call whose
+     * arguments there are fresh is fresh (ov_ds_fresh_call). */
+    uint32_t            owned_sum_param_mask;
+    /* ...and for a struct result, the top-level field each of the first
+     * eight such parameters is on every path (byte i: field + 1; 0 when it
+     * is not one field throughout), so a call of it handed a local holds
+     * the local as that constructor would (ov_holder_field). */
+    uint64_t            owned_struct_param_fields;
+    /* owned-containers-plan P5/P7: the owned facts above were inferred
+     * while the body calls a function whose own are not final (a cycle's
+     * forward callee), so they may still grow (elab_owned_reinfer_forward). */
+    bool                owned_facts_waiting;
     /* ...and this local was bound to one (elab_owned_note_let_init), from
      * `owned_sum_init`.  A struct place's `set!` that took it marks it
      * `owned_sum_stored`: the place frees the payload on a later `set!`,
