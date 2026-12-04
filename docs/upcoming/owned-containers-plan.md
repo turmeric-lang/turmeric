@@ -2867,10 +2867,56 @@ Each phase lands with a leak-checked fixture for what it frees and an
        `let` whose value is its last binding, `ov_let_last_value`); the
        same reach takes a deep sum through a wrapper, `(defn via [xs]
        (sum-of xs))` (4400 B leaked over 50 calls before, 0 now). Fixture
-       `owned-struct-built-over-arg`. Still open: a struct nesting a struct
-       built over the parameter, `(Outer (Inner ys) (vec-of 1))` -- a local
-       bound to the call drops its top-level containers only (112 B leaked,
-       as before).
+       `owned-struct-built-over-arg`.
+     - **A struct nesting a part of containers, from a call** (2026-12-04).
+       A local bound to a call that returns `(Outer (Inner (vec-of 1 2 3))
+       (vec-of 1))` dropped nothing at all: the call path asked whether the
+       struct could be a container's element (`ov_cstruct_elem`), which a
+       nested part rules out, so even `tag` leaked. A fresh struct of that
+       shape now owns its top-level containers, and its parts' when the
+       value built every inline part fresh too (`ov_struct_deep_fresh`): a
+       constructor tree of fresh containers, or a call of a function the
+       inference records as building them so (`owned_struct_deep`, a
+       greatest fixed point like the rest) -- a builder with no parameters,
+       one built over fresh arguments (`(mk (vec-of 1))` of `(defn mk [ys]
+       (Outer (Inner ys) (vec-of 1)))`), each branch of an `if`, or a `let`
+       local handed on as the value (`owned_xfer_deep`, the hand-off now
+       walking the parts' paths too). The local then drops each nested
+       container down its path (`ov_struct_nested_drops`, whose path walk
+       still refuses a use that keeps one), and a fresh argument of that
+       shape hoisted into a temporary before a lending call
+       (`elab_owned_hoist_fresh_args`) drops its parts' containers with
+       its own. A struct built over a container
+       local it holds, `(let [v (vec-of 1) h (wrap v)] ...)`, owns its
+       other fields (`ov_masked_call_partial`; `tag` leaked before), and
+       the hold reaches a local written into a nested part, `(mk v)`: the
+       field map records a nested part's container by its leaf
+       (`OV_SLOT_LEAF`), and the holder walk follows that path. Handed out
+       of its `let` instead -- `(let [v (vec-of 1) c (wrap v)] (use c) c)`,
+       or on to a rebuild, `c2 (add c 4)` -- the struct takes such a local
+       with it, as a deep sum does (`ov_struct_fresh_over_locals`: each one
+       an earlier binding bound fresh, not `^mut`, named there once and
+       only lent elsewhere); the local's own drop refuses, since its holder
+       leaves. A rebuild of one over its source, `(defn add [o k] (Outer
+       (.inn o) (vec-of k)))` on a local `o`, is deep where the source is
+       (`owned_struct_deep` for a rebuild over a parameter: every tail a
+       constructor of fresh containers and the source's, `OvRb.shallow`
+       otherwise), and the source frees what the result does not hold by a
+       word compare against every leaf of it, at any depth
+       (`ov_leftover_leaf_drops`) -- a rebuild may move a container between
+       a part and the top, `(Outer (Inner (.tag o)) (.ys (.inn o)))`, which
+       a compare of top-level fields alone would free while the result
+       still held it. A local bound to a part on a container's path, `(let
+       [o (mk0) i (.inn o)] ...)` -- a copy of the part -- is walked at the
+       rest of the path (`ov_part_alias_walk`, a rename `j i` of it too, and
+       under a holder, `(let [v .. c (mk v) i (.inn c)] ...)`): only lent,
+       `o` still frees the part's containers; handed out of the scope, they
+       stay kept. Fixture `owned-struct-nested-fresh` (33600 B leaked
+       before, 0 now). Still open, leaking as before: one local written
+       into two fields, `(mk2 v v)`; a part handed out through a call or a
+       nested `let`, `(idi i)`; a container of such structs, `(vec-push! g
+       (add o 2))` (the element glue walks top-level fields only, so
+       `ov_cstruct_elem` leaves a nested part out).
      - **A deep sum over locals of its `let`** (2026-12-04). `(let [v
        (vec-of (Num 5)) t (Sum v)] (eval t))` leaked the node and the Vec
        (72 B a call): `t` was not fresh (its constructor names a local),

@@ -463,6 +463,9 @@ struct Binding {
      * 1)] ...)` -- every other use lending them.  That value owns them; this
      * local drops none (ov_struct_whole_xfer). */
     bool          owned_whole_xfer;
+    /* ...and the containers of its nested inline parts too: it was built
+     * deep fresh (ov_struct_deep_fresh) and only lends them as well. */
+    bool          owned_xfer_deep;
     /* owned-containers-plan P7: this `let` local's initializer, whatever its
      * kind (let_init holds a call only), so R1 can tell what a container,
      * glued sum or struct of containers moved into another owner was bound
@@ -1212,6 +1215,12 @@ struct Binding {
      * is not one field throughout), so a call of it handed a local holds
      * the local as that constructor would (ov_holder_field). */
     uint64_t            owned_struct_param_fields;
+    /* P5: the struct it returns -- built over the containers it was handed
+     * (owned_sum_param_mask) or a fresh rebuild (owned_rebuild_param 0) --
+     * holds a fresh container in every nested inline part too
+     * (ov_struct_deep_fresh), so a local bound to a call of it, where those
+     * arguments are fresh, owns them as well. */
+    bool                owned_struct_deep;
     /* owned-containers-plan P5/P7: the owned facts above were inferred
      * while the body calls a function whose own are not final (a cycle's
      * forward callee), so they may still grow (elab_owned_reinfer_forward). */
