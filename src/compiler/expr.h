@@ -480,6 +480,10 @@ struct Binding {
      * binds -- `(match r (Ok p) (.toks p) ...)` -- and drops it on every
      * other leaf (ov_take_handoff), so such an arm's value is fresh. */
     bool          owned_take_handoff;
+    /* owned-containers-plan P5: this deep sum local's scope drop walks its
+     * nodes, the first one too (ov_dsum_free_named), so the base drop of a
+     * fresh sum local's box (let_binding_sum_box_freeable) steps back. */
+    bool          owned_dsum_walked;
     /* owned-containers-plan P5: a constructor arm's binder -- the match's
      * scrutinee, so R1 can move a container out of a fresh one's binder,
      * `(Ok p) (vec-push! kept (.toks p))`.  Set under --enable=owned-containers

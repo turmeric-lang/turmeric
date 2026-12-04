@@ -1,0 +1,15 @@
+;; owned-containers-plan P7 R1: a read of a node a Vec owns borrows it, so it
+;; cannot be moved into another container (both would free it).
+(defdata Expr (Num int) (Add (Vec Expr)))
+
+(defn f [] : int
+  (let [xs (vec-new)
+        ys (vec-new)]
+    (vec-push! xs (Num 1))
+    (let [n (vec-get xs 0)]
+      (vec-push! ys n))
+    (+ (vec-len xs) (vec-len ys))))
+
+(defn main [] : int
+  (println (f))
+  0)

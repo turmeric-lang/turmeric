@@ -1,0 +1,18 @@
+;; owned-containers-plan P7 R2: a function that hands back the node it is
+;; lent returns a read; keeping it, here by pushing it into another Vec,
+;; is refused.
+(defdata Expr (Num int) (Add (Vec Expr)))
+
+(defn keep [^borrow e : Expr] : Expr e)
+
+(defn f [] : int
+  (let [xs (vec-new)]
+    (vec-push! xs (Add (vec-of (Num 1) (Num 2))))
+    (let [k  (keep (vec-get xs 0))
+          ys (vec-new)]
+      (vec-push! ys k)
+      (vec-len ys))))
+
+(defn main [] : int
+  (println (f))
+  0)

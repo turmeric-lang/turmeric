@@ -509,6 +509,12 @@ static int64_t ov_glue_id(const Type *t) {
     return g_ov_glue_n++;
 }
 int elab_owned_glue_count(void) { return g_ov_glue_n; }
+/* (For the emitter: the glue at `i` is a deep sum's node, walked by its
+ * table -- `__tur_owned_sum_glue`, not `__tur_owned_glue`.) */
+static bool ov_dsum_elem(const Type *t);
+bool elab_owned_glue_is_dsum(int i) {
+    return i >= 0 && i < g_ov_glue_n && ov_dsum_elem(&g_ov_glue_types[i]);
+}
 const Type *elab_owned_glue_type(int i) {
     return (i >= 0 && i < g_ov_glue_n) ? &g_ov_glue_types[i] : NULL;
 }
@@ -517,20 +523,31 @@ const Type *elab_owned_glue_type(int i) {
 static bool ov_cstruct_elem(const Type *t);
 static bool ov_csum_type_plain_struct(const Type *ft);
 
-/* A type a container frees through glue: a glued sum, or a struct of
- * containers (ov_cstruct_elem). */
+/* P5/P7: a deep sum's node a Vec or MutableMap element may be
+ * (ov_dsum_elem, defined with ov_dsum_def). */
+static bool ov_dsum_elem(const Type *t);
+static const char *ov_dsum_value_refusal(const Expr *a);
+
+/* A type a container frees through glue: a glued sum, a struct of
+ * containers (ov_cstruct_elem), or a deep sum's node (ov_dsum_elem). */
 static bool ov_glue_type(const Type *t) {
-    return t && (ov_glued_sum(t) || ov_cstruct_elem(t));
+    return t && (ov_glued_sum(t) || ov_cstruct_elem(t) || ov_dsum_elem(t));
 }
 
 /* The descriptor of a type freed through glue: kind 5, the glue id from bit
  * 8; 0 when it is not one (or the registry is full).  Bit 3 (flag 1) says
  * the element's box is a Map's -- `tur_hamt_box_key`, released by its count
- * -- rather than a malloc'd Vec or MutableMap element box. */
+ * -- rather than a malloc'd Vec or MutableMap element box.  A deep sum's
+ * node is kind 6: the element is the node itself (no box), which the glue
+ * walks and frees (`__tur_owned_sum_glue`); a Map's value of one is not
+ * owned (0). */
 static int64_t ov_glue_desc_as(const Type *t, bool hamt_box) {
     if (!ov_glue_type(t)) return 0;
+    bool dsum = !ov_glued_sum(t) && !ov_cstruct_elem(t);
+    if (dsum && hamt_box) return 0;
     int64_t id = ov_glue_id(t);
-    return id < 0 ? 0 : (5 | (hamt_box ? 8 : 0) | (id << 8));
+    if (id < 0) return 0;
+    return dsum ? (6 | (id << 8)) : (5 | (hamt_box ? 8 : 0) | (id << 8));
 }
 static int64_t ov_glue_desc(const Type *t) { return ov_glue_desc_as(t, false); }
 
@@ -2505,6 +2522,19 @@ static bool ov_ret_visit(const Expr *c, void *ud) {
     }
     return cps_visit_children(c, ov_ret_visit, ud);
 }
+/* A value a drop cannot invalidate once it has been computed: a machine
+ * number or a bool (emit_fns.c's tco_plain_scalar). */
+static bool ov_plain_scalar_kind(TypeKind k) {
+    switch (k) {
+        case TY_BOOL: case TY_INT: case TY_FLOAT:
+        case TY_INT8: case TY_INT16: case TY_INT32: case TY_INT64:
+        case TY_UINT8: case TY_UINT16: case TY_UINT32: case TY_UINT64:
+        case TY_FLOAT32: case TY_FLOAT64:
+            return true;
+        default:
+            return false;
+    }
+}
 static bool ov_tail_mentions(OvWalk *w, const Expr *x) {
     if (!x) return false;
     switch (x->kind) {
@@ -2540,9 +2570,22 @@ static bool ov_tail_mentions(OvWalk *w, const Expr *x) {
             return false;
         case EX_CALL: {
             const Binding *fb = x->as.call_.fn_binding;
-            bool backedge = x->as.call_.wants_tailcall ||
-                            (fb && g_ov_cur_fn && fb->name == g_ov_cur_fn);
-            return backedge && ov_mentions(w, x);
+            bool self = !x->as.call_.fn_expr && fb && g_ov_cur_fn && fb->name == g_ov_cur_fn;
+            /* A `^tailcall` to another function cannot have a drop's frame
+             * open around it (TUR-E0716): no drop, whatever it reads. */
+            if (x->as.call_.wants_tailcall && !self) return true;
+            if (!self) return false;
+            if (x->as.call_.fn_expr && ov_mentions(w, x->as.call_.fn_expr)) return true;
+            /* A self call is a backedge: the emitter evaluates its arguments
+             * into temporaries and fires the open drops before it jumps
+             * (proper-tail-calls T4).  An argument that is a plain number --
+             * `(go (+ k 1) (+ acc (bfs g 0)))` -- has read what it needs of
+             * the handle by then and holds nothing of it. */
+            for (uint32_t i = 0; i < x->as.call_.n_args; i++) {
+                const Expr *a = x->as.call_.args[i];
+                if (a && ov_mentions(w, a) && !ov_plain_scalar_kind(a->type.kind)) return true;
+            }
+            return false;
         }
         default:
             return false;
@@ -4159,6 +4202,20 @@ static const char *ov_own_arg_refusal(const Expr *a, Span at) {
         return "it is not a value known to be fresh (a constructor such as "
                "some, or a function that returns a new one)";
     }
+    /* P5/P7: a deep sum's node moved into a container -- a constructor over
+     * fresh parts, a call that builds one, or a local (moved, below). */
+    if (ov_dsum_elem(&a->type) && a->kind != EX_VAR) {
+        const Expr *c = ov_peel(a);
+        if (c && c->kind == EX_CALL && !c->as.call_.fn_expr) {
+            const char *nm = ov_fn_name(c->as.call_.fn_binding);
+            if ((nm && strcmp(nm, "vec-get-byval") == 0) || ov_call_read_arg(c) >= 0)
+                return "it is another container's element, which that container owns";
+            if (c->as.call_.fn_binding && c->as.call_.fn_binding->is_global &&
+                ov_take_op_name(nm))
+                return NULL;
+        }
+        return ov_dsum_value_refusal(a);
+    }
     /* P7: a closure field of a read, `(. (vec-get v i) f)` (or as the
      * interpreter hoists it, a `let` of the read). */
     if ((a->kind == EX_GET_FIELD || a->kind == EX_LET) && ov_borrow_value(a))
@@ -4187,7 +4244,7 @@ static const char *ov_own_arg_refusal(const Expr *a, Span at) {
              * `let` took from a global, a parameter, a field or an element is
              * that holder's still. */
             if (ov_is_container(&b->type) || ov_glued_sum(&b->type) ||
-                ov_cstruct_elem(&b->type)) {
+                ov_cstruct_elem(&b->type) || ov_dsum_elem(&b->type)) {
                 const char *why = ov_local_shares(b, 0);
                 if (why) return why;
             }
@@ -4978,7 +5035,7 @@ static int64_t ov_elem_desc_bits(int64_t edesc) {
  * container.  Pushing one moves it in (R1), a read of one borrows (R2). */
 static bool ov_owning_elem_type(const Type *t) {
     return ov_owning_type(t) || (t && ov_is_container(t)) || ov_glued_sum(t) ||
-           ov_cstruct_elem(t);
+           ov_cstruct_elem(t) || ov_dsum_elem(t);
 }
 
 /* P5: the function whose fresh locals and arguments ov_drop_eligible is
@@ -6103,6 +6160,7 @@ static void ov_leaf_leftovers(Elab *e, Expr **slot, int d, Span sp) {
 
 static Form *ov_optc_free_named(Elab *e, const Type *t, const char *old, Span sp);
 static Form *ov_csum_free_named(Elab *e, const Type *t, const char *old, int64_t id, Span sp);
+static Form *ov_dsum_free_named(Elab *e, const char *nm, Span sp);
 static bool ov_csum_local_type(const Type *t);
 static bool ov_struct_depth1_containers(const AdtDef *sd);
 /* Set while a local's free is built: a struct of containers' Option/Result
@@ -7453,10 +7511,16 @@ static Expr *ov_scope_drops(Elab *e, LetBinding *binds, uint32_t n_binds,
          * of a function that builds one -- is dropped at scope exit like the
          * container: each `match` arm's binder is the handle. */
         bool optc_local = ov_optc_inner(&v->type, NULL);
-        if (optc_local || ov_csum_local_type(&v->type)) {
+        bool csum_local = !optc_local && ov_csum_local_type(&v->type);
+        /* (A recursive sum of containers, ov_dsum_def's: its nodes are walked
+         * by tur-owned-sum-walk, the first one too.) */
+        bool dsum_local = !optc_local && !csum_local && ov_dsum_def(&v->type);
+        if (optc_local || csum_local || dsum_local) {
             if ((moved_during_init && moved_during_init[k]) || v->is_moved || v->is_mut)
                 continue;
-            if (optc_local ? !ov_optc_fresh(binds[k].init, 0) : !ov_csum_fresh(binds[k].init, 0))
+            if (optc_local  ? !ov_optc_fresh(binds[k].init, 0)
+                : dsum_local ? !ov_dsum_fresh(binds[k].init)
+                             : !ov_csum_fresh(binds[k].init, 0))
                 continue;
             const Expr *later[64];
             uint32_t nl = 0;
@@ -7470,7 +7534,9 @@ static Expr *ov_scope_drops(Elab *e, LetBinding *binds, uint32_t n_binds,
             /* (A later binding of a call that hands it back is it.) */
             g_ov_later_lb = binds + k + 1;
             g_ov_later_n = nl;
-            if (ov_scope_has_tail_use_later(v, binds + k + 1, nl, body) || ov_has_backedge(body))
+            /* (Over a backedge the drop fires before the jump, or the emitter
+             * strips it: tco_owned_arg_safe, tco_strip_owned_drops.) */
+            if (ov_scope_has_tail_use_later(v, binds + k + 1, nl, body))
                 continue;
             bool freed = false;
             OvTentSet tent;
@@ -7492,6 +7558,8 @@ static Expr *ov_scope_drops(Elab *e, LetBinding *binds, uint32_t n_binds,
             g_ov_csum_free_local = true;
             Expr *call = elab_form(e, optc_local
                                           ? ov_optc_free_named(e, &v->type, v->name->name, span)
+                                      : dsum_local
+                                          ? ov_dsum_free_named(e, v->name->name, span)
                                           : ov_csum_free_named(e, &v->type, v->name->name, 0,
                                                                span));
             g_ov_csum_free_local = false;
@@ -7501,6 +7569,7 @@ static Expr *ov_scope_drops(Elab *e, LetBinding *binds, uint32_t n_binds,
                 OvRetarget r = { named, v };
                 ov_retarget_visit(call, &r);
             }
+            if (dsum_local) v->owned_dsum_walked = true;
             drops[n_drops] = ov_drop_defer(e, call, span);
             ov_tent_register(e, drops[n_drops], &tent);
             n_drops++;
@@ -12636,6 +12705,32 @@ static const AdtDef *ov_dsum_def(const Type *t) {
     return ov_dsum_walkable(d, path, 0) ? d : NULL;
 }
 
+/* P5/P7: a deep sum's node a Vec or MutableMap owns as its element,
+ * `(Vec Expr)` of `(defdata Expr (Num int) (Add (Vec Expr)))`: a
+ * non-generic deep sum (ov_dsum_def).  The container frees each node it
+ * holds by the walk (kind 6 of a descriptor), a push moves one in (R1: a
+ * constructor over fresh parts, a call that builds one, or a local), and a
+ * read of one borrows (R2).  A def that holds a container of its own nodes
+ * asks this of itself on the way (its field's descriptor needs its glue);
+ * the answer it is computing is assumed, so the question terminates. */
+#define OV_DSUM_ELEM_DEPTH 8
+static const AdtDef *g_ov_dsum_visiting[OV_DSUM_ELEM_DEPTH];
+static int g_ov_dsum_nv;
+static bool ov_dsum_elem(const Type *t) {
+    if (!t || t->kind != TY_ADT || !t->as.adt_.def) return false;
+    const AdtDef *d = t->as.adt_.def;
+    if (d->n_ctors < 2 || d->n_type_params != 0 || d->is_heap || d->is_opaque ||
+        d->has_result_types || d->is_refined || adt_is_byvalue_product(d))
+        return false;
+    for (int i = 0; i < g_ov_dsum_nv; i++)
+        if (g_ov_dsum_visiting[i] == d) return true;
+    if (g_ov_dsum_nv >= OV_DSUM_ELEM_DEPTH) return false;
+    g_ov_dsum_visiting[g_ov_dsum_nv++] = d;
+    bool r = ov_dsum_def(t) != NULL;
+    g_ov_dsum_nv--;
+    return r;
+}
+
 /* P7: a generic deep sum -- an application of a generic defdata on the int64
  * carrier (its node a monomorph, `tur_adt_Stk__Vec__int`, laid out word for
  * word as the def's own), not a by-value one, a Result or an Option -- its
@@ -12853,6 +12948,14 @@ static bool ov_ds_fresh_call(const Expr *c) {
            (ov_dsum_def(&c->type) || ov_csum_def(&c->type));
 }
 
+/* P5/P7: a node taken out of a container that owns its nodes (kind 6 of a
+ * descriptor, ov_dsum_elem) -- `(vec-pop! trees)`: the caller's now. */
+static bool ov_ds_take_call(const Expr *c) {
+    if (!c || c->kind != EX_CALL || c->as.call_.fn_expr || c->as.call_.ctor) return false;
+    const Binding *fb = c->as.call_.fn_binding;
+    return fb && fb->is_global && ov_take_op_name(ov_fn_name(fb)) && ov_dsum_elem(&c->type);
+}
+
 /* The constructor `c` builds a new node `d` levels below the value's top
  * (its arguments bound, maybe, by the interpreter's `let` `lt`): its
  * containers fresh or locals moved, its nodes built the same way, or the
@@ -12896,7 +12999,7 @@ static bool ov_ds_node(OvDs *s, const Expr *v, int d, int *gs) {
     switch (v->kind) {
         case EX_CALL:
             if (v->as.call_.ctor) return ov_ds_ctor(s, v, NULL, d, gs);
-            if (ov_ds_fresh_call(v)) return true;
+            if (ov_ds_fresh_call(v) || ov_ds_take_call(v)) return true;
             break;
         case EX_LET: {
             /* the interpreter's argument `let` around a constructor */
@@ -12928,7 +13031,7 @@ static bool ov_ds_tail(OvDs *s, const Expr *x, int k) {
             return ov_ds_local(s, x, true, 0, &gs);
         case EX_CALL:
             if (x->as.call_.ctor) return ov_ds_ctor(s, x, NULL, 0, &gs);
-            if (ov_ds_fresh_call(x)) return true;
+            if (ov_ds_fresh_call(x) || ov_ds_take_call(x)) return true;
             s->why = "it is a call of a function that does not build a new one on every path";
             return false;
         case EX_IF:
@@ -12987,6 +13090,22 @@ static bool ov_dsum_fresh(const Expr *x) {
     return ov_ds_tail(&s, x, 0);
 }
 
+/* P5/P7 R1 of a deep sum node moved into a container: a value nothing else
+ * holds, or a constructor over fresh parts and locals -- each local moved
+ * in.  Why not, or NULL. */
+static const char *ov_dsum_value_refusal(const Expr *a) {
+    if (ov_dsum_fresh(a)) return NULL;
+    OvDs ds;
+    memset(&ds, 0, sizeof ds);
+    if (ov_ds_tail(&ds, a, 0)) {
+        for (uint32_t j = 0; j < ds.nl; j++) ov_csum_move(ds.locs[j]);
+        return NULL;
+    }
+    return ds.why ? ds.why
+                  : "it is not a value known to be fresh (a constructor over fresh "
+                    "containers and nodes, or a function that builds one)";
+}
+
 /* R1 of a deep sum place's `set!`, which also finds the push depth the free
  * walks with (g_ov_dsum_depth). */
 static bool ov_dsum_place_value_ok(const Binding *g, const Expr *value) {
@@ -13030,6 +13149,26 @@ static Form *ov_dsum_free_form(Elab *e, Span sp) {
                         form_list(a, sp, tab_i, 2), form_list(a, sp, w_i, 2),
                         form_sym(a, sp, intern_cstr(e->st, "__ov_place_kw")),
                         form_sym(a, sp, intern_cstr(e->st, "__ov_place_d")) };
+    return form_list(a, sp, walk_i, 5);
+}
+
+/* P5: a deep sum local's scope drop, `(tur-owned-sum-walk (tur-owned-sum-table
+ * (& NM)) (tur-owned-sum-word (& NM)) 0 0)`: every node and what it holds,
+ * the first node too, so the base drop of a fresh sum local's box steps
+ * back (owned_dsum_walked, let_binding_sum_box_freeable). */
+static Form *ov_dsum_free_named(Elab *e, const char *nm, Span sp) {
+    Arena *a = e->arena;
+    Form *ref_i[2] = { form_sym(a, sp, intern_cstr(e->st, "&")),
+                       form_sym(a, sp, intern_cstr(e->st, nm)) };
+    Form *ref2_i[2] = { form_sym(a, sp, intern_cstr(e->st, "&")),
+                        form_sym(a, sp, intern_cstr(e->st, nm)) };
+    Form *tab_i[2] = { form_sym(a, sp, intern_cstr(e->st, "tur-owned-sum-table")),
+                       form_list(a, sp, ref_i, 2) };
+    Form *w_i[2] = { form_sym(a, sp, intern_cstr(e->st, "tur-owned-sum-word")),
+                     form_list(a, sp, ref2_i, 2) };
+    Form *walk_i[5] = { form_sym(a, sp, intern_cstr(e->st, "tur-owned-sum-walk")),
+                        form_list(a, sp, tab_i, 2), form_list(a, sp, w_i, 2),
+                        form_int(a, sp, 0), form_int(a, sp, 0) };
     return form_list(a, sp, walk_i, 5);
 }
 
@@ -15522,8 +15661,10 @@ Expr *elab_owned_hoist_fresh_args(Elab *e, Expr *call) {
          * parameter the callee lends payload and all: freed after the call,
          * as the scope drop of a local of it is. */
         bool optc = ov_optc_inner(&ra->type, NULL);
-        if (optc || ov_csum_local_type(&ra->type)) {
-            if (!(optc ? ov_optc_fresh(a, 0) : ov_csum_fresh(a, 0)) ||
+        /* (a deep sum's nodes too, walked: ov_dsum_free_named) */
+        bool dsum = !optc && !ov_csum_local_type(&ra->type) && ov_dsum_def(&ra->type);
+        if (optc || dsum || ov_csum_local_type(&ra->type)) {
+            if (!(optc ? ov_optc_fresh(a, 0) : dsum ? ov_dsum_fresh(a) : ov_csum_fresh(a, 0)) ||
                 !ov_callee_lends_arg(fb, i, &ra->type))
                 break;
             hoist[i] = true;
@@ -15625,16 +15766,21 @@ Expr *elab_owned_hoist_fresh_args(Elab *e, Expr *call) {
             }
             continue;
         }
-        if (ov_optc_inner(&tb->type, NULL) || ov_csum_local_type(&tb->type)) {
+        bool tdsum = !ov_optc_inner(&tb->type, NULL) && !ov_csum_local_type(&tb->type) &&
+                     ov_dsum_def(&tb->type);
+        if (ov_optc_inner(&tb->type, NULL) || ov_csum_local_type(&tb->type) || tdsum) {
             bool saved_bd = g_ov_building_drop;
             g_ov_building_drop = true;
             g_ov_csum_free_local = true;
             Expr *dc = elab_form(e, ov_optc_inner(&tb->type, NULL)
                                         ? ov_optc_free_named(e, &tb->type, tb->name->name, sp)
+                                    : tdsum
+                                        ? ov_dsum_free_named(e, tb->name->name, sp)
                                         : ov_csum_free_named(e, &tb->type, tb->name->name, 0,
                                                              sp));
             g_ov_csum_free_local = false;
             g_ov_building_drop = saved_bd;
+            if (dc && tdsum) tb->owned_dsum_walked = true;
             if (dc) drops[nd++] = ov_drop_defer(e, dc, sp);
             continue;
         }

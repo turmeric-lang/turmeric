@@ -9089,9 +9089,17 @@ static void __tur_owned_glue(int64_t id, int64_t w) {
     (void)id; (void)w;
 }
 
+static void __tur_owned_sum_glue(int64_t id, int64_t w, int64_t (*walk)(int64_t, int64_t, int64_t, int64_t)) {
+    (void)id; (void)w; (void)walk;
+}
+
 static int64_t tur_hyowned_hydrop_hyword(int64_t w, int64_t desc) {
         if (!w) return 0;
   int64_t kind = desc & 7, fl = (desc >> 3) & 31, sub = desc >> 8;
+  if (kind == 6) {
+      __tur_owned_sum_glue(sub, w, tur_hyowned_hysum_hywalk);
+      return 0;
+  }
   if (kind == 5) {
       __tur_owned_glue(sub, w);
       if (fl & 1) tur_hamt_box_release((void*)(intptr_t)w);

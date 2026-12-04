@@ -1,0 +1,1 @@
+a loop of 2e6 turns whose point is the compiled backedge (constant C stack); the interpreter takes ~50s over it

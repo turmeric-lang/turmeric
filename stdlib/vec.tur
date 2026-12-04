@@ -869,17 +869,24 @@
 ;;; tur-owned-drop-word -- internal (owned-containers-plan P7): free the container `w` and what it owns, as its descriptor `desc` says.
 ;;;
 ;;; The low byte describes `w`: bits 0-2 the kind (1 Vec, 2 MutableMap, 3 Map,
-;;; 4 Set, 5 a glued sum), bits 3-7 what its elements own (1 a by-value box, 4
-;;; a closure, 8 a container described by the next byte).  A Map or Set frees
-;;; through its HAMT, which releases what its entries own itself.  A glued sum
-;;; -- an element box holding an `(Option Pos)`, whose payload is a box of its
-;;; own -- has its payload freed by the program's glue for its type, the id
-;;; from bit 8, and then its box: a Map's HAMT box with flag 1, else a malloc'd
-;;; element box.  0 is a no-op.
+;;; 4 Set, 5 a glued sum, 6 a deep sum's node), bits 3-7 what its elements own
+;;; (1 a by-value box, 4 a closure, 8 a container described by the next
+;;; byte).  A Map or Set frees through its HAMT, which releases what its
+;;; entries own itself.  A glued sum -- an element box holding an
+;;; `(Option Pos)`, whose payload is a box of its own -- has its payload
+;;; freed by the program's glue for its type, the id from bit 8, and then its
+;;; box: a Map's HAMT box with flag 1, else a malloc'd element box.  A deep
+;;; sum's node is an element that is the node itself, not a box: walked and
+;;; freed by tur-owned-sum-walk with its type's table (the program's
+;;; `__tur_owned_sum_glue`, the id from bit 8).  0 is a no-op.
 (defn tur-owned-drop-word [w : int desc : int] : int
   ```c
   if (!w) return 0;
   int64_t kind = desc & 7, fl = (desc >> 3) & 31, sub = desc >> 8;
+  if (kind == 6) {
+      __tur_owned_sum_glue(sub, w, __TUR_CNAME_tur-owned-sum-walk__);
+      return 0;
+  }
   if (kind == 5) {
       __tur_owned_glue(sub, w);
       if (fl & 1) tur_hamt_box_release((void*)(intptr_t)w);

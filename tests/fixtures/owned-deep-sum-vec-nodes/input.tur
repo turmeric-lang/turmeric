@@ -1,0 +1,92 @@
+;; owned-containers-plan P5/P7: a container of a recursive sum's nodes --
+;; `(Vec Expr)` inside `Expr` itself, an expression tree -- owns them: its
+;; free walks each node and what it holds (kind 6 of a descriptor,
+;; `__tur_owned_sum_glue`), a push moves a fresh node in, a read borrows one,
+;; a pop hands one out.  A local tree, a fresh one passed straight to a
+;; `^borrow` parameter, a Vec of trees, and globals of both are freed.
+
+(defdata Expr
+  (Num int)
+  (Add (Vec Expr))
+  (Neg Expr))
+
+(defn ev [^borrow e : Expr] : int
+  (match e
+    (Num n) n
+    (Neg x) (- 0 (ev x))
+    (Add xs) (let [^mut s 0
+                   ^mut i 0]
+               (while (< i (vec-len xs))
+                 (set! s (+ s (ev (vec-get xs i))))
+                 (set! i (+ i 1)))
+               s)))
+
+(defn leaf [k : int] : Expr (Num k))
+
+(defn sum-of [n : int] : Expr
+  (let [xs (vec-new)]
+    (let [^mut i 0]
+      (while (< i n)
+        (vec-push! xs (Neg (leaf i)))
+        (set! i (+ i 1))))
+    (Add xs)))
+
+;; Two levels of child vectors, built over locals moved in.
+(defn build [k : int] : Expr
+  (let [xs (vec-new)
+        ys (vec-new)]
+    (vec-push! ys (Num k))
+    (vec-push! ys (Num 2))
+    (vec-push! xs (Add ys))
+    (vec-push! xs (Num 1))
+    (Add xs)))
+
+(defn go [k : int acc : int] : int
+  (if (= k 500)
+    acc
+    (let [e (build k)]
+      (go (+ k 1) (+ acc (ev e))))))
+
+;; A Vec of trees: set! frees the one it replaces, a pop hands one out.
+(defn forest [] : int
+  (let [fs (vec-new)]
+    (vec-push! fs (sum-of 3))
+    (vec-push! fs (sum-of 4))
+    (vec-push! fs (Num 7))
+    (vec-set! fs 1 (Num 100))
+    (let [t (vec-pop! fs)]
+      (+ (ev t) (+ (ev (vec-get fs 0)) (ev (vec-get fs 1)))))))
+
+(defn two [a : int b : int] : Expr
+  (Add (vec-of (Num a) (Num b))))
+
+(def ^mut trees : (Vec Expr) (vec-new))
+(def ^mut root : Expr (Num 0))
+
+(defn trees-total [] : int
+  (let [^mut s 0
+        ^mut i 0]
+    (while (< i (vec-len trees))
+      (set! s (+ s (ev (vec-get trees i))))
+      (set! i (+ i 1)))
+    s))
+
+(defn main [] : int
+  (println (ev (sum-of 5)))
+  (let [t (sum-of 4)]
+    (println (ev t)))
+  (println (go 0 0))
+  (println (forest))
+  (vec-push! trees (two 1 2))
+  (vec-push! trees (two 3 4))
+  (println (trees-total))
+  (set! trees (vec-new))
+  (vec-push! trees (Num 9))
+  (println (trees-total))
+  (set! root (two 5 6))
+  (println (ev root))
+  (set! root (Add (vec-of (two 1 1) (Neg (Num 3)))))
+  (println (ev root))
+  (set! trees (vec-new))
+  (set! root (Num 0))
+  0)

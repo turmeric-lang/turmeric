@@ -2670,6 +2670,69 @@ Each phase lands with a leak-checked fixture for what it frees and an
        it is already inside as owned (co-inductively, depth-capped at 16),
        and a tree built over a local `Vec` of subtrees is freed subtrees and
        all: `owned-recursive-struct-through-vec`.
+     - **A drop must not cost a self tail call its backedge** (2026-12-04).
+       A container local of a loop body, `(let [g (vec-of 1 2) n (vec-len
+       g)] (go (+ k 1) (+ acc n)))`, got its drop as a frame around the
+       body, and proper-tail-calls T4 only carries a tail position through
+       drop glue on locals it sees as dead -- any argument occurrence, `(vec-len
+       g)`, reads as live. So the self call became a real call: a loop the
+       unflagged program runs in constant stack overflowed it (a SEGV at 3e6
+       turns). An owned container's drop (`owned_container_drop`) now
+       passes T4 on its own test (`tco_owned_arg_safe`): the walk already
+       proved every use in scope lends it, so only the backedge's arguments
+       can carry it into the next turn, and an argument that is a plain
+       number, a parameter passed on unchanged or an immutable global cannot.
+       The drop then fires after the argument temporaries, before the jump.
+       The elaborator's tail-use refusal (`ov_tail_mentions`) likewise only
+       counts a mention inside a non-scalar argument of a self call, so
+       `(go (+ k 1) (+ acc (bfs g 0)))` is dropped too (it leaked). Where T4
+       still refuses -- an element handed to the next turn, or a `return` in
+       the body -- `tco_mark_do` strips the owned drops from the block: the
+       container leaks, as without the flag, and the loop stays a loop. A
+       `^tailcall` to another function no longer gets a drop (the frame made
+       it a flag-only TUR-E0716). Fixtures `owned-drop-keeps-self-tail-call`
+       (2e6 turns, SEGV before) and `owned-drop-before-backedge`
+       (leak-checked; 44520 B leaked before). Found beside it (base, fixed):
+       [tail-backedge-carrier-arg-into-typed-param](../archive/tail-backedge-carrier-arg-into-typed-param.md).
+       The optional-container and carrier-sum local drops no longer refuse
+       a body with a backedge (`ov_has_backedge`) for the same reason: T4
+       now decides, and the drop fires before the jump or is stripped.
+     - **A recursive sum of containers, as a local and as a container's
+       element** (2026-12-04). An expression tree, `(defdata Expr (Num int)
+       (Add (Vec Expr)) (Neg Expr))`, leaked whole: a local of it, or of a
+       list of Vecs (`(defdata L (Cons (Vec int) L) (Nil))`), got the base
+       drop of a fresh sum local -- its first node's box -- and nothing
+       freed the nodes below or the containers they hold, and a `(Vec
+       Expr)` owned nothing (`ov_drop_eligible` refused it). Now:
+       - a deep sum local (ov_dsum_def's, from a constructor over fresh
+         parts or a call that builds one, or a take such as `vec-pop!` of
+         a container that owns its nodes) is dropped by the place's walk,
+         `(tur-owned-sum-walk (tur-owned-sum-table (& s)) (tur-owned-sum-word
+         (& s)) 0 0)` -- every node, the first too, whose base drop steps
+         back (the reference is a use `sum_box_binding_escapes` sees). A
+         fresh one handed straight to a `^borrow` parameter is bound and
+         walked after the call (elab_owned_hoist_fresh_args);
+       - a Vec or MutableMap of a deep sum's nodes owns them
+         (`ov_dsum_elem`, a glue type): its descriptor's element is kind 6,
+         a node with no box of its own, freed by the program's
+         `__tur_owned_sum_glue` -- the walk with the type's table, which
+         stdlib/vec.tur's tur-owned-drop-word hands in. That makes a def
+         holding a Vec of its own nodes walkable (`(Vec Expr)`'s code is
+         its descriptor); the question it asks of itself on the way is
+         answered by assumption, as `ov_cstruct_elem`'s is. R1: a push moves
+         in a constructor over fresh parts and locals (moved), a call that
+         builds one, or a local; R2: a read borrows -- pushing it on, or a
+         function's return of it kept, is TUR-E0719/E0720. Globals of both
+         follow (a `(Vec Expr)` place frees on `set!`, an `Expr` deep sum
+         place's walk reaches the Vec's nodes).
+       Still open: a persistent Map of nodes (its HAMT frees values by
+       descriptor in host C, which knows no kind 6) stays unowned and
+       leaks as before; a deep sum local handed by value to a function
+       that only reads it (not `^borrow`) is moved, so it leaks; a generic
+       deep sum is not an element. Fixtures `owned-deep-sum-locals`,
+       `owned-deep-sum-vec-nodes` (both leak-checked; the interpreter prints
+       the same), `errors/owned-deep-sum-node-read-pushed`,
+       `errors/owned-deep-sum-node-read-kept`.
      Still open: a container local of a generic function whose element type
      is its type variable leaks. A drop guarded per specialization (an
      emit-time probe folding to 1 where the element is a scalar or a string)

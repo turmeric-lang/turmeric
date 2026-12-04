@@ -4602,6 +4602,8 @@ static bool let_binding_sum_box_freeable(EmitCtx *ctx, const Expr *e,
     if (!d->plain || !d->bind_c || strcmp(d->bind_c, "int64_t") != 0 ||
         !d->init_recorded_i64)
         return false;
+    /* owned-containers-plan P5: the owned drop walks every node of it */
+    if (b && b->owned_dsum_walked) return false;
     const Expr *fin = e->as.let_.bindings[i].init;
     while (fin && fin->kind == EX_ASCRIBE) fin = fin->as.ascribe_.inner;
     if (!emit_init_owns_fresh_sum(ctx, fin)) return false;
@@ -8101,11 +8103,46 @@ static void emit_boxed_struct_payload_free(EmitCtx *ctx, Buf *body,
 int elab_owned_glue_count(void);
 const Type *elab_owned_glue_type(int i);
 bool elab_owned_glue_struct_field(int i, uint32_t fi, int64_t *desc);
+bool elab_owned_glue_is_dsum(int i);
+void emit_owned_dsum_type_table(Buf *out, const Type *t);
+/* owned-containers-plan P5/P7: `__tur_owned_sum_glue(id, w, walk)` frees the
+ * deep sum node `w` of the type the glue registry holds at `id` -- each node
+ * and what it holds, by the type's table through stdlib/vec.tur's
+ * tur-owned-sum-walk, which tur-owned-drop-word hands in for kind 6 of a
+ * descriptor (an element that is a node, not a box). */
+static void emit_owned_sum_glue_dispatch(EmitCtx *ctx, Buf *file) {
+    buf_puts(file, "static void __tur_owned_sum_glue(int64_t id, int64_t w, "
+                   "int64_t (*walk)(int64_t, int64_t, int64_t, int64_t)) {\n");
+    bool any = false;
+    for (int i = 0; i < elab_owned_glue_count(); i++) {
+        const Type *t = elab_owned_glue_type(i);
+        if (!t || !elab_owned_glue_is_dsum(i)) continue;
+        if (!any) buf_puts(file, "    switch (id) {\n");
+        any = true;
+        Type rt = emit_resolve_type(ctx, *t);
+        buf_printf(file, "    case %d: (void)walk(", i);
+        emit_owned_dsum_type_table(file, &rt);
+        buf_puts(file, ", w, 0, 0); break;\n");
+    }
+    if (any) buf_puts(file, "    default: break;\n    }\n}\n\n");
+    else buf_puts(file, "    (void)id; (void)w; (void)walk;\n}\n\n");
+}
 void emit_owned_glue_dispatch(EmitCtx *ctx, Buf *file, const char *dropw) {
+    /* (A deep sum's table asks its fields' descriptors, which may register
+     * more glue: ask them all first, so `__tur_owned_glue` has each case.) */
+    for (int i = 0; i < elab_owned_glue_count(); i++) {
+        const Type *t = elab_owned_glue_type(i);
+        if (!t || !elab_owned_glue_is_dsum(i)) continue;
+        Type rt = emit_resolve_type(ctx, *t);
+        Buf scratch; buf_init(&scratch);
+        emit_owned_dsum_type_table(&scratch, &rt);
+        buf_free(&scratch);
+    }
     int n = elab_owned_glue_count();
     buf_puts(file, "static void __tur_owned_glue(int64_t id, int64_t w) {\n");
     if (n == 0) {
         buf_puts(file, "    (void)id; (void)w;\n}\n\n");
+        emit_owned_sum_glue_dispatch(ctx, file);
         return;
     }
     buf_puts(file, "    switch (id) {\n");
@@ -8117,7 +8154,7 @@ void emit_owned_glue_dispatch(EmitCtx *ctx, Buf *file, const char *dropw) {
      * the glue of its own elements as its descriptor is asked for) */
     for (int i = 0; i < elab_owned_glue_count(); i++) {
         const Type *t = elab_owned_glue_type(i);
-        if (!t) continue;
+        if (!t || elab_owned_glue_is_dsum(i)) continue;   /* (__tur_owned_sum_glue) */
         Type rt = emit_resolve_type(ctx, *t);
         const char *cn = emit_type_c_name(ctx, rt);
         buf_printf(file, "    case %d: {\n", i);
@@ -8146,6 +8183,7 @@ void emit_owned_glue_dispatch(EmitCtx *ctx, Buf *file, const char *dropw) {
     ctx->indent = saved_indent;
     g_vsp_free_reap_once = saved_reap;
     buf_puts(file, "    default: break;\n    }\n}\n\n");
+    emit_owned_sum_glue_dispatch(ctx, file);
 }
 
 /* sum-payload-box-leaks-at-match (fix 1): does this match own its scrutinee's
