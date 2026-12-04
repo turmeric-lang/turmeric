@@ -34,6 +34,12 @@ sentence above does not cover them. If you touch this file, check
 `ls docs/reported/` against it -- an index that silently omits a quarter of the
 directory is worse for triage than no index.
 
+## Found probing owned-containers-plan P5 with a memoizer (filed 2026-12-04)
+
+| Report | Severity | One line |
+| --- | --- | --- |
+| [match-constructor-patterns-on-int-scrutinee-accepted](match-constructor-patterns-on-int-scrutinee-accepted.md) | high (SIGSEGV, no diagnostic) | `(match 5 (Some v) v (None) -1)` passes `tur check`: `elab_match` retypes any non-ADT scrutinee to the first constructor's ADT, a leniency meant for a defaulted `int` parameter that cannot tell one from a real `int`. A memoizer matching `(mutmap-get ...)` (which returns `V`) as an `Option` segfaults on its first hit, flag on or off. Fix directions in the report |
+
 ## Found executing owned-containers-plan P5, a builder that hands its struct back (filed 2026-12-04)
 
 | Report | Severity | One line |
