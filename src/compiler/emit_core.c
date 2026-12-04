@@ -5303,6 +5303,21 @@ bool drop_glue_moved_by_return(const Binding *root, const Expr *ret) {
     return false;
 }
 
+bool drop_glue_handed_by_return(const Expr *d, const Expr *ret) {
+    if (!d || d->kind != EX_DEFER || !d->as.defer_.owned_container_drop || !ret ||
+        ret->kind != EX_RETURN || ret->as.return_.n_owned_hands == 0)
+        return false;
+    /* `(vec-free-o v bits)`, `(mutmap-free-o v bits)`, `(map-free v)`. */
+    const Expr *b = d->as.defer_.body;
+    if (!b || b->kind != EX_CALL || b->as.call_.n_args == 0) return false;
+    const Expr *arg = b->as.call_.args[0];
+    while (arg && arg->kind == EX_ASCRIBE) arg = arg->as.ascribe_.inner;
+    if (!arg || arg->kind != EX_VAR) return false;
+    for (uint32_t i = 0; i < ret->as.return_.n_owned_hands; i++)
+        if (ret->as.return_.owned_hands[i] == arg->as.var.binding) return true;
+    return false;
+}
+
 /* The binding an injected drop discharges: the root local of `(drop! x)`,
  * `(rc/drop x)`, `(drop! (.f o))` or a Drop-method call on `x`. */
 static const Binding *emit_drop_glue_root(const Expr *d) {
@@ -5546,6 +5561,7 @@ static void emit_frame_run_pending_drops_inner(EmitCtx *ctx, Buf *body, const Ex
                 const Expr *d = emit_defer_body(ctx, g_frame_drops[i].items[j]);
                 if (!d) continue;
                 if (drop_glue_moved_by_return(emit_drop_glue_root(d), ret)) continue;
+                if (drop_glue_handed_by_return(g_frame_drops[i].items[j], ret)) continue;
                 emit_stmt(ctx, body, d);
             }
         }

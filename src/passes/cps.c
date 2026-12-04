@@ -2582,6 +2582,8 @@ static Expr *cps_mark_expr(Arena *a, Expr *e) {
             out->as.return_.n_moved = e->as.return_.n_moved;
             out->as.return_.owned = e->as.return_.owned;
             out->as.return_.n_owned = e->as.return_.n_owned;
+            out->as.return_.owned_hands = e->as.return_.owned_hands;
+            out->as.return_.n_owned_hands = e->as.return_.n_owned_hands;
             if (e->as.return_.n_owed > 0) {
                 uint32_t n = e->as.return_.n_owed;
                 Expr **owed = (Expr **)arena_alloc(a, n * sizeof(Expr *));

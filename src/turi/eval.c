@@ -10754,7 +10754,8 @@ static void do_register_unreached_drops(TuriEnv *env, const DriveCont *f) {
     for (uint32_t j = k; j < n; j++) {
         const Expr *d = de->as.do_.items[j];
         const Binding *root = drop_glue_defer_root(d);
-        if (on_return ? drop_glue_moved_by_return(root, env->return_node)
+        if (on_return ? (drop_glue_moved_by_return(root, env->return_node) ||
+                         drop_glue_handed_by_return(d, env->return_node))
                       : !drop_glue_runs_on_panic(de, d))
             continue;
         const Expr *dbody = d->as.defer_.body;

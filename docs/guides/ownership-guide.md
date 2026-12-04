@@ -217,7 +217,9 @@ so far:
   once; any other way it leaves (an alias handed out, a store) keeps the old
   behaviour. The constructor may also be a struct of containers inside the
   sum, `(Ok (Parsed out n))`, and a `match` on the caller's side then frees
-  the struct's containers when its arms are done.
+  the struct's containers when its arms are done. An early `return` may hand
+  the local over the same way, `(when found (return (Some out)))`: that exit
+  gives `out` to the function's value, and every other path still drops it.
 - **A `match` arm may take a container out of a fresh sum.** An arm whose
   value is a container it binds -- `(Some v) v`, or a field of a struct it
   binds, `(Ok p) (.toks p)` -- hands that container to the match's value,

@@ -2304,6 +2304,13 @@ struct Expr {
              * this `return` is told to release it (elab_returns_release). */
             struct Binding **owned;
             uint32_t n_owned;
+            /* owned-containers-plan P5: the container locals this `return`'s
+             * value takes over from their `let` (ov_ret_hands, elab_owned.c):
+             * the local's scope drop does not run on this exit
+             * (drop_glue_handed_by_return), and the function's freshness reads
+             * them as handed over. */
+            struct Binding **owned_hands;
+            uint32_t n_owned_hands;
         } return_;
         /* Phase 5 */
         struct { Expr *expr; }        ref_;    /* (ref expr) - inner expression */

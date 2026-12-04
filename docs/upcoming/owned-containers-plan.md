@@ -2285,13 +2285,30 @@ Each phase lands with a leak-checked fixture for what it frees and an
        so that a multi-shot resume cannot build two envs over one cell); a
        caller that performs does not free a factory's closure, flag off as
        on; and the interpreter frees no closure env, so not what it holds.
+     - *An early `return` that hands a container local over*
+       (2026-12-04). `(when found (return (Some out)))` kept `out` from every
+       drop: the walk read the `return` as an escape, and the pending drop a
+       `return` runs is skipped only for a drop whose root the emitter reads
+       (`drop_glue_moved_by_return`), which a container's two-argument free
+       is not. Now a `return` whose value is the local, or a constructor
+       holding it once -- directly, or as a field of a struct of containers
+       it builds, `(return (Some (Found out n)))` -- hands it to the
+       function's value (`ov_ret_hands`). The `let` keeps its scope drop for
+       every other path; the `return` records the local
+       (`return_.owned_hands`), and that exit skips the drop, compiled and
+       interpreted alike (`drop_glue_handed_by_return`). It works beside a
+       one-arm hand-off too (`ov_cond_handoff`, `ov_let_leaves_fresh`). A
+       function returning an optional container or a carrier sum may now
+       have `return`s, each fresh or such a hand-off, and still be fresh to
+       its caller, which drops what it gets back. A lambda's `return` hands
+       nothing of the scope around it, and a local whose scope lend is still
+       tentative (a callee not yet checked) keeps the old behaviour. Fixture
+       `owned-early-return-handoff` (1168 B leaked flag off, 0 on).
      Still open: a nested `let` with other forms before it in the outer
      body, `(let [s (make)] (log 1) (let [t (add s 1)] ...))`, leaks as
-     before. So does a hand-off by an early `return`, `(when found
-     (return (Some out)))` (the pending drop a `return` runs is skipped only
-     for a drop whose root the emitter reads, `drop_glue_moved_by_return`,
-     and a container's two-argument free is not one), and a payload a callee
-     returns, `(vec-len (unwrap (maybe 5)))`. A move out of a
+     before. So does a payload a callee returns, `(vec-len (unwrap (maybe
+     5)))`, and a container local of a generic function whose element type
+     is its type variable. A move out of a
      `match` binder makes the binder moved, so `(do (vec-push! kept (.toks
      p)) (.n p))` is a TUR-E0005 (read `.n` first). A move under an `if` in
      the arm, or out of a `let` local's binder, refuses the scrutinee's drop:
@@ -2300,7 +2317,8 @@ Each phase lands with a leak-checked fixture for what it frees and an
      `owned-struct-handoff`, `owned-struct-world-rebuild`,
      `owned-struct-field-discards`, `owned-struct-rebuild-leftovers`,
      `owned-element-ref-lent`, `owned-mut-container-set`, `owned-mut-struct-set`,
-     `owned-early-return-fresh`, `owned-sum-container-local`,
+     `owned-early-return-fresh`, `owned-early-return-handoff`,
+     `owned-sum-container-local`,
      `owned-sum-container-closures`, `owned-nested-let-handoff`,
      `owned-cond-handoff`, `owned-result-struct-handoff`,
      `owned-struct-param-fields`, `owned-match-take`,

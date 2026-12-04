@@ -615,8 +615,19 @@ typedef struct {
     /* P5: the lambda whose env takes the handle (ov_env_takes), taken as
      * given while the uses before it are walked. */
     const Expr    *env_lam;
+    /* P5: the early-return hand-off -- `(when found (return (Some v)))`.
+     * A `return` whose value is the handle, or a constructor holding it
+     * once, hands it to the function's value (ov_ret_hands); the scope drop
+     * is skipped on that path (return_.moved) and runs on every other.
+     * The returns go to `rets`. */
+    bool           ret_hand;
+    Expr          *rets[8];
+    uint32_t       n_rets;
 } OvWalk;
 static bool g_ov_ret_free;
+/* ov_scope_ok_sets: take early-return hand-offs, into this (NULL: not). */
+typedef struct { Expr *rets[8]; uint32_t n; } OvRetHands;
+static OvRetHands *g_ov_ret_hands;
 
 /* P5: may a `^mut` local of container type `t` take a `set!` of a fresh
  * owner?  Its elements must own nothing -- no closure, container, boxed sum
@@ -1030,6 +1041,81 @@ static bool ov_callee_lends_or_returns_arg(const Binding *fb, uint32_t i, const 
 }
 
 static bool ov_ok(OvWalk *w, const Expr *x, bool value_free);
+
+/* P5: does `ret` hand the handle to the function's value -- `(return v)`, or
+ * a constructor holding it once, `(return (Some v))`, whose other arguments
+ * keep nothing of it?  Recorded in w->rets: the scope drop the caller adds is
+ * skipped on that path (return_.moved), and the function's own freshness
+ * reads the return as handing the local over (ov_vret_visit). */
+static const Expr *ov_unhoist_ctor(const Expr *x, const Expr **hoist);
+static const Expr *ov_unhoist_arg(const Expr *hoist, const Expr *a);
+static bool ov_struct_depth1_containers(const AdtDef *sd);
+/* `(Found v n)`: a struct of containers built over the handle, one of its
+ * fields the handle once; its other fields keep nothing of it.  0 no, 1 yes,
+ * -1 it keeps the handle some other way. */
+static int ov_ret_struct_hands(OvWalk *w, const Expr *a) {
+    const Expr *ih = NULL;
+    const Expr *sc = ov_unhoist_ctor(ov_peel(a), &ih);
+    const AdtDef *sd = sc && sc->kind == EX_CALL ? ov_byval_struct(&sc->type) : NULL;
+    if (!sd || sc->as.call_.ctor != sd->ctors[0] || !ov_struct_depth1_containers(sd))
+        return 0;
+    int hit = 0;
+    for (uint32_t fi = 0; fi < sc->as.call_.n_args; fi++) {
+        const Expr *fa = ov_unhoist_arg(ih, sc->as.call_.args[fi]);
+        if (ov_is_v_var(w, fa)) {
+            if (hit) return -1;
+            hit = 1;
+            continue;
+        }
+        if (!ov_ok(w, fa, false)) return -1;
+    }
+    return hit;
+}
+static bool ov_ret_hands(OvWalk *w, const Expr *ret) {
+    if (!w->v || w->sv || w->v_ref || w->n_rets == 8) return false;
+    const Expr *rv = ov_peel(ret->as.return_.value);
+    if (!rv) return false;
+    if (rv->kind != EX_VAR) {
+        const Expr *c = rv, *lt = NULL;
+        if (c->kind == EX_LET && elab_let_is_ctl_hoist(c)) {
+            lt = c;
+            c = ov_peel(c->as.let_.body);
+        }
+        if (!c || c->kind != EX_CALL || !c->as.call_.ctor) return false;
+        uint32_t n = lt ? lt->as.let_.n : c->as.call_.n_args;
+        bool hit = false;
+        for (uint32_t i = 0; i < n; i++) {
+            const Expr *a = lt ? lt->as.let_.bindings[i].init : c->as.call_.args[i];
+            int sh = ov_is_v_var(w, a) ? 1 : ov_ret_struct_hands(w, a);
+            if (sh < 0) return false;
+            if (sh) {
+                if (hit) return false;   /* two owners of one container */
+                hit = true;
+                continue;
+            }
+            if (!ov_ok(w, a, false)) return false;
+        }
+        if (!hit) return false;
+        for (uint32_t i = 0; lt && i < c->as.call_.n_args; i++)
+            if (!ov_ok(w, c->as.call_.args[i], false)) return false;
+    } else if (!ov_is_v_var(w, rv)) {
+        return false;
+    }
+    w->rets[w->n_rets++] = (Expr *)ret;
+    return true;
+}
+
+/* Record on `ret` that its value takes `v` over (return_.owned_hands). */
+static void ov_ret_note_hand(Elab *e, Expr *ret, Binding *v) {
+    uint32_t n = ret->as.return_.n_owned_hands;
+    for (uint32_t i = 0; i < n; i++)
+        if (ret->as.return_.owned_hands[i] == v) return;
+    Binding **hs = (Binding **)arena_alloc(e->arena, (n + 1) * sizeof(Binding *));
+    if (n) memcpy(hs, ret->as.return_.owned_hands, n * sizeof(Binding *));
+    hs[n] = v;
+    ret->as.return_.owned_hands = hs;
+    ret->as.return_.n_owned_hands = n + 1;
+}
 static uint32_t ov_do_value_items(const Expr *d);
 static const Expr *ov_arg_hoist_call(const Expr *x);
 static bool ov_ctor_lends(OvWalk *w, const Expr *a, bool *found, int depth);
@@ -1219,15 +1305,17 @@ static bool ov_lam_lends(OvWalk *w, const Expr *lam) {
         hit = true;
     }
     if (!hit) return false;
-    bool rf = w->ret_free, ms = w->mut_set_ok, sf = w->saw_free;
+    bool rf = w->ret_free, ms = w->mut_set_ok, sf = w->saw_free, rh = w->ret_hand;
     uint32_t na = w->n_alias;
     w->ret_free = false;
+    w->ret_hand = false;   /* a lambda's `return` leaves the lambda */
     w->mut_set_ok = false;
     w->saw_free = false;
     bool ok = ov_ok(w, c->fn->body, /*value_free=*/false);
     /* An explicit free in the body would run once per call. */
     if (w->saw_free) ok = false;
     w->ret_free = rf;
+    w->ret_hand = rh;
     w->mut_set_ok = ms;
     w->saw_free = sf;
     w->n_alias = na;
@@ -1523,6 +1611,7 @@ static bool ov_ok(OvWalk *w, const Expr *x, bool value_free) {
             const Expr *rv = ov_peel(x->as.return_.value);
             if (w->ret_free && w->v && rv && rv->kind == EX_VAR && rv->as.var.binding == w->v)
                 return true;
+            if (w->ret_hand && ov_ret_hands(w, x)) return true;
             return ov_ok(w, x->as.return_.value, false);
         }
         case EX_DEFER:
@@ -1705,9 +1794,14 @@ static bool ov_scope_ok_sets(const Binding *v, const Expr *const *later, uint32_
     w.v = v;
     w.mut_set_ok = ov_mut_set_type(v);
     w.ret_free = g_ov_ret_free;
+    w.ret_hand = g_ov_ret_hands != NULL;
     bool ok = ov_scope_walk(&w, later, n_later, body, body_value_free, saw_free);
     if (n_sets) *n_sets = ok ? w.n_sets : 0;
     if (ok && sets) memcpy(sets, w.sets, w.n_sets * sizeof(Expr *));
+    if (g_ov_ret_hands) {
+        g_ov_ret_hands->n = ok ? w.n_rets : 0;
+        if (ok) memcpy(g_ov_ret_hands->rets, w.rets, w.n_rets * sizeof(Expr *));
+    }
     return ok;
 }
 
@@ -1935,10 +2029,16 @@ static int ov_arm_value_fresh(const MatchArm *arm, const Expr *y, int depth) {
     return ov_fresh(y, depth) ? 1 : 0;
 }
 
+/* P5: the `return` whose value ov_fresh is reading: the locals it takes
+ * over (return_.owned_hands) are fresh there. */
+static const Expr *g_ov_fresh_ret;
 static bool ov_fresh(const Expr *x, int depth) {
     if (!x || depth > 32) return false;
     x = ov_peel(x);
     if (!x) return false;
+    if (g_ov_fresh_ret && x->kind == EX_VAR)
+        for (uint32_t i = 0; i < g_ov_fresh_ret->as.return_.n_owned_hands; i++)
+            if (g_ov_fresh_ret->as.return_.owned_hands[i] == x->as.var.binding) return true;
     switch (x->kind) {
         case EX_CALL: {
             if (x->as.call_.fn_expr || x->as.call_.ctor) return false;
@@ -2491,12 +2591,43 @@ static bool ov_local_returned_fresh(const Expr *root, const Expr *rv) {
 typedef struct { const Expr *root; bool ok; } OvVr;
 static bool ov_vret_visit(const Expr *c, void *ud) {
     OvVr *u = (OvVr *)ud;
-    if (c->kind == EX_RETURN && !ov_fresh(c->as.return_.value, 0) &&
-        !ov_local_returned_fresh(u->root, c->as.return_.value)) {
-        u->ok = false;
-        return true;
+    if (c->kind == EX_RETURN) {
+        g_ov_fresh_ret = c;
+        bool f = ov_fresh(c->as.return_.value, 0);
+        g_ov_fresh_ret = NULL;
+        if (!f && !ov_local_returned_fresh(u->root, c->as.return_.value)) {
+            u->ok = false;
+            return true;
+        }
     }
     return cps_visit_children(c, ov_vret_visit, ud);
+}
+
+/* P5: is every `return` in `body` (outside the lambdas it writes) an
+ * optional container (`optc`) or carrier sum nothing else holds -- fresh,
+ * or a constructor over the locals it takes over (ov_ret_hands)? */
+typedef struct { bool optc; bool ok; } OvRetSum;
+static bool ov_optc_fresh(const Expr *x, int d);
+static bool ov_csum_fresh(const Expr *x, int d);
+static bool ov_ret_sum_visit(const Expr *c, void *ud) {
+    OvRetSum *u = (OvRetSum *)ud;
+    if (c->kind == EX_FN || c->kind == EX_FN_DEF || c->kind == EX_CLOSURE) return false;
+    if (c->kind == EX_RETURN) {
+        g_ov_fresh_ret = c;
+        bool f = u->optc ? ov_optc_fresh(c->as.return_.value, 0)
+                         : ov_csum_fresh(c->as.return_.value, 0);
+        g_ov_fresh_ret = NULL;
+        if (!f) {
+            u->ok = false;
+            return true;
+        }
+    }
+    return cps_visit_children(c, ov_ret_sum_visit, ud);
+}
+static bool ov_rets_sum_fresh(const Expr *body, bool optc) {
+    OvRetSum u = { optc, true };
+    (void)ov_ret_sum_visit(body, &u);
+    return u.ok;
 }
 
 static void ov_infer_rebuild(Binding *b, Binding *const *params, uint32_t n_params,
@@ -2837,14 +2968,14 @@ void owned_vec_infer_masks(Binding *b, Binding *const *params, uint32_t n_params
     }
     /* P5: a function that builds the optional container it returns. */
     if (ov_optc_inner(rt, NULL)) {
-        if (!ov_has_return_visit(body, NULL))
+        if (ov_rets_sum_fresh(body, true))
             b->owned_returns_fresh_sum = ov_optc_fresh(body, 0);
     }
     /* P7: a function that builds the glued sum it returns. */
     else if (ov_glued_sum_one_box(rt) && !ov_has_return_visit(body, NULL))
         b->owned_returns_fresh_sum = ov_sum_fresh(body, 0);
     /* P7: a function that builds the carrier sum it returns. */
-    else if (ov_csum_def(rt) && !ov_has_return_visit(body, NULL))
+    else if (ov_csum_def(rt) && ov_rets_sum_fresh(body, false))
         b->owned_returns_fresh_sum = ov_csum_fresh(body, 0);
     /* P7: ...or the deep sum: a greatest fixed point, so a builder that
      * recurses -- `(Cons (vec-new) (build (- n 1)))` -- takes its own calls
@@ -4930,6 +5061,8 @@ static bool ov_cond_handoff(Elab *e, Binding *v, const Expr *const *later, uint3
     memset(&w, 0, sizeof w);
     w.v = v;
     for (uint32_t i = 0; i < h.n_args; i++) w.exempt[w.n_exempt++] = h.args[i];
+    /* An early `return` may hand it over too: no drop is pending there. */
+    w.ret_hand = true;
     OvTentSet tent;
     tent.n = 0;
     g_ov_tent = &tent;
@@ -4937,6 +5070,7 @@ static bool ov_cond_handoff(Elab *e, Binding *v, const Expr *const *later, uint3
     bool ok = ov_scope_walk(&w, later, nl, *bodyp, /*body_value_free=*/false, &freed);
     g_ov_tent = NULL;
     if (!ok || freed || w.n_sets) return false;
+    if (w.n_rets && tent.n) return false;
     Binding *named = ov_drop_name_target(e, v);
     if (!named) return false;
     Expr *calls[16];
@@ -4960,6 +5094,7 @@ static bool ov_cond_handoff(Elab *e, Binding *v, const Expr *const *later, uint3
         for (uint32_t j = 0; j < nl; j++) ov_elem_patch(&ep, (Expr *)later[j]);
         ov_elem_patch(&ep, *bodyp);
     }
+    for (uint32_t i = 0; i < w.n_rets; i++) ov_ret_note_hand(e, w.rets[i], v);
     for (uint32_t k = 0; k < h.n_keep; k++) {
         Expr *dd = ov_drop_defer(e, calls[k], span);
         ov_tent_register(e, dd, &tent);
@@ -5641,8 +5776,13 @@ static Expr *ov_scope_drops(Elab *e, LetBinding *binds, uint32_t n_binds,
         g_ov_tent = &tent;
         Expr *sets[OV_MAX_ALIAS];
         uint32_t n_sets = 0;
+        /* P5: an early `return` may hand it to the function's value. */
+        OvRetHands rh;
+        rh.n = 0;
+        g_ov_ret_hands = moved ? NULL : &rh;
         bool sok = ov_scope_ok_sets(v, later, nl, body, /*body_value_free=*/false, &freed,
                                     sets, &n_sets);
+        g_ov_ret_hands = NULL;
         g_ov_tent = NULL;
         int64_t edesc = ov_elem_desc(&v->type);
         bool mmbox = ov_mm_boxed_vals(&v->type);
@@ -5693,6 +5833,8 @@ static Expr *ov_scope_drops(Elab *e, LetBinding *binds, uint32_t n_binds,
          * that binding (the same type, not moved) and retargeted. */
         Binding *named = ov_drop_name_target(e, v);
         if (!named) continue;
+        /* A `return` that hands it over names `v`; the drop must too. */
+        if (rh.n && (named != v || n_sets || tent.n)) continue;
         Expr *call = ov_drop_call(e, v, NULL, kind, closures, edesc, mmbox, span);
         if (!call) continue;
         if (named != v) {
@@ -5702,6 +5844,7 @@ static Expr *ov_scope_drops(Elab *e, LetBinding *binds, uint32_t n_binds,
         drops[n_drops] = ov_drop_defer(e, call, span);
         ov_tent_register(e, drops[n_drops], &tent);
         n_drops++;
+        for (uint32_t i = 0; i < rh.n; i++) ov_ret_note_hand(e, rh.rets[i], v);
         for (uint32_t i = 0; i < n_sets; i++)
             ov_mut_set_patch(e, sets[i], v, kind, edesc, mmbox);
     }
@@ -9884,10 +10027,12 @@ static bool ov_let_leaves_fresh(const Expr *x, int d, bool optc) {
             if (nl == 64) return false;
             later[nl++] = x->as.let_.bindings[j].init;
         }
-        /* Kept nowhere but the constructors' own arguments. */
+        /* Kept nowhere but the constructors' own arguments (or an early
+         * `return`'s, which hands it over on its own path). */
         OvWalk w;
         memset(&w, 0, sizeof w);
         w.v = lb;
+        w.ret_hand = true;
         for (uint32_t q = k; q < na; q++)
             if (bix[q] == bi) w.exempt[w.n_exempt++] = args[q];
         for (uint32_t q = 0; q < L.n_drops; q++)

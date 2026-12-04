@@ -1,0 +1,99 @@
+;; owned-containers-plan P5 (--enable=owned-containers): an early `return`
+;; that hands a container local to the function's value -- `(when found
+;; (return (Some out)))` -- takes it over on that path; the `let` still drops
+;; it on every other.  The function's value is then fresh, so its caller
+;; drops what it gets back.  Leak-checked.
+(defstruct Found [items : (Vec int) n : int])
+
+;; An optional container, through a `when`.
+(defn find-big [xs : (Vec int) lim : int] : (Option (Vec int))
+  (let [out (:: (vec-new) (Vec int))]
+    (vec-push! out lim)
+    (when (> (vec-len xs) lim) (return (Some out)))
+    (vec-push! out 0)
+    (None)))
+
+;; The container itself, out of a loop.
+(defn first-run [xs : (Vec int) lim : int] : (Vec int)
+  (let [out (:: (vec-new) (Vec int))
+        ^mut i 0]
+    (while (< i (vec-len xs))
+      (do (vec-push! out (vec-get xs i))
+          (when (> (vec-len out) lim) (return out))
+          (set! i (+ i 1))))
+    (vec-new)))
+
+;; A Result, beside a user defer.
+(defn parse [bad : int] : (Result (Vec int) cstr)
+  (defer (println "done"))
+  (let [out (:: (vec-new) (Vec int))]
+    (vec-push! out 7)
+    (when (= bad 0) (return (Ok out)))
+    (vec-push! out 8)
+    (Err "bad")))
+
+;; Under an inner owned local, which the return still drops.
+(defn pick [n : int] : (Option (Vec int))
+  (let [out (:: (vec-new) (Vec int))]
+    (vec-push! out n)
+    (let [tmp (:: (vec-new) (Vec int))]
+      (vec-push! tmp 1)
+      (vec-push! tmp 2)
+      (when (> n (vec-len tmp)) (return (Some out)))
+      (println (vec-len tmp)))
+    (None)))
+
+;; A Vec of closures.
+(defn mk [n : int] : (Option (Vec (fn [int] int)))
+  (let [out (:: (vec-new) (Vec (fn [int] int)))]
+    (vec-push! out (fn [x : int] : int (+ x n)))
+    (when (> n 2) (return (Some out)))
+    (vec-push! out (fn [x : int] : int (* x n)))
+    (None)))
+
+;; A struct of containers built in the return.
+(defn find-found [n : int] : (Option Found)
+  (let [out (:: (vec-new) (Vec int))]
+    (vec-push! out n)
+    (when (> n 2) (return (Some (Found out n))))
+    (None)))
+
+;; From a match arm, beside a return that hands nothing over.
+(defn look [k : int] : (Option (Vec int))
+  (let [out (:: (vec-new) (Vec int))]
+    (vec-push! out k)
+    (match (if (> k 3) (:: (Some k) (Option int)) (:: (None) (Option int)))
+      (Some j) (when (> j 4) (return (Some out)))
+      (None)   (when (< k 0) (return (None))))
+    (println (vec-len out))
+    (None)))
+
+;; Beside a one-arm hand-off in the value.
+(defn parse2 [k : int] : (Result (Vec int) cstr)
+  (let [out (:: (vec-new) (Vec int))]
+    (vec-push! out k)
+    (when (> k 10) (return (Ok out)))
+    (vec-push! out 0)
+    (if (< k 0) (Err "neg") (Ok out))))
+
+(defn main [] : int
+  (let [xs (vec-of 1 2 3 4)]
+    (println (match (find-big xs 1) (Some v) (vec-len v) (None) -1))
+    (println (match (find-big xs 5) (Some v) (vec-len v) (None) -1))
+    (println (vec-len (first-run xs 1)))
+    (println (vec-len (first-run xs 9))))
+  (println (match (parse 0) (Ok v) (vec-len v) (Err e) -1))
+  (println (match (parse 1) (Ok v) (vec-len v) (Err e) -1))
+  (println (match (pick 5) (Some v) (vec-len v) (None) -1))
+  (println (match (pick 1) (Some v) (vec-len v) (None) -1))
+  (println (match (mk 5) (Some v) ((vec-get v 0) 1) (None) -1))
+  (println (match (mk 1) (Some v) ((vec-get v 0) 1) (None) -1))
+  (println (match (find-found 5) (Some f) (+ (vec-len (.items f)) (.n f)) (None) -1))
+  (println (match (find-found 1) (Some f) (vec-len (.items f)) (None) -1))
+  (println (match (look 5) (Some v) (vec-len v) (None) -1))
+  (println (match (look 4) (Some v) (vec-len v) (None) -1))
+  (println (match (look -1) (Some v) (vec-len v) (None) -1))
+  (println (match (parse2 11) (Ok v) (vec-len v) (Err e) -1))
+  (println (match (parse2 5) (Ok v) (vec-len v) (Err e) -1))
+  (println (match (parse2 -5) (Ok v) (vec-len v) (Err e) -1))
+  0)
