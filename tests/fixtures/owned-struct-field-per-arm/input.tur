@@ -1,0 +1,93 @@
+;; owned-containers P5: a struct local whose `let` value hands out a
+;; different container on each arm -- `(if c (.ys (.inn o)) (.tag o))`.  No
+;; scope-exit drop serves both arms, so each arm that does not hand a
+;; container on drops it after its own value, and the caller owns what the
+;; value hands it.  All of these leaked every container of the struct.
+(defstruct Inner [ys : (Vec int)])
+(defstruct Outer [inn : Inner tag : (Vec int) zs : (Vec int)])
+(defstruct H [xs : (Vec int) tag : (Vec int)])
+(defstruct F [fs : (Vec (fn [] int)) gs : (Vec (fn [] int))])
+(defstruct M [m : (MutableMap int int) xs : (Vec int)])
+
+(defn ^borrow xs-of [h : H] : (Vec int) (.xs h))
+
+;; a part's container on one arm, a field on another, a third field and a
+;; fresh value on the rest
+(defn pick-match [k : int] : (Vec int)
+  (let [o (Outer (Inner (vec-of 1 2)) (vec-of 3) (vec-of 4 5 6))]
+    (match k
+      0 (.ys (.inn o))
+      1 (.tag o)
+      2 (.zs o)
+      _ (vec-of 7 8 9 10))))
+
+;; nested `if`s, a `do` on an arm, one field on two leaves
+(defn pick-nested [a : bool b : bool] : (Vec int)
+  (let [o (H (vec-of 1 2) (vec-of 3))]
+    (if a
+      (do (println (vec-len (.tag o))) (.xs o))
+      (if b (.tag o) (.xs o)))))
+
+;; the struct from a builder call
+(defn mk [] : H (H (vec-of 1 2) (vec-of 3)))
+(defn pick-built [c : bool] : (Vec int)
+  (let [o (mk)]
+    (if c (.xs o) (.tag o))))
+
+;; closures as elements: each arm's drop frees the other Vec's closures
+(defn pick-fns [c : bool k : int] : (Vec (fn [] int))
+  (let [o (F (vec-of (fn [] k) (fn [] (+ k 1))) (vec-of (fn [] (* k 10))))]
+    (if c (.fs o) (.gs o))))
+
+;; a getter on one arm, the whole thing an inner `let` of one function
+(defn grow [c : bool] : int
+  (let [v (let [o (H (vec-of 1 2) (vec-of 3))]
+            (if c (xs-of o) (.tag o)))]
+    (vec-push! v 4)
+    (vec-len v)))
+
+;; a MutableMap field beside the handed Vec
+(defn pick-map [c : bool] : (Vec int)
+  (let [o (M (mutmap-new) (vec-of 1 2))]
+    (mutmap-set! (.m o) 1 1 2)
+    (if c (.xs o) (vec-of (mutmap-len (.m o)) 9 9))))
+
+;; the other arm reads the handed container before its drop
+(defn pick-read [c : bool] : (Vec int)
+  (let [o (H (vec-of 1 2) (vec-of 3))]
+    (if c (.xs o) (vec-of (vec-get (.xs o) 1) (vec-get (.tag o) 0)))))
+
+;; two struct locals, each handing one field on one arm
+(defn pick-two [c : bool] : (Vec int)
+  (let [o (H (vec-of 1 2) (vec-of 3))
+        p (H (vec-of 4 5 6) (vec-of 7 8 9 10))]
+    (if c (.xs o) (.tag p))))
+
+(defn main [] : int
+  (let [^mut i 0
+        ^mut a 0
+        ^mut b 0
+        ^mut c 0
+        ^mut d 0
+        ^mut e 0
+        ^mut f 0
+        ^mut g 0]
+    (while (< i 12)
+      (let [v (pick-match (mod i 4))] (set! a (+ a (vec-len v))))
+      (let [v (pick-nested (< i 3) (= (mod i 2) 0))] (set! b (+ b (vec-len v))))
+      (let [v (pick-built (< i 3))]
+        (vec-push! v 9)
+        (set! c (+ c (vec-len v))))
+      (let [v (pick-fns (< i 6) i)] (set! d (+ d ((vec-get v 0)))))
+      (set! e (+ e (grow (< i 6))))
+      (let [v (pick-map (< i 6))] (set! f (+ f (vec-len v))))
+      (let [v (pick-read (< i 6))] (set! g (+ g (vec-get v 1) (vec-len (pick-two (< i 6))))))
+      (set! i (+ i 1)))
+    (println a)
+    (println b)
+    (println c)
+    (println d)
+    (println e)
+    (println f)
+    (println g))
+  0)

@@ -3304,7 +3304,80 @@ Each phase lands with a leak-checked fixture for what it frees and an
        `errors/owned-container-lent-across-handler`,
        `errors/owned-read-lent-across-handler`,
        `errors/owned-read-held-across-handler` (the last three use after
-       free at bcdaf44b).
+       free at bcdaf44b). The interpreter missed the first refusal at
+       c108ae93: it patches nothing and has no `-o` twins, so the lambda's
+       `vec-set!` (the macro's `vec-set-o!`, element word 0) counted as a
+       discard that frees nothing. It now records the env take
+       (`ov_env_takes` marks the local and stops there) and counts that
+       lambda's discard on the local the way the compiled body's patch
+       frees it (`ov_interp_env_discard`), so the refusal holds on every
+       engine.
+     - **A struct local that hands a different container on each arm**
+       (2026-12-04, P5). `(let [o (Outer (Inner (vec-of 1 2)) (vec-of 3))]
+       (if c (.ys (.inn o)) (.tag o)))` leaked both Vecs: no scope-exit
+       drop can serve an arm that hands `tag` on and one that hands
+       `inn.ys`, so neither was dropped, and the caller did not own the
+       value. Each struct container the value hands on some leaves and not
+       others is now dropped after the value of each leaf that does not
+       (`ov_sv_cond_handoff`, the struct form of `ov_cond_handoff`), a field
+       or a nested part's container alike, and a leaf that is such a
+       container of a struct local the `let` owns fresh -- the rest of the
+       `let` lending it -- is fresh (`ov_let_leaves_yield_fresh`), so the
+       caller frees it. A `match` arm, a `^borrow` getter, closures and
+       MutableMaps as fields, and two struct locals in one `let` work the
+       same (an early `return` too: the next item). Fixture
+       `owned-struct-field-per-arm` (11728 B in 424 allocations leaked at
+       c108ae93).
+     - **A field read handed on through a name or an identity call**
+       (2026-12-04, P5). `(let [o (H (vec-of 1) (vec-of 3)) t (.tag o)] t)`,
+       `(idv (.tag o))` with `(defn idv [v : (Vec int)] : (Vec int) v)`, and
+       the same for a nested part, `(let [.. i (.inn o)] i)` or
+       `(idi (.inn o))`, freed the struct's other containers but left the
+       caller holding what it was handed as a borrow, so that leaked: the
+       freshness checks (`ov_let_yields_fresh`, `ov_let_yields_part`) asked
+       whether the `let`'s value was the read itself. They look through a
+       last binding that only names the read, and a one-argument identity
+       function, now, and walk the rest of the `let` against the read in
+       place of the name -- after the scope's drop glue, and after
+       statements, `(do (vec-push! (.tag o) k) (println (vec-len t)) t)`,
+       that only lend the name (`ov_stmts_alias_value` walks them over it
+       as a local; a statement that keeps it is refused or leaves the value
+       unowned, as before). Such a binding as one leaf of an `if` or a
+       `match` -- `(let [o .. u (.xs o)] (if c u (.tag o)))`, `(idv u)`, a
+       nested part's `y (.ys (.inn o))` -- is that field's leaf in the
+       per-leaf hand-off (`ov_sv_hand_leaves`, `ov_let_leaves_yield_fresh`).
+       Open, a leak without a use-after-free: the binding captured by a
+       lambda in the scope. Fixture `owned-field-read-through-alias` (9912
+       B in 354 allocations leaked at c108ae93).
+     - **An early `return` of a struct local's container** (2026-12-04,
+       P5). `(let [o (H (vec-of 1 2) (vec-of 3))] (when d (return (.tag
+       o))) (.xs o))` dropped nothing: the field walk takes a `return` of
+       the field for an escape, and no scope-exit drop serves a path that
+       hands a container on and one that does not. The conditional
+       hand-off (`ov_sv_cond_handoff`) now takes the `return`s under the
+       scope as paths too (`ov_sv_rets_visit`): one whose value is the
+       container -- through other locals' drops and typed identities --
+       hands it on, and any other drops it as it leaves, `(do DROP X)` as
+       for a container local (`ov_ret_drops`). The function's value is
+       fresh through such a `return` when the struct holds the container
+       fresh and the rest of the `let` lends it
+       (`ov_field_returned_fresh`, beside `ov_local_returned_fresh`); the
+       freshness walks take the drops the hand-off placed as given
+       (`OvWalk.sv_own_drops`), as such a path never yields the container.
+       A nested part's container, a `match` arm and two `return`s of it
+       work the same, and so does a `let` binding that names the field,
+       `(let [o .. t (.tag o)] (when d (return t)) ..)`, returned
+       (`ov_sv_rets_aliases`) or as the value beside a `return` of another
+       field (the hand-off's leaves see the binding too, and
+       `ov_stmts_alias_value` looks through the drop a leaf was trailed
+       with). The same field handed on by a `return` and by the value --
+       `(when d (return (.tag o))) (.tag o)` -- is fresh on both: the
+       freshness walks exempt the `return`s that hand their own container on
+       (`ov_sv_exempt_hand_rets`). Open, leaks without a use-after-free: a
+       `^mut` binding of the field returned, and a field returned out of a
+       struct rebuilt over the alias, `(return (.xs (H t (vec-of 4))))`.
+       Fixture `owned-struct-field-early-return` (8120 B in 290
+       allocations leaked at c108ae93).
      - **Cycles under the interpreter** (2026-12-04). The owned facts of a
        function that calls one defined after it are inferred again once that
        one's are (`elab_owned_reinfer_forward`); that second pass was off
