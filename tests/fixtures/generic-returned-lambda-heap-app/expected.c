@@ -638,6 +638,7 @@ TUR_RT_API void tur_region_each_used_all(void (*cb)(const void *p, size_t n, voi
 #define TUR_REGION_NOTE_WORDS(p, n) tur_region_note_escape_words((const void *)(p), (size_t)(n))
 #define TUR_REGION_DEPTH() tur_region_depth()
 #define TUR_REGION_RETIRE_TO(d) do { if (tur_region_depth() > (d)) tur_region_pop((d) + 1); } while (0)
+#define TUR_REGION_FREE(p) tur_region_free((void *)(p))
 static int64_t tur_opt_value_checked(int64_t __o) __attribute__((unused));
 static int64_t tur_opt_value_checked(int64_t __o) {
     tur_option_t *__p = (tur_option_t *)(intptr_t)__o;
@@ -9442,7 +9443,7 @@ static int64_t tur_hyowned_hysum_hywalk(int64_t tab, int64_t w, int64_t keep, in
                   int64_t v = *(int64_t *)(node + p[2 + 3 * j]), code = p[3 + 3 * j];
                   if (!v) continue;
                   if (code > 0) (void)tur_hyowned_hydrop_hyword(v, code);
-                  else if (code == -2) tur_region_free((void *)(intptr_t)v);
+                  else if (code == -2) TUR_REGION_FREE((void *)(intptr_t)v);
                   else if (code == -6) (void)tur_hyowned_hysum_hywalk(p[4 + 3 * j], v, 0, 0);
                   else if (code == -5) {
                       if (next) (void)tur_hyowned_hysum_hywalk(tab, next, keep, 0);
@@ -9453,7 +9454,7 @@ static int64_t tur_hyowned_hysum_hywalk(int64_t tab, int64_t w, int64_t keep, in
           }
           p += 2 + 3 * m;
       }
-      tur_region_free(node);
+      TUR_REGION_FREE(node);
       w = next;
   }
   return 0;
@@ -9461,12 +9462,12 @@ static int64_t tur_hyowned_hysum_hywalk(int64_t tab, int64_t w, int64_t keep, in
 }
 
 static void tur_hyowned_hybox_hyrelease(int64_t w) {
-        if (w) tur_region_free((void *)(intptr_t)w);
+        if (w) TUR_REGION_FREE((void *)(intptr_t)w);
   
 }
 
 static void tur_hyowned_hynode_hyrelease(int64_t x) {
-        if (x) tur_region_free((void *)(intptr_t)x);
+        if (x) TUR_REGION_FREE((void *)(intptr_t)x);
   
 }
 

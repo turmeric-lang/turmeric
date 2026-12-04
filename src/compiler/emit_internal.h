@@ -1003,6 +1003,9 @@ static inline bool emit_match_in_tail(const EmitCtx *ctx, const Expr *e) {
 enum { EMIT_OWN_NONE = 0, EMIT_OWN_SHALLOW, EMIT_OWN_DEEP };
 const struct AdtDef *emit_own_adt_of(Type t);
 bool emit_own_binding_owned(EmitCtx *ctx, const Binding *b);
+/* owned-containers: a deep sum parameter the owned analysis lends -- its
+ * callers walk it, so the own pass leaves it lent (elab_owned.c). */
+bool elab_owned_param_lent_dsum(const Binding *fb, uint32_t i, const Type *t);
 
 /* The letrec closure knot, for the CPS emitter (emit_expr.c, letrec_knot_begin). */
 void emit_letrec_knot_begin(EmitCtx *ctx, const Expr *e, LetrecKnot *save);

@@ -2727,12 +2727,40 @@ Each phase lands with a leak-checked fixture for what it frees and an
          place's walk reaches the Vec's nodes).
        Still open: a persistent Map of nodes (its HAMT frees values by
        descriptor in host C, which knows no kind 6) stays unowned and
-       leaks as before; a deep sum local handed by value to a function
-       that only reads it (not `^borrow`) is moved, so it leaks; a generic
-       deep sum is not an element. Fixtures `owned-deep-sum-locals`,
-       `owned-deep-sum-vec-nodes` (both leak-checked; the interpreter prints
-       the same), `errors/owned-deep-sum-node-read-pushed`,
+       leaks as before; a generic deep sum is not an element; a match arm
+       that hands out a sub-spine of a deep sum local, `(Cons v r) r`,
+       leaves the local undropped (no take hand-off for a deep sum yet).
+       Fixtures `owned-deep-sum-locals`, `owned-deep-sum-vec-nodes` (both
+       leak-checked; the interpreter prints the same),
+       `errors/owned-deep-sum-node-read-pushed`,
        `errors/owned-deep-sum-node-read-kept`.
+     - **A sum local handed by value to a function that only reads it**
+       (2026-12-04). A sum is move-only, so `(let [s (Circ (vec-of 1 2))]
+       (area s))` -- `area` taking `s : Sh`, not `^borrow` -- read `s` as
+       moved, and the optional-container, carrier-sum and deep-sum local
+       drops all stepped back on a moved local: the local leaked whole. The
+       walk already admits only the lends (`ov_callee_lends_arg`, a real move
+       fails it), so those drops no longer refuse a moved local, and the
+       drop's own reference to it is the scope's, not a use after the move.
+       A deep sum needed one thing more: the base's own pass
+       (`emit_core.c` own_compute) read the callee's parameter as consumed
+       -- every caller passes an owned value -- and its match freed the
+       sub-spines it did not hand on (`emit_own_arm_discharges`). The
+       fresh-argument hoist already walked a deep sum handed to such a
+       callee after the call, so `(+ (total (Cons (vec-of 1 2) (Cons
+       (vec-of 3) (Nil)))) 0)` freed the second node twice
+       (heap-use-after-free, committed one round earlier). A parameter the
+       owned analysis lends is now lent to the own pass too
+       (`elab_owned_param_lent_dsum`), and a deep sum local the walk drops
+       gets no let-match discharge. Fixtures
+       `owned-deep-sum-lent-by-value` and `owned-sum-locals-lent-by-value`
+       (both leak-checked loops: 1.36 MB and 144000 B leaked before).
+       Found beside it: the deep-sum glue made every program's drop word
+       reference `tur-owned-sum-walk`, whose `tur_region_free` a
+       `TUR_REGIONS=0` program does not link (`region-scope-parametric`'s
+       regions-off line went empty). The stdlib's owned helpers now free
+       through `TUR_REGION_FREE`, a preamble macro on both arms (`free` when
+       regions are off), as `TUR_REGION_NOTE` is.
      Still open: a container local of a generic function whose element type
      is its type variable leaks. A drop guarded per specialization (an
      emit-time probe folding to 1 where the element is a scalar or a string)

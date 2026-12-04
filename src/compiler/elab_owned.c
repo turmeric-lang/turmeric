@@ -1105,6 +1105,17 @@ static bool ov_callee_lends_or_returns_arg(const Binding *fb, uint32_t i, const 
            (fb->owned_vec_returns_param_mask & (1u << i)) != 0;
 }
 
+/* P7: a deep sum (ov_dsum_def) parameter `i` of `fb` the owned analysis lends.
+ * A caller walks what it lent after the call -- a local's scope drop, a fresh
+ * argument's hoist -- so the base's own pass (emit_core.c own_compute) must not
+ * read the parameter as consumed: its match would discharge the sub-spines
+ * the caller's walk frees again (heap-use-after-free). */
+bool elab_owned_param_lent_dsum(const Binding *fb, uint32_t i, const Type *t) {
+    if (!g_opt_owned_containers || g_interpret_mode || !fb || !t || i >= 32) return false;
+    if (fb->body_is_inline_c || !ov_dsum_def(t)) return false;
+    return ov_callee_lends_arg(fb, i, t);
+}
+
 static bool ov_ok(OvWalk *w, const Expr *x, bool value_free);
 static int ov_holder_field(OvWalk *w, const Expr *init, const Binding *lb);
 static bool ov_holder_walk(const Binding *t, uint32_t fi, const LetBinding *rest,
@@ -7516,7 +7527,11 @@ static Expr *ov_scope_drops(Elab *e, LetBinding *binds, uint32_t n_binds,
          * by tur-owned-sum-walk, the first one too.) */
         bool dsum_local = !optc_local && !csum_local && ov_dsum_def(&v->type);
         if (optc_local || csum_local || dsum_local) {
-            if ((moved_during_init && moved_during_init[k]) || v->is_moved || v->is_mut)
+            /* (A sum is move-only: handed by value to a function that lends
+             * it, it reads as moved.  The walk below admits only the lends --
+             * and for a deep sum elab_owned_param_lent_dsum keeps the callee
+             * from discharging it.) */
+            if ((moved_during_init && moved_during_init[k]) || v->is_mut)
                 continue;
             if (optc_local  ? !ov_optc_fresh(binds[k].init, 0)
                 : dsum_local ? !ov_dsum_fresh(binds[k].init)
@@ -7556,12 +7571,19 @@ static Expr *ov_scope_drops(Elab *e, LetBinding *binds, uint32_t n_binds,
             bool saved = g_ov_building_drop;
             g_ov_building_drop = true;
             g_ov_csum_free_local = true;
+            /* (A deep sum lent by value reads as moved: the walk's reference
+             * is the scope's own, not a use after the move.) */
+            bool was_moved = named->is_moved;
+            Span moved_at = named->moved_at;
+            named->is_moved = false;
             Expr *call = elab_form(e, optc_local
                                           ? ov_optc_free_named(e, &v->type, v->name->name, span)
                                       : dsum_local
                                           ? ov_dsum_free_named(e, v->name->name, span)
                                           : ov_csum_free_named(e, &v->type, v->name->name, 0,
                                                                span));
+            named->is_moved = was_moved;
+            named->moved_at = moved_at;
             g_ov_csum_free_local = false;
             g_ov_building_drop = saved;
             if (!call) continue;

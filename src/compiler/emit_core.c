@@ -11159,6 +11159,8 @@ static void own_compute(EmitCtx *ctx, const Expr *prog) {
             const Binding *p = fd->params[pi];
             if (external || !p || p->is_borrow || !emit_own_adt_of(p->type)) continue;
             if (fb->nonretain_ptr_param_mask & (1u << pi)) continue;   /* lent */
+            /* (or lent by the owned-containers analysis: its caller walks it) */
+            if (elab_owned_param_lent_dsum(fb, pi, &p->type)) continue;
             f->owned |= (1u << pi);
         }
         f->fresh = fd->body && emit_own_adt_of(fd->body->type);
@@ -11515,6 +11517,8 @@ static bool own_let_match_discharges(EmitCtx *ctx, const FnDef *fd, const Expr *
     if (!xs || xs->is_param || xs->is_global || xs->is_borrow ||
         xs->drops_local_owned)
         return false;
+    /* A deep sum local the owned-containers walk frees whole. */
+    if (xs->owned_dsum_walked) return false;
     if (!emit_own_binding_owned(ctx, xs)) return false;
     if (own_map_get(&g_own_captured, xs, NULL)) return false;
     OwnLetFind lf = { xs, NULL, 0 };

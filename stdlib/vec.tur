@@ -997,7 +997,7 @@
                   int64_t v = *(int64_t *)(node + p[2 + 3 * j]), code = p[3 + 3 * j];
                   if (!v) continue;
                   if (code > 0) (void)__TUR_CNAME_tur-owned-drop-word__(v, code);
-                  else if (code == -2) tur_region_free((void *)(intptr_t)v);
+                  else if (code == -2) TUR_REGION_FREE((void *)(intptr_t)v);
                   else if (code == -6) (void)__TUR_CNAME_tur-owned-sum-walk__(p[4 + 3 * j], v, 0, 0);
                   else if (code == -5) {
                       if (next) (void)__TUR_CNAME_tur-owned-sum-walk__(tab, next, keep, 0);
@@ -1008,7 +1008,7 @@
           }
           p += 2 + 3 * m;
       }
-      tur_region_free(node);
+      TUR_REGION_FREE(node);
       w = next;
   }
   return 0;
@@ -1016,12 +1016,12 @@
 ;;; tur-owned-box-release -- internal (P7): free the box of a boxed struct field a struct place's set! let go of (what was in it is freed by path).
 (defn tur-owned-box-release [w : int] : nil
   ```c
-  if (w) tur_region_free((void *)(intptr_t)w);
+  if (w) TUR_REGION_FREE((void *)(intptr_t)w);
   ```)
 ;;; tur-owned-node-release -- internal (P7): free the node of a carrier sum a sum place's set! let go of (the containers in it are freed first).
 (defn tur-owned-node-release [A] [x : A] : nil
   ```c
-  if (x) tur_region_free((void *)(intptr_t)x);
+  if (x) TUR_REGION_FREE((void *)(intptr_t)x);
   ```)
 ;;; tur-owned-rc-release -- internal (P7): release the count an rc handle field held, which a struct place's set! let go of.
 (defn tur-owned-rc-release [w : int] : nil

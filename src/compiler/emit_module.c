@@ -13312,7 +13312,10 @@ static void emit_closure_fat_runtime(Buf *out, bool guarded) {
      * tests/run-regions-seam.sh's canary greps for.  The WORDS form is for a
      * by-value aggregate (every aligned word is a possible erased pointer).
      * The macro names are upper-case on purpose: the canary matches
-     * `tur_region_` and must keep matching the off arm as clean. */
+     * `tur_region_` and must keep matching the off arm as clean.
+     * TUR_REGION_FREE is the stdlib's free of a box the compiler allocated
+     * (a sum node, an element box): the region allocator's free, or plain
+     * `free` when the boxes are malloc's. */
     /* region-escape-through-unhooked-stores item 3 (the top-level panic jam):
      * every catch boundary records the generation depth on entry and, on its
      * panic arm, RETIRES whatever the panic left open above it -- a bracket
@@ -13326,13 +13329,15 @@ static void emit_closure_fat_runtime(Buf *out, bool guarded) {
             "#define TUR_REGION_NOTE(w) tur_region_note_escape((const void *)(intptr_t)(w))\n"
             "#define TUR_REGION_NOTE_WORDS(p, n) tur_region_note_escape_words((const void *)(p), (size_t)(n))\n"
             "#define TUR_REGION_DEPTH() tur_region_depth()\n"
-            "#define TUR_REGION_RETIRE_TO(d) do { if (tur_region_depth() > (d)) tur_region_pop((d) + 1); } while (0)\n");
+            "#define TUR_REGION_RETIRE_TO(d) do { if (tur_region_depth() > (d)) tur_region_pop((d) + 1); } while (0)\n"
+            "#define TUR_REGION_FREE(p) tur_region_free((void *)(p))\n");
     } else {
         buf_puts(out,
             "#define TUR_REGION_NOTE(w) ((void)0)\n"
             "#define TUR_REGION_NOTE_WORDS(p, n) ((void)0)\n"
             "#define TUR_REGION_DEPTH() 0\n"
-            "#define TUR_REGION_RETIRE_TO(d) ((void)(d))\n");
+            "#define TUR_REGION_RETIRE_TO(d) ((void)(d))\n"
+            "#define TUR_REGION_FREE(p) free((void *)(p))\n");
     }
     buf_puts(out, "static int64_t tur_opt_value_checked(int64_t __o) __attribute__((unused));\n");
     buf_puts(out, "static int64_t tur_opt_value_checked(int64_t __o) {\n");
