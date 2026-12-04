@@ -93,6 +93,9 @@ void cps_emit_capture_environment(Arena *a, Expr *program, TypeClassEnv *tc_env)
  *
  * Idempotent: clears and recomputes `cps_colored` on every call. */
 void cps_color_program(Arena *a, Expr *program);
+/* owned-containers-plan: did the last cps_color_program keep owned-container
+ * drops (a whole-program build with no multi-shot construct)? */
+bool cps_owned_drops_kept(void);
 
 /* CPS1.4: --dump-cps-coloring: run cps_color_program (if not already run) and
  * print one line per top-level defn:

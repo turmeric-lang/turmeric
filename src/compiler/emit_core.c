@@ -2997,6 +2997,12 @@ static bool closure_capture_common_ok(const Expr *lam, const Binding *b) {
  * shares the cell with?  The common checks, and no lambda, nested defn or
  * defer inside `lam` captures the cell again.  The caller has checked where
  * the lambdas and the cell are. */
+/* owned-containers-plan P5: may `lam`'s env own container capture `b` (the
+ * caller has checked that the lambda is its only holder and its body only
+ * lends it)?  The common checks. */
+bool closure_container_capture_can_be_owned(const Expr *lam, const Binding *b) {
+    return b && !b->is_mut_cell && !b->is_mut && closure_capture_common_ok(lam, b);
+}
 bool closure_cell_capture_can_be_owned(const Expr *lam, const Binding *cell) {
     if (!cell || !cell->is_mut_cell || !closure_capture_common_ok(lam, cell)) return false;
     return !esc_body_captures(lam->as.closure_.closure->fn->body, cell);

@@ -2577,6 +2577,13 @@ bool owned_vec_elem_owns_nothing(const Type *vec_type);
 bool owned_vec_init_is_fresh(const Expr *init);
 void elab_owned_note_explicit_free(Elab *e, const Symbol *macro_name, const Form *call);
 bool elab_owned_check_own_args(Elab *e, Expr *call_expr, const Binding *fn_binding);
+/* owned-containers-plan P5: a lambda may run more than once, so it may not
+ * move what it captures into an owner -- each call would hand over the same
+ * value.  `seq0` is elab_owned_move_seq() before its body; reports
+ * TUR-E0719 at each such move. */
+uint32_t elab_owned_move_seq(void);
+void elab_owned_check_capture_moves(Binding *const *captures, uint32_t n_captures,
+                                    uint32_t seq0);
 void elab_owned_note_let_init(Binding *b, const Expr *init);
 /* owned-containers-plan P7: is `b` a deep sum place handed on inside its
  * own `set!`'s value (pushed under a new node, or lent)?  That stays the

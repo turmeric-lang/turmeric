@@ -1961,6 +1961,12 @@ static bool cps_place_visit(const Expr *c, void *ud) {
     return false;
 }
 
+/* owned-containers-plan: the last coloring kept owned-container drops (no
+ * continuation can be resumed twice; see cps_color_program).  A drop that
+ * lives outside a colored body -- a closure env's glue -- reads it. */
+static bool g_cps_owned_drops_kept;
+bool cps_owned_drops_kept(void) { return g_cps_owned_drops_kept; }
+
 void cps_color_program(Arena *a, Expr *program) {
     (void)a;
     if (!program || program->kind != EX_PROGRAM) return;
@@ -2129,6 +2135,7 @@ void cps_color_program(Arena *a, Expr *program) {
     if (g_opt_owned_containers && !g_build_shared_lib &&
         g_emit_split == EMIT_SPLIT_NONE && !cps_program_has_multishot(program))
         strip_owned = false;
+    g_cps_owned_drops_kept = !strip_owned;
 
     /* owned-containers-plan P6: whether each place drops what a `set!`
      * replaces, decided for the whole program. */

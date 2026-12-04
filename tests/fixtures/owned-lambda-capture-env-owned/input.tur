@@ -1,0 +1,78 @@
+;; owned-containers-plan P5 (--enable=owned-containers): a container local
+;; that one lambda captures and takes out of its `let` -- a factory's result --
+;; is owned by that lambda's env, whose drop frees it.  The closure is then
+;; freed wherever the base compiler frees one: a let local at scope exit, a
+;; Vec of closures when the Vec drops, a struct's closure field with the
+;; struct, a closure global when `set!` replaces it, a loop's local each
+;; iteration.  Leak-checked.
+(defstruct Holder [run : (fn [int] int) tag : int])
+
+(def ^mut handler : (fn [int] int) (fn [x : int] : int x))
+
+(defn make-acc [] : (fn [int] int)
+  (let [v (:: (vec-new) (Vec int))]
+    (fn [x : int] : int (do (vec-push! v x) (vec-len v)))))
+
+(defn make-holder [] : Holder
+  (let [m (:: (mutmap-new) (MutableMap int int))]
+    (Holder (fn [k : int] : int (do (mutmap-set! m (hash k) k k) (mutmap-len m))) 7)))
+
+(defn make-sum [n : int] : (fn [int] int)
+  (let [xs (vec-of 1 2 3)]
+    (fn [x : int] : int (+ (+ x n) (vec-len xs)))))
+
+;; two names for one closure
+(defn alias-use [] : int
+  (let [f (make-acc)
+        g f]
+    (g 1)
+    (f 2)))
+
+;; a Vec of such closures
+(defn vec-of-accs [] : int
+  (let [fs (:: (vec-new) (Vec (fn [int] int)))]
+    (vec-push! fs (make-acc))
+    (vec-push! fs (make-acc))
+    ((vec-get fs 0) 5)
+    ((vec-get fs 1) 6)))
+
+;; through a struct field
+(defn holder-use [] : int
+  (let [h (make-holder)]
+    ((. h run) 3)
+    ((. h run) 4)))
+
+;; made in a loop: each iteration has its own container
+(defn loop-use [n : int] : int
+  (let [^mut acc 0
+        ^mut i   0]
+    (while (< i n)
+      (let [f (make-acc)]
+        (set! acc (+ acc (f i)))
+        (set! i (+ i 1))))
+    acc))
+
+(defn both [] : int
+  (let [acc (make-acc)
+        s   (make-sum 10)]
+    (acc 1)
+    (acc 2)
+    (+ (* 100 (acc 3)) (s 5))))
+
+;; stored in a global place, then replaced: the old env frees its container
+(defn place-use [] : int
+  (do (set! handler (make-acc))
+      (handler 1)
+      (handler 2)
+      (set! handler (make-acc))
+      (handler 9)))
+
+(defn main [] : int
+  (println (alias-use))
+  (println (vec-of-accs))
+  (println (holder-use))
+  (println (loop-use 4))
+  (println (both))
+  (println (both))
+  (println (place-use))
+  0)

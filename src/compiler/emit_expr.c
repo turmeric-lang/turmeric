@@ -24989,7 +24989,18 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
  * define after this env. */
 void emit_owned_capture_release(Buf *out, const Binding *cap) {
     char *cf = raw_name_for_binding(cap);
-    if (cap->is_mut_cell) {
+    if (cap->owned_env_container) {
+        /* owned-containers-plan P5: a container local the env took from its
+         * `let`, freed by its descriptor -- unless the program can resume a
+         * continuation twice, where the CPS pass keeps owned drops off
+         * (cps_owned_drops_kept) and the env may be one of two. */
+        if (cap->owned_env_dropw && cps_owned_drops_kept()) {
+            char *dw = raw_name_for_binding(cap->owned_env_dropw);
+            buf_printf(out, "    if (__e->%s) (void)%s((int64_t)(intptr_t)(__e->%s), INT64_C(%lld));\n",
+                       cf, dw, cf, (long long)cap->owned_env_desc);
+            free(dw);
+        }
+    } else if (cap->is_mut_cell) {
         /* The cell box, released as a `let` releases one it owns. */
         buf_printf(out, "    if (__e->%s) %s((void *)(intptr_t)(__e->%s));\n",
                    cf, regions_enabled() ? "tur_region_free" : "free", cf);

@@ -488,6 +488,17 @@ struct Binding {
     /* ...and the container field R1 moved out of it (ov_binder_field_take),
      * which the scrutinee's take hand-off exempts. */
     const struct Expr *owned_binder_taken;
+    /* owned-containers-plan P5: the sequence number of this binding's last
+     * owned move (elab_owned.c, ov_stamp), so a lambda can tell a capture its
+     * body moved (elab_owned_check_capture_moves).  0 when never moved. */
+    uint32_t      own_moved_seq;
+    /* owned-containers-plan P5: this container local is owned by the env of
+     * the one lambda that captures it (Closure.owned_capture_mask, with
+     * owned_by_capture): the env's drop glue frees it through
+     * `owned_env_dropw` (stdlib tur-owned-drop-word) by `owned_env_desc`. */
+    bool          owned_env_container;
+    int64_t       owned_env_desc;
+    const struct Binding *owned_env_dropw;
     /* owned-containers-plan P4: a local bound to `(vec-get v i)` of a
      * TYPE-VARIABLE element -- an element some instance makes an owner. */
     bool          owned_tyvar_read;
@@ -1089,6 +1100,13 @@ struct Binding {
      * scope walk, which takes the call's value for the handle (a caller's
      * `(add w 1)` as a statement, or inside a reader, still lends `w`). */
     uint32_t            owned_vec_returns_param_mask;
+    /* owned-containers-plan P5: bit i set when container parameter i is
+     * kept nowhere but by the lambda this function returns, which only
+     * lends it -- `(defn make-sum [xs : (Vec int)] : (fn [int] int) (fn [x :
+     * int] : int (+ x (vec-len xs))))`.  The returned closure views the
+     * caller's container: a caller whose closure is only called in the
+     * container's scope still lends it (ov_view_call_lends). */
+    uint32_t            owned_result_views_mask;
     /* owned-containers-plan P7: the same, with a generic body's `match`
      * binder of a type-variable payload taken for the parameter itself (for
      * an `(Option (Vec int))` argument the payload is the container, not a

@@ -1,0 +1,57 @@
+;; owned-containers-plan P5 (--enable=owned-containers): a lambda that
+;; captures a container local lends it while it is called, when nothing calls
+;; it after the scope ends -- an argument to a parameter the callee only
+;; calls, or a local only ever called (or lent so).  The scope still drops
+;; the container.  Leak-checked.
+(defstruct Inv [items : (Vec int) n : int])
+
+(defn each-from [xs : (Vec int) f : (fn [int] int) i : int acc : int] : int
+  (if (< i (vec-len xs))
+    (each-from xs f (+ i 1) (+ acc (f (vec-get xs i))))
+    acc))
+
+(defn twice [f : (fn [int] int)] : int
+  (+ (f 1) (f 2)))
+
+;; A lambda handed to a parameter the callee only calls.
+(defn collect [] : int
+  (let [out (:: (vec-new) (Vec int))
+        src (vec-of 1 2 3 4)]
+    (each-from src (fn [x : int] : int (do (vec-push! out (* x 10)) 0)) 0 0)
+    (+ (vec-len out) (vec-get out 3))))
+
+;; A local lambda, only called.
+(defn local-helper [] : int
+  (let [v   (:: (vec-new) (Vec int))
+        add (fn [x : int] : int (do (vec-push! v x) (vec-len v)))]
+    (add 1)
+    (add 2)
+    (vec-len v)))
+
+;; ...bound in a nested let, and lent on to a callee that only calls it.
+(defn nested [] : int
+  (let [m (:: (mutmap-new) (MutableMap int int))]
+    (let [put (fn [k : int] : int (do (mutmap-set! m (hash k) k (* k k)) k))]
+      (twice put))
+    (mutmap-get m (hash 2) 2)))
+
+;; A vector of closures, called through its elements inside the lambda.
+(defn through-elems [] : int
+  (let [k  3
+        fs (:: (vec-new) (Vec (fn [int] int)))]
+    (vec-push! fs (fn [x : int] : int (+ x k)))
+    (twice (fn [x : int] : int ((vec-get fs 0) x)))))
+
+;; A struct's container field, through the struct the lambda captures.
+(defn struct-field [] : int
+  (let [s (Inv (vec-new) 7)]
+    (twice (fn [x : int] : int (do (vec-push! (. s items) x) (. s n))))
+    (vec-len (. s items))))
+
+(defn main [] : int
+  (println (collect))
+  (println (local-helper))
+  (println (nested))
+  (println (through-elems))
+  (println (struct-field))
+  0)

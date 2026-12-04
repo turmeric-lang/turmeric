@@ -1,0 +1,56 @@
+;; owned-containers-plan P5 (--enable=owned-containers): a function that
+;; returns a lambda over its container parameter, which the lambda only
+;; lends, gives the caller a closure that views the caller's container.  A
+;; caller whose closure is only called while the container's scope lasts --
+;; a let local it only calls, a call straight away, an argument to a
+;; parameter the callee only calls -- still lends the container, and the
+;; scope drops it.  Leak-checked.
+(defn make-sum [xs : (Vec int)] : (fn [int] int)
+  (fn [x : int] : int (+ x (vec-len xs))))
+
+;; mutates what it views
+(defn make-push [xs : (Vec int)] : (fn [int] int)
+  (fn [x : int] : int (do (vec-push! xs x) (vec-len xs))))
+
+(defn apply1 [f : (fn [int] int) x : int] : int (f x))
+
+(defn use-local [] : int
+  (let [v (vec-of 1 2 3 4)
+        s (make-sum v)]
+    (+ (s 5) (vec-len v))))
+
+(defn use-direct [] : int
+  (let [v (vec-of 1 2)]
+    ((make-sum v) 10)))
+
+(defn use-arg [] : int
+  (let [v (vec-of 1 2 3)]
+    (apply1 (make-sum v) 20)))
+
+(defn use-nested [] : int
+  (let [v (vec-of 1)]
+    (let [s (make-sum v)]
+      (s 40))))
+
+(defn use-push [] : int
+  (let [v (:: (vec-new) (Vec int))
+        p (make-push v)]
+    (p 1)
+    (p 2)
+    (+ (p 3) (vec-len v))))
+
+;; a parameter handed on the same way is lent by its own function
+(defn wrap [xs : (Vec int)] : int
+  (let [s (make-sum xs)]
+    (s 100)))
+
+(defn use-wrap [] : int (wrap (vec-of 1 2 3)))
+
+(defn main [] : int
+  (println (use-local))
+  (println (use-direct))
+  (println (use-arg))
+  (println (use-nested))
+  (println (use-push))
+  (println (use-wrap))
+  0)

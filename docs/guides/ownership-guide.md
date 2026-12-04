@@ -227,6 +227,17 @@ so far:
   (.toks p)) 1)`: the binder is moved then, so read its other fields first.
   A move under an `if` inside the arm, or out of a binder of a `let` local
   rather than of a call, is accepted but frees nothing else of the sum.
+- **A lambda may capture a container.** A lambda that is only called while
+  the container's scope lasts -- passed to a parameter the callee only calls,
+  or bound to a local that is only ever called -- borrows what it captures,
+  and the scope still drops the container. A container local captured by one
+  lambda that leaves its `let`, as a factory's result does, belongs to that
+  lambda: freeing the closure frees the container. A function that returns a
+  lambda over its container parameter lends that parameter to the closure,
+  so a caller's container is still dropped at the end of its scope, provided
+  the closure is only called before then. A lambda may not hand a container
+  or closure it captures to an owner (TUR-E0719): it may be called more than
+  once, and each call would hand over the same value.
 - **A `match` on an element read copies its payload out.** Over a container
   of a sum whose payload is a plain struct -- `(Vec (Option Pos))`, `(Vec
   (Result Pos cstr))` -- `(match (vec-get v i) (Some p) ...)` copies `p` out

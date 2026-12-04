@@ -56,6 +56,14 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* Every owned move (a local or parameter handed to an owner) is stamped with
+ * a sequence number, so a lambda can tell which of its captures its own body
+ * moved (elab_owned_check_capture_moves). */
+static uint32_t g_ov_move_seq;
+static void ov_stamp(Binding *b) { if (b) b->own_moved_seq = ++g_ov_move_seq; }
+#define OV_MOVED(b)    ((b)->own_moved = true, ov_stamp((Binding *)(b)))
+#define OV_CONSUMED(b) ((b)->own_consumed_param = true, ov_stamp((Binding *)(b)))
+
 /* Set while a scope-exit drop call is elaborated (ov_drop_call), so the
  * free it calls is not taken for the program's own explicit free. */
 static bool g_ov_building_drop;
@@ -597,6 +605,13 @@ typedef struct {
      * (a `let` that yields its local: ov_let_yields_fresh) -- the function's
      * own freshness then checks that return (ov_vret_visit). */
     bool           ret_free;
+    /* P5: computing owned_result_views_mask -- a lambda over the handle in
+     * the body's value position (a function's result) may be it when its
+     * body lends the handle, and so may a call that returns one
+     * (`lam_view`).  `view_call`: the call ov_view_call_lends asks about,
+     * whose views parameters the handle may fill. */
+    bool           lam_view;
+    const Expr    *view_call;
 } OvWalk;
 static bool g_ov_ret_free;
 
@@ -1176,6 +1191,117 @@ static int ov_mut_set_accept(OvWalk *w, const Expr *x) {
     return -1;
 }
 
+/* P5: a lambda that captures the handle lends it while it is called -- when
+ * nothing calls it after the scope ends.  The caller has checked that: the
+ * lambda is an argument to a parameter the callee only calls
+ * (nonretain_param_mask, `^borrow`), or a local whose every use is a call or
+ * such an argument (closure_binding_escapes).  Here, the lambda's body: it
+ * may use the handle as the scope may, but not as its result -- a lambda's
+ * result outlives the call.  A `^mut` capture is a cell the lambda could
+ * reassign, so it does not lend.  Returns false when the lambda does not
+ * capture the handle (the caller walks it as before). */
+bool closure_binding_escapes(const Expr *e, const Binding *b);
+bool closure_let_binding_escapes(const Expr *let, uint32_t idx);
+static bool ov_lam_lends(OvWalk *w, const Expr *lam) {
+    lam = ov_peel_fn_arg(lam);
+    if (!lam || lam->kind != EX_CLOSURE || w->v_ref) return false;
+    const struct Closure *c = lam->as.closure_.closure;
+    if (!c || !c->fn || !c->fn->body) return false;
+    if (c->is_shift_receiver || c->is_effect_payload) return false;
+    bool hit = false;
+    for (uint32_t i = 0; i < c->n_captures; i++) {
+        const Binding *cb = c->captures[i];
+        if (!cb || !(ov_is_v(w, cb) || (w->sv && cb == w->sv))) continue;
+        if (cb->is_mut || cb->is_mut_cell) return false;
+        hit = true;
+    }
+    if (!hit) return false;
+    bool rf = w->ret_free, ms = w->mut_set_ok, sf = w->saw_free;
+    uint32_t na = w->n_alias;
+    w->ret_free = false;
+    w->mut_set_ok = false;
+    w->saw_free = false;
+    bool ok = ov_ok(w, c->fn->body, /*value_free=*/false);
+    /* An explicit free in the body would run once per call. */
+    if (w->saw_free) ok = false;
+    w->ret_free = rf;
+    w->mut_set_ok = ms;
+    w->saw_free = sf;
+    w->n_alias = na;
+    return ok && !w->overflow;
+}
+
+/* Is the static call `x`'s parameter `i` one the callee only calls? */
+static bool ov_param_only_called(const Expr *x, uint32_t i) {
+    const Binding *fb = x->as.call_.fn_binding;
+    if (x->as.call_.fn_expr || !fb || !fb->is_global || !call_dispatch_is_static(x) ||
+        x->as.call_.ctor)
+        return false;
+    if (fb->type.kind == TY_FN && i < fb->type.as.fn.arity && fb->type.as.fn.arg_flags &&
+        FN_ARG_FLAG(fb->type.as.fn, i, FA_BORROW))
+        return true;
+    return i < 32 && fb->nonretain_inferred && (fb->nonretain_param_mask & (1u << i));
+}
+
+/* P5: the same for a call that returns such a lambda -- `(make-sum v)`, the
+ * handle given to a parameter in the callee's owned_result_views_mask.  The
+ * call is walked as any other, with the handle accepted in those slots.
+ * Returns false when the handle fills none (the caller walks it as before). */
+static bool ov_view_call_lends(OvWalk *w, const Expr *call) {
+    call = ov_peel_fn_arg(call);
+    if (!call || call->kind != EX_CALL || call->as.call_.fn_expr || w->v_ref) return false;
+    const Binding *fb = call->as.call_.fn_binding;
+    if (!fb || !fb->is_global || !fb->owned_result_views_mask) return false;
+    bool hit = false;
+    for (uint32_t i = 0; i < call->as.call_.n_args && i < 32; i++)
+        if ((fb->owned_result_views_mask & (1u << i)) && ov_is_v_var(w, call->as.call_.args[i]))
+            hit = true;
+    if (!hit) return false;
+    const Expr *sv = w->view_call;
+    w->view_call = call;
+    bool ok = ov_ok(w, call, /*value_free=*/false);
+    w->view_call = sv;
+    return ok;
+}
+
+/* A lambda over the handle, or a call returning one (ov_view_call_lends). */
+static bool ov_lam_or_view_lends(OvWalk *w, const Expr *x) {
+    const Expr *p = ov_peel_fn_arg(x);
+    if (p && p->kind == EX_CALL) return ov_view_call_lends(w, p);
+    return ov_lam_lends(w, x);
+}
+
+/* ...and a `let`'s binding `i` bound to such a lambda, which the rest of the
+ * `let` only calls or lends so. */
+static bool ov_lam_let_lends(OvWalk *w, const Expr *let, uint32_t i) {
+    const Expr *lam = ov_peel_fn_arg(let->as.let_.bindings[i].init);
+    const Binding *lb = let->as.let_.bindings[i].binding;
+    if (let->kind != EX_LET || !lam || !lb ||
+        !(lam->kind == EX_CLOSURE || (lam->kind == EX_CALL && lb->type.kind == TY_FN)))
+        return false;
+    if (closure_let_binding_escapes(let, i)) return false;
+    return ov_lam_or_view_lends(w, lam);
+}
+
+/* The bindings the scope walk's `later` inits belong to (the scope's own
+ * `let`), so a lambda bound there is asked the same. */
+static const LetBinding *g_ov_scope_lb;
+static uint32_t g_ov_scope_nl;
+static bool ov_lam_later_lends(OvWalk *w, const Expr *const *later, uint32_t n, uint32_t i,
+                               const Expr *body) {
+    if (!g_ov_scope_lb || i >= g_ov_scope_nl || g_ov_scope_lb[i].init != later[i])
+        return false;
+    const Binding *lb = g_ov_scope_lb[i].binding;
+    const Expr *lam = ov_peel_fn_arg(later[i]);
+    if (!lb || !lam ||
+        !(lam->kind == EX_CLOSURE || (lam->kind == EX_CALL && lb->type.kind == TY_FN)))
+        return false;
+    for (uint32_t j = i + 1; j < n; j++)
+        if (closure_binding_escapes(later[j], lb)) return false;
+    if (closure_binding_escapes(body, lb)) return false;
+    return ov_lam_or_view_lends(w, lam);
+}
+
 static bool ov_ok(OvWalk *w, const Expr *x, bool value_free) {
     if (!x) return true;
     if (w->n_exempt && ov_is_exempt(w, x)) return true;
@@ -1241,6 +1367,9 @@ static bool ov_ok(OvWalk *w, const Expr *x, bool value_free) {
              * called after the scope ends. */
             const struct Closure *c = x->as.closure_.closure;
             if (!c) return false;
+            /* (P5: computing owned_result_views_mask, the function's own
+             * result -- a lambda whose body lends the handle.) */
+            if (w->lam_view && value_free && ov_lam_lends(w, x)) return true;
             for (uint32_t i = 0; i < c->n_captures; i++)
                 if (ov_is_v(w, c->captures[i]) || (w->sv && c->captures[i] == w->sv))
                     return false;
@@ -1291,6 +1420,8 @@ static bool ov_ok(OvWalk *w, const Expr *x, bool value_free) {
                     w->alias[w->n_alias++] = lb;
                     continue;
                 }
+                /* P5: a lambda over the handle the rest only calls. */
+                if (ov_lam_let_lends(w, x, i)) continue;
                 if (!ov_ok(w, init, /*value_free=*/false)) ok = false;
             }
             if (ok) ok = ov_ok(w, x->as.let_.body, value_free);
@@ -1401,6 +1532,9 @@ static bool ov_ok(OvWalk *w, const Expr *x, bool value_free) {
                  * calling the handle itself -- a struct's closure field --
                  * keeps nothing.) */
                 if (!ov_is_v_var(w, x->as.call_.fn_expr) &&
+                    /* P5: a lambda over the handle a call returns, called
+                     * at once -- `((make-sum v) 5)`. */
+                    !ov_view_call_lends(w, x->as.call_.fn_expr) &&
                     !ov_ok(w, x->as.call_.fn_expr, false))
                     return false;
                 for (uint32_t i = 0; i < x->as.call_.n_args; i++)
@@ -1464,6 +1598,13 @@ static bool ov_ok(OvWalk *w, const Expr *x, bool value_free) {
                         w->saw_free = true;
                         continue;
                     }
+                    /* P5: a parameter the callee's returned lambda views
+                     * (owned_result_views_mask), where the caller has checked
+                     * that the lambda is only called in scope -- or, computing
+                     * that mask, is this function's own result. */
+                    if (fb_static && i < 32 && (fb->owned_result_views_mask & (1u << i)) &&
+                        (w->view_call == x || (w->lam_view && value_free)))
+                        continue;
                     if (!fb_static || (!ov_callee_lends_or_returns_arg(fb, i, &a->type) &&
                                        !ov_tent_take(fb, i, false, &a->type)))
                         return false;
@@ -1489,6 +1630,8 @@ static bool ov_ok(OvWalk *w, const Expr *x, bool value_free) {
                     const Expr *pa = ov_peel_fn_arg(a);
                     if (pa && ov_is_v_var(w, pa)) continue;
                 }
+                /* P5: a lambda over the handle, to such a parameter. */
+                if (ov_param_only_called(x, i) && ov_lam_or_view_lends(w, a)) continue;
                 /* A container-valued argument this callee lends -- `(vec-len
                  * (g v))` with `g` handing `v` back, or the builder chain
                  * `(add (add v 1) 2)` as a statement -- may BE the handle
@@ -1530,6 +1673,7 @@ static bool ov_scope_walk(OvWalk *w, const Expr *const *later, uint32_t n_later,
             w->alias[w->n_alias++] = lb;
             continue;
         }
+        if (ov_lam_later_lends(w, later, n_later, i, body)) continue;
         if (!ov_ok(w, later[i], false)) return false;
     }
     if (!ov_ok(w, body, body_value_free)) return false;
@@ -2552,6 +2696,7 @@ void owned_vec_infer_masks(Binding *b, Binding *const *params, uint32_t n_params
     if (!b) return;
     b->owned_vec_nonretain_mask = 0;
     b->owned_vec_returns_param_mask = 0;
+    b->owned_result_views_mask = 0;
     b->owned_payload_nonretain_mask = 0;
     b->owned_vec_returns_fresh = false;
     b->owned_returns_fresh_sum = false;
@@ -2660,6 +2805,27 @@ void owned_vec_infer_masks(Binding *b, Binding *const *params, uint32_t n_params
     }
     const Type *rt = (b->type.kind == TY_FN && b->type.as.fn.result_full_type)
                          ? b->type.as.fn.result_full_type : &body->type;
+    /* P5: a container parameter kept nowhere but by the lambda this
+     * function returns, whose body only lends it (or by a call returning
+     * one).  Not a fixed point: a recursive call is not yet known to lend. */
+    if (rt->kind == TY_FN) {
+        uint32_t vm = 0;
+        for (uint32_t i = 0; i < n_params && i < 32; i++) {
+            if (!params[i] || (m & (1u << i)) ||
+                (b->owned_vec_returns_param_mask & (1u << i)) ||
+                !ov_is_container(&params[i]->type) || ov_payload_owner_arg(&params[i]->type) ||
+                params[i]->is_mut || params[i]->is_mut_cell)
+                continue;
+            OvWalk w;
+            memset(&w, 0, sizeof w);
+            w.v = params[i];
+            w.lam_view = true;
+            bool freed = false;
+            if (ov_scope_walk(&w, NULL, 0, body, /*body_value_free=*/true, &freed) && !freed)
+                vm |= 1u << i;
+        }
+        b->owned_result_views_mask = vm;
+    }
     if (ov_is_container(rt)) {
         /* Every value it hands back: the body's, and each `return`'s. */
         OvVr vr = { body, true };
@@ -2706,7 +2872,7 @@ void elab_owned_note_explicit_free(Elab *e, const Symbol *macro_name, const Form
     if (!b || b->is_global || !ov_type_is_vec(&b->type, NULL)) return;
     /* own_moved: a loop body that frees an outer local without giving it a
      * new value is refused, and a `set!` may give it one. */
-    b->own_moved = true;
+    OV_MOVED(b);
     binding_mark_moved(b, call->span);
 }
 
@@ -2816,8 +2982,8 @@ static const char *ov_cstruct_value_refusal(const Expr *a, Span at) {
                 Binding *pb = fv->as.var.binding;
                 if (pb->is_param && !pb->owned_lambda_param && !pb->is_borrow &&
                     !pb->is_global && !pb->is_mut) {
-                    pb->own_consumed_param = true;
-                    pb->own_moved = true;
+                    OV_CONSUMED(pb);
+                    OV_MOVED(pb);
                     binding_mark_moved(pb, at);
                     if (clo) {
                         /* The field's box around the { env, fn } pair takes
@@ -2909,11 +3075,11 @@ static bool ov_binder_field_take(const Expr *a, Span at) {
     } else if (!ov_csum_fresh(sc, 0)) {
         return false;
     }
-    pb->own_moved = true;
+    OV_MOVED(pb);
     pb->owned_binder_taken = pa;
     binding_mark_moved(pb, at);
     if (sb) {
-        sb->own_moved = true;
+        OV_MOVED(sb);
         binding_mark_moved(sb, at);
     }
     return true;
@@ -3004,12 +3170,12 @@ static const char *ov_own_arg_refusal(const Expr *a, Span at) {
                 const char *why = ov_cstruct_local_refusal(b, at, 0);
                 if (why) return why;
             }
-            b->own_moved = true;
+            OV_MOVED(b);
             binding_mark_moved(b, at);
             /* The local it was bound from is the same closure. */
             for (Binding *r = b->owned_alias_of; r && !r->is_global; r = r->owned_alias_of) {
-                if (r->is_param && !r->owned_lambda_param) r->own_consumed_param = true;
-                r->own_moved = true;
+                if (r->is_param && !r->owned_lambda_param) OV_CONSUMED(r);
+                OV_MOVED(r);
                 binding_mark_moved(r, at);
             }
             return NULL;
@@ -3302,7 +3468,7 @@ bool elab_owned_check_own_args(Elab *e, Expr *call_expr, const Binding *fb) {
             const Expr *a0 = ov_peel(x->as.call_.args[0]);
             Binding *b0 = (a0 && a0->kind == EX_VAR) ? a0->as.var.binding : NULL;
             if (b0 && !b0->is_global && ov_is_container(&b0->type)) {
-                b0->own_moved = true;
+                OV_MOVED(b0);
                 binding_mark_moved(b0, x->span);
             }
         }
@@ -3333,10 +3499,10 @@ bool elab_owned_check_own_args(Elab *e, Expr *call_expr, const Binding *fb) {
             bool owning = ov_owning_elem_type(&a->type) || ov_owning_elem_type(&pa->type);
             if (pb->is_param && !pb->owned_lambda_param && !pb->is_borrow &&
                 !pb->is_global && (owning || pb->type.kind == TY_TYVAR)) {
-                pb->own_consumed_param = true;
+                OV_CONSUMED(pb);
                 if (owning) {
                     experiment_warn_if_used("owned-containers");
-                    pb->own_moved = true;
+                    OV_MOVED(pb);
                     binding_mark_moved(pb, a->span);
                 }
                 elab_owned_box_takes_env((Expr *)a);
@@ -3366,6 +3532,32 @@ bool elab_owned_check_own_args(Elab *e, Expr *call_expr, const Binding *fb) {
         ok = false;
     }
     return ok;
+}
+
+uint32_t elab_owned_move_seq(void) { return g_ov_move_seq; }
+
+/* A lambda that moves a container (or a closure, or a struct of them) it
+ * captures into an owner -- `(fn [x] (vec-push! outer v))` -- hands the same
+ * value over on every call, and nothing bounds how many calls there are: two
+ * holders of one value, freed twice.  The move is refused; a lambda may move
+ * its own parameters and locals, and a value it makes. */
+void elab_owned_check_capture_moves(Binding *const *captures, uint32_t n_captures,
+                                    uint32_t seq0) {
+    if (!g_opt_owned_containers) return;
+    for (uint32_t i = 0; i < n_captures; i++) {
+        Binding *cb = captures[i];
+        if (!cb || cb->is_global || cb->own_moved_seq <= seq0) continue;
+        /* The compiler's own `__ov_*` lambdas (a place's parked free) run
+         * once, by construction. */
+        if (cb->name && strncmp(cb->name->name, "__ov_", 5) == 0) continue;
+        diag_emit_with_code(DIAG_ERROR, cb->moved_at, TUR_E0719_OWN_ARG_NOT_AN_OWNER,
+                            "'%s' is captured by a lambda that hands it to an owner -- "
+                            "a lambda may be called more than once, and each call "
+                            "would hand over the same value; build a fresh one "
+                            "inside the lambda, or share it with rc<T>",
+                            cb->name ? cb->name->name : "?");
+        cb->own_moved_seq = 0;   /* once, not again for an enclosing lambda */
+    }
 }
 
 /* ------------------------------------------------------------------------- *
@@ -5093,10 +5285,140 @@ static bool ov_take_handoff(Elab *e, Binding *v, const Expr *const *later, uint3
     return true;
 }
 
+/* P5: a container local one lambda captures and takes out of its `let` --
+ *
+ *     (defn make-acc [] : (fn [int] int)
+ *       (let [v (vec-new)]
+ *         (fn [x : int] : int (do (vec-push! v x) (vec-len v)))))
+ *
+ * -- is owned by that lambda's env: its drop glue frees it by its descriptor
+ * (tur-owned-drop-word), as it frees a closure it owns
+ * (Closure.owned_capture_mask).  So the lambda must be its only holder:
+ *   - nothing in the `let` names the local but that one lambda, which is
+ *     made once -- not under a loop, a `defer` or another lambda (two envs
+ *     would hold it);
+ *   - its body only lends it, and not as its result (the scope's own walk);
+ *   - the env's usual checks (closure_container_capture_can_be_owned: no
+ *     Drop instance on it, no inline C touching the env, a result that
+ *     cannot view it).
+ * A program that can resume a continuation twice frees nothing here
+ * (cps_owned_drops_kept), as its colored bodies keep no drops. */
+bool closure_container_capture_can_be_owned(const Expr *lam, const Binding *b);
+typedef struct {
+    const Binding *v;
+    const Expr    *lam;
+    bool           bad;
+    int            rep;    /* under a loop, a defer or another lambda */
+} OvEnvUd;
+static void ov_env_walk(OvEnvUd *u, const Expr *x);
+static bool ov_env_visit(const Expr *c, void *ud) {
+    OvEnvUd *u = (OvEnvUd *)ud;
+    ov_env_walk(u, c);
+    return u->bad;
+}
+static bool ov_env_closure_captures(const struct Closure *c, const Binding *v) {
+    for (uint32_t i = 0; c && i < c->n_captures; i++)
+        if (c->captures[i] == v) return true;
+    return false;
+}
+static void ov_env_walk(OvEnvUd *u, const Expr *x) {
+    if (!x || u->bad) return;
+    switch (x->kind) {
+        case EX_VAR:
+            if (x->as.var.binding == u->v) u->bad = true;
+            return;
+        case EX_CLOSURE: {
+            const struct Closure *c = x->as.closure_.closure;
+            if (!c) { u->bad = true; return; }
+            /* A lambda reaches the local only by capturing it. */
+            if (!ov_env_closure_captures(c, u->v)) return;
+            if (u->rep || u->lam) { u->bad = true; return; }
+            u->lam = x;
+            return;
+        }
+        case EX_FN_DEF:
+            if (!x->as.fn_def_.fn || ov_env_closure_captures(x->as.fn_def_.fn->closure, u->v))
+                u->bad = true;
+            return;
+        case EX_INLINE_C: {
+            const InlineC *ic = x->as.inline_c_.inline_c;
+            if (!ic) { u->bad = true; return; }
+            for (uint8_t i = 0; i < ic->n_captures; i++)
+                if (ic->captures[i] == u->v) { u->bad = true; return; }
+            return;
+        }
+        case EX_DEFER:
+            for (uint8_t i = 0; i < x->as.defer_.n_captures; i++)
+                if (x->as.defer_.captures[i] == u->v) { u->bad = true; return; }
+            u->rep++;
+            ov_env_walk(u, x->as.defer_.body);
+            u->rep--;
+            return;
+        case EX_WHILE:
+            u->rep++;
+            cps_visit_children(x, ov_env_visit, u);
+            u->rep--;
+            return;
+        default:
+            break;
+    }
+    cps_visit_children(x, ov_env_visit, u);
+}
+static bool ov_env_takes(Elab *e, Binding *v, const Expr *const *later, uint32_t nl,
+                         const Expr *body) {
+    if (!ov_is_container(&v->type) || v->is_mut || v->is_mut_cell || v->is_moved ||
+        v->own_moved || v->owned_by_capture || v->is_global)
+        return false;
+    int64_t desc = ov_container_desc(&v->type, 1);
+    if (!desc) return false;
+    OvEnvUd u;
+    memset(&u, 0, sizeof u);
+    u.v = v;
+    for (uint32_t j = 0; j < nl && !u.bad; j++) ov_env_walk(&u, later[j]);
+    ov_env_walk(&u, body);
+    if (u.bad || !u.lam) return false;
+    struct Closure *c = u.lam->as.closure_.closure;
+    uint32_t at = UINT32_MAX;
+    for (uint32_t i = 0; i < c->n_captures; i++)
+        if (c->captures[i] == v) at = i;
+    if (at >= 32 || !c->fn || !c->fn->body) return false;
+    if (!closure_container_capture_can_be_owned(u.lam, v)) return false;
+    /* Its body lends it, and its result is not it. */
+    OvWalk w;
+    memset(&w, 0, sizeof w);
+    w.v = v;
+    OvTentSet *st = g_ov_tent;
+    g_ov_tent = NULL;
+    bool ok = ov_ok(&w, c->fn->body, /*value_free=*/false) && !w.saw_free && !w.overflow;
+    g_ov_tent = st;
+    if (!ok) return false;
+    Binding *dw = scope_lookup(&e->global, intern_cstr(e->st, "tur-owned-drop-word"));
+    if (!dw || !dw->is_global) return false;
+    experiment_warn_if_used("owned-containers");
+    c->owned_capture_mask |= 1u << at;
+    v->owned_by_capture = true;
+    v->owned_env_container = true;
+    v->owned_env_desc = desc;
+    v->owned_env_dropw = dw;
+    return true;
+}
+
+static Expr *ov_scope_drops(Elab *e, LetBinding *binds, uint32_t n_binds,
+                            const bool *moved_during_init, Expr *body, Span span);
 Expr *elab_owned_container_scope_drops(Elab *e, LetBinding *binds, uint32_t n_binds,
                                        const bool *moved_during_init, Expr *body,
                                        Span span) {
     if (!g_opt_owned_containers || !body || n_binds == 0) return body;
+    /* (A drop built below elaborates `let`s of its own.) */
+    const LetBinding *slb = g_ov_scope_lb;
+    uint32_t snl = g_ov_scope_nl;
+    Expr *r = ov_scope_drops(e, binds, n_binds, moved_during_init, body, span);
+    g_ov_scope_lb = slb;
+    g_ov_scope_nl = snl;
+    return r;
+}
+static Expr *ov_scope_drops(Elab *e, LetBinding *binds, uint32_t n_binds,
+                            const bool *moved_during_init, Expr *body, Span span) {
     /* The frees are the compiled program's and the JIT's.  The interpreter
      * tracks and sweeps its collections itself (plan, "Three engines"), and a
      * trailing drop takes a multi-shot handler off its work-stack path. */
@@ -5104,6 +5426,8 @@ Expr *elab_owned_container_scope_drops(Elab *e, LetBinding *binds, uint32_t n_bi
         /* No drops, but the same hand-offs, so R1 and the rebuild
          * inference answer the same on every engine. */
         for (uint32_t k = 0; k < n_binds; k++) {
+            g_ov_scope_lb = binds + k + 1;
+            g_ov_scope_nl = n_binds - k - 1;
             Binding *v = binds[k].binding;
             if (!v || !v->name || v->is_global || !ov_cstruct_elem(&v->type) ||
                 n_binds - k - 1 > 64)
@@ -5120,6 +5444,8 @@ Expr *elab_owned_container_scope_drops(Elab *e, LetBinding *binds, uint32_t n_bi
         /* ...and the same take hand-offs (ov_take_check), so a match arm's
          * container is fresh on every engine. */
         for (uint32_t k = 0; k < n_binds; k++) {
+            g_ov_scope_lb = binds + k + 1;
+            g_ov_scope_nl = n_binds - k - 1;
             Binding *v = binds[k].binding;
             if (!v || !v->name || v->is_global || n_binds - k - 1 > 64) continue;
             bool optc_local = ov_optc_inner(&v->type, NULL);
@@ -5148,6 +5474,8 @@ Expr *elab_owned_container_scope_drops(Elab *e, LetBinding *binds, uint32_t n_bi
     Expr *drops[16];
     uint32_t n_drops = 0;
     for (uint32_t k = 0; k < n_binds && n_drops < 16; k++) {
+        g_ov_scope_lb = binds + k + 1;
+        g_ov_scope_nl = n_binds - k - 1;
         Binding *v = binds[k].binding;
         if (!v || !v->name || v->is_global) continue;
         /* P5: an optional container local, `(Option (Vec int))`, from a
@@ -5298,6 +5626,9 @@ Expr *elab_owned_container_scope_drops(Elab *e, LetBinding *binds, uint32_t n_bi
             if (!moved && ov_cond_handoff(e, v, later, nl, &body, kind, closures, edesc, mmbox,
                                           span))
                 continue;
+            /* P5: a lambda that captures it takes it out of the scope, and
+             * its env owns it (ov_env_takes). */
+            if (!moved && ov_env_takes(e, v, later, nl, body)) continue;
             /* P5: a `^mut` local the `let` hands on as its value -- no drop
              * here, but each `set!` of it frees what it replaces, so what the
              * `let` yields is the one container left. */
@@ -6879,12 +7210,12 @@ static const char *ov_closure_owner_refusal(Expr *a) {
         if (vb->is_param && vb->owned_lambda_param)
             return "it is a parameter of a lambda, which its caller still owns";
         if (vb->owned_is_read) return "it is a borrowed read of a container's element";
-        if (vb->is_param) vb->own_consumed_param = true;
-        vb->own_moved = true;
+        if (vb->is_param) OV_CONSUMED(vb);
+        OV_MOVED(vb);
         binding_mark_moved(vb, a->span);
         for (Binding *r = vb->owned_alias_of; r && !r->is_global; r = r->owned_alias_of) {
-            if (r->is_param && !r->owned_lambda_param) r->own_consumed_param = true;
-            r->own_moved = true;
+            if (r->is_param && !r->owned_lambda_param) OV_CONSUMED(r);
+            OV_MOVED(r);
             binding_mark_moved(r, a->span);
         }
         elab_owned_box_takes_env(a);
@@ -7037,13 +7368,13 @@ bool elab_owned_check_place_value(const Binding *g, const Expr *value) {
         }
         if (vb->is_param) {
             /* P4: a defn parameter stored into a place is consumed. */
-            ((Binding *)vb)->own_consumed_param = true;
+            OV_CONSUMED((Binding *)vb);
         }
-        ((Binding *)vb)->own_moved = true;
+        OV_MOVED((Binding *)vb);
         binding_mark_moved((Binding *)vb, value->span);
         for (Binding *r = vb->owned_alias_of; r && !r->is_global; r = r->owned_alias_of) {
-            if (r->is_param && !r->owned_lambda_param) r->own_consumed_param = true;
-            r->own_moved = true;
+            if (r->is_param && !r->owned_lambda_param) OV_CONSUMED(r);
+            OV_MOVED(r);
             binding_mark_moved(r, value->span);
         }
         return true;
@@ -8107,7 +8438,7 @@ static const char *ov_sv_move(OvSv *s, const Expr *pa, Span at) {
             return "one it can own, but it is a local that another field already holds";
     if (s->n_moved >= 16) return "one it can own, but it names too many locals";
     s->moved[s->n_moved++] = vb;
-    vb->own_moved = true;
+    OV_MOVED(vb);
     binding_mark_moved(vb, at);
     return NULL;
 }
@@ -8878,7 +9209,7 @@ static const char *ov_optc_value_why(const Expr *value) {
     int k = ov_optc_value_kind(value, &loc, &why);
     if (k == 1) {
         Binding *vb = (Binding *)loc->as.var.binding;
-        vb->own_moved = true;
+        OV_MOVED(vb);
         binding_mark_moved(vb, loc->span);
     }
     return k < 0 ? why : NULL;
@@ -9593,7 +9924,7 @@ static const char *ov_csum_local_why(const Expr *x) {
 
 static void ov_csum_move(const Expr *x) {
     Binding *vb = (Binding *)x->as.var.binding;
-    vb->own_moved = true;
+    OV_MOVED(vb);
     binding_mark_moved(vb, x->span);
 }
 
@@ -10944,7 +11275,7 @@ static bool ov_container_place_value_ok(const Binding *g, const Expr *value) {
         else if (vb->is_borrow)
             why = "it is a borrowed view, owned elsewhere";
         else {
-            vb->own_moved = true;
+            OV_MOVED(vb);
             binding_mark_moved(vb, value->span);
             return true;
         }

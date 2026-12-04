@@ -3,8 +3,8 @@
 ;; or by reference -- to a function that only lends it.  Each use below is
 ;; refused at its own place:
 ;;
-;;   show   -- hands the struct itself to a function that captures it in
-;;             a closure, so may keep it (one that only reads it is lent it)
+;;   show   -- hands the struct itself to a function that returns a closure
+;;             over it, so may keep it (one that only reads it is lent it)
 ;;   keep   -- lent by reference, but keeps one of its containers
 ;;   stash  -- stores a new container into a container field (the one there
 ;;             would leak)
@@ -21,7 +21,7 @@
 (def ^mut kept : (Vec (Vec int)) (vec-new))
 
 (defn other-state [] : State (State spare 0))
-(defn show [s : State] : int (let [f (fn [] : int (. s ticks))] (f)))
+(defn show [s : State] : (fn [] int) (fn [] : int (. s ticks)))
 (defn keep [s : &State] : nil (vec-push! kept (. @s items)))
 (defn stash [] : nil (set! (.items state) (:: (vec-new) (Vec int))))
 (defn bump [] : nil (set! (.ticks state) (+ (. state ticks) 1)))
@@ -31,7 +31,7 @@
 (defn main [] : int
   (bump)
   (keep (& state))
-  (println (show state))
+  (println ((show state)))
   (stash)
   (reload)
   (adopt)

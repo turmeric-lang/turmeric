@@ -16114,6 +16114,7 @@ static Expr *elab_fn_impl(Elab *e, const Form *call) {
     /* CF7.3: record the scope just before this lambda's inner scope is pushed. */
     struct Scope *saved_fn_entry_outer_scope = e->fn_entry_outer_scope;
     e->fn_entry_outer_scope = e->scope;
+    const uint32_t own_move_seq0 = elab_owned_move_seq();
     Scope inner;
     scope_init(&inner, e->scope);
     e->scope = &inner;
@@ -16295,6 +16296,8 @@ static Expr *elab_fn_impl(Elab *e, const Form *call) {
     Binding **captures = collect_free_vars(body, params, n_params,
                                            letrec_self_group, n_letrec_self_group,
                                            &n_captures);
+    /* owned-containers-plan P5: no capture moved into an owner by the body. */
+    elab_owned_check_capture_moves(captures, n_captures, own_move_seq0);
 
     /* closure-capture-escapes-linearity: a closure that CONSUMES a captured
      * linear/unique value is itself linear/unique.

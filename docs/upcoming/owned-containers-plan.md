@@ -2212,6 +2212,47 @@ Each phase lands with a leak-checked fixture for what it frees and an
        (`ov_arm_value_fresh`); the interpreter runs the same check
        (`ov_take_check`), so all three engines accept the same programs.
        Fixture `owned-match-take` (113 KB leaked flag off, 0 on).
+     - *A lambda over a container local* (2026-12-04). Any capture of a
+       container local counted as an escape, so the container leaked. Now:
+       - A lambda only called while the scope lasts -- an argument to a
+         parameter the callee only calls (`nonretain_param_mask`,
+         `^borrow`), or a local whose every use is a call or such an
+         argument -- lends what it captures, and the scope drops it
+         (`ov_lam_lends`). Fixture `owned-lambda-capture-lend` (848 B leaked
+         flag off, 0 on).
+       - A container local that one lambda captures and takes out of its
+         `let` -- a factory's `(let [v (vec-new)] (fn [x : int] : int (do
+         (vec-push! v x) (vec-len v))))` -- is owned by the lambda's env:
+         the env's drop glue frees it by its descriptor
+         (`tur-owned-drop-word`), as it frees a closure it owns
+         (`ov_env_takes`, `Binding.owned_env_container`). The lambda must be
+         its only holder (nothing else in the `let` names the local, and the
+         lambda is made once: not under a loop, a `defer` or another lambda)
+         and its body only lends it. The closure is then freed wherever the
+         base compiler frees one: a local, a Vec of closures, a struct field,
+         a closure global's `set!`. A program that can resume a continuation
+         twice frees nothing there (`cps_owned_drops_kept`), as its colored
+         bodies keep no drops. Fixture `owned-lambda-capture-env-owned`
+         (1344 B leaked flag off, 0 on).
+       - A function that returns a lambda over its container parameter, which
+         the lambda only lends -- `(defn make-sum [xs : (Vec int)] : (fn [int]
+         int) (fn [x : int] : int (+ x (vec-len xs))))` -- records it
+         (`owned_result_views_mask`). A caller whose closure is only called
+         in the container's scope (the same rule as for a lambda written
+         there) still lends the container (`ov_view_call_lends`). Fixture
+         `owned-lambda-param-view` (336 B leaked flag off, 0 on).
+       - A lambda that hands a container, closure or struct of them it
+         captures to an owner -- `(fn [x : int] : int (do (vec-push! outer
+         v) x))` -- hands the same value over on every call, and its two
+         holders freed it twice, with or without the flag. Under the flag it
+         is refused, TUR-E0719 (`elab_owned_check_capture_moves`); a lambda
+         may move its own parameters and what it builds. Fixture
+         `errors/owned-lambda-capture-moved`.
+       Still open: a fresh container handed straight to such a function,
+       `(make-sum (vec-of 1 2 3))`, leaks (nothing names it to drop it later);
+       a closure a function returns through another call (`(defn make-sum2
+       [xs] (make-sum xs))`) is not freed by the base compiler, so its env
+       leaks; and the interpreter frees no closure env, so not what it holds.
      Still open: a nested `let` with other forms before it in the outer
      body, `(let [s (make)] (log 1) (let [t (add s 1)] ...))`, leaks as
      before. So does a hand-off by an early `return`, `(when found
@@ -2231,6 +2272,8 @@ Each phase lands with a leak-checked fixture for what it frees and an
      `owned-sum-container-closures`, `owned-nested-let-handoff`,
      `owned-cond-handoff`, `owned-result-struct-handoff`,
      `owned-struct-param-fields`, `owned-match-take`,
+     `owned-lambda-capture-lend`, `owned-lambda-capture-env-owned`,
+     `owned-lambda-param-view`,
      `owned-global-struct-byval-rebuild`, `owned-pipeline-let-dropped` (all
      leak-checked, the same output on all three engines). The builder probe also turned up a base-language
      cc error -- a wide struct parameter (`const T *`) as the value of a
