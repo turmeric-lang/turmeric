@@ -1,0 +1,49 @@
+;; owned-containers P5: a function that recurses over its input and returns
+;; another container it builds -- `(lex-into s (+ i 1) out)` -- lends the
+;; input `s`: the recursive call's value is never `s` (the callee lends it,
+;; a greatest fixed point).  Before, a container-valued call taking the
+;; input was taken to maybe hand it back, so `(lex (vec-of ...))` leaked
+;; its argument, and every token Vec `lex` built.
+(defdata Tok (Num int) (Op int) (End))
+
+(defn dig? [c : int] : bool (and (>= c 48) (<= c 57)))
+
+(defn lex-into [s : (Vec int) i : int out : (Vec Tok)] : (Vec Tok)
+  (let [c (if (< i (vec-len s)) (vec-get s i) 0)]
+    (if (= c 0)
+      (do (vec-push! out (End)) out)
+      (if (dig? c)
+        (do (vec-push! out (Num (- c 48))) (lex-into s (+ i 1) out))
+        (do (vec-push! out (Op c)) (lex-into s (+ i 1) out))))))
+
+(defn lex [s : (Vec int)] : (Vec Tok) (lex-into s 0 (vec-new)))
+
+(defn count-nums [ts : (Vec Tok)] : int
+  (let [^mut i 0 ^mut n 0]
+    (while (< i (vec-len ts))
+      (match (vec-get ts i)
+        (Num x) (set! n (+ n 1))
+        _ nil)
+      (set! i (+ i 1)))
+    n))
+
+(defn eval-rpn [ts : (Vec Tok)] : int
+  (let [stack (vec-new)
+        ^mut i 0]
+    (while (< i (vec-len ts))
+      (match (vec-get ts i)
+        (Num x) (vec-push! stack x)
+        (Op o) (let [b (vec-pop! stack)
+                     a (vec-pop! stack)]
+                 (vec-push! stack (if (= o 43) (+ a b) (* a b))))
+        (End) nil)
+      (set! i (+ i 1)))
+    (vec-get stack 0)))
+
+(defn main [] : int
+  (println (count-nums (lex (vec-of 49 50 43 51 42))))
+  (println (eval-rpn (lex (vec-of 49 50 43 51 42))))
+  (let [ts (lex (vec-of 57 52 53 42 42))]
+    (println (eval-rpn ts))
+    (println (vec-len ts)))
+  0)

@@ -2078,8 +2078,8 @@ Each phase lands with a leak-checked fixture for what it frees and an
        as the struct (`borrow-of-container-element`; the emitter now casts
        the word, `emit_borrow_of_boxed_word`).
      - *A `^mut` container local reassigned* (2026-12-04). A `^mut` Vec,
-       MutableMap, Map or Set local whose elements own nothing
-       (`ov_mut_set_type`) may take a `set!` of a fresh owner: the walk
+       MutableMap, Map or Set local (`ov_mut_set_type`) may take a `set!`
+       of a fresh owner: the walk
        (`mut_set_ok`) records each `(set! v NEW)` reached with no alias of
        `v` live and no explicit free before it, and each becomes `(let
        [__ov_mut_old v] (set! v NEW) DROP(__ov_mut_old))`
@@ -2093,8 +2093,10 @@ Each phase lands with a leak-checked fixture for what it frees and an
        (`ov_note_set_from_local`, decided while the inner `let` is and
        recorded per `set!` node). A `set!` beside an explicit free or a
        lend still tentative frees nothing and no drop is added, as before.
-       Elements that own anything (a closure, a container, a boxed sum)
-       keep the old refusal: a read of one would dangle. A `^mut` struct
+       Elements that own something (a closure, a container, a boxed sum, a
+       struct of containers) were left out at first, as a read of one could
+       dangle; since the same day they are in too (see "Owning elements of a
+       `^mut` container" below). A `^mut` struct
        local of such containers (`ov_mut_struct_type`: the other fields own
        nothing), built fresh, takes a `set!` of a fresh struct or of a
        rebuild over itself (`ov_mut_set_accept`, the rebuild's source
@@ -2458,8 +2460,43 @@ Each phase lands with a leak-checked fixture for what it frees and an
        that is checked here), and the plain walk, with the moves exempt, must
        take everything else. Fixture `owned-move-on-one-path` (616 B leaked
        before, 0 now; 864 B flag off). A path that leaves early -- a `return`
-       before the move -- keeps it, as before; so does a move into a global
-       place (`set!`), which is not a call the path search reads.
+       before the move -- keeps it, as before.
+     - *A `set!` of a global on some paths only* (2026-12-04). `(when c
+       (set! g xs))` leaked `xs` on the other paths: a container place's
+       `set!` moved the local without recording the move, and the walk took
+       the rewrite's `__ov_place_new` for an alias of `xs` being stored. The
+       place's R1 (`ov_container_place_value_ok`) now records the move, the
+       path search reads the value the rewrite binds as one
+       (`ov_mv_stmt_move`), and a binding of an exempt move is its new
+       owner's, not the local's (`ov_ok`, `ov_mv_names_v`). The same R1 also
+       moves every local the stored one is a `let` alias of: `(set! g ys)`
+       then `(vec-push! kept xs)` freed one container twice (a use after
+       free, now TUR-E0005). Fixtures `owned-set-global-on-one-path` (792 B
+       leaked before, 0 now; 1632 B flag off) and
+       `errors/owned-set-alias-then-push`.
+     - *A builder that recurses, and its callers* (2026-12-04). `(defn
+       range [n] (range-into (vec-new) 0 n))` over `(range-into acc i n)`,
+       which pushes into its accumulator and recurses on it, was no fresh
+       source, so `(sum (range 10))` leaked. Two inference gaps: the
+       recursive call was never taken for one handing back its arguments
+       (it is now, while the function's own masks are computed --
+       `g_ov_fresh_self`, the greatest fixed point the masks are); and
+       `g_ov_cur_fn`, which `ov_fresh` reads to skip a self-call, still named
+       the function checked last, so `range`'s call of `range-into` looked
+       like one (`owned_vec_infer_masks` now sets it to the function it
+       infers). An argument reaching a callee through an erasing ascription
+       is read at its peeled type. Fixture `owned-builder-call-fresh` (392 B
+       leaked before, 0 now; 1840 B flag off).
+     - *A function that recurses over its input* (2026-12-04). `(lex-into s
+       (+ i 1) out)` returns the token Vec it builds, but its input `s` was
+       taken as maybe handed back: a container-valued call taking the handle
+       was refused unless its callee built its value fresh. A Turmeric
+       callee that lends the argument (its own walk took its value for never
+       the argument) cannot hand it back, so the call's value is not the
+       handle -- and for the function's own recursive call that is the
+       greatest fixed point the nonretain mask already is. Fixture
+       `owned-recursive-reader-lends` (552 B leaked before, 0 now; 744 B
+       flag off).
      - *A field read of a struct a call builds* (2026-12-04). `(vec-len (.xs
        (make-box 1)))` leaked every container of the struct: the field read
        is no fresh container, and nothing named the struct. A container field
@@ -2470,7 +2507,40 @@ Each phase lands with a leak-checked fixture for what it frees and an
        `elab_owned_hoist_fresh_args` does for a fresh struct argument. A
        struct read out of a global, `(.xs (get-g))`, is not fresh and is left
        alone. Fixture `owned-fresh-struct-field-arg` (672 B leaked before, 0
-       now; the same flag off).
+       now; the same flag off). A program that declares an effect hoists the
+       read's operand first, `(let [__ctlhoist_N (make-box 1)] (. __ctlhoist_N
+       xs))`; the struct that `let` binds is taken the same way.
+     - *Owning elements of a `^mut` container* (2026-12-04). A graph built
+       with `(set! g (add-edge g i j))` on a `^mut g` Map of Vecs leaked
+       every replaced version with its Vecs: `ov_mut_set_type` took only
+       containers whose elements own nothing. It now takes every container
+       kind, and the patch's free passes the element drop (closures too).
+       What the restriction guarded -- a borrow of an element still in use
+       after the free -- the walk now tracks: a `let` or a later binding
+       whose value may borrow an element of the local (`ov_elem_borrow`: an
+       owning value, not fresh, that names it -- a read, a field of one, a
+       callee that returns one, defined before or after), a `match` on one,
+       or an earlier argument of the call a `set!` runs in, puts the walk
+       under a borrow (`n_eborrow`), and a `set!` there is taken without
+       being recorded: the replaced container leaks, as before, and the scope
+       still frees the last. R2's order walk reads a patched `set!` as
+       dropping that local's elements only. Fixtures
+       `owned-mut-set-owning-elems` (a Map of Vecs, a Vec of Vecs, the
+       double buffer over one, a Vec of closures, a MutableMap of Vecs, a Map
+       of closures, a Vec of structs of containers; 6856 B leaked before, 0
+       now; 10912 B flag off) and `owned-mut-set-elem-borrow` (each borrow
+       shape, its output pinned on all three engines; it leaks what it
+       did).
+     - *A borrow across a persistent update* (2026-12-04, a false
+       TUR-E0720). `(let [ns (map-get g 0) h (map-dissoc g 0)] (vec-len
+       ns))` was refused: R2 took the accessors' typed identity over the
+       map, `tur-map-kcheck`, for a callee that may drop an element. A typed
+       identity (`ov_identity_param`) now hands the container on to its own
+       consumer (`ov_is_v_arg`) -- here map-assoc's or map-dissoc's `#reads`
+       frame -- and a persistent `Map` or `Set` parameter is a candidate for
+       `owned_vec_keeps_elems_mask` as a `Vec` one is, so a helper that only
+       updates the map it is lent keeps its elements too. Fixture
+       `owned-map-update-with-borrow`.
      Still open: a container local of a generic function whose element type
      is its type variable leaks. A drop guarded per specialization (an
      emit-time probe folding to 1 where the element is a scalar or a string)
@@ -2490,7 +2560,10 @@ Each phase lands with a leak-checked fixture for what it frees and an
      move on another branch; a move out of a `let` alias of the binder,
      `(let [q p] (vec-push! kept (.toks q)))`, is a TUR-E0719; and a move in
      an `if` condition refuses the scrutinee's drop: what else it held
-     leaks.
+     leaks. A `set!` of a `^mut` container under a borrow of one of its
+     elements frees nothing, even when the borrow is never used again. A
+     container whose elements are optional containers, `(Vec (Option (Vec
+     int)))`, owns nothing: it is not dropped at all, flag on or off.
      Fixtures: `owned-ctor-arg-lent`, `owned-byval-builder-chain`,
      `owned-struct-handoff`, `owned-struct-world-rebuild`,
      `owned-struct-field-discards`, `owned-struct-rebuild-leftovers`,
@@ -2507,6 +2580,9 @@ Each phase lands with a leak-checked fixture for what it frees and an
      `owned-sum-struct-rebuild`, `owned-cond-handoff-leaf`,
      `owned-match-take-scalar-read`, `owned-let-rename`,
      `owned-move-on-one-path`, `owned-fresh-struct-field-arg`,
+     `owned-set-global-on-one-path`, `owned-builder-call-fresh`,
+     `owned-recursive-reader-lends`, `owned-mut-set-owning-elems`,
+     `owned-map-update-with-borrow`,
      `owned-global-struct-byval-rebuild`, `owned-pipeline-let-dropped` (all
      leak-checked, the same output on all three engines). The builder probe also turned up a base-language
      cc error -- a wide struct parameter (`const T *`) as the value of a

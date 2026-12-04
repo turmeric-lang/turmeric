@@ -1,0 +1,32 @@
+;; owned-containers R2: a borrow of a persistent Map's container value stays
+;; valid across `map-assoc` / `map-dissoc` of that map -- each makes a new
+;; version and leaves the old one as it was.  R2 took the accessors' typed
+;; identity over the map (`tur-map-kcheck`) for a callee that may drop an
+;; element, and refused the read's later use (TUR-E0720).
+(defn mk [n : int] : (Vec int)
+  (let [v (vec-new)
+        ^mut i 0]
+    (while (< i n) (vec-push! v i) (set! i (+ i 1)))
+    v))
+
+(defn versions [] : int
+  (let [g  (map-assoc (map-assoc (map-new) 0 (mk 3)) 1 (mk 4))
+        ns (map-get g 0)
+        h  (map-dissoc g 0)
+        k  (map-assoc g 7 (mk 1))]
+    (+ (vec-len ns) (map-count h) (map-count k))))
+
+;; A helper that updates the map it is lent keeps its elements too.
+(defn bump [m : (Map int (Vec int))] : int
+  (map-count (map-assoc m 9 (mk 2))))
+
+(defn through-helper [] : int
+  (let [g  (map-assoc (map-new) 0 (mk 5))
+        ns (map-get g 0)
+        n  (bump g)]
+    (+ (vec-len ns) n)))
+
+(defn main [] : int
+  (println (versions))
+  (println (through-helper))
+  0)

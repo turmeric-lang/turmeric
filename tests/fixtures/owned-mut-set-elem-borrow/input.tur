@@ -1,0 +1,86 @@
+;; owned-containers P5: a `set!` of a `^mut` container local whose elements
+;; own something frees the container it replaces -- unless a borrow of one
+;; of its elements is in scope there: a `let` of a read (or of a field of
+;; one, or of a callee that returns one, defined before or after), a
+;; `match` on one, an earlier argument of the call the `set!` runs in.
+;; Then that `set!` frees nothing (the old container leaks, as it did), the
+;; scope still frees the last one, and the borrow stays valid.
+(defstruct Row [items : (Vec int) tag : int])
+
+(defn mk [n : int] : (Vec int)
+  (let [v (vec-new)
+        ^mut i 0]
+    (while (< i n) (vec-push! v i) (set! i (+ i 1)))
+    v))
+
+(defn adders [n : int] : (Vec (fn [int] int))
+  (let [out (vec-new)
+        ^mut i 0]
+    (while (< i n)
+      (let [j i] (vec-push! out (fn [x : int] : int (+ x j))))
+      (set! i (+ i 1)))
+    out))
+
+(defn two [a : (Vec int) b : int] : int (+ (vec-len a) b))
+
+;; A read, used after a `set!` that drops its key.
+(defn take-then-drop [] : int
+  (let [^mut g (map-assoc (map-assoc (map-new) 0 (mk 3)) 1 (mk 4))]
+    (let [ns (map-get g 0)]
+      (set! g (map-dissoc g 0))
+      (+ (vec-len ns) (map-count g)))))
+
+;; A later binding of the same `let`.
+(defn later-binding [] : int
+  (let [^mut g (map-assoc (map-new) 0 (mk 3))
+        ns (map-get g 0)]
+    (set! g (map-assoc (map-new) 5 (mk 2)))
+    (vec-len ns)))
+
+(defn vec-read [] : int
+  (let [^mut vs (vec-of (mk 2) (mk 5))]
+    (let [a (vec-get vs 1)]
+      (set! vs (vec-of (mk 1)))
+      (+ (vec-len a) (vec-len vs)))))
+
+(defn call-arg [] : int
+  (let [^mut g (map-assoc (map-new) 0 (mk 3))]
+    (two (map-get g 0) (do (set! g (map-assoc (map-new) 1 (mk 1))) 5))))
+
+(defn closure-read [] : int
+  (let [^mut fs (adders 2)]
+    (let [f (vec-get fs 1)]
+      (set! fs (adders 3))
+      (+ (f 10) (vec-len fs)))))
+
+(defn struct-read [] : int
+  (let [^mut rows (vec-of (Row (mk 4) 1))]
+    (let [s (vec-get rows 0)]
+      (set! rows (vec-of (Row (mk 1) 2)))
+      (+ (vec-len (. s items)) (. s tag)))))
+
+(defn field-read [] : int
+  (let [^mut rows (vec-of (Row (mk 4) 1))]
+    (let [it (. (vec-get rows 0) items)]
+      (set! rows (vec-of (Row (mk 1) 2)))
+      (vec-len it))))
+
+(defn reader-defined-later [] : int
+  (let [^mut g (map-assoc (map-new) 0 (mk 3))]
+    (let [ns (adj g 0)]
+      (set! g (map-assoc (map-new) 1 (mk 1)))
+      (vec-len ns))))
+
+(defn adj [g : (Map int (Vec int)) k : int] : (Vec int)
+  (map-get g k))
+
+(defn main [] : int
+  (println (take-then-drop))
+  (println (later-binding))
+  (println (vec-read))
+  (println (call-arg))
+  (println (closure-read))
+  (println (struct-read))
+  (println (field-read))
+  (println (reader-defined-later))
+  0)

@@ -169,7 +169,11 @@ so far:
     builder that pushes and returns its argument -- is freed with what the
     call returns: after the call that reads that, `(vec-len (unwrap (maybe
     5)))`, or with the `let` binding it, `(let [v (add (vec-of 1) 2)] ...)`,
-    once nothing keeps `v`.
+    once nothing keeps `v`. A function whose value is such a call over a
+    fresh container -- `(range n)` as `(range-into (vec-new) 0 n)`, with
+    `range-into` pushing into its accumulator and recursing on it -- returns
+    a fresh one too, and a function that recurses over its input only reads
+    that input, `(lex-into s (+ i 1) out)`.
   - **Closure values.** A `MutableMap` drops its closure values with it,
     and they follow the `Vec` rules: `mutmap-set!` takes its value `^own`,
     a `mutmap-get` read borrows (it may not outlive a `mutmap-set!`,
@@ -180,10 +184,11 @@ so far:
     borrows (it may not be kept, or used after `map-free` of its map).
   - **Explicit frees.** `(map-free m)`, `(set-free s)` and `(mutmap-free mm)`
     consume the local, as `vec-free` does.
-- **A `^mut` container local may be reassigned.** When its elements own
-  nothing -- scalars, strings, plain structs, `rc` handles -- `(set! m
-  (map-assoc m k x))` or `(set! v (vec-new))` frees the container it
-  replaces, and the scope frees the last one or hands it on as its value: a
+- **A `^mut` container local may be reassigned.** `(set! m (map-assoc m k
+  x))` or `(set! v (vec-new))` frees the container it replaces, with its
+  elements -- the Vecs of a graph's `(Map int (Vec int))`, the closures of a
+  `(Vec (fn [int] int))` -- and the scope frees the last one or hands it on
+  as its value: a
   function that builds a map in a loop with `set!` and returns it gives its
   caller a fresh one to drop. The new value must be fresh: a constructor, a
   persistent update, a function that returns one, or a local of an inner
@@ -192,7 +197,11 @@ so far:
   container is live (`(let [a v] (set! v (vec-new)) ...)`), of a value that
   is not fresh, after an explicit free, or of a local captured by a lambda
   frees nothing, and the local is then not dropped either (it leaks, as
-  before). A `^mut` struct local of such containers works the same way:
+  before). A `set!` while a read of one of its elements is still in scope --
+  `(let [ns (map-get g a)] (set! g (map-dissoc g a)) (vec-len ns))` -- leaves
+  the old container alone, so `ns` stays valid; that one leaks, and the
+  scope still frees the last. A `^mut` struct local of containers whose
+  elements own nothing works the same way:
   `(set! inv (inv-add inv 1 "a"))`, with `inv-add` a rebuild (it returns
   the struct over its parameter's containers or fresh ones), or `(set! inv
   (inv-new))`, frees each container of the old struct the new one does not
@@ -228,7 +237,8 @@ so far:
   A `return` or `?` in a later binding's init, `(let [out (vec-new) n (?
   (parse s))] ...)`, drops the locals bound before it.
 - **A container moved on one path is dropped on the others.** `(when keep?
-  (vec-push! kept xs))`, or a move in one arm of an `if` or `match`, frees
+  (vec-push! kept xs))`, `(when keep? (set! g xs))` into a `^mut` global, or
+  a move in one arm of an `if` or `match`, frees
   `xs` on each path that does not move it, where that path ends -- after its
   value, or in the `else` a `when` leaves out. Each move must be a statement
   on its path (not in a condition or a lambda), and nothing may name `xs` (or
@@ -413,7 +423,8 @@ so far:
   parameter); a closure field of a read may be called in place but not kept,
   pushed, or called after the row was replaced.
 - **A `let` alias of a container moves with its source.** `(let [b a]
-  (vec-push! outer b))` moves `a` too, so using `a` afterwards is TUR-E0005,
+  (vec-push! outer b))` -- or `(set! g b)` into a `^mut` global -- moves `a`
+  too, so using `a` afterwards is TUR-E0005,
   and moving `a` moves `b` the same way; an alias
   of a global's container still belongs to the global (TUR-E0719). An alias
   nothing takes, `(let [a (vec-of 1 2) b a] (vec-len b))`, is freed once at

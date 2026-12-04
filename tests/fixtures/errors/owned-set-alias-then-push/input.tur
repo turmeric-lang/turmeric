@@ -1,0 +1,17 @@
+;; owned-containers P5: storing a `let` alias of a container local into a
+;; `^mut` global moves the local too.  Pushing the local into another owner
+;; afterwards made two owners of one container, freed twice -- now it is a
+;; use after the move.
+(def ^mut g (:: (vec-new) (Vec int)))
+(def ^mut kept (:: (vec-new) (Vec (Vec int))))
+
+(defn f [] : int
+  (let [xs (vec-of 1 2)
+        ys xs]
+    (set! g ys)
+    (vec-push! kept xs)
+    3))
+
+(defn main [] : int
+  (println (f))
+  0)

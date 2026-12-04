@@ -1,0 +1,69 @@
+;; owned-containers P5: a container local stored into a `^mut` global on
+;; some paths only -- `(when c (set! g xs))`, one arm of an `if` or a
+;; `match` -- is freed on the paths that do not store it.  The `set!` is a
+;; move of the local (and of any local it is a `let` alias of), so the
+;; path hand-off drops it where it ends instead.  A Vec of closures and a
+;; MutableMap go the same way.
+(def ^mut g (:: (vec-new) (Vec int)))
+(def ^mut g2 (:: (vec-new) (Vec int)))
+(def ^mut hs (:: (vec-new) (Vec (fn [int] int))))
+(def ^mut mm (:: (mutmap-new) (MutableMap cstr int)))
+
+(defn keep-when [c : int] : int
+  (let [xs (vec-of 1 2)]
+    (when (= c 0) (set! g xs))
+    3))
+
+(defn keep-one-of [c : int] : int
+  (let [xs (vec-of 4 5 6)]
+    (if (= c 0) (set! g xs) (set! g2 xs))
+    7))
+
+(defn keep-arm [c : int] : int
+  (let [xs (vec-of 7 8 9 10)]
+    (match c
+      0 (do (set! g xs) 1)
+      1 (do (set! g2 xs) 2)
+      _ (vec-len xs))))
+
+(defn keep-alias [c : int] : int
+  (let [xs (vec-of 11 12)
+        ys xs]
+    (when (> c 1) (set! g ys))
+    (+ c 1)))
+
+(defn keep-fns [c : int] : int
+  (let [k  (+ c 100)
+        fs (vec-new)]
+    (vec-push! fs (fn [x : int] : int (+ x k)))
+    (when (= c 0) (set! hs fs))
+    (vec-len hs)))
+
+(defn keep-map [c : int] : int
+  (let [m (mutmap-new)]
+    (mutmap-set! m (hash "a") "a" 1)
+    (if (= c 0)
+      (do (set! mm m) 1)
+      (mutmap-len m))))
+
+(defn main [] : int
+  (println (keep-when 1))
+  (println (keep-when 0))
+  (println (vec-get g 1))
+  (println (keep-one-of 0))
+  (println (keep-one-of 1))
+  (println (+ (vec-len g) (vec-len g2)))
+  (println (keep-arm 0))
+  (println (keep-arm 1))
+  (println (keep-arm 2))
+  (println (vec-get g2 3))
+  (println (keep-alias 1))
+  (println (keep-alias 5))
+  (println (vec-get g 0))
+  (println (keep-fns 1))
+  (println (keep-fns 0))
+  (println ((vec-get hs 0) 1))
+  (println (keep-map 1))
+  (println (keep-map 0))
+  (println (mutmap-len mm))
+  0)
