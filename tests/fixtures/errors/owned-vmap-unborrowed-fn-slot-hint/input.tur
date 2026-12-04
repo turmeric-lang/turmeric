@@ -1,0 +1,18 @@
+;; owned-containers P7: a generic map whose function parameter's slot is not
+;; `^borrow` may hand each element to a function that keeps it, so a call
+;; over a vector of structs holding containers is refused -- and the refusal
+;; says how to lend instead: declare the slot ^borrow.
+(defstruct Item [id : int tags : (Vec int)])
+(defn vmap [A B] [v : (Vec A) f : (fn [A] B)] : (Vec B)
+  (let [out    (vec-new)
+        ^mut i 0]
+    (while (< i (vec-len v))
+      (vec-push! out (f (vec-get v i)))
+      (set! i (+ i 1)))
+    out))
+(defn main [] : int
+  (let [items (vec-new)]
+    (vec-push! items (Item 3 (vec-of 1 2)))
+    (let [ids (vmap items (fn [it : Item] : int (.id it)))]
+      (println (vec-get ids 0))))
+  0)

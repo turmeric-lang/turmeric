@@ -1975,6 +1975,32 @@ static bool ng_bare_nullary_ctor(const Expr *arg) {
     return arg->type.kind == TY_ADT && arg->type.as.adt_.def == c->adt;
 }
 
+/* vec-of-bare-nullary-ctor: the parametric sum `cd` open in each of its own
+ * parameters -- `(Option A)`, each `A` an open slot -- which is what a
+ * nullary constructor nothing pinned stands for. */
+Type elab_open_app_of_adt(Elab *e, AdtDef *cd, Span sp) {
+    Type app = type_adt(cd);
+    app.hkt_kind = kind_for_arity(cd->n_type_params);
+    for (uint8_t pi = 0; pi < cd->n_type_params; pi++) {
+        Type tv = type_tyvar_named(cd->type_params[pi]);
+        tv.as.tyvar_.open_slot = true;
+        app = type_app(e->arena, app, tv, sp);
+    }
+    return app;
+}
+
+/* vec-of-bare-nullary-ctor: does `t` name only OPEN-SLOT variables -- a sum
+ * still open in its own parameters, `(Option A)` for an unannotated
+ * `(let [w (None)] ...)`, and no signature's variable? */
+static bool ng_type_names_only_open_slots(const Type *t) {
+    if (!t) return true;
+    if (t->kind == TY_TYVAR) return t->as.tyvar_.open_slot;
+    if (t->kind == TY_APP)
+        return ng_type_names_only_open_slots(t->as.app.fn) &&
+               ng_type_names_only_open_slots(t->as.app.arg);
+    return !call_type_has_named_tyvar(t);
+}
+
 /* bare-nullary-ctor-arg-under-tyvar-param-refused, the `let`-bound twin: a
  * local whose initializer is such a constructor and whose type is still the
  * bare sum -- the `__tur_sx__` that `(vec-set! v 0 (None))` binds before its
@@ -2006,6 +2032,40 @@ static Binding *ng_open_poly_local(const Elab *e, const Expr *arg) {
         !w2_arg_is_free_poly_call(vb->let_init))
         return NULL;
     return vb;
+}
+
+/* open-container-local-passed-before-push: ground the open local `vb` (see
+ * ng_open_poly_local) at the concrete type `to` -- a parameter's, or the
+ * value a `set!` stores into it.  The binding and its initializer (whose
+ * call records the substitution as its `abi_bindings`, as W2 does) take
+ * `to`.  False, changing nothing, when `vb` is not such a local or its type
+ * does not bind against `to`. */
+static bool call_collect_type_bindings(const Type *expected, Type actual,
+                                       CallTypeBinding *bindings, uint8_t *n_bindings);
+bool elab_ground_open_poly_local(Elab *e, Binding *vb, const Type *to) {
+    if (!vb || vb->is_global || vb->is_param || !vb->let_init || !to) return false;
+    if (vb->type.kind != TY_APP || to->kind != TY_APP ||
+        !call_type_has_named_tyvar(&vb->type) || call_type_has_named_tyvar(to) ||
+        ng_type_names_rigid_sig_tyvar(e, &vb->type) ||
+        !w2_arg_is_free_poly_call(vb->let_init))
+        return false;
+    Expr *li = vb->let_init;
+    CallTypeBinding scratch[16];
+    uint8_t n = 0;
+    if (!call_collect_type_bindings(&vb->type, *to, scratch, &n)) return false;
+    if (n > 0 && !li->as.call_.abi_bindings) {
+        AbiTypeBinding *saved =
+            (AbiTypeBinding *)arena_alloc(e->arena, n * sizeof(AbiTypeBinding));
+        for (uint8_t bi = 0; bi < n; bi++) saved[bi] = scratch[bi];
+        li->as.call_.abi_bindings   = saved;
+        li->as.call_.n_abi_bindings = n;
+    }
+    Type inst = *to;
+    inst.copy_kind = vb->type.copy_kind;
+    inst.substruct = vb->type.substruct;
+    vb->type = inst;
+    li->type = inst;
+    return true;
 }
 
 /* nullary-generic-call-under-tyvar-expectation / M7: is `name` a type
@@ -9848,7 +9908,9 @@ static Expr *elab_call_fn_inner(Elab *e, const Form *call, Binding *fn_binding) 
             pap_elab_args[i] = elab_form(e, call->as.list.items[1 + i]);
             if (!pap_elab_args[i]) return NULL;
         }
-        return elab_partial_apply(e, call, fn_binding, fn_type, pap_elab_args, n_args);
+        Expr *pap = elab_partial_apply(e, call, fn_binding, fn_type, pap_elab_args, n_args);
+        if (pap) pap->from_pap = true;   /* TUR-W0047 when discarded */
+        return pap;
     }
     /* AR8: Variadic dispatch -- build a cons list for surplus args */
     if (fn_is_variadic && (uint32_t)n_args >= (uint32_t)n_required) {
@@ -10483,6 +10545,19 @@ static Expr *elab_call_fn_inner(Elab *e, const Form *call, Binding *fn_binding) 
                 Expr *conv = expr_new(e->arena, EX_POLY_TO_FAT, *bt, args[i]->span);
                 conv->as.poly_to_fat_.inner = args[i];
                 conv->as.poly_to_fat_.sink_fn_type = pb->poly_type;
+                /* vec-of-fn-witness-box-leaks: a callee that neither keeps
+                 * nor drops the slot -- `vec-of`'s `(vec-empty-like__ w)`,
+                 * whose `^borrow` witness only types the result -- leaves the
+                 * box dead when the call returns.  Give it the call's frame,
+                 * as the `^fat` sink below does for the same fact. */
+                if (fn_binding && i < 32 &&
+                    (((fn_binding->nonretain_param_mask |
+                       fn_binding->nonretain_box_param_mask) & (1u << i)) != 0 ||
+                     (fn_binding->type.kind == TY_FN &&
+                      i < fn_binding->type.as.fn.arity &&
+                      fn_binding->type.as.fn.arg_flags &&
+                      FN_ARG_FLAG(fn_binding->type.as.fn, i, FA_BORROW))))
+                    conv->as.poly_to_fat_.stack_ok = true;
                 args[i] = conv;
             }
         }
@@ -11186,9 +11261,16 @@ static Expr *elab_call_fn_inner(Elab *e, const Form *call, Binding *fn_binding) 
                      * pass.  It has no field to disagree with: when the
                      * siblings ground the parameter to an application of the
                      * same sum, the constructor is that application. */
+                    /* vec-of-bare-nullary-ctor: or to the sum still open in
+                     * its own parameters -- the element of an unannotated
+                     * `(let [w (None)] ...)` local, which `(vec-of (None)
+                     * (None))` pushes the second element beside.  Both ride
+                     * the carrier; a later grounding pins them together. */
                     Type inst = call_instantiate_type(e, expected_full,
                                                       type_bindings, n_type_bindings);
-                    if (inst.kind == TY_APP && !call_type_has_named_tyvar(&inst) &&
+                    if (inst.kind == TY_APP &&
+                        (!call_type_has_named_tyvar(&inst) ||
+                         ng_type_names_only_open_slots(&inst)) &&
                         type_adt_app_def(&inst) == args[i]->as.call_.ctor->adt) {
                         args[i]->type = inst;
                         arg_ok = true;
@@ -11284,6 +11366,19 @@ static Expr *elab_call_fn_inner(Elab *e, const Form *call, Binding *fn_binding) 
                             args[i]->as.call_.n_abi_bindings = w2n;
                         }
                         args[i]->type = *expected_full;
+                        arg_ok = true;
+                    }
+                } else if (!arg_ok && !call_type_has_named_tyvar(expected_full) &&
+                           ng_open_poly_local(e, args[i])) {
+                    /* open-container-local-passed-before-push, at a concrete
+                     * parameter: `(on bus 1 f)` with `bus` a `(mutmap-new)`
+                     * local and `on` taking a `(MutableMap int (Vec ...))`.
+                     * W2's twin for the local W2 does not see: the binding,
+                     * its initializer and the argument take the parameter's
+                     * type, as ng_open_poly_local's other caller does. */
+                    Binding *vb = ng_open_poly_local(e, args[i]);
+                    if (elab_ground_open_poly_local(e, vb, expected_full)) {
+                        args[i]->type = vb->type;
                         arg_ok = true;
                     }
                 }
@@ -13350,7 +13445,29 @@ static Expr *elab_call_fn_inner(Elab *e, const Form *call, Binding *fn_binding) 
                    ae->as.reinterpret_.target_kind != TY_TYVAR)
                 ae = ae->as.reinterpret_.expr;
             Type at = ae ? ae->type : args[i]->type;
-            if (at.kind != TY_UNKNOWN && !call_type_has_named_tyvar(&at)) {
+            /* vec-of-bare-nullary-ctor: `(vec-push! w (None))` pinned a fresh
+             * `w` to `(Vec Option)`, the bare sum, which no later push could
+             * ground: a `(Vec (Option int))` parameter refused it.  Forward
+             * the sum open in its parameters instead; `(vec-push! w (Some
+             * 4))` then grounds it below, as it grounds `(vec-new)`. */
+            bool at_open = false;
+            if (ae && ng_bare_nullary_ctor(ae) && at.kind == TY_ADT &&
+                ae->as.call_.ctor->adt->n_type_params <= 8 &&
+                !ae->as.call_.ctor->adt->is_refined) {
+                at = elab_open_app_of_adt(e, ae->as.call_.ctor->adt, ae->span);
+                at_open = true;
+            }
+            /* generic-local-takes-callee-tyvar-name: an element typed by the
+             * ENCLOSING signature's own variables -- `(f x) : B` inside
+             * `(defn vmap [A B] ...)` -- is as ground as this body makes it
+             * (each specialization substitutes B).  Left unforwarded, a fresh
+             * `(vec-new)` local stayed `(Vec A)` in vec-new's OWN open `A`,
+             * which a spec of `vmap` then substituted with ITS `A`: `out`
+             * was a `Vec__int *` holding the `B := float` elements. */
+            bool at_sig = !at_open && call_type_has_named_tyvar(&at) &&
+                          !type_has_open_slot(&at) && ng_type_only_sig_tyvars(e, &at);
+            if (at.kind != TY_UNKNOWN &&
+                (at_open || at_sig || !call_type_has_named_tyvar(&at))) {
                 uint8_t dummy;
                 if (!call_find_type_binding(fwd, n_fwd, pf->as.tyvar_.name, &dummy) &&
                     n_fwd < 16) {
@@ -13371,11 +13488,22 @@ static Expr *elab_call_fn_inner(Elab *e, const Form *call, Binding *fn_binding) 
                 const Type *pf = fn_type.as.fn.arg_full_types[pidx];
                 if (!pf || !call_type_has_named_tyvar(pf)) continue;
                 Type inst = call_instantiate_type(e, pf, fwd, n_fwd);
-                if (!call_type_has_named_tyvar(&inst) && inst.kind == vb->type.kind) {
+                bool inst_open = call_type_has_named_tyvar(&inst);
+                /* generic-local-takes-callee-tyvar-name: an instantiation in
+                 * the enclosing signature's variables replaces a local that
+                 * names none of them yet (open slots only). */
+                bool inst_sig = inst_open && !type_has_open_slot(&inst) &&
+                                ng_type_only_sig_tyvars(e, &inst) &&
+                                !ng_type_names_rigid_sig_tyvar(e, &vb->type);
+                if ((!inst_open || inst_sig ||
+                     (ng_type_names_only_open_slots(&inst) &&
+                      !ng_type_names_only_open_slots(&vb->type))) &&
+                    inst.kind == vb->type.kind) {
                     inst.copy_kind = vb->type.copy_kind;
                     inst.substruct = vb->type.substruct;
                     vb->type = inst;
                     args[i]->type = inst;
+                    if (inst_open) continue;
                     /* let-bound-nullary-generic-retyped-invalid-c: the binder's
                      * initializer, a generic call still open in the same
                      * variables (`(mk)` for `(defn mk [A] [] : (Option A) ...)`),
@@ -13411,6 +13539,55 @@ static Expr *elab_call_fn_inner(Elab *e, const Form *call, Binding *fn_binding) 
      * how a (defn [A] [] :A ...) gets specialized when only the return
      * position carries A. */
     e->expected_type = saved_expected_return;
+    /* vec-of-bare-nullary-ctor: an argument that is a local still open in
+     * its producer's parameters -- `w` of `(let [w (None)] ...)` or of
+     * `(let [w (none)] ...)` -- at a parameter the EXPECTED result grounds.
+     * `vec-of` hands its first element to `(vec-empty-like__ w)`, whose
+     * result an annotated `(let [v : (Vec (Option int)) (vec-of (None)
+     * (None))] ...)` expects: the call bound `A := (Option A)` from `w` and
+     * kept it, so `v` was refused at its first use.  Ground the local, its
+     * initializer and the argument from the result, and rebind the call's
+     * open variables to match.
+     *
+     * Only for a result that is an APPLICATION, which the expected type must
+     * match in shape.  The expected type is not always this call's consumer:
+     * a statement in a `let` body still carries the enclosing function's
+     * return type, so in `runs : (MutableMap int (Vec int))` the condition
+     * `(= x (vec-get cur 0))` saw that map as `vec-get`'s expected `A`, and
+     * a bare-variable result matches anything -- `cur` was grounded to a
+     * vector of maps. */
+    if (saved_expected_return && fn_type.kind == TY_FN &&
+        fn_binding && fn_binding->is_global &&
+        fn_type.as.fn.arg_full_types && fn_type.as.fn.result_full_type &&
+        fn_type.as.fn.result_full_type->kind == TY_APP &&
+        call_type_has_named_tyvar(fn_type.as.fn.result_full_type) &&
+        !call_type_has_named_tyvar(saved_expected_return)) {
+        CallTypeBinding rb[16];
+        uint8_t nrb = 0;
+        if (call_collect_type_bindings(fn_type.as.fn.result_full_type,
+                                       *saved_expected_return, rb, &nrb) && nrb > 0) {
+            for (uint32_t i = 0; i < n_args; i++) {
+                Binding *vb = ng_open_poly_local(e, args[i]);
+                if (!vb) continue;
+                uint32_t pidx = fn_binding->closure_fn_binding ? i + 1 : i;
+                if (pidx >= fn_type.as.fn.arity) continue;
+                const Type *pf = fn_type.as.fn.arg_full_types[pidx];
+                if (!pf) continue;
+                Type inst = call_instantiate_type(e, pf, rb, nrb);
+                if (call_type_has_named_tyvar(&inst) ||
+                    !elab_ground_open_poly_local(e, vb, &inst))
+                    continue;
+                args[i]->type = vb->type;
+                for (uint8_t bi = 0; bi < n_type_bindings; bi++) {
+                    uint8_t ri = 0;
+                    if (call_type_has_named_tyvar(&type_bindings[bi].type) &&
+                        !ng_type_names_rigid_sig_tyvar(e, &type_bindings[bi].type) &&
+                        call_find_type_binding(rb, nrb, type_bindings[bi].name, &ri))
+                        type_bindings[bi].type = rb[ri].type;
+                }
+            }
+        }
+    }
     /* Only bind from the expected return type when it is ground -- i.e.
      * contains no named tyvars itself.  Inside a generic body, the enclosing
      * defn's return-position push carries that body's own tyvars (e.g. `(Map

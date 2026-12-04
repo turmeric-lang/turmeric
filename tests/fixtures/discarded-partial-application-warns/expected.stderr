@@ -1,0 +1,3 @@
+input.tur:15:3: warning [TUR-W0047]: this call passes too few arguments
+input.tur:16:7: warning [TUR-W0047]
+input.tur:20:7: warning [TUR-W0047]

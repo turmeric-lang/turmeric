@@ -3949,9 +3949,27 @@ bool emit_call_owes_sum_drop(EmitCtx *ctx, const Expr *e) {
  * copying reader in this sense -- its None path returns the DEFAULT argument,
  * which may be a live binding -- and stays out. */
 static bool emit_call_takes_boxed_elem(EmitCtx *ctx, const Expr *e);
+/* owned-containers-plan P5: the call under the `let` elab_owned_hoist_fresh_args
+ * binds a call's fresh container arguments ahead of -- `(let [__ov_arg_N
+ * (vec-of ...)] (do (f __ov_arg_N) DROPS))` -- or `x` itself.  The sum the
+ * call returns is the call's, the arguments' drops notwithstanding. */
+static const Expr *emit_unhoist_owned_args(const Expr *x) {
+    if (!x || x->kind != EX_LET || x->as.let_.n == 0) return x;
+    for (uint32_t i = 0; i < x->as.let_.n; i++) {
+        const Binding *b = x->as.let_.bindings[i].binding;
+        if (!b || !b->name || strncmp(b->name->name, "__ov_arg_", 9) != 0) return x;
+    }
+    const Expr *d = x->as.let_.body;
+    while (d && d->kind == EX_ASCRIBE) d = d->as.ascribe_.inner;
+    if (!d || d->kind != EX_DO || d->as.do_.n == 0) return x;
+    const Expr *c = d->as.do_.items[0];
+    while (c && c->kind == EX_ASCRIBE) c = c->as.ascribe_.inner;
+    return c && c->kind == EX_CALL ? c : x;
+}
 static bool emit_init_owns_fresh_sum(EmitCtx *ctx, const Expr *init) {
     for (int depth = 0; depth < 8; depth++) {
         while (init && init->kind == EX_ASCRIBE) init = init->as.ascribe_.inner;
+        init = emit_unhoist_owned_args(init);
         if (!init || init->kind != EX_CALL) return false;
         if (emit_call_returns_fresh_sum_box(ctx, init)) return true;
         /* A take of a boxed element (`vec-pop!`, ...) hands its payload over
@@ -14244,6 +14262,84 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                             }
                         }
                     }
+                    /* lambda-struct-param-given-carrier-read: the slot types
+                     * the cast below spells come from the ARGUMENTS, so two
+                     * crossings a lifted lambda's own signature disagrees with
+                     * went through unconverted:
+                     *   - a wide by-value aggregate (adt_byval_pass_by_ptr) is
+                     *     a `const T *` parameter of the lambda, but the call
+                     *     passed the struct by value -- undefined behaviour, a
+                     *     SEGV under ASan, for `(k q)` with `k` a let-bound
+                     *     `(fn [p : P3] ...)`;
+                     *   - an element read, `(h (vec-get ps 0))`, is EMITTED as
+                     *     the carrier word (an `int64_t` temp) while its type,
+                     *     and so the slot, is the aggregate -- an
+                     *     incompatible-type cc error.
+                     * Read the lambda's recorded signature (a let-bound one
+                     * through its widen alias, the lifted `__fn_N`) and hand
+                     * each slot what it declares. */
+                    bool *pbp_slot = (bool *)calloc(n ? n : 1, sizeof(bool));
+                    {
+                        char *pbp_cname = NULL;
+                        if (lam_cname) pbp_cname = strdup(lam_cname);
+                        else if (fn_binding && fn_binding->widen_fn_alias &&
+                                 fn_binding->widen_fn_alias->is_lifted_lambda)
+                            pbp_cname = name_for_binding(ctx, fn_binding->widen_fn_alias);
+                        for (uint32_t i = 0; pbp_cname && pbp_slot && i < n; i++) {
+                            if (lam_carrier_slot && lam_carrier_slot[i]) continue;
+                            const char *lpc = emit_sig_lookup_param_ctype(pbp_cname, i);
+                            size_t ll = lpc ? strlen(lpc) : 0;
+                            if (ll < 16 || strncmp(lpc, "const tur_adt_", 14) != 0 ||
+                                strcmp(lpc + ll - 2, " *") != 0)
+                                continue;
+                            char tn[256];
+                            if (ll - 8 >= sizeof tn) continue;
+                            memcpy(tn, lpc + 6, ll - 8);
+                            tn[ll - 8] = '\0';
+                            const Expr *pa = e->as.call_.args[i];
+                            Type pat = emit_resolve_type(ctx, pa->type);
+                            const char *pac = emit_type_c_name(ctx, pat);
+                            if (!pac || strcmp(pac, tn) != 0) continue;
+                            pbp_slot[i] = true;
+                            Buf pb; buf_init(&pb);
+                            const char *rac = emit_str_is_bare_ident(arg_strs[i])
+                                ? emit_localvar_lookup_ctype(arg_strs[i]) : NULL;
+                            if (expr_is_pbp_param(ctx, pa)) {
+                                buf_printf(&pb, "%s", arg_strs[i]);
+                            } else if (rac && strcmp(rac, "int64_t") == 0) {
+                                /* the carrier word of a wide aggregate is its box */
+                                buf_printf(&pb, "((%s)(intptr_t)(%s))", lpc, arg_strs[i]);
+                            } else if (rac && strcmp(rac, tn) == 0) {
+                                buf_printf(&pb, "&%s", arg_strs[i]);
+                            } else {
+                                char *tmp = fresh_tmp(ctx);
+                                indent_buf(body, ctx->indent);
+                                buf_printf(body, "%s %s = %s;\n", tn, tmp, arg_strs[i]);
+                                buf_printf(&pb, "&%s", tmp);
+                                free(tmp);
+                            }
+                            buf_putc(&pb, '\0');
+                            free(arg_strs[i]);
+                            arg_strs[i] = strdup(pb.data);
+                            buf_free(&pb);
+                        }
+                        free(pbp_cname);
+                    }
+                    for (uint32_t i = 0; i < n; i++) {
+                        if (lam_carrier_slot && lam_carrier_slot[i]) continue;
+                        if (pbp_slot && pbp_slot[i]) continue;
+                        if (!emit_str_is_bare_ident(arg_strs[i])) continue;
+                        const char *rac = emit_localvar_lookup_ctype(arg_strs[i]);
+                        if (!rac || strcmp(rac, "int64_t") != 0) continue;
+                        Type lat = emit_resolve_type(ctx, e->as.call_.args[i]->type);
+                        if (lat.kind != TY_ADT && lat.kind != TY_APP) continue;
+                        if (!emit_type_is_byvalue_adt(ctx, lat)) continue;
+                        const char *lac = emit_type_c_name(ctx, lat);
+                        if (!lac || strncmp(lac, "tur_adt_", 8) != 0 || strchr(lac, '*'))
+                            continue;
+                        arg_strs[i] = emit_carrier_bridge(ctx, body, arg_strs[i],
+                                                          CK_CARRIER, CK_CONCRETE, lat);
+                    }
                     /* fnsan-thin-call-fn-param: a function-typed parameter of
                      * the callee is `int64_t` in its definition -- every
                      * TY_FN parameter is, the fat handle or the code word --
@@ -14277,6 +14373,21 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                         if (lam_carrier_slot && lam_carrier_slot[i]) {
                             buf_puts(&out, "int64_t");
                             continue;
+                        }
+                        if (pbp_slot && pbp_slot[i]) {
+                            /* lambda-struct-param-given-carrier-read: the
+                             * lambda's own `const T *` spelling. */
+                            const char *pbn = lam_cname
+                                ? emit_sig_lookup_param_ctype(lam_cname, i) : NULL;
+                            if (!pbn && fn_binding && fn_binding->widen_fn_alias) {
+                                char *wn = name_for_binding(ctx, fn_binding->widen_fn_alias);
+                                pbn = wn ? emit_sig_lookup_param_ctype(wn, i) : NULL;
+                                free(wn);
+                            }
+                            if (pbn) {
+                                buf_puts(&out, pbn);
+                                continue;
+                            }
                         }
                         /* poly-hof-constrained-arg-baked-carrier: resolve the arg
                          * type through the active ABI spec so a monomorphized
@@ -14366,6 +14477,7 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                     for (uint32_t i = 0; i < n; i++) free(arg_strs[i]);
                     free(arg_strs);
                     free(lam_carrier_slot);
+                    free(pbp_slot);
                     free(fn_ptr);
                     note_call_ret(ctx, ret_c);   /* findings 16 */
                     return result;

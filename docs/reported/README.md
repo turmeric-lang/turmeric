@@ -44,7 +44,6 @@ directory is worse for triage than no index.
 
 | Report | Severity | One line |
 | --- | --- | --- |
-| [discarded-partial-application-is-silent](discarded-partial-application-is-silent.md) | low (silent no-op) | A call with too few arguments in statement position, `(mutmap-set! m 1 10)` (it takes a hash too), is a partial application whose closure is built and discarded, with no diagnostic; under owned-containers its env also keeps the map local from being dropped |
 
 ## Found fixing a `return` in a `let` binding's init (filed 2026-12-04)
 

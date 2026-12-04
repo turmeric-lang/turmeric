@@ -1179,6 +1179,12 @@ struct Binding {
      * one two containers would hold one value, so a call that instantiates
      * the variable with an owning type is refused (TUR-E0719). */
     bool                owned_copies_tyvar_elem;
+    /* owned-containers-plan P7: the function parameters (a mask) this
+     * generic function lends an element of type-variable type through a
+     * `^borrow` slot of, keeping what the call returns -- `(vec-push! out
+     * (f (vec-get v i)))`.  A call whose function argument may return
+     * something owning, with an owning element, is refused (TUR-E0719). */
+    uint32_t            owned_copier_fnres_mask;
     /* owned-containers-plan P1: this function returns a fresh `(Vec A)` on
      * every path -- one it built and kept nowhere else -- so a let bound to a
      * call of it owns the container. */
@@ -2118,6 +2124,10 @@ struct Expr {
      * say-so.  Distinct from sum_box_drop_after so an unadmitted node stays a
      * status-quo leak, never a free. */
     bool     sum_box_drop_after_dyn;
+    /* discarded-partial-application-is-silent: this node is the closure an
+     * under-saturated call to a defn built (elab_partial_apply).  A statement
+     * position that discards it warns, TUR-W0047 (elab_note_discarded_linear). */
+    bool     from_pap;
     union {
         bool         b;
         int64_t      i;

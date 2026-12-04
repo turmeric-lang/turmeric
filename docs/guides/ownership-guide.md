@@ -143,7 +143,11 @@ so far:
   pushed or stored directly is. A `let` alias of the parameter is the same
   closure, so moving the alias moves the parameter too. Generic code that copies an element from one Vec into another --
   `(vec-push! w (vec-get v i))` over an `A` -- is fine for scalars and refused
-  (TUR-E0719) when the call makes `A` a closure.
+  (TUR-E0719) when the call makes `A` a closure. A generic map that hands each
+  element to a `^borrow` slot of its function parameter, `(vec-push! out (f
+  (vec-get v i)))` with `f : (fn [^borrow A] B)`, copies nothing when `f`
+  returns a value that owns nothing (an int, a string, a plain struct); the
+  call is refused only when `f`'s result may own memory and the element does.
 - **A read borrows.** `(vec-get v i)` of a closure may be called -- directly,
   `((vec-get v 0) x)`, or through a `let` -- or passed to a parameter that
   only calls it. Returning it, storing it, capturing it in a lambda, or
@@ -206,11 +210,14 @@ so far:
   last conditional flush) still drops it; the reset frees nothing, as what
   it replaces is the owner's. The move may be one branch's, `(when full?
   (vec-push! out cur))` before the reset, and the paths that do not move it
-  free it there. The two must be adjacent statements, the move a
-  `vec-push!`, `vec-set!`, `vec-insert!` or `mutmap-set!` with nothing after
-  it on its path, and the reset a constructor over literals and variables
-  (`(vec-new)`, `(vec-of 1 2)`): anything else leaks the last value, as
-  before. A `^mut` struct local of containers whose
+  free it there. The move must be a `vec-push!`, `vec-set!`, `vec-insert!`
+  or `mutmap-set!` with nothing after it on its path, and the reset a
+  constructor over literals and variables (`(vec-new)`, `(vec-of 1 2)`).
+  Statements may come between the two -- a counter, a `println` -- when they
+  never name the local, cannot `return`, and assign nothing the reset reads:
+  the reset is then made right after the move, which computes the same
+  values. Anything else leaks the last value, as before. A `^mut` struct
+  local of containers whose
   elements own nothing works the same way:
   `(set! inv (inv-add inv 1 "a"))`, with `inv-add` a rebuild (it returns
   the struct over its parameter's containers or fresh ones), or `(set! inv
@@ -244,6 +251,10 @@ so far:
   the struct's containers when its arms are done. An early `return` may hand
   the local over the same way, `(when found (return (Some out)))`: that exit
   gives `out` to the function's value, and every other path still drops it.
+  The converse works too: when the value hands `out` on, `(Ok out)`, an
+  early `return` or `?` that leaves without it, `(when bad (return (Err
+  i)))`, drops `out` as it leaves, after its value (which may read `out`) is
+  computed. A `^mut out` may be reassigned fresh containers on the way.
   A `return` or `?` in a later binding's init, `(let [out (vec-new) n (?
   (parse s))] ...)`, drops the locals bound before it.
 - **A container moved on one path is dropped on the others.** `(when keep?

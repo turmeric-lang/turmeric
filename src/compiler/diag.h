@@ -194,6 +194,11 @@ typedef enum DiagCode {
      * used to run it anyway (a catch-all is its `default:`), so the engines
      * disagreed.  The arm is dropped and this warns. */
     TUR_W0046_MATCH_ARM_AFTER_CATCH_ALL,
+    /* discarded-partial-application-is-silent: a statement is a call with
+     * too few arguments -- `(mutmap-set! m 1 10)`, which takes a hash too --
+     * so it builds a partial application (a closure) whose value is thrown
+     * away, and the function never runs. */
+    TUR_W0047_DISCARDED_PARTIAL_APPLICATION,
     /* MS2: Multi-shot continuation capture analysis */
     TUR_E0500_MULTISHOT_UNIQUE_CAPTURE,       /* ^multishot handler captures a unique/linear value */
     TUR_E0501_MULTISHOT_ANN_OUTSIDE_HANDLER,  /* ^multishot annotation outside a handler continuation */

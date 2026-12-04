@@ -1,0 +1,87 @@
+;; owned-containers: a `^mut` container moved and reset with statements
+;; between.  When nothing between names the local, leaves, or assigns what
+;; the reset reads, the reset is moved up next to the move, so the local
+;; owns a fresh container throughout and the last one is dropped -- here
+;; behind a conditional last flush, which leaked it before.
+
+;; A counter between the move and the reset.
+(defn chunks-counted [n : int k : int] : (Vec (Vec int))
+  (let [out      (vec-new)
+        ^mut cur (vec-new)
+        ^mut i   0
+        ^mut c   0]
+    (while (< i n)
+      (vec-push! cur i)
+      (when (= (vec-len cur) k)
+        (vec-push! out cur)
+        (set! c (+ c 1))
+        (set! cur (vec-new)))
+      (set! i (+ i 1)))
+    (when (> (vec-len cur) 0) (vec-push! out cur))
+    (println c)
+    out))
+
+;; A print between, and the reset is the branch's value.
+(defn chunks-logged [n : int k : int] : (Vec (Vec int))
+  (let [out      (vec-new)
+        ^mut cur (vec-new)
+        ^mut i   0]
+    (while (< i n)
+      (vec-push! cur i)
+      (when (= (vec-len cur) k)
+        (vec-push! out cur)
+        (println "flush")
+        (set! cur (vec-new)))
+      (set! i (+ i 1)))
+    (when (> (vec-len cur) 0) (vec-push! out cur))
+    out))
+
+;; The reset reads what the statement between assigns: it stays where it is
+;; (each chunk starts with its own serial number, 101 and up).
+(defn chunks-serial [n : int k : int] : (Vec (Vec int))
+  (let [out      (vec-new)
+        ^mut cur (vec-of 0)
+        ^mut i   0
+        ^mut c   100]
+    (while (< i n)
+      (vec-push! cur i)
+      (when (= (vec-len cur) k)
+        (vec-push! out cur)
+        (set! c (+ c 1))
+        (set! cur (vec-of c)))
+      (set! i (+ i 1)))
+    (when (> (vec-len cur) 1) (vec-push! out cur))
+    out))
+
+;; A `return` between: it stays where it is.
+(defn chunks-capped [n : int k : int] : (Vec (Vec int))
+  (let [out      (vec-new)
+        ^mut cur (vec-new)
+        ^mut i   0]
+    (while (< i n)
+      (vec-push! cur i)
+      (when (= (vec-len cur) k)
+        (vec-push! out cur)
+        (when (> (vec-len out) 2) (return out))
+        (set! cur (vec-new)))
+      (set! i (+ i 1)))
+    (when (> (vec-len cur) 0) (vec-push! out cur))
+    out))
+
+(defn main [] : int
+  (let [o (chunks-counted 9 3)]
+    (println (vec-len o))
+    (println (vec-get (vec-get o 2) 2)))
+  (let [o (chunks-counted 7 3)]
+    (println (vec-len o)))
+  (let [o (chunks-logged 6 3)]
+    (println (vec-len o)))
+  (let [o (chunks-serial 9 3)]
+    (println (vec-len o))
+    (println (vec-get (vec-get o 1) 0))
+    (println (vec-get (vec-get o 2) 0)))
+  (let [o (chunks-capped 20 3)]
+    (println (vec-len o)))
+  (let [o (chunks-capped 5 3)]
+    (println (vec-len o)))
+  0)

@@ -735,6 +735,38 @@ Expr *elab_quote(Elab *e, Form *quoted, Span span) {
     return elab_form(e, quoted);
 }
 
+/* TUR-E0201 on a second use of `b`.  A local of a move-only struct (a
+ * defstruct without ^copy is ^move) gets here with no ^unique anywhere in
+ * the program -- `(rd b) (rd b)` where `rd` takes it by value -- so the
+ * message alone, about "unique values", names a cause the reader never
+ * wrote.  Say what moved it and the two fixes. */
+static void e0201_second_use(const Binding *b, Span sp) {
+    const Type *t = &b->type;
+    while (t->kind == TY_APP && t->as.app.fn) t = t->as.app.fn;
+    const AdtDef *def = t->kind == TY_ADT ? t->as.adt_.def : NULL;
+    if (def && def->name && !def->is_copy && !def->is_affine && !def->is_linear &&
+        !def->is_opaque && b->type.copy_kind == CK_UNIQUE) {
+        char msg[256], help[384];
+        snprintf(msg, sizeof msg,
+                 "cannot copy unique value '%s' -- unique values may be used "
+                 "at most once", b->name->name);
+        snprintf(help, sizeof help,
+                 "'%s' is move-only (a defstruct without ^copy is ^move), so "
+                 "the first use of '%s' moved it.  Take the parameter "
+                 "^borrow where the callee only reads it, or declare '%s' "
+                 "^copy if every field is copyable.",
+                 def->name, b->name->name, def->name);
+        DiagSuggestion sug = { help, NULL, NULL };
+        diag_emit_with_suggestion_code(DIAG_ERROR, sp, TUR_E0201_UNIQUE_COPY,
+                                       msg, &sug);
+        return;
+    }
+    diag_emit_with_code(DIAG_ERROR, sp, TUR_E0201_UNIQUE_COPY,
+                        "cannot copy unique value '%s' -- "
+                        "unique values may be used at most once",
+                        b->name->name);
+}
+
 Expr *elab_form(Elab *e, Form *f) {
     if (!g_timings || prof_top_is(PROF_ELAB)) return elab_form_impl(e, f);
     prof_enter(PROF_ELAB);
@@ -908,11 +940,7 @@ static Expr *elab_form_impl(Elab *e, Form *f) {
             }
             /* UT1: Check for use-after-consume of a unique binding (more specific than generic move) */
             if (b->is_unique && b->is_moved) {
-                diag_emit_with_code(DIAG_ERROR, f->span,
-                                    TUR_E0201_UNIQUE_COPY,
-                                    "cannot copy unique value '%s' -- "
-                                    "unique values may be used at most once",
-                                    b->name->name);
+                e0201_second_use(b, f->span);
                 return NULL;
             }
             /* Phase 11: Check for use-after-move */

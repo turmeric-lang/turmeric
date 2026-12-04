@@ -2632,6 +2632,10 @@ void owned_vec_infer_masks(Binding *b, Binding *const *params, uint32_t n_params
 Expr *elab_owned_container_scope_drops(Elab *e, LetBinding *binds, uint32_t n_binds,
                                        const bool *moved_during_init, Expr *body,
                                        Span span);
+/* P7: the parameters of the defn whose body is being elaborated (a call
+ * forwarding one of them to a lending generic, ov_check_fnres_call). */
+void elab_owned_body_params(const Symbol *fn_name, Binding *const *params,
+                            uint32_t n_params);
 /* owned-drop-parameter-is-never-dropped (elab_fns.c). */
 void elab_owned_params_mark(Elab *e, const Form *call, uint32_t body_start,
                             const Symbol *fn_name,
@@ -2985,6 +2989,14 @@ Expr *elab_ascribe(Elab *e, const Form *call);
  * every existing rule accepts or refuses it exactly as it did.  Returns `x`
  * unchanged when it is not a TVar word. */
 Expr *elab_tvar_word_to_slot(Elab *e, Expr *x, TypeKind want);
+/* elab_call.c, open-container-local-passed-before-push: a local bound to a
+ * return-only generic call whose type is still open -- `(vec-new)` as
+ * `(Vec A)` -- takes the concrete type `to` (a parameter's, a stored
+ * value's), with its initializer.  False, changing nothing, otherwise. */
+bool elab_ground_open_poly_local(Elab *e, Binding *vb, const Type *to);
+/* vec-of-bare-nullary-ctor: the parametric sum `cd` open in each of its own
+ * parameters, `(Option A)` with every `A` an open slot (elab_call.c). */
+Type elab_open_app_of_adt(Elab *e, AdtDef *cd, Span sp);
 Expr *elab_pack(Elab *e, const Form *call);
 Expr *elab_open(Elab *e, const Form *call);
 

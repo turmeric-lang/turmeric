@@ -30,7 +30,7 @@
           (printf "bool ok: %ld\n" (if expected 1 0))
           1)
         (do
-          (printf "bool FAIL\n")
+          (printf "bool FAIL: %ld\n" 0)
           0)))))
 
 (defn main [] : int

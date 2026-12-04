@@ -1,0 +1,58 @@
+;; owned-containers P5: a container local moved into the constructor of a
+;; struct local -- (let [t (Bag 1 kids)] ...) -- is held by it.  While the
+;; struct only reads it (field reads, a field alias, a lending callee), the
+;; local's own scope-exit drop frees it after the struct's scope is over.
+;; A callee that builds such a struct over its parameter lends it; one that
+;; keeps the struct keeps it.
+(defstruct Bag [val : int kids : (Vec int)])
+
+(def ^mut keep : (Vec Bag) (vec-new))
+
+(defn nkids [t : Bag] : int (vec-len (.kids t)))
+
+;; a nested let, the field read in place and by a lending callee
+(defn nested [i : int] : int
+  (let [kids (vec-new)]
+    (vec-push! kids i)
+    (let [t (Bag 1 kids)]
+      (+ (vec-len (.kids t)) (nkids t)))))
+
+;; the struct bound in the same let as the local
+(defn same-let [i : int] : int
+  (let [kids (vec-of i 2)
+        t    (Bag 1 kids)]
+    (+ (.val t) (vec-len (.kids t)))))
+
+;; a local bound to the field, grown through it
+(defn field-alias [i : int] : int
+  (let [kids (vec-of i)]
+    (let [t  (Bag 1 kids)
+          ks (.kids t)]
+      (vec-push! ks 4)
+      (vec-len ks))))
+
+;; a parameter built into a struct that is only read: lent
+(defn reads [kids : (Vec int)] : int
+  (let [t (Bag 1 kids)]
+    (+ (.val t) (vec-len (.kids t)))))
+
+;; ...and one whose struct is kept: kept
+(defn keeps [kids : (Vec int)] : int
+  (let [t (Bag 2 kids)
+        n (vec-len (.kids t))]
+    (vec-push! keep t)
+    n))
+
+(defn go [i : int acc : int] : int
+  (if (= i 50)
+    acc
+    (let [a (vec-of i 2 3)
+          b (vec-of i)]
+      (let [r (+ (nested i) (same-let i) (field-alias i) (reads a) (keeps b))]
+        (go (+ i 1) (+ acc r))))))
+
+(defn main [] : int
+  (println (go 0 0))
+  (println (vec-len keep))
+  (println (vec-get (.kids (vec-get keep 7)) 0))
+  0)

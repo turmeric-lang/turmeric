@@ -1008,6 +1008,33 @@ Each phase lands with a leak-checked fixture for what it frees and an
      parameters -- is TUR-E0719, and a generic caller passing its own `A`
      on is recorded as a copier in turn. `vec-remove!`'s shift is exempt: it
      moves each handle within one owner.
+   - **A generic map through its function parameter** (2026-12-04, P7).
+     `(defn vmap [A B] [^borrow v : (Vec A) f : (fn [^borrow A] B)] ...)`
+     pushing `(f (vec-get v i))` was a copier -- a read handed to a call
+     through a function VALUE was taken as kept -- so `vmap` over a vector
+     of structs holding containers was refused (TUR-E0719) whatever `f` did.
+     A call through a function value now lends what its type's `^borrow`
+     slot receives (every function the value can be was checked against
+     that slot), but the function may hand the element back: `(fn [^borrow
+     it : Item] : Item it)` returns it, and `vmap` keeps the result. So the
+     slot lends outright only when the function's result owns nothing (a
+     scalar, a string, a plain struct). A generic body's call through one of
+     its own parameters with a type-variable element lends on a condition
+     instead (`Binding.owned_copier_fnres_mask`): a call of the generic
+     whose function argument returns something owning, and lends it an
+     element that owns something, is TUR-E0719 at the argument; a generic
+     forwarding its own function parameter (`(vmap v f)` in `vmap2`)
+     inherits the condition. An argument whose lent types are not visible (a
+     function held in a local) is refused when the result may own memory.
+     Fixtures `owned-vmap-borrow-fn-param` (leak-checked),
+     `errors/owned-vmap-fn-returns-element`,
+     `errors/owned-vmap2-fn-returns-field`. A generic body that hands an
+     element to a function slot NOT declared `^borrow` is still a copier;
+     its TUR-E0719 now carries a help line saying to declare the slot
+     `^borrow` (`errors/owned-vmap-unborrowed-fn-slot-hint`). Found beside
+     it (base, fixed): a
+     let-bound lambda called with a struct --
+     [lambda-struct-param-given-carrier-read](../archive/lambda-struct-param-given-carrier-read.md).
    - **Order matters**, as for every inferred mask here: a callee defined
      later than its caller has no bits yet when the caller is checked.
    - **Not covered**: a generic body that uses a consumed type-variable
@@ -2315,6 +2342,47 @@ Each phase lands with a leak-checked fixture for what it frees and an
        nothing of the scope around it, and a local whose scope lend is still
        tentative (a callee not yet checked) keeps the old behaviour. Fixture
        `owned-early-return-handoff` (1168 B leaked flag off, 0 on).
+     - *Early `return`s that leave without the local* (2026-12-04). A
+       builder whose value hands its local on at every leaf, `(Ok out)`,
+       and whose early exits do not -- `(when bad (return (Err i)))`, a `?`
+       in the body -- leaked the local on those exits. Neither a scope drop
+       nor a one-arm hand-off fits: the value path hands it on, and there
+       is no leaf without it to drop at. Each such `return` now drops the
+       local as it leaves, after its value is computed (the value becomes
+       `(do DROP X)`, `ov_ret_drops`). The walk for the function's own
+       freshness reads that drop as the local's own, not a free
+       (`ov_is_ret_drop`), so the caller still drops what it gets back. A
+       `^mut` local may be reassigned fresh containers on the way: each
+       `set!` frees what it replaces (`ov_mut_set_patch`), the leaf walks of
+       the function's freshness take such a `set!` as the value-local walk
+       already did, and the `return` drops the one container left. Not a
+       local passed on in a self tail call, one moved and re-made, or one
+       whose `set!` stores a container it does not own (that keeps the old
+       behaviour, a leak). Two locals a `return` leaves without get a layer
+       each, `(do D1 (do D2 X))`, and each local's walk looks through the
+       other's (`ov_ret_drop_inner`). Found beside it: a match on a call
+       whose fresh argument the owned pass hoists, `(match (build-index
+       (vec-of 5 7)) (Ok ix) ...)`, freed the `Ok` struct's containers but
+       not its 16 B box -- the base compiler frees that box only for a call
+       it recognises, and the hoist wraps the call in a `let`
+       (`emit_unhoist_owned_args` now looks through it). Fixture
+       `owned-ret-drops` (the shapes the old compiler accepts leaked 1016 B
+       before, 0 now; 3944 B flag off).
+     - *A vector whose first element is `(None)`* (2026-12-04, base). The
+       probe for the bullet above, over a `(Vec (Option int))`, found
+       `(vec-of (None) (Some 3))` typed `(Vec Option)` -- refused by the
+       parameter, and an ICE in an unannotated `let` -- because an unpinned
+       nullary constructor was the bare sum. It is the sum open in its
+       parameters now, which the grounding the open-container locals use
+       already handles; see
+       [vec-of-bare-nullary-ctor](../archive/vec-of-bare-nullary-ctor.md).
+       Under the flag such a vector is an owned container like any other
+       (`owned-vec-of-bare-nullary-ctor`). **Not covered:** a vector whose
+       element stays an open sum to the end -- `(vec-of (none) (none))`,
+       `(vec-of (Err "x") (Err "y"))` -- is not dropped (ov_drop_eligible
+       has no answer for a carrier sum element; its storage and element
+       boxes leak as they do without the flag). Freeing the boxes needs the
+       reads of such an element to borrow, as a glued sum's do.
      - *A nested `let` after other forms* (2026-12-04). `(let [s (make)]
        (log 1) (let [t (add s 1)] ...))` leaked `s`: the merge that lets the
        walk see an inner `let`'s use of an outer local took only a body that
@@ -2560,8 +2628,16 @@ Each phase lands with a leak-checked fixture for what it frees and an
        adjacent, the store is the move's last act (no statement after it on
        its path), and the reset is a stdlib constructor over literals and
        variables (`ov_reinit_quiet`, `vec-of` included); nothing in the pair
-       may `return`, perform or capture. A move inside a `let` statement, a
-       statement between the two, or a reset to a call of the program's own
+       may `return`, perform or capture. Statements between the move and
+       the reset are taken when they never name the local, cannot leave
+       (`ov_reinit_exits`), and assign nothing the reset reads, and the reset
+       does not become the `do`'s value with a different kind of unit: the
+       reset is moved up next to the move first (`ov_reinit_hoist`), which
+       computes the same values, and a panic between then finds a fresh
+       container in the local, not the owner's. Fixture
+       `owned-mut-move-reset-hoist` (48 B leaked before, 0 now; 1056 B flag
+       off). A move inside a `let` statement, a reset that reads what a
+       statement between assigns, or a reset to a call of the program's own
        is refused and leaks as before. The hand-off's check that nothing
        names the local after a branch resolved it now counts a `set!` of it
        too (it read only variables). Fixture `owned-mut-move-reset` (1104 B
@@ -2571,6 +2647,29 @@ Each phase lands with a leak-checked fixture for what it frees and an
        open `(Vec A)` local was refused where the owner wanted `(Vec int)`
        (`open-container-local-passed-before-push`, fixed in `elab_call.c`);
        under the flag it is `owned-open-local-passed-before-push`.
+     - **A struct local that holds a container local** (2026-12-04). A
+       container local moved into the constructor of a struct local --
+       `(let [kids (vec-new)] ... (let [t (Bag 1 kids)] (vec-len (.kids
+       t))))`, or `t` bound in the same `let` -- was dropped by neither: the
+       struct's own drops take only fresh constructor arguments, and the
+       local's walk read the constructor as a keep. Its walk now follows the
+       struct (`ov_holder_field`, `ov_holder_walk`): for the rest of `t`'s
+       `let`, field `kids` of `t` is the handle (P5's field mode, so `t` may
+       only be read through fields, discarded, or lent, and a field alias
+       `(let [ks (.kids t)] ...)` is followed), and the constructor's move is
+       read as that hold, not a move (`ov_moved_by_alias`). The local's own
+       scope drop then frees it after `t`'s scope. Not for a `^mut` local (a
+       `set!` of it would free what `t` still holds), nor a `t` in a tail
+       call that may loop. A parameter built into such a struct and only
+       read is lent, so the caller frees it. Fixture
+       `owned-struct-local-holds-handle` (11200 B leaked before, 0 now).
+       Found beside it: a struct holding a `Vec` of itself, `(defstruct Tree
+       [val : int kids : (Vec Tree)])`, sent the glue-registry check
+       (`ov_cstruct_elem`) into unbounded recursion -- the compiler
+       overflowed its stack under the flag. The check now treats a struct
+       it is already inside as owned (co-inductively, depth-capped at 16),
+       and a tree built over a local `Vec` of subtrees is freed subtrees and
+       all: `owned-recursive-struct-through-vec`.
      Still open: a container local of a generic function whose element type
      is its type variable leaks. A drop guarded per specialization (an
      emit-time probe folding to 1 where the element is a scalar or a string)
@@ -2613,7 +2712,10 @@ Each phase lands with a leak-checked fixture for what it frees and an
      `owned-set-global-on-one-path`, `owned-builder-call-fresh`,
      `owned-recursive-reader-lends`, `owned-mut-set-owning-elems`,
      `owned-map-update-with-borrow`, `owned-mut-move-reset`,
+     `owned-mut-move-reset-hoist`, `owned-ret-drops`,
+     `owned-vec-of-bare-nullary-ctor`,
      `owned-open-local-passed-before-push`,
+     `owned-open-local-at-concrete-param`,
      `owned-global-struct-byval-rebuild`, `owned-pipeline-let-dropped` (all
      leak-checked, the same output on all three engines). The builder probe also turned up a base-language
      cc error -- a wide struct parameter (`const T *`) as the value of a

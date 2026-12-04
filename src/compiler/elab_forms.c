@@ -3500,6 +3500,18 @@ bool elab_fresh_linear_unowned(Elab *e, const Expr *x) {
 
 void elab_note_discarded_linear(Elab *e, Expr *const *items, uint32_t n) {
     for (uint32_t i = 0; i < n; i++) {
+        /* discarded-partial-application-is-silent: a statement that is a
+         * call with too few arguments builds a closure nobody calls -- the
+         * function never runs. */
+        const Expr *pap = items[i];
+        while (pap && pap->kind == EX_ASCRIBE) pap = pap->as.ascribe_.inner;
+        if (pap && pap->from_pap)
+            diag_emit_with_code(DIAG_WARNING, items[i]->span,
+                                TUR_W0047_DISCARDED_PARTIAL_APPLICATION,
+                                "this call passes too few arguments: it builds a "
+                                "partial application of type %s and discards it, "
+                                "so the function never runs",
+                                type_name(pap->type));
         if (!items[i] || !elab_fresh_linear_unowned(e, items[i])) continue;
         diag_emit_with_code(DIAG_ERROR, items[i]->span, TUR_E0100_LINEAR_DROPPED,
                             "linear value of type %s is discarded here without "
@@ -4948,6 +4960,32 @@ Expr *elab_let(Elab *e, const Form *call) {
          * let_bridge_sig_tyvar_result.  After every init rewrite above, so an
          * annotation-driven widen or fn shim is never second-guessed. */
         init = let_bridge_sig_tyvar_result(e, init);
+
+        /* vec-of-bare-nullary-ctor: an unannotated local bound to a nullary
+         * constructor of a parametric sum that nothing pinned -- `(None)`,
+         * `(Fail)` -- is the open application, `(Option A)`, as `(none)` is
+         * and as `(Err "x")` is `(Result A cstr)`.  Left at the bare sum it
+         * reached no grounding: `vec-of` binds its first element so, and
+         * `(vec-of (None) (Some 3))` was a `(Vec Option)` that a `(Vec
+         * (Option int))` parameter refused (and an unannotated `let` of it
+         * ICE'd).  Open, the local is a return-only generic call's
+         * (ng_open_poly_local), which a later push, argument or `set!`
+         * grounds, retyping the constructor before it is emitted. */
+        if (!type_ann_form && !is_fat_ann && init && init->kind == EX_CALL &&
+            init->as.call_.n_args == 0 && init->as.call_.ctor &&
+            !e->in_construct_template && !e->toplevel_dynamic &&
+            !lang_span_is_dynamic(init_form->span)) {
+            const CtorDef *c = init->as.call_.ctor;
+            AdtDef *cd = c->adt;
+            if (cd && cd->n_type_params > 0 && cd->n_type_params <= 8 &&
+                !cd->is_refined && c->n_fields == 0 && !c->result_type_form &&
+                init->type.kind == TY_ADT && init->type.as.adt_.def == cd) {
+                Type app = elab_open_app_of_adt(e, cd, init->span);
+                app.copy_kind = init->type.copy_kind;
+                app.substruct = init->type.substruct;
+                init->type = app;
+            }
+        }
 
         Binding *b = binding_new(e, name, init->type, is_mut, false, name_span);
         /* refined-function-types-plan D1: a binding annotated at a refined
@@ -7246,6 +7284,20 @@ static bool expr_is_poly_carrier_fn_var(const Expr *x) {
            x->as.var.binding->is_poly_fn && x->as.var.binding->is_param;
 }
 
+/* vec-of-bare-nullary-ctor: ground an `if` arm that names a local still open
+ * in its constructor's parameters -- `x` of `(let [x (None)] ...)`, or of
+ * `(vec-new)` -- to its sibling's grounded type (elab_ground_open_poly_local
+ * does the binding and its initializer).  False when `arm` is no such local
+ * or the sibling does not ground it. */
+static bool if_ground_open_local_arm(Elab *e, Expr *arm, const Type *other) {
+    if (!arm || arm->kind != EX_VAR || !arm->as.var.binding || !other) return false;
+    Binding *vb = arm->as.var.binding;
+    if (!type_eq(arm->type, vb->type)) return false;
+    if (!elab_ground_open_poly_local(e, vb, other)) return false;
+    arm->type = vb->type;
+    return true;
+}
+
 /* Two carrier fn-parameter arms whose declared fn types differ. */
 static bool if_carrier_arms_disagree(const Expr *a, const Expr *b) {
     if (!expr_is_poly_carrier_fn_var(a) || !expr_is_poly_carrier_fn_var(b))
@@ -7851,6 +7903,15 @@ Expr *elab_if(Elab *e, const Form *call) {
              * T)".  The constructor takes its sibling's type, the one an
              * expected type would have pinned; any other bare-typed branch
              * still mismatches. */
+            result_t = then_->type;
+        } else if (!type_eq(then_->type, else_->type) &&
+                   (if_ground_open_local_arm(e, then_, &else_->type) ||
+                    if_ground_open_local_arm(e, else_, &then_->type))) {
+            /* vec-of-bare-nullary-ctor: `(let [x (None)] (if c x (Some 3)))`
+             * -- an arm naming a local still open in its constructor's
+             * parameters beside a grounded sibling.  The local, its
+             * initializer and the arm take the sibling's type, as the same
+             * local passed to a parameter of that type does. */
             result_t = then_->type;
         } else if (!type_eq(then_->type, else_->type) &&
                    (lang_span_is_dynamic(call->span) || e->toplevel_dynamic) &&
@@ -8645,6 +8706,12 @@ Expr *elab_set(Elab *e, const Form *call) {
             }
         }
     }
+    /* open-container-local-passed-before-push, at a `set!`: `(set! out
+     * (vec-of 7 8))` into a `^mut out (vec-new)` whose own push comes later
+     * stores a `(Vec int)` into a `(Vec A)`.  The stored value grounds the
+     * local, as a parameter of concrete type does. */
+    if (!type_eq(value->type, b->type))
+        (void)elab_ground_open_poly_local(e, b, &value->type);
     if (!type_eq(value->type, b->type)) {
         diag_emit(DIAG_ERROR, value->span,
                   "set!: value type %s does not match binding type %s",

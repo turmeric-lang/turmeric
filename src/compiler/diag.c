@@ -357,6 +357,7 @@ const char *diag_code_to_string(DiagCode code) {
         case TUR_W0044_AWAITER_COMPILED_DIRECT:    return "TUR-W0044";
         case TUR_W0045_UNKNOWN_TYPE_NAME_IS_TYVAR: return "TUR-W0045";
         case TUR_W0046_MATCH_ARM_AFTER_CATCH_ALL: return "TUR-W0046";
+        case TUR_W0047_DISCARDED_PARTIAL_APPLICATION: return "TUR-W0047";
         /* LT1: Linear type errors */
         case TUR_E0100_LINEAR_DROPPED:             return "TUR-E0100";
         case TUR_E0101_LINEAR_USE_AFTER_CONSUME:   return "TUR-E0101";
@@ -577,6 +578,7 @@ DiagCode diag_code_from_string(const char *s) {
     if (strcmp(s, "TUR-W0044") == 0) return TUR_W0044_AWAITER_COMPILED_DIRECT;
     if (strcmp(s, "TUR-W0045") == 0) return TUR_W0045_UNKNOWN_TYPE_NAME_IS_TYVAR;
     if (strcmp(s, "TUR-W0046") == 0) return TUR_W0046_MATCH_ARM_AFTER_CATCH_ALL;
+    if (strcmp(s, "TUR-W0047") == 0) return TUR_W0047_DISCARDED_PARTIAL_APPLICATION;
     /* LT1: Linear type errors */
     if (strcmp(s, "TUR-E0100") == 0) return TUR_E0100_LINEAR_DROPPED;
     if (strcmp(s, "TUR-E0101") == 0) return TUR_E0101_LINEAR_USE_AFTER_CONSUME;
@@ -1363,6 +1365,23 @@ static const DiagExplanation diag_explanations_[] = {
       "Write the constructor as `(None)`, or move the catch-all to the end.\n"
       "See docs/archive/match-catch-all-arm-before-constructor-arms.md.\n",
     },
+    { TUR_W0047_DISCARDED_PARTIAL_APPLICATION,
+      "TUR-W0047: A call with too few arguments is thrown away and never runs\n"
+      "\n"
+      "A defn called with fewer arguments than it declares is a partial\n"
+      "application: the call builds a function value waiting for the rest and\n"
+      "does not run the body.  As a statement -- a `do` item, or any body form\n"
+      "but the last -- that value is discarded, so the call silently does\n"
+      "nothing:\n"
+      "\n"
+      "    (let [m (mutmap-new)]\n"
+      "      (mutmap-set! m 1 10)        ; takes m, a hash, a key and a value\n"
+      "      (mutmap-len m))             ; => 0\n"
+      "\n"
+      "Pass every argument -- `(mutmap-set! m (hash 1) 1 10)` -- or, when the\n"
+      "function value is what you want, bind it or pass it on.\n"
+      "See docs/archive/discarded-partial-application-is-silent.md.\n",
+    },
     { TUR_W0042_SHADOWS_SPECIAL_FORM,
       "TUR-W0042: Definition shadows a special form\n"
       "\n"
@@ -1598,6 +1617,22 @@ static const DiagExplanation diag_explanations_[] = {
       "    (println x))  ; OK: single use\n"
       "\n"
       "Enable with: turc -Xunique-types myfile.tur\n"
+      "\n"
+      "A move-only struct:\n"
+      "A defstruct (or defdata) without ^copy is ^move, so handing a local of it\n"
+      "to a by-value parameter moves it, and a second use is this error -- even\n"
+      "when the callee only reads it:\n"
+      "\n"
+      "  (defstruct P [x : int y : int])\n"
+      "  (defn rd [b : P] : int (.x b))\n"
+      "  (let [b (P 1 2)]\n"
+      "    (rd b)        ; b moved into rd\n"
+      "    (rd b))       ; ERROR\n"
+      "\n"
+      "Fix: take the parameter by borrow when the callee only reads it,\n"
+      "  (defn rd [^borrow b : P] : int (.x b))\n"
+      "or, when every field is copyable, declare the struct ^copy:\n"
+      "  (defstruct ^copy P [x : int y : int])\n"
       "\n"
       "In effect handler clauses:\n"
       "Every handler continuation k is one-shot (unique) by default. Calling\n"

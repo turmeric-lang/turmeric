@@ -1,0 +1,29 @@
+;; A let-bound lambda called with a by-value struct.  The cast at the call
+;; used to be spelled from the argument, so two crossings the lambda's own
+;; signature disagrees with went through unconverted:
+;;   - an element read (vec-get) is the carrier word, not the struct
+;;     (an incompatible-type cc error);
+;;   - a struct wider than 16 bytes is a `const T *` parameter of the
+;;     lambda, but the call passed it by value (a SEGV under ASan).
+
+(defstruct P1 [x : int])
+(defstruct P3 [x : int y : float z : int])
+(defdata Sh (Circle [r : float]) (Sq [s : int]))
+
+(defn main [] : int
+  (let [ps (vec-new)
+        qs (vec-new)
+        ss (vec-new)]
+    (vec-push! ps (P1 7))
+    (vec-push! qs (P3 1 2.5 3))
+    (vec-push! ss (Sq 4))
+    (let [h (fn [p : P1] : int (+ 1 (.x p)))
+          k (fn [p : P3] : float (+ 0.25 (.y p)))
+          m (fn [s : Sh] : int (match s (Circle r) 1 (Sq n) (* 10 n)))
+          q (P3 4 5.5 6)]
+      (println (h (vec-get ps 0)))   ; 8
+      (println (k (vec-get qs 0)))   ; 2.75
+      (println (m (vec-get ss 0)))   ; 40
+      (println (k q))                ; 5.75
+      (println (k (P3 7 8.5 9)))))   ; 8.75
+  0)

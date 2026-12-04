@@ -1,0 +1,20 @@
+;; owned-containers P7: `vmap` lends each element to its function parameter
+;; and keeps what it returns.  A function that returns the element itself
+;; would leave two holders of one element, so the call is refused.
+
+(defstruct Item [id : int tags : (Vec int)])
+
+(defn vmap [A B] [^borrow v : (Vec A) f : (fn [^borrow A] B)] : (Vec B)
+  (let [out    (vec-new)
+        ^mut i 0]
+    (while (< i (vec-len v))
+      (vec-push! out (f (vec-get v i)))
+      (set! i (+ i 1)))
+    out))
+
+(defn main [] : int
+  (let [items (vec-new)]
+    (vec-push! items (Item 1 (vec-of 1 2)))
+    (let [cp (vmap items (fn [^borrow it : Item] : Item it))]
+      (println (vec-len cp))))
+  0)

@@ -22,7 +22,7 @@
   (println (vec-len xs))                            ; 0
   (let [^mut m : (MutableMap int int) (mutmap-new)
         ^mut l : (Option Pos) (Some (Pos 3 3))]
-    (mutmap-set! m 1 2)
+    (mutmap-set! m (hash 1) 1 2)
     (set! m (mutmap-new))
     (println (mutmap-len m))                        ; 0
     (set! l None)

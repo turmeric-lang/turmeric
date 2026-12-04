@@ -13378,6 +13378,7 @@ Expr *elab_defn(Elab *e, const Form *call) {
     e->current_fn_name = name_f->as.sym;
     if (fn_declared_unsafe) e->unsafe_depth++;
     elab_owned_params_mark(e, call, body_start, name_f->as.sym, params, n_params);
+    elab_owned_body_params(name_f->as.sym, params, n_params);
     /* early-return-before-later-consume-leaks: the body's returns start here. */
     const uint32_t param_ret_log_start = e->n_ret_log;
     /* van-laarhoven-lens-composition: expose this fn's single higher-kinded

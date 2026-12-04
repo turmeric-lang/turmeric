@@ -57,3 +57,48 @@ grounded type, as S4 retypes a receiver. Fixtures
 `open-container-local-passed-before-push` (a word splitter, a run grouper
 into a `MutableMap`, a float row builder) and, under
 `--enable=owned-containers`, `owned-open-local-passed-before-push`.
+
+### Follow-up: a parameter of concrete type
+
+That fix covered a parameter that is a type variable grounded by the
+call's other arguments. A parameter declared with a concrete type was still
+refused:
+
+```turmeric
+(defn fill [v : (Vec int) n : int] : void ...)
+
+(let [buf (vec-new)]
+  (fill buf 3))       ; error [TUR-E0001]: function 'fill'
+                      ; arg 1: expected (Vec int), got (Vec A)
+```
+
+The event bus in the next example was refused the same way, at
+`(on bus ...)`, with "got (MutableMap K V)":
+
+```turmeric
+(defn on [bus : (MutableMap int (Vec (fn [int] int))) ev : int
+          f : (fn [int] int)] : void ...)
+
+(let [bus (mutmap-new)]
+  (on bus 1 (fn [x : int] : int (+ x 1))))
+```
+
+A `set!` that stored a concrete container into a `^mut` local was refused
+the same way:
+
+```turmeric
+(let [^mut out (vec-new)]
+  (when (> n 2) (set! out (vec-of 7 8)))   ; error: set!: value type
+  (vec-push! out n)                        ; (Vec int) does not match
+  out)                                     ; binding type (Vec A)
+```
+
+The argument loop grounds a return-only generic call at such a parameter
+(W2), but it did not ground a local bound to one, and `set!` grounded
+nothing. Both now call `elab_ground_open_poly_local` (`elab_call.c`), which
+applies the `ng_open_poly_local` test. When the local's type binds against
+the parameter's type, or the stored value's (`call_collect_type_bindings`),
+the binding and its initializer take that type, and so does the argument.
+
+Fixtures `open-container-local-at-concrete-param` and, under the flag,
+`owned-open-local-at-concrete-param`.

@@ -1,0 +1,52 @@
+; generic-local-takes-callee-tyvar-name: a fresh `(vec-new)` local inside a
+; generic function, pushed an element typed by the function's OWN type
+; variable, takes that variable.  It used to stay `(Vec A)` in vec-new's own
+; open `A`, and a specialization of `vmap [A B]` substituted its `A` there:
+; `out` was declared `Vec__int *` in the `B := float` spec (an incompatible
+; pointer in the emitted C -- an error under GCC 14).  Spelled `[X Y]`, the
+; names did not collide and the local fell back to the int64 carrier.
+
+(defn vmap [A B] [^borrow v : (Vec A) f : (fn [A] B)] : (Vec B)
+  (let [out    (vec-new)
+        ^mut i 0]
+    (while (< i (vec-len v))
+      (vec-push! out (f (vec-get v i)))
+      (set! i (+ i 1)))
+    out))
+
+(defn vfilter [A] [^borrow v : (Vec A) p : (fn [A] bool)] : (Vec A)
+  (let [out    (vec-new)
+        ^mut i 0]
+    (while (< i (vec-len v))
+      (let [x (vec-get v i)]
+        (when (p x) (vec-push! out x)))
+      (set! i (+ i 1)))
+    out))
+
+(defn copy1 [X] [v : (Vec X)] : (Vec X)
+  (let [w (vec-new)]
+    (vec-push! w (vec-get v 0))
+    w))
+
+(defn count-kept [A] [^borrow v : (Vec A) p : (fn [A] bool)] : int
+  (let [kept (vec-new)
+        ^mut i 0]
+    (while (< i (vec-len v))
+      (when (p (vec-get v i)) (vec-push! kept (vec-get v i)))
+      (set! i (+ i 1)))
+    (vec-len kept)))
+
+(defn main [] : int
+  (let [xs [1 2 3 4]
+        fs (vmap xs (fn [x : int] : float (* 1.5 (as float x))))
+        ss (vmap fs (fn [y : float] : cstr (if (> y 3.1) "big" "small")))
+        bs (vfilter fs (fn [y : float] : bool (> y 2.9)))]
+    (println (vec-get fs 0))
+    (println (vec-get fs 3))
+    (println (vec-get ss 1))
+    (println (vec-get ss 2))
+    (println (vec-len bs))
+    (println (vec-get bs 0))
+    (println (vec-get (copy1 fs) 0))
+    (println (count-kept fs (fn [y : float] : bool (< y 4.1)))))
+  0)

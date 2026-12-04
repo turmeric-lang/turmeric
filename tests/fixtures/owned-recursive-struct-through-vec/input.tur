@@ -1,0 +1,33 @@
+;; owned-containers P7: a struct that holds a Vec of itself -- a tree.  The
+;; analysis of what such a struct owns recurses through the element type;
+;; it used to recurse forever (the compiler overflowed its stack).  A tree
+;; built over a local Vec of subtrees is held by its struct local and freed
+;; with the local, subtrees and all.
+(defstruct Tree [val : int kids : (Vec Tree)])
+
+(defn leaf [v : int] : Tree (Tree v (vec-new)))
+
+(defn tree-sum [^borrow t : Tree] : int
+  (let [^mut s (.val t)
+        ^mut i 0]
+    (while (< i (vec-len (.kids t)))
+      (set! s (+ s (tree-sum (vec-get (.kids t) i))))
+      (set! i (+ i 1)))
+    s))
+
+(defn build [i : int] : int
+  (let [kids (vec-new)
+        sub  (vec-new)]
+    (vec-push! sub (leaf i))
+    (vec-push! sub (leaf 1))
+    (vec-push! kids (Tree 10 sub))
+    (vec-push! kids (leaf 3))
+    (let [t (Tree 1 kids)]
+      (tree-sum t))))
+
+(defn go [i : int acc : int] : int
+  (if (= i 50) acc (go (+ i 1) (+ acc (build i)))))
+
+(defn main [] : int
+  (println (go 0 0))
+  0)

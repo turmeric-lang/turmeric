@@ -1,0 +1,2 @@
+input.tur:13:18: error [TUR-E0201]: cannot copy unique value 'b'
+help: 'P' is move-only (a defstruct without ^copy is ^move), so the first use of 'b' moved it.
