@@ -2310,13 +2310,17 @@ chmod +x "$_fj_dir/bin/cmake"
 
 # fj_build <env assignments...> -- <fetch args...>: the logged `--build` lines.
 fj_build() {
+    # `${envs[@]+"${envs[@]}"}` below, not a bare "${envs[@]}": macOS ships
+    # bash 3.2, where expanding an EMPTY array under `set -u` is an "unbound
+    # variable" error -- the subshell died before tur ran and every case with
+    # no environment assignment failed with an empty log.
     local envs=()
     while [ "$1" != "--" ]; do envs+=("$1"); shift; done
     shift
     rm -f "$_fj_dir/log"
     (cd "$_fj_dir/proj" && env -u CMAKE_BUILD_PARALLEL_LEVEL -u TUR_FETCH_JOBS \
         PATH="$_fj_dir/bin:$PATH" FJ_LOG="$_fj_dir/log" FJ_FAIL="$_fj_dir/fail" \
-        "${envs[@]}" "$_golden_tur" fetch "$@" > "$_fj_dir/out" 2>&1)
+        ${envs[@]+"${envs[@]}"} "$_golden_tur" fetch "$@" > "$_fj_dir/out" 2>&1)
     grep -- '^--build' "$_fj_dir/log" 2>/dev/null | sed 's/^--build [^ ]*//; s/^ //'
 }
 fj_expect() {
@@ -2399,13 +2403,17 @@ else
     # No DT_NEEDED entry: the property that lets the binary start anywhere.
     if ! command -v objdump >/dev/null 2>&1; then
         pass "repl-libedit-not-needed (skipped: no objdump)"
-    elif objdump -p "$_golden_tur" 2>/dev/null | grep NEEDED | grep -q libedit; then
-        fail "repl-libedit-not-needed" "tur links libedit again: $(objdump -p "$_golden_tur" | grep NEEDED | tr -s ' \n' ' ')"
     else
-        pass "repl-libedit-not-needed"
+        _el_needed=$(objdump -p "$_golden_tur" 2>/dev/null | grep NEEDED || true)
+        if [[ "$_el_needed" == *libedit* ]]; then
+            fail "repl-libedit-not-needed" "tur links libedit again: $(tr -s ' \n' ' ' <<< "$_el_needed")"
+        else
+            pass "repl-libedit-not-needed"
+        fi
     fi
     # And where the library is installed, the REPL finds it.
-    if ! ldconfig -p 2>/dev/null | grep -q 'libedit\.so'; then
+    _el_libs=$(ldconfig -p 2>/dev/null || true)
+    if [[ "$_el_libs" != *libedit.so* ]]; then
         pass "repl-libedit-loaded (skipped: no libedit on this machine)"
     else
         out=$(printf '(+ 40 2)\n' | HOME="$_el_home/on" "$TUR" repl 2>&1); rc=$?
