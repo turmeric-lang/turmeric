@@ -3413,6 +3413,47 @@ Expr *elab_ascribe(Elab *e, const Form *call) {
         return elab_coerce_to_union(e, inner, ascribed);
     }
 
+    /* ascribe-nil-typed-value-emits-invalid-c: `::` cannot read a `nil` as
+     * anything else.  It reinterprets the operand's word, and a `nil` has none:
+     * the emitter spells one `((void)0)`, so `(:: (when c 5) int)` was a cc
+     * "invalid use of void expression", `(:: nil cstr)` a "void value not
+     * ignored as it ought to be", and through `atomically` -- which declares
+     * its result variable only for a non-nil block -- an undeclared temp.  No
+     * Turmeric diagnostic stood in front of any of them, and the interpreter
+     * printed a value the type says is not there (`when`'s body value).
+     *
+     * Below the `any` and union branches on purpose: both BOX their operand
+     * rather than reinterpret it, and `nil` is a legitimate member of a union.
+     * A type-variable target is left alone too -- it may yet be `nil`.
+     *
+     * One spelling is kept, and made to work: the `nil` LITERAL at a pointer
+     * type, `(:: nil ptr<T>)`, is the null pointer of that type.  A call
+     * already reads a `nil` literal argument at a ptr<void> parameter that way
+     * (elab_call.c, nil-argument-to-ptr-param-emits-void-expression) by
+     * rewriting it to the `0` literal, and the same rewrite here gives the
+     * ascription the one null spelling every back end handles.  Before, it
+     * compiled only as a `perform` argument and was the cc error above as a
+     * call argument or a `let` init.  Only the literal: a nil-typed CALL at a
+     * pointer type is a statement, not a null pointer, and is refused. */
+    if (inner->kind == EX_NIL_LIT && ascribed->kind == TY_PTR_VOID) {
+        Expr *null_lit = expr_new(e->arena, EX_INT_LIT,
+                                  type_from_kind(TY_INT), inner->span);
+        null_lit->as.i = 0;
+        inner = null_lit;
+    }
+    if (inner->type.kind == TY_NIL && ascribed->kind != TY_NIL &&
+        ascribed->kind != TY_TYVAR) {
+        diag_emit(DIAG_ERROR, call->span,
+                  "`::` cannot read a `nil` as %s: `::` reinterprets the "
+                  "value's word, and a `nil` has no value",
+                  type_name(*ascribed));
+        diag_emit(DIAG_NOTE, call->span,
+                  "give the expression a value of its own -- `(do e 0)`, or an "
+                  "`if` with both arms -- or drop the `::` if only the effect "
+                  "is wanted");
+        return NULL;
+    }
+
     /* sealed-opaque: refuse to cross a sealed opaque's representation boundary
      * from outside its declaring module.  Placed before the remaining coercion
      * rules because it is a visibility question, not a representation one --

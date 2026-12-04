@@ -52,16 +52,56 @@
 #include <sys/stat.h>   /* stat() -- logical-cwd identity check */
 #include <unistd.h>
 
-/* libedit readline-compatible API (ships with macOS and most Linux distros).
- * Gracefully degrade to fgets when not available at compile time. */
-#ifdef TURI_HAVE_EDITLINE
+/* Line editing is libedit's readline-compatible API, reached one of two ways:
+ *
+ *   TURI_HAVE_EDITLINE    linked when `tur` is built.  macOS, where libedit is
+ *                         part of the system, and Windows, where it is linked
+ *                         statically.
+ *   TURI_EDITLINE_DLOPEN  loaded when the REPL starts.  Linux.  `tur` then has
+ *                         no libedit in its DT_NEEDED list, so it starts on a
+ *                         machine without the library -- a bare container
+ *                         image -- where the linked form died in the loader
+ *                         before main(), for every command and not only this
+ *                         one (docs/archive/linux-release-binary-needs-libedit-shared-library.md).
+ *
+ * With neither, or when the library is not there to load, the REPL reads with
+ * fgets: no editing, no history, no completion.  TUR_NO_LIBEDIT=1 asks for
+ * that on purpose, in either form.
+ *
+ * TURI_EL_ANY is "one of the two"; el_active() is "and it is on in this
+ * process".  Everything below asks el_active() and calls through EL(). */
+#if defined(TURI_HAVE_EDITLINE)
 #  include <editline/readline.h>
+#  define TURI_EL_ANY 1
+#  define EL(fn) fn
+#  define EL_LINE_BUFFER rl_line_buffer
+#elif defined(TURI_EDITLINE_DLOPEN)
+#  include <dlfcn.h>
+#  define TURI_EL_ANY 1
+/* The eight names the REPL uses, as libedit's <editline/readline.h> declares
+ * them.  They are GNU readline's too, which is what makes them stable: libedit
+ * exists to be called this way. */
+static struct {
+    char  *(*readline)(const char *prompt);
+    int    (*add_history)(const char *line);
+    void   (*using_history)(void);
+    void   (*stifle_history)(int max);
+    int    (*read_history)(const char *path);
+    int    (*write_history)(const char *path);
+    char  **line_buffer;        /* &rl_line_buffer */
+    void   *completion_entry;   /* &rl_completion_entry_function */
+} g_el;
+#  define EL(fn) g_el.fn
+#  define EL_LINE_BUFFER (g_el.line_buffer ? *g_el.line_buffer : NULL)
 #endif
 
-#ifdef TURI_HAVE_EDITLINE
+#ifdef TURI_EL_ANY
 /* E11: tab-completion — current REPL environment for the completion generator.
  * Updated whenever the env is recreated (e.g. after :reset). */
 static TuriEnv *g_completion_env = NULL;
+
+static bool g_el_on = false;
+static bool el_active(void) { return g_el_on; }
 #endif
 
 /* Compiler internals (CMake adds src/ to the include path) */
@@ -212,7 +252,7 @@ static void repl_configure_env(TuriEnv *env) {
  * E11: Tab-completion generator (editline only)
  * ---------------------------------------------------------------------- */
 
-#ifdef TURI_HAVE_EDITLINE
+#ifdef TURI_EL_ANY
 /* Known REPL meta-commands for colon-prefix completion. */
 static const char *const k_meta_cmds[] = {
     ":help", ":quit", ":q",
@@ -237,7 +277,8 @@ static char *tur_completion_generator(const char *text, int state) {
     }
 
     /* installed-spice-libraries IL5: `:spice <TAB>` offers installed names. */
-    if (rl_line_buffer && strncmp(rl_line_buffer, ":spice ", 7) == 0) {
+    const char *el_line = EL_LINE_BUFFER;
+    if (el_line && strncmp(el_line, ":spice ", 7) == 0) {
         static char **names;
         static int    n_names, name_idx;
         if (state == 0) {
@@ -271,7 +312,74 @@ static char *tur_completion_generator(const char *text, int state) {
     }
     return NULL;
 }
-#endif /* TURI_HAVE_EDITLINE */
+
+/* libedit's sonames, most common first.  A name without a slash goes through
+ * the loader's own search (ld.so.cache, LD_LIBRARY_PATH), so this finds the
+ * distribution's copy wherever it lives.  TURI_EDITLINE_HINT is the library
+ * the build found when that was outside the system directories -- Homebrew on
+ * Linux, a Nix store -- where no bare name would reach it. */
+#ifdef TURI_EDITLINE_DLOPEN
+static const char *const k_el_names[] = {
+#  ifdef TURI_EDITLINE_HINT
+    TURI_EDITLINE_HINT,
+#  endif
+    "libedit.so.2",     /* Debian, Ubuntu */
+    "libedit.so.0",     /* Fedora, RHEL, Arch, openSUSE, Alpine */
+    "libedit.so",       /* whatever a -dev package points at */
+    NULL
+};
+
+/* Bind the eight names from one loaded library.  dlsym returns an object
+ * pointer and ISO C has no conversion from one to a function pointer, so each
+ * is copied in as bytes.  Not `*(void **)&field = dlsym(...)`, the form POSIX
+ * shows: that stores through an lvalue of another type, and el_bind reads the
+ * fields back a few lines down, which -O2 is entitled to answer with the
+ * value from before the store. */
+static bool el_bind(void *lib) {
+#  define EL_SYM(field, name) \
+    do { void *sym_ = dlsym(lib, name); memcpy(&g_el.field, &sym_, sizeof sym_); } while (0)
+    EL_SYM(readline,         "readline");
+    EL_SYM(add_history,      "add_history");
+    EL_SYM(using_history,    "using_history");
+    EL_SYM(stifle_history,   "stifle_history");
+    EL_SYM(read_history,     "read_history");
+    EL_SYM(write_history,    "write_history");
+    EL_SYM(line_buffer,      "rl_line_buffer");
+    EL_SYM(completion_entry, "rl_completion_entry_function");
+#  undef EL_SYM
+    /* The first five are the REPL's line reader and its history file; without
+     * any one of them this is not a library to read lines with.  The last
+     * three only make it nicer, and each use checks for its own. */
+    return g_el.readline && g_el.add_history && g_el.using_history &&
+           g_el.read_history && g_el.write_history;
+}
+#endif /* TURI_EDITLINE_DLOPEN */
+
+/* el_start -- turn line editing on for this process, if it can be.
+ * Called once, when the REPL starts and before anything asks el_active().
+ * Returns false when editing was wanted and the library could not be loaded,
+ * so the caller can say so; true otherwise, TUR_NO_LIBEDIT=1 included. */
+static bool el_start(void) {
+    const char *off = getenv("TUR_NO_LIBEDIT");
+    if (off && off[0] != '\0' && strcmp(off, "0") != 0) return true;
+#  ifdef TURI_EDITLINE_DLOPEN
+    for (int i = 0; k_el_names[i]; i++) {
+        /* RTLD_LOCAL: its `readline` and `history` stay out of the way of a
+         * spice image or a JIT'd program that brings its own.  Never closed:
+         * the REPL is the process. */
+        void *lib = dlopen(k_el_names[i], RTLD_NOW | RTLD_LOCAL);
+        if (!lib) continue;
+        if (el_bind(lib)) { g_el_on = true; return true; }
+        dlclose(lib);
+        memset(&g_el, 0, sizeof g_el);
+    }
+    return false;
+#  else
+    g_el_on = true;
+    return true;
+#  endif
+}
+#endif /* TURI_EL_ANY */
 
 /* -------------------------------------------------------------------------
  * Shell-integration markers (OSC 133 semantic prompts, OSC 7 cwd reports).
@@ -461,11 +569,13 @@ static void repl_emit_cwd_marker(void) {
  * available and the line is non-empty. */
 static char *repl_readline(const char *prompt) {
     repl_emit_prompt_marker();
-#ifdef TURI_HAVE_EDITLINE
-    char *line = readline(prompt);
-    if (line && line[0] != '\0') add_history(line);
-    return line; /* readline returns malloc'd memory */
-#else
+#ifdef TURI_EL_ANY
+    if (el_active()) {
+        char *line = EL(readline)(prompt);
+        if (line && line[0] != '\0') EL(add_history)(line);
+        return line; /* readline returns malloc'd memory */
+    }
+#endif
     if (isatty(STDIN_FILENO)) { printf("%s", prompt); fflush(stdout); }
     char buf[4096];
     if (!fgets(buf, sizeof(buf), stdin)) return NULL;
@@ -473,7 +583,6 @@ static char *repl_readline(const char *prompt) {
     while (len > 0 && (buf[len-1] == '\n' || buf[len-1] == '\r'))
         buf[--len] = '\0';
     return strdup(buf);
-#endif
 }
 
 /* -------------------------------------------------------------------------
@@ -481,7 +590,8 @@ static char *repl_readline(const char *prompt) {
  * ---------------------------------------------------------------------- */
 
 static char *history_path(void) {
-#ifdef TURI_HAVE_EDITLINE
+#ifdef TURI_EL_ANY
+    if (!el_active()) return NULL;
     const char *home = getenv("HOME");
     if (!home) return NULL;
     size_t len = strlen(home) + sizeof("/.tur_history");
@@ -1709,35 +1819,59 @@ int turi_repl_run(bool watch_mode) {
          * like a pure-Turmeric session. */
     }
 
-    /* Load history */
-    char *hist_path = history_path();
-#ifdef TURI_HAVE_EDITLINE
-    using_history();
-#ifndef _WIN32
-    /* wineditline (the libedit MSYS2 ships) implements the core readline API but
-     * not stifle_history.  History simply grows unbounded on Windows -- the file
-     * is trimmed on read anyway, so this costs memory in a long session, nothing
-     * more. */
-    stifle_history(1000);
+    /* Line editing, then history.  el_start comes first: history_path and
+     * everything after it ask whether editing is on. */
+#ifdef TURI_EL_ANY
+    if (!el_start() && isatty(STDIN_FILENO) && isatty(STDERR_FILENO)) {
+        /* Only to a person at a terminal: a pipe has no use for editing, and
+         * this line would land in every captured transcript. */
+        fprintf(stderr,
+                ";; line editing is off: libedit is not installed "
+                "(Debian/Ubuntu: apt-get install libedit2)\n");
+    }
 #endif
-    if (hist_path) read_history(hist_path);
-    /* E11: install tab-completion generator.
-     * editline declares rl_completion_entry_function as Function* (int ret)
-     * but actual calling convention is char* — suppress the type mismatch. */
-    g_completion_env = env;
-#  if defined(__clang__)
-#    pragma clang diagnostic push
-#    pragma clang diagnostic ignored "-Wincompatible-function-pointer-types"
-#  elif defined(__GNUC__)
-#    pragma GCC diagnostic push
-#    pragma GCC diagnostic ignored "-Wincompatible-pointer-types"
+    char *hist_path = history_path();
+#ifdef TURI_EL_ANY
+    if (el_active()) {
+        EL(using_history)();
+#  if defined(TURI_EDITLINE_DLOPEN)
+        if (g_el.stifle_history) g_el.stifle_history(1000);
+#  elif !defined(_WIN32)
+        /* wineditline (the libedit MSYS2 ships) implements the core readline
+         * API but not stifle_history.  History simply grows unbounded on
+         * Windows -- the file is trimmed on read anyway, so this costs memory
+         * in a long session, nothing more. */
+        stifle_history(1000);
 #  endif
-    rl_completion_entry_function = tur_completion_generator;
-#  if defined(__clang__)
-#    pragma clang diagnostic pop
-#  elif defined(__GNUC__)
-#    pragma GCC diagnostic pop
+        if (hist_path) EL(read_history)(hist_path);
+        /* E11: install tab-completion generator. */
+        g_completion_env = env;
+#  if defined(TURI_EDITLINE_DLOPEN)
+        if (g_el.completion_entry) {
+            /* completion_entry is &rl_completion_entry_function: a pointer to
+             * the library's own variable, which holds a generator. */
+            char *(*gen)(const char *, int) = tur_completion_generator;
+            memcpy(g_el.completion_entry, &gen, sizeof gen);
+        }
+#  else
+        /* editline declares rl_completion_entry_function as Function* (int
+         * ret) but actual calling convention is char* -- suppress the type
+         * mismatch. */
+#    if defined(__clang__)
+#      pragma clang diagnostic push
+#      pragma clang diagnostic ignored "-Wincompatible-function-pointer-types"
+#    elif defined(__GNUC__)
+#      pragma GCC diagnostic push
+#      pragma GCC diagnostic ignored "-Wincompatible-pointer-types"
+#    endif
+        rl_completion_entry_function = tur_completion_generator;
+#    if defined(__clang__)
+#      pragma clang diagnostic pop
+#    elif defined(__GNUC__)
+#      pragma GCC diagnostic pop
+#    endif
 #  endif
+    }
 #endif
 
     Buf multi;
@@ -1822,7 +1956,7 @@ int turi_repl_run(bool watch_mode) {
                 balance = 0;
                 multi.len = 0;
                 in_sweet_form = false;
-#ifdef TURI_HAVE_EDITLINE
+#ifdef TURI_EL_ANY
                 g_completion_env = env;
 #endif
                 printf(";; session cleared\n");
@@ -1937,7 +2071,7 @@ int turi_repl_run(bool watch_mode) {
                     balance = 0;
                     multi.len = 0;
                     in_sweet_form = false;
-#ifdef TURI_HAVE_EDITLINE
+#ifdef TURI_EL_ANY
                     g_completion_env = env;
 #endif
                 } else {
@@ -2037,7 +2171,7 @@ int turi_repl_run(bool watch_mode) {
                     balance = 0;
                     multi.len = 0;
                     in_sweet_form = false;
-#ifdef TURI_HAVE_EDITLINE
+#ifdef TURI_EL_ANY
                     g_completion_env = env;
 #endif
                     if (dialect != LANG_TURMERIC)
@@ -2278,8 +2412,8 @@ int turi_repl_run(bool watch_mode) {
     }
 
     /* Persist history */
-#ifdef TURI_HAVE_EDITLINE
-    if (hist_path) write_history(hist_path);
+#ifdef TURI_EL_ANY
+    if (hist_path && el_active()) EL(write_history)(hist_path);
 #endif
     free(hist_path);
 

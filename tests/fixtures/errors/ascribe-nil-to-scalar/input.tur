@@ -1,0 +1,9 @@
+;; `::` reinterprets its operand's word, and a `nil` has none.  `when` is typed
+;; `nil`, so `(:: (when c 5) int)` used to be accepted and emit
+;; `(long long)(((void)0))` -- a cc "invalid use of void expression" with no
+;; Turmeric diagnostic in front of it -- while the interpreter printed the body
+;; value its type says is not there.
+;; Regression for docs/archive/ascribe-nil-typed-value-emits-invalid-c.md.
+(defn main [] : int
+  (println (:: (when true 5) int))
+  0)

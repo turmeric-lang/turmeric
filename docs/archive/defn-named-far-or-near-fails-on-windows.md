@@ -1,5 +1,31 @@
 # A function named `far` or `near` does not compile on Windows
 
+**Status: RESOLVED 2026-12-04, for a top-level function or global.** `far`,
+`near`, `pascal`, `cdecl` (`<minwindef.h>`) and `interface`, `small`, `hyper`
+(`<combaseapi.h>`, `<rpcndr.h>`) are guarded like a libc function's name
+(`platform_macros`, `tur_name_collides_libc`, `src/compiler/mangle.c`): a
+bare global of one of these names is emitted with the `tur_u_` prefix, on
+every host, so its C name does not depend on where it was compiled. Pinned by
+`tests/fixtures/platform-macro-names`, which the Windows suite runs against
+the real headers. Checked on Linux by compiling its emitted C with `-Dfar=
+-Dnear= -Dsmall=char -Dinterface=struct -Dpascal=__stdcall -Dcdecl=
+-Dhyper=__int64`: no errors, against 572 with the guard taken back out for
+`far` and `near`.
+
+**A parameter or struct field of these names is still open:**
+[param-or-field-named-far-or-near-fails-on-windows](../reported/param-or-field-named-far-or-near-fails-on-windows.md).
+The first cut of this fix guarded those too, as the C keywords are, and was
+taken back: an inline-C body may name its parameter (`(float)far -
+(float)near` in turmeric-spices' `opengl/math`), and renaming it underneath
+would have broken Linux and macOS, where that compiles today.
+
+**Not done: the second fix direction.** `tests/run.sh` printing `tur build
+timed out (>10s)` for this failure was not looked into; it needs an
+MSYS2/UCRT64 box. The harness prints that line only for exit status 124, so
+either the build did run out its ten seconds printing the error cascade, or
+something on that host maps a cc failure to 124. Worth a look the next time a
+Windows fixture fails to build.
+
 **Severity: low-medium (a C build failure on one platform, with no `.tur`
 diagnostic; the same program builds on Linux and macOS).** Found 2026-12-01
 from CI on a new fixture, `closure-moved-to-its-destination`, whose

@@ -196,7 +196,9 @@ _tur() {
           _arguments \
             '--update[update to the newest allowed revision]' \
             '--dry-run[report what would be fetched]' \
-            '--refetch[bypass system packages]' && ret=0
+            '--refetch[bypass system packages]' \
+            '--frozen[fail if tur.lock would change]' \
+            '(-j --jobs)'{-j,--jobs}'[jobs for a cmake-deps build]:jobs:' && ret=0
           ;;
         install|uninstall|upgrade)
           _arguments \

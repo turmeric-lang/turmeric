@@ -1,0 +1,7 @@
+;; The same refusal through `atomically`, whose result variable is declared
+;; only for a non-nil block: the ascription used to name a temp that was never
+;; declared (cc: '__t202' undeclared).
+;; Regression for docs/archive/ascribe-nil-typed-value-emits-invalid-c.md.
+(defn main [] : int
+  (println (:: (atomically (stm (println 1))) int))
+  0)

@@ -1,5 +1,29 @@
 # `tur fetch` builds `:cmake-deps` one file at a time
 
+**Status: RESOLVED 2026-12-04.** `pkg_cmake_build` (`src/compiler/pkg.c`)
+passes `--parallel <n>`, for the native and the wasm build alike:
+
+- `n` is `tur fetch -j <n>` (also `-j<n>`, `--jobs <n>`, `--jobs=<n>`) when
+  given. The flag sets `TUR_FETCH_JOBS`, as `--refetch` sets
+  `TUR_FETCH_FORCE_FETCH`, so the builds `tur build` and `tur run` start read
+  it too. A count below 1, or not a number, is refused with exit 2.
+- Otherwise, when `CMAKE_BUILD_PARALLEL_LEVEL` is set, no `--parallel` is
+  passed and CMake reads its own variable, as before.
+- Otherwise one job per online processor (`sysconf(_SC_NPROCESSORS_ONLN)`;
+  `NUMBER_OF_PROCESSORS` on Windows, where MinGW has no `sysconf`). The number
+  is always spelled out: a bare `--parallel` is `make -j`, with no limit.
+- A build that fails with more than one job is run once more with
+  `--parallel 1`. What compiled is kept, so the second pass goes straight to
+  the file that failed and its error is the last thing printed.
+
+The guide has it under "How many jobs the build runs (`-j`)"
+(`docs/guides/developing-spices-guide.md`); `tur --help` and the bash and zsh
+completions list the flag. `tests/run-flags.sh` (`fetch-jobs-*`) pins the
+argument for each source of the count and the one-job retry, with a stand-in
+`cmake` that records what it is run with. Measured on four cores, a cold
+fetch of a `:path` dep of 24 C files at about 3.5 s each: 87.7 s with
+`-j 1`, 22.9 s with the default four jobs (84 s of CPU either way).
+
 **Severity:** low (time only; the result is the same).
 
 `tur fetch` runs `cmake --build <dir>` with no parallelism argument. With the

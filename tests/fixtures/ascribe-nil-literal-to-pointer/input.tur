@@ -1,0 +1,22 @@
+;; The `nil` literal ascribed to a pointer type is the null pointer of that
+;; type, as a `nil` literal argument at a ptr<void> parameter already was.
+;; Before, `(:: nil ptr<int>)` compiled only as a `perform` argument: as a
+;; call argument or a `let` init the emitter spliced `((void)0)` in, a cc
+;; error with no Turmeric diagnostic.  Every other nil-typed operand of `::`
+;; is refused (errors/ascribe-nil-to-scalar).
+;; Regression for docs/archive/ascribe-nil-typed-value-emits-invalid-c.md.
+
+(defn typed-null? [p : ptr<int>] : int
+  (if (unsafe (ptr-null? p)) 1 0))
+
+(defn void-null? [p : ptr<void>] : int
+  (if (unsafe (ptr-null? p)) 10 0))
+
+(defn main [] : int
+  (let [p (:: nil ptr<int>)
+        q (:: nil ptr<void>)]
+    (println (typed-null? p))
+    (println (void-null? q))
+    (println (typed-null? (:: nil ptr<int>)))
+    (println (void-null? (:: nil ptr<int>)))
+    0))

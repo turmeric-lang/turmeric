@@ -6,7 +6,8 @@
 /* Phase S1: REPL — interactive read-eval-print loop for `tur repl`.
  *
  * Features:
- *  - libedit/readline line editing and persistent history (~/.tur_history)
+ *  - libedit/readline line editing and persistent history (~/.tur_history);
+ *    on Linux the library is loaded when the REPL starts, not linked
  *  - Multi-line continuation: `..` prompt while parens are unbalanced
  *  - Meta-commands: :help  :quit  :type <expr>  :doc <sym>  :reload <file>
  *  - Colour diagnostics when stdout/stderr are a terminal
