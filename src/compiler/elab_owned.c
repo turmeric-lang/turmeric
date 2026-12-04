@@ -11900,7 +11900,10 @@ static bool ov_r2_defer_lend(const Expr *x, uint32_t i, const Expr *a) {
     const Expr *pa = ov_peel_fn_arg(x->as.call_.args[i]);
     if (!pa || !(ov_is_container(&pa->type) || ov_glue_type(&pa->type))) return false;
     OvR2Pending *p = (OvR2Pending *)arena_alloc(g_ov_r2_elab->arena, sizeof *p);
-    p->call = x;
+    /* (a copy: a later pass may rewrite the call node in place) */
+    Expr *cx = (Expr *)arena_alloc(g_ov_r2_elab->arena, sizeof *cx);
+    *cx = *x;
+    p->call = cx;
     p->i = i;
     p->arg = a;
     p->next = (OvR2Pending *)g_ov_r2_elab->owned_r2_pending;
@@ -11919,7 +11922,11 @@ static bool ov_r2_defer_lend(const Expr *x, uint32_t i, const Expr *a) {
  * the other arguments. */
 typedef struct OvHeldCall {
     struct OvHeldCall *next;
-    const Expr        *call;
+    /* The callee and arguments as recorded: a later pass may rewrite the
+     * call node in place (an HKT dict clone's result unboxed through an
+     * ascription), so it is not read again. */
+    const Binding     *callee;
+    Expr *const       *args;
     Binding           *fnb;
     uint32_t           n;
     int8_t            *rootp;
@@ -12012,7 +12019,8 @@ static void ov_held_call_record(Elab *e, const Expr *x) {
     }
     OvHeldCall *p = (OvHeldCall *)arena_alloc(e->arena, sizeof *p);
     memset(p, 0, sizeof *p);
-    p->call = x;
+    p->callee = x->as.call_.fn_binding;
+    p->args = x->as.call_.args;
     p->fnb = g_ov_cur_fnb;
     p->n = n;
     p->rootp = (int8_t *)arena_alloc(e->arena, n * sizeof *p->rootp);
@@ -12063,7 +12071,7 @@ static void ov_held_calls_walk(Elab *e, const Expr *x) {
  * parameters, so does the caller -- with i's parameter, or the global i or
  * the callee reads, as the read. */
 static bool ov_held_drop_propagate(OvHeldCall *p) {
-    const Binding *fb = p->call->as.call_.fn_binding;
+    const Binding *fb = p->callee;
     uint32_t dr = fb->owned_held_dreadp, dp = fb->owned_held_dropp;
     if (!dp || !p->fnb) return false;
     uint32_t addr = 0, addd = 0;
@@ -12094,7 +12102,7 @@ static bool ov_held_drop_propagate(OvHeldCall *p) {
 }
 
 static bool ov_held_call_propagate(OvHeldCall *p) {
-    const Binding *fb = p->call->as.call_.fn_binding;
+    const Binding *fb = p->callee;
     uint32_t rp = fb->owned_held_readp, cp = fb->owned_held_callp;
     uint64_t tk = fb->owned_held_takes;
     bool dgrew = ov_held_drop_propagate(p);
@@ -12129,7 +12137,7 @@ static bool ov_held_call_propagate(OvHeldCall *p) {
 static void ov_held_call_check(OvHeldCall *p, bool report) {
     (void)ov_held_call_propagate(p);
     if (!report) return;
-    const Binding *fb = p->call->as.call_.fn_binding;
+    const Binding *fb = p->callee;
     uint32_t rp = fb->owned_held_readp, cp = fb->owned_held_callp;
     uint64_t tk = fb->owned_held_takes;
     const char *callee = fb->name ? fb->name->name : "the callee";
@@ -12141,7 +12149,7 @@ static void ov_held_call_check(OvHeldCall *p, bool report) {
     uint64_t gr = fb->owned_held_gread;
     for (uint32_t j = 0; dp && j < p->n && j < 32; j++) {
         if (!(dp & (1u << j))) continue;
-        const Expr *aj = p->call->as.call_.args[j];
+        const Expr *aj = p->args[j];
         if (p->rootg[j] & gr) {
             diag_emit_with_code(DIAG_ERROR, aj->span, TUR_E0720_ELEMENT_BORROW_KEPT,
                 "this global is handed to `%s`, which may drop, replace or take an "
@@ -12154,7 +12162,7 @@ static void ov_held_call_check(OvHeldCall *p, bool report) {
         }
         for (uint32_t i = 0; i < p->n && i < 32; i++) {
             if (i == j || !(dr & (1u << i))) continue;
-            if (!ov_held_args_alias(p->call->as.call_.args[i], aj)) continue;
+            if (!ov_held_args_alias(p->args[i], aj)) continue;
             diag_emit_with_code(DIAG_ERROR, aj->span, TUR_E0720_ELEMENT_BORROW_KEPT,
                 "this container is also handed to `%s` as an earlier or later argument, "
                 "and `%s` may drop, replace or take an element through this one while it "
@@ -12169,7 +12177,7 @@ static void ov_held_call_check(OvHeldCall *p, bool report) {
         if (!(rp & (1u << i))) continue;
         uint64_t g = p->rootg[i];
         if (g && (tk & g)) {
-            diag_emit_with_code(DIAG_ERROR, p->call->as.call_.args[i]->span,
+            diag_emit_with_code(DIAG_ERROR, p->args[i]->span,
                 TUR_E0720_ELEMENT_BORROW_KEPT,
                 "this global is lent to `%s`, which holds a read of one of its elements "
                 "while it calls something that may take one out of the global -- the "
@@ -12183,7 +12191,7 @@ static void ov_held_call_check(OvHeldCall *p, bool report) {
             bool bad = (p->drops[j] & (1u << i)) != 0 ||
                        (g && ((p->tk[j] & g) || p->fnp[j]));
             if (!bad) continue;
-            diag_emit_with_code(DIAG_ERROR, p->call->as.call_.args[j]->span,
+            diag_emit_with_code(DIAG_ERROR, p->args[j]->span,
                 TUR_E0720_ELEMENT_BORROW_KEPT,
                 "this function value may drop, replace or take an element of the "
                 "container passed beside it, and `%s` calls it (itself or through a "
