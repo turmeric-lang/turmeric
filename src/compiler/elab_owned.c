@@ -64,6 +64,14 @@ static void ov_stamp(Binding *b) { if (b) b->own_moved_seq = ++g_ov_move_seq; }
 #define OV_MOVED(b)    ((b)->own_moved = true, ov_stamp((Binding *)(b)))
 #define OV_CONSUMED(b) ((b)->own_consumed_param = true, ov_stamp((Binding *)(b)))
 
+/* P5: R1 moved local `b` into an owner at argument node `a` (the path move
+ * hand-off, ov_move_handoff, finds it again). */
+static void ov_note_move(Binding *b, const Expr *a) {
+    if (!b || !a) return;
+    if (b->owned_n_moves < 4) b->owned_moves[b->owned_n_moves++] = a;
+    else b->owned_n_moves = 5;
+}
+
 /* Set while a scope-exit drop call is elaborated (ov_drop_call), so the
  * free it calls is not taken for the program's own explicit free. */
 static bool g_ov_building_drop;
@@ -1800,9 +1808,12 @@ static uint32_t g_ov_later_n; /* how many g_ov_later_lb has */
 static bool ov_scope_walk(OvWalk *w, const Expr *const *later, uint32_t n_later,
                           const Expr *body, bool body_value_free, bool *saw_free) {
     for (uint32_t i = 0; i < n_later; i++) {
-        const Binding *lb = (w->sv && g_ov_later_lb && i < g_ov_later_n &&
+        /* (A container local's rename, `(let [xs (vec-new) ys xs] ...)`, is
+         * it too -- not a `^mut` one, whose `set!` would free it.) */
+        const Binding *lb = ((w->sv || w->v) && g_ov_later_lb && i < g_ov_later_n &&
                              g_ov_later_lb[i].init == later[i])
                                 ? g_ov_later_lb[i].binding : NULL;
+        if (lb && !w->sv && (lb->is_mut || lb->is_mut_cell)) lb = NULL;
         if (lb && ov_is_v_var(w, later[i])) {
             if (w->n_alias == OV_MAX_ALIAS) { w->overflow = true; return false; }
             w->alias[w->n_alias++] = lb;
@@ -2043,6 +2054,24 @@ static uint32_t ov_do_value_items(const Expr *d) {
 /* Does the let `x` yield a fresh container: a local of its own, initialised
  * fresh, that it keeps nowhere else? */
 static bool ov_let_leaves_yield_fresh(const Expr *x, const Expr *body, int depth);
+/* P5: the binding of the `let` `x` that binding `bi` renames, through a
+ * chain of them -- `(let [xs (vec-of 1) ys xs zs ys] ...)` gives `xs` for
+ * `zs`: a non-`^mut` container local bound to an earlier one of the same
+ * type is that local (ov_scope_walk follows it). */
+static uint32_t ov_let_rename_root(const Expr *x, uint32_t bi) {
+    for (int hops = 0; hops < 8 && bi < x->as.let_.n; hops++) {
+        const Binding *b = x->as.let_.bindings[bi].binding;
+        if (!b || !ov_is_container(&b->type) || b->is_mut || b->is_mut_cell) break;
+        const Expr *iv = ov_peel(x->as.let_.bindings[bi].init);
+        uint32_t j = bi;
+        for (uint32_t q = 0; iv && iv->kind == EX_VAR && q < bi; q++)
+            if (x->as.let_.bindings[q].binding == iv->as.var.binding) { j = q; break; }
+        if (j == bi || !type_eq(x->as.let_.bindings[j].binding->type, b->type)) break;
+        bi = j;
+    }
+    return bi;
+}
+
 static bool ov_let_yields_fresh(const Expr *x, int depth) {
     const Expr *body = x->as.let_.body;
     const Expr *tail = ov_peel(body);
@@ -2055,6 +2084,11 @@ static bool ov_let_yields_fresh(const Expr *x, int depth) {
         for (uint32_t i = 0; i < x->as.let_.n; i++) {
             const Binding *lb = x->as.let_.bindings[i].binding;
             if (lb != tail->as.var.binding) continue;
+            /* A rename of an earlier container local of the same `let`,
+             * `(let [xs (vec-of 1) ys xs] ys)`, is that local: the walk over
+             * it follows the new name (ov_scope_walk's later bindings). */
+            i = ov_let_rename_root(x, i);
+            lb = x->as.let_.bindings[i].binding;
             if (!ov_fresh(x->as.let_.bindings[i].init, depth + 1)) return false;
             const Expr *later[64];
             uint32_t nl = 0;
@@ -2068,10 +2102,16 @@ static bool ov_let_yields_fresh(const Expr *x, int depth) {
              * `(return v)` hands it out as the function's value, which the
              * function's own freshness checks (ov_vret_visit). */
             bool sr = g_ov_ret_free;
+            const LetBinding *sll = g_ov_later_lb;
+            uint32_t sln = g_ov_later_n;
             g_ov_ret_free = true;
+            g_ov_later_lb = x->as.let_.bindings + i + 1;
+            g_ov_later_n = nl;
             bool ok = ov_scope_ok_sets(lb, later, nl, body, /*body_value_free=*/true, &freed,
                                        NULL, NULL);
             g_ov_ret_free = sr;
+            g_ov_later_lb = sll;
+            g_ov_later_n = sln;
             return ok && !freed;
         }
         return false;
@@ -3369,6 +3409,49 @@ static bool ov_binder_field_take(const Expr *a, Span at) {
  * not the scalars beside it, so a read of one of those is still the
  * binder's.  The binder to read past its move, or NULL.  Only a scalar
  * field: another container of it is what the arm's leftover drop frees. */
+static bool ov_span_same(Span a, Span b) {
+    return a.file_id == b.file_id && a.off_start == b.off_start && a.off_end == b.off_end;
+}
+
+/* P5: aliases move together, both ways.  A `let` alias of a local --
+ * `(let [xs (vec-of 1) ys xs] ...)` -- is that local, so once `xs` was moved
+ * (pushed into an owner, stored, handed on), `ys` is a use after the move
+ * too: two owners of one container otherwise (`(vec-of xs ys)` freed it
+ * twice).  Moving the alias already marks the local (owned_alias_of).  A
+ * move-typed rename marks its source moved at the rename itself, which is
+ * no move of the alias; that is the one move skipped. */
+bool elab_owned_alias_check_not_moved(const Binding *b, Span use_span, const char *use_desc) {
+    if (!g_opt_owned_containers || !b) return true;
+    const Binding *cur = b;
+    int guard = 0;
+    /* The rename that moved the nearest source marked every source above it
+     * moved there too (owned_alias_of): that one move is skipped up the
+     * chain. */
+    Span skip = { 0 };
+    bool have_skip = false;
+    for (const Binding *r = b->owned_alias_of; r && !r->is_global && guard < 32;
+         cur = r, r = r->owned_alias_of, guard++) {
+        if (!r->is_moved || span_is_unknown(r->moved_at)) continue;
+        if (have_skip && ov_span_same(skip, r->moved_at)) continue;
+        const Expr *ci = cur->owned_init;
+        if (ci && (ov_span_same(ci->span, r->moved_at) ||
+                   (ov_peel(ci) && ov_span_same(ov_peel(ci)->span, r->moved_at)))) {
+            skip = r->moved_at;
+            have_skip = true;
+            continue;
+        }
+        experiment_warn_if_used("owned-containers");
+        diag_emit_with_code(DIAG_ERROR, use_span, TUR_E0005_USE_AFTER_MOVE,
+                            "use-after-move: %s '%s' is a `let` alias of '%s', which was "
+                            "moved and cannot be used again",
+                            use_desc, b->name ? b->name->name : "?",
+                            r->name ? r->name->name : "?");
+        diag_emit(DIAG_NOTE, r->moved_at, "moved here");
+        return false;
+    }
+    return true;
+}
+
 Binding *elab_owned_taken_binder_read(Elab *e, const Form *recv, const char *field,
                                       uint32_t len) {
     if (!g_opt_owned_containers || !recv || recv->tag != F_SYM || !field) return NULL;
@@ -3483,11 +3566,13 @@ static const char *ov_own_arg_refusal(const Expr *a, Span at) {
             }
             OV_MOVED(b);
             binding_mark_moved(b, at);
+            ov_note_move(b, a);
             /* The local it was bound from is the same closure. */
             for (Binding *r = b->owned_alias_of; r && !r->is_global; r = r->owned_alias_of) {
                 if (r->is_param && !r->owned_lambda_param) OV_CONSUMED(r);
                 OV_MOVED(r);
                 binding_mark_moved(r, at);
+                ov_note_move(r, a);
             }
             return NULL;
         }
@@ -5222,8 +5307,17 @@ typedef struct {
     uint32_t    n_hand;
     Expr      **keep[16];            /* the slots of the leaves that do not */
     uint32_t    n_keep;
+    const Binding *al[8];            /* later bindings of the `let` renaming it */
+    uint32_t    n_al;
     bool        bad;
 } OvHand;
+
+static bool ov_hand_is_v(const OvHand *h, const Binding *v, const Binding *b) {
+    if (b == v) return true;
+    for (uint32_t i = 0; i < h->n_al; i++)
+        if (h->al[i] == b) return true;
+    return false;
+}
 
 static void ov_hand_leaves(OvHand *h, const Binding *v, Expr **slot, int d) {
     Expr *x = *slot;
@@ -5255,8 +5349,9 @@ static void ov_hand_leaves(OvHand *h, const Binding *v, Expr **slot, int d) {
         lt = c;
         c = ov_peel(c->as.let_.body);
     }
-    /* `(if c v (vec-of 9))`: the leaf is `v` itself, handed to the value. */
-    if (!lt && c && c->kind == EX_VAR && c->as.var.binding == v) {
+    /* `(if c v (vec-of 9))`: the leaf is `v` itself (or a rename of it),
+     * handed to the value. */
+    if (!lt && c && c->kind == EX_VAR && ov_hand_is_v(h, v, c->as.var.binding)) {
         if (h->n_args == OV_MAX_ALIAS) { h->bad = true; return; }
         h->args[h->n_args++] = x;
         h->n_hand++;
@@ -5279,7 +5374,8 @@ static void ov_hand_leaves(OvHand *h, const Binding *v, Expr **slot, int d) {
                 for (uint32_t fi = 0; fi < sc->as.call_.n_args; fi++) {
                     const Expr *fa = ov_unhoist_arg(ih, sc->as.call_.args[fi]);
                     const Expr *pf = ov_peel(fa);
-                    if (!pf || pf->kind != EX_VAR || pf->as.var.binding != v) continue;
+                    if (!pf || pf->kind != EX_VAR || !ov_hand_is_v(h, v, pf->as.var.binding))
+                        continue;
                     if (h->n_args == OV_MAX_ALIAS || h->n_args > first) {
                         h->bad = true;
                         return;
@@ -5289,7 +5385,7 @@ static void ov_hand_leaves(OvHand *h, const Binding *v, Expr **slot, int d) {
                 }
                 continue;
             }
-            if (!pa || pa->kind != EX_VAR || pa->as.var.binding != v) continue;
+            if (!pa || pa->kind != EX_VAR || !ov_hand_is_v(h, v, pa->as.var.binding)) continue;
             /* Twice in one value: two owners of one container. */
             if (h->n_args == OV_MAX_ALIAS || h->n_args > first) { h->bad = true; return; }
             h->args[h->n_args++] = a;
@@ -5301,12 +5397,58 @@ static void ov_hand_leaves(OvHand *h, const Binding *v, Expr **slot, int d) {
     h->keep[h->n_keep++] = slot;
 }
 
+/* P5: was the container local `v` moved by a `let` that renames it --
+ * `(let [xs (vec-new) ys xs] ...)`, or a nested `(let [ys xs] ...)`?  The
+ * base compiler marks that a move, but the scope walk follows the new name
+ * as `v` (ov_ok's alias, ov_scope_walk's later bindings), so `v` is still
+ * this scope's to drop.  The first move is the only one (another use is
+ * TUR-E0005), so its span names it. */
+typedef struct { const Binding *v; Span at; bool found; } OvAliasMove;
+static bool ov_alias_move_init(const OvAliasMove *m, const Binding *lb, const Expr *init) {
+    const Expr *x = ov_peel(init);
+    return lb && !lb->is_mut && !lb->is_mut_cell && x && x->kind == EX_VAR &&
+           x->as.var.binding == m->v && type_eq(lb->type, m->v->type) &&
+           (ov_span_same(x->span, m->at) || ov_span_same(init->span, m->at));
+}
+static bool ov_alias_move_visit(const Expr *c, void *ud) {
+    OvAliasMove *m = (OvAliasMove *)ud;
+    if (m->found) return false;
+    if (c->kind == EX_LET)
+        for (uint32_t i = 0; i < c->as.let_.n && !m->found; i++)
+            m->found = ov_alias_move_init(m, c->as.let_.bindings[i].binding,
+                                          c->as.let_.bindings[i].init);
+    cps_visit_children(c, ov_alias_move_visit, ud);
+    return false;
+}
+static bool ov_moved_by_alias(const Binding *v, const LetBinding *lb, uint32_t n_later,
+                              const Expr *body) {
+    if (!v->is_moved || span_is_unknown(v->moved_at)) return false;
+    OvAliasMove m = { v, v->moved_at, false };
+    for (uint32_t i = 0; i < n_later && !m.found; i++)
+        m.found = ov_alias_move_init(&m, lb[i].binding, lb[i].init);
+    if (!m.found && body) ov_alias_move_visit(body, &m);
+    return m.found;
+}
+
 static bool ov_cond_handoff(Elab *e, Binding *v, const Expr *const *later, uint32_t nl,
                             Expr **bodyp, OvKind kind, bool closures, int64_t edesc,
                             bool mmbox, Span span) {
-    if (v->is_mut || v->is_moved || ov_has_backedge(*bodyp)) return false;
+    /* (The caller has checked `v` is not moved but for a rename of it:
+     * ov_moved_by_alias.) */
+    if (v->is_mut || ov_has_backedge(*bodyp)) return false;
     OvHand h;
     memset(&h, 0, sizeof h);
+    /* A later binding of the `let` that renames it, `(let [v (vec-of 1) u v]
+     * (if c u (vec-of 9)))`, is it too (ov_scope_walk follows it). */
+    for (uint32_t i = 0; i < nl && g_ov_later_lb && i < g_ov_later_n; i++) {
+        const Binding *lb = g_ov_later_lb[i].init == later[i] ? g_ov_later_lb[i].binding : NULL;
+        const Expr *iv = ov_peel(later[i]);
+        if (!lb || lb->is_mut || lb->is_mut_cell || !iv || iv->kind != EX_VAR ||
+            !ov_hand_is_v(&h, v, iv->as.var.binding) || !type_eq(lb->type, v->type))
+            continue;
+        if (h.n_al == 8) return false;
+        h.al[h.n_al++] = lb;
+    }
     ov_hand_leaves(&h, v, bodyp, 0);
     if (h.bad || h.n_hand == 0 || h.n_keep == 0) return false;
     OvWalk w;
@@ -5358,6 +5500,213 @@ static bool ov_cond_handoff(Elab *e, Binding *v, const Expr *const *later, uint3
         dw->as.do_.items = items;
         dw->as.do_.n = 2;
         *h.keep[k] = dw;
+    }
+    return true;
+}
+
+/* P5: the path move hand-off.  The container local `v` is moved into an
+ * owner on some paths only -- `(when c (vec-push! kept v))`, one arm of an
+ * `if` or `match` -- so no scope-exit drop serves every path, and the walk
+ * refuses.  Each move R1 made (Binding.owned_moves) must be a statement on
+ * the way down from one branching statement, at the body's top or its
+ * value: every path below it then either runs the move or ends, and the
+ * ones that end drop `v` there (after the leaf's value, or in an `else` the
+ * statement lacked).  Nothing may name `v` after such a path is resolved,
+ * and the plain walk, with the moves exempt, must take the rest. */
+typedef struct {
+    const Binding *v;
+    const Expr    *moves[4];
+    uint32_t       n_moves;
+    uint32_t       found;          /* the moves met as a statement on a path */
+    Expr         **keep[16];       /* the leaves after which `v` is dropped */
+    uint32_t       n_keep;
+    Expr          *els[16];        /* the `if`s whose missing `else` drops it */
+    uint32_t       n_els;
+    bool           bad;
+} OvMovePaths;
+
+typedef struct { const OvMovePaths *h; bool names_v; bool hit; } OvMvFind;
+static bool ov_mv_names_v(const OvMovePaths *h, const Binding *b) {
+    for (int g = 0; b && g < 32; b = b->owned_alias_of, g++)
+        if (b == h->v) return true;
+    return false;
+}
+static bool ov_mv_find_visit(const Expr *c, void *ud) {
+    OvMvFind *f = (OvMvFind *)ud;
+    if (f->hit || !c) return false;
+    if (f->names_v) {
+        if (c->kind == EX_VAR && ov_mv_names_v(f->h, c->as.var.binding)) { f->hit = true; return false; }
+    } else {
+        for (uint32_t i = 0; i < f->h->n_moves; i++)
+            if (c == f->h->moves[i]) { f->hit = true; return false; }
+    }
+    cps_visit_children(c, ov_mv_find_visit, ud);
+    return false;
+}
+/* Does `x` hold one of the moves (names_v false), or name `v` at all? */
+static bool ov_mv_has(const OvMovePaths *h, const Expr *x, bool names_v) {
+    if (!x) return false;
+    OvMvFind f = { h, names_v, false };
+    ov_mv_find_visit(x, &f);
+    return f.hit;
+}
+static bool ov_take_stmt_has(const Expr *x, const Expr *node, int d);
+static int ov_mv_stmt_move(const OvMovePaths *h, const Expr *x) {
+    for (uint32_t i = 0; i < h->n_moves; i++)
+        if (ov_take_stmt_has(x, h->moves[i], 0)) return (int)i;
+    return -1;
+}
+
+static bool ov_mv_stmt(OvMovePaths *h, Expr **slot, bool moved, int d);
+/* The rest of a path from `*slot`, whose value is the path's (or, under a
+ * statement, discarded); `moved`: a move already ran on it. */
+static void ov_mv_leaves(OvMovePaths *h, Expr **slot, bool moved, int d) {
+    Expr *x = *slot;
+    if (!x || d > 12) { h->bad = true; return; }
+    if (moved) {
+        if (ov_mv_has(h, x, true)) h->bad = true;
+        return;
+    }
+    /* A leaf that leaves keeps it (a leak, as before). */
+    if (x->type.kind == TY_NEVER || x->kind == EX_RETURN || x->kind == EX_PANIC ||
+        x->kind == EX_PANIC_WITH) {
+        if (ov_mv_has(h, x, false)) h->bad = true;
+        return;
+    }
+    if (x->kind == EX_DO) {
+        uint32_t n = x->as.do_.n ? ov_do_value_items(x) : 0;
+        if (n == 0) { h->bad = true; return; }
+        for (uint32_t i = 0; i + 1 < n && !h->bad; i++)
+            moved = ov_mv_stmt(h, &x->as.do_.items[i], moved, d + 1);
+        for (uint32_t i = n; i < x->as.do_.n; i++)
+            if (ov_mv_has(h, x->as.do_.items[i], moved)) h->bad = true;
+        if (!h->bad) ov_mv_leaves(h, &x->as.do_.items[n - 1], moved, d + 1);
+        return;
+    }
+    if (x->kind == EX_LET && !elab_let_is_ctl_hoist(x)) {
+        for (uint32_t i = 0; i < x->as.let_.n && !h->bad; i++)
+            moved = ov_mv_stmt(h, &x->as.let_.bindings[i].init, moved, d + 1);
+        if (!h->bad) ov_mv_leaves(h, &x->as.let_.body, moved, d + 1);
+        return;
+    }
+    if (x->kind == EX_IF) {
+        if (ov_mv_has(h, x->as.if_.cond, false)) { h->bad = true; return; }
+        ov_mv_leaves(h, &x->as.if_.then_, false, d + 1);
+        if (x->as.if_.else_or_null) {
+            ov_mv_leaves(h, &x->as.if_.else_or_null, false, d + 1);
+        } else {
+            if (h->n_els == 16) { h->bad = true; return; }
+            h->els[h->n_els++] = x;
+        }
+        return;
+    }
+    if (x->kind == EX_MATCH && x->as.match_.n_arms > 0) {
+        if (ov_mv_has(h, x->as.match_.scrutinee, false)) { h->bad = true; return; }
+        for (uint32_t a = 0; a < x->as.match_.n_arms && !h->bad; a++) {
+            if (ov_mv_has(h, x->as.match_.arms[a].guard, false)) { h->bad = true; return; }
+            ov_mv_leaves(h, &x->as.match_.arms[a].body, false, d + 1);
+        }
+        return;
+    }
+    int m = ov_mv_stmt_move(h, x);
+    if (m >= 0) { h->found |= 1u << m; return; }
+    if (ov_mv_has(h, x, false)) { h->bad = true; return; }
+    if (h->n_keep == 16) { h->bad = true; return; }
+    h->keep[h->n_keep++] = slot;
+}
+
+/* A statement on a path (its value discarded): true once `v` is gone on
+ * every path through it -- moved, or dropped where it ends. */
+static bool ov_mv_stmt(OvMovePaths *h, Expr **slot, bool moved, int d) {
+    Expr *x = *slot;
+    if (!x) return moved;
+    if (moved) {
+        if (ov_mv_has(h, x, true)) h->bad = true;
+        return true;
+    }
+    if (!ov_mv_has(h, x, false)) return false;
+    if (x->kind == EX_IF || x->kind == EX_MATCH || x->kind == EX_DO ||
+        (x->kind == EX_LET && !elab_let_is_ctl_hoist(x))) {
+        ov_mv_leaves(h, slot, false, d + 1);
+        return true;
+    }
+    int m = ov_mv_stmt_move(h, x);
+    if (m >= 0) { h->found |= 1u << m; return true; }
+    h->bad = true;
+    return true;
+}
+
+static bool ov_move_handoff(Elab *e, Binding *v, const Expr *const *later, uint32_t nl,
+                            Expr **bodyp, OvKind kind, bool closures, int64_t edesc,
+                            bool mmbox, Span span) {
+    if (v->is_mut || v->is_mut_cell || v->owned_n_moves == 0 || v->owned_n_moves > 4 ||
+        ov_has_backedge(*bodyp))
+        return false;
+    OvMovePaths h;
+    memset(&h, 0, sizeof h);
+    h.v = v;
+    for (uint32_t i = 0; i < v->owned_n_moves; i++) h.moves[h.n_moves++] = v->owned_moves[i];
+    /* (a move in a later binding's init has no path below it here) */
+    for (uint32_t i = 0; i < nl; i++)
+        if (ov_mv_has(&h, later[i], false)) return false;
+    ov_mv_leaves(&h, bodyp, false, 0);
+    if (h.bad || h.found != (1u << h.n_moves) - 1 || h.n_keep + h.n_els == 0) return false;
+    OvWalk w;
+    memset(&w, 0, sizeof w);
+    w.v = v;
+    for (uint32_t i = 0; i < h.n_moves; i++) w.exempt[w.n_exempt++] = h.moves[i];
+    OvTentSet tent;
+    tent.n = 0;
+    g_ov_tent = &tent;
+    bool freed = false;
+    bool ok = ov_scope_walk(&w, later, nl, *bodyp, /*body_value_free=*/false, &freed);
+    g_ov_tent = NULL;
+    if (!ok || freed || w.n_sets || w.n_rets) return false;
+    Binding *named = ov_drop_name_target(e, v);
+    if (!named) return false;
+    uint32_t nd = h.n_keep + h.n_els;
+    Expr *calls[32];
+    for (uint32_t k = 0; k < nd; k++) {
+        calls[k] = ov_drop_call(e, v, NULL, kind, closures, edesc, mmbox, span);
+        if (!calls[k]) return false;
+        if (named != v) {
+            OvRetarget r = { named, v };
+            ov_retarget_visit(calls[k], &r);
+        }
+    }
+    experiment_warn_if_used("owned-containers");
+    if ((closures || edesc || mmbox) && (kind == OC_VEC || kind == OC_MUTMAP)) {
+        OvElemPatch ep;
+        memset(&ep, 0, sizeof ep);
+        ep.e = e;
+        ep.arena = e->arena;
+        ep.vec_owned = closures ? 4 : ov_elem_desc_bits(edesc);
+        ep.mm_owned = closures ? 1 : mmbox ? 2 : ov_elem_desc_bits(edesc);
+        ep.al[ep.n++] = v;
+        for (uint32_t j = 0; j < nl; j++) ov_elem_patch(&ep, (Expr *)later[j]);
+        ov_elem_patch(&ep, *bodyp);
+    }
+    for (uint32_t k = 0; k < nd; k++) {
+        Expr *dd = ov_drop_defer(e, calls[k], span);
+        ov_tent_register(e, dd, &tent);
+        Expr **items = (Expr **)arena_alloc(e->arena, 2 * sizeof(Expr *));
+        if (k < h.n_keep) {
+            Expr *leaf = *h.keep[k];
+            items[0] = leaf;
+            items[1] = dd;
+            Expr *dw = expr_new(e->arena, EX_DO, leaf->type, leaf->span);
+            dw->as.do_.items = items;
+            dw->as.do_.n = 2;
+            *h.keep[k] = dw;
+        } else {
+            Expr *ifx = h.els[k - h.n_keep];
+            items[0] = expr_new(e->arena, EX_NIL_LIT, TYPE_NIL, ifx->span);
+            items[1] = dd;
+            Expr *dw = expr_new(e->arena, EX_DO, TYPE_NIL, ifx->span);
+            dw->as.do_.items = items;
+            dw->as.do_.n = 2;
+            ifx->as.if_.else_or_null = dw;
+        }
     }
     return true;
 }
@@ -6127,8 +6476,11 @@ static Expr *ov_scope_drops(Elab *e, LetBinding *binds, uint32_t n_binds,
         if (moved_during_init && moved_during_init[k] && container) continue;
         /* Moved by an explicit free alone (the walk below then sees the
          * free and nothing that lets the handle leave): no scope drop, but
-         * the free drops the elements. */
+         * the free drops the elements.  (A rename is no move: the walk
+         * follows it -- ov_moved_by_alias.) */
         bool moved = v->is_moved;
+        if (moved && container && ov_moved_by_alias(v, binds + k + 1, n_binds - k - 1, body))
+            moved = false;
         const Expr *later[64];
         uint32_t nl = 0;
         bool fits = true;
@@ -6222,6 +6574,9 @@ static Expr *ov_scope_drops(Elab *e, LetBinding *binds, uint32_t n_binds,
              * others. */
             if (!moved && ov_cond_handoff(e, v, later, nl, &body, kind, closures, edesc, mmbox,
                                           span))
+                continue;
+            /* P5: a local moved on some paths only, dropped on the others. */
+            if (ov_move_handoff(e, v, later, nl, &body, kind, closures, edesc, mmbox, span))
                 continue;
             /* P5: a lambda that captures it takes it out of the scope, and
              * its env owns it (ov_env_takes). */
@@ -7977,10 +8332,12 @@ bool elab_owned_check_place_value(const Binding *g, const Expr *value) {
         }
         OV_MOVED((Binding *)vb);
         binding_mark_moved((Binding *)vb, value->span);
+        ov_note_move((Binding *)vb, ov_peel(value));
         for (Binding *r = vb->owned_alias_of; r && !r->is_global; r = r->owned_alias_of) {
             if (r->is_param && !r->owned_lambda_param) OV_CONSUMED(r);
             OV_MOVED(r);
             binding_mark_moved(r, value->span);
+            ov_note_move(r, ov_peel(value));
         }
         return true;
     }
@@ -10425,6 +10782,7 @@ static bool ov_let_leaves_fresh(const Expr *x, int d, bool optc) {
                                 break;
                             }
                         if (bi == x->as.let_.n || na == OV_MAX_ALIAS) return false;
+                        bi = ov_let_rename_root(x, bi);
                         for (uint32_t q = first; q < na; q++)
                             if (bix[q] == bi) return false;
                         args[na] = ov_unhoist_arg(ih, fa);
@@ -10446,6 +10804,7 @@ static bool ov_let_leaves_fresh(const Expr *x, int d, bool optc) {
             for (uint32_t j = 0; j < x->as.let_.n; j++)
                 if (x->as.let_.bindings[j].binding == v->as.var.binding) { bi = j; break; }
             if (bi == x->as.let_.n || na == OV_MAX_ALIAS) return false;
+            bi = ov_let_rename_root(x, bi);
             for (uint32_t q = first; q < na; q++)
                 if (bix[q] == bi) return false;
             args[na] = a;
@@ -10481,10 +10840,16 @@ static bool ov_let_leaves_fresh(const Expr *x, int d, bool optc) {
                 w.exempt[w.n_exempt++] = L.drops[q];
             }
         OvTentSet *st = g_ov_tent;
+        const LetBinding *sll = g_ov_later_lb;
+        uint32_t sln = g_ov_later_n;
         g_ov_tent = NULL;
+        g_ov_later_lb = x->as.let_.bindings + bi + 1;
+        g_ov_later_n = nl;
         bool freed = false;
         bool ok = ov_scope_walk(&w, later, nl, x->as.let_.body, false, &freed);
         g_ov_tent = st;
+        g_ov_later_lb = sll;
+        g_ov_later_n = sln;
         if (!ok || freed) return false;
     }
     return true;
@@ -10521,6 +10886,9 @@ static bool ov_let_leaves_yield_fresh(const Expr *x, const Expr *body, int depth
             if (!ov_fresh(y, depth + 1)) return false;
             continue;
         }
+        /* A rename of an earlier local, `(let [v (vec-of 1) u v] (if c u
+         * ...))`, is that local (ov_cond_handoff hands it the same way). */
+        bi = ov_let_rename_root(x, bi);
         if (na == OV_MAX_ALIAS) return false;
         args[na] = y;
         bix[na++] = bi;
@@ -10552,10 +10920,16 @@ static bool ov_let_leaves_yield_fresh(const Expr *x, const Expr *body, int depth
                 w.exempt[w.n_exempt++] = L.drops[q];
             }
         OvTentSet *st = g_ov_tent;
+        const LetBinding *sll = g_ov_later_lb;
+        uint32_t sln = g_ov_later_n;
         g_ov_tent = NULL;
+        g_ov_later_lb = x->as.let_.bindings + bi + 1;
+        g_ov_later_n = nl;
         bool freed = false;
         bool ok = ov_scope_walk(&w, later, nl, x->as.let_.body, false, &freed);
         g_ov_tent = st;
+        g_ov_later_lb = sll;
+        g_ov_later_n = sln;
         if (!ok || freed) return false;
     }
     return true;
@@ -13962,6 +14336,8 @@ Expr *elab_owned_hoist_fresh_args(Elab *e, Expr *call) {
     /* P5: the one argument of an argument's call hoisted instead
      * (ov_nested_fresh_arg), and where. */
     Expr **inner_slot = NULL;
+    /* The inner slot is a struct ov_struct_whole_fresh owns whole. */
+    bool inner_whole = false;
     for (uint32_t i = 0; i < n && i < 32; i++) {
         const Expr *a = ov_peel(call->as.call_.args[i]);
         if (!a) break;
@@ -14006,6 +14382,20 @@ Expr *elab_owned_hoist_fresh_args(Elab *e, Expr *call) {
              * 5)))`: a fresh argument of a callee that lends it or hands it
              * back, whose value this call lends -- freed after this call. */
             if (elig && ov_callee_lends(fb, i)) inner_slot = ov_nested_fresh_arg(e, call, i);
+            /* `(vec-len (.xs (make-box 1)))`: a container field read of a
+             * struct a call builds fresh, every container its own -- the
+             * struct is bound first and its containers freed after this
+             * call, as a local of it read there is. */
+            if (!inner_slot && elig && ov_callee_lends(fb, i) && ra->type.kind != TY_ADT &&
+                a->kind == EX_GET_FIELD) {
+                Expr *sx = a->as.get_field_.struct_expr;
+                const Expr *ps = ov_peel(sx);
+                const AdtDef *sd = sx ? ov_byval_struct(&sx->type) : NULL;
+                if (sd && ps && ps->kind != EX_VAR && ov_struct_whole_fresh(sx, sd, 0)) {
+                    inner_slot = &((Expr *)a)->as.get_field_.struct_expr;
+                    inner_whole = true;
+                }
+            }
             break;
         }
         hoist[i] = true;
@@ -14041,8 +14431,16 @@ Expr *elab_owned_hoist_fresh_args(Elab *e, Expr *call) {
         Binding *tb = lbs[j].binding;
         if (ov_byval_struct(&tb->type)) {
             uint32_t fis[16];
-            uint32_t nf = ov_fresh_struct_fields(lbs[j].init, fis, 16);
             const AdtDef *def = ov_byval_struct(&tb->type);
+            uint32_t nf = 0;
+            if (inner_whole && j == nl - 1) {
+                for (uint32_t fi = 0; fi < def->ctors[0]->n_fields && nf < 16; fi++) {
+                    OvKind fk;
+                    if (ov_struct_field_container(def, fi, &fk)) fis[nf++] = fi;
+                }
+            } else {
+                nf = ov_fresh_struct_fields(lbs[j].init, fis, 16);
+            }
             for (uint32_t q = 0; q < nf; q++) {
                 OvKind fk;
                 (void)ov_struct_field_container(def, fis[q], &fk);

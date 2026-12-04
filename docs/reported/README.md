@@ -40,6 +40,12 @@ directory is worse for triage than no index.
 | --- | --- | --- |
 | ~~[return-of-fn-value-calls-the-tail-lambda](../archive/return-of-fn-value-calls-the-tail-lambda.md)~~ | high (wrong answer or SIGSEGV, no diagnostic) | **RESOLVED 2026-12-04** (archived): a fn-valued function with `(return f)` before a tail lambda was stamped as returning the tail's lambda, so its caller called that lambda's code on `f`'s env (a wrong answer), and a named function returned early stayed a bare code pointer read as a closure box (SIGSEGV). Every `return` now counts as a result leaf: the stamp needs them all to agree, the fat-box normalization boxes them, and the fresh-closure rule declines a body with one. Pinned by `return-of-fn-value` |
 
+## Found probing a move on one path (filed 2026-12-04)
+
+| Report | Severity | One line |
+| --- | --- | --- |
+| [discarded-partial-application-is-silent](discarded-partial-application-is-silent.md) | low (silent no-op) | A call with too few arguments in statement position, `(mutmap-set! m 1 10)` (it takes a hash too), is a partial application whose closure is built and discarded, with no diagnostic; under owned-containers its env also keeps the map local from being dropped |
+
 ## Found fixing a `return` in a `let` binding's init (filed 2026-12-04)
 
 | Report | Severity | One line |

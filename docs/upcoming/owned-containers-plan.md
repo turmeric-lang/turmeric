@@ -2410,6 +2410,67 @@ Each phase lands with a leak-checked fixture for what it frees and an
        is still refused, as is the field it moved and the binder whole.
        Fixtures `owned-match-take-scalar-read` (1096 B leaked flag off, 0
        on) and `errors/owned-match-take-field-reread`.
+     - *A `let` that renames a container local* (2026-12-04). `(let [xs
+       (vec-of 1 2) ys xs] ...)`, a chain of them, or a nested `(let [ys
+       xs] ...)` leaked `xs`, flag off as on: the base compiler marks the
+       rename a move of `xs`, and nothing drops the new name, whose init is
+       not fresh. The scope walk already followed a later binding of the
+       local as the local itself; it does so now for any container local,
+       not only a struct one, unless the new name is `^mut`. And a local
+       whose only move is such a rename (`ov_moved_by_alias`: the rename's
+       span is the one the move was recorded at) is still the scope's to
+       drop, so `xs` is dropped once at the end of its scope -- or not at all
+       when the walk sees the new name handed out (`(vec-push! kept ys)`).
+       A `let` whose value is the new name, `(let [xs (vec-of 1) ys xs]
+       ys)`, is fresh as `xs` would be (`ov_let_rename_root`, read by
+       `ov_let_yields_fresh` and both leaf readers), so a function returning
+       it hands its caller an owner; so is one leaf of an `if` or `match`,
+       `(if c ys (vec-of 9))`, or a constructor's argument there, `(if c
+       (Some ys) None)`: the conditional hand-off reads the new name as the
+       local (`ov_hand_is_v`), and the other leaves drop it.
+       On the way, a use after free the flag let through: an alias moved
+       with its local only one way. Moving `ys` marked `xs` moved
+       (`owned_alias_of`), but moving `xs` left `ys` usable, so `(vec-of xs
+       ys)` built two owners of one container and freed it twice, and
+       `(vec-push! kept xs) (vec-push! kept ys)` stored it twice. Moving the
+       local now moves its aliases too: a use of `ys` after `xs` moved is a
+       TUR-E0005 (`elab_owned_alias_check_not_moved`, from
+       `binding_check_not_moved`; the base compiler's own mark of a
+       move-typed rename, at the rename, is not that move).
+       Fixtures `owned-let-rename` (336 B leaked before, 0 now; 448 B flag
+       off) and `errors/owned-let-rename-moved`. A rename handed out of a
+       nested `let` as its value, `(let [zs (let [ys xs] ys)] ...)`, put
+       into a struct, `(Box ys)`, or moved on one `match` arm still leaks the
+       local (56 B each), as before.
+     - *A container local moved on some paths only* (2026-12-04). `(when c
+       (vec-push! kept xs))`, or a move in one arm of an `if` or `match`,
+       leaked `xs` on the paths that do not move it: the walk refuses a move,
+       and no scope-exit drop serves both. R1 now records the argument node
+       of each move of a local (`Binding.owned_moves`, `ov_note_move`; an
+       alias's move on its local too), and a refused walk tries the path move
+       hand-off (`ov_move_handoff`): each recorded move must be a statement on
+       the way down from the body -- a `do` item, a `let` init or a leaf, not
+       a condition, scrutinee, guard or lambda -- and each path below a
+       branching statement either runs one or ends; a path that ends drops
+       `xs` after its value, and an `if` with no `else` gains one that drops
+       it. Nothing may name `xs` or an alias after a branch that resolved it
+       (the base compiler does not mark a local moved on one path only, so
+       that is checked here), and the plain walk, with the moves exempt, must
+       take everything else. Fixture `owned-move-on-one-path` (616 B leaked
+       before, 0 now; 864 B flag off). A path that leaves early -- a `return`
+       before the move -- keeps it, as before; so does a move into a global
+       place (`set!`), which is not a call the path search reads.
+     - *A field read of a struct a call builds* (2026-12-04). `(vec-len (.xs
+       (make-box 1)))` leaked every container of the struct: the field read
+       is no fresh container, and nothing named the struct. A container field
+       read handed to a callee that lends it, of a struct a call builds fresh
+       whole (`ov_struct_whole_fresh`: a constructor over fresh containers, a
+       rebuild chain, a function that returns one), now binds the struct to a
+       local of the call and frees each of its container fields after it, as
+       `elab_owned_hoist_fresh_args` does for a fresh struct argument. A
+       struct read out of a global, `(.xs (get-g))`, is not fresh and is left
+       alone. Fixture `owned-fresh-struct-field-arg` (672 B leaked before, 0
+       now; the same flag off).
      Still open: a container local of a generic function whose element type
      is its type variable leaks. A drop guarded per specialization (an
      emit-time probe folding to 1 where the element is a scalar or a string)
@@ -2420,9 +2481,10 @@ Each phase lands with a leak-checked fixture for what it frees and an
      unknown; and a `defer` body is emitted as a function of its own, outside
      the specialization, so even there the probe could not see the type. A
      leaf whose value is the local through a call that hands it back, `(if c
-     v (add v 3))`, keeps the hand-off off, and a `let` alias of a container
-     local, `(let [v (vec-of 1) u v] ...)`, leaks it, flag off as on (the
-     base compiler marks `v` moved, so neither is dropped). After a move out
+     v (add v 3))`, keeps the hand-off off, and a `let` rename of a
+     container local handed out of a nested `let` as its value, `(let [zs
+     (let [ys xs] ys)] ...)`, put into a struct or moved on one `match` arm
+     leaks the local. After a move out
      of a `match` binder, a read of another container field of it, `(vec-len
      (.errs p))`, is still a TUR-E0005 (read it first), and so is a second
      move on another branch; a move out of a `let` alias of the binder,
@@ -2443,7 +2505,8 @@ Each phase lands with a leak-checked fixture for what it frees and an
      `owned-lambda-param-view-fresh`, `owned-nested-let-after-statements`,
      `owned-return-in-later-init`, `owned-returns-param-fresh-arg`,
      `owned-sum-struct-rebuild`, `owned-cond-handoff-leaf`,
-     `owned-match-take-scalar-read`,
+     `owned-match-take-scalar-read`, `owned-let-rename`,
+     `owned-move-on-one-path`, `owned-fresh-struct-field-arg`,
      `owned-global-struct-byval-rebuild`, `owned-pipeline-let-dropped` (all
      leak-checked, the same output on all three engines). The builder probe also turned up a base-language
      cc error -- a wide struct parameter (`const T *`) as the value of a

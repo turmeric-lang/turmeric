@@ -488,6 +488,12 @@ struct Binding {
     /* ...and the container field R1 moved out of it (ov_binder_field_take),
      * which the scrutinee's take hand-off exempts. */
     const struct Expr *owned_binder_taken;
+    /* owned-containers-plan P5: the argument nodes R1 moved this local (or
+     * an alias of it) into an owner at, which the path move hand-off finds
+     * as statements on some paths (ov_move_handoff); owned_n_moves is 5
+     * once more than four were seen. */
+    const struct Expr *owned_moves[4];
+    uint8_t       owned_n_moves;
     /* owned-containers-plan P5: the sequence number of this binding's last
      * owned move (elab_owned.c, ov_stamp), so a lambda can tell a capture its
      * body moved (elab_owned_check_capture_moves).  0 when never moved. */

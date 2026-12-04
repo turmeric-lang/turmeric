@@ -1,0 +1,17 @@
+;; owned-containers P5: a `let` alias of a container local is that local, so
+;; once the local was moved into an owner the alias is a use after the move.
+;; Moving the alias already marked the local; moving the local did not mark
+;; the alias, so `(vec-of xs ys)` -- two owners of one container -- built
+;; and freed it twice.
+(def ^mut kept (:: (vec-new) (Vec (Vec int))))
+
+(defn twice [] : int
+  (let [xs (vec-of 1 2)
+        ys xs]
+    (vec-push! kept xs)
+    (vec-push! kept ys)
+    1))
+
+(defn main [] : int
+  (println (twice))
+  0)

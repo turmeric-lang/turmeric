@@ -212,7 +212,8 @@ so far:
   not dropped yet, nor is one matched in an arm that calls its own function
   in tail position (the loop keeps its constant stack). Such a value passed
   straight to a function that only reads its parameter, `(count-toks (lex
-  s))`, is freed after the call.
+  s))`, is freed after the call. So is a struct a call builds when only one
+  of its container fields is read there, `(vec-len (.xs (make-box 1)))`.
 - **A container handed out on one path is dropped on the others.** A
   builder that returns its local in one arm and something else in the other,
   `(let [out (vec-new)] ... (if bad (Err "bad char") (Ok out)))`, frees `out`
@@ -226,6 +227,14 @@ so far:
   gives `out` to the function's value, and every other path still drops it.
   A `return` or `?` in a later binding's init, `(let [out (vec-new) n (?
   (parse s))] ...)`, drops the locals bound before it.
+- **A container moved on one path is dropped on the others.** `(when keep?
+  (vec-push! kept xs))`, or a move in one arm of an `if` or `match`, frees
+  `xs` on each path that does not move it, where that path ends -- after its
+  value, or in the `else` a `when` leaves out. Each move must be a statement
+  on its path (not in a condition or a lambda), and nothing may name `xs` (or
+  an alias of it) after the branch: read it first. Otherwise it keeps the old
+  behaviour, and an early `return` on a path that does not move it leaks it,
+  as before.
 - **A `match` arm may take a container out of a fresh sum.** An arm whose
   value is a container it binds -- `(Some v) v`, or a field of a struct it
   binds, `(Ok p) (.toks p)` -- hands that container to the match's value,
@@ -403,9 +412,13 @@ so far:
   a lambda, a named function or a closure local you then stop using (not a
   parameter); a closure field of a read may be called in place but not kept,
   pushed, or called after the row was replaced.
-- **A `let` alias of a container moves its source.** `(let [b a] (vec-push!
-  outer b))` moves `a` too, so using `a` afterwards is TUR-E0005; an alias
-  of a global's container still belongs to the global (TUR-E0719).
+- **A `let` alias of a container moves with its source.** `(let [b a]
+  (vec-push! outer b))` moves `a` too, so using `a` afterwards is TUR-E0005,
+  and moving `a` moves `b` the same way; an alias
+  of a global's container still belongs to the global (TUR-E0719). An alias
+  nothing takes, `(let [a (vec-of 1 2) b a] (vec-len b))`, is freed once at
+  the end of the scope, and one that is the block's value hands the caller
+  `a`.
 - **A `^mut` global struct may nest structs of containers** -- a game
   holding a player holding an inventory. Read a container through its path,
   `(vec-push! (. (. (. game player) inv) items) 5)`, and the rules above

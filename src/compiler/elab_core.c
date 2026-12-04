@@ -1811,7 +1811,8 @@ bool binding_check_not_moved(Binding *b, Span use_span, const char *use_desc) {
         }
         return false;
     }
-    return true;
+    /* owned-containers-plan P5: an alias of a moved local is moved too. */
+    return elab_owned_alias_check_not_moved(b, use_span, use_desc);
 }
 
 /* Snapshot/restore move-state for all currently visible bindings.

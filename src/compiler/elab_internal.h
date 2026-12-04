@@ -2577,6 +2577,7 @@ int64_t elab_owned_value_desc(const Type *t);
 Expr *elab_owned_hoist_fresh_args(Elab *e, Expr *call);
 bool elab_owned_view_arg_hoist(Elab *e, Expr *init, struct LetBinding *out);
 bool elab_owned_returns_arg_hoist(Elab *e, Expr *init, struct LetBinding *out);
+bool elab_owned_alias_check_not_moved(const Binding *b, Span use_span, const char *use_desc);
 Binding *elab_owned_taken_binder_read(Elab *e, const Form *recv, const char *field,
                                       uint32_t len);
 Expr *elab_owned_hoist_fresh_scrutinee(Elab *e, Expr *m);
