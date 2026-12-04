@@ -20,8 +20,16 @@
 file(READ "${HAMT_H}" _hex HEX)
 string(REGEX REPLACE "([0-9a-f][0-9a-f])" "0x\\1," _bytes "${_hex}")
 # Wrap every 16 bytes so no line runs to tens of kilobytes.
-string(REGEX REPLACE "((0x[0-9a-f][0-9a-f],)(0x[0-9a-f][0-9a-f],)(0x[0-9a-f][0-9a-f],)(0x[0-9a-f][0-9a-f],)(0x[0-9a-f][0-9a-f],)(0x[0-9a-f][0-9a-f],)(0x[0-9a-f][0-9a-f],)(0x[0-9a-f][0-9a-f],)(0x[0-9a-f][0-9a-f],)(0x[0-9a-f][0-9a-f],)(0x[0-9a-f][0-9a-f],)(0x[0-9a-f][0-9a-f],)(0x[0-9a-f][0-9a-f],)(0x[0-9a-f][0-9a-f],)(0x[0-9a-f][0-9a-f],)(0x[0-9a-f][0-9a-f],))"
-       "\\1\n  " _bytes "${_bytes}")
+#
+# ONE group of 80 characters -- sixteen "0xNN," of five -- and not sixteen
+# groups of one byte each inside a seventeenth.  The regex engine of CMake
+# 3.22, which is what Ubuntu 22.04 ships and is above the 3.20 this project
+# asks for, fails that spelling with "Too many parentheses" (3.28 takes it),
+# and the build stopped there.  The hosted CI images hid it by carrying a
+# newer CMake than the distribution's own; the `ubuntu-lts` CI job now builds
+# with /usr/bin/cmake.  docs/archive/build-fails-on-cmake-3-22.md.
+string(REPEAT "." 80 _row)
+string(REGEX REPLACE "(${_row})" "\\1\n  " _bytes "${_bytes}")
 
 file(STRINGS "${HEADER_LIST}" _lines)
 set(_names "")
