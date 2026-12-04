@@ -545,12 +545,41 @@ int tur_name_collides_libc(const char *name, size_t len) {
         "ufromfpxl", "y0", "y0f", "y0l", "y1", "y1f", "y1l", "yn", "ynf",
         "ynl",
     };
+    /* Not functions, but names a header owns just as firmly: object-like
+     * MACROS the Windows headers define in lowercase.  MinGW's <minwindef.h>
+     * has `#define far` and `#define near` (the 16-bit pointer qualifiers, now
+     * empty), so `static int64_t far(int64_t);` loses its name and reads as a
+     * declaration of `int64_t` -- a cc error on Windows only, for a program
+     * that builds everywhere else.  `pascal` and `cdecl` are that header's
+     * too; `interface`, `small` and `hyper` come from the COM/RPC ones
+     * (<combaseapi.h>, <rpcndr.h>), which an inline-C block reaches by
+     * including a Windows API header of its own.
+     *
+     * Hand-written, unlike the two lists above: they are derived from a glibc
+     * host, which defines none of these.  Guarded on EVERY host all the same,
+     * so a symbol's C name does not depend on where the program was compiled.
+     *
+     * Here, with the names guarded only as a bare global, and NOT with the
+     * keywords, which are guarded as a parameter and a struct field too.  A
+     * macro does take the name out of those positions on Windows, but an
+     * inline-C body may name its parameter -- `(float)far - (float)near` is
+     * what a projection matrix's body says -- and that compiles today wherever
+     * the macro is absent.  Renaming the parameter underneath it would break
+     * the platforms that work to fix the one that does not; see
+     * docs/reported/param-or-field-named-far-or-near-fails-on-windows.md.
+     * Sorted for bsearch.  docs/archive/defn-named-far-or-near-fails-on-windows.md. */
+    static const char *const platform_macros[] = {
+        "cdecl", "far", "hyper", "interface", "near", "pascal", "small",
+    };
     return bsearch(name, libc_names,
                    sizeof(libc_names) / sizeof(libc_names[0]),
                    sizeof(libc_names[0]), sorted_strcmp) != NULL ||
            bsearch(name, libm_names,
                    sizeof(libm_names) / sizeof(libm_names[0]),
-                   sizeof(libm_names[0]), sorted_strcmp) != NULL;
+                   sizeof(libm_names[0]), sorted_strcmp) != NULL ||
+           bsearch(name, platform_macros,
+                   sizeof(platform_macros) / sizeof(platform_macros[0]),
+                   sizeof(platform_macros[0]), sorted_strcmp) != NULL;
 }
 
 int tur_name_is_c_keyword(const char *name, size_t len) {
