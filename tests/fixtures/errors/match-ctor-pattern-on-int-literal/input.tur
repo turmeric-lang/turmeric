@@ -1,0 +1,6 @@
+;; match-constructor-patterns-on-int-scrutinee-accepted: an integer literal is
+;; a number, not a sum -- constructor patterns over it are a type error, not a
+;; read of 5 as a pointer to an Option.
+(defn main [] : int
+  (println (match 5 (Some v) v (None) -1))
+  0)

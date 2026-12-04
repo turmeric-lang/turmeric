@@ -4061,6 +4061,24 @@ static Form *match_lower_nested_patterns(Elab *e, const Form *call,
     return mk_let(e, call->span, pairs, 1, lowered);
 }
 
+/* match-constructor-patterns-on-int-scrutinee-accepted: is the `int`
+ * scrutinee `s` a number rather than a sum handle erased to `int`?  An
+ * integer literal is; so is a call whose callee declares a bare type variable
+ * as its result (`mutmap-get`'s V), since the `int` is that variable's
+ * instantiation, a value the program stored.  A binding or call DECLARED `:
+ * int` may be an erased handle -- the Fix and Free encodings return their
+ * sums as `int` and match on them -- so it is still retyped. */
+static bool match_int_scrutinee_is_number(const Expr *s) {
+    while (s && s->kind == EX_ASCRIBE) s = s->as.ascribe_.inner;
+    if (!s) return false;
+    if (s->kind == EX_INT_LIT) return true;
+    if (s->kind != EX_CALL || !s->as.call_.fn_binding) return false;
+    const Type *ft = &s->as.call_.fn_binding->type;
+    if (ft->kind != TY_FN) return false;
+    const Type *dr = ft->as.fn.result_full_type;
+    return dr ? dr->kind == TY_TYVAR : ft->as.fn.result_kind == TY_TYVAR;
+}
+
 Expr *elab_match(Elab *e, const Form *call) {
     /* call->as.list.items[0] = "match"
      * call->as.list.items[1] = scrutinee
@@ -4915,6 +4933,21 @@ Expr *elab_match(Elab *e, const Form *call) {
                 Expr *d = expr_new(e->arena, EX_DEREF, *rtf, scrutinee->span);
                 d->as.deref_.expr = scrutinee;
                 scrutinee = d;
+            } else if (inferred_adt && scrutinee->type.kind == TY_INT &&
+                       match_int_scrutinee_is_number(scrutinee)) {
+                /* match-constructor-patterns-on-int-scrutinee-accepted: an
+                 * `int` that is a number -- a literal, or a call whose
+                 * declared result is a bare type variable instantiated to int
+                 * (`mutmap-get`'s V) -- is not a sum; matching it read the
+                 * integer as a pointer to the sum.  An `int` that is a
+                 * declared handle (the Fix / Free encodings' `: int`) is
+                 * still retyped below. */
+                diag_emit_with_code(DIAG_ERROR, call->as.list.items[1]->span,
+                                    TUR_E0001_TYPE_MISMATCH,
+                                    "match: the scrutinee is an int, but the arms are "
+                                    "patterns of %s",
+                                    inferred_adt->name ? inferred_adt->name : "a sum type");
+                return NULL;
             } else if (inferred_adt) {
                 /* Patch the scrutinee type to the inferred ADT */
                 scrutinee->type = type_adt(inferred_adt);

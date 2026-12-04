@@ -2282,9 +2282,18 @@ Each phase lands with a leak-checked fixture for what it frees and an
        after a statement the base compiler cannot prove pure -- a
        `(vec-push! xs n)` before the lambda, a `set!` of the cell -- has no
        owner, 8 B a call (`fnfield_decide_cell_single` wants pure statements,
-       so that a multi-shot resume cannot build two envs over one cell); a
-       caller that performs does not free a factory's closure, flag off as
-       on; and the interpreter frees no closure env, so not what it holds.
+       so that a multi-shot resume cannot build two envs over one cell); and
+       the interpreter frees no closure env, so not what it holds.
+     - *A factory's closure in a caller that performs* (2026-12-04). A
+       colored caller's `let` has no scope exit, so a factory call's env is
+       reaped at the outermost DK entry's exit instead
+       (`cps_fresh_call_env_freeable`). That check used the plain escape
+       walk, which reads any `perform` as an escape, so `(let [f (make-shift
+       n)] (perform (Log "hi")) (f 10))` leaked the env, 24 B a call, flag
+       off as on. The reap runs after every resume the entry sees, so it now
+       asks the walk the lambda-`let` reap asks, where a `perform` is not an
+       escape (`closure_let_binding_escapes_reaped`). Base fixture
+       `cps-factory-closure-before-perform` (128 B leaked before).
      - *An early `return` that hands a container local over*
        (2026-12-04). `(when found (return (Some out)))` kept `out` from every
        drop: the walk read the `return` as an escape, and the pending drop a
@@ -2304,11 +2313,40 @@ Each phase lands with a leak-checked fixture for what it frees and an
        nothing of the scope around it, and a local whose scope lend is still
        tentative (a callee not yet checked) keeps the old behaviour. Fixture
        `owned-early-return-handoff` (1168 B leaked flag off, 0 on).
-     Still open: a nested `let` with other forms before it in the outer
-     body, `(let [s (make)] (log 1) (let [t (add s 1)] ...))`, leaks as
-     before. So does a payload a callee returns, `(vec-len (unwrap (maybe
-     5)))`, and a container local of a generic function whose element type
-     is its type variable. A move out of a
+     - *A nested `let` after other forms* (2026-12-04). `(let [s (make)]
+       (log 1) (let [t (add s 1)] ...))` leaked `s`: the merge that lets the
+       walk see an inner `let`'s use of an outer local took only a body that
+       was the inner `let` alone. It now takes up to four statements before
+       it, each bound to a hidden local of the merged `let` in its place
+       (`(do STMT 0)`), so they still run first and in order -- when an inner
+       binding names an outer local, the one case the merge changes. A
+       statement that holds a `defer`, or calls a macro other than `when`,
+       `unless` and `cond`, keeps the two `let`s apart: in a binding's init
+       the `defer` would fire at the end of that init. Fixture
+       `owned-nested-let-after-statements` (840 B leaked flag off, 0 on).
+     - *A `return` in a later binding's init* (2026-12-04). `(let [v
+       (vec-of 1 2) n (? (parse s))] ...)` leaked `v` on the `Err` path: the
+       scope drops are noted for early exits only once the body runs, and an
+       init comes before it. Each `return` in a later init (not a lambda's
+       own) now runs the drops of the locals bound before it
+       (`return_.owed_drops`, `ov_owe_init_returns`), after its value is
+       computed, except a `return` that hands one over; a drop left
+       tentative by a forward callee is emptied in place, for those copies
+       too. A struct handed whole to a later binding owns its containers
+       until that binding's init, so a `return` in between drops each of
+       them (`ov_owe_xfer_returns`); after it, the successor's drops and what
+       the struct left behind. So the merge above also takes a statement
+       that may `return` or `?`. The base compiler had the same gap for a
+       `ref` cell, 8 B a call, closed beside it
+       ([return-in-let-init-skips-earlier-drops](../archive/return-in-let-init-skips-earlier-drops.md)).
+       Fixture `owned-return-in-later-init` (2056 B leaked before, 0 now;
+       4344 B flag off).
+     Still open: a payload a callee returns, `(vec-len (unwrap (maybe 5)))`,
+     leaks; so does a container local of a generic function whose element
+     type is its type variable, and a `Result` or `Option` of a struct a
+     builder call makes, `(Ok (inv-add s n "z"))` -- its producer is not
+     seen as fresh, so neither it nor its caller frees the struct's
+     containers. A move out of a
      `match` binder makes the binder moved, so `(do (vec-push! kept (.toks
      p)) (.n p))` is a TUR-E0005 (read `.n` first). A move under an `if` in
      the arm, or out of a `let` local's binder, refuses the scrutinee's drop:
@@ -2324,7 +2362,8 @@ Each phase lands with a leak-checked fixture for what it frees and an
      `owned-struct-param-fields`, `owned-match-take`,
      `owned-lambda-capture-lend`, `owned-lambda-capture-env-owned`,
      `owned-lambda-capture-env-owned-pre`, `owned-lambda-param-view`,
-     `owned-lambda-param-view-fresh`,
+     `owned-lambda-param-view-fresh`, `owned-nested-let-after-statements`,
+     `owned-return-in-later-init`,
      `owned-global-struct-byval-rebuild`, `owned-pipeline-let-dropped` (all
      leak-checked, the same output on all three engines). The builder probe also turned up a base-language
      cc error -- a wide struct parameter (`const T *`) as the value of a

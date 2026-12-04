@@ -1,6 +1,8 @@
 # match-constructor-patterns-on-int-scrutinee-accepted
 
-**Severity: high (SIGSEGV, no diagnostic).** A `match` whose arms are
+**RESOLVED 2026-12-04** for a literal and a type variable's `int`; a
+declared `int` is still retyped (see Fix). Severity was high (SIGSEGV, no
+diagnostic). A `match` whose arms are
 constructor patterns accepts a scrutinee of type `int` -- a literal, or a call
 whose result is `int` -- and the compiled program reads the integer as a
 pointer to the sum.
@@ -60,3 +62,28 @@ a type was defaulted, so a literal, an annotated `int` and an instantiated
   legacy untyped code still leans on the leniency.
 
 Found 2026-12-04 while probing owned-containers-plan P5 with a memoizer.
+
+## Fix
+
+`elab_match` refuses the retyping when the `int` scrutinee is a number
+(`match_int_scrutinee_is_number`, elab_structs.c): an integer literal, or a
+call whose callee declares a bare type variable as its result, so that the
+`int` is the variable's instantiation -- `mutmap-get`'s V. Both are a
+TUR-E0001: "match: the scrutinee is an int, but the arms are patterns of
+Option".
+
+Every other `int` is still retyped. A first cut refused every `int` but an
+un-annotated parameter's carrier default, and `tur check` over the fixture
+corpus turned up the reason it cannot: the Fix and Free encodings
+(`stdlib/fix.tur`, `stdlib/free.tur`) return their sums as a declared `int`
+and their users match on them -- `(match (unroll fix) (Stop v) ...)`,
+`(defn run-calc-op [op : int] : int (match op (CalcAdd a b) ...))`, a `let`
+of `(double-pure 21)` matched on `PureFree` (fixtures `fix`,
+`free-interpreter`, `free-pure`). A declared `int` there is an erased handle,
+and nothing in the type tells it from a number. So a binding or a call
+declared `: int` and matched as a sum still compiles, and still crashes when
+the `int` is really a number; giving those encodings real types is what
+would close that.
+
+Pinned by `tests/fixtures/errors/match-ctor-pattern-on-int` (the memoizer)
+and `tests/fixtures/errors/match-ctor-pattern-on-int-literal`.

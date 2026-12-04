@@ -1,0 +1,12 @@
+;; match-constructor-patterns-on-int-scrutinee-accepted: a `match` whose arms
+;; are constructor patterns refuses an `int` scrutinee the program wrote --
+;; here `mutmap-get`'s V, instantiated to int -- instead of reading the
+;; integer as a pointer to the sum.  An un-annotated parameter (its type is
+;; the carrier default) is still retyped to the sum its patterns name.
+(defn main [] : int
+  (let [cache (:: (mutmap-new) (MutableMap int int))]
+    (mutmap-set! cache (hash 3) 3 9)
+    (println (match (mutmap-get cache (hash 3) 3)
+               (Some v) v
+               (None) -1)))
+  0)

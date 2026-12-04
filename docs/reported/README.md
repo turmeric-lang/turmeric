@@ -40,11 +40,18 @@ directory is worse for triage than no index.
 | --- | --- | --- |
 | ~~[return-of-fn-value-calls-the-tail-lambda](../archive/return-of-fn-value-calls-the-tail-lambda.md)~~ | high (wrong answer or SIGSEGV, no diagnostic) | **RESOLVED 2026-12-04** (archived): a fn-valued function with `(return f)` before a tail lambda was stamped as returning the tail's lambda, so its caller called that lambda's code on `f`'s env (a wrong answer), and a named function returned early stayed a bare code pointer read as a closure box (SIGSEGV). Every `return` now counts as a result leaf: the stamp needs them all to agree, the fat-box normalization boxes them, and the fresh-closure rule declines a body with one. Pinned by `return-of-fn-value` |
 
+## Found fixing a `return` in a `let` binding's init (filed 2026-12-04)
+
+| Report | Severity | One line |
+| --- | --- | --- |
+| [let-bound-lambda-env-leaks-on-early-return](let-bound-lambda-env-leaks-on-early-return.md) | low (leak) | A lambda bound by `let` and only called in its scope has its env freed when the `let` finishes, but an early `return` -- in the body or a later binding's init -- skips the free: the emitter collects env frees only for a body with no `return` and never puts them on the early-exit channel |
+| ~~[return-in-let-init-skips-earlier-drops](../archive/return-in-let-init-skips-earlier-drops.md)~~ | medium (leak) | **RESOLVED 2026-12-04** (archived): a `return` or `?` in a `let` binding's init ran before the body noted the `let`'s scope drops, so it skipped the drops of the bindings before it -- a `ref` cell, 8 B a call, or under `--enable=owned-containers` a container local. Each such `return` now runs them itself (`return_.owed_drops`), after its value is computed. Pinned by `return-in-let-init-drops-earlier` and `owned-return-in-later-init` |
+
 ## Found probing owned-containers-plan P5 with a memoizer (filed 2026-12-04)
 
 | Report | Severity | One line |
 | --- | --- | --- |
-| [match-constructor-patterns-on-int-scrutinee-accepted](match-constructor-patterns-on-int-scrutinee-accepted.md) | high (SIGSEGV, no diagnostic) | `(match 5 (Some v) v (None) -1)` passes `tur check`: `elab_match` retypes any non-ADT scrutinee to the first constructor's ADT, a leniency meant for a defaulted `int` parameter that cannot tell one from a real `int`. A memoizer matching `(mutmap-get ...)` (which returns `V`) as an `Option` segfaults on its first hit, flag on or off. Fix directions in the report |
+| ~~[match-constructor-patterns-on-int-scrutinee-accepted](../archive/match-constructor-patterns-on-int-scrutinee-accepted.md)~~ | high (SIGSEGV, no diagnostic) | **RESOLVED 2026-12-04** (archived): constructor patterns over an integer literal, or over a call whose declared result is a type variable instantiated to `int` (`mutmap-get`'s V, the memoizer), are a TUR-E0001 instead of a read of the integer as a pointer to the sum. A binding or call declared `: int` is still retyped -- the Fix and Free encodings match on their sums erased to `int`. Pinned by `errors/match-ctor-pattern-on-int` and `errors/match-ctor-pattern-on-int-literal` |
 
 ## Found executing owned-containers-plan P5, a builder that hands its struct back (filed 2026-12-04)
 

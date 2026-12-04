@@ -1235,7 +1235,11 @@ void elab_owned_resolve_tentative_lends(Elab *e) {
             else ok = ov_callee_lends_or_returns_arg(fb, t->param, &t->at);
         }
         if (ok || !p->drop || p->drop->kind != EX_DEFER) continue;
-        p->drop->as.defer_.body = expr_new(e->arena, EX_NIL_LIT, TYPE_NIL, p->drop->span);
+        /* In place: a `return` from a later init may run the same call
+         * (ov_owe_init_returns), and it is cancelled there too. */
+        Expr *nil = expr_new(e->arena, EX_NIL_LIT, TYPE_NIL, p->drop->span);
+        if (p->drop->as.defer_.body) *p->drop->as.defer_.body = *nil;
+        else p->drop->as.defer_.body = nil;
         p->drop->as.defer_.n_captures = 0;
     }
 }
@@ -5578,6 +5582,126 @@ Expr *elab_owned_container_scope_drops(Elab *e, LetBinding *binds, uint32_t n_bi
     g_ov_scope_nl = snl;
     return r;
 }
+/* return-in-let-init-skips-earlier-drops: the `return`s of `x` (not a
+ * lambda's own), for ov_owe_init_returns. */
+typedef struct { Expr *rets[32]; uint32_t n; bool over; } OvInitRets;
+static bool ov_init_rets_visit(const Expr *c, void *ud) {
+    OvInitRets *r = (OvInitRets *)ud;
+    if (c->kind == EX_CLOSURE) return false;
+    if (c->kind == EX_RETURN) {
+        if (r->n == 32) { r->over = true; return true; }
+        r->rets[r->n++] = (Expr *)c;
+    }
+    return cps_visit_children(c, ov_init_rets_visit, ud);
+}
+
+/* return-in-let-init-skips-earlier-drops: `call` is run by each `return` of
+ * the inits binds[from..to) (not a lambda's own) that does not hand over one
+ * of `cap` (return_.owned_hands). */
+static void ov_owe_returns_in(Elab *e, LetBinding *binds, uint32_t from, uint32_t to,
+                              Binding *const *cap, uint32_t n_cap, Expr *call) {
+    for (uint32_t j = from; j < to; j++) {
+        OvInitRets r;
+        r.n = 0;
+        r.over = false;
+        if (binds[j].init) (void)ov_init_rets_visit(binds[j].init, &r);
+        if (r.over) return;
+        for (uint32_t i = 0; i < r.n; i++) {
+            bool hands = false;
+            for (uint32_t h = 0; h < r.rets[i]->as.return_.n_owned_hands && !hands; h++)
+                for (uint32_t c = 0; c < n_cap && !hands; c++)
+                    hands = r.rets[i]->as.return_.owned_hands[h] == cap[c];
+            if (!hands) elab_return_owe(e, r.rets[i], call);
+        }
+    }
+}
+
+/* return-in-let-init-skips-earlier-drops: the scope drop `d` of binds[k] is
+ * pending only once the body runs (the do-emitter notes it for the body's
+ * early exits), so a `return` from a later binding's init -- `(let [xs (make)
+ * n (? (parse s))] ...)` -- left without it.  Each such `return` runs the same
+ * call itself (return_.owed_drops), after its value is computed.  Not one
+ * that hands binds[k] over (return_.owned_hands).  A drop that names a later
+ * binding too -- what a struct handed on left behind (ov_leftover_drops), a
+ * drop retargeted to a shadowing binding -- is owed only after that one is
+ * bound. */
+static void ov_owe_init_returns(Elab *e, LetBinding *binds, uint32_t n_binds, uint32_t k,
+                                Expr *d) {
+    if (!d || d->kind != EX_DEFER || !d->as.defer_.body || k + 1 >= n_binds) return;
+    uint32_t from = k + 1;
+    for (uint32_t c = 0; c < d->as.defer_.n_captures; c++)
+        for (uint32_t m = k + 1; m < n_binds; m++)
+            if (d->as.defer_.captures[c] == binds[m].binding && m + 1 > from) from = m + 1;
+    Binding *cap[1] = { binds[k].binding };
+    if (d->as.defer_.n_captures)
+        ov_owe_returns_in(e, binds, from, n_binds, d->as.defer_.captures,
+                          d->as.defer_.n_captures, d->as.defer_.body);
+    else
+        ov_owe_returns_in(e, binds, from, n_binds, cap, 1, d->as.defer_.body);
+}
+
+/* return-in-let-init-skips-earlier-drops: a struct local handed whole to a
+ * later binding's rebuild (ov_struct_whole_xfer) still owns every container
+ * before that binding's init runs, and drops none of them itself -- so a
+ * `return` from an init in between, `(let [s (make) _ (? (check)) t (add s
+ * 1)] ...)`, runs a drop of each container field of `s`.  Handed to the
+ * `let`'s value, it owns them through every later init.  (Not in the
+ * successor's own init: what part of it ran before the `return` is not
+ * known here.) */
+static void ov_owe_xfer_returns(Elab *e, LetBinding *binds, uint32_t n_binds, uint32_t k,
+                                Binding *succ, bool to_value, Span sp) {
+    Binding *v = binds[k].binding;
+    const AdtDef *def = ov_byval_struct(&v->type);
+    if (!def || k + 1 >= n_binds) return;
+    uint32_t upto = n_binds;
+    if (!to_value) {
+        if (!succ) return;
+        upto = k + 1;
+        while (upto < n_binds && binds[upto].binding != succ) upto++;
+        if (upto == n_binds) return;
+    }
+    /* Any `return` in between at all?  (The drops are elaborated only then.) */
+    bool any = false;
+    for (uint32_t j = k + 1; j < upto && !any; j++) {
+        OvInitRets r;
+        r.n = 0;
+        r.over = false;
+        if (binds[j].init) (void)ov_init_rets_visit(binds[j].init, &r);
+        any = r.n > 0;
+    }
+    if (!any) return;
+    Arena *a = e->arena;
+    const CtorDef *cd = def->ctors[0];
+    Binding *to = binding_new(e, intern_cstr(e->st, "__ov_xfer_old"), v->type, false, false, sp);
+    Scope tmp;
+    scope_init(&tmp, e->scope);
+    scope_add(&tmp, to);
+    Scope *saved = e->scope;
+    e->scope = &tmp;
+    for (uint32_t fi = 0; fi < cd->n_fields; fi++) {
+        OvKind k2;
+        if (!ov_struct_field_container(def, fi, &k2)) continue;
+        const Type *ft = cd->fields[fi].full_type;
+        bool cl = false;
+        OvKind k3;
+        (void)ov_drop_eligible(ft, &k3, &cl);
+        OvCformUd ud = { to, cd->fields[fi].name };
+        Form *f = ov_drop_form(e, ov_cform_target, &ud, k2, cl, ov_elem_desc(ft),
+                               ov_mm_boxed_vals(ft), sp);
+        bool sb = g_ov_building_drop;
+        g_ov_building_drop = true;
+        Expr *x = f ? elab_form(e, f) : NULL;
+        g_ov_building_drop = sb;
+        if (!x) continue;
+        OvRetarget r1 = { to, v };
+        ov_retarget_visit(x, &r1);
+        ov_owe_returns_in(e, binds, k + 1, upto, &v, 1, x);
+    }
+    e->scope = saved;
+    scope_free(&tmp);
+    (void)a;
+}
+
 static Expr *ov_scope_drops(Elab *e, LetBinding *binds, uint32_t n_binds,
                             const bool *moved_during_init, Expr *body, Span span) {
     /* The frees are the compiled program's and the JIT's.  The interpreter
@@ -5634,7 +5758,13 @@ static Expr *ov_scope_drops(Elab *e, LetBinding *binds, uint32_t n_binds,
     }
     Expr *drops[16];
     uint32_t n_drops = 0;
+    /* Which binding each drop is for (ov_owe_init_returns): the drops an
+     * iteration adds are its binding's. */
+    uint32_t drop_k[16];
+    uint32_t own_from = 0, k_last = 0;
     for (uint32_t k = 0; k < n_binds && n_drops < 16; k++) {
+        for (; own_from < n_drops; own_from++) drop_k[own_from] = k_last;
+        k_last = k;
         g_ov_scope_lb = binds + k + 1;
         g_ov_scope_nl = n_binds - k - 1;
         Binding *v = binds[k].binding;
@@ -5752,6 +5882,8 @@ static Expr *ov_scope_drops(Elab *e, LetBinding *binds, uint32_t n_binds,
                 if (succ && n_drops < 16)
                     n_drops += ov_xfer_leftover_drops(e, v, succ, drops + n_drops,
                                                       16 - n_drops, span);
+                if (v->owned_whole_xfer)
+                    ov_owe_xfer_returns(e, binds, n_binds, k, succ, to_value, span);
             }
             g_ov_later_lb = NULL;
             if (moved || (moved_during_init && moved_during_init[k]))
@@ -5848,6 +5980,9 @@ static Expr *ov_scope_drops(Elab *e, LetBinding *binds, uint32_t n_binds,
         for (uint32_t i = 0; i < n_sets; i++)
             ov_mut_set_patch(e, sets[i], v, kind, edesc, mmbox);
     }
+    for (; own_from < n_drops; own_from++) drop_k[own_from] = k_last;
+    for (uint32_t i = 0; i < n_drops; i++)
+        ov_owe_init_returns(e, binds, n_binds, drop_k[i], drops[i]);
     /* A fresh struct rebuilt right in the `let`'s value, `(spawn
      * (world-new) 1)`: what the rebuild replaced of it is freed. */
     (void)ov_rebuild_leftovers(e, ov_let_value_slot(&body), NULL, 0, span);

@@ -4060,6 +4060,49 @@ static bool elab_let_merge_ok(Elab *e, const Form *ob, const Form *ib) {
     return true;
 }
 
+/* Does the statement `f` hold a `defer`?  A statement merged into a binding
+ * (elab_let's nested-let merge) runs inside a binding's init, so a `defer`
+ * would fire at the end of the binding's `do`, not of the outer `let`.  A
+ * macro other than `when`, `unless` and `cond` may expand to one.  (A
+ * `return` or `?` is fine there: a `return` in an init runs the drops of the
+ * locals bound before it -- return-in-let-init-skips-earlier-drops.) */
+static bool elab_form_may_defer(Elab *e, const Form *f, int d) {
+    if (!f || d > 64) return true;
+    if (f->tag == F_SYM)
+        return f->as.sym == e->sym_defer;
+    if (f->tag == F_LIST || f->tag == F_VEC) {
+        if (f->tag == F_LIST && f->as.list.len > 0 && f->as.list.items[0]->tag == F_SYM) {
+            const Symbol *h = f->as.list.items[0]->as.sym;
+            if (h != e->sym_when && h != e->sym_unless &&
+                h != intern_cstr(e->st, "cond") && elab_lookup_macro(e, h))
+                return true;
+        }
+        for (uint32_t i = 0; i < f->as.list.len; i++)
+            if (elab_form_may_defer(e, f->as.list.items[i], d + 1)) return true;
+    }
+    return false;
+}
+
+/* Does the form `f` name any symbol of the binding vector `vec` (other than
+ * `_`)?  An over-approximation: a binding's name, or a symbol of its init. */
+static bool elab_form_names_any_of(Elab *e, const Form *f, const Form *vec, int d) {
+    if (!f || d > 64) return true;
+    if (f->tag == F_SYM) {
+        for (uint32_t i = 0; i < vec->as.list.len; i += 2) {
+            const Form *n = vec->as.list.items[i];
+            if (n->tag == F_SYM && n->as.sym == f->as.sym &&
+                n->as.sym != intern_cstr(e->st, "_"))
+                return true;
+        }
+        return false;
+    }
+    if (f->tag == F_LIST || f->tag == F_VEC) {
+        for (uint32_t i = 0; i < f->as.list.len; i++)
+            if (elab_form_names_any_of(e, f->as.list.items[i], vec, d + 1)) return true;
+    }
+    return false;
+}
+
 Expr *elab_let(Elab *e, const Form *call) {
     /* (let [b1 i1 b2 i2 ...] body...)
      * Named-let: (let name [p1 v1 ...] body...) -- desugar to letrec */
@@ -4089,19 +4132,43 @@ Expr *elab_let(Elab *e, const Form *call) {
          * place -- so the hand-off from `s` to `t` is decided as it is in
          * `(let [s (make) t (add s 1)] ...)`: the inner `let` would otherwise
          * settle `t` before the outer one knows `s` hands its struct on. */
-        if (call->as.list.len == 3 && call->as.list.items[1]->tag == F_VEC) {
-            const Form *in = call->as.list.items[2];
+        /* Statements ahead of the inner `let`, `(let [s (make)] (log 1) (let
+         * [t (add s 1)] ...))`, run where they ran: each becomes a hidden
+         * binding `__ov_stmt_N (do STMT 0)` between the two vectors. */
+        /* With statements, only where it can matter: an inner binding names
+         * an outer local (otherwise the two `let`s decide alike). */
+        uint32_t n_st = call->as.list.len >= 3 ? call->as.list.len - 3 : 0;
+        bool st_ok = n_st <= 4;
+        for (uint32_t q = 0; st_ok && q < n_st; q++)
+            if (elab_form_may_defer(e, call->as.list.items[2 + q], 0)) st_ok = false;
+        if (call->as.list.len >= 3 && st_ok && call->as.list.items[1]->tag == F_VEC) {
+            const Form *in = call->as.list.items[call->as.list.len - 1];
             if (in->tag == F_LIST && in->as.list.len >= 3 &&
                 in->as.list.items[0]->tag == F_SYM &&
                 in->as.list.items[0]->as.sym == e->sym_let &&
                 in->as.list.items[1]->tag == F_VEC &&
-                call->as.list.items[1]->as.list.len + in->as.list.items[1]->as.list.len <= 24 &&
+                (n_st == 0 ||
+                 elab_form_names_any_of(e, in->as.list.items[1], call->as.list.items[1], 0)) &&
+                call->as.list.items[1]->as.list.len + 2 * n_st +
+                        in->as.list.items[1]->as.list.len <= 24 &&
                 elab_let_merge_ok(e, call->as.list.items[1], in->as.list.items[1])) {
                 const Form *ob = call->as.list.items[1], *ib = in->as.list.items[1];
-                uint32_t nb = ob->as.list.len + ib->as.list.len;
+                uint32_t nb = ob->as.list.len + 2 * n_st + ib->as.list.len;
                 Form **bi = (Form **)arena_alloc(e->arena, (nb ? nb : 1) * sizeof(Form *));
                 memcpy(bi, ob->as.list.items, ob->as.list.len * sizeof(Form *));
-                memcpy(bi + ob->as.list.len, ib->as.list.items, ib->as.list.len * sizeof(Form *));
+                static uint32_t s_stmt_n;
+                for (uint32_t q = 0; q < n_st; q++) {
+                    const Form *st = call->as.list.items[2 + q];
+                    char nm[32];
+                    snprintf(nm, sizeof nm, "__ov_stmt_%u", s_stmt_n++);
+                    Form *dz[3] = { form_sym(e->arena, st->span, e->sym_do), (Form *)st,
+                                    form_int(e->arena, st->span, 0) };
+                    bi[ob->as.list.len + 2 * q] =
+                        form_sym(e->arena, st->span, intern_cstr(e->st, nm));
+                    bi[ob->as.list.len + 2 * q + 1] = form_list(e->arena, st->span, dz, 3);
+                }
+                memcpy(bi + ob->as.list.len + 2 * n_st, ib->as.list.items,
+                       ib->as.list.len * sizeof(Form *));
                 uint32_t nl = in->as.list.len;
                 Form **li = (Form **)arena_alloc(e->arena, nl * sizeof(Form *));
                 li[0] = call->as.list.items[0];
@@ -5370,6 +5437,9 @@ Expr *elab_let(Elab *e, const Form *call) {
      * move-state tracking across all elaboration phases. */
 
     Expr *body = NULL;
+    /* return-in-let-init-skips-earlier-drops: the returns logged from here on
+     * are the body's; those before it, an init's. */
+    const uint32_t ret_body_start = e->n_ret_log;
     if (rc == 0) {
         uint32_t body_count = call->as.list.len - 2;
         if (body_count == 0) {
@@ -5537,6 +5607,16 @@ Expr *elab_let(Elab *e, const Form *call) {
                 if (!kind_ok) continue;
                 if (binding_moved_during_init[k] || lb->is_moved || lb->is_linear_consumed)
                     elab_returns_release(e, ret_log_start, lb, call->span);
+                /* return-in-let-init-skips-earlier-drops: one this let drops
+                 * at scope exit is released by that drop only on a `return`
+                 * from the body, whose do-emitter notes it pending.  A
+                 * `return` from a later binding's init -- `(let [r (ref 5) h
+                 * (? (halve n))] ...)` -- leaves before the body is reached,
+                 * so it releases the local itself.  (A `return` before the
+                 * local is bound does not hold it: `return_.owned`.) */
+                else if (!is_binding_consumed(body, lb))
+                    elab_returns_release_upto(e, ret_log_start, ret_body_start, lb,
+                                              call->span);
             }
             /* First, collect all ref binding names that need drops (excluding moved ones) */
             uint32_t n_refs = 0;
@@ -9246,8 +9326,28 @@ static void return_owes_drop(Elab *e, Expr *ret, Binding *b, Expr *drop_call) {
     ret->as.return_.n_moved = m + 1;
 }
 
+/* return-in-let-init-skips-earlier-drops: `ret` runs `drop_call` before it
+ * leaves (owed_drops), for an owner whose scope drop is not pending yet. */
+void elab_return_owe(Elab *e, Expr *ret, Expr *drop_call) {
+    if (!ret || ret->kind != EX_RETURN || !drop_call) return;
+    uint32_t n = ret->as.return_.n_owed;
+    for (uint32_t i = 0; i < n; i++)
+        if (ret->as.return_.owed_drops[i] == drop_call) return;
+    Expr **owed = (Expr **)arena_alloc(e->arena, (n + 1) * sizeof(Expr *));
+    if (n) memcpy(owed, ret->as.return_.owed_drops, n * sizeof(Expr *));
+    owed[n] = drop_call;
+    ret->as.return_.owed_drops = owed;
+    ret->as.return_.n_owed = n + 1;
+}
+
 void elab_returns_release(Elab *e, uint32_t log_start, Binding *b, Span span) {
-    for (uint32_t i = log_start; i < e->n_ret_log; i++) {
+    elab_returns_release_upto(e, log_start, e->n_ret_log, b, span);
+}
+
+/* elab_returns_release over the returns logged in [log_start, log_end). */
+void elab_returns_release_upto(Elab *e, uint32_t log_start, uint32_t log_end, Binding *b,
+                               Span span) {
+    for (uint32_t i = log_start; i < log_end && i < e->n_ret_log; i++) {
         Expr *ret = e->ret_log[i];
         if (!binding_in(ret->as.return_.owned, ret->as.return_.n_owned, b)) continue;
         /* Handed on by the value, or already released here by a join. */

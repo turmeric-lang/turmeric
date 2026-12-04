@@ -2056,6 +2056,9 @@ Expr *elab_branch_with_scope_drop(Elab *e, Expr *branch, Binding *b, Span span);
  * logged since `log_start` whose path still owned `b` releases it itself:
  * `(drop! b)` for a `ref<T>`, else through `b->scope_drop_inst`. */
 void elab_returns_release(Elab *e, uint32_t log_start, Binding *b, Span span);
+void elab_return_owe(Elab *e, Expr *ret, Expr *drop_call);
+void elab_returns_release_upto(Elab *e, uint32_t log_start, uint32_t log_end, Binding *b,
+                               Span span);
 
 /* The move and usage state of every visible binding across the arms of a
  * `match`.  Arms are alternatives: each is elaborated from the state before

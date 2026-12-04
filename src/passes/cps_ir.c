@@ -1466,7 +1466,12 @@ static bool cps_fresh_call_env_freeable(CpsB *b, const Expr *let, uint32_t idx) 
     if (!init->as.call_.fn_binding || !init->as.call_.fn_binding->returns_fresh_closure)
         return false;
     if (!safe_to_delegate(b, let->as.let_.bindings[idx].init)) return false;
-    return !closure_let_binding_escapes(let, idx);
+    /* The reap is the outermost DK entry's exit, after every resume the entry
+     * sees, so a `perform` in the let is not an escape -- as for
+     * cps_closure_env_freeable.  The plain walk refused every let whose body
+     * performed: the factory closure of a colored caller leaked, 24 B a call
+     * (fixture cps-factory-closure-before-perform). */
+    return !closure_let_binding_escapes_reaped(let, idx);
 }
 
 bool closure_binding_only_invoked(const Expr *e, const Binding *b);
