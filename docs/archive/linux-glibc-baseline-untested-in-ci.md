@@ -45,8 +45,8 @@ Measured before it landed, in real containers: a tree built in `ubuntu:22.04`
 `__isoc23_strtoull`, and does not start in the 22.04 container -- so the check
 refuses what the release used to publish.
 
-On a bare image `tur` also needs `libedit.so.2`:
-[linux-release-binary-needs-libedit-shared-library](../reported/linux-release-binary-needs-libedit-shared-library.md).
+On a bare image `tur` also needed `libedit.so.2`; fixed the same day:
+[linux-release-binary-needs-libedit-shared-library](linux-release-binary-needs-libedit-shared-library.md).
 
 **Severity:** Low. It bites downstream builders, not users of the release
 tarballs, and each instance is a one-line fix once seen.

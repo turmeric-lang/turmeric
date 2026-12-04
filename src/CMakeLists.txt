@@ -87,8 +87,55 @@ endif()
 # ---------------------------------------------------------------------------
 # Phase S1: detect libedit for REPL line editing + history
 # ---------------------------------------------------------------------------
+#
+# Two ways to reach it, by platform:
+#
+#   Linux: LOADED WHEN THE REPL STARTS (TURI_EDITLINE_DLOPEN, turi/repl.c).
+#     Nothing is linked and no header is read, so libedit is not a build
+#     dependency at all, and `tur` carries no DT_NEEDED entry for it.  Linked
+#     the ordinary way it did: a release `tur` unpacked on a machine without
+#     libedit.so.2 -- any bare container image -- failed in the loader, before
+#     main(), for `tur --version` and `tur build` as much as for the one
+#     command that edits a line
+#     (docs/archive/linux-release-binary-needs-libedit-shared-library.md).
+#     Where the library is installed the REPL edits exactly as before; where it
+#     is not, it reads with fgets and says so.
+#
+#   Everywhere else: LINKED (TURI_HAVE_EDITLINE), as it always was.  macOS has
+#     libedit in the system, and Windows links it statically (TUR_WIN_STATIC in
+#     the top-level CMakeLists.txt), so neither has a machine it is missing on.
+#
+# -DTUR_EDITLINE_DLOPEN=OFF links it on Linux too -- for a distribution package
+# that declares the dependency and would rather the loader checked it.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    set(_tur_editline_dlopen_default ON)
+else()
+    set(_tur_editline_dlopen_default OFF)
+endif()
+option(TUR_EDITLINE_DLOPEN
+       "Load libedit when the REPL starts instead of linking it (Linux)"
+       ${_tur_editline_dlopen_default})
+
 find_library(LIBEDIT_LIB edit)
-if(LIBEDIT_LIB)
+if(TUR_EDITLINE_DLOPEN)
+    set(HAVE_EDITLINE 0)
+    # Directory-wide, and only turi/repl.c reads it: that file is compiled
+    # into several targets, and a target that missed the definition would
+    # build a REPL with no editing and no error.
+    add_compile_definitions(TURI_EDITLINE_DLOPEN=1)
+    # The REPL tries libedit's sonames by bare name, which finds a copy in any
+    # directory the loader searches.  A copy the BUILD found somewhere else --
+    # Homebrew on Linux, /usr/local, a Nix store -- is not on that path, so its
+    # full name goes in as the first thing to try.  A system copy is left out:
+    # the bare names reach it, and a release should not carry a build
+    # machine's paths.
+    if(LIBEDIT_LIB AND NOT LIBEDIT_LIB MATCHES "^/(usr/)?lib(32|64)?/")
+        add_compile_definitions(TURI_EDITLINE_HINT="${LIBEDIT_LIB}")
+        message(STATUS "libedit: loaded when the REPL starts, first from ${LIBEDIT_LIB}")
+    else()
+        message(STATUS "libedit: loaded when the REPL starts, if installed")
+    endif()
+elseif(LIBEDIT_LIB)
     set(HAVE_EDITLINE 1)
     message(STATUS "libedit found: ${LIBEDIT_LIB} — enabling REPL line editing")
 else()
@@ -1390,7 +1437,7 @@ target_compile_options(tur_pkg_hash PRIVATE
 target_link_options(tur_pkg_hash PRIVATE -pthread
     $<$<CONFIG:Debug>:   ${TUR_ASAN_FLAGS}>
 )
-target_link_libraries(tur_pkg_hash PRIVATE m)
+target_link_libraries(tur_pkg_hash PRIVATE m ${CMAKE_DL_LIBS})
 if(HAVE_EDITLINE)
     target_link_libraries(tur_pkg_hash PRIVATE ${LIBEDIT_LIB})
     target_compile_definitions(tur_pkg_hash PRIVATE TURI_HAVE_EDITLINE=1)
@@ -1412,7 +1459,7 @@ target_compile_options(tur_refine_solver PRIVATE
 target_link_options(tur_refine_solver PRIVATE -pthread
     $<$<CONFIG:Debug>:   ${TUR_ASAN_FLAGS}>
 )
-target_link_libraries(tur_refine_solver PRIVATE m)
+target_link_libraries(tur_refine_solver PRIVATE m ${CMAKE_DL_LIBS})
 if(HAVE_EDITLINE)
     target_link_libraries(tur_refine_solver PRIVATE ${LIBEDIT_LIB})
     target_compile_definitions(tur_refine_solver PRIVATE TURI_HAVE_EDITLINE=1)
@@ -1453,7 +1500,7 @@ target_compile_options(tur_refine_corpus PRIVATE
 target_link_options(tur_refine_corpus PRIVATE -pthread
     $<$<CONFIG:Debug>:   ${TUR_ASAN_FLAGS}>
 )
-target_link_libraries(tur_refine_corpus PRIVATE m)
+target_link_libraries(tur_refine_corpus PRIVATE m ${CMAKE_DL_LIBS})
 if(HAVE_EDITLINE)
     target_link_libraries(tur_refine_corpus PRIVATE ${LIBEDIT_LIB})
     target_compile_definitions(tur_refine_corpus PRIVATE TURI_HAVE_EDITLINE=1)

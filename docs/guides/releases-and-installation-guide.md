@@ -157,20 +157,25 @@ says). On an older one `tur` stops at startup with ``version `GLIBC_2.xx' not
 found``; build from source there (Option 4). Archives up to v0.73.0 were built
 on Ubuntu 24.04 and need glibc 2.38, so they do not start on 22.04.
 
-Two things have to be installed, and a minimal container image has neither:
+`tur` itself needs nothing installed: it starts on a bare `ubuntu` container
+image. Two packages add to what it can do:
 
 ```sh
-sudo apt-get install libedit2          # tur itself: without it, "libedit.so.2: cannot open shared object file"
 sudo apt-get install gcc libc6-dev     # tur build / tur run / tur jit: a C compiler and libc headers
+sudo apt-get install libedit2          # tur repl: line editing, history, tab completion
 ```
 
-`tur --interpret` needs only the first. No `-dev` package beyond libc's is
-needed, including for a program that embeds `libturi`.
+Without the first, only `tur --interpret` and `tur repl` run programs. Without
+the second the REPL still works and reads plain lines; it loads libedit when it
+starts, if the library is there (most installed systems have it already). No
+`-dev` package beyond libc's is needed, including for a program that embeds
+`libturi`. Archives up to v0.73.0 linked libedit and did not start without it
+(`libedit.so.2: cannot open shared object file`).
 
 Each release checks this on the archive itself, before it is uploaded: a
-container of each release above, with that release's own gcc, in which `tur`
-must start, compile and run a program, build the libturi embedders, and run
-the JIT. `tests/check-ubuntu-lts.sh` is that check and holds the list; to run
+container of each release above, in which `tur` must start with nothing
+installed, then with that release's own gcc compile and run a program, build
+the libturi embedders, and run the JIT. `tests/check-ubuntu-lts.sh` is that check and holds the list; to run
 it against a tree you built, see [Checking a build against every Ubuntu
 LTS](#checking-a-build-against-every-ubuntu-lts).
 
@@ -246,10 +251,12 @@ cmake -S . -B build-release -DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_VERSION_MI
 cmake --build build-release -j            # optimized build, drops `tur` in build-release/
 ```
 
-You'll need CMake 3.20+, a C99 compiler, and `libedit` (for the REPL). On
-Ubuntu that is `sudo apt-get install build-essential cmake libedit-dev`, on
-22.04 and later: the distribution's own CMake (3.22 on 22.04) and gcc (11) are
-enough, and CI builds with exactly those.
+You'll need CMake 3.20+ and a C99 compiler. On Ubuntu that is `sudo apt-get
+install build-essential cmake`, on 22.04 and later: the distribution's own
+CMake (3.22 on 22.04) and gcc (11) are enough, and CI builds with exactly
+those. `libedit` gives the REPL line editing. On Linux it is not needed to
+build -- the REPL loads `libedit2` when it starts, if it is installed. On macOS
+it is part of the system, and on Windows it is linked in (`wineditline`).
 See [`devcontainer-guide.md`](devcontainer-guide.md) for a fully-scripted
 Linux dev environment.
 
@@ -414,7 +421,8 @@ The two Linux legs run on `ubuntu-22.04` and `ubuntu-22.04-arm`, not
 an archive is built against is the oldest it runs on.
 
 1. Checks out the tagged commit.
-2. Installs `libedit` (Apple/Linux differ on package manager).
+2. Installs `libedit` on macOS. Linux needs none: the REPL loads it at run
+   time.
 3. Configures and builds with CMake in Release mode.
 4. Runs `tur --version` as a smoke test.
 5. Stages `bin/tur` + `lib/*.a` + `include/` + `share/turmeric/stdlib/` with

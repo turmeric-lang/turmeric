@@ -17,10 +17,13 @@
 #   1. bin/tur imports no glibc symbol newer than the floor's.
 #   2. In a container of EACH release in UBUNTU_LTS, with that release's own C
 #      compiler and nothing of this checkout but the staged tree (mounted
-#      read-only): `tur --version` starts; a program compiles, links against
-#      the staged runtime archives, and prints the right answer; a libturi
-#      embedder does the same; and the program runs under `tur jit`, on the
-#      engine and not on its fallback to cc.
+#      read-only): on the bare image, before a single package is installed,
+#      bin/tur wants no shared library the image lacks, `tur --version` starts
+#      and `tur repl` answers; then, with gcc installed, a program compiles,
+#      links against the staged runtime archives, and prints the right answer;
+#      a libturi embedder does the same; the program runs under `tur jit`, on
+#      the engine and not on its fallback to cc; and with libedit2 installed
+#      the REPL finds it and turns line editing on.
 #
 # Step 2 on the floor is what covers the static archives, which step 1 cannot
 # read; on the newer releases it is what shows that objects built on the floor
@@ -92,25 +95,33 @@ echo "== $PRETTY_NAME, $(getconf GNU_LIBC_VERSION)"
 bad=0
 no() { echo "NO $1"; bad=1; }
 
-# Before anything is installed: which shared libraries does bin/tur want that
-# a bare image lacks?  Reported, not failed.  It is libedit.so.2 today, and
-# the install guide says so; anything ELSE here is a new runtime dependency.
-missing=$(ldd /opt/turmeric/bin/tur 2>&1 | grep '=> not found' | awk '{print $1}' | tr '\n' ' ')
-echo "== missing on the bare image: ${missing:-nothing}"
+export PATH=/opt/turmeric/bin:$PATH
+mkdir -p /work && cd /work
 
-# The packages the install guide names, and no -dev package beyond libc's:
-# libedit2 so bin/tur starts, a C compiler and libc headers so it can build.
+# ON THE BARE IMAGE, before anything is installed.  bin/tur must want no
+# shared library the image lacks, start, and run a REPL -- with no line
+# editing, since libedit is not there to load.  It used to link libedit and
+# die in the loader here, for every command
+# (docs/archive/linux-release-binary-needs-libedit-shared-library.md).
+missing=$(ldd /opt/turmeric/bin/tur 2>&1 | grep '=> not found' | awk '{print $1}' | tr '\n' ' ')
+[ -z "$missing" ] || no "bin/tur needs a library a bare image lacks: $missing"
+tur --version || no "tur --version (bare image)"
+mkdir -p /work/bare
+out=$(printf '(+ 40 2)\n' | HOME=/work/bare tur repl 2>&1)
+case "$out" in
+    *"=> 42"*) ;;
+    *) no "tur repl on the bare image"; printf '%s\n' "$out" | sed 's/^/    /' | tail -20 ;;
+esac
+
+# A C compiler and libc headers, so it can build: the packages the install
+# guide names, and no -dev package beyond libc's.
 (apt-get update -qq || { sleep 20; apt-get update -qq; }) >/dev/null 2>&1
-if ! apt-get install -y -qq --no-install-recommends gcc libc6-dev libedit2 >/tmp/apt.log 2>&1; then
+if ! apt-get install -y -qq --no-install-recommends gcc libc6-dev >/tmp/apt.log 2>&1; then
     tail -5 /tmp/apt.log
     echo "NO apt-get install (the check could not run; not a verdict on tur)"
     exit 3
 fi
 echo "== $(gcc --version | head -1)"
-
-export PATH=/opt/turmeric/bin:$PATH
-mkdir -p /work && cd /work
-tur --version || no "tur --version"
 
 # A float with a fraction, so a truncation shows; a string; an int.
 cat > hello.tur <<'TUR_EOF'
@@ -141,6 +152,20 @@ for prog in turi-eval scheme-eval; do
     [ "$(printf '%s\n' "$out" | tail -1)" = 42 ] || {
         no "tur run $prog.tur (a libturi embedder)"; printf '%s\n' "$out" | sed 's/^/    /' | tail -20; }
 done
+
+# Line editing, where the distribution's libedit IS installed.  The REPL loads
+# it by soname when it starts, and the soname is the distribution's choice, so
+# this is asked of each release.  The history file is the evidence: the REPL
+# writes one on exit only when editing is on.
+if apt-get install -y -qq --no-install-recommends libedit2 >/tmp/apt.log 2>&1; then
+    mkdir -p /work/edit
+    printf '(+ 40 2)\n' | HOME=/work/edit tur repl >/dev/null 2>&1
+    [ -s /work/edit/.tur_history ] || no "tur repl did not load libedit ($(ls /usr/lib/*/libedit.so* 2>/dev/null | tr '\n' ' '))"
+    [ ! -e /work/bare/.tur_history ] || no "tur repl wrote a history file with no libedit installed"
+else
+    tail -5 /tmp/apt.log
+    no "apt-get install libedit2"
+fi
 exit $bad
 INNER_EOF
 

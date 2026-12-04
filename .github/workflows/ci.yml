@@ -1335,8 +1335,10 @@ jobs:
           sudo rm -f /etc/apt/sources.list.d/google-chrome*
           sudo apt-get update || { sleep 20; sudo apt-get update; }
           # cmake: the distribution's own, at /usr/bin/cmake, beside the newer
-          # one the image carries in /usr/local/bin.
-          sudo apt-get install -y libedit-dev ccache cmake
+          # one the image carries in /usr/local/bin.  No libedit-dev: on Linux
+          # the REPL loads libedit when it starts, so the build needs none, and
+          # this is the job that builds the way release.yml does.
+          sudo apt-get install -y ccache cmake
 
       - name: Which glibc, compiler and CMake
         run: |

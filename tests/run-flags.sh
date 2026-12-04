@@ -2367,6 +2367,60 @@ done
 rm -rf "$_fj_dir"
 
 # ---------------------------------------------------------------------------
+# REPL line editing: libedit is loaded when the REPL starts, not linked (Linux)
+# ---------------------------------------------------------------------------
+# On Linux `tur` used to link libedit, so a machine without libedit.so.2 -- a
+# bare container image -- could not run ANY tur command: the loader refused
+# the binary before main().  The REPL now loads the library itself, and reads
+# with fgets when it is not there.  TUR_NO_LIBEDIT=1 asks for the fgets reader
+# on purpose, which is how the no-library path is reached on a machine that
+# has the library.  The history file is the witness for which reader ran: the
+# REPL writes ~/.tur_history on exit only when editing is on.
+# tests/check-ubuntu-lts.sh covers the genuinely-absent case, in a container.
+# docs/archive/linux-release-binary-needs-libedit-shared-library.md.
+_el_home="$(mktemp -d -t tur-repl-el-XXXXXX)"
+mkdir -p "$_el_home/off" "$_el_home/on"
+
+out=$(printf '(+ 40 2)\n(* 1.5 4.5)\n' | HOME="$_el_home/off" TUR_NO_LIBEDIT=1 "$TUR" repl 2>&1); rc=$?
+if [ "$rc" -ne 0 ]; then
+    fail "repl-no-libedit" "exit $rc: $out"
+elif ! grep -q '=> 42' <<< "$out" || ! grep -q '=> 6.75' <<< "$out"; then
+    fail "repl-no-libedit" "expected => 42 and => 6.75, got: $out"
+elif [ -e "$_el_home/off/.tur_history" ]; then
+    fail "repl-no-libedit" "TUR_NO_LIBEDIT=1 still wrote a history file, so line editing was on"
+else
+    pass "repl-no-libedit"
+fi
+
+if [ "$(uname -s)" != Linux ]; then
+    pass "repl-libedit-not-needed (skipped: libedit is linked on $(uname -s), where the system has it)"
+    pass "repl-libedit-loaded (skipped: as above)"
+else
+    # No DT_NEEDED entry: the property that lets the binary start anywhere.
+    if ! command -v objdump >/dev/null 2>&1; then
+        pass "repl-libedit-not-needed (skipped: no objdump)"
+    elif objdump -p "$_golden_tur" 2>/dev/null | grep NEEDED | grep -q libedit; then
+        fail "repl-libedit-not-needed" "tur links libedit again: $(objdump -p "$_golden_tur" | grep NEEDED | tr -s ' \n' ' ')"
+    else
+        pass "repl-libedit-not-needed"
+    fi
+    # And where the library is installed, the REPL finds it.
+    if ! ldconfig -p 2>/dev/null | grep -q 'libedit\.so'; then
+        pass "repl-libedit-loaded (skipped: no libedit on this machine)"
+    else
+        out=$(printf '(+ 40 2)\n' | HOME="$_el_home/on" "$TUR" repl 2>&1); rc=$?
+        if [ "$rc" -ne 0 ] || ! grep -q '=> 42' <<< "$out"; then
+            fail "repl-libedit-loaded" "exit $rc: $out"
+        elif [ ! -s "$_el_home/on/.tur_history" ]; then
+            fail "repl-libedit-loaded" "libedit is installed and the REPL did not load it (no history file written)"
+        else
+            pass "repl-libedit-loaded"
+        fi
+    fi
+fi
+rm -rf "$_el_home"
+
+# ---------------------------------------------------------------------------
 # Summary
 # ---------------------------------------------------------------------------
 echo
