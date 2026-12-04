@@ -1,0 +1,76 @@
+;; Under --enable=owned-containers a container local that one lambda
+;; captures, and that nothing names after it, is owned by the lambda's env
+;; (owned-lambda-capture-env-owned).  The env owns its elements too, so what
+;; the lambda's `vec-set!`, `vec-drop-last!`, `mutmap-set!` and
+;; `mutmap-delete!` replace or remove is freed where it falls, as a local's
+;; is -- it leaked before: the lambda stored in a struct field, called
+;; directly or through a `^borrow` callee, or returned from a factory.
+;; A read held across a call that may run the lambda again from code this
+;; body cannot see is refused (errors/owned-escaped-lambda-reentered-under-read).
+
+(defstruct Button [id : int on-click : (fn [] int)])
+
+(defn click [^borrow b : Button] : int ((.on-click b)))
+
+(defn mk [k : int] : (fn [] int) (fn [] : int (+ k 1)))
+
+(defn twice [n : int] : int (* n 2))
+
+;; A Vec of Vecs, through a struct field, called directly.
+(defn field-direct [] : int
+  (let [log (vec-of (vec-of 1 2))
+        b   (Button 1 (fn [] : int (do (vec-set! log 0 (vec-of 9)) (vec-len log))))]
+    ((.on-click b))))
+
+;; ...through a `^borrow` callee, with a vec-drop-last!.
+(defn field-borrowed [] : int
+  (let [log (vec-of (vec-of 1 2) (vec-of 3))
+        b   (Button 2 (fn [] : int
+                        (do (vec-set! log 0 (vec-of 9))
+                            (vec-drop-last! log)
+                            (vec-len log))))]
+    (click b)))
+
+;; A MutableMap of Vecs: a value replaced, then one deleted.
+(defn map-values [] : int
+  (let [m (:: (mutmap-new) (MutableMap int (Vec int)))
+        b (Button 3 (fn [] : int
+                      (do (mutmap-set! m (hash 1) 1 (vec-of 1 2))
+                          (mutmap-set! m (hash 1) 1 (vec-of 9))
+                          (mutmap-set! m (hash 2) 2 (vec-of 5 6 7))
+                          (mutmap-delete! m (hash 2) 2)
+                          (mutmap-len m))))]
+    (+ ((.on-click b)) ((.on-click b)))))
+
+;; A Vec of closures: the one replaced is freed.
+(defn closures [] : int
+  (let [hs (:: (vec-of (mk 1)) (Vec (fn [] int)))
+        b  (Button 4 (fn [] : int (do (vec-set! hs 0 (mk 7)) ((vec-get hs 0)))))]
+    ((.on-click b))))
+
+;; Returned from a factory: each call replaces, or reads across a call of a
+;; known function.
+(defn make [] : (fn [int] int)
+  (let [v (vec-of (vec-of 1 2))]
+    (fn [k : int] : int
+      (if (= k 1)
+        (do (vec-set! v 0 (vec-of 9 9 9)) 0)
+        (let [x (vec-get v 0)]
+          (twice 3)
+          (vec-len x))))))
+
+(defn factory [] : int
+  (let [f (make)]
+    (+ (f 0) (+ (f 1) (f 0)))))
+
+(defn main [] : int
+  (let [^mut i 0 ^mut acc 0]
+    (while (< i 10)
+      (do (set! acc (+ acc (field-direct)))
+          (set! acc (+ acc (field-borrowed)))
+          (set! acc (+ acc (map-values)))
+          (set! acc (+ acc (closures)))
+          (set! acc (+ acc (factory)))
+          (set! i (+ i 1))))
+    (println acc))
+  0)

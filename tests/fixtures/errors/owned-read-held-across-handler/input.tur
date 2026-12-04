@@ -1,0 +1,15 @@
+;; Under --enable=owned-containers a take frees what it hands back when
+;; nothing keeps it.  The handler main installs pops an element of the
+;; struct's container; main holds a read of that element across a call of
+;; the handler.  Refused.
+(defstruct S [xs : (Vec (Vec int)) n : int])
+
+(def ^mut handler : (fn [int] int) (fn [k : int] : int 0))
+
+(defn main [] : int
+  (let [s (S (vec-of (vec-of 1 2)) 0)]
+    (set! handler (fn [k : int] : int (do (vec-pop! (.xs s)) 0)))
+    (let [x (vec-get (.xs s) 0)]
+      (handler 1)
+      (println (vec-len x))))
+  0)

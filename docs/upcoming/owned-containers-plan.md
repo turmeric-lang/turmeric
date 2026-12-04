@@ -3269,6 +3269,42 @@ Each phase lands with a leak-checked fixture for what it frees and an
        `errors/owned-same-container-through-wrapper`,
        `errors/owned-global-named-and-param-taken`,
        `errors/owned-struct-param-set-under-held-read`.
+     - **A lambda's env owns its container's elements, and code that may run
+       a lambda again** (2026-12-04, P5/P7). A container local the env of
+       the one lambda capturing it owns (`ov_env_takes`) is freed with the
+       env, but the lambda's own `vec-set!`, `vec-drop-last!`, `mutmap-set!`
+       and `mutmap-delete!` freed nothing: a button's `(Button 1 (fn []
+       (vec-set! log 0 ..)))` leaked what each click replaced (560 B over
+       ten clicks). They are patched as a parameter's are now
+       (`ov_param_elem_patch` over the lambda's body). That opened one
+       more way to free under a read, and showed an older one: a lambda that
+       leaves its `let` -- returned, stored, `set!` into a global handler --
+       can be run again by code a read's holder cannot see. A read of `v`'s
+       element held across `(handler 1)` in the lambda that owns `v`, where
+       the handler is that lambda, would free the element under it; and with
+       parameters' and takes' frees (above) the same shape was already a use
+       after free on the build before: `g` holding a read of its
+       parameter's element across `(handler 1)` while the handler drops
+       through the caller's container (through `h`'s parameter, or a take),
+       a read lent to `(use1 (vec-get v 0))` whose callee calls the handler,
+       and a local's or a struct field's read held across it. R2 now keeps,
+       per function, the locals a lambda that leaves its `let` captures and
+       may free an element through -- a take, an explicit free, a patched
+       discard, a callee's drop -- (`ov_reach_walk`; an unpatched discard
+       frees nothing and does not count), and a call that may run code the
+       function cannot see -- a function value, a method chosen at run time,
+       a function whose facts say it may call one (`ov_call_runs_unknown`).
+       A read of such a local's element held across such a call, or lent to
+       one, is TUR-E0720, and so is such a local handed to a function that
+       holds its parameter's read across one (the held-call facts carry it:
+       `OvHeldCall.reach`). A lambda that only reads what it captured, or a
+       read held across a known function, is accepted. Fixtures
+       `owned-env-lambda-frees-replaced` (5280 B in 190 allocations leaked
+       at bcdaf44b), `errors/owned-escaped-lambda-reentered-under-read`,
+       `errors/owned-container-lent-across-handler`,
+       `errors/owned-read-lent-across-handler`,
+       `errors/owned-read-held-across-handler` (the last three use after
+       free at bcdaf44b).
      - **Cycles under the interpreter** (2026-12-04). The owned facts of a
        function that calls one defined after it are inferred again once that
        one's are (`elab_owned_reinfer_forward`); that second pass was off

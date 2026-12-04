@@ -9190,6 +9190,11 @@ static bool ov_env_takes(Elab *e, Binding *v, const Expr *const *later, uint32_t
     v->owned_env_container = true;
     v->owned_env_desc = desc;
     v->owned_env_dropw = dw;
+    /* The env owns the container and its elements now, so what the body's
+     * vec-set!, vec-drop-last!, mutmap-set! and mutmap-delete! replace or
+     * remove is freed there, as a local's is (the walk above refused an
+     * explicit free, and every other name of the local). */
+    ov_param_elem_patch(e, v, NULL, 0, &v->type, c->fn->body);
     return true;
 }
 
@@ -10199,12 +10204,23 @@ static bool ov_deep_rooted(const OvDeep *d, const Expr *a) {
 /* May static call `x` drop, take, replace or free something its argument
  * `i` reaches?  `self`'s own calls read `cur`; a callee whose facts are not
  * final may. */
+/* (ov_reach_walk: only what frees counts -- a discard the owned rewrite did
+ * not patch, its `owned` word still the element type's, or a MutableMap
+ * operation not retargeted to its `-o` twin, leaves the element be) */
+static bool g_ov_deep_frees_only;
 static bool ov_deep_arg_drops(const Expr *x, uint32_t i, const Binding *self, uint32_t cur) {
     if (x->as.call_.ctor) return false;
     if (x->as.call_.fn_expr) return true;
     const Binding *fb = x->as.call_.fn_binding;
     if (!fb) return true;
     const char *nm = ov_fn_name(fb);
+    if (g_ov_deep_frees_only && nm) {
+        if (strcmp(nm, "mutmap-set!") == 0 || strcmp(nm, "mutmap-delete!") == 0) return false;
+        if (strcmp(nm, "vec-set-o!") == 0 || strcmp(nm, "vec-drop-last-o!") == 0) {
+            const Expr *ow = x->as.call_.n_args ? x->as.call_.args[x->as.call_.n_args - 1] : NULL;
+            return ow && ow->kind == EX_INT_LIT && ow->as.i != 0;
+        }
+    }
     if (ov_drop_op_name(nm) || ov_free_op_name(nm)) return true;
     if (nm && (strcmp(nm, "mutmap-set-o!") == 0 || strcmp(nm, "mutmap-delete-o!") == 0 ||
                strcmp(nm, "vec-drop-last!") == 0))
@@ -10621,6 +10637,9 @@ typedef struct {
      * far may drop through (ov_held_param_drops). */
     uint64_t       gbit;
     uint32_t       pdropp;
+    /* The drop seen is a call that may re-enter a lambda that escaped with
+     * the container (ov_reach_call). */
+    bool           reent;
 } OvOrder;
 
 /* P7: the lambdas of the body being checked that a `let` binds, so that a
@@ -10635,6 +10654,59 @@ static const struct Closure *ov_lam_of(const Binding *b) {
     for (uint32_t i = 0; b && i < g_ov_lams_n; i++)
         if (g_ov_lams[i].b == b) return g_ov_lams[i].c;
     return NULL;
+}
+
+/* P5/P7: the locals (and parameters) of the body being checked that a
+ * lambda captures and may drop, replace or take an element through, when
+ * that lambda may leave its `let` -- returned, stored, `set!` into a global,
+ * handed to a callee that keeps it.  Code this body cannot see may then run
+ * it: a read of such a local's element held across a call that may run
+ * unknown code (ov_call_runs_unknown) -- a function value's, or a function's
+ * that calls one -- could have the element freed under it, the lambda
+ * re-entered through a global handler.  Set by ov_reach_walk. */
+#define OV_REACH_MAX 32
+static const Binding *g_ov_reach[OV_REACH_MAX];
+static uint32_t g_ov_reach_n;
+static bool g_ov_reach_over;
+
+/* Is `b`, or the binding a `let` renames as `b`, in the set? */
+static bool ov_reach_has(const Binding *b) {
+    for (int g = 0; b && g < 16; g++) {
+        if (b->is_global) return false;
+        if (g_ov_reach_over && b->type.kind != TY_FN) return true;
+        for (uint32_t i = 0; i < g_ov_reach_n; i++)
+            if (g_ov_reach[i] == b) return true;
+        const Expr *pi = b->owned_init ? ov_peel(b->owned_init) : NULL;
+        b = pi && pi->kind == EX_VAR ? pi->as.var.binding : NULL;
+    }
+    return false;
+}
+
+/* May the call `x` run code this body cannot see -- a function value, a
+ * method chosen at run time, or a function that may call one?  Not a call
+ * through a `let`-bound lambda of the body (ov_lam_call_drops answers). */
+static void ov_takes_callee(OvTakes *t, const Binding *fb);
+static bool ov_call_runs_unknown(const Expr *x) {
+    if (!x || x->kind != EX_CALL || x->as.call_.ctor) return false;
+    if (x->as.call_.fn_expr || !call_dispatch_is_static(x)) return true;
+    const Binding *fb = x->as.call_.fn_binding;
+    if (!fb) return true;
+    if (ov_lam_of(fb)) return false;
+    OvTakes t;
+    memset(&t, 0, sizeof t);
+    ov_takes_callee(&t, fb);
+    uint32_t cp = ov_callee_callp(&t, fb);
+    for (uint32_t i = 0; i < x->as.call_.n_args && i < 32 && t.m != OV_SETS_ALL; i++)
+        if (cp & (1u << i)) ov_takes_fn_arg(&t, x->as.call_.args[i]);
+    return t.m == OV_SETS_ALL;
+}
+
+/* The read of order walk `o` is of an element of such a local's container,
+ * and `x` may run unknown code. */
+static bool ov_reach_call(const Binding *cb, const Expr *cexpr, const Expr *x) {
+    if (!g_ov_reach_n && !g_ov_reach_over) return false;
+    const Binding *r = cb ? cb : (cexpr ? ov_path_root(cexpr) : NULL);
+    return r && ov_reach_has(r) && ov_call_runs_unknown(x);
 }
 
 /* Does the lambda `c` (or one it captures in turn) capture `v` or one of the
@@ -10965,6 +11037,11 @@ static bool ov_place_order_takes(OvOrder *o, const Expr *x) {
 
 static bool ov_order_drops_here(OvOrder *o, const Expr *x) {
     if (o->place) return ov_place_order_takes(o, x);
+    if (x->kind == EX_CALL && ov_reach_call(o->c_known ? o->c.v : NULL, o->cexpr, x) &&
+        !(o->c_known && (ov_call_drops_direct(&o->c, x) || ov_lam_call_drops(o, x)))) {
+        o->reent = true;
+        return true;
+    }
     if (x->kind == EX_CALL) {
         if (o->c_known) return ov_call_drops_direct(&o->c, x) || ov_lam_call_drops(o, x);
         /* (with the container's type known, a drop operation counts when an
@@ -11000,6 +11077,11 @@ static void ov_order(OvOrder *o, const Expr *x) {
                      o->place ? "used after an element is taken out of the global it was "
                                 "read from (by a take there, or by a call that may take "
                                 "one), which may free it"
+                     : o->reent ? "used after a call that may run code this function cannot "
+                                  "see -- a function value, or a function that calls one -- "
+                                  "while a lambda that captured its container, and drops or "
+                                  "replaces its elements, may be called from there (it leaves "
+                                  "its `let`)"
                               : "used after its container dropped or replaced an element");
         o->failed = true;
         return;
@@ -11429,6 +11511,17 @@ static bool ov_lent_read_ok(const Expr *x, const Expr *at, const Expr *rc,
                 "drop or replace one of its elements while the call runs; take the "
                 "element out with vec-pop!, vec-remove! or vec-replace!, or share it "
                 "with rc<T>");
+            return false;
+        }
+        /* (a call that may run a lambda that left its `let` with the
+         * container, and drops or replaces its elements: ov_reach_call) */
+        if (ov_reach_call(cb, cb ? NULL : rc, x)) {
+            diag_emit_with_code(DIAG_ERROR, at->span, TUR_E0720_ELEMENT_BORROW_KEPT,
+                "this read is lent to a call that may run code this function cannot see "
+                "-- a function value, or a function that calls one -- and a lambda that "
+                "captured its container, and drops or replaces its elements, leaves its "
+                "`let` and may be called from there; take the element out with "
+                "vec-pop!, vec-remove! or vec-replace!, or share it with rc<T>");
             return false;
         }
     }
@@ -11934,6 +12027,10 @@ typedef struct OvHeldCall {
     uint32_t          *fnp;
     uint64_t          *tk;
     uint32_t          *drops;
+    /* The arguments (bit i) whose container a lambda that leaves its `let`
+     * captured and may drop through (ov_reach_has): code the callee cannot
+     * see may run it. */
+    uint32_t           reach;
 } OvHeldCall;
 
 /* May calling the lambda `c` (or one it captures in turn) drop, take,
@@ -11971,6 +12068,85 @@ static bool ov_held_fn_drops(const Expr *a, const Binding *r) {
         return !r->is_global;
     }
     return !r->is_global;
+}
+
+/* ov_reach_walk: the lambdas of a body that stay in their `let` -- a `let`
+ * binds one the rest only calls or lends (closure_let_binding_escapes), or a
+ * callee's parameter only calls it -- and then, for every other lambda, the
+ * bindings it captures and may drop through (g_ov_reach). */
+typedef struct { const Expr *kept[64]; uint32_t n; bool over; } OvReachKept;
+static bool ov_reach_kept_visit(const Expr *c, void *ud);
+static void ov_reach_kept_walk(OvReachKept *k, const Expr *x) {
+    if (!x) return;
+    if (x->kind == EX_LET || x->kind == EX_LETREC) {
+        for (uint32_t i = 0; x->kind == EX_LET && i < x->as.let_.n; i++) {
+            const Expr *in = ov_peel_fn_arg(x->as.let_.bindings[i].init);
+            if (!in || in->kind != EX_CLOSURE || closure_let_binding_escapes(x, i)) continue;
+            if (k->n == 64) { k->over = true; continue; }
+            k->kept[k->n++] = in;
+        }
+    }
+    if (x->kind == EX_CALL && !x->as.call_.fn_expr) {
+        for (uint32_t i = 0; i < x->as.call_.n_args; i++) {
+            const Expr *in = ov_peel_fn_arg(x->as.call_.args[i]);
+            if (!in || in->kind != EX_CLOSURE || !ov_param_only_called(x, i)) continue;
+            if (k->n == 64) { k->over = true; continue; }
+            k->kept[k->n++] = in;
+        }
+    }
+    if (x->kind == EX_CLOSURE) {
+        const struct Closure *c = x->as.closure_.closure;
+        if (c && c->fn) ov_reach_kept_walk(k, c->fn->body);
+        return;
+    }
+    if (x->kind == EX_FN || x->kind == EX_FN_DEF) return;
+    cps_visit_children(x, ov_reach_kept_visit, k);
+}
+static bool ov_reach_kept_visit(const Expr *c, void *ud) {
+    ov_reach_kept_walk((OvReachKept *)ud, c);
+    return false;
+}
+static bool ov_reach_visit(const Expr *c, void *ud);
+static void ov_reach_walk_in(const OvReachKept *k, const Expr *x) {
+    if (!x) return;
+    if (x->kind == EX_CLOSURE) {
+        const struct Closure *c = x->as.closure_.closure;
+        if (!c) return;
+        bool kept = false;
+        for (uint32_t i = 0; i < k->n && !kept; i++) kept = k->kept[i] == x;
+        for (uint32_t i = 0; !kept && i < c->n_captures; i++) {
+            const Binding *cb = c->captures[i];
+            if (!cb || cb->is_global || cb->type.kind == TY_FN) continue;
+            bool have = false;
+            for (uint32_t j = 0; j < g_ov_reach_n && !have; j++) have = g_ov_reach[j] == cb;
+            if (have) continue;
+            bool sfo = g_ov_deep_frees_only;
+            g_ov_deep_frees_only = true;
+            bool drops = ov_lam_drops_root(c, cb, 0);
+            g_ov_deep_frees_only = sfo;
+            if (!drops) continue;
+            if (g_ov_reach_n == OV_REACH_MAX) { g_ov_reach_over = true; continue; }
+            g_ov_reach[g_ov_reach_n++] = cb;
+        }
+        if (c->fn) ov_reach_walk_in(k, c->fn->body);
+        return;
+    }
+    if (x->kind == EX_FN || x->kind == EX_FN_DEF) return;
+    cps_visit_children(x, ov_reach_visit, (void *)k);
+}
+static bool ov_reach_visit(const Expr *c, void *ud) {
+    ov_reach_walk_in((const OvReachKept *)ud, c);
+    return false;
+}
+static void ov_reach_walk(const Expr *body) {
+    g_ov_reach_n = 0;
+    g_ov_reach_over = false;
+    OvReachKept k;
+    memset(&k, 0, sizeof k);
+    ov_reach_kept_walk(&k, body);
+    /* (more lambdas than it keeps track of: any may leave) */
+    if (k.over) k.n = 0;
+    ov_reach_walk_in(&k, body);
 }
 
 static void ov_held_call_check(OvHeldCall *p, bool report);
@@ -12033,6 +12209,11 @@ static void ov_held_call_record(Elab *e, const Expr *x) {
     memcpy(p->fnp, fnp, n * sizeof *fnp);
     memcpy(p->tk, tk, n * sizeof *tk);
     memcpy(p->drops, drops, n * sizeof *drops);
+    for (uint32_t i = 0; i < n; i++) {
+        if (fnv[i] || !(g_ov_reach_n || g_ov_reach_over)) continue;
+        const Binding *r = root[i] ? root[i] : ov_path_root(x->as.call_.args[i]);
+        if (r && r->type.kind != TY_FN && ov_reach_has(r)) p->reach |= 1u << i;
+    }
     /* (an elaboration that may be rolled back answers now, with what is
      * known: it may never reach the end) */
     if (diag_capture_active()) {
@@ -12185,6 +12366,26 @@ static void ov_held_call_check(OvHeldCall *p, bool report) {
                 "vec-remove!, vec-replace! or mutmap-take!, or share it with rc<T>",
                 callee);
             return;
+        }
+        /* A container a lambda that left its `let` captured and drops
+         * through: code the callee calls while it holds the read may be that
+         * lambda (a global handler, say). */
+        if (i < 32 && (p->reach & (1u << i))) {
+            bool unk = tk == OV_SETS_ALL;
+            for (uint32_t j = 0; j < p->n && j < 32 && !unk; j++)
+                unk = j != i && (cp & (1u << j)) && p->tk[j] == OV_SETS_ALL;
+            if (unk) {
+                diag_emit_with_code(DIAG_ERROR, p->args[i]->span,
+                    TUR_E0720_ELEMENT_BORROW_KEPT,
+                    "this container is lent to `%s`, which holds a read of one of its "
+                    "elements while it calls code it cannot see -- a function value, or a "
+                    "function that calls one -- and a lambda that captured the container, "
+                    "and drops or replaces its elements, leaves its `let` and may be called "
+                    "from there; take the element out with vec-pop!, vec-remove! or "
+                    "vec-replace!, or share it with rc<T>",
+                    callee);
+                return;
+            }
         }
         for (uint32_t j = 0; j < p->n; j++) {
             if (j == i || !(cp & (1u << j))) continue;
@@ -12444,9 +12645,18 @@ bool elab_owned_check_reads(Elab *e, Binding *fn, Binding *const *params,
     memcpy(saved_lams, g_ov_lams, sizeof g_ov_lams);
     g_ov_lams_n = 0;
     ov_lams_walk(body);
+    /* (the locals a lambda that leaves its `let` may drop through) */
+    const Binding *saved_reach[OV_REACH_MAX];
+    uint32_t saved_reach_n = g_ov_reach_n;
+    bool saved_reach_over = g_ov_reach_over;
+    memcpy(saved_reach, g_ov_reach, sizeof g_ov_reach);
+    ov_reach_walk(body);
     bool ok = ov_r2(body, rp >= 0 ? OVP_TAIL : OVP_KEEP);
     /* P5/P7: the calls to check against their callees' owned_held_* facts. */
     if (fn) ov_held_calls_walk(e, body);
+    memcpy(g_ov_reach, saved_reach, sizeof g_ov_reach);
+    g_ov_reach_n = saved_reach_n;
+    g_ov_reach_over = saved_reach_over;
     memcpy(g_ov_lams, saved_lams, sizeof g_ov_lams);
     g_ov_lams_n = saved_lams_n;
     g_ov_ret_read = saved_ret;
