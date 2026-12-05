@@ -1,0 +1,73 @@
+;;; owned-mut-local-handed-out-on-arm -- a `^mut` container local whose
+;;; `set!`s free what they replace, handed out on some leaves of the let's
+;;; value only: the other leaves drop the container left there, after their
+;;; own value.  A Vec, a Vec of Vecs, a Vec and a MutableMap of closures, a
+;;; reset inside an arm, a loop that may return it early.  Run under ASan's
+;;; leak check.
+;; owned-containers-plan P5 (round 113)
+
+;; reset, then handed out on one arm
+(defn plain [d : bool] : (Vec int)
+  (let [^mut acc (vec-of 1)]
+    (set! acc (vec-of 1 2 3))
+    (if d acc (vec-of 0))))
+
+;; ...reset again on the arm that does not hand it out, read there
+(defn reset-in-arm [d : bool] : (Vec int)
+  (let [^mut acc (vec-of 1)]
+    (set! acc (vec-of 1 2 3))
+    (if d acc (do (set! acc (vec-of 5 6)) (vec-of (vec-len acc))))))
+
+;; ...pushed in a loop first
+(defn pushed [n : int d : bool] : (Vec int)
+  (let [^mut acc (vec-new)
+        ^mut i   0]
+    (while (< i n)
+      (do (vec-push! acc i)
+          (set! i (+ i 1))))
+    (set! acc (vec-of 7 8))
+    (if d acc (vec-of 0))))
+
+;; ...a Vec of Vecs
+(defn nested [d : bool] : (Vec (Vec int))
+  (let [^mut acc (vec-of (vec-of 1))]
+    (set! acc (vec-of (vec-of 1 2) (vec-of 3)))
+    (if d acc (vec-of (vec-of 0)))))
+
+;; ...a Vec of closures
+(defn closures [d : bool] : (Vec (fn [int] int))
+  (let [k        5
+        ^mut acc (vec-of (fn [x : int] : int (+ x k)))]
+    (set! acc (vec-of (fn [x : int] : int (* x k)) (fn [x : int] : int (- x k))))
+    (if d acc (vec-of (fn [x : int] : int x)))))
+
+;; ...reset in a loop that may return it early
+(defn early [n : int d : bool] : (Vec int)
+  (let [^mut acc (vec-of 1)
+        ^mut i   0]
+    (while (< i n)
+      (do (set! acc (vec-of i i))
+          (when (= i 5) (return acc))
+          (set! i (+ i 1))))
+    (if d acc (vec-of 0))))
+
+;; ...a MutableMap of closures
+(defn table [d : bool] : (MutableMap int (fn [int] int))
+  (let [k        5
+        ^mut acc (mutmap-new)]
+    (mutmap-set! acc 1 1 (fn [x : int] : int (+ x k)))
+    (set! acc (mutmap-new))
+    (mutmap-set! acc 3 3 (fn [x : int] : int (* x k)))
+    (if d acc (mutmap-new))))
+
+(defn main [] : int
+  (println (+ (vec-len (plain true)) (vec-len (plain false))))
+  (println (+ (vec-len (reset-in-arm true)) (vec-get (reset-in-arm false) 0)))
+  (println (+ (vec-len (pushed 3 true)) (vec-len (pushed 3 false))))
+  (println (+ (vec-len (nested true)) (vec-len (nested false))))
+  (let [a (closures true)
+        b (closures false)]
+    (println (+ ((vec-get a 0) 2) ((vec-get b 0) 3))))
+  (println (+ (+ (vec-len (early 3 true)) (vec-len (early 3 false))) (vec-len (early 9 false))))
+  (println (+ (mutmap-len (table true)) (mutmap-len (table false))))
+  0)

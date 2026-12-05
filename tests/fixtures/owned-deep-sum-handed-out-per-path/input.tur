@@ -1,0 +1,99 @@
+;;; owned-deep-sum-handed-out-per-path -- a deep-sum local handed out on
+;;; some paths (an arm of the let's value, an early `return`, a constructor
+;;; over it) is dropped on the others, and the function stays a fresh source
+;;; so its caller drops what it hands back.  Run under ASan's leak check.
+;; owned-containers-plan P5 (round 113)
+(defdata L (Nil) (Cons (Vec int) L))
+
+(defn mk [n : int] : L
+  (if (= n 0) (Nil) (Cons (vec-of n) (mk (- n 1)))))
+
+(defn sum [^borrow l : L] : int
+  (match l
+    (Nil) 0
+    (Cons v r) (+ (vec-get v 0) (sum r))))
+
+;; handed out on one arm of the let's value
+(defn on-arm [n : int d : bool] : L
+  (let [t (mk n)]
+    (if d t (Nil))))
+
+;; ...by an early return, the value something else
+(defn early [n : int d : bool] : L
+  (let [t (mk n)]
+    (when d (return t))
+    (Nil)))
+
+;; ...by a return on an arm of the value
+(defn arm-return [n : int d : bool] : L
+  (let [t (mk n)]
+    (if d (return t) (Nil))))
+
+;; ...in a constructor, on one arm
+(defn wrapped [n : int d : bool] : L
+  (let [t (mk n)]
+    (if d (Cons (vec-of 9) t) (Nil))))
+
+;; ...in a constructor, by an early return
+(defn wrapped-return [n : int d : bool] : L
+  (let [t (mk n)]
+    (when d (return (Cons (vec-of 9) t)))
+    (Nil)))
+
+;; ...as the value, the early return handing out something else
+(defn early-other [n : int d : bool] : L
+  (let [t (mk n)]
+    (when d (return (Nil)))
+    t))
+
+;; ...one of two locals, per arm
+(defn one-of-two [n : int d : bool] : L
+  (let [t (mk n)
+        u (mk 2)]
+    (if d t u)))
+
+;; ...on one clause of a cond
+(defn by-cond [n : int d : int] : L
+  (let [t (mk n)]
+    (cond (= d 0) t
+          (= d 1) (Nil)
+          :else (Cons (vec-of 9) (Nil)))))
+
+;; ...from inside a match on itself
+(defn in-match [n : int] : L
+  (let [t (mk n)]
+    (match t
+      (Cons v r) (if (> (vec-get v 0) 2) t (Nil))
+      (Nil) (Nil))))
+
+;; ...by a return in a match on another value, read after on the other path
+(defn in-other-match [n : int k : int] : L
+  (let [t (mk n)
+        u (mk 1)]
+    (match u
+      (Cons v r) (when (> (vec-get v 0) k) (return t))
+      (Nil) nil)
+    (println (sum t))
+    (Nil)))
+
+;; ...returned on one path, read into a new value on the other
+(defn read-or-hand [n : int d : bool] : L
+  (let [t (mk n)]
+    (when d (return t))
+    (Cons (vec-of (sum t)) (Nil))))
+
+(defn main [] : int
+  (println (+ (sum (on-arm 3 true)) (sum (on-arm 3 false))))
+  (println (+ (sum (early 3 true)) (sum (early 3 false))))
+  (println (+ (sum (arm-return 3 true)) (sum (arm-return 3 false))))
+  (println (+ (sum (wrapped 3 true)) (sum (wrapped 3 false))))
+  (println (+ (sum (wrapped-return 3 true)) (sum (wrapped-return 3 false))))
+  (println (+ (sum (early-other 3 true)) (sum (early-other 3 false))))
+  (println (+ (sum (one-of-two 3 true)) (sum (one-of-two 3 false))))
+  (println (+ (sum (by-cond 3 0)) (+ (sum (by-cond 3 1)) (sum (by-cond 3 2)))))
+  (println (+ (sum (in-match 3)) (sum (in-match 1))))
+  (println (+ (sum (in-other-match 3 0)) (sum (in-other-match 3 5))))
+  (let [a (early 4 true)]
+    (println (sum a)))
+  (println (+ (sum (read-or-hand 3 true)) (sum (read-or-hand 3 false))))
+  0)
