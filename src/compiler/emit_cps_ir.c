@@ -9213,6 +9213,20 @@ static const Type *join_param_type(CE *ce, uint32_t id) {
 }
 
 /* Materialize an atom as a malloc'd C expression string. */
+/* cps-match-binder-view-passed-by-value: a match binder that borrows a wide
+ * boxed field (emit_expr.c's SR4 traversal profile, registered by
+ * emit_pbp_push) is spelled `const T *` -- the direct dispatch of a match on
+ * a by-value sum declares it so (match_dk_ok sends a sum of closures there,
+ * `(StCons v rest)` over logic.tur's Stream).  Every atom read of it is a
+ * read of the VALUE, `(*rest)`, as the direct emitter's own uses deref it; a
+ * parameter registered so is the direct twin's `const T *xs` and never a
+ * `__cps` atom (its entry takes the aggregate by value). */
+static bool cps_atom_var_is_pbp_view(const EmitCtx *ctx, const Binding *b) {
+    if (!ctx || !b || b->is_param) return false;
+    for (uint32_t i = 0; i < ctx->n_pbp_params; i++)
+        if (ctx->pbp_param_ptrs[i] == b) return true;
+    return false;
+}
 static char *atom_str(CE *ce, const CAtom *a) {
     switch (a->kind) {
         case CA_INT:  return atom_int_typed(a->i, a->ty);  /* real width -> matching *_C() suffix */
@@ -9225,6 +9239,15 @@ static char *atom_str(CE *ce, const CAtom *a) {
              * of its value derefs.  That happens inside atom_var -- the shared
              * value-position chokepoint -- so it applies to a delegated read in
              * the direct emitter too, not only to a CPS-IR atom. */
+            if (cps_atom_var_is_pbp_view(ce->ctx, a->var)) {
+                char *nm = atom_var(ce->ctx, a->var);
+                size_t n = strlen(nm) + 8;
+                char *out = (char *)malloc(n);
+                if (!out) { fprintf(stderr, "tur: oom\n"); abort(); }
+                snprintf(out, n, "(*%s)", nm);
+                free(nm);
+                return out;
+            }
             return atom_var(ce->ctx, a->var);
         case CA_CVAR: return strdup(a->cvar_name ? a->cvar_name : "0");
         default:      return strdup("0");

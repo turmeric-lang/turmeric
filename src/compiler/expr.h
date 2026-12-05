@@ -1261,6 +1261,11 @@ struct Binding {
      * or a call of another such function -- so a struct place's field may
      * own it. */
     bool                owned_returns_fresh_sum;
+    /* closure-sum-field-handed-out-leaks: this function returns a by-value
+     * struct, and bit i is set when its field i holds, on every path, a
+     * closure sum it built fresh (ov_cstruct_field_fresh) -- so a read of
+     * that field off a call of it, `(.b (get-v 10))`, is fresh to a place. */
+    uint32_t            owned_csum_fields_fresh;
     /* owned-containers-plan P5: ...or a deep sum it builds over the
      * containers of these parameters, each moved into it on its path and
      * otherwise only lent (`(Sum terms)` of an accumulator): a call whose

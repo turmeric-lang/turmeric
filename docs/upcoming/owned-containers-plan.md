@@ -3694,7 +3694,11 @@ Each phase lands with a leak-checked fixture for what it frees and an
        drop frees the fields (`elab_bind_closure_sum_struct_temp`,
        `fn_returns_fresh_struct_field`; fixtures
        `struct-field-closure-sum-from-call-freed` and `-kept`). The flag side
-       of that read, `(set! keep (.b (get-v 10)))`, is still refused.
+       of that read, `(set! keep (.b (get-v 10)))` and a Vec push of it, is
+       taken when the callee builds the field fresh and hands its struct out
+       (`owned_csum_fields_fresh`, `ov_cstruct_field_fresh`; fixtures
+       `owned-closure-sum-field-from-call-taken` and
+       `errors/owned-closure-sum-field-from-call-not-fresh`).
 
      - **A Vec, MutableMap or Map of a sum holding containers and closures**
        (2026-12-05). `(defdata M (Both (Vec int) (fn [int] int)) (No))` as

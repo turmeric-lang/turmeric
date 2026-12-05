@@ -1,0 +1,32 @@
+;; sum-local-of-closure-struct-leaks: a sum local whose closures sit in a
+;; struct a constructor boxes, `(Full (Handler (fn ..) 2))`, drops at scope
+;; exit through the boxed struct's drop glue -- the closure and the box --
+;; when the local is built right there and nothing lets a copy out: a match
+;; that calls through the binder's field or reads a plain one, a guard, two
+;; matches, a named function as the closure.  Leak-checked.
+(defstruct Handler [f : (fn [int] int) n : int])
+(defdata Slot (Full Handler) (Empty))
+(defdata Two (One Handler) (Pair Handler Handler) (None2))
+(defn inc1 [x : int] : int (+ x 1))
+(defn main [] : int
+  (let [s (Full (Handler (fn [x : int] : int {x + 1}) 2))]
+    (println (match s (Full h) ((. h f) 5) (Empty) 0)))
+  (let [s (Full (Handler (fn [x : int] : int {x + 1}) 2))]
+    (println (match s (Full h) (. h n) (Empty) 0)))
+  (let [k 30
+        s (Full (Handler (fn [x : int] : int {x + k}) 7))]
+    (println (match s
+               (Full h) (if (> (. h n) 5) ((. h f) 1) 0)
+               (Empty) -1))
+    (println (match s (Full h) (+ (. h n) ((. h f) 2)) (Empty) -1)))
+  (let [s (Full (Handler inc1 2))]
+    (println (match s (Full h) ((. h f) 40) (Empty) 0)))
+  (let [p (Pair (Handler (fn [x : int] : int {x * 2}) 1)
+                (Handler (fn [x : int] : int {x * 3}) 1))]
+    (println (match p
+               (Pair a b) (+ ((. a f) 10) ((. b f) 10))
+               (One a) ((. a f) 1)
+               (None2) 0)))
+  (let [e (Empty)]
+    (println (match e (Full h) ((. h f) 1) (Empty) 99)))
+  0)

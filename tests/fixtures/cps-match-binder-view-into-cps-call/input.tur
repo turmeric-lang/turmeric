@@ -1,0 +1,18 @@
+;; cps-match-binder-view-passed-by-value: a match binder that borrows a
+;; wide boxed recursive field, `rest` of `(SCons v rest)`, is spelled
+;; `const tur_adt_St *` by the direct dispatch of a match on a by-value sum
+;; holding a closure (match_dk_ok sends it there).  `len` gets a CPS twin
+;; because `run` performs, and its arm's call `(len rest)` was emitted
+;; `len__cps(rest, ...)` -- a pointer where the twin takes the struct -- so
+;; the C did not compile (logic.tur's st-length, every logic-* fixture).
+;; The CPS atom of such a binder is `(*rest)`.
+(defeffect Tick [] : int)
+(defstruct Sub [a : int b : int c : int])
+(defdata ^copy St (SNil) (SCons :Sub :St) (SInc (fn [] St)))
+(defn pull [xs : St] : St (match xs (SInc th) (pull (th)) _ xs))
+(defn len [xs : St] : int (match (pull xs) (SCons v rest) (+ 1 (len rest)) _ 0))
+(defn run [s : St] : int (+ (perform (Tick)) (len s)))
+(defn main [] : int
+  (let [s (SInc (fn [] (SCons (Sub 1 2 3) (SInc (fn [] (SCons (Sub 4 5 6) (SNil)))))))]
+    (println (handle (run s) (Tick [] k) (resume k 10))))
+  0)

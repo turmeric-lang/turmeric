@@ -1,0 +1,42 @@
+;; owned-containers: a closure-sum field read off a struct a call returns,
+;; `(.b (get-v 10))`, is fresh when the callee builds that field fresh and
+;; hands the struct out (owned_csum_fields_fresh): a constructor, a let local
+;; returned whole, if/match arms, a wrapper call, or a field read of its own.
+;; So a `^mut` global's set! and a Vec push take it (no TUR-E0719), and the
+;; struct's other closure-sum fields are freed (closure-sum-field-handed-out-
+;; leaks).  Leak-checked.
+(defdata Box (B (fn [int] int)) (E))
+(defstruct V [b : Box n : int])
+(defstruct V2 [b : Box c : Box])
+(def ^mut keep : Box (E))
+(defn get-v [k : int] : V
+  (let [w (V (B (fn [x : int] : int (* x k))) 3)] w))
+(defn get-v2 [k : int] : V2
+  (V2 (B (fn [x : int] : int (+ x k))) (B (fn [x : int] : int (- x k)))))
+(defn pick [k : int] : V
+  (if (> k 0) (get-v k) (V (E) 0)))
+(defn fld [k : int] : Box (.b (get-v k)))
+(defn show [] : int (match keep (B h) (h 2) (E) -1))
+(defn main [] : int
+  (set! keep (.b (get-v 10)))
+  (println (show))
+  (set! keep (fld 7))
+  (println (show))
+  (set! keep (.c (get-v2 5)))
+  (println (show))
+  (set! keep (.b (pick 4)))
+  (println (show))
+  (set! keep (.b (pick 0)))
+  (println (show))
+  (set! keep (.b (V (B (fn [x : int] : int (+ x 1000))) 3)))
+  (println (show))
+  (set! keep (let [w (get-v 6)] (.b w)))
+  (println (show))
+  (let [xs (vec-new)]
+    (vec-push! xs (.b (get-v 3)))
+    (vec-push! xs (fld 4))
+    (vec-push! xs (.b (get-v2 9)))
+    (println (match (vec-get xs 0) (B h) (h 5) (E) 0))
+    (println (match (vec-get xs 1) (B h) (h 5) (E) 0))
+    (println (match (vec-get xs 2) (B h) (h 5) (E) 0)))
+  0)

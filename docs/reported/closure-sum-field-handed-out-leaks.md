@@ -83,6 +83,15 @@ Under `--enable=owned-containers`, `(set! keep (kc 30))` and
 `owned-closure-sum-field-handed-out`). The struct local may also be read for a
 scalar field, or built over a sibling local the constructor alone names. A
 field built from a global, or a local named anywhere else, is still refused.
+Since 2026-12-05 a field read off a struct a call returns is taken too,
+`(set! keep (.b (get-v 10)))` and `(vec-push! xs (.b (get-v 3)))`, when the
+callee builds that field fresh and hands the struct out: the per-function fact
+`owned_csum_fields_fresh` (constructor, a let local returned whole, if/match
+arms, a wrapper call), read by `ov_csum_fresh`'s field case. A struct read off
+a global, one a callee hands back from its parameter, or a let local whose
+field is read again stays refused (fixtures
+`owned-closure-sum-field-from-call-taken` and
+`errors/owned-closure-sum-field-from-call-not-fresh`, both engines).
 
 ## Root cause
 
@@ -98,6 +107,3 @@ identity call is not a fresh source to the caller.
 
 - Let `struct_scp_handout_field` and `struct_tail_field_fresh` follow a
   `let` alias of the field (or of the whole struct) to the value tail.
-- Under `--enable=owned-containers`, let `ov_csum_fresh` read a field of a
-  fresh struct call, so `(set! keep (.b (get-v 10)))` is taken rather than
-  refused (TUR-E0719).

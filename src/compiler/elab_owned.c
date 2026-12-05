@@ -1014,6 +1014,8 @@ static void ov_rb_site_add(const Binding *g, Expr *arg, const Binding *fb) {
 }
 static const AdtDef *ov_csum_def(const Type *t);
 static bool ov_csum_fresh(const Expr *x, int d);
+static bool ov_cstruct_field_fresh(const Expr *x, uint32_t fi, int d);
+static bool ov_cstruct_field_csum(const CtorDef *c, uint32_t fi);
 static bool g_ov_csum_param_box_fresh;   /* (below, ov_csum_param_box) */
 static bool ov_ds_take_call(const Expr *c);
 static bool ov_csum_exit_ok(const Type *t);
@@ -5763,6 +5765,7 @@ void owned_vec_infer_masks(Binding *b, Binding *const *params, uint32_t n_params
     b->owned_vec_returns_fresh = false;
     b->owned_vec_returns_fresh_or_param = false;
     b->owned_returns_fresh_sum = false;
+    b->owned_csum_fields_fresh = 0;
     b->owned_sum_param_mask = 0;
     b->owned_dsum_part_param_mask = 0;
     b->owned_dsum_own_param_mask = 0;
@@ -6040,6 +6043,19 @@ static void owned_vec_infer_masks_body(Binding *b, Binding *const *params, uint3
             !ov_has_return_visit(body, NULL))
             b->owned_part_param_mask =
                 ov_part_param_mask(b, params, n_params, body, nd, b->owned_struct_lend_mask);
+    }
+    /* closure-sum-field-handed-out-leaks: the fields of the struct it returns
+     * that hold a closure sum built fresh, on every path. */
+    {
+        const AdtDef *sd = ov_byval_struct(rt);
+        if (sd && !sd->is_copy && !ov_has_return_visit(body, NULL)) {
+            const CtorDef *c = sd->ctors[0];
+            uint32_t m = 0;
+            for (uint32_t fi = 0; fi < c->n_fields && fi < 32; fi++)
+                if (ov_cstruct_field_csum(c, fi) && ov_cstruct_field_fresh(body, fi, 0))
+                    m |= 1u << fi;
+            b->owned_csum_fields_fresh = m;
+        }
     }
 }
 
@@ -21338,6 +21354,95 @@ static uint32_t ov_rb_count_ns(const Expr *x, const Binding *b) {
     return u.n;
 }
 
+/* Field fi of the struct constructor `c` is a sum of closures
+ * (ov_fsum_elem).  A field typed by a non-generic ADT is stored on the carrier
+ * with no full_type; its type is the erased_adt, as the emitter's
+ * struct_scp_field_type reads it. */
+static bool ov_cstruct_field_csum(const CtorDef *c, uint32_t fi) {
+    if (!c || fi >= c->n_fields) return false;
+    const CtorField *cf = &c->fields[fi];
+    Type ft = cf->full_type ? *cf->full_type : type_from_kind(cf->kind);
+    if (!cf->full_type && cf->erased_adt) {
+        const AdtDef *ea = cf->erased_adt;
+        if (ea->n_type_params > 0 || ea->is_heap || ea->is_opaque) return false;
+        ft = type_adt((AdtDef *)ea);
+    }
+    return ov_fsum_elem(&ft);
+}
+
+/* closure-sum-field-handed-out-leaks: every value `x` can yield is a struct
+ * whose field fi holds a closure sum nothing else does -- a constructor
+ * whose argument fi is fresh (ov_csum_fresh), or is a local of the enclosing
+ * `let` bound fresh that the constructor alone names; a `let` local built so
+ * and handed out whole, read elsewhere only for scalar fields; or a call of
+ * a function this answers for (owned_csum_fields_fresh).  Through `do`,
+ * `let`, `if` and `match`. */
+static bool ov_cstruct_field_fresh(const Expr *x, uint32_t fi, int d) {
+    x = ov_peel(x);
+    if (!x || d > 8 || fi >= 32) return false;
+    switch (x->kind) {
+        case EX_CALL: {
+            const CtorDef *c = x->as.call_.ctor;
+            if (c)
+                return x->as.call_.n_args == c->n_fields && fi < x->as.call_.n_args &&
+                       ov_csum_fresh(x->as.call_.args[fi], d + 1);
+            const Binding *fb = (!x->as.call_.fn_expr && call_dispatch_is_static(x))
+                                    ? x->as.call_.fn_binding : NULL;
+            return fb && (fb->owned_csum_fields_fresh & (1u << fi)) != 0;
+        }
+        case EX_IF:
+            return x->as.if_.else_or_null &&
+                   ov_cstruct_field_fresh(x->as.if_.then_, fi, d + 1) &&
+                   ov_cstruct_field_fresh(x->as.if_.else_or_null, fi, d + 1);
+        case EX_MATCH:
+            if (x->as.match_.n_arms == 0) return false;
+            for (uint32_t i = 0; i < x->as.match_.n_arms; i++)
+                if (!ov_cstruct_field_fresh(x->as.match_.arms[i].body, fi, d + 1))
+                    return false;
+            return true;
+        case EX_DO: {
+            uint32_t nv = ov_do_value_items(x);
+            return nv > 0 && ov_cstruct_field_fresh(x->as.do_.items[nv - 1], fi, d + 1);
+        }
+        case EX_LET: {
+            const Expr *t = ov_peel(x->as.let_.body);
+            for (int k = 0; t && t->kind == EX_DO && k < 16; k++) {
+                uint32_t nv = ov_do_value_items(t);
+                if (nv == 0) return false;
+                t = ov_peel(t->as.do_.items[nv - 1]);
+            }
+            if (!t) return false;
+            const Expr *a = NULL;
+            if (t->kind == EX_CALL && t->as.call_.ctor && fi < t->as.call_.n_args)
+                a = ov_peel(t->as.call_.args[fi]);
+            else if (t->kind == EX_VAR)
+                a = t;
+            const Binding *lb = (a && a->kind == EX_VAR) ? a->as.var.binding : NULL;
+            if (!lb || lb->is_mut || lb->is_global || lb->is_param || lb->is_borrow)
+                return ov_cstruct_field_fresh(t, fi, d + 1);
+            for (uint32_t j = 0; j < x->as.let_.n; j++) {
+                if (x->as.let_.bindings[j].binding != lb) continue;
+                bool whole = (a == t);
+                /* (the struct local handed out whole: read elsewhere only for
+                 * a scalar field; the sum local in the constructor: named
+                 * there alone) */
+                uint32_t n = whole ? ov_rb_count_ns(x->as.let_.body, lb)
+                                   : ov_rb_count(x->as.let_.body, lb);
+                for (uint32_t k = j + 1; k < x->as.let_.n; k++)
+                    n += whole ? ov_rb_count_ns(x->as.let_.bindings[k].init, lb)
+                               : ov_rb_count(x->as.let_.bindings[k].init, lb);
+                if (n != 1) return false;
+                return whole ? ov_cstruct_field_fresh(x->as.let_.bindings[j].init, fi, d + 1)
+                             : (t->as.call_.n_args == t->as.call_.ctor->n_fields &&
+                                ov_csum_fresh(x->as.let_.bindings[j].init, d + 1));
+            }
+            return ov_cstruct_field_fresh(t, fi, d + 1);
+        }
+        default:
+            return false;
+    }
+}
+
 /* `(let [w (V (B (fn ..)) 3)] (.b w))`: a struct local of the let, built
  * right there with a fresh sum in the field the let's value reads, and named
  * nowhere else, hands that sum out fresh (closure-sum-field-handed-out-leaks;
@@ -21359,6 +21464,16 @@ static bool ov_csum_let_field_returned(const Expr *x, int d) {
     for (uint32_t j = 0; j < x->as.let_.n; j++) {
         if (x->as.let_.bindings[j].binding != lb) continue;
         const Expr *c = ov_peel(x->as.let_.bindings[j].init);
+        /* (or bound to a call of a function that returns a struct whose
+         * field it built fresh: `(.b (get-v 10))`, which
+         * elab_bind_closure_sum_struct_temp binds to a local of its own) */
+        if (c && c->kind == EX_CALL && !c->as.call_.ctor) {
+            if (!ov_cstruct_field_fresh(c, fi, d + 1)) return false;
+            uint32_t n = ov_rb_count_ns(x->as.let_.body, lb);
+            for (uint32_t k = j + 1; k < x->as.let_.n; k++)
+                n += ov_rb_count_ns(x->as.let_.bindings[k].init, lb);
+            return n == 1;
+        }
         const Expr *lt = NULL;
         if (c && c->kind == EX_LET) {   /* the interpreter's argument `let` */
             lt = c;
@@ -21427,6 +21542,14 @@ static bool ov_csum_fresh(const Expr *x, int d) {
         case EX_DO: {
             uint32_t nv = ov_do_value_items(x);
             return nv > 0 && ov_csum_fresh(x->as.do_.items[nv - 1], d + 1);
+        }
+        case EX_GET_FIELD: {
+            /* `(.b (get-v 10))` where nothing bound the struct (the
+             * interpreter's, or a struct elab_bind_closure_sum_struct_temp
+             * leaves alone): the field read off a struct built fresh for it */
+            if (!ov_csum_def(&x->type)) return false;
+            return ov_cstruct_field_fresh(x->as.get_field_.struct_expr,
+                                          x->as.get_field_.field_idx, d + 1);
         }
         default:
             return false;
@@ -26897,18 +27020,10 @@ Expr *elab_bind_closure_sum_struct_temp(Elab *e, Expr *gf) {
         return gf;
     bool any_sum = false;
     for (uint32_t j = 0; j < c->n_fields; j++) {
-        /* A field typed by a non-generic ADT is stored on the carrier with
-         * no full_type; its type is the erased_adt (as struct_scp_field_type
-         * reads it in the emitter). */
         const CtorField *cf = &c->fields[j];
-        Type ft = cf->full_type ? *cf->full_type : type_from_kind(cf->kind);
-        if (!cf->full_type && cf->erased_adt) {
-            const AdtDef *ea = cf->erased_adt;
-            if (ea->n_type_params > 0 || ea->is_heap || ea->is_opaque) return gf;
-            ft = type_adt((AdtDef *)ea);
-        }
-        if (ov_fsum_elem(&ft)) { any_sum = true; continue; }
-        if (!ov_cstemp_plain_kind(ft.kind)) return gf;
+        if (ov_cstruct_field_csum(c, j)) { any_sum = true; continue; }
+        if (cf->erased_adt || !ov_cstemp_plain_kind(cf->full_type ? cf->full_type->kind : cf->kind))
+            return gf;
     }
     if (!any_sum) return gf;
     Span sp = gf->span;

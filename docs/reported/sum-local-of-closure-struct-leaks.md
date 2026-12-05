@@ -4,6 +4,17 @@
 Flag-independent, compiled path. Filed 2026-12-03, executing
 owned-containers-plan P7.
 
+> **Status 2026-12-05: partly fixed.** A `let`-bound sum local built right
+> there -- the repro below, the `(. h n)` read, guards, two matches, a named
+> function as the closure, a multi-constructor sum -- now drops at scope exit
+> through the boxed struct's drop glue (`sum_bcs_walk` in `emit_expr.c`;
+> fixtures `sum-local-of-closure-struct-freed`, and
+> `sum-local-of-closure-struct-kept` for the copies that get out). Still
+> leaking: a match on a fresh call, `(match (mk 3) (Full h) ((. h f) 5) ..)`
+> (40 B); an `(Option Handler)` local (24 B, the closure -- the payload box
+> is freed); and the same local in a performing function, where the CPS reap
+> (`g_scp_reap_mode`) takes only a sum's direct closure fields.
+
 ## Repro
 
 ```turmeric

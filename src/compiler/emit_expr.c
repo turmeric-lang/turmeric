@@ -4746,6 +4746,7 @@ static bool fn_is_tag_predicate_on(const Binding *fb, uint32_t pi) {
 }
 
 static bool sum_closure_payload_escapes(const Expr *x, const Binding *b, int depth);
+static bool sum_bcs_struct_ok(const AdtDef *sd);
 
 /* sum-closure-payload-never-dropped, item 2: does `fb` only PROJECT the
  * payload of its parameter `pi` -- its whole body a `match` on that parameter
@@ -5071,6 +5072,19 @@ static bool sum_closure_payload_escapes(const Expr *x, const Binding *b, int dep
                     /* A scalar field (an `Err` arm's int) cannot alias the
                      * env; only a binder that can hold the closure is asked. */
                     if (!pb || sum_payload_scalar_kind(pb->type.kind)) continue;
+                    /* sum-local-of-closure-struct-leaks: a struct binder that
+                     * owns closures keeps them in when calling through its
+                     * field or reading a plain one (fnfield_struct_escapes) */
+                    if (pb->type.kind == TY_ADT && sum_bcs_struct_ok(pb->type.as.adt_.def)) {
+                        if ((arm->body && (g_scp_reap_mode
+                                               ? fnfield_struct_escapes_reaped(arm->body, pb, NULL)
+                                               : fnfield_struct_escapes(arm->body, pb, NULL))) ||
+                            (arm->guard && (g_scp_reap_mode
+                                                ? fnfield_struct_escapes_reaped(arm->guard, pb, NULL)
+                                                : fnfield_struct_escapes(arm->guard, pb, NULL))))
+                            return true;
+                        continue;
+                    }
                     if ((arm->body && scp_binding_escapes(arm->body, pb)) ||
                         (arm->guard && scp_binding_escapes(arm->guard, pb)))
                         return true;
@@ -5562,6 +5576,108 @@ static bool struct_scp_let_freeable(EmitCtx *ctx, const Expr *e, uint32_t i,
 static uint32_t struct_scp_field_mask(EmitCtx *ctx, Type t);
 static bool emit_let_is_ctl_hoist(const Expr *e);
 
+/* sum-local-of-closure-struct-leaks: a by-value sum whose closures all sit
+ * in a struct one of its constructors boxes -- `(defdata Slot (Full Handler)
+ * (Empty))` over `(defstruct Handler [f : (fn [int] int) n : int])`, the
+ * CtorField's drop_inner_def.  The boxed struct holds closures and plain
+ * values only, so its drop glue (drop_glue_tur_adt_<S>) releases the closures
+ * and the box and nothing a reader of a plain field could still hold. */
+static bool sum_bcs_struct_ok(const AdtDef *sd) {
+    if (!sd || sd->is_heap || sd->is_opaque || sd->is_copy || sd->n_type_params > 0 ||
+        sd->n_ctors != 1 || !sd->ctors || !sd->ctors[0])
+        return false;
+    const CtorDef *c = sd->ctors[0];
+    bool any = false;
+    for (uint32_t fi = 0; fi < c->n_fields; fi++) {
+        const CtorField *f = &c->fields[fi];
+        if (f->drop_inner_def || f->erased_adt) return false;
+        if (f->full_type && f->full_type->kind == TY_FN) { any = true; continue; }
+        if (!sum_payload_scalar_kind(f->full_type ? f->full_type->kind : f->kind))
+            return false;
+    }
+    return any;
+}
+/* The sum: non-generic, by value, not recursive, every constructor field a
+ * plain value or such a boxed struct, at least one.  With `emit`, the
+ * tag-dispatched release of the live arm's boxes through their drop glue. */
+static bool sum_bcs_walk(EmitCtx *ctx, Buf *body, const char *name, Type t, bool emit) {
+    Type rt = emit_resolve_type(ctx, t);
+    if (rt.kind != TY_ADT || !rt.as.adt_.def) return false;
+    const AdtDef *def = rt.as.adt_.def;
+    if (def->is_heap || def->is_opaque || def->n_ctors < 2 || def->n_type_params > 0 ||
+        def->is_self_recursive || !def->ctors || emit_own_adt_of(rt))
+        return false;
+    bool any = false;
+    for (uint32_t ci = 0; ci < def->n_ctors; ci++) {
+        const CtorDef *c = def->ctors[ci];
+        if (!c) return false;
+        for (uint32_t fi = 0; fi < c->n_fields; fi++) {
+            const CtorField *f = &c->fields[fi];
+            if (f->drop_inner_def) {
+                if (!sum_bcs_struct_ok(f->drop_inner_def)) return false;
+                any = true;
+                continue;
+            }
+            if (f->erased_adt ||
+                !sum_payload_scalar_kind(f->full_type ? f->full_type->kind : f->kind))
+                return false;
+        }
+    }
+    if (!any || !emit) return any;
+    indent_buf(body, ctx->indent);
+    buf_printf(body, "switch ((%s).tag) {\n", name);
+    for (uint32_t ci = 0; ci < def->n_ctors; ci++) {
+        const CtorDef *c = def->ctors[ci];
+        bool arm_open = false;
+        for (uint32_t fi = 0; fi < c->n_fields; fi++) {
+            const CtorField *f = &c->fields[fi];
+            if (!f->drop_inner_def) continue;
+            if (!arm_open) {
+                indent_buf(body, ctx->indent);
+                buf_printf(body, "case %u:\n", ci);
+                arm_open = true;
+            }
+            char *mp = adt_field_member_path(def, c, fi);
+            char *imn = mangle_adt_name(f->drop_inner_def->name);
+            indent_buf(body, ctx->indent);
+            buf_printf(body, "    if ((%s).%s) drop_glue_tur_adt_%s((void *)(intptr_t)((%s).%s));\n",
+                       name, mp, imn, name, mp);
+            free(imn);
+            free(mp);
+        }
+        if (arm_open) { indent_buf(body, ctx->indent); buf_puts(body, "    break;\n"); }
+    }
+    indent_buf(body, ctx->indent); buf_puts(body, "default: break;\n");
+    indent_buf(body, ctx->indent); buf_puts(body, "}\n");
+    return true;
+}
+/* The init builds the sum right there: a constructor whose boxed struct
+ * argument is a constructor of it over fresh closures -- a closure literal
+ * the glue may drop, or a named function's box -- and plain values. */
+static bool sum_bcs_init_fresh(const Expr *init) {
+    while (init && init->kind == EX_ASCRIBE) init = init->as.ascribe_.inner;
+    if (!init || init->kind != EX_CALL || init->as.call_.fn_expr) return false;
+    const CtorDef *c = init->as.call_.ctor;
+    if (!c || init->as.call_.n_args != c->n_fields) return false;
+    for (uint32_t k = 0; k < c->n_fields; k++) {
+        if (!c->fields[k].drop_inner_def) continue;
+        const Expr *a = init->as.call_.args[k];
+        while (a && a->kind == EX_ASCRIBE) a = a->as.ascribe_.inner;
+        const CtorDef *sc = (a && a->kind == EX_CALL && !a->as.call_.fn_expr)
+                                ? a->as.call_.ctor : NULL;
+        if (!sc || a->as.call_.n_args != sc->n_fields) return false;
+        for (uint32_t m = 0; m < sc->n_fields; m++) {
+            const CtorField *sf = &sc->fields[m];
+            if (!sf->full_type || sf->full_type->kind != TY_FN) continue;
+            const Expr *fa = a->as.call_.args[m];
+            if (!sum_payload_closure_literal_ok(peel_sum_payload_arg(fa)) &&
+                !sum_payload_fn_box(fa))
+                return false;
+        }
+    }
+    return true;
+}
+
 static bool let_binding_sum_closure_freeable(EmitCtx *ctx, const Expr *e,
                                              uint32_t i, const LetBindDecl *d) {
     const Binding *b = e->as.let_.bindings[i].binding;
@@ -5573,7 +5689,14 @@ static bool let_binding_sum_closure_freeable(EmitCtx *ctx, const Expr *e,
      * such a sum, `(let [w (W (Some (fn ..)) 3)] ..)`. */
     uint32_t smask = struct_scp_field_mask(ctx, b->type);
     if (smask) return struct_scp_let_freeable(ctx, e, i, b, smask);
-    if (!sum_closure_payload_walk(ctx, NULL, NULL, b->type, false)) return false;
+    if (!sum_closure_payload_walk(ctx, NULL, NULL, b->type, false)) {
+        /* sum-local-of-closure-struct-leaks: its closures in a boxed struct.
+         * The direct drop only; the CPS reap walks closures it reaches. */
+        if (g_scp_reap_mode || !sum_bcs_walk(ctx, NULL, NULL, b->type, false))
+            return false;
+        return sum_bcs_init_fresh(e->as.let_.bindings[i].init) &&
+               sum_closure_local_confined(e, i, b);
+    }
     const Expr *init = e->as.let_.bindings[i].init;
     while (init && init->kind == EX_ASCRIBE) init = init->as.ascribe_.inner;
     /* returned-sum-closure-payload-never-dropped: a sum the init builds over
@@ -6126,8 +6249,10 @@ static void struct_scp_drop_walk(EmitCtx *ctx, Buf *body, const char *name, Type
 static void scp_drop_emit(EmitCtx *ctx, Buf *body, const char *name, Type t) {
     if (struct_scp_field_mask(ctx, t))
         struct_scp_drop_walk(ctx, body, name, t, "TUR_CLOSURE_DROP(", ");", false, -1);
-    else
+    else if (sum_closure_payload_walk(ctx, NULL, NULL, t, false))
         (void)sum_closure_payload_walk(ctx, body, name, t, true);
+    else
+        (void)sum_bcs_walk(ctx, body, name, t, true);
 }
 
 /* The same, deciding the binding's C spelling itself (as

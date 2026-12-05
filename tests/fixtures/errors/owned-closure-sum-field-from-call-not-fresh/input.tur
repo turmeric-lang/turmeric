@@ -1,0 +1,17 @@
+;; owned-containers: a closure-sum field read off a struct a call returns is
+;; taken only when the callee builds that field fresh.  A struct read off a
+;; global (get-g), one handed back from a parameter (id), or a let local read
+;; twice (a3: the field is still the local's) is not one a `^mut` global can
+;; own -- TUR-E0719 on each, on both engines.
+(defdata Box (B (fn [int] int)) (E))
+(defstruct V [b : Box n : int])
+(def ^mut keep : Box (E))
+(def gv : V (V (B (fn [x : int] : int (+ x 100))) 1))
+(defn get-g [] : V gv)
+(defn id [w : V] : V w)
+(defn get-v [k : int] : V
+  (let [w (V (B (fn [x : int] : int (* x k))) 3)] w))
+(defn a1 [] : int (do (set! keep (.b (get-g))) 0))
+(defn a2 [] : int (do (set! keep (.b (id (get-v 2)))) 0))
+(defn a3 [] : int (let [w (get-v 4)] (do (set! keep (.b w)) (match (.b w) (B h) (h 1) (E) 0))))
+(defn main [] : int (+ (a1) (a2) (a3)))
