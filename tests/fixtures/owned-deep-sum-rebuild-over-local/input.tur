@@ -1,0 +1,42 @@
+;; owned-containers P5: a `let` local bound to a rebuild call (`app`, which
+;; takes its first list apart) over an earlier local of the same `let` bound
+;; fresh -- `(let [t (mk 3) u (app t (mk 1))] ...)`.  `app` releases the
+;; nodes of `t` it takes apart and `u` holds the rest, so `u` is fresh:
+;; it is dropped at scope exit, and nothing leaks.
+(defdata L (Nil) (Cons (Vec int) L))
+
+(defn mk [n : int] : L
+  (if (= n 0) (Nil) (Cons (vec-of n) (mk (- n 1)))))
+
+(defn sum [^borrow l : L] : int
+  (match l
+    (Nil) 0
+    (Cons v r) (+ (vec-get v 0) (sum r))))
+
+(defn app [a : L b : L] : L
+  (match a
+    (Nil) b
+    (Cons v r) (Cons v (app r b))))
+
+;; the rebuilt list, read and dropped
+(defn appended [n : int] : int
+  (let [t (mk n)
+        u (app t (mk 1))]
+    (sum u)))
+
+;; a fresh list in the other slot, a local in the first
+(defn onto-nil [] : int
+  (let [t (mk 2)
+        u (app t (Nil))]
+    (sum u)))
+
+(defn main [] : int
+  (println (appended 3))                             ; 3 + 2 + 1 + 1 = 7
+  (println (onto-nil))                               ; 3
+  (let [^mut i 0
+        ^mut acc 0]
+    (while (< i 4)
+      (do (set! acc (+ acc (appended i)))
+          (set! i (+ i 1))))
+    (println acc))                                   ; 1 + 2 + 4 + 7 = 14
+  0)

@@ -2132,7 +2132,13 @@ Each phase lands with a leak-checked fixture for what it frees and an
        old struct the new one does not hold, by the hand-off's word compare
        (`ov_leftover_drops`, run at the `set!`), and the scope drops the
        last struct's, or hands it on whole (owned_whole_xfer) when it is
-       the `let`'s value.
+       the `let`'s value. A `set!` inside the scope's value itself -- a
+       nested `let`'s body, the value's `if` arm -- freed the old value
+       twice until 2026-12-05: the scope drop was pushed before the value
+       ran and copied the old value then. `emit_do_value` now pushes such a
+       drop after the value (`emit_do_value_sets_drop_capture`; archived
+       as [owned-mut-local-set-in-scope-value](../archive/owned-mut-local-set-in-scope-value.md),
+       fixture `owned-mut-local-set-in-scope-value`).
      - *Early returns* (2026-12-04, a use after free). A function returned a
        fresh container (owned_vec_returns_fresh) when its body's value was
        one, whatever its `return`s handed back: `(if c (return gv) nil)
@@ -3226,11 +3232,40 @@ Each phase lands with a leak-checked fixture for what it frees and an
        nothing it is handed and the old nodes leak; nothing is ever read
        after it is freed. Still refused: a callee that reassigns the global,
        and one handed the global (or a part of it) twice, `(app g g)`, whose
-       value would hold nodes it frees. Fixtures `owned-deep-sum-place-rebuild-call`
-       (leak-checked), `owned-deep-sum-place-rebuild-call-read`
-       (leak-checked, `known-leak`),
+       value would hold nodes it frees. Fixtures
+       `owned-deep-sum-place-rebuild-call` (leak-checked),
+       `owned-deep-sum-place-rebuild-call-read` (leak-checked, `known-leak`),
        `errors/owned-deep-sum-place-rebuild-call-reassigns` and
        `errors/owned-deep-sum-place-rebuild-call-shared`.
+
+       *A parameter lent to a rebuild call whose value is only read*
+       (2026-12-05). `(defn total-of [^borrow l : L] (sum (app l (Nil))))`
+       read `l` as kept -- handed to a slot that does not lend -- so lending
+       a `^mut` global to `total-of` was a false TUR-E0720, and a local lent
+       to it was never dropped. The walk now takes a parameter handed to a
+       rebuild slot for a lend where the call's value is discarded or lent
+       on, as it does a part slot: the callee frees the nodes only where
+       every caller hands it an owner, which a lent parameter is not
+       (`elab_owned_param_lent_dsum`), and its value, built over the
+       parameter's containers, is fresh only over fresh arguments, so
+       nothing frees it. The new nodes leak, and since the callee now has a
+       caller that hands it no owner, so does what its other callers hand
+       it. Still refused: the call's value as a `match` scrutinee, `(match
+       (app l (Nil)) ...)`, whose binders may leave. Fixture
+       `owned-deep-sum-rebuild-borrowed-param` (leak-checked, `known-leak`).
+
+       *A rebuild call over a local of its own `let`* (2026-12-05). `(let [t
+       (mk 3) u (app t (mk 1))] (sum u))` leaked `u`: a rebuild call's value
+       was fresh only over fresh arguments, and `t` is a local. A deep sum
+       built over the `let`'s own locals (`ov_dsum_fresh_over_locals`, which
+       already took a constructor or an `owned_sum_param_mask` call) now
+       takes a rebuild call too, each own slot fresh or an earlier local of
+       the `let` bound fresh that the rest of the scope never keeps or
+       frees: `u` is dropped at scope exit. Still open, leaking as before: a
+       chain, `w (app u (mk 1))` (`u` is a local bound to a call that may
+       share `t`'s nodes, `ov_local_shares`); a local of another `let`; such
+       a `u` pushed (TUR-E0719) or handed back. Fixture
+       `owned-deep-sum-rebuild-over-local` (leak-checked).
 
        *A rebuild call's argument must be the callee's alone* (2026-12-05,
        a use-after-free in the above before it landed). The own pass reads a
@@ -3258,6 +3293,36 @@ Each phase lands with a leak-checked fixture for what it frees and an
        continuation may run a call twice, and a shared library's callers
        are not all in the program). Fixture
        `owned-deep-sum-rebuild-arg-viewed` (leak-checked, `known-leak`).
+
+       The check reads a `set!` that gives the argument's own local the
+       call's value, `(set! acc (app acc (mk 1)))`, as renewing it: later
+       reads of `acc`, and binders of a `let` or `match` bound after that
+       over nothing but the new value, view the callee's value, not what it
+       was handed (`ovx_renewed`). A binder of the value's own `match` is
+       no ancestor of it (`ovx_inner`), and a `^mut` local's patched `set!`
+       reads its old value only there, before any later call (2026-12-05).
+
+     - **A `^mut` deep sum local** (2026-12-05). `(let [^mut acc (Nil)]
+       (while .. (set! acc (Cons (vec-of i) acc))) (sum acc))` never freed
+       a node. A `^mut` local of a deep sum bound fresh now owns its value
+       as a deep sum place does (`ov_mut_dsum_local`): each `set!` is read
+       by the place's R1 (`ov_ds_tail`, the local as its `g`) -- a push
+       frees nothing, a pop or a part call the node it drops, a fresh value
+       all of the old one, a rebuild call over the local what the callee
+       takes apart (the callee frees it) -- and is patched to walk the old
+       value against the new one at the `set!` (`ov_mds_patch`); the scope
+       frees the last. A local moved in must be a `let` local bound fresh:
+       a match binder of another deep sum is a view of nodes that sum still
+       holds, so `(set! keep l)` walking out the old `keep` freed what `t`
+       read. The rest of the scope must only lend the local (the scope
+       walk, the `set!`s exempt), and a later binding of the `let` may not
+       hold a view of it across a `set!` (`ov_mds_viewfree`); otherwise the
+       local leaks, as before. Fixtures `owned-deep-sum-mut-local`
+       (leak-checked) and `owned-deep-sum-mut-local-viewed` (leak-checked,
+       `known-leak`: a part call's result, a match binder or another `^mut`
+       local holding a view across a `set!`). A lambda that reads such a
+       local reads a copy compiled and the local under `tur --interpret`
+       ([aggregate-mut-captured-by-lambda-copied-compiled](../reported/aggregate-mut-captured-by-lambda-copied-compiled.md)).
      - **The JIT's cc fallback read the first compile's glue types**
        (2026-12-05, a compiler use-after-free). `tur jit` that declines a
        program falls back to the cc path in the same process; the owned

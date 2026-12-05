@@ -6807,6 +6807,27 @@ void emit_frame_push_defer(EmitCtx *ctx, Buf *body, const char *frame_var,
     }
 }
 
+/* The last value item of a `do` with defers, hoisted into a temp so the
+ * defers can fire after it is computed; NULL for a nil value. */
+static char *emit_do_last_value(EmitCtx *ctx, Buf *body, const Expr *last) {
+    if (last->type.kind == TY_NIL) {
+        emit_stmt(ctx, body, last);
+        return NULL;
+    }
+    char *result = fresh_tmp(ctx);
+    emit_control_result_temp_decl(ctx, body, last->type, last, result);
+    char *v = emit_value(ctx, body, last);
+    v = bridge_control_value_to_byvalue_temp(ctx, body, v, last);
+    /* codegen-carrier-straddle-in-lifted-thunk-sink: as in the no-defers
+     * join above -- the by-value bridge alone does not cover the
+     * int64<->pointer straddle. */
+    v = bridge_control_result_int_ptr(ctx, v, last->type, last);
+    indent_buf(body, ctx->indent);
+    buf_printf(body, "%s = %s;\n", result, v);
+    free(v);
+    return result;
+}
+
 /* Phase 4 v1: defer-aware do-block emission.
  *
  * v1 strategy (effects-plan.md §6.10): Each scope gets a tur_frame variable.
@@ -7012,8 +7033,17 @@ static char *emit_do_value(EmitCtx *ctx, Buf *body, const Expr *e) {
      * drops pending until pushed, as above). */
     uint32_t drops_at = emit_do_trailing_drop_glue(e);
     emit_frame_note_pending_drops(frame_var, e);
+    /* owned-mut-local-set-in-scope-value: the value `set!`s what a trailing
+     * drop captures -- push the drops after it (pending until then, so a
+     * panic in the value still runs them). */
+    bool value_first = last_value_idx >= 0 && (uint32_t)last_value_idx < drops_at &&
+                       emit_do_value_sets_drop_capture(e, drops_at,
+                                                       e->as.do_.items[last_value_idx]);
+    char *result = NULL;
     for (uint32_t i = 0; i < n; i++) {
         const Expr *it = e->as.do_.items[i];
+        if (value_first && i == drops_at)
+            result = emit_do_last_value(ctx, body, e->as.do_.items[last_value_idx]);
         if (it->kind == EX_DEFER) {
             if (i == drops_at) emit_frame_clear_pending_drops(frame_var);
             emit_frame_push_defer(ctx, body, frame_var, it);
@@ -7024,26 +7054,8 @@ static char *emit_do_value(EmitCtx *ctx, Buf *body, const Expr *e) {
         }
     }
 
-    char *result = NULL;
-    if (last_value_idx >= 0) {
-        const Expr *last = e->as.do_.items[last_value_idx];
-        if (last->type.kind == TY_NIL) {
-            emit_stmt(ctx, body, last);
-        } else {
-            /* Hoist value into a temp so defers can fire after it's computed. */
-            result = fresh_tmp(ctx);
-            emit_control_result_temp_decl(ctx, body, last->type, last, result);
-            char *v = emit_value(ctx, body, last);
-            v = bridge_control_value_to_byvalue_temp(ctx, body, v, last);
-            /* codegen-carrier-straddle-in-lifted-thunk-sink: as in the no-defers
-             * join above -- the by-value bridge alone does not cover the
-             * int64<->pointer straddle. */
-            v = bridge_control_result_int_ptr(ctx, v, last->type, last);
-            indent_buf(body, ctx->indent);
-            buf_printf(body, "%s = %s;\n", result, v);
-            free(v);
-        }
-    }
+    if (last_value_idx >= 0 && !value_first)
+        result = emit_do_last_value(ctx, body, e->as.do_.items[last_value_idx]);
 
     /* Fire all defers LIFO at scope exit */
     indent_buf(body, ctx->indent);

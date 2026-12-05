@@ -1442,6 +1442,13 @@ const char *emit_frame_parent(const char *frame);
  * skipping a binding the value moves out.  emit_do_trailing_drop_glue is the
  * index of the first item of the trailing drop-glue run (n when none). */
 uint32_t emit_do_trailing_drop_glue(const struct Expr *e);
+/* owned-mut-local-set-in-scope-value: does `value` (the `do`'s last value
+ * item) `set!` a binding one of the trailing drops at items[drops_at..]
+ * captures?  A drop's env copies its captures when it is pushed, so such a
+ * drop must be pushed after the value, or it frees the value the `set!`
+ * replaced. */
+bool emit_do_value_sets_drop_capture(const struct Expr *e, uint32_t drops_at,
+                                     const struct Expr *value);
 void emit_frame_note_pending_drops(const char *frame, const struct Expr *e);
 void emit_frame_clear_pending_drops(const char *frame);
 bool emit_frame_has_pending_drops(const EmitCtx *ctx);

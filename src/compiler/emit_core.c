@@ -5081,6 +5081,26 @@ uint32_t emit_do_trailing_drop_glue(const Expr *e) {
     return k;
 }
 
+typedef struct { const Expr *e; uint32_t from; bool hit; } DropSetUd;
+static bool drop_set_visit(const Expr *x, void *ud) {
+    DropSetUd *u = (DropSetUd *)ud;
+    if (x->kind == EX_SET && x->as.set_.target) {
+        for (uint32_t i = u->from; i < u->e->as.do_.n && !u->hit; i++) {
+            const Expr *d = u->e->as.do_.items[i];
+            for (uint8_t c = 0; c < d->as.defer_.n_captures && !u->hit; c++)
+                u->hit = d->as.defer_.captures[c] == x->as.set_.target;
+        }
+        if (u->hit) return true;
+    }
+    return cps_visit_children(x, drop_set_visit, ud);
+}
+bool emit_do_value_sets_drop_capture(const Expr *e, uint32_t drops_at, const Expr *value) {
+    if (!e || e->kind != EX_DO || !value || drops_at >= e->as.do_.n) return false;
+    DropSetUd u = {e, drops_at, false};
+    (void)drop_set_visit(value, &u);
+    return u.hit;
+}
+
 static const Binding *emit_drop_glue_root(const Expr *d);
 
 /* caught-panic-skips-scope-exit-drops: may `x` hand `b` on -- name it

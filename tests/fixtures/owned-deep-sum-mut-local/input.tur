@@ -1,0 +1,117 @@
+;; owned-containers-plan P5 (--enable=owned-containers): a `^mut` local of a
+;; recursive sum of containers (a deep sum) owns its nodes and the
+;; containers they hold, as a `^mut` deep sum global does: each `set!` frees
+;; what of the old value the new one lets go of -- nothing for a push, the
+;; popped node for a pop or a part call, all of it for a fresh value, and
+;; (a rebuild call over it) what the callee takes apart, which the callee
+;; frees -- and the scope frees the last value.  Before, such a local was
+;; never freed at all.
+(defdata L (Nil) (Cons (Vec int) L))
+(defdata T (Leaf) (Node T (Vec int) T))
+(defdata Stk [A] (Push A (Stk A)) (Empty))
+
+(defn mk [n : int] : L (if (= n 0) (Nil) (Cons (vec-of n) (mk (- n 1)))))
+(defn sum [^borrow l : L] : int (match l (Nil) 0 (Cons v r) (+ (vec-get v 0) (sum r))))
+(defn app [a : L b : L] : L (match a (Nil) b (Cons v r) (Cons v (app r b))))
+(defn tl [l : L] : L (match l (Cons v r) r (Nil) (Nil)))
+(defn emp [^borrow l : L] : bool (match l (Nil) true (Cons v r) false))
+(defn ins [t : T k : int] : T
+  (match t
+    (Leaf) (Node (Leaf) (vec-of k) (Leaf))
+    (Node l v r) (if (< k (vec-get v 0)) (Node (ins l k) v r) (Node l v (ins r k)))))
+(defn tsum [^borrow t : T] : int
+  (match t (Leaf) 0 (Node l v r) (+ (tsum l) (+ (vec-get v 0) (tsum r)))))
+(defn ssum [^borrow s : (Stk (Vec int))] : int
+  (match s (Empty) 0 (Push v r) (+ (vec-get v 0) (ssum r))))
+
+;; A fresh value over the old one: all of the old one is freed.
+(defn fresh-over [] : int
+  (let [^mut acc (mk 2)]
+    (println (sum acc))
+    (set! acc (mk 3))
+    (sum acc)))
+
+;; Pushes in a loop: nothing is freed until the scope's end.
+(defn pushes [] : int
+  (let [^mut acc (Nil) ^mut i 0]
+    (while (< i 3)
+      (do (set! acc (Cons (vec-of i) acc))
+          (set! i (+ i 1))))
+    (sum acc)))
+
+;; A pop by a match, and by a part call: the head node and its container.
+(defn pops [] : int
+  (let [^mut acc (mk 4)]
+    (set! acc (match acc (Cons v r) r (Nil) (Nil)))
+    (set! acc (tl acc))
+    (sum acc)))
+
+;; Pops until empty, reading each step.
+(defn drain [] : int
+  (let [^mut acc (mk 4) ^mut tot 0]
+    (while (not (emp acc))
+      (do (set! tot (+ tot (sum acc)))
+          (set! acc (tl acc))))
+    tot))
+
+;; A container local, and a deep sum local, moved into the new value.
+(defn moved-in [] : int
+  (let [^mut acc (mk 2)]
+    (let [v (vec-of 7)]
+      (vec-push! v 8)
+      (set! acc (Cons v acc)))
+    (let [n (mk 1)]
+      (set! acc (app n acc)))
+    (sum acc)))
+
+;; Rebuild calls over it: the callee frees what it takes apart.
+(defn rebuilds [] : int
+  (let [^mut acc (mk 2)]
+    (set! acc (app acc (mk 1)))
+    (set! acc (Cons (vec-of 9) acc))
+    (set! acc (app acc (mk 2)))
+    (sum acc)))
+
+;; A push on one arm and a pop on the other, a fresh value on a third.
+(defn branches [] : int
+  (let [^mut acc (mk 2) ^mut i 0]
+    (while (< i 4)
+      (do (if (= (mod i 2) 0) (set! acc (Cons (vec-of i) acc)) (set! acc (tl acc)))
+          (set! i (+ i 1))))
+    (set! acc (if (emp acc) (mk 1) (Cons (vec-of 5) acc)))
+    (match acc (Nil) 0 (Cons _ _) (do (set! acc (Cons (vec-of 1) acc)) 1))
+    (let [n (sum acc)]
+      (set! acc (mk 1))
+      (+ n (sum acc)))))
+
+;; A binary tree built by insertion, then a push and a pop on it.
+(defn tree [] : int
+  (let [^mut t (Leaf) ^mut i 0]
+    (while (< i 10)
+      (do (set! t (ins t (mod (* i 7) 11)))
+          (set! i (+ i 1))))
+    (println (tsum t))
+    (set! t (Node t (vec-of 100) (Node (Leaf) (vec-of 5) (Leaf))))
+    (set! t (match t (Node l v r) l (Leaf) (Leaf)))
+    (tsum t)))
+
+;; A generic deep sum's instance.
+(defn generic [] : int
+  (let [^mut st : (Stk (Vec int)) (Empty) ^mut i 0]
+    (while (< i 4)
+      (do (set! st (Push (vec-of i) st))
+          (set! i (+ i 1))))
+    (set! st (match st (Push v r) r (Empty) (Empty)))
+    (ssum st)))
+
+(defn main [] : int
+  (println (fresh-over))
+  (println (pushes))
+  (println (pops))
+  (println (drain))
+  (println (moved-in))
+  (println (rebuilds))
+  (println (branches))
+  (println (tree))
+  (println (generic))
+  0)

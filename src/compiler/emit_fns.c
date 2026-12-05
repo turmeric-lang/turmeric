@@ -923,6 +923,11 @@ static const char *tco_drop_glue_refusal(const Expr *e, const Expr *let_e, FnDef
     }
     if (owned && !tco_owned_tail_args_safe(fd, fn_cname, e->as.do_.items[last], 0))
         return TC_DROP_LIVE;
+    /* owned-mut-local-set-in-scope-value: the tail pushes the drops before
+     * it runs, so one whose capture the tail `set!`s would free the value
+     * the `set!` replaced. */
+    if (emit_do_value_sets_drop_capture(e, (uint32_t)last + 1, e->as.do_.items[last]))
+        return TC_DROP_LIVE;
     return NULL;
 }
 
