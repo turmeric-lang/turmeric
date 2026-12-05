@@ -1,0 +1,68 @@
+;;; await-of-spawn-returning-option-segfaults: a spawned body with a by-value
+;;; aggregate result that PARKS on a pending await.
+;;;
+;;; Such a body is CPS, and when it is resumed it settles by delivering its
+;;; value as a Tier-C box on the DK reap list -- which __tur_async_resume reaps
+;;; before it fulfills the spawn's future, so the future pointed at freed
+;;; memory.  The spawn's wrapper now tags the park with the payload's size
+;;; (TurAsyncPark.box_size) and the resume copies the value into a box of the
+;;; future's own before the reap.
+;;;
+;;; `the-future` is one lazily created PENDING future (a C static), as in
+;;; async-await-cps-pending.  Two shapes:
+;;;   held  -- main holds the spawn's future, completes the inner one, and
+;;;            awaits the settled future;
+;;;   fresh -- `driver` awaits `(async work-opt)` while it is still pending, so
+;;;            it parks too, and is resumed with the boxed value.
+;;; Not leak-checked: main holds each outer future, and nothing frees a held
+;;; raw spawn future.
+
+(defn the-future [] : ptr<void>
+  ```c
+  static TurFuture *g = NULL;
+  if (!g) g = tur_future_new();
+  return (void *)g;
+  ```)
+
+(defn other-future [] : ptr<void>
+  ```c
+  static TurFuture *g = NULL;
+  if (!g) g = tur_future_new();
+  return (void *)g;
+  ```)
+
+(defn fulfill-future [f : ptr<void> v : int] : nil
+  ```c
+  tur_future_fulfill((TurFuture *)f, (int64_t)v);
+  ```)
+
+(defn future-pending? [f : ptr<void>] : bool
+  ```c
+  return ((TurFuture *)f)->status == FUTURE_PENDING;
+  ```)
+
+(defn work-opt [] : (Option int)
+  (let [n (await (the-future))]
+    (if (> n 0) (Some (+ n 1)) (None))))
+
+(defn work-other [] : (Option int)
+  (let [n (await (other-future))]
+    (if (> n 0) (Some (+ n 1)) (None))))
+
+(defn driver [] : int
+  (match (await (async work-other))
+    (Some v) v
+    (None)   -1))
+
+(defn main [] : nil
+  ;; held
+  (let [f (async work-opt)]
+    (if (future-pending? f)
+      (do
+        (fulfill-future (the-future) 41)
+        (println (match (await f) (Some v) v (None) -1)))     ; 42
+      (println -99)))
+  ;; fresh
+  (let [g (async driver)]
+    (fulfill-future (other-future) 9)
+    (println (await g))))                                     ; 10

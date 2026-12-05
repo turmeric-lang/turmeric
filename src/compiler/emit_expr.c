@@ -7,6 +7,7 @@
 #include "globals.h"    /* g_dump_mono_specs, emit knobs */
 #include "mono_specs.h" /* VBM3: van Laarhoven lens dispatch redirect */
 #include "stack_guard.h" /* emit-depth-guard-loses-race-with-asan-stack */
+#include "async_payload.h" /* await-of-spawn-returning-option-segfaults */
 
 /* S1/findings 16: hand the panic-hoist the return C type this builder just
  * spelled into its own call text (cast fn-ptr, thunk typedef, member fn).
@@ -18753,6 +18754,13 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                     apl_typed = true; break;
                 default: break;
             }
+            /* await-of-spawn-returning-option-segfaults: a by-value aggregate
+             * result takes the typed spawn too, whose wrapper boxes it --
+             * called through the int64 prototype the future got the struct's
+             * first word, and the await read that as a pointer
+             * (async_payload.h). */
+            const bool apl_boxed = async_payload_is_boxed(apl);
+            if (apl_boxed) apl_typed = true;
             /* (async fn-expr) — launch fn-expr in a fiber, return TurFuture* as ptr<void>.
              *
              * Two paths:
@@ -18925,6 +18933,34 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                             buf_puts(pbuf, "    void (*__f)(void) = (void (*)(void))(intptr_t)__env;\n"
                                            "    __f();\n");
                         buf_puts(pbuf, "    return 0;\n}\n\n");
+                    } else if (apl_boxed) {
+                        /* The thunk at its real prototype -- a typed fat
+                         * call casts slot 0 the same way -- and its value
+                         * copied into a box the future's word points at.  A
+                         * panicking body's future is rejected and its value
+                         * never read, so no box is made for it.  The box
+                         * outlives any region bracket the spawn ran in, so its
+                         * words are noted as emit_agg_box notes them. */
+                        const char *bc = emit_type_c_name(ctx, emit_resolve_type(ctx, *apl));
+                        if (fn_boxed)
+                            buf_printf(pbuf, "    %s (*__f)(void *) = *(%s (**)(void *))__env;\n"
+                                             "    %s __v = __f(__env);\n", bc, bc, bc);
+                        else
+                            buf_printf(pbuf, "    %s (*__f)(void) = (%s (*)(void))(intptr_t)__env;\n"
+                                             "    %s __v = __f();\n", bc, bc, bc);
+                        buf_puts(pbuf, "    if (tur_panicking) return 0;\n");
+                        /* A CPS body that parked returned a placeholder; it
+                         * settles later through __tur_async_resume, which
+                         * boxes the real value when the park says how big. */
+                        buf_printf(pbuf, "    if (tur_async_suspended && tur_async_pending_park) {\n"
+                                         "        tur_async_pending_park->box_size = sizeof(%s);\n"
+                                         "        return 0;\n"
+                                         "    }\n", bc);
+                        buf_printf(pbuf, "    %s *__b = (%s *)malloc(sizeof(%s));\n", bc, bc, bc);
+                        buf_puts(pbuf, "    if (!__b) { fprintf(stderr, \"async: out of memory\\n\"); abort(); }\n"
+                                       "    *__b = __v;\n"
+                                       "    TUR_REGION_NOTE_WORDS(__b, sizeof *__b);\n"
+                                       "    return (int64_t)(intptr_t)__b;\n}\n\n");
                     } else {
                     if (fn_boxed) {
                         /* narrow-closure-result-read-through-int64-carrier:
@@ -19026,7 +19062,19 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                 buf_printf(pbuf, "static int64_t %s(void) {\n", thunk_name);
                 if (thunk_body_buf.len > 0)
                     buf_write(pbuf, thunk_body_buf.data, thunk_body_buf.len);
-                if (ret) {
+                if (ret && apl_boxed) {
+                    /* await-of-spawn-returning-option-segfaults: a by-value
+                     * aggregate goes into the slot as a box of it, as the
+                     * typed spawn's wrapper stores one (async_payload.h). */
+                    const char *bc = emit_type_c_name(ctx, emit_resolve_type(ctx, *apl));
+                    buf_puts(pbuf, "    if (tur_panicking) return 0;\n");
+                    buf_printf(pbuf, "    %s *__b = (%s *)malloc(sizeof(%s));\n", bc, bc, bc);
+                    buf_printf(pbuf, "    if (!__b) { fprintf(stderr, \"async: out of memory\\n\"); abort(); }\n"
+                                     "    *__b = (%s);\n"
+                                     "    TUR_REGION_NOTE_WORDS(__b, sizeof *__b);\n"
+                                     "    return (int64_t)(intptr_t)__b;\n", ret);
+                    free(ret);
+                } else if (ret) {
                     /* async-await-payload-is-int64-only: the expression's
                      * value goes into the slot as its BITS -- `(int64_t)` on
                      * a double was a value conversion (7.25 -> 7). */
@@ -19068,6 +19116,29 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
              * the rest by cast.  An `int` payload (or an unknown provenance,
              * which the elaborator types `int`) is the word itself. */
             const Type *wpl = &e->as.await_.payload;
+            /* await-of-spawn-returning-option-segfaults: a by-value aggregate
+             * payload is a pointer to a box of it (async_payload.h).  Copy it
+             * out; free the box when this await owns the future, which nothing
+             * reads again.  A held future keeps its box (it may be awaited
+             * again).  A rejected future yields 0 after re-raising the panic,
+             * so a zero value stands in and the caller's panic check unwinds. */
+            if (async_payload_is_boxed(wpl)) {
+                const char *bc = emit_type_c_name(ctx, emit_resolve_type(ctx, *wpl));
+                bool own = fx && fx->kind == EX_ASYNC;
+                char *typed = fresh_tmp(ctx);
+                indent_buf(body, ctx->indent);
+                buf_printf(body, "%s %s = {0};\n", bc, typed);
+                indent_buf(body, ctx->indent);
+                if (own)
+                    buf_printf(body, "if (%s) { %s = *(%s *)(intptr_t)(%s); free((void *)(intptr_t)(%s)); }\n",
+                               tmp, typed, bc, tmp, tmp);
+                else
+                    buf_printf(body, "if (%s) %s = *(%s *)(intptr_t)(%s);\n",
+                               tmp, typed, bc, tmp);
+                emit_localvar_record_ctype(typed, bc);
+                free(tmp);
+                return typed;
+            }
             const char *rc = NULL;
             char rexpr[256];
             switch (wpl->kind) {

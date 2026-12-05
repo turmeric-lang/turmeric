@@ -4579,6 +4579,11 @@ static int64_t __tur_future_take(TurFuture *f) {
     if (f->owned_by_await) tur_future_free(f);
     return v;
 }
+static int64_t __tur_future_take_deferred(TurFuture *f) {
+    int64_t v = f->value;
+    if (f->owned_by_await) f->owned_by_await = 2;
+    return v;
+}
 
 /* Create a new pending future */
 static TurFuture *tur_future_new(void) {
@@ -4616,7 +4621,7 @@ static int64_t tur_future_get(TurFuture *f) {
     return f->value;
 }
 
-typedef struct { DK *subk; TurFuture *outer; __dk_reap_seg seg; int depth; void *own_env; } TurAsyncPark;
+typedef struct { DK *subk; TurFuture *outer; __dk_reap_seg seg; int depth; void *own_env; size_t box_size; } TurAsyncPark;
 
 static int tur_async_suspended = 0;      /* set by __tur_await_body when it parks */
 static TurAsyncPark *tur_async_pending_park = NULL;  /* the park the last suspend created */
@@ -4881,6 +4886,7 @@ static void __tur_async_resume(TurFuture *inner, int64_t value) {
         TurAsyncPark *np = tur_async_pending_park;
         np->outer = rec->outer;
         np->own_env = rec->own_env;
+        np->box_size = rec->box_size;
         if (np->depth == __dk_entry_depth) {
             __dk_reap_seg_move(&np->seg, &rec->seg);
             __dk_reap_seg_take(&np->seg, __dk_reap_mark);
@@ -4894,6 +4900,12 @@ static void __tur_async_resume(TurFuture *inner, int64_t value) {
     } else {
         tur_async_suspended = 0;
         tur_async_pending_park = NULL;
+        if (rec->box_size && r) {
+            void *__b = malloc(rec->box_size);
+            if (!__b) { fprintf(stderr, "async: out of memory\n"); abort(); }
+            memcpy(__b, (void *)(intptr_t)r, rec->box_size);
+            r = (int64_t)(intptr_t)__b;
+        }
         __dk_reap_seg_give(&rec->seg);
         if (--__dk_entry_depth == 0) __dk_reap_run(); else __dk_reap_drop_to(__dk_reap_mark);
         tur_future_fulfill(rec->outer, r);
@@ -4918,7 +4930,18 @@ __attribute__((unused)) static tur_dkw __tur_await_value(void *fp) {
 }
 
 __attribute__((unused)) static int __tur_future_pending(void *fp) {
-    return fp && ((TurFuture *)fp)->status == FUTURE_PENDING;
+    TurFuture *f = (TurFuture *)fp;
+    if (!f) return 0;
+    if (f->owned_by_await == 2) { tur_future_free(f); return 0; }
+    return f->status == FUTURE_PENDING;
+}
+
+__attribute__((unused)) static int __tur_await_raise_rejected(void *fp) {
+    TurFuture *f = (TurFuture *)fp;
+    if (!f || f->status != FUTURE_REJECTED) return 0;
+    tur_panic(f->error ? f->error : "async task panicked");
+    if (f->owned_by_await) tur_future_free(f);
+    return 1;
 }
 
 static tur_dkw __tur_await_body(tur_dkw env, DK *subk) {
@@ -4930,10 +4953,10 @@ static tur_dkw __tur_await_body(tur_dkw env, DK *subk) {
             /* Same re-raise as tur_await_future; the resumed continuation
              * sees tur_panicking and unwinds through its own checks. */
             tur_panic(f->error ? f->error : "async task panicked");
-            if (f->owned_by_await) tur_future_free(f);
+            if (f->owned_by_await) f->owned_by_await = 2;  /* freed by __tur_future_pending */
             return dk_invoke(subk, 0);
         }
-        return dk_invoke(subk, __tur_future_take(f));
+        return dk_invoke(subk, __tur_future_take_deferred(f));
     }
     /* cps-async graduation: a pending future backed by a RUNNABLE scheduler
      * fiber (e.g. a fiber spawned via tur_scheduler_spawn, or a TaskGroup
@@ -4951,7 +4974,7 @@ static tur_dkw __tur_await_body(tur_dkw env, DK *subk) {
                 fprintf(stderr, "await: future rejected: %s\n", f->error ? f->error : "unknown");
                 abort();
             }
-            return dk_invoke(subk, __tur_future_take(f));
+            return dk_invoke(subk, __tur_future_take_deferred(f));
         }
     }
     if (tur_async_body_depth >= 0 && __dk_entry_depth != tur_async_body_depth) {
