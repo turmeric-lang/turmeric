@@ -1,0 +1,13 @@
+;; A Map's node read is a view of a value the Map owns: pushing it into a
+;; Vec that owns its elements is refused (TUR-E0719).
+(defdata S (A (Vec int)) (B))
+
+(defn run [] : int
+  (let [m : (Map int S) (map-new)
+        m1 (map-assoc m 1 (A (vec-of 1)))
+        v : (Vec S) (vec-new)]
+    (vec-push! v (map-get m1 1))
+    (vec-len v)))
+
+(defn main [] : int
+  (do (println (run)) 0))

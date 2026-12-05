@@ -575,12 +575,11 @@ static bool ov_glue_type(const Type *t) {
  * the element's box is a Map's -- `tur_hamt_box_key`, released by its count
  * -- rather than a malloc'd Vec or MutableMap element box.  A deep sum's
  * node is kind 6: the element is the node itself (no box), which the glue
- * walks and frees (`__tur_owned_sum_glue`); a Map's value of one is not
- * owned (0). */
+ * walks and frees (`__tur_owned_sum_glue`) -- a Map's value of one too: the
+ * HAMT counts the node word itself, as it counts a container. */
 static int64_t ov_glue_desc_as(const Type *t, bool hamt_box) {
     if (!ov_glue_type(t)) return 0;
     bool dsum = !ov_glued_sum(t) && !ov_cstruct_elem(t);
-    if (dsum && hamt_box) return 0;
     int64_t id = ov_glue_id(t);
     if (id < 0) return 0;
     return dsum ? (6 | (id << 8)) : (5 | (hamt_box ? 8 : 0) | (id << 8));
@@ -6893,7 +6892,11 @@ static const char *ov_own_arg_refusal(const Expr *a, Span at) {
                 ov_take_op_name(nm))
                 return NULL;
         }
-        return ov_dsum_value_refusal(a);
+        const char *why = ov_dsum_value_refusal(a);
+        /* (a read the macro wraps in a `let`, `(map-get m k)`: say so) */
+        if (why && ov_borrow_value(a))
+            return "it is held by another container's element, which that container owns";
+        return why;
     }
     /* P7: an optional container moved into a container -- `None`, `(Some C)`
      * of a fresh container or of a local (moved), a call that builds one, a
@@ -24416,7 +24419,12 @@ Form *elab_owned_place_rewrite_match(Elab *e, Form *m) {
     } else if (!pb || (pb->owned_place_kind != OV_OPTC_PLACE &&
                        pb->owned_place_kind != OV_CSUM_PLACE &&
                        pb->owned_place_kind != OV_DSUM_PLACE)) {
-        return NULL;
+        /* P7: an element read of a container place whose elements it owns
+         * -- `(match (vec-get G 0) (A xs) ..)` over a sum's node, an
+         * optional container -- binds what the element holds in an arm, as
+         * a `let` of the read does: a `set!` under it parks the free. */
+        pb = ov_form_elem_read_place(e, s);
+        if (!pb) return NULL;
     }
     int64_t ids[1];
     uint32_t n = 0;

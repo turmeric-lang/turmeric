@@ -3490,8 +3490,8 @@ Each phase lands with a leak-checked fixture for what it frees and an
          take found inside a constructor argument);
        - a take of a node into a local, `(let [t (vec-pop! v)] ..)`, is a
          fresh source (`ov_csum_fresh`), so the local drops it.
-       Still open: a persistent Map of either kind. (A Vec or MutableMap
-       of `(Option (Vec int))` came next, below.) Fixtures
+       (A Vec or MutableMap of `(Option (Vec int))` came next, and a
+       persistent Map of either kind after that, below.) Fixtures
        `owned-sum-elem-node-walk`, `owned-node-elem-match-read` (both
        leak-checked; the interpreter prints the same),
        `errors/owned-node-match-view-after-set`,
@@ -3549,6 +3549,24 @@ Each phase lands with a leak-checked fixture for what it frees and an
        freed Vec. Fixtures
        `owned-option-container-elem-map` (leak-checked),
        `errors/owned-option-elem-map-moved-used-again`.
+
+     - **A persistent Map of a sum of containers; a match binder of a
+       global's element read** (2026-12-05). A `(Map int S)` of
+       `(defdata S (A (Vec int)) (B))`, or of a deep sum, leaked its
+       versions, nodes and Vecs: a node is its own value word (no box), so
+       a Map's value of one takes the node's descriptor as a Vec's element
+       does (kind 6, `ov_glue_desc_as` no longer refuses it for a Map), and
+       hamt.c counts and walks it like a container. A read pushed elsewhere
+       says it is another container's element (TUR-E0719) rather than "does
+       not build a new one".
+       And a use-after-free, also in the Vec/MutableMap cases of the two
+       bullets above: `(match (vec-get gv 0) (A xs) (do (set! gv ..)
+       (vec-len xs)))` freed `xs` under the arm. A `let` of the read already
+       counted the global while it ran, so the `set!` parked its free; a
+       `match` on the read does now too (`elab_owned_place_rewrite_match`
+       takes an element read of a place whose elements it owns). Fixtures
+       `owned-sum-elem-map`, `owned-elem-match-binder-across-set` (both
+       leak-checked), `errors/owned-node-map-read-pushed`.
 
      - **A `^mut` deep sum local** (2026-12-05). `(let [^mut acc (Nil)]
        (while .. (set! acc (Cons (vec-of i) acc))) (sum acc))` never freed
