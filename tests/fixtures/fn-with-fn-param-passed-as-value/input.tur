@@ -1,0 +1,39 @@
+;; fn-with-fn-param-passed-as-value-segfaults: a named function whose
+;; parameter is a plain `(fn ...)` takes it as the two-word carrier; passed as
+;; a value, the box it goes into forwarded one word where it reads the pair.
+;; The box now holds a wrapper that builds the carrier from the handle word.
+(defn start [x : int] : int x)
+(def ^mut handler : (fn [int] int) start)
+
+;; stores its function (a global keeps it)
+(defn install [f : (fn [int] int)] : nil
+  (set! handler f))
+
+;; a function parameter beside a scalar, with a result
+(defn add-then [f : (fn [int] int) n : int] : int (+ 100 (f n)))
+
+;; a float signature
+(defn run-f [f : (fn [float] float) x : float] : float (f x))
+
+(defn apply-to [A] [h : (fn [A] nil) x : A] : nil
+  (h x))
+(defn ap2 [A B C] [h : (fn [A B] C) a : A b : B] : C (h a b))
+(defn twice [x : int] : int (* 2 x))
+
+(defn main [] : int
+  (let [k 9
+        c (fn [x : int] : int (+ x k))]
+    (apply-to install c)
+    (println (c 1)))                         ; 10
+  (println (handler 1))                      ; 10
+  (let [k 7
+        c (fn [x : int] : int (+ x k))]
+    (println (ap2 add-then c 5))             ; 112
+    (println (ap2 add-then twice 5)))        ; 110
+  (let [s 1.5
+        c (fn [x : float] : float (* x s))]
+    (println (ap2 run-f c 2.25)))            ; 3.375
+  ;; a let alias of the function, boxed for the same slot
+  (let [h add-then]
+    (println (ap2 h twice 4)))               ; 108
+  0)

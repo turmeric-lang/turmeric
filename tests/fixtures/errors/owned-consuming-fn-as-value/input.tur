@@ -1,0 +1,20 @@
+;; owned-containers P6: `install` keeps the function it is handed (its box
+;; takes the closure), so a caller gives that closure up -- checked where
+;; `install` is called by name.  A call through `install` as a value is not
+;; checked: here `c` would be dropped by the box `handler` holds, then called.
+(defn start [x : int] : int x)
+(def ^mut handler : (fn [int] int) start)
+
+(defn install [f : (fn [int] int)] : nil
+  (set! handler f))
+
+(defn apply-to [A] [h : (fn [A] nil) x : A] : nil
+  (h x))
+
+(defn main [] : int
+  (let [k 9
+        c (fn [x : int] : int (+ x k))]
+    (apply-to install c)
+    (println (c 1)))
+  (println (handler 1))
+  0)

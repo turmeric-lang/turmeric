@@ -1,0 +1,35 @@
+;; fn-param-passed-through-fn-value-refused: a `(fn ...)` parameter (the
+;; two-word carrier) handed to a call through a function VALUE whose signature
+;; takes a function was refused as "expected (fn [int] : int), got (fn [int]
+;; : int)".  It is boxed into the fat handle that call passes.
+(defn start [x : int] : int x)
+(def ^mut handler : (fn [int] int) start)
+(defn install [f : (fn [int] int)] : nil
+  (set! handler f))
+(defn use1 [f : (fn [int] int)] : int (f 5))
+
+;; through a plain parameter (on the fat protocol: it takes a function)
+(defn apply-h [h : (fn [(fn [int] int)] int) g : (fn [int] int)] : int
+  (h g))
+;; through a ^fat parameter
+(defn apply-fat [^fat h : (fn [(fn [int] int)] int) g : (fn [int] int)] : int
+  (h g))
+;; through a parameter whose function keeps it
+(defn apply-keep [h : (fn [(fn [int] int)] nil) g : (fn [int] int)] : nil
+  (h g))
+
+(def ^mut runner : (fn [(fn [int] int)] int) use1)
+;; through a global holding a function
+(defn apply-global [g : (fn [int] int)] : int
+  (runner g))
+
+(defn main [] : int
+  (let [k 4
+        c (fn [x : int] : int (* x k))]
+    (println (apply-h use1 c))               ; 20
+    (println (apply-fat use1 c))             ; 20
+    (println (apply-global c))               ; 20
+    (apply-keep install c)
+    (println (c 2)))                         ; 8
+  (println (handler 3))                      ; 12
+  0)
