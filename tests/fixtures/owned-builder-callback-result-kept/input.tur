@@ -1,0 +1,24 @@
+;; owned-containers P5: the soft side of owned-builder-callback-result-read.
+;; A function that only reads what its function parameter returns drops the
+;; result only when every call hands in a function that builds a new
+;; container.  A call that hands in anything else -- a getter of a global, a
+;; lambda returning a container it captured -- is not refused; it cancels
+;; the drop, so the result is never freed from under its owner (`g` and
+;; `keep` below, both read again afterwards).
+(def ^mut g (vec-of 1 2 3))
+(defn getg [k : int] : (Vec int) g)
+(defn build [k : int] : (Vec int) (vec-of k (+ k 1)))
+(defn use [f : (fn [int] (Vec int))] : int
+  (let [v (f 3)] (vec-len v)))
+(defn keeper [f : (fn [int] (Vec int))] : int
+  (let [v (f 3)] (vec-len v)))
+(defn main [] : int
+  (println (use build))
+  (println (use getg))
+  (println (use getg))
+  (println (vec-len g))
+  (let [keep (vec-of 9 8)]
+    (println (keeper (fn [k : int] : (Vec int) keep)))
+    (println (keeper (fn [k : int] : (Vec int) keep)))
+    (println (vec-len keep)))
+  0)

@@ -1,0 +1,18 @@
+;; owned-containers P5: a function that only READS what a function parameter
+;; of its returns -- `(let [v (f 3)] (vec-len v))` with `f : (fn [int] (Vec
+;; int))` -- drops the result, as long as every call of it hands in a
+;; function that builds a new container each time: a named builder, or a
+;; lambda that builds one.  (See owned-builder-callback-result-kept for the
+;; calls that hand in anything else.)
+(defn build [k : int] : (Vec int) (vec-of k (+ k 1)))
+(defn use [f : (fn [int] (Vec int))] : int
+  (let [v (f 3)] (vec-len v)))
+(defn twice [f : (fn [int] (Vec int))] : int
+  (let [a (f 1)
+        b (f 2)]
+    (+ (vec-len a) (vec-len b))))
+(defn main [] : int
+  (println (use build))
+  (println (use (fn [k : int] : (Vec int) (vec-of k k k))))
+  (println (twice build))
+  0)

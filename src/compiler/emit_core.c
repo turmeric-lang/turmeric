@@ -10931,11 +10931,18 @@ static bool own_collect_captures_cb(const Expr *c, void *ud) {
 }
 
 static bool own_expr(const Expr *e) {
+    /* owned-containers-plan P5: a rebuild call's argument that shares nodes
+     * with a binding read after the call (owned_rebuild_exclusive_finalize). */
+    if (e && e->owned_not_exclusive) return false;
     e = own_peel(e);
-    if (!e) return false;
+    if (!e || e->owned_not_exclusive) return false;
     switch (e->kind) {
         case EX_VAR: {
             const Binding *b = e->as.var.binding;
+            /* owned-containers-plan P7: a deep sum place's old value its
+             * `set!` hands to a rebuild function, proved unshared
+             * (owned_place_rebuild_finalize). */
+            if (e->owned_place_handoff) return true;
             if (!b || b->is_global || b->is_borrow) return false;
             if (own_map_get(&g_own_captured, b, NULL)) return false;
             if (own_map_get(&g_own_set, b, NULL)) return true;
@@ -11585,11 +11592,18 @@ int emit_own_arm_field_discharge(EmitCtx *ctx, const Expr *m, const MatchArm *ar
     const Binding *b = fi < pt->n_bindings ? pt->bindings[fi] : NULL;
     uint32_t n = b ? own_uses(arm->body, b) : 0;
     if (n == 0) return EMIT_OWN_DEEP;
+    /* A SHALLOW discharge frees the box a by-value value's recursive field
+     * was copied out of.  A sum on the int64 carrier (one with a container
+     * field, say) has no such box: its field IS the node, which the binder
+     * moved on -- freeing it was a use after free of the value handed out
+     * (`(let [l (mk n) t (match l (Cons v r) r (Nil) (Nil))] (len t))`). */
+    bool boxed = adt_is_byvalue_product(ctor->adt);
     const Expr *body = own_peel(arm->body);
     if (body && body->kind == EX_VAR && body->as.var.binding == b)
-        return EMIT_OWN_SHALLOW;
+        return boxed ? EMIT_OWN_SHALLOW : EMIT_OWN_NONE;
     own_compute(ctx, ctx->program_root);
-    if (n == 1 && own_moved_once(arm->body, b, true)) return EMIT_OWN_SHALLOW;
+    if (n == 1 && own_moved_once(arm->body, b, true))
+        return boxed ? EMIT_OWN_SHALLOW : EMIT_OWN_NONE;
     bool scalar = arm->body && !bc_kind_can_alias(arm->body->type.kind);
     if (localowned_binding_is_confined(arm->body, b, scalar)) return EMIT_OWN_DEEP;
     return EMIT_OWN_NONE;

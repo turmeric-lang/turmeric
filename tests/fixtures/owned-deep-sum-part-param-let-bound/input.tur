@@ -1,0 +1,44 @@
+;; A function whose deep sum parameter is lent but for the node it hands
+;; back (a part parameter), where that node is its own recursive call's
+;; value bound by a `let` first: the inference takes its own call's slot as
+;; a part one (the greatest fixed point), so the caller frees the rest of
+;; the list it passed.  Leak-checked.
+(defdata L (Nil) (Cons (Vec int) L))
+
+(defn mk [n : int] : L
+  (if (= n 0) (Nil) (Cons (vec-of n) (mk (- n 1)))))
+
+(defn len [^borrow l : L] : int
+  (match l
+    (Nil) 0
+    (Cons v r) (+ 1 (len r))))
+
+(defn dn [l : L k : int] : L
+  (if (= k 0)
+    l
+    (match l
+      (Cons v r) (let [t (dn r (- k 1))] t)
+      (Nil) (Nil))))
+
+;; the bound value read before it is handed back
+(defn dn2 [l : L k : int] : L
+  (if (= k 0)
+    l
+    (match l
+      (Cons v r) (let [t (dn2 r (- k 1))]
+                   (do (println (len t))
+                       t))
+      (Nil) (Nil))))
+
+(def ^mut g : L (Nil))
+
+(defn main [] : int
+  (println (len (dn (mk 5) 2)))           ; 3
+  (println (len (dn2 (mk 5) 2)))          ; 3 3 3
+  (let [a (mk 4)
+        b (dn2 a 1)]                      ; 3
+    (println (len b)))                    ; 3
+  (set! g (mk 5))
+  (set! g (dn g 3))
+  (println (len g))                       ; 2
+  0)

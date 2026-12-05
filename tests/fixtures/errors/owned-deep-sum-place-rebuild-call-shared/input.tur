@@ -1,0 +1,25 @@
+;; Refused: `(set! g (app g g))` hands `g` to a function that rebuilds the
+;; list at its first parameter -- and hands it `g` again, which the value
+;; it builds keeps whole: that value would hold the nodes the call frees.
+(defdata L (Nil) (Cons (Vec int) L))
+
+(defn mk [n : int] : L
+  (if (= n 0) (Nil) (Cons (vec-of n) (mk (- n 1)))))
+
+(defn sum [^borrow l : L] : int
+  (match l
+    (Nil) 0
+    (Cons v r) (+ (vec-get v 0) (sum r))))
+
+(defn app [a : L b : L] : L
+  (match a
+    (Nil) b
+    (Cons v r) (Cons v (app r b))))
+
+(def ^mut g : L (Nil))
+
+(defn main [] : int
+  (set! g (mk 2))
+  (set! g (app g g))
+  (println (sum g))
+  0)

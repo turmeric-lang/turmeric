@@ -1,0 +1,81 @@
+;; owned-containers P7: a `^mut` global holding a recursive sum of
+;; containers, updated by a function that rebuilds it -- `(set! root (ins
+;; root k))`.  The `set!` frees none of the old value: the call owns it.
+;; Nothing else can reach the old nodes while the call runs -- the callee
+;; never reads or reassigns the global, and no use of the global is in
+;; flight -- so the callee frees the nodes it takes apart and keeps the rest
+;; in its value.  A chain of such calls, `(ins (ins root 1) 9)`, a call on
+;; one `if` arm, a `^thread-local` global, and a list appended to and
+;; reversed in place work the same way.  Leak-checked.
+(defdata T (Leaf) (Node T (Vec int) T))
+
+(defn ins [t : T k : int] : T
+  (match t
+    (Leaf) (Node (Leaf) (vec-of k) (Leaf))
+    (Node l v r) (if (< k (vec-get v 0))
+                   (Node (ins l k) v r)
+                   (Node l v (ins r k)))))
+
+(defn size [^borrow t : T] : int
+  (match t
+    (Leaf) 0
+    (Node l v r) (+ 1 (+ (size l) (size r)))))
+
+(defn total [^borrow t : T] : int
+  (match t
+    (Leaf) 0
+    (Node l v r) (+ (vec-get v 0) (+ (total l) (total r)))))
+
+(def ^mut root : T (Leaf))
+
+(defn add! [k : int] : int
+  (do (set! root (ins root k)) 0))
+
+(defn fill! [i : int] : int
+  (if (= i 0) 0 (do (add! (* i 7)) (fill! (- i 1)))))
+
+(defdata L (Nil) (Cons (Vec int) L))
+
+(defn mk [n : int] : L
+  (if (= n 0) (Nil) (Cons (vec-of n) (mk (- n 1)))))
+
+(defn sum [^borrow l : L] : int
+  (match l
+    (Nil) 0
+    (Cons v r) (+ (vec-get v 0) (sum r))))
+
+(defn app [a : L b : L] : L
+  (match a
+    (Nil) b
+    (Cons v r) (Cons v (app r b))))
+
+(defn rev [a : L acc : L] : L
+  (match a
+    (Nil) acc
+    (Cons v r) (rev r (Cons v acc))))
+
+(def ^mut g : L (Nil))
+(def ^mut ^thread-local tl : L (Nil))
+
+(defn main [] : int
+  (add! 5)
+  (add! 3)
+  (add! 8)
+  (println (size root))                              ; 3
+  (set! root (ins (ins root 1) 9))
+  (println (size root))                              ; 5
+  (set! root (if (> (size root) 4) (ins root 4) root))
+  (println (total root))                             ; 30
+  (fill! 10)
+  (println (size root))                              ; 16
+  (set! g (mk 3))
+  (set! g (app g (mk 2)))
+  (println (sum g))                                  ; 9
+  (set! g (rev g (Nil)))
+  (println (match g
+             (Cons v r) (vec-get v 0)
+             (Nil) 0))                               ; 1
+  (set! tl (app tl (mk 2)))
+  (set! tl (app (app tl (mk 1)) (mk 3)))
+  (println (sum tl))                                 ; 10
+  0)

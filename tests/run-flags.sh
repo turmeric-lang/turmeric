@@ -1465,6 +1465,34 @@ else
     echo "SKIP jit-cc-fallback-reentry-monomorph-state (needs a JIT build)"
 fi
 
+# jit-cc-fallback-reentry-owned-glue: the same re-entry under
+# --enable=owned-containers.  The owned analysis keeps a file-scope table of
+# the element types it emits free glue for (elab_owned.c g_ov_glue_types),
+# whose types live in the first compile's arena; the fallback compile read
+# them after that arena was gone (use-after-poison under ASan, a stale read
+# in a Release build) until elab_owned_reset_places cleared it per compile.
+if [ "$HAS_JIT" = "1" ]; then
+    _fb_fx="tests/fixtures/owned-deep-sum-vec-nodes"
+    if [ -f "$_fb_fx/input.tur" ]; then
+        _fb_err=$(mktemp)
+        out=$(TUR_JIT_FORCE_FALLBACK=1 ASAN_OPTIONS=detect_leaks=0 \
+                  "$TUR" --enable=owned-containers jit "$_fb_fx/input.tur" 2>"$_fb_err")
+        if grep -q "ERROR: AddressSanitizer" "$_fb_err"; then
+            fail "jit-cc-fallback-reentry-owned-glue" \
+                 "the fallback re-entry read the first compile's glue types: $(grep -m1 'SUMMARY' "$_fb_err")"
+        elif [ "$out" != "$(cat "$_fb_fx/expected.stdout")" ]; then
+            fail "jit-cc-fallback-reentry-owned-glue" "forced fallback produced: $out"
+        else
+            pass "jit-cc-fallback-reentry-owned-glue"
+        fi
+        rm -f "$_fb_err"
+    else
+        echo "SKIP jit-cc-fallback-reentry-owned-glue (fixture missing)"
+    fi
+else
+    echo "SKIP jit-cc-fallback-reentry-owned-glue (needs a JIT build)"
+fi
+
 # jit-ffi-call-ptr-nonjit-diag: a JIT-less interpreter reports a clean
 # "requires a JIT-enabled build" diagnostic for call-ptr -- never nil, never
 # a crash.  (In a JIT build the call succeeds instead, so only the JIT-less

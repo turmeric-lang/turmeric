@@ -1863,6 +1863,8 @@ uint32_t owned_place_count(void);
 const Binding *owned_place_binding(uint32_t id);
 void owned_place_warn_threads(uint32_t id);
 void owned_place_set_keeps(uint32_t id, bool keeps);
+void owned_place_rebuild_finalize(Expr *program);
+void owned_rebuild_exclusive_finalize(Expr *program);
 
 /* Is `file_id` one of the stdlib modules that can start a thread? */
 static bool cps_file_is_thread_module(uint16_t file_id) {
@@ -2155,7 +2157,10 @@ void cps_color_program(Arena *a, Expr *program) {
             if (program->as.program.items[i] &&
                 program->as.program.items[i]->kind != EX_FN_DEF)
                 cps_place_finalize(program->as.program.items[i], &pc);
+        owned_place_rebuild_finalize(program);
     }
+    /* ...and whether each rebuild call's argument is the callee's alone. */
+    if (g_opt_owned_containers) owned_rebuild_exclusive_finalize(program);
 
     /* Write results back as additive IR metadata, then free scratch. */
     for (uint32_t i = 0; i < n; i++) {

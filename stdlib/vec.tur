@@ -984,7 +984,7 @@
 (defn tur-owned-sum-walk [tab : int w : int keep : int depth : int] : int
   ```c
   const int64_t *t = (const int64_t *)(intptr_t)tab;
-  if (!t || !w) return 0;
+  if (!t || !w || depth < 0) return 0;
   if (__TUR_CNAME_tur-owned-sum-holds__(tab, keep, w, depth)) return 0;
   while (w && w != keep) {
       char *node = (char *)(intptr_t)w;
@@ -1024,6 +1024,8 @@
   ```c
   if (x) TUR_REGION_FREE((void *)(intptr_t)x);
   ```)
+;;; tur-owned-param-own -- internal (P5): does every caller hand the deep sum parameter X over, an owner (the own analysis)? -- folded by the compiled backend; false elsewhere.
+(defn tur-owned-param-own [A] [x : A] : bool false)
 ;;; tur-owned-rc-release -- internal (P7): release the count an rc handle field held, which a struct place's set! let go of.
 (defn tur-owned-rc-release [w : int] : nil
   ```c

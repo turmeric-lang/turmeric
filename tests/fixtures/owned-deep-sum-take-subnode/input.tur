@@ -1,0 +1,75 @@
+;; owned-containers P5: a deep sum local's match arm hands out a sub-node it
+;; binds -- a list's tail, one child of a tree -- or a container, and the rest
+;; of the tree is freed on that path (tur-owned-sum-walk past the sub-node);
+;; an arm that takes nothing frees the whole tree.  A function that returns
+;; the sub-node builds a fresh value, so a caller may push it into an owner.
+(defdata L (Nil) (Cons (Vec int) L))
+(defdata T (Leaf (Vec int)) (Node T T))
+;; recursive through a container as well as directly
+(defdata Ex (Lit int) (Sum (Vec Ex)) (Neg Ex))
+
+(defn mk [n : int] : L (if (= n 0) (Nil) (Cons (vec-of n) (mk (- n 1)))))
+(defn mkt [n : int] : T
+  (if (= n 0) (Leaf (vec-of 1 2)) (Node (mkt (- n 1)) (mkt (- n 1)))))
+(defn len [^borrow l : L] : int (match l (Nil) 0 (Cons v r) (+ 1 (len r))))
+(defn cnt [^borrow t : T] : int
+  (match t (Leaf xs) (vec-len xs) (Node a b) (+ (cnt a) (cnt b))))
+
+;; the tail, through a local
+(defn tl [n : int] : L
+  (let [l (mk n)]
+    (match l (Cons v r) r (Nil) (Nil))))
+
+;; ...of a scrutinee bound for it, after lending both parts
+(defn tl2 [n : int] : L
+  (match (mk n)
+    (Cons v r) (do (println (len r)) (println (vec-len v)) r)
+    (Nil) (Nil)))
+
+;; the head container: the tail is walked
+(defn hd [n : int] : (Vec int)
+  (match (mk n) (Cons v r) v (Nil) (vec-new)))
+
+;; one child of a tree or the other
+(defn half [c : bool n : int] : T
+  (let [t (mkt n)]
+    (match t (Leaf xs) (Leaf (vec-new)) (Node a b) (if c a b))))
+
+;; an arm that takes nothing frees the whole tree
+(defn leafv [n : int] : (Vec int)
+  (let [t (mkt n)]
+    (match t (Leaf xs) xs (Node a b) (vec-new))))
+
+;; a container out of a fresh scrutinee's node, and a sub-node of it
+(defn mke [n : int] : Ex
+  (if (= n 0) (Lit 1) (Neg (Sum (vec-of (Lit n) (Neg (Lit 2)))))))
+(defn depth [^borrow e : Ex] : int
+  (match e (Neg x) (+ 1 (depth x)) (Sum xs) (vec-len xs) (Lit k) 0))
+(defn inner [n : int] : Ex
+  (match (mke n) (Neg e) e (Sum xs) (Lit 0) (Lit k) (Lit k)))
+(defn kids [n : int] : (Vec Ex)
+  (match (inner n) (Sum xs) xs (Neg e) (vec-new) (Lit k) (vec-new)))
+
+(defn main [] : int
+  (let [t (tl 3)] (println (len t)))
+  (let [t (tl 0)] (println (len t)))
+  (let [t (tl2 3)] (println (len t)))
+  (let [v (hd 4)] (println (vec-len v)))
+  (let [v (hd 0)] (println (vec-len v)))
+  (let [t (half true 3)] (println (cnt t)))
+  (let [t (half false 2)] (println (cnt t)))
+  (let [v (leafv 2)] (println (vec-len v)))
+  (let [v (leafv 0)] (println (vec-len v)))
+  (println (depth (inner 3)))
+  (println (depth (inner 0)))
+  (println (vec-len (kids 3)))
+  (println (vec-len (kids 0)))
+  (let [ls (:: (vec-new) (Vec L))
+        vs (:: (vec-new) (Vec (Vec int)))]
+    (vec-push! ls (tl 3))
+    (vec-push! ls (tl2 2))
+    (vec-push! vs (hd 5))
+    (println (len (vec-get ls 0)))
+    (println (len (vec-get ls 1)))
+    (println (vec-len (vec-get vs 0))))
+  0)

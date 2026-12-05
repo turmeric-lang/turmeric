@@ -1,0 +1,67 @@
+;; owned-containers P5: a function that rebuilds the deep sum it is handed
+;; (`ins`, `app`, `rev-onto` below: "rebuild parameters").  Each arm keeps
+;; some fields of the node it matches and rebuilds the rest, so the node
+;; itself is spent once the arm has read it.  When every caller hands the
+;; function a list it owns -- written fresh at the call, or the result of
+;; another such call -- the callee frees each node as its arm takes it
+;; apart, with the containers of the fields the arm drops, and the caller
+;; owns the result.  Leak-checked.
+(defdata T (Leaf) (Node T (Vec int) T))
+(defdata L (Nil) (Cons (Vec int) L))
+
+(defn ins [t : T k : int] : T
+  (match t
+    (Leaf) (Node (Leaf) (vec-of k) (Leaf))
+    (Node l v r) (if (< k (vec-get v 0))
+                   (Node (ins l k) v r)
+                   (Node l v (ins r k)))))
+
+(defn size [^borrow t : T] : int
+  (match t
+    (Leaf) 0
+    (Node l v r) (+ 1 (+ (size l) (size r)))))
+
+(defn mk [n : int] : L
+  (if (= n 0) (Nil) (Cons (vec-of n) (mk (- n 1)))))
+
+(defn sum [^borrow l : L] : int
+  (match l
+    (Nil) 0
+    (Cons v r) (+ (vec-get v 0) (sum r))))
+
+(defn rev-onto [l : L acc : L] : L
+  (match l
+    (Nil) acc
+    (Cons v r) (rev-onto r (Cons v acc))))
+
+(defn app [a : L b : L] : L
+  (match a
+    (Nil) b
+    (Cons v r) (Cons v (app r b))))
+
+(defn app3 [a : L b : L c : L] : L
+  (app a (app b c)))
+
+;; The head container is dropped with the node: the arm keeps only `r`.
+(defn retop [a : L] : L
+  (match a
+    (Cons v r) (Cons (vec-of 9) r)
+    (Nil) (Nil)))
+
+(def ^mut g : L (Nil))
+
+(defn main [] : int
+  (let [t (ins (ins (ins (Leaf) 5) 3) 8)]
+    (println (size t)))                              ; 3
+  (let [r (rev-onto (mk 4) (Nil))]
+    (println (sum r)))                               ; 10
+  (println (sum (app (mk 2) (mk 3))))                ; 9
+  (println (sum (app3 (mk 1) (mk 2) (mk 3))))        ; 10
+  (println (sum (retop (mk 3))))                     ; 12
+  (println (sum (app (retop (mk 2)) (mk 1))))        ; 11
+  (set! g (app (mk 2) (mk 1)))
+  (println (sum g))                                  ; 4
+  (let [vs (vec-new)]
+    (vec-push! vs (app (mk 2) (mk 1)))
+    (println (sum (vec-get vs 0))))                  ; 4
+  0)

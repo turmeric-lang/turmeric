@@ -1194,6 +1194,11 @@ struct Binding {
     uint8_t             owned_rebuild_param;
     bool                owned_sets_known;
     uint64_t            owned_sets_places;
+    /* ...and the places a call of it may read (bit id & 63, all bits when it
+     * can run code the walk cannot see): a rebuild call handed a global's
+     * old value frees its nodes only if it never reads the global, which
+     * still points at them until the `set!` (owned_place_rebuild_finalize). */
+    uint64_t            owned_reads_places;
     /* owned-containers-plan P7: the places a call of it may take an element
      * out of (vec-pop!, vec-remove!, vec-replace!, mutmap-take! on the
      * global, or the global handed to a parameter that may), bit id & 63,
@@ -1261,6 +1266,23 @@ struct Binding {
      * otherwise only lent (`(Sum terms)` of an accumulator): a call whose
      * arguments there are fresh is fresh (ov_ds_fresh_call). */
     uint32_t            owned_sum_param_mask;
+    /* owned-containers-plan P5: the deep sum parameters this function lends
+     * but for a sub-node of the parameter's own def it may hand back as its
+     * value -- `(defn tl [l : L] : L (match l (Cons v r) r (Nil) (Nil)))`.
+     * The callee frees none of it (elab_owned_param_lent_dsum); a caller
+     * that hands in a fresh one binds it and walks it after the call, up to
+     * the call's value (elab_owned_hoist_fresh_args), and the call is fresh
+     * where that argument is. */
+    uint32_t            owned_dsum_part_param_mask;
+    /* owned-containers-plan P5: the deep sum parameters this function
+     * rebuilds its value from -- `(defn app [a : L b : L] : L (match a (Nil)
+     * b (Cons v r) (Cons v (app r b))))`: taking each for fresh, and what a
+     * match on one binds for its own, the value is a fresh deep sum
+     * (ov_rb_infer).  A call whose arguments there are fresh is fresh
+     * (ov_ds_fresh_call); the callee frees the nodes it takes apart, and what
+     * it binds of them but never names, only where every caller hands it an
+     * owner (tur-owned-param-own, the base compiler's own analysis). */
+    uint32_t            owned_dsum_own_param_mask;
     /* ...and for a struct result, the top-level field each of the first
      * eight such parameters is on every path (byte i: field + 1; 0 when it
      * is not one field throughout), so a call of it handed a local holds
@@ -2222,6 +2244,17 @@ struct Expr {
      * under-saturated call to a defn built (elab_partial_apply).  A statement
      * position that discards it warns, TUR-W0047 (elab_note_discarded_linear). */
     bool     from_pap;
+    /* owned-containers-plan P7: this read of a deep sum place is the old
+     * value a `set!` hands to a function that rebuilds it, `(set! root (ins
+     * root k))`, proved free of other holders for the whole program
+     * (owned_place_rebuild_finalize): the base own pass reads it as an owner,
+     * so the callee frees the nodes it takes apart. */
+    bool     owned_place_handoff;
+    /* owned-containers-plan P5: this argument of a rebuild call may share
+     * nodes with a binding read after the call -- one it was taken out of,
+     * or one taken out of it (owned_rebuild_exclusive_finalize): the base own
+     * pass reads it as no owner, so the callee frees nothing it is handed. */
+    bool     owned_not_exclusive;
     union {
         bool         b;
         int64_t      i;

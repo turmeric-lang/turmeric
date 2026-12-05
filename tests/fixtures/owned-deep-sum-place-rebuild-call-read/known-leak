@@ -1,0 +1,2 @@
+docs/upcoming/owned-containers-plan.md
+P7 rebuild over a place: when the callee reads the global or a use of it is in flight, the callee frees none of the old nodes.

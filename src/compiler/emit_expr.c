@@ -12392,6 +12392,33 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                 return r;
             }
 
+            /* owned-containers-plan P5: `(tur-owned-param-own P)` -- does
+             * every caller of the function being emitted hand its deep sum
+             * parameter P over, an owner (the own analysis,
+             * emit_own_param_owned)?  Its node and what it binds unnamed are
+             * then the callee's to free (ov_param_rebuild_frees).  0 for
+             * anything else, and the stdlib's fallback body is false. */
+            if (fn_binding && fn_binding->name && fn_binding->name->name &&
+                strcmp(fn_binding->name->name, "tur-owned-param-own") == 0 &&
+                e->as.call_.n_args == 1) {
+                const Expr *px = e->as.call_.args[0];
+                while (px && (px->kind == EX_ASCRIBE || px->kind == EX_CAST))
+                    px = px->kind == EX_ASCRIBE ? px->as.ascribe_.inner : px->as.cast_.expr;
+                bool own = false;
+                const FnDef *fd = ctx->own_cur_fn;
+                /* (not where the owned drops are stripped -- a multi-shot
+                 * continuation may run a call twice -- nor in a shared
+                 * library, whose callers are not all in the program) */
+                if (px && px->kind == EX_VAR && px->as.var.binding && fd &&
+                    !ctx->current_abi_specialization && cps_owned_drops_kept())
+                    for (uint32_t pi = 0; pi < fd->n_params && pi < 32; pi++)
+                        if (fd->params[pi] == px->as.var.binding) {
+                            own = emit_own_param_owned(ctx, fd, pi);
+                            break;
+                        }
+                return strdup(own ? "1" : "0");
+            }
+
             /* owned-containers-plan P7: `(tur-owned-box-word (& (. v f)))`
              * reads the word of field f, a nested struct stored boxed (it
              * needs drop glue: drop_inner_def, no full_type) -- the box's

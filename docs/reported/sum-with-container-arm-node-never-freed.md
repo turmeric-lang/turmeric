@@ -59,3 +59,17 @@ fresh and the walk keeps it in the `let` (owned-containers-plan, "An
 optional container or a sum of containers, local or matched"). Flag off, it
 leaks as described; a node handed to a function that keeps it, or matched
 under a self-recursive tail call, still leaks with the flag on.
+
+## Status (2026-12-05)
+
+A recursive sum of this family met a use-after-free with the flag off: on
+an arm that moves the tail out, `(match l (Cons v r) r (Nil) (Nil))` over
+`(defdata L (Nil) (Cons (Vec int) L))`, the own pass's shallow discharge
+(`emit_own_arm_field_discharge`, `src/compiler/emit_core.c`) freed the
+"box" of the by-value field it handed on -- which, on the carrier, is the
+tail node itself. The discharge is now limited to by-value products, so the
+tail survives; the node and the head container still leak flag-off, as
+above. Fixture `carrier-sum-tail-moved-out` (leak-checked, with
+`known-leak` naming this report). Under `--enable=owned-containers` the
+same arm frees the rest of the node and hands the tail out
+(owned-containers-plan, "A deep sum's arm hands out a sub-node").

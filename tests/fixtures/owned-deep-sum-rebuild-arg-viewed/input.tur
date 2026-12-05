@@ -1,0 +1,86 @@
+;; owned-containers P5: a list handed to a rebuild function (`app`) while
+;; something else still points into its nodes -- a binder of a match that
+;; took it apart, a tail a function handed back, the list a binder was
+;; taken out of, the same nodes handed in a second argument, or a
+;; parameter the callee forwards to `app` while its caller also hands it
+;; a view of the same list.  `app`
+;; frees the nodes it takes apart only when every caller hands it a list
+;; that is its alone, so here it frees nothing: the nodes leak
+;; (known-leak), and no read after the call ever sees a freed node.
+(defdata L (Nil) (Cons (Vec int) L))
+
+(defn mk [n : int] : L
+  (if (= n 0) (Nil) (Cons (vec-of n) (mk (- n 1)))))
+
+(defn sum [^borrow l : L] : int
+  (match l
+    (Nil) 0
+    (Cons v r) (+ (vec-get v 0) (sum r))))
+
+(defn app [a : L b : L] : L
+  (match a
+    (Nil) b
+    (Cons v r) (Cons v (app r b))))
+
+(defn tl [^borrow l : L] : L
+  (match l
+    (Cons v r) r
+    (Nil) (Nil)))
+
+;; a binder of the list, read after the list is handed over
+(defn binder-after [] : int
+  (let [t (mk 3)
+        r (match t
+            (Cons v r) r
+            (Nil) (Nil))]
+    (+ (sum (app t (Nil))) (sum r))))
+
+;; a tail a function handed back
+(defn tail-after [] : int
+  (let [t (mk 3)
+        r (tl t)]
+    (+ (sum (app t (Nil))) (sum r))))
+
+;; the list the binder handed over was taken out of
+(defn parent-after [] : int
+  (let [t (mk 3)
+        r (match t
+            (Cons v r) r
+            (Nil) (Nil))]
+    (+ (sum (app r (Nil))) (sum t))))
+
+;; the same nodes in the other argument
+(defn both-args [] : int
+  (let [t (mk 3)
+        r (match t
+            (Cons v r) r
+            (Nil) (Nil))]
+    (sum (app t r))))
+
+;; a parameter's binder
+(defn param-binder [a : L] : int
+  (let [r (match a
+            (Cons v r) r
+            (Nil) (Nil))]
+    (+ (sum (app a (Nil))) (sum r))))
+
+;; a parameter forwarded to `app`, its caller passing a view beside it
+(defn fwd [a : L r : L] : int
+  (+ (sum (app a (Nil))) (sum r)))
+
+(defn fwd-caller [] : int
+  (let [t (mk 3)
+        r (match t
+            (Cons v r) r
+            (Nil) (Nil))]
+    (fwd t r)))
+
+(defn main [] : int
+  (println (binder-after))                           ; 6 + 3 = 9
+  (println (tail-after))                             ; 9
+  (println (parent-after))                           ; 3 + 6 = 9
+  (println (both-args))                              ; 6 + 3 = 9
+  (println (param-binder (mk 4)))                    ; 10 + 6 = 16
+  (println (sum (app (mk 2) (mk 1))))                ; 4
+  (println (fwd-caller))                             ; 9
+  0)

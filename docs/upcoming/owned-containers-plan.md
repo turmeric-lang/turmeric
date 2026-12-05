@@ -2727,9 +2727,10 @@ Each phase lands with a leak-checked fixture for what it frees and an
          place's walk reaches the Vec's nodes).
        Still open: a persistent Map of nodes (its HAMT frees values by
        descriptor in host C, which knows no kind 6) stays unowned and
-       leaks as before; a generic deep sum is not an element; a match arm
-       that hands out a sub-spine of a deep sum local, `(Cons v r) r`,
-       leaves the local undropped (no take hand-off for a deep sum yet).
+       leaks as before; a generic deep sum is not an element. (A match arm
+       that hands out a sub-spine of a deep sum local, `(Cons v r) r`, left
+       the local undropped; it has a take hand-off since 2026-12-05 -- "A
+       deep sum's arm hands out a sub-node", below.)
        Fixtures `owned-deep-sum-locals`, `owned-deep-sum-vec-nodes` (both
        leak-checked; the interpreter prints the same),
        `errors/owned-deep-sum-node-read-pushed`,
@@ -2782,9 +2783,9 @@ Each phase lands with a leak-checked fixture for what it frees and an
        (`elab_owned_hoist_fresh_scrutinee`). Fixture
        `owned-deep-sum-built-over-arg` (leak-checked loops; 1.47 MB leaked
        before). Still open: a path that takes nothing of the parameter, `(if
-       c (Lit 0) (Sum xs))`, leaks the argument on that path; an arm that
+       c (Lit 0) (Sum xs))`, leaks the argument on that path. (An arm that
        takes a container out of a deep sum local, `(match (mk) (Sum xs) xs
-       ...)`, leaks the node's box.
+       ...)`, leaked the node's box until 2026-12-05.)
      - **Owned facts across a cycle of functions** (2026-12-04). An
        evaluator, `(defn eval [^borrow e : Ex] (match e (Sum xs) (sum-at xs
        0 0) ...))` with `sum-at` -- which calls `eval` on each element --
@@ -3023,10 +3024,9 @@ Each phase lands with a leak-checked fixture for what it frees and an
        `errors/owned-builder-callback-getter`,
        `errors/owned-builder-callback-capture`,
        `errors/owned-builder-callback-forwarded` and
-       `errors/owned-builder-callback-as-value`. Still open: a local of such
-       a call that is only read, never moved, is not dropped (it leaks, as
-       before) -- dropping it would refuse every getter handed to a function
-       that only reads what it gets.
+       `errors/owned-builder-callback-as-value`. A local of such a call that
+       is only read, never moved, leaked; it is dropped since 2026-12-05,
+       softly ("A builder callback's result, only read", below).
      - **A parameter moved on some paths only** (2026-12-04). `(defn
        maybe-keep [keep xs k] (if (= k 0) (do (vec-push! keep xs) 1) (vec-len
        xs)))` consumes `xs` (P4: its callers hand it over), but nothing
@@ -3057,6 +3057,242 @@ Each phase lands with a leak-checked fixture for what it frees and an
        drop is on a path of its own, so it is built as the plain scope drop
        is, with the move set aside. Fixture `owned-take-arm-frees-node` (136
        B leaked before, and `pick` refused; 0 now).
+     - **A deep sum's arm hands out a sub-node** (2026-12-05). `(let [l (mk
+       n)] (match l (Cons v r) r (Nil) (Nil)))` -- a list's tail, a tree's
+       child `(Node a b) (if c a b)`, the head container `(Cons v r) v`, or
+       `(match (mke n) (Neg e) e ...)` over a fresh scrutinee -- left the
+       whole tree undropped: the deep sum had no take hand-off, so its local
+       stepped back. The csum's hand-off now covers a deep sum
+       (`ov_take_dsum_whole`): an arm whose value is one binder of its own
+       pattern, a node of the same def or a container, with every other
+       field one the walk can free. That arm frees the rest -- the node's
+       other fields (`ov_dsum_rest_free_named`), or for a sub-node the
+       whole tree from the local, stopping where the sub-node starts
+       (`tur-owned-sum-walk` with the binder as its `keep`) -- then releases
+       the node's own box, and every arm that takes nothing walks the whole
+       tree. The node's release is queued first: a `do`'s trailing drops run
+       last to first, and the rest is read out of the node. A function that
+       returns such an arm is a fresh deep sum (`ov_ds_tail` reads the arm's
+       binder as taken), so its callers may push the result. The interpreter
+       infers the same: its marking loop and the fresh-scrutinee hoist cover
+       a deep sum, where both had been compiled-only and the push was a
+       false TUR-E0719 under `--interpret`. The match may also be a later
+       binding's init rather than the body, `(let [l (mk n) t (match l (Cons
+       v r) r (Nil) (Nil))] (len t))`, when nothing after that init names
+       `l` (`ov_take_later_init`): the hand-off runs over that init, and the
+       binding reads as fresh. Still open, leaking as before: a grandchild
+       handed out through a nested match, a constructor rebuilt over the
+       binder (`(Cons (vec-new) r)`), a binder renamed through a `let`
+       first, and an arm that moves the head into another owner while it
+       hands out the tail. Fixtures `owned-deep-sum-take-subnode` and
+       `owned-deep-sum-take-in-later-binding` (both leak-checked).
+     - **A function that hands back a sub-node of a deep sum it is handed**
+       (2026-12-05). `(defn tl [l : L] : L (match l (Cons v r) r (Nil)
+       (Nil)))` -- the take above, over a parameter -- leaked the head of
+       every list handed to it, and `(vec-push! xs (tl (mk 3)))` was a false
+       TUR-E0719. Freeing the head in `tl` is not safe: `(defn viab [^borrow
+       x : L] (len (tl x)))` hands it a list its caller still owns. So the
+       parameter is a *part parameter* (`owned_dsum_part_param_mask`,
+       `ov_dsum_part_param`): every value the body hands back is a sub-node
+       of it of its own def -- the parameter itself, a node binder of a
+       match on one (nested matches too), or a call that hands back a
+       sub-node of its part arguments, each one of these, its own recursive
+       call included (`(defn dropn [l k] (if (= k 0) l (match l (Cons v r)
+       (dropn r (- k 1)) (Nil) (Nil))))`, a greatest fixed point) -- or
+       fresh, and the scope walk finds nothing else taking from it. A value
+       the caller does not own (a global, a sibling parameter) disqualifies
+       it. The bit is set only over callees whose facts are final
+       (`ov_body_callees_final`), and a caller reads it only from a final
+       callee (`ov_part_mask`): a bit a later inference cleared -- a forward
+       callee arriving, a cycle's fixed point -- would have the callee
+       consume what the caller walks, a double free. The callee frees none of it,
+       not even through the base own pass (`elab_owned_param_lent_dsum`),
+       and a caller that owns the argument walks it after the call, keeping
+       the node the call returned. A fresh argument is bound by the
+       argument hoist with the call's value beside it, `(let [__ov_arg_N
+       (mk 3) __ov_res_N (tl __ov_arg_N)] __ov_res_N)`, and walked but for
+       `__ov_res_N` (`tur-owned-sum-walk`'s `keep`). A local of the same
+       `let` bound fresh, `(let [a (mk 3) b (tl a)] ...)`, is walked but for
+       `b` at scope exit (`ov_part_later_init`), and so is a chain of them,
+       `c (tl b)`. Either way the call's value is fresh where its argument
+       is (`ov_ds_part_call`), on every engine: it may be pushed, returned,
+       matched, or put in a constructor. Still open, leaking as before (none
+       a use-after-free): a mutually recursive pair (`de`/`dodd`, each
+       waiting on the other); a sibling parameter handed back whole
+       (`(defn pick [a b] (match a (Cons v r) r (Nil) b))` -- `b` reads as
+       built over, `owned_sum_param_mask`, and the call's freshness would
+       have to check both kinds of argument); a `^mut` local cursor advanced
+       with one (`(set! cur (tl cur))`); a `^mut` binding of the call's
+       value; and, in a part function, its own call's value bound by a `let`
+       but not handed back on some path, `(let [t (dn r k)] (if c t
+       (Nil)))` -- when that value is fresh rather than a node of the
+       parameter, nothing frees it (the caller's walk frees the nodes). A
+       borrowed or consumed parameter handed to `tl` and its value pushed is
+       still refused, as before. Fixtures `owned-deep-sum-part-param` and
+       `owned-deep-sum-part-param-recursive` (leak-checked).
+
+       *Its own call bound by a `let`.* `(let [t (dn r (- k 1))] t)` leaked
+       the list: the walk read `t` as a local bound to a call that keeps `r`,
+       as the function's own call's facts are not final while it is
+       inferred. The inference now takes its own call's slot as a part one
+       there too (`g_ov_pl_self`, the greatest fixed point `ov_pl_value`
+       already assumed for a call at a tail), so `t` is the handle. Fixture
+       `owned-deep-sum-part-param-let-bound` (leak-checked).
+
+       *A function that lends its parameter through one.* `(defn n [^borrow
+       l : L] (len (dropn l 1)))` read `l` as consumed -- handed to a slot
+       that does not lend -- so its caller never freed what it passed. The
+       walk now takes a part slot for a lend whose value may be a node of the
+       handle: accepted where the call's value is discarded or lent on (a
+       reading callee, a scalar result), refused where it is kept. Over a
+       parameter (the lend inference and `ov_dsum_part_param`, under
+       `g_ov_part_alias`) a local bound to such a call is the handle too,
+       `(let [r (tl l)] (len r))`, so the lend and the part parameter both
+       see through it -- `(let [b (tl a)] b)` is a part parameter. Not over a
+       local, whose later binding of the call is walked around instead
+       (`ov_part_later_init`) and owns its own value.
+
+       *A `^mut` global given a part of its own value back* (2026-12-05).
+       `(set! g (dropn g 2))` on a deep sum place was TUR-E0719: R1 took a
+       pop, `(match g (Cons v r) r ...)`, but not a call that does the same.
+       A part call over the global at a tail of the value -- each part
+       argument the global or a node of it a `match` binder names, the
+       callee final and never reassigning the global (`owned_sets_places`,
+       as a struct place's rebuild call is checked) -- is now R1's
+       (`ov_ds_part_call_over_g`) and R2's (`ov_gp_dsum_part_call`). Its
+       value is fresh or a node of the old value, and the `set!`'s free
+       walks the old value around it (tur-owned-sum-walk's `keep`), as it
+       does a pop's. Still refused, safely: one that may reassign the global
+       (its own free would take the node it hands back), one under a new
+       node (`(Cons v (dropn g 2))`, which the walk would free), a nested
+       one (`(tl (tl g))`, whose inner value, when fresh, nothing frees), and
+       one with a fresh part argument beside the global. Fixtures
+       `owned-deep-sum-place-part-call` (leak-checked) and
+       `errors/owned-deep-sum-place-part-call-reassigns`.
+     - **A function that rebuilds the deep sum it is handed** (2026-12-05).
+       `ins` on a tree, `app` and `rev-onto` on a list -- an arm keeps some
+       fields of the node it matches and builds a new node around them --
+       leaked every node handed in, and `(vec-push! xs (app (mk 2) (mk 1)))`
+       or `(set! g (app ...))` read the result as a view. Freeing the nodes
+       in the callee is not safe on its own: a caller may hand `app` a list
+       it only lends (a `^borrow` parameter, a binder of a match on one).
+       So the analysis has three parts. (1) *Rebuild parameters*
+       (`owned_dsum_own_param_mask`, `ov_rb_infer`): every value the body
+       hands back is built from fields of nodes the parameters own --
+       a constructor over them, the function's own call (or another rebuild
+       function's) over them, a binder taken out of a match on one, a fresh
+       value -- with each owned name taken once per path. Inferred only
+       over final callees, read only from a final callee, and never with a
+       `return` in the body. (2) *The caller*: a call whose arguments at
+       those slots are all fresh is fresh (`ov_ds_fresh_call`), so it may be
+       pushed, stored in a place, returned, or rebuilt again
+       (`(app a (app b c))`). (3) *The callee*: each arm of the spine match
+       on such a parameter, named once in the body, gets a guarded prologue
+       (`ov_param_rebuild_frees`) -- free the containers of the fields the
+       arm does not name (`ov_dsum_rest_free_keep`), then release the node
+       -- under `(tur-owned-param-own p)`, which the compiled backend folds
+       to the own pass's verdict for that parameter (`emit_own_param_owned`:
+       every static call site hands an owned value) and which is false
+       everywhere else. A function any caller hands a view therefore frees
+       nothing, on any call: the nodes it would have freed for its owning
+       callers leak, but none is freed under a lender. Still open, leaking
+       as before (none a use-after-free): the same rebuild over a let-local
+       rather than a parameter, `(match t (Cons v r) (Cons v (Nil)) ...)`; a
+       let-local handed to a rebuild call, `(app t (mk 1))`; a mixed arm that takes one
+       field out and rebuilds over another; a rebuild function passed as a
+       value, or one in a mutually recursive pair; and a `^mut`
+       accumulator. Fixtures `owned-deep-sum-rebuild-param` (leak-checked)
+       and `owned-deep-sum-rebuild-param-lent` (leak-checked, `known-leak`).
+
+       *A `^mut` global handed to a rebuild function* (2026-12-05).
+       `(set! root (ins root k))` on a deep sum place was TUR-E0719. A
+       rebuild call over the global at a tail of the value is now R1's
+       (`ov_ds_rebuild_call_over_g`) and R2's (`ov_gp_dsum_rebuild_call`):
+       the global named once, at a rebuild slot, or reaching it through a
+       chain of rebuild calls, `(ins (ins root 1) 9)`; every other argument
+       free of the global and its parts, those at rebuild slots fresh; and
+       no callee in the chain reassigns the global. The `set!` frees none of
+       the old value (`tur-owned-sum-walk` at depth -1): the call owns it.
+       Whether the callee may free what it takes apart is decided over the
+       whole program once the places are (`owned_place_rebuild_finalize`,
+       after `cps_place_finalize`): yes when the place drops (no thread, no
+       multi-shot continuation), no function of the chain reads or
+       reassigns the global (`owned_reads_places`, `owned_sets_places`),
+       and no counted use of the global runs code that may reassign it --
+       a walk over the global that calls the update, say. Then the read
+       handed over is marked `owned_place_handoff`, which the base own pass
+       takes as an owned argument, and the callee's guarded prologue frees
+       on that call as on any owning caller's. Otherwise the callee frees
+       nothing it is handed and the old nodes leak; nothing is ever read
+       after it is freed. Still refused: a callee that reassigns the global,
+       and one handed the global (or a part of it) twice, `(app g g)`, whose
+       value would hold nodes it frees. Fixtures `owned-deep-sum-place-rebuild-call`
+       (leak-checked), `owned-deep-sum-place-rebuild-call-read`
+       (leak-checked, `known-leak`),
+       `errors/owned-deep-sum-place-rebuild-call-reassigns` and
+       `errors/owned-deep-sum-place-rebuild-call-shared`.
+
+       *A rebuild call's argument must be the callee's alone* (2026-12-05,
+       a use-after-free in the above before it landed). The own pass reads a
+       `let` local bound fresh, and a binder of a match on one, as an owner,
+       but neither is the only way to its nodes: `(let [t (mk 3) r (match t
+       (Cons v r) r (Nil) (Nil))] (app t (Nil)) (sum r))` read `r` after
+       `app` freed it -- as did a tail a function handed back, `(tl t)`, the
+       list a binder was taken out of, `(app r (Nil)) (sum t)`, the same
+       nodes in the other argument, `(app t r)`, and a parameter's binder.
+       `owned_rebuild_exclusive_finalize` (after the places are decided)
+       now checks every argument at a rebuild slot: the bindings its value
+       may share nodes with -- those it was taken out of, and those taken
+       out of or bound over any of them, but for the other binders of the
+       very match arm that took it apart, which are disjoint -- must not be
+       read after the call (a `while` around it counts twice, the other
+       branches of an `if` or `match` it is in do not), in another argument
+       of it, in a `defer`, or by a lambda. The same check runs at every
+       deep-sum argument a callee does not lend, rebuild slot or not: a
+       parameter is owned where every caller's argument is, so `(defn fwd [a
+       r] (+ (sum (app a (Nil))) (sum r)))` called as `(fwd t r)` handed
+       `app` the nodes `r` still read. Otherwise the argument is marked
+       `owned_not_exclusive`, the own pass reads it as no owner, and the
+       callee frees nothing on any call: the nodes leak. The guard also folds
+       to false where the owned drops are stripped (a multi-shot
+       continuation may run a call twice, and a shared library's callers
+       are not all in the program). Fixture
+       `owned-deep-sum-rebuild-arg-viewed` (leak-checked, `known-leak`).
+     - **The JIT's cc fallback read the first compile's glue types**
+       (2026-12-05, a compiler use-after-free). `tur jit` that declines a
+       program falls back to the cc path in the same process; the owned
+       analysis's table of element types it emits free glue for
+       (`g_ov_glue_types`) still held the first compile's types, whose arena
+       was gone -- an ASan use-after-poison, and a stale read in a Release
+       build, on any program with a container of deep sums or glued sums.
+       A fresh compile now clears it, with the other per-compile notes
+       (`elab_owned_reset_places`). `tests/run-flags.sh`
+       `jit-cc-fallback-reentry-owned-glue` forces the fallback.
+     - **A by-value discharge of a carrier node** (base language,
+       2026-12-05, a use-after-free with or without the flag). The own pass
+       frees, on an arm that moves one recursive field out, the box of a
+       by-value field it does not hand on (`emit_own_arm_field_discharge`,
+       SHALLOW). That holds for a by-value product, whose field is an inline
+       box; for a sum on the carrier the field IS the next node, so `(match
+       l (Cons v r) r ...)` over a `(defdata L (Nil) (Cons (Vec int) L))`
+       freed the tail it handed out. The shallow discharge now applies to
+       by-value products only. Fixture `carrier-sum-tail-moved-out` (flag
+       off; it still leaks the node, as
+       [sum-with-container-arm-node-never-freed](../reported/sum-with-container-arm-node-never-freed.md)
+       records).
+     - **A builder callback's result, only read** (2026-12-05). `(defn use
+       [f : (fn [int] (Vec int))] (let [v (f 3)] (vec-len v)))` leaked every
+       result: `v` might be a global's (a getter handed in), and demanding a
+       building function at every call, as a push of `(f 3)` does, would
+       refuse a getter handed to a function that only reads. The drop is now
+       soft (`ov_fnparam_call_soft`): it is built, and every call of `use`
+       by name is checked once the facts are final (`ov_fnsoft_check`). A
+       call handing in anything but a function that builds a new container
+       -- a getter, a lambda returning what it captured, a parameter handed
+       on -- or a use of `use` as a value, or an exported `use`, cancels the
+       drop (emptied, as a tentative lend's is) instead of refusing the
+       program. Fixtures `owned-builder-callback-result-read`
+       (leak-checked) and `owned-builder-callback-result-kept`.
      - **A macro's own local in a refusal** (2026-12-04). `(Sum (vec-of e))`
        with `e` a parameter was refused with "'__vw': argument 2 of
        'vec-push!' ..." pointing into `stdlib/vec.tur` -- the name and place
