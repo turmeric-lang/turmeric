@@ -8255,6 +8255,14 @@ static Expr *elab_method_call_impl(Elab *e, const Form *call) {
                                 Expr *ov = elab_owned_hoist_fresh_field_src(e, out);
                                 if (ov != out) return ov;
                             }
+                            /* closure-sum-field-handed-out-leaks: a struct
+                             * temporary whose closure-sum fields the read
+                             * does not take is bound, so its scope frees
+                             * them. */
+                            {
+                                Expr *cs = elab_bind_closure_sum_struct_temp(e, out);
+                                if (cs != out) return cs;
+                            }
                             return elab_hoist_control_operands(e, out);
                         }
                     }

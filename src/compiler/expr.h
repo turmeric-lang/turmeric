@@ -1750,6 +1750,13 @@ struct FnDef {
      * 2 every value the function returns is a sum it builds right there over
      * fresh closure literals (fn_returns_fresh_sum_closure), 3 not. */
     uint8_t        sumcl_fresh;
+    /* closure-sum-field-handed-out-leaks: per struct field (bit fi), whether
+     * every value the function returns is a struct whose field fi is a
+     * closure sum built fresh for it alone (fn_returns_fresh_struct_field in
+     * emit_expr.c): asked, answered yes, and in progress. */
+    uint32_t       scpf_known;
+    uint32_t       scpf_fresh;
+    uint32_t       scpf_busy;
     /* CPS2: true when this function has been selected for the CPS emission path
      * (set by cps_propagate_coloring; mirrors may_capture but is a separate field
      * so the CPS emitter path can be toggled independently). */

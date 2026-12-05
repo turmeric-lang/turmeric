@@ -5285,6 +5285,8 @@ static bool sum_payload_closure_literal_ok(const Expr *a) {
 }
 
 static bool fn_returns_fresh_sum_closure(FnDef *fd, int depth);
+static bool fn_returns_fresh_struct_field(FnDef *fd, uint32_t fi, int depth);
+static bool struct_tail_field_fresh(const Expr *x, uint32_t fi, int depth);
 bool elab_owned_type_is_fsum(const Type *t);
 
 /* A named function as the payload, `(On inc1)`, before peel_sum_payload_arg
@@ -5514,6 +5516,17 @@ static bool sum_tail_builds_fresh_closure(const Expr *x, int depth) {
                  strcmp(fn, "vec-replace!") == 0 || strcmp(fn, "mutmap-take!") == 0))
                 return elab_owned_type_is_fsum(&x->type);
             return fn_returns_fresh_sum_closure(scp_fndef_of(fb), depth + 1);
+        }
+        case EX_GET_FIELD: {
+            /* closure-sum-field-handed-out-leaks: a field of a struct
+             * temporary built fresh -- here, `(.b (V (B (fn ..)) 3))`, or by
+             * a function that hands the struct out, `(.b (get-v 10))`.
+             * Nothing else names the temporary, so the field's sum goes
+             * wherever the value goes. */
+            const Expr *s = x->as.get_field_.struct_expr;
+            while (s && s->kind == EX_ASCRIBE) s = s->as.ascribe_.inner;
+            return s && s->kind == EX_CALL &&
+                   struct_tail_field_fresh(s, x->as.get_field_.field_idx, depth + 1);
         }
         default:
             return false;
@@ -5840,9 +5853,22 @@ static bool struct_scp_init_fresh(const Expr *e, uint32_t i, uint32_t mask) {
         init = init->as.let_.body;
         while (init && init->kind == EX_ASCRIBE) init = init->as.ascribe_.inner;
     }
-    if (!init || init->kind != EX_CALL || !init->as.call_.ctor ||
-        init->as.call_.fn_expr || init->as.call_.n_args != init->as.call_.ctor->n_fields)
-        return false;
+    if (!init || init->kind != EX_CALL || init->as.call_.fn_expr) return false;
+    if (!init->as.call_.ctor) {
+        /* closure-sum-field-handed-out-leaks: `(let [w (get-v 10)] ..)` --
+         * a function that hands its struct out whole, each field in the mask
+         * built fresh there and owned by nothing it keeps. */
+        if (hoist || init->as.call_.dict_arg) return false;
+        const Binding *fb = init->as.call_.fn_binding;
+        if (fb && fb->source_binding) fb = fb->source_binding;
+        FnDef *fd = scp_fndef_of(fb);
+        if (!fd) return false;
+        for (uint32_t fi = 0; fi < 32; fi++)
+            if ((mask & (1u << fi)) && !fn_returns_fresh_struct_field(fd, fi, 0))
+                return false;
+        return true;
+    }
+    if (init->as.call_.n_args != init->as.call_.ctor->n_fields) return false;
     for (uint32_t fi = 0; fi < init->as.call_.n_args && fi < 32; fi++) {
         if (!(mask & (1u << fi))) continue;
         const Expr *a = init->as.call_.args[fi];
@@ -5929,6 +5955,92 @@ static bool sum_let_struct_field_returned(const Expr *e) {
         if (mask && struct_scp_handout_field(e, j, b, mask) >= 0) return true;
     }
     return false;
+}
+
+/* closure-sum-field-handed-out-leaks: is every value `x` can yield a struct
+ * whose field `fi` is a closure sum built fresh for it alone -- a constructor
+ * whose argument fi is (struct_scp_field_arg_fresh), a `let` local built so
+ * and handed out whole and kept by nothing else, `(let [w (V (B (fn ..)) 3)]
+ * w)`, or a call of a function this same question answers for?  Through `do`
+ * / `let` bodies and `if` / `match` arms; a branch that cannot return
+ * counts.  The struct_scp_init_fresh / sum_tail_builds_fresh_closure question
+ * asked of a struct rather than a sum. */
+static bool struct_tail_field_fresh(const Expr *x, uint32_t fi, int depth) {
+    while (x && x->kind == EX_ASCRIBE) x = x->as.ascribe_.inner;
+    if (!x || depth > 64 || fi >= 32) return false;
+    if (x->type.kind == TY_NEVER || x->kind == EX_PANIC || x->kind == EX_PANIC_WITH)
+        return true;
+    switch (x->kind) {
+        case EX_DO:
+            return x->as.do_.n > 0 &&
+                   struct_tail_field_fresh(x->as.do_.items[x->as.do_.n - 1], fi, depth + 1);
+        case EX_LET: {
+            if (struct_tail_field_fresh(x->as.let_.body, fi, depth + 1))
+                return true;
+            const Expr *tail = struct_scp_value_tail(x->as.let_.body);
+            if (!tail || tail->kind != EX_VAR) return false;
+            const Binding *b = tail->as.var.binding;
+            if (!b || b->is_mut || b->is_global || b->is_param) return false;
+            uint32_t bit = 1u << fi;
+            if (!(struct_scp_field_mask(g_scp_ctx, b->type) & bit)) return false;
+            for (uint32_t j = 0; j < x->as.let_.n; j++) {
+                if (x->as.let_.bindings[j].binding != b) continue;
+                if (!struct_scp_init_fresh(x, j, bit)) return false;
+                if (struct_scp_escapes_but_tail(x->as.let_.body, b, bit, tail)) return false;
+                for (uint32_t k = 0; k < x->as.let_.n; k++)
+                    if (k != j && struct_scp_escapes(x->as.let_.bindings[k].init, b, bit, 0))
+                        return false;
+                return true;
+            }
+            return false;
+        }
+        case EX_IF:
+            return x->as.if_.else_or_null &&
+                   struct_tail_field_fresh(x->as.if_.then_, fi, depth + 1) &&
+                   struct_tail_field_fresh(x->as.if_.else_or_null, fi, depth + 1);
+        case EX_MATCH:
+            if (x->as.match_.n_arms == 0) return false;
+            for (uint32_t i = 0; i < x->as.match_.n_arms; i++)
+                if (!struct_tail_field_fresh(x->as.match_.arms[i].body, fi, depth + 1))
+                    return false;
+            return true;
+        case EX_CALL: {
+            if (x->as.call_.fn_expr) return false;
+            if (!(struct_scp_field_mask(g_scp_ctx, x->type) & (1u << fi))) return false;
+            const CtorDef *c = x->as.call_.ctor;
+            if (c)
+                return x->as.call_.n_args == c->n_fields && fi < x->as.call_.n_args &&
+                       struct_scp_field_arg_fresh(x->as.call_.args[fi]);
+            if (x->as.call_.dict_arg) return false;
+            const Binding *fb = x->as.call_.fn_binding;
+            if (fb && fb->source_binding) fb = fb->source_binding;
+            return fn_returns_fresh_struct_field(scp_fndef_of(fb), fi, depth + 1);
+        }
+        default:
+            return false;
+    }
+}
+
+/* ...asked of a function's body, memoized per FnDef and field (a recursive
+ * question reads the in-progress answer, "no"), under the conditions
+ * fn_returns_fresh_sum_closure sets: no inline C, no early `return`, and the
+ * body cannot suspend. */
+static bool fn_returns_fresh_struct_field(FnDef *fd, uint32_t fi, int depth) {
+    if (!fd || !fd->body || depth > 16 || fi >= 32) return false;
+    uint32_t bit = 1u << fi;
+    if (fd->scpf_known & bit) return (fd->scpf_fresh & bit) != 0;
+    if (fd->scpf_busy & bit) return false;
+    fd->scpf_busy |= bit;
+    bool save_reap = g_scp_reap_mode;
+    g_scp_reap_mode = false;
+    bool ok = fndef_cannot_suspend(fd) && !expr_subtree_has_inline_c(fd->body) &&
+              !expr_contains_return_or_throw(fd->body) &&
+              struct_tail_field_fresh(fd->body, fi, depth);
+    g_scp_reap_mode = save_reap;
+    fd->scpf_busy &= ~bit;
+    fd->scpf_known |= bit;
+    if (ok) fd->scpf_fresh |= bit;
+    return ok;
 }
 /* The direct emitter's question: the handed-out field of a let binding whose
  * C spelling holds the struct by value, else -1.  Not the CPS reap's: a

@@ -3689,6 +3689,12 @@ Each phase lands with a leak-checked fixture for what it frees and an
        `owned-closure-sum-field-handed-out`). A field built from a global, or
        a local the program names elsewhere, is still refused
        ([closure-sum-field-handed-out-leaks](../reported/closure-sum-field-handed-out-leaks.md)).
+       Flag-independent: a field read off a struct a call returns fresh,
+       `(match (.b (get-v 10)) ..)`, binds the struct to a temporary whose
+       drop frees the fields (`elab_bind_closure_sum_struct_temp`,
+       `fn_returns_fresh_struct_field`; fixtures
+       `struct-field-closure-sum-from-call-freed` and `-kept`). The flag side
+       of that read, `(set! keep (.b (get-v 10)))`, is still refused.
 
      - **A Vec, MutableMap or Map of a sum holding containers and closures**
        (2026-12-05). `(defdata M (Both (Vec int) (fn [int] int)) (No))` as

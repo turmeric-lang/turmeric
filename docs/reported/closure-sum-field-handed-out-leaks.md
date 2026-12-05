@@ -25,8 +25,9 @@ Flag-independent, except for one refusal at the end. Measured on
   0)
 ```
 
-Each call leaks its closure (24 B). `get-v` and `alias-field` also leak the
-`Box` field's box (16 B).
+Each call to `alias-field` and `get-f` leaks its closure (24 B), and
+`alias-field` also leaks the `Box` field's box (16 B). `get-v`'s line is freed
+since 2026-12-05 (below).
 
 ## What is freed already
 
@@ -40,12 +41,28 @@ Each call leaks its closure (24 B). `get-v` and `alias-field` also leak the
   is fresh to the caller too. The local frees its other closure-sum fields,
   and the handed-out field's box once the value is copied out of it
   (`struct_scp_handout_field`, `src/compiler/emit_expr.c`).
+- A field read off a struct a call returns, `(match (.b (get-v 10)) ..)`,
+  and a struct local bound to such a call, `(let [w (get-v 10)] ..)`, since
+  2026-12-05. The read binds its struct to a temporary,
+  `(let [__st_N (get-v 10)] (.b __st_N))`
+  (`elab_bind_closure_sum_struct_temp`, `src/compiler/elab_owned.c`), and a
+  `match` on it moves inside that binding. The struct local's drop then frees
+  the fields when the callee returns a struct whose field it built fresh
+  (`fn_returns_fresh_struct_field`, `src/compiler/emit_expr.c`): through a
+  constructor, a let local returned whole, `if`/`match` arms, a wrapper
+  call, or a field read of its own (`(defn fld [k : int] : Box (.b (get-v
+  k)))`). A temporary read for another field, `(.n (V (E) 7))`, frees the
+  `Box` it drops. Fixtures `struct-field-closure-sum-from-call-freed`,
+  `cps-struct-field-closure-sum-from-call-freed`, and the negative
+  `struct-field-closure-sum-from-call-kept` (a struct read off a global,
+  handed back from a parameter, or stored by `set!` stays live).
 
 ## What still leaks
 
 Fixture `struct-field-closure-sum-kept` pins these, each still correct:
 
-- the whole struct, or a copy of it, handed out (`get-v`, `copy-struct`);
+- a copy of the struct handed out through a `let` alias (`copy-struct`,
+  `(let [w (V ..) w2 w] w2)`), or a struct handed back from a parameter;
 - the field handed out through a `let` alias or an identity call
   (`alias-field`, `via-id`);
 - a lambda that captures the struct or a sum local (`cap`, `held-cap`);
@@ -54,10 +71,6 @@ Fixture `struct-field-closure-sum-kept` pins these, each still correct:
   `(match (let [w ..] (.b w)) ..)`, which frees the box but not the closure;
 - a function-typed field read out, `(.f w)` (`get-f`): the same gap in the
   fn-field pass (`elab_forms.c` `fnfield_resolve_ownership`).
-
-One more, found while probing and not in a fixture: a struct temporary
-read for another field, `(.n (V (E) 7))`, leaks the `Box` field's box (16 B).
-Nothing binds the temporary.
 
 A field built from a sibling local the constructor alone names, `(let [o (B
 (fn ..)) w (V o 3)] ..)`, is freed like one built in place
@@ -77,19 +90,14 @@ The caller frees what a call returns only when the callee is known to return
 it fresh: `fn_returns_fresh_sum_closure` (emit), `owned_returns_fresh_sum`
 (the flag). Each is a walk over the callee's tail that knows constructors,
 fresh callees, a `let` local returned whole and, on the emit side, a field of
-a fresh struct local returned whole. A field of a struct returned by a call,
-`(.b (get-v 10))`, is not a fresh source to the caller's `match`. Neither is
-a value routed through an alias or an identity call.
+a fresh struct local returned whole; for a struct's field,
+`fn_returns_fresh_struct_field` (emit). A value routed through an alias or an
+identity call is not a fresh source to the caller.
 
 ## Fix directions
 
-- A `match` on a field of a fresh struct call, `(match (.b (get-v 10)) ..)`,
-  owns the struct when the callee returns it fresh
-  (`struct_scp_let_freeable`'s freshness, asked of the callee's tail). It
-  should free the matched field's closure after the arms, and the struct's
-  other closure-sum fields and boxes.
-- Let `struct_scp_handout_field` follow a `let` alias of the field to the
-  value tail.
-- Bind a struct temporary read for a field to a `let` of its own, as
-  `elab_owned_hoist_fresh_field_src` does for containers under the flag, so
-  the struct-local drop frees the fields the read does not take.
+- Let `struct_scp_handout_field` and `struct_tail_field_fresh` follow a
+  `let` alias of the field (or of the whole struct) to the value tail.
+- Under `--enable=owned-containers`, let `ov_csum_fresh` read a field of a
+  fresh struct call, so `(set! keep (.b (get-v 10)))` is taken rather than
+  refused (TUR-E0719).

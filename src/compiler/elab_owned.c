@@ -26855,11 +26855,100 @@ Expr *elab_owned_hoist_fresh_scrutinee(Elab *e, Expr *m) {
  * call of a user function, or the constructor written in place, `(match (On
  * (fn ...)) ...)`; the interpreter frees nothing, so it is left alone there.
  * The match as it should be stored. */
+/* closure-sum-field-handed-out-leaks: `(.b (get-v 10))`, `(.n (V (E) 7))` --
+ * a field read of a struct temporary (a constructor written there, or a call
+ * of a user function) whose type keeps a closure sum in a field.  Nothing
+ * named the temporary, so nothing freed what the read does not take: the
+ * read field's box, and the struct's other closure-sum fields.  It is bound,
+ * `(let [__st_N (get-v 10)] (.b __st_N))`, and the emitter's struct-local
+ * drop frees those when the source built them fresh (struct_scp_init_fresh,
+ * struct_scp_handout_field).  Only a struct whose other fields are plain
+ * values: a temporary that also holds a container or a function is left to
+ * the passes that own those.  The interpreter frees nothing, so it is left
+ * alone there.  The read as it should be stored. */
+static bool ov_cstemp_plain_kind(TypeKind k) {
+    switch (k) {
+        case TY_INT: case TY_BOOL: case TY_FLOAT: case TY_NIL: case TY_CSTR:
+        case TY_INT8: case TY_INT16: case TY_INT32: case TY_INT64:
+        case TY_UINT8: case TY_UINT16: case TY_UINT32: case TY_UINT64:
+        case TY_FLOAT32: case TY_FLOAT64:
+            return true;
+        default:
+            return false;
+    }
+}
+Expr *elab_bind_closure_sum_struct_temp(Elab *e, Expr *gf) {
+    if (!gf || gf->kind != EX_GET_FIELD || g_interpret_mode) return gf;
+    Expr *s = gf->as.get_field_.struct_expr;
+    const Expr *ps = s;
+    while (ps && ps->kind == EX_ASCRIBE) ps = ps->as.ascribe_.inner;
+    if (!ps || ps->kind != EX_CALL || ps->as.call_.fn_expr || ps->as.call_.ptr_sig) return gf;
+    if (ps->as.call_.ctor) {
+        if (ps->as.call_.n_args == 0) return gf;
+    } else {
+        const Binding *fb = ps->as.call_.fn_binding;
+        if (fb && fb->source_binding) fb = fb->source_binding;
+        if (!fb || !fb->source_fn_def) return gf;
+    }
+    const AdtDef *def = gf->as.get_field_.adt_def;
+    const CtorDef *c = gf->as.get_field_.adt_ctor;
+    if (!def || !c || def->n_ctors != 1 || def->is_heap || def->is_opaque ||
+        def->n_type_params > 0 || s->type.kind != TY_ADT)
+        return gf;
+    bool any_sum = false;
+    for (uint32_t j = 0; j < c->n_fields; j++) {
+        /* A field typed by a non-generic ADT is stored on the carrier with
+         * no full_type; its type is the erased_adt (as struct_scp_field_type
+         * reads it in the emitter). */
+        const CtorField *cf = &c->fields[j];
+        Type ft = cf->full_type ? *cf->full_type : type_from_kind(cf->kind);
+        if (!cf->full_type && cf->erased_adt) {
+            const AdtDef *ea = cf->erased_adt;
+            if (ea->n_type_params > 0 || ea->is_heap || ea->is_opaque) return gf;
+            ft = type_adt((AdtDef *)ea);
+        }
+        if (ov_fsum_elem(&ft)) { any_sum = true; continue; }
+        if (!ov_cstemp_plain_kind(ft.kind)) return gf;
+    }
+    if (!any_sum) return gf;
+    Span sp = gf->span;
+    char nm[40];
+    snprintf(nm, sizeof nm, "__st_%u", elab_fresh_id(e));
+    Binding *tb = binding_new(e, intern_cstr(e->st, nm), s->type, false, false, sp);
+    LetBinding *lb = (LetBinding *)arena_alloc(e->arena, sizeof(LetBinding));
+    memset(lb, 0, sizeof *lb);
+    lb->binding = tb;
+    lb->init = s;
+    Expr *v = expr_new(e->arena, EX_VAR, s->type, sp);
+    v->as.var.binding = tb;
+    gf->as.get_field_.struct_expr = v;
+    Expr *let = expr_new(e->arena, EX_LET, gf->type, sp);
+    let->as.let_.bindings = lb;
+    let->as.let_.n = 1;
+    let->as.let_.body = gf;
+    return let;
+}
+
 Expr *elab_hoist_closure_sum_scrutinee(Elab *e, Expr *m) {
     if (!m || m->kind != EX_MATCH || g_interpret_mode) return m;
     Expr *sc = m->as.match_.scrutinee;
-    const Expr *ps = sc;
+    Expr *ps = sc;
     while (ps && ps->kind == EX_ASCRIBE) ps = ps->as.ascribe_.inner;
+    /* `(match (.b (get-v 10)) ..)`, its struct now bound by
+     * elab_bind_closure_sum_struct_temp: `(match (let [__st_N (get-v 10)] (.b
+     * __st_N)) ..)`.  The match moves inside the `let`, so the struct local's
+     * drop runs after the arms that call what the field binds rather than
+     * before them -- a `let` scrutinee hands its value out, which frees the
+     * box but leaves the closures to no one. */
+    if (ps && ps->kind == EX_LET && ps->as.let_.n == 1 && ps->as.let_.bindings[0].binding &&
+        ps->as.let_.bindings[0].binding->name &&
+        strncmp(ps->as.let_.bindings[0].binding->name->name, "__st_", 5) == 0 &&
+        ps->as.let_.body && ps->as.let_.body->kind == EX_GET_FIELD) {
+        m->as.match_.scrutinee = ps->as.let_.body;
+        ps->as.let_.body = m;
+        ps->type = m->type;
+        return ps;
+    }
     if (!ps || ps->kind != EX_CALL || ps->as.call_.fn_expr) return m;
     if (ps->as.call_.ctor) {
         /* The constructor written right there, `(match (On (fn ...)) ...)`. */

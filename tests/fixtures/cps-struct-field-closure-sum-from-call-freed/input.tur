@@ -1,0 +1,21 @@
+;; cps-struct-field-closure-sum-from-call-freed: struct-field-closure-sum-
+;; from-call-freed across a `perform`, under one-shot and multishot
+;; handlers.  The struct temporary is bound and freed in the resumed
+;; continuation, once per resume.
+(defeffect Ask [] : int)
+(defdata Box (B (fn [int] int)) (E))
+(defstruct V [b : Box n : int])
+(defn get-v [k : int] : V
+  (let [w (V (B (fn [x : int] : int (* x k))) 3)] w))
+(defn c1 [k : int] : int
+  (let [w (get-v k)
+        j (perform (Ask))]
+    (+ (.n w) (match (.b w) (B h) (h j) (E) 0))))
+(defn c2 [k : int] : int
+  (let [j (perform (Ask))]
+    (match (.b (get-v k)) (B h) (h j) (E) 0)))
+(defn main [] : int
+  (println (handle (c1 10) (Ask [] k) (resume k 4)))
+  (println (handle (c1 10) (Ask [] ^multishot k) (+ (resume k 1) (resume k 2))))
+  (println (handle (c2 10) (Ask [] ^multishot k) (+ (resume k 1) (resume k 2))))
+  0)
