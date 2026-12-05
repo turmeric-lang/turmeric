@@ -160,6 +160,31 @@ static bool ov_struct_field_container(const AdtDef *def, uint32_t fi, OvKind *ki
  * one word, the container's own pointer or 0 (a niche option).  A struct
  * place owns the container, as it owns a container field's. */
 static bool ov_optc_inner(const Type *t, Type *inner);
+/* P7: an optional container a Vec, MutableMap or Map may own as its element
+ * -- `(Option (Vec int))`, a niche word: the container itself, or 0 for
+ * `None`, which every free by a descriptor skips.  The container frees it by
+ * the inner container's descriptor; its inner type in *inner. */
+static int64_t ov_container_desc(const Type *t, int depth);
+static bool ov_is_container(const Type *t);
+static bool ov_optc_elem(const Type *t, Type *inner) {
+    Type in;
+    if (!t || !ov_optc_inner(t, &in) || !ov_is_container(&in) || !ov_container_desc(&in, 1))
+        return false;
+    if (inner) *inner = in;
+    return true;
+}
+
+/* ...and a MutableMap's value of one, which the map stores as the carrier's
+ * Option box (`tur_box_some` of the container; 0 for `None`): kind 5, freed
+ * by the program's glue for the type -- its container by the inner
+ * descriptor -- and then the box (elab_owned_glue_optc_desc). */
+static int64_t ov_glue_id(const Type *t);
+static int64_t ov_optc_box_desc(const Type *t) {
+    if (!ov_optc_elem(t, NULL)) return 0;
+    int64_t id = ov_glue_id(t);
+    return id < 0 ? 0 : (5 | (id << 8));
+}
+
 static bool ov_struct_field_optc(const AdtDef *def, uint32_t fi) {
     if (!def) return false;
     const CtorDef *c = def->ctors[0];
@@ -521,6 +546,13 @@ bool elab_owned_glue_is_dsum(int i) {
 }
 const Type *elab_owned_glue_type(int i) {
     return (i >= 0 && i < g_ov_glue_n) ? &g_ov_glue_types[i] : NULL;
+}
+/* (For the emitter: the glue at `i` is a MutableMap's optional container,
+ * the carrier box around it -- the inner container's descriptor, else 0.) */
+int64_t elab_owned_glue_optc_desc(int i) {
+    Type in;
+    if (i < 0 || i >= g_ov_glue_n || !ov_optc_elem(&g_ov_glue_types[i], &in)) return 0;
+    return ov_container_desc(&in, 1);
 }
 /* P7: a struct of containers a Vec or MutableMap element may be (defined
  * after ov_container_desc, whose descriptors its glue frees by). */
@@ -936,6 +968,7 @@ static bool ov_csum_place_value_ok(const Binding *g, const Expr *value);
 static bool ov_csum_binder(const Binding *b);
 static bool ov_optc_inner(const Type *t, Type *inner);
 static bool ov_optc_fresh(const Expr *x, int d);
+static int ov_optc_value_kind(const Expr *value, const Expr **loc, const char **why);
 static bool ov_optc_place_value_ok(const Binding *g, const Expr *value);
 static Form *ov_optc_place_rewrite_set(Elab *e, const Form *call, const Binding *b);
 static Form *ov_sym_target(Elab *e, const void *ud, Span span);
@@ -6862,6 +6895,55 @@ static const char *ov_own_arg_refusal(const Expr *a, Span at) {
         }
         return ov_dsum_value_refusal(a);
     }
+    /* P7: an optional container moved into a container -- `None`, `(Some C)`
+     * of a fresh container or of a local (moved), a call that builds one, a
+     * take, or a local (moved, below). */
+    if (ov_optc_elem(&a->type, NULL) && a->kind != EX_VAR) {
+        const Expr *c = ov_peel(a);
+        if (c && c->kind == EX_CALL && !c->as.call_.fn_expr) {
+            const char *nm = ov_fn_name(c->as.call_.fn_binding);
+            if ((nm && strcmp(nm, "vec-get-byval") == 0) || ov_call_read_arg(c) >= 0)
+                return "it is another container's element, which that container owns";
+            if (c->as.call_.fn_binding && c->as.call_.fn_binding->is_global &&
+                ov_take_op_name(nm))
+                return NULL;
+        }
+        /* `(Some p)` of a defn's own container parameter consumes it, as a
+         * push of `p` itself would: its callers owe it an owner. */
+        {
+            const Expr *sc = c;
+            const Expr *lt = NULL;
+            if (sc && sc->kind == EX_LET) { lt = sc; sc = ov_peel(sc->as.let_.body); }
+            const Expr *pv = (sc && sc->kind == EX_CALL && sc->as.call_.ctor &&
+                              sc->as.call_.n_args == 1)
+                                 ? ov_peel(sc->as.call_.args[0]) : NULL;
+            for (uint32_t j = 0; lt && pv && pv->kind == EX_VAR && j < lt->as.let_.n; j++)
+                if (lt->as.let_.bindings[j].binding == pv->as.var.binding) {
+                    pv = ov_peel(lt->as.let_.bindings[j].init);
+                    break;
+                }
+            Binding *pb = (pv && pv->kind == EX_VAR) ? pv->as.var.binding : NULL;
+            if (pb && pb->is_param && !pb->owned_lambda_param && !pb->is_borrow &&
+                !pb->is_global && !pb->is_mut && !pb->owned_is_read &&
+                ov_is_container(&pb->type)) {
+                OV_CONSUMED(pb);
+                OV_MOVED(pb);
+                binding_mark_moved(pb, at);
+                ov_note_move(pb, pv);
+                return NULL;
+            }
+        }
+        const Expr *loc = NULL;
+        const char *why = NULL;
+        int kd = ov_optc_value_kind(a, &loc, &why);
+        if (kd == 0) return NULL;
+        /* `(Some v)` of a local container, or a local option: the local's
+         * own rule (moved, or refused when it is not an owner). */
+        if (kd == 1 && loc) return ov_own_arg_refusal(loc, at);
+        if (ov_borrow_value(a))
+            return "it is held by another container's element, which that container owns";
+        return why;
+    }
     /* P7: a closure field of a read, `(. (vec-get v i) f)` (or as the
      * interpreter hoists it, a `let` of the read). */
     if ((a->kind == EX_GET_FIELD || a->kind == EX_LET) && ov_borrow_value(a))
@@ -6890,7 +6972,8 @@ static const char *ov_own_arg_refusal(const Expr *a, Span at) {
              * `let` took from a global, a parameter, a field or an element is
              * that holder's still. */
             if (ov_is_container(&b->type) || ov_glued_sum(&b->type) ||
-                ov_cstruct_elem(&b->type) || ov_dsum_elem(&b->type)) {
+                ov_cstruct_elem(&b->type) || ov_dsum_elem(&b->type) ||
+                ov_optc_elem(&b->type, NULL)) {
                 const char *why = ov_local_shares(b, 0);
                 if (why) return why;
             }
@@ -7601,6 +7684,7 @@ static int64_t ov_container_desc(const Type *t, int depth) {
     memset(&key, 0, sizeof key);
     OvKind k = ov_container_kind(t, &val, &key);
     int64_t fl = 0, sub = 0;
+    Type oin;
     switch (k) {
         case OC_VEC:
         case OC_MUTMAP:
@@ -7614,6 +7698,12 @@ static int64_t ov_container_desc(const Type *t, int depth) {
                 /* P7: each element's box and its payload's (a glued sum) or
                  * its containers (a struct of them), through glue. */
                 sub = ov_glue_desc(&val);
+                if (!sub) return 0;
+                fl = 8;
+            } else if (ov_optc_elem(&val, &oin)) {
+                /* P7: an optional container's word, the container or 0 (a
+                 * Vec's), or the carrier box around it (a MutableMap's). */
+                sub = k == OC_VEC ? ov_container_desc(&oin, depth + 1) : ov_optc_box_desc(&val);
                 if (!sub) return 0;
                 fl = 8;
             } else if (k == OC_VEC && ov_owns_nothing(val, 0)) {
@@ -7676,6 +7766,11 @@ static int64_t ov_elem_desc(const Type *t) {
     if (k == OC_MAP && !ov_hamt_key_ok(key)) return 0;
     /* A glued sum or a struct of containers (P7). */
     if (ov_glue_type(&val)) return ov_glue_desc_as(&val, k == OC_MAP);
+    /* P7: an optional container -- a Vec's word is the container or 0, a
+     * MutableMap's the carrier box around it (ov_optc_box_desc). */
+    Type in;
+    if (ov_optc_elem(&val, &in))
+        return k == OC_VEC ? ov_container_desc(&in, 1) : k == OC_MUTMAP ? ov_optc_box_desc(&val) : 0;
     return ov_is_container(&val) ? ov_container_desc(&val, 1) : 0;
 }
 
@@ -7847,7 +7942,7 @@ static int64_t ov_elem_desc_bits(int64_t edesc) {
  * container.  Pushing one moves it in (R1), a read of one borrows (R2). */
 static bool ov_owning_elem_type(const Type *t) {
     return ov_owning_type(t) || (t && ov_is_container(t)) || ov_glued_sum(t) ||
-           ov_cstruct_elem(t) || ov_dsum_elem(t);
+           ov_cstruct_elem(t) || ov_dsum_elem(t) || ov_optc_elem(t, NULL);
 }
 
 /* P5: the function whose fresh locals and arguments ov_drop_eligible is
@@ -7886,7 +7981,8 @@ static bool ov_drop_eligible(const Type *t, OvKind *kind, bool *closures) {
             if (ov_owning_type(&val)) { *closures = true; return true; }
             /* P7 N: containers it owns, freed with it (ov_elem_desc); P7: a
              * glued sum's boxes, or a struct's containers, through glue. */
-            if (ov_is_container(&val) || ov_glue_type(&val)) return ov_elem_desc(t) != 0;
+            if (ov_is_container(&val) || ov_glue_type(&val) || ov_optc_elem(&val, NULL))
+                return ov_elem_desc(t) != 0;
             /* P7: an rc<T> slot holds a count the free releases (bit 1 of
              * vec-free-o's `owned`, tur-vec-elem-rc?), and a read mints the
              * caller's own (own_carry_for_result), so nothing borrows it. */
@@ -7898,7 +7994,8 @@ static bool ov_drop_eligible(const Type *t, OvKind *kind, bool *closures) {
             if (!ov_scalar_kind(key.kind) && !kopen) return false;
             if (vopen) return true;
             if (ov_owning_type(&val)) { *closures = true; return true; }
-            if (ov_is_container(&val) || ov_glue_type(&val)) return ov_elem_desc(t) != 0;
+            if (ov_is_container(&val) || ov_glue_type(&val) || ov_optc_elem(&val, NULL))
+                return ov_elem_desc(t) != 0;
             /* P7: a plain by-value struct value rides a box only the map
              * holds -- a read copies out of it -- freed with it and by a
              * discard (bit 1 of the -o twins' `owned`, ov_mm_boxed_vals). */
@@ -12960,6 +13057,8 @@ static bool ov_arg_lends_fn(const Expr *x, uint32_t i) {
         /* P7: a glued sum's read, or a struct of containers', lent the same
          * way. */
         if (ov_is_container(at) || ov_glue_type(at)) return ov_callee_lends(fb, i);
+        /* (an optional container's, whose payload must be lent too) */
+        if (ov_optc_elem(at, NULL)) return ov_callee_lends_arg(fb, i, at);
     }
     if (fb->nonretain_param_mask & (1u << i)) return true;
     const Type *ft = &fb->type;
@@ -12985,7 +13084,8 @@ static bool ov_match_lends_glued(const Expr *m) {
  * long as it keeps none of them. */
 static bool ov_match_on_node(const Expr *m) {
     return m && m->kind == EX_MATCH && m->as.match_.scrutinee &&
-           ov_dsum_elem(&m->as.match_.scrutinee->type);
+           (ov_dsum_elem(&m->as.match_.scrutinee->type) ||
+            ov_optc_elem(&m->as.match_.scrutinee->type, NULL));
 }
 
 /* Add the binders of arm `arm` of a `match` on a borrowed node that may own
@@ -19682,6 +19782,10 @@ static bool ov_optc_fresh(const Expr *x, int d) {
                  * container it returns on every path. */
                 const Binding *fb = (!x->as.call_.fn_expr && call_dispatch_is_static(x))
                                         ? x->as.call_.fn_binding : NULL;
+                /* P7: a take of one a container owned (vec-pop!). */
+                if (fb && fb->is_global && ov_take_op_name(ov_fn_name(fb)) &&
+                    ov_optc_elem(&x->type, NULL))
+                    return true;
                 return fb && fb->owned_returns_fresh_sum && ov_optc_inner(&x->type, NULL);
             }
             if (x->as.call_.n_args == 0) return true;

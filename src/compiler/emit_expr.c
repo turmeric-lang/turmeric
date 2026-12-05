@@ -8166,6 +8166,7 @@ static void emit_owned_sum_glue_dispatch(EmitCtx *ctx, Buf *file) {
  * as drop_fnfields_<T> drops it, and an inline part's own fields in place
  * (`__g->inn.ys`). */
 int elab_owned_cstruct_field(const AdtDef *d, uint32_t fi, int64_t *desc, const AdtDef **part);
+int64_t elab_owned_glue_optc_desc(int i);
 static void emit_owned_glue_struct_fields(Buf *file, const char *dropw, const AdtDef *sd,
                                           const char *prefix) {
     int64_t desc = 0;
@@ -8216,6 +8217,19 @@ void emit_owned_glue_dispatch(EmitCtx *ctx, Buf *file, const char *dropw) {
     for (int i = 0; i < elab_owned_glue_count(); i++) {
         const Type *t = elab_owned_glue_type(i);
         if (!t || elab_owned_glue_is_dsum(i)) continue;   /* (__tur_owned_sum_glue) */
+        /* P7: a MutableMap's optional container -- the carrier's Option box
+         * around it; its container dropped by the inner descriptor (the
+         * caller frees the box). */
+        int64_t odesc = elab_owned_glue_optc_desc(i);
+        if (odesc) {
+            buf_printf(file, "    case %d: {\n", i);
+            if (dropw)
+                buf_printf(file, "        tur_option_t *__o = (tur_option_t *)(intptr_t)w;\n"
+                                 "        if (__o->tag == 1) (void)%s(__o->as.value, INT64_C(%lld));\n",
+                           dropw, (long long)odesc);
+            buf_puts(file, "        break;\n    }\n");
+            continue;
+        }
         Type rt = emit_resolve_type(ctx, *t);
         const char *cn = emit_type_c_name(ctx, rt);
         buf_printf(file, "    case %d: {\n", i);
@@ -12266,7 +12280,8 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
              * lockstep with the boxing decision; the pure-Turmeric fallback body
              * (returns 0) covers the interpreter, where values are never C-boxed. */
             if (fn_binding && fn_binding->name && fn_binding->name->name &&
-                strcmp(fn_binding->name->name, "tur-wide-byval?") == 0 &&
+                (strcmp(fn_binding->name->name, "tur-wide-byval?") == 0 ||
+                 strcmp(fn_binding->name->name, "tur-mutmap-boxed?") == 0) &&
                 e->as.call_.n_args == 1) {
                 /* map-assoc-move-typed-value: the query is a pure TYPE probe --
                  * its body discards the argument -- so callers hand it a BORROW
@@ -12293,6 +12308,16 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                 if (wide && g_opt_owned_containers &&
                     (elab_owned_value_desc(&at) & 7) == 5)
                     wide = false;
+                /* mutmap-take-niche-option-box-leaks: `(tur-mutmap-boxed?
+                 * x)` -- mutmap-take!'s question -- also answers 1 for a
+                 * niche Option.  A MutableMap stores its Some as a carrier
+                 * box (tur_box_some), and the take's own `let` copied the
+                 * payload out of it, so the delete must free the box; it
+                 * leaked 16 bytes per take.  map-assoc's tur-wide-byval?
+                 * is left alone. */
+                if (!wide && strcmp(fn_binding->name->name, "tur-mutmap-boxed?") == 0 &&
+                    adt_app_is_niche_option(at))
+                    wide = true;
                 return strdup(wide ? "INT64_C(1)" : "INT64_C(0)");
             }
 
@@ -18003,7 +18028,20 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                     bool callee_real_param_is_carrier =
                         rec_pty && !(strlen(rec_pty) >= 1 &&
                                      rec_pty[strlen(rec_pty) - 1] == '*');
+                    /* mutmap-niche-option-value-arg-not-unboxed: a NICHE
+                     * `(Option (Vec int))` formal is a pointer too, but a
+                     * carrier word bound for it is not the payload -- a
+                     * MutableMap value, `(osum (mutmap-get m 1 k))`, is the
+                     * carrier BOX the map stores, and casting it handed osum
+                     * the box as the Vec.  Leave an int64-spelled argument to
+                     * the SR3 niche bridge below, which unboxes a box and
+                     * casts a raw Vec slot word (emit_slot_word_is). */
+                    bool niche_carrier_arg =
+                        adt_app_is_niche_option(emit_resolve_type(ctx, pf)) &&
+                        raw && raw[0] != '(' && raw[0] != '*' &&
+                        strcmp(arg_emitted_cty, "int64_t") == 0;
                     if (arg_is_heap_ptr && !callee_real_param_is_carrier &&
+                        !niche_carrier_arg &&
                         pf.kind != TY_TYVAR &&
                         pf.kind != TY_FORALL && pf.kind != TY_EXISTS) {
                         const char *pty = emit_type_c_name(ctx, pf);
@@ -18245,7 +18283,15 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                      * above it is keyed on the argument's emitted spelling really
                      * being the carrier word -- a niche-producing Turmeric call
                      * already hands over the payload. */
+                    /* vec-remove-niche-elem-arg-cast: only where the
+                     * callee's emitted formal really is the niche.  An
+                     * inline-C callee's type-variable parameter stays the
+                     * int64 carrier in every spec, so `vec-remove!`'s
+                     * `(vec-set-o! v j (vec-get v (+ j 1)) ..)` over a Vec of
+                     * `(Option (Vec int))` handed a pointer to an int64_t
+                     * slot -- a gcc warning, a clang 15+ error. */
                     else if (_have_oft && adt_app_is_niche_option(_oft) &&
+                             !(_opc && strcmp(_opc, "int64_t") == 0) &&
                              arg_emitted_cty[0] &&
                              strcmp(arg_emitted_cty, "int64_t") == 0) {
                         raw = emit_carrier_bridge(ctx, body, raw,

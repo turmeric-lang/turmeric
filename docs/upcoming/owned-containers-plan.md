@@ -3490,12 +3490,51 @@ Each phase lands with a leak-checked fixture for what it frees and an
          take found inside a constructor argument);
        - a take of a node into a local, `(let [t (vec-pop! v)] ..)`, is a
          fresh source (`ov_csum_fresh`), so the local drops it.
-       Still open: a Vec of the generic `(Option (Vec int))` (its def is
-       Option, which the table does not reach), and a persistent Map of
-       either kind. Fixtures `owned-sum-elem-node-walk`,
-       `owned-node-elem-match-read` (both leak-checked; the interpreter
-       prints the same), `errors/owned-node-match-view-after-set`,
+       Still open: a persistent Map of either kind. (A Vec or MutableMap
+       of `(Option (Vec int))` came next, below.) Fixtures
+       `owned-sum-elem-node-walk`, `owned-node-elem-match-read` (both
+       leak-checked; the interpreter prints the same),
+       `errors/owned-node-match-view-after-set`,
        `errors/owned-node-match-view-pushed`.
+
+     - **A Vec or MutableMap of `(Option (Vec int))`** (2026-12-05). A
+       nullable container as an element owned nothing, so every Some leaked
+       its container. It is an owning element now (`ov_optc_elem`): a Vec
+       keeps the niche pointer itself and frees it by the inner container's
+       descriptor; a MutableMap keeps a carrier box (`tur_box_some`), which a
+       glue entry frees with what it holds (`ov_optc_box_desc`, and a case in
+       `emit_owned_glue_dispatch`). R1 and R2 hold for it as for a container
+       element: an element read pushed elsewhere is TUR-E0719, and a match
+       binder of a read is a view (TUR-E0720 when it is pushed, or used after
+       a `vec-set!` of its element). A `(Some xs)` of a container parameter,
+       pushed, consumes the parameter; a read passed to a by-value
+       `(Option (Vec int))` parameter is a lend when the callee only reads it.
+       Three base bugs surfaced on the way, none behind the flag:
+       - `(osum (mutmap-get m 1 k))` handed the MutableMap's carrier box to
+         a niche parameter as the Vec itself (a garbage length): the
+         heap-pointer argument cast took every `TY_APP`, so it cast the box
+         before the niche bridge could unbox it. It now leaves an
+         int64-spelled niche argument to that bridge, which unboxes a box and
+         casts a raw Vec slot word.
+       - `vec-remove!` over such a Vec passed the niche pointer to
+         `vec-set-o!`'s int64 value parameter (a gcc warning, a clang 15+
+         error): the niche argument bridge now checks the callee's emitted
+         formal, not just its type.
+       - `mutmap-take!` leaked the box it copied the payload out of: it asks
+         `tur-mutmap-boxed?` now, which folds to 1 for a niche Option too.
+       And one in the interpreter: a Turmeric-bodied generic whose result is
+       a bare type variable (`mutmap-take!`, a user `get-it`) returned a
+       MutableMap's Option or record word untagged, so the caller's `(Some
+       o)` arm matched nothing; the call-return epilogue re-tags it from the
+       call site's type, as a leaf call's result is. Still open: a persistent
+       Map of `(Option (Vec int))`. Fixtures
+       `owned-option-container-elem-vec`,
+       `owned-option-container-elem-mutmap` (both leak-checked),
+       `errors/owned-option-elem-pushed-elsewhere`,
+       `errors/owned-option-elem-binder-pushed`,
+       `errors/owned-option-elem-view-after-set`, and, without the flag,
+       `option-niche-container-elem-args` and
+       `turi-generic-value-read-retagged`.
 
      - **A `^mut` deep sum local** (2026-12-05). `(let [^mut acc (Nil)]
        (while .. (set! acc (Cons (vec-of i) acc))) (sum acc))` never freed

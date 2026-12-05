@@ -414,6 +414,8 @@
       idx = (idx + 1) & mask;
   }
   ```)
+;;; tur-mutmap-boxed? -- internal: 1 when a MutableMap keeps a V value in a carrier box it allocated (a by-value struct, or a niche Option such as `(Option (Vec int))`), else 0; the compiled backend folds it per monomorphization, and this body is the interpreter's 0.
+(defn tur-mutmap-boxed? [V] [x : V] : int 0)
 ;;; mutmap-take! -- remove the value bound to key and hand it to the caller.
 ;;;
 ;;; The take operation of owned-containers-plan R2: under
@@ -439,11 +441,11 @@
 
 (defn mutmap-take! [K V] [m : (MutableMap K V) h : int key : K] : V
   (let [v (mutmap-get m h key)]
-    ;; A by-value value was copied out of its box just above, so the delete
-    ;; frees the box.  tur-wide-byval? is 0 where V stays a word (the caller's
-    ;; read of the word frees it) and under --interpret, which has no
-    ;; mutmap-delete-o!.
-    (do (if (= (tur-wide-byval? (& v)) 0)
+    ;; A by-value value, or a niche Option's payload, was copied out of its
+    ;; box just above, so the delete frees the box.  tur-mutmap-boxed? is 0
+    ;; where V stays a word (the caller's read of the word frees it) and under
+    ;; --interpret, which has no mutmap-delete-o!.
+    (do (if (= (tur-mutmap-boxed? (& v)) 0)
           (mutmap-delete! m h key)
           (mutmap-delete-o! m h key 2))
         v)))

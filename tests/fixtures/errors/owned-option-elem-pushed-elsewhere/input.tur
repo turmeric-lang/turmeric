@@ -1,0 +1,8 @@
+;; An (Option (Vec int)) element read is the Vec's; pushing it into another
+;; Vec would give it two owners.
+(defn main [] : int
+  (let [v (vec-new) w (vec-new)]
+    (vec-push! v (Some (vec-of 2)))
+    (vec-push! w (vec-get v 0))
+    (println (vec-len w)))
+  0)

@@ -13000,6 +13000,18 @@ static TuriValue eval_drive_ex(TuriEnv *env, EvalFrame *frame, const Expr *e,
                 env->current_module = top->saved_module;
                 if (env->debugger) turi_dbg_pop(env);
                 frame_release(env, top->frame);
+                /* turi-generic-mutmap-sum-value-read-untagged: a Turmeric-bodied
+                 * callee whose declared result is a bare type variable hands
+                 * back whatever its body produced -- inside a generic body a
+                 * `mutmap-get` leaf call is typed by the body's own variable
+                 * (no concrete type to re-tag from), so `mutmap-take!` or a
+                 * user `get-it` returned a MutableMap's `(Some 7)` as its bare
+                 * word and the caller's `(Some o)` arm matched nothing.  The
+                 * call site knows the concrete type; re-tag there, as a leaf
+                 * call's result is.  (A slot reused by tail calls keeps the
+                 * outermost call, whose value this is.) */
+                if (!env->throwing && top->expr && top->expr->kind == EX_CALL)
+                    ret = leaf_call_result_retag(env, NULL, top->expr, ret);
                 cur = ret; len--;   /* pop; propagate the call's value */
                 break;
             }
