@@ -1,0 +1,49 @@
+;; vec-ascribed-to-ptr-void-arg-emitted-as-int64: a :heap collection ascribed
+;; to ptr<void> and handed to a ptr<void> parameter.  The call-argument emitter
+;; strips the ascription, spells the word `(void *)(intptr_t)(xs)` for the
+;; pointer formal, and then used to wrap that in the int64 carrier bridge
+;; meant for carrier slots -- `__tag((int64_t)(intptr_t)((void *)...))` -- an
+;; int64_t into a `void *` parameter: -Wint-conversion under gcc (which the
+;; suite's cc-warning ratchet fails) and a hard error under clang.
+;;
+;; Every call below printed the right answer under gcc; the regression shows up
+;; as the emitted-C warning, not as wrong output.
+
+(defstruct ^heap Node [val : int next : int])
+
+(defn __tag [p : ptr<void>] : int
+  ```c
+  return p != NULL ? 1 : 0;
+  ```)
+
+(defn __same [p : ptr<void> q : ptr<void>] : int
+  ```c
+  return p == q ? 1 : 0;
+  ```)
+
+;; A Turmeric-bodied ptr<void> consumer -- same formal, same bug.
+(defn tag2 [p : ptr<void>] : int (__tag p))
+
+(defn vec-tag [xs : (Vec float)] : int (__tag (:: xs ptr<void>)))
+(defn vec-tag2 [xs : (Vec float)] : int (tag2 (:: xs ptr<void>)))
+(defn vec-same [xs : (Vec float)] : int
+  (__same (:: xs ptr<void>) (:: xs ptr<void>)))
+(defn mm-tag [m : (MutableMap int int)] : int (__tag (:: m ptr<void>)))
+(defn gen-tag [A] [xs : (Vec A)] : int (__tag (:: xs ptr<void>)))
+;; An opaque :heap struct never took the bad bridge; kept as the control.
+(defn node-tag [n : Node] : int (__tag (:: n ptr<void>)))
+
+(defn main [] : int
+  (let [v (vec-new)
+        m (:: (mutmap-new) (MutableMap int int))
+        n (Node 7 0)]
+    (vec-push! v 1.5)
+    (mutmap-set! m 1 2)
+    (println (vec-tag v))
+    (println (vec-tag2 v))
+    (println (vec-same v))
+    (println (mm-tag m))
+    (println (gen-tag v))
+    (println (node-tag n))
+    (println (__tag (:: v ptr<void>)))
+    0))
