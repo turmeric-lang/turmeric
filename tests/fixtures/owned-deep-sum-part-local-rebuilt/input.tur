@@ -1,0 +1,87 @@
+;;; owned-deep-sum-part-local-rebuilt -- a part of a deep sum local, bound by
+;;; a later binding of its `let` (`u (tl t)`), handed to a rebuild call: the
+;;; scope walks `t` but for `u`, the rebuild call takes `u` over and frees the
+;;; nodes it takes apart.  Bound by a later binding, a part of a part, a
+;;; rebuild over the rebuild, pushed into a vector (a false refusal before),
+;;; and pushed in a loop.  Run under ASan's leak check.
+;; owned-containers-plan P5 (round 114)
+(defdata L (Nil) (Cons (Vec int) L))
+(defdata T (Leaf) (Node T (Vec int) T))
+
+(defn mk [n : int] : L
+  (if (= n 0) (Nil) (Cons (vec-of n) (mk (- n 1)))))
+
+(defn sum [^borrow l : L] : int
+  (match l
+    (Nil) 0
+    (Cons v r) (+ (vec-get v 0) (sum r))))
+
+(defn app [a : L b : L] : L
+  (match a
+    (Nil) b
+    (Cons v r) (Cons v (app r b))))
+
+(defn tl [l : L] : L
+  (match l
+    (Cons v r) r
+    (Nil) (Nil)))
+
+(defn ins [t : T k : int] : T
+  (match t
+    (Leaf) (Node (Leaf) (vec-of k) (Leaf))
+    (Node l v r) (if (< k (vec-get v 0)) (Node (ins l k) v r) (Node l v (ins r k)))))
+
+(defn tsum [^borrow t : T] : int
+  (match t
+    (Leaf) 0
+    (Node l v r) (+ (tsum l) (+ (vec-get v 0) (tsum r)))))
+
+;; the part, rebuilt by a later binding
+(defn bound [] : int
+  (let [t (mk 3)
+        u (tl t)
+        w (app u (mk 2))]
+    (sum w)))
+
+;; ...a part of a part
+(defn parts [] : int
+  (let [t (mk 4)
+        u (tl t)
+        x (tl u)
+        w (app x (mk 2))]
+    (sum w)))
+
+;; ...and the rebuild rebuilt again
+(defn rebuilt-again [] : int
+  (let [t (mk 3)
+        u (tl t)
+        w (app u (mk 2))
+        z (app w (mk 1))]
+    (sum z)))
+
+;; the rebuild of the part, pushed
+(defn pushed [vs : (Vec L)] : nil
+  (let [t (mk 3)
+        u (tl t)]
+    (vec-push! vs (app u (mk 2)))))
+
+;; ...on each turn of a loop
+(defn pushed-in-loop [vs : (Vec L)] : nil
+  (let [^mut i 0]
+    (while (< i 3)
+      (let [t (mk 3)
+            u (tl t)]
+        (vec-push! vs (app u (mk i))))
+      (set! i (+ i 1)))))
+
+(defn main [] : int
+  (println (bound))
+  (println (parts))
+  (println (rebuilt-again))
+  (let [vs (vec-new)]
+    (pushed vs)
+    (pushed-in-loop vs)
+    (println (sum (vec-get vs 0)))
+    (println (sum (vec-get vs 1)))
+    (println (sum (vec-get vs 3))))
+  0)

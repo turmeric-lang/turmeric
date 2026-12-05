@@ -3204,7 +3204,8 @@ Each phase lands with a leak-checked fixture for what it frees and an
        callers leak, but none is freed under a lender. Still open, leaking
        as before (none a use-after-free): the same rebuild over a let-local
        rather than a parameter, `(match t (Cons v r) (Cons v (Nil)) ...)`; a
-       let-local handed to a rebuild call, `(app t (mk 1))`; a mixed arm that takes one
+       let-local handed to a rebuild call, `(app t (mk 1))` (since taken
+       bound, pushed, handed back and lent -- below); a mixed arm that takes one
        field out and rebuilds over another; a rebuild function passed as a
        value, or one in a mutually recursive pair; and a `^mut`
        accumulator. Fixtures `owned-deep-sum-rebuild-param` (leak-checked)
@@ -3335,6 +3336,112 @@ Each phase lands with a leak-checked fixture for what it frees and an
        was handed (`ovx_renewed`). A binder of the value's own `match` is
        no ancestor of it (`ovx_inner`), and a `^mut` local's patched `set!`
        reads its old value only there, before any later call (2026-12-05).
+
+       *A part of a local, rebuilt* (2026-12-05). `(let [t (mk 3) u (tl t)
+       w (app u (mk 2))] (sum w))` leaked `w`'s nodes, as did a part of a
+       part, `x (tl u)`, and the value rebuilt again, `z (app w (mk 1))`.
+       `t`'s scope walk leaves `u` alone (`ov_part_walk_drop`), so the
+       rebuild may take it over, but the base own pass read `u` as no owner
+       -- a local bound to a call -- and the callee freed none of its nodes;
+       and the exclusivity check read `t`'s walk-but-for-`u` at scope exit
+       as a read of `t` after the call. A part call whose value its `let`
+       local owns alone is now an owner to the own pass (`owned_part_owner`),
+       and a walk that keeps what the call took -- `u`, or a local rebuilt
+       from it through a chain of rebuild calls -- is no read of it
+       (`ovx_keep_covers`). The same holds for the rebuild pushed,
+       `(vec-push! vs (app u (mk 2)))`, also on each turn of a loop whose
+       body binds `t` afresh: a binding inside the loop body is renewed on
+       each turn, not read by the next one (`ovx_renewed`, which took only a
+       `set!` before). Handed back as the function's value, `(let [t (mk
+       3)] (app t (mk 2)))` or `(app u (mk 2))` over a part, the function
+       was no fresh source and its callers leaked what it built: the strict
+       freshness walk now takes a rebuild call whose other deep-sum
+       arguments are locals of a `let` the value is in, each at a rebuild
+       slot and only lent by the rest of that `let` (`ov_ds_let_lent_else`).
+       Fixtures `owned-deep-sum-part-local-rebuilt` and
+       `owned-deep-sum-rebuild-local-value` (leak-checked).
+
+       *A rebuild over a local lent straight to a reader* (2026-12-05).
+       `(let [t (mk 3)] (sum (app t (mk 2))))` leaked the list `app` built:
+       a fresh argument lent to a reading callee is bound for the call and
+       freed after it, but a rebuild call over a local was no fresh value.
+       One whose deep-sum arguments are each fresh or a local the scope owns
+       whole -- bound fresh, or a part of one (`ov_rb_temp_ok`) -- is now
+       hoisted the same way (`owned_rb_temp`). Once every function is
+       elaborated, `ov_rbo_scan` asks the exclusivity question of each: where
+       something read after the call still points into the local -- a
+       `match` binder of it, a lambda over it -- the free is dropped (the
+       defer's body made `nil`) and the value leaks, as before, while the
+       callee, told the same by `owned_not_exclusive`, frees nothing.
+
+       *A use-after-free in a loop* (2026-12-05). `(let [t (mk 3)] (while ..
+       (sum (app t (mk 2)))))` released `t`'s nodes on the first turn and
+       read them on the second: the exclusivity check walks a `while` body
+       twice, but met the call again on the second pass as the call itself,
+       not as a read of its argument. The argument is a read there now,
+       unless the turn bound or renewed it before the call; the callee frees
+       nothing and the value leaks. (A move of such a local into an owner
+       in a loop was already TUR-E0005.) Fixtures
+       `owned-deep-sum-rebuild-lent-temp` (leak-checked),
+       `owned-deep-sum-rebuild-lent-viewed` and
+       `owned-deep-sum-rebuild-arg-in-loop` (leak-checked, `known-leak`).
+
+       *A field an arm keeps on some paths only* (2026-12-05). A filter,
+       `(Cons v r) (if (> (vec-get v 0) 1) (Cons v (keep r)) (keep r))`,
+       leaked the container of every node it dropped: the arm's prologue
+       frees only the fields the arm never names, and this one names `v` on
+       one path. Each such field is now freed per path, in front of every
+       leaf of the arm's value that does not name it
+       (`ov_rb_drop_leaves`), under the same `(tur-owned-param-own p)`
+       guard. The walk goes down `if`, `match`, `do` and `let`; what lies
+       above a leaf may only lend the field -- an `if` test, a `do`
+       statement, a `match` scrutinee or a `let` binding of a number read
+       out of it -- and a `defer` that names it blocks the free. A take-while
+       (the rest dropped with the node), an accumulating partition and a
+       tree filter take the same frees, and so does a recursive call bound
+       by a `let` before the test, `(let [rest (keep r)] (if .. (Cons v
+       rest) rest))` -- once the exclusivity check stopped reading the
+       guard as a read of the parameter after that call: `(tur-owned-param-own
+       p)` folds to a constant and reads nothing (`ovx_is_own_guard`). Fixture
+       `owned-deep-sum-rebuild-filter` (leak-checked). Still open, leaking
+       as before: a test that hands the field to a callee that keeps it, and
+       a `let` alias of the field. (A parameter lent to such a call, `(defn g
+       [t : L] (sum (app t (mk 2))))`, is the lend described above: the
+       caller walks `t`, and the nodes `app` builds leak.)
+
+       *Handed out through a hoisted constructor* (2026-12-05). In a unit
+       that declares an effect, a constructor's call arguments are bound
+       out ahead of it, `(let [__ctlhoist_N (vec-of 9)] (Cons __ctlhoist_N
+       t))`, but a plain local argument stays in place. The per-arm
+       hand-off (`ov_hand_leaves`) and the early-return one
+       (`ov_ret_hands`) read only the hoisted bindings there, so `t` was
+       never seen handed out: `(if d (Cons (vec-of 9) t) (Nil))` leaked `t`
+       on the `(Nil)` arm, and `(when d (return (Cons (vec-of 9) t)))` on
+       the fall-through. Both now read each argument of the constructor,
+       the hoisted value for one bound ahead (`ov_unhoist_arg`), when each
+       hoisted binding is exactly one argument (`ov_hoist_args_cover`).
+       Fixture `owned-deep-sum-handed-out-under-hoist` (leak-checked); the
+       effect sweep of round 113's fixtures is clean with it.
+
+       *A parameter taken apart off the top of the body* (2026-12-05). The
+       frees of a rebuild parameter went in front of the arms of one `match`
+       on it, and only when that match was the body's whole value. A zip or
+       a merge takes its second list apart in an arm of the first's match,
+       `(Cons v r) (match b (Nil) .. (Cons w s) ..)`, and a take-n under an
+       `if`, `(if (<= n 0) (Nil) (match l ..))`: their callers handed them
+       owners, and the nodes they took apart leaked (and take-n's whole list
+       when n was 0). `ov_rb_spine` now follows the paths of the body's value
+       -- a `do`'s value, a `let`'s body, both arms of an `if`, each arm of a
+       match on something else -- to every `match` on the parameter, each
+       taking the per-arm frees (`ov_rb_match_frees`), and to each leaf that
+       never names it, which starts by walking it out under the same guard.
+       On the way the parameter may only be lent: each mention an argument
+       of a static call to a `^borrow` parameter whose value is a number,
+       `(let [n (len l)] (if (< n 2) (Nil) (match l ..)))` (a unique sum's
+       base checker already makes any earlier use a borrow). A leaf that
+       names it hands it on; one that only lends it to a call there still
+       leaks it, as before. Fixture `owned-deep-sum-rebuild-spine`
+       (leak-checked).
 
      - **A `^mut` deep sum local** (2026-12-05). `(let [^mut acc (Nil)]
        (while .. (set! acc (Cons (vec-of i) acc))) (sum acc))` never freed

@@ -1,0 +1,2 @@
+docs/upcoming/owned-containers-plan.md
+P5 rebuild arguments: a local bound outside a loop, handed to a rebuild call on each turn, is not the callee's alone, so the callee frees nothing and the lent temporary is not freed.

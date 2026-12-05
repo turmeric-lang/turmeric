@@ -1,0 +1,2 @@
+docs/upcoming/owned-containers-plan.md
+P5 lent rebuild temporaries: a view of the local read after the call, or a lambda over it -- the temporary is not freed and the callee frees nothing.

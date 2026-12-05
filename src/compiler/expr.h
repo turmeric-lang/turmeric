@@ -2261,6 +2261,18 @@ struct Expr {
      * handed, or the owner frees containers a view reads
      * (elab_owned_check_rebuild_owners refuses it then). */
     bool     owned_rb_owner;
+    /* owned-containers-plan P5: this call hands back a part of a deep sum
+     * local its `let` walks but for that value -- `(let [t (mk 3) u (tl t)]
+     * ...)` (ov_part_walk_drop): the value is its own local's alone, so the
+     * base own pass reads it as an owner, and a rebuild call handed it frees
+     * the nodes it takes apart. */
+    bool     owned_part_owner;
+    /* owned-containers-plan P5: this rebuild call over a local the scope
+     * owns whole, lent straight to a reading callee, `(sum (app t (mk 2)))`,
+     * is hoisted and freed after that call -- unless something read after it
+     * still points into the local, which elab_owned_check_rebuild_owners
+     * asks once every function is elaborated (the free is dropped then). */
+    bool     owned_rb_temp;
     union {
         bool         b;
         int64_t      i;

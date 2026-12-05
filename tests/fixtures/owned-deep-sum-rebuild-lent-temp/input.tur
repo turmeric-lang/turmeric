@@ -1,0 +1,98 @@
+;;; owned-deep-sum-rebuild-lent-temp -- a rebuild call over a deep sum local
+;;; the scope owns whole, handed straight to a function that only reads it,
+;;; `(sum (app t (mk 2)))`: the value is bound for the call and walked out
+;;; after it, as a fresh argument is.  Over a local bound fresh, over a part
+;;; of one, beside a fresh argument, two at once, on one arm of an `if`,
+;;; after a read of the local, and in a loop whose body binds the local
+;;; afresh.  Run under ASan's leak check.
+;; owned-containers-plan P5 (round 114)
+(defdata L (Nil) (Cons (Vec int) L))
+(defdata T (Leaf) (Node T (Vec int) T))
+
+(defn mk [n : int] : L
+  (if (= n 0) (Nil) (Cons (vec-of n) (mk (- n 1)))))
+
+(defn sum [^borrow l : L] : int
+  (match l
+    (Nil) 0
+    (Cons v r) (+ (vec-get v 0) (sum r))))
+
+(defn app [a : L b : L] : L
+  (match a
+    (Nil) b
+    (Cons v r) (Cons v (app r b))))
+
+(defn tl [l : L] : L
+  (match l
+    (Cons v r) r
+    (Nil) (Nil)))
+
+(defn ins [t : T k : int] : T
+  (match t
+    (Leaf) (Node (Leaf) (vec-of k) (Leaf))
+    (Node l v r) (if (< k (vec-get v 0)) (Node (ins l k) v r) (Node l v (ins r k)))))
+
+(defn tsum [^borrow t : T] : int
+  (match t
+    (Leaf) 0
+    (Node l v r) (+ (tsum l) (+ (vec-get v 0) (tsum r)))))
+
+(defn emp [^borrow l : L] : bool
+  (match l
+    (Nil) true
+    (Cons v r) false))
+
+(defn tw [^borrow a : L ^borrow b : L] : int
+  (+ (sum a) (sum b)))
+
+;; over a local bound fresh
+(defn over-local [] : int
+  (let [t (mk 3)]
+    (sum (app t (mk 2)))))
+
+;; ...over a part of one
+(defn over-part [] : int
+  (let [t (mk 3)
+        u (tl t)]
+    (sum (app u (mk 2)))))
+
+;; ...beside a fresh argument of the same call
+(defn beside-fresh [] : int
+  (let [t (mk 3)]
+    (+ (sum (app t (mk 2))) (sum (mk 1)))))
+
+;; two at once, to a callee that reads both
+(defn two [] : int
+  (let [t (mk 3)
+        s (mk 2)]
+    (tw (app t (mk 2)) (app s (mk 1)))))
+
+;; on one arm of an `if`, the local read in the test
+(defn on-arm [] : int
+  (let [t (mk 3)]
+    (if (emp t) 0 (sum (app t (mk 2))))))
+
+;; a tree, inserted into and read
+(defn tree [] : int
+  (let [t (ins (Leaf) 5)]
+    (tsum (ins t 3))))
+
+;; in a loop whose body binds the local afresh
+(defn in-loop [] : int
+  (let [^mut i   0
+        ^mut acc 0]
+    (while (< i 3)
+      (let [t (mk 3)]
+        (set! acc (+ acc (sum (app t (mk i))))))
+      (set! i (+ i 1)))
+    acc))
+
+(defn main [] : int
+  (println (over-local))
+  (println (over-part))
+  (println (beside-fresh))
+  (println (two))
+  (println (on-arm))
+  (println (tree))
+  (println (in-loop))
+  0)

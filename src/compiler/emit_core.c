@@ -10961,6 +10961,9 @@ static bool own_expr(const Expr *e) {
     if (e && e->owned_not_exclusive) return false;
     e = own_peel(e);
     if (!e || e->owned_not_exclusive) return false;
+    /* owned-containers-plan P5: a part call whose value its `let` local owns
+     * alone -- the scope walks the root but for it (ov_part_walk_drop). */
+    if (e->kind == EX_CALL && e->owned_part_owner) return true;
     switch (e->kind) {
         case EX_VAR: {
             const Binding *b = e->as.var.binding;

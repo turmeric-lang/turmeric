@@ -1,0 +1,112 @@
+;;; owned-deep-sum-rebuild-filter -- a rebuild function that keeps a node's
+;;; container on some paths only (a filter, a take-while, a partition) frees
+;;; it on the others: each arm's leaf that never names the field walks it out
+;;; when the caller handed the node over.  The test may read the field -- a
+;;; number out of it, as an `if` or `cond` test, a `match` scrutinee, a `let`
+;;; binding or a printed statement -- since a read only lends it -- and the
+;;; recursive call may be bound before the test.  Run under ASan's leak
+;;; check.
+;; owned-containers-plan P5 (round 114)
+(defdata L (Nil) (Cons (Vec int) L))
+(defdata T (Leaf) (Node T (Vec int) T))
+
+(defn mk [n : int] : L
+  (if (= n 0) (Nil) (Cons (vec-of n) (mk (- n 1)))))
+
+(defn sum [^borrow l : L] : int
+  (match l
+    (Nil) 0
+    (Cons v r) (+ (vec-get v 0) (sum r))))
+
+(defn ins [t : T k : int] : T
+  (match t
+    (Leaf) (Node (Leaf) (vec-of k) (Leaf))
+    (Node l v r) (if (< k (vec-get v 0))
+                   (Node (ins l k) v r)
+                   (Node l v (ins r k)))))
+
+(defn tsum [^borrow t : T] : int
+  (match t
+    (Leaf) 0
+    (Node l v r) (+ (tsum l) (+ (vec-get v 0) (tsum r)))))
+
+;; Keep the nodes over 1: the dropped node's container is freed.
+(defn keep-big [l : L] : L
+  (match l
+    (Nil) (Nil)
+    (Cons v r) (if (> (vec-get v 0) 1) (Cons v (keep-big r)) (keep-big r))))
+
+;; Take while over 2: the first small node and the rest go together.
+(defn take-big [l : L] : L
+  (match l
+    (Nil) (Nil)
+    (Cons v r) (if (> (vec-get v 0) 2) (Cons v (take-big r)) (Nil))))
+
+;; An accumulating partition.
+(defn part-big [l : L acc : L] : L
+  (match l
+    (Nil) acc
+    (Cons v r) (if (> (vec-get v 0) 2) (part-big r (Cons v acc)) (part-big r acc))))
+
+;; A tree filter: a small node drops its container and its left subtree.
+(defn tfilt [t : T k : int] : T
+  (match t
+    (Leaf) (Leaf)
+    (Node l v r) (if (< (vec-get v 0) k)
+                   (tfilt r k)
+                   (Node (tfilt l k) v (tfilt r k)))))
+
+;; The test as a match on the number read out of the container.
+(defn keep-m [l : L] : L
+  (match l
+    (Nil) (Nil)
+    (Cons v r) (match (vec-get v 0)
+                 1 (keep-m r)
+                 _ (Cons v (keep-m r)))))
+
+;; ... as a let binding of the number.
+(defn keep-l [l : L] : L
+  (match l
+    (Nil) (Nil)
+    (Cons v r) (let [k (vec-get v 0)]
+                 (if (> k 1) (Cons v (keep-l r)) (keep-l r)))))
+
+;; ... after a statement that prints it.
+(defn keep-d [l : L] : L
+  (match l
+    (Nil) (Nil)
+    (Cons v r) (do (println (vec-get v 0))
+                   (if (> (vec-get v 0) 2) (Cons v (keep-d r)) (keep-d r)))))
+
+;; ... as the tests of a cond.
+(defn keep-c [l : L] : L
+  (match l
+    (Nil) (Nil)
+    (Cons v r) (cond (= (vec-get v 0) 1) (keep-c r)
+                     (= (vec-get v 0) 3) (keep-c r)
+                     :else (Cons v (keep-c r)))))
+
+;; ... with the recursive call bound first.
+(defn keep-w [l : L] : L
+  (match l
+    (Nil) (Nil)
+    (Cons v r) (let [rest (keep-w r)]
+                 (if (> (vec-get v 0) 1) (Cons v rest) rest))))
+
+(defn main [] : int
+  (let [t (mk 3)]
+    (println (sum (keep-big t))))                 ; 3+2 = 5
+  (println (sum (take-big (mk 5))))               ; 5+4+3 = 12
+  (let [t (mk 5)]
+    (println (sum (part-big t (Nil)))))           ; 12
+  (let [t (ins (ins (ins (Leaf) 5) 2) 8)]
+    (println (tsum (tfilt t 4))))                 ; 5+8 = 13
+  (println (sum (keep-m (mk 4))))                 ; 4+3+2 = 9
+  (println (sum (keep-l (mk 4))))                 ; 9
+  (println (sum (keep-d (mk 4))))                 ; 4 3 2 1, then 7
+  (println (sum (keep-c (mk 4))))                 ; 4+2 = 6
+  (println (sum (keep-w (mk 4))))                 ; 9
+  (let [vs (vec-new)]
+    (vec-push! vs (keep-big (mk 4)))
+    (println (sum (vec-get vs 0))))               ; 9
+  0)
