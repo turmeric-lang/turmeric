@@ -1697,6 +1697,37 @@ static bool esc_alias_names_b(const EscAlias *a, const Expr *x) {
     bool is_fn = false;
     return esc_alias_field_read(a, x, &is_fn) && is_fn;
 }
+static bool esc_join_held_only(const Expr *x, const Binding *b);
+/* fn-param-boxed-into-local-holder-kept: a match whose scrutinee is a struct
+ * alias by name (a single-constructor sum holding `b` in a closure field,
+ * `(let [p (Hd 3 f)] (match p (Hd n h) (h n)))`).  Each binder of a closure
+ * field is registered as a closure alias, a binder of the whole value as a
+ * struct alias; true when every one fit.  Any other binder cannot hold `b`:
+ * the alias was registered only for `b` in a closure field. */
+static bool esc_match_destructures_alias(EscAlias *a, const Expr *m) {
+    const Expr *sc = m->as.match_.scrutinee;
+    while (sc && sc->kind == EX_ASCRIBE) sc = sc->as.ascribe_.inner;
+    if (!sc || sc->kind != EX_VAR || !esc_alias_is_st(a, sc->as.var.binding))
+        return false;
+    const Binding *sb = sc->as.var.binding;
+    for (uint32_t i = 0; i < m->as.match_.n_arms; i++) {
+        const MatchArm *arm = &m->as.match_.arms[i];
+        for (uint32_t bi = 0; bi < arm->pattern.n_bindings; bi++) {
+            const Binding *pb = arm->pattern.bindings ? arm->pattern.bindings[bi] : NULL;
+            if (!pb) continue;
+            if (arm->pattern.is_var || (pb->type.kind == TY_ADT &&
+                                        sb->type.kind == TY_ADT &&
+                                        pb->type.as.adt_.def == sb->type.as.adt_.def)) {
+                if (a->n_st >= ESC_MAX_ALIAS) return false;
+                a->st[a->n_st++] = pb;
+            } else if (pb->type.kind == TY_FN || pb->is_fat || pb->is_poly_fn) {
+                if (a->n_cl >= ESC_MAX_ALIAS) return false;
+                a->cl[a->n_cl++] = pb;
+            }
+        }
+    }
+    return true;
+}
 /* A `let` binding whose init puts `b` into a by-value struct's closure
  * fields: register the binding as a struct alias and push the constructor's
  * OTHER arguments (true), or leave it to the ordinary walk (false). */
@@ -1755,9 +1786,14 @@ static bool esc_alias_struct_init(EscAlias *a, const Binding *lb, const Expr *in
     const CtorDef *ctor = c->as.call_.ctor;
     if (def->ctors[0] != ctor || c->as.call_.n_args != ctor->n_fields)
         return false;
+    /* fn-param-boxed-into-local-holder-kept: a join whose leaves box `b`,
+     * `(H 1 (if c f a2))`, puts `b` in the field the way `(H 1 f)` does --
+     * the struct owns the join's box and its drop frees that box alone. */
     bool any = false;
     for (uint32_t i = 0; i < ctor->n_fields; i++) {
-        if (ctor->fields[i].kind == TY_FN && esc_alias_names_b(a, c->as.call_.args[i])) {
+        if (ctor->fields[i].kind == TY_FN &&
+            (esc_alias_names_b(a, c->as.call_.args[i]) ||
+             (a->b && esc_join_held_only(c->as.call_.args[i], a->b)))) {
             any = true;
             break;
         }
@@ -1766,7 +1802,9 @@ static bool esc_alias_struct_init(EscAlias *a, const Binding *lb, const Expr *in
     a->st[a->n_st++] = lb;
     for (uint32_t i = 0; i < ctor->n_fields; i++) {
         const Expr *arg = c->as.call_.args[i];
-        if (ctor->fields[i].kind == TY_FN && esc_alias_names_b(a, arg)) continue;
+        if (ctor->fields[i].kind == TY_FN &&
+            (esc_alias_names_b(a, arg) || (a->b && esc_join_held_only(arg, a->b))))
+            continue;
         if (!arg) continue;
         if ((size_t)*spp >= *capp) {
             *capp *= 2;
@@ -1900,6 +1938,163 @@ static bool esc_join_init_escapes(const Expr *x, const Binding *b,
             if (esc_join_leaf_boxes(x, b)) return false;
             return binding_escapes_impl_x(x, b, allow_box_accessors, NULL, allow_any_cast);
     }
+}
+
+/* fn-param-boxed-into-local-holder-kept: is `x` a fn join (if / match / do /
+ * let tails) one of whose leaves is a box of `b` -- none of them `b` itself
+ * or a box that owns the env it wraps (a consumed parameter's)?  Every leaf
+ * the join builds is the holder's own (sum_payload_join_owned,
+ * fnfield_closure_owned), and its drop frees that box alone. */
+static bool esc_join_boxes_b(const Expr *x, const Binding *b, int depth, bool *hit) {
+    while (x && x->kind == EX_ASCRIBE) x = x->as.ascribe_.inner;
+    if (!x) return true;
+    if (depth > 64) return false;
+    switch (x->kind) {
+        case EX_DO:
+            return x->as.do_.n == 0 ||
+                   esc_join_boxes_b(x->as.do_.items[x->as.do_.n - 1], b, depth + 1, hit);
+        case EX_LET:
+        case EX_LETREC:
+            return esc_join_boxes_b(x->as.let_.body, b, depth + 1, hit);
+        case EX_IF:
+            return esc_join_boxes_b(x->as.if_.then_, b, depth + 1, hit) &&
+                   esc_join_boxes_b(x->as.if_.else_or_null, b, depth + 1, hit);
+        case EX_MATCH:
+            for (uint32_t i = 0; i < x->as.match_.n_arms; i++)
+                if (!esc_join_boxes_b(x->as.match_.arms[i].body, b, depth + 1, hit))
+                    return false;
+            return true;
+        default:
+            if (x->kind == EX_VAR && x->as.var.binding == b) return false;
+            if (esc_join_leaf_boxes(x, b)) {
+                if (x->kind == EX_POLY_TO_FAT && x->as.poly_to_fat_.owns_env) return false;
+                *hit = true;
+            }
+            return true;
+    }
+}
+static bool esc_join_holds_b(const Expr *x, const Binding *b) {
+    while (x && x->kind == EX_ASCRIBE) x = x->as.ascribe_.inner;
+    if (!x || !b) return false;
+    if (x->kind != EX_IF && x->kind != EX_MATCH && x->kind != EX_DO && x->kind != EX_LET)
+        return false;
+    if (x->type.kind != TY_FN || !x->type.as.fn.boxed) return false;
+    bool hit = false;
+    return esc_join_boxes_b(x, b, 0, &hit) && hit;
+}
+/* ...and `b` reaches the holder through the join's leaves and nowhere else. */
+static bool esc_join_held_only(const Expr *x, const Binding *b) {
+    if (!esc_join_holds_b(x, b)) return false;
+    EscFlags s = esc_flags_enter(NULL);
+    bool esc = esc_join_init_escapes(x, b, false, false, 0);
+    esc_flags_leave(s);
+    return !esc;
+}
+
+static bool esc_binder_is_plain_scalar(const Binding *pb) {
+    switch (pb->type.kind) {
+        case TY_NIL: case TY_BOOL: case TY_INT: case TY_FLOAT: case TY_CSTR: case TY_SYM:
+        case TY_INT8: case TY_INT16: case TY_INT32: case TY_INT64:
+        case TY_UINT8: case TY_UINT16: case TY_UINT32: case TY_UINT64:
+        case TY_FLOAT32: case TY_FLOAT64:
+            return true;
+        default:
+            return false;
+    }
+}
+
+/* Does every arm only invoke what it binds?  An arm that binds the whole
+ * value (a bare variable pattern) answers no. */
+bool sum_wrapped_arms_only_invoke(const MatchArm *arms, uint32_t n_arms) {
+    if (!arms || n_arms == 0) return false;
+    EscFlags s = esc_flags_enter(NULL);
+    bool ok = true;
+    for (uint32_t ai = 0; ok && ai < n_arms; ai++) {
+        const MatchArm *arm = &arms[ai];
+        if (arm->pattern.is_var) { ok = false; break; }
+        for (uint32_t bi = 0; bi < arm->pattern.n_bindings; bi++) {
+            const Binding *pb = arm->pattern.bindings ? arm->pattern.bindings[bi] : NULL;
+            /* A plain scalar binder (`n` in `(Hd n h)`) cannot carry the box. */
+            if (!pb || esc_binder_is_plain_scalar(pb)) continue;
+            if (closure_binding_escapes(arm->body, pb) ||
+                (arm->guard && closure_binding_escapes(arm->guard, pb))) {
+                ok = false;
+                break;
+            }
+        }
+    }
+    esc_flags_leave(s);
+    return ok;
+}
+
+/* fn-param-boxed-into-local-holder-kept: is every use of the sum local `lb`
+ * in `x` the scrutinee of a match whose arms only invoke what they bind?
+ * A capture, an inline-C block or any other mention answers no. */
+typedef struct { const Binding *lb; bool bad; } SumLocalUses;
+static bool sum_local_uses_visit(const Expr *x, void *ud) {
+    SumLocalUses *u = (SumLocalUses *)ud;
+    if (!x || u->bad) return u->bad;
+    switch (x->kind) {
+        case EX_VAR:
+            if (x->as.var.binding == u->lb) u->bad = true;
+            return u->bad;
+        case EX_CLOSURE:
+            if (x->as.closure_.closure)
+                for (uint32_t i = 0; i < x->as.closure_.closure->n_captures; i++)
+                    if (x->as.closure_.closure->captures[i] == u->lb) u->bad = true;
+            return u->bad;
+        case EX_FN_DEF:
+            if (x->as.fn_def_.fn && x->as.fn_def_.fn->closure)
+                for (uint32_t i = 0; i < x->as.fn_def_.fn->closure->n_captures; i++)
+                    if (x->as.fn_def_.fn->closure->captures[i] == u->lb) u->bad = true;
+            return u->bad;
+        case EX_DEFER:
+            for (uint8_t i = 0; i < x->as.defer_.n_captures; i++)
+                if (x->as.defer_.captures[i] == u->lb) u->bad = true;
+            if (u->bad) return true;
+            break;
+        case EX_INLINE_C:
+            u->bad = true;
+            return true;
+        case EX_MATCH: {
+            const Expr *sc = x->as.match_.scrutinee;
+            while (sc && sc->kind == EX_ASCRIBE) sc = sc->as.ascribe_.inner;
+            if (sc && sc->kind == EX_VAR && sc->as.var.binding == u->lb) {
+                if (!sum_wrapped_arms_only_invoke(x->as.match_.arms, x->as.match_.n_arms)) {
+                    u->bad = true;
+                    return true;
+                }
+                for (uint32_t i = 0; i < x->as.match_.n_arms; i++)
+                    if (sum_local_uses_visit(x->as.match_.arms[i].guard, ud) ||
+                        sum_local_uses_visit(x->as.match_.arms[i].body, ud))
+                        return true;
+                return false;
+            }
+            break;
+        }
+        default:
+            break;
+    }
+    return cps_visit_children(x, sum_local_uses_visit, ud) || u->bad;
+}
+bool sum_local_only_matched(const Expr *x, const Binding *lb) {
+    if (!x) return true;
+    SumLocalUses u = { lb, false };
+    return !sum_local_uses_visit(x, &u) && !u.bad;
+}
+
+/* A sum constructor call over a join holding `b` (esc_join_held_only) in one
+ * or more argument positions, `(Some (if c f a2))`: true, with each such
+ * argument noted in `skip` (bit i) when one is. */
+static bool esc_sum_ctor_join_args(const Expr *c, const Binding *b, uint32_t *skip) {
+    while (c && c->kind == EX_ASCRIBE) c = c->as.ascribe_.inner;
+    *skip = 0;
+    if (!c || c->kind != EX_CALL || !c->as.call_.ctor || c->as.call_.fn_expr ||
+        c->as.call_.dict_arg || !b)
+        return false;
+    for (uint32_t i = 0; i < c->as.call_.n_args && i < 32; i++)
+        if (esc_join_held_only(c->as.call_.args[i], b)) *skip |= 1u << i;
+    return *skip != 0;
 }
 
 /* Is let binding `i` of `let` a fn join (a boxed fn value built by an `if` /
@@ -2296,6 +2491,27 @@ static bool binding_escapes_impl_x(const Expr *e, const Binding *b,
                         }
                         continue;
                     }
+                    /* fn-param-boxed-into-local-holder-kept: a sum local
+                     * over a join holding `b`, `(let [o (Some (if c f a2))]
+                     * ...)`, only ever matched by arms that only invoke what
+                     * they bind: the sum owns the join's box and dies with
+                     * the let, so `b` is not kept through it. */
+                    uint32_t jskip = 0;
+                    if (aliasing && cur->kind == EX_LET && lb && lb != b && !lb->is_mut &&
+                        esc_sum_ctor_join_args(init, b, &jskip) &&
+                        sum_local_only_matched(cur->as.let_.body, lb)) {
+                        bool later_ok = true;
+                        for (uint32_t k = i + 1; later_ok && k < cur->as.let_.n; k++)
+                            later_ok = sum_local_only_matched(cur->as.let_.bindings[k].init, lb);
+                        if (later_ok) {
+                            const Expr *ci = init;
+                            while (ci && ci->kind == EX_ASCRIBE) ci = ci->as.ascribe_.inner;
+                            for (uint32_t ai = 0; ai < ci->as.call_.n_args; ai++)
+                                if (!(ai < 32 && (jskip & (1u << ai))))
+                                    ESC_PUSH(ci->as.call_.args[ai]);
+                            continue;
+                        }
+                    }
                     /* EscAlias: a struct built around `b`, or a closure field
                      * read out of one.  Registered in binding order, before
                      * the body is walked. */
@@ -2588,20 +2804,53 @@ static bool binding_escapes_impl_x(const Expr *e, const Binding *b,
             case EX_FN_TO_FAT:
                 ESC_PUSH(cur->as.fn_to_fat_.inner);
                 break;
-            case EX_POLY_TO_FAT:
+            case EX_POLY_TO_FAT: {
+                /* fn-param-boxed-into-local-holder-kept: a box proven dead
+                 * when its scope ends (stack_ok: every reader only invokes
+                 * it, nothing stores or returns it) holds `b` no longer than
+                 * that, so a bare `b` boxed there is not kept.  Not a box
+                 * that owns the env it wraps (a consumed parameter's). */
+                const Expr *pin = cur->as.poly_to_fat_.inner;
+                while (pin && pin->kind == EX_ASCRIBE) pin = pin->as.ascribe_.inner;
+                if (aliasing && cur->as.poly_to_fat_.stack_ok &&
+                    !cur->as.poly_to_fat_.owns_env && pin && pin->kind == EX_VAR &&
+                    pin->as.var.binding == b)
+                    break;
                 ESC_PUSH(cur->as.poly_to_fat_.inner);
                 break;
+            }
             case EX_POLY_WRAP:
                 ESC_PUSH(cur->as.poly_wrap_.inner);
                 break;
-            case EX_MATCH:
-                if (!(g_esc_copying_match_ok && match_copies_out_of_b(cur, b)))
+            case EX_MATCH: {
+                /* fn-param-boxed-into-local-holder-kept: `(match (Some (if c
+                 * f a2)) (Some h) (h 10) ..)` -- the scrutinee is the join
+                 * box's only holder, and every arm only invokes it. */
+                uint32_t jskip = 0;
+                if (aliasing &&
+                    esc_sum_ctor_join_args(cur->as.match_.scrutinee, b, &jskip) &&
+                    sum_wrapped_arms_only_invoke(cur->as.match_.arms,
+                                                 cur->as.match_.n_arms)) {
+                    const Expr *ci = cur->as.match_.scrutinee;
+                    while (ci && ci->kind == EX_ASCRIBE) ci = ci->as.ascribe_.inner;
+                    for (uint32_t ai = 0; ai < ci->as.call_.n_args; ai++)
+                        if (!(ai < 32 && (jskip & (1u << ai))))
+                            ESC_PUSH(ci->as.call_.args[ai]);
+                } else if (aliasing && al.b && al.n_st > 0 &&
+                           esc_match_destructures_alias(&al, cur)) {
+                    /* fn-param-boxed-into-local-holder-kept: destructuring a
+                     * struct alias, `(match p (Hd n h) (h n))`, reads its
+                     * fields -- each closure binder is another name for the
+                     * field, as `(.h p)` is (esc_match_destructures_alias
+                     * registered them). */
+                } else if (!(g_esc_copying_match_ok && match_copies_out_of_b(cur, b)))
                     ESC_PUSH(cur->as.match_.scrutinee);
                 for (uint32_t i = 0; i < cur->as.match_.n_arms; i++) {
                     ESC_PUSH(cur->as.match_.arms[i].guard);
                     ESC_PUSH(cur->as.match_.arms[i].body);
                 }
                 break;
+            }
             case EX_ASCRIBE:
                 ESC_PUSH(cur->as.ascribe_.inner);
                 break;

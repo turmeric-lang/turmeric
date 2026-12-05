@@ -5686,7 +5686,21 @@ Expr *elab_let(Elab *e, const Form *call) {
             bool escapes = closure_binding_escapes(body, lb);
             for (uint32_t k = r + 1; !escapes && k < n_binds; k++)
                 if (binds[k].init) escapes = closure_binding_escapes(binds[k].init, lb);
-            if (!escapes) mark_invoked_passthrough_boxes_stack(init);
+            if (!escapes) {
+                mark_invoked_passthrough_boxes_stack(init);
+                continue;
+            }
+            /* fn-param-boxed-into-local-holder-kept: the local holds a sum
+             * the call builds around the box, `(let [o (Some f)] (match o
+             * (Some h) (h 10) (None) 0))` -- dead when the let ends if the
+             * local is only ever matched by arms that only invoke what they
+             * bind. */
+            if (n_binds - r - 1 <= 16) {
+                Expr *later[16];
+                uint32_t nl = 0;
+                for (uint32_t k = r + 1; k < n_binds; k++) later[nl++] = binds[k].init;
+                mark_sum_local_boxes_stack(init, body, lb, later, nl);
+            }
         }
 
         /* EXG4-1/EXG4-4: ownership transfer through let-tail position.
@@ -8623,12 +8637,6 @@ Expr *elab_set(Elab *e, const Form *call) {
         return out;
     }
 
-    /* owned-containers-plan P6: a global that holds a container would leak
-     * the one a `set!` replaces; the flag refuses it (TUR-E0722), and goes
-     * on elaborating so every such `set!` is reported. */
-    if (g_opt_owned_containers)
-        (void)elab_owned_check_container_global_set(b, call->span);
-
     /* owned-containers-plan P6: a `set!` of a place (a `^mut` global that
      * owns the closure it holds) drops the value it overwrites, deferred
      * while a call through the place runs. */
@@ -8752,7 +8760,7 @@ Expr *elab_set(Elab *e, const Form *call) {
     if (g_opt_owned_containers && b->owned_place_id &&
         !elab_owned_check_place_value(b, value))
         return NULL;
-    /* owned-containers-plan P7, R1: a struct global of deep sums, which
+    /* owned-containers-plan P7, R1: a `^mut` global no place frees, which
      * keeps what it is given and leaks what it lets go of. */
     if (g_opt_owned_containers && !b->owned_place_id && b->is_global &&
         !elab_owned_check_leaky_set_value(b, value))

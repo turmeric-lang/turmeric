@@ -1,0 +1,51 @@
+;; fn-param-boxed-into-local-holder-kept: a `(fn ...)` parameter boxed into a
+;; holder that never leaves the function -- a let-bound `Some` over it (the
+;; box for `Some`'s type-variable slot), the same through a wrapper or written
+;; in place, a join of it in a `Some` written in place, a single-constructor
+;; `defdata` over it taken apart by `match`, and a closure taken out of one by
+;; a one-arm `match` -- does not keep it.  So the box lives on the stack (or
+;; dies with the holder), and a caller that passes a capturing closure frees
+;; that closure after the call.  Before, each shape kept the caller's closure
+;; (24 B a call) and the let-bound ones leaked their box too (32 B).
+;; requires.leak-check runs this under ASan + LeakSanitizer: a box or closure
+;; kept is a leak per turn, and one freed while still held is a use-after-free.
+(defdata Hold (Hd int (fn [int] int)))
+(defn wrap [A] [x : A] : (Option A) (Some x))
+(defn a2 [x : int] : int (* x 2))
+
+;; the let-bound Some: matched once, twice, and through a wrapper
+(defn s-let [f : (fn [int] int)] : int
+  (let [o (Some f)]
+    (match o (Some h) (h 10) (None) 0)))
+(defn s-twice [f : (fn [int] int)] : int
+  (let [o (Some f)
+        n (match o (Some h) (h 1) (None) 0)]
+    (+ n (match o (Some h) (h 2) (None) 0))))
+(defn s-wrap [f : (fn [int] int)] : int
+  (let [o (wrap f)]
+    (match o (Some h) (h 10) (None) 0)))
+;; written in place: the box was already on the stack; now the caller's
+;; closure is freed too
+(defn s-place [f : (fn [int] int)] : int
+  (match (Some f) (Some h) (h 10) (None) 0))
+(defn j-place [c : bool f : (fn [int] int)] : int
+  (match (Some (if c f a2)) (Some h) (h 10) (None) 0))
+;; a defdata holder, its scalar field read beside the closure
+(defn p-adt [f : (fn [int] int)] : int
+  (let [p (Hd 3 f)]
+    (match p (Hd n h) (h n))))
+
+(defn run [i : int n : int acc : int] : int
+  (if (= i n)
+    acc
+    (let [k  i
+          cl (fn [x : int] : int (+ x k))
+          c  (= (mod i 2) 0)]
+      (run (+ i 1) n (+ acc (s-let cl) (s-twice cl) (s-wrap cl) (s-place cl)
+                        (j-place c cl) (p-adt cl))))))
+
+(defn main [] : int
+  (println (run 0 1 0))   ; the even arm alone
+  (println (run 0 2 0))   ; both arms
+  (println (run 0 50 0))
+  0)

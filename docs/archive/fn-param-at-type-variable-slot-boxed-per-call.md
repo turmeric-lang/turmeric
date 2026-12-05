@@ -91,7 +91,7 @@ fixture's own: a `(Vec ...)` it never frees.
 the parameter, `(let [o (Some f)] (match o ...))`, still leaks the box and the
 caller's closure. The sum-wrapped rule asks only about a scrutinee written in
 place. Filed as
-[fn-param-boxed-into-local-holder-kept](../reported/fn-param-boxed-into-local-holder-kept.md).
+[fn-param-boxed-into-local-holder-kept](fn-param-boxed-into-local-holder-kept.md).
 
 ## Fix directions
 

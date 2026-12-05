@@ -1503,7 +1503,12 @@ void elab_fn_tail_carrier_to_fat(Elab *e, Expr *x) {
     bool thin_typed = x->type.kind == TY_FN && !x->type.as.fn.boxed &&
                       !x->type.as.fn.cfnptr;
     if (x->type.kind != TY_PTR_VOID && !thin_typed) return;
-    if (x->kind != EX_DO && x->kind != EX_LET && x->kind != EX_LETREC) return;
+    /* ...and a `match` with one live arm, `(match p (Hd _ h) h)`: its type is
+     * the arm's, a thin `(fn ...)`, while the binder it yields is the field's
+     * fat box (a let bound to it called the box as a code pointer). */
+    if (x->kind != EX_DO && x->kind != EX_LET && x->kind != EX_LETREC &&
+        x->kind != EX_MATCH)
+        return;
     FnJoinScan s;
     memset(&s, 0, sizeof s);
     fn_join_scan(x, &s, 0);
@@ -4666,6 +4671,14 @@ static bool param_only_in_result_ctor(const Expr *x, const Binding *p, int depth
            !(x->kind == EX_VAR && x->as.var.binding == p);
 }
 
+/* emit_core.c: does every arm only invoke what it binds; is every use of a
+ * sum local `lb` the scrutinee of such a match? */
+bool sum_wrapped_arms_only_invoke(const MatchArm *arms, uint32_t n_arms);
+bool sum_local_only_matched(const Expr *x, const Binding *lb);
+
+static void mark_sum_wrapped_init_stack(Expr *s);
+static Expr *sum_ctor_arg_box(Expr *a);
+
 void mark_sum_wrapped_boxes_stack(Expr *scrutinee, const MatchArm *arms,
                                   uint32_t n_arms) {
     Expr *s = scrutinee;
@@ -4673,25 +4686,60 @@ void mark_sum_wrapped_boxes_stack(Expr *scrutinee, const MatchArm *arms,
     if (!s || s->kind != EX_CALL || s->as.call_.dict_arg) return;
     bool any_box = false;
     for (uint32_t a = 0; a < s->as.call_.n_args; a++)
-        if (s->as.call_.args[a] && s->as.call_.args[a]->kind == EX_POLY_TO_FAT)
+        if (s->as.call_.ctor ? sum_ctor_arg_box(s->as.call_.args[a]) != NULL
+                             : (s->as.call_.args[a] &&
+                                s->as.call_.args[a]->kind == EX_POLY_TO_FAT))
             any_box = true;
-    if (!any_box || !arms || n_arms == 0) return;
-    for (uint32_t ai = 0; ai < n_arms; ai++) {
-        const MatchArm *arm = &arms[ai];
-        if (arm->pattern.is_var) return;
-        for (uint32_t bi = 0; bi < arm->pattern.n_bindings; bi++) {
-            const Binding *b = arm->pattern.bindings ? arm->pattern.bindings[bi] : NULL;
-            if (!b) continue;
-            if (closure_binding_escapes(arm->body, b)) return;
-            if (arm->guard && closure_binding_escapes(arm->guard, b)) return;
-        }
+    if (!any_box || !sum_wrapped_arms_only_invoke(arms, n_arms)) return;
+    mark_sum_wrapped_init_stack(s);
+}
+
+/* fn-param-boxed-into-local-holder-kept, the sum local:
+ * `(let [o (Some f)] (match o (Some h) (h 10) (None) 0))`.  The local holds
+ * the sum the call builds; when every use of it is the scrutinee of a match
+ * whose arms only invoke what they bind (sum_local_only_matched), nothing
+ * holds the box once the let is done, as for the scrutinee written in place. */
+void mark_sum_local_boxes_stack(Expr *init, const Expr *body, const Binding *lb,
+                                Expr *const *later_inits, uint32_t n_later) {
+    Expr *s = init;
+    while (s && s->kind == EX_ASCRIBE) s = s->as.ascribe_.inner;
+    if (!s || !lb || !body || s->kind != EX_CALL || s->as.call_.dict_arg || lb->is_mut)
+        return;
+    bool any_box = false;
+    for (uint32_t a = 0; a < s->as.call_.n_args; a++)
+        if (s->as.call_.ctor ? sum_ctor_arg_box(s->as.call_.args[a]) != NULL
+                             : (s->as.call_.args[a] &&
+                                s->as.call_.args[a]->kind == EX_POLY_TO_FAT))
+            any_box = true;
+    if (!any_box) return;
+    if (!sum_local_only_matched(body, lb)) return;
+    for (uint32_t k = 0; k < n_later; k++)
+        if (later_inits[k] && !sum_local_only_matched(later_inits[k], lb)) return;
+    mark_sum_wrapped_init_stack(s);
+}
+
+/* The parameter box an argument is, under the re-typings a constructor's
+ * field slot puts around it (`(Hd 3 f)` casts the box's word to the field's
+ * carrier), or NULL. */
+static Expr *sum_ctor_arg_box(Expr *a) {
+    for (int guard = 0; a && guard < 8; guard++) {
+        if (a->kind == EX_POLY_TO_FAT) return a;
+        if (a->kind == EX_ASCRIBE) a = a->as.ascribe_.inner;
+        else if (a->kind == EX_CAST) a = a->as.cast_.expr;
+        else if (a->kind == EX_REINTERPRET && !a->as.reinterpret_.retain)
+            a = a->as.reinterpret_.expr;
+        else break;
     }
+    return NULL;
+}
+
+static void mark_sum_wrapped_init_stack(Expr *s) {
     if (s->as.call_.ctor) {
         /* `(Some d)` written in place: the constructor puts the box straight
          * into the payload, and nothing else. */
         for (uint32_t i = 0; i < s->as.call_.n_args; i++) {
-            Expr *a = s->as.call_.args[i];
-            if (a && a->kind == EX_POLY_TO_FAT) a->as.poly_to_fat_.stack_ok = true;
+            Expr *a = sum_ctor_arg_box(s->as.call_.args[i]);
+            if (a) a->as.poly_to_fat_.stack_ok = true;
         }
         return;
     }

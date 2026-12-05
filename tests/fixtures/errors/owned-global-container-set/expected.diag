@@ -1,3 +1,0 @@
-TUR-E0722
-'shared' is a global that holds a struct with a container in it
-two boxed structs in one constructor; or a nested struct that holds an rc handle

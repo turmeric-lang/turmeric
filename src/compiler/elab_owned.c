@@ -17138,15 +17138,15 @@ static bool ov_struct_dsum_leak(const Type *t) {
 }
 
 /* A `set!` of a global that holds a container (or a struct that holds one)
- * would leak the one it replaces: a global's container is not dropped on
- * reassignment yet, so the flag refuses it instead (TUR-E0722).  A stopgap:
- * plan P7 replaces the refusal with the drop.  A Scheme-lowered global's internal `set!` is its first
- * value, not a reassignment. */
+ * frees the one it replaces when the global is a place (P7).  One that is no
+ * place keeps what it holds: its `set!` frees nothing, so the old value leaks
+ * (TUR-E0722 used to refuse it, retired 2026-12-05), and R1 holds at the new
+ * value (elab_owned_check_leaky_set_value).  A Scheme-lowered global's
+ * internal `set!` is its first value, not a reassignment. */
 static bool ov_clo_leak(const Type *t);
 
-/* What a `set!` of the `^mut` global `b` meets: whether it is refused
- * (TUR-E0722, below) and why, as elab_owned_check_container_global_set
- * reads it. */
+/* What a `set!` of the `^mut` global `b` meets: whether no place frees what
+ * it replaces (it leaks, R1 at the value), and why. */
 typedef struct {
     OvKind k;
     bool   optc, in_sum, unowned_init, cl_sum;
@@ -17214,152 +17214,6 @@ static bool ov_global_leaks(const Binding *b) {
             return true;
     }
     return s.k == OC_NONE && ov_clo_leak(&b->type);
-}
-
-bool elab_owned_check_container_global_set(const Binding *b, Span at) {
-    if (!g_opt_owned_containers || !b || !b->is_global || b->deferred_init || b->is_dynvar)
-        return true;
-    /* A global without `^mut` cannot be `set!` at all, and the base check
-     * after this one says so and how to fix it; a reason about leaking would
-     * send the reader after the wrong fix. */
-    if (!b->is_mut) return true;
-    OvGset gs;
-    if (!ov_global_set_refused(b, &gs)) return true;
-    /* P7: a struct of deep sums, or a value of closures, leaks what its
-     * `set!` lets go of, R1 checked at the value. */
-    if (ov_global_leaks(b)) return true;
-    OvKind k = gs.k;
-    bool optc = gs.optc, in_sum = gs.in_sum, unowned_init = gs.unowned_init,
-         cl_sum = gs.cl_sum;
-    experiment_warn_if_used("owned-containers");
-    const char *nm = ov_fn_name(b);
-    if (unowned_init && optc) {
-        diag_emit_with_code(DIAG_ERROR, at, TUR_E0722_CONTAINER_GLOBAL_REASSIGNED,
-                            "'%s' is a global that holds an optional container, and "
-                            "a `set!` would leak the one it replaces: its initial "
-                            "value is not one it owns (owned-containers-plan P7) -- "
-                            "start it from `None` or `(Some C)` of a fresh container "
-                            "(`(vec-new)`, `(vec-of ...)`, a call of a function that "
-                            "builds one), not another global's",
-                            nm);
-        return false;
-    }
-    if (unowned_init && !ov_struct_holds_owner(&b->type, 0)) {
-        diag_emit_with_code(DIAG_ERROR, at, TUR_E0722_CONTAINER_GLOBAL_REASSIGNED,
-                            "'%s' is a global that holds %s, and a `set!` would leak "
-                            "the one it replaces: its initial value is not one it "
-                            "owns (owned-containers-plan P7) -- start it from a "
-                            "constructor, `(Some (Pos 1 2))` or `None`, a call of a "
-                            "function that builds one, or a fresh `(rc/of ...)`, not "
-                            "another global's",
-                            nm, ov_sum_place_type(&b->type)
-                                    ? "an optional struct"
-                                    : "a struct with an optional struct or an rc handle "
-                                      "in it");
-        return false;
-    }
-    if ((in_sum || cl_sum) && b->is_mut && ov_csum_def(&b->type) &&
-        (!b->is_thread_local || ov_csum_exit_ok(&b->type))) {
-        diag_emit_with_code(DIAG_ERROR, at, TUR_E0722_CONTAINER_GLOBAL_REASSIGNED,
-                            "'%s' is a global of a sum whose constructors hold "
-                            "containers or closures, and a `set!` would leak the ones "
-                            "it replaces: its initial value is not one it owns "
-                            "(owned-containers-plan P7) -- start it from a constructor "
-                            "whose containers and closures are fresh (`(vec-new)`, a "
-                            "lambda written there, a call of a function that builds "
-                            "one), not another global's",
-                            nm);
-        return false;
-    }
-    if (in_sum && b->is_mut && ov_dsum_def(&b->type)) {
-        diag_emit_with_code(DIAG_ERROR, at, TUR_E0722_CONTAINER_GLOBAL_REASSIGNED,
-                            "'%s' is a global of a recursive sum whose nodes hold "
-                            "containers, and a `set!` would leak the ones it replaces: "
-                            "its initial value is not one it owns "
-                            "(owned-containers-plan P7) -- start it from a constructor "
-                            "whose containers are fresh (`(vec-new)`, a call of a "
-                            "function that builds one), not another global's",
-                            nm);
-        return false;
-    }
-    if (in_sum) {
-        diag_emit_with_code(DIAG_ERROR, at, TUR_E0722_CONTAINER_GLOBAL_REASSIGNED,
-                            "'%s' is a global whose value holds a container inside a "
-                            "sum that a `set!` does not free yet (a defdata that is "
-                            "recursive and also holds a closure, or that holds a "
-                            "struct that owns something besides containers and "
-                            "closures; one sum inside another that also holds a "
-                            "closure or holds the outer one back; a generic one on "
-                            "the int64 carrier that holds itself at another type, or "
-                            "the nodes of another generic one; a recursive one in a struct's "
-                            "field beside another owner, or in a nested struct; or one "
-                            "in a `^thread-local` global that holds a "
-                            "container its thread's exit cannot free -- in a struct "
-                            "field too), "
-                            "and a `set!` would leak the one it "
-                            "replaces (owned-containers-plan P7); for now change the "
-                            "container in place, through a `match` on the global",
-                            nm);
-        return false;
-    }
-    if (cl_sum) {
-        diag_emit_with_code(DIAG_ERROR, at, TUR_E0722_CONTAINER_GLOBAL_REASSIGNED,
-                            "'%s' is a global whose value holds a closure inside a sum "
-                            "that a `set!` does not free yet (a defdata that is "
-                            "recursive and generic, or that holds the closure in a "
-                            "`^copy` struct or in one that owns something besides "
-                            "containers and closures, or that holds itself beside "
-                            "anything but closures and plain values; a generic one "
-                            "that does not flow by value), and a `set!` "
-                            "would leak the one it replaces (owned-containers-plan P7); "
-                            "for now hold the closure in a global of its own function "
-                            "type, or in a struct's field",
-                            nm);
-        return false;
-    }
-    /* Why this global is not a place (ov_container_place_kind, the def). */
-    const char *why =
-        k == OC_NONE
-            ? (ov_struct_place_def(b)
-                   ? (b->is_thread_local && !ov_struct_csum_exit_ok(ov_struct_place_def(b))
-                          ? "it is `^thread-local` and holds a sum whose constructors "
-                            "hold a container its thread's exit cannot free yet -- "
-                            "make it a plain `^mut` global"
-                          : "its initial value is not its constructor over fresh "
-                            "containers, optional containers, closures, sums of "
-                            "either, optional structs and rc handles, nor a call "
-                            "of a function that builds it over fresh ones, so it "
-                            "does not own them")
-                   : "it is a struct with a field that holds something a `set!` "
-                     "does not free yet (a sum that carries a container or a "
-                     "closure and is recursive or also holds a struct that owns "
-                     "something besides containers and closures; "
-                     "two boxed structs in one constructor; or a nested struct "
-                     "that holds an rc handle)")
-        : ov_container_place_kind(b) == OC_NONE
-            ? "its elements own something a `set!` of the global does not free "
-              "(a sum that carries both containers and closures, or a struct "
-              "that owns something besides them; a key or set element that "
-              "owns something; or a container that holds one)"
-            : "its initial value is not one it owns -- start it from a fresh "
-              "container (vec-new, map-new, ...)";
-    if (k == OC_MAP || k == OC_SET)
-        diag_emit_with_code(DIAG_ERROR, at, TUR_E0722_CONTAINER_GLOBAL_REASSIGNED,
-                            "'%s' is a global that holds a %s, and a `set!` would leak "
-                            "the version it replaces: %s (owned-containers-plan P7); "
-                            "for now keep the versions in a local, where each is "
-                            "dropped at scope exit, or hold a MutableMap and change it "
-                            "with mutmap-set!",
-                            nm, k == OC_MAP ? "persistent Map" : "persistent Set", why);
-    else
-        diag_emit_with_code(DIAG_ERROR, at, TUR_E0722_CONTAINER_GLOBAL_REASSIGNED,
-                            "'%s' is a global that holds %s, and a `set!` would leak "
-                            "the one it replaces: %s (owned-containers-plan P7); for "
-                            "now change it in place instead (vec-push!, vec-set!, "
-                            "vec-drop-last!, mutmap-set!, mutmap-delete!)",
-                            nm, k == OC_NONE ? "a struct with a container in it"
-                                : k == OC_VEC ? "a Vec" : "a MutableMap", why);
-    return false;
 }
 
 /* A fresh compile starts with no places (a REPL turn keeps its session's)
@@ -23567,9 +23421,175 @@ static const char *ov_clo_refusal(const Binding *g, const Expr *x, const Expr *l
     }
 }
 
+/* P7: a type R1 at a push knows (ov_own_arg_refusal): a closure, a
+ * container, an optional one, a glued sum, a struct of containers, a deep
+ * sum's node or a sum of closures. */
+static bool ov_leak_r1_type(const Type *t) {
+    return t->kind == TY_FN || ov_is_container(t) || ov_glued_sum(t) || ov_cstruct_elem(t) ||
+           ov_dsum_elem(t) || ov_optc_elem(t, NULL) || ov_fsum_elem(t);
+}
+
+/* P7: R1 of the new value of a `^mut` global that no place frees and no
+ * leak shape above covers -- the rest of what TUR-E0722 used to refuse: a
+ * struct nesting a struct with an rc handle beside its Vec, a sum no place
+ * describes, a global whose initial value it does not own.  Its `set!`
+ * frees nothing, so what the old value lets go of leaks -- never freed
+ * twice, as nothing else frees what a global holds (a read of one is a
+ * borrow, R2; a move of one is refused, R1) -- and the new value must hold
+ * nothing another owner frees: why it may, or NULL.  A part that owns
+ * nothing is taken as it is, a constructor part by part; a part of the
+ * global itself or of a global without `^mut` (or a view of one) is never
+ * freed; a value R1 at a push knows takes R1's rule (a fresh one, a local
+ * moved in); any other local is moved in as R1 moves one; any other call is
+ * fresh when it is handed nothing that owns anything.  `lt` is the
+ * interpreter's argument `let`. */
+static const char *ov_leak_refusal(const Binding *g, const Expr *x, const Expr *lt, int depth) {
+    const Expr *p = ov_peel(ov_peel_fn_arg(ov_csum_arg_value(x, lt)));
+    if (!p || depth > 64) return "it is not a value this check can follow";
+    if (p->type.kind == TY_NEVER || p->kind == EX_RETURN || p->kind == EX_PANIC ||
+        p->kind == EX_PANIC_WITH)
+        return NULL;
+    if (p->type.kind != TY_FN && ov_owns_nothing(p->type, 0) &&
+        !ov_type_reaches_container(&p->type))
+        return NULL;
+    switch (p->kind) {
+        case EX_LET:
+        case EX_LETREC:
+            return ov_leak_refusal(g, p->as.let_.body, p, depth + 1);
+        case EX_DO: {
+            uint32_t n = ov_do_value_items(p);
+            return n ? ov_leak_refusal(g, p->as.do_.items[n - 1], lt, depth + 1)
+                     : "it is not a value this check can follow";
+        }
+        case EX_IF: {
+            const Expr *arms[2] = { p->as.if_.then_, p->as.if_.else_or_null };
+            for (int a = 0; a < 2; a++) {
+                if (!arms[a]) return "it is not a value this check can follow";
+                const char *why = ov_leak_refusal(g, arms[a], lt, depth + 1);
+                if (why) return why;
+            }
+            return NULL;
+        }
+        case EX_MATCH:
+            for (uint32_t a = 0; a < p->as.match_.n_arms; a++) {
+                const Expr *y = p->as.match_.arms[a].body;
+                if (!y) continue;
+                const char *why = ov_leak_refusal(g, y, lt, depth + 1);
+                if (why) return why;
+            }
+            return NULL;
+        case EX_CLOSURE:
+        case EX_FN:
+            return NULL;   /* a lambda written here */
+        /* (a fresh rc handle over what it is given; a clone is a count of
+         * the global's own, which no one releases) */
+        case EX_RC_OF:
+            return ov_leak_refusal(g, p->as.rc_of_.expr, lt, depth + 1);
+        case EX_RC_CLONE:
+            return NULL;
+        case EX_GET_FIELD: {
+            /* (a field of the global's value, or of a view of one) */
+            const Expr *se = p;
+            for (int d = 0; se && se->kind == EX_GET_FIELD && d < 32; d++)
+                se = ov_peel(ov_peel_fn_arg(se->as.get_field_.struct_expr));
+            const Binding *sb = se && se->kind == EX_VAR ? se->as.var.binding : NULL;
+            if (ov_clo_unfreed_global(g, sb) || (sb && ov_clo_unfreed_view(g, sb))) return NULL;
+            break;
+        }
+        case EX_VAR: {
+            const Binding *vb = p->as.var.binding;
+            if (!vb) return "it is not a value this check can follow";
+            if (vb->is_global) {
+                if (ov_clo_unfreed_global(g, vb)) return NULL;
+                /* (a named function: each use mints its own handle) */
+                if (vb->source_fn_def && !vb->is_mut) return NULL;
+                return "it is another `^mut` global's value, which that global may free";
+            }
+            if (ov_clo_unfreed_view(g, vb)) return NULL;
+            break;
+        }
+        case EX_CALL:
+            if (p->as.call_.ctor) {
+                for (uint32_t i = 0; i < p->as.call_.n_args; i++) {
+                    const char *why = ov_leak_refusal(g, p->as.call_.args[i], lt, depth + 1);
+                    if (why) return why;
+                }
+                return NULL;
+            }
+            break;
+        default:
+            break;
+    }
+    if (p->kind == EX_VAR && p->type.kind == TY_FN)
+        return ov_closure_owner_refusal((Expr *)p);
+    /* (a `defn` parameter is consumed: its callers hand it over, R1 at the
+     * call -- a setter, `(defn put [c : C] (set! g (S c 2)))`) */
+    if (p->kind == EX_VAR && p->as.var.binding->is_param && !p->as.var.binding->is_borrow &&
+        !p->as.var.binding->owned_lambda_param && !p->as.var.binding->owned_is_read &&
+        p->type.kind != TY_FN) {
+        Binding *vb = (Binding *)p->as.var.binding;
+        OV_CONSUMED(vb);
+        OV_MOVED(vb);
+        binding_mark_moved(vb, p->span);
+        ov_note_move(vb, p);
+        return NULL;
+    }
+    if (p->kind == EX_VAR && !ov_leak_r1_type(&p->type)) {
+        /* (R1's own rule asks this only of the types it knows) */
+        const char *why = ov_local_shares(p->as.var.binding, 0);
+        if (why) return why;
+        return ov_own_arg_refusal(p, p->span);
+    }
+    if (ov_leak_r1_type(&p->type)) return ov_own_arg_refusal(p, p->span);
+    if (p->kind == EX_GET_FIELD) return "it is a field of a value whose holder frees it";
+    if (p->kind != EX_CALL)
+        return "it is not a value known to be fresh (a constructor over fresh values, "
+               "a local moved in, or a function handed nothing that owns anything)";
+    if (p->as.call_.fn_expr || !call_dispatch_is_static(p))
+        return "it is the result of a call through a function value";
+    {
+        const char *nm = ov_fn_name(p->as.call_.fn_binding);
+        if ((nm && strcmp(nm, "vec-get-byval") == 0) || ov_call_read_arg(p) >= 0)
+            return "it is a container's element, which that container owns";
+        if (p->as.call_.fn_binding && p->as.call_.fn_binding->is_global && ov_take_op_name(nm))
+            return NULL;
+    }
+    /* (as a local bound to it would be: the call's result is the caller's,
+     * unless it may hand back a global's value, or an argument the caller
+     * still holds -- a consumed one is moved in) */
+    {
+        const char *why = ov_call_shares_global(p, 0);
+        if (why) return why;
+    }
+    if (ov_projection_body(p))
+        return "it is a view of a value the call was handed, which its holder still owns";
+    return NULL;
+}
+
+/* R1 of a leak-mode global's new value (ov_leak_refusal). */
+static bool ov_leak_value_ok(const Binding *b, const Expr *value) {
+    const char *why = ov_leak_refusal(b, value, NULL, 0);
+    if (!why) return true;
+    experiment_warn_if_used("owned-containers");
+    diag_emit_with_code(DIAG_ERROR, value->span, TUR_E0719_OWN_ARG_NOT_AN_OWNER,
+                        "'%s' is a `^mut` global that keeps what it holds (no `set!` of "
+                        "it frees the value it replaces, which leaks), so its new value "
+                        "must hold nothing another owner frees -- fresh values, locals "
+                        "moved in, parts of its own value or of a global without `^mut` "
+                        "-- but %s (owned-containers-plan P7)",
+                        b->name ? b->name->name : "?", why);
+    return false;
+}
+
 bool elab_owned_check_leaky_set_value(const Binding *b, const Expr *value) {
-    if (!g_opt_owned_containers || !b || !value || !b->is_global || !ov_global_leaks(b))
-        return true;
+    if (!g_opt_owned_containers || !b || !value || !b->is_global) return true;
+    if (!ov_global_leaks(b)) {
+        /* P7: every other global no place frees leaks too, R1 at the value
+         * (ov_leak_refusal). */
+        OvGset gs;
+        if (!ov_global_set_refused(b, &gs)) return true;
+        return ov_leak_value_ok(b, value);
+    }
     if (ov_clo_leak(&b->type)) {
         const char *why = ov_clo_refusal(b, value, NULL, 0);
         if (!why) return true;

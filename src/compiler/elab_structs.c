@@ -4567,6 +4567,7 @@ Expr *elab_match(Elab *e, const Form *call) {
         out->as.match_.scrutinee = scrutinee;
         out->as.match_.arms = arms;
         out->as.match_.n_arms = n_arms;
+        elab_fn_tail_carrier_to_fat(e, out);
         return out;
     }
 
@@ -4917,6 +4918,7 @@ Expr *elab_match(Elab *e, const Form *call) {
             out->as.match_.arms      = lit_arms;
             out->as.match_.n_arms    = n_arms;
             out->as.match_.non_exhaustive = nonexhaustive_optout;
+            elab_fn_tail_carrier_to_fat(e, out);
             return out;
         }
     }
@@ -5819,6 +5821,8 @@ Expr *elab_match(Elab *e, const Form *call) {
     out->as.match_.arms = arms;
     out->as.match_.n_arms = n_arms;
     out->as.match_.non_exhaustive = nonexhaustive_optout;
+    /* fn-value-through-if-or-match-loses-its-representation, one live arm. */
+    elab_fn_tail_carrier_to_fat(e, out);
     return out;
 
     /* Shared error epilogue: every failing exit inside the arm loop and the

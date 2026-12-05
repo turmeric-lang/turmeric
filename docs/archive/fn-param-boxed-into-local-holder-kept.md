@@ -1,5 +1,11 @@
 # A fn parameter boxed into a local holder reads as retained
 
+> **RESOLVED 2026-12-05.** All three repros, and a single-constructor
+> `defdata` holder taken apart by `match`, free the caller's closure and the
+> box; see "Resolution" below.  The holder handed back to the caller (the
+> last section) is still open, as
+> [fn-param-boxed-into-returned-holder-kept](../reported/fn-param-boxed-into-returned-holder-kept.md).
+
 **Severity: low (leak, 24-56 B per call).** A function puts its `(fn ...)`
 parameter `f` into a holder that never leaves it, by way of a box: a
 `let`-bound `Some`, or a fn-value join stored in a struct's fn field. It only
@@ -48,6 +54,36 @@ Each is called 50 times from a loop, with a let-bound capturing closure:
 - For the sum local, run the sum-wrapped stack marking from the let
   elaboration, as `(let [f (ident d)] ...)` already does for the passthrough
   rule: the local is only matched, and every arm only invokes its binder.
+
+## Resolution (2026-12-05)
+
+- **The sum local.** A let binding over a constructor (or a callee that only
+  puts the parameter in its result) whose local is only ever the scrutinee of
+  a `match` whose arms only invoke what they bind (`sum_local_only_matched`,
+  `emit_core.c`) gives the parameter's box the stack, as the scrutinee written
+  in place already did (`mark_sum_local_boxes_stack`, `elab_call.c`, called
+  from the let elaboration).  The box under a constructor field's cast is
+  found too (`sum_ctor_arg_box`), and a plain scalar binder beside the closure
+  (`n` in `(Hd n h)`) no longer reads as the box escaping.
+- **The caller's closure.** The escape walk treats a stack box of `b`
+  (`stack_ok`, not `owns_env`) as holding `b` no longer than its scope, so the
+  callee's non-retaining bit stays set and the caller frees its closure.
+- **A join in a holder.** A join whose leaves box `b`
+  (`esc_join_held_only`) puts `b` in a struct field the way a bare `b` does
+  (`esc_alias_struct_init`), and a sum constructor over one -- let-bound and
+  only matched, or the scrutinee written in place -- is walked without it.
+- **A `defdata` holder.** A `match` on a struct alias registers each closure
+  binder as a closure alias (`esc_match_destructures_alias`), as `(.h p)`
+  does.
+- **Found on the way:** a one-arm `match` yielding a closure binder,
+  `(let [g (match p (Hd _ h) h)] (g 1))`, was typed as a bare function, so
+  the let called the field's fat box as a code pointer -- a SIGSEGV on both
+  engines (pre-existing).  The match is now re-typed `boxed` as a `do` or
+  `let` tail is (`elab_fn_tail_carrier_to_fat`).
+
+Fixtures: `fn-param-boxed-into-local-holder-freed` (leak-checked),
+`fn-value-one-arm-match-keeps-box`, and `fn-value-join-box-reclaimed`, whose
+`p-ctor` and `s-par` now take a capturing closure.
 
 ## Related: the holder is returned (2026-12-05)
 

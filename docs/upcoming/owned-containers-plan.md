@@ -64,10 +64,12 @@
 > and a `^thread-local` one's thread exit frees its last value. A global
 > or struct field that owns something else (a sum carrying a container
 > that is recursive and also holds a closure, or also holds a struct that
-> owns something; a recursive one in a struct field beside another owner
-> -- alone with plain fields it leaks what a `set!` lets go of,
-> 2026-12-05; a nested struct holding an rc handle; a container global
-> started from another global's container) is still refused (TUR-E0722).
+> owns something; a recursive one in a struct field beside another owner;
+> a nested struct holding an rc handle; a container global started from
+> another global's container) is no place: it keeps what it holds, and its
+> `set!` leaks what it replaces, R1 at the new value (2026-12-05; it was
+> refused, TUR-E0722, which is retired -- no refusal limits what a global
+> can hold any more).
 > One whose type owns closures and nothing else -- recursive, generic or
 > in a struct -- and a container whose elements own something no
 > container frees (a recursive sum carrying both containers and closures,
@@ -1335,7 +1337,9 @@ Each phase lands with a leak-checked fixture for what it frees and an
      multi-shot construct or not compiled whole, kept for a plain global
      in a program that can start a thread (TUR-W0721), dropped for a
      `^thread-local` one, whose thread's exit then frees its container too.
-   - **Done when** TUR-E0722 is gone, `errors/owned-global-container-set`
+   - **Done when** TUR-E0722 is gone (retired 2026-12-05: a global no
+     place frees leaks what its `set!` replaces, below),
+     `errors/owned-global-container-set`
      becomes a leak-checked fixture that reassigns a `Vec` global, a
      persistent `Map` global through `map-assoc` and a struct global, and
      one more fixture has a closure element reassign the very global it
@@ -3818,7 +3822,8 @@ Each phase lands with a leak-checked fixture for what it frees and an
        outer container's descriptor) asks `ov_drop_eligible` first, so a
        local of one is not dropped either. `ov_clo_walk` counts it as
        owning nothing anything frees, and a bare one needs no R1 at all.
-       Still TUR-E0722: a container something does free beside the
+       Still TUR-E0722 then (leak mode since, below): a container
+       something does free beside the
        closures or in a sum (`(defdata T (Node (Vec int) (fn ..) T) ..)`;
        a struct of a deep sum beside a Vec), and a container global
        started from another global's container. Fixtures
@@ -3838,7 +3843,8 @@ Each phase lands with a leak-checked fixture for what it frees and an
        here). Its `set!` frees nothing; a local moved in or a fresh call
        is what it takes, and an element read or another global place's
        value is R2's (TUR-E0720), as for any global. A struct of a
-       container started that way is still refused. Fixture
+       container started that way was still refused (leak mode since,
+       below). Fixture
        `owned-global-shared-option-leaks`; `errors/owned-global-unowned-init`
        keeps the container case.
 
@@ -3882,6 +3888,45 @@ Each phase lands with a leak-checked fixture for what it frees and an
        ([global-of-move-only-type-passed-by-value-moves-it](../archive/global-of-move-only-type-passed-by-value-moves-it.md)).
        Fixtures `global-move-only-read-twice`, `owned-global-place-read-twice`
        (leak-checked).
+
+     - **A global no place frees keeps what it holds** (2026-12-05;
+       TUR-E0722 retired). The last refusals of a global's `set!` were
+       the shapes no place describes: a struct nesting a struct with an rc
+       handle beside its Vec, a sum that holds itself at another type
+       (`(Nest (Vec A))` in a `(Nest A)`), a struct whose sum field holds a
+       struct with an optional Vec, and a global started from another
+       global's container or option (`(Some keep)`, `(S (vec-new) q 0)`).
+       Each now takes the leak mode the closure and deep-sum globals took
+       before: its `set!` frees nothing, so the old value leaks -- never
+       freed twice, as nothing else frees what a global holds (a read of
+       one is a borrow, a move of one is refused) -- and a read held across
+       the `set!` stays valid. R1 holds at the new value
+       (`ov_leak_refusal`): a part that owns nothing is taken; a
+       constructor part by part; a fresh `rc/of` over such a part, or an
+       `rc/clone` (a count the global keeps); a part of the global itself
+       or of a global without `^mut`, or a view of one; a value R1 at a
+       push knows (a container, an optional one, a glued sum, a struct of
+       containers, a deep sum's node, a sum of closures, a closure) by
+R1's own rule; any other local moved in (using it again is
+       TUR-E0005); a `defn` parameter consumed, so a setter, `(defn put [c
+       : C] (set! g (S c 2)))`, takes what its callers hand over (a global
+       or a container's element handed to it is TUR-E0719 at the call, a
+       caller before the setter's definition included); any other call as
+       a local bound to it would be (`ov_call_shares_global`: one that may
+       hand back a global's value, or an argument still held here, is
+       refused). A container's element and another `^mut` global's value
+       are TUR-E0719 -- the last because that global may be a place whose
+       `set!` frees it. A global started from a place's value that the
+       program also reassigns stays R2's (TUR-E0720 at the initial value).
+       With these gone TUR-E0722 had no shape left (an `^atomic` global is
+       an 8-byte scalar), so the check and its message are removed and
+       `tur explain TUR-E0722` says it is retired. Fixtures
+       `owned-global-container-set-leaks`,
+       `owned-global-sum-container-set-leaks`,
+       `owned-global-unowned-init-leaks` (the three `errors/` fixtures that
+       were TUR-E0722, now run; none leak-checked: they leak by design;
+       the interpreter prints the same), `errors/owned-global-leak-not-owner`
+       (both engines).
 
      - **Found and fixed on the way** (base language, 2026-12-05).
        - A use-after-free from round 121's closure-sum drop: a `let` local
@@ -5414,7 +5459,9 @@ Each phase lands with a leak-checked fixture for what it frees and an
      Vec it pushed into a global (the push moves it).
 9. **P8: graduation.** The refused-site counts, the migrations, and the flag
    becomes the default. Not before P7: the flag does not graduate with a
-   refusal that limits what a global can hold.
+   refusal that limits what a global can hold. (Since 2026-12-05 none does:
+   TUR-E0722 is retired, and a global no place frees leaks what its `set!`
+   replaces. Graduating is the user's call.)
 
 ## Where it can go wrong
 

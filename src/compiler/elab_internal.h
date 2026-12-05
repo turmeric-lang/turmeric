@@ -2645,9 +2645,8 @@ bool elab_owned_check_reads(Elab *e, Binding *fn, Binding *const *params,
                             uint32_t n_params, const Expr *body);
 /* owned-containers-plan P6: a `^mut` global holding a closure is a place. */
 void elab_owned_reset_places(void);
-bool elab_owned_check_container_global_set(const Binding *b, Span at);
-/* P7: R1 of a `set!` of a struct global of deep sums, which leaks what it
- * replaces (ov_struct_dsum_leak). */
+/* P7: R1 of a `set!` of a `^mut` global no place frees, which leaks what it
+ * replaces. */
 bool elab_owned_check_leaky_set_value(const Binding *b, const Expr *value);
 void elab_owned_note_global_def(Elab *e, Binding *b, const Expr *init,
                                 bool had_forward_refs);
@@ -3238,5 +3237,10 @@ static inline bool elab_form_ids_implib(const Elab *e, const Form *f) {
 void mark_invoked_passthrough_boxes_stack(Expr *head);
 void mark_sum_wrapped_boxes_stack(Expr *scrutinee, const struct MatchArm *arms,
                                   uint32_t n_arms);
+/* The same for a let-bound sum local `lb` over `init` that is only ever a
+ * match scrutinee whose arms only invoke their binders (in `body` and the
+ * later bindings' inits). */
+void mark_sum_local_boxes_stack(Expr *init, const Expr *body, const Binding *lb,
+                                Expr *const *later_inits, uint32_t n_later);
 
 #endif

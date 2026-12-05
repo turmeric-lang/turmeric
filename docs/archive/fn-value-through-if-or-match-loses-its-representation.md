@@ -68,7 +68,7 @@
 > - A caller keeps the closure it passed when the callee boxes the parameter
 >   into a local holder: a `let`-bound `Some`, or a join stored in a struct
 >   field
->   ([fn-param-boxed-into-local-holder-kept](../reported/fn-param-boxed-into-local-holder-kept.md)).
+>   ([fn-param-boxed-into-local-holder-kept](fn-param-boxed-into-local-holder-kept.md)).
 >   The bare parameter stored in a struct was fixed on `main`
 >   ([let-bound-closure-shared-with-fnfield-struct-leaks](let-bound-closure-shared-with-fnfield-struct-leaks.md)).
 >   The same happens when the callee hands the closure back in a result

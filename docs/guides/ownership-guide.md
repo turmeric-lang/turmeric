@@ -572,8 +572,9 @@ so far:
   parameter is TUR-E0719. Call an arm's closure in place, `(match act (Run
   f) (f x) (Stop) 0)`; returning it or keeping it is TUR-E0720. A sum that
   holds a closure where no place frees it -- a recursive `defdata`, or a
-  closure inside a `^copy` struct inside the sum -- is refused its `set!`
-  (TUR-E0722), which would leak the closure.
+  closure inside a `^copy` struct inside the sum -- keeps what it holds:
+  its `set!` leaks the closure it replaces (see "A global no place frees"
+  below).
 - **A `^mut` global may be a recursive `defdata` of containers** -- a
   stack, `(def ^mut stack : L (Nil))` of `(defdata L (Cons (Vec int) L)
   (Nil))`, or a tree. A `set!` frees the nodes of the old value and the
@@ -596,31 +597,30 @@ so far:
 - **A global owns only an initial value nothing else holds.** Start it
   from a constructor, a fresh container, `(rc/of ...)`, or a call of a
   function that builds one -- not from another global's option or
-  container: `(def ^mut sel : (Option Pos) other-sel)` would share a box
+  container: `(def ^mut sel : (Option Pos) other-sel)` shares a box
   `other-sel` still holds, and `(Some keep)` a `Vec` the global `keep`
-  holds, so their `set!` is TUR-E0722.
+  holds, so such a global is no place and its `set!` frees nothing (see
+  the next point). If `other-sel` is itself reassigned, the shared initial
+  value is TUR-E0720.
 - **A `^thread-local` global's last value is freed when its thread exits**,
   with all it owns: containers, closures, rc counts, optional structs, the
   containers, closures and struct boxes a sum's constructor holds -- the
   containers and closures of a struct in it too -- (and a defdata's node)
   and the boxed parts of a struct.
-- **Some globals that hold a container cannot be reassigned yet.** A struct
-  with a field that owns something else (a sum that carries a container or
-  a closure and is recursive or also holds a struct that owns something
+- **A global no place frees keeps what it holds.** A struct with a field
+  that owns something no place describes (a sum that carries a container
+  or a closure and is recursive or also holds a struct that owns something
   besides containers and closures; a nested struct that holds an `rc`
-  handle), a
-  container whose elements own something else (a sum that carries a
-  container, such as an `Option` of a `Vec` -- an `Option` of an `int` or
-  of a plain struct is freed; a `Set` element or `Map` key that owns
-  something -- a plain struct is freed), or a sum that carries a container
-  or a closure (a recursive defdata that holds a closure, a generic one
-  that holds itself at another type, or
-  a defdata that also holds a struct that owns something besides
-  containers and closures) is not
-  freed when a `set!` replaces it, so for now the flag refuses the `set!`
-  (TUR-E0722) rather than leak it. Change the container in place (`vec-push!`,
-  `vec-set!`, `mutmap-set!`, ...). The rest of phase P7 of the plan lifts
-  this, and the flag does not become the default before it does.
+  handle), a container whose elements own something no container frees,
+  a sum that holds itself at another type, and a global whose initial
+  value is another global's are not freed when a `set!` replaces them: the
+  old value leaks (until 2026-12-05 the flag refused such a `set!`,
+  TUR-E0722, now retired). A read held across the `set!` stays valid. The
+  new value must hold nothing another owner frees -- a fresh value, a
+  local moved in (using it again is TUR-E0005), a `defn` parameter (which
+  the function then consumes, so a setter's callers hand theirs over), or
+  a part of the global's own value or of a global without `^mut`; a
+  container's element or another `^mut` global's value is TUR-E0719.
 
 ## Reassigning an `rc<T>` binding with `set!`
 

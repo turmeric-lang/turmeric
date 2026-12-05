@@ -10,11 +10,11 @@
 ;;   a `Some` payload matched in place          -- the sum payload drop
 ;;
 ;; and the parameter boxed at the join does not escape through it, so a caller
-;; that passes a capturing closure still frees that closure after the call.
-;; (`p-ctor`, `s-par` and the returned joins take a defn: a parameter boxed
-;; into a local holder -- a join in a struct field, a `Some` -- or handed back
-;; in a result reads as retained, as a closure factory's captured parameter
-;; does, so a closure passed there is kept: fn-param-boxed-into-local-holder-kept,
+;; that passes a capturing closure still frees that closure after the call --
+;; a join held by a local struct's fn field or a let-bound `Some` included
+;; (fn-param-boxed-into-local-holder-kept, resolved).  (The returned joins take
+;; a defn: a parameter handed back in a result reads as retained, as a closure
+;; factory's captured parameter does, so a closure passed there is kept:
 ;; closure-arg-captured-by-factory-result-kept.)
 ;; requires.leak-check runs this under ASan + LeakSanitizer: a box kept is a
 ;; leak per turn, and a closure freed while a box still points at it is a
@@ -62,7 +62,7 @@
           v  (+ (p-call c cl)
                 (+ (p-let c cl)
                    (+ (p-app c cl)
-                      (+ (p-ctor c a2)
+                      (+ (p-ctor c cl)
                          (+ (pp-call c cl a2)
                             (+ (p-clo c cl 3)
                                (+ (m-lit (mod i 2) cl)
@@ -72,7 +72,7 @@
                                            (+ (let [h (r-inf c a3 a2)] (h 10))
                                               (+ (app (r-id a3))
                                                  (+ ((r-let c a3) 10)
-                                                    (+ (s-par c a3)
+                                                    (+ (s-par c cl)
                                                        (s-clo c k)))))))))))))))]
       (run (+ i 1) n (+ acc v) k))))
 

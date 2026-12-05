@@ -10,8 +10,9 @@
 ;; `vec-drop-last!` / `mutmap-set!` / `mutmap-delete!` free the boxes they
 ;; replace.  A read is a copy.
 ;;
-;; An Option of a struct is still refused: the struct rides a pointer in the
-;; payload (errors/owned-global-container-set).
+;; An Option of a struct whose payload rides a pointer is not a place: its
+;; `set!` keeps what it is given and leaks what it lets go of
+;; (owned-global-container-set-leaks).
 ;;
 ;; Leak-checked: flag off, the replaced containers and every box leak (1720 B
 ;; in 27 allocations).

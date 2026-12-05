@@ -1,3 +1,0 @@
-TUR-E0722
-'g' is a global that holds a struct with a container in it
-its initial value is not its constructor over fresh containers, optional containers, closures, sums of either, optional structs and rc handles

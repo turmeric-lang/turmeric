@@ -1,0 +1,46 @@
+;; owned-containers-plan P7 (--enable=owned-containers): a `^mut` global
+;; that is no place keeps what it holds -- a `set!` frees nothing of the
+;; value it replaces, which leaks -- so its new value must hold nothing
+;; another owner frees (R1, TUR-E0719):
+;;
+;;   shared -- a struct nesting a struct that holds an rc handle beside its
+;;             Vec, set by a function from its parameter (which it consumes)
+;;             that is handed another `^mut` global
+;;   shape  -- a defdata with a Vec in a constructor (started from another
+;;             global's Vec), handed a Vec's element: the Vec owns it
+;;   maybe  -- an `(Option (Vec int))` started from another global's Vec,
+;;             handed another `^mut` global's Vec, which a `set!` of that
+;;             global frees
+;;
+;; Fresh values, locals moved in and parts of the global's own value or of a
+;; global without `^mut` are taken (owned-global-container-set-leaks,
+;; owned-global-sum-container-set-leaks).
+
+(defstruct Counted [items : (Vec int) count : rc<int>])
+(defstruct Shared [inner : Counted n : int])
+(defdata Shape (Poly (Vec int)) (Dot))
+
+(def keep : (Vec int) (vec-of 7 8))
+(def ^mut other : (Vec int) (vec-new))
+(def ^mut shared : Shared (Shared (Counted (vec-new) (rc/of 0)) 0))
+(def ^mut shape : Shape (Poly keep))
+(def ^mut maybe : (Option (Vec int)) (Some keep))
+
+(def ^mut spare : Counted (Counted (vec-of 3) (rc/of 3)))
+
+(defn put [c : Counted] : void
+  (set! shared (Shared c 2)))
+
+(defn pick [] : void
+  (let [vs (vec-of (vec-of 1) (vec-of 2))]
+    (set! shape (Poly (vec-get vs 0)))))
+
+(defn borrow-other [] : void
+  (set! maybe (Some other))
+  (set! other (vec-of 1)))
+
+(defn main [] : int
+  (put spare)
+  (pick)
+  (borrow-other)
+  0)
