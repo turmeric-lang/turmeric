@@ -1,5 +1,6 @@
 /* elab_concurrent.c -- threads, async/await, select, panics, and software transactional memory. */
 #include "elab_internal.h"
+#include "async_payload.h"  /* await-of-spawn-returning-option-segfaults */
 
 /* Phase T19-B: (thread-spawn closure)
  *
@@ -240,9 +241,9 @@ Expr *elab_async(Elab *e, const Form *call) {
 /* async-await-payload-is-int64-only: can this payload type be read back out
  * of the future's int64 slot at its own type?  A word-shaped scalar, a cstr
  * and a raw pointer can (float by bit-reinterpret, the rest by cast).  A
- * by-value aggregate cannot ride the slot at all -- the thunk's C return would
- * not fit an int64 -- and keeps the status-quo `int` read, which cc rejects
- * loudly when it is used as the aggregate (the report's "only honest row"). */
+ * by-value aggregate does not fit the slot; one without drop glue rides it as
+ * a pointer to a box instead (async_payload_is_boxed, checked beside this),
+ * and anything else keeps the status-quo `int` read. */
 static bool elab_async_payload_rides_slot(const Type *t) {
     if (!t) return false;
     switch (t->kind) {
@@ -318,9 +319,13 @@ Expr *elab_await(Elab *e, const Form *call) {
      * declared type when the future's provenance says what it is.  The slot
      * itself is still one int64 word: the emitter stores a float's bits and
      * reinterprets them here, the way the fiber effect path already does. */
+    /* await-of-spawn-returning-option-segfaults: a by-value aggregate payload
+     * rides the slot as a pointer to a box of the value (async_payload.h);
+     * the await is typed at the aggregate and the emitter reads it back out. */
     Type payload = TYPE_INT;
     const Type *pt = async_payload_of(fut_expr);
-    if (pt && elab_async_payload_rides_slot(pt)) payload = *pt;
+    if (pt && (elab_async_payload_rides_slot(pt) || async_payload_is_boxed(pt)))
+        payload = *pt;
     Expr *out = expr_new(e->arena, EX_AWAIT, payload, call->span);
     out->as.await_.fut_expr = fut_expr;
     out->as.await_.payload  = payload;
