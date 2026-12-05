@@ -1627,6 +1627,12 @@ bool emit_owned_carrier_is(const char *cname);
  * (the readback the owned-carrier bridge then runs)?  emit_core.c. */
 bool emit_nested_sum_box_applies(EmitCtx *ctx, Type concrete_ty);
 void emit_owned_carrier_clear(const char *cname);
+/* An owned carrier temp of a take headed into a non-retaining reader: the
+ * bridge that copies it out queues the copy's payload box for the free after
+ * the reader (emit_vsp_pending_push).  The type is the take's own. */
+void emit_owned_carrier_payload_mark(const char *cname, Type t);
+bool emit_owned_carrier_payload_take(const char *cname, Type *out);
+void emit_vsp_pending_push(EmitCtx *ctx, const char *name, Type t);
 bool emit_call_result_is_owned_carrier(EmitCtx *ctx, const Expr *e, const char *ret_ct);
 /* CE2: raw Vec slot-word temps (see emit_module.c). */
 void emit_slot_word_mark(const char *cname);

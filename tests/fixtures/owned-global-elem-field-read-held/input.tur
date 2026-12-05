@@ -1,0 +1,78 @@
+;; A field read out of a global container's element -- `(.xs (vec-get g 0))`
+;; -- held by a `let` or a `match` binder across a store that frees the
+;; element (a `set!` of the global, a `vec-set!` or `mutmap-set!` of the
+;; slot, a callee that reassigns the global) keeps the element alive until
+;; the binder is done: the free is parked until the read leaves scope.
+;; Before, the field form hid the element read from the counting rewrite
+;; and the binder read freed memory.
+;;
+;; Leak-checked: the parked frees still run.
+(defstruct Row [n : int xs : (Vec int)])
+(defstruct Opt [n : int xs : (Option (Vec int))])
+
+(def ^mut a : (Vec Row) (vec-new))
+(def ^mut b : (Vec Row) (vec-new))
+(def ^mut c : (Vec Opt) (vec-new))
+(def ^mut d : (MutableMap int Opt) (mutmap-new))
+(def ^mut e : (Vec Opt) (vec-new))
+(def ^mut f : (Vec Opt) (vec-new))
+(def ^mut h : (Vec Opt) (vec-new))
+
+(defn let-set-global [] : int
+  (do (vec-push! a (Row 1 (vec-of 1 2)))
+      (let [o (.xs (vec-get a 0))]
+        (set! a (vec-new))
+        (vec-len o))))
+
+(defn let-vec-set [] : int
+  (do (vec-push! b (Row 1 (vec-of 1 2 3)))
+      (let [o (.xs (vec-get b 0))]
+        (vec-set! b 0 (Row 3 (vec-new)))
+        (vec-len o))))
+
+(defn match-set-global [] : int
+  (do (vec-push! c (Opt 1 (Some (vec-of 1 2))))
+      (match (.xs (vec-get c 0))
+        (Some ys) (do (set! c (vec-new)) (vec-len ys))
+        (None)    0)))
+
+(defn match-mutmap-set [] : int
+  (do (mutmap-set! d 1 1 (Opt 1 (Some (vec-of 1 2 3 4))))
+      (match (.xs (mutmap-get d 1 1))
+        (Some ys) (do (mutmap-set! d 1 1 (Opt 2 (None))) (vec-len ys))
+        (None)    0)))
+
+(defn let-option [] : int
+  (do (vec-push! e (Opt 1 (Some (vec-of 1))))
+      (let [o (.xs (vec-get e 0))]
+        (set! e (vec-new))
+        (match o
+          (Some ys) (vec-len ys)
+          (None)    0))))
+
+(defn match-vec-set [] : int
+  (do (vec-push! f (Opt 1 (Some (vec-of 1 2 3 4 5))))
+      (match (.xs (vec-get f 0))
+        (Some ys) (do (vec-set! f 0 (Opt 3 None)) (vec-len ys))
+        (None)    0)))
+
+(defn clear-h [] : int
+  (do (set! h (vec-new)) 0))
+
+(defn match-callee-sets [] : int
+  (do (vec-push! h (Opt 1 (Some (vec-of 1 2 3 4 5 6))))
+      (match (.xs (vec-get h 0))
+        (Some ys) (do (clear-h) (vec-len ys))
+        (None)    0)))
+
+(defn main [] : int
+  (println (let-set-global))
+  (println (let-set-global))
+  (println (let-vec-set))
+  (println (match-set-global))
+  (println (match-mutmap-set))
+  (println (let-option))
+  (println (match-vec-set))
+  (println (match-callee-sets))
+  (println (match-callee-sets))
+  0)

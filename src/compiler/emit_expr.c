@@ -8634,6 +8634,10 @@ static void vsp_pending_push(EmitCtx *ctx, const char *name, Type t) {
     ctx->n_vsp_pending++;
 }
 
+void emit_vsp_pending_push(EmitCtx *ctx, const char *name, Type t) {
+    vsp_pending_push(ctx, name, t);
+}
+
 static void vsp_pending_drain(EmitCtx *ctx, Buf *body, uint32_t mark) {
     while (ctx->n_vsp_pending > mark) {
         uint32_t k = --ctx->n_vsp_pending;
@@ -9804,8 +9808,15 @@ char *emit_value(EmitCtx *ctx, Buf *body, const Expr *e) {
      * AND boxed arm, after the consumer) exactly as a Turmeric producer does;
      * marking it owned here as well would have the readback bridge free the
      * cell a second time.  Unstamped ones keep the bridge consumption. */
-    if (emit_call_result_is_owned_carrier(ctx, e, ret_ct))
+    if (emit_call_result_is_owned_carrier(ctx, e, ret_ct)) {
         emit_owned_carrier_mark(tmp);
+        /* (a take headed into a reader that only lends it: the bridge's copy
+         * keeps the payload box, freed after the reader -- below for a
+         * by-value temp, through the bridge for this carrier word) */
+        if (ret_ct && strcmp(ret_ct, "int64_t") == 0 && emit_call_drop_after_stamped(ctx, e) &&
+            emit_call_takes_boxed_elem(ctx, e) && adt_app_has_boxed_struct_payload(ctx, e->type))
+            emit_owned_carrier_payload_mark(tmp, e->type);
+    }
     /* SR2b: the RETURNED string is now just `tmp`, so the caller can no longer
      * read the value's emitted C type off the text.  Leave the note set to the
      * temp's declared type: an ARGUMENT emission that cleared the note before
@@ -10007,8 +10018,13 @@ char *emit_value(EmitCtx *ctx, Buf *body, const Expr *e) {
      * carrier word, not a pointer), and its arm holds a boxed value-struct
      * payload.  The consumer was proven non-retaining at elab (allowlist or
      * inferred mask), so the box is dead once that call returns. */
-    else if (drop_after_resolved && ret_ct &&
-             strcmp(ret_ct, "int64_t") != 0 && strchr(ret_ct, '*') == NULL &&
+    /* (A take of a boxed element -- `(psum (mutmap-take! m k h))` -- hands
+     * the caller the payload box too: a `let` of one frees it at scope exit,
+     * emit_init_owns_fresh_sum, and one handed straight to the reader is
+     * freed after it.) */
+    else if ((drop_after_resolved ||
+              (emit_call_drop_after_stamped(ctx, e) && emit_call_takes_boxed_elem(ctx, e))) &&
+             ret_ct && strcmp(ret_ct, "int64_t") != 0 && strchr(ret_ct, '*') == NULL &&
              adt_app_has_boxed_struct_payload(ctx, e->type))
         vsp_pending_push(ctx, tmp, e->type);
     /* RM3 R4: close the generation.  Two locks, and neither substitutes for
@@ -12306,8 +12322,13 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                  * with its payload by its glue, so the map's value ops must
                  * not free it as well. */
                 if (wide && g_opt_owned_containers &&
-                    (elab_owned_value_desc(&at) & 7) == 5)
+                    (elab_owned_value_desc(&at) & 7) == 5 &&
+                    strcmp(fn_binding->name->name, "tur-wide-byval?") == 0)
                     wide = false;
+                /* (mutmap-take!'s `(tur-mutmap-boxed? x)` still answers 1
+                 * there: the take copied the struct out of its box, so the
+                 * delete frees the box alone -- its containers are the
+                 * caller's now.  Answering 0 leaked the box per take.) */
                 /* mutmap-take-niche-option-box-leaks: `(tur-mutmap-boxed?
                  * x)` -- mutmap-take!'s question -- also answers 1 for a
                  * niche Option.  A MutableMap stores its Some as a carrier

@@ -1567,6 +1567,37 @@ void elab_fnfield_note_let(Elab *e, Binding *b, const Expr *init,
     e->fnfield_pending_lets = n;
 }
 
+/* closure-struct-handed-straight-to-reader-leaks: the temp a call binds a
+ * fresh closure-owning struct argument to, `(call (Cb 2 (fn ..)))` read as
+ * `(let [t (Cb 2 (fn ..))] (call t))` (elab_call.c), owns the struct's
+ * closures exactly as that `let`'s binder would: its init gave them to it,
+ * the call is a hand-off to a callee that frees none of them, and the escape
+ * walk -- again at the end of the program, with every callee's masks in --
+ * decides whether the callee keeps them.  `scope` is that `let`. */
+void elab_fnfield_own_arg_temp(Elab *e, Binding *b, const Expr *init, const Expr *scope) {
+    const AdtDef *ad = elab_byval_drop_adt(b->type);
+    if (!ad || !scope || scope->kind != EX_LET || !elab_type_owns_boxed_fnfield(b->type))
+        return;
+    const Expr *body = scope->as.let_.body;
+    b->fnfield_owner = elab_fnfield_init_is_fresh(init);
+    bool guards_ok = false;
+    if (fnfield_moves_are_call_args(body, b) && !is_binding_consumed(body, b) &&
+        !fnfield_local_leaves_scope(body, b)) {
+        const CtorDef *ctor = ad->ctors[0];
+        for (uint32_t fi = 0; fi < ctor->n_fields; fi++) {
+            if (!elab_field_is_boxed_fnfield(ctor, fi)) continue;
+            if (is_field_consumed(body, b, fi)) continue;
+            guards_ok = true;
+            break;
+        }
+    }
+    elab_fnfield_note_let(e, b, init, scope, guards_ok);
+    if (guards_ok && b->fnfield_owner && !fnfield_struct_escapes(scope, b, init))
+        b->drops_fn_fields = true;
+    if (guards_ok && b->fnfield_owner && !fnfield_struct_escapes_reaped(scope, b, init))
+        b->drops_fn_fields_reaped = true;
+}
+
 /* closure-stored-beyond-its-let-has-no-owner (a parameter the callee's result
  * takes over): mark every re-pack box written as a constructor's boxed
  * closure-field argument in `x` (poly_to_fat_.field_sink), so its header

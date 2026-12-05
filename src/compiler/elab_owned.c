@@ -334,6 +334,8 @@ static bool ov_def_reaches_container(const AdtDef *def) {
  * no place would leak it, and TUR-E0722 refuses it. */
 static bool ov_csum_type_closure(const Type *ft);
 static bool ov_csum_type_cstruct(const Type *ft);
+static bool ov_optc_cstruct(const Type *t);
+static bool ov_cstruct_optc_field(const AdtDef *d, uint32_t fi);
 static bool ov_nested_cstruct(const Type *t);
 static const AdtDef *ov_nested_part(const Type *t, int depth);
 static bool ov_reaches_sum_closure_t(const Type *t, bool in_sum, const AdtDef **path,
@@ -1088,8 +1090,10 @@ static bool ov_is_v_var(const OvWalk *w, const Expr *x) {
          * container the handle holds. */
         const Expr *se = ov_peel(x->as.get_field_.struct_expr);
         if (se && se->kind == EX_VAR && ov_is_v(w, se->as.var.binding) &&
-            ov_csum_type_cstruct(&se->as.var.binding->type) &&
-            (ov_is_container(&x->type) || ov_csum_type_closure(&x->type)))
+            (ov_csum_type_cstruct(&se->as.var.binding->type) ||
+             ov_optc_cstruct(&se->as.var.binding->type)) &&
+            (ov_is_container(&x->type) || ov_csum_type_closure(&x->type) ||
+             ov_optc_inner(&x->type, NULL)))
             return true;
         return ov_is_sv_var(w, x->as.get_field_.struct_expr) &&
                x->as.get_field_.field_idx == w->sfield;
@@ -2204,8 +2208,10 @@ static bool ov_ok(OvWalk *w, const Expr *x, bool value_free) {
                  * container is the handle, a plain field a value of its own. */
                 const Expr *se = ov_peel(x->as.get_field_.struct_expr);
                 const Binding *sb = (se && se->kind == EX_VAR) ? se->as.var.binding : NULL;
-                if (sb && ov_is_v(w, sb) && ov_csum_type_cstruct(&sb->type))
-                    return !(ov_is_container(&x->type) || ov_csum_type_closure(&x->type)) ||
+                if (sb && ov_is_v(w, sb) &&
+                    (ov_csum_type_cstruct(&sb->type) || ov_optc_cstruct(&sb->type)))
+                    return !(ov_is_container(&x->type) || ov_csum_type_closure(&x->type) ||
+                             ov_optc_inner(&x->type, NULL)) ||
                            value_free;
                 /* P7: down a chain of field reads of such a parameter nesting
                  * parts of containers, `(.ys (.inn p))`: a container or a part
@@ -2811,7 +2817,11 @@ static bool ov_ctor_local_slots(OvWalk *w, const Expr *c, const AdtDef *def,
         OvKind k;
         path[depth] = (uint8_t)fi;
         if (fa && fa->kind == EX_VAR && ov_is_v_var(w, fa)) {
-            if (*n >= room || !ov_struct_field_container(def, fi, &k)) return false;
+            /* (an optional container local, as a top-level optional
+             * container field: `(let [o (Some ..) r (Row 1 o)] ..)`) */
+            bool optc = depth == 0 && ov_cstruct_optc_field(def, fi) &&
+                        ov_optc_inner(&w->v->type, NULL);
+            if (*n >= room || (!optc && !ov_struct_field_container(def, fi, &k))) return false;
             int code = depth == 0 ? (int)fi : ov_leaf_code(root, path, depth + 1);
             if (code < 0) return false;
             fs[(*n)++] = code;
@@ -3654,6 +3664,9 @@ static const Expr *g_ov_fresh_ret;
  * whose arguments there are fresh gets a fresh value back. */
 static Binding *const *g_ov_fresh_params;
 static uint32_t g_ov_fresh_np, g_ov_fresh_pmask;
+/* (P5: ...and an optional container parameter among them is fresh to
+ * ov_optc_fresh, while ov_struct_param_mask decides) */
+static bool g_ov_fresh_optc;
 /* (P7: ...and the part parameters taken for owners of theirs while
  * owned_part_param_mask is computed) */
 static uint32_t g_ov_fresh_part_pmask;
@@ -3813,8 +3826,9 @@ static bool ov_param_candidate(const Binding *p) {
             * is handed to it whole (ov_csum_binder) */
            ov_csum_type_cstruct(&p->type) ||
            /* (P7: one nesting parts of containers, an element read of which
-            * is lent to it the same way) */
-           ov_nested_cstruct(&p->type);
+            * is lent to it the same way; and one holding optional
+            * containers) */
+           ov_nested_cstruct(&p->type) || ov_optc_cstruct(&p->type);
 }
 
 static bool owned_infer_returns_fresh_fn(const Binding *b, const Expr *body);
@@ -5230,7 +5244,11 @@ static int ov_ctor_param_slot(const Expr *c, const Binding *p, const AdtDef *def
         int h = -1;
         OvKind k;
         if (a && a->kind == EX_VAR && a->as.var.binding == p) {
-            if (!ov_struct_field_container(def, f, &k)) return -2;
+            /* (an optional container parameter, as a top-level optional
+             * container field: `(defn mkrow [o] (Row 2 o))`) */
+            bool optc = depth == 0 && ov_cstruct_optc_field(def, f) &&
+                        ov_optc_inner(&p->type, NULL);
+            if (!optc && !ov_struct_field_container(def, f, &k)) return -2;
             h = depth == 0 ? (int)f : ov_leaf_code(root, path, depth + 1);
             if (h < 0) return -2;
         } else {
@@ -5321,8 +5339,12 @@ static uint32_t ov_masked_call_fields(const Expr *x, const Binding *v, const Adt
         OvKind k;
         uint8_t path[4];
         uint32_t pn = 0;
-        if (!f || (f - 1 < OV_SLOT_LEAF ? !ov_struct_field_container(def, f - 1, &k)
-                                        : !ov_slot_path(def, (int)f - 1, path, &pn)))
+        /* (an optional container local, held as an optional container
+         * field: `(mkrow o)`) */
+        bool optc = f && f - 1 < OV_SLOT_LEAF && ov_cstruct_optc_field(def, f - 1) &&
+                    ov_optc_inner(&v->type, NULL);
+        if (!f || (!optc && (f - 1 < OV_SLOT_LEAF ? !ov_struct_field_container(def, f - 1, &k)
+                                                  : !ov_slot_path(def, (int)f - 1, path, &pn))))
             return 0;
         for (uint32_t j = 0; j < n; j++)
             if (fs[j] == (int)f - 1) return 0;
@@ -5354,7 +5376,10 @@ static uint32_t ov_struct_param_mask(Binding *b, Binding *const *params, uint32_
     for (uint32_t i = 0; i < n_params && i < 32; i++) {
         const Binding *p = params[i];
         if (!p || p->is_mut || p->is_mut_cell || p->is_borrow || (lent & (1u << i))) continue;
-        if (!ov_is_container(&p->type) || ov_payload_owner_arg(&p->type)) continue;
+        /* (P5: or an optional container, for an optional container field) */
+        if ((!ov_is_container(&p->type) || ov_payload_owner_arg(&p->type)) &&
+            !ov_optc_elem(&p->type, NULL))
+            continue;
         if (!ov_p_into_value(p, i, b, body, 0)) continue;
         cand |= 1u << i;
     }
@@ -5367,10 +5392,13 @@ static uint32_t ov_struct_param_mask(Binding *b, Binding *const *params, uint32_
     g_ov_fresh_np = n_params;
     g_ov_fresh_pmask = cand;
     g_ov_fresh_self = NULL;
+    bool soptc = g_ov_fresh_optc;
+    g_ov_fresh_optc = true;
     bool ok = ov_struct_whole_fresh(body, def, 0);
     /* (deep: its own calls are deep, the greatest fixed point again) */
     b->owned_struct_deep = true;
     bool deep = ok && ov_def_has_nested_container(def) && ov_struct_deep_fresh(body, def, 0);
+    g_ov_fresh_optc = soptc;
     g_ov_fresh_params = sp;
     g_ov_fresh_np = snp;
     g_ov_fresh_pmask = spm;
@@ -6348,6 +6376,8 @@ static const char *ov_local_shares(const Binding *b, int depth) {
 static const char *ov_own_arg_refusal(const Expr *a, Span at);
 static const Expr *ov_csum_arg_value(const Expr *a, const Expr *lt);
 static bool ov_borrow_value(const Expr *x);
+static bool ov_cstruct_optc_field(const AdtDef *d, uint32_t fi);
+
 
 /* P7: why the struct of containers `c` -- a value about to be moved into a
  * container, not a local -- does not own its containers, or NULL when it
@@ -6482,9 +6512,18 @@ static const char *ov_cstruct_value_refusal(const Expr *a, Span at) {
                 }
                 continue;
             }
-            /* (a closure field too: the container drops it with the struct) */
+            /* (a closure field too: the container drops it with the struct;
+             * and an optional container, its container with it) */
             bool clo = ov_struct_closure_field(sd, i);
-            if (!fa || (!ov_is_container(&ov_peel_fn_arg(fa)->type) && !clo)) continue;
+            if (!fa || (!ov_is_container(&ov_peel_fn_arg(fa)->type) && !clo &&
+                        !ov_cstruct_optc_field(sd, i)))
+                continue;
+            /* (`(None)` holds nothing -- its own type may stay open) */
+            if (ov_cstruct_optc_field(sd, i)) {
+                const Expr *nv = ov_peel(ov_csum_arg_value(fa, lt));
+                if (nv && nv->kind == EX_CALL && nv->as.call_.ctor && nv->as.call_.n_args == 0)
+                    continue;
+            }
             /* A defn's own parameter given to the field is consumed, as it is
              * when handed straight to a `^own` slot (P4): its callers owe it
              * an owner, and the struct's owner drops it. */
@@ -7878,8 +7917,47 @@ static bool ov_nested_cstruct(const Type *t) {
     return true;
 }
 
+/* P7: field `fi` of `d` is an optional container an element struct owns --
+ * `(defstruct Row [n : int xs : (Option (Vec int))])`: the niche word, the
+ * container or 0, freed by the inner container's descriptor (0 skipped). */
+static bool ov_cstruct_optc_field(const AdtDef *d, uint32_t fi) {
+    return d && ov_struct_field_optc(d, fi) &&
+           ov_optc_elem(d->ctors[0]->fields[fi].full_type, NULL);
+}
+
+/* P7: a struct whose fields are plain values, plain structs, containers,
+ * closures and optional containers, at least one of the last -- an element
+ * struct (ov_cstruct_elem) by its optional containers. */
+static bool ov_optc_cstruct(const Type *t) {
+    const AdtDef *d = ov_byval_struct(t);
+    if (!d || d->is_copy) return false;
+    const CtorDef *c = d->ctors[0];
+    bool any = false;
+    for (uint32_t fi = 0; fi < c->n_fields; fi++) {
+        const CtorField *f = &c->fields[fi];
+        if (!f->name || f->drop_inner_def || f->erased_adt) return false;
+        const Type *ft = f->full_type;
+        if (!ft) {
+            if (ov_scalar_kind(f->kind)) continue;
+            return false;
+        }
+        if (ov_scalar_kind(ft->kind) || ov_csum_type_plain_struct(ft)) continue;
+        if (ov_cstruct_optc_field(d, fi)) { any = true; continue; }
+        OvKind k;
+        if (ov_struct_field_container(d, fi, &k) && k != OC_NONE) continue;
+        if (ov_struct_closure_field(d, fi) && ov_csum_type_closure(ft)) continue;
+        return false;
+    }
+    return any;
+}
+
+bool elab_owned_struct_owns_containers(const Type *t) {
+    return g_opt_owned_containers && t && (ov_struct_has_container(t) || ov_optc_cstruct(t));
+}
+
 static bool ov_cstruct_elem_d(const Type *t) {
-    if (!t || (!ov_csum_type_cstruct(t) && !ov_nested_cstruct(t))) return false;
+    if (!t || (!ov_csum_type_cstruct(t) && !ov_nested_cstruct(t) && !ov_optc_cstruct(t)))
+        return false;
     /* (ov_csum_type_cstruct admits scalars, plain structs, containers and
      * boxed closures alone, so a struct's drop glue here is its closures'.) */
     const AdtDef *d = ov_byval_struct(t);
@@ -7895,9 +7973,22 @@ static bool ov_cstruct_elem_d(const Type *t) {
         if (ov_struct_closure_field(d, fi) && ov_csum_type_closure(ft)) continue;
         /* P7: an inline part of containers, walked in place. */
         if (ov_cstruct_part(d, fi, 1)) continue;
+        /* P7: an optional container, its niche word freed by the inner
+         * container's descriptor. */
+        if (ov_cstruct_optc_field(d, fi)) continue;
         if (!ov_is_container(ft) || ov_container_desc(ft, 1) == 0) return false;
     }
     return true;
+}
+
+/* The descriptor the glue frees field type `ft` by: a container's own, or
+ * an optional container's inner one (its niche word is the container). */
+static int64_t ov_cstruct_field_desc(const Type *ft) {
+    Type in;
+    if (!ft) return 0;
+    if (ov_is_container(ft)) return ov_container_desc(ft, 1);
+    if (ov_optc_elem(ft, &in)) return ov_container_desc(&in, 1);
+    return 0;
 }
 
 /* P7: field `fi` of the struct `d` a container's glue walks (an element
@@ -7919,7 +8010,7 @@ int elab_owned_cstruct_field(const AdtDef *d, uint32_t fi, int64_t *desc, const 
         *part = pd;
         return 0;
     }
-    *desc = (ft && ov_is_container(ft)) ? ov_container_desc(ft, 1) : 0;
+    *desc = ov_cstruct_field_desc(ft);
     return 0;
 }
 
@@ -7938,7 +8029,7 @@ bool elab_owned_glue_struct_field(int i, uint32_t fi, int64_t *desc) {
         *desc = -1;
         return true;
     }
-    *desc = (ft && ov_is_container(ft)) ? ov_container_desc(ft, 1) : 0;
+    *desc = ov_cstruct_field_desc(ft);
     return true;
 }
 
@@ -8144,6 +8235,20 @@ static Expr *ov_field_drop_call(Elab *e, const Binding *v, const AdtDef *def, ui
                         ft ? ov_elem_desc(ft) : 0, ft ? ov_mm_boxed_vals(ft) : false, span);
 }
 
+/* P5: the drop of the optional container field `fi` of the struct local
+ * `v`, `(match (. v xs) (Some __ov_place_c) (do FREE 0) (None) 0)`. */
+static Form *ov_optc_free_of(Elab *e, const Type *t, Form *scrut, Span sp);
+static Expr *ov_optc_field_drop_call(Elab *e, const Binding *v, const AdtDef *def,
+                                     uint32_t fi, Span span) {
+    const CtorField *f = &def->ctors[0]->fields[fi];
+    Form *fm = ov_optc_free_of(e, f->full_type, ov_cform(e, v, f->name, span), span);
+    bool saved = g_ov_building_drop;
+    g_ov_building_drop = true;
+    Expr *r = elab_form(e, fm);
+    g_ov_building_drop = saved;
+    return r;
+}
+
 /* Wrap `call` as scope-exit drop glue. */
 static Expr *ov_drop_defer(Elab *e, Expr *call, Span span) {
     Expr *d = expr_new(e->arena, EX_DEFER, TYPE_NIL, span);
@@ -8227,6 +8332,12 @@ static Expr **ov_sum_struct_slot(Expr *x) {
  * call of a rebuild (owned_rebuilds) over fresh containers alone or over a
  * by-value source handed such a struct -- a builder chain, `(add (add (make)
  * 1) 2)`. */
+/* An argument a builder's value holds is fresh: a container, or an optional
+ * container (its own freshness). */
+static bool ov_arg_fresh(const Expr *a) {
+    return a && ov_optc_elem(&a->type, NULL) ? ov_optc_fresh(a, 0) : ov_fresh(a, 0);
+}
+
 static bool ov_struct_whole_fresh(const Expr *x, const AdtDef *def, int depth) {
     if (depth > 16) return false;
     const Expr *hoist;
@@ -8270,6 +8381,10 @@ static bool ov_struct_whole_fresh(const Expr *x, const AdtDef *def, int depth) {
             if (ov_struct_field_container(def, fi, &kind) &&
                 !ov_fresh(ov_unhoist_arg(hoist, c->as.call_.args[fi]), 0))
                 return false;
+            /* (an optional container field: a struct local drops it) */
+            if (ov_cstruct_optc_field(def, fi) &&
+                !ov_optc_fresh(ov_unhoist_arg(hoist, c->as.call_.args[fi]), 0))
+                return false;
         }
         return true;
     }
@@ -8287,7 +8402,7 @@ static bool ov_struct_whole_fresh(const Expr *x, const AdtDef *def, int depth) {
         fb->owned_sum_param_mask) {
         for (uint32_t i = 0; i < 32; i++) {
             if (!(fb->owned_sum_param_mask & (1u << i))) continue;
-            if (i >= c->as.call_.n_args || !ov_fresh(c->as.call_.args[i], 0)) return false;
+            if (i >= c->as.call_.n_args || !ov_arg_fresh(c->as.call_.args[i])) return false;
         }
         return true;
     }
@@ -8313,7 +8428,7 @@ static bool ov_part_args_fresh(const Expr *c, const Binding *fb, int depth) {
         if (i >= c->as.call_.n_args) return false;
         const Expr *a = c->as.call_.args[i];
         if (fb->owned_sum_param_mask & (1u << i)) {
-            if (!ov_fresh(a, 0)) return false;
+            if (!ov_arg_fresh(a)) return false;
             continue;
         }
         const AdtDef *pd = a ? ov_byval_struct(&a->type) : NULL;
@@ -8690,7 +8805,7 @@ static bool ov_masked_call_partial(const Expr *c, const Expr *hoist, const AdtDe
     for (uint32_t i = 0; i < 32; i++) {
         if (!(fb->owned_sum_param_mask & (1u << i))) continue;
         if (i >= c->as.call_.n_args) return false;
-        if (ov_fresh(ov_unhoist_arg(hoist, c->as.call_.args[i]), 0)) continue;
+        if (ov_arg_fresh(ov_unhoist_arg(hoist, c->as.call_.args[i]))) continue;
         uint32_t b = i < 8 ? (uint32_t)((fb->owned_struct_param_fields >> (8 * i)) & 0xffu) : 0;
         /* (A nested part's container held: no field of its own.) */
         if (b > OV_SLOT_LEAF) continue;
@@ -8735,10 +8850,15 @@ static uint32_t ov_struct_field_drops(Elab *e, Binding *v, const Expr *init,
         return 0;
     uint32_t n = 0;
     for (uint32_t fi = 0; fi < def->ctors[0]->n_fields && n < room; fi++) {
-        OvKind kind;
-        if (!ov_struct_field_container(def, fi, &kind)) continue;
+        OvKind kind = OC_NONE;
+        /* P5: an optional container field, `(Option (Vec int))`: its
+         * container, when there is one, dropped as the field's. */
+        bool optc = ov_cstruct_optc_field(def, fi);
+        if (!optc && !ov_struct_field_container(def, fi, &kind)) continue;
         if (partial ? fi < 64 && (held & (1ull << fi))
-                    : !whole && !ov_fresh(ov_unhoist_arg(hoist, c->as.call_.args[fi]), 0))
+                    : !whole &&
+                          !(optc ? ov_optc_fresh(ov_unhoist_arg(hoist, c->as.call_.args[fi]), 0)
+                                 : ov_fresh(ov_unhoist_arg(hoist, c->as.call_.args[fi]), 0)))
             continue;
         bool freed = false;
         OvTentSet tent;
@@ -8750,12 +8870,13 @@ static uint32_t ov_struct_field_drops(Elab *e, Binding *v, const Expr *init,
         g_ov_tent = NULL;
         /* P5: the value hands it on some leaves only, `(if c (.tag o) ...)`:
          * dropped on the others (ov_sv_cond_handoff). */
-        if (!fok && ov_sv_cond_handoff(e, v, def, fi, NULL, kind, later, nl, bodyp, span))
+        if (!fok && !optc &&
+            ov_sv_cond_handoff(e, v, def, fi, NULL, kind, later, nl, bodyp, span))
             *handed = true;
         if (!fok || (freed && tent.n)) continue;
         /* The field's discards free what they replace, as a container
          * local's do (ov_elem_patch). */
-        ov_field_elem_patch(e, v, def, fi, later, nl, *bodyp);
+        if (!optc) ov_field_elem_patch(e, v, def, fi, later, nl, *bodyp);
         if (freed) continue;
         Binding *named = ov_drop_name_target(e, v);
         if (!named) continue;
@@ -8766,7 +8887,8 @@ static uint32_t ov_struct_field_drops(Elab *e, Binding *v, const Expr *init,
         bool was_moved = named->is_moved;
         Span moved_at = named->moved_at;
         named->is_moved = false;
-        Expr *call = ov_field_drop_call(e, v, def, fi, kind, span);
+        Expr *call = optc ? ov_optc_field_drop_call(e, v, def, fi, span)
+                          : ov_field_drop_call(e, v, def, fi, kind, span);
         named->is_moved = was_moved;
         named->moved_at = moved_at;
         if (!call) continue;
@@ -8811,6 +8933,8 @@ static bool ov_slocal_owns_field(const Binding *v, const AdtDef *def, uint32_t f
     if (c->kind != EX_CALL || c->as.call_.ctor != def->ctors[0] ||
         c->as.call_.n_args != def->ctors[0]->n_fields)
         return false;
+    if (ov_cstruct_optc_field(def, fi))
+        return ov_optc_fresh(ov_unhoist_arg(hoist, c->as.call_.args[fi]), 0);
     return ov_fresh(ov_unhoist_arg(hoist, c->as.call_.args[fi]), 0);
 }
 
@@ -9328,6 +9452,7 @@ static void ov_leaf_leftovers(Elab *e, Expr **slot, int d, Span sp) {
 }
 
 static Form *ov_optc_free_named(Elab *e, const Type *t, const char *old, Span sp);
+static Form *ov_optc_free_of(Elab *e, const Type *t, Form *scrut, Span sp);
 static Form *ov_csum_free_named(Elab *e, const Type *t, const char *old, int64_t id, Span sp);
 static Form *ov_dsum_free_named(Elab *e, const char *nm, Span sp);
 static bool ov_csum_local_type(const Type *t);
@@ -12052,7 +12177,7 @@ static Expr *ov_scope_drops(Elab *e, LetBinding *binds, uint32_t n_binds,
         }
         bool container = ov_is_container(&v->type);
         if (!container && !ov_struct_has_container(&v->type) &&
-            !ov_struct_has_nested_container(&v->type))
+            !ov_struct_has_nested_container(&v->type) && !ov_optc_cstruct(&v->type))
             continue;
         experiment_warn_if_used("owned-containers");
         /* A struct local handed whole to a function is moved in the base
@@ -12446,6 +12571,10 @@ static bool ov_cstruct_field_of(const Expr *p) {
         !ov_cstruct_elem(&p->as.get_field_.struct_expr->type))
         return false;
     if (ov_is_container(&p->type) || ov_owning_type(&p->type)) return true;
+    /* (an optional container field: its container is the element's) */
+    if (ov_cstruct_optc_field(ov_byval_struct(&p->as.get_field_.struct_expr->type),
+                              p->as.get_field_.field_idx))
+        return true;
     const AdtDef *sd = ov_byval_struct(&p->as.get_field_.struct_expr->type);
     const AdtDef *pd = ov_byval_struct(&p->type);
     uint32_t fi = p->as.get_field_.field_idx;
@@ -19788,6 +19917,9 @@ static bool ov_let_leaves_fresh(const Expr *x, int d, bool optc);
 static bool ov_optc_fresh(const Expr *x, int d) {
     x = ov_peel(x);
     if (!x || d > 8) return false;
+    /* (P5: an optional container parameter a builder's value holds, taken
+     * for fresh while ov_struct_param_mask decides it) */
+    if (g_ov_fresh_optc && x->kind == EX_VAR && ov_fresh_param(x->as.var.binding)) return true;
     switch (x->kind) {
         case EX_CALL:
             if (!x->as.call_.ctor) {
@@ -23321,6 +23453,12 @@ static Form *ov_optc_free_form(Elab *e, const Binding *b, Span sp) {
 /* `(match OLD (Some __ov_place_c) (do FREE(__ov_place_c) 0) (None) 0)` for
  * an optional container of type `t` bound to OLD. */
 static Form *ov_optc_free_named(Elab *e, const Type *t, const char *old, Span sp) {
+    return ov_optc_free_of(e, t, form_sym(e->arena, sp, intern_cstr(e->st, old)), sp);
+}
+
+/* ...the same over the form `scrut`, read once (`(. r xs)`, a struct
+ * local's optional container field). */
+static Form *ov_optc_free_of(Elab *e, const Type *t, Form *scrut, Span sp) {
     Arena *a = e->arena;
     Type in;
     if (!ov_optc_inner(t, &in)) return form_int(a, sp, 0);
@@ -23339,7 +23477,7 @@ static Form *ov_optc_free_named(Elab *e, const Type *t, const char *old, Span sp
                         form_sym(a, sp, intern_cstr(e->st, "__ov_place_c")) };
     Form *none_i[1] = { form_sym(a, sp, intern_cstr(e->st, "None")) };
     Form *m_i[6] = { form_sym(a, sp, intern_cstr(e->st, "match")),
-                     form_sym(a, sp, intern_cstr(e->st, old)),
+                     scrut,
                      form_list(a, sp, some_i, 2),
                      form_list(a, sp, do_i, 3),
                      form_list(a, sp, none_i, 1),
@@ -24340,8 +24478,30 @@ static bool ov_form_elem_containers(Elab *e, const Form *f) {
 /* P7 N: `(vec-get G i)` of a place whose elements are containers, or a read
  * out of such a read, `(vec-get (vec-get G i) j)` (counted whatever the
  * inner element is: an extra count only defers a free). */
+/* A field read's struct operand, `X` of `(. X f)` / `(.f X)` (through an
+ * ascription), or NULL when `f` is no field read. */
+static const Form *ov_form_field_operand(Elab *e, const Form *f) {
+    while (f && f->tag == F_LIST && f->as.list.len == 3 && f->as.list.items[0] &&
+           f->as.list.items[0]->tag == F_SYM && f->as.list.items[0]->as.sym == e->sym_ascribe)
+        f = f->as.list.items[1];
+    if (!f || f->tag != F_LIST || f->as.list.len < 2 || !f->as.list.items[0] ||
+        f->as.list.items[0]->tag != F_SYM || !f->as.list.items[0]->as.sym)
+        return NULL;
+    const char *h = f->as.list.items[0]->as.sym->name;
+    if (strcmp(h, ".") == 0 && f->as.list.len == 3) return f->as.list.items[1];
+    if (h[0] == '.' && h[1] && h[1] != '.' && f->as.list.len == 2) return f->as.list.items[1];
+    return NULL;
+}
+
 static Binding *ov_form_elem_container_read_place(Elab *e, const Form *f) {
     for (int depth = 0; depth < 6; depth++) {
+        /* (a field of an element read holds what the element holds:
+         * `(.xs (vec-get G 0))`, a struct of containers' field) */
+        for (int g = 0; g < 4; g++) {
+            const Form *op = ov_form_field_operand(e, f);
+            if (!op) break;
+            f = op;
+        }
         if (!f || f->tag != F_LIST || f->as.list.len < 2) return NULL;
         const Form *h = f->as.list.items[0];
         if (!h || h->tag != F_SYM || !h->as.sym || !ov_read_op_name(h->as.sym->name))
@@ -24357,6 +24517,9 @@ static Binding *ov_form_elem_container_read_place(Elab *e, const Form *f) {
 static Binding *ov_form_elem_read_place(Elab *e, const Form *f) {
     if (!f || f->tag != F_LIST || f->as.list.len < 2) return NULL;
     const Form *h = f->as.list.items[0];
+    /* (a field read of an element read: ov_form_elem_container_read_place
+     * looks through it) */
+    if (ov_form_field_operand(e, f)) return ov_form_elem_container_read_place(e, f);
     if (!h || h->tag != F_SYM || !h->as.sym || !ov_read_op_name(h->as.sym->name))
         return NULL;
     Binding *pb = ov_form_container_place(e, f->as.list.items[1]);
@@ -25469,13 +25632,33 @@ static void ov_gp_walk(OvGp *w, const Expr *x, bool value_free) {
                     /* A macro's read (map-get) is the value of the `let` it
                      * expands to. */
                     const Expr *rv = ov_peel(init);
+                    const Expr *hl = NULL; /* the last `let` peeled */
                     for (int guard = 0; rv && guard < 8; guard++) {
-                        if (rv->kind == EX_LET) rv = ov_peel(rv->as.let_.body);
-                        else if (rv->kind == EX_DO && ov_do_value_items(rv) > 0)
+                        if (rv->kind == EX_LET) {
+                            hl = rv;
+                            rv = ov_peel(rv->as.let_.body);
+                        } else if (rv->kind == EX_DO && ov_do_value_items(rv) > 0) {
                             rv = ov_peel(rv->as.do_.items[ov_do_value_items(rv) - 1]);
-                        else break;
+                        } else {
+                            break;
+                        }
                     }
                     const Expr *rc = ov_read_container(rv);
+                    /* (A field read of an element read under an effect
+                     * unit's operand hoist, `(let [__ctlhoist_N (vec-get g
+                     * i)] (. __ctlhoist_N xs))`, as the interpreter
+                     * elaborates `(.xs (vec-get g i))`: the read's
+                     * container, as without the hoist.) */
+                    if (!rc && hl && rv && rv->kind == EX_GET_FIELD && ov_cstruct_field_of(rv)) {
+                        const Expr *se = ov_peel(rv->as.get_field_.struct_expr);
+                        for (uint32_t j = 0; se && se->kind == EX_VAR && j < hl->as.let_.n; j++) {
+                            const LetBinding *hb = &hl->as.let_.bindings[j];
+                            if (hb->binding && hb->binding == se->as.var.binding &&
+                                hb->binding->name &&
+                                strncmp(hb->binding->name->name, "__ctlhoist_", 11) == 0)
+                                rc = ov_read_container(hb->init);
+                        }
+                    }
                     const Binding *rg = rc ? ov_gp_place(w, rc) : NULL;
                     if (rg && ov_gp_closures(w, rc) && lb && lb->name &&
                         strncmp(lb->name->name, "__", 2) != 0)
@@ -25576,8 +25759,11 @@ static uint32_t ov_fresh_struct_fields(const Expr *x, uint32_t *out, uint32_t ro
     uint32_t n = 0;
     for (uint32_t fi = 0; fi < def->ctors[0]->n_fields; fi++) {
         OvKind kind;
-        if (!ov_struct_field_container(def, fi, &kind)) continue;
-        if (!ov_fresh(ov_unhoist_arg(hoist, c->as.call_.args[fi]), 0)) continue;
+        /* (an optional container field too, handed a fresh option) */
+        bool optc = ov_cstruct_optc_field(def, fi);
+        if (!optc && !ov_struct_field_container(def, fi, &kind)) continue;
+        const Expr *fa = ov_unhoist_arg(hoist, c->as.call_.args[fi]);
+        if (optc ? !ov_optc_fresh(fa, 0) : !ov_fresh(fa, 0)) continue;
         if (out && n < room) out[n] = fi;
         n++;
     }
@@ -25830,7 +26016,7 @@ static bool ov_discard_fresh(Elab *e, const Expr *x, bool *whole) {
         return false;
     const Type *t = &x->type;
     if (ov_byval_struct(t)) {
-        if (!ov_struct_has_container(t)) return false;
+        if (!ov_struct_has_container(t) && !ov_optc_cstruct(t)) return false;
         if (ov_fresh_struct_fields(x, NULL, 0)) return true;
         const AdtDef *sd = ov_byval_struct(t);
         if (ov_struct_whole_fresh(x, sd, 0) ||
@@ -26106,15 +26292,20 @@ static uint32_t ov_bound_value_drops(Elab *e, Binding *tb, const Expr *init, boo
         if (whole) {
             for (uint32_t fi = 0; fi < def->ctors[0]->n_fields && nf < 16; fi++) {
                 OvKind fk;
-                if (ov_struct_field_container(def, fi, &fk)) fis[nf++] = fi;
+                if (ov_struct_field_container(def, fi, &fk) || ov_cstruct_optc_field(def, fi))
+                    fis[nf++] = fi;
             }
         } else {
             nf = ov_fresh_struct_fields(init, fis, 16);
         }
         for (uint32_t q = 0; q < nf; q++) {
             OvKind fk;
-            (void)ov_struct_field_container(def, fis[q], &fk);
-            Expr *dc = ov_field_drop_call(e, tb, def, fis[q], fk, sp);
+            /* (an optional container field: its Some's container) */
+            Expr *dc = ov_cstruct_optc_field(def, fis[q])
+                           ? ov_optc_field_drop_call(e, tb, def, fis[q], sp)
+                       : ov_struct_field_container(def, fis[q], &fk)
+                           ? ov_field_drop_call(e, tb, def, fis[q], fk, sp)
+                           : NULL;
             if (dc && nd < cap) drops[nd++] = ov_drop_defer(e, dc, sp);
         }
         /* ...and its nested parts' when the value made each fresh. */
@@ -26190,10 +26381,12 @@ Expr *elab_owned_hoist_fresh_args(Elab *e, Expr *call) {
         /* A struct built over fresh containers, handed by value to a
          * parameter the callee lends: its fresh fields are freed after the
          * call (P5's struct-local drop, for an unnamed struct). */
-        if (ov_byval_struct(&ra->type) && ov_struct_has_container(&ra->type)) {
+        if (ov_byval_struct(&ra->type) &&
+            (ov_struct_has_container(&ra->type) || ov_optc_cstruct(&ra->type))) {
             if (i < 32 && fb->nonretain_inferred &&
                 (fb->owned_struct_lend_mask & (1u << i)) &&
-                !ov_struct_has_container(&call->type)) {
+                !ov_struct_has_container(&call->type) && !ov_optc_cstruct(&call->type) &&
+                !ov_optc_inner(&call->type, NULL)) {
                 if (ov_fresh_struct_fields(ra, NULL, 0)) {
                     hoist[i] = true;
                     nh++;

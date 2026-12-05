@@ -5858,6 +5858,69 @@ static Expr *elab_hoist_nested_type_def(Elab *e, const Form *call, Expr *def) {
     return e_nil(e, call->span);
 }
 
+/* closure-struct-handed-straight-to-reader-leaks: `(call (Cb 2 (fn ..)))`
+ * leaked the closure.  A `let` of the struct frees it after a call that only
+ * reads it (fnfield-moved-struct-lent-to-reader-leaks), but an argument had
+ * no binder to own it.  Bind each fresh closure-owning struct argument of a
+ * statically dispatched call to a temp of its own, so the call reads `(let
+ * [t (Cb 2 (fn ..))] (call t))` and the temp owns it as that binder would
+ * (elab_fnfield_own_arg_temp).  Not for a tail call (the free after it would
+ * cost its jump), a constructor (it keeps the struct), a call whose value
+ * could carry the struct out, or -- under owned-containers -- a struct whose
+ * containers that flag's own argument hoist frees.  Returns how many
+ * arguments it bound, their bindings in *out. */
+static uint32_t elab_call_bind_fnfield_args(Elab *e, Expr *call, LetBinding **out) {
+    *out = NULL;
+    if (g_interpret_mode || !call || call->kind != EX_CALL || call->as.call_.fn_expr ||
+        call->as.call_.ctor || !call_dispatch_is_static(call) || call->as.call_.wants_tailcall)
+        return 0;
+    const Binding *fb = call->as.call_.fn_binding;
+    if (!fb || !fb->is_global || fb->body_is_inline_c ||
+        (e->current_fn_name && fb->name == e->current_fn_name) ||
+        fnfield_result_can_carry(call->type))
+        return 0;
+    uint32_t n = call->as.call_.n_args, nb = 0;
+    LetBinding *lbs = NULL;
+    for (uint32_t i = 0; i < n; i++) {
+        Expr *a = call->as.call_.args[i];
+        const Expr *p = a;
+        while (p && p->kind == EX_ASCRIBE) p = p->as.ascribe_.inner;
+        if (!p || p->kind != EX_CALL || p->as.call_.fn_expr) continue;
+        if (!elab_type_owns_boxed_fnfield(a->type) || elab_owned_struct_owns_containers(&a->type))
+            continue;
+        if (!elab_fnfield_init_is_fresh(a)) continue;
+        if (!lbs) lbs = (LetBinding *)arena_alloc(e->arena, n * sizeof(LetBinding));
+        char nm[40];
+        snprintf(nm, sizeof nm, "__fnarg_%u", elab_fresh_id(e));
+        Binding *tb = binding_new(e, intern_cstr(e->st, nm), a->type, false, false, a->span);
+        memset(&lbs[nb], 0, sizeof lbs[nb]);
+        lbs[nb].binding = tb;
+        lbs[nb].init = a;
+        Expr *v = expr_new(e->arena, EX_VAR, a->type, a->span);
+        v->as.var.binding = tb;
+        call->as.call_.args[i] = v;
+        nb++;
+    }
+    *out = lbs;
+    return nb;
+}
+
+/* ...and the `let` that binds them around the call (as the flag's hoists left
+ * it), each temp owning its struct's closures as that `let`'s binder. */
+static Expr *elab_call_wrap_fnfield_args(Elab *e, Expr *r, LetBinding *lbs, uint32_t nl) {
+    Expr *body = expr_new(e->arena, EX_DO, r->type, r->span);
+    body->as.do_.items = (Expr **)arena_alloc(e->arena, sizeof(Expr *));
+    body->as.do_.items[0] = r;
+    body->as.do_.n = 1;
+    Expr *let = expr_new(e->arena, EX_LET, r->type, r->span);
+    let->as.let_.bindings = lbs;
+    let->as.let_.n = nl;
+    let->as.let_.body = body;
+    for (uint32_t j = 0; j < nl; j++)
+        elab_fnfield_own_arg_temp(e, lbs[j].binding, lbs[j].init, let);
+    return let;
+}
+
 Expr *elab_call(Elab *e, Form *call) {
     if (g_elab_call_depth == 0) g_elab_call_depth_reported = false;
     if (g_elab_call_depth >= ELAB_CALL_DEPTH_STACK_FLOOR &&
@@ -5895,6 +5958,11 @@ Expr *elab_call(Elab *e, Form *call) {
     g_elab_call_depth++;
     Expr *r = elab_call_inner(e, call);
     g_elab_call_depth--;
+    /* closure-struct-handed-straight-to-reader-leaks: a fresh struct of
+     * closures handed whole to a call is bound to a temp first, which frees
+     * them after the call as a `let` of it would. */
+    LetBinding *fn_lbs = NULL;
+    uint32_t fn_nl = (r && r->kind == EX_CALL) ? elab_call_bind_fnfield_args(e, r, &fn_lbs) : 0;
     /* owned-containers-plan P5: a fresh container handed straight to a
      * callee that only reads it is freed once the call is done. */
     if (g_opt_owned_containers && r) r = elab_owned_hoist_fresh_args(e, r);
@@ -5902,6 +5970,7 @@ Expr *elab_call(Elab *e, Form *call) {
      * scope frees what the getter does not hand out. */
     if (g_opt_owned_containers && r && r->kind == EX_CALL)
         r = elab_owned_hoist_fresh_field_src(e, r);
+    if (fn_nl && r) r = elab_call_wrap_fnfield_args(e, r, fn_lbs, fn_nl);
     /* panic-location-names-the-runtime-not-the-call-site: a call written in
      * a macro's TEMPLATE (`vec-set!` expanding to `vec-set-o!`) carries the
      * macro use the program wrote, so a panic its callee raises names that
@@ -9338,10 +9407,22 @@ static bool call_bind_assoc_projections(Elab *e, const Form *call,
  * dispatch (abstract receiver / return type) is stamped TENTATIVELY: the
  * callee that runs is only known per monomorph at emit, which re-resolves it
  * and asks the freshness question of that binding before freeing anything. */
+/* A take of a container's element (vec-pop!, vec-remove!, vec-replace!,
+ * mutmap-take!): the container gave the element up, so the caller owns any
+ * payload box it holds -- the emitter's by-value payload drop answers it
+ * (emit_call_takes_boxed_elem, which also decides whether there is a box). */
+static bool call_takes_elem(const Expr *a) {
+    if (!a || a->kind != EX_CALL || a->as.call_.fn_expr || a->as.call_.ctor) return false;
+    const Binding *fb = a->as.call_.fn_binding;
+    const char *n = (fb && fb->is_global && fb->name) ? fb->name->name : NULL;
+    return n && (strcmp(n, "vec-pop!") == 0 || strcmp(n, "vec-remove!") == 0 ||
+                 strcmp(n, "vec-replace!") == 0 || strcmp(n, "mutmap-take!") == 0);
+}
+
 static void stamp_fresh_sum_arg(Expr *arg) {
     Expr *a = arg;
     while (a && a->kind == EX_ASCRIBE) a = a->as.ascribe_.inner;
-    if (call_returns_fresh_sum_box(a) ||
+    if (call_returns_fresh_sum_box(a) || call_takes_elem(a) ||
         (a && a->kind == EX_CALL && a->as.call_.dict_arg &&
          !call_dispatch_is_static(a)))
         a->sum_box_drop_after = true;

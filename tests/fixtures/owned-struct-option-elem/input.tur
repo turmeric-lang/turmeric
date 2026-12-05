@@ -1,0 +1,70 @@
+;; A Vec, MutableMap or Map of a struct with an `(Option (Vec int))` field
+;; owns the container the field holds, as it owns a container field's: the
+;; program's glue frees the field's niche word -- the container, or 0 for
+;; `None` -- by the inner container's descriptor, with the element, its
+;; overwrites and the container's own free.  A push moves the struct in
+;; (built here over `None` or a fresh option, or by a builder over one), and
+;; a read of the field borrows the element.
+;;
+;; Leak-checked: flag off, every Vec a field holds leaks.
+(defstruct Row [n : int xs : (Option (Vec int))])
+(defstruct Both [items : (Vec int) xs : (Option (Vec int))])
+
+(def ^mut rows : (Vec Row) (vec-new))
+
+(defn rsum [r : Row] : int
+  (match (.xs r)
+    (Some ys) (vec-len ys)
+    (None)    0))
+
+(defn mkrow [o : (Option (Vec int))] : Row
+  (Row 2 o))
+
+;; A local Vec: pushes, an overwrite, a take and the scope's drop.
+(defn local-vec [] : int
+  (let [v (vec-new)]
+    (vec-push! v (Row 1 (Some (vec-of 1 2))))
+    (vec-push! v (Row 2 (None)))
+    (vec-push! v (mkrow (Some (vec-of 4 5 6))))
+    (vec-set! v 1 (Row 3 (Some (vec-of 5))))
+    (let [r (vec-pop! v)]
+      (+ (rsum r) (+ (rsum (vec-get v 0)) (vec-len v))))))
+
+;; A MutableMap: an overwrite frees the row it replaces.
+(defn local-mutmap [] : int
+  (let [m : (MutableMap int Row) (mutmap-new)]
+    (mutmap-set! m 1 1 (Row 1 (Some (vec-of 1 2))))
+    (mutmap-set! m 1 1 (Row 2 (None)))
+    (mutmap-set! m 2 2 (Row 2 (Some (vec-of 1 2 3))))
+    (+ (rsum (mutmap-get m 2 2)) (mutmap-len m))))
+
+;; A persistent Map: each row goes with the last version holding it.
+(defn local-map [] : int
+  (let [m  (map-assoc (map-assoc (map-new) 1 (Row 1 (Some (vec-of 1 2))))
+                      2 (Row 2 (Some (vec-of 3))))
+        m2 (map-assoc m 1 (Row 4 (None)))]
+    (+ (map-count m) (rsum (map-get m2 2)))))
+
+;; A global Vec of them is a place: `set!` frees the rows it held.
+(defn global-vec [] : int
+  (do (vec-push! rows (Row 1 (Some (vec-of 1 2))))
+      (let [k (rsum (vec-get rows 0))]
+        (set! rows (vec-new))
+        (vec-push! rows (Row 2 (Some (vec-of 1 2 3))))
+        (+ k (rsum (vec-get rows 0))))))
+
+;; Beside a container field.
+(defn both [] : int
+  (let [v (vec-new)]
+    (vec-push! v (Both (vec-of 1) (Some (vec-of 1 2))))
+    (vec-push! v (Both (vec-of 3) (None)))
+    (vec-set! v 0 (Both (vec-new) (Some (vec-of 9))))
+    (vec-len v)))
+
+(defn main [] : int
+  (println (local-vec))
+  (println (local-mutmap))
+  (println (local-map))
+  (println (global-vec))
+  (println (both))
+  0)

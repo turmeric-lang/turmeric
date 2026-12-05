@@ -11586,6 +11586,46 @@ void emit_owned_carrier_clear(const char *cname) {
         }
 }
 
+/* owned-containers-plan P7: the owned carriers of takes whose payload box the
+ * caller owns too -- `(psum (vec-pop! v))` over a `(Vec (Option Pos))`.  The
+ * bridge frees the element box; the copy it hands the reader still holds the
+ * payload, which the reader only lends.  Consumed by the bridge, which queues
+ * the copy (emit_vsp_pending_push); reset with the table above. */
+static char   **g_ownp_tab;
+static Type    *g_ownp_types;
+static uint32_t g_ownp_n;
+static uint32_t g_ownp_cap;
+
+void emit_owned_carrier_payload_mark(const char *cname, Type t) {
+    if (!cname) return;
+    if (g_ownp_n == g_ownp_cap) {
+        uint32_t nc = g_ownp_cap ? g_ownp_cap * 2 : 16;
+        char **nt = (char **)realloc(g_ownp_tab, nc * sizeof(char *));
+        if (!nt) return;
+        g_ownp_tab = nt;
+        Type *ny = (Type *)realloc(g_ownp_types, nc * sizeof(Type));
+        if (!ny) return;
+        g_ownp_types = ny;
+        g_ownp_cap = nc;
+    }
+    g_ownp_tab[g_ownp_n] = strdup(cname);
+    g_ownp_types[g_ownp_n] = t;
+    g_ownp_n++;
+}
+
+bool emit_owned_carrier_payload_take(const char *cname, Type *out) {
+    if (!cname) return false;
+    for (uint32_t i = 0; i < g_ownp_n; i++)
+        if (strcmp(g_ownp_tab[i], cname) == 0) {
+            if (out) *out = g_ownp_types[i];
+            free(g_ownp_tab[i]);
+            g_ownp_tab[i] = g_ownp_tab[--g_ownp_n];
+            g_ownp_types[i] = g_ownp_types[g_ownp_n];
+            return true;
+        }
+    return false;
+}
+
 /* container-element-form-plan CE2 (read half): C temp names that hold a RAW
  * Vec slot word -- the hoist temp of `vec-get` / `vec-pop!` / the
  * `vec-data-get-checked__` core.  By default (the Option niche) a niche
@@ -11647,6 +11687,13 @@ void emit_localvar_reset(void) {
     g_own_tab = NULL;
     g_own_tab_n = 0;
     g_own_tab_cap = 0;
+    for (uint32_t i = 0; i < g_ownp_n; i++) free(g_ownp_tab[i]);
+    free(g_ownp_tab);
+    free(g_ownp_types);
+    g_ownp_tab = NULL;
+    g_ownp_types = NULL;
+    g_ownp_n = 0;
+    g_ownp_cap = 0;
     for (uint32_t i = 0; i < g_slot_tab_n; i++) free(g_slot_tab[i]);
     free(g_slot_tab);
     g_slot_tab = NULL;

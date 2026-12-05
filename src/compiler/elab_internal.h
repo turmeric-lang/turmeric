@@ -2308,6 +2308,12 @@ bool fnfield_result_can_carry(Type t);
  * `guards_ok` is every condition for the scope-end free except ownership. */
 void elab_fnfield_note_let(Elab *e, Binding *b, const Expr *init,
                            const Expr *scope, bool guards_ok);
+/* The temp a call binds a fresh closure-owning struct argument to, owned as
+ * a `let` of it in `scope` (that `let`) would own it. */
+void elab_fnfield_own_arg_temp(Elab *e, Binding *b, const Expr *init, const Expr *scope);
+/* owned-containers-plan P5: a struct whose containers the flag's argument
+ * hoist frees (elab_owned_hoist_fresh_args). */
+bool elab_owned_struct_owns_containers(const Type *t);
 /* fnfield-owner-struct-copy-outlives-scope: Binding.nonretain_fnfield_param_mask,
  * stamped once the body is elaborated and decided again at the end. */
 void elab_stamp_fnfield_param_mask(Elab *e, Binding *b, Binding **params,

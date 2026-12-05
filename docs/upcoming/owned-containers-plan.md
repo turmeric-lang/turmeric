@@ -3568,6 +3568,77 @@ Each phase lands with a leak-checked fixture for what it frees and an
        `owned-sum-elem-map`, `owned-elem-match-binder-across-set` (both
        leak-checked), `errors/owned-node-map-read-pushed`.
 
+     - **A struct with an `(Option (Vec int))` field, as an element and as
+       a local** (2026-12-05). `(defstruct Row [n : int xs : (Option (Vec
+       int))])` leaked the field's Vec everywhere but a struct global: in a
+       Vec, MutableMap or Map of Rows, and in a Row local. Such a struct is
+       an owning element now (`ov_optc_cstruct`, `ov_cstruct_elem_d`): its
+       glue frees the field by the inner container's descriptor
+       (`ov_cstruct_field_desc`), and a global `(Vec Row)` is a place (it
+       was TUR-E0722). R1 holds at the constructor -- the field takes `None`
+       or a fresh option -- and R2 at the read: `(.xs (vec-get v 0))` is a
+       borrow (`ov_cstruct_field_of`), so a binder of it used after a
+       `vec-set!` of its element, an element bound with `let` and read
+       after one, or a binder pushed elsewhere is TUR-E0720. A Row passed
+       to a function that only reads it is lent (`ov_param_candidate`), and
+       a builder over an `(Option (Vec int))` parameter, `(defn mkrow [o]
+       (Row 2 o))`, is a fresh source where its argument is
+       (`ov_struct_param_mask`, `g_ov_fresh_optc`). A Row local whose field
+       was bound fresh drops it at scope exit (`ov_struct_field_drops`, with
+       `ov_optc_free_of` as the free), through a rename, an `unwrap`, a
+       `let` of the field, a branch or a loop. A fresh Row handed straight
+       to a reader, `(rsum (Row 1 (Some ..)))`, `(rsum (mkrow (Some ..)))`,
+       `(rsum (mk))`, is freed after the call, and one a `do` discards
+       there (`ov_fresh_struct_fields`, `ov_bound_value_drops`,
+       `ov_discard_fresh`). A Row built over an option local, `(let [o
+       (Some ..) r (Row 1 o)] ..)` or `r (mkrow o)`, holds it: the local's
+       walk follows the field (`ov_ctor_local_slots`,
+       `ov_masked_call_fields`, `ov_ctor_param_slot`), and the local's own
+       drop frees it. Pushing such an `r (mkrow o)` is TUR-E0719, as it is
+       for a container field's `(wrap v)`: the builder may hand back what
+       the local still holds.
+       And a use-after-free, flag on and independent of the option: a
+       field read of a global's element, `(let [o (.xs (vec-get g 0))]
+       (set! g (vec-new)) (vec-len o))`, read the freed Vec -- the field
+       form hid the element read from the counting rewrite, so the `set!`
+       freed it at once. The rewrite looks through field forms now
+       (`ov_form_field_operand`), and the free is parked until the binder
+       is done, for a `let` or a `match` binder, across a `set!`,
+       `vec-set!`, `mutmap-set!` or a callee that reassigns the global.
+       `tur --interpret` refused the `let` case (TUR-E0720, "a `let` whose
+       value picks between reads"): it elaborates the read under an effect
+       unit's operand hoist, `(let [__ctlhoist_N (vec-get g 0)] (.
+       __ctlhoist_N xs))`, which the check did not see through; it does
+       now, so both engines take it.
+       And `mutmap-take!` of any value the map runs glue for -- a struct of
+       containers, a Row, a struct with a closure, an `(Option Pos)` --
+       leaked the box the map kept it in: the take copied the value out,
+       but `(tur-mutmap-boxed? m)` folded to 0 under the flag, so the delete
+       freed nothing. It answers 1 there now (the delete frees the box
+       alone; what the value holds is the caller's). A take of an optional
+       struct handed straight to a reader, `(psum (mutmap-take! m k h))` or
+       `(psum (vec-pop! v))`, leaked the payload box flag on or off; it is
+       stamped as a fresh argument now (`call_takes_elem`) and the payload
+       freed after the reader, as a `let` of it frees it at scope exit.
+       And, a base fix (flag on or off): a struct that owns its closures,
+       built fresh and handed straight to a function, `(call (Cb 2 (fn
+       ..)))`, `(call (mk k))`, or taken from a map straight into one,
+       `(call (mutmap-take! m 2 2))`, leaked the closure -- no `let` owned
+       it. Such an argument is bound to a hidden `let` now
+       (`elab_call_bind_fnfield_args`, `elab_fnfield_own_arg_temp`), which
+       frees its closures after the call unless the callee keeps the struct
+       (the escape walk over `nonretain_fnfield_param_mask`), as a `let`
+       the program wrote does (`fnfield-struct-lent-by-value-freed`).
+       Not yet: a getter that returns a parameter's field, a `^mut` Row
+       local's `set!`, and a function that returns a Row local's field or
+       an arm's binder of it still leak the field's Vec. Fixtures
+       `owned-struct-option-elem`, `owned-struct-option-local`,
+       `owned-global-elem-field-read-held`, `owned-mutmap-take-glued-box-freed`,
+       `fnfield-struct-arg-lent-straight-freed` (all leak-checked),
+       `errors/owned-struct-option-elem-read-kept`; and
+       `errors/owned-global-container-set` drops its Vec of optional Vecs,
+       which is no longer refused.
+
      - **A `^mut` deep sum local** (2026-12-05). `(let [^mut acc (Nil)]
        (while .. (set! acc (Cons (vec-of i) acc))) (sum acc))` never freed
        a node. A `^mut` local of a deep sum bound fresh now owns its value
@@ -4252,8 +4323,9 @@ Each phase lands with a leak-checked fixture for what it frees and an
      an `if` condition refuses the scrutinee's drop: what else it held
      leaks. A `set!` of a `^mut` container under a borrow of one of its
      elements frees nothing, even when the borrow is never used again. A
-     container whose elements are optional containers, `(Vec (Option (Vec
-     int)))`, owns nothing: it is not dropped at all, flag on or off.
+     container whose elements are optional closures, `(Vec (Option (fn
+     [int] int)))`, owns nothing: its closures leak, flag on or off (a
+     container of optional containers is owned since 2026-12-05).
      Fixtures: `owned-ctor-arg-lent`, `owned-byval-builder-chain`,
      `owned-struct-handoff`, `owned-struct-world-rebuild`,
      `owned-struct-field-discards`, `owned-struct-rebuild-leftovers`,
@@ -5038,17 +5110,17 @@ Each phase lands with a leak-checked fixture for what it frees and an
      take the int64-carrier node for a by-value product and clone its
      spine as one; it now takes only a by-value product
      (`adt_is_byvalue_product`).
-   - **Not taken: a sum whose payload is a container or a closure, as an
-     element** (`(Vec (Option (Vec int)))`, a Vec of optional callbacks).
-     The global itself and a struct global's field are taken (above): each
-     is one name or path, whose arm binders the walk can follow. The glue
-     would free such a field by its descriptor or its drop as easily as a
-     struct box, but its reads hand the payload out where a struct box's
-     do not: a `match` binder of a read, `unwrap` / `ok-val` of one, a
-     helper that returns its binder -- each an alias the push rule would
-     take for an owner, two holders of one container or closure. Each would
-     need the borrow tracking a read itself has; until then it stays
-     TUR-E0722.
+   - **Not taken: a sum whose payload is a closure, as an element** (a Vec
+     of optional callbacks, `(Vec (Option (fn [int] int)))`): a local leaks
+     its closures and a global's `set!` stays TUR-E0722. A sum whose
+     payload is a container is taken since 2026-12-05 -- a Vec, MutableMap
+     or Map of `(Option (Vec int))` or of a defdata of containers, and a
+     struct with an `(Option (Vec int))` field, as an element or a local
+     (the P7 bullets above). Its reads hand the payload out where a struct
+     box's do not -- a `match` binder of a read, `unwrap` of one, a helper
+     that returns its binder -- so those are views now, with the borrow
+     tracking a read itself has. The closure case needs the same for a
+     called binder.
    - Not yet: a discard on an inner container of a local or global
      (`(vec-set! (vec-get g y) x (vec-new))` on a Vec of Vecs of Vecs)
      leaks what it discards -- the patch reaches the place or the local,

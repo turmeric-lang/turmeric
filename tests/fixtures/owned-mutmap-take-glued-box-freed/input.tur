@@ -1,0 +1,76 @@
+;; owned-containers-plan P7: `mutmap-take!` of a value whose glue the map
+;; runs -- a struct of containers, a struct with an `(Option (Vec int))`
+;; field, a struct with a closure, an optional struct -- hands the caller
+;; the value and frees the box the map kept it in.  The take copied the
+;; value out, so the box goes alone; what the value holds is the caller's
+;; (freed after a reader, or by the local's drop).  Before, a take kept the
+;; box whenever the map's value had glue, and leaked it.
+;;
+;; A take handed straight to a reader -- from a map, or `vec-pop!` /
+;; `vec-remove!` from a Vec -- frees what it holds after the reader, as a
+;; `let` of it does at scope exit: an optional struct's payload box, a
+;; struct's closure.
+;;
+;; Leak-checked.
+(defstruct Bag [n : int xs : (Vec int)])
+(defstruct Row [n : int xs : (Option (Vec int))])
+(defstruct Cb [n : int f : (fn [int] int)])
+(defstruct Pos [x : int y : int])
+
+(defn bsum [b : Bag] : int (vec-len (.xs b)))
+
+(defn rsum [r : Row] : int
+  (match (.xs r)
+    (Some ys) (vec-len ys)
+    (None)    0))
+
+(defn call [c : Cb] : int ((.f c) (.n c)))
+
+(defn psum [o : (Option Pos)] : int
+  (match o
+    (Some p) (+ (.x p) (.y p))
+    (None)   0))
+
+(defn bags [] : int
+  (let [m : (MutableMap int Bag) (mutmap-new)]
+    (mutmap-set! m 1 1 (Bag 1 (vec-of 1 2)))
+    (mutmap-set! m 2 2 (Bag 1 (vec-of 1 2 3)))
+    (let [a (mutmap-take! m 1 1)]
+      (+ (bsum a) (bsum (mutmap-take! m 2 2))))))
+
+(defn rows [] : int
+  (let [m : (MutableMap int Row) (mutmap-new)]
+    (mutmap-set! m 1 1 (Row 1 (Some (vec-of 1 2 3 4))))
+    (mutmap-set! m 2 2 (Row 2 (None)))
+    (let [a (mutmap-take! m 1 1)]
+      (+ (rsum a) (rsum (mutmap-take! m 2 2))))))
+
+(defn cbs [k : int] : int
+  (let [m : (MutableMap int Cb) (mutmap-new)]
+    (mutmap-set! m 1 1 (Cb 1 (fn [x : int] : int (+ x k))))
+    (mutmap-set! m 2 2 (Cb 2 (fn [x : int] : int (* x k))))
+    (let [a (mutmap-take! m 1 1)]
+      (+ (call a) (call (mutmap-take! m 2 2))))))
+
+(defn opts [] : int
+  (let [m : (MutableMap int (Option Pos)) (mutmap-new)]
+    (mutmap-set! m 1 1 (Some (Pos 1 2)))
+    (mutmap-set! m 2 2 (Some (Pos 3 4)))
+    (let [a (mutmap-take! m 1 1)]
+      (+ (psum a) (psum (mutmap-take! m 2 2))))))
+
+(defn popped [] : int
+  (let [v : (Vec (Option Pos)) (vec-new)]
+    (vec-push! v (Some (Pos 1 2)))
+    (vec-push! v (Some (Pos 3 4)))
+    (vec-push! v (None))
+    (+ (psum (vec-pop! v))
+       (+ (psum (vec-pop! v)) (psum (vec-remove! v 0))))))
+
+(defn main [] : int
+  (println (bags))
+  (println (rows))
+  (println (cbs 3))
+  (println (opts))
+  (println (popped))
+  0)

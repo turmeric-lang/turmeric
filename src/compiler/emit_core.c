@@ -10141,6 +10141,11 @@ char *emit_carrier_bridge(EmitCtx *ctx, Buf *body,
                         /* Consume the mark: a temp bridged twice must not be
                          * freed twice. */
                         emit_owned_carrier_clear(src_str);
+                        /* (a take's copy, headed into a reader: its payload
+                         * box is freed after the reader) */
+                        Type _pt;
+                        if (emit_owned_carrier_payload_take(src_str, &_pt))
+                            emit_vsp_pending_push(ctx, vtmp, _pt);
                         free(vtmp);
                     } else {
                         /* A fresh inline-C box headed into an argument (see

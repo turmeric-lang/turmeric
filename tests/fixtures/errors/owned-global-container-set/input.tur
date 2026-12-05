@@ -4,15 +4,11 @@
 ;; `Set` whose elements own nothing (owned-global-container-dropped,
 ;; owned-global-closures-dropped, owned-global-map-closures,
 ;; owned-global-nested-containers, owned-global-map-containers);
-;; these two would still leak the one a `set!` replaces, so the flag refuses
-;; the reassignment instead (TUR-E0722):
+;; this one would still leak the one a `set!` replaces, so the flag refuses
+;; the reassignment instead (TUR-E0722).  (A Vec of Options of a Vec was
+;; refused here too; its elements are freed with it now:
+;; owned-option-container-elem-vec.)
 ;;
-;;   maybes -- a Vec of Options of a Vec: a sum whose payload is a
-;;             container, which no glue frees yet (a Vec of by-value structs,
-;;             of rc handles, of sums of scalars or of Options of a plain
-;;             struct is freed with them: owned-global-container-dropped,
-;;             owned-global-rc-containers, owned-global-sums,
-;;             owned-global-glued-sums)
 ;;   shared -- a struct nesting a struct that holds an rc handle beside its
 ;;             Vec: a struct of containers, closures and rc handles is freed
 ;;             (each handle's count released), and so is one nesting structs
@@ -28,11 +24,9 @@
 (defstruct Counted [items : (Vec int) count : rc<int>])
 (defstruct Shared [inner : Counted n : int])
 
-(def ^mut maybes : (Vec (Option (Vec int))) (vec-new))
 (def ^mut shared : Shared (Shared (Counted (vec-new) (rc/of 0)) 0))
 
 (defn main [] : int
-  (set! maybes (:: (vec-new) (Vec (Option (Vec int)))))
   (set! shared (Shared (Counted (vec-new) (rc/of 1)) 1))
-  (println (vec-len maybes))
+  (println (vec-len (.items (.inner shared))))
   0)
