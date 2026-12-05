@@ -5332,9 +5332,14 @@ bool drop_glue_handed_by_return(const Expr *d, const Expr *ret) {
     if (!b || b->kind != EX_CALL || b->as.call_.n_args == 0) return false;
     const Expr *arg = b->as.call_.args[0];
     while (arg && arg->kind == EX_ASCRIBE) arg = arg->as.ascribe_.inner;
-    if (!arg || arg->kind != EX_VAR) return false;
+    const Binding *root = arg && arg->kind == EX_VAR ? arg->as.var.binding : NULL;
+    /* A deep sum's walk, `(tur-owned-sum-walk (tur-owned-sum-table (& t))
+     * ...)`: the local it walks is its one capture. */
+    if (!root && arg && arg->kind == EX_CALL && d->as.defer_.n_captures == 1)
+        root = d->as.defer_.captures[0];
+    if (!root) return false;
     for (uint32_t i = 0; i < ret->as.return_.n_owned_hands; i++)
-        if (ret->as.return_.owned_hands[i] == arg->as.var.binding) return true;
+        if (ret->as.return_.owned_hands[i] == root) return true;
     return false;
 }
 

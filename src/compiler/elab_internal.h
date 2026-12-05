@@ -2666,6 +2666,7 @@ void elab_owned_body_params(Elab *e, const Symbol *fn_name, Binding *const *para
  * returns into an owner against the function handed in, and refuse a use of
  * one as a value (ov_note_fnfresh), once every fact is final. */
 void elab_owned_check_fnfresh(Elab *e, Expr *const *items, uint32_t n_items);
+void elab_owned_check_rebuild_owners(Elab *e, Expr *const *items, uint32_t n_items);
 /* owned-drop-parameter-is-never-dropped (elab_fns.c). */
 void elab_owned_params_mark(Elab *e, const Form *call, uint32_t body_start,
                             const Symbol *fn_name,

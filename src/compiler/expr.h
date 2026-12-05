@@ -2255,6 +2255,12 @@ struct Expr {
      * or one taken out of it (owned_rebuild_exclusive_finalize): the base own
      * pass reads it as no owner, so the callee frees nothing it is handed. */
     bool     owned_not_exclusive;
+    /* owned-containers-plan P5: this rebuild call, handed a local at a
+     * rebuild slot, is a value R1 let an owner take (a push of it, or of a
+     * local bound to it): nothing else may still point into what it was
+     * handed, or the owner frees containers a view reads
+     * (elab_owned_check_rebuild_owners refuses it then). */
+    bool     owned_rb_owner;
     union {
         bool         b;
         int64_t      i;

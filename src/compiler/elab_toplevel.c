@@ -4207,6 +4207,9 @@ Expr *elaborate_program_session(Arena *arena, SymbolTable *st,
     /* owned-containers P5: and the builders handed to a function that keeps
      * what they build, now that every function's facts are final. */
     elab_owned_check_fnfresh(&e, items, nforms);
+    /* ...and each rebuild call R1 let an owner take over a local, now that
+     * every body is whole (nothing reads into that local after the call). */
+    elab_owned_check_rebuild_owners(&e, items, nforms);
     prof_exit(PROF_TYPECLASS);
 
     /* cps-backend-n6 cross-function resume: gated whole-program reset-wrapping.

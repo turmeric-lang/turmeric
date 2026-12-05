@@ -3261,11 +3261,45 @@ Each phase lands with a leak-checked fixture for what it frees and an
        already took a constructor or an `owned_sum_param_mask` call) now
        takes a rebuild call too, each own slot fresh or an earlier local of
        the `let` bound fresh that the rest of the scope never keeps or
-       frees: `u` is dropped at scope exit. Still open, leaking as before: a
-       chain, `w (app u (mk 1))` (`u` is a local bound to a call that may
-       share `t`'s nodes, `ov_local_shares`); a local of another `let`; such
-       a `u` pushed (TUR-E0719) or handed back. Fixture
-       `owned-deep-sum-rebuild-over-local` (leak-checked).
+       frees: `u` is dropped at scope exit. A chain, `w (app u (mk 1))`,
+       read `u` as bound to a call that may share `t`'s nodes
+       (`ov_local_shares`) and leaked `w`; an earlier local of the same
+       `let` that is itself fresh over its earlier locals now counts as
+       one bound fresh there (2026-12-05), so the last of the chain owns it
+       all. Handed back as a function's value -- `(let [.. w (app u ..)] w)`,
+       or one arm of it, `(if d u (Nil))` -- such a local left the function
+       no fresh source, and every caller leaked what it got: the strict
+       freshness walk read `u` as bound to a call that may share `t`
+       (`ov_csum_local_why`) before it asked anything else. A deep sum local
+       of a `let` the value is in now counts as fresh there when that `let`
+       builds it over its own earlier locals (`ov_dsum_fresh_over_locals`,
+       which declines when anything else in the `let` keeps or views them;
+       2026-12-05). Still open, leaking as before: a local of another
+       `let`; such a `u` held by a lambda, or taken apart by a `match`
+       first. Fixtures `owned-deep-sum-rebuild-over-local`,
+       `owned-deep-sum-rebuild-chain` and
+       `owned-deep-sum-rebuild-local-returned` (leak-checked).
+
+       *A rebuild call over a local that an owner takes* (2026-12-05, a
+       use-after-free before). `(vec-push! ws (app t (mk 1)))` was accepted
+       whenever `t` was a `let` local bound fresh and used once, but a view
+       of `t` -- `r` bound by `(match t (Cons v r) r ..)`, or a part a call
+       handed back -- still points at `t`'s nodes, and `app` moves their
+       containers into the value `ws` now owns: `ws` dropped them and a
+       later `(sum r)` read them freed. The callee's own frees were already
+       guarded (above), but not the value's owner. Whether a view is read
+       after the call is known only once the body is, so R1 marks each
+       rebuild call it lets an owner take over a local (`owned_rb_owner`)
+       and, every function elaborated, the same exclusivity question is
+       asked of it (`elab_owned_check_rebuild_owners`, `ovx_exclusive`): a
+       view read after the call is a TUR-E0719 at the argument. A view read
+       before the call is fine. The same mark lifted a false refusal: a
+       local bound to such a call -- `(let [t (mk 3) u (app t (mk 1))]
+       (vec-push! vs u))`, or the end of a chain -- read as one that "may
+       hand back its argument 1, which is still held here" and was refused
+       (`ov_call_shares_global`); it is now moved in, asked the same
+       question. Fixtures `owned-deep-sum-rebuild-local-pushed`
+       (leak-checked) and `errors/owned-deep-sum-rebuild-viewed-pushed`.
 
        *A rebuild call's argument must be the callee's alone* (2026-12-05,
        a use-after-free in the above before it landed). The own pass reads a
@@ -3323,6 +3357,36 @@ Each phase lands with a leak-checked fixture for what it frees and an
        local holding a view across a `set!`). A lambda that reads such a
        local reads a copy compiled and the local under `tur --interpret`
        ([aggregate-mut-captured-by-lambda-copied-compiled](../reported/aggregate-mut-captured-by-lambda-copied-compiled.md)).
+     - **A deep sum local handed out on some paths** (2026-12-05). `(let [t
+       (mk n)] (when d (return t)) (Nil))` leaked on both paths: a `return`
+       of the local made the scope walk give up (the local leaked where it
+       stayed), and a function with a `return` was never a fresh source (the
+       caller leaked what it got). The scope walk now lets a `return` hand
+       the local out (`ret_hand`, noted on the return's `owned_hands` so the
+       pushed drop skips it there), and a local handed out on one arm of the
+       let's value is dropped on the others (`ov_cond_handoff`, as a
+       container local already was), by the deep-sum walk (`ov_dsum_drop_call`).
+       A function stays fresh with `return`s when its body is fresh with
+       each leaving leaf yielding nothing (`ov_dsum_body_fresh`) and each
+       return's value is fresh or a local its scope hands to that return
+       (`ov_dsum_rets_fresh`); the inferences over parameters still require
+       no `return`. The same holds for a `^mut` deep sum local
+       (`ov_mut_dsum_local`): when the scope hands it out as the value or by
+       a `return` -- from inside a loop -- its `set!`s are still patched and
+       the scope does not drop it; handed out by some leaves of the value
+       only, `(if d acc (Nil))`, the others walk out what the `set!`s left
+       there, after their own value. Still open, leaking as before: a part
+       call over the local on another arm (`(if d t (tl t))`), a leaf that
+       leaves (`(if d acc (return (Nil)))`), a conditional hand-out the
+       scope reads in place (`(sum (if d acc (Nil)))`, a nested `let` of
+       it). A `^mut` container local handed out on one arm,
+       `(set! acc (vec-of 1 2 3)) (if d acc (vec-of 0))`, leaked the same
+       way; `ov_cond_handoff` now takes it as `ov_ret_drops` does (no
+       alias, no move-reinit pair), each `set!` patched to free what it
+       replaces, so a leaf drops the one container left. Fixtures
+       `owned-deep-sum-handed-out-per-path`,
+       `owned-deep-sum-mut-local-handed-out` and
+       `owned-mut-local-handed-out-on-arm` (all leak-checked).
      - **The JIT's cc fallback read the first compile's glue types**
        (2026-12-05, a compiler use-after-free). `tur jit` that declines a
        program falls back to the cc path in the same process; the owned
