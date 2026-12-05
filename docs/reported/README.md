@@ -38,7 +38,6 @@ directory is worse for triage than no index.
 
 | Report | Severity | One line |
 | --- | --- | --- |
-| [global-of-move-only-type-passed-by-value-moves-it](global-of-move-only-type-passed-by-value-moves-it.md) | medium (false refusal, no memory error) | `(sum-ch g 5) (sum-ch g 6)` over `(def g : Ch (Link (fn ...) (End)))` is TUR-E0005 on the second read: a global of a move-only type handed by value is recorded as moved, though nothing frees a global's value and the callee does not own it. Flag-independent. Workaround: a `^borrow` parameter |
 
 ## Found executing owned-containers-plan P5, a `^mut` deep-sum local (filed 2026-12-05)
 

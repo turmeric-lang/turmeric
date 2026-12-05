@@ -3743,10 +3743,10 @@ Each phase lands with a leak-checked fixture for what it frees and an
        recursive sum in a struct field beside a container, a closure or
        another owner (the struct is a place there, and its patch would have
        to walk the field), and one in a struct nested in the global's. A
-       move-only global handed by value to a function reads as a move of
-       the global (flag-independent,
-       [global-of-move-only-type-passed-by-value-moves-it](../reported/global-of-move-only-type-passed-by-value-moves-it.md)),
-       so `(set! g h)` from another such global marks `h` moved. Fixtures
+       move-only global handed by value to a function read as a move of
+       the global, so `(set! g h)` from another such global marked `h`
+       moved; since 2026-12-05 a read never moves a global
+       ([global-of-move-only-type-passed-by-value-moves-it](../archive/global-of-move-only-type-passed-by-value-moves-it.md)). Fixtures
        `owned-struct-dsum-field-leaks` (not leak-checked: it leaks by
        design; the interpreter prints the same),
        `errors/owned-struct-dsum-field-not-owned`. **Found and fixed on the
@@ -3804,10 +3804,10 @@ Each phase lands with a leak-checked fixture for what it frees and an
        one, named whole or through a `^copy` struct; a container's
        element; a field of a value whose holder frees it. A sum place's
        binder is R2's (TUR-E0720). A `match` on the global or a `^borrow`
-       parameter reads it; a `let` of it, `(let [c g] ..)`, or a by-value
-       argument still moves the global (TUR-E0005 at its next read, flag
-       on or off:
-       [global-of-move-only-type-passed-by-value-moves-it](../reported/global-of-move-only-type-passed-by-value-moves-it.md)).
+       parameter reads it, and since 2026-12-05 so do a `let` of it,
+       `(let [c g] ..)`, and a by-value argument, which moved the global
+       (TUR-E0005 at its next read, flag on or off:
+       [global-of-move-only-type-passed-by-value-moves-it](../archive/global-of-move-only-type-passed-by-value-moves-it.md)).
 
        The same mode takes a container whose elements own something no
        container frees yet -- `(Vec Ch)`, `(Vec (Option P))` of a struct
@@ -3863,6 +3863,25 @@ Each phase lands with a leak-checked fixture for what it frees and an
        global keeps (freed at the next `set!`); both are refused now.
        Fixtures `errors/owned-global-part-taken-by-callee`,
        `owned-param-part-taken-from-local` (leak-checked).
+       Its first cut ran the struct-or-sum-of-closures slot check for copy
+       types too, so an `int` element read bound by a `let`, or an `int`
+       global, pushed into a `(Vec int)` was refused as "bound to another
+       container's element" / "a global, which keeps it"
+       (`owned-mut-move-reset` failed); a copy value holds nothing a part
+       could be taken from, and is skipped. Fixture
+       `owned-push-copy-value-from-read` (leak-checked).
+
+     - **A read never moves a global** (base language, 2026-12-05). A `let`
+       of a global of a by-value struct or sum, or a by-value argument of
+       one, marked the global moved, for every function elaborated after
+       it, so its next read or `set!` was TUR-E0005. The mark is gone for
+       such a global (`binding_global_read_not_moved`; `^unique`, linear
+       and affine ones keep it); it gave no safety, since the emitter never
+       counts a global's value as owned and R1 refuses a move of it, or of
+       a part of it, into an owner
+       ([global-of-move-only-type-passed-by-value-moves-it](../archive/global-of-move-only-type-passed-by-value-moves-it.md)).
+       Fixtures `global-move-only-read-twice`, `owned-global-place-read-twice`
+       (leak-checked).
 
      - **Found and fixed on the way** (base language, 2026-12-05).
        - A use-after-free from round 121's closure-sum drop: a `let` local

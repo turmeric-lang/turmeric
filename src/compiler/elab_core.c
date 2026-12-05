@@ -1748,10 +1748,32 @@ const Symbol *intern_cstr(SymbolTable *st, const char *s) {
 
 /* Phase 11: Copy/Move trait tracking */
 
+/* global-of-move-only-type-passed-by-value-moves-it: a global of a by-value
+ * aggregate -- a struct or sum that is move-only for what it holds (closures,
+ * a recursive spine, containers) -- is never moved by a read.  It outlives
+ * every call, its value is shared, not transferred: the emitter's ownership
+ * provenance never counts a global's value as owned (a `let` of it drops no
+ * spine, a callee handed it owns no parameter), and under
+ * `--enable=owned-containers` a move of it, or of a part of it, into an owner
+ * is refused (TUR-E0719).  The mark gave no safety either -- a `Binding` is
+ * shared by every body, so it outlived the function that set it, and the
+ * function itself could run twice.  A resource the type system consumes
+ * (`^unique`, linear, affine) keeps the mark. */
+static bool binding_global_read_not_moved(const Binding *b) {
+    if (!b || !b->is_global || b->is_param) return false;
+    if (b->is_unique || b->is_linear || b->is_affine) return false;
+    if (ty_is_linear(b->type) || b->type.substruct != SK_STRUCTURAL) return false;
+    switch (b->type.kind) {
+        case TY_ADT: case TY_STRUCT: case TY_APP: return true;
+        default: return false;
+    }
+}
+
 /* Mark a binding as moved (poisoned). Returns true if successfully marked,
  * false if it was already moved (use-after-move). */
 bool binding_mark_moved(Binding *b, Span use_span) {
     if (elab_owned_place_self_move(b)) return true;
+    if (binding_global_read_not_moved(b)) return true;
     b->moved_owning = true;   /* sticky; see Binding.moved_owning */
     if (b->is_moved) {
         return false; /* Already moved - use-after-move */
@@ -1768,6 +1790,7 @@ bool binding_mark_moved(Binding *b, Span use_span) {
  * spine drop reads through `lent_to_nonretaining`. */
 bool binding_mark_lent(Binding *b, Span use_span) {
     if (elab_owned_place_self_move(b)) return true;
+    if (binding_global_read_not_moved(b)) return true;
     b->lent_to_nonretaining = true;
     if (b->is_moved) return false;
     b->is_moved = true;

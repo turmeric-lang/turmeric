@@ -7829,6 +7829,9 @@ bool elab_owned_check_own_args(Elab *e, Expr *call_expr, const Binding *fb) {
         if (!ov_owning_elem_type(&a->type) && !(pa && ov_owning_elem_type(&pa->type))) {
             Binding *vb = (pa && pa->kind == EX_VAR) ? pa->as.var.binding : NULL;
             if (!vb) continue;
+            /* A copy value -- an `int` element read pushed into a (Vec int),
+             * an `int` global -- holds nothing a part could be taken from. */
+            if (!type_is_move(a->type) && a->type.kind != TY_FN) continue;
             if (vb->is_global) {
                 if (vb->source_fn_def && !vb->is_mut) continue;
                 nwhy = "it is a global, which keeps it";
