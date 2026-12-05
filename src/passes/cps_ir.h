@@ -250,7 +250,13 @@ struct CTerm {
                  bool serial_resume;
                  /* RC2: source EX_CALL retained for per-ABI-spec typeclass
                   * re-resolution in the CPS emitter (see letcall.call_expr). */
-                 const Expr *call_expr; } tailcall;
+                 const Expr *call_expr;
+                 /* As on a CT_LETCALL: the `let` this call initializes, when
+                  * it delivers to the join that binds the let's local -- a
+                  * call the backend does not delegate, `(let [o (mk k)] ..)`.
+                  * Read only on the cps->direct arm, which runs the callee
+                  * once per delivery. */
+                 const Expr *sum_let; uint32_t sum_let_idx; } tailcall;
         struct { CVar j; CVar param; CTerm *jbody; CTerm *body; }         letcont;
         struct { CAtom cond; CTerm *then_; CTerm *else_; }                if_;
         /* is_catch (cps-catch-unwind-cannot-cross-an-effect-capture): the

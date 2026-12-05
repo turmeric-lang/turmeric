@@ -3677,6 +3677,18 @@ Each phase lands with a leak-checked fixture for what it frees and an
        payload, `(On inc1)`, and a sum over a closure local of the same `let`
        are freed by that drop now
        ([returned-sum-closure-payload-never-dropped](../archive/returned-sum-closure-payload-never-dropped.md)).
+       So is a struct local's field of one, and a function's `let` local or
+       field of one handed out as the let's value, `(let [o (B (fn ..))] o)`
+       ([struct-field-closure-sum-never-dropped](../archive/struct-field-closure-sum-never-dropped.md)).
+       Under the flag a `^mut` global or a Vec takes that `let`-returned sum
+       as fresh when the local is named nowhere else
+       (`ov_csum_let_local_returned`; fixture `owned-closure-sum-let-returned`).
+       So is a field of a struct local built fresh there, `(let [w (V (B (fn
+       ..)) 3)] (.b w))`, when the local is read elsewhere only for scalar
+       fields (`ov_csum_let_field_returned`; fixture
+       `owned-closure-sum-field-handed-out`). A field built from a global, or
+       a local the program names elsewhere, is still refused
+       ([closure-sum-field-handed-out-leaks](../reported/closure-sum-field-handed-out-leaks.md)).
 
      - **A Vec, MutableMap or Map of a sum holding containers and closures**
        (2026-12-05). `(defdata M (Both (Vec int) (fn [int] int)) (No))` as

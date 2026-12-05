@@ -219,18 +219,29 @@ static bool byval_fnfield_only_product(const Type *t) {
     if (type_is_heap_adt(*(Type *)t) || type_is_heap_struct(*(Type *)t)) return false;
     if (!type_is_byvalue_adt_product(*(Type *)t)) return false;
     const AdtDef *d = slot_agg_def(t);
-    if (!d || !d->needs_drop_glue || d->n_ctors != 1 || !d->ctors[0]) return false;
+    if (!d || !d->needs_drop_glue || d->n_ctors < 1) return false;
     if (d->n_type_params > 0 || type_has_unresolved_tyvar(t)) return false;
-    const CtorDef *c = d->ctors[0];
+    /* cps-byvalue-sum-of-closures-evicts: a by-value SUM of the same kind,
+     * `(defdata Box (B (fn [int] int)) (E))`, is the same bundle of words
+     * behind a tag.  Its owner is the `let` that binds it fresh (the reap of
+     * emit_sum_let_closure_reap here, the scope-exit drop on the direct path)
+     * or the match that takes a fresh one apart (fresh_scrut); every copy
+     * borrows.  `(Option (fn [int] int))` already crossed this way -- the
+     * generic Option def carries no glue of its own -- so a user sum of
+     * closures was refused only for being spelled without a type parameter. */
     bool any_fn = false;
-    for (uint32_t i = 0; i < c->n_fields; i++) {
-        const CtorField *f = &c->fields[i];
-        if (f->drop_inner_def) return false;
-        switch (f->kind) {
-            case TY_FN: any_fn = true; break;
-            case TY_RC: case TY_REF: case TY_LREF: case TY_WEAK: return false;
-            case TY_ANY: if (!d->is_copy) return false; break;
-            default: break;
+    for (uint32_t ci = 0; ci < d->n_ctors; ci++) {
+        const CtorDef *c = d->ctors[ci];
+        if (!c) return false;
+        for (uint32_t i = 0; i < c->n_fields; i++) {
+            const CtorField *f = &c->fields[i];
+            if (f->drop_inner_def) return false;
+            switch (f->kind) {
+                case TY_FN: any_fn = true; break;
+                case TY_RC: case TY_REF: case TY_LREF: case TY_WEAK: return false;
+                case TY_ANY: if (!d->is_copy) return false; break;
+                default: break;
+            }
         }
     }
     return any_fn;
@@ -9406,6 +9417,17 @@ static void emit_letcall_sum_closure_reap(CE *ce, const CTerm *t, const char *bn
     emit_sum_let_closure_reap(ce, t->as.letcall.sum_let, t->as.letcall.sum_let_idx,
                               t->as.letcall.x, bn);
 }
+/* ...and a cps->direct tail call delivering to the join that binds the let's
+ * local (cps_ir's sum_let walk): the callee's by-value result, `tmp`, holds
+ * the closure the local's uses only invoke.  Each delivery is a new call. */
+static void emit_tailcall_sum_closure_reap(CE *ce, const CTerm *t, const char *drt,
+                                           const char *tmp) {
+    const Expr *let = t->as.tailcall.sum_let;
+    uint32_t i = t->as.tailcall.sum_let_idx;
+    if (!let || !drt || strncmp(drt, "tur_adt_", 8) != 0 || strchr(drt, '*')) return;
+    if (!emit_let_binding_sum_closure_freeable(ce->ctx, let, i)) return;
+    emit_sum_closure_payload_reap(ce->ctx, ce->out, tmp, let->as.let_.bindings[i].binding->type);
+}
 
 /* E2a lookup key for a `via_registry` callee.
  *
@@ -11346,6 +11368,7 @@ static void emit_term_inner(CE *ce, const CTerm *t) {
                     if (rgn_id >= 0)
                         ce_line(ce, "if (tur_panicking) TUR_REGION_RETIRE_TO(__tur_rgn_%d - 1);", rgn_id);
                     cps_panic_check(ce);   /* cps-body-panic-not-propagated */
+                    if (rgn_id < 0) emit_tailcall_sum_closure_reap(ce, t, drt, tmp);
                     cps_deferred_consume_atoms(ce, t->as.tailcall.args, t->as.tailcall.n);
                     /* RM3 R4: close the generation before the value is delivered
                      * to the continuation -- the continuation is the rest of the

@@ -21286,6 +21286,115 @@ static bool ov_let_leaves_yield_fresh(const Expr *x, const Expr *body, int depth
     return true;
 }
 
+/* `(let [o (B (fn ..))] o)`: a local of the let, bound to a fresh sum and
+ * named nowhere but as the let's value, is that fresh sum renamed
+ * (sum-closure-let-returned-freed).  A local used anywhere else -- matched,
+ * captured, dropped -- is left to the walks that track it. */
+static bool ov_csum_let_local_returned(const Expr *x, int d) {
+    const Expr *t = ov_peel(x->as.let_.body);
+    for (int k = 0; t && t->kind == EX_DO && k < 16; k++) {
+        uint32_t nv = ov_do_value_items(t);
+        if (nv == 0) return false;
+        t = ov_peel(t->as.do_.items[nv - 1]);
+    }
+    if (!t || t->kind != EX_VAR || !t->as.var.binding) return false;
+    const Binding *lb = t->as.var.binding;
+    if (lb->is_mut || lb->is_global || lb->is_param || lb->is_borrow) return false;
+    for (uint32_t j = 0; j < x->as.let_.n; j++) {
+        if (x->as.let_.bindings[j].binding != lb) continue;
+        if (!ov_csum_fresh(x->as.let_.bindings[j].init, d + 1)) return false;
+        uint32_t n = ov_rb_count(x->as.let_.body, lb);
+        for (uint32_t k = j + 1; k < x->as.let_.n; k++)
+            n += ov_rb_count(x->as.let_.bindings[k].init, lb);
+        return n == 1;
+    }
+    return false;
+}
+
+/* ov_rb_count, where a read of a scalar field of the struct local `b`,
+ * `(.n w)`, counts nothing: it copies a word out and lets nothing in `b` go. */
+static bool ov_rb_count_ns_visit(const Expr *c, void *ud) {
+    OvRbCount *u = (OvRbCount *)ud;
+    if (c->kind == EX_GET_FIELD) {
+        const Expr *sv = ov_peel(c->as.get_field_.struct_expr);
+        if (sv && sv->kind == EX_VAR && sv->as.var.binding == u->b) {
+            switch (c->type.kind) {
+                case TY_BOOL: case TY_INT: case TY_FLOAT: case TY_CSTR:
+                case TY_INT8: case TY_INT16: case TY_INT32: case TY_INT64:
+                    return false;
+                default:
+                    break;
+            }
+        }
+    }
+    if (c->kind == EX_VAR || c->kind == EX_CLOSURE || c->kind == EX_INLINE_C)
+        return ov_rb_count_visit(c, ud);
+    cps_visit_children(c, ov_rb_count_ns_visit, ud);
+    return false;
+}
+static uint32_t ov_rb_count_ns(const Expr *x, const Binding *b) {
+    OvRbCount u = { b, 0 };
+    if (x) ov_rb_count_ns_visit(x, &u);
+    return u.n;
+}
+
+/* `(let [w (V (B (fn ..)) 3)] (.b w))`: a struct local of the let, built
+ * right there with a fresh sum in the field the let's value reads, and named
+ * nowhere else, hands that sum out fresh (closure-sum-field-handed-out-leaks;
+ * the emitter frees the struct's other parts and the field's box,
+ * struct_scp_handout_field). */
+static bool ov_csum_let_field_returned(const Expr *x, int d) {
+    const Expr *t = ov_peel(x->as.let_.body);
+    for (int k = 0; t && t->kind == EX_DO && k < 16; k++) {
+        uint32_t nv = ov_do_value_items(t);
+        if (nv == 0) return false;
+        t = ov_peel(t->as.do_.items[nv - 1]);
+    }
+    if (!t || t->kind != EX_GET_FIELD || !ov_csum_def(&t->type)) return false;
+    const Expr *sv = ov_peel(t->as.get_field_.struct_expr);
+    if (!sv || sv->kind != EX_VAR || !sv->as.var.binding) return false;
+    const Binding *lb = sv->as.var.binding;
+    if (lb->is_mut || lb->is_global || lb->is_param || lb->is_borrow) return false;
+    uint32_t fi = t->as.get_field_.field_idx;
+    for (uint32_t j = 0; j < x->as.let_.n; j++) {
+        if (x->as.let_.bindings[j].binding != lb) continue;
+        const Expr *c = ov_peel(x->as.let_.bindings[j].init);
+        const Expr *lt = NULL;
+        if (c && c->kind == EX_LET) {   /* the interpreter's argument `let` */
+            lt = c;
+            c = ov_peel(c->as.let_.body);
+        }
+        if (!c || c->kind != EX_CALL || !c->as.call_.ctor ||
+            fi >= c->as.call_.n_args || c->as.call_.n_args != c->as.call_.ctor->n_fields)
+            return false;
+        const Expr *a = ov_peel(c->as.call_.args[fi]);
+        for (uint32_t m = 0; lt && a && a->kind == EX_VAR && m < lt->as.let_.n; m++)
+            if (lt->as.let_.bindings[m].binding == a->as.var.binding) {
+                a = ov_peel(lt->as.let_.bindings[m].init);
+                break;
+            }
+        /* (or a local of this let bound fresh before it, `(let [o (B (fn
+         * ..)) w (V o 3)] (.b w))`, which the constructor alone names) */
+        const Binding *ob = (a && a->kind == EX_VAR) ? a->as.var.binding : NULL;
+        if (ob && !ob->is_mut && !ob->is_global && !ob->is_param && !ob->is_borrow) {
+            for (uint32_t m = 0; m < j; m++) {
+                if (x->as.let_.bindings[m].binding != ob) continue;
+                uint32_t on = ov_rb_count(x->as.let_.body, ob);
+                for (uint32_t k = m + 1; k < x->as.let_.n; k++)
+                    on += ov_rb_count(x->as.let_.bindings[k].init, ob);
+                if (on == 1) a = ov_peel(x->as.let_.bindings[m].init);
+                break;
+            }
+        }
+        if (!ov_csum_fresh(a, d + 1)) return false;
+        uint32_t n = ov_rb_count_ns(x->as.let_.body, lb);
+        for (uint32_t k = j + 1; k < x->as.let_.n; k++)
+            n += ov_rb_count_ns(x->as.let_.bindings[k].init, lb);
+        return n == 1;
+    }
+    return false;
+}
+
 /* A carrier sum value nothing else holds: a constructor of it whose
  * containers are fresh, or a function's that builds one so, on every
  * path. */
@@ -21310,6 +21419,8 @@ static bool ov_csum_fresh(const Expr *x, int d) {
             const Expr *b = ov_peel(x->as.let_.body);
             if (b && b->kind == EX_CALL && b->as.call_.ctor && ov_csum_ctor_fresh(b, x))
                 return true;
+            if (x->kind == EX_LET && ov_csum_let_local_returned(x, d)) return true;
+            if (x->kind == EX_LET && ov_csum_let_field_returned(x, d)) return true;
             if (x->kind == EX_LET) return ov_csum_let_fresh(x, d);
             return ov_csum_fresh(x->as.let_.body, d + 1);
         }
