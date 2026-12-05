@@ -1,5 +1,12 @@
 # A `^mut` wide struct parameter reassigned with `set!` is a cc error
 
+> **Resolved 2026-12-05.** A `^mut` parameter that Phase D passes by pointer
+> now arrives as `const T *__tur_pbpmut_w` and the body opens with a by-value
+> local copy `T w = *__tur_pbpmut_w;` (`emit_fns.c`), which the `set!` writes;
+> the parameter is not registered with `emit_pbp_push`, so reads see the
+> local. Fixture `mut-wide-struct-param-set` (`f7`, a `set!` then reads, and a
+> self tail call that passes the reassigned parameter).
+
 **Severity: low (a C compile error, no wrong code; `^mut` parameters of a
 struct wider than 16 bytes only).** Flag-independent, compiled path (`tur run`,
 `tur build`; `tur jit` and `tur --interpret` run it). Filed 2026-12-04, found

@@ -6873,6 +6873,13 @@ static void emit_fn_def_body(EmitCtx *ctx, Buf *file, const Expr *e) {
      * carrier. */
     bool *needs_box_load = (bool *)arena_alloc(ctx->type_arena, nbp * sizeof(bool));
     for (uint32_t i = 0; i < nbp; i++) needs_box_load[i] = false;
+    /* mut-wide-struct-param-reassigned-is-cc-error: a `^mut` parameter the
+     * Phase D ABI passes as `const T *`.  The callee may replace it (`set!`),
+     * so it arrives under a `__tur_pbpmut_<orig>` alias and is copied into a
+     * by-value local `<orig>` at body entry, which is never registered as a
+     * pass-by-pointer view.  The call sites are unchanged. */
+    bool *pbp_mut = (bool *)arena_alloc(ctx->type_arena, nbp * sizeof(bool));
+    for (uint32_t i = 0; i < nbp; i++) pbp_mut[i] = false;
     /* Blocker 2c: a closure stored into a typed fn-field is invoked through that
      * field's by-value typed thunk, so its wide by-value ADT params cross by
      * value -- suppress B4 b4box boxing (it would disagree with the typed thunk
@@ -6971,6 +6978,7 @@ static void emit_fn_def_body(EmitCtx *ctx, Buf *file, const Expr *e) {
                 : fd->param_types[i];
             if (!fd->closure && !body_is_inline_c && type_struct_pass_by_ptr(param_ty)) {
                 buf_printf(file, "const %s *", emit_type_c_name(ctx, param_ty));
+                pbp_mut[i] = fd->params[i] && fd->params[i]->is_mut && !needs_box_spill[i];
             } else {
                 const char *pc = emit_param_c_spell(emit_type_c_name(ctx, param_ty));
                 buf_puts(file, pc);
@@ -7021,6 +7029,8 @@ static void emit_fn_def_body(EmitCtx *ctx, Buf *file, const Expr *e) {
              * `<orig>` identifier can be redeclared as a heap pointer
              * inside the function. */
             buf_printf(file, " __tur_inbox_%s", pn);
+        } else if (pbp_mut[i]) {
+            buf_printf(file, " __tur_pbpmut_%s", pn);
         } else {
             buf_printf(file, " %s", pn);
         }
@@ -7045,7 +7055,8 @@ static void emit_fn_def_body(EmitCtx *ctx, Buf *file, const Expr *e) {
             const char *pn = raw_name_for_binding(fd->params[i]);
             const char *pre = needs_box_load[i] ? "__tur_b4box_"
                             : fd->params[i]->arrives_as_carrier_box ? "__tur_nbox_"
-                            : needs_box_spill[i] ? "__tur_inbox_" : "";
+                            : needs_box_spill[i] ? "__tur_inbox_"
+                            : pbp_mut[i] ? "__tur_pbpmut_" : "";
             size_t len = strlen(pre) + strlen(pn) + 1;
             an[i] = (char *)malloc(len);
             snprintf(an[i], len, "%s%s", pre, pn);
@@ -7102,6 +7113,17 @@ static void emit_fn_def_body(EmitCtx *ctx, Buf *file, const Expr *e) {
         indent_buf(file, ctx->indent + 4);
         buf_printf(file, "%s %s = *(%s *)(intptr_t)__tur_b4box_%s;\n",
                    ctype, pn, ctype, pn);
+        free((void*)pn);
+    }
+    /* ...and each `^mut` pass-by-pointer parameter from its caller's copy. */
+    for (uint32_t i = 0; i < fd->n_params; i++) {
+        if (!pbp_mut[i]) continue;
+        Type pty = (e->type.as.fn.arg_full_types && e->type.as.fn.arg_full_types[i])
+                       ? *e->type.as.fn.arg_full_types[i] : fd->param_types[i];
+        const char *ctype = emit_type_c_name(ctx, pty);
+        const char *pn = raw_name_for_binding(fd->params[i]);
+        indent_buf(file, ctx->indent + 4);
+        buf_printf(file, "%s %s = *__tur_pbpmut_%s;\n", ctype, pn, pn);
         free((void*)pn);
     }
 
@@ -7286,7 +7308,7 @@ static void emit_fn_def_body(EmitCtx *ctx, Buf *file, const Expr *e) {
         for (uint32_t _pi = 0; _pi < fd->n_params; _pi++) {
             Type pty = (e->type.as.fn.arg_full_types && e->type.as.fn.arg_full_types[_pi])
                 ? *e->type.as.fn.arg_full_types[_pi] : fd->param_types[_pi];
-            if (type_struct_pass_by_ptr(pty))
+            if (type_struct_pass_by_ptr(pty) && !pbp_mut[_pi])
                 emit_pbp_push(ctx, fd->params[_pi]);
         }
     }

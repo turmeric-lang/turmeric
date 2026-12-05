@@ -4709,8 +4709,8 @@ R1's own rule; any other local moved in (using it again is
      leak-checked, the same output on all three engines). The builder probe also turned up a base-language
      cc error -- a wide struct parameter (`const T *`) as the value of a
      `do`, a `let` or a literal `match` arm -- fixed beside it
-     (`wide-struct-param-returned-from-block`); its `^mut` cousin is
-     [mut-wide-struct-param-reassigned-is-cc-error](../reported/mut-wide-struct-param-reassigned-is-cc-error.md).
+     (`wide-struct-param-returned-from-block`); its `^mut` cousin, fixed
+     2026-12-05, is [mut-wide-struct-param-reassigned-is-cc-error](../archive/mut-wide-struct-param-reassigned-is-cc-error.md).
    - **Sums of scalars** (built 2026-12-02): an `Option`, a `Result` or a
      `defdata` whose payloads are all scalars -- `(Option int)`,
      `(Result int cstr)`, `(defdata Shape (Circle [r : float]) ...)` -- is
@@ -5010,9 +5010,9 @@ R1's own rule; any other local moved in (using it again is
      place's getter is (`ov_value_sum_place` takes a sum leaf; a call of it
      is a counted lend, `ov_form_word_leaf`, or a `match` in place,
      `ov_sum_getter_call`). Before, the getter's own body was TUR-E0720.
-     Found on the way, flag independent: a constructor's struct-typed field
-     takes an argument of any type, `(Box 5 4)`
-     ([ctor-struct-field-arg-not-type-checked](../reported/ctor-struct-field-arg-not-type-checked.md)).
+     Found on the way, flag independent (fixed 2026-12-05): a constructor's
+     struct-typed field took an argument of any type, `(Box 5 4)`
+     ([ctor-struct-field-arg-not-type-checked](../archive/ctor-struct-field-arg-not-type-checked.md)).
    - **A global that is an optional container** (built 2026-12-03):
      `(def ^mut path : (Option (Vec int)) None)` was refused (TUR-E0722, a
      sum that carries a container). An `Option` of a container is a niche

@@ -1,5 +1,14 @@
 # A CPS match on a recursive by-value sum casts the boxed field to the struct
 
+> **Resolved 2026-12-05** (fix direction 1). The CT_MATCH binder extraction in
+> `emit_cps_ir.c` (`emit_match`) now applies the direct emitter's B3 rule to a
+> by-value ADT field whatever the sum's own representation: a boxed self field
+> is read as `*(tur_adt_St *)(intptr_t)__t->as.SCons._1`. Fixture
+> `cps-match-copy-sum-recursive-field`. Fix direction 2 -- the non-`^copy` sum
+> and a `^copy` walk that recurses after the `perform`, both refused at compile
+> time -- is open as
+> [cps-recursive-sum-walk-in-performing-fn-refused](../reported/cps-recursive-sum-walk-in-performing-fn-refused.md).
+
 **Severity: medium (the program does not build; no silent miscompile).**
 Flag-independent, compiled path, CPS backend. Filed 2026-12-05 while fixing
 `cps-match-binder-view-into-cps-call`.

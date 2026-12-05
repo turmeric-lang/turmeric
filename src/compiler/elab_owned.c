@@ -27044,6 +27044,81 @@ Expr *elab_bind_closure_sum_struct_temp(Elab *e, Expr *gf) {
     return let;
 }
 
+/* sum-local-of-closure-struct-leaks: a by-value sum whose closures all sit in
+ * a struct one of its constructors boxes -- `(defdata Slot (Full Handler)
+ * (Empty))` over `(defstruct Handler [f : (fn [int] int) n : int])` -- the
+ * emitter's sum_bcs_walk shape: non-generic, not recursive, two or more
+ * constructors, every field a plain value or such a boxed struct (closures
+ * and plain values only), at least one. */
+static bool ov_bcs_struct(const AdtDef *sd) {
+    if (!sd || sd->is_heap || sd->is_opaque || sd->is_copy || sd->n_type_params > 0 ||
+        sd->n_ctors != 1 || !sd->ctors || !sd->ctors[0])
+        return false;
+    const CtorDef *c = sd->ctors[0];
+    bool any = false;
+    for (uint32_t fi = 0; fi < c->n_fields; fi++) {
+        const CtorField *f = &c->fields[fi];
+        if (f->drop_inner_def || f->erased_adt) return false;
+        if (f->full_type && f->full_type->kind == TY_FN) { any = true; continue; }
+        if (!ov_cstemp_plain_kind(f->full_type ? f->full_type->kind : f->kind)) return false;
+    }
+    return any;
+}
+static bool ov_bcs_sum(const Type *t) {
+    if (!t || t->kind != TY_ADT || !t->as.adt_.def) return false;
+    const AdtDef *def = t->as.adt_.def;
+    if (def->is_heap || def->is_opaque || def->is_copy || def->n_ctors < 2 ||
+        def->n_type_params > 0 || def->is_self_recursive || !def->ctors)
+        return false;
+    bool any = false;
+    for (uint32_t ci = 0; ci < def->n_ctors; ci++) {
+        const CtorDef *c = def->ctors[ci];
+        if (!c) return false;
+        for (uint32_t fi = 0; fi < c->n_fields; fi++) {
+            const CtorField *f = &c->fields[fi];
+            if (f->drop_inner_def) {
+                if (!ov_bcs_struct(f->drop_inner_def)) return false;
+                any = true;
+                continue;
+            }
+            if (f->erased_adt ||
+                !ov_cstemp_plain_kind(f->full_type ? f->full_type->kind : f->kind))
+                return false;
+        }
+    }
+    return any;
+}
+/* ...or such a struct as the payload of a stdlib Option/Result monomorph,
+ * `(Option Handler)`, boxed as a ros pointer -- the emitter's vsp_bcs_ok. */
+static bool ov_vsp_bcs_sum(const Type *t) {
+    AdtDef *def = NULL;
+    Type args[16];
+    uint8_t n_args = 0;
+    if (!t || !type_extract_adt_app(t, &def, args, &n_args) || !def) return false;
+    if (def->is_heap || def->is_opaque || def->n_ctors < 2 ||
+        def->is_self_recursive || !def->ctors)
+        return false;
+    bool any = false;
+    for (uint32_t ci = 0; ci < def->n_ctors; ci++) {
+        const CtorDef *c = def->ctors[ci];
+        if (!c) return false;
+        for (uint32_t fi = 0; fi < c->n_fields; fi++) {
+            const CtorField *fld = &c->fields[fi];
+            if (!fld->full_type) return false;
+            Type resolved = substitute_adt_app_type_owned(fld->full_type, def, args);
+            bool boxed = adt_field_is_ros_pointer_box(def, &resolved);
+            bool bcs = boxed && resolved.kind == TY_ADT &&
+                       ov_bcs_struct(resolved.as.adt_.def) &&
+                       resolved.as.adt_.def->needs_drop_glue;
+            TypeKind rk = resolved.kind;
+            free_struct_app_type(resolved);
+            if (bcs) { any = true; continue; }
+            if (!boxed && !ov_cstemp_plain_kind(rk)) return false;
+        }
+    }
+    return any;
+}
+
 Expr *elab_hoist_closure_sum_scrutinee(Elab *e, Expr *m) {
     if (!m || m->kind != EX_MATCH || g_interpret_mode) return m;
     Expr *sc = m->as.match_.scrutinee;
@@ -27073,7 +27148,8 @@ Expr *elab_hoist_closure_sum_scrutinee(Elab *e, Expr *m) {
         if (fb && fb->source_binding) fb = fb->source_binding;
         if (!fb || !fb->source_fn_def) return m;
     }
-    if (!ov_fsum_elem(&sc->type)) return m;
+    if (!ov_fsum_elem(&sc->type) && !ov_bcs_sum(&sc->type) && !ov_vsp_bcs_sum(&sc->type))
+        return m;
     Span sp = m->span;
     char nm[40];
     snprintf(nm, sizeof nm, "__sc_%u", elab_fresh_id(e));

@@ -1,0 +1,26 @@
+;; A match on a call that builds a sum of a closure-holding struct: the
+;; callee's every value is such a sum built fresh, so the match owns it.
+(defstruct Handler [f : (fn [int] int) n : int])
+(defdata Slot (Full Handler) (Empty))
+(defn mk [k : int] : Slot (Full (Handler (fn [x : int] : int (+ x k)) 2)))
+(defn mk-if [k : int] : Slot
+  (if (> k 0)
+    (Full (Handler (fn [x : int] : int (* x k)) 3))
+    (Empty)))
+(defn mk-let [k : int] : Slot
+  (let [j (* k 2)]
+    (Full (Handler (fn [x : int] : int (- x j)) 4))))
+(defn mk-via [k : int] : Slot (mk-if k))
+(defn mk-match [k : int] : Slot
+  (match (> k 5) true (mk k) false (mk-let k)))
+(defn main [] : int
+  (println (match (mk 3) (Full h) ((. h f) 5) (Empty) 0))
+  (println (match (mk-if 4) (Full h) {((. h f) 5) + (. h n)} (Empty) -1))
+  (println (match (mk-if -4) (Full h) ((. h f) 5) (Empty) -1))
+  (println (match (mk-let 1) (Full h) ((. h f) 50) (Empty) 0))
+  (println (match (mk-via 6) (Full h) ((. h f) 5) (Empty) 0))
+  (println (match (mk-match 9) (Full h) ((. h f) 5) (Empty) 0))
+  (println (match (mk-match 2) (Full h) ((. h f) 5) (Empty) 0))
+  (let [s (mk 100)]
+    (println (match s (Full h) ((. h f) 5) (Empty) 0)))
+  0)

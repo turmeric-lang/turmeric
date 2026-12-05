@@ -4,16 +4,29 @@
 Flag-independent, compiled path. Filed 2026-12-03, executing
 owned-containers-plan P7.
 
-> **Status 2026-12-05: partly fixed.** A `let`-bound sum local built right
+> **Status 2026-12-05: mostly fixed.** A `let`-bound sum local built right
 > there -- the repro below, the `(. h n)` read, guards, two matches, a named
-> function as the closure, a multi-constructor sum -- now drops at scope exit
+> function as the closure, a multi-constructor sum -- drops at scope exit
 > through the boxed struct's drop glue (`sum_bcs_walk` in `emit_expr.c`;
 > fixtures `sum-local-of-closure-struct-freed`, and
-> `sum-local-of-closure-struct-kept` for the copies that get out). Still
-> leaking: a match on a fresh call, `(match (mk 3) (Full h) ((. h f) 5) ..)`
-> (40 B); an `(Option Handler)` local (24 B, the closure -- the payload box
-> is freed); and the same local in a performing function, where the CPS reap
-> (`g_scp_reap_mode`) takes only a sum's direct closure fields.
+> `sum-local-of-closure-struct-kept` for the copies that get out). Since the
+> same day:
+>
+> - a match on a call, `(match (mk 3) (Full h) ((. h f) 5) ..)`, owns the sum
+>   when every value the callee yields is such a sum built fresh
+>   (`fn_returns_fresh_bcs`, through `if`/`let`/`match` arms and calls of such
+>   functions; `elab_hoist_closure_sum_scrutinee` binds it to a local). Fixture
+>   `sum-local-of-closure-struct-fresh-call`.
+> - an `(Option Handler)` / `(Result Handler E)` local or fresh scrutinee
+>   frees its payload box through the struct's glue rather than a bare `free`
+>   (`g_vsp_free_glue`, `let_binding_vsp_glue`), so the closure goes too.
+>   Fixtures `sum-local-of-closure-struct-option` and
+>   `sum-local-of-closure-struct-option-kept` (struct passed on, stored in a
+>   global, returned, its closure bound by a `let`: nothing freed early).
+>
+> Still leaking: the same local in a performing function, where the CPS reap
+> (`g_scp_reap_mode`) takes only a sum's direct closure fields -- the box may
+> be region memory there, and the reap list's kind 0 frees with `free`.
 
 ## Repro
 

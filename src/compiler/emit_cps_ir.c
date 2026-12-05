@@ -11698,8 +11698,14 @@ static void emit_match(CE *ce, const CTerm *t) {
              * direct emitter's B3 arm does.  The scalar cast below is
              * "conversion to non-scalar type requested" for an aggregate.
              * Reached once a struct with an opaque or `^heap` field went by
-             * value; such a struct is not inlined in a sum that is not. */
-            else if (!byval && bi < arm->ctor->n_fields &&
+             * value; such a struct is not inlined in a sum that is not.
+             *
+             * cps-match-boxed-recursive-field-cast-to-struct: a BY-VALUE sum's
+             * field that is not inline (adt_field_is_inline_byval said no
+             * above) is boxed the same way -- the recursive self field of
+             * `(defdata ^copy St (SNil) (SCons :int :St))`, whose slot is the
+             * node's pointer word -- so it is copied out of the box too. */
+            else if (bi < arm->ctor->n_fields &&
                      emit_type_is_byvalue_adt(ce->ctx, fb->type) &&
                      strchr(ctype, '*') == NULL && strcmp(ctype, "int64_t") != 0)
                 ce_line(ce, "%s %s = *(%s *)(intptr_t)%s->%s;", ctype, bname, ctype, sv, mp);

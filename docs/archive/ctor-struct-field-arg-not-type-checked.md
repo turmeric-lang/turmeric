@@ -1,5 +1,15 @@
 # A constructor's struct-typed field takes an argument of any type
 
+> **Resolved 2026-12-05.** A constructor's field kinds are carrier-erased, so
+> the kind compare passed any word-sized value. `elab_call.c` now looks the
+> constructor up and refuses a plain scalar, `cstr` or function value for a
+> field whose type is a by-value product (`adt_is_byvalue_product`, not a
+> recursive carrier wrapper): `(Box 5 4)` is TUR-E0001 "function 'Box' arg 1:
+> expected Pos, got int", and `(Pt 5)` for `(defdata Sh (Pt Pos) ..)` the
+> same. The root-cause guess about `ms_lenient` was wrong -- a direct
+> constructor call does not set it. Fixture
+> `errors/ctor-struct-field-arg-scalar`.
+
 **Severity: medium (a C compiler error with no `.tur` diagnostic; garbage is
 plausible where the C happens to compile).** Flag-independent. Found
 2026-12-03 while executing owned-containers-plan P7, when a probe called a

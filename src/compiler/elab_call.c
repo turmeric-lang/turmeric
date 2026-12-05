@@ -12038,6 +12038,39 @@ static Expr *elab_call_fn_inner(Elab *e, const Form *call, Binding *fn_binding) 
             }
         }
 
+        /* ctor-struct-field-arg-not-type-checked: a constructor's field kinds
+         * are carrier-erased (`int` for a record field), so the kind compare
+         * above passes anything word-sized there.  A field whose type is a
+         * by-value record -- `(Box 5 4)` or `(Box (Pos 3) 4)` for `(defstruct
+         * Box [p : Pos n : int])` -- takes the struct by value in the
+         * constructor's C function, so a plain value or a closure is a `cc`
+         * error with no `.tur` diagnostic.  Refuse it here, as a parameter of
+         * that type is refused. */
+        const CtorDef *fc = (arg_ok && args[i] && expected_arg_kind == TY_INT &&
+                             !fn_binding->closure_fn_binding)
+                                ? elab_lookup_ctor(e, fn_binding->name) : NULL;
+        if (fc && fc->n_fields == n_args && i < fc->n_fields) {
+            const Type *ef = fc->fields[i].full_type;
+            const AdtDef *fdef = (ef && ef->kind == TY_ADT) ? ef->as.adt_.def : NULL;
+            TypeKind ak = args[i]->type.kind;
+            if (fdef && !fdef->is_heap && !fdef->is_opaque &&
+                adt_is_byvalue_product(fdef) &&
+                !adt_is_byval_recursive_carrier_wrapper(fdef) &&
+                (ak == TY_INT || ak == TY_FLOAT || ak == TY_BOOL || ak == TY_CSTR ||
+                 ak == TY_FN || ak == TY_INT8 || ak == TY_INT16 || ak == TY_INT32 ||
+                 ak == TY_INT64)) {
+                Buf sx; buf_init(&sx);
+                type_print(&sx, *ef); buf_putc(&sx, '\0');
+                Buf sa; buf_init(&sa);
+                type_print(&sa, args[i]->type); buf_putc(&sa, '\0');
+                diag_emit_with_code(DIAG_ERROR, args[i]->span, TUR_E0001_TYPE_MISMATCH,
+                                    "function '%s' arg %u: expected %s, got %s",
+                                    fn_binding->name->name, i + 1, sx.data, sa.data);
+                buf_free(&sx); buf_free(&sa);
+                return NULL;
+            }
+        }
+
         if (!arg_ok && ms_lenient) {
             /* defstruct-as-defadt (exg5-exists-cycle): this is the make-struct ->
              * ctor-call rewrite of a NON-parametric record ADT.  Default

@@ -5604,8 +5604,10 @@ static bool sum_bcs_walk(EmitCtx *ctx, Buf *body, const char *name, Type t, bool
     Type rt = emit_resolve_type(ctx, t);
     if (rt.kind != TY_ADT || !rt.as.adt_.def) return false;
     const AdtDef *def = rt.as.adt_.def;
-    if (def->is_heap || def->is_opaque || def->n_ctors < 2 || def->n_type_params > 0 ||
-        def->is_self_recursive || !def->ctors || emit_own_adt_of(rt))
+    /* (not `^copy`: its copies share the closure, so none of them owns it) */
+    if (def->is_heap || def->is_opaque || def->is_copy || def->n_ctors < 2 ||
+        def->n_type_params > 0 || def->is_self_recursive || !def->ctors ||
+        emit_own_adt_of(rt))
         return false;
     bool any = false;
     for (uint32_t ci = 0; ci < def->n_ctors; ci++) {
@@ -5654,15 +5656,75 @@ static bool sum_bcs_walk(EmitCtx *ctx, Buf *body, const char *name, Type t, bool
 /* The init builds the sum right there: a constructor whose boxed struct
  * argument is a constructor of it over fresh closures -- a closure literal
  * the glue may drop, or a named function's box -- and plain values. */
-static bool sum_bcs_init_fresh(const Expr *init) {
+static bool fn_returns_fresh_bcs(FnDef *fd, int depth);
+static bool sum_bcs_init_fresh_d(const Expr *init, int depth);
+static bool sum_bcs_init_fresh(const Expr *init) { return sum_bcs_init_fresh_d(init, 0); }
+/* ...and every value `x` can yield is such a sum built fresh: through `do` /
+ * `let` bodies and `if` / `match` arms (a branch that cannot return counts),
+ * or a call of a function this answers for. */
+static bool bcs_tail_fresh(const Expr *x, int depth) {
+    while (x && x->kind == EX_ASCRIBE) x = x->as.ascribe_.inner;
+    if (!x || depth > 32) return false;
+    if (x->type.kind == TY_NEVER || x->kind == EX_PANIC || x->kind == EX_PANIC_WITH)
+        return true;
+    switch (x->kind) {
+        case EX_DO:
+            return x->as.do_.n > 0 &&
+                   bcs_tail_fresh(x->as.do_.items[x->as.do_.n - 1], depth + 1);
+        case EX_LET:
+            return bcs_tail_fresh(x->as.let_.body, depth + 1);
+        case EX_IF:
+            return x->as.if_.else_or_null &&
+                   bcs_tail_fresh(x->as.if_.then_, depth + 1) &&
+                   bcs_tail_fresh(x->as.if_.else_or_null, depth + 1);
+        case EX_MATCH:
+            if (x->as.match_.n_arms == 0) return false;
+            for (uint32_t i = 0; i < x->as.match_.n_arms; i++)
+                if (!bcs_tail_fresh(x->as.match_.arms[i].body, depth + 1)) return false;
+            return true;
+        case EX_CALL:
+            return sum_bcs_init_fresh_d(x, depth + 1);
+        default:
+            return false;
+    }
+}
+/* ...asked of a function's body under fn_returns_fresh_struct_field's
+ * conditions (no inline C, no early `return`, cannot suspend); a cycle reads
+ * "no". */
+static bool fn_returns_fresh_bcs(FnDef *fd, int depth) {
+    static FnDef *busy[16];
+    static uint32_t n_busy;
+    if (!fd || !fd->body || depth > 16 || n_busy >= 16) return false;
+    for (uint32_t i = 0; i < n_busy; i++)
+        if (busy[i] == fd) return false;
+    busy[n_busy++] = fd;
+    bool ok = fndef_cannot_suspend(fd) && !expr_subtree_has_inline_c(fd->body) &&
+              !expr_contains_return_or_throw(fd->body) &&
+              bcs_tail_fresh(fd->body, depth + 1);
+    n_busy--;
+    return ok;
+}
+static bool sum_bcs_init_fresh_d(const Expr *init, int depth) {
     while (init && init->kind == EX_ASCRIBE) init = init->as.ascribe_.inner;
     if (!init || init->kind != EX_CALL || init->as.call_.fn_expr) return false;
     const CtorDef *c = init->as.call_.ctor;
-    if (!c || init->as.call_.n_args != c->n_fields) return false;
+    if (!c) {
+        /* `(match (mk 3) ..)`, hoisted to `(let [__sc_N (mk 3)] ..)`: a
+         * function whose every value is such a sum built fresh. */
+        if (init->as.call_.dict_arg || init->as.call_.ptr_sig) return false;
+        const Binding *fb = init->as.call_.fn_binding;
+        if (fb && fb->source_binding) fb = fb->source_binding;
+        return fn_returns_fresh_bcs(scp_fndef_of(fb), depth + 1);
+    }
+    if (init->as.call_.n_args != c->n_fields) return false;
     for (uint32_t k = 0; k < c->n_fields; k++) {
-        if (!c->fields[k].drop_inner_def) continue;
         const Expr *a = init->as.call_.args[k];
         while (a && a->kind == EX_ASCRIBE) a = a->as.ascribe_.inner;
+        /* (or the generic payload of an Option/Result monomorph, which boxes
+         * it as a ros pointer: vsp_bcs_ok) */
+        if (!c->fields[k].drop_inner_def &&
+            !(a && a->type.kind == TY_ADT && sum_bcs_struct_ok(a->type.as.adt_.def)))
+            continue;
         const CtorDef *sc = (a && a->kind == EX_CALL && !a->as.call_.fn_expr)
                                 ? a->as.call_.ctor : NULL;
         if (!sc || a->as.call_.n_args != sc->n_fields) return false;
@@ -5676,6 +5738,50 @@ static bool sum_bcs_init_fresh(const Expr *init) {
         }
     }
     return true;
+}
+
+/* ...and the same struct as the payload of a stdlib Option/Result monomorph,
+ * `(Option Handler)`, which stores it as a ros pointer box
+ * (adt_field_is_ros_pointer_box).  The value-struct payload release
+ * (boxed_struct_payload_walk) frees that box with `free`, leaving the
+ * struct's closures; under `g_vsp_free_glue` it runs the struct's drop glue
+ * instead, which releases them and then the box. */
+static bool g_vsp_free_glue = false;
+static bool vsp_bcs_field(Type resolved, bool boxed) {
+    if (!boxed || resolved.kind != TY_ADT || !resolved.as.adt_.def) return false;
+    const AdtDef *sd = resolved.as.adt_.def;
+    return sum_bcs_struct_ok(sd) && sd->needs_drop_glue;
+}
+/* The sum: by value, not recursive, every field a plain value or a payload
+ * box, at least one box of such a struct. */
+static bool vsp_bcs_ok(EmitCtx *ctx, Type t) {
+    Type rt = emit_resolve_type(ctx, t);
+    AdtDef *def = NULL;
+    Type args[16];
+    uint8_t n_args = 0;
+    if (!type_extract_adt_app(&rt, &def, args, &n_args) || !def) return false;
+    /* (stdlib Option/Result are `^copy`; the payload release frees their box
+     * all the same, so a copy is not a reason to skip the glue) */
+    if (def->is_heap || def->is_opaque || def->n_ctors < 2 ||
+        def->is_self_recursive || !def->ctors)
+        return false;
+    bool any = false;
+    for (uint32_t ci = 0; ci < def->n_ctors; ci++) {
+        const CtorDef *c = def->ctors[ci];
+        if (!c) return false;
+        for (uint32_t fi = 0; fi < c->n_fields; fi++) {
+            const CtorField *fld = &c->fields[fi];
+            if (!fld->full_type) return false;
+            Type resolved = substitute_adt_app_type_owned(fld->full_type, def, args);
+            bool boxed = adt_field_is_ros_pointer_box(def, &resolved);
+            bool bcs = vsp_bcs_field(resolved, boxed);
+            TypeKind rk = resolved.kind;
+            free_struct_app_type(resolved);
+            if (bcs) { any = true; continue; }
+            if (!boxed && !sum_payload_scalar_kind(rk)) return false;
+        }
+    }
+    return any;
 }
 
 static bool let_binding_sum_closure_freeable(EmitCtx *ctx, const Expr *e,
@@ -6304,6 +6410,21 @@ static bool let_binding_vsp_box_freeable(EmitCtx *ctx, const Expr *e,
             return false;
     return true;
 }
+/* sum-local-of-closure-struct-leaks: ...and that release runs the payload
+ * struct's drop glue (vsp_bcs_ok): the init built its closures right there
+ * (sum_bcs_init_fresh) and no use of the local keeps them
+ * (sum_closure_local_confined -- a struct binder that calls through its
+ * field or reads a plain one keeps nothing). */
+static bool let_binding_vsp_glue(EmitCtx *ctx, const Expr *e, uint32_t i,
+                                 const LetBindDecl *d) {
+    const Binding *b = e->as.let_.bindings[i].binding;
+    if (!b || g_scp_reap_mode || !let_binding_vsp_box_freeable(ctx, e, i, d) ||
+        !vsp_bcs_ok(ctx, b->type))
+        return false;
+    g_scp_ctx = ctx;
+    return sum_bcs_init_fresh(e->as.let_.bindings[i].init) &&
+           sum_closure_local_confined(e, i, b);
+}
 
 /* tail-grammar-skips-and-or-and-carrier-lets: the scope-exit releases
  * emit_let_value gives a binding, for emit_tail's inline `let` arm.  That arm
@@ -6467,7 +6588,11 @@ void let_binding_push_scope_frees(EmitCtx *ctx, const Expr *e, uint32_t i,
         int save_indent = ctx->indent;
         ctx->indent = 0;
         if (sum) emit_carrier_sum_free(ctx, &r, bn, b->type);
-        else     emit_boxed_struct_payload_free(ctx, &r, bn, b->type);
+        else {
+            g_vsp_free_glue = let_binding_vsp_glue(ctx, e, i, d);
+            emit_boxed_struct_payload_free(ctx, &r, bn, b->type);
+            g_vsp_free_glue = false;
+        }
         ctx->indent = save_indent;
         /* The emitters end each line in a newline; the channel adds its own. */
         for (uint32_t k = 0; k < r.len; k++)
@@ -6575,6 +6700,7 @@ static char *emit_let_value(EmitCtx *ctx, Buf *body, const Expr *e) {
      * arm layout is per-monomorph). */
     char **vsp_free_names = NULL;
     Type  *vsp_free_types = NULL;
+    bool  *vsp_free_glue = NULL;    /* let_binding_vsp_glue */
     uint32_t n_vsp_free = 0;
     /* sum-closure-payload-never-dropped: by-value Option/Result locals whose
      * live arm holds a fresh capturing closure (name + type pairs). */
@@ -6759,8 +6885,11 @@ static char *emit_let_value(EmitCtx *ctx, Buf *body, const Expr *e) {
                     (n_vsp_free + 1) * sizeof(char *));
                 vsp_free_types = (Type *)realloc(vsp_free_types,
                     (n_vsp_free + 1) * sizeof(Type));
+                vsp_free_glue = (bool *)realloc(vsp_free_glue,
+                    (n_vsp_free + 1) * sizeof(bool));
                 vsp_free_names[n_vsp_free] = name_for_binding(ctx, b);
                 vsp_free_types[n_vsp_free] = b->type;
+                vsp_free_glue[n_vsp_free] = let_binding_vsp_glue(ctx, e, i, &d);
                 n_vsp_free++;
             }
             int scp_out = -1;
@@ -6949,12 +7078,15 @@ static char *emit_let_value(EmitCtx *ctx, Buf *body, const Expr *e) {
     /* value-struct-payload-sum-monomorph-box-has-no-owner: release the live
      * arm's payload box. */
     for (uint32_t i = 0; i < n_vsp_free; i++) {
+        g_vsp_free_glue = vsp_free_glue[i];
         emit_boxed_struct_payload_free(ctx, body, vsp_free_names[i],
                                        vsp_free_types[i]);
+        g_vsp_free_glue = false;
         free(vsp_free_names[i]);
     }
     free(vsp_free_names);
     free(vsp_free_types);
+    free(vsp_free_glue);
 
     /* sum-closure-payload-never-dropped: release the live arm's closure. */
     for (uint32_t i = 0; i < n_scp_free; i++) {
@@ -9062,19 +9194,25 @@ static bool boxed_struct_payload_walk(EmitCtx *ctx, Buf *body, const char *name,
             if (!fld->full_type) continue;
             Type resolved = substitute_adt_app_type_owned(fld->full_type, def, args);
             bool boxed = adt_field_is_ros_pointer_box(def, &resolved);
+            char *glue = (g_vsp_free_glue && vsp_bcs_field(resolved, boxed))
+                             ? mangle_adt_name(resolved.as.adt_.def->name) : NULL;
             free_struct_app_type(resolved);
             if (!boxed) continue;
             any = true;
-            if (!emit) return true;
+            if (!emit) { free(glue); return true; }
             char *mp = adt_field_member_path(def, c, fi);
             indent_buf(body, ctx->indent);
             if (g_vsp_free_reap_once)
                 buf_printf(body, "    if (%s%s) __dk_reap_ptr_once((tur_dkw)(%s%s));\n",
                            pfx, mp, pfx, mp);
+            else if (glue)
+                buf_printf(body, "    if (%s%s) drop_glue_tur_adt_%s((void *)(intptr_t)%s%s);\n",
+                           pfx, mp, glue, pfx, mp);
             else
                 buf_printf(body, "    if (%s%s) free((void *)(intptr_t)%s%s);\n",
                            pfx, mp, pfx, mp);
             free(mp);
+            free(glue);
         }
         if (emit && tagged) { indent_buf(body, ctx->indent); buf_puts(body, "    break;\n"); }
     }
