@@ -1,0 +1,58 @@
+;; owned-containers-plan P7: a `match` on a read of a Vec's deep-sum node
+;; lends the node to its arms -- straight on the read or through a `let` --
+;; and the arm's binders are views of it: read, written in place, or handed to
+;; a reader, they stay inside the element.  Before, the match was refused
+;; (TUR-E0720, "this read borrows a container's element").  A constructor
+;; over a container parameter pushed consumes the parameter (refused before
+;; with TUR-E0719), and a path that does not push it drops it.
+(defdata T (Lf) (Nd (Vec int) T))
+
+(defn tsum [t : T] : int
+  (match t
+    (Lf)      0
+    (Nd xs r) (+ (vec-len xs) (tsum r))))
+
+(defn put [v : (Vec T) xs : (Vec int) k : bool] : int
+  (do (when k (vec-push! v (Nd xs (Lf))))
+      (vec-len v)))
+
+(defn put2 [v : (Vec T) t : T] : int
+  (do (vec-push! v (Nd (vec-of 0) t))
+      (vec-len v)))
+
+(defn direct [] : int
+  (let [v (vec-new)]
+    (vec-push! v (Nd (vec-of 2 3) (Nd (vec-of 4) (Lf))))
+    (match (vec-get v 0)
+      (Nd xs r) (+ (vec-len xs) (tsum r))
+      (Lf)      0)))
+
+(defn through-let [] : int
+  (let [v (vec-new)]
+    (vec-push! v (Nd (vec-of 2 3) (Nd (vec-of 4 5 6) (Lf))))
+    (let [s (vec-get v 0)]
+      (match s
+        (Nd xs r) (tsum r)
+        (Lf)      0))))
+
+(defn written-in-place [] : int
+  (let [v (vec-new)]
+    (vec-push! v (Nd (vec-of 2 3) (Lf)))
+    (match (vec-get v 0)
+      (Nd xs r) (do (vec-push! xs 9) 0)
+      (Lf)      0)
+    (tsum (vec-get v 0))))
+
+(defn params [] : int
+  (let [v (vec-new)]
+    (put v (vec-of 1 2) true)
+    (put v (vec-of 3) false)
+    (put2 v (Nd (vec-of 1) (Lf)))
+    (tsum (vec-get v 1))))
+
+(defn main [] : int
+  (println (direct))
+  (println (through-let))
+  (println (written-in-place))
+  (println (params))
+  0)

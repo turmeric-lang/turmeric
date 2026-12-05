@@ -929,6 +929,7 @@ static void ov_rb_site_add(const Binding *g, Expr *arg, const Binding *fb) {
 }
 static const AdtDef *ov_csum_def(const Type *t);
 static bool ov_csum_fresh(const Expr *x, int d);
+static bool ov_ds_take_call(const Expr *c);
 static bool ov_csum_exit_ok(const Type *t);
 static bool ov_struct_csum_exit_ok(const AdtDef *def);
 static bool ov_csum_place_value_ok(const Binding *g, const Expr *value);
@@ -10245,7 +10246,7 @@ static void ov_rb_spine(OvRbSpine *s, Expr **slot, const Binding *p, int d) {
     s->leaves[s->nl++] = slot;
 }
 
-static void ov_rb_match_frees(Elab *e, Binding *p, Expr *m);
+static void ov_rb_match_frees(Elab *e, Binding *gp, Binding *p, Expr *m, int depth);
 static void ov_param_rebuild_frees(Elab *e, Binding *p, Expr *body) {
     if (!p || !p->is_param || p->owned_lambda_param || p->is_borrow || p->is_global ||
         p->is_mut || p->is_mut_cell || !ov_dsum_def(&p->type) || !ov_csum_is_node(&p->type))
@@ -10254,11 +10255,13 @@ static void ov_param_rebuild_frees(Elab *e, Binding *p, Expr *body) {
     OvRbSpine s;
     memset(&s, 0, sizeof s);
     ov_rb_spine(&s, &body, p, 0);
-    if (s.bad || s.nm == 0 || ov_has_backedge(body)) return;
+    /* (a tail call, the function's own included, keeps its jump: the frees
+     * run ahead of it) */
+    if (s.bad || s.nm == 0) return;
     bool bad = false;
     ov_rb_ctl_visit(body, &bad);
     if (bad) return;
-    for (uint32_t i = 0; i < s.nm; i++) ov_rb_match_frees(e, p, s.ms[i]);
+    for (uint32_t i = 0; i < s.nm; i++) ov_rb_match_frees(e, p, p, s.ms[i], 0);
     /* A path that never names it -- `take-n`'s `(if (= n 0) (Nil) ..)` --
      * leaves the whole of it behind: the leaf starts by walking it out,
      * under the same guard (nothing on the way named it). */
@@ -10304,7 +10307,8 @@ static void ov_param_rebuild_frees(Elab *e, Binding *p, Expr *body) {
 }
 
 /* The frees of each arm of the match `m` on `p` (ov_param_rebuild_frees). */
-static void ov_rb_match_frees(Elab *e, Binding *p, Expr *m) {
+static void ov_rb_match_frees(Elab *e, Binding *gp, Binding *p, Expr *m, int depth) {
+    if (depth > 4 || !ov_dsum_def(&p->type) || !ov_csum_is_node(&p->type)) return;
     const AdtDef *def = p->type.as.adt_.def;
     Span sp = m->span;
     for (uint32_t ai = 0; ai < m->as.match_.n_arms; ai++) {
@@ -10325,27 +10329,40 @@ static void ov_rb_match_frees(Elab *e, Binding *p, Expr *m) {
         Form *rel_i[2] = { form_sym(e->arena, sp, intern_cstr(e->st, "tur-owned-node-release")),
                            form_sym(e->arena, sp, p->name) };
         Form *own_i[2] = { form_sym(e->arena, sp, intern_cstr(e->st, "tur-owned-param-own")),
-                           form_sym(e->arena, sp, p->name) };
+                           form_sym(e->arena, sp, gp->name) };
         /* Each piece names `p` once, on a path of its own: one elaborated
-         * before it would read as its move. */
+         * before it would read as its move.  (`p` a binder of an outer
+         * match, `(match l ..)` under `(Node l v r)`, it is put in scope.) */
+        Scope ptmp;
+        Scope *psaved = e->scope;
+        if (p != gp) {
+            scope_init(&ptmp, e->scope);
+            scope_add(&ptmp, p);
+            e->scope = &ptmp;
+        }
         Form *pieces[3] = { form_list(e->arena, sp, own_i, 2),
                             (rest && nfree) ? rest : NULL, form_list(e->arena, sp, rel_i, 2) };
         Expr *px[3] = { NULL, NULL, NULL };
         bool okp = true;
         for (int k = 0; k < 3 && okp; k++) {
             if (!pieces[k]) continue;
+            Binding *nb = k == 0 ? gp : p;
             bool saved = g_ov_building_drop;
             g_ov_building_drop = true;
-            bool was_moved = p->is_moved, was_own = p->own_moved;
-            Span moved_at = p->moved_at;
-            p->is_moved = false;
-            p->own_moved = false;
+            bool was_moved = nb->is_moved, was_own = nb->own_moved;
+            Span moved_at = nb->moved_at;
+            nb->is_moved = false;
+            nb->own_moved = false;
             px[k] = elab_form(e, pieces[k]);
-            p->is_moved = was_moved;
-            p->own_moved = was_own;
-            p->moved_at = moved_at;
+            nb->is_moved = was_moved;
+            nb->own_moved = was_own;
+            nb->moved_at = moved_at;
             g_ov_building_drop = saved;
             okp = px[k] != NULL;
+        }
+        if (p != gp) {
+            e->scope = psaved;
+            scope_free(&ptmp);
         }
         if (!okp) return;
         Expr **fi_items = (Expr **)arena_alloc(e->arena, 3 * sizeof(Expr *));
@@ -10364,7 +10381,7 @@ static void ov_rb_match_frees(Elab *e, Binding *p, Expr *m) {
         fx->as.if_.cond = px[0];
         fx->as.if_.then_ = fdo;
         fx->as.if_.else_or_null = z2;
-        if (!ov_rb_pending_add(e->arena, p, arm, fx)) return;
+        if (!ov_rb_pending_add(e->arena, gp, arm, fx)) return;
         /* A field the arm names on some paths only -- a filter's `(if (>
          * (vec-get v 0) 1) (Cons v (keep r)) (keep r))` -- is garbage on the
          * others, copied out of the released node: each leaf that never
@@ -10418,7 +10435,7 @@ static void ov_rb_match_frees(Elab *e, Binding *p, Expr *m) {
                 Form *pieces2[2] = { form_list(e->arena, sp, own_i, 2), fr };
                 Expr **outs[2] = { &gx, &fxx };
                 for (int k = 0; k < 2; k++) {
-                    Binding *nb = k == 0 ? p : fb;
+                    Binding *nb = k == 0 ? gp : fb;
                     bool saved = g_ov_building_drop;
                     g_ov_building_drop = true;
                     bool was_moved = nb->is_moved, was_own = nb->own_moved;
@@ -10447,9 +10464,25 @@ static void ov_rb_match_frees(Elab *e, Binding *p, Expr *m) {
                 gif->as.if_.cond = gx;
                 gif->as.if_.then_ = gdo;
                 gif->as.if_.else_or_null = z3;
-                if (ov_rb_pending_add(e->arena, p, arm, gif))
+                if (ov_rb_pending_add(e->arena, gp, arm, gif))
                     g_ov_rb_pending[g_ov_rb_n - 1].slot = leaves[li];
             }
+        }
+        /* A node the arm binds and takes apart itself -- a rotation's
+         * `(match l (Leaf) .. (Node ll lv lr) ..)` under `(Node l v r)` --
+         * was copied out of the released node, so it is as much the
+         * function's own: each match on it along the arm's paths frees what
+         * it leaves behind, under the same guard. */
+        for (uint32_t fi = 0; fi < pt->ctor->n_fields && fi < 32; fi++) {
+            Binding *fb = (pt->bindings && fi < pt->n_bindings) ? pt->bindings[fi] : NULL;
+            if (!fb || !fb->name || !(keep & (1u << fi))) continue;
+            int64_t code = ov_dsum_field_code(def, ci, fi);
+            if (code != OV_DS_SELF && code != OV_DS_OTHER) continue;
+            OvRbSpine s2;
+            memset(&s2, 0, sizeof s2);
+            ov_rb_spine(&s2, &arm->body, fb, 1);
+            if (s2.bad) continue;
+            for (uint32_t i = 0; i < s2.nm; i++) ov_rb_match_frees(e, gp, fb, s2.ms[i], depth + 1);
         }
     }
 }
@@ -10478,10 +10511,20 @@ static void ov_rb_attach(const Binding *p) {
     }
 }
 
+static void ov_param_handoff_body(Elab *e, Binding *const *params, uint32_t n_params,
+                                  Expr **bodyp);
 void elab_owned_param_handoff(Elab *e, Binding *const *params, uint32_t n_params,
                               Expr **bodyp) {
     if (!g_opt_owned_containers || g_interpret_mode || !e || !bodyp || !*bodyp) return;
     if ((*bodyp)->kind == EX_INLINE_C) return;
+    /* (a self call is a call of this function: ov_has_backedge) */
+    const Symbol *saved_cur = g_ov_cur_fn;
+    g_ov_cur_fn = e->current_fn_name;
+    ov_param_handoff_body(e, params, n_params, bodyp);
+    g_ov_cur_fn = saved_cur;
+}
+static void ov_param_handoff_body(Elab *e, Binding *const *params, uint32_t n_params,
+                                  Expr **bodyp) {
     /* P7: an element a `vec-set!` through a container parameter replaces (or
      * a `vec-drop-last!` removes, a `mutmap-set!` or `mutmap-delete!`
      * discards) is freed, as a local's is.  The container owns its elements,
@@ -10670,8 +10713,15 @@ static bool ov_take_stmt_has(const Expr *x, const Expr *node, int d) {
     if (!x || d > 8) return false;
     switch (x->kind) {
         case EX_CALL:
-            for (uint32_t k = 0; k < x->as.call_.n_args; k++)
-                if (ov_peel(x->as.call_.args[k]) == node) return true;
+            for (uint32_t k = 0; k < x->as.call_.n_args; k++) {
+                const Expr *a = ov_peel(x->as.call_.args[k]);
+                if (a == node) return true;
+                /* (or one of a constructor's there, which runs as surely:
+                 * `(vec-push! v (Nd xs (Lf)))`) */
+                if (a && a->kind == EX_CALL && a->as.call_.ctor &&
+                    ov_take_stmt_has(a, node, d + 1))
+                    return true;
+            }
             return false;
         case EX_DO:
             for (uint32_t i = 0; i < x->as.do_.n; i++)
@@ -12929,6 +12979,37 @@ static bool ov_match_lends_glued(const Expr *m) {
     return true;
 }
 
+/* P5/P7: does the `match` `m` take apart a node -- a deep sum's, or a sum of
+ * containers', that a container owns as its element (ov_dsum_elem)?  Its
+ * binders are views of the node, not copies: an arm keeps nothing of it as
+ * long as it keeps none of them. */
+static bool ov_match_on_node(const Expr *m) {
+    return m && m->kind == EX_MATCH && m->as.match_.scrutinee &&
+           ov_dsum_elem(&m->as.match_.scrutinee->type);
+}
+
+/* Add the binders of arm `arm` of a `match` on a borrowed node that may own
+ * something -- a container, a node, a struct; a scalar is a copy -- to the
+ * borrow `w`'s aliases, as views of it.  False when they do not fit. */
+static bool ov_node_arm_alias(OvWalk *w, const MatchArm *arm) {
+    const MatchPattern *pt = &arm->pattern;
+    if (pt->is_var) {
+        if (!pt->var_binding) return true;
+        if (w->n_alias >= OV_MAX_ALIAS) return false;
+        w->alias[w->n_alias++] = pt->var_binding;
+        ((Binding *)pt->var_binding)->owned_is_read = true;
+        return true;
+    }
+    for (uint32_t i = 0; pt->bindings && i < pt->n_bindings; i++) {
+        Binding *b = pt->bindings[i];
+        if (!b || ov_scalar_kind(b->type.kind)) continue;
+        if (w->n_alias >= OV_MAX_ALIAS) return false;
+        w->alias[w->n_alias++] = b;
+        b->owned_is_read = true;
+    }
+    return true;
+}
+
 typedef struct { OvWalk *g; bool ok; } OvGVisit;
 static bool ov_g_visit(const Expr *c, void *ud);
 
@@ -13002,11 +13083,23 @@ static bool ov_g_ok(OvWalk *g, const Expr *x, bool value_free) {
         case EX_MATCH: {
             /* P7: matching a borrowed glued sum copies its payload out. */
             bool lend = ov_is_v_var(g, x->as.match_.scrutinee) && ov_match_lends_glued(x);
-            if (!ov_g_ok(g, x->as.match_.scrutinee, lend)) return false;
-            for (uint32_t i = 0; i < x->as.match_.n_arms; i++)
-                if (!ov_g_ok(g, x->as.match_.arms[i].guard, true) ||
-                    !ov_g_ok(g, x->as.match_.arms[i].body, value_free))
+            /* P5/P7: taking apart a borrowed node lends it; its binders are
+             * views of it in their arms. */
+            bool node = !lend && ov_is_v_var(g, x->as.match_.scrutinee) && ov_match_on_node(x);
+            if (!ov_g_ok(g, x->as.match_.scrutinee, lend || node)) return false;
+            for (uint32_t i = 0; i < x->as.match_.n_arms; i++) {
+                uint32_t saved = g->n_alias;
+                if (node && !ov_node_arm_alias(g, &x->as.match_.arms[i])) {
+                    g->n_alias = saved;
+                    ov_r2_report(x->as.match_.scrutinee, "this match", "taken apart into "
+                                 "more views than this check can follow");
                     return false;
+                }
+                bool ok = ov_g_ok(g, x->as.match_.arms[i].guard, true) &&
+                          ov_g_ok(g, x->as.match_.arms[i].body, value_free);
+                g->n_alias = saved;
+                if (!ok) return false;
+            }
             return true;
         }
         case EX_CALL: {
@@ -13540,11 +13633,22 @@ static void ov_order(OvOrder *o, const Expr *x) {
         }
         case EX_MATCH: {
             ov_order(o, x->as.match_.scrutinee);
+            /* (a borrowed node's binders are views of it: ov_match_on_node) */
+            bool node = ov_is_v_var(&o->g, x->as.match_.scrutinee) && ov_match_on_node(x);
             bool start = o->dropped, any = start;
             for (uint32_t i = 0; i < x->as.match_.n_arms && !o->failed; i++) {
                 o->dropped = start;
+                uint32_t sg = o->g.n_alias;
+                if (node && !ov_node_arm_alias(&o->g, &x->as.match_.arms[i])) {
+                    o->g.n_alias = sg;
+                    ov_r2_report(x->as.match_.scrutinee, "this match", "taken apart into "
+                                 "more views than this check can follow");
+                    o->failed = true;
+                    return;
+                }
                 ov_order(o, x->as.match_.arms[i].guard);
                 ov_order(o, x->as.match_.arms[i].body);
+                o->g.n_alias = sg;
                 any = any || o->dropped;
             }
             o->dropped = any;
@@ -13786,6 +13890,53 @@ static bool ov_check_let_read(const Binding *lb, const Expr *cexpr,
     for (uint32_t i = 0; i < n_later && !o.failed; i++) ov_order(&o, later[i]);
     if (!o.failed) ov_order(&o, body);
     return !o.failed;
+}
+
+/* P5/P7: a `match` `m` straight on a read of a node element of container
+ * `cexpr` -- `(match (vec-get v 0) (Nd xs r) (vec-len xs) (Lf) 0)`: each
+ * arm's binders are views of the element, checked as a `let` of the read
+ * checks its local (ov_check_let_read) -- kept nowhere (the arm's value too,
+ * unless `value_free`), and not used after their container dropped or
+ * replaced an element.  False when an arm does otherwise (reported). */
+static bool ov_check_node_match_read(const Expr *m, const Expr *cexpr, bool value_free) {
+    bool takes = false;
+    const Binding *pb = ov_counted_place(cexpr, &takes);
+    const Binding *cb = ov_container_binding(cexpr);
+    for (uint32_t i = 0; i < m->as.match_.n_arms; i++) {
+        const MatchArm *arm = &m->as.match_.arms[i];
+        OvWalk g;
+        memset(&g, 0, sizeof g);
+        if (!ov_node_arm_alias(&g, arm)) {
+            ov_r2_report(m->as.match_.scrutinee, "this match",
+                         "taken apart into more views than this check can follow");
+            return false;
+        }
+        if (!g.n_alias) continue;
+        if (!ov_g_ok(&g, arm->guard, true) || !ov_g_ok(&g, arm->body, value_free)) return false;
+        const Expr *later[1];
+        uint32_t nl = 0;
+        if (arm->guard) later[nl++] = arm->guard;
+        if (pb) {
+            /* (a global place's: counted for the arm, but a take is not) */
+            if (g_ov_note_mode || !takes) continue;
+            for (uint32_t j = 0; j < g.n_alias; j++)
+                if (!ov_place_read_check(g.alias[j], pb, later, nl, arm->body, NULL, NULL))
+                    return false;
+            continue;
+        }
+        OvOrder o;
+        memset(&o, 0, sizeof o);
+        o.g = g;
+        o.c_known = cb != NULL;
+        o.c.v = cb;
+        o.cexpr = cb ? NULL : cexpr;
+        o.rootp1 = ov_held_rootp1(cb, cexpr);
+        o.gbit = o.rootp1 ? 0 : ov_held_gbit(cexpr);
+        for (uint32_t j = 0; j < nl && !o.failed; j++) ov_order(&o, later[j]);
+        if (!o.failed) ov_order(&o, arm->body);
+        if (o.failed) return false;
+    }
+    return true;
 }
 
 /* ---- the walk over a body: where may a read stand? ---- */
@@ -14128,6 +14279,21 @@ static bool ov_r2(const Expr *x, OvPos pos) {
                    ov_r2(x->as.if_.then_, pos) &&
                    ov_r2(x->as.if_.else_or_null, pos);
         case EX_MATCH:
+            /* P5/P7: a match on a read of a node takes it apart into views,
+             * each checked as a `let` of the read would be. */
+            if (ov_match_on_node(x) && ov_borrow_value(x->as.match_.scrutinee)) {
+                bool is_read = false;
+                const Expr *cx = ov_init_borrow(x->as.match_.scrutinee, &is_read);
+                if (is_read && cx) {
+                    if (!ov_r2(x->as.match_.scrutinee, OVP_FREE)) return false;
+                    if (!ov_check_node_match_read(x, cx, pos == OVP_FREE)) return false;
+                    for (uint32_t i = 0; i < x->as.match_.n_arms; i++)
+                        if (!ov_r2(x->as.match_.arms[i].guard, OVP_KEEP) ||
+                            !ov_r2(x->as.match_.arms[i].body, pos))
+                            return false;
+                    return true;
+                }
+            }
             /* P7: a match on a read of a glued sum lends the read. */
             if (!ov_r2(x->as.match_.scrutinee,
                        ov_match_lends_glued(x) && ov_borrow_value(x->as.match_.scrutinee)
@@ -20586,6 +20752,9 @@ static bool ov_csum_fresh(const Expr *x, int d) {
     switch (x->kind) {
         case EX_CALL: {
             if (x->as.call_.ctor) return ov_csum_ctor_fresh(x, NULL);
+            /* (a node taken out of a container that owns its nodes --
+             * `(vec-pop! v)`, ov_ds_take_call: the caller's now) */
+            if (ov_ds_take_call(x)) return true;
             /* Not any call: a getter would hand over a node a global holds. */
             const Binding *fb = (!x->as.call_.fn_expr && call_dispatch_is_static(x))
                                     ? x->as.call_.fn_binding : NULL;
@@ -20622,6 +20791,12 @@ static const char *ov_csum_local_why(const Expr *x) {
 
 static void ov_csum_move(const Expr *x) {
     Binding *vb = (Binding *)x->as.var.binding;
+    /* (a `defn`'s own parameter, which ov_ds_local admits: consumed, and
+     * dropped on the paths that do not move it -- ov_move_handoff) */
+    if (vb->is_param && !vb->owned_lambda_param) {
+        OV_CONSUMED(vb);
+        ov_note_move(vb, x);
+    }
     OV_MOVED(vb);
     binding_mark_moved(vb, x->span);
 }
@@ -21162,6 +21337,10 @@ static bool ov_dsum_elem(const Type *t) {
     if (g_ov_dsum_nv >= OV_DSUM_ELEM_DEPTH) return false;
     g_ov_dsum_visiting[g_ov_dsum_nv++] = d;
     bool r = ov_dsum_def(t) != NULL;
+    if (!r && ov_csum_def(t)) {
+        const AdtDef *path[8];
+        r = ov_dsum_walkable(d, path, 0);
+    }
     g_ov_dsum_nv--;
     return r;
 }
@@ -21406,6 +21585,16 @@ static bool ov_ds_local(OvDs *s, const Expr *x, bool node, int d, int *gs) {
         while (j < s->fol_k && s->fol_binds[j].binding != x->as.var.binding) j++;
         if (j < s->fol_k &&
             ov_dsum_fresh_over_locals(s->fol_binds, s->fol_n, j, s->fol_body))
+            w = NULL;
+    }
+    /* P5/P7: a `defn`'s own parameter moved into the value -- `(vec-push! v
+     * (Nd xs (Lf)))` of a parameter `xs` -- is consumed by the function
+     * (ov_csum_move), whose callers then owe it an owner, as they do one
+     * pushed straight. */
+    if (w && !s->strict && x->kind == EX_VAR && x->as.var.binding) {
+        const Binding *pb = x->as.var.binding;
+        if (pb->is_param && !pb->owned_lambda_param && !pb->is_borrow && !pb->is_global &&
+            !pb->is_mut && !pb->owned_is_read)
             w = NULL;
     }
     if (w) { s->why = w; return false; }

@@ -1,0 +1,74 @@
+;; owned-containers-plan P7: a Vec or MutableMap whose element is a sum of
+;; containers that is not recursive -- `(defdata S (A (Vec int)) (B))` --
+;; owns each element as it owns a deep sum's node: the free walks the node
+;; by the type's table (its containers, then the node itself).  Before, such
+;; a container owned nothing and leaked every element with its storage, and a
+;; global holding one could not be reassigned (TUR-E0722).
+(defdata S (A (Vec int)) (B))
+
+(defn ssum [s : S] : int
+  (match s
+    (A xs) (vec-len xs)
+    (B)    0))
+
+(defn mk [n : int] : S (A (vec-of n n)))
+
+;; A constructor over a container parameter, pushed: the parameter is
+;; consumed (its callers hand an owner), and dropped where it is not pushed.
+(defn put [v : (Vec S) xs : (Vec int) k : bool] : int
+  (do (when k (vec-push! v (A xs)))
+      (vec-len v)))
+
+(defn tot [v : (Vec S)] : int
+  (let [^mut i 0
+        ^mut t 0]
+    (while (< i (vec-len v))
+      (do (set! t (+ t (ssum (vec-get v i))))
+          (set! i (+ i 1))))
+    t))
+
+(defn mkv [] : (Vec S)
+  (let [v (vec-new)]
+    (vec-push! v (A (vec-of 1 2)))
+    v))
+
+(def ^mut g : (Vec S) (vec-new))
+
+(defn main [] : int
+  ;; fresh constructors, a local, a call that builds one
+  (let [v  (vec-new)
+        s  (A (vec-of 2 3))
+        xs (vec-of 5 6 7)]
+    (vec-push! v (A (vec-of 1)))
+    (vec-push! v (B))
+    (vec-push! v s)
+    (vec-push! v (mk 4))
+    (vec-push! v (A xs))
+    (println (tot v))
+    ;; a match straight on a read lends it; its binders are views
+    (println (match (vec-get v 2)
+               (A ys) (vec-len ys)
+               (B)    0))
+    ;; a take hands the node out, and its local drops it
+    (let [t (vec-pop! v)]
+      (println (ssum t)))
+    (println (vec-len v)))
+  ;; consumed parameters
+  (let [v (vec-new)]
+    (put v (vec-of 1 2) true)
+    (println (put v (vec-of 3) false)))
+  ;; handed back by a builder
+  (let [v (mkv)]
+    (println (ssum (vec-get v 0))))
+  ;; a MutableMap's values: a set! over a key frees the node it replaces
+  (let [m (:: (mutmap-new) (MutableMap int S))]
+    (mutmap-set! m 1 1 (A (vec-of 2)))
+    (mutmap-set! m 1 1 (A (vec-of 3 4)))
+    (mutmap-set! m 2 2 (B))
+    (println (ssum (mutmap-get m 1 1))))
+  ;; a global place: set! frees the Vec it replaces, nodes and all
+  (vec-push! g (A (vec-of 1 2)))
+  (set! g (vec-new))
+  (vec-push! g (B))
+  (println (vec-len g))
+  0)

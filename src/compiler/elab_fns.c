@@ -14453,8 +14453,14 @@ Expr *elab_defn(Elab *e, const Form *call) {
 
     /* owned-containers-plan P5: a parameter moved into an owner on some
      * paths only is dropped on the others (while it is still in scope). */
-    if (body && !lt1_param_fail && !st1_param_fail)
+    if (body && !lt1_param_fail && !st1_param_fail) {
+        /* (its backedge tests name the function being defined, whose name
+         * the body's own elaboration has stopped carrying by now) */
+        const Symbol *saved_fn = e->current_fn_name;
+        e->current_fn_name = name_f->as.sym;
         elab_owned_param_handoff(e, params, n_params, &body);
+        e->current_fn_name = saved_fn;
+    }
 
     /* Pop scope */
     e->scope = inner.parent;

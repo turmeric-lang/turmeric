@@ -3443,6 +3443,60 @@ Each phase lands with a leak-checked fixture for what it frees and an
        leaks it, as before. Fixture `owned-deep-sum-rebuild-spine`
        (leak-checked).
 
+       *Over a tail call, and a binder taken apart* (2026-12-05). A tree
+       delete whose matched node's children are joined, `(join l r)`, was
+       inferred a rebuild of `t`, but every node it took apart leaked: the
+       frees were refused over a backedge (`ov_has_backedge`), and the test
+       for a self call compared against `g_ov_cur_fn`, which the parameter
+       pass never set -- it still named the function elaborated last,
+       `join`. The pass now names the function being defined
+       (`elab_owned_param_handoff`, from `elab_defn`), and the frees no
+       longer refuse a backedge at all: they run ahead of the arm's body,
+       so a tail call, the function's own included, keeps its jump (a
+       filter's `(keep t)` and a `rev-onto` had them all along, by the
+       stale name's accident). A node an arm binds and takes apart itself
+       -- a rotation's `(match l (Leaf) .. (Node ll lv lr) ..)` under
+       `(Node l v r)` -- was copied out of the released node, so it is the
+       function's own as well: `ov_rb_match_frees` recurses into each match
+       on such a binder along the arm's paths (`ov_rb_spine` for the
+       binder), releasing its node and freeing what it binds unnamed, under
+       the parameter's guard; a double rotation's binder of a binder too.
+       An inner arm that names the binder again, or a match on it off the
+       value's paths (a `let` init), still leaks it. Fixtures
+       `owned-deep-sum-rebuild-tail-call` (432 B leaked before) and
+       `owned-deep-sum-rebuild-binder-taken-apart` (768 B), both
+       leak-checked.
+
+     - **A Vec of a sum of containers that is not recursive, and a match
+       on a node read** (2026-12-05). `(defdata S (A (Vec int)) (B))` as a
+       Vec's or MutableMap's element owned nothing -- `ov_dsum_elem` took
+       only a recursive def -- so every element leaked with its storage.
+       Such a def is an element now when its table walks
+       (`ov_dsum_walkable`): the node walk frees it as it frees a deep sum's
+       node. Beside it, for both kinds:
+       - a `match` straight on a read of a node element, or on a `let` local
+         bound to one, `(match (vec-get v 0) (Nd xs r) (vec-len xs) ..)`,
+         was refused (TUR-E0720, "this read borrows a container's
+         element"). The match lends the read to its arms, and each arm's
+         binders are views of it (`ov_node_arm_alias`): the keep check
+         (`ov_g_ok`) and the use-after-discard order (`ov_order`,
+         `ov_check_node_match_read`) follow them, so a view used after a
+         `vec-set!` of its element, pushed elsewhere, or handed out as the
+         match's value is still TUR-E0720;
+       - a constructor over a container parameter, pushed, `(vec-push! v
+         (Nd xs (Lf)))`, was refused (TUR-E0719). The parameter is consumed
+         now (`ov_ds_local`, `ov_csum_move`) -- its callers hand it an owner
+         -- and a path that does not push it drops it (`ov_note_move`; a
+         take found inside a constructor argument);
+       - a take of a node into a local, `(let [t (vec-pop! v)] ..)`, is a
+         fresh source (`ov_csum_fresh`), so the local drops it.
+       Still open: a Vec of the generic `(Option (Vec int))` (its def is
+       Option, which the table does not reach), and a persistent Map of
+       either kind. Fixtures `owned-sum-elem-node-walk`,
+       `owned-node-elem-match-read` (both leak-checked; the interpreter
+       prints the same), `errors/owned-node-match-view-after-set`,
+       `errors/owned-node-match-view-pushed`.
+
      - **A `^mut` deep sum local** (2026-12-05). `(let [^mut acc (Nil)]
        (while .. (set! acc (Cons (vec-of i) acc))) (sum acc))` never freed
        a node. A `^mut` local of a deep sum bound fresh now owns its value
