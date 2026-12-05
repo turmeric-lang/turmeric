@@ -14587,6 +14587,80 @@ static const Expr *ov_borrow_container(const Expr *x) {
     return NULL;
 }
 
+/* Is `rc` a container built right there that nothing else can name: a fresh
+ * call's value, or a `let` (vec-of's expansion) whose value is a local of
+ * its own that the rest of it names only as the container a `vec-push*`
+ * call fills -- never captured, stored, aliased or handed to inline C? */
+typedef struct { const Binding *v; const Expr *tail; bool bad; } OvUnreached;
+static bool ov_unreached_visit(const Expr *c, void *ud) {
+    OvUnreached *u = (OvUnreached *)ud;
+    if (u->bad) return true;
+    if (!c || c == u->tail) return false;
+    switch (c->kind) {
+        case EX_VAR:
+            if (c->as.var.binding == u->v) u->bad = true;
+            return u->bad;
+        case EX_SET:
+            if (c->as.set_.target == u->v) u->bad = true;
+            break;
+        case EX_CLOSURE: {
+            const struct Closure *cl = c->as.closure_.closure;
+            if (!cl) { u->bad = true; return true; }
+            for (uint32_t i = 0; i < cl->n_captures; i++)
+                if (cl->captures[i] == u->v) u->bad = true;
+            break;
+        }
+        case EX_INLINE_C:
+            u->bad = true;
+            return true;
+        case EX_DO:
+            /* (a statement that only reads it, its value discarded: what
+             * `(vec-push-each__ __v)` leaves with nothing more to push) */
+            for (uint32_t i = 0; i < c->as.do_.n && !u->bad; i++) {
+                const Expr *it = ov_peel(c->as.do_.items[i]);
+                if (i + 1 < c->as.do_.n && it && it->kind == EX_VAR) continue;
+                ov_unreached_visit(c->as.do_.items[i], ud);
+            }
+            return u->bad;
+        case EX_CALL: {
+            const Binding *fb = c->as.call_.fn_expr ? NULL : c->as.call_.fn_binding;
+            const char *nm = fb && fb->is_global ? ov_fn_name(fb) : NULL;
+            const Expr *a0 = c->as.call_.n_args ? ov_peel(c->as.call_.args[0]) : NULL;
+            if (nm && strncmp(nm, "vec-push", 8) == 0 && a0 && a0->kind == EX_VAR &&
+                a0->as.var.binding == u->v) {
+                for (uint32_t i = 1; i < c->as.call_.n_args && !u->bad; i++)
+                    ov_unreached_visit(c->as.call_.args[i], ud);
+                return u->bad;
+            }
+            break;
+        }
+        default:
+            break;
+    }
+    if (u->bad) return true;
+    return cps_visit_children(c, ov_unreached_visit, ud);
+}
+static bool ov_unreached_temp(const Expr *rc) {
+    const Expr *pr = ov_peel(rc);
+    if (!pr || !ov_fresh(pr, 0)) return false;
+    if (pr->kind == EX_CALL) return !pr->as.call_.fn_expr;
+    if (pr->kind != EX_LET) return false;
+    /* (the value, through nested lets and a do's last item) */
+    const Expr *t = pr;
+    for (int g = 0; t && g < 16; g++) {
+        if (t->kind == EX_LET) t = t->as.let_.body;
+        else if (t->kind == EX_DO && t->as.do_.n > 0) t = t->as.do_.items[t->as.do_.n - 1];
+        else if (t->kind == EX_ASCRIBE) t = t->as.ascribe_.inner;
+        else break;
+    }
+    if (!t || t->kind != EX_VAR || !t->as.var.binding) return false;
+    const Binding *v = t->as.var.binding;
+    if (v->is_global || v->is_param || v->is_mut) return false;
+    OvUnreached u = { v, t, false };
+    ov_unreached_visit(pr, &u);
+    return !u.bad;
+}
+
 /* P7: a read `at` out of container `rc`, lent to call `x`, with `later` its
  * arguments after the read: they run after it, and the call runs while it is
  * lent -- may either drop or replace one of rc's elements (or, for a global
@@ -14602,6 +14676,12 @@ static bool ov_lent_read_ok(const Expr *x, const Expr *at, const Expr *rc,
         if (!takes || g_ov_note_mode) return true;
         return ov_place_read_check(NULL, pb, later, n_later, NULL, head ? NULL : x, at);
     }
+    /* A container built right there and named by nothing -- `(run (vec-get
+     * (vec-of (mk 7)) 0))` -- is out of every other expression's reach: its
+     * elements were made before it was, so no closure among them captured it,
+     * and no binding, field or global holds it.  Nothing the call or a later
+     * argument runs can drop one of its elements. */
+    if (!cb && ov_unreached_temp(rc)) return true;
     for (uint32_t j = 0; j < n_later; j++) {
         const Expr *a = later[j];
         bool drops;
@@ -21502,6 +21582,24 @@ static bool ov_csum_let_field_returned(const Expr *x, int d) {
         if (nv == 0) return false;
         t = ov_peel(t->as.do_.items[nv - 1]);
     }
+    /* (or a local of this let bound to that read and named nowhere else,
+     * `(let [w (V (B (fn ..)) 3) x (.b w)] x)`: the emitter hands the field
+     * out through it the same way, struct_scp_alias_read) */
+    if (t && t->kind == EX_VAR && t->as.var.binding) {
+        const Binding *ab = t->as.var.binding;
+        if (ab->is_mut || ab->is_global || ab->is_param || ab->is_borrow) return false;
+        const Expr *rd = NULL;
+        for (uint32_t m = 0; m < x->as.let_.n; m++) {
+            if (x->as.let_.bindings[m].binding != ab) continue;
+            uint32_t an = ov_rb_count(x->as.let_.body, ab);
+            for (uint32_t k = m + 1; k < x->as.let_.n; k++)
+                an += ov_rb_count(x->as.let_.bindings[k].init, ab);
+            if (an != 1) return false;
+            rd = ov_peel(x->as.let_.bindings[m].init);
+            break;
+        }
+        t = rd;
+    }
     if (!t || t->kind != EX_GET_FIELD || !ov_csum_def(&t->type)) return false;
     const Expr *sv = ov_peel(t->as.get_field_.struct_expr);
     if (!sv || sv->kind != EX_VAR || !sv->as.var.binding) return false;
@@ -27166,6 +27264,13 @@ static bool ov_vsp_bcs_sum(const Type *t) {
     return any;
 }
 
+/* ...the sums elab_hoist_closure_sum_scrutinee binds, asked by the call
+ * argument binder (elab_call_bind_csum_args): a by-value sum of closures, or
+ * one whose closures sit in a boxed struct. */
+bool elab_type_is_closure_sum(const Type *t) {
+    return t && (ov_fsum_elem(t) || ov_bcs_sum(t) || ov_vsp_bcs_sum(t));
+}
+
 Expr *elab_hoist_closure_sum_scrutinee(Elab *e, Expr *m) {
     if (!m || m->kind != EX_MATCH || g_interpret_mode) return m;
     Expr *sc = m->as.match_.scrutinee;
@@ -27839,6 +27944,21 @@ Expr *elab_owned_hoist_fresh_args(Elab *e, Expr *call) {
         g_ov_open_elab = e;
         bool elig = ov_drop_eligible(&ra->type, &k, &cl);
         g_ov_open_elab = NULL;
+        /* An element read handed out of a fresh container whose elements own
+         * something -- `(run (vec-get (vec-of (mk 7)) 0))` over a Vec of
+         * closure sums -- is a view into it, the element copied by value but
+         * its closures still the container's: freeing the container after
+         * this call left the value's closures dangling (a use-after-free).
+         * Left unowned (a leak) unless the call's value owns nothing. */
+        if (elig && !ov_owns_nothing(call->type, 0)) {
+            Type ev, ek;
+            memset(&ev, 0, sizeof ev);
+            memset(&ek, 0, sizeof ek);
+            OvKind ck = ov_container_kind(&ra->type, &ev, &ek);
+            if ((ck == OC_VEC || ck == OC_MUTMAP || ck == OC_MAP || ck == OC_SET) &&
+                (!ov_owns_nothing(ev, 0) || (ck != OC_VEC && !ov_owns_nothing(ek, 0))))
+                break;
+        }
         if (!elig || !ov_fresh(a, 0) || !ov_callee_lends(fb, i)) {
             /* `(vec-len (add (vec-of 1) 2))`, `(vec-len (unwrap (maybe
              * 5)))`: a fresh argument of a callee that lends it or hands it

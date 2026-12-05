@@ -25,9 +25,9 @@ Flag-independent, except for one refusal at the end. Measured on
   0)
 ```
 
-Each call to `alias-field` and `get-f` leaks its closure (24 B), and
-`alias-field` also leaks the `Box` field's box (16 B). `get-v`'s line is freed
-since 2026-12-05 (below).
+Each call to `get-f` leaks its closure (24 B). `get-v`'s and `alias-field`'s
+lines are freed since 2026-12-05 (below); `alias-field` leaked the closure and
+the `Box` field's box (40 B) before.
 
 ## What is freed already
 
@@ -41,6 +41,17 @@ since 2026-12-05 (below).
   is fresh to the caller too. The local frees its other closure-sum fields,
   and the handed-out field's box once the value is copied out of it
   (`struct_scp_handout_field`, `src/compiler/emit_expr.c`).
+- A field handed out through a `let` local of its own, `(let [w (V (B (fn
+  ..)) 3) x (.b w)] x)`, or through a `let` that is the body's value, `(let
+  [w ..] (let [y (.b w)] y))`, since 2026-12-05. The local is bound to the
+  field read, and named elsewhere only the way a sum local may be without
+  letting its closure out (matched with its binders only invoked, lent to a
+  `^borrow` reader), so the field goes out with the value exactly as `(.b
+  w)` there would (`struct_scp_alias_read`, `src/compiler/emit_expr.c`).
+  Under `--enable=owned-containers`, `(set! keep (alias-field 30))` and
+  `(vec-push! xs (alias-field 3))` take it when the alias is named by nothing
+  but the value (`ov_csum_let_field_returned`). Fixture
+  `struct-field-closure-sum-alias-freed` (leak-checked).
 - A field read off a struct a call returns, `(match (.b (get-v 10)) ..)`,
   and a struct local bound to such a call, `(let [w (get-v 10)] ..)`, since
   2026-12-05. The read binds its struct to a temporary,
@@ -63,8 +74,12 @@ Fixture `struct-field-closure-sum-kept` pins these, each still correct:
 
 - a copy of the struct handed out through a `let` alias (`copy-struct`,
   `(let [w (V ..) w2 w] w2)`), or a struct handed back from a parameter;
-- the field handed out through a `let` alias or an identity call
-  (`alias-field`, `via-id`);
+- the field handed out through an identity call (`via-id`), an alias of
+  an alias (`(let [w .. x (.b w) z x] z)`), an alias a lambda captures, or a
+  local whose struct field is read twice (`x (.b w) y (.b w)`). Under the
+  flag, an alias read before the value (matched first) is still refused as
+  the new value of an owning global or the element of a push (TUR-E0719):
+  the flag's walk counts every mention, the emitter's vouches for reads;
 - a lambda that captures the struct or a sum local (`cap`, `held-cap`);
 - a performing callee that takes the struct (`p1`, `p2`);
 - a `match` on a `let` expression rather than a call,
@@ -106,4 +121,5 @@ identity call is not a fresh source to the caller.
 ## Fix directions
 
 - Let `struct_scp_handout_field` and `struct_tail_field_fresh` follow a
-  `let` alias of the field (or of the whole struct) to the value tail.
+  `let` alias of the whole struct to the value tail, as they now follow one
+  of the field.

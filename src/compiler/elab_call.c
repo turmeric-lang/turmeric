@@ -6022,6 +6022,81 @@ static Expr *elab_call_wrap_fnfield_args(Elab *e, Expr *r, LetBinding *lbs, uint
     return let;
 }
 
+/* sum-closure-payload-handed-straight-to-reader: `(tag (mk 3))`, `(tag (B (fn
+ * ..)))` -- a fresh sum of closures handed straight to a call that only reads
+ * it leaked its closure, while the same value bound by a `let` first is
+ * dropped after the call (the emitter's let_binding_sum_closure_freeable asks
+ * the callee whether it keeps the payload).  Bind each such argument to a temp
+ * of its own, `(let [__csarg_N (mk 3)] (tag __csarg_N))`, and let that answer
+ * decide: a callee that keeps it leaves the temp alone, as it leaves the
+ * `let`.  A constructor written there or a call of a known function, as the
+ * scrutinee hoist takes (elab_hoist_closure_sum_scrutinee).  Only where the
+ * order of evaluation stays: each argument before the last one bound is bound
+ * itself or names no call.  Not for a tail or self call, a constructor, an
+ * inline-C callee, or a call whose value could carry a closure out.  Returns
+ * how many it bound, their bindings in *out. */
+static bool csarg_call_free(const Expr *a) {
+    while (a && a->kind == EX_ASCRIBE) a = a->as.ascribe_.inner;
+    if (!a) return false;
+    switch (a->kind) {
+        case EX_VAR: case EX_NIL_LIT: case EX_BOOL_LIT: case EX_INT_LIT:
+        case EX_FLOAT_LIT: case EX_CSTR_LIT: case EX_SYM_LIT: case EX_FN:
+            return true;
+        default:
+            return false;
+    }
+}
+static bool csarg_fresh_source(const Expr *a) {
+    while (a && a->kind == EX_ASCRIBE) a = a->as.ascribe_.inner;
+    if (!a || a->kind != EX_CALL || a->as.call_.fn_expr) return false;
+    if (a->as.call_.ctor) return a->as.call_.n_args > 0;
+    const Binding *fb = a->as.call_.fn_binding;
+    if (fb && fb->source_binding) fb = fb->source_binding;
+    return fb && fb->source_fn_def;
+}
+static uint32_t elab_call_bind_csum_args(Elab *e, Expr *call, LetBinding **out) {
+    *out = NULL;
+    if (g_interpret_mode || !call || call->kind != EX_CALL || call->as.call_.fn_expr ||
+        call->as.call_.ctor || !call_dispatch_is_static(call) || call->as.call_.wants_tailcall)
+        return 0;
+    const Binding *fb = call->as.call_.fn_binding;
+    if (!fb || !fb->is_global || fb->body_is_inline_c ||
+        (e->current_fn_name && fb->name == e->current_fn_name) ||
+        fnfield_result_can_carry(call->type))
+        return 0;
+    uint32_t n = call->as.call_.n_args, last = 0;
+    bool any = false;
+    bool bind[32] = { false };
+    for (uint32_t i = 0; i < n && i < 32; i++) {
+        Expr *a = call->as.call_.args[i];
+        if (!a || !elab_type_is_closure_sum(&a->type) || !csarg_fresh_source(a)) continue;
+        bind[i] = true;
+        any = true;
+        last = i;
+    }
+    if (!any) return 0;
+    for (uint32_t i = 0; i < last; i++)
+        if (!bind[i] && !csarg_call_free(call->as.call_.args[i])) return 0;
+    LetBinding *lbs = (LetBinding *)arena_alloc(e->arena, n * sizeof(LetBinding));
+    uint32_t nb = 0;
+    for (uint32_t i = 0; i <= last; i++) {
+        if (!bind[i]) continue;
+        Expr *a = call->as.call_.args[i];
+        char nm[40];
+        snprintf(nm, sizeof nm, "__csarg_%u", elab_fresh_id(e));
+        Binding *tb = binding_new(e, intern_cstr(e->st, nm), a->type, false, false, a->span);
+        memset(&lbs[nb], 0, sizeof lbs[nb]);
+        lbs[nb].binding = tb;
+        lbs[nb].init = a;
+        Expr *v = expr_new(e->arena, EX_VAR, a->type, a->span);
+        v->as.var.binding = tb;
+        call->as.call_.args[i] = v;
+        nb++;
+    }
+    *out = lbs;
+    return nb;
+}
+
 Expr *elab_call(Elab *e, Form *call) {
     if (g_elab_call_depth == 0) g_elab_call_depth_reported = false;
     if (g_elab_call_depth >= ELAB_CALL_DEPTH_STACK_FLOOR &&
@@ -6064,6 +6139,11 @@ Expr *elab_call(Elab *e, Form *call) {
      * them after the call as a `let` of it would. */
     LetBinding *fn_lbs = NULL;
     uint32_t fn_nl = (r && r->kind == EX_CALL) ? elab_call_bind_fnfield_args(e, r, &fn_lbs) : 0;
+    /* ...and a fresh sum of closures, so its `let` frees it after a call
+     * that keeps none of it. */
+    LetBinding *cs_lbs = NULL;
+    uint32_t cs_nl = (!fn_nl && r && r->kind == EX_CALL)
+                         ? elab_call_bind_csum_args(e, r, &cs_lbs) : 0;
     /* owned-containers-plan P5: a fresh container handed straight to a
      * callee that only reads it is freed once the call is done. */
     if (g_opt_owned_containers && r) r = elab_owned_hoist_fresh_args(e, r);
@@ -6072,6 +6152,17 @@ Expr *elab_call(Elab *e, Form *call) {
     if (g_opt_owned_containers && r && r->kind == EX_CALL)
         r = elab_owned_hoist_fresh_field_src(e, r);
     if (fn_nl && r) r = elab_call_wrap_fnfield_args(e, r, fn_lbs, fn_nl);
+    if (cs_nl && r) {
+        Expr *body = expr_new(e->arena, EX_DO, r->type, r->span);
+        body->as.do_.items = (Expr **)arena_alloc(e->arena, sizeof(Expr *));
+        body->as.do_.items[0] = r;
+        body->as.do_.n = 1;
+        Expr *let = expr_new(e->arena, EX_LET, r->type, r->span);
+        let->as.let_.bindings = cs_lbs;
+        let->as.let_.n = cs_nl;
+        let->as.let_.body = body;
+        r = let;
+    }
     /* panic-location-names-the-runtime-not-the-call-site: a call written in
      * a macro's TEMPLATE (`vec-set!` expanding to `vec-set-o!`) carries the
      * macro use the program wrote, so a panic its callee raises names that

@@ -1,0 +1,47 @@
+;; closure-sum-field-handed-out-leaks (alias): a struct local's closure-sum
+;; field handed out through a `let` local of its own -- `(let [w (V (B (fn
+;; ..)) 3) x (.b w)] x)` -- goes out with the value, as `(.b w)` there would:
+;; the field's box is freed and the closure is the caller's.  The alias may be
+;; read first the way a sum local is (matched, its closure only invoked, or
+;; lent to a ^borrow reader).  Leak-checked.
+(defdata Box (B (fn [int] int)) (E))
+(defstruct V [b : Box n : int])
+(defn run-box [^borrow x : Box] : int (match x (B h) (h 1) (E) 0))
+(defn alias-field [k : int] : Box
+  (let [w (V (B (fn [x : int] : int (+ x k))) 3) x (.b w)] x))
+(defn alias-nested [k : int] : Box
+  (let [w (V (B (fn [x : int] : int (* x k))) 3)]
+    (let [y (.b w)] y)))
+(defn read-scalar [k : int] : Box
+  (let [w (V (B (fn [x : int] : int (+ x k k))) 3) x (.b w)]
+    (println (.n w))
+    x))
+(defn matched-then [k : int] : Box
+  (let [w (V (B (fn [x : int] : int (+ x k 1))) 3) x (.b w)]
+    (println (match x (B h) (h 1) (E) 0))
+    x))
+(defn lent-then [k : int] : Box
+  (let [w (V (B (fn [x : int] : int (- x k))) 3) x (.b w)]
+    (println (run-box x))
+    x))
+(defn nested-do [k : int] : Box
+  (let [w (V (B (fn [x : int] : int (+ x k 2))) 3)]
+    (println (.n w))
+    (let [y (.b w)]
+      (println 0)
+      y)))
+(defn main [] : int
+  (println (match (alias-field 10) (B h) (h 3) (E) 0))
+  (println (match (alias-nested 10) (B h) (h 3) (E) 0))
+  (let [z (alias-field 5)]
+    (println (match z (B h) (h 1) (E) 0)))
+  (println (match (read-scalar 40) (B h) (h 3) (E) 0))
+  (println (match (matched-then 50) (B h) (h 3) (E) 0))
+  (println (match (lent-then 40) (B h) (h 3) (E) 0))
+  (println (match (nested-do 60) (B h) (h 3) (E) 0))
+  (let [^mut i 0]
+    (while (< i 50)
+      (match (alias-field i) (B h) (h 1) (E) 0)
+      (match (alias-nested i) (B h) (h 1) (E) 0)
+      (set! i (+ i 1))))
+  0)

@@ -6161,22 +6161,99 @@ static bool struct_scp_escapes_but_tail(const Expr *t, const Binding *b, uint32_
     }
     return true;
 }
+/* Does `t` let `x` out only as its value tail `tail` (through ascriptions and
+ * the last item of a `do`)?  An earlier item may still read it the way the
+ * sum-local walk vouches for -- matched, its closure only invoked. */
+static bool struct_scp_names_only_at_tail(const Expr *t, const Binding *x,
+                                          const Expr *tail) {
+    for (int d = 0; t && d < 64; d++) {
+        if (t == tail) return true;
+        if (t->kind == EX_ASCRIBE) { t = t->as.ascribe_.inner; continue; }
+        if (t->kind == EX_DO && t->as.do_.n > 0) {
+            for (uint32_t k = 0; k + 1 < t->as.do_.n; k++)
+                if (sum_closure_payload_escapes(t->as.do_.items[k], x, 0)) return false;
+            t = t->as.do_.items[t->as.do_.n - 1];
+            continue;
+        }
+        return false;
+    }
+    return false;
+}
+/* closure-sum-field-handed-out-leaks (alias): the field handed out through a
+ * `let` local of its own -- `(let [w (V (B (fn ..)) 3) x (.b w)] x)`, or the
+ * same `x` in a `let` that is the body's value, `(let [w ..] (let [x (.b w)]
+ * x))`.  `x` is bound to the field read and named by nothing but the value,
+ * so the field goes out with the value exactly as `(.b w)` there would.  `L`
+ * is the let that binds `x` and `j` its index; every OTHER binding of `L`
+ * keeps nothing of `b`'s fields (the caller checks `e`'s).  Returns the field
+ * read, or NULL. */
+static const Expr *struct_scp_alias_read(const Expr *L, const Binding *b, uint32_t mask,
+                                         uint32_t *j_out) {
+    const Expr *tail = struct_scp_value_tail(L->as.let_.body);
+    if (!tail || tail->kind != EX_VAR) return NULL;
+    const Binding *x = tail->as.var.binding;
+    if (!x || x == b || x->is_mut || x->is_global || x->is_param) return NULL;
+    for (uint32_t j = 0; j < L->as.let_.n; j++) {
+        if (L->as.let_.bindings[j].binding != x) continue;
+        const Expr *rd = L->as.let_.bindings[j].init;
+        while (rd && rd->kind == EX_ASCRIBE) rd = rd->as.ascribe_.inner;
+        if (!struct_scp_is_field_of(rd, b, mask)) return NULL;
+        if (!struct_scp_names_only_at_tail(L->as.let_.body, x, tail)) return NULL;
+        if (struct_scp_escapes_but_tail(L->as.let_.body, b, mask, tail)) return NULL;
+        for (uint32_t k = j + 1; k < L->as.let_.n; k++)
+            if (sum_closure_payload_escapes(L->as.let_.bindings[k].init, x, 0))
+                return NULL;
+        *j_out = j;
+        return rd;
+    }
+    return NULL;
+}
 static int struct_scp_handout_field(const Expr *e, uint32_t i, const Binding *b,
                                     uint32_t mask) {
     if (!b || b->is_mut || b->is_global || b->is_param) return -1;
     const Expr *tail = struct_scp_value_tail(e->as.let_.body);
-    if (!tail || !struct_scp_is_field_of(tail, b, mask)) return -1;
-    if (!struct_scp_init_fresh(e, i, mask)) return -1;
-    if (struct_scp_escapes_but_tail(e->as.let_.body, b, mask, tail)) return -1;
-    for (uint32_t j = 0; j < e->as.let_.n; j++)
-        if (j != i && struct_scp_escapes(e->as.let_.bindings[j].init, b, mask, 0))
-            return -1;
-    return (int)tail->as.get_field_.field_idx;
+    if (!tail) return -1;
+    if (struct_scp_is_field_of(tail, b, mask)) {
+        if (!struct_scp_init_fresh(e, i, mask)) return -1;
+        if (struct_scp_escapes_but_tail(e->as.let_.body, b, mask, tail)) return -1;
+        for (uint32_t j = 0; j < e->as.let_.n; j++)
+            if (j != i && struct_scp_escapes(e->as.let_.bindings[j].init, b, mask, 0))
+                return -1;
+        return (int)tail->as.get_field_.field_idx;
+    }
+    /* The alias: bound by this let after `b`, or by a let that is its value. */
+    const Expr *L = NULL, *rd = NULL;
+    uint32_t aj = 0;
+    if (tail->kind == EX_VAR) {
+        rd = struct_scp_alias_read(e, b, mask, &aj);
+        if (rd && aj <= i) rd = NULL;
+        L = e;
+    } else if (tail->kind == EX_LET && !emit_let_is_ctl_hoist(tail)) {
+        rd = struct_scp_alias_read(tail, b, mask, &aj);
+        L = tail;
+    }
+    if (!rd || !struct_scp_init_fresh(e, i, mask)) return -1;
+    if (L == e) {
+        for (uint32_t j = 0; j < e->as.let_.n; j++)
+            if (j != i && j != aj &&
+                struct_scp_escapes(e->as.let_.bindings[j].init, b, mask, 0))
+                return -1;
+    } else {
+        if (struct_scp_escapes_but_tail(e->as.let_.body, b, mask, L)) return -1;
+        for (uint32_t j = 0; j < e->as.let_.n; j++)
+            if (j != i && struct_scp_escapes(e->as.let_.bindings[j].init, b, mask, 0))
+                return -1;
+        for (uint32_t j = 0; j < L->as.let_.n; j++)
+            if (j != aj && struct_scp_escapes(L->as.let_.bindings[j].init, b, mask, 0))
+                return -1;
+    }
+    return (int)rd->as.get_field_.field_idx;
 }
 /* ...asked of a `let` as a value: does one of its bindings hand a field out? */
 static bool sum_let_struct_field_returned(const Expr *e) {
     const Expr *tail = struct_scp_value_tail(e->as.let_.body);
-    if (!tail || tail->kind != EX_GET_FIELD) return false;
+    if (!tail || (tail->kind != EX_GET_FIELD && tail->kind != EX_VAR &&
+                  tail->kind != EX_LET)) return false;
     for (uint32_t j = 0; j < e->as.let_.n; j++) {
         const Binding *b = e->as.let_.bindings[j].binding;
         if (!b) continue;
