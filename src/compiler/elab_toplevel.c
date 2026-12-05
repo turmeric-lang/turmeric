@@ -994,6 +994,11 @@ static Expr *elab_form_impl(Elab *e, Form *f) {
             elab_borrow_note_use(e, b);   /* borrow-checks-gaps */
             Expr *out = expr_new(e->arena, EX_VAR, b->type, f->span);
             out->as.var.binding = b;
+            /* defn-with-fn-param-as-generic-value: a defn named as a VALUE is
+             * called through the fat convention (elab_fn_value_type). */
+            if (b->type.kind == TY_FN && b->is_global && !b->is_param &&
+                !b->is_poly_fn && !b->closure_fn_binding)
+                out->type = elab_fn_value_type(&b->type);
             /* Phase HRT/G2: Resolve named type variable through current GADT match arm skolem env.
              * If a binding was declared as :a (TY_TYVAR with name "a"), and we are currently
              * inside a GADT match arm that has a skolem binding for "a", use the concrete type. */

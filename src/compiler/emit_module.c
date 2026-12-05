@@ -2549,6 +2549,86 @@ char *ensure_call_adapter_ex(EmitCtx *ctx, Buf *out, const char *callee,
     return name;
 }
 
+/* fn-with-fn-param-passed-as-value-segfaults: a named function whose
+ * parameter is a plain `(fn ...)` takes it as the `tur_poly_fn_t { env, fn,
+ * fn_cps }` carrier, by value, while a call through a fat box passes every
+ * function argument as the fat handle WORD.  Boxing such a function as a value
+ * therefore forwarded one word where it reads a struct (a segfault on the
+ * first call).  This wrapper takes the word at each such position and builds
+ * the carrier from it -- env the handle, fn its slot 0, as the FFI shim does
+ * for a host box -- then calls the function; every other position passes
+ * through at its recorded spelling.  Its signature is recorded, so the shim
+ * and adapter choices downstream read it like any word-taking function.
+ * NULL when `fnptr` takes no carrier (or is not a named function).  Written to
+ * `pending_handler_fns`, which lands after the forward declarations and ahead
+ * of the function that boxes it.  The name is caller-owned. */
+char *ensure_polyarg_wrapper(EmitCtx *ctx, const char *fnptr, uint32_t arity) {
+    if (!ctx || !ctx->pending_handler_fns || !fnptr || arity == 0 ||
+        arity > MAX_FN_ARITY || !emit_str_is_bare_ident(fnptr))
+        return NULL;
+    const char *rc = emit_sig_lookup_ret_ctype(fnptr);
+    if (!rc || !*rc) return NULL;
+    const char *pc[MAX_FN_ARITY];
+    bool any = false;
+    for (uint32_t i = 0; i < arity; i++) {
+        pc[i] = emit_sig_lookup_param_ctype(fnptr, i);
+        if (!pc[i] || !*pc[i]) return NULL;
+        if (strcmp(pc[i], "tur_poly_fn_t") == 0) any = true;
+    }
+    if (!any) return NULL;
+    Buf nb; buf_init(&nb);
+    buf_puts(&nb, "__tur_polyarg_");
+    append_sanitized_c_token(&nb, fnptr);
+    buf_putc(&nb, '\0');
+    char *name = strdup(nb.data);
+    buf_free(&nb);
+    if (!name) { fprintf(stderr, "tur: oom\n"); abort(); }
+    for (uint32_t i = 0; i < ctx->n_fatshim_names; i++)
+        if (strcmp(ctx->fatshim_names[i], name) == 0) return name;
+    if (ctx->n_fatshim_names >= ctx->cap_fatshim_names) {
+        uint32_t new_cap = ctx->cap_fatshim_names ? ctx->cap_fatshim_names * 2 : 8;
+        char **nn = (char **)realloc(ctx->fatshim_names, new_cap * sizeof(char *));
+        if (!nn) { fprintf(stderr, "tur: oom\n"); abort(); }
+        ctx->fatshim_names = nn;
+        ctx->cap_fatshim_names = new_cap;
+    }
+    ctx->fatshim_names[ctx->n_fatshim_names++] = strdup(name);
+    if (!ctx->fatshim_names[ctx->n_fatshim_names - 1]) { fprintf(stderr, "tur: oom\n"); abort(); }
+    /* Copy the spellings first: recording the wrapper's own signature below
+     * may retire nothing of fnptr's, but keep no borrowed pointer across it. */
+    char *rcs = strdup(rc);
+    char *pcs[MAX_FN_ARITY];
+    for (uint32_t i = 0; i < arity; i++) pcs[i] = strdup(pc[i]);
+    Buf *out = ctx->pending_handler_fns;
+    bool is_void = strcmp(rcs, "void") == 0;
+    buf_printf(out, "static %s %s(", rcs, name);
+    for (uint32_t i = 0; i < arity; i++) {
+        bool poly = strcmp(pcs[i], "tur_poly_fn_t") == 0;
+        buf_printf(out, "%s%s a%u", i ? ", " : "", poly ? "int64_t" : pcs[i], (unsigned)i);
+    }
+    buf_printf(out, ") {\n    %s%s(", is_void ? "" : "return ", fnptr);
+    for (uint32_t i = 0; i < arity; i++) {
+        if (i) buf_puts(out, ", ");
+        if (strcmp(pcs[i], "tur_poly_fn_t") == 0)
+            buf_printf(out,
+                       "(tur_poly_fn_t){ .env = (void *)(intptr_t)a%u, "
+                       ".fn = (int64_t (*)(void *, int64_t))(intptr_t)"
+                       "((const int64_t *)(intptr_t)a%u)[0] }",
+                       (unsigned)i, (unsigned)i);
+        else
+            buf_printf(out, "a%u", (unsigned)i);
+    }
+    buf_puts(out, ");\n}\n");
+    for (uint32_t i = 0; i < arity; i++) {
+        bool poly = strcmp(pcs[i], "tur_poly_fn_t") == 0;
+        emit_sig_record_param_ctype(name, i, arity, poly ? "int64_t" : pcs[i]);
+        free(pcs[i]);
+    }
+    emit_sig_record_ret_ctype(name, arity, rcs);
+    free(rcs);
+    return name;
+}
+
 char *ensure_variadic_rest_fatshim(EmitCtx *ctx, Type result_type,
                                    Type *param_types, uint8_t n_params,
                                    const char *rest_c) {

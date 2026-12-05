@@ -4839,8 +4839,19 @@ static bool binding_in_s(const Binding *b) {
      * into: in S, in its own unit. */
     return xmod_threads(b);
 }
+/* cps-recursive-sum-walk-in-performing-fn-refused: the function whose body
+ * the structural core check is walking.  Its own entry is registered only
+ * after the check, so a self call read back as cps->direct, and a by-value
+ * aggregate argument to it -- `(f o (- n 1))` with `o : (Option int)`, or
+ * `(len rest)` over a by-value sum -- was refused (call_arg_ok), evicting
+ * every performing function that recurses on such a value.  A self call is
+ * cps->cps whenever the function is in S, and the direct emitter's own call
+ * when it is not (the whole body leaves), so its aggregate argument always
+ * matches the callee's ABI.  Set only around term_core_ok. */
+static const Binding *g_core_self;
 static bool binding_cps_reachable(const Binding *b) {
     if (!b) return false;
+    if (g_core_self && b == g_core_self) return true;
     for (size_t i = 0; i < g_ents_n; i++)
         if (g_ents[i].bind == b) return g_ents[i].in_s || g_ents[i].mono_template;
     return xmod_threads(b);
@@ -7795,7 +7806,9 @@ static void ensure_S(const Expr *program) {
                 CTerm *t = cps_ir_translate_fn(&g_arena, (Expr *)program, fd);
                 uint32_t fresh_n = cps_ir_last_fresh_count();
                 g_cps_erased_base = fn_erased_base(fd);
+                g_core_self = fd->binding;
                 bool core_ok = !candidate || term_core_ok(t);
+                g_core_self = NULL;
                 g_cps_erased_base = false;
                 if (candidate && !core_ok) {
                     candidate = false;
@@ -16806,7 +16819,9 @@ static bool emit_cps_ir_try_fn_impl(EmitCtx *ctx, Buf *file, const Expr *e) {
                     /* Say which of the two it is: the structural core check
                      * (term_core_ok), the heap-join / escaping-join rules
                      * (needs_heap_join), or neither -- pure effect taint. */
+                    g_core_self = se ? se->bind : NULL;
                     bool core = se ? term_core_ok(se->term) : false;
+                    g_core_self = NULL;
                     bool hj = se ? needs_heap_join(se->term) : false;
                     cat = !core ? "BODY-STRUCT-CORE" : hj ? "BODY-STRUCT-JOIN" : "BODY-TAINT";
                 }

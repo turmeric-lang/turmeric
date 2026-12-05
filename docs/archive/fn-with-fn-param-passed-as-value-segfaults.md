@@ -1,5 +1,32 @@
 # A function with a `(fn ...)` parameter, passed as a value, segfaults
 
+> **Resolved 2026-12-05.** The box now holds a wrapper,
+> `__tur_polyarg_<fn>` (`ensure_polyarg_wrapper`, src/compiler/emit_module.c,
+> called from the EX_FN_TO_FAT emitter in emit_expr.c), that takes each
+> carrier position as the fat handle word and builds the `tur_poly_fn_t` from
+> it -- env the handle, fn its slot 0 -- before calling the function. Its
+> signature is recorded, so the shim chosen for the box reads it as a
+> word-taking function. Under `--enable=owned-containers` a use of a function
+> that consumes a `(fn ...)` parameter as a value (anything but a call by name
+> or a `let` alias) is TUR-E0719 (`elab_owned_check_fnfresh`), per the second
+> fix direction. Found beside it and fixed in the same change: the carrier
+> parameter handed to a call through a function VALUE -- `(h g)` with `h :
+> (fn [(fn [int] int)] int)` -- was refused as "expected (fn [int] : int), got
+> (fn [int] : int)"; it is boxed into the fat handle that call passes
+> (src/compiler/elab_call.c). A third shape, the same function filling a
+> generic slot -- `(idf run-f)`, `(vec-push! hs run-f)`, `(def tw2 twice)` --
+> failed to compile: the value's type kept the carrier kind `ptr<void>` for
+> the parameter, so the Vec spec was declared and defined with two C types
+> and a call through the value built a carrier literal where the fat thunk
+> reads a word. A defn named as a value now has its parameter's own fn type
+> (`elab_fn_value_type`, src/compiler/elab_call.c), and is emitted as the
+> wrapper where its C function would not fit (emit_value's EX_VAR). Fixtures
+> `fn-with-fn-param-passed-as-value`, `fn-param-passed-through-fn-value`,
+> `fn-with-fn-param-as-generic-value`, `errors/owned-consuming-fn-as-value`.
+> Not freed (a leak, as before): the box of a lambda passed through a call of
+> a function value, and a re-pack box such a call makes of a `(fn)`
+> parameter.
+
 **Severity: medium (crash, compiled and JIT; the interpreter is right).**
 A named function whose parameter is a plain `(fn ...)` type, handed as a
 value to a type-variable slot and called there, crashes. Flag-independent.

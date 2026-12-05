@@ -63,8 +63,12 @@ bool effect_row_is_empty(struct EffectRow *row);
  * moved (elab_owned_check_capture_moves). */
 static uint32_t g_ov_move_seq;
 static void ov_stamp(Binding *b) { if (b) b->own_moved_seq = ++g_ov_move_seq; }
+/* Some parameter was inferred consumed (elab_owned_check_fnfresh then looks
+ * for a use of its function as a value). */
+static bool g_ov_any_consumed;
 #define OV_MOVED(b)    ((b)->own_moved = true, ov_stamp((Binding *)(b)))
-#define OV_CONSUMED(b) ((b)->own_consumed_param = true, ov_stamp((Binding *)(b)))
+#define OV_CONSUMED(b) ((b)->own_consumed_param = true, g_ov_any_consumed = true, \
+                        ov_stamp((Binding *)(b)))
 
 /* P5: R1 moved local `b` into an owner at argument node `a` (the path move
  * hand-off, ov_move_handoff, finds it again). */
@@ -15755,6 +15759,7 @@ typedef struct {
     const FnDef **named;  /* the `defn`s among them (a parameter's owner) */
     uint32_t      n_named, cap_named;
     bool          report, changed;
+    const Expr   *alias_init;  /* a `let` alias's init being walked */
 } OvFf;
 
 static bool ov_ff_add(OvFf *w, const FnDef *fd) {
@@ -15899,8 +15904,49 @@ static void ov_ff_walk(OvFf *w, const Expr *x) {
         case EX_CLOSURE:
             if (x->as.closure_.closure) ov_ff_fn(w, x->as.closure_.closure->fn);
             return;
+        case EX_LET:
+        case EX_LETREC:
+            /* An immutable local bound to a function by name is an alias:
+             * its calls resolve to the function and are checked as its own. */
+            for (uint32_t i = 0; i < x->as.let_.n; i++) {
+                const Expr *in = x->as.let_.bindings[i].init;
+                const Binding *lb = x->as.let_.bindings[i].binding;
+                const Expr *pin = ov_peel_fn_arg(ov_peel(in));
+                const Expr *saved = w->alias_init;
+                if (lb && !lb->is_mut && !lb->is_mut_cell && pin && pin->kind == EX_VAR)
+                    w->alias_init = pin;
+                ov_ff_walk(w, in);
+                w->alias_init = saved;
+            }
+            ov_ff_walk(w, x->as.let_.body);
+            return;
         case EX_VAR: {
             const Binding *b = x->as.var.binding;
+            /* fn-with-fn-param-passed-as-value-segfaults: a function that
+             * consumes a parameter -- its box takes the closure's env -- used
+             * as a value.  A call through the value is nobody's to check, so
+             * the closure its caller still holds would be dropped by the box
+             * the function keeps.  A `let` alias is the function (above). */
+            const Binding *vb = b;
+            if (vb && !vb->is_global && !vb->is_mut && !vb->is_mut_cell && vb->source_binding)
+                vb = vb->source_binding;
+            const FnDef *vfd = (w->report && x != w->alias_init && vb && vb->is_global &&
+                                !vb->is_lifted_lambda && vb->name)
+                                   ? vb->source_fn_def : NULL;
+            for (uint32_t j = 0; vfd && j < vfd->n_params; j++) {
+                const Binding *pb = vfd->params ? vfd->params[j] : NULL;
+                if (!pb || !pb->own_consumed_param) continue;
+                experiment_warn_if_used("owned-containers");
+                diag_emit_with_code(DIAG_ERROR, x->span, TUR_E0719_OWN_ARG_NOT_AN_OWNER,
+                                    "'%s' keeps the function it is handed as '%s' (its "
+                                    "caller gives that closure up), which is checked "
+                                    "where '%s' is called by name; a call through this "
+                                    "value cannot be -- call it by name, or bind it with "
+                                    "`let` and call that",
+                                    vb->name->name,
+                                    pb->name ? pb->name->name : "?", vb->name->name);
+                return;
+            }
             /* (a use as a value: its calls are nobody's to check) */
             if (w->report && g_ov_n_fnsoft && b && b->is_global) ov_fnsoft_check(b, NULL);
             if (!w->report || !b || !b->is_global || !b->source_fn_def || b->is_lifted_lambda ||
@@ -15929,7 +15975,8 @@ static void ov_ff_walk(OvFf *w, const Expr *x) {
 }
 
 void elab_owned_check_fnfresh(Elab *e, Expr *const *items, uint32_t n_items) {
-    if (!g_opt_owned_containers || (!g_ov_n_fnfresh && !g_ov_n_fnsoft)) return;
+    if (!g_opt_owned_containers || (!g_ov_n_fnfresh && !g_ov_n_fnsoft && !g_ov_any_consumed))
+        return;
     OvFf w;
     memset(&w, 0, sizeof w);
     /* The demands handed on to callers, to a fixed point; then the checks. */

@@ -7152,6 +7152,10 @@ Expr *elab_letrec(Elab *e, const Form *call) {
             pre_b[k]->is_global = true;
             pre_b[k]->c_export_name = arena_strdup(e->arena, fn_c_name, strlen(fn_c_name));
             free(fn_c_name);
+            /* A direct call to the C function: its own type, carrier
+             * parameters included (elab_fn_value_type gives the VALUE's). */
+            if (fn_b && fn_b->type.kind == TY_FN && fn_b->is_global)
+                pre_b[k]->type = fn_b->type;
         }
         /* Propagate closure metadata (mirrors elab_let). */
         Binding *cl = expr_closure_fn_binding(init);

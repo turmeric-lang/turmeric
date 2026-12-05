@@ -40,7 +40,7 @@ directory is worse for triage than no index.
 | --- | --- | --- |
 | [cps-closure-sum-across-signature-leaks](cps-closure-sum-across-signature-leaks.md) | low (leak, 24-32 B per call) | A by-value sum of closures -- `(Option (fn [int] int))`, or since 2026-12-05 a user `(defdata Box (B (fn [int] int)) (E))` -- returned from a performing function or passed to one leaks its closure: the match on the join parameter is not a fresh scrutinee, and a tail call leaves nothing after it to drop the argument. Inside one performing function, a sum captured by a lambda, reassigned through `^mut`, or aliased leaks too; one that is only matched is freed. Flag-independent |
 | [closure-sum-field-handed-out-leaks](closure-sum-field-handed-out-leaks.md) | low (leak, 24-40 B per call) | A closure-sum field handed out of a struct local by any route but the let's value -- the whole struct returned, a `let` alias or identity call of the field, a lambda capturing it, a plain `(fn ..)` field read out -- has no owner: the caller frees a returned sum only when the callee is known to return it fresh. A field returned as the let's value, a `let`-bound sum returned whole, and a field read off a struct a call returns fresh (`(.b (get-v 10))`) are freed. Under `--enable=owned-containers` a function handing out a field is refused (TUR-E0719) as a value for a `^mut` global or a Vec |
-| [cps-recursive-sum-walk-in-performing-fn-refused](cps-recursive-sum-walk-in-performing-fn-refused.md) | medium (false refusal) | A performing function that walks a recursive by-value sum is refused at compile time ("left the CPS backend's supported subset"): a non-`^copy` sum parameter is `SIG-REJECT`, and a `^copy` walk that recurses on the tail after the `perform` is `BODY-STRUCT-CORE` (`CT_PERFORM`). `tur --interpret` runs both. Flag-independent |
+| [cps-recursive-sum-walk-in-performing-fn-refused](cps-recursive-sum-walk-in-performing-fn-refused.md) | medium (false refusal) | A performing function whose parameter is a non-`^copy` recursive by-value sum is refused at compile time ("left the CPS backend's supported subset", `SIG-REJECT`); `tur --interpret` runs it. The `^copy` walk that recurses after the `perform` is fixed (2026-12-05). Flag-independent |
 
 ## Found executing owned-containers-plan P7, a struct global of recursive sums (filed 2026-12-05)
 
@@ -149,7 +149,6 @@ directory is worse for triage than no index.
 
 | Report | Severity | One line |
 | --- | --- | --- |
-| [fn-with-fn-param-passed-as-value-segfaults](fn-with-fn-param-passed-as-value-segfaults.md) | medium (segfault, compiled and JIT) | `(apply-to install c)`, where `install` takes a plain `(fn ...)` parameter, segfaults: the static fat box's shim is picked from the declared signature (`__tur_fatshim_void_int64_t`) and forwards one word where `install` takes the two-word `tur_poly_fn_t` carrier. The interpreter is right. Fixing it must refuse (or check) a consuming function passed as a value under `--enable=owned-containers` in the same change. |
 
 ## Found executing three reports (filed 2026-11-29)
 

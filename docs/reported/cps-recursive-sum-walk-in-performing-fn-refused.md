@@ -33,22 +33,29 @@ The `^copy` sum gets past the signature, and the match itself now builds
   (let [_t (perform (Tick))] (match xs (SCons v rest) (+ 1 (len rest)) _ 0)))
 ```
 
-Here the eviction is `BODY-STRUCT-CORE eff=1 len`, and `TUR_TRACE_CORE=1`
-prints `[CORE-FAIL] kind=10` (`CT_PERFORM`, `src/passes/cps_ir.h`) twice. Both
+Here the eviction was `BODY-STRUCT-CORE eff=1 len`, and `TUR_TRACE_CORE=1`
+printed `[CORE-FAIL] kind=10` (`CT_PERFORM`, `src/passes/cps_ir.h`) twice. Both
 print 2 under `tur --interpret`.
+
+> **The `^copy` half is fixed (2026-12-05).** `term_core_ok` runs before the
+> function being checked is registered as CPS-reachable, so the arm's call to
+> `len` -- the function itself -- read as a call to an uncolored function, and
+> a `perform` before an uncolored call is outside the core. The check now
+> takes the function under it as reachable (`g_core_self`,
+> src/compiler/emit_cps_ir.c), and the walk above prints 2 compiled. Fixture
+> `cps-self-call-aggregate-arg-after-perform`. The non-`^copy` repro at the
+> top is still refused at the signature (`SIG-REJECT`).
 
 ## Root cause (not traced to the line)
 
 - Non-`^copy`: the CPS signature check rejects a recursive by-value sum
   parameter (a move-only value the backend does not thread).
-- `^copy`: the body-structure core check fails on the `perform` once the arm
-  calls `len` on `rest` -- a colored self call over a field of the matched
-  sum.
+- `^copy` (fixed): the core check did not count the function's own self call
+  as CPS-reachable.
 
 ## Fix directions
 
 1. Let the signature check thread a recursive by-value sum parameter as the
    `^copy` one is threaded (its self field is a boxed word, so the parameter is
    a by-value struct of words).
-2. Find which CT_PERFORM shape the core check refuses in the recursive walk
-   and give it the lowering the non-recursive `^copy` match already gets.
+2. (Done -- see above.)

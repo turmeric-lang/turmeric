@@ -9663,6 +9663,42 @@ static bool fn_sig_kinds_match(const Type *a, const Type *b) {
     return true;
 }
 
+/* defn-with-fn-param-as-generic-value (see elab_internal.h).  Before it, the
+ * value kept the carrier kind, so `(idf run-f)` / `(vec-push! hs run-f)` made
+ * a generic slot of a type naming ptr<void>, which the spec's other half
+ * spelled with the fn type (conflicting C types), and a call through the value
+ * built a tur_poly_fn_t literal for a slot the fat thunk reads as a word. */
+Type elab_fn_value_type(const Type *t) {
+    if (!t || t->kind != TY_FN || t->as.fn.arity == 0 || !t->as.fn.arg_flags ||
+        !t->as.fn.arg_full_types)
+        return t ? *t : TYPE_UNKNOWN;
+    uint32_t n = t->as.fn.arity;
+    bool any = false;
+    for (uint32_t i = 0; i < n; i++) {
+        const Type *ft = t->as.fn.arg_full_types[i];
+        if (FN_ARG_FLAG(t->as.fn, i, FA_POLY_FN) &&
+            t->as.fn.arg_kinds[i] == TY_PTR_VOID &&
+            ft && ft->kind == TY_FN && !ft->as.fn.cfnptr)
+            any = true;
+    }
+    if (!any) return *t;
+    Type out = *t;
+    out.as.fn.arg_kinds = tur_fn_args_alloc(n);
+    out.as.fn.arg_flags = tur_fn_args_alloc(n);
+    memcpy(out.as.fn.arg_kinds, t->as.fn.arg_kinds, n);
+    memcpy(out.as.fn.arg_flags, t->as.fn.arg_flags, n);
+    for (uint32_t i = 0; i < n; i++) {
+        const Type *ft = t->as.fn.arg_full_types[i];
+        if (FN_ARG_FLAG(t->as.fn, i, FA_POLY_FN) &&
+            t->as.fn.arg_kinds[i] == TY_PTR_VOID &&
+            ft && ft->kind == TY_FN && !ft->as.fn.cfnptr) {
+            out.as.fn.arg_kinds[i] = TY_FN;
+            FN_ARG_SET(out.as.fn, i, FA_POLY_FN, false);
+        }
+    }
+    return out;
+}
+
 /* byvalue-recursive-shared-copies-leak: clone at the borrow.  Does argument
  * `i` of a call to `fn_binding` need a deep copy of its spine?  A shared view
  * -- a ^borrow, a global, a container element, a binder of one -- of a
@@ -10817,6 +10853,40 @@ static Expr *elab_call_fn_inner(Elab *e, const Form *call, Binding *fn_binding) 
                 fn_sig_kinds_match(ft, pb->poly_type)) {
                 Type *bt = (Type *)arena_alloc(e->arena, sizeof(Type));
                 *bt = *ft;
+                Expr *conv = expr_new(e->arena, EX_POLY_TO_FAT, *bt, args[i]->span);
+                conv->as.poly_to_fat_.inner = args[i];
+                conv->as.poly_to_fat_.sink_fn_type = ft;
+                args[i] = conv;
+            }
+        }
+        /* fn-param-passed-through-fn-value-refused: the same carrier handed
+         * to a call through a function VALUE -- a `(fn ...)` parameter whose
+         * signature takes a function (so it is on the fat protocol, not the
+         * carrier), or a global holding one: `(defn apply-h [h : (fn [(fn
+         * [int] int)] int) g : (fn [int] int)] (h g))` was refused as
+         * "expected (fn [int] : int), got (fn [int] : int)".  Every slot of a
+         * fat call is one word, a function's being the fat handle: box it as
+         * the slots above do.  Nobody can tell whether the function called
+         * keeps it, so the box is the caller's to leak when it does not. */
+        if (expected_arg_kind == TY_FN && args[i]->type.kind == TY_PTR_VOID &&
+            fn_type.kind == TY_FN && fn_type.as.fn.arg_full_types &&
+            !fn_binding->closure_fn_binding && !fn_binding->is_poly_fn &&
+            fn_binding->type.kind == TY_FN && !fn_binding->type.as.fn.cfnptr &&
+            (fn_binding->is_param ||
+             (fn_binding->is_global && !fn_binding->source_fn_def))) {
+            const Expr *pv = args[i];
+            while (pv && pv->kind == EX_ASCRIBE) pv = pv->as.ascribe_.inner;
+            const Binding *pb = (pv && pv->kind == EX_VAR) ? pv->as.var.binding : NULL;
+            const Type *ft = (i < fn_type.as.fn.arity) ? fn_type.as.fn.arg_full_types[i]
+                                                       : NULL;
+            if (pb && pb->is_poly_fn && pb->poly_type && pb->poly_type->kind == TY_FN &&
+                !pb->poly_type->as.fn.cfnptr &&
+                pb->poly_type->as.fn.arity <= TUR_FAT_SHIM_MAX_ARITY &&
+                ft && ft->kind == TY_FN && !ft->as.fn.cfnptr &&
+                !call_type_has_named_tyvar(ft) && fn_sig_kinds_match(ft, pb->poly_type)) {
+                Type *bt = (Type *)arena_alloc(e->arena, sizeof(Type));
+                *bt = *ft;
+                bt->as.fn.boxed = true;
                 Expr *conv = expr_new(e->arena, EX_POLY_TO_FAT, *bt, args[i]->span);
                 conv->as.poly_to_fat_.inner = args[i];
                 conv->as.poly_to_fat_.sink_fn_type = ft;

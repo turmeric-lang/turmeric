@@ -1786,6 +1786,10 @@ Type emit_type_through_adt_args(EmitCtx *ctx, const Type *t, const AdtDef *def,
 char *ensure_call_adapter_ex(EmitCtx *ctx, Buf *out, const char *callee,
                              const char *crc, const char **cpc,
                              const char *arc, const char **apc, uint8_t n);
+/* fn-with-fn-param-passed-as-value-segfaults: a wrapper over the named
+ * function `fnptr` that takes each `tur_poly_fn_t` parameter as the fat
+ * handle word and builds the carrier; NULL when it takes none. */
+char *ensure_polyarg_wrapper(EmitCtx *ctx, const char *fnptr, uint32_t arity);
 char *ensure_variadic_rest_fatshim(EmitCtx *ctx, Type result_type,
                                    Type *param_types, uint8_t n_params,
                                    const char *rest_c);

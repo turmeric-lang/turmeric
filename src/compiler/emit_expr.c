@@ -12530,7 +12530,28 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
             fprintf(stderr, "tur: internal error: EX_CPS_CONT_APP reached emit_value "
                     "(CPS3 lowering not yet active for this path)\n");
             abort();
-        case EX_VAR:      return atom_var(ctx, e->as.var.binding);
+        case EX_VAR: {
+            char *v = atom_var(ctx, e->as.var.binding);
+            /* defn-with-fn-param-as-generic-value: a defn named as a value
+             * whose type no longer has the carrier parameters its C function
+             * takes (elab_fn_value_type) is that function's polyarg wrapper,
+             * which takes a fat handle there -- `(def tw2 twice)`. */
+            const Binding *vb = e->as.var.binding;
+            if (v && vb && e->type.kind == TY_FN && vb->type.kind == TY_FN &&
+                e->type.as.fn.arity == vb->type.as.fn.arity &&
+                e->type.as.fn.arg_flags && vb->type.as.fn.arg_flags) {
+                bool dropped = false;
+                for (uint32_t i = 0; i < e->type.as.fn.arity; i++)
+                    if (FN_ARG_FLAG(vb->type.as.fn, i, FA_POLY_FN) &&
+                        !FN_ARG_FLAG(e->type.as.fn, i, FA_POLY_FN))
+                        dropped = true;
+                if (dropped) {
+                    char *pw = ensure_polyarg_wrapper(ctx, v, e->type.as.fn.arity);
+                    if (pw) { free(v); return pw; }
+                }
+            }
+            return v;
+        }
         case EX_CAST: {
             /* (as TargetType expr) — emit as C cast: (target_c_type)(inner) */
             char *inner = emit_value(ctx, body, e->as.cast_.expr);
@@ -23385,6 +23406,15 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
 
             /* Emit the bare fn pointer value (typically the lifted fn's C name). */
             char *fnptr = emit_value(ctx, body, inner);
+            /* fn-with-fn-param-passed-as-value-segfaults: a function taking a
+             * plain `(fn ...)` parameter reads the `tur_poly_fn_t` carrier
+             * there, but a call through the box passes the fat handle word.
+             * Box a wrapper that builds the carrier (ensure_polyarg_wrapper);
+             * its recorded word signature drives the shim choice below. */
+            if (fnptr && fnty.kind == TY_FN && arity > 0) {
+                char *pw = ensure_polyarg_wrapper(ctx, fnptr, arity);
+                if (pw) { free(fnptr); fnptr = pw; }
+            }
 
             /* Heap-allocate { shim, orig_fn_ptr }.  For an all-int64_t closure
              * signature the preamble __tur_fatshim<arity> shim (int64_t carrier
@@ -23672,6 +23702,9 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                 if (inner->kind != EX_VAR || sb_b != inner->as.var.binding) {
                     free(fnptr);
                     fnptr = atom_var(ctx, sb_b);
+                    /* (the global's carrier-taking params, as above) */
+                    char *pw = fnptr ? ensure_polyarg_wrapper(ctx, fnptr, arity) : NULL;
+                    if (pw) { free(fnptr); fnptr = pw; }
                 }
                 char shim_name[64];
                 if (!typed_shim)
@@ -23684,8 +23717,12 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                 if (box) {
                     /* proper-tail-calls T6: a bouncer's box is registered, so a
                      * driver entering it arms the function. */
-                    if (sb_b->source_fn_def && fn_may_bounce(sb_b->source_fn_def))
-                        tb_register_fatbox(ctx, box, fnptr);
+                    if (sb_b->source_fn_def && fn_may_bounce(sb_b->source_fn_def)) {
+                        /* (the function itself, not a carrier wrapper over it) */
+                        char *own = atom_var(ctx, sb_b);
+                        tb_register_fatbox(ctx, box, own ? own : fnptr);
+                        free(own);
+                    }
                     if (g_emit_abi_trace)
                         fprintf(stderr, "repr-trace %u:%u bridge bare-to-fat "
                                         "static-box %s\n",

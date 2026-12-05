@@ -1262,12 +1262,16 @@ Each phase lands with a leak-checked fixture for what it frees and an
        its interpreted defn when it consumes a parameter: the box the host
        passes is the host's.
      A call through a value of a consuming function is checked when it is
-     a `let` alias of the function (the call resolves to it). Passed to a
-     generic function as a value, such a function does not run today: its
-     fat shim passes one word where it takes the two-word pair, which
-     segfaults with the flag off too
-     ([fn-with-fn-param-passed-as-value-segfaults](../reported/fn-with-fn-param-passed-as-value-segfaults.md)).
-     That path must check the consume before it is fixed.
+     a `let` alias of the function (the call resolves to it). Any other use
+     of it as a value -- handed to a generic function, stored, returned --
+     is TUR-E0719 (2026-12-05, `elab_owned_check_fnfresh`): nobody checks
+     the calls made through it, and the box the function keeps would drop a
+     closure its caller still holds (`errors/owned-consuming-fn-as-value`).
+     Such a use did not run before at all: the fat box forwarded one word
+     where the function takes the two-word pair, a segfault with the flag
+     off too. The box now holds a wrapper that builds the pair from the
+     handle word
+     ([fn-with-fn-param-passed-as-value-segfaults](../archive/fn-with-fn-param-passed-as-value-segfaults.md)).
    - **Flag run.** 8 of the 18 fixtures with a closure-typed `^mut` global
      are refused, all genuine: each stores a closure that a struct field, a
      caller or another global still holds (`closure-in-escaping-struct-kept`,

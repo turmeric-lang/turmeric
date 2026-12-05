@@ -2853,6 +2853,13 @@ Binding *make_poly_wrapper(Elab *e, Binding *inner_b, uint8_t inner_arity, Span 
 Binding *make_poly_wrapper_ex(Elab *e, Binding *inner_b, uint8_t inner_arity,
                               uint8_t n_lead_ignore, Span span, bool typed_concrete);
 Binding *poly_arg_fn_binding(Expr *arg);
+/* defn-with-fn-param-as-generic-value: the type of a defn named as a VALUE.
+ * A `(fn ...)` parameter the defn takes as the poly carrier (FA_POLY_FN, kind
+ * ptr<void>) reads as its own fn type (arg_full_types[i]): a call through the
+ * value passes it a fat handle, which the box's wrapper
+ * (ensure_polyarg_wrapper) turns back into the carrier.  Returns *t itself
+ * when no parameter is a carrier. */
+Type elab_fn_value_type(const Type *t);
 /* rank2-argument-genericity-plan: false (TUR-E0001 emitted) when the named
  * function fn_b, passed as `arg` to a `forall_ty` parameter, is not generic
  * where the forall body has a bare bound variable.  See elab_call.c. */
