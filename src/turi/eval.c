@@ -10201,6 +10201,9 @@ static bool ws_has_perform(const Expr *e) {
     case EX_NIL_LIT: case EX_BOOL_LIT: case EX_INT_LIT: case EX_FLOAT_LIT:
     case EX_CSTR_LIT: case EX_SYM_LIT: case EX_VAR: case EX_DEFAULT_OF:
     case EX_FN: case EX_FN_DEF: case EX_EXTERN_C:
+    /* A capturing lambda: evaluating it allocates the closure over the
+     * current frame and performs nothing (eval_expr_impl's EX_CLOSURE). */
+    case EX_CLOSURE:
         return false;
     case EX_IF:
         return ws_has_perform(e->as.if_.cond) ||
@@ -10407,6 +10410,31 @@ static bool ws_defer_body_ok(TuriEnv *env, EvalFrame *frame, const Expr *e, int 
     }
 }
 
+/* Is `fv` a data constructor -- the native closure EX_DEFDATA binds over
+ * adt_ctor_native (turi_ctor_for_name matches on the same pointer)? */
+static bool ws_is_ctor_value(TuriValue fv) {
+    return fv.tag == TURI_CLOSURE && fv.as_closure &&
+           fv.as_closure->native == adt_ctor_native;
+}
+
+/* ws_has_perform for an argument handed to a native callee, seeing through
+ * constructor applications: `(Some f)` performs exactly when `f` does, since a
+ * constructor only stores what it is given.  ws_has_perform alone has no env
+ * to tell a constructor from any other call, so it answered "may perform" for
+ * every one -- and a struct built over `(Some (fn ..))` sent its handle to the
+ * one-shot fiber (struct-field-closure-sum-freed's c1). */
+static bool ws_arg_may_perform(TuriEnv *env, EvalFrame *frame, const Expr *a, int depth) {
+    if (!a) return false;
+    if (depth <= 0) return ws_has_perform(a);
+    if (a->kind == EX_CALL && !a->as.call_.ptr_sig && a->as.call_.fn_binding &&
+        ws_is_ctor_value(eval_lookup_b(env, frame, a->as.call_.fn_binding))) {
+        for (uint32_t i = 0; i < a->as.call_.n_args; i++)
+            if (ws_arg_may_perform(env, frame, a->as.call_.args[i], depth - 1)) return true;
+        return false;
+    }
+    return ws_has_perform(a);
+}
+
 static bool ws_capturable_rec(TuriEnv *env, EvalFrame *frame, const Expr *e, int depth) {
     if (!e) return true;
     if (depth <= 0) return false;   /* give up on very deep / cyclic chains */
@@ -10517,11 +10545,15 @@ static bool ws_capturable_rec(TuriEnv *env, EvalFrame *frame, const Expr *e, int
                 g_wscap_n--;
                 return cap;
             }
+            /* A data constructor only stores its arguments -- it never calls
+             * one -- so nothing passed into it is black-boxed.  The args were
+             * checked capturable above. */
+            if (ws_is_ctor_value(fv)) return true;
         }
         /* Native / indirect callee: cannot fold; safe iff no performing value is
          * passed into it (a native HOF could black-box a performing closure). */
         for (uint32_t i = 0; i < e->as.call_.n_args; i++)
-            if (ws_has_perform(e->as.call_.args[i])) return false;
+            if (ws_arg_may_perform(env, frame, e->as.call_.args[i], depth)) return false;
         return true;
     }
     /* Closure-creating forms: capturable to *evaluate* (they just build a
@@ -10529,6 +10561,14 @@ static bool ws_capturable_rec(TuriEnv *env, EvalFrame *frame, const Expr *e, int
      * so reject those outright -- keeps the native-HOF case on the fiber path. */
     case EX_FN:      return !ws_has_perform(((FnDef *)e->as.fn_.fn)->body);
     case EX_FN_DEF:  return !ws_has_perform(((FnDef *)e->as.fn_def_.fn)->body);
+    /* A capturing lambda, the same rule.  Before this arm it fell to the
+     * default, which asked ws_has_perform of the node itself -- "may perform"
+     * for a kind it did not list -- so any `(fn [x] (+ x k))` in a handled
+     * body sent the whole handle to the one-shot fiber, and a `^multishot`
+     * k's second resume failed (struct-field-closure-sum-freed's c1/c2). */
+    case EX_CLOSURE:
+        return !e->as.closure_.closure || !e->as.closure_.closure->fn ||
+               !ws_has_perform(e->as.closure_.closure->fn->body);
     /* fn-to-fat / poly wrappers are transparent (eval unwraps to `inner`); a
      * wrapped fn value is capturable to evaluate exactly when the fn it wraps is
      * -- recurse so the wrapped EX_FN / EX_VAR receiver lands on its own case

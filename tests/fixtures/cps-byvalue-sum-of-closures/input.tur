@@ -1,0 +1,76 @@
+;; cps-byvalue-sum-of-closures-evicts: a function that performs could not
+;; build, hold or match a by-value sum whose constructor holds a closure --
+;; `(defdata Box (B (fn [int] int)) (E))` -- although `(Option (fn [int] int))`
+;; worked.  The tag-dispatched match needed the scrutinee in a DK slot, and the
+;; slot gate took an owning by-value aggregate only as a one-constructor record
+;; of closures.  Every shape here used to fail with "this effect operation has
+;; no lowering here".  Leak-checked: the lambda in each sum is freed.
+(defeffect Ask [] : int)
+(defdata Box (B (fn [int] int)) (E))
+(defn mk [f : (fn [int] int)] : Box (B f))
+
+;; Built after the perform, matched straight or through a local.
+(defn a1 [k : int] : int
+  (let [j (perform (Ask))]
+    (match (B (fn [x : int] : int (+ x k j))) (B h) (h 1) (E) 0)))
+(defn a2 [k : int] : int
+  (let [j (perform (Ask))
+        o (B (fn [x : int] : int (+ x k j)))]
+    (match o (B h) (h 1) (E) 0)))
+(defn a3 [k : int] : int
+  (let [j (perform (Ask))]
+    (match (mk (fn [x : int] : int (+ x k j))) (B h) (h 1) (E) 0)))
+(defn a4 [k : int] : int
+  (let [j (perform (Ask))
+        o (mk (fn [x : int] : int (+ x k j)))]
+    (match o (B h) (h 1) (E) 0)))
+
+;; Built before the perform and held across it.
+(defn b1 [k : int] : int
+  (let [o (B (fn [x : int] : int (+ x k)))
+        j (perform (Ask))]
+    (match o (B h) (h j) (E) 0)))
+(defn b2 [k : int] : int
+  (let [o (mk (fn [x : int] : int (+ x k)))
+        j (perform (Ask))]
+    (match o (B h) (h j) (E) 0)))
+(defn b3 [k : int] : int
+  (match (B (fn [x : int] : int (+ x k))) (B h) (h (perform (Ask))) (E) 0))
+(defn b4 [k : int] : int
+  (let [o (B (fn [x : int] : int (+ x k)))]
+    (match o (B h) (+ (perform (Ask)) (h 1)) (E) 0)))
+
+;; A multi-shot resume runs the match twice; a self call performs each turn.
+(defn c1 [k : int] : int
+  (let [o (B (fn [x : int] : int (+ x k)))
+        j (perform (Ask))]
+    (match o (B h) (h j) (E) 0)))
+(defn c2 [k : int n : int a : int] : int
+  (if (= n 0)
+    a
+    (let [j (perform (Ask))]
+      (c2 k (- n 1) (+ a (match (mk (fn [x : int] : int (+ x k j))) (B h) (h n) (E) 0))))))
+
+(defn run-all [i : int] : int
+  (+ (handle (a1 i) (Ask [] k) (resume k 1))
+     (handle (a2 i) (Ask [] k) (resume k 2))
+     (handle (a3 i) (Ask [] k) (resume k 3))
+     (handle (a4 i) (Ask [] k) (resume k 4))
+     (handle (b1 i) (Ask [] k) (resume k 5))
+     (handle (b2 i) (Ask [] k) (resume k 6))
+     (handle (b3 i) (Ask [] k) (resume k 7))
+     (handle (b4 i) (Ask [] k) (resume k 8))
+     (handle (c1 i) (Ask [] ^multishot k) (+ (resume k 1) (resume k 2)))
+     (handle (c2 i 3 0) (Ask [] k) (resume k 5))))
+
+(defn loop [i : int acc : int] : int
+  (if (< i 20) (loop (+ i 1) (+ acc (run-all i))) acc))
+
+(defn main [] : int
+  (println (handle (a1 10) (Ask [] k) (resume k 1)))
+  (println (handle (b2 10) (Ask [] k) (resume k 6)))
+  (println (handle (c1 10) (Ask [] ^multishot k) (+ (resume k 1) (resume k 2))))
+  (println (handle (c2 10 3 0) (Ask [] k) (resume k 5)))
+  (println (run-all 3))
+  (println (loop 0 0))
+  0)

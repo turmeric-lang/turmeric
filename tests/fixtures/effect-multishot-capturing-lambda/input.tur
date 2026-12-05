@@ -1,0 +1,29 @@
+;; A `^multishot` handler whose body builds a capturing lambda, or hands one
+;; to a constructor, before it performs.  The interpreter's capturability
+;; scan listed no arm for a capturing lambda (EX_CLOSURE) and read every
+;; constructor call as "may perform", so each of these handles fell back to
+;; the one-shot fiber and the second resume failed with "this continuation
+;; has already been resumed".  Both engines print the same sums now.
+(defeffect Ask [] : int)
+(defdata Box (B (fn [int] int)) (E))
+(defstruct W [b : (Option (fn [int] int)) n : int])
+;; a lambda bound before the perform
+(defn c0 [k : int] : int
+  (let [f (fn [x : int] : int (+ x k))
+        j (perform (Ask))]
+    (f j)))
+;; a lambda inside a constructor inside a struct
+(defn c1 [k : int] : int
+  (let [w (W (Some (fn [x : int] : int (* x k))) 3)
+        j (perform (Ask))]
+    (+ (.n w) (match (.b w) (Some h) (h j) (None) 0))))
+;; nested constructors
+(defn c2 [k : int] : int
+  (let [o (Some (B (fn [x : int] : int (- x k))))
+        j (perform (Ask))]
+    (match o (Some b) (match b (B h) (h j) (E) 0) (None) 0)))
+(defn main [] : int
+  (println (handle (c0 10) (Ask [] ^multishot k) (+ (resume k 1) (resume k 2))))
+  (println (handle (c1 10) (Ask [] ^multishot k) (+ (resume k 1) (resume k 2))))
+  (println (handle (c2 10) (Ask [] ^multishot k) (+ (resume k 1) (resume k 2))))
+  0)

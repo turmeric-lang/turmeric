@@ -1,0 +1,60 @@
+;; A struct local whose closure-sum field is a sibling local of the same
+;; `let`, `(let [o (B (fn ..)) w (V o 3)] ..)`, owns the closure when the
+;; constructor is the one place that names `o`: the struct's drop frees it
+;; (s1, s3-s5), a field handed out as the let's value frees the field's box
+;; (s2, e3), and a performing function reaps it once at its entry boundary,
+;; across a multi-shot resume too (e1, e2, e4).  Leak-checked.
+(defeffect Ask [] : int)
+(defdata Box (B (fn [int] int)) (E))
+(defstruct V [b : Box n : int])
+(defstruct W [o : (Option (fn [int] int)) n : int])
+(defstruct V2 [b : Box c : Box])
+(defn s1 [k : int] : int
+  (let [o (B (fn [x : int] : int (* x k)))
+        w (V o 3)]
+    (match (.b w) (B h) (h 1) (E) 0)))
+(defn s2 [k : int] : Box
+  (let [o (B (fn [x : int] : int (* x k)))
+        w (V o 3)]
+    (.b w)))
+(defn s3 [k : int] : int
+  (let [o (Some (fn [x : int] : int (+ x k)))
+        w (W o 3)]
+    (match (.o w) (Some h) (h 1) (None) 0)))
+(defn s4 [k : int] : int
+  (let [o (B (fn [x : int] : int (* x k)))
+        p (B (fn [x : int] : int (+ x k)))
+        w (V2 o p)]
+    (+ (match (.b w) (B h) (h 1) (E) 0) (match (.c w) (B h) (h 1) (E) 0))))
+(defn s5 [k : int] : int
+  (let [o (B (fn [x : int] : int (* x k)))
+        w (V2 o (B (fn [x : int] : int (- x k))))]
+    (match (.c w) (B h) (h 1) (E) 0)))
+(defn e1 [k : int] : int
+  (let [o (B (fn [x : int] : int (* x k)))
+        w (V o 3)
+        j (perform (Ask))]
+    (match (.b w) (B h) (h j) (E) 0)))
+(defn e2 [k : int] : int
+  (let [j (perform (Ask))
+        o (Some (fn [x : int] : int (+ x k j)))
+        w (W o 3)]
+    (match (.o w) (Some h) (h 1) (None) 0)))
+(defn e3 [k : int] : Box
+  (let [o (B (fn [x : int] : int (* x k)))
+        w (V o 3)]
+    (.b w)))
+(defn e4 [k : int] : int
+  (let [j (perform (Ask))]
+    (match (e3 k) (B h) (h j) (E) 0)))
+(defn main [] : int
+  (println (s1 10))
+  (println (match (s2 10) (B h) (h 2) (E) 0))
+  (println (s3 10))
+  (println (s4 10))
+  (println (s5 10))
+  (println (handle (e1 10) (Ask [] k) (resume k 3)))
+  (println (handle (e2 10) (Ask [] ^multishot k) (+ (resume k 3) (resume k 4))))
+  (println (handle (e1 10) (Ask [] ^multishot k) (+ (resume k 3) (resume k 4))))
+  (println (handle (e4 10) (Ask [] ^multishot k) (+ (resume k 3) (resume k 4))))
+  0)

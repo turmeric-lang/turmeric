@@ -1,0 +1,42 @@
+;; owned-containers: a function whose value is a closure-sum field of a
+;; struct local it built fresh, `(let [w (V (B (fn ..)) 3)] (.b w))`, hands
+;; that sum out fresh, so a `^mut` global's set! and a Vec push take it
+;; (closure-sum-field-handed-out-leaks).  The local frees its other
+;; closure-sum fields and the field's box.  A read of a scalar field of the
+;; local beside the hand-out (kc3) lets nothing go.  Leak-checked.
+(defdata Box (B (fn [int] int)) (E))
+(defstruct V [b : Box n : int])
+(defstruct V2 [b : Box c : Box])
+(defstruct W [o : (Option (fn [int] int)) n : int])
+(defn kc [k : int] : Box
+  (let [w (V (B (fn [x : int] : int (* x k))) 3)] (.b w)))
+(defn kc2 [k : int] : Box
+  (let [w (V2 (B (fn [x : int] : int (+ x k))) (B (fn [x : int] : int (- x k))))]
+    (do (println 7) (.c w))))
+(defn kc3 [k : int] : Box
+  (let [w (V (B (fn [x : int] : int (* x k))) 3)
+        n (.n w)]
+    (do (println n) (.b w))))
+(defn ko [k : int] : (Option (fn [int] int))
+  (let [w (W (Some (fn [x : int] : int (+ x k 100))) 3)] (.o w)))
+(def ^mut keep : Box (E))
+(def ^mut keepo : (Option (fn [int] int)) (None))
+(defn main [] : int
+  (set! keep (kc 30))
+  (println (match keep (B h) (h 2) (E) 0))      ; 60
+  (set! keep (kc2 5))
+  (println (match keep (B h) (h 2) (E) 0))      ; -3
+  (set! keep (kc3 4))
+  (println (match keep (B h) (h 2) (E) 0))      ; 8
+  (set! keepo (ko 1))
+  (println (match keepo (Some h) (h 2) (None) 0))  ; 103
+  (let [xs (vec-new)]
+    (vec-push! xs (kc 3))
+    (vec-push! xs (kc2 4))
+    (vec-push! xs (kc3 6))
+    (println (match (vec-get xs 0) (B h) (h 5) (E) 0))  ; 15
+    (println (match (vec-get xs 1) (B h) (h 5) (E) 0))  ; 1
+    (println (match (vec-get xs 2) (B h) (h 5) (E) 0))) ; 30
+  (set! keep (E))
+  (set! keepo (None))
+  0)

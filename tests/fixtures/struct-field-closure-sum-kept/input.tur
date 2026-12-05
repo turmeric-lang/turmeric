@@ -1,0 +1,57 @@
+;; struct-field-closure-sum-never-dropped, the other side: a struct local's
+;; field of a sum of closures is dropped at the end of its `let` only when
+;; nothing lets a closure out.  Each function here does let one out -- the
+;; closure a match binds, the whole struct, the field, an alias of it, a copy
+;; of the struct, a lambda capturing it, a callee that returns it, a
+;; performing function's result -- so the field is left alone and every value
+;; is still callable afterwards.  held-cap is the same question of a plain sum
+;; local handed out as the let's value: a lambda captured it first, so the
+;; caller's match does not take it.  Not leak-checked: what escapes leaks.
+(defeffect Ask [] : int)
+(defdata Box (B (fn [int] int)) (E))
+(defstruct V [b : Box n : int])
+(defstruct W [b : (Option (fn [int] int)) n : int])
+(defn id-box [o : Box] : Box o)
+(defn get-fn [k : int] : (fn [int] int)
+  (let [w (V (B (fn [x : int] : int (+ x k))) 3)]
+    (match (.b w) (B h) h (E) (fn [x : int] : int x))))
+(defn get-v [k : int] : V
+  (let [w (V (B (fn [x : int] : int (* x k))) 3)] w))
+(defn get-box [k : int] : Box
+  (let [w (V (B (fn [x : int] : int (- x k))) 3)] (.b w)))
+(defn alias-field [k : int] : Box
+  (let [w (V (B (fn [x : int] : int (+ x k 100))) 3) x (.b w)] x))
+(defn copy-struct [k : int] : V
+  (let [w (V (B (fn [x : int] : int (+ x k 200))) 3) w2 w] w2))
+(defn cap [k : int] : (fn [int] int)
+  (let [w (W (Some (fn [x : int] : int (+ x k 300))) 3)]
+    (fn [y : int] : int (match (.b w) (Some h) (h y) (None) 0))))
+(defn via-id [k : int] : Box
+  (let [w (V (B (fn [x : int] : int (+ x k 60))) 3)]
+    (id-box (.b w))))
+(defn p1 [k : int] : (Option (fn [int] int))
+  (let [w (W (Some (fn [x : int] : int (+ x k))) 3)
+        j (perform (Ask))]
+    (match (.b w) (Some h) (Some h) (None) (None))))
+(defn usew [w : W] : int
+  (let [j (perform (Ask))]
+    (match (.b w) (Some h) (h j) (None) 0)))
+(defn p2 [k : int] : int
+  (let [w (W (Some (fn [x : int] : int (* x k))) 3)]
+    (usew w)))
+(defn held-cap [k : int] : Box
+  (let [o (B (fn [x : int] : int (+ x k 400)))
+        g (fn [y : int] : int (match o (B h) (h y) (E) 0))]
+    (do (println (g 1)) o)))
+(defn main [] : int
+  (println ((get-fn 10) 1))
+  (println (match (.b (get-v 10)) (B h) (h 2) (E) 0))
+  (println (match (get-box 10) (B h) (h 3) (E) 0))
+  (println (match (alias-field 10) (B h) (h 4) (E) 0))
+  (println (match (.b (copy-struct 10)) (B h) (h 5) (E) 0))
+  (println ((cap 10) 6))
+  (println (match (via-id 10) (B h) (h 1) (E) 0))
+  (println (match (handle (p1 10) (Ask [] k) (resume k 1)) (Some h) (h 5) (None) 0))
+  (println (handle (p2 10) (Ask [] k) (resume k 4)))
+  (println (match (held-cap 10) (B h) (h 2) (E) 0))
+  0)
