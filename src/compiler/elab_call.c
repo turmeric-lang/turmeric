@@ -6476,6 +6476,7 @@ static Expr *elab_call_inner(Elab *e, Form *call) {
     if (name == e->sym_match) {
         Expr *r = elab_match(e, call);
         if (g_opt_owned_containers && r) r = elab_owned_hoist_fresh_scrutinee(e, r);
+        if (r && r->kind == EX_MATCH) r = elab_hoist_closure_sum_scrutinee(e, r);
         return r;
     }
     if (name == e->sym_defgadt) return elab_hoist_nested_type_def(e, call, elab_defgadt(e, call));

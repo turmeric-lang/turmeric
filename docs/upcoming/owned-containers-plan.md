@@ -65,9 +65,12 @@
 > or struct field that owns something else (a sum carrying a container or
 > a closure that is recursive and generic or holds a closure, or also
 > holds a struct that owns something; a recursive one in a struct field; a nested struct
-> holding an rc handle), and a container whose elements own something else (a sum
-> carrying a container or a closure, such as an Option of a Vec; a key or
-> Set element that owns something), are still refused (TUR-E0722). A sum of scalars or of a plain
+> holding an rc handle), and a container whose elements own something else (a
+> recursive sum carrying both containers and closures; a key or Set element
+> that owns something), are still refused (TUR-E0722) -- a container of sums
+> of containers, of optional containers or of sums of closures is owned
+> (2026-12-05), and so is one of a non-recursive defdata carrying both,
+> `(Both (Vec int) (fn [int] int))` (2026-12-05). A sum of scalars or of a plain
 > struct (an Option of an int or of a Pos) is freed, and so is a Set of
 > plain structs or a Map keyed by them; a function whose value is only ever
 > a read of a parameter's element is a read itself.
@@ -3638,6 +3641,76 @@ Each phase lands with a leak-checked fixture for what it frees and an
        `errors/owned-struct-option-elem-read-kept`; and
        `errors/owned-global-container-set` drops its Vec of optional Vecs,
        which is no longer refused.
+
+     - **A Vec, MutableMap or Map of a sum holding closures** (2026-12-05).
+       `(Vec (Option (fn [int] int)))`, a `(Vec H)` of `(defdata H (On
+       (fn [int] int)) (Off))`, a `(Result (fn ...) E)` or a generic
+       `(Slot (fn ...))` owned nothing as an element, so every closure leaked
+       (the Vec too, a local one), and a global of one was TUR-E0722. Such a
+       sum -- closures beside scalars and plain structs, inline or boxed --
+       is an owning element now (`ov_fsum_elem`): its element is a box
+       holding the sum, as a glued sum's is, and the glue drops the live
+       constructor's closures (`emit_owned_glue_sum_closures`) and payload
+       boxes before the container frees the box; a global of one is a place.
+       R1 holds at the push (a constructor whose closures are fresh or
+       locals, moved; a take; a call that builds one) and R2 at the read: a
+       `match` binder of a read is a view, so one called after a `vec-set!`
+       of its element, or kept, is TUR-E0720, and an element read pushed
+       elsewhere TUR-E0719. A take of one, `(match (vec-pop! v) (Some f)
+       (f 2) None 0)` or bound by a `let`, hands the caller the closures,
+       which the base sum-closure drop frees once the arms only invoked them
+       (`sum_tail_builds_fresh_closure`). Fixtures `owned-closure-sum-elem`,
+       `owned-closure-sum-take-dropped` (both leak-checked),
+       `errors/owned-closure-sum-elem-read-kept`.
+       Outside a container, flag on or off (2026-12-05): a sum of closures a
+       function returns, matched in place or bound, a constructor matched in
+       place, a non-generic defdata of closures, a named function as the
+       payload, `(On inc1)`, and a sum over a closure local of the same `let`
+       are freed by that drop now
+       ([returned-sum-closure-payload-never-dropped](../archive/returned-sum-closure-payload-never-dropped.md)).
+
+     - **A Vec, MutableMap or Map of a sum holding containers and closures**
+       (2026-12-05). `(defdata M (Both (Vec int) (fn [int] int)) (No))` as
+       an element was neither a node sum the table walk frees (a closure
+       field is not walkable) nor a by-value closure sum (it is a node), so
+       a global `(Vec M)` was TUR-E0722 and a local one leaked. A
+       non-recursive, non-generic defdata whose only unwalkable fields are
+       closures is an owning element now (`ov_dsum_clo_elem`): the glue
+       drops the live constructor's closures (`case` per tag in
+       `emit_owned_sum_glue_dispatch`), then walks the node by its table,
+       which frees the containers and the node. Globals of one (Vec,
+       MutableMap, Map, `^thread-local`) are places. R1 holds at the push as
+       for any sum of closures (`ov_csum_value_why`: fresh closures, moved
+       locals, a take, a call that builds one; a global's closure is
+       TUR-E0719), and R2 at the read: a closure or container binder of a
+       read kept, pushed elsewhere, or used after the element is replaced
+       is TUR-E0720, and an element read pushed elsewhere TUR-E0719. A local
+       of `M` (`(let [m (mk 1)] ..)`), a fresh scrutinee `(match (mk 2)
+       ..)` and a take (`vec-pop!`, `vec-remove!`, `vec-replace!`,
+       `mutmap-take!`) are freed by the same glue (`ov_csum_local_type`,
+       `ov_csum_free_named`). Still leaking, never freed twice -- the local
+       is kept whenever a binder leaves the arm: a binder of a local's
+       `match` handed out of the arm (`(let [m (mk 1) h (match m (Both xs
+       f) f ..)] ..)`, a function returning its argument's closure or Vec
+       binder) or pushed into another owner, and a closure binder a lambda
+       captures (the lambda's env owns the capture, so the scope does not
+       lend it, `ov_lam_lends`). Fixtures `owned-node-sum-closure-elem` (leak-checked),
+       `errors/owned-node-sum-closure-elem-read-kept`.
+
+     - **A use-after-free: a sum local built over other locals, moved into
+       an owner** (2026-12-05). `(let [xs (vec-of 1 2 3) o (Some xs)] (set!
+       g o) (set! g (None)) (vec-len xs))` read the freed Vec, and so did a
+       push of `o` and a `vec-set!` over it, a defdata `(A xs)`, a closure
+       `(On f)` called after, a `let` alias of the sum, and a sum over a
+       `defn` parameter whose caller kept using its argument: moving `o`
+       moved `o` alone, though its new owner frees what its constructor
+       took. Moving a sum local now moves the locals its constructor took
+       with it (`ov_sum_local_take_built`), at a push and at a place's
+       `set!`, so a later use is TUR-E0005; a `defn` parameter in there is
+       consumed (its caller's later use is TUR-E0005), and a global's value
+       in there is refused at the move (TUR-E0719), as it is written at the
+       move itself. Fixtures `owned-sum-local-over-locals-moved`
+       (leak-checked), `errors/owned-sum-local-moves-built-locals`.
 
      - **A `^mut` deep sum local** (2026-12-05). `(let [^mut acc (Nil)]
        (while .. (set! acc (Cons (vec-of i) acc))) (sum acc))` never freed

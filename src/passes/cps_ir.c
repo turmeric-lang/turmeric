@@ -1757,9 +1757,13 @@ static CTerm *cps_bind_let_init(CpsB *b, const Expr *let, uint32_t idx, CVar bx,
             u->as.letcall.sum_let_idx = idx;
             break;
         }
-        if (init_ctor && u->kind == CT_LETRAW && u->as.letraw.x.id == bx.id &&
-            u->as.letraw.e && u->as.letraw.e->kind == EX_CALL &&
-            u->as.letraw.e->as.call_.ctor == pinit->as.call_.ctor) {
+        /* (returned-sum-closure-payload-never-dropped: a direct call of a
+         * function that builds the sum, `(mk-some k)`, is delegated as a raw
+         * let of the call itself) */
+        if (u->kind == CT_LETRAW && u->as.letraw.x.id == bx.id && u->as.letraw.e &&
+            u->as.letraw.e->kind == EX_CALL &&
+            (init_ctor ? u->as.letraw.e->as.call_.ctor == pinit->as.call_.ctor
+                       : u->as.letraw.e == pinit)) {
             u->as.letraw.sum_let = let;
             u->as.letraw.sum_let_idx = idx;
             break;

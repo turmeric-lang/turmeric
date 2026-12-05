@@ -1,0 +1,44 @@
+;; owned-containers-plan P7: a container of by-value sums holding closures
+;; owns them, so a read of an element is a borrow.  A `match` binder of a
+;; read's closure called after a `vec-set!` replaced the element, a binder
+;; pushed into a Vec that owns its closures, an element read pushed into
+;; another container, and an element bound with `let` and matched after a
+;; `vec-set!` are refused (TUR-E0720 / TUR-E0719): each would call or keep
+;; a closure the container frees.
+(defdata H (On (fn [int] int)) (Off))
+
+(defn call-after-set [n : int] : int
+  (let [v : (Vec (Option (fn [int] int))) (vec-new)]
+    (vec-push! v (Some (fn [x : int] : int (+ x n))))
+    (match (vec-get v 0)
+      (Some f) (do (vec-set! v 0 (None)) (f 1))
+      (None)   0)))
+
+(defn binder-kept [n : int] : int
+  (let [v : (Vec H) (vec-new)
+        w : (Vec (fn [int] int)) (vec-new)]
+    (vec-push! v (On (fn [x : int] : int (+ x n))))
+    (match (vec-get v 0)
+      (On g) (do (vec-push! w g) 0)
+      (Off)  0)))
+
+(defn read-pushed [n : int] : int
+  (let [v : (Vec (Option (fn [int] int))) (vec-new)
+        w : (Vec (Option (fn [int] int))) (vec-new)]
+    (vec-push! v (Some (fn [x : int] : int (+ x n))))
+    (vec-push! w (vec-get v 0))
+    0))
+
+(defn let-read-after-set [n : int] : int
+  (let [v : (Vec (Option (fn [int] int))) (vec-new)]
+    (vec-push! v (Some (fn [x : int] : int (+ x n))))
+    (let [p (vec-get v 0)]
+      (vec-set! v 0 (None))
+      (match p (Some h) (h 1) (None) 0))))
+
+(defn main [] : int
+  (do (println (call-after-set 1))
+      (println (binder-kept 1))
+      (println (read-pushed 1))
+      (println (let-read-after-set 1))
+      0))

@@ -1,0 +1,33 @@
+;; owned-containers: a take of a container's sum of closures hands the
+;; caller the closures, which it frees once the arms that only invoke them
+;; are done -- matched in place or bound by a `let`.  Leak-checked.
+
+(defdata H (On (fn [int] int)) (Off))
+
+(defn pop-call [n : int] : int
+  (let [v : (Vec (Option (fn [int] int))) (vec-new)]
+    (vec-push! v (Some (fn [x : int] : int (+ x n))))
+    (vec-push! v (Some (fn [x : int] : int (* x n))))
+    (+ (match (vec-pop! v)
+         (Some f) (f 2)
+         (None)   0)
+       (let [o (vec-pop! v)]
+         (match o
+           (Some g) (g 3)
+           (None)   0)))))
+
+(defn take-call [n : int] : int
+  (let [m : (MutableMap int H) (mutmap-new)]
+    (mutmap-set! m 1 1 (On (fn [x : int] : int (+ x n))))
+    (mutmap-set! m 2 2 (Off))
+    (+ (match (mutmap-take! m 1 1)
+         (On f) (f 5)
+         (Off)  0)
+       (match (mutmap-take! m 2 2)
+         (On f) (f 7)
+         (Off)  1))))
+
+(defn main [] : int
+  (println (pop-call 3))    ;; 12
+  (println (take-call 3))   ;; 9
+  0)

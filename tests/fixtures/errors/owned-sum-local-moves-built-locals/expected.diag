@@ -1,0 +1,8 @@
+TUR-E0005
+binding 'xs' was moved and cannot be used again
+binding 'ys' was moved and cannot be used again
+binding 'zs' was moved and cannot be used again
+binding 'f' was moved and cannot be used again
+binding 'ws' was moved and cannot be used again
+TUR-E0719
+the constructor it was built with took a global's value, which the global keeps

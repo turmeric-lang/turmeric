@@ -20,7 +20,7 @@ Not investigated beyond the repro.
 arm ends without dropping it. No closure is involved.
 
 The neighbouring shape with a CLOSURE payload is
-[returned-sum-closure-payload-never-dropped](returned-sum-closure-payload-never-dropped.md).
+[returned-sum-closure-payload-never-dropped](../archive/returned-sum-closure-payload-never-dropped.md).
 
 ## Why it matters next door
 

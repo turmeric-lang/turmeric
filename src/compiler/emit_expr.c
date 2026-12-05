@@ -5175,8 +5175,14 @@ static bool sum_closure_payload_walk_fmt(EmitCtx *ctx, Buf *body, const char *na
     AdtDef *def = NULL;
     Type args[16];
     uint8_t n_args = 0;
-    if (!type_extract_adt_app(&rt, &def, args, &n_args) || !def) return false;
-    if (def->is_heap || def->n_ctors < 2) return false;
+    /* (a non-generic defdata, `(On (fn [int] int)) (Off)`, is no type
+     * application: its own def, no arguments) */
+    if (!type_extract_adt_app(&rt, &def, args, &n_args) || !def) {
+        if (rt.kind != TY_ADT || !rt.as.adt_.def) return false;
+        def = (AdtDef *)rt.as.adt_.def;
+        n_args = 0;
+    }
+    if (def->is_heap || def->is_opaque || def->n_ctors < 2) return false;
     bool any = false;
     if (emit) {
         indent_buf(body, ctx->indent);
@@ -5189,7 +5195,8 @@ static bool sum_closure_payload_walk_fmt(EmitCtx *ctx, Buf *body, const char *na
         for (uint32_t fi = 0; fi < c->n_fields; fi++) {
             const CtorField *fld = &c->fields[fi];
             if (!fld->full_type) continue;
-            Type resolved = substitute_adt_app_type_owned(fld->full_type, def, args);
+            Type resolved = n_args ? substitute_adt_app_type_owned(fld->full_type, def, args)
+                                   : clone_struct_app_type(*fld->full_type);
             bool is_fn = resolved.kind == TY_FN;
             free_struct_app_type(resolved);
             if (!is_fn) continue;
@@ -5261,6 +5268,122 @@ static bool sum_payload_join_owned(const Expr *x, int depth, bool *any_leaf) {
     }
 }
 
+/* The closure literal a fresh sum payload may be: its env drop frees the box
+ * alone, or releases what a scalar result leaves unreachable (each use the
+ * let vouches for only invokes it), and it cannot suspend. */
+static bool sum_payload_closure_literal_ok(const Expr *a) {
+    const struct Closure *c = a && a->kind == EX_CLOSURE ? a->as.closure_.closure : NULL;
+    return c && c->fn && !c->is_shift_receiver && !c->is_effect_payload &&
+           (closure_env_drop_is_shallow(c) || closure_env_drop_frees_box_only(c) ||
+            closure_env_drop_ok_under_scalar_result(c)) &&
+           fndef_cannot_suspend(c->fn);
+}
+
+static bool fn_returns_fresh_sum_closure(FnDef *fd, int depth);
+bool elab_owned_type_is_fsum(const Type *t);
+
+/* A named function as the payload, `(On inc1)`, before peel_sum_payload_arg
+ * looks through it: the { shim, fn } box its EX_FN_TO_FAT builds owns
+ * nothing (a NULL drop header) and a static one keeps itself (the no-op keep
+ * glue), so TUR_CLOSURE_DROP releases the box alone -- as the join walk above
+ * counts it. */
+static bool sum_payload_fn_box(const Expr *a) {
+    while (a && a->kind == EX_ASCRIBE) a = a->as.ascribe_.inner;
+    return a && a->kind == EX_FN_TO_FAT && !a->as.fn_to_fat_.inner_is_fat &&
+           a->as.fn_to_fat_.inner && a->as.fn_to_fat_.inner->kind != EX_CLOSURE;
+}
+
+/* A fn-value join as the payload, `(Some (if c f (fn ...)))`, whose every
+ * value the join owns (sum_payload_join_owned). */
+static bool sum_payload_join_ok(const Expr *a) {
+    bool any_leaf = false;
+    return a && (a->kind == EX_IF || a->kind == EX_MATCH || a->kind == EX_DO ||
+                 a->kind == EX_LET) &&
+           a->type.kind == TY_FN && a->type.as.fn.boxed &&
+           sum_payload_join_owned(a, 0, &any_leaf) && any_leaf;
+}
+
+/* returned-sum-closure-payload-never-dropped: is every value `x` can yield a
+ * sum built right there whose closure fields are each a closure literal
+ * sum_payload_closure_literal_ok accepts -- a constructor (nullary, or over
+ * such literals beside plain values), a wrapper of one (`some`), or a call of
+ * a function this same question answers for?  Through `do` / `let` bodies and
+ * `if` / `match` arms; a branch that cannot return counts. */
+static bool sum_tail_builds_fresh_closure(const Expr *x, int depth) {
+    while (x && x->kind == EX_ASCRIBE) x = x->as.ascribe_.inner;
+    if (!x || depth > 64) return false;
+    if (x->type.kind == TY_NEVER || x->kind == EX_PANIC || x->kind == EX_PANIC_WITH)
+        return true;
+    switch (x->kind) {
+        case EX_DO:
+            return x->as.do_.n > 0 &&
+                   sum_tail_builds_fresh_closure(x->as.do_.items[x->as.do_.n - 1], depth + 1);
+        case EX_LET:
+            return sum_tail_builds_fresh_closure(x->as.let_.body, depth + 1);
+        case EX_IF:
+            return x->as.if_.else_or_null &&
+                   sum_tail_builds_fresh_closure(x->as.if_.then_, depth + 1) &&
+                   sum_tail_builds_fresh_closure(x->as.if_.else_or_null, depth + 1);
+        case EX_MATCH:
+            if (x->as.match_.n_arms == 0) return false;
+            for (uint32_t i = 0; i < x->as.match_.n_arms; i++)
+                if (!sum_tail_builds_fresh_closure(x->as.match_.arms[i].body, depth + 1))
+                    return false;
+            return true;
+        case EX_CALL: {
+            if (x->as.call_.fn_expr) return false;
+            const CtorDef *c = x->as.call_.ctor;
+            if (c) {
+                if (x->as.call_.n_args != c->n_fields) return false;
+                for (uint32_t k = 0; k < x->as.call_.n_args; k++) {
+                    const Expr *a = peel_sum_payload_arg(x->as.call_.args[k]);
+                    if (!a) return false;
+                    if ((a->type.kind == TY_FN || x->as.call_.args[k]->type.kind == TY_FN) &&
+                        !sum_payload_closure_literal_ok(a) && !sum_payload_join_ok(a) &&
+                        !sum_payload_fn_box(x->as.call_.args[k]))
+                        return false;
+                }
+                return true;
+            }
+            if (call_wraps_sole_arg_in_ctor(x))
+                return sum_payload_closure_literal_ok(peel_sum_payload_arg(x->as.call_.args[0])) ||
+                       sum_payload_fn_box(x->as.call_.args[0]);
+            const Binding *fb = x->as.call_.fn_binding;
+            if (fb && fb->source_binding) fb = fb->source_binding;
+            /* owned-containers: a take of a container's sum of closures --
+             * the container owned them (R1 moved each in) and gave the
+             * element up. */
+            const char *fn = (fb && fb->is_global && fb->name) ? fb->name->name : NULL;
+            if (g_opt_owned_containers && fn &&
+                (strcmp(fn, "vec-pop!") == 0 || strcmp(fn, "vec-remove!") == 0 ||
+                 strcmp(fn, "vec-replace!") == 0 || strcmp(fn, "mutmap-take!") == 0))
+                return elab_owned_type_is_fsum(&x->type);
+            return fn_returns_fresh_sum_closure(scp_fndef_of(fb), depth + 1);
+        }
+        default:
+            return false;
+    }
+}
+
+/* ...asked of a function's body, memoized per FnDef (a recursive question
+ * reads the in-progress answer, "no").  The body names no inline C, has no
+ * early `return`, and cannot suspend -- a continuation resumed twice would
+ * hand the one closure to two owners. */
+static bool fn_returns_fresh_sum_closure(FnDef *fd, int depth) {
+    if (!fd || !fd->body || depth > 16) return false;
+    if (fd->sumcl_fresh) return fd->sumcl_fresh == 2;
+    fd->sumcl_fresh = 1;
+    bool ok = fndef_cannot_suspend(fd) && !expr_subtree_has_inline_c(fd->body) &&
+              !expr_contains_return_or_throw(fd->body) &&
+              sum_tail_builds_fresh_closure(fd->body, depth);
+    fd->sumcl_fresh = ok ? 2 : 3;
+    return ok;
+}
+
+static bool sum_payload_arg_freeable(const Expr *a);
+static bool sum_closure_local_confined(const Expr *e, uint32_t i, const Binding *b);
+static bool sum_payload_sibling_closure(const Expr *e, uint32_t i, const Expr *a);
+
 static bool let_binding_sum_closure_freeable(EmitCtx *ctx, const Expr *e,
                                              uint32_t i, const LetBindDecl *d) {
     const Binding *b = e->as.let_.bindings[i].binding;
@@ -5271,8 +5394,45 @@ static bool let_binding_sum_closure_freeable(EmitCtx *ctx, const Expr *e,
     if (!sum_closure_payload_walk(ctx, NULL, NULL, b->type, false)) return false;
     const Expr *init = e->as.let_.bindings[i].init;
     while (init && init->kind == EX_ASCRIBE) init = init->as.ascribe_.inner;
-    if (!call_wraps_sole_arg_in_ctor(init)) return false;
-    const Expr *a = peel_sum_payload_arg(init->as.call_.args[0]);
+    /* returned-sum-closure-payload-never-dropped: a sum the init builds over
+     * fresh closure literals -- in a function it calls, `(mk-some k)`, or
+     * right here with more than one field -- owns them as the one-field
+     * shapes below do. */
+    if (!call_wraps_sole_arg_in_ctor(init)) {
+        if (!init || init->kind != EX_CALL || !sum_tail_builds_fresh_closure(init, 0))
+            return false;
+    } else {
+        const Expr *a = peel_sum_payload_arg(init->as.call_.args[0]);
+        if (!sum_payload_arg_freeable(a) && !sum_payload_sibling_closure(e, i, a) &&
+            !sum_payload_fn_box(init->as.call_.args[0]))
+            return false;
+    }
+    return sum_closure_local_confined(e, i, b);
+}
+
+/* `(let [f (fn ...) o (Some f)] ...)`: the payload is a closure local bound
+ * earlier in this same `let` to a literal sum_payload_closure_literal_ok
+ * accepts, which no other binding or the body lets out (each may invoke it),
+ * and whose own drop is off -- the constructor taking it counts as its escape
+ * (let_binding_env_freeable) -- so the sum's drop is its only release. */
+static bool sum_payload_sibling_closure(const Expr *e, uint32_t i, const Expr *a) {
+    if (!a || a->kind != EX_VAR || !a->as.var.binding) return false;
+    const Binding *f = a->as.var.binding;
+    if (f->is_mut || f->is_global || f->is_param) return false;
+    uint32_t j = 0;
+    while (j < i && e->as.let_.bindings[j].binding != f) j++;
+    if (j == i) return false;
+    const Expr *fi = e->as.let_.bindings[j].init;
+    while (fi && fi->kind == EX_ASCRIBE) fi = fi->as.ascribe_.inner;
+    if (!sum_payload_closure_literal_ok(fi) || let_binding_env_freeable(e, j)) return false;
+    for (uint32_t k = j + 1; k < e->as.let_.n; k++)
+        if (k != i && scp_binding_escapes(e->as.let_.bindings[k].init, f)) return false;
+    return !scp_binding_escapes(e->as.let_.body, f);
+}
+
+/* The payload of the one-field constructor a let-init wraps, `(some
+ * <closure>)`: a closure literal or a fn-value join the drop owns. */
+static bool sum_payload_arg_freeable(const Expr *a) {
     /* The drop frees the env box alone (a struct or `^mut` capture leaves
      * nothing for its glue to release), which no value the closure computes
      * points into -- the shallow case and more. */
@@ -5282,17 +5442,19 @@ static bool let_binding_sum_closure_freeable(EmitCtx *ctx, const Expr *e,
      * the capture once the local is dropped. */
     if (!a) return false;
     if (a->kind == EX_IF || a->kind == EX_MATCH || a->kind == EX_DO || a->kind == EX_LET) {
-        /* a fn-value join as the payload (sum_payload_join_owned) */
-        bool any_leaf = false;
-        if (a->type.kind != TY_FN || !a->type.as.fn.boxed ||
-            !sum_payload_join_owned(a, 0, &any_leaf) || !any_leaf)
-            return false;
+        if (!sum_payload_join_ok(a)) return false;
     } else if (a->kind != EX_CLOSURE ||
         !(closure_env_drop_is_shallow(a->as.closure_.closure) ||
           closure_env_drop_frees_box_only(a->as.closure_.closure) ||
           closure_env_drop_ok_under_scalar_result(a->as.closure_.closure)) ||
         !fndef_cannot_suspend(a->as.closure_.closure->fn))
         return false;
+    return true;
+}
+
+/* ...and every use of the local, `b` bound by binding `i` of `e`, keeps
+ * nothing of it. */
+static bool sum_closure_local_confined(const Expr *e, uint32_t i, const Binding *b) {
     if (sum_closure_payload_escapes(e->as.let_.body, b, 0)) return false;
     for (uint32_t j = 0; j < e->as.let_.n; j++) {
         if (j == i) continue;
@@ -8138,7 +8300,50 @@ int elab_owned_glue_count(void);
 const Type *elab_owned_glue_type(int i);
 bool elab_owned_glue_struct_field(int i, uint32_t fi, int64_t *desc);
 bool elab_owned_glue_is_dsum(int i);
+bool elab_owned_glue_is_fsum(int i);
+bool elab_owned_glue_dsum_closures(int i);
+bool elab_owned_type_is_owned_closure(const Type *ft);
 void emit_owned_dsum_type_table(Buf *out, const Type *t);
+
+/* P7: the closures of a by-value sum's live constructor (elab_owned's
+ * ov_fsum_elem) -- `(Option (fn [int] int))`, `(On f)` -- dropped by their
+ * own header, as a closure element is (TUR_CLOSURE_DROP), through `pfx`
+ * (the glue's `__g->`). */
+static void emit_owned_glue_sum_closures(EmitCtx *ctx, Buf *file, Type t, const char *pfx) {
+    Type rt = emit_resolve_type(ctx, t);
+    AdtDef *def = NULL;
+    Type args[16];
+    uint8_t n_args = 0;
+    if (!type_extract_adt_app(&rt, &def, args, &n_args) || !def) {
+        if (rt.kind != TY_ADT || !rt.as.adt_.def) return;
+        def = (AdtDef *)rt.as.adt_.def;
+        n_args = 0;
+    }
+    if (def->is_heap || def->n_ctors == 0) return;
+    bool tagged = def->n_ctors > 1;
+    if (tagged) buf_printf(file, "        switch (%stag) {\n", pfx);
+    for (uint32_t ci = 0; ci < def->n_ctors; ci++) {
+        const CtorDef *c = def->ctors[ci];
+        if (!c) continue;
+        bool any = false;
+        for (uint32_t fi = 0; fi < c->n_fields; fi++) {
+            const CtorField *fld = &c->fields[fi];
+            if (!fld->full_type) continue;
+            Type resolved = n_args ? substitute_adt_app_type_owned(fld->full_type, def, args)
+                                   : clone_struct_app_type(*fld->full_type);
+            bool clo = elab_owned_type_is_owned_closure(&resolved);
+            free_struct_app_type(resolved);
+            if (!clo) continue;
+            if (tagged && !any) buf_printf(file, "        case %u:\n", ci);
+            any = true;
+            char *mp = adt_field_member_path(def, c, fi);
+            buf_printf(file, "            if (%s%s) TUR_CLOSURE_DROP(%s%s);\n", pfx, mp, pfx, mp);
+            free(mp);
+        }
+        if (tagged && any) buf_puts(file, "            break;\n");
+    }
+    if (tagged) buf_puts(file, "        default: break;\n        }\n");
+}
 /* owned-containers-plan P5/P7: `__tur_owned_sum_glue(id, w, walk)` frees the
  * deep sum node `w` of the type the glue registry holds at `id` -- each node
  * and what it holds, by the type's table through stdlib/vec.tur's
@@ -8154,6 +8359,36 @@ static void emit_owned_sum_glue_dispatch(EmitCtx *ctx, Buf *file) {
         if (!any) buf_puts(file, "    switch (id) {\n");
         any = true;
         Type rt = emit_resolve_type(ctx, *t);
+        /* (a node that holds closures too, elab_owned_glue_dsum_closures: the
+         * live constructor's, by their own header, before the walk -- whose
+         * table leaves them alone) */
+        if (elab_owned_glue_dsum_closures(i) && rt.kind == TY_ADT && rt.as.adt_.def) {
+            const AdtDef *d = rt.as.adt_.def;
+            char *mn = mangle_adt_name(d->name);
+            buf_printf(file, "    case %d: {\n        tur_adt_%s *__g = (tur_adt_%s *)(intptr_t)w;\n"
+                             "        switch (__g->tag) {\n", i, mn, mn);
+            free(mn);
+            for (uint32_t ci = 0; ci < d->n_ctors; ci++) {
+                const CtorDef *c = d->ctors[ci];
+                bool anyc = false;
+                for (uint32_t fi = 0; c && fi < c->n_fields; fi++) {
+                    const CtorField *fld = &c->fields[fi];
+                    if (!fld->full_type || !elab_owned_type_is_owned_closure(fld->full_type))
+                        continue;
+                    if (!anyc) buf_printf(file, "        case %u:\n", (unsigned)c->tag);
+                    anyc = true;
+                    char *mp = adt_field_member_path(d, c, fi);
+                    buf_printf(file, "            if (__g->%s) TUR_CLOSURE_DROP(__g->%s);\n",
+                               mp, mp);
+                    free(mp);
+                }
+                if (anyc) buf_puts(file, "            break;\n");
+            }
+            buf_puts(file, "        default: break;\n        }\n        (void)walk(");
+            emit_owned_dsum_type_table(file, &rt);
+            buf_puts(file, ", w, 0, 0);\n        break;\n    }\n");
+            continue;
+        }
         buf_printf(file, "    case %d: (void)walk(", i);
         emit_owned_dsum_type_table(file, &rt);
         buf_puts(file, ", w, 0, 0); break;\n");
@@ -8235,7 +8470,12 @@ void emit_owned_glue_dispatch(EmitCtx *ctx, Buf *file, const char *dropw) {
         buf_printf(file, "    case %d: {\n", i);
         buf_printf(file, "        %s *__g = (%s *)(intptr_t)w;\n", cn, cn);
         int64_t desc = 0;
-        if (elab_owned_glue_struct_field(i, 0, &desc)) {
+        if (elab_owned_glue_is_fsum(i)) {
+            /* P7: a sum of closures -- the live constructor's closures, then
+             * its payload boxes; the caller frees the element box. */
+            emit_owned_glue_sum_closures(ctx, file, rt, "__g->");
+            boxed_struct_payload_walk(ctx, file, NULL, rt, true, "__g->");
+        } else if (elab_owned_glue_struct_field(i, 0, &desc)) {
             /* P7: a struct of containers -- each container field dropped by
              * its descriptor (tur-owned-drop-word); the caller frees the
              * element box. */

@@ -1,5 +1,19 @@
 # A capturing closure held in a by-value Option/Result local is released only in its simplest shapes
 
+**Narrowed 2026-12-05:** a non-generic `defdata` of closures, `(On (fn [int]
+int)) (Off)`, is dropped as an Option is (the drop walk read only type
+applications, so `(let [o (On (fn ...))] ...)` leaked), and so is a sum built
+over a closure local of the same `let`, `(let [f (fn ...) o (Some f)] ...)`,
+when no other binding or the body lets `f` out. A constructor matched in place,
+`(match (On (fn ...)) ...)`, is bound to a hidden `let` as a call's sum is
+(`elab_hoist_closure_sum_scrutinee`), and a named function as the payload,
+`(On inc1)`, has its `{ shim, fn }` box freed the same way
+(`sum_payload_fn_box`; 24 B per construction before). The caller's side -- a
+sum a function returns -- is
+[returned-sum-closure-payload-never-dropped](../archive/returned-sum-closure-payload-never-dropped.md),
+resolved the same day; `tests/fixtures/sum-closure-payload-fresh-call-dropped`
+pins all three.
+
 **Narrowed 2026-11-07: item 4's non-scalar-result half.** A closure whose
 glue releases a Drop-instance capture is dropped with a `cstr` (or any
 non-scalar) result too, when nothing its body can return was reached from a

@@ -510,6 +510,47 @@ static bool ov_glued_sum_one_box(const Type *t) {
 
 static bool ov_sum_fresh(const Expr *x, int d);
 
+/* P7: a by-value sum that holds closures -- `(Option (fn [int] int))`, a
+ * defdata `(On (fn [int] int)) (Off)` -- and otherwise only scalars and
+ * plain structs (inline, or in a payload box of their own).  An element of
+ * one is a box (the container's) holding the sum, as a glued sum's is: the
+ * container frees the live constructor's closures and payload boxes through
+ * the program's glue for the type (kind 5), then the box.  A match on a read
+ * of one binds views of its closures (ov_match_on_node). */
+static bool ov_csum_type_closure(const Type *ft);
+static bool ov_fsum_elem(const Type *t) {
+    AdtDef *def = NULL;
+    Type args[16];
+    uint8_t n = 0;
+    if (!t) return false;
+    if (!type_extract_adt_app(t, &def, args, &n) || !def) {
+        if (t->kind != TY_ADT || !t->as.adt_.def) return false;
+        def = (AdtDef *)t->as.adt_.def;
+        n = 0;
+    }
+    if (def->is_heap || def->is_opaque || def->is_self_recursive || def->n_ctors < 2 ||
+        !ov_csum_def(t))
+        return false;
+    bool clo = false;
+    for (uint32_t ci = 0; ci < def->n_ctors; ci++) {
+        const CtorDef *c = def->ctors[ci];
+        if (!c) return false;
+        for (uint32_t fi = 0; fi < c->n_fields; fi++) {
+            const CtorField *f = &c->fields[fi];
+            if (f->drop_inner_def) return false;
+            if (f->full_type) {
+                Type sub = n ? substitute_adt_app_type_owned(f->full_type, def, args)
+                             : clone_struct_app_type(*f->full_type);
+                bool fn = ov_csum_type_closure(&sub);
+                free_struct_app_type(sub);
+                if (fn) { clo = true; continue; }
+            }
+            if (ov_sum_field_class(def, f, args, n, 0) == 2) return false;
+        }
+    }
+    return clo;
+}
+
 /* P7: a by-value sum applied to a type variable -- `(Option A)` in a
  * generic helper such as unwrap.  An instance that makes it a glued sum
  * holds a plain struct in its payload, so matching one keeps nothing (its
@@ -544,8 +585,18 @@ int elab_owned_glue_count(void) { return g_ov_glue_n; }
  * table -- `__tur_owned_sum_glue`, not `__tur_owned_glue`.) */
 static bool ov_dsum_elem(const Type *t);
 bool elab_owned_glue_is_dsum(int i) {
-    return i >= 0 && i < g_ov_glue_n && ov_dsum_elem(&g_ov_glue_types[i]);
+    return i >= 0 && i < g_ov_glue_n && ov_dsum_elem(&g_ov_glue_types[i]) &&
+           !ov_fsum_elem(&g_ov_glue_types[i]);
 }
+/* (...or a by-value sum of closures, whose live constructor's closures the
+ * glue drops -- `ft`, a field's type, is one the sum owns.) */
+bool elab_owned_glue_is_fsum(int i) {
+    return i >= 0 && i < g_ov_glue_n && ov_fsum_elem(&g_ov_glue_types[i]);
+}
+/* A by-value sum of closures an owning container holds (ov_fsum_elem): a
+ * take of one hands the caller the closures (the emitter's sum drop). */
+bool elab_owned_type_is_fsum(const Type *t) { return ov_fsum_elem(t); }
+bool elab_owned_type_is_owned_closure(const Type *ft) { return ov_csum_type_closure(ft); }
 const Type *elab_owned_glue_type(int i) {
     return (i >= 0 && i < g_ov_glue_n) ? &g_ov_glue_types[i] : NULL;
 }
@@ -564,12 +615,13 @@ static bool ov_csum_type_plain_struct(const Type *ft);
 /* P5/P7: a deep sum's node a Vec or MutableMap element may be
  * (ov_dsum_elem, defined with ov_dsum_def). */
 static bool ov_dsum_elem(const Type *t);
+static bool ov_dsum_clo_elem(const Type *t);
 static const char *ov_dsum_value_refusal(const Expr *a);
 
 /* A type a container frees through glue: a glued sum, a struct of
  * containers (ov_cstruct_elem), or a deep sum's node (ov_dsum_elem). */
 static bool ov_glue_type(const Type *t) {
-    return t && (ov_glued_sum(t) || ov_cstruct_elem(t) || ov_dsum_elem(t));
+    return t && (ov_glued_sum(t) || ov_cstruct_elem(t) || ov_dsum_elem(t) || ov_fsum_elem(t));
 }
 
 /* The descriptor of a type freed through glue: kind 5, the glue id from bit
@@ -581,7 +633,7 @@ static bool ov_glue_type(const Type *t) {
  * HAMT counts the node word itself, as it counts a container. */
 static int64_t ov_glue_desc_as(const Type *t, bool hamt_box) {
     if (!ov_glue_type(t)) return 0;
-    bool dsum = !ov_glued_sum(t) && !ov_cstruct_elem(t);
+    bool dsum = !ov_glued_sum(t) && !ov_cstruct_elem(t) && !ov_fsum_elem(t);
     int64_t id = ov_glue_id(t);
     if (id < 0) return 0;
     return dsum ? (6 | (id << 8)) : (5 | (hamt_box ? 8 : 0) | (id << 8));
@@ -2063,6 +2115,11 @@ static bool ov_lam_lends(OvWalk *w, const Expr *lam) {
         const Binding *cb = c->captures[i];
         if (!cb || !(ov_is_v(w, cb) || (w->sv && cb == w->sv))) continue;
         if (cb->is_mut || cb->is_mut_cell) return false;
+        /* A captured closure is not lent: the lambda's env owns it (its drop
+         * glue drops the capture), so a capture of the handle's closure --
+         * a match binder of a sum of closures -- moves it, and the scope's
+         * own drop would free it a second time. */
+        if (cb->type.kind == TY_FN) return false;
         hit = true;
     }
     if (!hit) return false;
@@ -6374,10 +6431,86 @@ static const char *ov_local_shares(const Binding *b, int depth) {
 }
 
 static const char *ov_own_arg_refusal(const Expr *a, Span at);
+static const char *ov_csum_value_why(const Expr *value);
 static const Expr *ov_csum_arg_value(const Expr *a, const Expr *lt);
 static bool ov_borrow_value(const Expr *x);
 static bool ov_cstruct_optc_field(const AdtDef *d, uint32_t fi);
 
+/* R1: a sum local moved into an owner -- `(let [xs (vec-of 1) o (Some xs)]
+ * (vec-push! v o))`, `(set! g o)` -- hands over what its constructor took:
+ * the locals it was built over (a container, a closure, an optional
+ * container, a struct of containers or another sum of them) belong to the
+ * new owner now, so each is moved with it and a later use is TUR-E0005 (it
+ * read memory the owner freed once it let the value go).  A global's value
+ * or a borrowed one in there is refused, as it is written at the move
+ * itself; a `defn`'s own parameter is consumed.  `apply` false only asks.
+ * Why not, or NULL. */
+static bool ov_built_owner_type(const Type *t) {
+    return ov_is_container(t) || ov_csum_type_closure(t) || ov_optc_elem(t, NULL) ||
+           ov_cstruct_elem(t) || ov_dsum_elem(t) || ov_csum_def(t);
+}
+static const char *ov_sum_local_take_built(Binding *b, Span at, bool apply, int depth) {
+    if (!b || depth > 16 || !b->owned_init) return NULL;
+    const Expr *x = ov_peel_fn_arg(b->owned_init);
+    if (!x) return NULL;
+    if (x->kind == EX_VAR) {   /* a `let` alias of another local */
+        Binding *s = x->as.var.binding;
+        if (!s || s->is_global || s->is_param || s->is_borrow || s->owned_is_read)
+            return NULL;
+        return ov_sum_local_take_built(s, at, apply, depth + 1);
+    }
+    const Expr *c = ov_peel(x);
+    const Expr *lt = NULL;
+    if (c && c->kind == EX_LET) {   /* the interpreter's argument `let` */
+        lt = c;
+        c = ov_peel(c->as.let_.body);
+    }
+    if (!c || c->kind != EX_CALL || !c->as.call_.ctor || ov_byval_struct(&c->type))
+        return NULL;
+    for (uint32_t i = 0; i < c->as.call_.n_args; i++) {
+        const Expr *v = ov_peel_fn_arg(ov_csum_arg_value(c->as.call_.args[i], lt));
+        Binding *r = (v && v->kind == EX_VAR) ? v->as.var.binding : NULL;
+        if (!r || !ov_built_owner_type(&r->type)) continue;
+        if (r->is_global) {
+            if (r->source_fn_def && !r->is_mut) continue;   /* a named function */
+            return "the constructor it was built with took a global's value, which "
+                   "the global keeps";
+        }
+        if (r->is_param) {
+            if (r->owned_lambda_param || r->is_borrow || r->is_mut)
+                return "the constructor it was built with took a parameter, which the "
+                       "caller still owns";
+            if (apply) {
+                OV_CONSUMED(r);
+                OV_MOVED(r);
+                binding_mark_moved(r, at);
+                ov_note_move(r, v);
+            }
+            continue;
+        }
+        if (r->is_borrow)
+            return "the constructor it was built with took a borrowed view, owned "
+                   "elsewhere";
+        if (r->owned_is_read)
+            return "the constructor it was built with took a borrowed read of a "
+                   "container's element, which that container owns";
+        const char *why = ov_local_shares(r, 0);
+        if (!why && r->type.kind == TY_FN && r->owned_init)
+            why = ov_call_shares_global(r->owned_init, 0);
+        if (why) return why;
+        why = ov_sum_local_take_built(r, at, apply, depth + 1);
+        if (why) return why;
+        if (!apply) continue;
+        OV_MOVED(r);
+        binding_mark_moved(r, at);
+        for (Binding *q = r->owned_alias_of; q && !q->is_global; q = q->owned_alias_of) {
+            if (q->is_param) break;
+            OV_MOVED(q);
+            binding_mark_moved(q, at);
+        }
+    }
+    return NULL;
+}
 
 /* P7: why the struct of containers `c` -- a value about to be moved into a
  * container, not a local -- does not own its containers, or NULL when it
@@ -6919,6 +7052,24 @@ static const char *ov_own_arg_refusal(const Expr *a, Span at) {
         return "it is not a value known to be fresh (a constructor such as "
                "some, or a function that returns a new one)";
     }
+    /* P7: a sum of closures moved into a container -- a constructor whose
+     * closures are fresh or locals (moved), a call that builds one, a take,
+     * or a local (moved, below). */
+    if (ov_fsum_elem(&a->type) && a->kind != EX_VAR) {
+        const Expr *c = ov_peel(a);
+        if (c && c->kind == EX_CALL && !c->as.call_.fn_expr) {
+            const char *nm = ov_fn_name(c->as.call_.fn_binding);
+            if ((nm && strcmp(nm, "vec-get-byval") == 0) || ov_call_read_arg(c) >= 0)
+                return "it is another container's element, which that container owns";
+            if (c->as.call_.fn_binding && c->as.call_.fn_binding->is_global &&
+                ov_take_op_name(nm))
+                return NULL;
+        }
+        const char *why = ov_csum_value_why(a);
+        if (why && ov_borrow_value(a))
+            return "it is held by another container's element, which that container owns";
+        return why;
+    }
     /* P5/P7: a deep sum's node moved into a container -- a constructor over
      * fresh parts, a call that builds one, or a local (moved, below). */
     if (ov_dsum_elem(&a->type) && a->kind != EX_VAR) {
@@ -6931,7 +7082,10 @@ static const char *ov_own_arg_refusal(const Expr *a, Span at) {
                 ov_take_op_name(nm))
                 return NULL;
         }
-        const char *why = ov_dsum_value_refusal(a);
+        /* (one that holds closures too: a carrier sum place's rule, whose
+         * closures are fresh or locals moved) */
+        const char *why = ov_dsum_clo_elem(&a->type) ? ov_csum_value_why(a)
+                                                     : ov_dsum_value_refusal(a);
         /* (a read the macro wraps in a `let`, `(map-get m k)`: say so) */
         if (why && ov_borrow_value(a))
             return "it is held by another container's element, which that container owns";
@@ -7015,7 +7169,7 @@ static const char *ov_own_arg_refusal(const Expr *a, Span at) {
              * that holder's still. */
             if (ov_is_container(&b->type) || ov_glued_sum(&b->type) ||
                 ov_cstruct_elem(&b->type) || ov_dsum_elem(&b->type) ||
-                ov_optc_elem(&b->type, NULL)) {
+                ov_optc_elem(&b->type, NULL) || ov_fsum_elem(&b->type)) {
                 const char *why = ov_local_shares(b, 0);
                 if (why) return why;
             }
@@ -7029,6 +7183,12 @@ static const char *ov_own_arg_refusal(const Expr *a, Span at) {
             if (ov_cstruct_elem(&b->type)) {
                 const char *why = ov_cstruct_local_refusal(b, at, 0);
                 if (why) return why;
+            } else {
+                /* ...and a sum local hands over the locals its constructor
+                 * took. */
+                const char *why = ov_sum_local_take_built(b, at, false, 0);
+                if (why) return why;
+                ov_sum_local_take_built(b, at, true, 0);
             }
             OV_MOVED(b);
             binding_mark_moved(b, at);
@@ -8043,7 +8203,8 @@ static int64_t ov_elem_desc_bits(int64_t edesc) {
  * container.  Pushing one moves it in (R1), a read of one borrows (R2). */
 static bool ov_owning_elem_type(const Type *t) {
     return ov_owning_type(t) || (t && ov_is_container(t)) || ov_glued_sum(t) ||
-           ov_cstruct_elem(t) || ov_dsum_elem(t) || ov_optc_elem(t, NULL);
+           ov_cstruct_elem(t) || ov_dsum_elem(t) || ov_optc_elem(t, NULL) ||
+           ov_fsum_elem(t);
 }
 
 /* P5: the function whose fresh locals and arguments ov_drop_eligible is
@@ -13227,7 +13388,8 @@ static bool ov_match_lends_glued(const Expr *m) {
 static bool ov_match_on_node(const Expr *m) {
     return m && m->kind == EX_MATCH && m->as.match_.scrutinee &&
            (ov_dsum_elem(&m->as.match_.scrutinee->type) ||
-            ov_optc_elem(&m->as.match_.scrutinee->type, NULL));
+            ov_optc_elem(&m->as.match_.scrutinee->type, NULL) ||
+            ov_fsum_elem(&m->as.match_.scrutinee->type));
 }
 
 /* Add the binders of arm `arm` of a `match` on a borrowed node that may own
@@ -16952,9 +17114,9 @@ bool elab_owned_check_container_global_set(const Binding *b, Span at) {
                      "that holds an rc handle)")
         : ov_container_place_kind(b) == OC_NONE
             ? "its elements own something a `set!` of the global does not free "
-              "(a sum that carries a container, a closure or itself, such as "
-              "an Option of a Vec; a key or set element that owns "
-              "something; or a container that holds one)"
+              "(a sum that carries both containers and closures, or a struct "
+              "that owns something besides them; a key or set element that "
+              "owns something; or a container that holds one)"
             : "its initial value is not one it owns -- start it from a fresh "
               "container (vec-new, map-new, ...)";
     if (k == OC_MAP || k == OC_SET)
@@ -20005,7 +20167,7 @@ static int ov_optc_value_kind(const Expr *value, const Expr **loc, const char **
             *why = "it is a parameter, which the caller still owns";
         else if (vb->is_borrow)
             *why = "it is a borrowed view, owned elsewhere";
-        else {
+        else if (!(*why = ov_sum_local_take_built((Binding *)vb, x->span, false, 0))) {
             *loc = x;
             return 1;
         }
@@ -20020,6 +20182,7 @@ static const char *ov_optc_value_why(const Expr *value) {
     int k = ov_optc_value_kind(value, &loc, &why);
     if (k == 1) {
         Binding *vb = (Binding *)loc->as.var.binding;
+        ov_sum_local_take_built(vb, loc->span, true, 0);
         OV_MOVED(vb);
         binding_mark_moved(vb, loc->span);
     }
@@ -20307,6 +20470,11 @@ static bool ov_csum_local_cstruct(const Type *t, const AdtDef *def, const Type *
 static bool ov_csum_local_type(const Type *t) {
     const AdtDef *def = ov_csum_def(t);
     if (!def) return false;
+    /* (A node of containers and closures, an element's -- ov_dsum_clo_elem:
+     * its local is freed whole by its glue, the closures with the rest,
+     * ov_csum_free_named.  The base compiler frees none of it; a by-value
+     * sum's closures are the base drop's.) */
+    if (ov_dsum_clo_elem(t)) return true;
     for (uint32_t ci = 0; ci < def->n_ctors; ci++) {
         const CtorDef *c = def->ctors[ci];
         for (uint32_t fi = 0; fi < c->n_fields; fi++) {
@@ -21045,6 +21213,8 @@ static void ov_csum_move(const Expr *x) {
     if (vb->is_param && !vb->owned_lambda_param) {
         OV_CONSUMED(vb);
         ov_note_move(vb, x);
+    } else {
+        ov_sum_local_take_built(vb, x->span, true, 0);
     }
     OV_MOVED(vb);
     binding_mark_moved(vb, x->span);
@@ -21067,6 +21237,8 @@ static int ov_csum_value_kind(const Expr *value, const Expr **locs, uint32_t *nl
     }
     if (c && c->kind == EX_VAR) {
         const char *w = ov_csum_local_why(c);
+        if (!w && !c->as.var.binding->is_param)
+            w = ov_sum_local_take_built((Binding *)c->as.var.binding, c->span, false, 0);
         if (w) { *why = w; return -1; }
         locs[(*nl)++] = c;
         return 1;
@@ -21200,6 +21372,23 @@ static Form *ov_csum_free_named(Elab *e, const Type *t, const char *old, int64_t
     Arena *a = e->arena;
     const AdtDef *def = ov_csum_def(t);
     if (!def) return form_int(a, sp, 0);
+    if (id == 0 && g_ov_csum_free_local && ov_dsum_clo_elem(t)) {
+        /* A local node of containers and closures (ov_csum_local_type): its
+         * glue, as a container frees it as an element -- the live
+         * constructor's closures, then the walk (its containers, the node).
+         * (A place's id 0 keeps a closure: the binder free below would leak
+         * it.)
+         *   (tur-owned-drop-word (tur-owned-sum-word (& OLD)) DESC) */
+        int64_t desc = ov_glue_desc(t);
+        if (!desc) return form_int(a, sp, 0);
+        Form *ref_i[2] = { form_sym(a, sp, intern_cstr(e->st, "&")),
+                           form_sym(a, sp, intern_cstr(e->st, old)) };
+        Form *w_i[2] = { form_sym(a, sp, intern_cstr(e->st, "tur-owned-sum-word")),
+                         form_list(a, sp, ref_i, 2) };
+        Form *d_i[3] = { form_sym(a, sp, intern_cstr(e->st, "tur-owned-drop-word")),
+                         form_list(a, sp, w_i, 2), form_int(a, sp, desc) };
+        return form_list(a, sp, d_i, 3);
+    }
     uint32_t nm_items = 2 + 2 * def->n_ctors;
     Form **m_i = (Form **)arena_alloc(a, nm_items * sizeof(Form *));
     m_i[0] = form_sym(a, sp, intern_cstr(e->st, "match"));
@@ -21575,6 +21764,52 @@ static const AdtDef *ov_dsum_def(const Type *t) {
 #define OV_DSUM_ELEM_DEPTH 8
 static const AdtDef *g_ov_dsum_visiting[OV_DSUM_ELEM_DEPTH];
 static int g_ov_dsum_nv;
+
+/* P7: a non-recursive carrier sum of containers AND closures an owning
+ * container holds as its element -- `(Vec M)` of `(defdata M (Both (Vec int)
+ * (fn [int] int)) (No))`: a node (ov_csum_def, on the int64 carrier) each of
+ * whose fields the walk frees (ov_dsum_code) or is a closure, one at least.
+ * The walk's table leaves the closures alone (owned_dsum_field_code: 0); the
+ * program's `__tur_owned_sum_glue` drops the live constructor's by their own
+ * header before it walks (elab_owned_glue_dsum_closures).  R1 at a push is a
+ * carrier sum place's (ov_csum_value_why: its closures fresh or locals
+ * moved), and R2 takes a read's binders, the closures with the rest, as
+ * views (ov_node_arm_alias).  Only an element: a deep sum place or local,
+ * whose R2 takes no closure binder, never walks one (ov_dsum_walkable leaves
+ * closures out). */
+static bool ov_dsum_clo_elem_def(const AdtDef *d) {
+    if (!d || d->n_type_params != 0 || d->is_heap || d->is_opaque || d->has_result_types ||
+        d->is_refined || d->is_self_recursive || adt_is_byvalue_product(d) || !d->ctors ||
+        d->n_ctors < 2)
+        return false;
+    Type tt = type_adt((AdtDef *)d);
+    if (!ov_csum_def(&tt)) return false;
+    bool clo = false;
+    for (uint32_t ci = 0; ci < d->n_ctors; ci++) {
+        const CtorDef *c = d->ctors[ci];
+        if (!c) return false;
+        for (uint32_t fi = 0; fi < c->n_fields; fi++) {
+            if (ov_dsum_field_code(d, ci, fi) != OV_DS_BAD) continue;
+            const CtorField *f = &c->fields[fi];
+            if (f->erased_adt || f->drop_inner_def) return false;
+            Type ft = ov_csum_field_type(&tt, c, fi);
+            bool fn = ov_csum_type_closure(&ft);
+            free_struct_app_type(ft);
+            if (!fn) return false;
+            clo = true;
+        }
+    }
+    return clo;
+}
+static bool ov_dsum_clo_elem(const Type *t) {
+    return t && t->kind == TY_ADT && ov_dsum_clo_elem_def(t->as.adt_.def);
+}
+/* (For the emitter: the deep sum glue at `i` drops its node's closures
+ * before the walk -- ov_dsum_clo_elem_def.) */
+bool elab_owned_glue_dsum_closures(int i) {
+    return elab_owned_glue_is_dsum(i) && ov_dsum_clo_elem(&g_ov_glue_types[i]);
+}
+
 static bool ov_dsum_elem(const Type *t) {
     if (!t || t->kind != TY_ADT || !t->as.adt_.def) return false;
     const AdtDef *d = t->as.adt_.def;
@@ -21588,7 +21823,7 @@ static bool ov_dsum_elem(const Type *t) {
     bool r = ov_dsum_def(t) != NULL;
     if (!r && ov_csum_def(t)) {
         const AdtDef *path[8];
-        r = ov_dsum_walkable(d, path, 0);
+        r = ov_dsum_walkable(d, path, 0) || ov_dsum_clo_elem_def(d);
     }
     g_ov_dsum_nv--;
     return r;
@@ -25818,6 +26053,48 @@ Expr *elab_owned_hoist_fresh_scrutinee(Elab *e, Expr *m) {
     let->as.let_.bindings = lb;
     let->as.let_.n = 1;
     let->as.let_.body = body;
+    return let;
+}
+
+/* returned-sum-closure-payload-never-dropped: `(match (mk-some k) (Some h)
+ * (h 10) None 0)` -- a sum of closures a function returns, matched in place
+ * -- had no `let` to hang the closures' drop on.  The scrutinee is bound to
+ * one, `(let [__sc_N (mk-some k)] (match __sc_N ...))`; the emitter frees
+ * the live arm's closures at its exit when the callee builds them fresh and
+ * the arms only invoke them, as for a local the program names.  A direct
+ * call of a user function, or the constructor written in place, `(match (On
+ * (fn ...)) ...)`; the interpreter frees nothing, so it is left alone there.
+ * The match as it should be stored. */
+Expr *elab_hoist_closure_sum_scrutinee(Elab *e, Expr *m) {
+    if (!m || m->kind != EX_MATCH || g_interpret_mode) return m;
+    Expr *sc = m->as.match_.scrutinee;
+    const Expr *ps = sc;
+    while (ps && ps->kind == EX_ASCRIBE) ps = ps->as.ascribe_.inner;
+    if (!ps || ps->kind != EX_CALL || ps->as.call_.fn_expr) return m;
+    if (ps->as.call_.ctor) {
+        /* The constructor written right there, `(match (On (fn ...)) ...)`. */
+        if (ps->as.call_.n_args == 0) return m;
+    } else {
+        const Binding *fb = ps->as.call_.fn_binding;
+        if (fb && fb->source_binding) fb = fb->source_binding;
+        if (!fb || !fb->source_fn_def) return m;
+    }
+    if (!ov_fsum_elem(&sc->type)) return m;
+    Span sp = m->span;
+    char nm[40];
+    snprintf(nm, sizeof nm, "__sc_%u", elab_fresh_id(e));
+    Binding *tb = binding_new(e, intern_cstr(e->st, nm), sc->type, false, false, sp);
+    LetBinding *lb = (LetBinding *)arena_alloc(e->arena, sizeof(LetBinding));
+    memset(lb, 0, sizeof *lb);
+    lb->binding = tb;
+    lb->init = sc;
+    Expr *v = expr_new(e->arena, EX_VAR, sc->type, sp);
+    v->as.var.binding = tb;
+    m->as.match_.scrutinee = v;
+    Expr *let = expr_new(e->arena, EX_LET, m->type, sp);
+    let->as.let_.bindings = lb;
+    let->as.let_.n = 1;
+    let->as.let_.body = m;
     return let;
 }
 

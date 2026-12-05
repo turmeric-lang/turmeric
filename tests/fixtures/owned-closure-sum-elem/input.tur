@@ -1,0 +1,79 @@
+;; owned-containers-plan P7: a container whose elements are by-value sums
+;; holding closures -- `(Option (fn [int] int))`, a defdata `(On f) (Off)`
+;; -- owns them.  The element is a box holding the sum; the container's
+;; glue drops the live constructor's closures, then the box, on vec-set!,
+;; mutmap-set!, a Map version's release and the container's own drop.  A
+;; global of one is a place (it was TUR-E0722): its `set!` frees the old
+;; container's closures.  A sum local built over a closure local moves
+;; the closure in with it.
+(defdata H (On int (fn [int] int)) (Off))
+
+(def ^mut hooks : (Vec (Option (fn [int] int))) (vec-new))
+(def ^mut hs : (Vec H) (vec-new))
+(def ^mut hm : (Map int (Option (fn [int] int))) (map-new))
+
+(defn vec-opt [n : int] : int
+  (let [v : (Vec (Option (fn [int] int))) (vec-new)]
+    (vec-push! v (Some (fn [x : int] : int (+ x n))))
+    (vec-push! v (None))
+    (vec-push! v (Some (fn [x : int] : int (* x n))))
+    (vec-set! v 0 (None))
+    (match (vec-get v 2)
+      (Some f) (f 10)
+      (None)   0)))
+
+(defn vec-data [n : int] : int
+  (let [v : (Vec H) (vec-new)
+        f (fn [x : int] : int (+ x n))
+        o (On 7 f)]
+    (vec-push! v o)
+    (vec-push! v (On 8 (fn [x : int] : int (- x n))))
+    (vec-push! v (Off))
+    (match (vec-get v 1)
+      (On k g) (g k)
+      (Off)    0)))
+
+(defn mutmap-data [n : int] : int
+  (let [m : (MutableMap int H) (mutmap-new)]
+    (mutmap-set! m 1 1 (On 5 (fn [x : int] : int (+ x n))))
+    (mutmap-set! m 1 1 (Off))
+    (mutmap-set! m 2 2 (On 6 (fn [x : int] : int (* x n))))
+    (match (mutmap-get m 2 2)
+      (On k f) (f k)
+      (Off)    0)))
+
+(defn map-data [n : int] : int
+  (let [m  (map-new)
+        m2 (map-assoc m 1 (On 4 (fn [x : int] : int (+ x n))))
+        m3 (map-assoc m2 2 (Off))]
+    (match (map-get m3 1)
+      (On k f) (f k)
+      (Off)    0)))
+
+(defn add-hook [n : int] : void
+  (vec-push! hooks (Some (fn [x : int] : int (+ x n)))))
+
+(defn add-h [n : int] : void
+  (let [f (fn [x : int] : int (* x n))
+        o (On n f)]
+    (vec-push! hs o)))
+
+(defn add-hm [k : int n : int] : void
+  (set! hm (map-assoc hm k (Some (fn [x : int] : int (+ x n))))))
+
+(defn main [] : int
+  (do (println (vec-opt 3))
+      (println (vec-data 3))
+      (println (mutmap-data 3))
+      (println (map-data 3))
+      (add-hook 1) (add-hook 2)
+      (println (match (vec-get hooks 1) (Some f) (f 10) (None) 0))
+      (set! hooks (vec-new))
+      (add-h 2) (add-h 3)
+      (println (match (vec-get hs 1) (On k f) (f k) (Off) 0))
+      (vec-set! hs 0 (Off))
+      (set! hs (vec-new))
+      (add-hm 1 5) (add-hm 2 6) (add-hm 1 7)
+      (println (match (map-get hm 1) (Some f) (f 10) (None) 0))
+      (set! hm (map-new))
+      0))

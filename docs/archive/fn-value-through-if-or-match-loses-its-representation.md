@@ -76,7 +76,7 @@
 >   A closure factory that captures the parameter does the same on `main`.
 > - A function returning `(Some <fn value>)` leaks the payload, lambda or join
 >   alike
->   ([returned-sum-closure-payload-never-dropped](../reported/returned-sum-closure-payload-never-dropped.md)).
+>   ([returned-sum-closure-payload-never-dropped](returned-sum-closure-payload-never-dropped.md)).
 > - A function returning a captureless lambda from a `let` / `do` tail leaks
 >   its shim box
 >   ([returned-captureless-lambda-shim-leaks-through-let-or-do](../reported/returned-captureless-lambda-shim-leaks-through-let-or-do.md)).

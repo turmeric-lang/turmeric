@@ -1,0 +1,132 @@
+;; returned-sum-closure-payload-never-dropped, the other half: a sum of
+;; closures a function returns (or a defdata local) whose closure something
+;; else can still reach, so its caller must NOT free it.  Each still leaks its
+;; env, as before (no requires.leak-check); what this pins is that none is
+;; freed early -- every kept closure is called after its sum's scope ended.
+;;
+;;   arm-stores      -- the arm pushes the closure into a global vector
+;;   arm-returns     -- the arm returns the closure
+;;   callee-stores   -- the local is handed to a callee that stores the closure
+;;   sum-returned    -- the defdata local leaves the let
+;;   aliased         -- `(let [o (mk-some k) p o] ...)`
+;;   captures-caller -- the callee's closure calls a closure its caller keeps
+;;   sibling-escapes -- `(let [f (fn ...) o (On f)] ...)` and a lambda keeps f
+;;   ctor-*          -- the constructor written as the scrutinee, `(match (On
+;;                      ...) ...)`: the arm returns or stores the closure, or
+;;                      the payload is a closure the function still calls
+;;                      (a local, a parameter), or a named function returned
+
+(defdata H (On (fn [int] int)) (Off))
+
+(def ^mut keep : (Vec (fn [int] int)) (vec-new))
+
+(defn mk-some [k : int] : (Option (fn [int] int))
+  (Some (fn [x : int] : int (+ x k))))
+
+(defn mk-on [k : int] : H
+  (On (fn [x : int] : int (* x k))))
+
+(defn wrap [g : (fn [int] int)] : (Option (fn [int] int))
+  (Some (fn [x : int] : int (g x))))
+
+(defn arm-stores [k : int] : int
+  (match (mk-some k)
+    (Some h) (do (vec-push! keep h) 1)
+    (None)   0))
+
+(defn arm-returns [k : int] : (fn [int] int)
+  (match (mk-on k)
+    (On h) h
+    (Off)  (fn [x : int] : int x)))
+
+(defn stash [o : H] : int
+  (match o
+    (On h) (do (vec-push! keep h) 1)
+    (Off)  0))
+
+(defn callee-stores [k : int] : int
+  (let [o (mk-on k)]
+    (stash o)))
+
+(defn sum-returned [k : int] : H
+  (let [o (On (fn [x : int] : int (- x k)))]
+    o))
+
+(defn aliased [k : int] : int
+  (let [o (mk-some k)
+        p o]
+    (match p
+      (Some h) (h 1)
+      (None)   0)))
+
+(defn captures-caller [k : int] : int
+  (let [g (fn [x : int] : int (+ x k))
+        r (match (wrap g)
+            (Some h) (h 1)
+            (None)   0)]
+    (+ r (g 2))))
+
+(defn sibling-escapes [k : int] : (fn [int] int)
+  (let [f (fn [x : int] : int (+ x k))
+        o (On f)
+        r (match o
+            (On h) (h 1)
+            (Off)  0)]
+    (fn [y : int] : int (+ r (f y)))))
+
+(defn inc1 [x : int] : int (+ x 1))
+
+(defn ctor-returns [k : int] : (fn [int] int)
+  (match (On (fn [x : int] : int (+ x k)))
+    (On h) h
+    (Off)  inc1))
+
+(defn ctor-stores [k : int] : int
+  (match (On (fn [x : int] : int (* x k)))
+    (On h) (do (vec-push! keep h) 1)
+    (Off)  0))
+
+(defn ctor-over-local [k : int] : int
+  (let [f (fn [x : int] : int (+ x k))]
+    (+ (match (On f)
+         (On h) (h 1)
+         (Off)  0)
+       (f 2))))
+
+(defn ctor-over-param [f : (fn [int] int)] : int
+  (+ (match (On f)
+       (On h) (h 1)
+       (Off)  0)
+     (f 2)))
+
+(defn ctor-named-returned [k : int] : (fn [int] int)
+  (match (On inc1)
+    (On h) h
+    (Off)  inc1))
+
+(defn main [] : int
+  (println (arm-stores 40))                  ;; 1
+  (println (callee-stores 2))                ;; 1
+  (let [h (arm-returns 6)
+        s (sum-returned 8)
+        t (sibling-escapes 10)]
+    (println ((vec-get keep 0) 2))           ;; 42
+    (println ((vec-get keep 1) 21))          ;; 42
+    (println (h 7))                          ;; 42
+    (println (match s
+               (On g) (g 50)
+               (Off)  0))                    ;; 42
+    (println (t 21)))                        ;; 42
+  (println (aliased 41))                     ;; 42
+  (println (captures-caller 20))             ;; 43
+  (println (ctor-stores 3))                  ;; 1
+  (let [h (ctor-returns 5)
+        n (ctor-named-returned 0)
+        junk (vec-of 9 9 9 9)]
+    (println (h 37))                         ;; 42
+    (println ((vec-get keep 2) 14))          ;; 42
+    (println (n 41)))                        ;; 42
+  (println (ctor-over-local 19))             ;; 41
+  (let [m 19]
+    (println (ctor-over-param (fn [x : int] : int (+ x m)))))  ;; 41
+  0)
