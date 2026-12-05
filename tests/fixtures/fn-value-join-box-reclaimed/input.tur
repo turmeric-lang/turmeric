@@ -13,9 +13,8 @@
 ;; that passes a capturing closure still frees that closure after the call --
 ;; a join held by a local struct's fn field or a let-bound `Some` included
 ;; (fn-param-boxed-into-local-holder-kept, resolved).  (The returned joins take
-;; a defn: a parameter handed back in a result reads as retained, as a closure
-;; factory's captured parameter does, so a closure passed there is kept:
-;; closure-arg-captured-by-factory-result-kept.)
+;; a defn here; a closure passed to one whose result is called at once or only
+;; called is freed too: closure-arg-captured-by-factory-result-freed.)
 ;; requires.leak-check runs this under ASan + LeakSanitizer: a box kept is a
 ;; leak per turn, and a closure freed while a box still points at it is a
 ;; use-after-free.  Each shape runs in a loop, with both arms taken.

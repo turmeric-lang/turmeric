@@ -1,0 +1,71 @@
+;; fn-param-boxed-into-returned-holder-kept: the sum a factory builds over
+;; its closure parameter, `(defn mk [f] (B f))`, handed to an owner -- a
+;; `^mut` global's `set!` or a Vec.  The factory's box is its own (the env
+;; inside stays the caller's, or the box's once a lambda written at the call
+;; is handed over), so under --enable=owned-containers the owner may take the
+;; sum: no TUR-E0719 here.  The program runs the same with or without the
+;; flag, and nothing is freed while still in use.
+;;
+;; - to-global / stash: a fresh sum, and a sum local read first, set into a
+;;   global; the next `set!` frees what it replaces.
+;; - setg: a setter storing `(mk f)` for its own parameter; the caller keeps
+;;   calling its closure afterwards.
+;; - pushes: a sum local and a fresh one pushed into a Vec, and `(mk cl)`
+;;   pushed while `cl` stays in use.
+
+(defdata Box (B (fn [int] int)) (E))
+
+(defn mk [f : (fn [int] int)] : Box (B f))
+
+(def ^mut g : Box (E))
+(def ^mut keep : Box (E))
+
+(defn call-box [^borrow o : Box] : int
+  (match o
+    (B h) (h 1)
+    (E)   0))
+
+(defn to-global [k : int] : int
+  (do (set! g (mk (fn [x : int] : int (+ x k))))
+      0))
+
+(defn stash [k : int] : int
+  (let [o (mk (fn [x : int] : int (- x k)))
+        r (call-box o)]
+    (do (set! keep o)
+        r)))
+
+(defn setg [f : (fn [int] int)] : int
+  (do (set! g (mk f))
+      0))
+
+(defn pushes [k : int] : int
+  (let [v  (vec-new)
+        cl (fn [x : int] : int (- x k))
+        o  (mk (fn [x : int] : int (+ x k)))]
+    (do (vec-push! v o)
+        (vec-push! v (mk (fn [x : int] : int (* x k))))
+        (vec-push! v (mk cl))
+        (+ (cl 2)
+           (call-box (vec-get v 0))
+           (call-box (vec-get v 1))
+           (call-box (vec-get v 2))))))
+
+(defn via-setter [k : int] : int
+  (let [cl (fn [x : int] : int (+ 100 (* x k)))
+        _  (setg cl)]
+    (+ (cl 3) (call-box g))))
+
+(defn main [] : int
+  (println (to-global 5))
+  (println (call-box g))
+  (println (stash 9))
+  (println (call-box keep))
+  (println (stash 4))
+  (println (call-box keep))
+  (println (pushes 3))
+  (println (via-setter 5))
+  (println (via-setter 6))
+  (println (to-global 7))
+  (println (call-box g))
+  0)

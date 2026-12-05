@@ -1,36 +1,60 @@
 # A fn parameter boxed into a holder that leaves its let keeps the box
 
-**Severity: low (leak, 32-56 B per call).** Never a use-after-free: the
+**Severity: low (leak, 24-56 B per call).** Never a use-after-free: the
 caller keeps its closure alive, and the box is simply never freed.
+
+**Narrowed 2026-12-05.** The two shapes this report was filed for are fixed
+(fixture `fn-param-boxed-into-returned-holder-freed`), and so is a lambda
+written at the factory call (`fn-param-lambda-at-sum-factory-freed`):
+
+- A factory that only re-packs its parameter into the sum it returns,
+  `(defn mk [f : (fn [int] int)] : Box (B f))`, through `if` / `match` tails
+  too, and for a generic `(GBox int)`. A caller's sum local or match scrutinee
+  of `(mk cl)` that is only matched by arms that only invoke what they bind
+  frees the box (`sum_payload_param_repack`, `call_repacks_sole_arg` in
+  emit_expr.c). The caller's escape walk no longer counts that local as
+  keeping `cl` (`esc_sum_holder_call_args` in emit_core.c), so `cl` is freed
+  when its own `let` ends.
+- A closure taken out by a `match` and let-bound,
+  `(let [p (Hd 3 f) g (match p (Hd _ h) h (Hn) f)] (g 1))`. When `g` is only
+  invoked, the arm hands `p`'s box to a binding that dies with the `let`, so
+  the box lives on the stack (`sum_local_match_hands_binder`,
+  `mark_sum_local_boxes_stack`). The match may sit under `if` / `do` / `let`
+  tails in `g`'s init.
+- A lambda written at the factory call,
+  `(match (mk (fn [x : int] : int (+ x k))) (B h) (h 1) (E) 0)`. A factory
+  whose closure parameter appears only as a tail constructor's argument of a
+  by-value sum (`sum_call_takes_closure_arg` in emit_expr.c) writes that
+  re-pack box with the named `__tur_polybox_drop` header
+  (`sum_mark_tail_repack_boxes` in elab_forms.c). After the call, the caller
+  hands the lambda's env to whichever constructor's box holds it
+  (`__tur_polybox_adopt`, tag-dispatched in `adopt_pending_drain`), as the
+  struct path does. Whoever frees the sum's closure then frees the lambda.
+  `(P f f)` puts one env in two boxes, so neither adopts it: it leaks rather
+  than being freed twice (`fn-param-lambda-at-sum-factory-kept`).
 
 Split out of
 [fn-param-boxed-into-local-holder-kept](../archive/fn-param-boxed-into-local-holder-kept.md)
-(resolved 2026-12-05), which fixed the holders that stay in the function.
-Measured 2026-12-05 on `claude/friendly-cannon-u0go5s`.
+(resolved 2026-12-05). Measured on `claude/friendly-cannon-u0go5s`.
 
-## Repros
+## What remains
 
-Each is called 50 times from a loop with a capturing closure `cl`.
+Each repro runs 50 times (20 for the second) from a loop with a capturing
+closure.
 
-- **The holder is returned.** `(defn mk [f : (fn [int] int)] : Box (B f))`
-  with `(defdata Box (B (fn [int] int)) (E))`, and the caller writes
-  `(match (mk cl) (B h) (h 1) (E) 0)`. The returned `Box` is not a fresh
-  closure sum, because its closure is the caller's, so the match drops
-  nothing. Each call leaks the box (32 B) and the caller's env (24 B): 2800 B
-  in 100 allocations. The generic field
-  `(defdata Box [A] (B (fn [A] A)) ..)` behaves the same.
-- **A closure taken out by a one-arm `match` and let-bound.**
-  `(let [p (Hd 3 f) g (match p (Hd _ h) h)] (g 1))`. The caller's closure is
-  freed, but the arm hands the binder out of the match, so the stack-box rule
-  (`sum_local_only_matched`) answers no. The box is malloc'd and nothing frees
-  it: 1600 B in 50 allocations (the box, and the struct copy the match makes).
+- **A join that mixes a handed-out binder with a fresh box.**
+  `(let [p (Hd 3 f) g (if c (match p (Hd _ h) h (Hn) f) f2)] (g 1))`. `p`'s
+  box is on the stack now, but `g` does not own the `f2` arm's box, because
+  `fn_join_leaves_fresh` refuses the `h` leaf. 800 B in 25 allocations.
+- **The holder handed further out.** A function that returns its sum local
+  `(let [cl (fn ...) o (mk cl)] o)`, matched by its caller. The box and the
+  env both leak: 1120 B in 40 allocations.
 
 ## Fix directions
 
-- Returned holder: mark the poly-to-fat box as the holder's own. Its NULL drop
-  header already frees only the box, so the caller's match drops the box and
-  leaves the env to the caller. The returned `Box` then counts as a fresh
-  closure sum for its box alone.
-- One-arm match: treat an arm that yields its binder as handing the box to the
-  let binding (an alias, as `esc_alias_field_read` does for `(.h p)`). Then the
-  stack rule asks whether that binding is only invoked.
+- Mixed join: a leaf that is a binder of a match on a sum local whose box is
+  a stack box (keep header) is safe to drop through. Teach
+  `fn_join_leaves_fresh` that leaf, and stop the CPS path, where such a box
+  is malloc'd and reaped, from reaping it twice.
+- Handed further: needs the same adoption, done by the function that returns
+  the holder.

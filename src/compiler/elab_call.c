@@ -4511,6 +4511,39 @@ static Expr *elab_call_head_expr_inner(Elab *e, const Form *call, Expr *head_exp
      * callee that only hands it back, the result invoked on the spot.  The
      * box is dead once this call returns, so it may live on the stack. */
     mark_invoked_passthrough_boxes_stack(head_expr);
+    /* closure-arg-captured-by-factory-result-kept: `((mk (fn ...)) 10)` -- a
+     * fresh lambda handed to a factory whose result only captures it
+     * (fresh_closure_captured_params) is dead once the head temp is.  Hoist
+     * it into a `let` around the head's, as hoist_borrowed_closure_args does
+     * for a borrowed factory result, so its own scope exit frees it. */
+    HoistList fhl = { NULL, 0, 0 };
+    {
+        Expr *hc = head_expr;
+        while (hc && hc->kind == EX_ASCRIBE) hc = hc->as.ascribe_.inner;
+        Binding *ffb = (hc && hc->kind == EX_CALL && !hc->as.call_.fn_expr &&
+                        !hc->as.call_.ctor && !hc->as.call_.is_poly_call)
+                           ? hc->as.call_.fn_binding : NULL;
+        uint32_t mask = (ffb && ffb->returns_fresh_closure)
+                            ? ffb->fresh_closure_captured_params : 0;
+        for (uint32_t j = 0; mask && j < hc->as.call_.n_args && j < 32; j++) {
+            if (!(mask & (1u << j))) continue;
+            Expr **s2 = &hc->as.call_.args[j];
+            for (int g = 0; *s2 && g < 8; g++) {
+                Expr *x = *s2;
+                if (x->kind == EX_ASCRIBE) s2 = &x->as.ascribe_.inner;
+                else if (x->kind == EX_POLY_WRAP) s2 = &x->as.poly_wrap_.inner;
+                else if (x->kind == EX_FN_TO_FAT) s2 = &x->as.fn_to_fat_.inner;
+                else if (x->kind == EX_POLY_TO_FAT) s2 = &x->as.poly_to_fat_.inner;
+                else break;
+            }
+            const Expr *x = *s2;
+            if (!(x && x->kind == EX_CLOSURE && x->as.closure_.closure &&
+                  x->as.closure_.closure->n_captures > 0))
+                continue;
+            Binding *ib = hoist_fresh_closure(e, s2, call->span, &fhl);
+            ib->closure_dies_with_fn = ffb;
+        }
+    }
     tmp_b->closure_head_init = head_expr;
     LetBinding *let_bs = (LetBinding *)arena_alloc(e->arena, sizeof(LetBinding));
     let_bs->binding = tmp_b;
@@ -4520,6 +4553,13 @@ static Expr *elab_call_head_expr_inner(Elab *e, const Form *call, Expr *head_exp
     let_expr->as.let_.bindings = let_bs;
     let_expr->as.let_.n = 1;
     let_expr->as.let_.body = call_expr;
+    if (fhl.n > 0) {
+        Expr *outer = expr_new(e->arena, EX_LET, call_expr->type, call->span);
+        outer->as.let_.bindings = fhl.v;
+        outer->as.let_.n = fhl.n;
+        outer->as.let_.body = let_expr;
+        return outer;
+    }
     return let_expr;
 }
 
@@ -4675,6 +4715,7 @@ static bool param_only_in_result_ctor(const Expr *x, const Binding *p, int depth
  * sum local `lb` the scrutinee of such a match? */
 bool sum_wrapped_arms_only_invoke(const MatchArm *arms, uint32_t n_arms);
 bool sum_local_only_matched(const Expr *x, const Binding *lb);
+bool sum_local_match_hands_binder(const Expr *m, const Binding *lb);
 
 static void mark_sum_wrapped_init_stack(Expr *s);
 static Expr *sum_ctor_arg_box(Expr *a);
@@ -4700,7 +4741,7 @@ void mark_sum_wrapped_boxes_stack(Expr *scrutinee, const MatchArm *arms,
  * whose arms only invoke what they bind (sum_local_only_matched), nothing
  * holds the box once the let is done, as for the scrutinee written in place. */
 void mark_sum_local_boxes_stack(Expr *init, const Expr *body, const Binding *lb,
-                                Expr *const *later_inits, uint32_t n_later) {
+                                const LetBinding *later, uint32_t n_later) {
     Expr *s = init;
     while (s && s->kind == EX_ASCRIBE) s = s->as.ascribe_.inner;
     if (!s || !lb || !body || s->kind != EX_CALL || s->as.call_.dict_arg || lb->is_mut)
@@ -4713,8 +4754,20 @@ void mark_sum_local_boxes_stack(Expr *init, const Expr *body, const Binding *lb,
             any_box = true;
     if (!any_box) return;
     if (!sum_local_only_matched(body, lb)) return;
-    for (uint32_t k = 0; k < n_later; k++)
-        if (later_inits[k] && !sum_local_only_matched(later_inits[k], lb)) return;
+    for (uint32_t k = 0; k < n_later; k++) {
+        const Expr *li = later[k].init;
+        if (!li || sum_local_only_matched(li, lb)) continue;
+        /* fn-param-boxed-into-returned-holder-kept: `(let [p (Hd 3 f)
+         * g (match p (Hd _ h) h (Hn) f)] (g 1))` -- the match hands the box
+         * to `g`, which holds it no longer than the let when it is only
+         * invoked, here and in the bindings after it. */
+        const Binding *gb = later[k].binding;
+        if (!gb || gb->is_mut || gb->type.kind != TY_FN ||
+            !sum_local_match_hands_binder(li, lb) || closure_binding_escapes(body, gb))
+            return;
+        for (uint32_t j = k + 1; j < n_later; j++)
+            if (later[j].init && closure_binding_escapes(later[j].init, gb)) return;
+    }
     mark_sum_wrapped_init_stack(s);
 }
 

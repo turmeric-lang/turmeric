@@ -1663,9 +1663,57 @@ static bool fnfield_mark_field_boxes_visit(const Expr *x, void *ud) {
     return cps_visit_children(x, fnfield_mark_field_boxes_visit, ud);
 }
 
+/* fn-param-boxed-into-returned-holder-kept (a lambda written at a sum factory
+ * call): name the re-pack box a TAIL constructor of a by-value sum writes over
+ * a closure parameter, `(defn mk [f] (B f))`, as fnfield_mark_field_boxes_visit
+ * does for a struct, so a caller that minted a lambda's env for `f` can hand
+ * it to the box (__tur_polybox_adopt).  The named header frees the box alone,
+ * exactly as the NULL one it replaces. */
+static void sum_mark_tail_repack_boxes(Expr *t, int depth) {
+    while (t && t->kind == EX_ASCRIBE) t = t->as.ascribe_.inner;
+    if (!t || depth > 64) return;
+    switch (t->kind) {
+        case EX_DO:
+            if (t->as.do_.n > 0)
+                sum_mark_tail_repack_boxes(t->as.do_.items[t->as.do_.n - 1], depth + 1);
+            return;
+        case EX_LET:
+        case EX_LETREC:
+            sum_mark_tail_repack_boxes(t->as.let_.body, depth + 1);
+            return;
+        case EX_IF:
+            sum_mark_tail_repack_boxes(t->as.if_.then_, depth + 1);
+            sum_mark_tail_repack_boxes(t->as.if_.else_or_null, depth + 1);
+            return;
+        case EX_MATCH:
+            for (uint32_t i = 0; i < t->as.match_.n_arms; i++)
+                sum_mark_tail_repack_boxes(t->as.match_.arms[i].body, depth + 1);
+            return;
+        case EX_CALL: {
+            const CtorDef *c = t->as.call_.ctor;
+            const AdtDef *ad = c ? c->adt : NULL;
+            if (!ad || ad->is_heap || ad->is_opaque || ad->n_ctors < 2) return;
+            for (uint32_t k = 0; k < t->as.call_.n_args; k++) {
+                Expr *a = t->as.call_.args[k];
+                while (a && a->kind == EX_ASCRIBE) a = a->as.ascribe_.inner;
+                if (!a || a->kind != EX_POLY_TO_FAT || a->as.poly_to_fat_.stack_ok) continue;
+                const Expr *in = a->as.poly_to_fat_.inner;
+                while (in && in->kind == EX_ASCRIBE) in = in->as.ascribe_.inner;
+                if (in && in->kind == EX_VAR && in->as.var.binding &&
+                    in->as.var.binding->is_param)
+                    a->as.poly_to_fat_.field_sink = true;
+            }
+            return;
+        }
+        default:
+            return;
+    }
+}
+
 void elab_stamp_fnfield_freshness(Elab *e, Binding *b, Binding **params,
                                   uint32_t n_params, const Expr *body) {
     if (!b) return;
+    if (body && !expr_subtree_has_inline_c(body)) sum_mark_tail_repack_boxes((Expr *)body, 0);
     b->returns_fresh_fnfield = false;
     b->fresh_fnfield_via_param_mask = 0;
     b->fnfield_ret_param_mask = 0;
@@ -5695,12 +5743,7 @@ Expr *elab_let(Elab *e, const Form *call) {
              * (Some h) (h 10) (None) 0))` -- dead when the let ends if the
              * local is only ever matched by arms that only invoke what they
              * bind. */
-            if (n_binds - r - 1 <= 16) {
-                Expr *later[16];
-                uint32_t nl = 0;
-                for (uint32_t k = r + 1; k < n_binds; k++) later[nl++] = binds[k].init;
-                mark_sum_local_boxes_stack(init, body, lb, later, nl);
-            }
+            mark_sum_local_boxes_stack(init, body, lb, binds + r + 1, n_binds - r - 1);
         }
 
         /* EXG4-1/EXG4-4: ownership transfer through let-tail position.

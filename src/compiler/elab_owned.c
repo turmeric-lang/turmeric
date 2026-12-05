@@ -1014,6 +1014,7 @@ static void ov_rb_site_add(const Binding *g, Expr *arg, const Binding *fb) {
 }
 static const AdtDef *ov_csum_def(const Type *t);
 static bool ov_csum_fresh(const Expr *x, int d);
+static bool g_ov_csum_param_box_fresh;   /* (below, ov_csum_param_box) */
 static bool ov_ds_take_call(const Expr *c);
 static bool ov_csum_exit_ok(const Type *t);
 static bool ov_struct_csum_exit_ok(const AdtDef *def);
@@ -5984,8 +5985,12 @@ static void owned_vec_infer_masks_body(Binding *b, Binding *const *params, uint3
     else if (ov_glued_sum_one_box(rt) && !ov_has_return_visit(body, NULL))
         b->owned_returns_fresh_sum = ov_sum_fresh(body, 0);
     /* P7: a function that builds the carrier sum it returns. */
-    else if (ov_csum_def(rt) && ov_rets_sum_fresh(body, false))
+    else if (ov_csum_def(rt) && ov_rets_sum_fresh(body, false)) {
+        bool spb = g_ov_csum_param_box_fresh;
+        g_ov_csum_param_box_fresh = true;
         b->owned_returns_fresh_sum = ov_csum_fresh(body, 0);
+        g_ov_csum_param_box_fresh = spb;
+    }
     /* P7: ...or the deep sum: a greatest fixed point, so a builder that
      * recurses -- `(Cons (vec-new) (build (- n 1)))` -- takes its own calls
      * for fresh. */
@@ -6318,6 +6323,10 @@ static const char *ov_call_shares_global(const Expr *x, int depth) {
         return "it is bound to the result of a call that may hand back a global's value, "
                "which the global still owns";
     uint32_t pm = fb->owned_returns_param_may & ~fb->own_param_mask;
+    /* (a carrier sum it builds fresh on every path holds no argument as it
+     * was handed: a closure parameter goes in through a box of its own --
+     * ov_csum_param_box) */
+    if (fb->owned_returns_fresh_sum && ov_csum_def(&x->type)) pm = 0;
     bool rb_owner = false;
     for (uint32_t i = 0; i < x->as.call_.n_args && i < 32; i++) {
         if (!(pm & (1u << i)) || ov_rg_arg_fresh(x->as.call_.args[i], 0)) continue;
@@ -7831,7 +7840,13 @@ bool elab_owned_check_own_args(Elab *e, Expr *call_expr, const Binding *fb) {
             if (!vb) continue;
             /* A copy value -- an `int` element read pushed into a (Vec int),
              * an `int` global -- holds nothing a part could be taken from. */
-            if (!type_is_move(a->type) && a->type.kind != TY_FN) continue;
+            /* ...but a fn parameter is a closure even where the argument
+             * reads as a `ptr<void>` word (a carrier param, flagged
+             * is_poly_fn, or a fn param handed to a carrier slot): handing
+             * it on is a consumption, which a lambda capturing it may not
+             * repeat (elab_owned_check_capture_moves). */
+            bool fn_param = vb->is_param && (vb->is_poly_fn || vb->type.kind == TY_FN);
+            if (!type_is_move(a->type) && a->type.kind != TY_FN && !fn_param) continue;
             if (vb->is_global) {
                 if (vb->source_fn_def && !vb->is_mut) continue;
                 nwhy = "it is a global, which keeps it";
@@ -7840,6 +7855,8 @@ bool elab_owned_check_own_args(Elab *e, Expr *call_expr, const Binding *fb) {
                     nwhy = "it is a parameter, which the caller still owns";
                 else {
                     OV_CONSUMED(vb);
+                    /* (where a capturing lambda's refusal points) */
+                    if (span_is_unknown(vb->moved_at)) vb->moved_at = a->span;
                     continue;
                 }
             } else {
@@ -20690,9 +20707,28 @@ static bool ov_csum_arg_fresh(const Expr *a, const Expr *lt) {
     return ov_fresh(a, 0);
 }
 
+/* fn-param-boxed-into-returned-holder-kept: while a carrier-sum function's
+ * freshness is stamped (owned_returns_fresh_sum), a constructor argument that
+ * re-packs one of its own closure parameters, `(defn mk [f] (B f))`, is a
+ * fresh value too.  EX_POLY_TO_FAT mints a heap { shim, fn, env } box there
+ * whose drop frees the box alone -- the env stays the caller's, unless the
+ * caller hands a lambda written at the call over to it (__tur_polybox_adopt)
+ * or the parameter is consumed (owns_env) -- so a place that frees it frees
+ * nothing another owner frees.  Not a stack box. */
+static bool ov_csum_param_box(const Expr *a) {
+    while (a && a->kind == EX_ASCRIBE) a = a->as.ascribe_.inner;
+    if (!a || a->kind != EX_POLY_TO_FAT || a->as.poly_to_fat_.stack_ok) return false;
+    const Expr *in = a->as.poly_to_fat_.inner;
+    while (in && in->kind == EX_ASCRIBE) in = in->as.ascribe_.inner;
+    const Binding *p = (in && in->kind == EX_VAR) ? in->as.var.binding : NULL;
+    return p && p->is_param && !p->is_mut && !p->is_global &&
+           (p->is_poly_fn || p->type.kind == TY_FN);
+}
+
 /* ...a fresh closure: a lambda written here, a named function (each use
  * mints its own handle), or a call that returns a new one. */
 static bool ov_csum_arg_fresh_fn(const Expr *a, const Expr *lt) {
+    if (g_ov_csum_param_box_fresh && !lt && ov_csum_param_box(a)) return true;
     return ov_fresh_fn(ov_csum_arg_value(a, lt), 0);
 }
 

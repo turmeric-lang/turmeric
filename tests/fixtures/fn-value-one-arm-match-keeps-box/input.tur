@@ -19,8 +19,9 @@
 (defn one-arm-kept [f : (fn [int] int)] : int
   (let [p (Hd 3 f)
         g (match p (Hd _ h) h)]
-    (set! keep (Some g))
-    (g 2)))
+    (let [r (g 2)]
+      (set! keep (Some g))
+      r)))
 ;; the binder stored, the holder returned, the holder stored whole, and the
 ;; binder called through a lambda
 (defn binder-kept [f : (fn [int] int)] : int

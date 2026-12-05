@@ -24,6 +24,14 @@
     (twice (fn [x : int] : int (do (vec-push! fs g) x)))
     (vec-len fs)))
 
+;; ...and a parameter handed to a callee that consumes it (`stash` keeps its
+;; argument in a global): the same hand-over, one call further down.
+(defn stash [f : (fn [int] int)] : int
+  (do (set! handler f) 0))
+
+(defn stash-param [s : (fn [int] int)] : int
+  (twice (fn [x : int] : int (+ x (stash s)))))
+
 ;; Fine: what the lambda builds, and its own parameter.
 (defn push-fresh [] : int
   (let [outer (:: (vec-new) (Vec (Vec int)))]
@@ -34,5 +42,6 @@
   (println (push-local))
   (println (store-param (fn [y : int] : int (+ y 1))))
   (println (push-closure 2))
+  (println (stash-param (fn [y : int] : int (+ y 3))))
   (println (push-fresh))
   0)

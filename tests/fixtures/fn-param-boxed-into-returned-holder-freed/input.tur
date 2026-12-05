@@ -1,0 +1,69 @@
+;; fn-param-boxed-into-returned-holder-kept: a closure parameter boxed into a
+;; sum and handed on.  Each shape runs 50 times with a capturing closure, so a
+;; box or env kept per call shows up in the leak check.
+;;
+;; - one-arm / lit-arm: the box `(Hd 3 f)` takes is handed out of a match to
+;;   `g`, which is only invoked -- the box lives on the stack, and `f` is not
+;;   kept, so the caller frees its closure.
+;; - returned / tails / generic / two / dk: `mk` only re-packs its parameter
+;;   into the sum it returns.  The caller's sum local (or match scrutinee)
+;;   frees that box, and keeps its own closure only as long as the sum.
+
+(defdata Hold (Hd int (fn [int] int)) (Hn))
+(defdata Box (B (fn [int] int)) (E))
+(defdata GBox [A] (GB (fn [A] A)) (GE))
+
+(defn one-arm [f : (fn [int] int)] : int
+  (let [p (Hd 3 f)
+        g (match p (Hd _ h) h (Hn) f)]
+    (g 1)))
+
+(defn lit-arm [f : (fn [int] int)] : int
+  (let [p (Hd 3 f)
+        g (match p (Hd _ h) h (Hn) (fn [x : int] : int x))]
+    (g 2)))
+
+(defn mk [f : (fn [int] int)] : Box (B f))
+
+(defn mk-n [f : (fn [int] int) n : int] : Box
+  (if (> n 0) (B f) (E)))
+
+(defn mk-g [f : (fn [int] int)] : (GBox int) (GB f))
+
+(defn apply-it [g : (fn [int] int) x : int] : int (g x))
+
+(defn returned [cl : (fn [int] int)] : int
+  (match (mk cl) (B h) (h 1) (E) 0))
+
+(defn tails [k : int n : int] : int
+  (let [cl (fn [x : int] : int (+ x k))]
+    (let [o (mk-n cl n)]
+      (match o (B h) (+ (h 1) (h 2)) (E) -1))))
+
+(defn generic [k : int] : int
+  (let [cl (fn [x : int] : int (+ x k))
+        o  (mk-g cl)]
+    (match o (GB h) (h 5) (GE) 0)))
+
+(defn two [k : int] : int
+  (let [cl (fn [x : int] : int (+ x k))
+        o  (mk cl)
+        p  (mk cl)]
+    (+ (match o (B h) (apply-it h 1) (E) 0)
+       (match p (B h) (h 2) (E) 0))))
+
+(defn dk [k : int ff : (fn [int] int)] : int
+  (let [cl (fn [x : int] : int (+ x k))
+        o  (mk cl)]
+    (+ (ff 1) (match o (B h) (h 1) (E) 0))))
+
+(defn run [i : int acc : int] : int
+  (if (= i 50) acc
+    (let [k  i
+          cl (fn [x : int] : int (+ x k))
+          r  (+ (one-arm cl) (lit-arm cl) (returned cl) (tails i (mod i 3))
+                (generic i) (two i) (dk i (fn [x : int] : int (* x 2))))]
+      (run (+ i 1) (+ acc r)))))
+
+(defn main [] : int
+  (do (println (run 0 0)) 0))

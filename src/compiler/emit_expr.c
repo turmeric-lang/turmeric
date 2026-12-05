@@ -5298,6 +5298,116 @@ static bool sum_payload_fn_box(const Expr *a) {
            a->as.fn_to_fat_.inner && a->as.fn_to_fat_.inner->kind != EX_CLOSURE;
 }
 
+/* fn-param-boxed-into-returned-holder-kept: the payload a constructor argument
+ * re-packs from a parameter, `(B f)` in `(defn mk [f] (B f))`: a fresh
+ * { shim, fn, env } box only the sum holds.  Its header frees the box alone
+ * (NULL, or the field-sink glue that does the same), leaving the env to
+ * whoever passed it -- or, for a consumed parameter's box (owns_env), the
+ * env the caller handed over with it.  Not a stack box: in a DK body that one
+ * is the entry reaper's. */
+static bool sum_payload_param_repack(const Expr *a) {
+    while (a && a->kind == EX_ASCRIBE) a = a->as.ascribe_.inner;
+    if (!a || a->kind != EX_POLY_TO_FAT || a->as.poly_to_fat_.stack_ok) return false;
+    const Expr *in = a->as.poly_to_fat_.inner;
+    while (in && in->kind == EX_ASCRIBE) in = in->as.ascribe_.inner;
+    return in && in->kind == EX_VAR && in->as.var.binding && in->as.var.binding->is_param;
+}
+
+/* ...and a wrapper function whose whole body is that constructor over its one
+ * parameter: its result's payload is the box, whatever the caller passed. */
+static bool call_repacks_sole_arg(const Expr *call) {
+    if (!call_wraps_sole_arg_in_ctor(call) || call->as.call_.ctor) return false;
+    const Binding *fb = call->as.call_.fn_binding;
+    if (fb && fb->source_binding) fb = fb->source_binding;
+    const FnDef *fd = fb ? fb->source_fn_def : NULL;
+    const Expr *body = fd ? fd->body : NULL;
+    while (body && body->kind == EX_ASCRIBE) body = body->as.ascribe_.inner;
+    return body && body->kind == EX_CALL && body->as.call_.n_args == 1 &&
+           sum_payload_param_repack(body->as.call_.args[0]);
+}
+
+/* fn-param-boxed-into-returned-holder-kept (a lambda written at a sum factory
+ * call): does the callee keep closure parameter `p` nowhere but the re-pack
+ * boxes its TAIL constructors of a by-value sum write over it -- `(defn mk [f]
+ * (B f))`, `(if (> n 0) (B f) (E))`?  Every mention of `p` is such a
+ * constructor argument (one per path), no nested lambda captures it, and the
+ * body cannot suspend, has no inline C and no early exit. */
+typedef struct { const Binding *p; uint32_t n; bool bad; } SumRepackUseUd;
+static bool sum_repack_use_visit(const Expr *x, void *ud) {
+    SumRepackUseUd *u = (SumRepackUseUd *)ud;
+    if (x->kind == EX_VAR && x->as.var.binding == u->p) u->n++;
+    if (x->kind == EX_CLOSURE) {
+        const struct Closure *c = x->as.closure_.closure;
+        for (uint32_t k = 0; c && k < c->n_captures; k++)
+            if (c->captures[k] == u->p) u->bad = true;
+    }
+    if (x->kind == EX_FN_DEF || x->kind == EX_GEN) u->bad = true;
+    return u->bad || cps_visit_children(x, sum_repack_use_visit, ud);
+}
+static uint32_t sum_tail_repacks_of(const Expr *t, const Binding *p, int depth) {
+    while (t && t->kind == EX_ASCRIBE) t = t->as.ascribe_.inner;
+    if (!t || depth > 64) return 0;
+    switch (t->kind) {
+        case EX_DO:
+            return t->as.do_.n ? sum_tail_repacks_of(t->as.do_.items[t->as.do_.n - 1], p,
+                                                     depth + 1) : 0;
+        case EX_LET:
+        case EX_LETREC:
+            return sum_tail_repacks_of(t->as.let_.body, p, depth + 1);
+        case EX_IF:
+            return sum_tail_repacks_of(t->as.if_.then_, p, depth + 1) +
+                   sum_tail_repacks_of(t->as.if_.else_or_null, p, depth + 1);
+        case EX_MATCH: {
+            uint32_t n = 0;
+            for (uint32_t i = 0; i < t->as.match_.n_arms; i++)
+                n += sum_tail_repacks_of(t->as.match_.arms[i].body, p, depth + 1);
+            return n;
+        }
+        case EX_CALL: {
+            const CtorDef *c = t->as.call_.ctor;
+            const AdtDef *ad = c ? c->adt : NULL;
+            if (!ad || ad->is_heap || ad->is_opaque || ad->n_ctors < 2) return 0;
+            uint32_t n = 0;
+            for (uint32_t k = 0; k < t->as.call_.n_args; k++) {
+                const Expr *a = t->as.call_.args[k];
+                while (a && a->kind == EX_ASCRIBE) a = a->as.ascribe_.inner;
+                if (!a || a->kind != EX_POLY_TO_FAT || !a->as.poly_to_fat_.field_sink ||
+                    a->as.poly_to_fat_.stack_ok)
+                    continue;
+                const Expr *in = a->as.poly_to_fat_.inner;
+                while (in && in->kind == EX_ASCRIBE) in = in->as.ascribe_.inner;
+                if (in && in->kind == EX_VAR && in->as.var.binding == p) n++;
+            }
+            /* `(P f f)`: two boxes over one env -- both would adopt it. */
+            return n > 1 ? 0 : n;
+        }
+        default:
+            return 0;
+    }
+}
+static bool sum_call_takes_closure_arg(const Expr *c, uint32_t i) {
+    while (c && c->kind == EX_ASCRIBE) c = c->as.ascribe_.inner;
+    if (!c || c->kind != EX_CALL || c->as.call_.ctor || c->as.call_.fn_expr ||
+        c->as.call_.dict_arg || c->as.call_.is_poly_call || i >= 32 ||
+        i >= c->as.call_.n_args || !call_dispatch_is_static(c))
+        return false;
+    const Binding *fb = c->as.call_.fn_binding;
+    if (!fb || !fb->is_global || fb->body_is_inline_c || fb->type.kind != TY_FN ||
+        fb->type.as.fn.is_variadic)
+        return false;
+    if (g_opt_owned_containers && (fb->own_param_mask & (1u << i))) return false;
+    const FnDef *fd = fb->source_fn_def;
+    if (!fd || !fd->body || !fd->params || fd->n_params != c->as.call_.n_args) return false;
+    const Binding *p = fd->params[i];
+    if (!p || p->is_fat || !p->is_poly_fn || p->is_mut) return false;
+    if (!fndef_cannot_suspend(fd) || expr_subtree_has_inline_c(fd->body) ||
+        expr_contains_return_or_throw(fd->body))
+        return false;
+    SumRepackUseUd u = { p, 0, false };
+    (void)sum_repack_use_visit(fd->body, &u);
+    return !u.bad && u.n > 0 && u.n == sum_tail_repacks_of(fd->body, p, 0);
+}
+
 /* A fn-value join as the payload, `(Some (if c f (fn ...)))`, whose every
  * value the join owns (sum_payload_join_owned). */
 static bool sum_payload_join_ok(const Expr *a) {
@@ -5345,7 +5455,8 @@ static bool sum_tail_builds_fresh_closure(const Expr *x, int depth) {
                     if (!a) return false;
                     if ((a->type.kind == TY_FN || x->as.call_.args[k]->type.kind == TY_FN) &&
                         !sum_payload_closure_literal_ok(a) && !sum_payload_join_ok(a) &&
-                        !sum_payload_fn_box(x->as.call_.args[k]))
+                        !sum_payload_fn_box(x->as.call_.args[k]) &&
+                        !sum_payload_param_repack(x->as.call_.args[k]))
                         return false;
                 }
                 return true;
@@ -5406,6 +5517,9 @@ static bool let_binding_sum_closure_freeable(EmitCtx *ctx, const Expr *e,
     if (!call_wraps_sole_arg_in_ctor(init)) {
         if (!init || init->kind != EX_CALL || !sum_tail_builds_fresh_closure(init, 0))
             return false;
+    } else if (call_repacks_sole_arg(init)) {
+        /* fn-param-boxed-into-returned-holder-kept: the payload is the
+         * wrapper's own re-pack box, not what the caller passed. */
     } else {
         const Expr *a = peel_sum_payload_arg(init->as.call_.args[0]);
         if (!sum_payload_arg_freeable(a) && !sum_payload_sibling_closure(e, i, a) &&
@@ -8733,10 +8847,28 @@ static void adopt_pending_drain(EmitCtx *ctx, Buf *body, uint32_t mark, const Ex
                                 const char *tmp, const char *ret_ct) {
     const AdtDef *def = (ctx->n_adopt_pending > mark)
         ? adopt_result_struct(ctx, e, ret_ct) : NULL;
+    /* fn-param-boxed-into-returned-holder-kept: a by-value sum
+     * (sum_call_takes_closure_arg) -- offer the env to the closure field of
+     * whichever constructor the value is; tag-dispatched, as its drop is. */
+    bool sum_ok = false;
+    if (!def && ctx->n_adopt_pending > mark && tmp && ret_ct && !strchr(ret_ct, '*')) {
+        Type t = emit_resolve_type(ctx, e->type);
+        const char *want = emit_type_c_name(ctx, t);
+        sum_ok = want && strcmp(want, ret_ct) == 0 &&
+                 sum_closure_payload_walk(ctx, NULL, NULL, e->type, false);
+    }
     while (ctx->n_adopt_pending > mark) {
         --ctx->n_adopt_pending;
         char *env = ctx->adopt_pending[ctx->n_adopt_pending];
-        if (def && tmp && ctx->adopt_pending_call[ctx->n_adopt_pending] == e) {
+        if (sum_ok && ctx->adopt_pending_call[ctx->n_adopt_pending] == e) {
+            Buf post; buf_init(&post);
+            buf_printf(&post, "), (void *)(%s));", env);
+            buf_putc(&post, '\0');
+            (void)sum_closure_payload_walk_fmt(ctx, body, tmp, e->type, true,
+                                               "__tur_polybox_adopt((int64_t)(intptr_t)(",
+                                               post.data);
+            buf_free(&post);
+        } else if (def && tmp && ctx->adopt_pending_call[ctx->n_adopt_pending] == e) {
             const CtorDef *ctor = def->ctors[0];
             for (uint32_t fi = 0; fi < ctor->n_fields; fi++) {
                 if (ctor->fields[fi].kind != TY_FN || !ctor->fields[fi].full_type ||
@@ -16279,7 +16411,8 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                     else if (ca && ca->kind == EX_CLOSURE && ca->as.closure_.closure &&
                              ca->as.closure_.closure->n_captures > 0 &&
                              (!reresolved_callee || reresolved_callee->binding == fn_binding) &&
-                             elab_call_result_takes_closure_arg(e, i) &&
+                             (elab_call_result_takes_closure_arg(e, i) ||
+                              sum_call_takes_closure_arg(e, i)) &&
                              ensure_polybox(ctx))
                         adopt_pending_push(ctx, clo_env_tmp, e);
                     free(clo_env_tmp);

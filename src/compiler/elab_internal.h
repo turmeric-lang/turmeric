@@ -3239,8 +3239,9 @@ void mark_sum_wrapped_boxes_stack(Expr *scrutinee, const struct MatchArm *arms,
                                   uint32_t n_arms);
 /* The same for a let-bound sum local `lb` over `init` that is only ever a
  * match scrutinee whose arms only invoke their binders (in `body` and the
- * later bindings' inits). */
+ * later bindings' inits), or hand one to a later binding that is only
+ * invoked. */
 void mark_sum_local_boxes_stack(Expr *init, const Expr *body, const Binding *lb,
-                                Expr *const *later_inits, uint32_t n_later);
+                                const LetBinding *later, uint32_t n_later);
 
 #endif

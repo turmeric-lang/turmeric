@@ -15142,12 +15142,22 @@ Expr *elab_defn(Elab *e, const Form *call) {
             uint32_t _pmask = 0;
             for (uint8_t _ci = 0; _ok && _ci < _c->n_captures; _ci++) {
                 const Binding *_cb = _c->captures[_ci];
-                if (_cb && fn_result_kind_is_scalar_copy(_cb->type.kind)) continue;
+                /* ...a carrier fn parameter included: it is typed `ptr<void>`
+                 * (so it would pass as a scalar below) and flagged
+                 * is_poly_fn, and the env holds its {env, fn} pair without
+                 * owning it, exactly as it holds a fat one. */
+                bool _carrier_fn = _cb && _cb->is_poly_fn;
+                if (_cb && !_carrier_fn && fn_result_kind_is_scalar_copy(_cb->type.kind)) continue;
                 bool _param = false;
-                if (_cb && _bare == _fc && _cb->type.kind == TY_FN)
+                /* ...and only when the lambda does nothing with it but
+                 * invoke it: a lambda that stores it (`(set! keep f)`) or
+                 * hands it on keeps it past its own env, so it does not
+                 * die with the result. */
+                if (_cb && _bare == _fc && (_cb->type.kind == TY_FN || _carrier_fn) &&
+                    _c->fn->body && !closure_binding_escapes(_c->fn->body, _cb))
                     for (uint32_t _pi = 0; _pi < n_params && _pi < 32; _pi++)
                         if (params[_pi] == _cb) { _param = true; _pmask |= 1u << _pi; break; }
-                if (!_param) _ok = false;
+                if (!_param && !_carrier_fn) _ok = false;
             }
             if (!_ok && _box_only) {
                 /* The wider rule: fresh, but no closure parameter is said to

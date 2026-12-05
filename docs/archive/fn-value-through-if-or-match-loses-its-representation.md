@@ -72,7 +72,8 @@
 >   The bare parameter stored in a struct was fixed on `main`
 >   ([let-bound-closure-shared-with-fnfield-struct-leaks](let-bound-closure-shared-with-fnfield-struct-leaks.md)).
 >   The same happens when the callee hands the closure back in a result
->   ([closure-arg-captured-by-factory-result-kept](../reported/closure-arg-captured-by-factory-result-kept.md)).
+>   ([closure-arg-captured-by-factory-result-kept](closure-arg-captured-by-factory-result-kept.md),
+>   resolved 2026-12-05).
 >   A closure factory that captures the parameter does the same on `main`.
 > - A function returning `(Some <fn value>)` leaks the payload, lambda or join
 >   alike

@@ -3927,6 +3927,19 @@ R1's own rule; any other local moved in (using it again is
        were TUR-E0722, now run; none leak-checked: they leak by design;
        the interpreter prints the same), `errors/owned-global-leak-not-owner`
        (both engines).
+     - **A sum a factory builds over its closure parameter** (2026-12-05).
+       `(defn mk [f : (fn [int] int)] : Box (B f))` returns a fresh sum: the
+       constructor's argument is a heap `{ shim, fn, env }` re-pack box
+       minted there, whose drop frees the box alone (the env stays the
+       caller's, or becomes the box's when the caller hands over a lambda
+       written at the call -- `__tur_polybox_adopt`). So while a carrier
+       sum function's freshness is stamped, a non-stack re-pack of one of
+       its own closure parameters counts as fresh (`ov_csum_param_box`),
+       and a local bound to a call of such a function hands back none of
+       its arguments. `(set! g (mk (fn ..)))`, a setter `(set! g (mk f))`,
+       a sum local of `(mk ..)` set into a global, and `(vec-push! v (mk
+       cl))` were TUR-E0719 and now pass. Fixture
+       `fn-param-sum-factory-into-owner` (both engines, flag on or off).
 
      - **Found and fixed on the way** (base language, 2026-12-05).
        - A use-after-free from round 121's closure-sum drop: a `let` local
