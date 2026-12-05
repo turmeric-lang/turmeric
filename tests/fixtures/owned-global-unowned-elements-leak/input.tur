@@ -1,0 +1,80 @@
+;; owned-containers-plan P7: a `^mut` global of a container whose elements
+;; own something no container frees yet -- `(Vec Ch)` of a recursive
+;; closure sum, `(Vec (Option P))` of a struct holding a closure -- or of a
+;; struct, a sum or an Option holding one beside closures and plain values,
+;; was TUR-E0722 on a `set!`.  Nothing frees a container of such a type (a
+;; local of one is not dropped either), so the global is no place: its
+;; `set!` frees nothing, and what it lets go of leaks, never freed twice.
+;; R1 still holds at the closures beside the container (fixture
+;; errors/owned-global-closure-leak-not-owned).  (Not leak-checked: it leaks
+;; by design.)
+
+(defdata Ch (Link (fn [int] int) Ch) (End))
+(defstruct P [f : (fn [int] int) n : int])
+(defstruct Reg [chains : (Vec Ch) slots : (Vec (Option P)) on : (fn [int] int) n : int])
+(defdata Mode (Busy (Vec Ch)) (Idle))
+
+(def keep-me : (fn [int] int) (fn [x : int] : int (+ x 100)))
+(def ^mut chains : (Vec Ch) (vec-new))
+(def ^mut slots : (Vec (Option P)) (vec-new))
+(def ^mut maybe : (Option (Vec Ch)) None)
+(def ^mut reg : Reg (Reg (vec-new) (vec-new) keep-me 0))
+(def ^mut mode : Mode (Idle))
+
+(defn sum-ch [^borrow c : Ch x : int] : int
+  (match c
+    (Link f t) (+ (f x) (sum-ch t x))
+    (End)      0))
+
+;; locals pushed under the globals, then their scopes end
+(defn fill [k : int] : nil
+  (let [c (Link (fn [x : int] : int (+ x k)) (End))]
+    (vec-push! chains c))
+  (let [p (P (fn [x : int] : int (* x k)) k)]
+    (vec-push! slots (Some p))))
+
+;; a local container stored whole
+(defn rebuild [] : nil
+  (let [v (vec-new)
+        c (Link (fn [x : int] : int (- x 1)) (End))]
+    (vec-push! v c)
+    (set! chains v)))
+
+(defn main [] : int
+  (fill 3)
+  (fill 4)
+  (println (sum-ch (vec-get chains 1) 5))        ;; 9
+  (match (vec-get slots 0)
+    (Some p) (println ((.f p) (.n p)))           ;; 9
+    None     (println 0))
+  (rebuild)
+  (println (sum-ch (vec-get chains 0) 5))        ;; 4
+  (set! slots (vec-new))
+  (vec-push! slots None)
+  (println (vec-len slots))                      ;; 1
+  (set! maybe (Some (vec-of (End))))
+  (match maybe
+    (Some cs) (println (vec-len cs))             ;; 1
+    None      (println 0))
+  (set! maybe None)
+  ;; a struct of such containers beside a closure
+  (vec-push! (.chains reg) (Link (fn [x : int] : int (+ x 1)) (End)))
+  (println (sum-ch (vec-get (.chains reg) 0) 5)) ;; 6
+  (println ((.on reg) 1))                        ;; 101
+  (set! reg (Reg (vec-of (Link (fn [x : int] : int (* x 3)) (End))) (vec-new)
+                 (fn [x : int] : int (- x 1)) 1))
+  (println (sum-ch (vec-get (.chains reg) 0) 5)) ;; 15
+  (println ((.on reg) 1))                        ;; 0
+  (let [v (vec-new)
+        f (fn [x : int] : int (* x 7))]
+    (vec-push! v (End))
+    (set! reg (Reg v (vec-new) f 2)))
+  (println (vec-len (.chains reg)))              ;; 1
+  (println ((.on reg) 1))                        ;; 7
+  ;; a sum of one
+  (set! mode (Busy (vec-of (Link (fn [x : int] : int x) (End)))))
+  (match mode
+    (Busy cs) (println (vec-len cs))             ;; 1
+    (Idle)    (println 0))
+  (set! mode (Idle))
+  0)

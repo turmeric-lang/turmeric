@@ -7031,6 +7031,53 @@ static const char *ov_binder_shares(const Binding *b, int depth) {
     return NULL;
 }
 
+/* The parameter the `match` binder `b` is a view of -- its scrutinee a
+ * parameter, a field of one, a `let` alias of one, or another binder of one
+ * -- or NULL.  (ov_binder_shares has answered for a global's and a borrowed
+ * view's already.) */
+static Binding *ov_binder_root_param(const Binding *b, int depth) {
+    if (!b || !b->owned_binder_scrut || depth > 16) return NULL;
+    const Expr *sc = ov_peel_fn_arg(b->owned_binder_scrut);
+    for (int fd = 0; sc && fd < 32; fd++) {
+        if (sc->kind == EX_GET_FIELD) {
+            sc = ov_peel(sc->as.get_field_.struct_expr);
+            continue;
+        }
+        const Binding *s = sc->kind == EX_VAR ? sc->as.var.binding : NULL;
+        if (s && !s->is_global && !s->is_param && !s->owned_binder_scrut && s->owned_init) {
+            const Expr *in = ov_peel_fn_arg(s->owned_init);
+            if (in && (in->kind == EX_VAR || in->kind == EX_GET_FIELD)) {
+                sc = in;
+                continue;
+            }
+        }
+        break;
+    }
+    if (!sc || sc->kind != EX_VAR || !sc->as.var.binding) return NULL;
+    Binding *s = sc->as.var.binding;
+    if (s->is_param && !s->is_global) return s;
+    if (s->owned_binder_scrut) return ov_binder_root_param(s, depth + 1);
+    return NULL;
+}
+
+/* R1: the `match` binder `b` moves into an owner.  When it is a view of a
+ * parameter, the function gives up a part of what its caller handed in, so
+ * the parameter is consumed (own_param_mask): its callers owe it an owner,
+ * and a global handed in -- whose part every call would hand over again --
+ * is refused at the call (found 2026-12-05: `(defn grab [t : L] (match t
+ * (Cons xs r) (vec-push! keep xs) ..))` called on a global twice put one
+ * Vec in `keep` twice).  A lambda's parameter is its caller's, which no
+ * mask reaches: refused.  Why not, or NULL. */
+static const char *ov_binder_consumes_param(const Binding *b) {
+    Binding *rp = ov_binder_root_param(b, 0);
+    if (!rp) return NULL;
+    if (rp->is_borrow) return "it is bound by a `match` on a borrowed view, owned elsewhere";
+    if (rp->owned_lambda_param)
+        return "it is bound by a `match` on a lambda's parameter, which its caller still owns";
+    OV_CONSUMED(rp);
+    return NULL;
+}
+
 static const char *ov_own_arg_refusal(const Expr *a, Span at) {
     a = ov_peel_fn_arg(a);
     if (!a) return "it is not a value this call can take";
@@ -7203,6 +7250,7 @@ static const char *ov_own_arg_refusal(const Expr *a, Span at) {
                        "vec-remove!, vec-replace! or mutmap-take!)";
             {
                 const char *why = ov_binder_shares(b, 0);
+                if (!why) why = ov_binder_consumes_param(b);
                 if (why) return why;
             }
             /* P7: a container (or a glued sum, or a struct of containers) a
@@ -7771,15 +7819,42 @@ bool elab_owned_check_own_args(Elab *e, Expr *call_expr, const Binding *fb) {
                 continue;
             }
         }
-        if (!ov_owning_elem_type(&a->type) && !(pa && ov_owning_elem_type(&pa->type)))
-            continue;
+        /* A slot of a type no container holds as such -- a struct or sum of
+         * closures -- is consumed when the callee moves a part of it into an
+         * owner (ov_binder_consumes_param).  A local is the base move's, and
+         * a value built here is fresh; a defn's own parameter hands the
+         * consumption on to its callers; a global's value is the global's
+         * still, so every call would hand its part over again. */
+        const char *nwhy = NULL;
+        if (!ov_owning_elem_type(&a->type) && !(pa && ov_owning_elem_type(&pa->type))) {
+            Binding *vb = (pa && pa->kind == EX_VAR) ? pa->as.var.binding : NULL;
+            if (!vb) continue;
+            if (vb->is_global) {
+                if (vb->source_fn_def && !vb->is_mut) continue;
+                nwhy = "it is a global, which keeps it";
+            } else if (vb->is_param) {
+                if (vb->owned_lambda_param || vb->is_borrow)
+                    nwhy = "it is a parameter, which the caller still owns";
+                else {
+                    OV_CONSUMED(vb);
+                    continue;
+                }
+            } else {
+                nwhy = ov_binder_shares(vb, 0);
+                if (!nwhy) nwhy = ov_local_shares(vb, 0);
+            }
+            if (!nwhy) continue;
+        }
         experiment_warn_if_used("owned-containers");
         OvR1Pending *r1_mark = (OvR1Pending *)e->owned_r1_pending;
-        g_ov_r1_tent = true;
-        g_ov_r1_elab = e;
-        const char *why = ov_own_arg_refusal(a, a->span);
-        g_ov_r1_tent = false;
-        g_ov_r1_elab = NULL;
+        const char *why = nwhy;
+        if (!why) {
+            g_ov_r1_tent = true;
+            g_ov_r1_elab = e;
+            why = ov_own_arg_refusal(a, a->span);
+            g_ov_r1_tent = false;
+            g_ov_r1_elab = NULL;
+        }
         if (why) e->owned_r1_pending = r1_mark;   /* (refused now: nothing to defer) */
         /* A macro's own local -- `vec-of` binds its first element to `__vw`
          * -- is reported at, and by, the expression the user wrote. */
@@ -17064,6 +17139,80 @@ static bool ov_struct_dsum_leak(const Type *t) {
  * reassignment yet, so the flag refuses it instead (TUR-E0722).  A stopgap:
  * plan P7 replaces the refusal with the drop.  A Scheme-lowered global's internal `set!` is its first
  * value, not a reassignment. */
+static bool ov_clo_leak(const Type *t);
+
+/* What a `set!` of the `^mut` global `b` meets: whether it is refused
+ * (TUR-E0722, below) and why, as elab_owned_check_container_global_set
+ * reads it. */
+typedef struct {
+    OvKind k;
+    bool   optc, in_sum, unowned_init, cl_sum;
+} OvGset;
+
+static bool ov_global_set_refused(const Binding *b, OvGset *s) {
+    memset(s, 0, sizeof *s);
+    if (!b || !b->is_global || b->deferred_init || b->is_dynvar || !b->is_mut) return false;
+    /* P7: a container place frees the one a `set!` replaces. */
+    if (b->owned_place_id && b->owned_place_kind) return false;
+    Type val, key;
+    memset(&val, 0, sizeof val);
+    memset(&key, 0, sizeof key);
+    OvKind k = ov_container_kind(&b->type, &val, &key);
+    s->k = k;
+    /* A sum or a node that reaches a container -- a defdata with a Vec in
+     * an arm, a `(Result (Vec int) E)`, a struct field erased to its carrier
+     * -- is no place either, and its `set!` would leak the container.  An
+     * `(Option C)` is a place (OV_OPTC_PLACE) when its initial value is
+     * owned, so here it is one whose initial value is not. */
+    s->optc = k == OC_NONE && ov_optc_inner(&b->type, NULL);
+    s->in_sum = k == OC_NONE && !s->optc && !ov_struct_holds_owner(&b->type, 0) &&
+                ov_type_reaches_container(&b->type);
+    /* P7: a global whose type a place may have (a struct of optional
+     * structs or rc handles, an `(Option Pos)`) that is no place: its
+     * initial value is not one it owns, so its `set!` frees nothing. */
+    s->unowned_init = k == OC_NONE && !s->in_sum &&
+                      (s->optc || ov_struct_place_def(b) || ov_sum_place_type(&b->type));
+    /* P7: a closure in a sum's constructor -- `(Some f)`, a defdata's `(Run
+     * f)` -- which only a sum place (OV_CSUM_PLACE) frees. */
+    s->cl_sum = k == OC_NONE && !s->optc && !s->in_sum && !s->unowned_init &&
+                !ov_struct_holds_owner(&b->type, 0) && ov_type_reaches_sum_closure(&b->type);
+    return !(k == OC_NONE && !ov_struct_holds_owner(&b->type, 0) && !s->in_sum &&
+             !s->unowned_init && !s->cl_sum);
+}
+
+/* P7: the `^mut` global `b` is no place, and its `set!` leaks what it lets
+ * go of, R1 checked at the value (elab_owned_check_leaky_set_value): a
+ * struct of deep sums (ov_struct_dsum_leak), or one whose value owns
+ * closures and nothing else (ov_clo_leak) that no place frees. */
+static bool ov_global_leaks(const Binding *b) {
+    OvGset s;
+    if (!ov_global_set_refused(b, &s)) return false;
+    if (s.in_sum && ov_struct_dsum_leak(&b->type)) return true;
+    /* A container whose elements own something no container frees -- `(Vec
+     * (Option P))` of a struct with a closure, `(Vec Ch)` of a recursive
+     * closure sum, `(Set (Vec int))` -- and an optional one: nothing frees
+     * a container of that type (ov_drop_eligible is what a local's drop, a
+     * place's `set!`, a struct part and an outer container's descriptor
+     * all ask), so a `set!` that frees nothing shares it with no owner that
+     * would, and the new value needs no R1 of its own. */
+    if (!b->is_atomic) {
+        const Type *ct = &b->type;
+        AdtDef *od = NULL;
+        Type oargs[16];
+        uint8_t on = 0;
+        /* `(Option C)` carried as C's own pointer (`None` is 0): nothing
+         * else in it owns memory. */
+        if (s.k == OC_NONE && adt_app_is_niche_option(b->type) &&
+            type_extract_adt_app(&b->type, &od, oargs, &on) && od && on == 1)
+            ct = &oargs[0];
+        OvKind k2 = OC_NONE;
+        bool cl = false;
+        if (ov_container_kind(ct, NULL, NULL) != OC_NONE && !ov_drop_eligible(ct, &k2, &cl))
+            return true;
+    }
+    return s.k == OC_NONE && ov_clo_leak(&b->type);
+}
+
 bool elab_owned_check_container_global_set(const Binding *b, Span at) {
     if (!g_opt_owned_containers || !b || !b->is_global || b->deferred_init || b->is_dynvar)
         return true;
@@ -17071,35 +17220,14 @@ bool elab_owned_check_container_global_set(const Binding *b, Span at) {
      * after this one says so and how to fix it; a reason about leaking would
      * send the reader after the wrong fix. */
     if (!b->is_mut) return true;
-    /* P7: a container place frees the one a `set!` replaces. */
-    if (b->owned_place_id && b->owned_place_kind) return true;
-    Type val, key;
-    memset(&val, 0, sizeof val);
-    memset(&key, 0, sizeof key);
-    OvKind k = ov_container_kind(&b->type, &val, &key);
-    /* A sum or a node that reaches a container -- a defdata with a Vec in
-     * an arm, a `(Result (Vec int) E)`, a struct field erased to its carrier
-     * -- is no place either, and its `set!` would leak the container.  An
-     * `(Option C)` is a place (OV_OPTC_PLACE) when its initial value is
-     * owned, so here it is one whose initial value is not. */
-    bool optc = k == OC_NONE && ov_optc_inner(&b->type, NULL);
-    bool in_sum = k == OC_NONE && !optc && !ov_struct_holds_owner(&b->type, 0) &&
-                  ov_type_reaches_container(&b->type);
-    /* P7: a struct of deep sums leaks the nodes its `set!` lets go of, R1
-     * checked at the value (elab_owned_check_leaky_set_value). */
-    if (in_sum && ov_struct_dsum_leak(&b->type)) return true;
-    /* P7: a global whose type a place may have (a struct of optional
-     * structs or rc handles, an `(Option Pos)`) that is no place: its
-     * initial value is not one it owns, so its `set!` frees nothing. */
-    bool unowned_init = k == OC_NONE && !in_sum && b->is_mut &&
-                        (optc || ov_struct_place_def(b) || ov_sum_place_type(&b->type));
-    /* P7: a closure in a sum's constructor -- `(Some f)`, a defdata's `(Run
-     * f)` -- which only a sum place (OV_CSUM_PLACE) frees. */
-    bool cl_sum = k == OC_NONE && !optc && !in_sum && !unowned_init &&
-                  !ov_struct_holds_owner(&b->type, 0) && ov_type_reaches_sum_closure(&b->type);
-    if (k == OC_NONE && !ov_struct_holds_owner(&b->type, 0) && !in_sum && !unowned_init &&
-        !cl_sum)
-        return true;
+    OvGset gs;
+    if (!ov_global_set_refused(b, &gs)) return true;
+    /* P7: a struct of deep sums, or a value of closures, leaks what its
+     * `set!` lets go of, R1 checked at the value. */
+    if (ov_global_leaks(b)) return true;
+    OvKind k = gs.k;
+    bool optc = gs.optc, in_sum = gs.in_sum, unowned_init = gs.unowned_init,
+         cl_sum = gs.cl_sum;
     experiment_warn_if_used("owned-containers");
     const char *nm = ov_fn_name(b);
     if (unowned_init && optc) {
@@ -17175,9 +17303,11 @@ bool elab_owned_check_container_global_set(const Binding *b, Span at) {
         diag_emit_with_code(DIAG_ERROR, at, TUR_E0722_CONTAINER_GLOBAL_REASSIGNED,
                             "'%s' is a global whose value holds a closure inside a sum "
                             "that a `set!` does not free yet (a defdata that is "
-                            "recursive or holds the closure in a `^copy` struct or in "
-                            "one that owns something besides containers and closures, "
-                            "a generic one that does not flow by value), and a `set!` "
+                            "recursive and generic, or that holds the closure in a "
+                            "`^copy` struct or in one that owns something besides "
+                            "containers and closures, or that holds itself beside "
+                            "anything but closures and plain values; a generic one "
+                            "that does not flow by value), and a `set!` "
                             "would leak the one it replaces (owned-containers-plan P7); "
                             "for now hold the closure in a global of its own function "
                             "type, or in a struct's field",
@@ -17342,6 +17472,7 @@ static const char *ov_closure_owner_refusal(Expr *a) {
         if (vb->owned_is_read) return "it is a borrowed read of a container's element";
         {
             const char *why = ov_binder_shares(vb, 0);
+            if (!why) why = ov_binder_consumes_param(vb);
             if (why) return why;
         }
         if (vb->is_param) OV_CONSUMED(vb);
@@ -17502,6 +17633,7 @@ bool elab_owned_check_place_value(const Binding *g, const Expr *value) {
         }
         /* (a binder of a global's value, which the global keeps) */
         const char *bwhy = internal ? NULL : ov_binder_shares(vb, 0);
+        if (!bwhy && !internal) bwhy = ov_binder_consumes_param(vb);
         if (bwhy) {
             ov_place_refuse(value, g->name ? g->name->name : "?", bwhy);
             return false;
@@ -23191,10 +23323,265 @@ static bool ov_leak_plain_call(const Expr *c, const AdtDef *def) {
     return true;
 }
 
+/* What the type `t` owns, for ov_clo_leak: -1 something besides closures (a
+ * container something frees, an rc handle, a pointer, a value whose type is
+ * still open), 0 nothing anything frees, 1 closures and nothing else --
+ * through sums, structs, Options and recursion (a def met again on the way
+ * down holds what its first visit found).  A container whose elements own
+ * something no container frees -- `(Vec Ch)` of a recursive closure sum,
+ * `(Vec (Option P))` of a struct with a closure -- is 0: nothing frees a
+ * container of that type (ov_drop_eligible is what every drop of one asks),
+ * nor its elements.  `path` holds the defs above. */
+static int ov_clo_walk(const Type *t, const AdtDef **path, int depth) {
+    if (!t || depth >= 8) return -1;
+    if (t->kind == TY_FN) return ov_csum_type_closure(t) ? 1 : 0;
+    if (ov_scalar_kind(t->kind)) return 0;
+    if (ov_is_container(t)) {
+        OvKind k2 = OC_NONE;
+        bool cl = false;
+        return ov_drop_eligible(t, &k2, &cl) ? -1 : 0;
+    }
+    AdtDef *def = NULL;
+    Type args[16];
+    uint8_t n = 0;
+    if (!type_extract_adt_app(t, &def, args, &n) || !def) {
+        if (t->kind != TY_ADT || !t->as.adt_.def) return -1;
+        def = (AdtDef *)t->as.adt_.def;
+        n = 0;
+    }
+    if (def->is_heap || def->is_opaque || def->is_refined || def->has_result_types ||
+        !def->ctors)
+        return -1;
+    for (int i = 0; i < depth; i++)
+        if (path[i] == def) return 0;
+    path[depth] = def;
+    int r = 0;
+    for (uint32_t ci = 0; ci < def->n_ctors; ci++) {
+        const CtorDef *c = def->ctors[ci];
+        if (!c) return -1;
+        for (uint32_t fi = 0; fi < c->n_fields; fi++) {
+            const CtorField *f = &c->fields[fi];
+            int sub;
+            if (f->erased_adt || (f->drop_inner_def && !f->full_type)) {
+                Type et = type_adt((AdtDef *)(f->erased_adt ? f->erased_adt : f->drop_inner_def));
+                sub = ov_clo_walk(&et, path, depth + 1);
+            } else if (!f->full_type) {
+                sub = ov_scalar_kind(f->kind) ? 0 : -1;
+            } else {
+                Type ft = n ? substitute_adt_app_type_owned(f->full_type, def, args)
+                            : *f->full_type;
+                sub = ov_clo_walk(&ft, path, depth + 1);
+                if (n) free_struct_app_type(ft);
+            }
+            if (sub < 0) return -1;
+            if (sub > 0) r = 1;
+        }
+    }
+    return r;
+}
+
+/* P7: a global type whose value owns closures and nothing else, through sums,
+ * structs, Options and recursion -- `(defdata Ch (Link (fn [int] int) Ch)
+ * (End))`, a generic `(Hook int)`, a sum of a `^copy` struct of closures, a
+ * struct or an Option of such sums.  A `^mut` global of one that no place
+ * frees (ov_global_leaks) is no place either: its `set!` frees nothing, so
+ * what the old value lets go of leaks -- never freed twice, as nothing else
+ * frees what a global holds (a read of one is a borrow, R2) -- and R1 holds
+ * at the value (ov_clo_refusal): it holds nothing anything else frees. */
+static bool ov_clo_leak(const Type *t) {
+    if (!t || (t->kind != TY_ADT && t->kind != TY_APP)) return false;
+    const AdtDef *path[8];
+    return ov_clo_walk(t, path, 0) >= 0;
+}
+
+/* The binding a `match` binder's scrutinee chain starts from -- through
+ * fields, `let` aliases and binders of binders, as ov_binder_shares walks
+ * it -- or NULL. */
+static const Binding *ov_binder_root(const Binding *b, int depth) {
+    if (!b || !b->owned_binder_scrut || depth > 16) return NULL;
+    const Expr *sc = ov_peel_fn_arg(b->owned_binder_scrut);
+    for (int fd = 0; sc && fd < 32; fd++) {
+        if (sc->kind == EX_GET_FIELD) {
+            sc = ov_peel(sc->as.get_field_.struct_expr);
+            continue;
+        }
+        const Binding *s = sc->kind == EX_VAR ? sc->as.var.binding : NULL;
+        if (s && !s->is_global && !s->is_param && !s->owned_binder_scrut && s->owned_init) {
+            const Expr *in = ov_peel_fn_arg(s->owned_init);
+            if (in && (in->kind == EX_VAR || in->kind == EX_GET_FIELD)) {
+                sc = in;
+                continue;
+            }
+        }
+        break;
+    }
+    if (!sc || sc->kind != EX_VAR || !sc->as.var.binding) return NULL;
+    const Binding *s = sc->as.var.binding;
+    if (!s->is_global && s->owned_binder_scrut) return ov_binder_root(s, depth + 1);
+    return s;
+}
+
+/* The global `r` never frees its value while `g` holds a part of it: it is
+ * `g` itself, or a global without `^mut` (no `set!` replaces its value). */
+static bool ov_clo_unfreed_global(const Binding *g, const Binding *r) {
+    return r && r->is_global && !r->is_dynvar && (r == g || !r->is_mut);
+}
+
+/* `vb` is a view of such a global's value: a `match` binder of it (through
+ * fields and binders of binders). */
+static bool ov_clo_unfreed_view(const Binding *g, const Binding *vb) {
+    return ov_clo_unfreed_global(g, ov_binder_root(vb, 0));
+}
+
+/* R1 of the new value of a global of closures (ov_clo_leak): why it may hold
+ * something another owner frees, or NULL.  A part that owns nothing is
+ * taken as it is.  A closure is fresh (a lambda written here, a named
+ * function, a call that returns a new one), a local or parameter moved in
+ * (a parameter is consumed: its callers hand it over), or a part of the
+ * global itself or of a global without `^mut`; a node or a struct is a
+ * constructor over such parts, a function's result handed nothing that owns
+ * anything else, a local or parameter moved in, or such a global's part.
+ * `lt` is the interpreter's argument `let`. */
+static const char *ov_clo_refusal(const Binding *g, const Expr *x, const Expr *lt, int depth) {
+    const Expr *p = ov_peel(ov_peel_fn_arg(ov_csum_arg_value(x, lt)));
+    if (!p || depth > 64) return "it is not a value this check can follow";
+    {
+        const AdtDef *path[8];
+        if (p->type.kind != TY_NEVER && ov_clo_walk(&p->type, path, 0) == 0) return NULL;
+    }
+    bool clo = ov_csum_type_closure(&p->type);
+    switch (p->kind) {
+        case EX_LET:
+        case EX_LETREC:
+            return ov_clo_refusal(g, p->as.let_.body, p, depth + 1);
+        case EX_DO: {
+            uint32_t n = ov_do_value_items(p);
+            return n ? ov_clo_refusal(g, p->as.do_.items[n - 1], lt, depth + 1)
+                     : "it is not a value this check can follow";
+        }
+        case EX_IF: {
+            const Expr *arms[2] = { p->as.if_.then_, p->as.if_.else_or_null };
+            for (int a = 0; a < 2; a++) {
+                const Expr *y = arms[a];
+                if (!y) return "it is not a value this check can follow";
+                if (y->type.kind == TY_NEVER) continue;
+                const char *why = ov_clo_refusal(g, y, lt, depth + 1);
+                if (why) return why;
+            }
+            return NULL;
+        }
+        case EX_MATCH:
+            for (uint32_t a = 0; a < p->as.match_.n_arms; a++) {
+                const Expr *y = p->as.match_.arms[a].body;
+                if (!y || y->type.kind == TY_NEVER) continue;
+                const char *why = ov_clo_refusal(g, y, lt, depth + 1);
+                if (why) return why;
+            }
+            return NULL;
+        case EX_CLOSURE:
+        case EX_FN:
+            return NULL;   /* a lambda written here */
+        case EX_GET_FIELD: {
+            /* (a field of the global's value, or of a view of one) */
+            const Expr *se = p;
+            for (int d = 0; se && se->kind == EX_GET_FIELD && d < 32; d++)
+                se = ov_peel(ov_peel_fn_arg(se->as.get_field_.struct_expr));
+            const Binding *sb = se && se->kind == EX_VAR ? se->as.var.binding : NULL;
+            if (ov_clo_unfreed_global(g, sb) || (sb && ov_clo_unfreed_view(g, sb))) return NULL;
+            return "it is a field of a value whose holder frees it";
+        }
+        case EX_VAR: {
+            Binding *vb = (Binding *)p->as.var.binding;
+            if (!vb) return "it is not a value this check can follow";
+            if (vb->is_global) {
+                /* (a named function: each use mints its own handle) */
+                if (ov_clo_unfreed_global(g, vb)) return NULL;
+                return "it is another `^mut` global's value, which that global may free";
+            }
+            if (vb->is_borrow) return "it is a borrowed view, owned elsewhere";
+            if (vb->owned_is_read) return "it is a borrowed read of a container's element";
+            if (vb->is_param && vb->owned_lambda_param)
+                return "it is a parameter of a lambda, which its caller still owns";
+            if (ov_clo_unfreed_view(g, vb)) return NULL;
+            /* (a `^copy` struct: its copies share its closures, which nothing
+             * frees -- the local is not moved) */
+            if (vb->type.kind == TY_ADT && vb->type.as.adt_.def &&
+                vb->type.as.adt_.def->is_copy)
+                return NULL;
+            if (clo) return ov_closure_owner_refusal((Expr *)p);
+            const char *why = ov_binder_shares(vb, 0);
+            if (!why) why = ov_binder_consumes_param(vb);
+            if (why) return why;
+            if (vb->is_param) OV_CONSUMED(vb);
+            OV_MOVED(vb);
+            binding_mark_moved(vb, p->span);
+            for (Binding *r = vb->owned_alias_of; r && !r->is_global; r = r->owned_alias_of) {
+                if (r->is_param && !r->owned_lambda_param) OV_CONSUMED(r);
+                OV_MOVED(r);
+                binding_mark_moved(r, p->span);
+            }
+            return NULL;
+        }
+        case EX_CALL: {
+            const Expr *c = p;
+            if (c->as.call_.ctor) {
+                for (uint32_t i = 0; i < c->as.call_.n_args; i++) {
+                    const char *why = ov_clo_refusal(g, c->as.call_.args[i], lt, depth + 1);
+                    if (why) return why;
+                }
+                return NULL;
+            }
+            if (c->as.call_.fn_expr || !call_dispatch_is_static(c))
+                return "it is the result of a call through a function value";
+            {
+                const char *nm = ov_fn_name(c->as.call_.fn_binding);
+                if ((nm && strcmp(nm, "vec-get-byval") == 0) || ov_call_read_arg(c) >= 0)
+                    return "it is a container's element, which that container owns";
+            }
+            /* A closure: one the call makes (ov_fresh_fn), or whatever R1 at a
+             * push takes. */
+            if (clo) return ov_fresh_fn(c, 0) ? NULL : ov_closure_owner_refusal((Expr *)c);
+            /* A function's node or struct: fresh, or parts no owner frees --
+             * when what it is handed owns nothing, or is moved in as a
+             * constructor argument would be. */
+            for (uint32_t i = 0; i < c->as.call_.n_args; i++) {
+                const Expr *a = c->as.call_.args[i];
+                if (!a) return "it is not a value this check can follow";
+                const AdtDef *path[8];
+                int w = ov_clo_walk(&a->type, path, 0);
+                if (w == 0) continue;
+                if (w < 0)
+                    return "it is the result of a call handed something that owns a "
+                           "container, which the result may hold";
+                const char *why = ov_clo_refusal(g, a, lt, depth + 1);
+                if (why) return why;
+            }
+            return NULL;
+        }
+        default:
+            return "it is not a value known to be fresh (a constructor over fresh closures, "
+                   "or a function that builds one)";
+    }
+}
+
 bool elab_owned_check_leaky_set_value(const Binding *b, const Expr *value) {
-    if (!g_opt_owned_containers || !b || !value || !b->is_global ||
-        !ov_struct_dsum_leak(&b->type))
+    if (!g_opt_owned_containers || !b || !value || !b->is_global || !ov_global_leaks(b))
         return true;
+    if (ov_clo_leak(&b->type)) {
+        const char *why = ov_clo_refusal(b, value, NULL, 0);
+        if (!why) return true;
+        const char *gn = b->name ? b->name->name : "?";
+        experiment_warn_if_used("owned-containers");
+        diag_emit_with_code(DIAG_ERROR, value->span, TUR_E0719_OWN_ARG_NOT_AN_OWNER,
+                            "'%s' is a `^mut` global whose value holds closures, which it "
+                            "keeps (no `set!` of it frees them), so its new value must be "
+                            "built of fresh closures, locals and parameters (moved), or "
+                            "parts of its own value or of a global without `^mut`, but %s "
+                            "(owned-containers-plan P7)",
+                            gn, why);
+        return false;
+    }
+    if (!ov_struct_dsum_leak(&b->type)) return true;
     const char *gn = b->name ? b->name->name : "?";
     const AdtDef *def = ov_byval_struct(&b->type);
     const Expr *c = ov_peel(value);
@@ -24295,6 +24682,12 @@ static bool ov_container_place_value_ok(const Binding *g, const Expr *value) {
             why = "it is a parameter, which the caller still owns";
         else if (vb->is_borrow)
             why = "it is a borrowed view, owned elsewhere";
+        else if (vb->owned_is_read)
+            why = "it is a borrowed read of a container's element, which that container owns";
+        else if ((why = ov_binder_shares(vb, 0)) != NULL ||
+                 (why = ov_binder_consumes_param(vb)) != NULL ||
+                 (why = ov_local_shares(vb, 0)) != NULL)
+            ;   /* (a binder of a global's value, or a `let` alias of one) */
         else {
             /* The local and every local it is a `let` alias of move: `(set!
              * g ys)` then `(vec-push! kept xs)` made two owners of one

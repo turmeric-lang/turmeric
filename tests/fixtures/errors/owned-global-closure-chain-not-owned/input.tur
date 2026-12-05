@@ -1,0 +1,27 @@
+;; owned-containers-plan P7, R1: a global of a recursive sum of closures
+;; (fixture owned-global-closure-chain-leaks) frees nothing at a `set!`, but
+;; keeps its new value -- so the value may not hold a closure another owner
+;; frees: a closure place's (its `set!` would free it under the chain), a
+;; container's element (the container's drop would), or a closure a lambda's
+;; caller still owns.  And a local moved in is moved.
+(defdata Ch (Link (fn [int] int) Ch) (End))
+
+(def ^mut g : Ch (End))
+(def ^mut hf : (fn [int] int) (fn [x : int] : int (+ x 1)))
+
+(defn from-place [] : nil
+  (set! g (Link hf (End))))
+
+(defn from-element [] : nil
+  (let [vs (vec-of (fn [x : int] : int (+ x 1)))]
+    (set! g (Link (vec-get vs 0) (End)))))
+
+(defn moved-twice [] : int
+  (let [h (fn [x : int] : int (+ x 7))]
+    (set! g (Link h (End)))
+    (h 1)))
+
+(defn main [] : int
+  (from-place)
+  (from-element)
+  (moved-twice))

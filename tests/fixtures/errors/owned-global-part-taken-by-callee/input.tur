@@ -1,0 +1,56 @@
+;; owned-containers-plan R1: a function that moves a part of its by-value
+;; parameter into an owner -- a `match` binder of it pushed, or stored in a
+;; container place -- consumes that parameter, so a caller may not hand it a
+;; global's value: every call would hand the same part over again, and the
+;; owner would free it twice (found 2026-12-05).  A binder of a global's value
+;; or a `let` alias of one stored in a container place is the global's still.
+(defdata L (Cons (Vec int) L) (Nil))
+(defstruct P [xs : (Vec int) k : int])
+(defdata Hs (On (fn [int] int) int))
+
+(def l0 : L (Cons (vec-of 1 2) (Nil)))
+(def p0 : P (P (vec-of 1 2) 3))
+(def h0 : Hs (let [z 10] (On (fn [x : int] : int (+ x z)) 1)))
+(def p1 : P (P (vec-of 1 2) 3))
+(def p2 : P (P (vec-of 1 2) 3))
+(def h1 : Hs (let [z 10] (On (fn [x : int] : int (+ x z)) 1)))
+(def ^mut keep : (Vec (Vec int)) (vec-new))
+(def ^mut fs : (Vec (fn [int] int)) (vec-new))
+(def ^mut gv : (Vec int) (vec-new))
+(def ^mut g2 : (Vec int) (vec-of 4 5))
+
+(defn grab-l [t : L] : int
+  (match t
+    (Cons xs r) (do (vec-push! keep xs) 1)
+    (Nil)       0))
+
+(defn grab-p [t : P] : int
+  (match t
+    (P xs k) (do (vec-push! keep xs) k)))
+
+(defn grab-h [t : Hs] : int
+  (match t
+    (On f k) (do (vec-push! fs f) k)))
+
+(defn stash-p [t : P] : int
+  (match t
+    (P xs k) (do (set! gv xs) k)))
+
+(defn pass-h [t : Hs] : int (grab-h t))
+
+(defn use-l [] : int (grab-l l0))
+(defn use-p [] : int (grab-p p0))
+(defn use-h [] : int (grab-h h0))
+(defn use-s [] : int (stash-p p1))
+(defn use-ph [] : int (pass-h h1))
+
+(defn bind-global [] : int
+  (match p2
+    (P xs k) (do (set! gv xs) k)))
+
+(defn alias-global [] : int
+  (let [c g2] (do (set! gv c) 1)))
+
+(defn main [] : int
+  (println (use-l))
+  0)

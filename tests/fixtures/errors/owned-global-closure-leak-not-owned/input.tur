@@ -1,0 +1,42 @@
+;; owned-containers-plan P7, R1: a `^mut` global whose type owns closures and
+;; nothing else, and is no place (fixture owned-global-closure-sums-leak),
+;; frees nothing at a `set!` but keeps its new value -- so the value may not
+;; hold a closure another owner frees: another `^mut` global's (its own
+;; `set!` frees it under this one), whether named whole or through a
+;; `^copy` struct or beside a container nothing frees, or one a place
+;; global's match binder only views.
+(defstruct ^copy Handler [f : (fn [int] int) n : int])
+(defdata Ch (Link (fn [int] int) Ch) (End))
+(defstruct Reg [chains : (Vec Ch) on : (fn [int] int)])
+(defdata Slot (Full Handler) (Empty))
+(defdata Act (Run (fn [int] int)) (Stop))
+
+(def keep-me : (fn [int] int) (fn [x : int] : int (+ x 100)))
+(def ^mut slot : Slot (Empty))
+(def ^mut hf : (fn [int] int) (fn [x : int] : int x))
+(def ^mut hf2 : (fn [int] int) (fn [x : int] : int (+ x 2)))
+(def ^mut act : Act (Run keep-me))
+(def ^mut a2 : Act (Run (fn [x : int] : int x)))
+(def ^mut reg : Reg (Reg (vec-new) keep-me))
+
+(defn from-fn-global [] : nil
+  (set! slot (Full (Handler hf 1))))
+
+(defn from-sum-global [] : nil
+  (set! act a2))
+
+(defn beside-container [] : nil
+  (set! reg (Reg (vec-new) hf2)))
+
+(defn from-binder [] : nil
+  (match a2
+    (Run f) (set! act (Run f))
+    (Stop)  nil))
+
+(defn main [] : int
+  (from-fn-global)
+  (from-sum-global)
+  (beside-container)
+  (from-binder)
+  (set! a2 (Stop))
+  0)

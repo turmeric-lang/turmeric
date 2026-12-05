@@ -5181,6 +5181,11 @@ static bool sum_closure_payload_walk_fmt(EmitCtx *ctx, Buf *body, const char *na
         if (rt.kind != TY_ADT || !rt.as.adt_.def) return false;
         def = (AdtDef *)rt.as.adt_.def;
         n_args = 0;
+        /* A by-value recursive one, `(Link (fn [int] int) Ch) (End)`, is
+         * the local-owned spine drop's (drop_localowned_<T>, which frees
+         * each node's closures with the node): a second free of the live
+         * arm's closures here freed the head closure twice. */
+        if (emit_own_adt_of(rt)) return false;
     }
     if (def->is_heap || def->is_opaque || def->n_ctors < 2) return false;
     bool any = false;

@@ -48,3 +48,16 @@ Each is called 50 times from a loop, with a let-bound capturing closure:
 - For the sum local, run the sum-wrapped stack marking from the let
   elaboration, as `(let [f (ident d)] ...)` already does for the passthrough
   rule: the local is only matched, and every arm only invokes its binder.
+
+## Related: the holder is returned (2026-12-05)
+
+`(defn mk [f : (fn [int] int)] : Box (B f))` -- the parameter boxed into a
+constructor's fn field and the holder handed back -- is the same box seen
+from the caller: the returned `Box` is not a fresh closure sum (its closure
+is the caller's), so `(match (mk (fn ...)) ...)` drops nothing, and the box
+(32 B) and a capturing caller's env (24 B) leak per call. Never a
+use-after-free: the caller keeps its closure alive. The generic field,
+`(defdata Box [A] (B (fn [A] A)) ..)`, behaves the same since
+generic-ctor-fn-field-takes-fn-param (it used to be TUR-E0001). A fix would
+mark the poly-to-fat box as the holder's own (freeing only the box, which a
+NULL drop header already does) and leave the env to the caller.

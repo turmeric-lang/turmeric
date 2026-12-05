@@ -6477,6 +6477,7 @@ static Expr *elab_call_inner(Elab *e, Form *call) {
         Expr *r = elab_match(e, call);
         if (g_opt_owned_containers && r) r = elab_owned_hoist_fresh_scrutinee(e, r);
         if (r && r->kind == EX_MATCH) r = elab_hoist_closure_sum_scrutinee(e, r);
+        if (r && r->kind == EX_MATCH) r = elab_hoist_localowned_scrutinee(e, r);
         return r;
     }
     if (name == e->sym_defgadt) return elab_hoist_nested_type_def(e, call, elab_defgadt(e, call));
@@ -7578,10 +7579,15 @@ static Expr *elab_call_inner(Elab *e, Form *call) {
                      * struct-store twin of the A#1 forwarding guard; it is what
                      * `stdlib/lens.tur`'s `(lens get put)` hits once `get`/`put`
                      * (tyvar signatures) are normalized. */
+                    /* A match binder of a fat field holds the field's handle
+                     * too (is_fat, elab_structs.c): `(match h (On f) (On f)
+                     * ...)` boxed it again, and calling the new field ran
+                     * the handle as code (a wild jump) -- the classification
+                     * elab_fn_value_to_fat already makes. */
                     if (fa->kind == EX_VAR && fa->as.var.binding &&
-                        fa->as.var.binding->is_param &&
                         (fa->as.var.binding->is_fat ||
-                         fn_param_type_is_fat_normalized(&fa->as.var.binding->type)))
+                         (fa->as.var.binding->is_param &&
+                          fn_param_type_is_fat_normalized(&fa->as.var.binding->type))))
                         continue;
                     uint32_t inner_arity = fa->type.as.fn.arity;
                     /* Arity 0 admitted alongside the field-boxing change in
@@ -10680,6 +10686,31 @@ static Expr *elab_call_fn_inner(Elab *e, const Form *call, Binding *fn_binding) 
             const Type *ft = (cd && cd->n_fields == fn_type.as.fn.arity &&
                               i < cd->n_fields)
                 ? cd->fields[i].full_type : NULL;
+            /* generic-ctor-fn-field-refuses-fn-param: a GENERIC field, `(B
+             * (fn [A] A))` of `(defdata Box [A] ...)`, was refused as
+             * "expected (fn [A] : A), got (fn [int] : int)" -- the guard
+             * below wants a ground signature for the shim.  Instantiate the
+             * field from the parameter's own signature (`A := int`): that is
+             * the type the field call dispatches through once the
+             * constructor's variables bind from this argument, and a field
+             * the signature cannot instantiate is left to the mismatch
+             * below. */
+            if (ft && ft->kind == TY_FN && ft->as.fn.boxed && !ft->as.fn.cfnptr &&
+                call_type_has_named_tyvar(ft)) {
+                CallTypeBinding gfb[16];
+                uint8_t ngfb = 0;
+                const Type *inst_ft = NULL;
+                if (call_collect_type_bindings(ft, *pb->poly_type, gfb, &ngfb) && ngfb > 0) {
+                    Type it = call_instantiate_type(e, ft, gfb, ngfb);
+                    if (it.kind == TY_FN && !call_type_has_named_tyvar(&it)) {
+                        Type *itp = (Type *)arena_alloc(e->arena, sizeof(Type));
+                        *itp = it;
+                        itp->as.fn.boxed = true;
+                        inst_ft = itp;
+                    }
+                }
+                ft = inst_ft;
+            }
             if (ft && ft->kind == TY_FN && ft->as.fn.boxed && !ft->as.fn.cfnptr &&
                 !call_type_has_named_tyvar(ft) &&
                 fn_sig_kinds_match(ft, pb->poly_type)) {

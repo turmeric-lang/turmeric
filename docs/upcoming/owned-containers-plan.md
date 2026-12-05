@@ -62,14 +62,17 @@
 > may push onto the old value or pop it)**:
 > a `set!` frees what it replaces, deferred while a use holding it runs,
 > and a `^thread-local` one's thread exit frees its last value. A global
-> or struct field that owns something else (a sum carrying a container or
-> a closure that is recursive and generic or holds a closure, or also
-> holds a struct that owns something; a recursive one in a struct field
-> beside another owner -- alone with plain fields it leaks what a `set!`
-> lets go of, 2026-12-05; a nested struct
-> holding an rc handle), and a container whose elements own something else (a
-> recursive sum carrying both containers and closures; a key or Set element
-> that owns something), are still refused (TUR-E0722) -- a container of sums
+> or struct field that owns something else (a sum carrying a container
+> that is recursive and also holds a closure, or also holds a struct that
+> owns something; a recursive one in a struct field beside another owner
+> -- alone with plain fields it leaks what a `set!` lets go of,
+> 2026-12-05; a nested struct holding an rc handle; a container global
+> started from another global's container) is still refused (TUR-E0722).
+> One whose type owns closures and nothing else -- recursive, generic or
+> in a struct -- and a container whose elements own something no
+> container frees (a recursive sum carrying both containers and closures,
+> a key or Set element that owns something) is no place, and leaks what a
+> `set!` lets go of (2026-12-05) -- a container of sums
 > of containers, of optional containers or of sums of closures is owned
 > (2026-12-05), and so is one of a non-recursive defdata carrying both,
 > `(Both (Vec int) (fn [int] int))` (2026-12-05). A sum of scalars or of a plain
@@ -3776,6 +3779,123 @@ Each phase lands with a leak-checked fixture for what it frees and an
        makes the callee consume the parameter. Fixture
        `errors/owned-global-binder-moved-into-owner`.
 
+     - **A global whose type owns closures and nothing else** (2026-12-05).
+       `(defdata Ch (Link (fn [int] int) Ch) (End))` as `(def ^mut g : Ch
+       (End))` was TUR-E0722 on its first `set!`; so were a generic
+       recursive `(Hook int)`, a sum of a `^copy` struct of a closure, a
+       struct holding a recursive closure sum, an `(Option E)` of a
+       recursive sum with a closure arm, and a closure sum or struct whose
+       initial value is a global's closure (`(Run keep-me)`). Each is no
+       place now (`ov_clo_leak`: the type reaches no container, and every
+       ADT it reaches through sums, structs, Options, generic arguments and
+       recursion holds closures, plain values or itself; a heap, opaque or
+       refined type is out), and only where it would otherwise be refused
+       (`ov_global_leaks`, a place stays a place). Its `set!` frees
+       nothing -- the nodes and closures the old value lets go of leak, as
+       with the flag off -- and R1 holds at the new value
+       (`ov_clo_refusal`, from `elab_owned_check_leaky_set_value`): every
+       closure in it is fresh, a builder's result, a local or parameter
+       moved in (a parameter is consumed, so its callers hand over an
+       owner), a part of the global's own value (a push `(Link f g)`, a
+       pop `(match g (Link f t) t ..)`, `(.c holder)`) or of a global
+       without `^mut`. A `^copy` struct local is copied, not moved --
+       nothing frees its closures. Refused (TUR-E0719): another `^mut`
+       global's value or closure, which its own `set!` frees under this
+       one, named whole or through a `^copy` struct; a container's
+       element; a field of a value whose holder frees it. A sum place's
+       binder is R2's (TUR-E0720). A `match` on the global or a `^borrow`
+       parameter reads it; a `let` of it, `(let [c g] ..)`, or a by-value
+       argument still moves the global (TUR-E0005 at its next read, flag
+       on or off:
+       [global-of-move-only-type-passed-by-value-moves-it](../reported/global-of-move-only-type-passed-by-value-moves-it.md)).
+
+       The same mode takes a container whose elements own something no
+       container frees yet -- `(Vec Ch)`, `(Vec (Option P))` of a struct
+       holding a closure, an `(Option (Vec Ch))` -- bare, or in a struct
+       or a sum beside closures and plain values (`(Reg (Vec Ch) (fn ..))`,
+       `(Busy (Vec Ch))`). Nothing frees a container of such a type: every
+       drop of one (a local's scope, a place's `set!`, a struct part, an
+       outer container's descriptor) asks `ov_drop_eligible` first, so a
+       local of one is not dropped either. `ov_clo_walk` counts it as
+       owning nothing anything frees, and a bare one needs no R1 at all.
+       Still TUR-E0722: a container something does free beside the
+       closures or in a sum (`(defdata T (Node (Vec int) (fn ..) T) ..)`;
+       a struct of a deep sum beside a Vec), and a container global
+       started from another global's container. Fixtures
+       `owned-global-closure-chain-leaks`, `owned-global-closure-sums-leak`,
+       `owned-global-unowned-elements-leak` (none leak-checked: they leak
+       by design; the interpreter prints the same),
+       `errors/owned-global-closure-chain-not-owned`,
+       `errors/owned-global-closure-leak-not-owned` (both engines);
+       `errors/owned-global-closure-sum-set`, whose three cases are all
+       accepted now, is retired.
+
+       A struct or `(Option Pos)` global with no container in it, started
+       from another global's option -- `(def ^mut t : T (T q 0))`, `(def
+       ^mut o : (Option Pos) q)` -- does not own the box it holds and was
+       TUR-E0722; it takes the same mode now (`ov_clo_walk` reads a plain
+       struct's Option as nothing it must free, and no place frees one
+       here). Its `set!` frees nothing; a local moved in or a fresh call
+       is what it takes, and an element read or another global place's
+       value is R2's (TUR-E0720), as for any global. A struct of a
+       container started that way is still refused. Fixture
+       `owned-global-shared-option-leaks`; `errors/owned-global-unowned-init`
+       keeps the container case.
+
+     - **A parameter a function takes apart and hands a part of**
+       (2026-12-05, three use-after-frees). `(defn grab [t : L] (match t
+       (Cons xs r) (vec-push! keep xs) ..))` -- a `match` binder of a
+       by-value parameter moved into an owner, or stored in a container
+       place -- consumed nothing R1 could see: the base compiler moves a
+       local argument in, but a global handed to it, `(grab h)`, was only
+       marked moved for the rest of the caller, so a function calling it
+       twice put one Vec in `keep` twice and the next `set!` of `keep`
+       freed it twice. The binder now consumes the parameter it views
+       (`ov_binder_consumes_param`, at a push, a closure owner and a place
+       `set!`), so its bit is in `own_param_mask` and a caller handing it a
+       global's value is refused (TUR-E0719) -- through a function that
+       hands its own parameter on, and for a slot of a struct or sum of
+       closures too, which R1's call check used to skip. A lambda's
+       parameter is its caller's: a binder of one moved into an owner is
+       refused. Beside it, a container place's `set!` took any local: a
+       binder of a global's value, `(match h (P xs k) (set! gv xs))`, or a
+       `let` alias of one, `(let [c g2] (set! gv c))`, gave `gv` what the
+       global keeps (freed at the next `set!`); both are refused now.
+       Fixtures `errors/owned-global-part-taken-by-callee`,
+       `owned-param-part-taken-from-local` (leak-checked).
+
+     - **Found and fixed on the way** (base language, 2026-12-05).
+       - A use-after-free from round 121's closure-sum drop: a `let` local
+         of a by-value recursive sum of closures, `(Link (fn ..) (Link (fn
+         ..) (End)))`, is already freed node by node, its closures with it,
+         by the spine drop (`drop_localowned_<T>`); the closure-sum drop
+         freed the live arm's closures a second time
+         (`sum_closure_payload_walk_fmt` now leaves such a type to the spine
+         drop). Fixture `sum-closure-recursive-local-dropped`
+         (leak-checked).
+       - A fresh by-value recursive sum as a `match` scrutinee, `(match (mk
+         3) ..)`, was never freed: only a `let` local got the spine drop.
+         The scrutinee is bound to a hidden `let` local when its arms keep
+         no part of it (`elab_hoist_localowned_scrutinee`), and the spine
+         drop frees it after the match. Fixture
+         `byvalue-recursive-fresh-scrutinee-dropped` (leak-checked).
+       - A `match` binder of a closure field stored into a constructor's
+         closure field, `(match h (On f) (On f) ..)` or `(Link f (End))`, was
+         boxed a second time -- the binder already holds the field's fat
+         handle -- so calling the new field jumped into the handle (a
+         crash, flag on or off). The constructor's argument loop now skips
+         any `is_fat` binding, as `elab_fn_value_to_fat` does. Fixture
+         `closure-binder-restored-in-ctor`.
+       - A `(fn ...)`-typed parameter handed to a GENERIC constructor's
+         function field, `(defn push [f : (fn [int] int)] (On f hook))` for
+         `(defdata Hook [A] (On (fn [A] A) (Hook A)) ..)` (or a generic
+         struct's), was TUR-E0001 "expected (fn [A] : A), got (fn [int] :
+         int)", where a `let`-bound lambda or a global passed. The
+         parameter is the poly carrier, and the box that makes it a fat
+         handle for a constructor's field wanted a ground field type; the
+         field is now instantiated from the parameter's own signature
+         (`A := int`) first. Fixture `generic-ctor-fn-field-takes-fn-param`.
+
      - **A `^mut` deep sum local** (2026-12-05). `(let [^mut acc (Nil)]
        (while .. (set! acc (Cons (vec-of i) acc))) (sum acc))` never freed
        a node. A `^mut` local of a deep sum bound fresh now owns its value
@@ -5024,7 +5144,7 @@ Each phase lands with a leak-checked fixture for what it frees and an
      as P6's fn global does). Fixtures: `owned-global-closure-sums`,
      `owned-global-thread-local-closure-sums` (both leak-checked; the
      interpreter prints the same for the first),
-     `errors/owned-global-closure-sum-set`,
+     `errors/owned-global-closure-sum-set` (retired 2026-12-05),
      `errors/owned-global-closure-sum-kept`,
      `errors/owned-global-closure-sum-not-owner`.
    - **A global of a generic defdata** (built 2026-12-03): the same place.
@@ -5049,7 +5169,9 @@ Each phase lands with a leak-checked fixture for what it frees and an
      case, and `errors/owned-global-sum-container-set` and
      `errors/owned-global-closure-sum-set` refuse a recursive generic
      defdata (and a struct field of a sum that also holds a struct) in
-     place of the generic ones.
+     place of the generic ones (the second retired 2026-12-05: a global
+     whose type owns closures and nothing else leaks rather than being
+     refused).
    - **A sum whose constructors also hold a plain struct** (built
      2026-12-03): the same place -- `(defdata Shape (Circle Pos (Vec int))
      (Nil))`, a by-value `(defdata Act (Run (fn [int] int) Pos) (Stop))`, a

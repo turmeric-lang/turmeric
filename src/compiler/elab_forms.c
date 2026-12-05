@@ -163,6 +163,53 @@ bool localowned_scope_confined(const Binding *lb, const Expr *body,
     return localowned_binding_is_confined(body, lb, scalar_result);
 }
 
+/* byvalue-recursive-fresh-scrutinee-leaks: `(match (build 3) (Cons h t) h
+ * (Nil) 0)` -- a by-value recursive value a user function returns, or a
+ * constructor written in place builds, matched where it is made -- had no
+ * local whose scope frees its spine, so every node leaked (and every
+ * closure of a `(Link (fn ...) Ch)` chain).  The scrutinee is bound to a
+ * hidden `let`, `(let [__lo_scrut_N (build 3)] (match __lo_scrut_N ...))`,
+ * and the drop flagged under the guard a named local gets: every alias -- a
+ * match binder -- stays in the match, whose value may carry one out only
+ * when it is a non-pointer scalar.  Otherwise the match is left as it was
+ * (a leak, as before).  Compiled only: the interpreter frees nothing.  The
+ * match as it should be stored. */
+Expr *elab_hoist_localowned_scrutinee(Elab *e, Expr *m) {
+    if (!m || m->kind != EX_MATCH || g_interpret_mode) return m;
+    Expr *sc = m->as.match_.scrutinee;
+    const Expr *ps = sc;
+    while (ps && ps->kind == EX_ASCRIBE) ps = ps->as.ascribe_.inner;
+    if (!ps || ps->kind != EX_CALL || ps->as.call_.fn_expr) return m;
+    if (!ps->as.call_.ctor) {
+        const Binding *fb = ps->as.call_.fn_binding;
+        if (fb && fb->source_binding) fb = fb->source_binding;
+        if (!fb || !fb->source_fn_def || !call_dispatch_is_static(ps)) return m;
+    }
+    if (!elab_byval_localowned_adt(sc->type)) return m;
+    Span sp = m->span;
+    char nm[40];
+    snprintf(nm, sizeof nm, "__lo_scrut_%u", elab_fresh_id(e));
+    Binding *tb = binding_new(e, intern_cstr(e->st, nm), sc->type, false, false, sp);
+    Expr *v = expr_new(e->arena, EX_VAR, sc->type, sp);
+    v->as.var.binding = tb;
+    m->as.match_.scrutinee = v;
+    if (is_binding_consumed(m, tb) || is_binding_widened_to_any(m, tb) ||
+        !localowned_scope_confined(tb, m, localowned_scalar_kind(m->type.kind), NULL, 0)) {
+        m->as.match_.scrutinee = sc;
+        return m;
+    }
+    tb->drops_local_owned = true;
+    LetBinding *lb = (LetBinding *)arena_alloc(e->arena, sizeof(LetBinding));
+    memset(lb, 0, sizeof *lb);
+    lb->binding = tb;
+    lb->init = sc;
+    Expr *let = expr_new(e->arena, EX_LET, m->type, sp);
+    let->as.let_.bindings = lb;
+    let->as.let_.n = 1;
+    let->as.let_.body = m;
+    return let;
+}
+
 void elab_adt_lend_note_move(Elab *e, Binding *b, Binding *callee,
                              uint32_t param, Span use_span) {
     b->lent_pending = true;

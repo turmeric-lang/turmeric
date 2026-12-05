@@ -1,0 +1,29 @@
+;; owned-containers-plan P7: a struct or `(Option Pos)` global started from
+;; another global's option does not own the box it holds, so it is no place:
+;; its `set!` frees nothing, and what that lets go of leaks -- never freed
+;; twice.  A new value it takes is one nothing else frees (a local, moved; a
+;; fresh call); an element read or another global place's value is refused
+;; (R2).  It used to be TUR-E0722.
+(defstruct Pos [x : int y : int])
+(defstruct T [sel : (Option Pos) n : int])
+(def ^mut q : (Option Pos) (Some (Pos 1 2)))
+(def ^mut t : T (T q 0))
+(def ^mut o : (Option Pos) q)
+(defn mk [a : int] : (Option Pos) (Some (Pos a a)))
+(defn px [s : (Option Pos)] : int (match s (Some p) (.x p) (None) -1))
+
+(defn main [] : int
+  (println (px (.sel t)))                  ; 1
+  (println (px o))                         ; 1
+  (let [x (Some (Pos 3 4))]
+    (set! t (T x 1)))
+  (let [y (mk 7)]
+    (set! o y))
+  (println (px (.sel t)))                  ; 3
+  (println (px o))                         ; 7
+  (set! o (mk 8))
+  (set! t (T None 2))
+  (println (px o))                         ; 8
+  (println (px (.sel t)))                  ; -1
+  (println (px q))                         ; 1
+  0)

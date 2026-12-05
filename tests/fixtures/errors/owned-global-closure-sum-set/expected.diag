@@ -1,7 +1,0 @@
-TUR-E0722
-'hook' is a global whose value holds a closure inside a sum that a `set!` does not free yet
-'chain' is a global whose value holds a closure inside a sum
-'slot' is a global whose value holds a closure inside a sum
-for now hold the closure in a global of its own function type, or in a struct's field
-'act' is a global of a sum whose constructors hold containers or closures
-start it from a constructor whose containers and closures are fresh

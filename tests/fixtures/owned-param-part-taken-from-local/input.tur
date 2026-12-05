@@ -1,0 +1,45 @@
+;; owned-containers-plan R1: a function that moves a part of its by-value
+;; parameter into an owner -- a `match` binder pushed, or stored in a
+;; container place -- consumes the parameter.  A fresh value or a local is
+;; the caller's to give up, so these calls are accepted (a global's value is
+;; refused: errors/owned-global-part-taken-by-callee).
+(defstruct P [xs : (Vec int) k : int])
+(defdata Hs (On (fn [int] int) int))
+
+(def ^mut keep : (Vec (Vec int)) (vec-new))
+(def ^mut fs : (Vec (fn [int] int)) (vec-new))
+(def ^mut gv : (Vec int) (vec-new))
+
+(defn grab-p [t : P] : int
+  (match t
+    (P xs k) (do (vec-push! keep xs) k)))
+
+(defn grab-h [t : Hs] : int
+  (match t
+    (On f k) (do (vec-push! fs f) k)))
+
+(defn pass-h [t : Hs] : int (grab-h t))
+
+(defn stash-p [t : P] : int
+  (match t
+    (P xs k) (do (set! gv xs) k)))
+
+(defn mk-h [z : int] : Hs (On (fn [x : int] : int (+ x z)) z))
+
+(defn main [] : int
+  (println (grab-p (P (vec-of 1 2) 3)))                 ; 3
+  (let [p (P (vec-of 4) 5)]
+    (println (grab-p p)))                               ; 5
+  (println (vec-len (vec-get keep 1)))                  ; 1
+  (println (grab-h (mk-h 10)))                          ; 10
+  (let [h (mk-h 20)]
+    (println (pass-h h)))                               ; 20
+  (println ((vec-get fs 1) 1))                          ; 21
+  (println (stash-p (P (vec-of 7 8 9) 6)))              ; 6
+  (let [c (vec-of 1 2 3 4)]
+    (set! gv c))
+  (println (vec-len gv))                                ; 4
+  (set! keep (vec-new))
+  (set! fs (vec-new))
+  (set! gv (vec-new))
+  0)

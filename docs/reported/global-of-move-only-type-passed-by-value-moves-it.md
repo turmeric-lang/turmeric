@@ -32,8 +32,33 @@ half, which every other move-only global still hits.)
 ```
 
 The same with `(def ^mut g : H (On (fn ...)))` and a second `(use-h g 6)`,
-or a `set!` of `g` after the call. `(set! g h)` from another global of a
+or a `set!` of `g` after the call. A `let` of the global is the same move:
+`(let [c g] (println (sum-ch c 5)))` and then `(sum-ch g 5)` is TUR-E0005
+too, and so is a struct global of a Vec and a closure,
+`(let [r reg] ((.on r) 1))` (found 2026-12-05). `(set! g h)` from another global of a
 move-only struct type marks `h` moved the same way.
+
+The mark is also **not scoped to the function that made it**: a global's
+`Binding` is shared by every body, so a move in one `defn` refuses the
+global's read in every function elaborated after it.
+
+```turmeric
+(defdata L (Cons int L) (Nil))
+(def g : L (Cons 1 (Cons 2 (Nil))))
+(defn len [c : L] : int (match c (Cons h t) (+ h (len t)) (Nil) 0))
+(defn peek [] : int (len g))
+(defn main [] : int
+  (println (peek))
+  (println (len g))   ;; TUR-E0005: binding 'g' was moved
+  0)
+```
+
+The mark is no safety net either: `peek` itself may run any number of
+times. Under `--enable=owned-containers` the case it seemed to guard -- a
+callee that hands a part of its parameter to an owner -- is refused at the
+call instead (TUR-E0719, `ov_binder_consumes_param`; fixture
+`errors/owned-global-part-taken-by-callee`), since a function calling it
+twice put the same part in the owner twice.
 
 ## Root cause
 
@@ -61,10 +86,10 @@ reads the global twice with no error.
    `--enable=owned-containers` a callee that takes its parameter apart,
    `(defn grab [t : L] (match t (Cons xs r) (vec-push! keep xs) ..))`,
    consumes it, and `(grab h)` on a global `h` would hand `keep` a Vec the
-   global still holds -- the move mark is what refuses that today (the
-   second read of `h` is TUR-E0005). A global place is lent this way under
-   the flag already (P7: a struct global passed by value to a lending
-   function).
+   global still holds. That is refused at the call now (TUR-E0719), not by
+   the move mark, which never covered a second call of the caller. A
+   global place is lent this way under the flag already (P7: a struct
+   global passed by value to a lending function).
 2. Short of that, give the E0005 the same help E0201 gives for a local:
    take the parameter `^borrow`.
 
