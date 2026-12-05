@@ -64,7 +64,9 @@
 > and a `^thread-local` one's thread exit frees its last value. A global
 > or struct field that owns something else (a sum carrying a container or
 > a closure that is recursive and generic or holds a closure, or also
-> holds a struct that owns something; a recursive one in a struct field; a nested struct
+> holds a struct that owns something; a recursive one in a struct field
+> beside another owner -- alone with plain fields it leaks what a `set!`
+> lets go of, 2026-12-05; a nested struct
 > holding an rc handle), and a container whose elements own something else (a
 > recursive sum carrying both containers and closures; a key or Set element
 > that owns something), are still refused (TUR-E0722) -- a container of sums
@@ -3711,6 +3713,68 @@ Each phase lands with a leak-checked fixture for what it frees and an
        in there is refused at the move (TUR-E0719), as it is written at the
        move itself. Fixtures `owned-sum-local-over-locals-moved`
        (leak-checked), `errors/owned-sum-local-moves-built-locals`.
+
+     - **A struct global whose field holds a recursive sum of containers**
+       (2026-12-05). `(defstruct S [n : int l : L])` over `(defdata L (Cons
+       (Vec int) L) (Nil))`, as `(def ^mut g : S ..)`, was TUR-E0722 on its
+       first `set!`. A struct place's patch walks containers and boxed
+       leaves, not a field's nodes, and a field read of one is not counted,
+       so making it a place would free nodes a `(.l g)` read still holds.
+       A struct whose fields own nothing but deep sums is therefore no place
+       (`ov_struct_dsum_leak`): its `set!` frees nothing -- the nodes the old
+       value lets go of leak, never freed twice, as before the flag -- and
+       R1 still holds at the value (`elab_owned_check_leaky_set_value`),
+       since what it keeps no one else may free. The value is the struct's
+       constructor here, each deep-sum field read by the deep-sum place's
+       walk (`ov_ds_tail`, with the global's field as its place, `gpath`):
+       fresh nodes and containers, locals and `defn` parameters moved in,
+       the field kept, pushed under a new node or popped, a part or rebuild
+       call over it (which frees nothing there: the field is no owner). A
+       local of the struct's type is moved in, R1 at the constructor it was
+       built with; a builder handed nothing that owns anything, `(mk-s 3)`,
+       and another global of the type are taken whole. A field store
+       `(set! (.l g) ..)` leaks the same way. Refused (TUR-E0719): a deep
+       sum place's value (`(S 1 h)`, which `h`'s next `set!` frees), a
+       builder handed a container its caller keeps, another struct's field;
+       a local moved in and used again is TUR-E0005. Still TUR-E0722: a
+       recursive sum in a struct field beside a container, a closure or
+       another owner (the struct is a place there, and its patch would have
+       to walk the field), and one in a struct nested in the global's. A
+       move-only global handed by value to a function reads as a move of
+       the global (flag-independent,
+       [global-of-move-only-type-passed-by-value-moves-it](../reported/global-of-move-only-type-passed-by-value-moves-it.md)),
+       so `(set! g h)` from another such global marks `h` moved. Fixtures
+       `owned-struct-dsum-field-leaks` (not leak-checked: it leaks by
+       design; the interpreter prints the same),
+       `errors/owned-struct-dsum-field-not-owned`. **Found and fixed on the
+       way** (base language): a `match` binder of a closure field bound by
+       the default arm is emitted as an `int64_t` word, but a branch merge
+       handed it on assigned it uncast to its `void *` temp -- a C
+       `-Wint-conversion` warning (`sum-closure-payload-fresh-call-kept`);
+       the binder's C type is recorded now
+       (`emit_localvar_record_ctype`), so the merge casts it. And
+       `(set! g (Link f g))` left a global marked moved after the store
+       (TUR-E0005 on the next read, flag on or off); a global its own new
+       value consumed holds that value now, as a local does
+       (`global-set-consumes-own-value`).
+
+     - **A use-after-free: a `match` binder of a global's value moved into
+       an owner** (2026-12-05). `(match gh (On f) (set! cg f))` over an
+       immutable `(def gh : H (On (fn ..)))`, `(vec-push! v f)` of the same
+       binder, `(vec-push! keep xs)` of a node's Vec out of `(match gl
+       (Cons xs r) ..)` or out of the field of a struct global of deep sums
+       above, `(match (.l gs) ..)`: the binder has no `let` init, so R1 took
+       it for a local of its own and moved it, and the new owner freed what
+       the global still held -- a heap use-after-free on the next read.
+       A global place's binder was already R2's (a kept view, TUR-E0720);
+       a global that is no place had nothing. R1 now walks a binder to its
+       scrutinee (`ov_binder_shares`, through field reads and binders of
+       binders): one of a global's value, a borrowed view, a container's
+       element or a local bound to one of those is that holder's still,
+       TUR-E0719, at a push, a closure place's `set!` and a struct place's
+       closure field. A parameter's binder is unchanged -- moving it out
+       makes the callee consume the parameter. Fixture
+       `errors/owned-global-binder-moved-into-owner`.
 
      - **A `^mut` deep sum local** (2026-12-05). `(let [^mut acc (Nil)]
        (while .. (set! acc (Cons (vec-of i) acc))) (sum acc))` never freed

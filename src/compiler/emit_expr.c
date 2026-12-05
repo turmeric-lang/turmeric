@@ -24791,6 +24791,13 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                             } else {
                                 buf_printf(body, "%s %s = (%s)__scrut%s%s;\n",
                                            ctype, bname, ctype, acc, mp);
+                                /* match-closure-binder-into-pointer-temp: a
+                                 * closure field read as its int64 word -- record
+                                 * that spelling, so an arm handing it to the
+                                 * match's `void *` merge temp is cast
+                                 * (emit_merge_assign_bridged). */
+                                if (fb_eff.kind == TY_FN && strcmp(ctype, "int64_t") == 0)
+                                    emit_localvar_record_ctype(bname, ctype);
                             }
                             free(bname);
                             free(mp);
@@ -25281,6 +25288,10 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                             } else {
                                 buf_printf(body, "%s %s = (%s)__scrut->%s;\n",
                                            ctype, bname, ctype, mp);
+                                /* (match-closure-binder-into-pointer-temp; see
+                                 * the if-chain twin) */
+                                if (fb->type.kind == TY_FN && strcmp(ctype, "int64_t") == 0)
+                                    emit_localvar_record_ctype(bname, ctype);
                             }
                             free(bname);
                             free(mp);

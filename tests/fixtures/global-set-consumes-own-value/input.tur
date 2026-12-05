@@ -1,0 +1,30 @@
+;; A `^mut` global of a move-only type that its own new value consumes --
+;; `(set! g (Link f g))` -- holds the new value once the store runs, as a
+;; local's `set!` starts it over.  It stayed marked moved, so the next read
+;; of the global was TUR-E0005
+;; (global-of-move-only-type-passed-by-value-moves-it).
+
+(defdata Ch (Link (fn [int] int) Ch) (End))
+
+(def ^mut g : Ch (End))
+
+(defn sum-ch [^borrow c : Ch x : int] : int
+  (match c
+    (Link f t) (+ (f x) (sum-ch t x))
+    (End)      0))
+
+(defn push-id [] : int
+  (set! g (Link (fn [x : int] : int x) g))
+  (sum-ch g 1))
+
+(defn main [] : int
+  (let [k 2]
+    (set! g (Link (fn [x : int] : int (+ x k))
+                  (Link (fn [x : int] : int (* x k)) (End)))))
+  (println (sum-ch g 5))                         ;; 7 + 10 = 17
+  (set! g (Link (fn [x : int] : int x) g))
+  (println (sum-ch g 5))                         ;; 22
+  (println (push-id))                            ;; 1 + 1 + 3 + 2 = 7
+  (set! g (End))
+  (println (sum-ch g 5))                         ;; 0
+  0)

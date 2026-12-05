@@ -8673,6 +8673,7 @@ Expr *elab_set(Elab *e, const Form *call) {
      * may consume the target itself, as `(set! acc (step acc))` does. */
     bool lin_consumed_before = b->is_linear_consumed;
     UsageState usage_before_set = b->usage_state;
+    bool moved_before_set = b->is_moved;
     /* set-bang-open-constructor-refused: the binding's type is the value's
      * expected type, as an annotated `let`'s is its initializer's, so a
      * constructor whose type arguments only the destination decides --
@@ -8703,6 +8704,11 @@ Expr *elab_set(Elab *e, const Form *call) {
     /* owned-containers-plan P6, R1: what a place is given must be an owner. */
     if (g_opt_owned_containers && b->owned_place_id &&
         !elab_owned_check_place_value(b, value))
+        return NULL;
+    /* owned-containers-plan P7, R1: a struct global of deep sums, which
+     * keeps what it is given and leaks what it lets go of. */
+    if (g_opt_owned_containers && !b->owned_place_id && b->is_global &&
+        !elab_owned_check_leaky_set_value(b, value))
         return NULL;
     /* ilp32-tvar-float-payload-truncated: an unascribed TVar word stored into
      * a cell is the `ptr<void>` the read used to be typed. */
@@ -8802,6 +8808,14 @@ Expr *elab_set(Elab *e, const Form *call) {
         !elab_rc_shared_view_var(value)) {
         binding_mark_moved(value->as.var.binding, value->span);
     }
+
+    /* A global its own new value consumed -- `(set! g (Link f g))`, `(set! g
+     * (step g))` -- holds that value once the store runs, as a local's `set!`
+     * starts it over; it stayed moved, so the next read was TUR-E0005
+     * (global-of-move-only-type-passed-by-value-moves-it). */
+    if (b->is_global && b->is_moved && !moved_before_set && !b->is_linear &&
+        !(value->kind == EX_VAR && value->as.var.binding == b))
+        b->is_moved = false;
 
     /* linear-values-without-a-binding-are-not-checked (3): an assignment
      * gives the cell a value nobody has consumed yet.  The checker used to

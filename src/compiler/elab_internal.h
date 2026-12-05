@@ -2645,6 +2645,9 @@ bool elab_owned_check_reads(Elab *e, Binding *fn, Binding *const *params,
 /* owned-containers-plan P6: a `^mut` global holding a closure is a place. */
 void elab_owned_reset_places(void);
 bool elab_owned_check_container_global_set(const Binding *b, Span at);
+/* P7: R1 of a `set!` of a struct global of deep sums, which leaks what it
+ * replaces (ov_struct_dsum_leak). */
+bool elab_owned_check_leaky_set_value(const Binding *b, const Expr *value);
 void elab_owned_note_global_def(Elab *e, Binding *b, const Expr *init,
                                 bool had_forward_refs);
 Form *elab_owned_place_rewrite_call(Elab *e, Form *call);

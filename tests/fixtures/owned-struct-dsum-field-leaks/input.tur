@@ -1,0 +1,89 @@
+;; owned-containers-plan P7: a struct global whose fields own nothing but
+;; recursive sums of containers -- `(defstruct S [n : int l : L])` -- is no
+;; place.  A `set!` of it frees nothing (the nodes the old value lets go of
+;; leak, never freed twice), but R1 still holds at the value: each such field
+;; is fresh, built of locals moved in, or of the global's own field -- kept,
+;; pushed under a new node, popped, or handed through a part or rebuild call;
+;; a struct local of its type is moved in, and a builder handed nothing that
+;; owns anything is taken whole.
+;; It used to be TUR-E0722.  (Not leak-checked: it leaks by design.)
+
+(defdata L (Cons (Vec int) L) (Nil))
+(defstruct S [n : int l : L])
+
+(def ^mut g : S (S 0 (Nil)))
+(def ^mut ^thread-local tl : S (S 0 (Nil)))
+
+(defn tot [t : L] : int
+  (match t
+    (Cons xs r) (+ (vec-len xs) (tot r))
+    (Nil)       0))
+
+;; a rebuild function and a part function over the field
+(defn add [t : L x : int] : L (Cons (vec-of x x) t))
+(defn drop1 [t : L] : L
+  (match t
+    (Cons xs r) r
+    (Nil)       (Nil)))
+
+;; a builder handed nothing that owns anything
+(defn mk-s [k : int] : S (S k (Cons (vec-of 1 2 k) (Nil))))
+
+;; a parameter moved into the global
+(defn put [xs : (Vec int)] : int
+  (set! g (S (+ (.n g) 1) (Cons xs (.l g))))
+  0)
+
+(defn step [c : bool] : int
+  (set! g (S (.n g) (if c
+                      (Cons (vec-of 1) (.l g))
+                      (match (.l g)
+                        (Cons v r) r
+                        (Nil)      (Nil)))))
+  0)
+
+(defn main [] : int
+  (set! g (S 1 (Cons (vec-of 1 2 3) (Nil))))       ;; fresh
+  (set! g (S 2 (Cons (vec-of 4) (.l g))))          ;; push
+  (println (tot (.l g)))                           ;; 4
+  (set! g (S 3 (match (.l g)                       ;; pop
+                 (Cons xs r) r
+                 (Nil)       (Nil))))
+  (println (tot (.l g)))                           ;; 3
+  (let [xs (vec-of 7 8)
+        t  (Cons xs (Nil))]
+    (set! g (S 4 t)))                              ;; a let local moved
+  (println (tot (.l g)))                           ;; 2
+  (set! g (S 5 (add (.l g) 9)))                    ;; rebuild call
+  (println (tot (.l g)))                           ;; 4
+  (set! g (S 6 (drop1 (.l g))))                    ;; part call
+  (println (tot (.l g)))                           ;; 2
+  (put (vec-of 1 2 3))
+  (let [ys (vec-of 5)] (put ys))
+  (println (tot (.l g)))                           ;; 6
+  (println (.n g))                                 ;; 8
+  (step true) (step true) (step false)
+  (println (tot (.l g)))                           ;; 7
+  (match (.l g)
+    (Cons xs r) (do (set! g (S 0 r))
+                    (println (vec-len xs)))        ;; 1
+    (Nil)       (println 0))
+  (println (tot (.l g)))                           ;; 6
+  (set! (.l g) (Cons (vec-of 1 2) (.l g)))         ;; a field store
+  (println (tot (.l g)))                           ;; 8
+  (set! tl (S 1 (Cons (vec-of 1 2) (Nil))))
+  (set! tl (S 2 (Cons (vec-of 3) (.l tl))))
+  (println (tot (.l tl)))                          ;; 3
+  (set! g (mk-s 4))                                ;; a builder call
+  (println (tot (.l g)))                           ;; 3
+  (let [t (Cons (vec-of 1 2) (Nil))
+        s (S 5 t)]
+    (set! g s))                                    ;; a struct local moved
+  (println (tot (.l g)))                           ;; 2
+  (let [s  (S 6 (Cons (vec-of 3) (.l g)))
+        s2 s]
+    (set! g s2))                                   ;; through an alias
+  (println (tot (.l g)))                           ;; 3
+  (set! g (S 9 (Nil)))
+  (println (tot (.l g)))                           ;; 0
+  0)

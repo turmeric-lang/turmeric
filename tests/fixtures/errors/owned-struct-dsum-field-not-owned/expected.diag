@@ -1,0 +1,7 @@
+TUR-E0719
+whose field 'l' holds a recursive sum of containers, which it keeps
+whose fields hold recursive sums of containers, which it keeps, so its new value must be built with its constructor here
+TUR-E0005
+binding 'xs' was moved and cannot be used again
+TUR-E0201
+cannot copy unique value 's'

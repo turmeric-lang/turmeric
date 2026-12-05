@@ -6994,6 +6994,43 @@ static bool ov_slocal_field_take(const Expr *a, Span at) {
 
 /* Why `a` is not an owner the caller can give up, or NULL when it is.  A
  * local that is one is marked moved (its later uses are TUR-E0005). */
+/* R1: why the `match` binder `b` -- a view of its scrutinee's payload --
+ * is not one an owner can take, or NULL.  A binder of a global's value (a
+ * field of one, `(match (.l g) ..)`, a binder of a binder of one, a `let`
+ * alias of one) or of a borrowed view is that holder's still: an owner that
+ * took it would free what the holder keeps.  (A global place's binder and
+ * an element read's are R2's, a kept view, TUR-E0720; a parameter's makes
+ * the callee consume it.) */
+static const char *ov_binder_shares(const Binding *b, int depth) {
+    if (!b || !b->owned_binder_scrut || depth > 16) return NULL;
+    const Expr *sc = ov_peel_fn_arg(b->owned_binder_scrut);
+    for (int fd = 0; sc && fd < 32; fd++) {
+        if (sc->kind == EX_GET_FIELD) {
+            sc = ov_peel(sc->as.get_field_.struct_expr);
+            continue;
+        }
+        /* (a `let` alias, `(let [o g] (match o ..))`) */
+        const Binding *s = sc->kind == EX_VAR ? sc->as.var.binding : NULL;
+        if (s && !s->is_global && !s->is_param && !s->owned_binder_scrut && s->owned_init) {
+            const Expr *in = ov_peel_fn_arg(s->owned_init);
+            if (in && (in->kind == EX_VAR || in->kind == EX_GET_FIELD)) {
+                sc = in;
+                continue;
+            }
+        }
+        break;
+    }
+    if (!sc || sc->kind != EX_VAR || !sc->as.var.binding) return NULL;
+    const Binding *s = sc->as.var.binding;
+    if (s->is_global) {
+        if ((s->source_fn_def && !s->is_mut) || s->owned_place_id) return NULL;
+        return "it is bound by a `match` on a global's value, which the global keeps";
+    }
+    if (s->is_borrow) return "it is bound by a `match` on a borrowed view, owned elsewhere";
+    if (s->owned_binder_scrut) return ov_binder_shares(s, depth + 1);
+    return NULL;
+}
+
 static const char *ov_own_arg_refusal(const Expr *a, Span at) {
     a = ov_peel_fn_arg(a);
     if (!a) return "it is not a value this call can take";
@@ -7164,6 +7201,10 @@ static const char *ov_own_arg_refusal(const Expr *a, Span at) {
                 return "it is a borrowed read of a container's element, which "
                        "that container owns (take it out with vec-pop!, "
                        "vec-remove!, vec-replace! or mutmap-take!)";
+            {
+                const char *why = ov_binder_shares(b, 0);
+                if (why) return why;
+            }
             /* P7: a container (or a glued sum, or a struct of containers) a
              * `let` took from a global, a parameter, a field or an element is
              * that holder's still. */
@@ -16972,6 +17013,52 @@ int64_t owned_place_exit_desc(const Binding *b) {
     return ov_container_desc(&b->type, 0);
 }
 
+/* P7: field `fi` of the struct `def` holds a deep sum (ov_dsum_def), stored
+ * as its node's word (erased to the carrier, erased_adt naming the sum). */
+static bool ov_struct_dsum_field(const AdtDef *def, uint32_t fi, Type *out) {
+    if (!def || !def->ctors[0]) return false;
+    const CtorDef *c = def->ctors[0];
+    if (fi >= c->n_fields || !c->fields[fi].name || c->fields[fi].drop_inner_def) return false;
+    const CtorField *f = &c->fields[fi];
+    Type t;
+    if (f->full_type)
+        t = *f->full_type;
+    else if (f->erased_adt && f->kind == TY_INT)
+        t = type_adt((AdtDef *)f->erased_adt);
+    else
+        return false;
+    if (!ov_dsum_def(&t)) return false;
+    if (out) *out = t;
+    return true;
+}
+
+/* P7: a struct global whose fields own nothing but deep sums, `(defstruct
+ * S [n : int l : L])` of a recursive L of containers.  It is no place: its
+ * `set!` frees nothing, so the nodes the old value lets go of leak -- never
+ * freed twice, as nothing else frees what a global holds (a read of one is
+ * a borrow, R2).  R1 still holds at the `set!` (ov_struct_dsum_leak_value_ok):
+ * each deep sum field of the new value holds nothing anything else frees. */
+static bool ov_struct_dsum_leak(const Type *t) {
+    const AdtDef *def = ov_byval_struct(t);
+    if (!def || def->n_ctors != 1 || !def->ctors[0]) return false;
+    bool any = false;
+    for (uint32_t fi = 0; fi < def->ctors[0]->n_fields; fi++) {
+        if (ov_struct_dsum_field(def, fi, NULL)) {
+            any = true;
+            continue;
+        }
+        const CtorField *f = &def->ctors[0]->fields[fi];
+        if (f->drop_inner_def) return false;
+        if (!f->full_type) {
+            if (f->erased_adt && ov_def_reaches_container(f->erased_adt)) return false;
+            if (ov_scalar_kind(f->kind)) continue;
+            return false;
+        }
+        if (!ov_owns_nothing(*f->full_type, 0)) return false;
+    }
+    return any;
+}
+
 /* A `set!` of a global that holds a container (or a struct that holds one)
  * would leak the one it replaces: a global's container is not dropped on
  * reassignment yet, so the flag refuses it instead (TUR-E0722).  A stopgap:
@@ -16998,6 +17085,9 @@ bool elab_owned_check_container_global_set(const Binding *b, Span at) {
     bool optc = k == OC_NONE && ov_optc_inner(&b->type, NULL);
     bool in_sum = k == OC_NONE && !optc && !ov_struct_holds_owner(&b->type, 0) &&
                   ov_type_reaches_container(&b->type);
+    /* P7: a struct of deep sums leaks the nodes its `set!` lets go of, R1
+     * checked at the value (elab_owned_check_leaky_set_value). */
+    if (in_sum && ov_struct_dsum_leak(&b->type)) return true;
     /* P7: a global whose type a place may have (a struct of optional
      * structs or rc handles, an `(Option Pos)`) that is no place: its
      * initial value is not one it owns, so its `set!` frees nothing. */
@@ -17071,7 +17161,8 @@ bool elab_owned_check_container_global_set(const Binding *b, Span at) {
                             "closure or holds the outer one back; a generic one on "
                             "the int64 carrier that holds itself at another type, or "
                             "the nodes of another generic one; a recursive one in a struct's "
-                            "field; or one in a `^thread-local` global that holds a "
+                            "field beside another owner, or in a nested struct; or one "
+                            "in a `^thread-local` global that holds a "
                             "container its thread's exit cannot free -- in a struct "
                             "field too), "
                             "and a `set!` would leak the one it "
@@ -17249,6 +17340,10 @@ static const char *ov_closure_owner_refusal(Expr *a) {
         if (vb->is_param && vb->owned_lambda_param)
             return "it is a parameter of a lambda, which its caller still owns";
         if (vb->owned_is_read) return "it is a borrowed read of a container's element";
+        {
+            const char *why = ov_binder_shares(vb, 0);
+            if (why) return why;
+        }
         if (vb->is_param) OV_CONSUMED(vb);
         OV_MOVED(vb);
         binding_mark_moved(vb, a->span);
@@ -17403,6 +17498,12 @@ bool elab_owned_check_place_value(const Binding *g, const Expr *value) {
         if (!internal && vb->owned_is_read) {
             ov_place_refuse(value, g->name ? g->name->name : "?",
                             "it is a borrowed read of a container's element");
+            return false;
+        }
+        /* (a binder of a global's value, which the global keeps) */
+        const char *bwhy = internal ? NULL : ov_binder_shares(vb, 0);
+        if (bwhy) {
+            ov_place_refuse(value, g->name ? g->name->name : "?", bwhy);
             return false;
         }
         if (vb->is_param) {
@@ -22009,11 +22110,24 @@ typedef struct {
     Expr          *rbo[8];
     uint32_t       nrbo;
     bool           rbo_over;
+    /* P7: the place is the deep sum field of the struct global `g` at this
+     * path (`(.l g)`), whose `set!` frees nothing of the old value -- it
+     * leaks (ov_struct_dsum_leak): R1 asks only that the new value hold
+     * nothing anything else frees. */
+    uint8_t        gpath[4];
+    uint8_t        gpn;
 } OvDs;
 
+static bool ov_own_path(const Binding *g, const Expr *x, OvLeaf *p);
 static bool ov_ds_is_g(const OvDs *s, const Expr *x) {
     x = ov_peel(x);
-    return s->g && x && x->kind == EX_VAR && x->as.var.binding == s->g;
+    if (!s->g || !x) return false;
+    if (s->gpn) {
+        OvLeaf p;
+        return ov_own_path(s->g, x, &p) && p.n == s->gpn &&
+               memcmp(p.idx, s->gpath, s->gpn) == 0;
+    }
+    return x->kind == EX_VAR && x->as.var.binding == s->g;
 }
 
 static bool ov_ds_part(const OvDs *s, const Expr *x) {
@@ -22255,6 +22369,9 @@ static int ov_ds_part_call_over_g(OvDs *s, const Expr *x) {
         over = true;
     }
     if (!over) return 0;
+    /* (a struct global's field, whose `set!` frees nothing: nothing to take
+     * the node it hands back) */
+    if (s->gpn) return 1;
     /* (a local no callee can reassign: P5's `^mut` deep sum local) */
     if (s->g->is_global &&
         (!fb->owned_sets_known ||
@@ -22325,6 +22442,12 @@ static int ov_ds_rb_call(OvDs *s, const Expr *x, int k, Expr **leaf) {
         }
     }
     if (at < 0 || !lf) return 0;
+    /* (a struct global's field, whose `set!` frees nothing: the callee frees
+     * none of what a global's read hands it either -- no caller's owner) */
+    if (s->gpn) {
+        *leaf = lf;
+        return 1;
+    }
     if (shared) {
         s->why = "it is a call that rebuilds the global's value but is also handed the "
                  "global, or a part of it, a second time, so the value it builds would "
@@ -23042,6 +23165,110 @@ static bool ov_dsum_place_value_ok(const Binding *g, const Expr *value) {
                         "(owned-containers-plan P7)",
                         gn, gn, s.why ? s.why : "it is not one it can own");
     return false;
+}
+
+/* P7: R1 of a `set!` of a struct global whose fields own nothing but deep
+ * sums (ov_struct_dsum_leak), which frees nothing of the old value: the new
+ * value is the struct's constructor (maybe inside the interpreter's argument
+ * `let`, or one the program wrote) whose deep sum fields each hold nothing
+ * anything else frees -- fresh nodes and containers, locals moved in, and
+ * the global's own field at that path (kept, pushed under a new node,
+ * popped, or handed through a part or rebuild call; ov_ds_tail with the
+ * field as its place) -- or the global itself. */
+/* (a call of a struct-of-deep-sums type handed nothing that owns anything --
+ * `(mk-s 3)`: its value holds fresh nodes, or nodes nothing frees, as a
+ * global's of this type) */
+static bool ov_leak_plain_call(const Expr *c, const AdtDef *def) {
+    if (!c || c->kind != EX_CALL || c->as.call_.ctor || c->as.call_.fn_expr ||
+        !call_dispatch_is_static(c) || c->type.kind != TY_ADT || c->type.as.adt_.def != def)
+        return false;
+    for (uint32_t i = 0; i < c->as.call_.n_args; i++) {
+        const Expr *a = c->as.call_.args[i];
+        if (!a || a->type.kind == TY_FN || !ov_owns_nothing(a->type, 0) ||
+            ov_type_reaches_container(&a->type))
+            return false;
+    }
+    return true;
+}
+
+bool elab_owned_check_leaky_set_value(const Binding *b, const Expr *value) {
+    if (!g_opt_owned_containers || !b || !value || !b->is_global ||
+        !ov_struct_dsum_leak(&b->type))
+        return true;
+    const char *gn = b->name ? b->name->name : "?";
+    const AdtDef *def = ov_byval_struct(&b->type);
+    const Expr *c = ov_peel(value);
+    /* (the global itself, or another of its type, which frees nothing either:
+     * a deep sum place's value in one is R2's, refused where it is kept) */
+    if (c && c->kind == EX_VAR && c->as.var.binding &&
+        (c->as.var.binding == b ||
+         (c->as.var.binding->is_global && type_eq(c->as.var.binding->type, b->type))))
+        return true;
+    /* (a call handed nothing that owns anything -- `(mk-s 3)`: its value
+     * holds fresh nodes, or nodes nothing frees, as a global's of this type) */
+    if (ov_leak_plain_call(c, def)) return true;
+    /* (a local of its type, `(let [s (S 1 (Cons v (Nil)))] (set! g s))`:
+     * moved, R1 at the constructor it was built with, or the call) */
+    Binding *loc = NULL;
+    for (int ad = 0; c && c->kind == EX_VAR && ad < 8; ad++) {
+        Binding *vb = (Binding *)c->as.var.binding;
+        if (!vb || vb->is_global || vb->is_param || vb->is_borrow || vb->owned_is_read ||
+            !vb->owned_init || !type_eq(vb->type, b->type))
+            break;
+        if (!loc) loc = vb;
+        c = ov_peel(ov_peel_fn_arg(vb->owned_init));
+    }
+    if (loc && ov_leak_plain_call(c, def)) {
+        OV_MOVED(loc);
+        binding_mark_moved(loc, value->span);
+        return true;
+    }
+    const Expr *lt = NULL;
+    for (int ld = 0; c && c->kind == EX_LET && ld < 4; ld++) {
+        lt = c;
+        c = ov_peel(c->as.let_.body);
+    }
+    if (!c || c->kind != EX_CALL || !c->as.call_.ctor || c->type.kind != TY_ADT ||
+        c->type.as.adt_.def != def || c->as.call_.n_args != def->ctors[0]->n_fields) {
+        experiment_warn_if_used("owned-containers");
+        diag_emit_with_code(DIAG_ERROR, value->span, TUR_E0719_OWN_ARG_NOT_AN_OWNER,
+                            "'%s' is a `^mut` global whose fields hold recursive sums of "
+                            "containers, which it keeps, so its new value must be built "
+                            "with its constructor here, each such field fresh, built of "
+                            "locals (moved) or of the global's own field "
+                            "(owned-containers-plan P7)",
+                            gn);
+        return false;
+    }
+    for (uint32_t fi = 0; fi < c->as.call_.n_args && fi < 256; fi++) {
+        if (!ov_struct_dsum_field(def, fi, NULL)) continue;
+        const Expr *a = ov_csum_arg_value(c->as.call_.args[fi], lt);
+        OvDs s;
+        memset(&s, 0, sizeof s);
+        s.g = b;
+        s.gpath[0] = (uint8_t)fi;
+        s.gpn = 1;
+        if (ov_ds_tail(&s, a, 0)) {
+            for (uint32_t j = 0; j < s.nl; j++) ov_csum_move(s.locs[j]);
+            continue;
+        }
+        const char *fname = def->ctors[0]->fields[fi].name ? def->ctors[0]->fields[fi].name : "?";
+        experiment_warn_if_used("owned-containers");
+        diag_emit_with_code(DIAG_ERROR, a->span, TUR_E0719_OWN_ARG_NOT_AN_OWNER,
+                            "'%s' is a `^mut` global whose field '%s' holds a recursive sum "
+                            "of containers, which it keeps, so that field of its new value "
+                            "must be a constructor over fresh containers and nodes or "
+                            "locals (moved), which may hold the field's old value whole (a "
+                            "push), or a part of it on its own (a pop, `(match (.%s %s) "
+                            "(Cons v r) r ...)`), but %s (owned-containers-plan P7)",
+                            gn, fname, fname, gn, s.why ? s.why : "it is not one it can own");
+        return false;
+    }
+    if (loc) {
+        OV_MOVED(loc);
+        binding_mark_moved(loc, value->span);
+    }
+    return true;
 }
 
 /* `(tur-owned-sum-walk (tur-owned-sum-table (& OLD)) (tur-owned-sum-word OLD)

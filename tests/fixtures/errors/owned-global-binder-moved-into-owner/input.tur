@@ -1,0 +1,45 @@
+;; owned-containers-plan P5/P7, R1: a `match` binder of a global's value is
+;; a view of what the global keeps.  Moving one into an owner -- a closure
+;; place, a Vec -- let that owner free it while the global still held it: a
+;; heap use-after-free on the next read of the global.  Each is refused
+;; (TUR-E0719), for an immutable global, a field of a struct global of
+;; recursive sums (which frees nothing on `set!`), and a global sum of
+;; closures.
+
+(defdata H (On (fn [int] int)) (Off))
+(defdata L (Cons (Vec int) L) (Nil))
+(defstruct S [n : int l : L])
+
+(def gh : H (let [k 3] (On (fn [x : int] : int (+ x k)))))
+(def gl : L (Cons (vec-of 1 2) (Nil)))
+(def ^mut gs : S (S 0 (Nil)))
+(def ^mut cg : (fn [int] int) (fn [x : int] : int x))
+
+(defn into-place [] : int
+  (match gh
+    (On f) (do (set! cg f) 0)
+    (Off)  0))
+
+(defn into-vec [] : int
+  (let [v (vec-new)]
+    (match gh
+      (On f) (do (vec-push! v f) 0)
+      (Off)  0)
+    (vec-len v)))
+
+(defn node-into-vec [] : int
+  (let [keep (vec-new)]
+    (match gl
+      (Cons xs r) (do (vec-push! keep xs) 0)
+      (Nil)       0)
+    (vec-len keep)))
+
+(defn field-into-vec [] : int
+  (let [keep (vec-new)]
+    (match (.l gs)
+      (Cons xs r) (do (vec-push! keep xs) 0)
+      (Nil)       0)
+    (vec-len keep)))
+
+(defn main [] : int
+  (+ (into-place) (into-vec) (node-into-vec) (field-into-vec)))

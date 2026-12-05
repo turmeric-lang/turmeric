@@ -1,0 +1,5 @@
+TUR-E0719
+'cg' is a `^mut` global that owns the closure it holds
+'f': argument 2 of 'vec-push!' is `^own`
+'xs': argument 2 of 'vec-push!' is `^own`
+it is bound by a `match` on a global's value, which the global keeps
