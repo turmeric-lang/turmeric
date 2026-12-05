@@ -2,9 +2,10 @@
 ;; is owned by the global, and a `set!` of the global frees the container
 ;; it held -- so where the global is reassigned, a use that would keep the
 ;; field's option or its container past that is refused (TUR-E0720):
-;; binding it with `let`, unwrapping it, returning it, pushing it, handing
-;; an arm's container back.  A store into the field takes `None` or a fresh
-;; container, never another global's (TUR-E0719).  Handing the field back
+;; binding it with `let`, unwrapping it, returning it, handing an arm's
+;; container back.  A store into the field takes `None` or a fresh
+;; container, never another global's (TUR-E0719), and so does a push into
+;; a Vec that owns its elements (`pushed`).  Handing the field back
 ;; in the new value (`shared-new`) is fine: it keeps it.
 (defstruct Sel [items : (Vec int) path : (Option (Vec int)) n : int])
 

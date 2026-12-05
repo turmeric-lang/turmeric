@@ -3526,8 +3526,7 @@ Each phase lands with a leak-checked fixture for what it frees and an
        a bare type variable (`mutmap-take!`, a user `get-it`) returned a
        MutableMap's Option or record word untagged, so the caller's `(Some
        o)` arm matched nothing; the call-return epilogue re-tags it from the
-       call site's type, as a leaf call's result is. Still open: a persistent
-       Map of `(Option (Vec int))`. Fixtures
+       call site's type, as a leaf call's result is. Fixtures
        `owned-option-container-elem-vec`,
        `owned-option-container-elem-mutmap` (both leak-checked),
        `errors/owned-option-elem-pushed-elsewhere`,
@@ -3535,6 +3534,21 @@ Each phase lands with a leak-checked fixture for what it frees and an
        `errors/owned-option-elem-view-after-set`, and, without the flag,
        `option-niche-container-elem-args` and
        `turi-generic-value-read-retagged`.
+
+     - **A persistent Map of `(Option (Vec int))`** (2026-12-05). Its maps,
+       value boxes and Vecs all leaked: a Map's value rides the same
+       carrier box (map-assoc's argument bridge) as a MutableMap's, so it
+       takes the same descriptor (`ov_optc_box_desc` from
+       `elab_owned_value_desc`), and hamt.c counts the versions holding each
+       box and frees it, with its Vec, with the last -- an overwrite, a
+       dissoc, a merge, a version dropped, a global replaced. A local moved
+       in through map-assoc's `let` is moved itself now (the macro's alias
+       carries the move, `owned_alias_of`), so a later use of it is
+       TUR-E0005; without that, owning the values would have let
+       `(set! gm (map-assoc gm 1 o)) (set! gm (map-new)) (osum o)` read the
+       freed Vec. Fixtures
+       `owned-option-container-elem-map` (leak-checked),
+       `errors/owned-option-elem-map-moved-used-again`.
 
      - **A `^mut` deep sum local** (2026-12-05). `(let [^mut acc (Nil)]
        (while .. (set! acc (Cons (vec-of i) acc))) (sum acc))` never freed

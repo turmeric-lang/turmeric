@@ -1,0 +1,68 @@
+;; A persistent Map of `(Option (Vec int))` stores each value as the
+;; carrier's Option box; under --enable=owned-containers hamt.c counts the
+;; versions holding each box and frees it, with the container a Some holds,
+;; when the last one goes -- an overwrite, a dissoc, a merge, a version
+;; dropped, or a global replaced by set!.  A read lends the value.
+;;
+;; Leak-checked: flag off, every box, Vec and version leaks.
+(def ^mut gm : (Map int (Option (Vec int))) (map-new))
+
+(defn osum [o : (Option (Vec int))] : int
+  (match o
+    (Some xs) (vec-len xs)
+    (None) 0))
+
+(defn mk [n : int] : (Option (Vec int))
+  (if (> n 0) (Some (vec-of n)) (None)))
+
+;; Versions share boxes; each goes with the last version holding it.
+(defn versions [] : int
+  (let [m0 : (Map int (Option (Vec int))) (map-new)
+        m1 (map-assoc m0 1 (Some (vec-of 1 2)))
+        m2 (map-assoc m1 2 (None))
+        m3 (map-assoc m2 1 (Some (vec-of 5 6 7)))
+        m4 (map-dissoc m3 1)]
+    (+ (osum (map-get m1 1))
+       (+ (osum (map-get m3 1))
+          (+ (osum (map-get m2 2)) (map-count m4))))))
+
+(defn merged [] : int
+  (let [a : (Map int (Option (Vec int))) (map-new)
+        a1 (map-assoc a 1 (Some (vec-of 1 2)))
+        b : (Map int (Option (Vec int))) (map-new)
+        b1 (map-assoc b 2 (Some (vec-of 3)))
+        b2 (map-assoc b1 1 (Some (vec-of 4 5 6)))
+        c (map-merge a1 b2)]
+    (+ (match (map-get c 1)
+         (Some ys) (vec-len ys)
+         (None) 0)
+       (+ (osum (map-get c 2)) (map-count c)))))
+
+;; A local moved in by map-assoc.
+(defn moved-in [n : int] : int
+  (let [o (mk n)
+        m : (Map int (Option (Vec int))) (map-new)
+        m1 (map-assoc m 1 o)]
+    (+ (osum (map-get m1 1)) (map-count m1))))
+
+(defn regroup! [k : int v : (Option (Vec int))] : nil
+  (set! gm (map-assoc gm k v)))
+
+(defn global-map [] : int
+  (do (regroup! 1 (Some (vec-of 1 2)))
+      (regroup! 1 (Some (vec-of 3)))
+      (regroup! 2 (None))
+      (set! gm (map-dissoc gm 1))
+      (regroup! 3 (mk 4))
+      (+ (map-count gm) (osum (map-get gm 3)))))
+
+(defn main [] : int
+  (let [^mut i 0]
+    (while (< i 3)
+      (do (println (versions))
+          (println (merged))
+          (println (moved-in 3))
+          (println (moved-in 0))
+          (println (global-map))
+          (set! i (+ i 1)))))
+  0)

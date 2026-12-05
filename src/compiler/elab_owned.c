@@ -7731,6 +7731,10 @@ static int64_t ov_container_desc(const Type *t, int depth) {
             /* P7: a glued sum's box is counted as a container is, and freed
              * with its payload by its glue. */
             if (ov_glue_type(&val)) return ov_glue_desc_as(&val, true) ? 3 : 0;
+            /* P7: an optional container rides the carrier's Option box
+             * (map-assoc's argument bridge), counted the same way and freed
+             * with its container by its glue (ov_optc_box_desc). */
+            if (ov_optc_elem(&val, NULL)) return ov_optc_box_desc(&val) ? 3 : 0;
             /* A plain by-value struct value rides a box the HAMT counts; an
              * rc value is released by its rc ops. */
             return (ov_owning_type(&val) || ov_owns_nothing(val, 0) || val.kind == TY_RC ||
@@ -7749,6 +7753,9 @@ static int64_t ov_container_desc(const Type *t, int depth) {
 int64_t elab_owned_value_desc(const Type *t) {
     /* A Map value's box is the HAMT's (map-assoc's tur_hamt_box_key). */
     if (t && ov_glue_type(t)) return ov_glue_desc_as(t, true);
+    /* ...but an optional container's is the carrier's malloc'd Option box,
+     * which its glue frees with the container. */
+    if (t && ov_optc_elem(t, NULL)) return ov_optc_box_desc(t);
     return (t && ov_is_container(t)) ? ov_container_desc(t, 1) : 0;
 }
 
@@ -7767,10 +7774,10 @@ static int64_t ov_elem_desc(const Type *t) {
     /* A glued sum or a struct of containers (P7). */
     if (ov_glue_type(&val)) return ov_glue_desc_as(&val, k == OC_MAP);
     /* P7: an optional container -- a Vec's word is the container or 0, a
-     * MutableMap's the carrier box around it (ov_optc_box_desc). */
+     * MutableMap's or a Map's the carrier box around it (ov_optc_box_desc). */
     Type in;
     if (ov_optc_elem(&val, &in))
-        return k == OC_VEC ? ov_container_desc(&in, 1) : k == OC_MUTMAP ? ov_optc_box_desc(&val) : 0;
+        return k == OC_VEC ? ov_container_desc(&in, 1) : ov_optc_box_desc(&val);
     return ov_is_container(&val) ? ov_container_desc(&val, 1) : 0;
 }
 
@@ -8005,7 +8012,8 @@ static bool ov_drop_eligible(const Type *t, OvKind *kind, bool *closures) {
             if (vopen) return true;
             /* P7 N: containers as values, counted per entry (hamt.c); P7: a
              * glued sum's box, or a struct of containers', the same way. */
-            if (ov_is_container(&val) || ov_glue_type(&val)) return ov_elem_desc(t) != 0;
+            if (ov_is_container(&val) || ov_glue_type(&val) || ov_optc_elem(&val, NULL))
+                return ov_elem_desc(t) != 0;
             /* P7: a plain by-value struct value (a wide one rides a box the
              * HAMT counts by the map's value ops; map-merge retains what it
              * copies), read back as a copy; an rc<T> value, whose entry holds
@@ -12576,7 +12584,9 @@ void elab_owned_note_let_init(Binding *b, const Expr *init) {
               * the alias (`(let [b a] (vec-push! outer b))`, or the alias a
               * vec-set! binds its value to) moves the local it is too, so a
               * later use of that one is a use after the move. */
-             ov_is_container(&b->type) || ov_glue_type(&b->type)))
+             ov_is_container(&b->type) || ov_glue_type(&b->type) ||
+             /* ...and an optional container (map-assoc's `__tur_mv__`). */
+             ov_optc_elem(&b->type, NULL)))
             b->owned_alias_of = pi->as.var.binding;
         /* P7: a `let` of a container field of a struct local shares what the
          * struct holds, so the struct may not move into a container. */
