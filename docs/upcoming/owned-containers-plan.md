@@ -4206,9 +4206,22 @@ R1's own rule; any other local moved in (using it again is
        reads deep, `(vec-len (.ys (.inn (keep-o o))))`, re-runs the hoists
        of the reads and the call around the inner one, as their own
        elaboration would have, instead of stopping at the inner one (which
-       leaked the part's container). Still leaking: the same two-deep read as
-       the function's value in an effect unit. Fixture
-       `owned-struct-handed-on-one-arm` (leak-checked). Found on the way, a
+       leaked the part's container). The same two-deep read as the
+       function's value in an effect unit, where the operand hoist binds the
+       inner read, `(let [__ctlhoist_N (.inn (keep-o o))] (.ys
+       __ctlhoist_N))`, is a fresh source when the struct it binds is fresh
+       and the read takes the one field of it that owns anything
+       (`ov_let_yields_fresh`); a struct with a second owning field there
+       still leaks it (the hoist's `let` drops nothing). A consuming getter
+       that reads through a typed identity, `(defn tagk [o : O] (.tag
+       (keep-o o)))`, is the field read of its argument too, so its result is
+       fresh where the argument is and the argument's other parts are freed
+       -- on both engines: the interpreter binds the read's call operand
+       ahead of it, `(let [__ctlhoist_N (keep-o o)] (.tag __ctlhoist_N))`,
+       which refused `(vec-push! g (tagk (mko 6)))` there (TUR-E0719) while
+       the compiled build took it. Fixtures `owned-struct-handed-on-one-arm`,
+       `owned-part-leaf-read-value-effect-unit`, `owned-getter-through-identity`
+       (leak-checked). Found on the way, a
        base leak: in an effect unit a function whose tail builds a struct
        over a fresh sum, `(G (ok k) 7)`, leaked the sum's box -- the tail
        `let` the operand hoist makes is emitted inline and never handed the

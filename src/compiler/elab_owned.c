@@ -3489,8 +3489,29 @@ static bool ov_let_yields_fresh(const Expr *x, int depth) {
      * __ctlhoist_N))` in a unit with an effect: it was made after the owned
      * pass, so its local frees none of the struct's other fields.) */
     if (elab_let_is_ctl_hoist(x) && tail &&
-        (tail->kind == EX_GET_FIELD || gtail))
-        return false;
+        (tail->kind == EX_GET_FIELD || gtail)) {
+        /* ...unless there is nothing for it to free: the struct it binds is
+         * fresh and the read takes the one field that owns anything --
+         * `(let [__ctlhoist_N (.inn (keep-o o))] (.ys __ctlhoist_N))`, the
+         * two-deep read `(.ys (.inn (keep-o o)))` as a function's value in
+         * a unit with an effect, over an `Inn [ys : (Vec int) k : int]`. */
+        const Binding *hb = x->as.let_.n == 1 ? x->as.let_.bindings[0].binding : NULL;
+        const Expr *hse = tail->kind == EX_GET_FIELD
+            ? ov_peel(tail->as.get_field_.struct_expr) : NULL;
+        const AdtDef *hdef = hb ? ov_byval_struct(&hb->type) : NULL;
+        if (!hdef || !hse || hse->kind != EX_VAR || hse->as.var.binding != hb ||
+            hb->is_mut || hb->is_mut_cell || !ov_is_container(&tail->type) ||
+            hdef->n_ctors != 1 || !hdef->ctors || !hdef->ctors[0])
+            return false;
+        const CtorDef *hc = hdef->ctors[0];
+        for (uint32_t fi = 0; fi < hc->n_fields; fi++)
+            if (fi != tail->as.get_field_.field_idx &&
+                !(hc->fields[fi].full_type
+                      ? ov_owns_nothing(*hc->fields[fi].full_type, 0)
+                      : ov_scalar_kind(hc->fields[fi].kind)))
+                return false;
+        return ov_struct_whole_fresh(x->as.let_.bindings[0].init, hdef, depth + 1);
+    }
     /* ...or a container leaf of a nested part of one, `(. (. o inn) ys)`:
      * the struct and its parts fresh, and the rest of the `let` lending that
      * leaf (the walk at its path). */
@@ -13582,6 +13603,19 @@ static const Expr *ov_projection_body_k(const Expr *c, bool part) {
     }
     const Expr *b = ov_peel(fd->body);
     while (b && b->kind == EX_DO && b->as.do_.n == 1) b = ov_peel(b->as.do_.items[0]);
+    /* (the interpreter binds a field read's call operand ahead of it,
+     * `(let [__ctlhoist_N (keep-h o)] (.tag __ctlhoist_N))`: the read
+     * `(.tag (keep-h o))`, its struct the hoisted call) */
+    const Expr *hinit = NULL;
+    if (b && elab_let_is_ctl_hoist(b) && b->as.let_.n == 1 && b->as.let_.body) {
+        const Expr *hb = ov_peel(b->as.let_.body);
+        const Expr *hv = hb && hb->kind == EX_GET_FIELD
+                             ? ov_peel(hb->as.get_field_.struct_expr) : NULL;
+        if (!hv || hv->kind != EX_VAR || hv->as.var.binding != b->as.let_.bindings[0].binding)
+            return NULL;
+        hinit = b->as.let_.bindings[0].init;
+        b = hb;
+    }
     if (!ov_cstruct_elem(&p->type)) return NULL;
     /* ...or a getter's call over it, `(defn keep [o : H] (tag-of o))`: the
      * same field, of the same struct type. */
@@ -13606,7 +13640,9 @@ static const Expr *ov_projection_body_k(const Expr *c, bool part) {
     } else if (!ov_is_container(&b->type)) {
         return NULL;
     }
-    const Expr *se = ov_peel(b->as.get_field_.struct_expr);
+    /* (through a typed identity that hands its parameter back unchanged,
+     * `(defn tagk [o : H] (.tag (keep-h o)))`: the same field of `o`) */
+    const Expr *se = ov_peel_identity(hinit ? hinit : b->as.get_field_.struct_expr);
     if (!se || se->kind != EX_VAR || se->as.var.binding != p) return NULL;
     return b;
 }
