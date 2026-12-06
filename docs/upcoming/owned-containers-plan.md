@@ -1871,10 +1871,9 @@ Each phase lands with a leak-checked fixture for what it frees and an
      parameter as a local, which the bare-nullary grounding
      (`ng_bare_nullary_ctor`) did not look through. A `let`-bound one is
      grounded now too -- the local, its initializer and the use
-     (`ng_bare_nullary_local`). And `tur --interpret` reads a
-     `MutableMap`'s struct or sum value back wrong
-     ([mutmap-any-value-tag-lost-in-interpreter](../reported/mutmap-any-value-tag-lost-in-interpreter.md),
-     widened). Fixtures: `owned-glued-sum-read-matched` (leak-checked, the
+     (`ng_bare_nullary_local`). `tur --interpret` read a
+     `MutableMap`'s struct or sum value back wrong until 2026-12-06
+     ([mutmap-any-value-tag-lost-in-interpreter](../archive/mutmap-any-value-tag-lost-in-interpreter.md)). Fixtures: `owned-glued-sum-read-matched` (leak-checked, the
      same output on all three engines and flag off),
      `errors/owned-glued-sum-read-kept`, and `bare-nullary-ctor-arg-under-tyvar-param`'s
      `vec-set!` cases.
@@ -1917,8 +1916,8 @@ Each phase lands with a leak-checked fixture for what it frees and an
      of the chain is consumed, as a pushed parameter is. A take of one
      (`vec-pop!`, ...) hands out its containers, and frees the element's box
      since 2026-12-03 (the takes bullet below). Under `--interpret` a `MutableMap` of them
-     reads back wrong
-     ([mutmap-any-value-tag-lost-in-interpreter](../reported/mutmap-any-value-tag-lost-in-interpreter.md)).
+     read back wrong until 2026-12-06
+     ([mutmap-any-value-tag-lost-in-interpreter](../archive/mutmap-any-value-tag-lost-in-interpreter.md)).
      Fixtures: `owned-struct-elements`, `owned-global-struct-elements`,
      `owned-mutmap-struct-elements`, `owned-map-struct-elements`
      (leak-checked; all but the `MutableMap` one the same on all three
@@ -1945,9 +1944,9 @@ Each phase lands with a leak-checked fixture for what it frees and an
      (`elab_owned_take_hands_over`, in `fnfield_fresh_walk`). Not yet: a
      struct passed whole to a function that keeps it is moved and not
      dropped there (the P5 struct-local gap; one the function only reads is
-     lent since 2026-12-03), and `--interpret` crashes calling a closure field
-     of a `MutableMap` read
-     ([mutmap-any-value-tag-lost-in-interpreter](../reported/mutmap-any-value-tag-lost-in-interpreter.md)).
+     lent since 2026-12-03), and `--interpret` crashed calling a closure field
+     of a `MutableMap` read until 2026-12-06
+     ([mutmap-any-value-tag-lost-in-interpreter](../archive/mutmap-any-value-tag-lost-in-interpreter.md)).
      Fixtures: `owned-closure-struct-elements` (leak-checked, the same
      output on all three engines and flag off), the closure case of
      `owned-mutmap-struct-elements`, `errors/owned-closure-struct-element-refused`.
@@ -5387,8 +5386,9 @@ R1's own rule; any other local moved in (using it again is
      ops), and `ov_type_form` spells `any` for the `set!`'s ascription.
      This was the last corpus fixture refused TUR-E0722:
      `r7rs-threads-stress`'s shared `(Map int any)`, reassigned by
-     `map-assoc` under a mutex. Filed, flag-independent:
-     [mutmap-any-value-tag-lost-in-interpreter](../reported/mutmap-any-value-tag-lost-in-interpreter.md).
+     `map-assoc` under a mutex. Filed, flag-independent, and fixed
+     2026-12-06: [mutmap-any-value-tag-lost-in-interpreter](../archive/mutmap-any-value-tag-lost-in-interpreter.md) -- its
+     `MutableMap` stores a float since.
      Fixture: `owned-global-any-containers` (leak-checked; the interpreter
      prints the same).
    - **A recursive sum of containers** (built 2026-12-03): `(def ^mut stack
