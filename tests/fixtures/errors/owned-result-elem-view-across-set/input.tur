@@ -1,0 +1,11 @@
+;; owned-containers-plan P7: a Vec of `(Result (Vec int) cstr)` owns its
+;; elements, so a match binder of a read is a view of the element's Vec --
+;; held across the vec-set! that frees it, it would read freed memory.
+(defn mk [n : int] : (Result (Vec int) cstr) (ok (vec-of n n)))
+(defn main [] : int
+  (let [w : (Vec (Result (Vec int) cstr)) (vec-new)]
+    (vec-push! w (mk 3))
+    (println (match (vec-get w 0)
+               (Ok v) (do (vec-set! w 0 (mk 1)) (vec-len v))
+               (Err e) 0)))
+  0)

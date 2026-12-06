@@ -7187,6 +7187,8 @@ static int64_t none(void);
 static bool none_qu(int64_t);
 static int64_t unwrap_hyor_hycarrier(int64_t, int64_t);
 static void option_hyfree(int64_t);
+static int64_t ok(int64_t);
+static int64_t err(int64_t);
 static void result_hyfree(int64_t);
 static bool result_hyeq_qu(int64_t, int64_t, int64_t, int64_t);
 static bool _un_untur_hyq_hyis_hyerr_qu(void *);
@@ -9443,6 +9445,14 @@ static int64_t unwrap_hyor_hycarrier(int64_t o, int64_t dflt) {
 static void option_hyfree(int64_t o) {
         if (o) free((void*)(intptr_t)o);
   
+}
+
+static int64_t ok(int64_t x) {
+        return ctor_Result_Ok(x);
+}
+
+static int64_t err(int64_t e) {
+        return ctor_Result_Err(e);
 }
 
 static void result_hyfree(int64_t r) {

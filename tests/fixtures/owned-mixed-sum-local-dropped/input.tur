@@ -1,0 +1,41 @@
+;; owned-containers-plan P5: a by-value sum local holding a container on one
+;; constructor and a closure on another -- (Result (Vec int) (fn [int] int))
+;; -- owns both. The local's free drops the container; the base drop of a
+;; fresh sum local drops the closure (a binder that only reads the Vec is
+;; no escape of it). Before, neither half was ever dropped.
+(defn mk [n : int] : (Result (Vec int) (fn [int] int))
+  (if (> n 0) (ok (vec-of n n)) (err (fn [x : int] : int (+ x n)))))
+(defn rd [r : (Result (Vec int) (fn [int] int))] : int
+  (match r (Ok v) (vec-len v) (Err g) (g 10)))
+(defn matched [] : int
+  (let [s (mk -1) t (mk 2)]
+    (+ (match s (Ok v) (vec-len v) (Err g) (g 10))
+       (match t (Ok v) (vec-len v) (Err g) (g 10)))))
+(defn lent [] : int
+  (let [r (mk 3) s (mk -1)]
+    (+ (rd r) (rd s))))
+(defn pushes [] : int
+  (let [w : (Vec (Result (Vec int) (fn [int] int))) (vec-new)
+        s (mk 2)
+        t (mk -3)]
+    (vec-push! w s)
+    (vec-push! w t)
+    (+ (rd (vec-get w 0)) (rd (vec-get w 1)))))
+(defn takev [] : int
+  (let [w : (Vec (Vec int)) (vec-new) s (mk 4)]
+    (match s (Ok v) (vec-push! w v) (Err g) (println (g 1)))
+    (vec-len w)))
+(defn keepg [] : int
+  (let [w : (Vec (fn [int] int)) (vec-new) s (mk -2)]
+    (match s (Ok v) (println (vec-len v)) (Err g) (vec-push! w g))
+    (+ (vec-len w) ((vec-get w 0) 5))))
+(defn alias [] : int
+  (let [s (mk 3) u s] (rd u)))
+(defn main [] : int
+  (println (matched))
+  (println (lent))
+  (println (pushes))
+  (println (takev))
+  (println (keepg))
+  (println (alias))
+  0)

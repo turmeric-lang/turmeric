@@ -4072,6 +4072,76 @@ R1's own rule; any other local moved in (using it again is
        Handing the cell's value to an `^own` slot is TUR-E0719
        (`errors/owned-mut-optc-captured-handed-to-own`): a lambda still
        reads it. Fixture `owned-mut-optc-local` (leak-checked).
+     - **A container of `(Result C E)`, and a sum local of containers and
+       closures** (2026-12-06). A `(Vec (Result (Vec int) cstr))` (or a
+       MutableMap or Map of one) leaked every element's Vec: a by-value sum
+       of containers that is neither a node nor a glued sum had no element
+       kind. It is one now (`ov_vcsum_elem`), freed through kind-5 glue
+       that drops the live constructor's containers by their descriptors,
+       then its closures and payload boxes (`emit_owned_glue_sum_containers`)
+       -- with R1 at a push, R2 views for a read's binders (a view held
+       across `vec-set!` is TUR-E0720,
+       `errors/owned-result-elem-view-across-set`), and a take (`vec-pop!`,
+       `mutmap-take!`, `vec-replace!`) a fresh source. A local of
+       `(Result (Vec int) (fn [int] int))` was never dropped at all: the
+       local's free now takes the containers (`ov_csum_local_type` admits a
+       closure beside a container and binds it `_`), and the base drop of a
+       fresh sum local takes the closures -- which it now also does for
+       `(Result int (fn [int] int))` from `ok`/`err`, flag or no flag (a
+       plain payload on the other arm, `(ok n)`, read as not fresh, and a
+       `Vec`/`cstr` binder read as an escape of the closure). Still
+       leaking: a `^mut` one that is `set!`, an early-returned one, and a
+       fresh one passed straight to a reader (its closure)
+       ([mixed-container-closure-sum-local-partly-leaks](../reported/mixed-container-closure-sum-local-partly-leaks.md)).
+       Also fixed (pre-existing, flag on): a persistent Map's constructor
+       literal value, `(map-assoc m 1 (ok 5))`, leaked its value box -- the
+       literal's open type hid the by-value sum, so the map's value probes
+       read the binding's type instead. Fixtures `owned-result-elem`,
+       `owned-mixed-sum-local-dropped`, `owned-map-literal-ctor-value-freed`,
+       `result-closure-local-dropped` (all leak-checked).
+     - **A struct with a `(Result C E)` field** (2026-12-06). `(defstruct H
+       [r : (Result (Vec int) cstr) n : int])` leaked the field's Vec as a
+       local, and as an element of a Vec, MutableMap or Map: a struct field
+       holding a by-value sum of containers had no drop and no element kind.
+       A local bound fresh now frees it (`ov_slocal_csum_field`,
+       `ov_csum_field_drop_call` -- the field bound and freed as a sum local
+       is). Such a struct is an element kind (`ov_vsum_cstruct`): its glue
+       walks the field in place (`emit_owned_glue_struct_fields` calls
+       `emit_owned_glue_sum_containers` at the field's member path). R1 holds
+       at a push of a constructor over a global, a parameter or another
+       element's field (TUR-E0719); R2 makes a field read of an element a
+       borrow of the element (TUR-E0720 when held across `vec-set!` or
+       pushed elsewhere). A fresh struct passed straight to a reader,
+       discarded, or read for one field, `(rl (.r (mkh 3)))`, `(.n (mkh 5))`,
+       is bound and its owned fields freed after the call -- for an
+       `(Option (Vec int))` field too, whose field read leaked the same way.
+       Still leaking, never freeing early: a local passed through an
+       identity function, a function whose value or `return` hands out the
+       sum FIELD of a fresh struct local, and a `(Vec (Option (Result (Vec
+       int) cstr)))` element
+       ([struct-sum-field-handed-out-leaks](../reported/struct-sum-field-handed-out-leaks.md)).
+       Fixtures `owned-struct-result-field` (leak-checked),
+       `errors/owned-struct-result-field-view-across-set`,
+       `errors/owned-struct-result-field-payload-kept`,
+       `errors/owned-struct-result-field-global-arg`.
+     - **A struct handed out by an early `return`** (2026-12-06). `(let [b
+       (B (vec-of 1 2) 2)] (when d (return b)) (B (vec-of 3) (.n b)))` leaked
+       on both paths, for any struct of containers (a plain `(Vec int)`
+       field, an `(Option (Vec int))` or a `(Result (Vec int) cstr)` one):
+       the local was not dropped on the path that leaves without it, and the
+       function was no fresh struct source, since the inference read only
+       the body's value. Now each owned field of the local is dropped on the
+       other paths (`ov_sv_cond_handoff` takes a `return` of the whole
+       local as handing the field, and builds the optional-container and
+       sum-field drops too), and a function every `return` of which hands
+       out a struct built fresh, or a local of the function bound to one
+       whose fields nothing else keeps (`ov_struct_local_returned_fresh`), is
+       a fresh source -- the caller frees what it reads, and a push takes it
+       (which was TUR-E0719 before). A struct handed on as the `let`'s value
+       is dropped by a body `return` of another value too
+       (`ov_owe_xfer_returns`). A local whose field another binding names
+       (`k (.xs b)`) is no such source, and leaks as before. Fixture
+       `owned-struct-early-return` (leak-checked).
      - **The JIT's cc fallback read the first compile's glue types**
        (2026-12-05, a compiler use-after-free). `tur jit` that declines a
        program falls back to the cc path in the same process; the owned

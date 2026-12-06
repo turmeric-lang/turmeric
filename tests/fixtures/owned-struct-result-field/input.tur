@@ -1,0 +1,123 @@
+;; owned-struct-result-field -- a struct whose field is a by-value sum that
+;; holds a container, `(Result (Vec int) cstr)` or a defdata of a Vec, is
+;; dropped as a local when it is bound fresh, and owned as an element of a
+;; Vec, a MutableMap and a Map: the element glue frees the field in place.
+;; A fresh struct -- either field kind, and an (Option (Vec int)) field --
+;; read for one field, passed to a reader, or discarded frees its fields.
+;; Run under the leak check (requires.leak-check).
+(defstruct H [r : (Result (Vec int) cstr) n : int])
+(defdata Sh (Ci (Vec int)) (Sq int))
+(defstruct K [s : Sh n : int])
+(defn rl [r : (Result (Vec int) cstr)] : int (match r (Ok v) (vec-len v) (Err e) -1))
+(defn mk [n : int] : (Result (Vec int) cstr) (if (> n 0) (ok (vec-of n n)) (err "z")))
+(defn mkh [n : int] : H (H (mk n) n))
+(defn ms [n : int] : Sh (if (> n 0) (Ci (vec-of n n n)) (Sq n)))
+(defn sl [s : Sh] : int (match s (Ci v) (vec-len v) (Sq k) k))
+(defn keep-h [h : H] : H h)
+(defstruct O [o : (Option (Vec int)) n : int])
+(defn ol [o : (Option (Vec int))] : int (match o (Some v) (vec-len v) (None) -1))
+(defn mko [n : int] : O (O (if (> n 0) (Some (vec-of n n)) (None)) n))
+(defn hn [h : H] : int (+ (.n h) (rl (.r h))))
+(defn on [o : O] : int (+ (.n o) (ol (.o o))))
+
+;; Locals.
+(defn loc-read [] : int
+  (let [h (H (mk 4) 1)] (+ (.n h) (rl (.r h)))))
+(defn loc-copy-out [] : int
+  (let [h   (H (mk 4) 1)
+        out : (Vec (Vec int)) (vec-new)]
+    (match (.r h) (Ok v) (do (vec-push! out v) 0) (Err e) 0)
+    (vec-len out)))
+(defn loc-moved [] : int
+  (let [h (H (mk 5) 1)
+        g (keep-h h)]
+    (rl (.r g))))
+(defn loc-defdata [n : int] : int
+  (let [k (K (ms n) 1)] (+ (.n k) (sl (.s k)))))
+(defn loc-err [] : int
+  (let [h (H (mk -3) 1)] (rl (.r h))))
+
+;; Elements.
+(defn add-r [w : (Vec H) r : (Result (Vec int) cstr)] : int
+  (vec-push! w (H r 9))
+  (vec-len w))
+(defn total [w : (Vec H)] : int
+  (let [^mut s 0
+        ^mut i 0]
+    (while (< i (vec-len w))
+      (set! s (+ s (rl (.r (vec-get w i))) (.n (vec-get w i))))
+      (set! i (+ i 1)))
+    s))
+(def ^mut gw : (Vec H) (vec-new))
+(defn vec-elems [] : int
+  (let [w : (Vec H) (vec-new)]
+    (vec-push! w (mkh 3))
+    (vec-push! w (mkh -1))
+    (add-r w (mk 4))
+    (let [r (mk 5)] (vec-push! w (H r 2)))
+    (let [h (H (mk 6) 3)] (vec-push! w h))
+    (vec-set! w 1 (mkh 7))
+    (let [p (vec-pop! w)] (+ (rl (.r p)) (* 100 (vec-len w))))))
+(defn mutmap-elems [] : int
+  (let [m : (MutableMap int H) (mutmap-new)]
+    (mutmap-set! m 1 1 (mkh 2))
+    (mutmap-set! m 2 2 (mkh 3))
+    (mutmap-set! m 1 1 (mkh 4))
+    (let [t (mutmap-take! m 2 2)]
+      (+ (rl (.r t)) (* 10 (rl (.r (mutmap-get m 1 1))))))))
+(defn map-elems [] : int
+  (let [m  (map-assoc (map-assoc (map-new) 1 (mkh 2)) 2 (mkh 3))
+        m2 (map-assoc m 1 (mkh 5))]
+    (+ (rl (.r (map-get m2 1))) (* 10 (rl (.r (map-get m 1)))))))
+(defn elem-field-read [] : int
+  (let [w : (Vec H) (vec-new)]
+    (vec-push! w (mkh 3))
+    (match (.r (vec-get w 0)) (Ok v) (vec-len v) (Err e) 0)))
+(defn ctor-args [] : int
+  (let [w : (Vec H) (vec-new)]
+    (vec-push! w (H (ok (vec-new)) 1))
+    (vec-push! w (H (err "x") 2))
+    (vec-push! w (mkh 4))
+    (total w)))
+(defn global-place [] : int
+  (vec-push! gw (mkh 2))
+  (vec-push! gw (mkh 3))
+  (set! gw (vec-new))
+  (vec-push! gw (mkh 5))
+  (total gw))
+(defn elem-bound [] : int
+  (let [w : (Vec H) (vec-new)]
+    (vec-push! w (mkh 2))
+    (let [h (vec-get w 0)] (+ (rl (.r h)) (.n h)))))
+(defn build [k : int] : (Vec H)
+  (let [w    : (Vec H) (vec-new)
+        ^mut i 0]
+    (while (< i k) (vec-push! w (mkh i)) (set! i (+ i 1)))
+    w))
+
+(defn main [] : int
+  (println (loc-read))
+  (println (loc-copy-out))
+  (println (loc-moved))
+  (println (loc-defdata 3))
+  (println (loc-defdata -2))
+  (println (loc-err))
+  (println (vec-elems))
+  (println (mutmap-elems))
+  (println (map-elems))
+  (println (elem-field-read))
+  (println (ctor-args))
+  (println (global-place))
+  (println (elem-bound))
+  (println (let [w (build 4)] (total w)))
+  (println (rl (.r (mkh 3))))
+  (println (hn (mkh 3)))
+  (println (hn (H (mk 4) 1)))
+  (println (do (mkh 3) 0))
+  (println (.n (mkh 5)))
+  (println (let [w : (Vec H) (vec-new)] (vec-push! w (mkh 2)) (hn (vec-pop! w))))
+  (println (ol (.o (mko 3))))
+  (println (on (mko 3)))
+  (println (do (mko 3) 0))
+  (println (.n (mko 5)))
+  0)

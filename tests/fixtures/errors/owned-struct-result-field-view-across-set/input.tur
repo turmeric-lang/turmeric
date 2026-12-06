@@ -1,0 +1,13 @@
+;; Refused under --enable=owned-containers (owned-containers-plan R1/R2):
+(defstruct H [r : (Result (Vec int) cstr) n : int])
+(defn rl [r : (Result (Vec int) cstr)] : int (match r (Ok v) (vec-len v) (Err e) -1))
+(defn mk [n : int] : (Result (Vec int) cstr) (if (> n 0) (ok (vec-of n n)) (err "z")))
+(defn mkh [n : int] : H (H (mk n) n))
+;; x borrows the field of an element, which vec-set! drops.
+(defn f [] : int
+  (let [w : (Vec H) (vec-new)]
+    (vec-push! w (mkh 3))
+    (let [x (.r (vec-get w 0))]
+      (vec-set! w 0 (mkh 1))
+      (rl x))))
+(defn main [] : int (println (f)) 0)

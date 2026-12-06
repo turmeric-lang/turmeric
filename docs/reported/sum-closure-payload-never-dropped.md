@@ -12,6 +12,17 @@ for a tail or self call. 24 B per call before, 0 now; fixture
 `sum-closure-payload-arg-to-reader-freed` (leak-checked: a `^borrow` reader,
 a by-value one, a constructor written there, a second argument, 50 turns).
 
+**Narrowed 2026-12-06:** a `(Result int (fn [int] int))` built by the
+constructor functions, `(if c (ok n) (err (fn ..)))`, is dropped too: a
+wrapper call over a plain payload (`(ok n)`) read as not fresh in
+`sum_tail_builds_fresh_closure`, where the constructor itself, `(Ok n)`, was
+fine. A match binder that cannot hold the closure -- a `cstr`, or a stdlib
+container of plain values, read by `vec-len` -- is no escape of it any more
+(`scp_type_holds_no_closure`), so `(Result (Vec int) (fn [int] int))` drops
+its closure as well (its container is the owned pass's:
+[mixed-container-closure-sum-local-partly-leaks](mixed-container-closure-sum-local-partly-leaks.md)).
+Fixture `result-closure-local-dropped` (leak-checked; 96 B before, 0 now).
+
 **Narrowed 2026-12-05:** a non-generic `defdata` of closures, `(On (fn [int]
 int)) (Off)`, is dropped as an Option is (the drop walk read only type
 applications, so `(let [o (On (fn ...))] ...)` leaked), and so is a sum built

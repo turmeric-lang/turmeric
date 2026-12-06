@@ -1,0 +1,30 @@
+;; A by-value sum local whose closure sits in a Result -- (Result int (fn [int]
+;; int)) -- built by the ok/err constructor functions, is dropped at scope
+;; exit as an (Option (fn ..)) local is. Before, the plain payload on the
+;; other arm, (ok n), made the source read as not fresh, so the closure
+;; leaked. A binder that cannot hold the closure (an int, a cstr) is no
+;; escape of it.
+(load "stdlib/cstr.tur")
+(defn mk [n : int] : (Result int (fn [int] int))
+  (if (> n 0) (ok n) (err (fn [x : int] : int (+ x n)))))
+(defn mks [n : int] : (Result cstr (fn [int] int))
+  (if (> n 0) (ok "pos") (err (fn [x : int] : int (* x n)))))
+(defn rd [r : (Result int (fn [int] int))] : int (match r (Ok v) v (Err g) (g 10)))
+(defn matched [] : int
+  (let [s (mk -1) t (mk 4)]
+    (+ (match s (Ok v) v (Err g) (g 10))
+       (match t (Ok v) v (Err g) (g 10)))))
+(defn lent [] : int
+  (let [s (mk -2)] (rd s)))
+(defn straight [] : int
+  (+ (rd (mk -3)) (rd (mk 5))))
+(defn strs [] : int
+  (let [s (mks -2) t (mks 1)]
+    (+ (match s (Ok v) (cstr-len v) (Err g) (g 10))
+       (match t (Ok v) (cstr-len v) (Err g) (g 10)))))
+(defn main [] : int
+  (println (matched))
+  (println (lent))
+  (println (straight))
+  (println (strs))
+  0)

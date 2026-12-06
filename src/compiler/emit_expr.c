@@ -5070,6 +5070,22 @@ static bool fn_param_keeps_no_payload_closure(const Binding *fb, uint32_t pi) {
     return ok;
 }
 
+/* A value that cannot hold a closure: a number, a string, a symbol, or a
+ * stdlib container whose element (and key) types are such. */
+bool owned_container_type(const Type *t);
+static bool scp_type_holds_no_closure(Type t, int depth) {
+    if (depth > 8) return false;
+    if (sum_payload_scalar_kind(t.kind) || t.kind == TY_CSTR || t.kind == TY_SYM) return true;
+    if (!owned_container_type(&t)) return false;
+    AdtDef *def = NULL;
+    Type args[16];
+    uint8_t n = 0;
+    if (!type_extract_adt_app(&t, &def, args, &n) || !def) return false;
+    for (uint8_t k = 0; k < n; k++)
+        if (!scp_type_holds_no_closure(args[k], depth + 1)) return false;
+    return true;
+}
+
 static bool sum_closure_payload_escapes(const Expr *x, const Binding *b, int depth) {
     if (!x) return false;
     if (depth > 256) return true;
@@ -5103,8 +5119,11 @@ static bool sum_closure_payload_escapes(const Expr *x, const Binding *b, int dep
                 for (uint32_t k = 0; k < pat->n_bindings; k++) {
                     const Binding *pb = pat->bindings[k];
                     /* A scalar field (an `Err` arm's int) cannot alias the
-                     * env; only a binder that can hold the closure is asked. */
-                    if (!pb || sum_payload_scalar_kind(pb->type.kind)) continue;
+                     * env; only a binder that can hold the closure is asked.
+                     * Nor can a string or a container of such (an `Ok` arm's
+                     * `(Vec int)` read by `vec-len`): the drop releases the
+                     * closure fields alone. */
+                    if (!pb || scp_type_holds_no_closure(pb->type, 0)) continue;
                     /* sum-local-of-closure-struct-leaks: a struct binder that
                      * owns closures keeps them in when calling through its
                      * field or reading a plain one (fnfield_struct_escapes) */
@@ -5335,6 +5354,7 @@ static bool fn_returns_fresh_sum_closure(FnDef *fd, int depth);
 static bool fn_returns_fresh_struct_field(FnDef *fd, uint32_t fi, int depth);
 static bool struct_tail_field_fresh(const Expr *x, uint32_t fi, int depth);
 bool elab_owned_type_is_fsum(const Type *t);
+bool elab_owned_type_is_vcsum(const Type *t);
 
 /* A named function as the payload, `(On inc1)`, before peel_sum_payload_arg
  * looks through it: the { shim, fn } box its EX_FN_TO_FAT builds owns
@@ -5549,9 +5569,15 @@ static bool sum_tail_builds_fresh_closure(const Expr *x, int depth) {
                 }
                 return true;
             }
-            if (call_wraps_sole_arg_in_ctor(x))
-                return sum_payload_closure_literal_ok(peel_sum_payload_arg(x->as.call_.args[0])) ||
+            if (call_wraps_sole_arg_in_ctor(x)) {
+                /* (as the constructor itself: a plain payload, `(ok n)` on
+                 * one arm of `(if c (ok n) (err (fn ..)))`, holds no closure) */
+                const Expr *a = peel_sum_payload_arg(x->as.call_.args[0]);
+                if (a && a->type.kind != TY_FN && x->as.call_.args[0]->type.kind != TY_FN)
+                    return true;
+                return sum_payload_closure_literal_ok(a) ||
                        sum_payload_fn_box(x->as.call_.args[0]);
+            }
             const Binding *fb = x->as.call_.fn_binding;
             if (fb && fb->source_binding) fb = fb->source_binding;
             /* owned-containers: a take of a container's sum of closures --
@@ -5561,7 +5587,7 @@ static bool sum_tail_builds_fresh_closure(const Expr *x, int depth) {
             if (g_opt_owned_containers && fn &&
                 (strcmp(fn, "vec-pop!") == 0 || strcmp(fn, "vec-remove!") == 0 ||
                  strcmp(fn, "vec-replace!") == 0 || strcmp(fn, "mutmap-take!") == 0))
-                return elab_owned_type_is_fsum(&x->type);
+                return elab_owned_type_is_fsum(&x->type) || elab_owned_type_is_vcsum(&x->type);
             return fn_returns_fresh_sum_closure(scp_fndef_of(fb), depth + 1);
         }
         case EX_GET_FIELD: {
@@ -9365,6 +9391,8 @@ const Type *elab_owned_glue_type(int i);
 bool elab_owned_glue_struct_field(int i, uint32_t fi, int64_t *desc);
 bool elab_owned_glue_is_dsum(int i);
 bool elab_owned_glue_is_fsum(int i);
+bool elab_owned_glue_is_vcsum(int i);
+int64_t elab_owned_vcsum_field_desc(const Type *ft);
 bool elab_owned_glue_dsum_closures(int i);
 bool elab_owned_type_is_owned_closure(const Type *ft);
 void emit_owned_dsum_type_table(Buf *out, const Type *t);
@@ -9402,6 +9430,46 @@ static void emit_owned_glue_sum_closures(EmitCtx *ctx, Buf *file, Type t, const 
             any = true;
             char *mp = adt_field_member_path(def, c, fi);
             buf_printf(file, "            if (%s%s) TUR_CLOSURE_DROP(%s%s);\n", pfx, mp, pfx, mp);
+            free(mp);
+        }
+        if (tagged && any) buf_puts(file, "            break;\n");
+    }
+    if (tagged) buf_puts(file, "        default: break;\n        }\n");
+}
+/* P7: the containers of a by-value sum's live constructor (elab_owned's
+ * ov_vcsum_elem) -- `(Result (Vec int) cstr)` -- each dropped by its
+ * descriptor through `dropw` (tur-owned-drop-word), under `pfx`. */
+static void emit_owned_glue_sum_containers(EmitCtx *ctx, Buf *file, Type t, const char *pfx,
+                                           const char *dropw) {
+    Type rt = emit_resolve_type(ctx, t);
+    AdtDef *def = NULL;
+    Type args[16];
+    uint8_t n_args = 0;
+    if (!type_extract_adt_app(&rt, &def, args, &n_args) || !def) {
+        if (rt.kind != TY_ADT || !rt.as.adt_.def) return;
+        def = (AdtDef *)rt.as.adt_.def;
+        n_args = 0;
+    }
+    if (def->is_heap || def->n_ctors == 0) return;
+    bool tagged = def->n_ctors > 1;
+    if (tagged) buf_printf(file, "        switch (%stag) {\n", pfx);
+    for (uint32_t ci = 0; ci < def->n_ctors; ci++) {
+        const CtorDef *c = def->ctors[ci];
+        if (!c) continue;
+        bool any = false;
+        for (uint32_t fi = 0; fi < c->n_fields; fi++) {
+            const CtorField *fld = &c->fields[fi];
+            if (!fld->full_type) continue;
+            Type resolved = n_args ? substitute_adt_app_type_owned(fld->full_type, def, args)
+                                   : clone_struct_app_type(*fld->full_type);
+            int64_t desc = elab_owned_vcsum_field_desc(&resolved);
+            free_struct_app_type(resolved);
+            if (!desc) continue;
+            if (tagged && !any) buf_printf(file, "        case %u:\n", ci);
+            any = true;
+            char *mp = adt_field_member_path(def, c, fi);
+            buf_printf(file, "            (void)%s((int64_t)(intptr_t)%s%s, INT64_C(%lld));\n",
+                       dropw, pfx, mp, (long long)desc);
             free(mp);
         }
         if (tagged && any) buf_puts(file, "            break;\n");
@@ -9465,12 +9533,24 @@ static void emit_owned_sum_glue_dispatch(EmitCtx *ctx, Buf *file) {
  * as drop_fnfields_<T> drops it, and an inline part's own fields in place
  * (`__g->inn.ys`). */
 int elab_owned_cstruct_field(const AdtDef *d, uint32_t fi, int64_t *desc, const AdtDef **part);
+bool elab_owned_cstruct_vsum_field(const AdtDef *d, uint32_t fi, Type *out);
 int64_t elab_owned_glue_optc_desc(int i);
-static void emit_owned_glue_struct_fields(Buf *file, const char *dropw, const AdtDef *sd,
-                                          const char *prefix) {
+static void emit_owned_glue_struct_fields(EmitCtx *ctx, Buf *file, const char *dropw,
+                                          const AdtDef *sd, const char *prefix) {
     int64_t desc = 0;
     const AdtDef *pd = NULL;
     for (uint32_t fi = 0; elab_owned_cstruct_field(sd, fi, &desc, &pd) == 0; fi++) {
+        /* P7: a by-value sum of containers held inline -- the live
+         * constructor's containers, in place (`__g->r.tag`, ...). */
+        Type vst;
+        if (!pd && dropw && elab_owned_cstruct_vsum_field(sd, fi, &vst)) {
+            char *mp = adt_field_member_path(sd, sd->ctors[0], fi);
+            char vpfx[520];
+            snprintf(vpfx, sizeof vpfx, "__g->%s%s.", prefix, mp);
+            free(mp);
+            emit_owned_glue_sum_containers(ctx, file, vst, vpfx, dropw);
+            continue;
+        }
         if (!pd && (!desc || (desc > 0 && !dropw))) continue;
         char *mp = adt_field_member_path(sd, sd->ctors[0], fi);
         char path[512];
@@ -9479,7 +9559,7 @@ static void emit_owned_glue_struct_fields(Buf *file, const char *dropw, const Ad
         if (pd) {
             char sub[520];
             snprintf(sub, sizeof sub, "%s.", path);
-            emit_owned_glue_struct_fields(file, dropw, pd, sub);
+            emit_owned_glue_struct_fields(ctx, file, dropw, pd, sub);
         } else if (desc < 0) {   /* a closure field, as drop_fnfields_<T> drops it */
             buf_printf(file, "        if (__g->%s) TUR_CLOSURE_DROP(__g->%s);\n", path, path);
         } else {
@@ -9534,7 +9614,14 @@ void emit_owned_glue_dispatch(EmitCtx *ctx, Buf *file, const char *dropw) {
         buf_printf(file, "    case %d: {\n", i);
         buf_printf(file, "        %s *__g = (%s *)(intptr_t)w;\n", cn, cn);
         int64_t desc = 0;
-        if (elab_owned_glue_is_fsum(i)) {
+        if (elab_owned_glue_is_vcsum(i)) {
+            /* P7: a by-value sum of containers -- the live constructor's
+             * containers by their descriptors, its closures, then its
+             * payload boxes; the caller frees the element box. */
+            if (dropw) emit_owned_glue_sum_containers(ctx, file, rt, "__g->", dropw);
+            emit_owned_glue_sum_closures(ctx, file, rt, "__g->");
+            boxed_struct_payload_walk(ctx, file, NULL, rt, true, "__g->");
+        } else if (elab_owned_glue_is_fsum(i)) {
             /* P7: a sum of closures -- the live constructor's closures, then
              * its payload boxes; the caller frees the element box. */
             emit_owned_glue_sum_closures(ctx, file, rt, "__g->");
@@ -9544,7 +9631,7 @@ void emit_owned_glue_dispatch(EmitCtx *ctx, Buf *file, const char *dropw) {
              * its descriptor (tur-owned-drop-word); the caller frees the
              * element box. */
             const AdtDef *sd = rt.kind == TY_ADT ? rt.as.adt_.def : NULL;
-            if (sd) emit_owned_glue_struct_fields(file, dropw, sd, "");
+            if (sd) emit_owned_glue_struct_fields(ctx, file, dropw, sd, "");
         } else {
             boxed_struct_payload_walk(ctx, file, NULL, rt, true, "__g->");
         }
@@ -13654,6 +13741,17 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                     probe->as.borrow_immut_.expr)
                     probe = probe->as.borrow_immut_.expr;
                 Type at = emit_resolve_type(ctx, probe->type);
+                /* map-assoc-literal-ctor-value-box-leaks: a variable's
+                 * expression keeps the type it had when it was elaborated --
+                 * `(ok 5)`'s open `(Result int E)` -- while its binding was
+                 * grounded when the map's value type unified with it (the C
+                 * declaration is `tur_adt_Result__int__cstr`).  Ask the
+                 * binding, so the fold sees the type the value is boxed as. */
+                if (probe->kind == EX_VAR && probe->as.var.binding &&
+                    !type_is_boxed_container_elem(at)) {
+                    Type bt = emit_resolve_type(ctx, probe->as.var.binding->type);
+                    if (type_is_boxed_container_elem(bt)) at = bt;
+                }
                 /* Increment 3: the fold follows the CONTAINER-ELEMENT boxing
                  * predicate (any-width by-value product), not the wide-only
                  * one, so the map's release decision cannot drift from the
@@ -13932,6 +14030,13 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                  * it by the descriptor with the last entry). */
                 if (!is_rc && g_opt_owned_containers) {
                     int64_t desc = elab_owned_value_desc(&pt);
+                    /* (a variable bound to an open constructor, `(none)`:
+                     * its binding has the ground type -- as tur-wide-byval?
+                     * asks it, map-assoc-literal-ctor-value-box-leaks) */
+                    if (!desc && pb) {
+                        Type bt = emit_resolve_type(ctx, pb->type);
+                        desc = elab_owned_value_desc(&bt);
+                    }
                     if (desc) {
                         char buf[64];
                         snprintf(buf, sizeof buf, "INT64_C(%lld)",
