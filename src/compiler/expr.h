@@ -504,6 +504,10 @@ struct Binding {
      * binds -- `(match r (Ok p) (.toks p) ...)` -- and drops it on every
      * other leaf (ov_take_handoff), so such an arm's value is fresh. */
     bool          owned_take_handoff;
+    /* An optional container or carrier sum local the scope hands to the
+     * `let`'s value on some leaves and drops on the others (ov_cond_handoff,
+     * ov_ret_drops): such a leaf owns it. */
+    bool          owned_sum_handoff;
     /* owned-containers-plan P5: this deep sum local's scope drop walks its
      * nodes, the first one too (ov_dsum_free_named), so the base drop of a
      * fresh sum local's box (let_binding_sum_box_freeable) steps back. */
@@ -1328,6 +1332,13 @@ struct Binding {
      * (owned_vec_returns_param_mask), or that parameter's payload: a call
      * whose every such argument is fresh is fresh (`(take-it (maybe 7))`). */
     bool                owned_vec_returns_fresh_or_param;
+    /* owned-ok-val-of-result-leaks: a function returning a type variable,
+     * bit i set when every value it hands back is the payload a `match` on
+     * parameter i binds, a `(default-of A)`, or leaves -- `unwrap`, `ok-val`,
+     * `err-val` -- and it keeps nothing of the parameter
+     * (owned_vec_returns_param_mask).  A call whose argument there is a fresh
+     * optional container or carrier sum hands out a fresh container. */
+    uint32_t            owned_returns_payload_mask;
     /* owned-containers-plan P7: this function returns, on every path, a
      * glued sum (`(Option Pos)`) whose payload box it built -- a constructor
      * or a call of another such function -- so a struct place's field may

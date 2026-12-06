@@ -1661,8 +1661,32 @@ Each phase lands with a leak-checked fixture for what it frees and an
      whose arm binds the payload, a hand-out, where an `if` over `ok-val`
      left it to nobody
      ([owned-question-payload-leaks](../archive/owned-question-payload-leaks.md);
-     `owned-question-payload`). The hand-written `if` / `ok-val` form still
-     leaks, safely.
+     `owned-question-payload`). The hand-written form, `(let [r (parse n) ds
+     (if (err? r) (return ..) (ok-val r))] ..)`, frees the payload with `r`
+     since 2026-12-06: a local bound to an `if` whose branches leave or are
+     a call that may hand `r`'s payload back is an alias of `r`, so `r` is
+     dropped once `ds` is done with it. And the payload of a FRESH sum,
+     `(ok-val (parse n))` / `(unwrap (maybe n))`, is a fresh container:
+     `unwrap`, `ok-val` and `err-val` return only their parameter's payload
+     (`owned_returns_payload_mask`), so it may be returned, pushed into an
+     owner (no longer a false TUR-E0719) or read and freed
+     ([owned-ok-val-of-result-leaks](../archive/owned-ok-val-of-result-leaks.md);
+     `owned-ok-val-of-result`). Still leaking, safely: that payload, read off
+     a Result LOCAL, handed out of the function. The take of a local's
+     payload, `(when (some? o) (vec-push! out (unwrap o)))`, is a move of
+     `o` since 2026-12-06, and an `(Option C)` or carrier sum local moved on
+     some paths is dropped on the others (`owned-payload-take-on-a-path`).
+     A local bound to a branch is held leaf by leaf since the same day: a
+     leaf that may be a parameter or a global's value is refused when the
+     local moves into an owner, and a local leaf moves with it -- before,
+     that was a use after free
+     ([owned-local-bound-to-branch-moved-uaf](../archive/owned-local-bound-to-branch-moved-uaf.md)).
+     Such a local handed to the function's value on one path -- `(when (ok?
+     r) (return r))`, `(if (ok? r) r (Err ..))`, `(if (some? o) (unwrap o)
+     (vec-new))` -- is dropped on the others, and the function returns a
+     fresh value (`owned-sum-local-returned-on-a-path`). Still leaking,
+     safely: `(unwrap-or (maybe n) (vec-new))`, and `(ok-val r)` on one
+     branch beside a fresh container.
    - **S3, as built 2026-12-02: closures in the struct.** In a struct place
      -- one that holds a container -- closures may sit beside the
      containers. A struct of closures alone is not a place: its closures

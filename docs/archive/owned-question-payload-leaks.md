@@ -68,9 +68,8 @@ in one `let` with the second failing, `Option`, a loop, an effect-performing
 function, and an `if` operand
 ([question-op-on-compound-operand-refused](question-op-on-compound-operand-refused.md)).
 
-## Still open
+## The hand-written form
 
-The hand-written form, `(let [r (parse cs) ds (if (err? r) (return ..)
-(ok-val r))] ..)`, still leaks the payload: `ok-val` of a Result local is a
-borrowed read, and the local is not dropped after it. A safe leak; write it
-as a `match` or with `?`.
+`(let [r (parse cs) ds (if (err? r) (return ..) (ok-val r))] ..)` leaked the
+payload too, until it was fixed separately the same day:
+[owned-ok-val-of-result-leaks](owned-ok-val-of-result-leaks.md).
