@@ -534,6 +534,12 @@ typedef struct EmitCtx {
      * skips -- the back edge frees the old box itself, before reassigning. */
     uint64_t  tco_own_mask;
     uint32_t  tco_own_lo, tco_own_hi;
+    /* accumulate-and-return-self-tail-call-leaks: the C word a `return`
+     * about to fire any_scope_drops is handing back, NULL when none.  A
+     * loop-owned container drop of a function that may return the parameter
+     * (Binding.owned_tco_ret_cmp) compares against it: the entry spells the
+     * word TCO_LRET_TOKEN, which emit_any_scope_drops substitutes. */
+    const char *cur_ret_word;
     uint32_t  n_any_type_names;
     uint32_t  cap_any_type_names;
     /* poly-to-fat-typed-shim-plan: per-signature typed poly-to-fat shim tracking.
@@ -868,6 +874,9 @@ typedef struct EmitCtx {
      * through `tail_call_no_hoist_taken`, and emit_tail falls back to the
      * ordinary hoist-and-check spelling when the answer is no. */
     const Expr  *tail_call_no_hoist;
+    /* The call whose owned_rarg argument emit_rarg_call has bound (its own
+     * emission, under way). */
+    const Expr  *rarg_active;
     bool         tail_call_no_hoist_taken;
     /* proper-tail-calls T3 (T-D4): the `match` whose ARMS are in the enclosing
      * function's tail position.  `match` is how a loop over an ADT is written in
@@ -2110,6 +2119,14 @@ char *emit_glued_sum_box_word(EmitCtx *ctx, Type ft, const char *slot);
 void any_scope_drops_push(EmitCtx *ctx, const char *name);
 void any_scope_drops_pop(EmitCtx *ctx, uint32_t mark);
 void emit_any_scope_drops(EmitCtx *ctx, Buf *body);
+/* accumulate-and-return-self-tail-call-leaks: the token a loop-owned drop
+ * spells for the word its `return` hands back (EmitCtx.cur_ret_word). */
+#define TCO_LRET_TOKEN "__TUR_LRET__"
+/* Before a `return` of `*val` fires any_scope_drops: when an entry compares
+ * against the returned word, bind `*val` to a temp of the frame's return type
+ * unless it is already a plain name, and point cur_ret_word at it. */
+void emit_ret_word_bind(EmitCtx *ctx, Buf *body, char **val);
+void emit_scope_drop_entry(EmitCtx *ctx, Buf *body, const char *d);
 /* any-struct-box-leak-per-widen: does let-binding `idx` hold an `any` whose
  * payload box that scope owns and may drop?  Exported because emit_tail emits a
  * tail-position `let` inline rather than through emit_let_value. */

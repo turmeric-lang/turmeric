@@ -1605,6 +1605,32 @@ Each phase lands with a leak-checked fixture for what it frees and an
      container. A back edge frees the old container while the flag is set,
      and so does every return. A global, or a second argument that may hold
      the container, leaves the old one unfreed: a safe leak.
+     An accumulator -- `(if (= n 0) m (build (- n 1) (map-assoc m n n)))`,
+     a word count -- returns the parameter on its exit path, so it is no
+     lend, and leaked every container but the last. Since 2026-12-06 such a
+     parameter is loop-owned too when the result is that container: each
+     return frees it only when it is not the word returned, and a caller
+     handing such a function a fresh container frees it after the call
+     unless the call handed it back
+     ([accumulate-and-return-self-tail-call-leaks](../archive/accumulate-and-return-self-tail-call-leaks.md)).
+     The fix also showed that a program with a `perform` anywhere lost every
+     node stamp the CPS pass's copy of a function body did not carry -- the
+     owned facts and the flag-independent `sum_box_drop_after` alike
+     ([cps-pass-drops-node-stamps](../archive/cps-pass-drops-node-stamps.md)).
+     Such a call given a local frees the result when it is not the local's
+     word, by a run-time compare on the drop
+     ([owned-result-of-local-argument-leaks](../archive/owned-result-of-local-argument-leaks.md);
+     a performing function, a `^mut` local and element-owning containers
+     still leak there). A named-let loop over a container parameter --
+     `(let loop [i 0 acc 0] .. (vec-get g i) .. (loop ..))` -- lends it
+     since 2026-12-06: the loop is a `letrec` lambda that captures the
+     parameter and is only called, as a `let`-bound one already was
+     (`ov_lam_let_lends`). Before, the capture read as a keep, so neither the
+     function nor its caller freed the container
+     (`owned-named-let-over-container-param`). Still leaking: a named-let
+     loop that accumulates into a container
+     ([named-let-loop-owned-container-leaks](../reported/named-let-loop-owned-container-leaks.md)),
+     and one that hands the parameter back as the loop's value.
    - **S3, as built 2026-12-02: closures in the struct.** In a struct place
      -- one that holds a container -- closures may sit beside the
      containers. A struct of closures alone is not a place: its closures

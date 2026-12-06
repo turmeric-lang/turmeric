@@ -1,0 +1,19 @@
+;;; cps-pass-drops-node-stamps: a fresh (Option Pos) box handed straight to a
+;;; reading callee is freed after the call -- also in a program that uses
+;;; perform/handle, whose function bodies the CPS pass copies.
+;; f is not itself effectful; the perform is elsewhere in the program.
+(defstruct Pos [x : int y : int])
+(defn mk [n : int] : (Option Pos) (Some (Pos n n)))
+(defn getx [o : (Option Pos)] : int
+  (match o
+    (Some p) (.x p)
+    (None) 0))
+(defeffect Log [m : int] : nil)
+(defn noisy [] #fx{Log} : int
+  (do (perform (Log 1)) 1))
+(defn f [n : int] : int (getx (mk n)))
+(defn main [] : int
+  (println (f 3))
+  (println (handle (noisy)
+    (Log [x] k) (do (println x) (resume k nil))))
+  0)

@@ -10254,11 +10254,50 @@ void any_scope_drops_pop(EmitCtx *ctx, uint32_t mark) {
         free(ctx->any_scope_drops[--ctx->n_any_scope_drops]);
 }
 
+/* One scope-drop entry as a statement.  accumulate-and-return-self-tail-call-
+ * leaks: a loop-owned parameter's entry names the returned word as
+ * TCO_LRET_TOKEN -- the word bound by emit_ret_word_bind, or none (a back
+ * edge, or a path that returns nothing, hands no parameter back). */
+void emit_scope_drop_entry(EmitCtx *ctx, Buf *body, const char *d) {
+    const char *tok = strstr(d, TCO_LRET_TOKEN);
+    if (!tok) {
+        buf_printf(body, "%s;\n", d);
+        return;
+    }
+    buf_write(body, d, (size_t)(tok - d));
+    if (ctx->cur_ret_word) buf_printf(body, "(void *)(intptr_t)(%s)", ctx->cur_ret_word);
+    else buf_puts(body, "((void *)0)");
+    buf_printf(body, "%s;\n", tok + strlen(TCO_LRET_TOKEN));
+}
+
 void emit_any_scope_drops(EmitCtx *ctx, Buf *body) {
     for (uint32_t i = ctx->n_any_scope_drops; i-- > 0; ) {
         indent_buf(body, ctx->indent);
-        buf_printf(body, "%s;\n", ctx->any_scope_drops[i]);
+        emit_scope_drop_entry(ctx, body, ctx->any_scope_drops[i]);
     }
+}
+
+void emit_ret_word_bind(EmitCtx *ctx, Buf *body, char **val) {
+    ctx->cur_ret_word = NULL;
+    if (!val || !*val) return;
+    bool any = false;
+    for (uint32_t i = 0; i < ctx->n_any_scope_drops && !any; i++)
+        any = strstr(ctx->any_scope_drops[i], TCO_LRET_TOKEN) != NULL;
+    if (!any) return;
+    const char *v = *val;
+    bool plain = v[0] == '_' || isalpha((unsigned char)v[0]);
+    for (const char *p = v; *p && plain; p++)
+        if (!(*p == '_' || isalnum((unsigned char)*p))) plain = false;
+    if (!plain) {
+        char *t = fresh_tmp(ctx);
+        indent_buf(body, ctx->indent);
+        buf_printf(body, "%s %s = (%s);\n",
+                   ctx->current_fn_ret_ctype ? ctx->current_fn_ret_ctype : "__auto_type",
+                   t, v);
+        free(*val);
+        *val = t;
+    }
+    ctx->cur_ret_word = *val;
 }
 
 /* value-struct-payload-sum-monomorph-box-has-no-owner (the void-consumer
@@ -11036,11 +11075,56 @@ bool emit_call_result_is_owned_carrier(EmitCtx *ctx, const Expr *e, const char *
     return false;
 }
 
+/* accumulate-and-return-self-tail-call-leaks, the caller's side
+ * (ov_stamp_rarg): bind the fresh argument, make the call, and free the
+ * argument unless the call handed it back. */
+static char *emit_rarg_call(EmitCtx *ctx, Buf *body, const Expr *e) {
+    Expr *ce = (Expr *)e;
+    uint32_t i = ce->owned_rarg_idx;
+    Expr *orig = ce->as.call_.args[i];
+    Binding *tb = ce->owned_rarg_bind;
+    char *av = emit_value(ctx, body, orig);
+    char *tn = name_for_binding(ctx, tb);
+    Type at = emit_resolve_type(ctx, orig->type);
+    indent_buf(body, ctx->indent);
+    buf_printf(body, "%s %s = %s;\n", emit_type_c_name(ctx, at), tn, av);
+    free(av);
+    Expr v;
+    memset(&v, 0, sizeof v);
+    v.kind = EX_VAR;
+    v.type = orig->type;
+    v.span = orig->span;
+    v.as.var.binding = tb;
+    ce->as.call_.args[i] = &v;
+    const Expr *saved = ctx->rarg_active;
+    ctx->rarg_active = e;
+    char *cv = emit_value(ctx, body, e);
+    ctx->rarg_active = saved;
+    ce->as.call_.args[i] = orig;
+    char *r = fresh_tmp(ctx);
+    indent_buf(body, ctx->indent);
+    buf_printf(body, "%s %s = %s;\n", emit_type_c_name(ctx, emit_resolve_type(ctx, e->type)),
+               r, cv);
+    free(cv);
+    indent_buf(body, ctx->indent);
+    buf_printf(body, "if ((void *)(intptr_t)(%s) != (void *)(intptr_t)(%s)) {\n", r, tn);
+    ctx->indent++;
+    emit_stmt(ctx, body, ce->owned_rarg_drop);
+    ctx->indent--;
+    indent_buf(body, ctx->indent);
+    buf_puts(body, "}\n");
+    free(tn);
+    return r;
+}
+
 char *emit_value(EmitCtx *ctx, Buf *body, const Expr *e) {
     /* G3 general catch-unwind splitter: a registered hole emits its C temp name
      * verbatim (the suspended sub-expression's already-delivered value). */
     for (uint8_t i = 0; i < ctx->n_sub_holes; i++)
         if (ctx->sub_holes[i] == e) return strdup(ctx->sub_names[i]);
+    if (e && e->kind == EX_CALL && e->owned_rarg_bind && e->owned_rarg_drop &&
+        ctx->rarg_active != e && e->owned_rarg_idx < e->as.call_.n_args)
+        return emit_rarg_call(ctx, body, e);
     /* emit-depth-guard-loses-race-with-asan-stack: the counter is a proxy for
      * stack headroom, and on an ASan-instrumented build the redzone-inflated
      * frames of this three-frame cycle (emit_value -> emit_value_dispatch ->
@@ -12865,7 +12949,21 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
         case EX_DYN_FIELD: return emit_dyn_field(ctx, body, e);
         case EX_DYN_METHOD: return emit_dyn_method(ctx, body, e);
         case EX_NIL_LIT:  return atom_nil();
-        case EX_BOOL_LIT: return atom_bool(e->as.b);
+        case EX_BOOL_LIT:
+            /* owned-result-of-local-argument-leaks: the guard of a drop of a
+             * local that may be another local's container. */
+            if (e->owned_same_a && e->owned_same_b) {
+                char *a = name_for_binding(ctx, e->owned_same_a);
+                char *b = name_for_binding(ctx, e->owned_same_b);
+                size_t n = strlen(a) + strlen(b) + 64;
+                char *o = (char *)malloc(n);
+                if (!o) { fprintf(stderr, "tur: oom\n"); abort(); }
+                snprintf(o, n, "((void *)(intptr_t)(%s) != (void *)(intptr_t)(%s))", a, b);
+                free(a);
+                free(b);
+                return o;
+            }
+            return atom_bool(e->as.b);
         case EX_INT_LIT:  return atom_int_typed(e->as.i, e->type.kind);
         case EX_FLOAT_LIT:
             if (e->type.kind == TY_FLOAT32) return atom_float32(e->as.f);

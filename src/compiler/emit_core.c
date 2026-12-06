@@ -6055,6 +6055,11 @@ bool drop_glue_handed_by_return(const Expr *d, const Expr *ret) {
  * `(rc/drop x)`, `(drop! (.f o))` or a Drop-method call on `x`. */
 static const Binding *emit_drop_glue_root(const Expr *d) {
     const Expr *arg = NULL;
+    /* (under the guard of owned-result-of-local-argument-leaks: the drop it
+     * runs where the local is not the other one's container) */
+    if (d->kind == EX_IF && d->as.if_.cond && d->as.if_.cond->kind == EX_BOOL_LIT &&
+        d->as.if_.cond->owned_same_a && d->as.if_.then_)
+        d = d->as.if_.then_;
     if (d->kind == EX_RC_DROP) arg = d->as.rc_drop_.expr;
     else if (d->kind == EX_BUILTIN && d->as.builtin.n == 1) arg = d->as.builtin.args[0];
     else if (d->kind == EX_CALL && d->as.call_.n_args == 1) arg = d->as.call_.args[0];

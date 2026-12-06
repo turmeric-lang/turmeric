@@ -34,6 +34,15 @@ sentence above does not cover them. If you touch this file, check
 `ls docs/reported/` against it -- an index that silently omits a quarter of the
 directory is worse for triage than no index.
 
+## Found probing an accumulate-and-return loop (filed 2026-12-06)
+
+| Report | Severity | One line |
+| --- | --- | --- |
+| [named-let-loop-owned-container-leaks](named-let-loop-owned-container-leaks.md) | low (leak under `--enable=owned-containers`, never an early free) | A named-let loop that accumulates into a Map leaks every Map but the last; the same loop as a self-calling `defn` frees them. The owned facts are inferred for top-level `defn`s only, and the emitter refuses loop-owned parameters behind an env |
+| ~~[owned-result-of-local-argument-leaks](../archive/owned-result-of-local-argument-leaks.md)~~ | low (leak, flag only) | **RESOLVED 2026-12-06** (archived): `(let [m0 .. r (build 3 m0)] ..)` and `(map-count (build 2 m0))` leaked the Map `build` returns when it is not `m0`. The result is now freed when it is not the local's word (and the local when the `let` hands the result on). Pinned by `owned-result-of-local-argument` |
+| ~~[accumulate-and-return-self-tail-call-leaks](../archive/accumulate-and-return-self-tail-call-leaks.md)~~ | medium (leak, flag only) | **RESOLVED 2026-12-06** (archived): `(build n m)` returning `m` on its exit path leaked every Map but the last. The parameter is now loop-owned and freed unless it is the word returned, and a caller frees a fresh argument the call did not hand back. Pinned by `owned-self-tail-call-accumulate-return`, `-word-count`, `-in-effect-program` |
+| ~~[cps-pass-drops-node-stamps](../archive/cps-pass-drops-node-stamps.md)~~ | medium (leak, flag or no flag) | **RESOLVED 2026-12-06** (archived): in a program with a `perform` or `handle`, the CPS pass copied every function body and dropped each node's stamps outside its payload (`sum_box_drop_after`, `any_drop_after`, the owned facts), so `(getx (mk n))` leaked its box only when a `perform` was elsewhere in the program. The copy keeps them now. Pinned by `cps-pass-keeps-node-stamps` |
+
 ## Found finishing the `(Vec (Result C E))` element kind (filed 2026-12-06)
 
 | Report | Severity | One line |

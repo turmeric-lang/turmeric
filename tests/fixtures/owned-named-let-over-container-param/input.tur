@@ -1,0 +1,51 @@
+;;; owned-containers-plan P5: a named-let loop over a container parameter
+;;; lends it.  The loop is a `letrec` lambda that captures the parameter and
+;;; is only called, so the function keeps nothing and the caller frees its
+;;; container after the call.  Before, the capture read as a keep and the
+;;; caller's container leaked.
+(defn total [g : (Vec int)] : int
+  (let loop [i 0 acc 0]
+    (if (< i (vec-len g))
+      (loop (+ i 1) (+ acc (vec-get g i)))
+      acc)))
+
+(defn put [g : (Map int (Vec int)) a : int b : int] : (Map int (Vec int))
+  (map-assoc g a (vec-of b)))
+
+(defn walk [g : (Map int (Vec int)) start : int] : int
+  (let loop [i 0]
+    (if (< i 3)
+      (loop (+ i 1))
+      (+ i (vec-len (map-get g start))))))
+
+;; a local the loop captures is dropped by its scope
+(defn sum-local [n : int] : int
+  (let [v (vec-new)]
+    (vec-push! v n)
+    (vec-push! v 2)
+    (let loop [i 0 acc 0]
+      (if (< i (vec-len v))
+        (loop (+ i 1) (+ acc (vec-get v i)))
+        acc))))
+
+(defn lookup-all [g : (Map cstr int) ks : (Vec cstr)] : int
+  (let loop [i 0 acc 0]
+    (if (= i (vec-len ks))
+      acc
+      (loop (+ i 1)
+            (+ acc (if (map-has? g (vec-get ks i)) (map-get g (vec-get ks i)) 0))))))
+
+(defn main [] : int
+  (let [v (vec-of 1 2 3)]
+    (println (total v))
+    (println (total v)))
+  (println (total (vec-of 4 5)))
+  (let [g0 (map-new)
+        g1 (put g0 1 2)
+        g2 (put g1 2 3)]
+    (println (walk g2 1)))
+  (println (sum-local 5))
+  (let [m  #map{"a" 1 "b" 2}
+        ks (vec-of "a" "b" "c")]
+    (println (lookup-all m ks)))
+  0)

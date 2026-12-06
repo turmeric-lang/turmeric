@@ -1446,8 +1446,13 @@ static bool tco_ct_param(const FnDef *fd, uint32_t i) {
     const Binding *fb = fd->binding;
     if (!fb || i >= 32 || i >= fd->n_params || tco_env_offset(fd) != 0 ||
         !(fb->owned_tco_mask & (1u << i)) || !fb->owned_tco_drops ||
-        !fb->owned_tco_drops[i] || !(fb->owned_vec_nonretain_mask & (1u << i)))
+        !fb->owned_tco_drops[i])
         return false;
+    /* (lent, or -- accumulate-and-return-self-tail-call-leaks -- handed back
+     * as the result, which each return compares against) */
+    uint32_t ok = fb->owned_vec_nonretain_mask;
+    if (fb->owned_tco_ret_cmp) ok |= fb->owned_vec_returns_param_mask;
+    if (!(ok & (1u << i))) return false;
     TcoDropNames s = { fd->params[i], true };
     tco_drop_names_visit(fb->owned_tco_drops[i], &s);
     return s.ok;
@@ -1488,13 +1493,19 @@ static uint64_t tco_owned_params(EmitCtx *ctx, const Expr *fn_e, FnDef *fd) {
         (!fd->binding->nonretain_sum_param_mask && !fd->binding->owned_tco_mask))
         return 0;
     const char *rc = ctx->current_fn_ret_ctype;
-    if (!rc || strchr(rc, '*') || strcmp(rc, "tur_tagged_t") == 0) return 0;
+    if (!rc || strcmp(rc, "tur_tagged_t") == 0) return 0;
+    /* accumulate-and-return-self-tail-call-leaks: a container result is
+     * compared at each return instead (owned_tco_ret_cmp); a sum box's
+     * parameter still wants a result that cannot point into it. */
+    bool ret_ptr = strchr(rc, '*') != NULL;
+    if (ret_ptr && !fd->binding->owned_tco_ret_cmp) return 0;
     TcoOwnScan s = { ctx, fd, tco_env_offset(fd), 0 };
     tco_own_scan_visit(fd->body, &s);
     for (uint32_t i = 0; i < fd->n_params && i < 64; i++) {
         if (!(s.mask & (1ull << i))) continue;
         Type pt = tco_param_type(ctx, fn_e, fd, (uint8_t)i);
         if (tco_param_kept(ctx, fn_e, fd, i) ||
+            (fd->binding->owned_tco_ret_cmp && !tco_ct_param(fd, i)) ||
             (!tco_ct_param(fd, i) &&
              emit_sum_box_drop_kind(ctx, emit_type_c_name(ctx, pt), pt) < 0))
             s.mask &= ~(1ull << i);
@@ -1598,9 +1609,11 @@ static void emit_tail_backedge(EmitCtx *ctx, Buf *body, const Expr *fn_e,
         indent_buf(body, ctx->indent);
         if (tco_arg_owned_fresh(ctx, fd, off, call, i)) {
             own_fresh |= 1ull << i;
-            buf_puts(body, ctx->any_scope_drops[ctx->tco_own_lo +
+            const char *saved_rw = ctx->cur_ret_word;
+            ctx->cur_ret_word = NULL;
+            emit_scope_drop_entry(ctx, body, ctx->any_scope_drops[ctx->tco_own_lo +
                          (uint32_t)__builtin_popcountll(ctx->tco_own_mask & ((1ull << i) - 1))]);
-            buf_puts(body, ";\n");
+            ctx->cur_ret_word = saved_rw;
         } else {
             buf_printf(body, "__tur_lown_%u = 0;\n", (unsigned)i);
         }
@@ -2639,7 +2652,11 @@ static void emit_tail(EmitCtx *ctx, Buf *body, const Expr *fn_e, FnDef *fd,
     ctx->dyn_tail_guard = NULL;
     if (wrap_value) {
         emit_tail_fire_frames(ctx, body);
-        if (any_drops_open) emit_any_scope_drops(ctx, body);
+        if (any_drops_open) {
+            emit_ret_word_bind(ctx, body, &v);
+            emit_any_scope_drops(ctx, body);
+            ctx->cur_ret_word = NULL;
+        }
     }
     bool emitted_tail_call = want_tail_call && ctx->tail_call_no_hoist_taken;
     ctx->tail_call_no_hoist = nh_save;
@@ -7691,7 +7708,13 @@ static void emit_fn_def_body(EmitCtx *ctx, Buf *file, const Expr *e) {
             size_t L = strlen(fb.data);
             while (L && (fb.data[L - 1] == ' ' || fb.data[L - 1] == ';')) fb.data[--L] = '\0';
             Buf stmt; buf_init(&stmt);
-            buf_printf(&stmt, "if (__tur_lown_%u) { %s; }", i, fb.data);
+            if (fd->binding->owned_tco_ret_cmp && tco_ct_param(fd, i))
+                /* accumulate-and-return-self-tail-call-leaks: never the
+                 * container being returned */
+                buf_printf(&stmt, "if (__tur_lown_%u && (void *)(intptr_t)(%s) != "
+                                  TCO_LRET_TOKEN ") { %s; }", i, pn, fb.data);
+            else
+                buf_printf(&stmt, "if (__tur_lown_%u) { %s; }", i, fb.data);
             buf_putc(&stmt, '\0');
             any_scope_drops_push(ctx, stmt.data);
             buf_free(&stmt);

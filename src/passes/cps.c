@@ -2385,6 +2385,21 @@ static void mark_fn_needs_cloneable_cps(FnDef *fd) {
     }
 }
 
+/* A rebuilt node of `e`'s kind: what `expr_new` gives (the payload zeroed for
+ * the case to fill), plus `e`'s own stamps outside the payload -- the drops
+ * after it (any_drop_after, sum_box_drop_after) and the owned-containers
+ * facts (owned_*).  Those live on the node, not in its kind's payload, and a
+ * node rebuilt without them lost them in every program this pass runs over:
+ * the loop-owned argument of a self tail call stopped freeing what it
+ * replaced as soon as a `perform` appeared anywhere in the program
+ * (docs/archive/cps-pass-drops-node-stamps.md). */
+static Expr *cps_rebuilt_node(Arena *a, const Expr *e) {
+    Expr *out = (Expr *)arena_alloc(a, sizeof(Expr));
+    *out = *e;
+    memset(&out->as, 0, sizeof out->as);
+    return out;
+}
+
 /* Helper: transform an expression, marking functions that contain shift */
 static Expr *cps_mark_expr(Arena *a, Expr *e) {
     if (!e) return NULL;
@@ -2405,7 +2420,7 @@ static Expr *cps_mark_expr(Arena *a, Expr *e) {
                 new_bindings[i].init = cps_mark_expr(a, e->as.let_.bindings[i].init);
             }
             Expr *new_body = cps_mark_expr(a, e->as.let_.body);
-            Expr *out = expr_new(a, EX_LET, e->type, e->span);
+            Expr *out = cps_rebuilt_node(a, e);
             out->as.let_.bindings = new_bindings;
             out->as.let_.n = e->as.let_.n;
             out->as.let_.body = new_body;
@@ -2417,7 +2432,7 @@ static Expr *cps_mark_expr(Arena *a, Expr *e) {
             Expr *new_then = cps_mark_expr(a, e->as.if_.then_);
             Expr *new_else = e->as.if_.else_or_null ? 
                 cps_mark_expr(a, e->as.if_.else_or_null) : NULL;
-            Expr *out = expr_new(a, EX_IF, e->type, e->span);
+            Expr *out = cps_rebuilt_node(a, e);
             out->as.if_.cond = new_cond;
             out->as.if_.then_ = new_then;
             out->as.if_.else_or_null = new_else;
@@ -2429,7 +2444,7 @@ static Expr *cps_mark_expr(Arena *a, Expr *e) {
             for (uint32_t i = 0; i < e->as.do_.n; i++) {
                 new_items[i] = cps_mark_expr(a, e->as.do_.items[i]);
             }
-            Expr *out = expr_new(a, EX_DO, e->type, e->span);
+            Expr *out = cps_rebuilt_node(a, e);
             out->as.do_.items = new_items;
             out->as.do_.n = e->as.do_.n;
             return out;
@@ -2438,7 +2453,7 @@ static Expr *cps_mark_expr(Arena *a, Expr *e) {
         case EX_WHILE: {
             Expr *new_cond = cps_mark_expr(a, e->as.while_.cond);
             Expr *new_body = cps_mark_expr(a, e->as.while_.body);
-            Expr *out = expr_new(a, EX_WHILE, e->type, e->span);
+            Expr *out = cps_rebuilt_node(a, e);
             out->as.while_.cond = new_cond;
             out->as.while_.body = new_body;
             return out;
@@ -2446,7 +2461,7 @@ static Expr *cps_mark_expr(Arena *a, Expr *e) {
         
         case EX_SET: {
             Expr *new_value = cps_mark_expr(a, e->as.set_.value);
-            Expr *out = expr_new(a, EX_SET, e->type, e->span);
+            Expr *out = cps_rebuilt_node(a, e);
             out->as.set_.target = e->as.set_.target;
             out->as.set_.value = new_value;
             return out;
@@ -2455,7 +2470,7 @@ static Expr *cps_mark_expr(Arena *a, Expr *e) {
         case EX_DEF:
             if (e->as.def_.init) {
                 Expr *new_init = cps_mark_expr(a, e->as.def_.init);
-                Expr *out = expr_new(a, EX_DEF, e->type, e->span);
+                Expr *out = cps_rebuilt_node(a, e);
                 out->as.def_.binding = e->as.def_.binding;
                 out->as.def_.init = new_init;
                 return out;
@@ -2467,7 +2482,7 @@ static Expr *cps_mark_expr(Arena *a, Expr *e) {
             for (uint32_t i = 0; i < e->as.builtin.n; i++) {
                 new_args[i] = cps_mark_expr(a, e->as.builtin.args[i]);
             }
-            Expr *out = expr_new(a, EX_BUILTIN, e->type, e->span);
+            Expr *out = cps_rebuilt_node(a, e);
             out->as.builtin.spec = e->as.builtin.spec;
             out->as.builtin.args = new_args;
             out->as.builtin.n = e->as.builtin.n;
@@ -2502,7 +2517,7 @@ static Expr *cps_mark_expr(Arena *a, Expr *e) {
             if (cps_fn_needs_cloneable_transform(new_fd)) {
                 cps_compute_live_at_shift(a, new_fd->body);
             }
-            Expr *out = expr_new(a, EX_FN_DEF, e->type, e->span);
+            Expr *out = cps_rebuilt_node(a, e);
             out->as.fn_def_.fn = new_fd;
             return out;
         }
@@ -2523,7 +2538,7 @@ static Expr *cps_mark_expr(Arena *a, Expr *e) {
             if (cps_fn_needs_cloneable_transform(new_fn)) {
                 cps_compute_live_at_shift(a, new_fn->body);
             }
-            Expr *out = expr_new(a, EX_FN, e->type, e->span);
+            Expr *out = cps_rebuilt_node(a, e);
             out->as.fn_.fn = new_fn;
             return out;
         }
@@ -2533,7 +2548,7 @@ static Expr *cps_mark_expr(Arena *a, Expr *e) {
             for (uint32_t i = 0; i < e->as.call_.n_args; i++) {
                 new_args[i] = cps_mark_expr(a, e->as.call_.args[i]);
             }
-            Expr *out = expr_new(a, EX_CALL, e->type, e->span);
+            Expr *out = cps_rebuilt_node(a, e);
             /* Struct-assign the whole call_ member first so every field --
              * abi_bindings / n_abi_bindings (the named-tyvar substitution emit
              * uses to mint ABI specializations), dict_arg, is_poly_call,
@@ -2564,7 +2579,7 @@ static Expr *cps_mark_expr(Arena *a, Expr *e) {
             *new_closure = *closure;
             new_closure->fn = new_fn;
             
-            Expr *out = expr_new(a, EX_CLOSURE, e->type, e->span);
+            Expr *out = cps_rebuilt_node(a, e);
             out->as.closure_.closure = new_closure;
             return out;
         }
@@ -2572,7 +2587,7 @@ static Expr *cps_mark_expr(Arena *a, Expr *e) {
         case EX_RETURN: {
             Expr *new_value = e->as.return_.value ? 
                 cps_mark_expr(a, e->as.return_.value) : NULL;
-            Expr *out = expr_new(a, EX_RETURN, e->type, e->span);
+            Expr *out = cps_rebuilt_node(a, e);
             out->as.return_.value = new_value;
             /* The elaborator hangs this return's drop bookkeeping on the node
              * itself: the bindings already handed on along this path (moved)
@@ -2602,7 +2617,7 @@ static Expr *cps_mark_expr(Arena *a, Expr *e) {
         
         case EX_PANIC: {
             Expr *new_payload = cps_mark_expr(a, e->as.panic_.payload);
-            Expr *out = expr_new(a, EX_PANIC, e->type, e->span);
+            Expr *out = cps_rebuilt_node(a, e);
             out->as.panic_.payload = new_payload;
             return out;
         }
@@ -2617,7 +2632,7 @@ static Expr *cps_mark_expr(Arena *a, Expr *e) {
                 }
             }
             
-            Expr *out = expr_new(a, EX_DEFER, e->type, e->span);
+            Expr *out = cps_rebuilt_node(a, e);
             out->as.defer_.body = new_body;
             out->as.defer_.captures = new_captures;
             out->as.defer_.n_captures = e->as.defer_.n_captures;
@@ -2653,7 +2668,7 @@ static Expr *cps_mark_expr(Arena *a, Expr *e) {
         /* Phase 18: Delimited continuations - pass through but mark */
         case EX_RESET: {
             Expr *new_body = cps_mark_expr(a, e->as.reset_.body);
-            Expr *out = expr_new(a, EX_RESET, e->type, e->span);
+            Expr *out = cps_rebuilt_node(a, e);
             out->as.reset_.body = new_body;
             return out;
         }
@@ -2661,7 +2676,7 @@ static Expr *cps_mark_expr(Arena *a, Expr *e) {
         case EX_SHIFT: {
             Expr *new_k_fn = cps_mark_expr(a, e->as.shift_.k_fn);
             Expr *new_body = cps_mark_expr(a, e->as.shift_.body);
-            Expr *out = expr_new(a, EX_SHIFT, e->type, e->span);
+            Expr *out = cps_rebuilt_node(a, e);
             out->as.shift_.k_fn = new_k_fn;
             out->as.shift_.body = new_body;
             return out;
@@ -2670,7 +2685,7 @@ static Expr *cps_mark_expr(Arena *a, Expr *e) {
         case EX_SHIFT0: {
             Expr *new_k_fn = cps_mark_expr(a, e->as.shift0_.k_fn);
             Expr *new_body = cps_mark_expr(a, e->as.shift0_.body);
-            Expr *out = expr_new(a, EX_SHIFT0, e->type, e->span);
+            Expr *out = cps_rebuilt_node(a, e);
             out->as.shift0_.k_fn = new_k_fn;
             out->as.shift0_.body = new_body;
             return out;
@@ -2678,7 +2693,7 @@ static Expr *cps_mark_expr(Arena *a, Expr *e) {
 
         case EX_SERIAL_RESET: {
             Expr *new_body = cps_mark_expr(a, e->as.serial_reset_.body);
-            Expr *out = expr_new(a, EX_SERIAL_RESET, e->type, e->span);
+            Expr *out = cps_rebuilt_node(a, e);
             out->as.serial_reset_.body = new_body;
             return out;
         }
@@ -2686,7 +2701,7 @@ static Expr *cps_mark_expr(Arena *a, Expr *e) {
         case EX_SERIAL_SHIFT: {
             Expr *new_k_fn = cps_mark_expr(a, e->as.serial_shift_.k_fn);
             Expr *new_body = cps_mark_expr(a, e->as.serial_shift_.body);
-            Expr *out = expr_new(a, EX_SERIAL_SHIFT, e->type, e->span);
+            Expr *out = cps_rebuilt_node(a, e);
             out->as.serial_shift_.k_fn = new_k_fn;
             out->as.serial_shift_.body = new_body;
             return out;
@@ -2695,7 +2710,7 @@ static Expr *cps_mark_expr(Arena *a, Expr *e) {
         /* Phase B2: Cloneable continuations - pass through but mark */
         case EX_CLONEABLE_RESET: {
             Expr *new_body = cps_mark_expr(a, e->as.cloneable_reset_.body);
-            Expr *out = expr_new(a, EX_CLONEABLE_RESET, e->type, e->span);
+            Expr *out = cps_rebuilt_node(a, e);
             out->as.cloneable_reset_.body = new_body;
             return out;
         }
@@ -2703,7 +2718,7 @@ static Expr *cps_mark_expr(Arena *a, Expr *e) {
         case EX_CLONEABLE_SHIFT: {
             Expr *new_k_fn = cps_mark_expr(a, e->as.cloneable_shift_.k_fn);
             Expr *new_body = cps_mark_expr(a, e->as.cloneable_shift_.body);
-            Expr *out = expr_new(a, EX_CLONEABLE_SHIFT, e->type, e->span);
+            Expr *out = cps_rebuilt_node(a, e);
             out->as.cloneable_shift_.k_fn = new_k_fn;
             out->as.cloneable_shift_.body = new_body;
             /* live_captures will be filled by cps_compute_live_at_shift */
@@ -2740,7 +2755,7 @@ static Expr *cps_mark_expr(Arena *a, Expr *e) {
             ResumeExpr *new_resume = arena_alloc(a, sizeof(ResumeExpr));
             new_resume->k = new_k;
             new_resume->value = new_value;
-            Expr *out = expr_new(a, EX_RESUME, e->type, e->span);
+            Expr *out = cps_rebuilt_node(a, e);
             out->as.resume_.resume = new_resume;
             return out;
         }
@@ -2751,7 +2766,7 @@ static Expr *cps_mark_expr(Arena *a, Expr *e) {
             DiscontinueExpr *new_dc = arena_alloc(a, sizeof(DiscontinueExpr));
             new_dc->k = new_k;
             new_dc->exception = new_exception;
-            Expr *out = expr_new(a, EX_DISCONTINUE, e->type, e->span);
+            Expr *out = cps_rebuilt_node(a, e);
             out->as.discontinue_.discontinue = new_dc;
             return out;
         }
@@ -2761,7 +2776,7 @@ static Expr *cps_mark_expr(Arena *a, Expr *e) {
             for (uint32_t i = 0; i < e->as.program.n; i++) {
                 new_items[i] = cps_mark_expr(a, e->as.program.items[i]);
             }
-            Expr *out = expr_new(a, EX_PROGRAM, e->type, e->span);
+            Expr *out = cps_rebuilt_node(a, e);
             out->as.program.items = new_items;
             out->as.program.n = e->as.program.n;
             return out;

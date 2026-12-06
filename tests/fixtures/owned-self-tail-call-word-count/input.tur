@@ -1,0 +1,15 @@
+;;; owned-containers-plan P5: a word count that accumulates into a Map
+;;; through a self tail call, beside a sibling Vec argument the Map cannot
+;;; live in (accumulate-and-return-self-tail-call-leaks).
+;; Each step frees the Map the previous step built.
+(load "stdlib/cstr.tur")
+(defn cw [ws : (Vec cstr) m : (Map cstr int) i : int] : (Map cstr int)
+  (if (= i (vec-len ws)) m
+    (let [w (vec-get ws i)]
+      (cw ws (map-assoc m w (+ 1 (if (map-has? m w) (map-get m w) 0))) (+ i 1)))))
+(defn main [] : int
+  (let [ws (vec-of "a" "b" "a" "c" "b" "a")
+        m (cw ws (map-new) 0)]
+    (println (map-get m "a"))
+    (println (map-count m)))
+  0)

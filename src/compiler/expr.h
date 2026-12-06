@@ -1169,6 +1169,12 @@ struct Binding {
      * is its drop.  elab_owned_stamp_self_tail_drops sets both. */
     uint32_t            owned_tco_mask;
     struct Expr       **owned_tco_drops;
+    /* ...and the function's result is itself a container (owning nothing
+     * beyond its storage) that may be one of those parameters
+     * (owned_vec_returns_param_mask: `(if (= n 0) m (build (- n 1)
+     * (map-assoc m n n)))`).  A `return` then frees a loop-owned parameter
+     * only when it is not the word being returned. */
+    bool                owned_tco_ret_cmp;
     /* owned-containers-plan P5: bit i set when container parameter i is
      * kept nowhere but may be this body's value -- `(defn add [v : (Vec
      * int) x : int] : (Vec int) (do (vec-push! v x) v))`.  Read only by the
@@ -2341,6 +2347,23 @@ struct Expr {
      * container its parameter lends (Binding.owned_tco_mask): a self tail
      * call's loop owns it from here. */
     bool     owned_tco_fresh;
+    /* accumulate-and-return-self-tail-call-leaks (the caller's side): a call
+     * of a function that hands back a parameter or a fresh container, given
+     * a FRESH container (argument owned_rarg_idx) for that parameter --
+     * `(build 5 (map-new))`.  The call's value is its consumer's; the
+     * argument is the caller's to free unless it IS that value.  The emitter
+     * binds it to owned_rarg_bind ahead of the call and runs owned_rarg_drop
+     * (its drop) after it when the value is another container. */
+    uint32_t        owned_rarg_idx;
+    struct Binding *owned_rarg_bind;
+    struct Expr    *owned_rarg_drop;
+    /* owned-result-of-local-argument-leaks: an EX_BOOL_LIT `false` that the
+     * C emitter reads as "do these two locals hold different words?" -- the
+     * guard of the drop of owned_same_a, a local bound to a call that hands
+     * back the local owned_same_b or a fresh container.  Any other reader
+     * sees `false`: no drop, a leak at worst, never a double free. */
+    struct Binding *owned_same_a;
+    struct Binding *owned_same_b;
     union {
         bool         b;
         int64_t      i;

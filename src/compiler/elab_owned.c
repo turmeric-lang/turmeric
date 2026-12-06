@@ -2248,9 +2248,21 @@ static bool ov_lam_or_view_lends(OvWalk *w, const Expr *x) {
 static bool ov_lam_let_lends(OvWalk *w, const Expr *let, uint32_t i) {
     const Expr *lam = ov_peel_fn_arg(let->as.let_.bindings[i].init);
     const Binding *lb = let->as.let_.bindings[i].binding;
-    if (let->kind != EX_LET || !lam || !lb ||
+    if (!lam || !lb ||
         !(lam->kind == EX_CLOSURE || (lam->kind == EX_CALL && lb->type.kind == TY_FN)))
         return false;
+    /* A named let's loop is a `letrec` lambda: `(let loop [i 0] .. (loop
+     * (+ i 1)) ..)` over the handle.  Its own body calls it too, so that is
+     * a use the sibling walk skips (closure_let_binding_escapes skips the
+     * binding's own init): calls only, there as everywhere. */
+    if (let->kind == EX_LETREC) {
+        if (lam->kind != EX_CLOSURE || !lam->as.closure_.closure ||
+            !lam->as.closure_.closure->fn ||
+            closure_binding_escapes(lam->as.closure_.closure->fn->body, lb))
+            return false;
+    } else if (let->kind != EX_LET) {
+        return false;
+    }
     if (closure_let_binding_escapes(let, i)) return false;
     return ov_lam_or_view_lends(w, lam);
 }
@@ -2616,6 +2628,15 @@ static bool ov_ok(OvWalk *w, const Expr *x, bool value_free) {
             return ov_ok(w, x->as.return_.value, false);
         }
         case EX_DEFER:
+            /* owned-result-of-local-argument-leaks: the drop of a local
+             * bound to a call that may hand back another local's container,
+             * run only where it did not (ov_guard_unless_same) -- it frees a
+             * fresh container, never one a walk's handle may be. */
+            if (x->as.defer_.is_drop_glue && x->as.defer_.body &&
+                x->as.defer_.body->kind == EX_IF && x->as.defer_.body->as.if_.cond &&
+                x->as.defer_.body->as.if_.cond->kind == EX_BOOL_LIT &&
+                x->as.defer_.body->as.if_.cond->owned_same_a)
+                return true;
             /* A user defer runs at scope exit, AFTER the drop appended below
              * (defers run last-in first-out). */
             if (x->as.defer_.is_drop_glue && w->sv && w->sv_own_drops &&
@@ -3403,6 +3424,7 @@ static const Expr *ov_stmts_alias_value(const Expr *x, const Expr *d) {
 
 static bool ov_sv_dead_exempt(OvWalk *w, const Binding *v, const Expr *const *later,
                               uint32_t nl, const Expr *body);
+static const Binding *ov_ralias_local(const Expr *init);
 static bool ov_let_yields_fresh(const Expr *x, int depth) {
     const Expr *body = x->as.let_.body;
     const Expr *tail = ov_peel(body);
@@ -3468,6 +3490,20 @@ static bool ov_let_yields_fresh(const Expr *x, int depth) {
              * it follows the new name (ov_scope_walk's later bindings). */
             i = ov_let_rename_root(x, i);
             lb = x->as.let_.bindings[i].binding;
+            /* owned-result-of-local-argument-leaks: so is a local bound to a
+             * call that hands back an earlier local of this `let` or a fresh
+             * container, `(let [m0 (make) r (build n m0)] r)` -- the value
+             * is that local's container or one nobody else holds, and the
+             * walk over that local follows it (ov_returns_call_alias). */
+            {
+                const Binding *ra = ov_ralias_local(x->as.let_.bindings[i].init);
+                for (uint32_t i0 = 0; ra && i0 < i; i0++)
+                    if (x->as.let_.bindings[i0].binding == ra) {
+                        i = ov_let_rename_root(x, i0);
+                        lb = x->as.let_.bindings[i].binding;
+                        break;
+                    }
+            }
             if (!ov_fresh(x->as.let_.bindings[i].init, depth + 1)) return false;
             const Expr *later[64];
             uint32_t nl = 0;
@@ -13015,6 +13051,137 @@ static void ov_mut_dsum_local(Elab *e, LetBinding *binds, uint32_t n_binds, uint
 static void ov_mut_optc_local(Elab *e, LetBinding *binds, uint32_t n_binds, uint32_t k,
                               Expr *body, Expr **drops, uint32_t *n_drops, uint32_t room,
                               Span span, bool mark_only);
+/* owned-result-of-local-argument-leaks: `init` is a call of a function that
+ * hands back its parameter or a fresh container
+ * (owned_vec_returns_fresh_or_param), given a local for that parameter --
+ * `(build 3 m0)`.  The local (`m0`), or NULL.  The value is then that
+ * local's container or a fresh one nobody else holds, so a local bound to it
+ * may be dropped where its word differs from the argument's
+ * (ov_guard_unless_same), and the argument is dropped as before.  One such
+ * parameter only; a value that owns nothing, of the argument's own type, so
+ * it holds the argument only by being it; and not a `^mut` local, whose word
+ * may change before the drop compares it. */
+static const Binding *ov_ralias_local(const Expr *init) {
+    const Expr *x = ov_peel(init);
+    if (!x || x->kind != EX_CALL || x->as.call_.fn_expr || x->as.call_.ctor ||
+        !call_dispatch_is_static(x) || x->as.call_.wants_tailcall)
+        return NULL;
+    const Binding *fb = x->as.call_.fn_binding;
+    if (!fb || !fb->is_global || fb->body_is_inline_c ||
+        !fb->owned_vec_returns_fresh_or_param || !fb->owned_vec_returns_param_mask ||
+        (g_ov_cur_fn && fb->name == g_ov_cur_fn))
+        return NULL;
+    Type cv, ck;
+    memset(&cv, 0, sizeof cv);
+    memset(&ck, 0, sizeof ck);
+    OvKind ckd = ov_container_kind(&x->type, &cv, &ck);
+    if (ckd == OC_NONE || !ov_owns_nothing(cv, 0) ||
+        ((ckd == OC_MAP || ckd == OC_MUTMAP) && !ov_owns_nothing(ck, 0)))
+        return NULL;
+    if (ov_fresh(x, 0)) return NULL;
+    const Binding *m = NULL;
+    for (uint32_t i = 0; i < 32; i++) {
+        if (!(fb->owned_vec_returns_param_mask & (1u << i))) continue;
+        if (i >= x->as.call_.n_args || m) return NULL;
+        const Expr *ra = x->as.call_.args[i];
+        const Expr *a = ov_peel(ra);
+        if (!a || a->kind != EX_VAR || !a->as.var.binding || !type_eq(ra->type, x->type))
+            return NULL;
+        const Binding *b = a->as.var.binding;
+        if (b->is_global || b->is_mut) return NULL;
+        m = b;
+    }
+    return m;
+}
+
+/* ...the drop `call` of `a`, run only where `a` is not `b`'s container: an
+ * EX_IF on an EX_BOOL_LIT `false` the C emitter reads as that compare
+ * (Expr.owned_same_a/_b).  A reader that does not know the stamp sees
+ * `false` and frees nothing -- a leak, never a double free. */
+static Expr *ov_guard_unless_same(Elab *e, Expr *call, Binding *a, const Binding *b,
+                                  Span sp) {
+    Expr *c = expr_new(e->arena, EX_BOOL_LIT, TYPE_BOOL, sp);
+    c->as.b = false;
+    c->owned_same_a = a;
+    c->owned_same_b = (Binding *)b;
+    Expr *i = expr_new(e->arena, EX_IF, TYPE_NIL, sp);
+    i->as.if_.cond = c;
+    i->as.if_.then_ = call;
+    i->as.if_.else_or_null = NULL;
+    return i;
+}
+
+/* ...and the defer of one names `b` too (it reads its word). */
+static void ov_defer_add_capture(Elab *e, Expr *d, const Binding *b) {
+    if (!d || d->kind != EX_DEFER || d->as.defer_.n_captures == UINT8_MAX) return;
+    for (uint8_t i = 0; i < d->as.defer_.n_captures; i++)
+        if (d->as.defer_.captures[i] == b) return;
+    uint32_t n = d->as.defer_.n_captures;
+    Binding **c = (Binding **)arena_alloc(e->arena, (n + 1) * sizeof(Binding *));
+    if (n) memcpy(c, d->as.defer_.captures, n * sizeof(Binding *));
+    c[n] = (Binding *)b;
+    d->as.defer_.captures = c;
+    d->as.defer_.n_captures = (uint8_t)(n + 1);
+}
+
+/* ...the other way round: `(let [m0 (make) r (build n m0)] ... r)` -- the
+ * `let` hands on `r`, which is `m0`'s container or a fresh one.  `m0` is
+ * dropped where it is not `r`'s.  Only when the value is `r` itself, no
+ * `return` leaves the scope, and the walk passes with the value taken for
+ * handed on.  True when the drop was added. */
+static bool ov_value_ralias_drop(Elab *e, Binding *v, LetBinding *binds, uint32_t n_binds,
+                                 uint32_t k, const Expr *const *later, uint32_t nl, Expr *body,
+                                 OvKind kind, Expr **drops, uint32_t *n_drops, uint32_t cap,
+                                 Span span) {
+    if (*n_drops >= cap || !body) return false;
+    const Expr *val = body;
+    while (val && (val->kind == EX_DO || val->kind == EX_ASCRIBE)) {
+        if (val->kind == EX_ASCRIBE) val = val->as.ascribe_.inner;
+        else val = val->as.do_.n ? val->as.do_.items[val->as.do_.n - 1] : NULL;
+    }
+    if (!val || val->kind != EX_VAR) return false;
+    Binding *r = val->as.var.binding;
+    uint32_t j = k + 1;
+    while (j < n_binds && binds[j].binding != r) j++;
+    if (j == n_binds || !r || r->is_mut) return false;
+    g_ov_cur_fn = e->current_fn_name;
+    if (ov_ralias_local(binds[j].init) != v) return false;
+    OvInitRets rr;
+    rr.n = 0;
+    rr.over = false;
+    for (uint32_t i = k + 1; i < n_binds; i++)
+        if (binds[i].init) (void)ov_init_rets_visit(binds[i].init, &rr);
+    (void)ov_init_rets_visit(body, &rr);
+    if (rr.n || rr.over) return false;
+    bool freed = false;
+    OvTentSet tent;
+    tent.n = 0;
+    g_ov_tent = &tent;
+    Expr *sets[OV_MAX_ALIAS];
+    uint32_t n_sets = 0;
+    OvRetHands *srh = g_ov_ret_hands;
+    g_ov_ret_hands = NULL;
+    OvReinitOut *sro = g_ov_reinit_out;
+    g_ov_reinit_out = NULL;
+    g_ov_later_lb = binds + k + 1;
+    g_ov_later_n = nl;
+    bool ok = ov_scope_ok_sets(v, later, nl, body, /*body_value_free=*/true, &freed, sets,
+                               &n_sets);
+    g_ov_reinit_out = sro;
+    g_ov_ret_hands = srh;
+    g_ov_tent = NULL;
+    if (!ok || freed || n_sets || tent.n) return false;
+    Binding *named = ov_drop_name_target(e, v);
+    if (named != v) return false;
+    Expr *call = ov_drop_call(e, v, NULL, kind, false, 0, false, span);
+    if (!call) return false;
+    drops[*n_drops] = ov_drop_defer(e, ov_guard_unless_same(e, call, v, r, span), span);
+    ov_defer_add_capture(e, drops[*n_drops], r);
+    (*n_drops)++;
+    experiment_warn_if_used("owned-containers");
+    return true;
+}
+
 static Expr *ov_scope_drops(Elab *e, LetBinding *binds, uint32_t n_binds,
                             const bool *moved_during_init, Expr *body, Span span) {
     /* The frees are the compiled program's and the JIT's.  The interpreter
@@ -13387,11 +13554,17 @@ static Expr *ov_scope_drops(Elab *e, LetBinding *binds, uint32_t n_binds,
          * here, whose elements own nothing -- ov_fnparam_call_soft) */
         bool soft = false;
         uint32_t soft_j = 0;
+        /* (or one that may be a local argument's container: dropped where it
+         * is not -- ov_ralias_local -- and only when every use lends it) */
+        const Binding *unless = NULL;
         if (!owned_vec_init_is_fresh(binds[k].init)) {
-            if (moved || reinit || closures || ov_elem_desc(&v->type) ||
-                ov_mm_boxed_vals(&v->type) || !ov_fnparam_call_soft(binds[k].init, &soft_j))
-                continue;
-            soft = true;
+            bool owns = moved || reinit || closures || ov_elem_desc(&v->type) ||
+                        ov_mm_boxed_vals(&v->type);
+            if (!owns && !v->is_mut) unless = ov_ralias_local(binds[k].init);
+            if (!unless) {
+                if (owns || !ov_fnparam_call_soft(binds[k].init, &soft_j)) continue;
+                soft = true;
+            }
         }
         /* (A later binding of a call that hands it back is it.) */
         g_ov_later_lb = binds + k + 1;
@@ -13418,7 +13591,12 @@ static Expr *ov_scope_drops(Elab *e, LetBinding *binds, uint32_t n_binds,
         if (sok && reinit && ro.n != v->owned_n_moves) continue;
         int64_t edesc = ov_elem_desc(&v->type);
         bool mmbox = ov_mm_boxed_vals(&v->type);
-        if (soft && (!sok || freed || n_sets || rh.n || ro.n_cond || tent.n)) continue;
+        if ((soft || unless) && (!sok || freed || n_sets || rh.n || ro.n_cond || tent.n))
+            continue;
+        if (!sok && !moved && !reinit && !closures && !edesc && !mmbox && !v->is_mut &&
+            ov_value_ralias_drop(e, v, binds, n_binds, k, later, nl, body, kind, drops,
+                                 &n_drops, 16, span))
+            continue;
         if (!sok) {
             /* P5: a local one leaf of the value hands on, dropped on the
              * others. */
@@ -13479,7 +13657,7 @@ static Expr *ov_scope_drops(Elab *e, LetBinding *binds, uint32_t n_binds,
          * the persistent maps' usual spelling -- it is elaborated against
          * that binding (the same type, not moved) and retargeted. */
         Binding *named = ov_drop_name_target(e, v);
-        if (!named) continue;
+        if (!named || (unless && named != v)) continue;
         /* A `return` that hands it over names `v`; the drop must too. */
         if (rh.n && (named != v || n_sets || tent.n || ro.n_cond)) continue;
         Expr *call = ov_drop_call(e, v, NULL, kind, closures, edesc, mmbox, span);
@@ -13488,7 +13666,9 @@ static Expr *ov_scope_drops(Elab *e, LetBinding *binds, uint32_t n_binds,
             OvRetarget r = { named, v };
             ov_retarget_visit(call, &r);
         }
+        if (unless) call = ov_guard_unless_same(e, call, v, unless, span);
         drops[n_drops] = ov_drop_defer(e, call, span);
+        if (unless) ov_defer_add_capture(e, drops[n_drops], unless);
         ov_tent_register(e, drops[n_drops], &tent);
         if (soft) ov_note_fnsoft(soft_j, drops[n_drops]);
         n_drops++;
@@ -29412,6 +29592,68 @@ static uint32_t ov_bound_value_drops(Elab *e, Binding *tb, const Expr *init, boo
     return nd;
 }
 
+/* accumulate-and-return-self-tail-call-leaks, the caller's side: `(let [m
+ * (build 5 (map-new))] ...)`.  `build` hands back its parameter or a fresh
+ * map (owned_vec_returns_fresh_or_param), so the call is fresh and `m` its
+ * owner -- but when the value is a NEW map the argument is nobody's: the
+ * callee keeps it nowhere (owned_vec_returns_param_mask) and lets it go.
+ * Stamp the call so the emitter frees the argument after it unless the value
+ * is that very container (emit_rarg_call).  The first such argument only,
+ * after arguments that are names or literals (it is evaluated first); the
+ * value a container of the argument's own type owning nothing, so it can
+ * hold the argument only by being it. */
+static void ov_stamp_rarg(Elab *e, Expr *call, const Binding *fb) {
+    if (!fb->owned_vec_returns_fresh_or_param || !fb->owned_vec_returns_param_mask ||
+        fb->body_is_inline_c || call->owned_rarg_bind || !ov_is_container(&call->type))
+        return;
+    Type cv, ck;
+    memset(&cv, 0, sizeof cv);
+    memset(&ck, 0, sizeof ck);
+    OvKind ckd = ov_container_kind(&call->type, &cv, &ck);
+    if (ckd == OC_NONE || !ov_owns_nothing(cv, 0) ||
+        ((ckd == OC_MAP || ckd == OC_MUTMAP) && !ov_owns_nothing(ck, 0)))
+        return;
+    g_ov_cur_fn = e->current_fn_name;
+    if (!ov_fresh(call, 0)) return;
+    for (uint32_t i = 0; i < call->as.call_.n_args && i < 32; i++) {
+        Expr *ra = call->as.call_.args[i];
+        const Expr *a = ov_peel(ra);
+        if (!a) return;
+        if ((fb->owned_vec_returns_param_mask & (1u << i)) && a->kind != EX_VAR &&
+            !ov_optc_inner(&ra->type, NULL) && type_eq(ra->type, call->type)) {
+            OvKind k;
+            bool cl;
+            g_ov_open_elab = e;
+            bool elig = ov_drop_eligible(&ra->type, &k, &cl);
+            g_ov_open_elab = NULL;
+            if (elig && !cl && ov_fresh(a, 0) && ov_callee_lends_or_returns_arg(fb, i, &ra->type)) {
+                char nm[40];
+                snprintf(nm, sizeof nm, "__ov_rarg_%u", elab_fresh_id(e));
+                Binding *tb = binding_new(e, intern_cstr(e->st, nm), ra->type, false, false,
+                                          ra->span);
+                Scope tmp;
+                scope_init(&tmp, e->scope);
+                scope_add(&tmp, tb);
+                Scope *saved = e->scope;
+                e->scope = &tmp;
+                Expr *dc = ov_drop_call(e, tb, NULL, k, cl, ov_elem_desc(&ra->type),
+                                        ov_mm_boxed_vals(&ra->type), ra->span);
+                e->scope = saved;
+                scope_free(&tmp);
+                if (!dc) return;
+                call->owned_rarg_idx = i;
+                call->owned_rarg_bind = tb;
+                call->owned_rarg_drop = dc;
+                experiment_warn_if_used("owned-containers");
+                return;
+            }
+        }
+        if (a->kind != EX_VAR && a->kind != EX_INT_LIT && a->kind != EX_FLOAT_LIT &&
+            a->kind != EX_CSTR_LIT)
+            return;
+    }
+}
+
 Expr *elab_owned_hoist_fresh_args(Elab *e, Expr *call) {
     if (!g_opt_owned_containers || g_interpret_mode || !call || call->kind != EX_CALL ||
         call->as.call_.fn_expr || call->as.call_.ctor || !call_dispatch_is_static(call))
@@ -29421,8 +29663,10 @@ Expr *elab_owned_hoist_fresh_args(Elab *e, Expr *call) {
         (e->current_fn_name && fb->name == e->current_fn_name))
         return call;
     if (ov_is_container(&call->type) && !ov_call_is_fresh_ctor(call) &&
-        !fb->owned_vec_returns_fresh)
+        !fb->owned_vec_returns_fresh) {
+        ov_stamp_rarg(e, call, fb);
         return call;
+    }
     uint32_t n = call->as.call_.n_args;
     bool hoist[32] = { false };
     uint32_t nh = 0;
@@ -29440,6 +29684,11 @@ Expr *elab_owned_hoist_fresh_args(Elab *e, Expr *call) {
      * value -- `(tl (mk 3))`. */
     bool part[32] = { false };
     uint32_t npart = 0;
+    /* owned-result-of-local-argument-leaks: a call that may hand back a
+     * local argument or a fresh container, `(map-count (build 2 m0))` --
+     * bound too, and freed after this call where it is not that local's
+     * (ov_guard_unless_same). */
+    const Binding *ralias[32] = { NULL };
     for (uint32_t i = 0; i < n && i < 32; i++) {
         const Expr *a = ov_peel(call->as.call_.args[i]);
         if (!a) break;
@@ -29595,6 +29844,16 @@ Expr *elab_owned_hoist_fresh_args(Elab *e, Expr *call) {
                 (eown || kown) && !rebuild)
                 break;
         }
+        if (elig && !cl && a->kind == EX_CALL && ov_callee_lends(fb, i) && !ov_fresh(a, 0)) {
+            g_ov_cur_fn = e->current_fn_name;
+            const Binding *ml = ov_ralias_local(a);
+            if (ml) {
+                ralias[i] = ml;
+                hoist[i] = true;
+                nh++;
+                continue;
+            }
+        }
         if (!elig || !ov_fresh(a, 0) || !ov_callee_lends(fb, i)) {
             /* `(vec-len (add (vec-of 1) 2))`, `(vec-len (unwrap (maybe
              * 5)))`: a fresh argument of a callee that lends it or hands it
@@ -29647,6 +29906,7 @@ Expr *elab_owned_hoist_fresh_args(Elab *e, Expr *call) {
     Expr **drops = (Expr **)arena_alloc(e->arena, nh * 16 * sizeof(Expr *));
     bool *lwhole = (bool *)arena_alloc(e->arena, nh * sizeof(bool));
     bool *lpart = (bool *)arena_alloc(e->arena, nh * sizeof(bool));
+    const Binding **lral = (const Binding **)arena_alloc(e->arena, nh * sizeof(Binding *));
     uint32_t nl = 0, nd = 0;
     Scope tmp;
     scope_init(&tmp, e->scope);
@@ -29662,6 +29922,7 @@ Expr *elab_owned_hoist_fresh_args(Elab *e, Expr *call) {
         lbs[nl].init = a;
         lwhole[nl] = i < n ? whole[i] : inner_whole;
         lpart[nl] = i < n ? part[i] : false;
+        lral[nl] = i < n ? ralias[i] : NULL;
         nl++;
         Expr *v = expr_new(e->arena, EX_VAR, a->type, sp);
         v->as.var.binding = tb;
@@ -29690,6 +29951,24 @@ Expr *elab_owned_hoist_fresh_args(Elab *e, Expr *call) {
             if (dc) {
                 ab->owned_dsum_walked = true;
                 if (nd < nh * 16) drops[nd++] = ov_drop_defer(e, dc, sp);
+            }
+            continue;
+        }
+        if (lral[j]) {
+            Binding *ab = lbs[j].binding;
+            OvKind rk;
+            bool rcl;
+            g_ov_open_elab = e;
+            bool relig = ov_drop_eligible(&ab->type, &rk, &rcl);
+            g_ov_open_elab = NULL;
+            Expr *dc = relig && !rcl
+                           ? ov_drop_call(e, ab, NULL, rk, rcl, ov_elem_desc(&ab->type),
+                                          ov_mm_boxed_vals(&ab->type), sp)
+                           : NULL;
+            if (dc && nd < nh * 16) {
+                drops[nd] = ov_drop_defer(e, ov_guard_unless_same(e, dc, ab, lral[j], sp), sp);
+                ov_defer_add_capture(e, drops[nd], lral[j]);
+                nd++;
             }
             continue;
         }
@@ -29753,12 +30032,30 @@ static bool ov_tco_cannot_hold(const Type *t, const AdtDef *self, int depth) {
     return true;
 }
 
+/* ...or an argument beside a fresh container of the parameter type `pt`: a
+ * container of another kind whose elements hold no container is never the
+ * old one (`(cw ws (map-assoc m w 1) (+ i 1))`, ws a (Vec cstr)). */
+static bool ov_tco_arg_cannot_hold(const Type *at, const Type *pt) {
+    if (ov_tco_cannot_hold(at, NULL, 0)) return true;
+    Type av, ak, pv, pk;
+    memset(&av, 0, sizeof av);
+    memset(&ak, 0, sizeof ak);
+    memset(&pv, 0, sizeof pv);
+    memset(&pk, 0, sizeof pk);
+    OvKind a = ov_container_kind(at, &av, &ak);
+    OvKind p = ov_container_kind(pt, &pv, &pk);
+    if (a == OC_NONE || p == OC_NONE || a == p) return false;
+    if (!ov_tco_cannot_hold(&av, NULL, 0)) return false;
+    return !(a == OC_MAP || a == OC_MUTMAP) || ov_tco_cannot_hold(&ak, NULL, 0);
+}
+
 typedef struct {
     Elab *e;
     const Binding *b;
     Binding *const *params;
     uint32_t n;
     uint32_t cand;   /* the parameters that may be loop-owned */
+    uint32_t rcand;  /* ...of them, handed back as the result rather than lent */
     uint32_t mask;   /* ...that some self tail call hands a fresh container */
     uint32_t nhoist; /* self calls whose fresh arguments are freed after them */
 } OvTcoScan;
@@ -29872,7 +30169,10 @@ static void ov_tco_walk(OvTcoScan *s, Expr **slot, bool tail) {
             for (uint32_t i = 0; i < x->as.call_.n_args && !frame; i++)
                 frame = ov_tco_arg_borrows_frame(x->as.call_.args[i]);
             if ((!tail || frame) && !x->as.call_.wants_tailcall) {
-                ov_tco_hoist(s, slot, fresh);
+                /* (a parameter the call may hand back is no lend: freeing
+                 * the argument after it could free the call's value) */
+                fresh &= ~s->rcand;
+                if (fresh) ov_tco_hoist(s, slot, fresh);
                 return;
             }
             /* A back edge frees the old container once every argument is
@@ -29881,7 +30181,8 @@ static void ov_tco_walk(OvTcoScan *s, Expr **slot, bool tail) {
                 if (!(fresh & (1u << i))) continue;
                 bool alone = true;
                 for (uint32_t j = 0; j < s->n && alone; j++)
-                    if (j != i && !ov_tco_cannot_hold(&x->as.call_.args[j]->type, NULL, 0))
+                    if (j != i && !ov_tco_arg_cannot_hold(&x->as.call_.args[j]->type,
+                                                          &s->params[i]->type))
                         alone = false;
                 if (!alone) continue;
                 x->as.call_.args[i]->owned_tco_fresh = true;
@@ -29940,15 +30241,33 @@ void elab_owned_stamp_self_tail_drops(Elab *e, Binding *b, Binding *const *param
     if (!b) return;
     b->owned_tco_mask = 0;
     b->owned_tco_drops = NULL;
+    b->owned_tco_ret_cmp = false;
     if (!g_opt_owned_containers || g_interpret_mode || !e || !body || !params ||
         n_params == 0 || n_params > 32 || !ov_fn_infers(b) || b->owned_facts_waiting ||
         !b->nonretain_inferred || b->type.kind != TY_FN ||
-        !effect_row_is_empty(b->type.as.fn.effect_row) || !ov_owns_nothing(body->type, 0))
+        !effect_row_is_empty(b->type.as.fn.effect_row))
         return;
-    OvTcoScan s = { e, b, params, n_params, 0, 0, 0 };
+    /* accumulate-and-return-self-tail-call-leaks: a result that is itself a
+     * container (owning nothing beyond its storage) may be a loop-owned
+     * parameter -- `(if (= n 0) m (build (- n 1) (map-assoc m n n)))`.  Each
+     * return then frees the parameter only when it is not the word returned. */
+    bool rcont = false;
+    if (!ov_owns_nothing(body->type, 0)) {
+        Type rv, rk;
+        memset(&rv, 0, sizeof rv);
+        memset(&rk, 0, sizeof rk);
+        OvKind rkd = ov_container_kind(&body->type, &rv, &rk);
+        if (rkd == OC_NONE || !ov_owns_nothing(rv, 0) ||
+            ((rkd == OC_MAP || rkd == OC_MUTMAP) && !ov_owns_nothing(rk, 0)))
+            return;
+        rcont = true;
+    }
+    OvTcoScan s = { e, b, params, n_params, 0, 0, 0, 0 };
     for (uint32_t i = 0; i < n_params; i++) {
         const Binding *p = params[i];
-        if (!p || p->is_mut || !ov_callee_lends(b, i)) continue;
+        if (!p || p->is_mut) continue;
+        bool lends = ov_callee_lends(b, i);
+        if (!lends && !(rcont && (b->owned_vec_returns_param_mask & (1u << i)))) continue;
         Type val, key;
         memset(&val, 0, sizeof val);
         memset(&key, 0, sizeof key);
@@ -29959,6 +30278,7 @@ void elab_owned_stamp_self_tail_drops(Elab *e, Binding *b, Binding *const *param
         bool cl;
         if (!ov_drop_eligible(&p->type, &dk, &cl) || cl) continue;
         s.cand |= 1u << i;
+        if (!lends) s.rcand |= 1u << i;
     }
     if (!s.cand) return;
     ov_tco_set_visit(body, &s);
@@ -29990,5 +30310,6 @@ void elab_owned_stamp_self_tail_drops(Elab *e, Binding *b, Binding *const *param
     if (!mask) return;
     b->owned_tco_mask = mask;
     b->owned_tco_drops = drops;
+    b->owned_tco_ret_cmp = rcont;
     experiment_warn_if_used("owned-containers");
 }

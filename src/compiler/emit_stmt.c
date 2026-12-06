@@ -1691,7 +1691,11 @@ void emit_stmt(EmitCtx *ctx, Buf *body, const Expr *e) {
             /* Locals a branch join left for this `return` to release. */
             for (uint32_t od = 0; od < e->as.return_.n_owed; od++)
                 emit_stmt(ctx, body, e->as.return_.owed_drops[od]);
-            if (ctx->n_any_scope_drops > 0) emit_any_scope_drops(ctx, body);
+            if (ctx->n_any_scope_drops > 0) {
+                emit_ret_word_bind(ctx, body, &val);
+                emit_any_scope_drops(ctx, body);
+                ctx->cur_ret_word = NULL;
+            }
             indent_buf(body, ctx->indent);
             if (val) {
                 buf_printf(body, "return %s;\n", val);
