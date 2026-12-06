@@ -9161,16 +9161,31 @@ static Expr *try_eta_expand_generic_fn_arg(Elab *e, const Form *arg_form,
  *
  * Gated on the ctor's own ADT matching the parameter's, so the pushed type can
  * only ever ground a constructor to a family it already belongs to. */
+/* The parametric ADT a call form constructs: a constructor's, or -- for a
+ * constructor FUNCTION (`some`, `none`, `ok`: a `^construct` global whose
+ * declared result applies an ADT) -- that result's.  NULL for anything else. */
+static AdtDef *arg_form_ctor_adt(Elab *e, const Form *f) {
+    if (!e || !f || f->tag != F_LIST || f->as.list.len < 1 ||
+        f->as.list.items[0]->tag != F_SYM)
+        return NULL;
+    const Symbol *name = f->as.list.items[0]->as.sym;
+    CtorDef *c = elab_lookup_ctor(e, name);
+    if (c) return c->adt && c->adt->n_type_params > 0 ? c->adt : NULL;
+    /* set-bang-nested-open-constructor-refused: `(some (none))`. */
+    Binding *gb = scope_lookup_visible(e, e->scope, name);
+    if (gb && gb->is_global && gb->is_construct_template &&
+        gb->type.kind == TY_FN && gb->type.as.fn.result_full_type &&
+        gb->type.as.fn.result_full_type->kind == TY_APP) {
+        AdtDef *d = type_adt_app_def(gb->type.as.fn.result_full_type);
+        return d && d->n_type_params > 0 ? d : NULL;
+    }
+    return NULL;
+}
+
 static bool arg_form_is_ctor_call_of(Elab *e, const Form *f, const Type *app) {
     if (!e || !f || !app || app->kind != TY_APP) return false;
-    const Symbol *name = NULL;
-    if (f->tag == F_LIST && f->as.list.len >= 1 &&
-        f->as.list.items[0]->tag == F_SYM)
-        name = f->as.list.items[0]->as.sym;
-    if (!name) return false;
-    CtorDef *c = elab_lookup_ctor(e, name);
-    return c && c->adt && c->adt->n_type_params > 0 &&
-           c->adt == type_adt_app_def(app);
+    AdtDef *d = arg_form_ctor_adt(e, f);
+    return d && d == type_adt_app_def(app);
 }
 
 /* Phase 2: Elaborate a function call (f a b c) */
@@ -10658,6 +10673,68 @@ static Expr *elab_call_fn_inner(Elab *e, const Form *call, Binding *fn_binding) 
      * result-type collection below sees the outer context exactly once. */
     Type *saved_expected_return = e->expected_type;
     e->expected_type = NULL;
+    /* set-bang-nested-open-constructor-refused: a constructor call whose
+     * result a GROUND expected type already names -- `(Some (vec-new))` as
+     * the value of `(set! o ...)` with `o : (Option (Vec int))` -- knows every
+     * field's type before it elaborates the arguments.  An argument that is
+     * itself an open producer (`(vec-new)`, `(None)`) used to come back
+     * `(Vec A)`, which the constructor then took as its type argument: the
+     * value was `(Option (Vec A))` -- built as the boxed carrier where the
+     * binding is the niche option -- and the `set!` refused it.  Hand each
+     * argument that is a form its field's type, instantiated from the
+     * expected type, as `(:: (vec-new) (Vec int))` would, so it is BUILT at
+     * that type.  Collected here; pushed per argument below. */
+    /* The same holds for a constructor FUNCTION -- `(some (none))`, `(ok
+     * (vec-new))` -- whose declared result names the expected type's ADT:
+     * its parameter types, instantiated from that result, are the fields'. */
+    const Type **fld_types = NULL;   /* per argument: its type, open */
+    uint32_t n_fld_types = 0;
+    CallTypeBinding fld_b[16];
+    uint8_t n_fld_b = 0;
+    for (uint8_t k = 0; k < 16; k++) fld_b[k].name = NULL;
+    if (saved_expected_return && saved_expected_return->kind == TY_APP &&
+        !type_has_open_slot(saved_expected_return) &&
+        !call_type_has_named_tyvar(saved_expected_return) &&
+        fn_type.kind == TY_FN && !fn_binding->closure_fn_binding &&
+        call->tag == F_LIST && call->as.list.len >= 2 &&
+        call->as.list.items[0]->tag == F_SYM) {
+        AdtDef *want = type_adt_app_def(saved_expected_return);
+        CtorDef *c = fn_type.as.fn.result_kind == TY_ADT
+                         ? elab_lookup_ctor(e, call->as.list.items[0]->as.sym) : NULL;
+        Type ex_args[8];
+        AdtDef *ex_def = NULL;
+        uint8_t ex_n = 0;
+        if (c && c->adt && c->adt == want && c->adt->n_type_params > 0 &&
+            c->adt->n_type_params <= 8 &&
+            !(c->adt->is_refined && ctor_is_refining(c->adt, c)) &&
+            type_extract_adt_app(saved_expected_return, &ex_def, ex_args, &ex_n) &&
+            ex_def == c->adt && ex_n == c->adt->n_type_params) {
+            for (uint8_t k = 0; k < ex_n; k++) {
+                fld_b[k].name = c->adt->type_params[k];
+                fld_b[k].type = ex_args[k];
+            }
+            n_fld_b = ex_n;
+            n_fld_types = c->n_fields;
+            fld_types = (const Type **)arena_alloc(e->arena,
+                (n_fld_types ? n_fld_types : 1) * sizeof(Type *));
+            for (uint32_t k = 0; k < n_fld_types; k++)
+                fld_types[k] = c->fields[k].full_type;
+        } else if (!c && want && fn_binding->is_global &&
+                   fn_binding->is_construct_template &&
+                   fn_type.as.fn.arg_full_types &&
+                   fn_type.as.fn.result_full_type &&
+                   fn_type.as.fn.result_full_type->kind == TY_APP &&
+                   type_adt_app_def(fn_type.as.fn.result_full_type) == want &&
+                   call_collect_type_bindings(fn_type.as.fn.result_full_type,
+                                              *saved_expected_return,
+                                              fld_b, &n_fld_b) &&
+                   n_fld_b > 0) {
+            n_fld_types = fn_type.as.fn.arity;
+            fld_types = (const Type **)fn_type.as.fn.arg_full_types;
+        } else {
+            n_fld_b = 0;
+        }
+    }
     for (uint32_t i = 0; i < n_args; i++) {
         /* Bidirectional inference (constrained-generic-as-value-bakes-
          * representative.md): when the arg is a lambda form and the parameter
@@ -10679,6 +10756,45 @@ static Expr *elab_call_fn_inner(Elab *e, const Form *call, Binding *fn_binding) 
                     exp_param_fn = fn_type.as.fn.arg_full_types[idx];
                 else if (fn_type.as.fn.arg_full_types[idx]->kind == TY_APP)
                     exp_param_app = fn_type.as.fn.arg_full_types[idx];
+            }
+        }
+        /* set-bang-nested-open-constructor-refused: a constructor argument
+         * at a parameter that is a bare type variable an EARLIER argument
+         * fixed -- `(vec-push! v (Some (None)))` with `v : (Vec (Option
+         * (Option int)))`.  Bind the variable from those arguments (already
+         * elaborated, so nothing is reordered) and hand the constructor the
+         * grounded type, so its own open argument is built at it. */
+        Type exp_param_app_inst;
+        if (!exp_param_fn && !exp_param_app && i > 0 && !arg_done[i] &&
+            fn_type.kind == TY_FN && fn_type.as.fn.arg_full_types &&
+            arg_form_ctor_adt(e, arg_form)) {
+            uint32_t idx = fn_binding->closure_fn_binding ? i + 1 : i;
+            const Type *pt = idx < fn_type.as.fn.arity
+                                 ? fn_type.as.fn.arg_full_types[idx] : NULL;
+            if (pt && pt->kind == TY_TYVAR && call_type_has_named_tyvar(pt)) {
+                CallTypeBinding lab[16];
+                uint8_t n_lab = 0;
+                for (uint8_t bi = 0; bi < 16; bi++) lab[bi].name = NULL;
+                for (uint32_t j = 0; j < i; j++) {
+                    uint32_t pj = fn_binding->closure_fn_binding ? j + 1 : j;
+                    if (pj >= fn_type.as.fn.arity || !arg_done[j] || !args[j]) continue;
+                    const Type *pjt = fn_type.as.fn.arg_full_types[pj];
+                    if (!pjt || !call_type_has_named_tyvar(pjt)) continue;
+                    CallTypeBinding tmp[16];
+                    uint8_t n_tmp = n_lab;
+                    for (uint8_t bi = 0; bi < 16; bi++) tmp[bi] = lab[bi];
+                    if (call_collect_type_bindings(pjt, args[j]->type, tmp, &n_tmp)) {
+                        for (uint8_t bi = 0; bi < 16; bi++) lab[bi] = tmp[bi];
+                        n_lab = n_tmp;
+                    }
+                }
+                if (n_lab) {
+                    exp_param_app_inst = call_instantiate_type(e, pt, lab, n_lab);
+                    if (exp_param_app_inst.kind == TY_APP &&
+                        !call_type_has_named_tyvar(&exp_param_app_inst) &&
+                        !type_has_open_slot(&exp_param_app_inst))
+                        exp_param_app = &exp_param_app_inst;
+                }
             }
         }
         /* poly-hof-constrained-arg-baked-carrier: when the function-typed
@@ -10831,6 +10947,22 @@ static Expr *elab_call_fn_inner(Elab *e, const Form *call, Binding *fn_binding) 
                 }
                 e->expected_type = (Type *)push;
                 pushed_expected = true;
+            } else if (fld_types && i < n_fld_types && fld_types[i] &&
+                       arg_form->tag == F_LIST && arg_form->as.list.len >= 1 &&
+                       call_type_has_named_tyvar(fld_types[i])) {
+                /* set-bang-nested-open-constructor-refused: the field's type,
+                 * grounded by the expected type (collected above).  Only an
+                 * application -- `(Vec int)`, `(Option int)`, `(Stk (Vec
+                 * int))` -- is what an open producer needs; a scalar field
+                 * gets nothing, so arithmetic is never retyped by context. */
+                Type fi = call_instantiate_type(e, fld_types[i], fld_b, n_fld_b);
+                if (fi.kind == TY_APP && !type_has_open_slot(&fi) &&
+                    !call_type_has_named_tyvar(&fi)) {
+                    Type *fp = (Type *)arena_alloc(e->arena, sizeof(Type));
+                    *fp = fi;
+                    e->expected_type = fp;
+                    pushed_expected = true;
+                }
             } else if (arg_form_is_ctor_call_of(e, arg_form, exp_param_app)) {
                 /* Bare constructor argument: hand it the parameter's own
                  * family so it selects that monomorph rather than the carrier

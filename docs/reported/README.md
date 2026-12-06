@@ -34,6 +34,12 @@ sentence above does not cover them. If you touch this file, check
 `ls docs/reported/` against it -- an index that silently omits a quarter of the
 directory is worse for triage than no index.
 
+## Found probing a captured `^mut` optional container (filed 2026-12-06)
+
+| Report | Severity | One line |
+| --- | --- | --- |
+| [multishot-resume-into-vec-of-shares-the-vec](multishot-resume-into-vec-of-shares-the-vec.md) | low (wrong answer, `^multishot` only) | `(vec-len (vec-of 1 2 (perform (Tick))))` resumed twice by a `^multishot` clause gives `3 + 4 = 7`, not `6`: the Vec is allocated before the arguments run, so both resumptions push into one object. `tur --interpret` refuses the shape (no multi-shot descent into `vec-of` arguments). Flag-independent |
+
 ## Found admitting a sum of closures to the CPS backend (filed 2026-12-05)
 
 | Report | Severity | One line |
@@ -52,7 +58,7 @@ directory is worse for triage than no index.
 
 | Report | Severity | One line |
 | --- | --- | --- |
-| [aggregate-mut-captured-by-lambda-copied-compiled](aggregate-mut-captured-by-lambda-copied-compiled.md) | low-medium (engines disagree, no diagnostic) | A lambda capturing a `^mut` closure, rc, or struct/sum holding one reads the value at capture time compiled (`11`), the current one under `tur --interpret` (`12`): only numbers, containers and plain structs/sums move into the shared cell. Flag-independent |
+| [aggregate-mut-captured-by-lambda-copied-compiled](aggregate-mut-captured-by-lambda-copied-compiled.md) | low-medium (engines disagree, no diagnostic) | A lambda capturing a `^mut` closure, rc, or struct/sum holding one reads the value at capture time compiled (`11`), the current one under `tur --interpret` (`12`): only numbers, containers and structs/sums of those (since 2026-12-06 including `(Option (Vec int))` and a `defdata` with a Vec field) move into the shared cell. Flag-independent |
 | [owned-container-in-mut-cell-never-dropped](owned-container-in-mut-cell-never-dropped.md) | low (leak, flag-on) | `(let [^mut v (vec-of 1 2) f (fn [] : int (vec-len v))] (set! v (vec-of 1 2 3)) (f))` under `--enable=owned-containers` frees neither Vec: the owned walk does not follow a local into its `TurMutCell` (reads are `(.v cell)`, writes an EX_SET_FIELD) |
 | ~~[owned-mut-local-set-in-scope-value](../archive/owned-mut-local-set-in-scope-value.md)~~ | high (heap use after free, no diagnostic; flag only) | **RESOLVED 2026-12-05** (archived): a `^mut` container local reset by a `set!` inside the scope's value (a nested `let`, an `if` arm) was freed twice -- the scope's drop was pushed before the value ran and copied the old value. The drops are now pushed after such a value. Pinned by `owned-mut-local-set-in-scope-value` |
 
@@ -95,7 +101,6 @@ directory is worse for triage than no index.
 
 | Report | Severity | One line |
 | --- | --- | --- |
-| [set-bang-nested-open-constructor-refused](set-bang-nested-open-constructor-refused.md) | low (spurious type error) | `(set! o (Some (vec-new)))` into an `(Option (Vec int))`, and `(set! s (Push (vec-new) s))` into a `(Stk (Vec int))`, are refused: the binding's expected type grounds the outer constructor only, and an open constructor in an argument stays `(Vec A)`. An ascription works around it; relabelling the value is no fix (a niche option is a different representation) |
 
 ## Found executing owned-containers-plan P7, a global sum that holds a plain struct (filed 2026-12-03)
 
@@ -158,7 +163,6 @@ directory is worse for triage than no index.
 | --- | --- | --- |
 | [cps-struct-with-ref-field-in-performing-fn-refused](cps-struct-with-ref-field-in-performing-fn-refused.md) | low (false refusal, compiled path) | A struct with a `ref<int>` field as a parameter (plain: SIG-REJECT; `^borrow`: BODY-TAINT) or a local of a function that performs or installs a `handle` evicts it from the CPS backend, so `perform`/`handle` have no lowering. A struct of plain fields crosses the same signature; `tur --interpret` runs it. Filed while fixing `multishot-owned-local-dropped-once-per-run`. |
 | ~~[multishot-owned-local-dropped-once-per-run](../archive/multishot-owned-local-dropped-once-per-run.md)~~ | medium (double free, `^multishot` only) | **RESOLVED 2026-12-06** (archived): TUR-E0500 refuses an owning local (a struct with a `ref`/`rc` field, an `rc` or `ref` local, an owning `^mut` a loop carries) live across a perform a `^multishot` clause answers, at its injected scope-exit drop; bind it after the perform. `tur --interpret` keeps the multishot path for an `rc` local bound after it. As filed: the frame copy duplicated the local and every run dropped it -- a double free compiled and under `tur jit`. |
-| [ascribe-nil-typed-value-emits-invalid-c](ascribe-nil-typed-value-emits-invalid-c.md) | low (cc error, no diagnostic) | `(:: (when true 5) int)` -- any `nil`-typed operand ascribed to a scalar -- is accepted and emits invalid C (`invalid use of void expression`; through `atomically`, an undeclared result temp). The interpreter prints `5`. Found fixing `ilp32-tvar-float-payload-truncated`, which it predates. |
 
 ## Found executing cps-if-yielding-option-assigns-carrier-to-aggregate (filed 2026-11-29)
 
@@ -202,7 +206,6 @@ directory is worse for triage than no index.
 | ~~[cps-match-sum-payload-box-not-freed](../archive/cps-match-sum-payload-box-not-freed.md)~~ | low (leak, 16 B per match) | **RESOLVED 2026-11-29** (archived): the last shape -- a producer that builds the box, performs, then returns it, so a multi-shot resume hands one box out twice -- is stamped fresh up to a perform (`Binding.returns_fresh_sum_box_reaped`), which only the CPS reap-once match consumer reads; the box is registered once and freed at the outermost entry (`cps-match-payload-multishot`, no longer known-leak) |
 | ~~[fnfield-moved-struct-lent-to-reader-leaks](../archive/fnfield-moved-struct-lent-to-reader-leaks.md)~~ | medium (leak, 24 B per closure per call) | **RESOLVED 2026-12-03** (archived): a move-only struct handed whole to a function that only reads it is still its `let`'s to free, when every move is a static-call argument whose result is a scalar (`fnfield_moves_are_call_args`); the escape walk decides whether a callee keeps it. Pinned by `fnfield-struct-lent-by-value-freed` |
 | [take-of-nested-sum-element-box-leaks](take-of-nested-sum-element-box-leaks.md) | low (leak, 24 B per take) | a `vec-pop!` (or other take) of a sum whose payload is a sum, `(Option (Option int))`, still leaks the element box: the owned readback would read it with an inline-C builder's layout |
-| [nested-open-nullary-ctor-arg-not-grounded](nested-open-nullary-ctor-arg-not-grounded.md) | low (false TUR-E0001) | `(f (some (none)))` to an `(Option (Option int))` parameter is refused: the inner `(none)`'s variable is not grounded from the parameter; ascribe it |
 | [fnfield-struct-handed-on-still-leaks](fnfield-struct-handed-on-still-leaks.md) | low (leak, 24 B per closure per call) | the shapes that fix leaves: the struct handed to a function that `perform`s, to a generic identity `(idg o)`, or captured by a closure a function returns |
 | [fnfield-getter-closure-has-no-owner](fnfield-getter-closure-has-no-owner.md) | low (leak, 24 B per closure) | `(H (get-run a) 2)`, a getter handing back `a`'s closure: `a`'s `let` reads the call as the closure leaving, and `b` did not mint it, so nothing frees it. A use-after-free on `main` before the merge. `known-leak` on `fnfield-getter-closure-not-taken` |
 | ~~[fnfield-struct-local-freed-while-returned](../archive/fnfield-struct-local-freed-while-returned.md)~~ | high (use-after-free) | **RESOLVED 2026-11-27** (archived), in the same change: `(let [h (H n (fn ...))] h)` freed the closure at scope end and the caller called it afterwards -- every constructor function written with a `let`. A local the scope hands out is no longer flagged (`fnfield_local_leaves_scope`). Pinned by `fnfield-struct-local-returned` |

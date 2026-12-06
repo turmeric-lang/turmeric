@@ -1,0 +1,22 @@
+;; nested-open-nullary-ctor-arg-not-grounded: a constructor (or constructor
+;; function) argument whose type a parameter -- or an earlier argument -- fixes
+;; hands that type on, so an open producer inside it is built at it.
+(defn f [x : (Option (Option int))] : int (match x (Some (Some k)) k (Some (None)) 7 (None) -1))
+(defn rl [r : (Result (Vec int) cstr)] : int (match r (Ok v) (vec-len v) (Err e) -1))
+(defn main [] : int
+  (println (f (some (none))))
+  (println (f (some (some 3))))
+  (println (rl (ok (vec-new))))
+  (println (rl (Ok (vec-new))))
+  (let [v : (Vec (Option (Option int))) (vec-new)]
+    (vec-push! v (some (none)))
+    (vec-push! v (Some (Some 9)))
+    (println (f (vec-get v 1))))
+  (let [m : (MutableMap int (Option (Vec int))) (mutmap-new)]
+    (mutmap-set! m 1 1 (Some (vec-new)))
+    (println (mutmap-len m)))
+  (let [w : (Vec (Result (Vec int) cstr)) (vec-new)]
+    (vec-push! w (Ok (vec-new)))
+    (vec-push! w (ok (vec-of 1 2)))
+    (println (rl (vec-get w 1))))
+  0)

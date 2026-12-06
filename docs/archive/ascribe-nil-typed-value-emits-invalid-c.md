@@ -1,5 +1,10 @@
 # `(:: e int)` on a nil-typed `e` compiles to invalid C
 
+> Status: resolved 2026-12-06 -- `elab_ascribe` refuses a `nil` operand for
+> every target with a word (a pointer target keeps `nil` as its null).
+> Fixtures: `errors/ascribe-nil-typed-value-refused`,
+> `errors/ascribe-nil-atomically-refused`.
+
 **Severity:** low (a cc error with no Turmeric diagnostic in front of it;
 engine disagreement -- the interpreter prints a value).
 

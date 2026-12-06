@@ -1,0 +1,85 @@
+;; owned-containers P5/P7: a call of a `^construct` wrapper -- stdlib's
+;; `some`, `ok`, `err` -- is the constructor it wraps: `(some (vec-of 1 2))`
+;; is fresh as `(Some (vec-of 1 2))` is, `(some v)` moves the local `v` as
+;; `(Some v)` does, and a function that ends in `(some v)` / `(ok v)`
+;; builds what it returns.  The push of one into an owner used to be
+;; refused (E0719), and the rest leaked.  Also: an option built over an
+;; earlier binding of its own `let` -- `(let [v .. o (Some v)] ..)` -- owns
+;; it, and one handed straight to a reader, `(rl (Some v))`, lends it; a
+;; parameter wrapped and pushed, `(vec-push! w (some x))`, is consumed.
+(defn rl [r : (Option (Vec int))] : int
+  (match r
+    (Some v) (vec-len v)
+    (None) -1))
+(defn rr [r : (Result (Vec int) cstr)] : int
+  (match r
+    (Ok v) (vec-len v)
+    (Err e) -1))
+(defn mko [n : int] : (Option (Vec int))
+  (let [v (vec-of n n)]
+    (vec-push! v 7)
+    (some v)))
+(defn mko2 [n : int] : (Option (Vec int))
+  (if {n > 0} (some (vec-of n)) (none)))
+(defn mkr [n : int] : (Result (Vec int) cstr)
+  (let [v (vec-of n n)]
+    (vec-push! v 7)
+    (if {n > 0} (ok v) (err "neg"))))
+(def ^mut g : (Option (Vec int)) (none))
+(def ^mut h : (Result (Vec int) cstr) (err "none"))
+
+(defn put [w : (Vec (Option (Vec int))) x : (Vec int)] : int
+  (vec-push! w (some x))
+  0)
+
+(defn pushes [] : int
+  (let [w : (Vec (Option (Vec int))) (vec-new)]
+    (vec-push! w (some (vec-of 1 2)))
+    (let [v (vec-of 1 2 3)] (vec-push! w (some v)))
+    (vec-push! w (mko 3))
+    (vec-push! w (mko2 3))
+    (vec-push! w (mko2 0))
+    (vec-push! w (none))
+    (put w (vec-of 4))
+    (let [v (vec-of 5 5)] (put w v))
+    (vec-len w)))
+
+(defn locals [] : int
+  (let [a (rl (some (vec-of 1 2)))
+        b (let [v (vec-of 1 2 3) o (some v)] (rl o))
+        c (let [v (vec-of 1 2 3 4) o (Some v)] (rl o))
+        d (let [v (vec-of 1)] (rl (some v)))
+        e (let [v (vec-of 1 2)] (rl (Some v)))
+        f (let [o (some (vec-of 5 5))] (rl o))
+        k (match (some (vec-of 4 5)) (Some v) (vec-len v) (None) 0)]
+    (+ a (+ b (+ c (+ d (+ e (+ f k))))))))
+
+(defn results [] : int
+  (let [a (rr (ok (vec-of 1 2)))
+        b (let [r (ok (vec-of 1 2 3))] (rr r))
+        c (rr (mkr 3))
+        d (rr (mkr -1))
+        e (let [r (mkr 4)] (rr r))]
+    (+ a (+ b (+ c (+ d e))))))
+
+(defn places [] : int
+  (set! g (some (vec-of 1)))
+  (set! g (mko 2))
+  (let [x (rl g)]
+    (set! h (ok (vec-of 1)))
+    (set! h (mkr 2))
+    (let [v (vec-of 5 5)] (set! h (ok v)))
+    (+ x (rr h))))
+
+(defn go [i : int acc : int] : int
+  (if (= i 0)
+    acc
+    (go (- i 1) (+ acc (+ (pushes) (+ (locals) (+ (results) (places))))))))
+
+(defn main [] : int
+  (println (pushes))
+  (println (locals))
+  (println (results))
+  (println (places))
+  (println (go 200 0))
+  0)

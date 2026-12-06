@@ -508,6 +508,11 @@ struct Binding {
      * nodes, the first one too (ov_dsum_free_named), so the base drop of a
      * fresh sum local's box (let_binding_sum_box_freeable) steps back. */
     bool          owned_dsum_walked;
+    /* owned-containers-plan P5: this `^mut` optional-container local's
+     * scope hands its value on (ov_mut_optc_local's hand case): it held only
+     * fresh values, each `set!` freed the one it replaced and nothing else
+     * names it, so the value it hands on is fresh. */
+    bool          owned_optc_handed;
     /* owned-containers-plan P5: a constructor arm's binder -- the match's
      * scrutinee, so R1 can move a container out of a fresh one's binder,
      * `(Ok p) (vec-push! kept (.toks p))`.  Set under --enable=owned-containers

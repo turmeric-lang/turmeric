@@ -4144,11 +4144,17 @@ static bool cell_fn_mentions(Elab *e, const Form *f, const Symbol *n,
 }
 
 /* aggregate-mut-captured-by-lambda-copied-compiled: a struct or sum of
- * plain data -- no closure, ref, rc, weak, pointer, container or heap node
- * anywhere inside, not recursive, no drop glue, no substructural annotation
- * -- so nothing at scope exit releases it and a cell may hold it. */
-static bool cell_plain_data_type(const Type *t, const AdtDef **stack, int depth) {
+ * plain data -- no closure, ref, rc, weak, pointer or heap node anywhere
+ * inside (and no container unless `cont`), not recursive, no drop glue, no
+ * substructural annotation -- so nothing at scope exit releases it and a
+ * cell may hold it. */
+static bool cell_plain_data_type(const Type *t, const AdtDef **stack, int depth,
+                                 bool cont) {
     if (!t || depth > 8) return false;
+    /* A container handle nested in the struct or sum is one word too (the
+     * cell holds a bare one already); `cont` admits it. */
+    if (cont && (t->kind == TY_ADT || t->kind == TY_APP) && owned_container_type(t))
+        return true;
     switch (t->kind) {
         case TY_INT: case TY_INT8: case TY_INT16: case TY_INT32: case TY_INT64:
         case TY_UINT8: case TY_UINT16: case TY_UINT32: case TY_UINT64:
@@ -4168,7 +4174,7 @@ static bool cell_plain_data_type(const Type *t, const AdtDef **stack, int depth)
                 if (stack[k] == def) return false;
             stack[depth] = def;
             for (uint8_t a = 0; a < n; a++)
-                if (!cell_plain_data_type(&args[a], stack, depth + 1)) return false;
+                if (!cell_plain_data_type(&args[a], stack, depth + 1, cont)) return false;
             for (uint32_t c = 0; c < def->n_ctors; c++) {
                 const CtorDef *cd = def->ctors[c];
                 if (!cd) return false;
@@ -4182,7 +4188,7 @@ static bool cell_plain_data_type(const Type *t, const AdtDef **stack, int depth)
                             return false;
                         ft = &st;
                     }
-                    if (!cell_plain_data_type(ft, stack, depth + 1)) return false;
+                    if (!cell_plain_data_type(ft, stack, depth + 1, cont)) return false;
                 }
             }
             return true;
@@ -4197,7 +4203,7 @@ static bool cell_plain_data_type(const Type *t, const AdtDef **stack, int depth)
 static bool cell_plain_data_unique(Type t) {
     if (t.kind != TY_ADT && t.kind != TY_APP) return false;
     const AdtDef *stack[9];
-    return cell_plain_data_type(&t, stack, 0);
+    return cell_plain_data_type(&t, stack, 0, true);
 }
 
 static bool cell_elem_type_ok(Type t) {
@@ -4220,15 +4226,18 @@ static bool cell_elem_type_ok(Type t) {
                 return true;
             /* aggregate-mut-captured-by-lambda-copied-compiled: a container
              * handle (Vec, Set, Map, MutableMap) is one word too. */
-            if (owned_container_type(&t)) return true;
+            /* A struct or sum of plain data and container handles: nothing
+             * at scope exit releases it on the flag-off build, and under
+             * --enable=owned-containers the cell's containers are not
+             * dropped (owned-container-in-mut-cell-never-dropped) -- a leak,
+             * never a free of what the lambda still reads. */
             {
                 const AdtDef *stack[9];
-                return cell_plain_data_type(&t, stack, 0);
+                return cell_plain_data_type(&t, stack, 0, true);
             }
         case TY_APP: {
-            if (owned_container_type(&t)) return true;
             const AdtDef *stack[9];
-            return cell_plain_data_type(&t, stack, 0);
+            return cell_plain_data_type(&t, stack, 0, true);
         }
         default:
             return false;
@@ -5446,7 +5455,13 @@ Expr *elab_let(Elab *e, const Form *call) {
          * bits to the spec clone's `double` parameter and the result printed
          * as an int (-9223372036854775808, where the interpreter said 16.7). */
         bool fat_ann_typed = is_fat_ann && type_ann_form && b->type.kind == TY_FN;
-        if (init && !fat_ann_typed) {
+        /* mut-closure-local-reassigned-calls-first-lambda: not through a `^mut`
+         * binding either.  A `set!` may retarget it, and every call through a
+         * binding that records its producing lambda is a DIRECT call of that
+         * lambda's code -- `(set! g (fn ...))` then `(g 10)` ran the first
+         * lambda over the second one's env (15 where the interpreter said 20).
+         * A `^mut` closure local is called by fat dispatch, as a parameter is. */
+        if (init && !fat_ann_typed && !b->is_mut) {
             /* curried-fn-typed-param: distinguish "init *is* a closure value"
              * from "init names a *function* that returns a closure".  When the
              * init is an EX_VAR naming a plain function (TY_FN, no

@@ -1,0 +1,7 @@
+;; ascribe-nil-typed-value-emits-invalid-c: `when` has type `nil`, so there is
+;; no value for `::` to reinterpret as an int.  Compiled, this was a cc error
+;; (`invalid use of void expression`); interpreted, it printed the body value
+;; the `nil` type says is not there.  Refused on both engines now.
+(defn main [] : int
+  (println (:: (when true 5) int))
+  0)

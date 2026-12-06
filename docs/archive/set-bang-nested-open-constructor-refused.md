@@ -1,5 +1,7 @@
 # `set!` refuses a constructor with an open constructor inside it
 
+> Status: resolved 2026-12-06. Fixture: `set-bang-nested-open-constructor`.
+
 **Severity: low (a spurious type error; an ascription works around it).**
 Flag-independent. Found 2026-12-03 while executing owned-containers-plan P7
 (a generic recursive sum global). The nested twin of
@@ -60,3 +62,17 @@ fixed, so the value must be BUILT at the binding's type, not relabelled.
    `(Vec int)` too.
 2. Also prefer a ground type argument from a later argument (`s : (Stk (Vec
    int))`) over an open one from an earlier argument (`(vec-new)`).
+
+## Fix
+
+Direction 1. `elab_call_fn_inner` (`src/compiler/elab_call.c`) checks, before
+it elaborates a call's arguments, whether the callee is a constructor whose
+ADT a ground expected type applies -- `(Option (Vec int))` for `Some`. If so,
+each argument that is a form gets its field's type, instantiated from the
+expected type's arguments, pushed as its own expected type when that type is
+a ground application: `(vec-new)` is elaborated as `(:: (vec-new) (Vec
+int))` would be, and the constructor then collects `(Vec int)` from it and
+builds the niche option. A scalar field (`A := int`) pushes nothing, so
+arithmetic is never retyped by context. Direction 2 follows from it: the
+later argument `s` no longer has to outvote an open earlier one, because the
+earlier one is no longer open.

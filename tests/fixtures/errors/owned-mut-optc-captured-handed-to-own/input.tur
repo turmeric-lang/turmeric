@@ -1,0 +1,16 @@
+;; owned-containers-plan R1: a captured `^mut (Option (Vec int))` lives in a
+;; shared cell (aggregate-mut-captured-by-lambda-copied-compiled), which still
+;; owns the Vec.  Handing the cell's value to a callee that takes ownership --
+;; `eato` moves the Vec into a local owner that frees it -- would leave the
+;; lambda reading a freed Vec.  Before the cell, the lambda held a copy of the
+;; option and the program printed garbage; it is refused now.
+(defn eato [r : (Option (Vec int))] : int
+  (let [w (vec-new)]
+    (match r (Some v) (do (vec-push! w v) 0) (None) 0)
+    (vec-len w)))
+(defn main [] : int
+  (let [^mut o (some (vec-of 1 2))
+        g (fn [] : int (match o (Some v) (vec-len v) (None) -1))]
+    (println (eato o))
+    (println (g)))
+  0)

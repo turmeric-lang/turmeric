@@ -3413,6 +3413,30 @@ Expr *elab_ascribe(Elab *e, const Form *call) {
         return elab_coerce_to_union(e, inner, ascribed);
     }
 
+    /* ascribe-nil-typed-value-emits-invalid-c: a `nil` has no word, so `::`
+     * has nothing to reinterpret -- `(:: (when c 5) int)` ascribed a `void`
+     * C expression (a cc error), `(:: (atomically ...) int)` named a result
+     * temp EX_ATOMICALLY never declares, and the interpreter answered with
+     * the body value the `nil` type says is not there.  Refused for every
+     * target with a word; a pointer target keeps the `nil` literal as its
+     * null (`(:: nil ptr<int>)` at a perform argument). */
+    if (inner->type.kind == TY_NIL) {
+        TypeKind ak = ascribed->kind;
+        bool has_word = ak != TY_NIL && ak != TY_TYVAR && ak != TY_UNKNOWN &&
+                        ak != TY_NEVER && ak != TY_PTR_VOID && ak != TY_ANY;
+        if (has_word) {
+            diag_emit(DIAG_ERROR, call->span,
+                      "`::` cannot read a `nil` as %s: the operand has type "
+                      "`nil`, so it has no value to reinterpret",
+                      type_name(*ascribed));
+            diag_emit(DIAG_NOTE, call->span,
+                      "give the operand a value of type %s -- an `if` with an else "
+                      "branch instead of `when`, or `(do e <value>)`",
+                      type_name(*ascribed));
+            return NULL;
+        }
+    }
+
     /* sealed-opaque: refuse to cross a sealed opaque's representation boundary
      * from outside its declaring module.  Placed before the remaining coercion
      * rules because it is a visibility question, not a representation one --

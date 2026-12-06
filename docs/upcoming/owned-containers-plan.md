@@ -4049,6 +4049,29 @@ R1's own rule; any other local moved in (using it again is
        `owned-deep-sum-handed-out-per-path`,
        `owned-deep-sum-mut-local-handed-out` and
        `owned-mut-local-handed-out-on-arm` (all leak-checked).
+     - **A `^mut` optional-container local** (2026-12-06). `(let [^mut o
+       (Some (vec-of 1))] (set! o (Some (vec-of 2 2))) ..)` leaked every
+       Vec it held: an `(Option (Vec int))` local was dropped only when it
+       was not `^mut`. One bound fresh now owns its value
+       (`ov_mut_optc_local`): a `set!` to a fresh value is patched to free
+       the container it replaces (`__ov_mut_old`), and the scope drops the
+       last -- in a loop, on a `when`, after a read. The scope may hand the
+       local on -- as the let's value, on one arm of an `if`, by an early
+       `return`, or as a push argument, `(vec-push! w (let [^mut o ..] ..
+       o))` -- and then drops it on the other leaves only (`ov_hand_leaves`,
+       each kept leaf wrapped with its free); a function whose result is
+       such a hand-off is a fresh source (`owned_optc_handed`, read by
+       `ov_optc_fresh` and by a return's `owned_hands`). The interpreter
+       makes the same R1 decisions (`ov_mut_optc_local` in `mark_only`
+       mode). Still leaking, never freeing early: a `set!` to a value that is
+       not fresh -- a parameter, `(set! o (Some p))`, or the local's own
+       payload, `(match o (Some v) (set! o (Some v)))` -- a match binder
+       held across a `set!`, and a lambda that writes the local, which lives
+       in a cell the pass does not drop
+       ([owned-container-in-mut-cell-never-dropped](../reported/owned-container-in-mut-cell-never-dropped.md)).
+       Handing the cell's value to an `^own` slot is TUR-E0719
+       (`errors/owned-mut-optc-captured-handed-to-own`): a lambda still
+       reads it. Fixture `owned-mut-optc-local` (leak-checked).
      - **The JIT's cc fallback read the first compile's glue types**
        (2026-12-05, a compiler use-after-free). `tur jit` that declines a
        program falls back to the cc path in the same process; the owned
@@ -5462,9 +5485,10 @@ R1's own rule; any other local moved in (using it again is
      was refused before and is taken now; `nest` replaces it). **Found on
      the way:** `(set! s (Push (vec-new) s))` and `(set! o (Some
      (vec-new)))` are refused flag-independently
-     ([set-bang-nested-open-constructor-refused](../reported/set-bang-nested-open-constructor-refused.md));
-     the flag's `(:: v T)` rewrite hides it in the compiled program, not
-     under `--interpret`.
+     ([set-bang-nested-open-constructor-refused](../archive/set-bang-nested-open-constructor-refused.md));
+     the flag's `(:: v T)` rewrite hid it in the compiled program, not
+     under `--interpret`. Fixed 2026-12-06: a constructor under a ground
+     expected type hands each argument its field's type.
      **Found and fixed on the way, flag-independent:** a global of a
      recursive defdata that holds a Vec, passed by value to a function that
      consumes it, emitted `tur_adt_L x = <int64>` -- a C compile error. The

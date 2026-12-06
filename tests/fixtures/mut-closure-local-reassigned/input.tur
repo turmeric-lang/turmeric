@@ -1,0 +1,31 @@
+;; mut-closure-local-reassigned-calls-first-lambda: a `^mut` local bound to a
+;; capturing lambda (or to a closure a call returns) recorded its producing
+;; lambda, so every call through it was a direct call of that lambda's code --
+;; after `(set! g (fn ...))`, `(g 10)` ran the first lambda over the second
+;; one's env.  A `^mut` closure local is called by fat dispatch now, so each
+;; call runs whatever the local holds at that moment, as the interpreter did.
+
+(defn add1 [x : int] : int (+ x 1))
+(defn mul3 [x : int] : int (* x 3))
+(defn adder [n : int] : (fn [int] int) (fn [x : int] : int (+ x n)))
+(defn muler [n : int] : (fn [int] int) (fn [x : int] : int (* x n)))
+
+(defn main [] : int
+  (let [k 5 ^mut g (fn [x : int] : int (+ x k))]
+    (println (g 10))                          ; 15
+    (set! g (fn [x : int] : int (+ x (* 2 k))))
+    (println (g 10)))                         ; 20
+  (let [^mut g add1]
+    (set! g mul3)
+    (println (g 10)))                         ; 30
+  (let [^mut h (adder 1)]
+    (println (h 10))                          ; 11
+    (set! h (muler 3))
+    (println (h 10)))                         ; 30
+  (let [k 2 ^mut f (fn [x : int] : int (+ x k))]
+    (let [^mut i 0]
+      (while (< i 2)
+        (println (f 10))                      ; 12, then 20
+        (set! f (fn [x : int] : int (* x k)))
+        (set! i (+ i 1)))))
+  0)

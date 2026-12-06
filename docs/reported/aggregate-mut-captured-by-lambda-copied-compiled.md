@@ -13,6 +13,17 @@ agree on every engine (fixtures `mut-aggregate-captured-by-lambda`,
 `mut-aggregate-captured-by-lambda-effects`, `mut-struct-captured-by-lambda-freed`,
 `gen-set-captured-mut-struct`). What is left is the types below.
 
+Narrowed again 2026-12-06: the first pass admitted a bare container but not
+one nested in a struct or sum, so `(Option (Vec int))`, `(Result (Vec int)
+cstr)`, `(defdata Bx (B (Vec int)) (E))` and a struct with a Vec field still
+copied (`lam` printed `1` compiled, `-1` interpreted; a gen assigning one was
+refused). `cell_plain_data_type` now takes a container handle anywhere inside
+(`mut-container-sum-captured-by-lambda`). Under `--enable=owned-containers` the
+cell's value is never handed to an `^own` slot
+(`errors/owned-mut-optc-captured-handed-to-own`) -- before, the copy let a
+callee free the Vec a lambda still read -- and the cell's containers leak
+rather than drop (`owned-container-in-mut-cell-never-dropped`).
+
 ## Repro
 
 ```turmeric
@@ -57,5 +68,17 @@ shares every captured binding, so the engines answer differently for these.
    leak what a `set!` replaces (a leak, never a use-after-free).
 3. Or refuse a lambda capturing such a `^mut` that a later `set!` reassigns,
    so a program cannot silently depend on which engine runs it.
+
+Tried 2026-12-06 (direction 2, closures only): admitting `TY_FN` in
+`cell_elem_type_ok` gives the interpreter's answer for a lambda, a loop, a
+lambda's own `set!`, a `defer`, a gen and a performing function, with no
+use-after-free under ASan (the closures a `set!` replaces leak, and so does
+the cell's last). Two emit sites are not ready for a `void *` cell field and
+must be fixed first, since clang makes `-Wint-conversion` an error: a gen's
+state slot for a call through the cell is assigned the `(int64_t)` field read
+(`__g->__call_head_N = (int64_t)(cell)->v`), and the CPS backend's hoisted
+field write stores its `int64_t` slot into the field (`cell->v = slot`).
+Under `--enable=owned-containers` a push of the cell's closure is then
+refused (E0719), as it must be while the cell still holds it.
 
 Found writing `owned-deep-sum-mut-local-viewed` (owned-containers-plan P5).
