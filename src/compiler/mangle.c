@@ -281,6 +281,12 @@ int tur_name_collides_libc(const char *name, size_t len) {
      * recipe on a glibc host will NOT reproduce these -- union them back in,
      * or run it under MSYS2 as well.
      *
+     * And <sys/mman.h>, which the runtime's own sources include (arena.c,
+     * r7gc.c): a build that compiles the runtime from source into the
+     * program (TUR_RUNTIME=source) put `(defn mmap [] ...)` beside glibc's
+     * `mmap` -- "conflicting types for 'mmap'" (2026-12-06).  Its functions
+     * are folded in by hand; add sys/mman to the recipe's headers.
+     *
      * Sorted for bsearch under strcmp. */
     static const char *const libc_names[] = {
         "a64l", "abort", "abs", "accept", "accept4", "access", "acct",
@@ -344,20 +350,22 @@ int tur_name_collides_libc(const char *name, size_t len) {
         "lchown", "lcong48", "lcong48_r", "ldiv", "link", "linkat",
         "listen", "llabs", "lldiv", "localtime", "localtime_r", "lockf",
         "lockf64", "locking", "longjmp", "lrand48", "lrand48_r",
-        "lseek", "lseek64", "lstat", "ltoa", "makecontext", "makepath",
+        "lseek", "lseek64", "lstat", "ltoa", "madvise", "makecontext", "makepath",
         "malloc", "mblen", "mbstowcs", "mbtowc", "memccpy", "memchr",
-        "memcmp", "memcpy", "memfrob", "memicmp", "memmem", "memmove",
-        "mempcpy", "memrchr", "memset", "mkdir", "mkdtemp", "mkostemp",
+        "memcmp", "memcpy", "memfd_create", "memfrob", "memicmp", "memmem", "memmove",
+        "mempcpy", "memrchr", "memset", "mincore", "mkdir", "mkdtemp", "mkostemp",
         "mkostemp64", "mkostemps", "mkostemps64", "mkstemp",
         "mkstemp64", "mkstemps", "mkstemps64", "mktemp", "mktime",
-        "mrand48", "mrand48_r", "name_to_handle_at", "nanosleep",
+        "mlock", "mlock2", "mlockall", "mmap", "mmap64", "mprotect",
+        "mrand48", "mrand48_r", "mremap", "msync", "munlock",
+        "munlockall", "munmap", "name_to_handle_at", "nanosleep",
         "nice", "nrand48", "nrand48_r", "ntohl", "ntohs",
         "obstack_printf", "obstack_vprintf", "on_exit", "onexit",
         "open", "open64", "open_by_handle_at", "open_memstream",
         "openat", "openat64", "pathconf", "pause", "pclose", "perror",
         "pipe", "pipe2", "poll", "popen", "posix_fadvise",
         "posix_fadvise64", "posix_fallocate", "posix_fallocate64",
-        "posix_memalign", "posix_openpt", "pread", "pread64", "printf",
+        "posix_madvise", "posix_memalign", "posix_openpt", "pread", "pread64", "printf",
         "profil", "pselect", "pthread_atfork", "pthread_attr_destroy",
         "pthread_attr_getaffinity_np", "pthread_attr_getdetachstate",
         "pthread_attr_getguardsize", "pthread_attr_getinheritsched",
@@ -427,7 +435,7 @@ int tur_name_collides_libc(const char *name, size_t len) {
         "quick_exit", "raise", "rand", "rand_r", "random", "random_r",
         "rawmemchr", "read", "readahead", "readlink", "readlinkat",
         "realloc", "reallocarray", "realpath", "recv", "recvfrom",
-        "recvmmsg", "recvmsg", "remove", "rename", "renameat",
+        "recvmmsg", "recvmsg", "remap_file_pages", "remove", "rename", "renameat",
         "renameat2", "revoke", "rewind", "rindex", "rmdir", "rmtmp",
         "rpmatch", "sbrk", "scanf", "sched_get_priority_max",
         "sched_get_priority_min", "sched_getaffinity", "sched_getcpu",
@@ -441,7 +449,7 @@ int tur_name_collides_libc(const char *name, size_t len) {
         "setmode", "setns", "setpgid", "setpgrp", "setregid",
         "setresgid", "setresuid", "setreuid", "setsid", "setsockopt",
         "setsourcefilter", "setstate", "setstate_r", "setuid",
-        "setusershell", "setvbuf", "shutdown", "sigabbrev_np",
+        "setusershell", "setvbuf", "shm_open", "shm_unlink", "shutdown", "sigabbrev_np",
         "sigdescr_np", "siglongjmp", "signal", "sleep", "snprintf",
         "sockatmark", "socket", "socketpair", "sopen", "splice",
         "splitpath", "sprintf", "srand", "srand48", "srand48_r",

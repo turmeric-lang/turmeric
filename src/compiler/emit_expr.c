@@ -5561,6 +5561,12 @@ static bool sum_tail_builds_fresh_closure(const Expr *x, int depth) {
                 for (uint32_t k = 0; k < x->as.call_.n_args; k++) {
                     const Expr *a = peel_sum_payload_arg(x->as.call_.args[k]);
                     if (!a) return false;
+                    /* (a type-variable payload, `(Some (vec-get v 0))` in a
+                     * function generic over the element, may be a closure a
+                     * container still owns: nothing says it is fresh) */
+                    if (a->type.kind == TY_TYVAR || a->type.kind == TY_UNKNOWN ||
+                        x->as.call_.args[k]->type.kind == TY_TYVAR)
+                        return false;
                     if ((a->type.kind == TY_FN || x->as.call_.args[k]->type.kind == TY_FN) &&
                         !sum_payload_closure_literal_ok(a) && !sum_payload_join_ok(a) &&
                         !sum_payload_fn_box(x->as.call_.args[k]) &&
@@ -5571,9 +5577,14 @@ static bool sum_tail_builds_fresh_closure(const Expr *x, int depth) {
             }
             if (call_wraps_sole_arg_in_ctor(x)) {
                 /* (as the constructor itself: a plain payload, `(ok n)` on
-                 * one arm of `(if c (ok n) (err (fn ..)))`, holds no closure) */
+                 * one arm of `(if c (ok n) (err (fn ..)))`, holds no closure.
+                 * A type-variable payload may: `(some (vec-get v 0))` in a
+                 * function generic over the element is a view of an element
+                 * a container owns -- not fresh, and freeing it was a
+                 * use-after-free) */
                 const Expr *a = peel_sum_payload_arg(x->as.call_.args[0]);
-                if (a && a->type.kind != TY_FN && x->as.call_.args[0]->type.kind != TY_FN)
+                if (a && scp_type_holds_no_closure(a->type, 0) &&
+                    scp_type_holds_no_closure(x->as.call_.args[0]->type, 0))
                     return true;
                 return sum_payload_closure_literal_ok(a) ||
                        sum_payload_fn_box(x->as.call_.args[0]);

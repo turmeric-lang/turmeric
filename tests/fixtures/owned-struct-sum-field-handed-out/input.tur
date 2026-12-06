@@ -1,0 +1,69 @@
+;; owned-containers P5: a function whose value, on one leaf of an `if`, or
+;; whose early `return` hands out the `(Result C E)` or `(Option C)` field of
+;; a struct local built fresh is a fresh source of that sum: the caller frees
+;; what it reads and a push takes it.  The local drops the field on the
+;; paths that do not hand it on, and its other fields as usual.
+(defstruct H [r : (Result (Vec int) cstr) n : int])
+(defstruct H2 [r : (Result (Vec int) cstr) xs : (Vec int) o : (Option (Vec int))])
+
+(defn mk [n : int] : (Result (Vec int) cstr)
+  (if (> n 0) (ok (vec-of n n)) (err "z")))
+(defn mkh [n : int] : H (H (mk n) n))
+(defn rl [r : (Result (Vec int) cstr)] : int
+  (match r (Ok v) (vec-len v) (Err e) -1))
+(defn ol [o : (Option (Vec int))] : int
+  (match o (Some v) (vec-len v) (None) -1))
+
+(defn plain [] : (Result (Vec int) cstr)
+  (let [h (H2 (mk 2) (vec-of 1) (some (vec-of 5)))] (.r h)))
+(defn arms [d : bool] : (Result (Vec int) cstr)
+  (let [h (H2 (mk 2) (vec-of 1) (some (vec-of 5)))] (if d (.r h) (mk 1))))
+(defn oarm [d : bool] : (Option (Vec int))
+  (let [h (H2 (mk 2) (vec-of 1) (some (vec-of 5 6)))] (if d (.o h) (none))))
+(defn viacall [d : bool] : (Result (Vec int) cstr)
+  (let [h (mkh 3)] (if d (.r h) (mk 1))))
+(defn both [d : bool] : (Result (Vec int) cstr)
+  (let [h (H (mk 2) 7)
+        g (H (mk 4) 8)]
+    (if d (.r h) (.r g))))
+(defn lent [d : bool] : (Result (Vec int) cstr)
+  (let [h (H (mk 2) 7)
+        k (.r h)]
+    (println (rl k))
+    (if d (.r h) (mk 1))))
+(defn ret2 [d : bool] : (Result (Vec int) cstr)
+  (let [h (H2 (mk 2) (vec-of 1) (some (vec-of 5)))]
+    (when d (return (.r h)))
+    (println (+ (vec-len (.xs h)) (ol (.o h))))
+    (mk 4)))
+(defn retloop [n : int] : (Option (Vec int))
+  (let [o (H2 (mk 2) (vec-of 1) (some (vec-of 1 2 3)))
+        ^mut i 0]
+    (while (< i 5)
+      (when (= i n) (return (.o o)))
+      (set! i (+ i 1)))
+    (none)))
+(defn pushed [] : int
+  (let [w : (Vec (Result (Vec int) cstr)) (vec-new)]
+    (vec-push! w (viacall true))
+    (vec-push! w (both false))
+    (vec-push! w (ret2 true))
+    (+ (rl (vec-get w 0)) (rl (vec-get w 1)) (rl (vec-get w 2)))))
+
+(defn main [] : int
+  (println (rl (plain)))
+  (println (rl (arms true)))
+  (println (rl (arms false)))
+  (println (ol (oarm true)))
+  (println (ol (oarm false)))
+  (println (rl (viacall true)))
+  (println (rl (viacall false)))
+  (println (rl (both true)))
+  (println (rl (both false)))
+  (println (rl (lent true)))
+  (println (rl (ret2 true)))
+  (println (rl (ret2 false)))
+  (println (ol (retloop 2)))
+  (println (ol (retloop 9)))
+  (println (pushed))
+  0)

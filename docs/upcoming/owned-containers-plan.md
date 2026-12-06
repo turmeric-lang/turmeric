@@ -4116,9 +4116,8 @@ R1's own rule; any other local moved in (using it again is
        is bound and its owned fields freed after the call -- for an
        `(Option (Vec int))` field too, whose field read leaked the same way.
        Still leaking, never freeing early: a local passed through an
-       identity function, a function whose value or `return` hands out the
-       sum FIELD of a fresh struct local, and a `(Vec (Option (Result (Vec
-       int) cstr)))` element
+       identity function, a match binder of the field handed out, and a
+       `(Vec (Option (Result (Vec int) cstr)))` element
        ([struct-sum-field-handed-out-leaks](../reported/struct-sum-field-handed-out-leaks.md)).
        Fixtures `owned-struct-result-field` (leak-checked),
        `errors/owned-struct-result-field-view-across-set`,
@@ -4142,6 +4141,23 @@ R1's own rule; any other local moved in (using it again is
        (`ov_owe_xfer_returns`). A local whose field another binding names
        (`k (.xs b)`) is no such source, and leaks as before. Fixture
        `owned-struct-early-return` (leak-checked).
+     - **A sum field of a struct local handed out** (2026-12-06). `(let [h
+       (H (mk 2) 7)] (if d (.r h) (mk 1)))` -- a function whose value, on
+       some leaves, or whose `return` hands out the `(Result C E)` or
+       `(Option C)` FIELD of a fresh struct local -- was no fresh sum
+       source: the freshness check read a `let` whose value is the field
+       itself, not each leaf of an `if` or `match`, nor a `return`. So the
+       caller freed neither arm. A leaf (or a returned value) may now be such
+       a field read when the local was built over a fresh sum
+       (`ov_csum_fresh` / `ov_optc_fresh` of the constructor's argument, or
+       a struct a call builds fresh whole) and every other use of the field
+       lends it (`ov_let_sum_field_owned`, the field walk with the leaves'
+       own drops taken as given). One field handed out on two leaves, through
+       a helper, on a loop's `return`, or after the field was lent, is fresh
+       the same way. A fresh struct read for a sum field under an effect
+       unit's operand hoist, `(let [__ctlhoist_N (mkh 3)] (.r
+       __ctlhoist_N))`, is bound and freed after the call as the plain read
+       is. Fixture `owned-struct-sum-field-handed-out` (leak-checked).
      - **The JIT's cc fallback read the first compile's glue types**
        (2026-12-05, a compiler use-after-free). `tur jit` that declines a
        program falls back to the cc path in the same process; the owned

@@ -39,7 +39,7 @@ directory is worse for triage than no index.
 | Report | Severity | One line |
 | --- | --- | --- |
 | [mixed-container-closure-sum-local-partly-leaks](mixed-container-closure-sum-local-partly-leaks.md) | low (leak under `--enable=owned-containers`, never an early free) | A local of `(Result (Vec int) (fn [int] int))` is dropped when bound fresh and read in scope, but a `^mut` one that is `set!`, one returned early on one path, and a fresh one passed straight to a reader (its closure) still leak |
-| [struct-sum-field-handed-out-leaks](struct-sum-field-handed-out-leaks.md) | low (leak under `--enable=owned-containers`, never an early free) | A struct with a `(Result (Vec int) cstr)` field is owned as a local, an element and an early-returned value, but one passed through an identity function, a function handing out the sum field of a fresh struct local, and a `(Vec (Option (Result (Vec int) cstr)))` element still leak a container |
+| [struct-sum-field-handed-out-leaks](struct-sum-field-handed-out-leaks.md) | low (leak under `--enable=owned-containers`, never an early free) | A struct with a `(Result (Vec int) cstr)` field is owned as a local, an element and an early-returned value, and its sum field handed out per leaf or `return` is fresh, but a local passed through an identity function and read for a field, a match binder of the field handed out, and a `(Vec (Option (Result (Vec int) cstr)))` element still leak a container |
 
 ## Found probing a captured `^mut` optional container (filed 2026-12-06)
 

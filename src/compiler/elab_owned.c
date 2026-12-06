@@ -4616,9 +4616,10 @@ static bool ov_vret_visit(const Expr *c, void *ud) {
 /* P5: is every `return` in `body` (outside the lambdas it writes) an
  * optional container (`optc`) or carrier sum nothing else holds -- fresh,
  * or a constructor over the locals it takes over (ov_ret_hands)? */
-typedef struct { bool optc; bool ok; } OvRetSum;
+typedef struct { bool optc; bool ok; const Expr *root; } OvRetSum;
 static bool ov_optc_fresh(const Expr *x, int d);
 static bool ov_csum_fresh(const Expr *x, int d);
+static bool ov_sum_field_returned_fresh(const Expr *root, const Expr *ret, bool optc);
 static bool ov_ret_sum_visit(const Expr *c, void *ud) {
     OvRetSum *u = (OvRetSum *)ud;
     if (c->kind == EX_FN || c->kind == EX_FN_DEF || c->kind == EX_CLOSURE) return false;
@@ -4627,6 +4628,8 @@ static bool ov_ret_sum_visit(const Expr *c, void *ud) {
         bool f = u->optc ? ov_optc_fresh(c->as.return_.value, 0)
                          : ov_csum_fresh(c->as.return_.value, 0);
         g_ov_fresh_ret = NULL;
+        /* (the sum field of a struct local built fresh, `(return (.r h))`) */
+        if (!f) f = ov_sum_field_returned_fresh(u->root, c, u->optc);
         /* (`(return o)` of a handed `^mut` optional-container local: its
          * scope noted the hand-off on this return -- ov_mut_optc_local) */
         if (!f && u->optc) {
@@ -4643,7 +4646,7 @@ static bool ov_ret_sum_visit(const Expr *c, void *ud) {
     return cps_visit_children(c, ov_ret_sum_visit, ud);
 }
 static bool ov_rets_sum_fresh(const Expr *body, bool optc) {
-    OvRetSum u = { optc, true };
+    OvRetSum u = { optc, true, body };
     (void)ov_ret_sum_visit(body, &u);
     return u.ok;
 }
@@ -21528,15 +21531,134 @@ static bool ov_struct_depth1_containers(const AdtDef *sd) {
  * walk exempts its places as a leaf constructor's argument, and its drop
  * trailing a leaf that does not hand it on (ov_cond_handoff): on that path
  * the value does not hold it. */
+/* P5: is `y` -- a leaf of the `let` `x`'s value, or a `return`'s -- a read of
+ * the optional-container (`optc`) or sum-of-containers field of a struct
+ * local of `x`, `(.r h)`?  Its binding's index and the field, then. */
+static bool ov_let_sum_field_read(const Expr *x, const Expr *y, bool optc, uint32_t *bi,
+                                  uint32_t *fi) {
+    y = ov_peel(y);
+    if (!x || x->kind != EX_LET || elab_let_is_ctl_hoist(x) || !y || y->kind != EX_GET_FIELD)
+        return false;
+    const Expr *sv = ov_peel(y->as.get_field_.struct_expr);
+    const Binding *u = sv && sv->kind == EX_VAR ? sv->as.var.binding : NULL;
+    const AdtDef *def = u ? ov_byval_struct(&u->type) : NULL;
+    if (!def || u->is_param || u->is_global || u->is_mut || u->is_mut_cell || u->is_borrow)
+        return false;
+    uint32_t f = y->as.get_field_.field_idx;
+    if (optc ? !ov_cstruct_optc_field(def, f) : !ov_cstruct_vsum_field(def, f, NULL)) return false;
+    for (uint32_t j = 0; j < x->as.let_.n; j++)
+        if (x->as.let_.bindings[j].binding == u) {
+            *bi = j;
+            *fi = f;
+            return true;
+        }
+    return false;
+}
+
+/* ...and does that local own the field fresh -- its constructor's argument
+ * there fresh, or the whole struct built fresh -- and the rest of the `let`
+ * only lend it: the leaves and `return`s `hand` hand it on, the paths that do
+ * not drop it (ov_sv_cond_handoff, which the walk takes as given)? */
+static bool ov_let_sum_field_owned(const Expr *x, uint32_t bi, uint32_t fi, bool optc,
+                                   const Expr *const *hand, uint32_t nh,
+                                   const Expr *const *drops, uint32_t nd, bool value_free,
+                                   int d) {
+    const Binding *lb = x->as.let_.bindings[bi].binding;
+    const AdtDef *def = lb ? ov_byval_struct(&lb->type) : NULL;
+    if (!def || ov_def_has_nested_container(def)) return false;
+    const Expr *init = x->as.let_.bindings[bi].init;
+    const Expr *hoist;
+    const Expr *c = ov_unhoist_ctor(init, &hoist);
+    if (c && c->kind == EX_CALL && !c->as.call_.fn_expr && c->as.call_.ctor == def->ctors[0] &&
+        c->as.call_.n_args == def->ctors[0]->n_fields && fi < c->as.call_.n_args) {
+        const Expr *a = ov_unhoist_arg(hoist, c->as.call_.args[fi]);
+        if (optc ? !ov_optc_fresh(a, d + 1) : !ov_csum_fresh(a, d + 1)) return false;
+    } else if ((c && c->kind == EX_CALL && c->as.call_.ctor) || !ov_struct_whole_fresh(init, def, 0)) {
+        return false;
+    }
+    const Expr *later[64];
+    uint32_t nl = 0;
+    for (uint32_t j = bi + 1; j < x->as.let_.n; j++) {
+        if (nl == 64) return false;
+        later[nl++] = x->as.let_.bindings[j].init;
+    }
+    OvWalk w;
+    memset(&w, 0, sizeof w);
+    w.sv = lb;
+    w.sfield = fi;
+    w.sv_own_drops = true;
+    for (uint32_t q = 0; q < nh; q++) {
+        if (w.n_exempt == OV_MAX_ALIAS) return false;
+        w.exempt[w.n_exempt++] = hand[q];
+    }
+    for (uint32_t q = 0; q < nd; q++)
+        if (ov_drop_captures(drops[q], lb)) {
+            if (w.n_exempt == OV_MAX_ALIAS) return false;
+            w.exempt[w.n_exempt++] = drops[q];
+        }
+    /* (a `return` of it hands it on too) */
+    ov_sv_exempt_hand_rets(&w, x->as.let_.bindings + bi + 1, later, nl, x->as.let_.body);
+    OvTentSet *st = g_ov_tent;
+    const LetBinding *sll = g_ov_later_lb;
+    uint32_t sln = g_ov_later_n;
+    g_ov_tent = NULL;
+    g_ov_later_lb = x->as.let_.bindings + bi + 1;
+    g_ov_later_n = nl;
+    bool freed = false;
+    bool ok = ov_scope_walk(&w, later, nl, x->as.let_.body, value_free, &freed);
+    g_ov_tent = st;
+    g_ov_later_lb = sll;
+    g_ov_later_n = sln;
+    return ok && !freed && !w.n_sets;
+}
+
+/* P5: an early `return` of such a field, `(when d (return (.r h)))`: the
+ * sum-field analogue of ov_field_returned_fresh. */
+static bool ov_sum_field_returned_fresh(const Expr *root, const Expr *ret, bool optc) {
+    if (!root || !ret || ret->kind != EX_RETURN || !ret->as.return_.value) return false;
+    bool own = false;
+    const Expr *rv = ov_peel_identity(ov_ret_drop_inner(ov_peel(ret->as.return_.value), NULL,
+                                                        &own));
+    const Expr *sv = rv && rv->kind == EX_GET_FIELD ? ov_peel(rv->as.get_field_.struct_expr)
+                                                    : NULL;
+    if (!sv || sv->kind != EX_VAR || !sv->as.var.binding) return false;
+    OvFindLet f = { sv->as.var.binding, NULL, 0 };
+    (void)ov_find_let_visit(root, &f);
+    uint32_t bi, fi;
+    if (!f.let || !ov_let_sum_field_read(f.let, rv, optc, &bi, &fi) || bi != f.i) return false;
+    return ov_let_sum_field_owned(f.let, bi, fi, optc, NULL, 0, NULL, 0, true, 0);
+}
+
 static bool ov_let_leaves_fresh(const Expr *x, int d, bool optc) {
     if (!x || x->kind != EX_LET || d > 8) return false;
     OvLeaves L;
     memset(&L, 0, sizeof L);
     ov_leaves(&L, x->as.let_.body, false, d);
     if (L.bad || L.n_ctor + L.n_other == 0) return false;
-    for (uint32_t i = 0; i < L.n_other; i++)
-        if (optc ? !ov_optc_fresh(L.other[i], d + 1) : !ov_csum_fresh(L.other[i], d + 1))
+    /* (a leaf that reads the sum field of a struct local of this `let`,
+     * `(if c (.r h) (mk 1))`, hands that field on: below) */
+    const Expr *sargs[OV_MAX_ALIAS];
+    uint32_t sbix[OV_MAX_ALIAS], sfi[OV_MAX_ALIAS];
+    uint32_t ns = 0;
+    for (uint32_t i = 0; i < L.n_other; i++) {
+        if (optc ? ov_optc_fresh(L.other[i], d + 1) : ov_csum_fresh(L.other[i], d + 1)) continue;
+        if (ns == OV_MAX_ALIAS ||
+            !ov_let_sum_field_read(x, L.other[i], optc, &sbix[ns], &sfi[ns]))
             return false;
+        sargs[ns++] = L.other[i];
+    }
+    for (uint32_t k = 0; k < ns; k++) {
+        bool seen = false;
+        for (uint32_t q = 0; q < k && !seen; q++) seen = sbix[q] == sbix[k] && sfi[q] == sfi[k];
+        if (seen) continue;
+        const Expr *hand[OV_MAX_ALIAS];
+        uint32_t nh = 0;
+        for (uint32_t q = k; q < ns; q++)
+            if (sbix[q] == sbix[k] && sfi[q] == sfi[k]) hand[nh++] = sargs[q];
+        if (!ov_let_sum_field_owned(x, sbix[k], sfi[k], optc, hand, nh, L.drops, L.n_drops,
+                                    false, d))
+            return false;
+    }
     /* The constructor arguments that are this let's locals, and which. */
     const Expr *args[OV_MAX_ALIAS];
     uint32_t bix[OV_MAX_ALIAS];
@@ -28816,6 +28938,31 @@ Expr *elab_owned_hoist_fresh_args(Elab *e, Expr *call) {
                               : ov_cstruct_vsum_field(sd, fi, NULL)) &&
                         ov_struct_whole_fresh(sx, sd, 0)) {
                         inner_slot = &((Expr *)a)->as.get_field_.struct_expr;
+                        inner_whole = true;
+                    }
+                }
+                /* ...the same read under a program's control-effect
+                 * operand hoist, `(let [__ctlhoist_N (mkh 3)] (. __ctlhoist_N
+                 * r))`: the struct the hoist binds is the one bound first (as
+                 * for a container field below). */
+                if (!fr && !dsum && !inner_slot && a->kind == EX_LET && a->as.let_.n == 1 &&
+                    ov_callee_lends_arg(fb, i, &ra->type)) {
+                    LetBinding *hb = &((Expr *)a)->as.let_.bindings[0];
+                    const Expr *fr2 = ov_peel(a->as.let_.body);
+                    const Expr *fs = fr2 && fr2->kind == EX_GET_FIELD
+                                         ? ov_peel(fr2->as.get_field_.struct_expr) : NULL;
+                    Expr *sx = hb->init;
+                    const Expr *ps = ov_peel(sx);
+                    const AdtDef *sd = sx ? ov_byval_struct(&sx->type) : NULL;
+                    uint32_t fi = fs ? fr2->as.get_field_.field_idx : 0;
+                    if (hb->binding && hb->binding->name &&
+                        strncmp(hb->binding->name->name, "__ctlhoist_", 11) == 0 && fs &&
+                        fs->kind == EX_VAR && fs->as.var.binding == hb->binding && sd && ps &&
+                        ps->kind != EX_VAR &&
+                        (optc ? ov_cstruct_optc_field(sd, fi)
+                              : ov_cstruct_vsum_field(sd, fi, NULL)) &&
+                        ov_struct_whole_fresh(sx, sd, 0)) {
+                        inner_slot = &hb->init;
                         inner_whole = true;
                     }
                 }
