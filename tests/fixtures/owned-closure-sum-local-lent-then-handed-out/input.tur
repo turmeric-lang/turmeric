@@ -1,0 +1,44 @@
+;; owned-containers: a sum of closures a function builds into a `let` local
+;; and hands out as the let's value is fresh to its caller even when the
+;; local is read first -- matched with its binders only called, or lent to a
+;; `^borrow` reader -- so a `^mut` global or a Vec takes it.  The same for a
+;; local bound to a struct local's closure-sum field, `x (.b w)`.  These were
+;; refused with TUR-E0719 ("not one it can own"): the check counted every
+;; mention of the local, where the emitter vouches for reads
+;; (ov_csum_local_only_lent).  Leak-checked.
+(defdata Box (B (fn [int] int)) (E))
+(defstruct V [b : Box n : int])
+(defn peek [^borrow o : Box] : int (match o (B h) (h 100) (E) 0))
+(defn matched [k : int] : Box
+  (let [o (B (fn [x : int] : int (+ x k)))]
+    (do (println (match o (B h) (h 1) (E) 0))
+        o)))
+(defn alias-matched [k : int] : Box
+  (let [w (V (B (fn [x : int] : int (+ x k))) 3)
+        x (.b w)]
+    (do (println (match x (B h) (h 1) (E) 0))
+        x)))
+(defn lent [k : int] : Box
+  (let [o (B (fn [x : int] : int (+ x k)))]
+    (do (println (peek o))
+        o)))
+(defn alias-lent [k : int] : Box
+  (let [w (V (B (fn [x : int] : int (+ x k))) 3)
+        x (.b w)]
+    (do (println (peek x))
+        x)))
+(def ^mut keep : Box (E))
+(defn main [] : int
+  (set! keep (matched 3))
+  (set! keep (alias-matched 4))
+  (set! keep (lent 5))
+  (set! keep (alias-lent 6))
+  (println (match keep (B h) (h 10) (E) 0))
+  (let [xs (vec-new)]
+    (do (vec-push! xs (matched 7))
+        (vec-push! xs (alias-matched 8))
+        (vec-push! xs (lent 9))
+        (vec-push! xs (alias-lent 10))
+        (println (vec-len xs))
+        (println (match (vec-get xs 3) (B h) (h 1) (E) 0))))
+  0)

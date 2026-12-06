@@ -9923,8 +9923,162 @@ static uint32_t nonretain_adt_candidates(const Binding *b, Binding *const *param
     return m;
 }
 
+/* rc-param-handed-back-or-kept-from-a-global: does the body only READ `rc`
+ * parameter `p` -- or by-value struct parameter `p` with `rc` fields, whose
+ * counts it carries?  Every mention of `p`, or of a part of it that carries
+ * a count, must be the operand of a count, a clone, a `weak`, a deref or a
+ * field read, or an argument in a slot that only reads it: a `^borrow`
+ * parameter, a parameter whose callee's rc_read_param_mask says so, or -- the
+ * greatest fixed point, for a walker that hands its parameter to itself --
+ * the same function's slot still assumed to read.  A part that carries no
+ * count (`(.n w)`) is a read wherever it goes, and so is a lambda's capture:
+ * the env takes a count of its own.  Anything else keeps it: a `let` binding
+ * it (whose scope exit releases the count), the result, a constructor, a
+ * `set!`, a `match`, an unknown call. */
+typedef struct {
+    const Binding *p;
+    const Binding *self;
+    uint32_t self_mask;
+    bool kept;
+} RcReadCtx;
+
+/* `p`, or a field read of a by-value part of it. */
+static bool rc_read_derived(const Expr *x, const Binding *p) {
+    while (x && x->kind == EX_ASCRIBE) x = x->as.ascribe_.inner;
+    if (!x) return false;
+    if (x->kind == EX_VAR) return x->as.var.binding == p;
+    if (x->kind == EX_GET_FIELD && x->as.get_field_.struct_expr &&
+        x->as.get_field_.struct_expr->type.kind != TY_RC)
+        return rc_read_derived(x->as.get_field_.struct_expr, p);
+    return false;
+}
+
+static bool rc_read_counted(Type t) {
+    return t.kind == TY_RC || elab_rc_product_adt(t) != NULL;
+}
+
+static bool rc_read_visit(const Expr *x, void *ud);
+
+static bool rc_read_mentions(const Expr *x, void *ud) {
+    const Binding *p = (const Binding *)ud;
+    if (!x) return false;
+    if (x->kind == EX_VAR) return x->as.var.binding == p;
+    if (x->kind == EX_CLOSURE && x->as.closure_.closure && x->as.closure_.closure->fn)
+        return rc_read_mentions(x->as.closure_.closure->fn->body, ud);
+    if (x->kind == EX_FN_DEF && x->as.fn_def_.fn)
+        return rc_read_mentions(x->as.fn_def_.fn->body, ud);
+    return cps_visit_children(x, rc_read_mentions, ud);
+}
+
+/* Does the call `x` read its argument `j` only? */
+static bool rc_read_call_slot(const Expr *x, uint32_t j, const RcReadCtx *c) {
+    const Binding *fb = x->as.call_.fn_binding;
+    if (x->as.call_.fn_expr || !fb || fb->closure_fn_binding || fb->is_param ||
+        !fb->is_global || fb->is_extern_c || fb->is_instance_method || j >= 32)
+        return false;
+    if (fb->type.kind == TY_FN && j < fb->type.as.fn.arity &&
+        FN_ARG_FLAG(fb->type.as.fn, j, FA_BORROW))
+        return true;
+    if (fb == c->self) return (c->self_mask >> j) & 1u;
+    return fb->nonretain_inferred && !fb->rc_param_opaque &&
+           ((fb->rc_read_param_mask >> j) & 1u);
+}
+
+static bool rc_read_visit(const Expr *x, void *ud) {
+    RcReadCtx *c = (RcReadCtx *)ud;
+    if (!x || c->kept) return c->kept;
+    if (rc_read_derived(x, c->p)) {
+        if (!rc_read_counted(x->type)) return false;
+        c->kept = true;
+        return true;
+    }
+    switch (x->kind) {
+        case EX_RC_CLONE:
+            if (rc_read_derived(x->as.rc_clone_.expr, c->p)) return false;
+            break;
+        case EX_RC_COUNT:
+            if (rc_read_derived(x->as.rc_count_.expr, c->p)) return false;
+            break;
+        case EX_WEAK:
+            if (rc_read_derived(x->as.weak_.expr, c->p)) return false;
+            break;
+        case EX_DEREF:
+            if (rc_read_derived(x->as.deref_.expr, c->p)) return false;
+            break;
+        /* A field read through an rc handle reads its payload. */
+        case EX_GET_FIELD:
+            if (rc_read_derived(x->as.get_field_.struct_expr, c->p)) return false;
+            break;
+        /* A lambda that captures `p` takes a count of its own (the env fill
+         * retains an rc capture, and its drop glue releases it), so the
+         * capture reads the parameter whatever the lambda does with it.  Only
+         * a bare `rc` parameter: a struct's fields are not retained. */
+        case EX_CLOSURE:
+            if (c->p->type.kind == TY_RC) return false;
+            if (rc_read_mentions(x, (void *)c->p)) c->kept = true;
+            return c->kept;
+        case EX_FN_DEF:
+            if (rc_read_mentions(x, (void *)c->p)) c->kept = true;
+            return c->kept;
+        case EX_CALL: {
+            if (x->as.call_.fn_expr && rc_read_visit(x->as.call_.fn_expr, ud)) return true;
+            for (uint32_t j = 0; j < x->as.call_.n_args; j++) {
+                const Expr *a = x->as.call_.args[j];
+                if (rc_read_derived(a, c->p) && rc_read_call_slot(x, j, c)) continue;
+                if (rc_read_visit(a, ud)) return true;
+            }
+            return false;
+        }
+        default:
+            break;
+    }
+    return cps_visit_children(x, rc_read_visit, ud);
+}
+
+/* Is there an inline-C block anywhere in `x`, lambdas included?  The precise
+ * walk (expr_subtree_has_inline_c answers yes for a node kind it does not
+ * list, and an rc count or deref is one). */
+static bool rc_read_inline_c(const Expr *x, void *ud) {
+    (void)ud;
+    if (!x) return false;
+    if (x->kind == EX_INLINE_C) return true;
+    if (x->kind == EX_CLOSURE && x->as.closure_.closure && x->as.closure_.closure->fn)
+        return rc_read_inline_c(x->as.closure_.closure->fn->body, NULL);
+    if (x->kind == EX_FN_DEF && x->as.fn_def_.fn)
+        return rc_read_inline_c(x->as.fn_def_.fn->body, NULL);
+    return cps_visit_children(x, rc_read_inline_c, NULL);
+}
+
+static void elab_infer_rc_read_mask(Binding *b, Binding **params, uint32_t n_params,
+                                    const Expr *body) {
+    b->rc_read_param_mask = 0;
+    b->rc_param_opaque = false;
+    uint32_t cand = 0;
+    for (uint32_t i = 0; i < n_params && i < 32; i++) {
+        const Binding *pb = params[i];
+        if (pb && !pb->is_borrow && rc_read_counted(pb->type)) cand |= 1u << i;
+    }
+    if (!cand) return;
+    if (!body || rc_read_inline_c(body, NULL)) {
+        b->rc_param_opaque = true;
+        return;
+    }
+    uint32_t m = cand, prev;
+    do {
+        prev = m;
+        for (uint32_t i = 0; i < n_params && i < 32; i++) {
+            if (!((m >> i) & 1u)) continue;
+            RcReadCtx c = { params[i], b, m, false };
+            rc_read_visit(body, &c);
+            if (c.kept) m &= ~(1u << i);
+        }
+    } while (m != prev);
+    b->rc_read_param_mask = m;
+}
+
 void elab_infer_nonretain_masks(Binding *b, Binding **params, uint32_t n_params,
                                 Expr *body) {
+    elab_infer_rc_read_mask(b, params, n_params, body);
     b->nonretain_param_mask = 0;
     b->nonretain_box_param_mask = 0;
     /* An inline-C body can STORE a fn-param invisibly to the AST escape analysis
@@ -15093,16 +15247,66 @@ Expr *elab_defn(Elab *e, const Form *call) {
         /* All of it only when no `return` hands back something else first
          * -- in a statement or a `let` init alike. */
         if (fn_body_return_visit(body, NULL)) _fc = NULL;
+        const Expr *_lets[16];
+        uint32_t _nlets = 0;
         for (int _d = 0; _fc && _d < 64; _d++) {
             uint32_t _hi = 0;
             if (_fc->kind == EX_ASCRIBE) _fc = _fc->as.ascribe_.inner;
             else if (_fc->kind == EX_DO && _fc->as.do_.n == 1) _fc = _fc->as.do_.items[0];
             else if (_fc->kind == EX_DO && _fc->as.do_.n > 1)
                 _fc = _fc->as.do_.items[_fc->as.do_.n - 1];
-            else if (_fc->kind == EX_LET) _fc = _fc->as.let_.body;
+            else if (_fc->kind == EX_LET) {
+                if (_nlets < 16) _lets[_nlets++] = _fc;
+                _fc = _fc->as.let_.body;
+            }
             else if (_fc->kind == EX_CALL && call_hands_back_arg(_fc, &_hi))
                 _fc = _fc->as.call_.args[_hi];
             else break;
+        }
+        /* closure-sum-field-handed-out-leaks (`get-f`): a closure field read
+         * off a struct local the same `let` builds around a lambda, `(let [w
+         * (F (fn ..) 3)] (.f w))`, is that lambda's env handed on.  Only when
+         * the read is the local's one mention in its `let`: the struct then
+         * keeps nothing (its field walk reads the field going out as an
+         * escape, so it never frees it), and the env is as fresh as the
+         * lambda's own.  The checks below then ask what they ask of a lambda
+         * at the tail; a captured parameter is never admitted (`_bare`). */
+        if (_fc && _fc->kind == EX_GET_FIELD && _fc->type.kind == TY_FN) {
+            const Expr *_sv = _fc->as.get_field_.struct_expr;
+            while (_sv && _sv->kind == EX_ASCRIBE) _sv = _sv->as.ascribe_.inner;
+            const Binding *_w = (_sv && _sv->kind == EX_VAR) ? _sv->as.var.binding : NULL;
+            uint32_t _fi = _fc->as.get_field_.field_idx;
+            const Expr *_lam = NULL;
+            if (_w && !_w->is_mut && !_w->is_mut_cell && !_w->is_global && !_w->is_param) {
+                for (uint32_t _li = _nlets; _li-- > 0 && !_lam;) {
+                    const Expr *_L = _lets[_li];
+                    for (uint32_t _j = 0; _j < _L->as.let_.n; _j++) {
+                        if (_L->as.let_.bindings[_j].binding != _w) continue;
+                        const Expr *_c = _L->as.let_.bindings[_j].init;
+                        while (_c && _c->kind == EX_ASCRIBE) _c = _c->as.ascribe_.inner;
+                        if (!_c || _c->kind != EX_CALL || !_c->as.call_.ctor ||
+                            _c->as.call_.n_args != _c->as.call_.ctor->n_fields ||
+                            _fi >= _c->as.call_.n_args)
+                            break;
+                        uint32_t _n = elab_binding_mention_count(_L->as.let_.body, _w);
+                        for (uint32_t _k = _j + 1; _k < _L->as.let_.n; _k++)
+                            _n += elab_binding_mention_count(_L->as.let_.bindings[_k].init, _w);
+                        if (_n != 1) break;
+                        const Expr *_a = _c->as.call_.args[_fi];
+                        while (_a && _a->kind == EX_ASCRIBE) _a = _a->as.ascribe_.inner;
+                        if (_a && _a->kind == EX_CLOSURE) _lam = _a;
+                        break;
+                    }
+                    if (_lam) break;
+                    /* (the local is bound in the innermost `let` that names
+                     * it; one further out is a different scope) */
+                    bool _binds = false;
+                    for (uint32_t _j = 0; _j < _L->as.let_.n; _j++)
+                        if (_L->as.let_.bindings[_j].binding == _w) _binds = true;
+                    if (_binds) break;
+                }
+            }
+            if (_lam) _fc = _lam;
         }
         if (_fc && _fc->kind == EX_CLOSURE && _fc->as.closure_.closure &&
             _fc->as.closure_.closure->n_captures > 0 &&

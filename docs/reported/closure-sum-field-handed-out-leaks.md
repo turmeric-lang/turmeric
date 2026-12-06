@@ -25,9 +25,8 @@ Flag-independent, except for one refusal at the end. Measured on
   0)
 ```
 
-Each call to `get-f` leaks its closure (24 B). `get-v`'s and `alias-field`'s
-lines are freed since 2026-12-05 (below); `alias-field` leaked the closure and
-the `Box` field's box (40 B) before.
+All three lines are freed since 2026-12-05 (below). `alias-field` leaked the
+closure and the `Box` field's box (40 B) before, and `get-f` its closure (24 B).
 
 ## What is freed already
 
@@ -51,7 +50,14 @@ the `Box` field's box (40 B) before.
   Under `--enable=owned-containers`, `(set! keep (alias-field 30))` and
   `(vec-push! xs (alias-field 3))` take it when the alias is named by nothing
   but the value (`ov_csum_let_field_returned`). Fixture
-  `struct-field-closure-sum-alias-freed` (leak-checked).
+  `struct-field-closure-sum-alias-freed` (leak-checked). Since 2026-12-05 the
+  flag also takes an alias, or a sum local handed out whole, that is read
+  first -- matched with its binders only called, or lent to a `^borrow`
+  reader -- as the emitter does (`ov_csum_local_only_lent`, the same lend walk
+  a closure local gets). It was refused with TUR-E0719. A read that keeps the
+  closure -- a binder stored in a global, a lambda capturing the local -- is
+  still refused. Fixtures `owned-closure-sum-local-lent-then-handed-out`
+  (leak-checked) and `errors/owned-closure-sum-local-binder-kept-then-handed-out`.
 - A field read off a struct a call returns, `(match (.b (get-v 10)) ..)`,
   and a struct local bound to such a call, `(let [w (get-v 10)] ..)`, since
   2026-12-05. The read binds its struct to a temporary,
@@ -76,16 +82,22 @@ Fixture `struct-field-closure-sum-kept` pins these, each still correct:
   `(let [w (V ..) w2 w] w2)`), or a struct handed back from a parameter;
 - the field handed out through an identity call (`via-id`), an alias of
   an alias (`(let [w .. x (.b w) z x] z)`), an alias a lambda captures, or a
-  local whose struct field is read twice (`x (.b w) y (.b w)`). Under the
-  flag, an alias read before the value (matched first) is still refused as
-  the new value of an owning global or the element of a push (TUR-E0719):
-  the flag's walk counts every mention, the emitter's vouches for reads;
+  local whose struct field is read twice (`x (.b w) y (.b w)`);
 - a lambda that captures the struct or a sum local (`cap`, `held-cap`);
 - a performing callee that takes the struct (`p1`, `p2`);
 - a `match` on a `let` expression rather than a call,
   `(match (let [w ..] (.b w)) ..)`, which frees the box but not the closure;
-- a function-typed field read out, `(.f w)` (`get-f`): the same gap in the
-  fn-field pass (`elab_forms.c` `fnfield_resolve_ownership`).
+- a function-typed field read out, `(.f w)`, when the struct local is named
+  anywhere else in its `let` (`(do (println (.n w)) (.f w))`), and the other
+  closure fields of a struct one of whose closures is handed out (`(let [w
+  (F2 (fn ..) (fn ..))] (.g w))` leaks `f`). The one-mention shape, `get-f`,
+  is freed since 2026-12-05: the read is the lambda's env handed on, so the
+  function returns a fresh closure (`returns_fresh_closure`,
+  `src/compiler/elab_fns.c`) and the caller frees it as it frees a lambda a
+  factory returns. Under `--enable=owned-containers` a `^mut` fn global, a
+  consuming parameter and a Vec take it (they refused it with TUR-E0719).
+  Fixtures `struct-closure-field-handed-out-freed` and
+  `owned-closure-field-handed-out-taken` (both leak-checked).
 
 A field built from a sibling local the constructor alone names, `(let [o (B
 (fn ..)) w (V o 3)] ..)`, is freed like one built in place

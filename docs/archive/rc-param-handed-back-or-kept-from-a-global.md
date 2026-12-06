@@ -1,5 +1,41 @@
 # An `rc` parameter a callee keeps or hands back, passed a global, is freed under the global
 
+> **Fixed 2026-12-05,** by fix direction 2 made exact. Each function's `rc`
+> parameters get a read mask (`elab_infer_rc_read_mask`,
+> `src/compiler/elab_fns.c`; `Binding.rc_read_param_mask`): a greatest fixed
+> point that calls a parameter *read* when every mention of it, or of a
+> counted part of it (an `rc` field of a struct parameter), is the operand of
+> `rc/clone`, `rc/strong-count`, a weak, a deref or a field read, sits in a
+> read-only slot of another call (`^borrow`, a callee's own read bit, the
+> function's own recursive slot), or is captured by a lambda (the env takes a
+> count of its own). A body with inline C keeps every parameter. At a call
+> (`call_arg_rc_clone`, `src/compiler/elab_call.c`):
+>
+> - a shared view -- a global, a `^borrow`, a field of either, a deref, an
+>   element read -- passed to a slot the callee keeps (or may keep: a closure,
+>   a parameter, an instance method) gets `EX_RC_CLONE`, or
+>   `elab_clone_shared_rc_product` for a struct holding rc fields; a callee
+>   defined later is resolved with its mask after its body
+>   (`PendingSpineClone.rc`);
+> - an `rc` local passed to a read slot is lent, not moved, so its own scope
+>   exit releases the count (the leak half).
+>
+> Constructors keep their own rc-field clone, extern-C callees and `^borrow`
+> / `^unique ^mut` slots are untouched. Both engines and CPS callers (a
+> function that holds a `handle`, a performing function) print the same.
+> Fixtures `rc-param-shared-view-cloned` and `cps-rc-param-shared-view-cloned`
+> (both leak-checked). Left over, each its own report:
+> [cps-rc-param-in-performing-fn-refused](../reported/cps-rc-param-in-performing-fn-refused.md)
+> (pre-existing) and
+> [rc-field-of-temp-struct-never-released](../reported/rc-field-of-temp-struct-never-released.md)
+> (a read of the rc field itself off a struct a call returns keeps its count;
+> a plain field read, `(.n (wrap r))`, is released since the same day --
+> without that, the call-site clone made a global passed there gain a count
+> per call, where before the temporary held the global's own word and a
+> release would have freed it under the global).
+>
+> Severity was: high (heap-use-after-free, default build).
+
 **Severity: high (heap-use-after-free in the default build) for the hand-back
 and keep shapes; medium (one leaked count per call) for the rest.** Filed
 2026-12-02, left over from

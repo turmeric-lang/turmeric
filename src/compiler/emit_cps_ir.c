@@ -235,6 +235,14 @@ static bool byval_fnfield_only_product(const Type *t) {
         if (!c) return false;
         for (uint32_t i = 0; i < c->n_fields; i++) {
             const CtorField *f = &c->fields[i];
+            /* cps-recursive-sum-walk-in-performing-fn-refused: a by-value
+             * recursive sum's own spine, `(SCons :int :St)`, is the same kind
+             * of word -- the self field is a pointer to a heap node -- and its
+             * owner is the same: the `let` that binds it fresh (its scope-exit
+             * drop, drop_localowned_<T>) or the caller that passed it.  A
+             * parameter, a copy into a continuation env or a slot box borrows
+             * the head and never runs the spine's glue. */
+            if (f->drop_inner_def == d) { any_fn = true; continue; }
             if (f->drop_inner_def) return false;
             switch (f->kind) {
                 case TY_FN: any_fn = true; break;

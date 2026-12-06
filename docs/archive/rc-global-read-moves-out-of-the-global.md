@@ -4,7 +4,7 @@
 **RESOLVED 2026-12-02**, found scoping owned-containers-plan P7 (an `rc`
 field in a struct global). What is left -- a callee that keeps or hands back
 an `rc` parameter it was passed a global for -- is
-[rc-param-handed-back-or-kept-from-a-global](../reported/rc-param-handed-back-or-kept-from-a-global.md).
+[rc-param-handed-back-or-kept-from-a-global](rc-param-handed-back-or-kept-from-a-global.md).
 
 ## Repro (before)
 

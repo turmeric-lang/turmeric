@@ -43,6 +43,16 @@ name, it cannot.
   own something (`!ov_owns_nothing`) and the container's elements (or a map's
   keys) own something. The container then leaks, as it did before the flag,
   rather than being freed under the value read out of it.
+
+  As first landed (5ad2433d) the guard also caught two shapes that are no
+  element read, and fifteen leak-checked fixtures leaked: an open element
+  type (the `V` of `(map-assoc (map-new) 1 2)`'s `(map-new)`, which
+  `ov_drop_eligible` already counts as owning nothing; and a Set's unset key
+  type), and a persistent rebuild whose value is the container's own kind,
+  `(map-assoc (map-assoc (map-new) 0 (mk 3)) 1 (mk 4))`, which shares the
+  argument's nodes by count. Both are freed as before since 2026-12-06; a call
+  whose value is the container's kind still counts as a read when an element
+  is of that kind too (a Map of Maps).
 - `ov_lent_read_ok` lets a read of a container built right there and named by
   nothing pass (`ov_unreached_temp`): a fresh call's value, or `vec-of`'s
   `let` expansion, whose local is named only as the container its `vec-push*`

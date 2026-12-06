@@ -1,0 +1,42 @@
+;; A function that performs and takes, returns or captures a by-value
+;; recursive sum, `(defdata St (SNil) (SCons :int :St))`, stays on the CPS
+;; backend.  It was refused at the signature ("this effect operation has no
+;; lowering here", SIG-REJECT): the sum's own spine gives it drop glue, and
+;; the backend admitted only closure fields as owning parts.  Like those, a
+;; parameter, a continuation-env copy or a slot box borrows the head; the
+;; owner is the caller or the `let` that built it
+;; (cps-recursive-sum-walk-in-performing-fn-refused).
+(defeffect Tick [] : int)
+(defeffect Pick [] : int)
+(defdata St (SNil) (SCons :int :St))
+(defdata Ch (Link (fn [int] int) Ch) (End))
+(defn head0 [xs : St] : int
+  (let [_t (perform (Tick))] (match xs (SCons v rest) v _ 0)))
+(defn sum-ticks [xs : St] : int
+  (let [t (perform (Tick))]
+    (match xs (SCons v rest) (+ v (+ t (sum-ticks rest))) _ 0)))
+(defn build [n : int] : St
+  (let [t (perform (Tick))]
+    (if (= n 0) (SNil) (SCons (+ n t) (build (- n 1))))))
+(defn run-ch [c : Ch] : int
+  (let [t (perform (Tick))]
+    (match c (Link f rest) (+ (f t) (run-ch rest)) _ 0)))
+(defn pick-len [xs : St] : int
+  (let [p (perform (Pick))]
+    (match xs (SCons v rest) (+ p v) _ p)))
+(defn eat [xs : St] : int (let [y xs] (match y (SCons v r) v _ 0)))
+(defn eat-after [xs : St] : int (let [p (perform (Pick))] (+ p (eat xs))))
+(defn total [xs : St] : int
+  (match xs (SCons v rest) (+ v (total rest)) _ 0))
+(defn main [] : int
+  (println (handle (head0 (SCons 1 (SCons 2 (SNil)))) (Tick [] k) (resume k 0)))
+  (println (handle (sum-ticks (SCons 1 (SCons 2 (SNil)))) (Tick [] k) (resume k 100)))
+  (let [s (SCons 5 (SCons 6 (SCons 7 (SNil))))]
+    (println (handle (sum-ticks s) (Tick [] k) (resume k 10))))
+  (println (total (handle (build 3) (Tick [] k) (resume k 10))))
+  (println (handle (run-ch (Link (fn [x : int] : int (* x 2)) (Link (fn [x : int] : int (+ x 1)) (End))))
+             (Tick [] k) (resume k 5)))
+  (println (handle (pick-len (SCons 7 (SNil)))
+             (Pick [] ^multishot k) (+ (resume k 1) (resume k 2))))
+  (println (handle (eat-after (SCons 7 (SNil))) (Pick [] k) (resume k 1)))
+  0)

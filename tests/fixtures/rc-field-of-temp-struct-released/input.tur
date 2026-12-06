@@ -1,0 +1,27 @@
+;; A plain field read off a struct a call returns, or a constructor written
+;; in place, releases the struct's rc field: the temporary is bound and its
+;; scope drops it, on both engines and in a CPS function.  Before, every
+;; `(.n (wrap r))` kept one count of r (rc-field-of-temp-struct-never-released).
+(defstruct ^move Blob [tag : int])
+(defstruct Hold [h : rc<Blob> n : int])
+(defeffect Tick [] : int)
+(def ^mut r : rc<Blob> (rc/of (make-struct Blob 7)))
+(def ^mut g : Hold (Hold (rc/of (make-struct Blob 9)) 1))
+(defn wrap [x : rc<Blob>] : Hold (Hold x 3))
+(defn getg [] : Hold g)
+(defn pass [w : Hold] : Hold w)
+(defn tk [] : int (+ (perform (Tick)) (.n (wrap r))))
+(defn main [] : int
+  (println (.n (Hold r 4)))                                        ; 4
+  (println (.n (Hold (rc/of (make-struct Blob 2)) 5)))             ; 5
+  (println (.n (getg)))                                            ; 1
+  (println (.n (pass g)))                                          ; 1
+  (println (rc/strong-count r))                                    ; 1
+  (println (rc/strong-count (.h g)))                               ; 1
+  (let [l (Hold (rc/of (make-struct Blob 3)) 6)
+        a (rc/clone (.h l))]
+    (println (.n (pass l)))                                        ; 6
+    (println (rc/strong-count a)))                                 ; 1
+  (println (+ (.n (wrap r)) (handle (tk) (Tick [] k) (resume k 10))))  ; 3+13
+  (println (rc/strong-count r))                                    ; 1
+  0)

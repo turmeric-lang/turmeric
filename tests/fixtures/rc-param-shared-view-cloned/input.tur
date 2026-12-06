@@ -1,0 +1,48 @@
+;; An `rc` handle read out of a shared view -- a global, a `^borrow`, a field
+;; of a global -- holds no count of its own.  Handed to a parameter the
+;; callee keeps (`let`-binds, stores, hands back), it gets one at the call
+;; (EX_RC_CLONE); handed to a parameter the callee only reads, it is passed
+;; as is.  A local handed to a read-only parameter is lent: its own scope
+;; exit releases the count.  Before, `(id r)` and `(keep r)` released the
+;; global's own count and the next read was a use-after-free, and `(peek b)`
+;; leaked b's count (rc-param-handed-back-or-kept-from-a-global).
+(defstruct ^move Blob [tag : int])
+(defstruct Hold [h : rc<Blob> n : int])
+(def ^mut r : rc<Blob> (rc/of (make-struct Blob 7)))
+(def ^mut g : Hold (Hold (rc/of (make-struct Blob 9)) 1))
+(defn id [x : rc<Blob>] : rc<Blob> x)
+(defn keep [x : rc<Blob>] : int (let [y x] (rc/strong-count y)))
+(defn peek [x : rc<Blob>] : int (rc/strong-count x))
+(defn tag-of [x : rc<Blob>] : int (.tag @x))
+(defn walk [x : rc<Blob> n : int] : int
+  (if (= n 0) (peek x) (walk x (- n 1))))
+(defn walk-keep [x : rc<Blob> n : int] : int
+  (if (= n 0) (keep x) (walk-keep x (- n 1))))
+(defn early [] : int (late-keep r))
+(defn late-keep [x : rc<Blob>] : int (let [y x] (rc/strong-count y)))
+(defn pass-borrow [^borrow x : rc<Blob>] : int (keep x))
+(defn wrap [x : rc<Blob>] : Hold (Hold x 3))
+(defn use-id [] : int (let [y (id r)] (rc/strong-count y)))
+(defn main [] : int
+  (println (use-id))
+  (println (use-id))
+  (println (keep r))
+  (println (keep r))
+  (println (early))
+  (println (early))
+  (println (walk r 3))
+  (println (walk-keep r 3))
+  (println (pass-borrow r))
+  (println (keep (.h g)))
+  (println (keep (.h g)))
+  (println (let [h (wrap r)] (.n h)))
+  (println (tag-of r))
+  (println (rc/strong-count r))
+  (println (rc/strong-count (.h g)))
+  (let [a (rc/of (make-struct Blob 1))]
+    (println (let [b (rc/clone a)] (peek b)))
+    (println (walk a 2))
+    (println (tag-of a))
+    (println (rc/strong-count a))
+    (println (keep a)))
+  0)

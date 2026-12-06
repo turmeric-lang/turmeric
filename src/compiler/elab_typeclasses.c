@@ -8263,6 +8263,14 @@ static Expr *elab_method_call_impl(Elab *e, const Form *call) {
                                 Expr *cs = elab_bind_closure_sum_struct_temp(e, out);
                                 if (cs != out) return cs;
                             }
+                            /* rc-field-of-temp-struct-never-released: a
+                             * plain field read off a struct temporary with an
+                             * rc field binds it, so its scope releases the
+                             * counts. */
+                            {
+                                Expr *rs = elab_bind_rc_struct_temp(e, out);
+                                if (rs != out) return rs;
+                            }
                             return elab_hoist_control_operands(e, out);
                         }
                     }

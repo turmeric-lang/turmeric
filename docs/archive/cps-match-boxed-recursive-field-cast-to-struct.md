@@ -6,8 +6,8 @@
 > is read as `*(tur_adt_St *)(intptr_t)__t->as.SCons._1`. Fixture
 > `cps-match-copy-sum-recursive-field`. Fix direction 2 -- the non-`^copy` sum
 > and a `^copy` walk that recurses after the `perform`, both refused at compile
-> time -- is open as
-> [cps-recursive-sum-walk-in-performing-fn-refused](../reported/cps-recursive-sum-walk-in-performing-fn-refused.md).
+> time -- was filed as (fixed 2026-12-05)
+> [cps-recursive-sum-walk-in-performing-fn-refused](cps-recursive-sum-walk-in-performing-fn-refused.md).
 
 **Severity: medium (the program does not build; no silent miscompile).**
 Flag-independent, compiled path, CPS backend. Filed 2026-12-05 while fixing

@@ -1079,6 +1079,17 @@ struct Binding {
      * run for this function (a forward reference's mask is still 0 because it
      * is not known yet, not because its body retains). */
     bool                nonretain_inferred;
+    /* rc-param-handed-back-or-kept-from-a-global: bit i set when `rc`
+     * parameter i is only READ by the body -- counted, cloned, dereferenced,
+     * field-read, or handed to a slot that only reads it -- so it neither
+     * keeps the handle, hands it back, nor releases it.  A caller lends a
+     * local to such a slot (its own scope exit releases the count), and hands
+     * every other slot a count of its own when it passes a shared view (a
+     * global, a `^borrow`, a field of one).  Set with nonretain_inferred.
+     * rc_param_opaque: the body is inline C, so neither is known and the
+     * call keeps the convention it had (move a local, pass a view as is). */
+    uint32_t            rc_read_param_mask;
+    bool                rc_param_opaque;
     /* byval-adt-lend-across-mutual-recursion: a by-value recursive ADT
      * parameter of this function lost its non-retaining bit against a callee
      * whose mask was not final (a forward reference in a cycle, or another

@@ -9842,9 +9842,60 @@ static bool call_arg_may_need_spine_clone(const Binding *fn_binding, const Expr 
     return ad && adt_byval_spine_clonable(ad) && elab_expr_is_shared_view(a);
 }
 
+/* rc-param-handed-back-or-kept-from-a-global: an `rc` argument read out of a
+ * shared view -- a global, a `^borrow`, a binder or field of one -- holds no
+ * count the caller can hand over: the view's owner keeps it.  The callee owns
+ * its `rc` parameter (a `let` of it releases the count, a result hands it to
+ * the caller's `let`), so a slot that is not proven read-only
+ * (Binding.rc_read_param_mask) gets a count of its own.  Before this `(id g)`
+ * and `(keep g)` released the global's own count, and the next read of the
+ * global was a use-after-free.  A callee whose body is inline C keeps the
+ * convention it had. */
+static bool rc_arg_is_shared_view(const Expr *a) {
+    if (!a || (a->type.kind != TY_RC && !elab_rc_product_adt(a->type))) return false;
+    const Expr *x = a;
+    while (x && x->kind == EX_ASCRIBE) x = x->as.ascribe_.inner;
+    return x && (x->kind == EX_VAR || x->kind == EX_GET_FIELD) &&
+           elab_expr_is_shared_view(x);
+}
+/* 0: pass it as is; 1: clone it; 2: the callee is not inferred yet --
+ * decide after Pass 2. */
+static int call_arg_rc_clone(const Binding *fb, const Type *fn_type, uint32_t i,
+                             const Expr *a) {
+    if (!fb || fb->is_extern_c || !rc_arg_is_shared_view(a)) return 0;
+    uint32_t fi = fb->closure_fn_binding ? i + 1 : i;
+    if (fn_type && fn_type->kind == TY_FN && fi < fn_type->as.fn.arity &&
+        (FN_ARG_FLAG(fn_type->as.fn, fi, FA_BORROW) ||
+         FN_ARG_FLAG(fn_type->as.fn, fi, FA_UNIQUE_MUT)))
+        return 0;
+    if (fb->closure_fn_binding || fb->is_param || !fb->is_global ||
+        fb->is_instance_method || i >= 32)
+        return 1;
+    if (!fb->nonretain_inferred) return 2;
+    if (fb->rc_param_opaque || ((fb->rc_read_param_mask >> i) & 1u)) return 0;
+    return 1;
+}
+static Expr *rc_arg_clone(Elab *e, Expr *a) {
+    /* A by-value struct carrying rc fields: clone each (the view's owner
+     * keeps the counts the copy points at). */
+    if (a->type.kind != TY_RC) return elab_clone_shared_rc_product(e, a, NULL);
+    Expr *cl = expr_new(e->arena, EX_RC_CLONE, a->type, a->span);
+    cl->as.rc_clone_.expr = a;
+    cl->as.rc_clone_.elide = false;
+    return cl;
+}
+
 void elab_resolve_pending_spine_clones(Elab *e) {
     for (uint32_t k = 0; k < e->n_pending_spine_clones; k++) {
         PendingSpineClone *p = &e->pending_spine_clones[k];
+        if (p->rc) {
+            if (!p->slot || !*p->slot || !p->fn) continue;
+            if (!p->fn->nonretain_inferred ||
+                (!p->fn->rc_param_opaque &&
+                 !((p->fn->rc_read_param_mask >> p->param) & 1u)))
+                *p->slot = rc_arg_clone(e, *p->slot);
+            continue;
+        }
         if (!p->slot || !p->fn || !p->fn->nonretain_inferred) continue;
         if (call_arg_needs_spine_clone(p->fn, &p->fn->type, p->param, *p->slot))
             *p->slot = elab_clone_shared_spine(e, *p->slot);
@@ -13648,6 +13699,17 @@ static Expr *elab_call_fn_inner(Elab *e, const Form *call, Binding *fn_binding) 
              * borrow) handed to a parameter is not moved out of -- the
              * global keeps its count, and a second use is no E0005. */
             bool rc_view = elab_rc_shared_view_var(args[i]);
+            /* rc-param-handed-back-or-kept-from-a-global: an rc local handed
+             * to a slot the callee only reads (rc_read_param_mask) is lent:
+             * the callee releases nothing, so the local's own scope exit
+             * releases its count.  It was moved, and the count leaked. */
+            if (!rc_view && arg_b2->type.kind == TY_RC && fn_binding &&
+                !fn_binding->closure_fn_binding && !fn_binding->is_param &&
+                fn_binding->is_global && !fn_binding->is_extern_c &&
+                !fn_binding->is_instance_method && i < 32 &&
+                fn_binding->nonretain_inferred && !fn_binding->rc_param_opaque &&
+                ((fn_binding->rc_read_param_mask >> i) & 1u))
+                rc_view = true;
             /* owned-containers P7: a struct global handed to a parameter the
              * callee only lends is lent, as `(f (& g))` is -- the global
              * keeps its containers. */
@@ -14769,6 +14831,32 @@ static Expr *elab_call_fn_inner(Elab *e, const Form *call, Binding *fn_binding) 
                 pc->slot = &fwd_args[off + i];
                 pc->fn = fn_binding;
                 pc->param = i;
+                pc->rc = false;
+            }
+            /* rc-param-handed-back-or-kept-from-a-global: see
+             * call_arg_rc_clone. */
+            /* A constructor takes a count for each rc field it is handed
+             * from a shared view itself (the N-arg constructor path above). */
+            int rcc = (fn_binding->name && elab_lookup_ctor(e, fn_binding->name))
+                ? 0 : call_arg_rc_clone(fn_binding, &fn_type, i, fwd_args[off + i]);
+            if (rcc == 1) {
+                fwd_args[off + i] = rc_arg_clone(e, fwd_args[off + i]);
+            } else if (rcc == 2 && fwd_bound == fn_binding) {
+                if (e->n_pending_spine_clones == e->cap_pending_spine_clones) {
+                    e->cap_pending_spine_clones = e->cap_pending_spine_clones
+                        ? e->cap_pending_spine_clones * 2 : 16;
+                    e->pending_spine_clones = (PendingSpineClone *)realloc(
+                        e->pending_spine_clones,
+                        e->cap_pending_spine_clones * sizeof(PendingSpineClone));
+                    if (!e->pending_spine_clones) { fprintf(stderr, "tur: oom\n"); abort(); }
+                }
+                PendingSpineClone *pc = &e->pending_spine_clones[e->n_pending_spine_clones++];
+                pc->slot = &fwd_args[off + i];
+                pc->fn = fn_binding;
+                pc->param = i;
+                pc->rc = true;
+            } else if (rcc == 2) {
+                fwd_args[off + i] = rc_arg_clone(e, fwd_args[off + i]);
             }
         }
     }

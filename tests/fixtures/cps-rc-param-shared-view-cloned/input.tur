@@ -1,0 +1,30 @@
+;; An rc a function keeps, passed from a shared view (a global, a field of a
+;; global struct), is cloned at the call -- from a CPS caller too, and through
+;; a struct parameter the callee reads a field of. A read-only callee borrows.
+(defstruct ^move Blob [tag : int])
+(defstruct Hold [h : rc<Blob> n : int])
+(defeffect Tick [] : int)
+(def ^mut r : rc<Blob> (rc/of (make-struct Blob 7)))
+(def ^mut g : Hold (Hold (rc/of (make-struct Blob 9)) 1))
+(defn keep [x : rc<Blob>] : int (let [y x] (rc/strong-count y)))
+(defn id [x : rc<Blob>] : rc<Blob> x)
+(defn via-field [w : Hold] : int (keep (.h w)))
+(defn via-field-let [w : Hold] : int (let [y (.h w)] (rc/strong-count y)))
+(defn tick2 [] : int (+ 1 (perform (Tick))))
+(defn tk [] : int (let [t (perform (Tick))] (+ t (keep r))))
+(defn main [] : int
+  ;; CPS callers: main holds a handle, tk performs.
+  (println (+ (keep r) (handle (tick2) (Tick [] k) (resume k 10))))   ; 2+11
+  (println (+ (keep r) (handle (tk) (Tick [] k) (resume k 10))))      ; 2+12
+  (println (handle (tk) (Tick [] k) (resume k 10)))                   ; 12
+  (println (let [y (id r)] (rc/strong-count y)))                      ; 2
+  (println (rc/strong-count r))                                       ; 1
+  ;; A struct parameter: the field of a global struct is cloned too.
+  (println (via-field g))                                             ; 2
+  (println (via-field g))                                             ; 2
+  (println (via-field-let g))                                         ; 2
+  (println (via-field-let g))                                         ; 2
+  (println (rc/strong-count (.h g)))                                  ; 1
+  (let [l (Hold (rc/of (make-struct Blob 3)) 2)]
+    (println (via-field l)))                                          ; 1
+  0)

@@ -10492,6 +10492,11 @@ static uint32_t ov_rb_count(const Expr *x, const Binding *b) {
     if (x) ov_rb_count_visit(x, &u);
     return u.n;
 }
+/* The same count for the other elaborator passes (elab_internal.h): a
+ * capture or an inline-C block counts as two, so "1" means one plain read. */
+uint32_t elab_binding_mention_count(const Expr *x, const Binding *b) {
+    return ov_rb_count(x, b);
+}
 static bool ov_rb_count_visit(const Expr *c, void *ud) {
     OvRbCount *u = (OvRbCount *)ud;
     switch (c->kind) {
@@ -21429,10 +21434,33 @@ static bool ov_let_leaves_yield_fresh(const Expr *x, const Expr *body, int depth
     return true;
 }
 
+/* Binding j of the let `x`, the sum local `lb` the let hands out as its
+ * value: is it named nowhere else, or only lent there -- matched with its
+ * binders only called or lent, handed to a callee that keeps none of its
+ * payload (owned_payload_nonretain_mask)?  The same walk that lets a closure
+ * local be called before it is handed out (ov_let_yields_fresh_fn); a csum
+ * scrutinee's binders are the handle in it (ov_ok's match case).  A local
+ * captured, stored or dropped is refused there. */
+static bool ov_csum_local_only_lent(const Expr *x, uint32_t j, const Binding *lb) {
+    uint32_t n = ov_rb_count(x->as.let_.body, lb);
+    for (uint32_t k = j + 1; k < x->as.let_.n; k++)
+        n += ov_rb_count(x->as.let_.bindings[k].init, lb);
+    if (n == 1) return true;
+    const Expr *later[64];
+    uint32_t nl = 0;
+    for (uint32_t k = j + 1; k < x->as.let_.n; k++) {
+        if (nl == 64) return false;
+        later[nl++] = x->as.let_.bindings[k].init;
+    }
+    bool freed = false;
+    return ov_scope_ok(lb, later, nl, x->as.let_.body, /*body_value_free=*/true, &freed) &&
+           !freed;
+}
+
 /* `(let [o (B (fn ..))] o)`: a local of the let, bound to a fresh sum and
  * named nowhere but as the let's value, is that fresh sum renamed
- * (sum-closure-let-returned-freed).  A local used anywhere else -- matched,
- * captured, dropped -- is left to the walks that track it. */
+ * (sum-closure-let-returned-freed).  Matched or lent before that, it still is
+ * (ov_csum_local_only_lent). */
 static bool ov_csum_let_local_returned(const Expr *x, int d) {
     const Expr *t = ov_peel(x->as.let_.body);
     for (int k = 0; t && t->kind == EX_DO && k < 16; k++) {
@@ -21446,10 +21474,7 @@ static bool ov_csum_let_local_returned(const Expr *x, int d) {
     for (uint32_t j = 0; j < x->as.let_.n; j++) {
         if (x->as.let_.bindings[j].binding != lb) continue;
         if (!ov_csum_fresh(x->as.let_.bindings[j].init, d + 1)) return false;
-        uint32_t n = ov_rb_count(x->as.let_.body, lb);
-        for (uint32_t k = j + 1; k < x->as.let_.n; k++)
-            n += ov_rb_count(x->as.let_.bindings[k].init, lb);
-        return n == 1;
+        return ov_csum_local_only_lent(x, j, lb);
     }
     return false;
 }
@@ -21591,10 +21616,9 @@ static bool ov_csum_let_field_returned(const Expr *x, int d) {
         const Expr *rd = NULL;
         for (uint32_t m = 0; m < x->as.let_.n; m++) {
             if (x->as.let_.bindings[m].binding != ab) continue;
-            uint32_t an = ov_rb_count(x->as.let_.body, ab);
-            for (uint32_t k = m + 1; k < x->as.let_.n; k++)
-                an += ov_rb_count(x->as.let_.bindings[k].init, ab);
-            if (an != 1) return false;
+            /* (matched or lent before it, as the emitter vouches for the
+             * reads: struct_scp_alias_read) */
+            if (!ov_csum_local_only_lent(x, m, ab)) return false;
             rd = ov_peel(x->as.let_.bindings[m].init);
             break;
         }
@@ -27189,6 +27213,97 @@ Expr *elab_bind_closure_sum_struct_temp(Elab *e, Expr *gf) {
     return let;
 }
 
+/* rc-field-of-temp-struct-never-released: `(.n (wrap r))` -- a plain field
+ * read off a struct a call (or a constructor written there) returns, whose
+ * type holds an `rc` field.  Nothing named the temporary, so its rc fields
+ * kept their counts.  Every such count is the struct's own -- a constructor
+ * clones a shared view it is given, a result that is a shared view takes a
+ * count, and a parameter the callee keeps arrives with one -- so the
+ * temporary is bound, `(let [__st_N (wrap r)] (.n __st_N))`, and the local's
+ * scope exit releases them, on both engines.  Only a struct whose other
+ * fields are plain values, and a read of one of those: a read of the rc
+ * field itself is left alone. */
+Expr *elab_bind_rc_struct_temp(Elab *e, Expr *gf) {
+    if (!gf || gf->kind != EX_GET_FIELD) return gf;
+    Expr *s = gf->as.get_field_.struct_expr;
+    const Expr *ps = s;
+    while (ps && ps->kind == EX_ASCRIBE) ps = ps->as.ascribe_.inner;
+    if (!ps || ps->kind != EX_CALL || ps->as.call_.fn_expr || ps->as.call_.ptr_sig) return gf;
+    if (ps->as.call_.ctor) {
+        if (ps->as.call_.n_args == 0) return gf;
+    } else {
+        const Binding *fb = ps->as.call_.fn_binding;
+        if (fb && fb->source_binding) fb = fb->source_binding;
+        if (!fb || !fb->source_fn_def) return gf;
+    }
+    const AdtDef *def = gf->as.get_field_.adt_def;
+    const CtorDef *c = gf->as.get_field_.adt_ctor;
+    if (!def || !c || def->n_ctors != 1 || def->is_heap || def->is_opaque ||
+        def->n_type_params > 0 || s->type.kind != TY_ADT)
+        return gf;
+    if (!ov_cstemp_plain_kind(gf->type.kind)) return gf;
+    bool any_rc = false;
+    for (uint32_t j = 0; j < c->n_fields; j++) {
+        const CtorField *cf = &c->fields[j];
+        TypeKind k = cf->full_type ? cf->full_type->kind : cf->kind;
+        if (cf->erased_adt || cf->drop_inner_def) return gf;
+        if (k == TY_RC) { any_rc = true; continue; }
+        if (!ov_cstemp_plain_kind(k)) return gf;
+    }
+    if (!any_rc) return gf;
+    Span sp = gf->span;
+    char nm[40];
+    snprintf(nm, sizeof nm, "__st_%u", elab_fresh_id(e));
+    Binding *tb = binding_new(e, intern_cstr(e->st, nm), s->type, false, false, sp);
+    LetBinding *lb = (LetBinding *)arena_alloc(e->arena, sizeof(LetBinding));
+    memset(lb, 0, sizeof *lb);
+    lb->binding = tb;
+    lb->init = s;
+    Expr *v = expr_new(e->arena, EX_VAR, s->type, sp);
+    v->as.var.binding = tb;
+    gf->as.get_field_.struct_expr = v;
+    /* The body is the read, then one `(defer (rc/drop (.f __st_N)))` per rc
+     * field -- what an elaborated `let` of the struct appends
+     * (byvalue-struct-field-leak, elab_forms.c). */
+    uint32_t n_rc = 0;
+    for (uint32_t j = 0; j < c->n_fields; j++)
+        if ((c->fields[j].full_type ? c->fields[j].full_type->kind : c->fields[j].kind) == TY_RC)
+            n_rc++;
+    Expr **items = (Expr **)arena_alloc(e->arena, (1 + n_rc) * sizeof(Expr *));
+    uint32_t ni = 0;
+    items[ni++] = gf;
+    for (uint32_t j = 0; j < c->n_fields; j++) {
+        const CtorField *cf = &c->fields[j];
+        if ((cf->full_type ? cf->full_type->kind : cf->kind) != TY_RC) continue;
+        Expr *sv = expr_new(e->arena, EX_VAR, s->type, sp);
+        sv->as.var.binding = tb;
+        Expr *fr = expr_new(e->arena, EX_GET_FIELD,
+                            cf->full_type ? *cf->full_type : type_from_kind(TY_RC), sp);
+        fr->as.get_field_.struct_expr = sv;
+        fr->as.get_field_.field_idx = j;
+        fr->as.get_field_.adt_def = def;
+        fr->as.get_field_.adt_ctor = c;
+        Expr *drop = expr_new(e->arena, EX_RC_DROP, TYPE_NIL, sp);
+        drop->as.rc_drop_.expr = fr;
+        Expr *d = expr_new(e->arena, EX_DEFER, TYPE_NIL, sp);
+        d->as.defer_.body = drop;
+        Binding **caps = (Binding **)arena_alloc(e->arena, sizeof(Binding *));
+        caps[0] = tb;
+        d->as.defer_.captures = caps;
+        d->as.defer_.n_captures = 1;
+        d->as.defer_.is_drop_glue = true;
+        items[ni++] = d;
+    }
+    Expr *body = expr_new(e->arena, EX_DO, gf->type, sp);
+    body->as.do_.items = items;
+    body->as.do_.n = ni;
+    Expr *let = expr_new(e->arena, EX_LET, gf->type, sp);
+    let->as.let_.bindings = lb;
+    let->as.let_.n = 1;
+    let->as.let_.body = body;
+    return let;
+}
+
 /* sum-local-of-closure-struct-leaks: a by-value sum whose closures all sit in
  * a struct one of its constructors boxes -- `(defdata Slot (Full Handler)
  * (Empty))` over `(defstruct Handler [f : (fn [int] int) n : int])` -- the
@@ -27955,8 +28070,25 @@ Expr *elab_owned_hoist_fresh_args(Elab *e, Expr *call) {
             memset(&ev, 0, sizeof ev);
             memset(&ek, 0, sizeof ek);
             OvKind ck = ov_container_kind(&ra->type, &ev, &ek);
+            /* (an open element type -- the V of `(map-assoc (map-new) 1 2)`'s
+             * `(map-new)` -- owns nothing, as ov_drop_eligible counts it:
+             * nothing of a type went in.  Without this the fresh map leaked.) */
+            g_ov_open_elab = e;
+            bool eown = !ov_open_elem(&ev) && !ov_owns_nothing(ev, 0);
+            /* (a Set has no key type: ov_container_kind leaves `ek` unset) */
+            bool kown = (ck == OC_MAP || ck == OC_MUTMAP) && !ov_open_elem(&ek) &&
+                        !ov_owns_nothing(ek, 0);
+            g_ov_open_elab = NULL;
+            /* (a value of the container's own kind, when no element is of
+             * that kind, is no element read: a persistent rebuild,
+             * `(map-assoc (map-assoc (map-new) 1 r) 2 r)`, shares the nodes
+             * by count, so the argument is freed whole as before) */
+            bool rebuild = ov_container_kind(&call->type, NULL, NULL) == ck &&
+                           ov_container_kind(&ev, NULL, NULL) != ck &&
+                           !((ck == OC_MAP || ck == OC_MUTMAP) &&
+                             ov_container_kind(&ek, NULL, NULL) == ck);
             if ((ck == OC_VEC || ck == OC_MUTMAP || ck == OC_MAP || ck == OC_SET) &&
-                (!ov_owns_nothing(ev, 0) || (ck != OC_VEC && !ov_owns_nothing(ek, 0))))
+                (eown || kown) && !rebuild)
                 break;
         }
         if (!elig || !ov_fresh(a, 0) || !ov_callee_lends(fb, i)) {

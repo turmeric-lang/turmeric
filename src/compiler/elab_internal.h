@@ -2526,6 +2526,10 @@ typedef struct PendingSpineClone {
     Expr          **slot;      /* the argument's slot in the call node */
     Binding        *fn;        /* the callee */
     uint32_t        param;     /* the callee's parameter index */
+    /* rc-param-handed-back-or-kept-from-a-global: an `rc` shared view, given
+     * a count of its own (EX_RC_CLONE) unless the callee only reads it --
+     * not a spine copy. */
+    bool            rc;
 } PendingSpineClone;
 /* byvalue-recursive-shared-copies-leak: the forward half of clone at the
  * borrow (elab_call.c). */
@@ -2612,7 +2616,11 @@ Expr *elab_owned_hoist_fresh_scrutinee(Elab *e, Expr *m);
  * (let_binding_sum_closure_freeable).  Every build, flag or not. */
 Expr *elab_hoist_closure_sum_scrutinee(Elab *e, Expr *m);
 bool elab_type_is_closure_sum(const Type *t);
+/* How many times `x` names `b`; a lambda capture or an inline-C block counts
+ * as two, so 1 is a single plain read (elab_owned.c). */
+uint32_t elab_binding_mention_count(const Expr *x, const Binding *b);
 Expr *elab_bind_closure_sum_struct_temp(Elab *e, Expr *gf);
+Expr *elab_bind_rc_struct_temp(Elab *e, Expr *gf);
 Expr *elab_hoist_localowned_scrutinee(Elab *e, Expr *m);   /* elab_forms.c */
 Expr *elab_owned_hoist_fresh_field_src(Elab *e, Expr *x);
 bool owned_vec_elem_owns_nothing(const Type *vec_type);

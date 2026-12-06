@@ -1,0 +1,19 @@
+;; owned-containers: a sum local handed out as the let's value is fresh to its
+;; caller only when every other read of it is a lend.  Here a `match` stores
+;; the closure its binder holds into a `^mut` global before the local is
+;; handed out, so `keep` taking the local would free a closure `gf` still
+;; holds.  Refused (TUR-E0719), on both engines.
+(defdata Box (B (fn [int] int)) (E))
+(defstruct V [b : Box n : int])
+(def ^mut gf : (fn [int] int) (fn [x : int] : int x))
+(defn kept [k : int] : Box
+  (let [w (V (B (fn [x : int] : int (+ x k))) 3)
+        x (.b w)]
+    (do (match x (B h) (set! gf h) (E) nil)
+        x)))
+(def ^mut keep : Box (E))
+(defn main [] : int
+  (set! keep (kept 5))
+  (println (match keep (B h) (h 10) (E) 0))
+  (println (gf 1))
+  0)

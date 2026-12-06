@@ -1,0 +1,24 @@
+;; A closure field read off a struct local the same `let` builds around a
+;; lambda, `(let [w (F (fn ..) 3)] (.f w))`, hands that lambda's env to the
+;; caller fresh, as a lambda at the tail would: the caller frees it after
+;; calling it on the spot, binding it to a local, or lending it to a callee
+;; that only calls it.  It leaked (24 B a call) when the read is the struct
+;; local's one mention in its `let` (closure-sum-field-handed-out-leaks,
+;; `get-f`).  Leak-checked.
+(defstruct F [f : (fn [int] int) n : int])
+(defn get-f [k : int] : (fn [int] int)
+  (let [w (F (fn [x : int] : int (- x k)) 3)] (.f w)))
+(defn get-p [h : (fn [int] int)] : (fn [int] int)
+  (let [w (F (fn [x : int] : int (h (+ x 1))) 3)] (.f w)))
+(defn get-nest [k : int] : (fn [int] int)
+  (let [a (+ k 1)]
+    (let [w (F (fn [x : int] : int (+ x a)) 3)] (.f w))))
+(defn apply1 [h : (fn [int] int)] : int (h 1))
+(defn main [] : int
+  (println ((get-f 10) 3))
+  (let [g (get-f 20)] (println (g 1)))
+  (let [d (fn [x : int] : int (* x 7))]
+    (println ((get-p d) 2)))
+  (println ((get-nest 4) 1))
+  (println (apply1 (get-f 30)))
+  0)
