@@ -1384,6 +1384,9 @@ bool closure_env_drop_ok_under_scalar_result(const struct Closure *c);
 /* closure_binding_escapes for an owner that frees at the outermost DK entry's
  * exit (the CPS reap list): a `perform` in the scope is not an escape. */
 bool closure_binding_escapes_reaped(const Expr *e, const Binding *b);
+/* Switch the escape walks' "a perform is no escape" mode (as the _reaped
+ * walks set it) around a caller's own walk; returns the previous value. */
+bool esc_perform_ok_swap(bool v);
 bool  fn_def_panics_in_inline_c(const FnDef *fd);
 bool  binding_panics_in_inline_c(EmitCtx *ctx, const Binding *b);
 bool  fn_def_inline_c_cannot_panic(const FnDef *fd);

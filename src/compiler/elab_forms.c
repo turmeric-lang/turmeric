@@ -12,6 +12,8 @@ bool expr_subtree_has_inline_c(const Expr *e);
 bool fnfield_struct_escapes(const Expr *scope, const Binding *h, const Expr *ignore);
 bool fnfield_struct_escapes_reaped(const Expr *scope, const Binding *h,
                                    const Expr *ignore);
+/* emit_core.c: the escape walks' "a perform is no escape" mode. */
+bool esc_perform_ok_swap(bool v);
 void fnfield_struct_param_uses(const Expr *body, const Binding *p,
                                bool *reads, bool *result_only);
 bool fnfield_struct_leaves_only_as_result(const Expr *body, const Binding *h);
@@ -6376,8 +6378,22 @@ Expr *elab_let(Elab *e, const Form *call) {
                 elab_adt_lend_note_let(e, lb, body, scalar_result, later, n_later);
                 continue;
             }
-            if (!localowned_scope_confined(lb, body, scalar_result, later, n_later))
+            if (!localowned_scope_confined(lb, body, scalar_result, later, n_later)) {
+                /* cps-recursive-sum-spine-never-dropped: a `perform` in the
+                 * scope reads as an escape (a multi-shot resume re-runs the
+                 * tail past a scope-exit free).  The CPS backend frees through
+                 * the entry boundary's reap list instead, after every resume,
+                 * so ask again with a perform no escape -- only its arguments
+                 * can carry the spine out.  Compiled only. */
+                if (!g_interpret_mode) {
+                    bool sv = esc_perform_ok_swap(true);
+                    bool ok = localowned_scope_confined(lb, body, scalar_result,
+                                                        later, n_later);
+                    esc_perform_ok_swap(sv);
+                    if (ok) lb->drops_local_owned_reaped = true;
+                }
                 continue;
+            }
         }
         binds[k].binding->drops_local_owned = true;
     }

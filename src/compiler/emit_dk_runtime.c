@@ -1395,11 +1395,65 @@ void emit_cps_runtime_prelude(Buf *out) {
 "}\n"
 "__attribute__((unused)) static DK *__dk_reap_keep(DK *k) { __dk_reap_push(k, 1); return k; }\n"
 "__attribute__((unused)) static tur_dkw __dk_reap_ptr(tur_dkw p) { __dk_reap_push((void *)p, 0); return p; }\n"
+/* stored-k-resumed-from-a-later-entry-uaf: a continuation `(set! g k)` stores
+ * in a global is a copy registered on this list, and its frames share envs
+ * that are registered here too.  The outermost entry's exit freed them all,
+ * so a later top-level call that resumed `g` -- `(start)` then `(later)` from
+ * a plain `main` -- ran freed nodes.  Each such global is noted (by address,
+ * process-wide: a global is), and while any of them holds a word at an
+ * outermost exit, the list is PARKED instead of run: its entries move into
+ * one block kept as entry 0 (kind 6), behind which later entries register as
+ * usual.  The first outermost exit at which none holds a word runs it all.
+ * A parked entry is out of reach of the hand-back searches (a miss keeps the
+ * entry for the boundary, as always) but not of the once-registrations, which
+ * would otherwise register it twice.  A program that keeps a continuation in
+ * a global for good keeps what its entries registered too: a leak, where
+ * there was a use-after-free.  More globals than the table holds pin the
+ * list, as call/cc does. */
+"typedef struct { void **v; unsigned char *kind; size_t n, cap; } __dk_parked;\n"
+"static int64_t *__dk_kslot_v[64];\n"
+"static int __dk_kslot_n = 0;\n"
+"__attribute__((unused)) static void __dk_kslot_note(int64_t *slot) {\n"
+"    for (int i = 0; i < __dk_kslot_n; i++) if (__dk_kslot_v[i] == slot) return;\n"
+"    if (__dk_kslot_n < 64) __dk_kslot_v[__dk_kslot_n++] = slot; else tur_dk_pinned = 1;\n"
+"}\n"
+"__attribute__((unused)) static bool __dk_kslots_held(void) {\n"
+"    for (int i = 0; i < __dk_kslot_n; i++) if (*__dk_kslot_v[i]) return true;\n"
+"    return false;\n"
+"}\n"
+"__attribute__((unused)) static bool __dk_parked_has(const void *p, unsigned char kind) {\n"
+"    if (!__dk_reap_n || __dk_reap_kind[0] != 6) return false;\n"
+"    const __dk_parked *s = (const __dk_parked *)__dk_reap_v[0];\n"
+"    for (size_t i = s->n; i-- > 0; ) if (s->v[i] == p && s->kind[i] == kind) return true;\n"
+"    return false;\n"
+"}\n"
+"__attribute__((unused)) static void __dk_reap_park(void) {\n"
+"    if (!__dk_reap_n) return;\n"
+"    __dk_parked *s;\n"
+"    size_t from = 0;\n"
+"    if (__dk_reap_kind[0] == 6) { s = (__dk_parked *)__dk_reap_v[0]; from = 1; }\n"
+"    else if (!(s = (__dk_parked *)calloc(1, sizeof *s))) { tur_dk_pinned = 1; return; }\n"
+"    size_t add = __dk_reap_n - from;\n"
+"    if (s->n + add > s->cap) {\n"
+"        size_t nc = s->cap ? s->cap : 16;\n"
+"        while (nc < s->n + add) nc *= 2;\n"
+"        void **nv = (void **)realloc(s->v, nc * sizeof(void *));\n"
+"        if (nv) s->v = nv;\n"
+"        unsigned char *nk = nv ? (unsigned char *)realloc(s->kind, nc) : NULL;\n"
+"        if (nk) s->kind = nk;\n"
+"        if (!nv || !nk) { if (!from) { free(s->v); free(s->kind); free(s); } tur_dk_pinned = 1; return; }\n"
+"        s->cap = nc;\n"
+"    }\n"
+"    memcpy(s->v + s->n, __dk_reap_v + from, add * sizeof(void *));\n"
+"    memcpy(s->kind + s->n, __dk_reap_kind + from, add);\n"
+"    s->n += add;\n"
+"    __dk_reap_v[0] = (void *)s; __dk_reap_kind[0] = 6; __dk_reap_n = 1;\n"
+"}\n"
 /* cps-match-sum-payload-box-not-freed: register a plain block unless it is
  * already registered -- a multi-shot resume can deliver one fresh payload box
  * to the same match twice, and each delivery reaches the registration. */
 "__attribute__((unused)) static tur_dkw __dk_reap_ptr_once(tur_dkw p) {\n"
-"    if (!p) return p;\n"
+"    if (!p || __dk_parked_has((const void *)p, 0)) return p;\n"
 "    for (size_t i = __dk_reap_n; i-- > 0; )\n"
 "        if (__dk_reap_v[i] == (void *)p && __dk_reap_kind[i] == 0) return p;\n"
 "    __dk_reap_push((void *)p, 0);\n"
@@ -1452,7 +1506,7 @@ void emit_cps_runtime_prelude(Buf *out) {
  * resume inside the callee, after it built the struct, delivers the same
  * closure each time), and the boundary frees every entry it holds. */
 "__attribute__((unused)) static tur_dkw __dk_reap_closure_once(tur_dkw p) {\n"
-"    if (!p) return p;\n"
+"    if (!p || __dk_parked_has((const void *)p, 2)) return p;\n"
 "    for (size_t i = __dk_reap_n; i-- > 0; )\n"
 "        if (__dk_reap_v[i] == (void *)p && __dk_reap_kind[i] == 2) return p;\n"
 "    __dk_reap_push((void *)p, 2);\n"
@@ -1514,13 +1568,40 @@ void emit_cps_runtime_prelude(Buf *out) {
 "    return 0;\n"
 "}\n"
 "#define __dk_reap_ccont(c) __dk_reap_ccont_with((c), tur_cloneable_cont_drop)\n"
-"static void __dk_reap_run(void) {\n"
-"    for (size_t i = 0; i < __dk_reap_n && !tur_dk_pinned; i++) {\n"
-"        if (__dk_reap_kind[i] == 1) dk_free((DK *)__dk_reap_v[i]);\n"
-"        else if (__dk_reap_kind[i] == 2) TUR_CLOSURE_DROP(__dk_reap_v[i]);\n"
-"        else if (__dk_reap_kind[i] == 4) { if (__dk_ccont_drop_fn) __dk_ccont_drop_fn((int64_t)(intptr_t)__dk_reap_v[i]); }\n"
-"        else free(__dk_reap_v[i]);\n"
+/* cps-recursive-sum-spine-never-dropped: reap kind 5, a by-value recursive
+ * sum a CPS function's `let` owns (the direct path's scope-exit
+ * drop_localowned_<T>).  The value itself is copied into the block, after the
+ * drop function: the C local it was bound to is gone by the time the entry
+ * boundary runs, but the nodes it points at are not.  The registration site
+ * notes the value's words for regions (TUR_REGION_NOTE_WORDS), since the
+ * block outlives any bracket it was made in. */
+"typedef struct { void (*drop)(void *); size_t n; } __dk_spine_hdr;\n"
+"__attribute__((unused)) static void __dk_reap_spine(void (*drop)(void *), const void *v, size_t n) {\n"
+"    __dk_spine_hdr *h = (__dk_spine_hdr *)malloc(sizeof(__dk_spine_hdr) + n);\n"
+"    if (!h) return;\n"
+"    h->drop = drop; h->n = n;\n"
+"    memcpy((void *)(h + 1), v, n);\n"
+"    __dk_reap_push((void *)h, 5);\n"
+"}\n"
+"__attribute__((unused)) static void __dk_reap_free1(void *p, unsigned char kd) {\n"
+"    if (kd == 1) dk_free((DK *)p);\n"
+"    else if (kd == 2) TUR_CLOSURE_DROP(p);\n"
+"    else if (kd == 4) { if (__dk_ccont_drop_fn) __dk_ccont_drop_fn((int64_t)(intptr_t)p); }\n"
+"    else if (kd == 5) { __dk_spine_hdr *__h = (__dk_spine_hdr *)p; __h->drop((void *)(__h + 1)); free(__h); }\n"
+"    else if (kd == 6) {\n"
+"        __dk_parked *s = (__dk_parked *)p;\n"
+"        for (size_t j = 0; j < s->n && !tur_dk_pinned; j++) __dk_reap_free1(s->v[j], s->kind[j]);\n"
+"        if (tur_dk_pinned) return;\n"
+"        free(s->v); free(s->kind); free(s);\n"
 "    }\n"
+"    else free(p);\n"
+"}\n"
+"static void __dk_reap_run(void) {\n"
+"#if !(defined(TUR_GC_ON) && TUR_GC_ON)\n"
+"    if (__dk_kslot_n && !tur_dk_pinned && __dk_kslots_held()) { __dk_reap_park(); return; }\n"
+"#endif\n"
+"    for (size_t i = 0; i < __dk_reap_n && !tur_dk_pinned; i++)\n"
+"        __dk_reap_free1(__dk_reap_v[i], __dk_reap_kind[i]);\n"
 "    free(__dk_reap_v); free(__dk_reap_kind);\n"
 "    __dk_reap_v = NULL; __dk_reap_kind = NULL; __dk_reap_n = __dk_reap_cap = 0;\n"
 "}\n"

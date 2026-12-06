@@ -1,52 +1,81 @@
-# A recursive by-value sum's spine is never dropped on the CPS path
+# A recursive by-value sum's spine is not always dropped on the CPS path
 
 **Severity: low (leak, 24 B per node).** Never a use-after-free: nothing on
-the CPS path frees a node, so every copy stays valid. Flag-independent,
+the CPS path frees a node another copy still reads. Flag-independent,
 compiled path. Filed 2026-12-05 while fixing
 [cps-recursive-sum-walk-in-performing-fn-refused](../archive/cps-recursive-sum-walk-in-performing-fn-refused.md).
 
-## Repro
+## Fixed: `let` locals (2026-12-06)
+
+A `let` local of such a sum is dropped when the function holding it is on
+the CPS path, for all of these shapes:
+
+- a local of a function that installs a `handle`;
+- a local of a performing function, read after the perform, including a
+  match binder of it (`rest` of `(SCons h rest)`) read after the perform;
+- a local bound inside a loop of performs;
+- a local bound after a `^multishot` perform, once per resume;
+- a `handle`'s value bound by a `let`, `(let [s (handle (build 3) ..)] ..)`;
+- a local of a function whose continuation is stored past its `handle` and
+  resumed later.
+
+The entry boundary's reap list frees the spine (reap kind 5: a copy of the
+by-value header in its own block, dropped once every resume the entry sees
+has run). The elaborator flags the local `drops_local_owned_reaped` when the
+direct path's confinement walk passes with a `perform` not counted as an
+escape. A `perform`'s own arguments are still escapes, and E0500 refuses a
+move-only sum held across a `^multishot` perform, so the same spine is never
+pushed twice. A continuation stored and resumed later pushes the reap only
+when the scope's tail runs. Fixture: `cps-recursive-sum-spine-dropped`
+(leak-checked).
+
+## Still open
+
+Each of these prints the right answer and leaks the sum's nodes:
 
 ```turmeric
 (defeffect Tick [] : int)
 (defdata St (SNil) (SCons :int :St))
 (defn total [xs : St] : int
   (match xs (SCons v rest) (+ v (total rest)) _ 0))
-(defn tick2 [] : int (+ 1 (perform (Tick))))
+(defn head0 [xs : St] : int
+  (let [_t (perform (Tick))] (match xs (SCons v rest) v _ 0)))
 (defn main [] : int
-  (let [s (SCons 5 (SCons 6 (SNil)))]
-    (println (+ (total s) (handle (tick2) (Tick [] k) (resume k 10)))))
+  (println (handle (head0 (SCons 1 (SCons 2 (SNil)))) (Tick [] k) (resume k 0)))
   0)
 ```
 
-Prints 22 and leaks both nodes (48 B): `main` holds a `handle`, so the CPS
-backend compiles it, and its `let` local `s` is never dropped. Without the
-`handle` the direct path frees `s` at scope exit. This predates the fix above.
+- **A fresh argument to a performing callee** (above, 48 B). A fresh
+  `handle` value handed straight to a reader, `(total (handle (build 3) ..))`,
+  is the same shape. So is a fresh closure-sum chain,
+  `(run-ch (Link (fn ..) (Link (fn ..) (End))))`.
+- **A fresh argument whose callee's perform is answered `^multishot`.** The
+  continuation after the call runs once per resume, so a drop placed there
+  would run twice.
+- **A local lent to a performing callee**,
+  `(let [s (SCons ..)] (handle (sum-ticks s) ..))`. The callee's continuation
+  may be stored in a global and resumed after the caller's scope has ended
+  (effect-stored-k-in-global). So the caller cannot drop `s` at its scope
+  exit, nor at the entry boundary, on the strength of the callee's parameter
+  mask alone.
+- **A value a handler hands to `resume`**, `(handle (f) (GetSt [] k) (resume k
+  (build 4)))`: the performing side's `let` local is bound to the perform's
+  result, which nothing marks owned.
 
-Since 2026-12-05 a performing function may also take, return or capture such a
-sum (fixture `cps-recursive-sum-walk-in-performing-fn`), and the same holds
-there: a fresh argument to a performing callee, `(handle (sum-ticks (SCons 1
-..)) ..)`, a sum a performing function builds and returns through a `handle`,
-and a local of a performing function all leak their nodes. That fixture is not
-leak-checked for this reason.
-
-## Root cause
+## Root cause of what remains
 
 `byval_fnfield_only_product` (`src/compiler/emit_cps_ir.c`) admits a
-recursive sum's own spine (`drop_inner_def == def`) as a borrowed bundle of
-words, as it admits closure fields: every parameter, continuation-env copy and
-slot box borrows the head. The owner is meant to be the `let` that binds it
-or the caller that passes it fresh, as on the direct path. The CPS path has no
-such owner for a spine: the reap that drops a fresh closure sum
-(`emit_sum_let_closure_reap`) covers closure fields only, and no CPS call site
-drops a fresh argument after the callee returns.
+recursive sum's own spine as a borrowed bundle of words: every parameter,
+continuation-env copy and slot box borrows the head. The owner is the `let`
+that binds it, which is now reaped, or the caller that passes it fresh. No
+CPS call site drops a fresh argument after the callee returns.
 
 ## Fix directions
 
-- Reap a recursive-sum `let` local in a CPS function at its scope's last use,
-  as the closure-sum reap does, when the local is not handed out, captured or
-  live across a `^multishot` perform (E0500 already refuses a move-only value
-  there).
 - Drop a fresh recursive-sum argument after a CPS call returns, in the
   continuation the call lands in, when the callee does not hand its parameter
-  back (the direct path's `const T *` contract: the caller frees).
+  back. This needs a guard against a `^multishot` resume re-running that
+  continuation: per-entry reap with a header copy, as the `let` reap does, is
+  one option.
+- Mark a perform's result owned when every handler of the effect resumes with
+  a fresh value. That is not knowable per perform site in general.

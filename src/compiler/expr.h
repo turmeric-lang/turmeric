@@ -291,6 +291,14 @@ struct Binding {
      * and, unlike the rc/ref auto-drop beside it, there is no surface form that
      * frees a recursive box chain to inject. */
     bool          drops_local_owned;
+    /* cps-recursive-sum-spine-never-dropped: the same answer with a `perform`
+     * in the local's scope not counted as an escape, as drops_fn_fields_reaped
+     * is for a closure-owning struct.  Read ONLY by the CPS backend, which hands
+     * the spine to the entry boundary's reap list (kind 5) -- freed after every
+     * resume the entry sees, so a multi-shot resume re-running the scope's tail
+     * still finds it.  The direct emitter's scope-exit drop keeps reading
+     * drops_local_owned. */
+    bool          drops_local_owned_reaped;
     /* byvalue-recursive-shared-copies-leak: this binding is a SHARED VIEW -- a
      * by-value copy whose owning fields still belong to someone else.  Set on a
      * match binder whose scrutinee is one (a ^borrow, a global, a container

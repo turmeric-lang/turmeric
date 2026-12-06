@@ -4341,6 +4341,21 @@ static bool ov_rb_ctor_fields(OvRb *r, const AdtDef *def, const Expr *x, uint64_
     return true;
 }
 
+/* `(let [__shv_N v] (do (rc/clone (. __shv_N h)) ... __shv_N))`
+ * (elab_clone_rc_fields): a shared view `v` that takes a count of each of its
+ * rc handles.  Returns `v`, or NULL when `x` is not that. */
+static const Expr *ov_shv_source(const Expr *x) {
+    x = ov_peel(x);
+    if (!x || x->kind != EX_LET || x->as.let_.n != 1) return NULL;
+    const Binding *tb = x->as.let_.bindings[0].binding;
+    if (!tb || !tb->name || strncmp(tb->name->name, "__shv_", 6) != 0) return NULL;
+    const Expr *v = ov_peel(x->as.let_.body);
+    if (v && v->kind == EX_DO && ov_do_value_items(v) > 0)
+        v = ov_peel(v->as.do_.items[ov_do_value_items(v) - 1]);
+    if (!v || v->kind != EX_VAR || v->as.var.binding != tb) return NULL;
+    return x->as.let_.bindings[0].init;
+}
+
 /* Every value `x` yields is the result's struct rebuilt (above), or the
  * source's own struct, `@s`. */
 static bool ov_part_args_fresh(const Expr *c, const Binding *fb, int depth);
@@ -4352,14 +4367,9 @@ static bool ov_rb_tail(OvRb *r, const Expr *x, int depth) {
             /* `@w` handed back whole takes a count of each of its rc
              * handles: `(let [__shv_N @w] (do (rc/clone (. __shv_N h)) ...
              * __shv_N))` (elab_clone_rc_fields). */
-            if (x->as.let_.n == 1 && x->as.let_.bindings[0].binding &&
-                x->as.let_.bindings[0].binding->name &&
-                strncmp(x->as.let_.bindings[0].binding->name->name, "__shv_", 6) == 0) {
-                const Expr *v = ov_peel(x->as.let_.body);
-                if (v && v->kind == EX_DO && ov_do_value_items(v) > 0)
-                    v = ov_peel(v->as.do_.items[ov_do_value_items(v) - 1]);
-                if (v && v->kind == EX_VAR && v->as.var.binding == x->as.let_.bindings[0].binding)
-                    return ov_rb_tail(r, x->as.let_.bindings[0].init, depth + 1);
+            {
+                const Expr *src = ov_shv_source(x);
+                if (src) return ov_rb_tail(r, src, depth + 1);
             }
             /* P5: a part of a fresh struct local, the rest freed there --
              * `(.inn (mk0))` as the field read hoist binds it -- is fresh. */
@@ -7110,6 +7120,13 @@ static const char *ov_binder_consumes_param(const Binding *b) {
 static const char *ov_own_arg_refusal(const Expr *a, Span at) {
     a = ov_peel_fn_arg(a);
     if (!a) return "it is not a value this call can take";
+    /* A shared view handed to a keeping callee takes a count of each of its
+     * rc fields (call_arg_rc_clone); the rest of it is still the view's. */
+    {
+        const Expr *src = ov_shv_source(a);
+        if (src) a = ov_peel_fn_arg(src);
+        if (!a) return "it is not a value this call can take";
+    }
     /* P7: a struct of containers moved into a container (ov_cstruct_elem) --
      * one built here over owners, or a local (moved, below). */
     if (ov_cstruct_elem(&a->type) && a->kind != EX_VAR)
@@ -7820,6 +7837,9 @@ bool elab_owned_check_own_args(Elab *e, Expr *call_expr, const Binding *fb) {
         if (!a) continue;
         ov_mark_own_slot((Expr *)a);
         const Expr *pa = ov_peel_fn_arg(a);
+        /* A shared view whose rc fields take counts of their own
+         * (call_arg_rc_clone) still hands over the rest of the view. */
+        if (ov_shv_source(pa)) pa = ov_peel_fn_arg(ov_shv_source(pa));
         /* P4: a read of a type-variable element handed to a `^own` slot is a
          * copy from one owner into another for any owning instance. */
         if ((a->type.kind == TY_TYVAR || (pa && pa->type.kind == TY_TYVAR)) &&

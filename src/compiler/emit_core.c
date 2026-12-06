@@ -3669,6 +3669,16 @@ bool fnfield_struct_leaves_only_as_result(const Expr *body, const Binding *h) {
     return result_only;
 }
 
+/* cps-recursive-sum-spine-never-dropped: switch the escape walks' "a perform
+ * is no escape" mode for a caller outside this file (the spine confinement
+ * walk, localowned_scope_confined, which reaches the walk through several
+ * entry points).  Returns the previous value for the caller to restore. */
+bool esc_perform_ok_swap(bool v) {
+    bool old = g_esc_perform_ok;
+    g_esc_perform_ok = v;
+    return old;
+}
+
 bool closure_let_binding_escapes_reaped(const Expr *let, uint32_t idx) {
     g_esc_perform_ok = true;
     bool esc = closure_let_binding_escapes(let, idx);
@@ -11554,6 +11564,22 @@ static bool own_expr(const Expr *e) {
         case EX_LET:
         case EX_LETREC:
             return own_expr(e->as.let_.body);
+        /* cps-recursive-sum-spine-never-dropped: a handle's value is its body's
+         * or a clause's.  A clause that answers with `(resume k v)` answers
+         * with whatever the resumed body hands back -- the body's value again
+         * -- so it counts as the body's.  Anything else a clause answers with
+         * must be owned on its own. */
+        case EX_HANDLE: {
+            const HandleExpr *h = e->as.handle_.handle;
+            if (!h || !own_expr(h->body)) return false;
+            for (uint8_t i = 0; i < h->n_cases; i++) {
+                const Expr *cb = own_peel(h->cases[i].body);
+                if (!cb) return false;
+                if (cb->type.kind == TY_NEVER || cb->kind == EX_RESUME) continue;
+                if (!own_expr(cb)) return false;
+            }
+            return true;
+        }
         /* byvalue-recursive-shared-copies-leak: a deep copy of a shared view
          * is a fresh spine that nothing else points into. */
         case EX_BYVAL_CLONE:
