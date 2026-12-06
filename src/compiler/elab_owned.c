@@ -867,6 +867,15 @@ static bool ov_is_sv_var(const OvWalk *w, const Expr *x) {
     return w->sv && x && x->kind == EX_VAR && x->as.var.binding == w->sv;
 }
 
+/* ...or, for a parameter, a field read's receiver handed through a typed
+ * identity, `(.tag (keep-o o))`: the identity hands `o` back unchanged, so
+ * the read is `o`'s (a callee that only reads through it lends `o`). */
+static const Expr *ov_peel_identity(const Expr *x);
+static bool ov_is_sv_recv(const OvWalk *w, const Expr *x) {
+    if (ov_is_sv_var(w, x)) return true;
+    return w->sv && w->sv->is_param && ov_is_sv_var(w, ov_peel_identity(x));
+}
+
 /* P7 S2: is `x` the field-mode struct handed on by reference -- `(& sv)`, or
  * the `&T` parameter itself? */
 static bool ov_is_sv_ref(const OvWalk *w, const Expr *x) {
@@ -1145,7 +1154,7 @@ static uint32_t ov_sv_chain(const OvWalk *w, const Expr *x, uint8_t *out) {
                 sub_init = NULL;
             }
         }
-        if (ov_is_sv_var(w, se)) {
+        if (ov_is_sv_recv(w, se)) {
             /* (not past a hoisted receiver the read does not read) */
             if (sub_b) return 0;
             for (uint32_t i = 0; i < n; i++) out[i] = rev[n - 1 - i];
@@ -2339,7 +2348,7 @@ static bool ov_ok(OvWalk *w, const Expr *x, bool value_free) {
                 }
                 break;
             }
-            if (ov_is_sv_var(w, x->as.get_field_.struct_expr))
+            if (ov_is_sv_recv(w, x->as.get_field_.struct_expr))
                 /* The container field is the handle; any other field is a
                  * value of its own. */
                 return x->as.get_field_.field_idx != w->sfield || value_free;
@@ -28748,6 +28757,96 @@ Expr *elab_hoist_closure_sum_scrutinee(Elab *e, Expr *m) {
     let->as.let_.n = 1;
     let->as.let_.body = m;
     return let;
+}
+
+/* P5: a getter that reads its one struct parameter two deep or more, `(defn
+ * ys-of [o : O] : (Vec int) (.ys (.inn o)))` -- through a typed identity at
+ * the base too, `(.ys (.inn (keep-o o)))` -- is no field read of its
+ * argument the getter rules know (ov_projection_body: one field), so a call
+ * of it left the argument's other containers unowned: the callee frees
+ * nothing of a struct it is handed.  A call of it is the field chain of its
+ * argument, `(.ys (.inn X))`, which every rule reads as one (a fresh X binds
+ * out and frees the rest, an element's or a global's a view of it), so the
+ * call is stored as that chain: the callee does nothing else.  The
+ * parameter as ov_projection_body_k takes it (by value, plain fields,
+ * containers and inline parts only; or `^borrow`); every step an inline
+ * part, the leaf a container or a part holding them.  The call as it should
+ * be stored. */
+Expr *elab_owned_inline_chain_getter(Elab *e, Expr *x) {
+    if (!g_opt_owned_containers || !x || x->kind != EX_CALL || x->as.call_.fn_expr ||
+        x->as.call_.ctor || x->as.call_.n_args != 1 || !call_dispatch_is_static(x) ||
+        !x->as.call_.args[0])
+        return x;
+    if (ov_projection_body(x) || ov_part_projection_body(x)) return x;
+    const Binding *fb = x->as.call_.fn_binding;
+    if (!fb || !fb->is_global || fb->body_is_inline_c) return x;
+    const FnDef *fd = fb->source_fn_def;
+    if (!fd || !fd->body || fd->n_params != 1 || !fd->params[0]) return x;
+    const Binding *p = fd->params[0];
+    const AdtDef *pd = ov_byval_struct(&p->type);
+    if (!pd || p->type.kind != TY_ADT || p->is_mut || p->is_mut_cell || p->is_linear ||
+        !ov_cstruct_part_fields(pd, 0) || !ov_cstruct_elem(&p->type) ||
+        ov_byval_struct(&x->as.call_.args[0]->type) != pd ||
+        !type_eq(x->as.call_.args[0]->type, p->type))
+        return x;
+    const Expr *b = ov_peel(fd->body);
+    while (b && b->kind == EX_DO && b->as.do_.n == 1) b = ov_peel(b->as.do_.items[0]);
+    /* (the interpreter binds each read's call operand ahead of it, `(let
+     * [__ctlhoist_A (let [__ctlhoist_B (keep-o o)] (.inn __ctlhoist_B))]
+     * (.ys __ctlhoist_A))`: the reads, each hoisted local its init) */
+    const Expr *gf[8];
+    uint32_t n = 0;
+    const Expr *cur = b;
+    for (int guard = 0; cur && guard < 16; guard++) {
+        if (cur->kind == EX_GET_FIELD && n < 8) {
+            gf[n++] = cur;
+            cur = ov_peel(cur->as.get_field_.struct_expr);
+            continue;
+        }
+        if (elab_let_is_ctl_hoist(cur) && cur->as.let_.n == 1 && cur->as.let_.body) {
+            const Binding *hb = cur->as.let_.bindings[0].binding;
+            const Expr *hinit = cur->as.let_.bindings[0].init;
+            const Expr *hbody = ov_peel(cur->as.let_.body);
+            uint32_t n0 = n;
+            while (hbody && hbody->kind == EX_GET_FIELD && n < 8) {
+                gf[n++] = hbody;
+                hbody = ov_peel(hbody->as.get_field_.struct_expr);
+            }
+            if (n == n0 || !hbody || hbody->kind != EX_VAR || hbody->as.var.binding != hb)
+                return x;
+            cur = ov_peel(hinit);
+            continue;
+        }
+        break;
+    }
+    if (n < 2 || !cur) return x;
+    cur = ov_peel_identity(cur);
+    if (!cur || cur->kind != EX_VAR || cur->as.var.binding != p) return x;
+    if (!type_eq(gf[0]->type, x->type)) return x;
+    /* every step an inline part of the struct before it */
+    for (uint32_t i = n; i-- > 1;) {
+        const AdtDef *sd = ov_byval_struct(&gf[i]->as.get_field_.struct_expr->type);
+        const AdtDef *rd = ov_byval_struct(&gf[i]->type);
+        uint32_t fi = gf[i]->as.get_field_.field_idx;
+        if (!sd || !rd || ov_field_boxed(sd, fi) || ov_field_part(sd, fi, 1) != rd) return x;
+    }
+    const AdtDef *ld = ov_byval_struct(&gf[0]->type);
+    if (!ov_is_container(&gf[0]->type) &&
+        !(ld && (ov_struct_has_container(&gf[0]->type) || ov_def_has_nested_container(ld))))
+        return x;
+    if (ld) {
+        const AdtDef *sd = ov_byval_struct(&gf[0]->as.get_field_.struct_expr->type);
+        uint32_t fi = gf[0]->as.get_field_.field_idx;
+        if (!sd || ov_field_boxed(sd, fi) || ov_field_part(sd, fi, 1) != ld) return x;
+    }
+    Expr *base = x->as.call_.args[0];
+    for (uint32_t i = n; i-- > 0;) {
+        Expr *g = expr_new(e->arena, EX_GET_FIELD, gf[i]->type, x->span);
+        g->as.get_field_ = gf[i]->as.get_field_;
+        g->as.get_field_.struct_expr = base;
+        base = g;
+    }
+    return base;
 }
 
 /* The part reads elab_owned_hoist_fresh_field_src bound out, most recent

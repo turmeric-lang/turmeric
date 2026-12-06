@@ -2632,6 +2632,7 @@ uint32_t elab_binding_mention_count(const Expr *x, const Binding *b);
 Expr *elab_bind_closure_sum_struct_temp(Elab *e, Expr *gf);
 Expr *elab_bind_rc_struct_temp(Elab *e, Expr *gf);
 Expr *elab_hoist_localowned_scrutinee(Elab *e, Expr *m);   /* elab_forms.c */
+Expr *elab_owned_inline_chain_getter(Elab *e, Expr *x);
 Expr *elab_owned_hoist_fresh_field_src(Elab *e, Expr *x);
 bool owned_vec_elem_owns_nothing(const Type *vec_type);
 bool owned_vec_init_is_fresh(const Expr *init);

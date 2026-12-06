@@ -4219,9 +4219,18 @@ R1's own rule; any other local moved in (using it again is
        -- on both engines: the interpreter binds the read's call operand
        ahead of it, `(let [__ctlhoist_N (keep-o o)] (.tag __ctlhoist_N))`,
        which refused `(vec-push! g (tagk (mko 6)))` there (TUR-E0719) while
-       the compiled build took it. Fixtures `owned-struct-handed-on-one-arm`,
-       `owned-part-leaf-read-value-effect-unit`, `owned-getter-through-identity`
-       (leak-checked). Found on the way, a
+       the compiled build took it. A getter reading two deep, `(defn ys-of
+       [o : O] (.ys (.inn o)))`, through an identity at the base or not, is
+       stored at each call as that chain of its argument, `(.ys (.inn X))`
+       (`elab_owned_inline_chain_getter`): a fresh argument's other
+       containers are freed (it leaked them), a global's or an element's is
+       a view, and `(vec-push! xs (ys-of (mko 4)))` is no longer refused
+       (TUR-E0719). A function that only reads its parameter through an
+       identity, `(vec-len (.tag (keep-o o)))`, lends it
+       (`ov_is_sv_recv`), so the caller frees the argument. Fixtures
+       `owned-struct-handed-on-one-arm`,
+       `owned-part-leaf-read-value-effect-unit`, `owned-getter-through-identity`,
+       `owned-getter-two-deep` (leak-checked). Found on the way, a
        base leak: in an effect unit a function whose tail builds a struct
        over a fresh sum, `(G (ok k) 7)`, leaked the sum's box -- the tail
        `let` the operand hoist makes is emitted inline and never handed the

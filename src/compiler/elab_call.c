@@ -6149,8 +6149,11 @@ Expr *elab_call(Elab *e, Form *call) {
     if (g_opt_owned_containers && r) r = elab_owned_hoist_fresh_args(e, r);
     /* ...and a getter of a struct built fresh there binds the struct, so its
      * scope frees what the getter does not hand out. */
-    if (g_opt_owned_containers && r && r->kind == EX_CALL)
+    if (g_opt_owned_containers && r && r->kind == EX_CALL) {
+        /* (a getter reading two deep is that chain of its argument) */
+        r = elab_owned_inline_chain_getter(e, r);
         r = elab_owned_hoist_fresh_field_src(e, r);
+    }
     if (fn_nl && r) r = elab_call_wrap_fnfield_args(e, r, fn_lbs, fn_nl);
     if (cs_nl && r) {
         Expr *body = expr_new(e->arena, EX_DO, r->type, r->span);
