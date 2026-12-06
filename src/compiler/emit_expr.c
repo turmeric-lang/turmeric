@@ -146,6 +146,13 @@ static void emit_share_glue_fn(Buf *out, const Symbol *env_name,
         const Binding *cap = closure->captures[i];
         if (!cap || cap->is_global || !cap->cell_owned_by_share) continue;
         char *field = raw_name_for_binding(cap);
+        Buf x; buf_init(&x);
+        buf_printf(&x, "((struct %s *)__p)->%s", env_name->name, field);
+        buf_putc(&x, '\0');
+        char *bf = emit_mut_cell_box_free(NULL, cap, x.data);
+        if (bf) buf_printf(out, "    %s;\n", bf);
+        free(bf);
+        buf_free(&x);
         buf_printf(out, "    %s((void *)(intptr_t)(((struct %s *)__p)->%s));\n",
                    regions_enabled() ? "tur_region_free" : "free", env_name->name, field);
         free(field);
@@ -3591,6 +3598,16 @@ static bool mut_cell_escapes(const Expr *x, const Binding *cell, int depth) {
         case EX_WHILE:
             return mut_cell_escapes(x->as.while_.cond, cell, depth + 1) ||
                    mut_cell_escapes(x->as.while_.body, cell, depth + 1);
+        case EX_MATCH:
+            /* aggregate-mut-captured-by-lambda-copied-compiled: a match on the
+             * alias, `(match o (Some x) ..)`, reads `(.v cell)`; its binders
+             * take parts of the value, never the cell. */
+            if (mut_cell_escapes(x->as.match_.scrutinee, cell, depth + 1)) return true;
+            for (uint32_t ai = 0; ai < x->as.match_.n_arms; ai++)
+                if (mut_cell_escapes(x->as.match_.arms[ai].guard, cell, depth + 1) ||
+                    mut_cell_escapes(x->as.match_.arms[ai].body, cell, depth + 1))
+                    return true;
+            return false;
         case EX_SET:
             if (x->as.set_.target == cell) return true;
             return mut_cell_escapes(x->as.set_.value, cell, depth + 1);
@@ -6668,6 +6685,9 @@ void let_binding_push_scope_frees(EmitCtx *ctx, const Expr *e, uint32_t i,
     buf_free(&st);
     if (let_binding_mut_cell_freeable(ctx, e, i)) {
         Buf c; buf_init(&c);
+        char *bf = emit_mut_cell_box_free(ctx, b, bn);
+        if (bf) buf_printf(&c, "%s, ", bf);
+        free(bf);
         buf_printf(&c, "%s((void *)(intptr_t)(%s))",
                    regions_enabled() ? "tur_region_free" : "free", bn);
         buf_putc(&c, '\0');
@@ -6823,6 +6843,7 @@ static char *emit_let_value(EmitCtx *ctx, Buf *body, const Expr *e) {
     uint32_t n_locown = 0;
     /* mut-cell-is-never-freed: C names of `^mut` cells dead at scope exit. */
     char **cell_free_names = NULL;
+    const Binding **cell_free_bindings = NULL;
     uint32_t n_cell_free = 0;
     /* any-struct-box-leak-per-widen: collected UNGUARDED, unlike its neighbours.
      * They are trailing-only frees, so a body with an early exit gets none and
@@ -6884,6 +6905,9 @@ static char *emit_let_value(EmitCtx *ctx, Buf *body, const Expr *e) {
             if (!let_binding_mut_cell_freeable(ctx, e, i)) continue;
             cell_free_names = (char **)realloc(cell_free_names,
                                                (n_cell_free + 1) * sizeof(char *));
+            cell_free_bindings = (const Binding **)realloc(
+                cell_free_bindings, (n_cell_free + 1) * sizeof(Binding *));
+            cell_free_bindings[n_cell_free] = e->as.let_.bindings[i].binding;
             cell_free_names[n_cell_free++] =
                 name_for_binding(ctx, e->as.let_.bindings[i].binding);
         }
@@ -7127,12 +7151,19 @@ static char *emit_let_value(EmitCtx *ctx, Buf *body, const Expr *e) {
      * tur_region_alloc_or_malloc, so the guarded free leaves region memory to
      * its generation. */
     for (uint32_t i = 0; i < n_cell_free; i++) {
+        char *bf = emit_mut_cell_box_free(ctx, cell_free_bindings[i], cell_free_names[i]);
+        if (bf) {
+            indent_buf(body, ctx->indent);
+            buf_printf(body, "%s;\n", bf);
+            free(bf);
+        }
         indent_buf(body, ctx->indent);
         buf_printf(body, "%s((void *)(intptr_t)(%s));\n",
                    regions_enabled() ? "tur_region_free" : "free",
                    cell_free_names[i]);
         free(cell_free_names[i]);
     }
+    free(cell_free_bindings);
     free(cell_free_names);
 
     /* catch-unwind-thunk-closure-leak (Part 2): release non-escaping caught
@@ -26686,6 +26717,39 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
  * own glue, a closure-owning struct through each boxed closure field.  Written
  * out inline rather than through drop_fnfields_<T>, which the module may
  * define after this env. */
+/* aggregate-mut-captured-by-lambda-copied-compiled: a `^mut` cell whose
+ * value is a wide by-value aggregate holds it as an int64 heap box
+ * (adt_field_is_wide_box) the cell owns -- every read of the alias copies the
+ * value out, and the alias's write frees the box it replaces
+ * (emit_set_field_stmt, mut_cell_write).  The text that frees the box of the
+ * cell `x`, a void expression, or NULL when the cell holds its value inline.
+ * `ctx` resolves the cell type inside a specialization (may be NULL). */
+char *emit_mut_cell_box_free(EmitCtx *ctx, const Binding *cb, const char *x) {
+    if (!cb || !cb->is_mut_cell || !x) return NULL;
+    Type ct = ctx ? emit_resolve_type(ctx, cb->type) : cb->type;
+    AdtDef *def = NULL;
+    Type args[16];
+    uint8_t n = 0;
+    if (!type_extract_adt_app(&ct, &def, args, &n) || !def || n != 1 ||
+        def->n_ctors != 1 || !def->ctors[0] || def->ctors[0]->n_fields != 1 ||
+        !def->ctors[0]->fields[0].full_type)
+        return NULL;
+    const CtorDef *c = def->ctors[0];
+    Type fres = substitute_adt_app_type_owned(c->fields[0].full_type, def, args);
+    bool wide = adt_field_is_wide_box(def, &fres);
+    free_struct_app_type(fres);
+    if (!wide) return NULL;
+    const char *cn = type_c_name(ct);
+    if (!cn || !strchr(cn, '*')) return NULL;
+    char *mp = adt_field_member_path(def, c, 0);
+    Buf b; buf_init(&b);
+    buf_printf(&b, "((%s) ? free((void *)(intptr_t)(((%s)(intptr_t)(%s))->%s)) : (void)0)",
+               x, cn, x, mp);
+    buf_putc(&b, '\0');
+    free(mp);
+    return b.data;
+}
+
 void emit_owned_capture_release(Buf *out, const Binding *cap) {
     char *cf = raw_name_for_binding(cap);
     if (cap->owned_env_container) {
@@ -26701,6 +26765,13 @@ void emit_owned_capture_release(Buf *out, const Binding *cap) {
         }
     } else if (cap->is_mut_cell) {
         /* The cell box, released as a `let` releases one it owns. */
+        Buf x; buf_init(&x);
+        buf_printf(&x, "__e->%s", cf);
+        buf_putc(&x, '\0');
+        char *bf = emit_mut_cell_box_free(NULL, cap, x.data);
+        if (bf) buf_printf(out, "    %s;\n", bf);
+        free(bf);
+        buf_free(&x);
         buf_printf(out, "    if (__e->%s) %s((void *)(intptr_t)(__e->%s));\n",
                    cf, regions_enabled() ? "tur_region_free" : "free", cf);
     } else if (cap->type.kind == TY_FN) {

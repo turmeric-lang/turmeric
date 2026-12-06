@@ -1,0 +1,32 @@
+;; aggregate-mut-captured-by-lambda-copied-compiled: a `^mut` struct, sum or
+;; Option a lambda captures lives in a shared cell, and nothing of it leaks.
+;; A struct wider than a word rides a box in the cell: the cell's `set!`
+;; frees the box it replaces, and the cell's scope-exit free (or the env of
+;; the lambda that owns the cell) frees the last.  Leak-checked.
+
+(defstruct P [x : int y : int])
+(defstruct Q [z : int])
+(defdata Shape (Circle int) (Sq int int))
+
+(defn main [] : int
+  (let [^mut p (P 1 2) f (fn [] : int (.x p))]
+    (set! p (P 5 6))
+    (set! p (P 7 8))
+    (println (f)))                                        ; 7
+  (let [^mut p (P 1 2) f (fn [] : int (.x p))]
+    (set! (.x p) 5)
+    (println (f)))                                        ; 5
+  (let [^mut q (Q 1) g (fn [] : int (.z q))]
+    (set! q (Q 6))
+    (println (g)))                                        ; 6
+  (let [^mut o (Some 1) f (fn [] : int (match o (Some x) x (None) 0))]
+    (set! o (Some 7))
+    (println (f)))                                        ; 7
+  (let [^mut s (Circle 1) f (fn [] : int (match s (Circle r) r (Sq a b) (+ a b)))]
+    (set! s (Sq 4 5))
+    (println (f)))                                        ; 9
+  (let [^mut p (P 0 0) bump (fn [] : nil (set! p (P (+ (.x p) 1) (.y p))))]
+    (bump)
+    (bump)
+    (println (.x p)))                                     ; 2
+  0)

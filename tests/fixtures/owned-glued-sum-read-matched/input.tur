@@ -3,9 +3,7 @@
 ;; of a container -- only lends the read: each binder copies its struct out
 ;; of the payload box, so the arms keep nothing the container owns.  Before,
 ;; the match took its scrutinee as a keep and refused it (TUR-E0720), read
-;; directly or bound by `let` first.  (A MutableMap of them is left out:
-;; `--interpret` reads a MutableMap's sum value back wrong,
-;; docs/reported/mutmap-any-value-tag-lost-in-interpreter.md.)
+;; directly or bound by `let` first.
 (defstruct Pos [x : int y : int])
 
 (defn px [o : (Option Pos)] : int

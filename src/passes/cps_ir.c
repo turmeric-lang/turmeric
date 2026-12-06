@@ -2830,6 +2830,14 @@ static bool safe_to_delegate(CpsB *b, const Expr *e) {
             return true;
         case EX_SET:
             return safe_to_delegate(b, e->as.set_.value);
+        /* aggregate-mut-captured-by-lambda-copied-compiled: a field write --
+         * above all a cell-promoted `^mut` local's `set!`, which elab_set
+         * rewrites to a write of the cell's field.  The cell is a heap
+         * pointer the frame copy shares, so the direct emitter's store is
+         * seen by every reader across a perform. */
+        case EX_SET_FIELD:
+            return safe_to_delegate(b, e->as.set_field_.receiver)
+                && safe_to_delegate(b, e->as.set_field_.value);
         case EX_CAST:
             return safe_to_delegate(b, e->as.cast_.expr);
         case EX_DEREF:
@@ -5852,14 +5860,25 @@ static Expr *cvar_expr(CpsB *b, CVar *y, const Type *ty, Span sp) {
  * set! with its value replaced, or NULL when even that is not delegatable
  * (the caller evicts as before).  `*v` receives the binder to bind. */
 static Expr *set_value_hoisted(CpsB *b, Expr *e, CVar *v) {
-    Expr *val = e->as.set_.value;
+    /* A field write (EX_SET_FIELD, a cell-promoted `^mut`'s `set!`) hoists
+     * its value the same way; its receiver must already be control-free. */
+    bool field = e->kind == EX_SET_FIELD;
+    Expr *val = field ? e->as.set_field_.value : e->as.set_.value;
     if (!val || is_atomic(ascribe_peel(val))) return NULL;
+    if (field && !safe_to_delegate(b, e->as.set_field_.receiver)) return NULL;
     *v = fresh_cvar(b, &val->type);
     Expr *ns = arena_alloc(b->a, sizeof(Expr));
     *ns = *e;
-    ns->as.set_.value = cvar_expr(b, v, &val->type, val->span);
+    Expr *nv = cvar_expr(b, v, &val->type, val->span);
+    if (field) ns->as.set_field_.value = nv;
+    else       ns->as.set_.value = nv;
     if (!safe_to_delegate(b, ns)) return NULL;
     return ns;
+}
+
+/* The value a set_value_hoisted rewrite binds first. */
+static Expr *set_hoisted_value(Expr *e) {
+    return e->kind == EX_SET_FIELD ? e->as.set_field_.value : e->as.set_.value;
 }
 
 /* await-parks-only-to-the-nearest-c-frame: a call through a forall param with
@@ -6793,6 +6812,18 @@ static CTerm *cps_tail(CpsB *b, Expr *e, CKont kont) {
                 ac->as.appcont.kont = kont; ac->as.appcont.v = atom_cvar(x);
                 return cps_bind_cast(b, e, x, ac);
             }
+            /* A field write whose value performs: bind the value first, as
+             * EX_SET's arm does (set_value_hoisted). */
+            if (e->kind == EX_SET_FIELD) {
+                CVar v;
+                Expr *ns = set_value_hoisted(b, e, &v);
+                if (ns) {
+                    CVar x = fresh_cvar(b, &e->type);
+                    CTerm *ac = new_term(b, CT_APPCONT);
+                    ac->as.appcont.kont = kont; ac->as.appcont.v = atom_cvar(x);
+                    return cps_bind(b, set_hoisted_value(e), v, build_letraw(b, ns, x, ac));
+                }
+            }
             return unsupported_form(b, e);
         }
     }
@@ -7316,6 +7347,12 @@ static CTerm *cps_bind(CpsB *b, Expr *e, CVar x, CTerm *rest) {
                 return cps_bind_reinterp(b, e, x, rest);
             if (e->kind == EX_CAST && e->as.cast_.expr)
                 return cps_bind_cast(b, e, x, rest);
+            if (e->kind == EX_SET_FIELD) {
+                CVar v;
+                Expr *ns = set_value_hoisted(b, e, &v);
+                if (ns)
+                    return cps_bind(b, set_hoisted_value(e), v, build_letraw(b, ns, x, rest));
+            }
             return unsupported_form(b, e);
         }
     }

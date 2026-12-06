@@ -1,0 +1,100 @@
+;; aggregate-mut-captured-by-lambda-copied-compiled: a lambda that captures a
+;; `^mut` local of an aggregate type reads the local's CURRENT value on every
+;; engine.  The compiled path copied the value into the lambda's env when the
+;; lambda was made, so it answered with the value the local had then (`tur
+;; --interpret` shares the binding and answered right).  The local now moves
+;; into a shared `TurMutCell`, as a number's already did, for a container
+;; (Vec, Map, Set, MutableMap), a plain struct, a plain sum and an Option of
+;; either.  A struct wider than a word rides a box in the cell, which the
+;; cell's own `set!` frees as it writes the next one.
+;;
+;; Also covers the base bug the cell's write exposed: a `set!` of a `^heap`
+;; generic struct's type-parameter field to a wide struct stored the struct
+;; where the box word goes (a C type error).
+
+(defstruct P [x : int y : int])
+(defstruct Q [z : int])
+(defstruct Box [xs : (Vec int)])
+(defstruct ^heap Holder [A] (v A))
+(defdata Shape (Circle int) (Sq int int))
+
+(defn take-it [x : (Vec int)] : int (vec-len x))
+
+;; a returned lambda over a cell
+(defn mk-vec [] : (fn [] int)
+  (let [^mut v (vec-of 1) f (fn [] : int (vec-len v))]
+    (set! v (vec-of 1 2))
+    f))
+
+(defn mk-p [] : (fn [] int)
+  (let [^mut p (P 1 2) f (fn [] : int (+ (.x p) (.y p)))]
+    (set! p (P 10 20))
+    f))
+
+(defn main [] : int
+  ;; containers
+  (let [^mut v (vec-of 1 2) f (fn [] : int (vec-len v))]
+    (set! v (vec-of 1 2 3))
+    (println (f)))                                        ; 3
+  (let [^mut v (vec-of 1) add (fn [] : void (set! v (vec-of 1 2 3)))]
+    (add)
+    (println (vec-len v)))                                ; 3
+  (let [^mut v (vec-of 1) add (fn [] : void (vec-push! v 7))]
+    (add)
+    (set! v (vec-of 4 5 6 7 8))
+    (add)
+    (println (vec-len v)))                                ; 6
+  (let [^mut v (vec-of 1) f (fn [] : (Vec int) v)]
+    (set! v (vec-of 1 2))
+    (let [w (f)] (println (vec-len w)))                   ; 2
+    (println (vec-len v)))                                ; 2
+  (let [^mut v (vec-of 1) f (fn [] : int (take-it v))]
+    (set! v (vec-of 1 2))
+    (println (f))                                         ; 2
+    (println (vec-len v)))                                ; 2
+  (let [^mut v (vec-of 1) f (fn [] : int (vec-len v))]
+    (set! v (vec-of 1 2 3))
+    (let [b (Box v)] (println (vec-len (.xs b))))         ; 3
+    (println (f)))                                        ; 3
+  (let [g (mk-vec)] (println (g)))                        ; 2
+  ;; plain structs, a loop of set!s, a lambda that set!s
+  (let [^mut p (P 1 2) f (fn [] : int (.x p))]
+    (set! p (P 5 6))
+    (println (f)))                                        ; 5
+  (let [^mut p (P 0 0) f (fn [] : int (.x p))]
+    (let [^mut i 0]
+      (while (< i 5)
+        (set! p (P (+ (.x p) i) i))
+        (set! i (+ i 1))))
+    (println (f)))                                        ; 10
+  (let [g (mk-p)] (println (g)))                          ; 30
+  (let [^mut q (P 1 1) bump (fn [] : nil (set! q (P (+ (.x q) 1) (.y q))))]
+    (bump)
+    (bump)
+    (println (.x q)))                                     ; 3
+  ;; field writes through the local
+  (let [^mut p (P 1 2) f (fn [] : int (.x p))]
+    (set! (.x p) 5)
+    (println (f))                                         ; 5
+    (println (.x p)))                                     ; 5
+  (let [^mut q (Q 1) g (fn [] : int (.z q))]
+    (set! (.z q) 6)
+    (println (g)))                                        ; 6
+  (let [^mut p (P 1 2) h (fn [] : nil (set! (.y p) 9))]
+    (h)
+    (println (.y p)))                                     ; 9
+  ;; sums
+  (let [^mut o (Some 1) f (fn [] : int (match o (Some x) x (None) 0))]
+    (set! o (Some 7))
+    (println (f)))                                        ; 7
+  (let [^mut o (Some (P 1 2)) f (fn [] : int (match o (Some p) (.x p) (None) 0))]
+    (set! o (Some (P 8 9)))
+    (println (f)))                                        ; 8
+  (let [^mut s (Circle 1) f (fn [] : int (match s (Circle r) r (Sq a b) (+ a b)))]
+    (set! s (Sq 4 5))
+    (println (f)))                                        ; 9
+  ;; the base bug: a wide struct written into a ^heap generic field
+  (let [c (Holder (P 1 2))]
+    (set! (.v c) (P 5 6))
+    (println (.x (.v c))))                                ; 5
+  0)

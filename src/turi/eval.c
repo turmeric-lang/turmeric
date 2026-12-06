@@ -9742,8 +9742,49 @@ static bool poly_wrap_dict_clone_value(TuriEnv *env, EvalFrame *frame,
     return true;
 }
 
+/* The struct a `(set! (.f recv) v)` writes, from the receiver's value.  A
+ * mutable borrow is represented as a TURI_REF to the slot holding the
+ * struct; an rc<Struct> stores the struct in the __rc payload (field[1]).
+ * Sets *out and returns nil, or leaves *out NULL and returns the error. */
+static TuriValue set_field_target(const Expr *e, TuriValue recv, TuriStruct **out) {
+    *out = NULL;
+    if (recv.tag == TURI_REF && recv.as_ref)
+        recv = *(TuriValue *)recv.as_ref;
+    if (recv.tag != TURI_STRUCT || !recv.as_struct)
+        return turi_errorf("eval: set-field on non-struct (tag %d)", recv.tag);
+    TuriStruct *s = recv.as_struct;
+    if (e->as.set_field_.receiver_is_rc &&
+        s->name && strcmp(s->name, "__rc") == 0 && s->n_fields >= 2 &&
+        s->fields[1].tag == TURI_STRUCT && s->fields[1].as_struct)
+        s = s->fields[1].as_struct;
+    uint32_t idx = e->as.set_field_.field_idx;
+    if (idx >= s->n_fields)
+        return turi_errorf("eval: set-field index %u out of bounds (%u fields)",
+                           idx, s->n_fields);
+    *out = s;
+    return turi_nil();
+}
+
+/* aggregate-mut-captured-by-lambda-copied-compiled: a field write the driver
+ * may descend as a unary form over its VALUE, reading the receiver after the
+ * value has run.  Only when that order cannot be told apart from the
+ * receiver-first order eval_expr_impl keeps: the receiver is a variable no
+ * `set!` can rebind -- not `^mut`, or the hidden cell of a cell-promoted
+ * `^mut` local, whose own `set!` is this write (mut_cell_write).  A
+ * multi-shot `(set! p (P (perform (Tick)) 3))` over a captured `^mut p` is
+ * that write, and without it the handler fell to the one-shot fiber. */
+static bool set_field_ws_ok(const Expr *e) {
+    const Expr *r = e->as.set_field_.receiver;
+    if (!r || r->kind != EX_VAR || !r->as.var.binding) return false;
+    return e->as.set_field_.mut_cell_write || !r->as.var.binding->is_mut;
+}
+
 static bool unary_operand(const Expr *e, const Expr **operand) {
     switch (e->kind) {
+    case EX_SET_FIELD:
+        if (!set_field_ws_ok(e)) return false;
+        *operand = e->as.set_field_.value;
+        return true;
     case EX_CAST:         *operand = e->as.cast_.expr;          return true;
     case EX_REINTERPRET:  *operand = e->as.reinterpret_.expr;   return true;
     case EX_ASCRIBE:      *operand = e->as.ascribe_.inner;      return true;
@@ -10163,6 +10204,15 @@ static TuriValue eval_unary_post(TuriEnv *env, EvalFrame *frame,
             turi_env_set(env, name, v);
         return turi_nil();
     }
+    case EX_SET_FIELD: {   /* set_field_ws_ok: the receiver is a plain variable */
+        TuriValue recv = eval_expr(env, frame, e->as.set_field_.receiver);
+        if (turi_is_error(recv) || env_signaled(env)) return recv;
+        TuriStruct *s = NULL;
+        TuriValue bad = set_field_target(e, recv, &s);
+        if (!s) return bad;
+        s->fields[e->as.set_field_.field_idx] = v;
+        return turi_nil();
+    }
     /* interp-collection-handles-report-as-int: the LIVE widen site.  The driver
      * descends an EX_UNION_INJECT through unary_operand and finishes here, so
      * the `default` below -- "transparent shims" -- was exactly what made
@@ -10230,6 +10280,8 @@ static bool ws_has_perform(const Expr *e) {
             if (ws_has_perform(e->as.make_struct_.field_values[i])) return true;
         return false;
     case EX_SET:        return ws_has_perform(e->as.set_.value);
+    case EX_SET_FIELD:  return ws_has_perform(e->as.set_field_.receiver)
+                            || ws_has_perform(e->as.set_field_.value);
     case EX_RETURN:     return ws_has_perform(e->as.return_.value);
     case EX_GET_FIELD:  return ws_has_perform(e->as.get_field_.struct_expr);
     /* The remaining unary_operand forms: their post-step (eval_unary_post)
@@ -10634,6 +10686,10 @@ static bool ws_capturable_rec(TuriEnv *env, EvalFrame *frame, const Expr *e, int
      * -- `(set! acc (+ acc (resume k i)))`, the natural accumulator, silently
      * downgraded its handler to the single-shot fiber. */
     case EX_SET:        return ws_capturable(env, frame, e->as.set_.value, depth);
+    case EX_SET_FIELD:
+        if (set_field_ws_ok(e))
+            return ws_capturable(env, frame, e->as.set_field_.value, depth);
+        return !ws_has_perform(e);
     case EX_RETURN:     return ws_capturable(env, frame, e->as.return_.value, depth);
     case EX_GET_FIELD:  return ws_capturable(env, frame, e->as.get_field_.struct_expr, depth);
     case EX_CAST:         return ws_capturable(env, frame, e->as.cast_.expr, depth);
@@ -15058,25 +15114,12 @@ static TuriValue eval_expr_impl(TuriEnv *env, EvalFrame *frame, const Expr *e) {
     case EX_SET_FIELD: {
         TuriValue recv = eval_expr(env, frame, e->as.set_field_.receiver);
         if (turi_is_error(recv) || env_signaled(env)) return recv;
-        /* Resolve the underlying struct.  A mutable borrow is represented as a
-         * TURI_REF to the slot holding the struct; an rc<Struct> stores the
-         * struct in the __rc payload (field[1]). */
-        if (recv.tag == TURI_REF && recv.as_ref)
-            recv = *(TuriValue *)recv.as_ref;
-        if (recv.tag != TURI_STRUCT || !recv.as_struct)
-            return turi_errorf("eval: set-field on non-struct (tag %d)", recv.tag);
-        TuriStruct *s = recv.as_struct;
-        if (e->as.set_field_.receiver_is_rc &&
-            s->name && strcmp(s->name, "__rc") == 0 && s->n_fields >= 2 &&
-            s->fields[1].tag == TURI_STRUCT && s->fields[1].as_struct)
-            s = s->fields[1].as_struct;
-        uint32_t idx = e->as.set_field_.field_idx;
-        if (idx >= s->n_fields)
-            return turi_errorf("eval: set-field index %u out of bounds (%u fields)",
-                               idx, s->n_fields);
+        TuriStruct *s = NULL;
+        TuriValue bad = set_field_target(e, recv, &s);
+        if (!s) return bad;
         TuriValue v = eval_expr(env, frame, e->as.set_field_.value);
         if (turi_is_error(v) || env_signaled(env)) return v;
-        s->fields[idx] = v;
+        s->fields[e->as.set_field_.field_idx] = v;
         return turi_nil();
     }
 

@@ -1327,6 +1327,7 @@ bool closure_capture_can_be_owned(const Expr *let, uint32_t idx, const Expr *lam
 bool closure_cell_capture_can_be_owned(const Expr *lam, const Binding *cell);
 /* ...and the env drop glue's release of such a capture (emit_expr.c). */
 void emit_owned_capture_release(Buf *out, const Binding *cap);
+char *emit_mut_cell_box_free(EmitCtx *ctx, const Binding *cb, const char *x);
 /* cloneable-cont-escaped-chain-leaks (emit_cps_ir.c): a fresh cloneable
  * continuation nothing else frees, and a let binding that owns one. */
 bool emit_ccont_fresh_source(const Expr *x);

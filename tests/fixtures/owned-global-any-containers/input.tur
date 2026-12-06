@@ -6,8 +6,6 @@
 ;; element boxes -- and a local is dropped at scope exit.  Before, the
 ;; `set!` of `tbl` was TUR-E0722 (`r7rs-threads-stress`'s shared map).
 ;; Leak-checked.  7.1 rather than 7.0: a truncating path would print 7.
-;; The MutableMap holds ints: the interpreter reads a float back out of one
-;; as an int (mutmap-any-value-tag-lost-in-interpreter).
 
 (defn dyn [x : any] : any x)
 
@@ -40,8 +38,8 @@
   (set! xs (vec-new))
   (vec-push! xs (dyn 1.25))
   (println (cast (vec-get xs 0) float))
-  (mutmap-set! mm (hash 1) 1 (dyn 37))
-  (println (cast (mutmap-get mm (hash 1) 1) int))
+  (mutmap-set! mm (hash 1) 1 (dyn 3.75))
+  (println (cast (mutmap-get mm (hash 1) 1) float))
   (set! mm (mutmap-new))
   (mutmap-set! mm (hash 2) 2 (dyn 6))
   (println (mutmap-len mm))

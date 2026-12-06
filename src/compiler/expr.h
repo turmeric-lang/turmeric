@@ -2665,7 +2665,12 @@ struct Expr {
          * through the rc-block's value pointer.
          * CONV-S1 seam 4: the receiver is a single-variant record ADT;
          * adt_def/adt_ctor drive the ADT member path. */
-        struct { Expr *receiver; Expr *value; uint32_t field_idx; bool receiver_is_rc; const struct AdtDef *adt_def; const struct CtorDef *adt_ctor; } set_field_;
+        struct { Expr *receiver; Expr *value; uint32_t field_idx; bool receiver_is_rc; const struct AdtDef *adt_def; const struct CtorDef *adt_ctor;
+                  /* aggregate-mut-captured-by-lambda-copied-compiled: the
+                   * write of a `^mut` cell's alias (elab_set); the cell owns
+                   * a wide value's box, so the write frees the one it
+                   * replaces. */
+                  bool mut_cell_write; } set_field_;
 
         struct { Expr **items; uint32_t n; }                               program;
 

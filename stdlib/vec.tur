@@ -1034,7 +1034,7 @@
 ;;; tur-owned-place-state -- internal (P7): what a container place does with the one a set! replaced: 0 keep, 1 free now, 2 park.
 (defn tur-owned-place-state [id : int] : int (tur-owned-place-op 4 id 0))
 ;;; tur-owned-place-park -- internal (P7): park a thunk that frees a replaced container until the place's count is zero.
-(defn tur-owned-place-park [A] [id : int thunk : A] : nil
+(defn tur-owned-place-park [A] [id : int ^unique thunk : A] : nil
   ```c
   (void)__TUR_CNAME_tur-owned-place-op__(5, id, (int64_t)(intptr_t)thunk);
   ```)

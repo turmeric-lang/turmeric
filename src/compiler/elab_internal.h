@@ -2606,6 +2606,7 @@ struct TypeClassInstance *elab_sole_owner_drop_inst(Elab *e, const Type *t);
 Expr *elab_body_under_scope_drops(Elab *e, Expr *body, Span span);
 /* owned-containers-plan (elab_owned.c), --enable=owned-containers. */
 bool owned_vec_type(const Type *t);
+bool owned_container_type(const Type *t);
 int64_t elab_owned_value_desc(const Type *t);
 Expr *elab_owned_hoist_fresh_args(Elab *e, Expr *call);
 bool elab_owned_view_arg_hoist(Elab *e, Expr *init, struct LetBinding *out);

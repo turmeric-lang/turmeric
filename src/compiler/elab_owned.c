@@ -134,6 +134,11 @@ static bool ov_is_container(const Type *t) {
     return ov_container_kind(t, NULL, NULL) != OC_NONE;
 }
 
+/* A stdlib Vec, Set, Map or MutableMap -- one handle word. */
+bool owned_container_type(const Type *t) {
+    return ov_is_container(t);
+}
+
 static bool ov_drop_eligible(const Type *t, OvKind *kind, bool *closures);
 static bool ov_owning_elem_type(const Type *t);
 
@@ -7161,6 +7166,19 @@ static const char *ov_own_arg_refusal(const Expr *a, Span at) {
         /* P7: `(. (vec-get rows i) items)`, a container field of a read. */
         if (ov_borrow_value(a))
             return "it is held by another container's element, which that container owns";
+        /* aggregate-mut-captured-by-lambda-copied-compiled: a read of a
+         * captured `^mut` local, which lives in a cell the local still owns
+         * -- `(fn [] (vec-push! outer v))` with `^mut v`. */
+        {
+            const Expr *pa = ov_peel(a);
+            const Expr *se = pa && pa->kind == EX_GET_FIELD
+                                 ? ov_peel(pa->as.get_field_.struct_expr) : NULL;
+            if (se && se->kind == EX_VAR && se->as.var.binding &&
+                se->as.var.binding->is_mut_cell)
+                return "it is a `^mut` local a lambda captures, which the local still "
+                       "owns, and each call of the lambda would hand over the same "
+                       "value";
+        }
         return "it is not a container known to be fresh (a constructor such as "
                "vec-new, or a function that returns a new one)";
     }

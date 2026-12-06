@@ -225,6 +225,7 @@ void emit_set_field_stmt(EmitCtx *ctx, Buf *body, const Expr *e) {
         const CtorDef *ctor = e->as.set_field_.adt_ctor;
         char *mp = adt_field_member_path(adt, ctor, fi);
         Buf lhs; buf_init(&lhs);
+        bool free_old_box = false;
         Type recv_rty = emit_resolve_type(ctx, e->as.set_field_.receiver->type);
         const char *recv_cn = type_c_name(recv_rty);
         bool recv_is_ptr = recv_cn && strchr(recv_cn, '*') != NULL;
@@ -234,6 +235,48 @@ void emit_set_field_stmt(EmitCtx *ctx, Buf *body, const Expr *e) {
                        madt, rv, mp);
             free(madt);
         } else if (type_is_heap_adt(recv_rty)) {
+            /* heap-generic-field-set-of-wide-value-not-boxed: a parametric
+             * `:heap` record's type-parameter field instantiated at a wide
+             * by-value aggregate is stored as an int64 heap box (the
+             * constructor's wide_box), so a write boxes the value as the
+             * constructor does -- `(set! (.v c) (P 5 6))` on a `(Cell P)`
+             * assigned the aggregate straight into the word, which is not C.
+             * The box it replaces is freed only for a `^mut` cell's own
+             * write (mut_cell_write): every read of the cell's alias copies
+             * the value out of the box, so nothing else holds it.  Any other
+             * receiver keeps its old box (a leak, never a dangling word). */
+            {
+                AdtDef *hdef = NULL;
+                Type hargs[16];
+                uint8_t hn = 0;
+                const CtorField *hf = &ctor->fields[fi];
+                if (hf->full_type && type_extract_adt_app(&recv_rty, &hdef, hargs, &hn) &&
+                    hdef && hn > 0) {
+                    Type fres = substitute_adt_app_type_owned(hf->full_type, hdef, hargs);
+                    if (adt_field_is_wide_box(hdef, &fres)) {
+                        const char *bcn = type_c_name(emit_resolve_type(ctx, fres));
+                        char *box = fresh_tmp(ctx);
+                        indent_buf(body, ctx->indent);
+                        buf_printf(body, "%s *%s = (%s *)malloc(sizeof(%s));\n",
+                                   bcn, box, bcn, bcn);
+                        indent_buf(body, ctx->indent);
+                        buf_printf(body, "if (!%s) { fprintf(stderr, \"tur: oom\\n\"); abort(); }\n", box);
+                        indent_buf(body, ctx->indent);
+                        buf_printf(body, "*%s = (%s);\n", box, vv);
+                        indent_buf(body, ctx->indent);
+                        buf_printf(body, "TUR_REGION_NOTE_WORDS(%s, sizeof(*%s));\n", box, box);
+                        free(vv);
+                        Buf vb; buf_init(&vb);
+                        buf_printf(&vb, "(int64_t)(intptr_t)%s", box);
+                        buf_putc(&vb, '\0');
+                        vv = strdup(vb.data);
+                        buf_free(&vb);
+                        free(box);
+                        free_old_box = e->as.set_field_.mut_cell_write;
+                    }
+                    free_struct_app_type(fres);
+                }
+            }
             if (recv_is_ptr)
                 buf_printf(&lhs, "(%s)->%s", rv, mp);
             else if (!recv_cn || strcmp(recv_cn, "int64_t") == 0) {
@@ -350,11 +393,22 @@ void emit_set_field_stmt(EmitCtx *ctx, Buf *body, const Expr *e) {
         const Type *sft = ctor->fields[fi].full_type;
         bool boxed_fn_field = afk == TY_FN && sft && sft->kind == TY_FN &&
                               sft->as.fn.boxed && !sft->as.fn.cfnptr;
+        char *old_box = NULL;
+        if (free_old_box) {
+            old_box = fresh_tmp(ctx);
+            indent_buf(body, ctx->indent);
+            buf_printf(body, "void *%s = (void *)(intptr_t)(%s);\n", old_box, lhs.data);
+        }
         indent_buf(body, ctx->indent);
         if (boxed_fn_field)
             buf_printf(body, "%s = (int64_t)(intptr_t)(%s);\n", lhs.data, vv);
         else
             buf_printf(body, "%s = %s;\n", lhs.data, vv);
+        if (old_box) {
+            indent_buf(body, ctx->indent);
+            buf_printf(body, "free(%s);\n", old_box);
+            free(old_box);
+        }
         /* region-lock-hardening: the receiver is a heap box or an outer
          * aggregate; either can outlive the bracket the store runs in. */
         {

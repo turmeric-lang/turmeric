@@ -52,7 +52,8 @@ directory is worse for triage than no index.
 
 | Report | Severity | One line |
 | --- | --- | --- |
-| [aggregate-mut-captured-by-lambda-copied-compiled](aggregate-mut-captured-by-lambda-copied-compiled.md) | low-medium (engines disagree, no diagnostic) | `(let [^mut v (vec-of 1 2) f (fn [] : int (vec-len v))] (set! v (vec-of 1 2 3)) (f))` is `2` compiled and under `tur jit`, `3` under `tur --interpret`: a captured `^mut` moves into a shared cell for scalars only, and an aggregate keeps the copy. Flag-independent |
+| [aggregate-mut-captured-by-lambda-copied-compiled](aggregate-mut-captured-by-lambda-copied-compiled.md) | low-medium (engines disagree, no diagnostic) | A lambda capturing a `^mut` closure, rc, or struct/sum holding one reads the value at capture time compiled (`11`), the current one under `tur --interpret` (`12`): only numbers, containers and plain structs/sums move into the shared cell. Flag-independent |
+| [owned-container-in-mut-cell-never-dropped](owned-container-in-mut-cell-never-dropped.md) | low (leak, flag-on) | `(let [^mut v (vec-of 1 2) f (fn [] : int (vec-len v))] (set! v (vec-of 1 2 3)) (f))` under `--enable=owned-containers` frees neither Vec: the owned walk does not follow a local into its `TurMutCell` (reads are `(.v cell)`, writes an EX_SET_FIELD) |
 | ~~[owned-mut-local-set-in-scope-value](../archive/owned-mut-local-set-in-scope-value.md)~~ | high (heap use after free, no diagnostic; flag only) | **RESOLVED 2026-12-05** (archived): a `^mut` container local reset by a `set!` inside the scope's value (a nested `let`, an `if` arm) was freed twice -- the scope's drop was pushed before the value ran and copied the old value. The drops are now pushed after such a value. Pinned by `owned-mut-local-set-in-scope-value` |
 
 ## Found closing owned-containers-plan P5's held-read holes (filed 2026-12-04)

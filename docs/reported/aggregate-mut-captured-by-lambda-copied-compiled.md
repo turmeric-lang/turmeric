@@ -1,45 +1,61 @@
 # aggregate-mut-captured-by-lambda-copied-compiled
 
 Severity: low-medium (a different answer on the compiled path and the
-interpreter, no diagnostic). A lambda that captures a `^mut` local of an
-aggregate type -- a container, a struct, a sum -- reads the value the local
-had when the lambda was made, compiled and under `tur jit`. Under
-`tur --interpret` it reads the local's current value.
+interpreter, no diagnostic). A lambda that captures a `^mut` local holding a
+closure or an rc handle -- directly or inside a struct or sum -- reads the
+value the local had when the lambda was made, compiled and under `tur jit`.
+Under `tur --interpret` it reads the local's current value.
+
+Narrowed 2026-12-06: a `^mut` container, plain struct or plain sum
+(`Vec`, `MutableMap`, `Map`, `Set`, a struct of numbers, `(Option int)`, a
+`defdata` of numbers or containers) now moves into the shared cell, so those
+agree on every engine (fixtures `mut-aggregate-captured-by-lambda`,
+`mut-aggregate-captured-by-lambda-effects`, `mut-struct-captured-by-lambda-freed`,
+`gen-set-captured-mut-struct`). What is left is the types below.
 
 ## Repro
 
 ```turmeric
+(defstruct H [f : (fn [int] int)])
 (defn main [] : int
-  (let [^mut v (vec-of 1 2) f (fn [] : int (vec-len v))]
-    (set! v (vec-of 1 2 3))
+  (let [^mut h (H (fn [x : int] : int (+ x 1))) f (fn [] : int ((.f h) 10))]
+    (set! h (H (fn [x : int] : int (+ x 2))))
+    (println (f)))
+  (let [^mut g (fn [x : int] : int (+ x 1)) f (fn [] : int (g 10))]
+    (set! g (fn [x : int] : int (+ x 2)))
+    (println (f)))
+  (let [^mut r (rc/of 1) f (fn [] : int (deref r))]
+    (set! r (rc/of 2))
     (println (f)))
   0)
 ```
 
-`tur run` and `tur jit` print `2`; `tur --interpret` prints `3`. A scalar
-`^mut` (`(let [^mut n 2 f (fn [] : int n)] (set! n 3) (f))`) prints `3` on
-every engine. Flag-independent; under `--enable=owned-containers` the
-compiled answer is the same and the local is not freed (it leaks, as before).
+`tur run` prints `11 11 1`; `tur --interpret` prints `12 12 2`.
+Flag-independent. A generator that `set!`s such a local is refused instead
+(`errors/gen-set-captured-mut-closure-struct`), since a gen's copy would make
+the assignment reach nothing.
 
 ## Root cause
 
-[compiled-closure-copies-a-captured-mut](../archive/compiled-closure-copies-a-captured-mut.md)
-moved a captured `^mut` into a shared `TurMutCell` for numbers, bool, cstr,
-sym and `any` only, deliberately: "An aggregate, pointer, rc or linear
-`^mut` keeps the copying behaviour -- its scope-exit ownership (auto-drop,
-drop glue) would have to move into the cell first"
-(`elab_let_mut_to_cell`, `src/compiler/elab_forms.c`). The interpreter
-shares every captured binding, so the two engines answer differently for
-the types left out.
+`elab_let_mut_to_cell` (`src/compiler/elab_forms.c`) promotes a captured
+`^mut` into a `TurMutCell` only when `cell_elem_type_ok` admits its type:
+numbers, bool, cstr, sym, `any`, the containers, and structs and sums whose
+fields are those (`cell_plain_data_type`). A closure, an rc or a ref keeps
+the copying behaviour, because its scope-exit ownership -- the closure's env
+free, the rc release -- is not yet moved onto the cell, and a `set!` through
+the cell would have to free (or release) what it replaces. The interpreter
+shares every captured binding, so the engines answer differently for these.
 
 ## Fix directions
 
-1. Cell-promote an aggregate `^mut` too, and move its scope-exit drop (and
-   under `--enable=owned-containers`, the `set!` patches that free what a
-   `set!` replaces) onto the cell's field, so the cell owns the value.
-2. Until then, refuse (or warn on) a lambda capturing an aggregate `^mut`
-   that a later `set!` reassigns, so the program cannot silently depend on
-   which engine runs it.
+1. Admit closures and rc handles to the cell: the cell's write releases what
+   it replaces (rc: `rc_release`; closure: the env free, deferred while the
+   closure may be running, as a closure global's `set!` already is), and the
+   cell's scope-exit free (and the env free of the lambda that owns the cell)
+   drops the last value.
+2. A cheaper stopgap with the same answer on both engines: promote them and
+   leak what a `set!` replaces (a leak, never a use-after-free).
+3. Or refuse a lambda capturing such a `^mut` that a later `set!` reassigns,
+   so a program cannot silently depend on which engine runs it.
 
-Found writing `owned-deep-sum-mut-local-viewed` (owned-containers-plan P5),
-whose lambda case was left out of the fixture for this reason.
+Found writing `owned-deep-sum-mut-local-viewed` (owned-containers-plan P5).

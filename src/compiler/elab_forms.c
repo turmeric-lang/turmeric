@@ -4143,6 +4143,63 @@ static bool cell_fn_mentions(Elab *e, const Form *f, const Symbol *n,
     return false;
 }
 
+/* aggregate-mut-captured-by-lambda-copied-compiled: a struct or sum of
+ * plain data -- no closure, ref, rc, weak, pointer, container or heap node
+ * anywhere inside, not recursive, no drop glue, no substructural annotation
+ * -- so nothing at scope exit releases it and a cell may hold it. */
+static bool cell_plain_data_type(const Type *t, const AdtDef **stack, int depth) {
+    if (!t || depth > 8) return false;
+    switch (t->kind) {
+        case TY_INT: case TY_INT8: case TY_INT16: case TY_INT32: case TY_INT64:
+        case TY_UINT8: case TY_UINT16: case TY_UINT32: case TY_UINT64:
+        case TY_FLOAT: case TY_FLOAT32: case TY_FLOAT64:
+        case TY_BOOL: case TY_CSTR: case TY_SYM: case TY_NIL: case TY_TYVAR:
+            return true;
+        case TY_ADT: case TY_APP: {
+            AdtDef *def = NULL;
+            Type args[16];
+            uint8_t n = 0;
+            if (t->kind == TY_ADT) def = t->as.adt_.def;
+            else if (!type_extract_adt_app(t, &def, args, &n)) return false;
+            if (!def || def->is_heap || def->is_opaque || def->needs_drop_glue ||
+                def->is_linear || def->is_affine || def->n_ctors == 0)
+                return false;
+            for (int k = 0; k < depth; k++)
+                if (stack[k] == def) return false;
+            stack[depth] = def;
+            for (uint8_t a = 0; a < n; a++)
+                if (!cell_plain_data_type(&args[a], stack, depth + 1)) return false;
+            for (uint32_t c = 0; c < def->n_ctors; c++) {
+                const CtorDef *cd = def->ctors[c];
+                if (!cd) return false;
+                for (uint32_t fi = 0; fi < cd->n_fields; fi++) {
+                    const Type *ft = cd->fields[fi].full_type;
+                    Type st;
+                    if (!ft) {
+                        /* A scalar field records only its storage kind. */
+                        st.kind = cd->fields[fi].kind;
+                        if (st.kind == TY_ADT || st.kind == TY_APP || st.kind == TY_TYVAR)
+                            return false;
+                        ft = &st;
+                    }
+                    if (!cell_plain_data_type(ft, stack, depth + 1)) return false;
+                }
+            }
+            return true;
+        }
+        default:
+            return false;
+    }
+}
+
+/* A move-only struct or sum that is move-only only by default: plain data,
+ * so a move of it frees nothing and the cell may hold it. */
+static bool cell_plain_data_unique(Type t) {
+    if (t.kind != TY_ADT && t.kind != TY_APP) return false;
+    const AdtDef *stack[9];
+    return cell_plain_data_type(&t, stack, 0);
+}
+
 static bool cell_elem_type_ok(Type t) {
     switch (t.kind) {
         case TY_INT: case TY_INT8: case TY_INT16: case TY_INT32: case TY_INT64:
@@ -4158,8 +4215,21 @@ static bool cell_elem_type_ok(Type t) {
              * inside a lambda named the outer local, undeclared there.  An
              * opaque that carries drop glue keeps the copying behaviour, like
              * every other owning type. */
-            return t.as.adt_.def && t.as.adt_.def->is_opaque &&
-                   !t.as.adt_.def->needs_drop_glue;
+            if (t.as.adt_.def && t.as.adt_.def->is_opaque &&
+                !t.as.adt_.def->needs_drop_glue)
+                return true;
+            /* aggregate-mut-captured-by-lambda-copied-compiled: a container
+             * handle (Vec, Set, Map, MutableMap) is one word too. */
+            if (owned_container_type(&t)) return true;
+            {
+                const AdtDef *stack[9];
+                return cell_plain_data_type(&t, stack, 0);
+            }
+        case TY_APP: {
+            if (owned_container_type(&t)) return true;
+            const AdtDef *stack[9];
+            return cell_plain_data_type(&t, stack, 0);
+        }
         default:
             return false;
     }
@@ -5599,7 +5669,8 @@ Expr *elab_let(Elab *e, const Form *call) {
          * rest of this let captures moves into a shared heap cell. */
         if (is_mut && !is_persistent && !is_linear_ann && !is_unique_ann &&
             !is_affine_ann && !is_relevant_ann && !is_fat_ann &&
-            !b->is_linear && !b->is_unique && !b->is_global &&
+            !b->is_linear && !b->is_global &&
+            (!b->is_unique || cell_plain_data_unique(b->type)) &&
             cell_elem_type_ok(b->type)) {
             bool captured = false;
             for (uint32_t bi = i; !captured && bi < bindings_form->as.list.len; bi++)
@@ -8594,6 +8665,7 @@ static Expr *elab_set_field(Elab *e, const Form *call, Form *target) {
      * the interpreter must keep copying its by-value arguments. */
     ((AdtDef *)adt)->field_written = true;
     Expr *out = expr_new(e->arena, EX_SET_FIELD, TYPE_NIL, call->span);
+    out->as.set_field_.mut_cell_write = false;
     out->as.set_field_.receiver = receiver;
     out->as.set_field_.value = value;
     out->as.set_field_.field_idx = fi;
@@ -8646,7 +8718,9 @@ Expr *elab_set(Elab *e, const Form *call) {
         items[1] = ftarget;
         items[2] = call->as.list.items[2];
         Form *fcall = form_list(e->arena, call->span, items, 3);
-        return elab_set_field(e, fcall, ftarget);
+        Expr *w = elab_set_field(e, fcall, ftarget);
+        if (w && w->kind == EX_SET_FIELD) w->as.set_field_.mut_cell_write = true;
+        return w;
     }
     if (!b) {
         diag_emit(DIAG_ERROR, target->span,
@@ -10077,19 +10151,22 @@ Expr *elab_gen(Elab *e, const Form *call) {
     free(caps);
     def->n_captures = n_caps;
 
-    /* The state struct holds a COPY of every captured variable.  A scalar
-     * `^mut` is already a shared cell by now (elab_let_mut_to_cell), so only
-     * a captured `^mut` of another type reaches here; assigning it would
-     * change the generator's copy and nothing else, so it is refused. */
+    /* The state struct holds a COPY of every captured variable.  A `^mut`
+     * of a type cell_elem_type_ok accepts -- a number, a container, a plain
+     * struct or sum -- is already a shared cell by now (elab_let_mut_to_cell),
+     * so only a captured `^mut` of another type (one holding a closure, an
+     * rc, a ref) reaches here; assigning it would change the generator's copy
+     * and nothing else, so it is refused. */
     for (uint32_t ci = 0; ci < n_caps; ci++) {
         const Binding *cb = def->captures[ci];
         if (cb && cb->is_mut && gen_sets_binding(body_expr, cb)) {
             diag_emit(DIAG_ERROR, call->span,
                       "gen body assigns the captured ^mut variable '%s' of type %s: "
                       "a generator keeps its own copy of what it captures, so the "
-                      "assignment would never reach the variable (only a scalar "
-                      "^mut is shared with a gen; hold the state in a struct or "
-                      "vector the gen mutates through)",
+                      "assignment would never reach the variable (a ^mut number, "
+                      "container, or plain struct or sum is shared with a gen; "
+                      "one holding a closure, an rc or a ref is not -- hold the "
+                      "state in a struct or vector the gen mutates through)",
                       cb->name ? cb->name->name : "?", type_name(cb->type));
             return NULL;
         }
