@@ -10262,33 +10262,57 @@ Expr *elab_question(Elab *e, const Form *call) {
      * layout of the old pointer-carried Result (`struct { int tag; int64_t
      * payload; } *`), so a typed value failed their `ptr<void>` argument check
      * and `?` could not be used on the type error-handling-guide documents it
-     * for.  The match is plain Turmeric, so it runs under --interpret too. */
+     * for.  The match is plain Turmeric, so it runs under --interpret too.
+     *
+     * (match e (Ok __qv) __qv (Err __qe) (return (Err __qe))), or
+     * (match e (Some __qv) __qv (None) (return (None))).  The `return` arm is
+     * TY_NEVER and joins with the other.  A `match` arm that binds the
+     * payload is also what the owned pass reads as handing it out
+     * (owned-question-payload-leaks): an `if` over `ok-val` of a `let`-bound
+     * copy left the payload to nobody. */
     {
         const char *kind = question_operand_sum(e, inner);
         if (kind) {
             bool is_res = strcmp(kind, "Result") == 0;
-            /* (if (err? q) (return (Err (err-val q))) (ok-val q)), or
-             * (if (none? q) (return (None)) (unwrap q)): a branch that
-             * `return`s joins with any other, which a `match` arm does not. */
             #define QSYM(n) form_sym(e->arena, span, intern_cstr(e->st, (n)))
-            #define QCALL1(f, a) question_call1(e, span, (f), (a))
-            Form *test_f = QCALL1(QSYM(is_res ? "err?" : "none?"), q_sym_f);
-            Form *fail_val;
+            char v_name[32], e_name[32];
+            snprintf(v_name, sizeof v_name, "__qv_%u", e->next_gensym_id++);
+            snprintf(e_name, sizeof e_name, "__qe_%u", e->next_gensym_id++);
+            Form *qv = QSYM(v_name);
+            Form *ok_pat = question_call1(e, span, QSYM(is_res ? "Ok" : "Some"), qv);
+            Form *fail_pat, *fail_val;
             if (is_res) {
-                fail_val = QCALL1(QSYM("Err"), QCALL1(QSYM("err-val"), q_sym_f));
+                Form *qe = QSYM(e_name);
+                fail_pat = question_call1(e, span, QSYM("Err"), qe);
+                fail_val = question_call1(e, span, QSYM("Err"), qe);
             } else {
                 Form *_n[1] = { QSYM("None") };
-                fail_val = form_list(e->arena, span, _n, 1);
+                fail_pat = form_list(e->arena, span, _n, 1);
+                Form *_n2[1] = { QSYM("None") };
+                fail_val = form_list(e->arena, span, _n2, 1);
             }
-            Form *ret_f = QCALL1(form_sym(e->arena, span, e->sym_return), fail_val);
-            Form *ok_f = QCALL1(QSYM(is_res ? "ok-val" : "unwrap"), q_sym_f);
-            Form *if_i[4] = { form_sym(e->arena, span, e->sym_if), test_f, ret_f, ok_f };
-            Form *if_f2 = form_list(e->arena, span, if_i, 4);
-            #undef QCALL1
+            Form *ret_f = question_call1(e, span, form_sym(e->arena, span, e->sym_return),
+                                         fail_val);
+            Form *mi[6] = { form_sym(e->arena, span, e->sym_match), inner, ok_pat, qv,
+                            fail_pat, ret_f };
             #undef QSYM
-            Form *bv_items[2] = { q_sym_f, inner };
-            Form *bv = form_vec(e->arena, span, bv_items, 2);
-            Form *li[3] = { form_sym(e->arena, span, e->sym_let), bv, if_f2 };
+            (void)q_sym_f;
+            return elab_form(e, form_list(e->arena, span, mi, 6));
+        }
+        /* Any other compound operand -- an `if`, a `match`, a `let`, a call of a
+         * local lambda -- has a type only once it is elaborated, so bind it
+         * first: (let [__q_N inner] (? __q_N)).  The inner `?` reads the
+         * local's type, so a typed Result/Option takes the `match` above and
+         * the old pointer-carried Result still reaches the helpers below; the
+         * operand is elaborated once either way.  Before, such an operand
+         * always went to the helpers, whose `ptr<void>` check refused a typed
+         * value (TUR-E0001 on `(? (if c (f) (g)))`). */
+        if (inner->tag == F_LIST) {
+            Form *qi[2] = { form_sym(e->arena, span, e->sym_question), q_sym_f };
+            Form *bv[2] = { q_sym_f, inner };
+            Form *li[3] = { form_sym(e->arena, span, e->sym_let),
+                            form_vec(e->arena, span, bv, 2),
+                            form_list(e->arena, span, qi, 2) };
             return elab_form(e, form_list(e->arena, span, li, 3));
         }
     }

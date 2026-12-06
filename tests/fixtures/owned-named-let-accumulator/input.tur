@@ -1,0 +1,61 @@
+;;; owned-containers-plan P5: a named-let loop's accumulator and result are
+;;; owned.  The loop is a `letrec` lambda that is only called, so it gets the
+;;; owned facts a top-level function would: each map-assoc step frees the map
+;;; it replaces, the result is fresh (or the argument handed back), and the
+;;; caller drops it.  Before, every intermediate map and the result leaked.
+(load "stdlib/cstr.tur")
+
+(defn count-words [ws : (Vec cstr)] : (Map cstr int)
+  (let loop [m : (Map cstr int) (map-new) i 0]
+    (if (= i (vec-len ws))
+      m
+      (let [w (vec-get ws i)]
+        (loop (map-assoc m w (+ 1 (if (map-has? m w) (map-get m w) 0)))
+              (+ i 1))))))
+
+;; a loop that hands its seed straight back
+(defn handed-back [] : int
+  (let [m0 : (Map int int) (map-assoc (map-new) 7 7)
+        m  (let loop [i 0 m m0]
+             (if (= i 0) m (loop (+ i 1) (map-assoc m i i))))]
+    (+ (* 10 (map-count m)) (map-count m0))))
+
+;; a Vec accumulator grown in place
+(defn grown [] : int
+  (let [v0 : (Vec int) (vec-new)
+        v  (let loop [i 0 v v0]
+             (if (= i 3) v (do (vec-push! v i) (loop (+ i 1) v))))]
+    (vec-len v)))
+
+;; an inner loop's result pushed into an outer container
+(defn grid [n : int] : (Vec (Vec int))
+  (let [g : (Vec (Vec int)) (vec-new)]
+    (let outer [i 0]
+      (when (< i n)
+        (vec-push! g (let row [j 0 r : (Vec int) (vec-new)]
+                       (if (= j i) r (do (vec-push! r j) (row (+ j 1) r)))))
+        (outer (+ i 1))))
+    g))
+
+(defn grid2 [n : int] : (Vec (Vec int))
+  (let loop [i 0 rows : (Vec (Vec int)) (vec-new)]
+    (if (= i n)
+      rows
+      (do (vec-push! rows (let inner [j 0 r : (Vec int) (vec-new)]
+                            (if (= j i) r (do (vec-push! r j) (inner (+ j 1) r)))))
+          (loop (+ i 1) rows)))))
+
+(defn main [] : int
+  (let [ws (vec-of "a" "b" "a" "c" "b" "a")
+        m  (count-words ws)]
+    (println (map-get m "a"))
+    (println (map-count m)))
+  (println (handed-back))
+  (println (grown))
+  (let [g (grid 4)]
+    (println (vec-len g))
+    (println (vec-len (vec-get g 3))))
+  (let [g (grid2 3)]
+    (println (vec-len g))
+    (println (vec-len (vec-get g 2))))
+  0)

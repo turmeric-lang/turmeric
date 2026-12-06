@@ -1,0 +1,38 @@
+;; A named let's loop (or a let-bound helper) that reads a borrowed element
+;; of a container: the lambda is only called while the read is in scope, and
+;; its body drops nothing, so the read may be captured (no TUR-E0720).
+(defn enqueue [qs : (MutableMap int (Vec int)) k : int v : int] : nil
+  (if (mutmap-has? qs k k)
+    (vec-push! (mutmap-get qs k k) v)
+    (mutmap-set! qs k k (vec-of v))))
+
+(defn total [qs : (MutableMap int (Vec int)) k : int] : int
+  (if (mutmap-has? qs k k)
+    (let [q (mutmap-get qs k k)]
+      (let loop [i 0 acc 0]
+        (if (< i (vec-len q)) (loop (+ i 1) (+ acc (vec-get q i))) acc)))
+    0))
+
+(defn ends [qs : (MutableMap int (Vec int)) k : int] : int
+  (let [q (mutmap-get qs k k)]
+    (let [at (fn [i : int] : int (vec-get q i))]
+      (+ (at 0) (at (- (vec-len q) 1))))))
+
+(defn rowsum [rows : (Vec (Vec int)) r : int] : int
+  (let [row (vec-get rows r)]
+    (let loop [i 0 acc 0]
+      (if (< i (vec-len row)) (loop (+ i 1) (+ acc (vec-get row i))) acc))))
+
+(defn main [] : int
+  (let [qs (mutmap-new)]
+    (enqueue qs 1 10)
+    (enqueue qs 1 20)
+    (enqueue qs 2 5)
+    (println (total qs 1))
+    (println (total qs 2))
+    (println (total qs 3))
+    (println (ends qs 1)))
+  (let [rows (vec-of (vec-of 1 2) (vec-of 3 4 5))]
+    (println (rowsum rows 0))
+    (println (rowsum rows 1)))
+  0)

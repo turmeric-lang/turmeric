@@ -1,0 +1,19 @@
+;; A named let's loop over a borrowed element whose body replaces that
+;; element in its container: the next turn would read the freed element.
+(defn mk [] : (MutableMap int (Vec int))
+  (let [qs (mutmap-new)]
+    (mutmap-set! qs 1 1 (vec-of 10 20 30))
+    qs))
+
+(defn sum-resetting [qs : (MutableMap int (Vec int))] : int
+  (let [q (mutmap-get qs 1 1)]
+    (let loop [i 0 acc 0]
+      (if (< i (vec-len q))
+        (do (when (= i 1) (vec-pop! (mutmap-get qs 1 1)))
+            (loop (+ i 1) (+ acc (vec-get q i))))
+        acc))))
+
+(defn main [] : int
+  (let [qs (mk)]
+    (println (sum-resetting qs)))
+  0)

@@ -1,0 +1,30 @@
+;;; owned-containers-plan P5: named-let loop shapes the owned facts do not
+;;; fully cover still build and run.  An inner loop that reuses the outer
+;;; loop's name, and a loop that reads its seed local on every pass, leave
+;;; the outer result undropped (a safe leak) rather than risk freeing it.
+;;; The inner loop's freeing drop names the generic `vec-free-o`, which no
+;;; source call names: the emitter must still emit it, or the program fails
+;;; to link.
+(defn grid [n : int] : (Vec (Vec int))
+  (let loop [i 0 rows : (Vec (Vec int)) (vec-new)]
+    (if (= i n)
+      rows
+      (do (vec-push! rows (let loop [j 0 r : (Vec int) (vec-new)]
+                            (if (= j i) r (do (vec-push! r j) (loop (+ j 1) r)))))
+          (loop (+ i 1) rows)))))
+
+(defn seeded [] : int
+  (let [m0 : (Map int int) (map-assoc (map-new) 7 7)
+        m  (let loop [i 0 m m0]
+             (if (= i 3)
+               m
+               (do (println (map-count m0))
+                   (loop (+ i 1) (map-assoc m i i)))))]
+    (+ (* 10 (map-count m0)) (map-count m))))
+
+(defn main [] : int
+  (let [g (grid 4)]
+    (println (vec-len g))
+    (println (vec-len (vec-get g 3))))
+  (println (seeded))
+  0)

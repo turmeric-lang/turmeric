@@ -1656,7 +1656,13 @@ Each phase lands with a leak-checked fixture for what it frees and an
      default since 2026-12-06: each fresh leaf sets a flag the scope drop
      runs under, so the element read is left to its container
      ([owned-get-or-default-local-leaks](../archive/owned-get-or-default-local-leaks.md);
-     `owned-get-or-default-local`).
+     `owned-get-or-default-local`). The payload `?` unwraps is owned since
+     2026-12-06: `?` over a typed `Result` / `Option` lowers to a `match`
+     whose arm binds the payload, a hand-out, where an `if` over `ok-val`
+     left it to nobody
+     ([owned-question-payload-leaks](../archive/owned-question-payload-leaks.md);
+     `owned-question-payload`). The hand-written `if` / `ok-val` form still
+     leaks, safely.
    - **S3, as built 2026-12-02: closures in the struct.** In a struct place
      -- one that holds a container -- closures may sit beside the
      containers. A struct of closures alone is not a place: its closures

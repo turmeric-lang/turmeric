@@ -1,0 +1,101 @@
+;;; owned-containers-plan P5: the payload `?` unwraps from a typed
+;;; (Result (Vec int) E) / (Option (Vec int)) is owned by whoever takes it.
+;;; `?` used to lower to an `if` over `ok-val` of a let-bound copy, which the
+;;; owned pass reads as a borrowed read of a local nobody drops, so a fresh
+;;; container behind `?` leaked on every call.  It lowers to a `match` with a
+;;; binder arm now, which hands the payload out like any match arm.
+;;; Covered: a let-bound payload, the payload straight into a reader, the
+;;; payload re-wrapped and returned, two `?` in one let (the second failing),
+;;; Option, `?` in a loop, `?` in an effect-performing function, and `?` over
+;;; an `if` operand.
+;; owned-question-payload-leaks
+(defeffect Log [msg : int] : void)
+
+(defn parse [n : int] : (Result (Vec int) int)
+  (if (< n 0)
+    (Err n)
+    (let [out : (Vec int) (vec-new)]
+      (vec-push! out n)
+      (vec-push! out (* n 2))
+      (Ok out))))
+
+(defn pick [n : int] : (Option (Vec int))
+  (if (= n 0)
+    (None)
+    (Some (vec-of n n n))))
+
+(defn a-let [n : int] : (Result int int)
+  (let [ds (? (parse n))]
+    (Ok (vec-len ds))))
+
+(defn a-arg [n : int] : (Result int int)
+  (Ok (vec-len (? (parse n)))))
+
+(defn a-out [n : int] : (Result (Vec int) int)
+  (Ok (? (parse n))))
+
+(defn a-two [n : int m : int] : (Result int int)
+  (let [xs (? (parse n))
+        ys (? (parse m))]
+    (Ok (+ (vec-len xs) (vec-len ys)))))
+
+(defn o-let [n : int] : (Option int)
+  (let [vs (? (pick n))]
+    (Some (vec-len vs))))
+
+(defn o-arg [n : int] : (Option int)
+  (Some (vec-len (? (pick n)))))
+
+(defn sum-to [k : int] : (Result int int)
+  (let [^mut i   0
+        ^mut acc 0]
+    (while (< i k)
+      (let [ds (? (parse i))]
+        (set! acc (+ acc (vec-get ds 1))))
+      (set! i (+ i 1)))
+    (Ok acc)))
+
+(defn logged [n : int] : (Result int int)
+  (let [ds (? (parse n))]
+    (perform (Log (vec-get ds 0)))
+    (Ok (vec-len ds))))
+
+(defn via-if [n : int] : (Result int int)
+  (let [ds (? (if (> n 10) (parse (- n 10)) (parse n)))]
+    (Ok (vec-get ds 0))))
+
+(defn show-r [r : (Result int int)] : void
+  (match r
+    (Ok v)  (println v)
+    (Err e) (println e)))
+
+(defn show-o [r : (Option int)] : void
+  (match r
+    (Some v) (println v)
+    (None)   (println "none")))
+
+(defn main [] : int
+  (show-r (a-let 3))      ; 2
+  (show-r (a-let -1))     ; -1
+  (show-r (a-arg 4))      ; 2
+  (show-r (a-arg -2))     ; -2
+  (match (a-out 5)
+    (Ok v)  (println (vec-get v 1))
+    (Err e) (println e))  ; 10
+  (match (a-out -3)
+    (Ok v)  (println (vec-get v 1))
+    (Err e) (println e))  ; -3
+  (show-r (a-two 1 2))    ; 4
+  (show-r (a-two 1 -4))   ; -4
+  (show-o (o-let 2))      ; 3
+  (show-o (o-let 0))      ; none
+  (show-o (o-arg 7))      ; 3
+  (show-o (o-arg 0))      ; none
+  (show-r (sum-to 5))     ; 0+2+4+6+8 = 20
+  (show-r (handle (logged 6)
+            (Log [m] k) (do (println m) (resume k nil))))   ; 6 then 2
+  (show-r (handle (logged -6)
+            (Log [m] k) (do (println m) (resume k nil))))   ; -6
+  (show-r (via-if 13))    ; 3
+  (show-r (via-if -1))    ; -1
+  0)

@@ -213,7 +213,29 @@ early from the enclosing function. It is the ergonomic counterpart to manual
 
 ### Lowering
 
-`(? expr)` lowers to a single-evaluation `let` so `expr` runs exactly once:
+`expr` runs exactly once. When it is a typed `(Result T E)` or `(Option T)` --
+the language's own sums -- `(? expr)` lowers to a `match`:
+
+```turmeric no-check
+(match expr
+  (Ok __v)  __v                   ;; yield the unwrapped ok value
+  (Err __e) (return (Err __e)))   ;; propagate the err
+```
+```sweet-exp
+match expr
+  Ok(__v)  __v
+  Err(__e) return(Err(__e))
+```
+
+and for an `Option`, `(Some __v) __v (None) (return (None))`. The arm that binds
+the payload hands it on, so under `--enable=owned-containers` a container
+behind `?` belongs to whoever receives it and is freed like any other value.
+An operand whose type is only known once it is elaborated -- an `if`, a
+`match`, a `let`, a call of a local lambda -- is bound in a `let` first and the
+`?` reads that local's type, so `(? (if c (f) (g)))` takes the same path.
+
+The old pointer-carried `Result` (`ok` / `err` over `ptr<void>`) lowers to a
+`let` over the stdlib helpers instead:
 
 ```turmeric
 (let [__q expr]
@@ -652,8 +674,9 @@ The warning is **off by default** and is silenced three ways:
 - **Binding it** -- `(let [_ (write-record r)] ...)`. A `let` binding (even to
   `_`) is an explicit discard and never warns.
 - **Using the value** -- e.g. propagating it with the [`?` operator](#query-operator-).
-  Because `(? expr)` binds its operand in a `let`, a `?`-wrapped call is never
-  in statement position and never triggers the warning.
+  Because `(? expr)` makes its operand a `match` scrutinee or a `let` init, a
+  `?`-wrapped call is never in statement position and never triggers the
+  warning.
 
 ---
 

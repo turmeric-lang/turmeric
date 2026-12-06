@@ -1,0 +1,27 @@
+;;; A named-let binding annotated with a compound or struct type types the
+;;; loop's result from that annotation.  Before, only a keyword annotation
+;;; (`: int`, `: float`) reached the result type, so a loop over a struct,
+;;; a float accumulator written `: float`, or a `(Vec int)` accumulator
+;;; returned an `int` the caller could not use.
+(defstruct P [x : int y : int])
+
+(defn walk [n : int] : P
+  (let loop [i 0 p : P (P 1 2)]
+    (if (= i n) p (loop (+ i 1) (P (+ (.x p) i) (.y p))))))
+
+(defn main [] : int
+  (let [p (walk 3)]
+    (println (.x p))
+    (println (.y p)))
+  (let [s (let loop [i 0 s : float 0.5]
+            (if (= i 3) s (loop (+ i 1) (+ s 1.25))))]
+    (println s))
+  (let [v (let loop [i 0 v : (Vec int) (vec-new)]
+            (if (= i 3) v (do (vec-push! v (* i 10)) (loop (+ i 1) v))))]
+    (println (vec-len v))
+    (println (vec-get v 2)))
+  (let [m (let loop [i 0 m : (Map int int) (map-new)]
+            (if (= i 4) m (loop (+ i 1) (map-assoc m i (* i i)))))]
+    (println (map-count m))
+    (println (map-get m 3)))
+  0)
