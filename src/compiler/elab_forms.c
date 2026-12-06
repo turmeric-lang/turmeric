@@ -9979,8 +9979,12 @@ static Expr *elab_set_deref(Elab *e, const Form *call, const Form *deref_form) {
     Expr *value = elab_form(e, call->as.list.items[2]);
     if (!value) return NULL;
 
-    /* Type-check: value must match the inner type */
-    Type inner_type = type_from_kind(ref->type.as.ref_borrow.target);
+    /* Type-check: value must match the inner type -- the borrow's full
+     * target when it recorded one: a `&mut (Vec int)` targets a type
+     * application, whose bare kind no value's type equals. */
+    Type inner_type = ref->type.as.ref_borrow.target_full
+                          ? *ref->type.as.ref_borrow.target_full
+                          : type_from_kind(ref->type.as.ref_borrow.target);
     if (!type_eq(value->type, inner_type)) {
         diag_emit(DIAG_ERROR, value->span,
                   "set! type mismatch: cannot assign %s through &mut %s borrow",

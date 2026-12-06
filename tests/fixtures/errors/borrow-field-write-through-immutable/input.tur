@@ -1,0 +1,13 @@
+;; borrow-deref-field-write-lost: a field write through an immutable borrow
+;; is refused -- `@`-read or named, at any depth.  The `@a` form compiled
+;; to a write into a copy that vanished; the interpreter wrote through.
+(defstruct Acc [n : int hits : int])
+
+(defn w1 [a : &Acc] : int
+  (do (set! (.hits @a) 3)
+      0))
+
+(defn main [] : int
+  (let [a (Acc 1 2)]
+    (println (w1 &a))
+    0))

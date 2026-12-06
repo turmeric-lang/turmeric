@@ -1,0 +1,59 @@
+;; borrow-deref-field-write-lost: a record reached through a `&T` / `&mut T`
+;; parameter is read and written field by field, on every engine.
+;;
+;; - `(.f b)` and `(. b f)` on `b : &T` read through the borrow, as `(.f @b)`
+;;   does (they were "no typeclass method found for 'f'").
+;; - `(set! (.f a) v)` and `(set! (.f @a) v)` on `a : &mut T` write the
+;;   caller's value.  The `@a` form compiled to a write into a copy, so the
+;;   caller never saw it (the interpreter wrote through); the bare form was
+;;   refused.
+;; - a borrow passed straight to a call ends with the call, so two
+;;   `(bump &mut a)` in one body are fine (the second was "already
+;;   borrowed").  `(bump (id &mut a))` ends both.
+(defstruct Inn [x : int])
+(defstruct Out [inn : Inn k : int])
+(defstruct Acc [n : int hits : int])
+(defstruct Board [name : cstr n : int])
+(defdata Box [A] (Box [val : A tag : int]))
+
+(defn bname [b : &Board] : cstr (.name b))
+(defn bn [b : &Board] : int (. b n))
+(defn bump [a : &mut Acc] : int
+  (do (set! (.hits @a) 3)
+      (+ (.n @a) (.hits @a))))
+(defn bump3 [a : &mut Acc] : int
+  (do (set! (.hits a) 5)
+      (.hits a)))
+(defn deep [o : &mut Out] : int
+  (do (set! (.x (.inn @o)) 42)
+      (.x (.inn @o))))
+(defn deep2 [o : &mut Out] : int
+  (do (set! (.x (.inn o)) 43)
+      (set! (.k o) 9)
+      (+ (.k o) (.x (.inn o)))))
+(defn bx [b : &mut (Box int)] : int
+  (do (set! (.val b) 11)
+      (+ (.val b) (.tag b))))
+(defn id [r : &mut Acc] : &mut Acc r)
+
+(defn main [] : int
+  (let [bd     (Board "todo" 3)
+        ^mut a (Acc 7 0)
+        ^mut o (Out (Inn 1) 2)
+        ^mut b (Box 1 2)]
+    (println (bname &bd))      ; todo
+    (println (bn &bd))         ; 3
+    (println (bump &mut a))    ; 10
+    (println (.hits a))        ; 3
+    (println (bump3 &mut a))   ; 5
+    (println (.hits a))        ; 5
+    (println (deep &mut o))    ; 42
+    (println (.x (.inn o)))    ; 42
+    (println (deep2 &mut o))   ; 52
+    (println (.x (.inn o)))    ; 43
+    (println (.k o))           ; 9
+    (println (bx &mut b))      ; 13
+    (println (.val b))         ; 11
+    (bump (id &mut a))
+    (println (bump &mut a))    ; 10
+    0))

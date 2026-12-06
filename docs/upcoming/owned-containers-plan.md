@@ -1574,6 +1574,15 @@ Each phase lands with a leak-checked fixture for what it frees and an
      a rebuild).
      Not covered: a `&mut T` parameter (`(set! @s v)` through it would
      store without the free), and a by-value `T` parameter.
+     Since 2026-12-06 a `&mut` lend counts as a lend wherever `&` does
+     (`ov_ref_kind` in `src/compiler/elab_owned.c`): a `^mut` container
+     local, or a `^mut` struct of containers, handed to `(f &mut x)` is still
+     dropped at its scope exit (`owned-mut-lent-local-dropped`, leak-checked;
+     it leaked before). A `(set! @v w)` through a `&mut (Vec T)` types against
+     the borrow's full target and stores the caller's value
+     (`borrow-set-deref-container`), but still does not free what it
+     replaces: the callee cannot tell an owned local from an alias it must
+     not free, so that stays a safe leak.
    - **S3, as built 2026-12-02: closures in the struct.** In a struct place
      -- one that holds a container -- closures may sit beside the
      containers. A struct of closures alone is not a place: its closures

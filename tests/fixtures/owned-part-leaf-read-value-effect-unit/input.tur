@@ -1,0 +1,41 @@
+;; owned-containers P5: a container leaf two field reads deep, read through a
+;; function that hands its struct back, as a function's VALUE, in a unit
+;; that declares an effect.  The unit's operand hoist binds the inner read,
+;; `(let [__ctlhoist_N (.inn (keep-o o))] (.ys __ctlhoist_N))`; the struct it
+;; binds is fresh, so the read is the chain's (the part read the local's
+;; hoist binds out is read through), the function is a fresh source and its
+;; caller frees the Vec -- and the part's other containers, `zs` of an In2,
+;; are freed in the function.  Leak-checked.
+(defeffect Ask [] : int)
+(defstruct Inn [ys : (Vec int) k : int])
+(defstruct O [tag : (Vec int) inn : Inn])
+(defn keep-o [o : O] : O o)
+(defn mko [k : int] : O (O (vec-of k) (Inn (vec-of k k) k)))
+(def gO (mko 3))
+(defn local-deep-val [] : (Vec int)
+  (let [o (mko 2)]
+    (.ys (.inn (keep-o o)))))
+(defn fresh-deep-val [] : (Vec int) (.ys (.inn (keep-o (mko 4)))))
+(defn local-inn-val [] : Inn (let [o (mko 2)] (.inn (keep-o o))))
+(defn from-global [] : int (vec-len (.ys (.inn (keep-o gO)))))
+(defstruct In2 [ys : (Vec int) zs : (Vec int)])
+(defstruct P [tag : (Vec int) inn : In2])
+(defn keep-p [o : P] : P o)
+(defn mkp [k : int] : P (P (vec-of k) (In2 (vec-of k k) (vec-of 1))))
+(defn two-own [] : (Vec int) (let [o (mkp 2)] (.ys (.inn (keep-p o)))))
+(defn two-own-len [] : int (let [o (mkp 3)] (vec-len (.zs (.inn (keep-p o))))))
+(defn main [] : int
+  (println (vec-len (local-deep-val)))              ; 2
+  (println (vec-len (fresh-deep-val)))              ; 2
+  (println (.k (local-inn-val)))                    ; 2
+  (let [v (local-deep-val)]
+    (vec-push! v 9)
+    (println (vec-len v)))                          ; 3
+  (println (from-global))                           ; 2
+  (println (from-global))                           ; 2
+  (println (vec-len (.tag gO)))                     ; 1
+  (println (vec-len (two-own)))                     ; 2
+  (println (two-own-len))                           ; 1
+  (println (handle (+ (perform (Ask)) (vec-len (local-deep-val)))
+             (Ask [] k) (resume k 10)))             ; 12
+  0)

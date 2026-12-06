@@ -856,6 +856,12 @@ static bool ov_mut_set_type(const Binding *v) {
     return k != OC_NONE;
 }
 
+/* borrow-mut-lent-container-leaks: a `&mut T` lends what a `&T` does -- the
+ * callee may write through it in place, never move out of it -- so both
+ * borrow kinds are a lend the callee walk (ov_ref_container_lent,
+ * ov_ref_param_lent) then checks. */
+static bool ov_ref_kind(TypeKind k) { return k == TY_REF_IMMUT || k == TY_REF_MUT; }
+
 /* Is `x` the struct of a field-mode walk?  A `&T` parameter's struct is read
  * through its deref, `(. @s f)`. */
 static bool ov_is_sv_var(const OvWalk *w, const Expr *x) {
@@ -881,13 +887,14 @@ static bool ov_is_sv_recv(const OvWalk *w, const Expr *x) {
 static bool ov_is_sv_ref(const OvWalk *w, const Expr *x) {
     while (x && x->kind == EX_ASCRIBE) x = x->as.ascribe_.inner;
     if (!w->sv || !x) return false;
-    if (x->kind == EX_BORROW_IMMUT) {
-        const Expr *in = x->as.borrow_immut_.expr;
+    if (x->kind == EX_BORROW_IMMUT || x->kind == EX_BORROW_MUT) {
+        const Expr *in = x->kind == EX_BORROW_IMMUT ? x->as.borrow_immut_.expr
+                                                    : x->as.borrow_mut_.expr;
         while (in && in->kind == EX_ASCRIBE) in = in->as.ascribe_.inner;
         return in && in->kind == EX_VAR && in->as.var.binding == w->sv;
     }
     return x->kind == EX_VAR && x->as.var.binding == w->sv &&
-           x->as.var.binding->type.kind == TY_REF_IMMUT;
+           ov_ref_kind(x->as.var.binding->type.kind);
 }
 
 static bool ov_is_exempt(const OvWalk *w, const Expr *x) {
@@ -1174,11 +1181,11 @@ static bool ov_is_v_var(const OvWalk *w, const Expr *x) {
     if (w->v_ref && x->kind == EX_DEREF) {
         const Expr *in = ov_peel(x->as.deref_.expr);
         return in && in->kind == EX_VAR && ov_is_v(w, in->as.var.binding) &&
-               in->as.var.binding->type.kind == TY_REF_IMMUT;
+               ov_ref_kind(in->as.var.binding->type.kind);
     }
     if (x->kind == EX_VAR)
         return ov_is_v(w, x->as.var.binding) &&
-               !(w->v_ref && x->as.var.binding->type.kind == TY_REF_IMMUT);
+               !(w->v_ref && ov_ref_kind(x->as.var.binding->type.kind));
     if (x->kind == EX_GET_FIELD && w->spath_n) {
         uint8_t p[4];
         uint32_t n = ov_sv_chain(w, x, p);
@@ -1229,8 +1236,9 @@ static bool ov_is_v_ref(const OvWalk *w, const Expr *x) {
     x = ov_peel(x);
     if (!x) return false;
     if (x->kind == EX_BORROW_IMMUT) return ov_is_v_var(w, x->as.borrow_immut_.expr);
+    if (x->kind == EX_BORROW_MUT) return ov_is_v_var(w, x->as.borrow_mut_.expr);
     return w->v_ref && x->kind == EX_VAR && ov_is_v(w, x->as.var.binding) &&
-           x->as.var.binding->type.kind == TY_REF_IMMUT;
+           ov_ref_kind(x->as.var.binding->type.kind);
 }
 
 static const char *ov_fn_name(const Binding *fb) {
@@ -4007,7 +4015,7 @@ static const AdtDef *ov_nested_part(const Type *t, int depth);
 static const AdtDef *ov_field_part(const AdtDef *def, uint32_t fi, int depth);
 static const AdtDef *ov_field_boxed(const AdtDef *def, uint32_t fi);
 static const AdtDef *ov_ref_struct_param(const Binding *p) {
-    if (!p || p->type.kind != TY_REF_IMMUT || !p->type.as.ref_borrow.target_full)
+    if (!p || !ov_ref_kind(p->type.kind) || !p->type.as.ref_borrow.target_full)
         return NULL;
     return ov_struct_place_type(p->type.as.ref_borrow.target_full);
 }
@@ -5133,7 +5141,7 @@ static void ov_takes_walk(OvTakes *t, const Expr *x) {
  * glued sum -- what `(& g)` of a container, optional or sum place (or of a
  * struct place's leaf) hands a function. */
 static bool ov_ref_container_param(const Binding *p) {
-    if (!p || p->type.kind != TY_REF_IMMUT || !p->type.as.ref_borrow.target_full) return false;
+    if (!p || !ov_ref_kind(p->type.kind) || !p->type.as.ref_borrow.target_full) return false;
     const Type *t = p->type.as.ref_borrow.target_full;
     return ov_is_container(t) || ov_optc_inner(t, NULL) || ov_glued_sum(t) ||
            ov_csum_def(t) || ov_dsum_def(t);
