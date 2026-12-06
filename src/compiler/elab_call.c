@@ -6262,7 +6262,10 @@ static Expr *elab_call_inner(Elab *e, Form *call) {
 
     /* General callable-expression heads: ((expr) args...). */
     if (head->tag != F_SYM) {
+        const struct Form *prev_once_ok = e->once_fn_ok_form;
+        e->once_fn_ok_form = head;   /* called right here, once */
         Expr *head_expr = elab_form(e, head);
+        e->once_fn_ok_form = prev_once_ok;
         if (!head_expr) return NULL;
         return elab_call_head_expr(e, call, head_expr);
     }
@@ -10836,7 +10839,18 @@ static Expr *elab_call_fn_inner(Elab *e, const Form *call, Binding *fn_binding) 
                 e->expected_type = (Type *)exp_param_app;
                 pushed_expected = true;
             }
+            /* closure-returning-affine-capture-drops-it-twice: a ^unique /
+             * ^linear parameter carries a call-once closure's obligation. */
+            const struct Form *prev_once_ok = e->once_fn_ok_form;
+            if (fn_type.kind == TY_FN) {
+                uint32_t oslot = fn_binding->closure_fn_binding ? i + 1 : i;
+                if (oslot < fn_type.as.fn.arity &&
+                    (FN_ARG_FLAG(fn_type.as.fn, oslot, FA_UNIQUE) ||
+                     FN_ARG_FLAG(fn_type.as.fn, oslot, FA_LINEAR)))
+                    e->once_fn_ok_form = call->as.list.items[1 + i];
+            }
             args[i] = elab_form(e, call->as.list.items[1 + i]);
+            e->once_fn_ok_form = prev_once_ok;
             if (pushed_expected) e->expected_type = NULL;
         }
         arg_done[i] = true;
@@ -12227,6 +12241,40 @@ static Expr *elab_call_fn_inner(Elab *e, const Form *call, Binding *fn_binding) 
                                         exp_buf.data);
                     buf_free(&exp_buf);
                     return NULL;
+                }
+                /* closure-returning-affine-capture-drops-it-twice: a closure
+                 * whose body consumes a captured ^linear / ^unique / ^affine
+                 * value (elab_fn stamps CK_LINEAR / CK_UNIQUE on its type)
+                 * may be called once.  A plain (fn ...) parameter says nothing
+                 * about how often the callee calls it -- `call2` calling it
+                 * twice handed one value to two owners, a double drop.  The
+                 * parameter has to carry the obligation: `^linear` for a
+                 * linear closure, `^unique` (or `^linear`) for an at-most-once
+                 * one; inside the callee the existing checks then refuse a
+                 * second call. */
+                if (expected_fn && expected_fn->kind == TY_FN &&
+                    (args[i]->type.copy_kind == CK_LINEAR ||
+                     args[i]->type.copy_kind == CK_UNIQUE) &&
+                    expected_fn->copy_kind != args[i]->type.copy_kind &&
+                    expected_fn->copy_kind != CK_LINEAR) {
+                    bool lin = args[i]->type.copy_kind == CK_LINEAR;
+                    bool slot_ok =
+                        FN_ARG_FLAG(fn_type.as.fn, fn_arg_idx_lt2, FA_LINEAR) ||
+                        (!lin && FN_ARG_FLAG(fn_type.as.fn, fn_arg_idx_lt2, FA_UNIQUE));
+                    if (!slot_ok) {
+                        diag_emit_with_code(DIAG_ERROR, args[i]->span,
+                                            lin ? TUR_E0101_LINEAR_USE_AFTER_CONSUME
+                                                : TUR_E0201_UNIQUE_COPY,
+                                            "function '%s' arg %u: this closure consumes "
+                                            "a value it captured, so it may be called %s "
+                                            "-- the parameter may call it more than once; "
+                                            "declare the parameter %s, or call the closure "
+                                            "here and pass its result",
+                                            fn_binding->name->name, i + 1,
+                                            lin ? "exactly once" : "at most once",
+                                            lin ? "^linear" : "^unique");
+                        return NULL;
+                    }
                 }
             }
         }

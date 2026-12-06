@@ -1925,6 +1925,36 @@ bool usage_state_is_per_path(const Binding *b) {
  * un-counted by the call, so a count that went up is a use that was not a
  * borrow -- including the ones that do not mark a move, such as the value
  * being the branch's own result. */
+/* closure-returning-affine-capture-drops-it-twice: a call-once closure --
+ * one whose body consumes a captured ^linear / ^unique / ^affine value, so
+ * elab_fn typed it CK_LINEAR / CK_UNIQUE -- used as a VALUE at `f`.  There is
+ * no call-once fn type, so only the positions that carry the obligation take
+ * one: a `let` init (the binding is marked linear / unique and its second
+ * call refused), the operand of `async` / `thread-spawn` / `catch-unwind`
+ * (each calls it once), a call head, and the argument of a `^unique` /
+ * `^linear` parameter (elab_once_fn_ok_form names that Form).  A return, a
+ * constructor field, a container, a plain (fn ...) parameter or a set! would
+ * hand it to a holder that may call it twice -- one captured value handed to
+ * two owners, a double drop.  Returns false after the diagnostic. */
+bool elab_once_fn_value_ok(Elab *e, const struct Form *f, Type t,
+                           const char *name, Span span) {
+    if (t.kind != TY_FN) return true;
+    if (t.copy_kind != CK_LINEAR && t.copy_kind != CK_UNIQUE) return true;
+    if (f && e->once_fn_ok_form == f) return true;
+    bool lin = t.copy_kind == CK_LINEAR;
+    diag_emit_with_code(DIAG_ERROR, span,
+                        lin ? TUR_E0102_LINEAR_COPY : TUR_E0201_UNIQUE_COPY,
+                        "%s%s%sconsumes a value it captured, so it may be called %s "
+                        "-- here it would be handed to a holder that may call it "
+                        "more than once; bind it with let and call it, hand it to "
+                        "async, or pass it to a %s parameter",
+                        name ? "'" : "", name ? name : "this closure",
+                        name ? "' " : " ",
+                        lin ? "exactly once" : "at most once",
+                        lin ? "^linear" : "^unique");
+    return false;
+}
+
 bool elab_path_consumed(const Binding *b, bool moved_before, bool moved,
                         UsageState usage_before, UsageState usage) {
     if (!moved_before && moved) return true;

@@ -648,6 +648,13 @@ typedef struct Elab {
     uint32_t n_handled_effects;
     uint32_t cap_handled_effects;
     uint32_t fn_body_depth;
+    /* closure-returning-affine-capture-drops-it-twice: the one Form a
+     * call-once closure (a fn value typed CK_UNIQUE / CK_LINEAR because its
+     * body consumes a capture) may be elaborated as right now -- a `let`
+     * init, the operand of `async` / `thread-spawn` / `catch-unwind`, a call
+     * head, or the argument of a `^unique` / `^linear` parameter.  Anywhere
+     * else the value would reach a holder that may call it twice. */
+    const struct Form *once_fn_ok_form;
     const Symbol *current_fn_name;  /* Phase R6: track current function name for linting */
     /* typeclass-method-resolution-ignores-the-class: the constraint vector of
      * the defn whose BODY is currently being elaborated (not the callee's).
@@ -2062,6 +2069,8 @@ void move_state_restore(Binding **bindings, const bool *states, uint32_t n);
 UsageState *usage_state_capture_current(Binding **bindings, uint32_t n);
 void usage_state_restore(Binding **bindings, const UsageState *states, uint32_t n);
 bool usage_state_is_per_path(const Binding *b);
+bool elab_once_fn_value_ok(Elab *e, const struct Form *f, Type t,
+                           const char *name, Span span);
 bool elab_path_consumed(const Binding *b, bool moved_before, bool moved,
                         UsageState usage_before, UsageState usage);
 Expr *elab_branch_with_scope_drop(Elab *e, Expr *branch, Binding *b, Span span);

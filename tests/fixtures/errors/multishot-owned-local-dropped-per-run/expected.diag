@@ -1,0 +1,5 @@
+TUR-E0500
+'h' in 'straight' owns a value its scope frees, and is live across a perform answered by a ^multishot handler
+'r' in 'counted' owns a value its scope frees
+'h' in 'lp-own' owns a value its scope frees
+bind 'h' after the perform, so each run makes its own

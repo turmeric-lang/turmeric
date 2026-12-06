@@ -632,6 +632,17 @@ static const char *binder_ctype_full(EmitCtx *ctx, TypeKind ty, const Type *t) {
  * The placeholder rides the slot as the nil word (0), so crossing it is sound;
  * without this a `(panic ...)`-terminated handler evicts the whole function
  * (e.g. `with-abort-panic` in effect-abort -> main + safe-divide off CPS). */
+/* cps-rc-param-in-performing-fn-refused: an `rc` parameter its function only
+ * reads (Binding.rc_param_lent) or borrows.  The caller owns the count and
+ * the callee releases nothing on either path, so the handle is a plain word
+ * here: it may cross the signature, a continuation env (by a shallow copy,
+ * as a `^borrow` capture does) and a call slot, and a multi-shot resume only
+ * reads it again. */
+static bool rc_lent_word(const Binding *b) {
+    return b && b->type.kind == TY_RC && b->is_param &&
+           (b->rc_param_lent || b->is_borrow);
+}
+
 static bool atom_ok(const CAtom *a) {
     switch (a->kind) {
         case CA_INT:  return slot_ty(a->ty) || a->ty == TY_UNKNOWN;  /* any <=64-bit int width */
@@ -653,6 +664,7 @@ static bool atom_ok(const CAtom *a) {
              * Gated: flag-off keeps the historical rejection byte-identical. */
             if (a->ty == TY_FN && !(a->var && a->var->is_poly_fn))
                 return true;
+            if (a->ty == TY_RC && rc_lent_word(a->var)) return true;
             return slot_ok_t(a->type, a->ty) || a->ty == TY_NIL || a->ty == TY_NEVER;
         case CA_CVAR:
             if (a->ty == TY_FN) return true;
@@ -1066,6 +1078,16 @@ static bool call_args_ok(const Binding *fn, const CAtom *args, uint32_t n,
             call_arg_ok(&args[i], false) &&
             cps_direct_param_takes_agg_raw(fn, i, &args[i], to_cps_entry))
             continue;
+        /* cps-rc-param-in-performing-fn-refused: an rc handle lent to a
+         * parameter the callee only reads -- the caller keeps the count, so
+         * the slot carries the bare word, as a `^borrow` argument. */
+        if ((args[i].kind == CA_VAR || args[i].kind == CA_CVAR) &&
+            args[i].ty == TY_RC && fn && !fn->closure_fn_binding) {
+            const FnDef *cfd = cps_fd_of_binding(fn);
+            if (!cfd && g_prog) cfd = fd_for_binding(g_prog, fn);
+            if (cfd && i < cfd->n_params && rc_lent_word(cfd->params[i]))
+                continue;
+        }
         if (!call_arg_ok(&args[i], cps_to_direct)) return false;
     }
     return true;
@@ -1740,7 +1762,7 @@ static void cap_add(CapSet *cs, const Binding *b, TypeKind ty, const Type *type)
      * the env by a shallow value copy with NO retain/drop: the shared handle is
      * never released by this function, so no double-free, and the refcount is
      * unchanged from the direct path (multi-shot reads stay read-only). */
-    bool borrowed = (b && b->is_borrow);
+    bool borrowed = (b && (b->is_borrow || rc_lent_word(b)));
     /* In a single-shot continuation any value -- including an owning one -- may
      * ride the env by a shallow value copy: the continuation runs at most once,
      * so a drop it performs on the captured value runs at most once (balanced).
@@ -4104,6 +4126,7 @@ static bool fn_sig_ok(const FnDef *fd) {
                             p->type.as.cont.flavor == CONT_ESCAPE);
         bool tyvar_word = erased_dc && p->type.kind == TY_TYVAR;
         if (!p->is_borrow && !fn_param_ok && !serial_k_ok && !tyvar_word
+            && !rc_lent_word(p)
             && !sig_slot_ok(&p->type, p->type.kind)
             && !fn_byval_agg_param_ok(fd, p)
             && !fn_carrier_param_ok(fd, p)) return false;
@@ -12849,6 +12872,14 @@ static const Binding *g_lh_x_bind = NULL;
  * see __dk_join_release_env in emit_dk_runtime.c for why that is safe. */
 static bool g_lh_join_release = false;
 
+/* await-of-spawn-returning-option-segfaults: set by emit_await for the one
+ * emit_lifted call that renders the continuation of an await that owns its
+ * future, and consumed on entry like g_lh_join_release.  A boxed (Tier C)
+ * value the spawn's typed wrapper made is this continuation's alone, so the
+ * helper hands the box to the reap list once it has copied the value out:
+ * the load itself stays non-consuming, as every continuation load is. */
+static bool g_lh_await_box_reap = false;
+
 /* Emit one lifted helper into ce->helpers.  `xname` is the incoming value
  * parameter name (reset/perform continuation result var); `xt` its full Type
  * (may be NULL for a scalar) so a Tier C aggregate value-param unboxes.  `hcase`
@@ -12878,6 +12909,9 @@ static void emit_lifted(CE *ce, const char *name, LHMode mode,
     bool join_release = g_lh_join_release
                      && (mode == LH_RESUME_CONT || mode == LH_PERFORM_CONT);
     g_lh_join_release = false;
+    bool await_box_reap = g_lh_await_box_reap
+                       && (mode == LH_RESUME_CONT || mode == LH_PERFORM_CONT);
+    g_lh_await_box_reap = false;
     const Binding *resume_k = (mode == LH_RESUME_CONT) ? g_lh_resume_k : NULL;
     g_lh_resume_k = NULL;
     const Binding *x_bind = g_lh_x_bind;
@@ -12984,6 +13018,10 @@ static void emit_lifted(CE *ce, const char *name, LHMode mode,
         indent_buf(&tmp, 4);
         buf_printf(&tmp, "%s %s = %s;\n", xcty, xname, ld);
         free(ld);
+        if (await_box_reap && slot_box_ty(xt)) {
+            indent_buf(&tmp, 4);
+            buf_printf(&tmp, "__dk_reap_ptr_once(%s__slot);\n", xname);
+        }
         if (x_bind) {
             CVar xv; memset(&xv, 0, sizeof xv);
             xv.bind = x_bind; xv.ty = xty; xv.type = xt;
@@ -15840,6 +15878,7 @@ static void emit_await(CE *ce, const CTerm *t) {
         bool ok = collect_caps(t->as.await.body, t->as.await.x.id, &cs);
         const CapSet *caps = (ok && cs.n > 0) ? &cs : NULL;
         g_lh_join_release = true;
+        g_lh_await_box_reap = t->as.await.fresh_fut;
         emit_lifted(ce, pname, LH_PERFORM_CONT, pxn, t->as.await.x.ty, t->as.await.x.type,
                     t->as.await.body, NULL, caps);
         char uw[48], uwc[360]; unw_take(uw, sizeof uw, uwc, sizeof uwc);
@@ -15905,6 +15944,7 @@ static void emit_await(CE *ce, const CTerm *t) {
         bool ok = collect_caps(t->as.await.body, t->as.await.x.id, &cs);
         const CapSet *caps = (ok && cs.n > 0) ? &cs : NULL;
         g_lh_join_release = true;
+        g_lh_await_box_reap = t->as.await.fresh_fut;
         emit_lifted(ce, aname, LH_RESUME_CONT, axn, t->as.await.x.ty, t->as.await.x.type,
                     t->as.await.body, NULL, caps);
         char uw[48], uwc[360]; unw_take(uw, sizeof uw, uwc, sizeof uwc);

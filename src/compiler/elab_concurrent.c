@@ -21,7 +21,10 @@ Expr *elab_thread_spawn(Elab *e, const Form *call) {
         return NULL;
     }
 
+    const struct Form *prev_once_ok = e->once_fn_ok_form;
+    e->once_fn_ok_form = call->as.list.items[1];   /* called once */
     Expr *closure_expr = elab_form(e, call->as.list.items[1]);
+    e->once_fn_ok_form = prev_once_ok;
     if (!closure_expr) return NULL;
 
     /* Send-check: walk the capture set of any closure argument. */
@@ -85,7 +88,10 @@ Expr *elab_async(Elab *e, const Form *call) {
      * Send-across-await check.  That check is unconditional now (see
      * elab_await), so the flag had no remaining reader and is gone rather than
      * left set-but-never-read. */
+    const struct Form *prev_once_ok = e->once_fn_ok_form;
+    e->once_fn_ok_form = call->as.list.items[1];   /* a spawn calls it once */
     Expr *fn_expr = elab_form(e, call->as.list.items[1]);
+    e->once_fn_ok_form = prev_once_ok;
     if (!fn_expr) return NULL;
 
     /* Normalize `(async EXPR)` where EXPR is a BARE VALUE expression (not a
@@ -252,6 +258,20 @@ static bool elab_async_payload_rides_slot(const Type *t) {
         case TY_UINT32: case TY_INT16: case TY_UINT16: case TY_INT8:
         case TY_UINT8: case TY_SYM:
             return true;
+        /* await-of-spawn-returning-option-segfaults: an aggregate rides the
+         * slot too.  A by-value one in a box the spawn's typed wrapper
+         * makes (EX_ASYNC) and the await reads back (EX_AWAIT; the CPS
+         * continuation's Tier C slot load), a carrier or `:heap` one as the
+         * pointer word it already is.  Typed `int`, a `(Result int cstr)`'s
+         * `Err` binder printed as a number and a struct's fields were
+         * unreachable.  Concrete only: a type variable's monomorph is the
+         * generic spawn's, not this site's. */
+        case TY_STRUCT:
+            return true;
+        case TY_ADT:
+            return t->as.adt_.def != NULL;
+        case TY_APP:
+            return type_app_is_concrete_adt(t);
         default:
             return false;
     }
@@ -624,7 +644,10 @@ Expr *elab_catch_unwind(Elab *e, const Form *call) {
                   "(catch-unwind thunk) requires exactly one argument");
         return NULL;
     }
+    const struct Form *prev_once_ok = e->once_fn_ok_form;
+    e->once_fn_ok_form = call->as.list.items[1];   /* called once */
     Expr *thunk = elab_form(e, call->as.list.items[1]);
+    e->once_fn_ok_form = prev_once_ok;
     if (!thunk) return NULL;
     if (!catch_thunk_check(thunk, "catch-unwind")) return NULL;
     Type result_ty = catch_unwind_result_type(e, thunk, call->span);

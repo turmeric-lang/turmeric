@@ -25,7 +25,7 @@
 > function that holds a `handle`, a performing function) print the same.
 > Fixtures `rc-param-shared-view-cloned` and `cps-rc-param-shared-view-cloned`
 > (both leak-checked). Left over, each its own report:
-> [cps-rc-param-in-performing-fn-refused](../reported/cps-rc-param-in-performing-fn-refused.md)
+> [cps-rc-param-in-performing-fn-refused](cps-rc-param-in-performing-fn-refused.md)
 > (pre-existing) and
 > [rc-field-of-temp-struct-never-released](../reported/rc-field-of-temp-struct-never-released.md)
 > (a read of the rc field itself off a struct a call returns keeps its count;

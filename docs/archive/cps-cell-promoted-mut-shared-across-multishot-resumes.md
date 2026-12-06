@@ -19,7 +19,7 @@
   re-celled; the backend evicts every such shape it was tried with
   (`EX_SET_FIELD`, the captured `^mut`'s box), so none reaches a resume.
 - *An owning struct cell* -- moved to
-  [multishot-owned-local-dropped-once-per-run](../reported/multishot-owned-local-dropped-once-per-run.md).
+  [multishot-owned-local-dropped-once-per-run](multishot-owned-local-dropped-once-per-run.md).
   It is not a cell defect: an owning local with no cell at all is dropped
   once per run too (a double free), and no copy of the cell -- shared or
   re-celled by bytes -- can be right for a value two runs would each own.

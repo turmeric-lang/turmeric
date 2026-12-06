@@ -2,7 +2,7 @@
 
 **Severity: low-medium (a Drop instance that never runs, once per match).**
 Filed 2026-11-30; found while checking
-[closure-returning-affine-capture-drops-it-twice](closure-returning-affine-capture-drops-it-twice.md).
+[closure-returning-affine-capture-drops-it-twice](../archive/closure-returning-affine-capture-drops-it-twice.md).
 Not investigated beyond the repro.
 
 ## Repro

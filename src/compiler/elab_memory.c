@@ -207,7 +207,12 @@ Expr *elab_rc_of(Elab *e, const Form *call) {
         return NULL;
     }
 
+    /* closure-returning-affine-capture-drops-it-twice: a call-once closure
+     * reaches the rc checks below, which say why it cannot be shared. */
+    const struct Form *prev_once_ok = e->once_fn_ok_form;
+    e->once_fn_ok_form = call->as.list.items[1];
     Expr *inner = elab_form(e, call->as.list.items[1]);
+    e->once_fn_ok_form = prev_once_ok;
     if (!inner) return NULL;
 
     /* LT1: Reject wrapping a linear value in rc<T> */
@@ -223,13 +228,16 @@ Expr *elab_rc_of(Elab *e, const Form *call) {
     }
 
     /* UT1: Reject wrapping a unique value in rc<T> */
-    if (inner->kind == EX_VAR &&
-        inner->as.var.binding->is_unique) {
+    if ((inner->kind == EX_VAR &&
+         inner->as.var.binding->is_unique) ||
+        (inner->type.kind == TY_FN && inner->type.copy_kind == CK_UNIQUE)) {
         diag_emit_with_code(DIAG_ERROR, call->span,
                             TUR_E0202_UNIQUE_IN_RC,
                             "cannot wrap unique value '%s' in rc<T> -- "
                             "shared ownership violates uniqueness",
-                            inner->as.var.binding->name->name);
+                            inner->kind == EX_VAR
+                                ? inner->as.var.binding->name->name
+                                : "this closure");
         return NULL;
     }
 

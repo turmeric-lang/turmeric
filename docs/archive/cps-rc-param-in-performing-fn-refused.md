@@ -1,8 +1,12 @@
 # A performing function that takes an `rc` parameter is refused
 
+> **Fixed 2026-12-06** for a parameter the body only reads, or borrows. A
+> parameter the body keeps, and an `rc` result, are still refused:
+> [cps-rc-kept-param-or-result-in-performing-fn-refused](../reported/cps-rc-kept-param-or-result-in-performing-fn-refused.md).
+
 **Severity: medium (false refusal, compile error).** Flag-independent,
 compiled path; `tur --interpret` runs it. Filed 2026-12-05 while fixing
-[rc-param-handed-back-or-kept-from-a-global](../archive/rc-param-handed-back-or-kept-from-a-global.md).
+[rc-param-handed-back-or-kept-from-a-global](rc-param-handed-back-or-kept-from-a-global.md).
 
 ## Repro
 
@@ -50,3 +54,33 @@ lets an `rc` ride a multi-shot env by alias. A parameter the body keeps needs
 an owner for its count in the continuation env, and can stay refused at first.
 Admitting only the signature gate is not enough (tried 2026-12-05): the body
 then evicts as BODY-STRUCT-CORE.
+
+## Fix
+
+`elab_infer_rc_read_mask` (`src/compiler/elab_fns.c`) now also marks each
+parameter whose mask bit survives: `Binding.rc_param_lent`. Such a parameter,
+or a `^borrow` one (`rc_lent_word`, `src/compiler/emit_cps_ir.c`), is a plain
+word to the CPS backend, because the caller keeps the count and the callee
+releases nothing on any path:
+
+- `fn_sig_ok` admits it as a parameter;
+- `atom_ok` admits a read of it;
+- `cap_add` captures it as borrowed: a shallow copy into a continuation env,
+  as a `^borrow` capture is, so a `^multishot` resume reads it again and never
+  drops it;
+- `call_args_ok` admits it, or any `rc` atom, in a call slot whose callee
+  parameter is itself lent.
+
+A lambda that captures the parameter clones it into its env, as on the direct
+path. On the CPS path that env is reaped at the outermost entry boundary, so
+`rc/strong-count` reads one higher until then.
+
+The interpreter ran the plain case already. A `^multishot` handler over
+`(+ t (rc/strong-count x))` fell back to the single-shot fiber, because
+`ws_has_perform` (`src/turi/eval.c`) took `rc/strong-count` and `@x` for black
+boxes that may perform. An `rc` read, `rc/of`, `rc/clone` and `@` now perform
+exactly when their operand does.
+
+Fixture: `cps-rc-param-lent-across-perform` (leak-checked; one-shot,
+`^multishot`, a nested lend, a self call, a capturing lambda and a `^borrow`
+parameter).

@@ -1,0 +1,51 @@
+;; closure-returning-affine-capture-drops-it-twice: a lambda whose body hands
+;; out a captured ^affine value is call-once (typed unique).  Every shape here
+;; calls it at most once, so each is accepted and the live count returns to 0.
+(defn ctr [op : int] : int
+  ```c
+  static int64_t a = 0, f = 0;
+  if (op == 0) return ++a;
+  if (op == 1) return ++f;
+  return a - f;
+  ```)
+(defn live [] : int (ctr 2))
+(defopaque ^affine Res :int)
+(defn mk [v : int] : Res (ctr 0) (:: v Res))
+(defn rel [r : Res] : void (ctr 1) (:: r int) nil)
+(definstance Drop [Res] (drop [x] : void (rel x)))
+(defn peek [^borrow r : Res] : int (:: r int))
+
+;; bound by a let, called once
+(defn once [k : int] : int
+  (let [w    (mk k)
+        body (fn [] : Res w)]
+    (let [a (body)] (peek a))))
+
+;; a ^unique parameter carries the obligation; the callee calls it once
+(defn call1 [^unique f : (fn [] Res)] : int
+  (let [a (f)] (peek a)))
+(defn viaparam [k : int] : int
+  (let [w (mk k)]
+    (call1 (fn [] : Res w))))
+
+;; called where it is written
+(defn imm [k : int] : int
+  (let [w (mk k)]
+    (let [a ((fn [] : Res w))] (peek a))))
+
+;; a closure that only lends its capture is not call-once
+(defn lend [k : int] : int
+  (let [w    (mk k)
+        body (fn [] : int (peek w))]
+    (+ (body) (body))))
+
+(defn main [] : int
+  (println (once 3))
+  (println (live))
+  (println (viaparam 5))
+  (println (live))
+  (println (imm 6))
+  (println (live))
+  (println (lend 4))
+  (println (live))
+  0)

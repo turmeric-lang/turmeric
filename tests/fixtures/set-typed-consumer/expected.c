@@ -2853,8 +2853,47 @@ static void __dk_reap_push(void *p, unsigned char kind) {
 }
 __attribute__((unused)) static DK *__dk_reap_keep(DK *k) { __dk_reap_push(k, 1); return k; }
 __attribute__((unused)) static tur_dkw __dk_reap_ptr(tur_dkw p) { __dk_reap_push((void *)p, 0); return p; }
+typedef struct { void **v; unsigned char *kind; size_t n, cap; } __dk_parked;
+static int64_t *__dk_kslot_v[64];
+static int __dk_kslot_n = 0;
+__attribute__((unused)) static void __dk_kslot_note(int64_t *slot) {
+    for (int i = 0; i < __dk_kslot_n; i++) if (__dk_kslot_v[i] == slot) return;
+    if (__dk_kslot_n < 64) __dk_kslot_v[__dk_kslot_n++] = slot; else tur_dk_pinned = 1;
+}
+__attribute__((unused)) static bool __dk_kslots_held(void) {
+    for (int i = 0; i < __dk_kslot_n; i++) if (*__dk_kslot_v[i]) return true;
+    return false;
+}
+__attribute__((unused)) static bool __dk_parked_has(const void *p, unsigned char kind) {
+    if (!__dk_reap_n || __dk_reap_kind[0] != 6) return false;
+    const __dk_parked *s = (const __dk_parked *)__dk_reap_v[0];
+    for (size_t i = s->n; i-- > 0; ) if (s->v[i] == p && s->kind[i] == kind) return true;
+    return false;
+}
+__attribute__((unused)) static void __dk_reap_park(void) {
+    if (!__dk_reap_n) return;
+    __dk_parked *s;
+    size_t from = 0;
+    if (__dk_reap_kind[0] == 6) { s = (__dk_parked *)__dk_reap_v[0]; from = 1; }
+    else if (!(s = (__dk_parked *)calloc(1, sizeof *s))) { tur_dk_pinned = 1; return; }
+    size_t add = __dk_reap_n - from;
+    if (s->n + add > s->cap) {
+        size_t nc = s->cap ? s->cap : 16;
+        while (nc < s->n + add) nc *= 2;
+        void **nv = (void **)realloc(s->v, nc * sizeof(void *));
+        if (nv) s->v = nv;
+        unsigned char *nk = nv ? (unsigned char *)realloc(s->kind, nc) : NULL;
+        if (nk) s->kind = nk;
+        if (!nv || !nk) { if (!from) { free(s->v); free(s->kind); free(s); } tur_dk_pinned = 1; return; }
+        s->cap = nc;
+    }
+    memcpy(s->v + s->n, __dk_reap_v + from, add * sizeof(void *));
+    memcpy(s->kind + s->n, __dk_reap_kind + from, add);
+    s->n += add;
+    __dk_reap_v[0] = (void *)s; __dk_reap_kind[0] = 6; __dk_reap_n = 1;
+}
 __attribute__((unused)) static tur_dkw __dk_reap_ptr_once(tur_dkw p) {
-    if (!p) return p;
+    if (!p || __dk_parked_has((const void *)p, 0)) return p;
     for (size_t i = __dk_reap_n; i-- > 0; )
         if (__dk_reap_v[i] == (void *)p && __dk_reap_kind[i] == 0) return p;
     __dk_reap_push((void *)p, 0);
@@ -2880,7 +2919,7 @@ static DK *dk_frame_resume_borrow_owned(DKResumeFrame fn, tur_dkw env, size_t si
 }
 __attribute__((unused)) static tur_dkw __dk_reap_closure(tur_dkw p) { __dk_reap_push((void *)p, 2); return p; }
 __attribute__((unused)) static tur_dkw __dk_reap_closure_once(tur_dkw p) {
-    if (!p) return p;
+    if (!p || __dk_parked_has((const void *)p, 2)) return p;
     for (size_t i = __dk_reap_n; i-- > 0; )
         if (__dk_reap_v[i] == (void *)p && __dk_reap_kind[i] == 2) return p;
     __dk_reap_push((void *)p, 2);
@@ -2923,13 +2962,33 @@ __attribute__((unused)) static int64_t __dk_reap_ccont_with(int64_t c, __dk_ccon
     return 0;
 }
 #define __dk_reap_ccont(c) __dk_reap_ccont_with((c), tur_cloneable_cont_drop)
-static void __dk_reap_run(void) {
-    for (size_t i = 0; i < __dk_reap_n && !tur_dk_pinned; i++) {
-        if (__dk_reap_kind[i] == 1) dk_free((DK *)__dk_reap_v[i]);
-        else if (__dk_reap_kind[i] == 2) TUR_CLOSURE_DROP(__dk_reap_v[i]);
-        else if (__dk_reap_kind[i] == 4) { if (__dk_ccont_drop_fn) __dk_ccont_drop_fn((int64_t)(intptr_t)__dk_reap_v[i]); }
-        else free(__dk_reap_v[i]);
+typedef struct { void (*drop)(void *); size_t n; } __dk_spine_hdr;
+__attribute__((unused)) static void __dk_reap_spine(void (*drop)(void *), const void *v, size_t n) {
+    __dk_spine_hdr *h = (__dk_spine_hdr *)malloc(sizeof(__dk_spine_hdr) + n);
+    if (!h) return;
+    h->drop = drop; h->n = n;
+    memcpy((void *)(h + 1), v, n);
+    __dk_reap_push((void *)h, 5);
+}
+__attribute__((unused)) static void __dk_reap_free1(void *p, unsigned char kd) {
+    if (kd == 1) dk_free((DK *)p);
+    else if (kd == 2) TUR_CLOSURE_DROP(p);
+    else if (kd == 4) { if (__dk_ccont_drop_fn) __dk_ccont_drop_fn((int64_t)(intptr_t)p); }
+    else if (kd == 5) { __dk_spine_hdr *__h = (__dk_spine_hdr *)p; __h->drop((void *)(__h + 1)); free(__h); }
+    else if (kd == 6) {
+        __dk_parked *s = (__dk_parked *)p;
+        for (size_t j = 0; j < s->n && !tur_dk_pinned; j++) __dk_reap_free1(s->v[j], s->kind[j]);
+        if (tur_dk_pinned) return;
+        free(s->v); free(s->kind); free(s);
     }
+    else free(p);
+}
+static void __dk_reap_run(void) {
+#if !(defined(TUR_GC_ON) && TUR_GC_ON)
+    if (__dk_kslot_n && !tur_dk_pinned && __dk_kslots_held()) { __dk_reap_park(); return; }
+#endif
+    for (size_t i = 0; i < __dk_reap_n && !tur_dk_pinned; i++)
+        __dk_reap_free1(__dk_reap_v[i], __dk_reap_kind[i]);
     free(__dk_reap_v); free(__dk_reap_kind);
     __dk_reap_v = NULL; __dk_reap_kind = NULL; __dk_reap_n = __dk_reap_cap = 0;
 }

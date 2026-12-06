@@ -948,6 +948,18 @@ static Expr *elab_form_impl(Elab *e, Form *f) {
             if (!binding_check_not_moved(b, f->span, "binding")) {
                 return NULL;
             }
+            /* closure-returning-affine-capture-drops-it-twice: a call-once
+             * closure named as a VALUE (a call head does not come here) only
+             * where the obligation travels with it. */
+            if (b->type.kind == TY_FN && !b->is_continuation &&
+                (b->is_unique || b->is_linear ||
+                 b->type.copy_kind == CK_UNIQUE || b->type.copy_kind == CK_LINEAR)) {
+                Type ot = b->type;
+                if (b->is_linear || ot.copy_kind == CK_LINEAR) ot.copy_kind = CK_LINEAR;
+                else ot.copy_kind = CK_UNIQUE;
+                if (!elab_once_fn_value_ok(e, f, ot, b->name->name, f->span))
+                    return NULL;
+            }
             /* LT1: Check for use-after-consume of a linear binding */
             if (b->is_linear) {
                 if (b->is_linear_consumed) {

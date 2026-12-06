@@ -1,0 +1,47 @@
+;; closure-returning-affine-capture-drops-it-twice: a lambda whose body hands
+;; out a captured ^affine value may be called at most once.  Each defn below
+;; would hand the one `Res` to two owners -- a double drop -- and is refused.
+(defopaque ^affine Res :int)
+(defn mk [v : int] : Res (:: v Res))
+(defn rel [r : Res] : void (:: r int) nil)
+(definstance Drop [Res] (drop [x] : void (rel x)))
+(defn peek [^borrow r : Res] : int (:: r int))
+
+;; called twice
+(defn twice [k : int] : int
+  (let [w    (mk k)
+        body (fn [] : Res w)]
+    (let [a (body)
+          b (body)]
+      (+ (peek a) (peek b)))))
+
+;; handed to a plain (fn ...) parameter, which calls it twice
+(defn call2 [f : (fn [] Res)] : int
+  (let [a (f) b (f)] (+ (peek a) (peek b))))
+(defn viaparam [k : int] : int
+  (let [w (mk k)]
+    (call2 (fn [] : Res w))))
+
+;; called in a loop
+(defn loopy [k : int] : int
+  (let [w      (mk k)
+        body   (fn [] : Res w)
+        ^mut s 0
+        ^mut i 0]
+    (while (< i 2)
+      (let [a (body)] (set! s (+ s (peek a))))
+      (set! i (+ i 1)))
+    s))
+
+;; returned through a plain fn type
+(defn mkc [k : int] : (fn [] Res)
+  (let [w (mk k)] (fn [] : Res w)))
+
+;; stored in a struct field
+(defstruct Box [f : (fn [] Res)])
+(defn boxed [k : int] : int
+  (let [w  (mk k)
+        bx (Box (fn [] : Res w))]
+    (peek ((.f bx)))))
+
+(defn main [] : int 0)

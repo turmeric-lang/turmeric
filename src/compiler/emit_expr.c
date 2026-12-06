@@ -1259,6 +1259,22 @@ bool emit_type_is_byvalue_adt(EmitCtx *ctx, Type t) {
     return false;
 }
 
+/* await-of-spawn-returning-option-segfaults: does an async payload of type
+ * `t` cross the future's one-word slot in a box?  A by-value aggregate (an
+ * `(Option int)` monomorph, a plain struct) does: the spawn's typed wrapper
+ * mallocs a copy (EX_ASYNC) and the await reads it back (EX_AWAIT; a CPS
+ * continuation's Tier C slot load reads the same box).  A carrier or `:heap`
+ * value is already the pointer word. */
+static bool async_payload_is_boxed(EmitCtx *ctx, const Type *t) {
+    if (t->kind != TY_ADT && t->kind != TY_STRUCT && t->kind != TY_APP) return false;
+    Type r = emit_resolve_type(ctx, *t);
+    if (!emit_type_is_byvalue_adt(ctx, *t) &&
+        !(r.kind == TY_STRUCT && !type_is_heap_struct(r)))
+        return false;
+    const char *c = emit_type_c_name(ctx, *t);
+    return c && !strchr(c, '*') && strcmp(c, "int64_t") != 0;
+}
+
 /* SR1: true when `t` resolves to a by-value MULTI-VARIANT sum -- the population
  * SR1 moves onto the by-value ABI, and nothing else.
  *
@@ -20862,6 +20878,15 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
              * int-class result keeps the plain int64 spawn, byte-identical. */
             const Type *apl = &e->as.async_.payload;
             bool apl_typed = false;
+            /* await-of-spawn-returning-option-segfaults: a by-value
+             * aggregate result (an `(Option int)` monomorph, a struct) is two
+             * or more words.  The plain spawn calls the thunk as `int64_t
+             * (*)(void *)` and keeps the first word -- the tag -- which the
+             * await side then reads as a pointer to the value.  The typed
+             * wrapper boxes it instead: one word, the box, the carrier every
+             * aggregate in a word slot uses. */
+            bool apl_agg = async_payload_is_boxed(ctx, apl);
+            if (apl_agg) apl_typed = true;
             switch (apl->kind) {
                 case TY_BOOL: case TY_FLOAT: case TY_FLOAT64: case TY_FLOAT32:
                 case TY_CSTR: case TY_PTR_VOID: case TY_SYM:
@@ -21058,9 +21083,17 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                         buf_printf(pbuf, "    %s (*__f)(void) = (%s (*)(void))(intptr_t)__env;\n", pc, pc);
                         buf_printf(pbuf, "    %s __v = __f();\n", pc);
                     }
+                    if (apl_agg) {
+                        buf_printf(pbuf, "    %s *__bx = (%s *)malloc(sizeof(%s));\n"
+                                         "    *__bx = __v;\n"
+                                         "    TUR_REGION_NOTE_WORDS(__bx, sizeof *__bx);\n"
+                                         "    return (int64_t)(intptr_t)__bx;\n",
+                                   pc, pc, pc);
+                    } else {
                     char *wbits = emit_word_slot_bits(apl, "__v");
                     buf_printf(pbuf, "    return %s;\n", wbits);
                     free(wbits);
+                    }
                     buf_puts(pbuf, "}\n\n");
                     }
                     indent_buf(body, ctx->indent);
@@ -21213,6 +21246,27 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                     rc = emit_type_c_name(ctx, *wpl);
                     snprintf(rexpr, sizeof rexpr, "(%s)(intptr_t)(%s)", rc, tmp);
                     break;
+                case TY_STRUCT: case TY_ADT: case TY_APP: {
+                    /* await-of-spawn-returning-option-segfaults: a by-value
+                     * aggregate arrives in the box the spawn's typed wrapper
+                     * made.  An await that owns its future (a spawn written
+                     * at the await) is the box's only reader, so it frees it;
+                     * a held future may be awaited again and keeps it. */
+                    const char *wc = emit_type_c_name(ctx, *wpl);
+                    if (async_payload_is_boxed(ctx, wpl)) {
+                        rc = wc;
+                        if (fx && fx->kind == EX_ASYNC)
+                            snprintf(rexpr, sizeof rexpr,
+                                     "({ %s *__bx = (%s *)(intptr_t)(%s); %s __v = *__bx; free(__bx); __v; })",
+                                     wc, wc, tmp, wc);
+                        else
+                            snprintf(rexpr, sizeof rexpr, "(*(%s *)(intptr_t)(%s))", wc, tmp);
+                    } else if (wc && strcmp(wc, "int64_t") != 0) {
+                        rc = wc;
+                        snprintf(rexpr, sizeof rexpr, "(%s)(intptr_t)(%s)", rc, tmp);
+                    }
+                    break;
+                }
                 default:
                     break;
             }

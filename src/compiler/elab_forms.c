@@ -4830,7 +4830,10 @@ Expr *elab_let(Elab *e, const Form *call) {
         memcpy(prev_pap, e->pap_borrowed, sizeof prev_pap);
         e->pap_borrow_form = init_form;
         e->n_pap_borrowed = 0;
+        const struct Form *prev_once_ok = e->once_fn_ok_form;
+        e->once_fn_ok_form = init_form;   /* a call-once closure may be bound */
         Expr *init = elab_form(e, init_form);
+        e->once_fn_ok_form = prev_once_ok;
         pending_pap_n = e->n_pap_borrowed;
         memcpy(pending_pap, e->pap_borrowed, sizeof pending_pap);
         e->pap_borrow_form = prev_pap_form;
@@ -7149,7 +7152,10 @@ Expr *elab_letrec(Elab *e, const Form *call) {
             }
         }
         pre_b[k]->letrec_elaborating = true;
+        const struct Form *prev_once_ok = e->once_fn_ok_form;
+        e->once_fn_ok_form = init_form;   /* a call-once closure may be bound */
         Expr *init = elab_form(e, init_form);
+        e->once_fn_ok_form = prev_once_ok;
         pre_b[k]->letrec_elaborating = false;
         e->letrec_self_group   = NULL;
         e->letrec_self_group_n = 0;
@@ -9119,11 +9125,25 @@ static Expr *elab_while_inner(Elab *e, const Form *call, WhileLinear *wl) {
         bool leaves = elab_tail_leaves(body);
         for (uint32_t i = 0; !leaves && i < n_loop_bindings; i++) {
             Binding *lb = loop_bindings[i];
-            if ((!lb->scope_drop_inst && !lb->own_moved) || loop_moved_before[i])
+            /* closure-returning-affine-capture-drops-it-twice: so is a
+             * call-once closure (one whose body consumes a captured ^affine
+             * or ^unique value, typed CK_UNIQUE by elab_fn) called in the
+             * body -- each iteration's call hands the capture out again. */
+            bool once_fn = lb->is_unique && lb->type.kind == TY_FN;
+            if ((!lb->scope_drop_inst && !lb->own_moved && !once_fn) ||
+                loop_moved_before[i])
                 continue;
             if (!elab_path_consumed(lb, loop_moved_before[i], lb->is_moved,
                                     loop_usage_before[i], lb->usage_state))
                 continue;
+            if (once_fn)
+                diag_emit_with_code(DIAG_ERROR, call->span, TUR_E0201_UNIQUE_COPY,
+                                    "'%s' consumes a value it captured, so it may be "
+                                    "called at most once -- it is called inside this "
+                                    "loop's body, and a second iteration would call it "
+                                    "again; call it before or after the loop",
+                                    lb->name->name);
+            else
             diag_emit_with_code(DIAG_ERROR, call->span, TUR_E0005_USE_AFTER_MOVE,
                                 "use-after-move: '%s' is moved inside this loop's body, "
                                 "so a second iteration would use it after the move -- "

@@ -1,0 +1,4 @@
+TUR-E0102
+'body' consumes a value it captured, so it may be called exactly once
+this closure consumes a value it captured, so it may be called exactly once
+pass it to a ^linear parameter

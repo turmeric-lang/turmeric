@@ -10242,6 +10242,21 @@ static bool ws_has_perform(const Expr *e) {
     case EX_ASCRIBE:      return ws_has_perform(e->as.ascribe_.inner);
     case EX_BORROW_IMMUT: return ws_has_perform(e->as.borrow_immut_.expr);
     case EX_RC_FROM_REF:  return ws_has_perform(e->as.rc_from_ref_.expr);
+    /* A read of an rc or a ref, and wrapping or cloning one, perform nothing
+     * themselves (cps-rc-param-in-performing-fn-refused: `(+ t
+     * (rc/strong-count x))` after a `^multishot` perform fell back to the
+     * fiber).  `rc/drop` is transparent too: reaching zero runs
+     * turi_rc_drop_value, which only releases nested rc counts and never
+     * calls user code (multishot-owned-local-dropped-once-per-run: the
+     * injected scope-exit drop of an rc local bound after a `^multishot`
+     * perform forced the fiber). */
+    case EX_DEREF:        return ws_has_perform(e->as.deref_.expr);
+    case EX_RC_OF:        return ws_has_perform(e->as.rc_of_.expr);
+    case EX_RC_CLONE:     return ws_has_perform(e->as.rc_clone_.expr);
+    case EX_RC_PTR:       return ws_has_perform(e->as.rc_ptr_.expr);
+    case EX_RC_COUNT:     return ws_has_perform(e->as.rc_count_.expr);
+    case EX_RC_DROP:      return !e->as.rc_drop_.elide &&
+                                 ws_has_perform(e->as.rc_drop_.expr);
     case EX_REF:          return ws_has_perform(e->as.ref_.expr);
     case EX_EXISTS_PACK:  return ws_has_perform(e->as.exists_pack_.value);
     case EX_UNION_INJECT: return ws_has_perform(e->as.union_inject_.value);

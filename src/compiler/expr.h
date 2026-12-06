@@ -448,6 +448,13 @@ struct Binding {
      * op (fs/tmpfile-free) remains the single legal consumption.  See
      * docs/archive/history/stdlib-linear-handle-borrows.md. */
     bool          is_borrow;
+    /* cps-rc-param-in-performing-fn-refused: an `rc` parameter its function
+     * only reads (the bit elab_infer_rc_read_mask sets in the function's
+     * rc_read_param_mask).  The caller lends the handle and the callee
+     * releases nothing, so the CPS backend may carry it as a bare word --
+     * across the signature, a continuation env and a call slot -- as it does
+     * a `^borrow` one. */
+    bool          rc_param_lent;
     /* owned-containers-plan: a `^own` parameter -- the mirror of ^borrow.
      * The callee takes ownership of what it is handed, so the caller may not
      * use it again.  Recorded on the function as own_param_mask; checked at

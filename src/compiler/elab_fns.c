@@ -533,9 +533,10 @@ bool localowned_binding_is_confined(const Expr *body, const Binding *b,
  * substructural state, recorded before a lambda body is elaborated so the body's
  * effect on it can be read off afterwards.  See the snapshot in elab_fn. */
 typedef struct FnCaptureLinSnap {
-    Binding *binding;
-    bool     was_consumed;   /* is_linear_consumed before the body */
-    bool     was_moved;      /* is_moved before the body */
+    Binding   *binding;
+    bool       was_consumed;   /* is_linear_consumed before the body */
+    bool       was_moved;      /* is_moved before the body */
+    UsageState was_usage;      /* usage_state before the body (^affine) */
 } FnCaptureLinSnap;
 
 /* closure-drop-glue S1c: a scalar Copy type kind -- safe to hold in / bare-free
@@ -10053,6 +10054,8 @@ static void elab_infer_rc_read_mask(Binding *b, Binding **params, uint32_t n_par
                                     const Expr *body) {
     b->rc_read_param_mask = 0;
     b->rc_param_opaque = false;
+    for (uint32_t i = 0; i < n_params; i++)
+        if (params[i]) params[i]->rc_param_lent = false;
     uint32_t cand = 0;
     for (uint32_t i = 0; i < n_params && i < 32; i++) {
         const Binding *pb = params[i];
@@ -10074,6 +10077,8 @@ static void elab_infer_rc_read_mask(Binding *b, Binding **params, uint32_t n_par
         }
     } while (m != prev);
     b->rc_read_param_mask = m;
+    for (uint32_t i = 0; i < n_params && i < 32; i++)
+        if (params[i]) params[i]->rc_param_lent = (m >> i) & 1u;
 }
 
 void elab_infer_nonretain_masks(Binding *b, Binding **params, uint32_t n_params,
@@ -16467,7 +16472,8 @@ static Expr *elab_fn_impl(Elab *e, const Form *call) {
     uint32_t n_lin_snap = 0;
     for (const Scope *cur = e->scope; cur; cur = cur->parent)
         for (uint32_t i = 0; i < cur->n; i++)
-            if (cur->bindings[i]->is_linear || cur->bindings[i]->is_unique)
+            if (cur->bindings[i]->is_linear || cur->bindings[i]->is_unique ||
+                cur->bindings[i]->is_affine)
                 n_lin_snap++;
     FnCaptureLinSnap *lin_snap =
         (FnCaptureLinSnap *)arena_alloc(e->arena,
@@ -16478,10 +16484,11 @@ static Expr *elab_fn_impl(Elab *e, const Form *call) {
         for (const Scope *cur = e->scope; cur; cur = cur->parent)
             for (uint32_t i = 0; i < cur->n; i++) {
                 Binding *b = cur->bindings[i];
-                if (!b->is_linear && !b->is_unique) continue;
+                if (!b->is_linear && !b->is_unique && !b->is_affine) continue;
                 lin_snap[k].binding       = b;
                 lin_snap[k].was_consumed  = b->is_linear_consumed;
                 lin_snap[k].was_moved     = b->is_moved;
+                lin_snap[k].was_usage     = b->usage_state;
                 k++;
             }
     }
@@ -16636,13 +16643,25 @@ static Expr *elab_fn_impl(Elab *e, const Form *call) {
     for (uint32_t ci = 0; ci < n_captures && !(capture_consumes_linear
                                                && capture_consumes_unique); ci++) {
         Binding *cb = captures[ci];
-        if (!cb->is_linear && !cb->is_unique) continue;
+        if (!cb->is_linear && !cb->is_unique && !cb->is_affine) continue;
         for (uint32_t si = 0; si < n_lin_snap; si++) {
             if (lin_snap[si].binding != cb) continue;
             /* Transitioned during THIS body: the body is what consumed it. */
             if (cb->is_linear && cb->is_linear_consumed && !lin_snap[si].was_consumed)
                 capture_consumes_linear = true;
             if (cb->is_unique && cb->is_moved && !lin_snap[si].was_moved)
+                capture_consumes_unique = true;
+            /* closure-returning-affine-capture-drops-it-twice: an `^affine`
+             * capture the body USES (returns it, hands it to a consuming
+             * parameter) spends its one use per call.  A `^borrow` argument
+             * rolls the use back (LB1), so a read does not count.  At most
+             * once is exactly the unique obligation: a second call is
+             * TUR-E0201, and an uncalled closure is dropped with its env,
+             * which releases the capture. */
+            if (cb->is_affine && !cb->is_continuation &&
+                ((lin_snap[si].was_usage == USAGE_UNUSED &&
+                  cb->usage_state != USAGE_UNUSED) ||
+                 (cb->is_moved && !lin_snap[si].was_moved)))
                 capture_consumes_unique = true;
             break;
         }
@@ -17247,6 +17266,13 @@ static Expr *elab_fn_impl(Elab *e, const Form *call) {
          * twin satisfies.  The user-facing signature: no env shift. */
         for (uint32_t i = 0; i < n_params; i++)
             FN_ARG_SET(clo_ty.as.fn, i, FA_BORROW, params[i]->is_borrow);
+        /* closure-returning-affine-capture-drops-it-twice: a lambda that
+         * consumes a capture is call-once; it may only be written where the
+         * obligation travels with it (elab_once_fn_value_ok). */
+        if (!elab_once_fn_value_ok(e, call, clo_ty, NULL, call->span)) {
+            free(captures);
+            return NULL;
+        }
         Expr *closure_expr = expr_new(e->arena, EX_CLOSURE, clo_ty, call->span);
         closure_expr->as.closure_.closure = closure;
 

@@ -143,13 +143,12 @@ defn main [] : int
   0
 ```
 
-One engine bug breaks this rule today: in compiled code (and `tur jit`), an
-owning local -- a struct holding a `ref`, say -- that is live across the
-`perform` is copied into every run and dropped by every run, a double free
-with no diagnostic
-([multishot-owned-local-dropped-once-per-run](https://github.com/turmeric-lang/turmeric/blob/main/docs/reported/multishot-owned-local-dropped-once-per-run.md)).
-Keep owning values out of the stretch of a body a `^multishot` clause resumes,
-or pass the plain fields you need. (A `^mut` the backend keeps in a heap cell
+An owning local -- a struct with a `ref` or `rc` field, an `rc` or `ref` -- that
+is live across the `perform` would be copied into every run and freed by every
+run, so TUR-E0500 refuses it (below). Bind it after the `perform`, so each run
+makes its own, or pass the plain fields you need
+([multishot-owned-local-dropped-once-per-run](https://github.com/turmeric-lang/turmeric/blob/main/docs/archive/multishot-owned-local-dropped-once-per-run.md)).
+(A `^mut` the backend keeps in a heap cell
 used to be shared by every run too; since 2026-11-29 each run gets its own,
 unless a closure captures it --
 [cps-cell-promoted-mut-shared-across-multishot-resumes](https://github.com/turmeric-lang/turmeric/blob/main/docs/archive/cps-cell-promoted-mut-shared-across-multishot-resumes.md).)
@@ -162,7 +161,11 @@ unless a closure captures it --
   struct `^copy`, or pass the fields you need. The check covers only the
   clause. The continuation is checked too: a `^unique` or `^linear` value the
   *handled body* holds across a `perform` the clause answers and uses after it
-  is refused, since every resume would use it again. A `perform` inside a
+  is refused, since every resume would use it again. So is a value the body
+  owns and frees at its scope's end -- a struct with a `ref` or `rc` field, an
+  `rc` or `ref` local, an owning `^mut` a loop keeps across the `perform` --
+  even when nothing reads it after the `perform`, since every run would free
+  it. A `perform` inside a
   called function is followed to four calls deep; one behind an indirect call
   is not seen
   ([multishot-capture-check-skips-the-continuation](https://github.com/turmeric-lang/turmeric/blob/main/docs/archive/multishot-capture-check-skips-the-continuation.md)).
