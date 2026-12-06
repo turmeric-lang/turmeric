@@ -9674,6 +9674,11 @@ static void emit_abi_scan_slot_init(EmitCtx *ctx, const Expr *init,
 static void emit_abi_scan_expr(EmitCtx *ctx, const Expr *e,
                                const Expr **items, uint32_t n_items) {
     if (!e) return;
+    /* owned containers: the drop a call runs after itself (emit_rarg_call)
+     * names a generic (`vec-free-o`) no other node may call -- a drop under
+     * the flag is not a child of the call. */
+    if (e->kind == EX_CALL && e->owned_rarg_drop)
+        emit_abi_scan_expr(ctx, e->owned_rarg_drop, items, n_items);
     switch (e->kind) {
         case EX_PROGRAM:
             for (uint32_t i = 0; i < e->as.program.n; i++) {
@@ -9685,6 +9690,15 @@ static void emit_abi_scan_expr(EmitCtx *ctx, const Expr *e,
                 const Expr *saved_scan_fn = ctx->current_scan_fn;
                 ctx->current_scan_fn = e;
                 emit_abi_scan_expr(ctx, e->as.fn_def_.fn->body, items, n_items);
+                /* ...and the drops its self tail calls run on the back edge
+                 * (owned_tco_drops: its own, or -- a named let's loop -- the
+                 * loop binding's, owned_loop_of). */
+                const Binding *tb = e->as.fn_def_.fn->binding;
+                if (tb && tb->owned_loop_of) tb = tb->owned_loop_of;
+                if (tb && tb->owned_tco_drops)
+                    for (uint32_t i = 0; i < 32; i++)
+                        if (tb->owned_tco_drops[i])
+                            emit_abi_scan_expr(ctx, tb->owned_tco_drops[i], items, n_items);
                 ctx->current_scan_fn = saved_scan_fn;
             }
             break;

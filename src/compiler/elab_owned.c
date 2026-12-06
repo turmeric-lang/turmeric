@@ -1456,14 +1456,40 @@ static uint32_t ov_own_mask(const Binding *fb);
 static const Binding *g_ov_pl_self;
 static uint32_t g_ov_pl_bit;
 
+/* named-let-loop-owned-container-leaks: a named let's loop, `(letrec [loop
+ * (fn ..)] (loop a ..))` (elab_owned_named_loop), stands for its entry call:
+ * that call, and the loop's lambda in *lam.  Any other expression is itself
+ * (*lam NULL); a letrec of such a loop whose body is not that call, NULL. */
+static const Expr *ov_named_loop_entry(const Expr *x, const Expr **lam) {
+    *lam = NULL;
+    if (!x || x->kind != EX_LETREC || x->as.let_.n != 1) return x;
+    const Binding *lb = x->as.let_.bindings[0].binding;
+    if (!lb || !lb->owned_local_fn) return x;
+    *lam = x->as.let_.bindings[0].init;
+    const Expr *c = ov_peel(x->as.let_.body);
+    if (!c || c->kind != EX_CALL || c->as.call_.fn_binding != lb) return NULL;
+    return c;
+}
+
+/* ...and does the loop's lambda capture `b`? */
+static bool ov_named_loop_captures(const Expr *lam, const Binding *b) {
+    const Expr *l = ov_peel(lam);
+    if (!l || l->kind != EX_CLOSURE || !l->as.closure_.closure) return false;
+    const struct Closure *c = l->as.closure_.closure;
+    for (uint32_t i = 0; i < c->n_captures; i++)
+        if (c->captures[i] == b) return true;
+    return false;
+}
+
 static bool ov_returns_call_alias(OvWalk *w, const Expr *init, bool walk) {
-    const Expr *x = ov_peel(init);
+    const Expr *nl_lam = NULL;
+    const Expr *x = ov_named_loop_entry(ov_peel(init), &nl_lam);
     if (!x || x->kind != EX_CALL || x->as.call_.fn_expr || x->as.call_.ctor ||
         !call_dispatch_is_static(x) || x->as.call_.wants_tailcall)
         return false;
     const Binding *fb = x->as.call_.fn_binding;
     bool pl_self = g_ov_part_alias && fb && g_ov_pl_self && fb == g_ov_pl_self;
-    if (!fb || !fb->is_global || fb->body_is_inline_c ||
+    if (!fb || !(fb->is_global || fb->owned_local_fn) || fb->body_is_inline_c ||
         (!pl_self && g_ov_cur_fn && fb->name == g_ov_cur_fn))
         return false;
     int hj = -1;
@@ -1486,6 +1512,8 @@ static bool ov_returns_call_alias(OvWalk *w, const Expr *init, bool walk) {
     }
     if (hj < 0) return false;
     if (!walk) return true;
+    /* (a loop's lambda that captures the handle uses it too) */
+    if (nl_lam && !ov_ok(w, nl_lam, false)) return false;
     for (uint32_t i = 0; i < x->as.call_.n_args; i++)
         if ((int)i != hj && !ov_ok(w, x->as.call_.args[i], false)) return false;
     return ov_ok(w, x->as.call_.dict_arg, false);
@@ -2686,8 +2714,10 @@ static bool ov_ok(OvWalk *w, const Expr *x, bool value_free) {
                 }
             }
             const Binding *fb = x->as.call_.fn_binding;
-            bool fb_static = fb && fb->is_global && call_dispatch_is_static(x) &&
-                             !x->as.call_.ctor;
+            /* (a named let's loop whose facts were inferred is one too:
+             * what it does with a parameter is all an argument meets) */
+            bool fb_static = fb && (fb->is_global || fb->owned_local_fn) &&
+                             call_dispatch_is_static(x) && !x->as.call_.ctor;
             const char *nm = ov_fn_name(fb);
             const Expr *hoist = (x == w->arghoist_call) ? w->arghoist : NULL;
             for (uint32_t i = 0; i < x->as.call_.n_args; i++) {
@@ -3889,7 +3919,8 @@ static bool ov_fresh(const Expr *x, int depth) {
             if (x->as.call_.fn_expr || x->as.call_.ctor) return false;
             const Binding *fb = x->as.call_.fn_binding;
             const char *nm = ov_fn_name(fb);
-            if (!fb || !fb->is_global || !nm) return false;
+            /* (or a named let's loop, named-let-loop-owned-container-leaks) */
+            if (!fb || !(fb->is_global || fb->owned_local_fn) || !nm) return false;
             if (ov_fresh_ctor_name(nm)) return true;
             /* P7: a container element taken out of the container that owned
              * it -- `(vec-remove! vv 0)`, `(vec-pop! vv)` -- which R1 moved
@@ -3942,6 +3973,10 @@ static bool ov_fresh(const Expr *x, int depth) {
         }
         case EX_LET:
             return ov_let_yields_fresh(x, depth);
+        case EX_LETREC:
+            /* named-let-loop-owned-container-leaks: a named let's value is
+             * its entry call's (its binding is the loop's lambda). */
+            return ov_fresh(x->as.let_.body, depth + 1);
         case EX_MATCH: {
             /* P5: a `match` on a fresh optional container (or a carrier sum
              * of containers), each arm's value fresh or the arm's own
@@ -13065,12 +13100,14 @@ static void ov_mut_optc_local(Elab *e, LetBinding *binds, uint32_t n_binds, uint
  * it holds the argument only by being it; and not a `^mut` local, whose word
  * may change before the drop compares it. */
 static const Binding *ov_ralias_local(const Expr *init) {
-    const Expr *x = ov_peel(init);
+    /* (a named let's loop, `(let loop [.. m m0] ..)`, is its entry call) */
+    const Expr *nl_lam = NULL;
+    const Expr *x = ov_named_loop_entry(ov_peel(init), &nl_lam);
     if (!x || x->kind != EX_CALL || x->as.call_.fn_expr || x->as.call_.ctor ||
         !call_dispatch_is_static(x) || x->as.call_.wants_tailcall)
         return NULL;
     const Binding *fb = x->as.call_.fn_binding;
-    if (!fb || !fb->is_global || fb->body_is_inline_c ||
+    if (!fb || !(fb->is_global || fb->owned_local_fn) || fb->body_is_inline_c ||
         !fb->owned_vec_returns_fresh_or_param || !fb->owned_vec_returns_param_mask ||
         (g_ov_cur_fn && fb->name == g_ov_cur_fn))
         return NULL;
@@ -13091,7 +13128,7 @@ static const Binding *ov_ralias_local(const Expr *init) {
         if (!a || a->kind != EX_VAR || !a->as.var.binding || !type_eq(ra->type, x->type))
             return NULL;
         const Binding *b = a->as.var.binding;
-        if (b->is_global || b->is_mut) return NULL;
+        if (b->is_global || b->is_mut || ov_named_loop_captures(nl_lam, b)) return NULL;
         m = b;
     }
     return m;
@@ -16330,7 +16367,7 @@ static bool ov_fn_infers(const Binding *fb) {
 }
 
 static bool ov_facts_final(const Binding *fb) {
-    return fb->nonretain_inferred && !fb->owned_facts_waiting;
+    return (fb->nonretain_inferred || fb->owned_local_fn) && !fb->owned_facts_waiting;
 }
 
 static bool ov_r2_defer_lend(const Expr *x, uint32_t i, const Expr *a) {
@@ -30376,8 +30413,9 @@ void elab_owned_stamp_self_tail_drops(Elab *e, Binding *b, Binding *const *param
     b->owned_tco_drops = NULL;
     b->owned_tco_ret_cmp = false;
     if (!g_opt_owned_containers || g_interpret_mode || !e || !body || !params ||
-        n_params == 0 || n_params > 32 || !ov_fn_infers(b) || b->owned_facts_waiting ||
-        !b->nonretain_inferred || b->type.kind != TY_FN ||
+        n_params == 0 || n_params > 32 || !(ov_fn_infers(b) || b->owned_local_fn) ||
+        b->owned_facts_waiting || !(b->nonretain_inferred || b->owned_local_fn) ||
+        b->type.kind != TY_FN ||
         !effect_row_is_empty(b->type.as.fn.effect_row))
         return;
     /* accumulate-and-return-self-tail-call-leaks: a result that is itself a
@@ -30421,8 +30459,9 @@ void elab_owned_stamp_self_tail_drops(Elab *e, Binding *b, Binding *const *param
     if (s.nhoist) experiment_warn_if_used("owned-containers");
     uint32_t mask = s.mask & s.cand;
     if (!mask) return;
-    Expr **drops = (Expr **)arena_alloc(e->arena, n_params * sizeof(Expr *));
-    memset(drops, 0, n_params * sizeof(Expr *));
+    /* (32 slots, whatever n_params: the emitter's scan reads every one) */
+    Expr **drops = (Expr **)arena_alloc(e->arena, 32 * sizeof(Expr *));
+    memset(drops, 0, 32 * sizeof(Expr *));
     Scope tmp;
     scope_init(&tmp, e->scope);
     for (uint32_t i = 0; i < n_params; i++)
@@ -30445,4 +30484,127 @@ void elab_owned_stamp_self_tail_drops(Elab *e, Binding *b, Binding *const *param
     b->owned_tco_drops = drops;
     b->owned_tco_ret_cmp = rcont;
     experiment_warn_if_used("owned-containers");
+}
+
+/* named-let-loop-owned-container-leaks: is the loop binding `lb` only called
+ * under `x` -- never a value, never captured, never shadowed by a binding of
+ * its name that is called there (the owned facts read a self call by name,
+ * g_ov_cur_fn) -- and does nothing there `set!` an owning value (a place the
+ * facts about parameters do not see)?  A lifted lambda's body is walked too:
+ * its reference to the loop would not be a capture. */
+bool expr_subtree_has_inline_c(const Expr *e);
+typedef struct { const Binding *lb; bool ok; int depth; } OvNamedLoop;
+static bool ov_named_loop_visit(const Expr *x, void *ud) {
+    OvNamedLoop *w = (OvNamedLoop *)ud;
+    if (!w->ok) return true;
+    switch (x->kind) {
+        case EX_VAR: {
+            const Binding *vb = x->as.var.binding;
+            if (vb == w->lb) { w->ok = false; return true; }
+            if (vb && vb->is_lifted_lambda && vb->source_fn_def && vb->source_fn_def->body) {
+                if (w->depth >= 8) { w->ok = false; return true; }
+                w->depth++;
+                ov_named_loop_visit(vb->source_fn_def->body, ud);
+                w->depth--;
+                return !w->ok;
+            }
+            return false;
+        }
+        case EX_CALL: {
+            const Binding *fb = x->as.call_.fn_binding;
+            if (fb && fb != w->lb && w->lb->name && fb->name == w->lb->name) {
+                w->ok = false;
+                return true;
+            }
+            break;
+        }
+        case EX_CLOSURE: {
+            const struct Closure *c = x->as.closure_.closure;
+            if (!c) return false;
+            for (uint32_t i = 0; i < c->n_captures; i++)
+                if (c->captures[i] == w->lb) { w->ok = false; return true; }
+            if (c->fn && c->fn->body) {
+                if (w->depth >= 8) { w->ok = false; return true; }
+                w->depth++;
+                ov_named_loop_visit(c->fn->body, ud);
+                w->depth--;
+            }
+            return !w->ok;
+        }
+        case EX_SET:
+            if (!x->as.set_.target || !ov_owns_nothing(x->as.set_.target->type, 0)) {
+                w->ok = false;
+                return true;
+            }
+            break;
+        default:
+            break;
+    }
+    cps_visit_children(x, ov_named_loop_visit, ud);
+    return !w->ok;
+}
+
+/* named-let-loop-owned-container-leaks: a named let elaborates to `(letrec
+ * [loop (fn [ps] body)] (loop inits))`, the lambda lifted to `__fn_N` (with
+ * an env parameter first when it captures).  Its owned facts were never
+ * inferred -- a defn's are, at its end -- so a loop that accumulates into a
+ * container leaked every container but the last, and its value was nobody's
+ * (`(let [m (count-words ws)] ..)` never freed m).  When the loop is only
+ * called, it is a local function with one caller besides itself, and its
+ * facts are as final as a defn's once its body is elaborated: infer them on
+ * the loop binding, stamp the self tail calls' drops, and free the entry
+ * call's fresh argument when the loop does not hand it back (ov_stamp_rarg).
+ * R1 and R2 do not read them (owned_local_fn); the entry call itself is
+ * already elaborated, so nothing it decided changes. */
+void elab_owned_named_loop(Elab *e, Expr *letrec) {
+    if (!g_opt_owned_containers || !e || !letrec) return;
+    while (letrec && letrec->kind == EX_ASCRIBE) letrec = letrec->as.ascribe_.inner;
+    if (!letrec || letrec->kind != EX_LETREC || letrec->as.let_.n != 1) return;
+    Binding *lb = letrec->as.let_.bindings[0].binding;
+    const Expr *init = ov_peel_fn_arg(letrec->as.let_.bindings[0].init);
+    if (!lb || !init || lb->is_mut || lb->owned_local_fn || lb->type.kind != TY_FN ||
+        !effect_row_is_empty(lb->type.as.fn.effect_row))
+        return;
+    FnDef *fd = NULL;
+    uint32_t off = 0;
+    if (init->kind == EX_CLOSURE && init->as.closure_.closure) {
+        fd = init->as.closure_.closure->fn;
+        off = 1;
+    } else if (init->kind == EX_VAR && init->as.var.binding &&
+               init->as.var.binding->is_lifted_lambda) {
+        fd = init->as.var.binding->source_fn_def;
+    }
+    if (!fd || !fd->binding || !fd->body || fd->is_variadic || fd->n_params <= off ||
+        fd->n_params - off > 32 || fd->binding->body_is_inline_c ||
+        expr_subtree_has_inline_c(fd->body))
+        return;
+    /* (a name a global function has, or the enclosing one's: the facts read
+     * a self call by name) */
+    if (!lb->name || lb->name == e->current_fn_name || scope_lookup(&e->global, lb->name))
+        return;
+    OvNamedLoop w = { lb, true, 0 };
+    ov_named_loop_visit(fd->body, &w);
+    if (w.ok) ov_named_loop_visit(letrec->as.let_.body, &w);
+    if (!w.ok) return;
+    Binding *const *ps = fd->params + off;
+    uint32_t np = fd->n_params - off;
+    for (uint32_t i = 0; i < np; i++)
+        if (!ps[i]) return;
+    if (!ov_body_callees_final(lb, fd->body)) return;
+    lb->owned_local_fn = true;
+    owned_vec_infer_masks(lb, ps, np, fd->body);
+    /* (inline-C bodies refused above; the facts are final) */
+    lb->owned_facts_waiting = false;
+    fd->binding->owned_loop_of = lb;
+    elab_owned_stamp_self_tail_drops(e, lb, ps, np, fd->body);
+    if (g_interpret_mode) return;
+    Expr *call = letrec->as.let_.body;
+    while (call && call->kind == EX_ASCRIBE) call = call->as.ascribe_.inner;
+    if (call && call->kind == EX_CALL && !call->as.call_.fn_expr && !call->as.call_.ctor &&
+        call->as.call_.fn_binding == lb && call->as.call_.n_args == np &&
+        ov_is_container(&call->type) && !lb->owned_vec_returns_fresh) {
+        const Symbol *saved = g_ov_cur_fn;
+        ov_stamp_rarg(e, call, lb);
+        g_ov_cur_fn = saved;
+    }
 }

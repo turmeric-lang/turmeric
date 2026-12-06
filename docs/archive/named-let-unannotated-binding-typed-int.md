@@ -76,3 +76,18 @@ Annotating it `(Map K V)` would not pin it.
   and without annotations, and a loop used as a let init.
 - `errors/named-let-open-container-init` -- the help line for an open
   container init.
+
+## Follow-up (2026-12-06)
+
+- **A compound or struct annotation** -- `p : P`, `v : (Vec int)`,
+  `m : (Map int int)` -- now types the loop variable for the result as well.
+  Before, only a keyword annotation (`: int`, `: float`) reached
+  `nl_peek_result`, so a loop that returned its `(Vec int)` accumulator
+  failed with "if branches have mismatched types". The annotation is parsed
+  quietly (`diag_push_capture`); one that does not parse leaves the slot as
+  before. Fixture: `named-let-compound-annotation-result` (both engines).
+- **An open local as the init** -- `(let [m0 (map-new)] (let loop [m m0] ..))`
+  -- gets the same help line as an open init written in place. The help also
+  fires when the loop's elaboration reported errors but still returned a
+  node; it compares the error state before and after. Fixture:
+  `errors/named-let-open-symbol-init`.

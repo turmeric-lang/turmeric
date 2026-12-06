@@ -7642,6 +7642,15 @@ Expr *elab_named_let(Elab *e, const Form *call) {
                 if (init->as.sym == loop_sym) continue;
                 Binding *vb = scope_lookup(e->scope, init->as.sym);
                 if (vb) it = nl_init_param_type(e, &vb->type);
+                /* `[m m0]` over a local whose type is still open: the same
+                 * help as an open form below, should the loop fail. */
+                if (vb && !it && vb->type.kind == TY_APP && !nl_type_closed(&vb->type, 0)) {
+                    if (!nl_open) {
+                        nl_open = (const Type **)arena_alloc(a, n_inits * sizeof(Type *));
+                        memset(nl_open, 0, n_inits * sizeof(Type *));
+                    }
+                    nl_open[i] = &vb->type;
+                }
             } else {
                 Expr *x = elab_form(e, init);
                 if (!x) {
@@ -7727,11 +7736,24 @@ Expr *elab_named_let(Elab *e, const Form *call) {
                     else ok = false;
                     if (ok) vt[i] = nl_init_param_type(e, &kt);
                 }
+                /* Any other annotation -- `m : (Map int int)`, `p : Pos` --
+                 * resolved quietly: the lambda resolves (and reports) it
+                 * again.  A type variable of the enclosing function is not in
+                 * scope here, so such a type stays open and keeps the int
+                 * placeholder, as before. */
+                if (!vt[i] && an && an->tag != F_KEYWORD &&
+                    !(an->tag == F_SYM && an->as.sym->name[0] == ':')) {
+                    diag_push_capture();
+                    Type *rt = fn_type_from_form(e, an, NULL, NULL, 0);
+                    uint32_t nerr = diag_pop_capture();
+                    if (rt && nerr == 0) vt[i] = nl_init_param_type(e, rt);
+                }
             }
             e->nl_ret_type = nl_peek_result(e, call->as.list.items[call->as.list.len - 1],
                                             loop_sym, bind_names, vt, n_inits, 0);
         }
     }
+    bool nl_had_err = diag_had_error();
     Expr *out = elab_form(e, letrec_form);
     e->nl_param_types = NULL;
     e->nl_n_param_types = 0;
@@ -7743,7 +7765,7 @@ Expr *elab_named_let(Elab *e, const Form *call) {
     /* A loop variable whose initial value's type is still open --
      * `[m (map-new)]`, (Map K V) -- cannot be typed from it and keeps the int
      * default; when the loop then fails, say what to write. */
-    if (!out && nl_open) {
+    if ((!out || (!nl_had_err && diag_had_error())) && nl_open) {
         for (uint32_t i = 0; i < n_inits; i++) {
             if (!nl_open[i]) continue;
             Buf tb; buf_init(&tb);
@@ -7760,7 +7782,11 @@ Expr *elab_named_let(Elab *e, const Form *call) {
             buf_free(&tb);
         }
     }
-    if (!out || n_pre == 0) return out;
+    if (!out) return out;
+    if (n_pre == 0) {
+        elab_owned_named_loop(e, out);
+        return out;
+    }
 
     /* Splice each pre-elaborated value into the call; one the call did not
      * keep where the walk can see it is bound by a `let` around the loop
@@ -7774,6 +7800,8 @@ Expr *elab_named_let(Elab *e, const Form *call) {
         rest[n_rest].init    = nl_pre[k];
         n_rest++;
     }
+    /* (with the values in the call: its fresh one may be freed after it) */
+    elab_owned_named_loop(e, out);
     if (n_rest == 0) return out;
     Expr *wrap = expr_new(a, EX_LET, out->type, sp);
     wrap->as.let_.bindings = rest;

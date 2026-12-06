@@ -2627,6 +2627,9 @@ Expr *elab_owned_hoist_fresh_args(Elab *e, Expr *call);
  * drop the self-tail-call loop runs (Binding.owned_tco_mask). */
 void elab_owned_stamp_self_tail_drops(Elab *e, Binding *b, Binding *const *params,
                                       uint32_t n_params, Expr *body);
+/* named-let-loop-owned-container-leaks: infer the owned facts of a named
+ * let's loop that is only called, and free what it accumulates. */
+void elab_owned_named_loop(Elab *e, Expr *letrec);
 bool elab_owned_view_arg_hoist(Elab *e, Expr *init, struct LetBinding *out);
 bool elab_owned_returns_arg_hoist(Elab *e, Expr *init, struct LetBinding *out);
 bool elab_owned_alias_check_not_moved(const Binding *b, Span use_span, const char *use_desc);

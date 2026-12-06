@@ -1627,10 +1627,31 @@ Each phase lands with a leak-checked fixture for what it frees and an
      parameter and is only called, as a `let`-bound one already was
      (`ov_lam_let_lends`). Before, the capture read as a keep, so neither the
      function nor its caller freed the container
-     (`owned-named-let-over-container-param`). Still leaking: a named-let
-     loop that accumulates into a container
-     ([named-let-loop-owned-container-leaks](../reported/named-let-loop-owned-container-leaks.md)),
-     and one that hands the parameter back as the loop's value.
+     (`owned-named-let-over-container-param`). Such a loop over a borrowed
+     element -- `(let [q (mutmap-get qs k k)] (let loop [i 0 acc 0] ..
+     (vec-get q i) ..))` -- is allowed too when its body drops nothing
+     through the element's container (was a false TUR-E0720); one whose
+     body may is still refused, as is a `let`-bound lambda over the element
+     called after its container replaced it
+     (`owned-named-let-over-element-read`,
+     `errors/owned-named-let-element-read-loop-drops`,
+     `errors/owned-let-lambda-element-read-called-after-drop`). A lambda
+     that captures nothing is lifted to a file-scope function, and its body
+     was never R2-checked, so a read held across a replace inside it read
+     freed memory
+     ([lifted-lambda-body-never-r2-checked](../archive/lifted-lambda-body-never-r2-checked.md)).
+     A plain struct element copied out with `let` and pushed elsewhere is no
+     share, so no longer a false TUR-E0719
+     (`owned-plain-struct-element-copy-pushed`). A named-let loop's
+     accumulator and result are owned since 2026-12-06: the loop is a
+     `letrec` lambda that is only called, so it gets a `defn`'s inferred
+     facts (`owned_local_fn`), the emitter shifts its loop-owned parameters
+     past the env, and a local bound to the loop frees the result unless it
+     is the seed local's word
+     ([named-let-loop-owned-container-leaks](../archive/named-let-loop-owned-container-leaks.md);
+     `owned-named-let-accumulator`). Still leaking, safely: a loop that reads
+     its seed local on every pass, and an outer loop whose inner loop reuses
+     its name (`owned-named-let-nested-same-name`).
    - **S3, as built 2026-12-02: closures in the struct.** In a struct place
      -- one that holds a container -- closures may sit beside the
      containers. A struct of closures alone is not a place: its closures

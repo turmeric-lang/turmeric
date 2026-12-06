@@ -1175,6 +1175,17 @@ struct Binding {
      * (map-assoc m n n)))`).  A `return` then frees a loop-owned parameter
      * only when it is not the word being returned. */
     bool                owned_tco_ret_cmp;
+    /* named-let-loop-owned-container-leaks: a named let's loop binding whose
+     * owned facts above were inferred as a defn's are (elab_owned_named_loop):
+     * its lambda is called and never handed on, from its own body and the
+     * entry call alone.  Only the consumers that free containers read them
+     * (ov_fresh, the self tail drops, the entry call's argument): R1 and R2
+     * still take a call of it for a call through a function value, whose
+     * captures facts about parameters do not describe.  The lifted function's
+     * binding points back at it (owned_loop_of), for the emitter's loop-owned
+     * parameters. */
+    bool                owned_local_fn;
+    struct Binding     *owned_loop_of;
     /* owned-containers-plan P5: bit i set when container parameter i is
      * kept nowhere but may be this body's value -- `(defn add [v : (Vec
      * int) x : int] : (Vec int) (do (vec-push! v x) v))`.  Read only by the
