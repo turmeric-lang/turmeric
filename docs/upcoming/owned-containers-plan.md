@@ -4236,7 +4236,11 @@ R1's own rule; any other local moved in (using it again is
        (`ov_is_sv_recv`), so the caller frees the argument. Fixtures
        `owned-struct-handed-on-one-arm`,
        `owned-part-leaf-read-value-effect-unit`, `owned-getter-through-identity`,
-       `owned-getter-two-deep` (leak-checked). Found on the way, a
+       `owned-getter-two-deep` (leak-checked). A let bound to a field that
+       owns nothing, `(let [p (.pos e)] (vec-push! h p))` with `Pos` of
+       ints, is a copy like `(vec-push! h (.pos e))`, not an alias the
+       struct still owns: it was refused (TUR-E0719, `ov_local_shares`);
+       fixture `owned-plain-field-alias-pushed`. Found on the way, a
        base leak: in an effect unit a function whose tail builds a struct
        over a fresh sum, `(G (ok k) 7)`, leaked the sum's box -- the tail
        `let` the operand hoist makes is emitted inline and never handed the

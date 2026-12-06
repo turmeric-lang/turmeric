@@ -6657,7 +6657,10 @@ static const char *ov_local_shares(const Binding *b, int depth) {
                    "that container owns";
         return ov_local_shares(s, depth + 1);
     }
-    /* ...or a `^borrow` getter of one, `(tag-of o)` (ov_projection_body). */
+    /* ...or a `^borrow` getter of one, `(tag-of o)` (ov_projection_body).
+     * (Not a field that owns nothing, `(.pos e)` of a `Pos` of ints: the
+     * read copies it, as `(vec-push! h (.pos e))` does.) */
+    if (x->kind == EX_GET_FIELD && ov_owns_nothing(x->type, 0)) return NULL;
     if (x->kind == EX_GET_FIELD || x->kind == EX_DEREF || ov_projection_body(x))
         return "it is bound to a struct's field, which the struct still owns";
     if (x->kind == EX_CALL && !x->as.call_.fn_expr && ov_call_read_arg(x) >= 0)
