@@ -20341,6 +20341,20 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                  * at K = any loads the tagged box the caller lent (its whole
                  * `tur_tagged_t`), not one int64_t word of it. */
                 const char *inner_type_c = type_c_name(emit_resolve_type(ctx, e->type));
+                /* borrow-deref-field-write-lost: the receiver of a field
+                 * write (`(set! (.f @a) v)`) or the operand of a borrow
+                 * (`(&mut (.f @a))`) is the borrowed place itself.  The copy
+                 * below took the write, and the caller's value never saw it
+                 * (the interpreter wrote through). */
+                if (ctx->tl_lvalue) {
+                    Buf lv; buf_init(&lv);
+                    buf_printf(&lv, "(*((%s *)%s))", inner_type_c, inner);
+                    buf_putc(&lv, '\0');
+                    free(inner);
+                    char *r = strdup(lv.data);
+                    buf_free(&lv);
+                    return r;
+                }
                 char *tmp = fresh_tmp(ctx);
                 indent_buf(body, ctx->indent);
                 buf_printf(body, "%s %s = *((%s *)%s);\n",

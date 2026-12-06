@@ -104,6 +104,35 @@ On both engines a borrow is a reference to the place: a write through
 `&mut (.x p)` reaches `p` (the interpreter used to borrow a copy --
 [turi-borrow-is-a-copy](https://github.com/turmeric-lang/turmeric/blob/main/docs/archive/turi-borrow-is-a-copy.md), resolved 2026-10-22).
 
+A record reached through a borrow is read and written field by field
+([borrow-deref-field-write-lost](https://github.com/turmeric-lang/turmeric/blob/main/docs/archive/borrow-deref-field-write-lost.md),
+resolved 2026-12-06):
+
+- `(.f b)` and `(. b f)` on `b : &T` or `&mut T` read through the borrow, the
+  same as `(.f @b)`.
+- `(set! (.f a) v)` and `(set! (.f @a) v)` on `a : &mut T` write the caller's
+  value, at any depth (`(set! (.x (.inn o)) v)`). The same write through a
+  `&T` is refused: "cannot write through an immutable borrow".
+- A borrow passed straight to a call ends when the call returns, unless the
+  call's result could hold it (a borrow, a function, a type variable). Two
+  `(bump! &mut a)` in one body are fine; borrows within one call are still
+  checked against each other, so `(f &mut a &a)` is refused.
+
+```turmeric
+(defstruct Acc [n : int hits : int])
+
+(defn bump! [a : &mut Acc] : int
+  (do (set! (.hits a) (+ (.hits a) 1))
+      (.hits a)))
+
+(defn main [] : int
+  (let [^mut a (Acc 7 0)]
+    (bump! &mut a)
+    (println (bump! &mut a))   ; 2
+    (println (.hits a))        ; 2
+    0))
+```
+
 ## Move Tracking
 
 A value of a linear type (annotated `^linear`, or `ref<T>` under

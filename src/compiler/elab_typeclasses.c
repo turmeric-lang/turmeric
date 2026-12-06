@@ -7675,6 +7675,34 @@ static bool method_call_coerce_args(Elab *e, const Form *call,
     return true;
 }
 
+/* field-read-through-borrow-param: wrap `obj` (a `&T` / `&mut T` whose
+ * recorded target is a record ADT with a field named `field`) in the read
+ * through the borrow, the node `(@ obj)` builds.  Anything else -- no full
+ * target, a sum, no such field (a method of that name) -- is left alone. */
+static Expr *elab_field_read_through_borrow(Elab *e, Expr *obj, const char *field) {
+    if (!obj || (obj->type.kind != TY_REF_IMMUT && obj->type.kind != TY_REF_MUT))
+        return obj;
+    const Type *tf = obj->type.as.ref_borrow.target_full;
+    const Type *tb = tf;
+    while (tb && tb->kind == TY_APP && tb->as.app.fn) tb = tb->as.app.fn;
+    if (!tb || tb->kind != TY_ADT || !tb->as.adt_.def) return obj;
+    const AdtDef *adt = tb->as.adt_.def;
+    const CtorDef *ctor = NULL;
+    if (adt_is_flat_product(adt) && adt->n_ctors == 1 && adt->ctors && adt->ctors[0] &&
+        adt->ctors[0]->is_record)
+        ctor = adt->ctors[0];
+    else if (adt_is_narrowed_to_record_variant(*tb) && adt->ctors)
+        ctor = adt->ctors[tb->as.adt_.narrowed_ctor_idx];
+    if (!ctor) return obj;
+    for (uint32_t i = 0; i < ctor->n_fields; i++) {
+        if (!ctor->fields[i].name || strcmp(ctor->fields[i].name, field) != 0) continue;
+        Expr *d = expr_new(e->arena, EX_DEREF, *tf, obj->span);
+        d->as.deref_.expr = obj;
+        return d;
+    }
+    return obj;
+}
+
 static Expr *elab_method_call_impl(Elab *e, const Form *call) {
 
     /* call is (.method obj arg1 arg2 ...)
@@ -8048,6 +8076,13 @@ static Expr *elab_method_call_impl(Elab *e, const Form *call) {
          * normal dispatch path (which will report no-method or an unrelated
          * struct-field access). */
     }
+
+    /* field-read-through-borrow-param: `(.f b)` / `(. b f)` on a `&T` /
+     * `&mut T` whose target is a record with a field `f` reads through the
+     * borrow, as `(.f @b)` does.  The unwrap below keeps only the target's
+     * kind, a def-less ADT no field lookup resolves, so the read fell
+     * through to method dispatch ("no typeclass method found for 'f'"). */
+    obj = elab_field_read_through_borrow(e, obj, method_name);
 
     /* Phase 12: EX_GET_FIELD — if the form is exactly (.field s) with no extra
      * args, try to resolve it as a struct field access first. */

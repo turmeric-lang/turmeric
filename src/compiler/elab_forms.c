@@ -8463,6 +8463,30 @@ static Expr *elab_set_field(Elab *e, const Form *call, Form *target) {
     /* end-to-end-monomorphization: a :heap receiver is a typed pointer to a
      * shared heap header -- mutation through it is interior (like rc), so no
      * `^mut` on the local binding is required, and the field write derefs. */
+    /* borrow-deref-field-write-lost: `(set! (.f a) v)` on `a : &mut T` writes
+     * through the borrow, as `(set! (.f @a) v)` does; a write through a `&T`
+     * -- named or `@`-read, at any depth of `.field` -- is refused (it used to
+     * land in a copy and vanish on the compiled path). */
+    if ((receiver->type.kind == TY_REF_MUT || receiver->type.kind == TY_REF_IMMUT) &&
+        receiver->type.as.ref_borrow.target_full) {
+        Expr *d = expr_new(e->arena, EX_DEREF, *receiver->type.as.ref_borrow.target_full,
+                           receiver->span);
+        d->as.deref_.expr = receiver;
+        receiver = d;
+    }
+    {
+        const Expr *w = receiver;
+        while (w && (w->kind == EX_ASCRIBE || w->kind == EX_GET_FIELD))
+            w = w->kind == EX_ASCRIBE ? w->as.ascribe_.inner : w->as.get_field_.struct_expr;
+        if (w && w->kind == EX_DEREF && w->as.deref_.expr &&
+            w->as.deref_.expr->type.kind == TY_REF_IMMUT) {
+            diag_emit(DIAG_ERROR, target->span,
+                      "set! (.%s ...): cannot write through an immutable borrow `%s` "
+                      "-- take it as `&mut`",
+                      fname, type_name(w->as.deref_.expr->type));
+            return NULL;
+        }
+    }
     bool receiver_is_heap = type_is_heap_struct(receiver->type) ||
                             type_is_heap_adt(receiver->type);
     Type rt = receiver->type;

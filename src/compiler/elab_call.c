@@ -6097,6 +6097,54 @@ static uint32_t elab_call_bind_csum_args(Elab *e, Expr *call, LetBinding **out) 
     return nb;
 }
 
+/* call-argument-borrow-outlives-the-call: could a value of type `t` hold a
+ * borrow its call's arguments took?  Only a scalar, a string, or a record /
+ * sum none of whose fields (at any depth we look) is a borrow is known not
+ * to; a function, a type variable, a continuation and anything unknown may. */
+static bool elab_type_may_hold_borrow(Type t, int depth) {
+    if (depth > 4) return true;
+    switch (t.kind) {
+        case TY_NIL: case TY_BOOL: case TY_INT: case TY_FLOAT: case TY_CSTR:
+        case TY_NEVER: case TY_INT8: case TY_INT16: case TY_INT32: case TY_INT64:
+        case TY_UINT8: case TY_UINT16: case TY_UINT32: case TY_UINT64:
+        case TY_FLOAT32: case TY_FLOAT64:
+            return false;
+        case TY_APP: {
+            const Type *h = &t;
+            while (h && h->kind == TY_APP) {
+                if (h->as.app.arg && elab_type_may_hold_borrow(*h->as.app.arg, depth + 1))
+                    return true;
+                h = h->as.app.fn;
+            }
+            return !h || elab_type_may_hold_borrow(*h, depth + 1);
+        }
+        case TY_ADT: {
+            const AdtDef *d = t.as.adt_.def;
+            if (!d || !d->ctors) return true;
+            for (uint32_t c = 0; c < d->n_ctors; c++) {
+                const CtorDef *cd = d->ctors[c];
+                if (!cd) return true;
+                for (uint32_t i = 0; i < cd->n_fields; i++) {
+                    const CtorField *f = &cd->fields[i];
+                    if (f->kind == TY_REF_IMMUT || f->kind == TY_REF_MUT ||
+                        f->kind == TY_FN || f->kind == TY_CONT ||
+                        f->kind == TY_CLONEABLE_CONT || f->kind == TY_UNKNOWN)
+                        return true;
+                    /* a field of the sum's own type, or a type parameter,
+                     * is covered by the arguments checked above */
+                    if (f->full_type && f->full_type->kind == TY_ADT &&
+                        f->full_type->as.adt_.def != d &&
+                        elab_type_may_hold_borrow(*f->full_type, depth + 1))
+                        return true;
+                }
+            }
+            return false;
+        }
+        default:
+            return true;
+    }
+}
+
 Expr *elab_call(Elab *e, Form *call) {
     if (g_elab_call_depth == 0) g_elab_call_depth_reported = false;
     if (g_elab_call_depth >= ELAB_CALL_DEPTH_STACK_FLOOR &&
@@ -6132,8 +6180,29 @@ Expr *elab_call(Elab *e, Form *call) {
         }
     }
     g_elab_call_depth++;
+    Scope *borrow_sc = e->scope;
+    ScopeBorrow *borrow_mark = borrow_sc ? borrow_sc->borrows : NULL;
     Expr *r = elab_call_inner(e, call);
     g_elab_call_depth--;
+    /* call-argument-borrow-outlives-the-call: a borrow taken in a call's
+     * arguments -- `(bump &mut a)` -- ends with the call when nothing the call
+     * returns can hold it.  It was recorded in the enclosing scope and lasted
+     * to its end, so a second `(bump &mut a)` in the same body was refused
+     * ("already borrowed").  Borrows the arguments take against each other
+     * are still checked: they are all live until here. */
+    if (r && r->kind == EX_CALL && e->scope == borrow_sc && borrow_sc &&
+        borrow_sc->borrows != borrow_mark && !elab_type_may_hold_borrow(r->type, 0)) {
+        bool mark_found = borrow_mark == NULL;
+        for (ScopeBorrow *b = borrow_sc->borrows; b && !mark_found; b = b->next)
+            if (b->next == borrow_mark) mark_found = true;
+        if (mark_found) {
+            while (borrow_sc->borrows && borrow_sc->borrows != borrow_mark) {
+                ScopeBorrow *b = borrow_sc->borrows;
+                borrow_sc->borrows = b->next;
+                free(b);
+            }
+        }
+    }
     /* closure-struct-handed-straight-to-reader-leaks: a fresh struct of
      * closures handed whole to a call is bound to a temp first, which frees
      * them after the call as a `let` of it would. */
