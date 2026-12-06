@@ -17152,12 +17152,38 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                  * callee's DECLARED param is a concrete `:heap` type (a typed-
                  * pointer formal even without a matched spec, e.g. a user fn
                  * `(defn f [v : (Vec int)] ...)` or `[m : (MutableMap int int)]`
-                 * -- the typed value flows in directly). */
+                 * -- the typed value flows in directly).
+                 *
+                 * vec-ascribed-to-ptr-void-arg-emitted-as-int64: skip as well
+                 * when the callee's slot is a C POINTER, not the carrier -- a
+                 * `ptr<void>` (or `rc`/`ref`/`weak`) formal, emitted `void *`.
+                 * `emit_arg` is the argument with its ascriptions stripped, so
+                 * `(__raw (:: xs ptr<void>))` reaches here as the bare
+                 * `(Vec float)` local; the pointer-param rule above has already
+                 * spelled it `(void *)(intptr_t)(xs)`, and a carrier bridge over
+                 * that handed an `int64_t` to the `void *` parameter, which
+                 * clang refuses (-Wint-conversion).  An unbridged typed pointer
+                 * converts to `void *` implicitly, so nothing further is
+                 * needed in either case. */
+                bool callee_slot_is_c_pointer = false;
+                if (fn_binding->type.kind == TY_FN &&
+                    i < fn_binding->type.as.fn.arity &&
+                    fn_binding->type.as.fn.arg_kinds) {
+                    TypeKind spk = fn_binding->type.as.fn.arg_kinds[i];
+                    callee_slot_is_c_pointer =
+                        spk == TY_PTR_VOID || spk == TY_RC ||
+                        spk == TY_REF || spk == TY_WEAK;
+                }
+                if (!callee_slot_is_c_pointer && fn_name) {
+                    const char *spc = emit_sig_lookup_param_ctype(fn_name, i);
+                    callee_slot_is_c_pointer = spc && strcmp(spc, "void *") == 0;
+                }
                 if (emit_arg &&
                     (type_is_heap_struct(emit_resolve_type(ctx, emit_arg->type)) ||
                      type_is_heap_adt(emit_resolve_type(ctx, emit_arg->type))) &&
                     expr_emits_byvalue_carrier_abi(ctx, emit_arg) &&
                     !callee_param_is_typed_heap_ptr &&
+                    !callee_slot_is_c_pointer &&
                     !(matched_spec && i < matched_spec->n_args &&
                       (type_is_heap_struct(matched_spec->arg_types[i]) ||
                        type_is_heap_adt(matched_spec->arg_types[i])))) {

@@ -1,5 +1,35 @@
 # A `(Vec T)` ascribed to `ptr<void>` and passed to an inline-C `ptr<void>` parameter is emitted as an `int64_t` argument
 
+**Status: RESOLVED 2026-12-05.** The repro now emits
+`__raw((void *)(intptr_t)(xs))` and builds under clang and gcc, and the
+report's `tur build --shared .` spice builds with `CC=clang`. Fix direction 2,
+applied at the bridge that added the cast rather than at the erasure.
+
+The bug was wider than filed. It also hit a Turmeric-bodied `ptr<void>`
+consumer, a `(MutableMap int int)`, a generic `(Vec A)` and a call from `main`.
+Only an opaque `^heap` struct escaped it, as the report said. Pinned by
+`tests/fixtures/heap-ascribed-to-ptr-void-arg`, which covers all six shapes.
+Without the fix the suite fails it on the cc-warning ratchet
+(`-Wint-conversion` on `__tag` and `tag2`). The program's output was right
+either way.
+
+**Root cause, traced:** it was not the elaborator's erasure.
+`emit_expr.c`'s call-argument emitter strips an argument's ascriptions, so
+the argument reaches the bridges as the bare `(Vec float)` local. The
+pointer-formal rule (`pk == TY_PTR_VOID`, `cast_to_void_ptr`) spelled it
+correctly, as `(void *)(intptr_t)(xs)`. Then the end-to-end-monomorphization
+"bucket A" bridge (trace site `spec-call-arg`) saw a `:heap` argument with
+by-value carrier ABI and wrapped it in `emit_carrier_reinterpret`. That bridge
+is for a callee slot that *is* the int64 carrier. It had exemptions for a
+typed-heap-pointer formal and for a spec that types the slot as the heap
+pointer, but none for a plain pointer formal. It now also skips when the
+callee's declared parameter is `ptr<void>`/`rc`/`ref`/`weak`, or its recorded
+C parameter type is `void *`. A typed pointer that no earlier rule bridged
+converts to `void *` implicitly, so nothing more is needed.
+
+An opaque `^heap` struct missed the bug because `expr_emits_byvalue_carrier_abi`
+is false for it.
+
 **Severity:** low-medium (compile failure on clang, which makes
 `-Wint-conversion` an error; gcc 13 only warns). A word-sized handle reaches
 the callee intact, so the program is right wherever it compiles.
