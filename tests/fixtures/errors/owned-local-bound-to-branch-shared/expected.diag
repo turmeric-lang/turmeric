@@ -1,0 +1,6 @@
+TUR-E0719
+input.tur:12:20: error [TUR-E0719]: 'o': argument 2 of 'vec-push!' is `^own`
+it is bound to a branch whose value may be a parameter, which the caller still owns
+input.tur:19:20: error [TUR-E0719]
+it is bound to a branch whose value may be a global's, which the global still owns
+input.tur:29:14: error [TUR-E0005]: use-after-move: binding 'a' was moved

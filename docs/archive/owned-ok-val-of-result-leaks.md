@@ -140,6 +140,46 @@ nothing.
 
 Fixture: `owned-sum-local-returned-on-a-path` (`requires.leak-check`).
 
+## A payload returned from a loop
+
+Two shapes from a tokenizer that returns `(Result (Vec int) cstr)` still
+leaked:
+
+```turmeric
+;; 1. the payload of a Result local, re-wrapped and returned in a loop:
+;;    the caller leaked the vector
+(defn first-good [ss : (Vec cstr)] : (Option (Vec int))
+  (let [^mut i 0]
+    (while (< i (vec-len ss))
+      (let [r (tokenize (vec-get ss i))]
+        (when (ok? r) (return (Some (ok-val r)))))
+      (set! i (+ i 1)))
+    (None)))
+
+;; 2. an early `return` that leaves without `out`, which a branch of the
+;;    value hands on: `out` leaked on the early return
+(defn tokenize [s : cstr] : (Result (Vec int) cstr)
+  (let [out : (Vec int) (vec-new)
+        ^mut i          0]
+    (while (< i (cstr-len s))
+      (when (= (cstr-nth s i) 120) (return (Err "bad char")))
+      (vec-push! out (cstr-nth s i))
+      (set! i (+ i 1)))
+    (if (= (vec-len out) 0) (Err "empty") (Ok out))))
+```
+
+- A `return` of `(ok-val r)`, `(unwrap o)` or `(err-val r)` of the sum local,
+  bare or as a constructor argument, hands the payload on
+  (`ov_ret_payload_of_v`, read by `ov_ret_hands`), and such a `return` is
+  fresh (`ov_fresh`, through `return_.owned_hands`). For `(ok-val r)` of an
+  `Err` the other payload stays behind: a leak, never a free of what the value
+  holds.
+- A container local that some branches of the value hand on and others drop
+  (`ov_cond_handoff`) is also dropped at each `return` that leaves without it
+  (`ov_ret_drops_visit`).
+
+Fixture: `owned-sum-payload-returned-from-a-loop` (`requires.leak-check`).
+
 ## Still open
 
 These still leak, safely:

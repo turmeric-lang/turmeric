@@ -1,0 +1,27 @@
+;; owned-containers: a callback handed an element of a `^borrow` struct
+;; parameter's container field.  The callback is given a struct that holds
+;; no such container, so it cannot drop one of its elements through its
+;; argument; what the caller's callback may reach otherwise is checked at
+;; the caller.  This used to be a false TUR-E0720 for any struct element.
+(defstruct NV [q : int tags : (Vec int)])
+(defstruct St [xs : (Vec NV)])
+
+(defn tot-st [^borrow s : St f : (fn [^borrow NV] int)] : int
+  (let [^mut acc 0
+        ^mut i   0]
+    (while (< i (vec-len (.xs s)))
+      (set! acc (+ acc (f (vec-get (.xs s) i))))
+      (set! i (+ i 1)))
+    acc))
+
+(defn first-q [^borrow s : St g : (fn [^borrow NV] int)] : int
+  (g (vec-get (.xs s) 0)))
+
+(defn weight [^borrow x : NV] : int (+ (.q x) (vec-len (.tags x))))
+
+(defn main [] : int
+  (let [s (St (vec-of (NV 1 (vec-of 1 2)) (NV 2 (vec-of 3))))]
+    (println (tot-st s (fn [^borrow x : NV] : int (+ (.q x) (vec-len (.tags x))))))
+    (println (tot-st s weight))
+    (println (first-q s (fn [^borrow x : NV] : int (.q x)))))
+  0)

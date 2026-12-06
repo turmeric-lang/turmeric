@@ -1826,6 +1826,24 @@ bool binding_check_not_moved(Binding *b, Span use_span, const char *use_desc) {
         if (!span_is_unknown(b->moved_at)) {
             diag_emit(DIAG_NOTE, b->moved_at, "moved here");
         }
+        /* A move-only struct (a defstruct without ^copy is ^move) passed by
+         * value to a function that only reads it is the common way here, and
+         * nothing in the message says so: name the two fixes, as TUR-E0201
+         * does (e0201_second_use).  Not after a move into a `^own` slot, which
+         * keeps it. */
+        {
+            const Type *t = &b->type;
+            while (t->kind == TY_APP && t->as.app.fn) t = t->as.app.fn;
+            const AdtDef *def = t->kind == TY_ADT ? t->as.adt_.def : NULL;
+            if (def && def->name && !def->is_copy && !def->is_affine && !def->is_linear &&
+                !def->is_opaque && conv_surface_is_struct(def) && !b->own_moved)
+                diag_emit(DIAG_NOTE, span_is_unknown(b->moved_at) ? use_span : b->moved_at,
+                          "'%s' is move-only (a defstruct without ^copy is ^move), so "
+                          "that use of '%s' moved it.  Take the parameter ^borrow "
+                          "where the callee only reads it, or declare '%s' ^copy if "
+                          "every field is copyable",
+                          def->name, b->name->name, def->name);
+        }
         if (binding_has_suspicious_param_annotation(b)) {
             diag_emit(DIAG_NOTE, b->span,
                       "parameter '%s' looks like it was followed by a type annotation; "

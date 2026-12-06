@@ -1,0 +1,30 @@
+;; owned-containers-plan R1: a `match` binder of a struct place matched
+;; whole, `(match g (P xs k) ..)`, is the global's part still.  An owner that
+;; took it -- a `set!` of a container place, a push -- would free what `g`
+;; keeps, and the place's own read of the field would read freed memory.  The
+;; place check (R2) follows a binder only for a sum place, an optional
+;; container place, and a struct place's optional container or carrier sum
+;; field; a struct place matched whole was let through (found 2026-12-06,
+;; a heap use after free with `^mut`).
+(defstruct P [xs : (Vec int) k : int])
+(def ^mut p2 : P (P (vec-of 1 2) 3))
+(def ^mut p3 : P (P (vec-of 4 5) 6))
+(def ^mut gv : (Vec int) (vec-new))
+(def ^mut keep : (Vec (Vec int)) (vec-new))
+
+(defn stash [] : int
+  (match p2
+    (P xs k) (do (set! gv xs) k)))
+
+(defn hold [] : int
+  (match p3
+    (P xs k) (do (vec-push! keep xs) k)))
+
+(defn main [] : int
+  (println (stash))
+  (println (hold))
+  (set! gv (vec-of 7))
+  (vec-pop! keep)
+  (println (vec-len (.xs p2)))
+  (println (vec-len (.xs p3)))
+  0)

@@ -1,0 +1,87 @@
+;; owned-containers: `(unwrap o)`, `(ok-val r)` and `(err-val r)` of a local
+;; optional container or carrier sum, moved into an owner, take the payload:
+;; a move of the local on that path, whose other paths drop it (as a
+;; container local moved on one path is).  Before, the push was refused
+;; (TUR-E0719), and a local `(Option C)` moved on one path leaked.
+(defn maybe [n : int] : (Option (Vec int))
+  (if (< n 0) (None) (Some (vec-of n n))))
+(defn parse [n : int] : (Result (Vec int) cstr)
+  (if (< n 0) (Err "neg") (Ok (vec-of n))))
+(defn parse2 [n : int] : (Result (Vec int) (Vec int))
+  (if (< n 0) (Err (vec-of n n n)) (Ok (vec-of n))))
+(defstruct Box [items : (Vec int) n : int])
+
+;; guarded unwrap in a loop
+(defn collect [ns : (Vec int)] : int
+  (let [out : (Vec (Vec int)) (vec-new)
+        ^mut i                0]
+    (while (< i (vec-len ns))
+      (let [o (maybe (vec-get ns i))]
+        (when (some? o) (vec-push! out (unwrap o))))
+      (set! i (+ i 1)))
+    (vec-len out)))
+
+;; guarded ok-val
+(defn oks [ns : (Vec int)] : int
+  (let [out : (Vec (Vec int)) (vec-new)
+        ^mut i                0]
+    (while (< i (vec-len ns))
+      (let [r (parse (vec-get ns i))]
+        (when (ok? r) (vec-push! out (ok-val r))))
+      (set! i (+ i 1)))
+    (vec-len out)))
+
+;; ok-val on one branch, err-val on the other
+(defn split [ns : (Vec int)] : int
+  (let [good : (Vec (Vec int)) (vec-new)
+        bad  : (Vec (Vec int)) (vec-new)
+        ^mut i                 0]
+    (while (< i (vec-len ns))
+      (let [r (parse2 (vec-get ns i))]
+        (if (ok? r) (vec-push! good (ok-val r)) (vec-push! bad (err-val r))))
+      (set! i (+ i 1)))
+    (+ (* 10 (vec-len good)) (vec-len bad))))
+
+;; into a struct constructor
+(defn boxed [n : int] : int
+  (let [out : (Vec Box) (vec-new)
+        o               (maybe n)]
+    (when (some? o) (vec-push! out (Box (unwrap o) n)))
+    (vec-len out)))
+
+;; into a MutableMap
+(defn mapped [n : int] : int
+  (let [m : (MutableMap int (Vec int)) (mutmap-new)
+        o                              (maybe n)]
+    (if (some? o) (do (mutmap-set! m n n (unwrap o)) 1) 0)))
+
+;; two takes on two paths
+(defn two-ways [n : int] : int
+  (let [out : (Vec (Vec int)) (vec-new)
+        o                     (maybe n)]
+    (cond (> n 5)   (vec-push! out (unwrap o))
+          (some? o) (vec-push! out (unwrap o))
+          :else     nil)
+    (vec-len out)))
+
+;; the local Option itself moved on one path
+(defn whole [n : int] : int
+  (let [out : (Vec (Option (Vec int))) (vec-new)
+        o                              (maybe n)]
+    (when (> n 2) (vec-push! out o))
+    (vec-len out)))
+
+(defn main [] : int
+  (println (collect (vec-of 1 -2 3)))
+  (println (oks (vec-of 1 -2 3)))
+  (println (split (vec-of 1 -2 3)))
+  (println (boxed 4))
+  (println (boxed -4))
+  (println (mapped 4))
+  (println (mapped -4))
+  (println (two-ways 7))
+  (println (two-ways 2))
+  (println (two-ways -2))
+  (println (whole 3))
+  (println (whole 1))
+  0)

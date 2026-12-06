@@ -1684,9 +1684,12 @@ Each phase lands with a leak-checked fixture for what it frees and an
      Such a local handed to the function's value on one path -- `(when (ok?
      r) (return r))`, `(if (ok? r) r (Err ..))`, `(if (some? o) (unwrap o)
      (vec-new))` -- is dropped on the others, and the function returns a
-     fresh value (`owned-sum-local-returned-on-a-path`). Still leaking,
-     safely: `(unwrap-or (maybe n) (vec-new))`, and `(ok-val r)` on one
-     branch beside a fresh container.
+     fresh value (`owned-sum-local-returned-on-a-path`). A `return` of the
+     local's payload, `(return (Some (ok-val r)))` in a loop, hands it on
+     too, and an early `return` that leaves without a container local the
+     value hands out drops it (`owned-sum-payload-returned-from-a-loop`).
+     Still leaking, safely: `(unwrap-or (maybe n) (vec-new))`, and
+     `(ok-val r)` on one branch beside a fresh container.
    - **S3, as built 2026-12-02: closures in the struct.** In a struct place
      -- one that holds a container -- closures may sit beside the
      containers. A struct of closures alone is not a place: its closures
@@ -3919,7 +3922,12 @@ Each phase lands with a leak-checked fixture for what it frees and an
        TUR-E0719, at a push, a closure place's `set!` and a struct place's
        closure field. A parameter's binder is unchanged -- moving it out
        makes the callee consume the parameter. Fixture
-       `errors/owned-global-binder-moved-into-owner`.
+       `errors/owned-global-binder-moved-into-owner`. A place's binder
+       is R2's only where the place walk follows binders (an optc, csum or
+       dsum place, and a struct place's optc/csum field); a `^mut` struct
+       place's Vec-field binder is R1's, TUR-E0719 (2026-12-06,
+       [owned-struct-place-binder-moved](../archive/owned-struct-place-binder-moved.md),
+       `errors/owned-mut-struct-place-binder-moved`).
 
      - **A global whose type owns closures and nothing else** (2026-12-05).
        `(defdata Ch (Link (fn [int] int) Ch) (End))` as `(def ^mut g : Ch
@@ -5784,6 +5792,33 @@ R1's own rule; any other local moved in (using it again is
      take the int64-carrier node for a by-value product and clone its
      spine as one; it now takes only a by-value product
      (`adt_is_byvalue_product`).
+   - **A global declared without `^mut`** (2026-12-06). It is never
+     reassigned, but its contents change, and a take out of it frees what a
+     held read of its element borrows. It was no place, so nothing refused
+     `(popper (vec-get gv 1))` with `popper` popping `gv` -- a use after free
+     the `^mut` spelling refused. One whose elements own something (or are
+     closures), and a struct global, are places now with or without `^mut`
+     (`ov_container_place_kind`, `ov_struct_place_def`). Only the read and
+     take checks, counted closure reads and thread exit apply; a `set!` of
+     one still gets the base language's error. That also frees a handler
+     replaced in, or deleting itself from, a non-`^mut` registry
+     ([owned-non-mut-global-container-elements-untracked](../archive/owned-non-mut-global-container-elements-untracked.md)).
+     Such a place that is also kept -- returned by a getter, bound by a
+     `let`, stored -- is not refused, as a `^mut` one with a `set!` is: its
+     discards free nothing, so a `vec-set!` or `mutmap-set!` leaks what it
+     replaces, as before it was a place (`ov_place_go_leaky` puts the calls
+     it pointed at the freeing twins back; fixture
+     `owned-non-mut-global-kept-and-replaced`).
+     Alongside: a `let`-bound element read handed to a call that takes from
+     its container was not refused, only a use after the call
+     ([owned-let-read-lent-to-a-taking-call](../archive/owned-let-read-lent-to-a-taking-call.md));
+     and `ov_type_reaches` walks a parameterless struct's fields, so a
+     callback handed a `^borrow` struct parameter's element is no longer a
+     false TUR-E0720. Fixtures `owned-non-mut-global-places`,
+     `owned-borrow-struct-callback`,
+     `errors/owned-non-mut-global-elem-held-across-take`,
+     `errors/owned-let-read-lent-to-a-taking-call`,
+     `errors/owned-let-read-lent-to-a-dropping-callback`.
    - **Not taken: a sum whose payload is a closure, as an element** (a Vec
      of optional callbacks, `(Vec (Option (fn [int] int)))`): a local leaks
      its closures and a global's `set!` stays TUR-E0722. A sum whose

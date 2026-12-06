@@ -1,0 +1,97 @@
+;; owned-ok-val-of-result-leaks: the payload of a typed Result / Option read
+;; with ok-val, err-val or unwrap, under --enable=owned-containers.  Each
+;; container is freed once (requires.leak-check).
+
+(defn parse [n : int] : (Result (Vec int) int)
+  (if (< n 0)
+    (Err n)
+    (let [out : (Vec int) (vec-new)]
+      (vec-push! out n)
+      (Ok out))))
+
+(defn parse2 [n : int] : (Result (Vec int) (Vec int))
+  (if (< n 0) (Err (vec-of n n)) (Ok (vec-of n))))
+
+(defn maybe [n : int] : (Option (Vec int))
+  (if (< n 0) (None) (Some (vec-of n n n))))
+
+(defstruct Box [items : (Vec int) tag : int])
+
+;; The hand-written `?`: the local `r` keeps the payload `ds` reads.
+(defn first-or [n : int] : int
+  (let [r  (parse n)
+        ds (if (err? r) (return -1) (ok-val r))]
+    (vec-get ds 0)))
+
+;; Two reads of the payload, and ok? / err? guards on both sides.
+(defn both [n : int] : int
+  (let [r (parse2 n)
+        a (if (ok? r) (vec-len (ok-val r)) 0)
+        b (if (err? r) (vec-len (err-val r)) 0)]
+    (+ (* 10 a) b)))
+
+;; A match on the Result after the payload was read.
+(defn read-then-match [n : int] : int
+  (let [r  (parse n)
+        ds (ok-val r)]
+    (match r
+      (Ok v)  (+ (vec-len v) (vec-len ds))
+      (Err e) e)))
+
+;; In a loop, with an early return.
+(defn sum-firsts [k : int] : int
+  (let [^mut i   0
+        ^mut acc 0]
+    (while (< i k)
+      (let [r  (parse i)
+            ds (if (err? r) (return -9) (ok-val r))]
+        (set! acc (+ acc (vec-get ds 0))))
+      (set! i (+ i 1)))
+    acc))
+
+;; The payload moved into a struct, and captured by a lambda.
+(defn boxed [n : int] : int
+  (let [r  (parse n)
+        ds (if (err? r) (return -1) (ok-val r))
+        b  (Box ds 4)]
+    (+ (vec-len (.items b)) (.tag b))))
+
+(defn captured [n : int] : int
+  (let [r  (parse n)
+        ds (if (err? r) (return -1) (ok-val r))
+        g  (fn [] : int (vec-len ds))]
+    (+ (g) (g))))
+
+;; The payload of a fresh Result or Option handed out: returned, pushed into
+;; an owner, or read straight away.
+(defn load-vec [n : int] : (Vec int)
+  (ok-val (parse n)))
+
+(defn load-let [n : int] : (Vec int)
+  (let [ds (unwrap (maybe n))]
+    ds))
+
+(defn main [] : int
+  (println (first-or 3))
+  (println (first-or -3))
+  (println (both 4))
+  (println (both -4))
+  (println (read-then-match 5))
+  (println (read-then-match -5))
+  (println (sum-firsts 5))
+  (println (boxed 6))
+  (println (boxed -6))
+  (println (captured 7))
+  (println (captured -7))
+  (println (vec-len (load-vec 8)))
+  (println (vec-len (load-let 9)))
+  (let [acc : (Vec (Vec int)) (vec-new)]
+    (vec-push! acc (unwrap (maybe 1)))
+    (vec-push! acc (ok-val (parse 2)))
+    (vec-push! acc (load-vec 3))
+    (println (vec-len acc))
+    (println (vec-len (vec-get acc 0))))
+  (println (vec-len (ok-val (parse 10))))
+  (println (vec-len (err-val (parse2 -11))))
+  (println (vec-len (unwrap (maybe 12))))
+  0)

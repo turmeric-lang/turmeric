@@ -2748,6 +2748,27 @@ static const char *fat_dispatch_ptr_slot_bridge(EmitCtx *ctx, Type slot_t, const
     return n > 0 && cty[n - 1] == '*' ? cty : NULL;
 }
 
+/* fn-param-given-struct-element-read: a NARROW by-value aggregate slot
+ * (spelled `tur_adt_T` in the typed-thunk typedef) fed a value the emitter
+ * holds as the carrier word -- an element read, `(p (vec-get xs i))` with
+ * `p : (fn [Item] bool)`, hoisted to an `int64_t` temp -- went in as the
+ * word: an incompatible-type cc error.  Unbox it as a direct call does.  A
+ * wide slot is fat_dispatch_box_arg's.  Returns a replacement for `raw`. */
+static char *fat_dispatch_narrow_unbox(EmitCtx *ctx, Buf *body, const Expr *arg,
+                                       Type slot_ty, char *raw) {
+    if (!arg || (arg->type.kind != TY_ADT && arg->type.kind != TY_APP)) return raw;
+    if (!raw || !emit_str_is_bare_ident(raw)) return raw;
+    const char *vct = emit_localvar_lookup_ctype(raw);
+    if (!vct || strcmp(vct, "int64_t") != 0) return raw;
+    Type rt = emit_resolve_type(ctx, slot_ty);
+    if (rt.kind != TY_ADT && rt.kind != TY_APP) return raw;
+    if (type_is_b4box_closure_slot(rt) || type_is_word_closure_slot(rt)) return raw;
+    if (!emit_type_is_byvalue_adt(ctx, rt)) return raw;
+    const char *cty = thunk_param_slot_c_name(rt);
+    if (!cty || strncmp(cty, "tur_adt_", 8) != 0 || strchr(cty, '*')) return raw;
+    return emit_carrier_bridge(ctx, body, raw, CK_CARRIER, CK_CONCRETE, rt);
+}
+
 /* SR-fat-abi: convert one fat-dispatch ARGUMENT into the int64 box-pointer
  * slot the typed-thunk typedef now spells for a wide by-value aggregate param
  * (thunk_param_slot_c_name).  A pass-by-pointer param is already a pointer to
@@ -2759,8 +2780,15 @@ static char *fat_dispatch_box_arg(EmitCtx *ctx, Buf *body, const Expr *arg,
                                   Type slot_ty, char *raw) {
     if (!type_is_b4box_closure_slot(emit_resolve_type(ctx, slot_ty))) return raw;
     Buf b; buf_init(&b);
+    const char *rct = raw && emit_str_is_bare_ident(raw) ? emit_localvar_lookup_ctype(raw) : NULL;
     if (arg && expr_is_pbp_param(ctx, arg)) {
         buf_printf(&b, "(int64_t)(intptr_t)(%s)", raw);
+    } else if (rct && strcmp(rct, "int64_t") == 0) {
+        /* fn-param-given-struct-element-read: an element read, `(p (vec-get
+         * xs i))`, is held as the carrier word, which for a wide aggregate is
+         * already a pointer to its box -- the slot's form.  Spilling it as the
+         * struct initialized a `tur_adt_T` from an `int64_t` (a cc error). */
+        buf_printf(&b, "%s", raw);
     } else {
         const char *cn = emit_type_c_name(ctx, emit_resolve_type(ctx, slot_ty));
         char *tmp = fresh_tmp(ctx);
@@ -15646,6 +15674,8 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                          * (box pointer) in the typedef now -- convert. */
                         arg_strs[i] = fat_dispatch_box_arg(ctx, body,
                             e->as.call_.args[i], arg_types[i], arg_strs[i]);
+                        arg_strs[i] = fat_dispatch_narrow_unbox(ctx, body,
+                            e->as.call_.args[i], arg_types[i], arg_strs[i]);
                     }
                     char *thunk_typedef = ensure_typed_thunk_typedef(ctx, ctx->file,
                         _disp_result, n > 0 ? arg_types : NULL, (uint8_t)n);
@@ -15918,6 +15948,8 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                         arg_strs[i] = emit_arg_value(ctx, body, e->as.call_.args, e->as.call_.n_args, i);
                         /* SR-fat-abi: see the CY2 twin above. */
                         arg_strs[i] = fat_dispatch_box_arg(ctx, body,
+                            e->as.call_.args[i], arg_types[i], arg_strs[i]);
+                        arg_strs[i] = fat_dispatch_narrow_unbox(ctx, body,
                             e->as.call_.args[i], arg_types[i], arg_strs[i]);
                     }
                     char *thunk_typedef = ensure_typed_thunk_typedef(ctx, ctx->file,

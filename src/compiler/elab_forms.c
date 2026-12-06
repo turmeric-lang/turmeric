@@ -9210,12 +9210,14 @@ Expr *elab_set(Elab *e, const Form *call) {
      * while a call through the place runs. */
     /* owned-containers-plan P7: R2 refuses a use that does not lend a
      * container place once the place is also reassigned. */
-    if (g_opt_owned_containers && b->owned_place_kind && call->as.list.len == 3 &&
+    /* (a place declared without `^mut` -- ov_container_place_kind -- is
+     * never reassigned: its `set!` gets the base language's error below) */
+    if (g_opt_owned_containers && b->owned_place_kind && b->is_mut && call->as.list.len == 3 &&
         !(call->as.list.items[2] && call->as.list.items[2]->tag == F_SYM &&
           call->as.list.items[2]->as.sym &&
           strcmp(call->as.list.items[2]->as.sym->name, "__ov_place_new") == 0))
         elab_owned_note_container_set(b, call->span);
-    if (g_opt_owned_containers && b->owned_place_id) {
+    if (g_opt_owned_containers && b->owned_place_id && b->is_mut) {
         Form *rw = elab_owned_place_rewrite_set(e, call, b);
         if (rw) {
             const Binding *saved = g_ov_place_set_target;

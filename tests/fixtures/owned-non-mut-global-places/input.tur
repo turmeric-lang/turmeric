@@ -1,0 +1,92 @@
+;; owned-containers: globals declared without `^mut` whose elements own
+;; something are places too -- never reassigned, but taken from, replaced
+;; and read under calls.  Every element is freed, and nothing is freed
+;; while it is still in use.
+
+;; 1. a registry of handlers: one replaced, one that deletes itself while
+;;    it runs (its free waits for the call to return)
+(def handlers : (MutableMap int (fn [int] int)) (mutmap-new))
+
+(defn register! [k : int f : (fn [int] int)] : void
+  (mutmap-set! handlers k k f))
+
+(defn dispatch [k : int x : int] : int
+  (if (mutmap-has? handlers k k)
+    ((mutmap-get handlers k k) x)
+    -1))
+
+;; 2. a world of entities, each owning a vector
+(defstruct Ent [id : int hp : int tags : (Vec int)])
+(defstruct World [ents : (Vec Ent) names : (MutableMap int cstr)])
+(def world : World (World (vec-new) (mutmap-new)))
+
+(defn spawn! [id : int hp : int] : void
+  (vec-push! (.ents world) (Ent id hp (vec-of id)))
+  (mutmap-set! (.names world) id id "e"))
+
+(defn total-hp [] : int
+  (let [^mut acc 0
+        ^mut i   0]
+    (while (< i (vec-len (.ents world)))
+      (set! acc (+ acc (.hp (vec-get (.ents world) i))))
+      (set! i (+ i 1)))
+    acc))
+
+(defn hp-of [^borrow e : Ent] : int (.hp e))
+
+(defn kill-last! [] : int
+  (let [e (vec-pop! (.ents world))]
+    (.id e)))
+
+;; 3. a stack of frames
+(def stack : (Vec (Vec int)) (vec-new))
+
+(defn push-frame! [n : int] : void (vec-push! stack (vec-of n (+ n 1))))
+
+(defn sum-top [] : int
+  (let [t (vec-get stack (- (vec-len stack) 1))]
+    (+ (vec-get t 0) (vec-get t 1))))
+
+(defn pop-frame! [] : int (vec-len (vec-pop! stack)))
+
+;; 4. a cache
+(def cache : (MutableMap int (Vec int)) (mutmap-new))
+
+(defn get-or-make [k : int] : int
+  (when (not (mutmap-has? cache k k))
+    (mutmap-set! cache k k (vec-of k k k)))
+  (vec-len (mutmap-get cache k k)))
+
+(defn evict! [k : int] : int (vec-len (mutmap-take! cache k k)))
+
+(defn main [] : int
+  (let [base 10]
+    (register! 1 (fn [x : int] : int (+ x base)))
+    (register! 2 (fn [x : int] : int (* x 2))))
+  (println (dispatch 1 5))
+  (println (dispatch 2 7))
+  (register! 2 (fn [x : int] : int (* x 3)))
+  (println (dispatch 2 7))
+  (let [tag 7]
+    (register! 3 (fn [x : int] : int
+                   (do (mutmap-delete! handlers 3 3)
+                       (+ x tag)))))
+  (println (dispatch 3 5))
+  (println (dispatch 3 5))
+  (spawn! 1 10)
+  (spawn! 2 20)
+  (spawn! 3 30)
+  (println (total-hp))
+  (println (hp-of (vec-get (.ents world) 1)))
+  (println (kill-last!))
+  (println (total-hp))
+  (push-frame! 1)
+  (push-frame! 5)
+  (println (sum-top))
+  (println (pop-frame!))
+  (println (sum-top))
+  (println (get-or-make 1))
+  (println (get-or-make 2))
+  (println (evict! 1))
+  (println (get-or-make 1))
+  0)

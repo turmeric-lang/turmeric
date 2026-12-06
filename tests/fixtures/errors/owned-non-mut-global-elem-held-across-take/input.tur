@@ -1,0 +1,19 @@
+;; owned-containers: a global declared without `^mut` still has mutable
+;; contents, and its elements are owned.  A read of one of its elements
+;; lent to a call that pops the global would be freed under the call, so
+;; it is refused, as it is for a `^mut` global.
+(defstruct NV [q : int tags : (Vec int)])
+
+(defn mk [q : int] : NV (NV q (vec-of q)))
+
+(def gv : (Vec NV) (vec-new))
+
+(defn popper [^borrow x : NV] : int
+  (do (vec-pop! gv)
+      (vec-len (.tags x))))
+
+(defn main [] : int
+  (vec-push! gv (mk 1))
+  (vec-push! gv (mk 2))
+  (println (popper (vec-get gv 1)))
+  0)

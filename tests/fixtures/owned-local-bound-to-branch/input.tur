@@ -1,0 +1,49 @@
+;; owned-containers: a local bound to a branch between owners it holds is
+;; moved into an owner whole.  The locals the branch may have picked move
+;; with it (local-bound-to-branch-moved-uaf); one the branch did not pick
+;; leaks, safely.  A `match` arm that hands out its scrutinee's payload is
+;; that local's take, a parameter's included.
+(defn maybe [n : int] : (Option (Vec int))
+  (if (< n 0) (None) (Some (vec-of n n))))
+
+;; a local on one branch, a fresh container on the other
+(defn local-or-fresh [n : int] : int
+  (let [a (vec-of 1 2)]
+    (let [out : (Vec (Vec int)) (vec-new)
+          o                     (if (> n 0) a (vec-of 3))]
+      (vec-push! out o)
+      (vec-len (vec-get out 0)))))
+
+;; a constructor over a local on one branch
+(defn some-or-none [n : int] : int
+  (let [xs                             (vec-of 1 2)
+        out : (Vec (Option (Vec int))) (vec-new)
+        o                              (if (> n 0) (Some xs) (None))]
+    (vec-push! out o)
+    (vec-len out)))
+
+;; the payload of a local Option, or a fresh default
+(defn payload-or-fresh [n : int] : int
+  (let [r                     (maybe n)
+        out : (Vec (Vec int)) (vec-new)
+        o                     (match r (Some v) v (None) (vec-new))]
+    (vec-push! out o)
+    (vec-len (vec-get out 0))))
+
+;; the same of a parameter's Option, which the function consumes
+(defn param-payload-or-fresh [p : (Option (Vec int))] : int
+  (let [out : (Vec (Vec int)) (vec-new)
+        o                     (match p (Some v) v (None) (vec-new))]
+    (vec-push! out o)
+    (vec-len (vec-get out 0))))
+
+(defn main [] : int
+  (println (local-or-fresh 3))
+  (println (local-or-fresh -3))
+  (println (some-or-none 3))
+  (println (some-or-none -3))
+  (println (payload-or-fresh 3))
+  (println (payload-or-fresh -3))
+  (println (param-payload-or-fresh (Some (vec-of 1 2 3))))
+  (println (param-payload-or-fresh (None)))
+  0)
