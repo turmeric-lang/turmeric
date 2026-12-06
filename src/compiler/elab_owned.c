@@ -6707,7 +6707,10 @@ static const char *ov_local_shares(const Binding *b, int depth) {
     if (x->kind == EX_GET_FIELD && ov_owns_nothing(x->type, 0)) return NULL;
     if (x->kind == EX_GET_FIELD || x->kind == EX_DEREF || ov_projection_body(x))
         return "it is bound to a struct's field, which the struct still owns";
-    if (x->kind == EX_CALL && !x->as.call_.fn_expr && ov_call_read_arg(x) >= 0)
+    /* (Nor an element that owns nothing, `(vec-get inv 0)` of a `P` of ints:
+     * the read copies it out, as `(vec-push! out (vec-get inv 0))` does.) */
+    if (x->kind == EX_CALL && !x->as.call_.fn_expr && ov_call_read_arg(x) >= 0 &&
+        !ov_owns_nothing(x->type, 0))
         return "it is bound to another container's element, which that container owns";
     return ov_call_shares_global(x, depth);
 }
@@ -14560,6 +14563,65 @@ static bool ov_node_arm_alias(OvWalk *w, const MatchArm *arm) {
 typedef struct { OvWalk *g; bool ok; } OvGVisit;
 static bool ov_g_visit(const Expr *c, void *ud);
 
+/* Is `b` used in `e` only as the head of a direct call -- never named as a
+ * value, nor captured by a lambda in `e`? */
+typedef struct { const Binding *b; bool used; } OvOnlyCalled;
+static bool ov_only_called_visit(const Expr *c, void *ud) {
+    OvOnlyCalled *u = (OvOnlyCalled *)ud;
+    if (c->kind == EX_VAR && c->as.var.binding == u->b) { u->used = true; return true; }
+    if (c->kind == EX_CLOSURE && c->as.closure_.closure) {
+        const struct Closure *cl = c->as.closure_.closure;
+        for (uint32_t i = 0; i < cl->n_captures; i++)
+            if (cl->captures[i] == u->b) { u->used = true; return true; }
+        return false;
+    }
+    return cps_visit_children(c, ov_only_called_visit, ud);
+}
+static bool ov_only_called(const Expr *e, const Binding *b) {
+    if (!e) return true;
+    OvOnlyCalled u = { b, false };
+    ov_only_called_visit(e, &u);
+    return !u.used;
+}
+
+/* P7: does the lambda `c` capture the borrow `g` -- a container it views, by
+ * a capture its env does not own (not a closure, not a `^mut` cell)?  Sets
+ * `*any` when it captures the borrow at all. */
+static bool ov_g_lam_views(const OvWalk *g, const struct Closure *c, bool *any) {
+    bool hit = false, ok = true;
+    for (uint32_t i = 0; c && i < c->n_captures; i++) {
+        const Binding *cb = c->captures[i];
+        if (!cb || !ov_is_v(g, cb)) continue;
+        hit = true;
+        if (cb->is_mut || cb->is_mut_cell || cb->type.kind == TY_FN ||
+            !ov_is_container(&cb->type))
+            ok = false;
+    }
+    if (any) *any = hit;
+    return hit && ok;
+}
+
+/* P7: binding `i` of the `let` (or `letrec`) `let` is a lambda over the
+ * borrow `g` that the rest of the `let` only calls -- a named let's loop,
+ * `(let [q (vec-get qs 0)] (let loop [i 0] .. (vec-get q i) .. (loop ..)))`,
+ * or a let-bound helper.  Its body then runs while the scope does, and may
+ * use the borrow as the scope may (ov_g_ok over it); ov_order walks that body
+ * where the lambda is made, and calls of it as uses of the borrow. */
+static const struct Closure *ov_g_lam_let(const OvWalk *g, const Expr *let, uint32_t i) {
+    const Expr *lam = ov_peel_fn_arg(let->as.let_.bindings[i].init);
+    const Binding *lb = let->as.let_.bindings[i].binding;
+    if (!lam || !lb || lam->kind != EX_CLOSURE) return NULL;
+    const struct Closure *c = lam->as.closure_.closure;
+    if (!c || !c->fn || !c->fn->body || c->is_shift_receiver || c->is_effect_payload)
+        return NULL;
+    if (!ov_g_lam_views(g, c, NULL)) return NULL;
+    if (let->kind == EX_LETREC && !ov_only_called(c->fn->body, lb)) return NULL;
+    for (uint32_t j = 0; j < let->as.let_.n; j++)
+        if (j != i && !ov_only_called(let->as.let_.bindings[j].init, lb)) return NULL;
+    if (!ov_only_called(let->as.let_.body, lb)) return NULL;
+    return c;
+}
+
 /* Every use of the borrow `g` in `x` keeps nothing: a call through it, an
  * argument a callee lends, a discarded value.  Reports and returns false at
  * the first that keeps it. */
@@ -14604,6 +14666,12 @@ static bool ov_g_ok(OvWalk *g, const Expr *x, bool value_free) {
                 if (x->kind == EX_LET && lb && ov_is_v_var(g, init)) {
                     if (g->n_alias < OV_MAX_ALIAS) g->alias[g->n_alias++] = lb;
                     ((Binding *)lb)->owned_is_read = true;
+                    continue;
+                }
+                /* (a lambda over the borrow the `let` only calls) */
+                const struct Closure *lc = ov_g_lam_let(g, x, i);
+                if (lc) {
+                    ok = ov_g_ok(g, lc->fn->body, false);
                     continue;
                 }
                 ok = ov_g_ok(g, init, false);
@@ -15141,6 +15209,15 @@ static bool ov_order_drops_here(OvOrder *o, const Expr *x) {
     return false;
 }
 
+/* Does the call `x` run a `let`-bound lambda that captured the borrow of
+ * order walk `o`? */
+static bool ov_g_lam_call(const OvOrder *o, const Expr *x) {
+    const struct Closure *c = ov_lam_of(x->as.call_.fn_binding);
+    bool any = false;
+    if (c) ov_g_lam_views(&o->g, c, &any);
+    return any;
+}
+
 static void ov_order(OvOrder *o, const Expr *x);
 static bool ov_order_visit(const Expr *c, void *ud) {
     OvOrder *o = (OvOrder *)ud;
@@ -15247,6 +15324,33 @@ static void ov_order(OvOrder *o, const Expr *x) {
         }
         case EX_FN: case EX_FN_DEF:
             return;
+        case EX_CLOSURE: {
+            /* P7: a lambda over the borrow that its `let` only calls
+             * (ov_g_lam_let): its body runs on each call, so a drop anywhere
+             * in it reaches a use of the borrow on the next -- refused; a
+             * call of it is a use (ov_g_lam_call). */
+            const struct Closure *cl = x->as.closure_.closure;
+            bool any = false;
+            ov_g_lam_views(&o->g, cl, &any);
+            if (any && cl->fn && cl->fn->body) {
+                bool d0 = o->dropped, r0 = o->reent;
+                o->dropped = false;
+                ov_order(o, cl->fn->body);
+                if (o->failed) return;
+                if (o->dropped) {
+                    const Binding *gb = o->g.v;
+                    ov_r2_report(x, gb && gb->name ? gb->name->name : "this value",
+                                 "used by a lambda (a named let's loop) whose body may drop "
+                                 "or replace an element of its container, which the next "
+                                 "call would then read");
+                    o->failed = true;
+                    return;
+                }
+                o->dropped = d0;
+                o->reent = r0;
+            }
+            break;
+        }
         default:
             break;
     }
@@ -15254,6 +15358,18 @@ static void ov_order(OvOrder *o, const Expr *x) {
      * the borrow happens after its arguments ran. */
     cps_visit_children(x, ov_order_visit, o);
     if (o->failed) return;
+    /* (a call of a lambda over the borrow uses it: ov_g_lam_let) */
+    const bool lam_use = x->kind == EX_CALL && !x->as.call_.fn_expr && !x->as.call_.ctor &&
+                         ov_g_lam_call(o, x);
+    if ((o->rootp1 || o->gbit) && lam_use) ov_held_commit(o);
+    if (o->dropped && lam_use) {
+        const Binding *gb = o->g.v;
+        ov_r2_report(x, gb && gb->name ? gb->name->name : "this value",
+                     "used, by the lambda this calls, after its container dropped or "
+                     "replaced an element");
+        o->failed = true;
+        return;
+    }
     if ((o->rootp1 || o->gbit) && ov_calls_through(&o->g, x)) ov_held_commit(o);
     if (o->dropped && ov_calls_through(&o->g, x)) {
         const Binding *gb = x->as.call_.fn_binding;
@@ -17403,6 +17519,23 @@ bool elab_owned_check_reads(Elab *e, Binding *fn, Binding *const *params,
     if (fn) fn->owned_copier_fnres_mask = ov_fnres_mask(fn->name);
     g_ov_r2_elab = NULL;
     return ok;
+}
+
+/* A lambda that captures nothing is lifted out of the body it is written in
+ * -- that body holds only `__fn_N` -- so elab_owned_check_reads over the
+ * enclosing function never walks it, while the scope-exit drops and discard
+ * frees inside it run as in any body: `(fn [k] (let [vv (vec-of ..) r
+ * (vec-get vv 0)] (vec-set! vv 0 ..) (vec-len r)))` read freed memory with
+ * no TUR-E0720.  Check it as a function of its own, while the enclosing one
+ * is still being elaborated: put back what the check sets for it. */
+void elab_owned_check_lifted_lambda(Elab *e, Binding *fn, Binding *const *params,
+                                    uint32_t n_params, const Expr *body) {
+    if (!g_opt_owned_containers || !body || (fn && fn->body_is_inline_c)) return;
+    const Symbol *saved_fn = g_ov_cur_fn;
+    Elab *saved_elab = g_ov_r2_elab;
+    (void)elab_owned_check_reads(e, fn, params, n_params, body);
+    g_ov_cur_fn = saved_fn;
+    g_ov_r2_elab = saved_elab;
 }
 
 /* ------------------------------------------------------------------------- *

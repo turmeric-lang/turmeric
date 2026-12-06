@@ -17095,6 +17095,9 @@ static Expr *elab_fn_impl(Elab *e, const Form *call) {
     fn_def_expr->as.fn_def_.fn = fd;
 
     if (n_captures == 0) {
+        /* owned-containers R2: the walk over the enclosing body sees only
+         * `__fn_N`, so check this body here (--enable=owned-containers). */
+        elab_owned_check_lifted_lambda(e, b, params, n_params, body);
         /* Register FN_DEF for file-scope emission regardless of scope level.
          * Without this, an anonymous fn used as an argument at top level would
          * return EX_VAR("__fn_N") but never emit the EX_FN_DEF that creates

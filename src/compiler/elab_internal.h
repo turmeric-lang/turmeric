@@ -2682,6 +2682,10 @@ extern const Binding *g_ov_place_self_value;
 Expr *elab_owned_fn_value_leftovers(Elab *e, const Binding *fn, Expr *body);
 bool elab_owned_check_reads(Elab *e, Binding *fn, Binding *const *params,
                             uint32_t n_params, const Expr *body);
+/* ...for the body of a lambda that captures nothing, lifted out of the body
+ * it is written in (so the walk over that body never reaches it). */
+void elab_owned_check_lifted_lambda(Elab *e, Binding *fn, Binding *const *params,
+                                    uint32_t n_params, const Expr *body);
 /* owned-containers-plan P6: a `^mut` global holding a closure is a place. */
 void elab_owned_reset_places(void);
 /* P7: R1 of a `set!` of a `^mut` global no place frees, which leaks what it
