@@ -9469,6 +9469,7 @@ static void ov_xr_arm_drops(Elab *e, Binding *v, const OvXrFind *f, uint32_t upt
  * would have run them over it -- `(vec-len (.ys (.inn (keep-o o))))`: the
  * part read first, then the read of it, then the call -- up the path from
  * `i`, the node rewritten, to the first ancestor that is neither. */
+static void ov_fsrc_parts_rehome(const Expr *from, const Expr *to);
 static Expr *ov_hoist_retry(Elab *e, Expr *node, const Expr *child) {
     if (node->kind == EX_GET_FIELD && node->as.get_field_.struct_expr == child) {
         Expr *gc = (Expr *)arena_alloc(e->arena, sizeof(Expr));
@@ -9512,7 +9513,10 @@ static void ov_xr_outward(Elab *e, const OvXrFind *f, uint32_t i) {
             !(node->kind == EX_LET && node->as.let_.n == 1 && elab_let_is_ctl_hoist(node)))
             return;
         Expr *r = ov_hoist_retry(e, node, f->path[k + 1]);
-        if (r) *node = *r;
+        if (r) {
+            *node = *r;
+            ov_fsrc_parts_rehome(r, node);
+        }
     }
 }
 
@@ -9610,6 +9614,7 @@ static void ov_xfer_into_read(Elab *e, Binding *v, const Expr *init, const Expr 
             Expr *r = elab_owned_hoist_fresh_args(e, pc);
             if (r != pc) {
                 *node = *r;
+                ov_fsrc_parts_rehome(r, node);
                 ov_xr_outward(e, &f, i);
                 ov_xr_arm_drops(e, v, &f, i);
                 return;
@@ -9639,6 +9644,9 @@ static void ov_xfer_into_read(Elab *e, Binding *v, const Expr *init, const Expr 
             Expr *r = elab_owned_hoist_fresh_field_src(e, gc);
             if (r != gc) {
                 *node = *r;
+                /* (a part read it bound out is now this node: a read of it
+                 * the outward retry makes reads through it) */
+                ov_fsrc_parts_rehome(r, node);
                 ov_xr_outward(e, &f, i);
                 ov_xr_arm_drops(e, v, &f, i);
                 return;
@@ -28859,6 +28867,12 @@ static uint32_t s_fsrc_part_next;
 static void ov_reset_fsrc_parts(void) {
     memset(s_fsrc_parts, 0, sizeof s_fsrc_parts);
     s_fsrc_part_next = 0;
+}
+/* A part read's `let` copied into the node it replaces (`*node = *r`): the
+ * entry follows it. */
+static void ov_fsrc_parts_rehome(const Expr *from, const Expr *to) {
+    for (uint32_t k = 0; k < OV_FSRC_PARTS; k++)
+        if (s_fsrc_parts[k].let == from) s_fsrc_parts[k].let = to;
 }
 
 /* P5: a field read of a struct built fresh right there -- `(let [t (.tag

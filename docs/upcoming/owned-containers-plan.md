@@ -4211,8 +4211,14 @@ R1's own rule; any other local moved in (using it again is
        inner read, `(let [__ctlhoist_N (.inn (keep-o o))] (.ys
        __ctlhoist_N))`, is a fresh source when the struct it binds is fresh
        and the read takes the one field of it that owns anything
-       (`ov_let_yields_fresh`); a struct with a second owning field there
-       still leaks it (the hoist's `let` drops nothing). A consuming getter
+       (`ov_let_yields_fresh`). A local moved in there, `(let [o (mkp 2)]
+       (.ys (.inn (keep-p o))))`, whose part holds a second container, leaked
+       it: the `let`'s retry bound the inner read `(.inn (keep-p o))` out and
+       copied it into its node, where the retry of the read around it no
+       longer found it to read through, so only the hoist's `let` held the
+       part, and it drops nothing. The part read's entry now follows the copy
+       (`ov_fsrc_parts_rehome`), so the read is the chain's and frees `zs`.
+       A consuming getter
        that reads through a typed identity, `(defn tagk [o : O] (.tag
        (keep-o o)))`, is the field read of its argument too, so its result is
        fresh where the argument is and the argument's other parts are freed
