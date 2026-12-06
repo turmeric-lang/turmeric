@@ -1186,6 +1186,13 @@ struct Binding {
      * parameters. */
     bool                owned_local_fn;
     struct Binding     *owned_loop_of;
+    /* owned-get-or-default-local-leaks: a container local whose init is an
+     * `if` with a fresh leaf and a leaf that may be a borrowed read --
+     * `(if (map-has? m k) (map-get m k) (vec-new))`.  Non-NULL: a synthetic
+     * bool local no `let` binds; the C emitter declares it (false) ahead of
+     * the init, the fresh leaves (Expr.owned_ovf_set) set it, and the scope
+     * drop runs under it (Expr.owned_ovf_read). */
+    struct Binding     *owned_ovf_flag;
     /* owned-containers-plan P5: bit i set when container parameter i is
      * kept nowhere but may be this body's value -- `(defn add [v : (Vec
      * int) x : int] : (Vec int) (do (vec-push! v x) v))`.  Read only by the
@@ -2375,6 +2382,12 @@ struct Expr {
      * sees `false`: no drop, a leak at worst, never a double free. */
     struct Binding *owned_same_a;
     struct Binding *owned_same_b;
+    /* owned-get-or-default-local-leaks: on a fresh leaf of such an init,
+     * the flag it sets (Binding.owned_ovf_flag); on an EX_BOOL_LIT guard, the
+     * flag it reads.  An emitter that has not declared the flag in scope
+     * emits neither: no drop, a leak at worst. */
+    struct Binding *owned_ovf_set;
+    struct Binding *owned_ovf_read;
     union {
         bool         b;
         int64_t      i;

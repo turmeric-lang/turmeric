@@ -6058,7 +6058,7 @@ static const Binding *emit_drop_glue_root(const Expr *d) {
     /* (under the guard of owned-result-of-local-argument-leaks: the drop it
      * runs where the local is not the other one's container) */
     if (d->kind == EX_IF && d->as.if_.cond && d->as.if_.cond->kind == EX_BOOL_LIT &&
-        d->as.if_.cond->owned_same_a && d->as.if_.then_)
+        (d->as.if_.cond->owned_same_a || d->as.if_.cond->owned_ovf_read) && d->as.if_.then_)
         d = d->as.if_.then_;
     if (d->kind == EX_RC_DROP) arg = d->as.rc_drop_.expr;
     else if (d->kind == EX_BUILTIN && d->as.builtin.n == 1) arg = d->as.builtin.args[0];

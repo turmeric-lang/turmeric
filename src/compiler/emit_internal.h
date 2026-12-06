@@ -525,6 +525,12 @@ typedef struct EmitCtx {
      * takes one or the other, never both, so nothing is freed twice. */
     char    **any_scope_drops;
     uint32_t  n_any_scope_drops;
+    /* owned-get-or-default-local-leaks: the flags declared in the `let`
+     * blocks open here (Binding.owned_ovf_flag); a fresh leaf or a drop
+     * guard names one only while it is in scope (or captured by the defer
+     * thunk being emitted). */
+    const Binding *ovf_live[32];   /* (inline: an EmitCtx is copied by value) */
+    uint32_t  n_ovf_live;
     uint32_t  cap_any_scope_drops;
     /* fresh-option-arg-to-tail-self-call-loop-leaks: the self-tail loop of
      * the function being emitted owns the sum box in each parameter of
@@ -877,6 +883,9 @@ typedef struct EmitCtx {
     /* The call whose owned_rarg argument emit_rarg_call has bound (its own
      * emission, under way). */
     const Expr  *rarg_active;
+    /* owned-get-or-default-local-leaks: the fresh leaf emit_value is
+     * emitting now, so its flag-setting wrapper does not re-enter. */
+    const Expr  *ovf_active;
     bool         tail_call_no_hoist_taken;
     /* proper-tail-calls T3 (T-D4): the `match` whose ARMS are in the enclosing
      * function's tail position.  `match` is how a loop over an ADT is written in
@@ -2138,6 +2147,11 @@ bool let_binding_any_freeable(EmitCtx *ctx, const Expr *e, uint32_t idx);
  * heap box).  The drop channels carry these rather than names so one channel
  * serves both.  Caller frees the returned string. */
 char *let_binding_widen_drop_stmt(EmitCtx *ctx, const Expr *e, uint32_t idx);
+/* owned-get-or-default-local-leaks: declare a container local's flag
+ * (Binding.owned_ovf_flag) ahead of its init, live until the mark the
+ * enclosing `let` restores. */
+void emit_ovf_decl(EmitCtx *ctx, Buf *body, const Binding *b);
+bool emit_ovf_live(const EmitCtx *ctx, const Binding *fb);
 char *emit_let_binding_decl(EmitCtx *ctx, Buf *body, const Expr *e, uint32_t i,
                             const char *bn, char *iv, LetBindDecl *out);
 /* Could let-binding `i` be given a scope-exit release by emit_let_value (other

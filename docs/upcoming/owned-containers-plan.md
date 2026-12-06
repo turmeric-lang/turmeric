@@ -1651,7 +1651,12 @@ Each phase lands with a leak-checked fixture for what it frees and an
      ([named-let-loop-owned-container-leaks](../archive/named-let-loop-owned-container-leaks.md);
      `owned-named-let-accumulator`). Still leaking, safely: a loop that reads
      its seed local on every pass, and an outer loop whose inner loop reuses
-     its name (`owned-named-let-nested-same-name`).
+     its name (`owned-named-let-nested-same-name`). A get-or-default local,
+     `(let [v (if (map-has? m k) (map-get m k) (vec-new))] ..)`, frees its
+     default since 2026-12-06: each fresh leaf sets a flag the scope drop
+     runs under, so the element read is left to its container
+     ([owned-get-or-default-local-leaks](../archive/owned-get-or-default-local-leaks.md);
+     `owned-get-or-default-local`).
    - **S3, as built 2026-12-02: closures in the struct.** In a struct place
      -- one that holds a container -- closures may sit beside the
      containers. A struct of closures alone is not a place: its closures

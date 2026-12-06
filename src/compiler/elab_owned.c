@@ -2663,7 +2663,8 @@ static bool ov_ok(OvWalk *w, const Expr *x, bool value_free) {
             if (x->as.defer_.is_drop_glue && x->as.defer_.body &&
                 x->as.defer_.body->kind == EX_IF && x->as.defer_.body->as.if_.cond &&
                 x->as.defer_.body->as.if_.cond->kind == EX_BOOL_LIT &&
-                x->as.defer_.body->as.if_.cond->owned_same_a)
+                (x->as.defer_.body->as.if_.cond->owned_same_a ||
+                 x->as.defer_.body->as.if_.cond->owned_ovf_read))
                 return true;
             /* A user defer runs at scope exit, AFTER the drop appended below
              * (defers run last-in first-out). */
@@ -13151,6 +13152,45 @@ static Expr *ov_guard_unless_same(Elab *e, Expr *call, Binding *a, const Binding
     return i;
 }
 
+/* owned-get-or-default-local-leaks: the leaves of a container local's init
+ * that is an `if` or `match` -- `(if (map-has? m k) (map-get m k) (vec-new))`.
+ * Bit 1: a fresh leaf; bit 2: any other (a borrowed read, a parameter, a
+ * divergent arm).  With `stamp`, each fresh leaf sets that flag when it runs
+ * (Expr.owned_ovf_set). */
+static unsigned ov_mixed_leaves(Expr *x, Binding *stamp, unsigned depth) {
+    if (!x || depth > 16) return 2;
+    Expr *p = x;
+    while (p && p->kind == EX_ASCRIBE) p = p->as.ascribe_.inner;
+    if (p && p->kind == EX_IF && p->as.if_.else_or_null)
+        return ov_mixed_leaves(p->as.if_.then_, stamp, depth + 1) |
+               ov_mixed_leaves(p->as.if_.else_or_null, stamp, depth + 1);
+    if (p && p->kind == EX_MATCH && p->as.match_.n_arms && !p->as.match_.non_exhaustive) {
+        unsigned r = 0;
+        for (uint32_t i = 0; i < p->as.match_.n_arms; i++)
+            r |= ov_mixed_leaves(p->as.match_.arms[i].body, stamp, depth + 1);
+        return r;
+    }
+    if (ov_fresh(x, 0)) {
+        if (stamp) x->owned_ovf_set = stamp;
+        return 1;
+    }
+    return 2;
+}
+
+/* ...and the drop of such a local, run only where a fresh leaf ran: an
+ * EX_BOOL_LIT `false` the C emitter reads as that flag (Expr.owned_ovf_read).
+ * Any other reader sees `false`: no drop, a leak at worst. */
+static Expr *ov_guard_flag(Elab *e, Expr *call, Binding *fb, Span sp) {
+    Expr *c = expr_new(e->arena, EX_BOOL_LIT, TYPE_BOOL, sp);
+    c->as.b = false;
+    c->owned_ovf_read = fb;
+    Expr *i = expr_new(e->arena, EX_IF, TYPE_NIL, sp);
+    i->as.if_.cond = c;
+    i->as.if_.then_ = call;
+    i->as.if_.else_or_null = NULL;
+    return i;
+}
+
 /* ...and the defer of one names `b` too (it reads its word). */
 static void ov_defer_add_capture(Elab *e, Expr *d, const Binding *b) {
     if (!d || d->kind != EX_DEFER || d->as.defer_.n_captures == UINT8_MAX) return;
@@ -13597,11 +13637,17 @@ static Expr *ov_scope_drops(Elab *e, LetBinding *binds, uint32_t n_binds,
         /* (or one that may be a local argument's container: dropped where it
          * is not -- ov_ralias_local -- and only when every use lends it) */
         const Binding *unless = NULL;
+        /* (or one an `if`/`match` makes fresh on some leaves only -- a
+         * get-or-default: dropped where a fresh leaf ran, by a flag the
+         * emitter keeps -- ov_mixed_leaves) */
+        bool mixed = false;
         if (!owned_vec_init_is_fresh(binds[k].init)) {
             bool owns = moved || reinit || closures || ov_elem_desc(&v->type) ||
                         ov_mm_boxed_vals(&v->type);
             if (!owns && !v->is_mut) unless = ov_ralias_local(binds[k].init);
-            if (!unless) {
+            if (!unless && !owns && !v->is_mut && ov_mixed_leaves(binds[k].init, NULL, 0) == 3)
+                mixed = true;
+            if (!unless && !mixed) {
                 if (owns || !ov_fnparam_call_soft(binds[k].init, &soft_j)) continue;
                 soft = true;
             }
@@ -13631,7 +13677,7 @@ static Expr *ov_scope_drops(Elab *e, LetBinding *binds, uint32_t n_binds,
         if (sok && reinit && ro.n != v->owned_n_moves) continue;
         int64_t edesc = ov_elem_desc(&v->type);
         bool mmbox = ov_mm_boxed_vals(&v->type);
-        if ((soft || unless) && (!sok || freed || n_sets || rh.n || ro.n_cond || tent.n))
+        if ((soft || unless || mixed) && (!sok || freed || n_sets || rh.n || ro.n_cond || tent.n))
             continue;
         if (!sok && !moved && !reinit && !closures && !edesc && !mmbox && !v->is_mut &&
             ov_value_ralias_drop(e, v, binds, n_binds, k, later, nl, body, kind, drops,
@@ -13697,7 +13743,7 @@ static Expr *ov_scope_drops(Elab *e, LetBinding *binds, uint32_t n_binds,
          * the persistent maps' usual spelling -- it is elaborated against
          * that binding (the same type, not moved) and retargeted. */
         Binding *named = ov_drop_name_target(e, v);
-        if (!named || (unless && named != v)) continue;
+        if (!named || ((unless || mixed) && named != v)) continue;
         /* A `return` that hands it over names `v`; the drop must too. */
         if (rh.n && (named != v || n_sets || tent.n || ro.n_cond)) continue;
         Expr *call = ov_drop_call(e, v, NULL, kind, closures, edesc, mmbox, span);
@@ -13707,6 +13753,14 @@ static Expr *ov_scope_drops(Elab *e, LetBinding *binds, uint32_t n_binds,
             ov_retarget_visit(call, &r);
         }
         if (unless) call = ov_guard_unless_same(e, call, v, unless, span);
+        if (mixed) {
+            char nm[40];
+            snprintf(nm, sizeof nm, "__ovf_%u", elab_fresh_id(e));
+            Binding *fb = binding_new(e, intern_cstr(e->st, nm), TYPE_BOOL, false, false, span);
+            (void)ov_mixed_leaves(binds[k].init, fb, 0);
+            v->owned_ovf_flag = fb;
+            call = ov_guard_flag(e, call, fb, span);
+        }
         drops[n_drops] = ov_drop_defer(e, call, span);
         if (unless) ov_defer_add_capture(e, drops[n_drops], unless);
         ov_tent_register(e, drops[n_drops], &tent);
@@ -14718,6 +14772,13 @@ static bool ov_g_ok(OvWalk *g, const Expr *x, bool value_free) {
             return ok;
         }
         case EX_IF:
+            /* owned-get-or-default-local-leaks: the drop of a local that
+             * holds an element read on one path and a fresh default on
+             * another runs only where the fresh leaf ran (ov_guard_flag) --
+             * it frees the default, never the read. */
+            if (x->as.if_.cond && x->as.if_.cond->kind == EX_BOOL_LIT &&
+                x->as.if_.cond->owned_ovf_read)
+                return true;
             return ov_g_ok(g, x->as.if_.cond, true) &&
                    ov_g_ok(g, x->as.if_.then_, value_free) &&
                    ov_g_ok(g, x->as.if_.else_or_null, value_free);
@@ -15264,6 +15325,11 @@ static bool ov_order_visit(const Expr *c, void *ud) {
 
 static void ov_order(OvOrder *o, const Expr *x) {
     if (!x || o->failed) return;
+    /* owned-get-or-default-local-leaks: the flag-guarded drop of a local
+     * frees only the fresh default it may hold, never the read. */
+    if (x->kind == EX_IF && x->as.if_.cond && x->as.if_.cond->kind == EX_BOOL_LIT &&
+        x->as.if_.cond->owned_ovf_read)
+        return;
     if ((o->rootp1 || o->gbit) && x->kind == EX_VAR && ov_is_v(&o->g, x->as.var.binding))
         ov_held_commit(o);
     if (o->dropped && x->kind == EX_VAR && ov_is_v(&o->g, x->as.var.binding)) {

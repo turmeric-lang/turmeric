@@ -7118,10 +7118,12 @@ static char *emit_let_value(EmitCtx *ctx, Buf *body, const Expr *e) {
     bool knot = e->kind == EX_LETREC;
     LetrecKnotSave knot_save;
     if (knot) letrec_knot_begin(ctx, e, &knot_save);
+    uint32_t ovf_mark = ctx->n_ovf_live;
     for (uint32_t i = 0; i < e->as.let_.n; i++) {
         const Binding *b = e->as.let_.bindings[i].binding;
         char *bn = name_for_binding(ctx, b);
         if (knot) letrec_knot_owner(ctx, e, i);
+        emit_ovf_decl(ctx, body, b);
         char *iv = emit_value(ctx, body, e->as.let_.bindings[i].init);
         /* A unit that declares an effect binds a constructor's call arguments
          * out ahead of it (elab_hoist_control_operands), each into a temp the
@@ -7265,6 +7267,7 @@ static char *emit_let_value(EmitCtx *ctx, Buf *body, const Expr *e) {
         free(locown_names);
         free(locown_types);
         g_n_vsp_set = vsp_set_mark;
+        ctx->n_ovf_live = ovf_mark;
         /* Close scope */
         ctx->indent -= 4;
         indent_buf(body, ctx->indent);
@@ -7432,6 +7435,7 @@ static char *emit_let_value(EmitCtx *ctx, Buf *body, const Expr *e) {
     }
     free(locown_names);
     free(locown_types);
+    ctx->n_ovf_live = ovf_mark;
 
     ctx->indent -= 4;
     indent_buf(body, ctx->indent);
@@ -8154,8 +8158,25 @@ void emit_frame_push_defer(EmitCtx *ctx, Buf *body, const char *frame_var,
                            const Expr *it) {
     const Expr *defer_expr = emit_defer_body(ctx, it);
     if (!defer_expr) return;   /* a per-spec drop with nothing to drop here */
-    const uint8_t n_captures = it->as.defer_.n_captures;
+    uint8_t n_captures = it->as.defer_.n_captures;
     Binding **captures = it->as.defer_.captures;
+    /* owned-get-or-default-local-leaks: a drop guarded by a local's flag
+     * reads it in the thunk -- capture it beside the local. */
+    const Expr *gd = it->as.defer_.body;
+    if (gd && gd->kind == EX_IF && gd->as.if_.cond && gd->as.if_.cond->kind == EX_BOOL_LIT &&
+        gd->as.if_.cond->owned_ovf_read && n_captures < UINT8_MAX &&
+        emit_ovf_live(ctx, gd->as.if_.cond->owned_ovf_read)) {
+        Binding *fb = gd->as.if_.cond->owned_ovf_read;
+        bool have = false;
+        for (uint8_t j = 0; j < n_captures && !have; j++) have = captures[j] == fb;
+        if (!have && ctx->type_arena) {
+            Binding **c2 = (Binding **)arena_alloc(ctx->type_arena,
+                                                   (n_captures + 1u) * sizeof(Binding *));
+            if (n_captures) memcpy(c2, captures, n_captures * sizeof(Binding *));
+            c2[n_captures++] = fb;
+            captures = c2;
+        }
+    }
 
     if (n_captures == 0) {
         /* No captures - generate thunk */
@@ -11075,6 +11096,28 @@ bool emit_call_result_is_owned_carrier(EmitCtx *ctx, const Expr *e, const char *
     return false;
 }
 
+/* owned-get-or-default-local-leaks: is the flag declared in a `let` block
+ * open here, or captured by the defer thunk being emitted? */
+bool emit_ovf_live(const EmitCtx *ctx, const Binding *fb) {
+    if (!fb) return false;
+    for (uint32_t i = 0; i < ctx->n_ovf_live; i++)
+        if (ctx->ovf_live[i] == fb) return true;
+    if (ctx->env_var_name)
+        for (uint8_t i = 0; i < ctx->n_defer_captures; i++)
+            if (ctx->defer_captures[i] == fb) return true;
+    return false;
+}
+
+void emit_ovf_decl(EmitCtx *ctx, Buf *body, const Binding *b) {
+    /* (full: not declared, so neither its leaves nor its drop name it) */
+    if (!b || !b->owned_ovf_flag || ctx->n_ovf_live >= 32) return;
+    char *fn = name_for_binding(ctx, b->owned_ovf_flag);
+    indent_buf(body, ctx->indent);
+    buf_printf(body, "bool %s = false; (void)%s;\n", fn, fn);
+    free(fn);
+    ctx->ovf_live[ctx->n_ovf_live++] = b->owned_ovf_flag;
+}
+
 /* accumulate-and-return-self-tail-call-leaks, the caller's side
  * (ov_stamp_rarg): bind the fresh argument, make the call, and free the
  * argument unless the call handed it back. */
@@ -11125,6 +11168,19 @@ char *emit_value(EmitCtx *ctx, Buf *body, const Expr *e) {
     if (e && e->kind == EX_CALL && e->owned_rarg_bind && e->owned_rarg_drop &&
         ctx->rarg_active != e && e->owned_rarg_idx < e->as.call_.n_args)
         return emit_rarg_call(ctx, body, e);
+    /* owned-get-or-default-local-leaks: a fresh leaf of a container local's
+     * `if`/`match` init records that it ran, inside its own branch. */
+    if (e && e->owned_ovf_set && ctx->ovf_active != e && emit_ovf_live(ctx, e->owned_ovf_set)) {
+        const Expr *saved = ctx->ovf_active;
+        ctx->ovf_active = e;
+        char *v = emit_value(ctx, body, e);
+        ctx->ovf_active = saved;
+        char *fn = name_for_binding(ctx, e->owned_ovf_set);
+        indent_buf(body, ctx->indent);
+        buf_printf(body, "%s = true;\n", fn);
+        free(fn);
+        return v;
+    }
     /* emit-depth-guard-loses-race-with-asan-stack: the counter is a proxy for
      * stack headroom, and on an ASan-instrumented build the redzone-inflated
      * frames of this three-frame cycle (emit_value -> emit_value_dispatch ->
@@ -12950,6 +13006,18 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
         case EX_DYN_METHOD: return emit_dyn_method(ctx, body, e);
         case EX_NIL_LIT:  return atom_nil();
         case EX_BOOL_LIT:
+            /* owned-get-or-default-local-leaks: the guard of a drop of a local
+             * a fresh leaf may have filled -- its flag, while declared here. */
+            if (e->owned_ovf_read) {
+                if (!emit_ovf_live(ctx, e->owned_ovf_read)) return strdup("0");
+                char *fn = name_for_binding(ctx, e->owned_ovf_read);
+                size_t n = strlen(fn) + 4;
+                char *o = (char *)malloc(n);
+                if (!o) { fprintf(stderr, "tur: oom\n"); abort(); }
+                snprintf(o, n, "(%s)", fn);
+                free(fn);
+                return o;
+            }
             /* owned-result-of-local-argument-leaks: the guard of a drop of a
              * local that may be another local's container. */
             if (e->owned_same_a && e->owned_same_b) {
