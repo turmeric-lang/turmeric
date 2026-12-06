@@ -1,0 +1,73 @@
+;; owned-containers P5: a struct nesting an inline part of containers, built
+;; fresh and handed straight to a function that hands it back (or rebuilds
+;; it), `(keep-out (mk-out))`, is a fresh source: every container it holds,
+;; its part's too, is freed by whatever reads or binds it.
+;;
+;; Two bugs, both fixed 2026-12-06.  A field of the part read straight off
+;; the call, `(.zs (.inn (keep-out (mk-out))))`, failed to compile under the
+;; flag: the scope bound the rebuild's fresh source to a `let` of its own
+;; (ov_rebuild_leftovers) and pointed the call's argument at it, and the
+;; part read put the old call back without that `let`, so the C named an
+;; undeclared `__ov_xfer_t`.  And that `let`'s value was taken for the top
+;; level alone, so the part's Vec leaked and a push of
+;; `(let [o (mk-out)] (keep-out o))` was refused (TUR-E0719).
+(defstruct In [zs : (Vec int)])
+(defstruct Out [inn : In tag : (Vec int)])
+
+(defn mk-out [] : Out (Out (In (vec-of 1 2 3 4)) (vec-of 5)))
+(defn keep-out [o : Out] : Out o)
+(defn set-inn [o : Out] : Out (Out (In (vec-of 9 9)) (.tag o)))
+(defn set-tag [o : Out] : Out (Out (.inn o) (vec-of 7 7 7)))
+
+(defn part-field [] : int (vec-len (.zs (.inn (keep-out (mk-out))))))
+(defn part-field-value [] : (Vec int) (.zs (.inn (keep-out (mk-out)))))
+(defn part [] : In (.inn (keep-out (mk-out))))
+(defn tag-field [] : int (vec-len (.tag (keep-out (mk-out)))))
+
+;; Bound to a local: dropped whole, its part's Vec too.
+(defn bound [] : int
+  (let [o (keep-out (mk-out))]
+    (+ (vec-len (.zs (.inn o))) (vec-len (.tag o)))))
+
+;; A rebuild that replaces the part frees the old one and keeps the new.
+(defn replaced-part [] : int
+  (let [o (set-inn (mk-out))]
+    (+ (vec-len (.zs (.inn o))) (vec-len (.tag o)))))
+
+;; A chain of them.
+(defn chain [] : int
+  (let [o (set-tag (set-inn (keep-out (mk-out))))]
+    (+ (vec-len (.zs (.inn o))) (vec-len (.tag o)))))
+
+;; A `let` that hands a local on through the rebuild, read in turn.
+(defn nested-let [] : int
+  (let [p (let [o (mk-out)] (keep-out o))]
+    (vec-len (.zs (.inn p)))))
+
+;; Pushed into an owner: no longer refused.
+(defn pushed [] : int
+  (let [xs : (Vec Out) (vec-new)]
+    (vec-push! xs (keep-out (mk-out)))
+    (vec-push! xs (let [o (mk-out)] (keep-out o)))
+    (vec-len (.zs (.inn (vec-get xs 1))))))
+
+;; Read in a loop.
+(defn looped [] : int
+  (let [^mut acc 0 ^mut i 0]
+    (while (< i 3)
+      (set! acc (+ acc (vec-len (.zs (.inn (keep-out (mk-out)))))))
+      (set! i (+ i 1)))
+    acc))
+
+(defn main [] : int
+  (println (part-field))
+  (println (vec-len (part-field-value)))
+  (println (vec-len (.zs (part))))
+  (println (tag-field))
+  (println (bound))
+  (println (replaced-part))
+  (println (chain))
+  (println (nested-let))
+  (println (pushed))
+  (println (looped))
+  0)

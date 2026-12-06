@@ -6791,6 +6791,26 @@ static bool emit_let_is_ctl_hoist(const Expr *e) {
     return true;
 }
 
+/* The owned-carrier mark of a ctl-hoist binding's init temp, taken before the
+ * binding's declaration (whose own readback may consume it) and handed on to
+ * the binder after: see emit_let_value.  Shared with the tail-position `let`
+ * arm (emit_fns.c, tco_let_simple), which declares its bindings inline --
+ * without it `(defn mkg [k : int] : G (G (ok k) 7))` leaked the Result box in
+ * every unit with a `defeffect` (ctl-hoisted-sum-box-into-struct-field-leaks). */
+char *emit_let_hoist_mark_take(const Expr *e, const char *iv) {
+    return (emit_let_is_ctl_hoist(e) && iv && emit_str_is_bare_ident(iv) &&
+            emit_owned_carrier_is(iv)) ? strdup(iv) : NULL;
+}
+
+void emit_let_hoist_mark_give(char *hoist_src, const char *bn) {
+    if (!hoist_src) return;
+    if (emit_owned_carrier_is(hoist_src)) {
+        emit_owned_carrier_clear(hoist_src);
+        emit_owned_carrier_mark(bn);
+    }
+    free(hoist_src);
+}
+
 static char *emit_let_value(EmitCtx *ctx, Buf *body, const Expr *e) {
     /* async-capturing-body-env-never-freed: before the body is emitted. */
     let_mark_spawn_owned(e);
@@ -7012,18 +7032,10 @@ static char *emit_let_value(EmitCtx *ctx, Buf *body, const Expr *e) {
         /* Unless the binding's own readback consumed the mark: a by-value
          * binder copies the element out of the box and frees it there --
          * `(. (:: (vec-pop! v) Pos) x)` hoisted. */
-        char *hoist_src = (emit_let_is_ctl_hoist(e) && iv &&
-                           emit_str_is_bare_ident(iv) && emit_owned_carrier_is(iv))
-            ? strdup(iv) : NULL;
+        char *hoist_src = emit_let_hoist_mark_take(e, iv);
         LetBindDecl d;
         iv = emit_let_binding_decl(ctx, body, e, i, bn, iv, &d);
-        if (hoist_src) {
-            if (emit_owned_carrier_is(hoist_src)) {
-                emit_owned_carrier_clear(hoist_src);
-                emit_owned_carrier_mark(bn);
-            }
-            free(hoist_src);
-        }
+        emit_let_hoist_mark_give(hoist_src, bn);
         if (d.plain && !body_has_return_or_throw) {
             if (let_binding_sum_box_freeable(ctx, e, i, &d)) {
                 sum_free_names = (char **)realloc(sum_free_names,

@@ -1,0 +1,105 @@
+;; owned-containers P5: a struct local built fresh and handed on whole on
+;; some arms of an `if` or `match` only -- returned there, or moved into a
+;; rebuild call read for a field -- is dropped whole on the arms that never
+;; name it, before they run.  An arm that yields another fresh struct instead
+;; of the local (`(if c h (mkb 1))`) counts as a hand-off too, so the
+;; function is a fresh source.  Each line is leak-checked.
+(defstruct B [xs : (Vec int) n : int])
+(defstruct Inn [ys : (Vec int) k : int])
+(defstruct O [tag : (Vec int) inn : Inn])
+(defstruct Q [o : (Option (Vec int)) m : (Vec int)])
+
+(defn keep-b [b : B] : B b)
+(defn keep-o [o : O] : O o)
+(defn keep-q [q : Q] : Q q)
+(defn mkb [k : int] : B (B (vec-of k k k) k))
+(defn mko [k : int] : O (O (vec-of k) (Inn (vec-of k k) k)))
+(defn mkq [k : int] : Q (Q (some (vec-of k)) (vec-of 1 2 3 4)))
+(defn qlen [q : Q] : int (vec-len (.m q)))
+(defn show [n : int] : int (do (println n) n))
+
+;; The local on one arm, another fresh struct on the other.
+(defn arm-val [c : bool] : B
+  (let [h (mkb 3)]
+    (if c h (mkb 1))))
+(defn later-arm [c : bool] : int
+  (let [h (mkb 3)
+        g (if c h (mkb 1))]
+    (+ (.n g) (vec-len (.xs g)))))
+(defn nested-arm [c : bool d : bool] : B
+  (let [h (mkb 3)]
+    (if c h (if d (mkb 1) (mkb 2)))))
+(defn rebuild-arm [c : bool] : B
+  (let [h (mkb 3)]
+    (if c (keep-b h) (keep-b (mkb 2)))))
+(defn deep-arm [c : bool] : O
+  (let [o (mko 2)]
+    (if c o (mko 5))))
+(defn q-arm [c : bool] : Q
+  (let [q (mkq 2)]
+    (if c q (mkq 1))))
+
+;; Moved into a rebuild call read for a field on one arm only.
+(defn arm-read [c : bool] : int
+  (let [h (mkb 3)]
+    (if c (vec-len (.xs (keep-b h))) 0)))
+(defn arm-read2 [c : bool] : int
+  (let [h (mkb 3)]
+    (if c 0 (vec-len (.xs (keep-b h))))))
+(defn deep-read [c : bool] : int
+  (let [o (mko 2)]
+    (if c (vec-len (.ys (.inn (keep-o o)))) 7)))
+(defn q-read [c : bool] : int
+  (let [q (mkq 2)]
+    (if c (qlen (keep-q q)) 9)))
+(defn match-read [k : int] : int
+  (let [h (mkb 3)]
+    (match k
+      0 (vec-len (.xs (keep-b h)))
+      1 11
+      _ 12)))
+(defn when-read [c : bool] : int
+  (let [h (mkb 3)]
+    (when c (println (vec-len (.xs (keep-b h)))))
+    4))
+
+;; The read under a builtin, and two field reads deep, on every path.
+(defn do-read [] : int
+  (let [h (mkb 3)]
+    (println (vec-len (.xs (keep-b h))))
+    4))
+(defn local-deep [] : int
+  (let [o (mko 2)]
+    (vec-len (.ys (.inn (keep-o o))))))
+
+(defn main [] : int
+  (println (vec-len (.xs (arm-val true))))
+  (println (vec-len (.xs (arm-val false))))
+  (println (later-arm true))
+  (println (later-arm false))
+  (println (.n (nested-arm true true)))
+  (println (.n (nested-arm false true)))
+  (println (.n (nested-arm false false)))
+  (println (.n (rebuild-arm true)))
+  (println (.n (rebuild-arm false)))
+  (println (vec-len (.ys (.inn (deep-arm true)))))
+  (println (vec-len (.ys (.inn (deep-arm false)))))
+  (println (qlen (q-arm true)))
+  (println (qlen (q-arm false)))
+  (println (arm-read true))
+  (println (arm-read false))
+  (println (arm-read2 true))
+  (println (arm-read2 false))
+  (println (deep-read true))
+  (println (deep-read false))
+  (println (q-read true))
+  (println (q-read false))
+  (println (match-read 0))
+  (println (match-read 1))
+  (println (match-read 2))
+  (println (when-read true))
+  (println (when-read false))
+  (println (do-read))
+  (println (local-deep))
+  (println (show 5))
+  0)

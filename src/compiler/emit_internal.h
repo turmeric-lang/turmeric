@@ -1629,6 +1629,8 @@ void emit_localvar_restore_ctype(const char *cname, char *prev);
  * the table's comment in emit_module.c. */
 void emit_owned_carrier_mark(const char *cname);
 bool emit_owned_carrier_is(const char *cname);
+char *emit_let_hoist_mark_take(const Expr *e, const char *iv);
+void emit_let_hoist_mark_give(char *hoist_src, const char *bn);
 /* Does a sum's owned carrier box nest a sum's builder box in its payload word
  * (the readback the owned-carrier bridge then runs)?  emit_core.c. */
 bool emit_nested_sum_box_applies(EmitCtx *ctx, Type concrete_ty);

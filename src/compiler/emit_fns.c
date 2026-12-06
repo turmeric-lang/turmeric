@@ -2396,8 +2396,10 @@ static void emit_tail(EmitCtx *ctx, Buf *body, const Expr *fn_e, FnDef *fd,
                     const Binding *b = e->as.let_.bindings[i].binding;
                     char *bn = name_for_binding(ctx, b);
                     char *iv = emit_value(ctx, body, e->as.let_.bindings[i].init);
+                    char *hoist_src = emit_let_hoist_mark_take(e, iv);
                     LetBindDecl d;
                     iv = emit_let_binding_decl(ctx, body, e, i, bn, iv, &d);
+                    emit_let_hoist_mark_give(hoist_src, bn);
                     indent_buf(body, ctx->indent);
                     buf_printf(body, "(void)%s;\n", bn);
                     free(bn);

@@ -1,0 +1,22 @@
+;; ctl-hoisted-sum-box-into-struct-field: a unit that declares an effect binds
+;; a constructor's call arguments out ahead of it, so `(G (ok k) 7)` becomes
+;; `(let [__ctlhoist_N (ok k)] (G __ctlhoist_N 7))`.  The box `ok` returns is
+;; the hoist binder's to give up when the constructor copies it into its
+;; by-value field -- in a function's tail `let` too, which is emitted inline.
+;; Leak-checked: the 16-byte box leaked once per construction.
+(defeffect Ask [] : int)
+(defstruct G [r : (Result int cstr) n : int])
+(defn mkg [k : int] : G (G (ok k) 7))
+(defn mke [] : G (G (err "no") 1))
+(defn mkg2 [k : int] : G
+  (let [g (G (ok k) 2)]
+    g))
+(defn use-g [g : G] : int
+  (match (.r g) (Ok v) (+ v (.n g)) (Err e) -1))
+(defn main [] : int
+  (println (use-g (mkg 2)))                         ; 9
+  (println (use-g (mke)))                           ; -1
+  (println (use-g (mkg2 5)))                        ; 7
+  (println (handle (+ (perform (Ask)) (use-g (mkg 1)))
+             (Ask [] k) (resume k 10)))             ; 18
+  0)

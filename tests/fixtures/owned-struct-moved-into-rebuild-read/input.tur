@@ -1,0 +1,64 @@
+;; owned-containers P5: a struct local built fresh and named once in its
+;; scope, moved whole into a function that hands it back, and read there --
+;; for a field a callee lends, `(rl (.r (keep-h h)))`, whole by a lending
+;; callee, `(sumb (keep-b b))`, or for a field as the value, `(.xs (keep-b
+;; b))` -- frees what the read does not take.  The read's argument hoist ran
+;; when the call was elaborated, before the local's `let` knew the local
+;; handed all of itself to the call; the `let` runs it again
+;; (ov_xfer_into_read).  Before, each of these leaked the struct's Vecs.
+;; Under a loop, a lambda, or beside a view of the local the read still
+;; leaks: the hoist frees right after the call.
+(defstruct H [r : (Result (Vec int) cstr) n : int])
+(defstruct B [xs : (Vec int) n : int])
+(defstruct O [o : (Option (Vec int)) n : int])
+
+(defn rl [r : (Result (Vec int) cstr)] : int
+  (match r (Ok v) (vec-len v) (Err e) -1))
+(defn ol [o : (Option (Vec int))] : int
+  (match o (Some v) (vec-len v) (None) -1))
+(defn mk [n : int] : (Result (Vec int) cstr)
+  (if (> n 0) (ok (vec-of n n)) (err "z")))
+(defn keep-h [h : H] : H h)
+(defn keep-b [b : B] : B b)
+(defn keep-o [o : O] : O o)
+(defn sumb [b : B] : int (+ (.n b) (vec-len (.xs b))))
+
+(defn sum-field [] : int
+  (let [h (H (mk 2) 1)] (rl (.r (keep-h h)))))
+(defn vec-field [] : int
+  (let [b (B (vec-of 1 2) 1)] (vec-len (.xs (keep-b b)))))
+(defn whole [] : int
+  (let [b (B (vec-of 1 2 3) 1)] (sumb (keep-b b))))
+(defn twice-kept [] : int
+  (let [b (B (vec-of 1 2) 1)] (vec-len (.xs (keep-b (keep-b b))))))
+(defn handed-out [] : (Vec int)
+  (let [b (B (vec-of 1 2 5) 1)] (.xs (keep-b b))))
+(defn plain-field [] : int
+  (let [b (B (vec-of 1 2) 4)
+        n (.n (keep-b b))]
+    n))
+(defn opt-field [] : int
+  (let [o (O (Some (vec-of 1 2)) 1)] (ol (.o (keep-o o)))))
+(defn later-init [] : int
+  (let [b (B (vec-of 1 2) 1)
+        n (vec-len (.xs (keep-b b)))]
+    (+ n 10)))
+(defn on-arm [d : bool] : int
+  (let [b (B (vec-of 1 2) 1)] (if d (vec-len (.xs (keep-b b))) 0)))
+(defn early [d : bool] : int
+  (let [b (B (vec-of 1 2) 1)]
+    (when d (return (vec-len (.xs (keep-b b)))))
+    7))
+
+(defn main [] : int
+  (println (sum-field))
+  (println (vec-field))
+  (println (whole))
+  (println (twice-kept))
+  (println (vec-len (handed-out)))
+  (println (plain-field))
+  (println (opt-field))
+  (println (later-init))
+  (println (on-arm true))
+  (println (early true))
+  0)

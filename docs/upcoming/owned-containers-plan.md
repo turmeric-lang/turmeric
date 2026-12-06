@@ -4115,9 +4115,8 @@ R1's own rule; any other local moved in (using it again is
        discarded, or read for one field, `(rl (.r (mkh 3)))`, `(.n (mkh 5))`,
        is bound and its owned fields freed after the call -- for an
        `(Option (Vec int))` field too, whose field read leaked the same way.
-       Still leaking, never freeing early: a local passed through an
-       identity function, a match binder of the field handed out, and a
-       `(Vec (Option (Result (Vec int) cstr)))` element
+       Still leaking, never freeing early: a match binder of the field
+       handed out, and a `(Vec (Option (Result (Vec int) cstr)))` element
        ([struct-sum-field-handed-out-leaks](../reported/struct-sum-field-handed-out-leaks.md)).
        Fixtures `owned-struct-result-field` (leak-checked),
        `errors/owned-struct-result-field-view-across-set`,
@@ -4158,6 +4157,64 @@ R1's own rule; any other local moved in (using it again is
        unit's operand hoist, `(let [__ctlhoist_N (mkh 3)] (.r
        __ctlhoist_N))`, is bound and freed after the call as the plain read
        is. Fixture `owned-struct-sum-field-handed-out` (leak-checked).
+     - **A struct local moved into a rebuild and read there** (2026-12-06).
+       `(let [h (H (mk 2) 1)] (rl (.r (keep-h h))))` -- a fresh struct local
+       handed whole to a function that hands it back, whose value is read
+       for a field a callee lends, lent whole, `(sumb (keep-b b))`, or read
+       for a field as the value, `(.xs (keep-b b))` -- leaked every
+       container: the read's hoist ran when the call was elaborated, before
+       the local's `let` knew the local handed all of itself to the call
+       (`owned_whole_xfer`), and declined. When the local is named once in
+       its scope, only under `let`, `if`, `match`, `do` or call ancestors,
+       its `let` now marks it handed on and runs the hoist again on a copy
+       of the read's node, written over it when the hoist binds something
+       (`ov_xfer_into_read`); otherwise the local leaks as before. Under a
+       loop, a lambda or beside a view of the local the read still leaks,
+       since the hoist frees right after the call. Alongside, a field of an
+       inline part read out of a rebuild of a fresh struct, `(.zs (.inn
+       (keep-out (mk-out))))`, no longer fails to compile: the part read put
+       back an init whose rebuild source its scope had bound out
+       (`ov_rebuild_leftovers`), naming an undeclared `__ov_xfer_t` in C. And
+       that bound-out rebuild is now taken for what it is: its value owns the
+       struct's parts too where the rebuild is deep and its source was
+       (`owned_xfer_deep` on `__ov_xfer_res`), and a part read through it
+       accepts it as the rebuild (`ov_is_xfer_let`). So `(keep-out
+       (mk-out))` of a struct nesting a part of containers, bound, read for
+       any field or pushed, frees every container, and the push of `(let [o
+       (mk-out)] (keep-out o))` is no longer refused (TUR-E0719)
+       ([nested-part-read-through-rebuild-of-fresh-leaks](../archive/nested-part-read-through-rebuild-of-fresh-leaks.md)).
+       A rebuild whose new part comes from a global or a second parameter,
+       `(Out gin (.tag o))`, still leaks its source
+       ([rebuild-with-part-from-elsewhere-leaks](../reported/rebuild-with-part-from-elsewhere-leaks.md)).
+       Fixtures `owned-struct-moved-into-rebuild-read`,
+       `owned-part-read-over-rebuild-of-fresh` (both leak-checked).
+     - **A struct local handed on whole on some arms only** (2026-12-06).
+       `(let [h (mkb 3)] (if c (vec-len (.xs (keep-b h))) 0))` -- the local
+       moved into a rebuild read on one arm -- and `(let [h (mkb 3)] (if c h
+       (mkb 1)))` -- the local the value on one arm, another fresh struct on
+       the other -- leaked the local on the arm that never named it, and the
+       second's function was no fresh source, so both arms leaked. The arms
+       of an `if` or `match` above the read that never name the local now
+       drop it whole before they run (`ov_xr_arm_drops`), and an `if` arm
+       yielding another fresh struct counts as handing the local on, with
+       the same drop on that arm (`ov_rebuild_src_nodes_x`'s drop slots,
+       `ov_whole_struct_drop_before`) -- whole and nested parts, optional and
+       sum fields. A later binding taking the `if` gives up the leftover
+       compare a rebuild there would get (the scope-exit compare would read
+       what the arm freed). Alongside: the read's hoist runs under a builtin
+       (`(println (vec-len (.xs (keep-b h))))` leaked), and a read two field
+       reads deep, `(vec-len (.ys (.inn (keep-o o))))`, re-runs the hoists
+       of the reads and the call around the inner one, as their own
+       elaboration would have, instead of stopping at the inner one (which
+       leaked the part's container). Still leaking: the same two-deep read as
+       the function's value in an effect unit. Fixture
+       `owned-struct-handed-on-one-arm` (leak-checked). Found on the way, a
+       base leak: in an effect unit a function whose tail builds a struct
+       over a fresh sum, `(G (ok k) 7)`, leaked the sum's box -- the tail
+       `let` the operand hoist makes is emitted inline and never handed the
+       box's owned mark to the hoist binder
+       ([ctl-hoisted-sum-box-into-struct-field-leaks](../archive/ctl-hoisted-sum-box-into-struct-field-leaks.md),
+       fixture `ctl-hoisted-sum-box-into-struct-field`).
      - **The JIT's cc fallback read the first compile's glue types**
        (2026-12-05, a compiler use-after-free). `tur jit` that declines a
        program falls back to the cc path in the same process; the owned
