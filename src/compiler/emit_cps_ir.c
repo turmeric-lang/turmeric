@@ -9541,6 +9541,51 @@ static void emit_tailcall_sum_closure_reap(CE *ce, const CTerm *t, const char *d
     emit_sum_closure_payload_reap(ce->ctx, ce->out, tmp, let->as.let_.bindings[i].binding->type);
 }
 
+/* cps-recursive-sum-spine-never-dropped: a fresh recursive by-value sum
+ * handed straight to a named callee that neither keeps nor frees it --
+ * `(head0 (SCons 1 (SNil)))`, `(sum-ticks (build 3))` -- had no owner on the
+ * CPS path: the direct emitter frees such a lent temporary after the call
+ * (emit_call_arg_temp_is_lent_fresh_spine), but here the code after the call
+ * is a continuation.  Register it with the entry boundary's reap list where
+ * it is handed over instead (emit_call_arg_is_lent_fresh_spine_cps). */
+static void emit_lent_spine_frees(CE *ce, const Expr *call, const CAtom *args,
+                                  uint32_t n, bool direct) {
+    if (!call || call->kind != EX_CALL || n != call->as.call_.n_args) return;
+    for (uint32_t i = 0; i < n; i++) {
+        const CAtom *a = &args[i];
+        if (a->kind != CA_CVAR || !a->cvar_name) continue;
+        if (!emit_call_arg_is_lent_fresh_spine_cps(ce->ctx, call, i)) continue;
+        Type at = call->as.call_.args[i]->type;
+        const char *ct = binder_ctype_full(ce->ctx, a->ty, a->type);
+        if (!ct || strncmp(ct, "tur_adt_", 8) != 0 || strchr(ct, '*')) continue;
+        char *mn = mangle_adt_name(at.as.adt_.def->name);
+        if (strcmp(ct + 8, mn) == 0) {
+            if (direct) {
+                /* A direct callee performs nothing, and the predicate keeps
+                 * every perform out of the stretch between the value's build
+                 * and the call, so this runs once per value built. */
+                ce_line(ce, "drop_localowned_tur_adt_%s((void *)&%s);"
+                            "  /* lent temporary: nothing else owns it */",
+                        mn, a->cvar_name);
+            } else {
+                ce_line(ce, "TUR_REGION_NOTE_WORDS(&%s, sizeof(%s));", a->cvar_name, ct);
+                ce_line(ce, "__dk_reap_spine(drop_localowned_tur_adt_%s, (const void *)&%s, sizeof(%s));"
+                            "  /* lent temporary: reaped at the entry boundary */",
+                        mn, a->cvar_name, ct);
+            }
+        }
+        free(mn);
+    }
+}
+
+static void emit_tailcall_lent_spine_reaps(CE *ce, const CTerm *t) {
+    if (t->as.tailcall.via_registry || t->as.tailcall.via_fncps ||
+        t->as.tailcall.serial_resume)
+        return;
+    emit_lent_spine_frees(ce, t->as.tailcall.call_expr, t->as.tailcall.args,
+                          t->as.tailcall.n, false);
+}
+
 /* E2a lookup key for a `via_registry` callee.
  *
  * The registry is keyed on a function's DIRECT ENTRY address
@@ -10990,6 +11035,8 @@ static void emit_term_inner(CE *ce, const CTerm *t) {
             }
             cps_reset_landing_close(ce, rsl_lc);
             cps_site_clear(ce, site_lc);
+            emit_lent_spine_frees(ce, t->as.letcall.call_expr, t->as.letcall.args,
+                                  t->as.letcall.n, true);
             emit_letcall_sum_closure_reap(ce, t, bn);
             /* cps-byvalue-struct-with-closure-field: the struct-local twin --
              * a `let` local bound to a struct a plain function returned owns
@@ -11177,6 +11224,7 @@ static void emit_term_inner(CE *ce, const CTerm *t) {
                 /* uncolored generic clone is direct-only: clone_is_cps stays false */
             }
             char *fn = rr ? rr : (clone ? strdup(clone) : callee_name(t->as.tailcall.fn));
+            emit_tailcall_lent_spine_reaps(ce, t);
             char *argv = atoms_csv_call(ce, t->as.tailcall.args, t->as.tailcall.n);
             /* region-bracket-lost-when-bt-scope-specializes: a region boundary
              * has to take the cps->direct arm, because that is the only arm the
@@ -13279,6 +13327,7 @@ static void emit_heap_join(CE *ce, const CTerm *t) {
         snprintf(frame, sizeof frame, "%s__dk_reap_node(dk_frame_join(%s, 0, %s))%s", uw, jname, ce->cur_k, uwc);
     }
     free(xn);
+    emit_tailcall_lent_spine_reaps(ce, call);
 
     if (call->as.tailcall.serial_resume) {
         /* serial-receiver-effect-under-if-closure-or-leaf: a serial resume in

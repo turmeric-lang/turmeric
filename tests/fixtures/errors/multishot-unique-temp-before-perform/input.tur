@@ -1,0 +1,16 @@
+;; TUR-E0500 for a temporary: `(build 2)` is built, then a later argument
+;; performs an effect a ^multishot handler answers.  Each resume re-runs
+;; `ins` over the same spine, which `ins` takes apart and frees -- the same
+;; reason E0500 refuses the let-bound spelling
+;; (let [b (build 2) t (perform (Tick))] (ins b t)).
+(defeffect Tick [] : int)
+(defdata St (SNil) (SCons :int :St))
+(defn total [xs : St] : int
+  (match xs (SCons v rest) (+ v (total rest)) _ 0))
+(defn build [n : int] : St (if (= n 0) (SNil) (SCons n (build (- n 1)))))
+(defn ins [xs : St k : int] : St
+  (match xs (SCons h t) (SCons h (ins t k)) _ (SCons k (SNil))))
+(defn h [] : int (total (ins (build 2) (perform (Tick)))))
+(defn main [] : int
+  (println (handle (h) (Tick [] ^multishot k) (+ (resume k 1) (resume k 2))))
+  0)

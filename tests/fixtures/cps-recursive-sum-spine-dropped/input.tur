@@ -1,0 +1,100 @@
+;; A local of a by-value recursive sum in a function the CPS backend lowers
+;; is dropped: the entry boundary's reap frees its spine once every resume
+;; has run (cps-recursive-sum-spine-never-dropped).  So is a fresh argument
+;; handed to a performing callee, reaped where the call hands it over.
+(defeffect Tick [] : int)
+(defeffect Pick [] : bool)
+(defeffect Ask [] : int)
+(defdata St (SNil) (SCons :int :St))
+(defn total [xs : St] : int
+  (match xs (SCons v rest) (+ v (total rest)) _ 0))
+(defn build [n : int] : St (if (= n 0) (SNil) (SCons n (build (- n 1)))))
+(defn build-t [n : int] : St
+  (let [t (perform (Tick))]
+    (if (= n 0) (SNil) (SCons (+ n t) (build-t (- n 1))))))
+(defn tick2 [] : int (+ 1 (perform (Tick))))
+;; a local of a function that installs a handler
+(defn h0 [] : int
+  (let [s (SCons 5 (SCons 6 (SNil)))]
+    (+ (total s) (handle (tick2) (Tick [] k) (resume k 10)))))
+;; a performing function's own local, read after the perform
+(defn f1 [] : int
+  (let [s (SCons 1 (SCons 2 (SNil)))
+        t (perform (Tick))]
+    (+ t (total s))))
+;; a local bound to a fresh call, in a loop of performs
+(defn f2 [n : int] : int
+  (let [^mut acc 0 ^mut i 0]
+    (while (< i n)
+      (let [s (build 3)]
+        (set! acc (+ acc (+ (perform (Tick)) (total s)))))
+      (set! i (+ i 1)))
+    acc))
+;; a match binder of the local, read after the perform
+(defn f3 [] : int
+  (let [s (build 4)]
+    (match s (SCons h rest) (+ h (+ (perform (Tick)) (total rest))) _ 0)))
+;; multi-shot: bound after the perform, once per resume
+(defn m2 [] : int
+  (let [b (perform (Pick))
+        s (build (if b 2 4))]
+    (total s)))
+;; a handle's value bound by a let
+(defn hv [] : int
+  (let [s (handle (build-t 3) (Tick [] k) (resume k 10))]
+    (total s)))
+;; a continuation stored past its handle, resumed later
+(defn sk [] : int
+  (let [s (build 3)
+        t (perform (Ask))]
+    (+ t (total s))))
+(def ^mut saved 0)
+(defn start [] : int
+  (handle (sk) (Ask [] k) (do (set! saved k) 0)))
+;; inside a region, fifty times
+(defn rg [n : int] : int
+  (let [s (build n)
+        t (perform (Tick))]
+    (+ t (total s))))
+;; a fresh argument to a performing callee: reaped where it is handed over
+(defdata Ch (End) (Link (fn [int] int) Ch))
+(defn head0 [xs : St] : int
+  (let [_t (perform (Tick))] (match xs (SCons v rest) v _ 0)))
+(defn sum-ticks [xs : St] : int
+  (let [t (perform (Tick))]
+    (match xs (SCons v rest) (+ v (+ t (sum-ticks rest))) _ 0)))
+(defn two [xs : St k : int] : int (+ k (head0 xs)))
+(defn after [] : int
+  (let [t (perform (Tick))] (+ t (head0 (build t)))))
+(defn run-ch [c : Ch] : int
+  (let [t (perform (Tick))]
+    (match c (Link f rest) (+ (f t) (run-ch rest)) _ 0)))
+(defn heads [n : int acc : int] : int
+  (if (= n 0) acc (heads (- n 1) (+ acc (head0 (build n))))))
+(defn main [] : int
+  (println (h0))
+  (println (handle (f1) (Tick [] k) (resume k 10)))
+  (println (handle (f2 3) (Tick [] k) (resume k 1)))
+  (println (handle (f3) (Tick [] k) (resume k 100)))
+  (println (handle (m2) (Pick [] ^multishot k) (+ (resume k true) (resume k false))))
+  (println (hv))
+  (println (start))
+  (println (total (build 6)))
+  (println (resume saved 100))
+  (let [^mut i 0 ^mut acc 0]
+    (while (< i 50)
+      (set! acc (+ acc (with-region (fn [] (handle (rg 3) (Tick [] k) (resume k 1))))))
+      (set! i (+ i 1)))
+    (println acc))
+  (println (handle (head0 (SCons 1 (SCons 2 (SNil)))) (Tick [] k) (resume k 0)))
+  (println (handle (sum-ticks (build 3)) (Tick [] k) (resume k 1)))
+  (println (handle (sum-ticks (build-t 2)) (Tick [] k) (resume k 1)))
+  (println (handle (two (build 2) 5) (Tick [] k) (resume k 0)))
+  (println (handle (after) (Tick [] k) (resume k 4)))
+  (println (handle (head0 (build 2)) (Tick [] ^multishot k) (+ (resume k 1) (resume k 2))))
+  (println (handle (heads 4 0) (Tick [] k) (resume k 0)))
+  (println (handle (heads 3 0) (Tick [] ^multishot k) (+ (resume k 0) (resume k 1))))
+  (let [a 10]
+    (println (handle (run-ch (Link (fn [x : int] : int (+ x a)) (Link (fn [x : int] : int (* x 2)) (End))))
+                     (Tick [] k) (resume k 3))))
+  0)

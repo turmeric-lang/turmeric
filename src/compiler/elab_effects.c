@@ -2378,10 +2378,17 @@ typedef struct {
     Binding      *first;
     Binding      *via;           /* callee whose body holds `first`, or NULL */
     int           depth;
+    /* cps-recursive-sum-spine-never-dropped: the temporary twin of `first`.
+     * `(ins (build 2) (perform (Tick)))` builds a move-only value, then
+     * performs in a later argument, so each resume re-runs the call over the
+     * same value -- exactly what `first` reports when the value is let-bound. */
+    int           n_perf;        /* performs of the effect seen so far */
+    const Expr   *temp;
+    const Binding *temp_callee;
 } Ms2bState;
 
 static void ms2b_walk(const Expr *x, Ms2bState *st) {
-    if (!x || st->first) return;
+    if (!x || st->first || st->temp) return;
     switch (x->kind) {
     case EX_VAR: {
         Binding *b = x->as.var.binding;
@@ -2415,15 +2422,30 @@ static void ms2b_walk(const Expr *x, Ms2bState *st) {
     }
     case EX_CALL: {
         const Binding *fb = x->as.call_.fn_binding;
+        const Expr *tmp = NULL;
+        int tmp_perf = 0;
         for (uint32_t i = 0; i < x->as.call_.n_args; i++) {
             const Expr *a = x->as.call_.args[i];
             /* A `^borrow` parameter reads without consuming: a bare variable
              * passed there is not used up by a second run. */
-            if (a && a->kind == EX_VAR && fb && fb->type.kind == TY_FN
+            bool borrow = fb && fb->type.kind == TY_FN
                 && i < fb->type.as.fn.arity && fb->type.as.fn.arg_flags
-                && FN_ARG_FLAG(fb->type.as.fn, i, FA_BORROW))
+                && FN_ARG_FLAG(fb->type.as.fn, i, FA_BORROW);
+            if (a && a->kind == EX_VAR && borrow)
                 continue;
             ms2b_walk(a, st);
+            if (st->first || st->temp) return;
+            const Expr *pa = a;
+            while (pa && pa->kind == EX_ASCRIBE) pa = pa->as.ascribe_.inner;
+            if (!tmp && !borrow && pa && pa->kind != EX_VAR &&
+                (pa->type.copy_kind == CK_UNIQUE || pa->type.copy_kind == CK_LINEAR)) {
+                tmp = pa;
+                tmp_perf = st->n_perf;
+            } else if (tmp && st->n_perf > tmp_perf) {
+                st->temp = tmp;
+                st->temp_callee = fb;
+                return;
+            }
         }
         /* Follow a call to a function whose body is known: it may hold a linear
          * value across a perform of the effect, or perform it outright. */
@@ -2437,8 +2459,13 @@ static void ms2b_walk(const Expr *x, Ms2bState *st) {
         if (sub.first) {
             st->first = sub.first;
             st->via   = sub.via ? sub.via : (Binding *)cb;
+        } else if (sub.temp) {
+            st->temp = sub.temp;
+            st->temp_callee = sub.temp_callee;
+            st->via = sub.via ? sub.via : (Binding *)cb;
         } else if (sub.performed) {
             st->performed = true;
+            st->n_perf++;
         }
         return;
     }
@@ -2448,7 +2475,7 @@ static void ms2b_walk(const Expr *x, Ms2bState *st) {
     case EX_PERFORM: {
         const PerformExpr *pf = x->as.perform_.perform;
         for (uint32_t i = 0; pf && i < pf->n_args; i++) ms2b_walk(pf->args[i], st);
-        if (pf && pf->effect_name == st->effect) st->performed = true;
+        if (pf && pf->effect_name == st->effect) { st->performed = true; st->n_perf++; }
         return;
     }
     default:
@@ -2764,6 +2791,23 @@ static Expr *elab_handle_impl(Elab *e, const Form *call, bool shallow) {
             memset(&st, 0, sizeof st);
             st.effect = cases[i].effect_name;
             ms2b_walk(body, &st);
+            if (!st.first && st.temp) {
+                char cn[160] = "";
+                if (st.temp_callee && st.temp_callee->name)
+                    snprintf(cn, sizeof cn, " passed to '%s'", st.temp_callee->name->name);
+                char vn[160] = "";
+                if (st.via && st.via->name)
+                    snprintf(vn, sizeof vn, " in '%s'", st.via->name->name);
+                diag_emit_with_code(DIAG_ERROR, st.temp->span,
+                    TUR_E0500_MULTISHOT_UNIQUE_CAPTURE,
+                    "a %s value of type '%s'%s%s is built before a perform in a "
+                    "later argument, answered by a ^multishot handler -- each "
+                    "resume re-runs the call with the same value",
+                    st.temp->type.copy_kind == CK_UNIQUE ? "unique (move-only)" : "linear",
+                    type_name(st.temp->type), cn, vn);
+                diag_emit(DIAG_NOTE, st.temp->span,
+                    "bind the perform's result with `let` first, then build the value");
+            }
             if (st.first)
 {
                 const char *kind = st.first->type.copy_kind == CK_UNIQUE

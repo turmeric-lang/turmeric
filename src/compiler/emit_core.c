@@ -937,11 +937,21 @@ void emit_inline_c_raw_locals_collect(const Expr *body,
     *out_n = n_keep;
 }
 
+/* cps-recursive-sum-spine-never-dropped: own_cps_lend_mask asks this
+ * question of performing bodies, where a `perform` is emitter code around its
+ * arguments.  Every other caller keeps the conservative answer. */
+static bool g_inlc_walk_perform = false;
+
 bool expr_subtree_has_inline_c(const Expr *e) {
     if (!e) return false;
     switch (e->kind) {
         case EX_INLINE_C:
             return true;
+        case EX_PERFORM:
+            if (!g_inlc_walk_perform) return true;
+            for (uint32_t i = 0; i < e->as.perform_.perform->n_args; i++)
+                if (expr_subtree_has_inline_c(e->as.perform_.perform->args[i])) return true;
+            return false;
         /* leaves: no inline-C */
         case EX_NIL_LIT: case EX_BOOL_LIT: case EX_INT_LIT: case EX_FLOAT_LIT:
         case EX_CSTR_LIT: case EX_SYM_LIT: case EX_VAR: case EX_DICT:
@@ -11856,6 +11866,197 @@ bool emit_call_arg_temp_is_lent_fresh_spine(EmitCtx *ctx, const Expr *call,
     if (at.kind != TY_ADT || !emit_own_adt_of(at)) return false;
     if (!(((fb->nonretain_ptr_param_mask | fb->resalias_param_mask) >> i) & 1u))
         return false;
+    return emit_own_expr_owned(ctx, call->as.call_.args[i]);
+}
+
+/* cps-recursive-sum-spine-never-dropped: evaluates without calling anything
+ * -- a literal, a variable, a field of one, a builtin over those -- so no
+ * `perform` (a multi-shot one included) can run inside it. */
+static bool own_trivially_pure(const Expr *e, int depth) {
+    e = own_peel(e);
+    if (!e) return true;
+    if (depth > 16) return false;
+    switch (e->kind) {
+        case EX_NIL_LIT: case EX_BOOL_LIT: case EX_INT_LIT: case EX_FLOAT_LIT:
+        case EX_CSTR_LIT: case EX_VAR:
+            return true;
+        case EX_GET_FIELD:
+            return own_trivially_pure(e->as.get_field_.struct_expr, depth + 1);
+        case EX_BUILTIN:
+            for (uint32_t i = 0; i < e->as.builtin.n; i++)
+                if (!own_trivially_pure(e->as.builtin.args[i], depth + 1)) return false;
+            return true;
+        /* a closure literal builds an env out of its captures; its body runs
+         * only when called */
+        case EX_CLOSURE:
+            return true;
+        case EX_FN_TO_FAT:   return own_trivially_pure(e->as.fn_to_fat_.inner, depth + 1);
+        case EX_POLY_TO_FAT: return own_trivially_pure(e->as.poly_to_fat_.inner, depth + 1);
+        case EX_POLY_WRAP:   return own_trivially_pure(e->as.poly_wrap_.inner, depth + 1);
+        default:
+            return false;
+    }
+}
+
+/* cps-recursive-sum-spine-never-dropped: nothing that may perform runs after
+ * a part of `e` that may hold a spine node.  A multi-shot resume of such a
+ * perform re-runs the rest of `e` over the SAME earlier part --
+ * `(join2 (build 2) (perform (Pick)))` hands `build`'s spine to two `join2`
+ * calls -- so two values `e` yields would share nodes, and a reap of each
+ * would free them twice.  E0500 refuses that shape for a named local; this
+ * is the same question for the temporaries inside one expression.  Calls and
+ * constructors whose arguments after the first non-trivial one are all
+ * trivially pure, nested; anything else answers no. */
+bool emit_own_expr_split_free(const Expr *e) {
+    for (int depth = 0; depth < 32; depth++) {
+        e = own_peel(e);
+        if (!e || own_trivially_pure(e, 0)) return true;
+        if (e->kind == EX_HANDLE && e->as.handle_.handle) {
+            /* Its value is the body's, or a clause's: a clause that resumes
+             * (with a pure value) hands on a body value, one that never
+             * returns hands on nothing, and any other must itself be
+             * split-free (which also keeps a `resume` out of it). */
+            const HandleExpr *h = e->as.handle_.handle;
+            for (uint8_t ci = 0; ci < h->n_cases; ci++) {
+                const Expr *cb = own_peel(h->cases[ci].body);
+                if (!cb) return false;
+                if (cb->type.kind == TY_NEVER) continue;
+                if (cb->kind == EX_RESUME && cb->as.resume_.resume &&
+                    own_trivially_pure(cb->as.resume_.resume->value, 0))
+                    continue;
+                if (!emit_own_expr_split_free(cb)) return false;
+            }
+            e = h->body;
+            continue;
+        }
+        if (e->kind != EX_CALL) return false;
+        if (e->as.call_.fn_expr && !own_trivially_pure(e->as.call_.fn_expr, 0))
+            return false;
+        const Expr *inner = NULL;
+        for (uint32_t i = 0; i < e->as.call_.n_args; i++) {
+            const Expr *a = e->as.call_.args[i];
+            if (own_trivially_pure(a, 0)) continue;
+            if (inner) return false;
+            inner = a;
+        }
+        if (!inner) return true;
+        e = inner;
+    }
+    return false;
+}
+
+/* cps-recursive-sum-spine-never-dropped: the by-value recursive-sum
+ * parameters a function keeps nowhere once a `perform` is not read as an
+ * escape -- `(defn head0 [xs : St] : int (let [_ (perform (Tick))] (match xs
+ * ..)))`.  nonretain_ptr_param_mask leaves them out: a direct caller frees a
+ * lent temporary right after the call, and a multi-shot resume runs that
+ * free once per resume.  A free that waits for the DK entry boundary (the
+ * reap list) runs after every resume, so for it the callee is a reader.
+ * One greatest fixed point over the program, at emit time, when every
+ * elaborator mask (forward references included) is final: start each
+ * candidate set, clear what the perform-tolerant walk contradicts, repeat. */
+static const Expr *g_cpslend_prog;
+static OwnMap g_cpslend;
+static uint32_t own_cps_lend_mask(EmitCtx *ctx, const Binding *fb) {
+    if (!ctx || !fb) return 0;
+    const Expr *prog = ctx->program_root;
+    if (g_cpslend_prog != prog) {
+        own_map_free(&g_cpslend);
+        g_cpslend_prog = prog;
+        if (prog && prog->kind == EX_PROGRAM) {
+            uint32_t np = 0;
+            const Expr **items = flatten_program_items(prog, &np);
+            typedef struct { Binding *b; const FnDef *fd; uint32_t m, saved; } Cand;
+            Cand *cs = (Cand *)calloc(np ? np : 1, sizeof(Cand));
+            uint32_t n = 0;
+            for (uint32_t k = 0; k < np && cs; k++) {
+                const Expr *it = items[k];
+                if (!it || it->kind != EX_FN_DEF || !it->as.fn_def_.fn) continue;
+                const FnDef *fd = it->as.fn_def_.fn;
+                Binding *b = (Binding *)fd->binding;
+                if (!b || !fd->body || b->body_is_inline_c || b->type.kind != TY_FN)
+                    continue;
+                g_inlc_walk_perform = true;
+                bool inlc = expr_subtree_has_inline_c(fd->body);
+                g_inlc_walk_perform = false;
+                if (inlc) continue;
+                switch (b->type.as.fn.result_kind) {
+                    case TY_NIL: case TY_BOOL: case TY_INT: case TY_FLOAT:
+                    case TY_INT8: case TY_INT16: case TY_INT32: case TY_INT64:
+                    case TY_UINT8: case TY_UINT16: case TY_UINT32: case TY_UINT64:
+                    case TY_FLOAT32: case TY_FLOAT64:
+                        break;
+                    default:
+                        continue;
+                }
+                uint32_t m = 0;
+                for (uint32_t pi = 0; pi < fd->n_params && pi < 32; pi++) {
+                    const Binding *p = fd->params[pi];
+                    if (p && !p->is_borrow && emit_own_adt_of(p->type) &&
+                        !(b->nonretain_ptr_param_mask & (1u << pi)))
+                        m |= 1u << pi;
+                }
+                if (!m) continue;
+                cs[n].b = b; cs[n].fd = fd; cs[n].m = m;
+                cs[n].saved = b->nonretain_ptr_param_mask;
+                n++;
+            }
+            for (uint32_t k = 0; k < n; k++) cs[k].b->nonretain_ptr_param_mask |= cs[k].m;
+            bool sv = esc_perform_ok_swap(true);
+            bool changed = true;
+            for (int round = 0; changed && round < 64; round++) {
+                changed = false;
+                for (uint32_t k = 0; k < n; k++) {
+                    for (uint32_t pi = 0; pi < 32; pi++) {
+                        if (!(cs[k].m & (1u << pi))) continue;
+                        if (localowned_param_is_nonretaining(cs[k].fd->body,
+                                                             cs[k].fd->params[pi]))
+                            continue;
+                        cs[k].m &= ~(1u << pi);
+                        cs[k].b->nonretain_ptr_param_mask &= ~(1u << pi);
+                        changed = true;
+                    }
+                }
+            }
+            esc_perform_ok_swap(sv);
+            for (uint32_t k = 0; k < n; k++) {
+                cs[k].b->nonretain_ptr_param_mask = cs[k].saved;
+                /* (no fixed point inside the budget: claim nothing) */
+                if (!changed && cs[k].m) own_map_put(&g_cpslend, cs[k].b, cs[k].m);
+            }
+            free(cs);
+            free((void *)items);
+        }
+    }
+    uint32_t v = 0;
+    return own_map_get(&g_cpslend, fb, &v) ? v : 0;
+}
+
+/* cps-recursive-sum-spine-never-dropped: the CPS twin of the question above.
+ * A CPS call site cannot free a lent temporary after the call -- the code
+ * after it is a continuation, which a multi-shot resume runs once per resume
+ * -- so it registers the spine with the entry boundary's reap list (kind 5)
+ * where the value is handed over, which runs once per value built.  A tail
+ * call is fine: the reap runs at the entry's exit.  Every argument after
+ * `i` must be trivially pure (else a multi-shot perform in it would re-run
+ * the call over the same spine), and so must `i`'s own later parts. */
+bool emit_call_arg_is_lent_fresh_spine_cps(EmitCtx *ctx, const Expr *call, uint32_t i) {
+    if (!ctx || !call || call->kind != EX_CALL) return false;
+    if (i >= call->as.call_.n_args || i >= 32) return false;
+    if (call->as.call_.fn_expr || call->as.call_.ctor) return false;
+    const Binding *fb = call->as.call_.fn_binding;
+    if (!fb || !call_dispatch_is_static(call)) return false;
+    if (bc_kind_can_alias(call->type.kind)) return false;
+    const Expr *a = own_peel(call->as.call_.args[i]);
+    if (!a || a->kind == EX_VAR) return false;       /* a local owns it */
+    Type at = call->as.call_.args[i]->type;
+    if (at.kind != TY_ADT || !emit_own_adt_of(at)) return false;
+    if (!(((fb->nonretain_ptr_param_mask | fb->resalias_param_mask |
+            own_cps_lend_mask(ctx, fb)) >> i) & 1u))
+        return false;
+    for (uint32_t j = i + 1; j < call->as.call_.n_args; j++)
+        if (!own_trivially_pure(call->as.call_.args[j], 0)) return false;
+    if (!emit_own_expr_split_free(a)) return false;
     return emit_own_expr_owned(ctx, call->as.call_.args[i]);
 }
 
