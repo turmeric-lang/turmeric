@@ -2392,6 +2392,7 @@ static void emit_tail(EmitCtx *ctx, Buf *body, const Expr *fn_e, FnDef *fd,
                  * rest.  No trailing drop is emitted: anything after the body
                  * would be dead code. */
                 uint32_t any_mark = ctx->n_any_scope_drops;
+                uint32_t vsp_set_mark = emit_vsp_set_mark();
                 for (uint32_t i = 0; i < e->as.let_.n; i++) {
                     const Binding *b = e->as.let_.bindings[i].binding;
                     char *bn = name_for_binding(ctx, b);
@@ -2414,8 +2415,10 @@ static void emit_tail(EmitCtx *ctx, Buf *body, const Expr *fn_e, FnDef *fd,
                     }
                     if (let_binding_may_need_scope_free(ctx, e, i))
                         let_binding_push_scope_frees(ctx, e, i, &d);
+                    let_binding_register_vsp_handout(ctx, e, i, &d);
                 }
                 emit_tail(ctx, body, fn_e, fd, e->as.let_.body, result_kind, is_main);
+                emit_vsp_set_pop(vsp_set_mark);
                 any_scope_drops_pop(ctx, any_mark);
                 ctx->indent -= 4;
                 indent_buf(body, ctx->indent);

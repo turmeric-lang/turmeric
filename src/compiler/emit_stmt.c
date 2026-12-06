@@ -75,6 +75,25 @@ void emit_set_stmt(EmitCtx *ctx, Buf *body, const Expr *e) {
         bn = deref;
     }
 
+    /* mut-glued-sum-local-set-leaks: a `^mut` local of a sum whose payload
+     * is a boxed struct, every store of it fresh (emit_let_value registered
+     * it): free the box it holds once the new value is in a temp -- the
+     * value may still read the old one -- then store. */
+    {
+        Type vt;
+        if (e->as.set_.target && emit_vsp_set_frees(e->as.set_.target, &vt)) {
+            const char *tcn = type_c_name(emit_resolve_type(ctx, vt));
+            char *tmp = fresh_tmp(ctx);
+            indent_buf(body, ctx->indent);
+            buf_printf(body, "%s %s = %s;\n", tcn, tmp, v);
+            emit_vsp_set_free_payload(ctx, body, bn, vt);
+            indent_buf(body, ctx->indent);
+            buf_printf(body, "%s = %s;\n", bn, tmp);
+            free(tmp); free(bn); free(v);
+            return;
+        }
+    }
+
     /* set-bang-rc-release: release the value being overwritten.  Only when the
      * elaborator proved this binding owns a continuous strong reference -- see
      * elab_set_rc_release for why a hand-managed binding must NOT come here.

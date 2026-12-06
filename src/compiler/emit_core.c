@@ -1295,6 +1295,12 @@ static bool g_esc_perform_ok = false;
  * any_box_binding_escapes_self_apply.  File-scope for the same reason as the
  * flag above: one caller sets it, and the walk is not reentrant. */
 static uint32_t g_esc_self_apply_mask = 0;
+/* mut-glued-sum-local-set-leaks: a `set!` of `b` itself whose value this
+ * hook admits (a fresh sum the store hands `b`) is a write the scope's owner
+ * frees around (emit_set_stmt frees the old payload first), not an escape.
+ * Set by vsp_mut_box_binding_escapes alone; NULL elsewhere. */
+static bool (*g_esc_set_ok)(const Expr *value, void *ud) = NULL;
+static void *g_esc_set_ud = NULL;
 /* fnfield-owner-struct-copy-outlives-scope: set while fnfield_struct_escapes
  * runs -- the binding asked about is a by-value struct that OWNS its closures,
  * and the walk follows it as a struct alias (EscAlias) from the start: a call
@@ -1832,6 +1838,8 @@ static bool esc_alias_struct_init(EscAlias *a, const Binding *lb, const Expr *in
 typedef struct {
     bool call_head_only, allow_sum, copying_match, struct_root;
     uint32_t self_apply;
+    bool (*set_ok)(const Expr *, void *);
+    void *set_ud;
     const Expr *const *tails;
     uint32_t n_tails;
 } EscFlags;
@@ -1839,7 +1847,10 @@ static EscFlags esc_flags_enter(const Binding *unused) {
     (void)unused;
     EscFlags s = { g_esc_call_head_only, g_esc_allow_sum_accessors,
                    g_esc_copying_match_ok, g_esc_struct_root,
-                   g_esc_self_apply_mask, g_esc_tails, g_esc_n_tails };
+                   g_esc_self_apply_mask, g_esc_set_ok, g_esc_set_ud,
+                   g_esc_tails, g_esc_n_tails };
+    g_esc_set_ok = NULL;
+    g_esc_set_ud = NULL;
     g_esc_call_head_only = false;
     g_esc_allow_sum_accessors = false;
     g_esc_copying_match_ok = false;
@@ -1855,6 +1866,8 @@ static void esc_flags_leave(EscFlags s) {
     g_esc_copying_match_ok = s.copying_match;
     g_esc_struct_root = s.struct_root;
     g_esc_self_apply_mask = s.self_apply;
+    g_esc_set_ok = s.set_ok;
+    g_esc_set_ud = s.set_ud;
     g_esc_tails = s.tails;
     g_esc_n_tails = s.n_tails;
 }
@@ -2910,6 +2923,11 @@ static bool binding_escapes_impl_x(const Expr *e, const Binding *b,
                 /* Reassigning `b` itself: the scope-exit drop would then release
                  * whatever `b` holds LAST -- possibly a value some other holder
                  * owns -- and never the one this scope minted.  Decline. */
+                if (cur->as.set_.target == b && g_esc_set_ok &&
+                    g_esc_set_ok(cur->as.set_.value, g_esc_set_ud)) {
+                    ESC_PUSH(cur->as.set_.value);
+                    break;
+                }
                 if (cur->as.set_.target == b || esc_alias_any(&al, cur->as.set_.target)) {
                     escapes = true; goto esc_done;
                 }
@@ -3382,6 +3400,10 @@ bool emit_param_spawn_settled_nonretain(const Binding *fb, uint32_t i) {
     uint32_t sv_self = g_esc_self_apply_mask;
     const Expr *const *sv_tails = g_esc_tails;
     uint32_t sv_ntails = g_esc_n_tails;
+    bool (*sv_set_ok)(const Expr *, void *) = g_esc_set_ok;
+    void *sv_set_ud = g_esc_set_ud;
+    g_esc_set_ok = NULL;
+    g_esc_set_ud = NULL;
     g_esc_allow_sum_accessors = false;
     g_esc_copying_match_ok = false;
     g_esc_call_head_only = false;
@@ -3403,6 +3425,8 @@ bool emit_param_spawn_settled_nonretain(const Binding *fb, uint32_t i) {
     g_esc_tails = sv_tails;
     g_esc_n_tails = sv_ntails;
     g_esc_param_spawn_ok = sv_param;
+    g_esc_set_ok = sv_set_ok;
+    g_esc_set_ud = sv_set_ud;
     return !esc;
 }
 
@@ -3773,6 +3797,37 @@ bool vsp_box_binding_escapes(const Expr *e, const Binding *b) {
     bool r = binding_escapes_impl(e, b, /*allow_box_accessors=*/true, NULL);
     g_esc_copying_match_ok = false;
     g_esc_allow_sum_accessors = false;
+    return r;
+}
+
+/* mut-glued-sum-local-set-leaks: the walk above for a `^mut` local, with a
+ * `set!` of it whose value `set_ok` admits counted as a write, not an escape;
+ * `ignore` is a use set aside (the tail that hands the local out), as in
+ * sum_box_binding_escapes_except. */
+bool vsp_mut_box_binding_escapes(const Expr *e, const Binding *b, const Expr *ignore,
+                                 bool (*set_ok)(const Expr *, void *), void *ud) {
+    g_esc_set_ok = set_ok;
+    g_esc_set_ud = ud;
+    g_esc_allow_sum_accessors = true;
+    g_esc_copying_match_ok = true;
+    bool r = binding_escapes_impl(e, b, /*allow_box_accessors=*/true, ignore);
+    g_esc_copying_match_ok = false;
+    g_esc_allow_sum_accessors = false;
+    g_esc_set_ok = NULL;
+    g_esc_set_ud = NULL;
+    return r;
+}
+/* ...and the plain sum walk so, for elab's freshness question about a
+ * `^mut` local a producer hands out (fresh_let_binding_returned). */
+bool sum_box_mut_binding_escapes(const Expr *e, const Binding *b, const Expr *ignore,
+                                 bool reaped,
+                                 bool (*set_ok)(const Expr *, void *), void *ud) {
+    g_esc_set_ok = set_ok;
+    g_esc_set_ud = ud;
+    bool r = reaped ? sum_box_binding_escapes_reaped(e, b, ignore)
+                    : sum_box_binding_escapes_except(e, b, ignore);
+    g_esc_set_ok = NULL;
+    g_esc_set_ud = NULL;
     return r;
 }
 

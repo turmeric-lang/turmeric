@@ -1343,6 +1343,14 @@ bool sum_box_binding_escapes(const Expr *e, const Binding *b);
  * and the payload-box escape walk that counts such a match as a read. */
 bool match_copies_out_of_b(const Expr *m, const Binding *b);
 bool vsp_box_binding_escapes(const Expr *e, const Binding *b);
+bool vsp_mut_box_binding_escapes(const Expr *e, const Binding *b, const Expr *ignore,
+                                 bool (*set_ok)(const Expr *, void *), void *ud);
+/* mut-glued-sum-local-set-leaks: is `b` a `^mut` local whose `set!` frees the
+ * payload box it replaces (registered by emit_let_value for its body)? */
+bool emit_vsp_set_frees(const Binding *b, Type *out_t);
+void emit_vsp_set_free_payload(EmitCtx *ctx, Buf *body, const char *name, Type t);
+uint32_t emit_vsp_set_mark(void);
+void emit_vsp_set_pop(uint32_t mark);
 /* RM1: the read-only Option/Result accessor family -- shared between the
  * escape walk's whitelist and elab_call.c's drop-after stamp so the two
  * cannot drift. */
@@ -2128,6 +2136,10 @@ bool let_binding_scope_free_is_vsp_only(EmitCtx *ctx, const Expr *e, uint32_t i)
  * scalar read (emit_fns.c, tco_let_refusal), so firing early is safe. */
 void let_binding_push_scope_frees(EmitCtx *ctx, const Expr *e, uint32_t i,
                                   const LetBindDecl *d);
+/* mut-glued-sum-local-set-leaks: a `^mut` local of a boxed-payload sum the
+ * let hands out, every store fresh -- its stores free what they replace. */
+void let_binding_register_vsp_handout(EmitCtx *ctx, const Expr *e, uint32_t i,
+                                      const LetBindDecl *d);
 void emit_temp_decl(EmitCtx *ctx, Buf *body, Type type, const char *name, const char *init_or_null);
 
 /* ------------ emit_stmt.c: statement-position emission ------------ */

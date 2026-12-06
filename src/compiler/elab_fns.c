@@ -39,6 +39,11 @@ bool sum_box_binding_escapes_except(const Expr *e, const Binding *b,
  * that frees at the outermost DK entry -- a `perform` is no escape there. */
 bool sum_box_binding_escapes_reaped(const Expr *e, const Binding *b,
                                     const Expr *ignore);
+/* mut-glued-sum-local-set-leaks: either walk, a `set!` of `b` whose value
+ * `set_ok` admits counted as a write (emit_set_stmt frees what it replaces). */
+bool sum_box_mut_binding_escapes(const Expr *e, const Binding *b, const Expr *ignore,
+                                 bool reaped,
+                                 bool (*set_ok)(const Expr *, void *), void *ud);
 /* ... and the freshness walk in that mode (fresh_sum_walk below). */
 static bool g_fresh_reaped = false;
 /* any-widen-deep-drop-frees-borrowed-children: the predicate that decides
@@ -172,6 +177,10 @@ static const Expr *fresh_do_value(const Expr *e) {
     return n ? e->as.do_.items[n - 1] : NULL;
 }
 
+static bool fresh_set_value_ok(const Expr *v, void *ud) {
+    (void)ud;
+    return fresh_sum_walk(v, NULL, 0, NULL);
+}
 static bool fresh_let_binding_returned(const Expr *e, Binding **params,
                                        uint32_t n_params, uint32_t *need) {
     const Expr *tail = e->as.let_.body;
@@ -183,21 +192,24 @@ static bool fresh_let_binding_returned(const Expr *e, Binding **params,
     }
     if (!tail || tail->kind != EX_VAR) return false;
     const Binding *b = tail->as.var.binding;
-    if (!b || b->is_mut) return false;
+    if (!b || b->is_global) return false;
+    /* mut-glued-sum-local-set-leaks: a `^mut` one is fresh too when every
+     * `set!` of it stores a fresh sum -- the store frees the box it replaces
+     * (emit_set_stmt), so the tail hands out the only box left, the search
+     * loop's `(let [^mut out (None)] (while ... (set! out (Some p))) out)`. */
     for (uint32_t j = 0; j < e->as.let_.n; j++) {
         if (e->as.let_.bindings[j].binding != b) continue;
         uint32_t sub = 0;
         if (!fresh_sum_walk(e->as.let_.bindings[j].init, params, n_params,
                             need ? &sub : NULL))
             return false;
+        bool (*set_ok)(const Expr *, void *) = b->is_mut ? fresh_set_value_ok : NULL;
         for (uint32_t k = 0; k < e->as.let_.n; k++)
-            if (k != j && (g_fresh_reaped
-                    ? sum_box_binding_escapes_reaped(e->as.let_.bindings[k].init, b, NULL)
-                    : sum_box_binding_escapes(e->as.let_.bindings[k].init, b)))
+            if (k != j && sum_box_mut_binding_escapes(e->as.let_.bindings[k].init, b,
+                                                      NULL, g_fresh_reaped, set_ok, NULL))
                 return false;
-        if (g_fresh_reaped
-                ? sum_box_binding_escapes_reaped(e->as.let_.body, b, tail)
-                : sum_box_binding_escapes_except(e->as.let_.body, b, tail))
+        if (sum_box_mut_binding_escapes(e->as.let_.body, b, tail, g_fresh_reaped,
+                                        set_ok, NULL))
             return false;
         if (need) *need |= sub;
         return true;

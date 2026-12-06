@@ -6557,6 +6557,95 @@ static bool let_binding_vsp_box_freeable(EmitCtx *ctx, const Expr *e,
             return false;
     return true;
 }
+/* mut-glued-sum-local-set-leaks: a `^mut` local of such a sum whose every
+ * `set!` stores a fresh sum, `(let [^mut out (Some (Pos 1 7))] (set! out
+ * (Some (Pos 2 8))) ...)`.  The walk above declines it (a reassigned owner
+ * would free whatever it holds last), which leaked every box it ever held.
+ * Admitted, each `set!` frees the box it replaces once the new value is in
+ * a temp (emit_set_stmt, through the registration below) and the scope frees
+ * the last one.  The payload's own glue is not run: a struct of closures in
+ * the box leaks them as before rather than guess who else holds them. */
+static bool vsp_set_value_fresh(const Expr *v, void *ud) {
+    return emit_init_owns_fresh_sum((EmitCtx *)ud, v);
+}
+/* The let body's value when it is the bare `b` (through ascriptions and a
+ * `do`'s last item, past owned-container drops trailing it), else NULL: the
+ * hand-out the caller owns afterwards, as elab's fresh_let_binding_returned
+ * reads it. */
+static const Expr *let_body_tail_var_of(const Expr *body, const Binding *b) {
+    const Expr *t = body;
+    for (int k = 0; t && k < 16; k++) {
+        if (t->kind == EX_ASCRIBE) { t = t->as.ascribe_.inner; continue; }
+        if (t->kind == EX_DO && t->as.do_.n > 0) {
+            uint32_t n = t->as.do_.n;
+            while (n > 1 && t->as.do_.items[n - 1] &&
+                   t->as.do_.items[n - 1]->kind == EX_DEFER &&
+                   t->as.do_.items[n - 1]->as.defer_.owned_container_drop)
+                n--;
+            t = t->as.do_.items[n - 1];
+            continue;
+        }
+        break;
+    }
+    return t && t->kind == EX_VAR && t->as.var.binding == b ? t : NULL;
+}
+/* 0: no; 1: every store frees what it replaces and the scope frees the last;
+ * 2: the same stores, and the let hands the last out as its value (the
+ * caller owns it -- elab stamped the producer fresh). */
+static int let_binding_vsp_mut_set_mode(EmitCtx *ctx, const Expr *e,
+                                        uint32_t i, const LetBindDecl *d) {
+    const Binding *b = e->as.let_.bindings[i].binding;
+    if (!b || !b->is_mut || b->is_global || emit_binding_is_byref_cell(b) ||
+        !d->plain || !d->bind_c || strcmp(d->bind_c, "int64_t") == 0 ||
+        strchr(d->bind_c, '*') != NULL ||
+        !adt_app_has_boxed_struct_payload(ctx, b->type))
+        return 0;
+    const Expr *win = e->as.let_.bindings[i].init;
+    while (win && win->kind == EX_ASCRIBE) win = win->as.ascribe_.inner;
+    if (!emit_init_owns_fresh_sum(ctx, win)) return 0;
+    for (uint32_t j = 0; j < e->as.let_.n; j++)
+        if (j != i && vsp_mut_box_binding_escapes(e->as.let_.bindings[j].init, b, NULL,
+                                                  vsp_set_value_fresh, ctx))
+            return 0;
+    if (!vsp_mut_box_binding_escapes(e->as.let_.body, b, NULL, vsp_set_value_fresh, ctx))
+        return 1;
+    const Expr *tail = let_body_tail_var_of(e->as.let_.body, b);
+    if (tail && !vsp_mut_box_binding_escapes(e->as.let_.body, b, tail,
+                                             vsp_set_value_fresh, ctx))
+        return 2;
+    return 0;
+}
+static bool let_binding_vsp_mut_set_freeable(EmitCtx *ctx, const Expr *e,
+                                             uint32_t i, const LetBindDecl *d) {
+    return let_binding_vsp_mut_set_mode(ctx, e, i, d) == 1;
+}
+#define VSP_SET_MAX 64
+static const Binding *g_vsp_set_b[VSP_SET_MAX];
+static Type g_vsp_set_t[VSP_SET_MAX];
+static uint32_t g_n_vsp_set = 0;
+bool emit_vsp_set_frees(const Binding *b, Type *out_t) {
+    for (uint32_t k = g_n_vsp_set; k-- > 0; )
+        if (g_vsp_set_b[k] == b) { if (out_t) *out_t = g_vsp_set_t[k]; return true; }
+    return false;
+}
+void emit_vsp_set_free_payload(EmitCtx *ctx, Buf *body, const char *name, Type t) {
+    emit_boxed_struct_payload_free(ctx, body, name, t);
+}
+/* The hand-out (mode 2): register `b` so its stores free what they replace;
+ * nothing at scope exit.  Both let emitters call it after the declaration. */
+void let_binding_register_vsp_handout(EmitCtx *ctx, const Expr *e, uint32_t i,
+                                      const LetBindDecl *d) {
+    const Binding *b = e->as.let_.bindings[i].binding;
+    if (!b || !b->is_mut || g_n_vsp_set >= VSP_SET_MAX || emit_vsp_set_frees(b, NULL))
+        return;
+    if (let_binding_vsp_mut_set_mode(ctx, e, i, d) != 2) return;
+    g_vsp_set_b[g_n_vsp_set] = b;
+    g_vsp_set_t[g_n_vsp_set] = b->type;
+    g_n_vsp_set++;
+}
+uint32_t emit_vsp_set_mark(void) { return g_n_vsp_set; }
+void emit_vsp_set_pop(uint32_t mark) { if (mark < g_n_vsp_set) g_n_vsp_set = mark; }
+
 /* sum-local-of-closure-struct-leaks: ...and that release runs the payload
  * struct's drop glue (vsp_bcs_ok): the init built its closures right there
  * (sum_bcs_init_fresh) and no use of the local keeps them
@@ -6654,7 +6743,8 @@ bool let_binding_may_need_scope_free(EmitCtx *ctx, const Expr *e, uint32_t i) {
     if (!emit_init_owns_fresh_sum(ctx, fin)) return false;
     if (!d.bind_c) return true;
     return let_binding_sum_box_freeable(ctx, e, i, &d) ||
-           let_binding_vsp_box_freeable(ctx, e, i, &d);
+           let_binding_vsp_box_freeable(ctx, e, i, &d) ||
+           let_binding_vsp_mut_set_freeable(ctx, e, i, &d);
 }
 
 /* sum-payload-box-leaks-at-match (fix 2, tail half): is binding i's ONLY
@@ -6731,15 +6821,25 @@ void let_binding_push_scope_frees(EmitCtx *ctx, const Expr *e, uint32_t i,
         any_scope_drops_push(ctx, c.data);
         buf_free(&c);
     }
+    bool vsp_mut_set = false;
     if (let_binding_sum_box_freeable(ctx, e, i, d) ||
-        let_binding_vsp_box_freeable(ctx, e, i, d)) {
-        bool sum = let_binding_sum_box_freeable(ctx, e, i, d);
+        let_binding_vsp_box_freeable(ctx, e, i, d) ||
+        (g_n_vsp_set < VSP_SET_MAX &&
+         (vsp_mut_set = let_binding_vsp_mut_set_freeable(ctx, e, i, d)))) {
+        bool sum = !vsp_mut_set && let_binding_sum_box_freeable(ctx, e, i, d);
+        /* mut-glued-sum-local-set-leaks: its `set!`s free what they replace
+         * for the rest of the tail `let` (popped by emit_tail's let arm). */
+        if (vsp_mut_set) {
+            g_vsp_set_b[g_n_vsp_set] = b;
+            g_vsp_set_t[g_n_vsp_set] = b->type;
+            g_n_vsp_set++;
+        }
         Buf r; buf_init(&r);
         int save_indent = ctx->indent;
         ctx->indent = 0;
         if (sum) emit_carrier_sum_free(ctx, &r, bn, b->type);
         else {
-            g_vsp_free_glue = let_binding_vsp_glue(ctx, e, i, d);
+            g_vsp_free_glue = !vsp_mut_set && let_binding_vsp_glue(ctx, e, i, d);
             emit_boxed_struct_payload_free(ctx, &r, bn, b->type);
             g_vsp_free_glue = false;
         }
@@ -7014,6 +7114,7 @@ static char *emit_let_value(EmitCtx *ctx, Buf *body, const Expr *e) {
         }
     }
 
+    uint32_t vsp_set_mark = g_n_vsp_set;
     bool knot = e->kind == EX_LETREC;
     LetrecKnotSave knot_save;
     if (knot) letrec_knot_begin(ctx, e, &knot_save);
@@ -7046,7 +7147,15 @@ static char *emit_let_value(EmitCtx *ctx, Buf *body, const Expr *e) {
                 sum_free_types[n_sum_free] = b->type;
                 n_sum_free++;
             }
-            if (let_binding_vsp_box_freeable(ctx, e, i, &d)) {
+            bool vsp_mut_set = false;
+            if (let_binding_vsp_box_freeable(ctx, e, i, &d) ||
+                (g_n_vsp_set < VSP_SET_MAX &&
+                 (vsp_mut_set = let_binding_vsp_mut_set_freeable(ctx, e, i, &d)))) {
+                if (vsp_mut_set) {
+                    g_vsp_set_b[g_n_vsp_set] = b;
+                    g_vsp_set_t[g_n_vsp_set] = b->type;
+                    g_n_vsp_set++;
+                }
                 vsp_free_names = (char **)realloc(vsp_free_names,
                     (n_vsp_free + 1) * sizeof(char *));
                 vsp_free_types = (Type *)realloc(vsp_free_types,
@@ -7055,8 +7164,11 @@ static char *emit_let_value(EmitCtx *ctx, Buf *body, const Expr *e) {
                     (n_vsp_free + 1) * sizeof(bool));
                 vsp_free_names[n_vsp_free] = name_for_binding(ctx, b);
                 vsp_free_types[n_vsp_free] = b->type;
-                vsp_free_glue[n_vsp_free] = let_binding_vsp_glue(ctx, e, i, &d);
+                vsp_free_glue[n_vsp_free] =
+                    !vsp_mut_set && let_binding_vsp_glue(ctx, e, i, &d);
                 n_vsp_free++;
+            } else {
+                let_binding_register_vsp_handout(ctx, e, i, &d);
             }
             int scp_out = -1;
             if (let_binding_sum_closure_freeable(ctx, e, i, &d) ||
@@ -7152,6 +7264,7 @@ static char *emit_let_value(EmitCtx *ctx, Buf *body, const Expr *e) {
         }
         free(locown_names);
         free(locown_types);
+        g_n_vsp_set = vsp_set_mark;
         /* Close scope */
         ctx->indent -= 4;
         indent_buf(body, ctx->indent);
@@ -7250,6 +7363,7 @@ static char *emit_let_value(EmitCtx *ctx, Buf *body, const Expr *e) {
 
     /* value-struct-payload-sum-monomorph-box-has-no-owner: release the live
      * arm's payload box. */
+    g_n_vsp_set = vsp_set_mark;   /* mut-glued-sum-local-set-leaks: body done */
     for (uint32_t i = 0; i < n_vsp_free; i++) {
         g_vsp_free_glue = vsp_free_glue[i];
         emit_boxed_struct_payload_free(ctx, body, vsp_free_names[i],
