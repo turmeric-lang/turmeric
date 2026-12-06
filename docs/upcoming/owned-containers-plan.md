@@ -5819,6 +5819,13 @@ R1's own rule; any other local moved in (using it again is
      `errors/owned-non-mut-global-elem-held-across-take`,
      `errors/owned-let-read-lent-to-a-taking-call`,
      `errors/owned-let-read-lent-to-a-dropping-callback`.
+     A place reached through a `let` rename of it or a getter is the place
+     (`ov_alias_root`, `owned_returns_cplace`), on the read side and the take
+     side: a read held across a take was missed whenever either went
+     through one, with `^mut` too, and a getter defined after its caller is
+     resolved with the deferred reads
+     ([owned-place-alias-read-held-across-take](../archive/owned-place-alias-read-held-across-take.md);
+     `errors/owned-place-alias-read-held-across-take`, `owned-place-alias-read`).
    - **Not taken: a sum whose payload is a closure, as an element** (a Vec
      of optional callbacks, `(Vec (Option (fn [int] int)))`): a local leaks
      its closures and a global's `set!` stays TUR-E0722. A sum whose

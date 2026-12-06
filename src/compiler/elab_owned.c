@@ -5175,6 +5175,73 @@ typedef struct {
     int             depth;
 } OvTakes;
 
+/* The global `a` may name: through typed identities, field reads, the `let`
+ * locals bound to one (a rename `(let [a gv] ..)`, as ov_held_path follows
+ * them) and a getter -- a call of a function without parameters whose value
+ * is a container place on every path (owned_returns_cplace).  NULL when it
+ * names no global this can follow. */
+const Binding *owned_place_binding(uint32_t id);
+static int64_t ov_elem_desc(const Type *t);
+static const Binding *ov_alias_root_p(const Expr *a, bool *pending);
+static const Binding *ov_alias_root(const Expr *a) { return ov_alias_root_p(a, NULL); }
+/* `*pending`: it ends at a call of a function without parameters whose facts
+ * are not in yet (defined after the function being checked). */
+static const Binding *ov_alias_root_p(const Expr *a, bool *pending) {
+    a = ov_peel(a);
+    for (int g = 0; a && g < 48; g++) {
+        if (a->kind == EX_VAR) {
+            const Binding *b = a->as.var.binding;
+            if (!b) return NULL;
+            if (b->is_global) return b;
+            const Expr *pi = (b->owned_init && !b->is_param) ? ov_peel(b->owned_init) : NULL;
+            if (!pi || pi == a) return NULL;
+            a = pi;
+            continue;
+        }
+        if (a->kind == EX_GET_FIELD) {
+            a = ov_peel(a->as.get_field_.struct_expr);
+            continue;
+        }
+        if (a->kind != EX_CALL || a->as.call_.fn_expr || a->as.call_.ctor ||
+            !call_dispatch_is_static(a))
+            return NULL;
+        const Binding *fb = a->as.call_.fn_binding;
+        if (a->as.call_.n_args == 0) {
+            if (pending && fb && fb->is_global && !fb->owned_reads_checked &&
+                !fb->body_is_inline_c)
+                *pending = true;
+            return (fb && fb->is_global && fb->owned_returns_cplace)
+                       ? owned_place_binding(fb->owned_returns_cplace) : NULL;
+        }
+        uint32_t k = ov_identity_param(fb);
+        if (!k || k - 1 >= a->as.call_.n_args) return NULL;
+        a = ov_peel(a->as.call_.args[k - 1]);
+    }
+    return NULL;
+}
+
+/* P7: the container place a container expression `cexpr` may name, as
+ * ov_counted_place answers for the global itself (or a struct place's
+ * container field), but through a `let` rename or a getter too (ov_alias_root):
+ * `(vec-get a 1)` with `a` bound to `gv`, and `(vec-get (get-g) 1)`, read gv's
+ * elements as `(vec-get gv 1)` does.  `*takes` as there. */
+static const Binding *ov_alias_cplace_p(const Expr *cexpr, bool *takes, bool *pending);
+static const Binding *ov_alias_cplace(const Expr *cexpr, bool *takes) {
+    return ov_alias_cplace_p(cexpr, takes, NULL);
+}
+static const Binding *ov_alias_cplace_p(const Expr *cexpr, bool *takes, bool *pending) {
+    const Expr *cp = ov_peel(cexpr);
+    if (!cp || !ov_elem_desc(&cp->type)) return NULL;
+    const Binding *pb = ov_alias_root_p(cp, pending);
+    if (!pb || !pb->is_global || !pb->owned_place_id || !pb->owned_place_kind ||
+        pb->owned_place_kind == OV_SUM_PLACE || pb->owned_place_kind == OV_CSUM_PLACE ||
+        pb->owned_place_kind == OV_DSUM_PLACE)
+        return NULL;
+    OvKind ck = ov_container_kind(&cp->type, NULL, NULL);
+    if (takes) *takes = ck == OC_VEC || ck == OC_MUTMAP;
+    return pb;
+}
+
 /* `a` names a container place (a global, or a struct place's container
  * field), or a `let` alias of one -- through a typed identity: that place. */
 static const Binding *ov_takes_place_of(const OvTakes *t, const Expr *a) {
@@ -5187,12 +5254,19 @@ static const Binding *ov_takes_place_of(const OvTakes *t, const Expr *a) {
     }
     for (int d = 0; a && a->kind == EX_GET_FIELD && d < 8; d++)
         a = ov_peel(a->as.get_field_.struct_expr);
-    if (!a || a->kind != EX_VAR || !a->as.var.binding) return NULL;
+    if (!a) return NULL;
+    if (a->kind != EX_VAR || !a->as.var.binding) {
+        /* (a getter's call: the place it hands back) */
+        const Binding *r = a->kind == EX_CALL ? ov_alias_root(a) : NULL;
+        return (r && r->is_global && r->owned_place_id) ? r : NULL;
+    }
     const Binding *b = a->as.var.binding;
     if (b->is_global) return b->owned_place_id ? b : NULL;
     for (uint32_t i = 0; t && i < t->n_al; i++)
         if (t->al[i] == b) return t->alp[i];
-    return NULL;
+    /* (a local bound to one outside the walk: `(let [a (get-g)] ..)`) */
+    const Binding *r = ov_alias_root(a);
+    return (r && r->is_global && r->owned_place_id) ? r : NULL;
 }
 
 static void ov_takes_callee(OvTakes *t, const Binding *fb) {
@@ -15711,8 +15785,12 @@ static bool ov_order_is_place(const OvOrder *o, const Expr *a) {
     }
     for (int d = 0; a && a->kind == EX_GET_FIELD && d < 8; d++)
         a = ov_peel(a->as.get_field_.struct_expr);
-    return a && a->kind == EX_VAR && a->as.var.binding &&
-           (a->as.var.binding == o->place || ov_is_v(&o->c, a->as.var.binding));
+    if (a && a->kind == EX_VAR && a->as.var.binding &&
+        (a->as.var.binding == o->place || ov_is_v(&o->c, a->as.var.binding)))
+        return true;
+    /* (through a `let` rename bound outside the walk, or a getter:
+     * owned-place-alias-read-held-across-take) */
+    return o->place && a && ov_alias_root(a) == o->place;
 }
 
 /* May `x` itself (its operands aside) take an element out of the place? */
@@ -15998,6 +16076,9 @@ typedef struct OvPlaceRead {
     const Expr         *body;
     const Expr         *call;   /* a read lent to `call` (`at`), `later` its */
     const Expr         *at;     /* arguments after the read; else NULL */
+    /* `pb` NULL: the read's container, which names a place through a getter
+     * whose facts were not in yet -- resolved then (ov_alias_read_check). */
+    const Expr         *cexpr;
     /* The function it is in, for its owned_held_* facts (ov_held_commit):
      * its parameters and `let`-bound lambdas. */
     Binding            *fnb;
@@ -16078,12 +16159,38 @@ static bool ov_place_read_run(const Binding *lb, const Binding *pb,
     return !o.failed;
 }
 
+static bool ov_place_read_defer(const Binding *lb, const Binding *pb, const Expr *cexpr,
+                                const Expr *const *later, uint32_t n_later, const Expr *body,
+                                const Expr *call, const Expr *at);
 static bool ov_place_read_check(const Binding *lb, const Binding *pb,
                                 const Expr *const *later, uint32_t n_later, const Expr *body,
                                 const Expr *call, const Expr *at) {
     if (!g_ov_r2_elab || diag_capture_active())
         return ov_place_read_run(lb, pb, later, n_later, body, call, at);
+    return ov_place_read_defer(lb, pb, NULL, later, n_later, body, call, at);
+}
+
+/* P7: a read whose container names a global place through a `let` rename or
+ * a getter (ov_alias_cplace) is checked against that place's takes, as one
+ * naming the global is (owned-place-alias-read-held-across-take).  A getter
+ * whose facts are not in yet -- defined after this function -- is resolved
+ * with the deferred checks, once every fact is. */
+static bool ov_alias_read_check(const Binding *lb, const Expr *cexpr,
+                                const Expr *const *later, uint32_t n_later, const Expr *body,
+                                const Expr *call, const Expr *at) {
+    if (g_ov_note_mode) return true;
+    bool takes = false, pending = false;
+    const Binding *pb = ov_alias_cplace_p(cexpr, &takes, &pending);
+    if (pb) return takes ? ov_place_read_check(lb, pb, later, n_later, body, call, at) : true;
+    if (!pending || !g_ov_r2_elab || diag_capture_active()) return true;
+    return ov_place_read_defer(lb, NULL, cexpr, later, n_later, body, call, at);
+}
+
+static bool ov_place_read_defer(const Binding *lb, const Binding *pb, const Expr *cexpr,
+                                const Expr *const *later, uint32_t n_later, const Expr *body,
+                                const Expr *call, const Expr *at) {
     OvPlaceRead *p = (OvPlaceRead *)arena_alloc(g_ov_r2_elab->arena, sizeof *p);
+    p->cexpr = cexpr;
     p->call = call;
     p->at = at;
     p->lb = lb;
@@ -16144,7 +16251,11 @@ static bool ov_check_let_read(const Binding *lb, const Expr *cexpr,
     o.gbit = o.rootp1 ? 0 : ov_held_gbit(cexpr);
     for (uint32_t i = 0; i < n_later && !o.failed; i++) ov_order(&o, later[i]);
     if (!o.failed) ov_order(&o, body);
-    return !o.failed;
+    if (o.failed) return false;
+    /* ...and one that names a global place through a `let` rename or a
+     * getter is a read of its element too: checked against the place's
+     * takes as well (the walk above follows the local, not the place). */
+    return ov_alias_read_check(lb, cexpr, later, n_later, body, NULL, NULL);
 }
 
 /* P5/P7: a `match` `m` straight on a read of a node element of container
@@ -16190,6 +16301,10 @@ static bool ov_check_node_match_read(const Expr *m, const Expr *cexpr, bool valu
         for (uint32_t j = 0; j < nl && !o.failed; j++) ov_order(&o, later[j]);
         if (!o.failed) ov_order(&o, arm->body);
         if (o.failed) return false;
+        /* (a place named through a `let` rename or a getter: ov_check_let_read) */
+        for (uint32_t j = 0; j < g.n_alias; j++)
+            if (!ov_alias_read_check(g.alias[j], cexpr, later, nl, arm->body, NULL, NULL))
+                return false;
     }
     return true;
 }
@@ -16452,7 +16567,9 @@ static bool ov_lent_read_ok(const Expr *x, const Expr *at, const Expr *rc,
             return false;
         }
     }
-    return true;
+    /* (a global place named through a `let` rename or a getter: its takes
+     * too, ov_check_let_read) */
+    return ov_alias_read_check(NULL, rc, later, n_later, NULL, head ? NULL : x, at);
 }
 
 /* P7: the container argument of the read `x` (through what a macro wraps
@@ -16891,6 +17008,28 @@ static const Binding *ov_value_sum_place(const Expr *x, int d) {
         }
         default:
             return NULL;
+    }
+}
+
+/* P7: the container place `x`'s value is on every path (ov_alias_cplace of
+ * each leaf), or NULL. */
+static const Binding *ov_value_cplace(const Expr *x, int d) {
+    x = ov_peel(x);
+    if (!x || d > 8) return NULL;
+    switch (x->kind) {
+        case EX_IF: {
+            if (!x->as.if_.else_or_null) return NULL;
+            const Binding *a = ov_value_cplace(x->as.if_.then_, d + 1);
+            return a && a == ov_value_cplace(x->as.if_.else_or_null, d + 1) ? a : NULL;
+        }
+        case EX_LET: case EX_LETREC:
+            return ov_value_cplace(x->as.let_.body, d + 1);
+        case EX_DO: {
+            uint32_t nv = ov_do_value_items(x);
+            return nv > 0 ? ov_value_cplace(x->as.do_.items[nv - 1], d + 1) : NULL;
+        }
+        default:
+            return ov_alias_cplace(x, NULL);
     }
 }
 
@@ -17515,6 +17654,13 @@ void elab_owned_resolve_deferred_reads(Elab *e) {
         q = n;
     }
     for (q = qr; q; q = q->next) {
+        /* (a read through a getter checked after its caller: the place, now
+         * that its facts are in) */
+        if (!q->pb) {
+            bool tk = false;
+            q->pb = q->cexpr ? ov_alias_cplace(q->cexpr, &tk) : NULL;
+            if (!q->pb || !tk) continue;
+        }
         /* (in the function it was read in: its facts, parameters, lambdas) */
         Binding *const *sp = g_ov_cur_params;
         uint32_t snp = g_ov_cur_n_params, sln = g_ov_lams_n;
@@ -18085,6 +18231,13 @@ bool elab_owned_check_reads(Elab *e, Binding *fn, Binding *const *params,
     if (fn && n_params == 0 && !fn->owned_seen_unchecked && !fn->body_is_inline_c)
         rplace = ov_value_sum_place(body, 0);
     if (fn) fn->owned_returns_place = rplace ? rplace->owned_place_id : 0;
+    /* ...or of a container place, `(defn get-g [] gv)`: a read of the
+     * call's element is checked against that place's takes. */
+    if (fn) {
+        const Binding *cpl = (n_params == 0 && !rplace && !fn->body_is_inline_c)
+                                 ? ov_value_cplace(body, 0) : NULL;
+        fn->owned_returns_cplace = cpl ? cpl->owned_place_id : 0;
+    }
     const Binding *saved_ret = g_ov_ret_read;
     g_ov_ret_read = rp >= 0 ? params[rp] : NULL;
     Binding *const *saved_params = g_ov_cur_params;

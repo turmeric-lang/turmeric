@@ -1413,6 +1413,12 @@ struct Binding {
      * the global itself is.  0: not one.  Inferred as owned_returns_read_param
      * is, under the same owned_seen_unchecked rule. */
     uint16_t            owned_returns_place;
+    /* ...and of a container place -- a global Vec or MutableMap whose
+     * elements own something, or a struct place's container field
+     * (`(defn get-g [] gv)`): a read of an element of the call's value is a
+     * read of that place's, checked against its takes
+     * (owned-place-alias-read-held-across-take).  0: not one. */
+    uint16_t            owned_returns_cplace;
     /* owned-containers-plan P5/P7: this function's value may, on some path,
      * be (or hold) a value a global still owns -- `(defn getrow [] g-row)`,
      * a field or an element of one, a constructor over one -- so a local

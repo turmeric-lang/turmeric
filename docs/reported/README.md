@@ -34,12 +34,6 @@ sentence above does not cover them. If you touch this file, check
 `ls docs/reported/` against it -- an index that silently omits a quarter of the
 directory is worse for triage than no index.
 
-## Found making a global without `^mut` a place (filed 2026-12-06)
-
-| Report | Severity | One line |
-| --- | --- | --- |
-| [owned-place-alias-read-held-across-take](owned-place-alias-read-held-across-take.md) | high (heap use after free under `--enable=owned-containers`, no diagnostic) | A read of a global's element held across a take out of the global is refused when both name the global, but not when either goes through a `let` rename of it or a getter, `(let [a gv] (let [e (vec-get a 1)] (vec-pop! gv) e))`. Same with `^mut` |
-
 ## Found probing an accumulate-and-return loop (filed 2026-12-06)
 
 | Report | Severity | One line |

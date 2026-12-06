@@ -1,0 +1,53 @@
+;; A read of a global place's element held across a take out of the global
+;; is refused when either side reaches the global through a `let` rename of
+;; it or a getter, as when both name it (owned-place-alias-read-held-across-take).
+(def ^mut gv : (Vec (Vec int)) (vec-new))
+(defn get-g [] : (Vec (Vec int)) gv)
+(defn pop-g [] : int (do (vec-pop! (get-g)) 0))
+(defn pop-gv [] : int (do (vec-pop! gv) 0))
+(defn len-after-pop [^borrow v : (Vec int)] : int (do (pop-gv) (vec-len v)))
+
+;; the read through a rename, the take of the global
+(defn r1 [] : int
+  (let [a gv]
+    (let [e (vec-get a 1)]
+      (vec-pop! gv)
+      (vec-len e))))
+
+;; the read through a getter's value, the take in a callee, through the getter
+(defn r2 [] : int
+  (let [a (get-g)]
+    (let [e (vec-get a 1)]
+      (pop-g)
+      (vec-len e))))
+
+;; the read of the global, the take through a rename
+(defn r3 [] : int
+  (let [a gv]
+    (let [e (vec-get gv 1)]
+      (vec-pop! a)
+      (vec-len e))))
+
+;; the read of the global, the take through a getter
+(defn r4 [] : int
+  (let [e (vec-get gv 1)]
+    (vec-pop! (get-g))
+    (vec-len e)))
+
+;; a read through a getter lent to a call that takes
+(defn r5 [] : int
+  (len-after-pop (vec-get (get-g) 1)))
+
+;; a getter defined after the function reading through it
+(defn r6 [] : int
+  (let [a (get-late)]
+    (let [e (vec-get a 1)]
+      (vec-pop! gv)
+      (vec-len e))))
+(defn get-late [] : (Vec (Vec int)) gv)
+
+(defn main [] : int
+  (vec-push! gv (vec-of 1 2))
+  (vec-push! gv (vec-of 3))
+  (println (+ (r1) (r2) (r3) (r4) (r5) (r6)))
+  0)
