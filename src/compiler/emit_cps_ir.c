@@ -10,6 +10,7 @@
 #include "cps.h"
 #include "builtins.h"
 #include "globals.h"
+#include "async_payload.h" /* await-of-spawn-returning-option-segfaults */
 #include "arena.h"
 #include "expr.h"
 #include "effect.h"   /* E2 taint: credit indirect fn-value effect rows */
@@ -15570,9 +15571,34 @@ static void emit_await(CE *ce, const CTerm *t) {
      * resume otherwise -- emit_module.c). */
     if (t->as.await.fresh_fut)
         ce_line(ce, "__tur_await_own((void *)(%s));", fsa);
+    /* await-of-spawn-returning-option-segfaults: a by-value aggregate payload
+     * is a pointer to a box of the value (async_payload.h) -- the Tier-C slot
+     * shape, so the continuation's slot_load copies it out as it would any
+     * boxed binder.  An await that owns its future owns that box too: hand it
+     * to the reap list, as slot_store_reap does a box no load frees.  (A body
+     * that parked settles later through __tur_async_resume, which gives the
+     * future a box of its own -- TurAsyncPark.box_size -- and an await parked
+     * on such a future is resumed with it; that rarer box is not reaped.)
+     *
+     * A REJECTED future must not reach the continuation: __tur_await_body
+     * resumes it with 0, and the slot load reads the value out of a NULL box.
+     * So a boxed await re-raises the task's panic itself and unwinds to its
+     * catch first (__tur_await_raise_rejected). */
+    char awv[320];
+    bool boxed_pl = async_payload_is_boxed(t->as.await.x.type);
+    bool reap_box = t->as.await.fresh_fut && boxed_pl;
+    snprintf(awv, sizeof awv, "%s__tur_await_value((void *)(%s))%s",
+             reap_box ? "__dk_reap_ptr(" : "", fsa, reap_box ? ")" : "");
+    char rejchk[512] = "";
+    if (boxed_pl)
+        snprintf(rejchk, sizeof rejchk,
+                 "if (__tur_await_raise_rejected((void *)(%s))) { DKCaught __pcc = __dk_panic_catch(%s); "
+                 "if (__pcc.k) return dk_run(__pcc.k, __pcc.err); return 0; }",
+                 fsa, ce->cur_k);
     if (await_cont_trivial(t)) {
-        ce_line(ce, "if (__tur_await_ready((void *)(%s))) return dk_run(%s, __tur_await_value((void *)(%s)));",
-                fsa, ce->cur_k, fsa);
+        ce_line(ce, "if (__tur_await_ready((void *)(%s))) return dk_run(%s, %s);",
+                fsa, ce->cur_k, awv);
+        if (boxed_pl) ce_line(ce, "%s", rejchk);
         ce_line(ce, "DK *__aws = __dk_reap_node(dk_shift(DK_ROOT_TAG, __tur_await_body, (tur_dkw)%s, %s));",
                 fsa, ce->cur_k);
         ce_line(ce, "tur_dkw __awq = dk_run(__aws, 0);");
@@ -15597,6 +15623,7 @@ static void emit_await(CE *ce, const CTerm *t) {
         /* Ready is asked before the env is registered, so a scheduler drain
          * inside it cannot register anything above the env. */
         ce_line(ce, "int __awok = __tur_await_ready((void *)(%s));", fsa);
+        if (boxed_pl) ce_line(ce, "if (!__awok) %s", rejchk);
         char envv[64];
         snprintf(envv, sizeof envv, "0");
         if (caps) {
@@ -15612,8 +15639,8 @@ static void emit_await(CE *ce, const CTerm *t) {
             ce_line(ce, "__dk_reap_ptr((tur_dkw)%s);", envv);
         }
         ce_line(ce, "if (__awok) {");
-        ce_line(ce, "    tur_dkw __awr = %s((tur_dkw)%s, __tur_await_value((void *)(%s)));",
-                pname, envv, fsa);
+        ce_line(ce, "    tur_dkw __awr = %s((tur_dkw)%s, %s);",
+                pname, envv, awv);
         ce_line(ce, "    if (tur_panicking) { DKCaught __pcc = __dk_panic_catch(%s); "
                     "if (__pcc.k) return dk_run(__pcc.k, __pcc.err); return 0; }", ce->cur_k);
         ce_line(ce, "    return dk_run(%s, __awr);", ce->cur_k);
@@ -15660,9 +15687,10 @@ static void emit_await(CE *ce, const CTerm *t) {
         g_lh_join_release = false;
         free(axn);
         ce_line(ce, "int __awok = __tur_await_ready((void *)(%s));", fsa);
+        if (boxed_pl) ce_line(ce, "if (!__awok) %s", rejchk);
         char *envexpr = emit_cont_env(ce, aname, caps);   /* caps-only env, reaped */
-        ce_line(ce, "if (__awok) return %s(%s, __tur_await_value((void *)(%s)), %s);",
-                aname, envexpr, fsa, ce->cur_k);
+        ce_line(ce, "if (__awok) return %s(%s, %s, %s);",
+                aname, envexpr, awv, ce->cur_k);
         if (caps)
             ce_line(ce, "DK *__awf = %s__dk_reap_node(dk_env_sized(dk_frame_resume_borrow(%s, %s, %s), sizeof(%s_env)))%s;",
                     uw, aname, envexpr, ce->cur_k, aname, uwc);

@@ -18818,6 +18818,19 @@ static void emit_runtime_preamble(Buf *out, const Expr *program, bool shared) {
     buf_puts(out, "    int64_t v = f->value;\n");
     buf_puts(out, "    if (f->owned_by_await) tur_future_free(f);\n");
     buf_puts(out, "    return v;\n");
+    buf_puts(out, "}\n");
+    /* await-of-spawn-returning-option-segfaults (found executing it): a CPS
+     * await asks __tur_future_pending of its future AFTER its shift returns,
+     * and a reader inside that shift (__tur_await_body resuming inline, or
+     * re-raising a rejected future's panic) used to free an await-owned
+     * future first: a heap-use-after-free on every `(await (async ..))` whose
+     * task panicked under a catch-unwind.  Those readers mark the future
+     * settled (owned_by_await = 2) instead, and the pending check, which
+     * always follows them, frees it. */
+    buf_puts(out, "static int64_t __tur_future_take_deferred(TurFuture *f) {\n");
+    buf_puts(out, "    int64_t v = f->value;\n");
+    buf_puts(out, "    if (f->owned_by_await) f->owned_by_await = 2;\n");
+    buf_puts(out, "    return v;\n");
     buf_puts(out, "}\n\n");
     
     buf_puts(out, "/* Create a new pending future */\n");
@@ -18875,7 +18888,14 @@ static void emit_runtime_preamble(Buf *out, const Expr *program, bool shared) {
     /* async-capturing-body-env-never-freed: `own_env` is the closure box the
      * spawned body runs in when the spawn owns it (tur_async_owns_env), carried
      * from park to park and dropped once the body settles. */
-    buf_puts(out, "typedef struct { DK *subk; TurFuture *outer; __dk_reap_seg seg; int depth; void *own_env; } TurAsyncPark;\n\n");
+    /* await-of-spawn-returning-option-segfaults: `box_size` is nonzero when the
+     * spawned body's payload is a by-value aggregate the future carries as a
+     * pointer to a box (async_payload.h).  Such a body that parks settles by
+     * delivering its value as a Tier-C box on the DK reap list, which the
+     * resume reaps before it fulfills the outer future -- so the resume
+     * copies the value into a box of the future's own first.  The typed
+     * spawn's wrapper sets it when its body parks; a re-park carries it. */
+    buf_puts(out, "typedef struct { DK *subk; TurFuture *outer; __dk_reap_seg seg; int depth; void *own_env; size_t box_size; } TurAsyncPark;\n\n");
     emit_rt_global(out, shared,
                    "int tur_async_suspended = 0;      /* set by __tur_await_body when it parks */\n",
                    "int tur_async_suspended");
@@ -19239,8 +19259,9 @@ static void emit_runtime_preamble(Buf *out, const Expr *program, bool shared) {
      * parked copy still shares those envs -- and runs the copy.  Settled, it
      * puts the share back and leaves like any entry: the outermost exit reaps
      * all of it, and what the resumed run registered, before the outer future
-     * is fulfilled (the payload is a word -- elab_async_payload_rides_slot --
-     * so it never points into a reaped box).  Parked again at this depth, it
+     * is fulfilled (a scalar payload is a word -- elab_async_payload_rides_slot
+     * -- and a boxed aggregate one is copied out of its reaped box first,
+     * TurAsyncPark.box_size).  Parked again at this depth, it
      * owns the new park and passes the share on to it whole, followed by what
      * this turn registered.  A nested entry that owns the new park took its
      * own share already; the rest stays on the list, as that entry's exit
@@ -19272,6 +19293,7 @@ static void emit_runtime_preamble(Buf *out, const Expr *program, bool shared) {
     buf_puts(out, "        TurAsyncPark *np = tur_async_pending_park;\n");
     buf_puts(out, "        np->outer = rec->outer;\n");
     buf_puts(out, "        np->own_env = rec->own_env;\n");
+    buf_puts(out, "        np->box_size = rec->box_size;\n");
     buf_puts(out, "        if (np->depth == __dk_entry_depth) {\n");
     buf_puts(out, "            __dk_reap_seg_move(&np->seg, &rec->seg);\n");
     buf_puts(out, "            __dk_reap_seg_take(&np->seg, __dk_reap_mark);\n");
@@ -19285,6 +19307,15 @@ static void emit_runtime_preamble(Buf *out, const Expr *program, bool shared) {
     buf_puts(out, "    } else {\n");
     buf_puts(out, "        tur_async_suspended = 0;\n");
     buf_puts(out, "        tur_async_pending_park = NULL;\n");
+    /* await-of-spawn-returning-option-segfaults: a boxed-aggregate payload
+     * (box_size) came back as the run's reaped Tier-C box; copy it out before
+     * the reap below frees it.  A panicking run delivers 0 and no box. */
+    buf_puts(out, "        if (rec->box_size && r) {\n");
+    buf_puts(out, "            void *__b = malloc(rec->box_size);\n");
+    buf_puts(out, "            if (!__b) { fprintf(stderr, \"async: out of memory\\n\"); abort(); }\n");
+    buf_puts(out, "            memcpy(__b, (void *)(intptr_t)r, rec->box_size);\n");
+    buf_puts(out, "            r = (int64_t)(intptr_t)__b;\n");
+    buf_puts(out, "        }\n");
     buf_puts(out, "        __dk_reap_seg_give(&rec->seg);\n");
     buf_puts(out, "        if (--__dk_entry_depth == 0) __dk_reap_run(); else __dk_reap_drop_to(__dk_reap_mark);\n");
     buf_puts(out, "        tur_future_fulfill(rec->outer, r);\n");
@@ -19323,7 +19354,22 @@ static void emit_runtime_preamble(Buf *out, const Expr *program, bool shared) {
      * pending -- __tur_await_body resumes inline whenever it finds it done --
      * so this says whether that shift parked (__dk_await_release). */
     buf_puts(out, "__attribute__((unused)) static int __tur_future_pending(void *fp) {\n");
-    buf_puts(out, "    return fp && ((TurFuture *)fp)->status == FUTURE_PENDING;\n");
+    buf_puts(out, "    TurFuture *f = (TurFuture *)fp;\n");
+    buf_puts(out, "    if (!f) return 0;\n");
+    buf_puts(out, "    if (f->owned_by_await == 2) { tur_future_free(f); return 0; }\n");
+    buf_puts(out, "    return f->status == FUTURE_PENDING;\n");
+    buf_puts(out, "}\n\n");
+    /* await-of-spawn-returning-option-segfaults: a boxed-aggregate await
+     * (async_payload.h) asks this before its shift.  A rejected future's
+     * panic is re-raised here, the way __tur_await_body would, but the await
+     * then unwinds to its catch instead of resuming the continuation with 0
+     * -- a continuation that would read its value out of a NULL box. */
+    buf_puts(out, "__attribute__((unused)) static int __tur_await_raise_rejected(void *fp) {\n");
+    buf_puts(out, "    TurFuture *f = (TurFuture *)fp;\n");
+    buf_puts(out, "    if (!f || f->status != FUTURE_REJECTED) return 0;\n");
+    buf_puts(out, "    tur_panic(f->error ? f->error : \"async task panicked\");\n");
+    buf_puts(out, "    if (f->owned_by_await) tur_future_free(f);\n");
+    buf_puts(out, "    return 1;\n");
     buf_puts(out, "}\n\n");
 
     /* F3 (cps-async): the shift body for an `await` lowered to a heap
@@ -19344,10 +19390,10 @@ static void emit_runtime_preamble(Buf *out, const Expr *program, bool shared) {
     buf_puts(out, "            /* Same re-raise as tur_await_future; the resumed continuation\n");
     buf_puts(out, "             * sees tur_panicking and unwinds through its own checks. */\n");
     buf_puts(out, "            tur_panic(f->error ? f->error : \"async task panicked\");\n");
-    buf_puts(out, "            if (f->owned_by_await) tur_future_free(f);\n");
+    buf_puts(out, "            if (f->owned_by_await) f->owned_by_await = 2;  /* freed by __tur_future_pending */\n");
     buf_puts(out, "            return dk_invoke(subk, 0);\n");
     buf_puts(out, "        }\n");
-    buf_puts(out, "        return dk_invoke(subk, __tur_future_take(f));\n");
+    buf_puts(out, "        return dk_invoke(subk, __tur_future_take_deferred(f));\n");
     buf_puts(out, "    }\n");
     buf_puts(out, "    /* cps-async graduation: a pending future backed by a RUNNABLE scheduler\n");
     buf_puts(out, "     * fiber (e.g. a fiber spawned via tur_scheduler_spawn, or a TaskGroup\n");
@@ -19365,7 +19411,7 @@ static void emit_runtime_preamble(Buf *out, const Expr *program, bool shared) {
     buf_puts(out, "                fprintf(stderr, \"await: future rejected: %s\\n\", f->error ? f->error : \"unknown\");\n");
     buf_puts(out, "                abort();\n");
     buf_puts(out, "            }\n");
-    buf_puts(out, "            return dk_invoke(subk, __tur_future_take(f));\n");
+    buf_puts(out, "            return dk_invoke(subk, __tur_future_take_deferred(f));\n");
     buf_puts(out, "        }\n");
     buf_puts(out, "    }\n");
     buf_puts(out, "    if (tur_async_body_depth >= 0 && __dk_entry_depth != tur_async_body_depth) {\n");
