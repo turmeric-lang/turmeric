@@ -1,0 +1,18 @@
+;; `(vec-new)` bound to a local whose element type nothing has pinned yet,
+;; lent through `&mut` to a `&mut (Vec cstr)` parameter: the borrow grounds
+;; the local's type at the parameter's, as a by-value argument does.
+(defdata Ex (Num int) (Var cstr) (Add Ex Ex))
+
+(defn names! [out : &mut (Vec cstr) e : &Ex] : int
+  (match @e
+    (Num n) 0
+    (Var s) (do (vec-push! @out s) 1)
+    (Add a b) (+ (names! out &a) (names! out &b))))
+
+(defn main [] : int
+  (let [t       (Add (Var "a") (Add (Var "b") (Num 3)))
+        ^mut ns (vec-new)]
+    (println (names! &mut ns &t))     ; 2
+    (println (vec-get ns 0))          ; a
+    (println (vec-get ns 1))          ; b
+    0))

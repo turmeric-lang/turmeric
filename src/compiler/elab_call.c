@@ -11254,6 +11254,17 @@ static Expr *elab_call_fn_inner(Elab *e, const Form *call, Binding *fn_binding) 
             }
         }
         bool arg_ok = (args[i]->type.kind == expected_arg_kind);
+        /* mut-borrow-refused-at-immut-param: a `&mut T` handed to a `&T`
+         * parameter is an implicit reborrow, as a read through it is.  Both
+         * are the same pointer in C; the use is retyped as the immutable
+         * borrow, and the target check below compares the two targets. */
+        if (!arg_ok && expected_arg_kind == TY_REF_IMMUT && args[i] &&
+            args[i]->type.kind == TY_REF_MUT) {
+            Type rt = args[i]->type;
+            rt.kind = TY_REF_IMMUT;
+            args[i]->type = rt;
+            arg_ok = true;
+        }
         /* typed-c-abi-function-pointers: a `(c-fn [A...] R)` parameter is a
          * bare C function pointer.  The same-kind match above would admit ANY
          * TY_FN argument -- including a capturing closure or a wrong-shape fn --
@@ -12045,6 +12056,29 @@ static Expr *elab_call_fn_inner(Elab *e, const Form *call, Binding *fn_binding) 
                  * compares the recorded targets (and falls back to the kind
                  * when the argument has none). */
                 arg_ok = type_eq(args[i]->type, *expected_full);
+                /* open-container-local-lent-by-borrow: `(names! &mut ns t)`
+                 * with `ns` a `(vec-new)` local whose element type nothing
+                 * has pinned yet, at a `&mut (Vec cstr)` parameter -- the
+                 * by-value twin above grounds the local at the parameter's
+                 * type; a borrow of it grounds it at the borrow's target. */
+                Expr *ba = args[i];
+                while (!arg_ok && ba && ba->kind == EX_ASCRIBE) ba = ba->as.ascribe_.inner;
+                if (!arg_ok && ba &&
+                    (ba->kind == EX_BORROW_IMMUT || ba->kind == EX_BORROW_MUT)) {
+                    Expr *op = ba->kind == EX_BORROW_IMMUT ? ba->as.borrow_immut_.expr
+                                                           : ba->as.borrow_mut_.expr;
+                    const Type *tf = expected_full->as.ref_borrow.target_full;
+                    Binding *vb = (op && !call_type_has_named_tyvar(tf))
+                                      ? ng_open_poly_local(e, op) : NULL;
+                    if (vb && elab_ground_open_poly_local(e, vb, tf)) {
+                        op->type = vb->type;
+                        Type *nt = (Type *)arena_alloc(e->arena, sizeof(Type));
+                        *nt = vb->type;
+                        args[i]->type.as.ref_borrow.target_full = nt;
+                        if (ba != args[i]) ba->type.as.ref_borrow.target_full = nt;
+                        arg_ok = type_eq(args[i]->type, *expected_full);
+                    }
+                }
             }
         }
         if (!arg_ok && expected_arg_kind == TY_INT && args[i]->type.kind == TY_FN) {
@@ -13966,8 +14000,48 @@ static Expr *elab_call_fn_inner(Elab *e, const Form *call, Binding *fn_binding) 
              * callee only lends is lent, as `(f (& g))` is -- the global
              * keeps its containers. */
             bool global_lent = elab_owned_global_struct_lent(fn_binding, i, args[i]);
+            /* mut-borrow-param-moved-by-a-call: a `&mut T` binding handed to
+             * a borrow parameter is reborrowed for the call, as `(f &mut x)`
+             * is (elab_call releases that borrow when the call returns) --
+             * not moved, so `(ev env a) (ev env b)` in one body is fine.
+             * Unless the result could keep the borrow. */
+            bool mut_reborrow = false;
+            if (arg_b2->type.kind == TY_REF_MUT && fn_type.kind == TY_FN) {
+                uint32_t rbi = (fn_binding && fn_binding->closure_fn_binding) ? i + 1 : i;
+                if (rbi < fn_type.as.fn.arity) {
+                    TypeKind pk = (TypeKind)fn_type.as.fn.arg_kinds[rbi];
+                    Type rt = fn_type.as.fn.result_full_type
+                        ? *fn_type.as.fn.result_full_type
+                        : type_from_kind(fn_type.as.fn.result_kind);
+                    mut_reborrow = (pk == TY_REF_MUT || pk == TY_REF_IMMUT) &&
+                                   !elab_type_may_hold_borrow(rt, 0);
+                }
+                /* The same `&mut` twice in one call is two live borrows of
+                 * one place, as `(f &mut a &a)` is.  Refused at the second
+                 * when either slot is `&mut`; two `&T` slots are two readers.
+                 * (It was never caught: the second move of a binding already
+                 * poisoned by this call reports nothing.) */
+                for (uint32_t j = 0; j < i && j < n_args; j++) {
+                    const Expr *aj = args[j];
+                    while (aj && aj->kind == EX_ASCRIBE) aj = aj->as.ascribe_.inner;
+                    if (!aj || aj->kind != EX_VAR || aj->as.var.binding != arg_b2) continue;
+                    uint32_t rbj = (fn_binding && fn_binding->closure_fn_binding) ? j + 1 : j;
+                    TypeKind pi = rbi < fn_type.as.fn.arity
+                        ? (TypeKind)fn_type.as.fn.arg_kinds[rbi] : TY_UNKNOWN;
+                    TypeKind pj = rbj < fn_type.as.fn.arity
+                        ? (TypeKind)fn_type.as.fn.arg_kinds[rbj] : TY_UNKNOWN;
+                    if (pi == TY_REF_MUT || pj == TY_REF_MUT) {
+                        diag_emit(DIAG_ERROR, args[i]->span,
+                                  "cannot borrow `%s` as mutable while it is already borrowed",
+                                  arg_b2->name->name);
+                        diag_emit(DIAG_NOTE, args[j]->span,
+                                  "first borrowed here, in the same call");
+                    }
+                    break;
+                }
+            }
             if (!param_is_unique_mut && !arg_is_unique_mut && !param_is_borrow &&
-                !spine_cloned && !rc_view && !global_lent) {
+                !spine_cloned && !rc_view && !global_lent && !mut_reborrow) {
                 /* byvalue-recursive-adt-boxes-are-never-freed (Residue 1): a
                  * by-value recursive ADT local passed to a callee whose mask
                  * says it does not retain the parameter is LENT, not moved:

@@ -1,0 +1,33 @@
+;; A named let's unannotated binding takes its initial value's type: a
+;; float, a struct, a cstr and a bool loop variable all work (each used to
+;; be typed int and refused, "loop arg 1 expected int got float").  An
+;; annotated binding is unchanged.  Same answers under --interpret.
+(load "stdlib/str-build.tur")
+(defstruct P [x : int y : int])
+(defn fl [n : int] : float
+  (let loop [x 7.1 i 0]
+    (if (= i n) x (loop (* x 2.0) (+ i 1)))))
+(defn sp [n : int] : int
+  (let loop [p (P 1 2) i 0]
+    (if (= i n) (.x p) (loop (P (+ (.x p) (.y p)) (.y p)) (+ i 1)))))
+(defn st [n : int] : cstr
+  (let loop [s "a" i 0]
+    (if (= i n) s (loop (str-concat s "b") (+ i 1)))))
+(defn bl [n : int] : bool
+  (let loop [b false i 0]
+    (if (= i n) b (loop (not b) (+ i 1)))))
+(defn from-local [n : int] : float
+  (let [start 0.25]
+    (let loop [acc start i 0]
+      (if (= i n) acc (loop (+ acc 1.5) (+ i 1))))))
+(defn mixed [n : int] : int
+  (let loop [acc : int 0 i 0]
+    (if (= i n) acc (loop (+ acc i) (+ i 1)))))
+(defn main [] : int
+  (println (fl 2))
+  (println (sp 3))
+  (println (st 3))
+  (println (bl 3))
+  (println (from-local 2))
+  (println (mixed 4))
+  0)

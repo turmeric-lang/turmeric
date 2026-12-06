@@ -12837,6 +12837,27 @@ static char *emit_borrow_spill(EmitCtx *ctx, Buf *body, const Expr *op) {
     return result;
 }
 
+/* borrow-of-match-view-binder-takes-its-address: a pass-by-pointer binding
+ * -- a match binder of a boxed recursive field (`const tur_adt_Ex *a_9`,
+ * registered by emit_pbp_push), or a by-pointer parameter -- emitted as its
+ * bare name IS the pointer to the value, so its borrow is that pointer.
+ * `&a_9` was the address of the local pointer, which the callee then read as
+ * the value (the compiled walk returned garbage; the interpreter was right). */
+static char *emit_borrow_of_pbp(EmitCtx *ctx, const Expr *op, const char *inner,
+                                bool is_const) {
+    const Expr *x = op;
+    while (x && x->kind == EX_ASCRIBE) x = x->as.ascribe_.inner;
+    if (!x || !inner || !expr_is_pbp_param(ctx, x) || !emit_str_is_bare_ident(inner))
+        return NULL;
+    const char *cn = emit_type_c_name(ctx, emit_resolve_type(ctx, x->type));
+    if (!cn) return NULL;
+    size_t n = strlen(inner) + strlen(cn) + 24;
+    char *out = (char *)malloc(n);
+    if (!out) { fprintf(stderr, "tur: oom\n"); abort(); }
+    snprintf(out, n, "((%s%s *)(%s))", is_const ? "const " : "", cn, inner);
+    return out;
+}
+
 static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
     switch (e->kind) {
         case EX_DYN_OP:    return emit_dyn_op(ctx, body, e);
@@ -22059,6 +22080,8 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                                                         e->as.borrow_immut_.expr,
                                                         inner, true);
                 if (boxed) { free(inner); return boxed; }
+                char *viewp = emit_borrow_of_pbp(ctx, e->as.borrow_immut_.expr, inner, true);
+                if (viewp) { free(inner); return viewp; }
                 /* Plain value borrow: take address */
                 char *result = (char *)malloc(strlen(inner) + 10);
                 if (!result) { fprintf(stderr, "tur: oom\n"); abort(); }
@@ -22094,6 +22117,8 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                                                         e->as.borrow_mut_.expr,
                                                         inner, false);
                 if (boxed) { free(inner); return boxed; }
+                char *viewp = emit_borrow_of_pbp(ctx, e->as.borrow_mut_.expr, inner, false);
+                if (viewp) { free(inner); return viewp; }
                 /* Plain value mutable borrow: take address */
                 char *result = (char *)malloc(strlen(inner) + 10);
                 if (!result) { fprintf(stderr, "tur: oom\n"); abort(); }

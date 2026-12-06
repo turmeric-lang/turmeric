@@ -861,14 +861,18 @@ static bool tco_owned_tail_args_safe(FnDef *fd, const char *fn_cname, const Expr
     }
 }
 
-/* Does the tail of `e` reach a self call of `fd` -- a would-be backedge? */
+/* Does the tail of `e` reach a self call of `fd` -- a would-be backedge?
+ * (One handing on a borrow into this activation never is one --
+ * tco_self_call_borrows_frame -- so the drops before it need not go:
+ * self-tail-call-fresh-container-leaks.) */
+static bool tco_self_call_borrows_frame(const Expr *call);
 static bool tco_tail_reaches_self(FnDef *fd, const char *fn_cname, const Expr *e, int d) {
     if (!e || d > 64) return false;
     switch (e->kind) {
         case EX_ASCRIBE:
             return tco_tail_reaches_self(fd, fn_cname, e->as.ascribe_.inner, d + 1);
         case EX_CALL:
-            return tco_is_self_call(fd, fn_cname, e);
+            return tco_is_self_call(fd, fn_cname, e) && !tco_self_call_borrows_frame(e);
         case EX_IF:
             return tco_tail_reaches_self(fd, fn_cname, e->as.if_.then_, d + 1) ||
                    tco_tail_reaches_self(fd, fn_cname, e->as.if_.else_or_null, d + 1);
@@ -1423,10 +1427,43 @@ static void emit_tail_void_return(EmitCtx *ctx, Buf *body) {
  * same question the non-tail self call's drop-after stamp answers
  * (elab_stamp_self_call_sum_drops); here there is no "after", so the loop
  * takes the box instead. */
+/* self-tail-call-fresh-container-leaks: does every variable of a parameter's
+ * drop name that parameter?  (A specialized clone's parameters are other
+ * bindings than the ones the drop was elaborated over.) */
+typedef struct { const Binding *p; bool ok; } TcoDropNames;
+static bool tco_drop_names_visit(const Expr *e, void *ud) {
+    TcoDropNames *s = (TcoDropNames *)ud;
+    if (e->kind == EX_VAR && e->as.var.binding != s->p) s->ok = false;
+    cps_visit_children(e, tco_drop_names_visit, ud);
+    return false;
+}
+
+/* self-tail-call-fresh-container-leaks: is fd->params[i] a container
+ * parameter whose fresh argument a self tail call's loop may own
+ * (elab_owned_stamp_self_tail_drops)?  The lend bit is read again here, final
+ * once every function is elaborated. */
+static bool tco_ct_param(const FnDef *fd, uint32_t i) {
+    const Binding *fb = fd->binding;
+    if (!fb || i >= 32 || i >= fd->n_params || tco_env_offset(fd) != 0 ||
+        !(fb->owned_tco_mask & (1u << i)) || !fb->owned_tco_drops ||
+        !fb->owned_tco_drops[i] || !(fb->owned_vec_nonretain_mask & (1u << i)))
+        return false;
+    TcoDropNames s = { fd->params[i], true };
+    tco_drop_names_visit(fb->owned_tco_drops[i], &s);
+    return s.ok;
+}
+
 static bool tco_arg_owned_fresh(EmitCtx *ctx, const FnDef *fd, uint32_t off,
                                 const Expr *call, uint32_t i) {
     const Binding *fb = fd->binding;
     uint32_t ai = i - off;
+    if (off == 0 && ai < call->as.call_.n_args && tco_ct_param(fd, i)) {
+        for (const Expr *a = call->as.call_.args[ai]; a; a = a->as.ascribe_.inner) {
+            if (a->owned_tco_fresh) return true;
+            if (a->kind != EX_ASCRIBE) break;
+        }
+        return false;
+    }
     if (!fb || i < off || ai >= 32 || ai >= call->as.call_.n_args ||
         !(fb->nonretain_sum_param_mask & (1u << ai)))
         return false;
@@ -1447,7 +1484,9 @@ static bool tco_own_scan_visit(const Expr *e, void *ud) {
  * bits).  Only a function whose own result is a non-pointer scalar: nothing
  * it returns can point into the box (the mask's result gate). */
 static uint64_t tco_owned_params(EmitCtx *ctx, const Expr *fn_e, FnDef *fd) {
-    if (!fd->binding || !fd->binding->nonretain_sum_param_mask) return 0;
+    if (!fd->binding ||
+        (!fd->binding->nonretain_sum_param_mask && !fd->binding->owned_tco_mask))
+        return 0;
     const char *rc = ctx->current_fn_ret_ctype;
     if (!rc || strchr(rc, '*') || strcmp(rc, "tur_tagged_t") == 0) return 0;
     TcoOwnScan s = { ctx, fd, tco_env_offset(fd), 0 };
@@ -1456,7 +1495,8 @@ static uint64_t tco_owned_params(EmitCtx *ctx, const Expr *fn_e, FnDef *fd) {
         if (!(s.mask & (1ull << i))) continue;
         Type pt = tco_param_type(ctx, fn_e, fd, (uint8_t)i);
         if (tco_param_kept(ctx, fn_e, fd, i) ||
-            emit_sum_box_drop_kind(ctx, emit_type_c_name(ctx, pt), pt) < 0)
+            (!tco_ct_param(fd, i) &&
+             emit_sum_box_drop_kind(ctx, emit_type_c_name(ctx, pt), pt) < 0))
             s.mask &= ~(1ull << i);
     }
     return s.mask;
@@ -7638,9 +7678,13 @@ static void emit_fn_def_body(EmitCtx *ctx, Buf *file, const Expr *e) {
             int saved_indent = ctx->indent;
             ctx->indent = 0;
             Type pt = tco_param_type(ctx, e, fd, (uint8_t)i);
-            emit_pending_drop_stmt(ctx, &fb,
-                                   emit_sum_box_drop_kind(ctx, emit_type_c_name(ctx, pt), pt),
-                                   pn, pt);
+            if (tco_ct_param(fd, i))
+                /* (a container the loop owns: its parameter's drop) */
+                emit_stmt(ctx, &fb, fd->binding->owned_tco_drops[i]);
+            else
+                emit_pending_drop_stmt(ctx, &fb,
+                                       emit_sum_box_drop_kind(ctx, emit_type_c_name(ctx, pt), pt),
+                                       pn, pt);
             ctx->indent = saved_indent;
             buf_putc(&fb, '\0');
             for (char *c = fb.data; *c; c++) if (*c == '\n') *c = ' ';

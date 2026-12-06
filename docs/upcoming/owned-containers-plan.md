@@ -1583,6 +1583,28 @@ Each phase lands with a leak-checked fixture for what it frees and an
      (`borrow-set-deref-container`), but still does not free what it
      replaces: the callee cannot tell an owned local from an alias it must
      not free, so that stays a safe leak.
+     Found beside it while probing evaluators over `&Ex` / `&mut Env`, all
+     flag-independent: a `&mut` parameter handed on (reborrowed at a `&T`
+     slot, lent rather than moved by a call, refused twice in one call --
+     `mut-borrow-param-handed-on-refused`), a borrow of a match view binder
+     that took the view's address (`borrow-of-match-view-binder-takes-its-address`,
+     a miscompile), and a by-value recursive local lent through `&` that was
+     never freed (`borrowed-recursive-local-never-dropped`: a body reading a
+     borrow skipped mask inference whole; `nonretain_ref_param_mask` now
+     answers a `&T` slot). A fresh container handed to a function's own
+     recursive call, `(ev (map-assoc env x v) &body)` or `(rec (map-assoc m
+     k n) (- n 1))`, leaked every turn: the fresh-argument hoist skips a self
+     call (the mask is not final there) and a tail call (a free after the
+     call would cost the back edge). Since 2026-12-06 both are freed
+     ([self-tail-call-fresh-container-leaks](../archive/self-tail-call-fresh-container-leaks.md)).
+     Once the masks are final, `elab_owned_stamp_self_tail_drops` hoists a
+     self call that is not a back edge, as it does any other call. A self
+     tail call instead makes the parameter loop-owned. A per-parameter flag,
+     the one the Option-box loop already carried, is false on the first
+     turn (the caller's argument) and true once the loop hands a fresh
+     container. A back edge frees the old container while the flag is set,
+     and so does every return. A global, or a second argument that may hold
+     the container, leaves the old one unfreed: a safe leak.
    - **S3, as built 2026-12-02: closures in the struct.** In a struct place
      -- one that holds a container -- closures may sit beside the
      containers. A struct of closures alone is not a place: its closures

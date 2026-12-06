@@ -1,0 +1,18 @@
+;; owned-containers: a self tail call that hands a GLOBAL to its own
+;; parameter on one arm and a fresh map on the other must not free the
+;; global when the next turn rebuilds the parameter (gm is read after).
+;; The map the global replaced in the parameter is left unfreed -- a safe
+;; leak, not a use-after-free.  Same answers under --interpret.
+(def gm (map-assoc (map-assoc (map-new) 1 1) 2 2))
+(defn rec [m : (Map int int) n : int] : int
+  (if (= n 0) (map-count m)
+    (if (= n 3) (rec gm (- n 1)) (rec (map-assoc m (* 10 n) n) (- n 1)))))
+(defn r2 [m : (Map int int) o : (Map int int) n : int] : int
+  (if (= n 0) (+ (map-count m) (map-count o)) (r2 (map-assoc m n n) m (- n 1))))
+(defn main [] : int
+  (println (rec (map-new) 6))
+  (println (map-count gm))
+  (println (rec (map-new) 6))
+  (println (map-get gm 2))
+  (println (r2 (map-new) (map-new) 4))
+  0)

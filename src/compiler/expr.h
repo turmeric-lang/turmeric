@@ -1126,6 +1126,14 @@ struct Binding {
      * callee's body rather than trusted from a name list.  Params beyond bit 31
      * are left unset (conservative -- no free). */
     uint32_t            nonretain_ptr_param_mask;
+    /* borrowed-recursive-local-never-dropped: bit i set when parameter i is a
+     * `&T` / `&mut T` of a by-value recursive ADT whose body keeps nothing it
+     * reaches through the borrow (the strict localowned walk, rooted at the
+     * parameter, with `@p` and the match binders under it as aliases).  A
+     * caller's `(f &p)` then leaves `p` confined, and `p`'s scope frees its
+     * spine.  Kept apart from nonretain_ptr_param_mask, whose readers treat a
+     * bit as a by-value lend. */
+    uint32_t            nonretain_ref_param_mask;
     /* value-struct-payload-sum-monomorph-box-has-no-owner: the same inference
      * for a stdlib Option/Result-typed parameter -- "this body reads that sum
      * value (accessors, non-retaining callees) and never keeps it or its arm
@@ -1152,6 +1160,15 @@ struct Binding {
      * may keep or free it (owned_vec_infer_masks, elab_owned.c).  A caller's
      * fresh Vec local passed there stays its own to drop at scope exit. */
     uint32_t            owned_vec_nonretain_mask;
+    /* owned-containers-plan P5 (self-tail-call-fresh-container-leaks): bit i
+     * set when container parameter i (elements owning nothing, lent by this
+     * body, never `set!`) is handed a FRESH container by some self call of
+     * this function, whose argument carries `owned_tco_fresh`.  A self TAIL
+     * call is a back edge with no "after" to free the argument in: the loop
+     * owns it instead (tco_owned_params, emit_fns.c), and owned_tco_drops[i]
+     * is its drop.  elab_owned_stamp_self_tail_drops sets both. */
+    uint32_t            owned_tco_mask;
+    struct Expr       **owned_tco_drops;
     /* owned-containers-plan P5: bit i set when container parameter i is
      * kept nowhere but may be this body's value -- `(defn add [v : (Vec
      * int) x : int] : (Vec int) (do (vec-push! v x) v))`.  Read only by the
@@ -2320,6 +2337,10 @@ struct Expr {
      * still points into the local, which elab_owned_check_rebuild_owners
      * asks once every function is elaborated (the free is dropped then). */
     bool     owned_rb_temp;
+    /* owned-containers-plan P5: this argument of a self call is a fresh
+     * container its parameter lends (Binding.owned_tco_mask): a self tail
+     * call's loop owns it from here. */
+    bool     owned_tco_fresh;
     union {
         bool         b;
         int64_t      i;

@@ -1,0 +1,30 @@
+;; owned-containers: a self tail call that hands a fresh container
+;; (map-assoc m n n) back to its own parameter frees the one the
+;; parameter held when the call made it -- on every arm that rebuilds,
+;; through a let alias, and under ^tailcall -- and never frees the
+;; caller's argument (m0 is read after).  Same answers under --interpret.
+(defn look [m : (Map int int)] : int (map-count m))
+(defn rec [m : (Map int int) n : int] : int
+  (if (= n 0) (look m) (rec (map-assoc m n n) (- n 1))))
+(defn alt [m : (Map int int) n : int] : int
+  (if (= n 0) (map-count m)
+    (if (= 0 (mod n 2)) (alt m (- n 1)) (alt (map-assoc m n n) (- n 1)))))
+(defn via-let [m : (Map int int) n : int] : int
+  (if (= n 0) (map-count m)
+    (let [p m]
+      (via-let (map-assoc p n n) (- n 1)))))
+(defn marked [m : (Map int int) n : int] : int
+  (if (= n 0) (map-count m)
+    ^tailcall (marked (map-assoc m n n) (- n 1))))
+(defn main [] : int
+  (println (rec (map-new) 3))
+  (let [m0 (map-assoc (map-new) 100 1)]
+    (println (rec m0 2))
+    (println (map-count m0)))
+  (println (alt (map-new) 7))
+  (let [m0 (map-assoc (map-new) 100 1)]
+    (println (alt m0 5))
+    (println (map-count m0)))
+  (println (via-let (map-new) 5))
+  (println (marked (map-new) 5))
+  0)

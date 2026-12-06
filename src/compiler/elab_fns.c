@@ -9915,6 +9915,33 @@ static void elab_infer_nonretain_box_mask(Binding *b, Binding *const *params,
  * RECURSIVE ADT parameters the inference below starts set -- only when the
  * function's result is a non-pointer scalar (an aggregate result could carry a
  * sub-spine back out, and the strict walk does not model which). */
+/* borrowed-recursive-local-never-dropped: the `&T` / `&mut T` parameters of
+ * a by-value recursive ADT, under the same scalar-result gate as
+ * nonretain_adt_candidates. */
+static uint32_t nonretain_ref_candidates(const Binding *b, Binding *const *params,
+                                         uint32_t n_params) {
+    TypeKind rk = (b->type.kind == TY_FN) ? b->type.as.fn.result_kind : TY_UNKNOWN;
+    switch (rk) {
+        case TY_NIL: case TY_BOOL: case TY_INT: case TY_FLOAT:
+        case TY_INT8: case TY_INT16: case TY_INT32: case TY_INT64:
+        case TY_UINT8: case TY_UINT16: case TY_UINT32: case TY_UINT64:
+        case TY_FLOAT32: case TY_FLOAT64:
+            break;
+        default:
+            return 0;
+    }
+    uint32_t m = 0;
+    for (uint32_t i = 0; i < n_params && i < 32; i++) {
+        const Binding *pb = params[i];
+        if (!pb || (pb->type.kind != TY_REF_IMMUT && pb->type.kind != TY_REF_MUT))
+            continue;
+        const Type *tf = pb->type.as.ref_borrow.target_full;
+        if (tf && elab_byval_localowned_adt(*tf))
+            m |= 1u << i;
+    }
+    return m;
+}
+
 static uint32_t nonretain_adt_candidates(const Binding *b, Binding *const *params,
                                          uint32_t n_params) {
     TypeKind rk = (b->type.kind == TY_FN) ? b->type.as.fn.result_kind : TY_UNKNOWN;
@@ -10115,6 +10142,7 @@ void elab_infer_nonretain_masks(Binding *b, Binding **params, uint32_t n_params,
      * only be treated as non-retained if the function's own result cannot carry
      * it back out. */
     b->nonretain_ptr_param_mask = 0;
+    b->nonretain_ref_param_mask = 0;
     b->nonretain_sum_param_mask = 0;
     b->resalias_param_mask = 0;
     if (body && !expr_subtree_has_inline_c(body)) {
@@ -10174,12 +10202,18 @@ void elab_infer_nonretain_masks(Binding *b, Binding **params, uint32_t n_params,
           if (_pb && _pb->is_borrow && elab_byval_localowned_adt(_pb->type))
               _ra_bits |= (1u << _pi);
       }
-      uint32_t _prev_fn_mask, _prev_adt_bits, _prev_ra_bits;
+      /* borrowed-recursive-local-never-dropped: a `&T` / `&mut T` parameter
+       * of a recursive ADT whose body keeps nothing it reaches through the
+       * borrow.  Same strict walk, same greatest fixed point. */
+      uint32_t _ref_bits = nonretain_ref_candidates(b, params, n_params);
+      uint32_t _prev_fn_mask, _prev_adt_bits, _prev_ra_bits, _prev_ref_bits;
       do {
         _prev_fn_mask = b->nonretain_param_mask;
         _prev_adt_bits = _adt_bits;
         _prev_ra_bits = _ra_bits;
+        _prev_ref_bits = _ref_bits;
         b->nonretain_ptr_param_mask = _adt_bits;
+        b->nonretain_ref_param_mask = _ref_bits;
         b->nonretain_sum_param_mask = 0;
         b->resalias_param_mask = _ra_bits;
         for (uint32_t _pi = 0; _pi < n_params && _pi < 32; _pi++) {
@@ -10189,6 +10223,11 @@ void elab_infer_nonretain_masks(Binding *b, Binding **params, uint32_t n_params,
                 !localowned_param_is_nonretaining(body, _pb)) {
                 _adt_bits &= ~(1u << _pi);
                 b->nonretain_ptr_param_mask &= ~(1u << _pi);
+            }
+            if ((_ref_bits & (1u << _pi)) &&
+                !localowned_param_is_nonretaining(body, _pb)) {
+                _ref_bits &= ~(1u << _pi);
+                b->nonretain_ref_param_mask &= ~(1u << _pi);
             }
             if ((_ra_bits & (1u << _pi)) &&
                 !localowned_binding_is_confined(body, _pb, /*result_cannot_carry=*/true)) {
@@ -10332,7 +10371,8 @@ void elab_infer_nonretain_masks(Binding *b, Binding **params, uint32_t n_params,
             }
         }
       } while (b->nonretain_param_mask != _prev_fn_mask ||
-               _adt_bits != _prev_adt_bits || _ra_bits != _prev_ra_bits);
+               _adt_bits != _prev_adt_bits || _ra_bits != _prev_ra_bits ||
+               _ref_bits != _prev_ref_bits);
     }
     elab_infer_nonretain_fn_mask_precise(b, params, n_params, body);
     elab_infer_nonretain_box_mask(b, params, n_params, body);
@@ -15233,6 +15273,7 @@ Expr *elab_defn(Elab *e, const Form *call) {
     elab_nonretain_resolve_forward(e, b, params, n_params, body);
     elab_adt_mask_note_forward(e, b, params, n_params, body);
     elab_stamp_self_call_sum_drops(b, body);
+    elab_owned_stamp_self_tail_drops(e, b, params, n_params, body);
     b->returns_closure_fn_binding = fn_body_closure_fn_binding(body);
 
     /* closure-drop-glue S1c (fresh-closure-returning fn): a fn whose body is a
@@ -15838,6 +15879,12 @@ static Expr *elab_fn_impl(Elab *e, const Form *call) {
     /* refined-function-types-plan F3: the function type this lambda is
      * passed at, captured before the body's elaboration repoints it. */
     const Type *rf_expected = e->expected_type;
+    /* named-let-unannotated-binding-typed-int: a named let's initial-value
+     * types, for this lambda alone (see Elab.nl_param_types). */
+    const Type *const *nl_types = e->nl_param_types;
+    uint32_t nl_n = e->nl_n_param_types;
+    e->nl_param_types = NULL;
+    e->nl_n_param_types = 0;
     /* Minimum: (fn [params...] body...) */
     if (call->as.list.len < 3) {
         diag_emit(DIAG_ERROR, call->span,
@@ -16199,6 +16246,17 @@ static Expr *elab_fn_impl(Elab *e, const Form *call) {
                  * exactly why a `cstr` param stays a carrier int.) */
                 b->type_is_carrier_default = false;
             }
+        }
+        /* named-let-unannotated-binding-typed-int: `(let loop [x 7.1 p (P 1 2)]
+         * ...)` -- an unannotated loop binding takes its initial value's type,
+         * as a `let` binding does, instead of the int carrier. */
+        if (nl_types && n_params < nl_n && nl_types[n_params]) {
+            const Type *nt = nl_types[n_params];
+            param_kinds[n_params] = nt->kind;
+            b->type = *nt;
+            if (nt->kind == TY_STRUCT || nt->kind == TY_ADT || nt->kind == TY_APP)
+                param_full_types[n_params] = (Type *)nt;
+            b->type_is_carrier_default = false;
         }
         if (next_param_linear) {
             b->is_linear = true;

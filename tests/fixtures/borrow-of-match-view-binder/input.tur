@@ -1,0 +1,33 @@
+;; `(& a)` of a match binder of a borrowed recursive value: the binder is a
+;; view (a pointer into the node), so the borrow is that pointer, not the
+;; address of the view.
+(load "stdlib/cstr.tur")
+
+(defdata Ex
+  (Num int)
+  (Var cstr)
+  (Add Ex Ex)
+  (Let cstr Ex Ex))
+
+(defn ev [env : (Map cstr int) e : &Ex] : int
+  (match @e
+    (Num n) n
+    (Var s) (if (map-has? env s) (map-get env s) 0)
+    (Add a b) (+ (ev env &a) (ev env &b))
+    (Let x v body) (let [xv (ev env &v)]
+                     (ev (map-assoc env x xv) &body))))
+
+(defn count-nodes [e : &Ex] : int
+  (match @e
+    (Num n) 1
+    (Var s) 1
+    (Add a b) (+ 1 (+ (count-nodes &a) (count-nodes &b)))
+    (Let x v body) (+ 1 (+ (count-nodes &v) (count-nodes &body)))))
+
+(defn main [] : int
+  (let [prog (Let "x" (Num 5)
+               (Let "y" (Add (Var "x") (Num 1))
+                 (Add (Var "x") (Var "y"))))]
+    (println (ev (map-new) &prog))   ; 11
+    (println (count-nodes &prog))    ; 9
+    0))

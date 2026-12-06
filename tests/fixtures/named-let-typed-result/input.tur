@@ -1,0 +1,22 @@
+;; A named let's result takes the enclosing expected type or the type of
+;; its tail variable: a float or struct result works with or without
+;; annotated bindings (it used to be typed int, "then=float else=int").
+;; Same answers under --interpret.
+(defstruct P [x : int y : int])
+(defn fl [n : int] : float
+  (let loop [x : float 7.1 i : int 0]
+    (if (= i n) x (loop (* x 2.0) (+ i 1)))))
+(defn sp [n : int] : P
+  (let loop [p : P (P 1 2) i : int 0]
+    (if (= i n) p (loop (P (+ (.x p) (.y p)) (.y p)) (+ i 1)))))
+(defn sp2 [n : int] : P
+  (let loop [p (P 3 4) i 0]
+    (if (= i n) p (loop (P (.y p) (.x p)) (+ i 1)))))
+(defn main [] : int
+  (println (fl 2))
+  (println (.x (sp 3)))
+  (println (.x (sp2 3)))
+  (let [h (let loop [x 1.25 i 0]
+            (if (= i 2) x (loop (* x 2.0) (+ i 1))))]
+    (println h))
+  0)

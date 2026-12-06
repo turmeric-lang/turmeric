@@ -402,6 +402,40 @@ let loop [xs : int n :int 0]
     loop(cons-tail(xs) {n + 1})
 ```
 
+An unannotated binding takes the type of its initial value, so a float, a
+struct, a `cstr` or a `bool` loop variable needs no annotation. The loop's
+result takes the type the context expects, or else the type of a loop variable
+or literal in tail position. Both used to default to int
+([named-let-unannotated-binding-typed-int](https://github.com/turmeric-lang/turmeric/blob/main/docs/archive/named-let-unannotated-binding-typed-int.md),
+resolved 2026-12-06).
+
+```turmeric
+(defstruct P [x : int y : int])
+
+(defn grow [n : int] : float
+  (let loop [x 7.1 i 0]
+    (if (= i n) x (loop (* x 2.0) (+ i 1)))))
+
+(defn swap-n [n : int] : P
+  (let loop [p (P 3 4) i 0]
+    (if (= i n) p (loop (P (.y p) (.x p)) (+ i 1)))))
+```
+```sweet-exp
+defstruct P [x : int y : int]
+
+defn grow [n : int] : float
+  let loop [x 7.1 i 0]
+    if {i = n} x loop({x * 2.0} {i + 1})
+
+defn swap-n [n : int] : P
+  let loop [p P(3 4) i 0]
+    if {i = n} p loop(P(.y(p) .x(p)) {i + 1})
+```
+
+An initial value whose type is still open -- `(map-new)` is `(Map K V)`,
+`(vec-new)` is `(Vec A)` -- cannot type its binding. Annotate it with concrete
+element types, `[m : (Map int int) (map-new) i 0]`.
+
 ---
 
 ## Choosing the right form

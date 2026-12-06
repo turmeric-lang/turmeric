@@ -1,0 +1,9 @@
+;; A named let's loop variable whose initial value's type is still open --
+;; (map-new) is (Map K V) -- cannot be typed from it.  It keeps the int
+;; default, and the failure says to annotate it with concrete element types.
+(defn count-up [n : int] : int
+  (let loop [m (map-new) i 0]
+    (if (= i n) (map-count m) (loop (map-assoc m i i) (+ i 1)))))
+(defn main [] : int
+  (println (count-up 5))
+  0)

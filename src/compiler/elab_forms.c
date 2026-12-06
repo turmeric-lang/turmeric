@@ -142,6 +142,19 @@ bool localowned_scalar_kind(TypeKind k) {
  * may carry one out only when `scalar_result`, and the inits bound after it,
  * each of whose values lives on in its binding unless that is a non-pointer
  * scalar. */
+/* Is `init` a borrow `(& x)` / `(&mut x)` whose place is rooted at `lb`
+ * (`x` is `lb` or a field path of it)? */
+static bool localowned_init_borrows(const Expr *init, const Binding *lb) {
+    while (init && init->kind == EX_ASCRIBE) init = init->as.ascribe_.inner;
+    if (!init || (init->kind != EX_BORROW_IMMUT && init->kind != EX_BORROW_MUT))
+        return false;
+    const Expr *x = init->kind == EX_BORROW_IMMUT ? init->as.borrow_immut_.expr
+                                                  : init->as.borrow_mut_.expr;
+    while (x && (x->kind == EX_ASCRIBE || x->kind == EX_GET_FIELD))
+        x = x->kind == EX_ASCRIBE ? x->as.ascribe_.inner : x->as.get_field_.struct_expr;
+    return x && x->kind == EX_VAR && x->as.var.binding == lb;
+}
+
 bool localowned_scope_confined(const Binding *lb, const Expr *body,
                                bool scalar_result, const LetBinding *later,
                                uint32_t n_later) {
@@ -151,6 +164,22 @@ bool localowned_scope_confined(const Binding *lb, const Expr *body,
         const Binding *jb = later[j].binding;
         bool jscalar = jb && localowned_scalar_kind(jb->type.kind);
         if (localowned_binding_is_confined(init, lb, jscalar)) continue;
+        /* borrowed-recursive-local-never-dropped: `(let [p .. r (& p)] ..)`
+         * -- the borrow points into p's storage, so it is confined when r
+         * itself is: every later init and the body keep nothing r reaches
+         * (the same walk, rooted at r, where `(f r)` asks f's borrow mask). */
+        if (jb && (jb->type.kind == TY_REF_IMMUT || jb->type.kind == TY_REF_MUT) &&
+            localowned_init_borrows(init, lb)) {
+            bool ok = true;
+            for (uint32_t k = j + 1; k < n_later && ok; k++) {
+                const Binding *kb = later[k].binding;
+                ok = !later[k].init ||
+                     localowned_binding_is_confined(later[k].init, jb,
+                                                    kb && localowned_scalar_kind(kb->type.kind));
+            }
+            if (ok && localowned_binding_is_confined(body, jb, scalar_result)) continue;
+            return false;
+        }
         /* A lambda capturing the local that stays in the scope: its body
          * keeps nothing of the spine and every later use of it is a call. */
         const Expr *rest[64];
@@ -7060,6 +7089,16 @@ Expr *elab_letrec(Elab *e, const Form *call) {
                      * must not count its ^fat marker as a parameter slot. */
                     TypeKind *arg_kinds = NULL;
                     uint32_t arity = fwd_decl_scan_params(e->arena, params_f, &arg_kinds);
+                    /* named-let-unannotated-binding-typed-int: a named let's
+                     * loop (the one member) takes its unannotated parameters'
+                     * types from its initial values, so its own self call sees
+                     * them too -- not the int placeholder (`(loop (* x 2.0))`
+                     * on a float `x` was refused as mixed-width). */
+                    const Type *const *nlt =
+                        (n_entries == 1 && e->nl_n_param_types == arity) ? e->nl_param_types : NULL;
+                    if (nlt && arg_kinds)
+                        for (uint32_t pi = 0; pi < arity; pi++)
+                            if (nlt[pi]) arg_kinds[pi] = nlt[pi]->kind;
                     /* Peek at the return-type keyword at index 2 (fn [params] :ret body).
                      *
                      * r7rs-lang-plan R6 (docs/archive/r7rs-compiled-dynamic-shapes.md
@@ -7124,7 +7163,31 @@ Expr *elab_letrec(Elab *e, const Form *call) {
                             else if (rl == 3 && memcmp(rn, "any",     3) == 0) ret_kind = TY_ANY;
                         }
                     }
+                    /* named-let-unannotated-binding-typed-int: the loop's
+                     * result, from the expected type at the named let. */
+                    const Type *nlr = (n_entries == 1) ? e->nl_ret_type : NULL;
+                    e->nl_ret_type = NULL;
+                    bool nlr_scalar = nlr && nlr->kind != TY_ADT && nlr->kind != TY_APP;
+                    if (nlr_scalar && ret_kind == TY_INT && init_f->as.list.len >= 3)
+                        ret_kind = nlr->kind;
                     placeholder = type_fn(arg_kinds, (uint8_t)arity, ret_kind);
+                    if (nlr && !nlr_scalar) {
+                        placeholder.as.fn.result_kind      = nlr->kind;
+                        placeholder.as.fn.result_full_type = (Type *)nlr;
+                    }
+                    if (nlt) {
+                        Type **aft = NULL;
+                        for (uint32_t pi = 0; pi < arity; pi++) {
+                            if (!nlt[pi] || (nlt[pi]->kind != TY_ADT && nlt[pi]->kind != TY_APP))
+                                continue;
+                            if (!aft) {
+                                aft = (Type **)arena_alloc(e->arena, arity * sizeof(Type *));
+                                memset(aft, 0, arity * sizeof(Type *));
+                            }
+                            aft[pi] = (Type *)nlt[pi];
+                        }
+                        if (aft) placeholder.as.fn.arg_full_types = aft;
+                    }
                     /* r7rs-lang-plan R7: a variadic lambda's rest shape. */
                     fwd_decl_apply_variadic(e, e->arena, &placeholder, params_f);
                     /* forward-call-with-rc-argument-rejected */
@@ -7334,6 +7397,137 @@ Expr *elab_letrec(Elab *e, const Form *call) {
     return out;
 }
 
+/* named-let-unannotated-binding-typed-int: can an unannotated loop parameter
+ * take type `t` from its initial value?  A closed float/cstr/bool or a nominal
+ * type: an int keeps the carrier default it always had, and a type still open
+ * (`(map-new)` : (Map K V)) or a function value is left to it too. */
+static bool nl_type_closed(const Type *t, int d) {
+    if (!t || d > 16) return false;
+    switch (t->kind) {
+        case TY_TYVAR: return false;
+        case TY_APP:
+            return nl_type_closed(t->as.app.fn, d + 1) &&
+                   nl_type_closed(t->as.app.arg, d + 1);
+        case TY_ADT:    return t->as.adt_.def != NULL;
+        case TY_STRUCT: return false;   /* a def-less placeholder */
+        default:        return true;
+    }
+}
+
+/* Does `t` name the type variable spelled `nm`? */
+static bool nl_has_tyvar(const Type *t, const char *nm, size_t n, int d) {
+    if (!t || d > 16) return false;
+    if (t->kind == TY_TYVAR)
+        return t->as.tyvar_.name && strlen(t->as.tyvar_.name) == n &&
+               memcmp(t->as.tyvar_.name, nm, n) == 0;
+    if (t->kind == TY_APP)
+        return nl_has_tyvar(t->as.app.fn, nm, n, d + 1) ||
+               nl_has_tyvar(t->as.app.arg, nm, n, d + 1);
+    return false;
+}
+
+/* `printed` (an open type as type_print wrote it) with every word that names
+ * one of its type variables replaced by `int` -- the annotation example the
+ * open-init help shows: (Map K V) -> (Map int int). */
+static void nl_example_type(Buf *out, const char *printed, const Type *t) {
+    const char *p = printed;
+    while (*p) {
+        if (isalpha((unsigned char)*p) || *p == '_') {
+            const char *w = p;
+            while (isalnum((unsigned char)*p) || *p == '_' || *p == '-') p++;
+            size_t n = (size_t)(p - w);
+            if (nl_has_tyvar(t, w, n, 0)) buf_puts(out, "int");
+            else buf_write(out, w, n);
+        } else {
+            buf_putc(out, *p++);
+        }
+    }
+}
+
+static const Type *nl_init_param_type(Elab *e, const Type *t) {
+    if (!t) return NULL;
+    switch (t->kind) {
+        case TY_FLOAT: case TY_FLOAT32: case TY_CSTR: case TY_BOOL:
+        case TY_ADT: case TY_APP:
+            break;
+        default:
+            return NULL;
+    }
+    if (!nl_type_closed(t, 0)) return NULL;
+    Type *c = (Type *)arena_alloc(e->arena, sizeof(Type));
+    *c = *t;
+    return c;
+}
+
+/* The type a named let's loop returns, read off one of its non-recursive
+ * tail positions: a loop variable whose type is known (from its initial value
+ * or a keyword annotation) or a literal.  NULL when none says -- the int
+ * placeholder then stands, as it always did.  Only `if` and `do` are
+ * descended: a `let` or `match` could rebind a loop variable's name. */
+static const Type *nl_peek_result(Elab *e, const Form *f, const Symbol *loop_sym,
+                                  Form *const *names, const Type *const *types,
+                                  uint32_t n, int d) {
+    if (!f || d > 32) return NULL;
+    switch (f->tag) {
+        case F_FLOAT: { Type t = TYPE_FLOAT; return nl_init_param_type(e, &t); }
+        case F_STR:   { Type t = TYPE_CSTR;  return nl_init_param_type(e, &t); }
+        case F_BOOL:  { Type t = TYPE_BOOL;  return nl_init_param_type(e, &t); }
+        case F_SYM:
+            for (uint32_t i = 0; i < n; i++)
+                if (names[i] && names[i]->as.sym == f->as.sym) return types[i];
+            return NULL;
+        case F_LIST: {
+            if (f->as.list.len < 2) return NULL;
+            const Form *h = f->as.list.items[0];
+            if (h->tag != F_SYM || h->as.sym == loop_sym) return NULL;
+            if (h->as.sym == e->sym_if && f->as.list.len >= 3) {
+                for (uint32_t k = 2; k < f->as.list.len && k < 4; k++) {
+                    const Type *t = nl_peek_result(e, f->as.list.items[k], loop_sym,
+                                                   names, types, n, d + 1);
+                    if (t) return t;
+                }
+                return NULL;
+            }
+            if (h->as.sym == e->sym_do)
+                return nl_peek_result(e, f->as.list.items[f->as.list.len - 1], loop_sym,
+                                      names, types, n, d + 1);
+            return NULL;
+        }
+        default:
+            return NULL;
+    }
+}
+
+/* Put the elaborated initial value `x` where the call `(loop ...)` reads the
+ * placeholder `tb` (the call was elaborated over the placeholder so the value
+ * is elaborated once, outside the loop's scope). */
+static bool nl_splice(Expr **slot, const Binding *tb, Expr *x, int d) {
+    Expr *y = slot ? *slot : NULL;
+    if (!y || d > 64) return false;
+    switch (y->kind) {
+        case EX_VAR:
+            if (y->as.var.binding != tb) return false;
+            *slot = x;
+            return true;
+        case EX_CALL:
+            for (uint32_t i = 0; i < y->as.call_.n_args; i++)
+                if (nl_splice(&y->as.call_.args[i], tb, x, d + 1)) return true;
+            return false;
+        case EX_ASCRIBE:
+            return nl_splice(&y->as.ascribe_.inner, tb, x, d + 1);
+        case EX_DO:
+            for (uint32_t i = 0; i < y->as.do_.n; i++)
+                if (nl_splice(&y->as.do_.items[i], tb, x, d + 1)) return true;
+            return false;
+        case EX_LET: case EX_LETREC:
+            for (uint32_t i = 0; i < y->as.let_.n; i++)
+                if (nl_splice(&y->as.let_.bindings[i].init, tb, x, d + 1)) return true;
+            return nl_splice(&y->as.let_.body, tb, x, d + 1);
+        default:
+            return false;
+    }
+}
+
 /* elab_named_let -- (let name [p1 v1 p2 v2 ...] body...)
  *
  * Desugars to:
@@ -7341,7 +7535,14 @@ Expr *elab_letrec(Elab *e, const Form *call) {
  *     (name v1 v2 ...))
  *
  * Type annotations carry through verbatim: [n :int 10 ...] becomes (fn [n :int] ...).
- */
+ *
+ * named-let-unannotated-binding-typed-int: an UNannotated binding takes its
+ * initial value's type, as a `let` binding does -- `[x 7.1]` is a float,
+ * `[p (P 1 2)]` a P -- where it used to be the int carrier every unannotated
+ * lambda parameter gets, which refused the body's first float or field use.
+ * A non-literal initial value is elaborated first, in the enclosing scope (so
+ * it cannot see the loop's own name, as in Scheme), and spliced into the
+ * call; its type reaches the lambda through Elab.nl_param_types. */
 Expr *elab_named_let(Elab *e, const Form *call) {
     /* call: (let <sym> [p1 v1 ...] body...) */
     Form *loop_name_f = call->as.list.items[1]; /* F_SYM checked by caller */
@@ -7363,6 +7564,9 @@ Expr *elab_named_let(Elab *e, const Form *call) {
     uint32_t blen = bvec->as.list.len;
     Form **fn_param_items = (Form **)arena_alloc(a, blen * sizeof(Form *));
     Form **init_items     = (Form **)arena_alloc(a, blen * sizeof(Form *));
+    bool  *annotated      = (bool *)arena_alloc(a, blen * sizeof(bool));
+    Form **bind_names     = (Form **)arena_alloc(a, blen * sizeof(Form *));
+    Form **bind_anns      = (Form **)arena_alloc(a, blen * sizeof(Form *));
     uint32_t n_params = 0, n_inits = 0;
 
     uint32_t bi = 0;
@@ -7375,12 +7579,17 @@ Expr *elab_named_let(Elab *e, const Form *call) {
         }
         fn_param_items[n_params++] = cur;  /* the param name */
         bi++;
+        annotated[n_inits] = false;
+        bind_names[n_inits] = cur;
+        bind_anns[n_inits]  = NULL;
         /* Optional :type annotation -- accept both fused `:type` (F_KEYWORD)
          * and spaced `: type` (F_TYPE_ANN); fn elaboration handles both. */
         if (bi < blen &&
             (bvec->as.list.items[bi]->tag == F_KEYWORD ||
              bvec->as.list.items[bi]->tag == F_TYPE_ANN)) {
+            bind_anns[n_inits] = bvec->as.list.items[bi];
             fn_param_items[n_params++] = bvec->as.list.items[bi++];
+            annotated[n_inits] = true;
         }
         /* Mandatory initializer */
         if (bi >= blen) {
@@ -7407,6 +7616,72 @@ Expr *elab_named_let(Elab *e, const Form *call) {
     lr_bvec_arr[1] = fn_form;
     Form *lr_bvec = form_vec(a, sp, lr_bvec_arr, 2);
 
+    /* named-let-unannotated-binding-typed-int: type each unannotated binding
+     * from its initial value.  A symbol names a binding whose type is read
+     * as is; a literal or a form is elaborated here, once, in the enclosing
+     * scope, and a placeholder local stands in for it in the call below until
+     * the value is spliced back.  An int literal needs neither (the carrier
+     * default IS its type), and neither does a Saffron file, whose
+     * unannotated parameters are `any`. */
+    const Type **nl_types = NULL;
+    const Type **nl_open = NULL;   /* an initial value whose type is open */
+    Expr     **nl_pre = NULL;
+    Binding  **nl_tmp = NULL;
+    uint32_t   n_pre = 0;
+    Scope      nl_scope;
+    bool       nl_scope_on = false;
+    if (saffron_default_param_kind(sp) == TY_INT) {
+        for (uint32_t i = 0; i < n_inits; i++) {
+            if (annotated[i]) continue;
+            Form *init = init_items[i];
+            const Type *it = NULL;
+            if (init->tag == F_INT || init->tag == F_NIL || init->tag == F_KEYWORD ||
+                init->tag == F_CBLOCK)
+                continue;
+            if (init->tag == F_SYM) {
+                if (init->as.sym == loop_sym) continue;
+                Binding *vb = scope_lookup(e->scope, init->as.sym);
+                if (vb) it = nl_init_param_type(e, &vb->type);
+            } else {
+                Expr *x = elab_form(e, init);
+                if (!x) {
+                    if (nl_scope_on) { e->scope = nl_scope.parent; scope_free(&nl_scope); }
+                    return NULL;
+                }
+                if (!nl_scope_on) {
+                    scope_init(&nl_scope, e->scope);
+                    nl_scope_on = true;
+                    nl_pre = (Expr **)arena_alloc(a, n_inits * sizeof(Expr *));
+                    nl_tmp = (Binding **)arena_alloc(a, n_inits * sizeof(Binding *));
+                }
+                char nm[48];
+                snprintf(nm, sizeof nm, "__nl_init_%u", e->nl_init_counter++);
+                Binding *tb = binding_new(e, intern_cstr(e->st, nm), x->type,
+                                          false, false, init->span);
+                scope_add(&nl_scope, tb);
+                nl_pre[n_pre] = x;
+                nl_tmp[n_pre] = tb;
+                n_pre++;
+                init_items[i] = form_sym(a, init->span, tb->name);
+                it = nl_init_param_type(e, &x->type);
+                if (!it && x->type.kind == TY_APP && !nl_type_closed(&x->type, 0)) {
+                    if (!nl_open) {
+                        nl_open = (const Type **)arena_alloc(a, n_inits * sizeof(Type *));
+                        memset(nl_open, 0, n_inits * sizeof(Type *));
+                    }
+                    nl_open[i] = &x->type;
+                }
+            }
+            if (it) {
+                if (!nl_types) {
+                    nl_types = (const Type **)arena_alloc(a, n_inits * sizeof(Type *));
+                    memset(nl_types, 0, n_inits * sizeof(Type *));
+                }
+                nl_types[i] = it;
+            }
+        }
+    }
+
     /* Build call form (loop_sym init_items...) */
     uint32_t call_len = 1 + n_inits;
     Form **call_items_arr = (Form **)arena_alloc(a, call_len * sizeof(Form *));
@@ -7421,7 +7696,90 @@ Expr *elab_named_let(Elab *e, const Form *call) {
     lr_arr[2] = call_form;
     Form *letrec_form = form_list(a, sp, lr_arr, 3);
 
-    return elab_form(e, letrec_form);
+    if (nl_scope_on) e->scope = &nl_scope;
+    if (nl_types) {
+        e->nl_param_types = nl_types;
+        e->nl_n_param_types = n_inits;
+    }
+    /* The loop has no return annotation of its own; the expected type at the
+     * named let, when there is one, is its result.  Without it a loop whose
+     * value is a float or a struct was refused (`then=float else=int`):
+     * its self call was typed by the int placeholder. */
+    if (saffron_default_param_kind(sp) == TY_INT) {
+        if (e->expected_type)
+            e->nl_ret_type = nl_init_param_type(e, e->expected_type);
+        if (!e->nl_ret_type && body_count >= 1) {
+            /* A loop variable's type: from its initial value, or from a
+             * primitive keyword annotation (`[x : float 7.1]`). */
+            const Type **vt = (const Type **)arena_alloc(a, (n_inits + 1) * sizeof(Type *));
+            for (uint32_t i = 0; i < n_inits; i++) {
+                vt[i] = nl_types ? nl_types[i] : NULL;
+                const Form *an = bind_anns[i];
+                if (an && an->tag == F_TYPE_ANN && an->as.list.len == 1)
+                    an = an->as.list.items[0];
+                if (!vt[i] && an && (an->tag == F_KEYWORD || an->tag == F_SYM)) {
+                    const char *kn = an->as.sym->name;
+                    Type kt = TYPE_INT;
+                    bool ok = true;
+                    if      (strcmp(kn, "float") == 0 || strcmp(kn, "float64") == 0) kt = TYPE_FLOAT;
+                    else if (strcmp(kn, "cstr") == 0) kt = TYPE_CSTR;
+                    else if (strcmp(kn, "bool") == 0) kt = TYPE_BOOL;
+                    else ok = false;
+                    if (ok) vt[i] = nl_init_param_type(e, &kt);
+                }
+            }
+            e->nl_ret_type = nl_peek_result(e, call->as.list.items[call->as.list.len - 1],
+                                            loop_sym, bind_names, vt, n_inits, 0);
+        }
+    }
+    Expr *out = elab_form(e, letrec_form);
+    e->nl_param_types = NULL;
+    e->nl_n_param_types = 0;
+    e->nl_ret_type = NULL;
+    if (nl_scope_on) {
+        e->scope = nl_scope.parent;
+        scope_free(&nl_scope);
+    }
+    /* A loop variable whose initial value's type is still open --
+     * `[m (map-new)]`, (Map K V) -- cannot be typed from it and keeps the int
+     * default; when the loop then fails, say what to write. */
+    if (!out && nl_open) {
+        for (uint32_t i = 0; i < n_inits; i++) {
+            if (!nl_open[i]) continue;
+            Buf tb; buf_init(&tb);
+            type_print(&tb, *nl_open[i]);
+            Buf ex; buf_init(&ex);
+            nl_example_type(&ex, tb.data ? tb.data : "", nl_open[i]);
+            diag_emit(DIAG_HELP, bind_names[i]->span,
+                      "loop variable '%s' is typed int: its initial value's type %s "
+                      "is still open; annotate it with concrete element types, "
+                      "e.g. `%s : %s` (a type variable there does not pin it)",
+                      bind_names[i]->as.sym->name, tb.data ? tb.data : "?",
+                      bind_names[i]->as.sym->name, ex.data ? ex.data : "?");
+            buf_free(&ex);
+            buf_free(&tb);
+        }
+    }
+    if (!out || n_pre == 0) return out;
+
+    /* Splice each pre-elaborated value into the call; one the call did not
+     * keep where the walk can see it is bound by a `let` around the loop
+     * instead, so the placeholder is never left unbound. */
+    LetBinding *rest = NULL;
+    uint32_t n_rest = 0;
+    for (uint32_t k = 0; k < n_pre; k++) {
+        if (nl_splice(&out, nl_tmp[k], nl_pre[k], 0)) continue;
+        if (!rest) rest = (LetBinding *)arena_alloc(a, n_pre * sizeof(LetBinding));
+        rest[n_rest].binding = nl_tmp[k];
+        rest[n_rest].init    = nl_pre[k];
+        n_rest++;
+    }
+    if (n_rest == 0) return out;
+    Expr *wrap = expr_new(a, EX_LET, out->type, sp);
+    wrap->as.let_.bindings = rest;
+    wrap->as.let_.n        = n_rest;
+    wrap->as.let_.body     = out;
+    return wrap;
 }
 
 /* TY3: recognize a flow-narrowing guard in an `if` condition Form.

@@ -29718,3 +29718,277 @@ Expr *elab_owned_hoist_fresh_args(Elab *e, Expr *call) {
     let->as.let_.body = body;
     return let;
 }
+
+/* self-tail-call-fresh-container-leaks: can a value of `t` hold a container
+ * (or anything that points at one)?  True only for what provably cannot: a
+ * scalar or string, a borrow of such a thing, and a non-opaque by-value ADT
+ * whose every field is one (its own recursion included).  A function, a type
+ * variable, a container, `any` -- may. */
+bool effect_row_is_empty(struct EffectRow *row);
+static bool ov_tco_cannot_hold(const Type *t, const AdtDef *self, int depth) {
+    if (!t || depth > 8) return false;
+    if (ov_scalar_kind(t->kind) || t->kind == TY_SYM) return true;
+    if (t->kind == TY_REF_IMMUT || t->kind == TY_REF_MUT) {
+        const Type *tf = t->as.ref_borrow.target_full;
+        return tf ? ov_tco_cannot_hold(tf, self, depth + 1)
+                  : ov_scalar_kind(t->as.ref_borrow.target);
+    }
+    if (t->kind == TY_APP) return ov_owns_nothing(*t, 0);
+    if (t->kind != TY_ADT || !t->as.adt_.def) return false;
+    const AdtDef *def = t->as.adt_.def;
+    if (def == self) return true;
+    if (def->is_heap || def->is_opaque) return false;
+    for (uint32_t ci = 0; ci < def->n_ctors; ci++) {
+        const CtorDef *c = def->ctors[ci];
+        if (!c) return false;
+        for (uint32_t fi = 0; fi < c->n_fields; fi++) {
+            const CtorField *f = &c->fields[fi];
+            if (f->full_type) {
+                if (!ov_tco_cannot_hold(f->full_type, def, depth + 1)) return false;
+            } else if (!ov_scalar_kind(f->kind)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+typedef struct {
+    Elab *e;
+    const Binding *b;
+    Binding *const *params;
+    uint32_t n;
+    uint32_t cand;   /* the parameters that may be loop-owned */
+    uint32_t mask;   /* ...that some self tail call hands a fresh container */
+    uint32_t nhoist; /* self calls whose fresh arguments are freed after them */
+} OvTcoScan;
+
+static bool ov_tco_set_visit(const Expr *x, void *ud) {
+    OvTcoScan *s = (OvTcoScan *)ud;
+    if (!x) return false;
+    if (x->kind == EX_SET)
+        for (uint32_t i = 0; i < s->n && i < 32; i++)
+            if (x->as.set_.target == s->params[i]) s->cand &= ~(1u << i);
+    cps_visit_children(x, ov_tco_set_visit, ud);
+    return false;
+}
+
+/* tco_arg_borrows_frame (emit_fns.c), word for word: a self call handing on
+ * a borrow into this activation is never made a back edge. */
+static bool ov_tco_arg_borrows_frame(const Expr *a) {
+    while (a && a->kind == EX_ASCRIBE) a = a->as.ascribe_.inner;
+    if (!a) return false;
+    if (a->kind == EX_BORROW_IMMUT || a->kind == EX_BORROW_MUT) {
+        const Expr *in = a->kind == EX_BORROW_IMMUT ? a->as.borrow_immut_.expr
+                                                    : a->as.borrow_mut_.expr;
+        for (int d = 0; in && d < 16; d++) {
+            if (in->kind == EX_ASCRIBE) in = in->as.ascribe_.inner;
+            else if (in->kind == EX_GET_FIELD) in = in->as.get_field_.struct_expr;
+            else break;
+        }
+        return !(in && in->kind == EX_VAR && in->as.var.binding &&
+                 in->as.var.binding->is_global);
+    }
+    if (a->type.kind == TY_REF_IMMUT || a->type.kind == TY_REF_MUT)
+        return !(a->kind == EX_VAR && a->as.var.binding &&
+                 (a->as.var.binding->is_param || a->as.var.binding->is_global));
+    return false;
+}
+
+/* `(let [__ov_arg_N A ...] (do CALL DROPS))` in the call's slot: the fresh
+ * arguments `fresh` (bits) bound ahead of the call and freed after it, as
+ * elab_owned_hoist_fresh_args frees a non-self call's. */
+static void ov_tco_hoist(OvTcoScan *s, Expr **slot, uint32_t fresh) {
+    Elab *e = s->e;
+    Expr *call = *slot;
+    Span sp = call->span;
+    uint32_t nh = (uint32_t)__builtin_popcount(fresh);
+    LetBinding *lbs = (LetBinding *)arena_alloc(e->arena, nh * sizeof(LetBinding));
+    memset(lbs, 0, nh * sizeof(LetBinding));
+    uint32_t cap = nh * 4;
+    Expr **drops = (Expr **)arena_alloc(e->arena, cap * sizeof(Expr *));
+    uint32_t nl = 0, nd = 0;
+    Scope tmp;
+    scope_init(&tmp, e->scope);
+    for (uint32_t i = 0; i < call->as.call_.n_args && i < 32; i++) {
+        if (!(fresh & (1u << i))) continue;
+        Expr *a = call->as.call_.args[i];
+        char nm[40];
+        snprintf(nm, sizeof nm, "__ov_arg_%u", elab_fresh_id(e));
+        Binding *tb = binding_new(e, intern_cstr(e->st, nm), a->type, false, false, sp);
+        lbs[nl].binding = tb;
+        lbs[nl].init = a;
+        nl++;
+        Expr *v = expr_new(e->arena, EX_VAR, a->type, sp);
+        v->as.var.binding = tb;
+        call->as.call_.args[i] = v;
+        scope_add(&tmp, tb);
+    }
+    Scope *saved = e->scope;
+    e->scope = &tmp;
+    for (uint32_t j = 0; j < nl; j++)
+        nd += ov_bound_value_drops(e, lbs[j].binding, lbs[j].init, false, drops + nd,
+                                   cap - nd, sp);
+    e->scope = saved;
+    scope_free(&tmp);
+    Expr *body = expr_new(e->arena, EX_DO, call->type, sp);
+    body->as.do_.n = 1 + nd;
+    body->as.do_.items = (Expr **)arena_alloc(e->arena, (1 + nd) * sizeof(Expr *));
+    body->as.do_.items[0] = call;
+    for (uint32_t j = 0; j < nd; j++) body->as.do_.items[1 + j] = drops[j];
+    Expr *let = expr_new(e->arena, EX_LET, call->type, sp);
+    let->as.let_.bindings = lbs;
+    let->as.let_.n = nl;
+    let->as.let_.body = body;
+    *slot = let;
+    s->nhoist++;
+}
+
+/* The walk visits the node kinds stamp_self_call_sum_drops does, with the
+ * tail position tco_mark lowers to a back edge; another kind is not entered
+ * (a self call under it keeps the status-quo leak). */
+static void ov_tco_walk(OvTcoScan *s, Expr **slot, bool tail) {
+    Expr *x = slot ? *slot : NULL;
+    if (!x) return;
+    switch (x->kind) {
+        case EX_CALL: {
+            for (uint32_t i = 0; i < x->as.call_.n_args; i++)
+                ov_tco_walk(s, &x->as.call_.args[i], false);
+            if (x->as.call_.fn_expr || x->as.call_.ctor || x->as.call_.fn_binding != s->b ||
+                x->as.call_.n_args != s->n)
+                return;
+            uint32_t fresh = 0;
+            for (uint32_t i = 0; i < s->n && i < 32; i++) {
+                if (!(s->cand & (1u << i))) continue;
+                const Expr *a = ov_peel(x->as.call_.args[i]);
+                if (!a || a->kind == EX_VAR || !ov_fresh(a, 0)) continue;
+                fresh |= 1u << i;
+            }
+            if (!fresh) return;
+            /* A self call tco_mark never makes a back edge -- not in tail
+             * position, or handing on a borrow into this activation -- frees
+             * the containers after it. */
+            bool frame = false;
+            for (uint32_t i = 0; i < x->as.call_.n_args && !frame; i++)
+                frame = ov_tco_arg_borrows_frame(x->as.call_.args[i]);
+            if ((!tail || frame) && !x->as.call_.wants_tailcall) {
+                ov_tco_hoist(s, slot, fresh);
+                return;
+            }
+            /* A back edge frees the old container once every argument is
+             * read, so no other argument may hold it. */
+            for (uint32_t i = 0; i < s->n && i < 32; i++) {
+                if (!(fresh & (1u << i))) continue;
+                bool alone = true;
+                for (uint32_t j = 0; j < s->n && alone; j++)
+                    if (j != i && !ov_tco_cannot_hold(&x->as.call_.args[j]->type, NULL, 0))
+                        alone = false;
+                if (!alone) continue;
+                x->as.call_.args[i]->owned_tco_fresh = true;
+                s->mask |= 1u << i;
+            }
+            return;
+        }
+        case EX_BUILTIN:
+            for (uint32_t i = 0; i < x->as.builtin.n; i++)
+                ov_tco_walk(s, &x->as.builtin.args[i], false);
+            return;
+        case EX_LET:
+        case EX_LETREC:
+            for (uint32_t i = 0; i < x->as.let_.n; i++)
+                ov_tco_walk(s, &x->as.let_.bindings[i].init, false);
+            ov_tco_walk(s, &x->as.let_.body, tail);
+            return;
+        case EX_IF:
+            ov_tco_walk(s, &x->as.if_.cond, false);
+            ov_tco_walk(s, &x->as.if_.then_, tail);
+            ov_tco_walk(s, &x->as.if_.else_or_null, tail);
+            return;
+        case EX_DO:
+            for (uint32_t i = 0; i < x->as.do_.n; i++)
+                ov_tco_walk(s, &x->as.do_.items[i], tail && i + 1 == x->as.do_.n);
+            return;
+        case EX_MATCH:
+            ov_tco_walk(s, &x->as.match_.scrutinee, false);
+            for (uint32_t i = 0; i < x->as.match_.n_arms; i++) {
+                ov_tco_walk(s, &x->as.match_.arms[i].guard, false);
+                ov_tco_walk(s, &x->as.match_.arms[i].body, tail);
+            }
+            return;
+        case EX_ASCRIBE: ov_tco_walk(s, &x->as.ascribe_.inner, tail); return;
+        case EX_RETURN:  ov_tco_walk(s, &x->as.return_.value, true); return;
+        case EX_GET_FIELD: ov_tco_walk(s, &x->as.get_field_.struct_expr, false); return;
+        default:
+            return;
+    }
+}
+
+/* self-tail-call-fresh-container-leaks: a fresh container handed to a self
+ * call is freed after the call by the argument hoist
+ * (elab_owned_hoist_fresh_args) -- but not a self call: the callee's facts
+ * are this body's, not final while it is elaborated.  And a self TAIL call
+ * has no "after": tco_mark lowers it to a back edge.  So `(rec (map-assoc m
+ * k v) (- n 1))` leaked a map every turn.  Now that the masks are final,
+ * mark each self call's fresh argument to a container parameter the body
+ * lends (elements owning nothing, the parameter never `set!`, the result
+ * owning nothing, and no other argument able to hold the container), and
+ * give the parameter its drop: the back edge frees the old container a fresh
+ * one replaces, once the loop owns it (the first turn's is the caller's),
+ * and every return frees the last (tco_owned_params, emit_fns.c). */
+void elab_owned_stamp_self_tail_drops(Elab *e, Binding *b, Binding *const *params,
+                                      uint32_t n_params, Expr *body) {
+    if (!b) return;
+    b->owned_tco_mask = 0;
+    b->owned_tco_drops = NULL;
+    if (!g_opt_owned_containers || g_interpret_mode || !e || !body || !params ||
+        n_params == 0 || n_params > 32 || !ov_fn_infers(b) || b->owned_facts_waiting ||
+        !b->nonretain_inferred || b->type.kind != TY_FN ||
+        !effect_row_is_empty(b->type.as.fn.effect_row) || !ov_owns_nothing(body->type, 0))
+        return;
+    OvTcoScan s = { e, b, params, n_params, 0, 0, 0 };
+    for (uint32_t i = 0; i < n_params; i++) {
+        const Binding *p = params[i];
+        if (!p || p->is_mut || !ov_callee_lends(b, i)) continue;
+        Type val, key;
+        memset(&val, 0, sizeof val);
+        memset(&key, 0, sizeof key);
+        OvKind k = ov_container_kind(&p->type, &val, &key);
+        if (k == OC_NONE || !ov_owns_nothing(val, 0)) continue;
+        if ((k == OC_MAP || k == OC_MUTMAP) && !ov_owns_nothing(key, 0)) continue;
+        OvKind dk;
+        bool cl;
+        if (!ov_drop_eligible(&p->type, &dk, &cl) || cl) continue;
+        s.cand |= 1u << i;
+    }
+    if (!s.cand) return;
+    ov_tco_set_visit(body, &s);
+    if (!s.cand) return;
+    Expr *root = body;
+    ov_tco_walk(&s, &root, true);
+    if (s.nhoist) experiment_warn_if_used("owned-containers");
+    uint32_t mask = s.mask & s.cand;
+    if (!mask) return;
+    Expr **drops = (Expr **)arena_alloc(e->arena, n_params * sizeof(Expr *));
+    memset(drops, 0, n_params * sizeof(Expr *));
+    Scope tmp;
+    scope_init(&tmp, e->scope);
+    for (uint32_t i = 0; i < n_params; i++)
+        if (mask & (1u << i)) scope_add(&tmp, params[i]);
+    Scope *saved = e->scope;
+    e->scope = &tmp;
+    for (uint32_t i = 0; i < n_params; i++) {
+        if (!(mask & (1u << i))) continue;
+        OvKind k;
+        bool cl;
+        (void)ov_drop_eligible(&params[i]->type, &k, &cl);
+        drops[i] = ov_drop_call(e, params[i], NULL, k, cl, ov_elem_desc(&params[i]->type),
+                                ov_mm_boxed_vals(&params[i]->type), body->span);
+        if (!drops[i]) mask &= ~(1u << i);
+    }
+    e->scope = saved;
+    scope_free(&tmp);
+    if (!mask) return;
+    b->owned_tco_mask = mask;
+    b->owned_tco_drops = drops;
+    experiment_warn_if_used("owned-containers");
+}

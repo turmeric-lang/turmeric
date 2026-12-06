@@ -133,6 +133,40 @@ resolved 2026-12-06):
     0))
 ```
 
+A borrow parameter is handed on the same way
+([mut-borrow-param-handed-on-refused](https://github.com/turmeric-lang/turmeric/blob/main/docs/archive/mut-borrow-param-handed-on-refused.md),
+resolved 2026-12-06):
+
+- A `&mut T` passed to a `&T` parameter is reborrowed as `&T` for the call
+  (Rust's `&*r`).
+- A `&mut T` parameter passed to a borrow slot is lent for the call, not
+  moved, so `(bump! r)` twice in one body is fine. The same borrow in two
+  slots of one call, one of them `&mut`, is refused: "cannot borrow `r` as
+  mutable while it is already borrowed".
+- `(& x)` of a local whose container element type is not pinned yet
+  (`^mut ns (vec-new)`) takes the parameter's type, as a by-value argument
+  does.
+
+```turmeric
+(defn rd [a : &Acc] : int (.hits a))
+
+(defn go [r : &mut Acc] : int
+  (do (bump! r)
+      (bump! r)
+      (rd r)))     ; the &mut is reborrowed as &
+
+(defn two [a : &mut Acc b : &Acc] : int (.hits b))
+(defn bad [r : &mut Acc] : int
+  (two r r))       ; error: cannot borrow `r` as mutable while it is already borrowed
+```
+
+A by-value recursive local lent through `&` to a walker that keeps nothing it
+reads through the borrow is freed at the end of its scope, as one lent by
+value is
+([borrowed-recursive-local-never-dropped](https://github.com/turmeric-lang/turmeric/blob/main/docs/archive/borrowed-recursive-local-never-dropped.md)).
+A walker that keeps `@e` -- in a global, in a `let` copy -- leaves the local
+unfreed instead.
+
 ## Move Tracking
 
 A value of a linear type (annotated `^linear`, or `ref<T>` under

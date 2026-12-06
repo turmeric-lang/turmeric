@@ -1,0 +1,29 @@
+;; owned-containers: the self-tail-call rule over Vec, Set and MutableMap
+;; parameters, a non-tail self call (the fresh argument is hoisted and
+;; freed after the call returns), and a deep loop that must keep its
+;; backedge (300000 turns, one live map at a time).  Same answers under
+;; --interpret.
+(defn vr [v : (Vec int) n : int] : int
+  (if (= n 0) (vec-len v)
+    (do (vec-push! v n)
+        (vr (vec-of n n) (- n 1)))))
+(defn sr [s : (Set int) n : int] : int
+  (if (= n 0) (set-count s) (sr (set-add1 s n) (- n 1))))
+(defn mr [m : (MutableMap int int) n : int] : int
+  (if (= n 0) (mutmap-len m)
+    (do (mutmap-set! m n n n)
+        (mr (mutmap-new) (- n 1)))))
+(defn nontail [m : (Map int int) n : int] : int
+  (if (= n 0) 0 (+ (map-count m) (nontail (map-assoc m n n) (- n 1)))))
+(defn deep [m : (Map int int) n : int] : int
+  (if (= n 0) (map-count m) (deep (map-assoc (map-new) n n) (- n 1))))
+(defn main [] : int
+  (println (vr (vec-new) 5))
+  (let [v0 (vec-of 9)]
+    (println (vr v0 3))
+    (println (vec-len v0)))
+  (println (sr (set-new) 6))
+  (println (mr (mutmap-new) 4))
+  (println (nontail (map-new) 5))
+  (println (deep (map-new) 300000))
+  0)

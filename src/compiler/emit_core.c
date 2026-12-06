@@ -1107,6 +1107,18 @@ bool expr_subtree_has_inline_c(const Expr *e) {
             for (uint32_t i = 0; i < e->as.exists_dispatch_.n_args; i++)
                 if (expr_subtree_has_inline_c(e->as.exists_dispatch_.args[i])) return true;
             return false;
+        /* borrowed-recursive-local-never-dropped: a borrow, a deref and a
+         * write through a borrow are an address-of, a load and a store around
+         * their operands.  Left to `default`, every body that so much as read
+         * a `&T` parameter read as "may hide inline C", so no mask was ever
+         * inferred for one -- a recursive walker over `&Ex` never got the bit
+         * that lets its caller free the tree it lent.  The sixth missing arm
+         * here. */
+        case EX_DEREF:        return expr_subtree_has_inline_c(e->as.deref_.expr);
+        case EX_BORROW_IMMUT: return expr_subtree_has_inline_c(e->as.borrow_immut_.expr);
+        case EX_BORROW_MUT:   return expr_subtree_has_inline_c(e->as.borrow_mut_.expr);
+        case EX_SET_DEREF:    return expr_subtree_has_inline_c(e->as.set_deref_.ref)
+                                  || expr_subtree_has_inline_c(e->as.set_deref_.value);
         default:
             /* Unmodeled kind -- conservatively assume it may hide inline-C. */
             return true;
@@ -4917,6 +4929,11 @@ static bool bc_expr_roots_at_b(const Expr *x, const Binding *b) {
             case EX_ASCRIBE:   x = x->as.ascribe_.inner; continue;
             case EX_CAST:      x = x->as.cast_.expr; continue;
             case EX_GET_FIELD: x = x->as.get_field_.struct_expr; continue;
+            /* borrowed-recursive-local-never-dropped: `@r` and `(& x)` reach
+             * the storage of what they read or borrow. */
+            case EX_DEREF:        x = x->as.deref_.expr; continue;
+            case EX_BORROW_IMMUT: x = x->as.borrow_immut_.expr; continue;
+            case EX_BORROW_MUT:   x = x->as.borrow_mut_.expr; continue;
             case EX_VAR:       return bc_is_b(x->as.var.binding, b);
             default:           return false;
         }
@@ -5005,6 +5022,35 @@ static bool box_uses_confined(const Expr *e, const Binding *b, bool confined) {
             if (bc_expr_roots_at_b(e->as.get_field_.struct_expr, b))
                 return !bc_kind_can_alias(e->type.kind) || confined;
             return box_uses_confined(e->as.get_field_.struct_expr, b, true);
+        /* borrowed-recursive-local-never-dropped (strict mode): a deref `@r`
+         * of a borrow rooted at `b` reads b's value -- a shallow copy sharing
+         * b's spine -- so it stands where a bare `b` would; a borrow `(& x)`
+         * rooted at `b` is a pointer into b's storage, kept only where its
+         * position is confined.  An argument borrow is answered at EX_CALL by
+         * the callee's nonretain_ref_param_mask.  A write through a borrow
+         * rooted at `b` (`(set! @r v)`, `(set! (.f @r) v)`) replaces part of
+         * the spine the scope would free, so it is refused. */
+        case EX_DEREF:
+            if (!g_bc_strict_handoff) return bc_unmodelled(e, b);
+            if (bc_expr_roots_at_b(e->as.deref_.expr, b))
+                return !bc_kind_can_alias(e->type.kind) || confined;
+            return box_uses_confined(e->as.deref_.expr, b, /*confined=*/true);
+        case EX_BORROW_IMMUT:
+        case EX_BORROW_MUT: {
+            if (!g_bc_strict_handoff) return bc_unmodelled(e, b);
+            const Expr *op = e->kind == EX_BORROW_IMMUT ? e->as.borrow_immut_.expr
+                                                        : e->as.borrow_mut_.expr;
+            if (bc_expr_roots_at_b(op, b)) return confined;
+            return box_uses_confined(op, b, /*confined=*/true);
+        }
+        case EX_SET_DEREF:
+            if (!g_bc_strict_handoff) return bc_unmodelled(e, b);
+            if (bc_expr_roots_at_b(e->as.set_deref_.ref, b)) return false;
+            return bc_unmodelled(e, b);
+        case EX_SET_FIELD:
+            if (!g_bc_strict_handoff) return bc_unmodelled(e, b);
+            if (bc_expr_roots_at_b(e->as.set_field_.receiver, b)) return false;
+            return bc_unmodelled(e, b);
         case EX_REINTERPRET: return box_uses_confined(e->as.reinterpret_.expr, b, confined);
         case EX_ASCRIBE: return box_uses_confined(e->as.ascribe_.inner, b, confined);
         case EX_CAST:    return box_uses_confined(e->as.cast_.expr, b, confined);
@@ -5147,9 +5193,15 @@ static bool box_uses_confined(const Expr *e, const Binding *b, bool confined) {
                 uint32_t saved_n = g_bc_n_alias;
                 if (aliasing) {
                     const MatchPattern *pt = &e->as.match_.arms[i].pattern;
+                    /* borrowed-recursive-local-never-dropped: a `cstr` binder
+                     * is not one -- the spine drop (emit_adt_glue_field_drops)
+                     * never frees a cstr field, so the string outlives it
+                     * wherever it is kept.  `(Let x v body)` handing `x` to
+                     * `map-assoc` kept the whole tree alive. */
                     for (uint32_t j = 0; j < pt->n_bindings; j++)
                         if (pt->bindings[j] &&
-                            bc_kind_can_alias(pt->bindings[j]->type.kind))
+                            bc_kind_can_alias(pt->bindings[j]->type.kind) &&
+                            pt->bindings[j]->type.kind != TY_CSTR)
                             bc_push_alias(pt->bindings[j]);
                     if (pt->is_var && pt->var_binding)
                         bc_push_alias(pt->var_binding);
@@ -5198,6 +5250,20 @@ static bool box_uses_confined(const Expr *e, const Binding *b, bool confined) {
                         return false;
                     }
                     continue;
+                }
+                /* borrowed-recursive-local-never-dropped: `(let [r (& b)] ...)`
+                 * -- r points into b's storage; track it as an alias, so `(f
+                 * r)` asks f's borrow mask and a bare `r` kept anywhere is
+                 * refused. */
+                if (g_bc_strict_handoff && lb &&
+                    (lb->type.kind == TY_REF_IMMUT || lb->type.kind == TY_REF_MUT)) {
+                    const Expr *pi = init;
+                    while (pi && pi->kind == EX_ASCRIBE) pi = pi->as.ascribe_.inner;
+                    if (pi && (pi->kind == EX_BORROW_IMMUT || pi->kind == EX_BORROW_MUT) &&
+                        bc_expr_roots_at_b(pi, b)) {
+                        bc_push_alias(lb);
+                        continue;
+                    }
                 }
                 if (g_bc_strict_handoff && lb && bc_kind_can_alias(lb->type.kind) &&
                     (g_bc_root_unowned || bc_call_result_aliases_b(init, b))) {
@@ -5250,6 +5316,26 @@ static bool box_uses_confined(const Expr *e, const Binding *b, bool confined) {
             bool sink = box_reader_result_void_sink(nm);
             for (uint32_t i = 0; i < e->as.call_.n_args; i++) {
                 const Expr *a = e->as.call_.args[i];
+                /* borrowed-recursive-local-never-dropped (strict mode): `(f (&
+                 * x))`, or a borrow-typed alias handed on, reaches the callee
+                 * through a `&T` slot -- answered by the callee's
+                 * nonretain_ref_param_mask, as a bare `x` is by its lend
+                 * mask. */
+                bool via_ref = false;
+                if (g_bc_strict_handoff && a) {
+                    const Expr *pa = a;
+                    while (pa && pa->kind == EX_ASCRIBE) pa = pa->as.ascribe_.inner;
+                    if (pa && (pa->kind == EX_BORROW_IMMUT || pa->kind == EX_BORROW_MUT)) {
+                        const Expr *op = pa->kind == EX_BORROW_IMMUT
+                            ? pa->as.borrow_immut_.expr : pa->as.borrow_mut_.expr;
+                        while (op && op->kind == EX_ASCRIBE) op = op->as.ascribe_.inner;
+                        if (op && op->kind == EX_VAR) { a = op; via_ref = true; }
+                    } else if (pa && pa->kind == EX_VAR &&
+                               (pa->type.kind == TY_REF_IMMUT || pa->type.kind == TY_REF_MUT)) {
+                        a = pa;
+                        via_ref = true;
+                    }
+                }
                 /* catch-box-reader-confinement-whitelist: beyond the hardcoded
                  * print family, a USER-DEFINED callee confines this argument
                  * when its body was inferred not to retain that parameter.
@@ -5259,9 +5345,15 @@ static bool box_uses_confined(const Expr *e, const Binding *b, bool confined) {
                  * argument -- this is what lets `res-ok?` -> `ok?` chain. */
                 bool fb_static = fb && call_dispatch_is_static(e);
                 bool arg_sink = sink ||
-                    (fb_static && i < 32 && (fb->nonretain_ptr_param_mask & (1u << i))) ||
+                    (fb_static && i < 32 && !via_ref &&
+                     (fb->nonretain_ptr_param_mask & (1u << i))) ||
                     (g_esc_allow_sum_accessors && fb_static && i < 32 &&
                      (fb->nonretain_sum_param_mask & (1u << i)));
+                if (via_ref && a && a->kind == EX_VAR && bc_is_b(a->as.var.binding, b)) {
+                    if (fb_static && i < 32 && (fb->nonretain_ref_param_mask & (1u << i)))
+                        continue;                  /* read through the borrow, not kept */
+                    return false;
+                }
                 if (a && a->kind == EX_VAR && bc_is_b(a->as.var.binding, b)) {
                     if (acc) continue;             /* scalar result cannot alias */
                     if (arg_sink) continue;        /* printed, not retained */

@@ -766,6 +766,19 @@ typedef struct Elab {
      * elaborator clears it for nested sub-calls so it applies only to the
      * outermost call of the ascribed expression. */
     Type *expected_type;
+    /* named-let-unannotated-binding-typed-int: the types elab_named_let read
+     * off a loop's initial values, one slot per loop parameter (NULL where the
+     * author wrote a type or the value's type is open).  Consumed -- and
+     * cleared -- at entry by the first elab_fn_impl it reaches, the loop's own
+     * lambda, which types an unannotated parameter from its slot. */
+    const Type *const *nl_param_types;
+    uint32_t           nl_n_param_types;
+    uint32_t           nl_init_counter;   /* names its placeholder locals */
+    /* The loop's result type, from the expected type at the named let (a
+     * typed defn body, a typed `let` binder, `(:: ... T)`): consumed by
+     * elab_letrec's placeholder so the loop's self call is typed by it, not
+     * the int carrier. */
+    const Type        *nl_ret_type;
     /* associated-type-unusable-nullary-and-generic (half 1): the last concrete
      * projection a type expression reduced -- `(Inner W)` to `int` -- so a
      * return-directed method whose result IS that associated type (`(empty []
@@ -2609,6 +2622,11 @@ bool owned_vec_type(const Type *t);
 bool owned_container_type(const Type *t);
 int64_t elab_owned_value_desc(const Type *t);
 Expr *elab_owned_hoist_fresh_args(Elab *e, Expr *call);
+/* owned-containers-plan P5 (self-tail-call-fresh-container-leaks): mark the
+ * fresh container arguments of b's self calls and give their parameters a
+ * drop the self-tail-call loop runs (Binding.owned_tco_mask). */
+void elab_owned_stamp_self_tail_drops(Elab *e, Binding *b, Binding *const *params,
+                                      uint32_t n_params, Expr *body);
 bool elab_owned_view_arg_hoist(Elab *e, Expr *init, struct LetBinding *out);
 bool elab_owned_returns_arg_hoist(Elab *e, Expr *init, struct LetBinding *out);
 bool elab_owned_alias_check_not_moved(const Binding *b, Span use_span, const char *use_desc);
