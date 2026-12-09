@@ -70,7 +70,10 @@
 ;;; cannot be ascribed back to a type -- `::` asserts a representation and an
 ;;; `any` is a tagged pair -- so use `cast`, which checks the tag. Ascribing a
 ;;; string to `:int` yields its address compiled and leaves the string
-;;; interpreted; do not rely on either.
+;;; interpreted; do not rely on either. A `nil` has no value to reinterpret, so
+;;; a `nil`-typed expression (a `when`, a call that returns `nil`) cannot be
+;;; ascribed to another type; the one exception is the literal at a pointer
+;;; type, `(:: nil ptr<int>)`, which is the null pointer.
 ;;;
 ;;; Parameters:
 ;;;   expr -- the value

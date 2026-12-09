@@ -141,6 +141,44 @@ then run `tur` from a UCRT64 shell, or put `C:\msys64\ucrt64\bin` on `PATH`.
 Without it `tur run` reports `cc invocation failed`. (`TUR_JIT_SYS_INCLUDE`
 overrides where the JIT looks for those headers, if yours live elsewhere.)
 
+**Linux: every Ubuntu LTS in standard support, and anything with a glibc as
+new.** The two Linux archives are built on the oldest Ubuntu LTS still in
+standard support and run on it and on every later one:
+
+| Ubuntu | glibc | C compiler it ships |
+| --- | --- | --- |
+| 22.04 LTS | 2.35 (the floor) | gcc 11 |
+| 24.04 LTS | 2.39 | gcc 13 |
+| 26.04 LTS | 2.43 | gcc 15 |
+
+A binary runs on the glibc it was built against and on newer ones, so another
+distribution works when its glibc is 2.35 or newer (`getconf GNU_LIBC_VERSION`
+says). On an older one `tur` stops at startup with ``version `GLIBC_2.xx' not
+found``; build from source there (Option 4). Archives up to v0.73.0 were built
+on Ubuntu 24.04 and need glibc 2.38, so they do not start on 22.04.
+
+`tur` itself needs nothing installed: it starts on a bare `ubuntu` container
+image. Two packages add to what it can do:
+
+```sh
+sudo apt-get install gcc libc6-dev     # tur build / tur run / tur jit: a C compiler and libc headers
+sudo apt-get install libedit2          # tur repl: line editing, history, tab completion
+```
+
+Without the first, only `tur --interpret` and `tur repl` run programs. Without
+the second the REPL still works and reads plain lines; it loads libedit when it
+starts, if the library is there (most installed systems have it already). No
+`-dev` package beyond libc's is needed, including for a program that embeds
+`libturi`. Archives up to v0.73.0 linked libedit and did not start without it
+(`libedit.so.2: cannot open shared object file`).
+
+Each release checks this on the archive itself, before it is uploaded: a
+container of each release above, in which `tur` must start with nothing
+installed, then with that release's own gcc compile and run a program, build
+the libturi embedders, and run the JIT. `tests/check-ubuntu-lts.sh` is that check and holds the list; to run
+it against a tree you built, see [Checking a build against every Ubuntu
+LTS](#checking-a-build-against-every-ubuntu-lts).
+
 Pick the tarball for your platform, verify, and extract:
 
 ```sh
@@ -213,7 +251,12 @@ cmake -S . -B build-release -DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_VERSION_MI
 cmake --build build-release -j            # optimized build, drops `tur` in build-release/
 ```
 
-You'll need CMake 3.20+, a C99 compiler, and `libedit` (for the REPL).
+You'll need CMake 3.20+ and a C99 compiler. On Ubuntu that is `sudo apt-get
+install build-essential cmake`, on 22.04 and later: the distribution's own
+CMake (3.22 on 22.04) and gcc (11) are enough, and CI builds with exactly
+those. `libedit` gives the REPL line editing. On Linux it is not needed to
+build -- the REPL loads `libedit2` when it starts, if it is installed. On macOS
+it is part of the system, and on Windows it is linked in (`wineditline`).
 See [`devcontainer-guide.md`](devcontainer-guide.md) for a fully-scripted
 Linux dev environment.
 
@@ -373,8 +416,13 @@ shelving it, or bumping `expires_at` with a one-line rationale. See
 
 For each matrix leg (`linux-x86_64`, `linux-aarch64`, `macos-arm64`):
 
+The two Linux legs run on `ubuntu-22.04` and `ubuntu-22.04-arm`, not
+`ubuntu-latest`: the oldest Ubuntu LTS in standard support, because the glibc
+an archive is built against is the oldest it runs on.
+
 1. Checks out the tagged commit.
-2. Installs `libedit` (Apple/Linux differ on package manager).
+2. Installs `libedit` on macOS. Linux needs none: the REPL loads it at run
+   time.
 3. Configures and builds with CMake in Release mode.
 4. Runs `tur --version` as a smoke test.
 5. Stages `bin/tur` + `lib/*.a` + `include/` + `share/turmeric/stdlib/` with
@@ -388,7 +436,11 @@ For each matrix leg (`linux-x86_64`, `linux-aarch64`, `macos-arm64`):
    `tests/release-sdk/turi-eval.tur` and `scheme-eval.tur` (Windows: the
    second only). The two-line program links no `-lturi`, so it passed while
    no release from v0.47.0 could build an embedder.
-7. Uploads the artifact.
+8. Runs the JIT from the same archive, and fails if it fell back to cc.
+9. Linux only: runs `tests/check-ubuntu-lts.sh` on the unpacked archive --
+   steps 6 to 8 again, in a container of each supported Ubuntu LTS, after
+   checking that `bin/tur` imports no glibc symbol newer than the floor's.
+10. Uploads the artifact.
 
 Windows is a separate job rather than a fourth matrix leg: every step needs
 `shell: msys2 {0}` and the toolchain arrives through `setup-msys2`, neither of
@@ -407,6 +459,24 @@ The `release` job has `if: always() && needs.build.result != 'cancelled'`,
 so if one matrix leg fails (e.g. a future runner image breaks Linux
 aarch64), the other binaries still ship -- you'll get a partial release
 that you can re-run or supplement.
+
+### Checking a build against every Ubuntu LTS
+
+```sh
+cmake -S . -B build-release -DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+cmake --build build-release -j
+bash scripts/stage-release.sh build-release dist
+bash tests/check-ubuntu-lts.sh dist            # needs docker; `dist 22.04` runs one release
+```
+
+Built on anything newer than Ubuntu 22.04 this FAILS, and should: the first
+line names the glibc symbols that are too new, and the 22.04 container shows
+`tur` not starting. That is what a release built on `ubuntu-latest` did. To get
+a tree that passes, build inside an `ubuntu:22.04` container, or let CI's
+`ubuntu-lts` job do it -- it runs this on every pull request.
+
+The list of releases and the glibc floor are at the top of the script, with
+what to change when the oldest LTS leaves standard support.
 
 ### Iterating on the workflow itself
 

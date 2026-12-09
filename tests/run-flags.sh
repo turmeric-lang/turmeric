@@ -2306,6 +2306,157 @@ golden flags-allow-experimental --allow-experimental --version
 golden flags-after-dashdash --version -- --debug
 
 # ---------------------------------------------------------------------------
+# tur fetch -j: how many jobs a :cmake-deps build runs
+# (docs/archive/tur-fetch-builds-cmake-deps-serially.md).
+#
+# `cmake --build` used to get no parallelism argument, so the default Makefiles
+# generator compiled one file at a time.  A stand-in `cmake` on PATH records
+# the arguments it is run with, so no real CMake or compiler is needed: the
+# build step must carry `--parallel <n>`, with n from -j, else from
+# TUR_FETCH_JOBS, else left to CMake when CMAKE_BUILD_PARALLEL_LEVEL is set,
+# else the processor count -- always a number, since a bare `--parallel` is
+# `make -j` with no limit.  A failed build with several jobs runs once more
+# with one.
+# ---------------------------------------------------------------------------
+_fj_dir="$(mktemp -d -t tur-fetch-jobs-XXXXXX)"
+mkdir -p "$_fj_dir/proj/dep" "$_fj_dir/bin"
+printf '(defpackage fj\n  :name "fj"\n  :version "0.1.0"\n  :cmake-deps #map{"dep" #map{:path "../dep"}})\n' \
+    > "$_fj_dir/proj/build.tur"
+cat > "$_fj_dir/bin/cmake" <<'FJ_EOF'
+#!/bin/sh
+# Stand-in cmake: log the arguments, and fail a --build while $FJ_FAIL exists.
+# When that file says `several`, only a build with several jobs fails.
+[ "$1" = --version ] && { echo "cmake version 3.28.0"; exit 0; }
+echo "$*" >> "$FJ_LOG"
+if [ "$1" = --build ] && [ -e "$FJ_FAIL" ]; then
+    case "$(cat "$FJ_FAIL"):$*" in several:*"--parallel 1") exit 0 ;; esac
+    exit 1
+fi
+exit 0
+FJ_EOF
+chmod +x "$_fj_dir/bin/cmake"
+
+# fj_build <env assignments...> -- <fetch args...>: the logged `--build` lines.
+fj_build() {
+    # `${envs[@]+"${envs[@]}"}` below, not a bare "${envs[@]}": macOS ships
+    # bash 3.2, where expanding an EMPTY array under `set -u` is an "unbound
+    # variable" error -- the subshell died before tur ran and every case with
+    # no environment assignment failed with an empty log.
+    local envs=()
+    while [ "$1" != "--" ]; do envs+=("$1"); shift; done
+    shift
+    rm -f "$_fj_dir/log"
+    (cd "$_fj_dir/proj" && env -u CMAKE_BUILD_PARALLEL_LEVEL -u TUR_FETCH_JOBS \
+        PATH="$_fj_dir/bin:$PATH" FJ_LOG="$_fj_dir/log" FJ_FAIL="$_fj_dir/fail" \
+        ${envs[@]+"${envs[@]}"} "$_golden_tur" fetch "$@" > "$_fj_dir/out" 2>&1)
+    grep -- '^--build' "$_fj_dir/log" 2>/dev/null | sed 's/^--build [^ ]*//; s/^ //'
+}
+fj_expect() {
+    local name="$1" want="$2" got="$3"
+    if [ "$got" = "$want" ]; then pass "$name"
+    else fail "$name" "cmake --build got '$got', want '$want': $(tr '\n' ' ' < "$_fj_dir/out")"; fi
+}
+
+if [ -n "${MSYSTEM:-}" ]; then
+    # cmd.exe runs `cmake`, and will not find a shell script by that name.
+    pass "fetch-jobs (skipped: a shell-script cmake cannot stand in on Windows)"
+else
+    _fj_ncpu="$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)"
+    fj_expect fetch-jobs-default   "--parallel $_fj_ncpu" "$(fj_build -- )"
+    fj_expect fetch-jobs-flag      "--parallel 3" "$(fj_build -- -j 3)"
+    fj_expect fetch-jobs-flag-glued "--parallel 5" "$(fj_build -- -j5)"
+    fj_expect fetch-jobs-long      "--parallel 2" "$(fj_build -- --jobs=2)"
+    fj_expect fetch-jobs-env       "--parallel 6" "$(fj_build TUR_FETCH_JOBS=6 -- )"
+    fj_expect fetch-jobs-flag-beats-env "--parallel 2" "$(fj_build TUR_FETCH_JOBS=6 -- -j 2)"
+    # CMake's own variable: pass nothing and let CMake read it.
+    fj_expect fetch-jobs-cmake-env "" "$(fj_build CMAKE_BUILD_PARALLEL_LEVEL=7 -- )"
+    fj_expect fetch-jobs-flag-beats-cmake-env "--parallel 2" \
+        "$(fj_build CMAKE_BUILD_PARALLEL_LEVEL=7 -- -j 2)"
+    # A failed parallel build is run again with one job, and that run decides.
+    echo several > "$_fj_dir/fail"
+    fj_expect fetch-jobs-retry-serial "--parallel 4
+--parallel 1" "$(fj_build -- -j 4)"
+    if grep -q 'lock file written' "$_fj_dir/out"; then pass "fetch-jobs-retry-serial-succeeds"
+    else fail "fetch-jobs-retry-serial-succeeds" "$(tr '\n' ' ' < "$_fj_dir/out")"; fi
+    # One job already: nothing to retry, the failure stands.
+    : > "$_fj_dir/fail"
+    fj_expect fetch-jobs-no-retry-at-one "--parallel 1" "$(fj_build -- -j 1)"
+    if grep -q 'cmake build failed' "$_fj_dir/out"; then pass "fetch-jobs-one-job-failure-reported"
+    else fail "fetch-jobs-one-job-failure-reported" "$(tr '\n' ' ' < "$_fj_dir/out")"; fi
+    rm -f "$_fj_dir/fail"
+fi
+
+# A job count that is not one is refused before anything is read or built.
+for _fj_bad in "-j 0" "-j x" "-j" "--jobs=-3" "-j2x"; do
+    # shellcheck disable=SC2086
+    _fj_out=$(cd "$_fj_dir/proj" && "$_golden_tur" fetch $_fj_bad 2>&1); _fj_rc=$?
+    if [ "$_fj_rc" -eq 2 ] && grep -q 'job count' <<< "$_fj_out"; then
+        pass "fetch-jobs-refuses '$_fj_bad'"
+    else
+        fail "fetch-jobs-refuses '$_fj_bad'" "exit $_fj_rc: $_fj_out"
+    fi
+done
+rm -rf "$_fj_dir"
+
+# ---------------------------------------------------------------------------
+# REPL line editing: libedit is loaded when the REPL starts, not linked (Linux)
+# ---------------------------------------------------------------------------
+# On Linux `tur` used to link libedit, so a machine without libedit.so.2 -- a
+# bare container image -- could not run ANY tur command: the loader refused
+# the binary before main().  The REPL now loads the library itself, and reads
+# with fgets when it is not there.  TUR_NO_LIBEDIT=1 asks for the fgets reader
+# on purpose, which is how the no-library path is reached on a machine that
+# has the library.  The history file is the witness for which reader ran: the
+# REPL writes ~/.tur_history on exit only when editing is on.
+# tests/check-ubuntu-lts.sh covers the genuinely-absent case, in a container.
+# docs/archive/linux-release-binary-needs-libedit-shared-library.md.
+_el_home="$(mktemp -d -t tur-repl-el-XXXXXX)"
+mkdir -p "$_el_home/off" "$_el_home/on"
+
+out=$(printf '(+ 40 2)\n(* 1.5 4.5)\n' | HOME="$_el_home/off" TUR_NO_LIBEDIT=1 "$TUR" repl 2>&1); rc=$?
+if [ "$rc" -ne 0 ]; then
+    fail "repl-no-libedit" "exit $rc: $out"
+elif ! grep -q '=> 42' <<< "$out" || ! grep -q '=> 6.75' <<< "$out"; then
+    fail "repl-no-libedit" "expected => 42 and => 6.75, got: $out"
+elif [ -e "$_el_home/off/.tur_history" ]; then
+    fail "repl-no-libedit" "TUR_NO_LIBEDIT=1 still wrote a history file, so line editing was on"
+else
+    pass "repl-no-libedit"
+fi
+
+if [ "$(uname -s)" != Linux ]; then
+    pass "repl-libedit-not-needed (skipped: libedit is linked on $(uname -s), where the system has it)"
+    pass "repl-libedit-loaded (skipped: as above)"
+else
+    # No DT_NEEDED entry: the property that lets the binary start anywhere.
+    if ! command -v objdump >/dev/null 2>&1; then
+        pass "repl-libedit-not-needed (skipped: no objdump)"
+    else
+        _el_needed=$(objdump -p "$_golden_tur" 2>/dev/null | grep NEEDED || true)
+        if [[ "$_el_needed" == *libedit* ]]; then
+            fail "repl-libedit-not-needed" "tur links libedit again: $(tr -s ' \n' ' ' <<< "$_el_needed")"
+        else
+            pass "repl-libedit-not-needed"
+        fi
+    fi
+    # And where the library is installed, the REPL finds it.
+    _el_libs=$(ldconfig -p 2>/dev/null || true)
+    if [[ "$_el_libs" != *libedit.so* ]]; then
+        pass "repl-libedit-loaded (skipped: no libedit on this machine)"
+    else
+        out=$(printf '(+ 40 2)\n' | HOME="$_el_home/on" "$TUR" repl 2>&1); rc=$?
+        if [ "$rc" -ne 0 ] || ! grep -q '=> 42' <<< "$out"; then
+            fail "repl-libedit-loaded" "exit $rc: $out"
+        elif [ ! -s "$_el_home/on/.tur_history" ]; then
+            fail "repl-libedit-loaded" "libedit is installed and the REPL did not load it (no history file written)"
+        else
+            pass "repl-libedit-loaded"
+        fi
+    fi
+fi
+rm -rf "$_el_home"
+
+# ---------------------------------------------------------------------------
 # Summary
 # ---------------------------------------------------------------------------
 echo

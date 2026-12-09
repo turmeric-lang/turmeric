@@ -1,9 +1,13 @@
 # Awaiting a spawn whose body returns an `(Option int)` segfaults
 
+**RESOLVED 2026-12-05** -- see *Fix* at the end.  A by-value aggregate
+payload rides the future as a pointer to a box of the value, and the await is
+typed at the aggregate.
+
 **Severity: high (SIGSEGV, no diagnostic; on `main` at `a3102ddf`).** Filed
 2026-11-30; found measuring
 [closure-result-view-walk-gives-up-early](../reported/closure-result-view-walk-gives-up-early.md).
-**Fixed 2026-12-06** (see [Fix](#fix) at the end).
+Not investigated beyond the emitted C.
 
 ## Repro
 
@@ -52,40 +56,84 @@ through the wrapper (`await-fresh-spawn-future-freed`).
 
 ## Fix
 
-The spawn and the await now agree on one word: a box.
+The repro was one member of a family.  On `main` every `async` thunk with a
+by-value aggregate result was wrong at both ends -- the spawn stored the
+struct's first word, and the await was typed `int`, which `match` then
+retyped to the sum's carrier:
 
-- **Spawn** (`EX_ASYNC`, `src/compiler/emit_expr.c`). A by-value aggregate
-  result -- a by-value ADT monomorph or a plain (non-`:heap`) struct,
-  `async_payload_is_boxed` -- takes the typed wrapper `__async_wrap_N`. It
-  calls the thunk at its real prototype, copies the value into a malloc'd
-  box, notes the box's words for regions and returns the box as the slot
-  word. The payload of an `(Option int)` is a `TY_APP`, which
-  `emit_resolve_type` leaves as it is, so the test asks
-  `emit_type_is_byvalue_adt` rather than the resolved kind.
-- **Type** (`elab_await`, `src/compiler/elab_concurrent.c`). The await is
-  typed at the thunk's result for a struct, an ADT and a concrete ADT
-  application too, not only for a word-shaped scalar. Typed `int`, the
-  `Err` binder of a `(Result int cstr)` printed as a number, and a struct's
-  fields could not be read at all ("no typeclass method found for 'y'").
-- **Read, direct path** (`EX_AWAIT`). The await copies the value out of the
-  box. An await that owns its future -- a spawn written at the await -- is
-  the box's only reader and frees it. An await of a held future leaves the
-  box: the program may await it again.
-- **Read, CPS path.** The continuation's Tier C slot load already reads a
-  box of exactly this shape (`slot_load`, `src/compiler/emit_cps_ir.c`).
-  When the await owns its future, the lifted continuation hands the box to
-  the reap list once (`__dk_reap_ptr_once`, flag `g_lh_await_box_reap`).
+| Shape | `main` | now |
+| --- | --- | --- |
+| `(Option int)`, `(await (async (fn ...)))` (the repro), `Some` and `None` | SIGSEGV | `5`, `-1` |
+| `(Option int)`, a held future awaited twice | SIGSEGV | `42` |
+| `(Option int)`, `(async five)` on a thin fn | SIGSEGV | `5` |
+| `(Option float)`, `(Result int cstr)` | TUR-E0001 (the binder typed `int`) | right |
+| a record, `(.y p)` | "no typeclass method found for 'y'" | right |
+| `(defn get-opt ... : (Option int) (await ...))` | TUR-E0709 | right |
+| a body that PARKS on a pending await, then settles | heap-use-after-free | `42` |
 
-A carrier or `:heap` result is the pointer word it already was, now read
-back with a cast to its C type.
+Both halves now read one predicate, `async_payload_is_boxed`
+(`src/compiler/async_payload.h`): a CONCRETE by-value product or sum whose def
+needs no drop glue -- the set a CPS slot boxes (`slot_box_ty`).  Such a payload
+rides the future's word as a pointer to a malloc'd copy of the value, the
+representation a CPS slot already gives it (Tier C).
 
-The held future itself is still never freed (64 B per future, with or
-without an aggregate payload); that predates this fix.
+- **Elaboration.** `elab_await` (`elab_concurrent.c`) types the await at such a
+  payload when its provenance is visible (the `async` itself, or a binding of
+  one), as it already did a scalar.  An await of a future from a parameter or a
+  container is still `int`.
+- **Spawn.** The typed spawn's wrapper (`EX_ASYNC`, `emit_expr.c`) calls the
+  thunk at its real prototype -- slot 0 cast as a typed fat call casts it --
+  and returns a box of the value; the expression thunk (the with-handler
+  shape) boxes its value the same way.  A panicking body makes no box: its
+  future is rejected and its value never read.
+- **Direct await** (`EX_AWAIT`, `emit_expr.c`): copies the value out of the
+  box, frees the box when it owns the future, and stands a zero value in for
+  a rejected future's 0.
+- **CPS await** (`emit_await`, `emit_cps_ir.c`): the continuation's Tier-C slot
+  load already copies a box out; an await that owns its future registers the
+  box with the reap list (`__dk_reap_ptr`), as `slot_store_reap` does a box no
+  load frees.
+- **A body that parks.**  Such a thunk is CPS; resumed, it settles by handing
+  its value to its root as a Tier-C box on the reap list, and
+  `__tur_async_resume` reaps before it fulfills the spawn's future -- so the
+  future pointed at freed memory.  The wrapper now tags the park with the
+  payload's size (`TurAsyncPark.box_size`, carried across a re-park), and the
+  resume copies the value into a box of the future's own before the reap.
+- **A rejected future.**  `__tur_await_body` resumes the continuation with 0
+  after re-raising the panic, and a boxed slot load reads through it.  A boxed
+  CPS await asks `__tur_await_raise_rejected` before its shift instead: it
+  re-raises and unwinds to the catch (`__dk_panic_catch`) without resuming.
 
-Fixture: `async-await-aggregate-payload` (leak-checked) covers `(Option
-int)` matched inline and let-bound, `(Result int cstr)` on both arms, a
-struct read field by field, two awaits in a row, a branching continuation,
-a named thunk, a nested `(Option (Option int))` and an expression body (a
-`handle`). The interpreter prints the same. A held future awaited twice reads
-the right value both times (probed by hand; it is not in the leak-checked
-fixture because the future itself leaks).
+**Found and fixed on the way** (on `main`, any payload): every CPS
+`(await (async ..))` whose task panicked under a `catch-unwind` was a
+heap-use-after-free.  `__tur_await_body` freed the await-owned future when it
+re-raised the panic (or resumed inline), and the await then asked
+`__tur_future_pending` of it.  Those readers mark the future settled
+(`owned_by_await = 2`, `__tur_future_take_deferred`) and the pending check,
+which always follows them, frees it.
+
+Left as it was: a held raw spawn future is never freed -- nothing frees one, 64
+B per spawn on `main` -- and its box is reachable from it.  A payload with drop
+glue, a heap ADT or carrier sum (already one word), and an application of a
+type variable keep the `int` read.
+
+Every snapshot that carries the async runtime (all 162 `expected.c`) moved by
+the same 28 lines of preamble and nothing else.
+
+Pinned by `await-spawn-aggregate-payload` (fresh awaits of every shape above,
+leak-checked; compiled, `--interpret` and `tur jit`),
+`await-spawn-aggregate-payload-held` (held futures, a 40-byte record, sums
+with a boxed payload, a caught panic) and
+`await-spawn-aggregate-payload-parked` (a parking body, held and awaited
+fresh).  A parallel fix on the owned-containers branch was folded into this one when
+the branches merged; its fixture, `async-await-aggregate-payload` (an
+`(Option (Option int))`, a `handle` body, a branching continuation), pins the
+same shapes against this implementation.
+
+Filed on the way:
+[await-of-boxed-sum-payload-inner-box-leaks](../reported/await-of-boxed-sum-payload-inner-box-leaks.md)
+(an `(Option Pt)` payload's inner box has no owner when the scrutinee is an
+await),
+[catch-unwind-match-on-fallible-call-escapes-the-catch](../reported/catch-unwind-match-on-fallible-call-escapes-the-catch.md)
+(no async involved), and
+[generic-spawn-of-tyvar-sum-lambda-names-undeclared-fn](../reported/generic-spawn-of-tyvar-sum-lambda-names-undeclared-fn.md).

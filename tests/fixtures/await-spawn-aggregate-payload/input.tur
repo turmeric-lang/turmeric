@@ -1,0 +1,86 @@
+;;; await-of-spawn-returning-option-segfaults: an `async` thunk whose result is
+;;; a by-value aggregate -- `(Option int)`, `(Result int cstr)`, a record --
+;;; rides the future's one word as a pointer to a box of the value, and the
+;;; await is typed at the aggregate and reads it back out.
+;;;
+;;; Before: the spawn called the thunk through `int64_t (*)(void *)`, so the
+;;; future held the struct's first word (an Option's TAG), and the await --
+;;; typed `int` -- handed it to a `match` that read it as a pointer to the sum:
+;;; SIGSEGV.  A payload whose element type mattered (`(Option float)`, a
+;;; record's fields, `(Err e)` with a cstr) was refused as a type error.
+;;;
+;;; Every await here owns its future (`(await (async ..))`), so it owns the box
+;;; too: the direct await frees it after copying, a CPS await hands it to the
+;;; reap list.  Leak-checked.
+
+(defstruct Pt [x : int y : float])
+
+(defn wrap [n : int] : (Option int) (if (> n 0) (Some n) (None)))
+(defn five [] : (Option int) (Some 5))
+(defn inner [n : int] : int (* n 2))
+(defeffect Tick [] : int)
+
+;; the report's repro, and its None arm
+(defn spawn-opt [k : int] : int
+  (match (await (async (fn [] : (Option int) (wrap k))))
+    (Some v) v
+    (None)   -1))
+
+;; a float payload keeps its element type
+(defn spawn-float [k : float] : float
+  (match (await (async (fn [] : (Option float) (Some (* k 2.5)))))
+    (Some v) v
+    (None)   0.0))
+
+;; a two-armed sum with a cstr arm
+(defn spawn-result [k : int] : cstr
+  (match (await (async (fn [] : (Result int cstr) (if (> k 0) (Ok k) (Err "neg")))))
+    (Ok v)  "ok"
+    (Err e) e))
+
+;; a record, its fields read through a let
+(defn spawn-pt [k : int] : float
+  (let [p (await (async (fn [] : Pt (Pt k 3.25))))]
+    (+ (.y p) (* 1.0 0.5))))
+
+;; a thin fn spawned directly
+(defn spawn-thin [] : int
+  (match (await (async five)) (Some v) v (None) 0))
+
+;; an aggregate-returning function handing the await's value back
+(defn get-opt [k : int] : (Option int)
+  (await (async (fn [] : (Option int) (wrap k)))))
+
+;; the expression thunk (the with-handler shape)
+(defn spawn-expr [] : int
+  (match (await (async (if (> (handle (perform (Tick)) (Tick [] k) (resume k 2)) 1) (Some 7) (None))))
+    (Some v) v
+    (None)   -1))
+
+;; the await's value discarded
+(defn spawn-discard [k : int] : int
+  (do (await (async (fn [] : (Option int) (wrap k))))
+      (+ k 1)))
+
+;; a thunk that itself awaits before building its result
+(defn spawn-nested [k : int] : int
+  (match (await (async (fn [] : (Option int)
+                         (let [x (await (async (fn [] : int (inner k))))]
+                           (Some (+ x 1))))))
+    (Some v) v
+    (None)   0))
+
+(defn main [] : int
+  (println (spawn-opt 5))                                    ; 5
+  (println (spawn-opt 0))                                    ; -1
+  (println (spawn-float 7.1))                                ; 17.75
+  (println (spawn-result 3))                                 ; ok
+  (println (spawn-result -3))                                ; neg
+  (println (spawn-pt 4))                                     ; 3.75
+  (println (spawn-thin))                                     ; 5
+  (println (match (get-opt 9) (Some v) v (None) 0))          ; 9
+  (println (match (get-opt 0) (Some v) v (None) -9))         ; -9
+  (println (spawn-expr))                                     ; 7
+  (println (spawn-discard 41))                               ; 42
+  (println (spawn-nested 20))                                ; 41
+  0)

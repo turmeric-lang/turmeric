@@ -7,6 +7,7 @@
 #include "globals.h"    /* g_dump_mono_specs, emit knobs */
 #include "mono_specs.h" /* VBM3: van Laarhoven lens dispatch redirect */
 #include "stack_guard.h" /* emit-depth-guard-loses-race-with-asan-stack */
+#include "async_payload.h" /* await-of-spawn-returning-option-segfaults */
 
 /* elab_owned.c: the descriptor a persistent Map's container value is freed
  * by (owned-containers-plan P7 N). */
@@ -1264,22 +1265,6 @@ bool emit_type_is_byvalue_adt(EmitCtx *ctx, Type t) {
         return adt_app_is_byvalue_product(r);
     }
     return false;
-}
-
-/* await-of-spawn-returning-option-segfaults: does an async payload of type
- * `t` cross the future's one-word slot in a box?  A by-value aggregate (an
- * `(Option int)` monomorph, a plain struct) does: the spawn's typed wrapper
- * mallocs a copy (EX_ASYNC) and the await reads it back (EX_AWAIT; a CPS
- * continuation's Tier C slot load reads the same box).  A carrier or `:heap`
- * value is already the pointer word. */
-static bool async_payload_is_boxed(EmitCtx *ctx, const Type *t) {
-    if (t->kind != TY_ADT && t->kind != TY_STRUCT && t->kind != TY_APP) return false;
-    Type r = emit_resolve_type(ctx, *t);
-    if (!emit_type_is_byvalue_adt(ctx, *t) &&
-        !(r.kind == TY_STRUCT && !type_is_heap_struct(r)))
-        return false;
-    const char *c = emit_type_c_name(ctx, *t);
-    return c && !strchr(c, '*') && strcmp(c, "int64_t") != 0;
 }
 
 /* SR1: true when `t` resolves to a by-value MULTI-VARIANT sum -- the population
@@ -19815,12 +19800,38 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                  * callee's DECLARED param is a concrete `:heap` type (a typed-
                  * pointer formal even without a matched spec, e.g. a user fn
                  * `(defn f [v : (Vec int)] ...)` or `[m : (MutableMap int int)]`
-                 * -- the typed value flows in directly). */
+                 * -- the typed value flows in directly).
+                 *
+                 * vec-ascribed-to-ptr-void-arg-emitted-as-int64: skip as well
+                 * when the callee's slot is a C POINTER, not the carrier -- a
+                 * `ptr<void>` (or `rc`/`ref`/`weak`) formal, emitted `void *`.
+                 * `emit_arg` is the argument with its ascriptions stripped, so
+                 * `(__raw (:: xs ptr<void>))` reaches here as the bare
+                 * `(Vec float)` local; the pointer-param rule above has already
+                 * spelled it `(void *)(intptr_t)(xs)`, and a carrier bridge over
+                 * that handed an `int64_t` to the `void *` parameter, which
+                 * clang refuses (-Wint-conversion).  An unbridged typed pointer
+                 * converts to `void *` implicitly, so nothing further is
+                 * needed in either case. */
+                bool callee_slot_is_c_pointer = false;
+                if (fn_binding->type.kind == TY_FN &&
+                    i < fn_binding->type.as.fn.arity &&
+                    fn_binding->type.as.fn.arg_kinds) {
+                    TypeKind spk = fn_binding->type.as.fn.arg_kinds[i];
+                    callee_slot_is_c_pointer =
+                        spk == TY_PTR_VOID || spk == TY_RC ||
+                        spk == TY_REF || spk == TY_WEAK;
+                }
+                if (!callee_slot_is_c_pointer && fn_name) {
+                    const char *spc = emit_sig_lookup_param_ctype(fn_name, i);
+                    callee_slot_is_c_pointer = spc && strcmp(spc, "void *") == 0;
+                }
                 if (emit_arg &&
                     (type_is_heap_struct(emit_resolve_type(ctx, emit_arg->type)) ||
                      type_is_heap_adt(emit_resolve_type(ctx, emit_arg->type))) &&
                     expr_emits_byvalue_carrier_abi(ctx, emit_arg) &&
                     !callee_param_is_typed_heap_ptr &&
+                    !callee_slot_is_c_pointer &&
                     !(matched_spec && i < matched_spec->n_args &&
                       (type_is_heap_struct(matched_spec->arg_types[i]) ||
                        type_is_heap_adt(matched_spec->arg_types[i])))) {
@@ -21439,15 +21450,6 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
              * int-class result keeps the plain int64 spawn, byte-identical. */
             const Type *apl = &e->as.async_.payload;
             bool apl_typed = false;
-            /* await-of-spawn-returning-option-segfaults: a by-value
-             * aggregate result (an `(Option int)` monomorph, a struct) is two
-             * or more words.  The plain spawn calls the thunk as `int64_t
-             * (*)(void *)` and keeps the first word -- the tag -- which the
-             * await side then reads as a pointer to the value.  The typed
-             * wrapper boxes it instead: one word, the box, the carrier every
-             * aggregate in a word slot uses. */
-            bool apl_agg = async_payload_is_boxed(ctx, apl);
-            if (apl_agg) apl_typed = true;
             switch (apl->kind) {
                 case TY_BOOL: case TY_FLOAT: case TY_FLOAT64: case TY_FLOAT32:
                 case TY_CSTR: case TY_PTR_VOID: case TY_SYM:
@@ -21461,6 +21463,13 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                     apl_typed = true; break;
                 default: break;
             }
+            /* await-of-spawn-returning-option-segfaults: a by-value aggregate
+             * result takes the typed spawn too, whose wrapper boxes it --
+             * called through the int64 prototype the future got the struct's
+             * first word, and the await read that as a pointer
+             * (async_payload.h). */
+            const bool apl_boxed = async_payload_is_boxed(apl);
+            if (apl_boxed) apl_typed = true;
             /* (async fn-expr) — launch fn-expr in a fiber, return TurFuture* as ptr<void>.
              *
              * Two paths:
@@ -21633,6 +21642,34 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                             buf_puts(pbuf, "    void (*__f)(void) = (void (*)(void))(intptr_t)__env;\n"
                                            "    __f();\n");
                         buf_puts(pbuf, "    return 0;\n}\n\n");
+                    } else if (apl_boxed) {
+                        /* The thunk at its real prototype -- a typed fat
+                         * call casts slot 0 the same way -- and its value
+                         * copied into a box the future's word points at.  A
+                         * panicking body's future is rejected and its value
+                         * never read, so no box is made for it.  The box
+                         * outlives any region bracket the spawn ran in, so its
+                         * words are noted as emit_agg_box notes them. */
+                        const char *bc = emit_type_c_name(ctx, emit_resolve_type(ctx, *apl));
+                        if (fn_boxed)
+                            buf_printf(pbuf, "    %s (*__f)(void *) = *(%s (**)(void *))__env;\n"
+                                             "    %s __v = __f(__env);\n", bc, bc, bc);
+                        else
+                            buf_printf(pbuf, "    %s (*__f)(void) = (%s (*)(void))(intptr_t)__env;\n"
+                                             "    %s __v = __f();\n", bc, bc, bc);
+                        buf_puts(pbuf, "    if (tur_panicking) return 0;\n");
+                        /* A CPS body that parked returned a placeholder; it
+                         * settles later through __tur_async_resume, which
+                         * boxes the real value when the park says how big. */
+                        buf_printf(pbuf, "    if (tur_async_suspended && tur_async_pending_park) {\n"
+                                         "        tur_async_pending_park->box_size = sizeof(%s);\n"
+                                         "        return 0;\n"
+                                         "    }\n", bc);
+                        buf_printf(pbuf, "    %s *__b = (%s *)malloc(sizeof(%s));\n", bc, bc, bc);
+                        buf_puts(pbuf, "    if (!__b) { fprintf(stderr, \"async: out of memory\\n\"); abort(); }\n"
+                                       "    *__b = __v;\n"
+                                       "    TUR_REGION_NOTE_WORDS(__b, sizeof *__b);\n"
+                                       "    return (int64_t)(intptr_t)__b;\n}\n\n");
                     } else {
                     if (fn_boxed) {
                         /* narrow-closure-result-read-through-int64-carrier:
@@ -21644,17 +21681,9 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                         buf_printf(pbuf, "    %s (*__f)(void) = (%s (*)(void))(intptr_t)__env;\n", pc, pc);
                         buf_printf(pbuf, "    %s __v = __f();\n", pc);
                     }
-                    if (apl_agg) {
-                        buf_printf(pbuf, "    %s *__bx = (%s *)malloc(sizeof(%s));\n"
-                                         "    *__bx = __v;\n"
-                                         "    TUR_REGION_NOTE_WORDS(__bx, sizeof *__bx);\n"
-                                         "    return (int64_t)(intptr_t)__bx;\n",
-                                   pc, pc, pc);
-                    } else {
                     char *wbits = emit_word_slot_bits(apl, "__v");
                     buf_printf(pbuf, "    return %s;\n", wbits);
                     free(wbits);
-                    }
                     buf_puts(pbuf, "}\n\n");
                     }
                     indent_buf(body, ctx->indent);
@@ -21742,7 +21771,19 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                 buf_printf(pbuf, "static int64_t %s(void) {\n", thunk_name);
                 if (thunk_body_buf.len > 0)
                     buf_write(pbuf, thunk_body_buf.data, thunk_body_buf.len);
-                if (ret) {
+                if (ret && apl_boxed) {
+                    /* await-of-spawn-returning-option-segfaults: a by-value
+                     * aggregate goes into the slot as a box of it, as the
+                     * typed spawn's wrapper stores one (async_payload.h). */
+                    const char *bc = emit_type_c_name(ctx, emit_resolve_type(ctx, *apl));
+                    buf_puts(pbuf, "    if (tur_panicking) return 0;\n");
+                    buf_printf(pbuf, "    %s *__b = (%s *)malloc(sizeof(%s));\n", bc, bc, bc);
+                    buf_printf(pbuf, "    if (!__b) { fprintf(stderr, \"async: out of memory\\n\"); abort(); }\n"
+                                     "    *__b = (%s);\n"
+                                     "    TUR_REGION_NOTE_WORDS(__b, sizeof *__b);\n"
+                                     "    return (int64_t)(intptr_t)__b;\n", ret);
+                    free(ret);
+                } else if (ret) {
                     /* async-await-payload-is-int64-only: the expression's
                      * value goes into the slot as its BITS -- `(int64_t)` on
                      * a double was a value conversion (7.25 -> 7). */
@@ -21784,6 +21825,29 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
              * the rest by cast.  An `int` payload (or an unknown provenance,
              * which the elaborator types `int`) is the word itself. */
             const Type *wpl = &e->as.await_.payload;
+            /* await-of-spawn-returning-option-segfaults: a by-value aggregate
+             * payload is a pointer to a box of it (async_payload.h).  Copy it
+             * out; free the box when this await owns the future, which nothing
+             * reads again.  A held future keeps its box (it may be awaited
+             * again).  A rejected future yields 0 after re-raising the panic,
+             * so a zero value stands in and the caller's panic check unwinds. */
+            if (async_payload_is_boxed(wpl)) {
+                const char *bc = emit_type_c_name(ctx, emit_resolve_type(ctx, *wpl));
+                bool own = fx && fx->kind == EX_ASYNC;
+                char *typed = fresh_tmp(ctx);
+                indent_buf(body, ctx->indent);
+                buf_printf(body, "%s %s = {0};\n", bc, typed);
+                indent_buf(body, ctx->indent);
+                if (own)
+                    buf_printf(body, "if (%s) { %s = *(%s *)(intptr_t)(%s); free((void *)(intptr_t)(%s)); }\n",
+                               tmp, typed, bc, tmp, tmp);
+                else
+                    buf_printf(body, "if (%s) %s = *(%s *)(intptr_t)(%s);\n",
+                               tmp, typed, bc, tmp);
+                emit_localvar_record_ctype(typed, bc);
+                free(tmp);
+                return typed;
+            }
             const char *rc = NULL;
             char rexpr[256];
             switch (wpl->kind) {
@@ -21807,27 +21871,6 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                     rc = emit_type_c_name(ctx, *wpl);
                     snprintf(rexpr, sizeof rexpr, "(%s)(intptr_t)(%s)", rc, tmp);
                     break;
-                case TY_STRUCT: case TY_ADT: case TY_APP: {
-                    /* await-of-spawn-returning-option-segfaults: a by-value
-                     * aggregate arrives in the box the spawn's typed wrapper
-                     * made.  An await that owns its future (a spawn written
-                     * at the await) is the box's only reader, so it frees it;
-                     * a held future may be awaited again and keeps it. */
-                    const char *wc = emit_type_c_name(ctx, *wpl);
-                    if (async_payload_is_boxed(ctx, wpl)) {
-                        rc = wc;
-                        if (fx && fx->kind == EX_ASYNC)
-                            snprintf(rexpr, sizeof rexpr,
-                                     "({ %s *__bx = (%s *)(intptr_t)(%s); %s __v = *__bx; free(__bx); __v; })",
-                                     wc, wc, tmp, wc);
-                        else
-                            snprintf(rexpr, sizeof rexpr, "(*(%s *)(intptr_t)(%s))", wc, tmp);
-                    } else if (wc && strcmp(wc, "int64_t") != 0) {
-                        rc = wc;
-                        snprintf(rexpr, sizeof rexpr, "(%s)(intptr_t)(%s)", rc, tmp);
-                    }
-                    break;
-                }
                 default:
                     break;
             }

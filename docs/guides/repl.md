@@ -426,14 +426,28 @@ redirect nobody asked for would corrupt captured output.
 
 ## Editing and history
 
-If the binary was built with `editline` support (the default on macOS and
-most Linux distributions), the REPL provides:
+With libedit (`editline`), the REPL provides:
 
 - **Line editing** -- arrow keys, `Ctrl-A`/`Ctrl-E`, `Ctrl-K`, etc.
 - **History** -- `Up`/`Down` arrows cycle through previous entries.
 - **Completion** -- `Tab` completes known symbol names (when implemented).
 
 Without editline, raw `fgets` input is used with no history or editing.
+
+Where libedit comes from depends on the platform:
+
+| Platform | libedit is | If it is missing |
+| --- | --- | --- |
+| Linux | loaded when the REPL starts (`libedit.so.2`, then `libedit.so.0`) | the REPL prints `;; line editing is off: libedit is not installed` and reads plain lines; `apt-get install libedit2` (Fedora: `dnf install libedit`) turns editing on, with no rebuild |
+| macOS | linked; part of the system | cannot be |
+| Windows | linked statically into `tur.exe` | cannot be |
+
+On Linux nothing else in `tur` depends on it, so a machine without libedit --
+a minimal container image -- still runs every command.
+
+`TUR_NO_LIBEDIT=1` turns line editing off on any platform: the REPL reads plain
+lines and neither reads nor writes `~/.tur_history`. Useful when a terminal
+disagrees with libedit, or to get the same transcript everywhere.
 
 ---
 

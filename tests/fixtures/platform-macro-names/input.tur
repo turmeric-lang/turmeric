@@ -1,0 +1,41 @@
+;; A top-level name that a platform header defines as a lowercase macro must
+;; still emit valid C.  MinGW's <windows.h> has `#define far` and `#define near`
+;; (empty), so `(defn far ...)` lowered to `static int64_t far(int64_t);`, which
+;; the preprocessor turned into a declaration of `int64_t` -- a cc error on
+;; Windows only, with no Turmeric diagnostic.  `pascal` and `cdecl` are the same
+;; header's; `interface`, `small` and `hyper` are the COM/RPC headers'.
+;; Regression for docs/archive/defn-named-far-or-near-fails-on-windows.md.
+;;
+;; Functions and a global only.  A PARAMETER or struct field of one of these
+;; names is still open on Windows:
+;; docs/reported/param-or-field-named-far-or-near-fails-on-windows.md.
+
+(defn far [k : int] : int (+ k 1))
+
+(defn near [k : int] : int (- k 1))
+
+(defn small [k : int] : int (* k 2))
+
+(defn interface [k : int] : int (+ k 100))
+
+(defn pascal [k : int] : int (* k k))
+
+(defn cdecl [k : int] : int (- 0 k))
+
+(def hyper : int 9)
+
+;; A function value, so the name is used as an expression too.
+(defn twice [f : (fn [int] int) k : int] : int (f (f k)))
+
+(defn main [] : int
+  (do
+    (println (far 1))
+    (println (near 1))
+    (println (small 21))
+    (println (interface 1))
+    (println (pascal 7))
+    (println (cdecl 5))
+    (println hyper)
+    (println (twice far 1))
+    (println (twice near 1))
+    0))

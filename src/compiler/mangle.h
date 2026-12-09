@@ -96,7 +96,11 @@ size_t tur_demangle(const char *mangled, char *out, size_t cap);
  * mangle ONLY a bare, non-module-prefixed global whose spelling collides --
  * module-qualified names (`geom__read`) and extern-c bindings (which name the
  * real libc symbol on purpose) are unaffected.  See
- * docs/archive/codegen-user-defn-collides-with-libc-pipe2.md. */
+ * docs/archive/codegen-user-defn-collides-with-libc-pipe2.md.
+ *
+ * Also true for the lowercase object-like macros of the Windows headers
+ * (`far`, `near`, `interface`, ...), which take a bare global's name away just
+ * as a declaration does (docs/archive/defn-named-far-or-near-fails-on-windows.md). */
 int tur_name_collides_libc(const char *name, size_t len);
 
 /* True if `name[0..len)` is a C reserved word (C89 through C23, plus the two

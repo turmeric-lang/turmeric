@@ -10,6 +10,7 @@
 #include "cps.h"
 #include "builtins.h"
 #include "globals.h"
+#include "async_payload.h" /* await-of-spawn-returning-option-segfaults */
 #include "arena.h"
 #include "expr.h"
 #include "effect.h"   /* E2 taint: credit indirect fn-value effect rows */
@@ -12872,14 +12873,6 @@ static const Binding *g_lh_x_bind = NULL;
  * see __dk_join_release_env in emit_dk_runtime.c for why that is safe. */
 static bool g_lh_join_release = false;
 
-/* await-of-spawn-returning-option-segfaults: set by emit_await for the one
- * emit_lifted call that renders the continuation of an await that owns its
- * future, and consumed on entry like g_lh_join_release.  A boxed (Tier C)
- * value the spawn's typed wrapper made is this continuation's alone, so the
- * helper hands the box to the reap list once it has copied the value out:
- * the load itself stays non-consuming, as every continuation load is. */
-static bool g_lh_await_box_reap = false;
-
 /* Emit one lifted helper into ce->helpers.  `xname` is the incoming value
  * parameter name (reset/perform continuation result var); `xt` its full Type
  * (may be NULL for a scalar) so a Tier C aggregate value-param unboxes.  `hcase`
@@ -12909,9 +12902,6 @@ static void emit_lifted(CE *ce, const char *name, LHMode mode,
     bool join_release = g_lh_join_release
                      && (mode == LH_RESUME_CONT || mode == LH_PERFORM_CONT);
     g_lh_join_release = false;
-    bool await_box_reap = g_lh_await_box_reap
-                       && (mode == LH_RESUME_CONT || mode == LH_PERFORM_CONT);
-    g_lh_await_box_reap = false;
     const Binding *resume_k = (mode == LH_RESUME_CONT) ? g_lh_resume_k : NULL;
     g_lh_resume_k = NULL;
     const Binding *x_bind = g_lh_x_bind;
@@ -13018,10 +13008,6 @@ static void emit_lifted(CE *ce, const char *name, LHMode mode,
         indent_buf(&tmp, 4);
         buf_printf(&tmp, "%s %s = %s;\n", xcty, xname, ld);
         free(ld);
-        if (await_box_reap && slot_box_ty(xt)) {
-            indent_buf(&tmp, 4);
-            buf_printf(&tmp, "__dk_reap_ptr_once(%s__slot);\n", xname);
-        }
         if (x_bind) {
             CVar xv; memset(&xv, 0, sizeof xv);
             xv.bind = x_bind; xv.ty = xty; xv.type = xt;
@@ -15859,9 +15845,34 @@ static void emit_await(CE *ce, const CTerm *t) {
      * resume otherwise -- emit_module.c). */
     if (t->as.await.fresh_fut)
         ce_line(ce, "__tur_await_own((void *)(%s));", fsa);
+    /* await-of-spawn-returning-option-segfaults: a by-value aggregate payload
+     * is a pointer to a box of the value (async_payload.h) -- the Tier-C slot
+     * shape, so the continuation's slot_load copies it out as it would any
+     * boxed binder.  An await that owns its future owns that box too: hand it
+     * to the reap list, as slot_store_reap does a box no load frees.  (A body
+     * that parked settles later through __tur_async_resume, which gives the
+     * future a box of its own -- TurAsyncPark.box_size -- and an await parked
+     * on such a future is resumed with it; that rarer box is not reaped.)
+     *
+     * A REJECTED future must not reach the continuation: __tur_await_body
+     * resumes it with 0, and the slot load reads the value out of a NULL box.
+     * So a boxed await re-raises the task's panic itself and unwinds to its
+     * catch first (__tur_await_raise_rejected). */
+    char awv[320];
+    bool boxed_pl = async_payload_is_boxed(t->as.await.x.type);
+    bool reap_box = t->as.await.fresh_fut && boxed_pl;
+    snprintf(awv, sizeof awv, "%s__tur_await_value((void *)(%s))%s",
+             reap_box ? "__dk_reap_ptr(" : "", fsa, reap_box ? ")" : "");
+    char rejchk[512] = "";
+    if (boxed_pl)
+        snprintf(rejchk, sizeof rejchk,
+                 "if (__tur_await_raise_rejected((void *)(%s))) { DKCaught __pcc = __dk_panic_catch(%s); "
+                 "if (__pcc.k) return dk_run(__pcc.k, __pcc.err); return 0; }",
+                 fsa, ce->cur_k);
     if (await_cont_trivial(t)) {
-        ce_line(ce, "if (__tur_await_ready((void *)(%s))) return dk_run(%s, __tur_await_value((void *)(%s)));",
-                fsa, ce->cur_k, fsa);
+        ce_line(ce, "if (__tur_await_ready((void *)(%s))) return dk_run(%s, %s);",
+                fsa, ce->cur_k, awv);
+        if (boxed_pl) ce_line(ce, "%s", rejchk);
         ce_line(ce, "DK *__aws = __dk_reap_node(dk_shift(DK_ROOT_TAG, __tur_await_body, (tur_dkw)%s, %s));",
                 fsa, ce->cur_k);
         ce_line(ce, "tur_dkw __awq = dk_run(__aws, 0);");
@@ -15878,7 +15889,6 @@ static void emit_await(CE *ce, const CTerm *t) {
         bool ok = collect_caps(t->as.await.body, t->as.await.x.id, &cs);
         const CapSet *caps = (ok && cs.n > 0) ? &cs : NULL;
         g_lh_join_release = true;
-        g_lh_await_box_reap = t->as.await.fresh_fut;
         emit_lifted(ce, pname, LH_PERFORM_CONT, pxn, t->as.await.x.ty, t->as.await.x.type,
                     t->as.await.body, NULL, caps);
         char uw[48], uwc[360]; unw_take(uw, sizeof uw, uwc, sizeof uwc);
@@ -15887,6 +15897,7 @@ static void emit_await(CE *ce, const CTerm *t) {
         /* Ready is asked before the env is registered, so a scheduler drain
          * inside it cannot register anything above the env. */
         ce_line(ce, "int __awok = __tur_await_ready((void *)(%s));", fsa);
+        if (boxed_pl) ce_line(ce, "if (!__awok) %s", rejchk);
         char envv[64];
         snprintf(envv, sizeof envv, "0");
         if (caps) {
@@ -15902,8 +15913,8 @@ static void emit_await(CE *ce, const CTerm *t) {
             ce_line(ce, "__dk_reap_ptr((tur_dkw)%s);", envv);
         }
         ce_line(ce, "if (__awok) {");
-        ce_line(ce, "    tur_dkw __awr = %s((tur_dkw)%s, __tur_await_value((void *)(%s)));",
-                pname, envv, fsa);
+        ce_line(ce, "    tur_dkw __awr = %s((tur_dkw)%s, %s);",
+                pname, envv, awv);
         ce_line(ce, "    if (tur_panicking) { DKCaught __pcc = __dk_panic_catch(%s); "
                     "if (__pcc.k) return dk_run(__pcc.k, __pcc.err); return 0; }", ce->cur_k);
         ce_line(ce, "    return dk_run(%s, __awr);", ce->cur_k);
@@ -15944,16 +15955,16 @@ static void emit_await(CE *ce, const CTerm *t) {
         bool ok = collect_caps(t->as.await.body, t->as.await.x.id, &cs);
         const CapSet *caps = (ok && cs.n > 0) ? &cs : NULL;
         g_lh_join_release = true;
-        g_lh_await_box_reap = t->as.await.fresh_fut;
         emit_lifted(ce, aname, LH_RESUME_CONT, axn, t->as.await.x.ty, t->as.await.x.type,
                     t->as.await.body, NULL, caps);
         char uw[48], uwc[360]; unw_take(uw, sizeof uw, uwc, sizeof uwc);
         g_lh_join_release = false;
         free(axn);
         ce_line(ce, "int __awok = __tur_await_ready((void *)(%s));", fsa);
+        if (boxed_pl) ce_line(ce, "if (!__awok) %s", rejchk);
         char *envexpr = emit_cont_env(ce, aname, caps);   /* caps-only env, reaped */
-        ce_line(ce, "if (__awok) return %s(%s, __tur_await_value((void *)(%s)), %s);",
-                aname, envexpr, fsa, ce->cur_k);
+        ce_line(ce, "if (__awok) return %s(%s, %s, %s);",
+                aname, envexpr, awv, ce->cur_k);
         if (caps)
             ce_line(ce, "DK *__awf = %s__dk_reap_node(dk_env_sized(dk_frame_resume_borrow(%s, %s, %s), sizeof(%s_env)))%s;",
                     uw, aname, envexpr, ce->cur_k, aname, uwc);

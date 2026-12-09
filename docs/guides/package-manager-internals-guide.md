@@ -491,7 +491,12 @@ what CMake knows, which covers an `OUTPUT_NAME` that differs from the target
 cmake/build` (`emcmake cmake ... cmake/build-wasm` for `"wasm"`), adding
 `-DCMAKE_POLICY_VERSION_MINIMUM=3.5` on CMake 4 unless
 `TUR_CMAKE_NO_POLICY_MIN` is set, and `-DTUR_FETCH_FORCE_FETCH=ON` when
-`tur fetch --refetch` set that variable. Then `cmake --build`. Afterwards it
+`tur fetch --refetch` set that variable. Then `cmake --build --parallel <n>`,
+with `n` from `tur fetch -j` (`TUR_FETCH_JOBS`), else one per online processor;
+when `CMAKE_BUILD_PARALLEL_LEVEL` is set and `-j` is not, no `--parallel` is
+passed and CMake reads the variable itself. A failed build with more than one
+job is run again with `--parallel 1`, so its error is the last thing printed.
+Afterwards it
 reads the JSON back for each dep's `resolved_via` and updates the lock rows of
 `:url` deps (`:path` deps are never locked).
 

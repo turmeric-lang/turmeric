@@ -1,0 +1,79 @@
+;;; await-of-spawn-returning-option-segfaults: the boxed-aggregate future
+;;; payload (async_payload.h) where the await does NOT own the box, or the
+;;; payload carries a box of its own.
+;;;
+;;; - A future the program holds keeps its box, as it keeps itself: it may be
+;;;   awaited again, and each await copies the value out.  (A held raw spawn
+;;;   future is never freed -- nothing frees one -- so this is not
+;;;   leak-checked; the box is reachable from it.)
+;;; - A record wider than two words comes back through the sret ABI; the
+;;;   wrapper calls the thunk at its real prototype either way.
+;;; - A sum whose payload is itself boxed -- `(Option Pt)`, `(Result Big
+;;;   cstr)` -- reads correctly; the inner box has no owner yet when the
+;;;   scrutinee is an await (await-of-boxed-sum-payload-inner-box-leaks).
+;;; - A task that panics rejects its future, and a CPS await re-raises the
+;;;   panic for the catch-unwind around it instead of resuming its
+;;;   continuation with a NULL box.
+
+(defstruct Pt [x : int y : int])
+(defstruct Big [a : int b : float c : int d : int e : float])
+
+(defn wrap [n : int] : (Option int) (Some n))
+(defn mk [k : int] : Big (Big k 1.5 (* k 2) (* k 3) 2.25))
+
+;; one held future, awaited twice
+(defn held [k : int] : int
+  (let [f (async (fn [] : (Option int) (wrap k)))]
+    (+ (match (await f) (Some v) v (None) 0)
+       (match (await f) (Some v) v (None) 0))))
+
+;; a 40-byte record
+(defn wide [k : int] : int
+  (let [b (await (async (fn [] : Big (mk k))))]
+    (+ (.a b) (+ (.c b) (.d b)))))
+
+(defn wide-floats [k : int] : float
+  (let [b (await (async (fn [] : Big (mk k))))]
+    (+ (.b b) (.e b))))
+
+;; sums whose payload is boxed inside the sum
+(defn wide-res [k : int] : int
+  (match (await (async (fn [] : (Result Big cstr) (if (> k 0) (Ok (mk k)) (Err "no")))))
+    (Ok b)  (.d b)
+    (Err e) -1))
+
+(defn nested [k : int] : int
+  (match (await (async (fn [] : (Option Pt) (if (> k 0) (Some (Pt k (* k 10))) (None)))))
+    (Some p) (+ (.x p) (.y p))
+    (None)   -1))
+
+(defn ostr [k : int] : cstr
+  (match (await (async (fn [] : (Option cstr) (if (> k 0) (Some "yes") (None)))))
+    (Some s) s
+    (None)   "none"))
+
+;; a rejected future under a catch-unwind
+(defn boom-opt [k : int] : (Option int)
+  (if (> k 0) (panic "opt task exploded") (Some 1)))
+
+(defn try-await [k : int] : int
+  (let [r (catch-unwind (fn [] : int
+            (match (await (async (fn [] : (Option int) (boom-opt k))))
+              (Some v) v
+              (None)   0)))]
+    (if (err? r) -1 (ok-val r))))
+
+(defn main [] : int
+  (println (held 21))         ; 42
+  (println (wide 4))          ; 24
+  (println (wide-floats 4))   ; 3.75
+  (println (wide-res 5))      ; 15
+  (println (wide-res 0))      ; -1
+  (println (nested 3))        ; 33
+  (println (nested 0))        ; -1
+  (println (ostr 1))          ; yes
+  (println (ostr 0))          ; none
+  (println (try-await 0))     ; 1
+  (println (try-await 1))     ; -1
+  (println "survived")
+  0)

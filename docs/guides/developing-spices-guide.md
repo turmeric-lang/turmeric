@@ -870,6 +870,26 @@ still resolves through `find_package`, since there is no source copy to prefer.
 > [tur-fetch-system-first-plan.md](https://github.com/turmeric-lang/turmeric/blob/main/docs/archive/history/tur-fetch-system-first-plan.md) for the
 > design rationale and open questions.
 
+#### How many jobs the build runs (`-j`)
+
+`tur fetch` builds `:cmake-deps` with one job per processor. To use fewer --
+on a shared machine, or one short of memory for a large C++ dependency --
+pass `-j`:
+
+```sh
+tur fetch -j 2               # at most two compilers at once
+```
+
+`TUR_FETCH_JOBS=<n>` in the environment does the same, and also reaches the
+builds `tur build` and `tur run` start when a dependency is out of date. If
+neither is given and CMake's own `CMAKE_BUILD_PARALLEL_LEVEL` is set, `tur`
+passes no job count and CMake reads that variable.
+
+When a build with several jobs fails, `tur fetch` runs it once more with one
+job. Everything that compiled is kept, so the second pass goes straight to
+the file that failed and ends on its error, rather than leaving it somewhere
+above the output of the other jobs.
+
 ### Native dependencies shared across spices
 
 `tur` collects `:cmake-deps` from the whole `:spices` closure into one CMake

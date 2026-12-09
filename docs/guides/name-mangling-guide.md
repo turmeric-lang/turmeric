@@ -169,6 +169,7 @@ mangling chokepoint:
 |---|---|---|
 | libc / POSIX symbols the system headers declare | `tur_name_collides_libc` | `static int64_t read(...)` -- "static declaration of 'read' follows non-static declaration" |
 | C reserved words, C89 through C23 | `tur_name_is_c_keyword` | `static int64_t double(int64_t);` -- a syntax error that derails the rest of the file |
+| Lowercase macros of the Windows headers: `far`, `near`, `pascal`, `cdecl`, `interface`, `small`, `hyper` | `tur_name_collides_libc` | `static int64_t far(int64_t);` -- `far` expands to nothing on MinGW, so this declares `int64_t`. Guarded on every host, so a C name does not depend on where the program was compiled. A bare global only, like the libc names: a parameter or field of these names is not guarded, because an inline-C body may name it |
 
 The guard is applied by `raw_name_for_binding` (`emit_core.c`) and mirrored
 byte-for-byte by `elab_mangle_binding_name` (`elab_core.c`), so a definition,
@@ -225,7 +226,7 @@ distinct symbols even though their generated filenames might collide.
 | `tur_demangle(mangled, out, cap)` | `mangle.c` | Inverse: C identifier -> source name |
 | `tur_mangle_bound(src_len)` | `mangle.h` | Worst-case output length (4x input) |
 | `tur_name_is_c_identifier(name, len)` | `mangle.h` | True if name needs no mangling |
-| `tur_name_collides_libc(name, len)` | `mangle.c` | True if the name is a libc/POSIX symbol -- guard with `tur_u_` |
+| `tur_name_collides_libc(name, len)` | `mangle.c` | True if the name is a libc/POSIX symbol or a lowercase macro of the Windows headers -- guard with `tur_u_` |
 | `tur_name_is_c_keyword(name, len)` | `mangle.c` | True if the name is a C reserved word -- guard with `tur_u_` |
 
 ## Spice manifests
