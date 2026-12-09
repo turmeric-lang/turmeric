@@ -1,0 +1,38 @@
+;; owned-unwrap-of-local-value-leaks: a function whose value is the payload of
+;; a fresh (Option (Vec int)) local of its `let` returns a fresh container --
+;; its caller frees it, and may push it.
+
+(defn maybe [n : int] : (Option (Vec int))
+  (if (< n 0) (None) (Some (vec-of n n))))
+
+(defn take [n : int] : (Vec int)
+  (let [o (maybe n)]
+    (unwrap o)))
+
+;; read in scope before it is the value
+(defn take-after-read [n : int] : (Vec int)
+  (let [o (maybe n)
+        k (if (some? o) (vec-len (unwrap o)) 0)]
+    (println k)
+    (unwrap o)))
+
+;; an early return of a fresh one on another path
+(defn take-or-early [n : int] : (Vec int)
+  (let [o (maybe n)]
+    (when (< n 2) (return (vec-of 0)))
+    (unwrap o)))
+
+(defn collect [n : int] : (Vec (Vec int))
+  (let [out (vec-new)]
+    (vec-push! out (take n))
+    (vec-push! out (take-after-read (+ n 1)))
+    out))
+
+(defn main [] : int
+  (println (vec-len (take 3)))
+  (println (vec-len (take-after-read 4)))
+  (println (vec-len (take-or-early 3)))
+  (println (vec-len (take-or-early 1)))
+  (let [c (collect 2)]
+    (println (vec-len c)))
+  0)

@@ -1354,6 +1354,12 @@ struct Binding {
      * otherwise only lent (`(Sum terms)` of an accumulator): a call whose
      * arguments there are fresh is fresh (ov_ds_fresh_call). */
     uint32_t            owned_sum_param_mask;
+    /* owned-param-wrapped-in-sum-leaks: ...or an optional container or a
+     * carrier sum -- `(Ok v)`, `(if bad (None) (Some v))` -- built over the
+     * containers of these parameters, each moved into it on its path and
+     * otherwise only lent: a call whose arguments there are fresh is fresh
+     * (ov_optc_fresh, ov_csum_fresh). */
+    uint32_t            owned_wrap_param_mask;
     /* owned-containers-plan P5: the deep sum parameters this function lends
      * but for a sub-node of the parameter's own def it may hand back as its
      * value -- `(defn tl [l : L] : L (match l (Cons v r) r (Nil) (Nil)))`.
@@ -2382,6 +2388,12 @@ struct Expr {
      * container its parameter lends (Binding.owned_tco_mask): a self tail
      * call's loop owns it from here. */
     bool     owned_tco_fresh;
+    /* owned-param-wrapped-in-sum-other-path-leaks: this `let` is
+     * elab_owned_hoist_fresh_args's binding of a call that wraps fresh
+     * arguments in its optional container or carrier sum
+     * (owned_wrap_param_mask): the call's value, fresh, and each argument
+     * freed after it unless the value holds it. */
+    bool     owned_wrap_fresh;
     /* accumulate-and-return-self-tail-call-leaks (the caller's side): a call
      * of a function that hands back a parameter or a fresh container, given
      * a FRESH container (argument owned_rarg_idx) for that parameter --

@@ -1656,7 +1656,15 @@ Each phase lands with a leak-checked fixture for what it frees and an
      default since 2026-12-06: each fresh leaf sets a flag the scope drop
      runs under, so the element read is left to its container
      ([owned-get-or-default-local-leaks](../archive/owned-get-or-default-local-leaks.md);
-     `owned-get-or-default-local`). The payload `?` unwraps is owned since
+     `owned-get-or-default-local`). When the other branch is another local
+     of the same `let` -- `a`, or the payload `(unwrap o)` -- that local is
+     dropped by its own scope too: its walk follows the `if`'s local as
+     itself (`ov_cond_alias_other`), where a fresh branch used to make it an
+     escape
+     ([owned-get-or-default-arm-local-leaks](../archive/owned-get-or-default-arm-local-leaks.md);
+     `owned-get-or-default-arm-local`). Still leaking: the default of an
+     element type that owns something, whose local takes no flag drop. The
+     payload `?` unwraps is owned since
      2026-12-06: `?` over a typed `Result` / `Option` lowers to a `match`
      whose arm binds the payload, a hand-out, where an `if` over `ok-val`
      left it to nobody
@@ -1671,8 +1679,18 @@ Each phase lands with a leak-checked fixture for what it frees and an
      (`owned_returns_payload_mask`), so it may be returned, pushed into an
      owner (no longer a false TUR-E0719) or read and freed
      ([owned-ok-val-of-result-leaks](../archive/owned-ok-val-of-result-leaks.md);
-     `owned-ok-val-of-result`). Still leaking, safely: that payload, read off
-     a Result LOCAL, handed out of the function. The take of a local's
+     `owned-ok-val-of-result`). That payload read off a fresh sum LOCAL and
+     handed out of the function -- `(let [o (maybe n)] (unwrap o))`,
+     `(if (ok? r) (ok-val r) (vec-new))`, a payload on every leaf, an early
+     `(return (ok-val r))` -- is fresh too since 2026-12-06: the take hands
+     the local on whole (`ov_payload_hand_leaf`, now for a carrier sum as
+     well, and `ov_every_leaf_hands`), on both engines (the interpreter
+     decides the same hand-offs, building no drop)
+     ([owned-unwrap-of-local-value-leaks](../archive/owned-unwrap-of-local-value-leaks.md),
+     [owned-ok-val-of-result-local-leaks](../archive/owned-ok-val-of-result-local-leaks.md);
+     `owned-unwrap-of-local-value`, `owned-ok-val-of-result-local`). Still
+     leaking, safely: an owning other payload on the path that takes the
+     zero value, and a rename of the local before the take. The take of a local's
      payload, `(when (some? o) (vec-push! out (unwrap o)))`, is a move of
      `o` since 2026-12-06, and an `(Option C)` or carrier sum local moved on
      some paths is dropped on the others (`owned-payload-take-on-a-path`).
@@ -1690,6 +1708,19 @@ Each phase lands with a leak-checked fixture for what it frees and an
      value hands out drops it (`owned-sum-payload-returned-from-a-loop`).
      Still leaking, safely: `(unwrap-or (maybe n) (vec-new))`, and
      `(ok-val r)` on one branch beside a fresh container.
+     A function whose value wraps a container parameter -- `(Ok spec)`,
+     `(if bad (None) (Some v))`, a defdata constructor -- is fresh where its
+     argument there is, since 2026-12-06 (`owned_wrap_param_mask`, as
+     `owned_sum_param_mask` is for a deep sum or a struct;
+     [owned-param-wrapped-in-sum-leaks](../archive/owned-param-wrapped-in-sum-leaks.md),
+     `owned-param-wrapped-in-sum`). On a path that does not wrap it, a
+     fresh argument is freed by the caller after the call unless the value's
+     live constructor holds it (`ov_wrap_guard_drop`, a word compare per
+     field, over final facts only; `owned-param-wrapped-in-sum-other-path`,
+     2026-12-09). Still leaking, safely: a local handed in and matched in
+     place, a value holding the container inside a struct, and a callee in
+     a cycle
+     ([owned-param-wrapped-in-sum-other-path-leaks](../reported/owned-param-wrapped-in-sum-other-path-leaks.md)).
    - **S3, as built 2026-12-02: closures in the struct.** In a struct place
      -- one that holds a container -- closures may sit beside the
      containers. A struct of closures alone is not a place: its closures

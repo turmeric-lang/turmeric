@@ -7213,6 +7213,24 @@ static char *emit_let_value(EmitCtx *ctx, Buf *body, const Expr *e) {
                 scp_free_out[n_scp_free] = scp_out;
                 n_scp_free++;
             }
+        } else if (d.plain && let_binding_vsp_box_freeable(ctx, e, i, &d)) {
+            /* match-arm-return-leaks-sum-payload-box: a body that `return`s
+             * somewhere skipped the box free on EVERY path, so
+             * `(let [r (validate it)] (match r (Ok x) (.qty x) (Err e) (return
+             * -1)))` leaked the Ok box on the path that does not return.  The
+             * walk above already counts `(return r)` as an escape, so the box
+             * is freed on the fall-through path and, through the early-exit
+             * channel, at each `return` once its value is in a temp. */
+            vsp_free_names = (char **)realloc(vsp_free_names,
+                (n_vsp_free + 1) * sizeof(char *));
+            vsp_free_types = (Type *)realloc(vsp_free_types,
+                (n_vsp_free + 1) * sizeof(Type));
+            vsp_free_glue = (bool *)realloc(vsp_free_glue,
+                (n_vsp_free + 1) * sizeof(bool));
+            vsp_free_names[n_vsp_free] = name_for_binding(ctx, b);
+            vsp_free_types[n_vsp_free] = b->type;
+            vsp_free_glue[n_vsp_free] = let_binding_vsp_glue(ctx, e, i, &d);
+            n_vsp_free++;
         }
         /* Suppress unused-variable warnings even if the body never refs it. */
         indent_buf(body, ctx->indent);
@@ -7246,6 +7264,31 @@ static char *emit_let_value(EmitCtx *ctx, Buf *body, const Expr *e) {
             buf_putc(&ds, '\0');
             any_scope_drops_push(ctx, ds.data);
             buf_free(&ds);
+        }
+    }
+    /* match-arm-return-leaks-sum-payload-box: the box frees collected for a
+     * body that returns.  The box alone is safe to free at any exit: only `r`
+     * points at it, and `r` does not leave (a match binder or an accessor
+     * copies the payload out).  The payload's glue drops what the payload
+     * owns, which a copy handed out by the `return` would share, so the
+     * channel runs it only where the exits cannot carry a pointer out, as the
+     * spine drop above; elsewhere a returning path frees the box alone. */
+    if (body_has_return_or_throw && n_vsp_free) {
+        bool exits_clean = ctx->current_fn_spine_drop_safe == 1 ||
+                           (ctx->current_fn_spine_drop_safe == 2 &&
+                            emit_spine_exits_unaliased(ctx, e->as.let_.body));
+        for (uint32_t i = 0; i < n_vsp_free; i++) {
+            Buf r; buf_init(&r);
+            int save_indent = ctx->indent;
+            ctx->indent = 0;
+            g_vsp_free_glue = vsp_free_glue[i] && exits_clean;
+            emit_boxed_struct_payload_free(ctx, &r, vsp_free_names[i], vsp_free_types[i]);
+            g_vsp_free_glue = false;
+            ctx->indent = save_indent;
+            for (uint32_t k = 0; k < r.len; k++)
+                if (r.data[k] == '\n') r.data[k] = ' ';
+            push_rendered_drop(ctx, &r);
+            buf_free(&r);
         }
     }
 
@@ -7294,6 +7337,18 @@ static char *emit_let_value(EmitCtx *ctx, Buf *body, const Expr *e) {
         }
         free(locown_names);
         free(locown_types);
+        /* match-arm-return-leaks-sum-payload-box: the fall-through path's box
+         * frees, with the glue the binding admits (a returning path took the
+         * channel above). */
+        for (uint32_t i = 0; i < n_vsp_free; i++) {
+            g_vsp_free_glue = vsp_free_glue[i];
+            emit_boxed_struct_payload_free(ctx, body, vsp_free_names[i], vsp_free_types[i]);
+            g_vsp_free_glue = false;
+            free(vsp_free_names[i]);
+        }
+        free(vsp_free_names);
+        free(vsp_free_types);
+        free(vsp_free_glue);
         g_n_vsp_set = vsp_set_mark;
         ctx->n_ovf_live = ovf_mark;
         /* Close scope */

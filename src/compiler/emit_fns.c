@@ -2306,8 +2306,16 @@ static void emit_tail(EmitCtx *ctx, Buf *body, const Expr *fn_e, FnDef *fd,
         case EX_RETURN:
             /* A `return` in tail position is otherwise just its value.  One
              * that a branch join left drops to run (return_.owed_drops) has to
-             * go through the statement emitter, which runs them. */
-            if (e->as.return_.n_owed > 0) {
+             * go through the statement emitter, which runs them.  So does one
+             * under an open frame or scope-drop list
+             * (tail-return-under-scope-drops-returns-twice): the default path
+             * below wraps the value in a `do` to fire those after it, and the
+             * `do`'s one item, this `return`, emitted the whole return
+             * statement and left `(void)0` for a second `return` -- a C error
+             * in a function returning a struct, `(let [o (mk n)] (match o
+             * (Some a) (return a) (None) ..))`. */
+            if (e->as.return_.n_owed > 0 || ctx->frame_var ||
+                ctx->n_any_scope_drops > 0) {
                 emit_stmt(ctx, body, e);
                 return;
             }
