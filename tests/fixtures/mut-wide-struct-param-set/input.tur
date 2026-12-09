@@ -1,0 +1,18 @@
+;; mut-wide-struct-param-reassigned-is-cc-error: a ^mut parameter wider than
+;; 16 bytes (passed as const T *) is copied to a local the body may set!.
+(defstruct ^copy W [a : int b : int c : int])
+(defn f7 [^mut w : W] : W
+  (do (set! w (W 7 7 7))
+      w))
+(defn f8 [^mut w : W n : int] : int
+  (do (set! w (W (+ (. w a) n) (. w b) 0))
+      (+ (. w a) (. w b))))
+(defn f9 [^mut w : W n : int] : int
+  (if (= n 0) (. w a) (do (set! w (W (+ (. w a) 2) 0 0)) (f9 w (- n 1)))))
+(defn main [] : int
+  (println (. (f7 (W 1 2 3)) c))
+  (let [w (W 1 2 3)]
+    (println (f8 w 10))
+    (println (. w a)))
+  (println (f9 (W 0 0 0) 5))
+  0)

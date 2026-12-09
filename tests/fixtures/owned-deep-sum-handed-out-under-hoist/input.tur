@@ -1,0 +1,50 @@
+;;; owned-deep-sum-handed-out-under-hoist -- in a unit that declares an
+;;; effect, a constructor's call arguments are bound out ahead of it
+;;; (`(let [__ctlhoist_N (vec-of 9)] (Cons __ctlhoist_N t))`), while a plain
+;;; local argument stays in place.  A local handed out through such a
+;;; constructor on some paths -- an arm of the let's value, an early
+;;; `return` -- is still dropped on the others.  Run under ASan's leak check.
+;; owned-containers-plan P5 (round 114)
+(defeffect Ask [] : int)
+
+(defdata L (Nil) (Cons (Vec int) L))
+
+(defstruct Two [a : (Vec int) b : (Vec int)])
+
+(defn mk [n : int] : L
+  (if (= n 0) (Nil) (Cons (vec-of n) (mk (- n 1)))))
+
+(defn sum [^borrow l : L] : int
+  (match l
+    (Nil) 0
+    (Cons v r) (+ (vec-get v 0) (sum r))))
+
+;; a deep-sum local, in a constructor on one arm
+(defn wrapped [n : int d : bool] : L
+  (let [t (mk n)]
+    (if d (Cons (vec-of 9) t) (Nil))))
+
+;; ...in a constructor, by an early return
+(defn wrapped-return [n : int d : bool] : L
+  (let [t (mk n)]
+    (when d (return (Cons (vec-of 9) t)))
+    (Nil)))
+
+;; a container local, in a struct constructor on one arm
+(defn two [d : bool] : (Option Two)
+  (let [v (vec-of 4 5)]
+    (if d (Some (Two (vec-of 1) v)) (None))))
+
+(defn two-sum [o : (Option Two)] : int
+  (match o
+    (Some t) (+ (vec-get (.a t) 0) (vec-get (.b t) 1))
+    (None) 0))
+
+(defn main [] : int
+  (println (sum (wrapped 3 true)))
+  (println (sum (wrapped 3 false)))
+  (println (sum (wrapped-return 3 true)))
+  (println (sum (wrapped-return 3 false)))
+  (println (two-sum (two true)))
+  (println (two-sum (two false)))
+  0)

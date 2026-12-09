@@ -1,0 +1,33 @@
+;; set-bang-open-constructor-refused: a `set!` takes the binding's type as
+;; its value's expected type, as an annotated `let` does its initializer's,
+;; so a constructor whose type arguments only the destination decides --
+;; `None`, `(vec-new)`, `(mutmap-new)` -- takes them from it, and a store
+;; into a struct field, `(set! (.sel s) None)`, takes the field's.  Before,
+;; the open `(Option A)` / `(Vec A)` was compared to the binding's type and
+;; refused.
+
+(defstruct Pos [x : int y : int])
+(def ^mut o : (Option Pos) (Some (Pos 1 2)))
+(def ^mut n : (Option int) (Some 7))
+(def ^mut xs : (Vec int) (vec-new))
+(defstruct Holder [sel : (Option Pos) n : int])
+
+(defn main [] : int
+  (set! o None)
+  (println (match o (Some p) (.x p) (None) -1))     ; -1
+  (set! n None)
+  (println (match n (Some v) v (None) -2))          ; -2
+  (vec-push! xs 1)
+  (set! xs (vec-new))
+  (println (vec-len xs))                            ; 0
+  (let [^mut m : (MutableMap int int) (mutmap-new)
+        ^mut l : (Option Pos) (Some (Pos 3 3))]
+    (mutmap-set! m (hash 1) 1 2)
+    (set! m (mutmap-new))
+    (println (mutmap-len m))                        ; 0
+    (set! l None)
+    (println (match l (Some p) (.y p) (None) -3)))  ; -3
+  (let [^mut hd (Holder (Some (Pos 4 4)) 0)]
+    (set! (.sel hd) None)
+    (println (match (.sel hd) (Some p) (.x p) (None) -4)))  ; -4
+  0)

@@ -1,0 +1,57 @@
+;; owned-containers P5: a container local moved into an owner on a path that
+;; then returns -- `(when bad (vec-push! rows xs) (return 0))` -- was never
+;; dropped on the paths that go on: the scope walk refused the move, and the
+;; per-path hand-off refused the later use.  The move now hands it on and
+;; the `return` leaves without it (ov_move_then_return); every other path
+;; drops it at the scope's end.
+(defn arm-if [c : bool rows : (Vec (Vec int))] : int
+  (let [xs (vec-of 1 2)]
+    (if c (do (vec-push! rows xs) (return 0)) 1)
+    (vec-len xs)))
+
+(defn arm-match [k : int rows : (Vec (Vec int))] : int
+  (let [xs (vec-of 1 2 3)]
+    (match k
+      0 (do (vec-push! rows xs) (return 0))
+      _ 1)
+    (vec-len xs)))
+
+(defn under-when [c : bool rows : (Vec (Vec int))] : int
+  (let [xs (vec-of 1)]
+    (when c (vec-push! rows xs) (return 9))
+    (vec-len xs)))
+
+;; inside a loop: the move leaves the loop and the function at once
+(defn scan [n : int rows : (Vec (Vec int))] : int
+  (let [xs    (vec-of 1 2)
+        ^mut i 0]
+    (while (< i n)
+      (when (= i 3) (vec-push! rows xs) (return 99))
+      (set! i (+ i 1)))
+    (vec-len xs)))
+
+;; beside an arm that moves it and goes on, and one that keeps it
+(defn mixed [k : int rows : (Vec (Vec int))] : int
+  (let [xs (vec-of 5)]
+    (match k
+      0 (do (vec-push! rows xs) (return 0))
+      1 (do (vec-push! rows xs) 1)
+      _ 2)))
+
+;; beside a `return` that leaves with it still held
+(defn two-rets [k : int rows : (Vec (Vec int))] : int
+  (let [xs (vec-of 5 6)]
+    (when (= k 0) (vec-push! rows xs) (return 0))
+    (when (= k 1) (return 1))
+    (vec-len xs)))
+
+(defn main [] : int
+  (let [rows (vec-new)]
+    (println (+ (arm-if true rows) (arm-if false rows)))
+    (println (+ (arm-match 0 rows) (arm-match 1 rows)))
+    (println (+ (under-when true rows) (under-when false rows)))
+    (println (+ (scan 2 rows) (scan 5 rows)))
+    (println (+ (mixed 0 rows) (mixed 1 rows) (mixed 2 rows)))
+    (println (+ (two-rets 0 rows) (two-rets 1 rows) (two-rets 2 rows)))
+    (println (vec-len rows)))
+  0)

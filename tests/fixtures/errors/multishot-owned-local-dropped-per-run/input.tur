@@ -1,0 +1,32 @@
+;; multishot-owned-local-dropped-once-per-run: a local that owns heap data (a
+;; struct with a `ref` field, an `rc`, a `^mut` struct reassigned in a loop)
+;; bound before a perform a `^multishot` handler answers is freed by its
+;; scope's drop once per run -- every run shares the one value, so the second
+;; run freed it again (a double free).  TUR-E0500 refuses each handle.
+
+(defeffect Choose [] : int)
+(defstruct Hold [n : int r : ref<int>])
+
+(defn straight [] : int
+  (let [h (Hold 1 (ref 100))
+        v (perform (Choose))]
+    (+ (.n h) (+ v @(.r h)))))
+
+(defn counted [] : int
+  (let [r (rc/of 100)
+        v (perform (Choose))]
+    (+ v @r)))
+
+(defn lp-own [] : int
+  (let [^mut i 0
+        ^mut h (Hold 1 (ref 100))]
+    (while (< i 1)
+      (let [v (perform (Choose))] (set! h (Hold (+ (.n h) v) (ref @(.r h)))))
+      (set! i (+ i 1)))
+    (+ (.n h) @(.r h))))
+
+(defn main [] : int
+  (println (handle (straight) (Choose [] ^multishot k) (+ (resume k 10) (resume k 20))))
+  (println (handle (counted) (Choose [] ^multishot k) (+ (resume k 10) (resume k 20))))
+  (println (handle (lp-own) (Choose [] ^multishot k) (+ (resume k 10) (resume k 20))))
+  0)

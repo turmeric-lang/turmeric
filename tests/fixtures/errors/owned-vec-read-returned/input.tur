@@ -1,0 +1,11 @@
+;; owned-containers-plan R2: returning a read of a closure element hands out
+;; a borrow the container still owns (TUR-E0720) -- unless the function's
+;; value is only ever such a read, which makes it a read operation of its
+;; argument (owned-returns-read).  This one returns a read or a closure it
+;; was handed, so its callers could not tell a borrow from an owner.
+
+(defn first-or [v : (Vec (fn [int] int)) f : (fn [int] int)] : (fn [int] int)
+  (if (> (vec-len v) 0)
+    (vec-get v 0)
+    f))
+(defn main [] : int 0)

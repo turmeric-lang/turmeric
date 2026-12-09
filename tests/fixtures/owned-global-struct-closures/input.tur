@@ -1,0 +1,84 @@
+;; owned-containers-plan P7 S3 (--enable=owned-containers): a `^mut` global
+;; struct that owns the closures in it -- a closure field, and a Vec and a
+;; MutableMap of closures.  A `set!` frees each closure and container the
+;; new value does not hold; `vec-set!`, `vec-drop-last!` and `mutmap-set!`
+;; over a key free the closure they discard.  A closure field is called in
+;; place, `((. app on-tick) x)`, and a closure element likewise; both calls
+;; are counted, so a closure that reassigns the global while it runs is
+;; freed once it returns.
+;;
+;;   install  -- stores a closure parameter in the field (it is consumed)
+;;   render   -- lent `(& app)`: calls the closures, keeps none
+;;   step     -- rebuilds the struct, handing its closures back
+;;   retarget -- rebuilds it over a new closure (the old one is freed)
+;;
+;; Leak-checked: flag off, every replaced closure and container leaks (928 B
+;; in 17 allocations).
+
+(defstruct App [on-tick  : (fn [int] int)
+                handlers : (Vec (fn [int] int))
+                named    : (MutableMap int (fn [int] int))
+                ticks    : int])
+
+(def ^mut app : App (App (fn [x : int] : int (+ x 1)) (vec-new) (mutmap-new) 0))
+
+(defn adder [k : int] : (fn [int] int) (fn [x : int] : int (+ x k)))
+
+(defn install [f : (fn [int] int)] : nil
+  (set! app (App f (. app handlers) (. app named) (. app ticks))))
+
+(defn add-handler [k : int] : nil
+  (vec-push! (. app handlers) (fn [x : int] : int (+ x k))))
+
+(defn name! [key : int k : int] : nil
+  (mutmap-set! (. app named) key key (fn [x : int] : int (* x k))))
+
+(defn reset-all [] : nil
+  (set! app (App (fn [x : int] : int x) (vec-new) (mutmap-new) 0)))
+
+(defn render [s : &App x : int] : int
+  (let [^mut i 0
+        ^mut acc ((. @s on-tick) x)]
+    (while (< i (vec-len (. @s handlers)))
+      (set! acc (+ acc ((vec-get (. @s handlers) i) x)))
+      (set! i (+ i 1)))
+    acc))
+
+(defn step [s : &App dt : int] : App
+  (App (. @s on-tick) (. @s handlers) (. @s named) (+ (. @s ticks) dt)))
+
+(defn retarget [s : &App k : int] : App
+  (App (fn [x : int] : int (* x k)) (. @s handlers) (. @s named) (. @s ticks)))
+
+(defn main [] : int
+  (println ((. app on-tick) 5))
+  (let [^mut i 0]
+    (while (< i 4)
+      (let [k (* i 10)]
+        (set! app (App (fn [x : int] : int (+ x k)) (. app handlers) (. app named) i)))
+      (set! i (+ i 1))))
+  (println ((. app on-tick) 5))
+  (install (adder 100))
+  (println ((. app on-tick) 5))
+  (add-handler 1)
+  (add-handler 2)
+  (println (render (& app) 10))
+  (vec-set! (. app handlers) 0 (fn [x : int] : int (- x 1)))
+  (println (render (& app) 10))
+  (name! 7 3)
+  (name! 7 4)
+  (println ((mutmap-get (. app named) 7 7) 5))
+  (set! app (App (fn [x : int] : int (do (install (adder 1000)) (+ x 1)))
+                 (. app handlers) (. app named) (. app ticks)))
+  (println ((. app on-tick) 5))
+  (println ((. app on-tick) 5))
+  (vec-push! (. app handlers)
+             (fn [x : int] : int (do (reset-all) (add-handler 100) x)))
+  (println ((vec-get (. app handlers) 2) 5))
+  (println (render (& app) 10))
+  (set! app (step (& app) 2))
+  (set! app (retarget (& app) 3))
+  (println (render (& app) 10))
+  (vec-drop-last! (. app handlers))
+  (println (vec-len (. app handlers)))
+  0)

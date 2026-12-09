@@ -187,6 +187,18 @@ typedef enum DiagCode {
      * prose spelling `option<int>`, silently becomes.  The KB-026 pass that
      * demotes the lone name to an unresolved variable emits this. */
     TUR_W0045_UNKNOWN_TYPE_NAME_IS_TYVAR,
+    /* match-catch-all-arm-before-constructor-arms: an arm follows an
+     * unguarded catch-all (`_` or a bare symbol, which binds the whole
+     * scrutinee -- `None` without parens is one).  Every value reaches the
+     * catch-all first, so the later arm never runs; the compiled `switch`
+     * used to run it anyway (a catch-all is its `default:`), so the engines
+     * disagreed.  The arm is dropped and this warns. */
+    TUR_W0046_MATCH_ARM_AFTER_CATCH_ALL,
+    /* discarded-partial-application-is-silent: a statement is a call with
+     * too few arguments -- `(mutmap-set! m 1 10)`, which takes a hash too --
+     * so it builds a partial application (a closure) whose value is thrown
+     * away, and the function never runs. */
+    TUR_W0047_DISCARDED_PARTIAL_APPLICATION,
     /* MS2: Multi-shot continuation capture analysis */
     TUR_E0500_MULTISHOT_UNIQUE_CAPTURE,       /* ^multishot handler captures a unique/linear value */
     TUR_E0501_MULTISHOT_ANN_OUTSIDE_HANDLER,  /* ^multishot annotation outside a handler continuation */
@@ -557,6 +569,25 @@ typedef enum DiagCode {
      * name; the earlier spellings are no longer accepted.  (Its warning stage
      * was TUR-D0008, which is gone.) */
     TUR_E0718_ATTR_AFTER_NAME,
+    /* owned-containers-plan R1 (--enable=owned-containers): a value handed to
+     * a `^own` parameter -- a push into a container that owns its elements --
+     * is not an owner the caller can give up: a parameter the caller's caller
+     * still owns, a global, another container's element. */
+    TUR_E0719_OWN_ARG_NOT_AN_OWNER,
+    /* owned-containers-plan R2 (--enable=owned-containers): a read out of a
+     * container that owns its elements is a BORROW, kept somewhere that
+     * outlives the container's hold, or used after the element was dropped
+     * or replaced. */
+    TUR_E0720_ELEMENT_BORROW_KEPT,
+    /* owned-containers-plan P6 (--enable=owned-containers): a `^mut` global
+     * holding a closure, in a program that can start a thread, is not freed
+     * on reassignment -- another thread may be calling what it would drop. */
+    TUR_W0721_PLACE_NOT_DROPPED_THREADS,
+    /* owned-containers-plan P6 (--enable=owned-containers): a `set!` of a
+     * global that holds a container (or a struct that holds one) would leak
+     * the one it replaces; dropping it is not built, so it is refused --
+     * a stopgap until plan P7 drops it instead. */
+    TUR_E0722_CONTAINER_GLOBAL_REASSIGNED,
 } DiagCode;
 
 typedef enum DiagLevel {
@@ -922,6 +953,9 @@ size_t diag_files_capacity(void);
  * re-runs the elaboration with no capture frame active. */
 void     diag_push_capture(void);
 uint32_t diag_pop_capture(void);
+/* Is a capture frame active (a speculative elaboration, whose diagnostics
+ * and results may be rolled back)? */
+bool     diag_capture_active(void);
 
 /* Snippet rendering */
 void diag_render_snippet(const SourceFile *f, Span span, const SnippetOpts *opts);

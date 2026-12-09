@@ -1,0 +1,33 @@
+;; closure-struct-field-boxed-reads-as-int, the read: a struct field whose
+;; type is a struct that owns a closure is stored as a box (the owner's slot
+;; is its int64 word), and `(.a t)` was typed as that word -- `(.tag (.a t))`
+;; failed with "no typeclass method found for 'tag'".  It reads the struct
+;; now, dereferenced out of the box as a match binder of the field already
+;; was: fields of it, its closure called, a copy bound by a `let`, passed to
+;; a function, and the owner read again afterwards (the copies are never
+;; dropped, so the closure the owner holds is not freed under it).
+;;
+;; Not leak-checked: the owner local is not dropped at scope exit, so its
+;; box and closure still leak (docs/reported/closure-struct-field-boxed-
+;; reads-as-int.md, the open half).
+
+(defstruct ^copy C [run : (fn [int] int)  tag : int])
+(defstruct Two [a : C  n : int])
+
+(defn dbl [x : int] : int (* x 2))
+(defn use-c [c : C] : int ((.run c) (.tag c)))
+
+(defn main [] : int
+  (let [k 3
+        t (Two (C (fn [x : int] : int (+ x k)) 2) 3)]
+    (println (.tag (.a t)))                 ;; 2
+    (println ((.run (.a t)) 10))            ;; 13
+    (let [c (.a t)]
+      (println ((.run c) 5)))               ;; 8
+    (println (use-c (.a t)))                ;; 5
+    (let [c2 (.a t)]
+      (println (.tag c2)))                  ;; 2
+    (println ((.run (.a t)) 1)))            ;; 4
+  (let [u (Two (C dbl 7) 1)]
+    (println ((.run (.a u)) (.tag (.a u)))))  ;; 14
+  0)

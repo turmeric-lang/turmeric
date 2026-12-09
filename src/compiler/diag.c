@@ -108,6 +108,8 @@ void diag_push_capture(void) {
     capture_depth_++;
 }
 
+bool diag_capture_active(void) { return capture_depth_ > 0; }
+
 uint32_t diag_pop_capture(void) {
     if (capture_depth_ <= 0) return 0;
     capture_depth_--;
@@ -356,6 +358,8 @@ const char *diag_code_to_string(DiagCode code) {
         case TUR_W0043_SESSION_OP_IN_ASYNC:        return "TUR-W0043";
         case TUR_W0044_AWAITER_COMPILED_DIRECT:    return "TUR-W0044";
         case TUR_W0045_UNKNOWN_TYPE_NAME_IS_TYVAR: return "TUR-W0045";
+        case TUR_W0046_MATCH_ARM_AFTER_CATCH_ALL: return "TUR-W0046";
+        case TUR_W0047_DISCARDED_PARTIAL_APPLICATION: return "TUR-W0047";
         /* LT1: Linear type errors */
         case TUR_E0100_LINEAR_DROPPED:             return "TUR-E0100";
         case TUR_E0101_LINEAR_USE_AFTER_CONSUME:   return "TUR-E0101";
@@ -470,6 +474,10 @@ const char *diag_code_to_string(DiagCode code) {
         case TUR_E0716_TAILCALL_NOT_TAIL:          return "TUR-E0716";
         case TUR_E0717_TYPE_DECL_KEYWORD_FLAG:     return "TUR-E0717";
         case TUR_E0718_ATTR_AFTER_NAME:            return "TUR-E0718";
+        case TUR_E0719_OWN_ARG_NOT_AN_OWNER:       return "TUR-E0719";
+        case TUR_E0720_ELEMENT_BORROW_KEPT:        return "TUR-E0720";
+        case TUR_W0721_PLACE_NOT_DROPPED_THREADS:  return "TUR-W0721";
+        case TUR_E0722_CONTAINER_GLOBAL_REASSIGNED: return "TUR-E0722";
         case TUR_E0400_CONTRACT_VIOLATED:          return "TUR-E0400";
         case TUR_E0401_POSTCOND_VIOLATED:          return "TUR-E0401";
         /* No `default:` -- a member added to the enum without a case is a
@@ -571,6 +579,8 @@ DiagCode diag_code_from_string(const char *s) {
     if (strcmp(s, "TUR-W0043") == 0) return TUR_W0043_SESSION_OP_IN_ASYNC;
     if (strcmp(s, "TUR-W0044") == 0) return TUR_W0044_AWAITER_COMPILED_DIRECT;
     if (strcmp(s, "TUR-W0045") == 0) return TUR_W0045_UNKNOWN_TYPE_NAME_IS_TYVAR;
+    if (strcmp(s, "TUR-W0046") == 0) return TUR_W0046_MATCH_ARM_AFTER_CATCH_ALL;
+    if (strcmp(s, "TUR-W0047") == 0) return TUR_W0047_DISCARDED_PARTIAL_APPLICATION;
     /* LT1: Linear type errors */
     if (strcmp(s, "TUR-E0100") == 0) return TUR_E0100_LINEAR_DROPPED;
     if (strcmp(s, "TUR-E0101") == 0) return TUR_E0101_LINEAR_USE_AFTER_CONSUME;
@@ -685,6 +695,10 @@ DiagCode diag_code_from_string(const char *s) {
     if (strcmp(s, "TUR-E0716") == 0) return TUR_E0716_TAILCALL_NOT_TAIL;
     if (strcmp(s, "TUR-E0717") == 0) return TUR_E0717_TYPE_DECL_KEYWORD_FLAG;
     if (strcmp(s, "TUR-E0718") == 0) return TUR_E0718_ATTR_AFTER_NAME;
+    if (strcmp(s, "TUR-E0719") == 0) return TUR_E0719_OWN_ARG_NOT_AN_OWNER;
+    if (strcmp(s, "TUR-E0720") == 0) return TUR_E0720_ELEMENT_BORROW_KEPT;
+    if (strcmp(s, "TUR-W0721") == 0) return TUR_W0721_PLACE_NOT_DROPPED_THREADS;
+    if (strcmp(s, "TUR-E0722") == 0) return TUR_E0722_CONTAINER_GLOBAL_REASSIGNED;
     if (strcmp(s, "TUR-E0400") == 0) return TUR_E0400_CONTRACT_VIOLATED;
     if (strcmp(s, "TUR-E0401") == 0) return TUR_E0401_POSTCOND_VIOLATED;
     return DIAG_CODE_NONE;
@@ -1337,6 +1351,39 @@ static const DiagExplanation diag_explanations_[] = {
       "then stays quiet.\n"
       "See docs/archive/unknown-type-annotation-becomes-implicit-tyvar.md.\n",
     },
+    { TUR_W0046_MATCH_ARM_AFTER_CATCH_ALL,
+      "TUR-W0046: A match arm follows a catch-all arm and never runs\n"
+      "\n"
+      "Arms are tried in order, and an arm whose pattern is `_` or a bare\n"
+      "symbol matches every value: a bare symbol binds the whole scrutinee to\n"
+      "that name.  Every arm after it is dead, and the compiler drops it.\n"
+      "\n"
+      "The usual cause is a nullary constructor written without parens.\n"
+      "`None` in a pattern is a variable named None, not the constructor:\n"
+      "\n"
+      "    (match o None -1 (Some p) p)       ; always -1\n"
+      "    (match o (None) -1 (Some p) p)     ; what was meant\n"
+      "\n"
+      "Write the constructor as `(None)`, or move the catch-all to the end.\n"
+      "See docs/archive/match-catch-all-arm-before-constructor-arms.md.\n",
+    },
+    { TUR_W0047_DISCARDED_PARTIAL_APPLICATION,
+      "TUR-W0047: A call with too few arguments is thrown away and never runs\n"
+      "\n"
+      "A defn called with fewer arguments than it declares is a partial\n"
+      "application: the call builds a function value waiting for the rest and\n"
+      "does not run the body.  As a statement -- a `do` item, or any body form\n"
+      "but the last -- that value is discarded, so the call silently does\n"
+      "nothing:\n"
+      "\n"
+      "    (let [m (mutmap-new)]\n"
+      "      (mutmap-set! m 1 10)        ; takes m, a hash, a key and a value\n"
+      "      (mutmap-len m))             ; => 0\n"
+      "\n"
+      "Pass every argument -- `(mutmap-set! m (hash 1) 1 10)` -- or, when the\n"
+      "function value is what you want, bind it or pass it on.\n"
+      "See docs/archive/discarded-partial-application-is-silent.md.\n",
+    },
     { TUR_W0042_SHADOWS_SPECIAL_FORM,
       "TUR-W0042: Definition shadows a special form\n"
       "\n"
@@ -1572,6 +1619,22 @@ static const DiagExplanation diag_explanations_[] = {
       "    (println x))  ; OK: single use\n"
       "\n"
       "Enable with: turc -Xunique-types myfile.tur\n"
+      "\n"
+      "A move-only struct:\n"
+      "A defstruct (or defdata) without ^copy is ^move, so handing a local of it\n"
+      "to a by-value parameter moves it, and a second use is this error -- even\n"
+      "when the callee only reads it:\n"
+      "\n"
+      "  (defstruct P [x : int y : int])\n"
+      "  (defn rd [b : P] : int (.x b))\n"
+      "  (let [b (P 1 2)]\n"
+      "    (rd b)        ; b moved into rd\n"
+      "    (rd b))       ; ERROR\n"
+      "\n"
+      "Fix: take the parameter by borrow when the callee only reads it,\n"
+      "  (defn rd [^borrow b : P] : int (.x b))\n"
+      "or, when every field is copyable, declare the struct ^copy:\n"
+      "  (defstruct ^copy P [x : int y : int])\n"
       "\n"
       "In effect handler clauses:\n"
       "Every handler continuation k is one-shot (unique) by default. Calling\n"
@@ -2575,6 +2638,12 @@ static const DiagExplanation diag_explanations_[] = {
       "after it, would be used once per resume.  A perform inside a called\n"
       "function is followed (to a depth of four calls).  Consume the value before\n"
       "the perform, or bind it after.\n"
+      "\n"
+      "A value the body owns and frees at its scope's end -- a struct with a ref\n"
+      "or rc field, an rc or ref local, an owning ^mut a loop carries across the\n"
+      "perform -- is refused even when nothing reads it after the perform: every\n"
+      "resume would free it again.  Bind it after the perform, so each run makes\n"
+      "its own.\n"
       "\n"
       "Example of the error:\n"
       "  (defstruct MyData [x :int])\n"
@@ -3654,6 +3723,129 @@ static const DiagExplanation diag_explanations_[] = {
       "error once per attribute and goes on as though it had been written\n"
       "correctly, so one mistake does not bury the rest of the file in follow-on\n"
       "errors.\n",
+    },
+    /* owned-containers-plan R1 */
+    { TUR_E0719_OWN_ARG_NOT_AN_OWNER,
+      "TUR-E0719: a value handed to a `^own` parameter must be one you can give up\n"
+      "\n"
+      "Under --enable=owned-containers a container owns its elements, so a push\n"
+      "(`vec-push!`, `vec-set!`, `vec-of`) MOVES the value in: its parameter is\n"
+      "declared `^own`.  When the value owns memory a copy would share -- a\n"
+      "closure's environment -- the argument must be an owner the caller can\n"
+      "give up:\n"
+      "\n"
+      "  - a fresh value: a lambda written there, a named function, a call that\n"
+      "    returns a fresh closure;\n"
+      "  - a local, whose last use this is.  Using it again afterwards is\n"
+      "    TUR-E0005, and pushing it once per loop turn is refused;\n"
+      "  - the function's own parameter: the function then consumes it, and\n"
+      "    each of its callers must hand it a value it can give up.\n"
+      "\n"
+      "Anything else is refused: a global, another container's element, a\n"
+      "value a lambda captures (a lambda may run more than once, and each run\n"
+      "would hand over the same value).\n"
+      "\n"
+      "Example triggering this error:\n"
+      "  (defn stash [v : (Vec (fn [int] int)) f : (fn [int] int)] : nil\n"
+      "    (vec-push! v f))   ; consumes f\n"
+      "  (stash v (vec-get fs 0))   ; but fs still owns its element\n"
+      "\n"
+      "Fix: move the value (create it here, or use the local once), or share it\n"
+      "with `rc<T>`: make the element type `rc<(fn [int] int)>` and push each\n"
+      "holder its own `(rc/clone r)`.  See docs/upcoming/owned-containers-plan.md.\n",
+    },
+    /* owned-containers-plan R2 */
+    { TUR_E0720_ELEMENT_BORROW_KEPT,
+      "TUR-E0720: a read out of a container borrows the element\n"
+      "\n"
+      "Under --enable=owned-containers a container owns its elements, so\n"
+      "`vec-get` of an element that owns memory -- a closure -- hands out a\n"
+      "BORROW: the element's own handle, usable while the container holds it.\n"
+      "\n"
+      "Allowed: call it, as `((vec-get v 0) x)` or through a `let`; pass it to a\n"
+      "parameter that only calls it.  Refused:\n"
+      "\n"
+      "  - keeping it: returning it, storing it (in a struct, a global, another\n"
+      "    container), passing it to a parameter that may keep it, capturing\n"
+      "    it in a lambda;\n"
+      "  - using it after the container dropped or replaced that element\n"
+      "    (`vec-free`, `vec-set!`, `vec-pop!`, `vec-drop-last!`, `vec-remove!`,\n"
+      "    `vec-replace!`, or a function that may do one of those);\n"
+      "  - in `((vec-get v 0) arg)`, an argument that drops or replaces it.\n"
+      "\n"
+      "Example triggering this error:\n"
+      "  (let [g (vec-get v 0)]\n"
+      "    (vec-free v)\n"
+      "    (g 1))            ; g was borrowed from v\n"
+      "\n"
+      "Fix: to keep an element, take it out -- `vec-pop!`, `vec-remove!` or\n"
+      "`vec-replace!` hand its ownership to you -- or share it with `rc<T>`.\n"
+      "\n"
+      "The same rule covers a `^mut` global that holds a closure (P6): a `set!`\n"
+      "drops the closure it overwrites, so the global can only be called,\n"
+      "`(handler x)`; to hand it on, pass a lambda that calls it.\n"
+      "\n"
+      "And a `^mut` global that holds a container (P7): once some `set!`\n"
+      "reassigns it, it can only be lent -- to the container operations, or to\n"
+      "a function that does not keep it.  A global struct of containers is\n"
+      "read through its fields, `(. state items)`, or lent whole by reference\n"
+      "to a `&State` parameter that does not keep its containers:\n"
+      "\n"
+      "    (defn render [s : &State] : nil (println (vec-len (. @s items))))\n"
+      "    (render (& state))\n"
+      "\n"
+      "(handing the struct itself on moves it).  A function that rebuilds it,\n"
+      "`(set! state (step (& state) dt))`, may take `(& state)` too.\n"
+      "\n"
+      "An optional struct -- a global `(Option Pos)`, or a field of one -- is\n"
+      "read by a `match` in place, `(match sel (Some p) (. p x) (None) 0)`,\n"
+      "whose arms may copy the plain struct out, or lent to a function that\n"
+      "only reads it: a `set!` frees the payload box it replaces.  A getter,\n"
+      "`(defn selected [] : (Option Pos) sel)`, is a read of the global.\n"
+      "See docs/upcoming/owned-containers-plan.md.\n",
+    },
+    /* owned-containers-plan P6 */
+    { TUR_W0721_PLACE_NOT_DROPPED_THREADS,
+      "TUR-W0721: a `^mut` global is not freed on reassignment in a program\n"
+      "that can start threads\n"
+      "\n"
+      "Under --enable=owned-containers a `^mut` global that holds a closure owns\n"
+      "it, and a `set!` drops the closure it overwrites -- deferred while a call\n"
+      "through the global runs.  One that holds a container owns that, and a\n"
+      "`set!` frees the one it replaces, deferred while a use of the global\n"
+      "runs.  A plain global is reachable from every thread, and its count of\n"
+      "uses in flight is not synchronized, so in a program that uses a module\n"
+      "that can start a thread (thread, threadpool, future, taskgroup, session,\n"
+      "httpd) another thread may be using the value a `set!` would free.  The\n"
+      "global is not freed on reassignment there (and does not count its\n"
+      "uses): the old value leaks, as it did before.\n"
+      "\n"
+      "The way out, when one thread uses the global or each thread should have\n"
+      "its own, is `^thread-local`:\n"
+      "\n"
+      "    (def ^thread-local ^mut handler : (fn [int] int) start)\n"
+      "\n"
+      "Each thread then has its own value and calls only its own, so each\n"
+      "thread counts its own calls, a `set!` drops what it replaces in any\n"
+      "program, and a thread's exit drops the value it last held.\n"
+      "See docs/upcoming/owned-containers-plan.md.\n",
+    },
+    /* Retired, but `tur explain` still knows the code, so say what it was. */
+    { TUR_E0722_CONTAINER_GLOBAL_REASSIGNED,
+      "TUR-E0722: a global that holds a container is reassigned (retired)\n"
+      "\n"
+      "Retired 2026-12-05 and never emitted since.  Under\n"
+      "--enable=owned-containers it refused a `set!` of a `^mut` global whose\n"
+      "value no place frees -- a struct nesting a struct with an rc handle, a\n"
+      "sum that holds itself at another type, a global started from another\n"
+      "global's container -- rather than leak the value the `set!` replaced.\n"
+      "\n"
+      "Such a global now keeps what it holds: its `set!` frees nothing, so\n"
+      "the replaced value leaks, and its new value must hold nothing another\n"
+      "owner frees -- fresh values, locals moved in, parts of its own value\n"
+      "or of a global without `^mut` (TUR-E0719 otherwise).  A global that is\n"
+      "a place frees what its `set!` replaces.  The code stays reserved and is\n"
+      "not reused.  See docs/upcoming/owned-containers-plan.md (P7).\n",
     },
     { TUR_E0006_OPERATOR_LOOKUP_FAILED,
       "TUR-E0006: Operator lookup failed\n"

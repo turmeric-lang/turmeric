@@ -1,0 +1,44 @@
+;; A struct that owns its closures, built fresh and handed straight to a
+;; function as an argument -- `(call (Cb 2 (fn ...)))`, or a producer's
+;; result `(call (mk k))` -- leaked the closure env: there was no `let` to
+;; own it, so nothing freed it after the call.  Such an argument is bound to
+;; a hidden temporary now (elab_call_bind_fnfield_args), which owns it as a
+;; `let` would: it frees the closures after the call unless the callee keeps
+;; the struct (the escape walk, nonretain_fnfield_param_mask).  A callee that
+;; stores the struct keeps it: the closure stays callable.
+(defeffect Log [msg : int] : int)
+(defstruct Cb [n : int f : (fn [int] int)])
+(def ^mut held : (Vec Cb) (vec-new))
+
+(defn call [c : Cb] : int ((.f c) (.n c)))
+(defn call2 [a : Cb b : Cb] : int (+ (call a) (call b)))
+(defn mk [k : int] : Cb (Cb 3 (fn [x : int] : int (+ x k))))
+
+(defn t1 [k : int] : int (call (Cb 2 (fn [x : int] : int (* x k)))))
+(defn t2 [k : int] : int (+ 1 (call (mk k))))
+(defn t3 [k : int] : int
+  (call2 (Cb 1 (fn [x : int] : int (+ x k)))
+         (Cb 2 (fn [x : int] : int (* x k)))))
+;; a callee defined below its caller
+(defn t4 [k : int] : int (later (Cb 4 (fn [x : int] : int (- x k)))))
+(defn later [c : Cb] : int (+ 100 (call c)))
+;; kept: stashed in a global Vec, still callable afterwards
+(defn t5 [k : int] : int
+  (do (stash (Cb 1 (fn [x : int] : int (+ x k))))
+      ((.f (vec-get held (- (vec-len held) 1))) 10)))
+(defn stash [c : Cb] : int (do (vec-push! held c) 0))
+(defn t6 [k : int] #fx{Log} : int
+  (+ (perform (Log k)) (call (Cb 2 (fn [x : int] : int (* x k))))))
+
+(defn main [] : int
+  (let [^mut i 1]
+    (while (< i 4)
+      (println (t1 i))
+      (println (t2 i))
+      (println (t3 i))
+      (println (t4 i))
+      (println (t5 i))
+      (println (handle (t6 i) (Log [m] r) (resume r (+ m 1))))
+      (set! i (+ i 1))))
+  (println ((.f (vec-get held 0)) 1))
+  0)

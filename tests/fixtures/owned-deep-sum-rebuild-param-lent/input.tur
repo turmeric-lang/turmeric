@@ -1,0 +1,36 @@
+;; owned-containers P5: a rebuild function (`app` below) handed a list
+;; its caller only lends -- a ^borrow parameter, or a binder of a match on
+;; one.  The callee then frees nothing it is handed, on any call: the
+;; nodes stay the lender's, which reads them after the call.  What the
+;; callee would have freed for the callers that own their list leaks
+;; instead (known-leak); it must never be a use after free.
+(defdata L (Nil) (Cons (Vec int) L))
+
+(defn mk [n : int] : L
+  (if (= n 0) (Nil) (Cons (vec-of n) (mk (- n 1)))))
+
+(defn sum [^borrow l : L] : int
+  (match l
+    (Nil) 0
+    (Cons v r) (+ (vec-get v 0) (sum r))))
+
+(defn app [a : L b : L] : L
+  (match a
+    (Nil) b
+    (Cons v r) (Cons v (app r b))))
+
+(defn whole [^borrow l : L] : int
+  (sum (app l (Nil))))
+
+(defn rest [^borrow l : L] : int
+  (match l
+    (Cons v r) (sum (app r (Nil)))
+    (Nil) 0))
+
+(defn main [] : int
+  (let [x (mk 3)]
+    (println (whole x))                              ; 6
+    (println (rest x))                               ; 3
+    (println (sum x)))                               ; 6
+  (println (sum (app (mk 2) (mk 1))))                ; 4
+  0)

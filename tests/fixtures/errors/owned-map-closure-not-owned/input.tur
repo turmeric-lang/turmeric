@@ -1,0 +1,41 @@
+;; owned-containers-plan P7: under the flag a persistent Map owns the
+;; closures in it (the last version holding one drops it), so what goes in
+;; must be an owner and what comes out is a borrow.  Each is refused:
+;;
+;;   from-global -- stores another global's closure (that global keeps it)
+;;   copy        -- stores a closure read out of another map (that map owns it)
+;;   leak        -- returns a closure read out of a local map, which is dropped
+;;   late        -- calls a read after its map was freed
+;;   main        -- binds a read of the global route table with `let`, once
+;;                  the table is reassigned (a `set!` may free it under the
+;;                  local)
+
+(def ^mut hook : (fn [int] int) (fn [x : int] : int x))
+(def ^mut routes : (Map int (fn [int] int)) (map-new))
+
+(defn route! [k : int] : nil
+  (set! routes (map-assoc routes k (fn [x : int] : int (+ x k)))))
+
+(defn from-global [] : int
+  (let [a (map-assoc (:: (map-new) (Map int (fn [int] int))) 1 hook)]
+    (map-count a)))
+
+(defn copy [b : (Map int (fn [int] int))] : int
+  (let [c (map-assoc (:: (map-new) (Map int (fn [int] int))) 1 (map-get b 1))]
+    (map-count c)))
+
+(defn leak [] : (fn [int] int)
+  (let [m (map-assoc (:: (map-new) (Map int (fn [int] int))) 1 (fn [x : int] : int x))]
+    (map-get m 1)))
+
+(defn late [] : int
+  (let [b (map-assoc (:: (map-new) (Map int (fn [int] int))) 1 (fn [x : int] : int x))
+        f (map-get b 1)]
+    (map-free b)
+    (f 1)))
+
+(defn main [] : int
+  (route! 1)
+  (let [g (map-get routes 1)]
+    (println (g 2)))
+  0)

@@ -1,0 +1,39 @@
+;; owned-containers P7: a generic `vmap` lends each element it reads to a
+;; `^borrow` slot of its function parameter.  A function that returns a value
+;; owning nothing (an int) cannot hand the element back, so `vmap` over a
+;; vector of structs holding containers is allowed -- and frees everything.
+;; (One that returns the element itself is refused: errors/owned-vmap-fn-
+;; returns-element.)
+
+(defstruct Item [id : int tags : (Vec int)])
+
+(defn vmap [A B] [^borrow v : (Vec A) f : (fn [^borrow A] B)] : (Vec B)
+  (let [out    (vec-new)
+        ^mut i 0]
+    (while (< i (vec-len v))
+      (vec-push! out (f (vec-get v i)))
+      (set! i (+ i 1)))
+    out))
+
+;; Forwards its own function parameter: lends on the same condition.
+(defn vmap2 [A B] [^borrow v : (Vec A) f : (fn [^borrow A] B)] : (Vec B)
+  (vmap v f))
+
+(defn get-id [^borrow it : Item] : int (+ 1 (.id it)))
+
+(defn main [] : int
+  (let [items (vec-new)]
+    (vec-push! items (Item 1 (vec-of 1 2)))
+    (vec-push! items (Item 2 (vec-of 3)))
+    (let [ids (vmap items (fn [^borrow it : Item] : int (* 100 (.id it))))
+          gs  (vmap items get-id)
+          ns  (vmap2 items (fn [^borrow it : Item] : int (vec-len (.tags it))))]
+      (println (vec-get ids 0))   ; 100
+      (println (vec-get ids 1))   ; 200
+      (println (vec-get gs 1))    ; 3
+      (println (vec-get ns 0))))  ; 2
+  ;; Scalar elements: the result may own memory -- it cannot be an element.
+  (let [xs (vec-of 1 2 3)
+        vs (vmap xs (fn [^borrow x : int] : (Vec int) (vec-of x x)))]
+    (println (vec-len (vec-get vs 2))))   ; 2
+  0)

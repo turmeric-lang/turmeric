@@ -31,6 +31,11 @@ const struct Binding *drop_glue_defer_root(const struct Expr *d);
  * not run on that exit. */
 bool drop_glue_moved_by_return(const struct Binding *root, const struct Expr *ret);
 
+/* owned-containers-plan P5: is `d` (an EX_DEFER) a container local's scope
+ * drop whose local the early `return` `ret` hands over in its value
+ * (return_.owned_hands)?  Then it must not run on that exit. */
+bool drop_glue_handed_by_return(const struct Expr *d, const struct Expr *ret);
+
 /* caught-panic-skips-scope-exit-drops: may the drop `d` of the EX_DO
  * `do_expr` (one of its trailing drop-glue items) run on the panic exit of a
  * call in the body?  Only when its binding is owned at every such call. */

@@ -1,0 +1,79 @@
+;; owned-containers P5: a container field of a struct local moved into an
+;; owner as a statement -- `(vec-push! rows (.xs a))` -- moves out of the
+;; struct (ov_slocal_field_take).  The local's scope drops its other
+;; containers, and drops the moved field only on the paths that did not
+;; take it.  Its other fields may still be read after the take.
+(defstruct Acc [xs : (Vec int) ys : (Vec int) n : int])
+(defn mk [k : int] : Acc (Acc (vec-of k) (vec-of 1 2 3) k))
+
+;; the take as a statement, then a scalar read
+(defn plain [rows : (Vec (Vec int))] : int
+  (let [a (mk 7)]
+    (vec-push! rows (.xs a))
+    (.n a)))
+
+;; on one arm of an `if`: the other arm drops the field
+(defn one-arm [c : bool rows : (Vec (Vec int))] : int
+  (let [a (mk 1)]
+    (if c (vec-push! rows (.xs a)) (println (vec-len (.xs a))))
+    (.n a)))
+
+;; on two arms of a `match`, the third drops it
+(defn two-arms [k : int rows : (Vec (Vec int))] : int
+  (let [a (mk 2)]
+    (match k
+      0 (vec-push! rows (.xs a))
+      1 (vec-push! rows (.xs a))
+      _ (println k))
+    k))
+
+;; under `when`: the `else` it lacks drops it
+(defn when-take [c : bool rows : (Vec (Vec int))] : int
+  (let [a (mk 5)]
+    (when c (vec-push! rows (.xs a)))
+    (.n a)))
+
+;; nested: a `when` inside a `match` arm
+(defn nested [k : int rows : (Vec (Vec int))] : int
+  (let [a (mk 6)]
+    (match k
+      0 (do (when (> (.n a) 0) (vec-push! rows (.xs a))) 1)
+      _ (do (println (vec-len (.ys a))) 0))
+    (.n a)))
+
+;; after an early `return`, which leaves with the whole struct dropped
+(defn after-return [c : bool rows : (Vec (Vec int))] : int
+  (let [a (mk 3)]
+    (when c (return 0))
+    (vec-push! rows (.xs a))
+    1))
+
+;; in a later binding's init
+(defn in-init [rows : (Vec (Vec int))] : int
+  (let [a (mk 4)
+        u (do (vec-push! rows (.xs a)) 0)
+        m (.n a)]
+    (+ u m)))
+
+;; into a struct a push builds -- a functional update of the local
+(defstruct One [xs : (Vec int) n : int])
+(defn into-ctor [ones : (Vec One)] : int
+  (let [o (One (vec-new) 5)]
+    (vec-push! (.xs o) 9)
+    (vec-push! ones (One (.xs o) (+ (.n o) 1)))
+    (.n (vec-get ones 0))))
+
+(defn main [] : int
+  (let [rows (vec-new)
+        ones (vec-new)]
+    (println (plain rows))
+    (println (+ (one-arm true rows) (one-arm false rows)))
+    (println (+ (two-arms 0 rows) (two-arms 1 rows) (two-arms 2 rows)))
+    (println (+ (after-return true rows) (after-return false rows)))
+    (println (in-init rows))
+    (println (+ (when-take true rows) (when-take false rows)))
+    (println (+ (nested 0 rows) (nested 1 rows)))
+    (println (into-ctor ones))
+    (println (vec-len (.xs (vec-get ones 0))))
+    (println (vec-len rows)))
+  0)

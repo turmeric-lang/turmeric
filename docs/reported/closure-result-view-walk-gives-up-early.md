@@ -104,5 +104,5 @@ and the settled spawn (`esc_spawned_env_drop_ok`).
 
 `(match (await (async (fn [] : (Option int) (wrap k)))) ...)` -- awaiting a
 spawn whose body returns an `(Option int)` and matching the value --
-segfaults. See
+segfaulted (fixed 2026-12-06). See
 [await-of-spawn-returning-option-segfaults](../archive/await-of-spawn-returning-option-segfaults.md).

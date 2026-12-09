@@ -1,0 +1,44 @@
+;; owned-containers-plan P7 (--enable=owned-containers): a `match` on a read
+;; of a glued-sum element -- an `(Option Pos)` or `(Result Pos cstr)` read out
+;; of a container -- only lends the read: each binder copies its struct out
+;; of the payload box, so the arms keep nothing the container owns.  Before,
+;; the match took its scrutinee as a keep and refused it (TUR-E0720), read
+;; directly or bound by `let` first.
+(defstruct Pos [x : int y : int])
+
+(defn px [o : (Option Pos)] : int
+  (match o (Some p) (. p x) (None) -1))
+
+(defn main [] : int
+  (let [v (vec-new)]
+    (vec-push! v (Some (Pos 1 2)))
+    (vec-push! v (None))
+    (vec-push! v (Some (Pos 5 6)))
+    ;; read directly
+    (println (match (vec-get v 0) (Some p) (+ (. p x) (. p y)) (None) -1))
+    (println (match (vec-get v 1) (Some p) (. p x) (None) -1))
+    ;; bound by `let` first, with a guard
+    (let [o (vec-get v 2)]
+      (println (match o
+                 (Some p) (if (> (. p x) 3) (. p y) 0)
+                 (None) -1)))
+    ;; the copy outlives a replacement of the element it was read from
+    (let [q (match (vec-get v 0) (Some p) p (None) (Pos 0 0))]
+      (vec-set! v 0 (Some (Pos 9 9)))
+      (println (. q x)))
+    (println (px (vec-get v 0)))
+    ;; a `(None)` stored over an element, then read and matched
+    (vec-set! v 0 (None))
+    (println (match (vec-get v 0) (Some p) (. p x) (None) -7))
+    (let [^mut i 0
+          ^mut s 0]
+      (while (< i (vec-len v))
+        (set! s (+ s (match (vec-get v i) (Some p) (. p x) (None) 100)))
+        (set! i (+ i 1)))
+      (println s)))
+  (let [r : (Vec (Result Pos cstr)) (vec-new)]
+    (vec-push! r (Ok (Pos 7 8)))
+    (vec-push! r (Err "no"))
+    (println (match (vec-get r 0) (Ok p) (. p x) (Err e) -1))
+    (println (match (vec-get r 1) (Ok p) (. p x) (Err e) 2)))
+  0)

@@ -1,0 +1,89 @@
+;; A match on a let-bound (Result Item cstr) local whose arm returns early
+;; frees the Ok payload box on every path (match-arm-return-leaks-sum-payload-box).
+(defstruct Item [id : int kind : int qty : int])
+(defstruct Named [name : cstr qty : int])
+
+(defstruct P [x : int y : int])
+
+(defn validate [it : Item] : (Result Item cstr)
+  (if (< (.qty it) 0) (Err "negative qty") (Ok it)))
+
+(defn named [n : int] : (Option Named)
+  (if (< n 0) (None) (Some (Named "widget" n))))
+
+;; the Err arm returns; the Ok arm falls through
+(defn qty-or-neg [it : Item] : int
+  (let [r (validate it)]
+    (match r
+      (Ok x) (.qty x)
+      (Err e) (return -1))))
+
+;; the Ok arm returns the payload's copy; the Err arm falls through
+(defn pick [it : Item] : Item
+  (let [r (validate it)]
+    (match r
+      (Ok x) (return x)
+      (Err e) (Item 0 0 0))))
+
+;; the same in tail position, for an Option of a struct: the tail `return`
+;; under the scope's drops emitted a second `return ((void)0)` -- a C error
+;; (tail-return-under-scope-drops-returns-twice)
+(defn mkp [n : int] : (Option P)
+  (if (< n 0) (None) (Some (P n (* 2 n)))))
+
+(defn take-p [n : int] : P
+  (let [o (mkp n)]
+    (match o
+      (Some a) (return a)
+      (None) (P 0 0))))
+
+;; a guard returns before the match is reached
+(defn guarded [it : Item] : int
+  (let [id (.id it)
+        r  (validate it)]
+    (when (= id 0) (return 0))
+    (match r
+      (Ok x) (+ (.qty x) (.kind x))
+      (Err e) -2)))
+
+;; an Option of a struct with a cstr field, early return of a scalar
+(defn name-len [n : int] : int
+  (let [o (named n)]
+    (match o
+      (Some s) (.qty s)
+      (None) (return 99))))
+
+;; the accessor form under a return
+(defn via-ok-val [it : Item] : int
+  (let [r (validate it)]
+    (if (ok? r) (.qty (ok-val r)) (return -3))))
+
+;; a loop: every iteration binds a fresh box, some iterations return
+(defn first-bad [n : int] : int
+  (let [^mut i 0
+        ^mut acc 0]
+    (while (< i n)
+      (let [r (validate (Item i 1 (- 5 i)))]
+        (match r
+          (Ok x) (set! acc (+ acc (.qty x)))
+          (Err e) (return (+ 1000 acc))))
+      (set! i (+ i 1)))
+    acc))
+
+(defn main [] : int
+  (println (qty-or-neg (Item 1 2 3)))
+  (println (qty-or-neg (Item 1 2 -3)))
+  (println (.qty (pick (Item 1 2 7))))
+  (println (.qty (pick (Item 1 2 -7))))
+  (println (.y (take-p 4)))
+  (println (.y (take-p -4)))
+  (println (guarded (Item 0 2 3)))
+  (println (guarded (Item 1 2 3)))
+  (println (guarded (Item 1 2 -3)))
+  (println (name-len 4))
+  (println (name-len -4))
+  (println (via-ok-val (Item 1 2 5)))
+  (println (via-ok-val (Item 1 2 -5)))
+  (println (first-bad 3))
+  (println (first-bad 9))
+  0)

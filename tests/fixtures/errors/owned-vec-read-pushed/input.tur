@@ -1,0 +1,12 @@
+;; owned-containers-plan R1 + R2: a let-bound read is a borrow, not an owner,
+;; so pushing it into another Vec is refused (TUR-E0719).
+
+(defn main [] : int
+  (let [k 5
+        v : (Vec (fn [int] int)) (vec-new)
+        w : (Vec (fn [int] int)) (vec-new)]
+    (vec-push! v (fn [x : int] : int (+ x k)))
+    (let [g (vec-get v 0)]
+      (vec-push! w g))
+    ((vec-get w 0) 1))
+  0)

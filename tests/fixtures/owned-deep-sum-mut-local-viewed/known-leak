@@ -1,0 +1,2 @@
+docs/upcoming/owned-containers-plan.md
+P5 ^mut deep-sum locals: a local whose old value something else views across a set! (a part call, a match binder, another ^mut local) is not freed, so it leaks as before.

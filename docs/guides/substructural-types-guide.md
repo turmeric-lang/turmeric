@@ -375,8 +375,9 @@ function's result is a **borrowed view**.
 
 ## Closures inherit the discipline of what they consume
 
-**A closure that consumes a captured `^linear` or `^unique` value is itself
-linear or unique.** The obligation travels with the closure, so every check that
+**A closure that consumes a captured `^linear`, `^unique` or `^affine` value is
+itself linear or unique** (an `^affine` capture makes it unique: callable at
+most once). The obligation travels with the closure, so every check that
 applied to the captured value applies to the closure that swallowed it:
 
 ```turmeric
@@ -386,37 +387,50 @@ applied to the captured value applies to the closure that swallowed it:
   (f))           ;; ERROR TUR-E0101: linear value used after being consumed
 ```
 
-| Shape | `^linear` | `^unique` |
+| Shape | `^linear` | `^unique` / `^affine` |
 |---|---|---|
 | The consuming closure called twice | `TUR-E0101` | `TUR-E0201` |
 | Aliased first (`g` = `f`), then each called once | `TUR-E0101` | `TUR-E0201` |
+| Called inside a loop's body | `TUR-E0101` | `TUR-E0201` |
+| Handed to a plain `(fn ...)` parameter, returned, or stored in a field or container | `TUR-E0102` | `TUR-E0201` |
 | `(rc/of f)` on the consuming closure | `TUR-E0103` | `TUR-E0202` |
 | The consuming closure never called | `TUR-E0100` | -- |
 
-The last row is not a technicality: a consuming closure that is dropped unused
-means the captured resource is never released, which is exactly what
+The never-called row is not a technicality: a consuming closure that is dropped
+unused means the captured resource is never released, which is exactly what
 "linear value dropped without being consumed" is for.
 
 **Consuming, not merely capturing -- that distinction is the whole rule.** A
 closure that only *reads* its capture is unaffected at any arity; a read-only
-capture called twice is as legal as it ever was. A blanket "captures a linear
-value" rejection would take out every read-only handler closure in the tree
-(the `httpd` middleware family alone), which is why the rule is scoped to
-consumption.
+capture called twice is as legal as it ever was. Passing the capture to a
+`^borrow` parameter is a read. A blanket "captures a linear value" rejection
+would take out every read-only handler closure in the tree (the `httpd`
+middleware family alone), which is why the rule is scoped to consumption.
 
-### Known limitation -- loops
+### Where a consuming closure may go
 
-Linear checking is flow-sensitive but not iteration-sensitive, so one syntactic
-consumption site reads as one consumption however many times it runs:
+There is no call-once function type, so a consuming closure may only be written
+where its obligation is carried along:
+
+- bound by a `let` (the binding is linear or unique, and the checks above
+  apply to it);
+- called where it is written, `((fn [] w))`;
+- the operand of `async`, `thread-spawn` or `catch-unwind`, each of which calls
+  it once;
+- the argument of a `^linear` parameter, or for an at-most-once closure a
+  `^unique` one. Inside the callee the parameter is linear or unique, so a
+  second call there is refused too. `with-region` and `session-spawn` take
+  their thunk this way.
 
 ```turmeric
-(while (< i 3) (f))             ;; accepted
-(while (< i 3) (bytes-free b))  ;; also accepted -- same, without the closure
+(defn call-once [^unique f : (fn [] Res)] : int (peek (f)))
+(let [w (mk 3)]
+  (call-once (fn [] : Res w)))   ;; accepted
 ```
 
-This is a property of the checker, not of closures -- the direct form behaves
-identically, and a closure is neither stronger nor weaker here than writing the
-consumption out by hand.
+Anywhere else -- a plain `(fn ...)` parameter, a function's result, a struct
+field, a container, a `set!` -- the closure would reach a holder that may call
+it twice, handing one captured value to two owners, so it is refused.
 
 ---
 

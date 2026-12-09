@@ -7675,6 +7675,34 @@ static bool method_call_coerce_args(Elab *e, const Form *call,
     return true;
 }
 
+/* field-read-through-borrow-param: wrap `obj` (a `&T` / `&mut T` whose
+ * recorded target is a record ADT with a field named `field`) in the read
+ * through the borrow, the node `(@ obj)` builds.  Anything else -- no full
+ * target, a sum, no such field (a method of that name) -- is left alone. */
+static Expr *elab_field_read_through_borrow(Elab *e, Expr *obj, const char *field) {
+    if (!obj || (obj->type.kind != TY_REF_IMMUT && obj->type.kind != TY_REF_MUT))
+        return obj;
+    const Type *tf = obj->type.as.ref_borrow.target_full;
+    const Type *tb = tf;
+    while (tb && tb->kind == TY_APP && tb->as.app.fn) tb = tb->as.app.fn;
+    if (!tb || tb->kind != TY_ADT || !tb->as.adt_.def) return obj;
+    const AdtDef *adt = tb->as.adt_.def;
+    const CtorDef *ctor = NULL;
+    if (adt_is_flat_product(adt) && adt->n_ctors == 1 && adt->ctors && adt->ctors[0] &&
+        adt->ctors[0]->is_record)
+        ctor = adt->ctors[0];
+    else if (adt_is_narrowed_to_record_variant(*tb) && adt->ctors)
+        ctor = adt->ctors[tb->as.adt_.narrowed_ctor_idx];
+    if (!ctor) return obj;
+    for (uint32_t i = 0; i < ctor->n_fields; i++) {
+        if (!ctor->fields[i].name || strcmp(ctor->fields[i].name, field) != 0) continue;
+        Expr *d = expr_new(e->arena, EX_DEREF, *tf, obj->span);
+        d->as.deref_.expr = obj;
+        return d;
+    }
+    return obj;
+}
+
 static Expr *elab_method_call_impl(Elab *e, const Form *call) {
 
     /* call is (.method obj arg1 arg2 ...)
@@ -7978,7 +8006,15 @@ static Expr *elab_method_call_impl(Elab *e, const Form *call) {
      * This replaces the old "name-only / first-match" approach with a lookup
      * that distinguishes multiple instances of the same typeclass for
      * different types (e.g. MyShow[int] vs MyShow[bool]). */
+    /* owned-containers P5: a scalar field of a match binder one of whose
+     * container fields an arm took (elab_owned_taken_binder_read). */
+    Binding *taken_b = call->as.list.len == 2
+                           ? elab_owned_taken_binder_read(e, call->as.list.items[1], method_name,
+                                                          method_name_len)
+                           : NULL;
+    if (taken_b) taken_b->is_moved = false;
     Expr *obj = elab_form(e, call->as.list.items[1]);
+    if (taken_b) taken_b->is_moved = true;
     if (!obj) return NULL;
     method_arg_release_if_borrowed(e, call, 0, obj);
 
@@ -8040,6 +8076,13 @@ static Expr *elab_method_call_impl(Elab *e, const Form *call) {
          * normal dispatch path (which will report no-method or an unrelated
          * struct-field access). */
     }
+
+    /* field-read-through-borrow-param: `(.f b)` / `(. b f)` on a `&T` /
+     * `&mut T` whose target is a record with a field `f` reads through the
+     * borrow, as `(.f @b)` does.  The unwrap below keeps only the target's
+     * kind, a def-less ADT no field lookup resolves, so the read fell
+     * through to method dispatch ("no typeclass method found for 'f'"). */
+    obj = elab_field_read_through_borrow(e, obj, method_name);
 
     /* Phase 12: EX_GET_FIELD — if the form is exactly (.field s) with no extra
      * args, try to resolve it as a struct field access first. */
@@ -8114,6 +8157,26 @@ static Expr *elab_method_call_impl(Elab *e, const Form *call) {
                                     ftype.as.ref.inner = ctor->fields[i].inner_kind;
                                 else
                                     ftype.as.rc.inner = ctor->fields[i].inner_kind;
+                            } else if (ctor->fields[i].drop_inner_def) {
+                                /* closure-struct-field-boxed-reads-as-int: a
+                                 * nested by-value struct that owns a closure is
+                                 * stored as a box (no full_type, its def in
+                                 * drop_inner_def); the read is the struct, which
+                                 * the emitter derefs out of the box, as a match
+                                 * binder of the field does. */
+                                ftype = type_adt((AdtDef *)ctor->fields[i].drop_inner_def);
+                            } else if (ctor->fields[i].erased_adt &&
+                                       ctor->fields[i].kind == TY_INT &&
+                                       ctor->fields[i].erased_adt->n_type_params == 0 &&
+                                       ctor->fields[i].erased_adt->n_ctors > 1) {
+                                /* struct-field-of-carrier-sum-reads-as-int: a
+                                 * field of a sum that rides the int64 carrier
+                                 * (a defdata with a Vec in a constructor) is
+                                 * stored as that word; the read is the sum, so
+                                 * `(f (. h mode))` takes a `Mode` parameter and
+                                 * a `match` on it binds its fields.  The word
+                                 * is the sum's own C spelling: no conversion. */
+                                ftype = type_adt((AdtDef *)ctor->fields[i].erased_adt);
                             } else {
                                 ftype = type_from_kind(ctor->fields[i].kind);
                             }
@@ -8216,6 +8279,33 @@ static Expr *elab_method_call_impl(Elab *e, const Form *call) {
                             /* effect-row-lost-through-a-constructor-argument:
                              * bind a control-bearing receiver out of the field
                              * read -- see elab_hoist_control_operands. */
+                            /* owned-containers-plan P5: a read of a struct
+                             * built fresh there binds it, so its scope frees
+                             * what the read does not take.  Asked first: the
+                             * `let` it makes binds the receiver out as the
+                             * control hoist below would, and in a unit with
+                             * an effect of its own that hoist's `let` would
+                             * otherwise bind it with no scope to free it. */
+                            if (g_opt_owned_containers) {
+                                Expr *ov = elab_owned_hoist_fresh_field_src(e, out);
+                                if (ov != out) return ov;
+                            }
+                            /* closure-sum-field-handed-out-leaks: a struct
+                             * temporary whose closure-sum fields the read
+                             * does not take is bound, so its scope frees
+                             * them. */
+                            {
+                                Expr *cs = elab_bind_closure_sum_struct_temp(e, out);
+                                if (cs != out) return cs;
+                            }
+                            /* rc-field-of-temp-struct-never-released: a
+                             * plain field read off a struct temporary with an
+                             * rc field binds it, so its scope releases the
+                             * counts. */
+                            {
+                                Expr *rs = elab_bind_rc_struct_temp(e, out);
+                                if (rs != out) return rs;
+                            }
                             return elab_hoist_control_operands(e, out);
                         }
                     }

@@ -1,0 +1,27 @@
+; discarded-partial-application-is-silent: a statement that calls a defn with
+; too few arguments builds a partial application (a closure) and throws it
+; away -- the function never runs.  TUR-W0047 says so.  A partial application
+; that is bound, passed on or returned is a value somebody uses: no warning.
+
+(defn add3 [a : int b : int c : int] : int (+ a (+ b c)))
+
+(defn shout [a : int b : int] : void (println (+ a b)))
+
+(defn apply1 [f : (fn [int] int) x : int] : int (f x))
+
+(defn adder [a : int] : (fn [int int] int) (add3 a))
+
+(defn main [] : int
+  (add3 1 2)
+  (do (shout 1) (println 1))
+  (let [m      (mutmap-new)
+        ^mut i 0]
+    (while (< i 1)
+      (mutmap-set! m 7 70)
+      (set! i (+ i 1)))
+    (println (mutmap-len m)))
+  (let [g (add3 1 2)]
+    (println (g 3)))
+  (println (apply1 (add3 10 20) 30))
+  (println ((adder 100) 20 3))
+  0)

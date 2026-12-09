@@ -1,0 +1,35 @@
+;; owned-containers-plan P5 (--enable=owned-containers): a factory that fills
+;; or reads its container before the lambda that takes it out of the `let`
+;; -- `(vec-push! xs n)` then `(fn [] ... xs ...)` -- still hands it to that
+;; lambda's env.  The uses before the lambda only lend it, the elements own
+;; nothing, and the function still returns a fresh env (its statements run
+;; before the lambda exists), so the caller frees the env and the env frees
+;; the container.  Leak-checked.
+(defn make-gen [n : int] : (fn [] int)
+  (let [xs (:: (vec-new) (Vec int))]
+    (vec-push! xs n)
+    (vec-push! xs (* n 2))
+    (fn [] : int (+ (vec-len xs) (vec-get xs 1)))))
+
+;; read before the lambda
+(defn make-len [n : int] : (fn [int] int)
+  (let [xs (vec-of n n n)]
+    (println (vec-len xs))
+    (fn [x : int] : int (+ x (vec-len xs)))))
+
+;; a map filled before the lambda
+(defn make-lookup [] : (fn [int] int)
+  (let [m (:: (mutmap-new) (MutableMap int int))]
+    (mutmap-set! m (hash 1) 1 10)
+    (mutmap-set! m (hash 2) 2 20)
+    (fn [k : int] : int (mutmap-get m (hash k) k))))
+
+(defn main [] : int
+  (let [g (make-gen 5)]
+    (println (+ (g) (g))))
+  (let [l (make-len 4)]
+    (println (l 1)))
+  (let [f (make-lookup)]
+    (println (+ (f 1) (f 2))))
+  (println ((make-gen 1)))
+  0)

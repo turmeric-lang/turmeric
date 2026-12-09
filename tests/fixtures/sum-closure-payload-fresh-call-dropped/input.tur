@@ -1,0 +1,107 @@
+;; returned-sum-closure-payload-never-dropped: a sum of closures that a
+;; function builds and returns is owned by its caller, which frees the live
+;; arm's closure once its uses -- each only invokes the closure -- are done.
+;; Leak-checked: every shape below leaked its closure env before.
+;;
+;;   in-place       -- `(match (mk-some k) ...)`, the report's repro, 50 turns
+;;   let-bound      -- `(let [o (mk-maybe k)] ...)`, through a wrapper callee
+;;   two-fields     -- a defdata constructor of a closure and an int
+;;   defdata-local  -- a non-generic defdata over a closure literal
+;;   over-sibling   -- `(let [f (fn ...) o (On f)] ...)`: f invoked too
+;;   loop-turns     -- a self tail call in the arm (a CPS backedge), 1000 turns
+;;   joined         -- the callee's payload is a fn-value join, `(if c f (fn ...))`
+;;   named          -- a named function as the payload, `(On inc1)`: the box the
+;;                     constructor builds around it, here, in a callee, and
+;;                     beside an int in a two-field constructor
+
+(defdata H (On (fn [int] int)) (Off))
+(defdata K (Key (fn [int] int) int) (NoKey))
+
+(defn mk-some [k : int] : (Option (fn [int] int))
+  (Some (fn [x : int] : int (+ x k))))
+
+(defn mk-maybe [k : int] : (Option (fn [int] int))
+  (if (> k 0) (mk-some k) (None)))
+
+(defn mk-key [k : int] : K
+  (if (> k 0) (Key (fn [x : int] : int (* x k)) k) (NoKey)))
+
+(defn inc1 [x : int] : int (+ x 1))
+
+(defn pick [c : bool k : int] : (Option (fn [int] int))
+  (Some (if c inc1 (fn [x : int] : int (* x k)))))
+
+(defn in-place [k : int] : int
+  (match (mk-some k)
+    (Some h) (h 10)
+    (None)   0))
+
+(defn let-bound [k : int] : int
+  (let [o (mk-maybe k)]
+    (match o
+      (Some h) (h 20)
+      (None)   0)))
+
+(defn two-fields [k : int] : int
+  (match (mk-key k)
+    (Key h m) (+ m (h 3))
+    (NoKey)   0))
+
+(defn defdata-local [k : int] : int
+  (let [o (On (fn [x : int] : int (- x k)))]
+    (match o
+      (On h) (h 100)
+      (Off)  0)))
+
+(defn over-sibling [k : int] : int
+  (let [f (fn [x : int] : int (+ x (* 2 k)))
+        o (On f)]
+    (+ (f 1) (match o
+               (On h) (h 2)
+               (Off)  0))))
+
+(defn loop-turns [i : int n : int acc : int] : int
+  (if (= i n)
+    acc
+    (match (mk-maybe i)
+      (Some h) (loop-turns (+ i 1) n (+ acc (h 1)))
+      (None)   (loop-turns (+ i 1) n acc))))
+
+(defn joined [c : bool k : int] : int
+  (match (pick c k)
+    (Some h) (h 10)
+    (None)   0))
+
+(defn mk-named [k : int] : H
+  (if (> k 0) (On inc1) (Off)))
+
+(defn named [k : int] : int
+  (let [o (On inc1)
+        p (mk-named k)]
+    (+ (match o
+         (On h) (h 5)
+         (Off)  0)
+       (match p
+         (On h) (h 6)
+         (Off)  0)
+       (match (Key inc1 k)
+         (Key h m) (h m)
+         (NoKey)   0))))
+
+(defn run [i : int n : int acc : int] : int
+  (if (= i n) acc (run (+ i 1) n (+ acc (in-place i)))))
+
+(defn main [] : int
+  (println (run 0 50 0))            ;; 1725
+  (println (let-bound 3))           ;; 23
+  (println (let-bound 0))           ;; 0
+  (println (two-fields 4))          ;; 16
+  (println (two-fields 0))          ;; 0
+  (println (defdata-local 1))       ;; 99
+  (println (over-sibling 5))        ;; 23
+  (println (loop-turns 0 1000 0))   ;; 500499
+  (println (+ (joined true 3)
+              (joined false 3)))    ;; 41
+  (println (named 2))               ;; 16
+  (println (named 0))               ;; 7
+  0)

@@ -1,0 +1,23 @@
+;; A function generic over a container's element that wraps a READ of one --
+;; `(Some (vec-get v 0))`, `(some ...)`, `(Ok ...)` -- hands back a view of an
+;; element the container still owns.  Instantiated at a closure element, the
+;; caller's match freed the closure after the arm (the sum looked like a fresh
+;; closure sum: its payload was no function type, but a type variable), and
+;; the next read of the element jumped through freed memory.
+(defn first-ctor [A] [v : (Vec A)] : (Option A)
+  (if (> (vec-len v) 0) (Some (vec-get v 0)) (None)))
+(defn first-fn [A] [v : (Vec A)] : (Option A)
+  (if (> (vec-len v) 0) (some (vec-get v 0)) (none)))
+(defn first-res [A] [v : (Vec A)] : (Result A int)
+  (if (> (vec-len v) 0) (Ok (vec-get v 0)) (Err 0)))
+(defn main [] : int
+  (let [k 3
+        v : (Vec (fn [int] int)) (vec-new)]
+    (vec-push! v (fn [x : int] : int (+ x k)))
+    (println (match (first-ctor v) (Some g) (g 30) (None) 0))
+    (println (match (first-ctor v) (Some g) (g 31) (None) 0))
+    (println (match (first-fn v) (Some g) (g 32) (None) 0))
+    (println (match (first-fn v) (Some g) (g 33) (None) 0))
+    (println (match (first-res v) (Ok g) (g 34) (Err e) e))
+    (println ((vec-get v 0) 1))
+    0))

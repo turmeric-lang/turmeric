@@ -1,0 +1,155 @@
+;; owned-containers-plan P5 (--enable=owned-containers): a `return` (or `?`)
+;; in a later binding's init leaves before the `let`'s body, where its scope
+;; drops are noted for early exits -- so `(let [v (vec-of 1 2) n (? (parse
+;; s))] ...)` leaked `v` on the `Err` path.  Each such `return` runs the
+;; drops of the locals bound before it (return_.owed_drops), after its value
+;; is computed; not a `return` that hands one over, and not a lambda's own.
+;; A struct handed whole to a later binding still owns its containers until
+;; that binding's init, so a `return` in between drops them; after it, what
+;; it left behind.  A statement before a nested `let` that may `return` no
+;; longer keeps the two apart.  Leak-checked.
+(defeffect Ask [] : int)
+(defstruct Inv [items : (Vec int) names : (Map int cstr) n : int])
+(defn inv-new [] : Inv
+  (Inv (:: (vec-new) (Vec int)) (:: (map-new) (Map int cstr)) 0))
+(defn inv-add [s : Inv id : int nm : cstr] : Inv
+  (do (vec-push! (. s items) id)
+      (Inv (. s items) (map-assoc (. s names) id nm) (+ (. s n) 1))))
+
+(defn parse [s : int] : (Result int cstr)
+  (if (> s 0) (Ok s) (Err "neg")))
+
+(defn show [r : (Result int cstr)] : void
+  (match r
+    (Ok x) (println x)
+    (Err e) (println e)))
+
+;; a plain `return`, its value reading the local it frees
+(defn early [bad : bool] : int
+  (let [v (:: (vec-of 1 2 3) (Vec int))
+        x (if bad (return (vec-get v 2)) 5)]
+    (+ (vec-len v) x)))
+
+;; `?` in two inits, a Map among the locals
+(defn sum-q [s : int] : (Result int cstr)
+  (let [v (:: (vec-of 1 2 3) (Vec int))
+        m (map-assoc (:: (map-new) (Map int int)) 1 10)
+        n (? (parse s))
+        w (:: (vec-of 4 5) (Vec int))
+        k (? (parse (- s 5)))]
+    (Ok (+ (vec-len v) (+ (map-count m) (+ n (+ k (vec-len w))))))))
+
+;; the `return` that hands the local over does not drop it
+(defn hand [bad : bool] : (Option (Vec int))
+  (let [v (:: (vec-of 1 2) (Vec int))
+        x (if bad (return (Some v)) 5)]
+    (do (println (+ (vec-len v) x))
+        None)))
+
+;; a lambda's `return` is the lambda's own
+(defn in-lambda [bad : bool] : int
+  (let [v (:: (vec-of 1 2) (Vec int))
+        f (fn [y : int] : int (if bad (return 1) (+ y 2)))
+        x (f 3)]
+    (+ (vec-len v) x)))
+
+;; nested in a later init's `let`, which has a local of its own
+(defn nested [bad : bool] : int
+  (let [v (:: (vec-of 1 2) (Vec int))
+        x (let [w (:: (vec-of 7 8 9) (Vec int))]
+            (if bad (return (vec-len w)) (vec-len w)))]
+    (+ (vec-len v) x)))
+
+;; a struct handed on: before its successor, after it, and shadowed
+(defn between [k : int] : (Result int cstr)
+  (let [s (inv-new)
+        n (? (parse k))
+        t (inv-add s n "a")]
+    (Ok (+ n (map-count (. t names))))))
+(defn after [k : int] : (Result int cstr)
+  (let [s (inv-new)
+        t (inv-add s 1 "a")
+        n (? (parse k))]
+    (Ok (+ n (vec-len (. t items))))))
+(defn shadow [k : int] : (Result int cstr)
+  (let [s (inv-new)
+        n (? (parse k))
+        s (inv-add s n "a")
+        m (? (parse (- k 3)))]
+    (Ok (+ m (. s n)))))
+
+;; statements that may leave, before a nested `let`
+(defn stmt [bad : bool] : int
+  (let [s (inv-new)]
+    (when bad (return 0))
+    (let [t (inv-add s 1 "a")]
+      (+ (vec-len (. t items)) (map-count (. t names))))))
+(defn stmt-q [k : int] : (Result int cstr)
+  (let [s (inv-new)]
+    (? (parse k))
+    (let [t (inv-add s 1 "a")]
+      (Ok (+ k (. t n))))))
+
+;; a function that performs (CPS-colored)
+(defn asks [bad : bool] : int
+  (let [v (:: (vec-of 1 2) (Vec int))
+        a (perform (Ask))
+        x (if bad (return (+ a 100)) 5)]
+    (+ (vec-len v) (+ a x))))
+
+;; a drop left tentative by a forward callee in a cycle, owed by a return:
+;; emptied once gk turns out to keep its argument, so the return frees
+;; nothing the global holds.  fl's callee only lends: its drop stays.
+(def ^mut store : (Vec (Vec int)) (vec-new))
+(defn fk [u : (Vec int) n : int bad : bool] : int
+  (if (= n 0) (vec-len store)
+    (let [w (vec-of n 1)
+          r (gk w n)
+          x (if bad (return 100) 5)]
+      (+ (vec-len u) (+ r x)))))
+(defn gk [v : (Vec int) n : int] : int
+  (do (vec-push! store v)
+      (fk (vec-of 5) (- n 1) (= n 2))))
+(defn fl [u : (Vec int) n : int bad : bool] : int
+  (if (= n 0) 0
+    (let [w (vec-of n 1)
+          r (gl w n)
+          x (if bad (return 100) 5)]
+      (+ (vec-len u) (+ r x)))))
+(defn gl [v : (Vec int) n : int] : int
+  (+ (vec-len v) (fl (vec-of 5) (- n 1) (= n 2))))
+
+(defn main [] : int
+  (println (early true))
+  (println (early false))
+  (show (sum-q 7))
+  (show (sum-q -1))
+  (show (sum-q 3))
+  (match (hand true)
+    (Some v) (println (vec-len v))
+    None (println 0))
+  (match (hand false)
+    (Some v) (println (vec-len v))
+    None (println 0))
+  (println (in-lambda true))
+  (println (in-lambda false))
+  (println (nested true))
+  (println (nested false))
+  (show (between 4))
+  (show (between -4))
+  (show (after 4))
+  (show (after -4))
+  (show (shadow 5))
+  (show (shadow 2))
+  (show (shadow -1))
+  (println (stmt true))
+  (println (stmt false))
+  (show (stmt-q 4))
+  (show (stmt-q -4))
+  (println (handle (asks true) (Ask [] k) (resume k 7)))
+  (println (handle (asks false) (Ask [] k) (resume k 7)))
+  (println (fk (vec-of 9) 3 false))
+  (println (vec-len store))
+  (println (vec-get (vec-get store 1) 0))
+  (println (fl (vec-of 9) 3 false))
+  0)

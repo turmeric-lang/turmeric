@@ -1,0 +1,47 @@
+;; owned-containers P5: a struct local whose containers sit in a NESTED
+;; struct -- `(Outer k (State k (vec-of 1 2)))` -- frees them at scope exit,
+;; as it frees a direct container field.  Every use of the local must lend
+;; the nested container: read through its path, handed whole to a function
+;; that only lends it, or the nested part handed to one.  Before, only a
+;; direct field's container was dropped, and these leaked.
+
+(defstruct State [ticks : int items : (Vec int)])
+(defstruct Outer [tag : int inner : State])
+(defstruct Deep [d : int o : Outer names : (Vec int)])
+
+(defn show [s : State] : int (+ (. s ticks) (vec-len (. s items))))
+(defn show-outer [o : Outer] : int (+ (. o tag) (show (. o inner))))
+
+;; Never read.
+(defn plain [k : int] : int
+  (let [o (Outer k (State k (vec-of 1 2)))]
+    (. o tag)))
+
+;; Read by its path.
+(defn by-path [k : int] : int
+  (let [o (Outer k (State k (vec-of 1 2)))]
+    (vec-len (. (. o inner) items))))
+
+;; Handed whole to a function that lends the nested part on.
+(defn lent [k : int] : int
+  (let [o (Outer k (State k (vec-of 1 2)))]
+    (show-outer o)))
+
+;; Two levels down, beside a direct container field.
+(defn deep [k : int] : int
+  (let [x (Deep k (Outer k (State k (vec-of 1 2 3))) (vec-of 4))]
+    (+ (. x d) (vec-len (. (. (. x o) inner) items)) (vec-len (. x names)))))
+
+;; Changed in place through its path.
+(defn pushed [k : int] : int
+  (let [o (Outer k (State k (vec-of 1 2)))]
+    (vec-push! (. (. o inner) items) 9)
+    (vec-len (. (. o inner) items))))
+
+(defn main [] : int
+  (println (plain 4))
+  (println (by-path 4))
+  (println (lent 4))
+  (println (deep 4))
+  (println (pushed 4))
+  0)

@@ -1,0 +1,80 @@
+;;; owned-deep-sum-rebuild-local-value -- a function whose value is a rebuild
+;;; call (or a constructor) over a local of its own `let` -- bound fresh, or a
+;;; part of one bound fresh (`u (tl t)`) -- is a fresh source: its caller owns
+;;; what it hands back and frees it.  Before, the value leaked at every caller.
+;;; A list rebuilt, a part rebuilt, a part of a part under a new node, two
+;;; parts appended, a tree inserted into, and one pushed into a vector.  Run
+;;; under ASan's leak check.
+;; owned-containers-plan P5 (round 114)
+(defdata L (Nil) (Cons (Vec int) L))
+(defdata T (Leaf) (Node T (Vec int) T))
+
+(defn mk [n : int] : L
+  (if (= n 0) (Nil) (Cons (vec-of n) (mk (- n 1)))))
+
+(defn sum [^borrow l : L] : int
+  (match l
+    (Nil) 0
+    (Cons v r) (+ (vec-get v 0) (sum r))))
+
+(defn app [a : L b : L] : L
+  (match a
+    (Nil) b
+    (Cons v r) (Cons v (app r b))))
+
+(defn tl [l : L] : L
+  (match l
+    (Cons v r) r
+    (Nil) (Nil)))
+
+(defn ins [t : T k : int] : T
+  (match t
+    (Leaf) (Node (Leaf) (vec-of k) (Leaf))
+    (Node l v r) (if (< k (vec-get v 0)) (Node (ins l k) v r) (Node l v (ins r k)))))
+
+(defn tsum [^borrow t : T] : int
+  (match t
+    (Leaf) 0
+    (Node l v r) (+ (tsum l) (+ (vec-get v 0) (tsum r)))))
+
+;; a rebuild over a local bound fresh
+(defn rebuilt [] : L
+  (let [t (mk 3)]
+    (app t (mk 2))))
+
+;; ...over a part of one
+(defn part-rebuilt [] : L
+  (let [t (mk 3)
+        u (tl t)]
+    (app u (mk 2))))
+
+;; a new node over a part of a part
+(defn part-consed [] : L
+  (let [t (mk 4)
+        u (tl t)
+        x (tl u)]
+    (Cons (vec-of 9) x)))
+
+;; two parts of two locals, appended
+(defn two-parts [] : L
+  (let [a (mk 3)
+        b (mk 2)
+        u (tl a)
+        v (tl b)]
+    (app u v)))
+
+;; a tree inserted into
+(defn tree [] : T
+  (let [t (ins (Leaf) 5)]
+    (ins t 3)))
+
+(defn main [] : int
+  (println (sum (rebuilt)))
+  (println (sum (part-rebuilt)))
+  (println (sum (part-consed)))
+  (println (sum (two-parts)))
+  (println (tsum (tree)))
+  (let [vs (vec-new)]
+    (vec-push! vs (part-rebuilt))
+    (println (sum (vec-get vs 0))))
+  0)

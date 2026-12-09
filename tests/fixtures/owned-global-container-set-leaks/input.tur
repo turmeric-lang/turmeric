@@ -1,0 +1,53 @@
+;; owned-containers-plan P7 (--enable=owned-containers): a `^mut` global
+;; whose value no place frees -- here a struct nesting a struct that holds an
+;; rc handle beside its Vec -- keeps what it holds.  A `set!` frees nothing
+;; of the value it replaces, which leaks (2026-12-05; it was refused,
+;; TUR-E0722), so a read held across one stays valid, and R1 holds at the new
+;; value: it is fresh, built of locals moved in (a `defn` parameter is
+;; consumed, so a setter's callers hand theirs over), or of parts of the
+;; global's own value or of a global without `^mut`
+;; (errors/owned-global-leak-not-owner).  No leak check: the replaced
+;; values leak by design.
+
+(defstruct Counted [items : (Vec int) count : rc<int>])
+(defstruct Shared [inner : Counted n : int])
+
+(def ^mut shared : Shared (Shared (Counted (vec-new) (rc/of 0)) 0))
+(def rk : rc<int> (rc/of 42))
+
+(defn mk [n : int] : Shared
+  (Shared (Counted (vec-of n n) (rc/of n)) n))
+
+(defn put [c : Counted] : void
+  (set! shared (Shared c 5)))
+
+(defn main [] : int
+  ;; A fresh value.
+  (set! shared (Shared (Counted (vec-of 1 2) (rc/of 1)) 1))
+  (println (vec-len (.items (.inner shared))))
+  ;; Locals moved in (using `v` or `c` again would be TUR-E0005).
+  (let [v (vec-of 1 2 3)
+        c (Counted v (rc/of 5))]
+    (set! shared (Shared c 3)))
+  (vec-push! (.items (.inner shared)) 9)
+  (println (vec-len (.items (.inner shared))))
+  (println @(.count (.inner shared)))
+  ;; A read held across the `set!`: the old value leaks, so it stays.
+  (let [it (.items (.inner shared))]
+    (set! shared (mk 2))
+    (println (vec-len it)))
+  ;; A builder's result, in a loop.
+  (let [^mut i 0]
+    (while (< i 4)
+      (set! shared (mk i))
+      (set! i (+ i 1))))
+  (println (.n shared))
+  ;; A clone of a global's handle: the global keeps its count.
+  (set! shared (Shared (Counted (vec-new) (rc/clone rk)) 4))
+  (println (rc/strong-count rk))
+  ;; A setter: its parameter is consumed.
+  (put (Counted (vec-of 6 6 6 6 6) (rc/of 6)))
+  (let [c (Counted (vec-of 1) (rc/of 7))]
+    (put c))
+  (println (+ (.n shared) (vec-len (.items (.inner shared)))))
+  0)

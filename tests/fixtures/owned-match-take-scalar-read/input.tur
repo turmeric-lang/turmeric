@@ -1,0 +1,81 @@
+;; owned-containers P5: an arm that moves a container field of its binder
+;; into an owner, `(vec-push! kept (.toks p))`, moved that field -- not the
+;; scalars beside it.  A later `(.n p)` in the same arm reads the binder
+;; still (it was TUR-E0005 under the flag), and the arm frees the struct's
+;; other container as before.  The move may sit under an `if`, a `let` or a
+;; nested `match` of the arm: the leaves after it free the rest of the
+;; struct, and the others all of the scrutinee.
+(defstruct Parsed [toks : (Vec int) errs : (Vec int) n : int ok : bool])
+
+(defn parse [k : int] : (Result Parsed cstr)
+  (if (> k 0)
+    (Ok (Parsed (vec-of k 1) (vec-of 5) k (> k 2)))
+    (Err "neg")))
+
+;; the scalar as the arm's value
+(defn collect [k : int kept : (Vec (Vec int))] : int
+  (match (parse k)
+    (Ok p) (do (vec-push! kept (.toks p)) (.n p))
+    (Err e) 0))
+
+;; read twice, under an `if`, bound by a `let`
+(defn collect2 [k : int kept : (Vec (Vec int))] : int
+  (match (parse k)
+    (Ok p) (do (vec-push! kept (.toks p))
+               (let [m (.n p)]
+                 (if (.ok p) (+ m (.n p)) (- 0 m))))
+    (Err e) -1))
+
+;; a let-bound scrutinee
+(defn collect3 [k : int kept : (Vec (Vec int))] : int
+  (let [r (parse k)]
+    (match r
+      (Ok p) (do (vec-push! kept (.errs p)) (* 10 (.n p)))
+      (Err e) 0)))
+
+;; the move under an `if` of the arm: the other branch reads the field
+(defn maybe-keep [k : int kept : (Vec (Vec int))] : int
+  (match (parse k)
+    (Ok p) (if (.ok p)
+             (do (vec-push! kept (.toks p)) 1)
+             (vec-len (.toks p)))
+    (Err e) 0))
+
+;; ...under a `let` of the arm, the scalar read first
+(defn keep-let [k : int kept : (Vec (Vec int))] : int
+  (match (parse k)
+    (Ok p) (let [m (.n p)]
+             (vec-push! kept (.toks p))
+             m)
+    (Err e) 0))
+
+;; ...under an arm of another `match`
+(defn keep-some [k : int o : (Option int) kept : (Vec (Vec int))] : int
+  (match (parse k)
+    (Ok p) (match o
+             (Some x) (do (vec-push! kept (.toks p)) (+ x (.n p)))
+             (None)   -1)
+    (Err e) 0))
+
+(defn main [] : int
+  (let [kept (:: (vec-new) (Vec (Vec int)))]
+    (println (collect 3 kept))
+    (println (collect 0 kept))
+    (println (collect2 4 kept))
+    (println (collect2 1 kept))
+    (println (collect2 -1 kept))
+    (println (collect3 7 kept))
+    (println (collect3 -7 kept))
+    (println (maybe-keep 6 kept))
+    (println (maybe-keep 2 kept))
+    (println (maybe-keep 0 kept))
+    (println (keep-let 8 kept))
+    (println (keep-let 0 kept))
+    (println (keep-some 9 (Some 100) kept))
+    (println (keep-some 9 (None) kept))
+    (println (keep-some -9 (Some 1) kept))
+    (println (vec-len kept))
+    (println (vec-get (vec-get kept 0) 0))
+    (println (vec-get (vec-get kept 3) 0))
+    (println (vec-get (vec-get kept 5) 0)))
+  0)

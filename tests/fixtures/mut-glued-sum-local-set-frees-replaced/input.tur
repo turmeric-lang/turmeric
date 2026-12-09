@@ -1,0 +1,60 @@
+;; mut-glued-sum-local-set-frees-replaced: a `^mut` local of a sum whose
+;; payload is a boxed struct, every `set!` of it a fresh sum.  Each store frees
+;; the box it replaces; the scope frees the last one, or the `let` hands it out
+;; and the caller frees it (the search loop, `find`).  Leak-checked: each of
+;; these leaked every box the local ever held
+;; (docs/reported/mut-glued-sum-local-set-leaks.md).
+(defstruct Pos [x : int y : int])
+(defn bump [o : (Option Pos)] : (Option Pos)
+  (match o (Some p) (Some (Pos (+ (.x p) 1) (.y p))) (None) (None)))
+(defn y-of [o : (Option Pos)] : int (match o (Some p) (.y p) (None) -1))
+;; replaced in a loop, read at the end
+(defn loop-set [n : int] : int
+  (let [^mut out (None) ^mut i 0]
+    (while (< i n)
+      (set! out (Some (Pos i (* i 2))))
+      (set! i (+ i 1)))
+    (match out (Some p) (.y p) (None) -1)))
+;; the new value reads the old one
+(defn reads-old [] : int
+  (let [^mut out (Some (Pos 1 7))]
+    (set! out (bump out))
+    (set! out (bump out))
+    (match out (Some p) (.x p) (None) -1)))
+;; replaced inside an arm that matched it (the binder is a copy)
+(defn in-arm [] : int
+  (let [^mut out (Some (Pos 1 7))]
+    (match out
+      (Some p) (do (set! out (None)) (.y p))
+      (None) 0)))
+;; the tail-call path: the let's value is a number
+(defn to-none [] : int
+  (let [^mut out (Some (Pos 3 4))]
+    (set! out (None))
+    (y-of out)))
+;; handed out as the let's value: the caller frees the last box
+(defn handed [] : (Option Pos)
+  (let [^mut out (Some (Pos 1 7))]
+    (set! out (Some (Pos 5 6)))
+    out))
+(defn find [k : int] : (Option Pos)
+  (let [^mut out (None) ^mut i 0]
+    (while (< i 5)
+      (when (= i k) (set! out (Some (Pos i 9))))
+      (set! i (+ i 1)))
+    out))
+(defn two [] : int
+  (let [^mut a (Some (Pos 1 7)) ^mut b (Some (Pos 2 8))]
+    (set! a (Some (Pos 3 9)))
+    (set! b (Some (Pos 4 10)))
+    (+ (y-of a) (y-of b))))
+(defn main [] : int
+  (println (loop-set 4))
+  (println (reads-old))
+  (println (in-arm))
+  (println (to-none))
+  (println (y-of (handed)))
+  (println (y-of (find 2)))
+  (println (y-of (find 9)))
+  (println (two))
+  0)

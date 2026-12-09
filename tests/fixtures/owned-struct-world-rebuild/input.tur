@@ -1,0 +1,57 @@
+;; A world struct rebuilt by value: its initial value is a call of a function
+;; that builds it over fresh containers (a place, not TUR-E0722), a `set!`
+;; lends it to the rebuild, a let chain of rebuilds hands each version on and
+;; frees the map version each step replaces, and a struct local's container
+;; field frees what its elements own (each entity's tags).
+(defstruct Ent [id : int tags : (Vec cstr) hp : int])
+(defstruct World [ents : (Vec Ent) names : (Map int cstr) tick : int])
+
+(defn ent-new [id : int] : Ent
+  (Ent id (:: (vec-new) (Vec cstr)) 10))
+
+(defn world-new [] : World
+  (World (:: (vec-new) (Vec Ent)) (:: (map-new) (Map int cstr)) 0))
+
+(defn spawn [w : World id : int nm : cstr] : World
+  (let [e (ent-new id)]
+    (vec-push! (. e tags) "fresh")
+    (vec-push! (. w ents) e)
+    (World (. w ents) (map-assoc (. w names) id nm) (+ (. w tick) 1))))
+
+(defn alive [w : &World] : int
+  (let [^mut i 0
+        ^mut n 0]
+    (while (< i (vec-len (. @w ents)))
+      (when (> (. (vec-get (. @w ents) i) hp) 0) (set! n (+ n 1)))
+      (set! i (+ i 1)))
+    n))
+
+(defn tag-count [w : &World] : int
+  (let [^mut i 0
+        ^mut n 0]
+    (while (< i (vec-len (. @w ents)))
+      (set! n (+ n (vec-len (. (vec-get (. @w ents) i) tags))))
+      (set! i (+ i 1)))
+    n))
+
+(defn run [] : int
+  (let [w (world-new)
+        w (spawn w 1 "a")
+        w (spawn w 2 "b")]
+    (+ (alive (& w)) (* 10 (tag-count (& w))) (* 100 (map-count (. w names))))))
+
+(def ^mut world (world-new))
+
+(defn step! [] : void
+  (let [t (+ (. world tick) 1)]
+    (set! world (spawn world t "g"))))
+
+(defn main [] : int
+  (println (run))
+  (step!)
+  (step!)
+  (step!)
+  (println (alive (& world)))
+  (println (map-count (. world names)))
+  (println (. world tick))
+  0)

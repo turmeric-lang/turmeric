@@ -1,0 +1,19 @@
+;; A sum on the int64 carrier (a container field puts it there) whose match
+;; arm hands out its recursive field, `(Cons v r) r`: the field IS the node,
+;; so the arm's move discharge must not free it as the box a by-value
+;; recursive field is copied out of (a use after free of the value handed
+;; out).  The parent node itself still leaks flag-off: known-leak.
+(defdata L (Nil) (Cons (Vec int) L))
+
+(defn mk [n : int] : L (if (= n 0) (Nil) (Cons (vec-of n) (mk (- n 1)))))
+(defn len [^borrow l : L] : int (match l (Nil) 0 (Cons v r) (+ 1 (len r))))
+
+(defn tl [n : int] : int
+  (let [l (mk n)
+        t (match l (Cons v r) r (Nil) (Nil))]
+    (len t)))
+
+(defn main [] : int
+  (println (tl 3))
+  (println (tl 1))
+  0)

@@ -1,0 +1,65 @@
+;; owned-containers-plan P7 (--enable=owned-containers): a `^mut` global of
+;; an `(Option Pos)`.  The option is stored in the global, its `Pos` in a box
+;; of its own, so the global owns that box, and a `set!` frees it when the
+;; new value does not hold it.  The new value must be one whose box nothing
+;; else holds: its constructor, a call of a function that builds one (`mk`),
+;; a local bound to one of those and used only there, or the global itself.
+;;
+;;   sx -- the global lent to a function that only reads it
+;;   cur -- a getter: its value is the global's, so a call of it is a read
+;;          of the global, lent or matched in place as the global is
+;;   reads-then-bumps -- the global lent to a function that reassigns it
+;;          while it holds the option, so the free waits until it returns
+;;          (the call is counted) and the read after the `set!` sees the old
+;;          payload
+;;   copy-out -- a match arm that copies the plain `Pos` out, which stays
+;;          readable after the `set!` frees the box
+;;
+;; Refused instead (errors/owned-global-sum-place-kept): the global bound by
+;; `let`, stored, or returned by a function checked after a caller kept its
+;; value; another global's option; a local used again after the `set!`.
+
+(defstruct Pos [x : int y : int])
+(def ^mut o : (Option Pos) None)
+
+(defn sx [v : (Option Pos)] : int (match v (Some p) (.x p) (None) -1))
+(defn mk [n : int] : (Option Pos) (if (> n 0) (Some (Pos n n)) None))
+(defn cur [] : (Option Pos) o)
+(defn bump! [] : int (do (set! o (Some (Pos 100 0))) 0))
+(defn reads-then-bumps [v : (Option Pos)] : int
+  (let [a (sx v)]
+    (bump!)
+    (+ a (sx v))))
+
+(defn copy-out [] : int
+  (match o
+    (Some p) (do (set! o (Some (Pos (+ (.x p) 1) 0)))
+                 (.x p))
+    (None) -1))
+
+(defn main [] : int
+  (println (sx o))                         ; -1
+  (set! o (Some (Pos 3 4)))
+  (println (sx o))                         ; 3
+  (set! o o)
+  (println (sx (cur)))                     ; 3
+  (let [n (Some (Pos 5 6))]
+    (set! o n))
+  (println (match (cur) (Some p) (.y p) (None) -1))   ; 6
+  (set! o (mk 7))
+  (println (sx o))                         ; 7
+  (set! o (mk 0))
+  (println (sx o))                         ; -1
+  (set! o (Some (Pos 8 9)))
+  (println (copy-out))                     ; 8
+  (println (sx o))                         ; 9
+  (println (reads-then-bumps o))           ; 18
+  (println (sx o))                         ; 100
+  (set! o (if (> (sx o) 50) (Some (Pos 1 1)) None))
+  (println (sx (cur)))                     ; 1
+  (let [^mut i 0]
+    (while (< i 3)
+      (set! o (Some (Pos i i)))
+      (set! i (+ i 1))))
+  (println (sx o))                         ; 2
+  0)

@@ -1,0 +1,39 @@
+;; sum-local-of-closure-struct-leaks, the negative: a sum local whose
+;; closures sit in a boxed struct is NOT dropped when a copy gets out -- the
+;; binder handed out as the value (ra), the local returned whole (rb) or
+;; stored in a global (rc), the binder handed to a function that stores it
+;; (rd), the local captured by a returned lambda (re), or the binder's
+;; closure field handed out (rf).  Each closure still runs afterwards.
+(defstruct Handler [f : (fn [int] int) n : int])
+(defdata Slot (Full Handler) (Empty))
+(def ^mut gs : Slot (Empty))
+(def ^mut gh : Handler (Handler (fn [x : int] : int x) 0))
+(defn inc0 [x : int] : int (+ x 0))
+(defn stash [h : Handler] : int (do (set! gh h) 0))
+(defn ra [] : Handler
+  (let [s (Full (Handler (fn [x : int] : int {x + 1}) 2))]
+    (match s (Full h) h (Empty) (Handler inc0 0))))
+(defn rb [] : Slot
+  (let [s (Full (Handler (fn [x : int] : int {x + 2}) 2))] s))
+(defn rc [] : int
+  (let [s (Full (Handler (fn [x : int] : int {x + 3}) 2))]
+    (do (set! gs s) 0)))
+(defn rd [] : int
+  (let [s (Full (Handler (fn [x : int] : int {x + 4}) 2))]
+    (match s (Full h) (stash h) (Empty) 0)))
+(defn re [] : (fn [int] int)
+  (let [s (Full (Handler (fn [x : int] : int {x + 5}) 2))]
+    (fn [y : int] : int (match s (Full h) ((. h f) y) (Empty) 0))))
+(defn rf [] : (fn [int] int)
+  (let [s (Full (Handler (fn [x : int] : int {x + 6}) 2))]
+    (match s (Full h) (. h f) (Empty) inc0)))
+(defn main [] : int
+  (let [a (ra)] (println ((. a f) 10)))
+  (println (match (rb) (Full h) ((. h f) 10) (Empty) 0))
+  (rc)
+  (println (match gs (Full h) ((. h f) 10) (Empty) 0))
+  (rd)
+  (println ((. gh f) 10))
+  (println ((re) 10))
+  (println ((rf) 10))
+  0)

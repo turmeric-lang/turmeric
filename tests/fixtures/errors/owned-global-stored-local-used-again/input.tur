@@ -1,0 +1,11 @@
+;; owned-containers-plan P6, R1: a local stored into a place is moved; the
+;; place drops it on the next `set!`, so the local may not be called again.
+
+(defn zero [x : int] : int 0)
+(def ^mut handler : (fn [int] int) zero)
+
+(defn main [] : int
+  (let [f (fn [x : int] : int (* x 2))]
+    (set! handler f)
+    (println (f 3)))
+  0)

@@ -1,0 +1,23 @@
+;; A Vec element read passed straight to a function-valued parameter whose
+;; parameter is a (Vec int): the emitted C types that slot as a pointer, and
+;; the call passed the element's carrier word unconverted (int64_t to a
+;; pointer parameter -- an error under clang and gcc 14). Directly, through a
+;; let-bound alias of the parameter, and through a let. The slots are ^borrow,
+;; so the same program also holds under --enable=owned-containers.
+(defn app [vs : (Vec (Vec int)) f : (fn [^borrow (Vec int)] int)] : int
+  (f (vec-get vs 0)))
+
+(defn app-alias [vs : (Vec (Vec int)) f : (fn [^borrow (Vec int)] int)] : int
+  (let [h f]
+    (h (vec-get vs 0))))
+
+(defn app-let [vs : (Vec (Vec int)) f : (fn [^borrow (Vec int)] int)] : int
+  (let [x (vec-get vs 0)]
+    (f x)))
+
+(defn main [] : int
+  (let [v (vec-of (vec-of 1 2) (vec-of 3))]
+    (println (app v (fn [^borrow x : (Vec int)] : int (vec-len x))))
+    (println (app-alias v (fn [^borrow x : (Vec int)] : int (+ 10 (vec-len x)))))
+    (println (app-let v (fn [^borrow x : (Vec int)] : int (+ 20 (vec-get x 1))))))
+  0)

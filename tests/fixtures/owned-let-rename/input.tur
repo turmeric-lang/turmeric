@@ -1,0 +1,75 @@
+;; owned-containers P5: a `let` that renames a container local -- `(let [xs
+;; (vec-of 1 2) ys xs] ...)`, or a nested `(let [ys xs] ...)` -- is the
+;; base compiler's move of `xs`, so neither name was dropped and the
+;; container leaked.  The scope walk follows the new name as `xs`, so `xs`
+;; is dropped at the end of its scope, once (ov_moved_by_alias), and a
+;; function whose value is the new name hands its caller a fresh one.
+(def ^mut kept (:: (vec-new) (Vec (Vec int))))
+
+;; renamed in the same `let`, read through the new name
+(defn same-let [] : int
+  (let [xs (vec-of 1 2 3)
+        ys xs]
+    (vec-push! ys 4)
+    (vec-len ys)))
+
+;; renamed twice
+(defn chain [] : int
+  (let [xs (vec-of 1 2)
+        ys xs
+        zs ys]
+    (vec-len zs)))
+
+;; renamed in a nested `let`
+(defn nested [] : int
+  (let [xs (vec-of 5 6 7)]
+    (let [ys xs]
+      (println (vec-get ys 0)))
+    9))
+
+;; read on one branch of an `if`
+(defn branch [c : int] : int
+  (let [xs (vec-of 1 2)
+        ys xs]
+    (if (> c 0) (vec-len ys) (vec-len (vec-of 1)))))
+
+;; the new name is the function's value: the caller owns what it gets
+(defn renamed [] : (Vec int)
+  (let [xs (vec-of 1 2 3)
+        ys xs]
+    (vec-push! ys 4)
+    ys))
+
+(defn renamed-chain [] : (Vec int)
+  (let [xs (vec-of 6)
+        ys xs
+        zs ys]
+    zs))
+
+;; the new name moved into an owner: the owner has it, no drop here
+(defn kept-rename [] : int
+  (let [xs (vec-of 8 8)
+        ys xs]
+    (vec-push! kept ys)
+    5))
+
+(defn kept-nested [] : int
+  (let [xs (vec-of 9)]
+    (let [ys xs]
+      (vec-push! kept ys))
+    4))
+
+(defn main [] : int
+  (println (same-let))
+  (println (chain))
+  (println (nested))
+  (println (branch 1))
+  (println (branch 0))
+  (println (vec-len (renamed)))
+  (println (vec-get (renamed-chain) 0))
+  (println (kept-rename))
+  (println (kept-nested))
+  (println (vec-len kept))
+  (println (vec-get (vec-get kept 0) 1))
+  (println (vec-get (vec-get kept 1) 0))
+  0)

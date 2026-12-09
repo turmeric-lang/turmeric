@@ -1,0 +1,11 @@
+;; owned-containers-plan R2: storing a read in a struct keeps a borrow
+;; the container still owns (TUR-E0720).
+
+(defstruct Holder [run : (fn [int] int) tag : int])
+(defn main [] : int
+  (let [k 5
+        v : (Vec (fn [int] int)) (vec-new)]
+    (vec-push! v (fn [x : int] : int (+ x k)))
+    (let [h (Holder (vec-get v 0) 1)]
+      ((.run h) 1)))
+  0)

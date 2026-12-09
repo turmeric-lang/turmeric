@@ -1,0 +1,2 @@
+owned-local-from-global-getter/input.tur:12:21: error [TUR-E0719]
+it is bound to the result of a call that may hand back a global's value

@@ -1,0 +1,16 @@
+;; owned-containers-plan P5: `wrap` hands its parameters on to `run`, which
+;; holds a read of the container's element while it calls the function, so
+;; `wrap` inherits run's facts and the lambda that pops the container is
+;; refused at the call of `wrap`.
+(defn run [vs : (Vec (Vec int)) f : (fn [] int)] : int
+  (let [x (vec-get vs 0)]
+    (f)
+    (vec-len x)))
+
+(defn wrap [vs : (Vec (Vec int)) f : (fn [] int)] : int (run vs f))
+
+(defn go [k : int] : int
+  (let [v (vec-of (vec-of 1 2))]
+    (wrap v (fn [] : int (do (vec-pop! v) 0)))))
+
+(defn main [] : int (do (println (go 1)) 0))

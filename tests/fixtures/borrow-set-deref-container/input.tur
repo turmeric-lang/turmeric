@@ -1,0 +1,22 @@
+;; `(set! @v w)` through a `&mut (Vec int)` (or a `&mut` of a struct of
+;; containers) types against the borrow's full target and writes the
+;; caller's value.
+(defstruct Inv [items : (Vec int) log : (Vec int)])
+
+(defn reset! [v : &mut (Vec int)] : int
+  (do (set! @v (vec-of 9 9 9))
+      (vec-len @v)))
+
+(defn renew! [i : &mut Inv] : int
+  (do (set! @i (Inv (vec-of 4) (vec-new)))
+      (vec-len (.items i))))
+
+(defn main [] : int
+  (let [^mut v (vec-of 1 2)
+        ^mut i (Inv (vec-of 1 2) (vec-new))]
+    (println (reset! &mut v))       ; 3
+    (println (vec-len v))           ; 3
+    (println (vec-get v 0))         ; 9
+    (println (renew! &mut i))       ; 1
+    (println (vec-get (.items i) 0)) ; 4
+    0))

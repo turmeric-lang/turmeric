@@ -1,0 +1,108 @@
+;; owned-containers-plan P1 (--enable=owned-containers): a `let` that binds a
+;; FRESH `(Vec A)` whose elements own nothing drops it at scope exit, when the
+;; handle provably stays in the `let`.  Leak-checked: every Vec below was
+;; leaked before (the header and the buffer), and nothing here calls
+;; `vec-free` except `explicit`, whose own free must not be doubled.
+;;
+;;   lit        -- a `vec-of` literal read by a user function
+;;   fresh-call -- a call to a function that returns a fresh Vec it built
+;;   setters    -- `vec-set!` / `vec-drop-last!` (macros that alias the local)
+;;   explicit   -- the program frees it itself: no second drop
+;;   early      -- a `return` out of the body runs the drop too
+;;   looped     -- pushes in a `while`
+;;   pts        -- by-value struct elements: the element boxes go with it
+;;   strs       -- `cstr` elements: a read stays valid (the Vec owns no text)
+;;   branchy    -- an `if` whose arms are both fresh
+;;   refill     -- R3: `vec-free` consumes a `^mut` local and `set!` makes it
+;;                 live again (the shape stdlib/markdown/block.tur uses); the
+;;                 program frees every one itself
+
+(defstruct Pt [x : int y : int])
+
+(defn mk [n : int] : (Vec int)
+  (let [v (vec-new)]
+    (vec-push! v n)
+    (vec-push! v (+ n 1))
+    v))
+
+(defn total [v : (Vec int)] : int
+  (let [^mut i 0
+        ^mut s 0]
+    (while (< i (vec-len v))
+      (set! s (+ s (vec-get v i)))
+      (set! i (+ i 1)))
+    s))
+
+(defn lit [] : int
+  (let [v (vec-of 1 2 3 4)]
+    (total v)))
+
+(defn fresh-call [] : int
+  (let [v (mk 10)]
+    (total v)))
+
+(defn setters [] : int
+  (let [v (vec-of 1 2 3)]
+    (vec-set! v 0 100)
+    (vec-drop-last! v)
+    (total v)))
+
+(defn explicit [] : int
+  (let [v (vec-of 5 6)]
+    (let [t (total v)]
+      (vec-free v)
+      t)))
+
+(defn early [k : int] : int
+  (let [v (vec-of 1 2 3)]
+    (when (> k 0) (return (+ k (vec-len v))))
+    (total v)))
+
+(defn looped [n : int] : int
+  (let [v (vec-new)]
+    (let [^mut i 0]
+      (while (< i n)
+        (vec-push! v i)
+        (set! i (+ i 1))))
+    (total v)))
+
+(defn pts [] : int
+  (let [v (vec-of (Pt 1 2) (Pt 3 4))]
+    (let [p (:: (vec-get v 1) Pt)]
+      (+ (.x p) (.y p)))))
+
+(defn strs [] : cstr
+  (let [v (vec-of "a" "bb" "ccc")]
+    (:: (vec-get v 2) cstr)))
+
+(defn branchy [c : bool] : int
+  (let [v (if c (vec-of 1) (mk 3))]
+    (total v)))
+
+(defn refill [n : int] : int
+  (let [^mut open (vec-of 1)
+        ^mut i    0
+        ^mut s    0]
+    (while (< i n)
+      (set! s (+ s (total open)))
+      (vec-free open)
+      (set! open (vec-of i i))
+      (set! i (+ i 1)))
+    (set! s (+ s (total open)))
+    (vec-free open)
+    s))
+
+(defn main [] : int
+  (println (lit))
+  (println (fresh-call))
+  (println (setters))
+  (println (explicit))
+  (println (early 1))
+  (println (early 0))
+  (println (looped 10))
+  (println (pts))
+  (println (strs))
+  (println (branchy true))
+  (println (branchy false))
+  (println (refill 3))
+  0)

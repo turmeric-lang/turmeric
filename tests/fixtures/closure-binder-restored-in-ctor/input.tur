@@ -1,0 +1,44 @@
+;; A match binder of a closure field, stored back into a constructor's
+;; closure field, is the field's handle already: it was boxed a second time,
+;; and calling the new field jumped into the handle (a crash).
+(defdata H (On (fn [int] int)) (Off))
+(defdata Ch (Link (fn [int] int) Ch) (End))
+
+(def ^mut g : Ch (End))
+
+(defn call-h [^borrow h : H x : int] : int
+  (match h
+    (On f) (f x)
+    (Off)  0))
+
+(defn sum-ch [^borrow c : Ch x : int] : int
+  (match c
+    (Link f t) (+ (f x) (sum-ch t x))
+    (End)      0))
+
+(defn mk-h [k : int] : H (On (fn [x : int] : int (+ x k))))
+
+(defn mk-ch [k : int] : Ch
+  (Link (fn [x : int] : int (+ x k))
+        (Link (fn [x : int] : int (* x k)) (End))))
+
+(defn main [] : int
+  ;; A one-field sum: the binder rebuilt into a second value.
+  (let [h  (mk-h 2)
+        h2 (match h
+             (On f) (On f)
+             (Off)  (Off))]
+    (println (call-h h2 5)))
+  ;; A recursive sum: the head closure into a fresh one-node chain.
+  (let [c (mk-ch 3)
+        d (match c
+            (Link f t) (Link f (End))
+            (End)      (End))]
+    (println (sum-ch d 5)))
+  ;; The same into a global.
+  (let [c (mk-ch 4)]
+    (match c
+      (Link f t) (set! g (Link f (End)))
+      (End)      nil))
+  (println (sum-ch g 5))
+  0)

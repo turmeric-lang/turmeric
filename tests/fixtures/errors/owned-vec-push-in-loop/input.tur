@@ -1,0 +1,14 @@
+;; owned-containers-plan R1 (--enable=owned-containers): pushing one
+;; let-bound closure once per loop turn would put the same handle in the
+;; container twice, so the move inside the loop is refused.
+
+(defn main [] : int
+  (let [k 5
+        v : (Vec (fn [int] int)) (vec-new)
+        f (fn [x : int] : int (+ x k))
+        ^mut i 0]
+    (while (< i 2)
+      (vec-push! v f)
+      (set! i (+ i 1)))
+    (println (vec-len v)))
+  0)

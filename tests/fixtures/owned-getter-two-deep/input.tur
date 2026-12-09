@@ -1,0 +1,37 @@
+;; owned-containers: a getter that reads its struct parameter two deep,
+;; (.ys (.inn o)), or through a typed identity, (.ys (.inn (keep-o o))),
+;; is that field chain of its argument -- a fresh argument's other
+;; containers are freed, a global's and an element's are views -- and a
+;; function that only reads through an identity, (vec-len (.tag (keep-o
+;; o))), lends its parameter.  Same answers under --interpret.
+(defstruct Inn [ys : (Vec int) k : int])
+(defstruct O [tag : (Vec int) inn : Inn])
+(defn keep-o [o : O] : O o)
+(defn mko [k : int] : O (O (vec-of k) (Inn (vec-of k k) k)))
+(def gO (mko 3))
+(defn ys-of [o : O] : (Vec int) (.ys (.inn o)))
+(defn ysk [o : O] : (Vec int) (.ys (.inn (keep-o o))))
+(defn rd [o : O] : int (vec-len (.tag (keep-o o))))
+(defn rd2 [o : O] : int (vec-len (.ys (.inn (keep-o o)))))
+(defn main [] : int
+  (println (vec-len (ys-of (mko 5))))
+  (println (vec-len (ysk (mko 5))))
+  (println (rd (mko 5)))
+  (println (rd2 (mko 5)))
+  (println (vec-len (ys-of gO)))
+  (println (vec-len (ysk gO)))
+  (println (rd gO))
+  (println (rd2 gO))
+  (let [g (vec-new)]
+    (vec-push! g (mko 2))
+    (println (vec-len (ys-of (vec-get g 0))))
+    (println (vec-len (.tag (vec-get g 0)))))
+  (let [o (mko 1)] (println (vec-len (ys-of o))))
+  (let [o (mko 1) v (ys-of o)] (vec-push! v 3) (println (vec-len v)))
+  (let [o (mko 1)] (println (rd o)))
+  (let [xs (vec-new)]
+    (vec-push! xs (ys-of (mko 4)))
+    (vec-push! xs (ysk (mko 5)))
+    (println (vec-len (vec-get xs 1))))
+  (println (vec-len (.ys (.inn gO))))
+  0)

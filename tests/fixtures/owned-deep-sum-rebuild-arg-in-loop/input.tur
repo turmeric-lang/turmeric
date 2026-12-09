@@ -1,0 +1,51 @@
+;;; owned-deep-sum-rebuild-arg-in-loop -- a deep sum local bound outside a
+;;; `while`, handed to a rebuild function on each turn, `(sum (app t (mk
+;;; 2)))`.  A use-after-free before: the exclusivity check walked the loop
+;;; body twice but read the call's own argument as the call's on the second
+;;; pass, so `app` released `t`'s nodes on the first turn and read them on
+;;; the second.  The argument met again on the next turn is a read now: the
+;;; callee frees nothing and the value it builds is not freed -- it leaks,
+;;; and nothing is read freed.  Run under ASan's leak check (known-leak).
+;; owned-containers-plan P5 (round 114)
+(defdata L (Nil) (Cons (Vec int) L))
+(defdata T (Leaf) (Node T (Vec int) T))
+
+(defn mk [n : int] : L
+  (if (= n 0) (Nil) (Cons (vec-of n) (mk (- n 1)))))
+
+(defn sum [^borrow l : L] : int
+  (match l
+    (Nil) 0
+    (Cons v r) (+ (vec-get v 0) (sum r))))
+
+(defn app [a : L b : L] : L
+  (match a
+    (Nil) b
+    (Cons v r) (Cons v (app r b))))
+
+(defn tl [l : L] : L
+  (match l
+    (Cons v r) r
+    (Nil) (Nil)))
+
+(defn ins [t : T k : int] : T
+  (match t
+    (Leaf) (Node (Leaf) (vec-of k) (Leaf))
+    (Node l v r) (if (< k (vec-get v 0)) (Node (ins l k) v r) (Node l v (ins r k)))))
+
+(defn tsum [^borrow t : T] : int
+  (match t
+    (Leaf) 0
+    (Node l v r) (+ (tsum l) (+ (vec-get v 0) (tsum r)))))
+
+(defn loop-read [] : int
+  (let [^mut i 0
+        t      (mk 3)]
+    (while (< i 2)
+      (println (sum (app t (mk 2))))
+      (set! i (+ i 1)))
+    i))
+
+(defn main [] : int
+  (println (loop-read))
+  0)

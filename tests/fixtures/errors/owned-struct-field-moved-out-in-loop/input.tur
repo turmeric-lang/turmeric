@@ -1,0 +1,13 @@
+;; owned-containers P5: a container field of a struct local moved into an
+;; owner inside a loop would be moved again on the next pass.
+(defstruct Acc [xs : (Vec int) ys : (Vec int) n : int])
+(defn mk [k : int] : Acc (Acc (vec-of k) (vec-of 1 2 3) k))
+(defn main [] : int
+  (let [rows (vec-new)
+        ^mut i 0]
+    (let [a (mk 7)]
+      (while (< i 2)
+        (vec-push! rows (.xs a))
+        (set! i (+ i 1))))
+    (println (vec-len rows)))
+  0)

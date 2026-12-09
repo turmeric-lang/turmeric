@@ -1,0 +1,71 @@
+;; owned-containers-plan P7: a `^thread-local` struct global's thread exit
+;; frees everything the struct owns, not only its containers: a closure
+;; field, an rc handle's count, an `(Option Pos)` field's payload box, and a
+;; nested part stored boxed (it holds a closure) -- the box, its closure and
+;; the Vec in it.  A `^thread-local` `(Option Pos)` global's exit frees its
+;; payload box.  Each worker's last values leaked before.
+(load "stdlib/thread.tur")
+
+(defn slots-new [] : ptr<void>
+  ```c
+  int64_t *p = (int64_t *)calloc(1, sizeof(int64_t)); return (void *)p;
+  ```)
+(defn slot-set [p : ptr<void> v : int] : nil
+  ```c
+  *(int64_t *)p = v;
+  ```)
+(defn slot-get [p : ptr<void>] : int
+  ```c
+  return *(int64_t *)p;
+  ```)
+(defn slots-free [p : ptr<void>] : nil
+  ```c
+  free(p);
+  ```)
+
+(defstruct Pos [x : int y : int])
+(defstruct In [g : (fn [int] int) ys : (Vec int)])
+(defstruct Hub [f : (fn [int] int) r : rc<int> sel : (Option Pos) in : In xs : (Vec int)])
+
+(def ^mut ^thread-local trail : Hub
+  (Hub (fn [x : int] : int x) (rc/of 0) None
+       (In (fn [x : int] : int x) (vec-new)) (vec-new)))
+(def ^mut ^thread-local pick : (Option Pos) None)
+
+(defn work [k : int] : int
+  (let [^mut i 0]
+    (while (< i 3)
+      (let [c (+ k i)]
+        (set! trail (Hub (fn [x : int] : int (+ x c)) (rc/of c) (Some (Pos k i))
+                         (In (fn [x : int] : int (* x 2)) (vec-of c c)) (vec-of i))))
+      (set! pick (Some (Pos i k)))
+      (set! i (+ i 1))))
+  (+ ((. trail f) k)
+     ((. (. trail in) g) 1)
+     (match (. trail sel) (Some p) (. p y) (None) 0)
+     (match pick (Some p) (. p x) (None) 0)))
+
+(defn worker [arg : ptr<void>] : ptr<void>
+  (slot-set arg (work (slot-get arg)))
+  arg)
+
+(defn main [] : int
+  (println (work 1))
+  (let [sa (slots-new)
+        sb (slots-new)]
+    (slot-set sa 5)
+    (slot-set sb 7)
+;; One worker at a time: the rc runtime's free queue and block registry
+    ;; are process-wide and unsynchronized, so two threads releasing rc counts
+    ;; at once race (docs/reported/rc-release-on-two-threads-races.md).
+    (unsafe
+      (let [ta (thread-spawn-fn worker sa)]
+        (thread-join ta)))
+    (unsafe
+      (let [tb (thread-spawn-fn worker sb)]
+        (thread-join tb)))
+    (println (slot-get sa))
+    (println (slot-get sb))
+    (slots-free sa)
+    (slots-free sb))
+  0)

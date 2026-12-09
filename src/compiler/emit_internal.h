@@ -525,6 +525,12 @@ typedef struct EmitCtx {
      * takes one or the other, never both, so nothing is freed twice. */
     char    **any_scope_drops;
     uint32_t  n_any_scope_drops;
+    /* owned-get-or-default-local-leaks: the flags declared in the `let`
+     * blocks open here (Binding.owned_ovf_flag); a fresh leaf or a drop
+     * guard names one only while it is in scope (or captured by the defer
+     * thunk being emitted). */
+    const Binding *ovf_live[32];   /* (inline: an EmitCtx is copied by value) */
+    uint32_t  n_ovf_live;
     uint32_t  cap_any_scope_drops;
     /* fresh-option-arg-to-tail-self-call-loop-leaks: the self-tail loop of
      * the function being emitted owns the sum box in each parameter of
@@ -534,6 +540,12 @@ typedef struct EmitCtx {
      * skips -- the back edge frees the old box itself, before reassigning. */
     uint64_t  tco_own_mask;
     uint32_t  tco_own_lo, tco_own_hi;
+    /* accumulate-and-return-self-tail-call-leaks: the C word a `return`
+     * about to fire any_scope_drops is handing back, NULL when none.  A
+     * loop-owned container drop of a function that may return the parameter
+     * (Binding.owned_tco_ret_cmp) compares against it: the entry spells the
+     * word TCO_LRET_TOKEN, which emit_any_scope_drops substitutes. */
+    const char *cur_ret_word;
     uint32_t  n_any_type_names;
     uint32_t  cap_any_type_names;
     /* poly-to-fat-typed-shim-plan: per-signature typed poly-to-fat shim tracking.
@@ -564,6 +576,7 @@ typedef struct EmitCtx {
     char    **fatbox_keys;
     bool      fatbox_keep_emitted;   /* __tur_fatbox_keep glue is in thunk_typedefs */
     bool      polybox_emitted;       /* __tur_polybox_* glue is in thunk_typedefs */
+    bool      polycopy_emitted;      /* __tur_polycopy_drop is in thunk_typedefs */
     char    **fatbox_names;
     uint32_t  n_fatbox_keys;
     uint32_t  cap_fatbox_keys;
@@ -830,6 +843,11 @@ typedef struct EmitCtx {
      * operand.  Read-and-cleared at EX_GET_FIELD entry so only the outermost
      * field access of the borrow operand is affected, not nested reads. */
     bool         lvalue_mode;
+    /* thread-local-global-borrow-not-an-lvalue: set over the whole operand
+     * of a borrow, so a `^thread-local` global read in it is spelled
+     * `(*__tur_tl_ref_X())` -- an lvalue in this thread's block -- rather
+     * than its getter's rvalue, which `&` cannot take. */
+    bool         tl_lvalue;
     /* G3 (compiled-catch-unwind-general-lowering): the general stackless
      * catch-unwind segment splitter fills expression "holes" -- a suspended
      * sub-expression (a self-call or catch-unwind whose value is delivered on a
@@ -862,6 +880,12 @@ typedef struct EmitCtx {
      * through `tail_call_no_hoist_taken`, and emit_tail falls back to the
      * ordinary hoist-and-check spelling when the answer is no. */
     const Expr  *tail_call_no_hoist;
+    /* The call whose owned_rarg argument emit_rarg_call has bound (its own
+     * emission, under way). */
+    const Expr  *rarg_active;
+    /* owned-get-or-default-local-leaks: the fresh leaf emit_value is
+     * emitting now, so its flag-setting wrapper does not re-enter. */
+    const Expr  *ovf_active;
     bool         tail_call_no_hoist_taken;
     /* proper-tail-calls T3 (T-D4): the `match` whose ARMS are in the enclosing
      * function's tail position.  `match` is how a loop over an ADT is written in
@@ -997,6 +1021,9 @@ static inline bool emit_match_in_tail(const EmitCtx *ctx, const Expr *e) {
 enum { EMIT_OWN_NONE = 0, EMIT_OWN_SHALLOW, EMIT_OWN_DEEP };
 const struct AdtDef *emit_own_adt_of(Type t);
 bool emit_own_binding_owned(EmitCtx *ctx, const Binding *b);
+/* owned-containers: a deep sum parameter the owned analysis lends -- its
+ * callers walk it, so the own pass leaves it lent (elab_owned.c). */
+bool elab_owned_param_lent_dsum(const Binding *fb, uint32_t i, const Type *t);
 
 /* The letrec closure knot, for the CPS emitter (emit_expr.c, letrec_knot_begin). */
 void emit_letrec_knot_begin(EmitCtx *ctx, const Expr *e, LetrecKnot *save);
@@ -1007,7 +1034,15 @@ bool emit_own_param_owned(EmitCtx *ctx, const struct FnDef *fd, uint32_t i);
 bool emit_own_expr_owned(EmitCtx *ctx, const Expr *e);
 bool emit_call_arg_temp_is_lent_fresh_spine(EmitCtx *ctx, const Expr *call,
                                             uint32_t i);
+bool emit_call_arg_is_lent_fresh_spine_cps(EmitCtx *ctx, const Expr *call, uint32_t i);
+bool emit_own_expr_split_free(const Expr *e);
 char *emit_localowned_drop_call(Type t, const char *lv);
+/* owned-containers-plan P7 (emit_module.c / elab_owned.c): the walk table
+ * stdlib/vec.tur's tur-owned-sum-walk frees a deep sum place's nodes by. */
+bool owned_dsum_walkable(const struct AdtDef *d);
+void emit_owned_dsum_table(Buf *out, const struct AdtDef *d, int depth);
+bool owned_dsum_type_walkable(const Type *t);
+void emit_owned_dsum_type_table(Buf *out, const Type *t);
 bool emit_own_match_discharges(EmitCtx *ctx, const Expr *m);
 int  emit_own_arm_field_discharge(EmitCtx *ctx, const Expr *m,
                                   const struct MatchArm *arm, uint32_t fi);
@@ -1310,6 +1345,7 @@ bool closure_capture_can_be_owned(const Expr *let, uint32_t idx, const Expr *lam
 bool closure_cell_capture_can_be_owned(const Expr *lam, const Binding *cell);
 /* ...and the env drop glue's release of such a capture (emit_expr.c). */
 void emit_owned_capture_release(Buf *out, const Binding *cap);
+char *emit_mut_cell_box_free(EmitCtx *ctx, const Binding *cb, const char *x);
 /* cloneable-cont-escaped-chain-leaks (emit_cps_ir.c): a fresh cloneable
  * continuation nothing else frees, and a let binding that owns one. */
 bool emit_ccont_fresh_source(const Expr *x);
@@ -1325,6 +1361,14 @@ bool sum_box_binding_escapes(const Expr *e, const Binding *b);
  * and the payload-box escape walk that counts such a match as a read. */
 bool match_copies_out_of_b(const Expr *m, const Binding *b);
 bool vsp_box_binding_escapes(const Expr *e, const Binding *b);
+bool vsp_mut_box_binding_escapes(const Expr *e, const Binding *b, const Expr *ignore,
+                                 bool (*set_ok)(const Expr *, void *), void *ud);
+/* mut-glued-sum-local-set-leaks: is `b` a `^mut` local whose `set!` frees the
+ * payload box it replaces (registered by emit_let_value for its body)? */
+bool emit_vsp_set_frees(const Binding *b, Type *out_t);
+void emit_vsp_set_free_payload(EmitCtx *ctx, Buf *body, const char *name, Type t);
+uint32_t emit_vsp_set_mark(void);
+void emit_vsp_set_pop(uint32_t mark);
 /* RM1: the read-only Option/Result accessor family -- shared between the
  * escape walk's whitelist and elab_call.c's drop-after stamp so the two
  * cannot drift. */
@@ -1369,6 +1413,9 @@ bool closure_env_drop_ok_under_scalar_result(const struct Closure *c);
 /* closure_binding_escapes for an owner that frees at the outermost DK entry's
  * exit (the CPS reap list): a `perform` in the scope is not an escape. */
 bool closure_binding_escapes_reaped(const Expr *e, const Binding *b);
+/* Switch the escape walks' "a perform is no escape" mode (as the _reaped
+ * walks set it) around a caller's own walk; returns the previous value. */
+bool esc_perform_ok_swap(bool v);
 bool  fn_def_panics_in_inline_c(const FnDef *fd);
 bool  binding_panics_in_inline_c(EmitCtx *ctx, const Binding *b);
 bool  fn_def_inline_c_cannot_panic(const FnDef *fd);
@@ -1427,6 +1474,13 @@ const char *emit_frame_parent(const char *frame);
  * skipping a binding the value moves out.  emit_do_trailing_drop_glue is the
  * index of the first item of the trailing drop-glue run (n when none). */
 uint32_t emit_do_trailing_drop_glue(const struct Expr *e);
+/* owned-mut-local-set-in-scope-value: does `value` (the `do`'s last value
+ * item) `set!` a binding one of the trailing drops at items[drops_at..]
+ * captures?  A drop's env copies its captures when it is pushed, so such a
+ * drop must be pushed after the value, or it frees the value the `set!`
+ * replaced. */
+bool emit_do_value_sets_drop_capture(const struct Expr *e, uint32_t drops_at,
+                                     const struct Expr *value);
 void emit_frame_note_pending_drops(const char *frame, const struct Expr *e);
 void emit_frame_clear_pending_drops(const char *frame);
 bool emit_frame_has_pending_drops(const EmitCtx *ctx);
@@ -1468,6 +1522,10 @@ void emit_heap_ctor_body(Buf *out, const AdtDef *def, const CtorDef *ctor,
                          const char *c_name, bool flat,
                          const bool *wide_box, const char *const *val_ctype);
 char *raw_name_for_binding(const Binding *b);
+/* A defer thunk's env member for capture `j`: its binding's raw name, made
+ * unique (`_dN`) when an earlier capture has the same one -- two shadowing
+ * `let` bindings of one name, which a compiler-built drop may read both of. */
+char *defer_env_field_name(Binding *const *captures, uint8_t n, uint8_t j);
 char *gen_field_name(const Binding *b);
 size_t binding_module_prefix(const Binding *b, char *out, size_t cap);
 char *emit_call_name(EmitCtx *ctx, const Expr *call, const Binding *b);
@@ -1519,6 +1577,7 @@ char *atom_int_typed(int64_t i, TypeKind k);
 char *atom_float32(double f);
 char *atom_float(double f);
 char *atom_var(EmitCtx *ctx, const Binding *b);
+char *callee_name_for_binding(EmitCtx *ctx, const Binding *b);
 /* The clone of generic fn value `b` interned under the active specialization's
  * bindings (emit_abi_scan_fn_values), or NULL. */
 char *emit_fn_value_spec_clone(EmitCtx *ctx, const Binding *b);
@@ -1596,7 +1655,19 @@ void emit_localvar_restore_ctype(const char *cname, char *prev);
  * the table's comment in emit_module.c. */
 void emit_owned_carrier_mark(const char *cname);
 bool emit_owned_carrier_is(const char *cname);
+char *emit_let_hoist_mark_take(const Expr *e, const char *iv);
+void emit_let_hoist_mark_give(char *hoist_src, const char *bn);
+/* Does a sum's owned carrier box nest a sum's builder box in its payload word
+ * (the readback the owned-carrier bridge then runs)?  emit_core.c. */
+bool emit_nested_sum_box_applies(EmitCtx *ctx, Type concrete_ty);
 void emit_owned_carrier_clear(const char *cname);
+/* An owned carrier temp of a take headed into a non-retaining reader: the
+ * bridge that copies it out queues the copy's payload box for the free after
+ * the reader (emit_vsp_pending_push).  The type is the take's own. */
+void emit_owned_carrier_payload_mark(const char *cname, Type t);
+bool emit_owned_carrier_payload_take(const char *cname, Type *out);
+void emit_vsp_pending_push(EmitCtx *ctx, const char *name, Type t);
+bool emit_call_result_is_owned_carrier(EmitCtx *ctx, const Expr *e, const char *ret_ct);
 /* CE2: raw Vec slot-word temps (see emit_module.c). */
 void emit_slot_word_mark(const char *cname);
 bool emit_slot_word_is(const char *cname);
@@ -1694,6 +1765,7 @@ const char *ensure_static_fatbox_dual(EmitCtx *ctx, const char *win_shim,
  * header, once.  False when there is nowhere to put it. */
 bool ensure_fatbox_keep(EmitCtx *ctx);
 bool ensure_polybox(EmitCtx *ctx);
+bool ensure_polycopy(EmitCtx *ctx);
 /* catch-unwind-aggregate-return-miscompiled: per-type boxing trampoline for an
  * aggregate-returning catch-unwind / catch-panic-of thunk. */
 /* type-of-cast-kind-granularity: the `any` box tag for a type -- its TypeKind
@@ -1748,6 +1820,10 @@ Type emit_type_through_adt_args(EmitCtx *ctx, const Type *t, const AdtDef *def,
 char *ensure_call_adapter_ex(EmitCtx *ctx, Buf *out, const char *callee,
                              const char *crc, const char **cpc,
                              const char *arc, const char **apc, uint8_t n);
+/* fn-with-fn-param-passed-as-value-segfaults: a wrapper over the named
+ * function `fnptr` that takes each `tur_poly_fn_t` parameter as the fat
+ * handle word and builds the carrier; NULL when it takes none. */
+char *ensure_polyarg_wrapper(EmitCtx *ctx, const char *fnptr, uint32_t arity);
 char *ensure_variadic_rest_fatshim(EmitCtx *ctx, Type result_type,
                                    Type *param_types, uint8_t n_params,
                                    const char *rest_c);
@@ -1803,7 +1879,7 @@ char *ensure_aggregate_spill_shim(EmitCtx *ctx, const char *real_fn,
  * definition in emit_module.c. */
 char *ensure_bare_fnptr_poly_shim(EmitCtx *ctx, Type result_type,
                                   Type *param_types, uint8_t n_params,
-                                  bool erased_result);
+                                  bool erased_result, bool boxed);
 /* narrow-closure-result-read-through-int64-carrier: the C spelling of a fat
  * closure's slot-0 RESULT (a narrow integer is widened to int64_t), and the
  * widening wrapper a capturing closure's slot 0 holds for such a result.  See
@@ -2047,10 +2123,19 @@ bool emit_type_is_byvalue_adt(EmitCtx *ctx, Type t);
  * fills the slot and by the analysis that relies on it (arg_fat_has_fn_cps). */
 const Binding *emit_poly_wrap_fncps_closure(const Expr *pw);
 char *emit_value(EmitCtx *ctx, Buf *body, const Expr *e);
+char *emit_glued_sum_box_word(EmitCtx *ctx, Type ft, const char *slot);
 /* any-struct-box-leak-per-widen: enclosing-scope `any` drops (see emit_expr.c). */
 void any_scope_drops_push(EmitCtx *ctx, const char *name);
 void any_scope_drops_pop(EmitCtx *ctx, uint32_t mark);
 void emit_any_scope_drops(EmitCtx *ctx, Buf *body);
+/* accumulate-and-return-self-tail-call-leaks: the token a loop-owned drop
+ * spells for the word its `return` hands back (EmitCtx.cur_ret_word). */
+#define TCO_LRET_TOKEN "__TUR_LRET__"
+/* Before a `return` of `*val` fires any_scope_drops: when an entry compares
+ * against the returned word, bind `*val` to a temp of the frame's return type
+ * unless it is already a plain name, and point cur_ret_word at it. */
+void emit_ret_word_bind(EmitCtx *ctx, Buf *body, char **val);
+void emit_scope_drop_entry(EmitCtx *ctx, Buf *body, const char *d);
 /* any-struct-box-leak-per-widen: does let-binding `idx` hold an `any` whose
  * payload box that scope owns and may drop?  Exported because emit_tail emits a
  * tail-position `let` inline rather than through emit_let_value. */
@@ -2062,6 +2147,11 @@ bool let_binding_any_freeable(EmitCtx *ctx, const Expr *e, uint32_t idx);
  * heap box).  The drop channels carry these rather than names so one channel
  * serves both.  Caller frees the returned string. */
 char *let_binding_widen_drop_stmt(EmitCtx *ctx, const Expr *e, uint32_t idx);
+/* owned-get-or-default-local-leaks: declare a container local's flag
+ * (Binding.owned_ovf_flag) ahead of its init, live until the mark the
+ * enclosing `let` restores. */
+void emit_ovf_decl(EmitCtx *ctx, Buf *body, const Binding *b);
+bool emit_ovf_live(const EmitCtx *ctx, const Binding *fb);
 char *emit_let_binding_decl(EmitCtx *ctx, Buf *body, const Expr *e, uint32_t i,
                             const char *bn, char *iv, LetBindDecl *out);
 /* Could let-binding `i` be given a scope-exit release by emit_let_value (other
@@ -2077,6 +2167,10 @@ bool let_binding_scope_free_is_vsp_only(EmitCtx *ctx, const Expr *e, uint32_t i)
  * scalar read (emit_fns.c, tco_let_refusal), so firing early is safe. */
 void let_binding_push_scope_frees(EmitCtx *ctx, const Expr *e, uint32_t i,
                                   const LetBindDecl *d);
+/* mut-glued-sum-local-set-leaks: a `^mut` local of a boxed-payload sum the
+ * let hands out, every store fresh -- its stores free what they replace. */
+void let_binding_register_vsp_handout(EmitCtx *ctx, const Expr *e, uint32_t i,
+                                      const LetBindDecl *d);
 void emit_temp_decl(EmitCtx *ctx, Buf *body, Type type, const char *name, const char *init_or_null);
 
 /* ------------ emit_stmt.c: statement-position emission ------------ */
@@ -2128,6 +2222,8 @@ void tcg_reset_group_registry(void);
 void emit_note_inline_c_fn(const char *cname);
 void emit_write_inline_c_fns(Buf *out);
 void emit_fn_def(EmitCtx *ctx, Buf *file, const Expr *e);
+/* owned-containers-plan P7: the glue dispatch tur-owned-drop-word calls. */
+void emit_owned_glue_dispatch(EmitCtx *ctx, Buf *file, const char *dropw);
 /* G4: reset the per-module shared-driver group registry. */
 void gs_reset_group_registry(void);
 

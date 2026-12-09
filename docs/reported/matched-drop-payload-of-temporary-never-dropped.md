@@ -2,7 +2,7 @@
 
 **Severity: low-medium (a Drop instance that never runs, once per match).**
 Filed 2026-11-30; found while checking
-[closure-returning-affine-capture-drops-it-twice](closure-returning-affine-capture-drops-it-twice.md).
+[closure-returning-affine-capture-drops-it-twice](../archive/closure-returning-affine-capture-drops-it-twice.md).
 Not investigated beyond the repro.
 
 ## Repro
@@ -20,7 +20,7 @@ Not investigated beyond the repro.
 arm ends without dropping it. No closure is involved.
 
 The neighbouring shape with a CLOSURE payload is
-[returned-sum-closure-payload-never-dropped](returned-sum-closure-payload-never-dropped.md).
+[returned-sum-closure-payload-never-dropped](../archive/returned-sum-closure-payload-never-dropped.md).
 
 ## Why it matters next door
 

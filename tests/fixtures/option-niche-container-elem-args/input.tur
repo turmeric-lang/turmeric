@@ -1,0 +1,39 @@
+;; A nullable container -- `(Option (Vec int))`, a niche pointer -- read out of
+;; a Vec or a MutableMap and handed straight to a function.  A Vec slot holds
+;; the niche pointer itself; a MutableMap value is a carrier box, which the
+;; argument must unbox (it used to be cast, handing the box over as the Vec).
+;; `vec-remove!` shifts such elements through its inline-C setter, whose value
+;; parameter is the int64 carrier (it used to get the pointer: a clang error).
+;; `mutmap-take!` of one frees the box it copied the payload out of.
+(defn osum [o : (Option (Vec int))] : int
+  (match o
+    (Some xs) (vec-len xs)
+    (None) -1))
+
+(defn ostr [o : (Option cstr)] : cstr
+  (match o
+    (Some s) s
+    (None) "none"))
+
+(defn main [] : int
+  (let [m (:: (mutmap-new) (MutableMap int (Option (Vec int))))
+        n (:: (mutmap-new) (MutableMap int (Option cstr)))
+        v (:: (vec-new) (Vec (Option (Vec int))))]
+    (mutmap-set! m 1 1 (Some (vec-of 5 6 7)))
+    (mutmap-set! m 2 2 (None))
+    (mutmap-set! n 1 1 (Some "hi"))
+    (vec-push! v (Some (vec-of 1)))
+    (vec-push! v (None))
+    (vec-push! v (Some (vec-of 2 3)))
+    (println (osum (mutmap-get m 1 1)))
+    (println (osum (mutmap-get m 2 2)))
+    (println (ostr (mutmap-get n 1 1)))
+    (println (ostr (mutmap-take! n 1 1)))
+    (println (mutmap-len n))
+    (println (osum (vec-get v 0)))
+    (let [r (vec-remove! v 0)]
+      (println (osum r)))
+    (println (osum (vec-get v 0)))
+    (println (osum (vec-get v 1)))
+    (println (vec-len v)))
+  0)

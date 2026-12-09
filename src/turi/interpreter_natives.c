@@ -2756,10 +2756,27 @@ NUMVEC_NATIVES(u8vec,  uint8_t,  NV_IN_INT, NV_OUT_INT)
  * the value comparator -- a turi closure -- via turi_call).
  * ---------------------------------------------------------------------- */
 enum { TUR_MM_EMPTY = 0, TUR_MM_OCCUPIED = 1, TUR_MM_DELETED = 2 };
-typedef struct { uint8_t tag; int64_t hash; int64_t key; int64_t value; } TurMmSlot;
+/* mutmap-any-value-tag-lost-in-interpreter: `vtag` is the stored value's
+ * TuriTag.  A value went in as its bare `as_int` word and came back as
+ * turi_int, which a typed read re-tags from its static type (an ascription,
+ * leaf_call_result_retag) -- but an `any` value has no static type to recover
+ * from, so `(cast (mutmap-get m h k) float)` on a stored 3.75 panicked "any
+ * holds int".  A TuriValue is its tag plus one 8-byte word, so the tag rides
+ * in the padding after the occupancy byte: the slot keeps its size and every
+ * offset, and no box is allocated or owned.  Only these natives touch the
+ * slots under --interpret (the `-o` variants are rewritten to them,
+ * elab_owned.c). */
+typedef struct { uint8_t tag; uint8_t vtag; int64_t hash; int64_t key; int64_t value; } TurMmSlot;
 typedef struct { uint64_t cap; uint64_t len; uint64_t tomb; TurMmSlot slots[]; } TurMmStorage;
 typedef struct { void *storage; } TurMmWrap;
 
+/* The value a slot holds, with the tag it was stored under. */
+static TuriValue mm_slot_val(const TurMmSlot *slot) {
+    TuriValue v;
+    v.tag = (TuriTag)slot->vtag;
+    v.as_int = slot->value;
+    return v;
+}
 static TurMmStorage *mm_storage(TuriValue v) {
     TurMmWrap *m = (TurMmWrap *)(intptr_t)v.as_int;
     return m ? (TurMmStorage *)m->storage : NULL;
@@ -2769,7 +2786,7 @@ static TurMmStorage *mm_alloc(uint64_t cap) {
     if (!s) return NULL;
     s->cap = cap; s->len = 0; s->tomb = 0;
     for (uint64_t i = 0; i < cap; i++) {
-        s->slots[i].tag = TUR_MM_EMPTY;
+        s->slots[i].tag = TUR_MM_EMPTY; s->slots[i].vtag = TURI_INT;
         s->slots[i].hash = 0; s->slots[i].key = 0; s->slots[i].value = 0;
     }
     return s;
@@ -2827,12 +2844,14 @@ static TuriValue native_mutmap_set(TuriEnv *env, TuriValue *a, uint32_t n, void 
         if (slot->tag == TUR_MM_EMPTY) {
             TurMmSlot *dst = (first_tomb >= 0) ? &s->slots[first_tomb] : slot;
             dst->tag = TUR_MM_OCCUPIED; dst->hash = h; dst->key = key; dst->value = val;
+            dst->vtag = (uint8_t)a[3].tag;
             if (first_tomb >= 0) s->tomb--;
             s->len++;
             return turi_nil();
         }
         if (slot->tag == TUR_MM_OCCUPIED && slot->hash == h && slot->key == key) {
             slot->value = val;
+            slot->vtag = (uint8_t)a[3].tag;
             return turi_nil();
         }
         if (slot->tag == TUR_MM_DELETED && first_tomb < 0) first_tomb = (int64_t)idx;
@@ -2850,7 +2869,7 @@ static TuriValue native_mutmap_get(TuriEnv *env, TuriValue *a, uint32_t n, void 
         TurMmSlot *slot = &s->slots[idx];
         if (slot->tag == TUR_MM_EMPTY) return turi_int(0);
         if (slot->tag == TUR_MM_OCCUPIED && slot->hash == h && slot->key == key)
-            return turi_int(slot->value);
+            return mm_slot_val(slot);
         idx = (idx + 1) & mask;
     }
 }
@@ -2881,6 +2900,7 @@ static TuriValue native_mutmap_delete(TuriEnv *env, TuriValue *a, uint32_t n, vo
         if (slot->tag == TUR_MM_EMPTY) return turi_bool(false);
         if (slot->tag == TUR_MM_OCCUPIED && slot->hash == h && slot->key == key) {
             slot->tag = TUR_MM_DELETED; slot->hash = 0; slot->key = 0; slot->value = 0;
+            slot->vtag = TURI_INT;
             s->len--; s->tomb++;
             return turi_bool(true);
         }
@@ -2933,7 +2953,7 @@ static TuriValue native_mutmap_slot_value(TuriEnv *env, TuriValue *a, uint32_t n
     if (!s) return turi_int(0);
     int64_t i = a[1].as_int;
     if (i < 0 || (uint64_t)i >= s->cap) return turi_int(0);
-    return turi_int(s->slots[i].value);
+    return mm_slot_val(&s->slots[i]);
 }
 /* mutmap-storage-field__ -- read the raw `storage` pointer out of a carrier
  * MutableMap wrapper (the inline-C bridge the public mutmap-eq? uses to feed
@@ -2959,21 +2979,21 @@ static TuriValue native_mutmap_eq_storage(TuriEnv *env, TuriValue *a, uint32_t n
     if (!sa || !sb || sa->len != sb->len) return turi_bool(false);
     for (uint64_t i = 0; i < sa->cap; i++) {
         if (sa->slots[i].tag != TUR_MM_OCCUPIED) continue;
-        int64_t h = sa->slots[i].hash, k = sa->slots[i].key, v_a = sa->slots[i].value;
+        int64_t h = sa->slots[i].hash, k = sa->slots[i].key;
         uint64_t mask = sb->cap - 1, idx = ((uint64_t)h) & mask;
-        bool found = false; int64_t v_b = 0;
+        const TurMmSlot *found = NULL;
         for (;;) {
             TurMmSlot *slot = &sb->slots[idx];
             if (slot->tag == TUR_MM_EMPTY) break;
             if (slot->tag == TUR_MM_OCCUPIED && slot->hash == h && slot->key == k) {
-                v_b = slot->value; found = true; break;
+                found = slot; break;
             }
             idx = (idx + 1) & mask;
         }
         if (!found) return turi_bool(false);
         TuriValue cargs[2];
-        cargs[0].tag = TURI_INT; cargs[0].as_int = v_a;
-        cargs[1].tag = TURI_INT; cargs[1].as_int = v_b;
+        cargs[0] = mm_slot_val(&sa->slots[i]);
+        cargs[1] = mm_slot_val(found);
         TuriValue rv = turi_call(env, cmp, cargs, 2);
         if (turi_is_error(rv) || env->throwing) return rv;  /* propagate callback error */
         if (!(rv.tag == TURI_BOOL ? rv.as_bool : rv.as_int != 0)) return turi_bool(false);

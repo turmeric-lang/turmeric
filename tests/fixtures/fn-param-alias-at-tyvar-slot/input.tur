@@ -1,0 +1,26 @@
+;; A `let` alias of a `(fn ...)` parameter handed to a type-variable slot.
+;; The parameter is a two-word { env, fn } carrier and the slot holds one
+;; word, so the call boxes it (fn-param-at-type-variable-slot) -- and the
+;; alias is the same carrier.  `vec-set!` binds its value to such a local,
+;; so `(vec-set! v i f)` of a parameter was refused as "expected (fn [int] :
+;; int), got (fn [int] : int)", as was a push of an explicit alias.
+
+(defn put [v : (Vec (fn [int] int)) f : (fn [int] int)] : nil
+  (vec-set! v 0 f))
+
+(defn push-alias [v : (Vec (fn [int] int)) f : (fn [int] int)] : int
+  (let [h f]
+    (vec-push! v h)
+    (vec-len v)))
+
+(defn plain [k : int] : (fn [int] int)
+  (fn [x : int] : int (+ x k)))
+
+(defn main [] : int
+  (let [v : (Vec (fn [int] int)) (vec-new)]
+    (vec-push! v (plain 1))
+    (put v (plain 40))
+    (println ((vec-get v 0) 2))
+    (println (push-alias v (plain 7)))
+    (println ((vec-get v 1) 2)))
+  0)

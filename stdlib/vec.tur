@@ -119,14 +119,14 @@
 ;;;
 ;;; Parameters:
 ;;;   v   -- Vec[A] pointer
-;;;   val -- element of type A to append
+;;;   val -- element of type A to append (`^own`: the Vec takes it; owned-containers-plan R1)
 ;;;
 ;;; Example:
 ;;;   (vec-push! my-vec 42)
 ;;;
 ;;; Since: Phase TC1
 
-(defn vec-push! [A] [v : (Vec A) val :A]
+(defn vec-push! [A] [v : (Vec A) ^own val :A]
   #fx{}
   #writes v
   :nil
@@ -192,7 +192,15 @@
 ;;; Parameters:
 ;;;   v     -- Vec[A] pointer
 ;;;   owned -- bit 0: the last slot is an owned element box; bit 1: the
-;;;            last slot holds a strong rc<T> reference the Vec owns
+;;;            last slot holds a strong rc<T> reference the Vec owns; bit 2:
+;;;            the last slot is a closure the Vec owns, dropped
+;;;            (owned-containers-plan, set by the compiler for a local Vec it
+;;;            proves owns its closures); bit 3: the closure goes to the
+;;;            place table row in the bits from 8 up, which drops it now or
+;;;            once no call through the global's Vec is running (P7, a
+;;;            global's Vec); bit 4: the slot is a container the Vec owns,
+;;;            freed by the descriptor in the bits from 24 up (see
+;;;            tur-owned-drop-word), or handed to the place with bit 3
 ;;;
 ;;; Since: multiword-element-box-lifecycle
 
@@ -212,6 +220,18 @@
     RcControlBlock *__e = (RcControlBlock *)(intptr_t)vec->data[vec->len];
     if (__e) { rc_strong_decrement(__e); rc_free_queue_drain(); }
   }
+  if ((owned & 16) && vec->data[vec->len]) {
+    /* bit 4: the slot is a container the Vec owns, freed by the descriptor
+     * in the bits from 24 up (tur-owned-drop-word); with bit 3 the place
+     * frees it, now or once no use of the global is running. */
+    if (owned & 8)
+      (void)__TUR_CNAME_tur-owned-place-op__(6, ((owned >> 8) & 0xFFFF) | ((owned >> 24) << 16),
+                                            vec->data[vec->len]);
+    else
+      (void)__TUR_CNAME_tur-owned-drop-word__(vec->data[vec->len], owned >> 24);
+  } else if (owned & 4) TUR_CLOSURE_DROP(vec->data[vec->len]);
+  else if ((owned & 8) && vec->data[vec->len])
+      (void)__TUR_CNAME_tur-owned-place-op__(2, (owned >> 8) & 0xFFFF, vec->data[vec->len]);
   ```)
 ;;; vec-drop-last! -- remove the last element of a Vec[A], freeing its box.
 ;;;
@@ -254,13 +274,20 @@
 ;;; Parameters:
 ;;;   v     -- Vec[A] pointer
 ;;;   i     -- zero-based index
-;;;   val   -- new element value of type A
+;;;   val   -- new element value of type A (`^own`: see vec-push!)
 ;;;   owned -- bit 0: the slot is an owned element box; bit 1: the slot holds
-;;;            a strong rc<T> reference the Vec owns
+;;;            a strong rc<T> reference the Vec owns; bit 2: the slot is a
+;;;            closure the Vec owns, dropped once the new one is stored
+;;;            (owned-containers-plan, set by the compiler for a local Vec it
+;;;            proves owns its closures); bit 3: the old closure goes to the
+;;;            place table row in the bits from 8 up (P7, a global's Vec);
+;;;            bit 4: the slot held a container the Vec owns, freed by the
+;;;            descriptor in the bits from 24 up (tur-owned-drop-word), or
+;;;            handed to the place with bit 3
 ;;;
 ;;; Since: multiword-element-box-lifecycle
 
-(defn vec-set-o! [A] [v : (Vec A) i :int val :A owned :int]
+(defn vec-set-o! [A] [v : (Vec A) i :int ^own val :A owned :int]
   #fx{}
   #writes v
   :void
@@ -275,8 +302,18 @@
       RcControlBlock *__o = (RcControlBlock *)(intptr_t)vec->data[i];
       if (__o) { rc_strong_decrement(__o); rc_free_queue_drain(); }
     }
+    int64_t prev = vec->data[i];
     TUR_REGION_NOTE(val);   /* region-lock-hardening: see vec-push! */
     vec->data[i] = (int64_t)val;
+    if ((owned & 16) && prev) {
+      /* bit 4: the slot held a container the Vec owns (see vec-drop-last-o!) */
+      if (owned & 8)
+        (void)__TUR_CNAME_tur-owned-place-op__(6, ((owned >> 8) & 0xFFFF) | ((owned >> 24) << 16), prev);
+      else
+        (void)__TUR_CNAME_tur-owned-drop-word__(prev, owned >> 24);
+    } else if ((owned & 4) && prev) TUR_CLOSURE_DROP(prev);
+    else if ((owned & 8) && prev)
+        (void)__TUR_CNAME_tur-owned-place-op__(2, (owned >> 8) & 0xFFFF, prev);
     return;
   }
   tur_panic("vec-set! index out of bounds");
@@ -357,7 +394,10 @@
 ;;; Parameters:
 ;;;   v     -- Vec[A] pointer to free
 ;;;   owned -- bit 0: each data slot is an owned element box; bit 1: each
-;;;            data slot holds a strong rc<T> reference the Vec owns
+;;;            data slot holds a strong rc<T> reference the Vec owns; bit 2:
+;;;            each slot is a closure the Vec owns; bit 4: each slot is a
+;;;            container the Vec owns, freed by the descriptor in the bits
+;;;            from 24 up (tur-owned-drop-word; owned-containers-plan P7)
 ;;;
 ;;; Since: multiword-element-box-lifecycle
 
@@ -367,11 +407,16 @@
   : void
   ```c
   struct { int64_t *data; int64_t len; int64_t cap; } *vec = (void*)(intptr_t)v;
-  if (vec->data) {
+  if (!vec) return;  /* the nothing a take found (vec-pop! of an empty Vec) */
+  if (vec->data) { /* bit 2 (owned-containers-plan): each slot is a closure the Vec owns */
+    if (owned & 4) for (int64_t i = 0; i < vec->len; i++) TUR_CLOSURE_DROP(vec->data[i]);
+    /* bit 4: each slot is a container the Vec owns (tur-owned-drop-word) */
+    if (owned & 16)
+      for (int64_t i = 0; i < vec->len; i++)
+        (void)__TUR_CNAME_tur-owned-drop-word__(vec->data[i], owned >> 24);
     if (owned & 1) {
       for (int64_t i = 0; i < vec->len; i++) {
-        void *box = (void*)(intptr_t)vec->data[i];
-        if (box) free(box);
+        void *box = (void*)(intptr_t)vec->data[i]; if (box) free(box);
       }
     }
     if (owned & 2) {
@@ -647,3 +692,356 @@
   (eq? [x y]
     (and (= (vec-len (:: x (Vec A))) (vec-len (:: y (Vec A))))
       (vec-eq-loop (:: x (Vec A)) (:: y (Vec A)) 0 (vec-len (:: x (Vec A)))))))
+;;; vec-replace! -- store a new element at index i and hand back the old one.
+;;;
+;;; The replace half of owned-containers-plan R2: a read borrows, so the way
+;;; to KEEP an element is to take it out.  The old element's ownership moves
+;;; to the caller; the new one is taken `^own`.  A by-value element (a struct,
+;;; an Option or a defdata, which the Vec stores in a box) comes back as the
+;;; element, and its box is freed once it is copied out.  Panics when i is out
+;;; of bounds.
+;;;
+;;; Parameters:
+;;;   v   -- Vec[A] pointer
+;;;   i   -- zero-based index
+;;;   val -- the new element (`^own`: see vec-push!)
+;;;
+;;; Returns:
+;;;   The element that was at index i.
+;;;
+;;; Example:
+;;;   (let [old (vec-replace! handlers 0 new-handler)]
+;;;     (old req))
+;;;
+;;; Since: owned-containers-plan P3
+(defn vec-replace! [A] [v : (Vec A) i : int ^own val : A] : A
+  (let [old (vec-get v i)]
+    ;; A by-value element was copied out of its box just above, so the store
+    ;; frees the box (tur-vec-elem-wide? is 0 where A stays a word, and the
+    ;; caller's read of the word frees it).
+    (vec-set-o! v i val (tur-vec-elem-wide? v))
+    old))
+;;; vec-remove! -- remove the element at index i and hand it back.
+;;;
+;;; The take half of owned-containers-plan R2: the element's ownership moves
+;;; to the caller, and the elements after it shift down one place.  As with
+;;; vec-replace!, a by-value element comes back as the element and its box is
+;;; freed.  Panics when i is out of bounds.
+;;;
+;;; Parameters:
+;;;   v -- Vec[A] pointer
+;;;   i -- zero-based index
+;;;
+;;; Returns:
+;;;   The element that was at index i.
+;;;
+;;; Example:
+;;;   (let [h (vec-remove! handlers 2)]
+;;;     (h req))
+;;;
+;;; Since: owned-containers-plan P3
+(defn vec-remove! [A] [v : (Vec A) i : int] : A
+  (let [old    (vec-get v i)
+        n      (vec-len v)
+        w      (tur-vec-elem-wide? v)
+        ^mut j i]
+    ;; A by-value element was copied out of its box just above, so the first
+    ;; store over slot i frees the box, or the drop does when i was the last
+    ;; slot (w is 0 where A stays a word; see vec-replace!).
+    (while (< j (- n 1))
+      (vec-set-o! v j (vec-get v (+ j 1)) (if (= j i) w 0))
+      (set! j (+ j 1)))
+    (vec-drop-last-o! v (if (= i (- n 1)) w 0))
+    old))
+;;; tur-owned-place-op -- internal (owned-containers-plan P6): the place table.
+;;;
+;;; A `^mut` global that holds a closure is a place under
+;;; `--enable=owned-containers`: each has a row here, by id, with the count of
+;;; calls through it in flight and the values a `set!` replaced meanwhile.
+;;; op 0 enters a call, op 1 leaves one (dropping the parked values when the
+;;; count returns to zero), op 2 hands over a replaced value (dropped now, or
+;;; parked while a call is in flight), op 3 keeps it (the place does not drop:
+;;; a multi-shot program, an uncounted call).  A global that holds a container
+;;; (P7) asks op 4 what to do with the one a `set!` replaced -- 0 keep it, 1
+;;; free it now, 2 park it -- and op 5 parks a thunk that frees it, which the
+;;; leave that brings the count to zero runs and then drops.  Op 6 hands over
+;;; a container an element slot discarded, with its descriptor in the id's
+;;; bits from 16 up (tur-owned-drop-word): freed now, or parked as a record
+;;; tagged 2 in the low bits.  Ids 1-255 are plain globals,
+;;; one table for the program, which drop only in a program that cannot start
+;;; a thread.  Ids 257-511 are `^thread-local` globals: each thread has its
+;;; own value, so each has its own table, reached through a pthread key and
+;;; freed when the thread exits.  Id 0 is a place that does not count.
+(defn tur-owned-place-op [op : int id : int word : int] : int
+  ```c
+  typedef struct { int64_t busy; int64_t n; int64_t cap; int64_t *parked; } tur_owned_place_t;
+  static tur_owned_place_t places[256];
+  static pthread_key_t tl_key;
+  static int tl_state;
+  tur_owned_place_t *p;
+  int64_t desc = 0;
+  if (op == 6) { desc = id >> 16; id &= 0xFFFF; }
+  if (id >= 257 && id <= 511) {
+      if (TUR_ATOMIC_LOAD_INT(&tl_state, __ATOMIC_ACQUIRE) != 2) {
+          int expect = 0;
+          if (TUR_ATOMIC_CAS_INT(&tl_state, &expect, 1, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+              if (pthread_key_create(&tl_key, free) != 0) {
+                  fprintf(stderr, "tur: pthread_key_create failed for ^thread-local places\n");
+                  abort();
+              }
+              expect = 1;
+              (void)TUR_ATOMIC_CAS_INT(&tl_state, &expect, 2, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+          } else {
+              while (TUR_ATOMIC_LOAD_INT(&tl_state, __ATOMIC_ACQUIRE) != 2) { }
+          }
+      }
+      tur_owned_place_t *rows = (tur_owned_place_t *)pthread_getspecific(tl_key);
+      if (!rows) {
+          rows = (tur_owned_place_t *)calloc(256, sizeof *rows);
+          if (!rows) { fprintf(stderr, "tur: oom\n"); abort(); }
+          pthread_setspecific(tl_key, rows);
+      }
+      p = &rows[id - 256];
+  } else if (id >= 1 && id <= 255) {
+      p = &places[id];
+  } else {
+      /* Id 0: a place that keeps.  A parked thunk is dropped unrun. */
+      if (op == 5 && word) TUR_CLOSURE_DROP(word);
+      return 0;
+  }
+  if (op == 0) { p->busy++; return 0; }
+  if (op == 4) return p->busy == 0 ? 1 : 2;
+  if (op == 1) {
+      if (p->busy > 0) p->busy--;
+      if (p->busy == 0 && p->n > 0) {
+          int64_t n = p->n;
+          int64_t *list = p->parked;
+          p->n = 0; p->cap = 0; p->parked = NULL;
+          for (int64_t i = 0; i < n; i++) {
+              int64_t w = list[i];
+              if ((w & 3) == 2) {
+                  /* A container an element slot discarded (op 6): its word
+                   * and descriptor. */
+                  int64_t *rec = (int64_t *)(intptr_t)(w & ~(int64_t)3);
+                  (void)__TUR_CNAME_tur-owned-drop-word__(rec[0], rec[1]);
+                  free(rec);
+                  continue;
+              }
+              if (w & 1) {
+                  /* A thunk that frees a container (op 5): run it, then
+                   * drop the thunk. */
+                  w &= ~(int64_t)1;
+                  ((int64_t (*)(void *))(intptr_t)((int64_t *)(intptr_t)w)[0])((void *)(intptr_t)w);
+              }
+              TUR_CLOSURE_DROP(w);
+          }
+          free(list);
+      }
+      return 0;
+  }
+  if ((op != 2 && op != 5 && op != 6) || !word) return 0;
+  if (op == 6) {
+      if (p->busy == 0) {
+          (void)__TUR_CNAME_tur-owned-drop-word__(word, desc);
+          return 0;
+      }
+      int64_t *rec = (int64_t *)malloc(2 * sizeof(int64_t));
+      if (!rec) return 0;
+      rec[0] = word;
+      rec[1] = desc;
+      word = (int64_t)(intptr_t)rec;
+  }
+  if (p->busy == 0) {
+      if (op == 5)
+          ((int64_t (*)(void *))(intptr_t)((int64_t *)(intptr_t)word)[0])((void *)(intptr_t)word);
+      TUR_CLOSURE_DROP(word);
+      return 0;
+  }
+  if (p->n == p->cap) {
+      int64_t cap = p->cap ? p->cap * 2 : 4;
+      int64_t *grown = (int64_t *)realloc(p->parked, (size_t)cap * sizeof(int64_t));
+      if (!grown) return 0;
+      p->parked = grown;
+      p->cap = cap;
+  }
+  p->parked[p->n++] = op == 5 ? (word | 1) : op == 6 ? (word | 2) : word;
+  return 0;
+  ```)
+;;; tur-owned-drop-word -- internal (owned-containers-plan P7): free the container `w` and what it owns, as its descriptor `desc` says.
+;;;
+;;; The low byte describes `w`: bits 0-2 the kind (1 Vec, 2 MutableMap, 3 Map,
+;;; 4 Set, 5 a glued sum, 6 a deep sum's node), bits 3-7 what its elements own
+;;; (1 a by-value box, 4 a closure, 8 a container described by the next
+;;; byte).  A Map or Set frees through its HAMT, which releases what its
+;;; entries own itself.  A glued sum -- an element box holding an
+;;; `(Option Pos)`, whose payload is a box of its own -- has its payload
+;;; freed by the program's glue for its type, the id from bit 8, and then its
+;;; box: a Map's HAMT box with flag 1, else a malloc'd element box.  A deep
+;;; sum's node is an element that is the node itself, not a box: walked and
+;;; freed by tur-owned-sum-walk with its type's table (the program's
+;;; `__tur_owned_sum_glue`, the id from bit 8).  0 is a no-op.
+(defn tur-owned-drop-word [w : int desc : int] : int
+  ```c
+  if (!w) return 0;
+  int64_t kind = desc & 7, fl = (desc >> 3) & 31, sub = desc >> 8;
+  if (kind == 6) {
+      __tur_owned_sum_glue(sub, w, __TUR_CNAME_tur-owned-sum-walk__);
+      return 0;
+  }
+  if (kind == 5) {
+      __tur_owned_glue(sub, w);
+      if (fl & 1) tur_hamt_box_release((void*)(intptr_t)w);
+      else free((void*)(intptr_t)w);
+      return 0;
+  }
+  if (kind == 1) {
+      struct { int64_t *data; int64_t len; int64_t cap; } *vec = (void*)(intptr_t)w;
+      if (vec->data) {
+          for (int64_t i = 0; i < vec->len; i++) {
+              int64_t e = vec->data[i];
+              if (!e) continue;
+              if (fl & 1) free((void*)(intptr_t)e);
+              else if (fl & 4) TUR_CLOSURE_DROP(e);
+              else if (fl & 8) (void)__TUR_CNAME_tur-owned-drop-word__(e, sub);
+          }
+          free(vec->data);
+      }
+      free(vec);
+  } else if (kind == 2) {
+      enum { TUR_MM_OCCUPIED=1 };
+      struct __tur_mm_slot { uint8_t tag; int64_t hash; int64_t key; int64_t value; };
+      struct __tur_mm_storage { uint64_t cap; uint64_t len; uint64_t tomb; struct __tur_mm_slot slots[]; };
+      struct { void *storage; } *mm = (void*)(intptr_t)w;
+      struct __tur_mm_storage *s = (struct __tur_mm_storage *)mm->storage;
+      if (s) {
+          for (uint64_t i = 0; i < s->cap; i++) {
+              if (s->slots[i].tag != TUR_MM_OCCUPIED || !s->slots[i].value) continue;
+              if (fl & 1) free((void*)(intptr_t)s->slots[i].value);
+              else if (fl & 4) TUR_CLOSURE_DROP(s->slots[i].value);
+              else if (fl & 8) (void)__TUR_CNAME_tur-owned-drop-word__(s->slots[i].value, sub);
+          }
+          free(s);
+      }
+      free(mm);
+  } else if (kind == 3 || kind == 4) {
+      struct { void *hamt; } *m = (void*)(intptr_t)w;
+      if (m->hamt) tur_hamt_free(m->hamt);
+      free(m);
+  }
+  return 0;
+  ```)
+;;; tur-owned-place-enter -- internal: a call through place id starts.
+(defn tur-owned-place-enter [id : int] : nil
+  (do (tur-owned-place-op 0 id 0) nil))
+;;; tur-owned-place-leave -- internal: a call through place id ends.
+(defn tur-owned-place-leave [id : int] : nil
+  (do (tur-owned-place-op 1 id 0) nil))
+;;; tur-owned-same? -- internal (P7): do two values hold the same word (a struct place keeps a container its new value shares)?
+(defn tur-owned-same? [A B] [a : A b : B] : bool
+  ```c
+  return (int64_t)(intptr_t)a == (int64_t)(intptr_t)b;
+  ```)
+;;; tur-owned-box-word -- internal (P7): the word of a boxed struct field, `(& (. g inner))` -- folded by the compiled backend; 0 elsewhere.
+(defn tur-owned-box-word [A] [x : A] : int 0)
+;;; tur-owned-sum-field-word -- internal (P7): the word field FI of constructor CI of the sum X (a variable or a field of one) holds when X is that constructor (a plain struct's box) -- folded by the compiled backend; 0 elsewhere.
+(defn tur-owned-sum-field-word [A] [x : A ci : int fi : int] : int 0)
+;;; tur-owned-sum-word -- internal (P7): the node a deep sum place's value (or `(& value)`) is, as a word -- folded by the compiled backend; 0 elsewhere.
+(defn tur-owned-sum-word [A] [x : A] : int 0)
+;;; tur-owned-sum-table -- internal (P7): the table tur-owned-sum-walk frees the nodes of `(& value)`'s deep sum type by -- folded by the compiled backend; 0 elsewhere.
+(defn tur-owned-sum-table [A] [x : A] : int 0)
+;;; tur-owned-sum-holds -- internal (P7): is the node `w` the node `keep` or one of its own nodes within `depth` levels (the table's -5 fields)?
+(defn tur-owned-sum-holds [tab : int keep : int w : int depth : int] : int
+  ```c
+  const int64_t *t = (const int64_t *)(intptr_t)tab;
+  if (!keep || !w) return 0;
+  if (keep == w) return 1;
+  if (depth <= 0 || !t) return 0;
+  const char *node = (const char *)(intptr_t)keep;
+  int tag = *(const int *)(node + t[0]);
+  const int64_t *p = t + 2;
+  for (int64_t c = 0; c < t[1]; c++) {
+      int64_t m = p[1];
+      if (p[0] == tag) {
+          for (int64_t j = 0; j < m; j++)
+              if (p[3 + 3 * j] == -5 &&
+                  __TUR_CNAME_tur-owned-sum-holds__(tab, *(const int64_t *)(node + p[2 + 3 * j]),
+                                                    w, depth - 1))
+                  return 1;
+          return 0;
+      }
+      p += 2 + 3 * m;
+  }
+  return 0;
+  ```)
+;;; tur-owned-sum-walk -- internal (owned-containers-plan P7): free the nodes of the deep sum `w` and what they hold, by the table `tab` (tur-owned-sum-table), except the value `keep` -- a set!'s new value.
+;;;
+;;; The table is `[offsetof(tag), N, (tag, M, (offset, code, aux) * M) * N]`:
+;;; per constructor, each field to free by its code -- > 0 a container's
+;;; descriptor (tur-owned-drop-word), -2 a plain struct's box, -5 a node of
+;;; the same sum, -6 a node of another sum, freed by its own table `aux`.
+;;; Nothing is freed when `w` sits within `depth` levels of `keep` (the new
+;;; value pushed onto the old one); else the walk stops at `keep` (the new
+;;; value a part of the old one, popped).  The last -5 field of a node is
+;;; walked in the loop, the others by recursion.
+(defn tur-owned-sum-walk [tab : int w : int keep : int depth : int] : int
+  ```c
+  const int64_t *t = (const int64_t *)(intptr_t)tab;
+  if (!t || !w || depth < 0) return 0;
+  if (__TUR_CNAME_tur-owned-sum-holds__(tab, keep, w, depth)) return 0;
+  while (w && w != keep) {
+      char *node = (char *)(intptr_t)w;
+      int tag = *(int *)(node + t[0]);
+      int64_t next = 0;
+      const int64_t *p = t + 2;
+      for (int64_t c = 0; c < t[1]; c++) {
+          int64_t m = p[1];
+          if (p[0] == tag) {
+              for (int64_t j = 0; j < m; j++) {
+                  int64_t v = *(int64_t *)(node + p[2 + 3 * j]), code = p[3 + 3 * j];
+                  if (!v) continue;
+                  if (code > 0) (void)__TUR_CNAME_tur-owned-drop-word__(v, code);
+                  else if (code == -2) TUR_REGION_FREE((void *)(intptr_t)v);
+                  else if (code == -6) (void)__TUR_CNAME_tur-owned-sum-walk__(p[4 + 3 * j], v, 0, 0);
+                  else if (code == -5) {
+                      if (next) (void)__TUR_CNAME_tur-owned-sum-walk__(tab, next, keep, 0);
+                      next = v;
+                  }
+              }
+              break;
+          }
+          p += 2 + 3 * m;
+      }
+      TUR_REGION_FREE(node);
+      w = next;
+  }
+  return 0;
+  ```)
+;;; tur-owned-box-release -- internal (P7): free the box of a boxed struct field a struct place's set! let go of (what was in it is freed by path).
+(defn tur-owned-box-release [w : int] : nil
+  ```c
+  if (w) TUR_REGION_FREE((void *)(intptr_t)w);
+  ```)
+;;; tur-owned-node-release -- internal (P7): free the node of a carrier sum a sum place's set! let go of (the containers in it are freed first).
+(defn tur-owned-node-release [A] [x : A] : nil
+  ```c
+  if (x) TUR_REGION_FREE((void *)(intptr_t)x);
+  ```)
+;;; tur-owned-param-own -- internal (P5): does every caller hand the deep sum parameter X over, an owner (the own analysis)? -- folded by the compiled backend; false elsewhere.
+(defn tur-owned-param-own [A] [x : A] : bool false)
+;;; tur-owned-rc-release -- internal (P7): release the count an rc handle field held, which a struct place's set! let go of.
+(defn tur-owned-rc-release [w : int] : nil
+  ```c
+  if (w) { rc_strong_decrement((RcControlBlock *)(intptr_t)w); rc_free_queue_drain(); }
+  ```)
+;;; tur-owned-place-state -- internal (P7): what a container place does with the one a set! replaced: 0 keep, 1 free now, 2 park.
+(defn tur-owned-place-state [id : int] : int (tur-owned-place-op 4 id 0))
+;;; tur-owned-place-park -- internal (P7): park a thunk that frees a replaced container until the place's count is zero.
+(defn tur-owned-place-park [A] [id : int ^unique thunk : A] : nil
+  ```c
+  (void)__TUR_CNAME_tur-owned-place-op__(5, id, (int64_t)(intptr_t)thunk);
+  ```)
+;;; tur-owned-place-replace -- internal: place id was given a new value; old is the one it held.
+(defn tur-owned-place-replace [A] [id : int old : A may : int] : nil
+  ```c
+  (void)__TUR_CNAME_tur-owned-place-op__(may ? 2 : 3, id, (int64_t)(intptr_t)old);
+  ```)

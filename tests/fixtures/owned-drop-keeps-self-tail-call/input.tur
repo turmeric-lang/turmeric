@@ -1,0 +1,48 @@
+;; owned-containers P5: a container local dropped at the end of a loop body
+;; must not cost a self tail call its backedge.  The drop is a frame around
+;; the body; a self call under an open frame used to be emitted as a real
+;; call, so a loop the unflagged program runs in constant stack overflowed
+;; it.  The drop now fires after the backedge's argument temporaries, before
+;; the jump -- when nothing the next turn gets holds anything of the
+;; container (a plain number, a parameter passed on).  When something does
+;; (an element handed to the next turn), or the body also `return`s, the
+;; container is not dropped there: it leaks, as without the flag, and the
+;; loop stays a loop.
+
+;; the drop fires before the jump
+(defn count-up [k : int acc : int] : int
+  (if (= k 2000000)
+    acc
+    (let [g (vec-of 1 2)
+          n (vec-len g)]
+      (count-up (+ k 1) (+ acc n)))))
+
+;; an argument that reads the container but is a plain number
+(defn reads-in-arg [k : int acc : int] : int
+  (if (= k 2000000)
+    acc
+    (let [g (vec-of k 3)]
+      (reads-in-arg (+ k 1) (+ acc (vec-len g))))))
+
+;; an element handed to the next turn: no drop, still a loop
+(defn hands-on [k : int prev : (Vec int)] : int
+  (if (= k 2000000)
+    (vec-len prev)
+    (let [g (vec-new)]
+      (vec-push! g (vec-of k k))
+      (hands-on (+ k 1) (vec-get g 0)))))
+
+;; a `return` in the body: no drop, still a loop
+(defn early-out [k : int acc : int] : int
+  (if (= k 2000000)
+    acc
+    (let [g (vec-of k 2)]
+      (when (> (vec-len g) 5) (return -1))
+      (early-out (+ k 1) (+ acc 1)))))
+
+(defn main [] : int
+  (println (count-up 0 0))
+  (println (reads-in-arg 0 0))
+  (println (hands-on 0 (vec-new)))
+  (println (early-out 0 0))
+  0)

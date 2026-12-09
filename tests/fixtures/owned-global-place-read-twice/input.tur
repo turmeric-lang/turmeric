@@ -1,0 +1,36 @@
+;; owned-containers P7 + global-of-move-only-type-passed-by-value-moves-it: a
+;; struct global holding a Vec beside a closure, read by a `let`, a by-value
+;; argument and a field read, any number of times, in any function.  The
+;; `let` was a move of the global (TUR-E0005 on the next read), and so was the
+;; argument to a function that only reads it.  `reg` is a `^mut` place: its
+;; `set!` frees the Vec and the closure it replaces, the reads keep nothing,
+;; and nothing leaks.  (A `let` of the `^mut` one is still TUR-E0720: the
+;; program frees it while it runs.)
+
+(defstruct Reg [xs : (Vec int) on : (fn [int] int)])
+(def cfg : Reg (let [n 100] (Reg (vec-of 4 5 6) (fn [x : int] : int (+ x n)))))
+(def ^mut reg : Reg (Reg (vec-of 1 2) (fn [x : int] : int (+ x 1))))
+
+(defn fire [r : Reg x : int] : int ((.on r) x))
+(defn total [r : Reg] : int (+ (vec-len (.xs r)) ((.on r) 0)))
+
+(defn peek [] : int
+  (let [r cfg] ((.on r) 10)))
+
+(defn main [] : int
+  (let [r cfg] (println ((.on r) 1)))
+  (println (vec-len (.xs cfg)))
+  (println (fire cfg 2))
+  (println (peek))
+  (println (total cfg))
+  (println (peek))
+  (println (fire reg 2))
+  (println (fire reg 3))
+  (println (total reg))
+  (set! reg (let [n 5] (Reg (vec-of 7 8 9) (fn [x : int] : int (+ x n)))))
+  (println (fire reg 10))
+  (println (total reg))
+  (set! reg (Reg (vec-new) (fn [x : int] : int (* x 2))))
+  (println (fire reg 21))
+  (println (total reg))
+  0)

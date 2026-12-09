@@ -1,0 +1,75 @@
+;; owned-containers-plan P5 (--enable=owned-containers): a Result or Option
+;; of a struct of containers that a builder call makes -- `(Ok (inv-add s n
+;; "z"))`, `(Some (inv-add (inv-new) k "x"))` -- is fresh to its caller, as
+;; one written with the struct's constructor is.  A struct local handed to
+;; the sum is handed on whole, so a `?` before it drops its containers; the
+;; old Map a rebuild replaced is freed where the rebuild is, under an `if`
+;; or `match` arm too; and the caller's `match` frees the rest.  Before, the
+;; sum was not fresh and nobody freed the struct.  Leak-checked.
+(defstruct Inv [items : (Vec int) names : (Map int cstr) n : int])
+(defn inv-new [] : Inv
+  (Inv (:: (vec-new) (Vec int)) (:: (map-new) (Map int cstr)) 0))
+(defn inv-add [s : Inv id : int nm : cstr] : Inv
+  (do (vec-push! (. s items) id)
+      (Inv (. s items) (map-assoc (. s names) id nm) (+ (. s n) 1))))
+(defn parse [s : int] : (Result int cstr)
+  (if (> s 0) (Ok s) (Err "neg")))
+
+;; straight in the constructor
+(defn direct [k : int] : (Result Inv cstr)
+  (Ok (inv-add (inv-new) k "z")))
+
+;; a local handed to the sum through a rebuild, a `?` before it
+(defn via-local [k : int] : (Result Inv cstr)
+  (let [s (inv-new)
+        n (? (parse k))]
+    (Ok (inv-add s n "z"))))
+
+;; a chain of locals, the last handed to the sum
+(defn chain [k : int] : (Result Inv cstr)
+  (let [s (inv-new)
+        n (? (parse k))
+        t (inv-add s n "a")]
+    (Ok (inv-add t (+ n 1) "b"))))
+
+;; the local itself
+(defn bare [k : int] : (Result Inv cstr)
+  (let [s (inv-new)
+        t (inv-add s k "a")]
+    (Ok t)))
+
+;; under an `if` arm, into an Option
+(defn find [k : int] : (Option Inv)
+  (if (> k 0) (Some (inv-add (inv-new) k "x")) None))
+
+;; a plain struct rebuilt under an `if` arm
+(defn pick [k : int] : Inv
+  (if (> k 0) (inv-add (inv-new) k "p") (inv-new)))
+
+(defn total [r : (Result Inv cstr)] : int
+  (match r
+    (Ok i) (+ (. i n) (map-count (. i names)))
+    (Err e) -1))
+
+(defn walk [i : int acc : int] : int
+  (if (= i 0)
+    acc
+    (walk (- i 1) (+ acc (match (chain i) (Ok v) (. v n) (Err e) 0)))))
+
+(defn main [] : int
+  (println (match (direct 3) (Ok i) (vec-get (. i items) 0) (Err e) -1))
+  (println (match (via-local 4) (Ok i) (map-count (. i names)) (Err e) -1))
+  (println (match (via-local -4) (Ok i) (map-count (. i names)) (Err e) -1))
+  (println (match (chain 3) (Ok i) (vec-get (. i items) 1) (Err e) -1))
+  (println (match (chain -3) (Ok i) (vec-get (. i items) 1) (Err e) -1))
+  (let [r (chain 4)]
+    (println (match r (Ok i) (. i n) (Err e) -1)))
+  (println (total (bare 5)))
+  (println (total (chain -5)))
+  (println (walk 100 0))
+  (println (match (find 2) (Some i) (vec-len (. i items)) None 0))
+  (println (match (find -2) (Some i) (vec-len (. i items)) None 0))
+  (let [p (pick 3)
+        q (pick 0)]
+    (println (+ (map-count (. p names)) (. q n))))
+  0)

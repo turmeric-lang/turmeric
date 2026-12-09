@@ -1,0 +1,31 @@
+;; A by-value recursive local lent through `&` -- to a walker whose body keeps
+;; nothing it reaches through the borrow -- is still the local's to free at
+;; scope exit: directly, through a `let`-bound borrow, and when the walker
+;; keeps a `cstr` field it read (the spine drop never frees a string).
+(defdata Ex (Num int) (Var cstr) (Add Ex Ex))
+
+(def ^mut last-name : cstr "")
+
+(defn cnt [e : &Ex] : int
+  (match @e
+    (Num n) 1
+    (Var s) 1
+    (Add a b) (+ 1 (+ (cnt &a) (cnt &b)))))
+
+(defn note-names [e : &Ex] : int
+  (match @e
+    (Num n) 0
+    (Var s) (do (set! last-name s) 1)
+    (Add a b) (+ (note-names &a) (note-names &b))))
+
+(defn main [] : int
+  (let [p (Add (Num 1) (Add (Num 2) (Num 3)))]
+    (println (cnt &p)))               ; 5
+  (let [q (Add (Var "x") (Add (Num 2) (Var "y")))
+        r (& q)]
+    (println (cnt r))                 ; 5
+    (println (cnt r)))                ; 5
+  (let [t (Add (Var "a") (Add (Var "b") (Num 3)))]
+    (println (note-names &t)))        ; 2
+  (println last-name)                 ; b
+  0)

@@ -1,0 +1,12 @@
+;; owned-containers-plan R3 (--enable=owned-containers): `(vec-free v)`
+;; consumes `v`.  Inside a loop body, without a `set!` giving `v` a new
+;; value, the next turn would use (and free) it again, so it is refused.
+
+(defn main [] : int
+  (let [v (vec-of 1 2 3)
+        ^mut i 0]
+    (while (< i 2)
+      (println (vec-len v))
+      (vec-free v)
+      (set! i (+ i 1))))
+  0)

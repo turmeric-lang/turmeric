@@ -27,7 +27,13 @@ paths that orphaned a box are now handled:
   "remove without keeping" case -- the leak-free replacement for a discarded
   `(vec-pop! v)`.  Verified LSan-clean.
 
-### Known inherent limitation (not a leak of the collection)
+### Known inherent limitation (not a leak of the collection) -- RESOLVED 2026-12-03
+
+The readback now frees the box: a `vec-pop!` result of a boxed element is
+marked as an owned carrier, so the bridge that copies the element out frees
+it, and `vec-remove!` / `vec-replace!` / `mutmap-take!` free it in their
+by-value specializations (owned-containers-plan P7, "A take frees the
+element's box"). The text below is the original analysis.
 
 The *consume-and-drop* pattern on a wide element, `(:: (vec-pop! v) T)`, still
 leaks that one box: reading a > 8 byte value out of the int64 carrier requires a

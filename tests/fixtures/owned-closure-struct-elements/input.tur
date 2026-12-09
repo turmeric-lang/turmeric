@@ -1,0 +1,78 @@
+;; owned-containers-plan P7 (--enable=owned-containers): a container whose
+;; elements are structs holding closures -- beside containers, or alone --
+;; owns those closures too.  Freeing the container, `vec-set!`,
+;; `vec-drop-last!` and a Map's last version holding the value drop each
+;; closure field (TUR_CLOSURE_DROP) with the struct's containers, then the
+;; element box.  A push moves the struct in: its closure fields must be
+;; owners too (a lambda written here, a named function, a builder's fresh
+;; one).  A closure field of a read borrows: it may be called, not kept.
+;; As a `^mut` global (bare, a struct global's field, or `^thread-local`)
+;; a `set!` frees the old elements the same way.  Before, the whole local
+;; Vec leaked, flag on or off, and the global's `set!` was refused.
+(defstruct Act [n : int items : (Vec int) f : (fn [int] int)])
+(defstruct Only [g : (fn [int] int)])
+(defstruct World [count : int acts : (Vec Act)])
+
+(def ^mut g : (Vec Act) (vec-new))
+(def ^mut w : World (World 0 (vec-new)))
+(def ^mut ^thread-local tl : (Vec Act) (vec-new))
+
+(defn inc1 [x : int] : int (+ x 1))
+
+(defn mk [k : int] : Act
+  (Act k (vec-of k k) (fn [x : int] : int (+ x k))))
+
+;; A struct read lent whole to a function that reads it.
+(defn run [a : Act] : int
+  ((. a f) (vec-len (. a items))))
+
+(defn acts [k : int] : int
+  (let [v (vec-new)
+        b 5
+        r (Act 2 (vec-of 4 5) (fn [x : int] : int (* x b)))]
+    (vec-push! v (Act 1 (vec-of 1 2 3) (fn [x : int] : int (+ x b))))
+    (vec-push! v r)
+    (vec-push! v (mk k))
+    (vec-push! v (Act 4 (vec-new) inc1))
+    (let [a ((. (vec-get v 0) f) 10)
+          c (run (vec-get v 1))
+          d (vec-len (. (vec-get v 2) items))
+          e ((. (vec-get v 3) f) 1)]
+      (vec-set! v 1 (Act 9 (vec-new) (fn [x : int] : int (- x b))))
+      (vec-drop-last! v)
+      (+ (* 1000 a) (+ (* 100 c) (+ (* 10 d) e))))))
+
+(defn onlys [k : int] : int
+  (let [v (vec-new)
+        b 7]
+    (vec-push! v (Only (fn [x : int] : int (+ x b))))
+    (vec-push! v (Only inc1))
+    (+ ((. (vec-get v 0) g) 1) ((. (vec-get v 1) g) 1))))
+
+(defn maps [k : int] : int
+  (let [b  3
+        m1 (map-assoc (map-new) 1 (Act 1 (vec-of 1) (fn [x : int] : int (+ x b))))
+        m2 (map-assoc m1 2 (mk k))
+        m3 (map-dissoc m2 1)]
+    (+ ((. (map-get m2 1) f) 1) (map-count m3))))
+
+(defn main [] : int
+  (let [^mut i 0]
+    (while (< i 3)
+      (println (acts i))
+      (println (onlys i))
+      (println (maps i))
+      (set! i (+ i 1))))
+  (vec-push! g (mk 1))
+  (println ((. (vec-get g 0) f) 1))
+  (set! g (vec-new))
+  (vec-push! g (mk 2))
+  (vec-push! (. w acts) (mk 3))
+  (println ((. (vec-get (. w acts) 0) f) 1))
+  (set! w (World 1 (vec-new)))
+  (vec-push! (. w acts) (mk 4))
+  (vec-push! tl (mk 6))
+  (set! tl (vec-new))
+  (vec-push! tl (mk 7))
+  (println (+ (vec-len g) (vec-len (. w acts))))
+  0)

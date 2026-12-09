@@ -1,0 +1,28 @@
+;; set-bang-nested-open-constructor-refused: a constructor whose result a
+;; ground expected type names hands each argument its field's type, so an
+;; open producer inside it -- (vec-new), (None) -- is built at that type.
+(defdata Stk [T] (Push T (Stk T)) (Empty))
+(def ^mut o : (Option (Vec int)) (None))
+(def ^mut s : (Stk (Vec int)) (Empty))
+(defn idv [A] [x : A] : (Vec A) (vec-of x))
+(defn g [] : (Option (Vec float))
+  (Some (idv 2.5)))
+(defn main [] : int
+  (set! o (Some (vec-new)))
+  (println (match o (Some v) (vec-len v) (None) -1))          ; 0
+  (set! s (Push (vec-new) s))
+  (set! s (Push (vec-of 5) s))
+  (println (match s (Push v r) (vec-get v 0) (Empty) -1))     ; 5
+  (let [^mut q : (Option (Option int)) (None)]
+    (set! q (Some (None)))
+    (println (match q (Some (Some x)) x (Some (None)) 7 (None) -1))   ; 7
+    (set! q (Some (Some 4)))
+    (println (match q (Some (Some x)) x (Some (None)) 7 (None) -1)))  ; 4
+  (let [^mut t : (Stk (Vec int)) (Empty)]
+    (set! t (Push (vec-new) t))
+    (set! t (Push (vec-of 1 2 3) t))
+    (println (match t (Push v r) (vec-len v) (Empty) -1)))    ; 3
+  (println (match (g) (Some v) (vec-get v 0) (None) -1.0))   ; 2.5
+  (let [r : (Result (Vec int) (Vec cstr)) (Err (vec-new))]
+    (println (match r (Ok v) (vec-len v) (Err e) (vec-len e))))  ; 0
+  0)

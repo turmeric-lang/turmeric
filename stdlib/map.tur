@@ -105,8 +105,14 @@
 ;;; comparator and ownership flag.
 
 
-(defn map-assoc-eq-o [K V] [m (Map K V) h :int key :int val :V keyeq owned :int] : (Map K
-                                                                                     V)
+(defn map-assoc-eq-o [K V] [m (Map K V)
+                            h :int
+                            key :int
+                            ^own val :V
+                            keyeq
+                            owned :int]
+  #reads m
+  : (Map K V)
   ```c
   struct { void *hamt; } *map = (void *)(intptr_t)m;
   void *new_hamt;
@@ -121,6 +127,9 @@
                                   (int64_t)owned,
                                   __tur_rc_val_retain, __tur_rc_val_release);
   } else {
+    /* owned-containers-plan P7 N: a container value (bit 4) is freed by the
+       program's own drop when its last entry goes; hamt.c holds the hook. */
+    if (owned & 16) tur_hamt_set_container_drop((void *)__TUR_CNAME_tur-owned-drop-word__);
     new_hamt = tur_hamt_set_eq_o(map->hamt, (uint64_t)h, key,
                                  val, (void *)(intptr_t)keyeq,
                                  (int64_t)owned);
@@ -131,7 +140,9 @@
   ```)
 ;;; map-get-eq-o -- raw lookup: explicit hash, boxed carrier key, comparator.
 
-(defn map-get-eq-o [K V] [m (Map K V) h :int key :int keyeq owned :int] :V
+(defn map-get-eq-o [K V] [m (Map K V) h :int key :int keyeq owned :int]
+  #reads m
+  : V
   ```c
   struct { void *hamt; } *map = (void *)(intptr_t)m;
   return tur_hamt_get_eq_o(map->hamt, (uint64_t)h,
@@ -140,7 +151,9 @@
   ```)
 ;;; map-has-eq-o? -- raw existence test: explicit hash, boxed carrier key.
 
-(defn map-has-eq-o? [K V] [m (Map K V) h :int key :int keyeq owned :int] :bool
+(defn map-has-eq-o? [K V] [m (Map K V) h :int key :int keyeq owned :int]
+  #reads m
+  : bool
   ```c
   struct { void *hamt; } *map = (void *)(intptr_t)m;
   return tur_hamt_has_eq_o(map->hamt, (uint64_t)h, key,
@@ -148,8 +161,9 @@
   ```)
 ;;; map-dissoc-eq-o -- raw removal: explicit hash, boxed carrier key, comparator.
 
-(defn map-dissoc-eq-o [K V] [m (Map K V) h :int key :int keyeq owned :int] : (Map K
-                                                                               V)
+(defn map-dissoc-eq-o [K V] [m (Map K V) h :int key :int keyeq owned :int]
+  #reads m
+  : (Map K V)
   ```c
   struct { void *hamt; } *map = (void *)(intptr_t)m;
   void *new_hamt = tur_hamt_del_eq_o(map->hamt, (uint64_t)h, key,
@@ -193,8 +207,10 @@
 (defn map-assoc-eq [K V] [m (Map K V)
                           h :int
                           key :K
-                          val :V
-                          keyeq : (c-fn [K K] bool)] : (Map K V)
+                          ^own val :V
+                          keyeq : (c-fn [K K] bool)]
+  #reads m
+  : (Map K V)
   ```c
   struct { void *hamt; } *map = (void *)(intptr_t)m;
   void *new_hamt = tur_hamt_set_eq(map->hamt, (uint64_t)h, key,
@@ -220,7 +236,9 @@
 ;;;
 ;;; Since: TCE4
 
-(defn map-get-eq [K V] [m (Map K V) h :int key :K keyeq : (c-fn [K K] bool)] :V
+(defn map-get-eq [K V] [m (Map K V) h :int key :K keyeq : (c-fn [K K] bool)]
+  #reads m
+  : V
   ```c
   struct { void *hamt; } *map = (void *)(intptr_t)m;
   return tur_hamt_get_eq(map->hamt, (uint64_t)h,
@@ -243,7 +261,9 @@
 ;;;
 ;;; Since: TCE4
 
-(defn map-has-eq? [K V] [m (Map K V) h :int key :K keyeq : (c-fn [K K] bool)] :bool
+(defn map-has-eq? [K V] [m (Map K V) h :int key :K keyeq : (c-fn [K K] bool)]
+  #reads m
+  : bool
   ```c
   struct { void *hamt; } *map = (void *)(intptr_t)m;
   return tur_hamt_has_eq(map->hamt, (uint64_t)h, key,
@@ -265,8 +285,9 @@
 ;;;
 ;;; Since: TCE4
 
-(defn map-dissoc-eq [K V] [m (Map K V) h :int key :K keyeq : (c-fn [K K] bool)] : (Map K
-                                                                                    V)
+(defn map-dissoc-eq [K V] [m (Map K V) h :int key :K keyeq : (c-fn [K K] bool)]
+  #reads m
+  : (Map K V)
   ```c
   struct { void *hamt; } *map = (void *)(intptr_t)m;
   void *new_hamt = tur_hamt_del_eq(map->hamt, (uint64_t)h, key,
@@ -574,7 +595,14 @@
 ;;; call the backend does not intercept.  map-assoc threads it as bit 2 of the
 ;;; `owned` flag so a Map[K rc<T>] takes a strong reference on insert and
 ;;; releases it when the entry dies.  Bits 1 and 2 are mutually exclusive -- a
-;;; value is either a by-value box or an rc handle, never both.
+;;; value is either a by-value box or an rc handle, never both.  Under
+;;; `--enable=owned-containers` it folds to 2 for a closure value, which
+;;; map-assoc turns into bit 3: the map owns its closures, counted per entry in
+;;; hamt.c and dropped with the last version holding them (owned-containers-plan
+;;; P7).  For a container value it folds to 6 plus the container's descriptor
+;;; from bit 22, which map-assoc turns into bits 3 and 4 and the descriptor
+;;; from bit 24: counted the same way, and freed by that descriptor
+;;; (tur-owned-drop-word) with the last version holding it.
 ;;;
 ;;; Since: collections-cannot-hold-rc-values (map side, step c)
 
@@ -673,6 +701,7 @@
 
 (defn map-count [K V] [m (Map K V)]
   #fx{}
+  #reads m
   :int
   ```c
   struct { void *hamt; } *map = (void*)(intptr_t)m;
@@ -694,6 +723,7 @@
 
 (defn map-merge [K V] [a (Map K V) b (Map K V)]
   #fx{}
+  #reads [a b]
   : (Map K V)
   ```c
   struct { void *hamt; } *ma = (void*)(intptr_t)a;
@@ -718,6 +748,7 @@
   :void
   ```c
   struct { void *hamt; } *map = (void*)(intptr_t)m;
+  if (!map) return;  /* the nothing a take found (vec-pop! of an empty Vec) */
   /* Deep-free: release the backing HAMT before the wrapper.  tur_hamt_free is
    * refcount-safe under structural sharing (it decrements each node's ref_count
    * and frees only at zero, so nodes shared with a still-live sibling map

@@ -1,0 +1,11 @@
+;; owned-containers: a read of a container local after an `if` that moved
+;; it into an owner on one arm -- that owner is gone by then, and with it
+;; the container.
+(defn main [] : int
+  (let [xs (vec-of 1 2)
+        ^mut i 1]
+    (let [rows (vec-new)]
+      (when (> i 0) (vec-push! rows xs))
+      (println (vec-len rows)))
+    (println (vec-len xs)))
+  0)

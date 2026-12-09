@@ -1,0 +1,48 @@
+; match-arm-after-catch-all -- arms are tried in order, so an arm after an
+; unguarded catch-all (`_`, or a bare symbol, which binds the whole value)
+; never runs.  The compiled `switch` used to make the catch-all its
+; `default:` wherever it stood, so a later constructor arm still ran there
+; while the interpreter answered with the catch-all.  The dead arms are now
+; dropped with TUR-W0046, and every engine prints the same.
+;
+; `None` without parens is such a bare symbol.  As the last arm, with its
+; binder unread, it is a wildcard, so a fresh scrutinee's payload box is
+; freed as `(None)` frees it (leak-checked).
+; docs/archive/match-catch-all-arm-before-constructor-arms.md
+
+(defdata Shape (Circle int) (Square int) (Dot))
+(defstruct Pos [x : int y : int])
+
+(defn find-pos [n : int] : (Option Pos)
+  (if (> n 0) (Some (Pos n (* 2 n))) (None)))
+
+(defn first-wild [s : Shape] : int
+  (match s _ -1 (Circle r) r (Square q) q (Dot) 0))
+
+(defn middle-var [s : Shape] : int
+  (match s (Circle r) r other -2 (Square q) q))
+
+;; `None` first binds a variable: it answers for the Some too
+(defn bare-none-first [n : int] : int
+  (match (find-pos n) None -1 (Some p) (. p y)))
+
+;; `None` last, its binder unread: a wildcard, and the box is freed
+(defn bare-none-last [n : int] : int
+  (match (find-pos n) (Some p) (+ (. p x) (. p y)) None 0))
+
+(defn let-bare-none-last [n : int] : int
+  (let [o (find-pos n)]
+    (match o (Some p) (. p y) None -1)))
+
+(defn main [] : int
+  (println (first-wild (Circle 3)))
+  (println (first-wild (Dot)))
+  (println (middle-var (Square 4)))
+  (println (middle-var (Circle 5)))
+  (println (bare-none-first 3))
+  (println (bare-none-first 0))
+  (println (bare-none-last 3))
+  (println (bare-none-last 0))
+  (println (let-bare-none-last 4))
+  (println (let-bare-none-last -1))
+  0)

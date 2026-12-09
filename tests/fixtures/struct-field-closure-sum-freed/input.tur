@@ -1,0 +1,75 @@
+;; struct-field-closure-sum-never-dropped: a struct local whose field is a
+;; sum of closures -- `(Option (fn [int] int))` stored inline, or a `defdata`
+;; of closures stored behind its one-word box -- freed nothing of it: the
+;; fn-field ownership pass counts only a field of a function type.  The field
+;; is dropped now, tag-dispatched, when the constructor built it fresh and
+;; every use only matches it and calls what it binds.  The unit declares an
+;; effect, so the constructor's call arguments are hoisted out ahead of it
+;; (mkb, mk below), and the performing functions take the CPS reap.
+;; Leak-checked.
+(defeffect Ask [] : int)
+(defdata Box (B (fn [int] int)) (E))
+(defstruct V [b : Box n : int])
+(defstruct W [b : (Option (fn [int] int)) n : int])
+(defstruct M [f : (fn [int] int) b : Box n : int])
+(defstruct V2 [b : Box c : Box])
+(defn mk [g : (fn [int] int)] : Box (B g))
+(defn mkb [k : int] : Box (B (fn [x : int] : int (+ x k 1000))))
+(defn use-box [o : Box] : int (match o (B h) (h 5) (E) -1))
+;; direct path
+(defn a1 [k : int] : int
+  (let [w (W (Some (fn [x : int] : int (+ x k))) 3)]
+    (match (.b w) (Some h) (h 2) (None) 0)))
+(defn a2 [k : int] : int
+  (let [w (V (B (fn [x : int] : int (+ x k))) 3)]
+    (+ (.n w) (match (.b w) (B h) (h 2) (E) 0))))
+(defn a3 [k : int] : int
+  (let [w (V (E) k)]
+    (match (.b w) (B h) (h 2) (E) (.n w))))
+(defn a4 [k : int] : int
+  (let [w (V2 (B (fn [x : int] : int (+ x k))) (B (fn [x : int] : int (* x k))))]
+    (+ (match (.b w) (B h) (h 1) (E) 0) (match (.c w) (B h) (h 2) (E) 0))))
+(defn a5 [k : int] : int
+  (let [w (M (fn [x : int] : int (* x 2)) (B (fn [x : int] : int (+ x k))) 3)]
+    (+ ((.f w) 1) (match (.b w) (B h) (h 1) (E) 0))))
+(defn a6 [k : int] : int
+  (let [w (M (fn [x : int] : int x) (mk (fn [x : int] : int (+ x k 7))) 3)]
+    (match (.b w) (B h) (h 1) (E) 0)))
+(defn a7 [k : int] : int
+  (let [w (M (fn [x : int] : int x) (mkb k) 3)]
+    (match (.b w) (B h) (h 1) (E) 0)))
+(defn a8 [k : int] : int
+  (let [w (V (B (fn [x : int] : int (+ x k 400))) 3)]
+    (+ (use-box (.b w)) (.n w))))
+(defn a9 [n : int acc : int] : int
+  (let [w (W (Some (fn [x : int] : int (+ x n))) 1)]
+    (if (= n 0) acc (a9 (- n 1) (+ acc (match (.b w) (Some h) (h 1) (None) 0))))))
+;; CPS path: built before a perform, matched after it
+(defn c1 [k : int] : int
+  (let [w (W (Some (fn [x : int] : int (+ x k))) 3)
+        j (perform (Ask))]
+    (match (.b w) (Some h) (h j) (None) 0)))
+(defn c2 [k : int] : int
+  (let [w (V (B (fn [x : int] : int (+ x k))) 3)
+        j (perform (Ask))]
+    (+ (match (.b w) (B h) (h j) (E) 0) (.n w))))
+(defn c3 [n : int acc : int] : int
+  (if (= n 0) acc
+    (let [w (V (B (fn [x : int] : int (+ x n))) 1)
+          j (perform (Ask))]
+      (c3 (- n 1) (+ acc (match (.b w) (B h) (h j) (E) 0))))))
+(defn main [] : int
+  (println (a1 10))
+  (println (a2 10))
+  (println (a3 10))
+  (println (a4 10))
+  (println (a5 10))
+  (println (a6 10))
+  (println (a7 10))
+  (println (a8 10))
+  (println (a9 100 0))
+  (println (handle (c1 10) (Ask [] k) (resume k 4)))
+  (println (handle (c1 10) (Ask [] ^multishot k) (+ (resume k 1) (resume k 2))))
+  (println (handle (c2 10) (Ask [] ^multishot k) (+ (resume k 1) (resume k 2))))
+  (println (handle (c3 50 0) (Ask [] k) (resume k 2)))
+  0)

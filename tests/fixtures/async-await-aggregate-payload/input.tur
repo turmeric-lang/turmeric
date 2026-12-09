@@ -1,0 +1,88 @@
+;; await-of-spawn-returning-option-segfaults: an async thunk whose result is
+;; a by-value aggregate (an (Option int) monomorph, a Result, a struct) rides
+;; the future's slot in a box the spawn makes and the await frees.  Before
+;; the fix the spawn kept the first word (the tag) and the await read it as
+;; a pointer: SIGSEGV.  Leak-checked: every box is freed.
+(defstruct P [x : int y : float])
+(defeffect Ask [] : int)
+
+(defn wrap [n : int] : (Option int) (Some n))
+(defn chk [n : int] : (Result int cstr) (if (> n 0) (Ok n) (Err "neg")))
+(defn mk [n : int] : P (P n 1.5))
+(defn mkp [] : P (mk 3))
+
+;; The report's repro: matched inline.
+(defn spawn-opt [k : int] : int
+  (match (await (async (fn [] : (Option int) (wrap k))))
+    (Some v) v
+    (None)   0))
+
+;; Let-bound, then matched.
+(defn spawn-let [k : int] : int
+  (let [r (await (async (fn [] : (Option int) (wrap k))))]
+    (match r
+      (Some v) v
+      (None)   0)))
+
+;; A Result: the Err binder is a cstr, not a number.
+(defn go [k : int] : int
+  (match (await (async (fn [] : (Result int cstr) (chk k))))
+    (Ok v)  v
+    (Err e) (do (println e) -1)))
+
+;; A struct, read field by field.
+(defn spawn-st [k : int] : float
+  (let [p (await (async (fn [] : P (P k 2.5))))]
+    (+ (.y p) 1.25)))
+
+;; Two awaits in a row.
+(defn two [k : int] : int
+  (let [a (await (async (fn [] : (Option int) (wrap k))))
+        b (await (async (fn [] : (Option int) (wrap (+ k 1)))))]
+    (match a
+      (Some x) (match b
+                 (Some y) (+ x y)
+                 (None)   x)
+      (None)   0)))
+
+;; A continuation that branches.
+(defn branchy [k : int] : int
+  (let [a (await (async (fn [] : (Option int) (if (> k 0) (wrap k) (None)))))]
+    (if (> k 5)
+      (match a
+        (Some x) (* x 2)
+        (None)   -1)
+      (match a
+        (Some x) x
+        (None)   -1))))
+
+;; A named thunk, not a lambda.
+(defn named [] : float
+  (let [p (await (async mkp))]
+    (do (println (.x p))
+        (+ (.y p) 3.25))))
+
+;; A nested Option.
+(defn nest [k : int] : int
+  (match (await (async (fn [] : (Option (Option int)) (Some (wrap k)))))
+    (Some (Some v)) v
+    (Some (None))   -2
+    (None)          -1))
+
+(defn main [] : nil
+  (println (spawn-opt 5))
+  (println (spawn-let 6))
+  (println (go 4))
+  (println (go -2))
+  (println (spawn-st 7))
+  (println (.x (await (async (fn [] : P (mk 9))))))
+  (println (two 4))
+  (println (branchy 7))
+  (println (branchy 3))
+  (println (branchy -1))
+  (println (named))
+  (println (nest 8))
+  ;; An expression body (a handle), not a fn value.
+  (match (await (async (handle (Some (+ 1 (perform (Ask)))) (Ask [] k) (resume k 3))))
+    (Some v) (println v)
+    (None)   (println 0)))

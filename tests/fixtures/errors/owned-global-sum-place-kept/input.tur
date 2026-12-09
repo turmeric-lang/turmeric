@@ -1,0 +1,44 @@
+;; owned-containers-plan P7: a `^mut` global of an `(Option Pos)` owns its
+;; payload box, which a `set!` frees -- so its value may only be lent or
+;; matched in place.  Each use below would hold the box past a `set!`.  A
+;; struct global's `(Option Pos)` field is the same, stored into with
+;; `(set! (.sel h) v)`.
+
+(defstruct Pos [x : int y : int])
+(def ^mut o : (Option Pos) (Some (Pos 1 2)))
+(def ^mut q : (Option Pos) None)
+(defstruct H [sel : (Option Pos) other : (Option Pos)])
+(def ^mut h : H (H None None))
+
+(defn sx [v : (Option Pos)] : int (match v (Some p) (.x p) (None) -1))
+
+;; bound by `let`
+(defn bound [] : int
+  (let [s o]
+    (set! o None)
+    (sx s)))
+
+;; another global's option: `q` still holds its box
+(defn shared [] : int (do (set! o q) 0))
+
+;; a local the `set!` took, used again
+(defn reused [] : int
+  (let [n (Some (Pos 4 4))]
+    (set! o n)
+    (sx n)))
+
+
+;; a field store of another field's option, and of a local used again
+(defn field-shared [] : int (do (set! (.sel h) (. h other)) 0))
+(defn field-reused [] : int
+  (let [n (Some (Pos 6 6))]
+    (set! (.sel h) n)
+    (sx n)))
+
+(defn main [] : int
+  (println (bound))
+  (println (shared))
+  (println (reused))
+  (println (field-shared))
+  (println (field-reused))
+  0)

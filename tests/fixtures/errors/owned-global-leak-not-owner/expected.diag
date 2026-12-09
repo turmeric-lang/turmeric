@@ -1,0 +1,7 @@
+TUR-E0719
+argument 1 of 'put' is `^own`
+it is a global, which keeps it
+'shape' is a `^mut` global that keeps what it holds
+it is another container's element, which that container owns
+'maybe' is a `^mut` global that keeps what it holds
+it is another `^mut` global's value, which that global may free

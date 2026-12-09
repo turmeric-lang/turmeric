@@ -1,0 +1,58 @@
+; owned-result-struct-handoff -- a function that builds a struct of
+; containers and hands it out on one path of its value only, wrapped in a
+; Result or an Option: `(if bad (Err "neg") (Ok (Parsed out n)))`.  The
+; local `out` is dropped after the Err leaf and handed to the struct on the
+; Ok leaf, so the Result is fresh to its caller; a `match` on it (straight on
+; the call, through a let, or in the callee it is lent to) frees the struct's
+; containers once the arms are done, and the base compiler frees the struct's
+; box.  Leak-checked.
+
+(defstruct Parsed [toks : (Vec int) n : int])
+
+(defn parse [k : int] : (Result Parsed cstr)
+  (let [out (:: (vec-new) (Vec int))]
+    (vec-push! out k)
+    (vec-push! out (* 2 k))
+    (if (< k 0) (Err "neg") (Ok (Parsed out (vec-len out))))))
+
+;; the hand-off on a match leaf, into an Option
+(defn find [k : int] : (Option Parsed)
+  (let [out (:: (vec-new) (Vec int))]
+    (vec-push! out (* 3 k))
+    (match (> k 0)
+      true  (Some (Parsed out 1))
+      false (None))))
+
+(defn total [k : int] : int
+  (match (parse k)
+    (Ok p)  (+ (.n p) (vec-get (.toks p) 1))
+    (Err e) -1))
+
+(defn total-let [k : int] : int
+  (let [r (parse k)]
+    (match r
+      (Ok p)  (+ (.n p) (vec-get (.toks p) 0))
+      (Err e) -2)))
+
+;; lent: the caller frees what it passed
+(defn sum-of [r : (Result Parsed cstr)] : int
+  (match r
+    (Ok p)  (+ (.n p) (vec-get (.toks p) 0))
+    (Err e) -1))
+
+(defn walk [i : int acc : int] : int
+  (if (= i 0)
+    acc
+    (walk (- i 1) (+ acc (match (parse i) (Ok p) (.n p) (Err e) 0)))))
+
+(defn main [] : int
+  (println (total 3))
+  (println (total -2))
+  (println (total-let 4))
+  (println (total-let -4))
+  (println (sum-of (parse 5)))
+  (println (sum-of (parse -5)))
+  (println (walk 1000 0))
+  (println (match (find 4) (Some p) (vec-get (.toks p) 0) (None) -1))
+  (println (match (find 0) (Some p) (vec-get (.toks p) 0) (None) -1))
+  0)

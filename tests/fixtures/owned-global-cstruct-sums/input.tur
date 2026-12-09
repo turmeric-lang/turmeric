@@ -1,0 +1,104 @@
+;; owned-containers-plan P7: a global of a sum whose constructor holds a
+;; struct of containers (a by-value struct whose fields are containers,
+;; plain values and plain structs) is a sum place, as one that holds a
+;; plain struct is (fixture owned-global-struct-sums).  A `set!` frees each
+;; container the old value's struct holds, and the struct's box when it has
+;; one (a node boxes its struct fields, an Option or a Result its payload).
+;; A `match` binder of the struct is an alias of the place: its containers
+;; are the place's, lent like the place's own (a container operation, a
+;; function that keeps nothing of the struct), and its plain fields are
+;; copies.  Each of these globals' `set!` was refused (TUR-E0722) before.
+;;
+;;   mode  -- a by-value defdata: the Game held inline.  Its new value is
+;;            built there over fresh containers, over a local (moved), or
+;;            by a function that builds it (mk)
+;;   cur   -- `(Option Game)`: the Some payload's box
+;;   res   -- `(Result Game cstr)`
+;;   scene -- a node: the Game boxed beside a Vec
+;;   world -- a struct whose field is such a sum; a field `set!` frees the
+;;            field's old sum
+(defstruct Pos [x : int y : int])
+(defstruct Game [items : (Vec int) at : Pos score : int])
+(defdata Mode (Running Game) (Menu int))
+(defdata Scene (Play Game (Vec int)) (Idle))
+(defstruct World [mode : Mode tick : int])
+
+(def ^mut mode : Mode (Menu 0))
+(def ^mut cur : (Option Game) (None))
+(def ^mut res : (Result Game cstr) (Err "none"))
+(def ^mut scene : Scene (Idle))
+(def ^mut world : World (World (Menu 0) 0))
+
+(defn mk [n : int] : Game
+  (Game (vec-of n (+ n 1)) (Pos n n) n))
+
+;; Keeps nothing of its Game: a `match` binder of one is lent to it.
+(defn score-of [g : Game] : int
+  (+ (vec-len (. g items)) (. g score)))
+
+(defn total [] : int
+  (match mode
+    (Running g) (+ (. (. g at) y) (score-of g))
+    (Menu k)    k))
+
+(defn cur-len [] : int
+  (match cur
+    (Some g) (vec-len (. g items))
+    (None)   -1))
+
+(defn res-len [] : int
+  (match res
+    (Ok g)  (score-of g)
+    (Err e) -2))
+
+(defn scene-len [] : int
+  (match scene
+    (Play g v) (+ (vec-len (. g items)) (vec-len v))
+    (Idle)     -3))
+
+(defn world-len [] : int
+  (match (. world mode)
+    (Running g) (score-of g)
+    (Menu k)    k))
+
+(defn main [] : int
+  (set! mode (Running (Game (vec-of 1 2 3) (Pos 4 5) 10)))
+  (match mode
+    (Running g) (do (vec-push! (. g items) 4) 0)
+    (Menu k)    0)
+  (println (total))                                    ; 4+10+5 = 19
+  (let [v (vec-of 7 8)]
+    (set! mode (Running (Game v (Pos 0 1) 20))))
+  (println (total))                                    ; 2+20+1 = 23
+  (set! mode (Running (mk 3)))
+  (println (total))                                    ; 2+3+3 = 8
+  (set! mode (Menu 5))
+  (println (total))                                    ; 5
+  (set! cur (Some (Game (vec-of 1) (Pos 0 0) 0)))
+  (println (cur-len))                                  ; 1
+  (set! cur (Some (Game (vec-of 1 2) (Pos 0 0) 0)))
+  (println (cur-len))                                  ; 2
+  (set! cur (None))
+  (println (cur-len))                                  ; -1
+  (set! res (Ok (Game (vec-of 1 2 3) (Pos 0 0) 4)))
+  (println (res-len))                                  ; 7
+  (set! res (Err "x"))
+  (println (res-len))                                  ; -2
+  (set! scene (Play (Game (vec-of 1) (Pos 0 0) 0) (vec-of 1 2)))
+  (println (scene-len))                                ; 3
+  (set! scene (Play (Game (vec-of 1 2 3) (Pos 0 0) 0) (vec-of 1 2)))
+  (println (scene-len))                                ; 5
+  (set! scene (Idle))
+  (println (scene-len))                                ; -3
+  (set! world (World (Running (Game (vec-of 1 2) (Pos 0 0) 3)) 1))
+  (println (world-len))                                ; 5
+  (set! (.mode world) (Running (Game (vec-of 1 2 3 4) (Pos 0 0) 5)))
+  (println (world-len))                                ; 9
+  (set! world (World (Menu 9) 2))
+  (println (world-len))                                ; 9
+  (set! mode (Running (Game (vec-of 1) (Pos 0 0) 0)))
+  (set! cur (Some (Game (vec-of 1) (Pos 0 0) 0)))
+  (set! res (Ok (Game (vec-of 1) (Pos 0 0) 0)))
+  (set! scene (Play (Game (vec-of 1) (Pos 0 0) 0) (vec-of 1)))
+  (set! world (World (Running (Game (vec-of 1) (Pos 0 0) 0)) 3))
+  0)

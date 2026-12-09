@@ -1466,7 +1466,12 @@ static bool cps_fresh_call_env_freeable(CpsB *b, const Expr *let, uint32_t idx) 
     if (!init->as.call_.fn_binding || !init->as.call_.fn_binding->returns_fresh_closure)
         return false;
     if (!safe_to_delegate(b, let->as.let_.bindings[idx].init)) return false;
-    return !closure_let_binding_escapes(let, idx);
+    /* The reap is the outermost DK entry's exit, after every resume the entry
+     * sees, so a `perform` in the let is not an escape -- as for
+     * cps_closure_env_freeable.  The plain walk refused every let whose body
+     * performed: the factory closure of a colored caller leaked, 24 B a call
+     * (fixture cps-factory-closure-before-perform). */
+    return !closure_let_binding_escapes_reaped(let, idx);
 }
 
 bool closure_binding_only_invoked(const Expr *e, const Binding *b);
@@ -1752,12 +1757,36 @@ static CTerm *cps_bind_let_init(CpsB *b, const Expr *let, uint32_t idx, CVar bx,
             u->as.letcall.sum_let_idx = idx;
             break;
         }
-        if (init_ctor && u->kind == CT_LETRAW && u->as.letraw.x.id == bx.id &&
-            u->as.letraw.e && u->as.letraw.e->kind == EX_CALL &&
-            u->as.letraw.e->as.call_.ctor == pinit->as.call_.ctor) {
+        /* (returned-sum-closure-payload-never-dropped: a direct call of a
+         * function that builds the sum, `(mk-some k)`, is delegated as a raw
+         * let of the call itself) */
+        if (u->kind == CT_LETRAW && u->as.letraw.x.id == bx.id && u->as.letraw.e &&
+            u->as.letraw.e->kind == EX_CALL &&
+            (init_ctor ? u->as.letraw.e->as.call_.ctor == pinit->as.call_.ctor
+                       : u->as.letraw.e == pinit)) {
             u->as.letraw.sum_let = let;
             u->as.letraw.sum_let_idx = idx;
             break;
+        }
+        /* A call the backend does not delegate -- `(h3 10)`, a callee whose
+         * body prints -- is a tail call delivering to a join whose parameter
+         * is the binder.  The emitter reaps on its cps->direct arm only. */
+        if (u->kind == CT_LETCONT && u->as.letcont.param.id == bx.id) {
+            CTerm *c = u->as.letcont.body;
+            while (c && (c->kind == CT_LETRAW || c->kind == CT_LETPRIM ||
+                         c->kind == CT_LETVAL)) {
+                if (c->kind == CT_LETRAW)       c = c->as.letraw.body;
+                else if (c->kind == CT_LETPRIM) c = c->as.letprim.body;
+                else                            c = c->as.letval.body;
+            }
+            if (c && c->kind == CT_TAILCALL &&
+                (c->as.tailcall.call_expr == pinit || c->as.tailcall.call_expr == init) &&
+                c->as.tailcall.kont.kind == KK_VAR &&
+                c->as.tailcall.kont.id == u->as.letcont.j.id) {
+                c->as.tailcall.sum_let = let;
+                c->as.tailcall.sum_let_idx = idx;
+                break;
+            }
         }
         if (u->kind == CT_LETRAW)       u = u->as.letraw.body;
         else if (u->kind == CT_LETCALL) u = u->as.letcall.body;
@@ -2801,6 +2830,14 @@ static bool safe_to_delegate(CpsB *b, const Expr *e) {
             return true;
         case EX_SET:
             return safe_to_delegate(b, e->as.set_.value);
+        /* aggregate-mut-captured-by-lambda-copied-compiled: a field write --
+         * above all a cell-promoted `^mut` local's `set!`, which elab_set
+         * rewrites to a write of the cell's field.  The cell is a heap
+         * pointer the frame copy shares, so the direct emitter's store is
+         * seen by every reader across a perform. */
+        case EX_SET_FIELD:
+            return safe_to_delegate(b, e->as.set_field_.receiver)
+                && safe_to_delegate(b, e->as.set_field_.value);
         case EX_CAST:
             return safe_to_delegate(b, e->as.cast_.expr);
         case EX_DEREF:
@@ -5603,6 +5640,15 @@ static bool match_dk_ok(const Expr *e) {
      * cross a DK slot at all is slot_box_ty's question (owning-free products
      * only), asked by term_core_ok on the scrutinee atom exactly as before. */
     bool byval = adt_is_byvalue_product(def) && !def->is_heap;
+    /* cps-byvalue-sum-of-closures-evicts: a by-value SUM that owns something
+     * (a closure payload, `(defdata Box (B (fn [int] int)) (E))`) cannot cross
+     * a DK slot -- slot_box_ty admits an owning by-value aggregate only as a
+     * single-constructor record of closures -- so the atom this path reads
+     * the scrutinee from evicted the whole function.  The direct dispatch
+     * reads it as a C local instead, which is how `(Option (fn ..))` (a type
+     * application, never this path) already lowers, and frees a fresh
+     * scrutinee's payload as the direct path does. */
+    if (byval && def->needs_drop_glue && def->n_ctors >= 2) return false;
     if (def->n_ctors < 2 && !byval) return false;
     if (def->n_ctors < 1) return false;
     bool has_field_ctor = false;
@@ -5814,14 +5860,25 @@ static Expr *cvar_expr(CpsB *b, CVar *y, const Type *ty, Span sp) {
  * set! with its value replaced, or NULL when even that is not delegatable
  * (the caller evicts as before).  `*v` receives the binder to bind. */
 static Expr *set_value_hoisted(CpsB *b, Expr *e, CVar *v) {
-    Expr *val = e->as.set_.value;
+    /* A field write (EX_SET_FIELD, a cell-promoted `^mut`'s `set!`) hoists
+     * its value the same way; its receiver must already be control-free. */
+    bool field = e->kind == EX_SET_FIELD;
+    Expr *val = field ? e->as.set_field_.value : e->as.set_.value;
     if (!val || is_atomic(ascribe_peel(val))) return NULL;
+    if (field && !safe_to_delegate(b, e->as.set_field_.receiver)) return NULL;
     *v = fresh_cvar(b, &val->type);
     Expr *ns = arena_alloc(b->a, sizeof(Expr));
     *ns = *e;
-    ns->as.set_.value = cvar_expr(b, v, &val->type, val->span);
+    Expr *nv = cvar_expr(b, v, &val->type, val->span);
+    if (field) ns->as.set_field_.value = nv;
+    else       ns->as.set_.value = nv;
     if (!safe_to_delegate(b, ns)) return NULL;
     return ns;
+}
+
+/* The value a set_value_hoisted rewrite binds first. */
+static Expr *set_hoisted_value(Expr *e) {
+    return e->kind == EX_SET_FIELD ? e->as.set_field_.value : e->as.set_.value;
 }
 
 /* await-parks-only-to-the-nearest-c-frame: a call through a forall param with
@@ -5964,6 +6021,13 @@ static CTerm *delegate_call_atomized(CpsB *b, Expr *e, CVar x, CTerm *rest,
          * closure argument (never safe_to_delegate) evicted the function
          * (sum-closure-payload-never-dropped, "found on the way"). */
         if (k == TY_FN && e->as.call_.ctor) continue;
+        /* cps-byvalue-sum-of-closures-evicts: a CONSTRUCTOR argument of a
+         * constructor, `(V (Some <capturing closure>) 3)`, is built in place
+         * -- no carrier-returning call hands it back as a word -- so it binds
+         * exactly as the let-bound `(let [o (Some ..)] (V o 3))` does. */
+        if (e->as.call_.ctor && pa && pa->kind == EX_CALL &&
+            pa->as.call_.ctor && type_is_byvalue_adt_product(a->type))
+            continue;
         if (!(tierA_scalar_kind(k) || k == TY_FLOAT || k == TY_FLOAT64 ||
               k == TY_FLOAT32))
             all_scalar = false;
@@ -6748,6 +6812,18 @@ static CTerm *cps_tail(CpsB *b, Expr *e, CKont kont) {
                 ac->as.appcont.kont = kont; ac->as.appcont.v = atom_cvar(x);
                 return cps_bind_cast(b, e, x, ac);
             }
+            /* A field write whose value performs: bind the value first, as
+             * EX_SET's arm does (set_value_hoisted). */
+            if (e->kind == EX_SET_FIELD) {
+                CVar v;
+                Expr *ns = set_value_hoisted(b, e, &v);
+                if (ns) {
+                    CVar x = fresh_cvar(b, &e->type);
+                    CTerm *ac = new_term(b, CT_APPCONT);
+                    ac->as.appcont.kont = kont; ac->as.appcont.v = atom_cvar(x);
+                    return cps_bind(b, set_hoisted_value(e), v, build_letraw(b, ns, x, ac));
+                }
+            }
             return unsupported_form(b, e);
         }
     }
@@ -7271,6 +7347,12 @@ static CTerm *cps_bind(CpsB *b, Expr *e, CVar x, CTerm *rest) {
                 return cps_bind_reinterp(b, e, x, rest);
             if (e->kind == EX_CAST && e->as.cast_.expr)
                 return cps_bind_cast(b, e, x, rest);
+            if (e->kind == EX_SET_FIELD) {
+                CVar v;
+                Expr *ns = set_value_hoisted(b, e, &v);
+                if (ns)
+                    return cps_bind(b, set_hoisted_value(e), v, build_letraw(b, ns, x, rest));
+            }
             return unsupported_form(b, e);
         }
     }

@@ -92,7 +92,7 @@ now reached only by a thread-backed body that captures a cell, which no
 fixture drives: `async-shared-env-mut-cell` takes this rule instead.
 
 Found on the way:
-[closure-returning-affine-capture-drops-it-twice](closure-returning-affine-capture-drops-it-twice.md)
+[closure-returning-affine-capture-drops-it-twice](../archive/closure-returning-affine-capture-drops-it-twice.md)
 -- a let-bound lambda that hands back its own Drop capture, called once, had
 the capture dropped by the let and again by the result's holder. Not an async
 bug (a plain call does it), but the new rule would have brought the spawned

@@ -1,0 +1,9 @@
+;; owned-containers-plan P5, R3: `(map-free m)` is an early drop that consumes
+;; the local, as `(vec-free v)` does -- a use after it is TUR-E0005.
+
+(defn f [n : int] : int
+  (let [m (map-assoc (:: (map-new) (Map int int)) 1 n)]
+    (map-free m)
+    (map-count m)))
+
+(defn main [] : int (do (println (f 1)) 0))

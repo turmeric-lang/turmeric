@@ -1,0 +1,50 @@
+;; owned-containers-plan P7: an optional container global owns its
+;; container. A match arm's binder is the global's own container: lent, not
+;; kept (`unwrap` hands it out); and a `set!`'s new value is one the global
+;; can own.
+(def ^mut path : (Option (Vec int)) None)
+(def ^mut other : (Option (Vec int)) None)
+(def ^mut outer : (Vec (Vec int)) (vec-new))
+
+(defn bound [] : int
+  (match path
+    (Some v) (let [w v] (vec-len w))
+    (None)   0))
+
+(defn handed-back [] : (Vec int)
+  (match path
+    (Some v) v
+    (None)   (vec-new)))
+
+(defn pushed [] : int
+  (match path
+    (Some v) (do (vec-push! outer v) 0)
+    (None)   0))
+
+(defn put-back [] : int
+  (match path
+    (Some v) (do (set! path (Some v)) 0)
+    (None)   0))
+
+(defn unwrapped [] : int
+  (let [v (unwrap path)]
+    (set! path None)
+    (vec-len v)))
+
+(defn from-param [p : (Option (Vec int))] : int
+  (do (set! path p) 0))
+
+(defn from-global [] : int
+  (do (set! path other) 0))
+
+(defn moved-local [] : int
+  (let [o (:: (Some (vec-new)) (Option (Vec int)))]
+    (set! path o)
+    (match o
+      (Some v) (vec-len v)
+      (None)   0)))
+
+(defn main [] : int
+  (set! path (Some (vec-of 1 2)))
+  (println (moved-local))
+  0)

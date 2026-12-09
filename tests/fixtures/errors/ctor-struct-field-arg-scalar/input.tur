@@ -1,0 +1,7 @@
+;; ctor-struct-field-arg-not-type-checked: an int for a by-value struct field
+;; is a type error, not a cc error.
+(defstruct Pos [x : int y : int])
+(defstruct Box [p : Pos n : int])
+(defn main [] : int
+  (println (.y (.p (Box 5 4))))
+  0)

@@ -1,0 +1,21 @@
+;; An (Option Handler) / (Result Handler int) local or fresh scrutinee whose
+;; struct owns a closure: the payload release runs the struct's drop glue.
+(defstruct Handler [f : (fn [int] int) n : int])
+(defn mk-opt [k : int] : (Option Handler)
+  (Some (Handler (fn [x : int] : int (+ x k)) 2)))
+(defn mk-res [k : int] : (Result Handler int)
+  (if (> k 0) (Ok (Handler (fn [x : int] : int (* x k)) 3)) (Err k)))
+(defn main [] : int
+  (let [o (Some (Handler (fn [x : int] : int {x + 7}) 2))]
+    (println (match o (Some h) ((. h f) 5) (None) 0)))
+  (println (match (Some (Handler (fn [x : int] : int {x + 8}) 2)) (Some h) ((. h f) 5) (None) 0))
+  (let [k 10]
+    (println (match (Some (Handler (fn [x : int] : int {x + k}) 2)) (Some h) ((. h f) 5) (None) 0)))
+  (println (match (mk-opt 20) (Some h) {((. h f) 5) + (. h n)} (None) 0))
+  (let [o (mk-opt 30)]
+    (println (match o (Some h) ((. h f) 5) (None) 0)))
+  (println (match (mk-res 4) (Ok h) ((. h f) 5) (Err e) e))
+  (println (match (mk-res -4) (Ok h) ((. h f) 5) (Err e) e))
+  (let [r (mk-res 6)]
+    (println (match r (Ok h) {((. h f) 5) + (. h n)} (Err e) e)))
+  0)

@@ -1,0 +1,15 @@
+;; owned-containers-plan P7: a read of a global MutableMap's value may not be
+;; used after a call that takes the value out with mutmap-take! (the taker
+;; frees it).
+(def ^mut M (:: (mutmap-new) (MutableMap int (Vec int))))
+
+(defn take-one [] : int
+  (let [y (mutmap-take! M 1 1)]
+    (vec-len y)))
+
+(defn main [] : int
+  (mutmap-set! M 1 1 (vec-of 1 2))
+  (let [x (mutmap-get M 1 1)]
+    (take-one)
+    (println (vec-len x)))
+  0)

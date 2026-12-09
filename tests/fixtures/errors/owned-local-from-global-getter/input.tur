@@ -1,0 +1,15 @@
+;; owned-containers: a local bound to a call that may hand back a global's
+;; value is that global's, not an owner a push may move -- `rows` would free
+;; g-row (owned_returns_global).
+(def g-row (vec-of 1 2))
+
+(defn getrow [d : int] : (Vec int)
+  (if (= d 0) g-row (vec-of d)))
+
+(defn main [] : int
+  (let [r    (getrow 0)
+        rows (vec-new)]
+    (vec-push! rows r)
+    (println (vec-len rows)))
+  (println (vec-len g-row))
+  0)

@@ -1,0 +1,36 @@
+;; owned-containers P5: a field read of a struct built fresh right there, in a
+;; unit that declares an effect of its own.  There the control hoist binds
+;; the receiver out of the read first, `(let [__ctlhoist_N (mk)] (.tag
+;; __ctlhoist_N))`, and that `let` had no scope to free the struct's other
+;; containers (56 B a read leaked), and a part read on the way, `(.ys (.inn
+;; (mko)))`, was a false TUR-E0719 when pushed.
+(defeffect Ping [] : int)
+
+(defstruct H [ys : (Vec int) tag : (Vec int)])
+(defstruct Inner [ys : (Vec int)])
+(defstruct Outer [inn : Inner tag : (Vec int)])
+
+(defn mk [n : int] : H (H (vec-of 1) (vec-of n 2 3)))
+(defn mko [n : int] : Outer (Outer (Inner (vec-of n 1 2)) (vec-of 1)))
+
+(defn pinged [] : int
+  (handle (+ 1 (perform (Ping)))
+    (Ping [] k) (resume k 41)))
+
+(defn fill [g : (Vec (Vec int)) i : int] : int
+  (if (= i 20)
+    0
+    (do
+      (vec-push! g (.tag (mk i)))
+      (vec-push! g (.ys (.inn (mko i))))
+      (fill g (+ i 1)))))
+
+(defn main [] : int
+  (let [g (vec-new)]
+    (fill g 0)
+    (println (vec-len g))
+    (println (vec-len (vec-get g 0)))
+    (println (vec-len (vec-get g 1)))
+    (println (vec-len (.tag (mk 7))))
+    (println (pinged)))
+  0)

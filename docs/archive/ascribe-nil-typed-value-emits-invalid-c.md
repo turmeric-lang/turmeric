@@ -17,7 +17,10 @@ union targets are left alone -- they box the operand rather than reinterpret
 it, and `nil` is a legitimate union member -- and so is a type-variable
 target, which may yet be `nil`. Pinned by
 `tests/fixtures/errors/ascribe-nil-to-scalar` and
-`tests/fixtures/errors/ascribe-nil-atomically`.
+`tests/fixtures/errors/ascribe-nil-atomically`. The owned-containers branch fixed this in
+parallel; its `errors/ascribe-nil-typed-value-refused` and
+`errors/ascribe-nil-atomically-refused` pin the same message against this
+implementation.
 
 **One spelling is kept and made to work: the `nil` literal at a pointer
 type.** `(:: nil ptr<int>)` is the null pointer of that type, as a `nil`

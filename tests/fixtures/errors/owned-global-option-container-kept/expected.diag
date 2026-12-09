@@ -1,0 +1,11 @@
+TUR-E0720
+'path' is a `^mut` global that owns its optional container
+this use binds it with `let`
+this use hands it to a callee that may keep it
+this use is returned, stored, or passed where it may be kept
+TUR-E0719
+so its new value must be `None`, `(Some C)` of a fresh container
+but it is a global's, which keeps it
+but it is a parameter, which the caller still owns
+TUR-E0005
+binding 'o' was moved

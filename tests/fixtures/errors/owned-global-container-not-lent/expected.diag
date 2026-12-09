@@ -1,0 +1,7 @@
+TUR-E0720
+'items' is a `^mut` global that owns its Vec
+this use is returned, stored, or passed where it may be kept
+this use binds it with `let` -- use the global itself
+this use frees it -- reassign it instead
+this use hands it to a callee that may keep it
+the `set!` is here

@@ -1,0 +1,48 @@
+;; A read of a plain struct element (no owning fields) is a copy: binding it
+;; with `let` and pushing it into another container is not a share of the
+;; element its container owns (no TUR-E0719).
+(defstruct Item [name : cstr qty : int])
+(defstruct P [x : int y : int])
+
+(defn copy-named [] : nil
+  (let [inv (vec-of (Item "a" 1) (Item "b" 5))
+        out (vec-new)]
+    (let [it (vec-get inv 0)]
+      (vec-push! out it))
+    (vec-push! out (vec-get inv 1))
+    (println (vec-len out))
+    (println (.qty (vec-get out 1)))))
+
+(defn copy-ints [] : nil
+  (let [inv (vec-of (P 1 2) (P 3 4))
+        out (vec-new)]
+    (let [it (vec-get inv 0)]
+      (vec-push! out it))
+    (println (.y (vec-get out 0)))))
+
+;; The same in a named-let filter over a parameter.
+(defn restock [inv : (Vec Item) i : int n : int] : nil
+  (when (< i (vec-len inv))
+    (let [it (vec-get inv i)]
+      (vec-set! inv i (Item (.name it) (+ (.qty it) n))))
+    (restock inv (+ i 1) n)))
+
+(defn low [inv : (Vec Item) lim : int] : (Vec Item)
+  (let [out (vec-new)]
+    (let loop [i 0]
+      (when (< i (vec-len inv))
+        (let [it (vec-get inv i)]
+          (when (< (.qty it) lim) (vec-push! out it)))
+        (loop (+ i 1))))
+    out))
+
+(defn main [] : int
+  (copy-named)
+  (copy-ints)
+  (let [inv (vec-of (Item "a" 1) (Item "b" 5) (Item "c" 2))]
+    (restock inv 0 1)
+    (let [l (low inv 4)]
+      (println (vec-len l))
+      (println (.name (vec-get l 1)))
+      (println (.qty (vec-get l 1)))))
+  0)

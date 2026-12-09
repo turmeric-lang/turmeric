@@ -1,0 +1,18 @@
+;; owned-containers: the same through a getter defined after its caller,
+;; and one call deeper -- checked once every fact is final.
+(def g-row (vec-of 1 2))
+
+(defn rows-of [d : int] : (Vec (Vec int))
+  (let [r    (wrap d)
+        rows (vec-new)]
+    (vec-push! rows r)
+    rows))
+
+(defn wrap [d : int] : (Vec int) (getrow d))
+
+(defn getrow [d : int] : (Vec int) g-row)
+
+(defn main [] : int
+  (println (vec-len (rows-of 0)))
+  (println (vec-len g-row))
+  0)

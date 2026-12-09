@@ -1,0 +1,44 @@
+;;; owned-containers-plan P5: a self tail call that accumulates into a
+;;; container and returns it (build [n m] -> m).  Each iteration's fresh
+;;; container replaces the parameter; the loop frees the old one unless it is
+;;; the value being returned (accumulate-and-return-self-tail-call-leaks).
+;; Map, Set and Vec accumulators, a callee that may hand back its argument
+;; (grow / pick), and a loop that sometimes passes the parameter on (h).
+(defn build [n : int m : (Map int int)] : (Map int int)
+  (if (= n 0) m (build (- n 1) (map-assoc m n n))))
+(defn grow [m : (Map int int)] : (Map int int)
+  (if (> (map-count m) 3) m (map-assoc m 9 9)))
+(defn pick [a : (Map int int) b : (Map int int) c : bool] : (Map int int)
+  (if c a b))
+(defn h [n : int m : (Map int int)] : (Map int int)
+  (if (= n 0) m
+    (if (= 0 (mod n 2)) (h (- n 1) m) (h (- n 1) (map-assoc m n n)))))
+(defn sfill [n : int s : (Set int)] : (Set int)
+  (if (= n 0) s (sfill (- n 1) (set-add1 s n))))
+(defn vfill [n : int acc : (Vec int)] : (Vec int)
+  (if (= n 0) acc
+    (do (vec-push! acc n) (vfill (- n 1) acc))))
+(defn main [] : int
+  (let [a (build 0 (map-new))
+        b (build 4 (map-new))]
+    (println (map-count a))
+    (println (map-count b))
+    (println (map-count (build 3 (map-new))))
+    (let [g1 (grow (map-new))
+          g2 (grow (build 5 (map-new)))]
+      (println (map-count g1))
+      (println (map-count g2)))
+    (let [p (pick (map-new) (map-assoc (map-new) 1 1) false)]
+      (println (map-count p)))
+    (let [q (h 7 (map-new))]
+      (println (map-count q)))
+    (let [^mut i 0]
+      (while (< i 3)
+        (println (map-count (build i (map-new))))
+        (set! i (+ i 1)))))
+  (let [s (sfill 5 (set-new))]
+    (println (set-count s)))
+  (let [r (vfill 3 (vec-new))]
+    (println (vec-get r 0))
+    (println (vec-len r)))
+  0)

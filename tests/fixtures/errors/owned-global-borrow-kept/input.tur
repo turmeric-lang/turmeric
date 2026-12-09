@@ -1,0 +1,10 @@
+;; owned-containers-plan P7: a function whose value is what its `&(Vec int)`
+;; parameter borrows keeps the container, so lending a global to it, when
+;; the program reassigns that global, is refused.
+(def ^mut xs : (Vec int) (vec-new))
+(defn give [v : (& (Vec int))] : (Vec int) @v)
+(defn main [] : int
+  (let [k (give (& xs))]
+    (set! xs (vec-of 1 2))
+    (println (vec-len k)))
+  0)

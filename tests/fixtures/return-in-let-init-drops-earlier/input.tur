@@ -1,0 +1,52 @@
+;; A `return` (or `?`, which lowers to one) in a `let` binding's init leaves
+;; before the `let`'s body, where the do-emitter notes the scope drops for
+;; the body's early exits -- so it skipped the drops of the bindings before
+;; it: a `ref` cell, 8 B a call.  Each such `return` now runs them itself
+;; (return_.owed_drops), after its value is computed, so a `return @r` still
+;; reads the cell.  Leak-checked.
+(defn halve [n : int] : (Result int cstr)
+  (if (= (mod n 2) 0) (Ok (/ n 2)) (Err "odd")))
+
+;; the value reads the cell the return frees
+(defn reads [bad : bool] : int
+  (let [r (ref 5)
+        x (if bad (return @r) 1)]
+    (+ @r x)))
+
+;; bindings before and after the `?`
+(defn two [n : int] : (Result int cstr)
+  (let [a (ref 1)
+        b (ref 2)
+        h (? (halve n))
+        c (ref 3)]
+    (Ok (+ @a @b @c h))))
+
+;; an outer `let`'s binding, the `?` in an inner one's init
+(defn nested [n : int] : (Result int cstr)
+  (let [a (ref 10)]
+    (let [h (? (halve n))]
+      (Ok (+ @a h)))))
+
+;; in a loop: every turn binds a fresh cell, the turn `bad` fails
+(defn loop [i : int acc : int bad : int] : (Result int cstr)
+  (if (= i 0)
+    (Ok acc)
+    (let [r (ref i)
+          h (? (halve (if (= i bad) 3 4)))]
+      (loop (- i 1) (+ acc @r h) bad))))
+
+(defn show [r : (Result int cstr)] : void
+  (match r
+    (Ok x) (println x)
+    (Err e) (println e)))
+
+(defn main [] : int
+  (println (reads true))
+  (println (reads false))
+  (show (two 4))
+  (show (two 3))
+  (show (nested 4))
+  (show (nested 3))
+  (show (loop 3 0 0))
+  (show (loop 3 0 1))
+  0)

@@ -1,0 +1,31 @@
+;; owned-containers-plan P7 (--enable=owned-containers): a read of a struct
+;; holding containers borrows the element, and so does a container field of
+;; it: neither may be used after its Vec replaced the element (or its Map
+;; was freed), nor freed.
+(defstruct Row [n : int items : (Vec int)])
+
+(defn replaced [k : int] : int
+  (let [v (vec-new)]
+    (vec-push! v (Row 1 (vec-of 1 2)))
+    (let [g (vec-get v 0)]
+      (vec-set! v 0 (Row 2 (vec-new)))
+      (vec-len (. g items)))))
+
+(defn freed [k : int] : int
+  (let [v (vec-new)]
+    (vec-push! v (Row 1 (vec-of 1 2)))
+    (let [g (vec-get v 0)]
+      (vec-free (. g items))
+      0)))
+
+(defn map-freed [k : int] : int
+  (let [m (map-assoc (map-new) 1 (Row 1 (vec-of 1 2)))
+        g (map-get m 1)]
+    (map-free m)
+    (vec-len (. g items))))
+
+(defn main [] : int
+  (println (replaced 1))
+  (println (freed 1))
+  (println (map-freed 1))
+  0)

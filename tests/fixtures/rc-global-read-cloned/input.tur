@@ -1,0 +1,67 @@
+;; rc-global-read-moves-out-of-the-global: an rc handle read out of a global
+;; (or a `^borrow`, or a field of one) holds no count of its own -- the
+;; global keeps it.  Where it becomes an owner it takes one:
+;;
+;;   bind-r      -- `(let [x r] ...)` used to MOVE out of the global: the
+;;                  let's auto-drop released the global's own count, and the
+;;                  next call read freed memory (ASan heap-use-after-free)
+;;   use-r/use-h -- a function returning `r` or `(.count h)` handed its
+;;                  caller a count nobody had taken
+;;   use-pick    -- the same through an `if`
+;;   wrap-r      -- a constructor storing `r` into a struct a `let` drops
+;;   reset-local -- `(set! y r)` into a local that releases what it holds
+;;   store-field -- `(set! (.count s) r)` into a field
+;;
+;; and handing `r` to a function twice in one body was TUR-E0005
+;; (use-after-move).  Every count below is the global's 1 plus the local
+;; owner's 1, and the global's own count is back to 1 at the end.
+;;
+;; Leak-checked (ASan: no use-after-free).
+
+(defstruct ^move Blob [tag : int])
+(defstruct Hold [count : rc<Blob> n : int])
+
+(def ^mut r : rc<Blob> (rc/of (make-struct Blob 7)))
+(def ^mut h : Hold (Hold (rc/of (make-struct Blob 8)) 0))
+
+(defn peek [x : rc<Blob>] : int (rc/strong-count x))
+(defn get-r [] : rc<Blob> r)
+(defn get-h [] : rc<Blob> (.count h))
+(defn pick [c : bool] : rc<Blob> (if c r (.count h)))
+
+(defn bind-r [] : int (let [x r] (rc/strong-count x)))
+(defn use-r [] : int (let [x (get-r)] (rc/strong-count x)))
+(defn use-h [] : int (let [x (get-h)] (rc/strong-count x)))
+(defn use-pick [c : bool] : int (let [x (pick c)] (rc/strong-count x)))
+(defn wrap-r [] : int (let [s (Hold r 1)] (rc/strong-count (.count s))))
+
+(defn reset-local [] : int
+  (let [^mut y (rc/of (make-struct Blob 9))]
+    (set! y r)
+    (rc/strong-count y)))
+
+(defn store-field [] : int
+  (let [^mut s (Hold (rc/of (make-struct Blob 10)) 2)]
+    (set! (.count s) r)
+    (rc/strong-count (.count s))))
+
+(defn main [] : int
+  (println (bind-r))                      ; 2
+  (println (bind-r))                      ; 2
+  (println (use-r))                       ; 2
+  (println (use-r))                       ; 2
+  (println (use-h))                       ; 2
+  (println (use-h))                       ; 2
+  (println (use-pick true))               ; 2
+  (println (use-pick false))              ; 2
+  (println (peek r))                      ; 1
+  (println (peek r))                      ; 1
+  (println (wrap-r))                      ; 2
+  (println (wrap-r))                      ; 2
+  (println (reset-local))                 ; 2
+  (println (reset-local))                 ; 2
+  (println (store-field))                 ; 2
+  (println (store-field))                 ; 2
+  (println (rc/strong-count r))           ; 1
+  (println (rc/strong-count (.count h)))  ; 1
+  0)

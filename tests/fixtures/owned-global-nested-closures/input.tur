@@ -1,0 +1,44 @@
+;; owned-containers-plan P7 S4 (--enable=owned-containers): a struct global
+;; whose nested struct holds a Vec of closures -- an app whose ui holds its
+;; hooks.  The hooks are a leaf of the place like any container, read by
+;; their path, so a call through one, `((vec-get (. (. app ui) hooks) i) x)`,
+;; is counted, the hook `vec-set!` overwrites goes to the place, and a `set!`
+;; that lets go of the ui frees the hooks with it.  `reboot` replaces the
+;; whole app while it runs as a hook: the old hooks are freed once the call
+;; through it returns.
+;;
+;; Leak-checked: flag off, every replaced hook and log leaks (208 B in 8
+;; allocations).
+
+(defstruct Ui [hooks : (Vec (fn [int] int)) clicks : int])
+(defstruct App [ui : Ui log : (Vec int) frame : int])
+
+(defn adder [k : int] : (fn [int] int) (fn [x : int] : int (+ x k)))
+
+(def ^mut app : App (App (Ui (vec-new) 0) (vec-new) 0))
+
+;; A hook that replaces the whole app while it runs: the old hooks are freed
+;; once the call through it returns.
+(defn reboot [x : int] : int
+  (set! app (App (Ui (vec-new) 0) (vec-new) 9))
+  (vec-push! (. (. app ui) hooks) (adder 1000))
+  x)
+
+(defn fire [i : int x : int] : int
+  ((vec-get (. (. app ui) hooks) i) x))
+
+(defn main [] : int
+  (vec-push! (. (. app ui) hooks) (adder 1))
+  (vec-push! (. (. app ui) hooks) (adder 2))
+  (println (fire 1 10))
+  ;; a discard: the hook vec-set! overwrites is freed
+  (vec-set! (. (. app ui) hooks) 0 (adder 5))
+  (println (fire 0 10))
+  ;; a new app keeping the ui: the old log goes, the hooks stay
+  (set! app (App (. app ui) (vec-of 1) 1))
+  (println (fire 1 1))
+  (vec-push! (. (. app ui) hooks) reboot)
+  (println (fire 2 7))
+  (println (fire 0 1))
+  (println (. app frame))
+  0)

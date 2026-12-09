@@ -1,0 +1,60 @@
+;; map-merge-struct-keys: two maps keyed by an equal struct (a MapKey boxes
+;; it and compares boxes by content) merged into one entry, b's value winning.
+;; tur_hamt_merge inserted b's keys with no comparator installed, so equal
+;; struct keys from a and b were compared by address and became two entries
+;; (`map-count` 2, and which value `map-get` found depended on the walk).
+;;
+;; The second half frees the sources of set-union / set-intersect / set-diff
+;; before reading the results.  Those used to copy each boxed element into the
+;; new set without a reference of their own, so a result read a box its
+;; source's free had released; each now takes one (tur_hamt_set_from), and
+;; the result's own free releases it.  Leak-checked: every map and set is
+;; freed, so the run is leak-clean and ASan sees no read of a freed box.
+(load "stdlib/typeclass.tur")
+(defstruct ^copy Point [x : int y : int])
+
+(definstance Hash [Point]
+  (hash [p] : int
+    #?(:tur ```c return (int64_t)tur_hamt_hash_xxh64((const void*)&p, sizeof(p)); ```
+       :turi (struct-hash p))))
+(definstance Eq [Point]
+  (eq? [a b] (and (= (.x a) (.x b)) (= (.y a) (.y b)))))
+(definstance MapKey [Point]
+  (mk-box [p] : int
+    #?(:tur ```c return (int64_t)(intptr_t)tur_hamt_box_key((const void*)&p, sizeof(p)); ```
+       :turi p))
+  (mk-cmp [p] : int
+    #?(:tur ```c return (int64_t)(intptr_t)&tur_hamt_box_key_eq; ```
+       :turi (struct-key-cmp)))
+  (mk-owned? [p] #?(:tur 1 :turi 0)))
+
+(defn main [] : int
+  (let [e1 (:: (map-new) (Map Point int))
+        e2 (:: (map-new) (Map Point int))
+        m1 (map-assoc e1 (Point 1 2) 10)
+        m2 (map-assoc e2 (Point 1 2) 20)
+        m3 (map-assoc m2 (Point 5 6) 30)
+        m4 (map-merge m1 m3)]
+    (println (map-count m4))                         ;; 2
+    (println (:: (map-get m4 (Point 1 2)) int))      ;; 20
+    (println (:: (map-get m4 (Point 5 6)) int))      ;; 30
+    (map-free e1) (map-free e2)
+    (map-free m1) (map-free m2) (map-free m3)
+    (println (:: (map-get m4 (Point 1 2)) int))      ;; 20, after the sources
+    (map-free m4))
+  (let [s0 (:: (set-new) (Set Point))
+        a1 (set-add1 s0 (Point 1 2))
+        a  (set-add1 a1 (Point 3 4))
+        b  (set-add1 s0 (Point 1 2))
+        c  (set-add1 s0 (Point 7 8))
+        u  (set-union c a)
+        i  (set-intersect a b)
+        d  (set-diff a b)]
+    (set-free s0) (set-free a1) (set-free a) (set-free b) (set-free c)
+    (println (set-count u))                                                   ;; 3
+    (println (if (set-member? u (hash (Point 3 4)) (Point 3 4)) "in" "out"))  ;; in
+    (println (if (set-member? i (hash (Point 1 2)) (Point 1 2)) "in" "out"))  ;; in
+    (println (if (set-member? d (hash (Point 3 4)) (Point 3 4)) "in" "out"))  ;; in
+    (println (if (set-member? d (hash (Point 1 2)) (Point 1 2)) "in" "out"))  ;; out
+    (set-free u) (set-free i) (set-free d))
+  0)

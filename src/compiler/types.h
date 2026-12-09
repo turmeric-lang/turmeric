@@ -230,6 +230,12 @@ typedef struct CtorField {
      * `walk_glue_<Inner>` instead of leaking it.  NULL for a directly-owning
      * (rc/ref/weak) field or a non-owning inline aggregate. */
     const struct AdtDef *drop_inner_def;
+    /* A field of a carrier ADT (a sum, a parametric or drop-glue one) is
+     * erased to its int64 carrier: `kind` TY_INT, `full_type` NULL, so it
+     * reads exactly as an `:int` field.  The ADT it names, for the
+     * owned-containers flag to ask what the carrier reaches (a container
+     * in a sum's arm leaks when a struct global's `set!` drops the word). */
+    const struct AdtDef *erased_adt;
 } CtorField;
 
 /* Phase SZ6: Type-level size index term.
@@ -1982,6 +1988,11 @@ const char  *type_name(Type t);                   /* "int", "bool", … */
 const char  *tur_fn_type_key(const uint8_t *arg_kinds, uint32_t arity,
                              TypeKind result_kind, bool cfnptr, bool is_variadic);
 const char  *type_c_name(Type t);                 /* "int64_t", "bool", … */
+/* An interned copy of `s`, stable for the whole compilation (the table
+ * type_c_name returns its compound names from).  For a string built in a
+ * local buffer that must outlive it: never return a function-scoped static
+ * buffer (tests/check-static-cname-buffers.sh). */
+const char  *type_intern_cstr(const char *s);
 /* ADT-app analogues of the (removed, structdef-retirement DS-D) struct-app
  * helpers: extract an ADT-headed
  * TY_APP chain into (AdtDef*, args[], n), and substitute those args for the

@@ -1,0 +1,35 @@
+;; A `(fn ...)`-typed PARAMETER handed to a generic constructor's function
+;; field -- `(B f)` for `(defdata Box [A] (B (fn [A] A)) ...)` -- was
+;; refused as "expected (fn [A] : A), got (fn [int] : int)", while a
+;; let-bound lambda or a global was accepted. The parameter is the poly
+;; carrier; it is boxed into a fat handle typed by the field instantiated
+;; from the parameter's own signature (generic-ctor-fn-field-takes-fn-param).
+
+(defdata Box [A] (B (fn [A] A)) (N))
+(defdata FnAt [A] (P (fn [A] A) A))
+(defstruct Bx [A] [f : (fn [A] A)])
+
+(defn mk [f : (fn [int] int)] : (Box int) (B f))
+(defn mk2 [f : (fn [int] int)] : (FnAt int) (P f 3))
+(defn mk3 [f : (fn [int] int)] : (Bx int) (Bx f))
+(defn mkf [g : (fn [float] float)] : (Box float) (B g))
+(defn run [k : int] : (Box int) (mk (fn [x : int] : int (+ x k))))
+
+(defn main [] : int
+  (match (mk (fn [x : int] : int (+ x 1)))
+    (B f) (println (f 2))
+    (N)   nil)
+  (match (mk2 (fn [x : int] : int (* x 10)))
+    (P f a) (println (f a)))
+  (println ((.f (mk3 (fn [x : int] : int (- x 1)))) 9))
+  (match (mkf (fn [x : float] : float (* x 2.5)))
+    (B f) (println (f 1.5))
+    (N)   nil)
+  (match (run 5)
+    (B f) (println (f 2))
+    (N)   nil)
+  (let [b (run 7)]
+    (match b
+      (B f) (println (f 3))
+      (N)   nil))
+  0)

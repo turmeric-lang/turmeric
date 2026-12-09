@@ -1,0 +1,91 @@
+;; owned-containers-plan P7: a `^thread-local` global of a sum whose
+;; constructor holds a struct of containers and closures is a place, as one
+;; on the main thread is (fixtures owned-global-cstruct-sums,
+;; owned-global-closure-struct-sums): a by-value defdata holding the struct
+;; inline, an Option, a Result and a node holding it boxed, a generic
+;; monomorph holding a one-word struct inline and a wide one boxed, a
+;; struct of closures (boxed: it needs drop glue), and a struct whose field
+;; is such a sum.  A `set!` frees the containers, closures and boxes it
+;; replaces, and the thread's exit frees the last value's: each container
+;; of the struct by its descriptor, each closure by its header, then the
+;; box.  The `set!` of each was refused (TUR-E0722) before.
+(load "stdlib/thread.tur")
+
+(defn slots-new [] : ptr<void>
+  ```c
+  int64_t *p = (int64_t *)calloc(1, sizeof(int64_t)); return (void *)p;
+  ```)
+(defn slot-set [p : ptr<void> v : int] : nil
+  ```c
+  *(int64_t *)p = v;
+  ```)
+(defn slot-get [p : ptr<void>] : int
+  ```c
+  return *(int64_t *)p;
+  ```)
+(defn slots-free [p : ptr<void>] : nil
+  ```c
+  free(p);
+  ```)
+(defstruct Pos [x : int y : int])
+(defstruct Game [items : (Vec int) at : Pos score : int])
+(defstruct Bin [items : (Vec int)])
+(defdata Mode (Running Game) (Menu int))
+(defdata Scene (Play Game (Vec int)) (Idle))
+(defdata Hold [A] (Has A int) (Gone))
+(defstruct World [mode : Mode tick : int])
+(defstruct Handler [f : (fn [int] int) n : int])
+(defdata Slot (Full Handler) (Empty))
+
+(def ^mut ^thread-local mode : Mode (Menu 0))
+(def ^mut ^thread-local cur : (Option Game) (None))
+(def ^mut ^thread-local res : (Result Game cstr) (Err "none"))
+(def ^mut ^thread-local scene : Scene (Idle))
+(def ^mut ^thread-local hold : (Hold Bin) (Gone))
+(def ^mut ^thread-local hg : (Hold Game) (Gone))
+(def ^mut ^thread-local world : World (World (Menu 0) 0))
+(def ^mut ^thread-local slot : Slot (Empty))
+
+(defn work [k : int] : int
+  (let [^mut i 0]
+    (while (< i 3)
+      (let [j i]
+        (set! mode (Running (Game (vec-of j k) (Pos j k) k)))
+        (set! cur (Some (Game (vec-of 1 2 j) (Pos 0 0) j)))
+        (set! res (if (= 0 (mod j 2)) (Ok (Game (vec-of k) (Pos 0 0) j)) (Err "odd")))
+        (set! scene (Play (Game (vec-of j) (Pos 1 1) 1) (vec-of 1 2)))
+        (set! hold (Has (Bin (vec-of j j)) k))
+        (set! hg (Has (Game (vec-of j) (Pos 2 2) 2) k))
+        (set! world (World (Running (Game (vec-of 1) (Pos 0 0) j)) j))
+        (set! (.mode world) (Running (Game (vec-of 1 2) (Pos 0 0) k)))
+        (set! slot (Full (Handler (fn [x : int] : int (+ x k j)) j))))
+      (set! i (+ i 1))))
+  (+ (match mode (Running g) (+ (vec-len (. g items)) (. g score)) (Menu n) n)
+     (match cur (Some g) (vec-len (. g items)) (None) 0)
+     (match res (Ok g) (vec-len (. g items)) (Err e) 100)
+     (match scene (Play g v) (+ (vec-len (. g items)) (vec-len v)) (Idle) 0)
+     (match hold (Has b n) (+ (vec-len (. b items)) n) (Gone) 0)
+     (match hg (Has g n) (+ (vec-len (. g items)) n) (Gone) 0)
+     (match (. world mode) (Running g) (vec-len (. g items)) (Menu n) n)
+     (match slot (Full h) (+ ((. h f) 1) (. h n)) (Empty) 0)))
+
+(defn worker [arg : ptr<void>] : ptr<void>
+  (slot-set arg (work (slot-get arg)))
+  arg)
+
+(defn main [] : int
+  (println (work 1))
+  (let [sa (slots-new)
+        sb (slots-new)]
+    (slot-set sa 5)
+    (slot-set sb 7)
+    (unsafe
+      (let [ta (thread-spawn-fn worker sa)
+            tb (thread-spawn-fn worker sb)]
+        (thread-join ta)
+        (thread-join tb)))
+    (println (slot-get sa))
+    (println (slot-get sb))
+    (slots-free sa)
+    (slots-free sb))
+  0)

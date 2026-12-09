@@ -1,0 +1,82 @@
+;; owned-containers P5: a container local moved into an owner on some paths
+;; only -- `(when c (vec-push! kept xs))`, one arm of an `if` or `match` --
+;; leaked on the others: no scope-exit drop serves every path.  Each path
+;; that does not move it now drops it where it ends (ov_move_handoff).
+(def ^mut kept (:: (vec-new) (Vec (Vec int))))
+(def ^mut deep (:: (vec-new) (Vec (Vec (Vec int)))))
+
+;; under `when`: the missing `else` drops it
+(defn keep-if [c : int] : int
+  (let [xs (vec-of 1 2)]
+    (when (= c 0) (vec-push! kept xs))
+    5))
+
+;; one arm of an `if` that is the value: the other drops it after its value
+(defn arm-if [c : int] : int
+  (let [xs (vec-of 3 4 5)]
+    (if (= c 0)
+      (do (vec-push! kept xs) 0)
+      (vec-len xs))))
+
+;; one arm of a `match`
+(defn arm-match [c : int] : int
+  (let [xs (vec-of 6)]
+    (match c
+      0 (do (vec-push! kept xs) 10)
+      1 (vec-len xs)
+      _ 30)))
+
+;; a `when` under a `match` arm, through a `cond`
+(defn nested [c : int] : int
+  (let [xs (vec-of 7 7)]
+    (match c
+      0 (do (when (> 1 0) (vec-push! kept xs)) 1)
+      _ (cond (= c 1) 2
+              (= c 2) (do (vec-push! kept xs) 3)
+              :else 4))))
+
+;; a container of containers: what it holds goes with it
+(defn deep-one [c : int] : int
+  (let [xs (vec-of (vec-of 1) (vec-of 2 3))]
+    (when (= c 0) (vec-push! deep xs))
+    (vec-len (vec-of 9))))
+
+;; moved through a rename, in a branch's `let`
+(defn renamed [c : int] : int
+  (let [xs (vec-of 8 8 8)
+        ys xs]
+    (if (= c 0)
+      (let [n (vec-len ys)]
+        (vec-push! kept ys)
+        n)
+      0)))
+
+;; a local owner takes it on one path; it frees it in turn
+(defn local-owner [c : int] : int
+  (let [xs (vec-of 4)
+        box (:: (vec-new) (Vec (Vec int)))]
+    (when (= c 0) (vec-push! box xs))
+    (vec-len box)))
+
+(defn main [] : int
+  (println (keep-if 0))
+  (println (keep-if 1))
+  (println (arm-if 0))
+  (println (arm-if 1))
+  (println (arm-match 0))
+  (println (arm-match 1))
+  (println (arm-match 2))
+  (println (nested 0))
+  (println (nested 1))
+  (println (nested 2))
+  (println (nested 3))
+  (println (deep-one 0))
+  (println (deep-one 1))
+  (println (renamed 0))
+  (println (renamed 1))
+  (println (local-owner 0))
+  (println (local-owner 1))
+  (println (vec-len kept))
+  (println (vec-get (vec-get kept 1) 2))
+  (println (vec-get (vec-get (vec-get deep 0) 1) 1))
+  0)

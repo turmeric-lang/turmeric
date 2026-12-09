@@ -1,0 +1,22 @@
+;; The same Option locals where the struct or its closure gets out (passed,
+;; stored in a global, returned, bound to a let): nothing is freed early.
+(defstruct Handler [f : (fn [int] int) n : int])
+(def ^mut keep : (Option Handler) (None))
+(defn take-h [h : Handler] : int ((. h f) 1))
+(defn mk-opt [k : int] : (Option Handler)
+  (Some (Handler (fn [x : int] : int (+ x k)) 2)))
+(defn ret-h [] : Handler
+  (let [o (mk-opt 5)]
+    (match o (Some h) h (None) (Handler (fn [x : int] : int x) 0))))
+(defn main [] : int
+  (let [o (mk-opt 1)]
+    (println (match o (Some h) (take-h h) (None) 0)))
+  (let [o (mk-opt 2)]
+    (set! keep o)
+    (println 2))
+  (println (match keep (Some h) ((. h f) 10) (None) 0))
+  (let [h (ret-h)] (println ((. h f) 100)))
+  (let [o (mk-opt 3)
+        g (match o (Some h) (. h f) (None) (fn [x : int] : int x))]
+    (println (g 7)))
+  0)

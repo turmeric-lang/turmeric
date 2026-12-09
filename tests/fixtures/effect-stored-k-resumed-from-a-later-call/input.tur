@@ -1,0 +1,40 @@
+;; A continuation stored in a global and resumed from a LATER top-level call:
+;; `main` itself is not a CPS function, so each call is its own outermost
+;; entry.  The first entry's exit freed the stored copy and the envs it shares,
+;; and the later resume ran freed memory.  While a global holds a stored
+;; continuation, an outermost exit now keeps what it registered
+;; (stored-k-resumed-from-a-later-entry-uaf).
+(defeffect Ask [] : int)
+(defdata St (SNil) (SCons :int :St))
+(defn total [xs : St] : int
+  (match xs (SCons v rest) (+ v (total rest)) _ 0))
+(defn build [n : int] : St (if (= n 0) (SNil) (SCons n (build (- n 1)))))
+(defn w4 [] : int (+ 1 (perform (Ask))))
+;; a generator: each Ask hands control back; the global holds the rest
+(defn gen3 [] : int
+  (let [s (build 3)
+        a (perform (Ask))
+        b (perform (Ask))
+        c (perform (Ask))]
+    (+ (total s) (+ a (+ b c)))))
+(def ^mut saved 0)
+(defn start1 [] : int
+  (handle (w4) (Ask [] k) (do (set! saved k) 0)))
+(defn start3 [] : int
+  (handle (gen3) (Ask [] k) (do (set! saved k) 0)))
+(defn step [v : int] : int (resume saved v))
+(defn finish [] : int (do (set! saved 0) 0))
+(defn churn [] : int (total (build 6)))
+(defn main [] : int
+  (println (start1))
+  (println (churn))
+  (println (step 5))
+  (println (start3))
+  (println (step 1))
+  (println (step 2))
+  (println (churn))
+  (println (step 3))
+  (println (finish))
+  (println (start1))
+  (println (step 41))
+  0)

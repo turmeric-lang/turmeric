@@ -1,0 +1,2 @@
+owned-struct-param-set-under-held-read/input.tur:15:23: error [TUR-E0720]
+x borrows a container's element, so it cannot be used after its container dropped or replaced an element

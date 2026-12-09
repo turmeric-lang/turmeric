@@ -1,0 +1,2 @@
+docs/upcoming/owned-containers-plan.md
+P5 rebuild arguments: a list some other binding still points into is not the callee's alone, so the callee frees nothing.

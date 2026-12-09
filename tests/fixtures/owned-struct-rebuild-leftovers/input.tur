@@ -1,0 +1,47 @@
+;; owned-containers-plan P5 (--enable=owned-containers): a struct rebuilt
+;; over a source nothing keeps -- a local handed on as the let's value, or a
+;; fresh struct built right in the call, `(spawn (spawn (world-new) 1) 2)`,
+;; in a let binding, a let's value, a push or a function's value -- frees
+;; what the rebuild replaced of it: each step's map-assoc leaves the old Map
+;; version behind, and clear-ents the old Vec.
+(defstruct World [ents : (Vec int) names : (Map int cstr) tick : int])
+(defn world-new [] : World
+  (World (:: (vec-new) (Vec int)) (:: (map-new) (Map int cstr)) 0))
+(defn spawn [w : World id : int nm : cstr] : World
+  (do (vec-push! (. w ents) id)
+      (World (. w ents) (map-assoc (. w names) id nm) (+ (. w tick) 1))))
+(defn clear-ents [w : World] : World
+  (World (:: (vec-new) (Vec int)) (. w names) (. w tick)))
+(defn n1 [] : int
+  (let [w (world-new)
+        x (spawn (spawn w 1 "a") 2 "b")]
+    (+ (* 10 (map-count (. x names))) (vec-len (. x ents)))))
+(defn n2 [] : int
+  (let [x (spawn (World (:: (vec-new) (Vec int)) (:: (map-new) (Map int cstr)) 0) 1 "a")]
+    (+ (* 10 (map-count (. x names))) (vec-len (. x ents)))))
+(defn n3 [] : int
+  (let [x (clear-ents (spawn (world-new) 1 "a"))]
+    (+ (* 10 (map-count (. x names))) (vec-len (. x ents)))))
+(defn n4 [] : int
+  (let [ws (:: (vec-new) (Vec World))]
+    (vec-push! ws (let [w (world-new)] (spawn (spawn w 1 "a") 2 "b")))
+    (vec-push! ws (let [w (world-new) w (spawn w 5 "e")] (clear-ents w)))
+    (+ (* 10 (map-count (. (vec-get ws 0) names))) (vec-len (. (vec-get ws 1) ents)))))
+(defn mk [] : World
+  (spawn (spawn (world-new) 1 "a") 2 "b"))
+(defn n5 [] : int
+  (let [x (mk)]
+    (map-count (. x names))))
+(defn n6 [b : bool] : int
+  (let [w (world-new)
+        x (if b (spawn w 1 "a") (clear-ents w))]
+    (map-count (. x names))))
+(defn main [] : int
+  (println (n1))
+  (println (n2))
+  (println (n3))
+  (println (n4))
+  (println (n5))
+  (println (n6 true))
+  (println (n6 false))
+  0)

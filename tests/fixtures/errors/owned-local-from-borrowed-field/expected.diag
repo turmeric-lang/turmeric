@@ -1,0 +1,2 @@
+owned-local-from-borrowed-field/input.tur:12:23: error [TUR-E0719]
+it is bound to the result of a call that may hand back its argument 1, which is still held here

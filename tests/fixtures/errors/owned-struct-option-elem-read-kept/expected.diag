@@ -1,0 +1,4 @@
+TUR-E0720
+ys borrows a container's element, so it cannot be used after its container dropped or replaced an element
+r borrows a container's element, so it cannot be used after its container dropped or replaced an element
+ys borrows a container's element, so it cannot be returned, stored or passed where it may be kept

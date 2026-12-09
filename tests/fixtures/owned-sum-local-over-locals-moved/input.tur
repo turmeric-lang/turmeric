@@ -1,0 +1,81 @@
+;; owned-containers-plan R1: a sum local built over other locals and moved
+;; into an owner takes them with it.  `o (Some xs)` pushed into a Vec, or
+;; `set!` into an `(Option (Vec int))` global, a defdata global or a
+;; defdata-of-closures global, hands `xs` (or the closure) to that owner:
+;; it frees them when it lets the value go, and nothing frees them twice.
+;; A `let` alias of the sum moves the same way, and a defn parameter a
+;; sum local took is consumed (its caller hands over an owner).
+(defdata D (A (Vec int)) (B))
+(defdata H (On (fn [int] int)) (Off))
+
+(def ^mut go : (Option (Vec int)) (None))
+(def ^mut gd : D (B))
+(def ^mut gh : H (Off))
+
+(defn olen [o : (Option (Vec int))] : int
+  (match o
+    (Some v) (vec-len v)
+    (None)   0))
+
+(defn to-global [n : int] : int
+  (let [xs (vec-of 1 2 3)
+        o  (Some xs)]
+    (set! go o)
+    n))
+
+(defn to-elem [n : int] : int
+  (let [v : (Vec (Option (Vec int))) (vec-new)
+        ys (vec-of 1 2)
+        o  (Some ys)]
+    (vec-push! v o)
+    (+ n (olen (vec-get v 0)))))
+
+(defn data-alias [n : int] : int
+  (let [v : (Vec D) (vec-new)
+        zs (vec-of 4 5 6 7)
+        o  (A zs)
+        p  o]
+    (vec-push! v p)
+    (vec-set! v 0 (B))
+    (+ n (vec-len v))))
+
+(defn data-global [n : int] : int
+  (let [zs (vec-of 1)
+        o  (A zs)]
+    (set! gd o)
+    n))
+
+(defn closure-global [n : int] : int
+  (let [f (fn [x : int] : int (+ x n))
+        o (On f)]
+    (set! gh o)
+    0))
+
+(defn put [v : (Vec (Option (Vec int))) ws : (Vec int)] : int
+  (let [o (Some ws)]
+    (vec-push! v o)
+    0))
+
+(defn param-caller [n : int] : int
+  (let [v : (Vec (Option (Vec int))) (vec-new)]
+    (put v (vec-of 1 2 3 4 5))
+    (+ n (olen (vec-get v 0)))))
+
+(defn main [] : int
+  (do (println (to-global 1))
+      (println (olen go))
+      (println (to-elem 10))
+      (println (data-alias 20))
+      (println (data-global 30))
+      (println (match gd
+                 (A v) (vec-len v)
+                 (B)   0))
+      (println (closure-global 5))
+      (println (match gh
+                 (On f) (f 10)
+                 (Off)  0))
+      (println (param-caller 40))
+      (set! go (None))
+      (set! gd (B))
+      (set! gh (Off))
+      0))

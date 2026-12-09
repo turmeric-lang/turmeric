@@ -1,0 +1,30 @@
+;; A constructor of a generic defdata whose type argument it cannot name
+;; from its own arguments -- the nullary `(Empty)`, `(No)` -- is minted as
+;; the erased node (`ctor_Bag_Empty`, malloc'd) and copied by value into
+;; the `(Bag int)` monomorph a struct field or a parameter wants.  The copy
+;; is all that is kept, so the node is freed after it, as a Result's carrier
+;; box is.  It leaked, 24 bytes per evaluation (run-leak-check.sh).
+(defdata Bag [A] (Full (Vec A) int) (Empty))
+(defdata Two [A] (Yes A) (No))
+(defstruct Holder [b : (Bag int) n : int])
+(defstruct H2 [o : (Option int) t : (Two int) n : int])
+
+(def holder : Holder (Holder (Empty) 1))
+
+(defn size [b : (Bag int)] : int
+  (match b (Full v n) n (Empty) 7))
+
+(defn two [t : (Two int)] : int
+  (match t (Yes x) x (No) 0))
+
+(defn main [] : int
+  (let [^mut i 0
+        ^mut acc 0]
+    (while (< i 5)
+      (let [h  (Holder (Empty) i)
+            h2 (H2 (None) (No) i)]
+        (set! acc (+ acc (. h n) (. h2 n) (size (Empty)) (two (No)))))
+      (set! i (+ i 1)))
+    (println acc))
+  (println (+ (. holder n) (size (. holder b))))
+  0)

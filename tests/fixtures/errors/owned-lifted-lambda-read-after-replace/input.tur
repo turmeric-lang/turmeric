@@ -1,0 +1,14 @@
+;; A lambda that captures nothing is lifted out of the function it is
+;; written in.  Its body is still checked: the read r of vv's element is used
+;; after vec-set! replaced (and freed) that element.
+(defn f [n : int] : int
+  (let [g (fn [k : int] : int
+            (let [vv (vec-of (vec-of 1 2 k) (vec-of 3))]
+              (let [r (vec-get vv 0)]
+                (vec-set! vv 0 (vec-of 9))
+                (vec-len r))))]
+    (g n)))
+
+(defn main [] : int
+  (println (f 3))
+  0)

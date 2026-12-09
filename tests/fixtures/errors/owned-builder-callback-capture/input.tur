@@ -1,0 +1,11 @@
+;; owned-containers P5: a lambda that hands back the container it captures,
+;; handed to a function that pushes what it returns: two owners of one container.
+(defn build [mk : (fn [int] (Vec int)) n : int] : int
+  (let [out (vec-new)]
+    (let [r (mk n)] (vec-push! out r))
+    (vec-len out)))
+(defn main [] : int
+  (let [v (vec-of 1 2)]
+    (println (build (fn [n : int] : (Vec int) v) 3))
+    (println (vec-len v)))
+  0)

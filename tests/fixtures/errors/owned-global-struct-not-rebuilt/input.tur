@@ -1,0 +1,40 @@
+;; owned-containers-plan P7 S2: `(set! state (f ... (& state) ...))` stores
+;; what f hands back, and the `set!` frees each old container the new value
+;; does not hold.  So f must rebuild the struct -- its result the
+;; constructor over fresh containers or the container fields of one `&State`
+;; parameter, each once -- and must never reassign the global itself (a free
+;; parked until f returns would release what it hands back).  Refused:
+;;
+;;   sneaky     -- reassigns `state` itself
+;;   calls-hook -- calls through a function value, which may reassign it
+;;   twice      -- puts one container in two fields
+;;   step       -- a rebuild, but of another global, `(& other)`
+;;   main       -- the constructor at the `set!` puts one field in two
+
+(defstruct State [items : (Vec int) more : (Vec int) ticks : int])
+
+(def ^mut state : State (State (vec-new) (vec-new) 0))
+(def ^mut other : State (State (vec-new) (vec-new) 0))
+(def ^mut hook : (fn [int] int) (fn [x : int] : int x))
+
+(defn sneaky [s : &State] : State
+  (set! state (State (vec-new) (vec-new) 0))
+  (State (. @s items) (. @s more) 1))
+
+(defn calls-hook [s : &State] : State
+  (hook 1)
+  (State (. @s items) (. @s more) 1))
+
+(defn twice [s : &State] : State
+  (State (. @s items) (. @s items) 1))
+
+(defn step [s : &State] : State
+  (State (. @s items) (. @s more) (+ (. @s ticks) 1)))
+
+(defn main [] : int
+  (set! state (sneaky (& state)))
+  (set! state (calls-hook (& state)))
+  (set! state (twice (& state)))
+  (set! state (step (& other)))
+  (set! state (State (. state items) (. state items) 0))
+  0)

@@ -1,0 +1,2 @@
+docs/upcoming/owned-containers-plan.md
+P1/P2 refusals: a captured, stored, aliased or multi-shot Vec local, and a closure taken out with vec-pop!, leak.

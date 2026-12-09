@@ -1,0 +1,36 @@
+;; A let-bound local of a by-value recursive sum of closures is freed once,
+;; by its spine's local-owned drop (each node's closure with the node).  The
+;; drop of a sum's live-arm closures (returned-sum-closure-payload-never-
+;; dropped) took the non-generic defdata too and freed the head closure a
+;; second time: heap-use-after-free in tur_closure_drop.
+
+(defdata Ch (Link (fn [int] int) Ch) (End))
+
+(defn sum-ch [^borrow c : Ch x : int] : int
+  (match c
+    (Link f t) (+ (f x) (sum-ch t x))
+    (End)      0))
+
+(defn mk [k : int] : Ch
+  (Link (fn [x : int] : int (+ x k))
+        (Link (fn [x : int] : int (* x k)) (End))))
+
+(defn main [] : int
+  ;; built here, over two lambdas
+  (let [k 3
+        c (Link (fn [x : int] : int (+ x k))
+                (Link (fn [x : int] : int (* x k)) (End)))]
+    (println (sum-ch c 5)))                     ;; 8 + 15 = 23
+  ;; from a call that builds one
+  (let [c (mk 4)]
+    (println (sum-ch c 5)))                     ;; 9 + 20 = 29
+  ;; over a closure local of the same let
+  (let [f (fn [x : int] : int (+ x 1))
+        c (Link f (End))]
+    (println (sum-ch c 5)))                     ;; 6
+  ;; matched by name
+  (let [c (mk 2)]
+    (match c
+      (Link f t) (println (f 1))                ;; 3
+      (End)      (println 0)))
+  0)

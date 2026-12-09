@@ -22,7 +22,10 @@ Expr *elab_thread_spawn(Elab *e, const Form *call) {
         return NULL;
     }
 
+    const struct Form *prev_once_ok = e->once_fn_ok_form;
+    e->once_fn_ok_form = call->as.list.items[1];   /* called once */
     Expr *closure_expr = elab_form(e, call->as.list.items[1]);
+    e->once_fn_ok_form = prev_once_ok;
     if (!closure_expr) return NULL;
 
     /* Send-check: walk the capture set of any closure argument. */
@@ -86,7 +89,10 @@ Expr *elab_async(Elab *e, const Form *call) {
      * Send-across-await check.  That check is unconditional now (see
      * elab_await), so the flag had no remaining reader and is gone rather than
      * left set-but-never-read. */
+    const struct Form *prev_once_ok = e->once_fn_ok_form;
+    e->once_fn_ok_form = call->as.list.items[1];   /* a spawn calls it once */
     Expr *fn_expr = elab_form(e, call->as.list.items[1]);
+    e->once_fn_ok_form = prev_once_ok;
     if (!fn_expr) return NULL;
 
     /* Normalize `(async EXPR)` where EXPR is a BARE VALUE expression (not a
@@ -629,7 +635,10 @@ Expr *elab_catch_unwind(Elab *e, const Form *call) {
                   "(catch-unwind thunk) requires exactly one argument");
         return NULL;
     }
+    const struct Form *prev_once_ok = e->once_fn_ok_form;
+    e->once_fn_ok_form = call->as.list.items[1];   /* called once */
     Expr *thunk = elab_form(e, call->as.list.items[1]);
+    e->once_fn_ok_form = prev_once_ok;
     if (!thunk) return NULL;
     if (!catch_thunk_check(thunk, "catch-unwind")) return NULL;
     Type result_ty = catch_unwind_result_type(e, thunk, call->span);

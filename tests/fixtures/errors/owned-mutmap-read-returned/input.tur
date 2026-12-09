@@ -1,0 +1,10 @@
+;; owned-containers-plan P5, R2: returning a mutmap-get read of a closure
+;; hands out a borrow the map still owns -- here the map is dropped at the
+;; end of the `let`, so the caller would call a freed closure.
+
+(defn f [n : int] : (fn [int] int)
+  (let [m (:: (mutmap-new) (MutableMap int (fn [int] int)))]
+    (mutmap-set! m 1 1 (fn [x : int] : int (+ x n)))
+    (mutmap-get m 1 1)))
+
+(defn main [] : int (do (println ((f 1) 2)) 0))

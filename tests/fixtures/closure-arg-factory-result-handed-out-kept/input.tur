@@ -1,0 +1,50 @@
+;; The must-keep twins of closure-arg-captured-by-factory-result-freed: a
+;; closure handed to a factory whose result only captures it lives as long
+;; as that result.  Here the result leaves the closure's `let` -- returned,
+;; captured by a returned lambda, or stored by a callee -- so the closure
+;; must not be freed when the `let` ends; each is called after it has.
+
+(def ^mut keep : (fn [int] int) (fn [x : int] : int x))
+
+(defn mk [f : (fn [int] int)] : (fn [int] int)
+  (fn [x : int] : int (f x)))
+
+;; ...and a fn-value join that re-packs its parameter into its box.
+(defn a2 [x : int] : int (* x 2))
+(defn sel [c : bool f : (fn [int] int)] : (fn [int] int) (if c f a2))
+
+(defn stash [h : (fn [int] int)] : int
+  (do (set! keep h) 0))
+
+(defn returned [k : int] : (fn [int] int)
+  (let [cl (fn [x : int] : int (+ x k))
+        g  (mk cl)]
+    g))
+
+(defn wrapped [k : int] : (fn [int] int)
+  (let [cl (fn [x : int] : int (+ x k))
+        g  (mk cl)]
+    (fn [y : int] : int (g y))))
+
+(defn stashed [k : int] : int
+  (let [cl (fn [x : int] : int (+ x k))]
+    (stash (mk cl))))
+
+(defn join-returned [k : int] : (fn [int] int)
+  (let [cl (fn [x : int] : int (+ x k))
+        g  (sel true cl)]
+    g))
+
+(defn join-stashed [k : int] : int
+  (let [cl (fn [x : int] : int (+ x k))]
+    (stash (sel true cl))))
+
+(defn main [] : int
+  (println ((returned 5) 10))
+  (println ((wrapped 6) 10))
+  (println (stashed 7))
+  (println (keep 10))
+  (println ((join-returned 8) 10))
+  (println (join-stashed 9))
+  (println (keep 10))
+  0)

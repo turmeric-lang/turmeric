@@ -1,0 +1,69 @@
+;; owned-param-wrapped-in-sum-leaks: a function whose value is an optional
+;; container or a carrier sum built over a container parameter -- `(Ok v)`,
+;; `(Some v)`, `(if bad (None) (Some v))` -- returns a fresh one wherever the
+;; argument there is fresh, so the caller's match scrutinee, local or push
+;; owns it.  Every call below takes the wrapping path; none of it stays.
+
+(defdata Edges (Pairs (Vec int)) (NoEdges))
+
+(defn wrap [v : (Vec int)] : (Result (Vec int) cstr)
+  (Ok v))
+
+(defn wrap-opt [v : (Vec int)] : (Option (Vec int))
+  (Some v))
+
+(defn short [v : (Vec int)] : (Option (Vec int))
+  (if (> (vec-len v) 4) (None) (Some v)))
+
+(defn parse-edges [spec : (Vec int)] : (Result (Vec int) cstr)
+  (if (= (mod (vec-len spec) 2) 1)
+    (Err "odd edge list")
+    (Ok spec)))
+
+(defn edges [v : (Vec int)] : Edges
+  (if (= (vec-len v) 0) (NoEdges) (Pairs v)))
+
+;; built over its parameter through another such call
+(defn short2 [v : (Vec int)] : (Option (Vec int))
+  (short v))
+
+;; fresh on its own: the call's argument is fresh
+(defn three [n : int] : (Result (Vec int) cstr)
+  (wrap (vec-of n n n)))
+
+(defn count-edges [n : int] : int
+  (match (parse-edges (vec-of 1 2 n n))
+    (Ok es) (/ (vec-len es) 2)
+    (Err e) -1))
+
+(defn loop-sum [i : int acc : int] : int
+  (if (= i 0)
+    acc
+    (loop-sum (- i 1)
+              (+ acc (match (wrap (vec-of i i)) (Ok es) (vec-len es) (Err e) 0)))))
+
+(defn main [] : int
+  ;; match scrutinees
+  (println (match (wrap (vec-of 1 2)) (Ok es) (vec-len es) (Err e) -1))
+  (println (match (wrap-opt (vec-of 1 2 3)) (Some es) (vec-len es) (None) -1))
+  (println (match (short (vec-of 4)) (Some es) (vec-len es) (None) -1))
+  (println (match (edges (vec-of 5 6)) (Pairs es) (vec-len es) (NoEdges) 0))
+  (println (count-edges 9))
+  ;; pushed into an owner
+  (let [out (vec-new)]
+    (vec-push! out (unwrap (wrap-opt (vec-of 1 2 3))))
+    (vec-push! out (unwrap (short2 (vec-of 4))))
+    (vec-push! out (ok-val (wrap (vec-of 7 8))))
+    (println (vec-len out)))
+  ;; let-bound results
+  (let [r (wrap (vec-of 1 2))
+        o (short (vec-of 5))
+        l (edges (vec-of 6 7))
+        q (three 3)]
+    (println (+ (vec-len (ok-val r))
+                (vec-len (unwrap o))
+                (match l (Pairs xs) (vec-len xs) (NoEdges) 0)
+                (vec-len (ok-val q)))))
+  ;; one per turn of a loop
+  (println (loop-sum 200 0))
+  0)

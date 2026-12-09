@@ -120,3 +120,17 @@ initializer"). The two new tests guard only the bridge itself:
 `tests/run.sh` 3862 passed, 0 failed. The two fixtures also pass under
 `run-jit.sh`; under `run-turi.sh` the first passes and the second is the
 inline-C carve-out. Both fail to compile on the unfixed `main`.
+
+## Follow-up 2026-12-02 -- the pass-by-pointer arm
+
+The same double dereference one arm over: a 17+-byte by-value sum passed to
+a `const T *` parameter is spilled to a temp, and the spill bridged the
+argument whenever its tail was a carrier producer. Around a `do` or a `let`
+the block has bridged its tail into its own result temp already, so
+`(w-sum (do (println "do") (vec-get ws 0)))` dereferenced an aggregate. The
+spill now bridges only a direct producer call whose value is not recorded as
+the aggregate, the rule the by-value arm states above
+(`src/compiler/emit_expr.c`, the pass-by-pointer spill in
+`emit_value_dispatch`). Found executing owned-containers-plan P7, where a
+place's counted wrapper is such a `do`; the do/let cases are in
+`byvalue-aggregate-element-as-call-arg`.

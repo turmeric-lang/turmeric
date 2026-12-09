@@ -1,0 +1,2 @@
+owned-builder-callback-as-value/input.tur:9:12: error [TUR-E0719]
+'build' moves what a function parameter of its returns into a container it owns

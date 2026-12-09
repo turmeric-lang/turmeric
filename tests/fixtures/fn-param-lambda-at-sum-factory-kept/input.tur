@@ -1,0 +1,53 @@
+;; fn-param-boxed-into-returned-holder-kept: must-keep twins of
+;; fn-param-lambda-at-sum-factory-freed.  The caller hands a lambda's env to
+;; the re-pack box of the sum `mk` returns; each of these keeps that sum (or
+;; the closure in it) past the call, so nothing may free the env early.
+;;
+;; - get-h: a match arm hands the closure binder out of the function.
+;; - handed: the sum itself is returned, then read through a ^borrow.
+;; - stash-later: the sum is read, then handed to a function that keeps it.
+;; - both: `(P f f)` puts one env in two boxes -- neither adopts it (it
+;;   leaks, by design, rather than being freed twice).
+
+(defdata Box (B (fn [int] int)) (E))
+(defdata Two (P (fn [int] int) (fn [int] int)) (Q (fn [int] int)) (Z))
+
+(defn mk [f : (fn [int] int)] : Box (B f))
+
+(defn mk-ff [f : (fn [int] int)] : Two (P f f))
+
+(defn call-box [^borrow o : Box] : int
+  (match o
+    (B h) (h 1)
+    (E)   0))
+
+(defn get-h [k : int] : (fn [int] int)
+  (match (mk (fn [x : int] : int (* x k)))
+    (B h) h
+    (E)   (fn [x : int] : int x)))
+
+(defn handed [k : int] : Box
+  (mk (fn [x : int] : int (+ x (* 2 k)))))
+
+(defn wrap-again [o : Box] : Box o)
+
+(defn stash-later [k : int] : Box
+  (let [o (mk (fn [x : int] : int (- x k)))
+        r (call-box o)]
+    (if (> r -1000) (wrap-again o) (E))))
+
+(defn both [k : int] : int
+  (match (mk-ff (fn [x : int] : int (+ x k)))
+    (P a b) (+ (a 8) (b 9))
+    (Q a)   (a 0)
+    (Z)     0))
+
+(defn main [] : int
+  (let [h (get-h 7)
+        o (handed 11)
+        s (stash-later 9)]
+    (println (h 3))
+    (println (call-box o))
+    (println (call-box s))
+    (println (both 5))
+    0))

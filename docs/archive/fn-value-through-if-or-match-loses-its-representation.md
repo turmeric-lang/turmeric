@@ -68,15 +68,16 @@
 > - A caller keeps the closure it passed when the callee boxes the parameter
 >   into a local holder: a `let`-bound `Some`, or a join stored in a struct
 >   field
->   ([fn-param-boxed-into-local-holder-kept](../reported/fn-param-boxed-into-local-holder-kept.md)).
+>   ([fn-param-boxed-into-local-holder-kept](fn-param-boxed-into-local-holder-kept.md)).
 >   The bare parameter stored in a struct was fixed on `main`
 >   ([let-bound-closure-shared-with-fnfield-struct-leaks](let-bound-closure-shared-with-fnfield-struct-leaks.md)).
 >   The same happens when the callee hands the closure back in a result
->   ([closure-arg-captured-by-factory-result-kept](../reported/closure-arg-captured-by-factory-result-kept.md)).
+>   ([closure-arg-captured-by-factory-result-kept](closure-arg-captured-by-factory-result-kept.md),
+>   resolved 2026-12-05).
 >   A closure factory that captures the parameter does the same on `main`.
 > - A function returning `(Some <fn value>)` leaks the payload, lambda or join
 >   alike
->   ([returned-sum-closure-payload-never-dropped](../reported/returned-sum-closure-payload-never-dropped.md)).
+>   ([returned-sum-closure-payload-never-dropped](returned-sum-closure-payload-never-dropped.md)).
 > - A function returning a captureless lambda from a `let` / `do` tail leaks
 >   its shim box
 >   ([returned-captureless-lambda-shim-leaks-through-let-or-do](../reported/returned-captureless-lambda-shim-leaks-through-let-or-do.md)).

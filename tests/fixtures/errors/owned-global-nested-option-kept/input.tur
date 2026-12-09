@@ -1,0 +1,20 @@
+;; owned-containers-plan P7: a nested struct's (Option Pos) is owned by the
+;; struct global. Two fields of a new value may not both hold one of its
+;; boxes, and a let may not keep one across the `set!` that frees it.
+(defstruct Pos [x : int y : int])
+(defstruct Inner [sel : (Option Pos) n : int])
+(defstruct Outer [a : Inner b : Inner k : int])
+(def ^mut g : Outer (Outer (Inner (Some (Pos 1 1)) 0) (Inner None 0) 0))
+
+(defn sx [v : (Option Pos)] : int
+  (match v
+    (Some p) (.x p)
+    (None)   -1))
+
+(defn main [] : int
+  (set! g (Outer (. g a) (. g a) 1))
+  (set! g (Outer (Inner (. (. g a) sel) 0) (Inner (. (. g a) sel) 0) 3))
+  (let [t (. (. g a) sel)]
+    (set! g (Outer (Inner None 0) (Inner None 0) 2))
+    (println (sx t)))
+  0)

@@ -2,10 +2,14 @@
 
 **Severity: medium (an expressiveness hole with a soundness bug and two leaks
 behind it).** Filed 2026-11-30 as the design the root of
-[closure-returning-affine-capture-drops-it-twice](closure-returning-affine-capture-drops-it-twice.md)
+[closure-returning-affine-capture-drops-it-twice](../archive/closure-returning-affine-capture-drops-it-twice.md)
 needs, and the first of the two lifts for
 [async-capturing-body-env-never-freed](async-capturing-body-env-never-freed.md)'s
-"a result that may view a capture". Not started.
+"a result that may view a capture".
+
+**The first step landed 2026-12-06** (see "A first step that needs no new
+type" below): cost 1, the double drop, is closed; costs 2 and 3, the box a
+single call or a spawn leaves behind, are open.
 
 ## The hole
 
@@ -82,7 +86,7 @@ Treat the closure itself as an affine value.
   box at the consuming call, and a multi-shot resume that re-runs a call of
   a call-once closure is a second call.
 
-## A first step that needs no new type
+## A first step that needs no new type -- done 2026-12-06
 
 Refuse the lambda unless it is consumed where it is written: the operand of
 `async`, or the head of an immediate call. Everything else that moves a
@@ -91,3 +95,38 @@ could be called more than once"). That closes cost 1, turns cost 3 into the
 spawn owning its box, and leaves cost 2 as an error instead of a leak. It
 breaks any program that binds such a lambda to a local first, so it wants a
 pass over the stdlib and turmeric-spices before it lands.
+
+### What landed
+
+Not quite the step sketched above: a `let` keeps a call-once lambda, since the
+binding can carry the obligation, and a parameter can too.
+
+- A lambda that consumes an `^affine` capture is typed unique (at most once),
+  as one that consumes a `^unique` capture already was; one that consumes a
+  `^linear` capture is linear. The `let` binding inherits it, so a second
+  call, an alias plus two calls, and a call in a loop are refused.
+- `^unique` (at most once) and `^linear` (exactly once) on a fn-typed
+  parameter are the `once` mark: a call-once lambda fits one, and a second
+  call inside the callee is refused. `with-region` and `session-spawn` take
+  their thunk `^linear`.
+- Anywhere else the value is refused: a plain parameter, a result, a field, a
+  container. The allowed positions are a `let` init, a call head, the operand
+  of `async` / `thread-spawn` / `catch-unwind`, and a `^unique` / `^linear`
+  argument (`elab_once_fn_value_ok`, `src/compiler/elab_core.c`).
+
+What is still open:
+
+- **Cost 2, the box.** A bound call-once lambda that is called has moved its
+  capture out through the result, so the let keeps the 24 B env box rather
+  than run its glue; one never called (or called on one `if` arm only) keeps
+  box and capture alike, a leak of the capture's resource. The elaborator now
+  knows the binding is unique and whether it was moved on each path, which
+  is what freeing the box alone after the call, and the full glue otherwise,
+  needs. `closure-affine-capture-call-once` leaks 72 B for its three called
+  shapes, so it is not leak-checked.
+- **Cost 3, the spawn.** `(async (fn [] : Res w))` is accepted, as before;
+  the spawn still does not own the box.
+- **Positions.** The rule is positional: an `if` / `match` arm or a `do`
+  tail that a `let` binds is refused although the binding would carry the
+  obligation, and so is a stdlib higher-order function whose parameter is not
+  marked. Only `with-region` and `session-spawn` were audited.

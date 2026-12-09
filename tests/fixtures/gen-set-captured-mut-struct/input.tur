@@ -1,0 +1,16 @@
+;;; A generator that assigns a captured `^mut` plain struct writes the
+;;; variable itself.  The struct lives in a shared cell
+;;; (aggregate-mut-captured-by-lambda-copied-compiled), as a scalar `^mut`
+;;; already did, so the caller sees each `set!` the generator makes.  This
+;;; was refused before, because the generator kept a copy of the struct
+;;; (errors/gen-set-captured-mut-closure-struct keeps the refusal for a
+;;; struct holding a closure, which still is not shared).
+(defstruct P [x : int y : int])
+(defn main [] : int
+  (let [^mut p (P 1 1)
+        g (gen [] (set! p (P 2 2)) (yield (.x p)) (set! p (P 3 3)) (yield (.x p)))]
+    (println (gen-unwrap (gen-next g)))   ; 2
+    (println (.x p))                      ; 2
+    (println (gen-unwrap (gen-next g)))   ; 3
+    (println (.y p)))                     ; 3
+  0)

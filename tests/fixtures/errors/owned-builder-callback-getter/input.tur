@@ -1,0 +1,14 @@
+;; owned-containers P5: 'build' pushes what its builder parameter returns, so
+;; each call must hand in a function that builds a new container; a getter of a
+;; global's would put the global's container in a second owner (a double free).
+;; Checked at a call written before the callee.
+(def ^mut gv (:: (vec-of 1 2) (Vec int)))
+(defn getgv [n : int] : (Vec int) gv)
+(defn main [] : int
+  (println (build getgv 3))
+  (println (vec-len gv))
+  0)
+(defn build [mk : (fn [int] (Vec int)) n : int] : int
+  (let [out (vec-new)]
+    (vec-push! out (mk n))
+    (vec-len out)))

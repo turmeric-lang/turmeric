@@ -1,0 +1,59 @@
+;; owned-containers: open-container-local-at-concrete-param under the flag --
+;; the grounded locals are dropped, and so are the handler lists `vec-of`
+;; builds around a function parameter (whose witness box used to leak, 32
+;; bytes per call; leak-checked).
+
+(defn fill [v : (Vec int) n : int] : void
+  (let [^mut i 0]
+    (while (< i n) (vec-push! v (* i 10)) (set! i (+ i 1)))))
+
+(defn put [m : (MutableMap int float) k : int x : float] : void
+  (mutmap-set! m (hash k) k x))
+
+(defn total [m : (MutableMap int float)] : float
+  (+ (mutmap-get m (hash 1) 1) (mutmap-get m (hash 2) 2)))
+
+;; A `set!` stores a concrete container into it before its own push.
+(defn restart [n : int] : (Vec int)
+  (let [^mut out (vec-new)]
+    (when (> n 2) (set! out (vec-of 7 8)))
+    (vec-push! out n)
+    out))
+
+;; An event bus: handlers per event, each list built with `vec-of`.
+(defn on [bus : (MutableMap int (Vec (fn [int] int))) ev : int f : (fn [int] int)] : void
+  (if (mutmap-has? bus (hash ev) ev)
+    (vec-push! (mutmap-get bus (hash ev) ev) f)
+    (mutmap-set! bus (hash ev) ev (vec-of f))))
+
+(defn emit [bus : (MutableMap int (Vec (fn [int] int))) ev : int x : int] : int
+  (if (mutmap-has? bus (hash ev) ev)
+    (let [hs       (mutmap-get bus (hash ev) ev)
+          ^mut i   0
+          ^mut acc 0]
+      (while (< i (vec-len hs))
+        (set! acc (+ acc ((vec-get hs i) x)))
+        (set! i (+ i 1)))
+      acc)
+    0))
+
+(defn main [] : int
+  (let [buf (vec-new)]
+    (fill buf 3)
+    (println (vec-len buf))
+    (println (vec-get buf 2)))
+  (let [m (mutmap-new)]
+    (put m 1 1.25)
+    (put m 2 2.5)
+    (println (total m)))
+  (println (vec-len (restart 1)))
+  (println (vec-get (restart 5) 1))
+  (let [bus (mutmap-new)
+        k   10]
+    (on bus 1 (fn [x : int] : int (+ x k)))
+    (on bus 1 (fn [x : int] : int (* x 2)))
+    (on bus 2 (fn [x : int] : int (- x 1)))
+    (println (emit bus 1 5))
+    (println (emit bus 2 5))
+    (println (emit bus 3 5)))
+  0)

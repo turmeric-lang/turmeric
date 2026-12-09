@@ -1,0 +1,50 @@
+;; cps-rc-param-in-performing-fn-refused: a performing function whose `rc`
+;; parameter it only reads (or borrows) runs on the CPS backend.  The caller
+;; keeps the count, so the handle crosses the signature, the perform's
+;; continuation and the call slot as a plain word -- one-shot, multi-shot,
+;; through a nested lend, a self call and a capturing lambda.  Leak-checked.
+
+(defstruct ^move Blob [tag : int])
+(defeffect Tick [] : int)
+
+;; Read after the perform, resumed twice.
+(defn tk-count [x : rc<Blob>] : int
+  (let [t (perform (Tick))]
+    (+ t (+ (rc/strong-count x) (.tag @x)))))
+
+;; Lent on to another performing reader.
+(defn rd [x : rc<Blob>] : int (.tag @x))
+(defn tk-inner [x : rc<Blob>] : int
+  (let [t (perform (Tick))] (+ t (rd x))))
+(defn tk-outer [x : rc<Blob>] : int
+  (let [t (perform (Tick))
+        u (tk-inner x)]
+    (+ t u)))
+
+;; Self call carrying the handle.
+(defn tk-loop [x : rc<Blob> n : int] : int
+  (if (= n 0)
+    (.tag @x)
+    (let [t (perform (Tick))] (+ t (tk-loop x (- n 1))))))
+
+;; Captured by a lambda the body calls after the perform.
+(defn tk-lambda [x : rc<Blob>] : int
+  (let [f (fn [] (.tag @x))
+        t (perform (Tick))]
+    (+ t (f))))
+
+;; A `^borrow` parameter, resumed twice.
+(defn tk-borrow [^borrow x : rc<Blob>] : int
+  (let [t (perform (Tick))] (+ t (.tag @x))))
+
+(defn main [] : int
+  (let [a (rc/of (make-struct Blob 5))]
+    (println (handle (tk-count a) (Tick [] ^multishot k) (+ (resume k 10) (resume k 20))))  ; 16+26
+    (println (handle (tk-outer a) (Tick [] k) (resume k 10)))                                ; 10+15
+    (println (handle (tk-loop a 3) (Tick [] k) (resume k 10)))                               ; 30+5
+    (println (handle (tk-borrow a) (Tick [] ^multishot k) (+ (resume k 1) (resume k 2))))    ; 6+7
+    (println (rc/strong-count a))
+    ;; Last: the lambda's env holds a count of its own until it is dropped --
+    ;; on the CPS path at the outermost entry boundary, the end of main.
+    (println (handle (tk-lambda a) (Tick [] k) (resume k 10))))                              ; 15
+  0)

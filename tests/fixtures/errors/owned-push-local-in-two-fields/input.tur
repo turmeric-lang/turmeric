@@ -1,0 +1,12 @@
+;; owned-containers P5: a struct that writes one local into two of its
+;; fields cannot be moved into a container -- the container's element glue
+;; would free the local's Vec twice (a use after free before this was
+;; refused).  Kept in scope it is fine: owned-struct-local-in-two-fields.
+(defstruct H [ys : (Vec int) tag : (Vec int)])
+(defn mk2 [a : (Vec int) b : (Vec int)] : H (H a b))
+(defn main [] : int
+  (let [g (vec-new)
+        v (vec-of 9 9 9)]
+    (vec-push! g (mk2 v v))
+    (println (vec-len g)))
+  0)

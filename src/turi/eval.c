@@ -8770,6 +8770,41 @@ static void frame_release(TuriEnv *env, EvalFrame *f) {
     }
 }
 
+/* tail-call-borrow-of-local: does a binding of `callee` (a tail
+ * call's new frame: its arguments) borrow a slot of `f` or of a frame it
+ * owns -- `(ilen (& n))` in tail position, where `n` is the caller's local or
+ * parameter?  A borrow is a TURI_REF to the binding's value. */
+static bool frame_ref_into(const EvalFrame *callee, const EvalFrame *f) {
+    if (!f || f == callee) return false;
+    for (const EvalBinding *a = callee->bindings; a; a = a->next) {
+        if (a->value.tag != TURI_REF || !a->value.as_ref) continue;
+        for (const EvalFrame *o = f; o; o = (o == f) ? f->owned : o->owned_next)
+            for (const EvalBinding *b = o->bindings; b; b = b->next)
+                if ((const void *)&b->value == a->value.as_ref) return true;
+    }
+    return false;
+}
+
+/* Hand the replaced activation `f`, and the frames it owns, to `callee`:
+ * released when the callee's activation is (frame_release). */
+static void frame_hand_to(EvalFrame *callee, EvalFrame *f) {
+    if (!f || !f->reclaimable || f->escaped) return;   /* never released anyway */
+    /* A capture since `f` was made may complete it again: keep it (as
+     * frame_release would defer it, but nothing then sees the borrow). */
+    if (f->epoch != g_turi_cont_epoch) { f->reclaimable = false; return; }
+    f->reclaimable = false;
+    EvalFrame *chain = f->owned;
+    f->owned = NULL;
+    f->owned_next = chain;
+    /* The callee's body has not run, so its list is empty (or short): `f`'s
+     * chain -- every activation handed down a tail loop -- goes after it,
+     * not walked. */
+    if (!callee->owned) { callee->owned = f; return; }
+    EvalFrame *t = callee->owned;
+    while (t->owned_next) t = t->owned_next;
+    t->owned_next = f;
+}
+
 /* A DK_CALL_ARG frame evaluates the arguments of an EX_CALL or of an
  * EX_DYN_CALL (a call through a procedure VALUE -- `(k v)` in CPS code), so
  * that both get the driver's proper tail calls. */
@@ -9707,8 +9742,49 @@ static bool poly_wrap_dict_clone_value(TuriEnv *env, EvalFrame *frame,
     return true;
 }
 
+/* The struct a `(set! (.f recv) v)` writes, from the receiver's value.  A
+ * mutable borrow is represented as a TURI_REF to the slot holding the
+ * struct; an rc<Struct> stores the struct in the __rc payload (field[1]).
+ * Sets *out and returns nil, or leaves *out NULL and returns the error. */
+static TuriValue set_field_target(const Expr *e, TuriValue recv, TuriStruct **out) {
+    *out = NULL;
+    if (recv.tag == TURI_REF && recv.as_ref)
+        recv = *(TuriValue *)recv.as_ref;
+    if (recv.tag != TURI_STRUCT || !recv.as_struct)
+        return turi_errorf("eval: set-field on non-struct (tag %d)", recv.tag);
+    TuriStruct *s = recv.as_struct;
+    if (e->as.set_field_.receiver_is_rc &&
+        s->name && strcmp(s->name, "__rc") == 0 && s->n_fields >= 2 &&
+        s->fields[1].tag == TURI_STRUCT && s->fields[1].as_struct)
+        s = s->fields[1].as_struct;
+    uint32_t idx = e->as.set_field_.field_idx;
+    if (idx >= s->n_fields)
+        return turi_errorf("eval: set-field index %u out of bounds (%u fields)",
+                           idx, s->n_fields);
+    *out = s;
+    return turi_nil();
+}
+
+/* aggregate-mut-captured-by-lambda-copied-compiled: a field write the driver
+ * may descend as a unary form over its VALUE, reading the receiver after the
+ * value has run.  Only when that order cannot be told apart from the
+ * receiver-first order eval_expr_impl keeps: the receiver is a variable no
+ * `set!` can rebind -- not `^mut`, or the hidden cell of a cell-promoted
+ * `^mut` local, whose own `set!` is this write (mut_cell_write).  A
+ * multi-shot `(set! p (P (perform (Tick)) 3))` over a captured `^mut p` is
+ * that write, and without it the handler fell to the one-shot fiber. */
+static bool set_field_ws_ok(const Expr *e) {
+    const Expr *r = e->as.set_field_.receiver;
+    if (!r || r->kind != EX_VAR || !r->as.var.binding) return false;
+    return e->as.set_field_.mut_cell_write || !r->as.var.binding->is_mut;
+}
+
 static bool unary_operand(const Expr *e, const Expr **operand) {
     switch (e->kind) {
+    case EX_SET_FIELD:
+        if (!set_field_ws_ok(e)) return false;
+        *operand = e->as.set_field_.value;
+        return true;
     case EX_CAST:         *operand = e->as.cast_.expr;          return true;
     case EX_REINTERPRET:  *operand = e->as.reinterpret_.expr;   return true;
     case EX_ASCRIBE:      *operand = e->as.ascribe_.inner;      return true;
@@ -9842,6 +9918,29 @@ static TuriValue try_retag_carrier_struct(TuriEnv *env, EvalFrame *frame,
     if (s->n_fields != nf) return v;
     if (strcmp(s->name, d->name) != 0) return v;
     return turi_struct_val(s);
+}
+
+/* turi-mutmap-struct-value-read-untagged: a leaf callee (native or inline-C)
+ * whose declared result is a bare type variable -- `mutmap-get`'s `: V` --
+ * hands back the bare word its store kept, because the MutableMap natives keep
+ * a value's word and drop its tag (the compiled layout has no room for one).
+ * Where the call's own type is concrete the elaborator adds no ascription to
+ * re-tag it from, so `(.y (mutmap-get m 1 1))` on a struct value read the
+ * TuriStruct header (its field count) and `(vec-len (.ys ...))` crashed.  Give
+ * a by-value record word the tag the call's static type says it has, as
+ * `(:: w T)` would, through try_retag_carrier_struct and its guards.  Scalars
+ * are left alone: a float, string or bool read is wrapped in the REINTERPRET
+ * or ascription that re-tags it. */
+static TuriValue leaf_call_result_retag(TuriEnv *env, EvalFrame *frame,
+                                        const Expr *call, TuriValue v) {
+    if (v.tag != TURI_INT || !v.as_int || !call || call->kind != EX_CALL) return v;
+    if (call->type.kind != TY_ADT && call->type.kind != TY_APP) return v;
+    const Binding *fb = call->as.call_.fn_binding;
+    if (!fb || fb->type.kind != TY_FN) return v;
+    const Type *rft = fb->type.as.fn.result_full_type;
+    if (!(rft ? rft->kind == TY_TYVAR : fb->type.as.fn.result_kind == TY_TYVAR))
+        return v;
+    return try_retag_carrier_struct(env, frame, &call->type, v);
 }
 
 /* Apply the post-operand logic of a single-operand form whose inner expression
@@ -10019,6 +10118,12 @@ static TuriValue eval_unary_post(TuriEnv *env, EvalFrame *frame,
          * word printed as the string's address. */
         if (rk == TY_CSTR && v.tag == TURI_INT)
             return turi_cstr_from_carrier(env, v.as_int);   /* S-5 */
+        /* turi-mutmap-struct-value-read-untagged: a generic call whose `V` is
+         * `bool` -- `(mutmap-get m h k)` over bool values -- returns the int64
+         * carrier wrapped in an int->bool REINTERPRET; the word printed as `1`
+         * where the compiled program prints `true`. */
+        if (rk == TY_BOOL && v.tag == TURI_INT)
+            return turi_bool(v.as_int != 0);
         /* turi-null-cstr-ascribed-int-stays-a-cstr: the reverse, for NULL
          * only (the EX_ASCRIBE arm below says why). */
         if ((rk == TY_INT || rk == TY_INT64) && v.tag == TURI_CSTR && !v.as_cstr)
@@ -10099,6 +10204,15 @@ static TuriValue eval_unary_post(TuriEnv *env, EvalFrame *frame,
             turi_env_set(env, name, v);
         return turi_nil();
     }
+    case EX_SET_FIELD: {   /* set_field_ws_ok: the receiver is a plain variable */
+        TuriValue recv = eval_expr(env, frame, e->as.set_field_.receiver);
+        if (turi_is_error(recv) || env_signaled(env)) return recv;
+        TuriStruct *s = NULL;
+        TuriValue bad = set_field_target(e, recv, &s);
+        if (!s) return bad;
+        s->fields[e->as.set_field_.field_idx] = v;
+        return turi_nil();
+    }
     /* interp-collection-handles-report-as-int: the LIVE widen site.  The driver
      * descends an EX_UNION_INJECT through unary_operand and finishes here, so
      * the `default` below -- "transparent shims" -- was exactly what made
@@ -10137,6 +10251,9 @@ static bool ws_has_perform(const Expr *e) {
     case EX_NIL_LIT: case EX_BOOL_LIT: case EX_INT_LIT: case EX_FLOAT_LIT:
     case EX_CSTR_LIT: case EX_SYM_LIT: case EX_VAR: case EX_DEFAULT_OF:
     case EX_FN: case EX_FN_DEF: case EX_EXTERN_C:
+    /* A capturing lambda: evaluating it allocates the closure over the
+     * current frame and performs nothing (eval_expr_impl's EX_CLOSURE). */
+    case EX_CLOSURE:
         return false;
     case EX_IF:
         return ws_has_perform(e->as.if_.cond) ||
@@ -10163,6 +10280,8 @@ static bool ws_has_perform(const Expr *e) {
             if (ws_has_perform(e->as.make_struct_.field_values[i])) return true;
         return false;
     case EX_SET:        return ws_has_perform(e->as.set_.value);
+    case EX_SET_FIELD:  return ws_has_perform(e->as.set_field_.receiver)
+                            || ws_has_perform(e->as.set_field_.value);
     case EX_RETURN:     return ws_has_perform(e->as.return_.value);
     case EX_GET_FIELD:  return ws_has_perform(e->as.get_field_.struct_expr);
     /* The remaining unary_operand forms: their post-step (eval_unary_post)
@@ -10175,6 +10294,21 @@ static bool ws_has_perform(const Expr *e) {
     case EX_ASCRIBE:      return ws_has_perform(e->as.ascribe_.inner);
     case EX_BORROW_IMMUT: return ws_has_perform(e->as.borrow_immut_.expr);
     case EX_RC_FROM_REF:  return ws_has_perform(e->as.rc_from_ref_.expr);
+    /* A read of an rc or a ref, and wrapping or cloning one, perform nothing
+     * themselves (cps-rc-param-in-performing-fn-refused: `(+ t
+     * (rc/strong-count x))` after a `^multishot` perform fell back to the
+     * fiber).  `rc/drop` is transparent too: reaching zero runs
+     * turi_rc_drop_value, which only releases nested rc counts and never
+     * calls user code (multishot-owned-local-dropped-once-per-run: the
+     * injected scope-exit drop of an rc local bound after a `^multishot`
+     * perform forced the fiber). */
+    case EX_DEREF:        return ws_has_perform(e->as.deref_.expr);
+    case EX_RC_OF:        return ws_has_perform(e->as.rc_of_.expr);
+    case EX_RC_CLONE:     return ws_has_perform(e->as.rc_clone_.expr);
+    case EX_RC_PTR:       return ws_has_perform(e->as.rc_ptr_.expr);
+    case EX_RC_COUNT:     return ws_has_perform(e->as.rc_count_.expr);
+    case EX_RC_DROP:      return !e->as.rc_drop_.elide &&
+                                 ws_has_perform(e->as.rc_drop_.expr);
     case EX_REF:          return ws_has_perform(e->as.ref_.expr);
     case EX_EXISTS_PACK:  return ws_has_perform(e->as.exists_pack_.value);
     case EX_UNION_INJECT: return ws_has_perform(e->as.union_inject_.value);
@@ -10343,6 +10477,31 @@ static bool ws_defer_body_ok(TuriEnv *env, EvalFrame *frame, const Expr *e, int 
     }
 }
 
+/* Is `fv` a data constructor -- the native closure EX_DEFDATA binds over
+ * adt_ctor_native (turi_ctor_for_name matches on the same pointer)? */
+static bool ws_is_ctor_value(TuriValue fv) {
+    return fv.tag == TURI_CLOSURE && fv.as_closure &&
+           fv.as_closure->native == adt_ctor_native;
+}
+
+/* ws_has_perform for an argument handed to a native callee, seeing through
+ * constructor applications: `(Some f)` performs exactly when `f` does, since a
+ * constructor only stores what it is given.  ws_has_perform alone has no env
+ * to tell a constructor from any other call, so it answered "may perform" for
+ * every one -- and a struct built over `(Some (fn ..))` sent its handle to the
+ * one-shot fiber (struct-field-closure-sum-freed's c1). */
+static bool ws_arg_may_perform(TuriEnv *env, EvalFrame *frame, const Expr *a, int depth) {
+    if (!a) return false;
+    if (depth <= 0) return ws_has_perform(a);
+    if (a->kind == EX_CALL && !a->as.call_.ptr_sig && a->as.call_.fn_binding &&
+        ws_is_ctor_value(eval_lookup_b(env, frame, a->as.call_.fn_binding))) {
+        for (uint32_t i = 0; i < a->as.call_.n_args; i++)
+            if (ws_arg_may_perform(env, frame, a->as.call_.args[i], depth - 1)) return true;
+        return false;
+    }
+    return ws_has_perform(a);
+}
+
 static bool ws_capturable_rec(TuriEnv *env, EvalFrame *frame, const Expr *e, int depth) {
     if (!e) return true;
     if (depth <= 0) return false;   /* give up on very deep / cyclic chains */
@@ -10453,11 +10612,15 @@ static bool ws_capturable_rec(TuriEnv *env, EvalFrame *frame, const Expr *e, int
                 g_wscap_n--;
                 return cap;
             }
+            /* A data constructor only stores its arguments -- it never calls
+             * one -- so nothing passed into it is black-boxed.  The args were
+             * checked capturable above. */
+            if (ws_is_ctor_value(fv)) return true;
         }
         /* Native / indirect callee: cannot fold; safe iff no performing value is
          * passed into it (a native HOF could black-box a performing closure). */
         for (uint32_t i = 0; i < e->as.call_.n_args; i++)
-            if (ws_has_perform(e->as.call_.args[i])) return false;
+            if (ws_arg_may_perform(env, frame, e->as.call_.args[i], depth)) return false;
         return true;
     }
     /* Closure-creating forms: capturable to *evaluate* (they just build a
@@ -10465,6 +10628,14 @@ static bool ws_capturable_rec(TuriEnv *env, EvalFrame *frame, const Expr *e, int
      * so reject those outright -- keeps the native-HOF case on the fiber path. */
     case EX_FN:      return !ws_has_perform(((FnDef *)e->as.fn_.fn)->body);
     case EX_FN_DEF:  return !ws_has_perform(((FnDef *)e->as.fn_def_.fn)->body);
+    /* A capturing lambda, the same rule.  Before this arm it fell to the
+     * default, which asked ws_has_perform of the node itself -- "may perform"
+     * for a kind it did not list -- so any `(fn [x] (+ x k))` in a handled
+     * body sent the whole handle to the one-shot fiber, and a `^multishot`
+     * k's second resume failed (struct-field-closure-sum-freed's c1/c2). */
+    case EX_CLOSURE:
+        return !e->as.closure_.closure || !e->as.closure_.closure->fn ||
+               !ws_has_perform(e->as.closure_.closure->fn->body);
     /* fn-to-fat / poly wrappers are transparent (eval unwraps to `inner`); a
      * wrapped fn value is capturable to evaluate exactly when the fn it wraps is
      * -- recurse so the wrapped EX_FN / EX_VAR receiver lands on its own case
@@ -10515,6 +10686,10 @@ static bool ws_capturable_rec(TuriEnv *env, EvalFrame *frame, const Expr *e, int
      * -- `(set! acc (+ acc (resume k i)))`, the natural accumulator, silently
      * downgraded its handler to the single-shot fiber. */
     case EX_SET:        return ws_capturable(env, frame, e->as.set_.value, depth);
+    case EX_SET_FIELD:
+        if (set_field_ws_ok(e))
+            return ws_capturable(env, frame, e->as.set_field_.value, depth);
+        return !ws_has_perform(e);
     case EX_RETURN:     return ws_capturable(env, frame, e->as.return_.value, depth);
     case EX_GET_FIELD:  return ws_capturable(env, frame, e->as.get_field_.struct_expr, depth);
     case EX_CAST:         return ws_capturable(env, frame, e->as.cast_.expr, depth);
@@ -10719,7 +10894,8 @@ static void do_register_unreached_drops(TuriEnv *env, const DriveCont *f) {
     for (uint32_t j = k; j < n; j++) {
         const Expr *d = de->as.do_.items[j];
         const Binding *root = drop_glue_defer_root(d);
-        if (on_return ? drop_glue_moved_by_return(root, env->return_node)
+        if (on_return ? (drop_glue_moved_by_return(root, env->return_node) ||
+                         drop_glue_handed_by_return(d, env->return_node))
                       : !drop_glue_runs_on_panic(de, d))
             continue;
         const Expr *dbody = d->as.defer_.body;
@@ -12611,8 +12787,14 @@ static TuriValue eval_drive_ex(TuriEnv *env, EvalFrame *frame, const Expr *e,
                     Span saved_site = g_panic_site;
                     Span leaf_site = leaf_panic_site(top->expr, saved_site);
                     if (cl->native) g_panic_site = leaf_site;
+                    /* (read before the call: a native that re-enters the
+                     * driver -- an r7rs top-level or call/cc -- may grow the
+                     * work stack, moving `top`) */
+                    EvalFrame *leaf_frame = top->frame;
+                    const Expr *leaf_expr = top->expr;
                     cur = eval_apply(env, cl, acc, n);
                     g_panic_site = saved_site;
+                    if (!is_dyn) cur = leaf_call_result_retag(env, leaf_frame, leaf_expr, cur);
                     TURI_DRIVE_FREE_OWN(acc_epoch, acc, acc_own); len--;
                     break;
                 }
@@ -12860,7 +13042,13 @@ static TuriValue eval_drive_ex(TuriEnv *env, EvalFrame *frame, const Expr *e,
                      * chain's end); was_returning / was_no_unwind are recaptured
                      * per iteration, as the retired trampoline loop did. */
                     env->current_module = cl->module;
-                    frame_release(env, ret->frame);   /* the replaced activation */
+                    /* the replaced activation -- unless an argument borrows
+                     * one of its slots, `(f (& x))`: then it goes with the
+                     * callee's (tail-call-borrow-of-local). */
+                    if (call_frame && frame_ref_into(call_frame, ret->frame))
+                        frame_hand_to(call_frame, ret->frame);
+                    else
+                        frame_release(env, ret->frame);
                     ret->frame         = call_frame;
                     ret->aux           = (void *)env->defer_stack; /* new defer mark */
                     ret->was_returning = env->returning;
@@ -12923,6 +13111,18 @@ static TuriValue eval_drive_ex(TuriEnv *env, EvalFrame *frame, const Expr *e,
                 env->current_module = top->saved_module;
                 if (env->debugger) turi_dbg_pop(env);
                 frame_release(env, top->frame);
+                /* turi-generic-mutmap-sum-value-read-untagged: a Turmeric-bodied
+                 * callee whose declared result is a bare type variable hands
+                 * back whatever its body produced -- inside a generic body a
+                 * `mutmap-get` leaf call is typed by the body's own variable
+                 * (no concrete type to re-tag from), so `mutmap-take!` or a
+                 * user `get-it` returned a MutableMap's `(Some 7)` as its bare
+                 * word and the caller's `(Some o)` arm matched nothing.  The
+                 * call site knows the concrete type; re-tag there, as a leaf
+                 * call's result is.  (A slot reused by tail calls keeps the
+                 * outermost call, whose value this is.) */
+                if (!env->throwing && top->expr && top->expr->kind == EX_CALL)
+                    ret = leaf_call_result_retag(env, NULL, top->expr, ret);
                 cur = ret; len--;   /* pop; propagate the call's value */
                 break;
             }
@@ -14914,25 +15114,12 @@ static TuriValue eval_expr_impl(TuriEnv *env, EvalFrame *frame, const Expr *e) {
     case EX_SET_FIELD: {
         TuriValue recv = eval_expr(env, frame, e->as.set_field_.receiver);
         if (turi_is_error(recv) || env_signaled(env)) return recv;
-        /* Resolve the underlying struct.  A mutable borrow is represented as a
-         * TURI_REF to the slot holding the struct; an rc<Struct> stores the
-         * struct in the __rc payload (field[1]). */
-        if (recv.tag == TURI_REF && recv.as_ref)
-            recv = *(TuriValue *)recv.as_ref;
-        if (recv.tag != TURI_STRUCT || !recv.as_struct)
-            return turi_errorf("eval: set-field on non-struct (tag %d)", recv.tag);
-        TuriStruct *s = recv.as_struct;
-        if (e->as.set_field_.receiver_is_rc &&
-            s->name && strcmp(s->name, "__rc") == 0 && s->n_fields >= 2 &&
-            s->fields[1].tag == TURI_STRUCT && s->fields[1].as_struct)
-            s = s->fields[1].as_struct;
-        uint32_t idx = e->as.set_field_.field_idx;
-        if (idx >= s->n_fields)
-            return turi_errorf("eval: set-field index %u out of bounds (%u fields)",
-                               idx, s->n_fields);
+        TuriStruct *s = NULL;
+        TuriValue bad = set_field_target(e, recv, &s);
+        if (!s) return bad;
         TuriValue v = eval_expr(env, frame, e->as.set_field_.value);
         if (turi_is_error(v) || env_signaled(env)) return v;
-        s->fields[idx] = v;
+        s->fields[e->as.set_field_.field_idx] = v;
         return turi_nil();
     }
 

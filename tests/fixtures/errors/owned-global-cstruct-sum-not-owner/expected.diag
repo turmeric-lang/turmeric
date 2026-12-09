@@ -1,0 +1,5 @@
+TUR-E0719
+'mode' is a `^mut` global that owns the containers and closures its constructor holds
+its struct of containers is not built there, by its constructor, over fresh containers and closures or locals
+'slot' is a `^mut` global that owns the containers and closures its constructor holds
+it is a global, which keeps it

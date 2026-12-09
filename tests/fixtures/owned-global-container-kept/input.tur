@@ -1,0 +1,58 @@
+;; owned-containers-plan P7 (--enable=owned-containers): where a global's
+;; container is not freed, and why.  Each leaks as before; none is freed
+;; early.
+;;
+;; - shared: the program can start threads (it loads stdlib/thread.tur), so a
+;;   plain global is reachable from every thread and a `set!` does not free
+;;   the one it replaces (TUR-W0721 says so).  `never` is not reassigned and
+;;   is not warned about.
+;; - mine: a `^thread-local` global frees each one a `set!` replaces, in any
+;;   program, and its thread's exit frees its last one (since 2026-12-02;
+;;   owned-global-thread-local-containers) -- here for contrast.
+
+(load "stdlib/thread.tur")
+
+(defn slots-new [] : ptr<void>
+  ```c
+  int64_t *p = (int64_t *)calloc(1, sizeof(int64_t)); return (void *)p;
+  ```)
+(defn slot-set [p : ptr<void> v : int] : nil
+  ```c
+  *(int64_t *)p = v;
+  ```)
+(defn slot-get [p : ptr<void>] : int
+  ```c
+  return *(int64_t *)p;
+  ```)
+(defn slots-free [p : ptr<void>] : nil
+  ```c
+  free(p);
+  ```)
+
+(def ^mut shared : (Vec int) (vec-new))
+(def ^mut ^thread-local mine : (Vec int) (vec-new))
+(def ^mut never : (Vec int) (vec-new))
+
+(defn work [k : int] : int
+  (let [^mut i 0]
+    (while (< i 3)
+      (set! mine (vec-of k i))
+      (set! i (+ i 1))))
+  (vec-len mine))
+
+(defn worker [arg : ptr<void>] : ptr<void>
+  (slot-set arg (work 9))
+  arg)
+
+(defn main [] : int
+  (set! shared (vec-of 1 2 3))
+  (vec-push! never 4)
+  (println (vec-len shared))
+  (println (work 7))
+  (let [sa (slots-new)]
+    (unsafe
+      (let [ta (thread-spawn-fn worker sa)]
+        (thread-join ta)))
+    (println (slot-get sa))
+    (slots-free sa))
+  0)

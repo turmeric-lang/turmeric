@@ -1,0 +1,110 @@
+;; owned-ok-val-of-result-local: the payload of a fresh (Result C E) local
+;; of a `let` handed out as its value -- `(ok-val r)`, `(if (ok? r) (ok-val r)
+;; (vec-new))`, both arms a payload, an early `(return (ok-val r))` -- is the
+;; caller's: it frees it, and may push it.  An owning Err is freed on the
+;; path that drops r.  The Option twin, `(if c (unwrap o) (unwrap o))`, too.
+
+(defstruct S [xs : (Vec int) n : int])
+
+(defn maybe [n : int] : (Option (Vec int))
+  (if (< n 0) (None) (Some (vec-of n n))))
+
+(defn parse [n : int] : (Result (Vec int) int)
+  (if (< n 0) (Err n) (Ok (vec-of n n))))
+
+(defn parse2 [n : int] : (Result (Vec int) (Vec int))
+  (if (< n 0) (Err (vec-of 1 2 3)) (Ok (vec-of n))))
+
+(defn mks [n : int] : (Result S int)
+  (if (< n 0) (Err n) (Ok (S (vec-of n) n))))
+
+;; the payload as the value
+(defn whole [n : int] : (Vec int)
+  (let [r (parse n)]
+    (ok-val r)))
+
+;; a get-or-default value
+(defn or-new [n : int] : (Vec int)
+  (let [r (parse n)]
+    (if (ok? r) (ok-val r) (vec-new))))
+
+;; ...as a local
+(defn or-new-len [n : int] : int
+  (let [r (parse n)
+        v (if (ok? r) (ok-val r) (vec-new))]
+    (vec-len v)))
+
+;; an Err that owns a container: freed where the default is made
+(defn or-new2 [n : int] : (Vec int)
+  (let [r (parse2 n)]
+    (if (ok? r) (ok-val r) (vec-new))))
+
+;; err-val of it
+(defn the-err [n : int] : (Vec int)
+  (let [r (parse2 n)]
+    (if (err? r) (err-val r) (vec-of 7))))
+
+;; both arms a payload
+(defn either [n : int] : (Vec int)
+  (let [r (parse2 n)]
+    (if (ok? r) (ok-val r) (err-val r))))
+
+;; the Option twin
+(defn both [c : bool n : int] : (Vec int)
+  (let [o (maybe n)]
+    (if c (unwrap o) (unwrap o))))
+
+;; an early return of one payload, the other as the value
+(defn early [n : int] : (Vec int)
+  (let [r (parse2 n)]
+    (when (ok? r) (return (ok-val r)))
+    (err-val r)))
+
+;; read in scope, through a lambda and a local, before the value
+(defn after-reads [n : int] : (Vec int)
+  (let [r (parse2 n)
+        f (fn [] (if (ok? r) 1 0))
+        k (if (ok? r) (vec-len (ok-val r)) 0)]
+    (println (+ (f) k))
+    (if (ok? r) (ok-val r) (err-val r))))
+
+;; the zero value on Err, dropped by the caller
+(defn zero [n : int] : int
+  (let [x (whole n)]
+    7))
+
+;; a struct payload
+(defn s-len [n : int] : int
+  (let [r (mks n)
+        s (if (ok? r) (ok-val r) (S (vec-new) 0))]
+    (vec-len (.xs s))))
+
+(defn main [] : int
+  (println (vec-len (whole 3)))
+  (println (vec-len (or-new 3)))
+  (println (vec-len (or-new -3)))
+  (println (or-new-len 4))
+  (println (or-new-len -4))
+  (println (vec-len (or-new2 3)))
+  (println (vec-len (or-new2 -3)))
+  (println (vec-len (the-err 3)))
+  (println (vec-len (the-err -3)))
+  (println (vec-len (either 3)))
+  (println (vec-len (either -3)))
+  (println (vec-len (both true 3)))
+  (println (vec-len (both false 3)))
+  (println (vec-len (early 3)))
+  (println (vec-len (early -3)))
+  (println (vec-len (after-reads 3)))
+  (println (vec-len (after-reads -3)))
+  (println (zero -1))
+  (println (s-len 3))
+  (let [out (vec-new)]
+    (vec-push! out (whole 2))
+    (vec-push! out (or-new 2))
+    (vec-push! out (or-new2 -2))
+    (vec-push! out (either -2))
+    (vec-push! out (both true 2))
+    (vec-push! out (early 2))
+    (println (vec-len out)))
+  0)

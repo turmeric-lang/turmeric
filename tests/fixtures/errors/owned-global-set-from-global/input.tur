@@ -1,0 +1,13 @@
+;; owned-containers-plan P6, R1: a `^mut` global that holds a closure owns it,
+;; and a `set!` drops the value it overwrites -- so the value stored must be
+;; an owner.  Another global keeps its closure: storing it here too would
+;; give one closure two owners.
+
+(defn zero [x : int] : int 0)
+(def ^mut primary : (fn [int] int) zero)
+(def ^mut backup : (fn [int] int) (fn [x : int] : int (+ x 1)))
+
+(defn main [] : int
+  (set! primary backup)
+  (println (primary 1))
+  0)

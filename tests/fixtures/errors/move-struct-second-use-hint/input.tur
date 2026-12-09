@@ -1,0 +1,14 @@
+; A defstruct without ^copy is ^move: a local of it handed to a by-value
+; parameter is moved, so a second use is TUR-E0201 -- even though nothing
+; says ^unique.  The error carries a help line naming the struct and the
+; two fixes (a ^borrow parameter, or a ^copy struct).
+
+(defstruct P [x : int y : int])
+
+(defn rd [b : P] : int (.x b))
+
+(defn main [] : int
+  (let [b (P 1 2)]
+    (println (rd b))
+    (println (rd b)))
+  0)

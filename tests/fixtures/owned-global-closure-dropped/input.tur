@@ -1,0 +1,33 @@
+;; owned-containers-plan P6 (--enable=owned-containers): a `^mut` global that
+;; holds a closure owns it.  A `set!` drops the closure it overwrites --
+;; deferred while a call through the global runs, so a handler that installs
+;; its successor and then reads its own captures is still alive until that
+;; call returns.  Every value stored is an owner (R1): a lambda written there,
+;; a call that returns a fresh one, a local used once.
+;;
+;; Leak-checked: before, every reassignment leaked the closure it replaced.
+
+(defn start [x : int] : int x)
+(def ^mut handler : (fn [int] int) start)
+
+(defn plain [k : int] : (fn [int] int)
+  (fn [x : int] : int (+ x k)))
+
+;; Installs its successor while it runs, then reads `base` from its own
+;; environment: the old closure is parked until the call returns.
+(defn arm [base : int] : nil
+  (set! handler (fn [x : int] : int
+                  (do (set! handler (plain (* base 2)))
+                      (+ x base)))))
+
+(defn main [] : int
+  (let [^mut i 0]
+    (while (< i 4)
+      (arm (+ 100 i))
+      (println (handler i))
+      (println (handler i))
+      (let [f (plain i)]
+        (set! handler f))
+      (println (handler 1))
+      (set! i (+ i 1))))
+  0)

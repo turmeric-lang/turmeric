@@ -1,0 +1,45 @@
+;; A struct wider than 16 bytes is passed as `const T *` (Phase D).  A `do`,
+;; a `let` or a literal-pattern `match` arm whose value is the parameter itself
+;; copies what it points at into the by-value result -- as an `if` arm always
+;; did.  All three were cc errors ("incompatible types when assigning to type
+;; 'tur_adt_W' from type 'const tur_adt_W *'").
+(defstruct W [a : int b : int c : int])
+
+(defn in-do [w : W] : W
+  (do (println (. w a))
+      w))
+
+(defn in-let [w : W] : W
+  (let [k (. w b)]
+    (do (println k)
+        w)))
+
+(defn in-match [w : W n : int] : W
+  (match n
+    0 w
+    _ (W n n n)))
+
+(defn nested [w : W] : W
+  (let [x 1]
+    (let [y 2]
+      w)))
+
+(defn in-if-do [w : W n : int] : W
+  (if (> n 0)
+    (do (println n)
+        w)
+    (W 9 9 9)))
+
+(defn bound [w : W] : int
+  (let [v (do (println 6) w)]
+    (. v c)))
+
+(defn main [] : int
+  (println (. (in-do (W 1 2 3)) c))
+  (println (. (in-let (W 1 2 3)) c))
+  (println (. (in-match (W 1 2 3) 0) c))
+  (println (. (in-match (W 1 2 3) 4) c))
+  (println (. (nested (W 1 2 3)) c))
+  (println (. (in-if-do (W 1 2 3) 5) c))
+  (println (bound (W 1 2 3)))
+  0)

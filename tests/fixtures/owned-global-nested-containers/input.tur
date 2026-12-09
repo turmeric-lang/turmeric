@@ -1,0 +1,136 @@
+;; owned-containers-plan P7 N (--enable=owned-containers): a container of
+;; containers owns them.  A push moves an inner container in (R1), a read of
+;; one borrows it (R2), and the outer's free frees each inner one with it --
+;; through a descriptor of the inner type (stdlib/vec.tur,
+;; tur-owned-drop-word), so a Vec of Vecs of Vecs, of Maps or of Sets, and a
+;; MutableMap of Vecs, all go.  vec-set! / vec-drop-last! / mutmap-set! /
+;; mutmap-delete! free the inner container they discard.
+;;
+;; A `^mut` global grid is a container place: `set!` frees the grid it
+;; replaces with its rows.  A row lent to a function that reassigns the grid
+;; is freed once the call is done; a row bound by a `let` is counted for the
+;; `let`'s scope, so a `set!` or a `vec-set!` in it parks the free until the
+;; `let` ends.  A struct global's grid field is freed when a rebuild lets go
+;; of it.
+;;
+;; Leak-checked: flag off, every inner container leaks.
+
+(defn make-row [w : int y : int] : (Vec int)
+  (let [row (vec-new)
+        ^mut x 0]
+    (while (< x w)
+      (vec-push! row (+ (* 10 y) x))
+      (set! x (+ x 1)))
+    row))
+
+(defn make-grid [w : int h : int] : (Vec (Vec int))
+  (let [g (vec-new)
+        ^mut y 0]
+    (while (< y h)
+      (vec-push! g (make-row w y))
+      (set! y (+ y 1)))
+    g))
+
+(defn row-sum [r : (Vec int)] : int
+  (let [^mut s 0
+        ^mut i 0]
+    (while (< i (vec-len r))
+      (set! s (+ s (vec-get r i)))
+      (set! i (+ i 1)))
+    s))
+
+(defn grid-sum [g : (Vec (Vec int))] : int
+  (let [^mut s 0
+        ^mut y 0]
+    (while (< y (vec-len g))
+      (set! s (+ s (row-sum (vec-get g y))))
+      (set! y (+ y 1)))
+    s))
+
+;; A local grid: vec-set! frees the row it overwrites, vec-drop-last! the
+;; one it removes, and the scope exit the rest.
+(defn local-discards [] : int
+  (let [g (make-grid 3 3)]
+    (vec-set! g 0 (make-row 2 7))
+    (vec-drop-last! g)
+    (let [r (vec-get g 1)]
+      (vec-push! r 99))
+    (grid-sum g)))
+
+;; An explicit free frees the rows too.
+(defn local-free [] : int
+  (let [g (make-grid 2 2)
+        s (grid-sum g)]
+    (vec-free g)
+    s))
+
+;; Buckets: mutmap-set! over a key and mutmap-delete! free the Vec they
+;; discard; a bucket read is a borrow, grown in place.
+(defn buckets [] : int
+  (let [m : (MutableMap int (Vec int)) (mutmap-new)]
+    (mutmap-set! m (hash 1) 1 (vec-of 1 2))
+    (mutmap-set! m (hash 2) 2 (vec-of 3))
+    (mutmap-set! m (hash 1) 1 (vec-of 4 5 6))
+    (mutmap-delete! m (hash 2) 2)
+    (vec-push! (mutmap-get m (hash 1) 1) 7)
+    (row-sum (mutmap-get m (hash 1) 1))))
+
+;; Three levels, and Vecs of persistent Maps and Sets.
+(defn deep [] : int
+  (let [c : (Vec (Vec (Vec int))) (vec-new)]
+    (vec-push! c (make-grid 2 2))
+    (vec-push! c (make-grid 1 3))
+    (let [ms : (Vec (Map int int)) (vec-new)
+          ss : (Vec (Set int)) (vec-new)
+          m0 : (Map int int) (map-new)
+          s0 : (Set int) (set-new)]
+      (vec-push! ms (map-assoc m0 1 10))
+      (vec-push! ss (set-add s0 (hash 5) 5))
+      (+ (grid-sum (vec-get c 0))
+         (+ (vec-len (vec-get c 1)) (+ (vec-len ms) (vec-len ss)))))))
+
+(def ^mut grid : (Vec (Vec int)) (make-grid 2 2))
+
+;; Lent a row of the grid, and reassigns the grid while it holds it.
+(defn regrow [r : (Vec int)] : int
+  (set! grid (make-grid 3 3))
+  (row-sum r))
+
+(defn global-uses [] : int
+  (let [a   (regrow (vec-get grid 1))
+        row (vec-get grid 2)]
+    (set! grid (make-grid 1 1))
+    (vec-push! row 5)
+    (vec-set! grid 0 (make-row 4 4))
+    (vec-push! (vec-get grid 0) 1)
+    (+ a (+ (row-sum row) (grid-sum grid)))))
+
+(def ^mut table : (MutableMap int (Vec int)) (mutmap-new))
+
+(defn table-uses [] : int
+  (mutmap-set! table (hash 1) 1 (vec-of 1 2 3))
+  (mutmap-set! table (hash 1) 1 (vec-of 4))
+  (mutmap-set! table (hash 2) 2 (vec-of 5 6))
+  (mutmap-delete! table (hash 2) 2)
+  (let [n (row-sum (mutmap-get table (hash 1) 1))]
+    (set! table (:: (mutmap-new) (MutableMap int (Vec int))))
+    (mutmap-set! table (hash 3) 3 (vec-of 7))
+    (+ n (row-sum (mutmap-get table (hash 3) 3)))))
+
+(defstruct World [cells : (Vec (Vec int)) tick : int])
+(def ^mut world : World (World (make-grid 2 2) 0))
+
+(defn step [w : &World] : World
+  (World (make-grid 2 (+ 1 (. @w tick))) (+ 1 (. @w tick))))
+
+(defn main [] : int
+  (println (local-discards))
+  (println (local-free))
+  (println (buckets))
+  (println (deep))
+  (println (global-uses))
+  (println (table-uses))
+  (set! world (step (& world)))
+  (set! world (step (& world)))
+  (println (grid-sum (. world cells)))
+  0)

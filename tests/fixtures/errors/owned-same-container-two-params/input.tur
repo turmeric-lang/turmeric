@@ -1,0 +1,15 @@
+;; owned-containers-plan P5/P7: `f` holds a read of an element of `a` while
+;; it pops `b`, which frees the element it takes. Handed one container for
+;; both, the pop frees the element under the read -- a heap use after free
+;; once a discarded take was freed. A `let` rename of the container is the
+;; same container.
+(defn f [a : (Vec (Vec int)) b : (Vec (Vec int))] : int
+  (let [x (vec-get a 0)]
+    (vec-pop! b)
+    (vec-len x)))
+
+(defn main [] : int
+  (let [v (vec-of (vec-of 1 2))
+        u v]
+    (println (f u v)))
+  0)

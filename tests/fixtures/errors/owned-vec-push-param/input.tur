@@ -1,0 +1,12 @@
+;; owned-containers-plan R1/P4 (--enable=owned-containers): a defn parameter
+;; pushed into a `^own` slot is inferred consuming (P4), but a call through a
+;; lambda is not checked against its parameters, so a LAMBDA parameter pushed
+;; is still refused (TUR-E0719): the lambda's caller still owns it.
+
+(defn main [] : int
+  (let [k 5
+        v : (Vec (fn [int] int)) (vec-new)
+        put (fn [f : (fn [int] int)] : int (do (vec-push! v f) 1))]
+    (put (fn [x : int] : int (+ x k)))
+    (println ((vec-get v 0) 1)))
+  0)

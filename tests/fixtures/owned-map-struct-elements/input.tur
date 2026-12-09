@@ -1,0 +1,48 @@
+;; owned-containers-plan P7 (--enable=owned-containers): a persistent Map
+;; whose values are structs holding containers owns those containers.  Each
+;; value is a box the HAMT counts per entry, so the versions of a map share
+;; it; the last version holding it drops each container the struct holds
+;; (the program's glue for the struct), then the box.  A map-assoc moves
+;; the struct in, a map-get read borrows -- and a container field of the
+;; read borrows with it, also as a function's value.  As a `^mut` global a
+;; set! frees the old map with them.  Before, every value's containers
+;; leaked, and the global's set! was refused (TUR-E0722).
+(defstruct P [x : int y : int])
+(defstruct Row [n : int p : P items : (Vec int) tags : (Set int)])
+
+(def ^mut g : (Map int Row) (map-new))
+
+(defn mk [k : int] : Row
+  (Row k (P k k) (vec-of k k) (set-of k)))
+
+(defn total [r : Row] : int
+  (+ (. r n) (vec-len (. r items))))
+
+(defn items-of [m : (Map int Row) k : int] : (Vec int)
+  (. (map-get m k) items))
+
+(defn local [k : int] : int
+  (let [m0 (map-new)
+        r  (Row 2 (P 1 1) (vec-of 4 5) (set-new))
+        m1 (map-assoc m0 1 (Row 1 (P 0 0) (vec-of 1 2 3) (set-new)))
+        m2 (map-assoc m1 2 r)
+        m3 (map-assoc m2 3 (mk k))
+        m4 (map-dissoc m3 1)
+        a  (vec-len (. (map-get m3 1) items))
+        b  (total (map-get m4 2))
+        c  (vec-len (items-of m3 3))
+        d  (. (. (map-get m2 2) p) x)
+        e  (set-count (. (map-get m3 3) tags))]
+    (+ (* 10000 a) (+ (* 1000 b) (+ (* 100 c) (+ (* 10 d) e))))))
+
+(defn main [] : int
+  (let [^mut i 0]
+    (while (< i 3)
+      (println (local i))
+      (set! i (+ i 1))))
+  (set! g (map-assoc (map-new) 1 (mk 5)))
+  (set! g (map-assoc g 2 (mk 6)))
+  (println (vec-len (. (map-get g 2) items)))
+  (set! g (map-new))
+  (println (map-count g))
+  0)

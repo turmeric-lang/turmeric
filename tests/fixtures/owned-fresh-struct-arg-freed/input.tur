@@ -1,0 +1,23 @@
+;; owned-containers P5: a struct built over fresh containers and handed
+;; straight to a function that only lends it -- `(rs (S 1 (vec-of 9)))` --
+;; frees those containers once the call returns, as a fresh container
+;; argument already was.  A function that keeps the struct keeps them.
+
+(defstruct S [k : int items : (Vec int)])
+(defstruct T [k : int a : (Vec int) b : (Map int int)])
+
+(def ^mut held : (Vec S) (vec-new))
+
+(defn rs [s : S] : int (+ (. s k) (vec-len (. s items))))
+(defn rt [t : T] : int (+ (. t k) (vec-len (. t a)) (map-count (. t b))))
+(defn keeps [s : S] : int
+  (do (vec-push! held s)
+      1))
+
+(defn main [] : int
+  (println (rs (S 1 (vec-of 9))))
+  (println (rt (T 1 (vec-of 9 8) (map-assoc (map-new) 1 2))))
+  (println (+ (rs (S 2 (vec-of 1))) (rs (S 3 (vec-of 1 2)))))
+  (println (keeps (S 2 (vec-of 1 2 3))))
+  (println (vec-len (. (vec-get held 0) items)))
+  0)

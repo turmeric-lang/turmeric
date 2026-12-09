@@ -1,0 +1,86 @@
+;; owned-containers-plan P5: a struct whose nested inline part holds a
+;; container owns that container too when the value that made it built the
+;; part fresh -- a call of a builder with no parameters, one built over
+;; fresh arguments, one returned through a `let` local -- and a struct built
+;; over a container local it holds owns its other fields (handed out of the
+;; `let`, the local too).  A rebuild hands its source's parts on, even
+;; moved between a part and the top, and a local of a part is a copy the
+;; struct still frees.  Every loop runs 20 times so a leak would be 20 of
+;; each under the leak check.
+
+(defstruct Inner [ys : (Vec int)])
+(defstruct Outer [inn : Inner tag : (Vec int)])
+(defstruct H [ys : (Vec int) tag : (Vec int)])
+
+;; built here, no parameters
+(defn mk0 [] : Outer (Outer (Inner (vec-of 1 2 3)) (vec-of 1)))
+;; built over the containers it is handed
+(defn mk [ys : (Vec int)] : Outer (Outer (Inner ys) (vec-of 1)))
+(defn pair2 [a : (Vec int) b : (Vec int)] : Outer (Outer (Inner a) b))
+;; each branch fresh
+(defn mkb [c : bool] : Outer (if c (mk0) (Outer (Inner (vec-of 7 7)) (vec-of 2))))
+;; a `let` local handed on as the value
+(defn pass [] : Outer (let [o (mk0)] (println (vec-len (.tag o))) o))
+(defn sumo [o : Outer] : int (+ (vec-len (.ys (.inn o))) (vec-len (.tag o))))
+
+(defn mk1 [ys : (Vec int)] : H (H ys (vec-of 1)))
+(defn mk2 [a : (Vec int) b : (Vec int)] : H (H a b))
+(defn hl [^borrow c : H] : int (+ (vec-len (.ys c)) (vec-len (.tag c))))
+(def gv (vec-of 5 5))
+(defn via-param [v : (Vec int)] : int (let [c (mk1 v)] (hl c)))
+;; a struct built over a local of its own `let`, handed out: it takes the
+;; local with it
+(defn esc [] : Outer (let [v (vec-of 9 9 9) c (mk v)] c))
+;; a rebuild that keeps the part, and one that swaps a container between
+;; the part and the top: the source frees only what the result does not
+;; hold, at any depth
+(defn add [o : Outer k : int] : Outer (Outer (.inn o) (vec-of k)))
+(defn swp [o : Outer] : Outer (Outer (Inner (.tag o)) (.ys (.inn o))))
+(defn keep2 [] : Outer (let [o (mk0) o2 (swp o)] o2))
+;; a local of a nested part, `i (.inn o)`, is a copy of it: only lent, it
+;; leaves the part's containers to `o` (a rename of it too)
+(defn li [^borrow i : Inner] : int (vec-len (.ys i)))
+(defn addh [c : H k : int] : H (H (.ys c) (vec-of k)))
+(defn out2 [] : H (let [v (vec-of 9 9 9) c (mk1 v) c2 (addh c 4)] (println (hl c2)) c2))
+
+(defn main [] : int
+  (let [^mut k 0
+        ^mut acc 0
+        keep (vec-of 1 2)]
+    (while (< k 20)
+      (let [o (mk0)
+            p (mk (vec-of 4 5))
+            q (pair2 (vec-of 1) (vec-of 2 2))
+            r (mkb (= (mod k 2) 0))
+            s (pass)]
+        (set! acc (+ acc (sumo o) (sumo p) (sumo q) (sumo r) (sumo s))))
+      ;; a struct holding a local container: the local frees it, the
+      ;; struct its own field
+      (let [v (vec-of 9 9 9)
+            c (mk1 v)
+            w (vec-of 1)
+            d (mk2 (vec-of 4 4) w)]
+        (set! acc (+ acc (hl c) (hl d))))
+      ;; a parameter's or a global's container held: never freed here
+      (set! acc (+ acc (via-param keep) (let [c (mk1 gv)] (hl c))))
+      (let [e (esc)
+            f (out2)]
+        (set! acc (+ acc (sumo e) (hl f))))
+      (let [o (mk0)
+            o2 (add o 6)
+            t (mk0)
+            t2 (swp t)
+            u (keep2)]
+        (set! acc (+ acc (sumo o2) (sumo t2) (sumo u))))
+      (let [o (mk0)
+            i (.inn o)
+            j i]
+        (set! acc (+ acc (vec-len (.ys j)) (li j))))
+      (let [v (vec-of 1 2)
+            c (mk v)
+            n (.inn c)]
+        (set! acc (+ acc (vec-len (.ys n)) (vec-len v))))
+      (set! k (+ k 1)))
+    (println acc)
+    (println (+ (vec-len keep) (vec-len gv))))
+  0)

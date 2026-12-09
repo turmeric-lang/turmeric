@@ -1,0 +1,33 @@
+;; owned-containers: a function that builds a sum of closures into a `let`
+;; local and hands the local out as the let's value, `(let [o (B (fn ..))] o)`,
+;; returns a fresh sum.  A `^mut` global or a Vec takes it as it takes
+;; `(B (fn ..))` (it was refused with TUR-E0719: "not one it can own").  The
+;; local must be named nowhere else in the `let`.  Leak-checked.
+(defdata Box (B (fn [int] int)) (E))
+(defn ka [k : int] : Box (B (fn [x : int] : int (+ x k))))
+(defn kb [k : int] : Box (let [o (B (fn [x : int] : int (+ x k)))] o))
+(defn kd [k : int] : Box
+  (let [o (B (fn [x : int] : int (+ x k)))
+        n (+ k 1)]
+    (do (println n) o)))
+(defn ko [k : int] : (Option (fn [int] int))
+  (let [o (Some (fn [x : int] : int (* x k)))] o))
+(def ^mut keep : Box (E))
+(def ^mut keepo : (Option (fn [int] int)) (None))
+(defn main [] : int
+  (set! keep (ka 10))
+  (println (match keep (B h) (h 1) (E) 0))
+  (set! keep (kb 20))
+  (println (match keep (B h) (h 1) (E) 0))
+  (set! keep (kd 30))
+  (println (match keep (B h) (h 1) (E) 0))
+  (set! keepo (ko 4))
+  (set! keepo (ko 5))
+  (println (match keepo (Some h) (h 2) (None) 0))
+  (let [xs (vec-new)]
+    (do (vec-push! xs (ka 1))
+        (vec-push! xs (kb 2))
+        (vec-push! xs (kd 3))
+        (println (match (vec-get xs 1) (B h) (h 1) (E) 0))
+        (println (match (vec-get xs 2) (B h) (h 1) (E) 0))))
+  0)

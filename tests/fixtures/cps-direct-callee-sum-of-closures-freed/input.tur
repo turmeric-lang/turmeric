@@ -1,0 +1,34 @@
+;; A performing function matches a sum of closures that a direct callee
+;; returns fresh, where the CPS backend does not delegate the call (the
+;; callee prints), so the call is a tail call into the join that binds the
+;; scrutinee.  The cps->direct arm reaps the live arm's closure once per
+;; call, across a multi-shot resume too.  A callee handing out a global's
+;; closure (pg) is not fresh and is left alone.  Leak-checked.
+(defeffect Ask [] : int)
+(defdata Box (B (fn [int] int)) (E))
+(defn pmk [k : int] : Box
+  (do (println k) (B (fn [x : int] : int (* x k)))))
+(defn pmo [k : int] : (Option (fn [int] int))
+  (do (println k) (Some (fn [x : int] : int (+ x k)))))
+(def gb : Box (B (fn [x : int] : int (- x 1))))
+(defn pg [k : int] : Box (do (println k) gb))
+(defn run1 [k : int] : int
+  (let [j (perform (Ask))]
+    (match (pmk k) (B h) (h j) (E) 0)))
+(defn run2 [k : int] : int
+  (let [j (perform (Ask))]
+    (match (pmo k) (Some h) (h j) (None) 0)))
+(defn run3 [k : int] : int
+  (let [j (perform (Ask))]
+    (match (pg k) (B h) (h j) (E) 0)))
+(defn run4 [k : int] : int
+  (let [a (match (pmk k) (B h) (h 2) (E) 0)
+        j (perform (Ask))]
+    (+ a j)))
+(defn main [] : int
+  (println (handle (run1 10) (Ask [] ^multishot k) (+ (resume k 3) (resume k 4))))
+  (println (handle (run2 10) (Ask [] ^multishot k) (+ (resume k 3) (resume k 4))))
+  (println (handle (run3 10) (Ask [] ^multishot k) (+ (resume k 3) (resume k 4))))
+  (println (handle (run4 10) (Ask [] ^multishot k) (+ (resume k 3) (resume k 4))))
+  (println (match (pg 1) (B h) (h 9) (E) 0))
+  0)

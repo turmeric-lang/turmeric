@@ -1,0 +1,75 @@
+;; owned-containers-plan P7: a struct global whose nested struct holds an
+;; (Option Pos) owns the payload box. A `set!` frees the boxes the new value
+;; does not hold; one it keeps (a part moved whole, or swapped with its
+;; sibling) survives, and a box lent to a call that reassigns the global is
+;; parked until the call returns. A getter of one, `(. h sel)` or a nested
+;; one, is a read: its callers lend or match on it as they would the field.
+(defstruct Pos [x : int y : int])
+(defstruct Player [inv : (Vec int) target : (Option Pos) hp : int])
+(defstruct Game [player : Player turn : int])
+(def ^mut game : Game (Game (Player (vec-new) None 10) 0))
+
+(defn tx [v : (Option Pos)] : int
+  (match v
+    (Some p) (.x p)
+    (None)   -1))
+
+(defn retarget! [] : int
+  (do (set! game (Game (Player (. (. game player) inv) (Some (Pos 99 0)) 1) 9))
+      0))
+
+(defn lend [v : (Option Pos)] : int
+  (let [a (tx v)]
+    (retarget!)
+    (+ a (tx v))))
+
+(defstruct Inner [sel : (Option Pos) n : int])
+(defstruct Outer [a : Inner b : Inner k : int])
+(def ^mut o : Outer (Outer (Inner (Some (Pos 1 1)) 0) (Inner None 0) 0))
+
+(defstruct G1 [sel : (Option Pos) n : int])
+(def ^mut h : G1 (G1 None 0))
+
+(defn cur [] : (Option Pos) (. h sel))
+(defn tgt [] : (Option Pos) (. (. game player) target))
+
+(defn bump! [] : int
+  (do (set! h (G1 (Some (Pos 50 0)) 2))
+      0))
+
+(defn lend-h [v : (Option Pos)] : int
+  (let [a (tx v)]
+    (bump!)
+    (+ a (tx v))))
+
+(defn main [] : int
+  (println (tx (. (. game player) target)))
+  (set! game (Game (Player (. (. game player) inv) (Some (Pos 3 3)) 10) 1))
+  (println (tx (. (. game player) target)))
+  (set! game (Game (. game player) 2))
+  (println (match (. (. game player) target)
+             (Some p) (.y p)
+             (None)   -1))
+  (println (lend (. (. game player) target)))
+  (println (tx (. (. game player) target)))
+  (set! game (Game (Player (vec-new) None 0) 3))
+  (println (tx (. (. game player) target)))
+  ;; Swap the two parts, then replace one.
+  (set! o (Outer (. o b) (. o a) 1))
+  (println (tx (. (. o b) sel)))
+  (set! o (Outer (Inner (Some (Pos 2 2)) 0) (. o b) 2))
+  (println (tx (. (. o a) sel)))
+  (println (tx (. (. o b) sel)))
+  ;; Through getters.
+  (set! h (G1 (Some (Pos 4 5)) 1))
+  (println (tx (cur)))
+  (println (match (cur)
+             (Some p) (.y p)
+             (None)   -1))
+  (println (lend-h (cur)))
+  (println (tx (cur)))
+  (set! game (Game (Player (. (. game player) inv) (Some (Pos 7 8)) 1) 4))
+  (println (tx (tgt)))
+  (set! game (Game (Player (vec-new) None 0) 5))
+  (println (tx (tgt)))
+  0)

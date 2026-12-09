@@ -1,0 +1,53 @@
+;; owned-containers-plan P5: a `^mut (Option (Vec int))` local.  A `set!`
+;; frees the container it replaces, scope exit drops the last one, and a
+;; scope that hands its value on (as the let's value, through an `if` arm,
+;; by an early `return`, or straight into a push) drops it on the other
+;; paths only.
+(defn rl [r : (Option (Vec int))] : int (match r (Some v) (vec-len v) (None) -1))
+(defn mk [n : int] : (Option (Vec int)) (some (vec-of n n)))
+(defn h1 [d : bool] : (Option (Vec int))
+  (let [^mut o (some (vec-of 1))]
+    (set! o (some (vec-of 2 2)))
+    (if d o (none))))
+(defn h2 [d : bool] : (Option (Vec int))
+  (let [^mut o (some (vec-of 1))]
+    (set! o (some (vec-of 3 3 3)))
+    (when d (return o))
+    (set! o (none))
+    (some (vec-of 5 5 5 5 5))))
+(defn h4 [n : int] : (Option (Vec int))
+  (let [^mut o (some (vec-of 1))
+        k     (rl o)]
+    (set! o (some (vec-of n n)))
+    o))
+(defn h5 [] : int
+  (let [w : (Vec (Option (Vec int))) (vec-new)]
+    (vec-push! w (let [^mut o (some (vec-of 1))] (set! o (some (vec-of 2 2 2))) o))
+    (vec-push! w (h1 true))
+    (vec-push! w (h2 false))
+    (+ (rl (vec-get w 0)) (rl (vec-get w 2)))))
+(defn pushin [w : (Vec (Option (Vec int)))] : int
+  (let [^mut o (some (vec-of 1 2))]
+    (set! o (do (vec-push! w o) (none)))
+    0))
+(defn go [i : int acc : int] : int
+  (if (= i 0)
+    acc
+    (go (- i 1) (+ acc (rl (h1 (= 0 (mod i 2)))) (rl (h2 (= 0 (mod i 3)))) (rl (h4 i))))))
+(defn main [] : int
+  (let [^mut o (some (vec-of 9))] (set! o (some (vec-of 8 8))) (println (rl o)))
+  (let [^mut o (none)] (set! o (mk 3)) (set! o (some (vec-of (rl o)))) (println (rl o)))
+  (let [^mut o (some (vec-of 1))
+        ^mut i 0]
+    (while {i < 5} (set! o (some (vec-of i i i))) (set! i {i + 1}))
+    (println (rl o)))
+  (let [^mut o : (Option (Vec int)) (None)] (when {(rl o) < 0} (set! o (mk 7))) (println (rl o)))
+  (println (rl (h1 true)))
+  (println (rl (h1 false)))
+  (println (rl (h2 true)))
+  (println (rl (h2 false)))
+  (println (rl (h4 4)))
+  (println (h5))
+  (let [w : (Vec (Option (Vec int))) (vec-new)] (println (pushin w)) (println (vec-len w)))
+  (println (go 50 0))
+  0)

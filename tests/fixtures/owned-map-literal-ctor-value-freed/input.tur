@@ -1,0 +1,30 @@
+;; A persistent Map whose values are a by-value sum ((Result int cstr),
+;; (Option int)) boxes each value, and the map frees the box. A value
+;; written as a constructor literal -- (ok 5), (err "z"), (none) -- has an
+;; open type at the map-assoc, so the map's value probes read the binding's
+;; type instead; before, the literal's box was never freed.
+(defn mkr [n : int] : (Result int cstr) (if (> n 0) (ok n) (err "z")))
+(defn rv [r : (Result int cstr)] : int (match r (Ok n) n (Err e) -1))
+(defn ov [o : (Option int)] : int (match o (Some n) n (None) -2))
+(defn lits [] : int
+  (let [m  : (Map int (Result int cstr)) (map-new)
+        m2 (map-assoc m 1 (ok 5))
+        m3 (map-assoc m2 2 (err "z"))
+        m4 (map-assoc m3 1 (ok 7))]
+    (+ (map-count m4) (+ (rv (map-get m4 1)) (rv (map-get m4 2))))))
+(defn calls [] : int
+  (let [m  : (Map int (Result int cstr)) (map-new)
+        m2 (map-assoc m 2 (mkr 5))
+        m3 (map-assoc m2 2 (mkr 0))]
+    (+ (map-count m3) (rv (map-get m3 2)))))
+(defn opts [] : int
+  (let [m  : (Map int (Option int)) (map-new)
+        m2 (map-assoc m 1 (none))
+        m3 (map-assoc m2 2 (some 4))
+        m4 (map-assoc m3 1 (some 6))]
+    (+ (map-count m4) (+ (ov (map-get m4 1)) (if (map-has? m4 3) 100 (ov (map-get m4 2)))))))
+(defn main [] : int
+  (println (lits))
+  (println (calls))
+  (println (opts))
+  0)

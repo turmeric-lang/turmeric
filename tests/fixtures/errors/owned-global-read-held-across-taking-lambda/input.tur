@@ -1,0 +1,15 @@
+;; owned-containers-plan P7: a function value a callee calls takes what its
+;; body takes -- `(app (fn ..) 3)` calls the lambda, which pops the global
+;; the read came from.
+(def ^mut G (vec-of (vec-of 1 2) (vec-of 3)))
+
+(defn app [f : (fn [int] int) n : int] : int (f n))
+
+(defn run [] : int
+  (let [x (vec-get G 1)]
+    (app (fn [k : int] : int (do (vec-pop! G) k)) 3)
+    (vec-len x)))
+
+(defn main [] : int
+  (println (run))
+  0)

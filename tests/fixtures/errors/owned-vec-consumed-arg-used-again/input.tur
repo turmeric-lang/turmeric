@@ -1,0 +1,13 @@
+;; owned-containers-plan P4: `stash` consumes its closure parameter, so a
+;; caller that passes a local gives it up; calling it afterwards is TUR-E0005.
+
+(defn stash [v : (Vec (fn [int] int)) f : (fn [int] int)] : int
+  (vec-push! v f)
+  1)
+(defn main [] : int
+  (let [k 5
+        v : (Vec (fn [int] int)) (vec-new)
+        f (fn [x : int] : int (+ x k))]
+    (stash v f)
+    (println (f 1)))
+  0)

@@ -1,0 +1,24 @@
+;; owned-containers-plan P7: a `match` on a read of a glued-sum element only
+;; lends the read (owned-glued-sum-read-matched) -- but not when the read is
+;; used after its container replaced the element, and not when an arm binds
+;; the whole scrutinee, which is the element's own payload box.
+(defstruct Pos [x : int y : int])
+
+(def ^mut keep : (Vec (Option Pos)) (vec-new))
+
+(defn replaced [] : int
+  (let [v (vec-new)]
+    (vec-push! v (Some (Pos 1 2)))
+    (let [o (vec-get v 0)]
+      (vec-set! v 0 (None))
+      (match o (Some p) (. p x) (None) 0))))
+
+(defn whole [] : int
+  (let [v (vec-new)]
+    (vec-push! v (Some (Pos 1 2)))
+    (match (vec-get v 0)
+      w (do (vec-push! keep w) 1))))
+
+(defn main [] : int
+  (println (+ (replaced) (whole)))
+  0)

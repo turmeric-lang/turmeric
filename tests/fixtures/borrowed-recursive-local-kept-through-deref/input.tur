@@ -1,0 +1,37 @@
+;; A walker that keeps what it reads through a borrow -- `@e` stored in a
+;; global, or a `let` copy of `@r` -- shares the local's spine, so the local
+;; is not freed at scope exit (the global still reads it).
+(defdata Ex (Num int) (Add Ex Ex))
+
+(def ^mut k1 : Ex (Num 0))
+(def ^mut k2 : Ex (Num 0))
+(def ^mut k3 : Ex (Num 0))
+
+(defn stash1 [e : &Ex] : int
+  (do (set! k1 @e)
+      1))
+
+(defn stash2 [e : &Ex] : int
+  (match @e
+    (Num n) n
+    (Add a b) (do (set! k2 @e) 2)))
+
+(defn sum [e : Ex] : int
+  (match e
+    (Num n) n
+    (Add a b) (+ (sum a) (sum b))))
+
+(defn main [] : int
+  (let [p (Add (Num 1) (Add (Num 2) (Num 3)))]
+    (println (stash1 &p)))            ; 1
+  (println (sum k1))                  ; 6
+  (let [p (Add (Num 4) (Add (Num 5) (Num 6)))
+        r (& p)]
+    (println (stash2 r)))             ; 2
+  (println (sum k2))                  ; 15
+  (let [p (Add (Num 7) (Num 8))
+        r (& p)
+        c @r]
+    (set! k3 c))
+  (println (sum k3))                  ; 15
+  0)

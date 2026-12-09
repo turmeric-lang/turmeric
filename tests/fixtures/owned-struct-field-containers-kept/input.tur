@@ -1,0 +1,56 @@
+;; owned-containers-plan P5 (--enable=owned-containers): what a struct local
+;; does not drop of its container fields, and why.  Each container is used
+;; after the drop point it was refused at, so a wrong drop would be a
+;; use-after-free under the leak-check gate; each leaks, as before.
+;;
+;; - a field built from a local the caller keeps using (`shared`): the
+;;   container was not fresh, so the struct is not its one holder;
+;; - the field returned (`returned-field`): the handle leaves;
+;; - the struct handed over whole on some path (`branchy`): passing it moves
+;;   it, and the callee does not drop a parameter yet -- an auto-curried
+;;   callee can be applied twice to one captured struct;
+;; - the struct destructured by `match` (`matched`);
+;; - a later binding of the same `let` bound to a field read (`aliased`).
+
+(defstruct Bag [items : (Vec int) tag : int])
+
+(defn bag-size [b : Bag] : int (vec-len (. b items)))
+
+(defn shared [n : int] : int
+  (let [v (:: (vec-new) (Vec int))]
+    (vec-push! v n)
+    (let [b (Bag v n)]
+      (vec-push! (. b items) 2))
+    (+ (vec-len v) (vec-get v 1))))
+
+(defn returned-field [n : int] : (Vec int)
+  (let [b (Bag (vec-new) n)]
+    (vec-push! (. b items) n)
+    (. b items)))
+
+(defn branchy [c : bool] : int
+  (let [b (Bag (vec-new) 3)]
+    (vec-push! (. b items) 1)
+    (if c (bag-size b) (. b tag))))
+
+(defn matched [n : int] : int
+  (let [b (Bag (vec-new) n)]
+    (vec-push! (. b items) 1)
+    (match b
+      (Bag xs t) (+ t (vec-len xs)))))
+
+(defn aliased [n : int] : int
+  (let [b (Bag (vec-new) n)
+        xs (. b items)]
+    (vec-push! xs n)
+    (vec-get xs 0)))
+
+(defn main [] : int
+  (let [r (returned-field 4)]
+    (println (shared 7))
+    (println (vec-get r 0))
+    (println (branchy true))
+    (println (branchy false))
+    (println (matched 4))
+    (println (aliased 6))
+    0))

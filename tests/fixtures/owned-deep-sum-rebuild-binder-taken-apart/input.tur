@@ -1,0 +1,87 @@
+;; owned-deep-sum-rebuild-binder-taken-apart: a rebuild function that takes
+;; apart a node its parameter's match binds -- a rotation's `(match l ..)`
+;; under `(Node l v r)` -- frees that node too.
+;;
+;; Once the parameter's node is released, what its arm binds was copied out
+;; of it, so `l` is the function's own: each match on it along the arm's
+;; value paths releases its node, and frees a field it binds but never
+;; names, under the same guard.  It may be lent to a `^borrow` reader of a
+;; number ahead of the match, handed out whole on another path, or taken
+;; apart again a level down.  Leak-checked.
+(defdata T (Leaf) (Node T (Vec int) T))
+
+(defn ins [t : T k : int] : T
+  (match t
+    (Leaf) (Node (Leaf) (vec-of k) (Leaf))
+    (Node l v r) (if (< k (vec-get v 0)) (Node (ins l k) v r) (Node l v (ins r k)))))
+
+(defn tsum [^borrow t : T] : int
+  (match t (Leaf) 0 (Node l v r) (+ (tsum l) (+ (vec-get v 0) (tsum r)))))
+
+(defn build [n : int] : T
+  (if (= n 0) (Leaf) (ins (build (- n 1)) (mod (* 7 n) 11))))
+
+;; rotate right at the root
+(defn rot [t : T] : T
+  (match t
+    (Leaf) (Leaf)
+    (Node l v r) (match l
+                   (Leaf) (Node (Leaf) v r)
+                   (Node ll lv lr) (Node ll lv (Node lr v r)))))
+
+;; a double rotation: the binder's binder taken apart
+(defn rotl2 [t : T] : T
+  (match t
+    (Leaf) (Leaf)
+    (Node l v r) (match r
+                   (Leaf) (Node l v (Leaf))
+                   (Node rl rv rr) (match rl
+                                     (Leaf) (Node (Node l v (Leaf)) rv rr)
+                                     (Node a av b) (Node (Node l v a) av (Node b rv rr))))))
+
+;; lent to a reader first
+(defn lent [t : T] : T
+  (match t
+    (Leaf) (Leaf)
+    (Node l v r) (if (> (tsum l) 5)
+                   (match l (Leaf) (Node (Leaf) v r) (Node a w b) (Node a w (Node b v r)))
+                   (Node l v r))))
+
+;; handed out whole on one path, taken apart on the other
+(defn pick [t : T k : int] : T
+  (match t
+    (Leaf) (Leaf)
+    (Node l v r) (if (> k 3)
+                   l
+                   (match l (Leaf) r (Node a w b) (Node a w (Node b v r))))))
+
+;; recursive: flatten the left spine
+(defn flat [t : T acc : T] : T
+  (match t
+    (Leaf) acc
+    (Node l v r) (match l
+                   (Leaf) (Node (Leaf) v (flat r acc))
+                   (Node a w b) (flat (Node a w (Node b v r)) acc))))
+
+;; a guarded inner arm and a wildcard
+(defn guarded [t : T] : T
+  (match t
+    (Leaf) (Leaf)
+    (Node l v r) (match l
+                   (Node a w b) when (> (vec-get w 0) 3) (Node a w (Node b v r))
+                   (Node a w b) (Node (Node a w b) v r)
+                   _ (Node (Leaf) v r))))
+
+(defn main [] : int
+  (println (tsum (rot (build 6))))
+  (println (tsum (rotl2 (build 9))))
+  (println (tsum (rotl2 (build 1))))
+  (println (tsum (rotl2 (build 0))))
+  (println (tsum (lent (build 7))))
+  (println (tsum (lent (build 2))))
+  (println (tsum (pick (build 7) 5)))
+  (println (tsum (pick (build 7) 1)))
+  (println (tsum (flat (build 9) (Leaf))))
+  (println (tsum (guarded (build 7))))
+  (println (tsum (guarded (build 4))))
+  0)

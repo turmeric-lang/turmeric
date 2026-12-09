@@ -1,0 +1,48 @@
+;; owned-containers-plan R2 (--enable=owned-containers): a reference to a
+;; container's struct element, `(weight (& (vec-get (. @g players) i)))`,
+;; handed to a function that only reads its `&T` parameter is a lend, as
+;; `(& p)` of a struct local is -- not a keep (TUR-E0720).
+(defstruct Item [name : cstr weight : int])
+(defstruct Player [name : cstr bag : (Vec Item) log : (Vec cstr) gold : int])
+(defstruct Game [players : (Vec Player) turn : int])
+
+(defn player-new [n : cstr] : Player
+  (Player n (:: (vec-new) (Vec Item)) (:: (vec-new) (Vec cstr)) 0))
+
+(defn give [p : &Player it : Item] : void
+  (vec-push! (. @p bag) it)
+  (vec-push! (. @p log) "got item"))
+
+(defn weight [p : &Player] : int
+  (let [^mut i 0
+        ^mut w 0]
+    (while (< i (vec-len (. @p bag)))
+      (set! w (+ w (. (vec-get (. @p bag) i) weight)))
+      (set! i (+ i 1)))
+    w))
+
+(defn game-new [] : Game
+  (Game (:: (vec-new) (Vec Player)) 0))
+
+(defn add-player [g : Game n : cstr] : Game
+  (do (vec-push! (. g players) (player-new n))
+      g))
+
+(defn total-weight [g : &Game] : int
+  (let [^mut i 0
+        ^mut w 0]
+    (while (< i (vec-len (. @g players)))
+      (set! w (+ w (weight (& (vec-get (. @g players) i)))))
+      (set! i (+ i 1)))
+    w))
+
+(defn main [] : int
+  (let [g (add-player (add-player (game-new) "ann") "bob")]
+    (let [p (player-new "cid")]
+      (give (& p) (Item "sword" 7))
+      (give (& p) (Item "shield" 5))
+      (println (weight (& p)))
+      (vec-push! (. g players) p))
+    (println (total-weight (& g)))
+    (println (vec-len (. g players))))
+  0)

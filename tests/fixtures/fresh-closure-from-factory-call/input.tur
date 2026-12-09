@@ -1,0 +1,44 @@
+;; closure-stored-beyond-its-let-has-no-owner (a factory's factory): a
+;; function whose result is a call of another function that returns a fresh
+;; closure -- `(defn make-adder2 [n] (make-adder (* n 10)))` -- hands that
+;; fresh env on untouched, so it returns a fresh env too, and its caller frees
+;; it.  It leaked: only a lambda written in the body counted.  Leak-checked.
+(defstruct Pt [x : int y : int])
+
+(defn make-adder [n : int] : (fn [int] int)
+  (fn [x : int] : int (+ x n)))
+
+(defn make-adder2 [n : int] : (fn [int] int)
+  (make-adder (* n 10)))
+
+;; statements first, then the call
+(defn make-adder3 [n : int] : (fn [int] int)
+  (let [k (+ n 1)]
+    (println "three")
+    (make-adder2 k)))
+
+;; a struct capture, two calls deep
+(defn make-at [p : Pt] : (fn [int] int)
+  (let [q (Pt (. p x) (. p y))]
+    (fn [x : int] : int (+ x (. q x) (. q y)))))
+
+(defn make-at2 [x : int] : (fn [int] int)
+  (make-at (Pt x 100)))
+
+(defn apply1 [f : (fn [int] int) v : int] : int (f v))
+
+(defn main [] : int
+  (let [f (make-adder2 3)]
+    (println (f 1)))
+  (println ((make-adder3 1) 1))
+  (println (apply1 (make-adder2 5) 2))
+  (let [a (make-at2 7)]
+    (println (+ (a 1) (a 2))))
+  (let [^mut i   0
+        ^mut acc 0]
+    (while (< i 3)
+      (let [g (make-adder2 i)]
+        (set! acc (+ acc (g 1)))
+        (set! i (+ i 1))))
+    (println acc))
+  0)

@@ -1,0 +1,2 @@
+TUR-E0719
+'keep' is a `^mut` global that owns the containers and closures its constructor holds

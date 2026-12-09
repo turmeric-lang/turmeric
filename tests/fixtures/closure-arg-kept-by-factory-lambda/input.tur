@@ -1,0 +1,43 @@
+;; A closure factory whose lambda keeps its parameter -- here by handing it
+;; to `store`, which puts it in a global -- holds what it was given longer
+;; than its own result lives.  So a fresh lambda passed to it must not be
+;; freed when the result is: the global still calls it afterwards.  Before
+;; 2026-12-05 the factory's captured-parameter mask did not ask what the
+;; lambda did with the parameter, and this was a use-after-free.
+;; (Under --enable=owned-containers the hand-off from inside a lambda is
+;; refused instead: errors/owned-lambda-capture-moved.)
+
+(defstruct P [a : int b : int])
+
+(def ^mut keepp : (fn [P] int) (fn [p : P] : int (.a p)))
+
+(defn store [f : (fn [P] int)] : int
+  (do (set! keepp f) 0))
+
+(defn mk-keep [f : (fn [P] int)] : (fn [P] int)
+  (fn [p : P] : int (+ (f p) (store f))))
+
+(defn appp [g : (fn [P] int)] : int (g (P 1 2)))
+
+;; ...and a fn-value join that also hands its parameter to `store`: the
+;; box is not the only thing holding it, so it does not die with the box.
+(defn a2 [x : int] : int (* x 2))
+(def ^mut keepi : (fn [int] int) (fn [x : int] : int x))
+(defn storei [f : (fn [int] int)] : int
+  (do (set! keepi f) 0))
+(defn sel-keep [c : bool f : (fn [int] int)] : (fn [int] int)
+  (do (storei f) (if c f a2)))
+
+(defn kept-by-join [k : int] : int
+  (let [cl (fn [x : int] : int (+ x k))]
+    ((sel-keep true cl) 1)))
+
+(defn kept-by-factory [k : int] : int
+  (appp (mk-keep (fn [p : P] : int (+ (.b p) k)))))
+
+(defn main [] : int
+  (println (kept-by-factory 5))
+  (println (keepp (P 3 4)))
+  (println (kept-by-join 3))
+  (println (keepi 10))
+  0)

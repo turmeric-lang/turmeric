@@ -1,0 +1,11 @@
+;; owned-containers-plan P7: a read held across a call of a let-bound
+;; lambda that captured the container and replaces the element read --
+;; a heap use after free before, the lambda being written before the read.
+(defn go [k : int] : int
+  (let [v (vec-of (vec-of 1 2))
+        f (fn [] : int (do (vec-set! v 0 (vec-of 9)) 0))]
+    (let [x (vec-get v 0)]
+      (f)
+      (vec-len x))))
+
+(defn main [] : int (do (println (go 1)) 0))

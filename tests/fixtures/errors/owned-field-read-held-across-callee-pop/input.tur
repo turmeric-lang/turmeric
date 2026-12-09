@@ -1,0 +1,14 @@
+;; owned-containers-plan P7: a read held out of a struct local's container
+;; field across a call that pops that field's container: the callee frees
+;; what it pops (a discarded take), so the read would dangle.
+(defstruct S [tag : int xs : (Vec (Vec int))])
+
+(defn popper [vs : (Vec (Vec int))] : int (do (vec-pop! vs) 0))
+
+(defn run [k : int] : int
+  (let [s (S 1 (vec-of (vec-of 1 2)))]
+    (let [x (vec-get (.xs s) 0)]
+      (popper (.xs s))
+      (vec-len x))))
+
+(defn main [] : int (do (println (run 1)) 0))

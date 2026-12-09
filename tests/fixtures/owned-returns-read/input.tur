@@ -1,0 +1,58 @@
+;; owned-containers-plan P7 (--enable=owned-containers): a function whose
+;; value is, on every path, a read of an element of one of its parameters
+;; is a read operation of that argument, as vec-get is.  Its own body may
+;; return the read (neither TUR-E0720 nor a generic copier), and its callers
+;; take each call for a borrow: matched on, passed to a callee that only
+;; reads it, bound by a `let` and read while the container keeps the element.
+;;
+;; `get-it` is generic over the element; `first-of`, `pick` and `hook-of`
+;; are concrete, `pick` through an `if` and `hook-of` over a Map of
+;; closures, called through the read.  errors/owned-returns-read-kept
+;; refuses the uses that would make the read a second owner.
+;;
+;; Leak-checked: flag off, the elements and containers leak (456 B in 17
+;; allocations).
+
+(defstruct Pos [x : int y : int])
+
+(defn make [x : int] : (Option Pos) (some (Pos x (+ x 1))))
+
+(defn y-of [o : (Option Pos)] : int
+  (match o
+    (Some p) (. p y)
+    (None) -1))
+
+(defn get-it [A] [v : (Vec A) i : int] : A
+  (vec-get v i))
+
+(defn first-of [v : (Vec (Option Pos))] : (Option Pos)
+  (vec-get v 0))
+
+(defn pick [v : (Vec (Option Pos)) last? : bool] : (Option Pos)
+  (if last?
+    (vec-get v (- (vec-len v) 1))
+    (vec-get v 0)))
+
+(defn hook-of [hooks : (Map int (fn [int] int)) k : int] : (fn [int] int)
+  (map-get hooks k))
+
+(def ^mut slots : (Vec (Option Pos)) (vec-new))
+
+(defn main [] : int
+  (vec-push! slots (make 1))
+  (vec-push! slots (make 5))
+  (println (y-of (get-it slots 1)))                 ;; 6
+  (println (y-of (first-of slots)))                 ;; 2
+  (println (y-of (pick slots true)))                ;; 6
+  (let [a (get-it slots 0)
+        b (pick slots false)]
+    (println (+ (y-of a) (y-of b))))                ;; 4
+  (let [rows : (Vec (Vec int)) (vec-new)]
+    (vec-push! rows (vec-of 1 2 3))
+    (println (vec-len (get-it rows 0))))            ;; 3
+  (let [base  10
+        empty (:: (map-new) (Map int (fn [int] int)))
+        hooks (map-assoc empty 1 (fn [x : int] : int (+ x base)))]
+    (println ((hook-of hooks 1) 5)))                ;; 15
+  (set! slots (:: (vec-new) (Vec (Option Pos))))
+  0)

@@ -1,0 +1,13 @@
+;; owned-containers P5: 'outer' hands its own parameter to 'build', which pushes
+;; what it returns, so 'outer' inherits the demand: its call with a getter is refused.
+(def ^mut gv (:: (vec-of 1 2) (Vec int)))
+(defn getgv [n : int] : (Vec int) gv)
+(defn build [mk : (fn [int] (Vec int)) n : int] : int
+  (let [out (vec-new)]
+    (vec-push! out (mk n))
+    (vec-len out)))
+(defn outer [g : (fn [int] (Vec int))] : int (build g 2))
+(defn main [] : int
+  (println (outer getgv))
+  (println (vec-len gv))
+  0)

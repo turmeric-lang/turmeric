@@ -1,0 +1,31 @@
+;; owned-containers-plan P5 (--enable=owned-containers): a fresh container
+;; local whose element types no use pins -- the K and V of a `(map-new)`
+;; that only `map-assoc` reads, the A of a `(set-new)` or a `(vec-new)`
+;; nothing typed went into -- owns no element, so it is freed at scope exit
+;; like any other.  Before, the open type variable made it ineligible and it
+;; leaked: `(map-assoc (map-new) 1 2)` leaked the empty map on every call.
+;; A container whose element type is the enclosing signature's own variable
+;; (a `(Vec A)` in a `[A]` function) is still left alone: an instance may
+;; give its elements an owner the free would have to know about.
+(defn count-of [k : int] : int
+  (let [m (map-assoc (map-assoc (map-new) k 2) (+ k 1) 4)]
+    (map-count m)))
+
+(defn main [] : int
+  (let [m (map-new)]
+    (println (map-count m)))
+  (let [m0 (map-new)
+        m  (map-assoc m0 1 2)]
+    (println (map-count m)))
+  (println (count-of 5))
+  (let [s (set-new)]
+    (println (set-count s)))
+  (let [s (set-add (set-new) (hash 7) 7)]
+    (println (set-count s)))
+  (let [v (vec-new)]
+    (println (vec-len v)))
+  (let [^mut i 0]
+    (while (< i 3)
+      (println (count-of i))
+      (set! i (+ i 1))))
+  0)

@@ -1,0 +1,15 @@
+;; owned-containers: a match arm that moves a container out of the payload
+;; of an outer local takes it again on the loop's next pass.
+(defstruct P [toks : (Vec int) n : int])
+(defn parse [k : int] : (Result P cstr) (Ok (P (vec-of k) k)))
+(defn main [] : int
+  (let [kept (vec-new)
+        r    (parse 3)
+        ^mut i 0]
+    (while (< i 3)
+      (match r
+        (Ok p) (vec-push! kept (.toks p))
+        (Err e) (println e))
+      (set! i (+ i 1)))
+    (println (vec-len kept)))
+  0)

@@ -1,0 +1,17 @@
+;; owned-containers-plan P4 (--enable=owned-containers): `copy-all` copies
+;; an element of type A from one Vec into another, and `relay` passes its
+;; own A on to it.  With A a closure two containers would hold one closure,
+;; so the call that makes A a closure is refused (TUR-E0719).
+
+(defn copy-all [A] [v : (Vec A) w : (Vec A)] : nil
+  (vec-push! w (vec-get v 0)))
+(defn relay [A] [v : (Vec A) w : (Vec A)] : nil
+  (copy-all v w))
+(defn main [] : int
+  (let [k 5
+        v : (Vec (fn [int] int)) (vec-new)
+        w : (Vec (fn [int] int)) (vec-new)]
+    (vec-push! v (fn [x : int] : int (+ x k)))
+    (relay v w)
+    (println ((vec-get w 0) 1)))
+  0)

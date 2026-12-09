@@ -1,0 +1,74 @@
+;; owned-containers P5: a function that lends the deep sum it is handed
+;; but for the sub-node it hands back (`tl` below: a "part parameter").
+;; Handed a fresh list -- written there, or a local of the same `let`
+;; bound fresh -- the caller walks the rest of it after the call, keeping
+;; the node the call returned, which is then the caller's own.
+(defdata L (Nil) (Cons (Vec int) L))
+
+(defn mk [n : int] : L
+  (if (= n 0) (Nil) (Cons (vec-of n) (mk (- n 1)))))
+
+(defn len [^borrow l : L] : int
+  (match l
+    (Nil) 0
+    (Cons v r) (+ 1 (len r))))
+
+(defn tl [l : L] : L
+  (match l
+    (Cons v r) r
+    (Nil) (Nil)))
+
+;; lends it first, then hands out the tail
+(defn tl-noisy [l : L] : L
+  (do (println (len l))
+      (match l
+        (Cons v r) r
+        (Nil) (Nil))))
+
+(defn tail-of-fresh [] : L (tl (mk 3)))
+
+(defn tail-of-local [] : L
+  (let [a (mk 3)
+        b (tl a)]
+    b))
+
+(def ^mut g (mk 1))
+
+(defn main [] : int
+  ;; fresh arguments
+  (println (len (tl (mk 3))))                                ; 2
+  (println (len (tl (tl (mk 3)))))                           ; 1
+  (println (len (tail-of-fresh)))                            ; 2
+  (let [b (tl (mk 3))]
+    (println (len b)))                                       ; 2
+  (let [xs (:: (vec-new) (Vec L))]
+    (vec-push! xs (tl (mk 3)))
+    (vec-push! xs (tl (tl (mk 4))))
+    (println (vec-len xs)))                                  ; 2
+  (println (len (Cons (vec-of 9) (tl (mk 3)))))              ; 3
+  (match (tl (mk 3))
+    (Cons v r) (println (vec-len v))                         ; 1
+    (Nil) (println 0))
+  (println (len (if (> (len g) 0) (tl (mk 3)) (mk 1))))      ; 2
+  (println (len (tl-noisy (mk 3))))                          ; 3 2
+  (set! g (tl (mk 3)))
+  (println (len g))                                          ; 2
+  ;; locals of the same let
+  (let [a (mk 4)
+        b (tl a)]
+    (println (len b)))                                       ; 3
+  (println (len (tail-of-local)))                            ; 2
+  (let [a (Nil)
+        b (tl a)]
+    (println (len b)))                                       ; 0
+  (let [a  (mk 4)
+        c  (len a)
+        b  (tl a)
+        xs (:: (vec-new) (Vec L))]
+    (vec-push! xs b)
+    (println (+ c (vec-len xs))))                            ; 5
+  (let [a (mk 4)
+        b (tl a)
+        c (tl b)]
+    (println (len c)))                                       ; 2
+  0)

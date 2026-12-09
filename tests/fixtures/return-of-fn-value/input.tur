@@ -1,0 +1,69 @@
+;; return-of-fn-value-calls-the-tail-lambda: a `(return v)` of a function
+;; value is a result as much as the tail is.  The tail's lambda was stamped as
+;; THE lambda the function returns, so a caller called that lambda's code
+;; directly on whatever an early `return` handed back (a wrong answer), and a
+;; named function returned early stayed a bare code pointer the caller read as
+;; a closure box (SIGSEGV).
+(def keep : (fn [int] int) (fn [x : int] : int (* x 100)))
+
+(defn times100 [x : int] : int (* x 100))
+(defn plus1 [x : int] : int (+ x 1))
+
+;; a named function returned early, a lambda at the tail
+(defn pick-named [n : int] : (fn [int] int)
+  (do
+    (when (< n 0) (return times100))
+    (fn [x : int] : int (+ x n))))
+
+;; a closure global returned early
+(defn pick-global [n : int] : (fn [int] int)
+  (do
+    (when (< n 0) (return keep))
+    (fn [x : int] : int (+ x n))))
+
+;; two named functions
+(defn pick-thin [n : int] : (fn [int] int)
+  (do (when (< n 0) (return times100))
+      plus1))
+
+;; a let-bound lambda returned early, another at the tail
+(defn pick-let [n : int] : (fn [int] int)
+  (let [f (fn [x : int] : int (+ x n))
+        g (fn [x : int] : int (- x n))]
+    (when (< n 0) (return g))
+    f))
+
+;; a parameter returned early
+(defn pick-param [h : (fn [int] int) n : int] : (fn [int] int)
+  (do (when (< n 0) (return h))
+      (fn [x : int] : int (+ x n))))
+
+;; statements before the tail lambda, and a `return` in a `let` init
+(defn pick-init [n : int] : (fn [int] int)
+  (let [k (if (< n 0) (return keep) (* n 2))]
+    (println "made")
+    (fn [x : int] : int (+ x k))))
+
+;; a lambda's own `return`
+(defn outer [n : int] : int
+  (let [mk (fn [m : int] : (fn [int] int)
+             (do (when (< m 0) (return times100))
+                 (fn [x : int] : int (+ x m))))]
+    (+ ((mk -1) 2) ((mk 5) 2))))
+
+(defn main [] : int
+  (println ((pick-named -1) 2))                        ; 200
+  (println ((pick-named 5) 2))                         ; 7
+  (println ((pick-global -1) 3))                       ; 300
+  (println ((pick-global 4) 3))                        ; 7
+  (println ((pick-thin -1) 2))                         ; 200
+  (println ((pick-thin 1) 2))                          ; 3
+  (println ((pick-let -1) 10))                         ; 11
+  (println ((pick-let 3) 10))                          ; 13
+  (println ((pick-param plus1 -1) 10))                 ; 11
+  (println ((pick-param plus1 4) 10))                  ; 14
+  (println ((pick-param (fn [x : int] : int (* x 3)) -1) 10)) ; 30
+  (println ((pick-init -1) 4))                         ; 400
+  (println ((pick-init 2) 4))                          ; made, 8
+  (println (outer 0))                                  ; 207
+  0)

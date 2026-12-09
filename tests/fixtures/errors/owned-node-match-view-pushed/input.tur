@@ -1,0 +1,15 @@
+;; owned-containers-plan P7: a `match` on a read of a Vec's deep-sum node
+;; lends the node to its arms, so a binder is a view into the element.  The
+;; arm pushes that view into another Vec, which would then own what the
+;; first Vec still owns -- a double free the check refuses.
+(defdata T (Lf) (Nd (Vec int) T))
+
+(defn main [] : int
+  (let [v (vec-new)
+        w (vec-new)]
+    (vec-push! v (Nd (vec-of 2 3) (Lf)))
+    (match (vec-get v 0)
+      (Nd xs r) (do (vec-push! w xs) 0)
+      (Lf)      0)
+    (println (vec-len w)))
+  0)

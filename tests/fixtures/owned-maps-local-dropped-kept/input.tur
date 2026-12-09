@@ -1,0 +1,60 @@
+;; owned-containers-plan P5 (--enable=owned-containers): what the scope-exit
+;; drop of a MutableMap, Map or Set local leaves alone, and why.  Each shape
+;; is used after the function that built it returns, so a wrong drop would be
+;; a use-after-free under the leak-check gate; each leaks, as before.
+;;
+;; - returned, stored in a struct, captured by a lambda: the handle leaves;
+;; - read through map-hamt: the raw HAMT pointer is handed out;
+;; - a temporary version never bound to a name (the inner map-assoc below);
+;; - (since P7, a Map of closures is dropped with its closures: hamt.c counts
+;;   the entries holding each one -- `closure-values` below checks that its
+;;   read is still callable before the drop);
+;; - a closure taken out with mutmap-take!: the caller owns it, and nothing
+;;   frees it yet (as for vec-pop!).
+
+(defstruct Holder [m : (Map int int) tag : int])
+
+(defn returned [n : int] : (Map int int)
+  (let [m (map-assoc (:: (map-new) (Map int int)) 1 n)]
+    m))
+
+(defn stored [n : int] : Holder
+  (let [m (map-assoc (:: (map-new) (Map int int)) 1 n)]
+    (Holder m 7)))
+
+(defn captured [n : int] : (fn [int] int)
+  (let [m (map-assoc (:: (map-new) (Map int int)) 1 n)]
+    (fn [k : int] : int (map-get m k))))
+
+(defn raw [n : int] : int
+  (let [m (map-assoc (:: (map-new) (Map int int)) 1 n)
+        h (map-hamt m)]
+    (hamt/count h)))
+
+(defn temporary [n : int] : int
+  (let [m (map-assoc (map-assoc (:: (map-new) (Map int int)) 1 n) 2 n)]
+    (map-count m)))
+
+(defn closure-values [n : int] : int
+  (let [m (map-assoc (:: (map-new) (Map int (fn [int] int))) 1 (fn [x : int] : int (+ x n)))
+        f (map-get m 1)]
+    (f 10)))
+
+(defn taken [n : int] : (fn [int] int)
+  (let [m (:: (mutmap-new) (MutableMap int (fn [int] int)))]
+    (mutmap-set! m 1 1 (fn [x : int] : int (* x n)))
+    (mutmap-take! m 1 1)))
+
+(defn main [] : int
+  (let [r (returned 5)
+        h (stored 4)
+        c (captured 3)
+        t (taken 6)]
+    (println (map-get r 1))
+    (println (map-get (. h m) 1))
+    (println (c 1))
+    (println (raw 2))
+    (println (temporary 8))
+    (println (closure-values 1))
+    (println (t 7))
+    0))

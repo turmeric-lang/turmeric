@@ -1,0 +1,35 @@
+;; owned-containers-plan P7 S3: a global struct that owns the closures in it
+;; -- a closure field and a Vec of closures -- frees them while the program
+;; runs (a `set!` frees what it replaces, `vec-set!` the closure it
+;; overwrites).  So once it is reassigned, a closure in it can only be
+;; called in place, `((. app on-tick) x)` / `((vec-get (. app handlers) i) x)`.
+;; Each use below is refused at its own place:
+;;
+;;   main       -- binds the closure field, and a closure element, with `let`
+;;   main       -- hands the closure field to a function
+;;   keep       -- lent by reference, but keeps the closure field
+;;   swap-in    -- stores into the closure field (the one there would leak)
+;;   borrow     -- a new value whose closure field another global owns
+
+(defstruct App [on-tick : (fn [int] int) handlers : (Vec (fn [int] int)) ticks : int])
+
+(def ^mut app : App (App (fn [x : int] : int (+ x 1)) (vec-new) 0))
+(def ^mut hook : (fn [int] int) (fn [x : int] : int x))
+(def ^mut saved : (Vec (fn [int] int)) (vec-new))
+
+(defn apply-it [f : (fn [int] int) x : int] : int (f x))
+(defn keep [s : &App] : nil (vec-push! saved (. @s on-tick)))
+(defn swap-in [] : nil (set! (.on-tick app) (fn [x : int] : int x)))
+(defn borrow [] : nil (set! app (App hook (. app handlers) 1)))
+
+(defn main [] : int
+  (vec-push! (. app handlers) (fn [x : int] : int (* x 2)))
+  (let [f (. app on-tick)]
+    (println (f 1)))
+  (let [g (vec-get (. app handlers) 0)]
+    (println (g 1)))
+  (println (apply-it (. app on-tick) 2))
+  (keep (& app))
+  (swap-in)
+  (borrow)
+  0)

@@ -1,0 +1,23 @@
+;; owned-containers: an element read out of a container built right there --
+;; `(run-box (vec-get (vec-of (mk 7)) 0))` -- handed to a reader.  The
+;; element is copied out by value but whatever it owns (a closure, a
+;; container) is still the container's, so the container must outlive the
+;; read: it used to be freed as soon as vec-get returned, and run-box then
+;; called a freed closure.  Nothing else can reach a container that no one
+;; names, so the read is not refused (TUR-E0720) for the reader calling a
+;; function value either -- on either engine.
+(load "stdlib/vec.tur")
+(defstruct S [xs : (Vec int) n : int])
+(defstruct C [f : (fn [int] int) n : int])
+(defdata Box (B (fn [int] int)) (E))
+(defn run-box [^borrow x : Box] : int (match x (B h) (h 1) (E) 0))
+(defn mk [k : int] : Box (B (fn [x : int] : int (+ x k))))
+(defn slen [^borrow s : S] : int (vec-len (.xs s)))
+(defn crun [^borrow c : C] : int ((.f c) 2))
+(defn main [] : int
+  (println (run-box (vec-get (vec-of (mk 7)) 0)))
+  (println (slen (vec-get (vec-of (S (vec-of 1 2 3) 1)) 0)))
+  (println (crun (vec-get (vec-of (C (fn [x : int] : int (* x 21)) 1)) 0)))
+  (println (vec-len (vec-of (mk 1) (mk 2))))
+  (println (match (vec-get (vec-of (mk 8)) 0) (B h) (h 1) (E) 0))
+  0)

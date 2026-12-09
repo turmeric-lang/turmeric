@@ -1,0 +1,87 @@
+;; owned-containers-plan P7: a container whose elements are a defdata whose
+;; constructors hold a container AND a closure -- `(Both (Vec int) (fn [int]
+;; int))` -- owns them.  The element is the constructor's node; the glue
+;; drops the live constructor's closure, then walks the node to free its
+;; container and the node itself.  Locals, globals (Vec, MutableMap, Map,
+;; ^thread-local), takes and a local of the sum are all freed.
+(defdata M (Both (Vec int) (fn [int] int)) (No))
+
+(defn inc1 [x : int] : int (+ x 1))
+
+(defn mk [k : int] : M
+  (Both (vec-of 1 2 k) (fn [x : int] : int (+ x k))))
+
+(defn use1 [m : M] : int
+  (match m (Both xs f) (f (vec-len xs)) (No) -1))
+
+(def ^mut gv : (Vec M) (vec-new))
+(def ^mut gm : (MutableMap int M) (mutmap-new))
+(def ^mut gp : (Map int M) (map-new))
+(def ^thread-local ^mut tv : (Vec M) (vec-new))
+
+(defn local-vec [k : int] : int
+  (let [v : (Vec M) (vec-new)]
+    (vec-push! v (Both (vec-of 1 2) (fn [x : int] : int (+ x k))))
+    (vec-push! v (mk 5))
+    (vec-push! v (No))
+    (vec-set! v 1 (Both (vec-of 7) inc1))
+    (+ (use1 (vec-get v 0)) (use1 (vec-get v 1)) (vec-len v))))
+
+(defn global-vec [] : int
+  (vec-push! gv (mk 1))
+  (vec-push! gv (mk 2))
+  (vec-set! gv 0 (mk 7))
+  (let [a (match (vec-get gv 0) (Both xs f) (f (vec-len xs)) (No) -1)]
+    (vec-drop-last! gv)
+    (set! gv (vec-of (mk 3) (No)))
+    (+ a (match (vec-get gv 0) (Both xs f) (f (vec-len xs)) (No) -1))))
+
+(defn global-mutmap [k : int] : int
+  (mutmap-set! gm 1 1 (Both (vec-of 1 2 3) (fn [x : int] : int (* x k))))
+  (mutmap-set! gm 2 2 (mk 9))
+  (mutmap-set! gm 1 1 (mk 3))
+  (let [r (match (mutmap-get gm 1 1) (Both xs f) (f (vec-len xs)) (No) -1)]
+    (set! gm (mutmap-new))
+    r))
+
+(defn global-map [k : int] : int
+  (set! gp (map-assoc gp 1 (Both (vec-of 1 2 3) (fn [x : int] : int (* x k)))))
+  (set! gp (map-assoc gp 2 (mk 9)))
+  (set! gp (map-assoc gp 2 (mk 5)))
+  (let [r (match (map-get gp 1) (Both xs f) (f (vec-len xs)) (No) -1)]
+    (set! gp (map-new))
+    r))
+
+(defn takes [] : int
+  (vec-push! gv (mk 4))
+  (vec-push! gv (mk 5))
+  (vec-push! gv (mk 6))
+  (let [a (match (vec-pop! gv) (Both xs f) (f (vec-len xs)) (No) -1)
+        b (match (vec-remove! gv 0) (Both xs f) (f (vec-len xs)) (No) -1)
+        c (match (vec-replace! gv 0 (mk 8)) (Both xs f) (f 0) (No) -1)]
+    (mutmap-set! gm 1 1 (mk 5))
+    (let [d (match (mutmap-take! gm 1 1) (Both xs f) (f 0) (No) -1)
+          m (vec-pop! gv)]
+      (+ a b c d (use1 m)))))
+
+(defn thread-local-vec [] : int
+  (vec-push! tv (mk 1))
+  (let [r (match (vec-get tv 0) (Both xs f) (f (vec-len xs)) (No) -1)]
+    (set! tv (vec-of (mk 2)))
+    r))
+
+(defn sum-local [k : int] : int
+  (let [m (mk k)]
+    (+ (match m (Both xs f) (f (vec-len xs)) (No) -1)
+       (match (mk 2) (Both xs f) (f (vec-len xs)) (No) -1))))
+
+(defn main [] : int
+  (println (local-vec 10))
+  (println (global-vec))
+  (println (global-mutmap 4))
+  (println (global-map 4))
+  (println (takes))
+  (println (thread-local-vec))
+  (println (sum-local 1))
+  (println (vec-len gv))
+  0)

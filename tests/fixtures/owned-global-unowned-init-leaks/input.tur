@@ -1,0 +1,27 @@
+;; owned-containers-plan P7 (--enable=owned-containers): a global owns what
+;; its initial value holds only when nothing else holds it.  Started from
+;; another global's option, `g` is no place: a `set!` of it frees nothing of
+;; the value it replaces, which leaks (2026-12-05; it was refused,
+;; TUR-E0722), so the box `q` still reads stays.  Had `q` been reassigned
+;; too, `g`'s initial value would be refused instead (TUR-E0720: `q` frees
+;; its box).  (A struct or an `(Option Pos)` global with no container in it
+;; is no place either: owned-global-shared-option-leaks.)  No leak check:
+;; the replaced values leak by design.
+
+(defstruct Pos [x : int y : int])
+(defstruct S [items : (Vec int) sel : (Option Pos) n : int])
+(def ^mut q : (Option Pos) (Some (Pos 1 2)))
+(def ^mut g : S (S (vec-new) q 0))
+
+(defn main [] : int
+  (set! g (S (vec-new) None 1))
+  (println (match q
+             (Some p) (.x p)
+             (None) -1))
+  (let [v (vec-of 5 6)]
+    (set! g (S v (Some (Pos 3 4)) 2)))
+  (println (vec-len (.items g)))
+  (println (match (.sel g)
+             (Some p) (.y p)
+             (None) -1))
+  0)

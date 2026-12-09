@@ -1,0 +1,54 @@
+;; fn-value-through-if-or-match-loses-its-representation, one live arm: a
+;; closure taken out of a constructor's `(fn ...)` field by a `match` with a
+;; single arm, `(match p (Hd _ h) h)`, is the field's fat box -- but the match
+;; was typed like the field, a bare `(fn ...)`, so a let bound to it called the
+;; box as a code pointer and jumped into the heap (a SEGV on both the compiled
+;; and the interpreted engine).  A match with two arms already joined to the
+;; boxed type; one arm is now re-typed the same way, as a `do` or `let` tail is.
+;; The shapes that keep the binder -- stored in a global, the holder returned
+;; or stored whole -- keep the caller's closure, and every call still lands.
+(defdata Hold (Hd int (fn [int] int)))
+(def ^mut keep : (Option (fn [int] int)) (None))
+(def ^mut hkeep : (Option Hold) (None))
+
+;; the one-arm match, let-bound and called; and the same value stored away
+(defn one-arm [f : (fn [int] int)] : int
+  (let [p (Hd 3 f)
+        g (match p (Hd _ h) h)]
+    (g 1)))
+(defn one-arm-kept [f : (fn [int] int)] : int
+  (let [p (Hd 3 f)
+        g (match p (Hd _ h) h)]
+    (let [r (g 2)]
+      (set! keep (Some g))
+      r)))
+;; the binder stored, the holder returned, the holder stored whole, and the
+;; binder called through a lambda
+(defn binder-kept [f : (fn [int] int)] : int
+  (let [p (Hd 3 f)]
+    (match p (Hd n h) (do (set! keep (Some h)) n))))
+(defn holder-returned [f : (fn [int] int)] : Hold
+  (let [p (Hd 3 f)]
+    (match p (Hd n h) (h n))
+    p))
+(defn holder-kept [f : (fn [int] int)] : int
+  (let [p (Hd 3 f)]
+    (match p q (do (set! hkeep (Some q)) 1))))
+(defn via-lambda [f : (fn [int] int)] : int
+  (let [p (Hd 3 f)]
+    (match p (Hd n h) ((fn [x : int] : int (h x)) n))))
+
+(defn run [i : int acc : int] : int
+  (if (= i 5)
+    acc
+    (let [k  i
+          cl (fn [x : int] : int (+ x k))]
+      (run (+ i 1) (+ acc (one-arm cl) (one-arm-kept cl) (binder-kept cl)
+                      (match (holder-returned cl) (Hd n h) (h n))
+                      (holder-kept cl) (via-lambda cl))))))
+
+(defn main [] : int
+  (println (run 0 0))
+  (println (match keep (Some h) (h 100) (None) 0))
+  (println (match hkeep (Some (Hd n h)) (h n) (None) 0))
+  0)

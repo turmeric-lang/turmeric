@@ -1,0 +1,56 @@
+;; owned-containers P7: a callee defined AFTER its caller still lends what
+;; it only reads.  Its lend facts are inferred from its body, so under the
+;; flag a function with an owning parameter (a container, a struct or sum
+;; that reaches one) is elaborated before the callers above it.  Before,
+;; the caller saw only the forward declaration: a local it only lent was
+;; taken for moved and nobody freed it, and a struct global it only read
+;; was moved out of (TUR-E0005 at the next use).
+
+(defstruct State [ticks : int items : (Vec int)])
+
+(def gstate : State (State 3 (vec-of 1 2 3)))
+(def ^mut gv : (Vec int) (vec-of 1 2 3))
+(def ^mut gs : State (State 1 (vec-of 1)))
+
+;; A Vec local handed to a later reader: freed here.
+(defn vec-local [k : int] : int
+  (let [v (vec-of 1 2 k)]
+    (rd v)))
+
+;; A persistent Map local.
+(defn map-local [k : int] : int
+  (let [m (map-assoc (map-assoc (map-new) k 3) (+ k 1) 4)]
+    (count-of m)))
+
+;; A struct local.
+(defn struct-local [k : int] : int
+  (let [s (State k (vec-of 1 2 3))]
+    (show s)))
+
+;; A function that returns an element read, defined later: a read.
+(defn read-local [k : int] : int
+  (let [v (vec-of k 2)
+        x (first-of v)]
+    (+ x (vec-len v))))
+
+;; A struct global lent twice, and places reassigned between reads.
+(defn globals [] : int
+  (let [a (show gstate)
+        b (vec-len (. gstate items))
+        c (rd gv)]
+    (set! gv (vec-of 4))
+    (set! gs (State 2 (vec-of 5 6)))
+    (+ a b c (rd gv) (show gs))))
+
+(defn main [] : int
+  (println (vec-local 4))
+  (println (map-local 4))
+  (println (struct-local 4))
+  (println (read-local 4))
+  (println (globals))
+  0)
+
+(defn rd [v : (Vec int)] : int (vec-len v))
+(defn count-of [m : (Map int int)] : int (map-count m))
+(defn show [s : State] : int (+ (. s ticks) (vec-len (. s items))))
+(defn first-of [v : (Vec int)] : int (vec-get v 0))

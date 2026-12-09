@@ -1,0 +1,23 @@
+;; owned-containers-plan P7: a lend to a function whose facts wait on a
+;; cycle is checked once they are final.  `keepit` calls `helper`, defined
+;; after it, so its facts are not final when `helper`'s element read is
+;; checked; they say it keeps the read's container -- still refused.
+
+(defdata Ex (Lit int) (Sum (Vec Ex)))
+
+(defn keepit [^borrow e : Ex out : (Vec (Vec Ex))] : int
+  (match e
+    (Lit n)  (helper n out)
+    (Sum xs) (do (vec-push! out xs) 0)))
+
+(defn helper [n : int out : (Vec (Vec Ex))] : int
+  (if (= n 0)
+    0
+    (let [v (vec-of (Sum (vec-of (Lit 2))))]
+      (keepit (vec-get v 0) out))))
+
+(defn main [] : int
+  (let [o (vec-new)]
+    (println (helper 1 o))
+    (println (vec-len o))
+    0))

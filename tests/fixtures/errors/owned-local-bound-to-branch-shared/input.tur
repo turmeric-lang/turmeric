@@ -1,0 +1,37 @@
+;; owned-containers: a local bound to an `if` / `match` whose value may be
+;; a parameter's or a global's is that holder's still.  Moved into an owner,
+;; the owner would free what the caller (or the global) keeps -- a use after
+;; free before local-bound-to-branch-moved-uaf.  A local the branch may have
+;; picked moves with it: reading it after is TUR-E0005.
+(def g : (Vec int) (vec-of 9 9))
+
+;; a parameter on one branch
+(defn keep-or-fresh [n : int keep : (Vec int)] : int
+  (let [out : (Vec (Vec int)) (vec-new)
+        o                     (if (> n 0) (vec-of n) keep)]
+    (vec-push! out o)
+    (vec-len out)))
+
+;; a global's value on one arm
+(defn global-or-fresh [n : int] : int
+  (let [out : (Vec (Vec int)) (vec-new)
+        o                     (match n 0 g _ (vec-of n))]
+    (vec-push! out o)
+    (vec-len out)))
+
+;; a local the branch may have picked, read after the move
+(defn local-read-after [n : int] : int
+  (let [a (vec-of 1 2)]
+    (let [out : (Vec (Vec int)) (vec-new)
+          o                     (if (> n 0) a (vec-of 3))]
+      (vec-push! out o)
+      (vec-len out))
+    (vec-len a)))
+
+(defn main [] : int
+  (let [k (vec-of 5)]
+    (println (keep-or-fresh -3 k))
+    (println (vec-len k)))
+  (println (global-or-fresh 0))
+  (println (local-read-after 3))
+  0)

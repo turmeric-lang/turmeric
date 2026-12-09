@@ -1,0 +1,28 @@
+;; A ^mut container local, and a ^mut struct of containers, lent to a
+;; callee as `&mut` are still the caller's: the callee writes through the
+;; borrow and the caller drops them at scope exit (borrow-mut-lent-container-leaks).
+(defstruct Inv [items : (Vec int) log : (Vec int)])
+
+(defn add! [inv : &mut Inv x : int] : int
+  (do (vec-push! (.items inv) x)
+      (vec-push! (.log inv) 1)
+      (vec-len (.items inv))))
+
+(defn cnt [inv : &Inv] : int
+  (vec-len (.items inv)))
+
+(defn push4! [v : &mut (Vec int)] : int
+  (do (vec-push! @v 4)
+      (vec-len @v)))
+
+(defn main [] : int
+  (let [^mut inv (Inv (vec-of 1) (vec-new))
+        ^mut v   (vec-of 1 2)]
+    (println (add! &mut inv 5))   ; 2
+    (println (add! &mut inv 6))   ; 3
+    (println (cnt &inv))          ; 3
+    (println (vec-len (.log inv))) ; 2
+    (println (push4! &mut v))     ; 3
+    (println (push4! &mut v))     ; 4
+    (println (vec-get v 3))       ; 4
+    0))

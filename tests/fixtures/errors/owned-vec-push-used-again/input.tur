@@ -1,0 +1,11 @@
+;; owned-containers-plan R1 (--enable=owned-containers): a push moves a
+;; let-bound closure into the container, so using it afterwards is a
+;; use-after-move (TUR-E0005).
+
+(defn main [] : int
+  (let [k 5
+        v : (Vec (fn [int] int)) (vec-new)
+        f (fn [x : int] : int (+ x k))]
+    (vec-push! v f)
+    (println (f 1)))
+  0)

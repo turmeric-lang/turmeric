@@ -1,0 +1,43 @@
+;; A factory's fresh closure bound by a `let` in a function that performs:
+;; the caller is CPS-colored, so its `let` has no scope exit, and the env is
+;; reaped at the outermost DK entry's exit -- after every resume, so a
+;; `perform` between the binding and the call is not an escape.  Before, the
+;; escape walk read the `perform` as one and the env leaked, 24 B a call.
+(defeffect Log [msg : cstr] : int)
+(defstruct Pt [x : int y : int])
+
+(defn make-shift [p : int] : (fn [int] int)
+  (fn [x : int] : int (+ x p)))
+
+(defn make-pt-shift [p : Pt] : (fn [int] int)
+  (fn [x : int] : int (+ x (. p x))))
+
+;; One perform between the binding and the call.
+(defn work [n : int] : int
+  (let [f (make-shift n)]
+    (perform (Log "work"))
+    (f 10)))
+
+;; A struct capture, the call before and after the perform.
+(defn work-pt [n : int] : int
+  (let [f (make-pt-shift (Pt n 2))
+        a (f 1)]
+    (perform (Log "work-pt"))
+    (+ a (f 100))))
+
+;; In a loop: every turn binds a fresh closure.
+(defn sum-loop [i : int acc : int] : int
+  (if (= i 0)
+    acc
+    (let [f (make-shift i)]
+      (perform (Log "turn"))
+      (sum-loop (- i 1) (+ acc (f 0))))))
+
+(defn main [] : int
+  (println (handle (work 5)
+             (Log [m] k) (do (println m) (resume k 0))))
+  (println (handle (work-pt 7)
+             (Log [m] k) (do (println m) (resume k 0))))
+  (println (handle (sum-loop 3 0)
+             (Log [m] k) (do (println m) (resume k 0))))
+  0)

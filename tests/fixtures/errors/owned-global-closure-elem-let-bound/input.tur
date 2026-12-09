@@ -1,0 +1,19 @@
+;; owned-containers-plan P7, R2: a global Vec of closures that is reassigned
+;; frees its closures with it, so a closure read out of it cannot be kept in
+;; a `let` of the program's own -- a `set!` made while the local is alive
+;; would free it under the local.  Call it in place instead:
+;; `((vec-get handlers 0) x)`, which is counted while it runs.
+
+(def ^mut handlers : (Vec (fn [int] int)) (vec-new))
+
+(defn first-handler [x : int] : int
+  (let [h (vec-get handlers 0)]
+    (h x)))
+
+(defn refill [] : nil
+  (set! handlers (vec-of (fn [x : int] : int (* x 2)))))
+
+(defn main [] : int
+  (refill)
+  (println (first-handler 4))
+  0)

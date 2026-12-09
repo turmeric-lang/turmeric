@@ -1,0 +1,66 @@
+;; owned-containers P5: a function whose value is a call of another builder
+;; -- `(range n)` is `(range-into (vec-new) 0 n)`, which recurses on its
+;; accumulator and hands it back -- returns a fresh container, so a caller
+;; that only reads it frees it after the call.  Two inference gaps hid it:
+;; the builder's own recursive call was never taken for a parameter it
+;; hands back, and the function checked last was taken for the one being
+;; inferred, so a call of it looked like a self-call.
+(defn range-into [acc : (Vec int) i : int n : int] : (Vec int)
+  (if (< i n)
+    (do (vec-push! acc i) (range-into acc (+ i 1) n))
+    acc))
+
+(defn range [n : int] : (Vec int) (range-into (vec-new) 0 n))
+
+(defn evens [v : (Vec int)] : (Vec int)
+  (let [out (vec-new)
+        ^mut i 0]
+    (while (< i (vec-len v))
+      (let [x (vec-get v i)]
+        (when (= 0 (mod x 2)) (vec-push! out x)))
+      (set! i (+ i 1)))
+    out))
+
+(defn sum [v : (Vec int)] : int
+  (let [^mut i 0 ^mut acc 0]
+    (while (< i (vec-len v))
+      (set! acc (+ acc (vec-get v i)))
+      (set! i (+ i 1)))
+    acc))
+
+(defn apply-all [fs : (Vec (fn [int] int)) x : int] : int
+  (let [^mut i 0 ^mut acc x]
+    (while (< i (vec-len fs))
+      (set! acc ((vec-get fs i) acc))
+      (set! i (+ i 1)))
+    acc))
+
+(defn make-pipeline [k : int] : (Vec (fn [int] int))
+  (let [fs (vec-new)]
+    (vec-push! fs (fn [x : int] : int (+ x k)))
+    (vec-push! fs (fn [x : int] : int (* x 2)))
+    fs))
+
+(defn index-words [ws : (Vec cstr)] : (MutableMap cstr int)
+  (let [m (:: (mutmap-new) (MutableMap cstr int))
+        ^mut i 0]
+    (while (< i (vec-len ws))
+      (mutmap-set! m (hash (vec-get ws i)) (vec-get ws i) i)
+      (set! i (+ i 1)))
+    m))
+
+(defn main [] : int
+  (println (sum (range 10)))
+  (println (sum (evens (range 10))))
+  (let [r (range 7)
+        e (evens r)]
+    (println (+ (vec-len r) (vec-len e))))
+  (println (apply-all (make-pipeline 3) 4))
+  (let [p (make-pipeline 10)]
+    (println (apply-all p 1))
+    (println (apply-all p 2)))
+  (let [ws (vec-of "a" "bb" "ccc")
+        ix (index-words ws)]
+    (println (mutmap-len ix)))
+  (println (mutmap-len (index-words (vec-of "x" "y"))))
+  0)

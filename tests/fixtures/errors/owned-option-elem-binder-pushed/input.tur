@@ -1,0 +1,8 @@
+;; A match binder of an (Option (Vec int)) element read is a view of the
+;; element; pushing it elsewhere would keep it past its owner.
+(defn main [] : int
+  (let [v (vec-new) w (vec-new)]
+    (vec-push! v (Some (vec-of 2)))
+    (match (vec-get v 0) (Some ys) (vec-push! w ys) (None) nil)
+    (println (vec-len w)))
+  0)

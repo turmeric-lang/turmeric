@@ -1,0 +1,15 @@
+;; A local bound to a struct field that owns nothing (a Pos of ints) is a copy:
+;; pushing it into a Vec is not an R1 alias of the struct (no TUR-E0719).
+(defstruct Pos [x : int y : int])
+(defstruct Ent [id : int pos : Pos hist : (Vec Pos)])
+(defn mk-ent [id : int] : Ent (Ent id (Pos id 0) (vec-new)))
+(defn a [] : int (let [e (mk-ent 1) h (vec-new)] (vec-push! h (.pos e)) (vec-len h)))
+(defn b [] : int (let [e (mk-ent 1) p (.pos e) h (vec-new)] (vec-push! h p) (vec-len h)))
+(defn c [e : Ent] : int (let [p (.pos e) h (vec-new)] (vec-push! h p) (vec-len h)))
+(defn d [e : Ent] : int (let [h (.hist e)] (vec-push! h (.pos e)) (vec-len h)))
+(defn main [] : int
+  (println (a))
+  (println (b))
+  (println (c (mk-ent 2)))
+  (println (d (mk-ent 2)))
+  0)

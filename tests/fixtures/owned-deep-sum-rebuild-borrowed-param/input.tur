@@ -1,0 +1,39 @@
+;; owned-containers P5/P7: a borrowed list handed to a rebuild function
+;; (`app`) whose value is only read -- `(sum (app l (Nil)))`.  The callee
+;; frees the nodes it takes apart only where every caller hands it a list
+;; it owns, which a borrowed parameter is not, and the new list it builds
+;; over the borrowed one's containers is not fresh, so nothing frees it:
+;; the borrowed list stays its owner's, and the new nodes leak
+;; (known-leak).  So a `^mut` global may be lent to such a function (it was
+;; a false TUR-E0720), and a local lent to it is still dropped after.
+(defdata L (Nil) (Cons (Vec int) L))
+
+(defn mk [n : int] : L
+  (if (= n 0) (Nil) (Cons (vec-of n) (mk (- n 1)))))
+
+(defn sum [^borrow l : L] : int
+  (match l
+    (Nil) 0
+    (Cons v r) (+ (vec-get v 0) (sum r))))
+
+(defn app [a : L b : L] : L
+  (match a
+    (Nil) b
+    (Cons v r) (Cons v (app r b))))
+
+;; reads the list through a copy `app` builds over it
+(defn total-of [^borrow l : L] : int
+  (sum (app l (Nil))))
+
+(def ^mut g : L (Nil))
+
+(defn main [] : int
+  (set! g (mk 2))
+  (set! g (app g (mk 1)))
+  (println (total-of g))                             ; 2 + 1 + 1 = 4
+  (println (sum g))                                  ; 4
+  (let [t (mk 3)]
+    (println (total-of t))                           ; 6
+    (println (sum t)))                               ; 6
+  (println (total-of (mk 2)))                        ; 3
+  0)

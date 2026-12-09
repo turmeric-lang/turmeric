@@ -1,0 +1,147 @@
+;; owned-containers: a container local the `let` hands on as its value --
+;; `out`, `(Ok out)` -- with early `return`s that leave without it.  Each such
+;; `return` drops the local as it leaves (after computing its value); the
+;; handing paths give it to the caller, which drops what it gets back.
+
+;; Digits, or the index of the first non-digit.
+(defn parse-digits [s : (Vec int)] : (Result (Vec int) int)
+  (let [out    (vec-new)
+        ^mut i 0]
+    (while (< i (vec-len s))
+      (let [c (vec-get s i)]
+        (when (or (< c 48) (> c 57)) (return (Err i)))
+        (vec-push! out (- c 48)))
+      (set! i (+ i 1)))
+    (Ok out)))
+
+;; The container itself, a fresh one on the early path.
+(defn guarded [bad : int] : (Vec int)
+  (let [out (vec-new)]
+    (vec-push! out 1)
+    (when (= bad 1) (return (vec-new)))
+    (vec-push! out 2)
+    out))
+
+;; The early value reads the local before it is dropped.
+(defn sized [n : int] : (Result (Vec int) int)
+  (let [out    (vec-new)
+        ^mut i 0]
+    (while (< i n)
+      (vec-push! out i)
+      (when (> (vec-len out) 3) (return (Err (vec-len out))))
+      (set! i (+ i 1)))
+    (Ok out)))
+
+;; One early return hands it on, another does not; an inner `let` shadows
+;; the name.
+(defn pick [n : int] : (Option (Vec int))
+  (let [out (vec-new)]
+    (vec-push! out n)
+    (when (= n 0) (return (Some out)))
+    (let [out 5]
+      (when (= n out) (return (None))))
+    (when (< n 0) (return (None)))
+    (Some out)))
+
+;; Closures it owns are dropped with it.
+(defn adders [n : int] : (Option (Vec (fn [int] int)))
+  (let [out (vec-new)]
+    (vec-push! out (fn [x : int] : int (+ x n)))
+    (when (> n 5) (return (None)))
+    (vec-push! out (fn [x : int] : int (* x n)))
+    (Some out)))
+
+;; A MutableMap.
+(defn index [xs : (Vec int)] : (Option (MutableMap int int))
+  (let [m      (mutmap-new)
+        ^mut i 0]
+    (while (< i (vec-len xs))
+      (let [x (vec-get xs i)]
+        (when (mutmap-has? m (hash x) x) (return (None)))
+        (mutmap-set! m (hash x) x i))
+      (set! i (+ i 1)))
+    (Some m)))
+
+;; A `?` in the body leaves the same way.
+(defn digit [c : int] : (Result int int)
+  (if (or (< c 48) (> c 57)) (Err c) (Ok (- c 48))))
+
+(defn parse-all [xs : (Vec int)] : (Result (Vec int) int)
+  (let [out    (vec-new)
+        ^mut i 0]
+    (while (< i (vec-len xs))
+      (vec-push! out (? (digit (vec-get xs i))))
+      (set! i (+ i 1)))
+    (Ok out)))
+
+;; A `^mut` local reassigned a fresh container on the way: each `set!` frees
+;; what it replaces, and an early `return` drops the one left.
+(defn grow [n : int] : (Result (Vec int) int)
+  (let [^mut out (vec-new)
+        ^mut i   0]
+    (while (< i n)
+      (when (= (mod i 3) 2) (set! out (vec-of i)))
+      (vec-push! out i)
+      (when (> (vec-len out) 2) (return (Err (vec-len out))))
+      (set! i (+ i 1)))
+    (Ok out)))
+
+(defn build [n : int] : (Option (Vec int))
+  (let [^mut out (vec-new)]
+    (when (< n 0) (return (None)))
+    (when (> n 5) (set! out (vec-of n n)))
+    (vec-push! out n)
+    (Some out)))
+
+;; Two locals handed on together in a struct, both dropped by the early
+;; `return`; the caller passes a fresh argument and frees the `Ok` struct's
+;; box along with its containers.
+(defstruct Index [words : (Vec int) pos : (MutableMap int int)])
+
+(defn build-index [xs : (Vec int)] : (Result Index int)
+  (let [ws     (vec-new)
+        ps     (mutmap-new)
+        ^mut i 0]
+    (while (< i (vec-len xs))
+      (let [x (vec-get xs i)]
+        (when (< x 0) (return (Err i)))
+        (when (not (mutmap-has? ps (hash x) x))
+          (mutmap-set! ps (hash x) x (vec-len ws))
+          (vec-push! ws x)))
+      (set! i (+ i 1)))
+    (Ok (Index ws ps))))
+
+(defn show-r [r : (Result (Vec int) int)] : int
+  (match r
+    (Ok v) (do (println (vec-len v)) 0)
+    (Err e) (do (println (- 0 e)) 0)))
+
+(defn main [] : int
+  (show-r (parse-digits (vec-of 49 50 51)))
+  (show-r (parse-digits (vec-of 49 65 51)))
+  (println (vec-len (guarded 1)))
+  (println (vec-len (guarded 0)))
+  (show-r (sized 2))
+  (show-r (sized 9))
+  (match (pick 0) (Some v) (println (vec-len v)) (None) (println -1))
+  (match (pick 5) (Some v) (println (vec-len v)) (None) (println -1))
+  (match (pick -3) (Some v) (println (vec-len v)) (None) (println -1))
+  (match (pick 7) (Some v) (println (vec-get v 0)) (None) (println -1))
+  (match (adders 2) (Some v) (println ((vec-get v 1) 10)) (None) (println -1))
+  (match (adders 9) (Some v) (println ((vec-get v 1) 10)) (None) (println -1))
+  (match (index (vec-of 4 5 6)) (Some m) (println (mutmap-get m (hash 6) 6)) (None) (println -1))
+  (match (index (vec-of 4 5 4)) (Some m) (println (mutmap-get m (hash 6) 6)) (None) (println -1))
+  (show-r (parse-all (vec-of 49 50)))
+  (show-r (parse-all (vec-of 49 65)))
+  (show-r (grow 1))
+  (show-r (grow 9))
+  (match (build -1) (Some v) (println (vec-len v)) (None) (println -1))
+  (match (build 2) (Some v) (println (vec-len v)) (None) (println -1))
+  (match (build 9) (Some v) (println (vec-get v 2)) (None) (println -1))
+  (match (build-index (vec-of 5 7 5 9))
+    (Ok ix) (println (vec-len (.words ix)))
+    (Err i) (println (- 0 i)))
+  (match (build-index (vec-of 5 -7 5 9))
+    (Ok ix) (println (vec-len (.words ix)))
+    (Err i) (println (- 0 i)))
+  0)

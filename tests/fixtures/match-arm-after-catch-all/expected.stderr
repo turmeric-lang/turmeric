@@ -1,0 +1,4 @@
+warning [TUR-W0046]: match arm never runs: the arm `_` before it matches every value (3 arms after it dropped)
+warning [TUR-W0046]: match arm never runs: the arm `other` before it matches every value (1 arm after it dropped)
+warning [TUR-W0046]: match arm never runs: the arm `None` before it matches every value (1 arm after it dropped)
+help: `None` in a pattern binds a variable named None; write `(None)` to match the constructor

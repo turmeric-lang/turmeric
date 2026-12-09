@@ -1,0 +1,72 @@
+;; owned-containers-plan R1: a sum local moved into an owner hands over
+;; what its constructor took.  `(let [xs (vec-of 1 2 3) o (Some xs)] ...)`
+;; built `o` over `xs`, so once `o` is pushed or `set!` into a place, the
+;; owner frees `xs` with it -- a later `(vec-len xs)` read freed memory.
+;; Each later use is TUR-E0005 now: a container, a closure, a container
+;; through a `let` alias of the sum, and a defn parameter (consumed, so its
+;; caller gives it up).  A sum built over a global's value is refused at
+;; the move (TUR-E0719): the global keeps it.
+(defdata D (A (Vec int)) (B))
+(defdata H (On (fn [int] int)) (Off))
+
+(def ^mut go : (Option (Vec int)) (None))
+(def ^mut gd : D (B))
+(def ^mut gh : H (Off))
+(def keep : (Vec int) (vec-of 7 8))
+
+(defn opt-global [] : int
+  (let [xs (vec-of 1 2 3)
+        o  (Some xs)]
+    (set! go o)
+    (set! go (None))
+    (vec-len xs)))
+
+(defn opt-elem [] : int
+  (let [v : (Vec (Option (Vec int))) (vec-new)
+        ys (vec-of 1 2 3)
+        o  (Some ys)]
+    (vec-push! v o)
+    (vec-set! v 0 (None))
+    (vec-len ys)))
+
+(defn data-alias [] : int
+  (let [v : (Vec D) (vec-new)
+        zs (vec-of 1 2 3)
+        o  (A zs)
+        p  o]
+    (vec-push! v p)
+    (vec-set! v 0 (B))
+    (vec-len zs)))
+
+(defn data-closure [n : int] : int
+  (let [f (fn [x : int] : int (+ x n))
+        o (On f)]
+    (set! gh o)
+    (set! gh (Off))
+    (f 1)))
+
+(defn put [v : (Vec (Option (Vec int))) ws : (Vec int)] : int
+  (let [o (Some ws)]
+    (vec-push! v o)
+    0))
+
+(defn param-caller [] : int
+  (let [v : (Vec (Option (Vec int))) (vec-new)
+        ws (vec-of 1 2 3)]
+    (put v ws)
+    (vec-len ws)))
+
+(defn from-global [] : int
+  (let [v : (Vec (Option (Vec int))) (vec-new)
+        o (Some keep)]
+    (vec-push! v o)
+    0))
+
+(defn main [] : int
+  (do (println (opt-global))
+      (println (opt-elem))
+      (println (data-alias))
+      (println (data-closure 1))
+      (println (param-caller))
+      (println (from-global))
+      0))

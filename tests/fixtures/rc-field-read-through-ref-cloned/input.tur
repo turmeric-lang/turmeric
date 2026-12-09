@@ -1,0 +1,35 @@
+;; rc-field-read-through-a-reference-uncounted: an rc handle read out of a
+;; struct through a reference, `(. @w count)`, holds no count of its own --
+;; the struct `w` points at keeps it.  Where it becomes an owner it takes one:
+;;
+;;   getc / use-c -- a function returning the read handed its caller a
+;;                   count nobody had taken: the caller's `let` released the
+;;                   struct's own, and the next call read freed memory (ASan
+;;                   heap-use-after-free)
+;;   wrap         -- a constructor storing it into a struct a `let` drops
+;;   whole        -- `@w` handed back whole takes a count of each handle
+;;
+;; Every count below is the struct's 1 plus the local owner's 1, and the
+;; struct's own count is back to 1 at the end.
+;;
+;; Leak-checked (ASan: no use-after-free).
+
+(defstruct ^move Blob [tag : int])
+(defstruct Hold [count : rc<Blob> n : int])
+
+(defn getc [w : &Hold] : rc<Blob> (. @w count))
+(defn use-c [w : &Hold] : int (let [x (getc w)] (rc/strong-count x)))
+(defn wrap [w : &Hold] : int (let [o (Hold (. @w count) 1)] (rc/strong-count (.count o))))
+(defn copy-out [w : &Hold] : Hold @w)
+(defn whole [w : &Hold] : int (let [o (copy-out w)] (rc/strong-count (.count o))))
+
+(defn main [] : int
+  (let [h (Hold (rc/of (make-struct Blob 7)) 0)]
+    (println (use-c (& h)))                 ; 2
+    (println (use-c (& h)))                 ; 2
+    (println (wrap (& h)))                  ; 2
+    (println (wrap (& h)))                  ; 2
+    (println (whole (& h)))                 ; 2
+    (println (whole (& h)))                 ; 2
+    (println (rc/strong-count (.count h)))) ; 1
+  0)

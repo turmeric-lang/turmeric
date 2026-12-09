@@ -220,18 +220,37 @@ static bool byval_fnfield_only_product(const Type *t) {
     if (type_is_heap_adt(*(Type *)t) || type_is_heap_struct(*(Type *)t)) return false;
     if (!type_is_byvalue_adt_product(*(Type *)t)) return false;
     const AdtDef *d = slot_agg_def(t);
-    if (!d || !d->needs_drop_glue || d->n_ctors != 1 || !d->ctors[0]) return false;
+    if (!d || !d->needs_drop_glue || d->n_ctors < 1) return false;
     if (d->n_type_params > 0 || type_has_unresolved_tyvar(t)) return false;
-    const CtorDef *c = d->ctors[0];
+    /* cps-byvalue-sum-of-closures-evicts: a by-value SUM of the same kind,
+     * `(defdata Box (B (fn [int] int)) (E))`, is the same bundle of words
+     * behind a tag.  Its owner is the `let` that binds it fresh (the reap of
+     * emit_sum_let_closure_reap here, the scope-exit drop on the direct path)
+     * or the match that takes a fresh one apart (fresh_scrut); every copy
+     * borrows.  `(Option (fn [int] int))` already crossed this way -- the
+     * generic Option def carries no glue of its own -- so a user sum of
+     * closures was refused only for being spelled without a type parameter. */
     bool any_fn = false;
-    for (uint32_t i = 0; i < c->n_fields; i++) {
-        const CtorField *f = &c->fields[i];
-        if (f->drop_inner_def) return false;
-        switch (f->kind) {
-            case TY_FN: any_fn = true; break;
-            case TY_RC: case TY_REF: case TY_LREF: case TY_WEAK: return false;
-            case TY_ANY: if (!d->is_copy) return false; break;
-            default: break;
+    for (uint32_t ci = 0; ci < d->n_ctors; ci++) {
+        const CtorDef *c = d->ctors[ci];
+        if (!c) return false;
+        for (uint32_t i = 0; i < c->n_fields; i++) {
+            const CtorField *f = &c->fields[i];
+            /* cps-recursive-sum-walk-in-performing-fn-refused: a by-value
+             * recursive sum's own spine, `(SCons :int :St)`, is the same kind
+             * of word -- the self field is a pointer to a heap node -- and its
+             * owner is the same: the `let` that binds it fresh (its scope-exit
+             * drop, drop_localowned_<T>) or the caller that passed it.  A
+             * parameter, a copy into a continuation env or a slot box borrows
+             * the head and never runs the spine's glue. */
+            if (f->drop_inner_def == d) { any_fn = true; continue; }
+            if (f->drop_inner_def) return false;
+            switch (f->kind) {
+                case TY_FN: any_fn = true; break;
+                case TY_RC: case TY_REF: case TY_LREF: case TY_WEAK: return false;
+                case TY_ANY: if (!d->is_copy) return false; break;
+                default: break;
+            }
         }
     }
     return any_fn;
@@ -614,6 +633,17 @@ static const char *binder_ctype_full(EmitCtx *ctx, TypeKind ty, const Type *t) {
  * The placeholder rides the slot as the nil word (0), so crossing it is sound;
  * without this a `(panic ...)`-terminated handler evicts the whole function
  * (e.g. `with-abort-panic` in effect-abort -> main + safe-divide off CPS). */
+/* cps-rc-param-in-performing-fn-refused: an `rc` parameter its function only
+ * reads (Binding.rc_param_lent) or borrows.  The caller owns the count and
+ * the callee releases nothing on either path, so the handle is a plain word
+ * here: it may cross the signature, a continuation env (by a shallow copy,
+ * as a `^borrow` capture does) and a call slot, and a multi-shot resume only
+ * reads it again. */
+static bool rc_lent_word(const Binding *b) {
+    return b && b->type.kind == TY_RC && b->is_param &&
+           (b->rc_param_lent || b->is_borrow);
+}
+
 static bool atom_ok(const CAtom *a) {
     switch (a->kind) {
         case CA_INT:  return slot_ty(a->ty) || a->ty == TY_UNKNOWN;  /* any <=64-bit int width */
@@ -635,6 +665,7 @@ static bool atom_ok(const CAtom *a) {
              * Gated: flag-off keeps the historical rejection byte-identical. */
             if (a->ty == TY_FN && !(a->var && a->var->is_poly_fn))
                 return true;
+            if (a->ty == TY_RC && rc_lent_word(a->var)) return true;
             return slot_ok_t(a->type, a->ty) || a->ty == TY_NIL || a->ty == TY_NEVER;
         case CA_CVAR:
             if (a->ty == TY_FN) return true;
@@ -1048,6 +1079,16 @@ static bool call_args_ok(const Binding *fn, const CAtom *args, uint32_t n,
             call_arg_ok(&args[i], false) &&
             cps_direct_param_takes_agg_raw(fn, i, &args[i], to_cps_entry))
             continue;
+        /* cps-rc-param-in-performing-fn-refused: an rc handle lent to a
+         * parameter the callee only reads -- the caller keeps the count, so
+         * the slot carries the bare word, as a `^borrow` argument. */
+        if ((args[i].kind == CA_VAR || args[i].kind == CA_CVAR) &&
+            args[i].ty == TY_RC && fn && !fn->closure_fn_binding) {
+            const FnDef *cfd = cps_fd_of_binding(fn);
+            if (!cfd && g_prog) cfd = fd_for_binding(g_prog, fn);
+            if (cfd && i < cfd->n_params && rc_lent_word(cfd->params[i]))
+                continue;
+        }
         if (!call_arg_ok(&args[i], cps_to_direct)) return false;
     }
     return true;
@@ -1722,7 +1763,7 @@ static void cap_add(CapSet *cs, const Binding *b, TypeKind ty, const Type *type)
      * the env by a shallow value copy with NO retain/drop: the shared handle is
      * never released by this function, so no double-free, and the refcount is
      * unchanged from the direct path (multi-shot reads stay read-only). */
-    bool borrowed = (b && b->is_borrow);
+    bool borrowed = (b && (b->is_borrow || rc_lent_word(b)));
     /* In a single-shot continuation any value -- including an owning one -- may
      * ride the env by a shallow value copy: the continuation runs at most once,
      * so a drop it performs on the captured value runs at most once (balanced).
@@ -1765,8 +1806,26 @@ static char *cap_fill_expr(const CapSet *caps, int i, const char *cn) {
 
 /* The C type of capture slot i: a fat closure is `tur_poly_fn_t`, everything
  * else its scalar / by-value-aggregate binder type. */
+static bool cps_atom_var_is_pbp_view(const EmitCtx *ctx, const Binding *b);
 static const char *cap_ctype(EmitCtx *ctx, const CapSet *caps, int i) {
     if (caps->e[i].polyfn) return "tur_poly_fn_t";
+    /* cps-recursive-sum-spine-never-dropped (found while closing it): a match
+     * binder that borrows a boxed recursive field (`rest` of `(SCons h rest)`,
+     * emit_pbp_push) is declared `const T *` by the direct dispatch, and every
+     * use the direct emitter renders of it -- `(total rest)` in the lifted
+     * continuation -- reads it as that pointer.  It rides the env as the
+     * pointer too: spelled as the aggregate, the fill assigned a pointer to a
+     * struct and the delegated call passed a struct to a `const T *`
+     * parameter (neither is C).  The pointee is the scrutinee's spine, which
+     * the scrutinee's owner keeps past every resume. */
+    if (caps->e[i].b && cps_atom_var_is_pbp_view(ctx, caps->e[i].b)) {
+        const char *bct = binder_ctype_full(ctx, caps->e[i].ty, caps->e[i].type);
+        if (bct && !strchr(bct, '*')) {
+            char s[256];
+            snprintf(s, sizeof s, "const %s *", bct);
+            return type_intern_cstr(s);
+        }
+    }
     /* B7: a by-reference mutable rides the env as its (typed) cell POINTER. */
     if (caps->e[i].b && is_byref_mut(caps->e[i].b)) return byref_cell_ptr_ctype(ctx, caps->e[i].b);
     /* E2c: a captureless-effectful fn-value param (a via_registry callee carried
@@ -4066,6 +4125,7 @@ static bool fn_sig_ok(const FnDef *fd) {
                             p->type.as.cont.flavor == CONT_ESCAPE);
         bool tyvar_word = erased_dc && p->type.kind == TY_TYVAR;
         if (!p->is_borrow && !fn_param_ok && !serial_k_ok && !tyvar_word
+            && !rc_lent_word(p)
             && !sig_slot_ok(&p->type, p->type.kind)
             && !fn_byval_agg_param_ok(fd, p)
             && !fn_carrier_param_ok(fd, p)) return false;
@@ -4829,8 +4889,19 @@ static bool binding_in_s(const Binding *b) {
      * into: in S, in its own unit. */
     return xmod_threads(b);
 }
+/* cps-recursive-sum-walk-in-performing-fn-refused: the function whose body
+ * the structural core check is walking.  Its own entry is registered only
+ * after the check, so a self call read back as cps->direct, and a by-value
+ * aggregate argument to it -- `(f o (- n 1))` with `o : (Option int)`, or
+ * `(len rest)` over a by-value sum -- was refused (call_arg_ok), evicting
+ * every performing function that recurses on such a value.  A self call is
+ * cps->cps whenever the function is in S, and the direct emitter's own call
+ * when it is not (the whole body leaves), so its aggregate argument always
+ * matches the callee's ABI.  Set only around term_core_ok. */
+static const Binding *g_core_self;
 static bool binding_cps_reachable(const Binding *b) {
     if (!b) return false;
+    if (g_core_self && b == g_core_self) return true;
     for (size_t i = 0; i < g_ents_n; i++)
         if (g_ents[i].bind == b) return g_ents[i].in_s || g_ents[i].mono_template;
     return xmod_threads(b);
@@ -4974,6 +5045,12 @@ static bool jbody_has_delim(const CTerm *t) {
     switch (t->kind) {
         case CT_HANDLE:   return true;
         case CT_RESET:    return true;
+        /* cps-join-before-native-loop-misses-kont: a native `while` helper is
+         * entered with the chain its exit runs -- `__kont`, or an escaping join
+         * framed over it when statements follow the loop.  A value-only frame
+         * has neither, so `(println (start))` before a loop of handles emitted
+         * a join that named an undeclared `__kont`. */
+        case CT_LOOP:     return true;
         case CT_LETVAL:   return jbody_has_delim(t->as.letval.body);
         case CT_LETPRIM:  return jbody_has_delim(t->as.letprim.body);
         case CT_LETCALL:  return jbody_has_delim(t->as.letcall.body);
@@ -7785,7 +7862,9 @@ static void ensure_S(const Expr *program) {
                 CTerm *t = cps_ir_translate_fn(&g_arena, (Expr *)program, fd);
                 uint32_t fresh_n = cps_ir_last_fresh_count();
                 g_cps_erased_base = fn_erased_base(fd);
+                g_core_self = fd->binding;
                 bool core_ok = !candidate || term_core_ok(t);
+                g_core_self = NULL;
                 g_cps_erased_base = false;
                 if (candidate && !core_ok) {
                     candidate = false;
@@ -9203,6 +9282,20 @@ static const Type *join_param_type(CE *ce, uint32_t id) {
 }
 
 /* Materialize an atom as a malloc'd C expression string. */
+/* cps-match-binder-view-passed-by-value: a match binder that borrows a wide
+ * boxed field (emit_expr.c's SR4 traversal profile, registered by
+ * emit_pbp_push) is spelled `const T *` -- the direct dispatch of a match on
+ * a by-value sum declares it so (match_dk_ok sends a sum of closures there,
+ * `(StCons v rest)` over logic.tur's Stream).  Every atom read of it is a
+ * read of the VALUE, `(*rest)`, as the direct emitter's own uses deref it; a
+ * parameter registered so is the direct twin's `const T *xs` and never a
+ * `__cps` atom (its entry takes the aggregate by value). */
+static bool cps_atom_var_is_pbp_view(const EmitCtx *ctx, const Binding *b) {
+    if (!ctx || !b || b->is_param) return false;
+    for (uint32_t i = 0; i < ctx->n_pbp_params; i++)
+        if (ctx->pbp_param_ptrs[i] == b) return true;
+    return false;
+}
 static char *atom_str(CE *ce, const CAtom *a) {
     switch (a->kind) {
         case CA_INT:  return atom_int_typed(a->i, a->ty);  /* real width -> matching *_C() suffix */
@@ -9215,6 +9308,15 @@ static char *atom_str(CE *ce, const CAtom *a) {
              * of its value derefs.  That happens inside atom_var -- the shared
              * value-position chokepoint -- so it applies to a delegated read in
              * the direct emitter too, not only to a CPS-IR atom. */
+            if (cps_atom_var_is_pbp_view(ce->ctx, a->var)) {
+                char *nm = atom_var(ce->ctx, a->var);
+                size_t n = strlen(nm) + 8;
+                char *out = (char *)malloc(n);
+                if (!out) { fprintf(stderr, "tur: oom\n"); abort(); }
+                snprintf(out, n, "(*%s)", nm);
+                free(nm);
+                return out;
+            }
             return atom_var(ce->ctx, a->var);
         case CA_CVAR: return strdup(a->cvar_name ? a->cvar_name : "0");
         default:      return strdup("0");
@@ -9395,17 +9497,115 @@ static void cps_site_clear(CE *ce, char *close) {
  * that only invokes the arm binder or a tag predicate).  Only a binder
  * declared as the by-value aggregate itself: a carrier word or a pointer
  * names storage this binder does not own -- as emit_letraw_fnfield_reap. */
+/* cps-recursive-sum-spine-never-dropped: the same `let` binding, of a by-value
+ * RECURSIVE sum the elaborator flagged `drops_local_owned` (confined to its
+ * scope, never moved; or `drops_local_owned_reaped`, the same with a `perform`
+ * in the scope no escape) and the ownership analysis says owns its spine -- the
+ * two questions the direct emitter asks before its scope-exit
+ * drop_localowned_<T>.  A CPS scope can end in a tail call, so the entry
+ * boundary's reap owns the spine instead: a copy of the value, in a block of
+ * its own (reap kind 5), dropped once every resume has run.  `ct` is the
+ * binder's C type, which must be the by-value aggregate itself.  A `^mut`
+ * local is left alone: a `set!` may replace the value the copy records. */
+static void emit_binding_spine_reap(CE *ce, Buf *out, const Binding *rb, const char *ct,
+                                    const char *bn) {
+    if (!rb || !(rb->drops_local_owned || rb->drops_local_owned_reaped) ||
+        rb->is_mut || rb->is_mut_cell ||
+        rb->type.kind != TY_ADT || !rb->type.as.adt_.def)
+        return;
+    if (!ct || strncmp(ct, "tur_adt_", 8) != 0 || strchr(ct, '*')) return;
+    char *mn = mangle_adt_name(rb->type.as.adt_.def->name);
+    bool same = strcmp(ct + 8, mn) == 0;
+    if (!same || !emit_own_binding_owned(ce->ctx, rb)) { free(mn); return; }
+    if (out) {
+        indent_buf(out, 4);
+        buf_printf(out, "TUR_REGION_NOTE_WORDS(&%s, sizeof(%s));\n", bn, ct);
+        indent_buf(out, 4);
+        buf_printf(out, "__dk_reap_spine(drop_localowned_tur_adt_%s, (const void *)&%s, sizeof(%s));\n",
+                   mn, bn, ct);
+    } else {
+        ce_line(ce, "TUR_REGION_NOTE_WORDS(&%s, sizeof(%s));", bn, ct);
+        ce_line(ce, "__dk_reap_spine(drop_localowned_tur_adt_%s, (const void *)&%s, sizeof(%s));",
+                mn, bn, ct);
+    }
+    free(mn);
+}
+static void emit_let_spine_reap(CE *ce, const Expr *let, uint32_t i, const char *ct,
+                                const char *bn) {
+    if (!let || (let->kind != EX_LET && let->kind != EX_LETREC) || i >= let->as.let_.n)
+        return;
+    emit_binding_spine_reap(ce, NULL, let->as.let_.bindings[i].binding, ct, bn);
+}
+
 static void emit_sum_let_closure_reap(CE *ce, const Expr *let, uint32_t i,
                                       CVar x, const char *bn) {
     if (!let || x.ty == TY_NIL || x.ty == TY_NEVER) return;
     const char *bct = binder_ctype_full(ce->ctx, x.ty, x.type);
     if (!bct || strncmp(bct, "tur_adt_", 8) != 0 || strchr(bct, '*')) return;
+    emit_let_spine_reap(ce, let, i, bct, bn);
     if (!emit_let_binding_sum_closure_freeable(ce->ctx, let, i)) return;
     emit_sum_closure_payload_reap(ce->ctx, ce->out, bn, let->as.let_.bindings[i].binding->type);
 }
 static void emit_letcall_sum_closure_reap(CE *ce, const CTerm *t, const char *bn) {
     emit_sum_let_closure_reap(ce, t->as.letcall.sum_let, t->as.letcall.sum_let_idx,
                               t->as.letcall.x, bn);
+}
+/* ...and a cps->direct tail call delivering to the join that binds the let's
+ * local (cps_ir's sum_let walk): the callee's by-value result, `tmp`, holds
+ * the closure the local's uses only invoke.  Each delivery is a new call. */
+static void emit_tailcall_sum_closure_reap(CE *ce, const CTerm *t, const char *drt,
+                                           const char *tmp) {
+    const Expr *let = t->as.tailcall.sum_let;
+    uint32_t i = t->as.tailcall.sum_let_idx;
+    if (!let || !drt || strncmp(drt, "tur_adt_", 8) != 0 || strchr(drt, '*')) return;
+    emit_let_spine_reap(ce, let, i, drt, tmp);
+    if (!emit_let_binding_sum_closure_freeable(ce->ctx, let, i)) return;
+    emit_sum_closure_payload_reap(ce->ctx, ce->out, tmp, let->as.let_.bindings[i].binding->type);
+}
+
+/* cps-recursive-sum-spine-never-dropped: a fresh recursive by-value sum
+ * handed straight to a named callee that neither keeps nor frees it --
+ * `(head0 (SCons 1 (SNil)))`, `(sum-ticks (build 3))` -- had no owner on the
+ * CPS path: the direct emitter frees such a lent temporary after the call
+ * (emit_call_arg_temp_is_lent_fresh_spine), but here the code after the call
+ * is a continuation.  Register it with the entry boundary's reap list where
+ * it is handed over instead (emit_call_arg_is_lent_fresh_spine_cps). */
+static void emit_lent_spine_frees(CE *ce, const Expr *call, const CAtom *args,
+                                  uint32_t n, bool direct) {
+    if (!call || call->kind != EX_CALL || n != call->as.call_.n_args) return;
+    for (uint32_t i = 0; i < n; i++) {
+        const CAtom *a = &args[i];
+        if (a->kind != CA_CVAR || !a->cvar_name) continue;
+        if (!emit_call_arg_is_lent_fresh_spine_cps(ce->ctx, call, i)) continue;
+        Type at = call->as.call_.args[i]->type;
+        const char *ct = binder_ctype_full(ce->ctx, a->ty, a->type);
+        if (!ct || strncmp(ct, "tur_adt_", 8) != 0 || strchr(ct, '*')) continue;
+        char *mn = mangle_adt_name(at.as.adt_.def->name);
+        if (strcmp(ct + 8, mn) == 0) {
+            if (direct) {
+                /* A direct callee performs nothing, and the predicate keeps
+                 * every perform out of the stretch between the value's build
+                 * and the call, so this runs once per value built. */
+                ce_line(ce, "drop_localowned_tur_adt_%s((void *)&%s);"
+                            "  /* lent temporary: nothing else owns it */",
+                        mn, a->cvar_name);
+            } else {
+                ce_line(ce, "TUR_REGION_NOTE_WORDS(&%s, sizeof(%s));", a->cvar_name, ct);
+                ce_line(ce, "__dk_reap_spine(drop_localowned_tur_adt_%s, (const void *)&%s, sizeof(%s));"
+                            "  /* lent temporary: reaped at the entry boundary */",
+                        mn, a->cvar_name, ct);
+            }
+        }
+        free(mn);
+    }
+}
+
+static void emit_tailcall_lent_spine_reaps(CE *ce, const CTerm *t) {
+    if (t->as.tailcall.via_registry || t->as.tailcall.via_fncps ||
+        t->as.tailcall.serial_resume)
+        return;
+    emit_lent_spine_frees(ce, t->as.tailcall.call_expr, t->as.tailcall.args,
+                          t->as.tailcall.n, false);
 }
 
 /* E2a lookup key for a `via_registry` callee.
@@ -10538,6 +10738,25 @@ static void cps_deferred_capture(CE *ce, const CTerm *t,
  * registered.  The leak this closes surfaced once that call stopped resolving,
  * by accident, to a spec another call in the unit had minted at the carrier
  * argument (typed/result-basic under tests/run-leak-check.sh). */
+/* An effect unit's constructor-operand hoist (elab_hoist_control_operands):
+ * `(let [__ctlhoist_N <call>] (Ctor ... __ctlhoist_N))`, lowered to a letraw
+ * per hoisted operand followed by the letraw that builds the constructor. */
+static bool cvar_is_ctl_hoist(const CVar *x) {
+    return x && x->bind && x->bind->name &&
+           strncmp(x->bind->name->name, "__ctlhoist_", 11) == 0;
+}
+
+/* The hoist's box is consumed in this same C function only when the chain
+ * from the hoist letraw to the constructor's letraw is letraws alone: a
+ * colored call or a `perform` between them splits the chain across a resume
+ * point, and a continuation resumed twice would bridge (and free) the box
+ * twice. */
+static bool hoist_consumed_inline(const CTerm *b) {
+    while (b && b->kind == CT_LETRAW && cvar_is_ctl_hoist(&b->as.letraw.x))
+        b = b->as.letraw.body;
+    return b && b->kind == CT_LETRAW;
+}
+
 static void cps_deferred_note_producer(CE *ce, const Expr *call, const char *ret_cty,
                                        uint32_t cvar_id, const Binding *bind) {
     if (!call || !ret_cty || strcmp(ret_cty, "int64_t") != 0) return;
@@ -10838,6 +11057,8 @@ static void emit_term_inner(CE *ce, const CTerm *t) {
             }
             cps_reset_landing_close(ce, rsl_lc);
             cps_site_clear(ce, site_lc);
+            emit_lent_spine_frees(ce, t->as.letcall.call_expr, t->as.letcall.args,
+                                  t->as.letcall.n, true);
             emit_letcall_sum_closure_reap(ce, t, bn);
             /* cps-byvalue-struct-with-closure-field: the struct-local twin --
              * a `let` local bound to a struct a plain function returned owns
@@ -10846,6 +11067,24 @@ static void emit_term_inner(CE *ce, const CTerm *t) {
              * statement sits in a continuation a multi-shot resume can run
              * again, and a callee may hand back a struct it was given. */
             emit_fnfield_reap(ce, NULL, t->as.letcall.x, bn, true);
+            /* An effect unit's hoisted constructor operand bound by a plain
+             * call (`__ctlhoist_N = ok(x)`): the call's fresh box is the
+             * constructor's to copy out and free, as emit_value marks the
+             * same call's temp on the direct path. */
+            if (!mclone_lc && !rr_lc && t->as.letcall.x.ty != TY_NIL &&
+                t->as.letcall.call_expr && cvar_is_ctl_hoist(&t->as.letcall.x) &&
+                emit_str_is_bare_ident(bn) &&
+                !emit_call_owes_sum_drop(ce->ctx, t->as.letcall.call_expr)) {
+                const char *bct_h = binder_ctype_full(ce->ctx, t->as.letcall.x.ty,
+                                                      t->as.letcall.x.type);
+                const char *rct_h = emit_sig_lookup_ret_ctype(fn);
+                if (bct_h && strcmp(bct_h, "int64_t") == 0 &&
+                    rct_h && strcmp(rct_h, "int64_t") == 0 &&
+                    hoist_consumed_inline(t->as.letcall.body) &&
+                    emit_call_result_is_owned_carrier(ce->ctx, t->as.letcall.call_expr,
+                                                      "int64_t"))
+                    emit_owned_carrier_mark(bn);
+            }
             /* A by-value clone result is boxed and reaped above, so only the
              * unresolved callee's carrier word can owe the reader's drop. */
             if (!mclone_lc && !rr_lc && t->as.letcall.x.ty != TY_NIL)
@@ -11007,6 +11246,7 @@ static void emit_term_inner(CE *ce, const CTerm *t) {
                 /* uncolored generic clone is direct-only: clone_is_cps stays false */
             }
             char *fn = rr ? rr : (clone ? strdup(clone) : callee_name(t->as.tailcall.fn));
+            emit_tailcall_lent_spine_reaps(ce, t);
             char *argv = atoms_csv_call(ce, t->as.tailcall.args, t->as.tailcall.n);
             /* region-bracket-lost-when-bt-scope-specializes: a region boundary
              * has to take the cps->direct arm, because that is the only arm the
@@ -11310,6 +11550,7 @@ static void emit_term_inner(CE *ce, const CTerm *t) {
                     if (rgn_id >= 0)
                         ce_line(ce, "if (tur_panicking) TUR_REGION_RETIRE_TO(__tur_rgn_%d - 1);", rgn_id);
                     cps_panic_check(ce);   /* cps-body-panic-not-propagated */
+                    if (rgn_id < 0) emit_tailcall_sum_closure_reap(ce, t, drt, tmp);
                     cps_deferred_consume_atoms(ce, t->as.tailcall.args, t->as.tailcall.n);
                     /* RM3 R4: close the generation before the value is delivered
                      * to the continuation -- the continuation is the rest of the
@@ -11616,8 +11857,14 @@ static void emit_match(CE *ce, const CTerm *t) {
              * direct emitter's B3 arm does.  The scalar cast below is
              * "conversion to non-scalar type requested" for an aggregate.
              * Reached once a struct with an opaque or `^heap` field went by
-             * value; such a struct is not inlined in a sum that is not. */
-            else if (!byval && bi < arm->ctor->n_fields &&
+             * value; such a struct is not inlined in a sum that is not.
+             *
+             * cps-match-boxed-recursive-field-cast-to-struct: a BY-VALUE sum's
+             * field that is not inline (adt_field_is_inline_byval said no
+             * above) is boxed the same way -- the recursive self field of
+             * `(defdata ^copy St (SNil) (SCons :int :St))`, whose slot is the
+             * node's pointer word -- so it is copied out of the box too. */
+            else if (bi < arm->ctor->n_fields &&
                      emit_type_is_byvalue_adt(ce->ctx, fb->type) &&
                      strchr(ctype, '*') == NULL && strcmp(ctype, "int64_t") != 0)
                 ce_line(ce, "%s %s = *(%s *)(intptr_t)%s->%s;", ctype, bname, ctype, sv, mp);
@@ -11724,14 +11971,19 @@ static void emit_letraw(CE *ce, const CTerm *t) {
         ce->ctx->indent = si;
         char *cell = name_for_binding(ce->ctx, bref);
         /* __dk_reap_keep registers the cloned chain for a boundary dk_free (chain
-         * walk) -- the stored continuation is resumed before the outermost entry
-         * returns, then reaped, so it neither dangles nor leaks.  A cell is
+         * walk) -- a continuation stored in a cell is resumed before the
+         * outermost entry returns, then reaped, so it neither dangles nor leaks;
+         * one stored in a global parks the list while it holds one (below).  A cell is
          * written through its pointer; a global is written in place, and its
          * store notes the word (CLAUDE.md, region store hooks). */
+        /* stored-k-resumed-from-a-later-entry-uaf: a global outlives the
+         * entry, and may be resumed from a later one -- note it, so an
+         * outermost exit while it holds a continuation parks the reap list
+         * rather than freeing the copy and the envs it shares. */
         if (bref->is_global)
             ce_line(ce, "%s = (int64_t)(intptr_t)__dk_reap_keep(dk_copy_range((DK *)(intptr_t)(%s), NULL)); "
-                        "TUR_REGION_NOTE_WORDS(&%s, sizeof %s);",
-                    cell, val ? val : "0", cell, cell);
+                        "TUR_REGION_NOTE_WORDS(&%s, sizeof %s); __dk_kslot_note((int64_t *)(void *)&%s);",
+                    cell, val ? val : "0", cell, cell, cell);
         else
             ce_line(ce, "*%s = (int64_t)(intptr_t)__dk_reap_keep(dk_copy_range((DK *)(intptr_t)(%s), NULL));",
                     cell, val ? val : "0");
@@ -11938,6 +12190,18 @@ static void emit_letraw(CE *ce, const CTerm *t) {
         }
         if (!bridged_ok)
             ce_line(ce, "%s = %s;", bn, rhs ? rhs : "0");
+        /* An effect unit's hoisted constructor operand: the call's fresh box
+         * (marked on its result temp by emit_value) now lives in the hoist
+         * binder, which the constructor's carrier->concrete bridge reads.
+         * Move the mark so that bridge frees the box after copying it out --
+         * the direct emitter's EX_LET does the same (emit_expr.c). */
+        if (!bridged_ok && rhs && bct && strcmp(bct, "int64_t") == 0 &&
+            cvar_is_ctl_hoist(&t->as.letraw.x) && emit_str_is_bare_ident(rhs) &&
+            emit_str_is_bare_ident(bn) && emit_owned_carrier_is(rhs) &&
+            hoist_consumed_inline(t->as.letraw.body)) {
+            emit_owned_carrier_clear(rhs);
+            emit_owned_carrier_mark(bn);
+        }
     }
     /* reap_env (cps_closure_env_freeable): a leaf-admitted, provably non-escaping
      * capturing closure whose heap fat-env the direct emitter did NOT free at
@@ -12746,6 +13010,13 @@ static void emit_lifted(CE *ce, const char *name, LHMode mode,
             CVar xv; memset(&xv, 0, sizeof xv);
             xv.bind = x_bind; xv.ty = xty; xv.type = xt;
             emit_fnfield_reap(ce, &tmp, xv, xname, true);
+            /* cps-recursive-sum-spine-never-dropped: a `let` local whose value
+             * arrives here -- a performing callee's result, a `handle`'s
+             * value -- owns its spine as one bound in place does.  Each run
+             * of this helper delivers a different spine: E0500 refuses one
+             * held across a multi-shot perform, which is the only way the
+             * same one could arrive twice. */
+            emit_binding_spine_reap(ce, &tmp, x_bind, xcty, xname);
         }
         xparam_prev = emit_localvar_save_ctype(xname);
         xparam_saved = true;
@@ -13078,6 +13349,7 @@ static void emit_heap_join(CE *ce, const CTerm *t) {
         snprintf(frame, sizeof frame, "%s__dk_reap_node(dk_frame_join(%s, 0, %s))%s", uw, jname, ce->cur_k, uwc);
     }
     free(xn);
+    emit_tailcall_lent_spine_reaps(ce, call);
 
     if (call->as.tailcall.serial_resume) {
         /* serial-receiver-effect-under-if-closure-or-leaf: a serial resume in
@@ -16733,7 +17005,9 @@ static bool emit_cps_ir_try_fn_impl(EmitCtx *ctx, Buf *file, const Expr *e) {
                     /* Say which of the two it is: the structural core check
                      * (term_core_ok), the heap-join / escaping-join rules
                      * (needs_heap_join), or neither -- pure effect taint. */
+                    g_core_self = se ? se->bind : NULL;
                     bool core = se ? term_core_ok(se->term) : false;
+                    g_core_self = NULL;
                     bool hj = se ? needs_heap_join(se->term) : false;
                     cat = !core ? "BODY-STRUCT-CORE" : hj ? "BODY-STRUCT-JOIN" : "BODY-TAINT";
                 }

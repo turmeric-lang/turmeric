@@ -5,7 +5,12 @@
 As of 2026-11-30. Everything under "What was fixed" is the dated record of
 the narrowings so far; this section is the whole of what is still open.
 
-**1. A closure kept in a vec or a global.** Not started. Tracked by
+**1. A closure kept in a vec or a global.** In progress under
+`--enable=owned-containers` (2026-12-01): a local `Vec` of closures that
+stays in its `let` now drops them at scope exit, every push being a move
+and every read a borrow (`tests/fixtures/owned-vec-closures-dropped`). A
+closure in a Vec kept in a struct or a global, or freed with an explicit
+`vec-free`, still leaks. Tracked by
 [owned-containers-plan](../upcoming/owned-containers-plan.md): a container
 owns its elements by type (a store moves the value in, a read borrows, a
 container local is dropped at scope exit). This covers:

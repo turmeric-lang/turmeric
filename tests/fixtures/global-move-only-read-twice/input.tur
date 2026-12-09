@@ -1,0 +1,62 @@
+;; global-of-move-only-type-passed-by-value-moves-it: a global of a by-value
+;; struct or sum that is move-only for what it holds -- closures, a recursive
+;; spine -- is read, not moved, when it is named as a by-value argument, bound
+;; by a `let`, or stored into another global.  Each read below was TUR-E0005
+;; ("binding was moved") on the second use, and the mark was not even scoped
+;; to the function that made it: a read inside `peek` refused `main`'s.
+;; Nothing frees a global's value when a callee or a `let` reads it, so every
+;; read sees the same value.
+
+(defdata Ch (Link (fn [int] int) Ch) (End))
+(def g : Ch (let [n 1] (Link (fn [x : int] : int (+ x n)) (End))))
+
+(defn sum-ch [c : Ch x : int] : int
+  (match c
+    (Link f t) (+ (f x) (sum-ch t x))
+    (End)      0))
+
+(defdata L (Cons int L) (Nil))
+(def nums : L (Cons 1 (Cons 2 (Nil))))
+
+(defn len [c : L] : int
+  (match c
+    (Cons h t) (+ h (len t))
+    (Nil)      0))
+
+;; a read in one function no longer refuses the next
+(defn peek [] : int (len nums))
+
+(defstruct R [on : (fn [int] int)])
+(def ^mut r1 : R (let [n 1] (R (fn [x : int] : int (+ x n)))))
+(def r2 : R (let [n 2] (R (fn [x : int] : int (+ x n)))))
+
+(defn use-r [r : R] : int ((.on r) 1))
+(defn pass [r : R] : R r)
+
+(defn main [] : int
+  ;; by-value argument, twice
+  (println (sum-ch g 5))
+  (println (sum-ch g 6))
+  ;; across functions
+  (println (peek))
+  (println (len nums))
+  (println (peek))
+  ;; a `let` of the global, then the global again
+  (let [c nums] (println (len c)))
+  (println (len nums))
+  ;; read, reassign, read: the `set!` was "cannot set! 'r1' because it was moved"
+  (println (use-r r1))
+  (set! r1 (let [n 3] (R (fn [x : int] : int (+ x n)))))
+  (println (use-r r1))
+  ;; another global stored into it, through a function and directly
+  (set! r1 (pass r2))
+  (println (use-r r2))
+  (set! r1 r2)
+  (println (use-r r1))
+  (println (use-r r2))
+  ;; a `let` alias held across the global's own `set!`
+  (let [old r1]
+    (set! r1 (let [n 4] (R (fn [x : int] : int (+ x n)))))
+    (println (use-r old)))
+  (println (use-r r1))
+  0)

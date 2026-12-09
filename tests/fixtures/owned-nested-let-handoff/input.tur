@@ -1,0 +1,50 @@
+;; owned-containers-plan P5 (--enable=owned-containers): a struct handed on
+;; to a binding of a nested `let` -- the outer let's whole body -- is decided
+;; as in one `let` of both binding vectors: the rebuilt struct owns its
+;; containers and drops them, and what each rebuild replaced (the old Map
+;; versions) is freed.  Shadowing, `^mut`, `defer` and a container local in
+;; the inner `let` mean what they meant.
+(defstruct Inv [items : (Vec int) names : (Map int cstr) n : int])
+(defn inv-new [] : Inv
+  (Inv (:: (vec-new) (Vec int)) (:: (map-new) (Map int cstr)) 0))
+(defn inv-add [s : Inv id : int nm : cstr] : Inv
+  (do (vec-push! (. s items) id)
+      (Inv (. s items) (map-assoc (. s names) id nm) (+ (. s n) 1))))
+(defn nested [] : int
+  (let [s (inv-new)]
+    (let [t (inv-add s 1 "a")]
+      (+ (vec-len (. t items)) (map-count (. t names))))))
+(defn nested2 [] : int
+  (let [s (inv-new)]
+    (let [t (inv-add s 1 "a")
+          u (inv-add t 2 "b")]
+      (+ (vec-len (. u items)) (map-count (. u names))))))
+(defn deeper [] : int
+  (let [s (inv-new)]
+    (let [t (inv-add s 1 "a")]
+      (let [u (inv-add t 2 "b")]
+        (let [w (inv-add u 3 "c")]
+          (. w n))))))
+(defn shadow [] : int
+  (let [x 1]
+    (let [x {x + 10}]
+      x)))
+(defn mut-defer [] : int
+  (let [^mut n 0]
+    (let [^mut m 5]
+      (set! n {n + m})
+      (defer (println "bye"))
+      n)))
+(defn vecs [] : int
+  (let [v (vec-of 1 2 3)]
+    (let [w (vec-of 4)]
+      (vec-push! w (vec-len v))
+      (vec-len w))))
+(defn main [] : int
+  (println (nested))
+  (println (nested2))
+  (println (deeper))
+  (println (shadow))
+  (println (mut-defer))
+  (println (vecs))
+  0)

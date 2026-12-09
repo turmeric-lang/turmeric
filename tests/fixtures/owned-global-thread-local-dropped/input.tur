@@ -1,0 +1,77 @@
+;; owned-containers-plan P6 (--enable=owned-containers): a `^thread-local`
+;; global that holds a closure owns it, in a program that starts threads.
+;; Each thread has its own value and calls only its own, so each thread counts
+;; its own calls (in a table of its own), a `set!` drops what it replaces --
+;; deferred while a call through the global runs on that thread -- and the
+;; thread's exit drops the value it last held.
+;;
+;; A plain `^mut` global in this program would keep what it replaces, with
+;; TUR-W0721 (owned-global-closure-kept).  Leak-checked: every closure each
+;; thread installs is freed.
+
+(load "stdlib/thread.tur")
+
+(defn slots-new [] : ptr<void>
+  ```c
+  int64_t *p = (int64_t *)calloc(1, sizeof(int64_t)); return (void *)p;
+  ```)
+(defn slot-set [p : ptr<void> v : int] : nil
+  ```c
+  *(int64_t *)p = v;
+  ```)
+(defn slot-get [p : ptr<void>] : int
+  ```c
+  return *(int64_t *)p;
+  ```)
+(defn slots-free [p : ptr<void>] : nil
+  ```c
+  free(p);
+  ```)
+
+(defn start [x : int] : int x)
+(def ^thread-local ^mut handler : (fn [int] int) start)
+
+(defn plain [k : int] : (fn [int] int)
+  (fn [x : int] : int (+ x k)))
+
+;; Installs its successor while it runs, then reads `base` from its own
+;; environment: the old closure is parked until the call returns.
+(defn arm [base : int] : nil
+  (set! handler (fn [x : int] : int
+                  (do (set! handler (plain (* base 2)))
+                      (+ x base)))))
+
+(defn run [tag : int] : int
+  (let [^mut i   0
+        ^mut acc (handler tag)]
+    (while (< i 4)
+      (arm (+ tag i))
+      (set! acc (+ acc (handler i)))
+      (set! acc (+ acc (handler i)))
+      (set! handler (plain i))
+      (set! acc (+ acc (handler 1)))
+      (set! i (+ i 1)))
+    acc))
+
+(defn worker-a [arg : ptr<void>] : ptr<void>
+  (slot-set arg (run 1000))
+  arg)
+
+(defn worker-b [arg : ptr<void>] : ptr<void>
+  (slot-set arg (run 2000))
+  arg)
+
+(defn main [] : int
+  (let [sa (slots-new)
+        sb (slots-new)]
+    (unsafe
+      (let [ta (thread-spawn-fn worker-a sa)
+            tb (thread-spawn-fn worker-b sb)]
+        (thread-join ta)
+        (thread-join tb)))
+    (println (slot-get sa))
+    (println (slot-get sb))
+    (println (run 0))
+    (slots-free sa)
+    (slots-free sb))
+  0)

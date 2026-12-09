@@ -1,0 +1,34 @@
+;; struct-field-closure-sum-from-call-freed: a field read off a struct a call
+;; returned, `(.b (get-v 10))`, bound nothing to the struct, so the read
+;; field's box and the struct's other closure-sum fields were freed by no one.
+;; The struct is bound now, `(let [__st_N (get-v 10)] (.b __st_N))`, and its
+;; drop frees them when the callee returns a struct whose field it built
+;; fresh -- through a let local, an if/match, a wrapper call, or a field
+;; read of its own (`fld`).  A `match` on the read moves inside the binding,
+;; so the closure is freed after the arm that calls it.
+(defdata Box (B (fn [int] int)) (E))
+(defstruct V [b : Box n : int])
+(defstruct V2 [b : Box c : Box])
+(defstruct W [o : (Option (fn [int] int)) n : int])
+(defn get-v [k : int] : V
+  (let [w (V (B (fn [x : int] : int (* x k))) 3)] w))
+(defn get-v-direct [k : int] : V (V (B (fn [x : int] : int (+ x k))) 4))
+(defn get-v2 [k : int] : V2
+  (V2 (B (fn [x : int] : int (+ x k))) (B (fn [x : int] : int (- x k)))))
+(defn get-w [k : int] : W
+  (if (> k 0) (W (Some (fn [x : int] : int (* x k))) 1) (W (None) 0)))
+(defn via [k : int] : V (get-v k))
+(defn fld [k : int] : Box (.b (get-v k)))
+(defn main [] : int
+  (println (match (.b (get-v 10)) (B h) (h 2) (E) 0))
+  (println (match (.b (get-v-direct 10)) (B h) (h 2) (E) 0))
+  (let [w (get-v 5)] (println (match (.b w) (B h) (h 3) (E) 0)))
+  (let [w (get-v2 5)]
+    (println (+ (match (.b w) (B h) (h 3) (E) 0) (match (.c w) (B h) (h 3) (E) 0))))
+  (println (match (.c (get-v2 7)) (B h) (h 1) (E) 0))
+  (println (match (.o (get-w 3)) (Some h) (h 2) (None) -1))
+  (println (match (.o (get-w 0)) (Some h) (h 2) (None) -1))
+  (println (match (.b (via 6)) (B h) (h 2) (E) 0))
+  (println (match (fld 8) (B h) (h 2) (E) 0))
+  (let [w (get-v 9)] (println (.n w)))
+  0)

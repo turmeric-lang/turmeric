@@ -1,0 +1,33 @@
+;; A sum or record value read out of a MutableMap through a generic
+;; Turmeric-bodied function -- whose declared result is a bare type variable --
+;; keeps its constructor on both engines.  turi used to hand back the bare word
+;; (turi-generic-mutmap-sum-value-read-untagged), so `(Some o)` matched nothing.
+(defstruct Pos [x : int y : int])
+
+(defn get-it [K V] [m : (MutableMap K V) k : K] : V
+  (let [v (mutmap-get m 1 k)] v))
+
+;; a tail call from one generic body into another
+(defn get-via [K V] [m : (MutableMap K V) k : K] : V
+  (get-it m k))
+
+(defn show [o : (Option int)] : int
+  (match o
+    (Some n) n
+    (None) -1))
+
+(defn main [] : int
+  (let [m (:: (mutmap-new) (MutableMap int (Option int)))
+        p (:: (mutmap-new) (MutableMap int Pos))]
+    (mutmap-set! m 1 1 (Some 7))
+    (mutmap-set! m 1 2 (None))
+    (mutmap-set! p 1 1 (Pos 3 4))
+    (println (show (get-it m 1)))
+    (println (show (get-it m 2)))
+    (println (show (get-via m 1)))
+    (match (mutmap-take! m 1 1)
+      (Some o) (println o)
+      (None) (println 0))
+    (println (.y (get-it p 1)))
+    (println (.x (get-via p 1))))
+  0)

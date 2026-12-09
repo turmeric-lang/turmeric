@@ -125,7 +125,10 @@ leak-checked; compiled, `--interpret` and `tur jit`),
 `await-spawn-aggregate-payload-held` (held futures, a 40-byte record, sums
 with a boxed payload, a caught panic) and
 `await-spawn-aggregate-payload-parked` (a parking body, held and awaited
-fresh).
+fresh).  A parallel fix on the owned-containers branch was folded into this one when
+the branches merged; its fixture, `async-await-aggregate-payload` (an
+`(Option (Option int))`, a `handle` body, a branching continuation), pins the
+same shapes against this implementation.
 
 Filed on the way:
 [await-of-boxed-sum-payload-inner-box-leaks](../reported/await-of-boxed-sum-payload-inner-box-leaks.md)

@@ -1,0 +1,2 @@
+owned-read-held-across-handler/input.tur:14:25: error [TUR-E0720]
+x borrows a container's element, so it cannot be used after a call that may run code this function cannot see

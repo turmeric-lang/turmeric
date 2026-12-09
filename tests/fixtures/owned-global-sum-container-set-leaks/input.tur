@@ -1,0 +1,79 @@
+;; owned-containers-plan P7 (--enable=owned-containers): globals whose value
+;; holds a container inside a sum no place describes keep what they hold.  A
+;; `set!` frees nothing of the value it replaces, which leaks (2026-12-05;
+;; each was refused, TUR-E0722), and R1 holds at the new value: it is fresh,
+;; built of locals moved in, or of parts of the global's own value or of a
+;; global without `^mut` (errors/owned-global-leak-not-owner).
+;;
+;;   nest  -- a generic defdata that holds itself at another type
+;;            (polymorphic recursion), whose nodes no one table describes
+;;   maybe -- an `(Option (Vec int))` that starts from another global's Vec
+;;   shape -- a defdata with a Vec in a constructor that starts from
+;;            another global's Vec
+;;   chain -- a recursive defdata of Vecs that starts from another global's
+;;            Vec: a `set!` may push onto its old value or pop it
+;;   held  -- a struct whose field is a defdata that holds, beside its Vec,
+;;            a struct that owns an optional Vec as well as a Vec
+;;
+;; No leak check: the replaced values leak by design.
+
+(defdata Shape (Poly (Vec int)) (Dot))
+(defdata Chain (Link (Vec int) Chain) (End))
+(defdata Nest [A] (NCons A (Nest (Vec A))) (NNil))
+(defstruct Pocket [items : (Vec int) o : (Option (Vec int))])
+(defdata Kit (Has (Vec int) Pocket) (Bare))
+(defstruct Held [items : (Vec int) kit : Kit])
+
+(def keep : (Vec int) (vec-of 7 8))
+(def ^mut nest : (Nest (Vec int)) (NNil))
+(def ^mut maybe : (Option (Vec int)) (Some keep))
+(def ^mut shape : Shape (Poly keep))
+(def ^mut chain : Chain (Link keep (End)))
+(def ^mut held : Held (Held (vec-new) (Bare)))
+
+(defn clen [c : Chain] : int
+  (match c
+    (Link v r) (+ (vec-len v) (clen r))
+    (End) 0))
+
+(defn kit-len [] : int
+  (match held
+    (Held i k) (match k
+                 (Has v p) (vec-len v)
+                 (Bare) 0)))
+
+(defn main [] : int
+  ;; Fresh values.
+  (set! nest (NCons (vec-of 1) (NNil)))
+  (set! maybe (:: (None) (Option (Vec int))))
+  (set! shape (Poly (vec-new)))
+  (set! chain (End))
+  (set! held (Held (vec-new) (Has (vec-of 2) (Pocket (vec-of 3) (Some (vec-of 4))))))
+  (println (match nest
+             (NCons a r) (vec-len a)
+             (NNil) 0))
+  (println (kit-len))
+  ;; Locals moved in, a push onto the old value, a global without `^mut`.
+  (let [v (vec-of 1 2 3)
+        w (vec-of 4)]
+    (set! maybe (Some v))
+    (set! chain (Link w chain)))
+  (set! chain (Link (vec-of 9 9) chain))
+  (set! shape (Poly keep))
+  (println (match maybe
+             (Some v) (vec-len v)
+             (None) 0))
+  (println (clen chain))
+  (println (match shape
+             (Poly v) (vec-len v)
+             (Dot) 0))
+  ;; A pop: the rest of the old value.
+  (set! chain (match chain
+                (Link v r) r
+                (End) (End)))
+  (println (clen chain))
+  ;; A struct local moved in whole.
+  (let [h (Held (vec-of 1) (Has (vec-of 2 3) (Pocket (vec-of 4) None)))]
+    (set! held h))
+  (println (kit-len))
+  0)

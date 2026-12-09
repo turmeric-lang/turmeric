@@ -1,0 +1,77 @@
+;; owned-containers-plan P7 (--enable=owned-containers): containers of sums
+;; whose payloads are scalars -- an Option, a Result, a defdata of floats and
+;; ints.  Such a sum is a by-value aggregate, so a container stores each
+;; element in a box, as it does a plain struct; the box owns nothing else, so
+;; freeing the container frees the boxes and is all a drop needs.
+;;
+;; `scores`, `lookups` and `shapes` are container places: a `set!` frees the
+;; one it replaces.  `game` is a struct place with sum fields beside its Vec.
+;; `queue` is a local, dropped at scope exit, and `vec-set!` /
+;; `vec-drop-last!` / `mutmap-set!` / `mutmap-delete!` free the boxes they
+;; replace.  A read is a copy.
+;;
+;; An Option of a struct whose payload rides a pointer is not a place: its
+;; `set!` keeps what it is given and leaks what it lets go of
+;; (owned-global-container-set-leaks).
+;;
+;; Leak-checked: flag off, the replaced containers and every box leak (1720 B
+;; in 27 allocations).
+
+(defdata Shape (Circle [r : float]) (Rect [w : float h : float]) (Dot))
+
+(defn area [s : Shape] : float
+  (match s
+    (Circle r) (* 3.0 (* r r))
+    (Rect w h) (* w h)
+    (Dot) 0.0))
+
+(defn best-of [v : (Vec (Option int))] : int
+  (let [^mut b 0
+        ^mut i 0]
+    (while (< i (vec-len v))
+      (match (vec-get v i)
+        (Some x) (when (> x b) (set! b x))
+        (None) nil)
+      (set! i (+ i 1)))
+    b))
+
+(def ^mut scores : (Vec (Option int)) (vec-new))
+(def ^mut lookups : (Map int (Option float)) (map-new))
+(def ^mut shapes : (MutableMap int Shape) (mutmap-new))
+
+(defstruct Game [moves : (Vec int) best : (Option int) last : (Result int cstr)])
+(def ^mut game : Game (Game (vec-new) (none) (ok 0)))
+
+(defn queue-demo [] : int
+  (let [q : (Vec Shape)                     (vec-new)
+        m : (MutableMap int (Option float)) (mutmap-new)]
+    (vec-push! q (Circle 1.5))
+    (vec-push! q (Rect 2.5 4.0))
+    (vec-push! q (Dot))
+    (vec-set! q 0 (Rect 0.5 0.25))
+    (vec-drop-last! q)
+    (mutmap-set! m (hash 1) 1 (some 7.1))
+    (mutmap-set! m (hash 1) 1 (some 3.25))
+    (mutmap-delete! m (hash 1) 1)
+    (println (area (:: (vec-get q 0) Shape)))
+    (vec-len q)))
+
+(defn main [] : int
+  (vec-push! scores (some 3))
+  (vec-push! scores (none))
+  (set! scores (vec-of (some 7) (none) (some 9)))
+  (vec-set! scores 1 (some 8))
+  (println (best-of scores))
+  (set! lookups (map-assoc lookups 1 (some 5.5)))
+  (set! lookups (map-assoc lookups 2 (:: (none) (Option float))))
+  (set! lookups (map-dissoc lookups 1))
+  (println (map-count lookups))
+  (mutmap-set! shapes (hash 1) 1 (Circle 1.5))
+  (mutmap-set! shapes (hash 1) 1 (Rect 2.5 4.0))
+  (println (area (:: (mutmap-get shapes (hash 1) 1) Shape)))
+  (set! shapes (:: (mutmap-new) (MutableMap int Shape)))
+  (set! game (Game (vec-of 1 2) (some 4) (err "nope")))
+  (set! game (Game (. game moves) (none) (ok 6)))
+  (println (vec-len (. game moves)))
+  (println (queue-demo))
+  0)

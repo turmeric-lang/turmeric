@@ -1748,9 +1748,32 @@ const Symbol *intern_cstr(SymbolTable *st, const char *s) {
 
 /* Phase 11: Copy/Move trait tracking */
 
+/* global-of-move-only-type-passed-by-value-moves-it: a global of a by-value
+ * aggregate -- a struct or sum that is move-only for what it holds (closures,
+ * a recursive spine, containers) -- is never moved by a read.  It outlives
+ * every call, its value is shared, not transferred: the emitter's ownership
+ * provenance never counts a global's value as owned (a `let` of it drops no
+ * spine, a callee handed it owns no parameter), and under
+ * `--enable=owned-containers` a move of it, or of a part of it, into an owner
+ * is refused (TUR-E0719).  The mark gave no safety either -- a `Binding` is
+ * shared by every body, so it outlived the function that set it, and the
+ * function itself could run twice.  A resource the type system consumes
+ * (`^unique`, linear, affine) keeps the mark. */
+static bool binding_global_read_not_moved(const Binding *b) {
+    if (!b || !b->is_global || b->is_param) return false;
+    if (b->is_unique || b->is_linear || b->is_affine) return false;
+    if (ty_is_linear(b->type) || b->type.substruct != SK_STRUCTURAL) return false;
+    switch (b->type.kind) {
+        case TY_ADT: case TY_STRUCT: case TY_APP: return true;
+        default: return false;
+    }
+}
+
 /* Mark a binding as moved (poisoned). Returns true if successfully marked,
  * false if it was already moved (use-after-move). */
 bool binding_mark_moved(Binding *b, Span use_span) {
+    if (elab_owned_place_self_move(b)) return true;
+    if (binding_global_read_not_moved(b)) return true;
     b->moved_owning = true;   /* sticky; see Binding.moved_owning */
     if (b->is_moved) {
         return false; /* Already moved - use-after-move */
@@ -1766,6 +1789,8 @@ bool binding_mark_moved(Binding *b, Span use_span) {
  * not change), but ownership stays with this scope, which the scope-exit
  * spine drop reads through `lent_to_nonretaining`. */
 bool binding_mark_lent(Binding *b, Span use_span) {
+    if (elab_owned_place_self_move(b)) return true;
+    if (binding_global_read_not_moved(b)) return true;
     b->lent_to_nonretaining = true;
     if (b->is_moved) return false;
     b->is_moved = true;
@@ -1793,13 +1818,31 @@ static bool binding_has_suspicious_param_annotation(const Binding *b) {
 
 /* Check if a binding has been moved. Emits use-after-move diagnostic if so. */
 bool binding_check_not_moved(Binding *b, Span use_span, const char *use_desc) {
-    if (b->is_moved) {
+    if (b->is_moved && !elab_owned_drop_reads_maybe_moved(b)) {
         /* Emit use-after-move error */
         diag_emit_with_code(DIAG_ERROR, use_span, TUR_E0005_USE_AFTER_MOVE,
                             "use-after-move: %s '%s' was moved and cannot be used again",
                             use_desc, b->name->name);
         if (!span_is_unknown(b->moved_at)) {
             diag_emit(DIAG_NOTE, b->moved_at, "moved here");
+        }
+        /* A move-only struct (a defstruct without ^copy is ^move) passed by
+         * value to a function that only reads it is the common way here, and
+         * nothing in the message says so: name the two fixes, as TUR-E0201
+         * does (e0201_second_use).  Not after a move into a `^own` slot, which
+         * keeps it. */
+        {
+            const Type *t = &b->type;
+            while (t->kind == TY_APP && t->as.app.fn) t = t->as.app.fn;
+            const AdtDef *def = t->kind == TY_ADT ? t->as.adt_.def : NULL;
+            if (def && def->name && !def->is_copy && !def->is_affine && !def->is_linear &&
+                !def->is_opaque && conv_surface_is_struct(def) && !b->own_moved)
+                diag_emit(DIAG_NOTE, span_is_unknown(b->moved_at) ? use_span : b->moved_at,
+                          "'%s' is move-only (a defstruct without ^copy is ^move), so "
+                          "that use of '%s' moved it.  Take the parameter ^borrow "
+                          "where the callee only reads it, or declare '%s' ^copy if "
+                          "every field is copyable",
+                          def->name, b->name->name, def->name);
         }
         if (binding_has_suspicious_param_annotation(b)) {
             diag_emit(DIAG_NOTE, b->span,
@@ -1809,7 +1852,8 @@ bool binding_check_not_moved(Binding *b, Span use_span, const char *use_desc) {
         }
         return false;
     }
-    return true;
+    /* owned-containers-plan P5: an alias of a moved local is moved too. */
+    return elab_owned_alias_check_not_moved(b, use_span, use_desc);
 }
 
 /* Snapshot/restore move-state for all currently visible bindings.
@@ -1899,6 +1943,36 @@ bool usage_state_is_per_path(const Binding *b) {
  * un-counted by the call, so a count that went up is a use that was not a
  * borrow -- including the ones that do not mark a move, such as the value
  * being the branch's own result. */
+/* closure-returning-affine-capture-drops-it-twice: a call-once closure --
+ * one whose body consumes a captured ^linear / ^unique / ^affine value, so
+ * elab_fn typed it CK_LINEAR / CK_UNIQUE -- used as a VALUE at `f`.  There is
+ * no call-once fn type, so only the positions that carry the obligation take
+ * one: a `let` init (the binding is marked linear / unique and its second
+ * call refused), the operand of `async` / `thread-spawn` / `catch-unwind`
+ * (each calls it once), a call head, and the argument of a `^unique` /
+ * `^linear` parameter (elab_once_fn_ok_form names that Form).  A return, a
+ * constructor field, a container, a plain (fn ...) parameter or a set! would
+ * hand it to a holder that may call it twice -- one captured value handed to
+ * two owners, a double drop.  Returns false after the diagnostic. */
+bool elab_once_fn_value_ok(Elab *e, const struct Form *f, Type t,
+                           const char *name, Span span) {
+    if (t.kind != TY_FN) return true;
+    if (t.copy_kind != CK_LINEAR && t.copy_kind != CK_UNIQUE) return true;
+    if (f && e->once_fn_ok_form == f) return true;
+    bool lin = t.copy_kind == CK_LINEAR;
+    diag_emit_with_code(DIAG_ERROR, span,
+                        lin ? TUR_E0102_LINEAR_COPY : TUR_E0201_UNIQUE_COPY,
+                        "%s%s%sconsumes a value it captured, so it may be called %s "
+                        "-- here it would be handed to a holder that may call it "
+                        "more than once; bind it with let and call it, hand it to "
+                        "async, or pass it to a %s parameter",
+                        name ? "'" : "", name ? name : "this closure",
+                        name ? "' " : " ",
+                        lin ? "exactly once" : "at most once",
+                        lin ? "^linear" : "^unique");
+    return false;
+}
+
 bool elab_path_consumed(const Binding *b, bool moved_before, bool moved,
                         UsageState usage_before, UsageState usage) {
     if (!moved_before && moved) return true;
@@ -2232,7 +2306,10 @@ void elab_set_rc_release(Arena *arena, Expr *body, Binding *binding) {
             Expr *inner = v;
             while (inner && inner->kind == EX_ASCRIBE)
                 inner = inner->as.ascribe_.inner;
-            if (inner && inner->kind == EX_GET_FIELD && inner->type.kind == TY_RC) {
+            /* rc-global-read-moves-out-of-the-global: an rc global or borrow
+             * is not moved out of either -- it keeps its count. */
+            if (inner && ((inner->kind == EX_GET_FIELD && inner->type.kind == TY_RC) ||
+                          elab_rc_shared_view_var(inner))) {
                 Expr *clone = expr_new(arena, EX_RC_CLONE, v->type, v->span);
                 clone->as.rc_clone_.expr = v;
                 clone->as.rc_clone_.elide = false;
@@ -2609,6 +2686,7 @@ void elab_init_state(Elab *e, Arena *arena, SymbolTable *st) {
     e->sym_deferred_init       = intern_cstr(st, "__tur-deferred-init__");
     /* LB1: ^borrow -- non-consuming linear/affine handle accessor parameter */
     e->sym_caret_borrow    = intern_cstr(st, "^borrow");
+    e->sym_caret_own       = intern_cstr(st, "^own");
     e->sym_caret_fat       = intern_cstr(st, "^fat");  /* A#1: fat-closure param */
     e->sym_caret_extends   = intern_cstr(st, "^extends");  /* ET4: effect hierarchy */
     e->sym_caret_capability = intern_cstr(st, "^capability");  /* stdlib-effect-rows */

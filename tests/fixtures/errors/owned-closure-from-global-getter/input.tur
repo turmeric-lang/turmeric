@@ -1,0 +1,16 @@
+;; owned-containers: a closure handed back by a getter of a global's is the
+;; global's -- the Vec would free its env, which g-h still calls.
+(defn make-adder [n : int] : (fn [int] int)
+  (fn [x : int] : int (+ x n)))
+
+(def g-h (make-adder 5))
+
+(defn get-h [] : (fn [int] int) g-h)
+
+(defn main [] : int
+  (let [f  (get-h)
+        fs (vec-new)]
+    (vec-push! fs f)
+    (println (vec-len fs)))
+  (println (g-h 1))
+  0)

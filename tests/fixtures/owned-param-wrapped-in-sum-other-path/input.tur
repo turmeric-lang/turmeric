@@ -1,0 +1,62 @@
+;; A fresh argument a callee wraps in its value on one path and only lends
+;; on the others: freed after the call unless the value holds it.
+(defdata Edges (Pairs (Vec int)) (NoEdges))
+
+(defn parse-edges [spec : (Vec int)] : (Result (Vec int) cstr)
+  (if (= (mod (vec-len spec) 2) 1)
+    (Err "odd edge list")
+    (Ok spec)))
+
+(defn check [v : (Vec int)] : (Option (Vec int))
+  (if (> (vec-len v) 2) (None) (Some v)))
+
+(defn edges [v : (Vec int)] : Edges
+  (if (= (vec-len v) 0) (NoEdges) (Pairs v)))
+
+(defn ok-or-err [v : (Vec int)] : (Result (Vec int) (Vec int))
+  (if (> (vec-len v) 2) (Err v) (Ok v)))
+
+(defn err-fresh [v : (Vec int)] : (Result (Vec int) (Vec int))
+  (if (> (vec-len v) 2) (Err (vec-of 0)) (Ok v)))
+
+(defn later [v : (Vec int)] : (Option (Vec int))
+  (if (> (vec-len v) 5) (None) (Some v)))
+
+(defn three [n : int] : (Option (Vec int))
+  (later (vec-of n n n)))
+
+(defn total [r : (Result (Vec int) (Vec int))] : int
+  (match r
+    (Ok es) (vec-len es)
+    (Err es) (+ 100 (vec-len es))))
+
+(defn count-edges [n : int] : int
+  (match (parse-edges (vec-of 1 2 n))
+    (Ok es) (vec-len es)
+    (Err e) -1))
+
+(defn loop-sum [i : int acc : int] : int
+  (if (= i 0)
+    acc
+    (loop-sum (- i 1) (+ acc (count-edges i)))))
+
+(defn main [] : int
+  (println (match (parse-edges (vec-of 1 2 3)) (Ok es) (vec-len es) (Err e) -1))
+  (println (match (parse-edges (vec-of 1 2 3 4)) (Ok es) (vec-len es) (Err e) -1))
+  (println (match (check (vec-of 1 2 3)) (Some v) (vec-len v) (None) 0))
+  (println (match (check (vec-of 1 2)) (Some v) (vec-len v) (None) 0))
+  (println (match (edges (vec-new)) (Pairs v) (vec-len v) (NoEdges) 7))
+  (println (total (ok-or-err (vec-of 1 2 3))))
+  (println (total (ok-or-err (vec-of 1 2))))
+  (println (total (err-fresh (vec-of 1 2 3))))
+  (println (total (err-fresh (vec-of 1))))
+  (println (match (three 4) (Some v) (vec-len v) (None) 0))
+  (println (match (later (vec-of 1 2 3 4 5 6)) (Some v) (vec-len v) (None) -9))
+  (let [out (vec-new)]
+    (vec-push! out (unwrap (later (vec-of 1 2))))
+    (match (check (vec-of 5 6 7))
+      (Some v) (vec-push! out (vec-of (vec-len v)))
+      (None) (vec-push! out (vec-of 0)))
+    (println (+ (vec-len (vec-get out 0)) (vec-len (vec-get out 1)))))
+  (println (loop-sum 50 0))
+  0)

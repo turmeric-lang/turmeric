@@ -1,0 +1,68 @@
+;; owned-containers P5: a function that hands a struct local out by an early
+;; `return` -- `(when d (return b))` -- is a fresh struct source when every
+;; `return` hands out a struct built fresh or such a local whose fields
+;; nothing else keeps: the caller frees what it reads, a push takes it.  The
+;; local's containers are dropped on the paths that leave without it, and a
+;; struct handed on as the let's value is dropped by a `return` of another.
+(defstruct B [xs : (Vec int) n : int])
+(defstruct H [r : (Result (Vec int) cstr) n : int])
+(defstruct O [o : (Option (Vec int)) n : int])
+
+(defn mk [n : int] : (Result (Vec int) cstr)
+  (if (> n 0) (ok (vec-of n n)) (err "z")))
+(defn rl [r : (Result (Vec int) cstr)] : int
+  (match r (Ok v) (vec-len v) (Err e) -1))
+(defn ol [o : (Option (Vec int))] : int
+  (match o (Some v) (vec-len v) (None) -1))
+
+(defn early [d : bool] : B
+  (let [b (B (vec-of 1 2) 2)]
+    (when d (return b))
+    (B (vec-of 3) (.n b))))
+(defn earlyh [d : bool] : H
+  (let [h (H (mk 2) 7)]
+    (when d (return h))
+    (H (mk -1) (.n h))))
+(defn earlyo [d : bool] : O
+  (let [o (O (some (vec-of 1 2 3)) 4)]
+    (when d (return o))
+    (O (none) (.n o))))
+(defn lent [d : bool] : B
+  (let [b (B (vec-of 1 2) 2)]
+    (vec-push! (.xs b) 9)
+    (when d (return b))
+    (B (vec-of 3) (vec-len (.xs b)))))
+(defn two [d : int] : B
+  (let [b (B (vec-of 1 2) 2)]
+    (when (= d 0) (return b))
+    (when (= d 1) (return (B (vec-of 5 5 5) 3)))
+    (B (vec-of 3) (.n b))))
+(defn tailb [d : bool] : B
+  (let [b (B (vec-of 1 2) 2)]
+    (when d (return (B (vec-of 7) 1)))
+    b))
+
+(defn pushed [] : int
+  (let [w : (Vec B) (vec-new)]
+    (vec-push! w (two 0))
+    (vec-push! w (early false))
+    (vec-push! w (lent true))
+    (+ (vec-len (.xs (vec-get w 0))) (vec-len (.xs (vec-get w 2))))))
+
+(defn main [] : int
+  (println (vec-len (.xs (early true))))
+  (println (vec-len (.xs (early false))))
+  (println (rl (.r (earlyh true))))
+  (println (rl (.r (earlyh false))))
+  (println (ol (.o (earlyo true))))
+  (println (ol (.o (earlyo false))))
+  (println (vec-len (.xs (lent true))))
+  (println (vec-len (.xs (lent false))))
+  (println (vec-len (.xs (two 0))))
+  (println (vec-len (.xs (two 1))))
+  (println (vec-len (.xs (two 2))))
+  (println (vec-len (.xs (tailb true))))
+  (println (vec-len (.xs (tailb false))))
+  (println (let [b (early true)] (+ (vec-len (.xs b)) (.n b))))
+  (println (pushed))
+  0)

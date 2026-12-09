@@ -10,6 +10,205 @@
 #include "stack_guard.h" /* tur_run_on_big_stack -- emission runs on a sized stack */
 #include "rc.h"        /* DEDUP-4b: RC_VT_* -- pinned against TypeKind below */
 
+/* owned-containers-plan P6 (elab_owned.c): does this place drop? */
+bool owned_place_drops(const Binding *b);
+int64_t owned_place_exit_desc(const Binding *b);
+bool owned_place_exit_leaf(const Binding *b, uint32_t i, uint8_t *kind, const char **names,
+                           const AdtDef **thru, uint32_t *n, int64_t *desc,
+                           const Type **type, const AdtDef **boxdef);
+const Type *owned_place_exit_sum(const Binding *b);
+const Type *owned_place_exit_csum(const Binding *b);
+const AdtDef *owned_csum_exit_def(const Type *t, bool *node);
+int64_t owned_csum_exit_desc(const Type *t, uint32_t ci, uint32_t fi);
+bool owned_csum_exit_cstruct_leaf(const Type *t, uint32_t ci, uint32_t fi, uint32_t li,
+                                  const AdtDef **sdef, const char **name, int64_t *desc);
+int64_t owned_dsum_field_code(const AdtDef *d, uint32_t ci, uint32_t fi, const AdtDef **sub);
+int64_t owned_dsum_type_field_code(const Type *t, uint32_t ci, uint32_t fi, const AdtDef **sub);
+const Type *owned_place_exit_dsum(const Binding *b);
+
+/* owned-containers-plan P7: the table stdlib/vec.tur's tur-owned-sum-walk
+ * frees the nodes of the deep sum def `d` by -- a C expression, the address
+ * of a compound literal of int64 words, so it lives to the end of the block
+ * it is written in:
+ *
+ *   [ offsetof(tag), N,  (tag, M, (offset, code, aux) * M) * N ]
+ *
+ * one entry per constructor with a field to free, each field by its code
+ * (elab_owned.c's ov_dsum_code: > 0 a container's descriptor, -2 a plain
+ * struct's box, -5 a node of `d`, -6 a node of another def, whose own table
+ * is aux).  Every visited node is freed after its fields. */
+/* The table of the node def `d` -- or, given `t`, of the generic node `t`,
+ * an application of `d` whose fields' codes follow its type arguments --
+ * laid out in the C struct `cname`. */
+static void emit_dsum_table_of(Buf *out, const char *cname, const AdtDef *d, const Type *t,
+                               int depth) {
+#define DSUM_CODE(ci, fi, sub) \
+    (t ? owned_dsum_type_field_code(t, (ci), (fi), (sub)) \
+       : owned_dsum_field_code(d, (ci), (fi), (sub)))
+    uint32_t n = 0;
+    for (uint32_t ci = 0; ci < d->n_ctors; ci++) {
+        const AdtDef *sub = NULL;
+        for (uint32_t fi = 0; d->ctors[ci] && fi < d->ctors[ci]->n_fields; fi++)
+            if (DSUM_CODE(ci, fi, &sub)) { n++; break; }
+    }
+    buf_printf(out, "(int64_t)(intptr_t)(const int64_t[]){ (int64_t)offsetof(%s, tag), %u",
+               cname, (unsigned)n);
+    for (uint32_t ci = 0; ci < d->n_ctors; ci++) {
+        const CtorDef *c = d->ctors[ci];
+        if (!c) continue;
+        uint32_t m = 0;
+        for (uint32_t fi = 0; fi < c->n_fields; fi++) {
+            const AdtDef *sub = NULL;
+            if (DSUM_CODE(ci, fi, &sub)) m++;
+        }
+        if (!m) continue;
+        buf_printf(out, ", %u, %u", (unsigned)c->tag, (unsigned)m);
+        for (uint32_t fi = 0; fi < c->n_fields; fi++) {
+            const AdtDef *sub = NULL;
+            int64_t code = DSUM_CODE(ci, fi, &sub);
+            if (!code) continue;
+            char *mp = adt_field_member_path(d, c, fi);
+            buf_printf(out, ", (int64_t)offsetof(%s, %s), INT64_C(%lld), ", cname, mp,
+                       (long long)code);
+            free(mp);
+            if (code == -6 && sub)
+                emit_owned_dsum_table(out, sub, depth + 1);
+            else
+                buf_puts(out, "0");
+        }
+    }
+    buf_puts(out, " }");
+#undef DSUM_CODE
+}
+
+void emit_owned_dsum_table(Buf *out, const AdtDef *d, int depth) {
+    if (!d || depth > 8) {
+        buf_puts(out, "INT64_C(0)");
+        return;
+    }
+    char *mn = mangle_adt_name(d->name);
+    size_t len = strlen(mn) + 9;
+    char *cname = (char *)malloc(len);
+    snprintf(cname, len, "tur_adt_%s", mn);
+    emit_dsum_table_of(out, cname, d, NULL, depth);
+    free(cname);
+    free(mn);
+}
+
+/* The table of a deep sum type: a def's (emit_owned_dsum_table), or a
+ * generic def's application, laid out in its monomorph. */
+void emit_owned_dsum_type_table(Buf *out, const Type *t) {
+    if (t && t->kind == TY_ADT && t->as.adt_.def) {
+        emit_owned_dsum_table(out, t->as.adt_.def, 0);
+        return;
+    }
+    AdtDef *d = NULL;
+    Type args[16];
+    uint8_t n = 0;
+    if (!t || !type_extract_adt_app(t, &d, args, &n) || !d || !owned_dsum_type_walkable(t)) {
+        buf_puts(out, "INT64_C(0)");
+        return;
+    }
+    const char *cname = type_register_adt_app(*t);
+    if (!cname) {
+        buf_puts(out, "INT64_C(0)");
+        return;
+    }
+    emit_dsum_table_of(out, cname, d, t, 0);
+}
+
+/* owned-containers-plan P7: free the sum of containers the C lvalue `x` (of
+ * type `t`) holds, at a `^thread-local` place's thread exit, under `guard`:
+ * switch on its tag, drop each container field by its descriptor through
+ * the program's tur-owned-drop-word (`dropw`), then release a node (a
+ * defdata on the int64 carrier; a `(Result C E)` is a by-value struct). */
+static void emit_owned_csum_exit_free(Buf *drops, const char *guard, const char *x,
+                                      const Type *t, const char *dropw) {
+    bool node = false;
+    const AdtDef *def = owned_csum_exit_def(t, &node);
+    if (!def) return;
+    buf_printf(drops, "    if (%s) {\n", guard);
+    if (node) {
+        char *mn = mangle_adt_name(def->name);
+        buf_printf(drops, "        tur_adt_%s *__s = (tur_adt_%s *)(intptr_t)(%s);\n",
+                   mn, mn, x);
+        free(mn);
+    } else {
+        buf_printf(drops, "        %s *__s = &(%s);\n", type_c_name(*t), x);
+    }
+    buf_puts(drops, "        if (__s) switch (__s->tag) {\n");
+    for (uint32_t ci = 0; ci < def->n_ctors; ci++) {
+        const CtorDef *c = def->ctors[ci];
+        bool any = false;
+        for (uint32_t fi = 0; fi < c->n_fields; fi++) {
+            int64_t d = owned_csum_exit_desc(t, ci, fi);
+            /* (a container's free is the stdlib's; without it, it leaks) */
+            if (!d || (d > 0 && !dropw)) continue;
+            if (!any) buf_printf(drops, "        case %u:\n", c->tag);
+            any = true;
+            char *mp = adt_field_member_path(def, c, fi);
+            if (d == -3 || d == -4) {
+                /* a struct of containers, inline or in a box: each
+                 * container by its field, then the box */
+                const AdtDef *sd = NULL;
+                const char *ln = NULL;
+                int64_t ld = 0;
+                for (uint32_t li = 0;
+                     owned_csum_exit_cstruct_leaf(t, ci, fi, li, &sd, &ln, &ld); li++) {
+                    if (!ld || (ld > 0 && !dropw)) continue;
+                    char *fn = mangle_field_name(ln);
+                    if (ld < 0) {   /* a closure: its own header drops it */
+                        Buf lb; buf_init(&lb);
+                        if (d == -4) {
+                            char *smn = mangle_adt_name(sd->name);
+                            buf_printf(&lb, "((tur_adt_%s *)(intptr_t)__s->%s)->%s", smn, mp, fn);
+                            free(smn);
+                        } else {
+                            buf_printf(&lb, "__s->%s.%s", mp, fn);
+                        }
+                        buf_putc(&lb, '\0');
+                        if (d == -4)
+                            buf_printf(drops, "            if (__s->%s && %s) TUR_CLOSURE_DROP(%s);\n",
+                                       mp, lb.data, lb.data);
+                        else
+                            buf_printf(drops, "            if (%s) TUR_CLOSURE_DROP(%s);\n",
+                                       lb.data, lb.data);
+                        buf_free(&lb);
+                    } else if (d == -4) {
+                        char *smn = mangle_adt_name(sd->name);
+                        buf_printf(drops, "            if (__s->%s) (void)%s((int64_t)(intptr_t)"
+                                          "((tur_adt_%s *)(intptr_t)__s->%s)->%s, "
+                                          "INT64_C(%lld));\n",
+                                   mp, dropw, smn, mp, fn, (long long)ld);
+                        free(smn);
+                    } else {
+                        buf_printf(drops, "            (void)%s((int64_t)(intptr_t)__s->%s.%s, "
+                                          "INT64_C(%lld));\n",
+                                   dropw, mp, fn, (long long)ld);
+                    }
+                    free(fn);
+                }
+                if (d == -4)
+                    buf_printf(drops, "            if (__s->%s) tur_region_free((void *)(intptr_t)"
+                                      "__s->%s);\n", mp, mp);
+            } else if (d == -2)   /* a plain struct's box */
+                buf_printf(drops, "            if (__s->%s) tur_region_free((void *)(intptr_t)"
+                                  "__s->%s);\n", mp, mp);
+            else if (d < 0)   /* a closure: its own header drops it */
+                buf_printf(drops, "            if (__s->%s) TUR_CLOSURE_DROP(__s->%s);\n",
+                           mp, mp);
+            else
+                buf_printf(drops, "            (void)%s((int64_t)(intptr_t)__s->%s, INT64_C(%lld));\n",
+                           dropw, mp, (long long)d);
+            free(mp);
+        }
+        if (any) buf_puts(drops, "            break;\n");
+    }
+    buf_puts(drops, "        default: break;\n        }\n");
+    if (node) buf_puts(drops, "        if (__s) tur_region_free((void *)__s);\n");
+    buf_puts(drops, "    }\n");
+}
+
 /* ------------ program-level emit ------------ */
 
 /* file-scope-inline-c-dedup: a top-level ```c ... ``` block lowers to file-scope
@@ -1798,6 +1997,22 @@ bool ensure_polybox(EmitCtx *ctx) {
     return true;
 }
 
+/* owned-containers-plan P6 (the parameter box): the drop glue of a heap copy
+ * of a { env, fn } carrier handed to a consumed `(fn ...)` parameter through
+ * a bridging shim -- the copy owns the env it carries. */
+bool ensure_polycopy(EmitCtx *ctx) {
+    if (!ctx || !ctx->thunk_typedefs) return false;
+    if (ctx->polycopy_emitted) return true;
+    ctx->polycopy_emitted = true;
+    buf_puts(ctx->thunk_typedefs,
+        "static void __tur_polycopy_drop(void *__e) __attribute__((unused));\n"
+        "static void __tur_polycopy_drop(void *__e) {\n"
+        "    TUR_CLOSURE_DROP(((tur_poly_fn_t *)__e)->env);\n"
+        "    free((void *)(((void **)__e) - 1));\n"
+        "}\n");
+    return true;
+}
+
 /* Intern the box for `key`, writing its declaration, definition and fill the
  * first time.  `win_shim` is NULL for the single-shim form; otherwise the
  * dual-slot-0 form, where the preprocessor picks slot 0 (`win_shim` under
@@ -2331,6 +2546,86 @@ char *ensure_call_adapter_ex(EmitCtx *ctx, Buf *out, const char *callee,
     buf_puts(out, ");\n    return ");
     emit_scalar_word_conv(out, crc, arc, "r");
     buf_puts(out, ";\n}\n");
+    return name;
+}
+
+/* fn-with-fn-param-passed-as-value-segfaults: a named function whose
+ * parameter is a plain `(fn ...)` takes it as the `tur_poly_fn_t { env, fn,
+ * fn_cps }` carrier, by value, while a call through a fat box passes every
+ * function argument as the fat handle WORD.  Boxing such a function as a value
+ * therefore forwarded one word where it reads a struct (a segfault on the
+ * first call).  This wrapper takes the word at each such position and builds
+ * the carrier from it -- env the handle, fn its slot 0, as the FFI shim does
+ * for a host box -- then calls the function; every other position passes
+ * through at its recorded spelling.  Its signature is recorded, so the shim
+ * and adapter choices downstream read it like any word-taking function.
+ * NULL when `fnptr` takes no carrier (or is not a named function).  Written to
+ * `pending_handler_fns`, which lands after the forward declarations and ahead
+ * of the function that boxes it.  The name is caller-owned. */
+char *ensure_polyarg_wrapper(EmitCtx *ctx, const char *fnptr, uint32_t arity) {
+    if (!ctx || !ctx->pending_handler_fns || !fnptr || arity == 0 ||
+        arity > MAX_FN_ARITY || !emit_str_is_bare_ident(fnptr))
+        return NULL;
+    const char *rc = emit_sig_lookup_ret_ctype(fnptr);
+    if (!rc || !*rc) return NULL;
+    const char *pc[MAX_FN_ARITY];
+    bool any = false;
+    for (uint32_t i = 0; i < arity; i++) {
+        pc[i] = emit_sig_lookup_param_ctype(fnptr, i);
+        if (!pc[i] || !*pc[i]) return NULL;
+        if (strcmp(pc[i], "tur_poly_fn_t") == 0) any = true;
+    }
+    if (!any) return NULL;
+    Buf nb; buf_init(&nb);
+    buf_puts(&nb, "__tur_polyarg_");
+    append_sanitized_c_token(&nb, fnptr);
+    buf_putc(&nb, '\0');
+    char *name = strdup(nb.data);
+    buf_free(&nb);
+    if (!name) { fprintf(stderr, "tur: oom\n"); abort(); }
+    for (uint32_t i = 0; i < ctx->n_fatshim_names; i++)
+        if (strcmp(ctx->fatshim_names[i], name) == 0) return name;
+    if (ctx->n_fatshim_names >= ctx->cap_fatshim_names) {
+        uint32_t new_cap = ctx->cap_fatshim_names ? ctx->cap_fatshim_names * 2 : 8;
+        char **nn = (char **)realloc(ctx->fatshim_names, new_cap * sizeof(char *));
+        if (!nn) { fprintf(stderr, "tur: oom\n"); abort(); }
+        ctx->fatshim_names = nn;
+        ctx->cap_fatshim_names = new_cap;
+    }
+    ctx->fatshim_names[ctx->n_fatshim_names++] = strdup(name);
+    if (!ctx->fatshim_names[ctx->n_fatshim_names - 1]) { fprintf(stderr, "tur: oom\n"); abort(); }
+    /* Copy the spellings first: recording the wrapper's own signature below
+     * may retire nothing of fnptr's, but keep no borrowed pointer across it. */
+    char *rcs = strdup(rc);
+    char *pcs[MAX_FN_ARITY];
+    for (uint32_t i = 0; i < arity; i++) pcs[i] = strdup(pc[i]);
+    Buf *out = ctx->pending_handler_fns;
+    bool is_void = strcmp(rcs, "void") == 0;
+    buf_printf(out, "static %s %s(", rcs, name);
+    for (uint32_t i = 0; i < arity; i++) {
+        bool poly = strcmp(pcs[i], "tur_poly_fn_t") == 0;
+        buf_printf(out, "%s%s a%u", i ? ", " : "", poly ? "int64_t" : pcs[i], (unsigned)i);
+    }
+    buf_printf(out, ") {\n    %s%s(", is_void ? "" : "return ", fnptr);
+    for (uint32_t i = 0; i < arity; i++) {
+        if (i) buf_puts(out, ", ");
+        if (strcmp(pcs[i], "tur_poly_fn_t") == 0)
+            buf_printf(out,
+                       "(tur_poly_fn_t){ .env = (void *)(intptr_t)a%u, "
+                       ".fn = (int64_t (*)(void *, int64_t))(intptr_t)"
+                       "((const int64_t *)(intptr_t)a%u)[0] }",
+                       (unsigned)i, (unsigned)i);
+        else
+            buf_printf(out, "a%u", (unsigned)i);
+    }
+    buf_puts(out, ");\n}\n");
+    for (uint32_t i = 0; i < arity; i++) {
+        bool poly = strcmp(pcs[i], "tur_poly_fn_t") == 0;
+        emit_sig_record_param_ctype(name, i, arity, poly ? "int64_t" : pcs[i]);
+        free(pcs[i]);
+    }
+    emit_sig_record_ret_ctype(name, arity, rcs);
+    free(rcs);
     return name;
 }
 
@@ -3771,7 +4066,7 @@ char *ensure_poly_float_carrier_shim(EmitCtx *ctx, Type result_type,
  * spill shims above. */
 char *ensure_bare_fnptr_poly_shim(EmitCtx *ctx, Type result_type,
                                   Type *param_types, uint8_t n_params,
-                                  bool erased_result) {
+                                  bool erased_result, bool boxed) {
     const char *rc = type_c_name(result_type);
     if (!rc) return NULL;
     /* narrow-closure-result-read-through-int64-carrier: an erased sink reads
@@ -3792,6 +4087,9 @@ char *ensure_bare_fnptr_poly_shim(EmitCtx *ctx, Type result_type,
         append_sanitized_c_token(&nb, pc);
     }
     if (rk || rw) buf_puts(&nb, "_wr");
+    /* owned-containers-plan P6: `boxed`, the env is a { header, fnptr } box
+     * (a consumed parameter's argument), so the pointer is read from it. */
+    if (boxed) buf_puts(&nb, "_bx");
     buf_putc(&nb, '\0');
     char *name = strdup(nb.data);
     buf_free(&nb);
@@ -3827,7 +4125,8 @@ char *ensure_bare_fnptr_poly_shim(EmitCtx *ctx, Type result_type,
         if (i) buf_puts(target, ", ");
         buf_puts(target, type_c_name(param_types[i]));
     }
-    buf_puts(target, "))(intptr_t)__e;\n    return ");
+    buf_puts(target, boxed ? "))(intptr_t)*(void **)__e;\n    return "
+                           : "))(intptr_t)__e;\n    return ");
     if (rk) buf_printf(target, "tur_sc_bits_%s(", rk);
     else if (rw) buf_puts(target, "(int64_t)(");
     buf_puts(target, "__f(");
@@ -9375,6 +9674,11 @@ static void emit_abi_scan_slot_init(EmitCtx *ctx, const Expr *init,
 static void emit_abi_scan_expr(EmitCtx *ctx, const Expr *e,
                                const Expr **items, uint32_t n_items) {
     if (!e) return;
+    /* owned containers: the drop a call runs after itself (emit_rarg_call)
+     * names a generic (`vec-free-o`) no other node may call -- a drop under
+     * the flag is not a child of the call. */
+    if (e->kind == EX_CALL && e->owned_rarg_drop)
+        emit_abi_scan_expr(ctx, e->owned_rarg_drop, items, n_items);
     switch (e->kind) {
         case EX_PROGRAM:
             for (uint32_t i = 0; i < e->as.program.n; i++) {
@@ -9386,6 +9690,15 @@ static void emit_abi_scan_expr(EmitCtx *ctx, const Expr *e,
                 const Expr *saved_scan_fn = ctx->current_scan_fn;
                 ctx->current_scan_fn = e;
                 emit_abi_scan_expr(ctx, e->as.fn_def_.fn->body, items, n_items);
+                /* ...and the drops its self tail calls run on the back edge
+                 * (owned_tco_drops: its own, or -- a named let's loop -- the
+                 * loop binding's, owned_loop_of). */
+                const Binding *tb = e->as.fn_def_.fn->binding;
+                if (tb && tb->owned_loop_of) tb = tb->owned_loop_of;
+                if (tb && tb->owned_tco_drops)
+                    for (uint32_t i = 0; i < 32; i++)
+                        if (tb->owned_tco_drops[i])
+                            emit_abi_scan_expr(ctx, tb->owned_tco_drops[i], items, n_items);
                 ctx->current_scan_fn = saved_scan_fn;
             }
             break;
@@ -11367,6 +11680,46 @@ void emit_owned_carrier_clear(const char *cname) {
         }
 }
 
+/* owned-containers-plan P7: the owned carriers of takes whose payload box the
+ * caller owns too -- `(psum (vec-pop! v))` over a `(Vec (Option Pos))`.  The
+ * bridge frees the element box; the copy it hands the reader still holds the
+ * payload, which the reader only lends.  Consumed by the bridge, which queues
+ * the copy (emit_vsp_pending_push); reset with the table above. */
+static char   **g_ownp_tab;
+static Type    *g_ownp_types;
+static uint32_t g_ownp_n;
+static uint32_t g_ownp_cap;
+
+void emit_owned_carrier_payload_mark(const char *cname, Type t) {
+    if (!cname) return;
+    if (g_ownp_n == g_ownp_cap) {
+        uint32_t nc = g_ownp_cap ? g_ownp_cap * 2 : 16;
+        char **nt = (char **)realloc(g_ownp_tab, nc * sizeof(char *));
+        if (!nt) return;
+        g_ownp_tab = nt;
+        Type *ny = (Type *)realloc(g_ownp_types, nc * sizeof(Type));
+        if (!ny) return;
+        g_ownp_types = ny;
+        g_ownp_cap = nc;
+    }
+    g_ownp_tab[g_ownp_n] = strdup(cname);
+    g_ownp_types[g_ownp_n] = t;
+    g_ownp_n++;
+}
+
+bool emit_owned_carrier_payload_take(const char *cname, Type *out) {
+    if (!cname) return false;
+    for (uint32_t i = 0; i < g_ownp_n; i++)
+        if (strcmp(g_ownp_tab[i], cname) == 0) {
+            if (out) *out = g_ownp_types[i];
+            free(g_ownp_tab[i]);
+            g_ownp_tab[i] = g_ownp_tab[--g_ownp_n];
+            g_ownp_types[i] = g_ownp_types[g_ownp_n];
+            return true;
+        }
+    return false;
+}
+
 /* container-element-form-plan CE2 (read half): C temp names that hold a RAW
  * Vec slot word -- the hoist temp of `vec-get` / `vec-pop!` / the
  * `vec-data-get-checked__` core.  By default (the Option niche) a niche
@@ -11428,6 +11781,13 @@ void emit_localvar_reset(void) {
     g_own_tab = NULL;
     g_own_tab_n = 0;
     g_own_tab_cap = 0;
+    for (uint32_t i = 0; i < g_ownp_n; i++) free(g_ownp_tab[i]);
+    free(g_ownp_tab);
+    free(g_ownp_types);
+    g_ownp_tab = NULL;
+    g_ownp_types = NULL;
+    g_ownp_n = 0;
+    g_ownp_cap = 0;
     for (uint32_t i = 0; i < g_slot_tab_n; i++) free(g_slot_tab[i]);
     free(g_slot_tab);
     g_slot_tab = NULL;
@@ -13093,7 +13453,10 @@ static void emit_closure_fat_runtime(Buf *out, bool guarded) {
      * tests/run-regions-seam.sh's canary greps for.  The WORDS form is for a
      * by-value aggregate (every aligned word is a possible erased pointer).
      * The macro names are upper-case on purpose: the canary matches
-     * `tur_region_` and must keep matching the off arm as clean. */
+     * `tur_region_` and must keep matching the off arm as clean.
+     * TUR_REGION_FREE is the stdlib's free of a box the compiler allocated
+     * (a sum node, an element box): the region allocator's free, or plain
+     * `free` when the boxes are malloc's. */
     /* region-escape-through-unhooked-stores item 3 (the top-level panic jam):
      * every catch boundary records the generation depth on entry and, on its
      * panic arm, RETIRES whatever the panic left open above it -- a bracket
@@ -13107,13 +13470,15 @@ static void emit_closure_fat_runtime(Buf *out, bool guarded) {
             "#define TUR_REGION_NOTE(w) tur_region_note_escape((const void *)(intptr_t)(w))\n"
             "#define TUR_REGION_NOTE_WORDS(p, n) tur_region_note_escape_words((const void *)(p), (size_t)(n))\n"
             "#define TUR_REGION_DEPTH() tur_region_depth()\n"
-            "#define TUR_REGION_RETIRE_TO(d) do { if (tur_region_depth() > (d)) tur_region_pop((d) + 1); } while (0)\n");
+            "#define TUR_REGION_RETIRE_TO(d) do { if (tur_region_depth() > (d)) tur_region_pop((d) + 1); } while (0)\n"
+            "#define TUR_REGION_FREE(p) tur_region_free((void *)(p))\n");
     } else {
         buf_puts(out,
             "#define TUR_REGION_NOTE(w) ((void)0)\n"
             "#define TUR_REGION_NOTE_WORDS(p, n) ((void)0)\n"
             "#define TUR_REGION_DEPTH() 0\n"
-            "#define TUR_REGION_RETIRE_TO(d) ((void)(d))\n");
+            "#define TUR_REGION_RETIRE_TO(d) ((void)(d))\n"
+            "#define TUR_REGION_FREE(p) free((void *)(p))\n");
     }
     buf_puts(out, "static int64_t tur_opt_value_checked(int64_t __o) __attribute__((unused));\n");
     buf_puts(out, "static int64_t tur_opt_value_checked(int64_t __o) {\n");
@@ -22482,7 +22847,204 @@ static int emit_program_inner(Buf *out, const Expr *program) {
             buf_write(&file, tlfields.data, tlfields.len);
             buf_puts(&file, "} TurTLBlock;\n");
             buf_puts(&file, "static pthread_key_t __tur_tl_key;\n");
-            buf_puts(&file, "static void __tur_tl_block_free(void *p) { free(p); }\n");
+            /* owned-containers-plan P6: a `^thread-local` place owns its
+             * value, so the thread's exit drops it -- nothing on that thread
+             * is calling it any more, and no other thread can reach it. */
+            {
+                Buf drops; buf_init(&drops);
+                /* P7: the glue of a boxed part the exit frees. */
+                Buf glue_decls; buf_init(&glue_decls);
+                /* P7: a container place frees its value by its descriptor,
+                 * through the program's own free (stdlib/vec.tur's
+                 * tur-owned-drop-word); without that function nothing is
+                 * freed (it leaks, as before). */
+                char *dropw = NULL;
+                for (uint32_t i2 = 0; i2 < n_items && !dropw; i2++) {
+                    const Expr *e2 = items[i2];
+                    const Binding *fb2 = (e2 && e2->kind == EX_FN_DEF && e2->as.fn_def_.fn)
+                                             ? e2->as.fn_def_.fn->binding : NULL;
+                    if (fb2 && fb2->name &&
+                        strcmp(fb2->name->name, "tur-owned-drop-word") == 0)
+                        dropw = name_for_binding(&ctx, fb2);
+                }
+                /* P7: a deep sum place's nodes go by stdlib/vec.tur's
+                 * tur-owned-sum-walk (which reaches tur-owned-drop-word
+                 * itself). */
+                char *walkw = NULL;
+                for (uint32_t i2 = 0; i2 < n_items && !walkw; i2++) {
+                    const Expr *e2 = items[i2];
+                    const Binding *fb2 = (e2 && e2->kind == EX_FN_DEF && e2->as.fn_def_.fn)
+                                             ? e2->as.fn_def_.fn->binding : NULL;
+                    if (fb2 && fb2->name &&
+                        strcmp(fb2->name->name, "tur-owned-sum-walk") == 0)
+                        walkw = name_for_binding(&ctx, fb2);
+                }
+                bool walk_used = false;
+                for (uint32_t i2 = 0; i2 < n_items; i2++) {
+                    const Expr *e2 = items[i2];
+                    if (!e2 || e2->kind != EX_DEF || !e2->as.def_.binding ||
+                        !e2->as.def_.binding->is_thread_local) continue;
+                    if (def_is_opaque_type_decl(e2)) continue;
+                    const Binding *tb = e2->as.def_.binding;
+                    if (owned_place_drops(tb)) {
+                        char *bn2 = name_for_binding(&ctx, tb);
+                        buf_printf(&drops, "    if (b->i_%s && b->v_%s) TUR_CLOSURE_DROP(b->v_%s);\n",
+                                   bn2, bn2, bn2);
+                        free(bn2);
+                        continue;
+                    }
+                    /* P7: an `(Option Pos)` place: the box its last value
+                     * holds. */
+                    const Type *sumt = owned_place_exit_sum(tb);
+                    if (sumt) {
+                        char *bn2 = name_for_binding(&ctx, tb);
+                        char slot[256];
+                        snprintf(slot, sizeof slot, "&b->v_%s", bn2);
+                        char *w = emit_glued_sum_box_word(&ctx, *sumt, slot);
+                        if (w)
+                            buf_printf(&drops, "    if (b->i_%s) { int64_t __w = %s; "
+                                       "if (__w) tur_region_free((void *)(intptr_t)__w); }\n",
+                                       bn2, w);
+                        free(w);
+                        free(bn2);
+                        continue;
+                    }
+                    /* P7: a sum of containers: its constructor's
+                     * containers, then a node. */
+                    const Type *cst = owned_place_exit_csum(tb);
+                    if (cst) {
+                        char *bn2 = name_for_binding(&ctx, tb);
+                        char guard[256], slot[256];
+                        snprintf(guard, sizeof guard, "b->i_%s", bn2);
+                        snprintf(slot, sizeof slot, "b->v_%s", bn2);
+                        emit_owned_csum_exit_free(&drops, guard, slot, cst, dropw);
+                        free(bn2);
+                        continue;
+                    }
+                    /* P7: a deep sum (a list, a tree of containers): every
+                     * node of its last value, by the walk. */
+                    const Type *dst = owned_place_exit_dsum(tb);
+                    if (dst) {
+                        if (walkw) {
+                            char *bn2 = name_for_binding(&ctx, tb);
+                            buf_printf(&drops, "    if (b->i_%s) (void)%s(", bn2, walkw);
+                            emit_owned_dsum_type_table(&drops, dst);
+                            buf_printf(&drops, ", (int64_t)(intptr_t)b->v_%s, 0, 0);\n", bn2);
+                            free(bn2);
+                            walk_used = true;
+                        }
+                        continue;
+                    }
+                    int64_t desc = dropw ? owned_place_exit_desc(tb) : 0;
+                    if (desc) {
+                        char *bn2 = name_for_binding(&ctx, tb);
+                        buf_printf(&drops, "    if (b->i_%s) (void)%s((int64_t)(intptr_t)b->v_%s, INT64_C(%lld));\n",
+                                   bn2, dropw, bn2, (long long)desc);
+                        free(bn2);
+                        continue;
+                    }
+                    const AdtDef *sd = (tb->type.kind == TY_ADT) ? tb->type.as.adt_.def : NULL;
+                    if (!sd || sd->n_ctors != 1 || !sd->ctors[0]) continue;
+                    /* P7: each thing the struct owns, by its path through
+                     * its nested parts -- a part stored boxed is read
+                     * through its pointer: containers (and optional ones),
+                     * glued sums' payload boxes, closures, rc counts, then
+                     * the outermost boxes (by their glue). */
+                    const char *lnames[4];
+                    const AdtDef *lthru[4];
+                    uint32_t ln = 0;
+                    int64_t fd = 0;
+                    uint8_t lk = 0;
+                    const Type *lt = NULL;
+                    const AdtDef *lbox = NULL;
+                    for (uint32_t li = 0;
+                         owned_place_exit_leaf(tb, li, &lk, lnames, lthru, &ln, &fd, &lt, &lbox);
+                         li++) {
+                        /* (a sum leaf frees its closures without the
+                         * stdlib's container free, and skips its
+                         * containers) */
+                        if (!ln || (lk == 0 && !dropw)) continue;
+                        char *bn2 = name_for_binding(&ctx, tb);
+                        Buf xb; buf_init(&xb);
+                        buf_printf(&xb, "b->v_%s", bn2);
+                        for (uint32_t k = 0; k < ln; k++) {
+                            char *fn2 = mangle_field_name(lnames[k]);
+                            if (k > 0 && lthru[k - 1]) {
+                                char *pmn = mangle_adt_name(lthru[k - 1]->name);
+                                Buf nb; buf_init(&nb);
+                                buf_printf(&nb, "((tur_adt_%s *)(intptr_t)(", pmn);
+                                buf_write(&nb, xb.data, xb.len);
+                                buf_printf(&nb, "))->%s", fn2);
+                                buf_free(&xb);
+                                xb = nb;
+                                free(pmn);
+                            } else {
+                                buf_printf(&xb, ".%s", fn2);
+                            }
+                            free(fn2);
+                        }
+                        buf_putc(&xb, '\0');
+                        const char *x = xb.data;
+                        if (lk == 0) {
+                            buf_printf(&drops, "    if (b->i_%s) (void)%s((int64_t)(intptr_t)%s, "
+                                       "INT64_C(%lld));\n", bn2, dropw, x, (long long)fd);
+                        } else if (lk == 1) {
+                            buf_printf(&drops, "    if (b->i_%s && %s) TUR_CLOSURE_DROP(%s);\n",
+                                       bn2, x, x);
+                        } else if (lk == 2) {
+                            buf_printf(&drops, "    if (b->i_%s && %s) { rc_strong_decrement("
+                                       "(RcControlBlock *)(%s)); rc_free_queue_drain(); }\n",
+                                       bn2, x, x);
+                        } else if (lk == 3 && lt) {
+                            Buf sb; buf_init(&sb);
+                            buf_printf(&sb, "&%s", x);
+                            buf_putc(&sb, '\0');
+                            char *w = emit_glued_sum_box_word(&ctx, *lt, sb.data);
+                            buf_free(&sb);
+                            if (w)
+                                buf_printf(&drops, "    if (b->i_%s) { int64_t __w = %s; "
+                                           "if (__w) tur_region_free((void *)(intptr_t)__w); }\n",
+                                           bn2, w);
+                            free(w);
+                        } else if (lk == 5 && lt) {
+                            char guard[256];
+                            snprintf(guard, sizeof guard, "b->i_%s", bn2);
+                            emit_owned_csum_exit_free(&drops, guard, x, lt, dropw);
+                        } else if (lk == 4 && lbox) {
+                            char *gmn = mangle_adt_name(lbox->name);
+                            buf_printf(&glue_decls, "static void drop_glue_tur_adt_%s(void *);\n",
+                                       gmn);
+                            buf_printf(&drops, "    if (b->i_%s && %s) drop_glue_tur_adt_%s("
+                                       "(void *)(intptr_t)(%s));\n", bn2, x, gmn, x);
+                            free(gmn);
+                        }
+                        buf_free(&xb);
+                        free(bn2);
+                    }
+                }
+                if (dropw && drops.len) {
+                    /* Declared with the stdlib's functions further down. */
+                    char decl[256];
+                    snprintf(decl, sizeof decl, "static int64_t %s(int64_t, int64_t);\n", dropw);
+                    buf_puts(&file, decl);
+                }
+                if (walk_used)
+                    buf_printf(&file, "static int64_t %s(int64_t, int64_t, int64_t, int64_t);\n",
+                               walkw);
+                free(walkw);
+                free(dropw);
+                if (glue_decls.len) buf_write(&file, glue_decls.data, glue_decls.len);
+                buf_free(&glue_decls);
+                if (drops.len) {
+                    buf_puts(&file, "static void __tur_tl_block_free(void *p) {\n");
+                    buf_puts(&file, "    TurTLBlock *b = (TurTLBlock *)p;\n");
+                    buf_write(&file, drops.data, drops.len);
+                    buf_puts(&file, "    free(p);\n}\n");
+                } else {
+                    buf_puts(&file, "static void __tur_tl_block_free(void *p) { free(p); }\n");
+                }
+                buf_free(&drops);
+            }
             buf_puts(&file, "static void __tur_tl_key_init(void) {\n");
             /* The one failure mode of this mechanism, checked rather than
              * ignored -- an unchecked pthread_key_create leaves the key
@@ -22497,7 +23059,23 @@ static int emit_program_inner(Buf *out, const Expr *program) {
             buf_puts(&file, "        b = (TurTLBlock *)calloc(1, sizeof *b);\n");
             buf_puts(&file, "        if (!b) { fprintf(stderr, \"tur: oom\\n\"); abort(); }\n");
             buf_puts(&file, "        pthread_setspecific(__tur_tl_key, b);\n");
-            buf_puts(&file, "    }\n    return b;\n}\n\n");
+            buf_puts(&file, "    }\n    return b;\n}\n");
+            /* The accessors are defined with their globals, after the lifted
+             * lambdas -- and a lambda may read or `set!` a thread-local. */
+            for (uint32_t i = 0; i < n_items; i++) {
+                const Expr *e2 = items[i];
+                if (e2->kind != EX_DEF || !e2->as.def_.binding ||
+                    !e2->as.def_.binding->is_thread_local) continue;
+                if (def_is_opaque_type_decl(e2)) continue;
+                char *bn2 = name_for_binding(&ctx, e2->as.def_.binding);
+                const char *tcn2 = type_c_name(e2->as.def_.binding->type);
+                buf_printf(&file, "static %s __tur_tl_get_%s(void);\n", tcn2, bn2);
+                buf_printf(&file, "static %s *__tur_tl_ref_%s(void) __attribute__((unused));\n",
+                           tcn2, bn2);
+                buf_printf(&file, "static void __tur_tl_set_%s(%s v);\n", bn2, tcn2);
+                free(bn2);
+            }
+            buf_puts(&file, "\n");
             /* KEYS band: the key must exist before any accessor runs, and the
              * DEFS band (which runs user code) is strictly later. */
             static_init_register("__tur_tl_key_init", STATIC_INIT_KEYS);
@@ -22562,6 +23140,11 @@ static int emit_program_inner(Buf *out, const Expr *program) {
                 buf_printf(&file, "    if (!b->i_%s) { b->i_%s = 1; b->v_%s = __tur_tl_initfn_%s(); }\n",
                            bn, bn, bn, bn);
                 buf_printf(&file, "    return b->v_%s;\n}\n", bn);
+                /* The slot, for a borrow (`(& g)`, `(& (. g f))`): valid
+                 * while this thread lives. */
+                buf_printf(&file, "static %s *__tur_tl_ref_%s(void) {\n", tcn, bn);
+                buf_printf(&file, "    (void)__tur_tl_get_%s();\n", bn);
+                buf_printf(&file, "    return &__tur_tl_block()->v_%s;\n}\n", bn);
                 buf_printf(&file, "static void __tur_tl_set_%s(%s v) {\n", bn, tcn);
                 buf_puts(&file,   "    TurTLBlock *b = __tur_tl_block();\n");
                 /* A write counts as initialization: it replaces the value the
@@ -24139,6 +24722,10 @@ static bool ffi_cb_param_supported(const Expr *e, const FnDef *fd, uint32_t j) {
      * one whose signature is not scalar (a scalar one became the poly
      * carrier instead). */
     const Binding *pb = fd->params ? fd->params[j] : NULL;
+    /* owned-containers-plan P6: a consumed parameter is dropped by the
+     * callee, and the box the host passes is the host's.  Keep the
+     * interpreted defn for such an export. */
+    if (pb && pb->own_consumed_param) return false;
     bool fat = pty->as.fn.boxed
             || (pb && (pb->is_fat ||
                        (pb->type.kind == TY_FN && emit_fn_binding_invokes_fat(pb))))

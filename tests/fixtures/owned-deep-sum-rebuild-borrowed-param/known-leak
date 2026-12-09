@@ -1,0 +1,2 @@
+docs/upcoming/owned-containers-plan.md
+P5 rebuild arguments: a borrowed list handed to a rebuild function is not an owner, so the callee frees nothing and the list it builds leaks.

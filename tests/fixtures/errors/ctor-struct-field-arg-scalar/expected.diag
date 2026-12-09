@@ -1,0 +1,2 @@
+error [TUR-E0001]
+function 'Box' arg 1: expected Pos, got int

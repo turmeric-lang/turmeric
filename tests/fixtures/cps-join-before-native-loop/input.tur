@@ -1,0 +1,23 @@
+;; A call into a handler-installing function, followed by a `while` whose
+;; body installs a handler: the call's join continuation is a resume frame,
+;; since the loop helper is entered with `__kont`.  It was a value-only frame
+;; and named an undeclared `__kont` (cps-join-before-native-loop-misses-kont).
+(defeffect Tick [] : int)
+(defn tk [] : int (+ 1 (perform (Tick))))
+(defn start [] : int
+  (handle (tk) (Tick [] k) (resume k 5)))
+(defn stop [] : int
+  (handle (tk) (Tick [] k) 0))
+(defn main [] : int
+  (println (start))
+  (let [^mut i 0 ^mut acc 0]
+    (while (< i 3)
+      (set! acc (+ acc (handle (tk) (Tick [] k) (resume k 1))))
+      (set! i (+ i 1)))
+    (println acc))
+  (println (stop))
+  (let [^mut j 0]
+    (while (< j 2)
+      (println (handle (tk) (Tick [] k) (resume k j)))
+      (set! j (+ j 1))))
+  0)

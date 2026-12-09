@@ -1,0 +1,2 @@
+owned-closure-from-global-getter/input.tur:13:19: error [TUR-E0719]
+it is bound to the result of a call that may hand back a global's value

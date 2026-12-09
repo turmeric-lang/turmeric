@@ -1,0 +1,134 @@
+;; owned-containers P5: an early `return` of a struct local's container --
+;; `(when d (return (.tag o)))` -- beside a value that hands on another
+;; container of it, or a fresh one; and a `return` of a fresh value beside a
+;; value that hands on one of its containers.  Each path frees the
+;; containers it does not hand on: a leaf after its value, a `return` as it
+;; leaves -- through a `let` binding that names it too, and with the same
+;; field handed on every path.  Before, no scope-exit drop could serve every
+;; path, so nothing was dropped, and the caller did not own what it was
+;; handed.
+(defstruct H [xs : (Vec int) tag : (Vec int)])
+(defstruct Inner [ys : (Vec int)])
+(defstruct Outer [inn : Inner tag : (Vec int)])
+
+(defn idv [v : (Vec int)] : (Vec int) v)
+
+;; a field returned early, a fresh value otherwise
+(defn ret-field-or-fresh [d : bool] : (Vec int)
+  (let [o (H (vec-of 1 2) (vec-of 3))]
+    (when d (return (.tag o)))
+    (vec-of 5 5 5 5)))
+
+;; a field returned early, the other field otherwise
+(defn ret-field-or-field [d : bool] : (Vec int)
+  (let [o (H (vec-of 1 2) (vec-of 3))]
+    (when d (return (.tag o)))
+    (.xs o)))
+
+;; a fresh value returned early, a field otherwise
+(defn ret-fresh-or-field [d : bool] : (Vec int)
+  (let [o (H (vec-of 1 2) (vec-of 3))]
+    (when d (return (vec-of 7)))
+    (.xs o)))
+
+;; ...and the value itself picks a field or a fresh one
+(defn ret-then-if [c : bool d : bool] : (Vec int)
+  (let [o (H (vec-of 1 2) (vec-of 3))]
+    (when d (return (.tag o)))
+    (if c (.xs o) (vec-of 5 5 5 5))))
+
+;; through a typed identity, a nested part's container, a match arm, twice
+(defn ret-identity [d : bool] : (Vec int)
+  (let [o (H (vec-of 1 2) (vec-of 3))]
+    (when d (return (idv (.tag o))))
+    (.xs o)))
+
+(defn ret-nested [d : bool] : (Vec int)
+  (let [o (Outer (Inner (vec-of 1 2)) (vec-of 3))]
+    (when d (return (.ys (.inn o))))
+    (.tag o)))
+
+(defn ret-match [k : int] : (Vec int)
+  (let [o (H (vec-of 1 2) (vec-of 3))]
+    (match k
+      0 (return (.tag o))
+      1 (return (vec-of 8 8 8))
+      _ (.xs o))))
+
+(defn ret-twice [k : int] : (Vec int)
+  (let [o (H (vec-of 1 2) (vec-of 3))]
+    (when (= k 0) (return (.tag o)))
+    (when (= k 1) (return (.tag o)))
+    (vec-of 9 9 9 9)))
+
+;; a `let` binding that names the field, returned early
+(defn ret-alias [d : bool] : (Vec int)
+  (let [o (H (vec-of 1 2) (vec-of 3))
+        t (.tag o)]
+    (when d (return t))
+    (.xs o)))
+
+;; the same field on every path: returned early and as the value
+(defn ret-every-path [d : bool] : (Vec int)
+  (let [o (H (vec-of 1 2) (vec-of 3))]
+    (when d (return (.tag o)))
+    (.tag o)))
+
+(defn ret-alias-every-path [d : bool] : (Vec int)
+  (let [o (H (vec-of 1 2) (vec-of 3))
+        t (.tag o)]
+    (when d (return t))
+    (.tag o)))
+
+;; the value hands a field on through its name, a `return` the other
+(defn ret-alias-value [d : bool] : (Vec int)
+  (let [o (H (vec-of 1 2) (vec-of 3))
+        u (.xs o)]
+    (when d (return (.tag o)))
+    u))
+
+(defn ret-two-aliases [d : bool] : (Vec int)
+  (let [o (H (vec-of 1 2) (vec-of 3))
+        t (.tag o)
+        u (.xs o)]
+    (when d (return t))
+    u))
+
+(defn ret-alias-inner-let [d : bool] : (Vec int)
+  (let [o (H (vec-of 1 2) (vec-of 3))]
+    (let [t (.tag o)]
+      (when d (return t))
+      (.xs o))))
+
+;; a scalar read of the container on the way out
+(defn ret-len [d : bool] : int
+  (let [o (H (vec-of 1 2) (vec-of 3))]
+    (when d (return (vec-len (.tag o))))
+    (vec-len (.xs o))))
+
+(defn main [] : int
+  (let [^mut i 0
+        ^mut a 0
+        ^mut b 0
+        ^mut c 0]
+    (while (< i 6)
+      (let [v (ret-field-or-fresh (= i 4))] (set! a (+ a (vec-len v))))
+      (let [v (ret-field-or-field (= i 4))] (set! a (+ a (vec-len v))))
+      (let [v (ret-fresh-or-field (= i 4))] (set! a (+ a (vec-len v))))
+      (let [v (ret-then-if (< i 3) (= i 4))] (set! a (+ a (vec-len v))))
+      (let [v (ret-identity (= i 1))] (set! b (+ b (vec-len v))))
+      (let [v (ret-nested (= i 1))] (set! b (+ b (vec-len v))))
+      (let [v (ret-match i)] (set! b (+ b (vec-len v))))
+      (let [v (ret-twice i)] (set! b (+ b (vec-len v))))
+      (set! b (+ b (ret-len (= i 1))))
+      (let [v (ret-alias (= i 1))] (set! c (+ c (vec-len v))))
+      (let [v (ret-every-path (= i 1))] (set! c (+ c (vec-len v))))
+      (let [v (ret-alias-every-path (= i 1))] (set! c (+ c (vec-len v))))
+      (let [v (ret-alias-value (= i 1))] (set! c (+ c (vec-len v))))
+      (let [v (ret-two-aliases (= i 1))] (set! c (+ c (vec-len v))))
+      (let [v (ret-alias-inner-let (= i 1))] (set! c (+ c (vec-len v))))
+      (set! i (+ i 1)))
+    (println a)
+    (println b)
+    (println c))
+  0)

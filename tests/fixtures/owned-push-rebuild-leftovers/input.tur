@@ -1,0 +1,56 @@
+;; owned-containers P5: a rebuild handed straight to a `^own` slot --
+;; `(vec-push! g (add o 2))` over a local the push moves, or over a fresh
+;; struct, `(add (mk0) 3)` -- frees what it replaced of its source after
+;; building the value, as a rebuild in a `let`'s value does.  A container the
+;; result still holds, at any depth (a swap moves one between a part and the
+;; top), is kept.
+
+(defstruct Row [a : (Vec int) b : (Vec int) n : int])
+(defn row0 [] : Row (Row (vec-of 1 2 3) (vec-of 1) 0))
+(defn radd [o : Row k : int] : Row (Row (.a o) (vec-of k) k))
+(defn rswp [o : Row] : Row (Row (.b o) (.a o) (.n o)))
+
+(defstruct Inner [ys : (Vec int)])
+(defstruct Outer [inn : Inner tag : (Vec int)])
+(defn mk0 [] : Outer (Outer (Inner (vec-of 1 2 3)) (vec-of 1)))
+(defn sumo [o : Outer] : int (+ (vec-len (.ys (.inn o))) (vec-len (.tag o))))
+(defn add [o : Outer k : int] : Outer (Outer (.inn o) (vec-of k)))
+(defn swp [o : Outer] : Outer (Outer (Inner (.tag o)) (.ys (.inn o))))
+(defn idt [o : Outer] : Outer (Outer (.inn o) (.tag o)))
+(defn newi [o : Outer] : Outer (Outer (Inner (vec-of 9)) (.tag o)))
+
+(defn main [] : int
+  (let [^mut k 0
+        g      (vec-new)]
+    (while (< k 20)
+      (let [o (row0)]
+        (vec-push! g (radd o 2)))
+      (let [o (row0)]
+        (vec-push! g (rswp o)))
+      (vec-push! g (radd (radd (row0) 1) 2))
+      (set! k (+ k 1)))
+    (println (vec-len g))                     ; 60
+    (println (vec-len (.a (vec-get g 1)))))   ; 1
+  (let [^mut k 0
+        g      (vec-new)
+        m      (mutmap-new)]
+    (while (< k 20)
+      (let [o (mk0)]
+        (vec-push! g (add o 2)))
+      (let [o (mk0)]
+        (vec-push! g (swp o)))
+      (let [o (mk0)]
+        (vec-push! g (idt o)))
+      (let [o (mk0)]
+        (vec-push! g (newi o)))
+      (vec-push! g (add (mk0) 3))
+      (vec-push! g (swp (add (mk0) 4)))
+      (let [o (mk0)]
+        (mutmap-set! m k k (add o 5)))
+      (set! k (+ k 1)))
+    (println (vec-len g))                     ; 120
+    (println (sumo (vec-get g 1)))            ; 4
+    (println (sumo (vec-get g 3)))            ; 2
+    (println (sumo (vec-get g 5)))            ; 4
+    (println (mutmap-len m)))                 ; 20
+  0)

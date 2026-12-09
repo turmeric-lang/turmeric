@@ -1,0 +1,19 @@
+;;; owned-containers-plan P5: the accumulate-and-return self tail call in a
+;;; program that uses perform/handle.  The CPS pass copies every function body
+;;; it walks; the copy must keep the loop-owned stamp on the self call's argument
+;;; (cps-pass-drops-node-stamps).
+;; build is called before, inside and beside a handled computation.
+(defeffect Log [msg : int] : nil)
+(defn build [n : int m : (Map int int)] : (Map int int)
+  (if (= n 0) m (build (- n 1) (map-assoc m n n))))
+(defn noisy [] #fx{Log} : int
+  (let [m (build 2 (map-new))]
+    (perform (Log (map-count m)))
+    (map-count m)))
+(defn main [] : int
+  (println (map-count (build 2 (build 3 (map-new)))))
+  (let [q (build 1 (build 0 (map-new)))]
+    (println (map-count q)))
+  (println (handle (noisy)
+    (Log [x] k) (do (println x) (resume k nil))))
+  0)

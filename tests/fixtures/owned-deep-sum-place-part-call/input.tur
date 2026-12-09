@@ -1,0 +1,68 @@
+;; A `^mut` global of a recursive sum of containers given a part of its own
+;; value back through a function that lends its list but for the node it
+;; hands back (a part parameter): `(set! g (dropn g 2))`.  The `set!` frees
+;; the nodes in front of that node and the vectors they hold, as it does for
+;; a pop `(match g (Cons v r) r ...)`.  Leak-checked.
+(defdata L (Nil) (Cons (Vec int) L))
+
+(defn mk [n : int] : L
+  (if (= n 0) (Nil) (Cons (vec-of n) (mk (- n 1)))))
+
+(defn len [^borrow l : L] : int
+  (match l
+    (Nil) 0
+    (Cons v r) (+ 1 (len r))))
+
+(defn tl [l : L] : L
+  (match l
+    (Cons v r) r
+    (Nil) (Nil)))
+
+(defn dropn [l : L k : int] : L
+  (if (= k 0)
+    l
+    (match l
+      (Cons v r) (dropn r (- k 1))
+      (Nil) (Nil))))
+
+(def ^mut g : L (Nil))
+
+;; on one arm of an `if`
+(defn step [c : bool] : int
+  (do (set! g (if c (dropn g 1) (mk 2)))
+      (len g)))
+
+;; twice in a row
+(defn pop-twice [] : int
+  (do (set! g (tl g))
+      (set! g (dropn g 1))
+      (len g)))
+
+(defn main [] : int
+  (set! g (mk 4))
+  (set! g (dropn g 2))
+  (println (len g))                       ; 2
+  (set! g (tl g))
+  (println (len g))                       ; 1
+  (println (step false))                  ; 2
+  (println (step true))                   ; 1
+  (set! g (mk 6))
+  (println (pop-twice))                   ; 4
+  (println (pop-twice))                   ; 2
+  ;; a part of a match binder of the old value
+  (set! g (match g
+            (Cons v r) (dropn r 1)
+            (Nil) (Nil)))
+  (println (len g))                       ; 0
+  (set! g (mk 3))
+  (set! g (dropn g 0))                    ; the old value itself: nothing freed
+  (println (len g))                       ; 3
+  ;; under a match on the global, which defers the free
+  (println (match g
+             (Cons v r) (do (set! g (dropn g 2))
+                            (vec-len v))
+             (Nil) 0))                    ; 1
+  (println (len g))                       ; 1
+  (set! g (dropn g 7))
+  (println (len g))                       ; 0
+  0)

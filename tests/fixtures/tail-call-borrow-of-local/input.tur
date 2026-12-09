@@ -1,0 +1,42 @@
+;; tail-call-borrow-of-local: a borrow of the caller's own local or parameter
+;; handed to a call in tail position.  The interpreter handed the caller's
+;; frame back before the callee read through the borrow (0, not 7), and the
+;; compiled self tail call looped, ending the local's scope -- or reassigning
+;; the parameter -- before the next turn read it (0, not 20000).
+(def g : int 5)
+
+(defn ilen [p : (& int)] : int @p)
+(defn tail-int [] : int
+  (let [n 7]
+    (ilen (& n))))
+(defn tail-param [n : int] : int
+  (ilen (& n)))
+
+;; a self tail call that passes a borrow of its own local: an ordinary call
+(defn walk [n : int acc : (& int)] : int
+  (if (= n 0)
+    @acc
+    (let [m (+ @acc 1)]
+      (walk (- n 1) (& m)))))
+;; a borrow of a parameter: the backedge would reassign it first
+(defn twice [n : int k : int acc : (& int)] : int
+  (if (= n 0)
+    (+ @acc k)
+    (twice (- n 1) (+ k 1) (& k))))
+;; a ref parameter passed on, or a borrow of a global, still loops
+(defn keep [n : int acc : (& int) k : int] : int
+  (if (= n 0)
+    (+ @acc k)
+    (keep (- n 1) acc (+ k 1))))
+(defn glob [n : int acc : (& int)] : int
+  (if (= n 0) @acc (glob (- n 1) (& g))))
+
+(defn main [] : int
+  (println (tail-int))
+  (println (tail-param 9))
+  (let [z 0]
+    (println (walk 20000 (& z)))
+    (println (twice 3 10 (& z)))
+    (println (keep 1000000 (& z) 0))
+    (println (glob 1000000 (& z))))
+  0)

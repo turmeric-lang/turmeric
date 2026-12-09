@@ -1,0 +1,42 @@
+;; owned-containers-plan P7: a read held out of a container that is not a
+;; local -- a field of a struct local, an element of a Vec -- across calls
+;; that cannot drop one of that container's elements: a reader handed the
+;; struct, the container or the outer Vec; a recursive walk over it; a pop
+;; out of the element itself; a lambda that captures the container but is
+;; not the one called.  Each is accepted (and freed: run with leak checking).
+(defstruct S [tag : int xs : (Vec (Vec int))])
+
+(defn show [^borrow s : S] : int (+ (.tag s) (vec-len (.xs s))))
+(defn cnt [vs : (Vec (Vec int))] : int (vec-len (vec-get vs 0)))
+(defn peekin [o : (Vec (Vec (Vec int)))] : int (vec-len (vec-get o 0)))
+(defn walk [vs : (Vec (Vec int)) i : int] : int
+  (if (< i (vec-len vs)) (walk vs (+ i 1)) i))
+
+(defn run [k : int] : int
+  (let [s (S 1 (vec-of (vec-of 1 2)))
+        o (vec-of (vec-of (vec-of 1 2 3)))]
+    (let [x (vec-get (.xs s) 0)
+          y (vec-get (vec-get o 0) 0)]
+      (show s)
+      (cnt (.xs s))
+      (peekin o)
+      (walk (.xs s) 0)
+      (vec-pop! (vec-get (.xs s) 0))
+      (+ (vec-len x) (vec-len y) (cnt (.xs s))))))
+
+(defn lam [k : int] : int
+  (let [v (vec-of (vec-of 1 2))
+        f (fn [] : int (vec-len (vec-get v 0)))
+        g (fn [] : int k)]
+    (let [x (vec-get v 0)]
+      (g)
+      (+ (vec-len x) (f)))))
+
+(defn main [] : int
+  (let [^mut i   0
+        ^mut acc 0]
+    (while (< i 100)
+      (set! acc (+ acc (run i) (lam i)))
+      (set! i (+ i 1)))
+    (println acc))
+  0)

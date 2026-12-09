@@ -1,0 +1,17 @@
+;; owned-containers: the same through a parameter `pick` only lends or
+;; hands back -- its caller still holds the argument, here a parameter of
+;; its own.
+(defn pick [v : (Vec int) c : int] : (Vec int)
+  (if (> c 0) v (vec-new)))
+
+(defn stash [^borrow v : (Vec int)] : int
+  (let [r    (pick v 1)
+        rows (vec-new)]
+    (vec-push! rows r)
+    (vec-len rows)))
+
+(defn main [] : int
+  (let [xs (vec-of 1 2)]
+    (println (stash xs))
+    (println (vec-len xs)))
+  0)

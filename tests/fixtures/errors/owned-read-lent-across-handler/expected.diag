@@ -1,0 +1,2 @@
+owned-read-lent-across-handler/input.tur:12:20: error [TUR-E0720]
+this read is lent to a call that may run code this function cannot see

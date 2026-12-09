@@ -1,0 +1,12 @@
+;; owned-containers-plan R1: a lambda that pushes a captured `^mut` Vec into
+;; another owner would hand the same Vec over on every call, while the local
+;; still owns it.  The local lives in a shared cell now
+;; (aggregate-mut-captured-by-lambda-copied-compiled), so the push names the
+;; cell's value, and the refusal says so.
+(defn main [] : int
+  (let [outer (vec-new) ^mut v (vec-of 1) f (fn [] : void (vec-push! outer v))]
+    (f)
+    (set! v (vec-of 2 2))
+    (println (vec-len v))
+    (println (vec-len outer)))
+  0)

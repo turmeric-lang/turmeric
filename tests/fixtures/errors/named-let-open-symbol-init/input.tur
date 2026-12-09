@@ -1,0 +1,10 @@
+;; A named let's loop variable seeded from a local whose type is still open --
+;; m0 is (map-new), a (Map K V) -- cannot be typed from it either.  The
+;; failure says to annotate the loop variable with concrete element types,
+;; as it does for an open initial value written in place.
+(defn main [] : int
+  (let [m0 (map-new)
+        m  (let loop [i 0 m m0]
+             (if (= i 3) m (loop (+ i 1) (map-assoc m i i))))]
+    (println (map-count m)))
+  0)

@@ -1,0 +1,58 @@
+;;; owned-containers-plan P5: a container local whose init is an `if` or
+;;; `match` with a fresh leaf and a borrowed-read leaf -- the get-or-default
+;;; idiom `(if (map-has? m k) (map-get m k) (vec-new))`.  The local may hold
+;;; an element its container owns, so it cannot be dropped outright; before,
+;;; the fresh default leaked on every path that made it.  Now each fresh leaf
+;;; records that it ran, and the scope drop runs only then: the default is
+;;; freed, the element is left to its container.
+;; Fixture body
+
+;; get-or-default from a persistent map, both ways
+(defn from-map [m : (Map int (Vec int)) k : int] : int
+  (let [v (if (map-has? m k) (map-get m k) (vec-new))]
+    (vec-len v)))
+
+;; ...and from a mutable map
+(defn from-mutmap [m : (MutableMap int (Vec int)) k : int] : int
+  (let [v (if (mutmap-has? m k k) (mutmap-get m k k) (vec-of 7 7 7))]
+    (vec-len v)))
+
+;; an early return leaves with the default too
+(defn early [m : (Map int (Vec int)) k : int] : int
+  (let [v (if (map-has? m k) (map-get m k) (vec-new))]
+    (when (= k 7) (return 70))
+    (vec-len v)))
+
+;; the map and the local in one let: the local is dropped first
+(defn one-let [k : int] : int
+  (let [m : (Map int (Vec int)) (map-assoc (map-new) 1 (vec-of 1 2))
+        v (if (map-has? m k) (map-get m k) (vec-of 5 5 5 5 5))]
+    (vec-len v)))
+
+(defn main [] : int
+  (let [m : (Map int (Vec int)) (map-assoc (map-new) 1 (vec-of 1 2))
+        mm : (MutableMap int (Vec int)) (mutmap-new)
+        vs : (Vec (Vec int)) (vec-new)]
+    (mutmap-set! mm 1 1 (vec-of 1))
+    (vec-push! vs (vec-of 1 2 3))
+    (println (from-map m 1))      ; 2
+    (println (from-map m 2))      ; 0
+    (println (from-mutmap mm 1))  ; 1
+    (println (from-mutmap mm 2))  ; 3
+    (println (early m 2))         ; 0
+    (println (early m 7))         ; 70
+    (println (one-let 1))         ; 2
+    (println (one-let 2))         ; 5
+    ;; a `match` init, and a nested `if` with a read on both sides
+    (let [a (match (vec-len vs) 0 (vec-new) 1 (vec-get vs 0) _ (vec-of 5))
+          b (if (> (vec-len vs) 3)
+              (vec-get vs 0)
+              (if (= (vec-len vs) 1) (vec-of 4 4) (vec-get vs 0)))]
+      (println (+ (vec-len a) (vec-len b))))   ; 5
+    ;; in a loop: a fresh flag per iteration
+    (let [^mut i 0]
+      (while (< i 3)
+        (let [v (if (< i (vec-len vs)) (vec-get vs i) (vec-of 9 9))]
+          (println (vec-len v)))
+        (set! i (+ i 1)))))
+  0)

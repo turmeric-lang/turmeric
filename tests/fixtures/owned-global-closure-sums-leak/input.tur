@@ -1,0 +1,103 @@
+;; owned-containers-plan P7: a `^mut` global whose type owns closures and
+;; nothing else, which is no place -- a generic recursive defdata (`(Hook
+;; int)`), a sum holding a `^copy` struct of a closure, a struct holding a
+;; recursive closure sum, an Option of a sum with a closure arm, a closure
+;; sum or struct whose initial value is a global's closure -- frees nothing
+;; at a `set!` (what it lets go of leaks, never freed twice), and R1 holds
+;; at the new value (errors/owned-global-closure-leak-not-owned).  These
+;; were TUR-E0722.  (Not leak-checked: they leak by design.)
+
+(defdata Hook [A] (On (fn [A] A) (Hook A)) (Off))
+(defstruct ^copy Handler [f : (fn [int] int) n : int])
+(defdata Slot (Full Handler) (Empty))
+(defdata Ch (Link (fn [int] int) Ch) (End))
+(defstruct Holder [c : Ch n : int])
+(defdata Act (Run (fn [int] int)) (Stop))
+(defdata E (Num int) (Add E E) (Fn (fn [int] int)))
+(defstruct SH [f : (fn [int] int) n : int])
+
+(def keep-me : (fn [int] int) (fn [x : int] : int (+ x 100)))
+
+(def ^mut hook : (Hook int) (Off))
+(def ^mut slot : Slot (Empty))
+(def ^mut holder : Holder (Holder (End) 0))
+(def ^mut act : Act (Run keep-me))
+(def ^mut expr : (Option E) None)
+(def ^mut sh : SH (SH keep-me 1))
+
+(defn run-hook [^borrow h : (Hook int) x : int] : int
+  (match h
+    (On f r) (run-hook r (f x))
+    (Off)    x))
+
+;; a closure parameter pushed under a generic recursive global
+(defn push-hook [f : (fn [int] int)] : nil
+  (set! hook (On f hook)))
+
+(defn use-slot [^borrow s : Slot] : int
+  (match s
+    (Full h) ((.f h) (.n h))
+    (Empty)  0))
+
+(defn sum-ch [^borrow c : Ch x : int] : int
+  (match c
+    (Link f t) (+ (f x) (sum-ch t x))
+    (End)      0))
+
+(defn use-act [^borrow a : Act] : int
+  (match a
+    (Run f) (f 1)
+    (Stop)  0))
+
+(defn ev [^borrow e : E] : int
+  (match e
+    (Num n)   n
+    (Add a b) (+ (ev a) (ev b))
+    (Fn f)    (f 3)))
+
+(defn main [] : int
+  ;; (Hook int): pushes and a pop
+  (set! hook (On (fn [x : int] : int (+ x 1)) (Off)))
+  (push-hook (fn [x : int] : int (* x 10)))
+  (println (run-hook hook 2))                    ;; (2*10)+1 = 21
+  (match hook
+    (On f r) (set! hook r)
+    (Off)    nil)
+  (println (run-hook hook 2))                    ;; 3
+  ;; a sum of a ^copy struct; a struct local is copied, not moved
+  (set! slot (Full (Handler (fn [x : int] : int (+ x 1)) 41)))
+  (println (use-slot slot))                      ;; 42
+  (let [h (Handler (fn [x : int] : int (* x 2)) 21)]
+    (set! slot (Full h))
+    (println ((.f h) 1)))                        ;; 2
+  (println (use-slot slot))                      ;; 42
+  ;; a struct of a recursive closure sum, kept whole under a new head
+  (set! holder (Holder (Link (fn [x : int] : int (+ x 1)) (End)) 1))
+  (println (sum-ch (.c holder) 5))               ;; 6
+  (let [s (Holder (Link (fn [x : int] : int (* x 3)) (End)) 2)]
+    (set! holder s))
+  (println (sum-ch (.c holder) 5))               ;; 15
+  (set! holder (Holder (Link (fn [x : int] : int 7) (.c holder)) 3))
+  (println (sum-ch (.c holder) 5))               ;; 22
+  ;; a closure sum started from a global's closure
+  (println (use-act act))                        ;; 101
+  (set! act (Run (fn [x : int] : int (+ x 2))))
+  (println (use-act act))                        ;; 3
+  (set! act (Stop))
+  (println (use-act act))                        ;; 0
+  (set! act (Run keep-me))
+  (println (use-act act))                        ;; 101
+  ;; an Option of a recursive sum with a closure arm
+  (set! expr (Some (Add (Num 1) (Fn (fn [x : int] : int (* x 5))))))
+  (match expr
+    (Some e) (println (ev e))                    ;; 16
+    None     (println 0))
+  (set! expr None)
+  ;; a struct of a closure started from a global's closure
+  (println ((.f sh) 1))                          ;; 101
+  (set! sh (SH (fn [x : int] : int (+ x 2)) 2))
+  (println ((.f sh) 1))                          ;; 3
+  (let [s (SH (fn [x : int] : int (+ x 9)) 3)]
+    (set! sh s))
+  (println ((.f sh) 1))                          ;; 10
+  0)

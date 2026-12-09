@@ -1,0 +1,32 @@
+;; owned-containers P5: a container field read of a struct a call builds
+;; fresh, handed straight to a callee that only reads it --
+;; (vec-len (.xs (make-box 1))) -- binds the struct first and frees its
+;; containers after the call.  A struct read out of a global is not the
+;; caller's, and is left alone.
+(defstruct Box [xs : (Vec int) ys : (Vec int) n : int])
+
+(defn make-box [c : int] : Box
+  (let [xs (vec-of 1 2)
+        ys (vec-of c c c)]
+    (Box xs ys c)))
+
+(defn sum2 [v : (Vec int)] : int
+  (+ (vec-get v 0) (vec-get v 1)))
+
+(defn keep [b : Box] : Box b)
+
+(def g-box (make-box 9))
+
+(defn get-g [] : Box g-box)
+
+(defn main [] : int
+  (println (vec-len (.xs (make-box 1))))
+  (println (vec-len (.ys (make-box 4))))
+  (println (sum2 (.ys (make-box 5))))
+  (println (+ 1 (sum2 (.xs (make-box 2)))))
+  (println (sum2 (.ys (keep (make-box 7)))))
+  (println (if (> (vec-len (.xs (make-box 3))) 1) 10 20))
+  (println (vec-len (.ys g-box)))
+  (println (vec-len (.xs (get-g))))
+  (println (sum2 (.ys (get-g))))
+  0)

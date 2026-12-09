@@ -1,0 +1,84 @@
+# aggregate-mut-captured-by-lambda-copied-compiled
+
+Severity: low-medium (a different answer on the compiled path and the
+interpreter, no diagnostic). A lambda that captures a `^mut` local holding a
+closure or an rc handle -- directly or inside a struct or sum -- reads the
+value the local had when the lambda was made, compiled and under `tur jit`.
+Under `tur --interpret` it reads the local's current value.
+
+Narrowed 2026-12-06: a `^mut` container, plain struct or plain sum
+(`Vec`, `MutableMap`, `Map`, `Set`, a struct of numbers, `(Option int)`, a
+`defdata` of numbers or containers) now moves into the shared cell, so those
+agree on every engine (fixtures `mut-aggregate-captured-by-lambda`,
+`mut-aggregate-captured-by-lambda-effects`, `mut-struct-captured-by-lambda-freed`,
+`gen-set-captured-mut-struct`). What is left is the types below.
+
+Narrowed again 2026-12-06: the first pass admitted a bare container but not
+one nested in a struct or sum, so `(Option (Vec int))`, `(Result (Vec int)
+cstr)`, `(defdata Bx (B (Vec int)) (E))` and a struct with a Vec field still
+copied (`lam` printed `1` compiled, `-1` interpreted; a gen assigning one was
+refused). `cell_plain_data_type` now takes a container handle anywhere inside
+(`mut-container-sum-captured-by-lambda`). Under `--enable=owned-containers` the
+cell's value is never handed to an `^own` slot
+(`errors/owned-mut-optc-captured-handed-to-own`) -- before, the copy let a
+callee free the Vec a lambda still read -- and the cell's containers leak
+rather than drop (`owned-container-in-mut-cell-never-dropped`).
+
+## Repro
+
+```turmeric
+(defstruct H [f : (fn [int] int)])
+(defn main [] : int
+  (let [^mut h (H (fn [x : int] : int (+ x 1))) f (fn [] : int ((.f h) 10))]
+    (set! h (H (fn [x : int] : int (+ x 2))))
+    (println (f)))
+  (let [^mut g (fn [x : int] : int (+ x 1)) f (fn [] : int (g 10))]
+    (set! g (fn [x : int] : int (+ x 2)))
+    (println (f)))
+  (let [^mut r (rc/of 1) f (fn [] : int (deref r))]
+    (set! r (rc/of 2))
+    (println (f)))
+  0)
+```
+
+`tur run` prints `11 11 1`; `tur --interpret` prints `12 12 2`.
+Flag-independent. A generator that `set!`s such a local is refused instead
+(`errors/gen-set-captured-mut-closure-struct`), since a gen's copy would make
+the assignment reach nothing.
+
+## Root cause
+
+`elab_let_mut_to_cell` (`src/compiler/elab_forms.c`) promotes a captured
+`^mut` into a `TurMutCell` only when `cell_elem_type_ok` admits its type:
+numbers, bool, cstr, sym, `any`, the containers, and structs and sums whose
+fields are those (`cell_plain_data_type`). A closure, an rc or a ref keeps
+the copying behaviour, because its scope-exit ownership -- the closure's env
+free, the rc release -- is not yet moved onto the cell, and a `set!` through
+the cell would have to free (or release) what it replaces. The interpreter
+shares every captured binding, so the engines answer differently for these.
+
+## Fix directions
+
+1. Admit closures and rc handles to the cell: the cell's write releases what
+   it replaces (rc: `rc_release`; closure: the env free, deferred while the
+   closure may be running, as a closure global's `set!` already is), and the
+   cell's scope-exit free (and the env free of the lambda that owns the cell)
+   drops the last value.
+2. A cheaper stopgap with the same answer on both engines: promote them and
+   leak what a `set!` replaces (a leak, never a use-after-free).
+3. Or refuse a lambda capturing such a `^mut` that a later `set!` reassigns,
+   so a program cannot silently depend on which engine runs it.
+
+Tried 2026-12-06 (direction 2, closures only): admitting `TY_FN` in
+`cell_elem_type_ok` gives the interpreter's answer for a lambda, a loop, a
+lambda's own `set!`, a `defer`, a gen and a performing function, with no
+use-after-free under ASan (the closures a `set!` replaces leak, and so does
+the cell's last). Two emit sites are not ready for a `void *` cell field and
+must be fixed first, since clang makes `-Wint-conversion` an error: a gen's
+state slot for a call through the cell is assigned the `(int64_t)` field read
+(`__g->__call_head_N = (int64_t)(cell)->v`), and the CPS backend's hoisted
+field write stores its `int64_t` slot into the field (`cell->v = slot`).
+Under `--enable=owned-containers` a push of the cell's closure is then
+refused (E0719), as it must be while the cell still holds it.
+
+Found writing `owned-deep-sum-mut-local-viewed` (owned-containers-plan P5).

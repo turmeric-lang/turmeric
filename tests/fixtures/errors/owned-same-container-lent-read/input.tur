@@ -1,0 +1,13 @@
+;; owned-containers-plan P5/P7: `f` lends a read of an element of `a` to `g`
+;; beside `b`, and `g` pops `b` before it reads its argument. Handed one
+;; container for both, the pop frees the element `g` was lent.
+(defn g [^borrow x : (Vec int) b : (Vec (Vec int))] : int
+  (do (vec-pop! b) (vec-len x)))
+
+(defn f [a : (Vec (Vec int)) b : (Vec (Vec int))] : int
+  (g (vec-get a 0) b))
+
+(defn main [] : int
+  (let [v (vec-of (vec-of 1 2))]
+    (println (f v v)))
+  0)

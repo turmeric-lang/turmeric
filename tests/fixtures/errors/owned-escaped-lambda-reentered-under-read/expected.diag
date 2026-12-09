@@ -1,0 +1,2 @@
+owned-escaped-lambda-reentered-under-read/input.tur:15:20: error [TUR-E0720]
+x borrows a container's element, so it cannot be used after a call that may run code this function cannot see

@@ -1,0 +1,4 @@
+TUR-E0719
+'gv' is a `^mut` global that owns its Vec
+'xs': argument 2 of 'vec-push!' is `^own`
+it is bound by a `match` on a global's value, which the global keeps

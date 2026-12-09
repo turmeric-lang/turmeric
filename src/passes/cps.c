@@ -11,6 +11,8 @@
 #include "typeclass.h"
 #include "effect.h"   /* effect_row_is_empty */
 #include "globals.h"
+#include "emit_split.h"   /* owned-containers-plan: g_emit_split */
+extern EmitSplitMode g_emit_split;
 #include "diag.h"     /* diag_file_path, for TUR_CPS_CENSUS */
 
 /* Phase 18: CPS transformation for delimited continuations
@@ -1754,6 +1756,219 @@ static void cps_color_fixpoint(CpsNode *nodes, uint32_t n) {
     }
 }
 
+/* owned-containers-plan: does anything in the program let a continuation be
+ * resumed more than once -- a `^multishot` (or resumable-payload) handler
+ * case, a cloneable or serializable capture, or `call/cc`? */
+static bool cps_multishot_visit(const Expr *c, void *ud);
+static bool cps_expr_has_multishot(const Expr *e) {
+    if (!e) return false;
+    switch (e->kind) {
+        case EX_CLONEABLE_RESET: case EX_CLONEABLE_SHIFT:
+        case EX_SERIAL_RESET: case EX_SERIAL_SHIFT:
+        case EX_CALLCC:
+            return true;
+        case EX_HANDLE: {
+            const struct HandleExpr *h = e->as.handle_.handle;
+            if (!h) return true;
+            for (uint8_t i = 0; i < h->n_cases; i++)
+                if (h->cases[i].cont_kind == CK_MULTISHOT || h->cases[i].resumable_payload)
+                    return true;
+            break;
+        }
+        case EX_FN:
+            return e->as.fn_.fn && cps_expr_has_multishot(e->as.fn_.fn->body);
+        case EX_CLOSURE:
+            return e->as.closure_.closure && e->as.closure_.closure->fn &&
+                   cps_expr_has_multishot(e->as.closure_.closure->fn->body);
+        case EX_FN_DEF:
+            return e->as.fn_def_.fn && cps_expr_has_multishot(e->as.fn_def_.fn->body);
+        default:
+            break;
+    }
+    bool found = false;
+    cps_visit_children(e, cps_multishot_visit, &found);
+    return found;
+}
+static bool cps_multishot_visit(const Expr *c, void *ud) {
+    if (cps_expr_has_multishot(c)) { *(bool *)ud = true; return true; }
+    return false;
+}
+static bool cps_program_has_multishot(const Expr *program) {
+    for (uint32_t i = 0; i < program->as.program.n; i++) {
+        const Expr *it = program->as.program.items[i];
+        if (!it) continue;
+        if (it->kind == EX_DEFMODULE && it->as.defmodule_.mod) {
+            const DefModule *m = it->as.defmodule_.mod;
+            for (uint32_t j = 0; j < m->n_body; j++)
+                if (cps_expr_has_multishot(m->body[j])) return true;
+            continue;
+        }
+        if (cps_expr_has_multishot(it)) return true;
+    }
+    return false;
+}
+
+/* owned-containers-plan P1: drop every Vec scope-exit drop (an EX_DEFER with
+ * owned_container_drop, elab_owned.c) from the `do` blocks of `e`.  Nested
+ * function bodies are colored -- and stripped -- on their own.  P2's element
+ * drop at a discard goes too: a `vec-set!`, `vec-drop-last!` or explicit
+ * `vec-free` the elaborator gave `owned` 4 (bit 2, ov_elem_patch) keeps its
+ * elements again, since a continuation resumed twice would run it twice over
+ * one moved closure. */
+static bool cps_strip_owned_visit(const Expr *c, void *ud);
+static void cps_strip_owned_container_drops(Expr *e) {
+    if (!e) return;
+    if (e->kind == EX_CALL && !e->as.call_.fn_expr && e->as.call_.fn_binding &&
+        e->as.call_.fn_binding->name && e->as.call_.n_args >= 2) {
+        const char *nm = e->as.call_.fn_binding->name->name;
+        Expr *last = e->as.call_.args[e->as.call_.n_args - 1];
+        if (last && last->kind == EX_INT_LIT && last->as.i == 4 &&
+            (strcmp(nm, "vec-set-o!") == 0 || strcmp(nm, "vec-drop-last-o!") == 0 ||
+             strcmp(nm, "vec-free-o") == 0))
+            last->as.i = 0;
+        /* The MutableMap twins (bit 0 frees the value discarded). */
+        if (last && last->kind == EX_INT_LIT && last->as.i == 1 &&
+            (strcmp(nm, "mutmap-set-o!") == 0 || strcmp(nm, "mutmap-delete-o!") == 0 ||
+             strcmp(nm, "mutmap-free-o") == 0))
+            last->as.i = 0;
+        /* P7: a local's container elements (bit 4, the descriptor from bit
+         * 24; a global's carry bit 3 too and are the place's to keep). */
+        if (last && last->kind == EX_INT_LIT && (last->as.i & 16) && !(last->as.i & 8) &&
+            (strcmp(nm, "vec-set-o!") == 0 || strcmp(nm, "vec-drop-last-o!") == 0 ||
+             strcmp(nm, "vec-free-o") == 0 || strcmp(nm, "mutmap-set-o!") == 0 ||
+             strcmp(nm, "mutmap-delete-o!") == 0 || strcmp(nm, "mutmap-free-o") == 0))
+            last->as.i = 0;
+    }
+    if (e->kind == EX_DO) {
+        uint32_t k = 0;
+        for (uint32_t i = 0; i < e->as.do_.n; i++) {
+            Expr *it = e->as.do_.items[i];
+            if (it && it->kind == EX_DEFER && it->as.defer_.owned_container_drop)
+                continue;
+            e->as.do_.items[k++] = it;
+        }
+        e->as.do_.n = k;
+    }
+    cps_visit_children(e, cps_strip_owned_visit, NULL);
+}
+static bool cps_strip_owned_visit(const Expr *c, void *ud) {
+    (void)ud;
+    cps_strip_owned_container_drops((Expr *)c);
+    return false;
+}
+
+/* owned-containers-plan P6 (elab_owned.c): the places -- `^mut` globals
+ * that hold a closure -- and the thread-rule warning. */
+uint32_t owned_place_count(void);
+const Binding *owned_place_binding(uint32_t id);
+void owned_place_warn_threads(uint32_t id);
+void owned_place_set_keeps(uint32_t id, bool keeps);
+void owned_place_rebuild_finalize(Expr *program);
+void owned_rebuild_exclusive_finalize(Expr *program);
+
+/* Is `file_id` one of the stdlib modules that can start a thread? */
+static bool cps_file_is_thread_module(uint16_t file_id) {
+    const char *path = diag_file_path(file_id);
+    if (!path || !strstr(path, "stdlib/")) return false;
+    const char *base = path;
+    for (const char *q = path; *q; q++)
+        if (*q == '/' || *q == '\\') base = q + 1;
+    static const char *const mods[] = { "thread.tur", "threadpool.tur", "future.tur",
+                                        "taskgroup.tur", "session.tur", "httpd.tur" };
+    for (size_t i = 0; i < sizeof mods / sizeof mods[0]; i++)
+        if (strcmp(base, mods[i]) == 0) return true;
+    return false;
+}
+
+/* Each `(tur-owned-place-replace ID old 1)` a place's `set!` became keeps
+ * its drop only when the place may drop (see elab_owned.c, P6): its last
+ * argument becomes 0 otherwise.  A place that keeps does not count either:
+ * its enter, leave and replace then name id 0, which the table ignores --
+ * in a threaded program that is what keeps a plain global's count, which
+ * is not synchronized, from being written by two threads at once.  A
+ * `^thread-local` place (wire ids 257-511) counts in its thread's own
+ * table, so the thread rule does not apply to it. */
+typedef struct { bool strip_all; bool threads; } CpsPlaceCtx;
+static bool cps_place_visit(const Expr *c, void *ud);
+static bool cps_place_keeps(uint32_t wire, const CpsPlaceCtx *cx, bool warn) {
+    uint32_t id = wire > 256 ? wire - 256 : wire;
+    const Binding *g = owned_place_binding(id);
+    if (cx->strip_all || !g || g->owned_place_uncounted) return true;
+    if ((wire > 256) != g->is_thread_local) return true;
+    if (cx->threads && !g->is_thread_local) {
+        if (warn) owned_place_warn_threads(id);   /* only where a `set!` is */
+        return true;
+    }
+    return false;
+}
+/* P7: a container place that is never reassigned needs no count -- nothing
+ * can free its container while a use runs -- so its uses' enter and leave
+ * name id 0.  (Every `set!` counts as a reassignment, top-level or not.) */
+static bool cps_place_counts(uint32_t wire) {
+    uint32_t id = wire > 256 ? wire - 256 : wire;
+    const Binding *g = owned_place_binding(id);
+    return !g || !g->owned_place_kind || g->owned_place_has_set;
+}
+static bool cps_place_call_is(const Expr *x, const char *nm, uint32_t n) {
+    return x->kind == EX_CALL && !x->as.call_.fn_expr && x->as.call_.fn_binding &&
+           x->as.call_.fn_binding->name &&
+           strcmp(x->as.call_.fn_binding->name->name, nm) == 0 &&
+           x->as.call_.n_args == n && x->as.call_.args[0] &&
+           x->as.call_.args[0]->kind == EX_INT_LIT;
+}
+static void cps_place_finalize(Expr *x, const CpsPlaceCtx *cx) {
+    if (!x) return;
+    if (cps_place_call_is(x, "tur-owned-place-replace", 3) && x->as.call_.args[2] &&
+        x->as.call_.args[2]->kind == EX_INT_LIT) {
+        if (cps_place_keeps((uint32_t)x->as.call_.args[0]->as.i, cx, true)) {
+            x->as.call_.args[0]->as.i = 0;
+            x->as.call_.args[2]->as.i = 0;
+        }
+    } else if (cps_place_call_is(x, "tur-owned-place-enter", 1) ||
+               cps_place_call_is(x, "tur-owned-place-leave", 1)) {
+        uint32_t wire = (uint32_t)x->as.call_.args[0]->as.i;
+        if (wire != 0 && (cps_place_keeps(wire, cx, false) || !cps_place_counts(wire)))
+            x->as.call_.args[0]->as.i = 0;
+    } else if (cps_place_call_is(x, "tur-owned-place-state", 1) ||
+               cps_place_call_is(x, "tur-owned-place-park", 2)) {
+        /* P7: a container place's `set!`.  State 0 keeps the old one. */
+        uint32_t wire = (uint32_t)x->as.call_.args[0]->as.i;
+        if (wire != 0 && cps_place_keeps(wire, cx, x->as.call_.n_args == 1))
+            x->as.call_.args[0]->as.i = 0;
+    }
+    /* P7: a closure a global's Vec discards goes to the place (bit 3 of the
+     * helper's `owned`, the place's wire id from bit 8); a place that keeps
+     * keeps it too. */
+    if (x->kind == EX_CALL && !x->as.call_.fn_expr && x->as.call_.fn_binding &&
+        x->as.call_.fn_binding->name && x->as.call_.n_args >= 2) {
+        const char *nm = x->as.call_.fn_binding->name->name;
+        uint32_t n = x->as.call_.n_args;
+        Expr *last = x->as.call_.args[n - 1];
+        if (((strcmp(nm, "vec-set-o!") == 0 && n == 4) ||
+             (strcmp(nm, "vec-drop-last-o!") == 0 && n == 2) ||
+             (strcmp(nm, "mutmap-set-o!") == 0 && n == 5) ||
+             (strcmp(nm, "mutmap-delete-o!") == 0 && n == 4)) &&
+            last && last->kind == EX_INT_LIT && (last->as.i & 8) && last->as.i >= 256 &&
+            cps_place_keeps((uint32_t)((last->as.i >> 8) & 0xFFFF), cx, true))
+            last->as.i = 0;
+    }
+    if (x->kind == EX_CLOSURE && x->as.closure_.closure && x->as.closure_.closure->fn)
+        cps_place_finalize(x->as.closure_.closure->fn->body, cx);
+    if (x->kind == EX_FN && x->as.fn_.fn)
+        cps_place_finalize(x->as.fn_.fn->body, cx);
+    cps_visit_children(x, cps_place_visit, (void *)cx);
+}
+static bool cps_place_visit(const Expr *c, void *ud) {
+    cps_place_finalize((Expr *)c, (const CpsPlaceCtx *)ud);
+    return false;
+}
+
+/* owned-containers-plan: the last coloring kept owned-container drops (no
+ * continuation can be resumed twice; see cps_color_program).  A drop that
+ * lives outside a colored body -- a closure env's glue -- reads it. */
+static bool g_cps_owned_drops_kept;
+bool cps_owned_drops_kept(void) { return g_cps_owned_drops_kept; }
+
 void cps_color_program(Arena *a, Expr *program) {
     (void)a;
     if (!program || program->kind != EX_PROGRAM) return;
@@ -1911,9 +2126,47 @@ void cps_color_program(Arena *a, Expr *program) {
         }
     }
 
+    /* owned-containers-plan: a colored body's block tails run once per
+     * resume, so a container's scope-exit drop there is sound only when no
+     * continuation can be resumed twice.  That needs a multi-shot construct
+     * somewhere in the program; a whole-program compile with none (the
+     * usual case -- most functions are colored only because an indirect call
+     * MIGHT reach a control op) keeps its drops.  A library or split unit
+     * cannot see every handler, so it strips as before. */
+    bool strip_owned = true;
+    if (g_opt_owned_containers && !g_build_shared_lib &&
+        g_emit_split == EMIT_SPLIT_NONE && !cps_program_has_multishot(program))
+        strip_owned = false;
+    g_cps_owned_drops_kept = !strip_owned;
+
+    /* owned-containers-plan P6: whether each place drops what a `set!`
+     * replaces, decided for the whole program. */
+    if (g_opt_owned_containers && owned_place_count() > 0) {
+        CpsPlaceCtx pc = { strip_owned, false };
+        for (uint32_t i = 0; i < n && !pc.threads; i++)
+            if (nodes[i].fd->binding &&
+                cps_file_is_thread_module(nodes[i].fd->binding->span.file_id))
+                pc.threads = true;
+        for (uint32_t id = 1; id <= owned_place_count(); id++) {
+            const Binding *g = owned_place_binding(id);
+            uint32_t wire = id + (g && g->is_thread_local ? 256 : 0);
+            owned_place_set_keeps(id, cps_place_keeps(wire, &pc, false));
+        }
+        for (uint32_t i = 0; i < n; i++) cps_place_finalize(nodes[i].fd->body, &pc);
+        for (uint32_t i = 0; i < program->as.program.n; i++)
+            if (program->as.program.items[i] &&
+                program->as.program.items[i]->kind != EX_FN_DEF)
+                cps_place_finalize(program->as.program.items[i], &pc);
+        owned_place_rebuild_finalize(program);
+    }
+    /* ...and whether each rebuild call's argument is the callee's alone. */
+    if (g_opt_owned_containers) owned_rebuild_exclusive_finalize(program);
+
     /* Write results back as additive IR metadata, then free scratch. */
     for (uint32_t i = 0; i < n; i++) {
         nodes[i].fd->cps_colored = nodes[i].colored;
+        if (nodes[i].colored && strip_owned)
+            cps_strip_owned_container_drops(nodes[i].fd->body);
         free(nodes[i].edges);
     }
     /* cps-catch-unwind-cannot-cross-an-effect-capture: the thunks a colored
@@ -2132,6 +2385,21 @@ static void mark_fn_needs_cloneable_cps(FnDef *fd) {
     }
 }
 
+/* A rebuilt node of `e`'s kind: what `expr_new` gives (the payload zeroed for
+ * the case to fill), plus `e`'s own stamps outside the payload -- the drops
+ * after it (any_drop_after, sum_box_drop_after) and the owned-containers
+ * facts (owned_*).  Those live on the node, not in its kind's payload, and a
+ * node rebuilt without them lost them in every program this pass runs over:
+ * the loop-owned argument of a self tail call stopped freeing what it
+ * replaced as soon as a `perform` appeared anywhere in the program
+ * (docs/archive/cps-pass-drops-node-stamps.md). */
+static Expr *cps_rebuilt_node(Arena *a, const Expr *e) {
+    Expr *out = (Expr *)arena_alloc(a, sizeof(Expr));
+    *out = *e;
+    memset(&out->as, 0, sizeof out->as);
+    return out;
+}
+
 /* Helper: transform an expression, marking functions that contain shift */
 static Expr *cps_mark_expr(Arena *a, Expr *e) {
     if (!e) return NULL;
@@ -2152,7 +2420,7 @@ static Expr *cps_mark_expr(Arena *a, Expr *e) {
                 new_bindings[i].init = cps_mark_expr(a, e->as.let_.bindings[i].init);
             }
             Expr *new_body = cps_mark_expr(a, e->as.let_.body);
-            Expr *out = expr_new(a, EX_LET, e->type, e->span);
+            Expr *out = cps_rebuilt_node(a, e);
             out->as.let_.bindings = new_bindings;
             out->as.let_.n = e->as.let_.n;
             out->as.let_.body = new_body;
@@ -2164,7 +2432,7 @@ static Expr *cps_mark_expr(Arena *a, Expr *e) {
             Expr *new_then = cps_mark_expr(a, e->as.if_.then_);
             Expr *new_else = e->as.if_.else_or_null ? 
                 cps_mark_expr(a, e->as.if_.else_or_null) : NULL;
-            Expr *out = expr_new(a, EX_IF, e->type, e->span);
+            Expr *out = cps_rebuilt_node(a, e);
             out->as.if_.cond = new_cond;
             out->as.if_.then_ = new_then;
             out->as.if_.else_or_null = new_else;
@@ -2176,7 +2444,7 @@ static Expr *cps_mark_expr(Arena *a, Expr *e) {
             for (uint32_t i = 0; i < e->as.do_.n; i++) {
                 new_items[i] = cps_mark_expr(a, e->as.do_.items[i]);
             }
-            Expr *out = expr_new(a, EX_DO, e->type, e->span);
+            Expr *out = cps_rebuilt_node(a, e);
             out->as.do_.items = new_items;
             out->as.do_.n = e->as.do_.n;
             return out;
@@ -2185,7 +2453,7 @@ static Expr *cps_mark_expr(Arena *a, Expr *e) {
         case EX_WHILE: {
             Expr *new_cond = cps_mark_expr(a, e->as.while_.cond);
             Expr *new_body = cps_mark_expr(a, e->as.while_.body);
-            Expr *out = expr_new(a, EX_WHILE, e->type, e->span);
+            Expr *out = cps_rebuilt_node(a, e);
             out->as.while_.cond = new_cond;
             out->as.while_.body = new_body;
             return out;
@@ -2193,7 +2461,7 @@ static Expr *cps_mark_expr(Arena *a, Expr *e) {
         
         case EX_SET: {
             Expr *new_value = cps_mark_expr(a, e->as.set_.value);
-            Expr *out = expr_new(a, EX_SET, e->type, e->span);
+            Expr *out = cps_rebuilt_node(a, e);
             out->as.set_.target = e->as.set_.target;
             out->as.set_.value = new_value;
             return out;
@@ -2202,7 +2470,7 @@ static Expr *cps_mark_expr(Arena *a, Expr *e) {
         case EX_DEF:
             if (e->as.def_.init) {
                 Expr *new_init = cps_mark_expr(a, e->as.def_.init);
-                Expr *out = expr_new(a, EX_DEF, e->type, e->span);
+                Expr *out = cps_rebuilt_node(a, e);
                 out->as.def_.binding = e->as.def_.binding;
                 out->as.def_.init = new_init;
                 return out;
@@ -2214,7 +2482,7 @@ static Expr *cps_mark_expr(Arena *a, Expr *e) {
             for (uint32_t i = 0; i < e->as.builtin.n; i++) {
                 new_args[i] = cps_mark_expr(a, e->as.builtin.args[i]);
             }
-            Expr *out = expr_new(a, EX_BUILTIN, e->type, e->span);
+            Expr *out = cps_rebuilt_node(a, e);
             out->as.builtin.spec = e->as.builtin.spec;
             out->as.builtin.args = new_args;
             out->as.builtin.n = e->as.builtin.n;
@@ -2249,7 +2517,7 @@ static Expr *cps_mark_expr(Arena *a, Expr *e) {
             if (cps_fn_needs_cloneable_transform(new_fd)) {
                 cps_compute_live_at_shift(a, new_fd->body);
             }
-            Expr *out = expr_new(a, EX_FN_DEF, e->type, e->span);
+            Expr *out = cps_rebuilt_node(a, e);
             out->as.fn_def_.fn = new_fd;
             return out;
         }
@@ -2270,7 +2538,7 @@ static Expr *cps_mark_expr(Arena *a, Expr *e) {
             if (cps_fn_needs_cloneable_transform(new_fn)) {
                 cps_compute_live_at_shift(a, new_fn->body);
             }
-            Expr *out = expr_new(a, EX_FN, e->type, e->span);
+            Expr *out = cps_rebuilt_node(a, e);
             out->as.fn_.fn = new_fn;
             return out;
         }
@@ -2280,7 +2548,7 @@ static Expr *cps_mark_expr(Arena *a, Expr *e) {
             for (uint32_t i = 0; i < e->as.call_.n_args; i++) {
                 new_args[i] = cps_mark_expr(a, e->as.call_.args[i]);
             }
-            Expr *out = expr_new(a, EX_CALL, e->type, e->span);
+            Expr *out = cps_rebuilt_node(a, e);
             /* Struct-assign the whole call_ member first so every field --
              * abi_bindings / n_abi_bindings (the named-tyvar substitution emit
              * uses to mint ABI specializations), dict_arg, is_poly_call,
@@ -2311,7 +2579,7 @@ static Expr *cps_mark_expr(Arena *a, Expr *e) {
             *new_closure = *closure;
             new_closure->fn = new_fn;
             
-            Expr *out = expr_new(a, EX_CLOSURE, e->type, e->span);
+            Expr *out = cps_rebuilt_node(a, e);
             out->as.closure_.closure = new_closure;
             return out;
         }
@@ -2319,7 +2587,7 @@ static Expr *cps_mark_expr(Arena *a, Expr *e) {
         case EX_RETURN: {
             Expr *new_value = e->as.return_.value ? 
                 cps_mark_expr(a, e->as.return_.value) : NULL;
-            Expr *out = expr_new(a, EX_RETURN, e->type, e->span);
+            Expr *out = cps_rebuilt_node(a, e);
             out->as.return_.value = new_value;
             /* The elaborator hangs this return's drop bookkeeping on the node
              * itself: the bindings already handed on along this path (moved)
@@ -2334,6 +2602,8 @@ static Expr *cps_mark_expr(Arena *a, Expr *e) {
             out->as.return_.n_moved = e->as.return_.n_moved;
             out->as.return_.owned = e->as.return_.owned;
             out->as.return_.n_owned = e->as.return_.n_owned;
+            out->as.return_.owned_hands = e->as.return_.owned_hands;
+            out->as.return_.n_owned_hands = e->as.return_.n_owned_hands;
             if (e->as.return_.n_owed > 0) {
                 uint32_t n = e->as.return_.n_owed;
                 Expr **owed = (Expr **)arena_alloc(a, n * sizeof(Expr *));
@@ -2347,7 +2617,7 @@ static Expr *cps_mark_expr(Arena *a, Expr *e) {
         
         case EX_PANIC: {
             Expr *new_payload = cps_mark_expr(a, e->as.panic_.payload);
-            Expr *out = expr_new(a, EX_PANIC, e->type, e->span);
+            Expr *out = cps_rebuilt_node(a, e);
             out->as.panic_.payload = new_payload;
             return out;
         }
@@ -2362,12 +2632,13 @@ static Expr *cps_mark_expr(Arena *a, Expr *e) {
                 }
             }
             
-            Expr *out = expr_new(a, EX_DEFER, e->type, e->span);
+            Expr *out = cps_rebuilt_node(a, e);
             out->as.defer_.body = new_body;
             out->as.defer_.captures = new_captures;
             out->as.defer_.n_captures = e->as.defer_.n_captures;
             out->as.defer_.is_drop_glue = e->as.defer_.is_drop_glue;
             out->as.defer_.spec_drop_of = e->as.defer_.spec_drop_of;
+            out->as.defer_.owned_container_drop = e->as.defer_.owned_container_drop;
             return out;
         }
         
@@ -2397,7 +2668,7 @@ static Expr *cps_mark_expr(Arena *a, Expr *e) {
         /* Phase 18: Delimited continuations - pass through but mark */
         case EX_RESET: {
             Expr *new_body = cps_mark_expr(a, e->as.reset_.body);
-            Expr *out = expr_new(a, EX_RESET, e->type, e->span);
+            Expr *out = cps_rebuilt_node(a, e);
             out->as.reset_.body = new_body;
             return out;
         }
@@ -2405,7 +2676,7 @@ static Expr *cps_mark_expr(Arena *a, Expr *e) {
         case EX_SHIFT: {
             Expr *new_k_fn = cps_mark_expr(a, e->as.shift_.k_fn);
             Expr *new_body = cps_mark_expr(a, e->as.shift_.body);
-            Expr *out = expr_new(a, EX_SHIFT, e->type, e->span);
+            Expr *out = cps_rebuilt_node(a, e);
             out->as.shift_.k_fn = new_k_fn;
             out->as.shift_.body = new_body;
             return out;
@@ -2414,7 +2685,7 @@ static Expr *cps_mark_expr(Arena *a, Expr *e) {
         case EX_SHIFT0: {
             Expr *new_k_fn = cps_mark_expr(a, e->as.shift0_.k_fn);
             Expr *new_body = cps_mark_expr(a, e->as.shift0_.body);
-            Expr *out = expr_new(a, EX_SHIFT0, e->type, e->span);
+            Expr *out = cps_rebuilt_node(a, e);
             out->as.shift0_.k_fn = new_k_fn;
             out->as.shift0_.body = new_body;
             return out;
@@ -2422,7 +2693,7 @@ static Expr *cps_mark_expr(Arena *a, Expr *e) {
 
         case EX_SERIAL_RESET: {
             Expr *new_body = cps_mark_expr(a, e->as.serial_reset_.body);
-            Expr *out = expr_new(a, EX_SERIAL_RESET, e->type, e->span);
+            Expr *out = cps_rebuilt_node(a, e);
             out->as.serial_reset_.body = new_body;
             return out;
         }
@@ -2430,7 +2701,7 @@ static Expr *cps_mark_expr(Arena *a, Expr *e) {
         case EX_SERIAL_SHIFT: {
             Expr *new_k_fn = cps_mark_expr(a, e->as.serial_shift_.k_fn);
             Expr *new_body = cps_mark_expr(a, e->as.serial_shift_.body);
-            Expr *out = expr_new(a, EX_SERIAL_SHIFT, e->type, e->span);
+            Expr *out = cps_rebuilt_node(a, e);
             out->as.serial_shift_.k_fn = new_k_fn;
             out->as.serial_shift_.body = new_body;
             return out;
@@ -2439,7 +2710,7 @@ static Expr *cps_mark_expr(Arena *a, Expr *e) {
         /* Phase B2: Cloneable continuations - pass through but mark */
         case EX_CLONEABLE_RESET: {
             Expr *new_body = cps_mark_expr(a, e->as.cloneable_reset_.body);
-            Expr *out = expr_new(a, EX_CLONEABLE_RESET, e->type, e->span);
+            Expr *out = cps_rebuilt_node(a, e);
             out->as.cloneable_reset_.body = new_body;
             return out;
         }
@@ -2447,7 +2718,7 @@ static Expr *cps_mark_expr(Arena *a, Expr *e) {
         case EX_CLONEABLE_SHIFT: {
             Expr *new_k_fn = cps_mark_expr(a, e->as.cloneable_shift_.k_fn);
             Expr *new_body = cps_mark_expr(a, e->as.cloneable_shift_.body);
-            Expr *out = expr_new(a, EX_CLONEABLE_SHIFT, e->type, e->span);
+            Expr *out = cps_rebuilt_node(a, e);
             out->as.cloneable_shift_.k_fn = new_k_fn;
             out->as.cloneable_shift_.body = new_body;
             /* live_captures will be filled by cps_compute_live_at_shift */
@@ -2484,7 +2755,7 @@ static Expr *cps_mark_expr(Arena *a, Expr *e) {
             ResumeExpr *new_resume = arena_alloc(a, sizeof(ResumeExpr));
             new_resume->k = new_k;
             new_resume->value = new_value;
-            Expr *out = expr_new(a, EX_RESUME, e->type, e->span);
+            Expr *out = cps_rebuilt_node(a, e);
             out->as.resume_.resume = new_resume;
             return out;
         }
@@ -2495,7 +2766,7 @@ static Expr *cps_mark_expr(Arena *a, Expr *e) {
             DiscontinueExpr *new_dc = arena_alloc(a, sizeof(DiscontinueExpr));
             new_dc->k = new_k;
             new_dc->exception = new_exception;
-            Expr *out = expr_new(a, EX_DISCONTINUE, e->type, e->span);
+            Expr *out = cps_rebuilt_node(a, e);
             out->as.discontinue_.discontinue = new_dc;
             return out;
         }
@@ -2505,7 +2776,7 @@ static Expr *cps_mark_expr(Arena *a, Expr *e) {
             for (uint32_t i = 0; i < e->as.program.n; i++) {
                 new_items[i] = cps_mark_expr(a, e->as.program.items[i]);
             }
-            Expr *out = expr_new(a, EX_PROGRAM, e->type, e->span);
+            Expr *out = cps_rebuilt_node(a, e);
             out->as.program.items = new_items;
             out->as.program.n = e->as.program.n;
             return out;

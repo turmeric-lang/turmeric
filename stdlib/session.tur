@@ -51,7 +51,7 @@
 ;;;       (let [s (send s 42)] (close s) (session-join t))))   ; => prints 42
 ;;;
 ;;; Since: turi-session-expansion S2
-(defn session-spawn [^fat f : (fn [] nil)] : SessionPeer
+(defn session-spawn [^linear ^fat f : (fn [] nil)] : SessionPeer
   ```c
   pthread_t *tid = (pthread_t *)malloc(sizeof(pthread_t));
   if (!tid) { fprintf(stderr, "session-spawn: out of memory\n"); abort(); }

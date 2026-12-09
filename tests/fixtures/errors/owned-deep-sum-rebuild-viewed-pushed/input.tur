@@ -1,0 +1,34 @@
+;; owned-containers P5: a list a rebuild function (`app`) builds over a
+;; local, pushed into a vector, while a binder of a match on that local is
+;; read after the call.  `app` moves the containers of the local's nodes
+;; into the value the vector now owns, and the binder still points at those
+;; nodes: the vector's drop frees what `(sum r)` reads.  The push is
+;; refused (it was a use-after-free); reading `r` before the call is fine.
+(defdata L (Nil) (Cons (Vec int) L))
+
+(defn mk [n : int] : L
+  (if (= n 0) (Nil) (Cons (vec-of n) (mk (- n 1)))))
+
+(defn sum [^borrow l : L] : int
+  (match l
+    (Nil) 0
+    (Cons v r) (+ (vec-get v 0) (sum r))))
+
+(defn app [a : L b : L] : L
+  (match a
+    (Nil) b
+    (Cons v r) (Cons v (app r b))))
+
+(defn f [] : int
+  (let [t (mk 3)
+        r (match t
+            (Cons v r) r
+            (Nil) (Nil))]
+    (let [ws (vec-new)]
+      (vec-push! ws (app t (mk 1)))
+      (println (sum (vec-get ws 0))))
+    (sum r)))
+
+(defn main [] : int
+  (println (f))
+  0)

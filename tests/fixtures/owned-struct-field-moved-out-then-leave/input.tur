@@ -1,0 +1,104 @@
+;; owned-containers P5: a container field of a struct local moved into an
+;; owner as a statement, with a `return` or `panic` around it.  A `return`
+;; after the take leaves without the field (it is the owner's now); one
+;; before it, or on a path that did not take it, drops it.  A take on an arm
+;; that never ends -- `(do (push rows (.xs a)) (return 5))` -- leaves the
+;; field to every path that reaches past the statement, so those may still
+;; read it, push to it, or hand it out.
+(defstruct G [xs : (Vec int) ys : (Vec int) n : int])
+(defn mk [k : int] : G (G (vec-of k) (vec-of k (+ k 1)) k))
+
+;; a `return` strictly after an unconditional take
+(defn ret-after [k : int rows : (Vec (Vec int))] : int
+  (let [a (mk 2)]
+    (vec-push! rows (.xs a))
+    (when (= k 1) (return 7))
+    (vec-len (.ys a))))
+
+;; a `return` before the take, in the statement that holds it
+(defn ret-before [k : int rows : (Vec (Vec int))] : int
+  (let [a (mk 2)]
+    (do (when (= k 1) (return 3)) (vec-push! rows (.xs a)))
+    (vec-len (.ys a))))
+
+;; take then return on one arm: the other arm still has the field after
+(defn take-and-leave [k : int rows : (Vec (Vec int))] : int
+  (let [a (mk 2)]
+    (if (= k 0)
+      (do (vec-push! rows (.xs a)) (return 5))
+      (println "keep"))
+    (vec-len (.xs a))))
+
+;; ... with a return before the take on that arm, and a push after
+(defn leave-guarded [k : int rows : (Vec (Vec int))] : int
+  (let [a (mk 2)]
+    (if (< k 2)
+      (do (when (= k 1) (return 1)) (vec-push! rows (.xs a)) (return 2))
+      (println "keep"))
+    (vec-push! (.xs a) 9)
+    (vec-len (.xs a))))
+
+;; a take that panics on its arm (never taken here)
+(defn take-or-panic [k : int rows : (Vec (Vec int))] : int
+  (let [a (mk 2)]
+    (when (= k 0)
+      (vec-push! rows (.xs a))
+      (panic "boom"))
+    (vec-len (.xs a))))
+
+;; a `match`: one arm takes and returns, one takes, one keeps
+(defn mixed [k : int rows : (Vec (Vec int))] : int
+  (let [a (mk 2)]
+    (match k
+      0 (do (vec-push! rows (.xs a)) (return 9))
+      1 (vec-push! rows (.xs a))
+      _ (println "keep"))
+    (vec-len (.ys a))))
+
+;; a `return` on the arm that keeps the field
+(defn ret-on-kept-arm [k : int rows : (Vec (Vec int))] : int
+  (let [a (mk 2)]
+    (if (= k 0)
+      (vec-push! rows (.xs a))
+      (do (when (= k 1) (return 1)) (println "keep")))
+    (vec-len (.ys a))))
+
+;; the field handed out past an arm that took it and left
+(defn hand-out [k : int rows : (Vec (Vec int))] : (Vec int)
+  (let [a (mk 2)]
+    (when (= k 0) (vec-push! rows (.xs a)) (return (vec-of 77 78)))
+    (.xs a)))
+(defn hand-out-len [k : int rows : (Vec (Vec int))] : int
+  (let [v (hand-out k rows)] (vec-len v)))
+
+;; a take in a later binding of the `let`
+(defn in-binding [k : int rows : (Vec (Vec int))] : int
+  (let [a  (mk 2)
+        n0 (do (when (= k 0) (vec-push! rows (.xs a)) (return 4)) 0)
+        n  (vec-len (.xs a))]
+    (+ n n0 10)))
+
+(defn main [] : int
+  (let [rows (:: (vec-new) (Vec (Vec int)))]
+    (println (ret-after 0 rows))
+    (println (ret-after 1 rows))
+    (println (ret-before 0 rows))
+    (println (ret-before 1 rows))
+    (println (take-and-leave 0 rows))
+    (println (take-and-leave 1 rows))
+    (println (leave-guarded 0 rows))
+    (println (leave-guarded 1 rows))
+    (println (leave-guarded 2 rows))
+    (println (take-or-panic 1 rows))
+    (println (mixed 0 rows))
+    (println (mixed 1 rows))
+    (println (mixed 2 rows))
+    (println (ret-on-kept-arm 0 rows))
+    (println (ret-on-kept-arm 1 rows))
+    (println (ret-on-kept-arm 2 rows))
+    (println (hand-out-len 0 rows))
+    (println (hand-out-len 1 rows))
+    (println (in-binding 0 rows))
+    (println (in-binding 1 rows))
+    (println (vec-len rows))
+    0))

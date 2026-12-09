@@ -1,0 +1,76 @@
+;; owned-containers-plan P5: a part parameter whose function hands back the
+;; parameter itself on one path, a sub-node through its own recursive call,
+;; a sub-node of a sub-node (a nested match), or another part function's
+;; value over one.  The caller walks what it lent but for the value.
+(defdata L (Nil) (Cons (Vec int) L))
+(defdata T (Leaf) (Node (Vec int) T T))
+
+(defn mk [n : int] : L
+  (if (= n 0) (Nil) (Cons (vec-of n) (mk (- n 1)))))
+
+(defn len [^borrow l : L] : int
+  (match l
+    (Nil)      0
+    (Cons v r) (+ 1 (len r))))
+
+;; the parameter itself when k is 0, else a sub-node through recursion
+(defn dropn [l : L k : int] : L
+  (if (= k 0)
+    l
+    (match l
+      (Cons v r) (dropn r (- k 1))
+      (Nil)      (Nil))))
+
+;; a sub-node of a sub-node, or the parameter itself
+(defn tl2 [l : L] : L
+  (match l
+    (Cons v r) (match r
+                 (Cons w s) s
+                 (Nil)      r)
+    (Nil)      l))
+
+;; another part function's value over one
+(defn twice [l : L] : L
+  (tl2 (tl2 l)))
+
+(defn mkt [n : int] : T
+  (if (= n 0) (Leaf) (Node (vec-of n) (mkt (- n 1)) (mkt (- n 1)))))
+
+(defn size [^borrow t : T] : int
+  (match t
+    (Leaf)       0
+    (Node v a b) (+ 1 (+ (size a) (size b)))))
+
+;; down the left spine of a tree
+(defn leftn [t : T k : int] : T
+  (if (= k 0)
+    t
+    (match t
+      (Node v a b) (leftn a (- k 1))
+      (Leaf)       (Leaf))))
+
+(defn right [t : T] : T
+  (match t
+    (Node v a b) b
+    (Leaf)       t))
+
+(defn main [] : int
+  (println (len (dropn (mk 5) 2)))
+  (println (len (dropn (mk 3) 0)))
+  (println (len (tl2 (mk 5))))
+  (println (len (twice (mk 6))))
+  (println (len (tl2 (mk 1))))
+  (println (size (leftn (mkt 4) 2)))
+  (println (size (right (leftn (mkt 4) 1))))
+  (let [x (mkt 3)
+        y (right x)]
+    (println (size y)))
+  (let [a (mk 4)
+        b (dropn a 2)
+        c (dropn b 1)]
+    (println (len c)))
+  (let [xs (:: (vec-new) (Vec L))]
+    (vec-push! xs (dropn (mk 4) 1))
+    (vec-push! xs (dropn (mk 3) 0))
+    (println (vec-len xs)))
+  0)

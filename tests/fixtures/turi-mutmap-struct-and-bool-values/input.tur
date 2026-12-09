@@ -1,0 +1,31 @@
+;; turi-mutmap-struct-value-read-untagged: a MutableMap keeps a value's word
+;; and drops its tag, and `mutmap-get` returns its `V` with no ascription to
+;; re-tag it from where the call's type is concrete.  Under --interpret a
+;; struct value's field read the TuriStruct header (`.y` printed 2) and a
+;; container field crashed `vec-len`; a bool value printed `1`.
+(defstruct P [x : int y : int])
+(defstruct H [ys : (Vec int) tag : (Vec int)])
+
+(defn main [] : int
+  (let [m (mutmap-new)
+        n (mutmap-new)
+        f (mutmap-new)
+        s (mutmap-new)
+        b (mutmap-new)]
+    (mutmap-set! m 1 1 (P 7 9))
+    (mutmap-set! n 1 1 (H (vec-of 7) (vec-of 8 8 8 8)))
+    (mutmap-set! f 1 1 7.1)
+    (mutmap-set! s 1 1 "hi")
+    (mutmap-set! b 1 1 true)
+    (println (.y (mutmap-get m 1 1)))               ; 9
+    (let [p : P (mutmap-get m 1 1)]
+      (println (+ (.x p) (.y p))))                  ; 16
+    (let [h (mutmap-get n 1 1)]
+      (println (vec-len (.ys h))))                  ; 1
+    (println (vec-len (.tag (mutmap-get n 1 1))))   ; 4
+    (println (+ 0.25 (mutmap-get f 1 1)))           ; 7.35
+    (println (mutmap-get s 1 1))                    ; hi
+    (println (mutmap-get b 1 1))                    ; true
+    (let [c : bool (mutmap-get b 1 1)]
+      (println (if c "yes" "no"))))                 ; yes
+  0)

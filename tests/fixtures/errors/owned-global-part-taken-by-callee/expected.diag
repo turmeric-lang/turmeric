@@ -1,0 +1,9 @@
+TUR-E0719
+'l0': argument 1 of 'grab-l' is `^own`
+but it is a global, which keeps it
+'p0': argument 1 of 'grab-p' is `^own`
+'h0': argument 1 of 'grab-h' is `^own`
+'p1': argument 1 of 'stash-p' is `^own`
+'h1': argument 1 of 'pass-h' is `^own`
+it is bound by a `match` on a global's value, which the global keeps
+it is bound to a global's value, which the global still owns

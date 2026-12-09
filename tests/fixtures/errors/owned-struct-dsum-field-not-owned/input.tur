@@ -1,0 +1,35 @@
+;; owned-containers-plan P7: a struct global of recursive sums of containers
+;; frees nothing on `set!`, but it keeps what it is given, so R1 holds at the
+;; value.  A deep sum place's value (`h` frees it on its next `set!`), a
+;; builder handed a container its caller keeps, and a local moved in and then
+;; used again are each refused.
+
+(defdata L (Cons (Vec int) L) (Nil))
+(defstruct S [n : int l : L])
+
+(def ^mut g : S (S 0 (Nil)))
+(def ^mut h : L (Nil))
+
+(defn share [] : int
+  (set! g (S 1 h))
+  0)
+
+(defn mk [v : (Vec int)] : S (S 1 (Cons v (Nil))))
+
+(defn give [] : int
+  (let [v (vec-of 1 2)]
+    (set! g (mk v))
+    (vec-len v)))
+
+(defn used [] : int
+  (let [xs (vec-of 1 2)]
+    (set! g (S 1 (Cons xs (Nil))))
+    (vec-len xs)))
+
+(defn used2 [] : int
+  (let [s (S 1 (Cons (vec-of 1) (Nil)))]
+    (set! g s)
+    (.n s)))
+
+(defn main [] : int
+  (+ (share) (give) (used) (used2)))

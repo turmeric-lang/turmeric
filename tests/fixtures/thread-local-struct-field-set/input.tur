@@ -1,0 +1,26 @@
+;; thread-local-struct-field-set-not-an-lvalue: `(set! (.x g) v)` on a
+;; `^thread-local` struct global writes this thread's slot through its
+;; reference accessor, `(*__tur_tl_ref_g())`.  It wrote through the
+;; by-value read, `(__tur_tl_get_g()).x = ...`, which is not an lvalue, and
+;; cc refused the program.  A by-value struct, a struct of a float and an
+;; int, and a field read back after the write.
+(defstruct P [x : int y : int])
+(defstruct Q [w : float n : int])
+
+(def ^mut ^thread-local g : P (P 1 2))
+(def ^mut ^thread-local q : Q (Q 0.5 0))
+
+(defn bump [] : int
+  (set! (.y g) (+ (. g y) 10))
+  (. g y))
+
+(defn main [] : int
+  (set! (.x g) 5)
+  (println (+ (. g x) (. g y)))
+  (println (bump))
+  (println (bump))
+  (set! (.w q) 2.25)
+  (set! (.n q) (. g y))
+  (println (. q w))
+  (println (. q n))
+  0)

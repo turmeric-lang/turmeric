@@ -1,0 +1,144 @@
+;; owned-containers P5: a `^mut` container local whose elements own
+;; something -- a Map of Vecs, a Vec of Vecs, a Vec of closures, a
+;; MutableMap of Vecs, a Map of closures, a Vec of structs of containers --
+;; reassigned with `set!` frees the container it replaces with its elements,
+;; as one whose elements own nothing does.  (Before, only the latter did, and
+;; each `(set! g (add-edge g ...))` of a graph leaked the old version.)
+(defstruct Row [items : (Vec int) tag : int])
+
+(defn mk [n : int] : (Vec int)
+  (let [v (vec-new)
+        ^mut i 0]
+    (while (< i n) (vec-push! v i) (set! i (+ i 1)))
+    v))
+
+;; A graph as a persistent Map of adjacency Vecs.
+(defn add-edge [g : (Map int (Vec int)) a : int b : int] : (Map int (Vec int))
+  (if (map-has? g a)
+    (let [ns (map-get g a)
+          nv (vec-new)
+          ^mut i 0]
+      (while (< i (vec-len ns))
+        (vec-push! nv (vec-get ns i))
+        (set! i (+ i 1)))
+      (vec-push! nv b)
+      (map-assoc g a nv))
+    (map-assoc g a (vec-of b))))
+
+(defn build [n : int] : (Map int (Vec int))
+  (let [^mut g (map-new)
+        ^mut i 0]
+    (while (< i n)
+      (set! g (add-edge g i (+ i 1)))
+      (set! g (add-edge g i (+ i 2)))
+      (set! i (+ i 1)))
+    g))
+
+(defn reach [g : (Map int (Vec int)) start : int] : int
+  (let [^mut seen (set-new)
+        q (vec-of start)
+        ^mut qi 0]
+    (while (< qi (vec-len q))
+      (let [x (vec-get q qi)]
+        (when (not (set-member? seen (hash x) x))
+          (set! seen (set-add seen (hash x) x))
+          (when (map-has? g x)
+            (let [ns (map-get g x)
+                  ^mut j 0]
+              (while (< j (vec-len ns))
+                (vec-push! q (vec-get ns j))
+                (set! j (+ j 1)))))))
+      (set! qi (+ qi 1)))
+    (set-count seen)))
+
+;; A Vec of Vecs, regrown each turn.
+(defn grow [vs : (Vec (Vec int))] : (Vec (Vec int))
+  (let [out (vec-new)
+        ^mut i 0]
+    (while (< i (vec-len vs))
+      (vec-push! out (mk (+ (vec-len (vec-get vs i)) 1)))
+      (set! i (+ i 1)))
+    (vec-push! out (mk 1))
+    out))
+
+(defn total [vs : (Vec (Vec int))] : int
+  (let [^mut s 0
+        ^mut i 0]
+    (while (< i (vec-len vs))
+      (set! s (+ s (vec-len (vec-get vs i))))
+      (set! i (+ i 1)))
+    s))
+
+(defn regrow [] : int
+  (let [^mut vs (vec-of (mk 0))
+        ^mut k 0]
+    (while (< k 4)
+      (set! vs (grow vs))
+      (set! k (+ k 1)))
+    (total vs)))
+
+;; The double buffer: a fresh local handed over as the inner let's last act.
+(defn double-buffer [] : int
+  (let [^mut cur (vec-of (mk 1) (mk 2))
+        ^mut k 0]
+    (while (< k 3)
+      (let [nx (grow cur)]
+        (set! cur nx))
+      (set! k (+ k 1)))
+    (total cur)))
+
+;; A Vec of closures.
+(defn adders [n : int] : (Vec (fn [int] int))
+  (let [out (vec-new)
+        ^mut i 0]
+    (while (< i n)
+      (let [j i] (vec-push! out (fn [x : int] : int (+ x j))))
+      (set! i (+ i 1)))
+    out))
+
+(defn closures [] : int
+  (let [^mut fs (adders 2)
+        ^mut acc 0]
+    (set! acc (+ acc ((vec-get fs 1) 10)))
+    (set! fs (adders 3))
+    (set! acc (+ acc ((vec-get fs 2) 10)))
+    acc))
+
+;; A MutableMap of Vecs.
+(defn mutmap-of-vecs [] : int
+  (let [^mut mm (mutmap-new)]
+    (mutmap-set! mm (hash 1) 1 (mk 3))
+    (set! mm (mutmap-new))
+    (mutmap-set! mm (hash 2) 2 (mk 4))
+    (mutmap-len mm)))
+
+;; A persistent Map of closures.
+(defn handlers [] : int
+  (let [^mut hs (map-assoc (map-new) 1 (fn [x : int] : int (+ x 1)))
+        ^mut k 0]
+    (while (< k 3)
+      (let [j k]
+        (set! hs (map-assoc hs k (fn [x : int] : int (+ x j)))))
+      (set! k (+ k 1)))
+    (+ (map-count hs) ((map-get hs 2) 40))))
+
+;; A Vec of structs of containers.
+(defn rows [] : int
+  (let [^mut rs (vec-of (Row (mk 2) 1))]
+    (set! rs (vec-of (Row (mk 3) 2) (Row (mk 4) 3)))
+    (set! rs (vec-of (Row (mk 5) 4)))
+    (+ (vec-len (. (vec-get rs 0) items)) (vec-len rs))))
+
+(defn main [] : int
+  (let [g (build 5)]
+    (println (map-count g))
+    (println (reach g 0))
+    (println (reach g 3)))
+  (println (reach (build 3) 1))
+  (println (regrow))
+  (println (double-buffer))
+  (println (closures))
+  (println (mutmap-of-vecs))
+  (println (handlers))
+  (println (rows))
+  0)

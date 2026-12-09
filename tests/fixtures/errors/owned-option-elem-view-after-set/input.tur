@@ -1,0 +1,8 @@
+;; A view of an (Option (Vec int)) element read cannot be used after a
+;; vec-set! replaced (and freed) that element.
+(defn main [] : int
+  (let [v (vec-new)]
+    (vec-push! v (Some (vec-of 2)))
+    (let [o (vec-get v 0)]
+      (println (match o (Some ys) (do (vec-set! v 0 (None)) (vec-len ys)) (None) 0))))
+  0)

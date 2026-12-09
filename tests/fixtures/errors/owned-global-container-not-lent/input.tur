@@ -1,0 +1,33 @@
+;; owned-containers-plan P7, R2: a global that owns its container and is
+;; reassigned can only be lent -- a `set!` frees the old container, and any
+;; use that keeps it would outlive the free.  Each use below is refused at
+;; its own place (the `set!` comes after them, so it is the second of the
+;; two that the compiler meets):
+;;
+;;   get-items   -- returns it
+;;   alias-items -- binds it with `let` (use the global itself)
+;;   free-items  -- frees it (reassign it instead)
+;;   hold-items  -- stores it in a struct
+;;
+;; `total` only lends it, and `snapshot` returns a global that is never
+;; reassigned, so neither is refused.
+
+(defstruct Holder [v : (Vec int)])
+
+(def ^mut items : (Vec int) (vec-new))
+(def ^mut fixed : (Vec int) (vec-new))
+
+(defn total [v : (Vec int)] : int (vec-len v))
+(defn get-items [] : (Vec int) items)
+(defn alias-items [] : int (let [v items] (vec-len v)))
+(defn free-items [] : nil (vec-free items))
+(defn hold-items [] : Holder (Holder items))
+(defn snapshot [] : (Vec int) fixed)
+
+(defn refill [] : nil
+  (set! items (vec-of 1 2 3)))
+
+(defn main [] : int
+  (refill)
+  (println (total items))
+  0)

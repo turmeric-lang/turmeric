@@ -1,0 +1,44 @@
+;; owned-containers-plan P5: a local of a recursive sum of containers -- a
+;; list whose nodes each hold a Vec -- frees every node and what it holds at
+;; scope exit (tur-owned-sum-walk), the first node too, and in a self tail
+;; call loop before the backedge.
+
+(defdata L (Cons (Vec int) L) (Nil))
+
+(defn total [^borrow s : L] : int
+  (match s
+    (Cons v r) (+ (vec-len v) (total r))
+    (Nil) 0))
+
+(defn mk [k : int] : L
+  (Cons (vec-of k k) (Cons (vec-of 1) (Nil))))
+
+(defn once [k : int] : int
+  (let [s (mk k)]
+    (total s)))
+
+;; The drop fires before the jump; the loop stays a loop.
+(defn go [k : int acc : int] : int
+  (if (= k 2000)
+    acc
+    (let [s (mk k)]
+      (go (+ k 1) (+ acc (total s))))))
+
+;; Built here, over a fresh local list.
+(defn built [] : int
+  (let [s (Cons (vec-of 1 2 3) (Cons (vec-of 4) (Cons (vec-new) (Nil))))]
+    (total s)))
+
+;; A part handed out: nothing of the local is freed (it leaks, as before).
+(defn rest-len [k : int] : int
+  (let [s (mk k)]
+    (match s
+      (Cons v r) (vec-len v)
+      (Nil) 0)))
+
+(defn main [] : int
+  (println (once 3))
+  (println (go 0 0))
+  (println (built))
+  (println (rest-len 5))
+  0)

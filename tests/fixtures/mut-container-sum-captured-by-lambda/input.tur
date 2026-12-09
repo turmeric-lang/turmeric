@@ -1,0 +1,115 @@
+;; aggregate-mut-captured-by-lambda-copied-compiled: a captured `^mut` struct
+;; or sum that holds a container -- `(Option (Vec int))`, `(Result (Vec int)
+;; cstr)`, a `defdata` or `defstruct` with a Vec field -- moves into the
+;; shared cell, as a bare container and a plain struct or sum already did.
+;; Compiled, every read below used to see the value the local had when the
+;; lambda was made (1 1 1 9 1 1 ...), a generator that assigned one was
+;; refused, and a performing function's lambda read the stale value; the
+;; interpreter shares every captured binding.
+(defeffect Tick [] : int)
+(defdata Bx (B (Vec int)) (E))
+(defstruct S [v : (Vec int) n : int])
+
+(defn rl [r : (Option (Vec int))] : int (match r (Some v) (vec-len v) (None) -1))
+(defn rb [r : Bx] : int (match r (B v) (vec-len v) (E) -1))
+(defn rbb [^borrow r : Bx] : int (match r (B v) (vec-len v) (E) -1))
+
+;; the lambda clears it
+(defn lam [] : int
+  (let [^mut o (some (vec-of 1))
+        f (fn [] : int (do (set! o (none)) 0))]
+    (f)
+    (rl o)))
+
+(defn lam2 [] : int
+  (let [^mut o (B (vec-of 1))
+        f (fn [] : int (do (set! o (E)) 0))]
+    (f)
+    (rb o)))
+
+;; one lambda reads it, another replaces it
+(defn lam3 [] : int
+  (let [^mut o (B (vec-of 1 2))
+        g (fn [] : int (rbb o))
+        f (fn [] : int (do (set! o (B (vec-of 1 2 3))) 0))]
+    (println (g))         ; 2
+    (f)
+    (println (rbb o))     ; 3
+    (g)))                 ; 3
+
+;; the cell's value handed out as the let's value
+(defn ret1 [] : (Option (Vec int))
+  (let [^mut o (some (vec-of 1))
+        f (fn [] : int (do (set! o (some (vec-of 1 2 3))) 0))]
+    (f)
+    o))
+
+;; a lambda called in a loop
+(defn loop1 [] : int
+  (let [^mut o (some (vec-of 1))
+        f (fn [k : int] : int (do (set! o (some (vec-of k k))) k))]
+    (let [^mut i 0] (while (< i 5) (f i) (set! i (+ i 1))))
+    (rl o)))
+
+(defn st1 [] : int
+  (let [^mut s (S (vec-of 1 2) 7)
+        f (fn [] : int (do (set! s (S (vec-of 1 2 3 4) 9)) 0))]
+    (f)
+    (+ (vec-len (.v s)) (.n s))))
+
+(defn res1 [] : int
+  (let [^mut r : (Result (Vec int) cstr) (ok (vec-of 1))
+        f (fn [] : int (do (set! r (err "x")) 0))]
+    (f)
+    (match r (Ok v) (vec-len v) (Err e) -5)))
+
+;; a defer's set! reaches the local too
+(defn df1 [] : int
+  (let [^mut o (some (vec-of 1))]
+    (do (defer (set! o (none))) 0)
+    (rl o)))
+
+;; a performing function: the set!'s value performs, the lambda reads after
+(defn work [] : int
+  (let [^mut o (some (vec-of 1)) f (fn [] : int (rl o))]
+    (set! o (some (vec-of 1 2 (perform (Tick)))))
+    (f)))
+
+(defn work2 [] : int
+  (let [^mut o (B (vec-of 1)) f (fn [] : int (rb o))]
+    (set! o (B (vec-of 1 2 3 (perform (Tick)))))
+    (f)))
+
+(defn effs [] : int
+  (println (handle (work) (Tick [] k) (resume k 10)))     ; 3
+  (println (handle (work2) (Tick [] k) (resume k 10)))    ; 4
+  0)
+
+;; a generator that assigns one is shared with its caller
+(defn gens [] : int
+  (let [^mut o (some (vec-of 1))
+        g (gen [] (set! o (some (vec-of 1 2))) (yield (rl o)) (set! o (none)) (yield (rl o)))]
+    (println (gen-unwrap (gen-next g)))                   ; 2
+    (println (rl o))                                      ; 2
+    (println (gen-unwrap (gen-next g)))                   ; -1
+    (println (rl o)))                                     ; -1
+  (let [^mut b (B (vec-of 1))
+        g (gen [] (set! b (B (vec-of 1 2 3))) (yield (rb b)) (set! b (E)) (yield (rb b)))]
+    (println (gen-unwrap (gen-next g)))                   ; 3
+    (println (rb b))                                      ; 3
+    (println (gen-unwrap (gen-next g)))                   ; -1
+    (println (rb b)))                                     ; -1
+  0)
+
+(defn main [] : int
+  (println (lam))                                         ; -1
+  (println (lam2))                                        ; -1
+  (println (lam3))                                        ; 2 3 3
+  (println (rl (ret1)))                                   ; 3
+  (println (loop1))                                       ; 2
+  (println (st1))                                         ; 13
+  (println (res1))                                        ; -5
+  (println (df1))                                         ; -1
+  (effs)
+  (gens)
+  0)

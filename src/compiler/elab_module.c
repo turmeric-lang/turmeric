@@ -1729,6 +1729,10 @@ Expr *elab_toplevel_import(Elab *e, const Form *call) {
     if (!e->toplevel_imports || e->scope != &e->global) {
         diag_emit(DIAG_ERROR, call->span,
                   "import is only allowed inside defmodule");
+        diag_emit(DIAG_HELP, call->span,
+                  "outside a module, `(load \"<file>.tur\")` brings a file's "
+                  "definitions in (a stdlib module: `(load \"stdlib/<name>.tur\")`), "
+                  "or wrap this file in `(defmodule ...)`");
         return NULL;
     }
     ImportSpec imp;

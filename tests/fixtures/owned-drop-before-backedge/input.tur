@@ -1,0 +1,72 @@
+;; owned-containers P5: a container local of a loop body is dropped before
+;; the self tail call's jump, when nothing the next turn gets holds anything
+;; of it -- each turn frees its own container (leak-checked).
+
+(defn count-up [k : int acc : int] : int
+  (if (= k 100)
+    acc
+    (let [g (vec-of 1 2)
+          n (vec-len g)]
+      (count-up (+ k 1) (+ acc n)))))
+
+;; the argument reads it, as a plain number
+(defn make-graph [n : int] : (Vec (Vec int))
+  (let [g      (vec-new)
+        ^mut i 0]
+    (while (< i n)
+      (let [adj (vec-new)]
+        (when (< (+ i 1) n) (vec-push! adj (+ i 1)))
+        (when (< (+ i 2) n) (vec-push! adj (+ i 2)))
+        (vec-push! g adj))
+      (set! i (+ i 1)))
+    g))
+
+(defn bfs [^borrow g : (Vec (Vec int)) start : int] : int
+  (let [n       (vec-len g)
+        dist    (vec-new)
+        queue   (vec-new)
+        ^mut i  0
+        ^mut hd 0]
+    (while (< i n) (vec-push! dist -1) (set! i (+ i 1)))
+    (vec-set! dist start 0)
+    (vec-push! queue start)
+    (while (< hd (vec-len queue))
+      (let [u      (vec-get queue hd)
+            adj    (vec-get g u)
+            ^mut j 0]
+        (while (< j (vec-len adj))
+          (let [w (vec-get adj j)]
+            (when (< (vec-get dist w) 0)
+              (vec-set! dist w (+ (vec-get dist u) 1))
+              (vec-push! queue w)))
+          (set! j (+ j 1))))
+      (set! hd (+ hd 1)))
+    (vec-get dist (- n 1))))
+
+(defn hops [k : int acc : int] : int
+  (if (= k 30)
+    acc
+    (let [g (make-graph (+ 5 k))]
+      (hops (+ k 1) (+ acc (bfs g 0))))))
+
+;; an int read out of it, handed on
+(defn last-first [k : int prev : int] : int
+  (if (= k 100)
+    prev
+    (let [g (vec-of k 1)
+          e (vec-get g 0)]
+      (last-first (+ k 1) e))))
+
+;; a ^tailcall self call
+(defn marked [k : int acc : int] : int
+  (if (= k 100)
+    acc
+    (let [g (vec-of k 2 3)]
+      ^tailcall (marked (+ k 1) (+ acc (vec-len g))))))
+
+(defn main [] : int
+  (println (count-up 0 0))
+  (println (hops 0 0))
+  (println (last-first 0 0))
+  (println (marked 0 0))
+  0)

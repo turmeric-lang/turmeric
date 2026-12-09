@@ -1,0 +1,39 @@
+;; Reads of a global place's elements through a `let` rename of the global
+;; and through getters, with takes before and after the reads' scopes but
+;; not inside them, compile and free what the takes hand out
+;; (owned-place-alias-read-held-across-take).
+(def ^mut gv : (Vec (Vec int)) (vec-new))
+(def stack : (Vec (Vec int)) (vec-new))
+(defn get-g [] : (Vec (Vec int)) gv)
+(defn top-g [] : (Vec (Vec int)) (get-g))
+(defn total-from [^borrow v : (Vec int) i : int acc : int] : int
+  (if (< i (vec-len v))
+    (total-from v (+ i 1) (+ acc (vec-get v i)))
+    acc))
+(defn total [^borrow v : (Vec int)] : int (total-from v 0 0))
+
+(defn sum-from [i : int acc : int] : int
+  (let [a (top-g)]
+    (if (< i (vec-len a))
+      (sum-from (+ i 1) (+ acc (total (vec-get a i))))
+      acc)))
+
+(defn main [] : int
+  (vec-push! gv (vec-of 1 2))
+  (vec-push! gv (vec-of 3))
+  (vec-push! gv (vec-of 4 5 6))
+  (let [a gv]
+    (let [e (vec-get a 1)]
+      (println (total e))))
+  (println (total (vec-get (get-g) 2)))
+  (println (sum-from 0 0))
+  (vec-pop! (get-g))
+  (let [a gv]
+    (vec-pop! a))
+  (println (vec-len gv))
+  (vec-push! stack (vec-of 7 8))
+  (let [s stack]
+    (println (total (vec-get s 0))))
+  (vec-pop! stack)
+  (println (vec-len stack))
+  0)

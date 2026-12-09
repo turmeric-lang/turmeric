@@ -1,0 +1,12 @@
+;; owned-containers P7: a `^borrow` getter of an element read is that
+;; element's field, a borrow -- it cannot be moved into another container
+;; (owned-borrow-getter-read has the lends).
+(defstruct H [ys : (Vec int) tag : (Vec int)])
+(defn tag-of [^borrow o : H] : (Vec int) (.tag o))
+(defn main [] : int
+  (let [g  (vec-new)
+        g2 (vec-new)]
+    (vec-push! g (H (vec-of 1) (vec-of 2 3)))
+    (vec-push! g2 (tag-of (vec-get g 0)))
+    (println (vec-len g2)))
+  0)

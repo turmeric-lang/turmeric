@@ -1,0 +1,37 @@
+;; cps-recursive-sum-walk-in-performing-fn-refused (the ^copy half): a
+;; performing function that calls ITSELF after the perform, with an aggregate
+;; argument.  The CPS body check ran before the function was registered as
+;; CPS-reachable, so its own self call read as a call to an uncolored
+;; function, and a perform ahead of one was outside the core
+;; (BODY-STRUCT-CORE, CT_PERFORM): "this effect operation has no lowering
+;; here".  The check now counts the function under it as reachable.
+(defeffect Tick [] : int)
+
+(defdata ^copy St (SNil) (SCons :int :St))
+
+;; A recursive walk over a ^copy sum: recurse on the tail after the perform.
+(defn len [xs : St] : int
+  (let [_t (perform (Tick))]
+    (match xs
+      (SCons v rest) (+ 1 (len rest))
+      _ 0)))
+
+;; An Option argument handed back to the self call unchanged.
+(defn f [o : (Option int) n : int] : int
+  (let [_t (perform (Tick))]
+    (if (= n 0)
+      (match o
+        (Some x) x
+        (None) 0)
+      (f o (- n 1)))))
+
+;; The effect is answered by counting the ticks.
+(defn count-len [xs : St] : int
+  (handle (len xs)
+    (Tick [] k) (resume k 0)))
+
+(defn main [] : int
+  (println (count-len (SCons 1 (SCons 2 (SNil)))))             ; 2
+  (println (handle (f (Some 5) 3) (Tick [] k) (resume k 0)))  ; 5
+  (println (count-len (SCons 7 (SCons 8 (SCons 9 (SNil))))))   ; 3
+  0)

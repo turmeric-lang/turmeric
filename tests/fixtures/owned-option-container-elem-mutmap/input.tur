@@ -1,0 +1,37 @@
+;; A MutableMap of `(Option (Vec int))` stores each value as a carrier box;
+;; the map owns the box and the container a Some holds.  A set frees what it
+;; replaces, a take frees the box and hands the container on, the drop frees
+;; what is left, a read lends the value, and a global frees its old map on set!.
+(def ^mut gm : (MutableMap int (Option (Vec int))) (mutmap-new))
+
+(defn osum [o : (Option (Vec int))] : int
+  (match o
+    (Some xs) (vec-len xs)
+    (None) 0))
+
+(defn local-map [] : int
+  (let [m (:: (mutmap-new) (MutableMap int (Option (Vec int))))]
+    (mutmap-set! m 1 1 (Some (vec-of 2)))
+    (mutmap-set! m 1 1 (None))
+    (mutmap-set! m 2 2 (Some (vec-of 3 4)))
+    (mutmap-set! m 3 3 (Some (vec-of 5 6 7)))
+    (let [a (match (mutmap-get m 2 2) (Some ys) (vec-len ys) (None) 0)
+          b (osum (mutmap-get m 3 3))
+          c (osum (mutmap-take! m 3 3))
+          t (mutmap-take! m 2 2)]
+      (+ a (+ b (+ c (+ (osum t) (mutmap-len m))))))))
+
+(defn global-map [] : int
+  (do (mutmap-set! gm 1 1 (Some (vec-of 1 2)))
+      (set! gm (mutmap-new))
+      (mutmap-set! gm 2 2 (None))
+      (mutmap-set! gm 3 3 (Some (vec-of 9)))
+      (mutmap-len gm)))
+
+(defn main [] : int
+  (let [^mut i 0]
+    (while (< i 3)
+      (do (println (local-map))
+          (println (global-map))
+          (set! i (+ i 1)))))
+  0)

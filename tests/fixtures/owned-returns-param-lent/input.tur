@@ -1,0 +1,31 @@
+;; owned-containers P5: a function that only lends a container parameter or
+;; hands it back as its value -- a builder, `(defn add [v x] (do (vec-push!
+;; v x) v))` -- lends it to a caller that discards the value or reads it in
+;; place.  The caller's local is still its own to free.  Before, handing the
+;; parameter back counted as keeping it, so the local leaked.
+
+(defn add [v : (Vec int) x : int] : (Vec int)
+  (do (vec-push! v x)
+      v))
+(defn same [v : (Vec int)] : (Vec int) v)
+
+;; A builder chain as a statement.
+(defn chain [k : int] : int
+  (let [w (vec-of 0)]
+    (add (add w 1) k)
+    (vec-len w)))
+
+;; The value read in place by a function that lends it.
+(defn read-through [k : int] : int
+  (let [w (vec-of k 1)]
+    (vec-len (same w))))
+
+(defn element [k : int] : int
+  (let [w (vec-of k)]
+    (vec-get (add w 7) 1)))
+
+(defn main [] : int
+  (println (chain 4))
+  (println (read-through 4))
+  (println (element 4))
+  0)

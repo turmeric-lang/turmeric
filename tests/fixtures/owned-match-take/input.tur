@@ -1,0 +1,88 @@
+;; owned-containers: a match arm that hands out a container its scrutinee
+;; binds -- the binder itself, `(Some v) v`, or a container field of a struct
+;; it binds, `(Ok p) (.toks p)` -- takes it: the scrutinee is dropped after
+;; every other leaf, the taken struct's other containers are freed, and the
+;; match's value is fresh to its caller (which frees it).  An arm may also
+;; move one into an owner first, `(do (vec-push! kept (.a t)) 1)`: the binder
+;; is moved, and the arm frees the struct's other containers.
+(defstruct Parsed [toks : (Vec int) errs : (Vec int) n : int])
+(defstruct Two [a : (Vec int) b : (Vec int)])
+(def ^mut kept (:: (vec-new) (Vec (Vec int))))
+(defn parse [k : int] : (Result Parsed (Vec int))
+  (let [out (:: (vec-new) (Vec int))
+        bad (:: (vec-new) (Vec int))]
+    (vec-push! out k)
+    (vec-push! bad (- 0 k))
+    (if (< k 0) (Err (vec-of 1 2)) (Ok (Parsed out bad (vec-len out))))))
+(defn maybe-vec [n : int] : (Option (Vec int))
+  (if (> n 0)
+    (let [v (:: (vec-new) (Vec int))]
+      (vec-push! v n)
+      (Some v))
+    (None)))
+;; a struct of two containers, or none
+(defn two [k : int] : (Option Two)
+  (if (> k 0)
+    (Some (Two (vec-of k) (vec-of k k)))
+    (None)))
+;; the field of the arm's struct; the other container is freed
+(defn toks-of [k : int] : (Vec int)
+  (match (parse k)
+    (Ok p) (.toks p)
+    (Err e) (:: (vec-new) (Vec int))))
+;; a take on each arm
+(defn errs-of [k : int] : (Vec int)
+  (match (parse k)
+    (Ok p) (.errs p)
+    (Err e) e))
+;; a let-bound scrutinee, the take after a read
+(defn toks-let [k : int] : (Vec int)
+  (let [r (parse k)]
+    (match r
+      (Ok p) (do (println (.n p)) (.toks p))
+      (Err e) (:: (vec-new) (Vec int)))))
+;; the binder itself, and a take under an `if`
+(defn first-or-new [n : int] : (Vec int)
+  (match (maybe-vec n)
+    (Some v) v
+    (None) (:: (vec-new) (Vec int))))
+(defn big-or-new [n : int] : (Vec int)
+  (match (maybe-vec n)
+    (Some v) (if (> n 5) v (:: (vec-new) (Vec int)))
+    (None) (:: (vec-new) (Vec int))))
+;; the taken container moved into an owner, as an arm's statement
+(defn keep-a! [k : int] : int
+  (match (two k)
+    (Some t) (do (println (vec-len (.b t)))
+                 (vec-push! kept (.a t))
+                 1)
+    (None) 0))
+;; ...and as the arm's value
+(defn keep! [k : int] : nil
+  (vec-push! kept (match (parse k)
+                    (Ok p) (.toks p)
+                    (Err e) (:: (vec-new) (Vec int)))))
+(defn total [i : int acc : int] : int
+  (if (= i 0)
+    acc
+    (total (- i 1) (+ acc (vec-get (toks-of i) 0)))))
+(defn main [] : int
+  (println (vec-get (toks-of 3) 0))
+  (println (vec-len (toks-of -3)))
+  (println (vec-get (errs-of 4) 0))
+  (println (vec-get (errs-of -4) 1))
+  (println (vec-len (toks-let 5)))
+  (println (vec-len (toks-let -5)))
+  (println (vec-get (first-or-new 7) 0))
+  (println (vec-len (first-or-new 0)))
+  (println (vec-len (big-or-new 3)))
+  (println (vec-get (big-or-new 9) 0))
+  (keep! 2)
+  (keep! -2)
+  (println (keep-a! 6))
+  (println (keep-a! 0))
+  (println (vec-len kept))
+  (println (vec-get (vec-get kept 0) 0))
+  (println (vec-get (vec-get kept 2) 0))
+  (println (total 1000 0))
+  0)

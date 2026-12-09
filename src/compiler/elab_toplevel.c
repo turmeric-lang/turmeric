@@ -735,6 +735,38 @@ Expr *elab_quote(Elab *e, Form *quoted, Span span) {
     return elab_form(e, quoted);
 }
 
+/* TUR-E0201 on a second use of `b`.  A local of a move-only struct (a
+ * defstruct without ^copy is ^move) gets here with no ^unique anywhere in
+ * the program -- `(rd b) (rd b)` where `rd` takes it by value -- so the
+ * message alone, about "unique values", names a cause the reader never
+ * wrote.  Say what moved it and the two fixes. */
+static void e0201_second_use(const Binding *b, Span sp) {
+    const Type *t = &b->type;
+    while (t->kind == TY_APP && t->as.app.fn) t = t->as.app.fn;
+    const AdtDef *def = t->kind == TY_ADT ? t->as.adt_.def : NULL;
+    if (def && def->name && !def->is_copy && !def->is_affine && !def->is_linear &&
+        !def->is_opaque && b->type.copy_kind == CK_UNIQUE) {
+        char msg[256], help[384];
+        snprintf(msg, sizeof msg,
+                 "cannot copy unique value '%s' -- unique values may be used "
+                 "at most once", b->name->name);
+        snprintf(help, sizeof help,
+                 "'%s' is move-only (a defstruct without ^copy is ^move), so "
+                 "the first use of '%s' moved it.  Take the parameter "
+                 "^borrow where the callee only reads it, or declare '%s' "
+                 "^copy if every field is copyable.",
+                 def->name, b->name->name, def->name);
+        DiagSuggestion sug = { help, NULL, NULL };
+        diag_emit_with_suggestion_code(DIAG_ERROR, sp, TUR_E0201_UNIQUE_COPY,
+                                       msg, &sug);
+        return;
+    }
+    diag_emit_with_code(DIAG_ERROR, sp, TUR_E0201_UNIQUE_COPY,
+                        "cannot copy unique value '%s' -- "
+                        "unique values may be used at most once",
+                        b->name->name);
+}
+
 Expr *elab_form(Elab *e, Form *f) {
     if (!g_timings || prof_top_is(PROF_ELAB)) return elab_form_impl(e, f);
     prof_enter(PROF_ELAB);
@@ -907,17 +939,26 @@ static Expr *elab_form_impl(Elab *e, Form *f) {
                 }
             }
             /* UT1: Check for use-after-consume of a unique binding (more specific than generic move) */
+            if (elab_owned_taken_field_use(b, f->span)) return NULL;
             if (b->is_unique && b->is_moved) {
-                diag_emit_with_code(DIAG_ERROR, f->span,
-                                    TUR_E0201_UNIQUE_COPY,
-                                    "cannot copy unique value '%s' -- "
-                                    "unique values may be used at most once",
-                                    b->name->name);
+                e0201_second_use(b, f->span);
                 return NULL;
             }
             /* Phase 11: Check for use-after-move */
             if (!binding_check_not_moved(b, f->span, "binding")) {
                 return NULL;
+            }
+            /* closure-returning-affine-capture-drops-it-twice: a call-once
+             * closure named as a VALUE (a call head does not come here) only
+             * where the obligation travels with it. */
+            if (b->type.kind == TY_FN && !b->is_continuation &&
+                (b->is_unique || b->is_linear ||
+                 b->type.copy_kind == CK_UNIQUE || b->type.copy_kind == CK_LINEAR)) {
+                Type ot = b->type;
+                if (b->is_linear || ot.copy_kind == CK_LINEAR) ot.copy_kind = CK_LINEAR;
+                else ot.copy_kind = CK_UNIQUE;
+                if (!elab_once_fn_value_ok(e, f, ot, b->name->name, f->span))
+                    return NULL;
             }
             /* LT1: Check for use-after-consume of a linear binding */
             if (b->is_linear) {
@@ -965,6 +1006,11 @@ static Expr *elab_form_impl(Elab *e, Form *f) {
             elab_borrow_note_use(e, b);   /* borrow-checks-gaps */
             Expr *out = expr_new(e->arena, EX_VAR, b->type, f->span);
             out->as.var.binding = b;
+            /* defn-with-fn-param-as-generic-value: a defn named as a VALUE is
+             * called through the fat convention (elab_fn_value_type). */
+            if (b->type.kind == TY_FN && b->is_global && !b->is_param &&
+                !b->is_poly_fn && !b->closure_fn_binding)
+                out->type = elab_fn_value_type(&b->type);
             /* Phase HRT/G2: Resolve named type variable through current GADT match arm skolem env.
              * If a binding was declared as :a (TY_TYVAR with name "a"), and we are currently
              * inside a GADT match arm that has a skolem binding for "a", use the concrete type. */
@@ -2503,6 +2549,58 @@ static bool fgo_ann_is_rec_adt(const Elab *e, const Form *a) {
     return false;
 }
 
+/* owned-containers P7: the type names of the statement list being ordered
+ * that own something under `--enable=owned-containers` -- each `defstruct` /
+ * `defdata` whose body mentions a container, a closure type or another such
+ * name -- set by fwd_gen_order_init for fgo_defn_name.  Whether a callee
+ * lends a parameter of such a type (owned_struct_lend_mask, the container
+ * lend masks, returns-read) is inferred from its body, which its forward
+ * decl does not carry: a caller elaborated first moved a local it only lent,
+ * and nobody freed it, or refused a global it only read. */
+static const Symbol **g_fgo_owned_types;
+static uint32_t       g_fgo_n_owned_types;
+
+static bool fgo_form_has_list_payload(const Form *f);
+
+static bool fgo_sym_names_container(const Symbol *s) {
+    const char *n = s->name;
+    return n && (strcmp(n, "Vec") == 0 || strcmp(n, "MutableMap") == 0 ||
+                 strcmp(n, "Map") == 0 || strcmp(n, "Set") == 0);
+}
+
+static bool fgo_sym_is_owned_type(const Elab *e, const Symbol *s) {
+    if (fgo_sym_names_container(s)) return true;
+    for (uint32_t i = 0; i < g_fgo_n_owned_types; i++)
+        if (g_fgo_owned_types[i] == s) return true;
+    for (uint32_t i = 0; i < e->n_adt_defs; i++) {
+        const AdtDef *d = e->adt_defs[i];
+        if (d && d->name && strcmp(d->name, s->name) == 0)
+            return elab_owned_def_needs_order(d);
+    }
+    return false;
+}
+
+/* Does the form `f` mention an owning type (a closure type too when
+ * `with_fn`, for a type definition's fields)? */
+static bool fgo_form_mentions_owned(const Elab *e, const Form *f, bool with_fn,
+                                    int depth) {
+    if (!f || depth > 16) return false;
+    if (f->tag == F_SYM || f->tag == F_KEYWORD)
+        return (with_fn && f->as.sym == e->sym_fn) || fgo_sym_is_owned_type(e, f->as.sym);
+    if (!fgo_form_has_list_payload(f)) return false;
+    for (uint32_t k = 0; k < f->as.list.len; k++)
+        if (fgo_form_mentions_owned(e, f->as.list.items[k], with_fn, depth + 1)) return true;
+    return false;
+}
+
+/* Is the parameter annotation `a` a type that owns something under the
+ * flag (fgo_sym_is_owned_type, anywhere in it)? */
+static bool fgo_ann_is_owned(const Elab *e, const Form *a) {
+    if (!g_opt_owned_containers) return false;
+    if (a->tag == F_TYPE_ANN && a->as.list.len >= 1) a = a->as.list.items[0];
+    return fgo_form_mentions_owned(e, a, false, 0);
+}
+
 /* forward-call-to-unannotated-return-typed-int: does the defn whose params
  * vector is item `pi` leave its return type to inference?  Its pass-1 forward
  * decl then returns the `int` placeholder, so a caller elaborated before the
@@ -2575,7 +2673,8 @@ static const Symbol *fgo_defn_name(const Elab *e, const Form *f, bool *lossy) {
         for (uint32_t pi = 0; pi < pv->as.list.len && !*lossy; pi++) {
             const Form *p = pv->as.list.items[pi];
             if ((p->tag == F_TYPE_ANN || p->tag == F_KEYWORD) &&
-                (fgo_ann_is_fn_type(e, p) || fgo_ann_is_rec_adt(e, p)))
+                (fgo_ann_is_fn_type(e, p) || fgo_ann_is_rec_adt(e, p) ||
+                 fgo_ann_is_owned(e, p)))
                 *lossy = true;
         }
         if (!*lossy && fgo_return_unannotated(e, f, k + 1))
@@ -2637,6 +2736,30 @@ void fwd_gen_order_init(FwdGenOrder *o, const Elab *e, Form *const *forms,
                 break;
             }
     }
+    /* owned-containers P7: this list's type definitions that own something,
+     * to a fixed point (a struct of a struct of a Vec). */
+    g_fgo_n_owned_types = 0;
+    g_fgo_owned_types = (g_opt_owned_containers && n)
+        ? (const Symbol **)calloc(n, sizeof *g_fgo_owned_types) : NULL;
+    for (bool grew = g_fgo_owned_types != NULL; grew; ) {
+        grew = false;
+        for (uint32_t i = 0; i < n; i++) {
+            const Form *f = forms[i];
+            if (!f || f->tag != F_LIST || f->as.list.len < 3) continue;
+            const Form *h = f->as.list.items[0];
+            const Form *nm = f->as.list.items[1];
+            if (h->tag != F_SYM || nm->tag != F_SYM ||
+                (h->as.sym != e->sym_defdata && h->as.sym != e->sym_defstruct))
+                continue;
+            if (fgo_sym_is_owned_type(e, nm->as.sym)) continue;
+            for (uint32_t k = 2; k < f->as.list.len; k++)
+                if (fgo_form_mentions_owned(e, f->as.list.items[k], true, 0)) {
+                    g_fgo_owned_types[g_fgo_n_owned_types++] = nm->as.sym;
+                    grew = true;
+                    break;
+                }
+        }
+    }
     for (uint32_t i = 0; i < n; i++) {
         bool g;
         if (!fgo_defn_name(e, forms[i], &g)) continue;
@@ -2649,6 +2772,9 @@ void fwd_gen_order_init(FwdGenOrder *o, const Elab *e, Form *const *forms,
         free(g_fgo_rec_adts);
         g_fgo_rec_adts = NULL;
         g_fgo_n_rec_adts = 0;
+        free(g_fgo_owned_types);
+        g_fgo_owned_types = NULL;
+        g_fgo_n_owned_types = 0;
         return;
     }
     o->name   = (const Symbol **)calloc(n, sizeof *o->name);
@@ -2681,6 +2807,9 @@ void fwd_gen_order_init(FwdGenOrder *o, const Elab *e, Form *const *forms,
     free(g_fgo_rec_adts);
     g_fgo_rec_adts = NULL;
     g_fgo_n_rec_adts = 0;
+    free(g_fgo_owned_types);
+    g_fgo_owned_types = NULL;
+    g_fgo_n_owned_types = 0;
 }
 
 /* Does `f` bind `s` in a vector -- a parameter, a let or loop binding? */
@@ -3347,6 +3476,7 @@ Expr *elaborate_program_session(Arena *arena, SymbolTable *st,
         e.adt_lend_pending_moves = NULL;
         e.adt_lend_pending_lets  = NULL;
         e.adt_mask_pending_fns   = NULL;
+        e.owned_tent_pending     = NULL;
         /* PS4: everything defined so far belongs to earlier turns. */
         e.turn_continues_session = true;
         e.turn_start_n_globals   = e.global.n;
@@ -3357,6 +3487,7 @@ Expr *elaborate_program_session(Arena *arena, SymbolTable *st,
         e.turn_start_n_refine_call_sites = e.n_refine_call_sites;
     } else {
         elab_init_state(&e, arena, st);
+        elab_owned_reset_places();
     }
     e.user_macros = user_macros;
     e.module_base_dir = module_base_dir ? module_base_dir : ".";
@@ -4086,6 +4217,16 @@ Expr *elaborate_program_session(Arena *arena, SymbolTable *st,
     /* byval-adt-lend-across-mutual-recursion: and every mask is final, so a
      * move into a forward callee can be read as the lend it may be. */
     elab_adt_lend_resolve_pending(&e);
+    /* owned-containers P7: the same for a scope drop that took a lend to a
+     * cycle's forward callee. */
+    elab_owned_resolve_tentative_lends(&e);
+    elab_owned_resolve_deferred_reads(&e);
+    /* owned-containers P5: and the builders handed to a function that keeps
+     * what they build, now that every function's facts are final. */
+    elab_owned_check_fnfresh(&e, items, nforms);
+    /* ...and each rebuild call R1 let an owner take over a local, now that
+     * every body is whole (nothing reads into that local after the call). */
+    elab_owned_check_rebuild_owners(&e, items, nforms);
     prof_exit(PROF_TYPECLASS);
 
     /* cps-backend-n6 cross-function resume: gated whole-program reset-wrapping.

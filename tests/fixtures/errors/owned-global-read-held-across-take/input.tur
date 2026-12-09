@@ -1,0 +1,11 @@
+;; owned-containers-plan P7: a read straight out of a global's container is
+;; counted for its `let`'s scope -- the global's `set!` and its discards wait
+;; for it -- but a take hands the element to the taker, which frees it, so
+;; the read may not be used after one (a heap use after free before).
+(def ^mut G (vec-of (vec-of 1 2) (vec-of 3)))
+
+(defn main [] : int
+  (let [x (vec-get G 1)]
+    (vec-pop! G)
+    (println (vec-len x)))
+  0)

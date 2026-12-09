@@ -1,0 +1,53 @@
+;; owned-containers-plan R2 (--enable=owned-containers): a read out of a
+;; container that owns its elements borrows the element.  The uses R2
+;; accepts:
+;;
+;;   - a call-head read, `((vec-get v 0) 1)`;
+;;   - a let-bound read that is called, or passed to a parameter that only
+;;     calls it (`apply-to`), including after a push (a push keeps every
+;;     element), and before a `vec-set!` replaces it;
+;;   - a read inside a loop that only calls it;
+;;   - a read reaching a `let` through an `if` whose other arm is an owner
+;;     (the local is then a borrow);
+;;   - taking elements out -- `vec-pop!`, `vec-remove!`, `vec-replace!` hand
+;;     their ownership over, so pushing them into another Vec is a move.
+;;
+;; Not leak-checked: the container does not drop closure elements yet.
+
+(defn apply-to [f : (fn [int] int) x : int] : int (f x))
+
+(defn zero [x : int] : int (* x 100))
+
+(defn total [v : (Vec (fn [int] int))] : int
+  (let [^mut i 0
+        ^mut s 0]
+    (while (< i (vec-len v))
+      (set! s (+ s ((vec-get v i) i)))
+      (set! i (+ i 1)))
+    s))
+
+(defn main [] : int
+  (let [k 5
+        v : (Vec (fn [int] int)) (vec-new)
+        w : (Vec (fn [int] int)) (vec-new)]
+    (vec-push! v (fn [x : int] : int (+ x k)))
+    (vec-push! v (fn [x : int] : int (* x k)))
+    (println ((vec-get v 0) 1))
+    (let [g (vec-get v 1)]
+      (println (g 2))
+      (println (apply-to g 3))
+      (vec-push! v (fn [x : int] : int (- x k)))
+      (println (g 4)))
+    (let [g (vec-get v 0)]
+      (println (g 10))
+      (vec-set! v 0 (fn [x : int] : int x))
+      (println ((vec-get v 0) 10)))
+    (println (total v))
+    (let [g (if (> k 0) (vec-get v 1) zero)]
+      (println (g 7)))
+    (vec-push! w (vec-pop! v))
+    (vec-push! w (vec-remove! v 0))
+    (vec-push! w (vec-replace! v 0 (fn [x : int] : int (* 2 x))))
+    (println (total w))
+    (println (total v)))
+  0)

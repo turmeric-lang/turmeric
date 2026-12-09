@@ -1,0 +1,47 @@
+;; owned-containers-plan P5 (--enable=owned-containers): a lambda may run more
+;; than once, so it may not hand a container (or a closure) it captures to an
+;; owner -- each call would hand over the same value, and its two holders
+;; would free it twice.  The local, a parameter of the enclosing function and
+;; a closure local are refused alike; a lambda's own parameter or a value it
+;; builds is fine.
+(def ^mut handler : (fn [int] int) (fn [x : int] : int x))
+
+(defn twice [f : (fn [int] int)] : int
+  (+ (f 1) (f 2)))
+
+(defn push-local [] : int
+  (let [outer (:: (vec-new) (Vec (Vec int)))
+        v     (vec-of 1 2 3)]
+    (twice (fn [x : int] : int (do (vec-push! outer v) x)))
+    (vec-len outer)))
+
+(defn store-param [h : (fn [int] int)] : int
+  (twice (fn [x : int] : int (do (set! handler h) x))))
+
+(defn push-closure [k : int] : int
+  (let [fs (:: (vec-new) (Vec (fn [int] int)))
+        g  (fn [y : int] : int (+ y k))]
+    (twice (fn [x : int] : int (do (vec-push! fs g) x)))
+    (vec-len fs)))
+
+;; ...and a parameter handed to a callee that consumes it (`stash` keeps its
+;; argument in a global): the same hand-over, one call further down.
+(defn stash [f : (fn [int] int)] : int
+  (do (set! handler f) 0))
+
+(defn stash-param [s : (fn [int] int)] : int
+  (twice (fn [x : int] : int (+ x (stash s)))))
+
+;; Fine: what the lambda builds, and its own parameter.
+(defn push-fresh [] : int
+  (let [outer (:: (vec-new) (Vec (Vec int)))]
+    (twice (fn [x : int] : int (do (vec-push! outer (vec-of x)) x)))
+    (vec-len outer)))
+
+(defn main [] : int
+  (println (push-local))
+  (println (store-param (fn [y : int] : int (+ y 1))))
+  (println (push-closure 2))
+  (println (stash-param (fn [y : int] : int (+ y 3))))
+  (println (push-fresh))
+  0)

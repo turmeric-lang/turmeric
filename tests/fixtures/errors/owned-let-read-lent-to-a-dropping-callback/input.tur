@@ -1,0 +1,19 @@
+;; owned-containers: `run` binds a read of its parameter's element and
+;; hands it to its callback.  The caller passes a callback that pops that
+;; same container, which would free the element under the callback, so the
+;; call is refused at the caller (the read is held while the callback runs).
+(def ^mut gv : (Vec (Vec int)) (vec-new))
+
+(defn popper [^borrow x : (Vec int)] : int
+  (do (vec-pop! gv)
+      (vec-len x)))
+
+(defn run [^borrow v : (Vec (Vec int)) f : (fn [^borrow (Vec int)] int)] : int
+  (let [x (vec-get v 1)]
+    (f x)))
+
+(defn main [] : int
+  (vec-push! gv (vec-of 1))
+  (vec-push! gv (vec-of 2 3))
+  (println (run gv popper))
+  0)

@@ -1,0 +1,2 @@
+owned-local-from-fnparam-getter/input.tur:9:41: error [TUR-E0719]
+may hand back a global's value

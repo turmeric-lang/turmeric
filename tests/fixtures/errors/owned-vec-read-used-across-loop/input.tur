@@ -1,0 +1,14 @@
+;; owned-containers-plan R2: the loop body replaces the element `g`
+;; borrows, so the next turn would call a dropped closure (TUR-E0720).
+
+(defn main [] : int
+  (let [k 5
+        v : (Vec (fn [int] int)) (vec-new)
+        ^mut i 0]
+    (vec-push! v (fn [x : int] : int (+ x k)))
+    (let [g (vec-get v 0)]
+      (while (< i 2)
+        (println (g i))
+        (vec-set! v 0 (fn [x : int] : int x))
+        (set! i (+ i 1)))))
+  0)

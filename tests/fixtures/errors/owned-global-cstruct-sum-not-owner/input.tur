@@ -1,0 +1,27 @@
+;; owned-containers-plan P7: a sum place whose constructor holds a struct of
+;; containers and closures owns them, so a `set!` takes a new struct only
+;; when it is built there, by its constructor, over fresh containers and
+;; closures or locals (moved) -- or comes from a function that builds it
+;; (fixtures owned-global-cstruct-sums, owned-global-closure-struct-sums).
+;; Another global's struct, container or closure, or the place's own
+;; struct through a `match` binder, would be freed by the `set!` that
+;; replaces it while something else still holds it (TUR-E0719).
+(defstruct Game [items : (Vec int) score : int])
+(defdata Mode (Running Game) (Menu int))
+(defstruct Handler [f : (fn [int] int) n : int])
+(defdata Slot (Full Handler) (Empty))
+
+(def ^mut mode : Mode (Menu 0))
+(def keep : Game (Game (vec-new) 0))
+(def shared : (Vec int) (vec-new))
+(def ^mut slot : Slot (Empty))
+(def keep-fn : (fn [int] int) (fn [x : int] : int x))
+
+(defn main [] : int
+  (set! mode (Running keep))
+  (set! mode (Running (Game shared 1)))
+  (match mode
+    (Running g) (do (set! mode (Running g)) 0)
+    (Menu k)    k)
+  (set! slot (Full (Handler keep-fn 1)))
+  0)

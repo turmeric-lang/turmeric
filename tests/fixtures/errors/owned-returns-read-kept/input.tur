@@ -1,0 +1,40 @@
+;; owned-containers-plan P7 (--enable=owned-containers): a call of a
+;; function that returns an element read is a borrow of its argument
+;; (owned-returns-read), so the uses that would make it a second owner are
+;; refused as they are for vec-get:
+;;
+;;   kept   -- pushed into another Vec: two containers would free one
+;;             payload (TUR-E0719)
+;;   stale  -- read after its element was replaced: the payload is freed
+;;             under it (TUR-E0720)
+
+(defstruct Pos [x : int y : int])
+
+(defn make [x : int] : (Option Pos) (some (Pos x (+ x 1))))
+
+(defn y-of [o : (Option Pos)] : int
+  (match o
+    (Some p) (. p y)
+    (None) -1))
+
+(defn get-it [A] [v : (Vec A) i : int] : A
+  (vec-get v i))
+
+(defn kept [] : int
+  (let [v : (Vec (Option Pos)) (vec-new)
+        w : (Vec (Option Pos)) (vec-new)]
+    (vec-push! v (make 1))
+    (let [a (get-it v 0)]
+      (vec-push! w a))
+    (vec-len w)))
+
+(defn stale [] : int
+  (let [v : (Vec (Option Pos)) (vec-new)]
+    (vec-push! v (make 1))
+    (let [a (get-it v 0)]
+      (vec-set! v 0 (make 5))
+      (y-of a))))
+
+(defn main [] : int
+  (println (+ (kept) (stale)))
+  0)

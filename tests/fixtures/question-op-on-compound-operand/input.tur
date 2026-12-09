@@ -1,0 +1,52 @@
+;;; `?` over an operand that is neither a variable nor a call of a named
+;;; function -- an `if`, a `match`, a `let`, a call of a local lambda.  The
+;;; typed lowering needs the operand's type before elaborating it, and read
+;;; it only from a variable or a named callee, so these went to the helpers
+;;; for the old pointer-carried Result and were refused with TUR-E0001
+;;; ("expected ptr<void>, got (Result ...)").  Such an operand is let-bound
+;;; first now, and the `?` reads the local's type.
+;; question-op-on-compound-operand
+(defn half [n : int] : (Result int cstr)
+  (if (= (mod n 2) 0)
+    (Ok (/ n 2))
+    (Err "odd")))
+
+(defn first-pos [n : int] : (Option int)
+  (if (> n 0) (Some n) (None)))
+
+(defn via-if [n : int] : (Result int cstr)
+  (Ok (+ 100 (? (if (> n 10) (half (- n 10)) (half n))))))
+
+(defn via-match [n : int] : (Result int cstr)
+  (let [k (? (match (first-pos n)
+               (Some v) (half v)
+               (None)   (Err "not positive")))]
+    (Ok k)))
+
+(defn via-let [n : int] : (Result int cstr)
+  (Ok (? (let [m (* n 3)] (half m)))))
+
+(defn via-lambda [n : int] : (Option int)
+  (let [f (fn [x : int] : (Option int) (first-pos (- x 1)))]
+    (Some (* 10 (? (f n))))))
+
+(defn show [r : (Result int cstr)] : void
+  (match r
+    (Ok v)  (println v)
+    (Err e) (println e)))
+
+(defn main [] : int
+  (show (via-if 14))      ; 102
+  (show (via-if 7))       ; odd
+  (show (via-match 8))    ; 4
+  (show (via-match -2))   ; not positive
+  (show (via-match 3))    ; odd
+  (show (via-let 4))      ; 6
+  (show (via-let 3))      ; odd
+  (match (via-lambda 5)
+    (Some v) (println v)
+    (None)   (println "none"))   ; 40
+  (match (via-lambda 1)
+    (Some v) (println v)
+    (None)   (println "none"))   ; none
+  0)

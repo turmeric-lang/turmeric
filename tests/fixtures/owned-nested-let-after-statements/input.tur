@@ -1,0 +1,49 @@
+;; owned-containers-plan P5 (--enable=owned-containers): a nested `let` that
+;; follows statements in the outer body -- `(let [s (make)] (log 1) (let [t
+;; (add s 1)] ...))` -- is decided as one `let`, each statement run where it
+;; ran, so the struct handed on to `t` still owns and drops its containers.
+;; A statement holding a `defer` (or a macro other than when/unless/cond,
+;; which may expand to one) keeps the two `let`s apart: in a binding's init
+;; the `defer` would fire at the end of that init.  A `return` there is fine
+;; (owned-return-in-later-init).  Leak-checked.
+(defstruct Inv [items : (Vec int) names : (Map int cstr) n : int])
+(defn inv-new [] : Inv
+  (Inv (:: (vec-new) (Vec int)) (:: (map-new) (Map int cstr)) 0))
+(defn inv-add [s : Inv id : int nm : cstr] : Inv
+  (do (vec-push! (. s items) id)
+      (Inv (. s items) (map-assoc (. s names) id nm) (+ (. s n) 1))))
+
+(defn one-stmt [] : int
+  (let [s (inv-new)]
+    (println (vec-len (. s items)))
+    (let [t (inv-add s 1 "a")]
+      (+ (vec-len (. t items)) (map-count (. t names))))))
+
+(defn two-stmts [k : int] : int
+  (let [s (inv-new)
+        m (+ k 1)]
+    (println k)
+    (println (+ m (vec-len (. s items))))
+    (let [t (inv-add s 1 "a")
+          u (inv-add t 2 "b")]
+      (+ m (. u n)))))
+
+(defn independent [bad : bool] : int
+  (let [v (:: (vec-of 1 2) (Vec int))]
+    (when bad (return 0))
+    (let [w (:: (vec-of 3) (Vec int))]
+      (+ (vec-len v) (vec-len w)))))
+
+(defn shadowed [] : int
+  (let [x 1]
+    (println x)
+    (let [x {x + 10}]
+      x)))
+
+(defn main [] : int
+  (println (one-stmt))
+  (println (two-stmts 3))
+  (println (independent true))
+  (println (independent false))
+  (println (shadowed))
+  0)

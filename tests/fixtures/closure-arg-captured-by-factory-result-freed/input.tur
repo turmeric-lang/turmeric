@@ -1,0 +1,62 @@
+;; closure-arg-captured-by-factory-result-kept: a closure handed to a
+;; factory whose result only captures (and invokes) it dies with that
+;; result.  The caller frees it -- let-bound, or written at the call --
+;; when the result is called at once or bound to a local that is only
+;; called.  The must-keep twins, which hand the result out, are
+;; closure-arg-factory-result-handed-out-kept; a factory whose lambda keeps
+;; its parameter is closure-arg-kept-by-factory-lambda.
+
+(defn mk [f : (fn [int] int)] : (fn [int] int)
+  (fn [x : int] : int (f x)))
+
+(defn comp [f : (fn [int] int) g : (fn [int] int)] : (fn [int] int)
+  (fn [x : int] : int (f (g x))))
+
+(defn app [g : (fn [int] int)] : int (g 10))
+
+;; A fn-value join that re-packs its parameter into the box it returns.
+(defn a2 [x : int] : int (* x 2))
+(defn sel [c : bool f : (fn [int] int)] : (fn [int] int) (if c f a2))
+(defn sel-let [c : bool f : (fn [int] int)] : (fn [int] int)
+  (let [h (if c f a2)] h))
+
+(defn head-call [k : int] : int
+  (let [cl (fn [x : int] : int (+ x k))]
+    ((mk cl) 10)))
+
+(defn bound-call [k : int] : int
+  (let [cl (fn [x : int] : int (+ x k))
+        g  (mk cl)]
+    (+ (g 10) (g 1))))
+
+(defn lambda-at-head [k : int] : int
+  ((mk (fn [x : int] : int (+ x k))) 10))
+
+(defn borrowed [k : int] : int
+  (let [cl (fn [x : int] : int (+ x k))]
+    (+ (app (mk cl)) (app (mk (fn [x : int] : int (* x k)))))))
+
+(defn two-params [k : int] : int
+  (let [cl (fn [x : int] : int (+ x k))]
+    (+ ((comp cl (fn [x : int] : int (* x k))) 3)
+       ((comp (fn [x : int] : int (- x k)) cl) 4))))
+
+(defn join-head [k : int] : int
+  (let [cl (fn [x : int] : int (+ x k))]
+    ((sel (= 0 (mod k 2)) cl) 10)))
+
+(defn join-bound [k : int] : int
+  (let [cl (fn [x : int] : int (+ x k))
+        g  (sel-let (= 0 (mod k 3)) cl)]
+    (g 10)))
+
+(defn run [i : int n : int acc : int] : int
+  (if (= i n)
+    acc
+    (run (+ i 1) n
+         (+ acc (head-call i) (bound-call i) (lambda-at-head i)
+            (borrowed i) (two-params i) (join-head i) (join-bound i)))))
+
+(defn main [] : int
+  (println (run 0 50 0))
+  0)

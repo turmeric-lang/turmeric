@@ -1,0 +1,37 @@
+;; owned-containers-plan P5 (--enable=owned-containers): a struct local whose
+;; constructor was handed fresh containers owns them, and drops each at scope
+;; exit when every mention of the struct reads that field and lends it -- to
+;; the container operations, to a local bound to the read, or to a function
+;; that keeps nothing of it.  The struct is never handed over whole (a struct
+;; holding a container is a unique value: passing it would move it).
+;;
+;; Leak-checked: before, each call leaked the Vec, the Set and the
+;; MutableMap.
+
+(defstruct Bag [items : (Vec int) seen : (Set int) counts : (MutableMap int int) tag : int])
+
+(defn sum-of [v : (Vec int)] : int
+  (let [^mut i 0
+        ^mut s 0]
+    (while (< i (vec-len v))
+      (set! s (+ s (vec-get v i)))
+      (set! i (+ i 1)))
+    s))
+
+(defn fill [n : int] : int
+  (let [b (Bag (vec-new) (:: (set-new) (Set int)) (:: (mutmap-new) (MutableMap int int)) n)]
+    (vec-push! (. b items) 1)
+    (vec-push! (. b items) n)
+    (mutmap-set! (. b counts) 1 1 n)
+    (let [xs (. b items)]
+      (vec-push! xs 3))
+    (+ (sum-of (. b items))
+       (+ (set-count (. b seen))
+          (+ (mutmap-get (. b counts) 1 1) (. b tag))))))
+
+(defn main [] : int
+  (let [^mut i 0]
+    (while (< i 3)
+      (println (fill i))
+      (set! i (+ i 1))))
+  0)

@@ -1,0 +1,31 @@
+;; owned-containers-plan P6 (--enable=owned-containers): where a `^mut` global
+;; holding a closure keeps what a `set!` replaces, and why.  Each old closure
+;; leaks, as before; none is freed early.
+;;
+;; - The program can start threads (it loads stdlib/thread.tur): a plain
+;;   global is reachable from every thread, so a `set!` does not drop
+;;   (TUR-W0721 says so, once per global).
+;; - `install` stores a closure handed in through a parameter.  Its box owns
+;;   the closure (owned-param-box-dropped frees it), but in this program the
+;;   thread rule keeps it too.
+
+(load "stdlib/thread.tur")
+
+(defn start [x : int] : int x)
+(def ^mut handler : (fn [int] int) start)
+
+(defn plain [k : int] : (fn [int] int)
+  (fn [x : int] : int (+ x k)))
+
+(defn install [f : (fn [int] int)] : nil
+  (set! handler f))
+
+(defn main [] : int
+  (let [^mut i 0]
+    (while (< i 3)
+      (set! handler (plain (* i 10)))
+      (println (handler 1))
+      (install (plain i))
+      (println (handler 1))
+      (set! i (+ i 1))))
+  0)

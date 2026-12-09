@@ -1,0 +1,120 @@
+;; owned-containers P5: a container field, or a part, of a fresh struct
+;; local handed on as the `let`'s value through a later binding of the read
+;; -- `(let [o (mk) t (.tag o)] t)`, after statements that only lend it, too
+;; -- or through a one-argument identity function, `(idv (.tag o))`; and
+;; such a binding as one leaf of an `if` or a `match` whose other leaves hand
+;; on another container of it or a fresh one.  The struct's scope freed its
+;; other containers, but its caller did not take the value for fresh, so
+;; what it handed on leaked.
+(defstruct H [xs : (Vec int) tag : (Vec int)])
+(defstruct Inner [ys : (Vec int)])
+(defstruct Outer [inn : Inner tag : (Vec int)])
+
+(def ^mut total : int 0)
+
+(defn idv [v : (Vec int)] : (Vec int) v)
+(defn idi [i : Inner] : Inner i)
+
+(defn tag-alias [k : int] : (Vec int)
+  (let [o (H (vec-of 1 k) (vec-of 3))
+        t (.tag o)]
+    t))
+
+(defn tag-identity [k : int] : (Vec int)
+  (let [o (H (vec-of 1 k) (vec-of 3 4))]
+    (idv (.tag o))))
+
+(defn tag-alias-identity [k : int] : (Vec int)
+  (let [o (H (vec-of 1 k) (vec-of 3 4 5))
+        t (.tag o)]
+    (idv t)))
+
+(defn part-alias [k : int] : Inner
+  (let [o (Outer (Inner (vec-of 1 k)) (vec-of 3))
+        i (.inn o)]
+    i))
+
+(defn part-identity [k : int] : Inner
+  (let [o (Outer (Inner (vec-of 1 k 2)) (vec-of 3))]
+    (idi (.inn o))))
+
+(defn part-alias-identity [k : int] : Inner
+  (let [o (Outer (Inner (vec-of 1 k 2 3)) (vec-of 3))
+        i (.inn o)]
+    (idi i)))
+
+(defn tag-after-stmts [k : int] : (Vec int)
+  (let [o (H (vec-of 1 k) (vec-of 3))
+        t (.tag o)]
+    (vec-push! (.tag o) k)
+    (set! total (+ total (vec-len t)))
+    t))
+
+(defn part-after-stmts [k : int] : Inner
+  (let [o (Outer (Inner (vec-of 1 k)) (vec-of 3))
+        i (.inn o)]
+    (vec-push! (.ys (.inn o)) 5)
+    (set! total (+ total (vec-len (.tag o))))
+    i))
+
+(defn arm-alias [c : bool] : (Vec int)
+  (let [o (H (vec-of 1 2) (vec-of 3))
+        u (.xs o)]
+    (if c u (.tag o))))
+
+(defn arm-aliases [k : int] : (Vec int)
+  (let [o (H (vec-of 1 2) (vec-of 3))
+        u (.xs o)
+        t (.tag o)]
+    (match k
+      0 u
+      1 t
+      2 (vec-of 4 4 4 4)
+      _ (idv u))))
+
+(defn arm-alias-fresh [c : bool] : (Vec int)
+  (let [o (H (vec-of 1 2) (vec-of 3))
+        u (.xs o)]
+    (if c u (vec-of 5 5))))
+
+(defn arm-nested-alias [c : bool] : (Vec int)
+  (let [o (Outer (Inner (vec-of 1 2)) (vec-of 3))
+        y (.ys (.inn o))]
+    (if c y (.tag o))))
+
+(defn arm-alias-after-stmts [c : bool k : int] : (Vec int)
+  (let [o (H (vec-of 1 2) (vec-of 3))
+        u (.xs o)]
+    (vec-push! u k)
+    (if c
+      (do (set! total (+ total (vec-len u)))
+          u)
+      (.tag o))))
+
+(defn main [] : int
+  (let [^mut i 0
+        ^mut a 0
+        ^mut b 0
+        ^mut c 0]
+    (while (< i 10)
+      (let [v (tag-alias i)] (set! a (+ a (vec-len v))))
+      (let [v (tag-identity i)] (set! a (+ a (vec-len v))))
+      (let [v (tag-alias-identity i)]
+        (vec-push! v i)
+        (set! a (+ a (vec-len v))))
+      (let [p (part-alias i)] (set! b (+ b (vec-len (.ys p)))))
+      (let [p (part-identity i)] (set! b (+ b (vec-len (.ys p)))))
+      (let [p (part-alias-identity i)] (set! b (+ b (vec-get (.ys p) 1))))
+      (let [v (tag-after-stmts i)] (set! a (+ a (vec-get v 1))))
+      (let [p (part-after-stmts i)] (set! b (+ b (vec-len (.ys p)))))
+      (let [v (arm-alias (< i 3))] (set! c (+ c (vec-len v))))
+      (let [v (arm-aliases (- i (* 4 (/ i 4))))] (set! c (+ c (vec-len v))))
+      (let [v (arm-alias-fresh (< i 5))] (set! c (+ c (vec-len v))))
+      (let [v (arm-nested-alias (< i 2))] (set! c (+ c (vec-len v))))
+      (let [v (arm-alias-after-stmts (< i 4) i)] (set! c (+ c (vec-len v))))
+      (set! i (+ i 1)))
+    (println a)
+    (println b)
+    (println c)
+    (println total))
+  0)

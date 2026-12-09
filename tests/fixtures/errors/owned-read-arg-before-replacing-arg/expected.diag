@@ -1,0 +1,2 @@
+owned-read-arg-before-replacing-arg/input.tur:9:34: error [TUR-E0720]
+this argument drops or replaces an element of the container that a read passed before it (to the same call) borrows from

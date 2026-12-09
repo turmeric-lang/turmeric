@@ -1,0 +1,56 @@
+;; owned-containers: a recursive sum of containers (a deep sum) handed by
+;; value to a function that only reads it -- not ^borrow -- is lent: the
+;; caller's walk frees every node and Vec after the call, and the callee's
+;; match no longer frees the sub-spines itself (it did, and a fresh
+;; argument's walk then freed them again: heap-use-after-free).
+(defdata L (Cons (Vec int) L) (Nil))
+
+(defn build [n : int] : L
+  (if (= n 0) (Nil) (Cons (vec-of n n) (build (- n 1)))))
+
+(defn total [s : L] : int
+  (match s
+    (Cons v r) (+ (vec-len v) (total r))
+    (Nil) 0))
+
+(defn first-len [s : L] : int
+  (match s
+    (Cons v r) (vec-len v)
+    (Nil) 0))
+
+;; A local lent in tail position.
+(defn g1 [n : int] : int
+  (let [s (build n)]
+    (total s)))
+
+;; A local lent inside an expression.
+(defn g2 [n : int] : int
+  (let [s (build n)]
+    (+ (first-len s) 1)))
+
+;; A local matched in place.
+(defn g3 [n : int] : int
+  (let [s (build n)]
+    (match s
+      (Cons v r) (vec-len v)
+      (Nil) 0)))
+
+;; A binder of a local, lent on.
+(defn g4 [n : int] : int
+  (let [s (build n)]
+    (match s
+      (Cons v r) (total r)
+      (Nil) 0)))
+
+(defn go [i : int acc : int] : int
+  (if (= i 0)
+    acc
+    (go (- i 1) (+ acc (+ (g1 5) (+ (g2 5) (+ (g3 5) (g4 5))))))))
+
+(defn main [] : int
+  (println (go 1000 0))
+  ;; Fresh arguments, walked after the call.
+  (println (+ (total (Cons (vec-of 1 2) (Cons (vec-of 3) (Nil)))) 0))
+  (println (+ (first-len (Cons (vec-of 1 2) (Cons (vec-of 3) (Nil)))) 0))
+  (println (total (build 4)))
+  0)

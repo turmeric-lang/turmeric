@@ -1,0 +1,81 @@
+;; owned-get-or-default-arm-local-leaks: a `let` local whose init is an `if`
+;; that is another local's container (or a payload read of it) on one branch
+;; and a fresh container on the other.  The other local is dropped by its own
+;; scope; the `if`'s local only where its fresh branch ran.
+
+(defn maybe [n : int] : (Option (Vec int))
+  (if (< n 0) (None) (Some (vec-of n n))))
+
+(defn idv [v : (Vec int)] : (Vec int) v)
+
+;; the payload of an Option local, or a fresh default
+(defn opt-len [n : int] : int
+  (let [o (maybe n)
+        v (if (some? o) (unwrap o) (vec-new))]
+    (vec-len v)))
+
+;; a container local, or a fresh default
+(defn local-len [n : int c : bool] : int
+  (let [a (vec-of n n n)
+        v (if c a (vec-new))]
+    (vec-len v)))
+
+;; two locals: the value is a view of one of them
+(defn pick-len [c : bool] : int
+  (let [a (vec-of 1 2)
+        b (vec-of 3)
+        v (if c a b)]
+    (vec-len v)))
+
+;; through an identity call, and a nested `if` of two fresh defaults
+(defn nested-len [c : bool d : bool] : int
+  (let [a (vec-of 1 2)
+        v (if c (idv a) (if d (vec-new) (vec-of 4 5 6)))]
+    (vec-len v)))
+
+;; written through: the local and the value are one container on that branch
+(defn push-len [c : bool] : int
+  (let [a (vec-of 1 2)
+        v (if c a (vec-new))]
+    (vec-push! v 3)
+    {(vec-len a) + (vec-len v)}))
+
+;; in an inner `let`, the outer local still read after it
+(defn inner-len [c : bool] : int
+  (let [a (vec-of 1 2)]
+    (let [v (if c a (vec-new))]
+      (println (vec-len v)))
+    (vec-len a)))
+
+;; read by a lambda only called in scope
+(defn lam-len [c : bool] : int
+  (let [a (vec-of 1 2)
+        v (if c a (vec-new))
+        g (fn [] : int (vec-len v))]
+    (g)))
+
+;; a Vec of Vecs: element reads through the `if`'s local (the fresh default
+;; of an owning element type is not dropped yet -- only the other branch runs)
+(defn nest-len [c : bool] : int
+  (let [a (vec-of (vec-of 1) (vec-of 2 3))
+        v (if c a (vec-new))]
+    (if (= (vec-len v) 0) 0 (vec-len (vec-get v 1)))))
+
+(defn main [] : int
+  (println (opt-len 3))
+  (println (opt-len -3))
+  (println (local-len 2 true))
+  (println (local-len 2 false))
+  (println (pick-len true))
+  (println (pick-len false))
+  (println (nested-len true true))
+  (println (nested-len false true))
+  (println (nested-len false false))
+  (println (push-len true))
+  (println (push-len false))
+  (println (inner-len true))
+  (println (inner-len false))
+  (println (lam-len true))
+  (println (lam-len false))
+  (println (nest-len true))
+  0)

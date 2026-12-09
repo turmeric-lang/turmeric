@@ -1,0 +1,52 @@
+;; A `match` on an element read of a container global binds what the
+;; element holds -- a sum node's Vec, an optional container's -- in an arm.
+;; Under --enable=owned-containers the global is counted while the match
+;; runs, as it is under a `let` of the read, so a `set!` of the global in
+;; the arm parks the free of the old value until the match is done; the
+;; binder never reads freed memory.  (Before, each of these read a freed
+;; Vec.)
+;;
+;; Leak-checked: the parked values are freed when the match ends.
+(defdata S (A (Vec int)) (B))
+
+(def ^mut gv : (Vec S) (vec-new))
+(def ^mut gs : (Map int S) (map-new))
+(def ^mut go : (Map int (Option (Vec int))) (map-new))
+(def ^mut gmm : (MutableMap int (Option (Vec int))) (mutmap-new))
+
+(defn reset-gv! [] : nil
+  (set! gv (vec-new)))
+
+(defn vec-of-sums [] : int
+  (do (vec-push! gv (A (vec-of 1 2)))
+      (match (vec-get gv 0)
+        (A xs) (do (reset-gv!) (vec-len xs))
+        (B) 0)))
+
+(defn map-of-sums [] : int
+  (do (set! gs (map-assoc gs 1 (A (vec-of 1 2 3))))
+      (match (map-get gs 1)
+        (A xs) (do (set! gs (map-new)) (vec-len xs))
+        (B) 0)))
+
+(defn map-of-options [] : int
+  (do (set! go (map-assoc go 1 (Some (vec-of 1 2 3 4))))
+      (match (map-get go 1)
+        (Some xs) (do (set! go (map-new)) (vec-len xs))
+        (None) 0)))
+
+(defn mutmap-of-options [] : int
+  (do (mutmap-set! gmm 1 1 (Some (vec-of 1 2 3 4 5)))
+      (match (mutmap-get gmm 1 1)
+        (Some xs) (do (set! gmm (mutmap-new)) (vec-len xs))
+        (None) 0)))
+
+(defn main [] : int
+  (let [^mut i 0]
+    (while (< i 2)
+      (do (println (vec-of-sums))
+          (println (map-of-sums))
+          (println (map-of-options))
+          (println (mutmap-of-options))
+          (set! i (+ i 1)))))
+  0)

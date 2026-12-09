@@ -427,6 +427,145 @@ static inline void val_release_hook(int64_t v) {
     if (g_hamt_val_release && v) g_hamt_val_release((void *)(intptr_t)v);
 }
 
+/* owned-containers-plan P7 (a Map of closures, --enable=owned-containers):
+ * bit 3 of `owned` marks a closure value.  A closure carries no count of its
+ * own and is read back as the word it is, so the count of map entries
+ * holding it lives here, keyed by that word: an insert adopts it (+1), a
+ * structural copy of its entry retains it, a freed entry releases it, and
+ * the last release drops the closure.  A word the table does not know -- one
+ * stored without bit 3 -- is never dropped (it leaks, as before).  Only the
+ * compiled program sets bit 3 (map.tur's map-assoc, folded by the emitter
+ * under the flag); the interpreter's closures never reach here. */
+typedef struct { int64_t key; int64_t count; int64_t desc; } HamtFnSlot;
+#define HAMT_FN_EMPTY ((int64_t)0)
+#define HAMT_FN_TOMB  ((int64_t)-1)
+static HamtFnSlot *g_hamt_fn_tab;
+static size_t g_hamt_fn_cap;     /* a power of two, or 0 */
+static size_t g_hamt_fn_used;    /* live slots and tombstones */
+static int g_hamt_fn_lock;
+
+static void hamt_fn_lock(void) {
+    while (__atomic_test_and_set(&g_hamt_fn_lock, __ATOMIC_ACQUIRE)) { }
+}
+static void hamt_fn_unlock(void) { __atomic_clear(&g_hamt_fn_lock, __ATOMIC_RELEASE); }
+
+static size_t hamt_fn_slot_of(int64_t k, size_t cap) {
+    uint64_t x = (uint64_t)k;
+    x ^= x >> 33; x *= 0xff51afd7ed558ccdULL; x ^= x >> 33;
+    return (size_t)x & (cap - 1);
+}
+
+/* The slot holding `k`, or NULL. */
+static HamtFnSlot *hamt_fn_find(int64_t k) {
+    if (!g_hamt_fn_cap) return NULL;
+    for (size_t i = hamt_fn_slot_of(k, g_hamt_fn_cap), n = 0; n < g_hamt_fn_cap;
+         i = (i + 1) & (g_hamt_fn_cap - 1), n++) {
+        if (g_hamt_fn_tab[i].key == k) return &g_hamt_fn_tab[i];
+        if (g_hamt_fn_tab[i].key == HAMT_FN_EMPTY) return NULL;
+    }
+    return NULL;
+}
+
+/* Rehash into a table twice the live size (at least 64 slots). */
+static bool hamt_fn_grow(void) {
+    size_t live = 0;
+    for (size_t i = 0; i < g_hamt_fn_cap; i++)
+        if (g_hamt_fn_tab[i].key != HAMT_FN_EMPTY && g_hamt_fn_tab[i].key != HAMT_FN_TOMB)
+            live++;
+    size_t cap = 64;
+    while (cap < (live + 1) * 4) cap *= 2;
+    HamtFnSlot *tab = (HamtFnSlot *)calloc(cap, sizeof *tab);
+    if (!tab) return false;
+    for (size_t i = 0; i < g_hamt_fn_cap; i++) {
+        int64_t k = g_hamt_fn_tab[i].key;
+        if (k == HAMT_FN_EMPTY || k == HAMT_FN_TOMB) continue;
+        size_t j = hamt_fn_slot_of(k, cap);
+        while (tab[j].key != HAMT_FN_EMPTY) j = (j + 1) & (cap - 1);
+        tab[j] = g_hamt_fn_tab[i];
+    }
+    free(g_hamt_fn_tab);
+    g_hamt_fn_tab = tab;
+    g_hamt_fn_cap = cap;
+    g_hamt_fn_used = live;
+    return true;
+}
+
+/* A closure handle's env carries its drop function one word before it (the
+ * emitted preamble's tur_closure_drop, repeated here: the runtime does not
+ * link against a program's preamble). */
+static void hamt_fn_drop(int64_t h) {
+    if (!h) return;
+    void (**hdr)(void *) = ((void (**)(void *))(intptr_t)h) - 1;
+    void (*d)(void *) = *hdr;
+    if (d) d((void *)(intptr_t)h); else free((void *)hdr);
+}
+
+/* owned-containers-plan P7 N: a container value is counted in the same
+ * table, with the descriptor its free goes by (bit 4 of `owned`, the
+ * descriptor from bit 24).  The free itself is the program's own
+ * (stdlib/vec.tur's tur-owned-drop-word), which map-assoc registers here
+ * before it inserts one; with none registered the container leaks. */
+static int64_t (*g_hamt_container_drop)(int64_t, int64_t);
+void tur_hamt_set_container_drop(void *drop) {
+    /* An object pointer carrying a function's address (ISO C has no direct
+     * conversion between the two). */
+    memcpy(&g_hamt_container_drop, &drop, sizeof g_hamt_container_drop);
+}
+
+/* An entry now holds `v` -- a closure (desc 0) or a container -- which the
+ * map was handed (an owner). */
+static void hamt_fn_adopt(int64_t v, int64_t desc) {
+    if (!v || v == HAMT_FN_TOMB) return;
+    hamt_fn_lock();
+    HamtFnSlot *s = hamt_fn_find(v);
+    if (s) {
+        s->count++;
+    } else if ((g_hamt_fn_used + 1) * 2 <= g_hamt_fn_cap || hamt_fn_grow()) {
+        size_t i = hamt_fn_slot_of(v, g_hamt_fn_cap);
+        while (g_hamt_fn_tab[i].key != HAMT_FN_EMPTY && g_hamt_fn_tab[i].key != HAMT_FN_TOMB)
+            i = (i + 1) & (g_hamt_fn_cap - 1);
+        if (g_hamt_fn_tab[i].key == HAMT_FN_EMPTY) g_hamt_fn_used++;
+        g_hamt_fn_tab[i].key = v;
+        g_hamt_fn_tab[i].count = 1;
+        g_hamt_fn_tab[i].desc = desc;
+    }
+    hamt_fn_unlock();
+}
+
+void tur_hamt_fn_val_adopt(int64_t v) {
+    hamt_fn_adopt(v, 0);
+}
+
+/* A structural copy of an entry holding `p`. */
+static void hamt_fn_val_retain(void *p) {
+    hamt_fn_lock();
+    HamtFnSlot *s = hamt_fn_find((int64_t)(intptr_t)p);
+    if (s) s->count++;
+    hamt_fn_unlock();
+}
+
+/* An entry holding `p` is freed; the last one drops the closure (outside the
+ * lock: its env's drop may free other maps). */
+static void hamt_fn_val_release(void *p) {
+    int64_t v = (int64_t)(intptr_t)p;
+    bool drop = false;
+    int64_t desc = 0;
+    hamt_fn_lock();
+    HamtFnSlot *s = hamt_fn_find(v);
+    if (s && --s->count <= 0) {
+        desc = s->desc;
+        s->key = HAMT_FN_TOMB;
+        s->count = 0;
+        s->desc = 0;
+        drop = true;
+    }
+    hamt_fn_unlock();
+    if (!drop) return;
+    if (!desc) hamt_fn_drop(v);
+    else if (g_hamt_container_drop) (void)g_hamt_container_drop(v, desc);
+}
+
+
 /* ============================================================================
  * Entry lookup in collision nodes
  * ============================================================================
@@ -1489,12 +1628,12 @@ Hamt *tur_hamt_set_eq_vo(Hamt *m, uint64_t hash, int64_t key, int64_t val,
                          void (*val_retain)(void *), void (*val_release)(void *)) {
     tur_hamt_val_ops vops = { val_retain, val_release };
     void (*svr)(void *) = g_hamt_val_retain, (*svl)(void *) = g_hamt_val_release;
-    if (owned & 6) { g_hamt_val_retain = vops.retain;
-                     g_hamt_val_release = vops.release; }
+    if (owned & 14) { g_hamt_val_retain = vops.retain;
+                      g_hamt_val_release = vops.release; }
     Hamt *r = (owned & 1)
         ? tur_hamt_set_eq_owned(m, hash, key, val, eq, tur_hamt_box_key_ops())
         : tur_hamt_set_eq(m, hash, key, val, eq);
-    if (r && (owned & 6)) {
+    if (r && (owned & 14)) {
         r->val_owned = true;
         r->val_ops   = vops;
     }
@@ -1504,6 +1643,13 @@ Hamt *tur_hamt_set_eq_vo(Hamt *m, uint64_t hash, int64_t key, int64_t val,
 
 Hamt *tur_hamt_set_eq_o(Hamt *m, uint64_t hash, int64_t key, int64_t val,
                         tur_hamt_keyeq_fn eq, int64_t owned) {
+    /* Bit 3: a closure value, counted in the table above; with bit 4 a
+     * container, freed by the descriptor from bit 24. */
+    if (owned & 8) {
+        hamt_fn_adopt(val, (owned & 16) ? (owned >> 24) : 0);
+        return tur_hamt_set_eq_vo(m, hash, key, val, eq, owned & ~(int64_t)6,
+                                  hamt_fn_val_retain, hamt_fn_val_release);
+    }
     return tur_hamt_set_eq_vo(m, hash, key, val, eq, owned,
                               tur_hamt_box_retain, tur_hamt_box_release);
 }
@@ -1513,12 +1659,12 @@ Hamt *tur_hamt_del_eq_vo(Hamt *m, uint64_t hash, int64_t key,
                          void (*val_retain)(void *), void (*val_release)(void *)) {
     tur_hamt_val_ops vops = { val_retain, val_release };
     void (*svr)(void *) = g_hamt_val_retain, (*svl)(void *) = g_hamt_val_release;
-    if (owned & 6) { g_hamt_val_retain = vops.retain;
-                     g_hamt_val_release = vops.release; }
+    if (owned & 14) { g_hamt_val_retain = vops.retain;
+                      g_hamt_val_release = vops.release; }
     Hamt *r = (owned & 1)
         ? tur_hamt_del_eq_owned(m, hash, key, eq, tur_hamt_box_key_ops())
         : tur_hamt_del_eq(m, hash, key, eq);
-    if (r && (owned & 6)) {
+    if (r && (owned & 14)) {
         r->val_owned = true;
         r->val_ops   = vops;
     }
@@ -1580,9 +1726,50 @@ bool tur_hamt_eq_dynamic(int64_t a_handle, int64_t b_handle, int64_t val_cmp) {
     return true;
 }
 
+/* Insert `key` / `val` read out of `src` into `m`, as set-union,
+ * set-intersect and set-diff do.  A map that owns its keys (boxed by
+ * tur_hamt_box_key, released by its stamped key_ops) shares each key with the
+ * new version: the new one takes a reference of its own and the same ops, so
+ * freeing `src` first leaves the copy intact and freeing the copy releases
+ * what it took.  An un-owned key (a scalar, an interned symbol) is copied as a
+ * word, as before.  `keyeq` is the comparator, NULL for identity. */
+Hamt *tur_hamt_set_from(Hamt *m, uint64_t hash, int64_t key, int64_t val,
+                        tur_hamt_keyeq_fn keyeq, Hamt *src) {
+    if (src && src->key_ops.release) {
+        if (src->key_ops.retain && key)
+            src->key_ops.retain((void *)(intptr_t)key);
+        return tur_hamt_set_eq_owned(m, hash, key, val, keyeq, src->key_ops);
+    }
+    return tur_hamt_set_eq_o(m, hash, key, val, keyeq, 0);
+}
+
 Hamt *tur_hamt_merge(Hamt *a, Hamt *b) {
     if (!a) return tur_hamt_retain(b);
     if (!b) return tur_hamt_retain(a);
+
+    /* Keys are compared by the maps' comparator (a struct or string key is
+     * content-keyed: without it two equal keys from a and b were two
+     * entries), and a map that owns its boxed keys gives the result a
+     * reference of its own to each key it copies from b (the key already in
+     * a is kept when they are equal). */
+    tur_hamt_keyeq_fn keq = a->key_ops.eq ? a->key_ops.eq : b->key_ops.eq;
+    tur_hamt_key_ops kops = b->key_ops.release ? b->key_ops : a->key_ops;
+    bool kown = kops.release != NULL;
+    if (!kown) { kops.retain = NULL; kops.release = NULL; }
+    kops.eq = keq;
+    hamt_key_hook_save ksave = hamt_install_key_hooks(keq, kops);
+
+    /* P7: a map whose values it owns -- counted closures and containers
+     * (bit 3), boxed by-value structs (bit 1), rc handles (bit 2) -- holds
+     * each entry copied from b once more, and the result counts its values
+     * by the same ops as its sources. */
+    tur_hamt_val_ops ops = { 0, 0 };
+    if (b->val_owned && b->val_ops.retain) ops = b->val_ops;
+    else if (a->val_owned && a->val_ops.retain) ops = a->val_ops;
+    bool owned = ops.retain != 0;
+    void (*svr)(void *) = g_hamt_val_retain, (*svl)(void *) = g_hamt_val_release;
+    if (owned) { g_hamt_val_retain = ops.retain;
+                 g_hamt_val_release = ops.release; }
 
     Hamt *result = tur_hamt_retain(a);
 
@@ -1593,13 +1780,23 @@ Hamt *tur_hamt_merge(Hamt *a, Hamt *b) {
     int64_t key, val;
     while (tur_hamt_iter_next(&iter, &hash, &key, &val)) {
         Hamt *old = result;
+        if (owned && val) ops.retain((void *)(intptr_t)val);
+        if (kown && key && !tur_hamt_has(result, hash, key))
+            kops.retain((void *)(intptr_t)key);
         result = tur_hamt_set(result, hash, key, val);
         if (old != result) {
+            if (owned) {
+                result->val_owned = true;
+                result->val_ops = ops;
+            }
+            if (kown || keq) result->key_ops = kops;
             tur_hamt_free(old);
         }
     }
 
     tur_hamt_iter_free(&iter);
+    hamt_restore_key_hooks(ksave);
+    g_hamt_val_retain = svr; g_hamt_val_release = svl;
     return result;
 }
 

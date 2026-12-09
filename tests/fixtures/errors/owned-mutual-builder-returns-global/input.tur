@@ -1,0 +1,13 @@
+;; owned-containers: a cycle of builders one of which hands back a global's
+;; container is not fresh, though the other builds a new one -- moving
+;; its call into an owner would free what the global holds.
+(def gv : (Vec int) (vec-of 1 2))
+(defn evens [n : int] : (Vec int)
+  (if (= n 0) gv (let [r (odds (- n 1))] (vec-push! r (* 2 n)) r)))
+(defn odds [n : int] : (Vec int)
+  (if (= n 0) (vec-new) (let [r (evens (- n 1))] (vec-push! r (+ 1 (* 2 n))) r)))
+(defn main [] : int
+  (let [rows (vec-new)]
+    (vec-push! rows (odds 3))
+    (println (vec-len (vec-get rows 0))))
+  0)

@@ -1,0 +1,12 @@
+;; owned-containers-plan P7: a read held out of a nested element across a
+;; call handed the OUTER Vec, which pops the inner one: the callee drops
+;; something its parameter reaches (owned_deep_drops_mask).
+(defn popin [vs : (Vec (Vec (Vec int)))] : int (do (vec-pop! (vec-get vs 0)) 0))
+
+(defn run [k : int] : int
+  (let [o (vec-of (vec-of (vec-of 1 2)))]
+    (let [x (vec-get (vec-get o 0) 0)]
+      (popin o)
+      (vec-len x))))
+
+(defn main [] : int (do (println (run 1)) 0))

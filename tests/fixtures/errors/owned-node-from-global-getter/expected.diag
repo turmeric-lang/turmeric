@@ -1,0 +1,2 @@
+owned-node-from-global-getter/input.tur:17:18: error [TUR-E0719]
+it is bound to the result of a call that may hand back a global's value

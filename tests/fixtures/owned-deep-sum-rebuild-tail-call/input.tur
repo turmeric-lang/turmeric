@@ -1,0 +1,65 @@
+;; owned-deep-sum-rebuild-tail-call: a rebuild function whose value is a
+;; tail call -- to another rebuild function (`del` ends in `(join l r)`) or
+;; to itself (`keep`'s `(keep t)`) -- frees the nodes it takes apart.
+;;
+;; The parameter pass read a stale "function being defined" name, the
+;; previous function's, so `del`'s `(join l r)` looked like a self tail call
+;; and the frees were not built: every node `del` took apart leaked, and the
+;; `v` its join path drops.  The frees run ahead of the arm's body, so a tail
+;; call keeps its jump either way.  Leak-checked.
+(defdata T (Leaf) (Node T (Vec int) T))
+
+(defn ins [t : T k : int] : T
+  (match t
+    (Leaf) (Node (Leaf) (vec-of k) (Leaf))
+    (Node l v r) (if (< k (vec-get v 0)) (Node (ins l k) v r) (Node l v (ins r k)))))
+
+(defn tsum [^borrow t : T] : int
+  (match t (Leaf) 0 (Node l v r) (+ (tsum l) (+ (vec-get v 0) (tsum r)))))
+
+(defn build [n : int] : T
+  (if (= n 0) (Leaf) (ins (build (- n 1)) (mod (* 7 n) 11))))
+
+;; join two trees (all of a below all of b)
+(defn join [a : T b : T] : T
+  (match a
+    (Leaf) b
+    (Node l v r) (Node l v (join r b))))
+
+;; delete: the matched node's children joined, its `v` dropped
+(defn del [t : T k : int] : T
+  (match t
+    (Leaf) (Leaf)
+    (Node l v r) (if (< k (vec-get v 0))
+                   (Node (del l k) v r)
+                   (if (> k (vec-get v 0))
+                     (Node l v (del r k))
+                     (join l r)))))
+
+(defdata L (Nil) (Cons (Vec int) L))
+
+(defn mk [n : int acc : L] : L
+  (if (= n 0) acc (mk (- n 1) (Cons (vec-of (mod n 5)) acc))))
+
+(defn lsum [^borrow l : L acc : int] : int
+  (match l (Nil) acc (Cons v t) (lsum t (+ acc (vec-get v 0)))))
+
+;; self tail calls: reverse onto an accumulator, and a filter whose
+;; dropping path is a tail call
+(defn rev-onto [l : L acc : L] : L
+  (match l
+    (Nil) acc
+    (Cons v t) (rev-onto t (Cons v acc))))
+
+(defn keep [l : L] : L
+  (match l
+    (Nil) (Nil)
+    (Cons v t) (if (> (vec-get v 0) 2) (Cons v (keep t)) (keep t))))
+
+(defn main [] : int
+  (println (tsum (del (build 6) 14)))
+  (println (tsum (del (build 9) 3)))
+  (println (tsum (del (del (build 9) 7) 0)))
+  (println (lsum (rev-onto (mk 2000 (Nil)) (Nil)) 0))
+  (println (lsum (keep (rev-onto (mk 300 (Nil)) (Nil))) 0))
+  0)

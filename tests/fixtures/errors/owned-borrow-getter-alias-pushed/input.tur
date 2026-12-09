@@ -1,0 +1,14 @@
+;; owned-containers P5: a local bound to a `^borrow` getter of a struct
+;; local, `(tag-of o)`, is `o`'s field, which `o` still owns -- moving it
+;; into a container would free it twice (a use after free at 68ebdaf5).
+;; Refused as the `(.tag o)` spelling is.  owned-borrow-getter-local has the
+;; lends.
+(defstruct H [ys : (Vec int) tag : (Vec int)])
+(defn tag-of [^borrow o : H] : (Vec int) (.tag o))
+(defn main [] : int
+  (let [o (H (vec-of 1) (vec-of 2 3))]
+    (let [g (vec-new)]
+      (let [t (tag-of o)]
+        (vec-push! g t)))
+    (println (vec-len (tag-of o))))
+  0)

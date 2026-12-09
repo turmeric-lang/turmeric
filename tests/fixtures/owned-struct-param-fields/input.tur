@@ -1,0 +1,49 @@
+;; owned-containers: a defn parameter given to a struct constructor's closure or
+;; container field, the struct pushed into a global Vec, is consumed (its callers
+;; owe an owner) instead of refused; the Vec's drop frees what the struct holds.
+(defstruct Handler [name : cstr run : (fn [int] int)])
+(defstruct Job [tag : int items : (Vec int)])
+(def ^mut handlers (:: (vec-new) (Vec Handler)))
+(def ^mut jobs (:: (vec-new) (Vec Job)))
+(defn register! [name : cstr f : (fn [int] int)] : nil
+  (vec-push! handlers (Handler name f)))
+(defn register-via [g : (fn [int] int)] : nil
+  (register! "via" g))
+(defn register-let! [name : cstr f : (fn [int] int)] : nil
+  (let [h (Handler name f)]
+    (vec-push! handlers h)))
+(defn triple [x : int] : int (* 3 x))
+(defn add-job! [tag : int xs : (Vec int)] : nil
+  (vec-push! jobs (Job tag xs)))
+(defn dispatch [x : int] : int
+  (let [^mut i 0 ^mut acc 0]
+    (while (< i (vec-len handlers))
+      (set! acc (+ acc ((.run (vec-get handlers i)) x)))
+      (set! i (+ i 1)))
+    acc))
+(defn job-total [] : int
+  (let [^mut i 0 ^mut acc 0]
+    (while (< i (vec-len jobs))
+      (let [j (vec-get jobs i)]
+        (set! acc (+ acc (* (.tag j) (vec-len (.items j))))))
+      (set! i (+ i 1)))
+    acc))
+(defn main [] : int
+  (register! "double" (fn [x : int] : int (* 2 x)))
+  (let [k 7]
+    (register-via (fn [x : int] : int (+ x k))))
+  (register! "triple" triple)
+  (let [m 100]
+    (register-let! "m" (fn [x : int] : int (+ x m))))
+  (println (dispatch 1))
+  (set! handlers (:: (vec-new) (Vec Handler)))
+  (println (dispatch 1))
+  (let [v (:: (vec-new) (Vec int))]
+    (vec-push! v 1)
+    (vec-push! v 2)
+    (add-job! 10 v))
+  (add-job! 3 (vec-of 1 2 3))
+  (println (job-total))
+  (set! jobs (:: (vec-new) (Vec Job)))
+  (println (job-total))
+  0)

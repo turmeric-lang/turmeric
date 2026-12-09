@@ -1,0 +1,53 @@
+;; mutmap-any-value-tag-lost-in-interpreter: a value read out of a
+;; `(MutableMap K any)` comes back with its own tag on both engines.  The
+;; interpreter's MutableMap natives kept a value's word and dropped its tag,
+;; so `(cast (mutmap-get m h k) float)` on a stored 3.75 panicked "any holds
+;; int"; a typed map hid it, because a typed read re-tags from the static type.
+;; The tag now rides in the slot beside the word.
+;;
+;; Covers a typed float and bool map (and mutmap-eq? over floats), then `any`
+;; values of four types across a resize (40 entries from a 16-slot table), an
+;; overwrite that changes the type, a delete and a take.  3.75 rather than an
+;; integral float: a truncating path would print 3.
+
+(defn dyn [x : any] : any x)
+(defn feq [a : float b : float] : bool (= a b))
+
+(defn pick [i : int] : any
+  (if (= (mod i 3) 0)
+    (dyn 3.75)
+    (if (= (mod i 3) 1) (dyn "s") (dyn i))))
+
+(defn main [] : int
+  (let [mf (:: (mutmap-new) (MutableMap int float))
+        mg (:: (mutmap-new) (MutableMap int float))]
+    (mutmap-set! mf (hash 1) 1 2.25)
+    (mutmap-set! mg (hash 1) 1 2.25)
+    (println (+ (mutmap-get mf (hash 1) 1) 0.5))      ; 2.75
+    (println (if (mutmap-eq? mf mg feq) "eq" "ne"))   ; eq
+    (mutmap-set! mg (hash 1) 1 2.5)
+    (println (if (mutmap-eq? mf mg feq) "eq" "ne"))   ; ne
+    (println (mutmap-take! mf (hash 1) 1))            ; 2.25
+    (mutmap-free mf)
+    (mutmap-free mg))
+  (let [mb (:: (mutmap-new) (MutableMap int bool))]
+    (mutmap-set! mb (hash 2) 2 true)
+    (println (if (mutmap-get mb (hash 2) 2) "T" "F"))  ; T
+    (mutmap-free mb))
+  (let [ma (:: (mutmap-new) (MutableMap int any))]
+    (let [^mut i 0]
+      (while (< i 40)
+        (mutmap-set! ma (hash i) i (pick i))
+        (set! i (+ i 1))))
+    (println (type-of (mutmap-get ma (hash 0) 0)))      ; float
+    (println (cast (mutmap-get ma (hash 0) 0) float))   ; 3.75
+    (println (cast (mutmap-get ma (hash 1) 1) cstr))    ; s
+    (println (cast (mutmap-get ma (hash 2) 2) int))     ; 2
+    (mutmap-set! ma (hash 2) 2 (dyn true))
+    (println (type-of (mutmap-get ma (hash 2) 2)))      ; bool
+    (mutmap-delete! ma (hash 0) 0)
+    (println (if (mutmap-has? ma (hash 0) 0) "has" "gone"))
+    (println (cast (mutmap-take! ma (hash 3) 3) float)) ; 3.75
+    (println (mutmap-len ma))                           ; 38
+    (mutmap-free ma))
+  0)

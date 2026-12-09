@@ -1,0 +1,12 @@
+;; owned-containers-plan P6, R2: passing a place's closure on is refused --
+;; the callee could reassign the global and then call what it was handed.
+;; Pass a lambda that calls the global instead.
+
+(defn zero [x : int] : int 0)
+(def ^mut handler : (fn [int] int) zero)
+
+(defn apply-to [f : (fn [int] int) x : int] : int (f x))
+
+(defn main [] : int
+  (println (apply-to handler 3))
+  0)

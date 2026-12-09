@@ -1,0 +1,94 @@
+;; vec-of-bare-nullary-ctor: a nullary constructor of a parametric sum that
+;; nothing pinned -- `(None)`, `(Fail)` -- first in a `vec-of`, a `[...]`
+;; literal, a fresh `(vec-new)`'s first push, or a `let`, is the sum open in
+;; its parameters, which a later element, push, parameter, `if` arm or `set!`
+;; grounds.  Each of these was refused as `(Vec Option)` / `Option`, or ICE'd.
+(defdata Res [a] (Fail) (Got a))
+
+(defn opt [x : (Option int)] : int
+  (match x
+    (Some v) v
+    (None)   0))
+
+(defn res [x : (Res float)] : float
+  (match x
+    (Got v) v
+    (Fail)  0.5))
+
+(defn sum2 [xs : (Vec (Option int))] : int
+  (+ (opt (vec-get xs 0)) (* 10 (opt (vec-get xs 1)))))
+
+(defn rsum2 [xs : (Vec (Res float))] : float
+  (+ (res (vec-get xs 0)) (* 10.0 (res (vec-get xs 1)))))
+
+;; A bare sum as a type argument is the erased carrier (it ICE'd).
+(defn count-bare [xs : (Vec Option)] : int (vec-len xs))
+
+(defn first-even [xs : (Vec int)] : (Option int)
+  (let [^mut r (None)
+        ^mut i 0]
+    (while (< i (vec-len xs))
+      (when (and (none? r) (= 0 (mod (vec-get xs i) 2)))
+        (set! r (Some (vec-get xs i))))
+      (set! i (+ i 1)))
+    r))
+
+(defn main [] : int
+  ;; vec-of and the literal, straight to a parameter and through a let
+  (println (sum2 (vec-of (None) (Some 3))))
+  (let [v [(None) (Some 4)]]
+    (println (sum2 v)))
+  (let [v [(None) (None) (Some 7)]]
+    (println (sum2 v))
+    (println (opt (vec-get v 2))))
+  (println (rsum2 (vec-of (Fail) (Got 4.25))))
+  ;; a fresh vector whose first push is the nullary constructor
+  (let [w (vec-new)]
+    (vec-push! w (None))
+    (vec-push! w (Some 5))
+    (println (sum2 w)))
+  (let [w (vec-new)]
+    (vec-push! w (Fail))
+    (vec-push! w (Got 2.25))
+    (println (rsum2 w)))
+  (let [w (vec-new)]
+    (vec-push! w (Fail))
+    (println (match (vec-get w 0)
+               (Got v) 1
+               (Fail)  2)))
+  ;; nothing grounds it: still a vector, no ICE
+  (let [v (vec-of (None) (None))]
+    (println (vec-len v)))
+  ;; an annotation, an if arm, a set!
+  (let [a : (Vec (Option int)) (vec-of (None) (None))]
+    (println (sum2 a)))
+  (let [x (Fail)
+        y (if (> (vec-len [1 2]) 5) (Got 1.5) x)]
+    (println (res y)))
+  (let [x (None)
+        y (if (> (vec-len [1 2]) 1) x (Some 3))]
+    (println (opt y)))
+  (let [^mut x (None)]
+    (set! x (Some 6))
+    (println (opt x)))
+  (let [x (None)]
+    (println (opt x)))
+  ;; the accumulator: a `^mut` local started at `(None)` and set! later
+  (let [^mut best (None)
+        ^mut i    0]
+    (while (< i 5)
+      (when (> i 2) (set! best (Some i)))
+      (set! i (+ i 1)))
+    (println (match best
+               (Some v) (+ v 100)
+               (None)   0)))
+  (let [^mut best (None)]
+    (set! best (Some 2.5))
+    (println (match best
+               (Some v) (+ v 0.25)
+               (None)   0.0)))
+  (println (opt (first-even [1 3 4 6])))
+  (let [b : (Vec Option) (vec-new)]
+    (vec-push! b (None))
+    (println (count-bare b)))
+  0)

@@ -1,0 +1,38 @@
+;; owned-containers P5: a `^borrow` getter of a struct local's container
+;; field, `(tag-of o)` of `(defn tag-of [^borrow o : H] (.tag o))`, is the
+;; field read `(.tag o)`: lent to a reading callee, bound to a local of the
+;; same or an inner `let`, written through, or handed out as the `let`'s
+;; value -- where `o` frees its other fields and the value owns this one.
+;; (`o` leaked whole every time before: the call was taken to keep it.)
+;; Pushing such a local, or `o` while one lives, is refused as for `(.tag
+;; o)`: errors/owned-borrow-getter-alias-pushed and -owner-pushed.
+(defstruct H [ys : (Vec int) tag : (Vec int)])
+(defstruct Inner [ys : (Vec int)])
+(defstruct Outer [inn : Inner tag : (Vec int)])
+
+(defn tag-of [^borrow o : H] : (Vec int) (.tag o))
+(defn otag [^borrow o : Outer] : (Vec int) (.tag o))
+(defn fresh-tag [k : int] : (Vec int)
+  (let [o (H (vec-of k) (vec-of k k k))]
+    (tag-of o)))
+
+(defn main [] : int
+  (let [^mut k   0
+        ^mut acc 0]
+    (while (< k 20)
+      (let [o (H (vec-of 1) (vec-of 2 3))]
+        (set! acc (+ acc (vec-len (tag-of o))))          ; 2
+        (let [t (tag-of o)]
+          (set! acc (+ acc (vec-len t)))))               ; 2
+      (let [o (H (vec-of 1) (vec-of 2 3))
+            t (tag-of o)]
+        (vec-push! t 9)
+        (set! acc (+ acc (vec-len (tag-of o)))))         ; 3
+      (let [o (Outer (Inner (vec-of 1)) (vec-of 4 5 6 7))]
+        (set! acc (+ acc (vec-len (otag o)))))           ; 4
+      (let [t (let [o (H (vec-of 1) (vec-of 2 3 4 5 6))] (tag-of o))
+            u (fresh-tag k)]
+        (set! acc (+ acc (vec-len t) (vec-len u))))      ; 5 + 3
+      (set! k (+ k 1)))
+    (println acc))                                       ; 20 * 19 = 380
+  0)

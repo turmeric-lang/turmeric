@@ -1,0 +1,47 @@
+;; owned-containers-plan P7: a `^mut` global Map, Vec or MutableMap whose
+;; values are `any` is a place.  An `any` is a tagged value a container keeps
+;; in an element box of its own and hands back by copy, so the container owns
+;; that box and nothing behind it: a `set!` frees the version it replaces --
+;; a persistent Map's nodes no other version shares, a Vec's buffer and
+;; element boxes -- and a local is dropped at scope exit.  Before, the
+;; `set!` of `tbl` was TUR-E0722 (`r7rs-threads-stress`'s shared map).
+;; Leak-checked.  7.1 rather than 7.0: a truncating path would print 7.
+
+(defn dyn [x : any] : any x)
+
+(def ^mut tbl : (Map int any) (map-new))
+(def ^mut xs : (Vec any) (vec-new))
+(def ^mut mm : (MutableMap int any) (mutmap-new))
+
+(defn add! [k : int v : any] : bool
+  (set! tbl (map-assoc tbl k v))
+  true)
+
+(defn total [n : int] : int
+  (let [m (map-assoc (map-assoc (:: (map-new) (Map int any)) 1 (dyn 1.5)) 2 (dyn n))
+        v (:: (vec-new) (Vec any))]
+    (vec-push! v (dyn 3.25))
+    (vec-push! v (dyn n))
+    (+ (map-count m) (vec-len v))))
+
+(defn main [] : int
+  (add! 1 (dyn 7.1))
+  (add! 2 (dyn "hi"))
+  (add! 3 (dyn 4))
+  (println (type-of (map-get tbl 1)))
+  (println (cast (map-get tbl 1) float))
+  (set! tbl (map-dissoc tbl 2))
+  (println (map-count tbl))
+  (vec-push! xs (dyn 2.5))
+  (vec-push! xs (dyn 9))
+  (println (vec-len xs))
+  (set! xs (vec-new))
+  (vec-push! xs (dyn 1.25))
+  (println (cast (vec-get xs 0) float))
+  (mutmap-set! mm (hash 1) 1 (dyn 3.75))
+  (println (cast (mutmap-get mm (hash 1) 1) float))
+  (set! mm (mutmap-new))
+  (mutmap-set! mm (hash 2) 2 (dyn 6))
+  (println (mutmap-len mm))
+  (println (total 3))
+  0)

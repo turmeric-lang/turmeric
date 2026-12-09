@@ -1,0 +1,17 @@
+;; An `(Option (Vec int))` local moved into a Map by map-assoc is the map's:
+;; replacing the global frees it, so a later use of the local is refused.
+(def ^mut gm : (Map int (Option (Vec int))) (map-new))
+
+(defn osum [o : (Option (Vec int))] : int
+  (match o
+    (Some xs) (vec-len xs)
+    (None) 0))
+
+(defn run [] : int
+  (let [o (Some (vec-of 1 2))]
+    (set! gm (map-assoc gm 1 o))
+    (set! gm (map-new))
+    (osum o)))
+
+(defn main [] : int
+  (do (println (run)) 0))

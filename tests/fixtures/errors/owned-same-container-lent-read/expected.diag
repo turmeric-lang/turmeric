@@ -1,0 +1,2 @@
+owned-same-container-lent-read/input.tur:12:19: error [TUR-E0720]
+this container is also handed to `f` as an earlier or later argument

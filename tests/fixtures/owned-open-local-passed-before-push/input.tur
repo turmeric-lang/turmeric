@@ -1,0 +1,63 @@
+;; owned-containers: open-container-local-passed-before-push under the flag --
+;; a `(vec-new)` local that the owner it is pushed into grounds, moved into it
+;; and reset, is still dropped on every path (leak-checked).
+
+;; Split on zeros: the flush comes before the push in the text.
+(defn split-words [s : (Vec int)] : (Vec (Vec int))
+  (let [out      (vec-new)
+        ^mut cur (vec-new)
+        ^mut i   0]
+    (while (< i (vec-len s))
+      (let [ch (vec-get s i)]
+        (if (= ch 0)
+          (when (> (vec-len cur) 0)
+            (vec-push! out cur)
+            (set! cur (vec-new)))
+          (vec-push! cur ch)))
+      (set! i (+ i 1)))
+    (when (> (vec-len cur) 0) (vec-push! out cur))
+    out))
+
+;; Runs of equal values, keyed by run number in a map.
+(defn runs [xs : (Vec int)] : (MutableMap int (Vec int))
+  (let [m        (mutmap-new)
+        ^mut cur (vec-new)
+        ^mut j   0
+        ^mut i   0]
+    (while (< i (vec-len xs))
+      (if (and (> (vec-len cur) 0) (not (= (vec-get xs i) (vec-get cur 0))))
+        (do (mutmap-set! m (hash j) j cur)
+            (set! cur (vec-new))
+            (set! j (+ j 1)))
+        nil)
+      (vec-push! cur (vec-get xs i))
+      (set! i (+ i 1)))
+    (mutmap-set! m (hash j) j cur)
+    m))
+
+;; A float element: the owner, not the default, picks it.
+(defn halves [n : int] : (Vec (Vec float))
+  (let [out      (vec-new)
+        ^mut row (vec-new)
+        ^mut i   0]
+    (while (< i n)
+      (when (= (vec-len row) 2)
+        (vec-push! out row)
+        (set! row (vec-new)))
+      (vec-push! row (if (= (mod i 2) 0) 0.5 1.25))
+      (set! i (+ i 1)))
+    (vec-push! out row)
+    out))
+
+(defn main [] : int
+  (let [o (split-words (vec-of 1 2 0 3 0 0 4 5 6))]
+    (println (vec-len o))
+    (println (vec-len (vec-get o 2)))
+    (println (vec-get (vec-get o 2) 1)))
+  (let [m (runs (vec-of 1 1 2 3 3 3))]
+    (println (vec-len (mutmap-get m (hash 2) 2)))
+    (println (vec-get (mutmap-get m (hash 0) 0) 1)))
+  (let [h (halves 5)]
+    (println (vec-len h))
+    (println (vec-get (vec-get h 1) 1)))
+  0)

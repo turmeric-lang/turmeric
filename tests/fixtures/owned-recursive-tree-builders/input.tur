@@ -1,0 +1,64 @@
+;; owned-containers: a recursive builder's own call, or a call of one
+;; defined after it, is an owner a push may move into a container -- its
+;; callee's facts are not inferred yet when the push is checked, so the
+;; check waits for them (ov_r1_defer).  Each tree is freed whole.
+(defdata Tree (Leaf int) (Node (Vec Tree)) (Wrap Tree))
+(defstruct T [v : int kids : (Vec T)])
+
+(defn build [d : int] : Tree
+  (if (= d 0)
+    (Leaf 1)
+    (Node (vec-of (build (- d 1)) (build (- d 1)) (Leaf d)))))
+
+;; build-fwd and kids-of call each other; kids-of comes second.
+(defn build-fwd [d : int] : Tree
+  (if (= d 0) (Leaf 1) (Node (kids-of d))))
+
+(defn kids-of [d : int] : (Vec Tree)
+  (let [out (vec-new)]
+    (vec-push! out (build-fwd (- d 1)))
+    (vec-push! out (Leaf d))
+    out))
+
+(defn build-wrap [d : int] : Tree
+  (if (= d 0)
+    (Leaf 0)
+    (let [x (build-wrap (- d 1))
+          v (vec-new)]
+      (vec-push! v (Wrap x))
+      (Node v))))
+
+(defn build-t [d : int] : T
+  (if (= d 0)
+    (T 1 (vec-new))
+    (T d (vec-of (build-t (- d 1)) (build-t (- d 1))))))
+
+(defn total [^borrow t : Tree] : int
+  (match t
+    (Leaf n) n
+    (Wrap u) (+ 1 (total u))
+    (Node kids)
+      (let [^mut i 0
+            ^mut s 0]
+        (while (< i (vec-len kids))
+          (set! s (+ s (total (vec-get kids i))))
+          (set! i (+ i 1)))
+        s)))
+
+(defn total-t [^borrow t : T] : int
+  (let [^mut i 0
+        ^mut s (.v t)]
+    (while (< i (vec-len (.kids t)))
+      (set! s (+ s (total-t (vec-get (.kids t) i))))
+      (set! i (+ i 1)))
+    s))
+
+(defn main [] : int
+  (let [^mut k 0]
+    (while (< k 3)
+      (let [t (build 4)] (println (total t)))
+      (set! k (+ k 1))))
+  (let [t (build-fwd 3)] (println (total t)))
+  (let [t (build-wrap 3)] (println (total t)))
+  (let [t (build-t 3)] (println (total-t t)))
+  0)

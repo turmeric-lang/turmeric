@@ -1,0 +1,24 @@
+;; sum-closure-payload-never-dropped (argument): a fresh sum of closures
+;; handed straight to a call that only reads it -- `(tag (mk 3))`, `(tag (B
+;; (fn ..)))` -- is bound to a temp of its own, so it is dropped after the
+;; call exactly as `(let [t (mk 3)] (tag t))` drops it.  A ^borrow reader and
+;; a by-value one that keeps nothing alike.  Leak-checked.
+(defdata Box (B (fn [int] int)) (E))
+(defn tag-b [^borrow x : Box] : int (match x (B h) 1 (E) 0))
+(defn tag-o [x : Box] : int (match x (B h) 2 (E) 0))
+(defn tag2 [n : int x : Box] : int (match x (B h) n (E) 0))
+(defn mk [k : int] : Box (B (fn [x : int] : int (+ x k))))
+(defn main [] : int
+  (println (tag-b (mk 3)))
+  (println (tag-o (mk 4)))
+  (println (tag-b (B (fn [x : int] : int (+ x 5)))))
+  (println (tag-o (B (fn [x : int] : int (+ x 6)))))
+  (println (tag2 7 (mk 7)))
+  (println (+ (tag-b (mk 1)) (tag-o (mk 2))))
+  (let [^mut i   0
+        ^mut acc 0]
+    (while (< i 50)
+      (set! acc (+ acc (tag-b (mk i)) (tag-o (B (fn [x : int] : int (* x i))))))
+      (set! i (+ i 1)))
+    (println acc))
+  0)

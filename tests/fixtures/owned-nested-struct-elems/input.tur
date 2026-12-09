@@ -1,0 +1,106 @@
+;; owned-containers P7: a Vec, MutableMap or Map whose element is a struct
+;; nesting a struct of containers (an inline part) owns it all -- its own
+;; containers and its parts' -- and frees them through the element glue,
+;; which walks the parts in place (`__g->inn.ys`).  A push moves a value
+;; built here over owners, or one a function builds fresh; a read borrows.
+
+(defstruct Inner [ys : (Vec int)])
+(defstruct Outer [inn : Inner tag : (Vec int)])
+
+(defn mk0 [] : Outer (Outer (Inner (vec-of 1 2 3)) (vec-of 1)))
+(defn mk [ys : (Vec int)] : Outer (Outer (Inner ys) (vec-of 1)))
+(defn mkb [c : bool] : Outer (if c (mk0) (Outer (Inner (vec-of 7 7)) (vec-of 2))))
+(defn sumo [o : Outer] : int (+ (vec-len (.ys (.inn o))) (vec-len (.tag o))))
+
+;; a parameter pushed into an owner is consumed: its callers hand it over
+(defn put [g : (Vec Outer) o : Outer] : int (do (vec-push! g o) 0))
+
+;; a nested container of a read is mutated in place, not kept
+(defn addy [o : Outer] : int
+  (do (vec-push! (.ys (.inn o)) 5)
+      (vec-len (.ys (.inn o)))))
+
+(defn build [n : int] : (Vec Outer)
+  (let [^mut k 0
+        g      (vec-new)]
+    (while (< k n)
+      (vec-push! g (mk0))
+      (set! k (+ k 1)))
+    g))
+
+;; three levels: the glue walks `__g->m.a.ys` and `__g->m.a.zs`
+(defstruct In2 [ys : (Vec int) zs : (Vec int)])
+(defstruct Mid [a : In2 n : int])
+(defstruct Top [m : Mid t : (Vec int) k : int])
+
+;; a closure beside the part
+(defstruct O3 [inn : Inner f : (fn [int] int)])
+
+(def ^mut gv : (Vec Outer) (vec-new))
+;; a builder over a part it is handed, and one that calls it
+(defn mko [i : Inner] : Outer (Outer i (vec-of 1)))
+(defn mk4 [] : Outer (mko (Inner (vec-of 4 4 4 4))))
+(defn mkm [i : Inner c : bool] : Outer (if c (mko i) (Outer i (vec-of 5 5))))
+
+(defn main [] : int
+  (let [^mut k 0
+        g      (vec-new)]
+    (while (< k 20)
+      (vec-push! g (Outer (Inner (vec-of 1 2)) (vec-of 3)))
+      (vec-push! g (mk0))
+      (let [o (mk0)]
+        (vec-push! g o))
+      (let [i (Inner (vec-of 4 5 6))]
+        (vec-push! g (Outer i (vec-of 7))))
+      (vec-push! g (mkb (= k (* 2 (/ k 2)))))
+      (vec-push! g (mk (vec-of 1 2 3 4)))
+      (put g (mk0))
+      (set! k (+ k 1)))
+    (println (vec-len g))                            ; 140
+    (println (sumo (vec-get g 3)))                   ; 4
+    (println (vec-len (.ys (.inn (vec-get g 3)))))   ; 3
+    (println (addy (vec-get g 3)))                   ; 4
+    (let [p (vec-pop! g)]
+      (println (sumo p)))                            ; 4
+    (println (sumo (vec-pop! g)))                    ; 5
+    (vec-set! g 0 (mk0))
+    (println (vec-len g)))                           ; 138
+  (let [m (mutmap-new)]
+    (mutmap-set! m 1 1 (mk0))
+    (mutmap-set! m 1 1 (mk0))
+    (println (mutmap-len m)))                        ; 1
+  (let [mp (map-assoc (map-assoc (map-new) 1 (mk0)) 2 (mk0))]
+    (println (map-count mp)))                        ; 2
+  (let [^mut k 0
+        g      (vec-new)]
+    (while (< k 10)
+      (vec-push! g (Top (Mid (In2 (vec-of 1) (vec-of 2 3)) k) (vec-of 4) k))
+      (set! k (+ k 1)))
+    (let [t (vec-pop! g)]
+      (println (vec-len (.zs (.a (.m t))))))         ; 2
+    (println (vec-len g)))                           ; 9
+  (let [g (vec-new)
+        k 7]
+    (vec-push! g (O3 (Inner (vec-of 1 2)) (fn [x : int] : int (+ x k))))
+    (vec-push! g (O3 (Inner (vec-of 3)) (fn [x : int] : int (* x k))))
+    (println ((.f (vec-get g 1)) 3)))                ; 21
+  (let [g (build 5)]
+    (println (sumo (vec-get g 2))))                  ; 4
+  (vec-push! gv (mk0))
+  (vec-push! gv (mk0))
+  (set! gv (vec-new))
+  (vec-push! gv (mk0))
+  (println (vec-len gv))                             ; 1
+  (let [g (vec-new)
+        i (Inner (vec-of 3))]
+    (vec-push! g (mko (Inner (vec-of 1 2))))
+    (vec-push! g (mko i))
+    (vec-push! g (mk4))
+    (vec-push! g (mkm (Inner (vec-of 1 2 3)) false))
+    (println (sumo (vec-get g 0)))                   ; 3
+    (println (sumo (vec-get g 1)))                   ; 2
+    (println (sumo (vec-get g 2)))                   ; 5
+    (println (sumo (vec-get g 3))))                  ; 5
+  (let [o (mko (Inner (vec-of 1 4)))]
+    (println (sumo o)))                              ; 3
+  0)

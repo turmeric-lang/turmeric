@@ -1,0 +1,15 @@
+;; owned-containers: a builder defined after its caller is checked once its
+;; facts are final -- getg hands back the global's own tree, which the
+;; container would free (ov_r1_defer).
+(defdata Tree (Leaf int) (Node (Vec Tree)))
+(def g-tree (Leaf 5))
+
+(defn build [d : int] : Tree
+  (Node (vec-of (Leaf d) (getg d))))
+
+(defn getg [d : int] : Tree g-tree)
+
+(defn main [] : int
+  (let [t (build 3)]
+    (println (match t (Leaf n) n (Node ks) (vec-len ks))))
+  0)

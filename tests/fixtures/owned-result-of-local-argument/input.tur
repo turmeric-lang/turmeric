@@ -1,0 +1,64 @@
+;;; owned-containers-plan P5: a call that hands back its container argument
+;;; or a new container, given a local (owned-result-of-local-argument-leaks).
+;;; The result is freed where it is not the local's container, and the
+;;; local is freed where the result handed on is not it.
+;; build hands back m when n is 0, a new map otherwise.
+(defn build [n : int m : (Map int int)] : (Map int int)
+  (if (= n 0) m (build (- n 1) (map-assoc m n n))))
+
+(defn grow [n : int v : (Vec int)] : (Vec int)
+  (if (= n 0) v (grow (- n 1) (with-one v n))))
+
+(defn with-one [v : (Vec int) x : int] : (Vec int)
+  (let [o (vec-new)]
+    (copy-into v o 0)
+    (vec-push! o x)
+    o))
+
+(defn copy-into [v : (Vec int) o : (Vec int) i : int] : nil
+  (when (< i (vec-len v))
+    (vec-push! o (vec-get v i))
+    (copy-into v o (+ i 1))))
+
+(defn count-from [m0 : (Map int int) n : int] : int
+  (let [r (build n m0)]
+    (map-count r)))
+
+(defn built-from-fresh [n : int] : (Map int int)
+  (let [m0 (map-assoc (map-new) 100 1)
+        r  (build n m0)]
+    r))
+
+(defn main [] : int
+  ;; a let-bound result, new (3 steps) and the argument itself (0 steps)
+  (let [m0 (map-assoc (map-new) 100 1)
+        r  (build 3 m0)]
+    (println (map-count m0))
+    (println (map-count r)))
+  (let [m0 (map-assoc (map-new) 100 1)
+        r  (build 0 m0)]
+    (println (map-count r)))
+  ;; handed straight to a reader
+  (let [m0 (map-assoc (map-new) 100 1)]
+    (println (map-count (build 2 m0)))
+    (println (map-count (build 0 m0))))
+  ;; the argument is a parameter
+  (let [p (map-assoc (map-new) 7 7)]
+    (println (count-from p 3))
+    (println (count-from p 0)))
+  ;; a Vec, the result written through
+  (let [v0 (vec-of 1 2)
+        r  (grow 2 v0)]
+    (vec-push! r 99)
+    (println (vec-len r))
+    (println (vec-len v0)))
+  (let [v0 (vec-of 1 2)
+        r  (grow 0 v0)]
+    (vec-push! r 99)
+    (println (vec-len v0)))
+  ;; the let hands the result on: the local is freed where it is not it
+  (let [x (built-from-fresh 2)
+        y (built-from-fresh 0)]
+    (println (map-count x))
+    (println (map-count y)))
+  0)

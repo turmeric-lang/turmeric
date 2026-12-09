@@ -1,0 +1,10 @@
+;; owned-containers-plan R1: `vec-of` binds its first element to a macro
+;; local; pushing that local moves `f` too, so calling `f` afterwards is
+;; TUR-E0005.
+
+(defn main [] : int
+  (let [k 5
+        f (fn [x : int] : int (+ x k))
+        w (vec-of f)]
+    (println (f 1)))
+  0)

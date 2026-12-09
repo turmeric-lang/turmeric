@@ -1,0 +1,109 @@
+;; A struct local with an `(Option (Vec int))` field that it owns -- built
+;; here over `None` or a fresh option, returned by a builder over a fresh
+;; one, or taken out of a container -- drops the container the field holds
+;; when its scope ends, as it drops a container field's.  Lending the struct
+;; to a reader, matching on the field, unwrapping it, binding it with `let`
+;; or renaming the local keeps it the struct's.  A fresh one handed straight
+;; to a reader is freed after the call; one built over an option local holds
+;; it, and the option local's own drop frees it (`held`, `held-built`, and
+;; `held-read`, which reads the option again after the builder lent it).
+;;
+;; Leak-checked: flag off, each of those Vecs leaks.
+(defstruct Row [n : int xs : (Option (Vec int))])
+
+(defn rsum [r : Row] : int
+  (match (.xs r)
+    (Some ys) (vec-len ys)
+    (None)    0))
+
+(defn mkrow [o : (Option (Vec int))] : Row
+  (Row 2 o))
+
+(defn direct [] : int
+  (let [r (Row 3 (Some (vec-of 1 2 3)))]
+    (rsum r)))
+
+(defn none-field [] : int
+  (let [r (Row 1 (None))]
+    (+ (.n r) (rsum r))))
+
+(defn renamed [] : int
+  (let [r (Row 1 (Some (vec-of 1 2)))
+        s r]
+    (rsum s)))
+
+(defn unwrapped [] : int
+  (let [r (Row 1 (Some (vec-of 1 2)))]
+    (vec-len (unwrap (.xs r)))))
+
+(defn bound [] : int
+  (let [r (Row 1 (Some (vec-of 1)))
+        o (.xs r)]
+    (match o
+      (Some ys) (vec-len ys)
+      (None)    0)))
+
+(defn branch [] : int
+  (let [r (Row 1 (Some (vec-of 1)))]
+    (if (> (.n r) 0) (rsum r) 0)))
+
+(defn looped [] : int
+  (let [^mut i   0
+        ^mut acc 0]
+    (while (< i 3)
+      (let [r (Row i (Some (vec-of 1 2)))]
+        (set! acc (+ acc (rsum r))))
+      (set! i (+ i 1)))
+    acc))
+
+(defn built [] : int
+  (let [r (mkrow (Some (vec-of 1 2)))]
+    (rsum r)))
+
+(defn taken [] : int
+  (let [v (vec-new)]
+    (vec-push! v (Row 1 (Some (vec-of 1 2))))
+    (let [r (vec-pop! v)]
+      (rsum r))))
+
+(defn mk [] : Row
+  (let [r (Row 1 (Some (vec-of 1 2 3)))]
+    r))
+
+(defn straight [] : int
+  (+ (rsum (Row 1 (Some (vec-of 1 2))))
+     (rsum (mkrow (Some (vec-of 1 2 3))))
+     (rsum (mk))))
+
+(defn held [] : int
+  (let [o (Some (vec-of 1 2))
+        r (Row 1 o)]
+    (rsum r)))
+
+(defn held-built [] : int
+  (let [o (Some (vec-of 1))
+        r (mkrow o)]
+    (rsum r)))
+
+(defn held-read [] : int
+  (let [o (Some (vec-of 1 2 3 4))
+        r (mkrow o)]
+    (+ (rsum r) (match o
+                  (Some ys) (vec-len ys)
+                  (None)    0))))
+
+(defn main [] : int
+  (println (direct))
+  (println (none-field))
+  (println (renamed))
+  (println (unwrapped))
+  (println (bound))
+  (println (branch))
+  (println (looped))
+  (println (built))
+  (println (taken))
+  (println (straight))
+  (println (held))
+  (println (held-built))
+  (println (held-read))
+  0)

@@ -1,0 +1,5 @@
+TUR-E0719
+'a': argument 2 of 'vec-push!' is `^own`
+it is a borrowed read of a container's element
+TUR-E0720
+a borrows a container's element, so it cannot be used after its container dropped or replaced an element

@@ -1,0 +1,22 @@
+;; owned-containers: a function that hands out a closure field of a struct
+;; local it builds around a lambda, `(let [w (F (fn ..) 3)] (.f w))`, returns
+;; a fresh closure, so a `^mut` fn global, a consuming parameter or a Vec
+;; takes it.  Each was refused with TUR-E0719 ("not known to return a fresh
+;; closure").  Leak-checked.
+(defstruct F [f : (fn [int] int) n : int])
+(def ^mut keepf : (fn [int] int) (fn [x : int] : int x))
+(defn get-f [k : int] : (fn [int] int)
+  (let [w (F (fn [x : int] : int (- x k)) 3)] (.f w)))
+(defn stash [h : (fn [int] int)] : int (do (set! keepf h) 0))
+(defn main [] : int
+  (set! keepf (get-f 10))
+  (println (keepf 1))
+  (println (stash (get-f 20)))
+  (println (keepf 1))
+  (let [fs (vec-new)]
+    (do (vec-push! fs (get-f 30))
+        (vec-push! fs (get-f 40))
+        (println ((vec-get fs 1) 1))))
+  (set! keepf (fn [x : int] : int x))
+  (println (keepf 5))
+  0)

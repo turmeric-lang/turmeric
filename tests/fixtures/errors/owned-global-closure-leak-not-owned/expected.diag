@@ -1,0 +1,7 @@
+TUR-E0719
+'slot' is a `^mut` global whose value holds closures, which it keeps
+'act' is a `^mut` global whose value holds closures, which it keeps
+but it is another `^mut` global's value, which that global may free
+TUR-E0720
+'a2' is a `^mut` global that owns its sum
+'reg' is a `^mut` global whose value holds closures, which it keeps

@@ -1,0 +1,16 @@
+;; owned-containers-plan P5: a by-value getter's value is its argument's
+;; field, which the struct still owns -- pushing it into another owner would
+;; free it twice.
+(defstruct H [ys : (Vec int) tag : (Vec int)])
+
+(defn mk [] : H (H (vec-of 1) (vec-of 2 3)))
+
+(defn tag-of [o : H] : (Vec int) (.tag o))
+
+(defn main [] : int
+  (let [g (vec-new)]
+    (let [o (mk)]
+      (let [t (tag-of o)]
+        (vec-push! g t)))
+    (println (vec-len g)))
+  0)

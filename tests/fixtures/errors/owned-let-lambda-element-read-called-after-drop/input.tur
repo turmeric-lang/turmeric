@@ -1,0 +1,17 @@
+;; A let-bound lambda over a borrowed element, called after the container
+;; replaced that element: the call reads the freed element.
+(defn mk [] : (MutableMap int (Vec int))
+  (let [qs (mutmap-new)]
+    (mutmap-set! qs 1 1 (vec-of 10 20 30))
+    qs))
+
+(defn len-after-reset [qs : (MutableMap int (Vec int))] : int
+  (let [q (mutmap-get qs 1 1)]
+    (let [f (fn [] : int (vec-len q))]
+      (mutmap-set! qs 1 1 (vec-of 1))
+      (f))))
+
+(defn main [] : int
+  (let [qs (mk)]
+    (println (len-after-reset qs)))
+  0)

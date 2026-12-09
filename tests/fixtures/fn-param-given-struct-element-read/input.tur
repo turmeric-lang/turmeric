@@ -1,0 +1,46 @@
+;; A struct element read handed straight to a function-typed parameter:
+;; narrow (one word), two words, wider, and a struct holding a container.
+(defstruct N1 [q : int])
+(defstruct N2 [q : int r : int])
+(defstruct N3 [q : int r : int s : float])
+(defstruct NV [q : int tags : (Vec int)])
+
+(defn count-n1 [xs : (Vec N1) p : (fn [N1] bool)] : int
+  (let [^mut n 0
+        ^mut i 0]
+    (while (< i (vec-len xs))
+      (when (p (vec-get xs i)) (set! n (+ n 1)))
+      (set! i (+ i 1)))
+    n))
+
+(defn count-n2 [xs : (Vec N2) p : (fn [N2] bool)] : int
+  (let [^mut n 0
+        ^mut i 0]
+    (while (< i (vec-len xs))
+      (when (p (vec-get xs i)) (set! n (+ n 1)))
+      (set! i (+ i 1)))
+    n))
+
+(defn sum-n3 [xs : (Vec N3) f : (fn [N3] float)] : float
+  (let [^mut acc 0.125
+        ^mut i   0]
+    (while (< i (vec-len xs))
+      (set! acc (+ acc (f (vec-get xs i))))
+      (set! i (+ i 1)))
+    acc))
+
+(defn total-tags [xs : (Vec NV) f : (fn [NV] int)] : int
+  (let [^mut acc 0
+        ^mut i   0]
+    (while (< i (vec-len xs))
+      (set! acc (+ acc (f (vec-get xs i))))
+      (set! i (+ i 1)))
+    acc))
+
+(defn main [] : int
+  (println (count-n1 (vec-of (N1 1) (N1 5) (N1 7)) (fn [x : N1] : bool (> (.q x) 3))))
+  (println (count-n2 (vec-of (N2 1 9) (N2 5 0)) (fn [x : N2] : bool (> (+ (.q x) (.r x)) 6))))
+  (println (sum-n3 (vec-of (N3 1 2 1.5) (N3 3 4 2.25)) (fn [x : N3] : float (.s x))))
+  (println (total-tags (vec-of (NV 1 (vec-of 1 2)) (NV 2 (vec-of 3)))
+                       (fn [x : NV] : int (+ (.q x) (vec-len (.tags x))))))
+  0)

@@ -1,0 +1,34 @@
+;; owned-containers: a local of a sum holding a container -- a defdata of
+;; one, or an (Option (Vec int)) -- handed by value to a function that only
+;; reads it (not ^borrow) is lent, not moved: its scope drop frees the Vec
+;; and the node after the call.  The move-only sum read as moved, and the
+;; local was never dropped (144000 B leaked over this loop).
+(defdata Sh (Circ (Vec int)) (Box int))
+(defn area [s : Sh] : int
+  (match s
+    (Circ v) (vec-len v)
+    (Box n) n))
+(defn olen [o : (Option (Vec int))] : int
+  (match o
+    (Some v) (vec-len v)
+    (None) 0))
+(defn f1 [k : int] : int
+  (let [s (Circ (vec-of 1 2 3))]
+    (area s)))
+(defn f2 [k : int] : int
+  (let [s (Circ (vec-of k k))]
+    (+ (area s) 1)))
+(defn f3 [k : int] : int
+  (let [o (Some (vec-of k k))]
+    (olen o)))
+(defn f4 [k : int] : int
+  (let [o (Some (vec-of k))]
+    (+ (olen o) (match o (Some v) (vec-len v) (None) 0))))
+(defn go [i : int acc : int] : int
+  (if (= i 0)
+    acc
+    (go (- i 1) (+ acc (+ (f1 i) (+ (f2 i) (+ (f3 i) (f4 i))))))))
+(defn main [] : int
+  (println (go 1000 0))
+  (println (+ (area (Circ (vec-of 1 2))) (olen (Some (vec-of 1 2 3)))))
+  0)

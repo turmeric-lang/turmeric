@@ -39,6 +39,11 @@ bool sum_box_binding_escapes_except(const Expr *e, const Binding *b,
  * that frees at the outermost DK entry -- a `perform` is no escape there. */
 bool sum_box_binding_escapes_reaped(const Expr *e, const Binding *b,
                                     const Expr *ignore);
+/* mut-glued-sum-local-set-leaks: either walk, a `set!` of `b` whose value
+ * `set_ok` admits counted as a write (emit_set_stmt frees what it replaces). */
+bool sum_box_mut_binding_escapes(const Expr *e, const Binding *b, const Expr *ignore,
+                                 bool reaped,
+                                 bool (*set_ok)(const Expr *, void *), void *ud);
 /* ... and the freshness walk in that mode (fresh_sum_walk below). */
 static bool g_fresh_reaped = false;
 /* any-widen-deep-drop-frees-borrowed-children: the predicate that decides
@@ -160,32 +165,51 @@ static bool fresh_sum_walk(const Expr *e, Binding **params, uint32_t n_params,
  * keeps `r` apart from the tail that returns it.  The tail is peeled through
  * `do` and ascriptions only; an `r` returned from inside an `if` or `match`
  * arm stays not-fresh, the safe answer. */
+/* The value item of a `do`: its last, past the owned-containers drops
+ * trailing it (elab_owned.c's ov_drop_defer -- a container dropped after a
+ * leaf that does not hand it on), which yield nothing.  NULL when empty. */
+static const Expr *fresh_do_value(const Expr *e) {
+    uint32_t n = e->as.do_.n;
+    while (n > 1 && e->as.do_.items[n - 1] &&
+           e->as.do_.items[n - 1]->kind == EX_DEFER &&
+           e->as.do_.items[n - 1]->as.defer_.owned_container_drop)
+        n--;
+    return n ? e->as.do_.items[n - 1] : NULL;
+}
+
+static bool fresh_set_value_ok(const Expr *v, void *ud) {
+    (void)ud;
+    return fresh_sum_walk(v, NULL, 0, NULL);
+}
 static bool fresh_let_binding_returned(const Expr *e, Binding **params,
                                        uint32_t n_params, uint32_t *need) {
     const Expr *tail = e->as.let_.body;
     while (tail) {
         if (tail->kind == EX_ASCRIBE) tail = tail->as.ascribe_.inner;
         else if (tail->kind == EX_DO && tail->as.do_.n > 0)
-            tail = tail->as.do_.items[tail->as.do_.n - 1];
+            tail = fresh_do_value(tail);
         else break;
     }
     if (!tail || tail->kind != EX_VAR) return false;
     const Binding *b = tail->as.var.binding;
-    if (!b || b->is_mut) return false;
+    if (!b || b->is_global) return false;
+    /* mut-glued-sum-local-set-leaks: a `^mut` one is fresh too when every
+     * `set!` of it stores a fresh sum -- the store frees the box it replaces
+     * (emit_set_stmt), so the tail hands out the only box left, the search
+     * loop's `(let [^mut out (None)] (while ... (set! out (Some p))) out)`. */
     for (uint32_t j = 0; j < e->as.let_.n; j++) {
         if (e->as.let_.bindings[j].binding != b) continue;
         uint32_t sub = 0;
         if (!fresh_sum_walk(e->as.let_.bindings[j].init, params, n_params,
                             need ? &sub : NULL))
             return false;
+        bool (*set_ok)(const Expr *, void *) = b->is_mut ? fresh_set_value_ok : NULL;
         for (uint32_t k = 0; k < e->as.let_.n; k++)
-            if (k != j && (g_fresh_reaped
-                    ? sum_box_binding_escapes_reaped(e->as.let_.bindings[k].init, b, NULL)
-                    : sum_box_binding_escapes(e->as.let_.bindings[k].init, b)))
+            if (k != j && sum_box_mut_binding_escapes(e->as.let_.bindings[k].init, b,
+                                                      NULL, g_fresh_reaped, set_ok, NULL))
                 return false;
-        if (g_fresh_reaped
-                ? sum_box_binding_escapes_reaped(e->as.let_.body, b, tail)
-                : sum_box_binding_escapes_except(e->as.let_.body, b, tail))
+        if (sum_box_mut_binding_escapes(e->as.let_.body, b, tail, g_fresh_reaped,
+                                        set_ok, NULL))
             return false;
         if (need) *need |= sub;
         return true;
@@ -205,7 +229,7 @@ static bool fresh_sum_walk(const Expr *e, Binding **params, uint32_t n_params,
             break;
         case EX_DO:
             r = e->as.do_.n > 0 &&
-                fresh_sum_walk(e->as.do_.items[e->as.do_.n - 1], params, n_params, need);
+                fresh_sum_walk(fresh_do_value(e), params, n_params, need);
             break;
         case EX_LET:
             r = fresh_sum_walk(e->as.let_.body, params, n_params, need) ||
@@ -521,9 +545,10 @@ bool localowned_binding_is_confined(const Expr *body, const Binding *b,
  * substructural state, recorded before a lambda body is elaborated so the body's
  * effect on it can be read off afterwards.  See the snapshot in elab_fn. */
 typedef struct FnCaptureLinSnap {
-    Binding *binding;
-    bool     was_consumed;   /* is_linear_consumed before the body */
-    bool     was_moved;      /* is_moved before the body */
+    Binding   *binding;
+    bool       was_consumed;   /* is_linear_consumed before the body */
+    bool       was_moved;      /* is_moved before the body */
+    UsageState was_usage;      /* usage_state before the body (^affine) */
 } FnCaptureLinSnap;
 
 /* closure-drop-glue S1c: a scalar Copy type kind -- safe to hold in / bare-free
@@ -9595,6 +9620,35 @@ static void elab_normalize_fn_tail_leaves(Elab *e, Expr **slot,
     }
 }
 
+/* return-of-fn-value-calls-the-tail-lambda: a `(return v)` is a result leaf
+ * as much as the tail is, so the three walks above see each one too (outside
+ * the lambdas the body writes, whose `return`s are their own).  Mode 0
+ * classifies (fn_tail_fn_leaf_kinds), 1 boxes a thin leaf
+ * (elab_box_thin_fn_tail_leaves), 2 normalizes (elab_normalize_fn_tail_leaves).
+ * A `(return times100)` of a named function was left a bare code pointer,
+ * which the caller fat-dispatched -> SIGSEGV. */
+typedef struct { Elab *e; int mode; unsigned acc; Type *rft; } FnRetLeafUd;
+static bool fn_ret_leaf_visit(const Expr *c, void *ud) {
+    FnRetLeafUd *u = (FnRetLeafUd *)ud;
+    if (c->kind == EX_FN || c->kind == EX_FN_DEF || c->kind == EX_CLOSURE) return false;
+    if (c->kind == EX_RETURN && c->as.return_.value) {
+        Expr *r = (Expr *)c;
+        if (u->mode == 0)
+            u->acc |= fn_tail_fn_leaf_kinds(r->as.return_.value, NULL);
+        else if (u->mode == 1)
+            elab_box_thin_fn_tail_leaves(u->e, &r->as.return_.value, NULL);
+        else
+            elab_normalize_fn_tail_leaves(u->e, &r->as.return_.value, u->rft, NULL);
+        return false;
+    }
+    return cps_visit_children(c, fn_ret_leaf_visit, ud);
+}
+static unsigned fn_ret_leaf_walk(Elab *e, Expr *body, int mode, Type *rft) {
+    FnRetLeafUd u = { e, mode, 0, rft };
+    if (body) (void)fn_ret_leaf_visit(body, &u);
+    return u.acc;
+}
+
 /* fn-value-through-if-or-match-loses-its-representation, the returned join:
  * is `x` (a defn body, after the join and stage-2 conversions) a fn value
  * every value of which is a box made fresh here -- a carrier parameter's
@@ -9750,6 +9804,41 @@ static bool fn_join_returns_fresh_box(const Expr *body, Binding **params,
  * a performing body never had a mask at all.  This walks the shared operand
  * enumeration, which covers every evaluated form. */
 static bool nr_has_inline_c(const Expr *x);
+/* A `return` in `x` outside any lambda it writes: a value the function
+ * hands back from somewhere other than its tail. */
+static bool fn_body_return_visit(const Expr *c, void *ud) {
+    (void)ud;
+    if (c->kind == EX_RETURN) return true;
+    if (c->kind == EX_FN || c->kind == EX_FN_DEF || c->kind == EX_CLOSURE) return false;
+    return cps_visit_children(c, fn_body_return_visit, NULL);
+}
+
+/* return-of-fn-value-calls-the-tail-lambda: the lambda a function returns,
+ * read from its tail (expr_closure_fn_binding), holds only when every
+ * `return` in the body -- outside the lambdas it writes, whose `return`s are
+ * their own -- hands back that lambda too.  `(when c (return other))`
+ * before a tail `(fn ...)` stamped the tail's lambda, so a caller called its
+ * code directly on `other`'s env (or on a named function's code pointer). */
+typedef struct { Binding *want; bool bad; } FnBodyRetUd;
+static bool fn_body_ret_fn_visit(const Expr *c, void *ud) {
+    FnBodyRetUd *u = (FnBodyRetUd *)ud;
+    if (c->kind == EX_FN || c->kind == EX_FN_DEF || c->kind == EX_CLOSURE) return false;
+    if (c->kind == EX_RETURN &&
+        (!c->as.return_.value ||
+         expr_closure_fn_binding(c->as.return_.value) != u->want)) {
+        u->bad = true;
+        return true;
+    }
+    return cps_visit_children(c, fn_body_ret_fn_visit, ud);
+}
+static Binding *fn_body_closure_fn_binding(const Expr *body) {
+    Binding *b = expr_closure_fn_binding(body);
+    if (!b || !body) return b;
+    FnBodyRetUd u = { b, false };
+    (void)fn_body_ret_fn_visit(body, &u);
+    return u.bad ? NULL : b;
+}
+
 static bool nr_has_inline_c_visit(const Expr *c, void *ud) {
     (void)ud;
     return nr_has_inline_c(c);
@@ -9826,6 +9915,33 @@ static void elab_infer_nonretain_box_mask(Binding *b, Binding *const *params,
  * RECURSIVE ADT parameters the inference below starts set -- only when the
  * function's result is a non-pointer scalar (an aggregate result could carry a
  * sub-spine back out, and the strict walk does not model which). */
+/* borrowed-recursive-local-never-dropped: the `&T` / `&mut T` parameters of
+ * a by-value recursive ADT, under the same scalar-result gate as
+ * nonretain_adt_candidates. */
+static uint32_t nonretain_ref_candidates(const Binding *b, Binding *const *params,
+                                         uint32_t n_params) {
+    TypeKind rk = (b->type.kind == TY_FN) ? b->type.as.fn.result_kind : TY_UNKNOWN;
+    switch (rk) {
+        case TY_NIL: case TY_BOOL: case TY_INT: case TY_FLOAT:
+        case TY_INT8: case TY_INT16: case TY_INT32: case TY_INT64:
+        case TY_UINT8: case TY_UINT16: case TY_UINT32: case TY_UINT64:
+        case TY_FLOAT32: case TY_FLOAT64:
+            break;
+        default:
+            return 0;
+    }
+    uint32_t m = 0;
+    for (uint32_t i = 0; i < n_params && i < 32; i++) {
+        const Binding *pb = params[i];
+        if (!pb || (pb->type.kind != TY_REF_IMMUT && pb->type.kind != TY_REF_MUT))
+            continue;
+        const Type *tf = pb->type.as.ref_borrow.target_full;
+        if (tf && elab_byval_localowned_adt(*tf))
+            m |= 1u << i;
+    }
+    return m;
+}
+
 static uint32_t nonretain_adt_candidates(const Binding *b, Binding *const *params,
                                          uint32_t n_params) {
     TypeKind rk = (b->type.kind == TY_FN) ? b->type.as.fn.result_kind : TY_UNKNOWN;
@@ -9847,8 +9963,166 @@ static uint32_t nonretain_adt_candidates(const Binding *b, Binding *const *param
     return m;
 }
 
+/* rc-param-handed-back-or-kept-from-a-global: does the body only READ `rc`
+ * parameter `p` -- or by-value struct parameter `p` with `rc` fields, whose
+ * counts it carries?  Every mention of `p`, or of a part of it that carries
+ * a count, must be the operand of a count, a clone, a `weak`, a deref or a
+ * field read, or an argument in a slot that only reads it: a `^borrow`
+ * parameter, a parameter whose callee's rc_read_param_mask says so, or -- the
+ * greatest fixed point, for a walker that hands its parameter to itself --
+ * the same function's slot still assumed to read.  A part that carries no
+ * count (`(.n w)`) is a read wherever it goes, and so is a lambda's capture:
+ * the env takes a count of its own.  Anything else keeps it: a `let` binding
+ * it (whose scope exit releases the count), the result, a constructor, a
+ * `set!`, a `match`, an unknown call. */
+typedef struct {
+    const Binding *p;
+    const Binding *self;
+    uint32_t self_mask;
+    bool kept;
+} RcReadCtx;
+
+/* `p`, or a field read of a by-value part of it. */
+static bool rc_read_derived(const Expr *x, const Binding *p) {
+    while (x && x->kind == EX_ASCRIBE) x = x->as.ascribe_.inner;
+    if (!x) return false;
+    if (x->kind == EX_VAR) return x->as.var.binding == p;
+    if (x->kind == EX_GET_FIELD && x->as.get_field_.struct_expr &&
+        x->as.get_field_.struct_expr->type.kind != TY_RC)
+        return rc_read_derived(x->as.get_field_.struct_expr, p);
+    return false;
+}
+
+static bool rc_read_counted(Type t) {
+    return t.kind == TY_RC || elab_rc_product_adt(t) != NULL;
+}
+
+static bool rc_read_visit(const Expr *x, void *ud);
+
+static bool rc_read_mentions(const Expr *x, void *ud) {
+    const Binding *p = (const Binding *)ud;
+    if (!x) return false;
+    if (x->kind == EX_VAR) return x->as.var.binding == p;
+    if (x->kind == EX_CLOSURE && x->as.closure_.closure && x->as.closure_.closure->fn)
+        return rc_read_mentions(x->as.closure_.closure->fn->body, ud);
+    if (x->kind == EX_FN_DEF && x->as.fn_def_.fn)
+        return rc_read_mentions(x->as.fn_def_.fn->body, ud);
+    return cps_visit_children(x, rc_read_mentions, ud);
+}
+
+/* Does the call `x` read its argument `j` only? */
+static bool rc_read_call_slot(const Expr *x, uint32_t j, const RcReadCtx *c) {
+    const Binding *fb = x->as.call_.fn_binding;
+    if (x->as.call_.fn_expr || !fb || fb->closure_fn_binding || fb->is_param ||
+        !fb->is_global || fb->is_extern_c || fb->is_instance_method || j >= 32)
+        return false;
+    if (fb->type.kind == TY_FN && j < fb->type.as.fn.arity &&
+        FN_ARG_FLAG(fb->type.as.fn, j, FA_BORROW))
+        return true;
+    if (fb == c->self) return (c->self_mask >> j) & 1u;
+    return fb->nonretain_inferred && !fb->rc_param_opaque &&
+           ((fb->rc_read_param_mask >> j) & 1u);
+}
+
+static bool rc_read_visit(const Expr *x, void *ud) {
+    RcReadCtx *c = (RcReadCtx *)ud;
+    if (!x || c->kept) return c->kept;
+    if (rc_read_derived(x, c->p)) {
+        if (!rc_read_counted(x->type)) return false;
+        c->kept = true;
+        return true;
+    }
+    switch (x->kind) {
+        case EX_RC_CLONE:
+            if (rc_read_derived(x->as.rc_clone_.expr, c->p)) return false;
+            break;
+        case EX_RC_COUNT:
+            if (rc_read_derived(x->as.rc_count_.expr, c->p)) return false;
+            break;
+        case EX_WEAK:
+            if (rc_read_derived(x->as.weak_.expr, c->p)) return false;
+            break;
+        case EX_DEREF:
+            if (rc_read_derived(x->as.deref_.expr, c->p)) return false;
+            break;
+        /* A field read through an rc handle reads its payload. */
+        case EX_GET_FIELD:
+            if (rc_read_derived(x->as.get_field_.struct_expr, c->p)) return false;
+            break;
+        /* A lambda that captures `p` takes a count of its own (the env fill
+         * retains an rc capture, and its drop glue releases it), so the
+         * capture reads the parameter whatever the lambda does with it.  Only
+         * a bare `rc` parameter: a struct's fields are not retained. */
+        case EX_CLOSURE:
+            if (c->p->type.kind == TY_RC) return false;
+            if (rc_read_mentions(x, (void *)c->p)) c->kept = true;
+            return c->kept;
+        case EX_FN_DEF:
+            if (rc_read_mentions(x, (void *)c->p)) c->kept = true;
+            return c->kept;
+        case EX_CALL: {
+            if (x->as.call_.fn_expr && rc_read_visit(x->as.call_.fn_expr, ud)) return true;
+            for (uint32_t j = 0; j < x->as.call_.n_args; j++) {
+                const Expr *a = x->as.call_.args[j];
+                if (rc_read_derived(a, c->p) && rc_read_call_slot(x, j, c)) continue;
+                if (rc_read_visit(a, ud)) return true;
+            }
+            return false;
+        }
+        default:
+            break;
+    }
+    return cps_visit_children(x, rc_read_visit, ud);
+}
+
+/* Is there an inline-C block anywhere in `x`, lambdas included?  The precise
+ * walk (expr_subtree_has_inline_c answers yes for a node kind it does not
+ * list, and an rc count or deref is one). */
+static bool rc_read_inline_c(const Expr *x, void *ud) {
+    (void)ud;
+    if (!x) return false;
+    if (x->kind == EX_INLINE_C) return true;
+    if (x->kind == EX_CLOSURE && x->as.closure_.closure && x->as.closure_.closure->fn)
+        return rc_read_inline_c(x->as.closure_.closure->fn->body, NULL);
+    if (x->kind == EX_FN_DEF && x->as.fn_def_.fn)
+        return rc_read_inline_c(x->as.fn_def_.fn->body, NULL);
+    return cps_visit_children(x, rc_read_inline_c, NULL);
+}
+
+static void elab_infer_rc_read_mask(Binding *b, Binding **params, uint32_t n_params,
+                                    const Expr *body) {
+    b->rc_read_param_mask = 0;
+    b->rc_param_opaque = false;
+    for (uint32_t i = 0; i < n_params; i++)
+        if (params[i]) params[i]->rc_param_lent = false;
+    uint32_t cand = 0;
+    for (uint32_t i = 0; i < n_params && i < 32; i++) {
+        const Binding *pb = params[i];
+        if (pb && !pb->is_borrow && rc_read_counted(pb->type)) cand |= 1u << i;
+    }
+    if (!cand) return;
+    if (!body || rc_read_inline_c(body, NULL)) {
+        b->rc_param_opaque = true;
+        return;
+    }
+    uint32_t m = cand, prev;
+    do {
+        prev = m;
+        for (uint32_t i = 0; i < n_params && i < 32; i++) {
+            if (!((m >> i) & 1u)) continue;
+            RcReadCtx c = { params[i], b, m, false };
+            rc_read_visit(body, &c);
+            if (c.kept) m &= ~(1u << i);
+        }
+    } while (m != prev);
+    b->rc_read_param_mask = m;
+    for (uint32_t i = 0; i < n_params && i < 32; i++)
+        if (params[i]) params[i]->rc_param_lent = (m >> i) & 1u;
+}
+
 void elab_infer_nonretain_masks(Binding *b, Binding **params, uint32_t n_params,
                                 Expr *body) {
+    elab_infer_rc_read_mask(b, params, n_params, body);
     b->nonretain_param_mask = 0;
     b->nonretain_box_param_mask = 0;
     /* An inline-C body can STORE a fn-param invisibly to the AST escape analysis
@@ -9868,6 +10142,7 @@ void elab_infer_nonretain_masks(Binding *b, Binding **params, uint32_t n_params,
      * only be treated as non-retained if the function's own result cannot carry
      * it back out. */
     b->nonretain_ptr_param_mask = 0;
+    b->nonretain_ref_param_mask = 0;
     b->nonretain_sum_param_mask = 0;
     b->resalias_param_mask = 0;
     if (body && !expr_subtree_has_inline_c(body)) {
@@ -9927,12 +10202,18 @@ void elab_infer_nonretain_masks(Binding *b, Binding **params, uint32_t n_params,
           if (_pb && _pb->is_borrow && elab_byval_localowned_adt(_pb->type))
               _ra_bits |= (1u << _pi);
       }
-      uint32_t _prev_fn_mask, _prev_adt_bits, _prev_ra_bits;
+      /* borrowed-recursive-local-never-dropped: a `&T` / `&mut T` parameter
+       * of a recursive ADT whose body keeps nothing it reaches through the
+       * borrow.  Same strict walk, same greatest fixed point. */
+      uint32_t _ref_bits = nonretain_ref_candidates(b, params, n_params);
+      uint32_t _prev_fn_mask, _prev_adt_bits, _prev_ra_bits, _prev_ref_bits;
       do {
         _prev_fn_mask = b->nonretain_param_mask;
         _prev_adt_bits = _adt_bits;
         _prev_ra_bits = _ra_bits;
+        _prev_ref_bits = _ref_bits;
         b->nonretain_ptr_param_mask = _adt_bits;
+        b->nonretain_ref_param_mask = _ref_bits;
         b->nonretain_sum_param_mask = 0;
         b->resalias_param_mask = _ra_bits;
         for (uint32_t _pi = 0; _pi < n_params && _pi < 32; _pi++) {
@@ -9942,6 +10223,11 @@ void elab_infer_nonretain_masks(Binding *b, Binding **params, uint32_t n_params,
                 !localowned_param_is_nonretaining(body, _pb)) {
                 _adt_bits &= ~(1u << _pi);
                 b->nonretain_ptr_param_mask &= ~(1u << _pi);
+            }
+            if ((_ref_bits & (1u << _pi)) &&
+                !localowned_param_is_nonretaining(body, _pb)) {
+                _ref_bits &= ~(1u << _pi);
+                b->nonretain_ref_param_mask &= ~(1u << _pi);
             }
             if ((_ra_bits & (1u << _pi)) &&
                 !localowned_binding_is_confined(body, _pb, /*result_cannot_carry=*/true)) {
@@ -10085,10 +10371,12 @@ void elab_infer_nonretain_masks(Binding *b, Binding **params, uint32_t n_params,
             }
         }
       } while (b->nonretain_param_mask != _prev_fn_mask ||
-               _adt_bits != _prev_adt_bits || _ra_bits != _prev_ra_bits);
+               _adt_bits != _prev_adt_bits || _ra_bits != _prev_ra_bits ||
+               _ref_bits != _prev_ref_bits);
     }
     elab_infer_nonretain_fn_mask_precise(b, params, n_params, body);
     elab_infer_nonretain_box_mask(b, params, n_params, body);
+    owned_vec_infer_masks(b, params, n_params, body);
     b->nonretain_inferred = true;
 }
 
@@ -11322,6 +11610,7 @@ Expr *elab_defn(Elab *e, const Form *call) {
     bool next_param_relevant  = false;
     /* LB1: ^borrow annotation marks the next parameter as a non-consuming borrow */
     bool next_param_borrow    = false;
+    bool next_param_own       = false;   /* owned-containers-plan: ^own */
     /* A#1: ^fat annotation marks the next parameter as a fat-closure consumer */
     bool next_param_fat       = false;
     /* AR5: variadic rest parameter state */
@@ -11513,6 +11802,14 @@ Expr *elab_defn(Elab *e, const Form *call) {
          * accessors (fs/tmpfile-path, mutex-lock, ...). */
         if (p->tag == F_SYM && p->as.sym == e->sym_caret_borrow) {
             next_param_borrow = true;
+            continue;
+        }
+
+        /* owned-containers-plan: ^own marks the next parameter as one the
+         * callee takes ownership of (the mirror of ^borrow).  Accepted always;
+         * checked at calls under --enable=owned-containers. */
+        if (p->tag == F_SYM && p->as.sym == e->sym_caret_own) {
+            next_param_own = true;
             continue;
         }
 
@@ -12191,6 +12488,10 @@ Expr *elab_defn(Elab *e, const Form *call) {
         if (next_param_borrow) {
             b->is_borrow = true;
             next_param_borrow = false;
+        }
+        if (next_param_own) {
+            b->is_own = true;
+            next_param_own = false;
         }
         /* A#1: If the previous ^fat annotation applied to this parameter, mark it
          * as a fat-closure consumer so call sites auto-shim bare fn arguments.
@@ -13288,6 +13589,7 @@ Expr *elab_defn(Elab *e, const Form *call) {
     e->current_fn_name = name_f->as.sym;
     if (fn_declared_unsafe) e->unsafe_depth++;
     elab_owned_params_mark(e, call, body_start, name_f->as.sym, params, n_params);
+    elab_owned_body_params(e, name_f->as.sym, params, n_params);
     /* early-return-before-later-consume-leaks: the body's returns start here. */
     const uint32_t param_ret_log_start = e->n_ret_log;
     /* van-laarhoven-lens-composition: expose this fn's single higher-kinded
@@ -14360,6 +14662,17 @@ Expr *elab_defn(Elab *e, const Form *call) {
         }
     }
 
+    /* owned-containers-plan P5: a parameter moved into an owner on some
+     * paths only is dropped on the others (while it is still in scope). */
+    if (body && !lt1_param_fail && !st1_param_fail) {
+        /* (its backedge tests name the function being defined, whose name
+         * the body's own elaboration has stopped carrying by now) */
+        const Symbol *saved_fn = e->current_fn_name;
+        e->current_fn_name = name_f->as.sym;
+        elab_owned_param_handoff(e, params, n_params, &body);
+        e->current_fn_name = saved_fn;
+    }
+
     /* Pop scope */
     e->scope = inner.parent;
     scope_free(&inner);
@@ -14761,6 +15074,10 @@ Expr *elab_defn(Elab *e, const Form *call) {
     /* C2 / #reads: unconditional -- a `#reads` measure need not carry param
      * refinements, so this must not sit inside the block above. */
     b->reads_params_mask = reads_params_mask_defn;
+    /* owned-containers-plan: the declared `^own` parameters. */
+    b->own_param_mask = 0;
+    for (uint32_t _oi = 0; _oi < n_params && _oi < 32; _oi++)
+        if (params[_oi] && params[_oi]->is_own) b->own_param_mask |= 1u << _oi;
     /* R4 slice 2/3: register the frame for the deferred verification pass.
      * Clones register too -- the pass stamps call-shape EXCEEDED evidence,
      * and the encoder's refusal must see it whichever binding a call
@@ -14947,10 +15264,17 @@ Expr *elab_defn(Elab *e, const Form *call) {
      * from the just-elaborated body; the conservative escape analysis only ever
      * clears the bit (a false "escapes" merely preserves the status-quo leak). */
     elab_infer_nonretain_masks(b, params, n_params, body);
+    /* owned-containers-plan P5/P7: the functions whose owned facts waited on
+     * this one's are inferred again. */
+    elab_owned_reinfer_forward(e, b, params, n_params, body);
+    /* owned-containers-plan R2: the borrowed-read refusals, over the whole
+     * body and its lambdas (--enable=owned-containers). */
+    (void)elab_owned_check_reads(e, b, params, n_params, body);
     elab_nonretain_resolve_forward(e, b, params, n_params, body);
     elab_adt_mask_note_forward(e, b, params, n_params, body);
     elab_stamp_self_call_sum_drops(b, body);
-    b->returns_closure_fn_binding = expr_closure_fn_binding(body);
+    elab_owned_stamp_self_tail_drops(e, b, params, n_params, body);
+    b->returns_closure_fn_binding = fn_body_closure_fn_binding(body);
 
     /* closure-drop-glue S1c (fresh-closure-returning fn): a fn whose body is a
      * bare capturing EX_CLOSURE constructs a FRESH, uniquely-owned heap env on
@@ -14974,14 +15298,73 @@ Expr *elab_defn(Elab *e, const Form *call) {
         /* ...and a hand-back call, `(ident (fn ...))`, whose value is the
          * lambda's own word (call_hands_back_arg, emit_core.c:
          * closure-stored-beyond-its-let-has-no-owner). */
+        /* ...and a `do` of statements ending in the lambda --
+         * `(let [xs (vec-new) ^mut i 0] (vec-push! xs n) (fn [] ...))`.  The
+         * statements run before the lambda exists, so none of them can keep
+         * it; the value is still a fresh env per call. */
+        /* All of it only when no `return` hands back something else first
+         * -- in a statement or a `let` init alike. */
+        if (fn_body_return_visit(body, NULL)) _fc = NULL;
+        const Expr *_lets[16];
+        uint32_t _nlets = 0;
         for (int _d = 0; _fc && _d < 64; _d++) {
             uint32_t _hi = 0;
             if (_fc->kind == EX_ASCRIBE) _fc = _fc->as.ascribe_.inner;
             else if (_fc->kind == EX_DO && _fc->as.do_.n == 1) _fc = _fc->as.do_.items[0];
-            else if (_fc->kind == EX_LET) _fc = _fc->as.let_.body;
+            else if (_fc->kind == EX_DO && _fc->as.do_.n > 1)
+                _fc = _fc->as.do_.items[_fc->as.do_.n - 1];
+            else if (_fc->kind == EX_LET) {
+                if (_nlets < 16) _lets[_nlets++] = _fc;
+                _fc = _fc->as.let_.body;
+            }
             else if (_fc->kind == EX_CALL && call_hands_back_arg(_fc, &_hi))
                 _fc = _fc->as.call_.args[_hi];
             else break;
+        }
+        /* closure-sum-field-handed-out-leaks (`get-f`): a closure field read
+         * off a struct local the same `let` builds around a lambda, `(let [w
+         * (F (fn ..) 3)] (.f w))`, is that lambda's env handed on.  Only when
+         * the read is the local's one mention in its `let`: the struct then
+         * keeps nothing (its field walk reads the field going out as an
+         * escape, so it never frees it), and the env is as fresh as the
+         * lambda's own.  The checks below then ask what they ask of a lambda
+         * at the tail; a captured parameter is never admitted (`_bare`). */
+        if (_fc && _fc->kind == EX_GET_FIELD && _fc->type.kind == TY_FN) {
+            const Expr *_sv = _fc->as.get_field_.struct_expr;
+            while (_sv && _sv->kind == EX_ASCRIBE) _sv = _sv->as.ascribe_.inner;
+            const Binding *_w = (_sv && _sv->kind == EX_VAR) ? _sv->as.var.binding : NULL;
+            uint32_t _fi = _fc->as.get_field_.field_idx;
+            const Expr *_lam = NULL;
+            if (_w && !_w->is_mut && !_w->is_mut_cell && !_w->is_global && !_w->is_param) {
+                for (uint32_t _li = _nlets; _li-- > 0 && !_lam;) {
+                    const Expr *_L = _lets[_li];
+                    for (uint32_t _j = 0; _j < _L->as.let_.n; _j++) {
+                        if (_L->as.let_.bindings[_j].binding != _w) continue;
+                        const Expr *_c = _L->as.let_.bindings[_j].init;
+                        while (_c && _c->kind == EX_ASCRIBE) _c = _c->as.ascribe_.inner;
+                        if (!_c || _c->kind != EX_CALL || !_c->as.call_.ctor ||
+                            _c->as.call_.n_args != _c->as.call_.ctor->n_fields ||
+                            _fi >= _c->as.call_.n_args)
+                            break;
+                        uint32_t _n = elab_binding_mention_count(_L->as.let_.body, _w);
+                        for (uint32_t _k = _j + 1; _k < _L->as.let_.n; _k++)
+                            _n += elab_binding_mention_count(_L->as.let_.bindings[_k].init, _w);
+                        if (_n != 1) break;
+                        const Expr *_a = _c->as.call_.args[_fi];
+                        while (_a && _a->kind == EX_ASCRIBE) _a = _a->as.ascribe_.inner;
+                        if (_a && _a->kind == EX_CLOSURE) _lam = _a;
+                        break;
+                    }
+                    if (_lam) break;
+                    /* (the local is bound in the innermost `let` that names
+                     * it; one further out is a different scope) */
+                    bool _binds = false;
+                    for (uint32_t _j = 0; _j < _L->as.let_.n; _j++)
+                        if (_L->as.let_.bindings[_j].binding == _w) _binds = true;
+                    if (_binds) break;
+                }
+            }
+            if (_lam) _fc = _lam;
         }
         if (_fc && _fc->kind == EX_CLOSURE && _fc->as.closure_.closure &&
             _fc->as.closure_.closure->n_captures > 0 &&
@@ -15021,12 +15404,22 @@ Expr *elab_defn(Elab *e, const Form *call) {
             uint32_t _pmask = 0;
             for (uint8_t _ci = 0; _ok && _ci < _c->n_captures; _ci++) {
                 const Binding *_cb = _c->captures[_ci];
-                if (_cb && fn_result_kind_is_scalar_copy(_cb->type.kind)) continue;
+                /* ...a carrier fn parameter included: it is typed `ptr<void>`
+                 * (so it would pass as a scalar below) and flagged
+                 * is_poly_fn, and the env holds its {env, fn} pair without
+                 * owning it, exactly as it holds a fat one. */
+                bool _carrier_fn = _cb && _cb->is_poly_fn;
+                if (_cb && !_carrier_fn && fn_result_kind_is_scalar_copy(_cb->type.kind)) continue;
                 bool _param = false;
-                if (_cb && _bare == _fc && _cb->type.kind == TY_FN)
+                /* ...and only when the lambda does nothing with it but
+                 * invoke it: a lambda that stores it (`(set! keep f)`) or
+                 * hands it on keeps it past its own env, so it does not
+                 * die with the result. */
+                if (_cb && _bare == _fc && (_cb->type.kind == TY_FN || _carrier_fn) &&
+                    _c->fn->body && !closure_binding_escapes(_c->fn->body, _cb))
                     for (uint32_t _pi = 0; _pi < n_params && _pi < 32; _pi++)
                         if (params[_pi] == _cb) { _param = true; _pmask |= 1u << _pi; break; }
-                if (!_param) _ok = false;
+                if (!_param && !_carrier_fn) _ok = false;
             }
             if (!_ok && _box_only) {
                 /* The wider rule: fresh, but no closure parameter is said to
@@ -15037,6 +15430,17 @@ Expr *elab_defn(Elab *e, const Form *call) {
             }
             b->returns_fresh_closure = _ok;
             b->fresh_closure_captured_params = _ok ? _pmask : 0;
+        } else if (_fc && _fc->kind == EX_CALL && !_fc->as.call_.fn_expr &&
+                   !_fc->as.call_.is_poly_call && _fc->as.call_.fn_binding &&
+                   _fc->as.call_.fn_binding != b &&
+                   _fc->as.call_.fn_binding->returns_fresh_closure) {
+            /* ...and a call of another such factory, `(defn make-sum2 [xs]
+             * (make-sum xs))`: its result is the fresh env that factory
+             * made, handed on untouched.  No parameter is said to die with
+             * it (fresh_closure_captured_params stays 0), so callers keep
+             * their own frees of what they passed. */
+            b->returns_fresh_closure = true;
+            b->fresh_closure_captured_params = 0;
         }
     }
     /* any-struct-box-leak-per-widen: the `any` twin of the above.  A function
@@ -15199,9 +15603,11 @@ Expr *elab_defn(Elab *e, const Form *call) {
              fn_type.as.fn.result_full_type->kind == TY_FN) ||
             (fn_type.as.fn.result_kind == TY_FN);
         if (result_is_fn && body) {
-            unsigned leaves = fn_tail_fn_leaf_kinds(body, NULL);
+            unsigned leaves = fn_tail_fn_leaf_kinds(body, NULL) |
+                              fn_ret_leaf_walk(e, body, 0, NULL);
             if ((leaves & 1u) && (leaves & 2u)) {
                 elab_box_thin_fn_tail_leaves(e, &body, NULL);
+                (void)fn_ret_leaf_walk(e, body, 1, NULL);
             }
         }
     }
@@ -15230,6 +15636,7 @@ Expr *elab_defn(Elab *e, const Form *call) {
             !(b->name && b->name->name &&
               strncmp(b->name->name, "__inst_", 7) == 0)) {
             elab_normalize_fn_tail_leaves(e, &body, rft, NULL);
+            (void)fn_ret_leaf_walk(e, body, 2, rft);
             rft->as.fn.boxed = true;
         }
     }
@@ -15256,6 +15663,7 @@ Expr *elab_defn(Elab *e, const Form *call) {
     if (b) b->source_fn_def = fd;  /* MB1: Binding -> FnDef link */
     fd->params = params;
     fd->n_params = n_params;
+    body = elab_owned_fn_value_leftovers(e, b, body);
     fd->body = body;
     hrt_rank2_pending_flush(e, b);
     /* reflected-measures RF0: the eager verdict, now that the purity walk can
@@ -15471,6 +15879,12 @@ static Expr *elab_fn_impl(Elab *e, const Form *call) {
     /* refined-function-types-plan F3: the function type this lambda is
      * passed at, captured before the body's elaboration repoints it. */
     const Type *rf_expected = e->expected_type;
+    /* named-let-unannotated-binding-typed-int: a named let's initial-value
+     * types, for this lambda alone (see Elab.nl_param_types). */
+    const Type *const *nl_types = e->nl_param_types;
+    uint32_t nl_n = e->nl_n_param_types;
+    e->nl_param_types = NULL;
+    e->nl_n_param_types = 0;
     /* Minimum: (fn [params...] body...) */
     if (call->as.list.len < 3) {
         diag_emit(DIAG_ERROR, call->span,
@@ -15833,6 +16247,17 @@ static Expr *elab_fn_impl(Elab *e, const Form *call) {
                 b->type_is_carrier_default = false;
             }
         }
+        /* named-let-unannotated-binding-typed-int: `(let loop [x 7.1 p (P 1 2)]
+         * ...)` -- an unannotated loop binding takes its initial value's type,
+         * as a `let` binding does, instead of the int carrier. */
+        if (nl_types && n_params < nl_n && nl_types[n_params]) {
+            const Type *nt = nl_types[n_params];
+            param_kinds[n_params] = nt->kind;
+            b->type = *nt;
+            if (nt->kind == TY_STRUCT || nt->kind == TY_ADT || nt->kind == TY_APP)
+                param_full_types[n_params] = (Type *)nt;
+            b->type_is_carrier_default = false;
+        }
         if (next_param_linear) {
             b->is_linear = true;
             next_param_linear = false;
@@ -15843,6 +16268,10 @@ static Expr *elab_fn_impl(Elab *e, const Form *call) {
             b->is_borrow = true;
             next_param_borrow = false;
         }
+        /* owned-containers-plan P4: a call through a lambda is not checked
+         * against its parameters, so a lambda's parameter is never inferred
+         * consuming the way a defn's is. */
+        b->owned_lambda_param = true;
         /* A#1 (bare-fat-lambda-param-plan): a bare ^fat lambda param holds a
          * fat-closure box.  Default it to :ptr<void> + is_fat so (g x) routes
          * through the fat-dispatch path; a later `:(fn [...] :T)` annotation
@@ -16076,6 +16505,7 @@ static Expr *elab_fn_impl(Elab *e, const Form *call) {
     /* CF7.3: record the scope just before this lambda's inner scope is pushed. */
     struct Scope *saved_fn_entry_outer_scope = e->fn_entry_outer_scope;
     e->fn_entry_outer_scope = e->scope;
+    const uint32_t own_move_seq0 = elab_owned_move_seq();
     Scope inner;
     scope_init(&inner, e->scope);
     e->scope = &inner;
@@ -16112,7 +16542,8 @@ static Expr *elab_fn_impl(Elab *e, const Form *call) {
     uint32_t n_lin_snap = 0;
     for (const Scope *cur = e->scope; cur; cur = cur->parent)
         for (uint32_t i = 0; i < cur->n; i++)
-            if (cur->bindings[i]->is_linear || cur->bindings[i]->is_unique)
+            if (cur->bindings[i]->is_linear || cur->bindings[i]->is_unique ||
+                cur->bindings[i]->is_affine)
                 n_lin_snap++;
     FnCaptureLinSnap *lin_snap =
         (FnCaptureLinSnap *)arena_alloc(e->arena,
@@ -16123,10 +16554,11 @@ static Expr *elab_fn_impl(Elab *e, const Form *call) {
         for (const Scope *cur = e->scope; cur; cur = cur->parent)
             for (uint32_t i = 0; i < cur->n; i++) {
                 Binding *b = cur->bindings[i];
-                if (!b->is_linear && !b->is_unique) continue;
+                if (!b->is_linear && !b->is_unique && !b->is_affine) continue;
                 lin_snap[k].binding       = b;
                 lin_snap[k].was_consumed  = b->is_linear_consumed;
                 lin_snap[k].was_moved     = b->is_moved;
+                lin_snap[k].was_usage     = b->usage_state;
                 k++;
             }
     }
@@ -16257,6 +16689,8 @@ static Expr *elab_fn_impl(Elab *e, const Form *call) {
     Binding **captures = collect_free_vars(body, params, n_params,
                                            letrec_self_group, n_letrec_self_group,
                                            &n_captures);
+    /* owned-containers-plan P5: no capture moved into an owner by the body. */
+    elab_owned_check_capture_moves(captures, n_captures, own_move_seq0);
 
     /* closure-capture-escapes-linearity: a closure that CONSUMES a captured
      * linear/unique value is itself linear/unique.
@@ -16279,13 +16713,25 @@ static Expr *elab_fn_impl(Elab *e, const Form *call) {
     for (uint32_t ci = 0; ci < n_captures && !(capture_consumes_linear
                                                && capture_consumes_unique); ci++) {
         Binding *cb = captures[ci];
-        if (!cb->is_linear && !cb->is_unique) continue;
+        if (!cb->is_linear && !cb->is_unique && !cb->is_affine) continue;
         for (uint32_t si = 0; si < n_lin_snap; si++) {
             if (lin_snap[si].binding != cb) continue;
             /* Transitioned during THIS body: the body is what consumed it. */
             if (cb->is_linear && cb->is_linear_consumed && !lin_snap[si].was_consumed)
                 capture_consumes_linear = true;
             if (cb->is_unique && cb->is_moved && !lin_snap[si].was_moved)
+                capture_consumes_unique = true;
+            /* closure-returning-affine-capture-drops-it-twice: an `^affine`
+             * capture the body USES (returns it, hands it to a consuming
+             * parameter) spends its one use per call.  A `^borrow` argument
+             * rolls the use back (LB1), so a read does not count.  At most
+             * once is exactly the unique obligation: a second call is
+             * TUR-E0201, and an uncalled closure is dropped with its env,
+             * which releases the capture. */
+            if (cb->is_affine && !cb->is_continuation &&
+                ((lin_snap[si].was_usage == USAGE_UNUSED &&
+                  cb->usage_state != USAGE_UNUSED) ||
+                 (cb->is_moved && !lin_snap[si].was_moved)))
                 capture_consumes_unique = true;
             break;
         }
@@ -16526,7 +16972,7 @@ static Expr *elab_fn_impl(Elab *e, const Form *call) {
             b->diag_label = arena_strdup(e->arena, lbl, (size_t)n);
     }
     if (!b->diag_label) b->diag_label = "anonymous function";
-    b->returns_closure_fn_binding = expr_closure_fn_binding(body);
+    b->returns_closure_fn_binding = fn_body_closure_fn_binding(body);
 
     /* RT1: publish this lambda's contract parameters on its lifted thunk
      * binding.  A `let` bound to the lambda copies them across (elab_forms.c),
@@ -16573,6 +17019,7 @@ static Expr *elab_fn_impl(Elab *e, const Form *call) {
             rft->as.fn.result_kind != TY_UNKNOWN &&
             fn_result_type_is_fat_normalized(rft)) {
             elab_normalize_fn_tail_leaves(e, &body, rft, NULL);
+            (void)fn_ret_leaf_walk(e, body, 2, rft);
             rft->as.fn.boxed = true;
         }
     }
@@ -16648,6 +17095,9 @@ static Expr *elab_fn_impl(Elab *e, const Form *call) {
     fn_def_expr->as.fn_def_.fn = fd;
 
     if (n_captures == 0) {
+        /* owned-containers R2: the walk over the enclosing body sees only
+         * `__fn_N`, so check this body here (--enable=owned-containers). */
+        elab_owned_check_lifted_lambda(e, b, params, n_params, body);
         /* Register FN_DEF for file-scope emission regardless of scope level.
          * Without this, an anonymous fn used as an argument at top level would
          * return EX_VAR("__fn_N") but never emit the EX_FN_DEF that creates
@@ -16889,6 +17339,13 @@ static Expr *elab_fn_impl(Elab *e, const Form *call) {
          * twin satisfies.  The user-facing signature: no env shift. */
         for (uint32_t i = 0; i < n_params; i++)
             FN_ARG_SET(clo_ty.as.fn, i, FA_BORROW, params[i]->is_borrow);
+        /* closure-returning-affine-capture-drops-it-twice: a lambda that
+         * consumes a capture is call-once; it may only be written where the
+         * obligation travels with it (elab_once_fn_value_ok). */
+        if (!elab_once_fn_value_ok(e, call, clo_ty, NULL, call->span)) {
+            free(captures);
+            return NULL;
+        }
         Expr *closure_expr = expr_new(e->arena, EX_CLOSURE, clo_ty, call->span);
         closure_expr->as.closure_.closure = closure;
 
@@ -17598,15 +18055,31 @@ Expr *elab_def(Elab *e, const Form *call) {
             if (!init) return NULL;
         }
 
-        /* Align with elab_ascribe */
-        if (declared_type->kind == TY_APP && init->kind == EX_CALL &&
-            init->as.call_.ctor &&
-            (init->type.kind == TY_ADT || init->type.kind == TY_APP)) {
+        /* Align with elab_ascribe.  A unit that declares an effect binds a
+         * constructor's call arguments out ahead of it (elab_call.c,
+         * saffron_operand_has_call): `(let [__ctlhoist_N (vec-new)] (Err
+         * __ctlhoist_N))`.  The `let` carries the constructor's type, so it
+         * is retyped with it -- left as it was, `(def g : (Result (Vec int)
+         * (Vec int)) (Err (vec-new)))` assigned the let's erased word to the
+         * global's struct (a cc error against generated code). */
+        Expr *ctor_x = init;
+        Expr *hoists[8];
+        uint32_t n_hoists = 0;
+        while (ctor_x && ctor_x->kind == EX_LET && n_hoists < 8 && ctor_x->as.let_.n > 0 &&
+               elab_let_is_ctl_hoist(ctor_x)) {
+            hoists[n_hoists++] = ctor_x;
+            ctor_x = ctor_x->as.let_.body;
+        }
+        if (declared_type->kind == TY_APP && ctor_x && ctor_x->kind == EX_CALL &&
+            ctor_x->as.call_.ctor &&
+            (ctor_x->type.kind == TY_ADT || ctor_x->type.kind == TY_APP)) {
             AdtDef *asc_def = type_adt_app_def(declared_type);
-            AdtDef *inner_def = (init->type.kind == TY_ADT)
-                ? init->type.as.adt_.def : type_adt_app_def(&init->type);
-            if (asc_def && asc_def == inner_def)
-                init->type = *declared_type;
+            AdtDef *inner_def = (ctor_x->type.kind == TY_ADT)
+                ? ctor_x->type.as.adt_.def : type_adt_app_def(&ctor_x->type);
+            if (asc_def && asc_def == inner_def) {
+                ctor_x->type = *declared_type;
+                for (uint32_t h = 0; h < n_hoists; h++) hoists[h]->type = *declared_type;
+            }
         }
 
         TypeKind src_kind = init->type.kind;
@@ -17663,6 +18136,15 @@ Expr *elab_def(Elab *e, const Form *call) {
             (src_kind == TY_INT || src_kind == TY_PTR_VOID)) {
             asc->type.as.fn.boxed = true;
         }
+        /* fn-global-let-yielded-closure-boxed-twice: a value that is already
+         * a fat handle -- a call of a function returning a capturing closure,
+         * a block or a branch yielding one -- keeps `boxed` under a thin
+         * annotation.  Dropped, the global was typed a bare code pointer: a
+         * `^mut` one wrapped the handle in a second box (its shim then jumped
+         * into the env), and an immutable one was called as code. */
+        if (declared_type->kind == TY_FN && !declared_type->as.fn.cfnptr &&
+            init->type.kind == TY_FN && init->type.as.fn.boxed)
+            asc->type.as.fn.boxed = true;
         init = asc;
     }
 
@@ -17758,6 +18240,7 @@ Expr *elab_def(Elab *e, const Form *call) {
         while (ai && ai->kind == EX_ASCRIBE) ai = ai->as.ascribe_.inner;
         if (ai && ai->kind == EX_ASYNC) b->async_payload = &ai->as.async_.payload;
     }
+    bool had_fwd = fwd != NULL;
     if (fwd) {
         /* The pre-declared binding becomes this one, in place: every
          * reference elaborated above holds its pointer. */
@@ -17784,5 +18267,9 @@ Expr *elab_def(Elab *e, const Form *call) {
     } else {
         out->as.def_.init = init;
     }
+    /* owned-containers-plan P6: a `^mut` global holding a closure is a
+     * place; its initial value must be an owner. */
+    if (g_opt_owned_containers)
+        elab_owned_note_global_def(e, b, init, had_fwd);
     return out;
 }

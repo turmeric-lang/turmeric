@@ -1,0 +1,23 @@
+;; A function whose body is `(let [w (Some C)] w)` returns a fresh optional
+;; container: its callers own the value and drop it (match scrutinee, local,
+;; element).  It used to be no fresh source, so every caller leaked it.
+(defn g [n : int] : (Option (Vec int))
+  (let [w (Some (vec-of n {n + 1}))] w))
+(defn gf [] : (Option (Vec float))
+  (let [w (Some (vec-of 2.5))] w))
+(defn sum-first [n : int] : int
+  (let [^mut acc 0 ^mut i 0]
+    (while {i < n}
+      (set! acc {acc + (match (g i) (Some v) (vec-get v 0) (None) 0)})
+      (set! i {i + 1}))
+    acc))
+(defn main [] : int
+  (println (sum-first 5))                                       ; 10
+  (let [o (g 7)]
+    (println (match o (Some v) (vec-len v) (None) -1)))         ; 2
+  (println (match (gf) (Some v) (vec-get v 0) (None) -1.0))    ; 2.5
+  (let [xs : (Vec (Option (Vec int))) (vec-new)]
+    (vec-push! xs (g 3))
+    (vec-push! xs (g 4))
+    (println (match (vec-get xs 1) (Some v) (vec-get v 1) (None) -1)))  ; 5
+  0)

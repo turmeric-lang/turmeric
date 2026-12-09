@@ -1,0 +1,2 @@
+docs/upcoming/owned-containers-plan.md
+P5 refusals: a struct field built from a live local, a returned field, a struct moved on some path or destructured, and a same-let field alias, leak.

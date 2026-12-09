@@ -95,6 +95,8 @@ static const char *intern_type_name(const char *s) {
     return d;
 }
 
+const char *type_intern_cstr(const char *s) { return intern_type_name(s); }
+
 /* Phase 13: Helper to compare lifetimes */
 static bool lifetimes_eq(LifetimeId a_lifetimes[], uint8_t a_n,
                         LifetimeId b_lifetimes[], uint8_t b_n) {
@@ -6385,9 +6387,21 @@ static bool repr_app_mentions_erased_arg(const Type *t) {
     if (!t) return false;
     if (t->kind == TY_TYVAR || t->kind == TY_UNKNOWN || t->kind == TY_EXISTS)
         return true;
-    if (t->kind == TY_APP)
+    if (t->kind == TY_APP) {
+        /* vec-of-bare-nullary-ctor: a bare parametric sum as an ARGUMENT --
+         * the `Option` of `(Vec Option)`, which a `(vec-push! w (None))`
+         * used to pin a fresh `(vec-new)` to, and which an annotation can
+         * still spell -- is the erased carrier too.
+         * adt_app_type_arg_is_concrete refuses it, so the let binder is the
+         * int64 carrier; answering heap-ptr here made the shadow ICE.  Only
+         * the argument side: the head of every application is a bare base. */
+        const Type *a = t->as.app.arg;
+        if (a && a->kind == TY_ADT && a->as.adt_.def &&
+            a->as.adt_.def->n_type_params > 0)
+            return true;
         return repr_app_mentions_erased_arg(t->as.app.fn) ||
-               repr_app_mentions_erased_arg(t->as.app.arg);
+               repr_app_mentions_erased_arg(a);
+    }
     return false;
 }
 

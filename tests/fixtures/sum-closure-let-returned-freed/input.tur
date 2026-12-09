@@ -1,0 +1,35 @@
+;; A function that builds a sum of closures into a `let` local and hands the
+;; local out as the let's value, `(let [o (B (fn ..))] o)`, returns it as fresh
+;; as `(B (fn ..))` would: the caller's match on the call frees the closure.
+;; Uses of the local before the tail that only match it and call what they
+;; bind keep nothing.  Leak-checked.
+(defdata Box (B (fn [int] int)) (E))
+(defstruct V [b : Box n : int])
+(defn g0 [k : int] : Box
+  (let [o (B (fn [x : int] : int (- x k)))] o))
+(defn g1 [k : int] : Box
+  (let [o (B (fn [x : int] : int (- x k)))
+        r (match o (B h) (h 1) (E) 0)]
+    (do (println r) o)))
+(defn g2 [k : int] : Box
+  (if (> k 0) (let [o (B (fn [x : int] : int (* x k)))] o) (E)))
+(defn g4 [k : int] : Box
+  (let [o (B (fn [x : int] : int (+ x k 7)))] (do (println k) o)))
+(defn g7 [k : int] : (Option (fn [int] int))
+  (let [o (Some (fn [x : int] : int (+ x k 70)))] o))
+(defn g5 [k : int] : int
+  (let [w (V (g2 k) 3)]
+    (match (.b w) (B h) (h 4) (E) 0)))
+(defn g6 [k : int] : int
+  (let [o (g4 k)]
+    (match o (B h) (h 4) (E) 0)))
+(defn main [] : int
+  (println (match (g0 10) (B h) (h 3) (E) 0))
+  (println (match (g1 10) (B h) (h 3) (E) 0))
+  (println (match (g2 10) (B h) (h 3) (E) 0))
+  (println (match (g2 0) (B h) (h 3) (E) 0))
+  (println (match (g4 10) (B h) (h 3) (E) 0))
+  (println (match (g7 10) (Some h) (h 3) (None) 0))
+  (println (g5 10))
+  (println (g6 10))
+  0)

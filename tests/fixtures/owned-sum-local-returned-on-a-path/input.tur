@@ -1,0 +1,87 @@
+;; An optional container or a Result of one, bound to a local and handed
+;; to the function's value on one path only: by an early `return`, as one
+;; branch of the value, or as its payload, `(unwrap o)`.  The scope drops
+;; it on the other paths, and the caller owns what comes back.
+
+(defn parse [n : int] : (Result (Vec int) cstr)
+  (if (< n 0) (Err "neg") (Ok (vec-of n n))))
+
+(defn maybe [n : int] : (Option (Vec int))
+  (if (< n 0) (None) (Some (vec-of n))))
+
+;; an early return of the local
+(defn first-ok [n : int] : (Result (Vec int) cstr)
+  (let [r (parse n)]
+    (when (ok? r) (return r))
+    (Err "none")))
+
+;; the local as one branch of the value
+(defn ok-or-none [n : int] : (Result (Vec int) cstr)
+  (let [r (parse n)]
+    (if (ok? r) r (Err "none"))))
+
+;; the same for an Option
+(defn some-first [n : int] : (Option (Vec int))
+  (let [o (maybe n)]
+    (when (some? o) (return o))
+    (None)))
+
+(defn some-or-default [n : int] : (Option (Vec int))
+  (let [o (maybe n)]
+    (if (some? o) o (Some (vec-of 7 7 7)))))
+
+;; an early return out of a loop
+(defn first-ok-of [ns : (Vec int)] : (Result (Vec int) cstr)
+  (let [^mut i 0]
+    (while (< i (vec-len ns))
+      (let [r (parse (vec-get ns i))]
+        (when (ok? r) (return r)))
+      (set! i (+ i 1)))
+    (Err "none")))
+
+;; the payload of an Option local as one branch of a container value
+(defn vec-or-empty [n : int] : (Vec int)
+  (let [o (maybe n)]
+    (if (some? o) (unwrap o) (vec-new))))
+
+;; ...on one arm of a match, read on another
+(defn pick [n : int k : int] : (Vec int)
+  (let [o (maybe n)]
+    (match k
+      0 (unwrap o)
+      1 (do (println (vec-len (unwrap o))) (vec-new))
+      _ (vec-of 1 2 3))))
+
+(defn show-r [r : (Result (Vec int) cstr)] : int
+  (match r
+    (Ok v)  (vec-len v)
+    (Err _) -1))
+
+(defn show-o [o : (Option (Vec int))] : int
+  (match o
+    (Some v) (vec-len v)
+    (None)   -1))
+
+(defn main [] : int
+  (println (show-r (first-ok 3)))
+  (println (show-r (first-ok -3)))
+  (println (show-r (ok-or-none 4)))
+  (println (show-r (ok-or-none -4)))
+  (println (show-o (some-first 5)))
+  (println (show-o (some-first -5)))
+  (println (show-o (some-or-default 6)))
+  (println (show-o (some-or-default -6)))
+  (println (show-r (first-ok-of (vec-of -1 -2 3 4))))
+  (println (show-r (first-ok-of (vec-of -1))))
+  (println (vec-len (vec-or-empty 2)))
+  (println (vec-len (vec-or-empty -2)))
+  (println (vec-len (pick 3 0)))
+  (println (vec-len (pick 3 1)))
+  (println (vec-len (pick 3 2)))
+  ;; read in place and dropped by the caller
+  (match (first-ok 8)
+    (Ok v)  (println (vec-get v 0))
+    (Err e) (println e))
+  (let [r (ok-or-none 9)]
+    (println (if (ok? r) (vec-len (ok-val r)) 0)))
+  0)

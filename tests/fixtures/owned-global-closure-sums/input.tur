@@ -1,0 +1,74 @@
+;; owned-containers-plan P7: a `^mut` global of a sum whose constructors
+;; hold closures -- a defdata of closures (by value), one of closures and
+;; containers (a node), an `(Option (fn ...))` or a `(Result (fn ...) E)` --
+;; is a place, and so is a struct global with such a sum in a field.  A
+;; `set!` drops the closures the old value held (and frees its containers
+;; and its node); a call through the place is counted, so a closure that
+;; reassigns the global while it runs is dropped once the call is over.
+;; Each `set!` leaked the closures it replaced before.
+
+(defdata Act (Run (fn [int] int)) (Stop))
+(defdata Job (Both (Vec int) (fn [int] int)) (Neither))
+(defstruct Panel [on : (Option (fn [int] int)) n : int])
+
+(def ^mut act : Act (Stop))
+(def ^mut job : Job (Neither))
+(def ^mut cb : (Option (fn [int] int)) (None))
+(def ^mut rr : (Result (fn [int] int) int) (Err 0))
+(def ^mut panel : Panel (Panel (None) 0))
+
+(defn fire [x : int] : int (match act (Run f) (f x) (Stop) -1))
+(defn run-job [x : int] : int
+  (match job (Both v f) (f (+ x (vec-len v))) (Neither) -1))
+(defn call-cb [x : int] : int (match cb (Some f) (f x) (None) -1))
+(defn call-rr [x : int] : int (match rr (Ok f) (f x) (Err e) e))
+(defn call-panel [x : int] : int (match (. panel on) (Some f) (f x) (None) -1))
+
+;; A `defn` parameter is consumed: the place owns the closure the caller
+;; hands it.
+(defn install [f : (fn [int] int)] : nil (set! act (Run f)))
+
+(defn make-adder [k : int] : (fn [int] int) (fn [x : int] : int (+ x k)))
+
+(defn main [] : int
+  (println (fire 1))
+  (let [^mut i 0]
+    (while (< i 50)
+      (let [k i]
+        (set! act (Run (fn [x : int] : int (+ x k))))
+        (set! job (Both (vec-of k k) (fn [x : int] : int (* x k))))
+        (set! cb (Some (fn [x : int] : int (- x k))))
+        (set! rr (Ok (fn [x : int] : int (+ x (* 2 k)))))
+        (set! panel (Panel (Some (fn [x : int] : int (+ x 100 k))) k))
+        (set! (.on panel) (Some (fn [x : int] : int (+ x 200 k)))))
+      (set! i (+ i 1))))
+  (println (fire 1))
+  (println (run-job 1))
+  (println (call-cb 1))
+  (println (call-rr 1))
+  (println (call-panel 1))
+  ;; a local closure, moved in
+  (let [k 7
+        f (fn [x : int] : int (* x k))]
+    (set! act (Run f)))
+  (println (fire 3))
+  ;; a function's fresh closure, and a consumed parameter
+  (set! cb (Some (make-adder 40)))
+  (println (call-cb 2))
+  (install (fn [x : int] : int (+ x 1000)))
+  (println (fire 5))
+  ;; a closure that reassigns the global it is called through: the old
+  ;; one is dropped once the call returns
+  (let [k 3]
+    (set! act (Run (fn [x : int] : int
+                     (do (set! act (Run (fn [y : int] : int (* y k))))
+                         (+ x k))))))
+  (println (fire 1))
+  (println (fire 5))
+  (set! act (Stop))
+  (set! job (Neither))
+  (set! cb (None))
+  (set! rr (Err 9))
+  (println (fire 1))
+  (println (call-rr 1))
+  0)

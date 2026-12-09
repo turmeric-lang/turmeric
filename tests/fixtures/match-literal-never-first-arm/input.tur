@@ -1,0 +1,19 @@
+;; A literal `match` (or `if`) used as a statement whose first arm never
+;; ends -- `0 (do .. (panic "boom"))` -- beside a `nil`-valued arm.  The
+;; never-ending first arm used to type the whole match `never`, so the later
+;; arm's nil was assigned to a value temporary and the emitted C did not
+;; compile (`__t = ((void)0);`).
+(defn run [k : int] : int
+  (match k
+    0 (do (println "zero") (panic "boom"))
+    _ (println "keep"))
+  (if (= k 0) (do (println "z") (panic "b")) (println "if-keep"))
+  (let [r (match k
+            0 (panic "never")
+            1 10
+            _ 20)]
+    (+ r 5)))
+(defn main [] : int
+  (println (run 1))
+  (println (run 2))
+  0)

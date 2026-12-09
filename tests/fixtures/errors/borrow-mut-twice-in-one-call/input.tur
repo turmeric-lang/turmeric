@@ -1,0 +1,14 @@
+;; The same `&mut` parameter handed to two slots of one call, one of them
+;; mutable: the callee would hold two live borrows of one place.
+(defstruct Acc [n : int hits : int])
+
+(defn two [a : &mut Acc b : &Acc] : int
+  (do (set! (.hits a) 5)
+      (.hits b)))
+
+(defn go [r : &mut Acc] : int (two r r))
+
+(defn main [] : int
+  (let [^mut a (Acc 1 0)]
+    (println (go &mut a))
+    0))

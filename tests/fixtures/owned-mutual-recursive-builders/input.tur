@@ -1,0 +1,43 @@
+;; owned-containers: builders that call each other (evens/odds, ta/tb)
+;; return a fresh container or tree on every path, so a push may move
+;; their calls straight into an owner.  Each one's facts read the other's,
+;; so they are taken at the cycle's greatest fixed point: every result
+;; fresh to start with, inferred again until nothing moves.  Everything is
+;; freed.
+(defdata Tr (Leaf (Vec int)) (Two Tr Tr))
+
+(defn evens [n : int] : (Vec int)
+  (if (= n 0)
+    (vec-new)
+    (let [r (odds (- n 1))]
+      (vec-push! r (* 2 n))
+      r)))
+
+(defn odds [n : int] : (Vec int)
+  (if (= n 0)
+    (vec-new)
+    (let [r (evens (- n 1))]
+      (vec-push! r (+ 1 (* 2 n)))
+      r)))
+
+(defn ta [n : int] : Tr
+  (if (= n 0) (Leaf (vec-of 1)) (Two (tb (- n 1)) (tb (- n 1)))))
+
+(defn tb [n : int] : Tr
+  (if (= n 0) (Leaf (vec-of 2 3)) (Two (ta (- n 1)) (Leaf (vec-new)))))
+
+(defn cnt [^borrow t : Tr] : int
+  (match t
+    (Leaf xs) (vec-len xs)
+    (Two a b) (+ (cnt a) (cnt b))))
+
+(defn main [] : int
+  (let [rows (vec-new)]
+    (vec-push! rows (evens 4))
+    (vec-push! rows (odds 3))
+    (println (+ (vec-len (vec-get rows 0)) (vec-len (vec-get rows 1)))))
+  (let [ts (vec-new)]
+    (vec-push! ts (ta 3))
+    (vec-push! ts (tb 2))
+    (println (+ (cnt (vec-get ts 0)) (cnt (vec-get ts 1)))))
+  0)

@@ -12,6 +12,8 @@ bool expr_subtree_has_inline_c(const Expr *e);
 bool fnfield_struct_escapes(const Expr *scope, const Binding *h, const Expr *ignore);
 bool fnfield_struct_escapes_reaped(const Expr *scope, const Binding *h,
                                    const Expr *ignore);
+/* emit_core.c: the escape walks' "a perform is no escape" mode. */
+bool esc_perform_ok_swap(bool v);
 void fnfield_struct_param_uses(const Expr *body, const Binding *p,
                                bool *reads, bool *result_only);
 bool fnfield_struct_leaves_only_as_result(const Expr *body, const Binding *h);
@@ -76,6 +78,11 @@ const AdtDef *elab_byval_localowned_adt(Type t) {
     else if (t.kind == TY_APP) def = type_adt_app_def(&t);
     else                       return NULL;
     if (!def || def->is_heap || !def->needs_drop_glue) return NULL;
+    /* A def on the int64 carrier is not a by-value aggregate, whatever its
+     * fields say: a recursive defdata that holds a container is a node, and
+     * its `drop_inner_def` self-reference, recorded while its ctors were
+     * elaborated, does not make it one. */
+    if (t.kind == TY_ADT && !adt_is_byvalue_product(def)) return NULL;
     /* A parametric monomorph's glue carries a mangled per-instantiation name;
      * threading that through is separate work, as the sibling nested-aggregate
      * rule already records. */
@@ -135,6 +142,19 @@ bool localowned_scalar_kind(TypeKind k) {
  * may carry one out only when `scalar_result`, and the inits bound after it,
  * each of whose values lives on in its binding unless that is a non-pointer
  * scalar. */
+/* Is `init` a borrow `(& x)` / `(&mut x)` whose place is rooted at `lb`
+ * (`x` is `lb` or a field path of it)? */
+static bool localowned_init_borrows(const Expr *init, const Binding *lb) {
+    while (init && init->kind == EX_ASCRIBE) init = init->as.ascribe_.inner;
+    if (!init || (init->kind != EX_BORROW_IMMUT && init->kind != EX_BORROW_MUT))
+        return false;
+    const Expr *x = init->kind == EX_BORROW_IMMUT ? init->as.borrow_immut_.expr
+                                                  : init->as.borrow_mut_.expr;
+    while (x && (x->kind == EX_ASCRIBE || x->kind == EX_GET_FIELD))
+        x = x->kind == EX_ASCRIBE ? x->as.ascribe_.inner : x->as.get_field_.struct_expr;
+    return x && x->kind == EX_VAR && x->as.var.binding == lb;
+}
+
 bool localowned_scope_confined(const Binding *lb, const Expr *body,
                                bool scalar_result, const LetBinding *later,
                                uint32_t n_later) {
@@ -144,6 +164,22 @@ bool localowned_scope_confined(const Binding *lb, const Expr *body,
         const Binding *jb = later[j].binding;
         bool jscalar = jb && localowned_scalar_kind(jb->type.kind);
         if (localowned_binding_is_confined(init, lb, jscalar)) continue;
+        /* borrowed-recursive-local-never-dropped: `(let [p .. r (& p)] ..)`
+         * -- the borrow points into p's storage, so it is confined when r
+         * itself is: every later init and the body keep nothing r reaches
+         * (the same walk, rooted at r, where `(f r)` asks f's borrow mask). */
+        if (jb && (jb->type.kind == TY_REF_IMMUT || jb->type.kind == TY_REF_MUT) &&
+            localowned_init_borrows(init, lb)) {
+            bool ok = true;
+            for (uint32_t k = j + 1; k < n_later && ok; k++) {
+                const Binding *kb = later[k].binding;
+                ok = !later[k].init ||
+                     localowned_binding_is_confined(later[k].init, jb,
+                                                    kb && localowned_scalar_kind(kb->type.kind));
+            }
+            if (ok && localowned_binding_is_confined(body, jb, scalar_result)) continue;
+            return false;
+        }
         /* A lambda capturing the local that stays in the scope: its body
          * keeps nothing of the spine and every later use of it is a call. */
         const Expr *rest[64];
@@ -156,6 +192,53 @@ bool localowned_scope_confined(const Binding *lb, const Expr *body,
             return false;
     }
     return localowned_binding_is_confined(body, lb, scalar_result);
+}
+
+/* byvalue-recursive-fresh-scrutinee-leaks: `(match (build 3) (Cons h t) h
+ * (Nil) 0)` -- a by-value recursive value a user function returns, or a
+ * constructor written in place builds, matched where it is made -- had no
+ * local whose scope frees its spine, so every node leaked (and every
+ * closure of a `(Link (fn ...) Ch)` chain).  The scrutinee is bound to a
+ * hidden `let`, `(let [__lo_scrut_N (build 3)] (match __lo_scrut_N ...))`,
+ * and the drop flagged under the guard a named local gets: every alias -- a
+ * match binder -- stays in the match, whose value may carry one out only
+ * when it is a non-pointer scalar.  Otherwise the match is left as it was
+ * (a leak, as before).  Compiled only: the interpreter frees nothing.  The
+ * match as it should be stored. */
+Expr *elab_hoist_localowned_scrutinee(Elab *e, Expr *m) {
+    if (!m || m->kind != EX_MATCH || g_interpret_mode) return m;
+    Expr *sc = m->as.match_.scrutinee;
+    const Expr *ps = sc;
+    while (ps && ps->kind == EX_ASCRIBE) ps = ps->as.ascribe_.inner;
+    if (!ps || ps->kind != EX_CALL || ps->as.call_.fn_expr) return m;
+    if (!ps->as.call_.ctor) {
+        const Binding *fb = ps->as.call_.fn_binding;
+        if (fb && fb->source_binding) fb = fb->source_binding;
+        if (!fb || !fb->source_fn_def || !call_dispatch_is_static(ps)) return m;
+    }
+    if (!elab_byval_localowned_adt(sc->type)) return m;
+    Span sp = m->span;
+    char nm[40];
+    snprintf(nm, sizeof nm, "__lo_scrut_%u", elab_fresh_id(e));
+    Binding *tb = binding_new(e, intern_cstr(e->st, nm), sc->type, false, false, sp);
+    Expr *v = expr_new(e->arena, EX_VAR, sc->type, sp);
+    v->as.var.binding = tb;
+    m->as.match_.scrutinee = v;
+    if (is_binding_consumed(m, tb) || is_binding_widened_to_any(m, tb) ||
+        !localowned_scope_confined(tb, m, localowned_scalar_kind(m->type.kind), NULL, 0)) {
+        m->as.match_.scrutinee = sc;
+        return m;
+    }
+    tb->drops_local_owned = true;
+    LetBinding *lb = (LetBinding *)arena_alloc(e->arena, sizeof(LetBinding));
+    memset(lb, 0, sizeof *lb);
+    lb->binding = tb;
+    lb->init = sc;
+    Expr *let = expr_new(e->arena, EX_LET, m->type, sp);
+    let->as.let_.bindings = lb;
+    let->as.let_.n = 1;
+    let->as.let_.body = m;
+    return let;
 }
 
 void elab_adt_lend_note_move(Elab *e, Binding *b, Binding *callee,
@@ -299,6 +382,11 @@ bool elab_expr_is_shared_view(const Expr *x) {
             }
             case EX_CALL:
                 return elab_call_reads_container_element(x);
+            /* rc-field-read-through-a-reference-uncounted: what a deref reads
+             * -- through a `&T` parameter, a `ref`, a `ptr`, an rc's payload --
+             * is owned by what it points into, never by the reader. */
+            case EX_DEREF:
+                return true;
             default:
                 return false;
         }
@@ -426,6 +514,65 @@ Expr *elab_clone_shared_spine(Elab *e, Expr *v) {
     return let;
 }
 
+/* rc-global-read-moves-out-of-the-global: an `rc` handle read out of a shared
+ * view -- a global, a `^borrow`, a binder of one, or a field of one -- holds
+ * no count of its own: the view's owner releases it.  Where it becomes an
+ * owner (a let-local, a function's result, a `return`) it takes a +1, so the
+ * owner's release balances.  Before this a `(let [x g])` of an rc global
+ * MOVED out of the global -- the let's auto-drop released the global's own
+ * count, and the next read of the global was a use-after-free -- and
+ * `(defn get [] : rc<T> g)` handed its caller a count nobody had taken.
+ *
+ * Every value position is followed (if / match / do / let), as for a
+ * product.  `field_left` leaves a let-init that IS a field read to the
+ * rc-field-read-into-var-double-free loop in elab_let, which clones it unless
+ * the field is moved out explicitly. */
+Expr *elab_clone_shared_rc(Elab *e, Expr *v, bool field_left) {
+    if (!v || v->type.kind != TY_RC) return v;
+    switch (v->kind) {
+        case EX_IF:
+            v->as.if_.then_ = elab_clone_shared_rc(e, v->as.if_.then_, false);
+            if (v->as.if_.else_or_null)
+                v->as.if_.else_or_null =
+                    elab_clone_shared_rc(e, v->as.if_.else_or_null, false);
+            return v;
+        case EX_MATCH:
+            for (uint32_t i = 0; i < v->as.match_.n_arms; i++)
+                v->as.match_.arms[i].body =
+                    elab_clone_shared_rc(e, v->as.match_.arms[i].body, false);
+            return v;
+        case EX_DO:
+            if (v->as.do_.n > 0)
+                v->as.do_.items[v->as.do_.n - 1] =
+                    elab_clone_shared_rc(e, v->as.do_.items[v->as.do_.n - 1], false);
+            return v;
+        case EX_LET:
+        case EX_LETREC:
+            v->as.let_.body = elab_clone_shared_rc(e, v->as.let_.body, false);
+            return v;
+        default: {
+            const Expr *x = v;
+            while (x && x->kind == EX_ASCRIBE) x = x->as.ascribe_.inner;
+            if (!x || (field_left && x->kind == EX_GET_FIELD)) return v;
+            if (x->kind != EX_VAR && x->kind != EX_GET_FIELD) return v;
+            if (!elab_expr_is_shared_view(x)) return v;
+            Expr *cl = expr_new(e->arena, EX_RC_CLONE, v->type, v->span);
+            cl->as.rc_clone_.expr = v;
+            cl->as.rc_clone_.elide = false;
+            return cl;
+        }
+    }
+}
+
+/* A read of an rc-typed shared-view binding -- one elab_clone_shared_rc
+ * clones where it becomes an owner, so it is not moved out. */
+bool elab_rc_shared_view_var(const Expr *x) {
+    while (x && x->kind == EX_ASCRIBE) x = x->as.ascribe_.inner;
+    if (!x || x->kind != EX_VAR || x->type.kind != TY_RC) return false;
+    const Binding *b = x->as.var.binding;
+    return b && (b->is_global || b->is_borrow || b->shared_view);
+}
+
 /* The first value position of `v` that produces a shared view, or NULL.  (The
  * ref-field question: a `ref` cannot be cloned, so a value that may hold one
  * it does not own must leave that field to its owner.) */
@@ -459,6 +606,8 @@ static const Expr *elab_shared_view_leaf(const Expr *v) {
  * a borrow". */
 Expr *elab_own_byval_copy(Elab *e, Expr *v, Binding *local) {
     if (!v) return v;
+    /* rc-global-read-moves-out-of-the-global: the bare-handle twin. */
+    if (v->type.kind == TY_RC) return elab_clone_shared_rc(e, v, local != NULL);
     if (elab_byval_product_with(v->type, TY_REF) ||
         elab_byval_product_with(v->type, TY_LREF)) {
         const Expr *leaf = elab_shared_view_leaf(v);
@@ -592,6 +741,77 @@ static bool fnfield_return_carries(const Expr *e, const Binding *b) {
 }
 static bool fnfield_local_leaves_scope(const Expr *body, const Binding *b) {
     return fnfield_value_carries(body, b, 0) || fnfield_return_carries(body, b);
+}
+
+/* fnfield-moved-struct-lent-to-reader-leaks: is every by-value use of the
+ * move-only struct `b` in `x` either a field read or a whole argument of a
+ * statically dispatched call (not a constructor) whose result is a scalar?  Then a move of `b` was
+ * only ever a hand-off to a callee, which frees none of its parameter's
+ * closures; whether that callee keeps the struct is the escape walk's
+ * question (fnfield_struct_escapes reads nonretain_fnfield_param_mask), so
+ * the binder can stay the owner.  Anything else -- a `let` of `b`, a
+ * constructor argument, a capture, a `defer`, inline C, `set!` -- answers
+ * no: a move there hands the closures to a new owner. */
+static bool fnfield_moves_are_call_args(const Expr *x, const Binding *b);
+static bool fnfield_moves_visit(const Expr *c, void *ud) {
+    return !fnfield_moves_are_call_args(c, (const Binding *)ud);
+}
+static bool fnfield_moves_are_call_args(const Expr *x, const Binding *b) {
+    if (!x) return true;
+    switch (x->kind) {
+        case EX_VAR:
+            return x->as.var.binding != b;
+        case EX_GET_FIELD: {
+            const Expr *se = x->as.get_field_.struct_expr;
+            while (se && se->kind == EX_ASCRIBE) se = se->as.ascribe_.inner;
+            if (se && se->kind == EX_VAR && se->as.var.binding == b) return true;
+            break;
+        }
+        case EX_CALL:
+            if (!x->as.call_.fn_expr && !x->as.call_.ctor && x->as.call_.fn_binding &&
+                call_dispatch_is_static(x)) {
+                for (uint32_t i = 0; i < x->as.call_.n_args; i++) {
+                    const Expr *a = x->as.call_.args[i];
+                    while (a && a->kind == EX_ASCRIBE) a = a->as.ascribe_.inner;
+                    /* ...and whose result cannot hand it back: `(idd o)`
+                     * returning its parameter would give the closures to
+                     * the result's binder too. */
+                    if (a && a->kind == EX_VAR && a->as.var.binding == b) {
+                        if (fnfield_result_can_carry(x->type)) return false;
+                        continue;
+                    }
+                    if (!fnfield_moves_are_call_args(a, b)) return false;
+                }
+                return fnfield_moves_are_call_args(x->as.call_.dict_arg, b);
+            }
+            break;
+        case EX_CLOSURE: {
+            const struct Closure *c = x->as.closure_.closure;
+            if (!c) return false;
+            for (uint32_t i = 0; i < c->n_captures; i++)
+                if (c->captures[i] == b) return false;
+            break;
+        }
+        case EX_FN_DEF: {
+            const struct Closure *c = x->as.fn_def_.fn ? x->as.fn_def_.fn->closure : NULL;
+            if (c)
+                for (uint32_t i = 0; i < c->n_captures; i++)
+                    if (c->captures[i] == b) return false;
+            break;
+        }
+        case EX_DEFER:
+            for (uint8_t i = 0; i < x->as.defer_.n_captures; i++)
+                if (x->as.defer_.captures[i] == b) return false;
+            break;
+        case EX_INLINE_C:
+            return false;
+        case EX_SET:
+            if (x->as.set_.target == b) return false;
+            break;
+        default:
+            break;
+    }
+    return !cps_visit_children(x, fnfield_moves_visit, (void *)b);
 }
 
 /* fnfield-struct-binder-frees-borrowed-closure: does `e` produce a struct whose
@@ -806,10 +1026,14 @@ static bool fnfield_clause_fresh(const Expr *e, const Binding *k, bool tail,
     }
 }
 
+bool elab_owned_take_hands_over(const Expr *x);
 static bool fnfield_fresh_walk(const Expr *e, bool tail, Binding **params,
                                uint32_t n_params, uint32_t *need,
                                const Expr *fn_body, int depth) {
     if (!e || depth > 64) return false;
+    /* owned-containers-plan P7: a take of a struct a container owned
+     * (vec-pop!, mutmap-take!, ...) hands the caller its closures. */
+    if (g_opt_owned_containers && elab_owned_take_hands_over(e)) return true;
     switch (e->kind) {
         /* closure-stored-beyond-its-let-has-no-owner: a deep `handle`'s value
          * is its body's or one of its clauses' (fnfield_clause_fresh). */
@@ -1356,6 +1580,9 @@ bool elab_call_result_takes_closure_arg(const Expr *c, uint32_t i) {
     if (!(fb->fnfield_ret_param_mask & (1u << i)) ||
         (fb->nonretain_param_mask & (1u << i)))
         return false;
+    /* owned-containers-plan P6: a consumed parameter's env is owned by the
+     * box the callee moved it into (poly_to_fat_.owns_env), not the struct. */
+    if (g_opt_owned_containers && (fb->own_param_mask & (1u << i))) return false;
     /* Only a parameter carried as a { env, fn } pair is re-packed.  A `^fat`
      * one, or one of a type the backend passes as a fat handle, is stored as
      * the handle it is. */
@@ -1418,6 +1645,37 @@ void elab_fnfield_note_let(Elab *e, Binding *b, const Expr *init,
     e->fnfield_pending_lets = n;
 }
 
+/* closure-struct-handed-straight-to-reader-leaks: the temp a call binds a
+ * fresh closure-owning struct argument to, `(call (Cb 2 (fn ..)))` read as
+ * `(let [t (Cb 2 (fn ..))] (call t))` (elab_call.c), owns the struct's
+ * closures exactly as that `let`'s binder would: its init gave them to it,
+ * the call is a hand-off to a callee that frees none of them, and the escape
+ * walk -- again at the end of the program, with every callee's masks in --
+ * decides whether the callee keeps them.  `scope` is that `let`. */
+void elab_fnfield_own_arg_temp(Elab *e, Binding *b, const Expr *init, const Expr *scope) {
+    const AdtDef *ad = elab_byval_drop_adt(b->type);
+    if (!ad || !scope || scope->kind != EX_LET || !elab_type_owns_boxed_fnfield(b->type))
+        return;
+    const Expr *body = scope->as.let_.body;
+    b->fnfield_owner = elab_fnfield_init_is_fresh(init);
+    bool guards_ok = false;
+    if (fnfield_moves_are_call_args(body, b) && !is_binding_consumed(body, b) &&
+        !fnfield_local_leaves_scope(body, b)) {
+        const CtorDef *ctor = ad->ctors[0];
+        for (uint32_t fi = 0; fi < ctor->n_fields; fi++) {
+            if (!elab_field_is_boxed_fnfield(ctor, fi)) continue;
+            if (is_field_consumed(body, b, fi)) continue;
+            guards_ok = true;
+            break;
+        }
+    }
+    elab_fnfield_note_let(e, b, init, scope, guards_ok);
+    if (guards_ok && b->fnfield_owner && !fnfield_struct_escapes(scope, b, init))
+        b->drops_fn_fields = true;
+    if (guards_ok && b->fnfield_owner && !fnfield_struct_escapes_reaped(scope, b, init))
+        b->drops_fn_fields_reaped = true;
+}
+
 /* closure-stored-beyond-its-let-has-no-owner (a parameter the callee's result
  * takes over): mark every re-pack box written as a constructor's boxed
  * closure-field argument in `x` (poly_to_fat_.field_sink), so its header
@@ -1436,9 +1694,57 @@ static bool fnfield_mark_field_boxes_visit(const Expr *x, void *ud) {
     return cps_visit_children(x, fnfield_mark_field_boxes_visit, ud);
 }
 
+/* fn-param-boxed-into-returned-holder-kept (a lambda written at a sum factory
+ * call): name the re-pack box a TAIL constructor of a by-value sum writes over
+ * a closure parameter, `(defn mk [f] (B f))`, as fnfield_mark_field_boxes_visit
+ * does for a struct, so a caller that minted a lambda's env for `f` can hand
+ * it to the box (__tur_polybox_adopt).  The named header frees the box alone,
+ * exactly as the NULL one it replaces. */
+static void sum_mark_tail_repack_boxes(Expr *t, int depth) {
+    while (t && t->kind == EX_ASCRIBE) t = t->as.ascribe_.inner;
+    if (!t || depth > 64) return;
+    switch (t->kind) {
+        case EX_DO:
+            if (t->as.do_.n > 0)
+                sum_mark_tail_repack_boxes(t->as.do_.items[t->as.do_.n - 1], depth + 1);
+            return;
+        case EX_LET:
+        case EX_LETREC:
+            sum_mark_tail_repack_boxes(t->as.let_.body, depth + 1);
+            return;
+        case EX_IF:
+            sum_mark_tail_repack_boxes(t->as.if_.then_, depth + 1);
+            sum_mark_tail_repack_boxes(t->as.if_.else_or_null, depth + 1);
+            return;
+        case EX_MATCH:
+            for (uint32_t i = 0; i < t->as.match_.n_arms; i++)
+                sum_mark_tail_repack_boxes(t->as.match_.arms[i].body, depth + 1);
+            return;
+        case EX_CALL: {
+            const CtorDef *c = t->as.call_.ctor;
+            const AdtDef *ad = c ? c->adt : NULL;
+            if (!ad || ad->is_heap || ad->is_opaque || ad->n_ctors < 2) return;
+            for (uint32_t k = 0; k < t->as.call_.n_args; k++) {
+                Expr *a = t->as.call_.args[k];
+                while (a && a->kind == EX_ASCRIBE) a = a->as.ascribe_.inner;
+                if (!a || a->kind != EX_POLY_TO_FAT || a->as.poly_to_fat_.stack_ok) continue;
+                const Expr *in = a->as.poly_to_fat_.inner;
+                while (in && in->kind == EX_ASCRIBE) in = in->as.ascribe_.inner;
+                if (in && in->kind == EX_VAR && in->as.var.binding &&
+                    in->as.var.binding->is_param)
+                    a->as.poly_to_fat_.field_sink = true;
+            }
+            return;
+        }
+        default:
+            return;
+    }
+}
+
 void elab_stamp_fnfield_freshness(Elab *e, Binding *b, Binding **params,
                                   uint32_t n_params, const Expr *body) {
     if (!b) return;
+    if (body && !expr_subtree_has_inline_c(body)) sum_mark_tail_repack_boxes((Expr *)body, 0);
     b->returns_fresh_fnfield = false;
     b->fresh_fnfield_via_param_mask = 0;
     b->fnfield_ret_param_mask = 0;
@@ -3351,6 +3657,18 @@ bool elab_fresh_linear_unowned(Elab *e, const Expr *x) {
 
 void elab_note_discarded_linear(Elab *e, Expr *const *items, uint32_t n) {
     for (uint32_t i = 0; i < n; i++) {
+        /* discarded-partial-application-is-silent: a statement that is a
+         * call with too few arguments builds a closure nobody calls -- the
+         * function never runs. */
+        const Expr *pap = items[i];
+        while (pap && pap->kind == EX_ASCRIBE) pap = pap->as.ascribe_.inner;
+        if (pap && pap->from_pap)
+            diag_emit_with_code(DIAG_WARNING, items[i]->span,
+                                TUR_W0047_DISCARDED_PARTIAL_APPLICATION,
+                                "this call passes too few arguments: it builds a "
+                                "partial application of type %s and discards it, "
+                                "so the function never runs",
+                                type_name(pap->type));
         if (!items[i] || !elab_fresh_linear_unowned(e, items[i])) continue;
         diag_emit_with_code(DIAG_ERROR, items[i]->span, TUR_E0100_LINEAR_DROPPED,
                             "linear value of type %s is discarded here without "
@@ -3430,6 +3748,12 @@ void arm_moves_merge(ArmMoves *am) {
                 all_consumed = false;
         }
         mb->is_moved = before || (any_voter && all_moved);
+        if (g_opt_owned_containers) {
+            bool some = false;
+            for (uint32_t ai = 0; ai < am->n_arms && !some; ai++)
+                some = am->arm_moved[ai] && !am->arm_leaves[ai] && am->arm_moved[ai][i];
+            elab_owned_join_moved(mb, before, some);
+        }
         if (usage_state_is_per_path(mb)) mb->usage_state = usage;
         if (before || !mb->scope_drop_inst || !any_consumed) continue;
         /* Some arm that continues handed it on.  Every arm that did not --
@@ -3590,6 +3914,33 @@ static const Type *let_use_site_app_type(Elab *e, const Form *f,
         }
     }
     return NULL;
+}
+
+/* let-init-takes-enclosing-expected-type: is `name` what the form `f`
+ * yields -- `f` itself, the tail of a `do`, either branch of an `if`, or the
+ * tail of a `let` that does not bind the name again? */
+static bool let_tail_is_name(const Form *f, const Symbol *name, int depth) {
+    if (!f || depth > 16) return false;
+    if (f->tag == F_SYM) return f->as.sym == name;
+    if (f->tag != F_LIST || f->as.list.len < 2 || f->as.list.items[0]->tag != F_SYM)
+        return false;
+    const char *h = f->as.list.items[0]->as.sym->name;
+    Form *const *it = f->as.list.items;
+    uint32_t n = f->as.list.len;
+    if (strcmp(h, "do") == 0) return let_tail_is_name(it[n - 1], name, depth + 1);
+    if (strcmp(h, "if") == 0)
+        return n >= 3 && (let_tail_is_name(it[2], name, depth + 1) ||
+                          (n >= 4 && let_tail_is_name(it[3], name, depth + 1)));
+    if (strcmp(h, "let") == 0 || strcmp(h, "let*") == 0) {
+        if (n < 3) return false;
+        const Form *bv = it[1];
+        if (bv->tag == F_VEC || bv->tag == F_LIST)
+            for (uint32_t k = 0; k < bv->as.list.len; k++)
+                if (bv->as.list.items[k]->tag == F_SYM && bv->as.list.items[k]->as.sym == name)
+                    return false;
+        return let_tail_is_name(it[n - 1], name, depth + 1);
+    }
+    return false;
 }
 
 /* any-struct-box-leak-per-widen (the early-exit case): move an `any` binding's
@@ -3821,6 +4172,69 @@ static bool cell_fn_mentions(Elab *e, const Form *f, const Symbol *n,
     return false;
 }
 
+/* aggregate-mut-captured-by-lambda-copied-compiled: a struct or sum of
+ * plain data -- no closure, ref, rc, weak, pointer or heap node anywhere
+ * inside (and no container unless `cont`), not recursive, no drop glue, no
+ * substructural annotation -- so nothing at scope exit releases it and a
+ * cell may hold it. */
+static bool cell_plain_data_type(const Type *t, const AdtDef **stack, int depth,
+                                 bool cont) {
+    if (!t || depth > 8) return false;
+    /* A container handle nested in the struct or sum is one word too (the
+     * cell holds a bare one already); `cont` admits it. */
+    if (cont && (t->kind == TY_ADT || t->kind == TY_APP) && owned_container_type(t))
+        return true;
+    switch (t->kind) {
+        case TY_INT: case TY_INT8: case TY_INT16: case TY_INT32: case TY_INT64:
+        case TY_UINT8: case TY_UINT16: case TY_UINT32: case TY_UINT64:
+        case TY_FLOAT: case TY_FLOAT32: case TY_FLOAT64:
+        case TY_BOOL: case TY_CSTR: case TY_SYM: case TY_NIL: case TY_TYVAR:
+            return true;
+        case TY_ADT: case TY_APP: {
+            AdtDef *def = NULL;
+            Type args[16];
+            uint8_t n = 0;
+            if (t->kind == TY_ADT) def = t->as.adt_.def;
+            else if (!type_extract_adt_app(t, &def, args, &n)) return false;
+            if (!def || def->is_heap || def->is_opaque || def->needs_drop_glue ||
+                def->is_linear || def->is_affine || def->n_ctors == 0)
+                return false;
+            for (int k = 0; k < depth; k++)
+                if (stack[k] == def) return false;
+            stack[depth] = def;
+            for (uint8_t a = 0; a < n; a++)
+                if (!cell_plain_data_type(&args[a], stack, depth + 1, cont)) return false;
+            for (uint32_t c = 0; c < def->n_ctors; c++) {
+                const CtorDef *cd = def->ctors[c];
+                if (!cd) return false;
+                for (uint32_t fi = 0; fi < cd->n_fields; fi++) {
+                    const Type *ft = cd->fields[fi].full_type;
+                    Type st;
+                    if (!ft) {
+                        /* A scalar field records only its storage kind. */
+                        st.kind = cd->fields[fi].kind;
+                        if (st.kind == TY_ADT || st.kind == TY_APP || st.kind == TY_TYVAR)
+                            return false;
+                        ft = &st;
+                    }
+                    if (!cell_plain_data_type(ft, stack, depth + 1, cont)) return false;
+                }
+            }
+            return true;
+        }
+        default:
+            return false;
+    }
+}
+
+/* A move-only struct or sum that is move-only only by default: plain data,
+ * so a move of it frees nothing and the cell may hold it. */
+static bool cell_plain_data_unique(Type t) {
+    if (t.kind != TY_ADT && t.kind != TY_APP) return false;
+    const AdtDef *stack[9];
+    return cell_plain_data_type(&t, stack, 0, true);
+}
+
 static bool cell_elem_type_ok(Type t) {
     switch (t.kind) {
         case TY_INT: case TY_INT8: case TY_INT16: case TY_INT32: case TY_INT64:
@@ -3836,8 +4250,24 @@ static bool cell_elem_type_ok(Type t) {
              * inside a lambda named the outer local, undeclared there.  An
              * opaque that carries drop glue keeps the copying behaviour, like
              * every other owning type. */
-            return t.as.adt_.def && t.as.adt_.def->is_opaque &&
-                   !t.as.adt_.def->needs_drop_glue;
+            if (t.as.adt_.def && t.as.adt_.def->is_opaque &&
+                !t.as.adt_.def->needs_drop_glue)
+                return true;
+            /* aggregate-mut-captured-by-lambda-copied-compiled: a container
+             * handle (Vec, Set, Map, MutableMap) is one word too. */
+            /* A struct or sum of plain data and container handles: nothing
+             * at scope exit releases it on the flag-off build, and under
+             * --enable=owned-containers the cell's containers are not
+             * dropped (owned-container-in-mut-cell-never-dropped) -- a leak,
+             * never a free of what the lambda still reads. */
+            {
+                const AdtDef *stack[9];
+                return cell_plain_data_type(&t, stack, 0, true);
+            }
+        case TY_APP: {
+            const AdtDef *stack[9];
+            return cell_plain_data_type(&t, stack, 0, true);
+        }
         default:
             return false;
     }
@@ -3891,6 +4321,69 @@ static bool elab_let_mut_to_cell(Elab *e, Scope *inner, LetBinding **binds,
     return true;
 }
 
+/* P5: may `(let OB (let IB ...))` be elaborated as one `let`?  Not when
+ * the outer vector holds a `^mut` cell or the inner one binds a lambda: a
+ * cell is released when its own `let` ends and a fn-typed binding takes its
+ * whole `let` off the tail path, so which `let` each sits in decides whether
+ * a `^tailcall` under them is accepted (errors/tailcall-let-release-live). */
+static bool elab_let_merge_ok(Elab *e, const Form *ob, const Form *ib) {
+    for (uint32_t i = 0; i < ob->as.list.len; i++) {
+        const Form *f = ob->as.list.items[i];
+        if (f->tag == F_SYM && f->as.sym == e->sym_caret_mut) return false;
+    }
+    for (uint32_t i = 0; i < ib->as.list.len; i++) {
+        const Form *f = ib->as.list.items[i];
+        if (f->tag == F_LIST && f->as.list.len > 0 && f->as.list.items[0]->tag == F_SYM &&
+            (f->as.list.items[0]->as.sym == e->sym_fn ||
+             f->as.list.items[0]->as.sym == e->sym_lambda))
+            return false;
+    }
+    return true;
+}
+
+/* Does the statement `f` hold a `defer`?  A statement merged into a binding
+ * (elab_let's nested-let merge) runs inside a binding's init, so a `defer`
+ * would fire at the end of the binding's `do`, not of the outer `let`.  A
+ * macro other than `when`, `unless` and `cond` may expand to one.  (A
+ * `return` or `?` is fine there: a `return` in an init runs the drops of the
+ * locals bound before it -- return-in-let-init-skips-earlier-drops.) */
+static bool elab_form_may_defer(Elab *e, const Form *f, int d) {
+    if (!f || d > 64) return true;
+    if (f->tag == F_SYM)
+        return f->as.sym == e->sym_defer;
+    if (f->tag == F_LIST || f->tag == F_VEC) {
+        if (f->tag == F_LIST && f->as.list.len > 0 && f->as.list.items[0]->tag == F_SYM) {
+            const Symbol *h = f->as.list.items[0]->as.sym;
+            if (h != e->sym_when && h != e->sym_unless &&
+                h != intern_cstr(e->st, "cond") && elab_lookup_macro(e, h))
+                return true;
+        }
+        for (uint32_t i = 0; i < f->as.list.len; i++)
+            if (elab_form_may_defer(e, f->as.list.items[i], d + 1)) return true;
+    }
+    return false;
+}
+
+/* Does the form `f` name any symbol of the binding vector `vec` (other than
+ * `_`)?  An over-approximation: a binding's name, or a symbol of its init. */
+static bool elab_form_names_any_of(Elab *e, const Form *f, const Form *vec, int d) {
+    if (!f || d > 64) return true;
+    if (f->tag == F_SYM) {
+        for (uint32_t i = 0; i < vec->as.list.len; i += 2) {
+            const Form *n = vec->as.list.items[i];
+            if (n->tag == F_SYM && n->as.sym == f->as.sym &&
+                n->as.sym != intern_cstr(e->st, "_"))
+                return true;
+        }
+        return false;
+    }
+    if (f->tag == F_LIST || f->tag == F_VEC) {
+        for (uint32_t i = 0; i < f->as.list.len; i++)
+            if (elab_form_names_any_of(e, f->as.list.items[i], vec, d + 1)) return true;
+    }
+    return false;
+}
+
 Expr *elab_let(Elab *e, const Form *call) {
     /* (let [b1 i1 b2 i2 ...] body...)
      * Named-let: (let name [p1 v1 ...] body...) -- desugar to letrec */
@@ -3903,6 +4396,68 @@ Expr *elab_let(Elab *e, const Form *call) {
         call->as.list.items[1]->tag == F_SYM &&
         call->as.list.items[2]->tag == F_VEC) {
         return elab_named_let(e, call);
+    }
+    /* owned-containers-plan P7: a stdlib macro's `let` that binds a global
+     * container is counted for its scope (elab_owned_place_rewrite_let). */
+    if (g_opt_owned_containers) {
+        Form *rw = elab_owned_place_rewrite_let(e, (Form *)call);
+        if (rw) {
+            const Form *saved = elab_owned_place_skip_set(call);
+            Expr *r = elab_form(e, rw);
+            (void)elab_owned_place_skip_set(saved);
+            return r;
+        }
+        /* P5: a `let` whose whole body is another `let`, `(let [s (make)]
+         * (let [t (add s 1)] ...))`, is the one `let` of both binding
+         * vectors -- the same scopes, in the same order, ending at the same
+         * place -- so the hand-off from `s` to `t` is decided as it is in
+         * `(let [s (make) t (add s 1)] ...)`: the inner `let` would otherwise
+         * settle `t` before the outer one knows `s` hands its struct on. */
+        /* Statements ahead of the inner `let`, `(let [s (make)] (log 1) (let
+         * [t (add s 1)] ...))`, run where they ran: each becomes a hidden
+         * binding `__ov_stmt_N (do STMT 0)` between the two vectors. */
+        /* With statements, only where it can matter: an inner binding names
+         * an outer local (otherwise the two `let`s decide alike). */
+        uint32_t n_st = call->as.list.len >= 3 ? call->as.list.len - 3 : 0;
+        bool st_ok = n_st <= 4;
+        for (uint32_t q = 0; st_ok && q < n_st; q++)
+            if (elab_form_may_defer(e, call->as.list.items[2 + q], 0)) st_ok = false;
+        if (call->as.list.len >= 3 && st_ok && call->as.list.items[1]->tag == F_VEC) {
+            const Form *in = call->as.list.items[call->as.list.len - 1];
+            if (in->tag == F_LIST && in->as.list.len >= 3 &&
+                in->as.list.items[0]->tag == F_SYM &&
+                in->as.list.items[0]->as.sym == e->sym_let &&
+                in->as.list.items[1]->tag == F_VEC &&
+                (n_st == 0 ||
+                 elab_form_names_any_of(e, in->as.list.items[1], call->as.list.items[1], 0)) &&
+                call->as.list.items[1]->as.list.len + 2 * n_st +
+                        in->as.list.items[1]->as.list.len <= 24 &&
+                elab_let_merge_ok(e, call->as.list.items[1], in->as.list.items[1])) {
+                const Form *ob = call->as.list.items[1], *ib = in->as.list.items[1];
+                uint32_t nb = ob->as.list.len + 2 * n_st + ib->as.list.len;
+                Form **bi = (Form **)arena_alloc(e->arena, (nb ? nb : 1) * sizeof(Form *));
+                memcpy(bi, ob->as.list.items, ob->as.list.len * sizeof(Form *));
+                static uint32_t s_stmt_n;
+                for (uint32_t q = 0; q < n_st; q++) {
+                    const Form *st = call->as.list.items[2 + q];
+                    char nm[32];
+                    snprintf(nm, sizeof nm, "__ov_stmt_%u", s_stmt_n++);
+                    Form *dz[3] = { form_sym(e->arena, st->span, e->sym_do), (Form *)st,
+                                    form_int(e->arena, st->span, 0) };
+                    bi[ob->as.list.len + 2 * q] =
+                        form_sym(e->arena, st->span, intern_cstr(e->st, nm));
+                    bi[ob->as.list.len + 2 * q + 1] = form_list(e->arena, st->span, dz, 3);
+                }
+                memcpy(bi + ob->as.list.len + 2 * n_st, ib->as.list.items,
+                       ib->as.list.len * sizeof(Form *));
+                uint32_t nl = in->as.list.len;
+                Form **li = (Form **)arena_alloc(e->arena, nl * sizeof(Form *));
+                li[0] = call->as.list.items[0];
+                li[1] = form_vec(e->arena, ob->span, bi, nb);
+                for (uint32_t q = 2; q < nl; q++) li[q] = in->as.list.items[q];
+                return elab_let(e, form_list(e->arena, call->span, li, nl));
+            }
+        }
     }
     Form *bindings_form = call->as.list.items[1];
     if (bindings_form->tag != F_VEC) {
@@ -4350,6 +4905,17 @@ Expr *elab_let(Elab *e, const Form *call) {
             let_init_expected = fn_type_from_form(e, type_ann_form, NULL, NULL, 0);
             if (let_init_expected) e->expected_type = let_init_expected;
         }
+        /* let-init-takes-enclosing-expected-type: the type expected of the
+         * let -- a function's declared result -- is its value's, so an init
+         * takes it only when its local is that value (`(let [m (mutmap-new)]
+         * ... m)`, whose uses before the end need it).  A scratch `(vec-new)`
+         * beside it, in a function returning `(Vec int)`, took `(Vec int)`
+         * and refused its own pushes of a float.  (A call argument clears it
+         * the same way.) */
+        if (!let_init_expected && e->expected_type &&
+            !(call->as.list.len >= 3 &&
+              let_tail_is_name(call->as.list.items[call->as.list.len - 1], name, 0)))
+            e->expected_type = NULL;
         /* No annotation, and the initializer is a bare parametric constructor:
          * look ahead to a use in this let's own text for the family.  See
          * let_use_site_app_type. */
@@ -4372,7 +4938,10 @@ Expr *elab_let(Elab *e, const Form *call) {
         memcpy(prev_pap, e->pap_borrowed, sizeof prev_pap);
         e->pap_borrow_form = init_form;
         e->n_pap_borrowed = 0;
+        const struct Form *prev_once_ok = e->once_fn_ok_form;
+        e->once_fn_ok_form = init_form;   /* a call-once closure may be bound */
         Expr *init = elab_form(e, init_form);
+        e->once_fn_ok_form = prev_once_ok;
         pending_pap_n = e->n_pap_borrowed;
         memcpy(pending_pap, e->pap_borrowed, sizeof pending_pap);
         e->pap_borrow_form = prev_pap_form;
@@ -4546,8 +5115,18 @@ Expr *elab_let(Elab *e, const Form *call) {
             }
         }
 
-        /* Phase 11: Move tracking - if init is a CK_MOVE binding reference, poison it */
-        if (init->kind == EX_VAR && type_is_move(init->as.var.binding->type)) {
+        /* Phase 11: Move tracking - if init is a CK_MOVE binding reference, poison it.
+         * rc-global-read-moves-out-of-the-global: not an rc global or
+         * borrow -- the local takes a count of its own (elab_own_byval_copy). */
+        /* owned-containers-plan P7: a sum place's `set!` rewrite snapshots
+         * the old value, `[__ov_place_old G]`, to free what it holds once
+         * the store is done.  That read is not a move of the place. */
+        bool ov_old_snapshot = g_ov_place_set_target &&
+                               init->kind == EX_VAR &&
+                               init->as.var.binding == g_ov_place_set_target &&
+                               strcmp(name->name, "__ov_place_old") == 0;
+        if (init->kind == EX_VAR && type_is_move(init->as.var.binding->type) &&
+            !elab_rc_shared_view_var(init) && !ov_old_snapshot) {
             binding_mark_moved(init->as.var.binding, init_form->span);
         }
 
@@ -4626,6 +5205,32 @@ Expr *elab_let(Elab *e, const Form *call) {
          * let_bridge_sig_tyvar_result.  After every init rewrite above, so an
          * annotation-driven widen or fn shim is never second-guessed. */
         init = let_bridge_sig_tyvar_result(e, init);
+
+        /* vec-of-bare-nullary-ctor: an unannotated local bound to a nullary
+         * constructor of a parametric sum that nothing pinned -- `(None)`,
+         * `(Fail)` -- is the open application, `(Option A)`, as `(none)` is
+         * and as `(Err "x")` is `(Result A cstr)`.  Left at the bare sum it
+         * reached no grounding: `vec-of` binds its first element so, and
+         * `(vec-of (None) (Some 3))` was a `(Vec Option)` that a `(Vec
+         * (Option int))` parameter refused (and an unannotated `let` of it
+         * ICE'd).  Open, the local is a return-only generic call's
+         * (ng_open_poly_local), which a later push, argument or `set!`
+         * grounds, retyping the constructor before it is emitted. */
+        if (!type_ann_form && !is_fat_ann && init && init->kind == EX_CALL &&
+            init->as.call_.n_args == 0 && init->as.call_.ctor &&
+            !e->in_construct_template && !e->toplevel_dynamic &&
+            !lang_span_is_dynamic(init_form->span)) {
+            const CtorDef *c = init->as.call_.ctor;
+            AdtDef *cd = c->adt;
+            if (cd && cd->n_type_params > 0 && cd->n_type_params <= 8 &&
+                !cd->is_refined && c->n_fields == 0 && !c->result_type_form &&
+                init->type.kind == TY_ADT && init->type.as.adt_.def == cd) {
+                Type app = elab_open_app_of_adt(e, cd, init->span);
+                app.copy_kind = init->type.copy_kind;
+                app.substruct = init->type.substruct;
+                init->type = app;
+            }
+        }
 
         Binding *b = binding_new(e, name, init->type, is_mut, false, name_span);
         /* refined-function-types-plan D1: a binding annotated at a refined
@@ -4879,7 +5484,13 @@ Expr *elab_let(Elab *e, const Form *call) {
          * bits to the spec clone's `double` parameter and the result printed
          * as an int (-9223372036854775808, where the interpreter said 16.7). */
         bool fat_ann_typed = is_fat_ann && type_ann_form && b->type.kind == TY_FN;
-        if (init && !fat_ann_typed) {
+        /* mut-closure-local-reassigned-calls-first-lambda: not through a `^mut`
+         * binding either.  A `set!` may retarget it, and every call through a
+         * binding that records its producing lambda is a DIRECT call of that
+         * lambda's code -- `(set! g (fn ...))` then `(g 10)` ran the first
+         * lambda over the second one's env (15 where the interpreter said 20).
+         * A `^mut` closure local is called by fat dispatch, as a parameter is. */
+        if (init && !fat_ann_typed && !b->is_mut) {
             /* curried-fn-typed-param: distinguish "init *is* a closure value"
              * from "init names a *function* that returns a closure".  When the
              * init is an EX_VAR naming a plain function (TY_FN, no
@@ -5061,12 +5672,37 @@ Expr *elab_let(Elab *e, const Form *call) {
             }
             pending_pap_n = 0;
         }
+        /* owned-containers-plan P5: a fresh container handed to a parameter
+         * the callee's returned lambda views gets a local of its own, bound
+         * just ahead of this one, for the scope walk to drop. */
+        /* ...and one handed to a parameter the callee may hand back, `(let
+         * [v (take-it (maybe 7))] ...)`, which v then is. */
+        if (g_opt_owned_containers) {
+            LetBinding hb;
+            if (b->type.kind == TY_FN ? elab_owned_view_arg_hoist(e, init, &hb)
+                                      : elab_owned_returns_arg_hoist(e, init, &hb)) {
+                scope_add(&inner, hb.binding);
+                binds[n_binds] = hb;
+                binding_moved_during_init[n_binds] = false;
+                n_binds++;
+                if (n_binds == cap) {
+                    cap = cap * 2;
+                    binds = (LetBinding *)realloc(binds, cap * sizeof(LetBinding));
+                    if (!binds) { fprintf(stderr, "tur: oom\n"); abort(); }
+                    binding_moved_during_init =
+                        (bool *)realloc(binding_moved_during_init, cap * sizeof(bool));
+                    if (!binding_moved_during_init) { fprintf(stderr, "tur: oom\n"); abort(); }
+                }
+            }
+        }
         binds[n_binds].binding = b;
         binds[n_binds].init = init;
         binding_moved_during_init[n_binds] = false; /* new binding, not yet moved during init */
         /* What the scope-exit pass below will ask of this binding, recorded
          * now so a branch join inside the body can ask it too. */
         b->scope_drop_inst = binding_closure_drop_inst(e, b, init);
+        /* owned-containers-plan R2: a local bound to a borrowed read. */
+        elab_owned_note_let_init(b, init);
         /* fnfield-struct-binder-frees-borrowed-closure: decided now, before the
          * body, so a binder in the body initialised from this one can ask. */
         if (elab_byval_drop_adt(b->type))
@@ -5077,7 +5713,8 @@ Expr *elab_let(Elab *e, const Form *call) {
          * rest of this let captures moves into a shared heap cell. */
         if (is_mut && !is_persistent && !is_linear_ann && !is_unique_ann &&
             !is_affine_ann && !is_relevant_ann && !is_fat_ann &&
-            !b->is_linear && !b->is_unique && !b->is_global &&
+            !b->is_linear && !b->is_global &&
+            (!b->is_unique || cell_plain_data_unique(b->type)) &&
             cell_elem_type_ok(b->type)) {
             bool captured = false;
             for (uint32_t bi = i; !captured && bi < bindings_form->as.list.len; bi++)
@@ -5131,6 +5768,9 @@ Expr *elab_let(Elab *e, const Form *call) {
      * move-state tracking across all elaboration phases. */
 
     Expr *body = NULL;
+    /* return-in-let-init-skips-earlier-drops: the returns logged from here on
+     * are the body's; those before it, an init's. */
+    const uint32_t ret_body_start = e->n_ret_log;
     if (rc == 0) {
         uint32_t body_count = call->as.list.len - 2;
         if (body_count == 0) {
@@ -5214,7 +5854,16 @@ Expr *elab_let(Elab *e, const Form *call) {
             bool escapes = closure_binding_escapes(body, lb);
             for (uint32_t k = r + 1; !escapes && k < n_binds; k++)
                 if (binds[k].init) escapes = closure_binding_escapes(binds[k].init, lb);
-            if (!escapes) mark_invoked_passthrough_boxes_stack(init);
+            if (!escapes) {
+                mark_invoked_passthrough_boxes_stack(init);
+                continue;
+            }
+            /* fn-param-boxed-into-local-holder-kept: the local holds a sum
+             * the call builds around the box, `(let [o (Some f)] (match o
+             * (Some h) (h 10) (None) 0))` -- dead when the let ends if the
+             * local is only ever matched by arms that only invoke what they
+             * bind. */
+            mark_sum_local_boxes_stack(init, body, lb, binds + r + 1, n_binds - r - 1);
         }
 
         /* EXG4-1/EXG4-4: ownership transfer through let-tail position.
@@ -5298,6 +5947,16 @@ Expr *elab_let(Elab *e, const Form *call) {
                 if (!kind_ok) continue;
                 if (binding_moved_during_init[k] || lb->is_moved || lb->is_linear_consumed)
                     elab_returns_release(e, ret_log_start, lb, call->span);
+                /* return-in-let-init-skips-earlier-drops: one this let drops
+                 * at scope exit is released by that drop only on a `return`
+                 * from the body, whose do-emitter notes it pending.  A
+                 * `return` from a later binding's init -- `(let [r (ref 5) h
+                 * (? (halve n))] ...)` -- leaves before the body is reached,
+                 * so it releases the local itself.  (A `return` before the
+                 * local is bound does not hold it: `return_.owned`.) */
+                else if (!is_binding_consumed(body, lb))
+                    elab_returns_release_upto(e, ret_log_start, ret_body_start, lb,
+                                              call->span);
             }
             /* First, collect all ref binding names that need drops (excluding moved ones) */
             uint32_t n_refs = 0;
@@ -5705,8 +6364,20 @@ Expr *elab_let(Elab *e, const Form *call) {
             fnfield_scope->as.let_.body = body;
         }
         bool guards_ok = false;
-        if (!(binding_moved_during_init[k] || binds[k].binding->is_moved ||
-              is_binding_consumed(body, binds[k].binding)) &&
+        /* fnfield-moved-struct-lent-to-reader-leaks: a move-only struct
+         * handed whole to a function is moved, but the callee frees none of
+         * its closures -- so when every move is such a hand-off the binder
+         * is still their only owner, and the escape walk below decides
+         * whether a callee keeps them. */
+        bool moved_k = binding_moved_during_init[k] || binds[k].binding->is_moved;
+        if (moved_k && fnfield_scope && elab_type_owns_boxed_fnfield(binds[k].binding->type)) {
+            bool calls_only = fnfield_moves_are_call_args(body, binds[k].binding);
+            for (uint32_t j = 0; calls_only && j < n_binds; j++)
+                if (j != k && !fnfield_moves_are_call_args(binds[j].init, binds[k].binding))
+                    calls_only = false;
+            if (calls_only) moved_k = false;
+        }
+        if (!(moved_k || is_binding_consumed(body, binds[k].binding)) &&
             !fnfield_local_leaves_scope(body, binds[k].binding)) {
             const CtorDef *ctor = ad->ctors[0];
             for (uint32_t fi = 0; fi < ctor->n_fields; fi++) {
@@ -5825,8 +6496,22 @@ Expr *elab_let(Elab *e, const Form *call) {
                 elab_adt_lend_note_let(e, lb, body, scalar_result, later, n_later);
                 continue;
             }
-            if (!localowned_scope_confined(lb, body, scalar_result, later, n_later))
+            if (!localowned_scope_confined(lb, body, scalar_result, later, n_later)) {
+                /* cps-recursive-sum-spine-never-dropped: a `perform` in the
+                 * scope reads as an escape (a multi-shot resume re-runs the
+                 * tail past a scope-exit free).  The CPS backend frees through
+                 * the entry boundary's reap list instead, after every resume,
+                 * so ask again with a perform no escape -- only its arguments
+                 * can carry the spine out.  Compiled only. */
+                if (!g_interpret_mode) {
+                    bool sv = esc_perform_ok_swap(true);
+                    bool ok = localowned_scope_confined(lb, body, scalar_result,
+                                                        later, n_later);
+                    esc_perform_ok_swap(sv);
+                    if (ok) lb->drops_local_owned_reaped = true;
+                }
                 continue;
+            }
         }
         binds[k].binding->drops_local_owned = true;
     }
@@ -5956,6 +6641,13 @@ Expr *elab_let(Elab *e, const Form *call) {
             body->as.do_.n = new_n;
         }
     }
+
+    /* owned-containers-plan P1: a fresh Vec local that does not leave the
+     * let is dropped at scope exit (--enable=owned-containers). */
+    if (rc == 0 && body && g_opt_owned_containers)
+        body = elab_owned_container_scope_drops(e, binds, n_binds,
+                                                binding_moved_during_init, body,
+                                                call->span);
 
     /* LT1: At scope exit, verify all linear bindings were consumed */
     if (rc == 0) {
@@ -6397,6 +7089,16 @@ Expr *elab_letrec(Elab *e, const Form *call) {
                      * must not count its ^fat marker as a parameter slot. */
                     TypeKind *arg_kinds = NULL;
                     uint32_t arity = fwd_decl_scan_params(e->arena, params_f, &arg_kinds);
+                    /* named-let-unannotated-binding-typed-int: a named let's
+                     * loop (the one member) takes its unannotated parameters'
+                     * types from its initial values, so its own self call sees
+                     * them too -- not the int placeholder (`(loop (* x 2.0))`
+                     * on a float `x` was refused as mixed-width). */
+                    const Type *const *nlt =
+                        (n_entries == 1 && e->nl_n_param_types == arity) ? e->nl_param_types : NULL;
+                    if (nlt && arg_kinds)
+                        for (uint32_t pi = 0; pi < arity; pi++)
+                            if (nlt[pi]) arg_kinds[pi] = nlt[pi]->kind;
                     /* Peek at the return-type keyword at index 2 (fn [params] :ret body).
                      *
                      * r7rs-lang-plan R6 (docs/archive/r7rs-compiled-dynamic-shapes.md
@@ -6461,7 +7163,31 @@ Expr *elab_letrec(Elab *e, const Form *call) {
                             else if (rl == 3 && memcmp(rn, "any",     3) == 0) ret_kind = TY_ANY;
                         }
                     }
+                    /* named-let-unannotated-binding-typed-int: the loop's
+                     * result, from the expected type at the named let. */
+                    const Type *nlr = (n_entries == 1) ? e->nl_ret_type : NULL;
+                    e->nl_ret_type = NULL;
+                    bool nlr_scalar = nlr && nlr->kind != TY_ADT && nlr->kind != TY_APP;
+                    if (nlr_scalar && ret_kind == TY_INT && init_f->as.list.len >= 3)
+                        ret_kind = nlr->kind;
                     placeholder = type_fn(arg_kinds, (uint8_t)arity, ret_kind);
+                    if (nlr && !nlr_scalar) {
+                        placeholder.as.fn.result_kind      = nlr->kind;
+                        placeholder.as.fn.result_full_type = (Type *)nlr;
+                    }
+                    if (nlt) {
+                        Type **aft = NULL;
+                        for (uint32_t pi = 0; pi < arity; pi++) {
+                            if (!nlt[pi] || (nlt[pi]->kind != TY_ADT && nlt[pi]->kind != TY_APP))
+                                continue;
+                            if (!aft) {
+                                aft = (Type **)arena_alloc(e->arena, arity * sizeof(Type *));
+                                memset(aft, 0, arity * sizeof(Type *));
+                            }
+                            aft[pi] = (Type *)nlt[pi];
+                        }
+                        if (aft) placeholder.as.fn.arg_full_types = aft;
+                    }
                     /* r7rs-lang-plan R7: a variadic lambda's rest shape. */
                     fwd_decl_apply_variadic(e, e->arena, &placeholder, params_f);
                     /* forward-call-with-rc-argument-rejected */
@@ -6575,7 +7301,10 @@ Expr *elab_letrec(Elab *e, const Form *call) {
             }
         }
         pre_b[k]->letrec_elaborating = true;
+        const struct Form *prev_once_ok = e->once_fn_ok_form;
+        e->once_fn_ok_form = init_form;   /* a call-once closure may be bound */
         Expr *init = elab_form(e, init_form);
+        e->once_fn_ok_form = prev_once_ok;
         pre_b[k]->letrec_elaborating = false;
         e->letrec_self_group   = NULL;
         e->letrec_self_group_n = 0;
@@ -6594,6 +7323,10 @@ Expr *elab_letrec(Elab *e, const Form *call) {
             pre_b[k]->is_global = true;
             pre_b[k]->c_export_name = arena_strdup(e->arena, fn_c_name, strlen(fn_c_name));
             free(fn_c_name);
+            /* A direct call to the C function: its own type, carrier
+             * parameters included (elab_fn_value_type gives the VALUE's). */
+            if (fn_b && fn_b->type.kind == TY_FN && fn_b->is_global)
+                pre_b[k]->type = fn_b->type;
         }
         /* Propagate closure metadata (mirrors elab_let). */
         Binding *cl = expr_closure_fn_binding(init);
@@ -6664,6 +7397,137 @@ Expr *elab_letrec(Elab *e, const Form *call) {
     return out;
 }
 
+/* named-let-unannotated-binding-typed-int: can an unannotated loop parameter
+ * take type `t` from its initial value?  A closed float/cstr/bool or a nominal
+ * type: an int keeps the carrier default it always had, and a type still open
+ * (`(map-new)` : (Map K V)) or a function value is left to it too. */
+static bool nl_type_closed(const Type *t, int d) {
+    if (!t || d > 16) return false;
+    switch (t->kind) {
+        case TY_TYVAR: return false;
+        case TY_APP:
+            return nl_type_closed(t->as.app.fn, d + 1) &&
+                   nl_type_closed(t->as.app.arg, d + 1);
+        case TY_ADT:    return t->as.adt_.def != NULL;
+        case TY_STRUCT: return false;   /* a def-less placeholder */
+        default:        return true;
+    }
+}
+
+/* Does `t` name the type variable spelled `nm`? */
+static bool nl_has_tyvar(const Type *t, const char *nm, size_t n, int d) {
+    if (!t || d > 16) return false;
+    if (t->kind == TY_TYVAR)
+        return t->as.tyvar_.name && strlen(t->as.tyvar_.name) == n &&
+               memcmp(t->as.tyvar_.name, nm, n) == 0;
+    if (t->kind == TY_APP)
+        return nl_has_tyvar(t->as.app.fn, nm, n, d + 1) ||
+               nl_has_tyvar(t->as.app.arg, nm, n, d + 1);
+    return false;
+}
+
+/* `printed` (an open type as type_print wrote it) with every word that names
+ * one of its type variables replaced by `int` -- the annotation example the
+ * open-init help shows: (Map K V) -> (Map int int). */
+static void nl_example_type(Buf *out, const char *printed, const Type *t) {
+    const char *p = printed;
+    while (*p) {
+        if (isalpha((unsigned char)*p) || *p == '_') {
+            const char *w = p;
+            while (isalnum((unsigned char)*p) || *p == '_' || *p == '-') p++;
+            size_t n = (size_t)(p - w);
+            if (nl_has_tyvar(t, w, n, 0)) buf_puts(out, "int");
+            else buf_write(out, w, n);
+        } else {
+            buf_putc(out, *p++);
+        }
+    }
+}
+
+static const Type *nl_init_param_type(Elab *e, const Type *t) {
+    if (!t) return NULL;
+    switch (t->kind) {
+        case TY_FLOAT: case TY_FLOAT32: case TY_CSTR: case TY_BOOL:
+        case TY_ADT: case TY_APP:
+            break;
+        default:
+            return NULL;
+    }
+    if (!nl_type_closed(t, 0)) return NULL;
+    Type *c = (Type *)arena_alloc(e->arena, sizeof(Type));
+    *c = *t;
+    return c;
+}
+
+/* The type a named let's loop returns, read off one of its non-recursive
+ * tail positions: a loop variable whose type is known (from its initial value
+ * or a keyword annotation) or a literal.  NULL when none says -- the int
+ * placeholder then stands, as it always did.  Only `if` and `do` are
+ * descended: a `let` or `match` could rebind a loop variable's name. */
+static const Type *nl_peek_result(Elab *e, const Form *f, const Symbol *loop_sym,
+                                  Form *const *names, const Type *const *types,
+                                  uint32_t n, int d) {
+    if (!f || d > 32) return NULL;
+    switch (f->tag) {
+        case F_FLOAT: { Type t = TYPE_FLOAT; return nl_init_param_type(e, &t); }
+        case F_STR:   { Type t = TYPE_CSTR;  return nl_init_param_type(e, &t); }
+        case F_BOOL:  { Type t = TYPE_BOOL;  return nl_init_param_type(e, &t); }
+        case F_SYM:
+            for (uint32_t i = 0; i < n; i++)
+                if (names[i] && names[i]->as.sym == f->as.sym) return types[i];
+            return NULL;
+        case F_LIST: {
+            if (f->as.list.len < 2) return NULL;
+            const Form *h = f->as.list.items[0];
+            if (h->tag != F_SYM || h->as.sym == loop_sym) return NULL;
+            if (h->as.sym == e->sym_if && f->as.list.len >= 3) {
+                for (uint32_t k = 2; k < f->as.list.len && k < 4; k++) {
+                    const Type *t = nl_peek_result(e, f->as.list.items[k], loop_sym,
+                                                   names, types, n, d + 1);
+                    if (t) return t;
+                }
+                return NULL;
+            }
+            if (h->as.sym == e->sym_do)
+                return nl_peek_result(e, f->as.list.items[f->as.list.len - 1], loop_sym,
+                                      names, types, n, d + 1);
+            return NULL;
+        }
+        default:
+            return NULL;
+    }
+}
+
+/* Put the elaborated initial value `x` where the call `(loop ...)` reads the
+ * placeholder `tb` (the call was elaborated over the placeholder so the value
+ * is elaborated once, outside the loop's scope). */
+static bool nl_splice(Expr **slot, const Binding *tb, Expr *x, int d) {
+    Expr *y = slot ? *slot : NULL;
+    if (!y || d > 64) return false;
+    switch (y->kind) {
+        case EX_VAR:
+            if (y->as.var.binding != tb) return false;
+            *slot = x;
+            return true;
+        case EX_CALL:
+            for (uint32_t i = 0; i < y->as.call_.n_args; i++)
+                if (nl_splice(&y->as.call_.args[i], tb, x, d + 1)) return true;
+            return false;
+        case EX_ASCRIBE:
+            return nl_splice(&y->as.ascribe_.inner, tb, x, d + 1);
+        case EX_DO:
+            for (uint32_t i = 0; i < y->as.do_.n; i++)
+                if (nl_splice(&y->as.do_.items[i], tb, x, d + 1)) return true;
+            return false;
+        case EX_LET: case EX_LETREC:
+            for (uint32_t i = 0; i < y->as.let_.n; i++)
+                if (nl_splice(&y->as.let_.bindings[i].init, tb, x, d + 1)) return true;
+            return nl_splice(&y->as.let_.body, tb, x, d + 1);
+        default:
+            return false;
+    }
+}
+
 /* elab_named_let -- (let name [p1 v1 p2 v2 ...] body...)
  *
  * Desugars to:
@@ -6671,7 +7535,14 @@ Expr *elab_letrec(Elab *e, const Form *call) {
  *     (name v1 v2 ...))
  *
  * Type annotations carry through verbatim: [n :int 10 ...] becomes (fn [n :int] ...).
- */
+ *
+ * named-let-unannotated-binding-typed-int: an UNannotated binding takes its
+ * initial value's type, as a `let` binding does -- `[x 7.1]` is a float,
+ * `[p (P 1 2)]` a P -- where it used to be the int carrier every unannotated
+ * lambda parameter gets, which refused the body's first float or field use.
+ * A non-literal initial value is elaborated first, in the enclosing scope (so
+ * it cannot see the loop's own name, as in Scheme), and spliced into the
+ * call; its type reaches the lambda through Elab.nl_param_types. */
 Expr *elab_named_let(Elab *e, const Form *call) {
     /* call: (let <sym> [p1 v1 ...] body...) */
     Form *loop_name_f = call->as.list.items[1]; /* F_SYM checked by caller */
@@ -6693,6 +7564,9 @@ Expr *elab_named_let(Elab *e, const Form *call) {
     uint32_t blen = bvec->as.list.len;
     Form **fn_param_items = (Form **)arena_alloc(a, blen * sizeof(Form *));
     Form **init_items     = (Form **)arena_alloc(a, blen * sizeof(Form *));
+    bool  *annotated      = (bool *)arena_alloc(a, blen * sizeof(bool));
+    Form **bind_names     = (Form **)arena_alloc(a, blen * sizeof(Form *));
+    Form **bind_anns      = (Form **)arena_alloc(a, blen * sizeof(Form *));
     uint32_t n_params = 0, n_inits = 0;
 
     uint32_t bi = 0;
@@ -6705,12 +7579,17 @@ Expr *elab_named_let(Elab *e, const Form *call) {
         }
         fn_param_items[n_params++] = cur;  /* the param name */
         bi++;
+        annotated[n_inits] = false;
+        bind_names[n_inits] = cur;
+        bind_anns[n_inits]  = NULL;
         /* Optional :type annotation -- accept both fused `:type` (F_KEYWORD)
          * and spaced `: type` (F_TYPE_ANN); fn elaboration handles both. */
         if (bi < blen &&
             (bvec->as.list.items[bi]->tag == F_KEYWORD ||
              bvec->as.list.items[bi]->tag == F_TYPE_ANN)) {
+            bind_anns[n_inits] = bvec->as.list.items[bi];
             fn_param_items[n_params++] = bvec->as.list.items[bi++];
+            annotated[n_inits] = true;
         }
         /* Mandatory initializer */
         if (bi >= blen) {
@@ -6737,6 +7616,81 @@ Expr *elab_named_let(Elab *e, const Form *call) {
     lr_bvec_arr[1] = fn_form;
     Form *lr_bvec = form_vec(a, sp, lr_bvec_arr, 2);
 
+    /* named-let-unannotated-binding-typed-int: type each unannotated binding
+     * from its initial value.  A symbol names a binding whose type is read
+     * as is; a literal or a form is elaborated here, once, in the enclosing
+     * scope, and a placeholder local stands in for it in the call below until
+     * the value is spliced back.  An int literal needs neither (the carrier
+     * default IS its type), and neither does a Saffron file, whose
+     * unannotated parameters are `any`. */
+    const Type **nl_types = NULL;
+    const Type **nl_open = NULL;   /* an initial value whose type is open */
+    Expr     **nl_pre = NULL;
+    Binding  **nl_tmp = NULL;
+    uint32_t   n_pre = 0;
+    Scope      nl_scope;
+    bool       nl_scope_on = false;
+    if (saffron_default_param_kind(sp) == TY_INT) {
+        for (uint32_t i = 0; i < n_inits; i++) {
+            if (annotated[i]) continue;
+            Form *init = init_items[i];
+            const Type *it = NULL;
+            if (init->tag == F_INT || init->tag == F_NIL || init->tag == F_KEYWORD ||
+                init->tag == F_CBLOCK)
+                continue;
+            if (init->tag == F_SYM) {
+                if (init->as.sym == loop_sym) continue;
+                Binding *vb = scope_lookup(e->scope, init->as.sym);
+                if (vb) it = nl_init_param_type(e, &vb->type);
+                /* `[m m0]` over a local whose type is still open: the same
+                 * help as an open form below, should the loop fail. */
+                if (vb && !it && vb->type.kind == TY_APP && !nl_type_closed(&vb->type, 0)) {
+                    if (!nl_open) {
+                        nl_open = (const Type **)arena_alloc(a, n_inits * sizeof(Type *));
+                        memset(nl_open, 0, n_inits * sizeof(Type *));
+                    }
+                    nl_open[i] = &vb->type;
+                }
+            } else {
+                Expr *x = elab_form(e, init);
+                if (!x) {
+                    if (nl_scope_on) { e->scope = nl_scope.parent; scope_free(&nl_scope); }
+                    return NULL;
+                }
+                if (!nl_scope_on) {
+                    scope_init(&nl_scope, e->scope);
+                    nl_scope_on = true;
+                    nl_pre = (Expr **)arena_alloc(a, n_inits * sizeof(Expr *));
+                    nl_tmp = (Binding **)arena_alloc(a, n_inits * sizeof(Binding *));
+                }
+                char nm[48];
+                snprintf(nm, sizeof nm, "__nl_init_%u", e->nl_init_counter++);
+                Binding *tb = binding_new(e, intern_cstr(e->st, nm), x->type,
+                                          false, false, init->span);
+                scope_add(&nl_scope, tb);
+                nl_pre[n_pre] = x;
+                nl_tmp[n_pre] = tb;
+                n_pre++;
+                init_items[i] = form_sym(a, init->span, tb->name);
+                it = nl_init_param_type(e, &x->type);
+                if (!it && x->type.kind == TY_APP && !nl_type_closed(&x->type, 0)) {
+                    if (!nl_open) {
+                        nl_open = (const Type **)arena_alloc(a, n_inits * sizeof(Type *));
+                        memset(nl_open, 0, n_inits * sizeof(Type *));
+                    }
+                    nl_open[i] = &x->type;
+                }
+            }
+            if (it) {
+                if (!nl_types) {
+                    nl_types = (const Type **)arena_alloc(a, n_inits * sizeof(Type *));
+                    memset(nl_types, 0, n_inits * sizeof(Type *));
+                }
+                nl_types[i] = it;
+            }
+        }
+    }
+
     /* Build call form (loop_sym init_items...) */
     uint32_t call_len = 1 + n_inits;
     Form **call_items_arr = (Form **)arena_alloc(a, call_len * sizeof(Form *));
@@ -6751,7 +7705,109 @@ Expr *elab_named_let(Elab *e, const Form *call) {
     lr_arr[2] = call_form;
     Form *letrec_form = form_list(a, sp, lr_arr, 3);
 
-    return elab_form(e, letrec_form);
+    if (nl_scope_on) e->scope = &nl_scope;
+    if (nl_types) {
+        e->nl_param_types = nl_types;
+        e->nl_n_param_types = n_inits;
+    }
+    /* The loop has no return annotation of its own; the expected type at the
+     * named let, when there is one, is its result.  Without it a loop whose
+     * value is a float or a struct was refused (`then=float else=int`):
+     * its self call was typed by the int placeholder. */
+    if (saffron_default_param_kind(sp) == TY_INT) {
+        if (e->expected_type)
+            e->nl_ret_type = nl_init_param_type(e, e->expected_type);
+        if (!e->nl_ret_type && body_count >= 1) {
+            /* A loop variable's type: from its initial value, or from a
+             * primitive keyword annotation (`[x : float 7.1]`). */
+            const Type **vt = (const Type **)arena_alloc(a, (n_inits + 1) * sizeof(Type *));
+            for (uint32_t i = 0; i < n_inits; i++) {
+                vt[i] = nl_types ? nl_types[i] : NULL;
+                const Form *an = bind_anns[i];
+                if (an && an->tag == F_TYPE_ANN && an->as.list.len == 1)
+                    an = an->as.list.items[0];
+                if (!vt[i] && an && (an->tag == F_KEYWORD || an->tag == F_SYM)) {
+                    const char *kn = an->as.sym->name;
+                    Type kt = TYPE_INT;
+                    bool ok = true;
+                    if      (strcmp(kn, "float") == 0 || strcmp(kn, "float64") == 0) kt = TYPE_FLOAT;
+                    else if (strcmp(kn, "cstr") == 0) kt = TYPE_CSTR;
+                    else if (strcmp(kn, "bool") == 0) kt = TYPE_BOOL;
+                    else ok = false;
+                    if (ok) vt[i] = nl_init_param_type(e, &kt);
+                }
+                /* Any other annotation -- `m : (Map int int)`, `p : Pos` --
+                 * resolved quietly: the lambda resolves (and reports) it
+                 * again.  A type variable of the enclosing function is not in
+                 * scope here, so such a type stays open and keeps the int
+                 * placeholder, as before. */
+                if (!vt[i] && an && an->tag != F_KEYWORD &&
+                    !(an->tag == F_SYM && an->as.sym->name[0] == ':')) {
+                    diag_push_capture();
+                    Type *rt = fn_type_from_form(e, an, NULL, NULL, 0);
+                    uint32_t nerr = diag_pop_capture();
+                    if (rt && nerr == 0) vt[i] = nl_init_param_type(e, rt);
+                }
+            }
+            e->nl_ret_type = nl_peek_result(e, call->as.list.items[call->as.list.len - 1],
+                                            loop_sym, bind_names, vt, n_inits, 0);
+        }
+    }
+    bool nl_had_err = diag_had_error();
+    Expr *out = elab_form(e, letrec_form);
+    e->nl_param_types = NULL;
+    e->nl_n_param_types = 0;
+    e->nl_ret_type = NULL;
+    if (nl_scope_on) {
+        e->scope = nl_scope.parent;
+        scope_free(&nl_scope);
+    }
+    /* A loop variable whose initial value's type is still open --
+     * `[m (map-new)]`, (Map K V) -- cannot be typed from it and keeps the int
+     * default; when the loop then fails, say what to write. */
+    if ((!out || (!nl_had_err && diag_had_error())) && nl_open) {
+        for (uint32_t i = 0; i < n_inits; i++) {
+            if (!nl_open[i]) continue;
+            Buf tb; buf_init(&tb);
+            type_print(&tb, *nl_open[i]);
+            Buf ex; buf_init(&ex);
+            nl_example_type(&ex, tb.data ? tb.data : "", nl_open[i]);
+            diag_emit(DIAG_HELP, bind_names[i]->span,
+                      "loop variable '%s' is typed int: its initial value's type %s "
+                      "is still open; annotate it with concrete element types, "
+                      "e.g. `%s : %s` (a type variable there does not pin it)",
+                      bind_names[i]->as.sym->name, tb.data ? tb.data : "?",
+                      bind_names[i]->as.sym->name, ex.data ? ex.data : "?");
+            buf_free(&ex);
+            buf_free(&tb);
+        }
+    }
+    if (!out) return out;
+    if (n_pre == 0) {
+        elab_owned_named_loop(e, out);
+        return out;
+    }
+
+    /* Splice each pre-elaborated value into the call; one the call did not
+     * keep where the walk can see it is bound by a `let` around the loop
+     * instead, so the placeholder is never left unbound. */
+    LetBinding *rest = NULL;
+    uint32_t n_rest = 0;
+    for (uint32_t k = 0; k < n_pre; k++) {
+        if (nl_splice(&out, nl_tmp[k], nl_pre[k], 0)) continue;
+        if (!rest) rest = (LetBinding *)arena_alloc(a, n_pre * sizeof(LetBinding));
+        rest[n_rest].binding = nl_tmp[k];
+        rest[n_rest].init    = nl_pre[k];
+        n_rest++;
+    }
+    /* (with the values in the call: its fresh one may be freed after it) */
+    elab_owned_named_loop(e, out);
+    if (n_rest == 0) return out;
+    Expr *wrap = expr_new(a, EX_LET, out->type, sp);
+    wrap->as.let_.bindings = rest;
+    wrap->as.let_.n        = n_rest;
+    wrap->as.let_.body     = out;
+    return wrap;
 }
 
 /* TY3: recognize a flow-narrowing guard in an `if` condition Form.
@@ -6865,6 +7921,20 @@ static bool expr_is_poly_carrier_fn_var(const Expr *x) {
     while (x && x->kind == EX_ASCRIBE) x = x->as.ascribe_.inner;
     return x && x->kind == EX_VAR && x->as.var.binding &&
            x->as.var.binding->is_poly_fn && x->as.var.binding->is_param;
+}
+
+/* vec-of-bare-nullary-ctor: ground an `if` arm that names a local still open
+ * in its constructor's parameters -- `x` of `(let [x (None)] ...)`, or of
+ * `(vec-new)` -- to its sibling's grounded type (elab_ground_open_poly_local
+ * does the binding and its initializer).  False when `arm` is no such local
+ * or the sibling does not ground it. */
+static bool if_ground_open_local_arm(Elab *e, Expr *arm, const Type *other) {
+    if (!arm || arm->kind != EX_VAR || !arm->as.var.binding || !other) return false;
+    Binding *vb = arm->as.var.binding;
+    if (!type_eq(arm->type, vb->type)) return false;
+    if (!elab_ground_open_poly_local(e, vb, other)) return false;
+    arm->type = vb->type;
+    return true;
 }
 
 /* Two carrier fn-parameter arms whose declared fn types differ. */
@@ -7293,6 +8363,7 @@ Expr *elab_if(Elab *e, const Form *call) {
                 continue;
             }
             mb->is_moved = before_states[i] || (tm && em);
+            elab_owned_join_moved(mb, before_states[i], tm || em);
             if (pp) mb->usage_state = tu > eu ? tu : eu;
             if (then_diverges || !owes || tc == ec) continue;
             if (tc) drop_in_else[n_drop_in_else++] = mb;
@@ -7474,6 +8545,15 @@ Expr *elab_if(Elab *e, const Form *call) {
              * still mismatches. */
             result_t = then_->type;
         } else if (!type_eq(then_->type, else_->type) &&
+                   (if_ground_open_local_arm(e, then_, &else_->type) ||
+                    if_ground_open_local_arm(e, else_, &then_->type))) {
+            /* vec-of-bare-nullary-ctor: `(let [x (None)] (if c x (Some 3)))`
+             * -- an arm naming a local still open in its constructor's
+             * parameters beside a grounded sibling.  The local, its
+             * initializer and the arm take the sibling's type, as the same
+             * local passed to a parameter of that type does. */
+            result_t = then_->type;
+        } else if (!type_eq(then_->type, else_->type) &&
                    (lang_span_is_dynamic(call->span) || e->toplevel_dynamic) &&
                    !if_branches_unify_via_tyvar(then_->type, else_->type, &result_t)) {
             /* saffron-dynamic-surface-pass (low): in a Saffron file an `if`
@@ -7578,6 +8658,8 @@ Expr *elab_if(Elab *e, const Form *call) {
     } else {
         /* Without else, then-branch moves are not guaranteed after the if. */
         move_state_restore(move_bindings, before_states, n_move_bindings);
+        for (uint32_t i = 0; !then_diverges && i < n_move_bindings; i++)
+            elab_owned_join_moved(move_bindings[i], before_states[i], then_states[i]);
         /* ...which leaves a local the then-branch handed on with no single
          * answer at scope exit either.  The missing else is the path that
          * still owns it, so it is given one that releases it. */
@@ -7767,6 +8849,30 @@ static Expr *elab_set_field(Elab *e, const Form *call, Form *target) {
     /* end-to-end-monomorphization: a :heap receiver is a typed pointer to a
      * shared heap header -- mutation through it is interior (like rc), so no
      * `^mut` on the local binding is required, and the field write derefs. */
+    /* borrow-deref-field-write-lost: `(set! (.f a) v)` on `a : &mut T` writes
+     * through the borrow, as `(set! (.f @a) v)` does; a write through a `&T`
+     * -- named or `@`-read, at any depth of `.field` -- is refused (it used to
+     * land in a copy and vanish on the compiled path). */
+    if ((receiver->type.kind == TY_REF_MUT || receiver->type.kind == TY_REF_IMMUT) &&
+        receiver->type.as.ref_borrow.target_full) {
+        Expr *d = expr_new(e->arena, EX_DEREF, *receiver->type.as.ref_borrow.target_full,
+                           receiver->span);
+        d->as.deref_.expr = receiver;
+        receiver = d;
+    }
+    {
+        const Expr *w = receiver;
+        while (w && (w->kind == EX_ASCRIBE || w->kind == EX_GET_FIELD))
+            w = w->kind == EX_ASCRIBE ? w->as.ascribe_.inner : w->as.get_field_.struct_expr;
+        if (w && w->kind == EX_DEREF && w->as.deref_.expr &&
+            w->as.deref_.expr->type.kind == TY_REF_IMMUT) {
+            diag_emit(DIAG_ERROR, target->span,
+                      "set! (.%s ...): cannot write through an immutable borrow `%s` "
+                      "-- take it as `&mut`",
+                      fname, type_name(w->as.deref_.expr->type));
+            return NULL;
+        }
+    }
     bool receiver_is_heap = type_is_heap_struct(receiver->type) ||
                             type_is_heap_adt(receiver->type);
     Type rt = receiver->type;
@@ -7881,6 +8987,12 @@ static Expr *elab_set_field(Elab *e, const Form *call, Form *target) {
         const CtorField *cf = &adt_ctor->fields[fi];
         expected_field = cf->full_type ? *cf->full_type
                                        : type_from_kind(cf->kind);
+        /* struct-field-of-carrier-sum-reads-as-int: a field of a sum on the
+         * int64 carrier holds its word, and is read back as the sum
+         * (elab_typeclasses.c get-field); a store gives it the sum. */
+        if (!cf->full_type && cf->erased_adt && cf->kind == TY_INT &&
+            cf->erased_adt->n_type_params == 0 && cf->erased_adt->n_ctors > 1)
+            expected_field = type_adt((AdtDef *)cf->erased_adt);
         if (cf->full_type && adt->n_type_params > 0 && rt.kind == TY_APP) {
             Type *type_args = (Type *)arena_alloc(e->arena,
                                   adt->n_type_params * sizeof(Type));
@@ -7910,6 +9022,11 @@ static Expr *elab_set_field(Elab *e, const Form *call, Form *target) {
     bool rf_field = g_opt_refined_fn_types && type_fn_refinements_of(&expected_field);
     Type *rf_saved_expected = e->expected_type;
     if (rf_field) e->expected_type = &expected_field;
+    /* set-bang-open-constructor-refused: a constructor whose type arguments
+     * only the field decides -- `None`, `(vec-new)` -- takes them from it, as
+     * a `set!` of a binding does. */
+    if (expected_field.kind == TY_ADT || expected_field.kind == TY_APP)
+        e->expected_type = &expected_field;
     Expr *value = elab_form(e, value_form);
     e->expected_type = rf_saved_expected;
     if (!value) return NULL;
@@ -7925,6 +9042,10 @@ static Expr *elab_set_field(Elab *e, const Form *call, Form *target) {
                   fname, type_name(value->type), type_name(expected_field));
         return NULL;
     }
+    /* owned-containers-plan P7: what a struct place's optional struct field
+     * is given must be an owner. */
+    if (g_opt_owned_containers && !elab_owned_check_field_value(receiver, fi, value))
+        return NULL;
     /* set-closure-field-stores-bare-fn: a boxed closure field holds a fat
      * handle, so a bare fn stored into it is boxed as a constructor
      * argument would be. */
@@ -7933,7 +9054,10 @@ static Expr *elab_set_field(Elab *e, const Form *call, Form *target) {
 
     /* Move-at-set for rc-managed payloads, mirroring the DS2 scan
      * in elab_make_struct. */
-    if (value->kind == EX_VAR && value->as.var.binding) {
+    /* rc-global-read-moves-out-of-the-global: an rc global or borrow is
+     * cloned below instead, and keeps its count. */
+    bool rc_view_value = elab_rc_shared_view_var(value);
+    if (value->kind == EX_VAR && value->as.var.binding && !rc_view_value) {
         TypeKind vk = value->type.kind;
         if (vk == TY_RC || vk == TY_WEAK || vk == TY_EXISTS) {
             (void)binding_mark_moved(value->as.var.binding, value->span);
@@ -7953,7 +9077,8 @@ static Expr *elab_set_field(Elab *e, const Form *call, Form *target) {
         Expr *inner = value;
         while (inner && inner->kind == EX_ASCRIBE)
             inner = inner->as.ascribe_.inner;
-        if (inner && inner->kind == EX_GET_FIELD && inner->type.kind == TY_RC) {
+        if (inner && ((inner->kind == EX_GET_FIELD && inner->type.kind == TY_RC) ||
+                      rc_view_value)) {
             Expr *clone = expr_new(e->arena, EX_RC_CLONE, value->type, value->span);
             clone->as.rc_clone_.expr = value;
             clone->as.rc_clone_.elide = false;
@@ -7965,6 +9090,7 @@ static Expr *elab_set_field(Elab *e, const Form *call, Form *target) {
      * the interpreter must keep copying its by-value arguments. */
     ((AdtDef *)adt)->field_written = true;
     Expr *out = expr_new(e->arena, EX_SET_FIELD, TYPE_NIL, call->span);
+    out->as.set_field_.mut_cell_write = false;
     out->as.set_field_.receiver = receiver;
     out->as.set_field_.value = value;
     out->as.set_field_.field_idx = fi;
@@ -7993,6 +9119,12 @@ Expr *elab_set(Elab *e, const Form *call) {
         && target->as.list.items[0]->tag == F_SYM
         && target->as.list.items[0]->as.sym->len > 1
         && target->as.list.items[0]->as.sym->name[0] == '.') {
+        /* owned-containers-plan P7: a store into a struct place's optional
+         * struct field frees the payload box it replaces. */
+        if (g_opt_owned_containers) {
+            Form *rw = elab_owned_field_set_rewrite(e, call, target);
+            if (rw) return elab_form(e, rw);
+        }
         return elab_set_field(e, call, target);
     }
 
@@ -8011,7 +9143,9 @@ Expr *elab_set(Elab *e, const Form *call) {
         items[1] = ftarget;
         items[2] = call->as.list.items[2];
         Form *fcall = form_list(e->arena, call->span, items, 3);
-        return elab_set_field(e, fcall, ftarget);
+        Expr *w = elab_set_field(e, fcall, ftarget);
+        if (w && w->kind == EX_SET_FIELD) w->as.set_field_.mut_cell_write = true;
+        return w;
     }
     if (!b) {
         diag_emit(DIAG_ERROR, target->span,
@@ -8071,8 +9205,37 @@ Expr *elab_set(Elab *e, const Form *call) {
         return out;
     }
 
+    /* owned-containers-plan P6: a `set!` of a place (a `^mut` global that
+     * owns the closure it holds) drops the value it overwrites, deferred
+     * while a call through the place runs. */
+    /* owned-containers-plan P7: R2 refuses a use that does not lend a
+     * container place once the place is also reassigned. */
+    /* (a place declared without `^mut` -- ov_container_place_kind -- is
+     * never reassigned: its `set!` gets the base language's error below) */
+    if (g_opt_owned_containers && b->owned_place_kind && b->is_mut && call->as.list.len == 3 &&
+        !(call->as.list.items[2] && call->as.list.items[2]->tag == F_SYM &&
+          call->as.list.items[2]->as.sym &&
+          strcmp(call->as.list.items[2]->as.sym->name, "__ov_place_new") == 0))
+        elab_owned_note_container_set(b, call->span);
+    if (g_opt_owned_containers && b->owned_place_id && b->is_mut) {
+        Form *rw = elab_owned_place_rewrite_set(e, call, b);
+        if (rw) {
+            const Binding *saved = g_ov_place_set_target;
+            g_ov_place_set_target = b;
+            Expr *r = elab_form(e, rw);
+            g_ov_place_set_target = saved;
+            return r;
+        }
+    }
+
     /* Phase 11: Check if target binding has been moved */
-    if (b->is_moved) {
+    /* owned-containers-plan: a `^mut` local moved by the owned-containers
+     * rules (freed with vec-free, or pushed into a `^own` slot) may be given a
+     * new value -- `(vec-free open) (set! open (fresh))` -- which makes it
+     * live again once the value is elaborated. */
+    bool own_revive = b->is_moved && b->own_moved && b->is_mut &&
+                      g_opt_owned_containers;
+    if (b->is_moved && !own_revive) {
         diag_emit_with_code(DIAG_ERROR, target->span, TUR_E0005_USE_AFTER_MOVE,
                             "use-after-move: cannot set! '%s' because it was moved",
                             b->name->name);
@@ -8135,8 +9298,43 @@ Expr *elab_set(Elab *e, const Form *call) {
      * may consume the target itself, as `(set! acc (step acc))` does. */
     bool lin_consumed_before = b->is_linear_consumed;
     UsageState usage_before_set = b->usage_state;
+    bool moved_before_set = b->is_moved;
+    /* set-bang-open-constructor-refused: the binding's type is the value's
+     * expected type, as an annotated `let`'s is its initializer's, so a
+     * constructor whose type arguments only the destination decides --
+     * `None`, `(vec-new)` -- takes them from it. */
+    Type *set_prev_expected = e->expected_type;
+    if (b->type.kind == TY_ADT || b->type.kind == TY_APP) e->expected_type = &b->type;
+    /* owned-containers-plan P7: a deep sum place pushed under its own new
+     * value is not moved by that (elab_owned_place_self_move) -- here too,
+     * where no rewrite runs (the interpreter). */
+    const Binding *saved_self = g_ov_place_self_value;
+    const Binding *saved_target = g_ov_place_set_target;
+    if (g_opt_owned_containers && b->owned_place_id) {
+        g_ov_place_self_value = b;
+        /* The interpreter skips the rewrite, so the place is the target of
+         * its own plain `set!`: a by-value rebuild of it there is lent, as
+         * the compiled rewrite lends it (elab_owned_global_struct_lent). */
+        if (g_interpret_mode) g_ov_place_set_target = b;
+    }
     Expr *value = elab_form(e, value_form);
+    g_ov_place_self_value = saved_self;
+    g_ov_place_set_target = saved_target;
+    e->expected_type = set_prev_expected;
     if (!value) return NULL;
+    if (own_revive) {
+        b->is_moved = false;
+        b->owned_maybe_moved = false;
+    }
+    /* owned-containers-plan P6, R1: what a place is given must be an owner. */
+    if (g_opt_owned_containers && b->owned_place_id &&
+        !elab_owned_check_place_value(b, value))
+        return NULL;
+    /* owned-containers-plan P7, R1: a `^mut` global no place frees, which
+     * keeps what it is given and leaks what it lets go of. */
+    if (g_opt_owned_containers && !b->owned_place_id && b->is_global &&
+        !elab_owned_check_leaky_set_value(b, value))
+        return NULL;
     /* ilp32-tvar-float-payload-truncated: an unascribed TVar word stored into
      * a cell is the `ptr<void>` the read used to be typed. */
     if (!type_is_tvar_word(&b->type))
@@ -8174,9 +9372,20 @@ Expr *elab_set(Elab *e, const Form *call) {
                 conv->as.poly_to_fat_.inner = value;
                 conv->as.poly_to_fat_.sink_fn_type = bt;
                 value = conv;
+                /* owned-containers-plan P6: stored into a place, a consumed
+                 * parameter's box owns the closure it wraps, so the place's
+                 * drop frees both (R1 above made the value an owner). */
+                if (g_opt_owned_containers && b->owned_place_id)
+                    elab_owned_box_takes_env(value);
             }
         }
     }
+    /* open-container-local-passed-before-push, at a `set!`: `(set! out
+     * (vec-of 7 8))` into a `^mut out (vec-new)` whose own push comes later
+     * stores a `(Vec int)` into a `(Vec A)`.  The stored value grounds the
+     * local, as a parameter of concrete type does. */
+    if (!type_eq(value->type, b->type))
+        (void)elab_ground_open_poly_local(e, b, &value->type);
     if (!type_eq(value->type, b->type)) {
         diag_emit(DIAG_ERROR, value->span,
                   "set!: value type %s does not match binding type %s",
@@ -8217,10 +9426,21 @@ Expr *elab_set(Elab *e, const Form *call) {
         }
     }
 
-    /* Phase 11: Move tracking - if value is a CK_MOVE binding reference, poison it */
-    if (value->kind == EX_VAR && type_is_move(value->as.var.binding->type)) {
+    /* Phase 11: Move tracking - if value is a CK_MOVE binding reference, poison it.
+     * rc-global-read-moves-out-of-the-global: not an rc global or borrow --
+     * a target that releases takes a count of its own (elab_set_rc_release). */
+    if (value->kind == EX_VAR && type_is_move(value->as.var.binding->type) &&
+        !elab_rc_shared_view_var(value)) {
         binding_mark_moved(value->as.var.binding, value->span);
     }
+
+    /* A global its own new value consumed -- `(set! g (Link f g))`, `(set! g
+     * (step g))` -- holds that value once the store runs, as a local's `set!`
+     * starts it over; it stayed moved, so the next read was TUR-E0005
+     * (global-of-move-only-type-passed-by-value-moves-it). */
+    if (b->is_global && b->is_moved && !moved_before_set && !b->is_linear &&
+        !(value->kind == EX_VAR && value->as.var.binding == b))
+        b->is_moved = false;
 
     /* linear-values-without-a-binding-are-not-checked (3): an assignment
      * gives the cell a value nobody has consumed yet.  The checker used to
@@ -8406,10 +9626,25 @@ static Expr *elab_while_inner(Elab *e, const Form *call, WhileLinear *wl) {
         bool leaves = elab_tail_leaves(body);
         for (uint32_t i = 0; !leaves && i < n_loop_bindings; i++) {
             Binding *lb = loop_bindings[i];
-            if (!lb->scope_drop_inst || loop_moved_before[i]) continue;
+            /* closure-returning-affine-capture-drops-it-twice: so is a
+             * call-once closure (one whose body consumes a captured ^affine
+             * or ^unique value, typed CK_UNIQUE by elab_fn) called in the
+             * body -- each iteration's call hands the capture out again. */
+            bool once_fn = lb->is_unique && lb->type.kind == TY_FN;
+            if ((!lb->scope_drop_inst && !lb->own_moved && !once_fn) ||
+                loop_moved_before[i])
+                continue;
             if (!elab_path_consumed(lb, loop_moved_before[i], lb->is_moved,
                                     loop_usage_before[i], lb->usage_state))
                 continue;
+            if (once_fn)
+                diag_emit_with_code(DIAG_ERROR, call->span, TUR_E0201_UNIQUE_COPY,
+                                    "'%s' consumes a value it captured, so it may be "
+                                    "called at most once -- it is called inside this "
+                                    "loop's body, and a second iteration would call it "
+                                    "again; call it before or after the loop",
+                                    lb->name->name);
+            else
             diag_emit_with_code(DIAG_ERROR, call->span, TUR_E0005_USE_AFTER_MOVE,
                                 "use-after-move: '%s' is moved inside this loop's body, "
                                 "so a second iteration would use it after the move -- "
@@ -8699,7 +9934,12 @@ Expr *elab_tailcall(Elab *e, const Form *call) {
                             "`^tailcall (f x)`");
         return NULL;
     }
+    /* owned-containers-plan P6: a call through a place under `^tailcall`
+     * cannot be counted (elab_owned_place_rewrite_call). */
+    const Form *saved_tail = g_ov_place_tail_form;
+    g_ov_place_tail_form = call->as.list.items[1];
     Expr *inner = elab_form(e, call->as.list.items[1]);
+    g_ov_place_tail_form = saved_tail;
     if (!inner) return NULL;
 
     Expr *target = inner;
@@ -8752,8 +9992,10 @@ Expr *elab_return(Elab *e, const Form *call) {
         e->expected_type = saved_expected;
         if (!value) return NULL;
 
-        /* Phase 11: returning a move-only binding transfers ownership. */
-        if (value->kind == EX_VAR && type_is_move(value->as.var.binding->type)) {
+        /* Phase 11: returning a move-only binding transfers ownership (an rc
+         * global or borrow is cloned instead, below). */
+        if (value->kind == EX_VAR && type_is_move(value->as.var.binding->type) &&
+            !elab_rc_shared_view_var(value)) {
             binding_mark_moved(value->as.var.binding, value->span);
         }
         /* byvalue-recursive-shared-copies-leak: a result is owned by the
@@ -8888,8 +10130,28 @@ static void return_owes_drop(Elab *e, Expr *ret, Binding *b, Expr *drop_call) {
     ret->as.return_.n_moved = m + 1;
 }
 
+/* return-in-let-init-skips-earlier-drops: `ret` runs `drop_call` before it
+ * leaves (owed_drops), for an owner whose scope drop is not pending yet. */
+void elab_return_owe(Elab *e, Expr *ret, Expr *drop_call) {
+    if (!ret || ret->kind != EX_RETURN || !drop_call) return;
+    uint32_t n = ret->as.return_.n_owed;
+    for (uint32_t i = 0; i < n; i++)
+        if (ret->as.return_.owed_drops[i] == drop_call) return;
+    Expr **owed = (Expr **)arena_alloc(e->arena, (n + 1) * sizeof(Expr *));
+    if (n) memcpy(owed, ret->as.return_.owed_drops, n * sizeof(Expr *));
+    owed[n] = drop_call;
+    ret->as.return_.owed_drops = owed;
+    ret->as.return_.n_owed = n + 1;
+}
+
 void elab_returns_release(Elab *e, uint32_t log_start, Binding *b, Span span) {
-    for (uint32_t i = log_start; i < e->n_ret_log; i++) {
+    elab_returns_release_upto(e, log_start, e->n_ret_log, b, span);
+}
+
+/* elab_returns_release over the returns logged in [log_start, log_end). */
+void elab_returns_release_upto(Elab *e, uint32_t log_start, uint32_t log_end, Binding *b,
+                               Span span) {
+    for (uint32_t i = log_start; i < log_end && i < e->n_ret_log; i++) {
         Expr *ret = e->ret_log[i];
         if (!binding_in(ret->as.return_.owned, ret->as.return_.n_owned, b)) continue;
         /* Handed on by the value, or already released here by a join. */
@@ -9002,33 +10264,57 @@ Expr *elab_question(Elab *e, const Form *call) {
      * layout of the old pointer-carried Result (`struct { int tag; int64_t
      * payload; } *`), so a typed value failed their `ptr<void>` argument check
      * and `?` could not be used on the type error-handling-guide documents it
-     * for.  The match is plain Turmeric, so it runs under --interpret too. */
+     * for.  The match is plain Turmeric, so it runs under --interpret too.
+     *
+     * (match e (Ok __qv) __qv (Err __qe) (return (Err __qe))), or
+     * (match e (Some __qv) __qv (None) (return (None))).  The `return` arm is
+     * TY_NEVER and joins with the other.  A `match` arm that binds the
+     * payload is also what the owned pass reads as handing it out
+     * (owned-question-payload-leaks): an `if` over `ok-val` of a `let`-bound
+     * copy left the payload to nobody. */
     {
         const char *kind = question_operand_sum(e, inner);
         if (kind) {
             bool is_res = strcmp(kind, "Result") == 0;
-            /* (if (err? q) (return (Err (err-val q))) (ok-val q)), or
-             * (if (none? q) (return (None)) (unwrap q)): a branch that
-             * `return`s joins with any other, which a `match` arm does not. */
             #define QSYM(n) form_sym(e->arena, span, intern_cstr(e->st, (n)))
-            #define QCALL1(f, a) question_call1(e, span, (f), (a))
-            Form *test_f = QCALL1(QSYM(is_res ? "err?" : "none?"), q_sym_f);
-            Form *fail_val;
+            char v_name[32], e_name[32];
+            snprintf(v_name, sizeof v_name, "__qv_%u", e->next_gensym_id++);
+            snprintf(e_name, sizeof e_name, "__qe_%u", e->next_gensym_id++);
+            Form *qv = QSYM(v_name);
+            Form *ok_pat = question_call1(e, span, QSYM(is_res ? "Ok" : "Some"), qv);
+            Form *fail_pat, *fail_val;
             if (is_res) {
-                fail_val = QCALL1(QSYM("Err"), QCALL1(QSYM("err-val"), q_sym_f));
+                Form *qe = QSYM(e_name);
+                fail_pat = question_call1(e, span, QSYM("Err"), qe);
+                fail_val = question_call1(e, span, QSYM("Err"), qe);
             } else {
                 Form *_n[1] = { QSYM("None") };
-                fail_val = form_list(e->arena, span, _n, 1);
+                fail_pat = form_list(e->arena, span, _n, 1);
+                Form *_n2[1] = { QSYM("None") };
+                fail_val = form_list(e->arena, span, _n2, 1);
             }
-            Form *ret_f = QCALL1(form_sym(e->arena, span, e->sym_return), fail_val);
-            Form *ok_f = QCALL1(QSYM(is_res ? "ok-val" : "unwrap"), q_sym_f);
-            Form *if_i[4] = { form_sym(e->arena, span, e->sym_if), test_f, ret_f, ok_f };
-            Form *if_f2 = form_list(e->arena, span, if_i, 4);
-            #undef QCALL1
+            Form *ret_f = question_call1(e, span, form_sym(e->arena, span, e->sym_return),
+                                         fail_val);
+            Form *mi[6] = { form_sym(e->arena, span, e->sym_match), inner, ok_pat, qv,
+                            fail_pat, ret_f };
             #undef QSYM
-            Form *bv_items[2] = { q_sym_f, inner };
-            Form *bv = form_vec(e->arena, span, bv_items, 2);
-            Form *li[3] = { form_sym(e->arena, span, e->sym_let), bv, if_f2 };
+            (void)q_sym_f;
+            return elab_form(e, form_list(e->arena, span, mi, 6));
+        }
+        /* Any other compound operand -- an `if`, a `match`, a `let`, a call of a
+         * local lambda -- has a type only once it is elaborated, so bind it
+         * first: (let [__q_N inner] (? __q_N)).  The inner `?` reads the
+         * local's type, so a typed Result/Option takes the `match` above and
+         * the old pointer-carried Result still reaches the helpers below; the
+         * operand is elaborated once either way.  Before, such an operand
+         * always went to the helpers, whose `ptr<void>` check refused a typed
+         * value (TUR-E0001 on `(? (if c (f) (g)))`). */
+        if (inner->tag == F_LIST) {
+            Form *qi[2] = { form_sym(e->arena, span, e->sym_question), q_sym_f };
+            Form *bv[2] = { q_sym_f, inner };
+            Form *li[3] = { form_sym(e->arena, span, e->sym_let),
+                            form_vec(e->arena, span, bv, 2),
+                            form_list(e->arena, span, qi, 2) };
             return elab_form(e, form_list(e->arena, span, li, 3));
         }
     }
@@ -9105,8 +10391,12 @@ static Expr *elab_set_deref(Elab *e, const Form *call, const Form *deref_form) {
     Expr *value = elab_form(e, call->as.list.items[2]);
     if (!value) return NULL;
 
-    /* Type-check: value must match the inner type */
-    Type inner_type = type_from_kind(ref->type.as.ref_borrow.target);
+    /* Type-check: value must match the inner type -- the borrow's full
+     * target when it recorded one: a `&mut (Vec int)` targets a type
+     * application, whose bare kind no value's type equals. */
+    Type inner_type = ref->type.as.ref_borrow.target_full
+                          ? *ref->type.as.ref_borrow.target_full
+                          : type_from_kind(ref->type.as.ref_borrow.target);
     if (!type_eq(value->type, inner_type)) {
         diag_emit(DIAG_ERROR, value->span,
                   "set! type mismatch: cannot assign %s through &mut %s borrow",
@@ -9316,19 +10606,22 @@ Expr *elab_gen(Elab *e, const Form *call) {
     free(caps);
     def->n_captures = n_caps;
 
-    /* The state struct holds a COPY of every captured variable.  A scalar
-     * `^mut` is already a shared cell by now (elab_let_mut_to_cell), so only
-     * a captured `^mut` of another type reaches here; assigning it would
-     * change the generator's copy and nothing else, so it is refused. */
+    /* The state struct holds a COPY of every captured variable.  A `^mut`
+     * of a type cell_elem_type_ok accepts -- a number, a container, a plain
+     * struct or sum -- is already a shared cell by now (elab_let_mut_to_cell),
+     * so only a captured `^mut` of another type (one holding a closure, an
+     * rc, a ref) reaches here; assigning it would change the generator's copy
+     * and nothing else, so it is refused. */
     for (uint32_t ci = 0; ci < n_caps; ci++) {
         const Binding *cb = def->captures[ci];
         if (cb && cb->is_mut && gen_sets_binding(body_expr, cb)) {
             diag_emit(DIAG_ERROR, call->span,
                       "gen body assigns the captured ^mut variable '%s' of type %s: "
                       "a generator keeps its own copy of what it captures, so the "
-                      "assignment would never reach the variable (only a scalar "
-                      "^mut is shared with a gen; hold the state in a struct or "
-                      "vector the gen mutates through)",
+                      "assignment would never reach the variable (a ^mut number, "
+                      "container, or plain struct or sum is shared with a gen; "
+                      "one holding a closure, an rc or a ref is not -- hold the "
+                      "state in a struct or vector the gen mutates through)",
                       cb->name ? cb->name->name : "?", type_name(cb->type));
             return NULL;
         }

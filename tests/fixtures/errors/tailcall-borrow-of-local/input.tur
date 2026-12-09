@@ -1,0 +1,12 @@
+;; tail-call-borrow-of-local: `^tailcall` on a self call that passes a borrow
+;; of its own local cannot loop (the backedge ends the local first), so it is
+;; refused with the reason.
+(defn walk [n : int acc : (& int)] : int
+  (if (= n 0)
+    @acc
+    (let [m (+ @acc 1)]
+      ^tailcall (walk (- n 1) (& m)))))
+(defn main [] : int
+  (let [z 0]
+    (println (walk 10 (& z))))
+  0)

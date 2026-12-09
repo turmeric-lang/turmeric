@@ -1,0 +1,40 @@
+;; owned-containers-plan P7: a struct element's `(Option (Vec int))` field
+;; is the container's, so a read of it is a borrow.  A binder of the
+;; field's container used after a `vec-set!` replaced the element, an
+;; element bound with `let` and read after one, and a binder pushed into a
+;; Vec that owns its elements are refused (TUR-E0720): each would read or
+;; keep memory the container frees.
+(defstruct Row [n : int xs : (Option (Vec int))])
+
+(defn rsum [r : Row] : int
+  (match (.xs r)
+    (Some ys) (vec-len ys)
+    (None)    0))
+
+(defn read-after-set [] : int
+  (let [v (vec-new)]
+    (vec-push! v (Row 1 (Some (vec-of 1 2))))
+    (match (.xs (vec-get v 0))
+      (Some ys) (do (vec-set! v 0 (Row 9 (None))) (vec-len ys))
+      (None)    0)))
+
+(defn elem-after-set [] : int
+  (let [v (vec-new)]
+    (vec-push! v (Row 1 (Some (vec-of 1 2))))
+    (let [r (vec-get v 0)]
+      (vec-set! v 0 (Row 2 (None)))
+      (rsum r))))
+
+(defn pushed [keep : (Vec (Vec int))] : int
+  (let [v (vec-new)]
+    (vec-push! v (Row 1 (Some (vec-of 1 2))))
+    (match (.xs (vec-get v 0))
+      (Some ys) (do (vec-push! keep ys) 1)
+      (None)    0)))
+
+(defn main [] : int
+  (let [k (vec-new)]
+    (println (read-after-set))
+    (println (elem-after-set))
+    (println (pushed k))
+    0))

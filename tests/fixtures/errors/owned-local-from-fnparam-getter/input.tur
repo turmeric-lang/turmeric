@@ -1,0 +1,12 @@
+;; owned-containers P5: 'via' returns what its function parameter returns, which may
+;; be a global's (a getter is handed in); a local of its result pushed into a
+;; container would free the global's container (a use-after-free).
+(def ^mut gv (:: (vec-of 1 2) (Vec int)))
+(defn getgv [] : (Vec int) gv)
+(defn via [f : (fn [] (Vec int))] : (Vec int) (f))
+(defn main [] : int
+  (let [out (vec-new)]
+    (let [r (via getgv)] (vec-push! out r))
+    (println (vec-len out)))
+  (println (vec-len gv))
+  0)

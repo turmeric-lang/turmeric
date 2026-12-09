@@ -1,0 +1,23 @@
+;; owned-containers P7: a generic that forwards its function parameter to
+;; `vmap` lends on the same condition.  A function that returns a container
+;; the element holds would leave two holders of it, so the call is refused.
+
+(defstruct Item [id : int tags : (Vec int)])
+
+(defn vmap [A B] [^borrow v : (Vec A) f : (fn [^borrow A] B)] : (Vec B)
+  (let [out    (vec-new)
+        ^mut i 0]
+    (while (< i (vec-len v))
+      (vec-push! out (f (vec-get v i)))
+      (set! i (+ i 1)))
+    out))
+
+(defn vmap2 [A B] [^borrow v : (Vec A) f : (fn [^borrow A] B)] : (Vec B)
+  (vmap v f))
+
+(defn main [] : int
+  (let [items (vec-new)]
+    (vec-push! items (Item 1 (vec-of 1 2)))
+    (let [ts (vmap2 items (fn [^borrow it : Item] : (Vec int) (.tags it)))]
+      (println (vec-len ts))))
+  0)

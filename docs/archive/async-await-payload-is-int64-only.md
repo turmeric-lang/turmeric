@@ -40,6 +40,11 @@ classifier rather than the compiler. `--seam await` reports 0 bug classes;
 the by-value struct payload is still the honest reject (direction 4 stays
 open only in the sense that it rejects loudly rather than boxing).
 
+**Since 2026-12-06** direction 4 is done: a by-value aggregate (a struct, an
+`(Option int)` monomorph) rides the slot in a box the spawn's wrapper makes,
+and the await is typed at it
+([await-of-spawn-returning-option-segfaults](await-of-spawn-returning-option-segfaults.md)).
+
 **Severity: high.** The future slot is int64-wide and `tur_await_future` returns
 `int64_t`, so `(await fut)` is bound as an `int64_t` local whatever the `async`
 thunk declared. A `float`-returning thunk yields the **IEEE-754 bit pattern

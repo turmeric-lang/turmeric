@@ -1,0 +1,87 @@
+;; fn-param-boxed-into-returned-holder-kept (a lambda written at a sum
+;; factory call): `mk` re-packs its closure parameter into the sum it
+;; returns and keeps it nowhere else.  The caller hands the lambda's env to
+;; mk's box once the call returns (__tur_polybox_adopt), so whoever frees the
+;; sum's closure -- here a match scrutinee or a sum local only matched by arms
+;; that only invoke what they bind -- frees the lambda too.  Each shape runs
+;; 50 times with a capturing lambda, so an env kept per call shows up in the
+;; leak check.
+;;
+;; - scrut / scrut-n / local / gen: one closure field, through an `if` tail,
+;;   a let-bound local, and a generic defdata.
+;; - two: two lambdas, one per field -- each env goes to the box holding it.
+;; - twoq: the lambda lands in a different constructor per path.
+;; - kept: a function returns the sum; its caller's scrutinee frees it.
+
+(defdata Box (B (fn [int] int)) (E))
+(defdata Two (P (fn [int] int) (fn [int] int)) (Q (fn [int] int)) (Z))
+(defdata GBox [A] (GB (fn [A] A)) (GE))
+
+(defn mk [f : (fn [int] int)] : Box (B f))
+
+(defn mk-n [f : (fn [int] int) n : int] : Box
+  (if (> n 0) (B f) (E)))
+
+(defn mk-g [f : (fn [int] int)] : (GBox int) (GB f))
+
+(defn mk2 [f : (fn [int] int) g : (fn [int] int)] : Two (P f g))
+
+(defn mkq [f : (fn [int] int) c : bool] : Two
+  (if c (Q f) (P f (fn [x : int] : int x))))
+
+(defn keep-it [k : int] : Box (mk (fn [x : int] : int (* x k))))
+
+(defn scrut [k : int] : int
+  (match (mk (fn [x : int] : int (+ x k)))
+    (B h) (h 1)
+    (E)   0))
+
+(defn scrut-n [k : int] : int
+  (match (mk-n (fn [x : int] : int (+ x k)) 1)
+    (B h) (h 2)
+    (E)   0))
+
+(defn local [k : int] : int
+  (let [o (mk (fn [x : int] : int (+ x k)))]
+    (match o
+      (B h) (h 3)
+      (E)   0)))
+
+(defn gen-box [k : int] : int
+  (match (mk-g (fn [x : int] : int (+ x k)))
+    (GB h) (h 4)
+    (GE)   0))
+
+(defn two [k : int] : int
+  (match (mk2 (fn [x : int] : int (+ x k)) (fn [x : int] : int (- x k)))
+    (P a b) (+ (a 5) (b 6))
+    (Q a)   (a 0)
+    (Z)     0))
+
+(defn twoq [k : int c : bool] : int
+  (match (mkq (fn [x : int] : int (+ x k)) c)
+    (P a b) (+ (a 5) (b 6))
+    (Q a)   (a 7)
+    (Z)     0))
+
+(defn kept [k : int] : int
+  (match (keep-it k)
+    (B h) (h 10)
+    (E)   0))
+
+(defn step [i : int] : int
+  (+ (scrut i) (scrut-n i) (local i) (gen-box i) (two i)
+     (twoq i true) (twoq i false) (kept i)))
+
+(defn sum-to [i : int a : int] : int
+  (if (< i 50)
+    (sum-to (+ i 1) (+ a (step i)))
+    a))
+
+(defn main [] : int
+  (println (scrut 1))
+  (println (two 2))
+  (println (twoq 3 false))
+  (println (kept 4))
+  (println (sum-to 0 0))
+  0)

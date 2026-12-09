@@ -28,9 +28,14 @@ void emit_set_stmt(EmitCtx *ctx, Buf *body, const Expr *e) {
      * owns a refcounted value there is an old reference to release. */
     /* G4b: a write to a `^thread-local` goes through its setter. */
     if (e->as.set_.target && e->as.set_.target->is_thread_local) {
+        /* The setter's parameter has the slot's C type; a function value
+         * held in an int64_t local crosses into a `void *` slot, as the
+         * initializer's return does (emit_module.c). */
+        char *bv = emit_store_int_ptr_bridge(ctx, type_c_name(e->as.set_.target->type),
+                                             v, e->as.set_.value);
         indent_buf(body, ctx->indent);
-        buf_printf(body, "__tur_tl_set_%s(%s);\n", bn, v);
-        free(bn); free(v);
+        buf_printf(body, "__tur_tl_set_%s(%s);\n", bn, bv ? bv : v);
+        free(bv); free(bn); free(v);
         return;
     }
     if (e->as.set_.target && e->as.set_.target->is_atomic) {
@@ -68,6 +73,25 @@ void emit_set_stmt(EmitCtx *ctx, Buf *body, const Expr *e) {
         snprintf(deref, n, "(*%s)", bn);
         free(bn);
         bn = deref;
+    }
+
+    /* mut-glued-sum-local-set-leaks: a `^mut` local of a sum whose payload
+     * is a boxed struct, every store of it fresh (emit_let_value registered
+     * it): free the box it holds once the new value is in a temp -- the
+     * value may still read the old one -- then store. */
+    {
+        Type vt;
+        if (e->as.set_.target && emit_vsp_set_frees(e->as.set_.target, &vt)) {
+            const char *tcn = type_c_name(emit_resolve_type(ctx, vt));
+            char *tmp = fresh_tmp(ctx);
+            indent_buf(body, ctx->indent);
+            buf_printf(body, "%s %s = %s;\n", tcn, tmp, v);
+            emit_vsp_set_free_payload(ctx, body, bn, vt);
+            indent_buf(body, ctx->indent);
+            buf_printf(body, "%s = %s;\n", bn, tmp);
+            free(tmp); free(bn); free(v);
+            return;
+        }
     }
 
     /* set-bang-rc-release: release the value being overwritten.  Only when the
@@ -198,7 +222,13 @@ void emit_set_deref_stmt(EmitCtx *ctx, Buf *body, const Expr *e) {
  * accesses the field through the rc-block's value pointer. */
 void emit_set_field_stmt(EmitCtx *ctx, Buf *body, const Expr *e) {
     uint32_t fi = e->as.set_field_.field_idx;
+    /* thread-local-struct-field-set-not-an-lvalue: a `^thread-local`
+     * receiver is written through this thread's slot, `(*__tur_tl_ref_g())`,
+     * not the by-value read `__tur_tl_get_g()` (as a borrow's operand is). */
+    bool saved_tl = ctx->tl_lvalue;
+    ctx->tl_lvalue = true;
     char *rv = emit_value(ctx, body, e->as.set_field_.receiver);
+    ctx->tl_lvalue = saved_tl;
     char *vv = emit_value(ctx, body, e->as.set_field_.value);
 
     /* CONV-S1 seam 4: a lowered record-ADT receiver -- write the field through
@@ -214,6 +244,7 @@ void emit_set_field_stmt(EmitCtx *ctx, Buf *body, const Expr *e) {
         const CtorDef *ctor = e->as.set_field_.adt_ctor;
         char *mp = adt_field_member_path(adt, ctor, fi);
         Buf lhs; buf_init(&lhs);
+        bool free_old_box = false;
         Type recv_rty = emit_resolve_type(ctx, e->as.set_field_.receiver->type);
         const char *recv_cn = type_c_name(recv_rty);
         bool recv_is_ptr = recv_cn && strchr(recv_cn, '*') != NULL;
@@ -223,6 +254,48 @@ void emit_set_field_stmt(EmitCtx *ctx, Buf *body, const Expr *e) {
                        madt, rv, mp);
             free(madt);
         } else if (type_is_heap_adt(recv_rty)) {
+            /* heap-generic-field-set-of-wide-value-not-boxed: a parametric
+             * `:heap` record's type-parameter field instantiated at a wide
+             * by-value aggregate is stored as an int64 heap box (the
+             * constructor's wide_box), so a write boxes the value as the
+             * constructor does -- `(set! (.v c) (P 5 6))` on a `(Cell P)`
+             * assigned the aggregate straight into the word, which is not C.
+             * The box it replaces is freed only for a `^mut` cell's own
+             * write (mut_cell_write): every read of the cell's alias copies
+             * the value out of the box, so nothing else holds it.  Any other
+             * receiver keeps its old box (a leak, never a dangling word). */
+            {
+                AdtDef *hdef = NULL;
+                Type hargs[16];
+                uint8_t hn = 0;
+                const CtorField *hf = &ctor->fields[fi];
+                if (hf->full_type && type_extract_adt_app(&recv_rty, &hdef, hargs, &hn) &&
+                    hdef && hn > 0) {
+                    Type fres = substitute_adt_app_type_owned(hf->full_type, hdef, hargs);
+                    if (adt_field_is_wide_box(hdef, &fres)) {
+                        const char *bcn = type_c_name(emit_resolve_type(ctx, fres));
+                        char *box = fresh_tmp(ctx);
+                        indent_buf(body, ctx->indent);
+                        buf_printf(body, "%s *%s = (%s *)malloc(sizeof(%s));\n",
+                                   bcn, box, bcn, bcn);
+                        indent_buf(body, ctx->indent);
+                        buf_printf(body, "if (!%s) { fprintf(stderr, \"tur: oom\\n\"); abort(); }\n", box);
+                        indent_buf(body, ctx->indent);
+                        buf_printf(body, "*%s = (%s);\n", box, vv);
+                        indent_buf(body, ctx->indent);
+                        buf_printf(body, "TUR_REGION_NOTE_WORDS(%s, sizeof(*%s));\n", box, box);
+                        free(vv);
+                        Buf vb; buf_init(&vb);
+                        buf_printf(&vb, "(int64_t)(intptr_t)%s", box);
+                        buf_putc(&vb, '\0');
+                        vv = strdup(vb.data);
+                        buf_free(&vb);
+                        free(box);
+                        free_old_box = e->as.set_field_.mut_cell_write;
+                    }
+                    free_struct_app_type(fres);
+                }
+            }
             if (recv_is_ptr)
                 buf_printf(&lhs, "(%s)->%s", rv, mp);
             else if (!recv_cn || strcmp(recv_cn, "int64_t") == 0) {
@@ -339,11 +412,22 @@ void emit_set_field_stmt(EmitCtx *ctx, Buf *body, const Expr *e) {
         const Type *sft = ctor->fields[fi].full_type;
         bool boxed_fn_field = afk == TY_FN && sft && sft->kind == TY_FN &&
                               sft->as.fn.boxed && !sft->as.fn.cfnptr;
+        char *old_box = NULL;
+        if (free_old_box) {
+            old_box = fresh_tmp(ctx);
+            indent_buf(body, ctx->indent);
+            buf_printf(body, "void *%s = (void *)(intptr_t)(%s);\n", old_box, lhs.data);
+        }
         indent_buf(body, ctx->indent);
         if (boxed_fn_field)
             buf_printf(body, "%s = (int64_t)(intptr_t)(%s);\n", lhs.data, vv);
         else
             buf_printf(body, "%s = %s;\n", lhs.data, vv);
+        if (old_box) {
+            indent_buf(body, ctx->indent);
+            buf_printf(body, "free(%s);\n", old_box);
+            free(old_box);
+        }
         /* region-lock-hardening: the receiver is a heap box or an outer
          * aggregate; either can outlive the bracket the store runs in. */
         {
@@ -1585,7 +1669,14 @@ void emit_stmt(EmitCtx *ctx, Buf *body, const Expr *e) {
                  * for the whole fixture when it appears.  __auto_type stays as
                  * the last resort for the shapes that do not record a return
                  * ctype, matching the panic-signal hoist next door. */
-                buf_printf(body, "%s %s = (%s);\n",
+                /* return-of-fn-value-calls-the-tail-lambda: a closure a
+                 * `let` bound is the int64 carrier, and a fn-valued
+                 * function returns `void *` -- spelled through intptr_t, as
+                 * a store into a fat slot is (-Wint-conversion otherwise). */
+                bool vp = ctx->current_fn_ret_ctype &&
+                          strcmp(ctx->current_fn_ret_ctype, "void *") == 0;
+                buf_printf(body, vp ? "%s %s = (void *)(intptr_t)(%s);\n"
+                                    : "%s %s = (%s);\n",
                            ctx->current_fn_ret_ctype ? ctx->current_fn_ret_ctype
                                                      : "__auto_type",
                            rv, val);
@@ -1600,7 +1691,11 @@ void emit_stmt(EmitCtx *ctx, Buf *body, const Expr *e) {
             /* Locals a branch join left for this `return` to release. */
             for (uint32_t od = 0; od < e->as.return_.n_owed; od++)
                 emit_stmt(ctx, body, e->as.return_.owed_drops[od]);
-            if (ctx->n_any_scope_drops > 0) emit_any_scope_drops(ctx, body);
+            if (ctx->n_any_scope_drops > 0) {
+                emit_ret_word_bind(ctx, body, &val);
+                emit_any_scope_drops(ctx, body);
+                ctx->cur_ret_word = NULL;
+            }
             indent_buf(body, ctx->indent);
             if (val) {
                 buf_printf(body, "return %s;\n", val);

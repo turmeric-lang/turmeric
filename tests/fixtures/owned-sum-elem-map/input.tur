@@ -1,0 +1,68 @@
+;; A persistent Map of a sum of containers stores each node as its value
+;; word; under --enable=owned-containers hamt.c counts the versions holding
+;; each node and walks and frees it -- its containers, and a deep sum's
+;; nodes below it -- with the last one: an overwrite, a dissoc, a merge, a
+;; version dropped, a global replaced by set!.  A read lends the node.
+;;
+;; Leak-checked: flag off, every node, Vec and version leaks.
+(defdata T (Lf) (Nd (Vec int) T))
+(defdata S (A (Vec int)) (B))
+
+(def ^mut gm : (Map int T) (map-new))
+
+(defn tsum [t : T] : int
+  (match t
+    (Nd xs r) (+ (vec-len xs) (tsum r))
+    (Lf) 0))
+
+(defn ssum [s : S] : int
+  (match s
+    (A xs) (vec-len xs)
+    (B) 0))
+
+(defn versions [] : int
+  (let [m : (Map int S) (map-new)
+        m1 (map-assoc m 1 (A (vec-of 1 2)))
+        m2 (map-assoc m1 1 (B))
+        m3 (map-assoc m2 2 (A (vec-of 3)))
+        m4 (map-dissoc m3 2)]
+    (+ (ssum (map-get m1 1))
+       (+ (ssum (map-get m3 2)) (+ (map-count m3) (map-count m4))))))
+
+(defn deep [] : int
+  (let [m : (Map int T) (map-new)
+        m1 (map-assoc m 1 (Nd (vec-of 1 2) (Nd (vec-of 3) (Lf))))
+        m2 (map-assoc m1 1 (Lf))]
+    (+ (tsum (map-get m1 1)) (map-count m2))))
+
+(defn merged [] : int
+  (let [a : (Map int S) (map-new)
+        a1 (map-assoc a 1 (A (vec-of 1)))
+        b : (Map int S) (map-new)
+        b1 (map-assoc b 1 (A (vec-of 2 3)))
+        b2 (map-assoc b1 2 (B))
+        c (map-merge a1 b2)]
+    (+ (match (map-get c 1)
+         (A xs) (vec-len xs)
+         (B) 0)
+       (map-count c))))
+
+(defn put! [k : int t : T] : nil
+  (set! gm (map-assoc gm k t)))
+
+(defn global-map [] : int
+  (do (put! 1 (Nd (vec-of 1 2) (Lf)))
+      (put! 1 (Nd (vec-of 3) (Nd (vec-of 4) (Lf))))
+      (put! 2 (Lf))
+      (set! gm (map-dissoc gm 2))
+      (+ (tsum (map-get gm 1)) (map-count gm))))
+
+(defn main [] : int
+  (let [^mut i 0]
+    (while (< i 3)
+      (do (println (versions))
+          (println (deep))
+          (println (merged))
+          (println (global-map))
+          (set! i (+ i 1)))))
+  0)

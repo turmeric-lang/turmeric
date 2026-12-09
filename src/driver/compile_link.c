@@ -412,6 +412,7 @@ int cmd_link_main(int argc, char **argv) {
             out = argv[++i];
         } else if (strcmp(argv[i], "--shared") == 0) {
             shared = true;
+            g_build_shared_lib = true;
         } else if (strcmp(argv[i], "--link-flags") == 0 && i + 1 < argc) {
             link_flags = argv[++i];
         } else if (argv[i][0] != '-') {

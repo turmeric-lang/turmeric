@@ -1,0 +1,23 @@
+;; multishot-owned-local-dropped-once-per-run: the shape TUR-E0500 points to.
+;; Bound after the perform, each run of a `^multishot` continuation makes and
+;; frees its own value -- a struct with a `ref` field, an `rc` -- and a
+;; one-shot handler may still hold one across the perform.  Leak-checked.
+
+(defeffect Choose [] : int)
+(defstruct Hold [n : int r : ref<int>])
+
+(defn after [] : int
+  (let [v (perform (Choose))
+        h (Hold 1 (ref 100))
+        r (rc/of 1000)]
+    (+ (.n h) (+ v (+ @(.r h) @r)))))
+
+(defn across [] : int
+  (let [h (Hold 1 (ref 100))
+        v (perform (Choose))]
+    (+ (.n h) (+ v @(.r h)))))
+
+(defn main [] : int
+  (println (handle (after) (Choose [] ^multishot k) (+ (* 10000 (resume k 10)) (resume k 20))))  ; 11110000+1121
+  (println (handle (across) (Choose [] k) (resume k 10)))                                          ; 111
+  0)

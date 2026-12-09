@@ -1,0 +1,2 @@
+match: the scrutinee is an int, but the arms are patterns of Option
+TUR-E0001

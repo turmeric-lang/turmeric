@@ -1,0 +1,10 @@
+;; owned-containers P5: a local bound to a call of a lambda that returns the
+;; container it captures (which its scope also drops) is not its owner.
+(defn main [] : int
+  (let [out (vec-new)
+        v   (vec-of 1 2)
+        f   (fn [] : (Vec int) v)]
+    (let [r (f)] (vec-push! out r))
+    (println (vec-len out))
+    (println (vec-len v)))
+  0)

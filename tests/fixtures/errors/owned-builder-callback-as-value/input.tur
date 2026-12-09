@@ -1,0 +1,11 @@
+;; owned-containers P5: a function that pushes what its builder parameter returns
+;; is checked where it is called by name; through a value its calls cannot be.
+(defn mk-row [n : int] : (Vec int) (vec-of n n n))
+(defn build [mk : (fn [int] (Vec int)) n : int] : int
+  (let [out (vec-new)]
+    (vec-push! out (mk n))
+    (vec-len out)))
+(defn main [] : int
+  (let [bb build]
+    (println (bb mk-row 3)))
+  0)

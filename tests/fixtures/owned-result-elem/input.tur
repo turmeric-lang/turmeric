@@ -1,0 +1,96 @@
+;; owned-containers-plan P7: a Vec, MutableMap or Map of a by-value sum
+;; holding containers -- `(Result (Vec int) cstr)`, and one with a closure
+;; arm -- owns its elements: a push moves a fresh value in, a replace frees
+;; the old element's containers (and closures), a take hands them to the
+;; caller, and the container's drop frees the rest.
+(defn rl [r : (Result (Vec int) cstr)] : int (match r (Ok v) (vec-len v) (Err e) -1))
+(defn rb [r : (Result (Vec int) (Vec int))] : int
+  (match r (Ok v) (vec-len v) (Err e) (- 0 (vec-len e))))
+(defn rc2 [r : (Result (Vec int) (fn [int] int))] : int (match r (Ok v) (vec-len v) (Err g) (g 10)))
+(defn mk [n : int] : (Result (Vec int) cstr) (if (> n 0) (ok (vec-of n n)) (err "neg")))
+(defn firstr [w : (Vec (Result (Vec int) cstr))] : (Result (Vec int) cstr) (vec-get w 0))
+(defn put [w : (Vec (Result (Vec int) cstr)) r : (Result (Vec int) cstr)] : int
+  (do (vec-push! w r) 0))
+(def ^mut g : (Vec (Result (Vec int) cstr)) (vec-new))
+(def ^mut gm : (MutableMap int (Result (Vec int) cstr)) (mutmap-new))
+(defn pushes [] : int
+  (let [w : (Vec (Result (Vec int) cstr)) (vec-new)
+        r (mk 3)
+        v (vec-of 1 2 3 4)]
+    (vec-push! w r)
+    (vec-push! w (mk 2))
+    (vec-push! w (ok v))
+    (vec-push! w (mk -1))
+    (vec-set! w 1 (ok (vec-of 9)))
+    (let [t (vec-pop! w)] (println (rl t)))
+    (println (rl (firstr w)))
+    (println (rl (vec-replace! w 0 (err "q"))))
+    (+ (rl (vec-get w 0)) (rl (vec-get w 1)) (rl (vec-get w 2)) (vec-len w))))
+(defn takes [] : int
+  (let [w : (Vec (Result (Vec int) cstr)) (vec-new)
+        w2 : (Vec (Result (Vec int) cstr)) (vec-new)]
+    (vec-push! w (ok (vec-of 1 2 3)))
+    (vec-push! w (ok (vec-of 1)))
+    (println (rl (vec-pop! w)))
+    (vec-push! w2 (vec-pop! w))
+    (put w2 (mk 4))
+    (put w2 (ok (vec-of 1)))
+    (+ (rl (vec-get w2 0)) (rl (vec-get w2 1)) (rl (vec-get w2 2)))))
+(defn mmap [] : int
+  (let [m : (MutableMap int (Result (Vec int) cstr)) (mutmap-new)]
+    (mutmap-set! m 1 1 (ok (vec-of 1 2 3)))
+    (mutmap-set! m 2 2 (err "y"))
+    (mutmap-set! m 1 1 (ok (vec-of 4)))
+    (mutmap-set! m 3 3 (mk 6))
+    (let [t (mutmap-take! m 3 3)] (println (rl t)))
+    (+ (rl (mutmap-get m 1 1)) (rl (mutmap-get m 2 2)))))
+(defn pmap [] : int
+  (let [m  : (Map int (Result (Vec int) cstr)) (map-new)
+        m2 (map-assoc m 1 (mk 4))
+        m3 (map-assoc m2 2 (err "z"))
+        m4 (map-assoc m3 1 (ok (vec-of 7)))]
+    (+ (rl (map-get m3 1)) (rl (map-get m3 2)) (rl (map-get m4 1)))))
+(defn places [] : int
+  (vec-push! g (mk 5))
+  (vec-push! g (ok (vec-of 1)))
+  (set! g (vec-new))
+  (vec-push! g (mk 2))
+  (mutmap-set! gm 1 1 (mk 3))
+  (mutmap-set! gm 1 1 (mk 5))
+  (let [r (rl (mutmap-get gm 1 1))]
+    (set! gm (mutmap-new))
+    (mutmap-set! gm 3 3 (ok (vec-of 1)))
+    (+ r (rl (vec-get g 0)) (rl (mutmap-get gm 3 3)))))
+(defn both [] : int
+  (let [w : (Vec (Result (Vec int) (Vec int))) (vec-new)]
+    (vec-push! w (ok (vec-of 1 2)))
+    (vec-push! w (err (vec-of 1 2 3)))
+    (vec-set! w 0 (err (vec-of 5)))
+    (+ (rb (vec-get w 0)) (rb (vec-get w 1)))))
+(defn clos [] : int
+  (let [w : (Vec (Result (Vec int) (fn [int] int))) (vec-new)]
+    (vec-push! w (ok (vec-of 1 2)))
+    (vec-push! w (err (fn [x : int] : int (+ x 5))))
+    (vec-set! w 0 (err (fn [x : int] : int (* x 2))))
+    (vec-set! w 1 (ok (vec-of 1 2 3)))
+    (+ (rc2 (vec-get w 0)) (rc2 (vec-get w 1)))))
+(defn loops [n : int] : int
+  (let [w      : (Vec (Result (Vec int) cstr)) (vec-new)
+        ^mut i 0]
+    (while {i < n} (vec-push! w (mk {i - 2})) (set! i {i + 1}))
+    (let [^mut s 0
+          ^mut j 0]
+      (while {j < (vec-len w)}
+        (set! s {s + (match (vec-get w j) (Ok v) (vec-len v) (Err e) 0)})
+        (set! j {j + 1}))
+      s)))
+(defn main [] : int
+  (println (pushes))
+  (println (takes))
+  (println (mmap))
+  (println (pmap))
+  (println (places))
+  (println (both))
+  (println (clos))
+  (println (loops 6))
+  0)

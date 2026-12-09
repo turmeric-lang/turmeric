@@ -1,0 +1,48 @@
+;; owned-containers-plan P7: a container of a defdata whose constructors hold
+;; a container and a closure owns them, so a read of an element is a borrow.
+;; A closure binder of a read kept past the global's reassignment, a closure
+;; binder or container binder pushed into another owner, an element read
+;; pushed into another container, and a global's closure moved into an
+;; element are refused (TUR-E0720 / TUR-E0719): each would call or keep a
+;; value the container frees.
+(defdata M (Both (Vec int) (fn [int] int)) (No))
+
+(defn inc1 [x : int] : int (+ x 1))
+
+(defn mk [k : int] : M
+  (Both (vec-of 1 2 k) (fn [x : int] : int (+ x k))))
+
+(def ^mut gv : (Vec M) (vec-new))
+(def ^mut gw : (Vec M) (vec-new))
+(def ^mut gx : (Vec (Vec int)) (vec-new))
+(def ^mut gf : (fn [int] int) inc1)
+
+(defn kept-past-set [] : int
+  (vec-push! gv (mk 1))
+  (let [h (match (vec-get gv 0) (Both xs f) f (No) inc1)]
+    (set! gv (vec-new))
+    (h 1)))
+
+(defn closure-binder-pushed [] : nil
+  (match (vec-get gv 0)
+    (Both xs f) (vec-push! gw (Both (vec-of 1) f))
+    (No)        nil))
+
+(defn container-binder-pushed [] : nil
+  (match (vec-get gv 0)
+    (Both xs f) (vec-push! gx xs)
+    (No)        nil))
+
+(defn read-pushed [] : nil
+  (vec-push! gw (vec-get gv 0)))
+
+(defn global-closure-moved [] : nil
+  (vec-push! gv (Both (vec-of 1) gf)))
+
+(defn main [] : int
+  (println (kept-past-set))
+  (closure-binder-pushed)
+  (container-binder-pushed)
+  (read-pushed)
+  (global-closure-moved)
+  0)

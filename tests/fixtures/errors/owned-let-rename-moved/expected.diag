@@ -1,0 +1,2 @@
+TUR-E0005
+use-after-move: binding 'ys' is a `let` alias of 'xs', which was moved

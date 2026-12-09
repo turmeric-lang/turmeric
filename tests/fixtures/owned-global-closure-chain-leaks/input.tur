@@ -1,0 +1,63 @@
+;; owned-containers-plan P7: a global of a recursive sum of closures --
+;; `(defdata Ch (Link (fn [int] int) Ch) (End))` -- is no place.  A `set!` of
+;; it frees nothing (the nodes and closures the old value lets go of leak,
+;; never freed twice), but R1 still holds at the value: its closures are
+;; fresh, locals or parameters moved in, or a global's that nothing frees;
+;; its nodes are fresh, a builder's result, locals moved in, or the global's
+;; own -- kept whole under a push, or a part of it on its own (a pop).
+;; It used to be TUR-E0722.  (Not leak-checked: it leaks by design.)
+
+(defdata Ch (Link (fn [int] int) Ch) (End))
+
+(def ^mut g : Ch (End))
+
+(defn sum-ch [^borrow c : Ch x : int] : int
+  (match c
+    (Link f t) (+ (f x) (sum-ch t x))
+    (End)      0))
+
+(defn mk [k : int] : Ch
+  (Link (fn [x : int] : int (+ x k))
+        (Link (fn [x : int] : int (* x k)) (End))))
+
+;; A closure parameter pushed under the global: consumed.
+(defn push [f : (fn [int] int)] : nil
+  (set! g (Link f g)))
+
+;; A node parameter stored whole: consumed.
+(defn put [c : Ch] : nil
+  (set! g c))
+
+(defn pop [] : nil
+  (match g
+    (Link f t) (set! g t)
+    (End)      nil))
+
+(defn main [] : int
+  (set! g (mk 2))
+  (println (sum-ch g 5))                         ;; 7 + 10 = 17
+  (set! g (mk 3))
+  (println (sum-ch g 5))                         ;; 8 + 15 = 23
+  ;; a local moved in
+  (let [c (mk 4)]
+    (set! g c))
+  (println (sum-ch g 5))                         ;; 9 + 20 = 29
+  ;; a lambda local moved in
+  (let [h (fn [x : int] : int (+ x 100))]
+    (set! g (Link h (End))))
+  (println (sum-ch g 5))                         ;; 105
+  ;; pushes and a pop
+  (push (fn [x : int] : int (+ x 7)))
+  (push (fn [x : int] : int (* x 2)))
+  (println (sum-ch g 5))                         ;; 10 + 12 + 105 = 127
+  (pop)
+  (println (sum-ch g 5))                         ;; 117
+  (match g
+    (Link f t) (set! g (Link f (Link f t)))
+    (End)      nil)
+  (println (sum-ch g 5))                         ;; 12 + 12 + 105 = 129
+  (put (mk 1))
+  (println (sum-ch g 5))                         ;; 6 + 5 = 11
+  (set! g (if (> (sum-ch g 1) 0) (mk 5) (End)))
+  (println (sum-ch g 1))                         ;; 6 + 5 = 11
+  0)

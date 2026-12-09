@@ -1,0 +1,10 @@
+;;; A generator keeps its own copy of a captured `^mut` that holds a closure
+;;; (only a number, a container, or a plain struct or sum is shared through a
+;;; cell), so assigning one inside the body would change the copy and nothing
+;;; else: refused.
+(defstruct H [f : (fn [int] int)])
+(defn main [] : int
+  (let [^mut h (H (fn [x : int] : int (+ x 1)))
+        g (gen [] (set! h (H (fn [x : int] : int (+ x 2)))) (yield 1))]
+    (println (gen-unwrap (gen-next g))))
+  0)

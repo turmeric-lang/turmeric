@@ -1,0 +1,151 @@
+;;; owned-deep-sum-mut-local-handed-out -- a `^mut` deep-sum local whose
+;;; `set!`s free what they replace is handed out -- as the let's value or by
+;;; an early `return`, from inside a loop -- and its function stays a fresh
+;;; source; handed out on one arm only, the other arms walk it out there.
+;;; Run under ASan's leak check.
+;; owned-containers-plan P5 (round 113)
+(defdata L (Nil) (Cons (Vec int) L))
+(defdata T (Leaf) (Node T (Vec int) T))
+
+(defn mk [n : int] : L
+  (if (= n 0) (Nil) (Cons (vec-of n) (mk (- n 1)))))
+
+(defn sum [^borrow l : L] : int
+  (match l
+    (Nil) 0
+    (Cons v r) (+ (vec-get v 0) (sum r))))
+
+(defn app [a : L b : L] : L
+  (match a
+    (Nil) b
+    (Cons v r) (Cons v (app r b))))
+
+(defn tl [l : L] : L
+  (match l
+    (Cons v r) r
+    (Nil) (Nil)))
+
+(defn ins [t : T k : int] : T
+  (match t
+    (Leaf) (Node (Leaf) (vec-of k) (Leaf))
+    (Node l v r) (if (< k (vec-get v 0)) (Node (ins l k) v r) (Node l v (ins r k)))))
+
+(defn tsum [^borrow t : T] : int
+  (match t
+    (Leaf) 0
+    (Node l v r) (+ (tsum l) (+ (vec-get v 0) (tsum r)))))
+
+;; pushed in a loop, handed out as the value
+(defn pushed [n : int] : L
+  (let [^mut acc (Nil)
+        ^mut i   0]
+    (while (< i n)
+      (do (set! acc (Cons (vec-of i) acc))
+          (set! i (+ i 1))))
+    acc))
+
+;; ...or by an early return from the loop
+(defn pushed-early [n : int] : L
+  (let [^mut acc (Nil)
+        ^mut i   0]
+    (while (< i n)
+      (do (set! acc (Cons (vec-of i) acc))
+          (when (= i 5) (return acc))
+          (set! i (+ i 1))))
+    acc))
+
+;; reset with a fresh value, then handed out
+(defn renewed [n : int] : L
+  (let [^mut acc (mk 2)]
+    (set! acc (mk n))
+    acc))
+
+;; popped, then handed out
+(defn popped [n : int] : L
+  (let [^mut acc (mk n)]
+    (set! acc (tl acc))
+    acc))
+
+;; popped in a loop that returns it early
+(defn popped-early [n : int] : L
+  (let [^mut acc (mk n)
+        ^mut i   0]
+    (while (< i 5)
+      (do (when (= i 2) (return acc))
+          (set! acc (tl acc))
+          (set! i (+ i 1))))
+    acc))
+
+;; rebuilt by calls that take it, then read
+(defn rebuilt [] : int
+  (let [^mut acc (mk 2)]
+    (set! acc (app (mk 1) acc))
+    (set! acc (tl acc))
+    (sum acc)))
+
+;; a nested let reads a part of it after the last set!, then handed out
+(defn viewed-after [n : int] : L
+  (let [^mut acc (mk n)]
+    (set! acc (Cons (vec-of 7) acc))
+    (let [r (tl acc)]
+      (println (sum r)))
+    acc))
+
+;; a tree reset by rebuild calls
+(defn tree [n : int] : T
+  (let [^mut t (ins (Leaf) 5)]
+    (set! t (ins (ins (Leaf) 7) n))
+    (set! t (ins t 1))
+    t))
+
+;; a tree built in a loop that returns it early
+(defn tree-early [n : int] : T
+  (let [^mut t (Leaf)
+        ^mut i 0]
+    (while (< i 10)
+      (do (set! t (ins t (* i 3)))
+          (when (= i n) (return t))
+          (set! i (+ i 1))))
+    t))
+
+;; handed out on one arm of the value only: the others walk it out there
+(defn on-arm [n : int d : bool] : L
+  (let [^mut acc (mk n)]
+    (set! acc (tl acc))
+    (if d acc (Nil))))
+
+;; ...after a loop that may return it early
+(defn pushed-on-arm [n : int d : bool] : L
+  (let [^mut acc (Nil)
+        ^mut i   0]
+    (while (< i n)
+      (do (set! acc (Cons (vec-of i) acc))
+          (when (= i 7) (return acc))
+          (set! i (+ i 1))))
+    (if d acc (Nil))))
+
+;; ...in a constructor on one clause, reset on another that hands out a
+;; second local
+(defn by-cond [n : int d : int] : L
+  (let [^mut acc (mk n)
+        u        (mk 1)]
+    (set! acc (tl acc))
+    (cond (= d 0) (Cons (vec-of 1) acc)
+          (= d 1) (do (set! acc (mk 2)) u)
+          :else (Nil))))
+
+(defn main [] : int
+  (println (sum (pushed 3)))
+  (println (+ (sum (pushed-early 3)) (sum (pushed-early 9))))
+  (println (sum (renewed 3)))
+  (println (sum (popped 3)))
+  (println (+ (sum (popped-early 4)) (sum (popped-early 9))))
+  (println (rebuilt))
+  (println (sum (viewed-after 2)))
+  (println (tsum (tree 4)))
+  (println (+ (tsum (tree-early 3)) (tsum (tree-early 20))))
+  (println (+ (sum (on-arm 3 true)) (sum (on-arm 3 false))))
+  (println (+ (+ (sum (pushed-on-arm 3 true)) (sum (pushed-on-arm 3 false)))
+              (+ (sum (pushed-on-arm 9 true)) (sum (pushed-on-arm 9 false)))))
+  (println (+ (+ (sum (by-cond 3 0)) (sum (by-cond 3 1))) (sum (by-cond 3 2))))
+  0)

@@ -104,6 +104,69 @@ On both engines a borrow is a reference to the place: a write through
 `&mut (.x p)` reaches `p` (the interpreter used to borrow a copy --
 [turi-borrow-is-a-copy](https://github.com/turmeric-lang/turmeric/blob/main/docs/archive/turi-borrow-is-a-copy.md), resolved 2026-10-22).
 
+A record reached through a borrow is read and written field by field
+([borrow-deref-field-write-lost](https://github.com/turmeric-lang/turmeric/blob/main/docs/archive/borrow-deref-field-write-lost.md),
+resolved 2026-12-06):
+
+- `(.f b)` and `(. b f)` on `b : &T` or `&mut T` read through the borrow, the
+  same as `(.f @b)`.
+- `(set! (.f a) v)` and `(set! (.f @a) v)` on `a : &mut T` write the caller's
+  value, at any depth (`(set! (.x (.inn o)) v)`). The same write through a
+  `&T` is refused: "cannot write through an immutable borrow".
+- A borrow passed straight to a call ends when the call returns, unless the
+  call's result could hold it (a borrow, a function, a type variable). Two
+  `(bump! &mut a)` in one body are fine; borrows within one call are still
+  checked against each other, so `(f &mut a &a)` is refused.
+
+```turmeric
+(defstruct Acc [n : int hits : int])
+
+(defn bump! [a : &mut Acc] : int
+  (do (set! (.hits a) (+ (.hits a) 1))
+      (.hits a)))
+
+(defn main [] : int
+  (let [^mut a (Acc 7 0)]
+    (bump! &mut a)
+    (println (bump! &mut a))   ; 2
+    (println (.hits a))        ; 2
+    0))
+```
+
+A borrow parameter is handed on the same way
+([mut-borrow-param-handed-on-refused](https://github.com/turmeric-lang/turmeric/blob/main/docs/archive/mut-borrow-param-handed-on-refused.md),
+resolved 2026-12-06):
+
+- A `&mut T` passed to a `&T` parameter is reborrowed as `&T` for the call
+  (Rust's `&*r`).
+- A `&mut T` parameter passed to a borrow slot is lent for the call, not
+  moved, so `(bump! r)` twice in one body is fine. The same borrow in two
+  slots of one call, one of them `&mut`, is refused: "cannot borrow `r` as
+  mutable while it is already borrowed".
+- `(& x)` of a local whose container element type is not pinned yet
+  (`^mut ns (vec-new)`) takes the parameter's type, as a by-value argument
+  does.
+
+```turmeric
+(defn rd [a : &Acc] : int (.hits a))
+
+(defn go [r : &mut Acc] : int
+  (do (bump! r)
+      (bump! r)
+      (rd r)))     ; the &mut is reborrowed as &
+
+(defn two [a : &mut Acc b : &Acc] : int (.hits b))
+(defn bad [r : &mut Acc] : int
+  (two r r))       ; error: cannot borrow `r` as mutable while it is already borrowed
+```
+
+A by-value recursive local lent through `&` to a walker that keeps nothing it
+reads through the borrow is freed at the end of its scope, as one lent by
+value is
+([borrowed-recursive-local-never-dropped](https://github.com/turmeric-lang/turmeric/blob/main/docs/archive/borrowed-recursive-local-never-dropped.md)).
+A walker that keeps `@e` -- in a global, in a `let` copy -- leaves the local
+unfreed instead.
+
 ## Move Tracking
 
 A value of a linear type (annotated `^linear`, or `ref<T>` under

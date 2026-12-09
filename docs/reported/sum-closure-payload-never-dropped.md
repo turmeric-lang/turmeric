@@ -1,5 +1,42 @@
 # A capturing closure held in a by-value Option/Result local is released only in its simplest shapes
 
+**Narrowed 2026-12-05 (argument):** a fresh sum of closures handed straight
+to a call that only reads it, `(tag (mk 3))` or `(tag (B (fn ..)))`, is
+dropped after the call, as `(let [t (mk 3)] (tag t))` already was. Each such
+argument of a statically dispatched call with a scalar result is bound to a
+temp of its own (`elab_call_bind_csum_args`, `src/compiler/elab_call.c`), and
+the temp's `let` asks the callee whether it keeps the payload, so a callee
+that keeps it leaves it alone. Only where the order of evaluation stays (every
+argument before the last one bound is bound too or names no call), and not
+for a tail or self call. 24 B per call before, 0 now; fixture
+`sum-closure-payload-arg-to-reader-freed` (leak-checked: a `^borrow` reader,
+a by-value one, a constructor written there, a second argument, 50 turns).
+
+**Narrowed 2026-12-06:** a `(Result int (fn [int] int))` built by the
+constructor functions, `(if c (ok n) (err (fn ..)))`, is dropped too: a
+wrapper call over a plain payload (`(ok n)`) read as not fresh in
+`sum_tail_builds_fresh_closure`, where the constructor itself, `(Ok n)`, was
+fine. A match binder that cannot hold the closure -- a `cstr`, or a stdlib
+container of plain values, read by `vec-len` -- is no escape of it any more
+(`scp_type_holds_no_closure`), so `(Result (Vec int) (fn [int] int))` drops
+its closure as well (its container is the owned pass's:
+[mixed-container-closure-sum-local-partly-leaks](mixed-container-closure-sum-local-partly-leaks.md)).
+Fixture `result-closure-local-dropped` (leak-checked; 96 B before, 0 now).
+
+**Narrowed 2026-12-05:** a non-generic `defdata` of closures, `(On (fn [int]
+int)) (Off)`, is dropped as an Option is (the drop walk read only type
+applications, so `(let [o (On (fn ...))] ...)` leaked), and so is a sum built
+over a closure local of the same `let`, `(let [f (fn ...) o (Some f)] ...)`,
+when no other binding or the body lets `f` out. A constructor matched in place,
+`(match (On (fn ...)) ...)`, is bound to a hidden `let` as a call's sum is
+(`elab_hoist_closure_sum_scrutinee`), and a named function as the payload,
+`(On inc1)`, has its `{ shim, fn }` box freed the same way
+(`sum_payload_fn_box`; 24 B per construction before). The caller's side -- a
+sum a function returns -- is
+[returned-sum-closure-payload-never-dropped](../archive/returned-sum-closure-payload-never-dropped.md),
+resolved the same day; `tests/fixtures/sum-closure-payload-fresh-call-dropped`
+pins all three.
+
 **Narrowed 2026-11-07: item 4's non-scalar-result half.** A closure whose
 glue releases a Drop-instance capture is dropped with a `cstr` (or any
 non-scalar) result too, when nothing its body can return was reached from a

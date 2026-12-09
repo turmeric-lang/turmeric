@@ -1,0 +1,55 @@
+;; owned-containers-plan P5: a deep sum local built over containers and
+;; nodes that are locals of its own `let` -- each bound fresh, moved in once
+;; and otherwise only lent -- owns them, so its scope drop frees them.  A
+;; call that builds the sum over what it is handed takes a local the same
+;; way, and an owning Vec takes such a call's value (the local moves).
+(defdata Ex (Num int) (Sum (Vec Ex)))
+
+(defn sum-of [xs : (Vec Ex)] : Ex (Sum xs))
+
+(defn sum-via [xs : (Vec Ex)] : Ex (sum-of xs))
+
+(defn eval [^borrow e : Ex] : int
+  (match e
+    (Num n) n
+    (Sum xs) (let [^mut s 0
+                   ^mut i 0]
+               (while (< i (vec-len xs))
+                 (set! s (+ s (eval (vec-get xs i))))
+                 (set! i (+ i 1)))
+               s)))
+
+;; The constructor over a local, the local read after it.
+(defn by-ctor [k : int] : int
+  (let [a (Num k)
+        v (vec-of a (Num 2))
+        t (Sum v)]
+    (+ (eval t) (vec-len v))))
+
+;; A call that builds the sum over a local, directly and through a wrapper.
+(defn by-call [k : int] : int
+  (let [v (vec-of (Num k))
+        t (sum-of v)
+        w (vec-of (Num 1) (Num k))
+        u (sum-via w)]
+    (+ (eval t) (eval u))))
+
+(defn loop-sum [n : int] : int
+  (let [^mut s 0
+        ^mut i 0]
+    (while (< i n)
+      (set! s (+ s (by-ctor i) (by-call i)))
+      (set! i (+ i 1)))
+    s))
+
+(defn main [] : int
+  (println (by-ctor 5))
+  (println (by-call 5))
+  (println (loop-sum 40))
+  ;; Pushed into a Vec that owns its nodes: the local moves with it.
+  (let [trees (vec-new)
+        v (vec-of (Num 7) (Num 8))]
+    (vec-push! trees (sum-of v))
+    (vec-push! trees (sum-via (vec-of (Num 1))))
+    (println (+ (eval (vec-get trees 0)) (eval (vec-get trees 1)))))
+  0)

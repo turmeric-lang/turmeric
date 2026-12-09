@@ -1,0 +1,21 @@
+;; thread-local-global-borrow-not-an-lvalue: a borrow of a `^thread-local`
+;; global, or of a field of one, is a pointer to this thread's slot.  It was
+;; emitted as `&` of the getter's value, which C refuses (not an lvalue).
+(defstruct Hub [n : int xs : (Vec int)])
+(def ^mut ^thread-local h : Hub (Hub 1 (vec-new)))
+(def ^mut ^thread-local k : int 7)
+
+(defn peek [p : (& Hub)] : int (+ (. @p n) (vec-len (. @p xs))))
+(defn vlen [v : (& (Vec int))] : int (vec-len @v))
+(defn ival [p : (& int)] : int (+ @p 1))
+
+(defn main [] : int
+  (vec-push! (. h xs) 4)
+  (println (peek (& h)))
+  (println (vlen (& (. h xs))))
+  (println (ival (& k)))
+  (set! k 9)
+  (println (ival (& k)))
+  (set! h (Hub 5 (. h xs)))
+  (println (peek (& h)))
+  0)

@@ -351,6 +351,7 @@ typedef struct Elab {
     const Symbol *sym_deferred_init;
     /* LB1: ^borrow -- non-consuming parameter annotation for linear/affine handles */
     const Symbol *sym_caret_borrow;     /* ^borrow -- borrow (read without consuming) annotation */
+    const Symbol *sym_caret_own;        /* ^own -- the callee takes ownership (owned-containers-plan) */
     const Symbol *sym_caret_fat;        /* ^fat -- fat-closure-consuming parameter (A#1) */
     const Symbol *sym_caret_extends;    /* ^extends -- effect hierarchy parent annotation (ET4) */
     const Symbol *sym_caret_capability; /* ^capability -- coarse capability effect tag (stdlib-effect-rows) */
@@ -647,6 +648,13 @@ typedef struct Elab {
     uint32_t n_handled_effects;
     uint32_t cap_handled_effects;
     uint32_t fn_body_depth;
+    /* closure-returning-affine-capture-drops-it-twice: the one Form a
+     * call-once closure (a fn value typed CK_UNIQUE / CK_LINEAR because its
+     * body consumes a capture) may be elaborated as right now -- a `let`
+     * init, the operand of `async` / `thread-spawn` / `catch-unwind`, a call
+     * head, or the argument of a `^unique` / `^linear` parameter.  Anywhere
+     * else the value would reach a holder that may call it twice. */
+    const struct Form *once_fn_ok_form;
     const Symbol *current_fn_name;  /* Phase R6: track current function name for linting */
     /* typeclass-method-resolution-ignores-the-class: the constraint vector of
      * the defn whose BODY is currently being elaborated (not the callee's).
@@ -758,6 +766,19 @@ typedef struct Elab {
      * elaborator clears it for nested sub-calls so it applies only to the
      * outermost call of the ascribed expression. */
     Type *expected_type;
+    /* named-let-unannotated-binding-typed-int: the types elab_named_let read
+     * off a loop's initial values, one slot per loop parameter (NULL where the
+     * author wrote a type or the value's type is open).  Consumed -- and
+     * cleared -- at entry by the first elab_fn_impl it reaches, the loop's own
+     * lambda, which types an unannotated parameter from its slot. */
+    const Type *const *nl_param_types;
+    uint32_t           nl_n_param_types;
+    uint32_t           nl_init_counter;   /* names its placeholder locals */
+    /* The loop's result type, from the expected type at the named let (a
+     * typed defn body, a typed `let` binder, `(:: ... T)`): consumed by
+     * elab_letrec's placeholder so the loop's self call is typed by it, not
+     * the int carrier. */
+    const Type        *nl_ret_type;
     /* associated-type-unusable-nullary-and-generic (half 1): the last concrete
      * projection a type expression reduced -- `(Inner W)` to `int` -- so a
      * return-directed method whose result IS that associated type (`(empty []
@@ -1042,6 +1063,24 @@ typedef struct Elab {
      * lists. */
     struct AdtLendPendingMove *adt_lend_pending_moves;
     struct AdtLendPendingLet  *adt_lend_pending_lets;
+    /* owned-containers P7: scope drops that took a lend to a callee not
+     * inferred yet (a cycle's forward reference), checked once every body
+     * is (elab_owned_resolve_tentative_lends).  Arena memory. */
+    void *owned_tent_pending;
+    /* ...functions whose owned facts wait on a callee's
+     * (elab_owned_reinfer_forward), and R2 lends to such a callee checked
+     * once every fact is final (elab_owned_resolve_deferred_reads). */
+    void *owned_reinfer_pending;
+    void *owned_r2_pending;
+    /* ...and R1 moves of such a callee's result into a `^own` slot (a
+     * recursive or forward builder's), taken as owners until then. */
+    void *owned_r1_pending;
+    /* P7: reads of a global place's element held in a `let`, checked
+     * against takes once every callee's facts are final. */
+    void *owned_place_reads;
+    /* P5/P7: calls to check against their callee's owned_held_* facts (a
+     * callback or a global handed beside a container the callee reads). */
+    void *owned_held_calls;
     struct AdtMaskPending     *adt_mask_pending_fns;
     uint64_t          borrow_clock;
     uint64_t         *borrow_loop_marks;
@@ -2043,6 +2082,8 @@ void move_state_restore(Binding **bindings, const bool *states, uint32_t n);
 UsageState *usage_state_capture_current(Binding **bindings, uint32_t n);
 void usage_state_restore(Binding **bindings, const UsageState *states, uint32_t n);
 bool usage_state_is_per_path(const Binding *b);
+bool elab_once_fn_value_ok(Elab *e, const struct Form *f, Type t,
+                           const char *name, Span span);
 bool elab_path_consumed(const Binding *b, bool moved_before, bool moved,
                         UsageState usage_before, UsageState usage);
 Expr *elab_branch_with_scope_drop(Elab *e, Expr *branch, Binding *b, Span span);
@@ -2051,6 +2092,9 @@ Expr *elab_branch_with_scope_drop(Elab *e, Expr *branch, Binding *b, Span span);
  * logged since `log_start` whose path still owned `b` releases it itself:
  * `(drop! b)` for a `ref<T>`, else through `b->scope_drop_inst`. */
 void elab_returns_release(Elab *e, uint32_t log_start, Binding *b, Span span);
+void elab_return_owe(Elab *e, Expr *ret, Expr *drop_call);
+void elab_returns_release_upto(Elab *e, uint32_t log_start, uint32_t log_end, Binding *b,
+                               Span span);
 
 /* The move and usage state of every visible binding across the arms of a
  * `match`.  Arms are alternatives: each is elaborated from the state before
@@ -2264,6 +2308,8 @@ bool elab_expr_is_shared_view(const Expr *x);
 Expr *elab_clone_shared_spine(Elab *e, Expr *v);
 Expr *elab_clone_shared_rc_product(Elab *e, Expr *v, bool *had_shared);
 Expr *elab_own_byval_copy(Elab *e, Expr *v, Binding *local);
+Expr *elab_clone_shared_rc(Elab *e, Expr *v, bool field_left);
+bool elab_rc_shared_view_var(const Expr *x);
 /* cps-coloring-walk-has-no-arm-for-union-inject: hoist a control-bearing
  * operand into a `let` so the node above it sees a variable.  The CPS IR can
  * lower a control op in a let INIT but only delegates the nodes below, and a
@@ -2284,6 +2330,12 @@ bool fnfield_result_can_carry(Type t);
  * `guards_ok` is every condition for the scope-end free except ownership. */
 void elab_fnfield_note_let(Elab *e, Binding *b, const Expr *init,
                            const Expr *scope, bool guards_ok);
+/* The temp a call binds a fresh closure-owning struct argument to, owned as
+ * a `let` of it in `scope` (that `let`) would own it. */
+void elab_fnfield_own_arg_temp(Elab *e, Binding *b, const Expr *init, const Expr *scope);
+/* owned-containers-plan P5: a struct whose containers the flag's argument
+ * hoist frees (elab_owned_hoist_fresh_args). */
+bool elab_owned_struct_owns_containers(const Type *t);
 /* fnfield-owner-struct-copy-outlives-scope: Binding.nonretain_fnfield_param_mask,
  * stamped once the body is elaborated and decided again at the end. */
 void elab_stamp_fnfield_param_mask(Elab *e, Binding *b, Binding **params,
@@ -2295,6 +2347,8 @@ void elab_fnfield_note_moves(Elab *e, const Expr *let);
  * reference; called once the whole program is elaborated. */
 void elab_fnfield_resolve_pending(Elab *e);
 Expr *elab_bind_control_temp(Elab *e, Expr *value, LetBinding *lb);
+/* Is `x` a `let` of elab_bind_control_temp binders alone (an operand hoist)? */
+bool elab_let_is_ctl_hoist(const Expr *x);
 Expr *elab_hoist_control_operands(Elab *e, Expr *node);
 /* union-tagged-union-c-emission: tag a member value flowing into a union slot.
  * The union twin of elab_coerce_to_any; see its comment in elab_call.c for why
@@ -2494,6 +2548,10 @@ typedef struct PendingSpineClone {
     Expr          **slot;      /* the argument's slot in the call node */
     Binding        *fn;        /* the callee */
     uint32_t        param;     /* the callee's parameter index */
+    /* rc-param-handed-back-or-kept-from-a-global: an `rc` shared view, given
+     * a count of its own (EX_RC_CLONE) unless the callee only reads it --
+     * not a spine copy. */
+    bool            rc;
 } PendingSpineClone;
 /* byvalue-recursive-shared-copies-leak: the forward half of clone at the
  * borrow (elab_call.c). */
@@ -2559,6 +2617,116 @@ Expr *elab_tailcall(Elab *e, const Form *call);
  * drop glue that releases such a local at scope exit. */
 struct TypeClassInstance *elab_sole_owner_drop_inst(Elab *e, const Type *t);
 Expr *elab_body_under_scope_drops(Elab *e, Expr *body, Span span);
+/* owned-containers-plan (elab_owned.c), --enable=owned-containers. */
+bool owned_vec_type(const Type *t);
+bool owned_container_type(const Type *t);
+int64_t elab_owned_value_desc(const Type *t);
+Expr *elab_owned_hoist_fresh_args(Elab *e, Expr *call);
+/* owned-containers-plan P5 (self-tail-call-fresh-container-leaks): mark the
+ * fresh container arguments of b's self calls and give their parameters a
+ * drop the self-tail-call loop runs (Binding.owned_tco_mask). */
+void elab_owned_stamp_self_tail_drops(Elab *e, Binding *b, Binding *const *params,
+                                      uint32_t n_params, Expr *body);
+/* named-let-loop-owned-container-leaks: infer the owned facts of a named
+ * let's loop that is only called, and free what it accumulates. */
+void elab_owned_named_loop(Elab *e, Expr *letrec);
+bool elab_owned_view_arg_hoist(Elab *e, Expr *init, struct LetBinding *out);
+bool elab_owned_returns_arg_hoist(Elab *e, Expr *init, struct LetBinding *out);
+bool elab_owned_alias_check_not_moved(const Binding *b, Span use_span, const char *use_desc);
+/* owned-containers: the join of an `if`/`match` some continuing arm of which
+ * moved `b` into an owner, and some did not -- `b` reads as moved after it. */
+void elab_owned_join_moved(Binding *b, bool moved_before, bool moved_on_some_arm);
+bool elab_owned_drop_reads_maybe_moved(const Binding *b);
+bool elab_owned_taken_field_use(const Binding *b, Span use_span);
+Binding *elab_owned_taken_binder_read(Elab *e, const Form *recv, const char *field,
+                                      uint32_t len);
+Expr *elab_owned_hoist_fresh_scrutinee(Elab *e, Expr *m);
+/* returned-sum-closure-payload-never-dropped: a `match` written in place on a
+ * call of a user function returning a by-value sum of closures, bound to a
+ * `let` of its own, whose drop the emitter decides
+ * (let_binding_sum_closure_freeable).  Every build, flag or not. */
+Expr *elab_hoist_closure_sum_scrutinee(Elab *e, Expr *m);
+bool elab_type_is_closure_sum(const Type *t);
+/* How many times `x` names `b`; a lambda capture or an inline-C block counts
+ * as two, so 1 is a single plain read (elab_owned.c). */
+uint32_t elab_binding_mention_count(const Expr *x, const Binding *b);
+Expr *elab_bind_closure_sum_struct_temp(Elab *e, Expr *gf);
+Expr *elab_bind_rc_struct_temp(Elab *e, Expr *gf);
+Expr *elab_hoist_localowned_scrutinee(Elab *e, Expr *m);   /* elab_forms.c */
+Expr *elab_owned_inline_chain_getter(Elab *e, Expr *x);
+Expr *elab_owned_hoist_fresh_field_src(Elab *e, Expr *x);
+bool owned_vec_elem_owns_nothing(const Type *vec_type);
+bool owned_vec_init_is_fresh(const Expr *init);
+void elab_owned_note_explicit_free(Elab *e, const Symbol *macro_name, const Form *call);
+bool elab_owned_check_own_args(Elab *e, Expr *call_expr, const Binding *fn_binding);
+/* owned-containers-plan P5: a lambda may run more than once, so it may not
+ * move what it captures into an owner -- each call would hand over the same
+ * value.  `seq0` is elab_owned_move_seq() before its body; reports
+ * TUR-E0719 at each such move. */
+uint32_t elab_owned_move_seq(void);
+void elab_owned_check_capture_moves(Binding *const *captures, uint32_t n_captures,
+                                    uint32_t seq0);
+void elab_owned_note_let_init(Binding *b, const Expr *init);
+/* owned-containers-plan P7: is `b` a deep sum place handed on inside its
+ * own `set!`'s value (pushed under a new node, or lent)?  That stays the
+ * place's -- R1 and R2 allow nothing else -- so it is not a move. */
+bool elab_owned_place_self_move(const Binding *b);
+bool elab_owned_global_struct_lent(const Binding *fb, uint32_t i, const Expr *arg);
+bool elab_owned_def_needs_order(const AdtDef *def);
+void elab_owned_resolve_tentative_lends(Elab *e);
+void elab_owned_param_handoff(Elab *e, Binding *const *params, uint32_t n_params,
+                              Expr **bodyp);
+void elab_owned_reinfer_forward(Elab *e, Binding *b, Binding *const *params,
+                                uint32_t n_params, const Expr *body);
+void elab_owned_resolve_deferred_reads(Elab *e);
+extern const Binding *g_ov_place_self_value;
+/* owned-containers-plan P5: a function value that rebuilds a fresh struct
+ * frees what each rebuild replaced of it; returns the body to store. */
+Expr *elab_owned_fn_value_leftovers(Elab *e, const Binding *fn, Expr *body);
+bool elab_owned_check_reads(Elab *e, Binding *fn, Binding *const *params,
+                            uint32_t n_params, const Expr *body);
+/* ...for the body of a lambda that captures nothing, lifted out of the body
+ * it is written in (so the walk over that body never reaches it). */
+void elab_owned_check_lifted_lambda(Elab *e, Binding *fn, Binding *const *params,
+                                    uint32_t n_params, const Expr *body);
+/* owned-containers-plan P6: a `^mut` global holding a closure is a place. */
+void elab_owned_reset_places(void);
+/* P7: R1 of a `set!` of a `^mut` global no place frees, which leaks what it
+ * replaces. */
+bool elab_owned_check_leaky_set_value(const Binding *b, const Expr *value);
+void elab_owned_note_global_def(Elab *e, Binding *b, const Expr *init,
+                                bool had_forward_refs);
+Form *elab_owned_place_rewrite_call(Elab *e, Form *call);
+const Form *elab_owned_place_skip_set(const Form *f);
+Form *elab_owned_place_rewrite_set(Elab *e, const Form *call, const Binding *b);
+bool elab_owned_check_place_value(const Binding *g, const Expr *value);
+Form *elab_owned_field_set_rewrite(Elab *e, const Form *call, const Form *target);
+bool elab_owned_check_field_value(const Expr *receiver, uint32_t fi, const Expr *value);
+/* owned-containers-plan P6 (the parameter box): the box `a` puts a consumed
+ * `(fn ...)` parameter in, where it is moved, owns the closure it wraps. */
+void elab_owned_box_takes_env(Expr *a);
+/* owned-containers-plan P7: a `set!` of a container place (R2's second
+ * order), and the counted `let` a stdlib macro wrote over one. */
+void elab_owned_note_container_set(Binding *g, Span at);
+Form *elab_owned_place_rewrite_let(Elab *e, Form *let_form);
+Form *elab_owned_place_rewrite_match(Elab *e, Form *m);
+extern const Form *g_ov_place_tail_form;
+extern const Binding *g_ov_place_set_target;
+void owned_vec_infer_masks(Binding *b, Binding *const *params, uint32_t n_params,
+                           const Expr *body);
+Expr *elab_owned_container_scope_drops(Elab *e, LetBinding *binds, uint32_t n_binds,
+                                       const bool *moved_during_init, Expr *body,
+                                       Span span);
+/* P7: the parameters of the defn whose body is being elaborated (a call
+ * forwarding one of them to a lending generic, ov_check_fnres_call; P5: a
+ * builder parameter's result taken for fresh, ov_fnparam_call_fresh). */
+void elab_owned_body_params(Elab *e, const Symbol *fn_name, Binding *const *params,
+                            uint32_t n_params);
+/* P5: check every call of a function that moves what a function parameter
+ * returns into an owner against the function handed in, and refuse a use of
+ * one as a value (ov_note_fnfresh), once every fact is final. */
+void elab_owned_check_fnfresh(Elab *e, Expr *const *items, uint32_t n_items);
+void elab_owned_check_rebuild_owners(Elab *e, Expr *const *items, uint32_t n_items);
 /* owned-drop-parameter-is-never-dropped (elab_fns.c). */
 void elab_owned_params_mark(Elab *e, const Form *call, uint32_t body_start,
                             const Symbol *fn_name,
@@ -2730,6 +2898,13 @@ Binding *make_poly_wrapper(Elab *e, Binding *inner_b, uint8_t inner_arity, Span 
 Binding *make_poly_wrapper_ex(Elab *e, Binding *inner_b, uint8_t inner_arity,
                               uint8_t n_lead_ignore, Span span, bool typed_concrete);
 Binding *poly_arg_fn_binding(Expr *arg);
+/* defn-with-fn-param-as-generic-value: the type of a defn named as a VALUE.
+ * A `(fn ...)` parameter the defn takes as the poly carrier (FA_POLY_FN, kind
+ * ptr<void>) reads as its own fn type (arg_full_types[i]): a call through the
+ * value passes it a fat handle, which the box's wrapper
+ * (ensure_polyarg_wrapper) turns back into the carrier.  Returns *t itself
+ * when no parameter is a carrier. */
+Type elab_fn_value_type(const Type *t);
 /* rank2-argument-genericity-plan: false (TUR-E0001 emitted) when the named
  * function fn_b, passed as `arg` to a `forall_ty` parameter, is not generic
  * where the forall body has a bare bound variable.  See elab_call.c. */
@@ -2912,6 +3087,14 @@ Expr *elab_ascribe(Elab *e, const Form *call);
  * every existing rule accepts or refuses it exactly as it did.  Returns `x`
  * unchanged when it is not a TVar word. */
 Expr *elab_tvar_word_to_slot(Elab *e, Expr *x, TypeKind want);
+/* elab_call.c, open-container-local-passed-before-push: a local bound to a
+ * return-only generic call whose type is still open -- `(vec-new)` as
+ * `(Vec A)` -- takes the concrete type `to` (a parameter's, a stored
+ * value's), with its initializer.  False, changing nothing, otherwise. */
+bool elab_ground_open_poly_local(Elab *e, Binding *vb, const Type *to);
+/* vec-of-bare-nullary-ctor: the parametric sum `cd` open in each of its own
+ * parameters, `(Option A)` with every `A` an open slot (elab_call.c). */
+Type elab_open_app_of_adt(Elab *e, AdtDef *cd, Span sp);
 Expr *elab_pack(Elab *e, const Form *call);
 Expr *elab_open(Elab *e, const Form *call);
 
@@ -3107,5 +3290,11 @@ static inline bool elab_form_ids_implib(const Elab *e, const Form *f) {
 void mark_invoked_passthrough_boxes_stack(Expr *head);
 void mark_sum_wrapped_boxes_stack(Expr *scrutinee, const struct MatchArm *arms,
                                   uint32_t n_arms);
+/* The same for a let-bound sum local `lb` over `init` that is only ever a
+ * match scrutinee whose arms only invoke their binders (in `body` and the
+ * later bindings' inits), or hand one to a later binding that is only
+ * invoked. */
+void mark_sum_local_boxes_stack(Expr *init, const Expr *body, const Binding *lb,
+                                const LetBinding *later, uint32_t n_later);
 
 #endif

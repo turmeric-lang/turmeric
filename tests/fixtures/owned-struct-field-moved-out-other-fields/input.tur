@@ -1,0 +1,71 @@
+;; owned-containers P5: after one container field of a struct local moved
+;; into an owner, the local's other fields are still its own -- a closure
+;; field called, another container read, mutated through a let alias, or
+;; handed out as the function's value -- and its scope drops them as before,
+;; and the moved field only on the paths that did not take it.
+(defstruct H [xs : (Vec int) f : (fn [int] int) n : int])
+(defstruct G [xs : (Vec int) ys : (Vec int) n : int])
+
+(defn mkh [k : int] : H (H (vec-of k) (fn [x : int] : int (+ x k)) k))
+(defn mkg [k : int] : G (G (vec-of k) (vec-of k (+ k 1)) k))
+
+;; A closure field called after the take.
+(defn call-after [c : bool rows : (Vec (Vec int))] : int
+  (let [a (mkh 2)]
+    (when c (vec-push! rows (.xs a)))
+    ((.f a) 10)))
+
+;; Another container field read after the take.
+(defn read-after [c : bool rows : (Vec (Vec int))] : int
+  (let [a (mkg 2)]
+    (when c (vec-push! rows (.xs a)))
+    (+ (vec-len (.ys a)) (vec-get (.ys a) 1))))
+
+;; ...through a let alias that pushes into it.
+(defn alias-after [c : bool rows : (Vec (Vec int))] : int
+  (let [a (mkg 2)]
+    (when c (vec-push! rows (.xs a)))
+    (let [ys (.ys a)]
+      (vec-push! ys 9)
+      (vec-len ys))))
+
+;; ...handed out as the value.
+(defn hand-after [c : bool rows : (Vec (Vec int))] : (Vec int)
+  (let [a (mkg 3)]
+    (when c (vec-push! rows (.xs a)))
+    (let [ys (.ys a)]
+      ys)))
+
+;; The take on one arm of an if with an else, then a let chain.
+(defn if-after [c : bool rows : (Vec (Vec int))] : int
+  (let [a (mkg 2)]
+    (if c (vec-push! rows (.xs a)) (println "kept"))
+    (let [ys (.ys a)
+          k  (vec-len ys)]
+      (+ k (.n a)))))
+
+;; The take on one arm of a match.
+(defn match-after [c : bool rows : (Vec (Vec int))] : int
+  (let [a (mkg 4)]
+    (match c
+      true (vec-push! rows (.xs a))
+      false (println "kept"))
+    (let [ys (.ys a)]
+      (vec-len ys))))
+
+(defn main [] : int
+  (let [rows (:: (vec-new) (Vec (Vec int)))]
+    (println (call-after true rows))
+    (println (call-after false rows))
+    (println (read-after true rows))
+    (println (read-after false rows))
+    (println (alias-after true rows))
+    (println (alias-after false rows))
+    (println (vec-len (hand-after true rows)))
+    (println (vec-len (hand-after false rows)))
+    (println (if-after true rows))
+    (println (if-after false rows))
+    (println (match-after true rows))
+    (println (match-after false rows))
+    (println (vec-len rows)))
+  0)

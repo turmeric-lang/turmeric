@@ -1,6 +1,7 @@
 /* elab_structs.c -- struct/ADT/GADT definitions, pattern matching, and borrow traits. */
 #include "elab_internal.h"
 #include "lang_dialects.h"  /* saffron-lang-plan S5: lang_span_is_dynamic */
+#include "cps.h"            /* cps_visit_children: match_arm_mentions */
 #include <assert.h>   /* structdef-retirement slice 5 DS-B: zero-producer guard */
 
 /* ---- file-local helper forward declarations ---- */
@@ -1655,6 +1656,8 @@ static bool resolve_ctor_field(Elab *e, AdtDef *def, CtorDef *ctor, uint32_t fi,
                 Type *ft = (Type *)arena_alloc(e->arena, sizeof(Type));
                 *ft = tb->type;
                 ctor->fields[fi].full_type = ft;
+            } else {
+                ctor->fields[fi].erased_adt = ad;
             }
             /* drop-glue-shallow-nested-owning-aggregate: a nested by-value
              * aggregate field whose inner def itself `needs_drop_glue` is stored
@@ -3362,6 +3365,82 @@ bool elab_retype_nullary_ctor_arm(Expr *arm, Type joined) {
  * the `if` join's fn-value normalization (elab_fn_join_to_fat).  Arms that are
  * function values of one signature in more than one representation are each
  * converted to the fat box, and the match is typed `boxed`. */
+/* match-catch-all-arm-before-constructor-arms: does `x` read binder `b`?
+ * Conservative -- inline C, or a nested function this walk does not see
+ * into, counts as a read. */
+static bool match_arm_mentions(const Expr *x, const Binding *b);
+typedef struct { const Binding *b; bool hit; } MatchMentionUd;
+static bool match_arm_mentions_visit(const Expr *c, void *ud) {
+    MatchMentionUd *u = (MatchMentionUd *)ud;
+    if (match_arm_mentions(c, u->b)) u->hit = true;
+    return u->hit;
+}
+static bool match_arm_mentions(const Expr *x, const Binding *b) {
+    if (!x) return false;
+    if (x->kind == EX_VAR && x->as.var.binding == b) return true;
+    if (x->kind == EX_CALL && x->as.call_.fn_binding == b) return true;
+    if (x->kind == EX_INLINE_C || x->kind == EX_FN_DEF || x->kind == EX_FN) return true;
+    if (x->kind == EX_CLOSURE) {
+        const struct Closure *c = x->as.closure_.closure;
+        if (!c) return true;
+        for (uint32_t i = 0; i < c->n_captures; i++)
+            if (c->captures[i] == b) return true;
+        return false;
+    }
+    MatchMentionUd u = { b, false };
+    cps_visit_children(x, match_arm_mentions_visit, &u);
+    return u.hit;
+}
+
+/* match-catch-all-arm-before-constructor-arms: arms are tried in order, so
+ * every arm after an unguarded catch-all -- `_`, or a bare symbol binding the
+ * whole scrutinee -- is dead.  The compiled `switch` made the catch-all its
+ * `default:` wherever it stood, so a later constructor arm still ran there
+ * while the interpreter answered with the catch-all: drop the dead arms (one
+ * TUR-W0046 for them) so every engine runs the arm the order picks.  A bare
+ * symbol is nearly always a nullary constructor written without its parens,
+ * `None`; the help says so.
+ *
+ * And a last catch-all whose binder the body never reads is a wildcard: the
+ * whole-value binder is all that kept the fresh scrutinee's payload box
+ * (match_scrut_owns_vsp_box) from being freed, so `(Some p) .. None -1`
+ * leaked the box `(None) -1` frees. */
+static void match_drop_arms_after_catch_all(Elab *e, const AdtDef *adt, MatchArm *arms,
+                                            uint32_t *n_arms, const Form *call,
+                                            const uint32_t *arm_start,
+                                            const bool *arm_has_guard) {
+    uint32_t n = *n_arms;
+    for (uint32_t ai = 0; ai < n; ai++) {
+        MatchPattern *cp = &arms[ai].pattern;
+        if (!(cp->is_wildcard || cp->is_var) || arms[ai].guard) continue;
+        if (ai + 1 < n) {
+            const Form *dead = call->as.list.items[arm_start[ai + 1]];
+            const Form *catch_f = call->as.list.items[arm_start[ai]];
+            const char *nm = cp->is_var && cp->var_sym ? cp->var_sym->name : "_";
+            diag_emit_with_code(DIAG_WARNING, dead->span, TUR_W0046_MATCH_ARM_AFTER_CATCH_ALL,
+                                "match arm never runs: the arm `%s` before it matches every "
+                                "value (%u arm%s after it dropped)",
+                                nm, n - ai - 1, n - ai - 1 == 1 ? "" : "s");
+            bool is_ctor = false;
+            for (uint32_t ci = 0; cp->is_var && adt && ci < adt->n_ctors; ci++)
+                if (adt->ctors[ci] && adt->ctors[ci]->name &&
+                    strcmp(adt->ctors[ci]->name, nm) == 0)
+                    is_ctor = true;
+            if (is_ctor)
+                diag_emit(DIAG_HELP, catch_f->span,
+                          "`%s` in a pattern binds a variable named %s; write `(%s)` to "
+                          "match the constructor", nm, nm, nm);
+            (void)arm_has_guard;
+            *n_arms = ai + 1;
+        }
+        if (cp->is_var && cp->var_binding && !match_arm_mentions(arms[ai].body, cp->var_binding)) {
+            cp->is_var = false;
+            cp->is_wildcard = true;
+        }
+        return;
+    }
+}
+
 static void match_fn_join(Elab *e, MatchArm *arms, uint32_t n_arms, Type *result_type) {
     if (!arms || n_arms < 2) return;
     Expr ***slots = (Expr ***)malloc(n_arms * sizeof(Expr **));
@@ -3982,6 +4061,24 @@ static Form *match_lower_nested_patterns(Elab *e, const Form *call,
     return mk_let(e, call->span, pairs, 1, lowered);
 }
 
+/* match-constructor-patterns-on-int-scrutinee-accepted: is the `int`
+ * scrutinee `s` a number rather than a sum handle erased to `int`?  An
+ * integer literal is; so is a call whose callee declares a bare type variable
+ * as its result (`mutmap-get`'s V), since the `int` is that variable's
+ * instantiation, a value the program stored.  A binding or call DECLARED `:
+ * int` may be an erased handle -- the Fix and Free encodings return their
+ * sums as `int` and match on them -- so it is still retyped. */
+static bool match_int_scrutinee_is_number(const Expr *s) {
+    while (s && s->kind == EX_ASCRIBE) s = s->as.ascribe_.inner;
+    if (!s) return false;
+    if (s->kind == EX_INT_LIT) return true;
+    if (s->kind != EX_CALL || !s->as.call_.fn_binding) return false;
+    const Type *ft = &s->as.call_.fn_binding->type;
+    if (ft->kind != TY_FN) return false;
+    const Type *dr = ft->as.fn.result_full_type;
+    return dr ? dr->kind == TY_TYVAR : ft->as.fn.result_kind == TY_TYVAR;
+}
+
 Expr *elab_match(Elab *e, const Form *call) {
     /* call->as.list.items[0] = "match"
      * call->as.list.items[1] = scrutinee
@@ -3990,6 +4087,17 @@ Expr *elab_match(Elab *e, const Form *call) {
         diag_emit(DIAG_ERROR, call->span,
                   "match requires a scrutinee: (match scrutinee pattern body ...)");
         return NULL;
+    }
+    /* owned-containers-plan P7: a match on an optional container place is
+     * counted while it runs (elab_owned_place_rewrite_match). */
+    if (g_opt_owned_containers) {
+        Form *rw = elab_owned_place_rewrite_match(e, (Form *)call);
+        if (rw) {
+            const Form *saved = elab_owned_place_skip_set(call);
+            Expr *r = elab_form(e, rw);
+            (void)elab_owned_place_skip_set(saved);
+            return r;
+        }
     }
     /* Sum-types plan T6: optional `^non-exhaustive` opt-out marker.
      * Placed immediately after `match`, before the scrutinee:
@@ -4459,6 +4567,7 @@ Expr *elab_match(Elab *e, const Form *call) {
         out->as.match_.scrutinee = scrutinee;
         out->as.match_.arms = arms;
         out->as.match_.n_arms = n_arms;
+        elab_fn_tail_carrier_to_fat(e, out);
         return out;
     }
 
@@ -4697,7 +4806,34 @@ Expr *elab_match(Elab *e, const Form *call) {
                     if (lit_leave_ty.kind == TY_UNKNOWN) lit_leave_ty = body->type;
                     continue;
                 }
-                if (lit_result.kind == TY_UNKNOWN) lit_result = body->type;
+                /* literal-match-nil-arm-beside-value-arm: a `nil` arm beside
+                 * one with a value -- `0 (do .. 1) _ (println 2)` -- is the
+                 * shape the `if` join refuses ("if branches have mismatched
+                 * types"); here the first arm typed the match, and the other
+                 * was assigned to its temporary: `int64_t t = ((void)0)`, a C
+                 * compile error. */
+                if (lit_result.kind != TY_UNKNOWN && body->type.kind != TY_UNKNOWN) {
+                    TypeKind rk = lit_result.kind, bk = body->type.kind;
+                    bool rn = rk == TY_NIL, bn = bk == TY_NIL;
+                    bool open = rk == TY_NEVER || bk == TY_NEVER || rk == TY_ANY ||
+                                bk == TY_ANY || rk == TY_TYVAR || bk == TY_TYVAR;
+                    if (rn != bn && !open) {
+                        diag_emit_with_code(DIAG_ERROR, body_form->span,
+                                            TUR_E0001_TYPE_MISMATCH,
+                                            "match: arm types are incompatible -- "
+                                            "expected %s (from earlier arm), got %s; "
+                                            "end each arm with a value of one type",
+                                            typekind_to_string(rk), typekind_to_string(bk));
+                        arm_moves_free(&lm); arm_linear_free(&ll);
+                        return NULL;
+                    }
+                }
+                /* (an arm that never ends -- `0 (do .. (panic "x"))` -- yields
+                 * nothing either: as the first arm it typed the match `never`,
+                 * and a later `nil` arm was assigned to its temporary) */
+                if (lit_result.kind == TY_UNKNOWN ||
+                    (lit_result.kind == TY_NEVER && body->type.kind != TY_UNKNOWN))
+                    lit_result = body->type;
                 /* match-join-of-ctor-arm-and-byvalue-arm-reaches-cc: the
                  * result is the first arm's type, so `(match c true (Ok 1.25)
                  * false r)` was the carrier `(Result float B)` over a by-value
@@ -4782,6 +4918,7 @@ Expr *elab_match(Elab *e, const Form *call) {
             out->as.match_.arms      = lit_arms;
             out->as.match_.n_arms    = n_arms;
             out->as.match_.non_exhaustive = nonexhaustive_optout;
+            elab_fn_tail_carrier_to_fat(e, out);
             return out;
         }
     }
@@ -4810,7 +4947,37 @@ Expr *elab_match(Elab *e, const Form *call) {
                     if (cd) inferred_adt = cd->adt;
                 }
             }
-            if (inferred_adt) {
+            /* match-on-borrowed-sum-reads-the-pointer-as-the-node: a `&T` /
+             * `&mut T` scrutinee of that ADT is read through, as `(match @m
+             * ...)` is.  Patching the type alone matched the reference word
+             * itself: for a carrier sum the address of the node's word, read
+             * as the node -- every match on a `(& Mode)` parameter took its
+             * first arm with garbage fields. */
+            const Type *rtf = (scrutinee->type.kind == TY_REF_IMMUT ||
+                               scrutinee->type.kind == TY_REF_MUT)
+                                  ? scrutinee->type.as.ref_borrow.target_full : NULL;
+            const Type *rtb = rtf;
+            while (rtb && rtb->kind == TY_APP && rtb->as.app.fn) rtb = rtb->as.app.fn;
+            if (inferred_adt && rtb && rtb->kind == TY_ADT && rtb->as.adt_.def == inferred_adt) {
+                Expr *d = expr_new(e->arena, EX_DEREF, *rtf, scrutinee->span);
+                d->as.deref_.expr = scrutinee;
+                scrutinee = d;
+            } else if (inferred_adt && scrutinee->type.kind == TY_INT &&
+                       match_int_scrutinee_is_number(scrutinee)) {
+                /* match-constructor-patterns-on-int-scrutinee-accepted: an
+                 * `int` that is a number -- a literal, or a call whose
+                 * declared result is a bare type variable instantiated to int
+                 * (`mutmap-get`'s V) -- is not a sum; matching it read the
+                 * integer as a pointer to the sum.  An `int` that is a
+                 * declared handle (the Fix / Free encodings' `: int`) is
+                 * still retyped below. */
+                diag_emit_with_code(DIAG_ERROR, call->as.list.items[1]->span,
+                                    TUR_E0001_TYPE_MISMATCH,
+                                    "match: the scrutinee is an int, but the arms are "
+                                    "patterns of %s",
+                                    inferred_adt->name ? inferred_adt->name : "a sum type");
+                return NULL;
+            } else if (inferred_adt) {
                 /* Patch the scrutinee type to the inferred ADT */
                 scrutinee->type = type_adt(inferred_adt);
                 /* CONV-S1/B2: when the scrutinee is a bare variable whose binding
@@ -5290,6 +5457,7 @@ Expr *elab_match(Elab *e, const Form *call) {
                 }
                 scope_add(&arm_scope, fb);
                 pat->bindings[bi] = fb;
+                if (g_opt_owned_containers) fb->owned_binder_scrut = scrutinee;
             }
 
             /* CONV-S4N: per-arm variant narrowing.  When the scrutinee is a
@@ -5646,12 +5814,15 @@ Expr *elab_match(Elab *e, const Form *call) {
     mark_sum_wrapped_boxes_stack(scrutinee, arms, n_arms);
     arm_moves_apply(e, &mm, arms, call->span);
     arm_moves_free(&mm);
+    match_drop_arms_after_catch_all(e, adt, arms, &n_arms, call, arm_start, arm_has_guard);
     match_fn_join(e, arms, n_arms, &result_type);
     Expr *out = expr_new(e->arena, EX_MATCH, result_type, call->span);
     out->as.match_.scrutinee = scrutinee;
     out->as.match_.arms = arms;
     out->as.match_.n_arms = n_arms;
     out->as.match_.non_exhaustive = nonexhaustive_optout;
+    /* fn-value-through-if-or-match-loses-its-representation, one live arm. */
+    elab_fn_tail_carrier_to_fat(e, out);
     return out;
 
     /* Shared error epilogue: every failing exit inside the arm loop and the
@@ -6086,8 +6257,13 @@ Expr *elab_borrow_immut(Elab *e, const Form *call) {
             target->is_linear_consumed = false;
     }
 
-    /* Phase U: Borrowing from ptr<void> requires an unsafe context. */
-    if (inner->type.kind == TY_PTR_VOID && e->unsafe_depth == 0) {
+    /* Phase U: Borrowing from ptr<void> requires an unsafe context.  A
+     * function-typed parameter rides the same word (is_poly_fn) but is no raw
+     * pointer: `(& f)` of one is the type probe map-assoc makes of its value
+     * (map-assoc-of-fn-param-refused). */
+    if (inner->type.kind == TY_PTR_VOID && e->unsafe_depth == 0 &&
+        !(inner->kind == EX_VAR && inner->as.var.binding &&
+          inner->as.var.binding->is_poly_fn)) {
         diag_emit(DIAG_ERROR, call->span,
                   "cannot borrow from ptr<void> outside (unsafe ...)");
         return NULL;

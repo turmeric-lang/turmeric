@@ -1,0 +1,18 @@
+;; owned-containers P5: an arm that moved a container field of its binder
+;; into an owner may still read the binder's scalars, but not the field it
+;; moved, the binder whole, or the binder from a lambda (which would
+;; capture all of it).
+(defstruct Parsed [toks : (Vec int) n : int])
+
+(defn parse [k : int] : (Result Parsed cstr)
+  (if (> k 0) (Ok (Parsed (vec-of k 1) k)) (Err "neg")))
+
+(defn collect [k : int kept : (Vec (Vec int))] : int
+  (match (parse k)
+    (Ok p) (do (vec-push! kept (.toks p)) (vec-len (.toks p)))
+    (Err e) 0))
+
+(defn main [] : int
+  (let [kept (:: (vec-new) (Vec (Vec int)))]
+    (println (collect 3 kept)))
+  0)

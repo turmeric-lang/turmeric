@@ -1,0 +1,6 @@
+TUR-E0719
+'sneaky' cannot be: the function may reassign the global itself
+'calls-hook' cannot be: the function may reassign the global itself
+'twice' cannot be: it is not a call of a function that rebuilds it
+'step' cannot be: the parameter whose containers it hands back is given something other than `(& state)`
+field 'more' of its new value must be one it can own, but it is one of the global's own containers that another field already holds

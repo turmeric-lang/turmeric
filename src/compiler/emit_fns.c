@@ -799,10 +799,112 @@ static int tco_drop_glue_tail_idx(const Expr *e) {
 #define TC_DROP_EXIT  "this block's drop glue shares it with a `return` or " \
                       "`throw`, which the tail path does not re-derive"
 
+/* owned-containers-plan: an owned container's scope-exit drop
+ * (`owned_container_drop`, elab_owned.c).  The elaborator's walk proved that
+ * every use of the container in its scope lends it -- a call that reads it,
+ * an element read that is not kept -- so the T4 liveness test above, which
+ * reads any argument occurrence as live, is not the question for it.  What
+ * can still carry it past a drop fired before a backedge is the backedge's
+ * own arguments: a value read out of it, handed to the next turn.  An
+ * argument that is a plain number, a parameter passed through unchanged, an
+ * immutable global, or names no local at all, cannot be that. */
+static bool tco_owned_arg_safe(const Expr *a) {
+    if (!a || tco_plain_scalar(a->type.kind)) return true;
+    uint32_t n = 0;
+    Binding **fv = collect_free_vars(a, NULL, 0, NULL, 0, &n);
+    bool ok = true;
+    for (uint32_t i = 0; i < n && ok; i++) {
+        const Binding *b = fv[i];
+        ok = b && !b->is_mut && !b->is_mut_cell && (b->is_param || b->is_global);
+    }
+    free(fv);
+    return ok;
+}
+
+/* Are the arguments of every backedge in the tail of `e` safe under an owned
+ * drop (tco_owned_arg_safe)?  With `fd`, a backedge is a self call; without
+ * (the mutual-group scan, before the function is known), every tail call is
+ * taken for one. */
+static bool tco_owned_tail_args_safe(FnDef *fd, const char *fn_cname, const Expr *e, int d) {
+    if (!e || d > 64) return true;
+    switch (e->kind) {
+        case EX_ASCRIBE:
+            return tco_owned_tail_args_safe(fd, fn_cname, e->as.ascribe_.inner, d + 1);
+        case EX_CALL:
+            if (fd && !tco_is_self_call(fd, fn_cname, e)) return true;
+            for (uint32_t i = 0; i < e->as.call_.n_args; i++)
+                if (!tco_owned_arg_safe(e->as.call_.args[i])) return false;
+            return true;
+        case EX_IF:
+            return tco_owned_tail_args_safe(fd, fn_cname, e->as.if_.then_, d + 1) &&
+                   tco_owned_tail_args_safe(fd, fn_cname, e->as.if_.else_or_null, d + 1);
+        case EX_DO: {
+            int last = (int)e->as.do_.n - 1;
+            while (last >= 0 && e->as.do_.items[last]->kind == EX_DEFER) last--;
+            return last < 0 || tco_owned_tail_args_safe(fd, fn_cname, e->as.do_.items[last], d + 1);
+        }
+        case EX_LET:
+        case EX_LETREC:
+            return tco_owned_tail_args_safe(fd, fn_cname, e->as.let_.body, d + 1);
+        case EX_MATCH:
+            for (uint32_t i = 0; i < e->as.match_.n_arms; i++)
+                if (!tco_owned_tail_args_safe(fd, fn_cname, e->as.match_.arms[i].body, d + 1))
+                    return false;
+            return true;
+        case EX_BUILTIN:
+            for (uint32_t i = 0; i < e->as.builtin.n; i++)
+                if (!tco_owned_tail_args_safe(fd, fn_cname, e->as.builtin.args[i], d + 1))
+                    return false;
+            return true;
+        default:
+            return true;
+    }
+}
+
+/* Does the tail of `e` reach a self call of `fd` -- a would-be backedge?
+ * (One handing on a borrow into this activation never is one --
+ * tco_self_call_borrows_frame -- so the drops before it need not go:
+ * self-tail-call-fresh-container-leaks.) */
+static bool tco_self_call_borrows_frame(const Expr *call);
+static bool tco_tail_reaches_self(FnDef *fd, const char *fn_cname, const Expr *e, int d) {
+    if (!e || d > 64) return false;
+    switch (e->kind) {
+        case EX_ASCRIBE:
+            return tco_tail_reaches_self(fd, fn_cname, e->as.ascribe_.inner, d + 1);
+        case EX_CALL:
+            return tco_is_self_call(fd, fn_cname, e) && !tco_self_call_borrows_frame(e);
+        case EX_IF:
+            return tco_tail_reaches_self(fd, fn_cname, e->as.if_.then_, d + 1) ||
+                   tco_tail_reaches_self(fd, fn_cname, e->as.if_.else_or_null, d + 1);
+        case EX_DO: {
+            int last = (int)e->as.do_.n - 1;
+            while (last >= 0 && e->as.do_.items[last]->kind == EX_DEFER) last--;
+            return last >= 0 && tco_tail_reaches_self(fd, fn_cname, e->as.do_.items[last], d + 1);
+        }
+        case EX_LET:
+        case EX_LETREC:
+            return tco_tail_reaches_self(fd, fn_cname, e->as.let_.body, d + 1);
+        case EX_MATCH:
+            for (uint32_t i = 0; i < e->as.match_.n_arms; i++)
+                if (tco_tail_reaches_self(fd, fn_cname, e->as.match_.arms[i].body, d + 1))
+                    return true;
+            return false;
+        case EX_BUILTIN:
+            for (uint32_t i = 0; i < e->as.builtin.n; i++)
+                if (tco_tail_reaches_self(fd, fn_cname, e->as.builtin.args[i], d + 1))
+                    return true;
+            return false;
+        default:
+            return false;
+    }
+}
+
 /* Why a `do` block (the body of `let_e` when non-NULL) cannot carry a tail
  * position through its drop glue, or NULL when it can.  Only called for a block
- * that HAS defers. */
-static const char *tco_drop_glue_refusal(const Expr *e, const Expr *let_e) {
+ * that HAS defers.  `fd`/`fn_cname` name the function whose self calls are the
+ * backedges (NULL: any tail call). */
+static const char *tco_drop_glue_refusal(const Expr *e, const Expr *let_e, FnDef *fd,
+                                         const char *fn_cname) {
     int last = tco_drop_glue_tail_idx(e);
     if (last < 0) return TC_DEFER_USER;
     for (int i = 0; i <= last; i++)
@@ -810,8 +912,10 @@ static const char *tco_drop_glue_refusal(const Expr *e, const Expr *let_e) {
     /* The elaborator only ever builds this shape as a `let` body; without the
      * `let`, the initializers that may alias the local are out of sight. */
     if (!let_e) return TC_DROP_LIVE;
+    bool owned = false;
     for (uint32_t d = (uint32_t)last + 1; d < e->as.do_.n; d++) {
         const Expr *dx = e->as.do_.items[d];
+        if (dx->as.defer_.owned_container_drop) { owned = true; continue; }
         for (uint8_t c = 0; c < dx->as.defer_.n_captures; c++) {
             const Binding *b = dx->as.defer_.captures[c];
             for (int i = 0; i <= last; i++)
@@ -821,7 +925,33 @@ static const char *tco_drop_glue_refusal(const Expr *e, const Expr *let_e) {
                     return TC_DROP_LIVE;
         }
     }
+    if (owned && !tco_owned_tail_args_safe(fd, fn_cname, e->as.do_.items[last], 0))
+        return TC_DROP_LIVE;
+    /* owned-mut-local-set-in-scope-value: the tail pushes the drops before
+     * it runs, so one whose capture the tail `set!`s would free the value
+     * the `set!` replaced. */
+    if (emit_do_value_sets_drop_capture(e, (uint32_t)last + 1, e->as.do_.items[last]))
+        return TC_DROP_LIVE;
     return NULL;
+}
+
+/* owned-containers-plan: an owned container's drop the tail grammar still
+ * refuses (an argument of the backedge holds something of it, or the block
+ * has a `return` too) must not cost the function its backedge -- the
+ * unflagged program loops in constant stack, and a drop that turned the loop
+ * into recursion would overflow it.  Strip the owned drops from the block:
+ * the container leaks, as it does without the flag.  True when it stripped
+ * any. */
+static bool tco_strip_owned_drops(Expr *e) {
+    uint32_t k = 0;
+    bool any = false;
+    for (uint32_t i = 0; i < e->as.do_.n; i++) {
+        Expr *it = e->as.do_.items[i];
+        if (it->kind == EX_DEFER && it->as.defer_.owned_container_drop) { any = true; continue; }
+        e->as.do_.items[k++] = it;
+    }
+    e->as.do_.n = k;
+    return any;
 }
 
 /* Mark tail-position calls, recursing through if/do/let/letrec/match.  This mirrors
@@ -876,11 +1006,50 @@ static int tco_mark_do(EmitCtx *ctx, FnDef *fd, const char *fn_cname, Expr *e,
      * normally.  The block qualifies only when it carries at least one
      * backedge, which keeps every body without one on the path it always took. */
     e->as.do_.tail_drop_hoist = false;
-    if (tco_drop_glue_refusal(e, let_e)) return 0;
+    if (tco_drop_glue_refusal(e, let_e, fd, fn_cname)) {
+        int vi = (int)e->as.do_.n - 1;
+        while (vi >= 0 && e->as.do_.items[vi]->kind == EX_DEFER) vi--;
+        if (vi < 0 || !tco_tail_reaches_self(fd, fn_cname, e->as.do_.items[vi], 0) ||
+            !tco_strip_owned_drops(e))
+            return 0;
+        return tco_mark_do(ctx, fd, fn_cname, e, let_e, n_ok);
+    }
     int last = tco_drop_glue_tail_idx(e);
     int n = tco_mark(ctx, fd, fn_cname, e->as.do_.items[last], NULL);
     if (n > 0) e->as.do_.tail_drop_hoist = true;
     return n;
+}
+
+/* tail-call-borrow-of-local: does self call `call` hand on a borrow
+ * that points into this activation -- `(& m)` of a local or a parameter, or
+ * a ref-typed local (which may be bound to one)?  The backedge ends a
+ * local's scope, and reassigns a parameter, before the next turn reads
+ * through the borrow.  A borrow of a global, or a ref parameter passed on,
+ * points outside the frame.  Such a call is left an ordinary call. */
+static bool tco_arg_borrows_frame(const Expr *a) {
+    while (a && a->kind == EX_ASCRIBE) a = a->as.ascribe_.inner;
+    if (!a) return false;
+    if (a->kind == EX_BORROW_IMMUT || a->kind == EX_BORROW_MUT) {
+        const Expr *in = a->kind == EX_BORROW_IMMUT ? a->as.borrow_immut_.expr
+                                                    : a->as.borrow_mut_.expr;
+        for (int d = 0; in && d < 16; d++) {
+            if (in->kind == EX_ASCRIBE) in = in->as.ascribe_.inner;
+            else if (in->kind == EX_GET_FIELD) in = in->as.get_field_.struct_expr;
+            else break;
+        }
+        return !(in && in->kind == EX_VAR && in->as.var.binding &&
+                 in->as.var.binding->is_global);
+    }
+    if (a->type.kind == TY_REF_IMMUT || a->type.kind == TY_REF_MUT)
+        return !(a->kind == EX_VAR && a->as.var.binding &&
+                 (a->as.var.binding->is_param || a->as.var.binding->is_global));
+    return false;
+}
+
+static bool tco_self_call_borrows_frame(const Expr *call) {
+    for (uint32_t i = 0; i < call->as.call_.n_args; i++)
+        if (tco_arg_borrows_frame(call->as.call_.args[i])) return true;
+    return false;
 }
 
 static int tco_mark(EmitCtx *ctx, FnDef *fd, const char *fn_cname, Expr *e,
@@ -890,14 +1059,15 @@ static int tco_mark(EmitCtx *ctx, FnDef *fd, const char *fn_cname, Expr *e,
         case EX_CALL: {
             e->as.call_.tail_group_idx = 0;
             if (tco_is_self_call(fd, fn_cname, e) &&
-                tco_self_call_keeps_fn_params(ctx, fd, e)) {
+                tco_self_call_keeps_fn_params(ctx, fd, e) &&
+                !tco_self_call_borrows_frame(e)) {
                 e->as.call_.is_tail_self_call = true;
                 return 1;
             }
             /* T5: a tail call to another member of this function's mutual
              * tail-call group is a jump, and counts as a backedge. */
             int gi = tcg_call_target(ctx, e);
-            if (gi >= 0) {
+            if (gi >= 0 && !tco_self_call_borrows_frame(e)) {
                 e->as.call_.tail_group_idx = (uint8_t)(gi + 1);
                 return 1;
             }
@@ -1066,7 +1236,7 @@ static void tc_check_do(EmitCtx *ctx, FnDef *fd, const char *fn_cname, Expr *e,
         else
             for (int i = (int)e->as.do_.n - 1; i >= 0; i--)
                 if (e->as.do_.items[i]->kind != EX_DEFER) { last = i; break; }
-        if (!why) last_why = tco_drop_glue_refusal(e, let_e);
+        if (!why) last_why = tco_drop_glue_refusal(e, let_e, fd, fn_cname);
     }
     for (uint32_t i = 0; i < e->as.do_.n; i++) {
         const char *sub = ((int)i == last) ? last_why : (why ? why : TC_NOT_LAST);
@@ -1090,6 +1260,13 @@ static void tc_check(EmitCtx *ctx, FnDef *fd, const char *fn_cname, Expr *e,
                            "than itself.  A backedge keeps `fn`-typed "
                            "parameters as they are, so a self call that loops "
                            "must pass each one through unchanged";
+                if (!cwhy && tco_is_self_call(fd, fn_cname, e) &&
+                    tco_self_call_borrows_frame(e))
+                    cwhy = "it passes a borrow of one of this call's own locals "
+                           "or parameters, `(& x)`.  A backedge ends the local "
+                           "(and reassigns the parameter) before the next turn "
+                           "reads through it -- pass the value, or a borrow of "
+                           "something outside the call";
                 tc_report(fd, fn_cname, e, cwhy, fn_block);
             }
             for (uint32_t i = 0; i < e->as.call_.n_args; i++)
@@ -1250,10 +1427,64 @@ static void emit_tail_void_return(EmitCtx *ctx, Buf *body) {
  * same question the non-tail self call's drop-after stamp answers
  * (elab_stamp_self_call_sum_drops); here there is no "after", so the loop
  * takes the box instead. */
+/* self-tail-call-fresh-container-leaks: does every variable of a parameter's
+ * drop name that parameter?  (A specialized clone's parameters are other
+ * bindings than the ones the drop was elaborated over.) */
+typedef struct { const Binding *p; bool ok; } TcoDropNames;
+static bool tco_drop_names_visit(const Expr *e, void *ud) {
+    TcoDropNames *s = (TcoDropNames *)ud;
+    if (e->kind == EX_VAR && e->as.var.binding != s->p) s->ok = false;
+    cps_visit_children(e, tco_drop_names_visit, ud);
+    return false;
+}
+
+/* self-tail-call-fresh-container-leaks: is fd->params[i] a container
+ * parameter whose fresh argument a self tail call's loop may own
+ * (elab_owned_stamp_self_tail_drops)?  The lend bit is read again here, final
+ * once every function is elaborated. */
+/* The binding whose owned facts describe fd's parameters: its own, or --
+ * named-let-loop-owned-container-leaks -- the named let's loop binding a
+ * lifted loop's facts were inferred on (elab_owned_named_loop), whose
+ * parameter indices start after the env. */
+static const Binding *tco_facts(const FnDef *fd) {
+    const Binding *fb = fd->binding;
+    return (fb && fb->owned_loop_of) ? fb->owned_loop_of : fb;
+}
+
+static bool tco_ct_param(const FnDef *fd, uint32_t i) {
+    const Binding *fb = tco_facts(fd);
+    uint32_t off = tco_env_offset(fd);
+    if (!fb || i >= fd->n_params || i < off || (off && fb == fd->binding)) return false;
+    uint32_t j = i - off;
+    if (j >= 32 || !(fb->owned_tco_mask & (1u << j)) || !fb->owned_tco_drops ||
+        !fb->owned_tco_drops[j])
+        return false;
+    /* (lent, or -- accumulate-and-return-self-tail-call-leaks -- handed back
+     * as the result, which each return compares against) */
+    uint32_t ok = fb->owned_vec_nonretain_mask;
+    if (fb->owned_tco_ret_cmp) ok |= fb->owned_vec_returns_param_mask;
+    if (!(ok & (1u << j))) return false;
+    TcoDropNames s = { fd->params[i], true };
+    tco_drop_names_visit(fb->owned_tco_drops[j], &s);
+    return s.ok;
+}
+
+/* tco_ct_param's drop of fd->params[i]. */
+static Expr *tco_ct_drop(const FnDef *fd, uint32_t i) {
+    return tco_facts(fd)->owned_tco_drops[i - tco_env_offset(fd)];
+}
+
 static bool tco_arg_owned_fresh(EmitCtx *ctx, const FnDef *fd, uint32_t off,
                                 const Expr *call, uint32_t i) {
     const Binding *fb = fd->binding;
     uint32_t ai = i - off;
+    if (i >= off && ai < call->as.call_.n_args && tco_ct_param(fd, i)) {
+        for (const Expr *a = call->as.call_.args[ai]; a; a = a->as.ascribe_.inner) {
+            if (a->owned_tco_fresh) return true;
+            if (a->kind != EX_ASCRIBE) break;
+        }
+        return false;
+    }
     if (!fb || i < off || ai >= 32 || ai >= call->as.call_.n_args ||
         !(fb->nonretain_sum_param_mask & (1u << ai)))
         return false;
@@ -1274,16 +1505,26 @@ static bool tco_own_scan_visit(const Expr *e, void *ud) {
  * bits).  Only a function whose own result is a non-pointer scalar: nothing
  * it returns can point into the box (the mask's result gate). */
 static uint64_t tco_owned_params(EmitCtx *ctx, const Expr *fn_e, FnDef *fd) {
-    if (!fd->binding || !fd->binding->nonretain_sum_param_mask) return 0;
+    const Binding *ofb = tco_facts(fd);
+    if (!fd->binding ||
+        (!fd->binding->nonretain_sum_param_mask && !(ofb && ofb->owned_tco_mask)))
+        return 0;
     const char *rc = ctx->current_fn_ret_ctype;
-    if (!rc || strchr(rc, '*') || strcmp(rc, "tur_tagged_t") == 0) return 0;
+    if (!rc || strcmp(rc, "tur_tagged_t") == 0) return 0;
+    /* accumulate-and-return-self-tail-call-leaks: a container result is
+     * compared at each return instead (owned_tco_ret_cmp); a sum box's
+     * parameter still wants a result that cannot point into it. */
+    bool ret_ptr = strchr(rc, '*') != NULL;
+    if (ret_ptr && !ofb->owned_tco_ret_cmp) return 0;
     TcoOwnScan s = { ctx, fd, tco_env_offset(fd), 0 };
     tco_own_scan_visit(fd->body, &s);
     for (uint32_t i = 0; i < fd->n_params && i < 64; i++) {
         if (!(s.mask & (1ull << i))) continue;
         Type pt = tco_param_type(ctx, fn_e, fd, (uint8_t)i);
         if (tco_param_kept(ctx, fn_e, fd, i) ||
-            emit_sum_box_drop_kind(ctx, emit_type_c_name(ctx, pt), pt) < 0)
+            (ofb->owned_tco_ret_cmp && !tco_ct_param(fd, i)) ||
+            (!tco_ct_param(fd, i) &&
+             emit_sum_box_drop_kind(ctx, emit_type_c_name(ctx, pt), pt) < 0))
             s.mask &= ~(1ull << i);
     }
     return s.mask;
@@ -1336,6 +1577,30 @@ static void emit_tail_backedge(EmitCtx *ctx, Buf *body, const Expr *fn_e,
                 av = strdup(b.data);
                 buf_free(&b);
             }
+        } else if (pcty && av_is_bare) {
+            /* tail-backedge-carrier-arg-into-typed-param: the straddle the
+             * other way.  The argument is the carrier word -- an element read,
+             * `(go (+ k 1) (vec-get g 0))`, hoisted to an `int64_t` temp --
+             * and the parameter is spelled at its concrete type: a container
+             * or other pointer (an int-conversion error under GCC 14), or a
+             * by-value aggregate.  Bridge it as a direct call's argument is. */
+            const char *lvty = emit_localvar_lookup_ctype(av);
+            size_t pl = strlen(pcty);
+            if (lvty && strcmp(lvty, "int64_t") == 0 && pl) {
+                if (pcty[pl - 1] == '*') {
+                    Buf b; buf_init(&b);
+                    buf_printf(&b, "((%s)(intptr_t)(%s))", pcty, av);
+                    buf_putc(&b, '\0');
+                    free(av);
+                    av = strdup(b.data);
+                    buf_free(&b);
+                } else if (strncmp(pcty, "tur_adt_", 8) == 0) {
+                    Type rt = emit_resolve_type(ctx, pty);
+                    if ((rt.kind == TY_ADT || rt.kind == TY_APP) &&
+                        emit_type_is_byvalue_adt(ctx, rt))
+                        av = emit_carrier_bridge(ctx, body, av, CK_CARRIER, CK_CONCRETE, rt);
+                }
+            }
         }
         indent_buf(body, ctx->indent);
         buf_printf(body, "%s %s = %s;\n", pcty, t, av);
@@ -1361,9 +1626,11 @@ static void emit_tail_backedge(EmitCtx *ctx, Buf *body, const Expr *fn_e,
         indent_buf(body, ctx->indent);
         if (tco_arg_owned_fresh(ctx, fd, off, call, i)) {
             own_fresh |= 1ull << i;
-            buf_puts(body, ctx->any_scope_drops[ctx->tco_own_lo +
+            const char *saved_rw = ctx->cur_ret_word;
+            ctx->cur_ret_word = NULL;
+            emit_scope_drop_entry(ctx, body, ctx->any_scope_drops[ctx->tco_own_lo +
                          (uint32_t)__builtin_popcountll(ctx->tco_own_mask & ((1ull << i) - 1))]);
-            buf_puts(body, ";\n");
+            ctx->cur_ret_word = saved_rw;
         } else {
             buf_printf(body, "__tur_lown_%u = 0;\n", (unsigned)i);
         }
@@ -2039,8 +2306,16 @@ static void emit_tail(EmitCtx *ctx, Buf *body, const Expr *fn_e, FnDef *fd,
         case EX_RETURN:
             /* A `return` in tail position is otherwise just its value.  One
              * that a branch join left drops to run (return_.owed_drops) has to
-             * go through the statement emitter, which runs them. */
-            if (e->as.return_.n_owed > 0) {
+             * go through the statement emitter, which runs them.  So does one
+             * under an open frame or scope-drop list
+             * (tail-return-under-scope-drops-returns-twice): the default path
+             * below wraps the value in a `do` to fire those after it, and the
+             * `do`'s one item, this `return`, emitted the whole return
+             * statement and left `(void)0` for a second `return` -- a C error
+             * in a function returning a struct, `(let [o (mk n)] (match o
+             * (Some a) (return a) (None) ..))`. */
+            if (e->as.return_.n_owed > 0 || ctx->frame_var ||
+                ctx->n_any_scope_drops > 0) {
                 emit_stmt(ctx, body, e);
                 return;
             }
@@ -2195,12 +2470,17 @@ static void emit_tail(EmitCtx *ctx, Buf *body, const Expr *fn_e, FnDef *fd,
                  * rest.  No trailing drop is emitted: anything after the body
                  * would be dead code. */
                 uint32_t any_mark = ctx->n_any_scope_drops;
+                uint32_t vsp_set_mark = emit_vsp_set_mark();
+                uint32_t ovf_mark = ctx->n_ovf_live;
                 for (uint32_t i = 0; i < e->as.let_.n; i++) {
                     const Binding *b = e->as.let_.bindings[i].binding;
                     char *bn = name_for_binding(ctx, b);
+                    emit_ovf_decl(ctx, body, b);
                     char *iv = emit_value(ctx, body, e->as.let_.bindings[i].init);
+                    char *hoist_src = emit_let_hoist_mark_take(e, iv);
                     LetBindDecl d;
                     iv = emit_let_binding_decl(ctx, body, e, i, bn, iv, &d);
+                    emit_let_hoist_mark_give(hoist_src, bn);
                     indent_buf(body, ctx->indent);
                     buf_printf(body, "(void)%s;\n", bn);
                     free(bn);
@@ -2215,9 +2495,12 @@ static void emit_tail(EmitCtx *ctx, Buf *body, const Expr *fn_e, FnDef *fd,
                     }
                     if (let_binding_may_need_scope_free(ctx, e, i))
                         let_binding_push_scope_frees(ctx, e, i, &d);
+                    let_binding_register_vsp_handout(ctx, e, i, &d);
                 }
                 emit_tail(ctx, body, fn_e, fd, e->as.let_.body, result_kind, is_main);
+                emit_vsp_set_pop(vsp_set_mark);
                 any_scope_drops_pop(ctx, any_mark);
+                ctx->n_ovf_live = ovf_mark;
                 ctx->indent -= 4;
                 indent_buf(body, ctx->indent);
                 buf_puts(body, "}\n");
@@ -2397,7 +2680,11 @@ static void emit_tail(EmitCtx *ctx, Buf *body, const Expr *fn_e, FnDef *fd,
     ctx->dyn_tail_guard = NULL;
     if (wrap_value) {
         emit_tail_fire_frames(ctx, body);
-        if (any_drops_open) emit_any_scope_drops(ctx, body);
+        if (any_drops_open) {
+            emit_ret_word_bind(ctx, body, &v);
+            emit_any_scope_drops(ctx, body);
+            ctx->cur_ret_word = NULL;
+        }
     }
     bool emitted_tail_call = want_tail_call && ctx->tail_call_no_hoist_taken;
     ctx->tail_call_no_hoist = nh_save;
@@ -5439,7 +5726,7 @@ static void tcg_tail_callees(EmitCtx *ctx, const Expr *e, const Expr *let_e,
                                  out, n, cap);
                 return;
             }
-            if (tco_drop_glue_refusal(e, let_e)) return;
+            if (tco_drop_glue_refusal(e, let_e, NULL, NULL)) return;
             tcg_tail_callees(ctx, e->as.do_.items[tco_drop_glue_tail_idx(e)],
                              NULL, out, n, cap);
             return;
@@ -5954,6 +6241,17 @@ static void emit_seg_check(Buf *file, int indent, const char *cname,
  * names its own line only when none is (emit_direct_call_site_mode). */
 void emit_fn_def(EmitCtx *ctx, Buf *file, const Expr *e) {
     FnDef *fd = e ? e->as.fn_def_.fn : NULL;
+    /* owned-containers-plan P7: tur-owned-drop-word calls the glue dispatch
+     * for a glued sum (kind 5 of a descriptor); it is written right before
+     * the function, so it exists exactly where that one does. */
+    if (fd && !fd->skip_emission && fd->binding && fd->binding->name &&
+        fd->binding->name->name &&
+        strcmp(fd->binding->name->name, "tur-owned-drop-word") == 0 &&
+        !ctx->current_abi_specialization) {
+        char *dropw = name_for_binding(ctx, fd->binding);
+        emit_owned_glue_dispatch(ctx, file, dropw);
+        free(dropw);
+    }
     bool saved = ctx->in_forwarding_wrapper;
     ctx->in_forwarding_wrapper = fd && fd->binding &&
                                  fd->binding->synth_kind == SYNTH_FORWARDING_WRAPPER;
@@ -6665,6 +6963,13 @@ static void emit_fn_def_body(EmitCtx *ctx, Buf *file, const Expr *e) {
      * carrier. */
     bool *needs_box_load = (bool *)arena_alloc(ctx->type_arena, nbp * sizeof(bool));
     for (uint32_t i = 0; i < nbp; i++) needs_box_load[i] = false;
+    /* mut-wide-struct-param-reassigned-is-cc-error: a `^mut` parameter the
+     * Phase D ABI passes as `const T *`.  The callee may replace it (`set!`),
+     * so it arrives under a `__tur_pbpmut_<orig>` alias and is copied into a
+     * by-value local `<orig>` at body entry, which is never registered as a
+     * pass-by-pointer view.  The call sites are unchanged. */
+    bool *pbp_mut = (bool *)arena_alloc(ctx->type_arena, nbp * sizeof(bool));
+    for (uint32_t i = 0; i < nbp; i++) pbp_mut[i] = false;
     /* Blocker 2c: a closure stored into a typed fn-field is invoked through that
      * field's by-value typed thunk, so its wide by-value ADT params cross by
      * value -- suppress B4 b4box boxing (it would disagree with the typed thunk
@@ -6763,6 +7068,7 @@ static void emit_fn_def_body(EmitCtx *ctx, Buf *file, const Expr *e) {
                 : fd->param_types[i];
             if (!fd->closure && !body_is_inline_c && type_struct_pass_by_ptr(param_ty)) {
                 buf_printf(file, "const %s *", emit_type_c_name(ctx, param_ty));
+                pbp_mut[i] = fd->params[i] && fd->params[i]->is_mut && !needs_box_spill[i];
             } else {
                 const char *pc = emit_param_c_spell(emit_type_c_name(ctx, param_ty));
                 buf_puts(file, pc);
@@ -6813,6 +7119,8 @@ static void emit_fn_def_body(EmitCtx *ctx, Buf *file, const Expr *e) {
              * `<orig>` identifier can be redeclared as a heap pointer
              * inside the function. */
             buf_printf(file, " __tur_inbox_%s", pn);
+        } else if (pbp_mut[i]) {
+            buf_printf(file, " __tur_pbpmut_%s", pn);
         } else {
             buf_printf(file, " %s", pn);
         }
@@ -6837,7 +7145,8 @@ static void emit_fn_def_body(EmitCtx *ctx, Buf *file, const Expr *e) {
             const char *pn = raw_name_for_binding(fd->params[i]);
             const char *pre = needs_box_load[i] ? "__tur_b4box_"
                             : fd->params[i]->arrives_as_carrier_box ? "__tur_nbox_"
-                            : needs_box_spill[i] ? "__tur_inbox_" : "";
+                            : needs_box_spill[i] ? "__tur_inbox_"
+                            : pbp_mut[i] ? "__tur_pbpmut_" : "";
             size_t len = strlen(pre) + strlen(pn) + 1;
             an[i] = (char *)malloc(len);
             snprintf(an[i], len, "%s%s", pre, pn);
@@ -6894,6 +7203,17 @@ static void emit_fn_def_body(EmitCtx *ctx, Buf *file, const Expr *e) {
         indent_buf(file, ctx->indent + 4);
         buf_printf(file, "%s %s = *(%s *)(intptr_t)__tur_b4box_%s;\n",
                    ctype, pn, ctype, pn);
+        free((void*)pn);
+    }
+    /* ...and each `^mut` pass-by-pointer parameter from its caller's copy. */
+    for (uint32_t i = 0; i < fd->n_params; i++) {
+        if (!pbp_mut[i]) continue;
+        Type pty = (e->type.as.fn.arg_full_types && e->type.as.fn.arg_full_types[i])
+                       ? *e->type.as.fn.arg_full_types[i] : fd->param_types[i];
+        const char *ctype = emit_type_c_name(ctx, pty);
+        const char *pn = raw_name_for_binding(fd->params[i]);
+        indent_buf(file, ctx->indent + 4);
+        buf_printf(file, "%s %s = *__tur_pbpmut_%s;\n", ctype, pn, pn);
         free((void*)pn);
     }
 
@@ -7078,7 +7398,7 @@ static void emit_fn_def_body(EmitCtx *ctx, Buf *file, const Expr *e) {
         for (uint32_t _pi = 0; _pi < fd->n_params; _pi++) {
             Type pty = (e->type.as.fn.arg_full_types && e->type.as.fn.arg_full_types[_pi])
                 ? *e->type.as.fn.arg_full_types[_pi] : fd->param_types[_pi];
-            if (type_struct_pass_by_ptr(pty))
+            if (type_struct_pass_by_ptr(pty) && !pbp_mut[_pi])
                 emit_pbp_push(ctx, fd->params[_pi]);
         }
     }
@@ -7403,16 +7723,26 @@ static void emit_fn_def_body(EmitCtx *ctx, Buf *file, const Expr *e) {
             int saved_indent = ctx->indent;
             ctx->indent = 0;
             Type pt = tco_param_type(ctx, e, fd, (uint8_t)i);
-            emit_pending_drop_stmt(ctx, &fb,
-                                   emit_sum_box_drop_kind(ctx, emit_type_c_name(ctx, pt), pt),
-                                   pn, pt);
+            if (tco_ct_param(fd, i))
+                /* (a container the loop owns: its parameter's drop) */
+                emit_stmt(ctx, &fb, tco_ct_drop(fd, i));
+            else
+                emit_pending_drop_stmt(ctx, &fb,
+                                       emit_sum_box_drop_kind(ctx, emit_type_c_name(ctx, pt), pt),
+                                       pn, pt);
             ctx->indent = saved_indent;
             buf_putc(&fb, '\0');
             for (char *c = fb.data; *c; c++) if (*c == '\n') *c = ' ';
             size_t L = strlen(fb.data);
             while (L && (fb.data[L - 1] == ' ' || fb.data[L - 1] == ';')) fb.data[--L] = '\0';
             Buf stmt; buf_init(&stmt);
-            buf_printf(&stmt, "if (__tur_lown_%u) { %s; }", i, fb.data);
+            if (tco_facts(fd)->owned_tco_ret_cmp && tco_ct_param(fd, i))
+                /* accumulate-and-return-self-tail-call-leaks: never the
+                 * container being returned */
+                buf_printf(&stmt, "if (__tur_lown_%u && (void *)(intptr_t)(%s) != "
+                                  TCO_LRET_TOKEN ") { %s; }", i, pn, fb.data);
+            else
+                buf_printf(&stmt, "if (__tur_lown_%u) { %s; }", i, fb.data);
             buf_putc(&stmt, '\0');
             any_scope_drops_push(ctx, stmt.data);
             buf_free(&stmt);

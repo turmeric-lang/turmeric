@@ -1,0 +1,4 @@
+TUR-E0201
+cannot copy unique value 'body'
+this closure consumes a value it captured, so it may be called at most once -- here it would be handed to a holder that may call it more than once
+'body' consumes a value it captured, so it may be called at most once -- it is called inside this loop's body

@@ -1,0 +1,41 @@
+;; vec-of-bare-nullary-ctor, under the flag: a vector whose first element is
+;; a nullary constructor nothing pinned, grounded by a later element or
+;; push, is an owned container like any other -- dropped at scope exit, its
+;; element boxes with it.  (The plain twin is vec-of-bare-nullary-ctor.)
+(defdata Res [a] (Fail) (Got a))
+
+(defn opt [x : (Option int)] : int
+  (match x
+    (Some v) v
+    (None)   0))
+
+(defn res [x : (Res float)] : float
+  (match x
+    (Got v) v
+    (Fail)  0.5))
+
+(defn sum2 [xs : (Vec (Option int))] : int
+  (+ (opt (vec-get xs 0)) (* 10 (opt (vec-get xs 1)))))
+
+(defn rsum2 [xs : (Vec (Res float))] : float
+  (+ (res (vec-get xs 0)) (* 10.0 (res (vec-get xs 1)))))
+
+(defn main [] : int
+  (println (sum2 (vec-of (None) (Some 3))))
+  (let [v [(None) (Some 4)]]
+    (println (sum2 v)))
+  (let [v [(None) (None) (Some 7)]]
+    (println (sum2 v))
+    (println (opt (vec-get v 2))))
+  (println (rsum2 (vec-of (Fail) (Got 4.25))))
+  (let [w (vec-new)]
+    (vec-push! w (None))
+    (vec-push! w (Some 5))
+    (println (sum2 w)))
+  (let [w (vec-new)]
+    (vec-push! w (Fail))
+    (vec-push! w (Got 2.25))
+    (println (rsum2 w)))
+  (let [a : (Vec (Option int)) (vec-of (None) (None))]
+    (println (sum2 a)))
+  0)

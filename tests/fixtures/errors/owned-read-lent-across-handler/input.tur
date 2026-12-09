@@ -1,0 +1,13 @@
+;; Under --enable=owned-containers a take frees what it hands back when
+;; nothing keeps it.  The handler main installs pops an element of `v`;
+;; `use1` calls the handler while main's read of that element is lent to it.
+;; Refused.
+(def ^mut handler : (fn [int] int) (fn [k : int] : int 0))
+
+(defn use1 [x : (Vec int)] : int (do (handler 1) (vec-len x)))
+
+(defn main [] : int
+  (let [v (vec-of (vec-of 1 2))]
+    (set! handler (fn [k : int] : int (do (vec-pop! v) 0)))
+    (println (use1 (vec-get v 0))))
+  0)

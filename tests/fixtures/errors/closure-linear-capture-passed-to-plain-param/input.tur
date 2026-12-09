@@ -1,0 +1,23 @@
+;; closure-capture-escapes-linearity made a lambda that consumes a captured
+;; ^linear value linear itself, so calling it twice is TUR-E0101.  Handing it
+;; to a plain (fn ...) parameter used to slip past that: the callee may call
+;; it any number of times.  It needs a ^linear parameter.
+(defopaque ^linear Res :int)
+(defn mk [v : int] : Res (:: v Res))
+(defn rel [r : Res] : int (:: r int))
+
+(defn call2 [f : (fn [] Res)] : int
+  (let [a (f) b (f)] (+ (rel a) (rel b))))
+
+;; a let-bound linear closure handed on
+(defn viaparam [k : int] : int
+  (let [w    (mk k)
+        body (fn [] : Res w)]
+    (call2 body)))
+
+;; the same, written in place
+(defn inplace [k : int] : int
+  (let [w (mk k)]
+    (call2 (fn [] : Res w))))
+
+(defn main [] : int 0)

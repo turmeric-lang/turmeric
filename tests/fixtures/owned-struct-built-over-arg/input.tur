@@ -1,0 +1,67 @@
+;; owned-containers-plan P5: a struct a function builds over the container
+;; it was handed -- a smart constructor -- is fresh where the argument is.
+;; A local owns it, a Vec takes it, and a lending callee's argument is freed
+;; after the call.
+(defstruct Holder [xs : (Vec int) n : int])
+
+;; Each path builds the struct over xs once.
+(defn wrap [xs : (Vec int)] : Holder (Holder xs (vec-len xs)))
+
+(defn wrap-at-least [xs : (Vec int) k : int] : Holder
+  (if (> k (vec-len xs))
+    (Holder xs k)
+    (Holder xs (vec-len xs))))
+
+(defn total [^borrow h : Holder] : int (+ (.n h) (vec-len (.xs h))))
+
+;; Built over the parameter through another such function.
+(defn wrap-via [xs : (Vec int)] : Holder (wrap xs))
+
+;; A local the struct holds, handed on as the function's value.
+(defn wrap-local [k : int] : Holder
+  (let [v (vec-of k k k)
+        h (wrap v)]
+    h))
+
+(defn eat-holder [h : Holder] : int (vec-len (.xs h)))
+
+(defn sum-all [hs : (Vec Holder)] : int
+  (let [^mut s 0
+        ^mut i 0]
+    (while (< i (vec-len hs))
+      (set! s (+ s (total (vec-get hs i))))
+      (set! i (+ i 1)))
+    s))
+
+(defn main [] : int
+  ;; A local bound to it owns both.
+  (let [h (wrap (vec-of 1 2 3))]
+    (println (total h)))
+  ;; In a loop: each turn's struct is freed.
+  (let [^mut s 0
+        ^mut i 0]
+    (while (< i 100)
+      (let [h (wrap-at-least (vec-of i i) 5)]
+        (set! s (+ s (total h))))
+      (set! i (+ i 1)))
+    (println s))
+  ;; Pushed into a Vec, which owns it.
+  (let [hs (vec-new)]
+    (vec-push! hs (wrap (vec-of 1 2)))
+    (vec-push! hs (wrap-at-least (vec-of 3) 4))
+    (println (sum-all hs)))
+  ;; Handed straight to a lending callee.
+  (println (eat-holder (wrap (vec-of 7 8))))
+  ;; A local handed to it: the struct holds the local, whose own scope
+  ;; frees it once the struct is done.
+  (let [v (vec-of 1 2)
+        h (wrap-via v)]
+    (vec-push! v 3)
+    (println (total h)))
+  (let [h (wrap-local 4)]
+    (println (total h)))
+  ;; A container field the local's own scope still frees.
+  (let [h2 (wrap (vec-new))]
+    (vec-push! (.xs h2) 9)
+    (println (total h2)))
+  0)

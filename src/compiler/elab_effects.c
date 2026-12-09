@@ -2371,17 +2371,29 @@ Expr *elab_perform(Elab *e, const Form *call) {
 typedef struct {
     const Symbol *effect;
     bool          performed;
-    Binding      *post[32];      /* bindings introduced after the perform: fresh per run */
+    Binding      *post[64];      /* bindings introduced after the perform: fresh per run */
     int           n_post;
+    bool          post_full;     /* post[] overflowed: some fresh binding went unrecorded */
     Binding      *seen[16];
     int           n_seen;
     Binding      *first;
     Binding      *via;           /* callee whose body holds `first`, or NULL */
     int           depth;
+    /* cps-recursive-sum-spine-never-dropped: the temporary twin of `first`.
+     * `(ins (build 2) (perform (Tick)))` builds a move-only value, then
+     * performs in a later argument, so each resume re-runs the call over the
+     * same value -- exactly what `first` reports when the value is let-bound. */
+    int           n_perf;        /* performs of the effect seen so far */
+    const Expr   *temp;
+    const Binding *temp_callee;
+    /* multishot-owned-local-dropped-once-per-run: a binding live across the
+     * perform whose scope-exit drop (an injected drop-glue defer) runs after
+     * it -- once per run, over the one value every run shares. */
+    Binding      *dropped;
 } Ms2bState;
 
 static void ms2b_walk(const Expr *x, Ms2bState *st) {
-    if (!x || st->first) return;
+    if (!x || st->first || st->temp || st->dropped) return;
     switch (x->kind) {
     case EX_VAR: {
         Binding *b = x->as.var.binding;
@@ -2395,8 +2407,10 @@ static void ms2b_walk(const Expr *x, Ms2bState *st) {
     case EX_LET:
         for (uint32_t i = 0; i < x->as.let_.n; i++) {
             ms2b_walk(x->as.let_.bindings[i].init, st);
-            if (st->performed && st->n_post < 32 && x->as.let_.bindings[i].binding)
-                st->post[st->n_post++] = x->as.let_.bindings[i].binding;
+            if (st->performed && x->as.let_.bindings[i].binding) {
+                if (st->n_post < 64) st->post[st->n_post++] = x->as.let_.bindings[i].binding;
+                else st->post_full = true;
+            }
         }
         ms2b_walk(x->as.let_.body, st);
         return;
@@ -2415,15 +2429,30 @@ static void ms2b_walk(const Expr *x, Ms2bState *st) {
     }
     case EX_CALL: {
         const Binding *fb = x->as.call_.fn_binding;
+        const Expr *tmp = NULL;
+        int tmp_perf = 0;
         for (uint32_t i = 0; i < x->as.call_.n_args; i++) {
             const Expr *a = x->as.call_.args[i];
             /* A `^borrow` parameter reads without consuming: a bare variable
              * passed there is not used up by a second run. */
-            if (a && a->kind == EX_VAR && fb && fb->type.kind == TY_FN
+            bool borrow = fb && fb->type.kind == TY_FN
                 && i < fb->type.as.fn.arity && fb->type.as.fn.arg_flags
-                && FN_ARG_FLAG(fb->type.as.fn, i, FA_BORROW))
+                && FN_ARG_FLAG(fb->type.as.fn, i, FA_BORROW);
+            if (a && a->kind == EX_VAR && borrow)
                 continue;
             ms2b_walk(a, st);
+            if (st->first || st->temp) return;
+            const Expr *pa = a;
+            while (pa && pa->kind == EX_ASCRIBE) pa = pa->as.ascribe_.inner;
+            if (!tmp && !borrow && pa && pa->kind != EX_VAR &&
+                (pa->type.copy_kind == CK_UNIQUE || pa->type.copy_kind == CK_LINEAR)) {
+                tmp = pa;
+                tmp_perf = st->n_perf;
+            } else if (tmp && st->n_perf > tmp_perf) {
+                st->temp = tmp;
+                st->temp_callee = fb;
+                return;
+            }
         }
         /* Follow a call to a function whose body is known: it may hold a linear
          * value across a perform of the effect, or perform it outright. */
@@ -2437,18 +2466,66 @@ static void ms2b_walk(const Expr *x, Ms2bState *st) {
         if (sub.first) {
             st->first = sub.first;
             st->via   = sub.via ? sub.via : (Binding *)cb;
+        } else if (sub.dropped) {
+            st->dropped = sub.dropped;
+            st->via     = sub.via ? sub.via : (Binding *)cb;
+        } else if (sub.temp) {
+            st->temp = sub.temp;
+            st->temp_callee = sub.temp_callee;
+            st->via = sub.via ? sub.via : (Binding *)cb;
         } else if (sub.performed) {
             st->performed = true;
+            st->n_perf++;
         }
         return;
     }
     case EX_BUILTIN:
         for (uint32_t i = 0; i < x->as.builtin.n; i++) ms2b_walk(x->as.builtin.args[i], st);
         return;
+    /* multishot-owned-local-dropped-once-per-run: a resume re-runs the rest
+     * of the iteration that performed and every later one, so a loop that
+     * performs is walked a second time with the first pass's state -- what
+     * its head and body bind before the perform is not fresh in the next
+     * iteration's run.  The bindings it made are scoped to one iteration,
+     * so post[] is rolled back between the passes. */
+    case EX_WHILE: {
+        int n_post0 = st->n_post;
+        bool before = st->performed;
+        ms2b_walk(x->as.while_.cond, st);
+        ms2b_walk(x->as.while_.body, st);
+        if (st->performed && !before) {
+            st->n_post = n_post0;
+            ms2b_walk(x->as.while_.cond, st);
+            ms2b_walk(x->as.while_.body, st);
+        }
+        st->n_post = n_post0;
+        return;
+    }
     case EX_PERFORM: {
         const PerformExpr *pf = x->as.perform_.perform;
         for (uint32_t i = 0; pf && i < pf->n_args; i++) ms2b_walk(pf->args[i], st);
-        if (pf && pf->effect_name == st->effect) st->performed = true;
+        if (pf && pf->effect_name == st->effect) { st->performed = true; st->n_perf++; }
+        return;
+    }
+    /* multishot-owned-local-dropped-once-per-run: an injected scope-exit drop
+     * (rc / ref local, a struct's rc / ref field, a Drop opaque) reached after
+     * the perform releases a value bound before it.  Every run of the
+     * continuation reaches it, and every run shares that value -- a `ref` or
+     * an rc count is heap data, which the runs share -- so the second run
+     * frees it again.  An owned container's drop is stripped from a CPS body
+     * (it leaks there), so it is no hazard. */
+    case EX_DEFER: {
+        if (!st->performed || st->post_full || !x->as.defer_.is_drop_glue ||
+            x->as.defer_.owned_container_drop)
+            return;
+        for (uint8_t i = 0; i < x->as.defer_.n_captures; i++) {
+            Binding *b = x->as.defer_.captures[i];
+            if (!b || b->is_global) continue;
+            bool fresh = false;
+            for (int j = 0; j < st->n_post && !fresh; j++)
+                if (st->post[j] == b) fresh = true;
+            if (!fresh) { st->dropped = b; return; }
+        }
         return;
     }
     default:
@@ -2764,6 +2841,38 @@ static Expr *elab_handle_impl(Elab *e, const Form *call, bool shallow) {
             memset(&st, 0, sizeof st);
             st.effect = cases[i].effect_name;
             ms2b_walk(body, &st);
+            if (!st.first && st.temp) {
+                char cn[160] = "";
+                if (st.temp_callee && st.temp_callee->name)
+                    snprintf(cn, sizeof cn, " passed to '%s'", st.temp_callee->name->name);
+                char vn[160] = "";
+                if (st.via && st.via->name)
+                    snprintf(vn, sizeof vn, " in '%s'", st.via->name->name);
+                diag_emit_with_code(DIAG_ERROR, st.temp->span,
+                    TUR_E0500_MULTISHOT_UNIQUE_CAPTURE,
+                    "a %s value of type '%s'%s%s is built before a perform in a "
+                    "later argument, answered by a ^multishot handler -- each "
+                    "resume re-runs the call with the same value",
+                    st.temp->type.copy_kind == CK_UNIQUE ? "unique (move-only)" : "linear",
+                    type_name(st.temp->type), cn, vn);
+                diag_emit(DIAG_NOTE, st.temp->span,
+                    "bind the perform's result with `let` first, then build the value");
+            }
+            if (!st.first && st.dropped && st.dropped->name) {
+                char vn[160] = "";
+                if (st.via && st.via->name)
+                    snprintf(vn, sizeof vn, " in '%s'", st.via->name->name);
+                diag_emit_with_code(DIAG_ERROR, body->span,
+                    TUR_E0500_MULTISHOT_UNIQUE_CAPTURE,
+                    "'%s'%s owns a value its scope frees, and is live across a "
+                    "perform answered by a ^multishot handler -- each resume "
+                    "re-runs the rest of the body, so the value would be freed "
+                    "once per run",
+                    st.dropped->name->name, vn);
+                diag_emit(DIAG_NOTE, st.dropped->span,
+                    "bind '%s' after the perform, so each run makes its own",
+                    st.dropped->name->name);
+            }
             if (st.first)
 {
                 const char *kind = st.first->type.copy_kind == CK_UNIQUE

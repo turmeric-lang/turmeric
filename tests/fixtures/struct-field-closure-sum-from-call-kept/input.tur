@@ -1,0 +1,31 @@
+;; struct-field-closure-sum-from-call-kept: the negative side of
+;; struct-field-closure-sum-from-call-freed.  A struct a call returns is
+;; freed only when the callee built the field fresh: one read off a global
+;; (`get-g`), handed back from a parameter (`id`), or stored somewhere that
+;; outlives the call (`stash`, `keep`) must stay live, so every read below
+;; still sees its closure.
+;; must NOT free what something else keeps
+(defdata Box (B (fn [int] int)) (E))
+(defstruct V [b : Box n : int])
+(def ^mut keep : V (V (E) 0))
+(def gv : V (V (B (fn [x : int] : int (+ x 100))) 1))
+(defn get-g [] : V gv)
+(defn id [w : V] : V w)
+(defn get-v [k : int] : V
+  (let [w (V (B (fn [x : int] : int (* x k))) 3)] w))
+(defn stash [k : int] : int
+  (let [w (V (B (fn [x : int] : int (* x k))) 3)] (set! keep w) k))
+(defn fld-g [] : Box (.b (get-g)))
+(defn main [] : int
+  (println (match (.b (get-g)) (B h) (h 2) (E) 0))
+  (println (.n (get-g)))
+  (println (match (.b (get-g)) (B h) (h 3) (E) 0))
+  (println (match (fld-g) (B h) (h 4) (E) 0))
+  (println (match (.b (id (get-v 2))) (B h) (h 2) (E) 0))
+  (set! keep (get-v 4))
+  (println (match (.b keep) (B h) (h 5) (E) 0))
+  (println (stash 6))
+  (println (match (.b keep) (B h) (h 5) (E) 0))
+  (println (.n (V (E) 7)))
+  (println (match (.b gv) (B h) (h 9) (E) 0))
+  0)

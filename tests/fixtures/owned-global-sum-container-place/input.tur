@@ -1,0 +1,48 @@
+;; owned-containers-plan P7 (--enable=owned-containers): a `^mut` global of a
+;; defdata whose constructors hold containers is a place.  A `set!` frees the
+;; containers the old constructor held, then its node; a `match` on the
+;; global binds them for the arm (counted, so a `set!` under it parks the
+;; free until the arm is done).  Its new value is a constructor over fresh
+;; containers or locals (moved), or a call of a function that builds one.
+;; A function that is lent `(& mode)` and keeps nothing of it reads it.
+(defdata Mode (Idle) (Drag (Vec int) int) (Pick int) (Tag (MutableMap int int) (Vec int)))
+(def ^mut mode : Mode (Idle))
+
+(defn total [m : Mode] : int
+  (match m
+    (Idle) 0
+    (Drag v k) (+ (vec-len v) k)
+    (Pick n) n
+    (Tag t xs) (+ (mutmap-len t) (vec-len xs))))
+(defn total-ref [m : (& Mode)] : int (total @m))
+(defn reset! [] : nil (set! mode (Pick 100)))
+(defn build [n : int] : Mode
+  (let [v (vec-new)]
+    (vec-push! v n)
+    (Drag v n)))
+
+(defn main [] : int
+  (println (total-ref (& mode)))                 ; 0
+  (set! mode (Drag (vec-of 1 2 3) 4))
+  (println (total-ref (& mode)))                 ; 3 + 4
+  ;; change the container in place, through the match
+  (match mode (Drag v k) (vec-push! v 9) (Idle) nil (Pick n) nil (Tag t xs) nil)
+  (println (total-ref (& mode)))                 ; 4 + 4
+  (println (total-ref (& mode)))
+  ;; a set! under the match parks the free of the Vec the arm reads
+  (println (match mode
+             (Drag v k) (do (reset!) (vec-len v))
+             (Idle) -1 (Pick n) -2 (Tag t xs) -3)) ; 4
+  (println (total-ref (& mode)))                 ; 100
+  (let [w (vec-of 7 7)]
+    (set! mode (Drag w 1)))
+  (println (total-ref (& mode)))                 ; 2 + 1
+  (set! mode (build 5))
+  (println (total-ref (& mode)))                 ; 1 + 5
+  (let [t (mutmap-new)]
+    (mutmap-set! t 1 1 2)
+    (set! mode (Tag t (vec-of 1))))
+  (println (total-ref (& mode)))                 ; 1 + 1
+  (set! mode (if (> (total-ref (& mode)) 1) (Idle) (Pick 3)))
+  (println (total-ref (& mode)))                 ; 0
+  0)

@@ -1,0 +1,2 @@
+owned-container-lent-across-handler/input.tur:18:17: error [TUR-E0720]
+this container is lent to `g`, which holds a read of one of its elements while it calls code it cannot see

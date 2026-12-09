@@ -1,0 +1,35 @@
+;; A self tail call handed an element read -- `(go (+ k 1) (vec-get g 0))` --
+;; for a parameter spelled at its concrete type.  The backedge evaluates its
+;; arguments into temporaries typed as the parameters; an element read is
+;; emitted as the carrier word, so the temporary of a container parameter
+;; was initialised from an `int64_t` (-Wint-conversion, an error under GCC
+;; 14) and that of a struct parameter did not compile at all.  The word is
+;; now bridged to the parameter's type, as a direct call's argument is.
+(defstruct P1 [x : int])
+(defstruct P3 [x : int y : float z : int])
+;; an element read handed to a self tail call's container parameter
+(defn go1 [k : int prev : (Vec int)] : int
+  (if (= k 5)
+    (vec-len prev)
+    (let [g (vec-new)]
+      (vec-push! g (vec-of k k))
+      (go1 (+ k 1) (vec-get g 0)))))
+;; ...to a narrow struct parameter
+(defn go2 [k : int p : P1] : int
+  (if (= k 5)
+    (.x p)
+    (let [ps (vec-new)]
+      (vec-push! ps (P1 (* k 10)))
+      (go2 (+ k 1) (vec-get ps 0)))))
+;; ...to a wide struct parameter
+(defn go3 [k : int p : P3] : float
+  (if (= k 5)
+    (+ (.y p) (as float (.z p)))
+    (let [ps (vec-new)]
+      (vec-push! ps (P3 k 2.5 (* k 3)))
+      (go3 (+ k 1) (vec-get ps 0)))))
+(defn main [] : int
+  (println (go1 0 (vec-new)))
+  (println (go2 0 (P1 1)))
+  (println (go3 0 (P3 0 0.25 0)))
+  0)

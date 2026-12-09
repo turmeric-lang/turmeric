@@ -1,0 +1,41 @@
+;; A `&mut T` parameter handed on: to a `&T` slot (an implicit reborrow, as
+;; Rust's `&*r`) and to `&mut T` slots in sequence.  Each call's borrow ends
+;; when the call does, so the parameter is not moved by the first one.
+(defstruct Acc [n : int hits : int])
+
+(defn rd [a : &Acc] : int (.hits a))
+
+(defn bump! [a : &mut Acc] : int
+  (do (set! (.hits a) (+ (.hits a) 1))
+      (.hits a)))
+
+(defn go [r : &mut Acc] : int
+  (do (bump! r)
+      (bump! r)
+      (+ (rd r) (rd r))))
+
+(defn push2! [v : &mut (Vec int) x : int] : int
+  (do (vec-push! @v x)
+      (vec-len @v)))
+
+(defn total [v : &(Vec int)] : int
+  (let [^mut s 0
+        ^mut i 0]
+    (while (< i (vec-len @v))
+      (set! s (+ s (vec-get @v i)))
+      (set! i (+ i 1)))
+    s))
+
+(defn fill! [v : &mut (Vec int)] : int
+  (do (push2! v 3)
+      (push2! v 4)
+      (total v)))
+
+(defn main [] : int
+  (let [^mut a (Acc 1 0)
+        ^mut v (vec-of 1 2)]
+    (println (go &mut a))      ; 4
+    (println (.hits a))        ; 2
+    (println (fill! &mut v))   ; 10
+    (println (vec-len v))      ; 4
+    0))

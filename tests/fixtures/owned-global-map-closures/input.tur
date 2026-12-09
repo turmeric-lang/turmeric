@@ -1,0 +1,62 @@
+;; owned-containers-plan P7 (--enable=owned-containers): a persistent Map
+;; owns the closures in it.  Its versions share entries, so hamt.c counts the
+;; entries holding each closure (bit 3 of map-assoc's `owned`, set under the
+;; flag), and the last version holding one drops it.
+;;
+;; A `^mut` global Map of closures -- a route table -- is a container place:
+;; `set!` frees the version it replaces, and with it each closure no other
+;; version holds (the route `route!` overwrote, the one `unroute!` removed).
+;; A call through a route, `((map-get routes k) x)`, is counted, so a route
+;; that re-routes itself while it runs is freed once it returns.  `route!`
+;; stores its closure parameter (it is consumed).  The locals in `versions`
+;; share closures between versions; each is dropped with the last one.
+;;
+;; Leak-checked: flag off, every replaced closure and version leaks (1984 B
+;; in 63 allocations).
+
+(def ^mut routes : (Map int (fn [int] int)) (map-new))
+
+(defn route! [k : int f : (fn [int] int)] : nil
+  (set! routes (map-assoc routes k f)))
+
+(defn unroute! [k : int] : nil
+  (set! routes (map-dissoc routes k)))
+
+(defn dispatch [k : int x : int] : int
+  (if (map-has? routes k) ((map-get routes k) x) -1))
+
+(defn adder [k : int] : (fn [int] int) (fn [x : int] : int (+ x k)))
+
+(defn sum-at [m : (Map int (fn [int] int)) x : int] : int
+  (+ ((map-get m 1) x) ((map-get m 2) x)))
+
+(defn versions [] : nil
+  (let [z (:: (map-new) (Map int (fn [int] int)))
+        a (map-assoc z 1 (adder 10))
+        b (map-assoc a 2 (adder 20))
+        c (map-assoc b 1 (adder 30))
+        d (map-dissoc c 2)
+        e (map-merge d b)]
+    (println ((map-get a 1) 1))
+    (println (sum-at b 1))
+    (println (sum-at c 1))
+    (println ((map-get d 1) 1))
+    (println (sum-at e 1))
+    (println (map-count e))))
+
+(defn main [] : int
+  (versions)
+  (route! 1 (adder 10))
+  (route! 2 (adder 20))
+  (println (dispatch 1 1))
+  (println (dispatch 2 1))
+  (route! 1 (adder 30))
+  (println (dispatch 1 1))
+  (unroute! 2)
+  (println (dispatch 2 1))
+  (route! 3 (fn [x : int] : int (do (route! 3 (adder 300)) (unroute! 1) (+ x 3))))
+  (println (dispatch 3 1))
+  (println (dispatch 3 1))
+  (println (dispatch 1 1))
+  (println (map-count routes))
+  0)

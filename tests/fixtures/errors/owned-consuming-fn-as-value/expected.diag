@@ -1,0 +1,2 @@
+owned-consuming-fn-as-value/input.tur:17:15: error [TUR-E0719]
+'install' keeps the function it is handed as 'f'

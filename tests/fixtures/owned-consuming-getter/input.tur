@@ -1,0 +1,47 @@
+;; owned-containers-plan P5: a getter that takes its struct by value,
+;; `(defn tag-of [o : H] (.tag o))`, frees nothing of it, so a call of it is
+;; the field read: the caller keeps owning the struct and its containers.
+(defstruct H [ys : (Vec int) tag : (Vec int)])
+
+(defn mk [k : int] : H (H (vec-of k) (vec-of k k)))
+
+(defn tag-of [o : H] : (Vec int) (.tag o))
+
+;; A getter of a getter.
+(defn tag-again [o : H] : (Vec int) (tag-of o))
+
+;; A function that only reads through the getter lends its struct.
+(defn tag-len [o : H] : int (vec-len (tag-of o)))
+
+;; One that hands the field out of a struct it built.
+(defn take-tag [k : int] : (Vec int)
+  (let [o (mk k)]
+    (tag-of o)))
+
+(defn main [] : int
+  ;; Of a struct local, in the same `let` and in an inner one.
+  (let [o (mk 1)
+        t (tag-of o)]
+    (println (vec-len t)))
+  (let [o (mk 2)]
+    (let [t (tag-of o)]
+      (println (vec-len t))))
+  ;; A struct built there.
+  (println (vec-len (tag-of (mk 3))))
+  (let [t (tag-of (mk 4))]
+    (println (vec-len t)))
+  ;; An element read: a borrow.
+  (let [hs (vec-new)]
+    (vec-push! hs (mk 5))
+    (println (vec-len (tag-of (vec-get hs 0)))))
+  ;; Lent through a reading function, and handed out of one.
+  (let [o (mk 6)]
+    (println (tag-len o)))
+  (let [t (take-tag 7)]
+    (println (vec-len t)))
+  ;; A getter of a getter, and a write through the view.
+  (let [o (mk 8)
+        t (tag-again o)]
+    (vec-push! t 9)
+    (println (vec-len t)))
+  0)

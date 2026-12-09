@@ -1,0 +1,6 @@
+;; ascribe-nil-typed-value-emits-invalid-c, the `atomically` spelling: a block
+;; whose value is `nil` declares no result variable, and the ascription named
+;; one that was never declared (a cc error); the interpreter printed 1, then 0.
+(defn main [] : int
+  (println (:: (atomically (stm (println 1))) int))
+  0)

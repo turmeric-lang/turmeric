@@ -1,0 +1,42 @@
+;; cps-byvalue-sum-of-closures-evicts, the signature half: a by-value sum of
+;; closures returned by a function that performs, or handed as an argument to
+;; one, evicted the function (SIG-REJECT) until the CPS slot gate admitted it.
+;; It crosses as `(Option (fn [int] int))` already did.  Not leak-checked: a
+;; sum that crosses a performing function's signature still leaks its
+;; closure, as the Option does (docs/reported/cps-closure-sum-across-signature-leaks.md).
+;; run4/run5: a constructor whose argument is a constructor of a capturing
+;; closure, `(V (B (fn ..)) 3)`, evicted the function too ("indirect call
+;; (non-atomic args)"); it binds as the let-bound `(let [o (B ..)] (V o 3))`.
+(defeffect Ask [] : int)
+(defdata Box (B (fn [int] int)) (E))
+(defn mkp [k : int] : Box
+  (let [j (perform (Ask))]
+    (if (> j 0) (B (fn [x : int] : int (+ x k j))) (E))))
+(defn use [o : Box] : int
+  (let [j (perform (Ask))]
+    (match o (B h) (h j) (E) -1)))
+(defn run1 [k : int] : int
+  (match (mkp k) (B h) (h 1) (E) 0))
+(defn run2 [k : int] : int
+  (use (B (fn [x : int] : int (* x k)))))
+(defn run3 [k : int] : int
+  (let [o (mkp k)] (use o)))
+(defstruct V [b : Box n : int])
+(defstruct W [b : (Option (fn [int] int)) n : int])
+(defn run4 [k : int] : int
+  (let [w (V (B (fn [x : int] : int (+ x k))) 3)
+        j (perform (Ask))]
+    (match (.b w) (B h) (+ (h j) (.n w)) (E) 0)))
+(defn run5 [k : int] : int
+  (let [w (W (Some (fn [x : int] : int (* x k))) 3)
+        j (perform (Ask))]
+    (match (.b w) (Some h) (+ (h j) (.n w)) (None) 0)))
+(defn main [] : int
+  (println (handle (run1 10) (Ask [] k) (resume k 7)))
+  (println (handle (run1 10) (Ask [] k) (resume k 0)))
+  (println (handle (run2 10) (Ask [] k) (resume k 3)))
+  (println (handle (run3 10) (Ask [] k) (resume k 2)))
+  (println (handle (run3 10) (Ask [] k) (resume k 0)))
+  (println (handle (run4 10) (Ask [] k) (resume k 5)))
+  (println (handle (run5 10) (Ask [] k) (resume k 5)))
+  0)

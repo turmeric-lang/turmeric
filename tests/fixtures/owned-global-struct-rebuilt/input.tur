@@ -1,0 +1,69 @@
+;; owned-containers-plan P7 S2 (--enable=owned-containers): a `^mut` global
+;; struct that owns its containers, handed whole to functions by reference.
+;; Handing the struct itself moves it, so a function that only reads it
+;; takes `[s : &State]` and is called `(render (& state))`.
+;;
+;;   render  -- lent: its container fields are read and lent, nothing kept
+;;   step    -- rebuilds the struct from `(& state)`: `items` handed back,
+;;              `seen` a new version (the old one is freed by the `set!`),
+;;              or the struct itself once it is done (`@s`)
+;;   regrow  -- rebuilds over a fresh Vec it fills first (the old one freed)
+;;   fresh   -- rebuilds over fresh containers alone
+;;   peek-then-reset -- lent, and reassigns the global mid-call: the old
+;;              containers are parked until it returns, so the `items` it
+;;              read before the `set!` is still there
+;;
+;; A struct local lent the same way is dropped at its scope exit.
+;; Leak-checked: flag off, every replaced container leaks (792 B in 25
+;; allocations).
+
+(defstruct State [items : (Vec int) seen : (Map int int) ticks : int])
+
+(def ^mut state : State (State (vec-new) (map-new) 0))
+
+(defn render [s : &State] : nil
+  (println (vec-len (. @s items)))
+  (println (map-count (. @s seen))))
+
+(defn step [s : &State dt : int] : State
+  (if (> (. @s ticks) 40)
+    @s
+    (State (. @s items)
+           (map-assoc (. @s seen) (. @s ticks) dt)
+           (+ (. @s ticks) dt))))
+
+(defn regrow [s : &State] : State
+  (let [v (vec-new)]
+    (vec-push! v (vec-len (. @s items)))
+    (vec-push! v 7)
+    (State v (. @s seen) (. @s ticks))))
+
+(defn fresh [] : State
+  (State (vec-of 1 2 3) (map-new) 0))
+
+(defn peek-then-reset [s : &State] : int
+  (let [old (. @s items)]
+    (set! state (fresh))
+    (+ (* 10 (vec-len old)) (vec-len (. @s items)))))
+
+(defn count-to [s : &State n : int] : int
+  (if (= n 0)
+    (vec-len (. @s items))
+    (count-to s (- n 1))))
+
+(defn main [] : int
+  (vec-push! (. state items) 4)
+  (let [^mut i 0]
+    (while (< i 5)
+      (set! state (step (& state) 16))
+      (render (& state))
+      (set! i (+ i 1))))
+  (set! state (regrow (& state)))
+  (render (& state))
+  (println (peek-then-reset (& state)))
+  (render (& state))
+  (println (count-to (& state) 3))
+  (let [l (State (vec-of 5 6) (map-new) 0)]
+    (render (& l))
+    (println (count-to (& l) 2)))
+  0)

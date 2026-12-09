@@ -1,0 +1,65 @@
+;; owned-containers P5: a local built into a struct constructor that is
+;; handed straight to a parameter the callee only lends is lent with the
+;; struct, so its own scope-exit drop frees it.
+(defstruct S [n : int v : (Vec int)])
+(defstruct T [a : (Vec int) b : (Vec int)])
+(defstruct O [k : int s : S])
+
+(defn rs [s : S] : int (+ (. s n) (vec-len (. s v))))
+(defn rt [t : T] : int (+ (vec-len (. t a)) (vec-len (. t b))))
+(defn ro [o : O] : int (+ (. o k) (vec-len (. (. o s) v))))
+(defn via [v : (Vec int)] : int (rs (S 1 v)))
+
+;; a container local in a constructor
+(defn plain [] : int
+  (let [v (vec-of 1 2)]
+    (rs (S 3 v))))
+
+;; read and grown after the lending call
+(defn after [] : int
+  (let [v (vec-of 1 2)]
+    (let [r (rs (S 3 v))]
+      (vec-push! v 9)
+      (+ r (vec-len v)))))
+
+;; nested constructors
+(defn nested [] : int
+  (let [v (vec-of 1 2 3)]
+    (ro (O 1 (S 3 v)))))
+
+;; a struct local built into an outer struct
+(defn whole [] : int
+  (let [s (S 2 (vec-of 5))]
+    (ro (O 1 s))))
+
+;; a fresh field beside the local
+(defn mixed [] : int
+  (let [v (vec-of 1 2)]
+    (rt (T (vec-of 7) v))))
+
+;; a parameter lent through a constructor
+(defn through [] : int
+  (let [v (vec-of 1 2 3 4)]
+    (via v)))
+
+;; a field of a struct local, rewrapped
+(defn field [] : int
+  (let [s (S 2 (vec-of 5 6))]
+    (+ (rs (S 9 (. s v))) (. s n))))
+
+;; a callee defined below
+(defn forward [] : int
+  (let [v (vec-of 4 4 4)]
+    (later (S 0 v))))
+(defn later [s : S] : int (vec-len (. s v)))
+
+(defn main [] : int
+  (println (plain))
+  (println (after))
+  (println (nested))
+  (println (whole))
+  (println (mixed))
+  (println (through))
+  (println (field))
+  (println (forward))
+  0)

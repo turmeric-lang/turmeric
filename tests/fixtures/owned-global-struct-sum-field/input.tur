@@ -1,0 +1,76 @@
+;; owned-containers-plan P7 (--enable=owned-containers): a `^mut` struct
+;; global whose field holds a sum of containers -- a defdata on the int64
+;; carrier (a node) or a `(Result C E)` (a by-value tagged struct) -- is a
+;; place.  A `set!` of the struct frees the containers the old sum held
+;; when the new value does not hold that same sum (it may take the global's
+;; own, `(. g f)`, once), and releases the old node; a store into the field,
+;; `(set! (.f g) v)`, frees the old one.  The new sum is a constructor over
+;; fresh containers or locals (moved), a local (moved), or a call of a
+;; function that builds one.  A function that only reads the sum through a
+;; `(& Mode)` parameter is lent it, `(f (& (. g f)))`.
+(defdata Mode (Idle) (Drag (Vec int) int))
+(defstruct Two [a : Mode b : Mode])
+(defstruct Run [res : (Result (Vec int) int) n : int])
+(defstruct Inner [m : Mode k : int])
+(defstruct Outer [in : Inner items : (Vec int)])
+
+(def ^mut two : Two (Two (Drag (vec-of 1 2) 3) (Idle)))
+(def ^mut run : Run (Run (Err 0) 0))
+(def ^mut outer : Outer (Outer (Inner (Idle) 0) (vec-new)))
+
+(defn size [m : (& Mode)] : int
+  (match m
+    (Drag v k) (+ (* 10 k) (vec-len v))
+    (Idle)     0))
+
+(defn res-size [r : (& (Result (Vec int) int))] : int
+  (match r
+    (Ok v)  (vec-len v)
+    (Err e) (- 0 e)))
+
+(defn make [n : int] : Mode
+  (let [v (vec-new)]
+    (vec-push! v n)
+    (vec-push! v n)
+    (Drag v n)))
+
+(defn show-two [] : int
+  (println (+ (* 1000 (size (& (. two a)))) (size (& (. two b)))))
+  0)
+
+(defn main [] : int
+  (show-two)
+  ;; swap the two sums: neither is freed
+  (set! two (Two (. two b) (. two a)))
+  (show-two)
+  ;; keep one, replace the other with a built one: the old Idle goes
+  (set! two (Two (. two b) (make 4)))
+  (show-two)
+  ;; a store into one field frees the sum it replaces
+  (let [m (make 5)]
+    (set! (.b two) m))
+  (show-two)
+  (set! (.a two) (Idle))
+  (show-two)
+  ;; a match on the field changes its container in place
+  (match (. two b)
+    (Drag v k) (do (vec-push! v 9) 0)
+    (Idle)     0)
+  (show-two)
+  ;; a local Vec moved into the new sum
+  (let [v (vec-of 1 2 3 4)]
+    (set! two (Two (Drag v 0) (Idle))))
+  (show-two)
+  ;; a Result field
+  (set! run (Run (Ok (vec-of 7 8 9)) 1))
+  (println (res-size (& (. run res))))
+  (set! run (Run (. run res) 2))
+  (println (res-size (& (. run res))))
+  (set! (.res run) (Err 4))
+  (println (res-size (& (. run res))))
+  ;; a sum in a nested struct
+  (set! outer (Outer (Inner (make 6) 1) (vec-of 1)))
+  (println (size (& (. (. outer in) m))))
+  (set! outer (Outer (Inner (Idle) 2) (vec-new)))
+  (println (size (& (. (. outer in) m))))
+  0)

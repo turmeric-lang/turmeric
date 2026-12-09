@@ -1,0 +1,17 @@
+;; owned-containers-plan P7: a read of a global's element may not be used
+;; after a call that may take an element out of the global -- here one
+;; defined after its caller, so the check waits for its facts.
+(def ^mut G (vec-of (vec-of 1 2) (vec-of 3)))
+
+(defn run [] : int
+  (let [x (vec-get G 1)]
+    (popper)
+    (vec-len x)))
+
+(defn popper [] : int
+  (let [y (vec-pop! G)]
+    (vec-len y)))
+
+(defn main [] : int
+  (println (run))
+  0)

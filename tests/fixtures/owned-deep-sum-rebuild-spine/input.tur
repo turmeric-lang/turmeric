@@ -1,0 +1,86 @@
+;;; owned-deep-sum-rebuild-spine -- a rebuild function takes a parameter
+;;; apart wherever its value's paths meet a `match` on it -- under an `if`,
+;;; in an arm of a match on another parameter (zip, merge), past a test a
+;;; `^borrow` callee reads a number for -- and walks it out on a path that
+;;; never names it (take-n's `(Nil)` when n is 0).  The
+;;; nodes it leaves behind are freed where the caller hands it an owner.
+;;; Run under ASan's leak check.
+;; owned-containers-plan P5 (round 114)
+(defdata L (Nil) (Cons (Vec int) L))
+
+(defn mk [n : int] : L
+  (if (= n 0) (Nil) (Cons (vec-of n) (mk (- n 1)))))
+
+(defn up [n : int] : L
+  (if (= n 0) (Nil) (Cons (vec-of (* 2 n)) (up (- n 1)))))
+
+(defn sum [^borrow l : L] : int
+  (match l
+    (Nil) 0
+    (Cons v r) (+ (vec-get v 0) (sum r))))
+
+;; the second parameter taken apart in an arm of the first's match
+(defn zip [a : L b : L] : L
+  (match a
+    (Nil) b
+    (Cons v r) (match b
+                 (Nil) (Cons v r)
+                 (Cons w s) (Cons v (Cons w (zip r s))))))
+
+;; ...rebuilt on the next call
+(defn merge [a : L b : L] : L
+  (match a
+    (Nil) b
+    (Cons v r) (match b
+                 (Nil) (Cons v r)
+                 (Cons w s) (if (> (vec-get v 0) (vec-get w 0))
+                              (Cons v (merge r (Cons w s)))
+                              (Cons w (merge (Cons v r) s))))))
+
+;; the match under an `if` whose other arm never names the parameter
+(defn take-n [l : L n : int] : L
+  (if (<= n 0)
+    (Nil)
+    (match l
+      (Nil) (Nil)
+      (Cons v r) (Cons v (take-n r (- n 1))))))
+
+;; ...the test a number a ^borrow callee reads out of it, bound ahead
+(defn len [^borrow l : L] : int
+  (match l
+    (Nil) 0
+    (Cons v r) (+ 1 (len r))))
+
+(defn halve [l : L] : L
+  (let [n (len l)]
+    (if (< n 2)
+      (Nil)
+      (match l
+        (Nil) (Nil)
+        (Cons v r) (Cons v (halve r))))))
+
+;; ...a fresh value on that arm
+(defn reset-or-tail [l : L d : bool] : L
+  (let [k 1]
+    (if d
+      (mk k)
+      (match l
+        (Nil) (Nil)
+        (Cons v r) r))))
+
+(defn main [] : int
+  (println (sum (zip (mk 3) (mk 2))))
+  (println (sum (zip (mk 1) (mk 3))))
+  (println (sum (merge (up 3) (mk 4))))
+  (println (sum (take-n (mk 5) 2)))
+  (println (sum (take-n (mk 5) 0)))
+  (println (sum (take-n (mk 2) 7)))
+  (println (sum (halve (mk 4))))
+  (println (sum (halve (mk 1))))
+  (println (sum (reset-or-tail (mk 3) true)))
+  (println (sum (reset-or-tail (mk 3) false)))
+  (let [a (mk 3)
+        b (take-n a 2)
+        c (zip b (mk 2))]
+    (println (sum c)))
+  0)

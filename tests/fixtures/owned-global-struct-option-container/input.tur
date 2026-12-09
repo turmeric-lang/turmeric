@@ -1,0 +1,84 @@
+;; owned-containers-plan P7: a struct global's `(Option (Vec int))` field --
+;; the Vec's pointer, or 0 for `None` -- is owned by the global, as its Vec
+;; fields are.  A `set!` of the global frees the container it held unless
+;; the new value takes it back (`keep-in`), a store into the field frees
+;; the one it replaces, a function handed `(& g)` may read it, and one the
+;; arm of a `match` is using when a call reassigns the global is parked
+;; until the match is done.  A nested part's field is owned the same way.
+(defstruct Sel [items : (Vec int) path : (Option (Vec int)) n : int])
+(defstruct Inner [tag : int path : (Option (Vec int))])
+(defstruct Outer [in : Inner xs : (Vec int)])
+
+(def ^mut st : Sel (Sel (vec-new) None 0))
+(def ^mut g : Outer (Outer (Inner 0 None) (vec-new)))
+
+(defn path-len [] : int
+  (match (. st path)
+    (Some v) (vec-len v)
+    (None)   -1))
+
+(defn has-path [] : bool
+  (some? (. st path)))
+
+(defn bump [s : (& Sel)] : int
+  (match (. @s path)
+    (Some v) (+ (vec-len v) (vec-len (. @s items)))
+    (None)   0))
+
+(defn step [s : (& Sel)] : Sel
+  (Sel (. @s items) (Some (vec-of 4 5 6 7)) (+ (. @s n) 1)))
+
+(defn plen [] : int
+  (match (. (. g in) path)
+    (Some v) (vec-len v)
+    (None)   -1))
+
+(defn reset-mid [] : int
+  (do (set! g (Outer (Inner 9 None) (vec-new))) 0))
+
+;; The arm's container is in use while a call reassigns g: parked.
+(defn arm-reset [] : int
+  (match (. (. g in) path)
+    (Some v) (+ (reset-mid) (vec-len v))
+    (None)   -1))
+
+(defn walk [o : (& Outer)] : int
+  (match (. (. @o in) path)
+    (Some v) (vec-len v)
+    (None)   0))
+
+(defn next-outer [o : (& Outer)] : Outer
+  (Outer (Inner (+ 1 (. (. @o in) tag)) (Some (vec-of 1 2 3))) (. @o xs)))
+
+(defn keep-in [o : (& Outer)] : Outer
+  (Outer (Inner 5 (. (. @o in) path)) (vec-of 0)))
+
+(defn main [] : int
+  (println (path-len))                                  ; -1
+  (set! st (Sel (. st items) (Some (vec-of 1 2)) 1))
+  (println (path-len))                                  ; 2
+  (vec-push! (. st items) 9)
+  (println (bump (& st)))                               ; 3
+  (let [v (vec-of 3 3 3)]
+    (set! st (Sel (. st items) (Some v) 2)))
+  (println (path-len))                                  ; 3
+  (set! st (step (& st)))
+  (println (path-len))                                  ; 4
+  (set! st (Sel (vec-of 8) None 3))
+  (println (path-len))                                  ; -1
+  (println (if (has-path) 1 0))                         ; 0
+  (set! (.path st) (Some (vec-of 1 1 1 1 1)))
+  (println (path-len))                                  ; 5
+  (set! (.path st) None)
+  (println (path-len))                                  ; -1
+  (println (plen))                                      ; -1
+  (set! g (Outer (Inner 1 (Some (vec-of 7 7))) (vec-new)))
+  (println (plen))                                      ; 2
+  (println (walk (& g)))                                ; 2
+  (set! g (next-outer (& g)))
+  (println (plen))                                      ; 3
+  (set! g (keep-in (& g)))
+  (println (plen))                                      ; 3
+  (println (arm-reset))                                 ; 3
+  (println (plen))                                      ; -1
+  0)

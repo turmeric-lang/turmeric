@@ -1,0 +1,6 @@
+TUR-E0720
+f borrows a container's element, so it cannot be used after its container dropped or replaced an element
+g borrows a container's element, so it cannot be returned, stored or passed where it may be kept
+p borrows a container's element, so it cannot be used after its container dropped or replaced an element
+TUR-E0719
+it is another container's element, which that container owns

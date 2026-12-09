@@ -1,0 +1,32 @@
+;; owned-containers-plan P7 (--enable=owned-containers): a MutableMap whose
+;; values are structs holding containers owns them: replacing a value,
+;; deleting one and freeing the map drop each one's containers through the
+;; struct's glue -- and its closures, when it holds those too.  A read
+;; borrows, as a Vec's does.
+(defstruct Row [n : int items : (Vec int)])
+(defstruct Act [n : int items : (Vec int) f : (fn [int] int)])
+
+(defn work [k : int] : int
+  (let [m (mutmap-new)]
+    (mutmap-set! m (hash 1) 1 (Row 1 (vec-of 1 2 3)))
+    (mutmap-set! m (hash 2) 2 (Row k (vec-of 4)))
+    (mutmap-set! m (hash 1) 1 (Row 5 (vec-of 6 6)))
+    (mutmap-delete! m (hash 2) 2)
+    (+ (* 10 (. (mutmap-get m (hash 1) 1) n))
+       (vec-len (. (mutmap-get m (hash 1) 1) items)))))
+
+(defn acts [k : int] : int
+  (let [m : (MutableMap int Act) (mutmap-new)
+        b 3]
+    (mutmap-set! m (hash 1) 1 (Act 1 (vec-of 1) (fn [x : int] : int (+ x b))))
+    (mutmap-set! m (hash 2) 2 (Act 2 (vec-new) (fn [x : int] : int (* x b))))
+    (mutmap-set! m (hash 1) 1 (Act 3 (vec-of 1 2) (fn [x : int] : int (- x b))))
+    (mutmap-delete! m (hash 2) 2)
+    ((. (mutmap-get m (hash 1) 1) f) (* k 10))))
+
+(defn main [] : int
+  (println (work 1))
+  (println (work 2))
+  (println (acts 1))
+  (println (acts 2))
+  0)

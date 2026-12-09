@@ -8,7 +8,7 @@
 
 (defdata ^heap Link (Link [v : int nxt : int]))
 
-(defn link-v [l : Link] : int
+(defn link-v [^borrow l : Link] : int
   (match l (Link a b) a))
 
 (defn chain-sum [c : int] : int

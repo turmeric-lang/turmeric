@@ -1,0 +1,52 @@
+;; owned-containers P5: a function that takes a struct by value and hands it
+;; back (a builder) is a rebuild over that parameter, so a struct local built
+;; through a chain of them over a fresh struct owns every container it holds.
+(defstruct Item [id : int qty : int])
+(defstruct Inv [items : (Vec Item) tags : (Vec int)])
+
+(defn inv-new [] : Inv
+  (Inv (:: (vec-new) (Vec Item)) (:: (vec-new) (Vec int))))
+
+;; hands its parameter back whole
+(defn inv-add [inv : Inv id : int qty : int] : Inv
+  (do (vec-push! (. inv items) (Item id qty))
+      inv))
+
+;; rebuilds over its parameter's fields
+(defn inv-tag [inv : Inv t : int] : Inv
+  (do (vec-push! (. inv tags) t)
+      (Inv (. inv items) (. inv tags))))
+
+(defn inv-total [inv : Inv] : int
+  (let [^mut i 0 ^mut t 0]
+    (while (< i (vec-len (. inv items)))
+      (set! t (+ t (. (vec-get (. inv items) i) qty)))
+      (set! i (+ i 1)))
+    t))
+
+(defn chain [] : int
+  (let [inv (inv-add (inv-add (inv-new) 1 5) 2 7)]
+    (inv-total inv)))
+
+(defn mixed [] : int
+  (let [inv (inv-tag (inv-add (inv-tag (inv-new) 9) 3 4) 8)]
+    (+ (vec-len (. inv tags)) (inv-total inv))))
+
+(defn literal [] : int
+  (let [inv (inv-add (Inv (:: (vec-new) (Vec Item)) (vec-of 1 2)) 4 4)]
+    (+ (vec-len (. inv tags)) (inv-total inv))))
+
+;; kept: the built struct is stored in a global
+(def ^mut shelf (:: (vec-new) (Vec Inv)))
+(defn stored [] : int
+  (let [inv (inv-add (inv-new) 6 6)]
+    (vec-push! shelf inv)
+    (vec-len shelf)))
+
+(defn main [] : int
+  (println (chain))
+  (println (mixed))
+  (println (literal))
+  (println (stored))
+  (println (inv-total (vec-get shelf 0)))
+  0)

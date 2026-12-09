@@ -1,0 +1,68 @@
+;; owned-containers-plan P5 (--enable=owned-containers): a `^mut` local whose
+;; last `set!` sits inside the scope's value -- a nested `let`, an `if`, a
+;; `while` -- frees what each `set!` replaces, and the scope frees the last
+;; value.  The scope's drop used to be registered before the value ran, and
+;; its env copied the local then: it freed the first value a second time and
+;; never the last (owned-mut-local-set-in-scope-value).
+(defstruct Inv [items : (Vec int) tags : (Vec int)])
+(defdata L (Nil) (Cons (Vec int) L))
+
+(defn mk [n : int] : L (if (= n 0) (Nil) (Cons (vec-of n) (mk (- n 1)))))
+(defn sum [^borrow l : L] : int (match l (Nil) 0 (Cons v r) (+ (vec-get v 0) (sum r))))
+
+;; A container, reset inside a nested `let`.
+(defn vec-in-let [] : int
+  (let [^mut acc (vec-of 1 2)]
+    (let [n (vec-len acc)]
+      (set! acc (vec-of 4 5 6))
+      (+ n (vec-len acc)))))
+
+;; Reset on one arm of the value's `if`.
+(defn vec-in-if [k : int] : int
+  (let [^mut acc (vec-of 1 2)]
+    (if (> k 0)
+      (do (set! acc (vec-of 7 8 9 10)) (vec-len acc))
+      (vec-len acc))))
+
+;; Reset in a `while` that is the value.
+(defn vec-in-while [] : int
+  (let [^mut acc (vec-of 1) ^mut i 0 ^mut tot 0]
+    (while (< i 3)
+      (do (set! acc (vec-of i i))
+          (set! tot (+ tot (vec-len acc)))
+          (set! i (+ i 1))))
+    tot))
+
+;; A map of containers.
+(defn map-in-let [] : int
+  (let [^mut m (:: (mutmap-new) (MutableMap int (Vec int)))]
+    (mutmap-set! m 1 1 (vec-of 10))
+    (let [n (mutmap-len m)]
+      (set! m (:: (mutmap-new) (MutableMap int (Vec int))))
+      (mutmap-set! m 2 2 (vec-of 20))
+      (mutmap-set! m 3 3 (vec-of 30 31))
+      (+ n (mutmap-len m)))))
+
+;; A struct of containers.
+(defn struct-in-let [] : int
+  (let [^mut o (Inv (vec-of 1) (vec-of 2 3))]
+    (let [n (vec-len (.tags o))]
+      (set! o (Inv (vec-of 4 5) (vec-of 6)))
+      (+ n (vec-len (.items o))))))
+
+;; A recursive sum of containers (a deep sum).
+(defn dsum-in-let [] : int
+  (let [^mut acc (mk 2)]
+    (let [n (sum acc)]
+      (set! acc (mk 3))
+      (+ n (sum acc)))))
+
+(defn main [] : int
+  (println (vec-in-let))
+  (println (vec-in-if 1))
+  (println (vec-in-if 0))
+  (println (vec-in-while))
+  (println (map-in-let))
+  (println (struct-in-let))
+  (println (dsum-in-let))
+  0)

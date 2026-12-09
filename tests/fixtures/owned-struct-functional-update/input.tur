@@ -1,0 +1,59 @@
+;; owned-containers P5: a function whose value rebuilds a fresh struct local
+;; -- the functional update `(let [a (mk)] (Acc (.xs a) (+ (.n a) 1)))` --
+;; returns a fresh struct: the new value takes the container `a` held, and
+;; nothing else does.  A push of the call is no TUR-E0719, a local of it
+;; frees the container, and a recursive one (its own call read as fresh, the
+;; greatest fixed point) is the same.  (Refused or leaked before.)
+(defstruct Acc [xs : (Vec int) n : int])
+(defstruct Two [xs : (Vec int) ys : (Vec int) n : int])
+
+(defn mk [k : int] : Acc (Acc (vec-of k) 0))
+
+;; the update itself
+(defn bump [k : int] : Acc
+  (let [a (mk k)]
+    (Acc (.xs a) (+ (.n a) 1))))
+
+;; a push through the field first, then the update
+(defn bump2 [k : int] : Acc
+  (let [a (mk k)]
+    (vec-push! (.xs a) k)
+    (Acc (.xs a) (+ (.n a) 1))))
+
+;; recursive: each level updates the one below it
+(defn count-up [k : int] : Acc
+  (if (= k 0)
+    (Acc (vec-new) 0)
+    (let [a (count-up (- k 1))]
+      (vec-push! (.xs a) k)
+      (Acc (.xs a) (+ (.n a) 1)))))
+
+;; two containers, both taken over, one swapped for a fresh one
+(defn mk2 [k : int] : Two (Two (vec-of k) (vec-of k k) k))
+(defn swap2 [k : int] : Two
+  (let [t (mk2 k)]
+    (Two (.ys t) (.xs t) (+ (.n t) 1))))
+(defn reset-ys [k : int] : Two
+  (let [t (mk2 k)]
+    (Two (.xs t) (vec-new) (.n t))))
+
+(defn main [] : int
+  (let [^mut i 0
+        ^mut acc 0
+        kept (vec-new)
+        kept2 (vec-new)]
+    (while (< i 20)
+      (let [b (bump i)
+            c (bump2 i)
+            d (count-up 4)
+            s (swap2 i)]
+        (set! acc (+ acc (.n b) (vec-len (.xs c)) (vec-len (.xs d)) (vec-len (.xs s)))))
+      (vec-push! kept (bump i))
+      (vec-push! kept (count-up 3))
+      (vec-push! kept2 (reset-ys i))
+      (set! i (+ i 1)))
+    (println acc)                                   ; 20 * (1 + 2 + 4 + 2) = 180
+    (println (vec-len kept))                        ; 40
+    (println (vec-len (.xs (vec-get kept 1))))      ; 3
+    (println (vec-len (.ys (vec-get kept2 0)))))    ; 0
+  0)
