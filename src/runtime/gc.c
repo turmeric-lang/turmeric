@@ -26,6 +26,26 @@
 
 /* ========== Global state ========== */
 
+/* rc-release-on-two-threads-races: the block registry and the suspect
+ * buffer are process-wide, and every rc allocation and every rc free touches
+ * the registry (gc_register_block / gc_unregister_block's swap-remove), so two
+ * threads each allocating or dropping their OWN rc values raced on it.  A
+ * spinlock held only around the vector edits -- never across gc_collect, a
+ * drop glue call or the allocation checkpoint -- makes those edits atomic.
+ *
+ * What this does NOT make thread-safe is a collection: gc_collect walks the
+ * registry and the suspect buffer unlocked and runs drop glue, so a collector
+ * turned on (gc_set_mode) in a program whose threads allocate rc values
+ * concurrently is still a single-threaded design.  The default GC_DISABLED
+ * never collects. */
+static volatile bool gc_reg_lock_v = false;
+static void gc_reg_lock(void) {
+    while (__atomic_test_and_set(&gc_reg_lock_v, __ATOMIC_ACQUIRE)) { }
+}
+static void gc_reg_unlock(void) {
+    __atomic_clear(&gc_reg_lock_v, __ATOMIC_RELEASE);
+}
+
 /* Suspect roots buffer - global for v1 (per-thread in future).
  * CG0: grown on demand. The old fixed 4096-entry arrays silently dropped
  * everything past the cap, which made the collector blind to real garbage in
@@ -171,10 +191,14 @@ static bool gc_add_suspect(RcControlBlock *cb) {
      * That belongs to CG5's automatic trigger -- "collect when there is
      * memory pressure" is a policy decision, not something a refcount
      * decrement should make on its own. */
+    gc_reg_lock();
+    if (cb->gc_buffered) { gc_reg_unlock(); return true; }   /* raced in */
     if (gc_suspect_count >= gc_suspect_capacity) {
         if (!gc_vec_reserve(&gc_suspect_roots, &gc_suspect_capacity,
-                            gc_suspect_count + 1u))
+                            gc_suspect_count + 1u)) {
+            gc_reg_unlock();
             return false;   /* OOM: cannot track this suspect */
+        }
     }
 
     /* Add to suspect buffer */
@@ -183,16 +207,19 @@ static bool gc_add_suspect(RcControlBlock *cb) {
     if (gc_suspect_count > gc_candidate_high_water)
         gc_candidate_high_water = gc_suspect_count;   /* CG6 */
     gc_set_color(cb, GC_PURPLE);
+    bool over = gc_suspect_count >= GC_SUSPECT_THRESHOLD;
+    gc_reg_unlock();
 
     /* Trigger collection if in threshold mode and threshold exceeded */
-    if (gc_mode == GC_THRESHOLD && gc_suspect_count >= GC_SUSPECT_THRESHOLD) {
+    if (gc_mode == GC_THRESHOLD && over) {
         gc_collect();
     }
 
     return true;
 }
 
-static void gc_remove_suspect(RcControlBlock *cb) {
+/* Caller holds gc_reg_lock. */
+static void gc_remove_suspect_locked(RcControlBlock *cb) {
     if (!cb) return;
     if (!cb->gc_buffered) return;   /* CG1: not in the buffer, nothing to scan */
 
@@ -217,6 +244,13 @@ static void gc_remove_suspect(RcControlBlock *cb) {
             break;
         }
     }
+}
+
+static void gc_remove_suspect(RcControlBlock *cb) {
+    if (!cb || !cb->gc_buffered) return;
+    gc_reg_lock();
+    gc_remove_suspect_locked(cb);
+    gc_reg_unlock();
 }
 
 /* ========== Work queue management ========== */
@@ -358,10 +392,12 @@ void gc_register_block(RcControlBlock *cb) {
     gc_on_alloc_checkpoint();
 
     cb->gc_buffered = false;   /* CG1: fresh block is not in the candidate buffer */
+    gc_reg_lock();
     if (gc_all_blocks_count >= gc_all_blocks_capacity) {
         uint32_t want = gc_all_blocks_capacity ? gc_all_blocks_count + 1u
                                                : GC_GLOBAL_REGISTRY_INITIAL_CAPACITY;
         if (!gc_vec_reserve(&gc_all_blocks, &gc_all_blocks_capacity, want)) {
+            gc_reg_unlock();
             cb->gc_index = RC_GC_INDEX_NONE;   /* OOM: untracked */
             gc_set_color(cb, GC_WHITE);
             cb->may_contain_cycles = true;
@@ -370,6 +406,7 @@ void gc_register_block(RcControlBlock *cb) {
     }
     cb->gc_index = gc_all_blocks_count;
     gc_all_blocks[gc_all_blocks_count++] = cb;
+    gc_reg_unlock();
     gc_set_color(cb, GC_WHITE);
     cb->may_contain_cycles = true;  /* Default: assume it might contain cycles */
 }
@@ -385,11 +422,13 @@ void gc_unregister_block(RcControlBlock *cb) {
      * removed them; now ordinary blocks are buffered and are freed the moment
      * their strong count hits 0, so leaving a stale pointer here would make the
      * next collection read freed memory. */
-    gc_remove_suspect(cb);
+    gc_reg_lock();
+    gc_remove_suspect_locked(cb);
     uint32_t idx = cb->gc_index;
     if (idx == RC_GC_INDEX_NONE || idx >= gc_all_blocks_count ||
         gc_all_blocks[idx] != cb) {
         cb->gc_index = RC_GC_INDEX_NONE;
+        gc_reg_unlock();
         return;   /* not registered (or already removed) */
     }
     RcControlBlock *last = gc_all_blocks[gc_all_blocks_count - 1u];
@@ -397,6 +436,7 @@ void gc_unregister_block(RcControlBlock *cb) {
     if (last) last->gc_index = idx;
     gc_all_blocks_count--;
     cb->gc_index = RC_GC_INDEX_NONE;
+    gc_reg_unlock();
 }
 
 /* ========== The Bacon-Rajan Algorithm ========== */

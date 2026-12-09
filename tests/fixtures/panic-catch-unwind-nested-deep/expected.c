@@ -5330,29 +5330,96 @@ RC_LAYOUT_ASSERT(ord_11, offsetof(RcControlBlock, gc_trial)     < offsetof(RcCon
 RC_LAYOUT_ASSERT(ord_12, offsetof(RcControlBlock, gc_collecting) < offsetof(RcControlBlock, reserved));
 
 #define RC_FREE_QUEUE_CAPACITY 65536
-static RcControlBlock *rc_free_queue[RC_FREE_QUEUE_CAPACITY];
-static uint32_t rc_free_queue_count = 0;
-static uint32_t rc_free_queue_head = 0;
-static bool rc_free_queue_draining = false;
+#define RC_FREE_QUEUE_INLINE 128
+static TUR_THREAD_LOCAL RcControlBlock *rc_free_queue_inline[RC_FREE_QUEUE_INLINE];
+static TUR_THREAD_LOCAL RcControlBlock **rc_free_queue = NULL;
+static TUR_THREAD_LOCAL uint32_t rc_free_queue_cap = 0;
+static TUR_THREAD_LOCAL uint32_t rc_free_queue_count = 0;
+static TUR_THREAD_LOCAL uint32_t rc_free_queue_head = 0;
+static TUR_THREAD_LOCAL bool rc_free_queue_draining = false;
+static TUR_THREAD_LOCAL bool rc_free_queue_exit_armed = false;
+static pthread_key_t rc_free_queue_exit_key;
+static pthread_once_t rc_free_queue_exit_once = PTHREAD_ONCE_INIT;
+static int rc_rt_reg_lock_v = 0;
 static uint32_t rc_free_queue_drain(void);  /* Forward decl */
 static void rc_free_queue_push(RcControlBlock *cb);  /* Forward decl */
 bool rc_strong_decrement(RcControlBlock *cb);  /* Forward decl */
 bool rc_weak_decrement(RcControlBlock *cb);    /* Forward decl */
+static void rc_rt_lock(int *l) {
+    int z;
+    do { z = 0; } while (!TUR_ATOMIC_CAS_INT(l, &z, 1, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED));
+}
+
+static void rc_rt_unlock(int *l) {
+    int o = 1;
+    (void)TUR_ATOMIC_CAS_INT(l, &o, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+}
+
+static void rc_free_queue_compact(void) {
+    if (rc_free_queue_head == 0) return;
+    uint32_t __live = rc_free_queue_count - rc_free_queue_head;
+    if (__live > 0) memmove(rc_free_queue, rc_free_queue + rc_free_queue_head,
+                            (size_t)__live * sizeof(RcControlBlock *));
+    rc_free_queue_count = __live;
+    rc_free_queue_head = 0;
+}
+
+static void rc_free_queue_unspill(void) {
+    if (rc_free_queue && rc_free_queue != rc_free_queue_inline) {
+        free(rc_free_queue);
+        rc_free_queue = rc_free_queue_inline;
+        rc_free_queue_cap = RC_FREE_QUEUE_INLINE;
+    }
+}
+
+static void rc_free_queue_thread_exit(void *__unused) {
+    (void)__unused;
+    rc_free_queue_exit_armed = false;
+    if (!rc_free_queue) return;
+    rc_free_queue_drain();
+    rc_free_queue_unspill();
+    rc_free_queue = NULL;
+    rc_free_queue_cap = 0;
+    rc_free_queue_count = 0;
+    rc_free_queue_head = 0;
+}
+
+static void rc_free_queue_exit_key_create(void) {
+    (void)pthread_key_create(&rc_free_queue_exit_key, rc_free_queue_thread_exit);
+}
+
 static void rc_free_queue_push(RcControlBlock *cb) {
     if (!cb) return;
-    if (rc_free_queue_count >= RC_FREE_QUEUE_CAPACITY) {
-        if (rc_free_queue_head > 0) {
-            uint32_t __live = rc_free_queue_count - rc_free_queue_head;
-            if (__live > 0) memmove(rc_free_queue, rc_free_queue + rc_free_queue_head,
-                                    (size_t)__live * sizeof(RcControlBlock *));
-            rc_free_queue_count = __live;
-            rc_free_queue_head = 0;
+    if (!rc_free_queue) {
+        rc_free_queue = rc_free_queue_inline;
+        rc_free_queue_cap = RC_FREE_QUEUE_INLINE;
+        rc_free_queue_count = 0;
+        rc_free_queue_head = 0;
+        if (!rc_free_queue_exit_armed) {
+            rc_free_queue_exit_armed = true;
+            (void)pthread_once(&rc_free_queue_exit_once, rc_free_queue_exit_key_create);
+            (void)pthread_setspecific(rc_free_queue_exit_key, (void *)1);
         }
+    }
+    if (rc_free_queue_count >= rc_free_queue_cap) {
+        rc_free_queue_compact();
         if (!rc_free_queue_draining && rc_free_queue_count >= RC_FREE_QUEUE_CAPACITY)
             rc_free_queue_drain();
-        if (rc_free_queue_count >= RC_FREE_QUEUE_CAPACITY) {
-            fprintf(stderr, "rc_free_queue: full, aborting\n");
-            abort();
+        if (rc_free_queue_count >= rc_free_queue_cap) {
+            uint32_t __ncap = rc_free_queue_cap * 2u;
+            RcControlBlock **__g;
+            if (rc_free_queue == rc_free_queue_inline) {
+                __g = (RcControlBlock **)malloc((size_t)__ncap * sizeof(RcControlBlock *));
+                if (__g) memcpy(__g, rc_free_queue_inline, (size_t)rc_free_queue_count * sizeof(RcControlBlock *));
+            } else {
+                __g = (RcControlBlock **)realloc(rc_free_queue, (size_t)__ncap * sizeof(RcControlBlock *));
+            }
+            if (!__g) {
+                fprintf(stderr, "rc_free_queue: out of memory, leaking a block\n");
+                return;
+            }
+            rc_free_queue = __g;
+            rc_free_queue_cap = __ncap;
         }
     }
     rc_free_queue[rc_free_queue_count++] = cb;
@@ -5410,6 +5477,7 @@ static GcColor gc_get_color(RcControlBlock *cb) {
 }
 
 static void gc_remove_suspect(RcControlBlock *cb);  /* Forward decl */
+static void gc_remove_suspect_locked(RcControlBlock *cb);  /* Forward decl */
 
 static void gc_register_block(RcControlBlock *cb) {
     if (!cb) return;
@@ -5417,52 +5485,68 @@ static void gc_register_block(RcControlBlock *cb) {
     cb->gc_buffered = false;
     cb->gc_collecting = false;
     cb->gc_trial = 0;
+    rc_rt_lock(&rc_rt_reg_lock_v);
     if (gc_all_blocks_count >= gc_all_blocks_capacity) {
         uint32_t want = gc_all_blocks_capacity ? gc_all_blocks_count + 1u : GC_GLOBAL_REGISTRY_CAPACITY;
         if (!gc_vec_reserve(&gc_all_blocks, &gc_all_blocks_capacity, want)) {
+            rc_rt_unlock(&rc_rt_reg_lock_v);
             cb->gc_index = RC_GC_INDEX_NONE;
             cb->color = GC_WHITE; cb->may_contain_cycles = true; return;
         }
     }
     cb->gc_index = gc_all_blocks_count;
     gc_all_blocks[gc_all_blocks_count++] = cb;
+    rc_rt_unlock(&rc_rt_reg_lock_v);
     cb->color = GC_WHITE;
     cb->may_contain_cycles = true;
 }
 
 static void gc_unregister_block(RcControlBlock *cb) {
     if (!cb) return;
-    gc_remove_suspect(cb);
+    rc_rt_lock(&rc_rt_reg_lock_v);
+    gc_remove_suspect_locked(cb);
     uint32_t idx = cb->gc_index;
     if (idx == RC_GC_INDEX_NONE || idx >= gc_all_blocks_count || gc_all_blocks[idx] != cb) {
-        cb->gc_index = RC_GC_INDEX_NONE; return;
+        cb->gc_index = RC_GC_INDEX_NONE; rc_rt_unlock(&rc_rt_reg_lock_v); return;
     }
     RcControlBlock *last = gc_all_blocks[gc_all_blocks_count - 1u];
     gc_all_blocks[idx] = last;
     if (last) last->gc_index = idx;
     gc_all_blocks_count--;
     cb->gc_index = RC_GC_INDEX_NONE;
+    rc_rt_unlock(&rc_rt_reg_lock_v);
 }
 
 static void gc_add_suspect(RcControlBlock *cb) {
     if (!cb || !gc_enabled || gc_mode == GC_DISABLED) return;
     if (cb->gc_buffered) return;
     if (!cb->may_contain_cycles) return;
+    rc_rt_lock(&rc_rt_reg_lock_v);
+    if (cb->gc_buffered) { rc_rt_unlock(&rc_rt_reg_lock_v); return; }
     if (gc_suspect_count >= gc_suspect_capacity) {
-        if (!gc_vec_reserve(&gc_suspect_roots, &gc_suspect_capacity, gc_suspect_count + 1u)) return;
+        if (!gc_vec_reserve(&gc_suspect_roots, &gc_suspect_capacity, gc_suspect_count + 1u)) { rc_rt_unlock(&rc_rt_reg_lock_v); return; }
     }
     cb->gc_buffered = true;
     gc_suspect_roots[gc_suspect_count++] = cb;
     if (gc_suspect_count > gc_candidate_high_water)
         gc_candidate_high_water = gc_suspect_count;
     cb->color = GC_PURPLE;
+    bool __over = gc_suspect_count >= GC_SUSPECT_THRESHOLD;
+    rc_rt_unlock(&rc_rt_reg_lock_v);
     /* Threshold mode: auto-collect when buffer is full */
-    if (gc_mode == GC_THRESHOLD && gc_suspect_count >= GC_SUSPECT_THRESHOLD) {
+    if (gc_mode == GC_THRESHOLD && __over) {
         gc_collect();
     }
 }
 
 static void gc_remove_suspect(RcControlBlock *cb) {
+    if (!cb || !cb->gc_buffered) return;
+    rc_rt_lock(&rc_rt_reg_lock_v);
+    gc_remove_suspect_locked(cb);
+    rc_rt_unlock(&rc_rt_reg_lock_v);
+}
+
+static void gc_remove_suspect_locked(RcControlBlock *cb) {
     if (!cb || !cb->gc_buffered) return;
     for (uint32_t i = 0; i < gc_suspect_count; i++) {
         if (gc_suspect_roots[i] == cb) {
@@ -5503,6 +5587,7 @@ static uint32_t rc_free_queue_drain(void) {
     }
     rc_free_queue_count = 0;
     rc_free_queue_head = 0;
+    rc_free_queue_unspill();
     rc_free_queue_draining = false;
     return freed;
 }

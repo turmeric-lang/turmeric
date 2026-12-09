@@ -20109,48 +20109,125 @@ static void emit_runtime_preamble(Buf *out, const Expr *program, bool shared) {
     buf_puts(out, "\n");
     /* Phase 9: Deferred free queue to avoid deep recursion in rc_strong_decrement */
     buf_puts(out, "#define RC_FREE_QUEUE_CAPACITY 65536\n");
-    emit_rcgc_global(out, shared, "RcControlBlock *rc_free_queue[RC_FREE_QUEUE_CAPACITY];\n", "RcControlBlock *rc_free_queue[RC_FREE_QUEUE_CAPACITY]");
-    emit_rcgc_global(out, shared, "uint32_t rc_free_queue_count = 0;\n", "uint32_t rc_free_queue_count");
-    /* rc-free-queue-drain-quadratic: cursor of the next block to free, and the
-     * reentrancy flag that makes a cursor safe.  The drain used to pop from the
-     * front and memmove the remainder down one slot per pop -- O(n^2), measured
-     * at 378 ms to free 65,000 blocks in the runtime copy.  Mirrors
-     * src/runtime/rc_free_queue.c; see there for the full reasoning. */
-    emit_rcgc_global(out, shared, "uint32_t rc_free_queue_head = 0;\n", "uint32_t rc_free_queue_head");
-    emit_rcgc_global(out, shared, "bool rc_free_queue_draining = false;\n", "bool rc_free_queue_draining");
+    /* rc-release-on-two-threads-races: the queue is PER THREAD.  It was one
+     * process-wide array, and two threads each releasing their own rc values
+     * pushed to and drained it at once -- a double free in 20 runs of 20.
+     * Mirrors src/runtime/rc_free_queue.c, which has the full reasoning: an
+     * inline TLS array, a heap spill only while a cascade queues more than
+     * RC_FREE_QUEUE_INLINE blocks (handed back when the drain ends, so this
+     * copy no longer aborts at a fixed cap), and a thread-exit key that drains
+     * what the thread left pending.  The drain-on-full threshold is still
+     * RC_FREE_QUEUE_CAPACITY.  The replica is compiled by a real cc -- the JIT
+     * takes the host's runtime -- so TUR_THREAD_LOCAL is genuine storage.
+     *
+     * rc-free-queue-drain-quadratic: `head` is the cursor of the next block to
+     * free and `draining` the reentrancy flag that makes a cursor safe. */
+    buf_puts(out, "#define RC_FREE_QUEUE_INLINE 128\n");
+    emit_rcgc_global(out, shared, "TUR_THREAD_LOCAL RcControlBlock *rc_free_queue_inline[RC_FREE_QUEUE_INLINE];\n", "TUR_THREAD_LOCAL RcControlBlock *rc_free_queue_inline[RC_FREE_QUEUE_INLINE]");
+    emit_rcgc_global(out, shared, "TUR_THREAD_LOCAL RcControlBlock **rc_free_queue = NULL;\n", "TUR_THREAD_LOCAL RcControlBlock **rc_free_queue");
+    emit_rcgc_global(out, shared, "TUR_THREAD_LOCAL uint32_t rc_free_queue_cap = 0;\n", "TUR_THREAD_LOCAL uint32_t rc_free_queue_cap");
+    emit_rcgc_global(out, shared, "TUR_THREAD_LOCAL uint32_t rc_free_queue_count = 0;\n", "TUR_THREAD_LOCAL uint32_t rc_free_queue_count");
+    emit_rcgc_global(out, shared, "TUR_THREAD_LOCAL uint32_t rc_free_queue_head = 0;\n", "TUR_THREAD_LOCAL uint32_t rc_free_queue_head");
+    emit_rcgc_global(out, shared, "TUR_THREAD_LOCAL bool rc_free_queue_draining = false;\n", "TUR_THREAD_LOCAL bool rc_free_queue_draining");
+    emit_rcgc_global(out, shared, "TUR_THREAD_LOCAL bool rc_free_queue_exit_armed = false;\n", "TUR_THREAD_LOCAL bool rc_free_queue_exit_armed");
+    emit_rcgc_global(out, shared, "pthread_key_t rc_free_queue_exit_key;\n", "pthread_key_t rc_free_queue_exit_key");
+    emit_rcgc_global(out, shared, "pthread_once_t rc_free_queue_exit_once = PTHREAD_ONCE_INIT;\n", "pthread_once_t rc_free_queue_exit_once");
+    /* r7rs-gc: the pending blocks and the spill are named only from TLS. */
+    if (!rt_global_from_archive()) {
+        r7gc_note_tls_root("rc_free_queue_inline");
+        r7gc_note_tls_root("rc_free_queue");
+    }
+    /* The block registry below stays process-wide (the collector walks it
+     * whole) and takes this spinlock around each edit, as gc.c does. */
+    emit_rcgc_global(out, shared, "int rc_rt_reg_lock_v = 0;\n", "int rc_rt_reg_lock_v");
     buf_printf(out, "%suint32_t rc_free_queue_drain(void);  /* Forward decl */\n", rcgc_helper);
     buf_printf(out, "%svoid rc_free_queue_push(RcControlBlock *cb);  /* Forward decl */\n", rcgc_helper);
     buf_printf(out, "%sbool rc_strong_decrement(RcControlBlock *cb);  /* Forward decl */\n", rcgc_api);
     buf_printf(out, "%sbool rc_weak_decrement(RcControlBlock *cb);    /* Forward decl */\n", rcgc_api);
     emit_rt_defs_begin(out, shared);
+    buf_printf(out, "%svoid rc_rt_lock(int *l) {\n", rcgc_helper);
+    buf_puts(out, "    int z;\n");
+    buf_puts(out, "    do { z = 0; } while (!TUR_ATOMIC_CAS_INT(l, &z, 1, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED));\n");
+    buf_puts(out, "}\n\n");
+    buf_printf(out, "%svoid rc_rt_unlock(int *l) {\n", rcgc_helper);
+    buf_puts(out, "    int o = 1;\n");
+    buf_puts(out, "    (void)TUR_ATOMIC_CAS_INT(l, &o, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED);\n");
+    buf_puts(out, "}\n\n");
+    /* Reclaim the drained prefix.  The cursor drain only advances `head`, so
+     * `count` grows monotonically until the walk ends -- without this a long
+     * drain would have to grow where the old front-popping drain kept the
+     * count falling.  This memmove runs on overflow, not per block, so the
+     * moved-pointer total stays linear. */
+    buf_printf(out, "%svoid rc_free_queue_compact(void) {\n", rcgc_helper);
+    buf_puts(out, "    if (rc_free_queue_head == 0) return;\n");
+    buf_puts(out, "    uint32_t __live = rc_free_queue_count - rc_free_queue_head;\n");
+    buf_puts(out, "    if (__live > 0) memmove(rc_free_queue, rc_free_queue + rc_free_queue_head,\n");
+    buf_puts(out, "                            (size_t)__live * sizeof(RcControlBlock *));\n");
+    buf_puts(out, "    rc_free_queue_count = __live;\n");
+    buf_puts(out, "    rc_free_queue_head = 0;\n");
+    buf_puts(out, "}\n\n");
+    /* Back to the inline array once the queue is empty, freeing a spill. */
+    buf_printf(out, "%svoid rc_free_queue_unspill(void) {\n", rcgc_helper);
+    buf_puts(out, "    if (rc_free_queue && rc_free_queue != rc_free_queue_inline) {\n");
+    buf_puts(out, "        free(rc_free_queue);\n");
+    buf_puts(out, "        rc_free_queue = rc_free_queue_inline;\n");
+    buf_puts(out, "        rc_free_queue_cap = RC_FREE_QUEUE_INLINE;\n");
+    buf_puts(out, "    }\n");
+    buf_puts(out, "}\n\n");
+    /* Thread exit: drain what the thread left pending, release a spill.  A
+     * later key destructor that pushes again re-arms the key, and libc runs
+     * this again in its next round. */
+    buf_printf(out, "%svoid rc_free_queue_thread_exit(void *__unused) {\n", rcgc_helper);
+    buf_puts(out, "    (void)__unused;\n");
+    buf_puts(out, "    rc_free_queue_exit_armed = false;\n");
+    buf_puts(out, "    if (!rc_free_queue) return;\n");
+    buf_puts(out, "    rc_free_queue_drain();\n");
+    buf_puts(out, "    rc_free_queue_unspill();\n");
+    buf_puts(out, "    rc_free_queue = NULL;\n");
+    buf_puts(out, "    rc_free_queue_cap = 0;\n");
+    buf_puts(out, "    rc_free_queue_count = 0;\n");
+    buf_puts(out, "    rc_free_queue_head = 0;\n");
+    buf_puts(out, "}\n\n");
+    buf_printf(out, "%svoid rc_free_queue_exit_key_create(void) {\n", rcgc_helper);
+    buf_puts(out, "    (void)pthread_key_create(&rc_free_queue_exit_key, rc_free_queue_thread_exit);\n");
+    buf_puts(out, "}\n\n");
     buf_printf(out, "%svoid rc_free_queue_push(RcControlBlock *cb) {\n", rcgc_helper);
     buf_puts(out, "    if (!cb) return;\n");
-    buf_puts(out, "    if (rc_free_queue_count >= RC_FREE_QUEUE_CAPACITY) {\n");
-    /* 1. Reclaim the drained prefix.  The cursor drain only advances `head`, so
-     *    `count` grows monotonically until the walk ends -- without this a long
-     *    drain would hit the cap and abort where the old front-popping drain
-     *    kept the count falling.  This memmove runs on overflow, not per block,
-     *    so the moved-pointer total stays linear. */
-    buf_puts(out, "        if (rc_free_queue_head > 0) {\n");
-    buf_puts(out, "            uint32_t __live = rc_free_queue_count - rc_free_queue_head;\n");
-    buf_puts(out, "            if (__live > 0) memmove(rc_free_queue, rc_free_queue + rc_free_queue_head,\n");
-    buf_puts(out, "                                    (size_t)__live * sizeof(RcControlBlock *));\n");
-    buf_puts(out, "            rc_free_queue_count = __live;\n");
-    buf_puts(out, "            rc_free_queue_head = 0;\n");
+    buf_puts(out, "    if (!rc_free_queue) {\n");
+    buf_puts(out, "        rc_free_queue = rc_free_queue_inline;\n");
+    buf_puts(out, "        rc_free_queue_cap = RC_FREE_QUEUE_INLINE;\n");
+    buf_puts(out, "        rc_free_queue_count = 0;\n");
+    buf_puts(out, "        rc_free_queue_head = 0;\n");
+    buf_puts(out, "        if (!rc_free_queue_exit_armed) {\n");
+    buf_puts(out, "            rc_free_queue_exit_armed = true;\n");
+    buf_puts(out, "            (void)pthread_once(&rc_free_queue_exit_once, rc_free_queue_exit_key_create);\n");
+    buf_puts(out, "            (void)pthread_setspecific(rc_free_queue_exit_key, (void *)1);\n");
     buf_puts(out, "        }\n");
-    /* 2. Outside a drain, freeing what is pending is the cheapest way to make
-     *    room and is what bounds the queue.  Never from inside one -- that is
-     *    the reentrancy the flag exists to prevent.  (The runtime copy has
-     *    always recovered this way; this copy used to abort outright, which is
-     *    the divergence being closed.) */
+    buf_puts(out, "    }\n");
+    buf_puts(out, "    if (rc_free_queue_count >= rc_free_queue_cap) {\n");
+    buf_puts(out, "        rc_free_queue_compact();\n");
+    /* Outside a drain, once RC_FREE_QUEUE_CAPACITY blocks are pending,
+     * freeing them is the cheapest way to make room and is what bounds the
+     * queue.  Never from inside one -- that is the reentrancy the flag exists
+     * to prevent. */
     buf_puts(out, "        if (!rc_free_queue_draining && rc_free_queue_count >= RC_FREE_QUEUE_CAPACITY)\n");
     buf_puts(out, "            rc_free_queue_drain();\n");
-    /* 3. Still full: mid-drain, with drop glue pushing children faster than the
-     *    cursor consumes them.  This copy is a fixed array and cannot grow (the
-     *    runtime copy reallocs here), so abort remains the last resort. */
-    buf_puts(out, "        if (rc_free_queue_count >= RC_FREE_QUEUE_CAPACITY) {\n");
-    buf_puts(out, "            fprintf(stderr, \"rc_free_queue: full, aborting\\n\");\n");
-    buf_puts(out, "            abort();\n");
+    /* Still no room: spill out of the inline array, or grow the spill. */
+    buf_puts(out, "        if (rc_free_queue_count >= rc_free_queue_cap) {\n");
+    buf_puts(out, "            uint32_t __ncap = rc_free_queue_cap * 2u;\n");
+    buf_puts(out, "            RcControlBlock **__g;\n");
+    buf_puts(out, "            if (rc_free_queue == rc_free_queue_inline) {\n");
+    buf_puts(out, "                __g = (RcControlBlock **)malloc((size_t)__ncap * sizeof(RcControlBlock *));\n");
+    buf_puts(out, "                if (__g) memcpy(__g, rc_free_queue_inline, (size_t)rc_free_queue_count * sizeof(RcControlBlock *));\n");
+    buf_puts(out, "            } else {\n");
+    buf_puts(out, "                __g = (RcControlBlock **)realloc(rc_free_queue, (size_t)__ncap * sizeof(RcControlBlock *));\n");
+    buf_puts(out, "            }\n");
+    buf_puts(out, "            if (!__g) {\n");
+    buf_puts(out, "                fprintf(stderr, \"rc_free_queue: out of memory, leaking a block\\n\");\n");
+    buf_puts(out, "                return;\n");
+    buf_puts(out, "            }\n");
+    buf_puts(out, "            rc_free_queue = __g;\n");
+    buf_puts(out, "            rc_free_queue_cap = __ncap;\n");
     buf_puts(out, "        }\n");
     buf_puts(out, "    }\n");
     buf_puts(out, "    rc_free_queue[rc_free_queue_count++] = cb;\n");
@@ -20227,7 +20304,8 @@ static void emit_runtime_preamble(Buf *out, const Expr *program, bool shared) {
     buf_puts(out, "}\n\n");
     /* CG1: gc_unregister_block drops the block from the candidate buffer, but
      * gc_remove_suspect is emitted further down -- forward-declare it. */
-    buf_printf(out, "%svoid gc_remove_suspect(RcControlBlock *cb);  /* Forward decl */\n\n", rcgc_helper);
+    buf_printf(out, "%svoid gc_remove_suspect(RcControlBlock *cb);  /* Forward decl */\n", rcgc_helper);
+    buf_printf(out, "%svoid gc_remove_suspect_locked(RcControlBlock *cb);  /* Forward decl */\n\n", rcgc_helper);
     buf_printf(out, "%svoid gc_register_block(RcControlBlock *cb) {\n", rcgc_helper);
     buf_puts(out, "    if (!cb) return;\n");
     /* CG5: the allocation checkpoint, BEFORE cb joins the registry.  A block is
@@ -20239,15 +20317,18 @@ static void emit_runtime_preamble(Buf *out, const Expr *program, bool shared) {
     buf_puts(out, "    cb->gc_buffered = false;\n");
     buf_puts(out, "    cb->gc_collecting = false;\n");
     buf_puts(out, "    cb->gc_trial = 0;\n");
+    buf_puts(out, "    rc_rt_lock(&rc_rt_reg_lock_v);\n");
     buf_puts(out, "    if (gc_all_blocks_count >= gc_all_blocks_capacity) {\n");
     buf_puts(out, "        uint32_t want = gc_all_blocks_capacity ? gc_all_blocks_count + 1u : GC_GLOBAL_REGISTRY_CAPACITY;\n");
     buf_puts(out, "        if (!gc_vec_reserve(&gc_all_blocks, &gc_all_blocks_capacity, want)) {\n");
+    buf_puts(out, "            rc_rt_unlock(&rc_rt_reg_lock_v);\n");
     buf_puts(out, "            cb->gc_index = RC_GC_INDEX_NONE;\n");
     buf_puts(out, "            cb->color = GC_WHITE; cb->may_contain_cycles = true; return;\n");
     buf_puts(out, "        }\n");
     buf_puts(out, "    }\n");
     buf_puts(out, "    cb->gc_index = gc_all_blocks_count;\n");
     buf_puts(out, "    gc_all_blocks[gc_all_blocks_count++] = cb;\n");
+    buf_puts(out, "    rc_rt_unlock(&rc_rt_reg_lock_v);\n");
     buf_puts(out, "    cb->color = GC_WHITE;\n");
     buf_puts(out, "    cb->may_contain_cycles = true;\n");
     buf_puts(out, "}\n\n");
@@ -20257,16 +20338,18 @@ static void emit_runtime_preamble(Buf *out, const Expr *program, bool shared) {
     buf_puts(out, "    if (!cb) return;\n");
     /* CG1 safety: a freed block must leave the candidate buffer, or the next
      * collection dereferences freed memory. */
-    buf_puts(out, "    gc_remove_suspect(cb);\n");
+    buf_puts(out, "    rc_rt_lock(&rc_rt_reg_lock_v);\n");
+    buf_puts(out, "    gc_remove_suspect_locked(cb);\n");
     buf_puts(out, "    uint32_t idx = cb->gc_index;\n");
     buf_puts(out, "    if (idx == RC_GC_INDEX_NONE || idx >= gc_all_blocks_count || gc_all_blocks[idx] != cb) {\n");
-    buf_puts(out, "        cb->gc_index = RC_GC_INDEX_NONE; return;\n");
+    buf_puts(out, "        cb->gc_index = RC_GC_INDEX_NONE; rc_rt_unlock(&rc_rt_reg_lock_v); return;\n");
     buf_puts(out, "    }\n");
     buf_puts(out, "    RcControlBlock *last = gc_all_blocks[gc_all_blocks_count - 1u];\n");
     buf_puts(out, "    gc_all_blocks[idx] = last;\n");
     buf_puts(out, "    if (last) last->gc_index = idx;\n");
     buf_puts(out, "    gc_all_blocks_count--;\n");
     buf_puts(out, "    cb->gc_index = RC_GC_INDEX_NONE;\n");
+    buf_puts(out, "    rc_rt_unlock(&rc_rt_reg_lock_v);\n");
     buf_puts(out, "}\n\n");
     /* Phase 10: Suspect buffer management (before rc_strong_decrement) */
     buf_printf(out, "%svoid gc_add_suspect(RcControlBlock *cb) {\n", rcgc_helper);
@@ -20280,20 +20363,31 @@ static void emit_runtime_preamble(Buf *out, const Expr *program, bool shared) {
      * may_contain_cycles (written by both copies, read by neither) mean
      * something.  Mirrors src/runtime/gc.c. */
     buf_puts(out, "    if (!cb->may_contain_cycles) return;\n");
+    buf_puts(out, "    rc_rt_lock(&rc_rt_reg_lock_v);\n");
+    buf_puts(out, "    if (cb->gc_buffered) { rc_rt_unlock(&rc_rt_reg_lock_v); return; }\n");
     buf_puts(out, "    if (gc_suspect_count >= gc_suspect_capacity) {\n");
-    buf_puts(out, "        if (!gc_vec_reserve(&gc_suspect_roots, &gc_suspect_capacity, gc_suspect_count + 1u)) return;\n");
+    buf_puts(out, "        if (!gc_vec_reserve(&gc_suspect_roots, &gc_suspect_capacity, gc_suspect_count + 1u)) { rc_rt_unlock(&rc_rt_reg_lock_v); return; }\n");
     buf_puts(out, "    }\n");
     buf_puts(out, "    cb->gc_buffered = true;\n");
     buf_puts(out, "    gc_suspect_roots[gc_suspect_count++] = cb;\n");
     buf_puts(out, "    if (gc_suspect_count > gc_candidate_high_water)\n");
     buf_puts(out, "        gc_candidate_high_water = gc_suspect_count;\n");
     buf_puts(out, "    cb->color = GC_PURPLE;\n");
+    buf_puts(out, "    bool __over = gc_suspect_count >= GC_SUSPECT_THRESHOLD;\n");
+    buf_puts(out, "    rc_rt_unlock(&rc_rt_reg_lock_v);\n");
     buf_puts(out, "    /* Threshold mode: auto-collect when buffer is full */\n");
-    buf_puts(out, "    if (gc_mode == GC_THRESHOLD && gc_suspect_count >= GC_SUSPECT_THRESHOLD) {\n");
+    buf_puts(out, "    if (gc_mode == GC_THRESHOLD && __over) {\n");
     buf_puts(out, "        gc_collect();\n");
     buf_puts(out, "    }\n");
     buf_puts(out, "}\n\n");
     buf_printf(out, "%svoid gc_remove_suspect(RcControlBlock *cb) {\n", rcgc_helper);
+    buf_puts(out, "    if (!cb || !cb->gc_buffered) return;\n");
+    buf_puts(out, "    rc_rt_lock(&rc_rt_reg_lock_v);\n");
+    buf_puts(out, "    gc_remove_suspect_locked(cb);\n");
+    buf_puts(out, "    rc_rt_unlock(&rc_rt_reg_lock_v);\n");
+    buf_puts(out, "}\n\n");
+    /* Caller holds the registry lock. */
+    buf_printf(out, "%svoid gc_remove_suspect_locked(RcControlBlock *cb) {\n", rcgc_helper);
     buf_puts(out, "    if (!cb || !cb->gc_buffered) return;\n");
     buf_puts(out, "    for (uint32_t i = 0; i < gc_suspect_count; i++) {\n");
     buf_puts(out, "        if (gc_suspect_roots[i] == cb) {\n");
@@ -20317,6 +20411,7 @@ static void emit_runtime_preamble(Buf *out, const Expr *program, bool shared) {
     buf_puts(out, "\n/* Phase 9: Deferred free queue drain */\n");
     buf_printf(out, "%suint32_t rc_free_queue_drain(void) {\n", rcgc_helper);
     buf_puts(out, "    if (rc_free_queue_count == 0) return 0;\n");
+    buf_puts(out, "    if (rc_free_queue_draining) return 0;\n");
     /* Reentrancy: the struct-field drop glue this emitter generates calls
      * rc_free_queue_drain() itself, and that glue runs from INSIDE this walk.
      * A nested call does not double-free (it carries on from the shared
@@ -20326,7 +20421,6 @@ static void emit_runtime_preamble(Buf *out, const Expr *program, bool shared) {
      * kept anyone from driving a cascade deep enough to hit it.  So this guard
      * is load-bearing: the outer walk frees the children the glue queued, in
      * the same pass, still FIFO. */
-    buf_puts(out, "    if (rc_free_queue_draining) return 0;\n");
     buf_puts(out, "    rc_free_queue_draining = true;\n");
     buf_puts(out, "    uint32_t freed = 0;\n");
     /* `head` and `count` are re-read every iteration and deliberately not
@@ -20351,6 +20445,7 @@ static void emit_runtime_preamble(Buf *out, const Expr *program, bool shared) {
     buf_puts(out, "    }\n");
     buf_puts(out, "    rc_free_queue_count = 0;\n");
     buf_puts(out, "    rc_free_queue_head = 0;\n");
+    buf_puts(out, "    rc_free_queue_unspill();\n");
     buf_puts(out, "    rc_free_queue_draining = false;\n");
     buf_puts(out, "    return freed;\n");
     buf_puts(out, "}\n\n");

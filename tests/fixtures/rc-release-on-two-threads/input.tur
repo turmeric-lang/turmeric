@@ -1,0 +1,56 @@
+;; rc-release-on-two-threads-races: two threads each allocate and drop their
+;; OWN rc values -- nothing is shared between them -- at the same time.  The
+;; rc runtime's deferred free queue and the collector's block registry were
+;; process-wide and unsynchronized, so the two workers pushed to, drained and
+;; swap-removed from them at once: a double free or a SEGV in 20 runs of 20.
+;; The queue is per thread now and the registry takes a lock.
+(load "stdlib/thread.tur")
+
+(defn slots-new [] : ptr<void>
+  ```c
+  int64_t *p = (int64_t *)calloc(1, sizeof(int64_t)); return (void *)p;
+  ```)
+(defn slot-set [p : ptr<void> v : int] : nil
+  ```c
+  *(int64_t *)p = v;
+  ```)
+(defn slot-get [p : ptr<void>] : int
+  ```c
+  return *(int64_t *)p;
+  ```)
+(defn slots-free [p : ptr<void>] : nil
+  ```c
+  free(p);
+  ```)
+
+;; Each pass allocates one rc, takes a second count on it, and drops both:
+;; one registry insert, one free-queue push and drain, one registry remove.
+(defn churn [k : int] : int
+  (let [^mut i   0
+        ^mut acc 0]
+    (while (< i 100000)
+      (let [r (rc/of (+ k i))
+            s (rc/clone r)]
+        (set! acc (+ acc (rc/strong-count s))))
+      (set! i (+ i 1)))
+    acc))
+
+(defn worker [arg : ptr<void>] : ptr<void>
+  (slot-set arg (churn (slot-get arg)))
+  arg)
+
+(defn main [] : int
+  (let [sa (slots-new)
+        sb (slots-new)]
+    (slot-set sa 5)
+    (slot-set sb 7)
+    (unsafe
+      (let [ta (thread-spawn-fn worker sa)
+            tb (thread-spawn-fn worker sb)]
+        (thread-join ta)
+        (thread-join tb)))
+    (println (slot-get sa))
+    (println (slot-get sb))
+    (slots-free sa)
+    (slots-free sb))
+  0)

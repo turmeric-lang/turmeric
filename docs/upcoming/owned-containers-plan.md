@@ -584,9 +584,9 @@ the flag forced on (a user experiments file enabling it for every fixture):
   `owned-global-thread-local-struct-leaves`' two workers released their
   `rc` fields on two threads at once, which races on the rc runtime's
   process-wide free queue (about one run in 36, flag-independent:
-  [rc-release-on-two-threads-races](../reported/rc-release-on-two-threads-races.md)).
-  The fixture now runs its workers one after the other (no crash in 150
-  ASan runs); no other ASan error. Flag off: 4587 passed, 0 failed. New
+  [rc-release-on-two-threads-races](../archive/rc-release-on-two-threads-races.md),
+  resolved 2026-12-09: the free queue is per thread and the registry locked,
+  and the fixture runs its two workers at once again). No other ASan error. Flag off: 4587 passed, 0 failed. New
   fixture: `owned-global-thread-local-sums` (leak-checked).
 - **A global sum whose constructors hold closures (2026-12-03): the same
   18 refused.** A defdata of closures (by value or a node), an `(Option (fn

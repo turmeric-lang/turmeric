@@ -153,7 +153,7 @@ directory is worse for triage than no index.
 | Report | Severity | One line |
 | --- | --- | --- |
 | [owned-place-drop-orphans-captured-mut-cell](owned-place-drop-orphans-captured-mut-cell.md) | low (8 bytes per `let`) | Under `--enable=owned-containers`, a closure a `set!` or a thread exit drops from an owned place frees its env but not the shared `TurMutCell` of a `^mut` it captured: the env never owns a `:heap` capture, and the `let` kept the cell because the closure escaped. Flag off, the whole closure leaks instead. |
-| [rc-release-on-two-threads-races](rc-release-on-two-threads-races.md) | medium (an intermittent crash) | Two threads releasing their own rc counts at once race on the rc free queue and the collector's block registry, which are process-wide and unlocked ("v1 is single-threaded"): a SEGV in `rc_free_queue_drain` / `gc_unregister_block` or a double free, about one run in 36 of a fixture whose two workers' thread exits each release a `^thread-local` rc field. Flag-independent. |
+| ~~[rc-release-on-two-threads-races](../archive/rc-release-on-two-threads-races.md)~~ | medium (an intermittent crash) | **RESOLVED 2026-12-09** (archived): two threads each dropping their own rc values crashed 20 runs in 20 (double free / SEGV) on the process-wide free queue and block registry. The queue is per thread now (inline TLS, spilled only in a cascade, drained at thread exit) and the registry takes a spinlock, in the runtime archive and the emitted replica; ~7 ns per rc allocate/free pair on one thread. Pinned by `rc-release-on-two-threads` and `owned-global-thread-local-struct-leaves` (both workers at once again) |
 
 ## Found executing owned-containers-plan P7, an optional-container global (filed 2026-12-03)
 
