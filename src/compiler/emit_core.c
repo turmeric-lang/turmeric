@@ -4901,6 +4901,8 @@ static bool bc_is_b(const Binding *x, const Binding *b) {
     return false;
 }
 
+bool owned_container_type(const Type *t);   /* elab_owned.c */
+
 /* A value of this kind may carry a pointer into the spine (or into an owned
  * payload box): anything but a non-pointer scalar. */
 static bool bc_kind_can_alias(TypeKind k) {
@@ -5197,11 +5199,21 @@ static bool box_uses_confined(const Expr *e, const Binding *b, bool confined) {
                      * is not one -- the spine drop (emit_adt_glue_field_drops)
                      * never frees a cstr field, so the string outlives it
                      * wherever it is kept.  `(Let x v body)` handing `x` to
-                     * `map-assoc` kept the whole tree alive. */
+                     * `map-assoc` kept the whole tree alive.
+                     * sum-with-container-arm-node-never-freed: nor, flag off,
+                     * is a container binder (`(Cons v r)` over `(Cons (Vec
+                     * int) L)`): nothing owns a container there, the drop
+                     * frees the spine boxes and never the handle, so `(vec-len
+                     * v)` -- an inline-C callee no inference vouches for --
+                     * kept every such list's spine alive.  Under
+                     * --enable=owned-containers the analysis frees containers,
+                     * so the binder stays an alias there. */
                     for (uint32_t j = 0; j < pt->n_bindings; j++)
                         if (pt->bindings[j] &&
                             bc_kind_can_alias(pt->bindings[j]->type.kind) &&
-                            pt->bindings[j]->type.kind != TY_CSTR)
+                            pt->bindings[j]->type.kind != TY_CSTR &&
+                            (g_opt_owned_containers ||
+                             !owned_container_type(&pt->bindings[j]->type)))
                             bc_push_alias(pt->bindings[j]);
                     if (pt->is_var && pt->var_binding)
                         bc_push_alias(pt->var_binding);

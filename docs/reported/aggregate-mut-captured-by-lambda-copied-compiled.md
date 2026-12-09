@@ -99,4 +99,30 @@ field write stores its `int64_t` slot into the field (`cell->v = slot`).
 Under `--enable=owned-containers` a push of the cell's closure is then
 refused (E0719), as it must be while the cell still holds it.
 
+Tried 2026-12-09 (direction 1, rc): admitting `TY_RC` in `cell_elem_type_ok`
+(and past the `b->is_unique` gate, since an rc local is move-only) stops at
+the cell constructor itself: `(TurMutCell r)` is refused with "cannot store
+an owning value (rc) in a collection", because `TurMutCell` is the generic
+`(defstruct ^heap TurMutCell [A] (v A))` and an rc crossing a type-variable
+slot is erased to the int64 carrier, which has no room for the count. So the
+rc half needs a cell of its own -- a non-generic `TurRcCell` whose field is
+an rc, so the env fill retains and the field read is typed -- plus the
+release on the paths that free a cell today, which all go through
+`emit_mut_cell_box_free` (`src/compiler/emit_expr.c`): the `let`'s
+scope-exit free, the env glue of a lambda that owns the cell
+(`emit_owned_capture_release`), and the share glue. A `set!` through the cell
+releases what it replaces, as a plain rc local's `set!` already does.
+
+The interpreter's `^multishot` gap above is not specific to the cell. The
+plain `let` twin falls back the same way: `(let [g (fn ...) f (fn [] (g
+10))] (let [t (perform (Pick))] (+ t (f))))` under `(Pick [] ^multishot k)`
+names `f`'s lambda as the offender (`TURI_TRACE_FIBER_FALLBACK=1`), since
+`ws_capturable`'s `EX_CLOSURE` arm refuses a lambda whose body
+`ws_has_perform` cannot clear, and that scan reads every call as "may
+perform". The compiled path refuses the same program outright (the CPS
+backend evicts `work`), so the two engines do not disagree there. Answering
+it from the lambda's inferred effect row (`FnDef.inferred_effect_row`) would
+be the precise fix, but only once a call through a function value whose type
+carries no row cannot perform.
+
 Found writing `owned-deep-sum-mut-local-viewed` (owned-containers-plan P5).

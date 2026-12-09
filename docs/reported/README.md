@@ -146,7 +146,7 @@ directory is worse for triage than no index.
 
 | Report | Severity | One line |
 | --- | --- | --- |
-| [sum-with-container-arm-node-never-freed](sum-with-container-arm-node-never-freed.md) | medium (a leak per call) | A `defdata` with a container in any constructor rode the malloc'd carrier, and a let-bound node of it -- `(Pick n)` included -- was never freed (24 B per call). **Narrowed 2026-12-09**: a non-recursive one is by value with the flag off (a container is one word), so it allocates nothing (`sum-with-container-arm-byvalue`). Still leaking flag-off: a recursive one (`(Cons (Vec int) L)`); under `--enable=owned-containers`, which keeps the carrier, a node handed to a function that keeps it or matched under a self-recursive tail call |
+| [sum-with-container-arm-node-never-freed](sum-with-container-arm-node-never-freed.md) | low (flag-on only; was medium) | A `defdata` with a container in any constructor rode the malloc'd carrier, and a let-bound node of it -- `(Pick n)` included -- was never freed (24 B per call). **Fixed flag-off 2026-12-09**: such a sum is by value (a container is one word), the non-recursive kind allocating nothing (`sum-with-container-arm-byvalue`) and the recursive kind getting its spine drop (`sum-with-container-arm-recursive-byvalue`). Still open under `--enable=owned-containers`, which keeps the carrier: a node handed to a function that keeps it, or matched under a self-recursive tail call |
 
 ## Found running owned-containers-plan P7's leak-check gate (filed 2026-12-03)
 

@@ -4203,16 +4203,17 @@ static bool adt_sr1_sum_candidate(const AdtDef *def) {
              * let-bound node.  Who owns the container is a separate question
              * (owned-containers-plan), not the representation's.
              *
-             * Flag off only, and not for a recursive sum.  Under
-             * --enable=owned-containers the analysis models a sum carrying a
-             * container as a node it owns -- drops it at scope exit, frees it
-             * from a place, moves its sub-nodes -- so the carrier is what it
-             * frees, and the leak this closes does not exist there.  A
-             * recursive one (`(Cons (Vec int) L)`) keeps the carrier either
-             * way: by value its spine boxes are the same allocation per link,
-             * just harder to see. */
+             * Flag off only.  Under --enable=owned-containers the analysis
+             * models a sum carrying a container as a node it owns -- drops it
+             * at scope exit, frees it from a place, moves its sub-nodes -- so
+             * the carrier is what it frees, and the leak this closes does not
+             * exist there.  A recursive one (`(Cons (Vec int) L)`) joins too,
+             * as SR4 admits every other recursive sum: its spine boxes are
+             * then released by drop_localowned_<T>, which never touches the
+             * container field (nothing owns a container flag-off), where on
+             * the carrier every node leaked. */
             if (f->full_type && f->full_type->kind == TY_APP &&
-                (g_opt_owned_containers || def->is_self_recursive ||
+                (g_opt_owned_containers ||
                  !owned_container_type(f->full_type))) return false;
         }
     }
