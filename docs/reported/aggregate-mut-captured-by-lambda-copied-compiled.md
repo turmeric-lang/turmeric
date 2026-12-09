@@ -24,6 +24,24 @@ cell's value is never handed to an `^own` slot
 callee free the Vec a lambda still read -- and the cell's containers leak
 rather than drop (`owned-container-in-mut-cell-never-dropped`).
 
+Narrowed 2026-12-09: **a bare closure now moves into the cell** (fix
+direction 2, closures only): `cell_elem_type_ok` admits `TY_FN`, so the
+repro's second `let` prints `12` on every engine, a generator's `set!` of a
+captured `^mut` closure reaches the variable (it was refused), and a
+`defer` sees the last value. The two emit sites the 2026-12-06 attempt
+found are bridged: a generator's `void *` call-head slot takes the cell's
+`(int64_t)` field read through `intptr_t`, and the CPS backend's hoisted
+field write stores its int64 slot into the cell's `void *` field the same
+way (both were `-Wint-conversion`, an error under clang). What a `set!`
+replaces, and the cell's last closure, leak -- never a free of a closure a
+lambda may still call. Fixtures `mut-closure-captured-by-lambda` and
+`mut-closure-captured-by-lambda-effects`. Still copying: an `rc` or `ref`,
+and a struct or sum holding a closure or an rc (the repro's first and third
+`let`s print `11` and `1` compiled). Separately, `tur --interpret` runs a
+`^multishot` handler over such a lambda on the one-shot fiber, since its
+multi-shot scan reads any call through a function value as "may perform"
+(the copy had the same call), so a second resume errors there.
+
 ## Repro
 
 ```turmeric

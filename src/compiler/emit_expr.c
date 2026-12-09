@@ -4389,8 +4389,14 @@ char *emit_let_binding_decl(EmitCtx *ctx, Buf *body, const Expr *e, uint32_t i,
         if (fct && strcmp(fct, "int64_t") == 0 &&
             (b->type.kind == TY_FN || b->type.kind == TY_PTR_VOID))
             buf_printf(body, "%s = (int64_t)(intptr_t)(%s);\n", bn, iv);
-        else if (fL >= 1 && fct[fL - 1] == '*' && ivc &&
-                 strcmp(ivc, "int64_t") == 0)
+        else if (fL >= 1 && fct[fL - 1] == '*' &&
+                 ((ivc && strcmp(ivc, "int64_t") == 0) ||
+                  /* aggregate-mut-captured-by-lambda-copied-compiled: a
+                   * `void *` call-head slot fed a closure read off a
+                   * `^mut` local's TurMutCell, whose generic field read is
+                   * spelled `(int64_t)(cell)->v`.  A word either way, so
+                   * the bridge is right for any initializer. */
+                  b->type.kind == TY_FN || b->type.kind == TY_PTR_VOID))
             /* A concrete-pointer field (a spec's `tur_adt_Vec__float *`)
              * fed the int64 word a carrier primitive returned. */
             buf_printf(body, "%s = (%s)(intptr_t)(%s);\n", bn, fct, iv);

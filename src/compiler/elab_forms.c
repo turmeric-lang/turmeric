@@ -4268,6 +4268,14 @@ static bool cell_elem_type_ok(Type t) {
             const AdtDef *stack[9];
             return cell_plain_data_type(&t, stack, 0, true);
         }
+        case TY_FN:
+            /* aggregate-mut-captured-by-lambda-copied-compiled: a closure
+             * joins, so a lambda reads the value the local holds NOW, as the
+             * interpreter does.  What a `set!` through the cell replaces, and
+             * the cell's last value, leak: the cell carries no drop glue for
+             * an env yet.  A leak, never a free of a closure the lambda may
+             * still call. */
+            return true;
         default:
             return false;
     }
@@ -10607,10 +10615,10 @@ Expr *elab_gen(Elab *e, const Form *call) {
     def->n_captures = n_caps;
 
     /* The state struct holds a COPY of every captured variable.  A `^mut`
-     * of a type cell_elem_type_ok accepts -- a number, a container, a plain
-     * struct or sum -- is already a shared cell by now (elab_let_mut_to_cell),
-     * so only a captured `^mut` of another type (one holding a closure, an
-     * rc, a ref) reaches here; assigning it would change the generator's copy
+     * of a type cell_elem_type_ok accepts -- a number, a container, a
+     * closure, a plain struct or sum -- is already a shared cell by now
+     * (elab_let_mut_to_cell), so only a captured `^mut` of another type (an
+     * aggregate holding a closure, an rc, a ref) reaches here; assigning it would change the generator's copy
      * and nothing else, so it is refused. */
     for (uint32_t ci = 0; ci < n_caps; ci++) {
         const Binding *cb = def->captures[ci];
@@ -10619,9 +10627,10 @@ Expr *elab_gen(Elab *e, const Form *call) {
                       "gen body assigns the captured ^mut variable '%s' of type %s: "
                       "a generator keeps its own copy of what it captures, so the "
                       "assignment would never reach the variable (a ^mut number, "
-                      "container, or plain struct or sum is shared with a gen; "
-                      "one holding a closure, an rc or a ref is not -- hold the "
-                      "state in a struct or vector the gen mutates through)",
+                      "container, closure, or plain struct or sum is shared with "
+                      "a gen; a struct or sum holding a closure, an rc or a ref "
+                      "is not -- hold the state in a struct or vector the gen "
+                      "mutates through)",
                       cb->name ? cb->name->name : "?", type_name(cb->type));
             return NULL;
         }

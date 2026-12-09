@@ -418,9 +418,18 @@ void emit_set_field_stmt(EmitCtx *ctx, Buf *body, const Expr *e) {
             indent_buf(body, ctx->indent);
             buf_printf(body, "void *%s = (void *)(intptr_t)(%s);\n", old_box, lhs.data);
         }
+        /* aggregate-mut-captured-by-lambda-copied-compiled: a captured
+         * `^mut` closure lives in a TurMutCell, whose `A` field is a
+         * `void *` in the monomorph, and the CPS backend's hoisted write
+         * stores its int64 slot there.  A word either way. */
+        bool cell_fn_word = !boxed_fn_field && e->as.set_field_.mut_cell_write &&
+                            e->as.set_field_.value &&
+                            emit_resolve_type(ctx, e->as.set_field_.value->type).kind == TY_FN;
         indent_buf(body, ctx->indent);
         if (boxed_fn_field)
             buf_printf(body, "%s = (int64_t)(intptr_t)(%s);\n", lhs.data, vv);
+        else if (cell_fn_word)
+            buf_printf(body, "%s = (void *)(intptr_t)(%s);\n", lhs.data, vv);
         else
             buf_printf(body, "%s = %s;\n", lhs.data, vv);
         if (old_box) {

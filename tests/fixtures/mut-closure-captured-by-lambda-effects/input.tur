@@ -1,0 +1,23 @@
+;; aggregate-mut-captured-by-lambda-copied-compiled, in a performing
+;; function: the `set!` of a cell-promoted `^mut` closure whose value
+;; performs is a CPS-hoisted write of the cell's field, which stores the
+;; backend's int64 slot into the field's `void *` (an int-conversion error
+;; under clang before the bridge).  The lambda reads the new closure.
+(defeffect Tick [] : int)
+
+(defn work [] : int
+  (let [^mut g (fn [x : int] : int (+ x 1))
+        f      (fn [] : int (g 10))]
+    (set! g (let [d (perform (Tick))] (fn [x : int] : int (+ x d))))
+    (f)))
+
+(defn work2 [] : int
+  (let [^mut g (fn [x : int] : int (+ x 1))
+        f      (fn [] : int (g 10))]
+    (let [t (perform (Tick))]
+      (+ t (g 1) (f)))))
+
+(defn main [] : int
+  (println (handle (work) (Tick [] k) (resume k 7)))   ; 17
+  (println (handle (work2) (Tick [] k) (resume k 7)))  ; 20
+  0)

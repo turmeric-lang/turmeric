@@ -1,0 +1,29 @@
+;; aggregate-mut-captured-by-lambda-copied-compiled: a lambda that captures a
+;; `^mut` closure reads the closure the local holds NOW, on every engine.
+;; Compiled, the lambda kept a copy of the closure it was made with (`11`
+;; where `tur --interpret` printed `12`); the closure now moves into the
+;; shared TurMutCell like a number or a container.  A generator shares it
+;; too, so its `set!` reaches the variable (it was refused), and a `defer`
+;; sees the last value.  What a `set!` replaces leaks rather than being freed
+;; under a lambda that may still call it.
+(defn main [] : int
+  (let [^mut g (fn [x : int] : int (+ x 1))
+        f      (fn [] : int (g 10))]
+    (set! g (fn [x : int] : int (+ x 2)))
+    (println (f)))                         ; 12
+  (let [^mut g (fn [x : int] : int (+ x 1))
+        k      5
+        f      (fn [] : int (g k))]
+    (println (f))                          ; 6
+    (set! g (fn [x : int] : int (* x k)))
+    (println (f)))                         ; 25
+  (let [^mut g (fn [x : int] : int (+ x 1))
+        gg     (gen [] (yield (g 1)) (set! g (fn [x : int] : int (* x 10))) (yield (g 2)))]
+    (println (gen-unwrap (gen-next gg)))   ; 2
+    (println (gen-unwrap (gen-next gg)))   ; 20
+    (println (g 3)))                       ; 30
+  (let [^mut g (fn [x : int] : int (+ x 1))
+        d      0]
+    (defer (println (g 1)))                ; 100
+    (set! g (fn [x : int] : int (* x 100))))
+  0)
