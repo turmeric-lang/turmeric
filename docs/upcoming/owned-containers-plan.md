@@ -1,101 +1,19 @@
 # Plan: containers that own their elements
 
-> **Status:** In progress, 2026-12-02. The `owned-containers` experiment is
-> registered (`--enable=owned-containers`, prototype) and **P1 is built**: a
-> fresh `Vec` local whose elements own nothing is dropped at scope exit when
-> a walk proves the handle stays in its `let` (see P1 below for what it does
-> and does not drop). R3's early drop is built too: `(vec-free v)` consumes
-> `v`. **P2 is half built**: `^own` parses, `vec-push!` and `vec-set!` take
-> their element `^own`, and R1 checks a closure handed to it (TUR-E0719, and
-> TUR-E0005 for a moved local used again). **P3 (R2) is built for closure
-> elements**: a `vec-get` read borrows (TUR-E0720 when it is kept, or used
-> after its element is dropped or replaced), and `vec-remove!` /
-> `vec-replace!` join `vec-pop!` as the ways to take an element out. **P4's
-> checks are built**: a pushed `defn` parameter is inferred consuming, and
-> generic code copying a type-variable element between containers is refused
-> where the variable is a closure. **P2's element drop is built for a local
-> Vec** that stays in its `let`: its closures are dropped with it (an
-> explicit `vec-free`, a field and a global keep today's behaviour until
-> P5/P6). **P5 is built for the other containers' locals**: a
-> `MutableMap`, `Map` or `Set` local that stays in its `let` is dropped at
-> scope exit, and a `MutableMap`'s closure values get R1, R2 and the element
-> drop. A struct local that owns the fresh containers its constructor was
-> handed drops them too; a struct handed over (moved) or a parameter does
-> not yet. **P6 is built for a `^mut` global that holds a closure**: a
-> `set!` drops the closure it overwrites, deferred while a call through the
-> global runs, and kept (with TUR-W0721) in a program that can start a
-> thread. A `^thread-local` one drops in any program, each thread counting
-> its own calls, and a thread's exit drops its value. A closure stored
-> through a `defn` parameter is owned by the box it is stored in. **P7, added
-> 2026-12-01 to replace the refusal of a `set!` of a global holding a
-> container (TUR-E0722), is built for a `Vec`, `MutableMap` or `Map`
-> (closures included -- a Map's are counted per entry, since its versions
-> share them), a `Vec`, `MutableMap` or `Map` of containers (N,
-> 2026-12-02: a push moves the inner container in, a read borrows it, and
-> the outer's free frees it -- locals too; a Map's are counted per entry as
-> its closures are), a `MutableMap` or `Map` whose values are plain by-value
-> structs, a `Vec` or `Map` of `rc` handles, a `Map` or `Set` whose elements
-> are scalars, and
-> a struct of plain fields, such containers and closures (S1: read through
-> its fields; S2: lent whole by reference, `(render (& state))`, and rebuilt
-> by a function, `(set! state (step (& state) dt))`; S3: closures in it,
-> called in place; S4: nested structs of containers, closure containers
-> included, read by their path; and a nested struct that holds a closure,
-> which is stored boxed -- its closures and its box are the place's
-> too; an rc handle field, whose count a `set!` releases; and an
-> `(Option Pos)` field, whose payload box a `set!` frees, in the struct or
-> in a nested one -- either one enough on its own to make the struct a
-> place), a global that is an `(Option Pos)` itself (a getter's call
-> reads it, as it reads a struct's optional struct field), and a global
-> that is an `(Option C)` of such a container (2026-12-03: its `set!` frees
-> the container, its `match` arms borrow it), as a struct's field too, in the
-> struct or a nested one, and a global of a `defdata` or a `Result` whose
-> constructors hold plain values and containers (2026-12-03: its `set!`
-> frees the old constructor's containers and a defdata's node, its `match`
-> arms borrow them), as a struct's field too, in the struct or a nested
-> one, and closures in such a sum's constructors (2026-12-03: a defdata
-> of closures, an `(Option (fn ...))`, a `(Result (fn ...) E)`), and a
-> generic defdata of them that flows by value (2026-12-03: `(Bag int)`),
-> with plain structs beside them, and structs of containers and closures
-> in them (2026-12-03: `(Running Game)`, `(Full Handler)`), and a
-> recursive defdata of containers, a stack or a tree (2026-12-03: a `set!`
-> may push onto the old value or pop it)**:
-> a `set!` frees what it replaces, deferred while a use holding it runs,
-> and a `^thread-local` one's thread exit frees its last value. A global
-> or struct field that owns something else (a sum carrying a container
-> that is recursive and also holds a closure, or also holds a struct that
-> owns something; a recursive one in a struct field beside another owner;
-> a nested struct holding an rc handle; a container global started from
-> another global's container) is no place: it keeps what it holds, and its
-> `set!` leaks what it replaces, R1 at the new value (2026-12-05; it was
-> refused, TUR-E0722, which is retired -- no refusal limits what a global
-> can hold any more).
-> One whose type owns closures and nothing else -- recursive, generic or
-> in a struct -- and a container whose elements own something no
-> container frees (a recursive sum carrying both containers and closures,
-> a key or Set element that owns something) is no place, and leaks what a
-> `set!` lets go of (2026-12-05) -- a container of sums
-> of containers, of optional containers or of sums of closures is owned
-> (2026-12-05), and so is one of a non-recursive defdata carrying both,
-> `(Both (Vec int) (fn [int] int))` (2026-12-05). A sum of scalars or of a plain
-> struct (an Option of an int or of a Pos) is freed, and so is a Set of
-> plain structs or a Map keyed by them; a function whose value is only ever
-> a read of a parameter's element is a read itself.
-> An `rc`-shared container is P6's open part.
->
-> Drafted 2026-11-30. Decided so far: the model (a
-> push moves the value in, a read borrows, a container local is dropped at
-> scope exit); a violation is an error, not a warning (the language is still
-> beta); the same rules should apply to the other containers, not only
-> `Vec`; phase P1 does not ship on its own, it goes under the flag with the
-> rest; a consuming parameter is written `^own`; sharing an element is done
-> with `rc<T>`, with nothing new at first; the call-head read
-> `((vec-get v 0) x)` needs no annotation; and a place the running code can
-> reach (a `^mut` global, an `rc`-shared container) defers a drop until no
-> call through it is running, but a plain `^mut` global is dropped only in a
-> program that cannot start a thread (otherwise it leaks as today, with a
-> warning; `^thread-local` is the way out). The two facts P6 depended on were
-> checked 2026-11-30 (at the end). No design question is open.
+> **Status:** In progress, 2026-12-09. P1-P7 are built behind
+> `--enable=owned-containers` (prototype). `Vec`, `MutableMap`, `Map` and
+> `Set` own their elements: closures, containers, `rc` handles, and structs
+> and sums (`Option`, `Result`, `defdata`, recursive ones included) of them.
+> That holds wherever the container lives: a local, a parameter, a struct
+> field, a sum payload or a global (`^mut` and `^thread-local` alike). R1
+> (TUR-E0719) refuses a move that would alias an owner, and R2 (TUR-E0720) a
+> read held across a drop. Both hold on the compiler and on `tur
+> --interpret`. Where the analysis cannot prove who owns a value it leaks
+> rather than refuses, a global's `set!` included. Each phase below says what
+> is built and what is left. The open leaks and refusals are filed in
+> `docs/reported/` (the README's "Found executing owned-containers-plan ..."
+> sections). P8 (graduation) is not started, and whether to graduate is the
+> project owner's call.
 
 This plan is where two open reports end:
 
