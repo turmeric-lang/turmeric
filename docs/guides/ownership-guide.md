@@ -113,7 +113,7 @@ local by value does not hand it over, and the caller still drops it.
 ## Containers that own their elements (experimental)
 
 Under `--enable=owned-containers` a container owns what is stored in it
-([owned-containers-plan](../upcoming/owned-containers-plan.md)). What is built
+([owned-containers-plan](https://github.com/turmeric-lang/turmeric/blob/main/docs/upcoming/owned-containers-plan.md)). What is built
 so far:
 
 - **A `Vec` local is dropped at scope exit** when it was created fresh, its
