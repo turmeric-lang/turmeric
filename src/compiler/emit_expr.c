@@ -11228,6 +11228,35 @@ static char *emit_rarg_call(EmitCtx *ctx, Buf *body, const Expr *e) {
     return r;
 }
 
+/* A match binder's read of its scrutinee's field is cast to the binder's C
+ * type -- except when that type is a struct (`tur_adt_*`, `tur_tagged_t`):
+ * the field already has it, and gcc/clang take a same-type struct cast as a
+ * no-op extension while c2mir rejects it ("conversion to non-scalar type
+ * requested"), costing the whole program the JIT engine.  BINDER_CAST(ct)
+ * expands to the three `%s` of "(ct)" or to three empty strings. */
+static bool binder_ctype_is_struct(const char *ct) {
+    return ct && strchr(ct, '*') == NULL &&
+           (strcmp(ct, "tur_tagged_t") == 0 || strncmp(ct, "tur_adt_", 8) == 0);
+}
+#define BINDER_CAST(ct) (binder_ctype_is_struct(ct) ? "" : "("), \
+                        (binder_ctype_is_struct(ct) ? "" : (ct)), \
+                        (binder_ctype_is_struct(ct) ? "" : ")")
+
+/* Is `e` a call to one of the owned-containers intrinsics the call emitter
+ * folds into a plain int64 expression (emit_expr's `tur-owned-*` folds): a
+ * constant, a word read out of a variable, or a type table's address?  No C
+ * function is called, so nothing can panic and there is nothing to hoist. */
+static bool emit_call_is_folded_owned_intrinsic(const Expr *e) {
+    if (!e || e->kind != EX_CALL) return false;
+    const Binding *b = e->as.call_.fn_binding;
+    const char *n = (b && b->name) ? b->name->name : NULL;
+    if (!n || strncmp(n, "tur-owned-", 10) != 0) return false;
+    n += 10;
+    return strcmp(n, "param-own") == 0 || strcmp(n, "box-word") == 0 ||
+           strcmp(n, "sum-word") == 0 || strcmp(n, "sum-table") == 0 ||
+           strcmp(n, "sum-field-word") == 0;
+}
+
 char *emit_value(EmitCtx *ctx, Buf *body, const Expr *e) {
     /* G3 general catch-unwind splitter: a registered hole emits its C temp name
      * verbatim (the suspended sub-expression's already-delivered value). */
@@ -11348,6 +11377,17 @@ char *emit_value(EmitCtx *ctx, Buf *body, const Expr *e) {
         if (e->any_drop_after) v = emit_any_drop_arm(ctx, body, v);
         return v;
     }
+    /* A call the backend folded into a plain expression (`tur-owned-param-own`
+     * -> `1`/`0`, `tur-owned-sum-field-word` -> a tagged word read) ran no C
+     * function, so nothing can have panicked and there is no call to hoist.
+     * Hoisting it anyway declared the temp `__auto_type` -- the folded
+     * intrinsic has no forward-declared return type -- which MIR's C front end
+     * rejects, and the whole unit fell back from `tur jit` to cc. */
+    if (ctx->n_any_pending == any_mark && ctx->n_sum_pending == sum_mark &&
+        ctx->n_vsp_pending == vsp_mark && ctx->n_clo_pending == clo_mark &&
+        ctx->n_adopt_pending == adopt_mark && rgn_id < 0 && !e->any_drop_after &&
+        emit_call_is_folded_owned_intrinsic(e))
+        return v;
     /* unit/void and never/diverging calls emit as C `void`, so there is no
      * value to bind into an __auto_type temp; their panic signal is handled at
      * statement position (EX_PANIC / EX_PANIC_WITH). */
@@ -26451,8 +26491,8 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                                  * below.  The value crosses to a fat closure as
                                  * the carrier (reinterpret <=8 / box pointer >8)
                                  * and is materialized at the boundary. */
-                                buf_printf(body, "%s %s = (%s)__scrut%s%s;\n",
-                                           ctype, bname, ctype, acc, mp);
+                                buf_printf(body, "%s %s = %s%s%s__scrut%s%s;\n",
+                                           ctype, bname, BINDER_CAST(ctype), acc, mp);
                                 /* Record the carrier representation (see the
                                  * switch-path twin): the typed-carrier dispatch
                                  * spill reads it to leave this binder unboxed. */
@@ -26524,8 +26564,8 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                                         ctype, bname, ctype, acc, mp);
                                 }
                             } else {
-                                buf_printf(body, "%s %s = (%s)__scrut%s%s;\n",
-                                           ctype, bname, ctype, acc, mp);
+                                buf_printf(body, "%s %s = %s%s%s__scrut%s%s;\n",
+                                           ctype, bname, BINDER_CAST(ctype), acc, mp);
                                 /* match-closure-binder-into-pointer-temp: a
                                  * closure field read as its int64 word -- record
                                  * that spelling, so an arm handing it to the
@@ -26962,8 +27002,8 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                                  * (>8): heap-box POINTER.  Only the erased int64
                                  * carrier binding takes this path; a concrete wide
                                  * by-value ADT binding keeps the B3 deref. */
-                                buf_printf(body, "%s %s = (%s)__scrut->%s;\n",
-                                           ctype, bname, ctype, mp);
+                                buf_printf(body, "%s %s = %s%s%s__scrut->%s;\n",
+                                           ctype, bname, BINDER_CAST(ctype), mp);
                                 /* Record the carrier representation: the typed-
                                  * carrier dispatch spill consults the registry to
                                  * tell this binder (already the box pointer) from
@@ -27021,8 +27061,8 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                                 buf_printf(body, "%s %s = __scrut->%s;\n",
                                            ctype, bname, mp);
                             } else {
-                                buf_printf(body, "%s %s = (%s)__scrut->%s;\n",
-                                           ctype, bname, ctype, mp);
+                                buf_printf(body, "%s %s = %s%s%s__scrut->%s;\n",
+                                           ctype, bname, BINDER_CAST(ctype), mp);
                                 /* (match-closure-binder-into-pointer-temp; see
                                  * the if-chain twin) */
                                 if (fb->type.kind == TY_FN && strcmp(ctype, "int64_t") == 0)
