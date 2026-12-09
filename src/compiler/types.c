@@ -4115,6 +4115,7 @@ static bool adt_graph_reaches(const AdtDef *from, const AdtDef *target,
  * those two questions -- "has no tag" and "flows by value" -- are conflated,
  * because adt_is_byvalue_product_d requires adt_is_flat_product; separating
  * them is the whole of SR1. */
+bool owned_container_type(const Type *t);   /* elab_owned.c */
 static bool adt_sr1_sum_candidate(const AdtDef *def) {
     if (!g_sr1_sum_byvalue) return false;
     if (!def || def->is_refined || def->is_heap) return false;
@@ -4194,7 +4195,25 @@ static bool adt_sr1_sum_candidate(const AdtDef *def) {
         if (!c) return false;
         for (uint32_t i = 0; i < c->n_fields; i++) {
             const CtorField *f = &c->fields[i];
-            if (f->full_type && f->full_type->kind == TY_APP) return false;
+            /* sum-with-container-arm-node-never-freed: a stdlib container
+             * (`Vec`, `MutableMap`, `Map`, `Set`) is a `:heap` handle, ONE
+             * pointer word, so it fits the union as well as an `int` does.
+             * Keeping such a sum on the carrier malloc'd a node for every
+             * constructor call -- `(Pick n)` included -- and nothing owned a
+             * let-bound node.  Who owns the container is a separate question
+             * (owned-containers-plan), not the representation's.
+             *
+             * Flag off only, and not for a recursive sum.  Under
+             * --enable=owned-containers the analysis models a sum carrying a
+             * container as a node it owns -- drops it at scope exit, frees it
+             * from a place, moves its sub-nodes -- so the carrier is what it
+             * frees, and the leak this closes does not exist there.  A
+             * recursive one (`(Cons (Vec int) L)`) keeps the carrier either
+             * way: by value its spine boxes are the same allocation per link,
+             * just harder to see. */
+            if (f->full_type && f->full_type->kind == TY_APP &&
+                (g_opt_owned_containers || def->is_self_recursive ||
+                 !owned_container_type(f->full_type))) return false;
         }
     }
     /* Direct AND mutual recursion, in one check: a sum that can reach itself

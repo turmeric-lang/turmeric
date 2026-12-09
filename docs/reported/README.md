@@ -146,7 +146,7 @@ directory is worse for triage than no index.
 
 | Report | Severity | One line |
 | --- | --- | --- |
-| [sum-with-container-arm-node-never-freed](sum-with-container-arm-node-never-freed.md) | medium (a leak per call) | A `defdata` with a container in any constructor rides the malloc'd carrier, and a let-bound node of it -- `(Pick n)` included -- is never freed (24 B per call); the all-scalar twin is by value and costs nothing. Flag-independent, compiled path. |
+| [sum-with-container-arm-node-never-freed](sum-with-container-arm-node-never-freed.md) | medium (a leak per call) | A `defdata` with a container in any constructor rode the malloc'd carrier, and a let-bound node of it -- `(Pick n)` included -- was never freed (24 B per call). **Narrowed 2026-12-09**: a non-recursive one is by value with the flag off (a container is one word), so it allocates nothing (`sum-with-container-arm-byvalue`). Still leaking flag-off: a recursive one (`(Cons (Vec int) L)`); under `--enable=owned-containers`, which keeps the carrier, a node handed to a function that keeps it or matched under a self-recursive tail call |
 
 ## Found running owned-containers-plan P7's leak-check gate (filed 2026-12-03)
 

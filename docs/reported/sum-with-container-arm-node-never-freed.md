@@ -73,3 +73,28 @@ above. Fixture `carrier-sum-tail-moved-out` (leak-checked, with
 `known-leak` naming this report). Under `--enable=owned-containers` the
 same arm frees the rest of the node and hands the tail out
 (owned-containers-plan, "A deep sum's arm hands out a sub-node").
+
+## Status (2026-12-09)
+
+Narrowed: **the non-recursive repro is fixed with the flag off.** A
+non-recursive sum whose `TY_APP` fields are all stdlib containers is now
+admitted to the by-value representation (`adt_sr1_sum_candidate`,
+`src/compiler/types.c`): a container is one pointer word, so `Mode` is the
+by-value `tur_adt_Mode` and `(Pick n)` a stack value, exactly like the
+all-scalar twin. The repro allocates nothing; fixture
+`sum-with-container-arm-byvalue` (leak-checked) leaked 48,024 B in 2,001
+allocations before and is clean now.
+
+Two cases keep the carrier, on purpose:
+
+- **Under `--enable=owned-containers`.** The analysis models a sum carrying
+  a container as a node it owns (scope-exit drops, a place's free, sub-node
+  moves, R1/R2 over node reads), and admitting it by value broke 13
+  `errors/owned-*` refusals and 8 owned fixtures. With the flag on the repro
+  already frees its node, so the carrier stays there and graduation (P8)
+  inherits it.
+- **A recursive sum** (`(defdata L (Cons (Vec int) L) (Nil))`). Still leaks
+  every node with the flag off, as above (`carrier-sum-tail-moved-out`).
+
+Still open: the recursive case flag-off, and with the flag on a node handed
+to a function that keeps it, or matched under a self-recursive tail call.
