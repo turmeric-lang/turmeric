@@ -50,6 +50,7 @@
 ; sharing) for multi-word struct/ADT keys.
 
 (extern-c tur_hamt_box_key [src :ptr n :int] :ptr)
+
 (extern-c tur_hamt_box_release [boxed :ptr] :void)
 ; Generic size-aware content comparator for two boxed-key payloads (reads each
 ; length from its box header).  One comparator serves every multi-word by-value
@@ -492,7 +493,10 @@
 (extern-c tur_hamt_iter_cur_val [box :ptr] :int)
 
 (extern-c tur_hamt_keyeq [m :ptr] :ptr)
-(extern-c tur_hamt_set_from [m :ptr hash :int key :int val :int keyeq :ptr src :ptr] :ptr)
+
+(extern-c tur_hamt_set_from
+  [m :ptr hash :int key :int val :int keyeq :ptr src :ptr]
+  :ptr)
 
 (extern-c tur_hamt_get_dynamic [m :ptr hash :int key :int keyeq :ptr] :int)
 

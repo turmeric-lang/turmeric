@@ -24380,13 +24380,29 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
             /* Falling through to the generic `__tur_fatshim<N>` means slot 0
              * is all words whatever fnt_params says (the typed shim declined
              * -- an opaque `(Identity bool)` result, say). */
-            if (!typed_shim && !win_shim && fnptr && emit_str_is_bare_ident(fnptr) &&
+            /* A local alias of a global function (`(let [h mk-row] (build h
+             * 1))`) is spelled by its local name, which has no recorded
+             * signature; read the global's, as the static box below does
+             * (widen_fn_alias).  Without it the word shim went in slot 0 and
+             * a call through the sink's `tur_adt_Vec__int * (*)(void *,
+             * int64_t)` trapped under -fsanitize=function. */
+            char *sig_alias = NULL;
+            if (!typed_shim && !win_shim && fnptr) {
+                const Expr *ai = inner;
+                while (ai && ai->kind == EX_ASCRIBE) ai = ai->as.ascribe_.inner;
+                const Binding *ab = (ai && ai->kind == EX_VAR) ? ai->as.var.binding : NULL;
+                if (ab && !ab->is_global && ab->widen_fn_alias &&
+                    ab->widen_fn_alias->is_global && ab->widen_fn_alias->source_fn_def)
+                    sig_alias = atom_var(ctx, ab->widen_fn_alias);
+            }
+            const char *sig_name = sig_alias ? sig_alias : fnptr;
+            if (!typed_shim && !win_shim && sig_name && emit_str_is_bare_ident(sig_name) &&
                 arity <= MAX_FN_ARITY) {
-                const char *rrc = emit_sig_lookup_ret_ctype(fnptr);
+                const char *rrc = emit_sig_lookup_ret_ctype(sig_name);
                 const char *rpc[MAX_FN_ARITY];
                 bool have = rrc && *rrc;
                 for (uint8_t i = 0; i < arity && have; i++) {
-                    rpc[i] = emit_sig_lookup_param_ctype(fnptr, i);
+                    rpc[i] = emit_sig_lookup_param_ctype(sig_name, i);
                     if (!rpc[i] || !*rpc[i]) have = false;
                 }
                 /* fnsan-concrete-sink-bare-fn: when the slot is a CONCRETE fn
@@ -24424,6 +24440,7 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                                                             (uint8_t)arity,
                                                             /*bare=*/true);
             }
+            free(sig_alias);
 
             /* repr-trace: a bare fn crossing into a fat sink -- the shim
              * bridge is where the representation changes hands. */

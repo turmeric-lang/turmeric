@@ -105,7 +105,12 @@
 ;;; comparator and ownership flag.
 
 
-(defn map-assoc-eq-o [K V] [m (Map K V) h :int key :int ^own val :V keyeq owned :int]
+(defn map-assoc-eq-o [K V] [m (Map K V)
+                            h :int
+                            key :int
+                            ^own val :V
+                            keyeq
+                            owned :int]
   #reads m
   : (Map K V)
   ```c

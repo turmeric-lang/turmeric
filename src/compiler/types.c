@@ -95,6 +95,8 @@ static const char *intern_type_name(const char *s) {
     return d;
 }
 
+const char *type_intern_cstr(const char *s) { return intern_type_name(s); }
+
 /* Phase 13: Helper to compare lifetimes */
 static bool lifetimes_eq(LifetimeId a_lifetimes[], uint8_t a_n,
                         LifetimeId b_lifetimes[], uint8_t b_n) {

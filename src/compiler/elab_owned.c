@@ -7005,11 +7005,11 @@ static const char *ov_call_shares_global(const Expr *x, int depth) {
             rb_owner = true;
             continue;
         }
-        static char buf[256];
+        char buf[256];
         snprintf(buf, sizeof buf,
                  "it is bound to the result of a call that may hand back its argument %u, "
                  "which is still held here", i + 1);
-        return buf;
+        return type_intern_cstr(buf);
     }
     if (rb_owner) {
         ((Expr *)x)->owned_rb_owner = true;
@@ -7458,11 +7458,11 @@ static const char *ov_cstruct_value_refusal(const Expr *a, Span at) {
             if (fa && ov_cstruct_part(sd, i, 1)) {
                 const char *why = ov_part_arg_refusal(ov_csum_arg_value(fa, lt), at);
                 if (why) {
-                    static char pbuf[512];
+                    char pbuf[512];
                     snprintf(pbuf, sizeof pbuf,
                              "field %u of the struct it builds is not a struct of "
                              "containers it can give up: %s", i + 1, why);
-                    return pbuf;
+                    return type_intern_cstr(pbuf);
                 }
                 continue;
             }
@@ -7524,11 +7524,11 @@ static const char *ov_cstruct_value_refusal(const Expr *a, Span at) {
                 why = ov_own_arg_refusal(sv, at);
             }
             if (why) {
-                static char buf[512];
+                char buf[512];
                 snprintf(buf, sizeof buf,
                          "field %u of the struct it builds is not a %s it can give "
                          "up: %s", i + 1, clo ? "closure" : "container", why);
-                return buf;
+                return type_intern_cstr(buf);
             }
         }
         return NULL;
@@ -7554,12 +7554,12 @@ static const char *ov_cstruct_value_refusal(const Expr *a, Span at) {
             if (i >= c->as.call_.n_args) return "it is not a struct known to own its containers";
             const char *why = ov_part_arg_refusal(c->as.call_.args[i], at);
             if (why) {
-                static char pbuf2[512];
+                char pbuf2[512];
                 snprintf(pbuf2, sizeof pbuf2,
                          "argument %u of '%s', which the struct it returns holds, is not "
                          "a struct of containers it can give up: %s", i + 1,
                          nm ? nm : "?", why);
-                return pbuf2;
+                return type_intern_cstr(pbuf2);
             }
         }
         if (!fb->owned_rebuilds && !fb->owned_sum_param_mask) return NULL;
@@ -7584,11 +7584,11 @@ static const char *ov_cstruct_value_refusal(const Expr *a, Span at) {
             if (i >= c->as.call_.n_args) return "it is not a struct known to own its containers";
             const char *why = ov_own_arg_refusal(c->as.call_.args[i], at);
             if (why) {
-                static char buf[512];
+                char buf[512];
                 snprintf(buf, sizeof buf,
                          "argument %u of '%s', which the struct it returns holds, is not "
                          "a container it can give up: %s", i + 1, nm ? nm : "?", why);
-                return buf;
+                return type_intern_cstr(buf);
             }
         }
         return NULL;
@@ -22110,11 +22110,11 @@ static const char *ov_sv_optc(OvSv *s, const Expr *a, const Expr *lt) {
     if (k == 0) return NULL;
     if (k == 1) why = ov_sv_move(s, loc, loc->span);
     else {
-        static char buf[256];
+        char buf[256];
         snprintf(buf, sizeof buf,
                  "`None`, `(Some C)` of a fresh container or of a local (moved), a "
                  "local (moved), or the global's own, but %s", why);
-        why = buf;
+        why = type_intern_cstr(buf);
     }
     if (why) { s->at = a->span; s->has_at = true; }
     return why;
@@ -22156,11 +22156,11 @@ static const char *ov_sv_csum(OvSv *s, const Expr *a, const Expr *lt) {
         why = NULL;   /* (ov_csum_value_kind presets it) */
         for (uint32_t j = 0; j < nl && !why; j++) why = ov_sv_move(s, locs[j], locs[j]->span);
     } else {
-        static char buf[256];
+        char buf[256];
         snprintf(buf, sizeof buf,
                  "a constructor whose containers are fresh or locals (moved), a local "
                  "(moved), or the global's own, but %s", why);
-        why = buf;
+        why = type_intern_cstr(buf);
     }
     if (why) { s->at = a->span; s->has_at = true; }
     return why;

@@ -7989,7 +7989,7 @@ static dict_MapKey_Sym dict_MapKey_Sym_singleton = {
 static int64_t __inst_MapKey_mk_hybox_T(tur_tagged_t x) {
         if ((TUR_GETTAG(x)) == (3)) {
             {
-tur_tagged_t __t19 = (x); __tur_any_cast_check_at(TUR_GETTAG(__t19), 3, "map.tur", 486);
+tur_tagged_t __t19 = (x); __tur_any_cast_check_at(TUR_GETTAG(__t19), 3, "map.tur", 491);
                 int64_t x_1001038 = (int64_t)(intptr_t)TUR_UNTAG(__t19);
                 (void)x_1001038;
                 return __inst_MapKey_mk_hybox_int(x_1001038);
@@ -7997,7 +7997,7 @@ tur_tagged_t __t19 = (x); __tur_any_cast_check_at(TUR_GETTAG(__t19), 3, "map.tur
         } else {
             if ((TUR_GETTAG(x)) == (5)) {
                 {
-tur_tagged_t __t20 = (x); __tur_any_cast_check_at(TUR_GETTAG(__t20), 5, "map.tur", 488);
+tur_tagged_t __t20 = (x); __tur_any_cast_check_at(TUR_GETTAG(__t20), 5, "map.tur", 493);
                     const char * x_1001039 = (const char *)(intptr_t)TUR_UNTAG(__t20);
                     (void)x_1001039;
                     return __inst_MapKey_mk_hybox_cstr(x_1001039);
@@ -8005,7 +8005,7 @@ tur_tagged_t __t20 = (x); __tur_any_cast_check_at(TUR_GETTAG(__t20), 5, "map.tur
             } else {
                 if ((TUR_GETTAG(x)) == (4)) {
                     {
-tur_tagged_t __t21 = (x); __tur_any_cast_check_at(TUR_GETTAG(__t21), 4, "map.tur", 490);
+tur_tagged_t __t21 = (x); __tur_any_cast_check_at(TUR_GETTAG(__t21), 4, "map.tur", 495);
                         double x_1001040 = ((union { int64_t i; double d; }){.i = TUR_UNTAG(__t21)}).d;
                         (void)x_1001040;
                         return __inst_MapKey_mk_hybox_float(x_1001040);
@@ -8013,7 +8013,7 @@ tur_tagged_t __t21 = (x); __tur_any_cast_check_at(TUR_GETTAG(__t21), 4, "map.tur
                 } else {
                     if ((TUR_GETTAG(x)) == (2)) {
                         {
-tur_tagged_t __t22 = (x); __tur_any_cast_check_at(TUR_GETTAG(__t22), 2, "map.tur", 492);
+tur_tagged_t __t22 = (x); __tur_any_cast_check_at(TUR_GETTAG(__t22), 2, "map.tur", 497);
                             bool x_1001041 = (bool)(intptr_t)TUR_UNTAG(__t22);
                             (void)x_1001041;
                             return __inst_MapKey_mk_hybox_bool(x_1001041);
@@ -8021,7 +8021,7 @@ tur_tagged_t __t22 = (x); __tur_any_cast_check_at(TUR_GETTAG(__t22), 2, "map.tur
                     } else {
                         if ((TUR_GETTAG(x)) == (58)) {
                             {
-tur_tagged_t __t23 = (x); __tur_any_cast_check_at(TUR_GETTAG(__t23), 58, "map.tur", 494);
+tur_tagged_t __t23 = (x); __tur_any_cast_check_at(TUR_GETTAG(__t23), 58, "map.tur", 499);
                                 const struct __tur_sym * x_1001042 = (const struct __tur_sym *)(intptr_t)TUR_UNTAG(__t23);
                                 (void)x_1001042;
                                 return __inst_MapKey_mk_hybox_Sym(x_1001042);
@@ -8038,7 +8038,7 @@ tur_tagged_t __t23 = (x); __tur_any_cast_check_at(TUR_GETTAG(__t23), 58, "map.tu
 static int64_t __inst_MapKey_mk_hycmp_T(tur_tagged_t x) {
         if ((TUR_GETTAG(x)) == (3)) {
             {
-tur_tagged_t __t24 = (x); __tur_any_cast_check_at(TUR_GETTAG(__t24), 3, "map.tur", 497);
+tur_tagged_t __t24 = (x); __tur_any_cast_check_at(TUR_GETTAG(__t24), 3, "map.tur", 502);
                 int64_t x_1001043 = (int64_t)(intptr_t)TUR_UNTAG(__t24);
                 (void)x_1001043;
                 return __inst_MapKey_mk_hycmp_int(x_1001043);
@@ -8046,7 +8046,7 @@ tur_tagged_t __t24 = (x); __tur_any_cast_check_at(TUR_GETTAG(__t24), 3, "map.tur
         } else {
             if ((TUR_GETTAG(x)) == (5)) {
                 {
-tur_tagged_t __t25 = (x); __tur_any_cast_check_at(TUR_GETTAG(__t25), 5, "map.tur", 499);
+tur_tagged_t __t25 = (x); __tur_any_cast_check_at(TUR_GETTAG(__t25), 5, "map.tur", 504);
                     const char * x_1001044 = (const char *)(intptr_t)TUR_UNTAG(__t25);
                     (void)x_1001044;
                     return __inst_MapKey_mk_hycmp_cstr(x_1001044);
@@ -8054,7 +8054,7 @@ tur_tagged_t __t25 = (x); __tur_any_cast_check_at(TUR_GETTAG(__t25), 5, "map.tur
             } else {
                 if ((TUR_GETTAG(x)) == (4)) {
                     {
-tur_tagged_t __t26 = (x); __tur_any_cast_check_at(TUR_GETTAG(__t26), 4, "map.tur", 501);
+tur_tagged_t __t26 = (x); __tur_any_cast_check_at(TUR_GETTAG(__t26), 4, "map.tur", 506);
                         double x_1001045 = ((union { int64_t i; double d; }){.i = TUR_UNTAG(__t26)}).d;
                         (void)x_1001045;
                         return __inst_MapKey_mk_hycmp_float(x_1001045);
@@ -8062,7 +8062,7 @@ tur_tagged_t __t26 = (x); __tur_any_cast_check_at(TUR_GETTAG(__t26), 4, "map.tur
                 } else {
                     if ((TUR_GETTAG(x)) == (2)) {
                         {
-tur_tagged_t __t27 = (x); __tur_any_cast_check_at(TUR_GETTAG(__t27), 2, "map.tur", 503);
+tur_tagged_t __t27 = (x); __tur_any_cast_check_at(TUR_GETTAG(__t27), 2, "map.tur", 508);
                             bool x_1001046 = (bool)(intptr_t)TUR_UNTAG(__t27);
                             (void)x_1001046;
                             return __inst_MapKey_mk_hycmp_bool(x_1001046);
@@ -8070,7 +8070,7 @@ tur_tagged_t __t27 = (x); __tur_any_cast_check_at(TUR_GETTAG(__t27), 2, "map.tur
                     } else {
                         if ((TUR_GETTAG(x)) == (58)) {
                             {
-tur_tagged_t __t28 = (x); __tur_any_cast_check_at(TUR_GETTAG(__t28), 58, "map.tur", 505);
+tur_tagged_t __t28 = (x); __tur_any_cast_check_at(TUR_GETTAG(__t28), 58, "map.tur", 510);
                                 const struct __tur_sym * x_1001047 = (const struct __tur_sym *)(intptr_t)TUR_UNTAG(__t28);
                                 (void)x_1001047;
                                 return __inst_MapKey_mk_hycmp_Sym(x_1001047);
@@ -8087,7 +8087,7 @@ tur_tagged_t __t28 = (x); __tur_any_cast_check_at(TUR_GETTAG(__t28), 58, "map.tu
 static int64_t __inst_MapKey_mk_hyowned_qu_T(tur_tagged_t x) {
         if ((TUR_GETTAG(x)) == (3)) {
             {
-tur_tagged_t __t29 = (x); __tur_any_cast_check_at(TUR_GETTAG(__t29), 3, "map.tur", 508);
+tur_tagged_t __t29 = (x); __tur_any_cast_check_at(TUR_GETTAG(__t29), 3, "map.tur", 513);
                 int64_t x_1001048 = (int64_t)(intptr_t)TUR_UNTAG(__t29);
                 (void)x_1001048;
                 return __inst_MapKey_mk_hyowned_qu_int(x_1001048);
@@ -8095,7 +8095,7 @@ tur_tagged_t __t29 = (x); __tur_any_cast_check_at(TUR_GETTAG(__t29), 3, "map.tur
         } else {
             if ((TUR_GETTAG(x)) == (5)) {
                 {
-tur_tagged_t __t30 = (x); __tur_any_cast_check_at(TUR_GETTAG(__t30), 5, "map.tur", 510);
+tur_tagged_t __t30 = (x); __tur_any_cast_check_at(TUR_GETTAG(__t30), 5, "map.tur", 515);
                     const char * x_1001049 = (const char *)(intptr_t)TUR_UNTAG(__t30);
                     (void)x_1001049;
                     return __inst_MapKey_mk_hyowned_qu_cstr(x_1001049);
@@ -8103,7 +8103,7 @@ tur_tagged_t __t30 = (x); __tur_any_cast_check_at(TUR_GETTAG(__t30), 5, "map.tur
             } else {
                 if ((TUR_GETTAG(x)) == (4)) {
                     {
-tur_tagged_t __t31 = (x); __tur_any_cast_check_at(TUR_GETTAG(__t31), 4, "map.tur", 512);
+tur_tagged_t __t31 = (x); __tur_any_cast_check_at(TUR_GETTAG(__t31), 4, "map.tur", 517);
                         double x_1001050 = ((union { int64_t i; double d; }){.i = TUR_UNTAG(__t31)}).d;
                         (void)x_1001050;
                         return __inst_MapKey_mk_hyowned_qu_float(x_1001050);
@@ -8111,7 +8111,7 @@ tur_tagged_t __t31 = (x); __tur_any_cast_check_at(TUR_GETTAG(__t31), 4, "map.tur
                 } else {
                     if ((TUR_GETTAG(x)) == (2)) {
                         {
-tur_tagged_t __t32 = (x); __tur_any_cast_check_at(TUR_GETTAG(__t32), 2, "map.tur", 514);
+tur_tagged_t __t32 = (x); __tur_any_cast_check_at(TUR_GETTAG(__t32), 2, "map.tur", 519);
                             bool x_1001051 = (bool)(intptr_t)TUR_UNTAG(__t32);
                             (void)x_1001051;
                             return __inst_MapKey_mk_hyowned_qu_bool(x_1001051);
@@ -8119,7 +8119,7 @@ tur_tagged_t __t32 = (x); __tur_any_cast_check_at(TUR_GETTAG(__t32), 2, "map.tur
                     } else {
                         if ((TUR_GETTAG(x)) == (58)) {
                             {
-tur_tagged_t __t33 = (x); __tur_any_cast_check_at(TUR_GETTAG(__t33), 58, "map.tur", 516);
+tur_tagged_t __t33 = (x); __tur_any_cast_check_at(TUR_GETTAG(__t33), 58, "map.tur", 521);
                                 const struct __tur_sym * x_1001052 = (const struct __tur_sym *)(intptr_t)TUR_UNTAG(__t33);
                                 (void)x_1001052;
                                 return __inst_MapKey_mk_hyowned_qu_Sym(x_1001052);

@@ -293,7 +293,11 @@
   }
   ```)
 ;;; mutmap-set-o! -- internal (owned-containers-plan): mutmap-set! that frees the value it replaces -- owned bit 0 drops it (a closure), bit 1 frees it (a by-value struct's box), bit 4 frees it (a container, by the descriptor from bit 24), bit 3 hands it to the place table row in the bits from 8 up.
-(defn mutmap-set-o! [K V] [m : (MutableMap K V) h : int key : K ^own val : V owned : int]
+(defn mutmap-set-o! [K V] [m : (MutableMap K V)
+                           h : int
+                           key : K
+                           ^own val : V
+                           owned : int]
   #fx{}
   #writes m
   : nil
@@ -445,10 +449,11 @@
     ;; box just above, so the delete frees the box.  tur-mutmap-boxed? is 0
     ;; where V stays a word (the caller's read of the word frees it) and under
     ;; --interpret, which has no mutmap-delete-o!.
-    (do (if (= (tur-mutmap-boxed? (& v)) 0)
-          (mutmap-delete! m h key)
-          (mutmap-delete-o! m h key 2))
-        v)))
+    (do
+      (if (= (tur-mutmap-boxed? (& v)) 0)
+        (mutmap-delete! m h key)
+        (mutmap-delete-o! m h key 2))
+      v)))
 ;;; mutmap-cap -- slot-array capacity (number of probe slots, a power of two).
 ;;;
 ;;; Parameters:

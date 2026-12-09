@@ -1819,13 +1819,11 @@ static const char *cap_ctype(EmitCtx *ctx, const CapSet *caps, int i) {
      * parameter (neither is C).  The pointee is the scrutinee's spine, which
      * the scrutinee's owner keeps past every resume. */
     if (caps->e[i].b && cps_atom_var_is_pbp_view(ctx, caps->e[i].b)) {
-        static char ring[8][256];
-        static unsigned slot;
         const char *bct = binder_ctype_full(ctx, caps->e[i].ty, caps->e[i].type);
         if (bct && !strchr(bct, '*')) {
-            char *s = ring[slot++ & 7u];
-            snprintf(s, 256, "const %s *", bct);
-            return s;
+            char s[256];
+            snprintf(s, sizeof s, "const %s *", bct);
+            return type_intern_cstr(s);
         }
     }
     /* B7: a by-reference mutable rides the env as its (typed) cell POINTER. */

@@ -741,9 +741,9 @@
 ;;;
 ;;; Since: owned-containers-plan P3
 (defn vec-remove! [A] [v : (Vec A) i : int] : A
-  (let [old (vec-get v i)
-        n   (vec-len v)
-        w   (tur-vec-elem-wide? v)
+  (let [old    (vec-get v i)
+        n      (vec-len v)
+        w      (tur-vec-elem-wide? v)
         ^mut j i]
     ;; A by-value element was copied out of its box just above, so the first
     ;; store over slot i frees the box, or the drop does when i was the last
@@ -931,9 +931,11 @@
   return 0;
   ```)
 ;;; tur-owned-place-enter -- internal: a call through place id starts.
-(defn tur-owned-place-enter [id : int] : nil (do (tur-owned-place-op 0 id 0) nil))
+(defn tur-owned-place-enter [id : int] : nil
+  (do (tur-owned-place-op 0 id 0) nil))
 ;;; tur-owned-place-leave -- internal: a call through place id ends.
-(defn tur-owned-place-leave [id : int] : nil (do (tur-owned-place-op 1 id 0) nil))
+(defn tur-owned-place-leave [id : int] : nil
+  (do (tur-owned-place-op 1 id 0) nil))
 ;;; tur-owned-same? -- internal (P7): do two values hold the same word (a struct place keeps a container its new value shares)?
 (defn tur-owned-same? [A B] [a : A b : B] : bool
   ```c

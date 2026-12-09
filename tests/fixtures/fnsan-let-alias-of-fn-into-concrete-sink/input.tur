@@ -1,0 +1,20 @@
+;; A local alias of a global function boxed for a concrete fn-typed
+;; parameter: slot 0 must be the adapter at the callee's own signature
+;; (`tur_adt_Vec__int * (void *, int64_t)`), as for the bare global, not the
+;; all-word shim -- which a call through the sink's type traps on under
+;; clang's -fsanitize=function.
+(defn mk-row [n : int] : (Vec int) (vec-of n n n))
+(defn sum-row [r : (Vec int)] : int
+  (let [^mut s 0
+        ^mut i 0]
+    (while (< i (vec-len r))
+      (set! s (+ s (vec-get r i)))
+      (set! i (+ i 1)))
+    s))
+(defn build [mk : (fn [int] (Vec int)) n : int] : int
+  (sum-row (mk n)))
+(defn main [] : int
+  (let [h mk-row]
+    (println (build mk-row 2))
+    (println (build h 4)))
+  0)
