@@ -287,6 +287,11 @@ int tur_name_collides_libc(const char *name, size_t len) {
      * `mmap` -- "conflicting types for 'mmap'" (2026-12-06).  Its functions
      * are folded in by hand; add sys/mman to the recipe's headers.
      *
+     * And macOS's <unistd.h>, which declares `int reboot(int)` where glibc
+     * keeps it in <sys/reboot.h> (outside the recipe): `(defn reboot ...)`
+     * failed only on the macOS job -- "static declaration of 'reboot'
+     * follows non-static declaration" (2026-12-09).
+     *
      * Sorted for bsearch under strcmp. */
     static const char *const libc_names[] = {
         "a64l", "abort", "abs", "accept", "accept4", "access", "acct",
@@ -434,7 +439,7 @@ int tur_name_collides_libc(const char *name, size_t len) {
         "qecvt_r", "qfcvt", "qfcvt_r", "qgcvt", "qsort", "qsort_r",
         "quick_exit", "raise", "rand", "rand_r", "random", "random_r",
         "rawmemchr", "read", "readahead", "readlink", "readlinkat",
-        "realloc", "reallocarray", "realpath", "recv", "recvfrom",
+        "realloc", "reallocarray", "realpath", "reboot", "recv", "recvfrom",
         "recvmmsg", "recvmsg", "remap_file_pages", "remove", "rename", "renameat",
         "renameat2", "revoke", "rewind", "rindex", "rmdir", "rmtmp",
         "rpmatch", "sbrk", "scanf", "sched_get_priority_max",
