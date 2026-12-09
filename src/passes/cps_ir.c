@@ -4804,7 +4804,14 @@ const Binding *cps_ir_let_global_fn_alias(const Expr *let, uint32_t i) {
     uint32_t ar = src->type.as.fn.arity;
     for (uint32_t j = i + 1; j < let->as.let_.n; j++)
         if (!pap_calls_saturated(let->as.let_.bindings[j].init, vb, ar)) return NULL;
-    if (closure_binding_escapes(let->as.let_.body, vb)) return NULL;
+    /* A `perform` in the body is no escape of the alias: its value is a
+     * global's address, so there is no env for a second resume to free twice
+     * (the reason closure_binding_escapes reads a perform as one).  Only the
+     * perform's arguments could carry it out, and the reaped variant still
+     * walks those.  With the plain check, `(let [g (fn [x] (+ x 1)) f (fn []
+     * (g 10))] (+ (f) (perform (Ask))))` -- a pure lambda called from another
+     * lambda in a performing function -- evicted the function. */
+    if (closure_binding_escapes_reaped(let->as.let_.body, vb)) return NULL;
     if (!pap_calls_saturated(let->as.let_.body, vb, ar)) return NULL;
     return src;
 }

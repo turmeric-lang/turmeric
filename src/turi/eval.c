@@ -93,6 +93,7 @@
 #include "symbols.h"
 #include "types.h"
 #include "../passes/effect_check.h"
+#include "../passes/cps.h"   /* cps_visit_children: ws_note_pure_cell */
 #include "../passes/borrow_check.h"
 #include "../runtime/globals.h"  /* Gap 7: g_interpret_mode (per-env snapshot) */
 #include "interpreter_natives.h" /* native_contract_check(-at): the driver's fast path */
@@ -10244,10 +10245,51 @@ static TuriValue eval_unary_post(TuriEnv *env, EvalFrame *frame,
  * receivers, and any non-modelled form) whose performs the driver cannot
  * capture.  Over-reports (any call / unmodelled form -> true) so it never
  * misses a perform; the cost is only that more handles fall back to fibers. */
+/* The immutable `let` locals the capturability scan in flight has seen bound
+ * to a lambda whose body performs nothing (ws_note_pure_local).  A call
+ * through one, with perform-free arguments, performs nothing either -- which
+ * is what lets a lambda that calls a sibling helper, `(let [g (fn [x] (+ x
+ * 1)) f (fn [] (g 10))] ...)`, be made under a `^multishot` handler: the
+ * EX_CLOSURE arm asks ws_has_perform of `f`'s body, and `(g 10)` read as "may
+ * perform".  Filled and emptied only by ws_capturable_rec's `let` arm, so it
+ * is empty whenever the driver asks ws_has_perform at run time. */
+#define WS_PURE_LOCALS_MAX 64
+static _Thread_local const Binding *g_ws_pure_locals[WS_PURE_LOCALS_MAX];
+static _Thread_local int            g_ws_n_pure_locals;
+
+static bool ws_pure_local(const Binding *b) {
+    for (int i = 0; b && i < g_ws_n_pure_locals; i++)
+        if (g_ws_pure_locals[i] == b) return true;
+    return false;
+}
+
+/* A `^mut` local a lambda captures is a shared cell, and a call through it
+ * reads `(.v cell)` (elab_mut_cell_read_form): perform-free when the cell is
+ * one ws_note_pure_cell recorded. */
+static const Expr *ws_peel_fn_value(const Expr *v);
+static bool ws_pure_cell_read(const Expr *fe) {
+    fe = ws_peel_fn_value(fe);
+    if (!fe || fe->kind != EX_GET_FIELD) return false;
+    const Expr *r = fe->as.get_field_.struct_expr;
+    while (r && r->kind == EX_ASCRIBE) r = r->as.ascribe_.inner;
+    return r && r->kind == EX_VAR && r->as.var.binding &&
+           r->as.var.binding->is_mut_cell && ws_pure_local(r->as.var.binding);
+}
+
+static void ws_note_pure_local(const Binding *b, const Expr *init);
 static bool ws_has_perform(const Expr *e) {
     if (!e) return false;
     switch (e->kind) {
     case EX_PERFORM: return true;
+    case EX_CALL:
+        if ((e->as.call_.fn_binding && !e->as.call_.fn_expr &&
+             ws_pure_local(e->as.call_.fn_binding)) ||
+            ws_pure_cell_read(e->as.call_.fn_expr)) {
+            for (uint32_t i = 0; i < e->as.call_.n_args; i++)
+                if (ws_has_perform(e->as.call_.args[i])) return true;
+            return false;
+        }
+        return true;
     case EX_NIL_LIT: case EX_BOOL_LIT: case EX_INT_LIT: case EX_FLOAT_LIT:
     case EX_CSTR_LIT: case EX_SYM_LIT: case EX_VAR: case EX_DEFAULT_OF:
     case EX_FN: case EX_FN_DEF: case EX_EXTERN_C:
@@ -10267,10 +10309,22 @@ static bool ws_has_perform(const Expr *e) {
         for (uint32_t i = 0; i < e->as.program.n; i++)
             if (ws_has_perform(e->as.program.items[i])) return true;
         return false;
-    case EX_LET: case EX_LETREC:
-        for (uint32_t i = 0; i < e->as.let_.n; i++)
-            if (ws_has_perform(e->as.let_.bindings[i].init)) return true;
-        return ws_has_perform(e->as.let_.body);
+    case EX_LET: case EX_LETREC: {
+        /* A local bound here to a perform-free lambda -- or a call-head temp
+         * bound to a recorded cell's value, which is how a call through a
+         * captured `^mut` reads, `(let [__call_head_N (.v cell)]
+         * (__call_head_N 10))` -- performs nothing when called. */
+        const int mark = g_ws_n_pure_locals;
+        bool p = false;
+        for (uint32_t i = 0; !p && i < e->as.let_.n; i++) {
+            if (ws_has_perform(e->as.let_.bindings[i].init)) p = true;
+            else ws_note_pure_local(e->as.let_.bindings[i].binding,
+                                    e->as.let_.bindings[i].init);
+        }
+        if (!p) p = ws_has_perform(e->as.let_.body);
+        g_ws_n_pure_locals = mark;
+        return p;
+    }
     case EX_BUILTIN:
         for (uint32_t i = 0; i < e->as.builtin.n; i++)
             if (ws_has_perform(e->as.builtin.args[i])) return true;
@@ -10502,6 +10556,109 @@ static bool ws_arg_may_perform(TuriEnv *env, EvalFrame *frame, const Expr *a, in
     return ws_has_perform(a);
 }
 
+
+/* A lambda value whose body performs nothing, as ws_note_pure_local reads an
+ * init (or a local it already recorded). */
+/* Peel ascriptions and the fn-to-fat / poly wrappers (eval unwraps them to
+ * `inner`), as the EX_CATCH_UNWIND arm below does. */
+static const Expr *ws_peel_fn_value(const Expr *v) {
+    while (v && (v->kind == EX_ASCRIBE || v->kind == EX_FN_TO_FAT ||
+                 v->kind == EX_POLY_TO_FAT || v->kind == EX_POLY_WRAP))
+        v = v->kind == EX_ASCRIBE      ? v->as.ascribe_.inner
+          : v->kind == EX_FN_TO_FAT    ? v->as.fn_to_fat_.inner
+          : v->kind == EX_POLY_TO_FAT  ? v->as.poly_to_fat_.inner
+                                       : v->as.poly_wrap_.inner;
+    return v;
+}
+static const FnDef *ws_lambda_value_fn(const Expr *v) {
+    v = ws_peel_fn_value(v);
+    if (!v) return NULL;
+    if (v->kind == EX_CLOSURE && v->as.closure_.closure) return v->as.closure_.closure->fn;
+    if (v->kind == EX_FN) return (const FnDef *)v->as.fn_.fn;
+    if (v->kind == EX_FN_DEF) return (const FnDef *)v->as.fn_def_.fn;
+    if (v->kind == EX_VAR && v->as.var.binding && v->as.var.binding->is_lifted_lambda)
+        return v->as.var.binding->source_fn_def;
+    return NULL;
+}
+static bool ws_pure_lambda_value(const Expr *v) {
+    const Expr *p = ws_peel_fn_value(v);
+    if (p && p->kind == EX_VAR && ws_pure_local(p->as.var.binding)) return true;
+    if (ws_pure_cell_read(p)) return true;
+    const FnDef *fn = ws_lambda_value_fn(v);
+    return fn && fn->body && fn->body->kind != EX_INLINE_C && !ws_has_perform(fn->body);
+}
+
+/* Record `b` for ws_pure_local when it is an immutable local bound to a
+ * lambda whose body performs nothing: a capturing one (EX_CLOSURE), a plain
+ * one (EX_FN / EX_FN_DEF), or the lifted entry of a captureless one (an
+ * EX_VAR naming it).  The local's value is that lambda for its whole scope,
+ * and a lambda that captures it sees the same value wherever it runs. */
+static void ws_note_pure_local(const Binding *b, const Expr *init) {
+    if (!b || b->is_mut || b->is_mut_cell || b->is_global || b->is_param ||
+        b->type.kind != TY_FN || g_ws_n_pure_locals >= WS_PURE_LOCALS_MAX)
+        return;
+    if (!ws_pure_lambda_value(init)) return;
+    g_ws_pure_locals[g_ws_n_pure_locals++] = b;
+}
+
+/* Every write of the cell `cb` in `x` -- lambdas included, since a lambda
+ * that captures the `^mut` writes it through the same cell -- stores a
+ * perform-free lambda. */
+typedef struct { const Binding *cb; bool bad; int depth; } WsCellUd;
+static bool ws_cell_writes_visit(const Expr *x, void *ud);
+static void ws_cell_writes_walk(WsCellUd *u, const Expr *x) {
+    if (!x || u->bad) return;
+    if (u->depth > 64) { u->bad = true; return; }
+    if (x->kind == EX_SET_FIELD) {
+        const Expr *r = x->as.set_field_.receiver;
+        while (r && r->kind == EX_ASCRIBE) r = r->as.ascribe_.inner;
+        if (r && r->kind == EX_VAR && r->as.var.binding == u->cb &&
+            !ws_pure_lambda_value(x->as.set_field_.value)) {
+            u->bad = true;
+            return;
+        }
+    }
+    const FnDef *fn = NULL;
+    if (x->kind == EX_CLOSURE && x->as.closure_.closure) fn = x->as.closure_.closure->fn;
+    else if (x->kind == EX_FN) fn = (const FnDef *)x->as.fn_.fn;
+    else if (x->kind == EX_FN_DEF) fn = (const FnDef *)x->as.fn_def_.fn;
+    if (fn) {
+        u->depth++;
+        ws_cell_writes_walk(u, fn->body);
+        u->depth--;
+        return;
+    }
+    u->depth++;
+    (void)cps_visit_children(x, ws_cell_writes_visit, u);
+    u->depth--;
+}
+static bool ws_cell_writes_visit(const Expr *x, void *ud) {
+    WsCellUd *u = (WsCellUd *)ud;
+    ws_cell_writes_walk(u, x);
+    return u->bad;
+}
+
+/* The cell of a captured `^mut` local (elab_let_mut_to_cell binds it to
+ * `(TurMutCell <name>)` right after the name): recorded when the first value
+ * is a recorded pure local and every write in the rest of the `let` stores a
+ * perform-free lambda. */
+static void ws_note_pure_cell(const Expr *let, uint32_t i) {
+    const Binding *cb = let->as.let_.bindings[i].binding;
+    const Expr *init = let->as.let_.bindings[i].init;
+    while (init && init->kind == EX_ASCRIBE) init = init->as.ascribe_.inner;
+    if (!cb || !cb->is_mut_cell || !init || init->kind != EX_CALL ||
+        init->as.call_.n_args != 1 || g_ws_n_pure_locals >= WS_PURE_LOCALS_MAX)
+        return;
+    const Expr *a = ws_peel_fn_value(init->as.call_.args[0]);
+    if (!a || a->kind != EX_VAR || !ws_pure_local(a->as.var.binding)) return;
+    WsCellUd u = { cb, false, 0 };
+    for (uint32_t j = i + 1; j < let->as.let_.n && !u.bad; j++)
+        ws_cell_writes_walk(&u, let->as.let_.bindings[j].init);
+    ws_cell_writes_walk(&u, let->as.let_.body);
+    if (u.bad) return;
+    g_ws_pure_locals[g_ws_n_pure_locals++] = cb;
+}
+
 static bool ws_capturable_rec(TuriEnv *env, EvalFrame *frame, const Expr *e, int depth) {
     if (!e) return true;
     if (depth <= 0) return false;   /* give up on very deep / cyclic chains */
@@ -10540,10 +10697,23 @@ static bool ws_capturable_rec(TuriEnv *env, EvalFrame *frame, const Expr *e, int
         for (uint32_t i = 0; i < e->as.program.n; i++)
             if (!ws_capturable(env, frame, e->as.program.items[i], depth)) return false;
         return true;
-    case EX_LET: case EX_LETREC:
-        for (uint32_t i = 0; i < e->as.let_.n; i++)
-            if (!ws_capturable(env, frame, e->as.let_.bindings[i].init, depth)) return false;
-        return ws_capturable(env, frame, e->as.let_.body, depth);
+    case EX_LET: case EX_LETREC: {
+        const int mark = g_ws_n_pure_locals;
+        bool ok = true;
+        for (uint32_t i = 0; ok && i < e->as.let_.n; i++) {
+            if (!ws_capturable(env, frame, e->as.let_.bindings[i].init, depth)) ok = false;
+            /* After its init is checked, so a `letrec` member's own body never
+             * counts its self-call as perform-free. */
+            else {
+                ws_note_pure_local(e->as.let_.bindings[i].binding,
+                                   e->as.let_.bindings[i].init);
+                ws_note_pure_cell(e, i);
+            }
+        }
+        if (ok) ok = ws_capturable(env, frame, e->as.let_.body, depth);
+        g_ws_n_pure_locals = mark;
+        return ok;
+    }
     case EX_BUILTIN:
         for (uint32_t i = 0; i < e->as.builtin.n; i++)
             if (!ws_capturable(env, frame, e->as.builtin.args[i], depth)) return false;

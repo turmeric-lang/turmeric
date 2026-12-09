@@ -4,6 +4,7 @@
 ;; backend's int64 slot into the field's `void *` (an int-conversion error
 ;; under clang before the bridge).  The lambda reads the new closure.
 (defeffect Tick [] : int)
+(defeffect Pick [] : int)
 
 (defn work [] : int
   (let [^mut g (fn [x : int] : int (+ x 1))
@@ -17,7 +18,20 @@
     (let [t (perform (Tick))]
       (+ t (g 1) (f)))))
 
+(defn picked [] : int
+  (let [^mut g (fn [x : int] : int (+ x 1))
+        f      (fn [] : int (g 10))]
+    (let [t (perform (Pick))]
+      (set! g (fn [x : int] : int (+ x 100)))
+      (+ t (f)))))
+
+;; `picked` under a `^multishot` handler: each resume runs the `set!` and
+;; reads the new closure (111 + 112).  `tur --interpret` used to run this
+;; handler on the one-shot fiber -- its scan read the call through the cell
+;; as "may perform" -- and the second resume failed.
 (defn main [] : int
   (println (handle (work) (Tick [] k) (resume k 7)))   ; 17
   (println (handle (work2) (Tick [] k) (resume k 7)))  ; 20
+  (println (handle (picked) (Pick [] ^multishot k)
+             (+ (resume k 1) (resume k 2))))           ; 223
   0)

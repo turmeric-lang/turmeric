@@ -37,10 +37,9 @@ replaces, and the cell's last closure, leak -- never a free of a closure a
 lambda may still call. Fixtures `mut-closure-captured-by-lambda` and
 `mut-closure-captured-by-lambda-effects`. Still copying: an `rc` or `ref`,
 and a struct or sum holding a closure or an rc (the repro's first and third
-`let`s print `11` and `1` compiled). Separately, `tur --interpret` runs a
-`^multishot` handler over such a lambda on the one-shot fiber, since its
-multi-shot scan reads any call through a function value as "may perform"
-(the copy had the same call), so a second resume errors there.
+`let`s print `11` and `1` compiled). Separately, `tur --interpret` ran a
+`^multishot` handler over such a lambda on the one-shot fiber (fixed
+2026-12-09, below).
 
 ## Repro
 
@@ -113,16 +112,22 @@ scope-exit free, the env glue of a lambda that owns the cell
 (`emit_owned_capture_release`), and the share glue. A `set!` through the cell
 releases what it replaces, as a plain rc local's `set!` already does.
 
-The interpreter's `^multishot` gap above is not specific to the cell. The
-plain `let` twin falls back the same way: `(let [g (fn ...) f (fn [] (g
-10))] (let [t (perform (Pick))] (+ t (f))))` under `(Pick [] ^multishot k)`
-names `f`'s lambda as the offender (`TURI_TRACE_FIBER_FALLBACK=1`), since
+**Fixed 2026-12-09: the interpreter's `^multishot` gap above.** It was not
+specific to the cell: the plain `let` twin, `(let [g (fn ...) f (fn [] (g
+10))] (let [t (perform (Pick))] (+ t (f))))` under `(Pick [] ^multishot k)`,
+fell back the same way, naming `f`'s lambda (`TURI_TRACE_FIBER_FALLBACK=1`):
 `ws_capturable`'s `EX_CLOSURE` arm refuses a lambda whose body
-`ws_has_perform` cannot clear, and that scan reads every call as "may
-perform". The compiled path refuses the same program outright (the CPS
-backend evicts `work`), so the two engines do not disagree there. Answering
-it from the lambda's inferred effect row (`FnDef.inferred_effect_row`) would
-be the precise fix, but only once a call through a function value whose type
-carries no row cannot perform.
+`ws_has_perform` cannot clear, and that scan read every call as "may
+perform". (The compiled path refused that program outright until the same
+day: cps-local-fn-alias-or-lambda-called-in-place-refused.) Now the scans'
+`let` arms record each immutable local bound to a lambda whose body performs
+nothing (`ws_note_pure_local`, `src/turi/eval.c`), and a captured `^mut`'s
+cell when its first value is such a local and every write to it, lambdas
+included, stores such a lambda (`ws_note_pure_cell`). A call through one of
+those, with perform-free arguments, performs nothing -- including the
+call-head temp a call through the cell reads, `(let [__call_head_N (.v
+cell)] (__call_head_N 10))`. Pinned by the multishot line of
+`mut-closure-captured-by-lambda-effects` (223 on every engine) and by
+`cps-pure-lambda-called-from-closure`.
 
 Found writing `owned-deep-sum-mut-local-viewed` (owned-containers-plan P5).

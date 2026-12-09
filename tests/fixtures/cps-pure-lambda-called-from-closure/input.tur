@@ -1,0 +1,42 @@
+;; A performing function whose local lambda calls a PURE captureless one,
+;; `(let [g (fn [x] (+ x 1)) f (fn [] (g 10))] (+ (f) (perform (Ask))))`.
+;; Compiled, the CPS backend refused the let alias of `g`: the escape check
+;; read the body's `perform` as an escape of `g`, whose value is a global's
+;; address with no env to free (cps-local-fn-alias-or-lambda-called-in-place).
+;; Interpreted, a `^multishot` handler over it fell back to the one-shot
+;; fiber -- `f`'s lambda read `(g 10)` as "may perform" -- so the second
+;; resume failed.  (A `^mut g` a lambda captures and calls is the same:
+;; mut-closure-captured-by-lambda-effects.)
+(defeffect Ask [] : int)
+(defeffect Pick [] : int)
+
+(defn after [m : int] : int
+  (let [g (fn [x : int] : int (+ x 1))
+        f (fn [] : int (g m))]
+    (+ (f) (perform (Ask)))))
+
+(defn before [m : int] : int
+  (let [g (fn [x : int] : int (* x 2))
+        f (fn [y : int] : int (+ (g y) (g m)))]
+    (let [t (perform (Ask))]
+      (+ t (f 3)))))
+
+(defn chain [m : int] : int
+  (let [g (fn [x : int] : int (+ x 1))
+        h (fn [x : int] : int (g (g x)))
+        f (fn [] : int (h m))]
+    (+ (perform (Ask)) (f))))
+
+(defn picked [] : int
+  (let [g (fn [x : int] : int (+ x 1))
+        f (fn [] : int (g 10))]
+    (let [t (perform (Pick))]
+      (+ t (f)))))
+
+(defn main [] : int
+  (println (handle (after 5) (Ask [] k) (resume k 10)))     ; 6+10 = 16
+  (println (handle (before 4) (Ask [] k) (resume k 10)))    ; 10+6+8 = 24
+  (println (handle (chain 1) (Ask [] k) (resume k 7)))      ; 7+3 = 10
+  (println (handle (picked) (Pick [] ^multishot k)
+             (+ (resume k 1) (resume k 2))))                ; 12+13 = 25
+  0)

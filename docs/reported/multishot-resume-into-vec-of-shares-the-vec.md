@@ -37,5 +37,17 @@ Vec, and both resumptions push into that one object (`[1 2 1]`, then
 2. Have the interpreter's multi-shot path descend `vec-of` arguments, so the
    engines agree on the answer rather than one refusing.
 
+Tried 2026-12-09 (direction 1, in the macro): `vec-of` cannot hoist its
+elements with more recursive helper macros. Macro expansion stops at depth
+256, and `vec-of` already spends one level per element in
+`vec-push-each__` (`(vec-of 0 ... 249)` builds, 260 elements is "maximum
+macro expansion depth exceeded"). Hoisting the compound elements into
+`gensym` temps and reversing the accumulated names would take two more
+levels per element, cutting the largest `vec-of` -- and `[...]` literal --
+to about 85 elements. The fix belongs where depth is not spent per element:
+a `defmacro*` body (an ordinary loop at expansion time, at some compile-time
+cost per literal), or the elaborator, which knows which arguments can
+perform and could leave every other `vec-of` as it is.
+
 Found probing a captured `^mut (Option (Vec int))` set from a performing
 function (aggregate-mut-captured-by-lambda-copied-compiled).
