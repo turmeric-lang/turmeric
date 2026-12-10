@@ -1,0 +1,18 @@
+;; let-bound-lambda-env-leaks-on-early-return: the early-exit env free must
+;; not fire for a lambda the `return` itself hands out -- the escape walk
+;; reads the return's value, so `f` is not freeable and the caller can call
+;; what it got back.
+(defn keep [k : int bad : bool] : (fn [int] int)
+  (let [f (fn [x : int] : int (+ x k))]
+    (when bad (return f))
+    (fn [x : int] : int x)))
+(defn keep2 [k : int n : int] : (fn [int] int)
+  (let [f (fn [x : int] : int (* x k))
+        h (if (> n 0) n (return f))]
+    (fn [x : int] : int (+ x h))))
+(defn main [] : int
+  (println ((keep 3 true) 4))
+  (println ((keep 3 false) 4))
+  (println ((keep2 5 0) 4))
+  (println ((keep2 5 2) 4))
+  0)

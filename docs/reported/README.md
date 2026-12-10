@@ -111,7 +111,6 @@ directory is worse for triage than no index.
 
 | Report | Severity | One line |
 | --- | --- | --- |
-| [let-bound-lambda-env-leaks-on-early-return](let-bound-lambda-env-leaks-on-early-return.md) | low (leak) | A lambda bound by `let` and only called in its scope has its env freed when the `let` finishes, but an early `return` -- in the body or a later binding's init -- skips the free: the emitter collects env frees only for a body with no `return` and never puts them on the early-exit channel |
 | ~~[return-in-let-init-skips-earlier-drops](../archive/return-in-let-init-skips-earlier-drops.md)~~ | medium (leak) | **RESOLVED 2026-12-04** (archived): a `return` or `?` in a `let` binding's init ran before the body noted the `let`'s scope drops, so it skipped the drops of the bindings before it -- a `ref` cell, 8 B a call, or under `--enable=owned-containers` a container local. Each such `return` now runs them itself (`return_.owed_drops`), after its value is computed. Pinned by `return-in-let-init-drops-earlier` and `owned-return-in-later-init` |
 
 ## Found probing owned-containers-plan P5 with a memoizer (filed 2026-12-04)

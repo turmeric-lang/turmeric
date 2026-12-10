@@ -42,3 +42,27 @@ elaborator as a scope drop, which the `return` bookkeeping
 
 Found 2026-12-04 while fixing
 [return-in-let-init-skips-earlier-drops](../archive/return-in-let-init-skips-earlier-drops.md).
+
+## Fix (2026-12-10)
+
+Fix direction 1. `emit_let_value` (`src/compiler/emit_expr.c`) pushes a
+freeable lambda's `TUR_CLOSURE_DROP` onto the early-exit channel as soon as
+the lambda is bound, whenever the body or a LATER binding's init can
+`return`; the channel's mark is now taken before the inits, so a `(? ...)`
+in the next binding fires it. A body that returns also collects the trailing
+env free for its fall-through path, which it never did. No new gate was
+needed: `let_binding_env_freeable`'s escape walk already reads a `return`'s
+value, so a lambda the `return` hands out is not freeable, and a freeable
+lambda's result cannot point into its env, so the value the `return` hoists
+before the channel fires never reaches it.
+
+On the way: `(if c n (return f))` in a binding's init of a fn-valued
+function emitted `return f_N;` -- an `int64_t` carrier from a `void *`
+function, a `-Wint-conversion` warning and a GCC 14 error. The `return`
+arm (`emit_stmt.c`) now casts a fn value through `intptr_t` there too, as
+its hoisted path already did.
+
+Fixtures: `let-lambda-env-freed-on-early-return` (leak-checked: body
+return, return of a call of the lambda, `?` in a later init, a return
+inside a `while`), `let-lambda-returned-early-kept` (the lambda the
+`return` hands out stays alive).

@@ -1707,7 +1707,16 @@ void emit_stmt(EmitCtx *ctx, Buf *body, const Expr *e) {
             }
             indent_buf(body, ctx->indent);
             if (val) {
-                buf_printf(body, "return %s;\n", val);
+                /* return-of-fn-value-calls-the-tail-lambda, without the hoist
+                 * above: a let-bound closure is the int64 carrier and a
+                 * fn-valued function returns `void *`.  `(if c n (return f))`
+                 * in a binding's init returned `f_N` bare (-Wint-conversion,
+                 * an error under GCC 14). */
+                bool vp_ret = ret_e && ctx->current_fn_ret_ctype &&
+                              strcmp(ctx->current_fn_ret_ctype, "void *") == 0 &&
+                              ret_e->type.kind == TY_FN;
+                buf_printf(body, vp_ret ? "return (void *)(intptr_t)(%s);\n"
+                                        : "return %s;\n", val);
                 free(val);
             } else {
                 buf_puts(body, "return;\n");

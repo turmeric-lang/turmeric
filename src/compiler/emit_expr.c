@@ -7138,6 +7138,9 @@ static char *emit_let_value(EmitCtx *ctx, Buf *body, const Expr *e) {
     LetrecKnotSave knot_save;
     if (knot) letrec_knot_begin(ctx, e, &knot_save);
     uint32_t ovf_mark = ctx->n_ovf_live;
+    /* Taken before the inits: a lambda's env drop joins the channel as soon
+     * as it is bound, when a later init can `return` (see below). */
+    uint32_t any_scope_mark = ctx->n_any_scope_drops;
     for (uint32_t i = 0; i < e->as.let_.n; i++) {
         const Binding *b = e->as.let_.bindings[i].binding;
         char *bn = name_for_binding(ctx, b);
@@ -7227,15 +7230,48 @@ static char *emit_let_value(EmitCtx *ctx, Buf *body, const Expr *e) {
         indent_buf(body, ctx->indent);
         buf_printf(body, "(void)%s;\n", bn);
         if (knot) letrec_knot_bound(ctx, body, b);
+        /* let-bound-lambda-env-leaks-on-early-return: a non-escaping lambda's
+         * env is freed at every early exit once it is bound -- a `return` in
+         * the body, or in a later binding's init (`(? ...)`), which used to
+         * jump past the trailing free.  Sound for the reasons the trailing free
+         * is: let_binding_env_freeable has ruled out every escape (a `return`
+         * of the lambda included -- the escape walk reads a return's value like
+         * any other), and the closure's result cannot point into its env, so
+         * the value a `return` hoists before the channel fires never reaches
+         * it.  The fall-through paths keep the trailing free. */
+        if (!knot && let_binding_env_freeable(e, i)) {
+            bool exits = body_has_return_or_throw;
+            for (uint32_t j = i + 1; j < e->as.let_.n && !exits; j++)
+                exits = expr_contains_return_or_throw(e->as.let_.bindings[j].init);
+            if (exits) {
+                Buf ds;
+                buf_init(&ds);
+                buf_printf(&ds, "TUR_CLOSURE_DROP(%s)", bn);
+                buf_putc(&ds, '\0');
+                any_scope_drops_push(ctx, ds.data);
+                buf_free(&ds);
+            }
+        }
         free(bn);
         free(iv);
     }
     if (knot) letrec_knot_end(ctx, &knot_save);
 
     /* In scope for the body: an early exit inside it drops these first. */
-    uint32_t any_scope_mark = ctx->n_any_scope_drops;
     for (uint32_t i = 0; i < n_any_free; i++)
         any_scope_drops_push(ctx, any_free_names[i]);
+    /* let-bound-lambda-env-leaks-on-early-return: the trailing (fall-through)
+     * frees of a body that returns; its early exits took the channel, pushed
+     * as each lambda was bound. */
+    if (body_has_return_or_throw && !knot) {
+        for (uint32_t i = 0; i < e->as.let_.n; i++) {
+            if (!let_binding_env_freeable(e, i)) continue;
+            char *en = name_for_binding(ctx, e->as.let_.bindings[i].binding);
+            env_free_names = (char **)realloc(env_free_names,
+                                              (n_env_free + 1) * sizeof(char *));
+            env_free_names[n_env_free++] = en;
+        }
+    }
     /* byval-spine-drop-past-early-exit: the spine drops join the channel, so a
      * `return` inside the body fires them (after hoisting its value to a temp
      * -- emit_stmt.c's return arm) instead of jumping past the trailing free.
@@ -7340,6 +7376,14 @@ static char *emit_let_value(EmitCtx *ctx, Buf *body, const Expr *e) {
         free(vsp_free_names);
         free(vsp_free_types);
         free(vsp_free_glue);
+        /* let-bound-lambda-env-leaks-on-early-return: the fall-through
+         * path's env frees (the returning paths took the channel above). */
+        for (uint32_t i = 0; i < n_env_free; i++) {
+            indent_buf(body, ctx->indent);
+            buf_printf(body, "TUR_CLOSURE_DROP(%s);\n", env_free_names[i]);
+            free(env_free_names[i]);
+        }
+        free(env_free_names);
         g_n_vsp_set = vsp_set_mark;
         ctx->n_ovf_live = ovf_mark;
         /* Close scope */
