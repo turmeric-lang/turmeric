@@ -67,7 +67,6 @@ directory is worse for triage than no index.
 
 | Report | Severity | One line |
 | --- | --- | --- |
-| [multishot-resume-into-vec-of-shares-the-vec](multishot-resume-into-vec-of-shares-the-vec.md) | low (wrong answer, `^multishot` only) | `(vec-len (vec-of 1 2 (perform (Tick))))` resumed twice by a `^multishot` clause gives `3 + 4 = 7`, not `6`: the Vec is allocated before the arguments run, so both resumptions push into one object. `tur --interpret` refuses the shape (no multi-shot descent into `vec-of` arguments). Flag-independent |
 
 ## Found admitting a sum of closures to the CPS backend (filed 2026-12-05)
 

@@ -10544,8 +10544,43 @@ static bool ws_is_ctor_value(TuriValue fv) {
  * to tell a constructor from any other call, so it answered "may perform" for
  * every one -- and a struct built over `(Some (fn ..))` sent its handle to the
  * one-shot fiber (struct-field-closure-sum-freed's c1). */
+/* Can a value of type `t` hold a function?  No for the scalars and strings,
+ * and for the stdlib containers over such elements.  Anything else -- a
+ * struct, a sum, a type variable -- may carry a closure. */
+static bool ws_type_fn_free(const Type *t, int depth) {
+    if (!t || depth <= 0) return false;
+    switch (t->kind) {
+    case TY_NIL: case TY_BOOL: case TY_INT: case TY_FLOAT: case TY_CSTR:
+    case TY_NEVER: case TY_INT8: case TY_INT16: case TY_INT32: case TY_INT64:
+    case TY_UINT8: case TY_UINT16: case TY_UINT32: case TY_UINT64:
+    case TY_FLOAT32: case TY_FLOAT64:
+        return true;
+    default:
+        break;
+    }
+    AdtDef *def = NULL;
+    Type args[16];
+    uint8_t n = 0;
+    if (!type_extract_adt_app(t, &def, args, &n) || !def || !def->name || !def->is_heap)
+        return false;
+    if (!((n == 1 && (strcmp(def->name, "Vec") == 0 || strcmp(def->name, "Set") == 0)) ||
+          (n == 2 && (strcmp(def->name, "Map") == 0 || strcmp(def->name, "MutableMap") == 0))))
+        return false;
+    for (uint8_t i = 0; i < n; i++)
+        if (!ws_type_fn_free(&args[i], depth - 1)) return false;
+    return true;
+}
+
 static bool ws_arg_may_perform(TuriEnv *env, EvalFrame *frame, const Expr *a, int depth) {
     if (!a) return false;
+    /* multishot-resume-into-vec-of-shares-the-vec: what a native callee could
+     * black-box is a performing closure passed in.  The argument itself was
+     * judged capturable already (ws_capturable over the args: the driver
+     * evaluates them on the work stack, DK_CALL_ARG), so an argument whose
+     * value cannot hold a function hands the callee nothing to perform with
+     * -- `(vec-len (vec-of 1 2 (perform (Tick))))`, or any call computing an
+     * int, which ws_has_perform reads as "may perform". */
+    if (ws_type_fn_free(&a->type, 4)) return false;
     if (depth <= 0) return ws_has_perform(a);
     if (a->kind == EX_CALL && !a->as.call_.ptr_sig && a->as.call_.fn_binding &&
         ws_is_ctor_value(eval_lookup_b(env, frame, a->as.call_.fn_binding))) {

@@ -6145,6 +6145,76 @@ static bool elab_type_may_hold_borrow(Type t, int depth) {
     }
 }
 
+/* multishot-resume-into-vec-of-shares-the-vec: stdlib `vec-of` makes its
+ * Vec before it evaluates the elements after the first, so a `perform` in
+ * one of them captures a continuation that already holds the half-built Vec,
+ * and a second resumption pushes into that same object.  A compound element
+ * (a call, a nested literal) may perform, so when one follows the first, the
+ * elements up to the last compound one are bound first, in order:
+ *
+ *   (vec-of x0 (f) 3)  =>  (let [__ve0 x0 __ve1 (f)] (vec-of __ve0 __ve1 3))
+ *
+ * A symbol before it is bound too -- a later element may `set!` it -- but a
+ * literal stays where it is.  The inner call's elements are atoms, so it
+ * expands as before; so does every `vec-of` of atoms alone.  Done here rather
+ * than in the macro: a template macro cannot mint one name per element
+ * (vec-of's recursion already spends the 256-deep expansion budget one level
+ * per element), and a `defmacro*` would be refused under --no-proc-macros in
+ * every program, since stdlib/vec.tur is always loaded. */
+static bool vec_of_elem_is_atom(const Form *f) {
+    switch (f->tag) {
+        case F_NIL: case F_BOOL: case F_INT: case F_FLOAT: case F_STR:
+        case F_SYM: case F_KEYWORD: case F_QUOTE:
+            return true;
+        default:
+            return false;
+    }
+}
+static Form *elab_vec_of_hoist_elems(Elab *e, const MacroDef *macro, Form *call) {
+    uint32_t n = call->as.list.len - 1;
+    if (n < 2 || macro->defining_module_name || !macro->name ||
+        strcmp(macro->name->name, "vec-of") != 0)
+        return NULL;
+    const char *path = diag_file_path(macro->span.file_id);
+    size_t pl = path ? strlen(path) : 0;
+    if (pl < 7 || strcmp(path + pl - 7, "vec.tur") != 0) return NULL;
+    Form **xs = call->as.list.items + 1;
+    uint32_t last = 0;
+    for (uint32_t i = 1; i < n; i++)
+        if (!vec_of_elem_is_atom(xs[i])) last = i;
+    if (!last) return NULL;
+    uint32_t nb = 0;
+    for (uint32_t i = 0; i <= last; i++)
+        if (xs[i]->tag == F_SYM || !vec_of_elem_is_atom(xs[i])) nb++;
+    Form **binds = (Form **)arena_alloc(e->arena, 2 * nb * sizeof(Form *));
+    Form **args = (Form **)arena_alloc(e->arena, (n + 1) * sizeof(Form *));
+    args[0] = call->as.list.items[0];
+    uint32_t k = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        Form *x = xs[i];
+        if (i > last || (x->tag != F_SYM && vec_of_elem_is_atom(x))) {
+            args[i + 1] = x;
+            continue;
+        }
+        char nm[32];
+        int len = snprintf(nm, sizeof nm, "__ve%u", i);
+        const Symbol *s = symtab_intern(e->st, strslice(nm, (uint32_t)len));
+        binds[2 * k] = form_sym(e->arena, x->span, s);
+        binds[2 * k + 1] = x;
+        k++;
+        args[i + 1] = form_sym(e->arena, x->span, s);
+    }
+    Form *inner = form_list(e->arena, call->span, args, n + 1);
+    Form *let_items[3] = {
+        form_sym(e->arena, call->span, e->sym_let),
+        form_vec(e->arena, call->span, binds, 2 * nb),
+        inner,
+    };
+    Form **li = (Form **)arena_alloc(e->arena, 3 * sizeof(Form *));
+    memcpy(li, let_items, sizeof let_items);
+    return form_list(e->arena, call->span, li, 3);
+}
+
 Expr *elab_call(Elab *e, Form *call) {
     if (g_elab_call_depth == 0) g_elab_call_depth_reported = false;
     if (g_elab_call_depth >= ELAB_CALL_DEPTH_STACK_FLOOR &&
@@ -6988,6 +7058,8 @@ static Expr *elab_call_inner(Elab *e, Form *call) {
     /* Phase 6: Check if it's a macro call */
     MacroDef *macro = elab_lookup_macro(e, name);
     if (macro) {
+        Form *vh = elab_vec_of_hoist_elems(e, macro, call);
+        if (vh) return elab_form(e, vh);
         /* macro-depth-guard-loses-race-with-asan-stack: the depth counter is a
          * proxy for stack headroom, and on an ASan-instrumented build the
          * redzone-inflated frames can exhaust the real stack before 256 levels
