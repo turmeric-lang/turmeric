@@ -10230,6 +10230,34 @@ static void emit_abi_scan_expr(EmitCtx *ctx, const Expr *e,
             }
             emit_abi_scan_expr(ctx, e->as.dynvar_binding_.body, items, n_items);
             break;
+        case EX_ASYNC: {
+            /* generic-spawn-of-tyvar-sum-lambda-names-undeclared-fn: a spawned
+             * lambda is stored into the fiber's closure box by the name of its
+             * lifted thunk -- the BASE thunk, since no inner-closure clone is
+             * minted for a spawn.  A thunk whose result applies the enclosing
+             * generic's variable (`(fn [] : (Option A) ...)`) is generic-unsafe,
+             * and emit_abi_fn_skip_generic drops such a base unless a carrier
+             * call to it was seen: the box then named an undeclared `__fn_N`.
+             * The spawn IS that carrier use -- note it.  (The await reads the
+             * payload back on the carrier, async_payload.h, which is what the
+             * base thunk returns.) */
+            const Expr *f = e->as.async_.fn_expr;
+            while (f && f->kind == EX_ASCRIBE) f = f->as.ascribe_.inner;
+            const Binding *tb = NULL;
+            if (f && f->kind == EX_CLOSURE && f->as.closure_.closure &&
+                f->as.closure_.closure->fn)
+                tb = f->as.closure_.closure->fn->binding;
+            else if (f && f->kind == EX_FN && f->as.fn_.fn)
+                tb = f->as.fn_.fn->binding;
+            else if (f && f->kind == EX_VAR)
+                tb = f->as.var.binding;
+            if (tb && tb->is_lifted_lambda) emit_abi_note_carrier_call(ctx, tb);
+            emit_abi_scan_expr(ctx, e->as.async_.fn_expr, items, n_items);
+            break;
+        }
+        case EX_AWAIT:
+            emit_abi_scan_expr(ctx, e->as.await_.fut_expr, items, n_items);
+            break;
         case EX_DYNVAR_SET:
             emit_abi_scan_slot_init(ctx, e->as.dynvar_set_.value,
                                     &e->as.dynvar_set_.entry->value_type,

@@ -43,3 +43,26 @@ keeps the `int` read for it, as `main` does.
   concrete by-value sum, but the elaborator typed the await from the
   template, so the boxed representation would need the spec's view on both
   sides (async_payload.h's "both sides consult one predicate" rule).
+
+## Fix (2026-12-10)
+
+Two bugs in series.
+
+1. **The undeclared thunk.** A lifted lambda whose result applies the
+   enclosing generic's variable is generic-unsafe, and
+   `emit_abi_fn_skip_generic` drops its base unless the ABI scan saw a
+   carrier use of it. The spawn site names the base (no inner-closure
+   clone is minted for a spawn), but `emit_abi_scan_expr` had no
+   `EX_ASYNC` / `EX_AWAIT` arm. It now has both, and notes the spawned
+   lambda's thunk as carrier-used (`emit_module.c`).
+2. **A NULL `(None)`.** With the thunk emitted, a spawned `(None)` --
+   the carrier word 0 -- crashed the await continuation's match, which
+   the CPS backend lowered as `if (sv->tag == 1)` over the carrier pointer.
+   `emit_match` (`emit_cps_ir.c`) now reads a carrier scrutinee's tag as
+   `(sv ? sv->tag : 0)`, as the direct emitter's switch already did (SR2b).
+
+Fixture: `generic-spawn-of-tyvar-sum-lambda` (Some / None / Result at int,
+float, cstr and struct instances).
+
+Not fixed, filed: the await's payload binder is typed `int` in a generic
+-- [await-of-tyvar-payload-typed-int](../reported/await-of-tyvar-payload-typed-int.md).

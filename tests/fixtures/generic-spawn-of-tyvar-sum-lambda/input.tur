@@ -1,0 +1,35 @@
+;; generic-spawn-of-tyvar-sum-lambda-names-undeclared-fn: a generic function
+;; spawning a lambda whose result APPLIES its type variable -- (Option A),
+;; (Result A cstr).  The spawn stored the base thunk's name, which was never
+;; emitted (cc: '__fn_N' undeclared); and the await's match on the carrier
+;; read a (None) -- the word 0 -- through a NULL pointer.
+;; (The payload binder is read only at A := int: an await of a type-variable
+;; payload is typed int, await-of-tyvar-payload-typed-int.)
+(defstruct Pt [x : int y : int])
+(defn spawn-some [A] [x : A] : int
+  (match (await (async (fn [] : (Option A) (Some x))))
+    (Some v) 1
+    (None) 0))
+(defn spawn-none [A] [x : A] : int
+  (match (await (async (fn [] : (Option A) (None))))
+    (Some v) 1
+    (None) 0))
+(defn spawn-read [A] [x : A] : int
+  (match (await (async (fn [] : (Option A) (Some x))))
+    (Some v) (do (println v) 1)
+    (None) 0))
+(defn spawn-res [A] [x : A k : int] : int
+  (match (await (async (fn [] : (Result A cstr) (if (> k 0) (Ok x) (Err "no")))))
+    (Ok v) 1
+    (Err e) 0))
+(defn main [] : int
+  (println (spawn-some 5))
+  (println (spawn-some 7.1))
+  (println (spawn-some "hi"))
+  (println (spawn-some (Pt 1 2)))
+  (println (spawn-none 5))
+  (println (spawn-none 7.1))
+  (println (spawn-read 42))
+  (println (spawn-res 3 1))
+  (println (spawn-res 3.25 0))
+  0)

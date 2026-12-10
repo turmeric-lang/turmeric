@@ -11828,7 +11828,15 @@ static void emit_match(CE *ce, const CTerm *t) {
     bool tagged = adt->n_ctors >= 2;
     for (uint32_t i = 0; i < n; i++) {
         const CMatchArm *arm = &t->as.match.arms[i];
-        if (arm->ctor && tagged) {
+        if (arm->ctor && tagged && !byval) {
+            /* SR2b, as the direct emitter's switch: a CARRIER scrutinee can
+             * be NULL -- `(None)` on the carrier is the word 0 -- and reads
+             * as tag 0.  Deref'ing it crashed the await continuation of a
+             * spawned `(fn [] : (Option A) (None))` in a generic
+             * (generic-spawn-of-tyvar-sum-lambda-names-undeclared-fn). */
+            if (!chain_open) { ce_line(ce, "if ((%s ? %s->tag : 0) == %u) {", sv, sv, arm->ctor->tag); chain_open = true; }
+            else               ce_line(ce, "} else if ((%s ? %s->tag : 0) == %u) {", sv, sv, arm->ctor->tag);
+        } else if (arm->ctor && tagged) {
             if (!chain_open) { ce_line(ce, "if (%s->tag == %u) {", sv, arm->ctor->tag); chain_open = true; }
             else               ce_line(ce, "} else if (%s->tag == %u) {", sv, arm->ctor->tag);
         } else {

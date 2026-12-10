@@ -188,7 +188,7 @@ directory is worse for triage than no index.
 | Report | Severity | One line |
 | --- | --- | --- |
 | [await-of-boxed-sum-payload-inner-box-leaks](await-of-boxed-sum-payload-inner-box-leaks.md) | low (leak, 16-40 B per await) | `(match (await (async (fn [] : (Option Pt) ...))) (Some p) ...)`: a sum whose payload is a wide record keeps it in a box, and a `match` frees that box only when its scrutinee is a fresh CALL (`emit_call_returns_fresh_sum_box`), never an await. The values are right; these shapes did not compile before the fix above |
-| [generic-spawn-of-tyvar-sum-lambda-names-undeclared-fn](generic-spawn-of-tyvar-sum-lambda-names-undeclared-fn.md) | low-medium (cc error, no `.tur` diagnostic) | `(await (async (fn [] : (Option A) (Some x))))` in a generic function fills the closure box with `__fn_N`, which is never declared; a result of `A` or `int`, or the lambda called in place, compiles. On `main` |
+| [await-of-tyvar-payload-typed-int](await-of-tyvar-payload-typed-int.md) | medium (silent wrong value, compiled) | In a generic, `(await (async (fn [] : A x)))` -- and the binders of an `(Option A)` / `(Result A E)` payload -- is typed `int`: `elab_await` keeps the `int` read for any payload that is not a concrete word or a boxed aggregate, so `A := float` prints the float's bits and `A := cstr` its address. The interpreter is right. |
 
 ## Found executing three reports (filed 2026-11-29)
 
