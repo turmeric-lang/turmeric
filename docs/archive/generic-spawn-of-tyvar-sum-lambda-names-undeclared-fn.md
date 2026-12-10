@@ -65,4 +65,4 @@ Fixture: `generic-spawn-of-tyvar-sum-lambda` (Some / None / Result at int,
 float, cstr and struct instances).
 
 Not fixed, filed: the await's payload binder is typed `int` in a generic
--- [await-of-tyvar-payload-typed-int](../reported/await-of-tyvar-payload-typed-int.md).
+-- [await-of-tyvar-payload-typed-int](await-of-tyvar-payload-typed-int.md).

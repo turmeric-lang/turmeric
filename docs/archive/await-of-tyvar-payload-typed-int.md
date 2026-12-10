@@ -3,19 +3,7 @@
 **Severity: medium (silent wrong value on the compiled path; the interpreter
 is right).** Flag-independent.
 
-**Narrowed 2026-12-10: a bare `A` payload is fixed.** `elab_await` types
-the await at the thunk's `A`; the direct and CPS await readers resolve it
-through the monomorph (a float from its bits, a cstr, a bool); and when the
-monomorph makes `A` a by-value aggregate, the spawn's wrapper calls the base
-thunk on the carrier and copies the struct out of the env's capture box --
-which the fiber frees with the env -- into a box of its own, the shape the
-await reads and frees (`emit_expr.c` EX_ASYNC `apl_tyvar_boxed`; fixture
-`await-of-tyvar-payload`). **Left:** a payload that APPLIES the variable,
-`(Option A)` / `(Result A E)` -- its binders are still `int`. Typing the
-await at `(Option A)` would make the monomorph read a by-value
-`(Option float)` while the base thunk returns the boxed carrier sum, so it
-needs a carrier-to-monomorph bridge at the read, not just the type. Found 2026-12-10 fixing
-[generic-spawn-of-tyvar-sum-lambda-names-undeclared-fn](../archive/generic-spawn-of-tyvar-sum-lambda-names-undeclared-fn.md).
+**Resolved 2026-12-10.** See Fix below.
 
 ## Repro
 
@@ -60,3 +48,30 @@ monomorph the value is a float or a string, read back as an int.
   `(Result A E)` when the base thunk returns the carrier -- then the spec
   must read the boxed carrier sum, not a by-value `(Option float)`
   (async_payload.h's "both sides consult one predicate" rule).
+
+## Fix
+
+2026-12-10, in two steps.
+
+1. A bare `A`: `elab_await` types the await at the thunk's `A`; the direct
+   and CPS await readers resolve it through the monomorph (a float from its
+   bits, a cstr, a bool); and when the monomorph makes `A` a by-value
+   aggregate, the spawn's wrapper calls the base thunk on the carrier and
+   copies the struct out of the env's capture box into a box of its own
+   (`emit_expr.c` EX_ASYNC `apl_tyvar_boxed`). Fixture
+   `await-of-tyvar-payload`.
+2. A sum applied to one, `(Option A)` / `(Result A E)`: `elab_await` types
+   the await at it too. Every monomorph spawns the BASE thunk, which
+   returns the carrier sum; the spawn's wrapper bridges that word to the
+   monomorph's by-value sum (`emit_carrier_bridge`, CK_CARRIER ->
+   CK_CONCRETE) in a box of its own, so the slot holds what both await
+   readers already read for a boxed by-value payload (async_payload.h's one
+   predicate, applied to the resolved type). A zero word is a nullary arm
+   (SR2b), not a missing box: only a panic skips the box. Fixture
+   `await-of-applied-tyvar-payload`.
+
+The base thunk's own carrier box (the `Some`/`Ok` it constructs) is still
+not freed after the bridge copies it -- a thunk may return a sum it does
+not own, so the wrapper cannot free it blindly. That is the
+[carrier-sum-option-boxes-have-no-owner](../reported/carrier-sum-option-boxes-have-no-owner.md)
+family.

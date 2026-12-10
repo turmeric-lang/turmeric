@@ -21592,9 +21592,15 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
              * back the carrier -- a pointer to the env's capture box, which
              * the fiber frees with the env when the body settles -- so copy
              * the value into a box of its own, the shape the await reads. */
+            /* ...and a sum applied to one, `(Option A)`: the base thunk hands
+             * back the carrier sum, bridged into a box of the monomorph's
+             * by-value sum (emit_carrier_bridge). */
             Type apl_res = *apl;
-            if (apl->kind == TY_TYVAR) apl_res = emit_resolve_type(ctx, *apl);
-            const bool apl_tyvar_boxed = apl->kind == TY_TYVAR &&
+            const bool apl_open_app = apl->kind == TY_APP && type_adt_app_def(apl) &&
+                                      !type_app_is_concrete_adt(apl);
+            if (apl->kind == TY_TYVAR || apl_open_app)
+                apl_res = emit_resolve_type(ctx, *apl);
+            const bool apl_tyvar_boxed = (apl->kind == TY_TYVAR || apl_open_app) &&
                                          async_payload_is_boxed(&apl_res);
             if (apl_tyvar_boxed) apl_typed = true;
             /* (async fn-expr) — launch fn-expr in a fiber, return TurFuture* as ptr<void>.
@@ -21777,12 +21783,35 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                         else
                             buf_puts(pbuf, "    int64_t (*__f)(void) = (int64_t (*)(void))(intptr_t)__env;\n"
                                            "    int64_t __w = __f();\n");
-                        buf_puts(pbuf, "    if (tur_panicking || !__w) return 0;\n");
+                        /* A zero carrier SUM is a valid value -- a nullary
+                         * arm's NULL word (SR2b) -- which the bridge reads
+                         * as tag 0; only a panic leaves no box. */
+                        buf_puts(pbuf, apl_open_app ? "    if (tur_panicking) return 0;\n"
+                                                    : "    if (tur_panicking || !__w) return 0;\n");
                         buf_printf(pbuf, "    %s *__b = (%s *)malloc(sizeof(%s));\n", bc, bc, bc);
-                        buf_printf(pbuf, "    if (!__b) { fprintf(stderr, \"async: out of memory\\n\"); abort(); }\n"
-                                         "    *__b = *(%s *)(intptr_t)__w;\n"
-                                         "    TUR_REGION_NOTE_WORDS(__b, sizeof *__b);\n"
-                                         "    return (int64_t)(intptr_t)__b;\n}\n\n", bc);
+                        buf_puts(pbuf, "    if (!__b) { fprintf(stderr, \"async: out of memory\\n\"); abort(); }\n");
+                        if (apl_open_app) {
+                            /* The carrier sum, read at the monomorph's sum. */
+                            Buf bb;
+                            buf_init(&bb);
+                            int saved_indent = ctx->indent;
+                            ctx->indent = 4;
+                            char *src = strdup("__w");
+                            char *bv = emit_carrier_bridge(ctx, &bb, src, CK_CARRIER,
+                                                           CK_CONCRETE, apl_res);
+                            ctx->indent = saved_indent;
+                            buf_putc(&bb, '\0');
+                            buf_puts(pbuf, bb.data ? bb.data : "");
+                            buf_printf(pbuf, "    *__b = %s;\n", bv);
+                            /* emit_carrier_bridge owns `src`: it hands it
+                             * back, or frees it and returns its own. */
+                            free(bv);
+                            buf_free(&bb);
+                        } else {
+                            buf_printf(pbuf, "    *__b = *(%s *)(intptr_t)__w;\n", bc);
+                        }
+                        buf_puts(pbuf, "    TUR_REGION_NOTE_WORDS(__b, sizeof *__b);\n"
+                                       "    return (int64_t)(intptr_t)__b;\n}\n\n");
                     } else if (apl_boxed) {
                         /* The thunk at its real prototype -- a typed fat
                          * call casts slot 0 the same way -- and its value
@@ -21970,6 +21999,12 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
              * back at what the monomorph being emitted makes it. */
             Type wpl_res;
             if (wpl->kind == TY_TYVAR) {
+                wpl_res = emit_resolve_type(ctx, *wpl);
+                wpl = &wpl_res;
+            } else if (wpl->kind == TY_APP && !type_app_is_concrete_adt(wpl)) {
+                /* ...and a sum applied to one: the base reads the carrier
+                 * sum; a monomorph that makes it a by-value sum reads the
+                 * box the spawn's wrapper bridged it into (EX_ASYNC). */
                 wpl_res = emit_resolve_type(ctx, *wpl);
                 wpl = &wpl_res;
             }
