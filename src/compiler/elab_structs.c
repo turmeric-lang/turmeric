@@ -1548,6 +1548,17 @@ static bool resolve_ctor_field(Elab *e, AdtDef *def, CtorDef *ctor, uint32_t fi,
                          ? rc_full->as.rc.inner : finner;
         }
     }
+    /* aggregate-mut-captured-by-lambda-copied-compiled: an rc or weak over a
+     * scalar (`rc<int>`) recorded only its storage kind, so a store into the
+     * field compared the value's `rc<int>` with a bare `rc<?>` and refused
+     * `(set! (.v c) (rc/of 2))`.  The field's full type carries the inner
+     * kind now; the storage is the same TY_RC carrier. */
+    if ((fkind == TY_RC || fkind == TY_WEAK) && finner != TY_UNKNOWN &&
+        finner != TY_ADT && !ctor->fields[fi].full_type) {
+        Type *ft = (Type *)arena_alloc(e->arena, sizeof(Type));
+        *ft = fkind == TY_WEAK ? type_weak(finner) : type_rc(finner);
+        ctor->fields[fi].full_type = ft;
+    }
     if (fkind == TY_UNKNOWN) {
         /* CONV-S1 seam 4: a KEYWORD field type (`:A`) naming a declared type
          * parameter.  The defstruct-as-defadt lowering carries defstruct's `:A`

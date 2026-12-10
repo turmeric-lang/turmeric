@@ -1,0 +1,21 @@
+;; A struct field typed `rc<int>` (an rc over a scalar) recorded only its
+;; storage kind, so `(set! (.v c) (rc/of 2))` was refused: "value type
+;; rc<int> does not match field type rc<?>".  The field's type carries the
+;; inner kind now.  Compiled, the store releases the rc it replaces
+;; (leak-checked; `tur --interpret` keeps rc counts on a `set!` as it does for
+;; a local, so no count after a store is printed here).
+(defstruct IntCell [v : rc<int>])
+(defstruct FloatBox [w : rc<float>])
+
+(defn main [] : int
+  (let [^mut c (IntCell (rc/of 1))]
+    (println (deref (.v c)))
+    (set! (.v c) (rc/of 2))
+    (println (deref (.v c))))
+  (let [old    (rc/of 7.1)
+        ^mut b (FloatBox (rc/clone old))]
+    (println (rc/strong-count old))
+    (set! (.w b) (rc/of 3.25))
+    (println (deref (.w b)))
+    (println (deref old)))
+  0)

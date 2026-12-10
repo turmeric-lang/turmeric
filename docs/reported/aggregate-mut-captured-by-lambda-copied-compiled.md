@@ -131,6 +131,21 @@ scope-exit free, the env glue of a lambda that owns the cell
 (`emit_owned_capture_release`), and the share glue. A `set!` through the cell
 releases what it replaces, as a plain rc local's `set!` already does.
 
+Tried 2026-12-10 (the cell for an rc, with a user-level stand-in): a
+`(defstruct ^heap RcCell [A] [v : rc<A>])` does not elaborate a store, since
+`rc<T>`'s type holds its inner as a TypeKind plus an ADT def
+(`Type.as.rc`), with no room for a type variable -- the field reads as
+`rc<?>` and `(set! (.v c) (rc/of 2))` is refused. Even the non-generic
+`[v : rc<int>]` was refused the same way: an rc or weak field over a scalar
+recorded only its storage kind. That half is fixed (the field's full type
+now carries the inner kind, `elab_structs.c`; the store releases the rc it
+replaces, pinned leak-checked by `tests/fixtures/rc-scalar-field-set`). So
+the cell needs either an rc type that can carry a type variable, or a cell
+type per payload (`rc<int>`, `rc<Node>`, ...) made when the local is
+promoted; then the releases on the free paths above. Note that `tur
+--interpret` does not release the rc a `set!` replaces -- of a local or a
+field -- so a strong count read after one differs from the compiled count.
+
 **Fixed 2026-12-09: the interpreter's `^multishot` gap above.** It was not
 specific to the cell: the plain `let` twin, `(let [g (fn ...) f (fn [] (g
 10))] (let [t (perform (Pick))] (+ t (f))))` under `(Pick [] ^multishot k)`,

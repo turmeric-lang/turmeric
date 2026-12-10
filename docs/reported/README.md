@@ -379,6 +379,7 @@ Nine more were fixed the same day and are in `docs/archive/`:
 
 | Report | Severity | One line |
 | --- | --- | --- |
+| [turi-set-does-not-release-replaced-rc](turi-set-does-not-release-replaced-rc.md) | low (interpreter `rc/strong-count` differs) | `(set! r (rc/of 2))` -- of a local or an rc field -- does not release the rc it replaces under `tur --interpret`, so a strong count read afterwards is one higher than compiled. Flag-independent |
 | [turi-callcc-reclaim-depends-on-type-size](turi-callcc-reclaim-depends-on-type-size.md) | low-medium (test fragility) | **Traced 2026-11-05:** reproduced by padding `Type` to 160 bytes (1963 freed, +49 MB); the chain is image N -> a dead slot naming an escaped frame of an activation that had already ended -> its binding of continuation N-1. Skipping ended call frames from images (until a restore) was tried and is not enough: escaped non-call frames carry the chain too. `tur_turi_callcc_reclaim` failed (+51 MB stored-continuation growth, bound 28) when only `sizeof(Type)` grew 128 -> 160 bytes, and passed again at 128. The sweep freed fewer images, which looks like a stale conservative stack root; unconfirmed |
 
 ## Found looking at PR #1476's CI (filed 2026-11-17)
