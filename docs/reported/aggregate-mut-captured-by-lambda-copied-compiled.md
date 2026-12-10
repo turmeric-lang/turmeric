@@ -80,8 +80,9 @@ run. The cell owns that count from then on:
 
 The repro's third `let` prints `2` on every engine. Pinned leak-checked by
 `tests/fixtures/mut-rc-captured-by-lambda`, and under a `handle` by
-`mut-rc-captured-by-lambda-effects` (the CPS backend frees no `^mut` cell:
-[cps-mut-cell-never-freed](cps-mut-cell-never-freed.md)). **Still copying:**
+`mut-rc-captured-by-lambda-effects` (leak-checked since the CPS backend
+reaps its cells:
+[cps-mut-cell-never-freed](../archive/cps-mut-cell-never-freed.md)). **Still copying:**
 a `ref`, and a struct or sum holding an rc or a ref (`cell_plain_data_type`
 refuses those fields).
 

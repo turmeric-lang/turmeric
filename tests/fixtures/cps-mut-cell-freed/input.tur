@@ -1,0 +1,49 @@
+;; cps-mut-cell-never-freed: a function on the CPS backend frees the `^mut`
+;; cell a lambda captures, as the direct emitter does at the `let`'s exit --
+;; here on the outermost DK entry's reap list, after every resume the entry
+;; sees.  Leak-checked.
+;;
+;;   twice  -- the cell is made before a ^multishot perform and read by both
+;;             resumes (10, then 10 + 100): 120
+;;   leaky  -- the lambda outlives its let in a global, so its cell is not
+;;             reaped (nothing to free: still reachable): 42
+;;   looped -- a cell per turn of a performing loop: 5+0 + 5+1 + 5+2 = 18
+;;   wide   -- a wide struct in the cell, replaced after a perform: 14
+(defeffect Pick [] : int)
+(defeffect Ask [] : int)
+(defstruct P3 [a : int b : int c : int d : int e : int])
+
+(defn twice [] : int
+  (let [^mut acc 0 add (fn [x : int] : int (do (set! acc (+ acc x)) acc))]
+    (let [t (perform (Pick))]
+      (add t))))
+
+(def ^mut saved : (fn [] int) (fn [] : int 0))
+(defn leaky [] : int
+  (let [^mut n (perform (Ask)) f (fn [] : int n)]
+    (set! n (+ n 1))
+    (set! saved f)
+    0))
+
+(defn looped [] : int
+  (let [^mut i 0 ^mut tot 0]
+    (while (< i 3)
+      (let [^mut c (perform (Ask)) g (fn [] : int c)]
+        (set! c (+ c i))
+        (set! tot (+ tot (g))))
+      (set! i (+ i 1)))
+    tot))
+
+(defn wide [] : int
+  (let [^mut p (P3 1 2 3 4 5) f (fn [] : int (+ (.a p) (.e p)))]
+    (let [v (perform (Ask))]
+      (set! p (P3 v 0 0 0 v))
+      (f))))
+
+(defn main [] : int
+  (println (handle (twice) (Pick [] ^multishot k) (+ (resume k 10) (resume k 100))))
+  (handle (leaky) (Ask [] k) (resume k 41))
+  (println (saved))
+  (println (handle (looped) (Ask [] k) (resume k 5)))
+  (println (handle (wide) (Ask [] k) (resume k 7)))
+  0)

@@ -2,8 +2,9 @@
 ;; the shared cell, under a `handle` (this `main` goes through the CPS
 ;; backend): a set! from a local moves it in, the cell's value lent to a
 ;; ^borrow parameter and to a by-value one, read into a `let` (which clones
-;; it), replaced in a loop, and set! after a perform.  Not leak-checked: the
-;; CPS backend never frees a `^mut` cell (cps-mut-cell-never-freed).
+;; it), replaced in a loop, and set! after a perform.  Leak-checked: the CPS
+;; backend reaps each cell, releasing the rc it holds last
+;; (cps-mut-cell-never-freed).
 (defeffect Ask [] : int)
 (defn own-it [x : rc<int>] : int (+ (deref x) (rc/strong-count x)))
 (defn peek-it [^borrow x : rc<int>] : int (deref x))

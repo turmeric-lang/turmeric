@@ -9610,6 +9610,17 @@ char *emit_builtin(EmitCtx *ctx, Buf *body, const Expr *e) {
              * -- cast through intptr_t so non-int args don't trip C's
              * "incompatible pointer/int" warning.  Keyed on c_op identity to
              * match the elab-side wildcard in elab_call.c. */
+            if (spec->c_op && strcmp(spec->c_op, "__dk_reap_cell") == 0 && n == 1) {
+                /* cps-mut-cell-never-freed (cps_ir.c, cell_reap_after). */
+                const Expr *a0 = e->as.builtin.args[0];
+                while (a0 && a0->kind == EX_ASCRIBE) a0 = a0->as.ascribe_.inner;
+                char *rg = emit_dk_cell_reap(ctx, a0 && a0->kind == EX_VAR
+                                                      ? a0->as.var.binding : NULL,
+                                             arg_strs[0]);
+                buf_puts(&out, rg);
+                free(rg);
+                break;
+            }
             bool cast_args = (spec->c_op && strcmp(spec->c_op, "cons") == 0);
             buf_printf(&out, "%s(", spec->c_op);
             for (uint32_t i = 0; i < n; i++) {

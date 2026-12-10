@@ -3,6 +3,23 @@
 **Severity: low (leak, 8-16 B per `let` and what the cell holds).** Found
 2026-12-10 while pinning `mut-rc-captured-by-lambda-effects`.
 
+**RESOLVED 2026-12-10.** The CPS pass registers a cell its `let` may free on
+the outermost DK entry's reap list as soon as it is bound (`cell_reap_after`
+in `cps_bind_let_init`, `src/passes/cps_ir.c`), as it does a cloneable
+continuation. The emitter writes the registration (`emit_dk_cell_reap`,
+`src/compiler/emit_expr.c`): a drop helper for the cell's type, emitted ahead
+of the function -- the value it owns through `emit_mut_cell_box_free` (a
+wide box, an rc's count), then the cell -- registered as reap kind 5, the
+cell word noted for regions. Which cells: the direct emitter's
+`let_binding_mut_cell_freeable`, asked with a perform read as no escape and a
+sibling lambda judged by `closure_let_binding_escapes_reaped`
+(`emit_let_mut_cell_freeable`): the free runs after every resume the entry
+sees, so neither a perform nor a multishot resume lets the cell out. A cell
+whose lambda outlives the `let` (stored in a global) is not reaped. Pinned
+leak-checked by `tests/fixtures/cps-mut-cell-freed` (a multishot resume, a
+performing loop, a wide struct, the global) and
+`mut-rc-captured-by-lambda-effects` (an rc, now leak-checked).
+
 A `^mut` local that a lambda captures lives in a heap `TurMutCell`
 (aggregate-mut-captured-by-lambda-copied-compiled). The direct emitter frees
 the cell when its `let` ends (`let_binding_mut_cell_freeable`,

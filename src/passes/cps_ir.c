@@ -1708,8 +1708,37 @@ static CTerm *ccont_reap_after(CpsB *b, const Expr *let, uint32_t idx, CTerm *re
     return build_letraw(b, call, fresh_cvar(b, NULL), rest);
 }
 
+/* cps-mut-cell-never-freed: a `^mut` cell the `let` may free
+ * (emit_let_mut_cell_freeable, the direct emitter's rule) has no scope exit
+ * here, so it is registered on the outermost DK entry's reap list as soon as
+ * it is bound, as a cloneable continuation is above; the emitter writes the
+ * registration (emit_dk_cell_reap). */
+bool emit_let_mut_cell_freeable(const Expr *let, uint32_t idx);
+static const BuiltinSpec g_cell_reap_spec = {
+    "__dk_reap_cell", NULL, 1, 1, {.kind = TY_INT}, {.kind = TY_INT},
+    BS_FUNC_CALL, "__dk_reap_cell", NULL
+};
+static CTerm *cell_reap_after(CpsB *b, const Expr *let, uint32_t idx, CTerm *rest) {
+    const Binding *bd = let->as.let_.bindings[idx].binding;
+    Span sp = let->as.let_.bindings[idx].init ? let->as.let_.bindings[idx].init->span
+                                               : let->span;
+    Expr *v = expr_new(b->a, EX_VAR, bd->type, sp);
+    v->as.var.binding = (Binding *)bd;
+    Expr **args = (Expr **)arena_alloc(b->a, sizeof(Expr *));
+    args[0] = v;
+    Expr *call = expr_new(b->a, EX_BUILTIN, TYPE_INT, sp);
+    call->as.builtin.spec = &g_cell_reap_spec;
+    call->as.builtin.args = args;
+    call->as.builtin.n = 1;
+    return build_letraw(b, call, fresh_cvar(b, NULL), rest);
+}
+
 static CTerm *cps_bind_let_init(CpsB *b, const Expr *let, uint32_t idx, CVar bx, CTerm *rest) {
     Expr *init = (Expr *)let->as.let_.bindings[idx].init;
+    if (let->kind == EX_LET && let->as.let_.bindings[idx].binding &&
+        let->as.let_.bindings[idx].binding->is_mut_cell &&
+        emit_let_mut_cell_freeable(let, idx))
+        rest = cell_reap_after(b, let, idx, rest);
     if (let->kind == EX_LET && let->as.let_.bindings[idx].binding &&
         emit_let_binding_ccont_owned(let, idx))
         rest = ccont_reap_after(b, let, idx, rest);

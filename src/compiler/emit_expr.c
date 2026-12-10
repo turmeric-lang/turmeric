@@ -3583,10 +3583,25 @@ static bool mut_cell_is_receiver(const Expr *r, const Binding *cell) {
     return r && r->kind == EX_VAR && r->as.var.binding == cell;
 }
 
+/* cps-mut-cell-never-freed: set while the CPS pass asks
+ * (emit_let_mut_cell_freeable).  Its free is the outermost DK entry's exit,
+ * after every resume the entry sees, so a `perform` lets nothing of the cell
+ * out; a scope-exit free (the direct emitter's, the interpreter's) could run
+ * before a second resume re-runs the scope, and keeps reading one as an
+ * escape. */
+static bool g_mut_cell_perform_ok;
+
 static bool mut_cell_escapes(const Expr *x, const Binding *cell, int depth) {
     if (!x) return false;
     if (depth > 256) return true;
     switch (x->kind) {
+        case EX_PERFORM:
+            if (!g_mut_cell_perform_ok || !x->as.perform_.perform)
+                return closure_binding_escapes(x, cell);
+            for (uint8_t i = 0; i < x->as.perform_.perform->n_args; i++)
+                if (mut_cell_escapes(x->as.perform_.perform->args[i], cell, depth + 1))
+                    return true;
+            return false;
         case EX_VAR:
             return x->as.var.binding == cell;
         case EX_REINTERPRET:
@@ -3706,8 +3721,11 @@ static bool let_binding_mut_cell_freeable(EmitCtx *ctx, const Expr *e, uint32_t 
         const Expr *init = e->as.let_.bindings[j].init;
         while (init && init->kind == EX_ASCRIBE) init = init->as.ascribe_.inner;
         if (init && init->kind == EX_CLOSURE && mut_cell_closure_captures(init, b)) {
-            /* A sibling closure in this same let: freed by the same rule. */
-            if (!let_binding_env_freeable(e, j) ||
+            /* A sibling closure in this same let: freed by the same rule.
+             * (The CPS question: one that does not outlive the let, a
+             * perform being no escape -- g_mut_cell_perform_ok.) */
+            if ((g_mut_cell_perform_ok ? closure_let_binding_escapes_reaped(e, j)
+                                       : !let_binding_env_freeable(e, j)) ||
                 !init->as.closure_.closure->fn ||
                 mut_cell_escapes(init->as.closure_.closure->fn->body, b, 0))
                 return false;
@@ -3725,6 +3743,51 @@ static bool let_binding_mut_cell_freeable(EmitCtx *ctx, const Expr *e, uint32_t 
         if (mut_cell_escapes(e->as.let_.bindings[j].init, b, 0)) return false;
     }
     return !mut_cell_escapes(e->as.let_.body, b, 0);
+}
+
+/* cps-mut-cell-never-freed: the CPS pass's question (cps_bind_let_init):
+ * may binding `idx` of `let`, a `^mut` cell, be freed once the `let` is done
+ * with it?  The direct emitter's rule, with no context. */
+bool emit_let_mut_cell_freeable(const Expr *let, uint32_t idx) {
+    if (!let || let->kind != EX_LET || idx >= let->as.let_.n) return false;
+    g_mut_cell_perform_ok = true;
+    bool ok = let_binding_mut_cell_freeable(NULL, let, idx);
+    g_mut_cell_perform_ok = false;
+    return ok;
+}
+
+/* cps-mut-cell-never-freed: the CPS backend's free of a `^mut` cell, which
+ * has no scope exit to free it at: a drop helper for this cell's type (the
+ * value it owns -- a wide box, an rc's count -- then the cell), emitted ahead
+ * of the function, and the cell registered on the outermost DK entry's reap
+ * list (kind 5), after every resume the entry sees.  `x` is the cell word.
+ * Returns the registration, an int64 expression. */
+char *emit_dk_cell_reap(EmitCtx *ctx, const Binding *cb, const char *x) {
+    Buf r; buf_init(&r);
+    Type ct = cb ? emit_resolve_type(ctx, cb->type) : TYPE_INT;
+    const char *cn = type_c_name(ct);
+    if (!cb || !cb->is_mut_cell || !cn || !strchr(cn, '*') || !ctx->pending_handler_fns) {
+        buf_puts(&r, "INT64_C(0)");
+        buf_putc(&r, '\0');
+        return r.data;
+    }
+    char fn[48];
+    snprintf(fn, sizeof fn, "__dk_cell_drop_%d", ctx->tmp_n++);
+    Buf *h = ctx->pending_handler_fns;
+    buf_printf(h, "static void %s(void *__v) {\n", fn);
+    buf_printf(h, "    %s __c = *(%s *)__v;\n", cn, cn);
+    buf_puts(h, "    if (!__c) return;\n");
+    char *bf = emit_mut_cell_box_free(ctx, cb, "__c");
+    if (bf) buf_printf(h, "    %s;\n", bf);
+    free(bf);
+    buf_printf(h, "    %s((void *)__c);\n}\n",
+               regions_enabled() ? "tur_region_free" : "free");
+    /* Region store hook: the reap block outlives any bracket. */
+    buf_printf(&r, "(TUR_REGION_NOTE((int64_t)(intptr_t)(%s)), "
+                   "__dk_reap_spine(%s, &(void *){(void *)(%s)}, sizeof(void *)), INT64_C(0))",
+               x, fn, x);
+    buf_putc(&r, '\0');
+    return r.data;
 }
 
 bool emit_let_rc_cell_released(const Expr *let, uint32_t idx) {
