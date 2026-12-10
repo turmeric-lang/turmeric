@@ -3,7 +3,7 @@
 **Severity: low-medium (a Drop instance that never runs, once per match).**
 Filed 2026-11-30; found while checking
 [closure-returning-affine-capture-drops-it-twice](../archive/closure-returning-affine-capture-drops-it-twice.md).
-Not investigated beyond the repro.
+Widened 2026-12-10 (below): every aggregate, not just a matched temporary.
 
 ## Repro
 
@@ -21,6 +21,28 @@ arm ends without dropping it. No closure is involved.
 
 The neighbouring shape with a CLOSURE payload is
 [returned-sum-closure-payload-never-dropped](../archive/returned-sum-closure-payload-never-dropped.md).
+
+## Wider than a matched temporary (checked 2026-12-10)
+
+The binder is not the gap; the aggregate is. On both engines, an `^affine`
+Drop value held inside ANY aggregate never has its Drop run:
+
+```turmeric
+(defdata MaybeRes (Has Res) (Nope))
+(defstruct Box1 [r : Res])
+(let [o (Has (mk 3))] 0)      ; live count stays +1
+(let [b (Box1 (mk 3))] 0)     ; +1
+(let [o (Some (mk 3))] 0)     ; +1
+(let [o (mk-opt 7)] (match o (Some r) (peek r) (None) 0))   ; +1
+```
+
+So the "named local keeps owning its payload" case the fix direction sets
+apart leaks the same way. A struct field's drop glue covers rc, ref, weak,
+closure and nested drop-glue aggregates (`elab_structs.c`, the
+`needs_drop_glue` sites) but not a field whose type has a Drop instance, and
+an `(Option T)` payload has no glue at all. The fix is drop glue that calls
+the field's Drop method (making the aggregate move-only, as `needs_drop_glue`
+already does), on both engines; the binder rule below then falls out.
 
 ## Why it matters next door
 
