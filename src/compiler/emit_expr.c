@@ -21516,6 +21516,16 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
              * (async_payload.h). */
             const bool apl_boxed = async_payload_is_boxed(apl);
             if (apl_boxed) apl_typed = true;
+            /* await-of-tyvar-payload-typed-int: a generic's `A` payload that
+             * this monomorph makes a by-value aggregate.  The base thunk hands
+             * back the carrier -- a pointer to the env's capture box, which
+             * the fiber frees with the env when the body settles -- so copy
+             * the value into a box of its own, the shape the await reads. */
+            Type apl_res = *apl;
+            if (apl->kind == TY_TYVAR) apl_res = emit_resolve_type(ctx, *apl);
+            const bool apl_tyvar_boxed = apl->kind == TY_TYVAR &&
+                                         async_payload_is_boxed(&apl_res);
+            if (apl_tyvar_boxed) apl_typed = true;
             /* (async fn-expr) — launch fn-expr in a fiber, return TurFuture* as ptr<void>.
              *
              * Two paths:
@@ -21688,6 +21698,20 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                             buf_puts(pbuf, "    void (*__f)(void) = (void (*)(void))(intptr_t)__env;\n"
                                            "    __f();\n");
                         buf_puts(pbuf, "    return 0;\n}\n\n");
+                    } else if (apl_tyvar_boxed) {
+                        const char *bc = emit_type_c_name(ctx, apl_res);
+                        if (fn_boxed)
+                            buf_puts(pbuf, "    int64_t (*__f)(void *) = *(int64_t (**)(void *))__env;\n"
+                                           "    int64_t __w = __f(__env);\n");
+                        else
+                            buf_puts(pbuf, "    int64_t (*__f)(void) = (int64_t (*)(void))(intptr_t)__env;\n"
+                                           "    int64_t __w = __f();\n");
+                        buf_puts(pbuf, "    if (tur_panicking || !__w) return 0;\n");
+                        buf_printf(pbuf, "    %s *__b = (%s *)malloc(sizeof(%s));\n", bc, bc, bc);
+                        buf_printf(pbuf, "    if (!__b) { fprintf(stderr, \"async: out of memory\\n\"); abort(); }\n"
+                                         "    *__b = *(%s *)(intptr_t)__w;\n"
+                                         "    TUR_REGION_NOTE_WORDS(__b, sizeof *__b);\n"
+                                         "    return (int64_t)(intptr_t)__b;\n}\n\n", bc);
                     } else if (apl_boxed) {
                         /* The thunk at its real prototype -- a typed fat
                          * call casts slot 0 the same way -- and its value
@@ -21871,6 +21895,13 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
              * the rest by cast.  An `int` payload (or an unknown provenance,
              * which the elaborator types `int`) is the word itself. */
             const Type *wpl = &e->as.await_.payload;
+            /* await-of-tyvar-payload-typed-int: a type-variable payload reads
+             * back at what the monomorph being emitted makes it. */
+            Type wpl_res;
+            if (wpl->kind == TY_TYVAR) {
+                wpl_res = emit_resolve_type(ctx, *wpl);
+                wpl = &wpl_res;
+            }
             /* await-of-spawn-returning-option-segfaults: a by-value aggregate
              * payload is a pointer to a box of it (async_payload.h).  Copy it
              * out; free the box when this await owns the future, which nothing

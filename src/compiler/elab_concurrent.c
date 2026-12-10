@@ -332,6 +332,11 @@ Expr *elab_await(Elab *e, const Form *call) {
     const Type *pt = async_payload_of(fut_expr);
     if (pt && (elab_async_payload_rides_slot(pt) || async_payload_is_boxed(pt)))
         payload = *pt;
+    /* await-of-tyvar-payload-typed-int: a generic's own `A` rides the slot as
+     * the carrier word, which is what `A` is in the base; a monomorph reads it
+     * back at the instance (emit_resolve_type), a float from its bits. */
+    else if (pt && pt->kind == TY_TYVAR)
+        payload = *pt;
     Expr *out = expr_new(e->arena, EX_AWAIT, payload, call->span);
     out->as.await_.fut_expr = fut_expr;
     out->as.await_.payload  = payload;

@@ -15865,7 +15865,10 @@ static void emit_await(CE *ce, const CTerm *t) {
      * So a boxed await re-raises the task's panic itself and unwinds to its
      * catch first (__tur_await_raise_rejected). */
     char awv[320];
-    bool boxed_pl = async_payload_is_boxed(t->as.await.x.type);
+    /* await-of-tyvar-payload-typed-int: a generic's `A` payload is read at
+     * what the monomorph makes it -- a by-value aggregate takes the box. */
+    Type awx_res;
+    bool boxed_pl = async_payload_is_boxed(cps_resolve_ty(t->as.await.x.type, &awx_res));
     bool reap_box = t->as.await.fresh_fut && boxed_pl;
     snprintf(awv, sizeof awv, "%s__tur_await_value((void *)(%s))%s",
              reap_box ? "__dk_reap_ptr(" : "", fsa, reap_box ? ")" : "");

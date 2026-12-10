@@ -1,7 +1,20 @@
 # In a generic, `await` of a type-variable payload is typed `int`
 
 **Severity: medium (silent wrong value on the compiled path; the interpreter
-is right).** Flag-independent. Found 2026-12-10 fixing
+is right).** Flag-independent.
+
+**Narrowed 2026-12-10: a bare `A` payload is fixed.** `elab_await` types
+the await at the thunk's `A`; the direct and CPS await readers resolve it
+through the monomorph (a float from its bits, a cstr, a bool); and when the
+monomorph makes `A` a by-value aggregate, the spawn's wrapper calls the base
+thunk on the carrier and copies the struct out of the env's capture box --
+which the fiber frees with the env -- into a box of its own, the shape the
+await reads and frees (`emit_expr.c` EX_ASYNC `apl_tyvar_boxed`; fixture
+`await-of-tyvar-payload`). **Left:** a payload that APPLIES the variable,
+`(Option A)` / `(Result A E)` -- its binders are still `int`. Typing the
+await at `(Option A)` would make the monomorph read a by-value
+`(Option float)` while the base thunk returns the boxed carrier sum, so it
+needs a carrier-to-monomorph bridge at the read, not just the type. Found 2026-12-10 fixing
 [generic-spawn-of-tyvar-sum-lambda-names-undeclared-fn](../archive/generic-spawn-of-tyvar-sum-lambda-names-undeclared-fn.md).
 
 ## Repro

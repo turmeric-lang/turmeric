@@ -1,0 +1,19 @@
+;; await-of-tyvar-payload-typed-int: in a generic, the await of a spawned
+;; `(fn [] : A x)` is typed A and read back at the instance -- a float from
+;; its bits, a cstr, a bool, and a struct copied out of the carrier box the
+;; fiber frees with its env.
+(defstruct Pt [x : int y : int])
+(defn spawn-b [A] [x : A] : A
+  (await (async (fn [] : A x))))
+(defn spawn-c [A] [x : A] : A
+  (let [f (async (fn [] : A x))]
+    (await f)))
+(defn main [] : int
+  (println (spawn-b 3.25))
+  (println (spawn-b "yo"))
+  (println (spawn-b 9))
+  (println (spawn-b true))
+  (println (.y (spawn-b (Pt 1 2))))
+  (println (spawn-c 7.1))
+  (println (.x (spawn-c (Pt 4 5))))
+  0)
