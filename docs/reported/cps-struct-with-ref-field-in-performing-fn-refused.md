@@ -1,5 +1,13 @@
 # A struct with a `ref` field is refused in a performing function
 
+**Narrowed 2026-12-10: a struct LENT to a `^borrow` parameter is fixed.**
+`call_args_ok` (`emit_cps_ir.c`) admits a by-value aggregate whose drop glue
+frees an owning field when the callee's parameter is `^borrow`: the callee
+never drops it, so the call hands it the words and the caller keeps it
+(fixture `cps-borrowed-struct-with-owning-field`, a `ref` and an `rc`
+field, leak-checked). **Left:** the same struct as a plain by-value
+parameter, `[h : Hold]` (SIG-REJECT), which owns it.
+
 **Severity: low (false refusal, compiled path).** No wrong answer and no
 leak: the program does not build. `tur --interpret` runs it. Filed
 2026-12-06 while fixing

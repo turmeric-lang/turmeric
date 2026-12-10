@@ -1089,6 +1089,21 @@ static bool call_args_ok(const Binding *fn, const CAtom *args, uint32_t n,
             if (cfd && i < cfd->n_params && rc_lent_word(cfd->params[i]))
                 continue;
         }
+        /* cps-struct-with-ref-field-in-performing-fn-refused: a by-value
+         * aggregate whose drop glue frees an owning field (a `ref`, an `rc`)
+         * lent to a `^borrow` parameter -- the callee never drops it, so the
+         * call hands it the words; the caller keeps it and drops it once. */
+        if (!cps_to_direct && args[i].kind == CA_VAR && args[i].var &&
+            fn && !fn->closure_fn_binding) {
+            const FnDef *cfd = cps_fd_of_binding(fn);
+            if (!cfd && g_prog) cfd = fd_for_binding(g_prog, fn);
+            const Binding *pb = (cfd && i < cfd->n_params) ? cfd->params[i] : NULL;
+            const Type *at = &args[i].var->type;
+            if (pb && pb->is_borrow && pb->is_param && at->kind == TY_ADT &&
+                at->as.adt_.def && type_is_byvalue_adt_product(*at) &&
+                !type_is_heap_adt(*at) && type_eq(*at, pb->type))
+                continue;
+        }
         if (!call_arg_ok(&args[i], cps_to_direct)) return false;
     }
     return true;
