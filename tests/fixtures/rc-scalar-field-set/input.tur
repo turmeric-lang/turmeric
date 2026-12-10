@@ -1,9 +1,8 @@
 ;; A struct field typed `rc<int>` (an rc over a scalar) recorded only its
 ;; storage kind, so `(set! (.v c) (rc/of 2))` was refused: "value type
 ;; rc<int> does not match field type rc<?>".  The field's type carries the
-;; inner kind now.  Compiled, the store releases the rc it replaces
-;; (leak-checked; `tur --interpret` keeps rc counts on a `set!` as it does for
-;; a local, so no count after a store is printed here).
+;; inner kind now.  The store releases the rc it replaces, on both engines
+;; (leak-checked; turi-set-does-not-release-replaced-rc).
 (defstruct IntCell [v : rc<int>])
 (defstruct FloatBox [w : rc<float>])
 
@@ -16,6 +15,7 @@
         ^mut b (FloatBox (rc/clone old))]
     (println (rc/strong-count old))
     (set! (.w b) (rc/of 3.25))
+    (println (rc/strong-count old))
     (println (deref (.w b)))
     (println (deref old)))
   0)

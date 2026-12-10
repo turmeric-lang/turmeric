@@ -76,4 +76,4 @@ and an inline-C reader.
    a field read), as `elab_set_rc_release` normalizes a `set!` value; then
    mark the global's `set!`s `release_old`, with the same normalization of
    their values. The interpreter half is
-   [turi-set-does-not-release-replaced-rc](turi-set-does-not-release-replaced-rc.md).
+   [turi-set-does-not-release-replaced-rc](../archive/turi-set-does-not-release-replaced-rc.md).

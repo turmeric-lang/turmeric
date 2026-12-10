@@ -2167,6 +2167,18 @@ static void turi_rc_drop_value(TuriValue v) {
         turi_rc_drop_value(s->fields[i]);
 }
 
+/* turi-set-does-not-release-replaced-rc: a store into an rc FIELD releases
+ * the rc it overwrites, as the compiled set-field! does for every rc field
+ * (emit_set_field_stmt) -- the new value carries a count of its own. */
+static void turi_set_field_release_old(const Expr *e, TuriStruct *s) {
+    const CtorDef *c = e->as.set_field_.adt_ctor;
+    uint32_t fi = e->as.set_field_.field_idx;
+    if (!c || fi >= c->n_fields || fi >= s->n_fields) return;
+    TypeKind k = c->fields[fi].full_type ? c->fields[fi].full_type->kind
+                                         : c->fields[fi].kind;
+    if (k == TY_RC) turi_rc_drop_value(s->fields[fi]);
+}
+
 /* CONV-S1: true when a TURI_STRUCT value should be observed as a "struct" at the
  * surface -- a defstruct that lowered to a single-variant record ADT (its
  * CtorDef's parent AdtDef has from_struct_lowering set).  Used by type-of / cast
@@ -10219,6 +10231,7 @@ static TuriValue eval_unary_post(TuriEnv *env, EvalFrame *frame,
         TuriStruct *s = NULL;
         TuriValue bad = set_field_target(e, recv, &s);
         if (!s) return bad;
+        turi_set_field_release_old(e, s);
         s->fields[e->as.set_field_.field_idx] = v;
         return turi_nil();
     }
@@ -15332,6 +15345,7 @@ static TuriValue eval_expr_impl(TuriEnv *env, EvalFrame *frame, const Expr *e) {
         if (!s) return bad;
         TuriValue v = eval_expr(env, frame, e->as.set_field_.value);
         if (turi_is_error(v) || env_signaled(env)) return v;
+        turi_set_field_release_old(e, s);
         s->fields[e->as.set_field_.field_idx] = v;
         return turi_nil();
     }
