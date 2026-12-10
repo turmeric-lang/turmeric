@@ -326,6 +326,12 @@ Expr *elab_rc_drop(Elab *e, const Form *call) {
         return NULL;
     }
 
+    {
+        const Expr *g = inner;
+        while (g && g->kind == EX_ASCRIBE) g = g->as.ascribe_.inner;
+        if (g && g->kind == EX_VAR && g->as.var.binding && g->as.var.binding->is_global)
+            g->as.var.binding->rc_hand_dropped = true;
+    }
     /* Create EX_RC_DROP expression */
     Expr *out = expr_new(e->arena, EX_RC_DROP, TYPE_NIL, call->span);
     out->as.rc_drop_.expr = inner;
@@ -391,6 +397,9 @@ Expr *elab_rc_strong_count(Elab *e, const Form *call) {
     /* Create EX_RC_COUNT expression */
     Expr *out = expr_new(e->arena, EX_RC_COUNT, TYPE_INT, call->span);
     out->as.rc_count_.expr = inner;
+    /* rc-count-kept-by-fresh-arg-and-global-set: `(rc/strong-count
+     * (rc/clone r))` -- the fresh operand's count is released after. */
+    elab_rc_release_fresh_operand(e, out, &out->as.rc_count_.expr);
     return out;
 }
 

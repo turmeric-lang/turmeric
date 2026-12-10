@@ -5,6 +5,23 @@ never an early free).** Flag-independent, both engines. Found 2026-12-10
 probing [rc-field-of-temp-struct-never-released](rc-field-of-temp-struct-never-released.md),
 whose remaining shape is one case of the first half.
 
+**Narrowed 2026-12-10: both halves are fixed for their common shapes.**
+A fresh rc -- `(rc/clone r)`, `(rc/of x)`, a call of a Turmeric function
+returning one -- handed to `rc/strong-count` or to a parameter the callee
+only reads (`rc_read_param_mask`, judged after Pass 2 for a callee defined
+later) is bound to a temp and released after the read, when the reader's
+result is a plain scalar (`elab_rc_release_fresh_operand`, `elab_call.c`;
+fixture `rc-fresh-arg-to-reader-released`). A `set!` of a `^mut` rc
+global releases what it overwrites, its shared-view initializer taking a
+count of its own (`elab_def`), unless the program `rc/drop`s the global by
+hand (`Binding.rc_hand_dropped`); the interpreter's `set!` honours the same
+`release_old` (fixture `rc-global-set-releases-replaced`). **Left:** a
+reader whose result is not a plain scalar (`(.tag @(rc/clone r))` derefs to
+a struct, which could point into the block); a callee the read-only
+inference cannot prove, because its own body hands the parameter on to a
+function defined after it (`(defn later [x] (fwd x))` with `fwd` below);
+and an inline-C reader.
+
 ## Repro
 
 ```turmeric

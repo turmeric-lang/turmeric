@@ -18225,6 +18225,20 @@ Expr *elab_def(Elab *e, const Form *call) {
      * does.  Handed out opaque, with the box's no-op header, so a copy that
      * a scope-end drop later reaches is still released harmlessly. */
     elab_def_init_static_fn_fields(init, 0);
+    /* rc-count-kept-by-fresh-arg-and-global-set: a `^mut` rc global's `set!`
+     * releases what it overwrites, so its initial value needs a count of its
+     * own -- `(def ^mut g : rc<int> o)` over another global takes one. */
+    if (is_mut && init->type.kind == TY_RC) {
+        const Expr *ii = init;
+        while (ii && ii->kind == EX_ASCRIBE) ii = ii->as.ascribe_.inner;
+        if (ii && ((ii->kind == EX_GET_FIELD && ii->type.kind == TY_RC) ||
+                   elab_rc_shared_view_var(ii))) {
+            Expr *cl = expr_new(e->arena, EX_RC_CLONE, init->type, init->span);
+            cl->as.rc_clone_.expr = init;
+            cl->as.rc_clone_.elide = false;
+            init = cl;
+        }
+    }
 
     Binding *b = binding_new(e, name_f->as.sym, init->type,
                              /*is_mut=*/is_mut, /*is_global=*/true, name_f->span);

@@ -10190,9 +10190,141 @@ static Expr *rc_arg_clone(Elab *e, Expr *a) {
     return cl;
 }
 
+/* rc-count-kept-by-fresh-arg-and-global-set: a value that carries a count of
+ * its own and that nothing names -- `(rc/clone r)`, `(rc/of x)`, a call of a
+ * Turmeric function returning an rc (its result hands the caller a count). */
+bool elab_rc_operand_is_fresh(const Expr *a) {
+    while (a && a->kind == EX_ASCRIBE) a = a->as.ascribe_.inner;
+    if (!a || a->type.kind != TY_RC) return false;
+    if (a->kind == EX_RC_CLONE) return !a->as.rc_clone_.elide;
+    if (a->kind == EX_RC_OF) return true;
+    if (a->kind == EX_CALL && !a->as.call_.fn_expr && !a->as.call_.ptr_sig &&
+        !a->as.call_.ctor) {
+        const Binding *fb = a->as.call_.fn_binding;
+        if (fb && fb->source_binding) fb = fb->source_binding;
+        return fb && fb->source_fn_def && !fb->is_extern_c && fb->is_global;
+    }
+    return false;
+}
+
+/* ...and a reader of it, `node`, whose result is a plain scalar that cannot
+ * point into the block: rewrite `node` IN PLACE into
+ * `(let [__rf_N <*slot>] (do <node> (defer (rc/drop __rf_N))))`, the
+ * operand's slot naming the temp, so the temp's count is released after the
+ * read on both engines -- what a `let` of the operand does. */
+void elab_rc_release_fresh_operand(Elab *e, Expr *node, Expr **slot) {
+    if (!e || !node || !slot || !*slot || !elab_rc_operand_is_fresh(*slot)) return;
+    switch (node->type.kind) {
+    case TY_INT: case TY_INT64: case TY_FLOAT: case TY_FLOAT64:
+    case TY_FLOAT32: case TY_BOOL: case TY_NIL:
+        break;
+    default:
+        return;
+    }
+    Span sp = node->span;
+    Expr *a = *slot;
+    char nm[40];
+    snprintf(nm, sizeof nm, "__rf_%u", elab_fresh_id(e));
+    Binding *tb = binding_new(e, intern_cstr(e->st, nm), a->type, false, false, sp);
+    LetBinding *lb = (LetBinding *)arena_alloc(e->arena, sizeof(LetBinding));
+    memset(lb, 0, sizeof *lb);
+    lb->binding = tb;
+    lb->init = a;
+    Expr *v = expr_new(e->arena, EX_VAR, a->type, a->span);
+    v->as.var.binding = tb;
+    *slot = v;
+    Expr *inner = expr_new(e->arena, node->kind, node->type, sp);
+    *inner = *node;
+    Expr *dv = expr_new(e->arena, EX_VAR, a->type, sp);
+    dv->as.var.binding = tb;
+    Expr *drop = expr_new(e->arena, EX_RC_DROP, TYPE_NIL, sp);
+    drop->as.rc_drop_.expr = dv;
+    Expr *d = expr_new(e->arena, EX_DEFER, TYPE_NIL, sp);
+    d->as.defer_.body = drop;
+    Binding **caps = (Binding **)arena_alloc(e->arena, sizeof(Binding *));
+    caps[0] = tb;
+    d->as.defer_.captures = caps;
+    d->as.defer_.n_captures = 1;
+    d->as.defer_.is_drop_glue = true;
+    Expr **items = (Expr **)arena_alloc(e->arena, 2 * sizeof(Expr *));
+    items[0] = inner;
+    items[1] = d;
+    Expr *body = expr_new(e->arena, EX_DO, node->type, sp);
+    body->as.do_.items = items;
+    body->as.do_.n = 2;
+    Type keep = node->type;
+    Span ksp = node->span;
+    memset(node, 0, sizeof *node);
+    node->kind = EX_LET;
+    node->type = keep;
+    node->span = ksp;
+    node->as.let_.bindings = lb;
+    node->as.let_.n = 1;
+    node->as.let_.body = body;
+}
+
+/* Does `fb` only read its parameter `i` (rc_read_param_mask)?  -1 when it is
+ * not inferred yet. */
+static int rc_fresh_slot_read(const Binding *fb, uint32_t i) {
+    if (!fb || fb->closure_fn_binding || fb->is_param || !fb->is_global ||
+        fb->is_extern_c || fb->is_instance_method || i >= 32)
+        return 0;
+    if (!fb->nonretain_inferred) return -1;
+    return !fb->rc_param_opaque && ((fb->rc_read_param_mask >> i) & 1u);
+}
+
+/* The fresh rc arguments of the call `r` (to `fb`, with `n_user` written
+ * arguments): released around the call where the callee only reads them,
+ * or queued for after Pass 2 when the callee is not inferred yet. */
+static void call_release_fresh_rc_args(Elab *e, Expr *r, Binding *fb, uint32_t n_user) {
+    if (!r || r->kind != EX_CALL || r->as.call_.fn_expr || r->as.call_.ctor ||
+        r->as.call_.fn_binding != fb || r->as.call_.n_args < n_user)
+        return;
+    uint32_t off = r->as.call_.n_args - n_user;
+    for (uint32_t i = 0; i < n_user; i++) {
+        Expr **slot = &r->as.call_.args[off + i];
+        if (!elab_rc_operand_is_fresh(*slot)) continue;
+        int rd = rc_fresh_slot_read(fb, i);
+        if (rd == 1) {
+            elab_rc_release_fresh_operand(e, r, slot);
+            return;   /* r is a `let` now; one operand per call */
+        }
+        if (rd == -1) {
+            if (e->n_pending_spine_clones == e->cap_pending_spine_clones) {
+                e->cap_pending_spine_clones = e->cap_pending_spine_clones
+                    ? e->cap_pending_spine_clones * 2 : 16;
+                e->pending_spine_clones = (PendingSpineClone *)realloc(
+                    e->pending_spine_clones,
+                    e->cap_pending_spine_clones * sizeof(PendingSpineClone));
+                if (!e->pending_spine_clones) { fprintf(stderr, "tur: oom\n"); abort(); }
+            }
+            PendingSpineClone *pc = &e->pending_spine_clones[e->n_pending_spine_clones++];
+            pc->slot = slot;
+            pc->fn = fb;
+            pc->param = i;
+            pc->rc = false;
+            pc->rc_fresh = true;
+            pc->rc_global_set = false;
+            pc->call = r;
+            return;
+        }
+    }
+}
+
 void elab_resolve_pending_spine_clones(Elab *e) {
     for (uint32_t k = 0; k < e->n_pending_spine_clones; k++) {
         PendingSpineClone *p = &e->pending_spine_clones[k];
+        if (p->rc_global_set) {
+            if (p->call && p->fn && !p->fn->rc_hand_dropped)
+                elab_set_rc_release(e->arena, p->call, p->fn);
+            continue;
+        }
+        if (p->rc_fresh) {
+            if (p->call && p->call->kind == EX_CALL &&
+                rc_fresh_slot_read(p->fn, p->param) == 1)
+                elab_rc_release_fresh_operand(e, p->call, p->slot);
+            continue;
+        }
         if (p->rc) {
             if (!p->slot || !*p->slot || !p->fn) continue;
             if (!p->fn->nonretain_inferred ||
@@ -15359,6 +15491,9 @@ static Expr *elab_call_fn_inner(Elab *e, const Form *call, Binding *fn_binding) 
                 pc->fn = fn_binding;
                 pc->param = i;
                 pc->rc = false;
+                pc->rc_fresh = false;
+                pc->rc_global_set = false;
+                pc->call = NULL;
             }
             /* rc-param-handed-back-or-kept-from-a-global: see
              * call_arg_rc_clone. */
@@ -15382,6 +15517,9 @@ static Expr *elab_call_fn_inner(Elab *e, const Form *call, Binding *fn_binding) 
                 pc->fn = fn_binding;
                 pc->param = i;
                 pc->rc = true;
+                pc->rc_fresh = false;
+                pc->rc_global_set = false;
+                pc->call = NULL;
             } else if (rcc == 2) {
                 fwd_args[off + i] = rc_arg_clone(e, fwd_args[off + i]);
             }
@@ -15522,6 +15660,8 @@ static Expr *elab_call_fn(Elab *e, const Form *call, Binding *fn_binding) {
         !binding_check_not_moved(fn_binding, call->span, "binding"))
         return NULL;
     Expr *r = elab_call_fn_inner(e, call, fn_binding);
+    if (r && fn_binding && call->as.list.len >= 2)
+        call_release_fresh_rc_args(e, r, fn_binding, call->as.list.len - 1);
     /* owned-containers-plan R1: what a `^own` parameter takes must be an
      * owner the caller gives up (--enable=owned-containers). */
     if (r && !elab_owned_check_own_args(e, r, fn_binding)) return NULL;

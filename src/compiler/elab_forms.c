@@ -9509,6 +9509,25 @@ Expr *elab_set(Elab *e, const Form *call) {
     Expr *out = expr_new(e->arena, EX_SET, TYPE_NIL, call->span);
     out->as.set_.target = b;
     out->as.set_.value = value;
+    /* rc-count-kept-by-fresh-arg-and-global-set: a `^mut` rc global holds a
+     * count of its own (elab_def clones a shared-view initializer), so its
+     * `set!` releases what it overwrites -- decided after Pass 2, once the
+     * program is known never to `rc/drop` it by hand. */
+    if (b->is_global && b->is_mut && b->type.kind == TY_RC) {
+        if (e->n_pending_spine_clones == e->cap_pending_spine_clones) {
+            e->cap_pending_spine_clones = e->cap_pending_spine_clones
+                ? e->cap_pending_spine_clones * 2 : 16;
+            e->pending_spine_clones = (PendingSpineClone *)realloc(
+                e->pending_spine_clones,
+                e->cap_pending_spine_clones * sizeof(PendingSpineClone));
+            if (!e->pending_spine_clones) { fprintf(stderr, "tur: oom\n"); abort(); }
+        }
+        PendingSpineClone *pc = &e->pending_spine_clones[e->n_pending_spine_clones++];
+        memset(pc, 0, sizeof *pc);
+        pc->fn = b;
+        pc->rc_global_set = true;
+        pc->call = out;
+    }
     return out;
 }
 

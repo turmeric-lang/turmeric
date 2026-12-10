@@ -1,0 +1,31 @@
+;; A `set!` of a ^mut rc global releases what it overwrites (the global's
+;; initializer takes a count of its own when it is another global), unless
+;; the program releases the global by hand with rc/drop; and the interpreter
+;; releases a `set!`-replaced rc as the compiled program does.
+;; rc-count-kept-by-fresh-arg-and-global-set,
+;; turi-set-does-not-release-replaced-rc.
+(def o : rc<int> (rc/of 1))
+(def ^mut g : rc<int> o)
+(def ^mut h : rc<int> (rc/of 5))
+(def ^mut k : rc<int> (rc/clone o))
+(defn bump [] : int (do (set! h (rc/of (+ @h 1))) @h))
+(defn main [] : int
+  (println (rc/strong-count o))
+  (set! g (rc/of 2))
+  (println (rc/strong-count o))
+  (set! g (rc/clone o))
+  (println (rc/strong-count o))
+  (set! g o)
+  (println (rc/strong-count o))
+  (set! g (rc/of 3))
+  (println (rc/strong-count o))
+  (println (bump))
+  (println (bump))
+  (rc/drop k)
+  (set! k (rc/of 9))
+  (println (rc/strong-count o))
+  (let [^mut r (rc/clone o)]
+    (println (rc/strong-count o))
+    (set! r (rc/of 2))
+    (println (rc/strong-count o)))
+  0)

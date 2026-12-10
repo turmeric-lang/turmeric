@@ -2552,6 +2552,14 @@ typedef struct PendingSpineClone {
      * a count of its own (EX_RC_CLONE) unless the callee only reads it --
      * not a spine copy. */
     bool            rc;
+    /* rc-count-kept-by-fresh-arg-and-global-set: a FRESH `rc` argument
+     * (`(rc/clone r)`, `(rc/of x)`, an rc-returning call) of `call`, bound
+     * and released around the call if the callee only reads it. */
+    bool            rc_fresh;
+    /* ...and a `set!` (`call`) of the `^mut` rc global `fn`, given
+     * `release_old` once the whole program shows it is never `rc/drop`ped. */
+    bool            rc_global_set;
+    Expr           *call;
 } PendingSpineClone;
 /* byvalue-recursive-shared-copies-leak: the forward half of clone at the
  * borrow (elab_call.c). */
@@ -2652,6 +2660,8 @@ bool elab_type_is_closure_sum(const Type *t);
 uint32_t elab_binding_mention_count(const Expr *x, const Binding *b);
 Expr *elab_bind_closure_sum_struct_temp(Elab *e, Expr *gf);
 Expr *elab_bind_rc_struct_temp(Elab *e, Expr *gf);
+bool elab_rc_operand_is_fresh(const Expr *a);
+void elab_rc_release_fresh_operand(Elab *e, Expr *node, Expr **slot);
 Expr *elab_hoist_localowned_scrutinee(Elab *e, Expr *m);   /* elab_forms.c */
 Expr *elab_owned_inline_chain_getter(Elab *e, Expr *x);
 Expr *elab_owned_hoist_fresh_field_src(Elab *e, Expr *x);

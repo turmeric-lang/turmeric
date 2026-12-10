@@ -10201,6 +10201,14 @@ static TuriValue eval_unary_post(TuriEnv *env, EvalFrame *frame,
         return v;
     case EX_SET: {
         const char *name = e->as.set_.target->name->name;
+        /* turi-set-does-not-release-replaced-rc: the elaborator proved the
+         * target owns its count (elab_set_rc_release), as the compiled
+         * `set!` reads it -- release what is overwritten, after the new
+         * value took its own. */
+        if (e->as.set_.release_old) {
+            TuriValue old = eval_lookup(env, frame, name);
+            if (!turi_is_error(old)) turi_rc_drop_value(old);
+        }
         if (!eval_frame_update(frame, name, v))
             turi_env_set(env, name, v);
         return turi_nil();

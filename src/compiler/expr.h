@@ -149,6 +149,10 @@ struct Binding {
      * hoisted into a temp, as the interpreter's elaboration builds it.
      * NULL everywhere else; only ng_open_poly_local reads it. */
     struct Expr *let_init_wrapped;
+    /* rc-count-kept-by-fresh-arg-and-global-set: an rc global a program
+     * releases by hand, `(rc/drop g)`.  Its `set!`s then keep the hand-managed
+     * convention and release nothing themselves. */
+    bool rc_hand_dropped;
     /* fn-value-fat-normalization (effect-row increment): for a `__borrowc`
      * hoist temp of a CAPTURING closure, the lifted lambda's binding.  A
      * dedicated field, NOT closure_fn_binding -- that one carries direct-call

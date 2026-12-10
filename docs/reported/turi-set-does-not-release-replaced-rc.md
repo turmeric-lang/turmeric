@@ -3,6 +3,13 @@
 Severity: low (a different `rc/strong-count` under `tur --interpret`; no
 crash, and the interpreter keeps its memory for the process anyway).
 
+**Narrowed 2026-12-10: a `set!` of a variable is fixed.** The interpreter's
+`EX_SET` arm now releases the overwritten value whenever the elaborator
+marked the store `release_old` -- the compiled `set!`'s own proof that the
+target owns its count (`src/turi/eval.c`, `eval_unary_post`; fixture
+`rc-global-set-releases-replaced`). **Left:** a store into an rc FIELD,
+`(set! (.v c) (rc/of 2))`, which carries no such mark.
+
 ## Repro
 
 ```turmeric
