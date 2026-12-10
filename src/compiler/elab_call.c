@@ -6154,20 +6154,41 @@ static bool elab_type_may_hold_borrow(Type t, int depth) {
  *
  *   (vec-of x0 (f) 3)  =>  (let [__ve0 x0 __ve1 (f)] (vec-of __ve0 __ve1 3))
  *
- * A symbol before it is bound too -- a later element may `set!` it -- but a
- * literal stays where it is.  The inner call's elements are atoms, so it
+ * A constructor over literals and symbols cannot perform, so it counts as
+ * neither; a symbol before the last compound element is bound too -- a
+ * later element may `set!` it -- but a literal, or a constructor over
+ * literals (`(None)`, which an annotation on the result must still reach),
+ * stays where it is.  The inner call's elements are atoms, so it
  * expands as before; so does every `vec-of` of atoms alone.  Done here rather
  * than in the macro: a template macro cannot mint one name per element
  * (vec-of's recursion already spends the 256-deep expansion budget one level
  * per element), and a `defmacro*` would be refused under --no-proc-macros in
  * every program, since stdlib/vec.tur is always loaded. */
-static bool vec_of_elem_is_atom(const Form *f) {
+/* What evaluating a `vec-of` element can do: VO_LIT nothing (a literal, or
+ * a data constructor over literals), VO_READ read a variable (a symbol, or a
+ * constructor over symbols and literals), VO_PERFORM anything (any other
+ * compound form). */
+enum { VO_LIT, VO_READ, VO_PERFORM };
+static int vec_of_elem_class(Elab *e, const Form *f, int depth) {
     switch (f->tag) {
         case F_NIL: case F_BOOL: case F_INT: case F_FLOAT: case F_STR:
-        case F_SYM: case F_KEYWORD: case F_QUOTE:
-            return true;
+        case F_KEYWORD: case F_QUOTE:
+            return VO_LIT;
+        case F_SYM:
+            return VO_READ;
+        case F_LIST: {
+            if (depth > 8 || f->as.list.len == 0 || f->as.list.items[0]->tag != F_SYM ||
+                !elab_lookup_ctor(e, f->as.list.items[0]->as.sym))
+                return VO_PERFORM;
+            int c = VO_LIT;
+            for (uint32_t i = 1; i < f->as.list.len; i++) {
+                int a = vec_of_elem_class(e, f->as.list.items[i], depth + 1);
+                if (a > c) c = a;
+            }
+            return c;
+        }
         default:
-            return false;
+            return VO_PERFORM;
     }
 }
 static Form *elab_vec_of_hoist_elems(Elab *e, const MacroDef *macro, Form *call) {
@@ -6181,18 +6202,18 @@ static Form *elab_vec_of_hoist_elems(Elab *e, const MacroDef *macro, Form *call)
     Form **xs = call->as.list.items + 1;
     uint32_t last = 0;
     for (uint32_t i = 1; i < n; i++)
-        if (!vec_of_elem_is_atom(xs[i])) last = i;
+        if (vec_of_elem_class(e, xs[i], 0) == VO_PERFORM) last = i;
     if (!last) return NULL;
     uint32_t nb = 0;
     for (uint32_t i = 0; i <= last; i++)
-        if (xs[i]->tag == F_SYM || !vec_of_elem_is_atom(xs[i])) nb++;
+        if (vec_of_elem_class(e, xs[i], 0) != VO_LIT) nb++;
     Form **binds = (Form **)arena_alloc(e->arena, 2 * nb * sizeof(Form *));
     Form **args = (Form **)arena_alloc(e->arena, (n + 1) * sizeof(Form *));
     args[0] = call->as.list.items[0];
     uint32_t k = 0;
     for (uint32_t i = 0; i < n; i++) {
         Form *x = xs[i];
-        if (i > last || (x->tag != F_SYM && vec_of_elem_is_atom(x))) {
+        if (i > last || vec_of_elem_class(e, x, 0) == VO_LIT) {
             args[i + 1] = x;
             continue;
         }
