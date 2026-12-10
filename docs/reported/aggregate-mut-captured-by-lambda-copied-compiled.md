@@ -1,9 +1,10 @@
 # aggregate-mut-captured-by-lambda-copied-compiled
 
 Severity: low-medium (a different answer on the compiled path and the
-interpreter, no diagnostic). A lambda that captures a `^mut` local holding a
-closure or an rc handle -- directly or inside a struct or sum -- reads the
-value the local had when the lambda was made, compiled and under `tur jit`.
+interpreter, no diagnostic). A lambda that captures a `^mut` local holding an
+rc handle -- directly or inside a struct or sum -- reads the value the local
+had when the lambda was made, compiled and under `tur jit` (a closure, bare
+or in a struct or sum, moves into the cell since 2026-12-10).
 Under `tur --interpret` it reads the local's current value.
 
 Narrowed 2026-12-06: a `^mut` container, plain struct or plain sum
@@ -40,6 +41,24 @@ and a struct or sum holding a closure or an rc (the repro's first and third
 `let`s print `11` and `1` compiled). Separately, `tur --interpret` ran a
 `^multishot` handler over such a lambda on the one-shot fiber (fixed
 2026-12-09, below).
+
+Narrowed 2026-12-10: **a struct or sum holding a closure now moves into the
+cell too** (direction 2 again). `cell_plain_data_type` admits a closure
+field, and no longer refuses a type for its drop glue alone: the other
+sources of drop glue -- an rc, ref, weak or `any` field, a recursive field,
+an owning nested aggregate -- are refused field by field, which leaves the
+closure fields a struct frees. The original binding is moved into the cell
+(the struct is move-only), so nothing frees its closures at scope exit; what
+a `set!` replaces, and the cell's last value, leak, as for a bare closure.
+Dropping the last value at the cell's free is not safe yet: a read of the
+alias copies the struct out, and that copy can be returned or stored, so the
+cell does not know it is the last owner. The repro's first `let` prints `12`
+on every engine; a generator's `set!` of such a local is accepted (it was
+`errors/gen-set-captured-mut-closure-struct`, refused). Pinned by
+`tests/fixtures/mut-closure-struct-captured-by-lambda` (a struct handed back
+out of the `let`, a lambda that replaces the struct holding it while it
+runs, a `defer`, a perform, a generator, a sum). What still copies is an
+`rc` or `ref`, and a struct or sum holding one (the repro's third `let`).
 
 ## Repro
 

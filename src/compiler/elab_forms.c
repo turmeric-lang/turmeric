@@ -4173,10 +4173,11 @@ static bool cell_fn_mentions(Elab *e, const Form *f, const Symbol *n,
 }
 
 /* aggregate-mut-captured-by-lambda-copied-compiled: a struct or sum of
- * plain data -- no closure, ref, rc, weak, pointer or heap node anywhere
- * inside (and no container unless `cont`), not recursive, no drop glue, no
- * substructural annotation -- so nothing at scope exit releases it and a
- * cell may hold it. */
+ * plain data -- no ref, rc, weak, `any`, pointer or heap node anywhere inside
+ * (and no container unless `cont`), not recursive, no substructural
+ * annotation -- so a cell may hold it.  A closure field is admitted (since
+ * 2026-12-10): the struct is moved into the cell, and what a `set!` replaces,
+ * and the cell's last value, leak, as a bare closure in the cell does. */
 static bool cell_plain_data_type(const Type *t, const AdtDef **stack, int depth,
                                  bool cont) {
     if (!t || depth > 8) return false;
@@ -4190,13 +4191,22 @@ static bool cell_plain_data_type(const Type *t, const AdtDef **stack, int depth,
         case TY_FLOAT: case TY_FLOAT32: case TY_FLOAT64:
         case TY_BOOL: case TY_CSTR: case TY_SYM: case TY_NIL: case TY_TYVAR:
             return true;
+        /* A closure field: the cell holds the struct, and what a `set!`
+         * replaces leaks, as a bare closure in the cell does
+         * (cell_elem_type_ok's TY_FN). */
+        case TY_FN:
+            return depth > 0;
         case TY_ADT: case TY_APP: {
             AdtDef *def = NULL;
             Type args[16];
             uint8_t n = 0;
             if (t->kind == TY_ADT) def = t->as.adt_.def;
             else if (!type_extract_adt_app(t, &def, args, &n)) return false;
-            if (!def || def->is_heap || def->is_opaque || def->needs_drop_glue ||
+            /* (drop glue is admitted: its other sources -- an rc, ref,
+             * weak or `any` field, a recursive field, an owning nested
+             * aggregate -- are refused field by field below, which leaves
+             * the closure fields a struct frees) */
+            if (!def || def->is_heap || def->is_opaque ||
                 def->is_linear || def->is_affine || def->n_ctors == 0)
                 return false;
             for (int k = 0; k < depth; k++)
