@@ -58,3 +58,21 @@ catch, and `main`'s root check aborts.
   that can hold a fallible call in a segment, in `gs_preemit_br3b`.
 - Or set `panic_signal_is_break` for the whole segment emit rather than per
   pre-emitted call, so no nested check can choose `return`.
+
+## Fix (2026-12-10)
+
+The pre-emit route was the wrong lever: `get-opt` is not a BR3b reader
+call, so `gs_preemit_br3b` would never hoist it however far it descended.
+The real gap was the admission gate.  `gs_value_ok` admits a `match`,
+`.field` read or `@` deref in value position (BR3a) when it holds no
+suspension, no inline `panic` and no BR3b reader -- and never looked at
+ordinary calls inside it, though its own `EX_CALL` arm refuses one ("any
+other call could panic outside a boundary").  emit_value then emitted the
+whole read, call included, with a function `return` for its panic check.
+
+`gs_value_ok` now also requires `!gs_has_fallible_call(e)` for those three
+forms: any call other than a pure accessor (`ok?`, `some?`, `ok-val`, ...),
+in the scrutinee or an arm, bails the function to native, exactly as the
+same call outside a `match` already did.  The native catch-unwind lands the
+panic.  Fixture: `tests/fixtures/catch-unwind-match-on-fallible-call`
+(scrutinee, nested arm, and `.field` of a fallible call).

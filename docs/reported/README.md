@@ -190,7 +190,6 @@ directory is worse for triage than no index.
 | Report | Severity | One line |
 | --- | --- | --- |
 | [await-of-boxed-sum-payload-inner-box-leaks](await-of-boxed-sum-payload-inner-box-leaks.md) | low (leak, 16-40 B per await) | `(match (await (async (fn [] : (Option Pt) ...))) (Some p) ...)`: a sum whose payload is a wide record keeps it in a box, and a `match` frees that box only when its scrutinee is a fresh CALL (`emit_call_returns_fresh_sum_box`), never an await. The values are right; these shapes did not compile before the fix above |
-| [catch-unwind-match-on-fallible-call-escapes-the-catch](catch-unwind-match-on-fallible-call-escapes-the-catch.md) | medium (a caught panic aborts) | `(catch-unwind (fn [] : int (match (get-opt k) ...)))` with a panicking `get-opt`: the stackless trampoline's `gs_preemit_br3b` (emit_fns.c:3850) gives the break-style panic check only to calls it reaches through builtins, casts and calls, so a `match` scrutinee's check `return`s out of the trampoline and `main` aborts. No async involved. On `main` |
 | [generic-spawn-of-tyvar-sum-lambda-names-undeclared-fn](generic-spawn-of-tyvar-sum-lambda-names-undeclared-fn.md) | low-medium (cc error, no `.tur` diagnostic) | `(await (async (fn [] : (Option A) (Some x))))` in a generic function fills the closure box with `__fn_N`, which is never declared; a result of `A` or `int`, or the lambda called in place, compiles. On `main` |
 
 ## Found executing three reports (filed 2026-11-29)

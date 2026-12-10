@@ -1,0 +1,25 @@
+;; A fallible call read inside a match / field read in a catch-unwind thunk
+;; must land in the catch, not abort the program.
+(defstruct Pt [x : int y : int])
+(defn get-opt [k : int] : (Option int)
+  (if (> k 0) (panic "opt exploded") (Some 1)))
+(defn get-pt [k : int] : Pt
+  (if (> k 0) (panic "pt exploded") (Pt 3 4)))
+(defn try-match [k : int] : int
+  (let [r (catch-unwind (fn [] : int (match (get-opt k) (Some v) v (None) 0)))]
+    (if (err? r) -2 (ok-val r))))
+(defn try-arm [k : int] : int
+  (let [r (catch-unwind (fn [] : int (match (Some k) (Some v) (+ 10 (match (get-opt v) (Some w) w (None) 0)) (None) 0)))]
+    (if (err? r) -3 (ok-val r))))
+(defn try-field [k : int] : int
+  (let [r (catch-unwind (fn [] : int (.y (get-pt k))))]
+    (if (err? r) -4 (ok-val r))))
+(defn main [] : int
+  (println (try-match 0))
+  (println (try-match 1))
+  (println (try-arm 0))
+  (println (try-arm 1))
+  (println (try-field 0))
+  (println (try-field 1))
+  (println "survived")
+  0)
