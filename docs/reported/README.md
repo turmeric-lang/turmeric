@@ -156,7 +156,6 @@ directory is worse for triage than no index.
 
 | Report | Severity | One line |
 | --- | --- | --- |
-| [set-bang-of-local-with-open-type-refused](set-bang-of-local-with-open-type-refused.md) | low (a refusal) | **Narrowed 2026-12-10:** the `(vec-new)` repro is fixed (`set!` grounds the open local at the binding's type); left: `(let [v (Some (vec-new))] (set! cur v))`, an open variable from an argument's type. Original: `(let [v (vec-new)] (set! cur v))` -- a local whose type keeps the open variable of `(vec-new)` -- is refused by `set!` (`(Vec A)` vs `(Vec int)`), though the constructor inline or an ascription is accepted. Flag-independent, both engines. |
 
 ## Found executing owned-containers-plan P7, a nested optional struct (filed 2026-12-03)
 

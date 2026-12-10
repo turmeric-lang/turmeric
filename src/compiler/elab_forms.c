@@ -5564,6 +5564,9 @@ Expr *elab_let(Elab *e, const Form *call) {
             }
         }
         if (init && init->kind == EX_CALL) b->let_init = init;
+        else if (init && init->kind == EX_LET && init->as.let_.body &&
+                 init->as.let_.body->kind == EX_CALL)
+            b->let_init_wrapped = init;
         /* Phase HRT4: propagate poly fn metadata through let-bindings.
          * (let [g f] ...) where f is is_poly_fn → g inherits is_poly_fn.
          * (let [g id] ...) where id is a global TY_FN → g.source_binding = id. */

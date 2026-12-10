@@ -515,7 +515,7 @@ the flag forced on (a user experiments file enabling it for every fixture):
   `errors/owned-global-sum-container-set` now refuses a Result of a Vec and
   an optional container that starts from another global's Vec. Filed on
   the way, flag-independent:
-  [set-bang-of-local-with-open-type-refused](../reported/set-bang-of-local-with-open-type-refused.md).
+  [set-bang-of-local-with-open-type-refused](../archive/set-bang-of-local-with-open-type-refused.md).
 - **A struct global's optional container field (2026-12-03): the same 18
   refused.** A struct global with an `(Option (Vec int))` field, its own or
   a nested part's, is a place; a `set!` frees the container the new value

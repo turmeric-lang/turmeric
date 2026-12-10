@@ -144,6 +144,11 @@ struct Binding {
      * binder's open type from a later sibling argument, can ground that call
      * to the same instantiation.  NULL everywhere else. */
     struct Expr *let_init;
+    /* set-bang-of-local-with-open-type-refused: the initializer when it is a
+     * `let` whose body is a call -- `(Some (vec-new))` with its argument
+     * hoisted into a temp, as the interpreter's elaboration builds it.
+     * NULL everywhere else; only ng_open_poly_local reads it. */
+    struct Expr *let_init_wrapped;
     /* fn-value-fat-normalization (effect-row increment): for a `__borrowc`
      * hoist temp of a CAPTURING closure, the lifted lambda's binding.  A
      * dedicated field, NOT closure_fn_binding -- that one carries direct-call

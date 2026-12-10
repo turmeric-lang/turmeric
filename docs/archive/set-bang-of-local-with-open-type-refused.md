@@ -2,17 +2,7 @@
 
 **Severity: low (an expressiveness hole; a refusal, never wrong code).**
 
-**Narrowed 2026-12-10:** the filed repro is fixed. `set!` now grounds a
-value that is a local bound to a return-only generic call
-(`ng_open_poly_local`: `(vec-new)`, `(mutmap-new)`, `(Err x)` with the
-other argument open) at the binding's type, through
-`elab_ground_open_poly_local` (`elab_forms.c`, the `set!` elaborator), as a
-call argument already was; fixture `set-bang-of-open-container-local`.
-**Left:** a local whose open variable comes from an ARGUMENT's open type --
-`(let [v (Some (vec-new))] (set! cur v))` with `cur : (Option (Vec int))`
--- is still refused without the flag (`(Option (Vec A))`); grounding it
-needs the inner `(vec-new)` retyped too, not just the outer call. Under
-`--enable=owned-containers` the sum place's ascription accepts it.
+**Resolved 2026-12-10.** See Fix below.
 Flag-independent, both engines. Found 2026-12-03 while executing
 owned-containers-plan P7 (an optional-container global), when a probe built
 the global's new value in a `let` first.
@@ -55,3 +45,24 @@ an annotated `let`'s would be.
   argument does for its parameter.
 - Or have the `let` keep such a local's type open for a later use to close,
   the way an unannotated `^mut` cell's type is settled by its first `set!`.
+
+## Fix
+
+2026-12-10, in two steps.
+
+1. `set!` grounds a value that is a local bound to a return-only generic
+   call (`ng_open_poly_local`: `(vec-new)`, `(mutmap-new)`) at the
+   binding's type, through `elab_ground_open_poly_local` (`elab_forms.c`,
+   the `set!` elaborator), as a call argument already was; fixture
+   `set-bang-of-open-container-local`.
+2. The open local may also be a CONSTRUCTOR tree over such calls --
+   `(Some (vec-new))`, `(Some (Some (vec-new)))`, `(Ok (vec-new))`
+   (`ng_open_ctor_tree`, `elab_call.c`). Grounding substitutes the found
+   variables through every node and records each leaf call's own grounding
+   as its `abi_bindings` (`ng_ground_ctor_tree`). The interpreter's
+   elaboration hoists the inner call into a `let` temp first, so a local
+   whose initializer is such a `let` keeps it as `let_init_wrapped`, and the
+   tree reads a temp's argument through its initializer. The receiver
+   (`vec-push!`) caller now grounds through the same function instead of
+   assuming a leaf call. Fixture `open-ctor-tree-local-grounded`, both
+   engines.

@@ -2027,14 +2027,131 @@ static Binding *ng_bare_nullary_local(const Expr *arg) {
  * `cur : (Vec A)`, because the push that pins it comes later in the text.
  * NULL when `arg` is not one. */
 static bool ng_type_names_rigid_sig_tyvar(const Elab *e, const Type *t);
+
+/* set-bang-of-local-with-open-type-refused: a return-only generic call
+ * (w2_arg_is_free_poly_call), or a CONSTRUCTOR call whose open variables
+ * arrive only through arguments that are themselves such trees --
+ * `(Some (vec-new))` : `(Option (Vec A))`.  Every variable is then one a
+ * leaf call minted, so the whole tree inhabits any grounding of it.  `lt`,
+ * when not NULL, is a `let` wrapping the tree (the interpreter's
+ * elaboration hoists `(vec-new)` into a temp first): an argument that names
+ * one of its temps stands for that temp's initializer. */
+static Expr *ng_tree_let_init(const Expr *lt, const Expr *a) {
+    if (!lt || !a || a->kind != EX_VAR || !a->as.var.binding) return NULL;
+    for (uint32_t k = 0; k < lt->as.let_.n; k++)
+        if (lt->as.let_.bindings[k].binding == a->as.var.binding)
+            return lt->as.let_.bindings[k].init;
+    return NULL;
+}
+
+static bool ng_open_ctor_tree(const Expr *c, const Expr *lt, int depth) {
+    if (!c || c->kind != EX_CALL || depth > 8) return false;
+    if (!call_type_has_named_tyvar(&c->type)) return false;
+    if (w2_arg_is_free_poly_call(c)) return true;
+    if (!c->as.call_.ctor || c->as.call_.fn_expr) return false;
+    bool any = false;
+    for (uint32_t i = 0; i < c->as.call_.n_args; i++) {
+        const Expr *a = c->as.call_.args[i];
+        if (!a || !call_type_has_named_tyvar(&a->type)) continue;
+        const Expr *hi = ng_tree_let_init(lt, a);
+        if (!ng_open_ctor_tree(hi ? hi : a, lt, depth + 1)) return false;
+        any = true;
+    }
+    return any;
+}
+
+/* The initializer of a local, when it is such a tree: its `let_init`, or the
+ * call a hoisting `let` wraps (`*lt` set to the `let`). */
+static Expr *ng_local_tree(const Binding *vb, const Expr **lt) {
+    *lt = NULL;
+    if (vb->let_init) return vb->let_init;
+    if (vb->let_init_wrapped && vb->let_init_wrapped->kind == EX_LET) {
+        *lt = vb->let_init_wrapped;
+        return vb->let_init_wrapped->as.let_.body;
+    }
+    return NULL;
+}
+
+/* The substitution `b` applied over `t`'s named variables. */
+static Type ng_subst_bindings(Elab *e, const Type *t, const CallTypeBinding *b,
+                              uint8_t n) {
+    if (!t) return TYPE_UNKNOWN;
+    if (t->kind == TY_TYVAR && t->as.tyvar_.name) {
+        for (uint8_t i = 0; i < n; i++)
+            if (b[i].name && strcmp(b[i].name, t->as.tyvar_.name) == 0)
+                return b[i].type;
+        return *t;
+    }
+    if (t->kind == TY_APP) {
+        Type out = *t;
+        Type *fn  = (Type *)arena_alloc(e->arena, sizeof(Type));
+        Type *arg = (Type *)arena_alloc(e->arena, sizeof(Type));
+        *fn  = ng_subst_bindings(e, t->as.app.fn, b, n);
+        *arg = ng_subst_bindings(e, t->as.app.arg, b, n);
+        out.as.app.fn  = fn;
+        out.as.app.arg = arg;
+        return out;
+    }
+    return *t;
+}
+
+/* Ground the tree `c` (ng_open_ctor_tree) under the substitution `b`: each
+ * node takes its substituted type, and each leaf generic call records its
+ * own variables' grounding as its `abi_bindings`, as W2 does.  A hoisted
+ * temp of `lt` is grounded through its initializer, and takes its type. */
+static bool call_collect_type_bindings(const Type *expected, Type actual,
+                                       CallTypeBinding *bindings, uint8_t *n_bindings);
+static void ng_ground_ctor_tree(Elab *e, Expr *c, const Expr *lt,
+                                const CallTypeBinding *b, uint8_t n, int depth) {
+    if (!c || c->kind != EX_CALL || depth > 8) return;
+    Type nt = ng_subst_bindings(e, &c->type, b, n);
+    if (w2_arg_is_free_poly_call(c)) {
+        CallTypeBinding scratch[16];
+        uint8_t m = 0;
+        if (!c->as.call_.abi_bindings &&
+            call_collect_type_bindings(&c->type, nt, scratch, &m) && m > 0) {
+            AbiTypeBinding *saved =
+                (AbiTypeBinding *)arena_alloc(e->arena, m * sizeof(AbiTypeBinding));
+            for (uint8_t bi = 0; bi < m; bi++) saved[bi] = scratch[bi];
+            c->as.call_.abi_bindings   = saved;
+            c->as.call_.n_abi_bindings = m;
+        }
+    } else {
+        for (uint32_t i = 0; i < c->as.call_.n_args; i++) {
+            Expr *a = c->as.call_.args[i];
+            if (!a || !call_type_has_named_tyvar(&a->type)) continue;
+            Expr *hi = ng_tree_let_init(lt, a);
+            if (hi) {
+                ng_ground_ctor_tree(e, hi, lt, b, n, depth + 1);
+                Binding *tb = a->as.var.binding;
+                Type at = hi->type;
+                at.copy_kind = tb->type.copy_kind;
+                at.substruct = tb->type.substruct;
+                tb->type = at;
+                at.copy_kind = a->type.copy_kind;
+                at.substruct = a->type.substruct;
+                a->type = at;
+            } else {
+                ng_ground_ctor_tree(e, a, lt, b, n, depth + 1);
+            }
+        }
+    }
+    nt.copy_kind = c->type.copy_kind;
+    nt.substruct = c->type.substruct;
+    c->type = nt;
+}
+
 static Binding *ng_open_poly_local(const Elab *e, const Expr *arg) {
     if (!arg || arg->kind != EX_VAR) return NULL;
     Binding *vb = arg->as.var.binding;
-    if (!vb || vb->is_global || vb->is_param || !vb->let_init) return NULL;
+    if (!vb || vb->is_global || vb->is_param) return NULL;
+    const Expr *lt;
+    const Expr *li = ng_local_tree(vb, &lt);
+    if (!li) return NULL;
     if (vb->type.kind != TY_APP || arg->type.kind != TY_APP ||
         !call_type_has_named_tyvar(&vb->type) ||
         ng_type_names_rigid_sig_tyvar(e, &vb->type) ||
-        !w2_arg_is_free_poly_call(vb->let_init))
+        !ng_open_ctor_tree(li, lt, 0))
         return NULL;
     return vb;
 }
@@ -2045,29 +2162,34 @@ static Binding *ng_open_poly_local(const Elab *e, const Expr *arg) {
  * call records the substitution as its `abi_bindings`, as W2 does) take
  * `to`.  False, changing nothing, when `vb` is not such a local or its type
  * does not bind against `to`. */
-static bool call_collect_type_bindings(const Type *expected, Type actual,
-                                       CallTypeBinding *bindings, uint8_t *n_bindings);
 bool elab_ground_open_poly_local(Elab *e, Binding *vb, const Type *to) {
-    if (!vb || vb->is_global || vb->is_param || !vb->let_init || !to) return false;
+    if (!vb || vb->is_global || vb->is_param || !to) return false;
+    const Expr *lt;
+    Expr *li = ng_local_tree(vb, &lt);
+    if (!li) return false;
     if (vb->type.kind != TY_APP || to->kind != TY_APP ||
         !call_type_has_named_tyvar(&vb->type) || call_type_has_named_tyvar(to) ||
         ng_type_names_rigid_sig_tyvar(e, &vb->type) ||
-        !w2_arg_is_free_poly_call(vb->let_init))
+        !ng_open_ctor_tree(li, lt, 0))
         return false;
-    Expr *li = vb->let_init;
     CallTypeBinding scratch[16];
     uint8_t n = 0;
     if (!call_collect_type_bindings(&vb->type, *to, scratch, &n)) return false;
-    if (n > 0 && !li->as.call_.abi_bindings) {
+    Type inst = *to;
+    inst.copy_kind = vb->type.copy_kind;
+    inst.substruct = vb->type.substruct;
+    if (lt || !w2_arg_is_free_poly_call(li)) {
+        /* A constructor tree: ground each node, the leaves' bindings
+         * recorded on the leaves. */
+        ng_ground_ctor_tree(e, li, lt, scratch, n, 0);
+        if (lt) vb->let_init_wrapped->type = inst;
+    } else if (n > 0 && !li->as.call_.abi_bindings) {
         AbiTypeBinding *saved =
             (AbiTypeBinding *)arena_alloc(e->arena, n * sizeof(AbiTypeBinding));
         for (uint8_t bi = 0; bi < n; bi++) saved[bi] = scratch[bi];
         li->as.call_.abi_bindings   = saved;
         li->as.call_.n_abi_bindings = n;
     }
-    Type inst = *to;
-    inst.copy_kind = vb->type.copy_kind;
-    inst.substruct = vb->type.substruct;
     vb->type = inst;
     li->type = inst;
     return true;
@@ -12063,23 +12185,9 @@ static Expr *elab_call_fn_inner(Elab *e, const Form *call, Binding *fn_binding) 
                     Binding *vb = ng_open_poly_local(e, args[i]);
                     Type inst = call_instantiate_type(e, expected_full,
                                                       type_bindings, n_type_bindings);
-                    CallTypeBinding lscratch[16];
-                    uint8_t ln = 0;
                     if (inst.kind == TY_APP && !call_type_has_named_tyvar(&inst) &&
-                        call_collect_type_bindings(&vb->type, inst, lscratch, &ln)) {
-                        Expr *li = vb->let_init;
-                        if (ln > 0 && !li->as.call_.abi_bindings) {
-                            AbiTypeBinding *saved = (AbiTypeBinding *)arena_alloc(
-                                e->arena, ln * sizeof(AbiTypeBinding));
-                            for (uint8_t bi = 0; bi < ln; bi++) saved[bi] = lscratch[bi];
-                            li->as.call_.abi_bindings   = saved;
-                            li->as.call_.n_abi_bindings = ln;
-                        }
-                        inst.copy_kind = vb->type.copy_kind;
-                        inst.substruct = vb->type.substruct;
-                        vb->type = inst;
-                        li->type = inst;
-                        args[i]->type = inst;
+                        elab_ground_open_poly_local(e, vb, &inst)) {
+                        args[i]->type = vb->type;
                         arg_ok = true;
                     }
                 }
