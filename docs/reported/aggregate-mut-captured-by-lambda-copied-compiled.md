@@ -60,6 +60,31 @@ out of the `let`, a lambda that replaces the struct holding it while it
 runs, a `defer`, a perform, a generator, a sum). What still copies is an
 `rc` or `ref`, and a struct or sum holding one (the repro's third `let`).
 
+Narrowed 2026-12-10 (again): **an rc now moves into the cell** (direction
+1, for rc). The generic `TurMutCell` holds it after all: the cell
+constructor takes the local's count over (`own_carry_for_arg`, as `some`
+does) and the local is marked moved, so its own scope-exit release does not
+run. The cell owns that count from then on:
+
+- its `set!` releases the rc it replaces (`emit_set_field_stmt` and the
+  interpreter's `turi_set_field_release_old`, keyed on the written value's
+  type, since the generic field is `A`), and a borrowed source -- a field
+  read, a global, a borrow -- is cloned;
+- every free of the cell releases the last (`emit_mut_cell_box_free`: the
+  `let`'s free on each exit, a lambda env that owns the cell, the share
+  glue), and the interpreter releases it where the `let` frees it
+  (`emit_let_rc_cell_released`, shared by both engines, in
+  `drop_glue_exits.h`; such a `let` takes the interpreter's non-tail path);
+- a read of the cell that its `let` hands out as its result takes a count
+  of its own (`elab_rc_cell_tail_clone`).
+
+The repro's third `let` prints `2` on every engine. Pinned leak-checked by
+`tests/fixtures/mut-rc-captured-by-lambda`, and under a `handle` by
+`mut-rc-captured-by-lambda-effects` (the CPS backend frees no `^mut` cell:
+[cps-mut-cell-never-freed](cps-mut-cell-never-freed.md)). **Still copying:**
+a `ref`, and a struct or sum holding an rc or a ref (`cell_plain_data_type`
+refuses those fields).
+
 ## Repro
 
 ```turmeric
@@ -77,7 +102,8 @@ runs, a `defer`, a perform, a generator, a sum). What still copies is an
   0)
 ```
 
-`tur run` prints `11 11 1`; `tur --interpret` prints `12 12 2`.
+As filed, `tur run` printed `11 11 1` and `tur --interpret` `12 12 2`; all
+three lines now print the interpreter's answer.
 Flag-independent. A generator that `set!`s such a local is refused instead
 (`errors/gen-set-captured-mut-closure-struct`), since a gen's copy would make
 the assignment reach nothing.

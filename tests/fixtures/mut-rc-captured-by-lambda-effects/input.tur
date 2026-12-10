@@ -1,0 +1,39 @@
+;; aggregate-mut-captured-by-lambda-copied-compiled: a captured `^mut` rc in
+;; the shared cell, under a `handle` (this `main` goes through the CPS
+;; backend): a set! from a local moves it in, the cell's value lent to a
+;; ^borrow parameter and to a by-value one, read into a `let` (which clones
+;; it), replaced in a loop, and set! after a perform.  Not leak-checked: the
+;; CPS backend never frees a `^mut` cell (cps-mut-cell-never-freed).
+(defeffect Ask [] : int)
+(defn own-it [x : rc<int>] : int (+ (deref x) (rc/strong-count x)))
+(defn peek-it [^borrow x : rc<int>] : int (deref x))
+
+(defn performing [] : int
+  (let [^mut r (rc/of 1) f (fn [] : int (deref r))]
+    (let [v (perform (Ask))]
+      (set! r (rc/of v))
+      (f))))
+
+(defn main [] : int
+  ;; set! from another local, moved in
+  (let [^mut r (rc/of 1) f (fn [] : int (deref r))]
+    (let [s (rc/of 9)]
+      (set! r s))
+    (println (f)))
+  ;; the cell's value lent and given
+  (let [^mut r (rc/of 4) f (fn [] : int (deref r))]
+    (println (peek-it r))
+    (println (own-it r))
+    (println (rc/strong-count r))
+    (let [y r] (println (rc/strong-count y)))
+    (println (rc/strong-count r))
+    (println (f)))
+  ;; a loop
+  (let [^mut r (rc/of 0) f (fn [] : int (deref r)) ^mut i 0]
+    (while (< i 5)
+      (set! r (rc/of (+ (f) i)))
+      (set! i (+ i 1)))
+    (println (f)))
+  ;; a performing function
+  (println (handle (performing) (Ask [] k) (resume k 33)))
+  0)

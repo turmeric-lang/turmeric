@@ -378,6 +378,13 @@ void emit_set_field_stmt(EmitCtx *ctx, Buf *body, const Expr *e) {
          * Guarded by `if (lhs)` so a NULL sentinel (e.g. the construction-time
          * placeholder) is a no-op. */
         TypeKind afk = ctor->fields[fi].kind;
+        /* aggregate-mut-captured-by-lambda-copied-compiled: a captured `^mut`
+         * rc lives in a TurMutCell, whose `A` field is the carrier in the
+         * generic def; the cell owns one count, so its own write releases
+         * the rc it replaces, as an rc field's store does. */
+        if (e->as.set_field_.mut_cell_write && e->as.set_field_.value &&
+            emit_resolve_type(ctx, e->as.set_field_.value->type).kind == TY_RC)
+            afk = TY_RC;
         bool releases_old = (afk == TY_RC || afk == TY_WEAK ||
                              afk == TY_REF || afk == TY_LREF);
         /* set-bang-rc-release: spill the incoming value before releasing the old
@@ -389,6 +396,10 @@ void emit_set_field_stmt(EmitCtx *ctx, Buf *body, const Expr *e) {
             const CtorField *cf = &ctor->fields[fi];
             const char *fcn = cf->full_type ? type_c_name(*cf->full_type)
                                             : type_c_name(emit_type_from_kind(afk));
+            /* A cell's rc: the monomorph's field is the rc pointer, whatever
+             * the generic field's type says. */
+            if (afk == TY_RC && ctor->fields[fi].kind != TY_RC)
+                fcn = "RcControlBlock *";
             char *vtmp = fresh_tmp(ctx);
             indent_buf(body, ctx->indent);
             buf_printf(body, "%s %s = (%s)(%s);\n", fcn, vtmp, fcn, vv);

@@ -8,6 +8,7 @@
 #include "mono_specs.h" /* VBM3: van Laarhoven lens dispatch redirect */
 #include "stack_guard.h" /* emit-depth-guard-loses-race-with-asan-stack */
 #include "async_payload.h" /* await-of-spawn-returning-option-segfaults */
+#include "drop_glue_exits.h" /* emit_let_rc_cell_released, shared with turi */
 
 /* elab_owned.c: the descriptor a persistent Map's container value is freed
  * by (owned-containers-plan P7 N). */
@@ -3592,6 +3593,18 @@ static bool mut_cell_escapes(const Expr *x, const Binding *cell, int depth) {
             return mut_cell_escapes(x->as.reinterpret_.expr, cell, depth + 1);
         case EX_ASCRIBE:
             return mut_cell_escapes(x->as.ascribe_.inner, cell, depth + 1);
+        /* A dereference, a count, or a clone (which takes a count of its own)
+         * of the cell's value lets nothing of the cell out. */
+        case EX_DEREF:
+            return mut_cell_escapes(x->as.deref_.expr, cell, depth + 1);
+        case EX_RC_COUNT:
+            return mut_cell_escapes(x->as.rc_count_.expr, cell, depth + 1);
+        case EX_RC_CLONE:
+            return mut_cell_escapes(x->as.rc_clone_.expr, cell, depth + 1);
+        case EX_RC_DROP:
+            return mut_cell_escapes(x->as.rc_drop_.expr, cell, depth + 1);
+        case EX_RC_OF:
+            return mut_cell_escapes(x->as.rc_of_.expr, cell, depth + 1);
         case EX_GET_FIELD:
             if (mut_cell_is_receiver(x->as.get_field_.struct_expr, cell)) return false;
             return mut_cell_escapes(x->as.get_field_.struct_expr, cell, depth + 1);
@@ -3712,6 +3725,19 @@ static bool let_binding_mut_cell_freeable(EmitCtx *ctx, const Expr *e, uint32_t 
         if (mut_cell_escapes(e->as.let_.bindings[j].init, b, 0)) return false;
     }
     return !mut_cell_escapes(e->as.let_.body, b, 0);
+}
+
+bool emit_let_rc_cell_released(const Expr *let, uint32_t idx) {
+    if (!let || let->kind != EX_LET || idx >= let->as.let_.n) return false;
+    const Binding *b = let->as.let_.bindings[idx].binding;
+    if (!b || !b->is_mut_cell) return false;
+    AdtDef *def = NULL;
+    Type args[16];
+    uint8_t n = 0;
+    Type t = b->type;
+    if (!type_extract_adt_app(&t, &def, args, &n) || n != 1 || args[0].kind != TY_RC)
+        return false;
+    return let_binding_mut_cell_freeable(NULL, let, idx);
 }
 
 /* catch-unwind-thunk-closure-leak (Part 2): decide whether let-binding `idx`
@@ -27514,12 +27540,18 @@ char *emit_mut_cell_box_free(EmitCtx *ctx, const Binding *cb, const char *x) {
     const CtorDef *c = def->ctors[0];
     Type fres = substitute_adt_app_type_owned(c->fields[0].full_type, def, args);
     bool wide = adt_field_is_wide_box(def, &fres);
+    /* An rc cell owns one count of the value it holds last. */
+    bool rc = fres.kind == TY_RC;
     free_struct_app_type(fres);
-    if (!wide) return NULL;
+    if (!wide && !rc) return NULL;
     const char *cn = type_c_name(ct);
     if (!cn || !strchr(cn, '*')) return NULL;
     char *mp = adt_field_member_path(def, c, 0);
     Buf b; buf_init(&b);
+    if (rc)
+        buf_printf(&b, "((%s) && ((%s)(intptr_t)(%s))->%s ? (rc_strong_decrement((RcControlBlock *)(intptr_t)(((%s)(intptr_t)(%s))->%s)), rc_free_queue_drain()) : (void)0)",
+                   x, cn, x, mp, cn, x, mp);
+    else
     buf_printf(&b, "((%s) ? free((void *)(intptr_t)(((%s)(intptr_t)(%s))->%s)) : (void)0)",
                x, cn, x, mp);
     buf_putc(&b, '\0');

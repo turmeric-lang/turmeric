@@ -2176,7 +2176,47 @@ static void turi_set_field_release_old(const Expr *e, TuriStruct *s) {
     if (!c || fi >= c->n_fields || fi >= s->n_fields) return;
     TypeKind k = c->fields[fi].full_type ? c->fields[fi].full_type->kind
                                          : c->fields[fi].kind;
+    /* aggregate-mut-captured-by-lambda-copied-compiled: a captured `^mut`
+     * rc's cell field is the generic `A`; the cell owns one count, and its
+     * write releases the rc it replaces, as the compiled write does. */
+    if (k != TY_RC && e->as.set_field_.mut_cell_write && e->as.set_field_.value &&
+        e->as.set_field_.value->type.kind == TY_RC)
+        k = TY_RC;
     if (k == TY_RC) turi_rc_drop_value(s->fields[fi]);
+}
+
+/* Does the `let` free a `^mut` rc cell when it ends?  Then it needs its
+ * exit (DK_LET_BODY) even in tail position. */
+static bool turi_let_has_rc_cell(const Expr *let) {
+    if (!let || let->kind != EX_LET) return false;
+    for (uint32_t i = 0; i < let->as.let_.n; i++)
+        if (let->as.let_.bindings[i].binding &&
+            let->as.let_.bindings[i].binding->is_mut_cell &&
+            emit_let_rc_cell_released(let, i))
+            return true;
+    return false;
+}
+
+/* aggregate-mut-captured-by-lambda-copied-compiled: the `let` `let` ends
+ * normally; release the last rc of each `^mut` rc cell it frees, where the
+ * compiled cell free releases it (emit_let_rc_cell_released). */
+static void turi_let_release_rc_cells(const Expr *let, EvalFrame *nf) {
+    if (!let || let->kind != EX_LET || !nf) return;
+    for (uint32_t i = 0; i < let->as.let_.n; i++) {
+        const Binding *b = let->as.let_.bindings[i].binding;
+        if (!b || !b->is_mut_cell || !b->name) continue;
+        if (!emit_let_rc_cell_released(let, i)) continue;
+        for (EvalBinding *eb = nf->bindings; eb; eb = eb->next) {
+            if (!frame_name_eq(eb->name, b->name->name)) continue;
+            TuriValue cv = eb->value;
+            if (cv.tag == TURI_REF && cv.as_ref) cv = *(TuriValue *)cv.as_ref;
+            if (cv.tag == TURI_STRUCT && cv.as_struct && cv.as_struct->n_fields >= 1) {
+                turi_rc_drop_value(cv.as_struct->fields[0]);
+                cv.as_struct->fields[0] = turi_nil();
+            }
+            break;
+        }
+    }
 }
 
 /* CONV-S1: true when a TURI_STRUCT value should be observed as a "struct" at the
@@ -11418,7 +11458,7 @@ static TuriValue eval_drive_ex(TuriEnv *env, EvalFrame *frame, const Expr *e,
                                              .frame = nf, .tail = tail }));
                     control = control->as.let_.bindings[0].init;
                     cf = nf; tail = false;   /* binding inits are non-tail */
-                } else if (tail) {
+                } else if (tail && !turi_let_has_rc_cell(control)) {
                     /* F1: tail let body -- descend directly (leak nf), no separate
                      * defer scope.  Body defers fire at function exit via the
                      * enclosing DK_CALL_RET (matching the retired eval_body_tco's
@@ -12846,7 +12886,7 @@ static TuriValue eval_drive_ex(TuriEnv *env, EvalFrame *frame, const Expr *e,
                 if (top->index < n) {
                     control = le->as.let_.bindings[top->index].init;
                     cf = nf; tail = false; descending = true;  /* inits are non-tail */
-                } else if (top->tail) {
+                } else if (top->tail && !turi_let_has_rc_cell(top->expr)) {
                     /* F1: tail let body -- pop DK_LET_BIND and descend the body
                      * directly (leak nf); body defers fire at function exit
                      * (matches the retired eval_body_tco).  Exposes the enclosing
@@ -12871,8 +12911,10 @@ static TuriValue eval_drive_ex(TuriEnv *env, EvalFrame *frame, const Expr *e,
                  * abort/panic leave them for the enclosing DK_CALL_RET (which
                  * fires the leaked-scope chain by-scope), matching the recursive
                  * EX_LET. */
-                if (!env_signaled(env))
+                if (!env_signaled(env)) {
                     fire_defers_to_mark(env, (DeferItem *)top->aux, NULL);
+                    if (!env_signaled(env)) turi_let_release_rc_cells(top->expr, nf);
+                }
                 eval_frame_free(nf);
                 len--;  /* pop; propagate cur (body value or signal) */
                 break;

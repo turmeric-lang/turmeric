@@ -39,6 +39,13 @@ bool drop_glue_handed_by_return(const struct Expr *d, const struct Expr *ret);
 /* caught-panic-skips-scope-exit-drops: may the drop `d` of the EX_DO
  * `do_expr` (one of its trailing drop-glue items) run on the panic exit of a
  * call in the body?  Only when its binding is owned at every such call. */
+/* aggregate-mut-captured-by-lambda-copied-compiled: does binding `idx` of the
+ * EX_LET `let` hold a `^mut` cell of an rc that the `let` itself frees when it
+ * ends (no lambda env or share glue owns it, nothing lets it out)?  Its last
+ * rc is released there: by the emitted cell free (emit_mut_cell_box_free),
+ * and by the interpreter at the same exit.  Defined in emit_expr.c. */
+bool emit_let_rc_cell_released(const struct Expr *let, uint32_t idx);
+
 bool drop_glue_runs_on_panic(const struct Expr *do_expr, const struct Expr *d);
 
 #endif

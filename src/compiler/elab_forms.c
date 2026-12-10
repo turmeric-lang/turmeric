@@ -4122,9 +4122,10 @@ static Expr *let_bridge_sig_tyvar_result(Elab *e, Expr *init) {
  * or the body -- and whose type is a scalar (numbers, bool, cstr, sym) or an
  * `any`.  The scan is syntactic and over-approximates (a shadowing binding
  * inside the lambda still counts), which only costs a cell.  A lambda a MACRO
- * introduces is not seen, and keeps the copying behaviour; so do aggregate,
- * pointer, rc and linear types, whose scope-exit ownership a cell would have
- * to take over. */
+ * introduces is not seen, and keeps the copying behaviour; so do pointer,
+ * ref and linear types (and aggregates cell_elem_type_ok refuses), whose
+ * scope-exit ownership a cell would have to take over.  An rc's it does take
+ * over: the cell owns the local's count (elab_let_mut_to_cell). */
 static bool cell_form_is_listy(const Form *f) {
     return f && (f->tag == F_LIST || f->tag == F_VEC || f->tag == F_MAP ||
                  f->tag == F_SET || f->tag == F_MAP_LITERAL ||
@@ -4286,8 +4287,64 @@ static bool cell_elem_type_ok(Type t) {
              * an env yet.  A leak, never a free of a closure the lambda may
              * still call. */
             return true;
+        case TY_RC:
+            return true;
         default:
             return false;
+    }
+}
+
+/* aggregate-mut-captured-by-lambda-copied-compiled: does the `^mut` cell
+ * binding `cb` hold an rc?  The cell owns one count of it. */
+static bool elab_mut_cell_holds_rc(const Binding *cb) {
+    AdtDef *def = NULL;
+    Type args[16];
+    uint8_t n = 0;
+    Type t = cb->type;
+    return type_extract_adt_app(&t, &def, args, &n) && n == 1 &&
+           args[0].kind == TY_RC;
+}
+
+/* A read of an rc cell's value that the cell's own `let` hands out as its
+ * result: the cell releases its count when the `let` ends, so the result
+ * takes one of its own.  Walks the value tails. */
+static void elab_rc_cell_tail_clone(Elab *e, Expr **slot, const Binding *cb, int d) {
+    Expr *x = slot ? *slot : NULL;
+    if (!x || d > 64) return;
+    switch (x->kind) {
+        case EX_ASCRIBE:
+            elab_rc_cell_tail_clone(e, &x->as.ascribe_.inner, cb, d + 1);
+            return;
+        case EX_DO:
+            if (x->as.do_.n)
+                elab_rc_cell_tail_clone(e, &x->as.do_.items[x->as.do_.n - 1], cb, d + 1);
+            return;
+        case EX_IF:
+            elab_rc_cell_tail_clone(e, &x->as.if_.then_, cb, d + 1);
+            elab_rc_cell_tail_clone(e, &x->as.if_.else_or_null, cb, d + 1);
+            return;
+        case EX_LET:
+        case EX_LETREC:
+            elab_rc_cell_tail_clone(e, &x->as.let_.body, cb, d + 1);
+            return;
+        case EX_MATCH:
+            for (uint32_t i = 0; i < x->as.match_.n_arms; i++)
+                elab_rc_cell_tail_clone(e, &x->as.match_.arms[i].body, cb, d + 1);
+            return;
+        case EX_GET_FIELD: {
+            const Expr *r = x->as.get_field_.struct_expr;
+            while (r && r->kind == EX_ASCRIBE) r = r->as.ascribe_.inner;
+            if (x->type.kind == TY_RC && r && r->kind == EX_VAR &&
+                r->as.var.binding == cb) {
+                Expr *clone = expr_new(e->arena, EX_RC_CLONE, x->type, x->span);
+                clone->as.rc_clone_.expr = x;
+                clone->as.rc_clone_.elide = false;
+                *slot = clone;
+            }
+            return;
+        }
+        default:
+            return;
     }
 }
 
@@ -4319,6 +4376,11 @@ static bool elab_let_mut_to_cell(Elab *e, Scope *inner, LetBinding **binds,
     items[1] = form_sym(e->arena, name_span, name);
     Expr *cell_init = elab_form(e, form_list(e->arena, name_span, items, 2));
     if (!cell_init) { *ok = false; return false; }
+    /* An rc local's count moves into the cell (the cell constructor takes it
+     * over, own_carry_for_arg), so the local's own scope-exit release must
+     * not run: the cell's set! releases what it replaces, its free the last
+     * (emit_mut_cell_box_free). */
+    if (b->type.kind == TY_RC) (void)binding_mark_moved(b, name_span);
     b->is_mut = false;
     Binding *cb = binding_new(e, hidden_sym, cell_init->type, false, false, name_span);
     cb->is_mut_cell = true;
@@ -5735,7 +5797,8 @@ Expr *elab_let(Elab *e, const Form *call) {
         if (is_mut && !is_persistent && !is_linear_ann && !is_unique_ann &&
             !is_affine_ann && !is_relevant_ann && !is_fat_ann &&
             !b->is_linear && !b->is_global &&
-            (!b->is_unique || cell_plain_data_unique(b->type)) &&
+            (!b->is_unique || cell_plain_data_unique(b->type) ||
+             b->type.kind == TY_RC) &&
             cell_elem_type_ok(b->type)) {
             bool captured = false;
             for (uint32_t bi = i; !captured && bi < bindings_form->as.list.len; bi++)
@@ -6729,6 +6792,10 @@ Expr *elab_let(Elab *e, const Form *call) {
     out->as.let_.bindings = bcopy;
     out->as.let_.n = n_binds;
     out->as.let_.body = body;
+    for (uint32_t k = 0; k < n_binds; k++)
+        if (bcopy[k].binding && bcopy[k].binding->is_mut_cell &&
+            elab_mut_cell_holds_rc(bcopy[k].binding))
+            elab_rc_cell_tail_clone(e, &out->as.let_.body, bcopy[k].binding, 0);
     any_let_move_drop_to_use(out);
     elab_fnfield_note_moves(e, out);
     /* fn-value-through-if-or-match-loses-its-representation: `(let [g f] g)`
@@ -9165,7 +9232,24 @@ Expr *elab_set(Elab *e, const Form *call) {
         items[2] = call->as.list.items[2];
         Form *fcall = form_list(e->arena, call->span, items, 3);
         Expr *w = elab_set_field(e, fcall, ftarget);
-        if (w && w->kind == EX_SET_FIELD) w->as.set_field_.mut_cell_write = true;
+        if (w && w->kind == EX_SET_FIELD) {
+            w->as.set_field_.mut_cell_write = true;
+            /* An rc cell owns one count, and its write releases the value it
+             * replaces (emit_set_field_stmt), so the new value needs a count
+             * of its own: a read of a field or of a shared view (a global, a
+             * borrow) keeps its count where it is, and is cloned. */
+            Expr *v = w->as.set_field_.value;
+            Expr *inner = v;
+            while (inner && inner->kind == EX_ASCRIBE) inner = inner->as.ascribe_.inner;
+            if (v && b->type.kind == TY_RC && inner &&
+                ((inner->kind == EX_GET_FIELD && inner->type.kind == TY_RC) ||
+                 elab_rc_shared_view_var(inner))) {
+                Expr *clone = expr_new(e->arena, EX_RC_CLONE, v->type, v->span);
+                clone->as.rc_clone_.expr = v;
+                clone->as.rc_clone_.elide = false;
+                w->as.set_field_.value = clone;
+            }
+        }
         return w;
     }
     if (!b) {

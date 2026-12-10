@@ -3384,6 +3384,10 @@ static OwnCarry own_carry_for_arg(const char *fn, uint32_t idx) {
      * inline-C form is the one that shipped, and it leaked a box per call
      * until 2026-08-30, so the language was rejecting the safe spelling and
      * accepting the unsafe one. */
+    /* aggregate-mut-captured-by-lambda-copied-compiled: a captured `^mut`
+     * rc local moves into its shared cell, which owns the count from then on
+     * (the cell's set! releases what it replaces, its free the last). */
+    if (strcmp(fn, "TurMutCell") == 0 && idx == 0) return OWN_CARRY_BORROW;
     if (strcmp(fn, "some") == 0 && idx == 0) return OWN_CARRY_BORROW;
     if (strcmp(fn, "ok")   == 0 && idx == 0) return OWN_CARRY_BORROW;
     if (strcmp(fn, "err")  == 0 && idx == 0) return OWN_CARRY_BORROW;
