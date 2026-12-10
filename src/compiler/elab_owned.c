@@ -29921,6 +29921,54 @@ Expr *elab_bind_closure_sum_struct_temp(Elab *e, Expr *gf) {
     return let;
 }
 
+/* rc-field-of-temp-struct-never-released: is `gf` a read of an `rc` field off
+ * a struct a call (or a constructor written there) returns, whose other
+ * fields are plain values or rc handles?  Its count is the temporary's own
+ * (see below), and nothing else names the temporary, so the read is a
+ * FRESH rc (elab_rc_operand_is_fresh): a reader that releases a fresh
+ * operand releases it.  The temporary's other rc fields keep theirs. */
+bool elab_rc_field_of_owned_temp(const Expr *gf) {
+    const Expr *ps = NULL;
+    /* The control hoist's `(let [__ctlhoist_N (wrap r)] (.h __ctlhoist_N))`
+     * (a unit with an effect -- the interpreter's always has one) is the
+     * same read: the hoisted local is not dropped. */
+    if (gf && elab_let_is_ctl_hoist(gf) && gf->as.let_.n == 1) {
+        const Expr *body = gf->as.let_.body;
+        while (body && body->kind == EX_ASCRIBE) body = body->as.ascribe_.inner;
+        if (!body || body->kind != EX_GET_FIELD) return false;
+        const Expr *sv = body->as.get_field_.struct_expr;
+        while (sv && sv->kind == EX_ASCRIBE) sv = sv->as.ascribe_.inner;
+        if (!sv || sv->kind != EX_VAR ||
+            sv->as.var.binding != gf->as.let_.bindings[0].binding)
+            return false;
+        ps = gf->as.let_.bindings[0].init;
+        gf = body;
+    }
+    if (!gf || gf->kind != EX_GET_FIELD || gf->type.kind != TY_RC) return false;
+    if (!ps) ps = gf->as.get_field_.struct_expr;
+    while (ps && ps->kind == EX_ASCRIBE) ps = ps->as.ascribe_.inner;
+    if (!ps || ps->kind != EX_CALL || ps->as.call_.fn_expr || ps->as.call_.ptr_sig) return false;
+    if (ps->as.call_.ctor) {
+        if (ps->as.call_.n_args == 0) return false;
+    } else {
+        const Binding *fb = ps->as.call_.fn_binding;
+        if (fb && fb->source_binding) fb = fb->source_binding;
+        if (!fb || !fb->source_fn_def || fb->is_extern_c) return false;
+    }
+    const AdtDef *def = gf->as.get_field_.adt_def;
+    const CtorDef *c = gf->as.get_field_.adt_ctor;
+    if (!def || !c || def->n_ctors != 1 || def->is_heap || def->is_opaque ||
+        def->n_type_params > 0 || ps->type.kind != TY_ADT)
+        return false;
+    for (uint32_t j = 0; j < c->n_fields; j++) {
+        const CtorField *cf = &c->fields[j];
+        TypeKind k = cf->full_type ? cf->full_type->kind : cf->kind;
+        if (cf->erased_adt || cf->drop_inner_def) return false;
+        if (k != TY_RC && !ov_cstemp_plain_kind(k)) return false;
+    }
+    return true;
+}
+
 /* rc-field-of-temp-struct-never-released: `(.n (wrap r))` -- a plain field
  * read off a struct a call (or a constructor written there) returns, whose
  * type holds an `rc` field.  Nothing named the temporary, so its rc fields

@@ -2660,6 +2660,7 @@ bool elab_type_is_closure_sum(const Type *t);
 uint32_t elab_binding_mention_count(const Expr *x, const Binding *b);
 Expr *elab_bind_closure_sum_struct_temp(Elab *e, Expr *gf);
 Expr *elab_bind_rc_struct_temp(Elab *e, Expr *gf);
+bool elab_rc_field_of_owned_temp(const struct Expr *gf);
 bool elab_rc_operand_is_fresh(const Expr *a);
 void elab_rc_release_fresh_operand(Elab *e, Expr *node, Expr **slot);
 Expr *elab_hoist_localowned_scrutinee(Elab *e, Expr *m);   /* elab_forms.c */

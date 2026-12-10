@@ -10202,6 +10202,7 @@ bool elab_rc_operand_is_fresh(const Expr *a) {
     if (!a || a->type.kind != TY_RC) return false;
     if (a->kind == EX_RC_CLONE) return !a->as.rc_clone_.elide;
     if (a->kind == EX_RC_OF) return true;
+    if (a->kind == EX_GET_FIELD || a->kind == EX_LET) return elab_rc_field_of_owned_temp(a);
     if (a->kind == EX_CALL && !a->as.call_.fn_expr && !a->as.call_.ptr_sig &&
         !a->as.call_.ctor) {
         const Binding *fb = a->as.call_.fn_binding;

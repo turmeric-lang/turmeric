@@ -18231,7 +18231,8 @@ Expr *elab_def(Elab *e, const Form *call) {
     if (is_mut && init->type.kind == TY_RC) {
         const Expr *ii = init;
         while (ii && ii->kind == EX_ASCRIBE) ii = ii->as.ascribe_.inner;
-        if (ii && ((ii->kind == EX_GET_FIELD && ii->type.kind == TY_RC) ||
+        if (ii && ((ii->kind == EX_GET_FIELD && ii->type.kind == TY_RC &&
+                    !elab_rc_field_of_owned_temp(ii)) ||
                    elab_rc_shared_view_var(ii))) {
             Expr *cl = expr_new(e->arena, EX_RC_CLONE, init->type, init->span);
             cl->as.rc_clone_.expr = init;

@@ -6251,6 +6251,10 @@ Expr *elab_let(Elab *e, const Form *call) {
             if (!is_rc_managed) continue;
             Expr *fld = elab_rc_field_read_init(binds[k].init);
             if (!fld) continue;
+            /* rc-field-of-temp-struct-never-released: a field of a struct a
+             * call returns is that temporary's own count, which nothing else
+             * releases -- the local takes it over. */
+            if (elab_rc_field_of_owned_temp(fld)) continue;
             /* Skip when the source field is explicitly moved out: the source no
              * longer releases it, so the raw copy is already the sole owner. */
             const Expr *recv = fld->as.get_field_.struct_expr;
@@ -9165,7 +9169,8 @@ static Expr *elab_set_field(Elab *e, const Form *call, Form *target) {
         Expr *inner = value;
         while (inner && inner->kind == EX_ASCRIBE)
             inner = inner->as.ascribe_.inner;
-        if (inner && ((inner->kind == EX_GET_FIELD && inner->type.kind == TY_RC) ||
+        if (inner && ((inner->kind == EX_GET_FIELD && inner->type.kind == TY_RC &&
+                       !elab_rc_field_of_owned_temp(inner)) ||
                       rc_view_value)) {
             Expr *clone = expr_new(e->arena, EX_RC_CLONE, value->type, value->span);
             clone->as.rc_clone_.expr = value;
@@ -9242,7 +9247,8 @@ Expr *elab_set(Elab *e, const Form *call) {
             Expr *inner = v;
             while (inner && inner->kind == EX_ASCRIBE) inner = inner->as.ascribe_.inner;
             if (v && b->type.kind == TY_RC && inner &&
-                ((inner->kind == EX_GET_FIELD && inner->type.kind == TY_RC) ||
+                ((inner->kind == EX_GET_FIELD && inner->type.kind == TY_RC &&
+                  !elab_rc_field_of_owned_temp(inner)) ||
                  elab_rc_shared_view_var(inner))) {
                 Expr *clone = expr_new(e->arena, EX_RC_CLONE, v->type, v->span);
                 clone->as.rc_clone_.expr = v;

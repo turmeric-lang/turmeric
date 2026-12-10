@@ -1,5 +1,10 @@
 # An `rc` field read off a struct a call returns is never released
 
+> Status: narrowed 2026-12-10. What is left: the OTHER rc fields of a
+> temporary whose rc field is read, `(.p (two r))` on a struct with two rc
+> fields, and a temporary with a field that is neither a plain value nor an
+> rc handle.
+
 **Severity: low (leak, one count per call).** Never a use-after-free: the
 count is kept, not released. Flag-independent, compiled path. Filed
 2026-12-05 while fixing
@@ -38,6 +43,27 @@ returns a global struct or hands back its parameter (fixture
 `rc-field-of-temp-struct-released`). Only a struct whose other fields are plain
 values.
 
+A read of the rc field itself is fixed too (2026-12-10).
+`elab_rc_field_of_owned_temp` (`src/compiler/elab_owned.c`) calls
+`(.h (wrap r))` -- and the control hoist's `(let [__ctlhoist_N (wrap r)]
+(.h __ctlhoist_N))`, which a unit with an effect makes of it, as the
+interpreter's always is -- a FRESH rc (`elab_rc_operand_is_fresh`): the
+temporary's own count, which the read hands out.  So `rc/strong-count` of
+it releases that count after the read, and the clone-on-read of a `let`
+init, a local's or global's `set!`, a field write and a `^mut` cell write is
+skipped for it: they take the count over instead.  Before, `(let [v (.h
+(wrap (rc/clone a)))] ..)` leaked one count compiled (the interpreter did
+not).  Fixture `rc-field-of-temp-struct-rc-read`, both engines.
+
+Still open: the read hands out ONE count, so a temporary with a second rc
+field keeps that one's:
+
+```turmeric
+(defstruct Two [p : rc<Blob> q : rc<Blob>])
+(defn two [x : rc<Blob>] : Two (Two (rc/clone x) x))
+(let [v (.p (two (rc/clone a)))] ..)   ; q's count of a is kept
+```
+
 ## Root cause
 
 A field read off a call's result, `(.n (wrap r))`, never binds the struct, so
@@ -48,9 +74,8 @@ and letting the struct local's drop free the fields the callee built fresh
 
 ## Fix directions
 
-- For a read of the rc field itself, the value is the struct's own count: hand
-  it out as the read's value (the temporary's other rc fields released, this
-  one not), rather than binding the temporary and treating the read as a view
-  of it, which would release a count the value still needs if it is moved on.
+- For the second rc field: bind the temporary, hand the read field's count
+  out as the value and append a drop of each OTHER rc field -- what the
+  plain-field route does for all of them.
 - A struct with fields other than plain values and rc handles (a closure sum,
   a container) is left to the passes that own those.

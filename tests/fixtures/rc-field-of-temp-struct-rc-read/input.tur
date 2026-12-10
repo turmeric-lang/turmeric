@@ -1,0 +1,43 @@
+;; A read of the rc field ITSELF off a struct a call returns hands out the
+;; temporary's own count: `rc/strong-count` of it releases that count after
+;; the read, and a `let`, a `set!` of a local, a field, a global or a shared
+;; `^mut` cell takes it over instead of cloning it.  Before, each kept one
+;; count of `a` (rc-field-of-temp-struct-never-released).  Both engines, and
+;; the interpreter's control hoist `(let [__ctlhoist_N (wrap ..)] (.h ..))`.
+(defstruct ^move Blob [tag : int])
+(defstruct Hold [h : rc<Blob> n : int])
+(defstruct Box2 [r : rc<Blob>])
+(defeffect Tick [] : int)
+(def ^mut g : rc<Blob> (rc/of (make-struct Blob 1)))
+(def gh : Hold (Hold (rc/of (make-struct Blob 2)) 5))
+(defn wrap [x : rc<Blob>] : Hold (Hold x 3))
+(defn get-gh [] : Hold gh)
+(defn back [h : Hold] : Hold h)
+(defn peek [^borrow x : rc<Blob>] : int (rc/strong-count (.h (Hold x 1))))
+(defn tk [a : rc<Blob>] : int
+  (+ (perform (Tick)) (rc/strong-count (.h (wrap (rc/clone a))))))
+(defn main [] : int
+  (let [a (rc/of (make-struct Blob 9))]
+    (println (rc/strong-count (.h (wrap (rc/clone a)))))           ; 2
+    (println (rc/strong-count (.h (Hold (rc/clone a) 3))))         ; 2
+    (println (rc/strong-count (.h (back (Hold (rc/clone a) 2)))))  ; 2
+    (println (rc/strong-count a))                                  ; 1
+    (let [v (.h (wrap (rc/clone a)))] (println (rc/strong-count v)))  ; 2
+    (println (rc/strong-count a))                                  ; 1
+    (let [^mut m (rc/clone a)]
+      (set! m (.h (wrap (rc/clone a))))
+      (println (rc/strong-count a)))                               ; 2
+    (let [^mut b (Box2 (rc/clone a))]
+      (set! (.r b) (.h (wrap (rc/clone a))))
+      (println (rc/strong-count a)))                               ; 2
+    (set! g (.h (wrap (rc/clone a))))
+    (println (rc/strong-count a))                                  ; 2
+    (set! g (rc/of (make-struct Blob 3)))
+    (println (rc/strong-count a))                                  ; 1
+    (println (peek a))                                             ; 2
+    (println (handle (tk a) (Tick [] k) (resume k 10)))            ; 12
+    (println (rc/strong-count a)))                                 ; 1
+  (println (rc/strong-count (.h (get-gh))))                        ; 2
+  (let [v (.h (get-gh))] (println (rc/strong-count v)))            ; 2
+  (println (rc/strong-count (.h gh)))                              ; 1
+  0)

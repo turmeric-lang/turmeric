@@ -1,0 +1,18 @@
+;; A `^mut` rc local's `set!` releases the value it overwrites in a unit that
+;; declares an effect too.  The CPS marking pass rebuilt every node with its
+;; payload zeroed and copied back only the children, so the `set!` lost its
+;; `release_old` and each assignment kept one count.
+(defstruct ^move Blob [tag : int])
+(defeffect Tick [] : int)
+(defn tk [] : int (+ (perform (Tick)) 1))
+(defn main [] : int
+  (let [a (rc/of (make-struct Blob 9))]
+    (let [^mut m (rc/clone a)
+          ^mut i 0]
+      (while (< i 5)
+        (do (set! m (rc/clone a))
+            (set! i (+ i 1))))
+      (println (rc/strong-count a)))                   ; 2
+    (println (rc/strong-count a))                      ; 1
+    (println (handle (tk) (Tick [] k) (resume k 4))))  ; 5
+  0)
