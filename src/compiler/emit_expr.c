@@ -6584,8 +6584,35 @@ static bool let_binding_vsp_box_freeable(EmitCtx *ctx, const Expr *e,
  * a temp (emit_set_stmt, through the registration below) and the scope frees
  * the last one.  The payload's own glue is not run: a struct of closures in
  * the box leaks them as before rather than guess who else holds them. */
+/* mut-glued-sum-local-set-leaks (residual 1): a stored value whose every
+ * tail is fresh -- `(set! out (match out (Some p) (Some (Pos (.x p) 1)) (None)
+ * (None)))`, an `if` of two constructors -- hands the local a box nothing else
+ * holds just as a bare constructor does.  The tails are walked the way
+ * elab's fresh_sum_walk walks them; a tail that is the old value (`out`) or
+ * any other name is not fresh, and declines the local as before. */
+static bool vsp_value_tails_fresh(EmitCtx *ctx, const Expr *v, int depth) {
+    while (v && v->kind == EX_ASCRIBE) v = v->as.ascribe_.inner;
+    if (!v || depth > 16) return false;
+    switch (v->kind) {
+        case EX_IF:
+            return v->as.if_.else_or_null &&
+                   vsp_value_tails_fresh(ctx, v->as.if_.then_, depth + 1) &&
+                   vsp_value_tails_fresh(ctx, v->as.if_.else_or_null, depth + 1);
+        case EX_MATCH:
+            if (v->as.match_.n_arms == 0) return false;
+            for (uint32_t i = 0; i < v->as.match_.n_arms; i++)
+                if (!vsp_value_tails_fresh(ctx, v->as.match_.arms[i].body, depth + 1))
+                    return false;
+            return true;
+        case EX_DO:
+            return v->as.do_.n > 0 &&
+                   vsp_value_tails_fresh(ctx, v->as.do_.items[v->as.do_.n - 1], depth + 1);
+        default:
+            return emit_init_owns_fresh_sum(ctx, v);
+    }
+}
 static bool vsp_set_value_fresh(const Expr *v, void *ud) {
-    return emit_init_owns_fresh_sum((EmitCtx *)ud, v);
+    return vsp_value_tails_fresh((EmitCtx *)ud, v, 0);
 }
 /* The let body's value when it is the bare `b` (through ascriptions and a
  * `do`'s last item, past owned-container drops trailing it), else NULL: the

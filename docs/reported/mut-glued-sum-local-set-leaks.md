@@ -39,11 +39,13 @@ Fixture `mut-glued-sum-local-set-frees-replaced` (leak-checked).
 
 ## Still leaking
 
-1. A `set!` whose value is not a call -- `(set! out (match out (Some p)
-   (Some (Pos (.x p) 1)) (None) (None)))` -- or is a call that is not fresh,
-   `(set! out (same out))`.  The emit side asks `emit_init_owns_fresh_sum`,
-   which only sees calls; elab's `fresh_sum_walk` sees through `if`/`match`
-   arms.  Fix direction: walk the value's tails as `fresh_sum_walk` does.
+1. A `set!` whose value is a call that is not fresh, `(set! out (same
+   out))`, or has a tail that is not -- `(if c out (Some ...))` keeps the old
+   value on one path.  (**Fixed 2026-12-10:** a value whose every tail is
+   fresh -- `(set! out (match out (Some p) (Some (Pos (.x p) 1)) (None)
+   (None)))`, an `if` or `do` of constructors -- now frees what it replaces:
+   `vsp_value_tails_fresh`, `src/compiler/emit_expr.c`; fixture
+   `mut-glued-sum-set-from-match-frees-replaced`, leak-checked.)
 2. A local any use of which keeps it -- an alias `(let [q out] ...)`, a push
    into a container, a struct field, a capturing lambda: declined whole, as
    before (freeing the replaced box would free the alias).
