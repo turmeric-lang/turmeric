@@ -1,0 +1,21 @@
+;; set-bang-of-local-with-open-type-refused: a `(vec-new)` local, still
+;; `(Vec A)`, stored by `set!` into a binding of a closed type takes the
+;; binding's type, as the constructor written inline in the `set!` does.
+(def ^mut cur : (Vec int) (vec-new))
+(defn refill [n : int] : int
+  (let [v (vec-new)]
+    (set! cur v)
+    (vec-push! cur n)
+    (vec-push! cur (+ n 1))
+    (vec-len cur)))
+(defn main [] : int
+  (vec-push! cur 99)
+  (println (vec-len cur))
+  (println (refill 5))
+  (println (vec-get cur 1))
+  (let [^mut m : (Vec float) (vec-of 1.5)
+        w                    (vec-new)]
+    (set! m w)
+    (vec-push! m 7.1)
+    (println (vec-get m 0)))
+  0)

@@ -1,6 +1,18 @@
 # `set!` refuses a local whose type still has an open type variable
 
 **Severity: low (an expressiveness hole; a refusal, never wrong code).**
+
+**Narrowed 2026-12-10:** the filed repro is fixed. `set!` now grounds a
+value that is a local bound to a return-only generic call
+(`ng_open_poly_local`: `(vec-new)`, `(mutmap-new)`, `(Err x)` with the
+other argument open) at the binding's type, through
+`elab_ground_open_poly_local` (`elab_forms.c`, the `set!` elaborator), as a
+call argument already was; fixture `set-bang-of-open-container-local`.
+**Left:** a local whose open variable comes from an ARGUMENT's open type --
+`(let [v (Some (vec-new))] (set! cur v))` with `cur : (Option (Vec int))`
+-- is still refused without the flag (`(Option (Vec A))`); grounding it
+needs the inner `(vec-new)` retyped too, not just the outer call. Under
+`--enable=owned-containers` the sum place's ascription accepts it.
 Flag-independent, both engines. Found 2026-12-03 while executing
 owned-containers-plan P7 (an optional-container global), when a probe built
 the global's new value in a `let` first.

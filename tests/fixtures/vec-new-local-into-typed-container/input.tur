@@ -1,0 +1,17 @@
+;; vec-new-element-type-not-inferred-from-outer-container: a `let`-bound
+;; `(vec-new)` used only as an ELEMENT of a typed container takes the
+;; element type -- directly, and through `vec-set!`'s macro, which binds
+;; its value in a `let` before the call.
+(defn main [] : int
+  (let [g : (Vec (Vec int)) (vec-new)
+        x                   (vec-new)]
+    (vec-push! g x)
+    (vec-push! (vec-get g 0) 7)
+    (println (vec-len g))
+    (println (vec-get (vec-get g 0) 0)))
+  (let [g : (Vec (Vec int)) (vec-new)]
+    (vec-push! g (vec-of 1 2 3))
+    (vec-set! g 0 (vec-new))
+    (println (vec-len g))
+    (println (vec-len (vec-get g 0))))
+  0)

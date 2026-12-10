@@ -55,3 +55,12 @@ specific to the local appearing inside another type's argument position.
 2. Narrower, for the macro shape: have `vec-set!` ascribe its value binding
    to the Vec's element type (`(:: ~val (tur-vec-elem-of __tur_sv__))`-style),
    which needs a way to name the element type in a macro.
+
+## Resolved (checked 2026-12-10)
+
+Both repros type-check and run (`1`, and `1`/`0` through `vec-set!`) on
+both engines: [open-container-local-passed-before-push](open-container-local-passed-before-push.md)
+grounds an open `(vec-new)` local at the parameter that takes it as a
+value (`ng_open_poly_local` / `elab_ground_open_poly_local` in
+`elab_call.c`), which covers `vec-set!`'s macro-bound `__tur_sx__` too.
+Pinned by `tests/fixtures/vec-new-local-into-typed-container`.

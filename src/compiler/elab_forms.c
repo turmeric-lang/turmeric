@@ -9404,6 +9404,14 @@ Expr *elab_set(Elab *e, const Form *call) {
      * local, as a parameter of concrete type does. */
     if (!type_eq(value->type, b->type))
         (void)elab_ground_open_poly_local(e, b, &value->type);
+    /* set-bang-of-local-with-open-type-refused, the converse: `(set! cur v)`
+     * with `v` a `(vec-new)` local still `(Vec A)` and `cur : (Vec int)`.
+     * The binding grounds the local, as a parameter of concrete type does
+     * an argument (and as the same constructor written inline already is). */
+    if (!type_eq(value->type, b->type) && value->kind == EX_VAR &&
+        value->as.var.binding &&
+        elab_ground_open_poly_local(e, value->as.var.binding, &b->type))
+        value->type = value->as.var.binding->type;
     if (!type_eq(value->type, b->type)) {
         diag_emit(DIAG_ERROR, value->span,
                   "set!: value type %s does not match binding type %s",

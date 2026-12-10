@@ -48,3 +48,19 @@ above.
 3. Either way, the sum place rewrite (`ov_optc_place_rewrite_set`,
    `elab_owned.c`) could avoid widening what `set!` accepts by ascribing only
    an operand whose type is already concrete.
+
+## Fix (2026-12-10)
+
+Direction 2. `::` (`elab_types.c`, beside `elab_ground_free_poly_call`,
+which already did this for the call written inline) now grounds a LOCAL
+bound to a return-only generic call -- `ng_open_poly_local`'s shape, which
+`(Err (Pos 3 5))` is, its `A` named by no argument -- at the ascribed type
+through `elab_ground_open_poly_local`. The local and its constructor are
+then built at `(Result (Vec int) Pos)` and the ascription is a by-value
+copy. Since the local's type is closed, a plain `(set! g loc)` into a
+`(Result (Vec int) Pos)` global is accepted too, with or without the flag.
+Fixture: `ascribed-open-sum-local-grounded` (also a float payload, 7.1).
+
+Seen on the way, not changed: `(let [loc : T (Err ...) r loc] ...)` -- a
+plain alias of a by-value sum whose payload is a boxed struct -- frees
+neither name's box (16 B); the grounded ascription inherits that.

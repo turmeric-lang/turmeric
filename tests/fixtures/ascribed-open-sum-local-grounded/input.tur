@@ -1,0 +1,12 @@
+;; let-generalized-sum-local-ascribed-not-bridged: a local bound to a
+;; constructor whose other type argument is still open, ascribed to the
+;; by-value monomorph, is built at that monomorph.
+(defstruct Pos [x : int y : int])
+(defn main [] : int
+  (let [loc (Err (Pos 3 5))
+        r   (:: loc (Result (Vec int) Pos))]
+    (println (match r (Ok v) (vec-len v) (Err p) (. p y))))
+  (let [o (Ok 7.1)
+        q (:: o (Result float Pos))]
+    (println (match q (Ok f) f (Err p) 0.0)))
+  0)
