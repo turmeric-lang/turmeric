@@ -39,7 +39,21 @@ workaround.
 So it is the `ref<int>` field, not the borrow: a struct of plain fields
 crosses the same signature.
 
-## Root cause (not yet traced to a line)
+## Root cause (traced 2026-12-10)
+
+An `rc<int>` field is refused the same way (`(Hold 1 (rc/of 100))`); a bare
+`ref` local in the same `main` lowers. `straight` is only BODY-TAINT -- it
+shares `Choose` with `main` -- and `main` fails the structural core check
+at its `CT_HANDLE`, whose four gates read (temporary trace, 2026-12-10)
+`slot=1 delim=0 cont=1 caps=1`: the **handled body** `(straight h)` is the
+rejection. `handle_delim_ok` -> `tailcall_args_ok` -> `call_args_ok` asks
+`atom_ok` of `h`, and `slot_ok_t` admits a by-value aggregate only through
+`slot_box_ty`, which refuses one whose drop glue frees something -- a frame
+copy of it could be dropped twice. A `^borrow` parameter never drops it, so
+for this call the copy is a borrowed bundle of words; the gate does not
+know the parameter lends.
+
+## Earlier notes
 
 The CPS backend's admission gates (`fn_sig_ok`, `cap_add`, and the struct
 core walk in `src/compiler/emit_cps_ir.c`) accept a by-value struct whose
