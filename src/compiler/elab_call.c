@@ -10194,6 +10194,46 @@ static Expr *rc_arg_clone(Elab *e, Expr *a) {
     return cl;
 }
 
+/* affine-field-moved-out-twice-accepted: `(.r b)` of a move-only opaque
+ * field takes the value out of `b`, and the move checker has no per-field
+ * state, so `(rel (.r b))` twice consumed one `Res` twice.  The read moves
+ * `b` itself -- a later use of `b`, the same field again included, is the
+ * use-after-move the var-use path already reports -- as reading a field of a
+ * linear aggregate consumes the aggregate.  An argument at a `^borrow`
+ * parameter is a read, not a move, and undoes it
+ * (elab_affine_field_read_unmove).  A global, a `^borrow` or other shared
+ * view is not an owner and is left alone. */
+void elab_affine_field_read_moves(Expr *gf) {
+    if (!gf || gf->kind != EX_GET_FIELD) return;
+    gf->as.get_field_.moved_owner = NULL;
+    const Type *ft = &gf->type;
+    if (ft->kind != TY_ADT || !ft->as.adt_.def || !ft->as.adt_.def->is_opaque ||
+        !type_is_move(*ft))
+        return;
+    const Expr *o = gf->as.get_field_.struct_expr;
+    while (o && o->kind == EX_ASCRIBE) o = o->as.ascribe_.inner;
+    if (!o || o->kind != EX_VAR) return;
+    Binding *b = o->as.var.binding;
+    if (!b || b->is_global || b->is_borrow || b->shared_view || b->is_moved ||
+        b->type.kind != TY_ADT || !type_is_move(b->type))
+        return;
+    gf->as.get_field_.moved_owner = b;
+    gf->as.get_field_.owner_was_moved = b->is_moved;
+    gf->as.get_field_.owner_moved_at = b->moved_at;
+    b->is_moved = true;
+    b->moved_at = gf->span;
+    b->moved_by_field_read = true;
+}
+
+void elab_affine_field_read_unmove(Expr *gf) {
+    if (!gf || gf->kind != EX_GET_FIELD || !gf->as.get_field_.moved_owner) return;
+    Binding *b = gf->as.get_field_.moved_owner;
+    b->is_moved = gf->as.get_field_.owner_was_moved;
+    b->moved_at = gf->as.get_field_.owner_moved_at;
+    b->moved_by_field_read = false;
+    gf->as.get_field_.moved_owner = NULL;
+}
+
 /* rc-count-kept-by-fresh-arg-and-global-set: a value that carries a count of
  * its own and that nothing names -- `(rc/clone r)`, `(rc/of x)`, a call of a
  * Turmeric function returning an rc (its result hands the caller a count). */
@@ -14428,6 +14468,15 @@ static Expr *elab_call_fn_inner(Elab *e, const Form *call, Binding *fn_binding) 
          * single-consumption obligation is preserved for a later consuming op
          * (fs/tmpfile-free, mutex-free, ...).  This is the call-site half of
          * the borrow form -- see docs/archive/history/stdlib-linear-handle-borrows.md. */
+        /* affine-field-moved-out-twice-accepted: a `^borrow` parameter
+         * reads the field, so the read did not move its struct. */
+        if (args[i]->kind == EX_GET_FIELD && args[i]->as.get_field_.moved_owner &&
+            fn_type.kind == TY_FN) {
+            uint32_t fn_borrow_idx = fn_binding->closure_fn_binding ? i + 1 : i;
+            if (fn_borrow_idx < fn_type.as.fn.arity &&
+                FN_ARG_FLAG(fn_type.as.fn, fn_borrow_idx, FA_BORROW))
+                elab_affine_field_read_unmove(args[i]);
+        }
         if (args[i]->kind == EX_VAR && fn_type.kind == TY_FN) {
             uint32_t fn_borrow_idx = fn_binding->closure_fn_binding ? i + 1 : i;
             if (fn_borrow_idx < fn_type.as.fn.arity &&

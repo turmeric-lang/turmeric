@@ -478,6 +478,9 @@ struct Binding {
      * is refused -- while the scope exit still drops it on the paths that
      * kept it (ov_move_handoff). */
     bool          owned_maybe_moved;
+    /* affine-field-moved-out-twice-accepted: the move was a read of a
+     * move-only field, `(rel (.r b))` (elab_affine_field_read_moves). */
+    bool          moved_by_field_read;
     /* owned-containers-plan R2: this local is bound to a borrowed read of a
      * container's owning element (`(let [g (vec-get v 0)] ...)`), so it is
      * not an owner R1 can move into a `^own` slot. */
@@ -2770,6 +2773,12 @@ struct Expr {
                   * adt_def/adt_ctor carry the sole variant and codegen reads
                   * `((tur_adt_X *)v)->as.Ctor._<idx>`. */
                  const struct AdtDef *adt_def; const struct CtorDef *adt_ctor;
+                 /* affine-field-moved-out-twice-accepted: the read of a
+                  * move-only opaque field off a local moved the local
+                  * (moved_owner); a `^borrow` argument undoes that, back to
+                  * owner_was_moved / owner_moved_at. */
+                 struct Binding *moved_owner; bool owner_was_moved;
+                 Span owner_moved_at;
                } get_field_; /* (.field s) - field read */
         /* Phase DS3: (set! (.field s) v) - field write.  receiver_is_rc is true
          * when the receiver expression is rc<ADT> (auto-deref); codegen casts

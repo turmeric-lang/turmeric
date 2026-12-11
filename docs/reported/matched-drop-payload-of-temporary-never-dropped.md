@@ -58,10 +58,10 @@ opaque, under the rc-field auto-drop's guards (not moved, not consumed).
 Both engines, a performing function included (fixture
 `drop-field-of-struct-local-dropped`).
 
-The move checker does not track a field moved OUT of a struct -- `(rel (.r
-b))` is accepted, twice in a row too -- so the drop is skipped whenever the
-field, or the struct itself, is used other than as a `^borrow` argument or a
-read of another field. Those shapes keep the old leak rather than risk a
+A field moved OUT of the struct, `(rel (.r b))`, moves the struct (since
+[affine-field-moved-out-twice-accepted](../archive/affine-field-moved-out-twice-accepted.md)),
+and the drop is skipped whenever the field, or the struct itself, is used
+other than as a `^borrow` argument or a read of another field. Those shapes keep the old leak rather than risk a
 double Drop: a `match` on the struct, a lambda that captures it, and a field
 moved out on one `if` arm only.
 

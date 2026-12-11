@@ -1,0 +1,14 @@
+;; Taking a move-only field out of a struct moves the struct: a second take of
+;; the same field consumed one `Res` twice, with no diagnostic
+;; (affine-field-moved-out-twice-accepted).  A `^borrow` read does not move.
+(defopaque ^affine Res :int)
+(defn mk [k : int] : Res (:: k Res))
+(defn rel [w : Res] : void (:: w int) nil)
+(defn peek [^borrow w : Res] : int (:: w int))
+(defstruct Box1 [r : Res n : int])
+(defn main [] : int
+  (let [b (Box1 (mk 3) 1)]
+    (peek (.r b))
+    (rel (.r b))
+    (rel (.r b)))
+  0)

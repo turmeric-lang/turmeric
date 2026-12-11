@@ -1,8 +1,12 @@
 # An `^affine` field can be moved out of a struct any number of times
 
+> Status: RESOLVED 2026-12-11. Reading a move-only opaque field off an owned
+> local moves the local; a `^borrow` argument undoes it. Fixture
+> `errors/affine-field-moved-out-twice`.
+
 **Severity: medium (a move-only value consumed twice, no diagnostic).**
 Filed 2026-12-11 while fixing
-[matched-drop-payload-of-temporary-never-dropped](matched-drop-payload-of-temporary-never-dropped.md).
+[matched-drop-payload-of-temporary-never-dropped](../reported/matched-drop-payload-of-temporary-never-dropped.md).
 
 ## Repro
 
@@ -40,3 +44,19 @@ Drop (a leak, never a second Drop).
   moved fields.
 - Or refuse moving an affine field out of a struct at all (Rust's rule for a
   type with a Drop impl) and require a destructuring `match`.
+
+## Fix (2026-12-11)
+
+The second direction, in the form the base language already uses for a
+linear aggregate (a field read consumes it): `elab_affine_field_read_moves`
+(`src/compiler/elab_call.c`), called where `(.f b)` is elaborated
+(`elab_typeclasses.c`), marks an owned local `b` moved when `f` is a
+move-only opaque. A later use of `b`, the same field included, is TUR-E0201
+with its own message ("use of 'b' after a move-only field was moved out of
+it", a note at the take). At a `^borrow` parameter the call undoes the move
+(`elab_affine_field_read_unmove`), as it undoes a variable's. Reading the
+struct's OTHER fields after a take is refused too -- stricter than a
+partial move, and the message points at a `match` for that.
+
+A global, a `^borrow` parameter and other shared views are not owners and
+are left alone.  No spice source or fixture tripped the new error.

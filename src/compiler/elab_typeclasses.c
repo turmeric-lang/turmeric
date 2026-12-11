@@ -8276,6 +8276,7 @@ static Expr *elab_method_call_impl(Elab *e, const Form *call) {
                             out->as.get_field_.field_idx = i;
                             out->as.get_field_.adt_def = adt;
                             out->as.get_field_.adt_ctor = ctor;
+                            elab_affine_field_read_moves(out);
                             /* effect-row-lost-through-a-constructor-argument:
                              * bind a control-bearing receiver out of the field
                              * read -- see elab_hoist_control_operands. */
