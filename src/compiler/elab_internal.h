@@ -2635,6 +2635,8 @@ Expr *elab_body_under_scope_drops(Elab *e, Expr *body, Span span);
 bool owned_vec_type(const Type *t);
 bool owned_container_type(const Type *t);
 int64_t elab_owned_value_desc(const Type *t);
+Expr *elab_owned_csarg_drop(Elab *e, const Binding *fb, uint32_t i, Binding *tb,
+                            const Expr *init, Span sp);
 Expr *elab_owned_hoist_fresh_args(Elab *e, Expr *call);
 /* owned-containers-plan P5 (self-tail-call-fresh-container-leaks): mark the
  * fresh container arguments of b's self calls and give their parameters a
@@ -2660,6 +2662,7 @@ Expr *elab_owned_hoist_fresh_scrutinee(Elab *e, Expr *m);
  * `let` of its own, whose drop the emitter decides
  * (let_binding_sum_closure_freeable).  Every build, flag or not. */
 Expr *elab_hoist_closure_sum_scrutinee(Elab *e, Expr *m);
+bool elab_type_is_mixed_csum(const Type *t);
 bool elab_type_is_closure_sum(const Type *t);
 /* How many times `x` names `b`; a lambda capture or an inline-C block counts
  * as two, so 1 is a single plain read (elab_owned.c). */

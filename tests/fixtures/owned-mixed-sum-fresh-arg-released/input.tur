@@ -1,0 +1,25 @@
+;; mixed-container-closure-sum-local-partly-leaks: a fresh sum with a
+;; container on one constructor and a closure on another, handed straight to
+;; a function that only reads it, `(rd (mk -2))`.  It is bound around the
+;; call, so the base drop frees its closure and the owned free its
+;; container.  Before, the closure leaked.  A callee that keeps the
+;; container or the closure (in a global) keeps it.
+(def ^mut gv : (Vec (Vec int)) (vec-new))
+(def ^mut gg : (fn [int] int) (fn [x : int] : int x))
+(defn mk [n : int] : (Result (Vec int) (fn [int] int))
+  (if (> n 0) (ok (vec-of n n)) (err (fn [x : int] : int (+ x n)))))
+(defn rd [r : (Result (Vec int) (fn [int] int))] : int
+  (match r (Ok v) (vec-len v) (Err g) (g 10)))
+(defn keepv [r : (Result (Vec int) (fn [int] int))] : int
+  (match r (Ok v) (do (vec-push! gv v) 0) (Err g) (g 1)))
+(defn keepg [r : (Result (Vec int) (fn [int] int))] : int
+  (match r (Ok v) (vec-len v) (Err g) (do (set! gg g) 0)))
+(defn main [] : int
+  (println (rd (mk -2)))
+  (println (rd (mk 3)))
+  (println (+ 1 (rd (mk -5))))
+  (println (keepv (mk 3)))
+  (println (vec-len (vec-get gv 0)))
+  (println (keepg (mk -4)))
+  (println (gg 100))
+  0)

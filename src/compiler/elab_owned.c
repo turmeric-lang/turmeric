@@ -30334,6 +30334,30 @@ bool elab_type_is_closure_sum(const Type *t) {
     return t && (ov_fsum_elem(t) || ov_bcs_sum(t) || ov_vsp_bcs_sum(t));
 }
 
+/* mixed-container-closure-sum-local-partly-leaks: under owned-containers, a
+ * by-value sum with a closure on one constructor and a container on another,
+ * `(Result (Vec int) (fn [int] int))`.  A local of it has two owners -- the
+ * owned free takes the containers, the base drop of a fresh sum local the
+ * closures (owned-mixed-sum-local-dropped) -- so a fresh argument of it is
+ * bound as a closure sum's is (elab_call_bind_csum_args), and both reach it. */
+bool elab_type_is_mixed_csum(const Type *t) {
+    if (!g_opt_owned_containers || g_interpret_mode || !t || ov_csum_is_node(t)) return false;
+    const AdtDef *def = ov_csum_def(t);
+    if (!def) return false;
+    bool clo = false, cont = false;
+    for (uint32_t ci = 0; ci < def->n_ctors; ci++) {
+        const CtorDef *c = def->ctors[ci];
+        for (uint32_t fi = 0; c && fi < c->n_fields; fi++) {
+            if (c->fields[fi].drop_inner_def) return false;
+            Type ft = ov_csum_field_type(t, c, fi);
+            if (ov_csum_type_closure(&ft)) clo = true;
+            else if (ov_csum_type_container(&ft)) cont = true;
+            free_struct_app_type(ft);
+        }
+    }
+    return clo && cont;
+}
+
 Expr *elab_hoist_closure_sum_scrutinee(Elab *e, Expr *m) {
     if (!m || m->kind != EX_MATCH || g_interpret_mode) return m;
     Expr *sc = m->as.match_.scrutinee;
@@ -31226,6 +31250,30 @@ static Expr *ov_wrap_guard_drop(Elab *e, Binding *ab, Binding *rb, Span sp) {
     }
     m->type = TYPE_NIL;
     return m;
+}
+
+/* mixed-container-closure-sum-local-partly-leaks: the owned half of a fresh
+ * mixed sum argument elab_call_bind_csum_args bound to `tb` (its closures
+ * are the base drop's): the scope drop of its containers, as the hoist below
+ * frees a fresh carrier sum handed to a parameter the callee lends -- or NULL
+ * when the callee may keep them, or the value is not fresh. */
+Expr *elab_owned_csarg_drop(Elab *e, const Binding *fb, uint32_t i, Binding *tb,
+                            const Expr *init, Span sp) {
+    if (!g_opt_owned_containers || g_interpret_mode || !fb || !tb || !tb->name || i >= 32 ||
+        !ov_csum_local_type(&tb->type) || !ov_csum_fresh(ov_peel(init), 0) ||
+        !ov_callee_lends_arg(fb, i, &tb->type))
+        return NULL;
+    Scope tmp;
+    scope_init(&tmp, e->scope);
+    scope_add(&tmp, tb);
+    Scope *saved = e->scope;
+    e->scope = &tmp;
+    Expr *dc = ov_sum_local_drop_call(e, tb, sp);
+    e->scope = saved;
+    scope_free(&tmp);
+    if (!dc) return NULL;
+    experiment_warn_if_used("owned-containers");
+    return ov_drop_defer(e, dc, sp);
 }
 
 Expr *elab_owned_hoist_fresh_args(Elab *e, Expr *call) {

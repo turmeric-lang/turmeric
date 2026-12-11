@@ -4,7 +4,8 @@ Severity: low (a leak under `--enable=owned-containers`, never an early
 free). A by-value sum local whose constructors hold a container on one arm
 and a closure on another -- `(Result (Vec int) (fn [int] int))` -- is now
 dropped when it is bound fresh and read in its scope (fixture
-`owned-mixed-sum-local-dropped`). Three shapes still leak part of it.
+`owned-mixed-sum-local-dropped`). Three shapes leaked part of it; the third,
+a fresh argument, is fixed (2026-12-11, below).
 
 ## Repro
 
@@ -38,11 +39,15 @@ Under `--enable=owned-containers` with the leak check:
 - `early` leaks the local on the path that does not return it: the
   per-path hand-off (`ov_hand_leaves`) is the optional container's and the
   deep sum's, not a carrier sum's.
-- `(rd (mk -2))` leaks the closure: the fresh argument's containers are
+- `(rd (mk -2))` leaked the closure: the fresh argument's containers were
   freed after the call (`ov_csum_fresh`), but the base compiler's binding
-  of a fresh closure-sum argument (`elab_call_bind_csum_args`) asks
+  of a fresh closure-sum argument (`elab_call_bind_csum_args`) asked
   `elab_type_is_closure_sum`, which a sum that also holds a container is
-  not.
+  not. **Fixed 2026-12-11:** `elab_type_is_mixed_csum` admits such a sum
+  under the flag, so the argument is bound and the base drop frees its
+  closure; the binding carries the owned free of its containers
+  (`elab_owned_csarg_drop`, the owned hoist's own checks), which no longer
+  sees the argument. Fixture `owned-mixed-sum-fresh-arg-released`.
 
 ## Root cause
 
@@ -60,9 +65,7 @@ owner, or both, does not reach.
    when the base drop is off).
 2. Early return: give a carrier sum local the hand-off leaves the optional
    container has.
-3. Fresh argument: admit a mixed sum to `elab_type_is_closure_sum` so the
-   argument is bound and its closures dropped, with the owned free of the
-   bound local taking the containers.
+3. Fresh argument: done (see above).
 
 Found finishing the `(Vec (Result C E))` element kind
 (owned-containers-plan P7, 2026-12-06).

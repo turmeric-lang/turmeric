@@ -6180,8 +6180,11 @@ static bool csarg_fresh_source(const Expr *a) {
     if (fb && fb->source_binding) fb = fb->source_binding;
     return fb && fb->source_fn_def;
 }
-static uint32_t elab_call_bind_csum_args(Elab *e, Expr *call, LetBinding **out) {
+static uint32_t elab_call_bind_csum_args(Elab *e, Expr *call, LetBinding **out,
+                                         Expr **csarg_drops, uint32_t *n_drops) {
     *out = NULL;
+    uint32_t n_csarg_drops = 0;
+    *n_drops = 0;
     if (g_interpret_mode || !call || call->kind != EX_CALL || call->as.call_.fn_expr ||
         call->as.call_.ctor || !call_dispatch_is_static(call) || call->as.call_.wants_tailcall)
         return 0;
@@ -6195,7 +6198,9 @@ static uint32_t elab_call_bind_csum_args(Elab *e, Expr *call, LetBinding **out) 
     bool bind[32] = { false };
     for (uint32_t i = 0; i < n && i < 32; i++) {
         Expr *a = call->as.call_.args[i];
-        if (!a || !elab_type_is_closure_sum(&a->type) || !csarg_fresh_source(a)) continue;
+        if (!a || !(elab_type_is_closure_sum(&a->type) || elab_type_is_mixed_csum(&a->type)) ||
+            !csarg_fresh_source(a))
+            continue;
         bind[i] = true;
         any = true;
         last = i;
@@ -6214,12 +6219,18 @@ static uint32_t elab_call_bind_csum_args(Elab *e, Expr *call, LetBinding **out) 
         memset(&lbs[nb], 0, sizeof lbs[nb]);
         lbs[nb].binding = tb;
         lbs[nb].init = a;
+        /* mixed-container-closure-sum-local-partly-leaks: the containers of
+         * a mixed sum are the owned pass's, freed after the call (the
+         * owned hoist would have, had it seen the argument). */
+        if (elab_type_is_mixed_csum(&a->type) && n_csarg_drops < 32)
+            csarg_drops[n_csarg_drops++] = elab_owned_csarg_drop(e, fb, i, tb, a, a->span);
         Expr *v = expr_new(e->arena, EX_VAR, a->type, a->span);
         v->as.var.binding = tb;
         call->as.call_.args[i] = v;
         nb++;
     }
     *out = lbs;
+    *n_drops = n_csarg_drops;
     return nb;
 }
 
@@ -6428,8 +6439,10 @@ Expr *elab_call(Elab *e, Form *call) {
     /* ...and a fresh sum of closures, so its `let` frees it after a call
      * that keeps none of it. */
     LetBinding *cs_lbs = NULL;
+    Expr *cs_drops[32];
+    uint32_t cs_nd = 0;
     uint32_t cs_nl = (!fn_nl && r && r->kind == EX_CALL)
-                         ? elab_call_bind_csum_args(e, r, &cs_lbs) : 0;
+                         ? elab_call_bind_csum_args(e, r, &cs_lbs, cs_drops, &cs_nd) : 0;
     /* owned-containers-plan P5: a fresh container handed straight to a
      * callee that only reads it is freed once the call is done. */
     if (g_opt_owned_containers && r) r = elab_owned_hoist_fresh_args(e, r);
@@ -6443,9 +6456,11 @@ Expr *elab_call(Elab *e, Form *call) {
     if (fn_nl && r) r = elab_call_wrap_fnfield_args(e, r, fn_lbs, fn_nl);
     if (cs_nl && r) {
         Expr *body = expr_new(e->arena, EX_DO, r->type, r->span);
-        body->as.do_.items = (Expr **)arena_alloc(e->arena, sizeof(Expr *));
+        body->as.do_.items = (Expr **)arena_alloc(e->arena, (1 + cs_nd) * sizeof(Expr *));
         body->as.do_.items[0] = r;
         body->as.do_.n = 1;
+        for (uint32_t j = 0; j < cs_nd; j++)
+            if (cs_drops[j]) body->as.do_.items[body->as.do_.n++] = cs_drops[j];
         Expr *let = expr_new(e->arena, EX_LET, r->type, r->span);
         let->as.let_.bindings = cs_lbs;
         let->as.let_.n = cs_nl;
