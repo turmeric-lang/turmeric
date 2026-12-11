@@ -13497,6 +13497,62 @@ static void ov_env_walk(OvEnvUd *u, const Expr *x) {
     }
     cps_visit_children(x, ov_env_visit, u);
 }
+/* byval-struct-captured-by-escaping-lambda: a by-value struct local whose
+ * rc / ref fields its scope exit would release, captured by a lambda that
+ * outlives the `let` (elab_byval_capture_escapes) -- `(let [h (Hold 1 (ref
+ * 9))] (fn [] : int (deref (.r h))))`.  The `let` keeps its hands off the
+ * fields (the lambda's copy still reads them), and nothing released them.
+ * Hand them to the env as ov_env_takes hands a container: when that lambda
+ * is the struct's only holder after it is made (ov_env_walk), made once, its
+ * body and everything before it only read the fields, and the env's common
+ * checks hold, the env owns the struct and its drop glue releases the fields
+ * (emit_owned_capture_release).  Not a struct with closure fields: those
+ * have an owner of their own (fnfield). */
+bool elab_byval_env_take(Binding *v, const AdtDef *ad, const Expr *const *later,
+                         uint32_t nl, const Expr *body) {
+    if (g_interpret_mode || !v || v->is_mut || v->is_mut_cell || v->is_moved ||
+        v->owned_by_capture || v->is_global || v->is_param || v->shared_view)
+        return false;
+    if (!ad || ad->n_ctors != 1 || !ad->ctors || !ad->ctors[0]) return false;
+    const CtorDef *ctor = ad->ctors[0];
+    bool any = false;
+    for (uint32_t fi = 0; fi < ctor->n_fields; fi++) {
+        TypeKind fk = ctor->fields[fi].kind;
+        if (fk == TY_FN || (ctor->fields[fi].full_type &&
+                            ctor->fields[fi].full_type->kind == TY_FN))
+            return false;
+        if (fk != TY_RC && fk != TY_REF && fk != TY_LREF) continue;
+        if (is_field_consumed(body, v, fi)) return false;
+        for (uint32_t j = 0; j < nl; j++)
+            if (is_field_consumed(later[j], v, fi)) return false;
+        any = true;
+    }
+    if (!any) return false;
+    OvEnvUd u;
+    memset(&u, 0, sizeof u);
+    u.v = v;
+    for (uint32_t j = 0; j < nl && !u.bad; j++) ov_env_walk(&u, later[j]);
+    ov_env_walk(&u, body);
+    if (u.bad || !u.lam) return false;
+    struct Closure *c = u.lam->as.closure_.closure;
+    uint32_t at = UINT32_MAX;
+    for (uint32_t i = 0; i < c->n_captures; i++)
+        if (c->captures[i] == v) at = i;
+    if (at >= 32 || !c->fn || !c->fn->body) return false;
+    if (!closure_container_capture_can_be_owned(u.lam, v)) return false;
+    if (is_binding_consumed(c->fn->body, v)) return false;
+    for (uint32_t fi = 0; fi < ctor->n_fields; fi++) {
+        TypeKind fk = ctor->fields[fi].kind;
+        if ((fk == TY_RC || fk == TY_REF || fk == TY_LREF) &&
+            is_field_consumed(c->fn->body, v, fi))
+            return false;
+    }
+    c->owned_capture_mask |= 1u << at;
+    v->owned_by_capture = true;
+    v->owned_env_byval_fields = true;
+    return true;
+}
+
 static bool ov_env_takes(Elab *e, Binding *v, const Expr *const *later, uint32_t nl,
                          const Expr *body) {
     if (!ov_is_container(&v->type) || v->is_mut || v->is_mut_cell || v->is_moved ||

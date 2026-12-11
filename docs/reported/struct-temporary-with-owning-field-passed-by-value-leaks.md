@@ -8,8 +8,8 @@ after it, as a fresh bare `rc` operand already was
 `struct-temporary-with-owning-field-arg-released` (leak-checked). **Left:**
 the same temporary handed to a callee that may perform (the `let` would sit
 inside the `handle` that answers it, where a `^multishot` resume runs its
-release once per run, so it keeps the leak), and the escaping-lambda shape
-below.
+release once per run, so it keeps the leak), and what the escaping-lambda
+shape below still leaves.
 
 **Severity: low (leak, one box per call).** Filed 2026-12-11 while fixing
 [ref-field-moved-out-of-struct-local-freed-twice](../archive/ref-field-moved-out-of-struct-local-freed-twice.md).
@@ -45,12 +45,23 @@ A temporary has no scope: nothing frees it.
 The `let` used to free the box while the lambda's copy still read it (a
 heap use-after-free, `ref` and `rc` fields alike). Since 2026-12-11 a struct
 local captured by a lambda that may outlive its `let`
-(`elab_byval_capture_escapes`, `elab_forms.c`) keeps its fields, and nothing
-frees them: the closure env copies the struct shallowly and its drop does
-not release the struct's fields. Fixture
-`byval-struct-captured-by-escaping-lambda` (not leak-checked for that
-reason). A fix moves the struct's fields to the env: the env drop releases
-them, as it does an owned `rc` capture.
+(`elab_byval_capture_escapes`, `elab_forms.c`) keeps its fields.
+
+**Fixed the same day for one holder:** when that lambda is the struct's only
+holder after it is made -- one lambda, made once (not in a loop, a `defer` or
+another lambda), nothing naming the struct after it, its body and everything
+before it only reading the fields, and the env's common ownership checks --
+the env owns the struct (`elab_byval_env_take`, `elab_owned.c`) and its drop
+glue releases the rc / ref fields (`emit_owned_capture_release`,
+`emit_expr.c`). Only in a whole-program compile with no `^multishot`
+handler (`cps_program_resumes_once`), as owned containers. Fixture
+`byval-struct-captured-by-escaping-lambda`, now leak-checked.
+
+**Still leaking (never a use-after-free):** a struct two lambdas capture, or
+one made in a loop; a struct with closure fields (fnfield owns those); a
+`^mut` local; and anything where the lambda's own env is never freed (a
+let-aliased lambda handed back, `(let [h .. f (fn ..)] f)`, leaks its env
+whatever it captures).
 
 ## Fix directions
 

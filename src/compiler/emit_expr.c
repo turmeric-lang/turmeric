@@ -27652,6 +27652,24 @@ void emit_owned_capture_release(Buf *out, const Binding *cap) {
                cap->type.as.adt_.def->n_ctors == 1 && cap->type.as.adt_.def->ctors[0]) {
         const AdtDef *def = cap->type.as.adt_.def;
         const CtorDef *ctor = def->ctors[0];
+        /* byval-struct-captured-by-escaping-lambda: the struct's rc / ref
+         * fields, released as its `let` would have (elab_byval_env_take) --
+         * unless the program can resume a continuation twice, where the env
+         * may be one of two (cps_program_resumes_once). */
+        if (cap->owned_env_byval_fields && cps_program_resumes_once()) {
+            for (int32_t fi = (int32_t)ctor->n_fields - 1; fi >= 0; fi--) {
+                TypeKind fk = ctor->fields[fi].kind;
+                if (fk != TY_RC && fk != TY_REF && fk != TY_LREF) continue;
+                char *mp = adt_field_member_path(def, ctor, (uint32_t)fi);
+                if (fk == TY_RC)
+                    buf_printf(out, "    if (__e->%s.%s) { rc_strong_decrement((RcControlBlock *)(intptr_t)(__e->%s.%s)); rc_free_queue_drain(); }\n",
+                               cf, mp, cf, mp);
+                else
+                    buf_printf(out, "    if (__e->%s.%s) free((void *)(intptr_t)(__e->%s.%s));\n",
+                               cf, mp, cf, mp);
+                free(mp);
+            }
+        }
         for (int32_t fi = (int32_t)ctor->n_fields - 1; fi >= 0; fi--) {
             if (!(ctor->fields[fi].kind == TY_FN && ctor->fields[fi].full_type &&
                   ctor->fields[fi].full_type->kind == TY_FN &&

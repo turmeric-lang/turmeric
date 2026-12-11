@@ -7059,7 +7059,17 @@ Expr *elab_let(Elab *e, const Form *call) {
                 is_binding_consumed(body, binds[k].binding))
                 continue;
             byval_cap_esc[k] = byval_capture_escapes_let(body, binds, n_binds, k);
-            if (byval_cap_esc[k]) continue;
+            if (byval_cap_esc[k]) {
+                /* byval-struct-captured-by-escaping-lambda: the one lambda
+                 * that keeps it may own it, and release the fields. */
+                const Expr *later[64];
+                uint32_t nl = 0;
+                for (uint32_t j = k + 1; j < n_binds && nl < 64; j++)
+                    later[nl++] = binds[j].init;
+                if (n_binds - k - 1 <= 64)
+                    (void)elab_byval_env_take(binds[k].binding, ad, later, nl, body);
+                continue;
+            }
             const CtorDef *ctor = ad->ctors[0];
             for (uint32_t fi = 0; fi < ctor->n_fields; fi++) {
                 TypeKind fk = ctor->fields[fi].kind;

@@ -1968,6 +1968,11 @@ static bool cps_place_visit(const Expr *c, void *ud) {
  * lives outside a colored body -- a closure env's glue -- reads it. */
 static bool g_cps_owned_drops_kept;
 bool cps_owned_drops_kept(void) { return g_cps_owned_drops_kept; }
+/* byval-struct-captured-by-escaping-lambda: the same question without the
+ * owned-containers flag -- can no continuation of this whole-program compile
+ * be resumed twice? */
+static bool g_cps_resumes_once;
+bool cps_program_resumes_once(void) { return g_cps_resumes_once; }
 
 void cps_color_program(Arena *a, Expr *program) {
     (void)a;
@@ -2138,6 +2143,8 @@ void cps_color_program(Arena *a, Expr *program) {
         g_emit_split == EMIT_SPLIT_NONE && !cps_program_has_multishot(program))
         strip_owned = false;
     g_cps_owned_drops_kept = !strip_owned;
+    g_cps_resumes_once = !g_build_shared_lib && g_emit_split == EMIT_SPLIT_NONE &&
+                         !cps_program_has_multishot(program);
 
     /* owned-containers-plan P6: whether each place drops what a `set!`
      * replaces, decided for the whole program. */

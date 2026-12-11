@@ -849,6 +849,10 @@ struct Binding {
      * captures it (Closure.owned_capture_mask), which frees it; its own
      * scope-end free is off. */
     bool          owned_by_capture;
+    /* byval-struct-captured-by-escaping-lambda: with owned_by_capture, a
+     * by-value struct local whose rc / ref fields the env's drop glue
+     * releases, as the local's scope exit would have (elab_byval_env_take). */
+    bool          owned_env_byval_fields;
     /* class-defn-constraint-not-discharged-at-call-site: backlink to the owning
      * FnDef's typeclass constraint set (`^Encode T`, or the `[(Encode T)]`
      * middle-vector form), or NULL for a binding with no constraints.  Stamped

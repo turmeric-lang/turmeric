@@ -2305,6 +2305,8 @@ const AdtDef *elab_rc_product_adt(Type t);
 /* ref-field-moved-out-of-struct-local-freed-twice: a non-generic by-value
  * product with an owning `ref`/`lref` field, or NULL. */
 const AdtDef *elab_ref_product_adt(Type t);
+bool elab_byval_env_take(Binding *v, const AdtDef *ad, const Expr *const *later,
+                         uint32_t nl, const Expr *body);
 bool elab_byval_capture_escapes(const Expr *x, const Binding *b);
 bool elab_expr_is_shared_view(const Expr *x);
 /* byvalue-recursive-shared-copies-leak: `(let [__shs v] <deep copy of __shs>)`

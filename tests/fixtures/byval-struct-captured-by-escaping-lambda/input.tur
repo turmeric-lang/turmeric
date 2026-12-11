@@ -2,8 +2,8 @@
 ;; lambda's copy reads the struct's owning field after the `let` would have
 ;; freed it (ref-field-moved-out-of-struct-local-freed-twice: a heap
 ;; use-after-free, for a `ref` and an `rc` field).  The local keeps its
-;; fields now.  Not leak-checked: nothing frees them yet -- see
-;; docs/reported/struct-temporary-with-owning-field-passed-by-value-leaks.md.
+;; fields, and the one lambda that holds the struct owns it: the env's drop
+;; glue releases the fields (byval-struct-captured-by-escaping-lambda).
 (defstruct Hold [n : int r : ref<int>])
 (defstruct HoldR [n : int r : rc<int>])
 
