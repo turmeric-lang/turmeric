@@ -10202,13 +10202,19 @@ static Expr *rc_arg_clone(Elab *e, Expr *a) {
  * linear aggregate consumes the aggregate.  An argument at a `^borrow`
  * parameter is a read, not a move, and undoes it
  * (elab_affine_field_read_unmove).  A global, a `^borrow` or other shared
- * view is not an owner and is left alone. */
+ * view is not an owner and is left alone.
+ *
+ * ref-field-moved-out-of-struct-local-freed-twice: an owning `ref` field is
+ * the same: `(let [a (.r h) b (.r h)] ...)` gave one box two owners, each
+ * freeing it.  A `deref` of the field is a read and undoes the move
+ * (elab_deref), as a `^borrow` argument does. */
 void elab_affine_field_read_moves(Expr *gf) {
     if (!gf || gf->kind != EX_GET_FIELD) return;
     gf->as.get_field_.moved_owner = NULL;
     const Type *ft = &gf->type;
-    if (ft->kind != TY_ADT || !ft->as.adt_.def || !ft->as.adt_.def->is_opaque ||
-        !type_is_move(*ft))
+    if (ft->kind != TY_REF &&
+        (ft->kind != TY_ADT || !ft->as.adt_.def || !ft->as.adt_.def->is_opaque ||
+         !type_is_move(*ft)))
         return;
     const Expr *o = gf->as.get_field_.struct_expr;
     while (o && o->kind == EX_ASCRIBE) o = o->as.ascribe_.inner;
@@ -14367,7 +14373,14 @@ static Expr *elab_call_fn_inner(Elab *e, const Form *call, Binding *fn_binding) 
              * to a slot the callee only reads (rc_read_param_mask) is lent:
              * the callee releases nothing, so the local's own scope exit
              * releases its count.  It was moved, and the count leaked. */
-            if (!rc_view && arg_b2->type.kind == TY_RC && fn_binding &&
+            /* ref-field-moved-out-of-struct-local-freed-twice: so is a
+             * by-value struct local whose `rc`/`ref` fields the callee only
+             * reads -- it freed none of them, and the move left nobody to. */
+            if (!rc_view && (arg_b2->type.kind == TY_RC ||
+                             (arg_b2->type.kind == TY_ADT && !arg_b2->is_global &&
+                              (elab_rc_product_adt(arg_b2->type) ||
+                               elab_ref_product_adt(arg_b2->type)))) &&
+                fn_binding &&
                 !fn_binding->closure_fn_binding && !fn_binding->is_param &&
                 fn_binding->is_global && !fn_binding->is_extern_c &&
                 !fn_binding->is_instance_method && i < 32 &&

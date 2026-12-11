@@ -2302,6 +2302,10 @@ Expr *elab_coerce_to_any_return(Elab *e, Expr *value);
  * an `rc` field; is `x` a shared view (a copy whose owning fields someone else
  * holds); clone a shared view's rc fields where it becomes an owner. */
 const AdtDef *elab_rc_product_adt(Type t);
+/* ref-field-moved-out-of-struct-local-freed-twice: a non-generic by-value
+ * product with an owning `ref`/`lref` field, or NULL. */
+const AdtDef *elab_ref_product_adt(Type t);
+bool elab_byval_capture_escapes(const Expr *x, const Binding *b);
 bool elab_expr_is_shared_view(const Expr *x);
 /* byvalue-recursive-shared-copies-leak: `(let [__shs v] <deep copy of __shs>)`
  * for a shared view `v` of a clonable by-value recursive ADT (elab_forms.c). */

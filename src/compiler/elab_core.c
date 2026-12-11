@@ -2424,7 +2424,19 @@ bool is_field_consumed(const Expr *body, Binding *binding, uint32_t field_idx) {
         abort();
     }
     int sp = 0;
-    stack[sp++] = body;
+    uint32_t cap = 256;
+#define TUR_FC_PUSH(x)                                                          \
+    do {                                                                        \
+        if ((uint32_t)sp == cap) {                                              \
+            cap *= 2u;                                                          \
+            const Expr **grown_ =                                               \
+                (const Expr **)realloc(stack, (size_t)cap * sizeof(const Expr *)); \
+            if (!grown_) { fprintf(stderr, "tur: oom\n"); abort(); }           \
+            stack = grown_;                                                     \
+        }                                                                       \
+        stack[sp++] = (x);                                                      \
+    } while (0)
+    TUR_FC_PUSH(body);
 
     /* True when `fe` is `(.field_idx binding)` -- a field read of the tracked
      * owning field off the by-value local. */
@@ -2456,70 +2468,99 @@ bool is_field_consumed(const Expr *body, Binding *binding, uint32_t field_idx) {
             return true;
         }
 
+        /* ref-field-moved-out-of-struct-local-freed-twice: a `ref` field read
+         * anywhere but under a `deref` or as a `set-deref!` target (neither
+         * of which reaches here -- EX_DEREF is not descended, and EX_SET_DEREF
+         * skips a tracked target below) hands the box on: to a let-local that
+         * frees it, to the scope's result, to a callee that must consume it.
+         * The struct no longer owns it.  An rc field is not: a read of one is
+         * cloned where it becomes an owner. */
+        if (TUR_IS_TRACKED_FIELD(cur) &&
+            (cur->type.kind == TY_REF || cur->type.kind == TY_LREF)) {
+            free(stack);
+            return true;
+        }
+
         switch (cur->kind) {
             case EX_LET:
             case EX_LETREC:
                 for (uint32_t i = cur->as.let_.n; i > 0; i--)
-                    stack[sp++] = cur->as.let_.bindings[i-1].init;
-                stack[sp++] = cur->as.let_.body;
+                    TUR_FC_PUSH(cur->as.let_.bindings[i-1].init);
+                TUR_FC_PUSH(cur->as.let_.body);
+                break;
+            case EX_ASCRIBE:
+                TUR_FC_PUSH(cur->as.ascribe_.inner);
+                break;
+            case EX_RETURN:
+                if (cur->as.return_.value) TUR_FC_PUSH(cur->as.return_.value);
+                break;
+            case EX_MATCH:
+                TUR_FC_PUSH(cur->as.match_.scrutinee);
+                for (uint32_t i = 0; i < cur->as.match_.n_arms; i++) {
+                    if (cur->as.match_.arms[i].guard)
+                        TUR_FC_PUSH(cur->as.match_.arms[i].guard);
+                    TUR_FC_PUSH(cur->as.match_.arms[i].body);
+                }
                 break;
             case EX_IF:
-                if (cur->as.if_.else_or_null) stack[sp++] = cur->as.if_.else_or_null;
-                stack[sp++] = cur->as.if_.then_;
-                stack[sp++] = cur->as.if_.cond;
+                if (cur->as.if_.else_or_null) TUR_FC_PUSH(cur->as.if_.else_or_null);
+                TUR_FC_PUSH(cur->as.if_.then_);
+                TUR_FC_PUSH(cur->as.if_.cond);
                 break;
             case EX_DO:
                 for (uint32_t i = cur->as.do_.n; i > 0; i--)
-                    stack[sp++] = cur->as.do_.items[i-1];
+                    TUR_FC_PUSH(cur->as.do_.items[i-1]);
                 break;
             case EX_CALL:
                 for (uint32_t i = cur->as.call_.n_args; i > 0; i--)
-                    stack[sp++] = cur->as.call_.args[i-1];
+                    TUR_FC_PUSH(cur->as.call_.args[i-1]);
                 break;
             case EX_BUILTIN:
                 for (uint32_t i = cur->as.builtin.n; i > 0; i--)
-                    stack[sp++] = cur->as.builtin.args[i-1];
+                    TUR_FC_PUSH(cur->as.builtin.args[i-1]);
                 break;
             case EX_CLOSURE:
                 if (cur->as.closure_.closure && cur->as.closure_.closure->fn)
-                    stack[sp++] = cur->as.closure_.closure->fn->body;
+                    TUR_FC_PUSH(cur->as.closure_.closure->fn->body);
                 break;
             case EX_DEFER:
-                stack[sp++] = cur->as.defer_.body;
+                TUR_FC_PUSH(cur->as.defer_.body);
                 break;
             case EX_WHILE:
-                stack[sp++] = cur->as.while_.body;
-                stack[sp++] = cur->as.while_.cond;
+                TUR_FC_PUSH(cur->as.while_.body);
+                TUR_FC_PUSH(cur->as.while_.cond);
                 break;
             case EX_PANIC:
-                stack[sp++] = cur->as.panic_.payload;
+                TUR_FC_PUSH(cur->as.panic_.payload);
                 break;
             case EX_SET:
-                stack[sp++] = cur->as.set_.value;
+                TUR_FC_PUSH(cur->as.set_.value);
                 break;
             case EX_SET_DEREF:
-                stack[sp++] = cur->as.set_deref_.ref;
-                stack[sp++] = cur->as.set_deref_.value;
+                /* writing through a `ref` field borrows it */
+                if (!TUR_IS_TRACKED_FIELD(cur->as.set_deref_.ref))
+                    TUR_FC_PUSH(cur->as.set_deref_.ref);
+                TUR_FC_PUSH(cur->as.set_deref_.value);
                 break;
             case EX_MAKE_STRUCT:
                 for (uint32_t i = cur->as.make_struct_.n_fields; i > 0; i--)
-                    stack[sp++] = cur->as.make_struct_.field_values[i-1];
+                    TUR_FC_PUSH(cur->as.make_struct_.field_values[i-1]);
                 break;
             case EX_SET_LIT:
                 for (uint32_t i = cur->as.set_lit_.n; i > 0; i--)
-                    stack[sp++] = cur->as.set_lit_.items[i-1];
+                    TUR_FC_PUSH(cur->as.set_lit_.items[i-1]);
                 break;
             case EX_RC_DROP:
                 /* Descend so a nested drop (not of the tracked field) still
                  * walks its operand. */
-                stack[sp++] = cur->as.rc_drop_.expr;
+                TUR_FC_PUSH(cur->as.rc_drop_.expr);
                 break;
             case EX_GET_FIELD:
-                stack[sp++] = cur->as.get_field_.struct_expr;
+                TUR_FC_PUSH(cur->as.get_field_.struct_expr);
                 break;
             case EX_SET_FIELD:
-                stack[sp++] = cur->as.set_field_.receiver;
-                stack[sp++] = cur->as.set_field_.value;
+                TUR_FC_PUSH(cur->as.set_field_.receiver);
+                TUR_FC_PUSH(cur->as.set_field_.value);
                 break;
             default:
                 break;
@@ -2527,6 +2568,7 @@ bool is_field_consumed(const Expr *body, Binding *binding, uint32_t field_idx) {
     }
 
 #undef TUR_IS_TRACKED_FIELD
+#undef TUR_FC_PUSH
     free(stack);
     return false;
 }

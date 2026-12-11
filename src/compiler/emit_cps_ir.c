@@ -640,8 +640,14 @@ static const char *binder_ctype_full(EmitCtx *ctx, TypeKind ty, const Type *t) {
  * as a `^borrow` capture does) and a call slot, and a multi-shot resume only
  * reads it again. */
 static bool rc_lent_word(const Binding *b) {
-    return b && b->type.kind == TY_RC && b->is_param &&
-           (b->rc_param_lent || b->is_borrow);
+    if (!b || !b->is_param || !(b->rc_param_lent || b->is_borrow)) return false;
+    if (b->type.kind == TY_RC) return true;
+    /* cps-struct-with-ref-field-in-performing-fn-refused: a by-value struct
+     * parameter whose `rc`/`ref` fields the body only reads
+     * (rc_read_param_mask) is lent the same way: the caller keeps it and
+     * frees its fields, and this function frees nothing. */
+    return b->rc_param_lent && b->type.kind == TY_ADT && b->type.as.adt_.def &&
+           type_is_byvalue_adt_product(b->type) && !type_is_heap_adt(b->type);
 }
 
 static bool atom_ok(const CAtom *a) {
@@ -1099,7 +1105,8 @@ static bool call_args_ok(const Binding *fn, const CAtom *args, uint32_t n,
             if (!cfd && g_prog) cfd = fd_for_binding(g_prog, fn);
             const Binding *pb = (cfd && i < cfd->n_params) ? cfd->params[i] : NULL;
             const Type *at = &args[i].var->type;
-            if (pb && pb->is_borrow && pb->is_param && at->kind == TY_ADT &&
+            if (pb && (pb->is_borrow || rc_lent_word(pb)) && pb->is_param &&
+                at->kind == TY_ADT &&
                 at->as.adt_.def && type_is_byvalue_adt_product(*at) &&
                 !type_is_heap_adt(*at) && type_eq(*at, pb->type))
                 continue;

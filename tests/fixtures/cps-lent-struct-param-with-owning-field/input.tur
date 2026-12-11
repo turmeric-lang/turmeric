@@ -1,0 +1,40 @@
+;; A by-value struct parameter with an owning field (a `ref`, an `rc`) in a
+;; performing function.  The body only reads the field (a `deref`), so the
+;; parameter is lent: the caller keeps the struct and frees its field, the
+;; callee frees nothing, and the CPS backend carries the struct as a
+;; `^borrow` one (cps-struct-with-ref-field-in-performing-fn-refused).  It was
+;; SIG-REJECT, and the `perform` had no lowering.  Leak-checked.
+(defeffect Choose [] : int)
+(defstruct Hold [n : int r : ref<int>])
+(defstruct HoldR [n : int r : rc<int>])
+
+;; read after the perform
+(defn straight [h : Hold] : int
+  (let [v (perform (Choose))]
+    (+ (.n h) (+ v (deref (.r h))))))
+
+;; the same with an `rc` field
+(defn straight-rc [h : HoldR] : int
+  (let [v (perform (Choose))]
+    (+ (.n h) (+ v (deref (.r h))))))
+
+;; handed on to a helper that only reads it
+(defn peek [h : Hold] : int (deref (.r h)))
+
+(defn via-peek [h : Hold] : int
+  (let [v (perform (Choose))]
+    (+ v (peek h))))
+
+(defn main [] : int
+  (let [h (Hold 1 (ref 100))]
+    (println (handle (straight h) (Choose [] k) (resume k 10))))     ; 111
+  (let [h (HoldR 2 (rc/of 200))]
+    (println (handle (straight-rc h) (Choose [] k) (resume k 20))))  ; 222
+  (let [h (Hold 3 (ref 300))]
+    (println (handle (via-peek h) (Choose [] k) (resume k 30)))      ; 330
+    (println (peek h)))                                              ; 300
+  (let [h (Hold 4 (ref 400))]
+    ;; (4 + 1 + 400) + (4 + 2 + 400)
+    (println (handle (straight h)
+               (Choose [] ^multishot k) (+ (resume k 1) (resume k 2)))))  ; 811
+  0)

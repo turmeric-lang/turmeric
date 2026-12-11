@@ -358,6 +358,11 @@ const AdtDef *elab_rc_product_adt(Type t) {
     return elab_byval_product_with(t, TY_RC);
 }
 
+const AdtDef *elab_ref_product_adt(Type t) {
+    const AdtDef *ad = elab_byval_product_with(t, TY_REF);
+    return ad ? ad : elab_byval_product_with(t, TY_LREF);
+}
+
 /* A container read hands back a copy of an element the container still
  * holds -- the same list own_carry_for_result retains an `rc` result for. */
 static bool elab_call_reads_container_element(const Expr *x) {
@@ -3539,6 +3544,101 @@ static bool drop_field_use_escapes(const Expr *x, const DropFieldUseUd *u) {
     default:
         return cps_visit_children(x, drop_field_use_visit, (void *)u);
     }
+}
+
+/* byval-owning-field-captured-by-escaping-closure: a by-value struct local
+ * (or parameter) whose `rc`/`ref` field its scope exit releases, captured by a
+ * lambda that outlives the scope -- `(let [h (Hold 1 (ref 9))] (fn []
+ * (deref (.r h))))` -- left the lambda's copy reading what the drop freed
+ * (ASan heap-use-after-free, both field kinds).  A lambda handed straight to a
+ * parameter that only calls it (`^borrow`, or the callee's inferred
+ * nonretain_param_mask) dies with the call; any other capture keeps the old
+ * answer, no release: a leak, never a use-after-free. */
+typedef struct {
+    const Binding *b;
+    const Binding *alias[8];   /* let locals bound to a lambda capturing b */
+    uint32_t n_alias;
+} ByvalCapUd;
+static bool byval_capture_escapes_visit(const Expr *x, void *ud);
+static const Expr *byval_peel_lambda(const Expr *x) {
+    for (;;) {
+        if (x && x->kind == EX_ASCRIBE) x = x->as.ascribe_.inner;
+        else if (x && x->kind == EX_FN_TO_FAT) x = x->as.fn_to_fat_.inner;
+        else if (x && x->kind == EX_POLY_TO_FAT) x = x->as.poly_to_fat_.inner;
+        else if (x && x->kind == EX_POLY_WRAP) x = x->as.poly_wrap_.inner;
+        else return x;
+    }
+}
+static bool byval_is_alias(const ByvalCapUd *u, const Binding *v) {
+    for (uint32_t i = 0; v && i < u->n_alias; i++)
+        if (u->alias[i] == v) return true;
+    return false;
+}
+/* Does `x` (peeled) carry the root: a lambda capturing it, or an alias? */
+static bool byval_carries_root(const Expr *x, const ByvalCapUd *u) {
+    x = byval_peel_lambda(x);
+    if (!x) return false;
+    if (x->kind == EX_VAR) return byval_is_alias(u, x->as.var.binding);
+    if (x->kind != EX_CLOSURE || !x->as.closure_.closure) return false;
+    const struct Closure *c = x->as.closure_.closure;
+    for (uint32_t i = 0; i < c->n_captures; i++)
+        if (c->captures[i] == u->b || byval_is_alias(u, c->captures[i])) return true;
+    return false;
+}
+static bool byval_capture_escapes_visit(const Expr *x, void *ud) {
+    ByvalCapUd *u = (ByvalCapUd *)ud;
+    if (!x) return false;
+    if (x->kind == EX_CLOSURE || x->kind == EX_VAR) return byval_carries_root(x, u);
+    if (x->kind == EX_FN || x->kind == EX_FN_DEF) return false;
+    if (x->kind == EX_LET) {
+        for (uint32_t j = 0; j < x->as.let_.n; j++) {
+            const LetBinding *lb = &x->as.let_.bindings[j];
+            const Expr *in = byval_peel_lambda(lb->init);
+            if (in && in->kind == EX_CLOSURE && byval_carries_root(in, u)) {
+                if (u->n_alias >= 8) return true;
+                u->alias[u->n_alias++] = lb->binding;
+                continue;
+            }
+            if (byval_capture_escapes_visit(lb->init, ud)) return true;
+        }
+        return byval_capture_escapes_visit(x->as.let_.body, ud);
+    }
+    if (x->kind == EX_CALL && !x->as.call_.fn_expr && !x->as.call_.ctor) {
+        const Binding *fb = x->as.call_.fn_binding;
+        const Binding *src = fb && fb->source_binding ? fb->source_binding : fb;
+        const Type *ft = fb ? &fb->type : NULL;
+        for (uint32_t i = 0; i < x->as.call_.n_args; i++) {
+            const Expr *a = x->as.call_.args[i];
+            if (byval_carries_root(a, u)) {
+                bool lent = false;
+                if (ft && ft->kind == TY_FN && ft->as.fn.arg_flags &&
+                    i < ft->as.fn.arity && FN_ARG_FLAG(ft->as.fn, i, FA_BORROW))
+                    lent = true;
+                if (!lent && src && src->nonretain_inferred && i < 32 &&
+                    (src->nonretain_param_mask & (1u << i)))
+                    lent = true;
+                if (!lent) return true;
+                continue;
+            }
+            if (byval_capture_escapes_visit(a, ud)) return true;
+        }
+        return byval_capture_escapes_visit(x->as.call_.dict_arg, ud);
+    }
+    return cps_visit_children(x, byval_capture_escapes_visit, ud);
+}
+bool elab_byval_capture_escapes(const Expr *x, const Binding *b) {
+    ByvalCapUd u;
+    memset(&u, 0, sizeof u);
+    u.b = b;
+    return byval_capture_escapes_visit(x, &u);
+}
+static bool byval_capture_escapes_let(const Expr *body, const LetBinding *binds,
+                                      uint32_t n_binds, uint32_t k) {
+    const Binding *b = binds[k].binding;
+    if (elab_byval_capture_escapes(body, b)) return true;
+    for (uint32_t j = k + 1; j < n_binds; j++)
+        if (elab_byval_capture_escapes(binds[j].init, b)) return true;
+    return false;
 }
 
 /* matched-drop-payload-of-temporary-never-dropped: a match binder that takes
@@ -6943,12 +7043,16 @@ Expr *elab_let(Elab *e, const Form *call) {
     if (has_byval_drop_bindings && body && body->kind == EX_DO) {
         /* Count owning fields across every eligible by-value local. */
         uint32_t n_field_drops = 0;
+        bool *byval_cap_esc = (bool *)arena_alloc(e->arena, (n_binds ? n_binds : 1) * sizeof(bool));
+        memset(byval_cap_esc, 0, (n_binds ? n_binds : 1) * sizeof(bool));
         for (uint32_t k = 0; k < n_binds; k++) {
             const AdtDef *ad = elab_byval_drop_adt(binds[k].binding->type);
             if (!ad) continue;
             if (binding_moved_during_init[k] || binds[k].binding->is_moved ||
                 is_binding_consumed(body, binds[k].binding))
                 continue;
+            byval_cap_esc[k] = byval_capture_escapes_let(body, binds, n_binds, k);
+            if (byval_cap_esc[k]) continue;
             const CtorDef *ctor = ad->ctors[0];
             for (uint32_t fi = 0; fi < ctor->n_fields; fi++) {
                 TypeKind fk = ctor->fields[fi].kind;
@@ -6982,6 +7086,7 @@ Expr *elab_let(Elab *e, const Form *call) {
                 if (binding_moved_during_init[k] || binds[k].binding->is_moved ||
                     is_binding_consumed(body, binds[k].binding))
                     continue;
+                if (byval_cap_esc[k]) continue;   /* must match the count */
                 const CtorDef *ctor = ad->ctors[0];
                 for (uint32_t fi = 0; fi < ctor->n_fields; fi++) {
                     TypeKind fk = ctor->fields[fi].kind;

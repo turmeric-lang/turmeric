@@ -9993,8 +9993,13 @@ static bool rc_read_derived(const Expr *x, const Binding *p) {
     return false;
 }
 
+/* ref-field-moved-out-of-struct-local-freed-twice: a by-value struct with
+ * an owning `ref` field joins: the body only reads it when every mention of
+ * the field is a `deref`, so the caller lends it and frees the box itself.
+ * A `ref` part anywhere else is kept (moved out, stored, returned). */
 static bool rc_read_counted(Type t) {
-    return t.kind == TY_RC || elab_rc_product_adt(t) != NULL;
+    return t.kind == TY_RC || t.kind == TY_REF || t.kind == TY_LREF ||
+           elab_rc_product_adt(t) != NULL || elab_ref_product_adt(t) != NULL;
 }
 
 static bool rc_read_visit(const Expr *x, void *ud);
@@ -10098,7 +10103,9 @@ static void elab_infer_rc_read_mask(Binding *b, Binding **params, uint32_t n_par
     uint32_t cand = 0;
     for (uint32_t i = 0; i < n_params && i < 32; i++) {
         const Binding *pb = params[i];
-        if (pb && !pb->is_borrow && rc_read_counted(pb->type)) cand |= 1u << i;
+        if (pb && !pb->is_borrow && pb->type.kind != TY_REF && pb->type.kind != TY_LREF &&
+            rc_read_counted(pb->type))
+            cand |= 1u << i;
     }
     if (!cand) return;
     if (!body || rc_read_inline_c(body, NULL)) {

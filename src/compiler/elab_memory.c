@@ -139,6 +139,11 @@ Expr *elab_deref(Elab *e, const Form *call) {
         inner->as.var.binding->is_linear_consumed = false;
     }
 
+    /* ref-field-moved-out-of-struct-local-freed-twice: a deref of an owning
+     * `ref` field reads through it; the struct keeps it. */
+    if (inner->kind == EX_GET_FIELD && inner->type.kind == TY_REF)
+        elab_affine_field_read_unmove(inner);
+
     /* Create EX_DEREF expression */
     Expr *out = expr_new(e->arena, EX_DEREF, result_type, call->span);
     out->as.deref_.expr = inner;

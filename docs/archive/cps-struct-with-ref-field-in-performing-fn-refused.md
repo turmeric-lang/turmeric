@@ -1,5 +1,26 @@
 # A struct with a `ref` field is refused in a performing function
 
+**RESOLVED 2026-12-11.** A plain by-value parameter, `[h : Hold]`, whose body
+only reads the owning field (a `deref` of a `ref`, a count or deref of an
+`rc`) is lent now: `rc_read_param_mask` (`elab_fns.c`) covers a struct with a
+`ref` field as it did one with an `rc` field, the caller lends its local to
+such a slot instead of moving it (`elab_call.c`, beside the bare-`rc` lend),
+and the CPS gates treat the parameter as a `^borrow` one (`rc_lent_word`,
+`emit_cps_ir.c`): it crosses the signature, a continuation env and a call
+slot as words, and the function frees nothing. The repro prints `11` on both
+engines. Fixture `cps-lent-struct-param-with-owning-field` (a `ref` and an
+`rc` field, a helper that only reads, a multi-shot resume; leak-checked).
+
+Found on the way, and fixed in the same change: the direct path leaked that
+struct's box (the caller moved it, the callee never freed it), and a `let`
+local's field drop freed boxes it no longer owned --
+[ref-field-moved-out-of-struct-local-freed-twice](ref-field-moved-out-of-struct-local-freed-twice.md).
+
+Still refused, by design: a parameter whose body KEEPS the field (moves it
+out, stores it, returns it, captures the struct in an escaping lambda). It
+owns the box then, and the backend threads no owning by-value aggregate.
+That shape has no report of its own; nothing has needed it.
+
 **Narrowed 2026-12-10: a struct LENT to a `^borrow` parameter is fixed.**
 `call_args_ok` (`emit_cps_ir.c`) admits a by-value aggregate whose drop glue
 frees an owning field when the callee's parameter is `^borrow`: the callee

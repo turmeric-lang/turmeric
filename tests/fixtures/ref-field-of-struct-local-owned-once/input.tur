@@ -1,0 +1,47 @@
+;; A by-value struct with an owning `ref` field frees the box exactly once,
+;; whoever ends up owning it (ref-field-moved-out-of-struct-local-freed-twice):
+;;   - a field read that is not a `deref` takes the box out: the struct's
+;;     scope exit leaves it to the new owner (a `let` local, the result).
+;;     Both used to free it: a double free, or a use-after-free of the result;
+;;   - a lambda capturing the struct that outlives its `let` keeps the box
+;;     (it read freed memory); one handed to a callee that only calls it does
+;;     not, and the struct frees it;
+;;   - a struct handed to a callee that only reads it is lent, and the
+;;     caller frees the box (it was moved, and nobody did).
+;; Leak-checked.
+(defstruct Hold [n : int r : ref<int>])
+(defstruct HoldR [n : int r : rc<int>])
+
+(defn take-out [] : ref<int>
+  (let [h (Hold 1 (ref 100))]
+    (.r h)))
+
+(defn mk-reader [] : (fn [] int)
+  (let [h (Hold 1 (ref 200))]
+    (fn [] : int (deref (.r h)))))
+
+(defn mk-reader-rc [] : (fn [] int)
+  (let [h (HoldR 1 (rc/of 300))]
+    (fn [] : int (deref (.r h)))))
+
+(defn run [f : (fn [] int)] : int (f))
+
+(defn only-n [h : Hold] : int (+ (.n h) 5))
+
+(defn main [] : int
+  (let [r (take-out)]
+    (println (deref r)))                         ; 100
+  (let [h (Hold 1 (ref 150))]
+    (let [r (.r h)]
+      (println (deref r))))                      ; 150
+  (let [f (mk-reader)]
+    (println (f)))                               ; 200
+  (let [f (mk-reader-rc)]
+    (println (f)))                               ; 300
+  (let [h (Hold 1 (ref 400))]
+    (println (run (fn [] : int (deref (.r h)))))) ; 400
+  (let [h (Hold 7 (ref 500))]
+    (println (only-n h))                         ; 12
+    (println (only-n h))                         ; 12
+    (println (deref (.r h))))                    ; 500
+  0)

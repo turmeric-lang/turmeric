@@ -1,0 +1,12 @@
+;; Taking an owning `ref` field out of a struct moves the struct: two takes
+;; gave one box two owners, each of which freed it
+;; (ref-field-moved-out-of-struct-local-freed-twice).  A `deref` of the field
+;; is a read and does not move.
+(defstruct Hold [n : int r : ref<int>])
+(defn main [] : int
+  (let [h (Hold 1 (ref 100))]
+    (println (deref (.r h)))
+    (let [a (.r h)
+          b (.r h)]
+      (println (+ (deref a) (deref b)))))
+  0)
