@@ -1,0 +1,24 @@
+;; A by-value struct local captured by a lambda that outlives its `let`: the
+;; lambda's copy reads the struct's owning field after the `let` would have
+;; freed it (ref-field-moved-out-of-struct-local-freed-twice: a heap
+;; use-after-free, for a `ref` and an `rc` field).  The local keeps its
+;; fields now.  Not leak-checked: nothing frees them yet -- see
+;; docs/reported/struct-temporary-with-owning-field-passed-by-value-leaks.md.
+(defstruct Hold [n : int r : ref<int>])
+(defstruct HoldR [n : int r : rc<int>])
+
+(defn mk-reader [] : (fn [] int)
+  (let [h (Hold 1 (ref 200))]
+    (fn [] : int (deref (.r h)))))
+
+(defn mk-reader-rc [] : (fn [] int)
+  (let [h (HoldR 1 (rc/of 300))]
+    (fn [] : int (deref (.r h)))))
+
+(defn main [] : int
+  (let [f (mk-reader)]
+    (println (f))
+    (println (f)))
+  (let [f (mk-reader-rc)]
+    (println (f)))
+  0)

@@ -50,11 +50,13 @@ Plus `(let [a (.r h) b (.r h)] ...)`: two owners of one box, accepted.
   it, so the caller's scope exit frees the box. The same lend now applies to
   a struct with an `rc` field, which was moved and never released.
 
-Fixtures: `ref-field-of-struct-local-owned-once` (leak-checked) and
+Fixtures: `ref-field-of-struct-local-owned-once` (leak-checked),
+`byval-struct-captured-by-escaping-lambda` and
 `errors/ref-field-taken-out-twice`.
 
 ## Left
 
 A struct TEMPORARY passed by value -- `(only-n (Hold 1 (ref 9)))` -- is still
-moved into a callee that frees nothing, so its box leaks:
+moved into a callee that frees nothing, so its box leaks, and the fields of
+a struct an escaping lambda captures are never freed:
 [struct-temporary-with-owning-field-passed-by-value-leaks](../reported/struct-temporary-with-owning-field-passed-by-value-leaks.md).

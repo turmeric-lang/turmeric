@@ -23,6 +23,24 @@ to a slot the callee only reads is lent (`rc_read_param_mask`, the lend beside
 the bare-`rc` one in `elab_call.c`), and its own scope exit frees the field.
 A temporary has no scope: nothing frees it.
 
+## The same leak, second shape: a struct an escaping lambda captures
+
+```turmeric
+(defn mk-reader [] : (fn [] int)
+  (let [h (Hold 1 (ref 200))]
+    (fn [] : int (deref (.r h)))))
+```
+
+The `let` used to free the box while the lambda's copy still read it (a
+heap use-after-free, `ref` and `rc` fields alike). Since 2026-12-11 a struct
+local captured by a lambda that may outlive its `let`
+(`elab_byval_capture_escapes`, `elab_forms.c`) keeps its fields, and nothing
+frees them: the closure env copies the struct shallowly and its drop does
+not release the struct's fields. Fixture
+`byval-struct-captured-by-escaping-lambda` (not leak-checked for that
+reason). A fix moves the struct's fields to the env: the env drop releases
+them, as it does an owned `rc` capture.
+
 ## Fix directions
 
 - Bind the temporary in a `let` around the call when the slot only reads,
