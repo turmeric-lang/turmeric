@@ -1,9 +1,12 @@
 # A Drop-instance payload matched out of a temporary `Option` is never dropped
 
-> Status: narrowed 2026-12-11. A by-value STRUCT local owning a Drop field
-> now runs its Drop at scope exit (below). Open: a sum or `Option` payload,
-> a struct the body matches on, captures in a lambda or moves on one path
-> only, and the matched temporary this report was filed about.
+> Status: narrowed again 2026-12-11. The filed repro is fixed: a match
+> binder that takes a Drop payload out of a scrutinee temporary drops it, and
+> a struct or sum `let` local that only lends its payload drops it at scope
+> exit (below). Open: the shapes those rules decline -- a payload moved on
+> one path only, a local captured by a lambda, a nested aggregate (a struct
+> field that is a sum holding a Drop value, `(Option Box1)`), and a `^mut`
+> local's `set!`.
 
 **Severity: low-medium (a Drop instance that never runs, once per match).**
 Filed 2026-11-30; found while checking
@@ -64,6 +67,24 @@ and the drop is skipped whenever the field, or the struct itself, is used
 other than as a `^borrow` argument or a read of another field. Those shapes keep the old leak rather than risk a
 double Drop: a `match` on the struct, a lambda that captures it, and a field
 moved out on one `if` arm only.
+
+### Sums and match binders (2026-12-11)
+
+- `elab_match_drop_owned_binders` (`src/compiler/elab_forms.c`, called from
+  `elab_match`): when the scrutinee yields a fresh owner (a call, a block
+  ending in one), each binder of a move-only Drop type that its arm only
+  lends gets `(defer (<Drop.drop> r))` at the arm's end.
+- `sum_drop_defer`: a `let` local of a sum or an applied sum (`(Option
+  Res)`, `MaybeRes`) that the body only lends -- `^borrow` arguments, and
+  matches whose Drop-typed binders are only lent -- gets `(defer (match o
+  (Has __sd) (<Drop.drop> __sd) (Nope) nil))`, elaborated from a form in the
+  `let`'s scope with its diagnostics captured.  The same match allowance
+  now applies to a struct local (`(match b (Box1 r n) (peek r))`).
+
+Fixture `drop-payload-of-sum-dropped`, both engines and a performing
+function.  Anything else that touches the binder or local -- moved into a
+call, returned, captured, moved on one `if` arm -- keeps the old leak, never
+a second Drop.
 
 ## Why it matters next door
 

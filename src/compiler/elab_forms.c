@@ -3464,7 +3464,7 @@ static Expr *elab_spec_drop_glue_defer(Elab *e, Binding *b, Span span) {
  * read or a `^borrow` argument -- counts as handing it on, and the local
  * keeps its hands off.  Refusing costs the old leak; guessing would cost a
  * double Drop. */
-typedef struct { const Binding *b; uint32_t fi; } DropFieldUseUd;
+typedef struct { const Binding *b; uint32_t fi; Elab *e; } DropFieldUseUd;
 static bool drop_field_use_escapes(const Expr *x, const DropFieldUseUd *u);
 static bool drop_field_use_visit(const Expr *x, void *ud) {
     return drop_field_use_escapes(x, (const DropFieldUseUd *)ud);
@@ -3511,9 +3511,195 @@ static bool drop_field_use_escapes(const Expr *x, const DropFieldUseUd *u) {
     case EX_FN:
     case EX_FN_DEF:
         return false;
+    case EX_MATCH: {
+        /* A match on a sum local (u->e set) reads it when each binder that
+         * could own a Drop payload is only lent in its arm: the local still
+         * owns the payload at its scope exit. */
+        const Expr *sc = x->as.match_.scrutinee;
+        while (sc && sc->kind == EX_ASCRIBE) sc = sc->as.ascribe_.inner;
+        if (!(u->e && sc && sc->kind == EX_VAR && sc->as.var.binding == u->b))
+            return cps_visit_children(x, drop_field_use_visit, (void *)u);
+        for (uint32_t ai = 0; ai < x->as.match_.n_arms; ai++) {
+            const MatchArm *a = &x->as.match_.arms[ai];
+            if (a->pattern.is_var && a->pattern.var_binding) return true;
+            for (uint32_t bi = 0; bi < a->pattern.n_bindings; bi++) {
+                Binding *rb = a->pattern.bindings[bi];
+                if (!rb || !elab_sole_owner_drop_inst(u->e, &rb->type)) continue;
+                DropFieldUseUd ru = { rb, UINT32_MAX, NULL };
+                if (rb->is_moved || drop_field_use_escapes(a->body, &ru) ||
+                    drop_field_use_escapes(a->guard, &ru))
+                    return true;
+            }
+            if (drop_field_use_escapes(a->guard, u) ||
+                drop_field_use_escapes(a->body, u))
+                return true;
+        }
+        return false;
+    }
     default:
         return cps_visit_children(x, drop_field_use_visit, (void *)u);
     }
+}
+
+/* matched-drop-payload-of-temporary-never-dropped: a match binder that takes
+ * a move-only Drop payload out of a scrutinee TEMPORARY -- `(match (mk-opt k)
+ * (Some r) (peek r) (None) 0)` -- is the payload's only owner, as a `let`
+ * local bound to the same value would be.  Each such binder the arm only
+ * lends (a `^borrow` argument) is dropped at the arm's end.  A binder the
+ * arm uses in any other way has handed the payload on, and keeps the old
+ * answer (no drop). */
+static Expr *drop_binder_defer(Elab *e, Binding *rb, struct TypeClassInstance *di,
+                               Span span) {
+    Expr *v = expr_new(e->arena, EX_VAR, rb->type, span);
+    v->as.var.binding = rb;
+    Expr *call = expr_new(e->arena, EX_CALL, TYPE_NIL, span);
+    call->as.call_.fn_binding = di->method_impls[0]->binding;
+    call->as.call_.n_args = 1;
+    call->as.call_.args = (Expr **)arena_alloc(e->arena, sizeof(Expr *));
+    call->as.call_.args[0] = v;
+    Expr *d = expr_new(e->arena, EX_DEFER, TYPE_NIL, span);
+    d->as.defer_.body = call;
+    Binding **caps = (Binding **)arena_alloc(e->arena, sizeof(Binding *));
+    caps[0] = rb;
+    d->as.defer_.captures = caps;
+    d->as.defer_.n_captures = 1;
+    d->as.defer_.is_drop_glue = true;
+    return d;
+}
+
+void elab_match_drop_owned_binders(Elab *e, const Expr *scrutinee,
+                                   MatchArm *arms, uint32_t n_arms) {
+    if (!e || !scrutinee || !arms) return;
+    if (!init_yields_fresh_owner(scrutinee, NULL, 0, 0)) return;
+    for (uint32_t ai = 0; ai < n_arms; ai++) {
+        MatchArm *a = &arms[ai];
+        if (!a->body || !a->pattern.ctor || a->pattern.n_bindings == 0) continue;
+        if (a->body->type.kind == TY_NEVER || elab_tail_leaves(a->body)) continue;
+        Expr *drops[16];
+        uint32_t n = 0;
+        for (uint32_t bi = 0; bi < a->pattern.n_bindings && n < 16; bi++) {
+            Binding *rb = a->pattern.bindings[bi];
+            if (!rb || rb->is_moved || rb->is_global) continue;
+            struct TypeClassInstance *di = elab_sole_owner_drop_inst(e, &rb->type);
+            if (!di) continue;
+            DropFieldUseUd u = { rb, UINT32_MAX, NULL };
+            if (drop_field_use_escapes(a->body, &u) ||
+                drop_field_use_escapes(a->guard, &u))
+                continue;
+            drops[n++] = drop_binder_defer(e, rb, di, a->body->span);
+        }
+        if (n == 0) continue;
+        Expr **items = (Expr **)arena_alloc(e->arena, (n + 1) * sizeof(Expr *));
+        items[0] = a->body;
+        memcpy(items + 1, drops, n * sizeof(Expr *));
+        Expr *d = expr_new(e->arena, EX_DO, a->body->type, a->body->span);
+        d->as.do_.items = items;
+        d->as.do_.n = n + 1;
+        a->body = elab_body_under_scope_drops(e, d, a->body->span);
+    }
+}
+
+/* matched-drop-payload-of-temporary-never-dropped: a `let` local of a SUM
+ * whose payload is a move-only Drop value -- `(let [o (Has (mk 3))] ..)`,
+ * `(let [o (mk-opt 7)] ..)` -- that the body only lends (a `^borrow`
+ * argument) still owns that payload at scope exit, so the scope drops it:
+ * `(defer (match o (Has __sd) (<Drop.drop> __sd) (Nope) nil))`.  The match is
+ * elaborated from a form, in the `let`'s scope, with its diagnostics captured
+ * and the local's state put back -- it is the compiler's, not a use; a form
+ * that does not elaborate (a constructor not in scope by its bare name) is
+ * no drop.  A local the body matches on, or hands on, keeps the old answer:
+ * a match binder may take the payload. */
+static const AdtDef *sum_drop_def(const Type *t) {
+    const AdtDef *ad = NULL;
+    if (t->kind == TY_ADT) ad = t->as.adt_.def;
+    else if (t->kind == TY_APP) ad = type_adt_app_def(t);
+    if (!ad || ad->n_ctors < 2 || ad->n_ctors > 16 || ad->is_heap || ad->is_opaque)
+        return NULL;
+    return ad;
+}
+
+/* Can a payload of `t` hold a move-only Drop value?  A field of a plain sum,
+ * or a type argument of an applied one.  Cheap; the elaborated match below
+ * decides per binder. */
+static bool sum_may_hold_drop(Elab *e, const Type *t, const AdtDef *ad) {
+    if (t->kind == TY_APP) {
+        for (const Type *x = t; x && x->kind == TY_APP; x = x->as.app.fn)
+            if (x->as.app.arg && elab_sole_owner_drop_inst(e, x->as.app.arg)) return true;
+        return false;
+    }
+    for (uint32_t ci = 0; ci < ad->n_ctors; ci++)
+        for (uint32_t fi = 0; ad->ctors[ci] && fi < ad->ctors[ci]->n_fields; fi++) {
+            const Type *ft = ad->ctors[ci]->fields[fi].full_type;
+            if (ft && elab_sole_owner_drop_inst(e, ft)) return true;
+        }
+    return false;
+}
+
+static Expr *sum_drop_defer(Elab *e, Binding *b, const AdtDef *ad, Span span) {
+    if (!sum_may_hold_drop(e, &b->type, ad)) return NULL;
+    if (!b->name || scope_lookup(e->scope, b->name) != b) return NULL;
+    Form **items = (Form **)arena_alloc(e->arena, (2 + 2 * ad->n_ctors) * sizeof(Form *));
+    uint32_t n = 0;
+    items[n++] = form_sym(e->arena, span, e->sym_match);
+    items[n++] = form_sym(e->arena, span, b->name);
+    for (uint32_t ci = 0; ci < ad->n_ctors; ci++) {
+        const CtorDef *c = ad->ctors[ci];
+        if (!c || !c->name) return NULL;
+        Form **pat = (Form **)arena_alloc(e->arena, (1 + c->n_fields) * sizeof(Form *));
+        pat[0] = form_sym(e->arena, span, intern_cstr(e->st, c->name));
+        for (uint32_t fi = 0; fi < c->n_fields; fi++) {
+            char nm[48];
+            snprintf(nm, sizeof nm, "__sd_%u", elab_fresh_id(e));
+            pat[1 + fi] = form_sym(e->arena, span, intern_cstr(e->st, nm));
+        }
+        items[n++] = form_list(e->arena, span, pat, 1 + c->n_fields);
+        items[n++] = form_nil(e->arena, span);
+    }
+    Form *mf = form_list(e->arena, span, items, n);
+    Binding saved = *b;
+    diag_push_capture();
+    Expr *m = elab_form(e, mf);
+    uint32_t errs = diag_pop_capture();
+    *b = saved;
+    if (!m || errs || m->kind != EX_MATCH) return NULL;
+    bool any = false;
+    for (uint32_t ai = 0; ai < m->as.match_.n_arms; ai++) {
+        MatchArm *a = &m->as.match_.arms[ai];
+        Expr *calls[16];
+        uint32_t nc = 0;
+        for (uint32_t bi = 0; bi < a->pattern.n_bindings && nc < 16; bi++) {
+            Binding *rb = a->pattern.bindings[bi];
+            struct TypeClassInstance *di =
+                rb ? elab_sole_owner_drop_inst(e, &rb->type) : NULL;
+            if (!di) continue;
+            Expr *v = expr_new(e->arena, EX_VAR, rb->type, span);
+            v->as.var.binding = rb;
+            Expr *call = expr_new(e->arena, EX_CALL, TYPE_NIL, span);
+            call->as.call_.fn_binding = di->method_impls[0]->binding;
+            call->as.call_.n_args = 1;
+            call->as.call_.args = (Expr **)arena_alloc(e->arena, sizeof(Expr *));
+            call->as.call_.args[0] = v;
+            calls[nc++] = call;
+        }
+        if (nc == 0) continue;
+        any = true;
+        Expr **its = (Expr **)arena_alloc(e->arena, (nc + 1) * sizeof(Expr *));
+        memcpy(its, calls, nc * sizeof(Expr *));
+        its[nc] = a->body;
+        Expr *d = expr_new(e->arena, EX_DO, a->body->type, span);
+        d->as.do_.items = its;
+        d->as.do_.n = nc + 1;
+        a->body = d;
+    }
+    if (!any) return NULL;
+    Expr *d = expr_new(e->arena, EX_DEFER, TYPE_NIL, span);
+    d->as.defer_.body = m;
+    Binding **caps = (Binding **)arena_alloc(e->arena, sizeof(Binding *));
+    caps[0] = b;
+    d->as.defer_.captures = caps;
+    d->as.defer_.n_captures = 1;
+    d->as.defer_.is_drop_glue = true;
+    return d;
 }
 
 Expr *elab_drop_field_scope_drops(Elab *e, LetBinding *binds, uint32_t n_binds,
@@ -3524,6 +3710,21 @@ Expr *elab_drop_field_scope_drops(Elab *e, LetBinding *binds, uint32_t n_binds,
     for (uint32_t k = 0; k < n_binds && n_drops < 32; k++) {
         Binding *b = binds[k].binding;
         if (!b || b->is_global || b->shared_view || b->is_borrow) continue;
+        const AdtDef *sd = sum_drop_def(&b->type);
+        if (sd) {
+            if ((moved_during_init && moved_during_init[k]) || b->is_moved ||
+                is_binding_consumed(body, b) ||
+                !init_yields_fresh_owner(binds[k].init, binds, n_binds, 0))
+                continue;
+            DropFieldUseUd u = { b, UINT32_MAX, e };
+            bool esc = drop_field_use_escapes(body, &u);
+            for (uint32_t j = 0; j < n_binds && !esc; j++)
+                if (j != k) esc = drop_field_use_escapes(binds[j].init, &u);
+            if (esc) continue;
+            Expr *d = sum_drop_defer(e, b, sd, span);
+            if (d) drops[n_drops++] = d;
+            continue;
+        }
         if (b->type.kind != TY_ADT) continue;
         const AdtDef *ad = b->type.as.adt_.def;
         if (!ad || ad->n_ctors != 1 || ad->is_heap || ad->is_opaque ||
@@ -3538,7 +3739,7 @@ Expr *elab_drop_field_scope_drops(Elab *e, LetBinding *binds, uint32_t n_binds,
             const Type *ft = ctor->fields[fi].full_type;
             struct TypeClassInstance *di = ft ? elab_sole_owner_drop_inst(e, ft) : NULL;
             if (!di) continue;
-            DropFieldUseUd u = { b, fi };
+            DropFieldUseUd u = { b, fi, e };
             if (drop_field_use_escapes(body, &u)) continue;
             bool sib = false;
             for (uint32_t j = 0; j < n_binds && !sib; j++)

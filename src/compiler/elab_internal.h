@@ -2751,6 +2751,8 @@ void elab_drop_method_disarm_helpers(Elab *e, const Expr *method_body,
                                      const Binding *self_param);
 struct TypeClassInstance *elab_fresh_sole_owner_drop_inst(Elab *e, const Type *t,
                                                           const Expr *init);
+void elab_match_drop_owned_binders(Elab *e, const Expr *scrutinee,
+                                   MatchArm *arms, uint32_t n_arms);
 Expr *elab_drop_field_scope_drops(Elab *e, LetBinding *binds, uint32_t n_binds,
                                   const bool *moved_during_init, Expr *body,
                                   Span span);
