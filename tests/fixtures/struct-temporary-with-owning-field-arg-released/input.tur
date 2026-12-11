@@ -1,0 +1,32 @@
+;; A struct temporary with an owning field (a `ref`, an `rc`) handed to a
+;; parameter the callee only reads is bound around the call and its fields
+;; freed after it, as a fresh bare `rc` argument is
+;; (struct-temporary-with-owning-field-passed-by-value-leaks: it was moved
+;; into a callee that frees no parameter).  A callee that keeps the field
+;; still takes it.  Leak-checked.
+(defstruct Hold [n : int r : ref<int>])
+(defstruct HoldR [n : int r : rc<int>])
+
+(defn mk [k : int] : Hold (Hold k (ref (* k 10))))
+
+(defn straight [h : Hold] : int
+  (+ (.n h) (deref (.r h))))
+
+(defn straight-r [h : HoldR] : int
+  (+ (.n h) (deref (.r h))))
+
+;; recursive, still read-only
+(defn sum-down [h : Hold k : int] : int
+  (if (= k 0) (deref (.r h)) (+ k (sum-down h (- k 1)))))
+
+;; keeps the field: the caller's `let` frees what it returns
+(defn keep [h : Hold] : ref<int> (.r h))
+
+(defn main [] : int
+  (println (straight (Hold 1 (ref 100))))       ; 101
+  (println (straight (mk 3)))                   ; 33
+  (println (straight-r (HoldR 2 (rc/of 200))))  ; 202
+  (println (sum-down (Hold 1 (ref 100)) 3))     ; 106
+  (let [r (keep (mk 4))]
+    (println (deref r)))                        ; 40
+  0)

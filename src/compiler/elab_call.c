@@ -10263,8 +10263,119 @@ bool elab_rc_operand_is_fresh(const Expr *a) {
  * `(let [__rf_N <*slot>] (do <node> (defer (rc/drop __rf_N))))`, the
  * operand's slot naming the temp, so the temp's count is released after the
  * read on both engines -- what a `let` of the operand does. */
+/* struct-temporary-with-owning-field-passed-by-value-leaks: a by-value
+ * struct with an owning `rc`/`ref` field that a call builds or returns
+ * fresh -- a constructor, a Turmeric function's result (always owned).
+ * Nothing names it, so nothing but the call it is handed to could free it. */
+static bool byval_owning_operand_is_fresh(const Expr *a) {
+    while (a && a->kind == EX_ASCRIBE) a = a->as.ascribe_.inner;
+    if (!a || a->type.kind != TY_ADT ||
+        (!elab_rc_product_adt(a->type) && !elab_ref_product_adt(a->type)))
+        return false;
+    if (a->kind != EX_CALL || a->as.call_.fn_expr || a->as.call_.ptr_sig) return false;
+    if (a->as.call_.ctor) return true;
+    const Binding *fb = a->as.call_.fn_binding;
+    if (fb && fb->source_binding) fb = fb->source_binding;
+    return fb && fb->source_fn_def && !fb->is_extern_c && fb->is_global;
+}
+
+/* The scope-exit release of each owning field of the struct bound to `tb`:
+ * `(rc/drop (.f tb))` / `(drop! (.f tb))`, as a `let` local's. */
+static Expr *byval_owning_fields_drop(Elab *e, Binding *tb, Span sp) {
+    const AdtDef *ad = tb->type.as.adt_.def;
+    const CtorDef *ctor = ad->ctors[0];
+    uint32_t n = 0;
+    Expr **items = (Expr **)arena_alloc(e->arena, (ctor->n_fields + 1) * sizeof(Expr *));
+    for (uint32_t fi = 0; fi < ctor->n_fields; fi++) {
+        TypeKind fk = ctor->fields[fi].kind;
+        if (fk != TY_RC && fk != TY_REF && fk != TY_LREF) continue;
+        Type fld_ty = ctor->fields[fi].full_type ? *ctor->fields[fi].full_type
+                                                 : type_from_kind(fk);
+        Expr *v = expr_new(e->arena, EX_VAR, tb->type, sp);
+        v->as.var.binding = tb;
+        Expr *gf = expr_new(e->arena, EX_GET_FIELD, fld_ty, sp);
+        gf->as.get_field_.struct_expr = v;
+        gf->as.get_field_.field_idx = fi;
+        gf->as.get_field_.adt_def = ad;
+        gf->as.get_field_.adt_ctor = ctor;
+        Expr *d;
+        if (fk == TY_RC) {
+            d = expr_new(e->arena, EX_RC_DROP, TYPE_NIL, sp);
+            d->as.rc_drop_.expr = gf;
+        } else {
+            const BuiltinSpec *spec = builtin_lookup(e->sym_drop, fld_ty, 1);
+            if (!spec) return NULL;
+            d = expr_new(e->arena, EX_BUILTIN, TYPE_NIL, sp);
+            d->as.builtin.spec = spec;
+            d->as.builtin.n = 1;
+            d->as.builtin.args = (Expr **)arena_alloc(e->arena, sizeof(Expr *));
+            d->as.builtin.args[0] = gf;
+        }
+        items[n++] = d;
+    }
+    if (n == 0) return NULL;
+    if (n == 1) return items[0];
+    Expr *dd = expr_new(e->arena, EX_DO, TYPE_NIL, sp);
+    dd->as.do_.items = items;
+    dd->as.do_.n = n;
+    return dd;
+}
+
+/* May a call of `fb` perform -- directly, or through a function it calls by
+ * name (four levels, as the ^multishot check follows them)?  Conservative:
+ * a call through a value, an unknown or unfinished body, or deeper nesting
+ * answers yes. */
+typedef struct { const Binding *seen[16]; int n; bool full; } ByvalPerfUd;
+static bool byval_fn_may_perform_u(const Binding *fb, ByvalPerfUd *u);
+static bool byval_perf_visit(const Expr *x, void *ud) {
+    ByvalPerfUd *u = (ByvalPerfUd *)ud;
+    if (!x) return false;
+    switch (x->kind) {
+    case EX_PERFORM: case EX_SHIFT: case EX_HANDLE: case EX_RESUME:
+        return true;
+    case EX_CLOSURE: case EX_FN: case EX_FN_DEF:
+        return false;
+    case EX_CALL:
+        if (x->as.call_.fn_expr) return true;
+        if (!x->as.call_.ctor && byval_fn_may_perform_u(x->as.call_.fn_binding, u))
+            return true;
+        break;
+    default:
+        break;
+    }
+    return cps_visit_children(x, byval_perf_visit, ud);
+}
+/* Each function is walked once: a recursive call of one already being walked
+ * adds nothing.  Too many distinct callees answers yes. */
+static bool byval_fn_may_perform_u(const Binding *fb, ByvalPerfUd *u) {
+    if (!fb) return true;
+    if (fb->source_binding) fb = fb->source_binding;
+    if (fb->is_extern_c) return false;
+    if (fb->closure_fn_binding || fb->is_param) return true;
+    for (int i = 0; i < u->n; i++) if (u->seen[i] == fb) return false;
+    if (u->n >= 16) return true;
+    u->seen[u->n++] = fb;
+    const FnDef *fd = fb->source_fn_def;
+    if (!fd || !fd->body) return true;
+    return byval_perf_visit(fd->body, u);
+}
+static bool byval_fn_may_perform(const Binding *fb, int depth) {
+    (void)depth;
+    ByvalPerfUd u;
+    memset(&u, 0, sizeof u);
+    return byval_fn_may_perform_u(fb, &u);
+}
+
 void elab_rc_release_fresh_operand(Elab *e, Expr *node, Expr **slot) {
-    if (!e || !node || !slot || !*slot || !elab_rc_operand_is_fresh(*slot)) return;
+    if (!e || !node || !slot || !*slot) return;
+    bool byval = !elab_rc_operand_is_fresh(*slot);
+    if (byval && !byval_owning_operand_is_fresh(*slot)) return;
+    /* A callee that may perform: the `let` made here is inside whatever
+     * `handle` answers it, so a ^multishot resume would run its release once
+     * per run (TUR-E0500 refuses it).  The temporary keeps the old answer. */
+    if (byval && (node->kind != EX_CALL || node->as.call_.fn_expr ||
+                  byval_fn_may_perform(node->as.call_.fn_binding, 0)))
+        return;
     switch (node->type.kind) {
     case TY_INT: case TY_INT64: case TY_FLOAT: case TY_FLOAT64:
     case TY_FLOAT32: case TY_BOOL: case TY_NIL:
@@ -10286,10 +10397,16 @@ void elab_rc_release_fresh_operand(Elab *e, Expr *node, Expr **slot) {
     *slot = v;
     Expr *inner = expr_new(e->arena, node->kind, node->type, sp);
     *inner = *node;
-    Expr *dv = expr_new(e->arena, EX_VAR, a->type, sp);
-    dv->as.var.binding = tb;
-    Expr *drop = expr_new(e->arena, EX_RC_DROP, TYPE_NIL, sp);
-    drop->as.rc_drop_.expr = dv;
+    Expr *drop;
+    if (byval) {
+        drop = byval_owning_fields_drop(e, tb, sp);
+        if (!drop) { *slot = a; return; }
+    } else {
+        Expr *dv = expr_new(e->arena, EX_VAR, a->type, sp);
+        dv->as.var.binding = tb;
+        drop = expr_new(e->arena, EX_RC_DROP, TYPE_NIL, sp);
+        drop->as.rc_drop_.expr = dv;
+    }
     Expr *d = expr_new(e->arena, EX_DEFER, TYPE_NIL, sp);
     d->as.defer_.body = drop;
     Binding **caps = (Binding **)arena_alloc(e->arena, sizeof(Binding *));
@@ -10334,7 +10451,8 @@ static void call_release_fresh_rc_args(Elab *e, Expr *r, Binding *fb, uint32_t n
     uint32_t off = r->as.call_.n_args - n_user;
     for (uint32_t i = 0; i < n_user; i++) {
         Expr **slot = &r->as.call_.args[off + i];
-        if (!elab_rc_operand_is_fresh(*slot)) continue;
+        if (!elab_rc_operand_is_fresh(*slot) && !byval_owning_operand_is_fresh(*slot))
+            continue;
         int rd = rc_fresh_slot_read(fb, i);
         if (rd == 1) {
             elab_rc_release_fresh_operand(e, r, slot);

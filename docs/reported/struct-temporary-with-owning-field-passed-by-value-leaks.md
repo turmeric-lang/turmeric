@@ -1,5 +1,16 @@
 # A struct temporary with an owning field, passed by value, leaks the field
 
+**Narrowed 2026-12-11 (the same day): the filed repro is fixed.** A fresh
+struct temporary (a constructor, a Turmeric function's result) handed to a
+slot the callee only reads is bound around the call and its fields freed
+after it, as a fresh bare `rc` operand already was
+(`elab_rc_release_fresh_operand`, `elab_call.c`). Fixture
+`struct-temporary-with-owning-field-arg-released` (leak-checked). **Left:**
+the same temporary handed to a callee that may perform (the `let` would sit
+inside the `handle` that answers it, where a `^multishot` resume runs its
+release once per run, so it keeps the leak), and the escaping-lambda shape
+below.
+
 **Severity: low (leak, one box per call).** Filed 2026-12-11 while fixing
 [ref-field-moved-out-of-struct-local-freed-twice](../archive/ref-field-moved-out-of-struct-local-freed-twice.md).
 
