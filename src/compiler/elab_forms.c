@@ -3450,6 +3450,141 @@ static Expr *elab_spec_drop_glue_defer(Elab *e, Binding *b, Span span) {
 
 /* `(defer (<Drop.drop> b))`, flagged drop glue: the scope-exit release of a
  * move-only Drop opaque local, through its instance's method. */
+/* ---- matched-drop-payload-of-temporary-never-dropped: Drop fields ----
+ *
+ * A by-value struct whose field is a move-only Drop opaque -- `(defstruct Box1
+ * [r : Res n : int])` -- is itself move-only (the field's affinity makes it
+ * unique), but nothing ran the field's Drop: no drop glue covers a field of a
+ * Drop type, so `(let [b (Box1 (mk 3) 1)] ..)` kept `Res` alive on both
+ * engines.  A local initialised fresh now gets `(defer (<Drop.drop> (.r b)))`
+ * per such field, under the guards the rc-field auto-drop uses, plus one of
+ * its own: the move checker does not track a field moved out of the struct
+ * (`(rel (.r b))` is accepted, even twice), so any use of the field other
+ * than a `^borrow` argument -- and any use of `b` itself other than a field
+ * read or a `^borrow` argument -- counts as handing it on, and the local
+ * keeps its hands off.  Refusing costs the old leak; guessing would cost a
+ * double Drop. */
+typedef struct { const Binding *b; uint32_t fi; } DropFieldUseUd;
+static bool drop_field_use_escapes(const Expr *x, const DropFieldUseUd *u);
+static bool drop_field_use_visit(const Expr *x, void *ud) {
+    return drop_field_use_escapes(x, (const DropFieldUseUd *)ud);
+}
+static bool drop_field_is_view_of(const Expr *a, const DropFieldUseUd *u) {
+    if (!a) return false;
+    if (a->kind == EX_VAR) return a->as.var.binding == u->b;
+    return a->kind == EX_GET_FIELD && a->as.get_field_.struct_expr &&
+           a->as.get_field_.struct_expr->kind == EX_VAR &&
+           a->as.get_field_.struct_expr->as.var.binding == u->b;
+}
+static bool drop_field_use_escapes(const Expr *x, const DropFieldUseUd *u) {
+    if (!x) return false;
+    switch (x->kind) {
+    case EX_VAR:
+        return x->as.var.binding == u->b;
+    case EX_GET_FIELD: {
+        const Expr *s = x->as.get_field_.struct_expr;
+        if (s && s->kind == EX_VAR && s->as.var.binding == u->b)
+            return x->as.get_field_.field_idx == u->fi;   /* another field: a read */
+        return drop_field_use_escapes(s, u);
+    }
+    case EX_CALL: {
+        const Binding *fb = x->as.call_.fn_binding;
+        const Type *ft = fb ? &fb->type : NULL;
+        bool direct = !x->as.call_.fn_expr && !x->as.call_.ctor && ft &&
+                      ft->kind == TY_FN && ft->as.fn.arg_flags &&
+                      !fb->closure_fn_binding;
+        for (uint32_t i = 0; i < x->as.call_.n_args; i++) {
+            const Expr *a = x->as.call_.args[i];
+            if (drop_field_is_view_of(a, u) && direct && i < ft->as.fn.arity &&
+                FN_ARG_FLAG(ft->as.fn, i, FA_BORROW))
+                continue;
+            if (drop_field_use_escapes(a, u)) return true;
+        }
+        return drop_field_use_escapes(x->as.call_.fn_expr, u);
+    }
+    case EX_CLOSURE: {
+        const struct Closure *c = x->as.closure_.closure;
+        for (uint32_t i = 0; c && i < c->n_captures; i++)
+            if (c->captures[i] == u->b) return true;
+        return false;
+    }
+    case EX_FN:
+    case EX_FN_DEF:
+        return false;
+    default:
+        return cps_visit_children(x, drop_field_use_visit, (void *)u);
+    }
+}
+
+Expr *elab_drop_field_scope_drops(Elab *e, LetBinding *binds, uint32_t n_binds,
+                                  const bool *moved_during_init, Expr *body,
+                                  Span span) {
+    Expr *drops[32];
+    uint32_t n_drops = 0;
+    for (uint32_t k = 0; k < n_binds && n_drops < 32; k++) {
+        Binding *b = binds[k].binding;
+        if (!b || b->is_global || b->shared_view || b->is_borrow) continue;
+        if (b->type.kind != TY_ADT) continue;
+        const AdtDef *ad = b->type.as.adt_.def;
+        if (!ad || ad->n_ctors != 1 || ad->is_heap || ad->is_opaque ||
+            ad->n_type_params > 0 || !adt_is_byvalue_product(ad))
+            continue;
+        if ((moved_during_init && moved_during_init[k]) || b->is_moved ||
+            is_binding_consumed(body, b))
+            continue;
+        if (!init_yields_fresh_owner(binds[k].init, binds, n_binds, 0)) continue;
+        const CtorDef *ctor = ad->ctors[0];
+        for (uint32_t fi = 0; fi < ctor->n_fields && n_drops < 32; fi++) {
+            const Type *ft = ctor->fields[fi].full_type;
+            struct TypeClassInstance *di = ft ? elab_sole_owner_drop_inst(e, ft) : NULL;
+            if (!di) continue;
+            DropFieldUseUd u = { b, fi };
+            if (drop_field_use_escapes(body, &u)) continue;
+            bool sib = false;
+            for (uint32_t j = 0; j < n_binds && !sib; j++)
+                if (j != k && drop_field_use_escapes(binds[j].init, &u)) sib = true;
+            if (sib) continue;
+            Expr *var_expr = expr_new(e->arena, EX_VAR, b->type, span);
+            var_expr->as.var.binding = b;
+            Expr *gf = expr_new(e->arena, EX_GET_FIELD, *ft, span);
+            gf->as.get_field_.struct_expr = var_expr;
+            gf->as.get_field_.field_idx = fi;
+            gf->as.get_field_.adt_def = ad;
+            gf->as.get_field_.adt_ctor = ctor;
+            Expr *call = expr_new(e->arena, EX_CALL, TYPE_NIL, span);
+            call->as.call_.fn_binding = di->method_impls[0]->binding;
+            call->as.call_.n_args = 1;
+            call->as.call_.args = (Expr **)arena_alloc(e->arena, sizeof(Expr *));
+            call->as.call_.args[0] = gf;
+            Expr *d = expr_new(e->arena, EX_DEFER, TYPE_NIL, span);
+            d->as.defer_.body = call;
+            Binding **caps = (Binding **)arena_alloc(e->arena, sizeof(Binding *));
+            caps[0] = b;
+            d->as.defer_.captures = caps;
+            d->as.defer_.n_captures = 1;
+            d->as.defer_.is_drop_glue = true;
+            drops[n_drops++] = d;
+        }
+    }
+    if (n_drops == 0) return body;
+    if (body->kind != EX_DO) {
+        Expr **items = (Expr **)arena_alloc(e->arena, sizeof(Expr *));
+        items[0] = body;
+        Expr *w = expr_new(e->arena, EX_DO, body->type, span);
+        w->as.do_.items = items;
+        w->as.do_.n = 1;
+        body = w;
+    }
+    body = elab_body_under_scope_drops(e, body, span);
+    uint32_t new_n = body->as.do_.n + n_drops;
+    Expr **items = (Expr **)arena_alloc(e->arena, new_n * sizeof(Expr *));
+    memcpy(items, body->as.do_.items, body->as.do_.n * sizeof(Expr *));
+    memcpy(items + body->as.do_.n, drops, n_drops * sizeof(Expr *));
+    body->as.do_.items = items;
+    body->as.do_.n = new_n;
+    return body;
+}
+
 Expr *elab_drop_glue_defer(Elab *e, Binding *b, struct TypeClassInstance *di,
                            Span span) {
     Binding *dm = di->method_impls[0]->binding;
@@ -6729,6 +6864,14 @@ Expr *elab_let(Elab *e, const Form *call) {
             body->as.do_.n = new_n;
         }
     }
+
+    /* matched-drop-payload-of-temporary-never-dropped: a by-value struct
+     * local owning a field of a move-only Drop type runs the field's Drop at
+     * scope exit, as a local of that type would. */
+    if (rc == 0 && body)
+        body = elab_drop_field_scope_drops(e, binds, n_binds,
+                                           binding_moved_during_init, body,
+                                           call->span);
 
     /* owned-containers-plan P1: a fresh Vec local that does not leave the
      * let is dropped at scope exit (--enable=owned-containers). */

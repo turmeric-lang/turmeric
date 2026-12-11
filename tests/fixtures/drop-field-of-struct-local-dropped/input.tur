@@ -1,0 +1,48 @@
+;; A by-value struct local whose field is a move-only Drop opaque runs the
+;; field's Drop at scope exit, on both engines and in a performing function.
+;; Before, nothing did: no drop glue covers a field of a Drop type
+;; (matched-drop-payload-of-temporary-never-dropped).  A field moved out
+;; (`(rel (.r b))`), a struct handed on whole, or one returned is left to its
+;; new owner.  The counters prove each shape balances; a double Drop would
+;; show as a negative live count.
+(defn ctr [op : int] : int
+  ```c
+  static int64_t a = 0, f = 0;
+  if (op == 0) return ++a;
+  if (op == 1) return ++f;
+  if (op == 2) return a;
+  return f;
+  ```)
+(defopaque ^affine Res :int)
+(defn mk [k : int] : Res (ctr 0) (:: k Res))
+(defn rel [w : Res] : void (ctr 1) (:: w int) nil)
+(definstance Drop [Res] (drop [x] : void (rel x)))
+(defn peek [^borrow w : Res] : int (:: w int))
+(defstruct Box1 [r : Res n : int])
+(defeffect Tick [] : int)
+(defn live [] : int (- (ctr 2) (ctr 3)))
+(defn mkb [k : int] : Box1 (Box1 (mk k) k))
+(defn eat [b : Box1] : int (let [x (.n b)] (rel (.r b)) x))
+(defn look [^borrow b : Box1] : int (peek (.r b)))
+(defn keep [b : Box1] : Box1 b)
+(defn tk [] : int (let [b (mkb 4)] (+ (perform (Tick)) (peek (.r b)))))
+(defn s1 [] : int (let [b (Box1 (mk 3) 1)] (peek (.r b))))
+(defn s2 [] : int (let [b (mkb 3)] (eat b)))
+(defn s3 [] : int (let [b (mkb 3)] (look b)))
+(defn s4 [] : Box1 (let [b (mkb 3)] b))
+(defn s5 [] : int (let [b (s4)] (.n b)))
+(defn s6 [] : int (let [b (keep (mkb 3))] (+ (.n b) (peek (.r b)))))
+(defn s7 [] : int (let [b (mkb 3)] (rel (.r b)) 0))
+(defn s8 [] : int (let [b (mkb 3) c b] (peek (.r c))))
+(defn main [] : int
+  (s1) (println (live))                                  ; 0
+  (s2) (println (live))                                  ; 0
+  (s3) (println (live))                                  ; 0
+  (s5) (println (live))                                  ; 0
+  (s6) (println (live))                                  ; 0
+  (s7) (println (live))                                  ; 0
+  (s8) (println (live))                                  ; 0
+  (println (handle (tk) (Tick [] k) (resume k 10)))      ; 14
+  (println (live))                                       ; 0
+  (println (ctr 2))                                      ; 8
+  0)

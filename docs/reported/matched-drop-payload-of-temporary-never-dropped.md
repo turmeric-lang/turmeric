@@ -1,5 +1,10 @@
 # A Drop-instance payload matched out of a temporary `Option` is never dropped
 
+> Status: narrowed 2026-12-11. A by-value STRUCT local owning a Drop field
+> now runs its Drop at scope exit (below). Open: a sum or `Option` payload,
+> a struct the body matches on, captures in a lambda or moves on one path
+> only, and the matched temporary this report was filed about.
+
 **Severity: low-medium (a Drop instance that never runs, once per match).**
 Filed 2026-11-30; found while checking
 [closure-returning-affine-capture-drops-it-twice](../archive/closure-returning-affine-capture-drops-it-twice.md).
@@ -43,6 +48,22 @@ closure and nested drop-glue aggregates (`elab_structs.c`, the
 an `(Option T)` payload has no glue at all. The fix is drop glue that calls
 the field's Drop method (making the aggregate move-only, as `needs_drop_glue`
 already does), on both engines; the binder rule below then falls out.
+
+## What is fixed (2026-12-11)
+
+`elab_drop_field_scope_drops` (`src/compiler/elab_forms.c`): a `let` local of
+a non-generic, single-constructor by-value struct, initialised fresh, gets
+`(defer (<Drop.drop> (.r b)))` for each field whose type is a move-only Drop
+opaque, under the rc-field auto-drop's guards (not moved, not consumed).
+Both engines, a performing function included (fixture
+`drop-field-of-struct-local-dropped`).
+
+The move checker does not track a field moved OUT of a struct -- `(rel (.r
+b))` is accepted, twice in a row too -- so the drop is skipped whenever the
+field, or the struct itself, is used other than as a `^borrow` argument or a
+read of another field. Those shapes keep the old leak rather than risk a
+double Drop: a `match` on the struct, a lambda that captures it, and a field
+moved out on one `if` arm only.
 
 ## Why it matters next door
 
