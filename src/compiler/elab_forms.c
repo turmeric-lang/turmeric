@@ -4633,6 +4633,13 @@ static bool cell_plain_data_type(const Type *t, const AdtDef **stack, int depth,
          * (cell_elem_type_ok's TY_FN). */
         case TY_FN:
             return depth > 0;
+        /* aggregate-mut-captured-by-lambda-copied-compiled: an `rc` or `ref`
+         * field of a struct the cell holds.  The local moves into the cell,
+         * so its own scope-exit field drop does not run; what a `set!`
+         * replaces, and the cell's last value, leak (the cell has no glue
+         * for a struct yet).  A leak, never a free of what the lambda reads. */
+        case TY_RC: case TY_REF: case TY_LREF:
+            return depth > 0;
         case TY_ADT: case TY_APP: {
             AdtDef *def = NULL;
             Type args[16];
@@ -11195,10 +11202,10 @@ Expr *elab_gen(Elab *e, const Form *call) {
 
     /* The state struct holds a COPY of every captured variable.  A `^mut`
      * of a type cell_elem_type_ok accepts -- a number, a container, a
-     * closure, a plain struct or sum -- is already a shared cell by now
-     * (elab_let_mut_to_cell), so only a captured `^mut` of another type (an
-     * aggregate holding a closure, an rc, a ref) reaches here; assigning it would change the generator's copy
-     * and nothing else, so it is refused. */
+     * closure, an rc, a struct or sum of those -- is already a shared cell by
+     * now (elab_let_mut_to_cell), so only a captured `^mut` of another type
+     * (a bare `ref`, a pointer) reaches here; assigning it would change the
+     * generator's copy and nothing else, so it is refused. */
     for (uint32_t ci = 0; ci < n_caps; ci++) {
         const Binding *cb = def->captures[ci];
         if (cb && cb->is_mut && gen_sets_binding(body_expr, cb)) {
@@ -11206,10 +11213,9 @@ Expr *elab_gen(Elab *e, const Form *call) {
                       "gen body assigns the captured ^mut variable '%s' of type %s: "
                       "a generator keeps its own copy of what it captures, so the "
                       "assignment would never reach the variable (a ^mut number, "
-                      "container, closure, or plain struct or sum is shared with "
-                      "a gen; a struct or sum holding a closure, an rc or a ref "
-                      "is not -- hold the state in a struct or vector the gen "
-                      "mutates through)",
+                      "container, closure, rc, or struct or sum of those is "
+                      "shared with a gen; a bare ref or pointer is not -- hold "
+                      "the state in a struct or vector the gen mutates through)",
                       cb->name ? cb->name->name : "?", type_name(cb->type));
             return NULL;
         }

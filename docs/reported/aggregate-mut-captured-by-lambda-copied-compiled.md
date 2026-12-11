@@ -14,6 +14,18 @@ agree on every engine (fixtures `mut-aggregate-captured-by-lambda`,
 `mut-aggregate-captured-by-lambda-effects`, `mut-struct-captured-by-lambda-freed`,
 `gen-set-captured-mut-struct`). What is left is the types below.
 
+**Narrowed 2026-12-11: a struct or sum holding an `rc` or a `ref` now
+moves into the cell too** (direction 2). `cell_plain_data_type` admits an
+`rc`/`ref` field; the local moves into the cell, so its own scope-exit field
+drop does not run, and what a `set!` replaces and the cell's last value leak
+(the cell has no glue for a struct yet) -- never a free of what a lambda
+reads. A lambda's own `set!`, a `perform`, and a generator's `set!` agree on
+every engine (`mut-owning-field-struct-captured-by-lambda`; the generator
+assignment was refused). **Left: a bare `^mut ref`** -- `(let [^mut r (ref 1)
+f (fn [] (deref r))] (set! r (ref 2)) (f))` prints `1` compiled and `2`
+interpreted -- which needs a cell that owns the box, as the rc cell owns its
+count.
+
 Narrowed again 2026-12-06: the first pass admitted a bare container but not
 one nested in a struct or sum, so `(Option (Vec int))`, `(Result (Vec int)
 cstr)`, `(defdata Bx (B (Vec int)) (E))` and a struct with a Vec field still

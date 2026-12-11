@@ -1,0 +1,34 @@
+;; A `^mut` struct with an owning field (an `rc`, a `ref`) captured by a
+;; lambda moves into the shared cell, so the lambda reads the value the local
+;; holds now, on every engine (aggregate-mut-captured-by-lambda-copied-compiled:
+;; compiled, it read the value the local had when the lambda was made).  What
+;; a `set!` replaces, and the cell's last value, leak -- never a free of what
+;; the lambda still reads -- so this is not leak-checked.
+(defeffect Tick [] : int)
+(defstruct HR [n : int r : rc<int>])
+(defstruct HF [n : int r : ref<int>])
+(defn gen-part [] : nil
+  (let [^mut p (HR 1 (rc/of 10))
+        g (gen [] (set! p (HR 2 (rc/of 20))) (yield (deref (.r p)))
+                  (set! p (HR 3 (rc/of 30))) (yield (.n p)))]
+    (println (gen-unwrap (gen-next g)))                ; 20
+    (println (deref (.r p)))                           ; 20
+    (println (gen-unwrap (gen-next g)))                ; 3
+    (println (.n p))))                                 ; 3
+
+(defn main [] : int
+  (let [^mut h (HF 1 (ref 5)) f (fn [] : int (+ (.n h) (deref (.r h))))]
+    (set! h (HF 2 (ref 6)))
+    (println (f)))                                     ; 8
+  (let [^mut h (HR 1 (rc/of 5))
+        bump (fn [] : nil (set! h (HR (+ (.n h) 10) (rc/of 7))))
+        f (fn [] : int (+ (.n h) (deref (.r h))))]
+    (bump)
+    (println (f))                                      ; 18
+    (bump)
+    (println (f)))                                     ; 28
+  (let [^mut h (HR 1 (rc/of 5)) f (fn [] : int (+ (.n h) (deref (.r h))))]
+    (println (handle (let [t (perform (Tick))] (set! h (HR t (rc/of 9))) (f))
+               (Tick [] k) (resume k 40))))            ; 49
+  (gen-part)
+  0)
