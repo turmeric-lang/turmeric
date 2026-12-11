@@ -1,5 +1,8 @@
 # A closure field of a struct temporary is never freed
 
+> Status: resolved 2026-12-11, the day it was filed (fixture
+> `fnfield-of-temp-struct-released`, leak-checked).
+
 **Severity: low (leak, one closure env per call).** Found 2026-12-11 closing
 [rc-field-of-temp-struct-never-released](../archive/rc-field-of-temp-struct-never-released.md).
 Compiled path.
@@ -28,10 +31,17 @@ closure field. `elab_bind_rc_struct_temp` and
 `elab_bind_closure_sum_struct_temp` bind the rc and closure-sum shapes; a bare
 `fn` field has no such route.
 
-## Fix directions
+## Fix
 
-- Bind the temporary as those two do and let the struct local's drop free the
-  closure, when the callee builds the closure fresh (the emitter's proof for a
-  named local, whatever makes `(let [m (mk 4)] ..)` clean).
-- Then let `elab_bind_rc_struct_temp` accept a `fn` field beside its rc
-  fields.
+- `elab_bind_fnfield_struct_temp` (`src/compiler/elab_owned.c`, called beside
+  `elab_bind_rc_struct_temp` in `elab_typeclasses.c`) binds the temporary of a
+  plain field read, `(let [__fst_N (mk 4)] (.n __fst_N))`, and hands the temp
+  to `elab_fnfield_own_arg_temp` -- the owner a call argument's temp is. The
+  end-of-program walk frees the closures when the init built them fresh, so a
+  callee returning a global struct is left alone. Compiled only; the
+  interpreter never frees a closure.
+- `elab_bind_rc_struct_temp` accepts `fn` fields beside its rc fields and makes
+  the temp their owner the same way, a read of an rc field included when the
+  rc's pointee is plain data (`ov_rc_of_plain`). Its ownership walk is handed
+  the `let` without the rc drop defers: each captures the temp to read an rc
+  field at scope exit, which the walk would take for the closures leaving.

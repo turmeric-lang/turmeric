@@ -8307,6 +8307,12 @@ static Expr *elab_method_call_impl(Elab *e, const Form *call) {
                                 Expr *rs = elab_bind_rc_struct_temp(e, out);
                                 if (rs != out) return rs;
                             }
+                            /* fnfield-of-temp-struct-never-released: and one
+                             * whose closures the read does not take. */
+                            {
+                                Expr *fs = elab_bind_fnfield_struct_temp(e, out);
+                                if (fs != out) return fs;
+                            }
                             return elab_hoist_control_operands(e, out);
                         }
                     }

@@ -29921,13 +29921,31 @@ Expr *elab_bind_closure_sum_struct_temp(Elab *e, Expr *gf) {
     return let;
 }
 
+/* An `rc` whose pointee cannot hold a closure: a plain value, or a
+ * non-generic one-constructor struct of plain values. */
+static bool ov_rc_of_plain(Type t) {
+    if (t.kind != TY_RC) return false;
+    if (t.as.rc.inner != TY_ADT) return ov_cstemp_plain_kind(t.as.rc.inner);
+    const AdtDef *d = t.as.rc.adt_def;
+    if (!d || d->n_ctors != 1 || !d->ctors || !d->ctors[0] || d->n_type_params > 0)
+        return false;
+    const CtorDef *c = d->ctors[0];
+    for (uint32_t j = 0; j < c->n_fields; j++) {
+        const CtorField *cf = &c->fields[j];
+        if (cf->erased_adt || cf->drop_inner_def) return false;
+        if (!ov_cstemp_plain_kind(cf->full_type ? cf->full_type->kind : cf->kind)) return false;
+    }
+    return true;
+}
+
 /* The rc field read of a `let` elab_bind_rc_struct_temp built, or NULL: one
  * binding, a body `(do (.f __st_N) (defer (rc/drop (.g __st_N)))...)`. */
 static const Expr *elab_rc_temp_bound_read(const Expr *let) {
     if (!let || let->kind != EX_LET || let->as.let_.n != 1) return NULL;
     const Binding *tb = let->as.let_.bindings[0].binding;
     const Expr *body = let->as.let_.body;
-    if (!tb || !body || body->kind != EX_DO || body->as.do_.n < 2) return NULL;
+    if (!tb || !tb->name || strncmp(tb->name->name, "__st_", 5) != 0) return NULL;
+    if (!body || body->kind != EX_DO || body->as.do_.n < 1) return NULL;
     const Expr *rd = body->as.do_.items[0];
     if (!rd || rd->kind != EX_GET_FIELD || rd->type.kind != TY_RC) return NULL;
     const Expr *sv = rd->as.get_field_.struct_expr;
@@ -29997,7 +30015,7 @@ bool elab_rc_field_of_owned_temp(const Expr *gf) {
         const CtorField *cf = &c->fields[j];
         TypeKind k = cf->full_type ? cf->full_type->kind : cf->kind;
         if (cf->erased_adt || cf->drop_inner_def) return false;
-        if (k != TY_RC && !ov_cstemp_plain_kind(k)) return false;
+        if (k != TY_RC && k != TY_FN && !ov_cstemp_plain_kind(k)) return false;
     }
     return true;
 }
@@ -30042,15 +30060,23 @@ Expr *elab_bind_rc_struct_temp(Elab *e, Expr *gf) {
     } else if (!ov_cstemp_plain_kind(gf->type.kind)) {
         return gf;
     }
-    bool any_rc = false;
+    bool any_rc = false, any_fn = false;
     for (uint32_t j = 0; j < c->n_fields; j++) {
         const CtorField *cf = &c->fields[j];
         TypeKind k = cf->full_type ? cf->full_type->kind : cf->kind;
         if (cf->erased_adt || cf->drop_inner_def) return gf;
         if (k == TY_RC) { if (j != skip) any_rc = true; continue; }
+        if (k == TY_FN) { any_fn = true; continue; }
         if (!ov_cstemp_plain_kind(k)) return gf;
     }
-    if (!any_rc) return gf;
+    /* fnfield-of-temp-struct-never-released: closures beside the rc fields
+     * are owned by the bound temp as elab_bind_fnfield_struct_temp's is.
+     * The interpreter never frees a closure, so there only the rc fields
+     * count. */
+    bool own_fn = any_fn && !g_interpret_mode && elab_type_owns_boxed_fnfield(s->type) &&
+                  (!fnfield_result_can_carry(gf->type) || ov_rc_of_plain(gf->type)) &&
+                  !elab_owned_struct_owns_containers(&s->type);
+    if (!any_rc && !own_fn) return gf;
     Span sp = gf->span;
     char nm[40];
     snprintf(nm, sizeof nm, "__st_%u", elab_fresh_id(e));
@@ -30102,6 +30128,71 @@ Expr *elab_bind_rc_struct_temp(Elab *e, Expr *gf) {
     let->as.let_.bindings = lb;
     let->as.let_.n = 1;
     let->as.let_.body = body;
+    /* The ownership walk is handed the let as it would be with no drops:
+     * each drop defer captures the temp to read an rc field at scope exit,
+     * which the walk takes for a copy of the closures leaving -- it reads
+     * no closure, and runs beside the free.  A read of an rc field the walk
+     * takes for the closures leaving as the result too; its pointee was
+     * checked above to hold none (ov_rc_of_plain), so the walk sees a body
+     * that reads nothing. */
+    if (own_fn) {
+        Expr *shadow = expr_new(e->arena, EX_LET, gf->type, sp);
+        shadow->as.let_.bindings = lb;
+        shadow->as.let_.n = 1;
+        shadow->as.let_.body = gf->type.kind == TY_RC
+            ? expr_new(e->arena, EX_NIL_LIT, TYPE_NIL, sp) : gf;
+        elab_fnfield_own_arg_temp(e, tb, s, shadow);
+    }
+    return let;
+}
+
+/* fnfield-of-temp-struct-never-released: `(.n (mk 4))` -- a plain field read
+ * off a struct a call returns, whose `fn` fields own the closures the callee
+ * built.  Nothing named the temporary, so nothing freed them; the same read
+ * through `(let [m (mk 4)] (.n m))` is clean.  Bind it, `(let [__fst_N (mk
+ * 4)] (.n __fst_N))`, and let the temp own the closures as a call argument's
+ * temp does (elab_fnfield_own_arg_temp): the end-of-program walk frees them
+ * when the init built them fresh.  Compiled only, as there. */
+Expr *elab_bind_fnfield_struct_temp(Elab *e, Expr *gf) {
+    if (g_interpret_mode || !gf || gf->kind != EX_GET_FIELD) return gf;
+    if (!ov_cstemp_plain_kind(gf->type.kind)) return gf;
+    Expr *s = gf->as.get_field_.struct_expr;
+    const Expr *ps = s;
+    while (ps && ps->kind == EX_ASCRIBE) ps = ps->as.ascribe_.inner;
+    if (!ps || ps->kind != EX_CALL || ps->as.call_.fn_expr || ps->as.call_.ptr_sig) return gf;
+    if (!s || s->type.kind != TY_ADT || !elab_type_owns_boxed_fnfield(s->type) ||
+        elab_owned_struct_owns_containers(&s->type))
+        return gf;
+    const AdtDef *def = gf->as.get_field_.adt_def;
+    const CtorDef *c = gf->as.get_field_.adt_ctor;
+    if (!def || !c || def->n_ctors != 1 || def->is_heap || def->is_opaque ||
+        def->n_type_params > 0)
+        return gf;
+    /* Only closures beside plain values: an rc or container field is the
+     * business of the passes above. */
+    for (uint32_t j = 0; j < c->n_fields; j++) {
+        const CtorField *cf = &c->fields[j];
+        TypeKind k = cf->full_type ? cf->full_type->kind : cf->kind;
+        if (cf->erased_adt || cf->drop_inner_def) return gf;
+        if (k == TY_FN) continue;
+        if (!ov_cstemp_plain_kind(k)) return gf;
+    }
+    Span sp = gf->span;
+    char nm[40];
+    snprintf(nm, sizeof nm, "__fst_%u", elab_fresh_id(e));
+    Binding *tb = binding_new(e, intern_cstr(e->st, nm), s->type, false, false, sp);
+    LetBinding *lb = (LetBinding *)arena_alloc(e->arena, sizeof(LetBinding));
+    memset(lb, 0, sizeof *lb);
+    lb->binding = tb;
+    lb->init = s;
+    Expr *v = expr_new(e->arena, EX_VAR, s->type, sp);
+    v->as.var.binding = tb;
+    gf->as.get_field_.struct_expr = v;
+    Expr *let = expr_new(e->arena, EX_LET, gf->type, sp);
+    let->as.let_.bindings = lb;
+    let->as.let_.n = 1;
+    let->as.let_.body = gf;
+    elab_fnfield_own_arg_temp(e, tb, s, let);
     return let;
 }
 

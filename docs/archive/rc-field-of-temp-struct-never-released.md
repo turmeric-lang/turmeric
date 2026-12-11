@@ -2,8 +2,8 @@
 
 > Status: resolved 2026-12-11. The last rc shape, the OTHER rc fields of a
 > temporary whose rc field is read, is released (below). A temporary that
-> also holds a closure field is a closure-ownership leak and moved to
-> [fnfield-of-temp-struct-never-released](../reported/fnfield-of-temp-struct-never-released.md).
+> also holds a closure field was a closure-ownership leak, released the same
+> day: [fnfield-of-temp-struct-never-released](fnfield-of-temp-struct-never-released.md).
 
 **Severity: low (leak, one count per call).** Never a use-after-free: the
 count is kept, not released. Flag-independent, compiled path. Filed

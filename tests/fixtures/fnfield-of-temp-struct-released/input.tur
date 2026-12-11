@@ -1,0 +1,43 @@
+;; A plain field read off a struct a call returns, whose `fn` field holds a
+;; closure the callee built, frees that closure after the read -- as the same
+;; read through a named local does.  Before, the closure env leaked
+;; (fnfield-of-temp-struct-never-released).  A constructor written in place,
+;; a callee handing its argument back, a global struct (never freed) and a
+;; function that performs.  A struct with rc fields beside the closure
+;; releases those too, a read of an rc field included.
+(defstruct Fx [f : (fn [int] int) n : int])
+(defeffect Tick [] : int)
+(def gfx : Fx (Fx (fn [y : int] : int (+ y 100)) 9))
+(defn mk [k : int] : Fx (Fx (fn [y : int] : int (+ y k)) (+ k 1)))
+(defn back [x : Fx] : Fx x)
+(defn get-g [] : Fx gfx)
+(defstruct ^move Blob [tag : int])
+(defstruct Mix [h : rc<Blob> f : (fn [int] int) n : int])
+(defstruct Mix2 [h : rc<Blob> f : (fn [int] int) q : rc<Blob>])
+(def gmx : Mix (Mix (rc/of (make-struct Blob 1)) (fn [y : int] : int (+ y 50)) 8))
+(defn mx [x : rc<Blob> k : int] : Mix (Mix x (fn [y : int] : int (+ y k)) k))
+(defn mx2 [x : rc<Blob> k : int] : Mix2 (Mix2 (rc/clone x) (fn [y : int] : int (+ y k)) x))
+(defn get-gmx [] : Mix gmx)
+(defn tk2 [a : rc<Blob>] : int
+  (+ (perform (Tick)) (rc/strong-count (.h (mx (rc/clone a) 1)))))
+(defn tk [k : int] : int (+ (perform (Tick)) (.n (mk k))))
+(defn main [] : int
+  (println (.n (mk 4)))                                           ; 5
+  (println (.n (Fx (fn [y : int] : int (+ y 2)) 7)))             ; 7
+  (println (.n (back (mk 6))))                                    ; 7
+  (println (.n (get-g)))                                          ; 9
+  (println ((.f gfx) 1))                                          ; 101
+  (println (handle (tk 2) (Tick [] k) (resume k 10)))             ; 13
+  (let [i 0] (println (+ i (.n (mk 1)))))                         ; 2
+  (let [a (rc/of (make-struct Blob 7))]
+    (println (.n (mx (rc/clone a) 4)))                            ; 4
+    (let [v (.h (mx (rc/clone a) 4))] (println (rc/strong-count a)))  ; 2
+    (println (rc/strong-count (.h (mx (rc/clone a) 4))))          ; 2
+    (let [v (.q (mx2 (rc/clone a) 4))] (println (rc/strong-count a)))  ; 2
+    (println (handle (tk2 a) (Tick [] k) (resume k 10)))          ; 12
+    (println (rc/strong-count a)))                                ; 1
+  (println (.n (get-gmx)))                                        ; 8
+  (println (rc/strong-count (.h (get-gmx))))                      ; 2
+  (println ((.f gmx) 1))                                          ; 51
+  (println (rc/strong-count (.h gmx)))                            ; 1
+  0)
