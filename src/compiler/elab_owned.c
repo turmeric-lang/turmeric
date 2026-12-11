@@ -20336,6 +20336,64 @@ static bool ov_whole_struct_drop_before(Elab *e, Binding *v, Expr **slot, Span s
     return true;
 }
 
+/* struct-sum-field-handed-out-leaks: is `b` the container binder of `arm`
+ * -- a constructor pattern whose every other part owns nothing -- so that
+ * handing `b` on hands on all the arm's payload holds? */
+static bool ov_arm_sole_container_binder(const MatchArm *arm, const Binding *b) {
+    const MatchPattern *pt = arm ? &arm->pattern : NULL;
+    if (!pt || !b || !pt->ctor || pt->is_var || !ov_is_container(&b->type) ||
+        pt->n_bindings != pt->ctor->n_fields)
+        return false;
+    bool found = false;
+    for (uint32_t j = 0; j < pt->n_bindings; j++) {
+        const Binding *pj = pt->bindings[j];
+        if (pj == b) {
+            if (found) return false;
+            found = true;
+            continue;
+        }
+        if (!pj || !ov_owns_nothing(pj->type, 0)) return false;
+    }
+    return found;
+}
+
+/* ...and the `match` under `root` (outside the lambdas it writes) with the
+ * arm that binds `b`, when `b` is such a binder of a match on an optional
+ * container or carrier sum of containers. */
+typedef struct {
+    const Binding  *b;
+    const Expr     *m;
+    const MatchArm *arm;
+} OvBinderMatch;
+static bool ov_binder_match_visit(const Expr *c, void *ud) {
+    OvBinderMatch *u = (OvBinderMatch *)ud;
+    if (c->kind == EX_FN || c->kind == EX_FN_DEF || c->kind == EX_CLOSURE) return false;
+    if (c->kind == EX_MATCH) {
+        for (uint32_t a = 0; a < c->as.match_.n_arms; a++) {
+            const MatchPattern *pt = &c->as.match_.arms[a].pattern;
+            for (uint32_t j = 0; pt->bindings && j < pt->n_bindings; j++)
+                if (pt->bindings[j] == u->b) {
+                    u->m = c;
+                    u->arm = &c->as.match_.arms[a];
+                    return true;
+                }
+        }
+    }
+    return cps_visit_children(c, ov_binder_match_visit, ud);
+}
+static const Expr *ov_sum_binder_scrutinee(const Expr *root, const Expr *y) {
+    y = ov_peel(y);
+    if (!root || !y || y->kind != EX_VAR || !y->as.var.binding) return NULL;
+    OvBinderMatch u = { y->as.var.binding, NULL, NULL };
+    (void)ov_binder_match_visit(root, &u);
+    if (!u.m || u.m->as.match_.non_exhaustive ||
+        !ov_arm_sole_container_binder(u.arm, y->as.var.binding))
+        return NULL;
+    const Expr *sc = ov_peel(u.m->as.match_.scrutinee);
+    if (!sc || !(ov_optc_inner(&sc->type, NULL) || ov_csum_def(&sc->type))) return NULL;
+    return sc;
+}
+
 /* P5: the conditional hand-off of a struct local's container, as
  * ov_cond_handoff's of a container local.  The `let`'s value hands the
  * container at field `fi` of `v` (`l` NULL), or at the nested leaf `l`, on
@@ -20377,6 +20435,11 @@ typedef struct {
      * the field) */
     Expr          *els[8];
     uint32_t       n_els;
+    /* (the container binders of the arm being walked of a `match` on the
+     * field itself, `(match (.r h) (Ok v) v ...)`: a leaf naming one hands
+     * the field on -- the arm's only part that owns anything) */
+    const Binding *bal[8];
+    uint32_t       n_bal;
 } OvSvHand;
 /* Is `node` an argument of a constructor call `c` (or of one nested in its
  * arguments), all evaluated unconditionally -- `(vec-push! rows (Acc (.xs a)
@@ -20771,14 +20834,27 @@ static void ov_sv_hand_leaves(OvSvHand *h, Expr **slot, int d) {
     }
     if (x->kind == EX_MATCH) {
         if (x->as.match_.non_exhaustive || x->as.match_.n_arms == 0) { h->bad = true; return; }
-        for (uint32_t a = 0; a < x->as.match_.n_arms; a++)
+        const Expr *sc = ov_peel(x->as.match_.scrutinee);
+        bool fsum = !h->n_takes && sc && sc->kind == EX_GET_FIELD && ov_is_v_var(h->w, sc) &&
+                    (ov_optc_inner(&sc->type, NULL) || ov_csum_def(&sc->type));
+        for (uint32_t a = 0; a < x->as.match_.n_arms; a++) {
+            const MatchArm *arm = &x->as.match_.arms[a];
+            uint32_t sb = h->n_bal;
+            for (uint32_t j = 0; fsum && arm->pattern.bindings && j < arm->pattern.n_bindings;
+                 j++)
+                if (h->n_bal < 8 && ov_arm_sole_container_binder(arm, arm->pattern.bindings[j]))
+                    h->bal[h->n_bal++] = arm->pattern.bindings[j];
             ov_sv_hand_leaves(h, &x->as.match_.arms[a].body, d + 1);
+            h->n_bal = sb;
+        }
         return;
     }
     const Expr *pi = ov_peel_identity(x);
     bool al = false;
     for (uint32_t i = 0; pi && pi->kind == EX_VAR && i < h->n_al && !al; i++)
         al = pi->as.var.binding == h->al[i];
+    for (uint32_t i = 0; pi && pi->kind == EX_VAR && i < h->n_bal && !al; i++)
+        al = pi->as.var.binding == h->bal[i];
     if (al || ov_is_v_var(h->w, x) || (pi && pi != x && ov_is_v_var(h->w, pi))) {
         if (h->n_hand == OV_MAX_ALIAS) { h->bad = true; return; }
         h->hand[h->n_hand++] = x;
@@ -23796,6 +23872,11 @@ static bool ov_let_leaves_yield_fresh(const Expr *x, const Expr *body, int depth
     uint8_t spath[OV_MAX_ALIAS][4];
     uint32_t spn[OV_MAX_ALIAS];
     uint32_t ns = 0;
+    /* (the leaves that are a binder of a struct local's sum field) */
+    const Expr *bargs[OV_MAX_ALIAS];
+    uint32_t bbix[OV_MAX_ALIAS], bfi[OV_MAX_ALIAS];
+    bool bopt[OV_MAX_ALIAS];
+    uint32_t nb = 0;
     for (uint32_t i = 0; i < L.n_other; i++) {
         const Expr *y = L.other[i];
         /* (a leaf that names a struct local's container -- a binding of
@@ -23834,6 +23915,20 @@ static bool ov_let_leaves_yield_fresh(const Expr *x, const Expr *body, int depth
                 for (uint32_t j = 0; pb && pb->owned_sum_handoff && j < x->as.let_.n && !own; j++)
                     own = x->as.let_.bindings[j].binding == pb;
                 if (own && ov_payload_hand_leaf(y, pb)) continue;
+            }
+            /* (the container binder of an arm of a `match` on a struct
+             * local's sum field, `(match (.r h) (Ok v) v ...)`, hands that
+             * field on: its scope drops it on the other leaves --
+             * ov_sv_hand_leaves -- below) */
+            if (!ych && y->kind == EX_VAR && !elab_let_is_ctl_hoist(x)) {
+                const Expr *bsc = ov_sum_binder_scrutinee(body, y);
+                bool boptc = bsc && ov_optc_inner(&bsc->type, NULL);
+                if (bsc && nb == OV_MAX_ALIAS) return false;
+                if (bsc && ov_let_sum_field_read(x, bsc, boptc, &bbix[nb], &bfi[nb])) {
+                    bopt[nb] = boptc;
+                    bargs[nb++] = y;
+                    continue;
+                }
             }
             if ((!ych && y->kind == EX_VAR) || !ov_is_container(&y->type) ||
                 elab_let_is_ctl_hoist(x) || ns == OV_MAX_ALIAS)
@@ -23954,6 +24049,24 @@ static bool ov_let_leaves_yield_fresh(const Expr *x, const Expr *body, int depth
         g_ov_later_lb = sll;
         g_ov_later_n = sln;
         if (!ok || freed || w.n_sets) return false;
+    }
+    /* Each struct local's sum field a binder leaf hands on: the struct owns
+     * it fresh, and the rest of the `let` only lends it (the binder leaves
+     * and the field's drops trailing the others exempt). */
+    for (uint32_t k = 0; k < nb; k++) {
+        bool seen = false;
+        for (uint32_t q = 0; q < k && !seen; q++) seen = bbix[q] == bbix[k] && bfi[q] == bfi[k];
+        if (seen) continue;
+        const Expr *hand[OV_MAX_ALIAS];
+        uint32_t nh = 0;
+        for (uint32_t q = k; q < nb; q++)
+            if (bbix[q] == bbix[k] && bfi[q] == bfi[k]) {
+                if (bopt[q] != bopt[k]) return false;
+                hand[nh++] = bargs[q];
+            }
+        if (!ov_let_sum_field_owned(x, bbix[k], bfi[k], bopt[k], hand, nh, L.drops, L.n_drops,
+                                    false, depth))
+            return false;
     }
     return true;
 }

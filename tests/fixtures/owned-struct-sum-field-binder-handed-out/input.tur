@@ -1,0 +1,61 @@
+;; owned-containers P5 (struct-sum-field-handed-out-leaks): a function whose
+;; value is the container binder of an arm of a `match` on the sum field of a
+;; struct local built fresh, `(match (.r h) (Ok v) v (Err e) (vec-new))`,
+;; hands that field on: the caller frees what it reads and a push takes it.
+;; The local drops the field on the arms that do not hand it on.
+(defstruct H [r : (Result (Vec int) cstr) n : int])
+(defstruct H2 [r : (Result (Vec int) (Vec int)) xs : (Vec int) o : (Option (Vec int))])
+(defn rl [r : (Result (Vec int) cstr)] : int
+  (match r (Ok v) (vec-len v) (Err e) -1))
+(defn mk [n : int] : (Result (Vec int) cstr)
+  (if (> n 0) (ok (vec-of n n)) (err "z")))
+(defn mk2 [n : int] : (Result (Vec int) (Vec int))
+  (if (> n 0) (ok (vec-of n n)) (err (vec-of 1 2 3 4 5))))
+(defn hm [n : int] : (Vec int)
+  (let [h (H (mk n) 7)] (match (.r h) (Ok v) v (Err e) (vec-new))))
+(defn hm-lend [n : int] : (Vec int)
+  (let [h (H (mk n) 7)]
+    (match (.r h)
+      (Ok v) (do (println (vec-len v)) (vec-of 9))
+      (Err e) (vec-new))))
+(defn hm-if [n : int d : bool] : (Vec int)
+  (let [h (H (mk n) 7)]
+    (match (.r h)
+      (Ok v) (if d v (vec-of 8 8 8))
+      (Err e) (vec-new))))
+(defn hm2 [n : int] : (Vec int)
+  (let [h (H2 (mk2 n) (vec-of 1) (some (vec-of 5)))]
+    (match (.r h) (Ok v) v (Err e) e)))
+(defn hm2-keep-err [n : int] : (Vec int)
+  (let [h (H2 (mk2 n) (vec-of 1) (some (vec-of 5)))]
+    (match (.r h) (Ok v) v (Err e) (vec-of 7))))
+(defn ho [d : bool] : (Vec int)
+  (let [h (H2 (mk2 1) (vec-of 1) (if d (some (vec-of 5 6)) (none)))]
+    (match (.o h) (Some v) v (None) (vec-of 4))))
+(defn hpush [w : (Vec (Vec int)) n : int] : (Vec int)
+  (let [h (H (mk n) 7)]
+    (match (.r h)
+      (Ok v) (do (vec-push! w v) (vec-new))
+      (Err e) (vec-new))))
+(defn main [] : int
+  (println (vec-len (hm 2)))
+  (println (vec-len (hm 0)))
+  (println (vec-len (hm-lend 3)))
+  (println (vec-len (hm-lend 0)))
+  (println (vec-len (hm-if 3 true)))
+  (println (vec-len (hm-if 3 false)))
+  (println (vec-len (hm-if 0 false)))
+  (println (vec-len (hm2 2)))
+  (println (vec-len (hm2 0)))
+  (println (vec-len (hm2-keep-err 2)))
+  (println (vec-len (hm2-keep-err 0)))
+  (println (vec-len (ho true)))
+  (println (vec-len (ho false)))
+  (let [w : (Vec (Vec int)) (vec-new)]
+    (println (vec-len (hpush w 4)))
+    (println (vec-len w)))
+  (let [w : (Vec (Vec int)) (vec-new)]
+    (vec-push! w (hm 6))
+    (vec-push! w (hm2 0))
+    (println (+ (vec-len (vec-get w 0)) (vec-len (vec-get w 1)))))
+  0)
