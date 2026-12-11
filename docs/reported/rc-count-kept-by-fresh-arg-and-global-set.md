@@ -2,7 +2,7 @@
 
 **Severity: low (a strong count is never released -- a leak of the block,
 never an early free).** Flag-independent, both engines. Found 2026-12-10
-probing [rc-field-of-temp-struct-never-released](rc-field-of-temp-struct-never-released.md),
+probing [rc-field-of-temp-struct-never-released](../archive/rc-field-of-temp-struct-never-released.md),
 whose remaining shape is one case of the first half.
 
 **Narrowed 2026-12-10: both halves are fixed for their common shapes.**

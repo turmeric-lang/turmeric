@@ -29921,6 +29921,30 @@ Expr *elab_bind_closure_sum_struct_temp(Elab *e, Expr *gf) {
     return let;
 }
 
+/* The rc field read of a `let` elab_bind_rc_struct_temp built, or NULL: one
+ * binding, a body `(do (.f __st_N) (defer (rc/drop (.g __st_N)))...)`. */
+static const Expr *elab_rc_temp_bound_read(const Expr *let) {
+    if (!let || let->kind != EX_LET || let->as.let_.n != 1) return NULL;
+    const Binding *tb = let->as.let_.bindings[0].binding;
+    const Expr *body = let->as.let_.body;
+    if (!tb || !body || body->kind != EX_DO || body->as.do_.n < 2) return NULL;
+    const Expr *rd = body->as.do_.items[0];
+    if (!rd || rd->kind != EX_GET_FIELD || rd->type.kind != TY_RC) return NULL;
+    const Expr *sv = rd->as.get_field_.struct_expr;
+    if (!sv || sv->kind != EX_VAR || sv->as.var.binding != tb) return NULL;
+    for (uint32_t i = 1; i < body->as.do_.n; i++) {
+        const Expr *d = body->as.do_.items[i];
+        if (!d || d->kind != EX_DEFER || !d->as.defer_.is_drop_glue) return NULL;
+        const Expr *dr = d->as.defer_.body;
+        if (!dr || dr->kind != EX_RC_DROP) return NULL;
+        const Expr *f = dr->as.rc_drop_.expr;
+        if (!f || f->kind != EX_GET_FIELD) return NULL;
+        const Expr *fv = f->as.get_field_.struct_expr;
+        if (!fv || fv->kind != EX_VAR || fv->as.var.binding != tb) return NULL;
+    }
+    return rd;
+}
+
 /* rc-field-of-temp-struct-never-released: is `gf` a read of an `rc` field off
  * a struct a call (or a constructor written there) returns, whose other
  * fields are plain values or rc handles?  Its count is the temporary's own
@@ -29943,6 +29967,15 @@ bool elab_rc_field_of_owned_temp(const Expr *gf) {
             return false;
         ps = gf->as.let_.bindings[0].init;
         gf = body;
+    } else if (gf && gf->kind == EX_LET) {
+        /* elab_bind_rc_struct_temp's binding of an rc field read whose
+         * struct has another rc field: `(let [__st_N (two r)] (do (.p __st_N)
+         * (defer (rc/drop (.q __st_N)))))` -- the read is the temporary's
+         * count, the other fields are dropped at the let's exit. */
+        const Expr *rd = elab_rc_temp_bound_read(gf);
+        if (!rd) return false;
+        ps = gf->as.let_.bindings[0].init;
+        gf = rd;
     }
     if (!gf || gf->kind != EX_GET_FIELD || gf->type.kind != TY_RC) return false;
     if (!ps) ps = gf->as.get_field_.struct_expr;
@@ -29997,13 +30030,24 @@ Expr *elab_bind_rc_struct_temp(Elab *e, Expr *gf) {
     if (!def || !c || def->n_ctors != 1 || def->is_heap || def->is_opaque ||
         def->n_type_params > 0 || s->type.kind != TY_ADT)
         return gf;
-    if (!ov_cstemp_plain_kind(gf->type.kind)) return gf;
+    /* A read of an rc field hands that field's count out (see
+     * elab_rc_field_of_owned_temp), so it is bound only when ANOTHER rc field
+     * is there to release; `skip` is the read field, which is not dropped. */
+    uint32_t skip = UINT32_MAX;
+    if (gf->type.kind == TY_RC) {
+        skip = gf->as.get_field_.field_idx;
+        if (skip >= c->n_fields) return gf;
+        const CtorField *rf = &c->fields[skip];
+        if ((rf->full_type ? rf->full_type->kind : rf->kind) != TY_RC) return gf;
+    } else if (!ov_cstemp_plain_kind(gf->type.kind)) {
+        return gf;
+    }
     bool any_rc = false;
     for (uint32_t j = 0; j < c->n_fields; j++) {
         const CtorField *cf = &c->fields[j];
         TypeKind k = cf->full_type ? cf->full_type->kind : cf->kind;
         if (cf->erased_adt || cf->drop_inner_def) return gf;
-        if (k == TY_RC) { any_rc = true; continue; }
+        if (k == TY_RC) { if (j != skip) any_rc = true; continue; }
         if (!ov_cstemp_plain_kind(k)) return gf;
     }
     if (!any_rc) return gf;
@@ -30023,14 +30067,15 @@ Expr *elab_bind_rc_struct_temp(Elab *e, Expr *gf) {
      * (byvalue-struct-field-leak, elab_forms.c). */
     uint32_t n_rc = 0;
     for (uint32_t j = 0; j < c->n_fields; j++)
-        if ((c->fields[j].full_type ? c->fields[j].full_type->kind : c->fields[j].kind) == TY_RC)
+        if (j != skip &&
+            (c->fields[j].full_type ? c->fields[j].full_type->kind : c->fields[j].kind) == TY_RC)
             n_rc++;
     Expr **items = (Expr **)arena_alloc(e->arena, (1 + n_rc) * sizeof(Expr *));
     uint32_t ni = 0;
     items[ni++] = gf;
     for (uint32_t j = 0; j < c->n_fields; j++) {
         const CtorField *cf = &c->fields[j];
-        if ((cf->full_type ? cf->full_type->kind : cf->kind) != TY_RC) continue;
+        if (j == skip || (cf->full_type ? cf->full_type->kind : cf->kind) != TY_RC) continue;
         Expr *sv = expr_new(e->arena, EX_VAR, s->type, sp);
         sv->as.var.binding = tb;
         Expr *fr = expr_new(e->arena, EX_GET_FIELD,

@@ -1,0 +1,45 @@
+;; A read of one rc field off a struct temporary with ANOTHER rc field hands
+;; out the read field's count and releases the other one's.  Before, the
+;; read took its own count and the second field's was kept: one count of `a`
+;; per read (rc-field-of-temp-struct-never-released).  A `let`, a `set!` of a
+;; local, a field and a global, `rc/strong-count` of the read, a function
+;; argument, a CPS function and a callee returning a global struct.
+(defstruct ^move Blob [tag : int])
+(defstruct Two [p : rc<Blob> q : rc<Blob>])
+(defstruct Three [p : rc<Blob> n : int q : rc<Blob>])
+(defstruct Box2 [r : rc<Blob>])
+(defeffect Tick [] : int)
+(def ^mut g : rc<Blob> (rc/of (make-struct Blob 1)))
+(def gt : Two (Two (rc/of (make-struct Blob 2)) (rc/of (make-struct Blob 3))))
+(defn two [x : rc<Blob>] : Two (Two (rc/clone x) x))
+(defn three [x : rc<Blob>] : Three (Three (rc/clone x) 5 x))
+(defn get-gt [] : Two gt)
+(defn tag-of [x : rc<Blob>] : int (.tag (deref x)))
+(defn tk [a : rc<Blob>] : int
+  (+ (perform (Tick)) (rc/strong-count (.q (two (rc/clone a))))))
+(defn main [] : int
+  (let [a (rc/of (make-struct Blob 7))]
+    (let [v (.p (two (rc/clone a)))] (println (rc/strong-count a)))  ; 2
+    (println (rc/strong-count a))                                    ; 1
+    (println (rc/strong-count (.q (two (rc/clone a)))))              ; 2
+    (println (rc/strong-count (.p (Two (rc/clone a) (rc/clone a))))) ; 2
+    (println (rc/strong-count a))                                    ; 1
+    (let [w (.q (three (rc/clone a)))] (println (rc/strong-count a)))  ; 2
+    (println (tag-of (.p (Two (rc/clone a) (rc/clone a)))))         ; 7
+    (println (rc/strong-count a))                                    ; 1
+    (let [^mut m (rc/clone a)]
+      (set! m (.p (two (rc/clone a))))
+      (println (rc/strong-count a)))                                 ; 2
+    (let [^mut b (Box2 (rc/clone a))]
+      (set! (.r b) (.q (two (rc/clone a))))
+      (println (rc/strong-count a)))                                 ; 2
+    (set! g (.p (two (rc/clone a))))
+    (println (rc/strong-count a))                                    ; 2
+    (set! g (rc/of (make-struct Blob 4)))
+    (println (rc/strong-count a))                                    ; 1
+    (println (handle (tk a) (Tick [] k) (resume k 10)))              ; 12
+    (println (rc/strong-count a)))                                   ; 1
+  (let [v (.p (get-gt))] (println (rc/strong-count v)))              ; 2
+  (println (rc/strong-count (.p gt)))                                ; 1
+  (println (rc/strong-count (.q gt)))                                ; 1
+  0)

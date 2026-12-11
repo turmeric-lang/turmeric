@@ -1,9 +1,9 @@
 # An `rc` field read off a struct a call returns is never released
 
-> Status: narrowed 2026-12-10. What is left: the OTHER rc fields of a
-> temporary whose rc field is read, `(.p (two r))` on a struct with two rc
-> fields, and a temporary with a field that is neither a plain value nor an
-> rc handle.
+> Status: resolved 2026-12-11. The last rc shape, the OTHER rc fields of a
+> temporary whose rc field is read, is released (below). A temporary that
+> also holds a closure field is a closure-ownership leak and moved to
+> [fnfield-of-temp-struct-never-released](../reported/fnfield-of-temp-struct-never-released.md).
 
 **Severity: low (leak, one count per call).** Never a use-after-free: the
 count is kept, not released. Flag-independent, compiled path. Filed
@@ -55,14 +55,23 @@ skipped for it: they take the count over instead.  Before, `(let [v (.h
 (wrap (rc/clone a)))] ..)` leaked one count compiled (the interpreter did
 not).  Fixture `rc-field-of-temp-struct-rc-read`, both engines.
 
-Still open: the read hands out ONE count, so a temporary with a second rc
-field keeps that one's:
+The read hands out ONE count, so a temporary with a second rc field kept
+that one's until 2026-12-11:
 
 ```turmeric
 (defstruct Two [p : rc<Blob> q : rc<Blob>])
 (defn two [x : rc<Blob>] : Two (Two (rc/clone x) x))
-(let [v (.p (two (rc/clone a)))] ..)   ; q's count of a is kept
+(let [v (.p (two (rc/clone a)))] ..)   ; q's count of a was kept
 ```
+
+`elab_bind_rc_struct_temp` now binds that temporary too, `(let [__st_N (two
+..)] (do (.p __st_N) (defer (rc/drop (.q __st_N)))))`: the read field is not
+dropped, every other rc field is. `elab_rc_field_of_owned_temp` recognises
+that `let` (`elab_rc_temp_bound_read`) as the same fresh read, so a `let`,
+a `set!`, `rc/strong-count` and a reader parameter take its count over as
+before. Both engines, a CPS function, a constructor written in place and a
+callee returning a global struct (fixture
+`rc-field-of-temp-struct-second-rc-released`, leak-checked).
 
 ## Root cause
 
