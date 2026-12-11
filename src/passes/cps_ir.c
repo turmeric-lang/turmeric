@@ -8,6 +8,7 @@
 #include "effect.h"   /* effect_row_is_empty */
 #include "builtins.h"
 #include "globals.h"
+#include "drop_glue_exits.h" /* drop_glue_handed_by_return */
 
 /* The elaborator's free-variable walker (elab_internal.h): a direct-dispatch
  * match's guard reads (build_direct_match_term). */
@@ -96,7 +97,9 @@ typedef struct CpsB {
      * leaves behind, outermost first.  `glue` marks an injected scope-exit
      * drop (which a `return` that already handed the value on skips), `raw`
      * one the O1-b plan emits by delegation.  cps_return fires them. */
-    struct { const Expr *body; bool glue, raw; } open_exits[64];
+    /* (`defer`: the EX_DEFER node itself, when there is one -- an
+     * owned-containers drop the `return` hands on is skipped by it) */
+    struct { const Expr *body; const Expr *defer; bool glue, raw; } open_exits[64];
     uint32_t       n_open;
     bool           open_overflow;
 } CpsB;
@@ -3844,6 +3847,7 @@ static void open_exit_push(CpsB *b, const Expr *body, bool glue, bool raw) {
         return;
     }
     b->open_exits[b->n_open].body = body;
+    b->open_exits[b->n_open].defer = NULL;
     b->open_exits[b->n_open].glue = glue;
     b->open_exits[b->n_open].raw = raw;
     b->n_open++;
@@ -3870,13 +3874,17 @@ static void open_exits_push_for_item(CpsB *b, const Expr *e, uint32_t i) {
     uint32_t glue_at = do_trailing_glue_at(e);
     for (uint32_t j = 0; j < i && j < glue_at; j++) {
         const Expr *it = ascribe_peel(items[j]);
-        if (it && it->kind == EX_DEFER)
+        if (it && it->kind == EX_DEFER) {
             open_exit_push(b, it->as.defer_.body, it->as.defer_.is_drop_glue, false);
+            if (!b->open_overflow) b->open_exits[b->n_open - 1].defer = it;
+        }
     }
     for (uint32_t j = glue_at; j < e->as.do_.n; j++) {
         const Expr *it = ascribe_peel(items[j]);
-        if (it && it->kind == EX_DEFER)
+        if (it && it->kind == EX_DEFER) {
             open_exit_push(b, it->as.defer_.body, true, false);
+            if (!b->open_overflow) b->open_exits[b->n_open - 1].defer = it;
+        }
     }
 }
 
@@ -3927,6 +3935,11 @@ static bool ret_value_moves_binding(const Expr *v, const Binding *bd) {
  * earlier (return_.moved). */
 static bool open_exit_skipped(CpsB *b, uint32_t k, const Expr *ret) {
     if (!b->open_exits[k].glue && !b->open_exits[k].raw) return false;
+    /* An owned-containers drop of a local the `return` hands on
+     * (return_.owned_hands): the direct emitter skips it the same way --
+     * run, it frees what the caller receives. */
+    if (b->open_exits[k].defer && drop_glue_handed_by_return(b->open_exits[k].defer, ret))
+        return true;
     const Binding *root = open_exit_glue_root(b->open_exits[k].body);
     if (!root) return false;
     if (ret_value_moves_binding(ret->as.return_.value, root)) return true;

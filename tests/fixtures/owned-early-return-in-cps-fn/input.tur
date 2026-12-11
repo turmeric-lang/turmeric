@@ -1,0 +1,40 @@
+;; owned-containers: an early `return` of an owned local in a function the
+;; CPS pass colours (it calls a closure parameter) hands the local on.  The
+;; CPS lowering of `return` ran every scope-exit drop it could not tie to the
+;; returned local -- the owned-containers drop of that very local among them
+;; -- so the caller read a freed Vec.  It now skips a drop the `return` hands
+;; on (return_.owned_hands), as the direct emitter does.
+(defn ap [v : (Vec int) f : (fn [int] int)] : int (f (vec-len v)))
+
+(defn early-vec [d : bool] : (Vec int)
+  (let [s (vec-of 6 6)]
+    (when d (return s))
+    (println (ap s (fn [x : int] : int (+ x 1))))
+    (vec-of 1)))
+
+(defn mk [n : int] : (Result (Vec int) cstr)
+  (if (> n 0) (ok (vec-of n n n)) (err "e")))
+(defn rd [r : (Result (Vec int) cstr) f : (fn [int] int)] : int
+  (match r (Ok v) (f (vec-len v)) (Err g) -1))
+
+(defn early-sum [d : bool] : (Result (Vec int) cstr)
+  (let [s (mk 6)]
+    (when d (return s))
+    (println (rd s (fn [x : int] : int (+ x 1))))
+    (mk -1)))
+
+(defn early-two [d : bool] : (Vec int)
+  (let [a (vec-of 1 2 3 4)
+        b (vec-of 5)]
+    (when d (return a))
+    (println (ap b (fn [x : int] : int (* x 10))))
+    b))
+
+(defn main [] : int
+  (println (vec-len (early-vec true)))
+  (println (vec-len (early-vec false)))
+  (println (rd (early-sum true) (fn [x : int] : int x)))
+  (println (rd (early-sum false) (fn [x : int] : int x)))
+  (println (vec-len (early-two true)))
+  (println (vec-len (early-two false)))
+  0)
