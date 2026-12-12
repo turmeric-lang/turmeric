@@ -1,6 +1,7 @@
 ;; owned-containers P5: a container local handed to a function that wraps
 ;; its parameter on one path (owned_wrap_param_mask) -- `(wrap v)` -- and
-;; whose value is matched in place, bound to a later local, or discarded,
+;; whose value is matched in place, bound to a later local (or one whose
+;; init ends in the call), or discarded,
 ;; is lent: the value is a view of the local, so the local's scope still
 ;; frees it.  It used to count as kept, and the local leaked.
 (defn wrap [v : (Vec int)] : (Result (Vec int) cstr)
@@ -21,6 +22,10 @@
         k (fill v n)
         r (wrap v)]
     (match r (Ok es) (vec-len es) (Err e) -1)))
+(defn bound-after [n : int] : int
+  (let [v (vec-new)
+        r (do (fill v n) (wrap v))]
+    (match r (Ok es) (vec-len es) (Err e) -1)))
 (defn discarded [] : int
   (let [v (vec-of 1 2 3 4 5 6 7)]
     (wrap v)
@@ -30,6 +35,8 @@
   (println (in-place 1))
   (println (bound 4))
   (println (bound 0))
+  (println (bound-after 3))
+  (println (bound-after 1))
   (println (discarded))
   (let [w : (Vec (Vec int)) (vec-new)
         v (vec-of 1 2 3)]

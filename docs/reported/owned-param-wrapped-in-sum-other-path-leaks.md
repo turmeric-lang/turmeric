@@ -13,7 +13,7 @@ the call unless the value holds it (`ov_wrap_guard_drop`, fixture
 
 **A local handed in whose view leaves its scope.** Since 2026-12-12 a
 local handed to such a function and matched in place, bound to a later local
-(`r (wrap v)`) or discarded is lent: the call's value is a view of the local,
+(`r (wrap v)`, or `r (do (fill v 4) (wrap v))`) or discarded is lent: the call's value is a view of the local,
 so the local's scope frees it (`ov_wrap_view_call`, fixture
 `owned-wrapped-local-view-dropped`). Without the flag nothing frees a
 container local at all, so the shape leaks there as every such local does.
@@ -26,14 +26,9 @@ These shapes still leak under the flag:
     (match (wrap v) (Ok es) es (Err e) (vec-new))))
 (defn whole [] : (Result (Vec int) cstr)
   (let [v (vec-of 1 2 3)] (wrap v)))
-;; the later binding's init is not the call itself
-(let [v (vec-new)
-      r (do (fill v 4) (wrap v))]
-  (match r (Ok es) (vec-len es) (Err e) -1))
 ```
 
-The view is lent only where `ov_wrap_view_call` sees the call itself, and
-only for a plain (not `^mut`) local.
+The view is lent only for a plain (not `^mut`) local.
 
 **A value that holds the container below its constructor's fields.** In
 `(Option Box)` with `(defstruct Box [xs : (Vec int) n : int])`, a guard
@@ -60,8 +55,8 @@ The caller-side guard covers the fresh argument; nothing yet covers the rest.
 
 - For the view that leaves: a function whose value is the view of a fresh
   local it builds is a fresh source (`ov_local_returned_fresh` would read the
-  match arm's binder as the local). For the `do` init: peel the init to its
-  value before asking `ov_wrap_view_call`.
+  match arm's binder as the local); the drop side then needs a per-path
+  drop, since on the path that does not wrap it the local is not the value.
 - For the struct-nested value: compare through the struct's container
   leaves (`ov_struct_leaves`) as the sum-place free reads them.
 - For a cycle: build the guard after the cycle's re-inference settles (the

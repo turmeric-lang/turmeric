@@ -2433,8 +2433,19 @@ static const Expr *ov_move_then_return(const OvWalk *w, const Expr *d, uint32_t 
  * other arguments must keep nothing of the handle. */
 static const AdtDef *ov_wrap_res_def(const Type *rt, const Type *at, Type *args, uint8_t *n);
 static bool ov_facts_final(const Binding *fb);
+static uint32_t ov_do_value_items(const Expr *d);
 static int ov_wrap_view_call(OvWalk *w, const Expr *x, bool walk) {
     x = ov_peel(x);
+    /* (the value of a `do` after statements, `r (do (fill v 4) (wrap v))`:
+     * the statements' values go nowhere) */
+    if (x && x->kind == EX_DO) {
+        uint32_t n = ov_do_value_items(x);
+        if (n == 0) return -1;
+        int hj = ov_wrap_view_call(w, x->as.do_.items[n - 1], walk);
+        for (uint32_t i = 0; hj >= 0 && walk && i < x->as.do_.n; i++)
+            if (i != n - 1 && !ov_ok(w, x->as.do_.items[i], true)) hj = -1;
+        return hj;
+    }
     if (!x || x->kind != EX_CALL || x->as.call_.fn_expr || x->as.call_.ctor ||
         !call_dispatch_is_static(x) || x->as.call_.wants_tailcall)
         return -1;
