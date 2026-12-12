@@ -2737,6 +2737,13 @@ static bool ov_ok(OvWalk *w, const Expr *x, bool value_free) {
             }
             if (w->ret_free && w->v && rv && rv->kind == EX_VAR && rv->as.var.binding == w->v)
                 return true;
+            /* (...or an alias of it -- a match binder of an optional
+             * container's or carrier sum's payload -- on the same terms: a
+             * scope that drops the local on this path wraps the value in that
+             * drop, `(return (do DROP v))`, and is refused above) */
+            if (w->ret_free && w->v && !w->sv && rv && rv->kind == EX_VAR &&
+                ov_is_v(w, rv->as.var.binding))
+                return true;
             /* (...or its payload, `(return (ok-val r))`, whose freshness the
              * function's own check reads off the return's owned_hands) */
             if (w->ret_free && w->v && !w->sv && rv && rv->kind == EX_CALL &&
@@ -4902,6 +4909,58 @@ static bool ov_local_returned_fresh(const Expr *root, const Expr *rv) {
     g_ov_ret_free = sr;
     return ok && !freed;
 }
+/* ...or the container binder of a `match` on such a local of an optional
+ * container or carrier sum of containers -- the arm's only part that owns
+ * anything -- `(match o (Some v) (do (when d (return v)) ..) ..)`: the local's
+ * scope hands it on at the `return` (g_ov_ret_free) and drops it on the other
+ * paths, so the value is the caller's. */
+static const Expr *ov_sum_binder_scrutinee(const Expr *root, const Expr *y);
+static bool ov_drop_captures(const Expr *d, const Binding *b);
+typedef struct { const Binding *u; OvWalk *w; bool bad; } OvGlueOf;
+static bool ov_glue_of_visit(const Expr *c, void *ud) {
+    OvGlueOf *g = (OvGlueOf *)ud;
+    if (c->kind == EX_FN || c->kind == EX_FN_DEF || c->kind == EX_CLOSURE) return false;
+    if (c->kind == EX_DEFER && c->as.defer_.is_drop_glue && ov_drop_captures(c, g->u)) {
+        if (g->w->n_exempt == OV_MAX_ALIAS) { g->bad = true; return true; }
+        g->w->exempt[g->w->n_exempt++] = c;
+        return false;
+    }
+    return cps_visit_children(c, ov_glue_of_visit, ud);
+}
+static bool ov_binder_returned_fresh(const Expr *root, const Expr *ret) {
+    const Expr *sc = ov_sum_binder_scrutinee(root, ret->as.return_.value);
+    if (!sc || sc->kind != EX_VAR || !sc->as.var.binding) return false;
+    const Binding *u = sc->as.var.binding;
+    if (u->is_param || u->is_global || u->is_mut || u->is_mut_cell || u->is_borrow)
+        return false;
+    bool optc = ov_optc_inner(&u->type, NULL);
+    if (!optc && !ov_csum_local_type(&u->type)) return false;
+    OvFindLet f = { u, NULL, 0 };
+    (void)ov_find_let_visit(root, &f);
+    if (!f.let || elab_let_is_ctl_hoist(f.let)) return false;
+    const Expr *x = f.let;
+    const Expr *init = x->as.let_.bindings[f.i].init;
+    if (optc ? !ov_optc_fresh(init, 0) : !ov_csum_fresh(init, 0)) return false;
+    const Expr *later[64];
+    uint32_t nl = 0;
+    for (uint32_t j = f.i + 1; j < x->as.let_.n; j++) {
+        if (nl == 64) return false;
+        later[nl++] = x->as.let_.bindings[j].init;
+    }
+    /* (the local's own drops -- at scope exit, and on the paths that do not
+     * hand it on -- are no frees of the value: exempt) */
+    OvWalk w;
+    memset(&w, 0, sizeof w);
+    w.v = u;
+    w.ret_free = true;
+    OvGlueOf g = { u, &w, false };
+    for (uint32_t j = 0; j < nl && !g.bad; j++) (void)ov_glue_of_visit(later[j], &g);
+    if (!g.bad) (void)ov_glue_of_visit(x->as.let_.body, &g);
+    if (g.bad) return false;
+    bool freed = false;
+    bool ok = ov_scope_walk(&w, later, nl, x->as.let_.body, false, &freed);
+    return ok && !freed;
+}
 static bool ov_field_returned_fresh(const Expr *root, const Expr *ret);
 typedef struct { const Expr *root; bool ok; } OvVr;
 static bool ov_vret_visit(const Expr *c, void *ud) {
@@ -4911,7 +4970,8 @@ static bool ov_vret_visit(const Expr *c, void *ud) {
         bool f = ov_fresh(c->as.return_.value, 0);
         g_ov_fresh_ret = NULL;
         if (!f && !ov_local_returned_fresh(u->root, c->as.return_.value) &&
-            !ov_field_returned_fresh(u->root, c)) {
+            !ov_field_returned_fresh(u->root, c) &&
+            !ov_binder_returned_fresh(u->root, c)) {
             u->ok = false;
             return true;
         }
