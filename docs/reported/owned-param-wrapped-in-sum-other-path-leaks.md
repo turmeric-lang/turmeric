@@ -18,7 +18,8 @@ so the local's scope frees it (`ov_wrap_view_call`, fixture
 `owned-wrapped-local-view-dropped`). Without the flag nothing frees a
 container local at all, so the shape leaks there as every such local does.
 Since 2026-12-12 too, a `let` whose value is the call itself, `(let [v
-(vec-of 1 2 3)] (wrap v))`, hands the local on where the value holds it and
+(vec-of 1 2 3)] (wrap v))`, or a later local bound to it, `(let [v .. r
+(wrap v)] .. r)`, hands the local on where the value holds it and
 frees it where it does not (`ov_wrap_tail_handoff`, a guard on the value's
 words), and the value is fresh where the local was built fresh
 (`ov_let_wrap_tail_fresh`; fixture `owned-wrapped-local-tail-handed`).
@@ -29,11 +30,11 @@ These shapes still leak under the flag:
 (defn arm-value [] : (Vec int)
   (let [v (vec-of 1 2)]
     (match (wrap v) (Ok es) es (Err e) (vec-new))))
-;; the value is a later local bound to the view
-(defn bound [] : (Result (Vec int) cstr)
-  (let [v (vec-of 1 2 3)
+;; the view is the value on one branch only
+(defn some-path [n : int] : (Result (Vec int) cstr)
+  (let [v (vec-of n n n)
         r (wrap v)]
-    r))
+    (if (> n 3) r (Err "small"))))
 ```
 
 The view is lent only for a plain (not `^mut`) local.
@@ -61,10 +62,10 @@ The caller-side guard covers the fresh argument; nothing yet covers the rest.
 
 ## Fix directions
 
-- For the view that leaves by another name: extend `ov_wrap_tail_slot` to a
-  value that is a later local bound to the call (the guard reads that local),
-  and to a match arm's binder of the call (the arm's value is the local; the
-  other arms drop it).
+- For the view that leaves another way: extend `ov_wrap_tail_slot` to a
+  match arm's binder of the call (the arm's value is the local; the other
+  arms drop it) and to a branch whose other leaves are fresh (a guard on that
+  leaf, a drop on the others).
 - For the struct-nested value: compare through the struct's container
   leaves (`ov_struct_leaves`) as the sum-place free reads them.
 - For a cycle: build the guard after the cycle's re-inference settles (the

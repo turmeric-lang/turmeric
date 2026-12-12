@@ -1,5 +1,6 @@
 ;; owned-containers P5: a `let` whose value is a call that wraps its fresh
-;; container local on one path, `(let [v (vec-new)] .. (wrap v))`, hands
+;; container local on one path, `(let [v (vec-new)] .. (wrap v))` -- or a
+;; later local bound to that call, `(let [v .. r (wrap v)] .. r)` -- hands
 ;; the local on where the value holds it and frees it where it does not (a
 ;; guard on the value's words), and the value is fresh, so the caller frees
 ;; it.  It used to leak the local on the path that did not wrap it, and the
@@ -19,11 +20,28 @@
     (println k)
     (when (> n 5) (vec-push! v n))
     (owrap v)))
+(defn isok [r : (Result (Vec int) cstr)] : int
+  (match r (Ok es) (vec-len es) (Err e) -1))
+(defn bound [n : int] : (Result (Vec int) cstr)
+  (let [v (vec-of n)
+        r (wrap v)
+        s (wrap v)]
+    (println (isok r))
+    (println (isok s))
+    (vec-push! v 9)
+    r))
+(defn bound-after [n : int] : (Result (Vec int) cstr)
+  (let [v (vec-of n n)
+        r (do (println n) (wrap v))]
+    r))
 (defn main [] : int
   (println (match (whole 1) (Ok es) (vec-len es) (Err e) -1))
   (println (match (whole 9) (Ok es) (vec-len es) (Err e) -1))
   (println (match (owhole 1) (Some es) (vec-len es) (None) -1))
   (println (match (owhole 9) (Some es) (vec-len es) (None) -1))
+  (println (isok (bound 1)))
+  (println (isok (bound-after 2)))
+  (let [x (bound 3)] (println (isok x)))
   (let [r (whole 7)]
     (println (match r (Ok es) (vec-len es) (Err e) -1)))
   0)
