@@ -36,9 +36,16 @@ Under `--enable=owned-containers` with the leak check:
 - `mutl` leaks every value `s` held: a `^mut` local of this type is not an
   owned local (`ov_mut_optc_local` covers an `(Option C)` only), and the
   base drop skips a `^mut` sum.
-- `early` leaks the local on the path that does not return it: the
-  per-path hand-off (`ov_hand_leaves`) is the optional container's and the
-  deep sum's, not a carrier sum's.
+- `early` leaks the closures. Its containers are freed on both paths
+  (the scope-exit drop is pushed after the `return`, which hands the local
+  on). In a CPS-coloured `early` -- one that calls a closure, as `rd` here
+  does -- the `return` used to run that drop first, a use-after-free, until
+  2026-12-11
+  ([cps-early-return-frees-handed-owned-local](../archive/cps-early-return-frees-handed-owned-local.md)).
+  What still leaks is the closure half: the local's closure on the path that
+  does not return it (the base drop declines a local a `return` hands on),
+  and the closure the caller receives (`emit_init_owns_fresh_sum` does not
+  take `(early ..)` for fresh, so the bound argument's base drop is off).
 - `(rd (mk -2))` leaked the closure: the fresh argument's containers were
   freed after the call (`ov_csum_fresh`), but the base compiler's binding
   of a fresh closure-sum argument (`elab_call_bind_csum_args`) asked
@@ -63,8 +70,9 @@ owner, or both, does not reach.
    carrier sum local, freeing the old value's containers; the closures need
    the base drop to learn the same `set!` (or the owned free to take them
    when the base drop is off).
-2. Early return: give a carrier sum local the hand-off leaves the optional
-   container has.
+2. Early return: the closure half -- a per-path base drop of the local's
+   closures, and a fresh-sum fact for a function whose value is a fresh
+   local or a fresh call on every path.
 3. Fresh argument: done (see above).
 
 Found finishing the `(Vec (Result C E))` element kind

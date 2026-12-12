@@ -23,6 +23,27 @@ container on every call: the default when `o` is `Some`, and the value when
 The same program written `(if (some? o) (unwrap o) (vec-new))` is leak-free
 ([owned-get-or-default-arm-local-leaks](../archive/owned-get-or-default-arm-local-leaks.md)).
 
+## Status (2026-12-11): narrowed
+
+`f` and `g` above no longer leak. Under the flag, a call `(unwrap-or o D)`
+whose default only builds a fresh container -- `(vec-new)`, `(mutmap-new)`,
+`(map-new)`, `(set-new)`, `(vec-of <literals>)`, `[<literals>]` -- is
+elaborated as `(match o (Some v) v (None) D)`
+(`elab_owned_unwrap_or_rewrite`, `src/compiler/elab_owned.c`, called from
+`elab_call`), which the owned pass already frees on every path. Moving D into
+the None arm is unobservable: it reads only literals and allocates. Fixture
+`owned-unwrap-or-fresh-default` (leak-checked).
+
+Still leaking, all as before the rewrite:
+
+- a default with any other shape (a call that may have an effect, a local,
+  `(vec-of x)` over a variable that a container argument would be moved
+  into on every path): the call is left alone;
+- `o` a parameter, `(unwrap-or o (vec-of 1))` as an argument: the None arm's
+  default is no hoisted fresh argument;
+- `o` read again after the call (its payload handed on), `o` unwrapped twice,
+  or `o` a `^mut` local.
+
 ## Cause
 
 `unwrap-or` (`stdlib/option.tur`) is generic: `(match o (Some v) v (None)

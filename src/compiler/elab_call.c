@@ -6399,6 +6399,10 @@ Expr *elab_call(Elab *e, Form *call) {
     /* owned-containers-plan P6: a call through a place is counted while it
      * runs, so a `set!` of the place made meanwhile defers its drop. */
     if (g_opt_owned_containers) {
+        /* (owned-unwrap-or-fresh-default-leaks: `(unwrap-or o (vec-new))`
+         * as the `match` the owned pass frees on every path) */
+        Form *uw = elab_owned_unwrap_or_rewrite(e, call);
+        if (uw) return elab_form(e, uw);
         Form *rw = elab_owned_place_rewrite_call(e, call);
         if (rw) {
             const Form *saved = elab_owned_place_skip_set(call);

@@ -2720,6 +2720,7 @@ bool elab_owned_check_leaky_set_value(const Binding *b, const Expr *value);
 void elab_owned_note_global_def(Elab *e, Binding *b, const Expr *init,
                                 bool had_forward_refs);
 Form *elab_owned_place_rewrite_call(Elab *e, Form *call);
+Form *elab_owned_unwrap_or_rewrite(Elab *e, Form *call);
 const Form *elab_owned_place_skip_set(const Form *f);
 Form *elab_owned_place_rewrite_set(Elab *e, const Form *call, const Binding *b);
 bool elab_owned_check_place_value(const Binding *g, const Expr *value);

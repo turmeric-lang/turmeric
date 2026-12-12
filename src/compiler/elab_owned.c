@@ -19725,6 +19725,73 @@ Form *elab_owned_place_rewrite_call(Elab *e, Form *call) {
     return form_list(a, sp, do_i, 3);
 }
 
+/* owned-unwrap-or-fresh-default-leaks: `(unwrap-or o D)` over an optional
+ * container, with a default D that builds a fresh container and does nothing
+ * else -- `(vec-new)`, `(vec-of 1 2)`, `[]` -- is
+ *   (match o (Some __ov_uw_v) __ov_uw_v (None) D)
+ * which the owned pass already frees on every path: the payload handed on, or
+ * the Option dropped and D the value.  The call took both halves for views:
+ * the default leaked when `o` was Some, the value when it was None.  D's
+ * evaluation moves into the None arm, which no one can observe: it reads only
+ * literals and allocates.  (`o` is still evaluated first, as before.) */
+static bool ov_uw_literal(const Form *f) {
+    return f && (f->tag == F_INT || f->tag == F_FLOAT || f->tag == F_STR || f->tag == F_BOOL ||
+                 f->tag == F_KEYWORD);
+}
+static bool ov_uw_pure_fresh_default(Elab *e, const Form *d) {
+    if (!d) return false;
+    if (d->tag == F_VEC) {
+        for (uint32_t i = 0; i < d->as.list.len; i++)
+            if (!ov_uw_literal(d->as.list.items[i])) return false;
+        return true;
+    }
+    if (d->tag != F_LIST || d->as.list.len == 0) return false;
+    const Form *h = d->as.list.items[0];
+    if (!h || h->tag != F_SYM || !h->as.sym) return false;
+    const char *nm = h->as.sym->name;
+    bool nullary = strcmp(nm, "vec-new") == 0 || strcmp(nm, "mutmap-new") == 0 ||
+                   strcmp(nm, "map-new") == 0 || strcmp(nm, "set-new") == 0;
+    bool lits = strcmp(nm, "vec-of") == 0;
+    if (!nullary && !lits) return false;
+    if (nullary && d->as.list.len != 1) return false;
+    for (uint32_t i = 1; i < d->as.list.len; i++)
+        if (!ov_uw_literal(d->as.list.items[i])) return false;
+    /* (not a local of that name; `vec-of` is a builtin, no binding at all) */
+    const Binding *hb = scope_lookup(e->scope, h->as.sym);
+    return !hb || hb->is_global;
+}
+Form *elab_owned_unwrap_or_rewrite(Elab *e, Form *call) {
+    /* (on every engine: R1 asks the same freshness of the value there) */
+    if (!g_opt_owned_containers || !call || call->tag != F_LIST ||
+        call->as.list.len != 3)
+        return NULL;
+    const Form *head = call->as.list.items[0];
+    if (!head || head->tag != F_SYM || !head->as.sym ||
+        strcmp(head->as.sym->name, "unwrap-or") != 0)
+        return NULL;
+    const Binding *b = scope_lookup(e->scope, head->as.sym);
+    if (!b || !b->is_global) return NULL;
+    Form *d = call->as.list.items[2];
+    if (!ov_uw_pure_fresh_default(e, d)) return NULL;
+    /* (the constructors the match names: Option's own) */
+    const Symbol *some = intern_cstr(e->st, "Some"), *none = intern_cstr(e->st, "None");
+    const Binding *sb = scope_lookup(e->scope, some), *nb = scope_lookup(e->scope, none);
+    if ((sb && !sb->is_global) || (nb && !nb->is_global)) return NULL;
+    Arena *a = e->arena;
+    Span sp = call->span;
+    const Symbol *v = intern_cstr(e->st, "__ov_uw_v");
+    Form *some_i[2] = { form_sym(a, sp, some), form_sym(a, sp, v) };
+    Form *none_i[1] = { form_sym(a, sp, none) };
+    Form *m[6] = { form_sym(a, sp, intern_cstr(e->st, "match")),
+                   call->as.list.items[1],
+                   form_list(a, sp, some_i, 2),
+                   form_sym(a, sp, v),
+                   form_list(a, sp, none_i, 1),
+                   d };
+    experiment_warn_if_used("owned-containers");
+    return form_list(a, sp, m, 6);
+}
+
 /* The skip mark for the wrapped call: set while the rewrite is elaborated. */
 const Form *elab_owned_place_skip_set(const Form *f) {
     const Form *prev = g_ov_place_skip;

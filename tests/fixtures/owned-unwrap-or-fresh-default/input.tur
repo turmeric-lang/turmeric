@@ -1,0 +1,42 @@
+;; owned-containers (owned-unwrap-or-fresh-default-leaks): `(unwrap-or o D)`
+;; over an optional container with a default that only builds a fresh one --
+;; `(vec-new)`, `(vec-of 1 2)`, `[]` -- frees on every path: the default when
+;; `o` is Some, the Option's payload hand-off when it is None.  It used to
+;; leak one of the two on every call.
+(defn maybe [n : int] : (Option (Vec int))
+  (if (< n 0) (None) (Some (vec-of n n))))
+
+(defn local [n : int] : int
+  (let [o (maybe n)
+        v (unwrap-or o (vec-new))]
+    (vec-len v)))
+
+(defn handed [n : int] : (Vec int)
+  (unwrap-or (maybe n) (vec-new)))
+
+(defn read [n : int] : int
+  (vec-len (unwrap-or (maybe n) (vec-of 1 2 3))))
+
+(defn lit [n : int] : int
+  (vec-len (unwrap-or (maybe n) [7 8 9 10])))
+
+;; (an Option of a plain value is unchanged)
+(defn plain [n : int] : int
+  (unwrap-or (if (< n 0) (None) (Some n)) 42))
+
+(defn main [] : int
+  (println (local 3))
+  (println (local -3))
+  (println (vec-len (handed 4)))
+  (println (vec-len (handed -4)))
+  (println (read 5))
+  (println (read -5))
+  (println (lit 1))
+  (println (lit -1))
+  (println (plain 6))
+  (println (plain -6))
+  (let [w : (Vec (Vec int)) (vec-new)]
+    (vec-push! w (handed 2))
+    (vec-push! w (handed -2))
+    (println (+ (vec-len (vec-get w 0)) (vec-len (vec-get w 1)))))
+  0)
