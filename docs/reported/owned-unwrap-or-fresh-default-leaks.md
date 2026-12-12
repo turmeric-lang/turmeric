@@ -61,10 +61,14 @@ Still leaking:
   a fresh container (`owned_vec_returns_fresh_or_param`: the binder of a
   parameter's `match` is a fresh leaf of a `let`'s value while that fact is
   computed, as it already was of a bare `match`), so a caller passing a fresh
-  Option, `(f (maybe n))`, frees the value. A caller passing an Option local,
-  a parameter, or `(Some v)` over a local still leaks the value on one path:
-  `ov_ralias_local` guards a local argument only of the result's own type,
-  not an Option whose payload the value may be;
+  Option, `(f (maybe n))`, frees the value; and one passing an Option local
+  or parameter, `(let [r (f o)] ..)` or `(vec-len (f o))`, frees it where
+  its word differs from `o`'s (`ov_ralias_local` under
+  `g_ov_ralias_payload`: a niche Option's word is its payload or 0, so the
+  same compare as for a container argument). Still leaking: `(f (Some v))`
+  over a local, and a caller that hands the value on as its own,
+  `(let [o (maybe n) r (f o)] r)` -- the let's freshness takes the
+  argument local only of the value's own type;
 - `o` read again after the call (its payload handed on), `o` unwrapped twice,
   or `o` a `^mut` local.
 

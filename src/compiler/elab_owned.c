@@ -14185,6 +14185,7 @@ static void ov_mut_optc_local(Elab *e, LetBinding *binds, uint32_t n_binds, uint
  * parameter only; a value that owns nothing, of the argument's own type, so
  * it holds the argument only by being it; and not a `^mut` local, whose word
  * may change before the drop compares it. */
+static bool g_ov_ralias_payload;
 static const Binding *ov_ralias_local(const Expr *init) {
     /* (a named let's loop, `(let loop [.. m m0] ..)`, is its entry call) */
     const Expr *nl_lam = NULL;
@@ -14211,7 +14212,13 @@ static const Binding *ov_ralias_local(const Expr *init) {
         if (i >= x->as.call_.n_args || m) return NULL;
         const Expr *ra = x->as.call_.args[i];
         const Expr *a = ov_peel(ra);
-        if (!a || a->kind != EX_VAR || !a->as.var.binding || !type_eq(ra->type, x->type))
+        /* (with g_ov_ralias_payload, an optional container local whose
+         * payload is of the value's type: its niche word is that payload or
+         * 0, so the same compare says whether the value is it) */
+        Type pin;
+        if (!a || a->kind != EX_VAR || !a->as.var.binding ||
+            !(type_eq(ra->type, x->type) ||
+              (g_ov_ralias_payload && ov_optc_inner(&ra->type, &pin) && type_eq(pin, x->type))))
             return NULL;
         const Binding *b = a->as.var.binding;
         if (b->is_global || b->is_mut || ov_named_loop_captures(nl_lam, b)) return NULL;
@@ -14805,7 +14812,11 @@ static Expr *ov_scope_drops(Elab *e, LetBinding *binds, uint32_t n_binds,
         if (!owned_vec_init_is_fresh(binds[k].init)) {
             bool owns = moved || reinit || closures || ov_elem_desc(&v->type) ||
                         ov_mm_boxed_vals(&v->type);
-            if (!owns && !v->is_mut) unless = ov_ralias_local(binds[k].init);
+            if (!owns && !v->is_mut) {
+                g_ov_ralias_payload = true;
+                unless = ov_ralias_local(binds[k].init);
+                g_ov_ralias_payload = false;
+            }
             if (!unless && !owns && !v->is_mut && ov_mixed_leaves(binds[k].init, NULL, 0) == 3)
                 mixed = true;
             if (!unless && !mixed) {
@@ -32215,7 +32226,9 @@ Expr *elab_owned_hoist_fresh_args(Elab *e, Expr *call) {
         }
         if (elig && !cl && a->kind == EX_CALL && ov_callee_lends(fb, i) && !ov_fresh(a, 0)) {
             g_ov_cur_fn = e->current_fn_name;
+            g_ov_ralias_payload = true;
             const Binding *ml = ov_ralias_local(a);
+            g_ov_ralias_payload = false;
             if (ml) {
                 ralias[i] = ml;
                 hoist[i] = true;

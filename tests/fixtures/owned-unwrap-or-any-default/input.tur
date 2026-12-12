@@ -50,6 +50,23 @@
     (vec-push! r 5)
     r))
 
+;; a caller passing an Option local or parameter: the value is that
+;; Option's payload (its niche word) or a fresh one, so a local bound to it,
+;; or the argument it is, is freed where its word differs
+(defn local-caller [n : int] : int
+  (let [o (maybe n)
+        r (param-opt o)]
+    (vec-push! r 9)
+    (vec-len r)))
+
+(defn local-arg [n : int] : int
+  (let [o (maybe n)]
+    (vec-len (param-opt o))))
+
+(defn param-arg [o : (Option (Vec int))] : int
+  (let [r (param-opt o)]
+    (vec-len r)))
+
 (defn main [] : int
   (println (arg-fresh 2))
   (println (arg-fresh -2))
@@ -67,4 +84,10 @@
   (println (vec-len (param-match (maybe -2))))
   (println (vec-len (param-caller 2)))
   (println (vec-len (param-caller -2)))
+  (println (local-caller 2))
+  (println (local-caller -2))
+  (println (local-arg 2))
+  (println (local-arg -2))
+  (println (param-arg (maybe 2)))
+  (println (param-arg (maybe -2)))
   0)
