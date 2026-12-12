@@ -3129,6 +3129,85 @@ static bool ov_scope_walk(OvWalk *w, const Expr *const *later, uint32_t n_later,
     return true;
 }
 
+/* owned-param-wrapped-in-sum-other-path-leaks: the container local `v` of a
+ * `let` whose value is a call that builds its value over `v` on one path and
+ * keeps it nowhere else (ov_wrap_view_call) -- `(let [v (read)] (validate
+ * v))`.  The value holds `v` or nothing of it, so the scope hands `v` on
+ * where it holds it and frees it where it does not (ov_wrap_tail_handoff:
+ * a guard on the value's words), and the value is fresh where `v` is
+ * (ov_let_wrap_tail_fresh).  The rest of the scope must only lend `v`.  The
+ * slot of the call -- or of the drop side's rewrite of it, a `let` of an
+ * OV_WT_PREFIX local -- or NULL. */
+#define OV_WT_PREFIX "__ov_wt_"
+static const Expr *ov_wrap_tail_call(const Expr *t) {
+    t = ov_peel(t);
+    if (t && t->kind == EX_LET && t->as.let_.n == 1 && t->as.let_.bindings[0].binding &&
+        t->as.let_.bindings[0].binding->name &&
+        strncmp(t->as.let_.bindings[0].binding->name->name, OV_WT_PREFIX,
+                sizeof OV_WT_PREFIX - 1) == 0)
+        return ov_peel(t->as.let_.bindings[0].init);
+    return t;
+}
+static Expr **ov_wrap_tail_slot(const Binding *v, const Expr *const *later, uint32_t nl,
+                                Expr **bodyp) {
+    if (!v || v->is_mut || v->is_mut_cell || v->is_param || v->is_global || v->is_borrow ||
+        !ov_is_container(&v->type))
+        return NULL;
+    Expr **slot = bodyp;
+    for (int g = 0; g < 16 && *slot && (*slot)->kind == EX_DO; g++) {
+        uint32_t n = ov_do_value_items(*slot);
+        if (n == 0) return NULL;
+        slot = &(*slot)->as.do_.items[n - 1];
+    }
+    if (!*slot) return NULL;
+    OvWalk w;
+    memset(&w, 0, sizeof w);
+    w.v = v;
+    if (ov_wrap_view_call(&w, ov_wrap_tail_call(*slot), true) < 0 || w.overflow) return NULL;
+    memset(&w, 0, sizeof w);
+    w.v = v;
+    w.exempt[w.n_exempt++] = *slot;
+    OvTentSet tent;
+    tent.n = 0;
+    OvTentSet *st = g_ov_tent;
+    g_ov_tent = &tent;
+    bool freed = false;
+    bool ok = ov_scope_walk(&w, later, nl, *bodyp, /*body_value_free=*/false, &freed);
+    g_ov_tent = st;
+    if (!ok || freed || tent.n || w.n_sets || w.n_rets || w.n_reinit || w.n_reinit_cond ||
+        w.overflow)
+        return NULL;
+    return slot;
+}
+
+/* ...and the `let` `x` whose value that is, of a local initialised fresh and
+ * other wrapped arguments fresh: its value is fresh. */
+static bool ov_fresh(const Expr *x, int depth);
+static bool ov_let_wrap_tail_fresh(const Expr *x, int depth) {
+    if (!x || (x->kind != EX_LET) || x->as.let_.n > 64 || depth > 8) return false;
+    for (uint32_t i = 0; i < x->as.let_.n; i++) {
+        const Binding *lb = x->as.let_.bindings[i].binding;
+        if (!lb || !ov_is_container(&lb->type)) continue;
+        const Expr *later[64];
+        uint32_t nl = 0;
+        for (uint32_t j = i + 1; j < x->as.let_.n; j++) later[nl++] = x->as.let_.bindings[j].init;
+        Expr *body = x->as.let_.body;
+        Expr **slot = ov_wrap_tail_slot(lb, later, nl, &body);
+        if (!slot) continue;
+        if (!ov_fresh(x->as.let_.bindings[i].init, depth + 1)) return false;
+        const Expr *c = ov_wrap_tail_call(*slot);
+        const Binding *fb = c->as.call_.fn_binding;
+        for (uint32_t j = 0; j < c->as.call_.n_args && j < 32; j++) {
+            if (!(fb->owned_wrap_param_mask & (1u << j))) continue;
+            const Expr *a = ov_peel(c->as.call_.args[j]);
+            if (a && a->kind == EX_VAR && a->as.var.binding == lb) continue;
+            if (!ov_fresh(c->as.call_.args[j], depth + 1)) return false;
+        }
+        return true;
+    }
+    return false;
+}
+
 /* P5: is `init` a constructor of the by-value struct local `lb` that takes
  * the handle itself as one container field and keeps nothing of it in the
  * others -- `(let [t (Bag 1 kids)] ...)`?  The field's index, or -1.  The
@@ -14143,6 +14222,50 @@ static bool ov_value_ralias_drop(Elab *e, Binding *v, LetBinding *binds, uint32_
     return true;
 }
 
+/* The drop side of ov_wrap_tail_slot: the `let`'s value `C` becomes
+ * `(let [__ov_wt_N C] (do __ov_wt_N GUARD))`, GUARD freeing `v` unless the
+ * value holds it (ov_wrap_guard_drop).  True when `v` is handed on so (no
+ * other drop serves it). */
+static Expr *ov_wrap_guard_drop(Elab *e, Binding *ab, Binding *rb, Span sp);
+static bool ov_wrap_tail_handoff(Elab *e, Binding *v, const Expr *const *later, uint32_t nl,
+                                 Expr **bodyp, Span span) {
+    Expr **slot = ov_wrap_tail_slot(v, later, nl, bodyp);
+    if (!slot) return false;
+    Expr *call = *slot;
+    if (ov_wrap_tail_call(call) != ov_peel(call)) return true;
+    char nm[40];
+    snprintf(nm, sizeof nm, OV_WT_PREFIX "%u", elab_fresh_id(e));
+    Binding *rb = binding_new(e, intern_cstr(e->st, nm), call->type, false, false, span);
+    Scope tmp;
+    scope_init(&tmp, e->scope);
+    scope_add(&tmp, rb);
+    Scope *saved = e->scope;
+    e->scope = &tmp;
+    Expr *dc = ov_wrap_guard_drop(e, v, rb, span);
+    e->scope = saved;
+    scope_free(&tmp);
+    /* (no guard: `v` is left where the value does not hold it, a leak) */
+    if (!dc) return true;
+    LetBinding *lbs = (LetBinding *)arena_alloc(e->arena, sizeof(LetBinding));
+    memset(lbs, 0, sizeof *lbs);
+    lbs[0].binding = rb;
+    lbs[0].init = call;
+    Expr *rv = expr_new(e->arena, EX_VAR, call->type, span);
+    rv->as.var.binding = rb;
+    Expr *d = expr_new(e->arena, EX_DO, call->type, span);
+    d->as.do_.n = 2;
+    d->as.do_.items = (Expr **)arena_alloc(e->arena, 2 * sizeof(Expr *));
+    d->as.do_.items[0] = rv;
+    d->as.do_.items[1] = ov_drop_defer(e, dc, span);
+    Expr *let = expr_new(e->arena, EX_LET, call->type, span);
+    let->as.let_.bindings = lbs;
+    let->as.let_.n = 1;
+    let->as.let_.body = d;
+    *slot = let;
+    experiment_warn_if_used("owned-containers");
+    return true;
+}
+
 static Expr *ov_scope_drops(Elab *e, LetBinding *binds, uint32_t n_binds,
                             const bool *moved_during_init, Expr *body, Span span) {
     /* The frees are the compiled program's and the JIT's.  The interpreter
@@ -14596,6 +14719,10 @@ static Expr *ov_scope_drops(Elab *e, LetBinding *binds, uint32_t n_binds,
                                  &n_drops, 16, span))
             continue;
         if (!sok) {
+            /* P5: a local the value wraps on one path, freed where it does
+             * not (ov_wrap_tail_slot). */
+            if (!moved && !reinit && !closures && ov_wrap_tail_handoff(e, v, later, nl, &body, span))
+                continue;
             /* P5: a local one leaf of the value hands on, dropped on the
              * others. */
             if (!moved && ov_cond_handoff(e, v, later, nl, &body, kind, closures, edesc, mmbox,
@@ -22942,7 +23069,7 @@ static bool ov_optc_fresh(const Expr *x, int d) {
             return any;
         }
         case EX_LET: case EX_LETREC: {
-            if (x->owned_wrap_fresh) return true;
+            if (x->owned_wrap_fresh || ov_let_wrap_tail_fresh(x, d)) return true;
             /* The interpreter's shape: `(Some C)`'s argument bound by the
              * `let` around it. */
             const Expr *b = ov_peel(x->as.let_.body);
@@ -24559,7 +24686,7 @@ static bool ov_csum_fresh(const Expr *x, int d) {
             return x->as.if_.else_or_null && ov_csum_fresh(x->as.if_.then_, d + 1) &&
                    ov_csum_fresh(x->as.if_.else_or_null, d + 1);
         case EX_LET: case EX_LETREC: {
-            if (x->owned_wrap_fresh) return true;
+            if (x->owned_wrap_fresh || ov_let_wrap_tail_fresh(x, d)) return true;
             const Expr *b = ov_peel(x->as.let_.body);
             if (b && b->kind == EX_CALL && b->as.call_.ctor && ov_csum_ctor_fresh(b, x))
                 return true;

@@ -1,0 +1,29 @@
+;; owned-containers P5: a `let` whose value is a call that wraps its fresh
+;; container local on one path, `(let [v (vec-new)] .. (wrap v))`, hands
+;; the local on where the value holds it and frees it where it does not (a
+;; guard on the value's words), and the value is fresh, so the caller frees
+;; it.  It used to leak the local on the path that did not wrap it, and the
+;; value on the other.
+(defn wrap [v : (Vec int)] : (Result (Vec int) cstr)
+  (if (> (vec-len v) 1) (Ok v) (Err "short")))
+(defn owrap [v : (Vec int)] : (Option (Vec int))
+  (if (> (vec-len v) 2) (Some v) (None)))
+(defn whole [n : int] : (Result (Vec int) cstr)
+  (let [v (vec-new)]
+    (vec-push! v n)
+    (when (> n 5) (vec-push! v n))
+    (wrap v)))
+(defn owhole [n : int] : (Option (Vec int))
+  (let [v (vec-of n n)
+        k (vec-len v)]
+    (println k)
+    (when (> n 5) (vec-push! v n))
+    (owrap v)))
+(defn main [] : int
+  (println (match (whole 1) (Ok es) (vec-len es) (Err e) -1))
+  (println (match (whole 9) (Ok es) (vec-len es) (Err e) -1))
+  (println (match (owhole 1) (Some es) (vec-len es) (None) -1))
+  (println (match (owhole 9) (Some es) (vec-len es) (None) -1))
+  (let [r (whole 7)]
+    (println (match r (Ok es) (vec-len es) (Err e) -1)))
+  0)
