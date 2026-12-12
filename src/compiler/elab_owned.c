@@ -3744,6 +3744,7 @@ static const Expr *ov_stmts_alias_value(const Expr *x, const Expr *d) {
 static bool ov_sv_dead_exempt(OvWalk *w, const Binding *v, const Expr *const *later,
                               uint32_t nl, const Expr *body);
 static const Binding *ov_ralias_local(const Expr *init);
+static bool g_ov_ralias_payload;
 static bool ov_payload_hand_leaf(const Expr *c, const Binding *v);
 static bool ov_let_yields_fresh(const Expr *x, int depth) {
     const Expr *body = x->as.let_.body;
@@ -3819,6 +3820,48 @@ static bool ov_let_yields_fresh(const Expr *x, int depth) {
             break;
         }
     }
+    /* ...and the call itself as the value, `(let [m0 (make)] (build n m0))`,
+     * `(let [o (maybe n)] (unwrap-or-dflt o))`: the value is that local's
+     * container (its payload) or a fresh one, as for a local bound to it. */
+    /* (On the compiled path the drop side may have bound the call to a
+     * local its guard compares, `(let [__ov_wt_N C] ..)`, once the same walk
+     * passed: ov_value_ralias_drop.) */
+    const Expr *rtc = tail ? ov_wrap_tail_call(tail) : NULL;
+    if (rtc && rtc->kind == EX_CALL && !payload && !skip_last) {
+        const bool rewritten = rtc != tail;
+        g_ov_ralias_payload = true;
+        const Binding *ra = ov_ralias_local(rtc);
+        g_ov_ralias_payload = false;
+        for (uint32_t i = 0; ra && i < x->as.let_.n; i++) {
+            if (x->as.let_.bindings[i].binding != ra) continue;
+            i = ov_let_rename_root(x, i);
+            const Binding *lb = x->as.let_.bindings[i].binding;
+            const Expr *init = x->as.let_.bindings[i].init;
+            bool pay = ov_optc_inner(&lb->type, NULL) && !type_eq(lb->type, rtc->type);
+            if (pay ? !ov_optc_fresh(init, depth + 1) : !ov_fresh(init, depth + 1))
+                return false;
+            if (rewritten) return true;
+            const Expr *later[64];
+            uint32_t nl = 0;
+            for (uint32_t j = i + 1; j < x->as.let_.n; j++) {
+                if (nl == 64) return false;
+                later[nl++] = x->as.let_.bindings[j].init;
+            }
+            bool freed = false;
+            bool sr = g_ov_ret_free;
+            const LetBinding *sll = g_ov_later_lb;
+            uint32_t sln = g_ov_later_n;
+            g_ov_ret_free = true;
+            g_ov_later_lb = x->as.let_.bindings + i + 1;
+            g_ov_later_n = nl;
+            bool ok = ov_scope_ok_sets(lb, later, nl, body, /*body_value_free=*/true, &freed,
+                                       NULL, NULL);
+            g_ov_ret_free = sr;
+            g_ov_later_lb = sll;
+            g_ov_later_n = sln;
+            return ok && !freed;
+        }
+    }
     if (tail && tail->kind == EX_VAR) {
         for (uint32_t i = 0; i < x->as.let_.n; i++) {
             const Binding *lb = x->as.let_.bindings[i].binding;
@@ -3833,18 +3876,25 @@ static bool ov_let_yields_fresh(const Expr *x, int depth) {
              * container, `(let [m0 (make) r (build n m0)] r)` -- the value
              * is that local's container or one nobody else holds, and the
              * walk over that local follows it (ov_returns_call_alias). */
+            /* (...or an optional container local whose payload it may be,
+             * `(let [o (maybe n) r (unwrap-or-dflt o)] r)`: fresh as one) */
+            bool ra_pay = false;
             {
+                g_ov_ralias_payload = true;
                 const Binding *ra = ov_ralias_local(x->as.let_.bindings[i].init);
+                g_ov_ralias_payload = false;
                 for (uint32_t i0 = 0; ra && i0 < i; i0++)
                     if (x->as.let_.bindings[i0].binding == ra) {
                         i = ov_let_rename_root(x, i0);
                         lb = x->as.let_.bindings[i].binding;
+                        ra_pay = !payload && ov_optc_inner(&lb->type, NULL);
                         break;
                     }
             }
             /* (the optional container or carrier sum local of a payload
              * value: fresh as one, `(maybe n)`, `(parse n)`) */
-            if (payload ? (ov_optc_inner(&lb->type, NULL)
+            if (ra_pay ? !ov_optc_fresh(x->as.let_.bindings[i].init, depth + 1)
+                : payload ? (ov_optc_inner(&lb->type, NULL)
                                ? !ov_optc_fresh(x->as.let_.bindings[i].init, depth + 1)
                                : !ov_csum_fresh(x->as.let_.bindings[i].init, depth + 1))
                         : !ov_fresh(x->as.let_.bindings[i].init, depth + 1))
@@ -14185,8 +14235,9 @@ static void ov_mut_optc_local(Elab *e, LetBinding *binds, uint32_t n_binds, uint
  * parameter only; a value that owns nothing, of the argument's own type, so
  * it holds the argument only by being it; and not a `^mut` local, whose word
  * may change before the drop compares it. */
-static bool g_ov_ralias_payload;
 static const Binding *ov_ralias_local(const Expr *init) {
+    /* (read once: ov_fresh below may come back here) */
+    const bool pay = g_ov_ralias_payload;
     /* (a named let's loop, `(let loop [.. m m0] ..)`, is its entry call) */
     const Expr *nl_lam = NULL;
     const Expr *x = ov_named_loop_entry(ov_peel(init), &nl_lam);
@@ -14218,7 +14269,7 @@ static const Binding *ov_ralias_local(const Expr *init) {
         Type pin;
         if (!a || a->kind != EX_VAR || !a->as.var.binding ||
             !(type_eq(ra->type, x->type) ||
-              (g_ov_ralias_payload && ov_optc_inner(&ra->type, &pin) && type_eq(pin, x->type))))
+              (pay && ov_optc_inner(&ra->type, &pin) && type_eq(pin, x->type))))
             return NULL;
         const Binding *b = a->as.var.binding;
         if (b->is_global || b->is_mut || ov_named_loop_captures(nl_lam, b)) return NULL;
@@ -14302,22 +14353,38 @@ static void ov_defer_add_capture(Elab *e, Expr *d, const Binding *b) {
  * `return` leaves the scope, and the walk passes with the value taken for
  * handed on.  True when the drop was added. */
 static bool ov_value_ralias_drop(Elab *e, Binding *v, LetBinding *binds, uint32_t n_binds,
-                                 uint32_t k, const Expr *const *later, uint32_t nl, Expr *body,
+                                 uint32_t k, const Expr *const *later, uint32_t nl, Expr **bodyp,
                                  OvKind kind, Expr **drops, uint32_t *n_drops, uint32_t cap,
                                  Span span) {
+    Expr *body = *bodyp;
     if (*n_drops >= cap || !body) return false;
-    const Expr *val = body;
-    while (val && (val->kind == EX_DO || val->kind == EX_ASCRIBE)) {
-        if (val->kind == EX_ASCRIBE) val = val->as.ascribe_.inner;
-        else val = val->as.do_.n ? val->as.do_.items[val->as.do_.n - 1] : NULL;
+    Expr **vslot = bodyp;
+    while (*vslot && ((*vslot)->kind == EX_DO || (*vslot)->kind == EX_ASCRIBE)) {
+        Expr *p = *vslot;
+        if (p->kind == EX_ASCRIBE) vslot = &p->as.ascribe_.inner;
+        else if (p->as.do_.n) vslot = &p->as.do_.items[p->as.do_.n - 1];
+        else return false;
     }
-    if (!val || val->kind != EX_VAR) return false;
-    Binding *r = val->as.var.binding;
-    uint32_t j = k + 1;
-    while (j < n_binds && binds[j].binding != r) j++;
-    if (j == n_binds || !r || r->is_mut) return false;
+    const Expr *val = *vslot;
+    if (!val) return false;
     g_ov_cur_fn = e->current_fn_name;
-    if (ov_ralias_local(binds[j].init) != v) return false;
+    /* (...or the call itself, `(let [m0 (make)] (build n m0))`, and with
+     * `m0` an optional container local whose payload it may be: the call is
+     * bound to a local the guard compares) */
+    Binding *r = NULL;
+    if (val->kind == EX_CALL) {
+        g_ov_ralias_payload = true;
+        const Binding *ra = ov_ralias_local(val);
+        g_ov_ralias_payload = false;
+        if (ra != v) return false;
+    } else {
+        if (val->kind != EX_VAR) return false;
+        r = val->as.var.binding;
+        uint32_t j = k + 1;
+        while (j < n_binds && binds[j].binding != r) j++;
+        if (j == n_binds || !r || r->is_mut) return false;
+        if (ov_ralias_local(binds[j].init) != v) return false;
+    }
     OvInitRets rr;
     rr.n = 0;
     rr.over = false;
@@ -14347,6 +14414,34 @@ static bool ov_value_ralias_drop(Elab *e, Binding *v, LetBinding *binds, uint32_
     if (named != v) return false;
     Expr *call = ov_drop_call(e, v, NULL, kind, false, 0, false, span);
     if (!call) return false;
+    if (!r) {
+        /* `(let [__ov_wt_N C] (do __ov_wt_N DEFER(GUARD)))`, as
+         * ov_wrap_tail_handoff builds */
+        Expr *c = *vslot;
+        char nm[40];
+        snprintf(nm, sizeof nm, OV_WT_PREFIX "%u", elab_fresh_id(e));
+        Binding *rb = binding_new(e, intern_cstr(e->st, nm), c->type, false, false, span);
+        Expr *dd = ov_drop_defer(e, ov_guard_unless_same(e, call, v, rb, span), span);
+        ov_defer_add_capture(e, dd, rb);
+        LetBinding *lbs = (LetBinding *)arena_alloc(e->arena, sizeof(LetBinding));
+        memset(lbs, 0, sizeof *lbs);
+        lbs[0].binding = rb;
+        lbs[0].init = c;
+        Expr *rv = expr_new(e->arena, EX_VAR, c->type, span);
+        rv->as.var.binding = rb;
+        Expr *d = expr_new(e->arena, EX_DO, c->type, span);
+        d->as.do_.n = 2;
+        d->as.do_.items = (Expr **)arena_alloc(e->arena, 2 * sizeof(Expr *));
+        d->as.do_.items[0] = rv;
+        d->as.do_.items[1] = dd;
+        Expr *let = expr_new(e->arena, EX_LET, c->type, span);
+        let->as.let_.bindings = lbs;
+        let->as.let_.n = 1;
+        let->as.let_.body = d;
+        *vslot = let;
+        experiment_warn_if_used("owned-containers");
+        return true;
+    }
     drops[*n_drops] = ov_drop_defer(e, ov_guard_unless_same(e, call, v, r, span), span);
     ov_defer_add_capture(e, drops[*n_drops], r);
     (*n_drops)++;
@@ -14852,7 +14947,7 @@ static Expr *ov_scope_drops(Elab *e, LetBinding *binds, uint32_t n_binds,
         if ((soft || unless || mixed) && (!sok || freed || n_sets || rh.n || ro.n_cond || tent.n))
             continue;
         if (!sok && !moved && !reinit && !closures && !edesc && !mmbox && !v->is_mut &&
-            ov_value_ralias_drop(e, v, binds, n_binds, k, later, nl, body, kind, drops,
+            ov_value_ralias_drop(e, v, binds, n_binds, k, later, nl, &body, kind, drops,
                                  &n_drops, 16, span))
             continue;
         if (!sok) {

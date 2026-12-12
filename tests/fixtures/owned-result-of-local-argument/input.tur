@@ -29,6 +29,16 @@
         r  (build n m0)]
     r))
 
+;; ...and the call itself as the let's value
+(defn built-tail [n : int] : (Map int int)
+  (let [m0 (map-assoc (map-new) 100 1)]
+    (build n m0)))
+
+(defn grown-tail [n : int] : (Vec int)
+  (let [v0 (vec-of 1 2)]
+    (println (vec-len v0))
+    (grow n v0)))
+
 (defn main [] : int
   ;; a let-bound result, new (3 steps) and the argument itself (0 steps)
   (let [m0 (map-assoc (map-new) 100 1)
@@ -61,4 +71,12 @@
         y (built-from-fresh 0)]
     (println (map-count x))
     (println (map-count y)))
+  (let [x (built-tail 2)
+        y (built-tail 0)]
+    (println (map-count x))
+    (println (map-count y)))
+  (let [x (grown-tail 2)
+        y (grown-tail 0)]
+    (println (vec-len x))
+    (println (vec-len y)))
   0)

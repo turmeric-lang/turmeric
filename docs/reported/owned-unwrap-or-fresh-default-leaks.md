@@ -65,10 +65,10 @@ Still leaking:
   or parameter, `(let [r (f o)] ..)` or `(vec-len (f o))`, frees it where
   its word differs from `o`'s (`ov_ralias_local` under
   `g_ov_ralias_payload`: a niche Option's word is its payload or 0, so the
-  same compare as for a container argument). Still leaking: `(f (Some v))`
-  over a local, and a caller that hands the value on as its own,
-  `(let [o (maybe n) r (f o)] r)` -- the let's freshness takes the
-  argument local only of the value's own type;
+  same compare as for a container argument). A caller that hands the value
+  on as its own, `(let [o (maybe n) r (f o)] r)` or `(let [o (maybe n)] (f
+  o))`, is fresh too (`ov_let_yields_fresh`). Still leaking: `(f (Some v))`
+  over a local, and `(Some r)` of such a value;
 - `o` read again after the call (its payload handed on), `o` unwrapped twice,
   or `o` a `^mut` local.
 

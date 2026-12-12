@@ -67,6 +67,16 @@
   (let [r (param-opt o)]
     (vec-len r)))
 
+;; ...and one that hands the value on as its own
+(defn hand-bound [n : int] : (Vec int)
+  (let [o (maybe n)
+        r (param-opt o)]
+    r))
+
+(defn hand-tail [n : int] : (Vec int)
+  (let [o (maybe n)]
+    (param-opt o)))
+
 (defn main [] : int
   (println (arg-fresh 2))
   (println (arg-fresh -2))
@@ -90,4 +100,8 @@
   (println (local-arg -2))
   (println (param-arg (maybe 2)))
   (println (param-arg (maybe -2)))
+  (println (vec-len (hand-bound 2)))
+  (println (vec-len (hand-bound -2)))
+  (println (vec-len (hand-tail 2)))
+  (println (vec-len (hand-tail -2)))
   0)
