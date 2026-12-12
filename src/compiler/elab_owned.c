@@ -11463,8 +11463,25 @@ static void ov_hand_leaves(OvHand *h, const Binding *v, Expr **slot, int d) {
         return;
     }
     if (x->kind == EX_MATCH && x->as.match_.n_arms > 0) {
-        for (uint32_t a = 0; a < x->as.match_.n_arms; a++)
+        /* (a view of `v`, `(match (wrap v) (Ok es) es (Err e) ..)`: a binder
+         * of `v`'s type is `v` for its arm -- ov_wrap_view_call) */
+        OvWalk vw;
+        memset(&vw, 0, sizeof vw);
+        vw.v = v;
+        bool view = !x->as.match_.non_exhaustive &&
+                    ov_wrap_view_call(&vw, x->as.match_.scrutinee, false) >= 0;
+        for (uint32_t a = 0; a < x->as.match_.n_arms; a++) {
+            const MatchPattern *pt = &x->as.match_.arms[a].pattern;
+            uint32_t saved = h->n_al;
+            for (uint32_t j = 0; view && pt->bindings && j < pt->n_bindings; j++) {
+                const Binding *pb = pt->bindings[j];
+                if (!pb || !type_eq(pb->type, v->type)) continue;
+                if (h->n_al == 8) { h->bad = true; return; }
+                h->al[h->n_al++] = pb;
+            }
             ov_hand_leaves(h, v, &x->as.match_.arms[a].body, d + 1);
+            h->n_al = saved;
+        }
         return;
     }
     const Expr *c = ov_peel(x);
@@ -20757,6 +20774,27 @@ static const Expr *ov_sum_binder_scrutinee(const Expr *root, const Expr *y) {
     return sc;
 }
 
+/* The container local of the `let` `x` that the leaf `y` is: a binder of
+ * `y`'s type in an arm of a `match` on a view of that local, `(match (wrap
+ * v) (Ok es) es ..)` (ov_wrap_view_call).  Its index, or x's n. */
+static uint32_t ov_view_binder_local(const Expr *x, const Expr *root, const Expr *y) {
+    y = ov_peel(y);
+    if (!root || !y || y->kind != EX_VAR || !y->as.var.binding) return x->as.let_.n;
+    OvBinderMatch u = { y->as.var.binding, NULL, NULL };
+    (void)ov_binder_match_visit(root, &u);
+    if (!u.m || u.m->as.match_.non_exhaustive) return x->as.let_.n;
+    for (uint32_t j = 0; j < x->as.let_.n; j++) {
+        const Binding *lb = x->as.let_.bindings[j].binding;
+        if (!lb || !ov_is_container(&lb->type) || !type_eq(lb->type, y->as.var.binding->type))
+            continue;
+        OvWalk w;
+        memset(&w, 0, sizeof w);
+        w.v = lb;
+        if (ov_wrap_view_call(&w, u.m->as.match_.scrutinee, false) >= 0) return j;
+    }
+    return x->as.let_.n;
+}
+
 /* P5: the conditional hand-off of a struct local's container, as
  * ov_cond_handoff's of a container local.  The `let`'s value hands the
  * container at field `fi` of `v` (`l` NULL), or at the nested leaf `l`, on
@@ -24211,6 +24249,7 @@ static bool ov_field_returned_fresh(const Expr *root, const Expr *ret) {
  * initialised fresh that it keeps nowhere else -- `(let [v (vec-of 1)] (if
  * c v (vec-of 9)))`.  The walk exempts the leaves that are the local and its
  * drop trailing a leaf that does not hand it on (ov_cond_handoff). */
+static uint32_t ov_view_binder_local(const Expr *x, const Expr *root, const Expr *y);
 static bool ov_let_leaves_yield_fresh(const Expr *x, const Expr *body, int depth) {
     const Expr *t = ov_peel(body);
     while (t && t->kind == EX_DO) {
@@ -24278,6 +24317,19 @@ static bool ov_let_leaves_yield_fresh(const Expr *x, const Expr *body, int depth
                 for (uint32_t j = 0; pb && pb->owned_sum_handoff && j < x->as.let_.n && !own; j++)
                     own = x->as.let_.bindings[j].binding == pb;
                 if (own && ov_payload_hand_leaf(y, pb)) continue;
+            }
+            /* (a binder of a view of a container local of this `let`,
+             * `(match (wrap v) (Ok es) es ..)`, is that local: its scope
+             * hands it to this leaf and drops it on the others --
+             * ov_hand_leaves, ov_cond_handoff) */
+            if (!ych && y->kind == EX_VAR && !elab_let_is_ctl_hoist(x)) {
+                uint32_t vb = ov_view_binder_local(x, body, y);
+                if (vb < x->as.let_.n) {
+                    if (na == OV_MAX_ALIAS) return false;
+                    args[na] = y;
+                    bix[na++] = vb;
+                    continue;
+                }
             }
             /* (the container binder of an arm of a `match` on a struct
              * local's sum field, `(match (.r h) (Ok v) v ...)`, hands that
