@@ -436,6 +436,14 @@ void emit_set_field_stmt(EmitCtx *ctx, Buf *body, const Expr *e) {
             cps_owned_drops_kept())
             own_cell = e->as.set_field_.receiver->as.var.binding;
         if (own_cell) {
+            /* The new value first: building it may run a lambda that writes
+             * the cell itself, and the word to drop is the one it replaces. */
+            char *vtmp = fresh_tmp(ctx);
+            indent_buf(body, ctx->indent);
+            buf_printf(body, "__typeof__(%s) %s = (__typeof__(%s))(%s);\n", lhs.data, vtmp,
+                       lhs.data, vv);
+            free(vv);
+            vv = vtmp;
             old_box = fresh_tmp(ctx);
             indent_buf(body, ctx->indent);
             buf_printf(body, "int64_t %s = (int64_t)(intptr_t)(%s);\n", old_box, lhs.data);

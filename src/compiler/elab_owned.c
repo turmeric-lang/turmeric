@@ -14528,6 +14528,35 @@ static bool ov_cell_lam(const OvCellUd *u, const Binding *b) {
         if (u->lam[i] == b) return true;
     return false;
 }
+/* Can evaluating `x` write the cell: a `set!` of it, a lambda over it (a
+ * call of one may write it, and so may a callee handed one), or such a
+ * lambda literal?  A read of the cell's value must not sit beside one in a
+ * call's arguments -- the write would free what the read holds, in whichever
+ * order the engine evaluates them. */
+typedef struct { const OvCellUd *u; bool hit; } OvCellTouch;
+static bool ov_cell_touch_v(const Expr *x, void *ud) {
+    OvCellTouch *t = (OvCellTouch *)ud;
+    if (t->hit || !x) return t->hit;
+    if (x->kind == EX_VAR && ov_cell_lam(t->u, x->as.var.binding)) t->hit = true;
+    else if (x->kind == EX_SET_FIELD) {
+        const Expr *r = ov_peel(x->as.set_field_.receiver);
+        if (r && r->kind == EX_VAR && r->as.var.binding == t->u->cb) t->hit = true;
+    } else if (x->kind == EX_CALL && !x->as.call_.fn_expr &&
+               ov_cell_lam(t->u, x->as.call_.fn_binding))
+        t->hit = true;
+    else if (x->kind == EX_CLOSURE && x->as.closure_.closure) {
+        const struct Closure *c = x->as.closure_.closure;
+        for (uint32_t i = 0; i < c->n_captures; i++)
+            if (c->captures[i] == t->u->cb) t->hit = true;
+    }
+    return t->hit ? true : cps_visit_children(x, ov_cell_touch_v, ud);
+}
+static bool ov_cell_touches(const OvCellUd *u, const Expr *x) {
+    OvCellTouch t = {u, false};
+    (void)ov_cell_touch_v(x, &t);
+    return t.hit;
+}
+
 static bool ov_cell_v(const Expr *x, void *ud) {
     OvCellUd *u = (OvCellUd *)ud;
     if (u->bad || !x) return u->bad;
@@ -14544,7 +14573,7 @@ static bool ov_cell_v(const Expr *x, void *ud) {
         case EX_SET_FIELD: {
             const Expr *r = ov_peel(x->as.set_field_.receiver);
             if (r && r->kind == EX_VAR && r->as.var.binding == u->cb) {
-                if (u->in_lam || !x->as.set_field_.mut_cell_write ||
+                if (!x->as.set_field_.mut_cell_write ||
                     !ov_fresh(x->as.set_field_.value, 0)) {
                     u->bad = true;
                     return true;
@@ -14559,8 +14588,39 @@ static bool ov_cell_v(const Expr *x, void *ud) {
                               : ov_cell_lam(u, x->as.call_.fn_binding);
             if (!lamcall && fe && ov_cell_v(fe, ud)) return true;
             const Binding *fb = x->as.call_.fn_binding;
+            bool has_read = false;
+            for (uint32_t i = 0; i < x->as.call_.n_args; i++)
+                if (ov_cell_is_read(x->as.call_.args[i], u->cb)) has_read = true;
             for (uint32_t i = 0; i < x->as.call_.n_args; i++) {
                 const Expr *a = x->as.call_.args[i];
+                if (has_read && !ov_cell_is_read(a, u->cb) && ov_cell_touches(u, a)) {
+                    u->bad = true;
+                    return true;
+                }
+                /* A lambda over the cell handed to a parameter the callee
+                 * only calls: run there and nowhere after. */
+                const Expr *pa = ov_peel_fn_arg(a);
+                if (pa && !lamcall && ov_param_only_called(x, i) &&
+                    ((pa->kind == EX_VAR && ov_cell_lam(u, pa->as.var.binding)) ||
+                     pa->kind == EX_CLOSURE)) {
+                    if (pa->kind == EX_VAR) continue;
+                    const struct Closure *c = pa->as.closure_.closure;
+                    bool cap = false;
+                    for (uint32_t j = 0; c && j < c->n_captures; j++)
+                        if (c->captures[j] == u->cb) cap = true;
+                    if (cap) {
+                        if (u->in_lam || !c->fn || !c->fn->body ||
+                            c->is_shift_receiver || c->is_effect_payload) {
+                            u->bad = true;
+                            return true;
+                        }
+                        u->in_lam++;
+                        bool r = ov_cell_v(c->fn->body, ud);
+                        u->in_lam--;
+                        if (r) return true;
+                        continue;
+                    }
+                }
                 if (ov_cell_is_read(a, u->cb)) {
                     if (lamcall || fe || x->as.call_.ctor || !call_dispatch_is_static(x) ||
                         !fb || !fb->is_global || !ov_callee_lends(fb, i) ||
@@ -14584,7 +14644,8 @@ static bool ov_cell_v(const Expr *x, void *ud) {
             bool mine = false;
             for (uint32_t i = 0; i < u->n_lam; i++)
                 if (u->lam_x[i] == x) mine = true;
-            if (!mine || u->in_lam || !c->fn || !c->fn->body) {
+            if (!mine || u->in_lam || !c->fn || !c->fn->body || c->is_shift_receiver ||
+                c->is_effect_payload) {
                 u->bad = true;
                 return true;
             }
@@ -14593,6 +14654,29 @@ static bool ov_cell_v(const Expr *x, void *ud) {
             u->in_lam--;
             return r;
         }
+        case EX_LET:
+            /* A lambda over the cell a nested `let` binds -- the temp a
+             * literal argument is bound to -- is one of the lambdas: only
+             * called, or handed to a parameter that only calls it. */
+            if (!u->in_lam)
+                for (uint32_t j = 0; j < x->as.let_.n; j++) {
+                    const Expr *li = ov_peel(x->as.let_.bindings[j].init);
+                    const Binding *lb = x->as.let_.bindings[j].binding;
+                    if (!li || li->kind != EX_CLOSURE || !li->as.closure_.closure || !lb)
+                        continue;
+                    const struct Closure *c = li->as.closure_.closure;
+                    for (uint32_t i = 0; i < c->n_captures; i++) {
+                        if (c->captures[i] != u->cb) continue;
+                        if (u->n_lam == 8 || lb->is_mut || lb->is_mut_cell) {
+                            u->bad = true;
+                            return true;
+                        }
+                        u->lam[u->n_lam] = lb;
+                        u->lam_x[u->n_lam++] = li;
+                        break;
+                    }
+                }
+            break;
         case EX_SHIFT: case EX_SHIFT0: case EX_CALLCC: case EX_CLONEABLE_SHIFT:
         case EX_INLINE_C:
             u->bad = true;

@@ -34,6 +34,12 @@ sentence above does not cover them. If you touch this file, check
 `ls docs/reported/` against it -- an index that silently omits a quarter of the
 directory is worse for triage than no index.
 
+## Found extending a captured `^mut` container cell (filed 2026-12-12)
+
+| Report | Severity | One line |
+| --- | --- | --- |
+| [mut-container-arg-read-after-later-argument-sets-it](mut-container-arg-read-after-later-argument-sets-it.md) | low (engine disagreement, flag off) | `(pick v (do (set! v (vec-of 7 8 9)) 0))` reads the new Vec when compiled or JIT'd (`7`) and the old one under `--interpret` (`1`): the left-to-right spill copies only scalar kinds (`type_kind_is_order_spillable`), so a `^mut` container argument is read after a later argument ran |
+
 ## Found probing Option locals with a fresh default (filed 2026-12-06)
 
 | Report | Severity | One line |
@@ -88,7 +94,7 @@ directory is worse for triage than no index.
 | --- | --- | --- |
 | [aggregate-mut-captured-by-lambda-copied-compiled](aggregate-mut-captured-by-lambda-copied-compiled.md) | low-medium (engines disagree, no diagnostic) | **Narrowed 2026-12-11:** a struct or sum holding an rc or a ref moves into the cell too (what a `set!` replaces leaks); `mut-owning-field-struct-captured-by-lambda`. **Left:** a bare `^mut ref`. **Narrowed 2026-12-10:** a captured `^mut` rc now moves into the shared cell, which owns its count (the `set!` releases what it replaces, each cell free the last, on both engines); `mut-rc-captured-by-lambda` (leak-checked). (Earlier left: a `ref`, and a struct or sum holding an rc or a ref.) |
 | ~~[cps-mut-cell-never-freed](../archive/cps-mut-cell-never-freed.md)~~ | low (leak) | **RESOLVED 2026-12-10** (archived): a cell a CPS function's `let` may free is registered on the outermost DK entry's reap list when it is bound (`cell_reap_after`, `emit_dk_cell_reap`), with a drop helper that frees what it owns first. `cps-mut-cell-freed`, `mut-rc-captured-by-lambda-effects` (leak-checked). |
-| [owned-container-in-mut-cell-never-dropped](owned-container-in-mut-cell-never-dropped.md) | low (leak, flag-on) | A `^mut` container captured by a lambda is freed now only when the lambdas just read and are just called, and each `set!` is the `let`'s own (`ov_cell_own`). A lambda that writes the cell, a lambda that is passed or returned, or a read that escapes into a call still leaks both Vecs under `--enable=owned-containers` |
+| [owned-container-in-mut-cell-never-dropped](owned-container-in-mut-cell-never-dropped.md) | low (leak, flag-on) | A `^mut` container captured by a lambda is freed now (`ov_cell_own`) when its reads are lent to calls with nothing writing the cell beside them, every `set!` (the lambda's own included) stores a fresh container, and the lambdas are only called, by the `let` or a callee that only calls them. A stored or returned lambda, a read beside a write, or a read escaping into a call still leaks under `--enable=owned-containers` |
 | ~~[owned-mut-local-set-in-scope-value](../archive/owned-mut-local-set-in-scope-value.md)~~ | high (heap use after free, no diagnostic; flag only) | **RESOLVED 2026-12-05** (archived): a `^mut` container local reset by a `set!` inside the scope's value (a nested `let`, an `if` arm) was freed twice -- the scope's drop was pushed before the value ran and copied the old value. The drops are now pushed after such a value. Pinned by `owned-mut-local-set-in-scope-value` |
 
 ## Found closing owned-containers-plan P5's held-read holes (filed 2026-12-04)
