@@ -208,9 +208,22 @@ static bool fresh_let_binding_returned(const Expr *e, Binding **params,
             if (k != j && sum_box_mut_binding_escapes(e->as.let_.bindings[k].init, b,
                                                       NULL, g_fresh_reaped, set_ok, NULL))
                 return false;
-        if (sum_box_mut_binding_escapes(e->as.let_.body, b, tail, g_fresh_reaped,
-                                        set_ok, NULL))
+        /* (an owned-containers drop trailing the value -- a guard that reads
+         * `b`'s words to decide whether to free an argument `b` may wrap,
+         * ov_wrap_guard_drop -- keeps nothing of it) */
+        const Expr *bd = e->as.let_.body;
+        while (bd && bd->kind == EX_ASCRIBE) bd = bd->as.ascribe_.inner;
+        if (bd && bd->kind == EX_DO) {
+            for (uint32_t k = 0; k < bd->as.do_.n; k++) {
+                const Expr *it = bd->as.do_.items[k];
+                if (it && it->kind == EX_DEFER && it->as.defer_.owned_container_drop) continue;
+                if (sum_box_mut_binding_escapes(it, b, tail, g_fresh_reaped, set_ok, NULL))
+                    return false;
+            }
+        } else if (sum_box_mut_binding_escapes(e->as.let_.body, b, tail, g_fresh_reaped,
+                                               set_ok, NULL)) {
             return false;
+        }
         if (need) *need |= sub;
         return true;
     }

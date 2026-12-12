@@ -31983,6 +31983,33 @@ static bool ov_wrap_res_field(const AdtDef *def, Type *args, uint8_t n, const Ct
  * a container, at least one is `at`, and `at`'s own elements cannot hold
  * one.  Anything else might hold the argument where no compare sees it:
  * NULL, and the argument is left to leak. */
+/* (owned-param-wrapped-in-sum-other-path-leaks: set by the guard and the
+ * fresh-argument hoist, whose compare can look one struct deep -- not by
+ * ov_wrap_view_call, which follows a binder of the argument's own type) */
+static bool g_ov_wrap_nested;
+/* A by-value struct field type `ft` whose own fields are each `at` (compared
+ * by word, through a read of the field) or a type that cannot hold a
+ * container: how many are `at`, or 0. */
+static uint32_t ov_wrap_nested_fields(const Type *ft, const Type *at) {
+    const AdtDef *sd = ov_byval_struct(ft);
+    if (!sd) return 0;
+    const CtorDef *sc = sd->ctors[0];
+    uint32_t n = 0;
+    for (uint32_t k = 0; k < sc->n_fields; k++) {
+        const CtorField *f = &sc->fields[k];
+        if (!f->name || f->drop_inner_def || f->erased_adt) return 0;
+        if (!f->full_type) {
+            if (!ov_scalar_kind(f->kind)) return 0;
+            continue;
+        }
+        if (type_eq(*f->full_type, *at)) {
+            n++;
+            continue;
+        }
+        if (!ov_tco_cannot_hold(f->full_type, NULL, 0)) return 0;
+    }
+    return n;
+}
 static const AdtDef *ov_wrap_res_def(const Type *rt, const Type *at, Type *args, uint8_t *n) {
     *n = 0;
     const AdtDef *def = NULL;
@@ -32012,6 +32039,7 @@ static const AdtDef *ov_wrap_res_def(const Type *rt, const Type *at, Type *args,
             if (!ov_wrap_res_field(def, args, *n, c, fi, &ft)) return NULL;
             bool same = type_eq(ft, *at);
             bool ok = same || ov_tco_cannot_hold(&ft, NULL, 0);
+            if (!ok && g_ov_wrap_nested && ov_wrap_nested_fields(&ft, at)) ok = same = true;
             free_struct_app_type(ft);
             if (!ok) return NULL;
             any |= same;
@@ -32027,7 +32055,9 @@ static const AdtDef *ov_wrap_res_def(const Type *rt, const Type *at, Type *args,
 static Expr *ov_wrap_guard_drop(Elab *e, Binding *ab, Binding *rb, Span sp) {
     Type args[16];
     uint8_t na = 0;
+    g_ov_wrap_nested = true;
     const AdtDef *def = ov_wrap_res_def(&rb->type, &ab->type, args, &na);
+    g_ov_wrap_nested = false;
     if (!def) return NULL;
     OvKind rk;
     bool rcl;
@@ -32043,17 +32073,46 @@ static Expr *ov_wrap_guard_drop(Elab *e, Binding *ab, Binding *rb, Span sp) {
     m_i[1] = form_sym(a, sp, intern_cstr(e->st, rb->name->name));
     bool *same = (bool *)arena_alloc(a, 64 * def->n_ctors * sizeof(bool));
     memset(same, 0, 64 * def->n_ctors * sizeof(bool));
+    /* (a struct field holding it one deep, `(Option Box)`: its words are
+     * read into a `let` the arm's body is, `(let [__ov_whs_.. (. B xs)] 0)`,
+     * whose locals the guards compare) */
+    bool *nest = (bool *)arena_alloc(a, 64 * def->n_ctors * sizeof(bool));
+    memset(nest, 0, 64 * def->n_ctors * sizeof(bool));
     for (uint32_t ci = 0; ci < def->n_ctors; ci++) {
         const CtorDef *c = def->ctors[ci];
         if (c->n_fields > 64) return NULL;
         Form **pat = (Form **)arena_alloc(a, (c->n_fields + 1) * sizeof(Form *));
         pat[0] = form_sym(a, sp, intern_cstr(e->st, c->name));
+        Form *lb[32];
+        uint32_t nlb = 0;
         for (uint32_t fi = 0; fi < c->n_fields; fi++) {
             Type ft;
             (void)ov_wrap_res_field(def, args, na, c, fi, &ft);
             same[64 * ci + fi] = type_eq(ft, ab->type);
+            if (!same[64 * ci + fi] && ov_wrap_nested_fields(&ft, &ab->type)) {
+                const AdtDef *sd = ov_byval_struct(&ft);
+                const CtorDef *sc = sd->ctors[0];
+                for (uint32_t k = 0; k < sc->n_fields; k++) {
+                    if (!sc->fields[k].full_type || !type_eq(*sc->fields[k].full_type, ab->type))
+                        continue;
+                    if (nlb + 2 > 32) {
+                        free_struct_app_type(ft);
+                        return NULL;
+                    }
+                    char *sn = (char *)arena_alloc(a, 56);
+                    snprintf(sn, 56, "__ov_whs_%u_%u_%u_%u", id, ci, fi, k);
+                    char *pn = (char *)arena_alloc(a, 48);
+                    snprintf(pn, 48, "__ov_wh_%u_%u_%u", id, ci, fi);
+                    Form *gf[3] = { form_sym(a, sp, intern_cstr(e->st, ".")),
+                                    form_sym(a, sp, intern_cstr(e->st, pn)),
+                                    form_sym(a, sp, intern_cstr(e->st, sc->fields[k].name)) };
+                    lb[nlb++] = form_sym(a, sp, intern_cstr(e->st, sn));
+                    lb[nlb++] = form_list(a, sp, gf, 3);
+                }
+                nest[64 * ci + fi] = true;
+            }
             free_struct_app_type(ft);
-            if (!same[64 * ci + fi]) {
+            if (!same[64 * ci + fi] && !nest[64 * ci + fi]) {
                 pat[fi + 1] = form_sym(a, sp, intern_cstr(e->st, "_"));
                 continue;
             }
@@ -32062,7 +32121,15 @@ static Expr *ov_wrap_guard_drop(Elab *e, Binding *ab, Binding *rb, Span sp) {
             pat[fi + 1] = form_sym(a, sp, intern_cstr(e->st, nm));
         }
         m_i[2 + 2 * ci] = form_list(a, sp, pat, c->n_fields + 1);
-        m_i[3 + 2 * ci] = form_int(a, sp, 0);
+        if (nlb) {
+            Form **lbv = (Form **)arena_alloc(a, nlb * sizeof(Form *));
+            memcpy(lbv, lb, nlb * sizeof(Form *));
+            Form *li[3] = { form_sym(a, sp, e->sym_let), form_vec(a, sp, lbv, nlb),
+                            form_int(a, sp, 0) };
+            m_i[3 + 2 * ci] = form_list(a, sp, li, 3);
+        } else {
+            m_i[3 + 2 * ci] = form_int(a, sp, 0);
+        }
     }
     bool saved = g_ov_building_drop;
     g_ov_building_drop = true;
@@ -32085,11 +32152,30 @@ static Expr *ov_wrap_guard_drop(Elab *e, Binding *ab, Binding *rb, Span sp) {
         Expr *d = ov_drop_call(e, ab, NULL, rk, rcl, ov_elem_desc(&ab->type),
                                ov_mm_boxed_vals(&ab->type), sp);
         if (!d) return NULL;
+        bool anyn = false;
         for (uint32_t fi = 0; fi < c->n_fields; fi++) {
+            if (nest[64 * ci + fi]) {
+                anyn = true;
+                continue;
+            }
             if (!same[64 * ci + fi]) continue;
             Binding *bb = fi < arm->pattern.n_bindings ? arm->pattern.bindings[fi] : NULL;
             if (!bb) return NULL;
             d = ov_guard_unless_same(e, d, ab, bb, sp);
+        }
+        if (anyn) {
+            Expr *lt = arm->body;
+            while (lt && lt->kind == EX_ASCRIBE) lt = lt->as.ascribe_.inner;
+            if (!lt || lt->kind != EX_LET || !lt->as.let_.n) return NULL;
+            for (uint32_t k = 0; k < lt->as.let_.n; k++) {
+                Binding *sb = lt->as.let_.bindings[k].binding;
+                if (!sb) return NULL;
+                d = ov_guard_unless_same(e, d, ab, sb, sp);
+            }
+            lt->as.let_.body = d;
+            lt->type = TYPE_NIL;
+            arm->body = lt;
+            continue;
         }
         arm->body = d;
     }
@@ -32335,7 +32421,10 @@ Expr *elab_owned_hoist_fresh_args(Elab *e, Expr *call) {
             !ov_callee_lends(fb, i) && ov_fresh(a, 0)) {
             Type wargs[16];
             uint8_t wn = 0;
-            if (ov_wrap_res_def(&call->type, &ra->type, wargs, &wn)) {
+            g_ov_wrap_nested = true;
+            const AdtDef *wd = ov_wrap_res_def(&call->type, &ra->type, wargs, &wn);
+            g_ov_wrap_nested = false;
+            if (wd) {
                 hoist[i] = true;
                 wrapg[i] = true;
                 nh++;

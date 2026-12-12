@@ -4112,8 +4112,16 @@ static bool emit_call_takes_boxed_elem(EmitCtx *ctx, const Expr *e);
  * call returns is the call's, the arguments' drops notwithstanding. */
 static const Expr *emit_unhoist_owned_args(const Expr *x) {
     if (!x || x->kind != EX_LET || x->as.let_.n == 0) return x;
+    /* (...and the call's value bound last, `__ov_res_N`, when a guard on it
+     * frees an argument the value may wrap: the body's value is that local) */
+    const Binding *res = NULL;
     for (uint32_t i = 0; i < x->as.let_.n; i++) {
         const Binding *b = x->as.let_.bindings[i].binding;
+        if (b && b->name && i + 1 == x->as.let_.n &&
+            strncmp(b->name->name, "__ov_res_", 9) == 0) {
+            res = b;
+            break;
+        }
         if (!b || !b->name || strncmp(b->name->name, "__ov_arg_", 9) != 0) return x;
     }
     const Expr *d = x->as.let_.body;
@@ -4121,6 +4129,11 @@ static const Expr *emit_unhoist_owned_args(const Expr *x) {
     if (!d || d->kind != EX_DO || d->as.do_.n == 0) return x;
     const Expr *c = d->as.do_.items[0];
     while (c && c->kind == EX_ASCRIBE) c = c->as.ascribe_.inner;
+    if (res) {
+        if (!c || c->kind != EX_VAR || c->as.var.binding != res) return x;
+        c = x->as.let_.bindings[x->as.let_.n - 1].init;
+        while (c && c->kind == EX_ASCRIBE) c = c->as.ascribe_.inner;
+    }
     return c && c->kind == EX_CALL ? c : x;
 }
 static bool emit_init_owns_fresh_sum(EmitCtx *ctx, const Expr *init) {
