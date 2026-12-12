@@ -4941,6 +4941,32 @@ Expr *elab_let(Elab *e, const Form *call) {
          * binding `__ov_stmt_N (do STMT 0)` between the two vectors. */
         /* With statements, only where it can matter: an inner binding names
          * an outer local (otherwise the two `let`s decide alike). */
+        /* (owned-unwrap-or-fresh-default-leaks: a body ending in `(unwrap-or
+         * o D)` becomes the `let` it is rewritten to here, so its default
+         * joins this `let`'s vector as a hand-written one would.  Only when
+         * no name of this vector is one the rewrite looks up.) */
+        if (call->as.list.len >= 3 && call->as.list.items[1]->tag == F_VEC) {
+            const Form *ob = call->as.list.items[1];
+            Form *last = call->as.list.items[call->as.list.len - 1];
+            bool shadow = false;
+            for (uint32_t i = 0; i < ob->as.list.len && !shadow; i++) {
+                const Form *f = ob->as.list.items[i];
+                if (f->tag != F_SYM || !f->as.sym) continue;
+                const char *nm = f->as.sym->name;
+                shadow = strcmp(nm, "unwrap-or") == 0 || strcmp(nm, "Some") == 0 ||
+                         strcmp(nm, "None") == 0;
+            }
+            Form *uw = shadow ? NULL : elab_owned_unwrap_or_rewrite(e, last);
+            if (uw && uw->tag == F_LIST && uw->as.list.len == 3 &&
+                uw->as.list.items[0]->tag == F_SYM &&
+                uw->as.list.items[0]->as.sym == e->sym_let) {
+                uint32_t nl = call->as.list.len;
+                Form **li = (Form **)arena_alloc(e->arena, nl * sizeof(Form *));
+                memcpy(li, call->as.list.items, nl * sizeof(Form *));
+                li[nl - 1] = uw;
+                call = form_list(e->arena, call->span, li, nl);
+            }
+        }
         uint32_t n_st = call->as.list.len >= 3 ? call->as.list.len - 3 : 0;
         bool st_ok = n_st <= 4;
         for (uint32_t q = 0; st_ok && q < n_st; q++)

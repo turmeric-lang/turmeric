@@ -1,0 +1,46 @@
+;; owned-unwrap-or-fresh-default-leaks: `(unwrap-or o D)` with a default of
+;; any shape -- a call that may have an effect, a local, `(vec-of k)` over a
+;; variable -- is freed on every path under --enable=owned-containers.  The
+;; default is still evaluated eagerly, after the Option: the "maybe" line
+;; prints ahead of the "dflt" line on both paths.
+(defn maybe [n : int] : (Option (Vec int))
+  (do (println "maybe") (if (< n 0) (None) (Some (vec-of n n)))))
+
+(defn dflt [] : (Vec int)
+  (do (println "dflt") (vec-of 7 7 7)))
+
+;; the Option a fresh call, the value read as an argument
+(defn arg-fresh [n : int] : int
+  (vec-len (unwrap-or (maybe n) (dflt))))
+
+;; the Option a local, the value returned
+(defn ret-local [n : int] : (Vec int)
+  (let [o (maybe n)]
+    (unwrap-or o (dflt))))
+
+;; the Option a fresh call, the value returned
+(defn ret-fresh [n : int] : (Vec int)
+  (unwrap-or (maybe n) (dflt)))
+
+;; the default a local
+(defn dflt-local [n : int] : (Vec int)
+  (let [o (maybe n)
+        d (vec-of n)]
+    (unwrap-or o d)))
+
+;; the default built over a variable
+(defn dflt-var [n : int k : int] : (Vec int)
+  (unwrap-or (maybe n) (vec-of k k)))
+
+(defn main [] : int
+  (println (arg-fresh 2))
+  (println (arg-fresh -2))
+  (println (vec-len (ret-local 2)))
+  (println (vec-len (ret-local -2)))
+  (println (vec-len (ret-fresh 2)))
+  (println (vec-len (ret-fresh -2)))
+  (println (vec-len (dflt-local 2)))
+  (println (vec-len (dflt-local -2)))
+  (println (vec-len (dflt-var 2 1)))
+  (println (vec-len (dflt-var -2 1)))
+  0)

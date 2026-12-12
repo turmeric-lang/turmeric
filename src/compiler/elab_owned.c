@@ -20169,24 +20169,53 @@ Form *elab_owned_unwrap_or_rewrite(Elab *e, Form *call) {
     const Binding *b = scope_lookup(e->scope, head->as.sym);
     if (!b || !b->is_global) return NULL;
     Form *d = call->as.list.items[2];
-    if (!ov_uw_pure_fresh_default(e, d)) return NULL;
+    Form *o = call->as.list.items[1];
+    bool pure = ov_uw_pure_fresh_default(e, d);
     /* (the constructors the match names: Option's own) */
     const Symbol *some = intern_cstr(e->st, "Some"), *none = intern_cstr(e->st, "None");
     const Binding *sb = scope_lookup(e->scope, some), *nb = scope_lookup(e->scope, none);
     if ((sb && !sb->is_global) || (nb && !nb->is_global)) return NULL;
     Arena *a = e->arena;
     Span sp = call->span;
+    /* Any other default is evaluated where the call did: bound ahead of the
+     * match, after the Option -- `(let [__ov_uwo_N A __ov_uwd_N D] (match
+     * __ov_uwo_N (Some v) v (None) __ov_uwd_N))`, or with A a name, which
+     * reads nothing that D could change, `(let [__ov_uwd_N D] (match A
+     * ..))`.  The default is then a local the arms hand on or drop (the
+     * conditional hand-off), and the Option one whose payload the Some arm
+     * hands on (the take hand-off). */
+    Form *lb[4];
+    uint32_t nlb = 0;
+    if (!pure) {
+        uint32_t id = elab_fresh_id(e);
+        char nm[40];
+        if (!o || o->tag != F_SYM) {
+            snprintf(nm, sizeof nm, "__ov_uwo_%u", id);
+            Form *os = form_sym(a, sp, intern_cstr(e->st, nm));
+            lb[nlb++] = os;
+            lb[nlb++] = o;
+            o = os;
+        }
+        snprintf(nm, sizeof nm, "__ov_uwd_%u", id);
+        Form *ds = form_sym(a, sp, intern_cstr(e->st, nm));
+        lb[nlb++] = ds;
+        lb[nlb++] = d;
+        d = ds;
+    }
     const Symbol *v = intern_cstr(e->st, "__ov_uw_v");
     Form *some_i[2] = { form_sym(a, sp, some), form_sym(a, sp, v) };
     Form *none_i[1] = { form_sym(a, sp, none) };
     Form *m[6] = { form_sym(a, sp, intern_cstr(e->st, "match")),
-                   call->as.list.items[1],
+                   o,
                    form_list(a, sp, some_i, 2),
                    form_sym(a, sp, v),
                    form_list(a, sp, none_i, 1),
                    d };
     experiment_warn_if_used("owned-containers");
-    return form_list(a, sp, m, 6);
+    Form *mf = form_list(a, sp, m, 6);
+    if (pure) return mf;
+    Form *let_i[3] = { form_sym(a, sp, intern_cstr(e->st, "let")), form_vec(a, sp, lb, nlb), mf };
+    return form_list(a, sp, let_i, 3);
 }
 
 /* The skip mark for the wrapped call: set while the rewrite is elaborated. */
@@ -24512,6 +24541,13 @@ static bool ov_let_leaves_yield_fresh(const Expr *x, const Expr *body, int depth
             if (!ych && y->kind == EX_VAR && !elab_let_is_ctl_hoist(x)) {
                 const Expr *bsc = ov_sum_binder_scrutinee(body, y);
                 bool boptc = bsc && ov_optc_inner(&bsc->type, NULL);
+                /* (...or on a local whose scope hands the payload on there
+                 * -- the take hand-off, `(match o (Some v) v (None) d)`:
+                 * ov_take_check, on every engine; as ov_fresh takes such a
+                 * match) */
+                if (bsc && bsc->kind == EX_VAR && bsc->as.var.binding &&
+                    bsc->as.var.binding->owned_take_handoff)
+                    continue;
                 if (bsc && nb == OV_MAX_ALIAS) return false;
                 if (bsc && ov_let_sum_field_read(x, bsc, boptc, &bbix[nb], &bfi[nb])) {
                     bopt[nb] = boptc;

@@ -34,13 +34,31 @@ elaborated as `(match o (Some v) v (None) D)`
 the None arm is unobservable: it reads only literals and allocates. Fixture
 `owned-unwrap-or-fresh-default` (leak-checked).
 
-Still leaking, all as before the rewrite:
+## Status (2026-12-12): any default
 
-- a default with any other shape (a call that may have an effect, a local,
-  `(vec-of x)` over a variable that a container argument would be moved
-  into on every path): the call is left alone;
-- `o` a parameter, `(unwrap-or o (vec-of 1))` as an argument: the None arm's
-  default is no hoisted fresh argument;
+The rewrite now takes a default of any shape. A default that is not
+pure-fresh is bound ahead of the `match`, after the Option, so it is still
+evaluated eagerly and in order: `(let [__ov_uwd_N D] (match o ...))` for `o`
+a name, `(let [__ov_uwo_N A __ov_uwd_N D] (match __ov_uwo_N ...))`
+otherwise. The default is then a local the arms hand on or drop. A `let`
+whose body ends in such a call is rewritten before the nested-let merge
+(`elab_let`, `src/compiler/elab_forms.c`), so `(let [o (maybe n)] (unwrap-or
+o (dflt)))` is the one `let` `[o .. __ov_uwd_N ..]`; and a binder of a
+take-hand-off Option local counts as a fresh leaf of a `let`'s value
+(`ov_let_leaves_yield_fresh`). Fixture `owned-unwrap-or-any-default`
+(leak-checked; interpreter, JIT and compiled print the same lines).
+
+Still leaking:
+
+- the Option a local of an outer `let` and the call not that `let`'s tail:
+  `(let [o (maybe n)] (vec-len (unwrap-or o (dflt))))` leaks the default
+  when `o` is `Some`, and `(let [o (maybe n) v (unwrap-or o (vec-of k))]
+  (vec-len v))` leaks both. The hand-written `(let [d (dflt)] (match o (Some
+  v) v (None) d))` in those positions leaks the same way, so this is the
+  owned pass's, not the rewrite's: a nested `let` choosing between an outer
+  local's payload and its own local;
+- `o` a parameter: `(unwrap-or o (dflt))` leaks the default when `o` is
+  `Some`;
 - `o` read again after the call (its payload handed on), `o` unwrapped twice,
   or `o` a `^mut` local.
 
