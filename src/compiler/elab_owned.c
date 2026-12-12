@@ -2421,6 +2421,47 @@ static const Expr *ov_move_then_return(const OvWalk *w, const Expr *d, uint32_t 
     return mv;
 }
 
+/* owned-param-wrapped-in-sum-other-path-leaks: a call `(wrap v)` of a
+ * function that builds its value over its container parameter on one path
+ * (owned_wrap_param_mask) and keeps it nowhere else, over the handle itself:
+ * the value is a view of the handle -- it holds it, as a constructor field,
+ * or nothing of it -- so the handle stays this scope's to free while the
+ * view goes no further than the handle does.  The handle's argument index,
+ * or -1.  Only where every field that may be the handle is the handle's type
+ * (ov_wrap_res_def), so a binder of one is the handle, and the handle is a
+ * plain local (no `set!` frees it under the view).  With `walk`, the call's
+ * other arguments must keep nothing of the handle. */
+static const AdtDef *ov_wrap_res_def(const Type *rt, const Type *at, Type *args, uint8_t *n);
+static bool ov_facts_final(const Binding *fb);
+static int ov_wrap_view_call(OvWalk *w, const Expr *x, bool walk) {
+    x = ov_peel(x);
+    if (!x || x->kind != EX_CALL || x->as.call_.fn_expr || x->as.call_.ctor ||
+        !call_dispatch_is_static(x) || x->as.call_.wants_tailcall)
+        return -1;
+    if (!w->v || w->sv || w->v_ref || w->spath_n || w->mut_set_ok || w->v->is_mut ||
+        w->v->is_mut_cell)
+        return -1;
+    const Binding *fb = x->as.call_.fn_binding;
+    if (!fb || !fb->is_global || fb->body_is_inline_c || !fb->owned_wrap_param_mask ||
+        !ov_facts_final(fb))
+        return -1;
+    int hj = -1;
+    for (uint32_t i = 0; i < x->as.call_.n_args && i < 32; i++) {
+        const Expr *a = x->as.call_.args[i];
+        if (!ov_is_v_var(w, a)) continue;
+        if (hj >= 0 || !(fb->owned_wrap_param_mask & (1u << i)) || ov_callee_lends(fb, i))
+            return -1;
+        Type wargs[16];
+        uint8_t wn = 0;
+        if (!ov_wrap_res_def(&x->type, &a->type, wargs, &wn)) return -1;
+        hj = (int)i;
+    }
+    if (hj < 0 || !walk) return hj;
+    for (uint32_t i = 0; i < x->as.call_.n_args; i++)
+        if ((int)i != hj && !ov_ok(w, x->as.call_.args[i], false)) return -1;
+    return ov_ok(w, x->as.call_.dict_arg, false) ? hj : -1;
+}
+
 static bool ov_ok(OvWalk *w, const Expr *x, bool value_free) {
     if (!x) return true;
     if (w->n_exempt && ov_is_exempt(w, x)) return true;
@@ -2681,6 +2722,28 @@ static bool ov_ok(OvWalk *w, const Expr *x, bool value_free) {
                     return true;
                 }
             }
+            /* (a view of the handle, `(match (wrap v) (Ok es) .. (Err e) ..)`:
+             * each binder of the handle's type is the handle for its arm;
+             * the others hold nothing of it -- ov_wrap_view_call) */
+            if (!glued_scrut && ov_wrap_view_call(w, x->as.match_.scrutinee, false) >= 0) {
+                if (ov_wrap_view_call(w, x->as.match_.scrutinee, true) < 0) return false;
+                for (uint32_t i = 0; i < x->as.match_.n_arms; i++) {
+                    const MatchPattern *pt = &x->as.match_.arms[i].pattern;
+                    if (pt->is_var && pt->var_binding) return false;
+                    uint32_t saved = w->n_alias;
+                    for (uint32_t j = 0; pt->bindings && j < pt->n_bindings; j++) {
+                        const Binding *pb = pt->bindings[j];
+                        if (!pb || !type_eq(pb->type, w->v->type)) continue;
+                        if (w->n_alias == OV_MAX_ALIAS) { w->overflow = true; return false; }
+                        w->alias[w->n_alias++] = pb;
+                    }
+                    bool ok = ov_ok(w, x->as.match_.arms[i].guard, true) &&
+                              ov_ok(w, x->as.match_.arms[i].body, value_free);
+                    w->n_alias = saved;
+                    if (!ok) return false;
+                }
+                return true;
+            }
             if (!glued_scrut && !ov_ok(w, x->as.match_.scrutinee, false)) return false;
             /* (Its binders may borrow an element of the handle.) */
             uint32_t saved_eb = w->n_eborrow;
@@ -2811,6 +2874,9 @@ static bool ov_ok(OvWalk *w, const Expr *x, bool value_free) {
                     return pp[0] != w->sfield || value_free;
                 }
             }
+            /* (a view of the handle whose value goes nowhere) */
+            if (value_free && ov_wrap_view_call(w, x, false) >= 0)
+                return ov_wrap_view_call(w, x, true) >= 0;
             const Binding *fb = x->as.call_.fn_binding;
             /* (a named let's loop whose facts were inferred is one too:
              * what it does with a parameter is all an argument meets) */
@@ -3009,6 +3075,13 @@ static bool ov_scope_walk(OvWalk *w, const Expr *const *later, uint32_t n_later,
         if (rb && (ov_returns_call_alias(w, later[i], true) ||
                    (!rb->is_mut && !rb->is_mut_cell &&
                     ov_cond_alias_other(w, later[i], true, 0, true)))) {
+            if (w->n_alias == OV_MAX_ALIAS) { w->overflow = true; return false; }
+            w->alias[w->n_alias++] = rb;
+            continue;
+        }
+        /* (...or of a view of the handle, `r (wrap v)`: ov_wrap_view_call) */
+        if (rb && !rb->is_mut && !rb->is_mut_cell && ov_wrap_view_call(w, later[i], false) >= 0) {
+            if (ov_wrap_view_call(w, later[i], true) < 0) return false;
             if (w->n_alias == OV_MAX_ALIAS) { w->overflow = true; return false; }
             w->alias[w->n_alias++] = rb;
             continue;

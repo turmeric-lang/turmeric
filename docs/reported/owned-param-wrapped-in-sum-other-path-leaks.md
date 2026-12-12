@@ -3,7 +3,7 @@
 Severity: low (a leak under `--enable=owned-containers`, never an early free).
 Found 2026-12-06, beside
 [owned-param-wrapped-in-sum-leaks](../archive/owned-param-wrapped-in-sum-leaks.md).
-Narrowed 2026-12-09.
+Narrowed 2026-12-09 and 2026-12-12.
 
 A function that wraps its container parameter in its value on one path
 (`owned_wrap_param_mask`) frees nothing on the paths that do not wrap it. Since
@@ -11,18 +11,29 @@ A function that wraps its container parameter in its value on one path
 the call unless the value holds it (`ov_wrap_guard_drop`, fixture
 `owned-param-wrapped-in-sum-other-path`). These shapes still leak.
 
-**A local handed in and matched in place.** This leaks with and without the
-flag:
+**A local handed in whose view leaves its scope.** Since 2026-12-12 a
+local handed to such a function and matched in place, bound to a later local
+(`r (wrap v)`) or discarded is lent: the call's value is a view of the local,
+so the local's scope frees it (`ov_wrap_view_call`, fixture
+`owned-wrapped-local-view-dropped`). Without the flag nothing frees a
+container local at all, so the shape leaks there as every such local does.
+These shapes still leak under the flag:
 
 ```turmeric
-(let [v (vec-of 1 2)]
-  (println (match (wrap v) (Ok es) (vec-len es) (Err e) -1))
-  (println (vec-len v)))
+;; the view is the function's value: the function is no fresh source
+(defn arm-value [] : (Vec int)
+  (let [v (vec-of 1 2)]
+    (match (wrap v) (Ok es) es (Err e) (vec-new))))
+(defn whole [] : (Result (Vec int) cstr)
+  (let [v (vec-of 1 2 3)] (wrap v)))
+;; the later binding's init is not the call itself
+(let [v (vec-new)
+      r (do (fill v 4) (wrap v))]
+  (match r (Ok es) (vec-len es) (Err e) -1))
 ```
 
-The scrutinee is not fresh because `v` is not, so it is not dropped. `v`
-reaches the value (`owned_returns_param_may`), so its own drop is not added
-either.
+The view is lent only where `ov_wrap_view_call` sees the call itself, and
+only for a plain (not `^mut`) local.
 
 **A value that holds the container below its constructor's fields.** In
 `(Option Box)` with `(defstruct Box [xs : (Vec int) n : int])`, a guard
@@ -47,9 +58,10 @@ The caller-side guard covers the fresh argument; nothing yet covers the rest.
 
 ## Fix directions
 
-- For the local handed in: treat a match scrutinee that is a wrap-mask call
-  over a local as that local's lend. The local's scope drops it, and the arms
-  take nothing out of it.
+- For the view that leaves: a function whose value is the view of a fresh
+  local it builds is a fresh source (`ov_local_returned_fresh` would read the
+  match arm's binder as the local). For the `do` init: peel the init to its
+  value before asking `ov_wrap_view_call`.
 - For the struct-nested value: compare through the struct's container
   leaves (`ov_struct_leaves`) as the sum-place free reads them.
 - For a cycle: build the guard after the cycle's re-inference settles (the

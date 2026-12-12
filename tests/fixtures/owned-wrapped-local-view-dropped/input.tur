@@ -1,0 +1,38 @@
+;; owned-containers P5: a container local handed to a function that wraps
+;; its parameter on one path (owned_wrap_param_mask) -- `(wrap v)` -- and
+;; whose value is matched in place, bound to a later local, or discarded,
+;; is lent: the value is a view of the local, so the local's scope still
+;; frees it.  It used to count as kept, and the local leaked.
+(defn wrap [v : (Vec int)] : (Result (Vec int) cstr)
+  (if (> (vec-len v) 1) (Ok v) (Err "short")))
+(defn fill [v : (Vec int) n : int] : int
+  (let [^mut i 0]
+    (while (< i n)
+      (vec-push! v i)
+      (set! i (+ i 1)))
+    n))
+(defn in-place [n : int] : int
+  (let [v (vec-new)]
+    (fill v n)
+    (println (match (wrap v) (Ok es) (vec-len es) (Err e) -1))
+    (vec-len v)))
+(defn bound [n : int] : int
+  (let [v (vec-new)
+        k (fill v n)
+        r (wrap v)]
+    (match r (Ok es) (vec-len es) (Err e) -1)))
+(defn discarded [] : int
+  (let [v (vec-of 1 2 3 4 5 6 7)]
+    (wrap v)
+    (vec-len v)))
+(defn main [] : int
+  (println (in-place 2))
+  (println (in-place 1))
+  (println (bound 4))
+  (println (bound 0))
+  (println (discarded))
+  (let [w : (Vec (Vec int)) (vec-new)
+        v (vec-of 1 2 3)]
+    (match (wrap v) (Ok es) (vec-push! w es) (Err e) (println e))
+    (println (vec-len (vec-get w 0))))
+  0)
