@@ -1,0 +1,30 @@
+;; owned-containers P5: a `let` whose value wraps its fresh container local
+;; on one branch only, `(if bad (Err "small") (wrap v))` -- the call, or a
+;; later local bound to it -- frees the local under a guard on that leaf's
+;; value and on the other leaves, and the value is fresh.  It used to leak
+;; the local, and the value.
+(defn wrap [v : (Vec int)] : (Result (Vec int) cstr)
+  (if (> (vec-len v) 1) (Ok v) (Err "short")))
+(defn owrap [v : (Vec int)] : (Option (Vec int))
+  (if (> (vec-len v) 2) (Some v) (None)))
+(defn isok [r : (Result (Vec int) cstr)] : int
+  (match r (Ok es) (vec-len es) (Err e) -1))
+(defn one-branch [n : int] : (Result (Vec int) cstr)
+  (let [v (vec-of n n n)]
+    (if (> n 3) (wrap v) (Err "small"))))
+(defn bound-branch [n : int] : (Result (Vec int) cstr)
+  (let [v (vec-of n n n)
+        r (wrap v)]
+    (if (> n 3) r (Err "small"))))
+(defn empty-check [n : int] : (Option (Vec int))
+  (let [v (vec-new)]
+    (when (> n 0) (vec-push! v n) (vec-push! v n) (vec-push! v n))
+    (if (= (vec-len v) 0) (None) (owrap v))))
+(defn main [] : int
+  (println (isok (one-branch 4)))
+  (println (isok (one-branch 1)))
+  (println (isok (bound-branch 5)))
+  (println (isok (bound-branch 2)))
+  (println (match (empty-check 0) (Some es) (vec-len es) (None) -1))
+  (println (match (empty-check 7) (Some es) (vec-len es) (None) -1))
+  0)

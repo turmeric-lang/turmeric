@@ -11416,6 +11416,14 @@ typedef struct {
     uint32_t    n_keep;
     const Binding *al[8];            /* later bindings of the `let` renaming it */
     uint32_t    n_al;
+    /* (ov_cond_handoff: the leaves that are a view of it -- a call that wraps
+     * it on one path, ov_wrap_view_call, or a later binding `vl` of the
+     * `let` bound to one -- each freed under a guard on its value) */
+    bool        allow_guard;
+    const Binding *vl[8];
+    uint32_t    n_vl;
+    Expr      **guard[8];
+    uint32_t    n_guard;
     bool        bad;
 } OvHand;
 
@@ -11443,6 +11451,7 @@ static bool ov_payload_hand_leaf(const Expr *c, const Binding *v) {
     return true;
 }
 
+static Expr *ov_wrap_guard_drop(Elab *e, Binding *ab, Binding *rb, Span sp);
 static void ov_hand_leaves(OvHand *h, const Binding *v, Expr **slot, int d) {
     Expr *x = *slot;
     if (!x || d > 8) { h->bad = true; return; }
@@ -11506,6 +11515,27 @@ static void ov_hand_leaves(OvHand *h, const Binding *v, Expr **slot, int d) {
         h->args[h->n_args++] = x;
         h->n_hand++;
         return;
+    }
+    /* A view of `v`, `(validate v)` or `r` bound to it: holds `v` or
+     * nothing of it, so a guard on its value frees `v` where it does not. */
+    if (h->allow_guard && !lt && c) {
+        const Expr *gc = ov_wrap_tail_call(x);
+        if (gc && gc->kind == EX_VAR) {
+            const Binding *gb = gc->as.var.binding;
+            gc = NULL;
+            for (uint32_t i = 0; gb && i < h->n_vl; i++)
+                if (h->vl[i] == gb) gc = gb->owned_init ? ov_peel(gb->owned_init) : NULL;
+        }
+        OvWalk vw;
+        memset(&vw, 0, sizeof vw);
+        vw.v = v;
+        if (gc && ov_wrap_view_call(&vw, gc, false) >= 0) {
+            if (h->n_args == OV_MAX_ALIAS || h->n_guard == 8) { h->bad = true; return; }
+            h->args[h->n_args++] = x;
+            h->guard[h->n_guard++] = slot;
+            h->n_hand++;
+            return;
+        }
     }
     bool hands = false;
     uint32_t first = h->n_args;
@@ -11682,6 +11712,19 @@ static bool ov_cond_handoff(Elab *e, Binding *v, const Expr *const *later, uint3
         if (h.n_al == 8) return false;
         h.al[h.n_al++] = lb;
     }
+    /* (and a later binding bound to a view of it, `r (wrap v)`: a leaf
+     * naming it is a view leaf) */
+    h.allow_guard = !mut && !closures && !g_ov_handoff_check_only;
+    for (uint32_t i = 0; h.allow_guard && i < nl && g_ov_later_lb && i < g_ov_later_n; i++) {
+        const Binding *lb = g_ov_later_lb[i].init == later[i] ? g_ov_later_lb[i].binding : NULL;
+        if (!lb || lb->is_mut || lb->is_mut_cell || lb->owned_init != later[i]) continue;
+        OvWalk vw;
+        memset(&vw, 0, sizeof vw);
+        vw.v = v;
+        if (ov_wrap_view_call(&vw, later[i], false) < 0) continue;
+        if (h.n_vl == 8) return false;
+        h.vl[h.n_vl++] = lb;
+    }
     ov_hand_leaves(&h, v, bodyp, 0);
     if (h.bad || h.n_hand == 0 || h.n_keep == 0 || (mut && h.n_al)) return false;
     OvWalk w;
@@ -11716,6 +11759,26 @@ static bool ov_cond_handoff(Elab *e, Binding *v, const Expr *const *later, uint3
             OvRetarget r = { named, v };
             ov_retarget_visit(calls[k], &r);
         }
+    }
+    /* (each view leaf: `(let [__ov_wt_N LEAF] (do __ov_wt_N GUARD))`, GUARD
+     * freeing `v` unless the leaf's value holds it -- ov_wrap_tail_handoff's) */
+    Binding *gb[8];
+    Expr *gcalls[8];
+    for (uint32_t k = 0; k < h.n_guard; k++) {
+        if (named != v) return false;
+        Expr *leaf = *h.guard[k];
+        char nm[40];
+        snprintf(nm, sizeof nm, OV_WT_PREFIX "%u", elab_fresh_id(e));
+        gb[k] = binding_new(e, intern_cstr(e->st, nm), leaf->type, false, false, span);
+        Scope tmp;
+        scope_init(&tmp, e->scope);
+        scope_add(&tmp, gb[k]);
+        Scope *saved = e->scope;
+        e->scope = &tmp;
+        gcalls[k] = ov_wrap_guard_drop(e, v, gb[k], span);
+        e->scope = saved;
+        scope_free(&tmp);
+        if (!gcalls[k]) return false;
     }
     /* A `return` on the way that leaves without it -- `(return (Err "bad"))`
      * in a loop ahead of `(if c (Err ..) (Ok out))` -- drops it too, as
@@ -11760,6 +11823,27 @@ static bool ov_cond_handoff(Elab *e, Binding *v, const Expr *const *later, uint3
         dw->as.do_.items = items;
         dw->as.do_.n = 2;
         *h.keep[k] = dw;
+    }
+    for (uint32_t k = 0; k < h.n_guard; k++) {
+        Expr *leaf = *h.guard[k];
+        LetBinding *lbs = (LetBinding *)arena_alloc(e->arena, sizeof(LetBinding));
+        memset(lbs, 0, sizeof *lbs);
+        lbs[0].binding = gb[k];
+        lbs[0].init = leaf;
+        Expr *rv = expr_new(e->arena, EX_VAR, leaf->type, leaf->span);
+        rv->as.var.binding = gb[k];
+        Expr *dd = ov_drop_defer(e, gcalls[k], span);
+        ov_tent_register(e, dd, &tent);
+        Expr *d = expr_new(e->arena, EX_DO, leaf->type, leaf->span);
+        d->as.do_.n = 2;
+        d->as.do_.items = (Expr **)arena_alloc(e->arena, 2 * sizeof(Expr *));
+        d->as.do_.items[0] = rv;
+        d->as.do_.items[1] = dd;
+        Expr *gl = expr_new(e->arena, EX_LET, leaf->type, leaf->span);
+        gl->as.let_.bindings = lbs;
+        gl->as.let_.n = 1;
+        gl->as.let_.body = d;
+        *h.guard[k] = gl;
     }
     for (uint32_t k = 0; k < n_rd; k++) {
         Expr *dd = ov_drop_defer(e, rcalls[k], span);
@@ -23981,6 +24065,44 @@ static bool ov_sum_field_returned_fresh(const Expr *root, const Expr *ret, bool 
     return ov_let_sum_field_owned(f.let, bi, fi, optc, NULL, 0, NULL, 0, true, 0);
 }
 
+/* The container local of the `let` `x` that the leaf `y` is a view of --
+ * a call that wraps it on one path (ov_wrap_view_call), or a later local of
+ * `x` bound to one, or the drop side's guard around either -- with the call's
+ * other wrapped arguments fresh.  Its index, or x's n. */
+static uint32_t ov_view_leaf_local(const Expr *x, const Expr *y, int d) {
+    const Expr *c = ov_wrap_tail_call(y);
+    uint32_t lim = x->as.let_.n;
+    if (c && c->kind == EX_VAR) {
+        const Binding *rb = c->as.var.binding;
+        c = NULL;
+        for (uint32_t j = 0; rb && j < x->as.let_.n; j++)
+            if (x->as.let_.bindings[j].binding == rb) {
+                if (!rb->is_mut && !rb->is_mut_cell) {
+                    c = ov_peel(x->as.let_.bindings[j].init);
+                    lim = j;
+                }
+                break;
+            }
+    }
+    if (!c || c->kind != EX_CALL) return x->as.let_.n;
+    for (uint32_t j = 0; j < lim; j++) {
+        const Binding *lb = x->as.let_.bindings[j].binding;
+        if (!lb || !ov_is_container(&lb->type)) continue;
+        OvWalk w;
+        memset(&w, 0, sizeof w);
+        w.v = lb;
+        int hj = ov_wrap_view_call(&w, c, false);
+        if (hj < 0) continue;
+        const Binding *fb = c->as.call_.fn_binding;
+        for (uint32_t i = 0; i < c->as.call_.n_args && i < 32; i++)
+            if ((int)i != hj && (fb->owned_wrap_param_mask & (1u << i)) &&
+                !ov_fresh(c->as.call_.args[i], d + 1))
+                return x->as.let_.n;
+        return j;
+    }
+    return x->as.let_.n;
+}
+
 static bool ov_let_leaves_fresh(const Expr *x, int d, bool optc) {
     if (!x || x->kind != EX_LET || d > 8) return false;
     OvLeaves L;
@@ -23992,8 +24114,23 @@ static bool ov_let_leaves_fresh(const Expr *x, int d, bool optc) {
     const Expr *sargs[OV_MAX_ALIAS];
     uint32_t sbix[OV_MAX_ALIAS], sfi[OV_MAX_ALIAS];
     uint32_t ns = 0;
+    /* (a view of a container local of this `let`, `(validate v)` or `r`
+     * bound to it, which its scope frees under a guard on the leaf's value
+     * and drops on the other leaves: ov_cond_handoff) */
+    const Expr *vargs[OV_MAX_ALIAS];
+    uint32_t vbix[OV_MAX_ALIAS];
+    uint32_t nv = 0;
     for (uint32_t i = 0; i < L.n_other; i++) {
         if (optc ? ov_optc_fresh(L.other[i], d + 1) : ov_csum_fresh(L.other[i], d + 1)) continue;
+        {
+            uint32_t vb = ov_view_leaf_local(x, L.other[i], d);
+            if (vb < x->as.let_.n) {
+                if (nv == OV_MAX_ALIAS) return false;
+                vargs[nv] = L.other[i];
+                vbix[nv++] = vb;
+                continue;
+            }
+        }
         /* (a local of this `let` its scope hands to this leaf and drops on
          * the others, `(if (ok? r) r (Err "none"))`: ov_cond_handoff) */
         {
@@ -24020,6 +24157,43 @@ static bool ov_let_leaves_fresh(const Expr *x, int d, bool optc) {
         if (!ov_let_sum_field_owned(x, sbix[k], sfi[k], optc, hand, nh, L.drops, L.n_drops,
                                     false, d))
             return false;
+    }
+    for (uint32_t k = 0; k < nv; k++) {
+        bool seen = false;
+        for (uint32_t q = 0; q < k && !seen; q++) seen = vbix[q] == vbix[k];
+        if (seen) continue;
+        uint32_t bi = vbix[k];
+        const Binding *lb = x->as.let_.bindings[bi].binding;
+        if (!ov_fresh(x->as.let_.bindings[bi].init, d + 1)) return false;
+        const Expr *later[64];
+        uint32_t nl = 0;
+        for (uint32_t j = bi + 1; j < x->as.let_.n; j++) {
+            if (nl == 64) return false;
+            later[nl++] = x->as.let_.bindings[j].init;
+        }
+        OvWalk w;
+        memset(&w, 0, sizeof w);
+        w.v = lb;
+        w.ret_hand = true;
+        for (uint32_t q = k; q < nv; q++)
+            if (vbix[q] == bi) w.exempt[w.n_exempt++] = vargs[q];
+        for (uint32_t q = 0; q < L.n_drops; q++)
+            if (ov_drop_captures(L.drops[q], lb)) {
+                if (w.n_exempt == OV_MAX_ALIAS) return false;
+                w.exempt[w.n_exempt++] = L.drops[q];
+            }
+        OvTentSet *st = g_ov_tent;
+        const LetBinding *sll = g_ov_later_lb;
+        uint32_t sln = g_ov_later_n;
+        g_ov_tent = NULL;
+        g_ov_later_lb = x->as.let_.bindings + bi + 1;
+        g_ov_later_n = nl;
+        bool freed = false;
+        bool ok = ov_scope_walk(&w, later, nl, x->as.let_.body, false, &freed);
+        g_ov_tent = st;
+        g_ov_later_lb = sll;
+        g_ov_later_n = sln;
+        if (!ok || freed || w.n_sets) return false;
     }
     /* The constructor arguments that are this let's locals, and which. */
     const Expr *args[OV_MAX_ALIAS];
