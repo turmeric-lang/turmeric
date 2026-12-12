@@ -57,8 +57,14 @@ Still leaking:
   v) v (None) d))` in those positions leaks the same way, so this is the
   owned pass's, not the rewrite's: a nested `let` choosing between an outer
   local's payload and its own local;
-- `o` a parameter: `(unwrap-or o (dflt))` leaks the default when `o` is
-  `Some`;
+- `o` a parameter: since 2026-12-12 the function's value is its payload or
+  a fresh container (`owned_vec_returns_fresh_or_param`: the binder of a
+  parameter's `match` is a fresh leaf of a `let`'s value while that fact is
+  computed, as it already was of a bare `match`), so a caller passing a fresh
+  Option, `(f (maybe n))`, frees the value. A caller passing an Option local,
+  a parameter, or `(Some v)` over a local still leaks the value on one path:
+  `ov_ralias_local` guards a local argument only of the result's own type,
+  not an Option whose payload the value may be;
 - `o` read again after the call (its payload handed on), `o` unwrapped twice,
   or `o` a `^mut` local.
 

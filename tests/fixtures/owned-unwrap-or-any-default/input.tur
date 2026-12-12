@@ -32,6 +32,24 @@
 (defn dflt-var [n : int k : int] : (Vec int)
   (unwrap-or (maybe n) (vec-of k k)))
 
+
+;; the Option a parameter: the value is its payload or the default, so a
+;; caller passing a fresh Option takes the value for fresh
+(defn param-opt [o : (Option (Vec int))] : (Vec int)
+  (unwrap-or o (dflt)))
+
+;; ...and the same, written as the match
+(defn param-match [o : (Option (Vec int))] : (Vec int)
+  (let [d (dflt)]
+    (match o
+      (Some v) v
+      (None) d)))
+
+(defn param-caller [n : int] : (Vec int)
+  (let [r (param-opt (maybe n))]
+    (vec-push! r 5)
+    r))
+
 (defn main [] : int
   (println (arg-fresh 2))
   (println (arg-fresh -2))
@@ -43,4 +61,10 @@
   (println (vec-len (dflt-local -2)))
   (println (vec-len (dflt-var 2 1)))
   (println (vec-len (dflt-var -2 1)))
+  (println (vec-len (param-opt (maybe 2))))
+  (println (vec-len (param-opt (maybe -2))))
+  (println (vec-len (param-match (maybe 2))))
+  (println (vec-len (param-match (maybe -2))))
+  (println (vec-len (param-caller 2)))
+  (println (vec-len (param-caller -2)))
   0)

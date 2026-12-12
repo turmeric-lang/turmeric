@@ -24546,7 +24546,8 @@ static bool ov_let_leaves_yield_fresh(const Expr *x, const Expr *body, int depth
                  * ov_take_check, on every engine; as ov_fresh takes such a
                  * match) */
                 if (bsc && bsc->kind == EX_VAR && bsc->as.var.binding &&
-                    bsc->as.var.binding->owned_take_handoff)
+                    (bsc->as.var.binding->owned_take_handoff ||
+                     (g_ov_fresh_params && ov_fresh_param(bsc->as.var.binding))))
                     continue;
                 if (bsc && nb == OV_MAX_ALIAS) return false;
                 if (bsc && ov_let_sum_field_read(x, bsc, boptc, &bbix[nb], &bfi[nb])) {
