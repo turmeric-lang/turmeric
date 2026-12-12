@@ -1,0 +1,48 @@
+;; owned-container-in-mut-cell-never-dropped: a `^mut` container local that a
+;; lambda captures lives in a TurMutCell.  When the lambdas only read it, are
+;; only called, and every `set!` of it is the `let`'s own and stores a fresh
+;; container, the cell owns what it holds: each `set!` frees the container it
+;; replaces, and the cell's free drops the last one.
+
+;; one write, read through the lambda after it
+(defn one-write [] : int
+  (let [^mut v (vec-of 1 2) f (fn [] : int (vec-len v))]
+    (set! v (vec-of 1 2 3))
+    (f)))
+
+;; a write per loop step, the lambda and the alias both reading
+(defn loop-writes [] : int
+  (let [^mut v   (vec-of 1 2)
+        f        (fn [] : int (vec-len v))
+        ^mut i   0
+        ^mut acc 0]
+    (while (< i 5)
+      (set! v (vec-of i i i))
+      (set! i (+ i 1))
+      (set! acc (+ acc (+ (f) (vec-len v)))))
+    acc))
+
+;; a mutable map, written through between the replacements
+(defn map-writes [] : int
+  (let [^mut m (:: (mutmap-new) (MutableMap int int))
+        f      (fn [] : int (mutmap-len m))]
+    (mutmap-set! m 1 1 2)
+    (set! m (mutmap-new))
+    (mutmap-set! m 3 3 4)
+    (mutmap-set! m 5 5 6)
+    (f)))
+
+;; two lambdas over one cell of strings
+(defn two-lambdas [] : cstr
+  (let [^mut v (vec-of "a" "b")
+        f      (fn [] : int (vec-len v))
+        g      (fn [] : cstr (vec-get v 0))]
+    (set! v (vec-of "c"))
+    (if (= (f) 1) (g) "no")))
+
+(defn main [] : int
+  (println (one-write))
+  (println (loop-writes))
+  (println (map-writes))
+  (println (two-lambdas))
+  0)

@@ -424,6 +424,22 @@ void emit_set_field_stmt(EmitCtx *ctx, Buf *body, const Expr *e) {
         bool boxed_fn_field = afk == TY_FN && sft && sft->kind == TY_FN &&
                               sft->as.fn.boxed && !sft->as.fn.cfnptr;
         char *old_box = NULL;
+        /* owned-container-in-mut-cell-never-dropped: the write of a cell
+         * that owns its container (ov_cell_own) drops the one it replaces --
+         * after the store, so a value that reads the old one is built
+         * first. */
+        const Binding *own_cell = NULL;
+        if (e->as.set_field_.mut_cell_write && !free_old_box && !releases_old &&
+            e->as.set_field_.receiver && e->as.set_field_.receiver->kind == EX_VAR &&
+            e->as.set_field_.receiver->as.var.binding &&
+            e->as.set_field_.receiver->as.var.binding->owned_cell_dropw &&
+            cps_owned_drops_kept())
+            own_cell = e->as.set_field_.receiver->as.var.binding;
+        if (own_cell) {
+            old_box = fresh_tmp(ctx);
+            indent_buf(body, ctx->indent);
+            buf_printf(body, "int64_t %s = (int64_t)(intptr_t)(%s);\n", old_box, lhs.data);
+        }
         if (free_old_box) {
             old_box = fresh_tmp(ctx);
             indent_buf(body, ctx->indent);
@@ -443,7 +459,14 @@ void emit_set_field_stmt(EmitCtx *ctx, Buf *body, const Expr *e) {
             buf_printf(body, "%s = (void *)(intptr_t)(%s);\n", lhs.data, vv);
         else
             buf_printf(body, "%s = %s;\n", lhs.data, vv);
-        if (old_box) {
+        if (old_box && own_cell) {
+            char *dw = raw_name_for_binding(own_cell->owned_cell_dropw);
+            indent_buf(body, ctx->indent);
+            buf_printf(body, "if (%s) (void)%s(%s, INT64_C(%lld));\n", old_box, dw, old_box,
+                       (long long)own_cell->owned_cell_desc);
+            free(dw);
+            free(old_box);
+        } else if (old_box) {
             indent_buf(body, ctx->indent);
             buf_printf(body, "free(%s);\n", old_box);
             free(old_box);

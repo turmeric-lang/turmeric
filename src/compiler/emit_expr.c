@@ -27619,12 +27619,22 @@ char *emit_mut_cell_box_free(EmitCtx *ctx, const Binding *cb, const char *x) {
     /* An rc cell owns one count of the value it holds last. */
     bool rc = fres.kind == TY_RC;
     free_struct_app_type(fres);
-    if (!wide && !rc) return NULL;
+    /* owned-container-in-mut-cell-never-dropped: a cell that owns the
+     * container it holds (ov_cell_own) drops its last value by descriptor --
+     * unless the program can resume a continuation twice, where owned drops
+     * are off (cps_owned_drops_kept). */
+    bool owned = !wide && !rc && cb->owned_cell_dropw && cps_owned_drops_kept();
+    if (!wide && !rc && !owned) return NULL;
     const char *cn = type_c_name(ct);
     if (!cn || !strchr(cn, '*')) return NULL;
     char *mp = adt_field_member_path(def, c, 0);
     Buf b; buf_init(&b);
-    if (rc)
+    if (owned) {
+        char *dw = raw_name_for_binding(cb->owned_cell_dropw);
+        buf_printf(&b, "((%s) && ((%s)(intptr_t)(%s))->%s ? (void)%s((int64_t)(intptr_t)(((%s)(intptr_t)(%s))->%s), INT64_C(%lld)) : (void)0)",
+                   x, cn, x, mp, dw, cn, x, mp, (long long)cb->owned_cell_desc);
+        free(dw);
+    } else if (rc)
         buf_printf(&b, "((%s) && ((%s)(intptr_t)(%s))->%s ? (rc_strong_decrement((RcControlBlock *)(intptr_t)(((%s)(intptr_t)(%s))->%s)), rc_free_queue_drain()) : (void)0)",
                    x, cn, x, mp, cn, x, mp);
     else

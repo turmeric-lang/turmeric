@@ -14494,12 +14494,168 @@ static bool ov_wrap_tail_handoff(Elab *e, Binding *v, const LetBinding *later_lb
     return true;
 }
 
+/* owned-container-in-mut-cell-never-dropped: may the `^mut` cell bound at
+ * `k` own the container it holds?  The cell was built over the local bound
+ * just before it, `(TurMutCell v)`, from a fresh container.  Then, over the
+ * rest of the `let` and the bodies of the lambdas that capture it:
+ *   - each read of its value, `(.v cell)`, is an argument of a static call
+ *     that lends it and whose value cannot hold a container -- nothing keeps
+ *     the value past that call;
+ *   - each `set!` of it stores a fresh container, and is the `let`'s own,
+ *     never a lambda's -- so no read is running when one frees what it
+ *     replaces;
+ *   - each lambda that captures it is bound by this `let` and only called,
+ *     never passed, stored or returned: nothing runs it anywhere else.
+ * The cell's free -- wherever it happens -- then drops the last value, and
+ * each `set!` the value it replaces. */
+static bool ov_tco_cannot_hold(const Type *t, const AdtDef *self, int depth);
+typedef struct {
+    const Binding *cb;
+    const Binding *lam[8];
+    const Expr    *lam_x[8];
+    uint32_t       n_lam;
+    int            in_lam;
+    bool           bad;
+} OvCellUd;
+static bool ov_cell_is_read(const Expr *x, const Binding *cb) {
+    x = ov_peel(x);
+    if (!x || x->kind != EX_GET_FIELD) return false;
+    const Expr *r = ov_peel(x->as.get_field_.struct_expr);
+    return r && r->kind == EX_VAR && r->as.var.binding == cb;
+}
+static bool ov_cell_lam(const OvCellUd *u, const Binding *b) {
+    for (uint32_t i = 0; b && i < u->n_lam; i++)
+        if (u->lam[i] == b) return true;
+    return false;
+}
+static bool ov_cell_v(const Expr *x, void *ud) {
+    OvCellUd *u = (OvCellUd *)ud;
+    if (u->bad || !x) return u->bad;
+    switch (x->kind) {
+        case EX_VAR:
+            if (x->as.var.binding == u->cb || ov_cell_lam(u, x->as.var.binding)) u->bad = true;
+            return u->bad;
+        case EX_GET_FIELD:
+            if (ov_cell_is_read(x, u->cb)) {
+                u->bad = true;
+                return true;
+            }
+            break;
+        case EX_SET_FIELD: {
+            const Expr *r = ov_peel(x->as.set_field_.receiver);
+            if (r && r->kind == EX_VAR && r->as.var.binding == u->cb) {
+                if (u->in_lam || !x->as.set_field_.mut_cell_write ||
+                    !ov_fresh(x->as.set_field_.value, 0)) {
+                    u->bad = true;
+                    return true;
+                }
+                return ov_cell_v(x->as.set_field_.value, ud);
+            }
+            break;
+        }
+        case EX_CALL: {
+            const Expr *fe = ov_peel(x->as.call_.fn_expr);
+            bool lamcall = fe ? (fe->kind == EX_VAR && ov_cell_lam(u, fe->as.var.binding))
+                              : ov_cell_lam(u, x->as.call_.fn_binding);
+            if (!lamcall && fe && ov_cell_v(fe, ud)) return true;
+            const Binding *fb = x->as.call_.fn_binding;
+            for (uint32_t i = 0; i < x->as.call_.n_args; i++) {
+                const Expr *a = x->as.call_.args[i];
+                if (ov_cell_is_read(a, u->cb)) {
+                    if (lamcall || fe || x->as.call_.ctor || !call_dispatch_is_static(x) ||
+                        !fb || !fb->is_global || !ov_callee_lends(fb, i) ||
+                        (!fb->body_is_inline_c && !ov_facts_final(fb)) ||
+                        !ov_tco_cannot_hold(&x->type, NULL, 0)) {
+                        u->bad = true;
+                        return true;
+                    }
+                    continue;
+                }
+                if (ov_cell_v(a, ud)) return true;
+            }
+            return x->as.call_.dict_arg ? ov_cell_v(x->as.call_.dict_arg, ud) : false;
+        }
+        case EX_CLOSURE: {
+            const struct Closure *c = x->as.closure_.closure;
+            bool cap = false;
+            for (uint32_t i = 0; c && i < c->n_captures; i++)
+                if (c->captures[i] == u->cb) cap = true;
+            if (!cap) break;
+            bool mine = false;
+            for (uint32_t i = 0; i < u->n_lam; i++)
+                if (u->lam_x[i] == x) mine = true;
+            if (!mine || u->in_lam || !c->fn || !c->fn->body) {
+                u->bad = true;
+                return true;
+            }
+            u->in_lam++;
+            bool r = ov_cell_v(c->fn->body, ud);
+            u->in_lam--;
+            return r;
+        }
+        case EX_SHIFT: case EX_SHIFT0: case EX_CALLCC: case EX_CLONEABLE_SHIFT:
+        case EX_INLINE_C:
+            u->bad = true;
+            return true;
+        default:
+            break;
+    }
+    return cps_visit_children(x, ov_cell_v, ud);
+}
+static void ov_cell_own(Elab *e, LetBinding *binds, uint32_t n_binds, uint32_t k,
+                        const Expr *body) {
+    Binding *cb = binds[k].binding;
+    if (!cb || !cb->is_mut_cell || cb->is_letrec_binding || cb->owned_cell_dropw || k == 0)
+        return;
+    Binding *v = binds[k - 1].binding;
+    const Expr *ci = ov_peel(binds[k].init);
+    if (!v || !ci || ci->kind != EX_CALL || !ci->as.call_.ctor || ci->as.call_.n_args != 1)
+        return;
+    const Expr *ca = ov_peel(ci->as.call_.args[0]);
+    if (!ca || ca->kind != EX_VAR || ca->as.var.binding != v) return;
+    Type ev, ek;
+    memset(&ev, 0, sizeof ev);
+    memset(&ek, 0, sizeof ek);
+    OvKind kd = ov_container_kind(&v->type, &ev, &ek);
+    if (kd == OC_NONE || !ov_tco_cannot_hold(&ev, NULL, 0) ||
+        ((kd == OC_MAP || kd == OC_MUTMAP) && !ov_tco_cannot_hold(&ek, NULL, 0)))
+        return;
+    int64_t desc = ov_container_desc(&v->type, 1);
+    if (!desc || !ov_fresh(binds[k - 1].init, 0)) return;
+    OvCellUd u;
+    memset(&u, 0, sizeof u);
+    u.cb = cb;
+    for (uint32_t j = k + 1; j < n_binds; j++) {
+        const Expr *li = ov_peel(binds[j].init);
+        const Binding *lb = binds[j].binding;
+        if (!li || li->kind != EX_CLOSURE || !li->as.closure_.closure || !lb) continue;
+        const struct Closure *c = li->as.closure_.closure;
+        for (uint32_t i = 0; i < c->n_captures; i++) {
+            if (c->captures[i] != cb) continue;
+            if (u.n_lam == 8 || lb->is_mut || lb->is_mut_cell) return;
+            u.lam[u.n_lam] = lb;
+            u.lam_x[u.n_lam++] = li;
+            break;
+        }
+    }
+    for (uint32_t j = k + 1; j < n_binds && !u.bad; j++) (void)ov_cell_v(binds[j].init, &u);
+    if (!u.bad) (void)ov_cell_v(body, &u);
+    if (u.bad) return;
+    Binding *dw = scope_lookup(&e->global, intern_cstr(e->st, "tur-owned-drop-word"));
+    if (!dw || !dw->is_global) return;
+    experiment_warn_if_used("owned-containers");
+    cb->owned_cell_dropw = dw;
+    cb->owned_cell_desc = desc;
+}
+
 static Expr *ov_scope_drops(Elab *e, LetBinding *binds, uint32_t n_binds,
                             const bool *moved_during_init, Expr *body, Span span) {
     /* The frees are the compiled program's and the JIT's.  The interpreter
      * tracks and sweeps its collections itself (plan, "Three engines"), and a
      * trailing drop takes a multi-shot handler off its work-stack path. */
     for (uint32_t k = 0; k < n_binds; k++) ov_stake_check(e, binds, n_binds, k, &body, span);
+    if (!g_interpret_mode)
+        for (uint32_t k = 0; k < n_binds; k++) ov_cell_own(e, binds, n_binds, k, body);
     if (g_interpret_mode) {
         /* No drops, but the same hand-offs, so R1 and the rebuild
          * inference answer the same on every engine. */

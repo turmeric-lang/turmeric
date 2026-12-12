@@ -562,6 +562,13 @@ struct Binding {
     bool          owned_env_container;
     int64_t       owned_env_desc;
     const struct Binding *owned_env_dropw;
+    /* owned-container-in-mut-cell-never-dropped: this `^mut` cell (is_mut_cell)
+     * owns the container it holds: whoever frees the cell drops its last value
+     * through `owned_cell_dropw` (stdlib tur-owned-drop-word) by
+     * `owned_cell_desc` (emit_mut_cell_box_free), and the alias's `set!` drops
+     * the value it replaces (emit_set_field_stmt).  NULL when it does not. */
+    const struct Binding *owned_cell_dropw;
+    int64_t       owned_cell_desc;
     /* owned-containers-plan P4: a local bound to `(vec-get v i)` of a
      * TYPE-VARIABLE element -- an element some instance makes an owner. */
     bool          owned_tyvar_read;
