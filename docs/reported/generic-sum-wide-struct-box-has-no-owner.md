@@ -121,6 +121,20 @@ by-pointer struct that is not plain (`match_vsp_wide_owned`). Fixture
 `generic-sum-wide-struct-match-call-freed` (leak-checked, both flag arms;
 29008 B in 1610 allocations before, 0 now).
 
+### Returned from an arm (2026-12-13)
+
+A producer that returns its local from inside an `if` or `match` arm,
+`(let [h (Has ..)] (if (> (rd h) 3) h (Gone)))`, is stamped
+`returns_fresh_sum_box` when every arm tail is either that local or fresh
+itself, and the local escapes nowhere else (`fresh_arm_tails`,
+`src/compiler/elab_fns.c`; the escape walk sets the returning tails aside
+through `esc_set_ignored_tails`, `src/compiler/emit_core.c`). So the caller's
+`let` of the call frees the box. An arm that returns a global, a parameter,
+another local, or a local it stashed keeps the producer unstamped (fixture
+`sum-local-returned-from-arm-kept`, a value check). Fixture
+`generic-sum-wide-struct-arm-returned-freed` (leak-checked, both flag arms;
+16192 B in 1012 allocations before, 0 now).
+
 Still leaking:
 
 - a `match` on a fresh call's value with no `let` whose payload struct is
@@ -129,11 +143,15 @@ Still leaking:
   of the arm, before the body (see "A match on a fresh call" below);
 - a `^mut` global's every `set!`, and a `(Hold (Vec int))` local;
 - the caller's local of a call whose callee returns a copy of a `let`
-  local, `(let [h (Has ..) j h] j)`, or returns it from inside an `if` or
-  `match` arm, or performs before returning it. The callee is not stamped
-  `returns_fresh_sum_box`: `fresh_let_binding_returned`
-  (`src/compiler/elab_fns.c`) follows only a binding whose own init is
-  fresh, returned through `do` and ascriptions.
+  local, `(let [h (Has ..) j h] j)`, or performs before returning it. The
+  callee is not stamped `returns_fresh_sum_box`:
+  `fresh_let_binding_returned` (`src/compiler/elab_fns.c`) follows only a
+  binding whose own init is fresh, returned through `do`, ascriptions and
+  `if` / `match` arms;
+- a producer's local on a path whose arm does not return it: when
+  `(if c h (Gone))` takes the `(Gone)` arm, nothing frees `h`. Freeing it
+  takes a drop at the end of that arm, after its value is built (the value
+  may read `h` through an SR4 borrow).
 
 ## Root cause
 

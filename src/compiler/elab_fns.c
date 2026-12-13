@@ -52,6 +52,7 @@ bool sum_type_plain_data(Type rt);
 bool sum_box_plain_binding_escapes(const Expr *e, const Binding *b, const Expr *ignore,
                                    bool reaped,
                                    bool (*set_ok)(const Expr *, void *), void *ud);
+void esc_set_ignored_tails(const Expr *const *v, uint32_t n);   /* emit_core.c */
 /* ... and the freshness walk in that mode (fresh_sum_walk below). */
 static bool g_fresh_reaped = false;
 /* any-widen-deep-drop-frees-borrowed-children: the predicate that decides
@@ -189,17 +190,64 @@ static bool fresh_set_value_ok(const Expr *v, void *ud) {
     (void)ud;
     return fresh_sum_walk(v, NULL, 0, NULL);
 }
-static bool fresh_let_binding_returned(const Expr *e, Binding **params,
-                                       uint32_t n_params, uint32_t *need) {
-    const Expr *tail = e->as.let_.body;
-    while (tail) {
-        if (tail->kind == EX_ASCRIBE) tail = tail->as.ascribe_.inner;
-        else if (tail->kind == EX_DO && tail->as.do_.n > 0)
-            tail = fresh_do_value(tail);
+/* generic-sum-wide-struct-box-has-no-owner: `(let [h <fresh>] (if c h
+ * (Gone)))` -- the local handed out from some arms of an `if` / `match` tail,
+ * every other arm fresh itself.  Collects the arm tails naming the local (one
+ * binding, `*bp`) into `rv`; false when an arm is neither. */
+#define FRESH_MAX_RV 16
+static const Expr *fresh_peel_tail(const Expr *t) {
+    while (t) {
+        if (t->kind == EX_ASCRIBE) t = t->as.ascribe_.inner;
+        else if (t->kind == EX_DO && t->as.do_.n > 0) t = fresh_do_value(t);
         else break;
     }
-    if (!tail || tail->kind != EX_VAR) return false;
-    const Binding *b = tail->as.var.binding;
+    return t;
+}
+static bool fresh_arm_tails(const Expr *t, const Binding **bp, const Expr **rv,
+                            uint32_t *nrv, Binding **params, uint32_t n_params,
+                            uint32_t *need, int depth) {
+    t = fresh_peel_tail(t);
+    if (!t || depth > 16) return false;
+    if (t->kind == EX_VAR) {
+        const Binding *vb = t->as.var.binding;
+        if (!vb || vb->is_global || (*bp && *bp != vb) || *nrv >= FRESH_MAX_RV)
+            return false;
+        *bp = vb;
+        rv[(*nrv)++] = t;
+        return true;
+    }
+    if (t->kind == EX_IF) {
+        return t->as.if_.else_or_null &&
+               fresh_arm_tails(t->as.if_.then_, bp, rv, nrv, params, n_params, need,
+                               depth + 1) &&
+               fresh_arm_tails(t->as.if_.else_or_null, bp, rv, nrv, params, n_params,
+                               need, depth + 1);
+    }
+    if (t->kind == EX_MATCH) {
+        if (t->as.match_.n_arms == 0) return false;
+        for (uint32_t i = 0; i < t->as.match_.n_arms; i++)
+            if (!fresh_arm_tails(t->as.match_.arms[i].body, bp, rv, nrv, params,
+                                 n_params, need, depth + 1))
+                return false;
+        return true;
+    }
+    return fresh_sum_walk(t, params, n_params, need);
+}
+static bool fresh_let_binding_returned(const Expr *e, Binding **params,
+                                       uint32_t n_params, uint32_t *need) {
+    const Expr *tail = fresh_peel_tail(e->as.let_.body);
+    const Expr *rv[FRESH_MAX_RV];
+    uint32_t nrv = 0, arm_need = 0;
+    const Binding *b = NULL;
+    if (tail && (tail->kind == EX_IF || tail->kind == EX_MATCH)) {
+        if (!fresh_arm_tails(tail, &b, rv, &nrv, params, n_params,
+                             need ? &arm_need : NULL, 0) || !b)
+            return false;
+        tail = NULL;   /* the arm tails are set aside instead (rv) */
+    } else {
+        if (!tail || tail->kind != EX_VAR) return false;
+        b = tail->as.var.binding;
+    }
     if (!b || b->is_global) return false;
     /* mut-glued-sum-local-set-leaks: a `^mut` one is fresh too when every
      * `set!` of it stores a fresh sum -- the store frees the box it replaces
@@ -223,22 +271,26 @@ static bool fresh_let_binding_returned(const Expr *e, Binding **params,
             if (k != j && esc(e->as.let_.bindings[k].init, b, NULL, g_fresh_reaped,
                               set_ok, NULL))
                 return false;
+        bool ok = true;
+        if (nrv) esc_set_ignored_tails(rv, nrv);
         /* (an owned-containers drop trailing the value -- a guard that reads
          * `b`'s words to decide whether to free an argument `b` may wrap,
          * ov_wrap_guard_drop -- keeps nothing of it) */
         const Expr *bd = e->as.let_.body;
         while (bd && bd->kind == EX_ASCRIBE) bd = bd->as.ascribe_.inner;
         if (bd && bd->kind == EX_DO) {
-            for (uint32_t k = 0; k < bd->as.do_.n; k++) {
+            for (uint32_t k = 0; ok && k < bd->as.do_.n; k++) {
                 const Expr *it = bd->as.do_.items[k];
                 if (it && it->kind == EX_DEFER && it->as.defer_.owned_container_drop) continue;
                 if (esc(it, b, tail, g_fresh_reaped, set_ok, NULL))
-                    return false;
+                    ok = false;
             }
         } else if (esc(e->as.let_.body, b, tail, g_fresh_reaped, set_ok, NULL)) {
-            return false;
+            ok = false;
         }
-        if (need) *need |= sub;
+        if (nrv) esc_set_ignored_tails(NULL, 0);
+        if (!ok) return false;
+        if (need) *need |= sub | arm_need;
         return true;
     }
     return false;

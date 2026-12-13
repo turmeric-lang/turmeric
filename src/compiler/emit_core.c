@@ -1340,6 +1340,17 @@ static bool g_esc_struct_root = false;
  * the result positions of the body. */
 static const Expr *const *g_esc_tails = NULL;
 static uint32_t g_esc_n_tails = 0;
+/* generic-sum-wide-struct-box-has-no-owner: more uses set aside, like the
+ * walk's `ignore` -- the arm tails through which a producer hands out its
+ * local, `(let [h ..] (if c h (Gone)))` (fresh_let_binding_returned).  Each
+ * is an EX_VAR naming the asked-about binding, so a nested walk over another
+ * binding skipping it loses nothing. */
+static const Expr *const *g_esc_ignored = NULL;
+static uint32_t g_esc_n_ignored = 0;
+void esc_set_ignored_tails(const Expr *const *v, uint32_t n) {
+    g_esc_ignored = v;
+    g_esc_n_ignored = v ? n : 0;
+}
 bool sum_box_reader_name(const char *nm) {
     /* Concrete stdlib defns only, each body audited for "reads, never
      * retains": the accessors copy a payload word or return a bool; the two
@@ -2529,6 +2540,14 @@ static bool binding_escapes_impl_x(const Expr *e, const Binding *b,
         /* Part B: the caller's return-tail use of `b` -- already accounted for
          * (its value is copied out before the free) -- is not an escape. */
         if (cur == ignore) continue;
+        /* generic-sum-wide-struct-box-has-no-owner: the same for a local
+         * handed out from several arms (esc_set_ignored_tails). */
+        if (g_esc_n_ignored) {
+            bool skip = false;
+            for (uint32_t k = 0; k < g_esc_n_ignored; k++)
+                if (g_esc_ignored[k] == cur) skip = true;
+            if (skip) continue;
+        }
         /* fnfield-owner-struct-copy-outlives-scope: a struct alias as the
          * function's result, when that is what is being asked. */
         if (al.n_tails && esc_is_tail(&al, cur) && esc_alias_struct_value(&al, cur, 0)) {

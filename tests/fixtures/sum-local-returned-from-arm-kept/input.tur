@@ -1,0 +1,74 @@
+;; A producer whose `if` / `match` arms return its generic-sum local is
+;; fresh only when no arm hands out a box someone else holds, and the local
+;; does not escape on any path.  Each producer here returns a box the caller
+;; must NOT free: a global, a parameter, another local, a local stashed in a
+;; global, a local bound to a parameter.  Same-size boxes are allocated and
+;; freed before each read back, so a box freed early shows up as a wrong
+;; value even without a sanitizer.
+(defstruct Pos [x : int y : int])
+(defdata Hold [A] (Has Pos A) (Gone))
+(def ^mut gh : (Hold int) (Gone))
+(def ^mut junk : int 0)
+
+(defn rd [h : (Hold int)] : int
+  (match h
+    (Has p v) (+ (. p x) v)
+    (Gone)    0))
+
+(defn stash [h : (Hold int)] : int
+  (do (set! gh h)
+      1))
+
+;; Allocate and free boxes of the same size, so a freed one is reused.
+(defn scribble [n : int] : int
+  (if (= n 0)
+    junk
+    (let [h (Has (Pos 99 99) 0)]
+      (do (set! junk (+ junk (rd h)))
+          (scribble (- n 1))))))
+
+;; the other arm returns a global
+(defn k1 [k : int] : (Hold int)
+  (let [h (Has (Pos k 4) 5)]
+    (if (> k 3) h gh)))
+
+;; the other arm returns a parameter
+(defn k2 [k : int q : (Hold int)] : (Hold int)
+  (let [h (Has (Pos k 4) 5)]
+    (if (> k 3) h q)))
+
+;; the arms return different locals
+(defn k3 [k : int] : (Hold int)
+  (let [h (Has (Pos k 4) 5)
+        g (Has (Pos k 9) 9)]
+    (if (> k 3) h g)))
+
+;; the returning arm stashes the local first
+(defn k4 [k : int] : (Hold int)
+  (let [h (Has (Pos k 4) 5)]
+    (match (> k 3)
+      true  h
+      false (do (stash h)
+                h))))
+
+;; the local is the parameter
+(defn k5 [k : int q : (Hold int)] : (Hold int)
+  (let [h q]
+    (if (> k 3) h (Gone))))
+
+(defn main [] : int
+  (set! gh (Has (Pos 40 0) 2))
+  (println (let [r (k1 2)] (rd r)))
+  (println (scribble 8))
+  (println (rd gh))
+  (println (let [q (Has (Pos 50 0) 3)]
+             (let [r (k2 2 q)]
+               (+ (rd r) (+ (scribble 8) (rd q))))))
+  (println (let [r (k3 2)] (rd r)))
+  (println (let [r (k4 2)] (rd r)))
+  (println (scribble 8))
+  (println (rd gh))
+  (println (let [r (k5 6 gh)] (rd r)))
+  (println (scribble 8))
+  (println (rd gh))
+  0)
