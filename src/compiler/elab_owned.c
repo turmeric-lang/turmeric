@@ -20507,7 +20507,58 @@ static bool ov_uw_pure_fresh_default(Elab *e, const Form *d) {
     const Binding *hb = scope_lookup(e->scope, h->as.sym);
     return !hb || hb->is_global;
 }
-Form *elab_owned_unwrap_or_rewrite(Elab *e, Form *call) {
+/* unwrap-or-rewrite-not-gated-on-type: the rewrite is for an optional
+ * container, and it runs on the form, before anything is typed -- so `o`
+ * must say so by what it names: a local or parameter whose type is one, or
+ * a call of a global function declared to return one.  `letvec` is the
+ * vector of the `let` whose tail the call is (elab_forms' pre-rewrite),
+ * whose names are not in scope yet: a name it binds is looked up there, by
+ * its initialiser.  Anything else -- `(None)`, `(ap ff fa)`, a polymorphic
+ * result -- keeps the call, which was what ran before the rewrite. */
+static bool ov_uw_form_optc(Elab *e, const Form *o, const Form *letvec, uint32_t lim, int d) {
+    if (!o || d > 8) return false;
+    if (o->tag == F_SYM && o->as.sym) {
+        if (letvec) {
+            /* the last binding of that name ahead of `lim` */
+            const Form *init = NULL;
+            bool found = false;
+            uint32_t i = 0, at = 0;
+            while (i + 1 < lim) {
+                const Form *nm = letvec->as.list.items[i];
+                const Form *nx = letvec->as.list.items[i + 1];
+                bool ann = nx && nx->tag == F_SYM && nx->as.sym &&
+                           strcmp(nx->as.sym->name, ":") == 0;
+                uint32_t vi = ann ? i + 3 : i + 1;
+                if (vi >= lim) break;
+                if (nm && nm->tag == F_SYM && nm->as.sym == o->as.sym) {
+                    found = true;
+                    init = ann ? NULL : letvec->as.list.items[vi];
+                    at = i;
+                }
+                i = vi + 1;
+            }
+            if (found) return init && ov_uw_form_optc(e, init, letvec, at, d + 1);
+        }
+        const Binding *b = scope_lookup(e->scope, o->as.sym);
+        return b && !b->is_global && ov_optc_inner(&b->type, NULL);
+    }
+    if (o->tag != F_LIST || o->as.list.len == 0) return false;
+    const Form *h = o->as.list.items[0];
+    if (!h || h->tag != F_SYM || !h->as.sym) return false;
+    if (letvec) {
+        /* (a name the vector rebinds is not the global) */
+        for (uint32_t i = 0; i < lim && i < letvec->as.list.len; i++) {
+            const Form *nm = letvec->as.list.items[i];
+            if (nm && nm->tag == F_SYM && nm->as.sym == h->as.sym) return false;
+        }
+    }
+    const Binding *fb = scope_lookup(e->scope, h->as.sym);
+    if (!fb || !fb->is_global || fb->type.kind != TY_FN) return false;
+    const Type *rt = fb->type.as.fn.result_full_type;
+    if (!rt && fb->source_fn_def) rt = &fb->source_fn_def->return_type;
+    return rt && ov_optc_inner(rt, NULL);
+}
+Form *elab_owned_unwrap_or_rewrite(Elab *e, Form *call, const Form *letvec) {
     /* (on every engine: R1 asks the same freshness of the value there) */
     if (!g_opt_owned_containers || !call || call->tag != F_LIST ||
         call->as.list.len != 3)
@@ -20521,6 +20572,9 @@ Form *elab_owned_unwrap_or_rewrite(Elab *e, Form *call) {
     Form *d = call->as.list.items[2];
     Form *o = call->as.list.items[1];
     bool pure = ov_uw_pure_fresh_default(e, d);
+    /* (a default that builds a container says what the Option holds) */
+    if (!pure && !ov_uw_form_optc(e, o, letvec, letvec ? letvec->as.list.len : 0, 0))
+        return NULL;
     /* (the constructors the match names: Option's own) */
     const Symbol *some = intern_cstr(e->st, "Some"), *none = intern_cstr(e->st, "None");
     const Binding *sb = scope_lookup(e->scope, some), *nb = scope_lookup(e->scope, none);

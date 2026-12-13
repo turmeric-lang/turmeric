@@ -4956,7 +4956,7 @@ Expr *elab_let(Elab *e, const Form *call) {
                 shadow = strcmp(nm, "unwrap-or") == 0 || strcmp(nm, "Some") == 0 ||
                          strcmp(nm, "None") == 0;
             }
-            Form *uw = shadow ? NULL : elab_owned_unwrap_or_rewrite(e, last);
+            Form *uw = shadow ? NULL : elab_owned_unwrap_or_rewrite(e, last, ob);
             if (uw && uw->tag == F_LIST && uw->as.list.len == 3 &&
                 uw->as.list.items[0]->tag == F_SYM &&
                 uw->as.list.items[0]->as.sym == e->sym_let) {

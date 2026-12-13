@@ -6401,7 +6401,7 @@ Expr *elab_call(Elab *e, Form *call) {
     if (g_opt_owned_containers) {
         /* (owned-unwrap-or-fresh-default-leaks: `(unwrap-or o (vec-new))`
          * as the `match` the owned pass frees on every path) */
-        Form *uw = elab_owned_unwrap_or_rewrite(e, call);
+        Form *uw = elab_owned_unwrap_or_rewrite(e, call, NULL);
         if (uw) return elab_form(e, uw);
         Form *rw = elab_owned_place_rewrite_call(e, call);
         if (rw) {
