@@ -88,7 +88,8 @@ and a thunk returning a global's sum (kept). A parked await of an
 `(Option Pt)` was checked by hand: the box is reaped, and no ASan error.
 
 Not covered, and filed as
-[cps-let-bound-sum-payload-box-leaks](../reported/cps-let-bound-sum-payload-box-leaks.md):
+[cps-let-bound-sum-payload-box-leaks](cps-let-bound-sum-payload-box-leaks.md)
+(since resolved):
 the awaited sum bound by a `let` first, `(let [o (await (async ...))] (match
 o ...))`. The same leak happens for a fresh call bound by a `let` after a
 `perform`, so it is the CPS backend's gap, not the await's.

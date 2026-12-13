@@ -1,0 +1,78 @@
+;; cps-let-bound-sum-payload-box-leaks: a `let` local holding a fresh sum
+;; whose payload is a record wider than a word -- (Option Pt), a malloc'd
+;; box -- is freed in a function the CPS backend lowers, where the binding
+;; lands in a continuation: bound after a perform, bound to an await, or
+;; bound before a perform and read after it.  The box goes on the entry's
+;; reap list once (__dk_reap_ptr_once), so a ^multishot resume that runs the
+;; continuation twice reads it twice and frees it once.  A local bound to a
+;; global's sum, or to an await whose thunk hands back the global, is kept.
+;; Leak-checked (requires.leak-check); the loop makes a leak 20x louder.
+(defstruct Pt [x : int y : int])
+(defeffect Ask [] : int)
+(defn mko [k : int] : (Option Pt) (if (> k 0) (Some (Pt k (* k 10))) (None)))
+(def gpt : (Option Pt) (Some (Pt 7 8)))
+
+(defn after-perform [k : int] : int
+  (let [j (perform (Ask))
+        o (mko (+ k j))]
+    (match o (Some p) (+ (.x p) (.y p)) (None) -1)))
+
+(defn let-awaited [k : int] : int
+  (let [o (await (async (fn [] : (Option Pt) (mko k))))]
+    (match o (Some p) (.y p) (None) -1)))
+
+(defn perform-in-scope [k : int] : int
+  (let [o (mko k)
+        j (perform (Ask))]
+    (match o (Some p) (+ j (.x p)) (None) -1)))
+
+(defn global-after-perform [] : int
+  (let [j (perform (Ask))
+        o gpt]
+    (match o (Some p) (+ j (.x p)) (None) -1)))
+
+(defn await-global [] : int
+  (let [o (await (async (fn [] : (Option Pt) gpt)))]
+    (match o (Some p) (.y p) (None) -1)))
+
+(defn sum-pt [o : (Option Pt)] : int
+  (match o (Some p) (+ (.x p) (.y p)) (None) -1))
+
+(defn tail-use [k : int] : int
+  (let [j (perform (Ask))
+        o (mko (+ k j))]
+    (sum-pt o)))
+
+(defn ask-twice [] : int
+  (handle (perform-in-scope 2)
+    (Ask [] ^multishot r) (+ (resume r 1) (resume r 2))))
+
+(defn ask-twice-after [] : int
+  (handle (after-perform 2)
+    (Ask [] ^multishot r) (+ (resume r 1) (resume r 2))))
+
+(defn main [] : int
+  (let [^mut i   0
+        ^mut acc 0]
+    (while (< i 20)
+      (set! acc (+ acc
+                   (handle (after-perform i) (Ask [] r) (resume r 1))
+                   (let-awaited i)
+                   (handle (perform-in-scope i) (Ask [] r) (resume r 1))
+                   (handle (global-after-perform) (Ask [] r) (resume r 1))
+                   (await-global)
+                   (handle (tail-use i) (Ask [] r) (resume r 1))
+                   (ask-twice)
+                   (ask-twice-after)))
+      (set! i (+ i 1)))
+    (println acc))
+  (println (handle (after-perform 3) (Ask [] r) (resume r 0)))
+  (println (let-awaited 6))
+  (println (handle (perform-in-scope 4) (Ask [] r) (resume r 5)))
+  (println (handle (global-after-perform) (Ask [] r) (resume r 5)))
+  (println (await-global))
+  (println (handle (tail-use 2) (Ask [] r) (resume r 1)))
+  (println (ask-twice))
+  (println (ask-twice-after))
+  (println (sum-pt gpt))
+  0)

@@ -9559,12 +9559,25 @@ static void emit_let_spine_reap(CE *ce, const Expr *let, uint32_t i, const char 
     emit_binding_spine_reap(ce, NULL, let->as.let_.bindings[i].binding, ct, bn);
 }
 
+/* cps-let-bound-sum-payload-box-leaks: ...and a value-struct payload the
+ * sum keeps in a box, `(Option Pt)`, which the direct emitter frees at scope
+ * exit (let_binding_vsp_box_freeable): reap it here, once per box. */
+static void emit_let_vsp_box_reap(CE *ce, const Expr *let, uint32_t i, const char *ct,
+                                  const char *bn) {
+    if (!emit_let_binding_vsp_box_reapable(ce->ctx, let, i, ct)) return;
+    int saved = ce->ctx->indent;
+    ce->ctx->indent = ce->indent;
+    emit_vsp_payload_reap(ce->ctx, ce->out, bn, let->as.let_.bindings[i].binding->type);
+    ce->ctx->indent = saved;
+}
+
 static void emit_sum_let_closure_reap(CE *ce, const Expr *let, uint32_t i,
                                       CVar x, const char *bn) {
     if (!let || x.ty == TY_NIL || x.ty == TY_NEVER) return;
     const char *bct = binder_ctype_full(ce->ctx, x.ty, x.type);
     if (!bct || strncmp(bct, "tur_adt_", 8) != 0 || strchr(bct, '*')) return;
     emit_let_spine_reap(ce, let, i, bct, bn);
+    emit_let_vsp_box_reap(ce, let, i, bct, bn);
     if (!emit_let_binding_sum_closure_freeable(ce->ctx, let, i)) return;
     emit_sum_closure_payload_reap(ce->ctx, ce->out, bn, let->as.let_.bindings[i].binding->type);
 }
@@ -9581,6 +9594,7 @@ static void emit_tailcall_sum_closure_reap(CE *ce, const CTerm *t, const char *d
     uint32_t i = t->as.tailcall.sum_let_idx;
     if (!let || !drt || strncmp(drt, "tur_adt_", 8) != 0 || strchr(drt, '*')) return;
     emit_let_spine_reap(ce, let, i, drt, tmp);
+    emit_let_vsp_box_reap(ce, let, i, drt, tmp);
     if (!emit_let_binding_sum_closure_freeable(ce->ctx, let, i)) return;
     emit_sum_closure_payload_reap(ce->ctx, ce->out, tmp, let->as.let_.bindings[i].binding->type);
 }
@@ -12893,6 +12907,12 @@ static const Binding *g_lh_resume_k = NULL;
  * the helper can register that local's closure fields (emit_fnfield_reap).
  * Consumed and cleared by emit_lifted, like g_lh_resume_k. */
 static const Binding *g_lh_x_bind = NULL;
+/* cps-let-bound-sum-payload-box-leaks: the `let` (and binding index) whose
+ * local the next emit_lifted call's value parameter is -- an await's -- so
+ * the helper can reap the sum's boxed payload (emit_let_binding_vsp_box_reapable).
+ * Consumed and cleared by emit_lifted, like g_lh_x_bind. */
+static const Expr *g_lh_x_let = NULL;
+static uint32_t g_lh_x_let_idx = 0;
 
 /* fn-value-call-cps-frames-held-until-outer-entry: set by emit_heap_join for
  * the one emit_lifted call that renders its resume-frame join, and consumed
@@ -12934,6 +12954,9 @@ static void emit_lifted(CE *ce, const char *name, LHMode mode,
     g_lh_resume_k = NULL;
     const Binding *x_bind = g_lh_x_bind;
     g_lh_x_bind = NULL;
+    const Expr *x_let = g_lh_x_let;
+    uint32_t x_let_idx = g_lh_x_let_idx;
+    g_lh_x_let = NULL;
     /* fn-value-fat-normalization (effect-row increment): a lifted helper is its
      * OWN function -- captures arrive through its frame env (`__cap->fN`) as
      * raw-named locals, never through the enclosing closure's env pointer.
@@ -13047,6 +13070,16 @@ static void emit_lifted(CE *ce, const char *name, LHMode mode,
              * held across a multi-shot perform, which is the only way the
              * same one could arrive twice. */
             emit_binding_spine_reap(ce, &tmp, x_bind, xcty, xname);
+        }
+        /* cps-let-bound-sum-payload-box-leaks: a `let` local bound to an
+         * await arrives here; its boxed value-struct payload is the scope's
+         * to drop, reaped once (each run delivers the await's own value). */
+        if (x_let && emit_let_binding_vsp_box_reapable(ce->ctx, x_let, x_let_idx, xcty)) {
+            int saved_ind = ce->ctx->indent;
+            ce->ctx->indent = 4;
+            emit_vsp_payload_reap(ce->ctx, &tmp, xname,
+                                  x_let->as.let_.bindings[x_let_idx].binding->type);
+            ce->ctx->indent = saved_ind;
         }
         xparam_prev = emit_localvar_save_ctype(xname);
         xparam_saved = true;
@@ -15919,6 +15952,8 @@ static void emit_await(CE *ce, const CTerm *t) {
         CapSet cs;
         bool ok = collect_caps(t->as.await.body, t->as.await.x.id, &cs);
         const CapSet *caps = (ok && cs.n > 0) ? &cs : NULL;
+        g_lh_x_let = t->as.await.sum_let;
+        g_lh_x_let_idx = t->as.await.sum_let_idx;
         g_lh_join_release = true;
         emit_lifted(ce, pname, LH_PERFORM_CONT, pxn, t->as.await.x.ty, t->as.await.x.type,
                     t->as.await.body, NULL, caps);
@@ -15985,6 +16020,8 @@ static void emit_await(CE *ce, const CTerm *t) {
         CapSet cs;
         bool ok = collect_caps(t->as.await.body, t->as.await.x.id, &cs);
         const CapSet *caps = (ok && cs.n > 0) ? &cs : NULL;
+        g_lh_x_let = t->as.await.sum_let;
+        g_lh_x_let_idx = t->as.await.sum_let_idx;
         g_lh_join_release = true;
         emit_lifted(ce, aname, LH_RESUME_CONT, axn, t->as.await.x.ty, t->as.await.x.type,
                     t->as.await.body, NULL, caps);

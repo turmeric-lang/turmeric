@@ -38,7 +38,7 @@ directory is worse for triage than no index.
 
 | Report | Severity | One line |
 | --- | --- | --- |
-| [cps-let-bound-sum-payload-box-leaks](cps-let-bound-sum-payload-box-leaks.md) | low (leak, 16 B per evaluation) | In a CPS-lowered function, a `let` local of a fresh `(Option Pt)`-shaped sum bound after a `perform`, or to an `await`, never frees its payload box: the direct path's scope-end drop has no CPS twin. The same value as a `match` scrutinee is freed. Flag-independent |
+| ~~[cps-let-bound-sum-payload-box-leaks](../archive/cps-let-bound-sum-payload-box-leaks.md)~~ | low (leak, 16 B per evaluation) | **RESOLVED 2026-12-13** (archived): in a CPS-lowered function, a `let` local of a fresh `(Option Pt)`-shaped sum bound after a `perform` or to an `await` never freed its payload box. The direct path's scope-drop test now runs for the CPS binding too (`emit_let_binding_vsp_box_reapable`), which puts the box on the entry's reap list once, at a let-call, a CPS tail call or an await's continuation. Pinned by `cps-let-bound-sum-payload-freed` |
 
 ## Found running the leak-check gate with owned-containers forced on, over #1526 (filed 2026-12-13)
 
@@ -206,7 +206,7 @@ directory is worse for triage than no index.
 
 | Report | Severity | One line |
 | --- | --- | --- |
-| ~~[await-of-boxed-sum-payload-inner-box-leaks](../archive/await-of-boxed-sum-payload-inner-box-leaks.md)~~ | low (leak, 16-40 B per await) | **RESOLVED 2026-12-13** (archived): `(match (await (async (fn [] : (Option Pt) ...))) (Some p) ...)` leaked the box a wide record payload rides in, because a match freed it only for a fresh CALL scrutinee. An await of a spawn written at it whose thunk mints the sum is fresh now (`await_returns_fresh_sum_box`), on the CPS path (reaped once) and the direct one. Pinned by `await-boxed-sum-payload-freed`. The let-bound form is filed below as `cps-let-bound-sum-payload-box-leaks` |
+| ~~[await-of-boxed-sum-payload-inner-box-leaks](../archive/await-of-boxed-sum-payload-inner-box-leaks.md)~~ | low (leak, 16-40 B per await) | **RESOLVED 2026-12-13** (archived): `(match (await (async (fn [] : (Option Pt) ...))) (Some p) ...)` leaked the box a wide record payload rides in, because a match freed it only for a fresh CALL scrutinee. An await of a spawn written at it whose thunk mints the sum is fresh now (`await_returns_fresh_sum_box`), on the CPS path (reaped once) and the direct one. Pinned by `await-boxed-sum-payload-freed`. The let-bound form, filed as `cps-let-bound-sum-payload-box-leaks`, is resolved too |
 
 ## Found executing three reports (filed 2026-11-29)
 

@@ -325,7 +325,10 @@ struct CTerm {
          * `(await (async ...))`, so nothing else names the future and the
          * await owns it (emit_await marks it with __tur_await_own; the reader
          * that takes its value frees it). */
-        struct { CAtom fut; CVar x; CTerm *body; bool fresh_fut; }       await;
+        /* sum_let: the `let` (and binding index) whose local `x` is, when
+         * the await is that binding's init -- cps-let-bound-sum-payload-box-leaks */
+        struct { CAtom fut; CVar x; CTerm *body; bool fresh_fut;
+                 const Expr *sum_let; uint32_t sum_let_idx; }                await;
         /* raise (discontinue-plan): a `(discontinue k payload)` -- `v` is the
          * payload, of TypeKind raise_type, and the resume raises a panic at the
          * perform instead of delivering a value; raise_span is the form's site

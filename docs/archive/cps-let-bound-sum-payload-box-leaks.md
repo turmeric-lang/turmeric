@@ -1,8 +1,12 @@
 # cps-let-bound-sum-payload-box-leaks
 
+**RESOLVED 2026-12-13.** A `let` local of a fresh boxed-payload sum that the
+CPS backend binds in a continuation now puts the box on the entry's reap list
+once. See "Resolution" at the end.
+
 Severity: low (a leak of one box per evaluation, 16 B in the repros; the
 values are right). Flag-independent. Filed 2026-12-13, found while fixing
-[await-of-boxed-sum-payload-inner-box-leaks](../archive/await-of-boxed-sum-payload-inner-box-leaks.md).
+[await-of-boxed-sum-payload-inner-box-leaks](await-of-boxed-sum-payload-inner-box-leaks.md).
 
 A `let` local holding a fresh sum whose payload is a record wider than a word,
 such as `(Option Pt)`, is freed at scope end on the direct path. In a function
@@ -56,3 +60,45 @@ not a value-struct payload box.
   and the local is confined to the continuation. That is the same test the
   direct path's scope drop applies, and the same reap-once release the
   CPS direct-dispatch match uses for its scrutinee.
+
+## Resolution (2026-12-13)
+
+The first fix direction. `emit_let_binding_vsp_box_reapable`
+(`src/compiler/emit_expr.c`, beside `let_binding_vsp_box_freeable`) is the
+direct path's scope-drop test, asked of a binding the CPS backend lowers:
+
+- the local is immutable and not global;
+- its C type is a sum whose payload rides in a box
+  (`adt_app_has_boxed_struct_payload`);
+- the init owns a fresh sum: `emit_init_owns_fresh_sum`, or
+  `await_returns_fresh_sum_box` for an await;
+- the local does not escape the body or a later init.
+
+The escape test is `vsp_box_binding_escapes_reaped` (`src/compiler/emit_core.c`).
+It is the direct walk with a `perform` let through (`g_esc_perform_ok`), since
+the reap list outlives every continuation of the entry.
+
+`emit_vsp_payload_reap` emits the release as `__dk_reap_ptr_once` over each
+boxed payload, the reap-once form of `emit_boxed_struct_payload_free`. It is
+called at three points, the ones that already reap a let-bound sum's closure
+fields:
+
+- a `CT_LETCALL` / let-raw binding (`emit_sum_let_closure_reap`): a `let` after
+  a `perform`, and a `let` in a performing function's entry;
+- a CPS tail call whose argument is the local (`emit_tailcall_sum_closure_reap`);
+- an await. `CT_AWAIT` carries `sum_let` / `sum_let_idx` now, set by the same
+  loop that marks a `CT_LETCALL`. `emit_await` hands them to `emit_lifted`
+  (`g_lh_x_let`), which reaps the box after it loads the value parameter, in
+  both the perform and the resume continuation.
+
+The reap list frees a pointer once, so a `^multishot` resume that runs the
+continuation twice still reads a live box both times. A local bound to a
+global's sum, or to an await whose thunk hands the global back, is not fresh
+and is kept.
+
+Fixture `cps-let-bound-sum-payload-freed` (leak-checked; compiled, `turi` and
+the JIT print the same). It covers a `let` after a perform, an awaited `let`,
+a `let` before a perform read after it, the same with a two-shot resume, a
+tail call taking the local, and two kept shapes: the global, and an await of
+it.
+

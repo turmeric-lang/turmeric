@@ -1783,6 +1783,13 @@ static CTerm *cps_bind_let_init(CpsB *b, const Expr *let, uint32_t idx, CVar bx,
     const Expr *pinit = ascribe_peel(init);
     bool init_ctor = pinit && pinit->kind == EX_CALL && pinit->as.call_.ctor;
     for (CTerm *u = t; u; ) {
+        /* cps-let-bound-sum-payload-box-leaks: an await that is the init
+         * binds the local itself, in its lifted continuation. */
+        if (u->kind == CT_AWAIT && u->as.await.x.id == bx.id) {
+            u->as.await.sum_let = let;
+            u->as.await.sum_let_idx = idx;
+            break;
+        }
         if (u->kind == CT_LETCALL && u->as.letcall.call_expr == init &&
             u->as.letcall.x.id == bx.id) {
             u->as.letcall.sum_let = let;
@@ -3403,6 +3410,8 @@ static CTerm *build_await(CpsB *b, Expr *e, CVar x, CTerm *cont, Pending *p) {
      * is the await's to free (see cps_ir.h). */
     const Expr *fx = ascribe_peel(e->as.await_.fut_expr);
     t->as.await.fresh_fut = fx && fx->kind == EX_ASYNC;
+    t->as.await.sum_let = NULL;
+    t->as.await.sum_let_idx = 0;
     return t;
 }
 

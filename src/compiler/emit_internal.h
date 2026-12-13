@@ -1362,6 +1362,7 @@ bool sum_box_binding_escapes(const Expr *e, const Binding *b);
  * and the payload-box escape walk that counts such a match as a read. */
 bool match_copies_out_of_b(const Expr *m, const Binding *b);
 bool vsp_box_binding_escapes(const Expr *e, const Binding *b);
+bool vsp_box_binding_escapes_reaped(const Expr *e, const Binding *b);
 bool vsp_mut_box_binding_escapes(const Expr *e, const Binding *b, const Expr *ignore,
                                  bool (*set_ok)(const Expr *, void *), void *ud);
 /* mut-glued-sum-local-set-leaks: is `b` a `^mut` local whose `set!` frees the
@@ -2078,6 +2079,12 @@ void emit_pending_drops_drain(EmitCtx *ctx, Buf *body, const uint32_t m[3]);
  * entry-boundary reap of that closure. */
 bool  emit_let_binding_sum_closure_freeable(EmitCtx *ctx, const Expr *e, uint32_t i);
 void  emit_sum_closure_payload_reap(EmitCtx *ctx, Buf *body, const char *name, Type t);
+/* cps-let-bound-sum-payload-box-leaks (emit_expr.c): does the let's binding
+ * `i`, declared `bind_c`, own a fresh sum's boxed value-struct payload that
+ * nothing outside the scope reaches; and that payload's reap-once release. */
+bool  emit_let_binding_vsp_box_reapable(EmitCtx *ctx, const Expr *e, uint32_t i,
+                                        const char *bind_c);
+void  emit_vsp_payload_reap(EmitCtx *ctx, Buf *body, const char *name, Type t);
 bool fn_may_bounce(const struct FnDef *fd);
 const struct FnDef *tb_static_tail_callee(const struct Expr *e);
 void tb_register_fatbox(EmitCtx *ctx, const char *box, const char *fnptr);

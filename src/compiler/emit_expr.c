@@ -6678,6 +6678,34 @@ static bool let_binding_vsp_box_freeable(EmitCtx *ctx, const Expr *e,
             return false;
     return true;
 }
+/* cps-let-bound-sum-payload-box-leaks: the CPS twin of the question above.
+ * A `let` binding the CPS backend lowers into a continuation -- bound after a
+ * `perform`, or to an `await` -- never reaches the direct emitter's
+ * scope-exit drop, so its boxed value-struct payload had no owner.  The same
+ * test, asked of the binder's C type: a by-value aggregate (not the carrier
+ * word, not a pointer), a fresh init, no escape.  The owner is the entry
+ * boundary's reap list, which runs after every resume, so a `perform` in the
+ * scope is no escape (vsp_box_binding_escapes_reaped), and the release is
+ * once per box (emit_vsp_payload_reap). */
+bool emit_let_binding_vsp_box_reapable(EmitCtx *ctx, const Expr *e, uint32_t i,
+                                       const char *bind_c) {
+    if (!e || e->kind != EX_LET || i >= e->as.let_.n) return false;
+    const Binding *b = e->as.let_.bindings[i].binding;
+    if (!b || b->is_mut || b->is_mut_cell || b->is_global) return false;
+    if (!bind_c || strncmp(bind_c, "tur_adt_", 8) != 0 || strchr(bind_c, '*'))
+        return false;
+    if (!adt_app_has_boxed_struct_payload(ctx, b->type)) return false;
+    const Expr *win = e->as.let_.bindings[i].init;
+    while (win && win->kind == EX_ASCRIBE) win = win->as.ascribe_.inner;
+    if (!emit_init_owns_fresh_sum(ctx, win) && !await_returns_fresh_sum_box(win))
+        return false;
+    if (vsp_box_binding_escapes_reaped(e->as.let_.body, b)) return false;
+    for (uint32_t j = 0; j < e->as.let_.n; j++)
+        if (j != i && vsp_box_binding_escapes_reaped(e->as.let_.bindings[j].init, b))
+            return false;
+    return true;
+}
+
 /* mut-glued-sum-local-set-leaks: a `^mut` local of such a sum whose every
  * `set!` stores a fresh sum, `(let [^mut out (Some (Pos 1 7))] (set! out
  * (Some (Pos 2 8))) ...)`.  The walk above declines it (a reassigned owner
@@ -9780,6 +9808,14 @@ static bool adt_app_has_boxed_struct_payload(EmitCtx *ctx, Type t) {
 static void emit_boxed_struct_payload_free(EmitCtx *ctx, Buf *body,
                                            const char *name, Type t) {
     boxed_struct_payload_walk(ctx, body, name, t, true, NULL);
+}
+/* cps-let-bound-sum-payload-box-leaks: the same walk, each box handed to the
+ * entry boundary's reap list once (__dk_reap_ptr_once) instead of freed. */
+void emit_vsp_payload_reap(EmitCtx *ctx, Buf *body, const char *name, Type t) {
+    bool save = g_vsp_free_reap_once;
+    g_vsp_free_reap_once = true;
+    boxed_struct_payload_walk(ctx, body, name, t, true, NULL);
+    g_vsp_free_reap_once = save;
 }
 
 /* owned-containers-plan P7: `__tur_owned_glue(id, w)`, the payload drop of

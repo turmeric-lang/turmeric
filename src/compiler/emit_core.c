@@ -3812,6 +3812,18 @@ bool vsp_box_binding_escapes(const Expr *e, const Binding *b) {
     return r;
 }
 
+/* cps-let-bound-sum-payload-box-leaks: the walk above for an owner that frees
+ * at the outermost DK entry's exit (the reap list), as
+ * sum_box_binding_escapes_reaped is for the carrier: a `perform` is then no
+ * escape, only its arguments can carry `b` out. */
+bool vsp_box_binding_escapes_reaped(const Expr *e, const Binding *b) {
+    bool save = g_esc_perform_ok;
+    g_esc_perform_ok = true;
+    bool r = vsp_box_binding_escapes(e, b);
+    g_esc_perform_ok = save;
+    return r;
+}
+
 /* mut-glued-sum-local-set-leaks: the walk above for a `^mut` local, with a
  * `set!` of it whose value `set_ok` admits counted as a write, not an escape;
  * `ignore` is a use set aside (the tail that hands the local out), as in
