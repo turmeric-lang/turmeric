@@ -15083,14 +15083,28 @@ static void emit_cloneable(CE *ce, const CTerm *t) {
                     "static void %s_skreginit%d_%u(void) { __sk_register(&%s_skreg%d_%u); }\n",
                     ce->fn_cn, id, i, ce->fn_cn, id, i);
             } else {
+                /* serial-cont-deserialized-cstr-env-leaks: a cstr env the callee
+                 * provably neither keeps nor hands back (its pointer-scalar
+                 * non-retaining bit, which an inline-C body never gets) is
+                 * owned by the frame a deserialize rebuilds, so the chain's
+                 * free releases the string.  A colored frame keeps the old
+                 * behaviour: its callee's `__cps` twin may park the argument in
+                 * a continuation a handler holds past the chain. */
+                int env_free = 0;
+                if (ekc == 1 && !colf) {
+                    uint32_t ei = env1 ? 0u : (fr->hole_left ? 1u : 0u);
+                    if (ei < 32 && fr->call_fn->nonretain_inferred &&
+                        ((fr->call_fn->nonretain_ptr_param_mask >> ei) & 1u))
+                        env_free = 1;
+                }
                 if (colf)
                     buf_printf(ce->helpers,
-                        "static SkReg %s_skreg%d_%u = { \"%s%s\", 0, %d, 0, 0, 0, %s_skcall%d_%u };\n",
+                        "static SkReg %s_skreg%d_%u = { \"%s%s\", 0, %d, 0, 0, 0, %s_skcall%d_%u, 0 };\n",
                         ce->fn_cn, id, i, cfn, side, ekc, ce->fn_cn, id, i);
                 else
                     buf_printf(ce->helpers,
-                        "static SkReg %s_skreg%d_%u = { \"%s%s\", %s_skcall%d_%u, %d, 0, 0, 0 };\n",
-                        ce->fn_cn, id, i, cfn, side, ce->fn_cn, id, i, ekc);
+                        "static SkReg %s_skreg%d_%u = { \"%s%s\", %s_skcall%d_%u, %d, 0, 0, 0, 0, %d };\n",
+                        ce->fn_cn, id, i, cfn, side, ce->fn_cn, id, i, ekc, env_free);
                 buf_printf(ce->helpers,
                     "static void %s_skreginit%d_%u(void) { __sk_register(&%s_skreg%d_%u); }\n",
                     ce->fn_cn, id, i, ce->fn_cn, id, i);

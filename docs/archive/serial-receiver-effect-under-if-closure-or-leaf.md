@@ -131,7 +131,7 @@ any `set!` or `while` that mentioned `k` (its default arm); it walks the
 stored value, and the loop's condition and body, now.  Both leaked the same
 on the commit before, with a pure callee.  Found and filed: a frame's `cstr` env rebuilt
 from bytes is never freed
-([serial-cont-deserialized-cstr-env-leaks](../reported/serial-cont-deserialized-cstr-env-leaks.md)).
+([serial-cont-deserialized-cstr-env-leaks](serial-cont-deserialized-cstr-env-leaks.md)).
 
 ## Shape 3: decided 2026-11-29
 

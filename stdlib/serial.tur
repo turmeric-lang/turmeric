@@ -670,8 +670,9 @@
 ;;; this resumes and frees in one step.  Only for a continuation that
 ;;; bytes->serial-cont returned: the one a serial-shift receiver is handed is
 ;;; the compiler's to free (serial-resume it), and freeing it here would free
-;;; it twice.  The strings a cstr-env frame was rebuilt with stay allocated,
-;;; since the resumed computation may have returned one of them.
+;;; it twice.  A cstr-env frame's rebuilt string is released with the
+;;; continuation when the frame's function only reads it; one whose function
+;;; may keep it or hand it back stays allocated.
 ;;;
 ;;; Parameters:
 ;;;   k -- a serial-cont from bytes->serial-cont
