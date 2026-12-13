@@ -7960,7 +7960,11 @@ void let_binding_push_scope_frees(EmitCtx *ctx, const Expr *e, uint32_t i,
         if (sum) emit_carrier_sum_free(ctx, &r, bn, b->type);
         else {
             g_vsp_free_glue = vsp_mut_set ? mut_glue : let_binding_vsp_glue(ctx, e, i, d);
+            /* (generic-sum-wide-struct-box-has-no-owner: the box
+             * let_binding_vsp_box_freeable counted) */
+            g_vsp_wide_box = !vsp_mut_set;
             emit_boxed_struct_payload_free(ctx, &r, bn, b->type);
+            g_vsp_wide_box = false;
             g_vsp_free_glue = false;
         }
         ctx->indent = save_indent;

@@ -7,13 +7,17 @@
 ;; local built in place, one a fresh call returns, two boxes in one value
 ;; `(Hold Pos)`, an `(Option Shape)` over a wide by-value sum (matched, and
 ;; read through unwrap and option-map), and the same locals in a performing
-;; function, under a multi-shot resume too.  Kept: a local stored in a
+;; function, under a multi-shot resume too, and a local in a self-tail-call
+;; loop, freed before each jump (a 24-byte struct's binder borrows the box,
+;; so the arguments are read out first).  Kept: a local stored in a
 ;; global, pushed into a global Vec, or captured by a lambda a global holds,
 ;; each read back after the heap is reused.
 ;; requires.leak-check holds it leak-clean.
 (defeffect Ask [] : int)
 (defstruct Pos [x : int y : int])
+(defstruct P3 [x : int y : int z : int])
 (defdata Hold [A] (Has Pos A) (Gone))
+(defdata H3 [A] (Has3 P3 A) (Gone3))
 (defdata Shape (Circle int) (Rect int int int))
 (def ^mut gh : (Hold int) (Gone))
 (def gv (:: (vec-new) (Vec (Hold int))))
@@ -54,6 +58,18 @@
         j (perform (Ask))]
     (match o (Some s) (+ (area s) j) (None) 0)))
 
+(defn tail-loop [n : int acc : int] : int
+  (if (= n 0)
+    acc
+    (let [h (Has (Pos n 2) 5)]
+      (match h (Has p v) (tail-loop (- n 1) (+ acc (. p y))) (Gone) 0))))
+(defn sum3 [p : P3] : int (+ (. p x) (. p y) (. p z)))
+(defn tail-borrow [n : int acc : int] : int
+  (if (= n 0)
+    acc
+    (let [h (Has3 (P3 n 2 3) 5)]
+      (match h (Has3 p v) (tail-borrow (- n 1) (+ acc (. p z) (sum3 p))) (Gone3) 0))))
+
 ;; kept
 (defn stash [k : int] : int
   (let [h (Has (Pos k 4) 5)] (do (set! gh h) (rd h))))
@@ -77,6 +93,8 @@
   (println (handle (perf-opt 1) (Ask [] k) (resume k 10)))                           ; 16
   (println (handle (perf-built 1) (Ask [] ^multishot k) (+ (resume k 1) (resume k 2)))) ; 21
   (println (handle (perf-opt 1) (Ask [] ^multishot k) (+ (resume k 1) (resume k 2))))   ; 15
+  (println (tail-loop 1000 0))        ; 2000
+  (println (tail-borrow 1000 0))      ; 500500 + 8000 = 508500
   (println (stash 6))                 ; 11
   (println (push 7))                  ; 12
   (println (capture 8))               ; 13

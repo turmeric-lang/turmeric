@@ -45,8 +45,11 @@ match-temporary free, `rc/of`) keep their own answers. The escape walk is the
 one `(Option Pt)` already uses, so a copy, a store, a return or a hand-off to
 a keeping callee keeps the box, as before. The same goes for a local a fresh
 call returns, a value with two boxes (`(Hold Pos)`), an `(Option Shape)`
-over a wide by-value sum, and those locals in a performing function, freed by
-the entry boundary's reap after every resume. Fixture
+over a wide by-value sum, those locals in a performing function, freed by
+the entry boundary's reap after every resume, and a local in a self-tail-call
+loop, freed before each jump. The loop's arguments are read first, which
+matters for a struct wider than 16 bytes, whose binder borrows the box.
+Fixture
 `generic-sum-wide-struct-box-freed` (leak-checked, both flag arms; 528 B in
 33 allocations before, 0 now).
 
