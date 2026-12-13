@@ -201,6 +201,41 @@ field is read again stays refused (fixtures
 `owned-closure-sum-field-from-call-taken` and
 `errors/owned-closure-sum-field-from-call-not-fresh`, both engines).
 
+A sum local of more than one closure whose tail `match` hands one binder
+out, `(let [o (T2 (fn ..) (fn ..))] (match o (T2 f g) g (T0) ..))`
+(`get-second`), frees the others since 2026-12-13. The caller freed `g`, but
+the local's drop stood down because a binder left, so `f` had no owner (24 B
+a call). The local now drops the live arm's closures except the field the
+match copied out (`sum_scp_match_handout`, `src/compiler/emit_expr.c`). That
+needs four things:
+
+- the init is a constructor over closures the drop may free;
+- the scrutinee is the only place the local is named;
+- no arm has a guard or binds the whole value;
+- every binder an arm does not hand out is only invoked there.
+
+A named function's box beside the lambda, `(R2 (fn ..) inc1)`, also no
+longer stops the caller from freeing what goes out (`fn_tail_arg_pure`,
+`src/compiler/elab_fns.c`). Fixtures
+`closure-sum-sibling-of-handed-out-binder-freed` (leak-checked, both flag
+arms; 1608 B in 67 allocations before) and
+`closure-sum-sibling-of-handed-out-binder-kept` (leak-checked; marked
+known-leak for what still leaks, below).
+
+The same `match` as the init of an outer `let`'s local, `(let [h (let [o
+(T2 (fn ..) (fn ..))] (match o (T2 f g) g (T0) ..))] (h 3))` (`get-local`),
+is freed by that local since 2026-12-13. `h` was no closure literal and no
+fresh call, so its `let` never freed it (24 B a call). The init is now asked
+the question `returns_fresh_closure` asks of a function body
+(`fn_tail_match_hands_out_payload`, exported as
+`elab_tail_match_hands_out_payload`), and `let_binding_env_freeable`
+(`src/compiler/emit_expr.c`) drops `h` through the closure header at scope
+exit when nothing takes it on: the arm that ran handed out the lambda the
+constructor made, which the sum local never drops, or a captureless lambda's
+static box, whose glue keeps it. The freed fixture gained `get-local`, a
+`T0` arm taken, and a second binding beside `h` (552 B in 23 allocations
+with the `get-second` change alone, 0 now, both flag arms).
+
 ## Root cause
 
 The caller frees what a call returns only when the callee is known to return
@@ -213,8 +248,22 @@ identity call is not a fresh source to the caller.
 
 ## Fix directions
 
-- A sum local carrying two closures that hands one out from a tail `match`,
-  `(let [o (T2 (fn ..) (fn ..))] (match o (T2 f g) g (T0) ..))` (`get-second`
-  in `closure-handed-out-of-match-on-fresh-local-kept`): the caller frees
-  `g`, and `f` has no owner (24 B a call). The local's drop could release
-  every payload closure but the binder the arm hands out.
+Fixture `closure-sum-sibling-of-handed-out-binder-kept` (known-leak) pins
+what is left of the `get-second` / `get-local` family, each still correct:
+
+- A function whose tail `match` does more than answer its binder (`(do
+  (println (f 1)) g)`, `(do (set! keep f) g)`), matches an alias of the
+  local, or runs a step that is not pure between the constructor and the
+  match (`get-after-call`, a `println`) is not stamped, so its caller never
+  frees what it returns. For the impure step, the stamp's worry is a
+  continuation resumed twice; a function that cannot suspend at all (no
+  `perform` reachable) has no such continuation, so the purity test could
+  stand down there.
+- An outer `let` local that hands the closure on -- to a second name, a
+  lambda's capture, the function's result -- or lives in a function that
+  performs. The CPS path's let release admits a lambda or a fresh call
+  (`cps_fresh_call_env_freeable`, `src/passes/cps_ir.c`), not this init;
+  its reap at the entry's exit could take it the same way. The result case
+  could stamp the function
+  when the local is its value, as `fn_tail_match_hands_out_payload` already
+  walks `let` bodies.

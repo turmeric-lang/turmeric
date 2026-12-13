@@ -1,0 +1,73 @@
+;; closure-sum-field-handed-out-leaks (`get-second`): a sum local of more than
+;; one closure whose `match` at the let's value tail hands one payload binder
+;; out.  The caller frees what goes out (the function is stamped
+;; fresh-closure-returning), but the local's drop stood down because a
+;; binder left, so every OTHER closure of the live arm had no owner -- 24 B a
+;; call each.  The local now drops the live arm's closures but the one the
+;; match copied out: the walk skips that field.  Covered: the second or the
+;; first of two, the middle of three beside an `int`, the live arm of a
+;; two-constructor sum beside a named function's box (an arm for the other
+;; constructor hands out a binder too, and never runs), and a pure step
+;; between the constructor and the match.  get-local*: the match is the init of an
+;; outer let's local rather than the function's result -- that local owns
+;; what went out and frees it after its last call, whichever arm ran (the
+;; other arm's captureless lambda is a static box its drop keeps).  The
+;; must-keep shapes are closure-sum-sibling-of-handed-out-binder-kept.
+;; requires.leak-check holds it leak-clean.
+(defdata Two (T2 (fn [int] int) (fn [int] int)) (T0))
+(defdata Three (T3 (fn [int] int) int (fn [int] int) (fn [int] int)) (Z3))
+(defdata LR (L2 (fn [int] int) (fn [int] int)) (R2 (fn [int] int) (fn [int] int)))
+(defn inc1 [x : int] : int (+ x 1))
+
+(defn get-second [k : int] : (fn [int] int)
+  (let [o (T2 (fn [x : int] : int (+ x k 30)) (fn [x : int] : int (+ x k 40)))]
+    (match o (T2 f g) g (T0) (fn [x : int] : int x))))
+(defn get-first [k : int] : (fn [int] int)
+  (let [o (T2 (fn [x : int] : int (* x k)) (fn [x : int] : int (- x k)))]
+    (match o (T2 f g) f (T0) (fn [x : int] : int x))))
+(defn get-mid [k : int] : (fn [int] int)
+  (let [o (T3 (fn [x : int] : int (+ x k)) (* k 2)
+              (fn [x : int] : int (+ x (* k 100)))
+              (fn [x : int] : int (+ x (* k 1000))))]
+    (match o (T3 a n b c) b (Z3) (fn [x : int] : int x))))
+(defn get-lr [k : int] : (fn [int] int)
+  (let [o (R2 (fn [x : int] : int (+ x k 7)) inc1)]
+    (match o (L2 f g) g (R2 p q) p)))
+(defn get-after-step [k : int] : (fn [int] int)
+  (let [o (T2 (fn [x : int] : int (+ x k 50)) (fn [x : int] : int (+ x k 60)))
+        z (* k 3)]
+    (match o (T2 f g) g (T0) (fn [x : int] : int (+ x z)))))
+
+(defn get-local [k : int] : int
+  (let [h (let [o (T2 (fn [x : int] : int (+ x k)) (fn [x : int] : int (* x k)))]
+            (match o (T2 f g) g (T0) (fn [x : int] : int x)))]
+    (h 3)))
+(defn get-local-other [k : int] : int
+  (let [h (let [o (T0)]
+            (match o (T2 f g) g (T0) (fn [x : int] : int (+ x 1000))))]
+    (h 3)))
+(defn get-local-first [k : int] : int
+  (let [h (let [o (T2 (fn [x : int] : int (+ x k 10)) (fn [x : int] : int (* x k)))]
+            (match o (T2 f g) f (T0) (fn [x : int] : int x)))
+        y (* k 2)]
+    (+ (h 3) y)))
+
+(defn spin [i : int acc : int] : int
+  (if (= i 0)
+    acc
+    (spin (- i 1)
+          (+ acc ((get-second i) 1) ((get-first i) 2) ((get-mid i) 3) ((get-lr i) 4)
+             (get-local i) (get-local-first i)))))
+
+(defn main [] : int
+  (println (spin 10 0))           ; sum of 68 + 110 i, i = 1..10 = 6730
+  (println ((get-second 8) 1))    ; 1 + 8 + 40   = 49
+  (println ((get-first 8) 2))     ; 2 * 8        = 16
+  (println ((get-mid 2) 3))       ; 3 + 200      = 203
+  (println ((get-lr 5) 4))        ; 4 + 5 + 7    = 16
+  (let [h (get-after-step 2)]
+    (println (h 1)))              ; 1 + 2 + 60   = 63
+  (println (get-local 4))         ; 3 * 4        = 12
+  (println (get-local-other 4))   ; 3 + 1000     = 1003
+  (println (get-local-first 4))   ; 3 + 4 + 10 + 8 = 25
+  0)

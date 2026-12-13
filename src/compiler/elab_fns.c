@@ -9916,6 +9916,18 @@ static bool fn_tail_arg_pure(const Expr *a) {
     while (p && p->kind == EX_ASCRIBE) p = p->as.ascribe_.inner;
     if (!p) return false;
     if (p->kind == EX_CLOSURE || rt_expr_is_pure(p)) return true;
+    /* (a named function or a captureless lambda boxed as a fn value, `(R2
+     * (fn ..) inc1)`: an allocation, nothing that can suspend) */
+    if (p->kind == EX_FN_TO_FAT && !p->as.fn_to_fat_.inner_is_fat) {
+        const Expr *in = p->as.fn_to_fat_.inner;
+        while (in && in->kind == EX_ASCRIBE) in = in->as.ascribe_.inner;
+        const Binding *ib = (in && in->kind == EX_VAR) ? in->as.var.binding : NULL;
+        const Binding *root = (ib && ib->source_binding) ? ib->source_binding : ib;
+        if (root && root->is_global && root->source_fn_def) return true;
+        if (in && in->kind == EX_CLOSURE && in->as.closure_.closure &&
+            in->as.closure_.closure->n_captures == 0)
+            return true;
+    }
     /* (a constructor of such: `(B (fn ..))`) */
     if (p->kind == EX_CALL && p->as.call_.ctor) {
         for (uint32_t i = 0; i < p->as.call_.n_args; i++)
@@ -10050,6 +10062,14 @@ static bool fn_tail_match_hands_out_payload(const Expr *body) {
             return false;
     }
     return true;
+}
+
+/* closure-sum-field-handed-out-leaks (`get-local`): the same question of a
+ * let-bound init, `(let [h (let [o (T2 ..)] (match o (T2 f g) g ..))] ..)`
+ * -- the let that binds `h` then owns what the init hands out
+ * (let_binding_env_freeable in emit_expr.c). */
+bool elab_tail_match_hands_out_payload(const Expr *x) {
+    return fn_tail_match_hands_out_payload(x);
 }
 
 /* fat-shim-arg-to-performing-callee-leaks: is there a real inline-C block in

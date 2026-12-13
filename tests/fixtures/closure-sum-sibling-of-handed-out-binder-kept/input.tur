@@ -1,0 +1,88 @@
+;; The must-keep side of closure-sum-sibling-of-handed-out-binder-freed: a
+;; sum local of two closures matched at the let's tail, where the local's
+;; drop must NOT release the closure beside the one handed out.  An arm
+;; answers a lambda over both binders, stores one binder and hands out the
+;; other, or calls one before handing out the other; the local is copied
+;; into a second name first.  Every closure stays callable, so a wrong
+;; release reads freed memory under the leak check.
+;; local-*: the match is the init of an outer let's local, which owns what
+;; went out only while it keeps it -- here it stores it, copies it to a
+;; second name, captures it in a lambda, returns it, or lives in a function
+;; that performs, and each of those must keep the closure callable.
+;; Still leaked (filed, what the known-leak marker is for): what the get-*
+;; functions hand their caller -- none is stamped as returning a fresh
+;; closure (an arm that does more than answer its binder, an aliased local,
+;; a step between the constructor and the match that is not pure), so the
+;; caller never frees the result -- and the closure local-alias,
+;; local-capture, local-return and local-perform hand on.  The sibling of
+;; each handed-out binder is freed.
+;; requires.leak-check with known-leak: what still leaks is filed.
+(defdata Two (T2 (fn [int] int) (fn [int] int)) (T0))
+(def ^mut keep : (fn [int] int) (fn [x : int] : int x))
+
+(defn get-wrap [k : int] : (fn [int] int)
+  (let [o (T2 (fn [x : int] : int (+ x k)) (fn [x : int] : int (* x k)))]
+    (match o (T2 f g) (fn [x : int] : int (f (g x))) (T0) (fn [x : int] : int x))))
+(defn get-stash [k : int] : (fn [int] int)
+  (let [o (T2 (fn [x : int] : int (+ x k 100)) (fn [x : int] : int (+ x k 200)))]
+    (match o (T2 f g) (do (set! keep f) g) (T0) (fn [x : int] : int x))))
+(defn get-call-first [k : int] : (fn [int] int)
+  (let [o (T2 (fn [x : int] : int (+ x k 300)) (fn [x : int] : int (+ x k 400)))]
+    (match o (T2 f g) (do (println (f 1)) g) (T0) (fn [x : int] : int x))))
+(defn get-alias [k : int] : (fn [int] int)
+  (let [o (T2 (fn [x : int] : int (+ x k 500)) (fn [x : int] : int (+ x k 600)))
+        p o]
+    (match p (T2 f g) g (T0) (fn [x : int] : int x))))
+(defn get-after-call [k : int] : (fn [int] int)
+  (let [o (T2 (fn [x : int] : int (+ x k 50)) (fn [x : int] : int (+ x k 60)))
+        z (do (println "side") 1)]
+    (match o (T2 f g) g (T0) (fn [x : int] : int x))))
+
+(def ^mut held : (fn [int] int) (fn [x : int] : int x))
+(defeffect Ask [] : int)
+
+(defn local-stash [k : int] : int
+  (let [h (let [o (T2 (fn [x : int] : int (+ x k 20)) (fn [x : int] : int (* x k)))]
+            (match o (T2 f g) f (T0) (fn [x : int] : int x)))]
+    (set! held h)
+    (held 1)))
+(defn local-alias [k : int] : int
+  (let [h (let [o (T2 (fn [x : int] : int (+ x k 30)) (fn [x : int] : int (* x k)))]
+            (match o (T2 f g) f (T0) (fn [x : int] : int x)))
+        h2 h]
+    (h2 1)))
+(defn local-capture [k : int] : int
+  (let [h (let [o (T2 (fn [x : int] : int (+ x k 40)) (fn [x : int] : int (* x k)))]
+            (match o (T2 f g) f (T0) (fn [x : int] : int x)))
+        w (fn [x : int] : int (+ (h x) 1))]
+    (w 1)))
+(defn local-return [k : int] : (fn [int] int)
+  (let [h (let [o (T2 (fn [x : int] : int (+ x k 50)) (fn [x : int] : int (* x k)))]
+            (match o (T2 f g) f (T0) (fn [x : int] : int x)))]
+    h))
+(defn local-perform [k : int] : int
+  (let [h (let [o (T2 (fn [x : int] : int (+ x k 60)) (fn [x : int] : int (* x k)))]
+            (match o (T2 f g) f (T0) (fn [x : int] : int x)))
+        n (perform (Ask))]
+    (h n)))
+
+(defn main [] : int
+  (let [a (get-wrap 3)
+        b (get-stash 4)
+        c (get-call-first 5)    ; prints 1 + 5 + 300 = 306
+        d (get-alias 6)]
+    (println (a 2))       ; (2 * 3) + 3       = 9
+    (println (b 1))       ; 1 + 4 + 200       = 205
+    (println (keep 1))    ; 1 + 4 + 100       = 105
+    (println (c 1))       ; 1 + 5 + 400       = 406
+    (println (d 1))       ; 1 + 6 + 600       = 607
+    (println (keep 2))    ; 106
+    (let [e (get-after-call 2)]
+      (println (e 1)))    ; side, 1 + 2 + 60  = 63
+    (println (local-stash 2))    ; 1 + 2 + 20  = 23
+    (println (held 2))           ; 2 + 2 + 20  = 24
+    (println (local-alias 2))    ; 1 + 2 + 30  = 33
+    (println (local-capture 2))  ; 1 + 2 + 40 + 1 = 44
+    (println ((local-return 2) 1))  ; 1 + 2 + 50 = 53
+    (println (handle (local-perform 2) (Ask [] k) (resume k 7)))  ; 7 + 2 + 60 = 69
+    0))

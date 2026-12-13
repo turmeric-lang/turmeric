@@ -5,8 +5,8 @@
 ;; the sum came in as a parameter, a call runs between the constructor and the
 ;; match (it could resume twice), or the binder escapes from a later binding.
 ;; Each closure stays callable; what nothing owns still leaks.  get-second
-;; hands out one of two closures, and the other has no owner yet.  Not
-;; leak-checked.  Flag-off: --enable=owned-containers refuses the stores
+;; hands out one of two closures; since 2026-12-13 the local frees the other
+;; (closure-sum-sibling-of-handed-out-binder-freed).  Not leak-checked.  Flag-off: --enable=owned-containers refuses the stores
 ;; (TUR-E0005).
 (defdata Box (B (fn [int] int)) (E))
 (defdata Two (T2 (fn [int] int) (fn [int] int)) (T0))

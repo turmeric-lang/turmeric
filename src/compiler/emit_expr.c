@@ -2515,7 +2515,14 @@ static bool merge_temp_fn_is_fat(EmitCtx *ctx, Type type) {
  * match result temp.  A result a spec binds to `nil` (`ok-val` at
  * `(Result nil E)`) c-names to `void`, which no variable can be; it rides the
  * int64 slot a nil payload already uses (adt_field_c_type). */
-static const char *match_temp_word_ctype(Type t) {
+static const char *match_temp_word_ctype(EmitCtx *ctx, Type t) {
+    /* match-of-captureless-lambdas-temp-declared-thin: a fn result every arm
+     * yields as the fat box -- `(match n 0 (fn [x] x) _ (fn [x] (+ x 1)))`,
+     * each captureless lambda boxed for the fn result -- is that box's
+     * `void *`, as emit_control_result_temp_decl spells the `if`'s.  The thin
+     * spelling made each arm's store an int-conversion (an error under
+     * GCC >= 14). */
+    if (merge_temp_fn_is_fat(ctx, t)) return "void *";
     const char *cn = type_c_name(t);
     return (cn && strcmp(cn, "void") == 0) ? "int64_t" : cn;
 }
@@ -3158,6 +3165,7 @@ static bool fn_join_leaves_fresh(const Expr *x, const Binding *b, int depth,
     }
 }
 
+bool elab_tail_match_hands_out_payload(const Expr *x);  /* elab_fns.c */
 static bool let_binding_env_freeable(const Expr *e, uint32_t idx) {
     const Expr *init = e->as.let_.bindings[idx].init;
     const Binding *b = e->as.let_.bindings[idx].binding;
@@ -3184,6 +3192,34 @@ static bool let_binding_env_freeable(const Expr *e, uint32_t idx) {
                   j->kind == EX_LET) &&
             e->kind == EX_LET && b->type.kind == TY_FN && b->type.as.fn.boxed &&
             fn_join_leaves_fresh(j, b, 0, &any_box) && any_box) {
+            if (closure_binding_escapes(e->as.let_.body, b)) return false;
+            for (uint32_t k = 0; k < e->as.let_.n; k++) {
+                if (k == idx) continue;
+                if (closure_binding_escapes(e->as.let_.bindings[k].init, b))
+                    return false;
+            }
+            return true;
+        }
+    }
+    /* closure-sum-field-handed-out-leaks (`get-local`): an init that builds a
+     * sum of lambdas in place and hands one payload out of its tail `match`,
+     *
+     *   (let [h (let [o (T2 (fn ..) (fn ..))] (match o (T2 f g) g (T0) (fn [x] x)))]
+     *     (h 3))
+     *
+     * yields a lambda the constructor made, which nothing but `h` holds: the
+     * sum local named only by the scrutinee drops the closures it did not hand
+     * out (sum_scp_match_handout) and never the one that went out.  The same
+     * test that lets a caller own a function's handed-out payload
+     * (fn_tail_match_hands_out_payload in elab_fns.c); every other arm yields
+     * a lambda of its own, a captureless one boxed static (its glue keeps it). */
+    {
+        const Expr *j = init;
+        while (j && j->kind == EX_ASCRIBE) j = j->as.ascribe_.inner;
+        if (j && (j->kind == EX_LET || j->kind == EX_DO) && e->kind == EX_LET &&
+            b->type.kind == TY_FN && !b->is_mut && !b->is_mut_cell &&
+            !b->owned_by_capture && !b->fnfield_moved_into &&
+            elab_tail_match_hands_out_payload(j)) {
             if (closure_binding_escapes(e->as.let_.body, b)) return false;
             for (uint32_t k = 0; k < e->as.let_.n; k++) {
                 if (k == idx) continue;
@@ -5395,6 +5431,25 @@ static bool sum_closure_payload_escapes_visit(const Expr *c, void *ud) {
 static bool sum_closure_payload_walk_fmt(EmitCtx *ctx, Buf *body, const char *name,
                                          Type t, bool emit, const char *drop_pre,
                                          const char *drop_post);
+/* closure-sum-field-handed-out-leaks (`get-second`): payload fields the walk
+ * leaves alone while it emits -- each a constructor's closure that a `match`
+ * handed out of the local being dropped (sum_scp_match_handout).  Set only
+ * around that one drop. */
+#define SCP_WALK_SKIP_MAX 8
+static struct { const char *ctor; uint32_t field; } g_scp_walk_skip[SCP_WALK_SKIP_MAX];
+static uint32_t g_scp_walk_n_skip;
+typedef struct {
+    uint32_t    n;
+    const char *ctor[SCP_WALK_SKIP_MAX];
+    uint32_t    field[SCP_WALK_SKIP_MAX];
+} ScpSkip;
+static bool scp_walk_skips(const CtorDef *c, uint32_t fi) {
+    for (uint32_t k = 0; k < g_scp_walk_n_skip; k++)
+        if (g_scp_walk_skip[k].field == fi && c->name && g_scp_walk_skip[k].ctor &&
+            strcmp(c->name, g_scp_walk_skip[k].ctor) == 0)
+            return true;
+    return false;
+}
 static bool sum_closure_payload_walk(EmitCtx *ctx, Buf *body, const char *name,
                                      Type t, bool emit) {
     return sum_closure_payload_walk_fmt(ctx, body, name, t, emit, "TUR_CLOSURE_DROP(", ");");
@@ -5438,6 +5493,7 @@ static bool sum_closure_payload_walk_fmt(EmitCtx *ctx, Buf *body, const char *na
             if (!is_fn) continue;
             any = true;
             if (!emit) return true;
+            if (scp_walk_skips(c, fi)) continue;
             if (!arm_open) {
                 indent_buf(body, ctx->indent);
                 buf_printf(body, "case %u:\n", ci);
@@ -6971,6 +7027,111 @@ static int let_binding_struct_scp_handout(EmitCtx *ctx, const Expr *e, uint32_t 
     return out >= 0 ? out : struct_scp_match_handout_field(e, i, b, mask);
 }
 
+/* closure-sum-field-handed-out-leaks (`get-second`): a sum local of more than
+ * one closure whose `match` at the let's value tail hands one payload binder
+ * out,
+ *
+ *   (let [o (T2 (fn ..) (fn ..))] (match o (T2 f g) g (T0) (fn [x] x)))
+ *
+ * The local's drop stood down (`g` leaves), and nothing else held `f`.  The
+ * match copies `g` out of the local, so the local may still drop every other
+ * closure of the live arm: the walk skips the handed-out field (the caller
+ * frees it when the function is stamped fresh-closure-returning,
+ * fn_tail_match_hands_out_payload in elab_fns.c, and it leaks otherwise --
+ * never a free of what went out).  Only when the init is a constructor over
+ * closures the drop may free (sum_tail_builds_fresh_closure), the local is
+ * named by the scrutinee alone, no arm has a guard or a whole-value binder,
+ * and every binder an arm does not hand out is only invoked there.  The
+ * direct emitter's drop only, as let_binding_struct_scp_handout. */
+uint32_t elab_binding_mention_count(const Expr *x, const Binding *b);  /* elab_owned.c */
+static bool sum_scp_match_handout(EmitCtx *ctx, const Expr *e, uint32_t i,
+                                  const LetBindDecl *d, ScpSkip *out) {
+    const Binding *b = e->as.let_.bindings[i].binding;
+    if (g_scp_reap_mode || !b || e->kind != EX_LET || !d->plain || !d->bind_c ||
+        strcmp(d->bind_c, "int64_t") == 0 || strchr(d->bind_c, '*') != NULL)
+        return false;
+    if (b->is_mut || b->is_mut_cell || b->is_global || b->is_param || b->owned_by_capture)
+        return false;
+    g_scp_ctx = ctx;
+    if (emit_scp_env_owned(ctx, b) || struct_scp_field_mask(ctx, b->type) ||
+        !sum_closure_payload_walk(ctx, NULL, NULL, b->type, false))
+        return false;
+    const Expr *init = e->as.let_.bindings[i].init;
+    while (init && init->kind == EX_ASCRIBE) init = init->as.ascribe_.inner;
+    if (!init || init->kind != EX_CALL || init->as.call_.fn_expr || !init->as.call_.ctor ||
+        !sum_tail_builds_fresh_closure(init, 0))
+        return false;
+    const CtorDef *ic = init->as.call_.ctor;
+    const Expr *tail = struct_scp_value_tail(e->as.let_.body);
+    if (!tail || tail->kind != EX_MATCH || tail->as.match_.n_arms == 0) return false;
+    const Expr *sc = tail->as.match_.scrutinee;
+    while (sc && sc->kind == EX_ASCRIBE) sc = sc->as.ascribe_.inner;
+    if (!sc || sc->kind != EX_VAR || sc->as.var.binding != b) return false;
+    if (elab_binding_mention_count(e->as.let_.body, b) != 1) return false;
+    for (uint32_t j = 0; j < e->as.let_.n; j++)
+        if (j != i && elab_binding_mention_count(e->as.let_.bindings[j].init, b) != 0)
+            return false;
+    uint32_t n_skip = 0;
+    const char *sk_ctor[SCP_WALK_SKIP_MAX];
+    uint32_t sk_field[SCP_WALK_SKIP_MAX];
+    for (uint32_t a = 0; a < tail->as.match_.n_arms; a++) {
+        const MatchArm *arm = &tail->as.match_.arms[a];
+        if (arm->guard || arm->pattern.is_var) return false;
+        const Expr *v = arm->body;
+        /* (a fat binder's FN_TO_FAT hands its word on unchanged) */
+        while (v && (v->kind == EX_ASCRIBE ||
+                     (v->kind == EX_FN_TO_FAT && v->as.fn_to_fat_.inner_is_fat)))
+            v = v->kind == EX_ASCRIBE ? v->as.ascribe_.inner : v->as.fn_to_fat_.inner;
+        int pi = -1;
+        if (v && v->kind == EX_VAR && arm->pattern.ctor && arm->pattern.bindings)
+            for (uint32_t q = 0; q < arm->pattern.n_bindings; q++)
+                if (arm->pattern.bindings[q] == v->as.var.binding) pi = (int)q;
+        for (uint32_t q = 0; q < arm->pattern.n_bindings; q++) {
+            const Binding *pb = arm->pattern.bindings ? arm->pattern.bindings[q] : NULL;
+            if (!pb || (int)q == pi) continue;
+            if (scp_binding_escapes(arm->body, pb)) return false;
+        }
+        /* (an arm for another constructor never runs on this value) */
+        if (pi < 0 || arm->pattern.ctor != ic) continue;
+        if (n_skip >= SCP_WALK_SKIP_MAX || !ic->name) return false;
+        sk_ctor[n_skip] = ic->name;
+        sk_field[n_skip] = (uint32_t)pi;
+        n_skip++;
+    }
+    if (n_skip == 0) return false;
+    /* (a live arm whose every closure went out leaves nothing to drop) */
+    bool any_drop = false;
+    for (uint32_t fi = 0; fi < init->as.call_.n_args && !any_drop; fi++) {
+        const Expr *ra = init->as.call_.args[fi];
+        const Expr *a = peel_sum_payload_arg(ra);
+        if (!a || (a->type.kind != TY_FN && ra->type.kind != TY_FN)) continue;
+        bool skipped = false;
+        for (uint32_t k = 0; k < n_skip; k++)
+            if (sk_field[k] == fi) skipped = true;
+        if (!skipped) any_drop = true;
+    }
+    if (!any_drop) return false;
+    if (out) {
+        for (uint32_t k = 0; k < n_skip; k++) {
+            out->ctor[k] = sk_ctor[k];
+            out->field[k] = sk_field[k];
+        }
+        out->n = n_skip;
+    }
+    return true;
+}
+/* ...and its drop: the live arm's closures but the ones handed out. */
+static void sum_scp_skip_drop_emit(EmitCtx *ctx, Buf *body, const char *name, Type t,
+                                   const ScpSkip *sk) {
+    for (uint32_t k = 0; k < sk->n; k++) {
+        g_scp_walk_skip[k].ctor = sk->ctor[k];
+        g_scp_walk_skip[k].field = sk->field[k];
+    }
+    g_scp_walk_n_skip = sk->n;
+    (void)sum_closure_payload_walk(ctx, body, name, t, true);
+    g_scp_walk_n_skip = 0;
+}
+
 /* The drop of each field in the mask: the field sum's tag-dispatched release
  * (`pre`/`post` around each closure, as sum_closure_payload_walk_fmt), and,
  * for a field kept behind its box, that box.  `reap`: the CPS entry-boundary
@@ -7669,7 +7830,8 @@ bool let_binding_may_need_scope_free(EmitCtx *ctx, const Expr *e, uint32_t i) {
                                                      e->as.let_.bindings[i].init),
                       true };
     if (d.bind_c && (let_binding_sum_closure_freeable(ctx, e, i, &d) ||
-                     let_binding_struct_scp_handout(ctx, e, i, &d) >= 0))
+                     let_binding_struct_scp_handout(ctx, e, i, &d) >= 0 ||
+                     sum_scp_match_handout(ctx, e, i, &d, NULL)))
         return true;
     const Expr *fin = e->as.let_.bindings[i].init;
     while (fin && fin->kind == EX_ASCRIBE) fin = fin->as.ascribe_.inner;
@@ -7698,6 +7860,7 @@ bool let_binding_scope_free_is_vsp_only(EmitCtx *ctx, const Expr *e, uint32_t i)
     if (!d.bind_c) return false;
     if (let_binding_sum_closure_freeable(ctx, e, i, &d) ||
         let_binding_struct_scp_handout(ctx, e, i, &d) >= 0 ||
+        sum_scp_match_handout(ctx, e, i, &d, NULL) ||
         let_binding_sum_box_freeable(ctx, e, i, &d))
         return false;
     return let_binding_vsp_box_freeable(ctx, e, i, &d);
@@ -7788,14 +7951,18 @@ void let_binding_push_scope_frees(EmitCtx *ctx, const Expr *e, uint32_t i,
         buf_free(&r);
     }
     int scp_out = -1;
+    ScpSkip scp_sk = { 0 };
     if (let_binding_sum_closure_freeable(ctx, e, i, d) ||
-        (scp_out = let_binding_struct_scp_handout(ctx, e, i, d)) >= 0) {
+        (scp_out = let_binding_struct_scp_handout(ctx, e, i, d)) >= 0 ||
+        sum_scp_match_handout(ctx, e, i, d, &scp_sk)) {
         Buf r; buf_init(&r);
         int save_indent = ctx->indent;
         ctx->indent = 0;
         if (scp_out >= 0)
             struct_scp_drop_walk(ctx, &r, bn, b->type, "TUR_CLOSURE_DROP(", ");", false,
                                  scp_out);
+        else if (scp_sk.n)
+            sum_scp_skip_drop_emit(ctx, &r, bn, b->type, &scp_sk);
         else {
             scp_drop_emit(ctx, &r, bn, b->type);
             let_binding_register_scp_set(b);
@@ -7916,6 +8083,7 @@ static char *emit_let_value(EmitCtx *ctx, Buf *body, const Expr *e) {
     char **scp_free_names = NULL;
     Type  *scp_free_types = NULL;
     int   *scp_free_out = NULL;     /* a handed-out field (struct_scp_handout_field), or -1 */
+    ScpSkip *scp_free_skip = NULL;  /* closures a tail `match` handed out (sum_scp_match_handout) */
     uint32_t n_scp_free = 0;
     uint32_t n_any_free = 0;
     uint32_t n_box_free = 0;
@@ -8119,18 +8287,23 @@ static char *emit_let_value(EmitCtx *ctx, Buf *body, const Expr *e) {
                 let_binding_register_vsp_handout(ctx, e, i, &d);
             }
             int scp_out = -1;
+            ScpSkip sk = { 0 };
             if (let_binding_sum_closure_freeable(ctx, e, i, &d) ||
-                (scp_out = let_binding_struct_scp_handout(ctx, e, i, &d)) >= 0) {
+                (scp_out = let_binding_struct_scp_handout(ctx, e, i, &d)) >= 0 ||
+                sum_scp_match_handout(ctx, e, i, &d, &sk)) {
                 scp_free_names = (char **)realloc(scp_free_names,
                     (n_scp_free + 1) * sizeof(char *));
                 scp_free_types = (Type *)realloc(scp_free_types,
                     (n_scp_free + 1) * sizeof(Type));
                 scp_free_out = (int *)realloc(scp_free_out, (n_scp_free + 1) * sizeof(int));
+                scp_free_skip = (ScpSkip *)realloc(scp_free_skip,
+                    (n_scp_free + 1) * sizeof(ScpSkip));
                 scp_free_names[n_scp_free] = name_for_binding(ctx, b);
                 scp_free_types[n_scp_free] = b->type;
                 scp_free_out[n_scp_free] = scp_out;
+                scp_free_skip[n_scp_free] = sk;
                 n_scp_free++;
-                if (scp_out < 0) let_binding_register_scp_set(b);
+                if (scp_out < 0 && !sk.n) let_binding_register_scp_set(b);
             }
         } else if (d.plain && let_binding_vsp_box_freeable(ctx, e, i, &d)) {
             /* match-arm-return-leaks-sum-payload-box: a body that `return`s
@@ -8164,9 +8337,12 @@ static char *emit_let_value(EmitCtx *ctx, Buf *body, const Expr *e) {
             scp_free_types = (Type *)realloc(scp_free_types,
                 (n_scp_free + 1) * sizeof(Type));
             scp_free_out = (int *)realloc(scp_free_out, (n_scp_free + 1) * sizeof(int));
+            scp_free_skip = (ScpSkip *)realloc(scp_free_skip,
+                (n_scp_free + 1) * sizeof(ScpSkip));
             scp_free_names[n_scp_free] = name_for_binding(ctx, b);
             scp_free_types[n_scp_free] = b->type;
             scp_free_out[n_scp_free] = -1;
+            scp_free_skip[n_scp_free].n = 0;
             n_scp_free++;
             let_binding_register_scp_set(b);
             Buf r; buf_init(&r);
@@ -8338,6 +8514,7 @@ static char *emit_let_value(EmitCtx *ctx, Buf *body, const Expr *e) {
         free(scp_free_names);
         free(scp_free_types);
         free(scp_free_out);
+        free(scp_free_skip);
         /* let-bound-lambda-env-leaks-on-early-return: the fall-through
          * path's env frees (the returning paths took the channel above). */
         for (uint32_t i = 0; i < n_env_free; i++) {
@@ -8463,6 +8640,9 @@ static char *emit_let_value(EmitCtx *ctx, Buf *body, const Expr *e) {
         if (scp_free_out[i] >= 0)
             struct_scp_drop_walk(ctx, body, scp_free_names[i], scp_free_types[i],
                                  "TUR_CLOSURE_DROP(", ");", false, scp_free_out[i]);
+        else if (scp_free_skip[i].n)
+            sum_scp_skip_drop_emit(ctx, body, scp_free_names[i], scp_free_types[i],
+                                   &scp_free_skip[i]);
         else
             scp_drop_emit(ctx, body, scp_free_names[i], scp_free_types[i]);
         free(scp_free_names[i]);
@@ -8470,6 +8650,7 @@ static char *emit_let_value(EmitCtx *ctx, Buf *body, const Expr *e) {
     free(scp_free_names);
     free(scp_free_types);
     free(scp_free_out);
+    free(scp_free_skip);
 
     /* any-struct-box-leak-per-widen: release the payload box of each
      * non-escaping `any` local now that the body -- its last use -- is emitted. */
@@ -26935,8 +27116,8 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                             _lrt.kind == TY_ANY || _lrt.kind == TY_UNION)
                             buf_printf(body, "%s %s = {0};\n", type_c_name(_lrt), tmp);
                         else
-                            buf_printf(body, "%s %s = 0;\n", match_temp_word_ctype(_lrt), tmp);
-                        emit_localvar_record_ctype(tmp, match_temp_word_ctype(_lrt));
+                            buf_printf(body, "%s %s = 0;\n", match_temp_word_ctype(ctx, _lrt), tmp);
+                        emit_localvar_record_ctype(tmp, match_temp_word_ctype(ctx, _lrt));
                     }
                     char *scrut_val = emit_value(ctx, body, e->as.match_.scrutinee);
                     TypeKind _sk = e->as.match_.scrutinee->type.kind;
@@ -27191,10 +27372,10 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                     res_ty.kind == TY_ANY || res_ty.kind == TY_UNION)
                     buf_printf(body, "%s %s = {0};\n", type_c_name(res_ty), tmp);
                 else
-                    buf_printf(body, "%s %s = 0;\n", match_temp_word_ctype(res_ty), tmp);
+                    buf_printf(body, "%s %s = 0;\n", match_temp_word_ctype(ctx, res_ty), tmp);
                 /* Record the declared type: the arm assignments ask it
                  * (emit_merge_assign_bridged). */
-                emit_localvar_record_ctype(tmp, match_temp_word_ctype(res_ty));
+                emit_localvar_record_ctype(tmp, match_temp_word_ctype(ctx, res_ty));
             }
 
             /* Emit scrutinee */
@@ -27712,7 +27893,8 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                                  * that spelling, so an arm handing it to the
                                  * match's `void *` merge temp is cast
                                  * (emit_merge_assign_bridged). */
-                                if (fb_eff.kind == TY_FN && strcmp(ctype, "int64_t") == 0)
+                                if (emit_resolve_type(ctx, fb_eff).kind == TY_FN &&
+                                    strcmp(ctype, "int64_t") == 0)
                                     emit_localvar_record_ctype(bname, ctype);
                             }
                             free(bname);
@@ -28206,7 +28388,8 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                                            ctype, bname, BINDER_CAST(ctype), mp);
                                 /* (match-closure-binder-into-pointer-temp; see
                                  * the if-chain twin) */
-                                if (fb->type.kind == TY_FN && strcmp(ctype, "int64_t") == 0)
+                                if (emit_resolve_type(ctx, fb->type).kind == TY_FN &&
+                                    strcmp(ctype, "int64_t") == 0)
                                     emit_localvar_record_ctype(bname, ctype);
                             }
                             free(bname);

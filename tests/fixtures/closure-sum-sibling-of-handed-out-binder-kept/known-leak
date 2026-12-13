@@ -1,0 +1,2 @@
+docs/reported/closure-sum-field-handed-out-leaks.md
+The closure each get-* function hands its unstamped caller, and the one each local-* hands on (alias, capture, return, a performing body), is never freed.
