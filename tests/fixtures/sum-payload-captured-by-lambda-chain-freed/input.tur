@@ -6,7 +6,9 @@
 ;; the box.  The capture is now followed: a later lambda of the `let` that only
 ;; calls `f`, and is itself only called (or captured the same way, h), keeps
 ;; nothing past the scope.  c-perf's g calls a performing function, so the
-;; CPS reap frees the box after every resume, multi-shot too.  c-kept stores
+;; CPS reap frees the box after every resume, multi-shot too.  c-perf-direct's
+;; g performs itself, which read as possible inline C until 2026-12-13 and
+;; left the box to leak (16 B a call).  c-kept stores
 ;; g in a global, so the box stays live and the global still reads it.
 ;; requires.leak-check holds it leak-clean.
 (defeffect Ask [] : int)
@@ -32,6 +34,11 @@
         f (fn [] : int (match o (Some p) (.x p) (None) -1))
         g (fn [] : int (+ (asky) (f)))]
     (g)))
+(defn c-perf-direct [k : int] : int
+  (let [o (mko k)
+        f (fn [] : int (match o (Some p) (.x p) (None) -1))
+        g (fn [] : int (+ (perform (Ask)) (f)))]
+    (g)))
 (defn c-kept [k : int] : int
   (let [o (mko k)
         f (fn [] : int (match o (Some p) (.x p) (None) -1))
@@ -46,6 +53,8 @@
   (println (sum-to c2 0 0))
   (println (handle (c-perf 5) (Ask [] k) (resume k 7)))
   (println (handle (c-perf 6) (Ask [] ^multishot k) (+ (resume k 1) (resume k 2))))
+  (println (handle (c-perf-direct 5) (Ask [] k) (resume k 7)))
+  (println (handle (c-perf-direct 6) (Ask [] ^multishot k) (+ (resume k 1) (resume k 2))))
   (println (c-kept 4))
   (println (kept))
   0)

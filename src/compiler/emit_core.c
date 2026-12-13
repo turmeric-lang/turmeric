@@ -5662,7 +5662,13 @@ static bool bc_lambda_confined_in_let(const Expr *let, uint32_t j, int depth) {
         if (!cl || !cl->fn || !cl->fn->body || !bc_closure_captures_b(cl, lb))
             return false;
         if (cl->is_shift_receiver || cl->is_effect_payload) return false;
-        if (expr_subtree_has_inline_c(cl->fn->body)) return false;
+        /* (the entry boundary's reap waits for every resume, so for it a
+         * `perform` in the capturing lambda is emitter code, not inline C
+         * that could keep the lambda it captured -- `g (fn [] (+ (perform
+         * (Ask)) (f)))`, let-bound-sum-payload-captured-by-lambda-leaks (2)) */
+        if (g_esc_perform_ok ? expr_subtree_has_inline_c_cps(cl->fn->body)
+                             : expr_subtree_has_inline_c(cl->fn->body))
+            return false;
         if (closure_binding_escapes(cl->fn->body, lb)) return false;
         if (!bc_lambda_confined_in_let(let, k, depth + 1)) return false;
     }

@@ -108,26 +108,33 @@ all: it is evicted on HEAD too. Fixtures
 `cps-lambda-arg-to-performing-callee-freed` (leak-checked, both flag arms;
 1512 B in 63 allocations before) and `cps-lambda-arg-to-performing-callee-kept`.
 
+## Fixed 2026-12-13: a capturing lambda whose body performs
+
+`(let [o .. f (fn [] .. o ..) g (fn [] (+ (perform (Ask)) (f)))] (g))` leaked
+the box, 16 B a call, though the same `g` calling a performing function was
+freed. The chain walk (`bc_lambda_confined_in_let`, `src/compiler/emit_core.c`)
+refuses a capturing lambda whose body may hide inline C, and the conservative
+check (`expr_subtree_has_inline_c`) reads a `perform` as possible inline C.
+Under the reaped walk a `perform` is already no escape, so the walk now asks
+the CPS form of that check (`expr_subtree_has_inline_c_cps`), as the
+performing-callee masks do. `sum-payload-captured-by-lambda-chain-freed`
+gained `c-perf-direct`, one-shot and `^multishot` (leak-checked, both flag
+arms; 32 B in 2 allocations before, 0 now).
+
+The one-lambda form, a lambda that captures `o` and performs, does not
+compile on the CPS backend at all ("this effect operation has no lowering
+here"): a generic sum capture is refused
+([cps-performing-lambda-capturing-generic-sum-refused](cps-performing-lambda-capturing-generic-sum-refused.md)).
+
 ## Still leaking
 
 1. A lambda whose result is the box, `(fn [] : (Option Pt) o)`, called in the
    scope and matched there. Its result is an alias of the box, and the walk
    refuses a pointer result outright rather than following where the call's
    value goes.
-2. A lambda captured by another lambda whose body performs directly,
-   `(let [o .. f (fn [] .. o ..) g (fn [] (+ (perform (Ask)) (f)))] (g))`.
-   Since 2026-12-13 a lambda captured by another lambda of the same `let` is
-   followed (below), but this one still leaks 16 B a call. The one-lambda
-   form, a lambda that captures `o` and performs, does not compile on the CPS
-   backend at all ("this effect operation has no lowering here"): a generic
-   sum capture is refused
-   ([cps-performing-lambda-capturing-generic-sum-refused](cps-performing-lambda-capturing-generic-sum-refused.md)).
 
 ## Fix directions
 
 - (1) Track the call's result as an alias, as `resalias_param_mask` does for a
   callee that hands its argument back. The box is then confined when every
   such call's value is.
-- (2) For a capturing lambda whose body performs: find which check refuses
-  it on the CPS path (the reaped walk should accept it, as it does when the
-  perform is a call away).
