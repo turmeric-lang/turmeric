@@ -24,13 +24,15 @@
         f (fn [] : int (match o (Some p) (+ (.x p) (.y p)) (None) -1))]
     (call0 f)))
 
-;; kept: the lambda is stored in a global and called after the let
+;; kept: the lambda is stored in a global and called after the let (it is
+;; called first: under owned-containers the store moves it)
 (def ^mut gf : (fn [] int) (fn [] : int 0))
 (defn cap-stored [k : int] : int
   (let [o (mko k)
-        f (fn [] : int (match o (Some p) (.x p) (None) -1))]
+        f (fn [] : int (match o (Some p) (.x p) (None) -1))
+        r (f)]
     (set! gf f)
-    (f)))
+    r))
 
 ;; a performing function: the local bound before the perform
 (defn cap-cps [k : int] : int
