@@ -9947,7 +9947,12 @@ static bool fn_tail_arg_pure(const Expr *a) {
  * C function; inline C (`#lang r7rs`'s call/cc is a prelude function whose C
  * re-enters by copying the stack); and a call of a function whose body may,
  * followed by name, each function once, sixteen at most. */
-typedef struct { const Binding *seen[16]; int n; } FnTailSuspUd;
+typedef struct {
+    const Binding *seen[16]; int n;
+    /* (get-call-first: the live arm's binders, each bound to a lambda its
+     * constructor wrote, so a call of one asks that lambda's body) */
+    const Binding *const *lam_b; const Expr *const *lam; uint32_t n_lam;
+} FnTailSuspUd;
 static bool fn_tail_fn_may_suspend(const Binding *fb, FnTailSuspUd *u);
 static bool fn_tail_args_carry_fn(Expr *const *args, uint32_t n) {
     for (uint32_t i = 0; i < n; i++)
@@ -9975,6 +9980,19 @@ static bool fn_tail_susp_visit(const Expr *x, void *ud) {
         if (fn_tail_args_carry_fn(x->as.builtin.args, x->as.builtin.n)) return true;
         break;
     case EX_CALL: {
+        {
+            const Expr *fe = x->as.call_.fn_expr;
+            while (fe && fe->kind == EX_ASCRIBE) fe = fe->as.ascribe_.inner;
+            const Binding *cb = (fe && fe->kind == EX_VAR) ? fe->as.var.binding
+                              : !fe ? x->as.call_.fn_binding : NULL;
+            for (uint32_t i = 0; cb && i < u->n_lam; i++) {
+                if (u->lam_b[i] != cb) continue;
+                if (fn_tail_susp_visit(u->lam[i], ud)) return true;
+                for (uint32_t a = 0; a < x->as.call_.n_args; a++)
+                    if (fn_tail_susp_visit(x->as.call_.args[a], ud)) return true;
+                return false;
+            }
+        }
         if (x->as.call_.fn_expr) return true;
         if (x->as.call_.ctor) break;
         const Binding *fb = x->as.call_.fn_binding;
@@ -9983,6 +10001,10 @@ static bool fn_tail_susp_visit(const Expr *x, void *ud) {
             if (fn_tail_args_carry_fn(x->as.call_.args, x->as.call_.n_args)) return true;
             break;
         }
+        /* (the owned-containers bookkeeping the elaborator wraps a `set!` in
+         * -- `tur-owned-place-replace` and kin: inline C that frees or parks
+         * the word it is handed and never calls it; only its arguments ask) */
+        if (fb && fb->name && strncmp(fb->name->name, "tur-owned-", 10) == 0) break;
         if (fn_tail_fn_may_suspend(fb, u)) return true;
         break;
     }
@@ -10014,6 +10036,15 @@ static bool fn_tail_step_ok(const Expr *x) {
 }
 static bool fn_tail_stmt_ok(const Expr *x) {
     return rt_expr_is_pure(x) || !fn_tail_may_suspend(x);
+}
+/* ...one in a match arm, whose binders' lambdas are known */
+static bool fn_tail_arm_stmt_ok(const Expr *x, const Binding *const *lam_b,
+                                const Expr *const *lam, uint32_t n_lam) {
+    if (rt_expr_is_pure(x)) return true;
+    FnTailSuspUd u;
+    memset(&u, 0, sizeof u);
+    u.lam_b = lam_b; u.lam = lam; u.n_lam = n_lam;
+    return !fn_tail_susp_visit(x, &u);
 }
 
 /* (local-return: is everything the path evaluates after binding `j` of the
@@ -10145,11 +10176,54 @@ static bool fn_tail_match_hands_out_payload_d(const Expr *body, int depth) {
         const MatchArm *arm = &x->as.match_.arms[a];
         if (arm->guard) return false;
         const Expr *v = arm->body;
-        /* (a fat binder's FN_TO_FAT hands its word on unchanged) */
+        /* (a fat binder's FN_TO_FAT hands its word on unchanged; get-call-first:
+         * an arm may run statements before its value, checked below) */
+        const Expr *stmts[8];
+        uint32_t n_stmts = 0;
         while (v && (v->kind == EX_ASCRIBE ||
-                     (v->kind == EX_FN_TO_FAT && v->as.fn_to_fat_.inner_is_fat)))
-            v = v->kind == EX_ASCRIBE ? v->as.ascribe_.inner : v->as.fn_to_fat_.inner;
+                     (v->kind == EX_FN_TO_FAT && v->as.fn_to_fat_.inner_is_fat) ||
+                     (v->kind == EX_DO && v->as.do_.n > 0))) {
+            if (v->kind == EX_DO) {
+                if (n_stmts >= 8) return false;
+                stmts[n_stmts++] = v;
+                v = v->as.do_.items[v->as.do_.n - 1];
+            } else {
+                v = v->kind == EX_ASCRIBE ? v->as.ascribe_.inner : v->as.fn_to_fat_.inner;
+            }
+        }
         if (!v) return false;
+        /* The statements run after the constructor made the lambda: none may
+         * suspend (fn_tail_may_suspend) or keep the binder the arm answers --
+         * calling it is fine, storing it is not.  Another binder they keep is
+         * the sum local's business (its drop asks the same of each).  A call
+         * of a binder asks the lambda the constructor bound it to.  (An arm
+         * for another constructor never runs.) */
+        bool live = !arm->pattern.ctor || arm->pattern.ctor == sumv->as.call_.ctor;
+        const Binding *lam_b[16];
+        const Expr *lam[16];
+        uint32_t n_lam = 0;
+        if (live && arm->pattern.ctor && arm->pattern.bindings)
+            for (uint32_t q = 0; q < arm->pattern.n_bindings && q < sumv->as.call_.n_args &&
+                                 n_lam < 16; q++) {
+                const Expr *la = sumv->as.call_.args[q];
+                while (la && la->kind == EX_ASCRIBE) la = la->as.ascribe_.inner;
+                if (!arm->pattern.bindings[q] || !la || la->kind != EX_CLOSURE ||
+                    !la->as.closure_.closure || !la->as.closure_.closure->fn ||
+                    !la->as.closure_.closure->fn->body)
+                    continue;
+                lam_b[n_lam] = arm->pattern.bindings[q];
+                lam[n_lam++] = la->as.closure_.closure->fn->body;
+            }
+        for (uint32_t d = 0; live && d < n_stmts; d++) {
+            const Expr *D = stmts[d];
+            for (uint32_t q = 0; q + 1 < D->as.do_.n; q++) {
+                const Expr *st = D->as.do_.items[q];
+                if (!fn_tail_arm_stmt_ok(st, lam_b, lam, n_lam)) return false;
+                if (v->kind == EX_VAR && v->as.var.binding &&
+                    closure_binding_escapes(st, v->as.var.binding))
+                    return false;
+            }
+        }
         if (v->kind == EX_FN_TO_FAT) {
             /* A bare function or a captureless lambda, boxed as a static
              * box whose glue keeps it (fn_join_fresh_leaves). */

@@ -5,7 +5,9 @@
 ;; the sum came in as a parameter, or the binder escapes from a later binding.
 ;; get-after-call runs a call between the constructor and the match; since
 ;; 2026-12-13 a step that cannot suspend no longer stops the stamp, so the
-;; caller frees what it hands out.
+;; caller frees what it hands out.  get-stash-sum stores the binder it hands
+;; out from a sum local: a statement before the binder keeps the stamp only
+;; when it keeps nothing of it.
 ;; Each closure stays callable; what nothing owns still leaks.  get-second
 ;; hands out one of two closures; since 2026-12-13 the local frees the other
 ;; (closure-sum-sibling-of-handed-out-binder-freed).  Not leak-checked.  Flag-off: --enable=owned-containers refuses the stores
@@ -37,6 +39,9 @@
   (let [o (B (fn [x : int] : int (+ x k 500)))
         p (match o (B h) h (E) (fn [x : int] : int x))]
     (do (set! keep p) p)))
+(defn get-stash-sum [k : int] : (fn [int] int)
+  (let [o (T2 (fn [x : int] : int (+ x k 700)) (fn [x : int] : int (+ x k 800)))]
+    (match o (T2 f g) (do (set! keep g) g) (T0) (fn [x : int] : int x))))
 (defn get-second [k : int] : (fn [int] int)
   (let [o (T2 (fn [x : int] : int (+ x k 30)) (fn [x : int] : int (+ x k 40)))]
     (match o (T2 f g) g (T0) (fn [x : int] : int x))))
@@ -58,4 +63,7 @@
     (println (g 1))
     (println (keep 2))
     (println (s 1))
+    (let [t (get-stash-sum 9)]
+      (println (t 1))
+      (println (keep 2)))
     0))

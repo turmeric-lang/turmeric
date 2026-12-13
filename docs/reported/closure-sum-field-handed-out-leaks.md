@@ -261,6 +261,20 @@ callee whose body may, followed by name. A step that can suspend has no
 fixture: a capturing lambda in a body that performs evicts the function
 from the CPS backend today, so the shape does not compile.
 
+Since 2026-12-13 an arm may also run statements before the binder it
+answers: `(do (println (f 1)) g)` (`get-call-first`), `(do (println (g 0))
+g)` (`get-call-self`), `(match (.b w) (B h) (do (println "fld") h) ..)`
+(`get-fld-print`), and `(do (set! keep f) g)`, the kept fixture's
+`get-stash`, which leaked what it returned. Each statement must be unable to
+suspend, by the same walk, which reads a call of a binder as a call of the
+lambda the constructor put there, and must not let the binder it hands out
+escape (`fn_tail_arm_stmt_ok`, `src/compiler/elab_fns.c`). The sum local's
+sibling drop looks through the `do` to the binder (`sum_scp_match_handout`),
+and its escape test over the whole arm keeps a sibling the arm stores. Under
+`--enable=owned-containers` a `set!` in the arm is wrapped in
+`tur-owned-place-replace`, which the walk lets by: the owned bookkeeping
+frees or parks the word it is handed and never calls it.
+
 ## Root cause
 
 The caller frees what a call returns only when the callee is known to return
@@ -276,11 +290,15 @@ identity call is not a fresh source to the caller.
 Fixture `closure-sum-sibling-of-handed-out-binder-kept` (known-leak) pins
 what is left of the `get-second` / `get-local` family, each still correct:
 
-- A function whose tail `match` does more than answer its binder (`(do
-  (println (f 1)) g)`, `(do (set! keep f) g)`) or matches an alias of the
-  local is not stamped, so its caller never frees what it returns. An arm
-  whose statements before the binder cannot suspend and do not name it could
-  be admitted the way the steps before the match are.
+- A function whose tail `match` arm answers a lambda over its binders
+  (`get-wrap`) or matches an alias of the local (`get-alias`) is not
+  stamped, so its caller never frees what it returns.
+- A self-tail loop's call of a stamped function whose body calls a closure
+  value, `((mk i inc) 1)`, is not delegated whole: it lowers to a cps->direct
+  tail call into a local join whose parameter is the binder, and nothing
+  reaps the fresh closure there (`cps_bind_let_init`, `src/passes/cps_ir.c`);
+  letraw's `reap_env` does for a delegated call. The freed fixture calls its
+  arm-statement shapes from `main` for that reason.
 - An outer `let` local that hands the closure on -- to a second name or a
   lambda's capture -- or lives in a function that performs. The CPS path's
   let release admits a lambda or a fresh call (`cps_fresh_call_env_freeable`,

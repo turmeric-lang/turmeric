@@ -7078,10 +7078,15 @@ static bool sum_scp_match_handout(EmitCtx *ctx, const Expr *e, uint32_t i,
         const MatchArm *arm = &tail->as.match_.arms[a];
         if (arm->guard || arm->pattern.is_var) return false;
         const Expr *v = arm->body;
-        /* (a fat binder's FN_TO_FAT hands its word on unchanged) */
+        /* (a fat binder's FN_TO_FAT hands its word on unchanged; an arm that
+         * runs statements first answers its last item, get-call-first -- the
+         * escape test below asks the whole arm about every other binder) */
         while (v && (v->kind == EX_ASCRIBE ||
-                     (v->kind == EX_FN_TO_FAT && v->as.fn_to_fat_.inner_is_fat)))
-            v = v->kind == EX_ASCRIBE ? v->as.ascribe_.inner : v->as.fn_to_fat_.inner;
+                     (v->kind == EX_FN_TO_FAT && v->as.fn_to_fat_.inner_is_fat) ||
+                     (v->kind == EX_DO && v->as.do_.n > 0)))
+            v = v->kind == EX_ASCRIBE ? v->as.ascribe_.inner
+              : v->kind == EX_DO      ? v->as.do_.items[v->as.do_.n - 1]
+                                      : v->as.fn_to_fat_.inner;
         int pi = -1;
         if (v && v->kind == EX_VAR && arm->pattern.ctor && arm->pattern.bindings)
             for (uint32_t q = 0; q < arm->pattern.n_bindings; q++)

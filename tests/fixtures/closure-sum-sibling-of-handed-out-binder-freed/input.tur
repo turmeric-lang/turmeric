@@ -10,7 +10,13 @@
 ;; constructor hands out a binder too, and never runs), and steps between
 ;; the constructor and the match that cannot suspend -- pure (get-after-step)
 ;; or not (get-after-call prints, get-after-note calls a function that
-;; prints, get-noisy-arg builds the other field in a `do` that prints).  get-local*: the match is the init of an
+;; prints, get-noisy-arg builds the other field in a `do` that prints).
+;; An arm may run statements before its binder when they cannot suspend and
+;; keep nothing of it: get-call-first calls the other binder, get-call-self
+;; the one it hands out, get-fld-print prints over a struct's field.  (These
+;; are called from `main`: a self-tail loop's call head goes through the CPS
+;; path, which does not yet free a callee's fresh result whose body calls a
+;; closure.)  get-local*: the match is the init of an
 ;; outer let's local rather than the function's result -- that local owns
 ;; what went out and frees it after its last call, whichever arm ran (the
 ;; other arm's captureless lambda is a static box its drop keeps).
@@ -22,6 +28,8 @@
 (defdata Two (T2 (fn [int] int) (fn [int] int)) (T0))
 (defdata Three (T3 (fn [int] int) int (fn [int] int) (fn [int] int)) (Z3))
 (defdata LR (L2 (fn [int] int) (fn [int] int)) (R2 (fn [int] int) (fn [int] int)))
+(defdata Box (B (fn [int] int)) (E))
+(defstruct V [b : Box n : int])
 (defn inc1 [x : int] : int (+ x 1))
 
 (defn get-second [k : int] : (fn [int] int)
@@ -50,6 +58,15 @@
 (defn get-noisy-arg [k : int] : (fn [int] int)
   (let [o (T2 (fn [x : int] : int (+ x k 35)) (do (println "arg") inc1))]
     (match o (T2 f g) f (T0) (fn [x : int] : int x))))
+(defn get-call-first [k : int] : (fn [int] int)
+  (let [o (T2 (fn [x : int] : int (+ x k 300)) (fn [x : int] : int (+ x k 400)))]
+    (match o (T2 f g) (do (println (f 1)) g) (T0) (fn [x : int] : int x))))
+(defn get-call-self [k : int] : (fn [int] int)
+  (let [o (T2 (fn [x : int] : int (+ x k 50)) (fn [x : int] : int (+ x k 60)))]
+    (match o (T2 f g) (do (println (g 0)) g) (T0) (fn [x : int] : int x))))
+(defn get-fld-print [k : int] : (fn [int] int)
+  (let [w (V (B (fn [x : int] : int (+ x k))) 3)]
+    (match (.b w) (B h) (do (println "fld") h) (E) (fn [x : int] : int x))))
 (defn get-after-step [k : int] : (fn [int] int)
   (let [o (T2 (fn [x : int] : int (+ x k 50)) (fn [x : int] : int (+ x k 60)))
         z (* k 3)]
@@ -102,4 +119,7 @@
   (println ((get-after-note 2) 1))       ; note, 1 + 2 + 20 = 23
   (println ((get-noisy-arg 2) 1))        ; arg, 1 + 2 + 35 = 38
   (println ((get-local-return-after 2) 1))  ; after, 1 + 2 + 80 = 83
+  (println ((get-call-first 2) 1))   ; 1 + 2 + 300 = 303, then 1 + 2 + 400 = 403
+  (println ((get-call-self 2) 1))    ; 0 + 2 + 60 = 62, then 63
+  (println ((get-fld-print 2) 1))    ; fld, 3
   0)
