@@ -1,0 +1,21 @@
+;; cps-closure-sum-across-signature-leaks: the entry-boundary reap of a sum of
+;; closures handed to a performing callee (cps-closure-sum-across-signature-
+;; freed) asks whether the callee keeps it.  stash stores its parameter in a
+;; global, so the closure must outlive the call: the reap leaves it alone and
+;; call-kept still calls it after the handler has returned.
+;; (--enable=owned-containers refuses the store itself: TUR-E0719.)
+(defeffect Ask [] : int)
+(defdata Box (B (fn [int] int)) (E))
+
+(def ^mut kept (E))
+(defn stash [o : Box] : int
+  (let [j (perform (Ask))]
+    (do (set! kept o) j)))
+(defn call-kept [] : int (match kept (B h) (h 100) (E) -2))
+
+(defn run6 [k : int] : int (stash (B (fn [x : int] : int (+ x k)))))
+
+(defn main [] : int
+  (println (handle (run6 7) (Ask [] k) (resume k 5)))
+  (println (call-kept))
+  0)
