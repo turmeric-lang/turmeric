@@ -1879,6 +1879,12 @@ struct FnDef {
      * 2 every value the function returns is a sum it builds right there over
      * fresh closure literals (fn_returns_fresh_sum_closure), 3 not. */
     uint8_t        sumcl_fresh;
+    /* cps-closure-sum-across-signature-leaks: the same three answers for the
+     * CPS emitter's entry-boundary reap (g_scp_reap_mode), which takes a body
+     * that performs or may suspend: the reap waits for every resume. */
+    uint32_t       sumcl_known_cps;
+    uint32_t       sumcl_nonretain_cps;
+    uint8_t        sumcl_fresh_cps;
     /* closure-sum-field-handed-out-leaks: per struct field (bit fi), whether
      * every value the function returns is a struct whose field fi is a
      * closure sum built fresh for it alone (fn_returns_fresh_struct_field in

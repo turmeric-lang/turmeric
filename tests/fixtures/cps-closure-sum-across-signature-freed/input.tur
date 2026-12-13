@@ -1,0 +1,59 @@
+;; cps-closure-sum-across-signature-leaks: a sum of closures that crosses a
+;; performing function's signature had no owner on the CPS path.
+;;   run1  (match (mkp k) ..)          -- the callee's result, matched in the
+;;                                        join it is delivered to
+;;   run2  (use (B (fn ..)))           -- a fresh constructor handed to a
+;;                                        performing callee that only calls it
+;;   run3  (let [o (mkp k)] (use o))   -- a let-bound result handed on
+;; Each is reaped at the entry boundary now, under a multi-shot resume too
+;; (each resume builds its own closure: one held across a multi-shot perform
+;; is TUR-E0500).  A callee that keeps the sum (stash) leaves it alone.
+;; requires.leak-check holds all of it leak-clean.
+(defeffect Ask [] : int)
+(defdata Box (B (fn [int] int)) (E))
+
+(defn mkp [k : int] : Box
+  (let [j (perform (Ask))]
+    (if (> j 0) (B (fn [x : int] : int (+ x k j))) (E))))
+
+(defn use [o : Box] : int
+  (let [j (perform (Ask))]
+    (match o (B h) (h j) (E) -1)))
+
+(defn mko [k : int] : (Option (fn [int] int))
+  (let [j (perform (Ask))]
+    (if (> j 0) (Some (fn [x : int] : int (- x k))) (None))))
+
+(def ^mut kept (E))
+(defn stash [o : Box] : int
+  (let [j (perform (Ask))]
+    (do (set! kept o) j)))
+(defn call-kept [] : int (match kept (B h) (h 100) (E) -2))
+
+(defn run1 [k : int] : int (match (mkp k) (B h) (h 1) (E) 0))
+(defn run2 [k : int] : int (use (B (fn [x : int] : int (* x k)))))
+(defn run3 [k : int] : int (let [o (mkp k)] (use o)))
+(defn run4 [k : int] : int (match (mko k) (Some h) (h 50) (None) 0))
+(defn run6 [k : int] : int (stash (B (fn [x : int] : int (+ x k)))))
+
+(defn once [n : int i : int] : int
+  (cond (= n 1) (handle (run1 i) (Ask [] k) (resume k 3))
+        (= n 2) (handle (run2 i) (Ask [] k) (resume k 3))
+        (= n 3) (handle (run3 i) (Ask [] k) (resume k 3))
+        (= n 4) (handle (run4 i) (Ask [] k) (resume k 3))
+        (= n 5) (handle (run3 i) (Ask [] ^multishot k) (+ (resume k 1) (resume k 2)))
+        :else   (handle (run1 i) (Ask [] ^multishot k) (+ (resume k 1) (resume k 2)))))
+
+(defn total [n : int i : int acc : int] : int
+  (if (= i 10) acc (total n (+ i 1) (+ acc (once n i)))))
+
+(defn main [] : int
+  (println (total 1 0 0))
+  (println (total 2 0 0))
+  (println (total 3 0 0))
+  (println (total 4 0 0))
+  (println (total 5 0 0))
+  (println (total 6 0 0))
+  (println (handle (run6 7) (Ask [] k) (resume k 5)))
+  (println (call-kept))
+  0)

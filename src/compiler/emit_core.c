@@ -941,6 +941,16 @@ void emit_inline_c_raw_locals_collect(const Expr *body,
  * question of performing bodies, where a `perform` is emitter code around its
  * arguments.  Every other caller keeps the conservative answer. */
 static bool g_inlc_walk_perform = false;
+bool expr_subtree_has_inline_c(const Expr *e);
+/* ...and the CPS emitter's entry-boundary reap asks it of a callee's body the
+ * same way (cps-closure-sum-across-signature-leaks). */
+bool expr_subtree_has_inline_c_cps(const Expr *e) {
+    bool sv = g_inlc_walk_perform;
+    g_inlc_walk_perform = true;
+    bool r = expr_subtree_has_inline_c(e);
+    g_inlc_walk_perform = sv;
+    return r;
+}
 
 bool expr_subtree_has_inline_c(const Expr *e) {
     if (!e) return false;

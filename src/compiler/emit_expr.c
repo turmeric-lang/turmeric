@@ -5179,15 +5179,25 @@ static bool fn_param_keeps_no_payload_closure(const Binding *fb, uint32_t pi) {
     if (!fd || !fd->params || pi >= fd->n_params || pi >= 32 || !fd->body)
         return false;
     uint32_t bit = 1u << pi;
-    if (fd->sumcl_known & bit) return (fd->sumcl_nonretain & bit) != 0;
-    fd->sumcl_known |= bit;                 /* in progress: "keeps" */
+    /* cps-closure-sum-across-signature-leaks: a callee that may suspend, or
+     * performs, keeps the closure for the direct emitter, which frees right
+     * after the call -- but not for the CPS emitter's entry-boundary reap
+     * (g_scp_reap_mode), which waits for every resume.  There a `perform` is
+     * emitter code around its arguments, not inline C.  Each mode keeps its
+     * own memo. */
+    bool reap = g_scp_reap_mode;
+    uint32_t *known = reap ? &fd->sumcl_known_cps : &fd->sumcl_known;
+    uint32_t *nonret = reap ? &fd->sumcl_nonretain_cps : &fd->sumcl_nonretain;
+    if (*known & bit) return (*nonret & bit) != 0;
+    *known |= bit;                          /* in progress: "keeps" */
     g_scp_callee_depth++;
-    bool ok = fndef_cannot_suspend(fd) &&
-              !expr_subtree_has_inline_c(fd->body) &&
+    bool ok = (reap || fndef_cannot_suspend(fd)) &&
+              !(reap ? expr_subtree_has_inline_c_cps(fd->body)
+                     : expr_subtree_has_inline_c(fd->body)) &&
               fd->params[pi] &&
               !sum_closure_payload_escapes(fd->body, fd->params[pi], 0);
     g_scp_callee_depth--;
-    if (ok) fd->sumcl_nonretain |= bit;
+    if (ok) *nonret |= bit;
     return ok;
 }
 
@@ -5740,22 +5750,31 @@ static bool sum_tail_builds_fresh_closure(const Expr *x, int depth) {
 
 /* ...asked of a function's body, memoized per FnDef (a recursive question
  * reads the in-progress answer, "no").  The body names no inline C, has no
- * early `return`, and cannot suspend -- a continuation resumed twice would
- * hand the one closure to two owners. */
+ * early `return`, and, for the direct emitter, cannot suspend -- a
+ * continuation resumed twice would hand the one closure to two owners.
+ * cps-closure-sum-across-signature-leaks: the CPS emitter's entry-boundary
+ * reap (g_scp_reap_mode) takes a callee that performs or may suspend: it
+ * receives the result in the join the call delivers to and registers each
+ * closure once, so a second delivery of the same one is no second owner --
+ * and a unique sum held across a multi-shot perform is TUR-E0500 besides.
+ * Each mode keeps its own memo. */
 static bool fn_returns_fresh_sum_closure(FnDef *fd, int depth) {
     if (!fd || !fd->body || depth > 16) return false;
-    if (fd->sumcl_fresh) return fd->sumcl_fresh == 2;
-    fd->sumcl_fresh = 1;
-    /* (asked of a body the direct emitter writes -- it cannot suspend -- so
-     * its locals' escape walks are the direct ones, whoever asks: a CPS
-     * caller's reap mode must not decide, and memoise, the answer) */
-    bool save_reap = g_scp_reap_mode;
+    bool reap = g_scp_reap_mode;
+    uint8_t *memo = reap ? &fd->sumcl_fresh_cps : &fd->sumcl_fresh;
+    if (*memo) return *memo == 2;
+    *memo = 1;
+    /* (its locals' escape walks are the direct ones, whoever asks: a CPS
+     * caller's reap mode must not decide the answer -- the direct walks are
+     * the stricter) */
     g_scp_reap_mode = false;
-    bool ok = fndef_cannot_suspend(fd) && !expr_subtree_has_inline_c(fd->body) &&
+    bool ok = (reap || fndef_cannot_suspend(fd)) &&
+              !(reap ? expr_subtree_has_inline_c_cps(fd->body)
+                     : expr_subtree_has_inline_c(fd->body)) &&
               !expr_contains_return_or_throw(fd->body) &&
               sum_tail_builds_fresh_closure(fd->body, depth);
-    g_scp_reap_mode = save_reap;
-    fd->sumcl_fresh = ok ? 2 : 3;
+    g_scp_reap_mode = reap;
+    *memo = ok ? 2 : 3;
     return ok;
 }
 
@@ -6658,6 +6677,19 @@ void emit_sum_closure_payload_reap(EmitCtx *ctx, Buf *body, const char *name, Ty
         return;
     }
     sum_closure_payload_walk_fmt(ctx, body, name, t, true, "__dk_reap_closure((intptr_t)", ");");
+}
+/* cps-closure-sum-across-signature-leaks: the same reap for a sum a
+ * continuation is DELIVERED -- a performing callee's result, arriving in the
+ * join that binds the let's local.  A multi-shot resume inside the callee
+ * after it built the sum delivers the same closure again, so each is
+ * registered once.  A struct of sums is left alone: its box walk registers
+ * plainly.  Returns whether it wrote anything. */
+bool emit_sum_closure_payload_reap_once(EmitCtx *ctx, Buf *body, const char *name, Type t) {
+    if (struct_scp_field_mask(ctx, t)) return false;
+    if (!sum_closure_payload_walk(ctx, NULL, NULL, t, false)) return false;
+    sum_closure_payload_walk_fmt(ctx, body, name, t, true,
+                                 "__dk_reap_closure_once((intptr_t)", ");");
+    return true;
 }
 
 /* let-bound-sum-payload-captured-by-local-lambda-leaks: does the let's init

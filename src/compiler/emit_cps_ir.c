@@ -12923,6 +12923,10 @@ static const Binding *g_lh_x_bind = NULL;
  * Consumed and cleared by emit_lifted, like g_lh_x_bind. */
 static const Expr *g_lh_x_let = NULL;
 static uint32_t g_lh_x_let_idx = 0;
+/* cps-closure-sum-across-signature-leaks: g_lh_x_let names the join of a
+ * cps->cps call (emit_letcont's heap join), not an await: the local's sum of
+ * closures is reaped there too. */
+static bool g_lh_x_let_join = false;
 
 /* fn-value-call-cps-frames-held-until-outer-entry: set by emit_heap_join for
  * the one emit_lifted call that renders its resume-frame join, and consumed
@@ -12966,7 +12970,9 @@ static void emit_lifted(CE *ce, const char *name, LHMode mode,
     g_lh_x_bind = NULL;
     const Expr *x_let = g_lh_x_let;
     uint32_t x_let_idx = g_lh_x_let_idx;
+    bool x_let_join = g_lh_x_let_join;
     g_lh_x_let = NULL;
+    g_lh_x_let_join = false;
     /* fn-value-fat-normalization (effect-row increment): a lifted helper is its
      * OWN function -- captures arrive through its frame env (`__cap->fN`) as
      * raw-named locals, never through the enclosing closure's env pointer.
@@ -13089,6 +13095,22 @@ static void emit_lifted(CE *ce, const char *name, LHMode mode,
             ce->ctx->indent = 4;
             emit_vsp_payload_reap(ce->ctx, &tmp, xname,
                                   x_let->as.let_.bindings[x_let_idx].binding->type);
+            ce->ctx->indent = saved_ind;
+        }
+        /* cps-closure-sum-across-signature-leaks: a `let` local bound to a
+         * performing callee's result -- `(let [o (mkp k)] ..)`, or the match
+         * scrutinee the elaborator binds, `(match (mkp k) ..)` -- arrives in
+         * the join; the closure its live arm holds is the scope's to drop, as
+         * the direct emitter's scope exit drops it.  Registered once: a
+         * multi-shot resume inside the callee, after it built the sum,
+         * delivers the same closure to this join again. */
+        if (x_let && x_let_join && xcty && strncmp(xcty, "tur_adt_", 8) == 0 &&
+            !strchr(xcty, '*') &&
+            emit_let_binding_sum_closure_freeable(ce->ctx, x_let, x_let_idx)) {
+            int saved_ind = ce->ctx->indent;
+            ce->ctx->indent = 4;
+            (void)emit_sum_closure_payload_reap_once(
+                ce->ctx, &tmp, xname, x_let->as.let_.bindings[x_let_idx].binding->type);
             ce->ctx->indent = saved_ind;
         }
         xparam_prev = emit_localvar_save_ctype(xname);
@@ -13397,6 +13419,9 @@ static void emit_heap_join(CE *ce, const CTerm *t) {
     if (caps || needs_kont) {
         g_lh_join_release = true;
         g_lh_x_bind = t->as.letcont.param.bind;
+        g_lh_x_let = call->as.tailcall.sum_let;
+        g_lh_x_let_idx = call->as.tailcall.sum_let_idx;
+        g_lh_x_let_join = true;
         emit_lifted(ce, jname, LH_RESUME_CONT, xn, t->as.letcont.param.ty,
                     t->as.letcont.param.type, t->as.letcont.jbody, NULL, caps);
         char uw[48], uwc[360]; unw_take(uw, sizeof uw, uwc, sizeof uwc);
@@ -13416,6 +13441,9 @@ static void emit_heap_join(CE *ce, const CTerm *t) {
         free(envexpr);
     } else {
         g_lh_x_bind = t->as.letcont.param.bind;
+        g_lh_x_let = call->as.tailcall.sum_let;
+        g_lh_x_let_idx = call->as.tailcall.sum_let_idx;
+        g_lh_x_let_join = true;
         emit_lifted(ce, jname, LH_PERFORM_CONT, xn, t->as.letcont.param.ty,
                     t->as.letcont.param.type, t->as.letcont.jbody, NULL, NULL);
         char uw[48], uwc[360]; unw_take(uw, sizeof uw, uwc, sizeof uwc);

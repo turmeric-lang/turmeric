@@ -1,5 +1,11 @@
 # A sum of closures in a performing function leaks its closure when it crosses a signature or is captured, reassigned or aliased
 
+> Status: narrowed 2026-12-13. The three signature shapes the repro names
+> (`run1`, `run2`, `run3`) are fixed: see "Fixed: crossing a signature"
+> below. Open: the three shapes inside one performing function -- a lambda
+> that captures the sum, a `^mut` local reassigned after the perform, and an
+> alias.
+
 **Severity: low (leak, 24-32 B per call).** Never a use-after-free: nothing
 frees the closure, so every copy stays valid.
 
@@ -57,6 +63,43 @@ same for `Box` and for `Option`:
 - **An alias.** `(let [.. o (B ..) p o] (match p ..))` leaks 32 B.
 
 On the direct path each of these has an owner too.
+
+## Fixed: crossing a signature (2026-12-13)
+
+All three now reap the closure at the entry boundary, for `Box` and for
+`Option` alike, under a multi-shot resume too. Fixture
+`cps-closure-sum-across-signature-freed` (leak-checked) covers them, with a
+callee that keeps the sum in a global as the counter-case.
+`cps-byvalue-sum-of-closures-across-signature` is leak-checked now as well.
+
+- **`run1` / `run3`: a result delivered to a join.** Both are `let`s: `run3`'s
+  is written, and `run1`'s match scrutinee is one the elaborator binds
+  (`elab_hoist_closure_sum_scrutinee`, `__sc_N`). cps_ir already named that
+  `let` on the tail call (`tailcall.sum_let`), but the emitter read it only on
+  the cps->direct arm. The cps->cps heap join (`emit_letcont`) now hands it
+  to the join's lifted function too (`g_lh_x_let`, with `g_lh_x_let_join`).
+  After the slot load, that function asks the direct emitter's question
+  (`emit_let_binding_sum_closure_freeable`) and registers the live arm's
+  closure with `__dk_reap_closure_once`
+  (`emit_sum_closure_payload_reap_once`, `emit_expr.c`).
+- **`run2`: a fresh constructor handed to a performing callee.** The
+  elaborator already binds it to a temp (`elab_call_bind_csum_args`), and
+  the temp's `let` asks the callee whether it keeps the payload
+  (`fn_param_keeps_no_payload_closure`).
+- **The two callee questions refused any body that performs.** They are
+  `fn_param_keeps_no_payload_closure` for `use` and
+  `fn_returns_fresh_sum_closure` for `mkp`. `expr_subtree_has_inline_c`
+  reads a `perform` as inline C, and `fndef_cannot_suspend` is required
+  besides. Both are right for the direct emitter, which frees right after
+  the call. The entry-boundary reap (`g_scp_reap_mode`) waits for every
+  resume instead, so in that mode neither gate applies: a `perform` is
+  emitter code (`expr_subtree_has_inline_c_cps`). Each mode keeps its own
+  memo (`FnDef.sumcl_known_cps` / `sumcl_nonretain_cps` /
+  `sumcl_fresh_cps`), so the direct path's answers are unchanged.
+
+A second delivery of the same closure (a multi-shot resume inside the callee
+after it built the sum) registers once. Such a sum is TUR-E0500 anyway: a
+unique value live across a multi-shot perform.
 
 ## Root cause
 

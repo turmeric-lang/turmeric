@@ -1353,6 +1353,7 @@ bool emit_ccont_fresh_source(const Expr *x);
 bool emit_let_binding_ccont_owned(const Expr *let, uint32_t idx);
 /* Does any inline-C block occur under `e`?  (emit_core.c) */
 bool expr_subtree_has_inline_c(const Expr *e);
+bool expr_subtree_has_inline_c_cps(const Expr *e);   /* a `perform` is emitter code */
 /* catch-unwind-thunk-closure-leak scoped-free escape analysis: like
  * closure_binding_escapes, but a use of `b` as a read-only ok?/err?/ok-val
  * argument is not an escape.  See emit_core.c. */
@@ -2083,6 +2084,7 @@ void emit_pending_drops_drain(EmitCtx *ctx, Buf *body, const uint32_t m[3]);
  * entry-boundary reap of that closure. */
 bool  emit_let_binding_sum_closure_freeable(EmitCtx *ctx, const Expr *e, uint32_t i);
 void  emit_sum_closure_payload_reap(EmitCtx *ctx, Buf *body, const char *name, Type t);
+bool  emit_sum_closure_payload_reap_once(EmitCtx *ctx, Buf *body, const char *name, Type t);
 /* cps-let-bound-sum-payload-box-leaks (emit_expr.c): does the let's binding
  * `i`, declared `bind_c`, own a fresh sum's boxed value-struct payload that
  * nothing outside the scope reaches; and that payload's reap-once release. */

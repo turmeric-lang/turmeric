@@ -1,9 +1,10 @@
 ;; cps-byvalue-sum-of-closures-evicts, the signature half: a by-value sum of
 ;; closures returned by a function that performs, or handed as an argument to
 ;; one, evicted the function (SIG-REJECT) until the CPS slot gate admitted it.
-;; It crosses as `(Option (fn [int] int))` already did.  Not leak-checked: a
-;; sum that crosses a performing function's signature still leaks its
-;; closure, as the Option does (docs/reported/cps-closure-sum-across-signature-leaks.md).
+;; It crosses as `(Option (fn [int] int))` already did.  Leak-checked since
+;; the sum that crosses a performing function's signature is reaped at the
+;; entry boundary (cps-closure-sum-across-signature-leaks; more shapes in
+;; cps-closure-sum-across-signature-freed).
 ;; run4/run5: a constructor whose argument is a constructor of a capturing
 ;; closure, `(V (B (fn ..)) 3)`, evicted the function too ("indirect call
 ;; (non-atomic args)"); it binds as the let-bound `(let [o (B ..)] (V o 3))`.
