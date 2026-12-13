@@ -1,0 +1,50 @@
+;; unwrap-or-rewrite-not-gated-on-type: under --enable=owned-containers,
+;; `(unwrap-or o D)` becomes a `match` only when `o` is an optional container
+;; -- a local or parameter of that type, or a call of a function declared to
+;; return one.  Every other `unwrap-or` is the call it always was: a function
+;; default with an Option nothing types, `(unwrap-or (none) d)`, used to be
+;; refused with a false TUR-E0001, and an Option of a closure built by `ap`
+;; leaked its closure (24 B a call).
+
+;; the default a function parameter, the Option `(none)`
+(defn via-none [d : (fn [int] int)] : int
+  ((unwrap-or (none) d) 5))
+
+;; the Option an `ap` over Options of a closure and of an int
+(defn via-ap [k : int] : int
+  (let [ff (some (fn [x : int] : int (+ x k)))
+        fa (some 41)]
+    (unwrap-or (ap ff fa) 0)))
+
+;; an Option of an int, a local, and a call
+(defn opt-int [n : int] : (Option int)
+  (if (< n 0) (none) (some n)))
+
+(defn int-local [n : int] : int
+  (let [o (opt-int n)]
+    (unwrap-or o 7)))
+
+(defn int-call [n : int] : int
+  (unwrap-or (opt-int n) 8))
+
+;; ...and an optional container still freed on both paths
+(defn maybe-vec [n : int] : (Option (Vec int))
+  (if (< n 0) (None) (Some (vec-of n n))))
+
+(defn dflt [] : (Vec int) (vec-of 1 2 3))
+
+;; (the Option a call: with it a local, or the value bound by a `let`
+;; vector, the half not taken still leaks -- owned-match-handoff-let-bound-leaks)
+(defn vec-local [n : int] : int
+  (vec-len (unwrap-or (maybe-vec n) (dflt))))
+
+(defn main [] : int
+  (println (via-none (fn [x : int] : int (* x 2))))
+  (println (via-ap 1))
+  (println (int-local 3))
+  (println (int-local -3))
+  (println (int-call 4))
+  (println (int-call -4))
+  (println (vec-local 2))
+  (println (vec-local -2))
+  0)

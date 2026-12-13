@@ -20205,8 +20205,8 @@ static void emit_runtime_preamble(Buf *out, const Expr *program, bool shared) {
     /* Thread exit: drain what the thread left pending, release a spill.  A
      * later key destructor that pushes again re-arms the key, and libc runs
      * this again in its next round. */
-    buf_printf(out, "%svoid rc_free_queue_thread_exit(void *__unused) {\n", rcgc_helper);
-    buf_puts(out, "    (void)__unused;\n");
+    buf_printf(out, "%svoid rc_free_queue_thread_exit(void *arg_unused) {\n", rcgc_helper);
+    buf_puts(out, "    (void)arg_unused;\n");
     buf_puts(out, "    rc_free_queue_exit_armed = false;\n");
     buf_puts(out, "    if (!rc_free_queue) return;\n");
     buf_puts(out, "    rc_free_queue_drain();\n");

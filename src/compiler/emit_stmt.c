@@ -439,9 +439,10 @@ void emit_set_field_stmt(EmitCtx *ctx, Buf *body, const Expr *e) {
             /* The new value first: building it may run a lambda that writes
              * the cell itself, and the word to drop is the one it replaces. */
             char *vtmp = fresh_tmp(ctx);
+            const char *vcn =
+                type_c_name(emit_resolve_type(ctx, e->as.set_field_.value->type));
             indent_buf(body, ctx->indent);
-            buf_printf(body, "__typeof__(%s) %s = (__typeof__(%s))(%s);\n", lhs.data, vtmp,
-                       lhs.data, vv);
+            buf_printf(body, "%s %s = (%s);\n", vcn ? vcn : "int64_t", vtmp, vv);
             free(vv);
             vv = vtmp;
             old_box = fresh_tmp(ctx);
