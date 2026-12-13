@@ -2838,6 +2838,37 @@ static bool binding_escapes_impl_x(const Expr *e, const Binding *b,
                             continue;
                         }
                     }
+                    /* let-bound-sum-payload-captured-by-lambda-leaks: the
+                     * sum-box walk (vsp_box_binding_escapes) takes one alias
+                     * of the closure walk's below -- a lambda bound here that
+                     * captures `b`.  Its body is walked as `b`'s uses, and the
+                     * lambda's own uses as `b`'s: calls, and hand-offs to a
+                     * parameter that only calls it, keep it in.  That covers a
+                     * lambda an inner `let` binds, and a lambda argument the
+                     * elaborator hoists into one,
+                     * `(let [o (mko k)] (apply3 (fn [z] .. o ..)))`. */
+                    if (!aliasing && !allow_any_cast && g_esc_copying_match_ok &&
+                        g_esc_allow_sum_accessors && cur->kind == EX_LET && lb &&
+                        lb != b && !lb->is_mut && !lb->is_mut_cell && !lb->is_global &&
+                        lb->type.kind == TY_FN && al.n_cl < ESC_MAX_ALIAS) {
+                        const Expr *pv = init;
+                        while (pv && pv->kind == EX_ASCRIBE) pv = pv->as.ascribe_.inner;
+                        if (pv && pv->kind == EX_CLOSURE && pv->as.closure_.closure &&
+                            !esc_inline_c_visit(pv, NULL)) {
+                            const struct Closure *cc = pv->as.closure_.closure;
+                            bool holds = false;
+                            for (uint32_t ci = 0; ci < cc->n_captures; ci++)
+                                if (cc->captures[ci] == b ||
+                                    esc_alias_any(&al, cc->captures[ci]))
+                                    holds = true;
+                            if (holds && cc->fn && cc->fn->body &&
+                                !cc->is_shift_receiver && !cc->is_effect_payload) {
+                                al.cl[al.n_cl++] = lb;
+                                esc_push_raw(&stack, &sp, &cap, cc->fn->body);
+                                continue;
+                            }
+                        }
+                    }
                     /* EscAlias: a struct built around `b`, or a closure field
                      * read out of one.  Registered in binding order, before
                      * the body is walked. */
@@ -5508,6 +5539,55 @@ bool localowned_capturing_closure_confined(const Expr *init, const Binding *lb,
     g_bc_n_alias = 0;
     g_bc_alias_overflow = false;
     return r;
+}
+
+/* let-bound-sum-payload-captured-by-lambda-leaks (2): every use of the
+ * lambda the `let` binds at `j` after its init is a call -- or a capture by a
+ * lambda bound later in the same `let` whose body only calls it, and which is
+ * itself confined the same way, `(let [o .. f (fn [] .. o ..) g (fn [] (+ 1
+ * (f)))] (g))`.  A lambda kept by such a capture runs only when the capturing
+ * one does, and that one never leaves the scope. */
+static bool bc_lambda_confined_in_let(const Expr *let, uint32_t j, int depth) {
+    if (depth > 8) return false;
+    const Binding *lb = let->as.let_.bindings[j].binding;
+    for (uint32_t k = j + 1; k < let->as.let_.n; k++) {
+        const Expr *init = let->as.let_.bindings[k].init;
+        if (!init || !closure_binding_escapes(init, lb)) continue;
+        const Binding *kb = let->as.let_.bindings[k].binding;
+        if (!kb || kb->is_mut || kb->is_mut_cell || kb->is_global) return false;
+        const struct Closure *cl = bc_init_closure(init);
+        if (!cl || !cl->fn || !cl->fn->body || !bc_closure_captures_b(cl, lb))
+            return false;
+        if (cl->is_shift_receiver || cl->is_effect_payload) return false;
+        if (expr_subtree_has_inline_c(cl->fn->body)) return false;
+        if (closure_binding_escapes(cl->fn->body, lb)) return false;
+        if (!bc_lambda_confined_in_let(let, k, depth + 1)) return false;
+    }
+    return !closure_binding_escapes(let->as.let_.body, lb);
+}
+
+/* ...the question localowned_capturing_closure_confined asks of the lambda
+ * the `let` binds at `j`, with its later uses followed through such
+ * captures. */
+bool localowned_capturing_closure_confined_let(const Expr *let, uint32_t j,
+                                               const Binding *b) {
+    if (!let || (let->kind != EX_LET && let->kind != EX_LETREC) || j >= let->as.let_.n || !b)
+        return false;
+    const Binding *lb = let->as.let_.bindings[j].binding;
+    const struct Closure *cl = bc_init_closure(let->as.let_.bindings[j].init);
+    if (!cl || !lb) return false;
+    g_bc_strict_handoff = true;
+    g_bc_root_unowned = b->is_borrow;
+    g_bc_n_alias = 0;
+    g_bc_alias_overflow = false;
+    bool r = bc_closure_captures_b(cl, b) &&
+             bc_capturing_closure_ok(cl, lb, b, NULL, 0);
+    if (g_bc_alias_overflow) r = false;
+    g_bc_strict_handoff = false;
+    g_bc_root_unowned = false;
+    g_bc_n_alias = 0;
+    g_bc_alias_overflow = false;
+    return r && bc_lambda_confined_in_let(let, j, 0);
 }
 
 bool localowned_param_is_nonretaining(const Expr *body, const Binding *p) {

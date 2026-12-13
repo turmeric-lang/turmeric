@@ -6751,10 +6751,8 @@ bool emit_sum_closure_payload_reap_once(EmitCtx *ctx, Buf *body, const char *nam
  * nothing of the box (a pointer result is refused) and every later use of it
  * is a call -- the question the recursive spine asks
  * (localowned_capturing_closure_confined). */
-bool localowned_capturing_closure_confined(const Expr *init, const Binding *lb,
-                                           const Binding *b,
-                                           const Expr *const *rest,
-                                           uint32_t n_rest);   /* emit_core.c */
+bool localowned_capturing_closure_confined_let(const Expr *let, uint32_t j,
+                                               const Binding *b);  /* emit_core.c */
 static bool vsp_let_init_escapes(const Expr *e, uint32_t i, uint32_t j, bool reaped) {
     const Binding *b = e->as.let_.bindings[i].binding;
     const Expr *init = e->as.let_.bindings[j].init;
@@ -6766,17 +6764,12 @@ static bool vsp_let_init_escapes(const Expr *e, uint32_t i, uint32_t j, bool rea
     const Expr *pi = init;
     while (pi && pi->kind == EX_ASCRIBE) pi = pi->as.ascribe_.inner;
     if (!pi || pi->kind != EX_CLOSURE) return true;
-    const Expr *rest[64];
-    uint32_t nr = 0;
-    for (uint32_t k = j + 1; k < e->as.let_.n; k++) {
-        if (nr >= 63) return true;
-        rest[nr++] = e->as.let_.bindings[k].init;
-    }
-    rest[nr++] = e->as.let_.body;
     /* The reap list waits for every resume, so for it a `perform` in the
-     * lambda's scope is no escape of the lambda either. */
+     * lambda's scope is no escape of the lambda either.  A later lambda of
+     * this `let` that captures it and only calls it is followed the same way
+     * (let-bound-sum-payload-captured-by-lambda-leaks (2)). */
     bool sv = reaped ? esc_perform_ok_swap(true) : false;
-    bool ok = localowned_capturing_closure_confined(init, lb, b, rest, nr);
+    bool ok = localowned_capturing_closure_confined_let(e, j, b);
     if (reaped) esc_perform_ok_swap(sv);
     return !ok;
 }

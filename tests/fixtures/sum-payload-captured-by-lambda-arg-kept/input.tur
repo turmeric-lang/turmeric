@@ -1,0 +1,27 @@
+;; let-bound-sum-payload-captured-by-lambda-leaks (3), the other side of
+;; sum-payload-captured-by-lambda-arg-freed: a lambda capturing the sum local
+;; handed to a callee that stores it (keepit), directly or from an inner
+;; `let`, keeps the payload box, so nothing frees it and the global still
+;; reads it after the scope has ended.
+;; (--enable=owned-containers refuses the store of a parameter: TUR-E0719.)
+(defstruct Pt [x : int y : int])
+(defn mko [k : int] : (Option Pt) (if (> k 0) (Some (Pt k (* k 10))) (None)))
+(def ^mut kept (:: (fn [] : int 0) (fn [] int)))
+(def ^mut kept2 (:: (fn [] : int 0) (fn [] int)))
+(defn keepit [f : (fn [] int)] : int (do (set! kept f) 1))
+(defn keepit2 [f : (fn [] int)] : int (do (set! kept2 f) 2))
+
+(defn k1 [k : int] : int
+  (let [o (mko k)]
+    (keepit (fn [] : int (match o (Some p) (+ 7 (.x p)) (None) -1)))))
+(defn k2 [k : int] : int
+  (let [o (mko k)]
+    (let [f (fn [] : int (match o (Some p) (+ 9 (.y p)) (None) -1))]
+      (+ (f) (keepit2 f)))))
+
+(defn main [] : int
+  (println (k1 4))
+  (println (kept))
+  (println (k2 5))
+  (println (kept2))
+  0)

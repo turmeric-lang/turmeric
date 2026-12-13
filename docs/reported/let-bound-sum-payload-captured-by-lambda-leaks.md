@@ -49,25 +49,59 @@ parts.
 Fixture `sum-payload-captured-by-local-lambda-freed` (leak-checked; compiled,
 `turi` and the JIT print the same).
 
+## Fixed 2026-12-13: a lambda captured by another lambda
+
+`(let [o .. f (fn [] .. o ..) g (fn [] (+ 1 (f)))] (g))` leaked the box,
+because a capture of `f` is not a call, so `f` read as leaving. The rule now
+follows it (`localowned_capturing_closure_confined_let`,
+`src/compiler/emit_core.c`): a later lambda of the same `let` that captures
+`f`, whose body only calls it, and which is itself confined the same way,
+keeps nothing past the scope. That covers a chain of such lambdas (`h`
+capturing `g` capturing `f`), a hand-off of `g` to a callee that only calls
+it, and a `g` that calls a performing function, freed by the CPS reap after
+every resume. A `g` stored in a global keeps the box. Fixture
+`sum-payload-captured-by-lambda-chain-freed` (leak-checked, both flag arms).
+
+## Fixed 2026-12-13: a lambda an inner `let` binds, or an argument
+
+A lambda written as an argument, `(apply3 (fn [z] .. o ..))`, leaked the
+box. The elaborator hoists such an argument into an inner `let`, and the
+sum-box walk read any capture as an escape. That walk
+(`vsp_box_binding_escapes`, `src/compiler/emit_core.c`) now takes one alias
+of the closure walk: a lambda a `let` binds that captures the local is
+another name for it. Its body is walked as the local's uses. Its own uses
+must be calls, or hand-offs to a parameter that only calls it (the inferred
+mask, `^borrow`, or the reaped box mask for the CPS reap). A lambda captured
+by such a lambda is followed the same way. A lambda returned, stored or
+handed to a keeping callee is an escape. Fixtures
+`sum-payload-captured-by-lambda-arg-freed` (leak-checked, both flag arms)
+and `sum-payload-captured-by-lambda-arg-kept`.
+
 ## Still leaking
 
 1. A lambda whose result is the box, `(fn [] : (Option Pt) o)`, called in the
    scope and matched there. Its result is an alias of the box, and the walk
    refuses a pointer result outright rather than following where the call's
    value goes.
-2. A lambda captured by another lambda, even when that one is only called:
-   `(let [o .. f (fn [] .. o ..) g (fn [] (+ 1 (f)))] (g))`. A capture of `f`
-   is not a call, so `f` reads as leaving.
-3. A lambda that is not bound by the `let`, such as one written inline as an
-   argument, `(vec-map v (fn [x] .. o ..))`. The rule only looks at the `let`'s
-   own later inits.
+2. A lambda captured by another lambda whose body performs directly,
+   `(let [o .. f (fn [] .. o ..) g (fn [] (+ (perform (Ask)) (f)))] (g))`.
+   Since 2026-12-13 a lambda captured by another lambda of the same `let` is
+   followed (below), but this one still leaks 16 B a call. The one-lambda
+   form, a lambda that captures `o` and performs, does not compile on the CPS
+   backend at all ("this effect operation has no lowering here").
+3. The env of a lambda written as an argument to a callee that performs,
+   `(let [o (mko k)] (apply-perf (fn [z] .. o ..)))`, on the CPS path: 32 B a
+   call. The box itself is freed since 2026-12-13 (below), and the env leaked
+   before that too. This is a closure-env leak, not a box one.
 
 ## Fix directions
 
 - (1) Track the call's result as an alias, as `resalias_param_mask` does for a
   callee that hands its argument back. The box is then confined when every
   such call's value is.
-- (2) Follow a capture of the lambda by a lambda the same `let` binds, with
-  the same rule, recursively.
-- (3) An inline lambda passed to a callee that keeps its argument nowhere
-  (`nonretain_ptr_param_mask`) could be read as a call there.
+- (2) For a capturing lambda whose body performs: find which check refuses
+  it on the CPS path (the reaped walk should accept it, as it does when the
+  perform is a call away).
+- (3) Free the hoisted argument lambda's env after a CPS call to a callee
+  whose parameter is in its reaped box mask, as the direct path does after
+  the call.
