@@ -4895,6 +4895,12 @@ static bool box_reader_result_void_sink(const char *name) {
  * The alias set is a file-scope stack, like the sum flag: the walk is not
  * reentrant.  Bounded; overflow refuses (conservative). */
 static bool g_bc_strict_handoff = false;
+/* cps-recursive-sum-spine-never-dropped (a local lent to a performing
+ * callee): when set, a static callee's own_cps_lend_mask bit confines its
+ * argument too -- the callee keeps nothing once a free waits for the entry
+ * boundary's reap list.  Set only by emit_let_spine_reapable_cps_lend. */
+static EmitCtx *g_bc_cps_lend_ctx = NULL;
+static uint32_t own_cps_lend_mask(EmitCtx *ctx, const Binding *fb);
 /* byvalue-recursive-shared-copies-leak: the walk's root is a ^borrow
  * parameter.  Nothing derived from a borrow is ever an OWNER (ownership
  * provenance refuses it), so a local bound to any value that may point into
@@ -5371,6 +5377,8 @@ static bool box_uses_confined(const Expr *e, const Binding *b, bool confined) {
                 bool arg_sink = sink ||
                     (fb_static && i < 32 && !via_ref &&
                      (fb->nonretain_ptr_param_mask & (1u << i))) ||
+                    (g_bc_cps_lend_ctx && fb_static && i < 32 && !via_ref &&
+                     ((own_cps_lend_mask(g_bc_cps_lend_ctx, fb) >> i) & 1u)) ||
                     (g_esc_allow_sum_accessors && fb_static && i < 32 &&
                      (fb->nonretain_sum_param_mask & (1u << i)));
                 if (via_ref && a && a->kind == EX_VAR && bc_is_b(a->as.var.binding, b)) {
@@ -5422,6 +5430,21 @@ static bool box_uses_confined(const Expr *e, const Binding *b, bool confined) {
             }
             return box_uses_confined(e->as.call_.dict_arg, b, false);
         }
+        /* cps-recursive-sum-spine-never-dropped (a local lent to a performing
+         * callee): `(handle (sum-ticks s) ..)`.  The handle's value is its
+         * body's or a clause's, and the strict walk's default below would read
+         * the call in the body without the CPS lend masks.  Only for the reap
+         * (g_bc_cps_lend_ctx): a free at the entry boundary waits for every
+         * resume, including one of a continuation a clause stores. */
+        case EX_HANDLE:
+            if (g_bc_cps_lend_ctx && e->as.handle_.handle) {
+                const HandleExpr *h = e->as.handle_.handle;
+                if (!box_uses_confined(h->body, b, confined)) return false;
+                for (uint8_t i = 0; i < h->n_cases; i++)
+                    if (!box_uses_confined(h->cases[i].body, b, confined)) return false;
+                return true;
+            }
+            return bc_unmodelled(e, b);
         default:
             /* Stores / returns / captures / unmodeled forms: defer to the strict
              * escape walk.  It sees `b` itself (not a bound alias -- those are
@@ -12254,6 +12277,40 @@ static uint32_t own_cps_lend_mask(EmitCtx *ctx, const Binding *fb) {
     }
     uint32_t v = 0;
     return own_map_get(&g_cpslend, fb, &v) ? v : 0;
+}
+
+/* cps-recursive-sum-spine-never-dropped (a local lent to a performing
+ * callee): `(let [s (build 3)] (handle (sum-ticks s) ..))`.  The elaborator's
+ * confinement walk read the hand-off as a move -- `sum-ticks` performs, so
+ * its nonretain mask leaves the parameter out (a direct caller's free after
+ * the call would run once per resume) -- and flagged the local
+ * `spine_reap_cps_lend` instead of `drops_local_owned_reaped`.  The entry
+ * boundary's reap runs after every resume, so ask the same walk again, a
+ * `perform` no escape and a callee's own_cps_lend_mask bit a lend: the
+ * question the fresh-argument reap (emit_call_arg_is_lent_fresh_spine_cps)
+ * asks of a temporary. */
+bool localowned_scope_confined(const Binding *lb, const Expr *body,
+                               bool scalar_result, const LetBinding *later,
+                               uint32_t n_later);          /* elab_forms.c */
+bool localowned_scalar_kind(TypeKind k);                   /* elab_forms.c */
+bool emit_let_spine_reapable_cps_lend(EmitCtx *ctx, const Expr *let, uint32_t i) {
+    if (!ctx || !let || (let->kind != EX_LET && let->kind != EX_LETREC) ||
+        i >= let->as.let_.n)
+        return false;
+    const Binding *lb = let->as.let_.bindings[i].binding;
+    if (!lb || !lb->spine_reap_cps_lend || lb->is_mut || lb->is_mut_cell) return false;
+    (void)own_cps_lend_mask(ctx, lb);    /* settle the fixed point before the walk */
+    const Expr *body = let->as.let_.body;
+    bool scalar = body && localowned_scalar_kind(body->type.kind);
+    uint32_t n_later = let->as.let_.n - i - 1;
+    const LetBinding *later = n_later ? &let->as.let_.bindings[i + 1] : NULL;
+    EmitCtx *sv_ctx = g_bc_cps_lend_ctx;
+    g_bc_cps_lend_ctx = ctx;
+    bool sv = esc_perform_ok_swap(true);
+    bool ok = localowned_scope_confined(lb, body, scalar, later, n_later);
+    esc_perform_ok_swap(sv);
+    g_bc_cps_lend_ctx = sv_ctx;
+    return ok;
 }
 
 /* cps-recursive-sum-spine-never-dropped: the CPS twin of the question above.

@@ -308,6 +308,12 @@ struct Binding {
      * still finds it.  The direct emitter's scope-exit drop keeps reading
      * drops_local_owned. */
     bool          drops_local_owned_reaped;
+    /* cps-recursive-sum-spine-never-dropped (a local lent to a performing
+     * callee): the walk above still failed, so neither flag is set, but every
+     * other guard of the drop passed.  The CPS backend asks the walk once more
+     * at emit time with each callee's own_cps_lend_mask counted as a lend
+     * (emit_let_spine_reapable_cps_lend) -- a mask only final there. */
+    bool          spine_reap_cps_lend;
     /* byvalue-recursive-shared-copies-leak: this binding is a SHARED VIEW -- a
      * by-value copy whose owning fields still belong to someone else.  Set on a
      * match binder whose scrutinee is one (a ^borrow, a global, a container

@@ -6989,8 +6989,18 @@ Expr *elab_let(Elab *e, const Form *call) {
         bool moved_for_real = lb->is_moved &&
                               !((lb->lent_to_nonretaining || lb->lent_pending) &&
                                 !lb->moved_owning);
-        if (binding_moved_during_init[k] || moved_for_real ||
-            is_binding_consumed(body, lb))
+        if (binding_moved_during_init[k] || is_binding_consumed(body, lb))
+            continue;
+        /* cps-recursive-sum-spine-never-dropped (a local lent to a performing
+         * callee): `(let [s (build 3)] (handle (sum-ticks s) ..))` reads as a
+         * real move -- `sum-ticks` performs, so its nonretain mask leaves the
+         * parameter out.  The CPS backend may still reap the spine when the
+         * callee's own_cps_lend_mask says it keeps nothing, which is only
+         * final at emit time; the strict walk it asks then treats every other
+         * hand-off as an escape.  So such a local stays a candidate for that
+         * reap alone (spine_reap_cps_lend), never for a direct drop. */
+        bool cps_lend_cand = moved_for_real && !g_interpret_mode;
+        if (moved_for_real && !cps_lend_cand)
             continue;
         /* any-widen-deep-drop-frees-borrowed-children: a FOURTH hand-off, a
          * widen to `any` stored into an owning aggregate, which the guards
@@ -7049,6 +7059,10 @@ Expr *elab_let(Elab *e, const Form *call) {
              * callee whose mask is not final waits for the end of the
              * program, when the move is known to be a lend or not and the
              * walk reads every callee's final mask. */
+            if (cps_lend_cand) {
+                lb->spine_reap_cps_lend = true;
+                continue;
+            }
             if (lb->lent_pending) {
                 elab_adt_lend_note_let(e, lb, body, scalar_result, later, n_later);
                 continue;
@@ -7066,6 +7080,7 @@ Expr *elab_let(Elab *e, const Form *call) {
                                                         later, n_later);
                     esc_perform_ok_swap(sv);
                     if (ok) lb->drops_local_owned_reaped = true;
+                    else lb->spine_reap_cps_lend = true;
                 }
                 continue;
             }

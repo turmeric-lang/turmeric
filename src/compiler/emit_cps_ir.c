@@ -9529,9 +9529,9 @@ static void cps_site_clear(CE *ce, char *close) {
  * its own (reap kind 5), dropped once every resume has run.  `ct` is the
  * binder's C type, which must be the by-value aggregate itself.  A `^mut`
  * local is left alone: a `set!` may replace the value the copy records. */
-static void emit_binding_spine_reap(CE *ce, Buf *out, const Binding *rb, const char *ct,
-                                    const char *bn) {
-    if (!rb || !(rb->drops_local_owned || rb->drops_local_owned_reaped) ||
+static void emit_binding_spine_reap_x(CE *ce, Buf *out, const Binding *rb, const char *ct,
+                                      const char *bn, bool cps_lend_ok) {
+    if (!rb || !(rb->drops_local_owned || rb->drops_local_owned_reaped || cps_lend_ok) ||
         rb->is_mut || rb->is_mut_cell ||
         rb->type.kind != TY_ADT || !rb->type.as.adt_.def)
         return;
@@ -9552,11 +9552,21 @@ static void emit_binding_spine_reap(CE *ce, Buf *out, const Binding *rb, const c
     }
     free(mn);
 }
+static void emit_binding_spine_reap(CE *ce, Buf *out, const Binding *rb, const char *ct,
+                                    const char *bn) {
+    emit_binding_spine_reap_x(ce, out, rb, ct, bn, false);
+}
 static void emit_let_spine_reap(CE *ce, const Expr *let, uint32_t i, const char *ct,
                                 const char *bn) {
     if (!let || (let->kind != EX_LET && let->kind != EX_LETREC) || i >= let->as.let_.n)
         return;
-    emit_binding_spine_reap(ce, NULL, let->as.let_.bindings[i].binding, ct, bn);
+    const Binding *rb = let->as.let_.bindings[i].binding;
+    /* A local lent to a performing callee (spine_reap_cps_lend): reaped when
+     * the walk passes with the callees' CPS lend masks counted. */
+    bool lend_ok = rb && !rb->drops_local_owned && !rb->drops_local_owned_reaped &&
+                   rb->spine_reap_cps_lend &&
+                   emit_let_spine_reapable_cps_lend(ce->ctx, let, i);
+    emit_binding_spine_reap_x(ce, NULL, rb, ct, bn, lend_ok);
 }
 
 /* cps-let-bound-sum-payload-box-leaks: ...and a value-struct payload the

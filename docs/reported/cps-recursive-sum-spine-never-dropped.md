@@ -60,16 +60,40 @@ now TUR-E0500, as the let-bound spelling already was
 
 Fixture: `cps-recursive-sum-spine-dropped` (leak-checked).
 
+## Fixed: a local lent to a performing callee (2026-12-13)
+
+`(let [s (build 3)] (handle (sum-ticks s) ..))`, and the same `let` in a
+performing caller, `(let [s (build n)] (+ n (sum-ticks s)))`, now reap the
+spine at the entry boundary, as a fresh argument is reaped.
+
+The elaborator read the hand-off as a real move: `sum-ticks` performs, so its
+direct lend mask (`nonretain_ptr_param_mask`) leaves the parameter out. Such a
+local is now flagged `spine_reap_cps_lend` (`src/compiler/elab_forms.c`): a
+candidate for the CPS reap alone, never for a direct drop. The CPS backend
+then asks the strict confinement walk again (`emit_let_spine_reapable_cps_lend`,
+`src/compiler/emit_core.c`) with two changes:
+
+- a `perform` is no escape;
+- a static callee's `own_cps_lend_mask` bit counts as a lend.
+
+That mask is final only at emit time. The walk still treats every other
+hand-off as an escape. In that mode it also reads into a `handle`, whose value
+is its body's or a clause's; the direct answers are unchanged.
+
+The reap waits for every resume, so a `^multishot` resume reads a live spine.
+A continuation a handler stores in a global and resumes after the entry has
+exited finds it too, because the reap list is parked meanwhile. A callee that
+takes its parameter apart does not discharge it on this path, so nothing is
+freed twice. That was checked with a match before the perform, a match after
+it, and a call handing back the tail.
+
+Fixture: `cps-recursive-sum-spine-lent-local-reaped` (leak-checked; compiled,
+`turi` and the JIT print the same).
+
 ## Still open
 
 Each of these prints the right answer and leaks the sum's nodes:
 
-- **A local lent to a performing callee**,
-  `(let [s (SCons ..)] (handle (sum-ticks s) ..))`. The callee's continuation
-  may be stored in a global and resumed after the caller's scope has ended
-  (effect-stored-k-in-global). So the caller cannot drop `s` at its scope
-  exit on the strength of the callee's parameter mask alone. The entry
-  boundary's reap could do it, as it does for a fresh argument.
 - **A value a handler hands to `resume`**, `(handle (f) (GetSt [] k) (resume k
   (build 4)))`: the performing side's `let` local is bound to the perform's
   result, which nothing marks owned.
@@ -82,13 +106,11 @@ Each of these prints the right answer and leaks the sum's nodes:
 `byval_fnfield_only_product` (`src/compiler/emit_cps_ir.c`) admits a
 recursive sum's own spine as a borrowed bundle of words: every parameter,
 continuation-env copy and slot box borrows the head. The owner is the `let`
-that binds it, which is now reaped, or the caller that passes it fresh,
-which now reaps it too. A local the caller lends, and a perform's result,
-have no owner the analysis can name.
+that binds it, which is now reaped, or the caller that passes it fresh or
+lends it, which now reaps it too. A perform's result has no owner the
+analysis can name.
 
 ## Fix directions
 
-- Reap a lent local at the entry boundary when the callee's
-  `own_cps_lend_mask` bit is set, as a fresh argument is.
 - Mark a perform's result owned when every handler of the effect resumes with
   a fresh value. That is not knowable per perform site in general.
