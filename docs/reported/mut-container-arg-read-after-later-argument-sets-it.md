@@ -12,7 +12,10 @@ any such local in a function the CPS backend lowers.
 `emit_arg_spill_ctype` (`src/compiler/emit_core.c`) now spills a `^mut`
 local held as one pointer word -- a container, or a heap record -- ahead of
 a later argument that runs code, as it always spilled a scalar. Only a bare
-local is spilled, typed by its recorded C type. Fixture:
+local is spilled, typed by its recorded C type. So is a captured `^mut`'s
+read out of its cell, `(.v cell)`, which `emit_arg_keep_order` types by the
+read's resolved type. Under `--enable=owned-containers`, `ov_cell_own`
+already refuses a cell whose read sits beside a write. Fixture:
 `mut-container-arg-read-in-order`.
 
 ```turmeric

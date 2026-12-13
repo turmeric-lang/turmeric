@@ -5753,6 +5753,19 @@ char *emit_arg_keep_order(EmitCtx *ctx, Buf *body, Expr *const *args,
         if (!emit_arg_is_plain(args[j])) later = true;
     if (!later) return v;
     const char *ct = emit_arg_spill_ctype(emitted, v);
+    if (!ct) {
+        /* (and a captured `^mut`'s read, `(.v cell)`, of a container or a
+         * heap record: the cell's own word, which owns nothing either) */
+        const Expr *ge = emitted;
+        while (ge && ge->kind == EX_ASCRIBE) ge = ge->as.ascribe_.inner;
+        const Expr *ce = ge && ge->kind == EX_GET_FIELD ? ge->as.get_field_.struct_expr : NULL;
+        if (ce && ce->kind == EX_VAR && ce->as.var.binding && ce->as.var.binding->is_mut_cell) {
+            Type rt = emit_resolve_type(ctx, ge->type);
+            const char *cn = (rt.kind == TY_ADT || rt.kind == TY_APP) && type_is_heap_adt(rt)
+                                 ? type_c_name(rt) : NULL;
+            if (cn && strchr(cn, '*')) ct = cn;
+        }
+    }
     if (!ct) return v;
     char *tmp = fresh_tmp(ctx);
     indent_buf(body, ctx->indent);
