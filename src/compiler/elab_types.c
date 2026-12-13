@@ -3799,6 +3799,15 @@ Expr *elab_ascribe(Elab *e, const Form *call) {
     /* Build ascription node — the expression's type is overridden by the ascribed type
      * for downstream type-checking purposes. Type is erased at codegen. */
     elab_ground_free_poly_call(e, inner, ascribed);
+    /* let-generalized-sum-local-ascribed-not-bridged: the same for a LOCAL
+     * bound to such a call -- `(let [loc (Err (Pos 3 5))] (:: loc (Result
+     * (Vec int) Pos)))`.  Left open, `loc` rode the erased carrier and the
+     * ascription assigned that word to the by-value monomorph; grounded, the
+     * local (and its constructor) is built at the ascribed type. */
+    if (inner->kind == EX_VAR && inner->as.var.binding &&
+        !type_eq(inner->type, *ascribed) &&
+        elab_ground_open_poly_local(e, inner->as.var.binding, ascribed))
+        inner->type = inner->as.var.binding->type;
     Expr *out = expr_new(e->arena, EX_ASCRIBE, *ascribed, call->span);
     out->as.ascribe_.inner = inner;
     out->as.ascribe_.type_form = type_form;

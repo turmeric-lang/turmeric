@@ -1,5 +1,23 @@
 # An effectful function called through a local name is refused
 
+**Narrowed a seventh time 2026-12-09: a PURE captureless lambda called from
+another lambda in a performing function runs** -- `(let [g (fn [x : int] :
+int (+ x 1)) f (fn [] : int (g 10))] (+ (f) (perform (Ask))))` evicted the
+function (`BODY-STRUCT-CORE`: the `let g = __fn_N` node). `g` is kept as an
+alias because `f` captures it (`cps_ir_kept_global_alias`), but
+`cps_ir_let_global_fn_alias` refused it whenever the `let` body performed:
+it asked `closure_binding_escapes`, which reads every `perform` as an escape
+-- a guard for an env a second resume could free twice. An alias's value is a
+global's address, with no env, so it now asks
+`closure_binding_escapes_reaped`, which still walks the perform's arguments
+(`src/passes/cps_ir.c`). A capturing `g`, and a `g` that performs, already
+took other routes and ran. Pinned by
+`tests/fixtures/cps-pure-lambda-called-from-closure` (leak-checked; the
+perform after and before the call, a chain of two helpers, and a
+`^multishot` handler resuming twice; every line equals `tur --interpret`,
+which needed its own fix -- see
+[aggregate-mut-captured-by-lambda-copied-compiled](aggregate-mut-captured-by-lambda-copied-compiled.md)).
+
 **Narrowed a sixth time 2026-11-07: a capturing `letrec` of SEVERAL members
 runs** -- `(letrec [ev (fn [i] ... (perform (Ask)) ... (od ...)) od (fn [i]
 ... (ev ...))] (ev 4))`, the members capturing one another and a local of the

@@ -8,6 +8,7 @@
 #include "effect.h"   /* effect_row_is_empty */
 #include "builtins.h"
 #include "globals.h"
+#include "drop_glue_exits.h" /* drop_glue_handed_by_return */
 
 /* The elaborator's free-variable walker (elab_internal.h): a direct-dispatch
  * match's guard reads (build_direct_match_term). */
@@ -96,7 +97,9 @@ typedef struct CpsB {
      * leaves behind, outermost first.  `glue` marks an injected scope-exit
      * drop (which a `return` that already handed the value on skips), `raw`
      * one the O1-b plan emits by delegation.  cps_return fires them. */
-    struct { const Expr *body; bool glue, raw; } open_exits[64];
+    /* (`defer`: the EX_DEFER node itself, when there is one -- an
+     * owned-containers drop the `return` hands on is skipped by it) */
+    struct { const Expr *body; const Expr *defer; bool glue, raw; } open_exits[64];
     uint32_t       n_open;
     bool           open_overflow;
 } CpsB;
@@ -1708,8 +1711,37 @@ static CTerm *ccont_reap_after(CpsB *b, const Expr *let, uint32_t idx, CTerm *re
     return build_letraw(b, call, fresh_cvar(b, NULL), rest);
 }
 
+/* cps-mut-cell-never-freed: a `^mut` cell the `let` may free
+ * (emit_let_mut_cell_freeable, the direct emitter's rule) has no scope exit
+ * here, so it is registered on the outermost DK entry's reap list as soon as
+ * it is bound, as a cloneable continuation is above; the emitter writes the
+ * registration (emit_dk_cell_reap). */
+bool emit_let_mut_cell_freeable(const Expr *let, uint32_t idx);
+static const BuiltinSpec g_cell_reap_spec = {
+    "__dk_reap_cell", NULL, 1, 1, {.kind = TY_INT}, {.kind = TY_INT},
+    BS_FUNC_CALL, "__dk_reap_cell", NULL
+};
+static CTerm *cell_reap_after(CpsB *b, const Expr *let, uint32_t idx, CTerm *rest) {
+    const Binding *bd = let->as.let_.bindings[idx].binding;
+    Span sp = let->as.let_.bindings[idx].init ? let->as.let_.bindings[idx].init->span
+                                               : let->span;
+    Expr *v = expr_new(b->a, EX_VAR, bd->type, sp);
+    v->as.var.binding = (Binding *)bd;
+    Expr **args = (Expr **)arena_alloc(b->a, sizeof(Expr *));
+    args[0] = v;
+    Expr *call = expr_new(b->a, EX_BUILTIN, TYPE_INT, sp);
+    call->as.builtin.spec = &g_cell_reap_spec;
+    call->as.builtin.args = args;
+    call->as.builtin.n = 1;
+    return build_letraw(b, call, fresh_cvar(b, NULL), rest);
+}
+
 static CTerm *cps_bind_let_init(CpsB *b, const Expr *let, uint32_t idx, CVar bx, CTerm *rest) {
     Expr *init = (Expr *)let->as.let_.bindings[idx].init;
+    if (let->kind == EX_LET && let->as.let_.bindings[idx].binding &&
+        let->as.let_.bindings[idx].binding->is_mut_cell &&
+        emit_let_mut_cell_freeable(let, idx))
+        rest = cell_reap_after(b, let, idx, rest);
     if (let->kind == EX_LET && let->as.let_.bindings[idx].binding &&
         emit_let_binding_ccont_owned(let, idx))
         rest = ccont_reap_after(b, let, idx, rest);
@@ -3815,6 +3847,7 @@ static void open_exit_push(CpsB *b, const Expr *body, bool glue, bool raw) {
         return;
     }
     b->open_exits[b->n_open].body = body;
+    b->open_exits[b->n_open].defer = NULL;
     b->open_exits[b->n_open].glue = glue;
     b->open_exits[b->n_open].raw = raw;
     b->n_open++;
@@ -3841,13 +3874,17 @@ static void open_exits_push_for_item(CpsB *b, const Expr *e, uint32_t i) {
     uint32_t glue_at = do_trailing_glue_at(e);
     for (uint32_t j = 0; j < i && j < glue_at; j++) {
         const Expr *it = ascribe_peel(items[j]);
-        if (it && it->kind == EX_DEFER)
+        if (it && it->kind == EX_DEFER) {
             open_exit_push(b, it->as.defer_.body, it->as.defer_.is_drop_glue, false);
+            if (!b->open_overflow) b->open_exits[b->n_open - 1].defer = it;
+        }
     }
     for (uint32_t j = glue_at; j < e->as.do_.n; j++) {
         const Expr *it = ascribe_peel(items[j]);
-        if (it && it->kind == EX_DEFER)
+        if (it && it->kind == EX_DEFER) {
             open_exit_push(b, it->as.defer_.body, true, false);
+            if (!b->open_overflow) b->open_exits[b->n_open - 1].defer = it;
+        }
     }
 }
 
@@ -3898,6 +3935,11 @@ static bool ret_value_moves_binding(const Expr *v, const Binding *bd) {
  * earlier (return_.moved). */
 static bool open_exit_skipped(CpsB *b, uint32_t k, const Expr *ret) {
     if (!b->open_exits[k].glue && !b->open_exits[k].raw) return false;
+    /* An owned-containers drop of a local the `return` hands on
+     * (return_.owned_hands): the direct emitter skips it the same way --
+     * run, it frees what the caller receives. */
+    if (b->open_exits[k].defer && drop_glue_handed_by_return(b->open_exits[k].defer, ret))
+        return true;
     const Binding *root = open_exit_glue_root(b->open_exits[k].body);
     if (!root) return false;
     if (ret_value_moves_binding(ret->as.return_.value, root)) return true;
@@ -4804,7 +4846,14 @@ const Binding *cps_ir_let_global_fn_alias(const Expr *let, uint32_t i) {
     uint32_t ar = src->type.as.fn.arity;
     for (uint32_t j = i + 1; j < let->as.let_.n; j++)
         if (!pap_calls_saturated(let->as.let_.bindings[j].init, vb, ar)) return NULL;
-    if (closure_binding_escapes(let->as.let_.body, vb)) return NULL;
+    /* A `perform` in the body is no escape of the alias: its value is a
+     * global's address, so there is no env for a second resume to free twice
+     * (the reason closure_binding_escapes reads a perform as one).  Only the
+     * perform's arguments could carry it out, and the reaped variant still
+     * walks those.  With the plain check, `(let [g (fn [x] (+ x 1)) f (fn []
+     * (g 10))] (+ (f) (perform (Ask))))` -- a pure lambda called from another
+     * lambda in a performing function -- evicted the function. */
+    if (closure_binding_escapes_reaped(let->as.let_.body, vb)) return NULL;
     if (!pap_calls_saturated(let->as.let_.body, vb, ar)) return NULL;
     return src;
 }

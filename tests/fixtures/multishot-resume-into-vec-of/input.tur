@@ -1,0 +1,44 @@
+;; multishot-resume-into-vec-of-shares-the-vec: a `perform` in a `vec-of`
+;; element after the first used to run after the Vec was made, so each
+;; resumption of a ^multishot handler pushed into the one half-built Vec
+;; (3 + 4 = 7 for w1).  The elements up to the last compound one are now
+;; evaluated first, in order, so every resumption builds its own Vec.
+(defeffect Tick [] : int)
+
+(defn w1 [] : int (vec-len (vec-of 1 2 (perform (Tick)))))
+
+(defn w2 [] : int
+  (let [v (vec-of 1 2 (perform (Tick)))]
+    (vec-len v)))
+
+;; Two performs in a [...] literal: each of the two resumptions of the first
+;; reaches the second, which is resumed twice again.
+(defn w3 [] : int (vec-len [(perform (Tick)) 5 (perform (Tick))]))
+
+;; The sum of the elements, so a pushed-twice Vec shows in the value too.
+(defn w4 [] : int
+  (let [v (vec-of 10 (perform (Tick)) 100)]
+    (+ (vec-get v 0) (+ (vec-get v 1) (vec-get v 2)))))
+
+;; A native call over a Vec after the perform: the interpreter used to
+;; read any call in its argument as "may perform" and leave the multi-shot
+;; path (tur --interpret refused the second resume).
+(defn w5 [] : int (+ (perform (Tick)) (vec-len (vec-of 1 2 3))))
+
+(defn note [s : cstr x : int] : int
+  (do (println s) x))
+
+(defn main [] : int
+  (println (handle (w1) (Tick [] ^multishot k) (+ (resume k 1) (resume k 2))))
+  (println (handle (w2) (Tick [] ^multishot k) (+ (resume k 1) (resume k 2))))
+  (println (handle (w3) (Tick [] ^multishot k) (+ (resume k 1) (resume k 2))))
+  (println (handle (w4) (Tick [] ^multishot k) (+ (resume k 1) (resume k 2))))
+  (println (handle (w5) (Tick [] ^multishot k) (+ (resume k 1) (resume k 2))))
+  ;; Elements still run left to right, once each.
+  (let [v (vec-of (note "a" 1) 2 (note "b" 3) (note "c" 4))]
+    (println (vec-len v)))
+  ;; A variable read before a later element sets it keeps the earlier value.
+  (let [^mut x 1
+        v      (vec-of x (do (set! x 5) x) x)]
+    (println (+ (* 100 (vec-get v 0)) (+ (* 10 (vec-get v 1)) (vec-get v 2)))))
+  0)

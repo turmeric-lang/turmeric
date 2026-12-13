@@ -4901,6 +4901,8 @@ static bool bc_is_b(const Binding *x, const Binding *b) {
     return false;
 }
 
+bool owned_container_type(const Type *t);   /* elab_owned.c */
+
 /* A value of this kind may carry a pointer into the spine (or into an owned
  * payload box): anything but a non-pointer scalar. */
 static bool bc_kind_can_alias(TypeKind k) {
@@ -5197,11 +5199,21 @@ static bool box_uses_confined(const Expr *e, const Binding *b, bool confined) {
                      * is not one -- the spine drop (emit_adt_glue_field_drops)
                      * never frees a cstr field, so the string outlives it
                      * wherever it is kept.  `(Let x v body)` handing `x` to
-                     * `map-assoc` kept the whole tree alive. */
+                     * `map-assoc` kept the whole tree alive.
+                     * sum-with-container-arm-node-never-freed: nor, flag off,
+                     * is a container binder (`(Cons v r)` over `(Cons (Vec
+                     * int) L)`): nothing owns a container there, the drop
+                     * frees the spine boxes and never the handle, so `(vec-len
+                     * v)` -- an inline-C callee no inference vouches for --
+                     * kept every such list's spine alive.  Under
+                     * --enable=owned-containers the analysis frees containers,
+                     * so the binder stays an alias there. */
                     for (uint32_t j = 0; j < pt->n_bindings; j++)
                         if (pt->bindings[j] &&
                             bc_kind_can_alias(pt->bindings[j]->type.kind) &&
-                            pt->bindings[j]->type.kind != TY_CSTR)
+                            pt->bindings[j]->type.kind != TY_CSTR &&
+                            (g_opt_owned_containers ||
+                             !owned_container_type(&pt->bindings[j]->type)))
                             bc_push_alias(pt->bindings[j]);
                     if (pt->is_var && pt->var_binding)
                         bc_push_alias(pt->var_binding);
@@ -5668,8 +5680,9 @@ char *fresh_tmp(EmitCtx *ctx) {
  * combination of them) and a later argument is not itself such a plain read:
  * anything else can run a call or an assignment.  A literal, an immutable
  * binding and a temp are never spilled, so the emitted C changes only at the
- * lists that could have been read out of order.  Only scalar values are
- * spilled; an aggregate keeps the old order, since a struct copy is an
+ * lists that could have been read out of order.  Scalar values are spilled,
+ * and a local held as one pointer word (a container, a heap record, an rc);
+ * a by-value aggregate keeps the old order, since a struct copy is an
  * ownership question too.  The raw value is spilled, before any bridge the
  * caller wraps around it, so the temp has the value's own representation. */
 /* True when emitting `e` cannot run anything: a literal, a read, or a pure
@@ -5703,7 +5716,22 @@ static bool emit_arg_is_plain(const Expr *e) {
 }
 
 static const char *emit_arg_spill_ctype(const Expr *e, const char *text) {
-    if (!type_kind_is_order_spillable(e->type.kind)) return NULL;
+    if (!type_kind_is_order_spillable(e->type.kind)) {
+        /* mut-container-arg-read-after-later-argument-sets-it: a value held
+         * as one pointer word -- a container, a heap record -- is
+         * copied by a read too, and the copy owns nothing: the variable
+         * keeps the value it held, and its owner frees it as before.
+         * Only a bare local, spelled as it was declared (its recorded C
+         * type), so a specialization's type variables never reach the
+         * spelling. */
+        if (e->type.kind != TY_ADT && e->type.kind != TY_APP)
+            return NULL;
+        bool id = text && *text && (isalpha((unsigned char)*text) || *text == '_');
+        for (const char *q = text; id && *q; q++)
+            if (!isalnum((unsigned char)*q) && *q != '_') id = false;
+        const char *rec = id ? emit_localvar_lookup_ctype(text) : NULL;
+        return rec && strchr(rec, '*') ? rec : NULL;
+    }
     /* A bare name with a recorded C type is spelled the way it was declared
      * (a float can ride an int64_t carrier, and converting it would change
      * the value, not just the order). */
@@ -5725,6 +5753,19 @@ char *emit_arg_keep_order(EmitCtx *ctx, Buf *body, Expr *const *args,
         if (!emit_arg_is_plain(args[j])) later = true;
     if (!later) return v;
     const char *ct = emit_arg_spill_ctype(emitted, v);
+    if (!ct) {
+        /* (and a captured `^mut`'s read, `(.v cell)`, of a container or a
+         * heap record: the cell's own word, which owns nothing either) */
+        const Expr *ge = emitted;
+        while (ge && ge->kind == EX_ASCRIBE) ge = ge->as.ascribe_.inner;
+        const Expr *ce = ge && ge->kind == EX_GET_FIELD ? ge->as.get_field_.struct_expr : NULL;
+        if (ce && ce->kind == EX_VAR && ce->as.var.binding && ce->as.var.binding->is_mut_cell) {
+            Type rt = emit_resolve_type(ctx, ge->type);
+            const char *cn = (rt.kind == TY_ADT || rt.kind == TY_APP) && type_is_heap_adt(rt)
+                                 ? type_c_name(rt) : NULL;
+            if (cn && strchr(cn, '*')) ct = cn;
+        }
+    }
     if (!ct) return v;
     char *tmp = fresh_tmp(ctx);
     indent_buf(body, ctx->indent);
@@ -9598,6 +9639,17 @@ char *emit_builtin(EmitCtx *ctx, Buf *body, const Expr *e) {
              * -- cast through intptr_t so non-int args don't trip C's
              * "incompatible pointer/int" warning.  Keyed on c_op identity to
              * match the elab-side wildcard in elab_call.c. */
+            if (spec->c_op && strcmp(spec->c_op, "__dk_reap_cell") == 0 && n == 1) {
+                /* cps-mut-cell-never-freed (cps_ir.c, cell_reap_after). */
+                const Expr *a0 = e->as.builtin.args[0];
+                while (a0 && a0->kind == EX_ASCRIBE) a0 = a0->as.ascribe_.inner;
+                char *rg = emit_dk_cell_reap(ctx, a0 && a0->kind == EX_VAR
+                                                      ? a0->as.var.binding : NULL,
+                                             arg_strs[0]);
+                buf_puts(&out, rg);
+                free(rg);
+                break;
+            }
             bool cast_args = (spec->c_op && strcmp(spec->c_op, "cons") == 0);
             buf_printf(&out, "%s(", spec->c_op);
             for (uint32_t i = 0; i < n; i++) {

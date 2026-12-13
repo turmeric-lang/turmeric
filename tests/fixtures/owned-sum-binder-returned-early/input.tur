@@ -1,0 +1,51 @@
+;; owned-containers P5: an early `return` of the container binder of a match
+;; on an optional-container or carrier-sum local built fresh,
+;; `(match o (Some v) (do (when d (return v)) ..) ..)`, hands the local on:
+;; the function is a fresh source, so the caller frees what it reads and a
+;; push takes it.  It used to count as a view, and the value leaked.
+(defn maybe [n : int] : (Option (Vec int))
+  (if (< n 0) (None) (Some (vec-of n n))))
+(defn mk [n : int] : (Result (Vec int) cstr)
+  (if (> n 0) (ok (vec-of n n n)) (err "e")))
+(defn ap [f : (fn [int] int) x : int] : int (f x))
+(defn rpay [d : bool n : int] : (Vec int)
+  (let [o (maybe n)]
+    (match o
+      (Some v) (do (when d (return v)) (println (vec-len v)) (vec-new))
+      (None) (vec-of 4))))
+(defn rpay-cps [d : bool n : int] : (Vec int)
+  (let [o (maybe n)]
+    (match o
+      (Some v) (do (when d (return v)) (println (ap (fn [x : int] : int x) (vec-len v))) (vec-new))
+      (None) (vec-of 4))))
+(defn rsum [d : bool n : int] : (Vec int)
+  (let [r (mk n)]
+    (match r
+      (Ok v) (if d (return v) (vec-of 1 1 1 1 1))
+      (Err e) (vec-new))))
+(defn rsum-after [d : bool n : int] : (Vec int)
+  (let [r (mk n)
+        k 7]
+    (match r
+      (Ok v) (when d (return v))
+      (Err e) (println e))
+    (println (match r (Ok v) (vec-len v) (Err e) -1))
+    (vec-of k)))
+(defn main [] : int
+  (println (vec-len (rpay true 3)))
+  (println (vec-len (rpay false 3)))
+  (println (vec-len (rpay true -3)))
+  (println (vec-len (rpay-cps true 3)))
+  (println (vec-len (rpay-cps false 3)))
+  (println (vec-len (rpay-cps true -3)))
+  (println (vec-len (rsum true 2)))
+  (println (vec-len (rsum false 2)))
+  (println (vec-len (rsum true -2)))
+  (println (vec-len (rsum-after true 2)))
+  (println (vec-len (rsum-after false 2)))
+  (println (vec-len (rsum-after true -2)))
+  (let [w : (Vec (Vec int)) (vec-new)]
+    (vec-push! w (rpay true 5))
+    (vec-push! w (rsum true 6))
+    (println (+ (vec-len (vec-get w 0)) (vec-len (vec-get w 1)))))
+  0)

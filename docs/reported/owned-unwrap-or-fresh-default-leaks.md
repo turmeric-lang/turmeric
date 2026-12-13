@@ -23,6 +23,55 @@ container on every call: the default when `o` is `Some`, and the value when
 The same program written `(if (some? o) (unwrap o) (vec-new))` is leak-free
 ([owned-get-or-default-arm-local-leaks](../archive/owned-get-or-default-arm-local-leaks.md)).
 
+## Status (2026-12-11): narrowed
+
+`f` and `g` above no longer leak. Under the flag, a call `(unwrap-or o D)`
+whose default only builds a fresh container -- `(vec-new)`, `(mutmap-new)`,
+`(map-new)`, `(set-new)`, `(vec-of <literals>)`, `[<literals>]` -- is
+elaborated as `(match o (Some v) v (None) D)`
+(`elab_owned_unwrap_or_rewrite`, `src/compiler/elab_owned.c`, called from
+`elab_call`), which the owned pass already frees on every path. Moving D into
+the None arm is unobservable: it reads only literals and allocates. Fixture
+`owned-unwrap-or-fresh-default` (leak-checked).
+
+## Status (2026-12-12): any default
+
+The rewrite now takes a default of any shape. A default that is not
+pure-fresh is bound ahead of the `match`, after the Option, so it is still
+evaluated eagerly and in order: `(let [__ov_uwd_N D] (match o ...))` for `o`
+a name, `(let [__ov_uwo_N A __ov_uwd_N D] (match __ov_uwo_N ...))`
+otherwise. The default is then a local the arms hand on or drop. A `let`
+whose body ends in such a call is rewritten before the nested-let merge
+(`elab_let`, `src/compiler/elab_forms.c`), so `(let [o (maybe n)] (unwrap-or
+o (dflt)))` is the one `let` `[o .. __ov_uwd_N ..]`; and a binder of a
+take-hand-off Option local counts as a fresh leaf of a `let`'s value
+(`ov_let_leaves_yield_fresh`). Fixture `owned-unwrap-or-any-default`
+(leak-checked; interpreter, JIT and compiled print the same lines).
+
+Still leaking:
+
+- the Option a local of an outer `let` and the call not that `let`'s tail:
+  `(let [o (maybe n)] (vec-len (unwrap-or o (dflt))))` leaks the default
+  when `o` is `Some`, and `(let [o (maybe n) v (unwrap-or o (vec-of k))]
+  (vec-len v))` leaks both. The hand-written `(let [d (dflt)] (match o (Some
+  v) v (None) d))` in those positions leaks the same way, so this is the
+  owned pass's, not the rewrite's: a nested `let` choosing between an outer
+  local's payload and its own local;
+- `o` a parameter: since 2026-12-12 the function's value is its payload or
+  a fresh container (`owned_vec_returns_fresh_or_param`: the binder of a
+  parameter's `match` is a fresh leaf of a `let`'s value while that fact is
+  computed, as it already was of a bare `match`), so a caller passing a fresh
+  Option, `(f (maybe n))`, frees the value; and one passing an Option local
+  or parameter, `(let [r (f o)] ..)` or `(vec-len (f o))`, frees it where
+  its word differs from `o`'s (`ov_ralias_local` under
+  `g_ov_ralias_payload`: a niche Option's word is its payload or 0, so the
+  same compare as for a container argument). A caller that hands the value
+  on as its own, `(let [o (maybe n) r (f o)] r)` or `(let [o (maybe n)] (f
+  o))`, is fresh too (`ov_let_yields_fresh`). Still leaking: `(f (Some v))`
+  over a local, and `(Some r)` of such a value;
+- `o` read again after the call (its payload handed on), `o` unwrapped twice,
+  or `o` a `^mut` local.
+
 ## Cause
 
 `unwrap-or` (`stdlib/option.tur`) is generic: `(match o (Some v) v (None)

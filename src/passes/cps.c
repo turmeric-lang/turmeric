@@ -1968,6 +1968,11 @@ static bool cps_place_visit(const Expr *c, void *ud) {
  * lives outside a colored body -- a closure env's glue -- reads it. */
 static bool g_cps_owned_drops_kept;
 bool cps_owned_drops_kept(void) { return g_cps_owned_drops_kept; }
+/* byval-struct-captured-by-escaping-lambda: the same question without the
+ * owned-containers flag -- can no continuation of this whole-program compile
+ * be resumed twice? */
+static bool g_cps_resumes_once;
+bool cps_program_resumes_once(void) { return g_cps_resumes_once; }
 
 void cps_color_program(Arena *a, Expr *program) {
     (void)a;
@@ -2138,6 +2143,8 @@ void cps_color_program(Arena *a, Expr *program) {
         g_emit_split == EMIT_SPLIT_NONE && !cps_program_has_multishot(program))
         strip_owned = false;
     g_cps_owned_drops_kept = !strip_owned;
+    g_cps_resumes_once = !g_build_shared_lib && g_emit_split == EMIT_SPLIT_NONE &&
+                         !cps_program_has_multishot(program);
 
     /* owned-containers-plan P6: whether each place drops what a `set!`
      * replaces, decided for the whole program. */
@@ -2385,18 +2392,20 @@ static void mark_fn_needs_cloneable_cps(FnDef *fd) {
     }
 }
 
-/* A rebuilt node of `e`'s kind: what `expr_new` gives (the payload zeroed for
- * the case to fill), plus `e`'s own stamps outside the payload -- the drops
- * after it (any_drop_after, sum_box_drop_after) and the owned-containers
- * facts (owned_*).  Those live on the node, not in its kind's payload, and a
- * node rebuilt without them lost them in every program this pass runs over:
- * the loop-owned argument of a self tail call stopped freeing what it
- * replaced as soon as a `perform` appeared anywhere in the program
- * (docs/archive/cps-pass-drops-node-stamps.md). */
+/* A rebuilt node of `e`: a copy of it, for the case to overwrite the
+ * children it rebuilt.  The copy keeps `e`'s own stamps outside the payload
+ * -- the drops after it (any_drop_after, sum_box_drop_after) and the
+ * owned-containers facts (owned_*); a node rebuilt without them lost them in
+ * every program this pass runs over: the loop-owned argument of a self tail
+ * call stopped freeing what it replaced as soon as a `perform` appeared
+ * anywhere in the program (docs/archive/cps-pass-drops-node-stamps.md).  It
+ * keeps the payload's flags too: zeroing the payload and copying back only
+ * the children dropped every other field the case did not name -- a `set!`'s
+ * `release_old`, so a `^mut` rc local leaked each value it overwrote in a
+ * unit with an effect (set-release-lost-in-effect-unit). */
 static Expr *cps_rebuilt_node(Arena *a, const Expr *e) {
     Expr *out = (Expr *)arena_alloc(a, sizeof(Expr));
     *out = *e;
-    memset(&out->as, 0, sizeof out->as);
     return out;
 }
 

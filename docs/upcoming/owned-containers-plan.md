@@ -515,7 +515,7 @@ the flag forced on (a user experiments file enabling it for every fixture):
   `errors/owned-global-sum-container-set` now refuses a Result of a Vec and
   an optional container that starts from another global's Vec. Filed on
   the way, flag-independent:
-  [set-bang-of-local-with-open-type-refused](../reported/set-bang-of-local-with-open-type-refused.md).
+  [set-bang-of-local-with-open-type-refused](../archive/set-bang-of-local-with-open-type-refused.md).
 - **A struct global's optional container field (2026-12-03): the same 18
   refused.** A struct global with an `(Option (Vec int))` field, its own or
   a nested part's, is a place; a `set!` frees the container the new value
@@ -584,9 +584,9 @@ the flag forced on (a user experiments file enabling it for every fixture):
   `owned-global-thread-local-struct-leaves`' two workers released their
   `rc` fields on two threads at once, which races on the rc runtime's
   process-wide free queue (about one run in 36, flag-independent:
-  [rc-release-on-two-threads-races](../reported/rc-release-on-two-threads-races.md)).
-  The fixture now runs its workers one after the other (no crash in 150
-  ASan runs); no other ASan error. Flag off: 4587 passed, 0 failed. New
+  [rc-release-on-two-threads-races](../archive/rc-release-on-two-threads-races.md),
+  resolved 2026-12-09: the free queue is per thread and the registry locked,
+  and the fixture runs its two workers at once again). No other ASan error. Flag off: 4587 passed, 0 failed. New
   fixture: `owned-global-thread-local-sums` (leak-checked).
 - **A global sum whose constructors hold closures (2026-12-03): the same
   18 refused.** A defdata of closures (by value or a node), an `(Option (fn

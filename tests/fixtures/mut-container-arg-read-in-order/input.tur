@@ -1,0 +1,27 @@
+;; mut-container-arg-read-after-later-argument-sets-it: an argument list is
+;; read left to right.  A `^mut` local held as one pointer word -- a Vec, a
+;; mutable map, a heap record -- passed ahead of an argument that `set!`s it
+;; is read before that argument runs, on every engine, as a scalar local
+;; always was -- a captured one, read out of its cell, included.
+
+(defstruct ^heap Box [n : int])
+
+(defn pick [a : (Vec int) i : int] : int (vec-get a i))
+(defn map-n [m : (MutableMap int int) k : int] : int (+ (* 10 (mutmap-len m)) k))
+(defn box-n [b : Box k : int] : int (+ (* 10 (.n b)) k))
+(defn sum2 [a : int b : int] : int (+ (* 10 a) b))
+
+(defn main [] : int
+  (let [^mut v (vec-of 1 2)]
+    (println (pick v (do (set! v (vec-of 7 8 9)) 0)))
+    (println (vec-len v)))
+  (let [^mut m (:: (mutmap-new) (MutableMap int int))]
+    (println (map-n m (do (set! m (mutmap-new)) (mutmap-set! m 1 1 1) (mutmap-set! m 2 2 2) 3))))
+  (let [^mut b (Box 4)]
+    (println (box-n b (do (set! b (Box 5)) 6))))
+  (let [^mut v (vec-of 1 2) f (fn [] : int (do (set! v (vec-of 4 5 6 7)) 0))]
+    (println (pick v (f)))
+    (println (vec-len v)))
+  (let [^mut x 1]
+    (println (sum2 x (do (set! x 5) 0))))
+  0)

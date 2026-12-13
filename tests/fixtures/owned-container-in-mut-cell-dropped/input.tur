@@ -1,0 +1,99 @@
+;; owned-container-in-mut-cell-never-dropped: a `^mut` container local that a
+;; lambda captures lives in a TurMutCell.  The cell owns what it holds when
+;; every read of its value is lent to a call and nothing writes the cell
+;; beside a read, every `set!` stores a fresh container, and the lambdas over
+;; it are only called -- by the `let`, or by a callee that only calls them.
+;; Each `set!` then frees the container it replaces, the lambda's own
+;; included, and the cell's free drops the last one.
+
+(defeffect Choose [] : int)
+
+(defn twice [h : (fn [] int)] : int (+ (h) (h)))
+
+(defn call-n [h : (fn [] int) n : int] : int
+  (let [^mut i 0 ^mut s 0]
+    (while (< i n)
+      (set! s (+ s (h)))
+      (set! i (+ i 1)))
+    s))
+
+(defn mk [n : int] : (Vec int) (vec-of n n n n))
+
+;; one write, read through the lambda after it
+(defn one-write [] : int
+  (let [^mut v (vec-of 1 2) f (fn [] : int (vec-len v))]
+    (set! v (vec-of 1 2 3))
+    (f)))
+
+;; a write per loop step, the lambda and the alias both reading
+(defn loop-writes [] : int
+  (let [^mut v   (vec-of 1 2)
+        f        (fn [] : int (vec-len v))
+        ^mut i   0
+        ^mut acc 0]
+    (while (< i 5)
+      (set! v (vec-of i i i))
+      (set! i (+ i 1))
+      (set! acc (+ acc (+ (f) (vec-len v)))))
+    acc))
+
+;; a mutable map, written through between the replacements
+(defn map-writes [] : int
+  (let [^mut m (:: (mutmap-new) (MutableMap int int))
+        f      (fn [] : int (mutmap-len m))]
+    (mutmap-set! m 1 1 2)
+    (set! m (mutmap-new))
+    (mutmap-set! m 3 3 4)
+    (mutmap-set! m 5 5 6)
+    (f)))
+
+;; two lambdas over one cell of strings
+(defn two-lambdas [] : cstr
+  (let [^mut v (vec-of "a" "b")
+        f      (fn [] : int (vec-len v))
+        g      (fn [] : cstr (vec-get v 0))]
+    (set! v (vec-of "c"))
+    (if (= (f) 1) (g) "no")))
+
+;; the lambda writes the cell itself
+(defn lambda-writes [] : int
+  (let [^mut v (vec-of 1 2) f (fn [] : int (do (set! v (vec-of 4 5 6 7)) (vec-len v)))]
+    (+ (f) (vec-len v))))
+
+;; a reader handed to a callee that only calls it
+(defn reader-passed [] : int
+  (let [^mut v (vec-of 1 2) f (fn [] : int (vec-len v))]
+    (set! v (vec-of 1 2 3))
+    (twice f)))
+
+;; a writer called in a loop by a callee, and run by the value of a set!
+(defn writer-passed [] : int
+  (let [^mut v (vec-of 1 2)
+        f      (fn [] : int (do (set! v (vec-of 1 1 1 1 1)) (vec-len v)))]
+    (set! v (mk (f)))
+    (+ (vec-len v) (call-n f 3))))
+
+;; a lambda literal handed to a callee that only calls it
+(defn literal-passed [] : int
+  (let [^mut v (vec-of 1 2)]
+    (+ (twice (fn [] : int (do (set! v (vec-of 9)) (vec-len v))))
+       (vec-get v 0))))
+
+;; around a one-shot perform
+(defn around-perform [] : int
+  (let [^mut v (vec-of 1 2) f (fn [] : int (do (set! v (vec-of 1 2 3)) (vec-len v)))]
+    (let [c (perform (Choose))]
+      (set! v (vec-of c c))
+      (+ (twice f) (vec-len v)))))
+
+(defn main [] : int
+  (println (one-write))
+  (println (loop-writes))
+  (println (map-writes))
+  (println (two-lambdas))
+  (println (lambda-writes))
+  (println (reader-passed))
+  (println (writer-passed))
+  (println (literal-passed))
+  (println (handle (around-perform) (Choose [] k) (resume k 10)))
+  0)

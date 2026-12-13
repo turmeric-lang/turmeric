@@ -8276,6 +8276,7 @@ static Expr *elab_method_call_impl(Elab *e, const Form *call) {
                             out->as.get_field_.field_idx = i;
                             out->as.get_field_.adt_def = adt;
                             out->as.get_field_.adt_ctor = ctor;
+                            elab_affine_field_read_moves(out);
                             /* effect-row-lost-through-a-constructor-argument:
                              * bind a control-bearing receiver out of the field
                              * read -- see elab_hoist_control_operands. */
@@ -8305,6 +8306,12 @@ static Expr *elab_method_call_impl(Elab *e, const Form *call) {
                             {
                                 Expr *rs = elab_bind_rc_struct_temp(e, out);
                                 if (rs != out) return rs;
+                            }
+                            /* fnfield-of-temp-struct-never-released: and one
+                             * whose closures the read does not take. */
+                            {
+                                Expr *fs = elab_bind_fnfield_struct_temp(e, out);
+                                if (fs != out) return fs;
                             }
                             return elab_hoist_control_operands(e, out);
                         }

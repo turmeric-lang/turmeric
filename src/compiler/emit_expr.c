@@ -8,6 +8,7 @@
 #include "mono_specs.h" /* VBM3: van Laarhoven lens dispatch redirect */
 #include "stack_guard.h" /* emit-depth-guard-loses-race-with-asan-stack */
 #include "async_payload.h" /* await-of-spawn-returning-option-segfaults */
+#include "drop_glue_exits.h" /* emit_let_rc_cell_released, shared with turi */
 
 /* elab_owned.c: the descriptor a persistent Map's container value is freed
  * by (owned-containers-plan P7 N). */
@@ -3582,16 +3583,43 @@ static bool mut_cell_is_receiver(const Expr *r, const Binding *cell) {
     return r && r->kind == EX_VAR && r->as.var.binding == cell;
 }
 
+/* cps-mut-cell-never-freed: set while the CPS pass asks
+ * (emit_let_mut_cell_freeable).  Its free is the outermost DK entry's exit,
+ * after every resume the entry sees, so a `perform` lets nothing of the cell
+ * out; a scope-exit free (the direct emitter's, the interpreter's) could run
+ * before a second resume re-runs the scope, and keeps reading one as an
+ * escape. */
+static bool g_mut_cell_perform_ok;
+
 static bool mut_cell_escapes(const Expr *x, const Binding *cell, int depth) {
     if (!x) return false;
     if (depth > 256) return true;
     switch (x->kind) {
+        case EX_PERFORM:
+            if (!g_mut_cell_perform_ok || !x->as.perform_.perform)
+                return closure_binding_escapes(x, cell);
+            for (uint8_t i = 0; i < x->as.perform_.perform->n_args; i++)
+                if (mut_cell_escapes(x->as.perform_.perform->args[i], cell, depth + 1))
+                    return true;
+            return false;
         case EX_VAR:
             return x->as.var.binding == cell;
         case EX_REINTERPRET:
             return mut_cell_escapes(x->as.reinterpret_.expr, cell, depth + 1);
         case EX_ASCRIBE:
             return mut_cell_escapes(x->as.ascribe_.inner, cell, depth + 1);
+        /* A dereference, a count, or a clone (which takes a count of its own)
+         * of the cell's value lets nothing of the cell out. */
+        case EX_DEREF:
+            return mut_cell_escapes(x->as.deref_.expr, cell, depth + 1);
+        case EX_RC_COUNT:
+            return mut_cell_escapes(x->as.rc_count_.expr, cell, depth + 1);
+        case EX_RC_CLONE:
+            return mut_cell_escapes(x->as.rc_clone_.expr, cell, depth + 1);
+        case EX_RC_DROP:
+            return mut_cell_escapes(x->as.rc_drop_.expr, cell, depth + 1);
+        case EX_RC_OF:
+            return mut_cell_escapes(x->as.rc_of_.expr, cell, depth + 1);
         case EX_GET_FIELD:
             if (mut_cell_is_receiver(x->as.get_field_.struct_expr, cell)) return false;
             return mut_cell_escapes(x->as.get_field_.struct_expr, cell, depth + 1);
@@ -3693,8 +3721,11 @@ static bool let_binding_mut_cell_freeable(EmitCtx *ctx, const Expr *e, uint32_t 
         const Expr *init = e->as.let_.bindings[j].init;
         while (init && init->kind == EX_ASCRIBE) init = init->as.ascribe_.inner;
         if (init && init->kind == EX_CLOSURE && mut_cell_closure_captures(init, b)) {
-            /* A sibling closure in this same let: freed by the same rule. */
-            if (!let_binding_env_freeable(e, j) ||
+            /* A sibling closure in this same let: freed by the same rule.
+             * (The CPS question: one that does not outlive the let, a
+             * perform being no escape -- g_mut_cell_perform_ok.) */
+            if ((g_mut_cell_perform_ok ? closure_let_binding_escapes_reaped(e, j)
+                                       : !let_binding_env_freeable(e, j)) ||
                 !init->as.closure_.closure->fn ||
                 mut_cell_escapes(init->as.closure_.closure->fn->body, b, 0))
                 return false;
@@ -3712,6 +3743,64 @@ static bool let_binding_mut_cell_freeable(EmitCtx *ctx, const Expr *e, uint32_t 
         if (mut_cell_escapes(e->as.let_.bindings[j].init, b, 0)) return false;
     }
     return !mut_cell_escapes(e->as.let_.body, b, 0);
+}
+
+/* cps-mut-cell-never-freed: the CPS pass's question (cps_bind_let_init):
+ * may binding `idx` of `let`, a `^mut` cell, be freed once the `let` is done
+ * with it?  The direct emitter's rule, with no context. */
+bool emit_let_mut_cell_freeable(const Expr *let, uint32_t idx) {
+    if (!let || let->kind != EX_LET || idx >= let->as.let_.n) return false;
+    g_mut_cell_perform_ok = true;
+    bool ok = let_binding_mut_cell_freeable(NULL, let, idx);
+    g_mut_cell_perform_ok = false;
+    return ok;
+}
+
+/* cps-mut-cell-never-freed: the CPS backend's free of a `^mut` cell, which
+ * has no scope exit to free it at: a drop helper for this cell's type (the
+ * value it owns -- a wide box, an rc's count -- then the cell), emitted ahead
+ * of the function, and the cell registered on the outermost DK entry's reap
+ * list (kind 5), after every resume the entry sees.  `x` is the cell word.
+ * Returns the registration, an int64 expression. */
+char *emit_dk_cell_reap(EmitCtx *ctx, const Binding *cb, const char *x) {
+    Buf r; buf_init(&r);
+    Type ct = cb ? emit_resolve_type(ctx, cb->type) : TYPE_INT;
+    const char *cn = type_c_name(ct);
+    if (!cb || !cb->is_mut_cell || !cn || !strchr(cn, '*') || !ctx->pending_handler_fns) {
+        buf_puts(&r, "INT64_C(0)");
+        buf_putc(&r, '\0');
+        return r.data;
+    }
+    char fn[48];
+    snprintf(fn, sizeof fn, "__dk_cell_drop_%d", ctx->tmp_n++);
+    Buf *h = ctx->pending_handler_fns;
+    buf_printf(h, "static void %s(void *__v) {\n", fn);
+    buf_printf(h, "    %s __c = *(%s *)__v;\n", cn, cn);
+    buf_puts(h, "    if (!__c) return;\n");
+    char *bf = emit_mut_cell_box_free(ctx, cb, "__c");
+    if (bf) buf_printf(h, "    %s;\n", bf);
+    free(bf);
+    buf_printf(h, "    %s((void *)__c);\n}\n",
+               regions_enabled() ? "tur_region_free" : "free");
+    /* Region store hook: the reap block outlives any bracket. */
+    buf_printf(&r, "(TUR_REGION_NOTE((int64_t)(intptr_t)(%s)), "
+                   "__dk_reap_spine(%s, (void *[]){(void *)(%s)}, sizeof(void *)), INT64_C(0))",
+               x, fn, x);
+    buf_putc(&r, '\0');
+    return r.data;
+}
+
+bool emit_let_rc_cell_released(const Expr *let, uint32_t idx) {
+    if (!let || let->kind != EX_LET || idx >= let->as.let_.n) return false;
+    const Binding *b = let->as.let_.bindings[idx].binding;
+    if (!b || !b->is_mut_cell) return false;
+    AdtDef *def = NULL;
+    Type args[16];
+    uint8_t n = 0;
+    Type t = b->type;
+    if (!type_extract_adt_app(&t, &def, args, &n) || n != 1 || args[0].kind != TY_RC)
+        return false;
+    return let_binding_mut_cell_freeable(NULL, let, idx);
 }
 
 /* catch-unwind-thunk-closure-leak (Part 2): decide whether let-binding `idx`
@@ -4023,8 +4112,16 @@ static bool emit_call_takes_boxed_elem(EmitCtx *ctx, const Expr *e);
  * call returns is the call's, the arguments' drops notwithstanding. */
 static const Expr *emit_unhoist_owned_args(const Expr *x) {
     if (!x || x->kind != EX_LET || x->as.let_.n == 0) return x;
+    /* (...and the call's value bound last, `__ov_res_N`, when a guard on it
+     * frees an argument the value may wrap: the body's value is that local) */
+    const Binding *res = NULL;
     for (uint32_t i = 0; i < x->as.let_.n; i++) {
         const Binding *b = x->as.let_.bindings[i].binding;
+        if (b && b->name && i + 1 == x->as.let_.n &&
+            strncmp(b->name->name, "__ov_res_", 9) == 0) {
+            res = b;
+            break;
+        }
         if (!b || !b->name || strncmp(b->name->name, "__ov_arg_", 9) != 0) return x;
     }
     const Expr *d = x->as.let_.body;
@@ -4032,6 +4129,11 @@ static const Expr *emit_unhoist_owned_args(const Expr *x) {
     if (!d || d->kind != EX_DO || d->as.do_.n == 0) return x;
     const Expr *c = d->as.do_.items[0];
     while (c && c->kind == EX_ASCRIBE) c = c->as.ascribe_.inner;
+    if (res) {
+        if (!c || c->kind != EX_VAR || c->as.var.binding != res) return x;
+        c = x->as.let_.bindings[x->as.let_.n - 1].init;
+        while (c && c->kind == EX_ASCRIBE) c = c->as.ascribe_.inner;
+    }
     return c && c->kind == EX_CALL ? c : x;
 }
 static bool emit_init_owns_fresh_sum(EmitCtx *ctx, const Expr *init) {
@@ -4389,8 +4491,14 @@ char *emit_let_binding_decl(EmitCtx *ctx, Buf *body, const Expr *e, uint32_t i,
         if (fct && strcmp(fct, "int64_t") == 0 &&
             (b->type.kind == TY_FN || b->type.kind == TY_PTR_VOID))
             buf_printf(body, "%s = (int64_t)(intptr_t)(%s);\n", bn, iv);
-        else if (fL >= 1 && fct[fL - 1] == '*' && ivc &&
-                 strcmp(ivc, "int64_t") == 0)
+        else if (fL >= 1 && fct[fL - 1] == '*' &&
+                 ((ivc && strcmp(ivc, "int64_t") == 0) ||
+                  /* aggregate-mut-captured-by-lambda-copied-compiled: a
+                   * `void *` call-head slot fed a closure read off a
+                   * `^mut` local's TurMutCell, whose generic field read is
+                   * spelled `(int64_t)(cell)->v`.  A word either way, so
+                   * the bridge is right for any initializer. */
+                  b->type.kind == TY_FN || b->type.kind == TY_PTR_VOID))
             /* A concrete-pointer field (a spec's `tur_adt_Vec__float *`)
              * fed the int64 word a carrier primitive returned. */
             buf_printf(body, "%s = (%s)(intptr_t)(%s);\n", bn, fct, iv);
@@ -6578,8 +6686,35 @@ static bool let_binding_vsp_box_freeable(EmitCtx *ctx, const Expr *e,
  * a temp (emit_set_stmt, through the registration below) and the scope frees
  * the last one.  The payload's own glue is not run: a struct of closures in
  * the box leaks them as before rather than guess who else holds them. */
+/* mut-glued-sum-local-set-leaks (residual 1): a stored value whose every
+ * tail is fresh -- `(set! out (match out (Some p) (Some (Pos (.x p) 1)) (None)
+ * (None)))`, an `if` of two constructors -- hands the local a box nothing else
+ * holds just as a bare constructor does.  The tails are walked the way
+ * elab's fresh_sum_walk walks them; a tail that is the old value (`out`) or
+ * any other name is not fresh, and declines the local as before. */
+static bool vsp_value_tails_fresh(EmitCtx *ctx, const Expr *v, int depth) {
+    while (v && v->kind == EX_ASCRIBE) v = v->as.ascribe_.inner;
+    if (!v || depth > 16) return false;
+    switch (v->kind) {
+        case EX_IF:
+            return v->as.if_.else_or_null &&
+                   vsp_value_tails_fresh(ctx, v->as.if_.then_, depth + 1) &&
+                   vsp_value_tails_fresh(ctx, v->as.if_.else_or_null, depth + 1);
+        case EX_MATCH:
+            if (v->as.match_.n_arms == 0) return false;
+            for (uint32_t i = 0; i < v->as.match_.n_arms; i++)
+                if (!vsp_value_tails_fresh(ctx, v->as.match_.arms[i].body, depth + 1))
+                    return false;
+            return true;
+        case EX_DO:
+            return v->as.do_.n > 0 &&
+                   vsp_value_tails_fresh(ctx, v->as.do_.items[v->as.do_.n - 1], depth + 1);
+        default:
+            return emit_init_owns_fresh_sum(ctx, v);
+    }
+}
 static bool vsp_set_value_fresh(const Expr *v, void *ud) {
-    return emit_init_owns_fresh_sum((EmitCtx *)ud, v);
+    return vsp_value_tails_fresh((EmitCtx *)ud, v, 0);
 }
 /* The let body's value when it is the bare `b` (through ascriptions and a
  * `do`'s last item, past owned-container drops trailing it), else NULL: the
@@ -7132,6 +7267,9 @@ static char *emit_let_value(EmitCtx *ctx, Buf *body, const Expr *e) {
     LetrecKnotSave knot_save;
     if (knot) letrec_knot_begin(ctx, e, &knot_save);
     uint32_t ovf_mark = ctx->n_ovf_live;
+    /* Taken before the inits: a lambda's env drop joins the channel as soon
+     * as it is bound, when a later init can `return` (see below). */
+    uint32_t any_scope_mark = ctx->n_any_scope_drops;
     for (uint32_t i = 0; i < e->as.let_.n; i++) {
         const Binding *b = e->as.let_.bindings[i].binding;
         char *bn = name_for_binding(ctx, b);
@@ -7221,15 +7359,48 @@ static char *emit_let_value(EmitCtx *ctx, Buf *body, const Expr *e) {
         indent_buf(body, ctx->indent);
         buf_printf(body, "(void)%s;\n", bn);
         if (knot) letrec_knot_bound(ctx, body, b);
+        /* let-bound-lambda-env-leaks-on-early-return: a non-escaping lambda's
+         * env is freed at every early exit once it is bound -- a `return` in
+         * the body, or in a later binding's init (`(? ...)`), which used to
+         * jump past the trailing free.  Sound for the reasons the trailing free
+         * is: let_binding_env_freeable has ruled out every escape (a `return`
+         * of the lambda included -- the escape walk reads a return's value like
+         * any other), and the closure's result cannot point into its env, so
+         * the value a `return` hoists before the channel fires never reaches
+         * it.  The fall-through paths keep the trailing free. */
+        if (!knot && let_binding_env_freeable(e, i)) {
+            bool exits = body_has_return_or_throw;
+            for (uint32_t j = i + 1; j < e->as.let_.n && !exits; j++)
+                exits = expr_contains_return_or_throw(e->as.let_.bindings[j].init);
+            if (exits) {
+                Buf ds;
+                buf_init(&ds);
+                buf_printf(&ds, "TUR_CLOSURE_DROP(%s)", bn);
+                buf_putc(&ds, '\0');
+                any_scope_drops_push(ctx, ds.data);
+                buf_free(&ds);
+            }
+        }
         free(bn);
         free(iv);
     }
     if (knot) letrec_knot_end(ctx, &knot_save);
 
     /* In scope for the body: an early exit inside it drops these first. */
-    uint32_t any_scope_mark = ctx->n_any_scope_drops;
     for (uint32_t i = 0; i < n_any_free; i++)
         any_scope_drops_push(ctx, any_free_names[i]);
+    /* let-bound-lambda-env-leaks-on-early-return: the trailing (fall-through)
+     * frees of a body that returns; its early exits took the channel, pushed
+     * as each lambda was bound. */
+    if (body_has_return_or_throw && !knot) {
+        for (uint32_t i = 0; i < e->as.let_.n; i++) {
+            if (!let_binding_env_freeable(e, i)) continue;
+            char *en = name_for_binding(ctx, e->as.let_.bindings[i].binding);
+            env_free_names = (char **)realloc(env_free_names,
+                                              (n_env_free + 1) * sizeof(char *));
+            env_free_names[n_env_free++] = en;
+        }
+    }
     /* byval-spine-drop-past-early-exit: the spine drops join the channel, so a
      * `return` inside the body fires them (after hoisting its value to a temp
      * -- emit_stmt.c's return arm) instead of jumping past the trailing free.
@@ -7334,6 +7505,14 @@ static char *emit_let_value(EmitCtx *ctx, Buf *body, const Expr *e) {
         free(vsp_free_names);
         free(vsp_free_types);
         free(vsp_free_glue);
+        /* let-bound-lambda-env-leaks-on-early-return: the fall-through
+         * path's env frees (the returning paths took the channel above). */
+        for (uint32_t i = 0; i < n_env_free; i++) {
+            indent_buf(body, ctx->indent);
+            buf_printf(body, "TUR_CLOSURE_DROP(%s);\n", env_free_names[i]);
+            free(env_free_names[i]);
+        }
+        free(env_free_names);
         g_n_vsp_set = vsp_set_mark;
         ctx->n_ovf_live = ovf_mark;
         /* Close scope */
@@ -20997,7 +21176,17 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                             "TUR_REGION_NOTE_WORDS(__tur_cbox, sizeof *__tur_cbox); "
                             "%s->%s = (int64_t)(intptr_t)__tur_cbox; }\n",
                             val_cty, val_cty, val_cty, cn, lhs, field);
-                        if (!knot_lhs) {
+                        /* (Only when the lambda's result is a scalar, which
+                         * cannot carry the word: `(fn [] : (Option A) (Some
+                         * x))` hands the box out as the payload, and an env
+                         * freed when the call returns -- a spawn's -- would
+                         * free what the result holds.  Otherwise the box is
+                         * left to leak.) */
+                        TypeKind rk = closure->fn ? closure->fn->return_type.kind : TY_UNKNOWN;
+                        bool res_holds = !(rk == TY_NIL ||
+                                           (type_kind_is_order_spillable(rk) &&
+                                            rk != TY_PTR_VOID));
+                        if (!knot_lhs && !res_holds) {
                             if (cbox_fields.len) buf_putc(&cbox_fields, ' ');
                             buf_puts(&cbox_fields, field);
                         }
@@ -21510,6 +21699,22 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
              * (async_payload.h). */
             const bool apl_boxed = async_payload_is_boxed(apl);
             if (apl_boxed) apl_typed = true;
+            /* await-of-tyvar-payload-typed-int: a generic's `A` payload that
+             * this monomorph makes a by-value aggregate.  The base thunk hands
+             * back the carrier -- a pointer to the env's capture box, which
+             * the fiber frees with the env when the body settles -- so copy
+             * the value into a box of its own, the shape the await reads. */
+            /* ...and a sum applied to one, `(Option A)`: the base thunk hands
+             * back the carrier sum, bridged into a box of the monomorph's
+             * by-value sum (emit_carrier_bridge). */
+            Type apl_res = *apl;
+            const bool apl_open_app = apl->kind == TY_APP && type_adt_app_def(apl) &&
+                                      !type_app_is_concrete_adt(apl);
+            if (apl->kind == TY_TYVAR || apl_open_app)
+                apl_res = emit_resolve_type(ctx, *apl);
+            const bool apl_tyvar_boxed = (apl->kind == TY_TYVAR || apl_open_app) &&
+                                         async_payload_is_boxed(&apl_res);
+            if (apl_tyvar_boxed) apl_typed = true;
             /* (async fn-expr) — launch fn-expr in a fiber, return TurFuture* as ptr<void>.
              *
              * Two paths:
@@ -21682,6 +21887,43 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                             buf_puts(pbuf, "    void (*__f)(void) = (void (*)(void))(intptr_t)__env;\n"
                                            "    __f();\n");
                         buf_puts(pbuf, "    return 0;\n}\n\n");
+                    } else if (apl_tyvar_boxed) {
+                        const char *bc = emit_type_c_name(ctx, apl_res);
+                        if (fn_boxed)
+                            buf_puts(pbuf, "    int64_t (*__f)(void *) = *(int64_t (**)(void *))__env;\n"
+                                           "    int64_t __w = __f(__env);\n");
+                        else
+                            buf_puts(pbuf, "    int64_t (*__f)(void) = (int64_t (*)(void))(intptr_t)__env;\n"
+                                           "    int64_t __w = __f();\n");
+                        /* A zero carrier SUM is a valid value -- a nullary
+                         * arm's NULL word (SR2b) -- which the bridge reads
+                         * as tag 0; only a panic leaves no box. */
+                        buf_puts(pbuf, apl_open_app ? "    if (tur_panicking) return 0;\n"
+                                                    : "    if (tur_panicking || !__w) return 0;\n");
+                        buf_printf(pbuf, "    %s *__b = (%s *)malloc(sizeof(%s));\n", bc, bc, bc);
+                        buf_puts(pbuf, "    if (!__b) { fprintf(stderr, \"async: out of memory\\n\"); abort(); }\n");
+                        if (apl_open_app) {
+                            /* The carrier sum, read at the monomorph's sum. */
+                            Buf bb;
+                            buf_init(&bb);
+                            int saved_indent = ctx->indent;
+                            ctx->indent = 4;
+                            char *src = strdup("__w");
+                            char *bv = emit_carrier_bridge(ctx, &bb, src, CK_CARRIER,
+                                                           CK_CONCRETE, apl_res);
+                            ctx->indent = saved_indent;
+                            buf_putc(&bb, '\0');
+                            buf_puts(pbuf, bb.data ? bb.data : "");
+                            buf_printf(pbuf, "    *__b = %s;\n", bv);
+                            /* emit_carrier_bridge owns `src`: it hands it
+                             * back, or frees it and returns its own. */
+                            free(bv);
+                            buf_free(&bb);
+                        } else {
+                            buf_printf(pbuf, "    *__b = *(%s *)(intptr_t)__w;\n", bc);
+                        }
+                        buf_puts(pbuf, "    TUR_REGION_NOTE_WORDS(__b, sizeof *__b);\n"
+                                       "    return (int64_t)(intptr_t)__b;\n}\n\n");
                     } else if (apl_boxed) {
                         /* The thunk at its real prototype -- a typed fat
                          * call casts slot 0 the same way -- and its value
@@ -21865,6 +22107,19 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
              * the rest by cast.  An `int` payload (or an unknown provenance,
              * which the elaborator types `int`) is the word itself. */
             const Type *wpl = &e->as.await_.payload;
+            /* await-of-tyvar-payload-typed-int: a type-variable payload reads
+             * back at what the monomorph being emitted makes it. */
+            Type wpl_res;
+            if (wpl->kind == TY_TYVAR) {
+                wpl_res = emit_resolve_type(ctx, *wpl);
+                wpl = &wpl_res;
+            } else if (wpl->kind == TY_APP && !type_app_is_concrete_adt(wpl)) {
+                /* ...and a sum applied to one: the base reads the carrier
+                 * sum; a monomorph that makes it a by-value sum reads the
+                 * box the spawn's wrapper bridged it into (EX_ASYNC). */
+                wpl_res = emit_resolve_type(ctx, *wpl);
+                wpl = &wpl_res;
+            }
             /* await-of-spawn-returning-option-segfaults: a by-value aggregate
              * payload is a pointer to a box of it (async_payload.h).  Copy it
              * out; free the box when this await owns the future, which nothing
@@ -27371,12 +27626,28 @@ char *emit_mut_cell_box_free(EmitCtx *ctx, const Binding *cb, const char *x) {
     const CtorDef *c = def->ctors[0];
     Type fres = substitute_adt_app_type_owned(c->fields[0].full_type, def, args);
     bool wide = adt_field_is_wide_box(def, &fres);
+    /* An rc cell owns one count of the value it holds last. */
+    bool rc = fres.kind == TY_RC;
     free_struct_app_type(fres);
-    if (!wide) return NULL;
+    /* owned-container-in-mut-cell-never-dropped: a cell that owns the
+     * container it holds (ov_cell_own) drops its last value by descriptor --
+     * unless the program can resume a continuation twice, where owned drops
+     * are off (cps_owned_drops_kept). */
+    bool owned = !wide && !rc && cb->owned_cell_dropw && cps_owned_drops_kept();
+    if (!wide && !rc && !owned) return NULL;
     const char *cn = type_c_name(ct);
     if (!cn || !strchr(cn, '*')) return NULL;
     char *mp = adt_field_member_path(def, c, 0);
     Buf b; buf_init(&b);
+    if (owned) {
+        char *dw = raw_name_for_binding(cb->owned_cell_dropw);
+        buf_printf(&b, "((%s) && ((%s)(intptr_t)(%s))->%s ? (void)%s((int64_t)(intptr_t)(((%s)(intptr_t)(%s))->%s), INT64_C(%lld)) : (void)0)",
+                   x, cn, x, mp, dw, cn, x, mp, (long long)cb->owned_cell_desc);
+        free(dw);
+    } else if (rc)
+        buf_printf(&b, "((%s) && ((%s)(intptr_t)(%s))->%s ? (void)(rc_strong_decrement((RcControlBlock *)(intptr_t)(((%s)(intptr_t)(%s))->%s)), rc_free_queue_drain()) : (void)0)",
+                   x, cn, x, mp, cn, x, mp);
+    else
     buf_printf(&b, "((%s) ? free((void *)(intptr_t)(((%s)(intptr_t)(%s))->%s)) : (void)0)",
                x, cn, x, mp);
     buf_putc(&b, '\0');
@@ -27414,6 +27685,24 @@ void emit_owned_capture_release(Buf *out, const Binding *cap) {
                cap->type.as.adt_.def->n_ctors == 1 && cap->type.as.adt_.def->ctors[0]) {
         const AdtDef *def = cap->type.as.adt_.def;
         const CtorDef *ctor = def->ctors[0];
+        /* byval-struct-captured-by-escaping-lambda: the struct's rc / ref
+         * fields, released as its `let` would have (elab_byval_env_take) --
+         * unless the program can resume a continuation twice, where the env
+         * may be one of two (cps_program_resumes_once). */
+        if (cap->owned_env_byval_fields && cps_program_resumes_once()) {
+            for (int32_t fi = (int32_t)ctor->n_fields - 1; fi >= 0; fi--) {
+                TypeKind fk = ctor->fields[fi].kind;
+                if (fk != TY_RC && fk != TY_REF && fk != TY_LREF) continue;
+                char *mp = adt_field_member_path(def, ctor, (uint32_t)fi);
+                if (fk == TY_RC)
+                    buf_printf(out, "    if (__e->%s.%s) { rc_strong_decrement((RcControlBlock *)(intptr_t)(__e->%s.%s)); rc_free_queue_drain(); }\n",
+                               cf, mp, cf, mp);
+                else
+                    buf_printf(out, "    if (__e->%s.%s) free((void *)(intptr_t)(__e->%s.%s));\n",
+                               cf, mp, cf, mp);
+                free(mp);
+            }
+        }
         for (int32_t fi = (int32_t)ctor->n_fields - 1; fi >= 0; fi--) {
             if (!(ctor->fields[fi].kind == TY_FN && ctor->fields[fi].full_type &&
                   ctor->fields[fi].full_type->kind == TY_FN &&

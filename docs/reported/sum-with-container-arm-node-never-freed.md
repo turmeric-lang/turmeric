@@ -1,7 +1,8 @@
 # A sum with a container in an arm leaks every let-bound node
 
-**Severity: medium (a leak that grows with a running program).**
-Flag-independent, the compiled path. Found 2026-12-03 while scoping
+**Severity: low since 2026-12-09 (was medium): what is left is under
+`--enable=owned-containers` only -- see the last status.** Originally
+flag-independent, the compiled path. Found 2026-12-03 while scoping
 owned-containers-plan P7 (a global that is a sum carrying a container).
 
 A `defdata` whose constructors are all scalars is a by-value struct, and a
@@ -73,3 +74,55 @@ above. Fixture `carrier-sum-tail-moved-out` (leak-checked, with
 `known-leak` naming this report). Under `--enable=owned-containers` the
 same arm frees the rest of the node and hands the tail out
 (owned-containers-plan, "A deep sum's arm hands out a sub-node").
+
+## Status (2026-12-09)
+
+Narrowed: **the non-recursive repro is fixed with the flag off.** A
+non-recursive sum whose `TY_APP` fields are all stdlib containers is now
+admitted to the by-value representation (`adt_sr1_sum_candidate`,
+`src/compiler/types.c`): a container is one pointer word, so `Mode` is the
+by-value `tur_adt_Mode` and `(Pick n)` a stack value, exactly like the
+all-scalar twin. The repro allocates nothing; fixture
+`sum-with-container-arm-byvalue` (leak-checked) leaked 48,024 B in 2,001
+allocations before and is clean now.
+
+Two cases keep the carrier, on purpose:
+
+- **Under `--enable=owned-containers`.** The analysis models a sum carrying
+  a container as a node it owns (scope-exit drops, a place's free, sub-node
+  moves, R1/R2 over node reads), and admitting it by value broke 13
+  `errors/owned-*` refusals and 8 owned fixtures. With the flag on the repro
+  already frees its node, so the carrier stays there and graduation (P8)
+  inherits it.
+- **A recursive sum** (`(defdata L (Cons (Vec int) L) (Nil))`). Still leaks
+  every node with the flag off, as above (`carrier-sum-tail-moved-out`).
+
+Still open: the recursive case flag-off, and with the flag on a node handed
+to a function that keeps it, or matched under a self-recursive tail call.
+
+## Status (2026-12-09, later)
+
+**The recursive case is fixed with the flag off too.** The gate that kept a
+recursive sum with a container field on the carrier is gone: SR4 admits it
+by value like every other recursive sum, so `(defdata L (Nil) (Cons (Vec
+int) L))` gets the spine drop `drop_localowned_L` at scope exit. That drop
+frees the spine boxes and never the container field (nothing owns a
+container flag-off).
+
+One more refusal stood in the way: the confinement walk that licenses the
+spine drop (`box_uses_confined`, `src/compiler/emit_core.c`) counted a
+container match binder as an alias of the spine, so a walk handing a node's
+Vec to `vec-len` -- an inline-C callee no inference vouches for -- marked the
+walker retaining and kept every such list alive. Flag off a container binder
+is not one, exactly as a `cstr` binder already was not; under the flag it
+still is.
+
+Fixture `sum-with-container-arm-recursive-byvalue` (leak-checked): 14,328 B in
+597 allocations on the carrier (`TUR_SR4_RECURSIVE_CARRIER=1`), clean by
+value; the three engines agree. `carrier-sum-tail-moved-out` no longer leaks
+a node either; its `known-leak` now names the owned-containers plan for the
+Vecs, which nothing owns flag-off.
+
+Still open, under `--enable=owned-containers` only (the flag keeps these sums
+on the carrier, which its analysis frees): a node handed to a function that
+keeps it, or matched under a self-recursive tail call.

@@ -1,0 +1,26 @@
+;; A struct whose drop glue frees an owning field -- a ref, an rc -- lent to
+;; a `^borrow` parameter of a function that performs, inside the handle that
+;; answers it: the handled call hands the callee the words and the caller
+;; keeps (and drops) the struct.  cps-struct-with-ref-field-in-performing-fn-refused.
+(defeffect Choose [] : int)
+(defstruct Hold [n : int r : ref<int>])
+(defstruct RHold [n : int c : rc<int>])
+
+(defn straight [^borrow h : Hold] : int
+  (let [v (perform (Choose))]
+    (+ (+ (.n h) @(.r h)) v)))
+
+(defn counted [^borrow h : RHold] : int
+  (let [v (perform (Choose))]
+    (+ (rc/strong-count (.c h)) v)))
+
+(defn main [] : int
+  (let [h (Hold 1 (ref 100))]
+    (println (handle (straight h) (Choose [] k) (resume k 10)))
+    (println (.n h))
+    (println @(.r h)))
+  (let [o (rc/of 5)
+        g (RHold 2 (rc/clone o))]
+    (println (handle (counted g) (Choose [] k) (resume k 20)))
+    (println (rc/strong-count o)))
+  0)

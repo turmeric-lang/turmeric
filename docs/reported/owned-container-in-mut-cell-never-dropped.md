@@ -3,47 +3,71 @@
 Severity: low (a leak under `--enable=owned-containers`; no wrong answer, no
 use-after-free). A `^mut` container local that a lambda captures lives in a
 shared `TurMutCell` (aggregate-mut-captured-by-lambda-copied-compiled). The
-owned-containers drops do not follow it into the cell, so neither the value a
-`set!` replaces nor the cell's last value is freed.
+cell owns its container only in the shapes below. Outside them, neither the
+value a `set!` replaces nor the cell's last value is freed.
 
-## Repro
+## Fixed (2026-12-12): the cell owns its container
+
+Since `ov_cell_own` (`src/compiler/elab_owned.c`, called from
+`ov_scope_drops` on the compiled path), the cell owns its container when all
+of these hold:
+
+- it was built from a fresh container whose elements cannot hold one;
+- each read of its value, `(.v cell)`, is an argument of a static call that
+  lends it and whose result cannot hold a container;
+- no other argument of that call can write the cell (`ov_cell_touches`): no
+  `set!` of it, and no lambda over it;
+- each `set!` of it, the `let`'s or a lambda's own, stores a fresh
+  container;
+- each lambda that captures it is bound by the `let` (or by a nested `let`,
+  such as the temp a literal argument is bound to), and it is only called,
+  either by the `let` or by a callee whose parameter only calls it
+  (`ov_param_only_called`).
+
+When the cell owns its container, a `set!` drops the container it replaces
+(`emit_set_field_stmt`). The new value is built first, so a lambda it runs
+that writes the cell is dropped from correctly. Every free of the cell drops
+the last value through `tur-owned-drop-word`: the scope exit, the env release
+and the CPS reap all go through `emit_mut_cell_box_free`. Fixture:
+`owned-container-in-mut-cell-dropped`.
 
 ```turmeric
+(defn twice [h : (fn [] int)] : int (+ (h) (h)))
 (defn main [] : int
-  (let [^mut v (vec-of 1 2) f (fn [] : int (vec-len v))]
+  (let [^mut v (vec-of 1 2)
+        f      (fn [] : int (do (set! v (vec-of 4 5 6 7)) (vec-len v)))]
     (set! v (vec-of 1 2 3))
-    (println (f)))                ; 3
+    (println (twice f)))          ; 8, every Vec freed
   0)
 ```
 
-`tur --enable=owned-containers build` and run under LeakSanitizer: both Vecs
-leak (112 bytes). The same local without the lambda frees both. Before the
-cell promotion the compiled program read a stale copy (`2`), and one shape
-(the lambda's `set!` of the local) freed a Vec the local still pointed at.
+## Still open: every other shape leaks
 
-A struct or sum in the cell that holds no container is freed (the cell's
-`set!` frees the wide box it replaces; the cell free frees the last:
-`mut-struct-captured-by-lambda-freed`). A container leaks the same way
-inside a cell-held struct or sum.
+All of these are leak-only and correct:
 
-## Root cause
-
-The owned walk (`ov_scope_walk` / `ov_ok` / `ov_mut_set_accept`,
-`src/compiler/elab_owned.c`) tracks a local through the EX_VAR uses of its
-binding. A cell-promoted local is read as `(.v cell)` (EX_GET_FIELD over the
-hidden `is_mut_cell` binding) and written as an EX_SET_FIELD flagged
-`mut_cell_write`, so the walk never sees it; every owned path skips
-`is_mut_cell` bindings on purpose so it never frees one the cell still
-holds. The R1 refusal for a push of the cell's value (`ov_own_arg_refusal`,
-`errors/owned-mut-captured-pushed-by-lambda`) is what keeps that sound.
+- **A read beside a write:** `(vec-get v (f))` with `f` a writer, or
+  `(get2 v f)`. Since 2026-12-13 the cell read is spilled ahead of a later
+  argument that runs code (`mut-container-arg-read-after-later-argument-sets-it`),
+  so it holds the old container while the write runs. Freeing it there would
+  need the write to leave the old value alone while a read holds it, as the
+  owned walk does for a plain `^mut` (`n_eborrow`).
+- **A lambda that is stored or returned,** or handed to a callee that may
+  keep it. The cell then lives as long as the closure does.
+- **A read of the value goes anywhere but a lending call with a
+  container-free result:** `(let [w (keep v)] ...)`, or `(grow v)` returning
+  a Vec.
+- **A lambda over the cell nested inside another lambda,** or bound by a
+  `letrec`.
+- **Elements that can hold containers:** a `(Vec (Vec int))`.
+- **A container inside a cell-held struct or sum.** A struct or sum that holds
+  no container is freed: `mut-struct-captured-by-lambda-freed`.
+- **A program that resumes a continuation twice** keeps all owned drops off
+  (`cps_owned_drops_kept`).
 
 ## Fix directions
 
-1. Teach the walk the cell shape: a `(.v cell)` read is a use of the local,
-   a `mut_cell_write` EX_SET_FIELD is its `set!` (free the old value through
-   `ov_container_desc`, as `ov_mut_set_accept` does), and the cell's free --
-   at scope exit, or in the env free of the lambda that owns the cell --
-   drops the last value with `tur-owned-drop-word`.
-2. The lambda's own `set!` of the cell runs in another function: its free
-   must use the same descriptor, and must not run while a read of the cell's
-   value is held (the R2 rule applies to the cell's value as to a place).
+1. Once arguments are read in order, a read beside a write can be accepted
+   when the write comes first. A read before a write would still have to
+   copy the word before the write frees it.
+2. A cell whose lambda escapes is a counted cell: the last of the closures to
+   go drops it (`closure-stored-beyond-its-let-has-no-owner`).

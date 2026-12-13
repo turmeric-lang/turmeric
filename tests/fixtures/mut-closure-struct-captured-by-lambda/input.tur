@@ -1,0 +1,84 @@
+;; aggregate-mut-captured-by-lambda-copied-compiled: a struct holding a
+;; closure, in a `^mut` a lambda captures, moves into the shared cell, so the
+;; lambda reads the value the variable holds now (compiled, it read the value
+;; at capture time).  What a `set!` replaces, and the cell's last value, leak
+;; -- never a free of a closure a lambda may still call.
+(defstruct H [f : (fn [int] int)])
+(defeffect Ask [] : int)
+(defdata S (A (fn [int] int)) (B int))
+
+(defn run-s [s : S] : int
+  (match s
+    (A f) (f 10)
+    (B n) n))
+
+;; A sum holding a closure, the same.
+(defn sum-arm [] : int
+  (let [^mut s (A (fn [x : int] : int (+ x 1)))
+        f      (fn [] : int (run-s s))]
+    (let [a (f)]
+      (set! s (A (fn [x : int] : int (+ x 2))))
+      (let [b (f)]
+        (set! s (B 7))
+        (+ (* 10000 a) (+ (* 100 b) (f)))))))
+
+;; The cell's struct handed back out of the let.
+(defn mk [k : int] : H
+  (let [^mut h (H (fn [x : int] : int (+ x k)))
+        g      (fn [] : int ((.f h) 1))]
+    (println (g))
+    (set! h (H (fn [x : int] : int (* x k))))
+    (println (g))
+    h))
+
+;; A lambda that replaces the struct holding it, while it runs.
+(defn self-replace [] : int
+  (let [^mut h (H (fn [x : int] : int x))
+        g      (fn [] : int ((.f h) 5))]
+    (set! h (H (fn [x : int] : int
+                 (do (set! h (H (fn [y : int] : int (+ y 100))))
+                     (* x 3)))))
+    (let [a (g)
+          b (g)]
+      (+ (* 1000 a) b))))
+
+;; A defer reads the value the variable holds when the block ends.
+(defn deferred [] : int
+  (let [^mut h (H (fn [x : int] : int (+ x 1)))
+        g      (fn [] : int ((.f h) 0))]
+    (defer (println ((.f h) 40)))
+    (set! h (H (fn [x : int] : int (+ x 2))))
+    (g)))
+
+;; Across a perform.
+(defn asked [] : int
+  (let [^mut h (H (fn [x : int] : int (+ x 1)))
+        g      (fn [] : int ((.f h) 10))]
+    (let [t (perform (Ask))]
+      (set! h (H (fn [x : int] : int (+ x t))))
+      (g))))
+
+;; A generator's `set!` reaches the variable (it was refused: the gen
+;; kept a copy of its own).
+(defn from-gen [] : int
+  (let [^mut h (H (fn [x : int] : int (+ x 1)))
+        g      (gen [] (set! h (H (fn [x : int] : int (+ x 2)))) (yield 1))]
+    (+ (* 100 (gen-unwrap (gen-next g))) ((.f h) 10))))
+
+;; The repro: the lambda made before the `set!` sees the new struct.
+(defn repro [] : int
+  (let [^mut h (H (fn [x : int] : int (+ x 1)))
+        f      (fn [] : int ((.f h) 10))]
+    (set! h (H (fn [x : int] : int (+ x 2))))
+    (f)))
+
+(defn main [] : int
+  (println (repro))
+  (println (from-gen))
+  (println (sum-arm))
+  (let [m (mk 3)]
+    (println ((.f m) 7)))
+  (println (self-replace))
+  (println (deferred))
+  (println (handle (asked) (Ask [] k) (resume k 30)))
+  0)

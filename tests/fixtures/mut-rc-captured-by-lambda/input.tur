@@ -1,0 +1,45 @@
+;; aggregate-mut-captured-by-lambda-copied-compiled: a captured `^mut` rc
+;; moves into the shared cell, so a lambda reads the value the local holds
+;; now, on every engine.  The cell owns one count: its `set!` releases the rc
+;; it replaces (a borrowed source is cloned), the `let` releases the last when
+;; it frees the cell, and a read the `let` hands out takes a count of its own.
+;; Leak-checked.
+;;
+;; Expected output:
+;;   1        no set!
+;;   4 2 1    set! from a clone: f reads 2 + count 2; the inner let releases it
+;;   11 21 21 a lambda's own set!
+;;   3 3      the body, then a defer, read the last value
+;;   7 7 1    a value handed out of the let keeps a count of its own
+(defn give-back [] : rc<int>
+  (let [^mut r (rc/of 7) f (fn [] : int (deref r))]
+    (println (f))
+    r))
+
+(defn main [] : int
+  ;; no set!
+  (let [^mut r (rc/of 1) f (fn [] : int (deref r))]
+    (println (f)))
+  ;; set! from another local, counted
+  (let [o (rc/of 2)]
+    (let [^mut r (rc/of 1) f (fn [] : int (+ (deref r) (rc/strong-count r)))]
+      (set! r (rc/clone o))
+      (println (f))
+      (println (rc/strong-count o)))
+    (println (rc/strong-count o)))
+  ;; set! inside the lambda
+  (let [^mut r (rc/of 1)
+        bump (fn [] : int (do (set! r (rc/of (+ (deref r) 10))) (deref r)))]
+    (println (bump))
+    (println (bump))
+    (println (deref r)))
+  ;; a defer reads the last value
+  (let [^mut r (rc/of 1) f (fn [] : int (deref r))]
+    (defer (println (deref r)))
+    (set! r (rc/of 3))
+    (println (f)))
+  ;; the value leaves its let
+  (let [x (give-back)]
+    (println (deref x))
+    (println (rc/strong-count x)))
+  0)

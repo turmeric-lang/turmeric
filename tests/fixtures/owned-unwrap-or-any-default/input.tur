@@ -1,0 +1,107 @@
+;; owned-unwrap-or-fresh-default-leaks: `(unwrap-or o D)` with a default of
+;; any shape -- a call that may have an effect, a local, `(vec-of k)` over a
+;; variable -- is freed on every path under --enable=owned-containers.  The
+;; default is still evaluated eagerly, after the Option: the "maybe" line
+;; prints ahead of the "dflt" line on both paths.
+(defn maybe [n : int] : (Option (Vec int))
+  (do (println "maybe") (if (< n 0) (None) (Some (vec-of n n)))))
+
+(defn dflt [] : (Vec int)
+  (do (println "dflt") (vec-of 7 7 7)))
+
+;; the Option a fresh call, the value read as an argument
+(defn arg-fresh [n : int] : int
+  (vec-len (unwrap-or (maybe n) (dflt))))
+
+;; the Option a local, the value returned
+(defn ret-local [n : int] : (Vec int)
+  (let [o (maybe n)]
+    (unwrap-or o (dflt))))
+
+;; the Option a fresh call, the value returned
+(defn ret-fresh [n : int] : (Vec int)
+  (unwrap-or (maybe n) (dflt)))
+
+;; the default a local
+(defn dflt-local [n : int] : (Vec int)
+  (let [o (maybe n)
+        d (vec-of n)]
+    (unwrap-or o d)))
+
+;; the default built over a variable
+(defn dflt-var [n : int k : int] : (Vec int)
+  (unwrap-or (maybe n) (vec-of k k)))
+
+
+;; the Option a parameter: the value is its payload or the default, so a
+;; caller passing a fresh Option takes the value for fresh
+(defn param-opt [o : (Option (Vec int))] : (Vec int)
+  (unwrap-or o (dflt)))
+
+;; ...and the same, written as the match
+(defn param-match [o : (Option (Vec int))] : (Vec int)
+  (let [d (dflt)]
+    (match o
+      (Some v) v
+      (None) d)))
+
+(defn param-caller [n : int] : (Vec int)
+  (let [r (param-opt (maybe n))]
+    (vec-push! r 5)
+    r))
+
+;; a caller passing an Option local or parameter: the value is that
+;; Option's payload (its niche word) or a fresh one, so a local bound to it,
+;; or the argument it is, is freed where its word differs
+(defn local-caller [n : int] : int
+  (let [o (maybe n)
+        r (param-opt o)]
+    (vec-push! r 9)
+    (vec-len r)))
+
+(defn local-arg [n : int] : int
+  (let [o (maybe n)]
+    (vec-len (param-opt o))))
+
+(defn param-arg [o : (Option (Vec int))] : int
+  (let [r (param-opt o)]
+    (vec-len r)))
+
+;; ...and one that hands the value on as its own
+(defn hand-bound [n : int] : (Vec int)
+  (let [o (maybe n)
+        r (param-opt o)]
+    r))
+
+(defn hand-tail [n : int] : (Vec int)
+  (let [o (maybe n)]
+    (param-opt o)))
+
+(defn main [] : int
+  (println (arg-fresh 2))
+  (println (arg-fresh -2))
+  (println (vec-len (ret-local 2)))
+  (println (vec-len (ret-local -2)))
+  (println (vec-len (ret-fresh 2)))
+  (println (vec-len (ret-fresh -2)))
+  (println (vec-len (dflt-local 2)))
+  (println (vec-len (dflt-local -2)))
+  (println (vec-len (dflt-var 2 1)))
+  (println (vec-len (dflt-var -2 1)))
+  (println (vec-len (param-opt (maybe 2))))
+  (println (vec-len (param-opt (maybe -2))))
+  (println (vec-len (param-match (maybe 2))))
+  (println (vec-len (param-match (maybe -2))))
+  (println (vec-len (param-caller 2)))
+  (println (vec-len (param-caller -2)))
+  (println (local-caller 2))
+  (println (local-caller -2))
+  (println (local-arg 2))
+  (println (local-arg -2))
+  (println (param-arg (maybe 2)))
+  (println (param-arg (maybe -2)))
+  (println (vec-len (hand-bound 2)))
+  (println (vec-len (hand-bound -2)))
+  (println (vec-len (hand-tail 2)))
+  (println (vec-len (hand-tail -2)))
+  0)

@@ -1,0 +1,57 @@
+;; owned-param-wrapped-in-sum-other-path-leaks: a function that wraps its
+;; container parameter inside a struct in its value on one path, `(Some (Box
+;; v n))`, given a fresh container.  The caller frees the argument after the
+;; call unless the value holds it -- the guard compares through the struct's
+;; container field -- and the value's own drop frees it where it does.
+(defstruct Box [xs : (Vec int) n : int])
+(defstruct Two [a : (Vec int) b : (Vec int)])
+
+(defn wrapb [v : (Vec int) n : int] : (Option Box)
+  (if (> n 0) (Some (Box v n)) (None)))
+
+(defn wrapt [v : (Vec int) n : int] : (Option Two)
+  (if (> n 0) (Some (Two (vec-of 9) v)) (None)))
+
+(defn wres [v : (Vec int) n : int] : (Result Box cstr)
+  (if (> n 0) (Ok (Box v n)) (Err "no")))
+
+;; matched in place
+(defn matched [n : int] : int
+  (match (wrapb (vec-of 1 2 3) n)
+    (Some b) (vec-len (.xs b))
+    (None) 0))
+
+;; the call as the function's value
+(defn handed [n : int] : (Option Box)
+  (wrapb (vec-of 1 2 3) n))
+
+;; a struct with two container fields, one of them the argument
+(defn two [n : int] : int
+  (match (wrapt (vec-of 1 2 3) n)
+    (Some t) (+ (vec-len (.a t)) (vec-len (.b t)))
+    (None) 0))
+
+(defn result [n : int] : int
+  (match (wres (vec-of 1 2 3) n)
+    (Ok b) (vec-len (.xs b))
+    (Err e) -1))
+
+;; bound to a local
+(defn bound [n : int] : int
+  (let [o (wrapb (vec-of 1 2 3 4) n)]
+    (match o
+      (Some b) (vec-len (.xs b))
+      (None) 0)))
+
+(defn main [] : int
+  (println (matched 2))
+  (println (matched 0))
+  (println (match (handed 2) (Some b) (vec-len (.xs b)) (None) 0))
+  (println (match (handed 0) (Some b) (vec-len (.xs b)) (None) 0))
+  (println (two 1))
+  (println (two 0))
+  (println (result 1))
+  (println (result 0))
+  (println (bound 1))
+  (println (bound 0))
+  0)

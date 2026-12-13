@@ -1,0 +1,33 @@
+;; A local bound to a constructor over a return-only generic call --
+;; (Some (vec-new)) : (Option (Vec A)) -- is grounded by its first concrete
+;; use: a set! into a typed global, a parameter, an ascription, a receiver.
+;; set-bang-of-local-with-open-type-refused.
+(def ^mut cur : (Option (Vec int)) (None))
+
+(defn olen [o : (Option (Vec int))] : int
+  (match o
+    (Some v) (vec-len v)
+    (None) -1))
+
+(defn main [] : int
+  (println (olen cur))
+  (let [v (Some (vec-new))]
+    (set! cur v))
+  (println (olen cur))
+  (let [w (Some (vec-new))]
+    (println (olen w)))
+  (let [r (Ok (vec-new))
+        q (:: r (Result (Vec float) int))]
+    (println (match q
+               (Ok v) (vec-len v)
+               (Err x) x)))
+  (let [out (:: (vec-new) (Vec (Option (Vec int))))
+        c   (Some (vec-new))]
+    (vec-push! out c)
+    (println (vec-len out)))
+  (let [q (Some (Some (vec-new)))
+        r (:: q (Option (Option (Vec float))))]
+    (println (match r
+               (Some (Some v)) (vec-len v)
+               _ -9)))
+  0)

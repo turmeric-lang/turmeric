@@ -2302,6 +2302,12 @@ Expr *elab_coerce_to_any_return(Elab *e, Expr *value);
  * an `rc` field; is `x` a shared view (a copy whose owning fields someone else
  * holds); clone a shared view's rc fields where it becomes an owner. */
 const AdtDef *elab_rc_product_adt(Type t);
+/* ref-field-moved-out-of-struct-local-freed-twice: a non-generic by-value
+ * product with an owning `ref`/`lref` field, or NULL. */
+const AdtDef *elab_ref_product_adt(Type t);
+bool elab_byval_env_take(Binding *v, const AdtDef *ad, const Expr *const *later,
+                         uint32_t nl, const Expr *body);
+bool elab_byval_capture_escapes(const Expr *x, const Binding *b);
 bool elab_expr_is_shared_view(const Expr *x);
 /* byvalue-recursive-shared-copies-leak: `(let [__shs v] <deep copy of __shs>)`
  * for a shared view `v` of a clonable by-value recursive ADT (elab_forms.c). */
@@ -2552,6 +2558,14 @@ typedef struct PendingSpineClone {
      * a count of its own (EX_RC_CLONE) unless the callee only reads it --
      * not a spine copy. */
     bool            rc;
+    /* rc-count-kept-by-fresh-arg-and-global-set: a FRESH `rc` argument
+     * (`(rc/clone r)`, `(rc/of x)`, an rc-returning call) of `call`, bound
+     * and released around the call if the callee only reads it. */
+    bool            rc_fresh;
+    /* ...and a `set!` (`call`) of the `^mut` rc global `fn`, given
+     * `release_old` once the whole program shows it is never `rc/drop`ped. */
+    bool            rc_global_set;
+    Expr           *call;
 } PendingSpineClone;
 /* byvalue-recursive-shared-copies-leak: the forward half of clone at the
  * borrow (elab_call.c). */
@@ -2621,6 +2635,8 @@ Expr *elab_body_under_scope_drops(Elab *e, Expr *body, Span span);
 bool owned_vec_type(const Type *t);
 bool owned_container_type(const Type *t);
 int64_t elab_owned_value_desc(const Type *t);
+Expr *elab_owned_csarg_drop(Elab *e, const Binding *fb, uint32_t i, Binding *tb,
+                            const Expr *init, Span sp);
 Expr *elab_owned_hoist_fresh_args(Elab *e, Expr *call);
 /* owned-containers-plan P5 (self-tail-call-fresh-container-leaks): mark the
  * fresh container arguments of b's self calls and give their parameters a
@@ -2646,12 +2662,19 @@ Expr *elab_owned_hoist_fresh_scrutinee(Elab *e, Expr *m);
  * `let` of its own, whose drop the emitter decides
  * (let_binding_sum_closure_freeable).  Every build, flag or not. */
 Expr *elab_hoist_closure_sum_scrutinee(Elab *e, Expr *m);
+bool elab_type_is_mixed_csum(const Type *t);
 bool elab_type_is_closure_sum(const Type *t);
 /* How many times `x` names `b`; a lambda capture or an inline-C block counts
  * as two, so 1 is a single plain read (elab_owned.c). */
 uint32_t elab_binding_mention_count(const Expr *x, const Binding *b);
 Expr *elab_bind_closure_sum_struct_temp(Elab *e, Expr *gf);
 Expr *elab_bind_rc_struct_temp(Elab *e, Expr *gf);
+Expr *elab_bind_fnfield_struct_temp(Elab *e, Expr *gf);
+bool elab_rc_field_of_owned_temp(const struct Expr *gf);
+bool elab_rc_operand_is_fresh(const Expr *a);
+void elab_affine_field_read_moves(Expr *gf);
+void elab_affine_field_read_unmove(Expr *gf);
+void elab_rc_release_fresh_operand(Elab *e, Expr *node, Expr **slot);
 Expr *elab_hoist_localowned_scrutinee(Elab *e, Expr *m);   /* elab_forms.c */
 Expr *elab_owned_inline_chain_getter(Elab *e, Expr *x);
 Expr *elab_owned_hoist_fresh_field_src(Elab *e, Expr *x);
@@ -2697,6 +2720,7 @@ bool elab_owned_check_leaky_set_value(const Binding *b, const Expr *value);
 void elab_owned_note_global_def(Elab *e, Binding *b, const Expr *init,
                                 bool had_forward_refs);
 Form *elab_owned_place_rewrite_call(Elab *e, Form *call);
+Form *elab_owned_unwrap_or_rewrite(Elab *e, Form *call, const Form *letvec);
 const Form *elab_owned_place_skip_set(const Form *f);
 Form *elab_owned_place_rewrite_set(Elab *e, const Form *call, const Binding *b);
 bool elab_owned_check_place_value(const Binding *g, const Expr *value);
@@ -2738,6 +2762,11 @@ void elab_drop_method_disarm_helpers(Elab *e, const Expr *method_body,
                                      const Binding *self_param);
 struct TypeClassInstance *elab_fresh_sole_owner_drop_inst(Elab *e, const Type *t,
                                                           const Expr *init);
+void elab_match_drop_owned_binders(Elab *e, const Expr *scrutinee,
+                                   MatchArm *arms, uint32_t n_arms);
+Expr *elab_drop_field_scope_drops(Elab *e, LetBinding *binds, uint32_t n_binds,
+                                  const bool *moved_during_init, Expr *body,
+                                  Span span);
 Expr *elab_drop_glue_defer(Elab *e, Binding *b, struct TypeClassInstance *di,
                            Span span);
 Form *splice_internal_defines(Elab *e, Form **items, uint32_t n, Span span);

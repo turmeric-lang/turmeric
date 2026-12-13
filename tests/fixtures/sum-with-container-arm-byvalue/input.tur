@@ -1,0 +1,37 @@
+;; sum-with-container-arm-node-never-freed: a defdata with a container in one
+;; constructor -- `(Drag (Vec int) int)` -- went onto the malloc'd carrier, so
+;; every constructor call, `(Pick n)` included, allocated a node that nothing
+;; freed: 24 B per call for a let-bound `(Pick n)`.  A container is one
+;; pointer word, so the sum flows by value like its all-scalar twin and
+;; there is no node to leak.  (Without --enable=owned-containers nothing
+;; owns the Vec itself; this fixture frees the one it builds.)
+(defdata Mode (Idle) (Drag (Vec int) int) (Pick int))
+
+(defn mk [n : int] : int
+  (let [p (Pick n)]
+    (match p
+      (Pick k)   k
+      (Idle)     0
+      (Drag v k) 0)))
+
+(defn pick-or-idle [n : int] : Mode
+  (if (> n 0) (Pick n) (Idle)))
+
+(defn weight [m : Mode] : int
+  (match m
+    (Pick k)   k
+    (Idle)     -1
+    (Drag v k) (+ k (vec-len v))))
+
+(defn main [] : int
+  (let [^mut i   0
+        ^mut acc 0]
+    (while (< i 1000)
+      (set! acc (+ acc (mk i) (weight (pick-or-idle (- i 500)))))
+      (set! i (+ i 1)))
+    (println acc))
+  (let [v (vec-of 1 2 3)
+        d (Drag v 4)]
+    (println (weight d))
+    (vec-free v))
+  0)

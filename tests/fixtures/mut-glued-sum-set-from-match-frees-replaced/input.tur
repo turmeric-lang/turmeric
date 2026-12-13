@@ -1,0 +1,29 @@
+;; mut-glued-sum-local-set-leaks, residual 1: a `^mut (Option Pos)` local
+;; whose `set!` stores a `match` or an `if` every tail of which is a fresh
+;; constructor frees the box each store replaces, as a bare constructor's
+;; store does.
+(defstruct Pos [x : int y : int])
+(defn get-pos [o : (Option Pos)] : Pos
+  (match o (Some p) p (None) (Pos -1 -1)))
+(defn bump [n : int] : int
+  (let [^mut out (Some (Pos 0 0))
+        ^mut i   0]
+    (while (< i n)
+      (set! out (match out (Some p) (Some (Pos (+ (.x p) 1) (.y p))) (None) (None)))
+      (set! out (if (> i 100) (None) (Some (Pos (.x (get-pos out)) (+ i 10)))))
+      (set! i (+ i 1)))
+    (match out (Some p) (+ (* 100 (.x p)) (.y p)) (None) -1)))
+(defn clear-at [n : int k : int] : int
+  (let [^mut out (Some (Pos 7 7))
+        ^mut i   0]
+    (while (< i n)
+      (set! out (do (set! i (+ i 1))
+                    (if (= i k) (None) (Some (Pos i i)))))
+      nil)
+    (match out (Some p) (.x p) (None) -1)))
+(defn main [] : int
+  (println (bump 5))
+  (println (bump 0))
+  (println (clear-at 4 4))
+  (println (clear-at 4 2))
+  0)

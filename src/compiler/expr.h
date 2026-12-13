@@ -144,6 +144,15 @@ struct Binding {
      * binder's open type from a later sibling argument, can ground that call
      * to the same instantiation.  NULL everywhere else. */
     struct Expr *let_init;
+    /* set-bang-of-local-with-open-type-refused: the initializer when it is a
+     * `let` whose body is a call -- `(Some (vec-new))` with its argument
+     * hoisted into a temp, as the interpreter's elaboration builds it.
+     * NULL everywhere else; only ng_open_poly_local reads it. */
+    struct Expr *let_init_wrapped;
+    /* rc-count-kept-by-fresh-arg-and-global-set: an rc global a program
+     * releases by hand, `(rc/drop g)`.  Its `set!`s then keep the hand-managed
+     * convention and release nothing themselves. */
+    bool rc_hand_dropped;
     /* fn-value-fat-normalization (effect-row increment): for a `__borrowc`
      * hoist temp of a CAPTURING closure, the lifted lambda's binding.  A
      * dedicated field, NOT closure_fn_binding -- that one carries direct-call
@@ -469,6 +478,9 @@ struct Binding {
      * is refused -- while the scope exit still drops it on the paths that
      * kept it (ov_move_handoff). */
     bool          owned_maybe_moved;
+    /* affine-field-moved-out-twice-accepted: the move was a read of a
+     * move-only field, `(rel (.r b))` (elab_affine_field_read_moves). */
+    bool          moved_by_field_read;
     /* owned-containers-plan R2: this local is bound to a borrowed read of a
      * container's owning element (`(let [g (vec-get v 0)] ...)`), so it is
      * not an owner R1 can move into a `^own` slot. */
@@ -550,6 +562,13 @@ struct Binding {
     bool          owned_env_container;
     int64_t       owned_env_desc;
     const struct Binding *owned_env_dropw;
+    /* owned-container-in-mut-cell-never-dropped: this `^mut` cell (is_mut_cell)
+     * owns the container it holds: whoever frees the cell drops its last value
+     * through `owned_cell_dropw` (stdlib tur-owned-drop-word) by
+     * `owned_cell_desc` (emit_mut_cell_box_free), and the alias's `set!` drops
+     * the value it replaces (emit_set_field_stmt).  NULL when it does not. */
+    const struct Binding *owned_cell_dropw;
+    int64_t       owned_cell_desc;
     /* owned-containers-plan P4: a local bound to `(vec-get v i)` of a
      * TYPE-VARIABLE element -- an element some instance makes an owner. */
     bool          owned_tyvar_read;
@@ -837,6 +856,10 @@ struct Binding {
      * captures it (Closure.owned_capture_mask), which frees it; its own
      * scope-end free is off. */
     bool          owned_by_capture;
+    /* byval-struct-captured-by-escaping-lambda: with owned_by_capture, a
+     * by-value struct local whose rc / ref fields the env's drop glue
+     * releases, as the local's scope exit would have (elab_byval_env_take). */
+    bool          owned_env_byval_fields;
     /* class-defn-constraint-not-discharged-at-call-site: backlink to the owning
      * FnDef's typeclass constraint set (`^Encode T`, or the `[(Encode T)]`
      * middle-vector form), or NULL for a binding with no constraints.  Stamped
@@ -2761,6 +2784,12 @@ struct Expr {
                   * adt_def/adt_ctor carry the sole variant and codegen reads
                   * `((tur_adt_X *)v)->as.Ctor._<idx>`. */
                  const struct AdtDef *adt_def; const struct CtorDef *adt_ctor;
+                 /* affine-field-moved-out-twice-accepted: the read of a
+                  * move-only opaque field off a local moved the local
+                  * (moved_owner); a `^borrow` argument undoes that, back to
+                  * owner_was_moved / owner_moved_at. */
+                 struct Binding *moved_owner; bool owner_was_moved;
+                 Span owner_moved_at;
                } get_field_; /* (.field s) - field read */
         /* Phase DS3: (set! (.field s) v) - field write.  receiver_is_rc is true
          * when the receiver expression is rc<ADT> (auto-deref); codegen casts

@@ -741,6 +741,23 @@ Expr *elab_quote(Elab *e, Form *quoted, Span span) {
  * message alone, about "unique values", names a cause the reader never
  * wrote.  Say what moved it and the two fixes. */
 static void e0201_second_use(const Binding *b, Span sp) {
+    if (b->moved_by_field_read) {
+        char msg[256], help[384];
+        snprintf(msg, sizeof msg,
+                 "use of '%s' after a move-only field was moved out of it",
+                 b->name->name);
+        snprintf(help, sizeof help,
+                 "taking a move-only field out of '%s' moves '%s'.  Pass the "
+                 "field to a ^borrow parameter where the callee only reads it, "
+                 "or take '%s' apart with a match to keep its other fields.",
+                 b->name->name, b->name->name, b->name->name);
+        DiagSuggestion sug = { help, NULL, NULL };
+        diag_emit_with_suggestion_code(DIAG_ERROR, sp, TUR_E0201_UNIQUE_COPY,
+                                       msg, &sug);
+        if (!span_is_unknown(b->moved_at))
+            diag_emit(DIAG_NOTE, b->moved_at, "the field was moved out here");
+        return;
+    }
     const Type *t = &b->type;
     while (t->kind == TY_APP && t->as.app.fn) t = t->as.app.fn;
     const AdtDef *def = t->kind == TY_ADT ? t->as.adt_.def : NULL;

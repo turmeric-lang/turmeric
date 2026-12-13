@@ -640,8 +640,14 @@ static const char *binder_ctype_full(EmitCtx *ctx, TypeKind ty, const Type *t) {
  * as a `^borrow` capture does) and a call slot, and a multi-shot resume only
  * reads it again. */
 static bool rc_lent_word(const Binding *b) {
-    return b && b->type.kind == TY_RC && b->is_param &&
-           (b->rc_param_lent || b->is_borrow);
+    if (!b || !b->is_param || !(b->rc_param_lent || b->is_borrow)) return false;
+    if (b->type.kind == TY_RC) return true;
+    /* cps-struct-with-ref-field-in-performing-fn-refused: a by-value struct
+     * parameter whose `rc`/`ref` fields the body only reads
+     * (rc_read_param_mask) is lent the same way: the caller keeps it and
+     * frees its fields, and this function frees nothing. */
+    return b->rc_param_lent && b->type.kind == TY_ADT && b->type.as.adt_.def &&
+           type_is_byvalue_adt_product(b->type) && !type_is_heap_adt(b->type);
 }
 
 static bool atom_ok(const CAtom *a) {
@@ -1087,6 +1093,22 @@ static bool call_args_ok(const Binding *fn, const CAtom *args, uint32_t n,
             const FnDef *cfd = cps_fd_of_binding(fn);
             if (!cfd && g_prog) cfd = fd_for_binding(g_prog, fn);
             if (cfd && i < cfd->n_params && rc_lent_word(cfd->params[i]))
+                continue;
+        }
+        /* cps-struct-with-ref-field-in-performing-fn-refused: a by-value
+         * aggregate whose drop glue frees an owning field (a `ref`, an `rc`)
+         * lent to a `^borrow` parameter -- the callee never drops it, so the
+         * call hands it the words; the caller keeps it and drops it once. */
+        if (!cps_to_direct && args[i].kind == CA_VAR && args[i].var &&
+            fn && !fn->closure_fn_binding) {
+            const FnDef *cfd = cps_fd_of_binding(fn);
+            if (!cfd && g_prog) cfd = fd_for_binding(g_prog, fn);
+            const Binding *pb = (cfd && i < cfd->n_params) ? cfd->params[i] : NULL;
+            const Type *at = &args[i].var->type;
+            if (pb && (pb->is_borrow || rc_lent_word(pb)) && pb->is_param &&
+                at->kind == TY_ADT &&
+                at->as.adt_.def && type_is_byvalue_adt_product(*at) &&
+                !type_is_heap_adt(*at) && type_eq(*at, pb->type))
                 continue;
         }
         if (!call_arg_ok(&args[i], cps_to_direct)) return false;
@@ -11828,7 +11850,15 @@ static void emit_match(CE *ce, const CTerm *t) {
     bool tagged = adt->n_ctors >= 2;
     for (uint32_t i = 0; i < n; i++) {
         const CMatchArm *arm = &t->as.match.arms[i];
-        if (arm->ctor && tagged) {
+        if (arm->ctor && tagged && !byval) {
+            /* SR2b, as the direct emitter's switch: a CARRIER scrutinee can
+             * be NULL -- `(None)` on the carrier is the word 0 -- and reads
+             * as tag 0.  Deref'ing it crashed the await continuation of a
+             * spawned `(fn [] : (Option A) (None))` in a generic
+             * (generic-spawn-of-tyvar-sum-lambda-names-undeclared-fn). */
+            if (!chain_open) { ce_line(ce, "if ((%s ? %s->tag : 0) == %u) {", sv, sv, arm->ctor->tag); chain_open = true; }
+            else               ce_line(ce, "} else if ((%s ? %s->tag : 0) == %u) {", sv, sv, arm->ctor->tag);
+        } else if (arm->ctor && tagged) {
             if (!chain_open) { ce_line(ce, "if (%s->tag == %u) {", sv, arm->ctor->tag); chain_open = true; }
             else               ce_line(ce, "} else if (%s->tag == %u) {", sv, arm->ctor->tag);
         } else {
@@ -15857,7 +15887,10 @@ static void emit_await(CE *ce, const CTerm *t) {
      * So a boxed await re-raises the task's panic itself and unwinds to its
      * catch first (__tur_await_raise_rejected). */
     char awv[320];
-    bool boxed_pl = async_payload_is_boxed(t->as.await.x.type);
+    /* await-of-tyvar-payload-typed-int: a generic's `A` payload is read at
+     * what the monomorph makes it -- a by-value aggregate takes the box. */
+    Type awx_res;
+    bool boxed_pl = async_payload_is_boxed(cps_resolve_ty(t->as.await.x.type, &awx_res));
     bool reap_box = t->as.await.fresh_fut && boxed_pl;
     snprintf(awv, sizeof awv, "%s__tur_await_value((void *)(%s))%s",
              reap_box ? "__dk_reap_ptr(" : "", fsa, reap_box ? ")" : "");

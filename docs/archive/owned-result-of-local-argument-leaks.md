@@ -74,8 +74,16 @@ container owns nothing (no element glue, no boxed Map values).
   enclosing function is fresh: `ov_let_yields_fresh` reads `r` as the
   fresh-or-`m0` it is, and `m0` is fresh.
 
+- **The `let` hands the call itself on** (`(let [m0 ..] (build n m0))`,
+  since 2026-12-12). `ov_value_ralias_drop` binds the call to a local
+  `__ov_wt_N` and drops `m0` under `m0 != __ov_wt_N`, and
+  `ov_let_yields_fresh` reads the call as fresh-or-`m0` (taking the
+  `__ov_wt_N` binding the drop side made for the call it was, on the
+  compiled path). The local may also be a niche Option whose payload the
+  value may be, `(let [o (maybe n)] (unwrap-or-dflt o))`.
+
 Pinned by `owned-result-of-local-argument` (Map and Vec, a parameter as the
-argument, the hand-back `let`).
+argument, the hand-back `let`, the call as the `let`'s value).
 
 ## Not covered
 

@@ -208,9 +208,22 @@ static bool fresh_let_binding_returned(const Expr *e, Binding **params,
             if (k != j && sum_box_mut_binding_escapes(e->as.let_.bindings[k].init, b,
                                                       NULL, g_fresh_reaped, set_ok, NULL))
                 return false;
-        if (sum_box_mut_binding_escapes(e->as.let_.body, b, tail, g_fresh_reaped,
-                                        set_ok, NULL))
+        /* (an owned-containers drop trailing the value -- a guard that reads
+         * `b`'s words to decide whether to free an argument `b` may wrap,
+         * ov_wrap_guard_drop -- keeps nothing of it) */
+        const Expr *bd = e->as.let_.body;
+        while (bd && bd->kind == EX_ASCRIBE) bd = bd->as.ascribe_.inner;
+        if (bd && bd->kind == EX_DO) {
+            for (uint32_t k = 0; k < bd->as.do_.n; k++) {
+                const Expr *it = bd->as.do_.items[k];
+                if (it && it->kind == EX_DEFER && it->as.defer_.owned_container_drop) continue;
+                if (sum_box_mut_binding_escapes(it, b, tail, g_fresh_reaped, set_ok, NULL))
+                    return false;
+            }
+        } else if (sum_box_mut_binding_escapes(e->as.let_.body, b, tail, g_fresh_reaped,
+                                               set_ok, NULL)) {
             return false;
+        }
         if (need) *need |= sub;
         return true;
     }
@@ -9993,8 +10006,13 @@ static bool rc_read_derived(const Expr *x, const Binding *p) {
     return false;
 }
 
+/* ref-field-moved-out-of-struct-local-freed-twice: a by-value struct with
+ * an owning `ref` field joins: the body only reads it when every mention of
+ * the field is a `deref`, so the caller lends it and frees the box itself.
+ * A `ref` part anywhere else is kept (moved out, stored, returned). */
 static bool rc_read_counted(Type t) {
-    return t.kind == TY_RC || elab_rc_product_adt(t) != NULL;
+    return t.kind == TY_RC || t.kind == TY_REF || t.kind == TY_LREF ||
+           elab_rc_product_adt(t) != NULL || elab_ref_product_adt(t) != NULL;
 }
 
 static bool rc_read_visit(const Expr *x, void *ud);
@@ -10098,7 +10116,9 @@ static void elab_infer_rc_read_mask(Binding *b, Binding **params, uint32_t n_par
     uint32_t cand = 0;
     for (uint32_t i = 0; i < n_params && i < 32; i++) {
         const Binding *pb = params[i];
-        if (pb && !pb->is_borrow && rc_read_counted(pb->type)) cand |= 1u << i;
+        if (pb && !pb->is_borrow && pb->type.kind != TY_REF && pb->type.kind != TY_LREF &&
+            rc_read_counted(pb->type))
+            cand |= 1u << i;
     }
     if (!cand) return;
     if (!body || rc_read_inline_c(body, NULL)) {
@@ -18225,6 +18245,21 @@ Expr *elab_def(Elab *e, const Form *call) {
      * does.  Handed out opaque, with the box's no-op header, so a copy that
      * a scope-end drop later reaches is still released harmlessly. */
     elab_def_init_static_fn_fields(init, 0);
+    /* rc-count-kept-by-fresh-arg-and-global-set: a `^mut` rc global's `set!`
+     * releases what it overwrites, so its initial value needs a count of its
+     * own -- `(def ^mut g : rc<int> o)` over another global takes one. */
+    if (is_mut && init->type.kind == TY_RC) {
+        const Expr *ii = init;
+        while (ii && ii->kind == EX_ASCRIBE) ii = ii->as.ascribe_.inner;
+        if (ii && ((ii->kind == EX_GET_FIELD && ii->type.kind == TY_RC &&
+                    !elab_rc_field_of_owned_temp(ii)) ||
+                   elab_rc_shared_view_var(ii))) {
+            Expr *cl = expr_new(e->arena, EX_RC_CLONE, init->type, init->span);
+            cl->as.rc_clone_.expr = init;
+            cl->as.rc_clone_.elide = false;
+            init = cl;
+        }
+    }
 
     Binding *b = binding_new(e, name_f->as.sym, init->type,
                              /*is_mut=*/is_mut, /*is_global=*/true, name_f->span);

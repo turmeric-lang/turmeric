@@ -1,0 +1,36 @@
+;; let-bound-lambda-env-leaks-on-early-return: a lambda bound by `let` and
+;; only called in its scope has its env freed on every way out -- the
+;; fall-through, a `return` in the body, and a `return` from a later
+;; binding's init (`?`).  (One the `return` hands out is kept:
+;; let-lambda-returned-early-kept.)
+(defn halve [n : int] : (Result int cstr)
+  (if (= 0 (mod n 2)) (Ok (/ n 2)) (Err "odd")))
+(defn adder [k : int bad : bool] : int
+  (let [f (fn [x : int] : int (+ x k))]
+    (when bad (return 0))
+    (f 1)))
+(defn adder2 [k : int bad : bool] : int
+  (let [f (fn [x : int] : int (+ x k))]
+    (when bad (return (f 100)))
+    (f 1)))
+(defn go [k : int n : int] : (Result int cstr)
+  (let [f (fn [x : int] : int (+ x k))
+        h (? (halve n))]
+    (Ok (f h))))
+(defn scan [k : int lim : int] : int
+  (let [f      (fn [x : int] : int (* x k))
+        ^mut i 0]
+    (while (< i 10)
+      (when (> (f i) lim) (return i))
+      (set! i (+ i 1)))
+    -1))
+(defn main [] : int
+  (println (adder 7 true))
+  (println (adder 7 false))
+  (println (adder2 7 true))
+  (println (adder2 7 false))
+  (println (match (go 1 4) (Ok v) v (Err e) -1))
+  (println (match (go 1 3) (Ok v) v (Err e) -1))
+  (println (scan 3 10))
+  (println (scan 3 100))
+  0)

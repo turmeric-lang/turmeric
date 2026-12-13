@@ -358,6 +358,11 @@ const AdtDef *elab_rc_product_adt(Type t) {
     return elab_byval_product_with(t, TY_RC);
 }
 
+const AdtDef *elab_ref_product_adt(Type t) {
+    const AdtDef *ad = elab_byval_product_with(t, TY_REF);
+    return ad ? ad : elab_byval_product_with(t, TY_LREF);
+}
+
 /* A container read hands back a copy of an element the container still
  * holds -- the same list own_carry_for_result retains an `rc` result for. */
 static bool elab_call_reads_container_element(const Expr *x) {
@@ -3450,6 +3455,437 @@ static Expr *elab_spec_drop_glue_defer(Elab *e, Binding *b, Span span) {
 
 /* `(defer (<Drop.drop> b))`, flagged drop glue: the scope-exit release of a
  * move-only Drop opaque local, through its instance's method. */
+/* ---- matched-drop-payload-of-temporary-never-dropped: Drop fields ----
+ *
+ * A by-value struct whose field is a move-only Drop opaque -- `(defstruct Box1
+ * [r : Res n : int])` -- is itself move-only (the field's affinity makes it
+ * unique), but nothing ran the field's Drop: no drop glue covers a field of a
+ * Drop type, so `(let [b (Box1 (mk 3) 1)] ..)` kept `Res` alive on both
+ * engines.  A local initialised fresh now gets `(defer (<Drop.drop> (.r b)))`
+ * per such field, under the guards the rc-field auto-drop uses, plus one of
+ * its own: the move checker does not track a field moved out of the struct
+ * (`(rel (.r b))` is accepted, even twice), so any use of the field other
+ * than a `^borrow` argument -- and any use of `b` itself other than a field
+ * read or a `^borrow` argument -- counts as handing it on, and the local
+ * keeps its hands off.  Refusing costs the old leak; guessing would cost a
+ * double Drop. */
+typedef struct { const Binding *b; uint32_t fi; Elab *e; } DropFieldUseUd;
+static bool drop_field_use_escapes(const Expr *x, const DropFieldUseUd *u);
+static bool drop_field_use_visit(const Expr *x, void *ud) {
+    return drop_field_use_escapes(x, (const DropFieldUseUd *)ud);
+}
+static bool drop_field_is_view_of(const Expr *a, const DropFieldUseUd *u) {
+    if (!a) return false;
+    if (a->kind == EX_VAR) return a->as.var.binding == u->b;
+    return a->kind == EX_GET_FIELD && a->as.get_field_.struct_expr &&
+           a->as.get_field_.struct_expr->kind == EX_VAR &&
+           a->as.get_field_.struct_expr->as.var.binding == u->b;
+}
+static bool drop_field_use_escapes(const Expr *x, const DropFieldUseUd *u) {
+    if (!x) return false;
+    switch (x->kind) {
+    case EX_VAR:
+        return x->as.var.binding == u->b;
+    case EX_GET_FIELD: {
+        const Expr *s = x->as.get_field_.struct_expr;
+        if (s && s->kind == EX_VAR && s->as.var.binding == u->b)
+            return x->as.get_field_.field_idx == u->fi;   /* another field: a read */
+        return drop_field_use_escapes(s, u);
+    }
+    case EX_CALL: {
+        const Binding *fb = x->as.call_.fn_binding;
+        const Type *ft = fb ? &fb->type : NULL;
+        bool direct = !x->as.call_.fn_expr && !x->as.call_.ctor && ft &&
+                      ft->kind == TY_FN && ft->as.fn.arg_flags &&
+                      !fb->closure_fn_binding;
+        for (uint32_t i = 0; i < x->as.call_.n_args; i++) {
+            const Expr *a = x->as.call_.args[i];
+            if (drop_field_is_view_of(a, u) && direct && i < ft->as.fn.arity &&
+                FN_ARG_FLAG(ft->as.fn, i, FA_BORROW))
+                continue;
+            if (drop_field_use_escapes(a, u)) return true;
+        }
+        return drop_field_use_escapes(x->as.call_.fn_expr, u);
+    }
+    case EX_CLOSURE: {
+        const struct Closure *c = x->as.closure_.closure;
+        for (uint32_t i = 0; c && i < c->n_captures; i++)
+            if (c->captures[i] == u->b) return true;
+        return false;
+    }
+    case EX_FN:
+    case EX_FN_DEF:
+        return false;
+    case EX_MATCH: {
+        /* A match on a sum local (u->e set) reads it when each binder that
+         * could own a Drop payload is only lent in its arm: the local still
+         * owns the payload at its scope exit. */
+        const Expr *sc = x->as.match_.scrutinee;
+        while (sc && sc->kind == EX_ASCRIBE) sc = sc->as.ascribe_.inner;
+        if (!(u->e && sc && sc->kind == EX_VAR && sc->as.var.binding == u->b))
+            return cps_visit_children(x, drop_field_use_visit, (void *)u);
+        for (uint32_t ai = 0; ai < x->as.match_.n_arms; ai++) {
+            const MatchArm *a = &x->as.match_.arms[ai];
+            if (a->pattern.is_var && a->pattern.var_binding) return true;
+            for (uint32_t bi = 0; bi < a->pattern.n_bindings; bi++) {
+                Binding *rb = a->pattern.bindings[bi];
+                if (!rb || !elab_sole_owner_drop_inst(u->e, &rb->type)) continue;
+                DropFieldUseUd ru = { rb, UINT32_MAX, NULL };
+                if (rb->is_moved || drop_field_use_escapes(a->body, &ru) ||
+                    drop_field_use_escapes(a->guard, &ru))
+                    return true;
+            }
+            if (drop_field_use_escapes(a->guard, u) ||
+                drop_field_use_escapes(a->body, u))
+                return true;
+        }
+        return false;
+    }
+    default:
+        return cps_visit_children(x, drop_field_use_visit, (void *)u);
+    }
+}
+
+/* byval-owning-field-captured-by-escaping-closure: a by-value struct local
+ * (or parameter) whose `rc`/`ref` field its scope exit releases, captured by a
+ * lambda that outlives the scope -- `(let [h (Hold 1 (ref 9))] (fn []
+ * (deref (.r h))))` -- left the lambda's copy reading what the drop freed
+ * (ASan heap-use-after-free, both field kinds).  A lambda handed straight to a
+ * parameter that only calls it (`^borrow`, or the callee's inferred
+ * nonretain_param_mask) dies with the call; any other capture keeps the old
+ * answer, no release: a leak, never a use-after-free. */
+typedef struct {
+    const Binding *b;
+    const Binding *alias[8];   /* let locals bound to a lambda capturing b */
+    uint32_t n_alias;
+} ByvalCapUd;
+static bool byval_capture_escapes_visit(const Expr *x, void *ud);
+static const Expr *byval_peel_lambda(const Expr *x) {
+    for (;;) {
+        if (x && x->kind == EX_ASCRIBE) x = x->as.ascribe_.inner;
+        else if (x && x->kind == EX_FN_TO_FAT) x = x->as.fn_to_fat_.inner;
+        else if (x && x->kind == EX_POLY_TO_FAT) x = x->as.poly_to_fat_.inner;
+        else if (x && x->kind == EX_POLY_WRAP) x = x->as.poly_wrap_.inner;
+        else return x;
+    }
+}
+static bool byval_is_alias(const ByvalCapUd *u, const Binding *v) {
+    for (uint32_t i = 0; v && i < u->n_alias; i++)
+        if (u->alias[i] == v) return true;
+    return false;
+}
+/* Does `x` (peeled) carry the root: a lambda capturing it, or an alias? */
+static bool byval_carries_root(const Expr *x, const ByvalCapUd *u) {
+    x = byval_peel_lambda(x);
+    if (!x) return false;
+    if (x->kind == EX_VAR) return byval_is_alias(u, x->as.var.binding);
+    if (x->kind != EX_CLOSURE || !x->as.closure_.closure) return false;
+    const struct Closure *c = x->as.closure_.closure;
+    for (uint32_t i = 0; i < c->n_captures; i++)
+        if (c->captures[i] == u->b || byval_is_alias(u, c->captures[i])) return true;
+    return false;
+}
+static bool byval_capture_escapes_visit(const Expr *x, void *ud) {
+    ByvalCapUd *u = (ByvalCapUd *)ud;
+    if (!x) return false;
+    if (x->kind == EX_CLOSURE || x->kind == EX_VAR) return byval_carries_root(x, u);
+    if (x->kind == EX_FN || x->kind == EX_FN_DEF) return false;
+    if (x->kind == EX_LET) {
+        for (uint32_t j = 0; j < x->as.let_.n; j++) {
+            const LetBinding *lb = &x->as.let_.bindings[j];
+            const Expr *in = byval_peel_lambda(lb->init);
+            if (in && in->kind == EX_CLOSURE && byval_carries_root(in, u)) {
+                if (u->n_alias >= 8) return true;
+                u->alias[u->n_alias++] = lb->binding;
+                continue;
+            }
+            if (byval_capture_escapes_visit(lb->init, ud)) return true;
+        }
+        return byval_capture_escapes_visit(x->as.let_.body, ud);
+    }
+    if (x->kind == EX_CALL && !x->as.call_.fn_expr && !x->as.call_.ctor) {
+        const Binding *fb = x->as.call_.fn_binding;
+        const Binding *src = fb && fb->source_binding ? fb->source_binding : fb;
+        const Type *ft = fb ? &fb->type : NULL;
+        for (uint32_t i = 0; i < x->as.call_.n_args; i++) {
+            const Expr *a = x->as.call_.args[i];
+            if (byval_carries_root(a, u)) {
+                bool lent = false;
+                if (ft && ft->kind == TY_FN && ft->as.fn.arg_flags &&
+                    i < ft->as.fn.arity && FN_ARG_FLAG(ft->as.fn, i, FA_BORROW))
+                    lent = true;
+                if (!lent && src && src->nonretain_inferred && i < 32 &&
+                    (src->nonretain_param_mask & (1u << i)))
+                    lent = true;
+                if (!lent) return true;
+                continue;
+            }
+            if (byval_capture_escapes_visit(a, ud)) return true;
+        }
+        return byval_capture_escapes_visit(x->as.call_.dict_arg, ud);
+    }
+    return cps_visit_children(x, byval_capture_escapes_visit, ud);
+}
+bool elab_byval_capture_escapes(const Expr *x, const Binding *b) {
+    ByvalCapUd u;
+    memset(&u, 0, sizeof u);
+    u.b = b;
+    return byval_capture_escapes_visit(x, &u);
+}
+static bool byval_capture_escapes_let(const Expr *body, const LetBinding *binds,
+                                      uint32_t n_binds, uint32_t k) {
+    const Binding *b = binds[k].binding;
+    if (elab_byval_capture_escapes(body, b)) return true;
+    for (uint32_t j = k + 1; j < n_binds; j++)
+        if (elab_byval_capture_escapes(binds[j].init, b)) return true;
+    return false;
+}
+
+/* matched-drop-payload-of-temporary-never-dropped: a match binder that takes
+ * a move-only Drop payload out of a scrutinee TEMPORARY -- `(match (mk-opt k)
+ * (Some r) (peek r) (None) 0)` -- is the payload's only owner, as a `let`
+ * local bound to the same value would be.  Each such binder the arm only
+ * lends (a `^borrow` argument) is dropped at the arm's end.  A binder the
+ * arm uses in any other way has handed the payload on, and keeps the old
+ * answer (no drop). */
+static Expr *drop_binder_defer(Elab *e, Binding *rb, struct TypeClassInstance *di,
+                               Span span) {
+    Expr *v = expr_new(e->arena, EX_VAR, rb->type, span);
+    v->as.var.binding = rb;
+    Expr *call = expr_new(e->arena, EX_CALL, TYPE_NIL, span);
+    call->as.call_.fn_binding = di->method_impls[0]->binding;
+    call->as.call_.n_args = 1;
+    call->as.call_.args = (Expr **)arena_alloc(e->arena, sizeof(Expr *));
+    call->as.call_.args[0] = v;
+    Expr *d = expr_new(e->arena, EX_DEFER, TYPE_NIL, span);
+    d->as.defer_.body = call;
+    Binding **caps = (Binding **)arena_alloc(e->arena, sizeof(Binding *));
+    caps[0] = rb;
+    d->as.defer_.captures = caps;
+    d->as.defer_.n_captures = 1;
+    d->as.defer_.is_drop_glue = true;
+    return d;
+}
+
+void elab_match_drop_owned_binders(Elab *e, const Expr *scrutinee,
+                                   MatchArm *arms, uint32_t n_arms) {
+    if (!e || !scrutinee || !arms) return;
+    if (!init_yields_fresh_owner(scrutinee, NULL, 0, 0)) return;
+    for (uint32_t ai = 0; ai < n_arms; ai++) {
+        MatchArm *a = &arms[ai];
+        if (!a->body || !a->pattern.ctor || a->pattern.n_bindings == 0) continue;
+        if (a->body->type.kind == TY_NEVER || elab_tail_leaves(a->body)) continue;
+        Expr *drops[16];
+        uint32_t n = 0;
+        for (uint32_t bi = 0; bi < a->pattern.n_bindings && n < 16; bi++) {
+            Binding *rb = a->pattern.bindings[bi];
+            if (!rb || rb->is_moved || rb->is_global) continue;
+            struct TypeClassInstance *di = elab_sole_owner_drop_inst(e, &rb->type);
+            if (!di) continue;
+            DropFieldUseUd u = { rb, UINT32_MAX, NULL };
+            if (drop_field_use_escapes(a->body, &u) ||
+                drop_field_use_escapes(a->guard, &u))
+                continue;
+            drops[n++] = drop_binder_defer(e, rb, di, a->body->span);
+        }
+        if (n == 0) continue;
+        Expr **items = (Expr **)arena_alloc(e->arena, (n + 1) * sizeof(Expr *));
+        items[0] = a->body;
+        memcpy(items + 1, drops, n * sizeof(Expr *));
+        Expr *d = expr_new(e->arena, EX_DO, a->body->type, a->body->span);
+        d->as.do_.items = items;
+        d->as.do_.n = n + 1;
+        a->body = elab_body_under_scope_drops(e, d, a->body->span);
+    }
+}
+
+/* matched-drop-payload-of-temporary-never-dropped: a `let` local of a SUM
+ * whose payload is a move-only Drop value -- `(let [o (Has (mk 3))] ..)`,
+ * `(let [o (mk-opt 7)] ..)` -- that the body only lends (a `^borrow`
+ * argument) still owns that payload at scope exit, so the scope drops it:
+ * `(defer (match o (Has __sd) (<Drop.drop> __sd) (Nope) nil))`.  The match is
+ * elaborated from a form, in the `let`'s scope, with its diagnostics captured
+ * and the local's state put back -- it is the compiler's, not a use; a form
+ * that does not elaborate (a constructor not in scope by its bare name) is
+ * no drop.  A local the body matches on, or hands on, keeps the old answer:
+ * a match binder may take the payload. */
+static const AdtDef *sum_drop_def(const Type *t) {
+    const AdtDef *ad = NULL;
+    if (t->kind == TY_ADT) ad = t->as.adt_.def;
+    else if (t->kind == TY_APP) ad = type_adt_app_def(t);
+    if (!ad || ad->n_ctors < 2 || ad->n_ctors > 16 || ad->is_heap || ad->is_opaque)
+        return NULL;
+    return ad;
+}
+
+/* Can a payload of `t` hold a move-only Drop value?  A field of a plain sum,
+ * or a type argument of an applied one.  Cheap; the elaborated match below
+ * decides per binder. */
+static bool sum_may_hold_drop(Elab *e, const Type *t, const AdtDef *ad) {
+    if (t->kind == TY_APP) {
+        for (const Type *x = t; x && x->kind == TY_APP; x = x->as.app.fn)
+            if (x->as.app.arg && elab_sole_owner_drop_inst(e, x->as.app.arg)) return true;
+        return false;
+    }
+    for (uint32_t ci = 0; ci < ad->n_ctors; ci++)
+        for (uint32_t fi = 0; ad->ctors[ci] && fi < ad->ctors[ci]->n_fields; fi++) {
+            const Type *ft = ad->ctors[ci]->fields[fi].full_type;
+            if (ft && elab_sole_owner_drop_inst(e, ft)) return true;
+        }
+    return false;
+}
+
+static Expr *sum_drop_defer(Elab *e, Binding *b, const AdtDef *ad, Span span) {
+    if (!sum_may_hold_drop(e, &b->type, ad)) return NULL;
+    if (!b->name || scope_lookup(e->scope, b->name) != b) return NULL;
+    Form **items = (Form **)arena_alloc(e->arena, (2 + 2 * ad->n_ctors) * sizeof(Form *));
+    uint32_t n = 0;
+    items[n++] = form_sym(e->arena, span, e->sym_match);
+    items[n++] = form_sym(e->arena, span, b->name);
+    for (uint32_t ci = 0; ci < ad->n_ctors; ci++) {
+        const CtorDef *c = ad->ctors[ci];
+        if (!c || !c->name) return NULL;
+        Form **pat = (Form **)arena_alloc(e->arena, (1 + c->n_fields) * sizeof(Form *));
+        pat[0] = form_sym(e->arena, span, intern_cstr(e->st, c->name));
+        for (uint32_t fi = 0; fi < c->n_fields; fi++) {
+            char nm[48];
+            snprintf(nm, sizeof nm, "__sd_%u", elab_fresh_id(e));
+            pat[1 + fi] = form_sym(e->arena, span, intern_cstr(e->st, nm));
+        }
+        items[n++] = form_list(e->arena, span, pat, 1 + c->n_fields);
+        items[n++] = form_nil(e->arena, span);
+    }
+    Form *mf = form_list(e->arena, span, items, n);
+    Binding saved = *b;
+    diag_push_capture();
+    Expr *m = elab_form(e, mf);
+    uint32_t errs = diag_pop_capture();
+    *b = saved;
+    if (!m || errs || m->kind != EX_MATCH) return NULL;
+    bool any = false;
+    for (uint32_t ai = 0; ai < m->as.match_.n_arms; ai++) {
+        MatchArm *a = &m->as.match_.arms[ai];
+        Expr *calls[16];
+        uint32_t nc = 0;
+        for (uint32_t bi = 0; bi < a->pattern.n_bindings && nc < 16; bi++) {
+            Binding *rb = a->pattern.bindings[bi];
+            struct TypeClassInstance *di =
+                rb ? elab_sole_owner_drop_inst(e, &rb->type) : NULL;
+            if (!di) continue;
+            Expr *v = expr_new(e->arena, EX_VAR, rb->type, span);
+            v->as.var.binding = rb;
+            Expr *call = expr_new(e->arena, EX_CALL, TYPE_NIL, span);
+            call->as.call_.fn_binding = di->method_impls[0]->binding;
+            call->as.call_.n_args = 1;
+            call->as.call_.args = (Expr **)arena_alloc(e->arena, sizeof(Expr *));
+            call->as.call_.args[0] = v;
+            calls[nc++] = call;
+        }
+        if (nc == 0) continue;
+        any = true;
+        Expr **its = (Expr **)arena_alloc(e->arena, (nc + 1) * sizeof(Expr *));
+        memcpy(its, calls, nc * sizeof(Expr *));
+        its[nc] = a->body;
+        Expr *d = expr_new(e->arena, EX_DO, a->body->type, span);
+        d->as.do_.items = its;
+        d->as.do_.n = nc + 1;
+        a->body = d;
+    }
+    if (!any) return NULL;
+    Expr *d = expr_new(e->arena, EX_DEFER, TYPE_NIL, span);
+    d->as.defer_.body = m;
+    Binding **caps = (Binding **)arena_alloc(e->arena, sizeof(Binding *));
+    caps[0] = b;
+    d->as.defer_.captures = caps;
+    d->as.defer_.n_captures = 1;
+    d->as.defer_.is_drop_glue = true;
+    return d;
+}
+
+Expr *elab_drop_field_scope_drops(Elab *e, LetBinding *binds, uint32_t n_binds,
+                                  const bool *moved_during_init, Expr *body,
+                                  Span span) {
+    Expr *drops[32];
+    uint32_t n_drops = 0;
+    for (uint32_t k = 0; k < n_binds && n_drops < 32; k++) {
+        Binding *b = binds[k].binding;
+        if (!b || b->is_global || b->shared_view || b->is_borrow) continue;
+        const AdtDef *sd = sum_drop_def(&b->type);
+        if (sd) {
+            if ((moved_during_init && moved_during_init[k]) || b->is_moved ||
+                is_binding_consumed(body, b) ||
+                !init_yields_fresh_owner(binds[k].init, binds, n_binds, 0))
+                continue;
+            DropFieldUseUd u = { b, UINT32_MAX, e };
+            bool esc = drop_field_use_escapes(body, &u);
+            for (uint32_t j = 0; j < n_binds && !esc; j++)
+                if (j != k) esc = drop_field_use_escapes(binds[j].init, &u);
+            if (esc) continue;
+            Expr *d = sum_drop_defer(e, b, sd, span);
+            if (d) drops[n_drops++] = d;
+            continue;
+        }
+        if (b->type.kind != TY_ADT) continue;
+        const AdtDef *ad = b->type.as.adt_.def;
+        if (!ad || ad->n_ctors != 1 || ad->is_heap || ad->is_opaque ||
+            ad->n_type_params > 0 || !adt_is_byvalue_product(ad))
+            continue;
+        if ((moved_during_init && moved_during_init[k]) || b->is_moved ||
+            is_binding_consumed(body, b))
+            continue;
+        if (!init_yields_fresh_owner(binds[k].init, binds, n_binds, 0)) continue;
+        const CtorDef *ctor = ad->ctors[0];
+        for (uint32_t fi = 0; fi < ctor->n_fields && n_drops < 32; fi++) {
+            const Type *ft = ctor->fields[fi].full_type;
+            struct TypeClassInstance *di = ft ? elab_sole_owner_drop_inst(e, ft) : NULL;
+            if (!di) continue;
+            DropFieldUseUd u = { b, fi, e };
+            if (drop_field_use_escapes(body, &u)) continue;
+            bool sib = false;
+            for (uint32_t j = 0; j < n_binds && !sib; j++)
+                if (j != k && drop_field_use_escapes(binds[j].init, &u)) sib = true;
+            if (sib) continue;
+            Expr *var_expr = expr_new(e->arena, EX_VAR, b->type, span);
+            var_expr->as.var.binding = b;
+            Expr *gf = expr_new(e->arena, EX_GET_FIELD, *ft, span);
+            gf->as.get_field_.struct_expr = var_expr;
+            gf->as.get_field_.field_idx = fi;
+            gf->as.get_field_.adt_def = ad;
+            gf->as.get_field_.adt_ctor = ctor;
+            Expr *call = expr_new(e->arena, EX_CALL, TYPE_NIL, span);
+            call->as.call_.fn_binding = di->method_impls[0]->binding;
+            call->as.call_.n_args = 1;
+            call->as.call_.args = (Expr **)arena_alloc(e->arena, sizeof(Expr *));
+            call->as.call_.args[0] = gf;
+            Expr *d = expr_new(e->arena, EX_DEFER, TYPE_NIL, span);
+            d->as.defer_.body = call;
+            Binding **caps = (Binding **)arena_alloc(e->arena, sizeof(Binding *));
+            caps[0] = b;
+            d->as.defer_.captures = caps;
+            d->as.defer_.n_captures = 1;
+            d->as.defer_.is_drop_glue = true;
+            drops[n_drops++] = d;
+        }
+    }
+    if (n_drops == 0) return body;
+    if (body->kind != EX_DO) {
+        Expr **items = (Expr **)arena_alloc(e->arena, sizeof(Expr *));
+        items[0] = body;
+        Expr *w = expr_new(e->arena, EX_DO, body->type, span);
+        w->as.do_.items = items;
+        w->as.do_.n = 1;
+        body = w;
+    }
+    body = elab_body_under_scope_drops(e, body, span);
+    uint32_t new_n = body->as.do_.n + n_drops;
+    Expr **items = (Expr **)arena_alloc(e->arena, new_n * sizeof(Expr *));
+    memcpy(items, body->as.do_.items, body->as.do_.n * sizeof(Expr *));
+    memcpy(items + body->as.do_.n, drops, n_drops * sizeof(Expr *));
+    body->as.do_.items = items;
+    body->as.do_.n = new_n;
+    return body;
+}
+
 Expr *elab_drop_glue_defer(Elab *e, Binding *b, struct TypeClassInstance *di,
                            Span span) {
     Binding *dm = di->method_impls[0]->binding;
@@ -4122,9 +4558,10 @@ static Expr *let_bridge_sig_tyvar_result(Elab *e, Expr *init) {
  * or the body -- and whose type is a scalar (numbers, bool, cstr, sym) or an
  * `any`.  The scan is syntactic and over-approximates (a shadowing binding
  * inside the lambda still counts), which only costs a cell.  A lambda a MACRO
- * introduces is not seen, and keeps the copying behaviour; so do aggregate,
- * pointer, rc and linear types, whose scope-exit ownership a cell would have
- * to take over. */
+ * introduces is not seen, and keeps the copying behaviour; so do pointer,
+ * ref and linear types (and aggregates cell_elem_type_ok refuses), whose
+ * scope-exit ownership a cell would have to take over.  An rc's it does take
+ * over: the cell owns the local's count (elab_let_mut_to_cell). */
 static bool cell_form_is_listy(const Form *f) {
     return f && (f->tag == F_LIST || f->tag == F_VEC || f->tag == F_MAP ||
                  f->tag == F_SET || f->tag == F_MAP_LITERAL ||
@@ -4173,10 +4610,11 @@ static bool cell_fn_mentions(Elab *e, const Form *f, const Symbol *n,
 }
 
 /* aggregate-mut-captured-by-lambda-copied-compiled: a struct or sum of
- * plain data -- no closure, ref, rc, weak, pointer or heap node anywhere
- * inside (and no container unless `cont`), not recursive, no drop glue, no
- * substructural annotation -- so nothing at scope exit releases it and a
- * cell may hold it. */
+ * plain data -- no ref, rc, weak, `any`, pointer or heap node anywhere inside
+ * (and no container unless `cont`), not recursive, no substructural
+ * annotation -- so a cell may hold it.  A closure field is admitted (since
+ * 2026-12-10): the struct is moved into the cell, and what a `set!` replaces,
+ * and the cell's last value, leak, as a bare closure in the cell does. */
 static bool cell_plain_data_type(const Type *t, const AdtDef **stack, int depth,
                                  bool cont) {
     if (!t || depth > 8) return false;
@@ -4190,13 +4628,29 @@ static bool cell_plain_data_type(const Type *t, const AdtDef **stack, int depth,
         case TY_FLOAT: case TY_FLOAT32: case TY_FLOAT64:
         case TY_BOOL: case TY_CSTR: case TY_SYM: case TY_NIL: case TY_TYVAR:
             return true;
+        /* A closure field: the cell holds the struct, and what a `set!`
+         * replaces leaks, as a bare closure in the cell does
+         * (cell_elem_type_ok's TY_FN). */
+        case TY_FN:
+            return depth > 0;
+        /* aggregate-mut-captured-by-lambda-copied-compiled: an `rc` or `ref`
+         * field of a struct the cell holds.  The local moves into the cell,
+         * so its own scope-exit field drop does not run; what a `set!`
+         * replaces, and the cell's last value, leak (the cell has no glue
+         * for a struct yet).  A leak, never a free of what the lambda reads. */
+        case TY_RC: case TY_REF: case TY_LREF:
+            return depth > 0;
         case TY_ADT: case TY_APP: {
             AdtDef *def = NULL;
             Type args[16];
             uint8_t n = 0;
             if (t->kind == TY_ADT) def = t->as.adt_.def;
             else if (!type_extract_adt_app(t, &def, args, &n)) return false;
-            if (!def || def->is_heap || def->is_opaque || def->needs_drop_glue ||
+            /* (drop glue is admitted: its other sources -- an rc, ref,
+             * weak or `any` field, a recursive field, an owning nested
+             * aggregate -- are refused field by field below, which leaves
+             * the closure fields a struct frees) */
+            if (!def || def->is_heap || def->is_opaque ||
                 def->is_linear || def->is_affine || def->n_ctors == 0)
                 return false;
             for (int k = 0; k < depth; k++)
@@ -4268,8 +4722,72 @@ static bool cell_elem_type_ok(Type t) {
             const AdtDef *stack[9];
             return cell_plain_data_type(&t, stack, 0, true);
         }
+        case TY_FN:
+            /* aggregate-mut-captured-by-lambda-copied-compiled: a closure
+             * joins, so a lambda reads the value the local holds NOW, as the
+             * interpreter does.  What a `set!` through the cell replaces, and
+             * the cell's last value, leak: the cell carries no drop glue for
+             * an env yet.  A leak, never a free of a closure the lambda may
+             * still call. */
+            return true;
+        case TY_RC:
+            return true;
         default:
             return false;
+    }
+}
+
+/* aggregate-mut-captured-by-lambda-copied-compiled: does the `^mut` cell
+ * binding `cb` hold an rc?  The cell owns one count of it. */
+static bool elab_mut_cell_holds_rc(const Binding *cb) {
+    AdtDef *def = NULL;
+    Type args[16];
+    uint8_t n = 0;
+    Type t = cb->type;
+    return type_extract_adt_app(&t, &def, args, &n) && n == 1 &&
+           args[0].kind == TY_RC;
+}
+
+/* A read of an rc cell's value that the cell's own `let` hands out as its
+ * result: the cell releases its count when the `let` ends, so the result
+ * takes one of its own.  Walks the value tails. */
+static void elab_rc_cell_tail_clone(Elab *e, Expr **slot, const Binding *cb, int d) {
+    Expr *x = slot ? *slot : NULL;
+    if (!x || d > 64) return;
+    switch (x->kind) {
+        case EX_ASCRIBE:
+            elab_rc_cell_tail_clone(e, &x->as.ascribe_.inner, cb, d + 1);
+            return;
+        case EX_DO:
+            if (x->as.do_.n)
+                elab_rc_cell_tail_clone(e, &x->as.do_.items[x->as.do_.n - 1], cb, d + 1);
+            return;
+        case EX_IF:
+            elab_rc_cell_tail_clone(e, &x->as.if_.then_, cb, d + 1);
+            elab_rc_cell_tail_clone(e, &x->as.if_.else_or_null, cb, d + 1);
+            return;
+        case EX_LET:
+        case EX_LETREC:
+            elab_rc_cell_tail_clone(e, &x->as.let_.body, cb, d + 1);
+            return;
+        case EX_MATCH:
+            for (uint32_t i = 0; i < x->as.match_.n_arms; i++)
+                elab_rc_cell_tail_clone(e, &x->as.match_.arms[i].body, cb, d + 1);
+            return;
+        case EX_GET_FIELD: {
+            const Expr *r = x->as.get_field_.struct_expr;
+            while (r && r->kind == EX_ASCRIBE) r = r->as.ascribe_.inner;
+            if (x->type.kind == TY_RC && r && r->kind == EX_VAR &&
+                r->as.var.binding == cb) {
+                Expr *clone = expr_new(e->arena, EX_RC_CLONE, x->type, x->span);
+                clone->as.rc_clone_.expr = x;
+                clone->as.rc_clone_.elide = false;
+                *slot = clone;
+            }
+            return;
+        }
+        default:
+            return;
     }
 }
 
@@ -4301,6 +4819,11 @@ static bool elab_let_mut_to_cell(Elab *e, Scope *inner, LetBinding **binds,
     items[1] = form_sym(e->arena, name_span, name);
     Expr *cell_init = elab_form(e, form_list(e->arena, name_span, items, 2));
     if (!cell_init) { *ok = false; return false; }
+    /* An rc local's count moves into the cell (the cell constructor takes it
+     * over, own_carry_for_arg), so the local's own scope-exit release must
+     * not run: the cell's set! releases what it replaces, its free the last
+     * (emit_mut_cell_box_free). */
+    if (b->type.kind == TY_RC) (void)binding_mark_moved(b, name_span);
     b->is_mut = false;
     Binding *cb = binding_new(e, hidden_sym, cell_init->type, false, false, name_span);
     cb->is_mut_cell = true;
@@ -4418,6 +4941,32 @@ Expr *elab_let(Elab *e, const Form *call) {
          * binding `__ov_stmt_N (do STMT 0)` between the two vectors. */
         /* With statements, only where it can matter: an inner binding names
          * an outer local (otherwise the two `let`s decide alike). */
+        /* (owned-unwrap-or-fresh-default-leaks: a body ending in `(unwrap-or
+         * o D)` becomes the `let` it is rewritten to here, so its default
+         * joins this `let`'s vector as a hand-written one would.  Only when
+         * no name of this vector is one the rewrite looks up.) */
+        if (call->as.list.len >= 3 && call->as.list.items[1]->tag == F_VEC) {
+            const Form *ob = call->as.list.items[1];
+            Form *last = call->as.list.items[call->as.list.len - 1];
+            bool shadow = false;
+            for (uint32_t i = 0; i < ob->as.list.len && !shadow; i++) {
+                const Form *f = ob->as.list.items[i];
+                if (f->tag != F_SYM || !f->as.sym) continue;
+                const char *nm = f->as.sym->name;
+                shadow = strcmp(nm, "unwrap-or") == 0 || strcmp(nm, "Some") == 0 ||
+                         strcmp(nm, "None") == 0;
+            }
+            Form *uw = shadow ? NULL : elab_owned_unwrap_or_rewrite(e, last, ob);
+            if (uw && uw->tag == F_LIST && uw->as.list.len == 3 &&
+                uw->as.list.items[0]->tag == F_SYM &&
+                uw->as.list.items[0]->as.sym == e->sym_let) {
+                uint32_t nl = call->as.list.len;
+                Form **li = (Form **)arena_alloc(e->arena, nl * sizeof(Form *));
+                memcpy(li, call->as.list.items, nl * sizeof(Form *));
+                li[nl - 1] = uw;
+                call = form_list(e->arena, call->span, li, nl);
+            }
+        }
         uint32_t n_st = call->as.list.len >= 3 ? call->as.list.len - 3 : 0;
         bool st_ok = n_st <= 4;
         for (uint32_t q = 0; st_ok && q < n_st; q++)
@@ -5546,6 +6095,9 @@ Expr *elab_let(Elab *e, const Form *call) {
             }
         }
         if (init && init->kind == EX_CALL) b->let_init = init;
+        else if (init && init->kind == EX_LET && init->as.let_.body &&
+                 init->as.let_.body->kind == EX_CALL)
+            b->let_init_wrapped = init;
         /* Phase HRT4: propagate poly fn metadata through let-bindings.
          * (let [g f] ...) where f is is_poly_fn → g inherits is_poly_fn.
          * (let [g id] ...) where id is a global TY_FN → g.source_binding = id. */
@@ -5714,7 +6266,8 @@ Expr *elab_let(Elab *e, const Form *call) {
         if (is_mut && !is_persistent && !is_linear_ann && !is_unique_ann &&
             !is_affine_ann && !is_relevant_ann && !is_fat_ann &&
             !b->is_linear && !b->is_global &&
-            (!b->is_unique || cell_plain_data_unique(b->type)) &&
+            (!b->is_unique || cell_plain_data_unique(b->type) ||
+             b->type.kind == TY_RC) &&
             cell_elem_type_ok(b->type)) {
             bool captured = false;
             for (uint32_t bi = i; !captured && bi < bindings_form->as.list.len; bi++)
@@ -6167,6 +6720,10 @@ Expr *elab_let(Elab *e, const Form *call) {
             if (!is_rc_managed) continue;
             Expr *fld = elab_rc_field_read_init(binds[k].init);
             if (!fld) continue;
+            /* rc-field-of-temp-struct-never-released: a field of a struct a
+             * call returns is that temporary's own count, which nothing else
+             * releases -- the local takes it over. */
+            if (elab_rc_field_of_owned_temp(fld)) continue;
             /* Skip when the source field is explicitly moved out: the source no
              * longer releases it, so the raw copy is already the sole owner. */
             const Expr *recv = fld->as.get_field_.struct_expr;
@@ -6519,12 +7076,26 @@ Expr *elab_let(Elab *e, const Form *call) {
     if (has_byval_drop_bindings && body && body->kind == EX_DO) {
         /* Count owning fields across every eligible by-value local. */
         uint32_t n_field_drops = 0;
+        bool *byval_cap_esc = (bool *)arena_alloc(e->arena, (n_binds ? n_binds : 1) * sizeof(bool));
+        memset(byval_cap_esc, 0, (n_binds ? n_binds : 1) * sizeof(bool));
         for (uint32_t k = 0; k < n_binds; k++) {
             const AdtDef *ad = elab_byval_drop_adt(binds[k].binding->type);
             if (!ad) continue;
             if (binding_moved_during_init[k] || binds[k].binding->is_moved ||
                 is_binding_consumed(body, binds[k].binding))
                 continue;
+            byval_cap_esc[k] = byval_capture_escapes_let(body, binds, n_binds, k);
+            if (byval_cap_esc[k]) {
+                /* byval-struct-captured-by-escaping-lambda: the one lambda
+                 * that keeps it may own it, and release the fields. */
+                const Expr *later[64];
+                uint32_t nl = 0;
+                for (uint32_t j = k + 1; j < n_binds && nl < 64; j++)
+                    later[nl++] = binds[j].init;
+                if (n_binds - k - 1 <= 64)
+                    (void)elab_byval_env_take(binds[k].binding, ad, later, nl, body);
+                continue;
+            }
             const CtorDef *ctor = ad->ctors[0];
             for (uint32_t fi = 0; fi < ctor->n_fields; fi++) {
                 TypeKind fk = ctor->fields[fi].kind;
@@ -6558,6 +7129,7 @@ Expr *elab_let(Elab *e, const Form *call) {
                 if (binding_moved_during_init[k] || binds[k].binding->is_moved ||
                     is_binding_consumed(body, binds[k].binding))
                     continue;
+                if (byval_cap_esc[k]) continue;   /* must match the count */
                 const CtorDef *ctor = ad->ctors[0];
                 for (uint32_t fi = 0; fi < ctor->n_fields; fi++) {
                     TypeKind fk = ctor->fields[fi].kind;
@@ -6642,6 +7214,14 @@ Expr *elab_let(Elab *e, const Form *call) {
         }
     }
 
+    /* matched-drop-payload-of-temporary-never-dropped: a by-value struct
+     * local owning a field of a move-only Drop type runs the field's Drop at
+     * scope exit, as a local of that type would. */
+    if (rc == 0 && body)
+        body = elab_drop_field_scope_drops(e, binds, n_binds,
+                                           binding_moved_during_init, body,
+                                           call->span);
+
     /* owned-containers-plan P1: a fresh Vec local that does not leave the
      * let is dropped at scope exit (--enable=owned-containers). */
     if (rc == 0 && body && g_opt_owned_containers)
@@ -6708,6 +7288,10 @@ Expr *elab_let(Elab *e, const Form *call) {
     out->as.let_.bindings = bcopy;
     out->as.let_.n = n_binds;
     out->as.let_.body = body;
+    for (uint32_t k = 0; k < n_binds; k++)
+        if (bcopy[k].binding && bcopy[k].binding->is_mut_cell &&
+            elab_mut_cell_holds_rc(bcopy[k].binding))
+            elab_rc_cell_tail_clone(e, &out->as.let_.body, bcopy[k].binding, 0);
     any_let_move_drop_to_use(out);
     elab_fnfield_note_moves(e, out);
     /* fn-value-through-if-or-match-loses-its-representation: `(let [g f] g)`
@@ -9077,7 +9661,8 @@ static Expr *elab_set_field(Elab *e, const Form *call, Form *target) {
         Expr *inner = value;
         while (inner && inner->kind == EX_ASCRIBE)
             inner = inner->as.ascribe_.inner;
-        if (inner && ((inner->kind == EX_GET_FIELD && inner->type.kind == TY_RC) ||
+        if (inner && ((inner->kind == EX_GET_FIELD && inner->type.kind == TY_RC &&
+                       !elab_rc_field_of_owned_temp(inner)) ||
                       rc_view_value)) {
             Expr *clone = expr_new(e->arena, EX_RC_CLONE, value->type, value->span);
             clone->as.rc_clone_.expr = value;
@@ -9144,7 +9729,25 @@ Expr *elab_set(Elab *e, const Form *call) {
         items[2] = call->as.list.items[2];
         Form *fcall = form_list(e->arena, call->span, items, 3);
         Expr *w = elab_set_field(e, fcall, ftarget);
-        if (w && w->kind == EX_SET_FIELD) w->as.set_field_.mut_cell_write = true;
+        if (w && w->kind == EX_SET_FIELD) {
+            w->as.set_field_.mut_cell_write = true;
+            /* An rc cell owns one count, and its write releases the value it
+             * replaces (emit_set_field_stmt), so the new value needs a count
+             * of its own: a read of a field or of a shared view (a global, a
+             * borrow) keeps its count where it is, and is cloned. */
+            Expr *v = w->as.set_field_.value;
+            Expr *inner = v;
+            while (inner && inner->kind == EX_ASCRIBE) inner = inner->as.ascribe_.inner;
+            if (v && b->type.kind == TY_RC && inner &&
+                ((inner->kind == EX_GET_FIELD && inner->type.kind == TY_RC &&
+                  !elab_rc_field_of_owned_temp(inner)) ||
+                 elab_rc_shared_view_var(inner))) {
+                Expr *clone = expr_new(e->arena, EX_RC_CLONE, v->type, v->span);
+                clone->as.rc_clone_.expr = v;
+                clone->as.rc_clone_.elide = false;
+                w->as.set_field_.value = clone;
+            }
+        }
         return w;
     }
     if (!b) {
@@ -9386,6 +9989,14 @@ Expr *elab_set(Elab *e, const Form *call) {
      * local, as a parameter of concrete type does. */
     if (!type_eq(value->type, b->type))
         (void)elab_ground_open_poly_local(e, b, &value->type);
+    /* set-bang-of-local-with-open-type-refused, the converse: `(set! cur v)`
+     * with `v` a `(vec-new)` local still `(Vec A)` and `cur : (Vec int)`.
+     * The binding grounds the local, as a parameter of concrete type does
+     * an argument (and as the same constructor written inline already is). */
+    if (!type_eq(value->type, b->type) && value->kind == EX_VAR &&
+        value->as.var.binding &&
+        elab_ground_open_poly_local(e, value->as.var.binding, &b->type))
+        value->type = value->as.var.binding->type;
     if (!type_eq(value->type, b->type)) {
         diag_emit(DIAG_ERROR, value->span,
                   "set!: value type %s does not match binding type %s",
@@ -9480,6 +10091,25 @@ Expr *elab_set(Elab *e, const Form *call) {
     Expr *out = expr_new(e->arena, EX_SET, TYPE_NIL, call->span);
     out->as.set_.target = b;
     out->as.set_.value = value;
+    /* rc-count-kept-by-fresh-arg-and-global-set: a `^mut` rc global holds a
+     * count of its own (elab_def clones a shared-view initializer), so its
+     * `set!` releases what it overwrites -- decided after Pass 2, once the
+     * program is known never to `rc/drop` it by hand. */
+    if (b->is_global && b->is_mut && b->type.kind == TY_RC) {
+        if (e->n_pending_spine_clones == e->cap_pending_spine_clones) {
+            e->cap_pending_spine_clones = e->cap_pending_spine_clones
+                ? e->cap_pending_spine_clones * 2 : 16;
+            e->pending_spine_clones = (PendingSpineClone *)realloc(
+                e->pending_spine_clones,
+                e->cap_pending_spine_clones * sizeof(PendingSpineClone));
+            if (!e->pending_spine_clones) { fprintf(stderr, "tur: oom\n"); abort(); }
+        }
+        PendingSpineClone *pc = &e->pending_spine_clones[e->n_pending_spine_clones++];
+        memset(pc, 0, sizeof *pc);
+        pc->fn = b;
+        pc->rc_global_set = true;
+        pc->call = out;
+    }
     return out;
 }
 
@@ -10607,11 +11237,11 @@ Expr *elab_gen(Elab *e, const Form *call) {
     def->n_captures = n_caps;
 
     /* The state struct holds a COPY of every captured variable.  A `^mut`
-     * of a type cell_elem_type_ok accepts -- a number, a container, a plain
-     * struct or sum -- is already a shared cell by now (elab_let_mut_to_cell),
-     * so only a captured `^mut` of another type (one holding a closure, an
-     * rc, a ref) reaches here; assigning it would change the generator's copy
-     * and nothing else, so it is refused. */
+     * of a type cell_elem_type_ok accepts -- a number, a container, a
+     * closure, an rc, a struct or sum of those -- is already a shared cell by
+     * now (elab_let_mut_to_cell), so only a captured `^mut` of another type
+     * (a bare `ref`, a pointer) reaches here; assigning it would change the
+     * generator's copy and nothing else, so it is refused. */
     for (uint32_t ci = 0; ci < n_caps; ci++) {
         const Binding *cb = def->captures[ci];
         if (cb && cb->is_mut && gen_sets_binding(body_expr, cb)) {
@@ -10619,9 +11249,9 @@ Expr *elab_gen(Elab *e, const Form *call) {
                       "gen body assigns the captured ^mut variable '%s' of type %s: "
                       "a generator keeps its own copy of what it captures, so the "
                       "assignment would never reach the variable (a ^mut number, "
-                      "container, or plain struct or sum is shared with a gen; "
-                      "one holding a closure, an rc or a ref is not -- hold the "
-                      "state in a struct or vector the gen mutates through)",
+                      "container, closure, rc, or struct or sum of those is "
+                      "shared with a gen; a bare ref or pointer is not -- hold "
+                      "the state in a struct or vector the gen mutates through)",
                       cb->name ? cb->name->name : "?", type_name(cb->type));
             return NULL;
         }

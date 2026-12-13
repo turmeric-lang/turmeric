@@ -1,9 +1,17 @@
 # A Drop-instance payload matched out of a temporary `Option` is never dropped
 
+> Status: narrowed again 2026-12-11. The filed repro is fixed: a match
+> binder that takes a Drop payload out of a scrutinee temporary drops it, and
+> a struct or sum `let` local that only lends its payload drops it at scope
+> exit (below). Open: the shapes those rules decline -- a payload moved on
+> one path only, a local captured by a lambda, a nested aggregate (a struct
+> field that is a sum holding a Drop value, `(Option Box1)`), and a `^mut`
+> local's `set!`.
+
 **Severity: low-medium (a Drop instance that never runs, once per match).**
 Filed 2026-11-30; found while checking
 [closure-returning-affine-capture-drops-it-twice](../archive/closure-returning-affine-capture-drops-it-twice.md).
-Not investigated beyond the repro.
+Widened 2026-12-10 (below): every aggregate, not just a matched temporary.
 
 ## Repro
 
@@ -21,6 +29,62 @@ arm ends without dropping it. No closure is involved.
 
 The neighbouring shape with a CLOSURE payload is
 [returned-sum-closure-payload-never-dropped](../archive/returned-sum-closure-payload-never-dropped.md).
+
+## Wider than a matched temporary (checked 2026-12-10)
+
+The binder is not the gap; the aggregate is. On both engines, an `^affine`
+Drop value held inside ANY aggregate never has its Drop run:
+
+```turmeric
+(defdata MaybeRes (Has Res) (Nope))
+(defstruct Box1 [r : Res])
+(let [o (Has (mk 3))] 0)      ; live count stays +1
+(let [b (Box1 (mk 3))] 0)     ; +1
+(let [o (Some (mk 3))] 0)     ; +1
+(let [o (mk-opt 7)] (match o (Some r) (peek r) (None) 0))   ; +1
+```
+
+So the "named local keeps owning its payload" case the fix direction sets
+apart leaks the same way. A struct field's drop glue covers rc, ref, weak,
+closure and nested drop-glue aggregates (`elab_structs.c`, the
+`needs_drop_glue` sites) but not a field whose type has a Drop instance, and
+an `(Option T)` payload has no glue at all. The fix is drop glue that calls
+the field's Drop method (making the aggregate move-only, as `needs_drop_glue`
+already does), on both engines; the binder rule below then falls out.
+
+## What is fixed (2026-12-11)
+
+`elab_drop_field_scope_drops` (`src/compiler/elab_forms.c`): a `let` local of
+a non-generic, single-constructor by-value struct, initialised fresh, gets
+`(defer (<Drop.drop> (.r b)))` for each field whose type is a move-only Drop
+opaque, under the rc-field auto-drop's guards (not moved, not consumed).
+Both engines, a performing function included (fixture
+`drop-field-of-struct-local-dropped`).
+
+A field moved OUT of the struct, `(rel (.r b))`, moves the struct (since
+[affine-field-moved-out-twice-accepted](../archive/affine-field-moved-out-twice-accepted.md)),
+and the drop is skipped whenever the field, or the struct itself, is used
+other than as a `^borrow` argument or a read of another field. Those shapes keep the old leak rather than risk a
+double Drop: a `match` on the struct, a lambda that captures it, and a field
+moved out on one `if` arm only.
+
+### Sums and match binders (2026-12-11)
+
+- `elab_match_drop_owned_binders` (`src/compiler/elab_forms.c`, called from
+  `elab_match`): when the scrutinee yields a fresh owner (a call, a block
+  ending in one), each binder of a move-only Drop type that its arm only
+  lends gets `(defer (<Drop.drop> r))` at the arm's end.
+- `sum_drop_defer`: a `let` local of a sum or an applied sum (`(Option
+  Res)`, `MaybeRes`) that the body only lends -- `^borrow` arguments, and
+  matches whose Drop-typed binders are only lent -- gets `(defer (match o
+  (Has __sd) (<Drop.drop> __sd) (Nope) nil))`, elaborated from a form in the
+  `let`'s scope with its diagnostics captured.  The same match allowance
+  now applies to a struct local (`(match b (Box1 r n) (peek r))`).
+
+Fixture `drop-payload-of-sum-dropped`, both engines and a performing
+function.  Anything else that touches the binder or local -- moved into a
+call, returned, captured, moved on one `if` arm -- keeps the old leak, never
+a second Drop.
 
 ## Why it matters next door
 

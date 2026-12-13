@@ -1,0 +1,63 @@
+;; A move-only Drop payload of a sum or an Option is dropped by its owner, on
+;; both engines and in a performing function:
+;;  - a match binder that takes it out of a scrutinee TEMPORARY and only lends
+;;    it, at the arm's end;
+;;  - a `let` local of the sum that the body only lends or matches on (each
+;;    such binder only lent), at its scope exit.
+;; A binder or local that hands the payload on leaves it to the new owner.
+;; Before, none of these ran the Drop
+;; (matched-drop-payload-of-temporary-never-dropped).  The counters prove
+;; each shape balances; a double Drop would show as a negative live count.
+(defn ctr [op : int] : int
+  ```c
+  static int64_t a = 0, f = 0;
+  if (op == 0) return ++a;
+  if (op == 1) return ++f;
+  if (op == 2) return a;
+  return f;
+  ```)
+(defopaque ^affine Res :int)
+(defn mk [k : int] : Res (ctr 0) (:: k Res))
+(defn rel [w : Res] : void (ctr 1) (:: w int) nil)
+(definstance Drop [Res] (drop [x] : void (rel x)))
+(defn peek [^borrow w : Res] : int (:: w int))
+(defdata MaybeRes (Has Res) (Nope))
+(defstruct Box1 [r : Res n : int])
+(defeffect Tick [] : int)
+(defn live [] : int (- (ctr 2) (ctr 3)))
+(defn mk-opt [k : int] : (Option Res) (Some (mk k)))
+(defn mk-has [k : int] : MaybeRes (if (> k 0) (Has (mk k)) (Nope)))
+(defn mkb [k : int] : Box1 (Box1 (mk k) k))
+(defn peek-opt [^borrow o : (Option Res)] : int (match o (Some r) (peek r) (None) 0))
+;; match on a temporary
+(defn t1 [k : int] : int (match (mk-opt k) (Some r) (peek r) (None) 0))
+(defn t2 [k : int] : int (match (mk-has k) (Has r) (peek r) (Nope) 0))
+(defn t3 [k : int] : int (match (mkb k) (Box1 r n) (+ n (peek r))))
+(defn t4 [k : int] : int (match (mk-opt k) (Some r) (do (rel r) 1) (None) 0))
+(defn t5 [k : int] : int (match (mk-has k) (Has r) (if (> (peek r) 5) 1 2) (Nope) 0))
+(defn tk [k : int] : int (match (mk-opt k) (Some r) (+ (perform (Tick)) (peek r)) (None) 0))
+;; a let-bound local
+(defn l1 [] : int (let [o (Has (mk 3))] 0))
+(defn l2 [] : int (let [o (Some (mk 3))] 0))
+(defn l3 [] : int (let [o (mk-opt 7)] (peek-opt o)))
+(defn l4 [] : int (let [o (mk-opt 7)] (match o (Some r) (peek r) (None) 0)))
+(defn l5 [] : (Option Res) (let [o (mk-opt 7)] o))
+(defn l6 [] : int (match (l5) (Some r) (peek r) (None) 0))
+(defn l7 [] : int (let [o (mk-opt 7)] (match o (Some r) (do (rel r) 1) (None) 0)))
+(defn l8 [] : int (let [b (mkb 4)] (match b (Box1 r n) (+ n (peek r)))))
+(defn l9 [] : int (let [b (mkb 4)] (match b (Box1 r n) (do (rel r) n))))
+(defn lk [] : int (let [o (mk-opt 7)] (+ (perform (Tick)) (peek-opt o))))
+(defn main [] : int
+  (println (t1 9)) (println (live))                                ; 9 0
+  (println (t2 4)) (println (live))                                ; 4 0
+  (println (t2 0)) (println (live))                                ; 0 0
+  (println (t3 2)) (println (live))                                ; 4 0
+  (println (t4 2)) (println (live))                                ; 1 0
+  (println (t5 7)) (println (live))                                ; 1 0
+  (println (handle (tk 3) (Tick [] k) (resume k 10))) (println (live))  ; 13 0
+  (l1) (l2) (println (live))                                       ; 0
+  (println (l3)) (println (l4)) (println (l6)) (println (l7)) (println (live))  ; 7 7 7 1 0
+  (println (l8)) (println (l9)) (println (live))                   ; 8 4 0
+  (println (handle (lk) (Tick [] k) (resume k 10))) (println (live))    ; 17 0
+  (println (ctr 2))                                                ; 15
+  0)

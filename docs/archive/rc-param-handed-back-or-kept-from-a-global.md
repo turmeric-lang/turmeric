@@ -27,7 +27,7 @@
 > (both leak-checked). Left over, each its own report:
 > [cps-rc-param-in-performing-fn-refused](cps-rc-param-in-performing-fn-refused.md)
 > (pre-existing) and
-> [rc-field-of-temp-struct-never-released](../reported/rc-field-of-temp-struct-never-released.md)
+> [rc-field-of-temp-struct-never-released](rc-field-of-temp-struct-never-released.md)
 > (a read of the rc field itself off a struct a call returns keeps its count;
 > a plain field read, `(.n (wrap r))`, is released since the same day --
 > without that, the call-site clone made a global passed there gain a count

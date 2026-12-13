@@ -378,6 +378,13 @@ void emit_set_field_stmt(EmitCtx *ctx, Buf *body, const Expr *e) {
          * Guarded by `if (lhs)` so a NULL sentinel (e.g. the construction-time
          * placeholder) is a no-op. */
         TypeKind afk = ctor->fields[fi].kind;
+        /* aggregate-mut-captured-by-lambda-copied-compiled: a captured `^mut`
+         * rc lives in a TurMutCell, whose `A` field is the carrier in the
+         * generic def; the cell owns one count, so its own write releases
+         * the rc it replaces, as an rc field's store does. */
+        if (e->as.set_field_.mut_cell_write && e->as.set_field_.value &&
+            emit_resolve_type(ctx, e->as.set_field_.value->type).kind == TY_RC)
+            afk = TY_RC;
         bool releases_old = (afk == TY_RC || afk == TY_WEAK ||
                              afk == TY_REF || afk == TY_LREF);
         /* set-bang-rc-release: spill the incoming value before releasing the old
@@ -389,6 +396,10 @@ void emit_set_field_stmt(EmitCtx *ctx, Buf *body, const Expr *e) {
             const CtorField *cf = &ctor->fields[fi];
             const char *fcn = cf->full_type ? type_c_name(*cf->full_type)
                                             : type_c_name(emit_type_from_kind(afk));
+            /* A cell's rc: the monomorph's field is the rc pointer, whatever
+             * the generic field's type says. */
+            if (afk == TY_RC && ctor->fields[fi].kind != TY_RC)
+                fcn = "RcControlBlock *";
             char *vtmp = fresh_tmp(ctx);
             indent_buf(body, ctx->indent);
             buf_printf(body, "%s %s = (%s)(%s);\n", fcn, vtmp, fcn, vv);
@@ -413,17 +424,58 @@ void emit_set_field_stmt(EmitCtx *ctx, Buf *body, const Expr *e) {
         bool boxed_fn_field = afk == TY_FN && sft && sft->kind == TY_FN &&
                               sft->as.fn.boxed && !sft->as.fn.cfnptr;
         char *old_box = NULL;
+        /* owned-container-in-mut-cell-never-dropped: the write of a cell
+         * that owns its container (ov_cell_own) drops the one it replaces --
+         * after the store, so a value that reads the old one is built
+         * first. */
+        const Binding *own_cell = NULL;
+        if (e->as.set_field_.mut_cell_write && !free_old_box && !releases_old &&
+            e->as.set_field_.receiver && e->as.set_field_.receiver->kind == EX_VAR &&
+            e->as.set_field_.receiver->as.var.binding &&
+            e->as.set_field_.receiver->as.var.binding->owned_cell_dropw &&
+            cps_owned_drops_kept())
+            own_cell = e->as.set_field_.receiver->as.var.binding;
+        if (own_cell) {
+            /* The new value first: building it may run a lambda that writes
+             * the cell itself, and the word to drop is the one it replaces. */
+            char *vtmp = fresh_tmp(ctx);
+            const char *vcn =
+                type_c_name(emit_resolve_type(ctx, e->as.set_field_.value->type));
+            indent_buf(body, ctx->indent);
+            buf_printf(body, "%s %s = (%s);\n", vcn ? vcn : "int64_t", vtmp, vv);
+            free(vv);
+            vv = vtmp;
+            old_box = fresh_tmp(ctx);
+            indent_buf(body, ctx->indent);
+            buf_printf(body, "int64_t %s = (int64_t)(intptr_t)(%s);\n", old_box, lhs.data);
+        }
         if (free_old_box) {
             old_box = fresh_tmp(ctx);
             indent_buf(body, ctx->indent);
             buf_printf(body, "void *%s = (void *)(intptr_t)(%s);\n", old_box, lhs.data);
         }
+        /* aggregate-mut-captured-by-lambda-copied-compiled: a captured
+         * `^mut` closure lives in a TurMutCell, whose `A` field is a
+         * `void *` in the monomorph, and the CPS backend's hoisted write
+         * stores its int64 slot there.  A word either way. */
+        bool cell_fn_word = !boxed_fn_field && e->as.set_field_.mut_cell_write &&
+                            e->as.set_field_.value &&
+                            emit_resolve_type(ctx, e->as.set_field_.value->type).kind == TY_FN;
         indent_buf(body, ctx->indent);
         if (boxed_fn_field)
             buf_printf(body, "%s = (int64_t)(intptr_t)(%s);\n", lhs.data, vv);
+        else if (cell_fn_word)
+            buf_printf(body, "%s = (void *)(intptr_t)(%s);\n", lhs.data, vv);
         else
             buf_printf(body, "%s = %s;\n", lhs.data, vv);
-        if (old_box) {
+        if (old_box && own_cell) {
+            char *dw = raw_name_for_binding(own_cell->owned_cell_dropw);
+            indent_buf(body, ctx->indent);
+            buf_printf(body, "if (%s) (void)%s(%s, INT64_C(%lld));\n", old_box, dw, old_box,
+                       (long long)own_cell->owned_cell_desc);
+            free(dw);
+            free(old_box);
+        } else if (old_box) {
             indent_buf(body, ctx->indent);
             buf_printf(body, "free(%s);\n", old_box);
             free(old_box);
@@ -1698,7 +1750,16 @@ void emit_stmt(EmitCtx *ctx, Buf *body, const Expr *e) {
             }
             indent_buf(body, ctx->indent);
             if (val) {
-                buf_printf(body, "return %s;\n", val);
+                /* return-of-fn-value-calls-the-tail-lambda, without the hoist
+                 * above: a let-bound closure is the int64 carrier and a
+                 * fn-valued function returns `void *`.  `(if c n (return f))`
+                 * in a binding's init returned `f_N` bare (-Wint-conversion,
+                 * an error under GCC 14). */
+                bool vp_ret = ret_e && ctx->current_fn_ret_ctype &&
+                              strcmp(ctx->current_fn_ret_ctype, "void *") == 0 &&
+                              ret_e->type.kind == TY_FN;
+                buf_printf(body, vp_ret ? "return (void *)(intptr_t)(%s);\n"
+                                        : "return %s;\n", val);
                 free(val);
             } else {
                 buf_puts(body, "return;\n");

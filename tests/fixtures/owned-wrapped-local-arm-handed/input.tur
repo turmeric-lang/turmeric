@@ -1,0 +1,30 @@
+;; owned-containers P5: a `let` whose value matches a view of its fresh
+;; container local, `(match (wrap v) (Ok es) es (Err e) (vec-of 0 0 0))`,
+;; hands the local on in the arm whose value is its binder and frees it in
+;; the others, and the value is fresh, so a caller frees it or pushes it.
+;; It used to leak the local, and the value.
+(defn wrap [v : (Vec int)] : (Result (Vec int) cstr)
+  (if (> (vec-len v) 1) (Ok v) (Err "short")))
+(defn owrap [v : (Vec int)] : (Option (Vec int))
+  (if (> (vec-len v) 2) (Some v) (None)))
+(defn arm-value [n : int] : (Vec int)
+  (let [v (vec-new)]
+    (vec-push! v n)
+    (when (> n 5) (vec-push! v n))
+    (match (wrap v) (Ok es) es (Err e) (vec-of 0 0 0))))
+(defn oarm [n : int] : (Vec int)
+  (let [v (vec-of n n)
+        k (vec-len v)]
+    (when (> n 5) (vec-push! v n))
+    (match (owrap v) (Some es) es (None) (vec-new))))
+(defn main [] : int
+  (println (vec-len (arm-value 1)))
+  (println (vec-len (arm-value 9)))
+  (println (vec-len (oarm 1)))
+  (println (vec-len (oarm 9)))
+  (let [w : (Vec (Vec int)) (vec-new)]
+    (vec-push! w (arm-value 7))
+    (vec-push! w (oarm 8))
+    (vec-push! w (arm-value 2))
+    (println (+ (vec-len (vec-get w 0)) (vec-len (vec-get w 1)))))
+  0)

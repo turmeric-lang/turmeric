@@ -3186,6 +3186,24 @@ static bool gs_has_br3b(const Expr *e, FnDef *fd) {
  * hoisting (builtins / casts / self-call args / the suspension itself), never
  * pulled out of a nested if/let/do -- so a suspending if/let/do is illegal here
  * (it must sit in statement/tail position, checked by gs_stmt_ok). */
+/* Does e contain a call other than a pure accessor (ok?/some?/ok-val...)?
+ * Such a call can panic, and inside a read emitted whole by emit_value its
+ * panic check is a bare `return` -- out of the trampoline driver, past the
+ * catch it should land in.  Nested fn bodies are their own frames. */
+static bool gs_fallible_visit(const Expr *c, void *ud) {
+    if (c->kind == EX_FN || c->kind == EX_CLOSURE) return false;
+    if (c->kind == EX_CALL && (c->as.call_.fn_expr || !gs_is_pure_accessor(c))) {
+        *(bool *)ud = true; return true;
+    }
+    cps_visit_children(c, gs_fallible_visit, ud);
+    return *(bool *)ud;
+}
+static bool gs_has_fallible_call(const Expr *e) {
+    bool bad = false;
+    if (e) gs_fallible_visit(e, &bad);
+    return bad;
+}
+
 static bool gs_value_ok(const Expr *e, FnDef *fd) {
     if (!e) return true;
     /* BR3b: a reader call that shares a value expression with a suspension
@@ -3242,8 +3260,13 @@ static bool gs_value_ok(const Expr *e, FnDef *fd) {
          * context these forms fall through to `default: return false`, so the
          * function bails to native exactly as it did before BR3a. */
         case EX_MATCH: case EX_GET_FIELD: case EX_DEREF:
+            /* ...and no call that could panic: emit_value emits a call's
+             * panic check as a bare `return`, which leaves the driver past
+             * its catch (catch-unwind-match-on-fallible-call-escapes-the-catch).
+             * Only the pure accessors are total; any other call bails the
+             * function to native, as it does outside a match. */
             return g_gs_nmem == 1 && !gs_suspends(e, fd) && !gs_has_panic(e) &&
-                   !gs_has_br3b(e, fd);
+                   !gs_has_br3b(e, fd) && !gs_has_fallible_call(e);
         case EX_CATCH_UNWIND: {
             FnDef *tf = gs_thunk_fn(e);
             if (!tf || !tf->body) return false;

@@ -1,1 +1,2 @@
-docs/reported/sum-with-container-arm-node-never-freed.md
+docs/upcoming/owned-containers-plan.md
+Flag off, nothing owns the Vecs mk builds (the containers the plan's scope-exit drops free); the sum's own nodes are freed since 2026-12-09.

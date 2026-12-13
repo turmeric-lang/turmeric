@@ -1,0 +1,30 @@
+;; In a generic, `await` of an (Option A) / (Result A E) payload is typed at
+;; the payload, and a monomorph reads the base thunk's carrier sum through
+;; the box the spawn's wrapper bridges it into -- a float, a cstr, an int, a
+;; bool, a nullary arm (the NULL carrier word) and an Err of a concrete cstr.
+;; await-of-tyvar-payload-typed-int.
+(defn spawn-o [A] [x : A d : A] : A
+  (match (await (async (fn [] : (Option A) (Some x))))
+    (Some v) v
+    (None) d))
+(defn spawn-n [A] [x : A d : A] : A
+  (match (await (async (fn [] : (Option A) (None))))
+    (Some v) v
+    (None) d))
+(defn spawn-r [A] [x : A] : cstr
+  (match (await (async (fn [] : (Result A cstr) (Err "bad"))))
+    (Ok v) "ok"
+    (Err e) e))
+(defn spawn-k [A] [x : A d : A] : A
+  (match (await (async (fn [] : (Result A cstr) (Ok x))))
+    (Ok v) v
+    (Err e) d))
+(defn main [] : int
+  (println (spawn-o 7.1 0.5))
+  (println (spawn-o "hi" "no"))
+  (println (spawn-o 42 0))
+  (println (spawn-n 7.1 0.5))
+  (println (spawn-r 3.25))
+  (println (spawn-k 3.25 0.5))
+  (println (spawn-k true false))
+  0)

@@ -1,0 +1,22 @@
+;; A fresh rc -- (rc/clone r), (rc/of x), an rc-returning call -- handed to a
+;; reader that only lends it (rc/strong-count, a parameter the callee only
+;; reads, one defined after the caller too) is released after the read.
+;; rc-count-kept-by-fresh-arg-and-global-set.
+(defstruct ^move Blob [tag : int])
+(def ^mut r : rc<Blob> (rc/of (make-struct Blob 7)))
+(defn cnt [x : rc<Blob>] : int (rc/strong-count x))
+(defn mk [] : rc<Blob> (rc/clone r))
+(defn main [] : int
+  (println (rc/strong-count (rc/clone r)))
+  (println (rc/strong-count r))
+  (println (cnt (rc/clone r)))
+  (println (rc/strong-count r))
+  (println (cnt (mk)))
+  (println (rc/strong-count r))
+  (println (fwd (rc/clone r)))
+  (println (rc/strong-count r))
+  (let [t (rc/clone r)] (println (rc/strong-count t)))
+  (println (rc/strong-count r))
+  (println (rc/strong-count (rc/of 5)))
+  0)
+(defn fwd [x : rc<Blob>] : int (rc/strong-count x))

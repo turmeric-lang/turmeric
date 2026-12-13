@@ -93,6 +93,7 @@
 #include "symbols.h"
 #include "types.h"
 #include "../passes/effect_check.h"
+#include "../passes/cps.h"   /* cps_visit_children: ws_note_pure_cell */
 #include "../passes/borrow_check.h"
 #include "../runtime/globals.h"  /* Gap 7: g_interpret_mode (per-env snapshot) */
 #include "interpreter_natives.h" /* native_contract_check(-at): the driver's fast path */
@@ -2164,6 +2165,58 @@ static void turi_rc_drop_value(TuriValue v) {
     }
     for (uint32_t i = 0; i < s->n_fields; i++)
         turi_rc_drop_value(s->fields[i]);
+}
+
+/* turi-set-does-not-release-replaced-rc: a store into an rc FIELD releases
+ * the rc it overwrites, as the compiled set-field! does for every rc field
+ * (emit_set_field_stmt) -- the new value carries a count of its own. */
+static void turi_set_field_release_old(const Expr *e, TuriStruct *s) {
+    const CtorDef *c = e->as.set_field_.adt_ctor;
+    uint32_t fi = e->as.set_field_.field_idx;
+    if (!c || fi >= c->n_fields || fi >= s->n_fields) return;
+    TypeKind k = c->fields[fi].full_type ? c->fields[fi].full_type->kind
+                                         : c->fields[fi].kind;
+    /* aggregate-mut-captured-by-lambda-copied-compiled: a captured `^mut`
+     * rc's cell field is the generic `A`; the cell owns one count, and its
+     * write releases the rc it replaces, as the compiled write does. */
+    if (k != TY_RC && e->as.set_field_.mut_cell_write && e->as.set_field_.value &&
+        e->as.set_field_.value->type.kind == TY_RC)
+        k = TY_RC;
+    if (k == TY_RC) turi_rc_drop_value(s->fields[fi]);
+}
+
+/* Does the `let` free a `^mut` rc cell when it ends?  Then it needs its
+ * exit (DK_LET_BODY) even in tail position. */
+static bool turi_let_has_rc_cell(const Expr *let) {
+    if (!let || let->kind != EX_LET) return false;
+    for (uint32_t i = 0; i < let->as.let_.n; i++)
+        if (let->as.let_.bindings[i].binding &&
+            let->as.let_.bindings[i].binding->is_mut_cell &&
+            emit_let_rc_cell_released(let, i))
+            return true;
+    return false;
+}
+
+/* aggregate-mut-captured-by-lambda-copied-compiled: the `let` `let` ends
+ * normally; release the last rc of each `^mut` rc cell it frees, where the
+ * compiled cell free releases it (emit_let_rc_cell_released). */
+static void turi_let_release_rc_cells(const Expr *let, EvalFrame *nf) {
+    if (!let || let->kind != EX_LET || !nf) return;
+    for (uint32_t i = 0; i < let->as.let_.n; i++) {
+        const Binding *b = let->as.let_.bindings[i].binding;
+        if (!b || !b->is_mut_cell || !b->name) continue;
+        if (!emit_let_rc_cell_released(let, i)) continue;
+        for (EvalBinding *eb = nf->bindings; eb; eb = eb->next) {
+            if (!frame_name_eq(eb->name, b->name->name)) continue;
+            TuriValue cv = eb->value;
+            if (cv.tag == TURI_REF && cv.as_ref) cv = *(TuriValue *)cv.as_ref;
+            if (cv.tag == TURI_STRUCT && cv.as_struct && cv.as_struct->n_fields >= 1) {
+                turi_rc_drop_value(cv.as_struct->fields[0]);
+                cv.as_struct->fields[0] = turi_nil();
+            }
+            break;
+        }
+    }
 }
 
 /* CONV-S1: true when a TURI_STRUCT value should be observed as a "struct" at the
@@ -10200,6 +10253,14 @@ static TuriValue eval_unary_post(TuriEnv *env, EvalFrame *frame,
         return v;
     case EX_SET: {
         const char *name = e->as.set_.target->name->name;
+        /* turi-set-does-not-release-replaced-rc: the elaborator proved the
+         * target owns its count (elab_set_rc_release), as the compiled
+         * `set!` reads it -- release what is overwritten, after the new
+         * value took its own. */
+        if (e->as.set_.release_old) {
+            TuriValue old = eval_lookup(env, frame, name);
+            if (!turi_is_error(old)) turi_rc_drop_value(old);
+        }
         if (!eval_frame_update(frame, name, v))
             turi_env_set(env, name, v);
         return turi_nil();
@@ -10210,6 +10271,7 @@ static TuriValue eval_unary_post(TuriEnv *env, EvalFrame *frame,
         TuriStruct *s = NULL;
         TuriValue bad = set_field_target(e, recv, &s);
         if (!s) return bad;
+        turi_set_field_release_old(e, s);
         s->fields[e->as.set_field_.field_idx] = v;
         return turi_nil();
     }
@@ -10244,10 +10306,51 @@ static TuriValue eval_unary_post(TuriEnv *env, EvalFrame *frame,
  * receivers, and any non-modelled form) whose performs the driver cannot
  * capture.  Over-reports (any call / unmodelled form -> true) so it never
  * misses a perform; the cost is only that more handles fall back to fibers. */
+/* The immutable `let` locals the capturability scan in flight has seen bound
+ * to a lambda whose body performs nothing (ws_note_pure_local).  A call
+ * through one, with perform-free arguments, performs nothing either -- which
+ * is what lets a lambda that calls a sibling helper, `(let [g (fn [x] (+ x
+ * 1)) f (fn [] (g 10))] ...)`, be made under a `^multishot` handler: the
+ * EX_CLOSURE arm asks ws_has_perform of `f`'s body, and `(g 10)` read as "may
+ * perform".  Filled and emptied only by ws_capturable_rec's `let` arm, so it
+ * is empty whenever the driver asks ws_has_perform at run time. */
+#define WS_PURE_LOCALS_MAX 64
+static _Thread_local const Binding *g_ws_pure_locals[WS_PURE_LOCALS_MAX];
+static _Thread_local int            g_ws_n_pure_locals;
+
+static bool ws_pure_local(const Binding *b) {
+    for (int i = 0; b && i < g_ws_n_pure_locals; i++)
+        if (g_ws_pure_locals[i] == b) return true;
+    return false;
+}
+
+/* A `^mut` local a lambda captures is a shared cell, and a call through it
+ * reads `(.v cell)` (elab_mut_cell_read_form): perform-free when the cell is
+ * one ws_note_pure_cell recorded. */
+static const Expr *ws_peel_fn_value(const Expr *v);
+static bool ws_pure_cell_read(const Expr *fe) {
+    fe = ws_peel_fn_value(fe);
+    if (!fe || fe->kind != EX_GET_FIELD) return false;
+    const Expr *r = fe->as.get_field_.struct_expr;
+    while (r && r->kind == EX_ASCRIBE) r = r->as.ascribe_.inner;
+    return r && r->kind == EX_VAR && r->as.var.binding &&
+           r->as.var.binding->is_mut_cell && ws_pure_local(r->as.var.binding);
+}
+
+static void ws_note_pure_local(const Binding *b, const Expr *init);
 static bool ws_has_perform(const Expr *e) {
     if (!e) return false;
     switch (e->kind) {
     case EX_PERFORM: return true;
+    case EX_CALL:
+        if ((e->as.call_.fn_binding && !e->as.call_.fn_expr &&
+             ws_pure_local(e->as.call_.fn_binding)) ||
+            ws_pure_cell_read(e->as.call_.fn_expr)) {
+            for (uint32_t i = 0; i < e->as.call_.n_args; i++)
+                if (ws_has_perform(e->as.call_.args[i])) return true;
+            return false;
+        }
+        return true;
     case EX_NIL_LIT: case EX_BOOL_LIT: case EX_INT_LIT: case EX_FLOAT_LIT:
     case EX_CSTR_LIT: case EX_SYM_LIT: case EX_VAR: case EX_DEFAULT_OF:
     case EX_FN: case EX_FN_DEF: case EX_EXTERN_C:
@@ -10267,10 +10370,22 @@ static bool ws_has_perform(const Expr *e) {
         for (uint32_t i = 0; i < e->as.program.n; i++)
             if (ws_has_perform(e->as.program.items[i])) return true;
         return false;
-    case EX_LET: case EX_LETREC:
-        for (uint32_t i = 0; i < e->as.let_.n; i++)
-            if (ws_has_perform(e->as.let_.bindings[i].init)) return true;
-        return ws_has_perform(e->as.let_.body);
+    case EX_LET: case EX_LETREC: {
+        /* A local bound here to a perform-free lambda -- or a call-head temp
+         * bound to a recorded cell's value, which is how a call through a
+         * captured `^mut` reads, `(let [__call_head_N (.v cell)]
+         * (__call_head_N 10))` -- performs nothing when called. */
+        const int mark = g_ws_n_pure_locals;
+        bool p = false;
+        for (uint32_t i = 0; !p && i < e->as.let_.n; i++) {
+            if (ws_has_perform(e->as.let_.bindings[i].init)) p = true;
+            else ws_note_pure_local(e->as.let_.bindings[i].binding,
+                                    e->as.let_.bindings[i].init);
+        }
+        if (!p) p = ws_has_perform(e->as.let_.body);
+        g_ws_n_pure_locals = mark;
+        return p;
+    }
     case EX_BUILTIN:
         for (uint32_t i = 0; i < e->as.builtin.n; i++)
             if (ws_has_perform(e->as.builtin.args[i])) return true;
@@ -10490,8 +10605,43 @@ static bool ws_is_ctor_value(TuriValue fv) {
  * to tell a constructor from any other call, so it answered "may perform" for
  * every one -- and a struct built over `(Some (fn ..))` sent its handle to the
  * one-shot fiber (struct-field-closure-sum-freed's c1). */
+/* Can a value of type `t` hold a function?  No for the scalars and strings,
+ * and for the stdlib containers over such elements.  Anything else -- a
+ * struct, a sum, a type variable -- may carry a closure. */
+static bool ws_type_fn_free(const Type *t, int depth) {
+    if (!t || depth <= 0) return false;
+    switch (t->kind) {
+    case TY_NIL: case TY_BOOL: case TY_INT: case TY_FLOAT: case TY_CSTR:
+    case TY_NEVER: case TY_INT8: case TY_INT16: case TY_INT32: case TY_INT64:
+    case TY_UINT8: case TY_UINT16: case TY_UINT32: case TY_UINT64:
+    case TY_FLOAT32: case TY_FLOAT64:
+        return true;
+    default:
+        break;
+    }
+    AdtDef *def = NULL;
+    Type args[16];
+    uint8_t n = 0;
+    if (!type_extract_adt_app(t, &def, args, &n) || !def || !def->name || !def->is_heap)
+        return false;
+    if (!((n == 1 && (strcmp(def->name, "Vec") == 0 || strcmp(def->name, "Set") == 0)) ||
+          (n == 2 && (strcmp(def->name, "Map") == 0 || strcmp(def->name, "MutableMap") == 0))))
+        return false;
+    for (uint8_t i = 0; i < n; i++)
+        if (!ws_type_fn_free(&args[i], depth - 1)) return false;
+    return true;
+}
+
 static bool ws_arg_may_perform(TuriEnv *env, EvalFrame *frame, const Expr *a, int depth) {
     if (!a) return false;
+    /* multishot-resume-into-vec-of-shares-the-vec: what a native callee could
+     * black-box is a performing closure passed in.  The argument itself was
+     * judged capturable already (ws_capturable over the args: the driver
+     * evaluates them on the work stack, DK_CALL_ARG), so an argument whose
+     * value cannot hold a function hands the callee nothing to perform with
+     * -- `(vec-len (vec-of 1 2 (perform (Tick))))`, or any call computing an
+     * int, which ws_has_perform reads as "may perform". */
+    if (ws_type_fn_free(&a->type, 4)) return false;
     if (depth <= 0) return ws_has_perform(a);
     if (a->kind == EX_CALL && !a->as.call_.ptr_sig && a->as.call_.fn_binding &&
         ws_is_ctor_value(eval_lookup_b(env, frame, a->as.call_.fn_binding))) {
@@ -10500,6 +10650,109 @@ static bool ws_arg_may_perform(TuriEnv *env, EvalFrame *frame, const Expr *a, in
         return false;
     }
     return ws_has_perform(a);
+}
+
+
+/* A lambda value whose body performs nothing, as ws_note_pure_local reads an
+ * init (or a local it already recorded). */
+/* Peel ascriptions and the fn-to-fat / poly wrappers (eval unwraps them to
+ * `inner`), as the EX_CATCH_UNWIND arm below does. */
+static const Expr *ws_peel_fn_value(const Expr *v) {
+    while (v && (v->kind == EX_ASCRIBE || v->kind == EX_FN_TO_FAT ||
+                 v->kind == EX_POLY_TO_FAT || v->kind == EX_POLY_WRAP))
+        v = v->kind == EX_ASCRIBE      ? v->as.ascribe_.inner
+          : v->kind == EX_FN_TO_FAT    ? v->as.fn_to_fat_.inner
+          : v->kind == EX_POLY_TO_FAT  ? v->as.poly_to_fat_.inner
+                                       : v->as.poly_wrap_.inner;
+    return v;
+}
+static const FnDef *ws_lambda_value_fn(const Expr *v) {
+    v = ws_peel_fn_value(v);
+    if (!v) return NULL;
+    if (v->kind == EX_CLOSURE && v->as.closure_.closure) return v->as.closure_.closure->fn;
+    if (v->kind == EX_FN) return (const FnDef *)v->as.fn_.fn;
+    if (v->kind == EX_FN_DEF) return (const FnDef *)v->as.fn_def_.fn;
+    if (v->kind == EX_VAR && v->as.var.binding && v->as.var.binding->is_lifted_lambda)
+        return v->as.var.binding->source_fn_def;
+    return NULL;
+}
+static bool ws_pure_lambda_value(const Expr *v) {
+    const Expr *p = ws_peel_fn_value(v);
+    if (p && p->kind == EX_VAR && ws_pure_local(p->as.var.binding)) return true;
+    if (ws_pure_cell_read(p)) return true;
+    const FnDef *fn = ws_lambda_value_fn(v);
+    return fn && fn->body && fn->body->kind != EX_INLINE_C && !ws_has_perform(fn->body);
+}
+
+/* Record `b` for ws_pure_local when it is an immutable local bound to a
+ * lambda whose body performs nothing: a capturing one (EX_CLOSURE), a plain
+ * one (EX_FN / EX_FN_DEF), or the lifted entry of a captureless one (an
+ * EX_VAR naming it).  The local's value is that lambda for its whole scope,
+ * and a lambda that captures it sees the same value wherever it runs. */
+static void ws_note_pure_local(const Binding *b, const Expr *init) {
+    if (!b || b->is_mut || b->is_mut_cell || b->is_global || b->is_param ||
+        b->type.kind != TY_FN || g_ws_n_pure_locals >= WS_PURE_LOCALS_MAX)
+        return;
+    if (!ws_pure_lambda_value(init)) return;
+    g_ws_pure_locals[g_ws_n_pure_locals++] = b;
+}
+
+/* Every write of the cell `cb` in `x` -- lambdas included, since a lambda
+ * that captures the `^mut` writes it through the same cell -- stores a
+ * perform-free lambda. */
+typedef struct { const Binding *cb; bool bad; int depth; } WsCellUd;
+static bool ws_cell_writes_visit(const Expr *x, void *ud);
+static void ws_cell_writes_walk(WsCellUd *u, const Expr *x) {
+    if (!x || u->bad) return;
+    if (u->depth > 64) { u->bad = true; return; }
+    if (x->kind == EX_SET_FIELD) {
+        const Expr *r = x->as.set_field_.receiver;
+        while (r && r->kind == EX_ASCRIBE) r = r->as.ascribe_.inner;
+        if (r && r->kind == EX_VAR && r->as.var.binding == u->cb &&
+            !ws_pure_lambda_value(x->as.set_field_.value)) {
+            u->bad = true;
+            return;
+        }
+    }
+    const FnDef *fn = NULL;
+    if (x->kind == EX_CLOSURE && x->as.closure_.closure) fn = x->as.closure_.closure->fn;
+    else if (x->kind == EX_FN) fn = (const FnDef *)x->as.fn_.fn;
+    else if (x->kind == EX_FN_DEF) fn = (const FnDef *)x->as.fn_def_.fn;
+    if (fn) {
+        u->depth++;
+        ws_cell_writes_walk(u, fn->body);
+        u->depth--;
+        return;
+    }
+    u->depth++;
+    (void)cps_visit_children(x, ws_cell_writes_visit, u);
+    u->depth--;
+}
+static bool ws_cell_writes_visit(const Expr *x, void *ud) {
+    WsCellUd *u = (WsCellUd *)ud;
+    ws_cell_writes_walk(u, x);
+    return u->bad;
+}
+
+/* The cell of a captured `^mut` local (elab_let_mut_to_cell binds it to
+ * `(TurMutCell <name>)` right after the name): recorded when the first value
+ * is a recorded pure local and every write in the rest of the `let` stores a
+ * perform-free lambda. */
+static void ws_note_pure_cell(const Expr *let, uint32_t i) {
+    const Binding *cb = let->as.let_.bindings[i].binding;
+    const Expr *init = let->as.let_.bindings[i].init;
+    while (init && init->kind == EX_ASCRIBE) init = init->as.ascribe_.inner;
+    if (!cb || !cb->is_mut_cell || !init || init->kind != EX_CALL ||
+        init->as.call_.n_args != 1 || g_ws_n_pure_locals >= WS_PURE_LOCALS_MAX)
+        return;
+    const Expr *a = ws_peel_fn_value(init->as.call_.args[0]);
+    if (!a || a->kind != EX_VAR || !ws_pure_local(a->as.var.binding)) return;
+    WsCellUd u = { cb, false, 0 };
+    for (uint32_t j = i + 1; j < let->as.let_.n && !u.bad; j++)
+        ws_cell_writes_walk(&u, let->as.let_.bindings[j].init);
+    ws_cell_writes_walk(&u, let->as.let_.body);
+    if (u.bad) return;
+    g_ws_pure_locals[g_ws_n_pure_locals++] = cb;
 }
 
 static bool ws_capturable_rec(TuriEnv *env, EvalFrame *frame, const Expr *e, int depth) {
@@ -10540,10 +10793,23 @@ static bool ws_capturable_rec(TuriEnv *env, EvalFrame *frame, const Expr *e, int
         for (uint32_t i = 0; i < e->as.program.n; i++)
             if (!ws_capturable(env, frame, e->as.program.items[i], depth)) return false;
         return true;
-    case EX_LET: case EX_LETREC:
-        for (uint32_t i = 0; i < e->as.let_.n; i++)
-            if (!ws_capturable(env, frame, e->as.let_.bindings[i].init, depth)) return false;
-        return ws_capturable(env, frame, e->as.let_.body, depth);
+    case EX_LET: case EX_LETREC: {
+        const int mark = g_ws_n_pure_locals;
+        bool ok = true;
+        for (uint32_t i = 0; ok && i < e->as.let_.n; i++) {
+            if (!ws_capturable(env, frame, e->as.let_.bindings[i].init, depth)) ok = false;
+            /* After its init is checked, so a `letrec` member's own body never
+             * counts its self-call as perform-free. */
+            else {
+                ws_note_pure_local(e->as.let_.bindings[i].binding,
+                                   e->as.let_.bindings[i].init);
+                ws_note_pure_cell(e, i);
+            }
+        }
+        if (ok) ok = ws_capturable(env, frame, e->as.let_.body, depth);
+        g_ws_n_pure_locals = mark;
+        return ok;
+    }
     case EX_BUILTIN:
         for (uint32_t i = 0; i < e->as.builtin.n; i++)
             if (!ws_capturable(env, frame, e->as.builtin.args[i], depth)) return false;
@@ -11192,7 +11458,7 @@ static TuriValue eval_drive_ex(TuriEnv *env, EvalFrame *frame, const Expr *e,
                                              .frame = nf, .tail = tail }));
                     control = control->as.let_.bindings[0].init;
                     cf = nf; tail = false;   /* binding inits are non-tail */
-                } else if (tail) {
+                } else if (tail && !turi_let_has_rc_cell(control)) {
                     /* F1: tail let body -- descend directly (leak nf), no separate
                      * defer scope.  Body defers fire at function exit via the
                      * enclosing DK_CALL_RET (matching the retired eval_body_tco's
@@ -12620,7 +12886,7 @@ static TuriValue eval_drive_ex(TuriEnv *env, EvalFrame *frame, const Expr *e,
                 if (top->index < n) {
                     control = le->as.let_.bindings[top->index].init;
                     cf = nf; tail = false; descending = true;  /* inits are non-tail */
-                } else if (top->tail) {
+                } else if (top->tail && !turi_let_has_rc_cell(top->expr)) {
                     /* F1: tail let body -- pop DK_LET_BIND and descend the body
                      * directly (leak nf); body defers fire at function exit
                      * (matches the retired eval_body_tco).  Exposes the enclosing
@@ -12645,8 +12911,10 @@ static TuriValue eval_drive_ex(TuriEnv *env, EvalFrame *frame, const Expr *e,
                  * abort/panic leave them for the enclosing DK_CALL_RET (which
                  * fires the leaked-scope chain by-scope), matching the recursive
                  * EX_LET. */
-                if (!env_signaled(env))
+                if (!env_signaled(env)) {
                     fire_defers_to_mark(env, (DeferItem *)top->aux, NULL);
+                    if (!env_signaled(env)) turi_let_release_rc_cells(top->expr, nf);
+                }
                 eval_frame_free(nf);
                 len--;  /* pop; propagate cur (body value or signal) */
                 break;
@@ -15119,6 +15387,7 @@ static TuriValue eval_expr_impl(TuriEnv *env, EvalFrame *frame, const Expr *e) {
         if (!s) return bad;
         TuriValue v = eval_expr(env, frame, e->as.set_field_.value);
         if (turi_is_error(v) || env_signaled(env)) return v;
+        turi_set_field_release_old(e, s);
         s->fields[e->as.set_field_.field_idx] = v;
         return turi_nil();
     }
