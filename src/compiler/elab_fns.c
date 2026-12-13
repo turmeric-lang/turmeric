@@ -9936,7 +9936,43 @@ static bool fn_tail_arg_pure(const Expr *a) {
     }
     return false;
 }
+/* (local-return: is everything the path evaluates after binding `j` of the
+ * `let` at path[k] pure -- the later inits of that `let`, and every step of
+ * the path below it?  The match tail asks it of the local it matches.) */
+static bool fn_tail_path_pure_after(const Expr *const *path, uint32_t n, uint32_t k,
+                                    uint32_t j) {
+    const Expr *LET = path[k];
+    for (uint32_t q = j + 1; q < LET->as.let_.n; q++)
+        if (!fn_tail_arg_pure(LET->as.let_.bindings[q].init)) return false;
+    for (uint32_t p = k + 1; p < n; p++) {
+        const Expr *P = path[p];
+        if (P->kind == EX_LET) {
+            for (uint32_t q = 0; q < P->as.let_.n; q++)
+                if (!fn_tail_arg_pure(P->as.let_.bindings[q].init)) return false;
+        } else {
+            for (uint32_t q = 0; q + 1 < P->as.do_.n; q++)
+                if (!rt_expr_is_pure(P->as.do_.items[q])) return false;
+        }
+    }
+    return true;
+}
+/* (the innermost `let` on the path that binds `L`: its path index, or n) */
+static uint32_t fn_tail_path_binder(const Expr *const *path, uint32_t n,
+                                    const Binding *L, uint32_t *j_out) {
+    uint32_t k = n;
+    while (k-- > 0) {
+        const Expr *P = path[k];
+        if (P->kind != EX_LET) continue;
+        for (uint32_t q = 0; q < P->as.let_.n; q++)
+            if (P->as.let_.bindings[q].binding == L) { *j_out = q; return k; }
+    }
+    return n;
+}
+static bool fn_tail_match_hands_out_payload_d(const Expr *body, int depth);
 static bool fn_tail_match_hands_out_payload(const Expr *body) {
+    return fn_tail_match_hands_out_payload_d(body, 0);
+}
+static bool fn_tail_match_hands_out_payload_d(const Expr *body, int depth) {
     const Expr *path[32];
     uint32_t n = 0;
     const Expr *x = body;
@@ -9953,6 +9989,25 @@ static bool fn_tail_match_hands_out_payload(const Expr *body) {
             continue;
         }
         break;
+    }
+    /* local-return: the value is a `let` local bound to such a match,
+     * `(let [h (let [o (T2 ..)] (match o (T2 f g) g ..))] h)`.  The local is
+     * the handed-out lambda's one holder when the value is its only mention
+     * and nothing after its binding can suspend; then ask its init. */
+    if (x && x->kind == EX_VAR && x->type.kind == TY_FN && depth < 4) {
+        const Binding *H = x->as.var.binding;
+        if (!H || H->is_mut || H->is_mut_cell || H->is_global || H->is_param ||
+            H->is_letrec_binding)
+            return false;
+        uint32_t hj = 0;
+        uint32_t hk = fn_tail_path_binder(path, n, H, &hj);
+        if (hk >= n) return false;
+        const Expr *HL = path[hk];
+        uint32_t m = elab_binding_mention_count(HL->as.let_.body, H);
+        for (uint32_t q = hj + 1; q < HL->as.let_.n; q++)
+            m += elab_binding_mention_count(HL->as.let_.bindings[q].init, H);
+        if (m != 1 || !fn_tail_path_pure_after(path, n, hk, hj)) return false;
+        return fn_tail_match_hands_out_payload_d(HL->as.let_.bindings[hj].init, depth + 1);
     }
     if (!x || x->kind != EX_MATCH || x->type.kind != TY_FN || x->as.match_.n_arms == 0)
         return false;
@@ -15740,7 +15795,8 @@ Expr *elab_defn(Elab *e, const Form *call) {
              * their own frees of what they passed. */
             b->returns_fresh_closure = true;
             b->fresh_closure_captured_params = 0;
-        } else if (_fc && _fc->kind == EX_MATCH && !fn_body_return_visit(body, NULL) &&
+        } else if (_fc && (_fc->kind == EX_MATCH || _fc->kind == EX_VAR) &&
+                   !fn_body_return_visit(body, NULL) &&
                    !expr_subtree_has_inline_c(body) &&
                    fn_tail_match_hands_out_payload(body)) {
             /* closure-sum-field-handed-out-leaks (`get-fn`): the arm that

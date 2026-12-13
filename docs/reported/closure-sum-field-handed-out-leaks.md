@@ -236,6 +236,16 @@ static box, whose glue keeps it. The freed fixture gained `get-local`, a
 `T0` arm taken, and a second binding beside `h` (552 B in 23 allocations
 with the `get-second` change alone, 0 now, both flag arms).
 
+That local returned as the function's value, `(let [h (let [o ..] (match o
+..))] h)` (`get-local-return`), stamps the function fresh-closure-returning
+since 2026-12-13, so the caller frees it. `fn_tail_match_hands_out_payload`
+follows a value that is a `let` local to its init when the value is the
+local's only mention and everything evaluated after its binding is pure
+(`fn_tail_path_pure_after`), as for the steps after the constructor. A
+local a stored lambda also captures (`local-return-captured`) or one
+returned after a `println` (`local-return-after`) is not stamped; both are
+in the kept fixture.
+
 ## Root cause
 
 The caller frees what a call returns only when the callee is known to return
@@ -259,11 +269,8 @@ what is left of the `get-second` / `get-local` family, each still correct:
   continuation resumed twice; a function that cannot suspend at all (no
   `perform` reachable) has no such continuation, so the purity test could
   stand down there.
-- An outer `let` local that hands the closure on -- to a second name, a
-  lambda's capture, the function's result -- or lives in a function that
-  performs. The CPS path's let release admits a lambda or a fresh call
-  (`cps_fresh_call_env_freeable`, `src/passes/cps_ir.c`), not this init;
-  its reap at the entry's exit could take it the same way. The result case
-  could stamp the function
-  when the local is its value, as `fn_tail_match_hands_out_payload` already
-  walks `let` bodies.
+- An outer `let` local that hands the closure on -- to a second name or a
+  lambda's capture -- or lives in a function that performs. The CPS path's
+  let release admits a lambda or a fresh call (`cps_fresh_call_env_freeable`,
+  `src/passes/cps_ir.c`), not this init; its reap at the entry's exit could
+  take it the same way.
