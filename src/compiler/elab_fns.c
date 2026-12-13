@@ -9879,6 +9879,179 @@ static bool fn_join_returns_fresh_box(const Expr *body, Binding **params,
     return true;
 }
 
+/* closure-sum-field-handed-out-leaks (`get-fn`): a `match` at the function's
+ * tail on a sum local it built in place, or on a field of a struct local it
+ * built in place --
+ *
+ *   (let [w (V (B (fn [x] (+ x k))) 3)]
+ *     (match (.b w) (B h) h (E) (fn [x] x)))
+ *
+ * An arm that answers its payload binder hands out the lambda the
+ * constructor made, a fresh env per call that nothing else holds; every
+ * other arm answers a lambda of its own (stage 2 boxes a captureless one as
+ * a static box whose glue is a no-op, so the caller's TUR_CLOSURE_DROP is
+ * safe either way).  The caller may then free the result as it frees a
+ * factory's.  Only when:
+ *   - the local is named nowhere but the scrutinee, so nothing kept a copy;
+ *   - everything evaluated between the lambda's creation and the return is
+ *     pure -- no call or `perform` there can suspend, so a continuation
+ *     resumed twice never hands the same env out twice;
+ *   - the payload lambda's captures and result are scalar, as a lambda leaf's
+ *     must be (fn_join_fresh_leaves), so its glue releases nothing shared. */
+static bool fn_tail_payload_lambda_fresh(const Expr *lam) {
+    while (lam && lam->kind == EX_ASCRIBE) lam = lam->as.ascribe_.inner;
+    if (!lam || lam->kind != EX_CLOSURE) return false;
+    const struct Closure *c = lam->as.closure_.closure;
+    /* (a capturing one only: its env is the malloc'd, glue-headed box) */
+    if (!c || !c->fn || c->is_shift_receiver || c->is_effect_payload || c->n_captures == 0)
+        return false;
+    if (!fn_result_kind_is_scalar_copy(c->fn->return_type.kind)) return false;
+    for (uint32_t i = 0; i < c->n_captures; i++)
+        if (!c->captures[i] || !fn_result_kind_is_scalar_copy(c->captures[i]->type.kind))
+            return false;
+    return true;
+}
+static bool fn_tail_arg_pure(const Expr *a) {
+    const Expr *p = a;
+    while (p && p->kind == EX_ASCRIBE) p = p->as.ascribe_.inner;
+    if (!p) return false;
+    if (p->kind == EX_CLOSURE || rt_expr_is_pure(p)) return true;
+    /* (a constructor of such: `(B (fn ..))`) */
+    if (p->kind == EX_CALL && p->as.call_.ctor) {
+        for (uint32_t i = 0; i < p->as.call_.n_args; i++)
+            if (!fn_tail_arg_pure(p->as.call_.args[i])) return false;
+        return true;
+    }
+    return false;
+}
+static bool fn_tail_match_hands_out_payload(const Expr *body) {
+    const Expr *path[32];
+    uint32_t n = 0;
+    const Expr *x = body;
+    for (; x && n < 32;) {
+        if (x->kind == EX_ASCRIBE) { x = x->as.ascribe_.inner; continue; }
+        if (x->kind == EX_DO && x->as.do_.n > 0) {
+            path[n++] = x;
+            x = x->as.do_.items[x->as.do_.n - 1];
+            continue;
+        }
+        if (x->kind == EX_LET) {
+            path[n++] = x;
+            x = x->as.let_.body;
+            continue;
+        }
+        break;
+    }
+    if (!x || x->kind != EX_MATCH || x->type.kind != TY_FN || x->as.match_.n_arms == 0)
+        return false;
+    const Expr *s = x->as.match_.scrutinee;
+    while (s && s->kind == EX_ASCRIBE) s = s->as.ascribe_.inner;
+    int fi = -1;
+    if (s && s->kind == EX_GET_FIELD) {
+        fi = (int)s->as.get_field_.field_idx;
+        s = s->as.get_field_.struct_expr;
+        while (s && s->kind == EX_ASCRIBE) s = s->as.ascribe_.inner;
+    }
+    const Binding *L = (s && s->kind == EX_VAR) ? s->as.var.binding : NULL;
+    if (!L || L->is_mut || L->is_mut_cell || L->is_global || L->is_param ||
+        L->is_letrec_binding)
+        return false;
+    /* The innermost `let` on the path that binds the local. */
+    uint32_t k = n, j = 0;
+    while (k-- > 0) {
+        const Expr *P = path[k];
+        if (P->kind != EX_LET) continue;
+        bool found = false;
+        for (uint32_t q = 0; q < P->as.let_.n; q++)
+            if (P->as.let_.bindings[q].binding == L) { j = q; found = true; }
+        if (found) break;
+    }
+    if (k >= n) return false;
+    const Expr *LET = path[k];
+    const Expr *init = LET->as.let_.bindings[j].init;
+    while (init && init->kind == EX_ASCRIBE) init = init->as.ascribe_.inner;
+    if (!init || init->kind != EX_CALL || !init->as.call_.ctor ||
+        init->as.call_.n_args != init->as.call_.ctor->n_fields)
+        return false;
+    const Expr *sumv = init;
+    if (fi >= 0) {
+        if ((uint32_t)fi >= init->as.call_.n_args) return false;
+        for (uint32_t a = 0; a < init->as.call_.n_args; a++)
+            if ((int)a != fi && !fn_tail_arg_pure(init->as.call_.args[a])) return false;
+        sumv = init->as.call_.args[fi];
+        while (sumv && sumv->kind == EX_ASCRIBE) sumv = sumv->as.ascribe_.inner;
+        if (!sumv || sumv->kind != EX_CALL || !sumv->as.call_.ctor ||
+            sumv->as.call_.n_args != sumv->as.call_.ctor->n_fields)
+            return false;
+    }
+    for (uint32_t a = 0; a < sumv->as.call_.n_args; a++)
+        if (!fn_tail_arg_pure(sumv->as.call_.args[a])) return false;
+    /* Named once, by the scrutinee. */
+    uint32_t mentions = elab_binding_mention_count(LET->as.let_.body, L);
+    for (uint32_t q = j + 1; q < LET->as.let_.n; q++)
+        mentions += elab_binding_mention_count(LET->as.let_.bindings[q].init, L);
+    if (mentions != 1) return false;
+    /* Nothing between the constructor and the match can suspend. */
+    for (uint32_t q = j + 1; q < LET->as.let_.n; q++)
+        if (!fn_tail_arg_pure(LET->as.let_.bindings[q].init)) return false;
+    for (uint32_t p = k + 1; p < n; p++) {
+        const Expr *P = path[p];
+        if (P->kind == EX_LET) {
+            for (uint32_t q = 0; q < P->as.let_.n; q++)
+                if (!fn_tail_arg_pure(P->as.let_.bindings[q].init)) return false;
+        } else {
+            for (uint32_t q = 0; q + 1 < P->as.do_.n; q++)
+                if (!rt_expr_is_pure(P->as.do_.items[q])) return false;
+        }
+    }
+    /* Each arm that can run: its payload binder, or a lambda leaf. */
+    for (uint32_t a = 0; a < x->as.match_.n_arms; a++) {
+        const MatchArm *arm = &x->as.match_.arms[a];
+        if (arm->guard) return false;
+        const Expr *v = arm->body;
+        /* (a fat binder's FN_TO_FAT hands its word on unchanged) */
+        while (v && (v->kind == EX_ASCRIBE ||
+                     (v->kind == EX_FN_TO_FAT && v->as.fn_to_fat_.inner_is_fat)))
+            v = v->kind == EX_ASCRIBE ? v->as.ascribe_.inner : v->as.fn_to_fat_.inner;
+        if (!v) return false;
+        if (v->kind == EX_FN_TO_FAT) {
+            /* A bare function or a captureless lambda, boxed as a static
+             * box whose glue keeps it (fn_join_fresh_leaves). */
+            const Expr *in = v->as.fn_to_fat_.inner;
+            while (in && in->kind == EX_ASCRIBE) in = in->as.ascribe_.inner;
+            const Binding *ib = (in && in->kind == EX_VAR) ? in->as.var.binding : NULL;
+            const Binding *root = (ib && ib->source_binding) ? ib->source_binding : ib;
+            if (root && root->is_global && root->source_fn_def) continue;
+            if (in && in->kind == EX_CLOSURE && in->as.closure_.closure &&
+                in->as.closure_.closure->n_captures == 0)
+                continue;
+            return false;
+        }
+        if (v->kind == EX_CLOSURE) {
+            const struct Closure *c = v->as.closure_.closure;
+            if (!c || !c->fn || c->is_shift_receiver || c->is_effect_payload) return false;
+            if (!fn_result_kind_is_scalar_copy(c->fn->return_type.kind)) return false;
+            for (uint32_t i = 0; i < c->n_captures; i++)
+                if (!c->captures[i] ||
+                    !fn_result_kind_is_scalar_copy(c->captures[i]->type.kind))
+                    return false;
+            continue;
+        }
+        if (v->kind != EX_VAR || !arm->pattern.ctor) return false;
+        uint32_t pi = UINT32_MAX;
+        for (uint32_t q = 0; q < arm->pattern.n_bindings; q++)
+            if (arm->pattern.bindings && arm->pattern.bindings[q] == v->as.var.binding)
+                pi = q;
+        if (pi == UINT32_MAX) return false;
+        /* (an arm for another constructor never runs on this value) */
+        if (arm->pattern.ctor != sumv->as.call_.ctor) continue;
+        if (pi >= sumv->as.call_.n_args ||
+            !fn_tail_payload_lambda_fresh(sumv->as.call_.args[pi]))
+            return false;
+    }
+    return true;
+}
+
 /* fat-shim-arg-to-performing-callee-leaks: is there a real inline-C block in
  * `x` (not inside a nested fn, which is its own body)?  expr_subtree_has_inline_c
  * answers "maybe" for any form it does not list -- a `perform` among them -- so
@@ -15545,6 +15718,14 @@ Expr *elab_defn(Elab *e, const Form *call) {
              * made, handed on untouched.  No parameter is said to die with
              * it (fresh_closure_captured_params stays 0), so callers keep
              * their own frees of what they passed. */
+            b->returns_fresh_closure = true;
+            b->fresh_closure_captured_params = 0;
+        } else if (_fc && _fc->kind == EX_MATCH && !fn_body_return_visit(body, NULL) &&
+                   !expr_subtree_has_inline_c(body) &&
+                   fn_tail_match_hands_out_payload(body)) {
+            /* closure-sum-field-handed-out-leaks (`get-fn`): the arm that
+             * runs hands out the lambda the local's constructor made, or a
+             * lambda of its own (fn_tail_match_hands_out_payload). */
             b->returns_fresh_closure = true;
             b->fresh_closure_captured_params = 0;
         }

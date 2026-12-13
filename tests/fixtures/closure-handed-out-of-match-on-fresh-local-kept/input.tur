@@ -1,0 +1,59 @@
+;; closure-handed-out-of-match-on-fresh-local-freed, the other side: a
+;; `match` at a function's tail hands out a payload binder, but the caller
+;; cannot be told the closure is fresh.  The local is named again, an arm
+;; stores the binder or has a guard, an arm answers a lambda over the binder,
+;; the sum came in as a parameter, a call runs between the constructor and the
+;; match (it could resume twice), or the binder escapes from a later binding.
+;; Each closure stays callable; what nothing owns still leaks.  get-second
+;; hands out one of two closures, and the other has no owner yet.  Not
+;; leak-checked.  Flag-off: --enable=owned-containers refuses the stores
+;; (TUR-E0005).
+(defdata Box (B (fn [int] int)) (E))
+(defdata Two (T2 (fn [int] int) (fn [int] int)) (T0))
+(defstruct V [b : Box n : int])
+(def ^mut keep : (fn [int] int) (fn [x : int] : int x))
+(defn get-twice [k : int] : (fn [int] int)
+  (let [w (V (B (fn [x : int] : int (+ x k))) 3)]
+    (do (println (.n w))
+        (match (.b w) (B h) h (E) (fn [x : int] : int x)))))
+(defn get-stash [k : int] : (fn [int] int)
+  (let [w (V (B (fn [x : int] : int (+ x k 100))) 3)]
+    (match (.b w) (B h) (do (set! keep h) h) (E) (fn [x : int] : int x))))
+(defn get-guard [k : int] : (fn [int] int)
+  (let [w (V (B (fn [x : int] : int (+ x k 200))) 3)]
+    (match (.b w) (B h) when (> k 0) h _ (fn [x : int] : int x))))
+(defn get-wrap [k : int] : (fn [int] int)
+  (let [o (B (fn [x : int] : int (+ x k 300)))]
+    (match o (B h) (fn [x : int] : int (h (h x))) (E) (fn [x : int] : int x))))
+(defn get-param [o : Box] : (fn [int] int)
+  (match o (B h) h (E) (fn [x : int] : int x)))
+(defn get-after-call [k : int] : (fn [int] int)
+  (let [o (B (fn [x : int] : int (+ x k 400)))
+        z (do (println "side") 1)]
+    (match o (B h) h (E) (fn [x : int] : int x))))
+(defn get-both [k : int] : (fn [int] int)
+  (let [o (B (fn [x : int] : int (+ x k 500)))
+        p (match o (B h) h (E) (fn [x : int] : int x))]
+    (do (set! keep p) p)))
+(defn get-second [k : int] : (fn [int] int)
+  (let [o (T2 (fn [x : int] : int (+ x k 30)) (fn [x : int] : int (+ x k 40)))]
+    (match o (T2 f g) g (T0) (fn [x : int] : int x))))
+(defn main [] : int
+  (let [a (get-twice 1)
+        b (get-stash 2)
+        c (get-guard 3)
+        d (get-wrap 4)
+        e (get-param (B (fn [x : int] : int (+ x 600))))
+        f (get-after-call 6)
+        g (get-both 7)
+        s (get-second 8)]
+    (println (a 1))
+    (println (b 1))
+    (println (c 1))
+    (println (d 1))
+    (println (e 1))
+    (println (f 1))
+    (println (g 1))
+    (println (keep 2))
+    (println (s 1))
+    0))

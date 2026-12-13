@@ -1431,9 +1431,48 @@ static const CtorField *esc_field_of(const Expr *gf) {
     uint32_t fi = gf->as.get_field_.field_idx;
     return fi < ctor->n_fields ? &ctor->fields[fi] : NULL;
 }
+/* fnfield-getter-closure-has-no-owner: a static call of a one-parameter
+ * function whose whole body reads a field of that parameter, `(defn get-run
+ * [h : H] : (fn [int] int) (.run h))`.  The call's value is that field of its
+ * argument, read exactly as `(.run a)` reads it; the callee keeps nothing
+ * else.  Returns the body's field read (for esc_field_of), or NULL. */
+static const Expr *esc_getter_call_read(const Expr *c) {
+    if (!c || c->kind != EX_CALL || c->as.call_.ctor || c->as.call_.fn_expr ||
+        c->as.call_.dict_arg || c->as.call_.n_args != 1 || !call_dispatch_is_static(c))
+        return NULL;
+    const Binding *fb = c->as.call_.fn_binding;
+    const FnDef *fd = fb ? fb->source_fn_def : NULL;
+    if (!fd || fd->n_params != 1 || !fd->params || !fd->params[0] || !fd->body ||
+        fd->closure || fd->params[0]->is_mut || fd->params[0]->is_mut_cell)
+        return NULL;
+    const Expr *x = fd->body;
+    for (int d = 0; x && d < 16; d++) {
+        if (x->kind == EX_ASCRIBE) x = x->as.ascribe_.inner;
+        else if (x->kind == EX_DO && x->as.do_.n == 1) x = x->as.do_.items[0];
+        else if (x->kind == EX_FN_TO_FAT && x->as.fn_to_fat_.inner_is_fat)
+            x = x->as.fn_to_fat_.inner;
+        else break;
+    }
+    if (!x || x->kind != EX_GET_FIELD) return NULL;
+    const Expr *se = x->as.get_field_.struct_expr;
+    while (se && se->kind == EX_ASCRIBE) se = se->as.ascribe_.inner;
+    return (se && se->kind == EX_VAR && se->as.var.binding == fd->params[0]) ? x : NULL;
+}
 /* Is `gf` a read of a struct alias's field?  `*is_fn` says whether that
  * field holds a closure (which may be `b`). */
 static bool esc_alias_field_read(const EscAlias *a, const Expr *gf, bool *is_fn) {
+    if (gf && gf->kind == EX_CALL && a->n_st > 0) {
+        /* ...through a getter call (esc_getter_call_read) */
+        const Expr *rd = esc_getter_call_read(gf);
+        if (!rd) return false;
+        const Expr *arg = gf->as.call_.args[0];
+        while (arg && arg->kind == EX_ASCRIBE) arg = arg->as.ascribe_.inner;
+        if (!arg || arg->kind != EX_VAR || !esc_alias_is_st(a, arg->as.var.binding))
+            return false;
+        const CtorField *f = esc_field_of(rd);
+        *is_fn = !f || f->kind == TY_FN;
+        return true;
+    }
     if (!gf || gf->kind != EX_GET_FIELD || a->n_st == 0) return false;
     const Expr *se = gf->as.get_field_.struct_expr;
     while (se && se->kind == EX_ASCRIBE) se = se->as.ascribe_.inner;
@@ -3702,6 +3741,12 @@ bool closure_capture_can_be_owned(const Expr *let, uint32_t idx, const Expr *lam
         if (closure_binding_escapes(c->fn->body, b)) return false;
         return true;
     }
+    /* closure-sum-field-handed-out-leaks (`cap`): a sum-of-closures local, or
+     * a struct local with closure-sum fields and no `fn` field of its own,
+     * built fresh, whose closures the lambda's body only calls -- before the
+     * fnfield owner's arm, whose release drops `fn` fields alone. */
+    if (emit_scp_capture_type(b->type))
+        return emit_scp_capture_ownable(let, idx, c);
     if (b->type.kind == TY_ADT && b->fnfield_owner) {
         if (!fnfield_struct_escapes(let, b, let->as.let_.bindings[idx].init)) return false;
         if (fnfield_struct_escapes(c->fn->body, b, NULL)) return false;

@@ -1,0 +1,33 @@
+;; fnfield-getter-closure-has-no-owner: a call of a getter, a one-parameter
+;; function whose body reads one field of its parameter, is read as that
+;; field read.  So a struct built around `(get-run a)`, a local bound to it
+;; and the call's value called in place are aliases of `a`, and `a`'s `let`
+;; frees the closure it minted once they are dead.  Before 2026-12-13 each of
+;; these leaked the closure.  Leak-checked.
+(defstruct ^copy H [run : (fn [int] int)  tag : int])
+(defn get-run [h : H] : (fn [int] int) (.run h))
+(defn get-tag [h : H] : int (.tag h))
+;; Another struct built around the getter's value.
+(defn rebuild [k : int] : int
+  (let [a (H (fn [x : int] : int (+ x k)) 1)]
+    (+ (let [b (H (get-run a) 2)] ((.run b) 1))
+       ((.run a) 10))))
+;; The value called in place, beside a scalar getter.
+(defn direct [k : int] : int
+  (let [a (H (fn [x : int] : int (+ x k 400)) 1)]
+    (+ ((get-run a) 1) (get-tag a))))
+;; A local bound to it and called twice.
+(defn bound [k : int] : int
+  (let [a (H (fn [x : int] : int (+ x k 500)) 1)
+        g (get-run a)]
+    (+ (g 1) (g 2))))
+(defn spin [i : int acc : int] : int
+  (if (= i 0)
+    acc
+    (spin (- i 1) (+ acc (rebuild i) (direct i) (bound i)))))
+(defn main [] : int
+  (println (rebuild 3))
+  (println (direct 5))
+  (println (bound 6))
+  (println (spin 20 0))
+  0)

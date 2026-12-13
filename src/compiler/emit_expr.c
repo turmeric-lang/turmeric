@@ -308,6 +308,8 @@ void emit_closure_env_struct_and_glue(EmitCtx *ctx, Buf *out,
                 free(dm); free(cf);
             } else if (cap && i < 32 && (closure->owned_capture_mask & (1u << i))) {
                 emit_owned_capture_release(out, cap);
+            } else if (cap && cap->scp_env_lam) {
+                emit_owned_capture_release_scp(ctx, out, closure, cap);
             }
         }
         buf_puts(out,
@@ -6215,6 +6217,9 @@ static bool let_binding_sum_closure_freeable(EmitCtx *ctx, const Expr *e,
     if (!b || e->kind != EX_LET || !d->plain || !d->bind_c ||
         strcmp(d->bind_c, "int64_t") == 0 || strchr(d->bind_c, '*') != NULL)
         return false;
+    /* (a lambda's env took it -- emit_scp_env_owned -- and its glue drops
+     * it) */
+    if (b->owned_by_capture || emit_scp_env_owned(ctx, b)) return false;
     /* struct-field-closure-sum-never-dropped: a struct local whose field is
      * such a sum, `(let [w (W (Some (fn ..)) 3)] ..)`. */
     uint32_t smask = struct_scp_field_mask(ctx, b->type);
@@ -6808,6 +6813,38 @@ static int struct_scp_handout_field(const Expr *e, uint32_t i, const Binding *b,
     }
     return (int)rd->as.get_field_.field_idx;
 }
+/* closure-sum-field-handed-out-leaks (`get-fn`): the field a `match` at the
+ * let's value tail reads, `(let [w (V (B (fn ..)) 3)] (match (.b w) (B h) h
+ * (E) (fn [x] x)))`, when nothing else of the local gets out.  The match
+ * copies the field's value out of its box, so an arm that answers a binder
+ * hands out a closure, never the box: the box is still the local's to free,
+ * and its closures went out with the value or are left alone (a leak at
+ * worst, never a free of something handed out).  The elaborator may stamp the
+ * function fresh-closure-returning for the same shape
+ * (fn_tail_match_hands_out_payload, elab_fns.c), and the caller then frees
+ * what went out.  Only for the direct emitter: let_binding_struct_scp_handout
+ * asks this, and only its drop releases the box alone. */
+static int struct_scp_match_handout_field(const Expr *e, uint32_t i, const Binding *b,
+                                          uint32_t mask) {
+    if (!b || b->is_mut || b->is_global || b->is_param) return -1;
+    const Expr *tail = struct_scp_value_tail(e->as.let_.body);
+    if (!tail || tail->kind != EX_MATCH || !struct_scp_is_field_of(tail->as.match_.scrutinee, b, mask))
+        return -1;
+    if (!struct_scp_init_fresh(e, i, mask)) return -1;
+    if (struct_scp_escapes_but_tail(e->as.let_.body, b, mask, tail)) return -1;
+    for (uint32_t j = 0; j < e->as.let_.n; j++)
+        if (j != i && struct_scp_escapes(e->as.let_.bindings[j].init, b, mask, 0))
+            return -1;
+    for (uint32_t a = 0; a < tail->as.match_.n_arms; a++) {
+        const MatchArm *arm = &tail->as.match_.arms[a];
+        if (arm->guard && struct_scp_escapes(arm->guard, b, mask, 0)) return -1;
+        if (struct_scp_escapes(arm->body, b, mask, 0)) return -1;
+    }
+    const Expr *s = tail->as.match_.scrutinee;
+    while (s && s->kind == EX_ASCRIBE) s = s->as.ascribe_.inner;
+    return (int)s->as.get_field_.field_idx;
+}
+
 /* ...asked of a `let` as a value: does one of its bindings hand a field out? */
 static bool sum_let_struct_field_returned(const Expr *e) {
     const Expr *tail = struct_scp_value_tail(e->as.let_.body);
@@ -6929,7 +6966,9 @@ static int let_binding_struct_scp_handout(EmitCtx *ctx, const Expr *e, uint32_t 
         return -1;
     g_scp_ctx = ctx;
     uint32_t mask = struct_scp_field_mask(ctx, b->type);
-    return mask ? struct_scp_handout_field(e, i, b, mask) : -1;
+    if (!mask) return -1;
+    int out = struct_scp_handout_field(e, i, b, mask);
+    return out >= 0 ? out : struct_scp_match_handout_field(e, i, b, mask);
 }
 
 /* The drop of each field in the mask: the field sum's tag-dispatched release
@@ -7006,6 +7045,86 @@ static void scp_drop_emit(EmitCtx *ctx, Buf *body, const char *name, Type t) {
         (void)sum_closure_payload_walk(ctx, body, name, t, true);
     else
         (void)sum_bcs_walk(ctx, body, name, t, true);
+}
+
+/* closure-sum-field-handed-out-leaks (`cap`): a lambda the `let` hands out,
+ * or binds next, capturing a sum-of-closures local, `(let [o (Some (fn ..))]
+ * (fn [y] (match o (Some h) (h y) (None) 0)))`, or a struct local with
+ * closure-sum fields.  The local's scope drop stood down (the capture is an
+ * escape) and the env's glue freed the box alone, so the closures leaked, one
+ * per call.  The env may own the local as it owns a captured closure
+ * (closure_capture_can_be_owned, elab_forms.c's fnfield_decide_capture): the
+ * lambda is the local's one holder after it is made, and here the local is
+ * built fresh and the lambda's body keeps nothing of it -- it matches it and
+ * only calls the binders, as a scope drop asks.  The type question is the
+ * drop's own, asked with no context: neither walk emits, and a type with no
+ * specialization in it resolves to itself. */
+bool emit_scp_capture_type(Type t) {
+    if (t.kind != TY_ADT && t.kind != TY_APP) return false;
+    /* (a struct with a boxed `fn` field of its own is the fnfield owner's:
+     * its env release drops those, and a closure sum beside them stays with
+     * it -- `V`'s `(B ..)` field alone, `(defstruct V [b : Box n : int])`,
+     * is this one's) */
+    if (t.kind == TY_ADT && t.as.adt_.def && t.as.adt_.def->n_ctors == 1 &&
+        t.as.adt_.def->ctors && t.as.adt_.def->ctors[0]) {
+        const CtorDef *c = t.as.adt_.def->ctors[0];
+        for (uint32_t fi = 0; fi < c->n_fields; fi++)
+            if (c->fields[fi].kind == TY_FN) return false;
+    }
+    return struct_scp_field_mask(NULL, t) != 0 ||
+           sum_closure_payload_walk(NULL, NULL, NULL, t, false);
+}
+bool emit_scp_capture_ownable(const Expr *let, uint32_t idx, const struct Closure *c) {
+    if (!let || let->kind != EX_LET || idx >= let->as.let_.n || !c || !c->fn ||
+        !c->fn->body)
+        return false;
+    const Binding *b = let->as.let_.bindings[idx].binding;
+    if (!b || b->is_mut || b->is_mut_cell || b->is_global || b->is_param ||
+        b->is_letrec_binding || !emit_scp_capture_type(b->type))
+        return false;
+    const Expr *init = let->as.let_.bindings[idx].init;
+    while (init && init->kind == EX_ASCRIBE) init = init->as.ascribe_.inner;
+    if (!init) return false;
+    uint32_t smask = struct_scp_field_mask(NULL, b->type);
+    if (smask)
+        return struct_scp_init_fresh(let, idx, smask) &&
+               !struct_scp_escapes(c->fn->body, b, smask, 0);
+    return scp_value_owns_fresh(init) && !sum_closure_payload_escapes(c->fn->body, b, 0);
+}
+/* ...asked once, at emit time (the payload closures' effect rows decide
+ * whether they can suspend), and remembered: the env's glue and the local's
+ * scope drop each ask, in either order, and must agree.  Not where a
+ * continuation can resume twice: the env may then be one of two
+ * (cps_program_resumes_once), as for the rc / ref fields of a captured
+ * struct. */
+bool emit_scp_env_owned(EmitCtx *ctx, const Binding *b) {
+    if (!b || !b->scp_env_let || !b->scp_env_lam) return false;
+    if (b->scp_env_memo) return b->scp_env_memo == 1;
+    EmitCtx *sv = g_scp_ctx;
+    g_scp_ctx = ctx;
+    bool ok = cps_program_resumes_once() &&
+              closure_capture_can_be_owned(b->scp_env_let, b->scp_env_idx, b->scp_env_lam);
+    g_scp_ctx = sv;
+    ((Binding *)b)->scp_env_memo = ok ? 1 : 2;
+    return ok;
+}
+/* ...the glue's release. */
+void emit_owned_capture_release_scp(EmitCtx *ctx, Buf *out, const struct Closure *c,
+                                    const Binding *cap) {
+    if (!ctx || !cap || !cap->scp_env_lam || cap->scp_env_lam->kind != EX_CLOSURE ||
+        cap->scp_env_lam->as.closure_.closure != c || !emit_scp_env_owned(ctx, cap))
+        return;
+    char *cf = raw_name_for_binding(cap);
+    size_t n = strlen(cf) + 8;
+    char *lv = (char *)malloc(n);
+    if (!lv) { fprintf(stderr, "tur: oom\n"); abort(); }
+    snprintf(lv, n, "__e->%s", cf);
+    int saved = ctx->indent;
+    ctx->indent = 4;
+    scp_drop_emit(ctx, out, lv, cap->type);
+    ctx->indent = saved;
+    free(lv);
+    free(cf);
 }
 
 /* The same, deciding the binding's C spelling itself (as

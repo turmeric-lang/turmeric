@@ -1342,6 +1342,13 @@ bool expr_contains_inline_c_block(const Expr *e);
 /* closure-stored-beyond-its-let-has-no-owner: may `lam`'s env own binding
  * `idx` of `let` (Closure.owned_capture_mask)? */
 bool closure_capture_can_be_owned(const Expr *let, uint32_t idx, const Expr *lam);
+/* closure-sum-field-handed-out-leaks (`cap`): a sum-of-closures local, or a
+ * struct local with closure-sum fields, a lambda's env may own (emit_expr.c). */
+bool emit_scp_capture_type(Type t);
+bool emit_scp_capture_ownable(const Expr *let, uint32_t idx, const struct Closure *c);
+bool emit_scp_env_owned(EmitCtx *ctx, const Binding *b);
+void emit_owned_capture_release_scp(EmitCtx *ctx, Buf *out, const struct Closure *c,
+                                    const Binding *cap);
 bool closure_cell_capture_can_be_owned(const Expr *lam, const Binding *cell);
 /* ...and the env drop glue's release of such a capture (emit_expr.c). */
 void emit_owned_capture_release(Buf *out, const Binding *cap);

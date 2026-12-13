@@ -872,6 +872,17 @@ struct Binding {
      * by-value struct local whose rc / ref fields the env's drop glue
      * releases, as the local's scope exit would have (elab_byval_env_take). */
     bool          owned_env_byval_fields;
+    /* closure-sum-field-handed-out-leaks (`cap`): a sum-of-closures local,
+     * or a struct local with closure-sum fields, captured by the lambda that
+     * is its `let`'s value (scp_env_lam; binding scp_env_idx of scp_env_let)
+     * and named nowhere else there.  Whether that lambda's env owns it -- its
+     * glue drops the closures -- is decided once, at emit time, when the
+     * closures' effect rows are known (emit_scp_env_owned; scp_env_memo:
+     * 0 not asked, 1 owned, 2 not). */
+    const Expr   *scp_env_let;
+    const Expr   *scp_env_lam;
+    uint32_t      scp_env_idx;
+    int8_t        scp_env_memo;
     /* class-defn-constraint-not-discharged-at-call-site: backlink to the owning
      * FnDef's typeclass constraint set (`^Encode T`, or the `[(Encode T)]`
      * middle-vector form), or NULL for a binding with no constraints.  Stamped

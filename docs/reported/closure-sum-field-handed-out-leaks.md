@@ -95,20 +95,62 @@ shapes have no must-keep twin to get wrong. Fixture
 `closure-sum-handed-out-through-alias-freed` (leak-checked, both flag arms;
 12216 B in 578 allocations before, 0 now).
 
+Since 2026-12-13 a lambda that is its `let`'s value and captures a
+sum-of-closures local, or a struct local with closure-sum fields (`cap`),
+owns it: `(let [w (W (Some (fn ..)) 3)] (fn [y] (match (.b w) (Some h) (h
+y) (None) 0)))`. The local's scope drop stands down for a capture that
+escapes, and the env's glue freed the env box alone, so the closure leaked on
+every call. Now, when the local is built fresh, is named nowhere else in its
+`let`, and the lambda's body keeps nothing of it (it matches it and only
+calls the binders), the env's drop glue drops the closures
+(`emit_scp_env_owned`, `emit_owned_capture_release_scp`,
+`src/compiler/emit_expr.c`). The elaborator records the candidate
+(`fnfield_decide_capture`, `src/compiler/elab_forms.c`); the emitter decides
+once, because only then are the payload closures' effect rows known (a
+closure that can suspend is not taken), and the env's glue and the local's
+drop read the same answer. A struct whose closure sits in a sum field and has
+no `fn` field of its own, `(defstruct V [b : Box n : int])`, goes this way
+too: the fnfield owner's release drops `fn` fields alone, so it took `V`'s
+closure and dropped nothing. Not where a continuation can resume twice.
+Fixtures `closure-sum-captured-by-returned-lambda-freed` (leak-checked, both
+flag arms; 6008 B in 264 allocations before, 0 now) and
+`closure-sum-captured-by-returned-lambda-kept`: the lambda hands the local or
+its field out, the local is also stored, its init is a parameter, or the body
+stores a binder.
+
+Since 2026-12-13 a function whose tail is a `match` on a local it built in
+place -- a sum, or a struct's closure-sum field (`get-fn`), `(let [w (V (B
+(fn ..)) 3)] (match (.b w) (B h) h (E) (fn [x] x)))` -- returns a fresh
+closure when each arm that can run answers its payload binder or a lambda of
+its own: the arm hands out the lambda the constructor made, which nothing
+else holds. The elaborator stamps the function fresh-closure-returning
+(`fn_tail_match_hands_out_payload`, `src/compiler/elab_fns.c`), so the caller
+frees the result as it frees a factory's, through the closure header (a
+captureless arm's static box is a no-op there). Only when the local is named
+nowhere but the scrutinee, when everything between the constructor and the
+match is pure -- a call there could suspend, and a continuation resumed twice
+would hand the same closure out twice -- and when the payload lambda's
+captures and result are scalar. The struct local frees the field's box the
+match copied the value out of, and drops its other fields
+(`struct_scp_match_handout_field`, `src/compiler/emit_expr.c`). Fixtures
+`closure-handed-out-of-match-on-fresh-local-freed` (leak-checked, both flag
+arms; 4872 B in 231 allocations before, 0 now) and
+`closure-handed-out-of-match-on-fresh-local-kept`: the local named again, an
+arm that stores the binder, has a guard or answers a lambda over it, a
+parameter, a call between constructor and match, a binder that escapes from a
+later binding.
+
 ## What still leaks
 
 Fixture `struct-field-closure-sum-kept` pins these, each still correct.
-Measured 2026-12-13, `get-fn` and `cap` leak there. `cap` leaks the
-struct's closure on every call: the caller drops the returned lambda's env,
-whose glue releases no closure-sum field of a struct it captured. LeakSanitizer
-can miss a single such call while a stale stack word still points at the
-closure; a loop of them shows 24 B per call:
+Measured 2026-12-13, only `p1` leaks there:
 
 - a struct handed back from a parameter;
 - the field handed out through an alias a lambda captures, or a local whose
   struct field is read twice (`x (.b w) y (.b w)`), or through a callee that
   does anything but return its parameter;
-- a lambda that captures the struct (`cap`);
+- a lambda that captures the struct and is bound by its `let` rather than
+  being its value, when it escapes from a later binding;
 - a performing function that hands the field's closure out (`p1`);
 - a `match` on a `let` expression rather than a call,
   `(match (let [w ..] (.b w)) ..)`, which frees the box but not the closure;
@@ -171,6 +213,8 @@ identity call is not a fresh source to the caller.
 
 ## Fix directions
 
-- Let `struct_scp_handout_field` and `struct_tail_field_fresh` follow a
-  `let` alias of the whole struct to the value tail, as they now follow one
-  of the field.
+- A sum local carrying two closures that hands one out from a tail `match`,
+  `(let [o (T2 (fn ..) (fn ..))] (match o (T2 f g) g (T0) ..))` (`get-second`
+  in `closure-handed-out-of-match-on-fresh-local-kept`): the caller frees
+  `g`, and `f` has no owner (24 B a call). The local's drop could release
+  every payload closure but the binder the arm hands out.

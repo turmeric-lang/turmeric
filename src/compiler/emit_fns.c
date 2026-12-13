@@ -6667,6 +6667,9 @@ static void emit_fn_def_body(EmitCtx *ctx, Buf *file, const Expr *e) {
                         /* closure-stored-beyond-its-let-has-no-owner: a capture
                          * this env owns (emit_expr.c twin). */
                         emit_owned_capture_release(file, cap);
+                    } else if (cap && cap->scp_env_lam) {
+                        /* closure-sum-field-handed-out-leaks (`cap`) */
+                        emit_owned_capture_release_scp(ctx, file, fd->closure, cap);
                     }
                 }
                 buf_puts(file, "    free((void *)((char *)__p - sizeof(void *)));\n}\n");

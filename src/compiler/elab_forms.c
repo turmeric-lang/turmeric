@@ -22,6 +22,7 @@ bool closure_let_binding_escapes(const Expr *let, uint32_t idx);
 bool closure_let_binding_escapes_reaped(const Expr *let, uint32_t idx);
 bool closure_capture_can_be_owned(const Expr *let, uint32_t idx, const Expr *lam);
 bool closure_cell_capture_can_be_owned(const Expr *lam, const Binding *cell);
+bool emit_scp_capture_type(Type t);                              /* emit_expr.c */
 bool call_hands_back_arg(const Expr *c, uint32_t *idx);
 
 /* ---- file-local helper forward declarations ---- */
@@ -2113,6 +2114,29 @@ static bool fnfield_rebind_visit(const Expr *x, void *ud) {
     return cps_visit_children(x, fnfield_rebind_visit, ud);
 }
 
+/* The lambda literal that is `let`'s value -- through one-item `do`s and
+ * nested `let`s whose inits cannot perform -- or whatever stands there. */
+static const Expr *fnfield_let_result_lambda(const Expr *let) {
+    const Expr *lam = let->as.let_.body;
+    for (int d = 0; lam && d < 16; d++) {
+        lam = fnfield_peel_ascribe(lam);
+        if (lam && lam->kind == EX_DO && lam->as.do_.n == 1) {
+            lam = lam->as.do_.items[0];
+            continue;
+        }
+        if (lam && lam->kind == EX_LET) {
+            bool pure = true;
+            for (uint32_t j = 0; j < lam->as.let_.n; j++)
+                if (!fnfield_move_pure_arg(lam->as.let_.bindings[j].init)) pure = false;
+            if (!pure) return NULL;
+            lam = lam->as.let_.body;
+            continue;
+        }
+        break;
+    }
+    return lam;
+}
+
 void elab_fnfield_note_moves(Elab *e, const Expr *let) {
     if (!e || !e->arena || !let || let->kind != EX_LET || let->as.let_.n < 1) return;
     /* One candidate per `^mut` cell, for a single capturing lambda anywhere
@@ -2199,7 +2223,8 @@ void elab_fnfield_note_moves(Elab *e, const Expr *let) {
          * scope-end free (let_binding_mut_cell_freeable) can never fire. */
         bool cell = cb && cb->is_mut_cell && i + 1 == let->as.let_.n;
         if (!cb || !(cell || cb->type.kind == TY_FN ||
-                     elab_type_owns_boxed_fnfield(cb->type)))
+                     elab_type_owns_boxed_fnfield(cb->type) ||
+                     emit_scp_capture_type(cb->type)))
             continue;
         /* Not a `letrec` member, and not a lambda that captures a sibling: two
          * members capturing each other would each own the other (a cycle, so
@@ -2220,24 +2245,23 @@ void elab_fnfield_note_moves(Elab *e, const Expr *let) {
         const Expr *lam = NULL;
         if (i + 1 < let->as.let_.n) {
             lam = fnfield_peel_ascribe(let->as.let_.bindings[i + 1].init);
-        } else {
-            lam = let->as.let_.body;
-            for (int d = 0; lam && d < 16; d++) {
-                lam = fnfield_peel_ascribe(lam);
-                if (lam && lam->kind == EX_DO && lam->as.do_.n == 1) {
-                    lam = lam->as.do_.items[0];
-                    continue;
+            /* closure-sum-field-handed-out-leaks (`cap`): a closure-sum local
+             * followed only by plain bindings -- `(let [o (Some ..) z 2] (fn
+             * ..))`, the shape two nested `let`s can be flattened into --
+             * and captured by the `let`'s result. */
+            if (emit_scp_capture_type(cb->type) &&
+                !(lam && lam->kind == EX_CLOSURE && fnfield_lambda_captures(lam, cb))) {
+                bool plain = true;
+                for (uint32_t j = i + 1; j < let->as.let_.n && plain; j++) {
+                    const Expr *ij = fnfield_peel_ascribe(let->as.let_.bindings[j].init);
+                    if (!fnfield_move_pure_arg(ij) || ij->kind == EX_CLOSURE ||
+                        ij->kind == EX_VAR)
+                        plain = false;
                 }
-                if (lam && lam->kind == EX_LET) {
-                    bool pure = true;
-                    for (uint32_t j = 0; j < lam->as.let_.n; j++)
-                        if (!fnfield_move_pure_arg(lam->as.let_.bindings[j].init)) pure = false;
-                    if (!pure) { lam = NULL; break; }
-                    lam = lam->as.let_.body;
-                    continue;
-                }
-                break;
+                if (plain) lam = fnfield_let_result_lambda(let);
             }
+        } else {
+            lam = fnfield_let_result_lambda(let);
         }
         /* A `^mut` cell whose capturers are lambdas written in the closure
          * fields of the struct the `let` returns -- `(Counter (fn ...) (fn
@@ -2418,6 +2442,20 @@ static void fnfield_decide_capture(const FnfieldPendingMove *m) {
         if (j != m->idx) fnfield_skip_visit(let->as.let_.bindings[j].init, &u);
     if (u.n == 0) fnfield_skip_visit(let->as.let_.body, &u);
     if (u.n != 0) return;
+    /* closure-sum-field-handed-out-leaks (`cap`): a sum-of-closures local, or
+     * a struct local with closure-sum fields, captured by the lambda that is
+     * the `let`'s value -- which its own drop never frees.  Only the candidate
+     * here: the closures' effect rows are not known yet, so the emitter
+     * decides (emit_scp_env_owned) for the env's glue and the local's drop
+     * alike. */
+    if (emit_scp_capture_type(cb->type)) {
+        if (m->lam == fnfield_let_result_lambda(let) && !cb->is_mut && !cb->is_mut_cell) {
+            cb->scp_env_let = let;
+            cb->scp_env_idx = m->idx;
+            cb->scp_env_lam = m->lam;
+        }
+        return;
+    }
     if (!closure_capture_can_be_owned(let, m->idx, m->lam)) return;
     struct Closure *c = m->lam->as.closure_.closure;
     for (uint32_t i = 0; i < c->n_captures && i < 32; i++)

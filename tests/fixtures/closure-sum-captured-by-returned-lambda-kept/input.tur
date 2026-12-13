@@ -1,0 +1,48 @@
+;; closure-sum-field-handed-out-leaks (`cap`), the other side: a lambda
+;; capturing a sum-of-closures local (or a struct local with a closure-sum
+;; field) whose env must NOT own it -- the lambda hands the local or its
+;; field out, the local is also named elsewhere, its init is a parameter, or
+;; the lambda's body stores a binder.  Each closure stays callable after the
+;; lambda is dropped.  Values only: these leak.
+(defstruct W [b : (Option (fn [int] int)) n : int])
+(def ^mut keep : (Option (fn [int] int)) (None))
+
+(defn hand [k : int] : (fn [int] (Option (fn [int] int)))
+  (let [o (Some (fn [x : int] : int (+ x k)))]
+    (fn [y : int] : (Option (fn [int] int)) o)))
+
+(defn stash [k : int] : (fn [int] int)
+  (let [o (Some (fn [x : int] : int (+ x k)))]
+    (set! keep o)
+    (fn [y : int] : int (match o (Some h) (h y) (None) 0))))
+
+(defn from-param [o : (Option (fn [int] int))] : (fn [int] int)
+  (let [p o]
+    (fn [y : int] : int (match p (Some h) (h y) (None) 0))))
+
+(defn store-bind [k : int] : (fn [int] int)
+  (let [o (Some (fn [x : int] : int (* x k)))]
+    (fn [y : int] : int (match o (Some h) (do (set! keep (Some h)) (h y)) (None) 0))))
+
+(defn wb [k : int] : (fn [int] (Option (fn [int] int)))
+  (let [w (W (Some (fn [x : int] : int (+ x k 1000))) 7)]
+    (fn [y : int] : (Option (fn [int] int)) (.b w))))
+
+(defn call-opt [o : (Option (fn [int] int)) y : int] : int
+  (match o (Some h) (h y) (None) -1))
+
+(defn main [] : int
+  (let [f (hand 3)
+        g (f 0)]
+    (println (call-opt g 10)))
+  (let [f (stash 4)]
+    (println (f 10))
+    (println (call-opt keep 20)))
+  (let [f (from-param (Some (fn [x : int] : int (* x 3))))]
+    (println (f 5)))
+  (let [f (store-bind 6)]
+    (println (f 2))
+    (println (call-opt keep 3)))
+  (let [f (wb 5)]
+    (println (call-opt (f 0) 1)))
+  0)
