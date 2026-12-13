@@ -4046,6 +4046,9 @@ static bool plain_struct_def(const AdtDef *sd, int depth) {
     }
     return true;
 }
+bool type_is_plain_struct(Type rt) {
+    return rt.kind == TY_ADT && plain_struct_def(rt.as.adt_.def, 0);
+}
 bool sum_type_plain_data(Type rt) {
     AdtDef *def = NULL;
     Type args[16];

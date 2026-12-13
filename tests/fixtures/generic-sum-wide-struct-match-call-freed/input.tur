@@ -2,13 +2,18 @@
 ;; generic sum's by-value struct payload is boxed.  `(match (mk k) ...)`
 ;; hoists the fresh value into the match's own temp, and nothing else sees
 ;; it, so the arm that answers frees the box once its binders are read: a
-;; binder of a struct of at most 16 bytes is a copy.  (A wider struct's
-;; binder borrows the box, so that match keeps it.)
+;; binder of a struct of at most 16 bytes is a copy, and so is one of a wider
+;; struct of scalars, which a match that owns the box copies out instead of
+;; borrowing.
 (defeffect Ask [] : int)
 (defstruct Pos [x : int y : int])
+(defstruct P3 [x : int y : int z : int])
 (defdata Hold [A] (Has Pos A) (Gone))
+(defdata H3 [A] (Has3 P3 A) (Gone3))
 (def ^mut gf : (fn [] int) (fn [] : int 0))
+(def ^mut gf3 : (fn [] int) (fn [] : int 0))
 (def ^mut gp : Pos (Pos 0 0))
+(def ^mut gp3 : P3 (P3 0 0 0))
 
 (defn mk [k : int] : (Hold int)
   (Has (Pos k 4) 5))
@@ -46,6 +51,56 @@
       (Has p v) (tail-loop (- n 1) (+ acc (. p x)))
       (Gone)    acc)))
 
+;; A 24-byte payload: the binder is a copy when the match owns the box.
+(defn mk3 [k : int] : (H3 int)
+  (Has3 (P3 k 2 3) 5))
+
+(defn sum3 [p : P3] : int
+  (+ (. p x) (+ (. p y) (. p z))))
+
+(defn copy-out3 [k : int] : P3
+  (match (mk3 k)
+    (Has3 p v) p
+    (Gone3)    (P3 0 0 0)))
+
+(defn store3 [k : int] : int
+  (match (mk3 k)
+    (Has3 p v) (let [s (+ (. p x) (. p z))]
+                 (do (set! gp3 p)
+                     s))
+    (Gone3)    0))
+
+(defn capture3 [k : int] : int
+  (match (mk3 k)
+    (Has3 p v) (do (set! gf3 (fn [] : int (+ (. p z) v)))
+                   v)
+    (Gone3)    0))
+
+(defn perform3 [k : int] : int
+  (match (mk3 k)
+    (Has3 p v) (+ (sum3 p) (perform (Ask)))
+    (Gone3)    0))
+
+(defn tail3 [n : int p : P3 acc : int] : int
+  (if (= n 0)
+    acc
+    (match (mk3 n)
+      (Has3 q v) (tail3 (- n 1) q (+ acc (sum3 p)))
+      (Gone3)    acc)))
+
+(defn nested3 [k : int] : int
+  (match (mk3 k)
+    (Has3 p v) (match (mk3 (+ k 1))
+                 (Has3 q w) (+ (. p x) (. q x))
+                 (Gone3)    0)
+    (Gone3)    0))
+
+(defn churn3 [n : int acc : int] : int
+  (if (= n 0)
+    acc
+    (churn3 (- n 1)
+            (+ acc (+ (. (copy-out3 n) x) (nested3 n))))))
+
 (defn churn [n : int acc : int] : int
   (if (= n 0)
     acc
@@ -62,4 +117,14 @@
              (Ask [] ^multishot k) (+ (resume k 1) (resume k 2))))
   (println (tail-loop 1000 0))
   (println (churn 100 0))
+  (println (. (copy-out3 7) x))
+  (println (store3 8))
+  (println (. gp3 x))
+  (println (capture3 4))
+  (println (gf3))
+  (println (handle (perform3 9)
+             (Ask [] ^multishot k) (+ (resume k 1) (resume k 2))))
+  (println (tail3 100 (P3 0 0 0) 0))
+  (println (nested3 10))
+  (println (churn3 100 0))
   0)

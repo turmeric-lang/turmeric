@@ -11186,8 +11186,9 @@ static const Expr *match_owned_scrutinee(const EmitCtx *ctx, const Expr *m) {
  * generic sum's monomorph boxes a wide struct field (adt_field_is_wide_box).
  * Its binder is a deref-COPY when the struct is at most 16 bytes, but an SR4
  * BORROW of the box when it is passed by pointer (`const P3 *p = box`), and
- * the free runs at the top of the arm, before the body reads it.  So the
- * match owns that box only when no arm binds such a field. */
+ * the free runs at the top of the arm, before the body reads it.  A match
+ * that owns the box binds a plain struct (scalars only) by copy instead
+ * (match_binder_copies_wide_box); any other by-pointer binder keeps the box. */
 static bool match_vsp_wide_owned(EmitCtx *ctx, const Expr *m, Type scrut_ty) {
     bool sw = g_vsp_wide_box;
     g_vsp_wide_box = true;
@@ -11201,12 +11202,25 @@ static bool match_vsp_wide_owned(EmitCtx *ctx, const Expr *m, Type scrut_ty) {
         for (uint32_t j = 0; j < pt->n_bindings; j++) {
             const Binding *fb = pt->bindings[j];
             if (!fb) continue;
+            Type rt = emit_resolve_type(ctx, fb->type);
             if (match_field_is_monomorph_wide_box(ctx, adt, true, fb->type) &&
-                type_struct_pass_by_ptr(emit_resolve_type(ctx, fb->type)))
+                type_struct_pass_by_ptr(rt) && !type_is_plain_struct(rt))
                 return false;
         }
     }
     return true;
+}
+/* ...and the binder half: in a match that owns its wide box (`wide_owned`,
+ * match_vsp_wide_owned), a field the monomorph boxes that holds a plain
+ * struct is copied out rather than borrowed, so the arm-top free leaves the
+ * binder intact. */
+static bool match_binder_copies_wide_box(EmitCtx *ctx, bool wide_owned,
+                                         const CtorDef *ctor, bool scrut_is_app_monomorph,
+                                         const Binding *fb) {
+    if (!wide_owned || !ctor || !fb) return false;
+    return type_is_plain_struct(emit_resolve_type(ctx, fb->type)) &&
+           match_field_is_monomorph_wide_box(ctx, ctor->adt, scrut_is_app_monomorph,
+                                             fb->type);
 }
 static bool match_scrut_owns_vsp_box(EmitCtx *ctx, const Expr *m, Type scrut_ty) {
     const Expr *s = match_owned_scrutinee(ctx, m);
@@ -27616,6 +27630,7 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
             bool vsp_owned = adt_byval && !adt_byval_pbp && !adt_niche &&
                              !scrut_bridged &&
                              match_scrut_owns_vsp_box(ctx, e, scrut_ty);
+            bool vsp_wide_owned = vsp_owned && match_vsp_wide_owned(ctx, e, scrut_ty);
             bool cell_owned = !adt_byval && !adt_byval_pbp && !adt_flat &&
                               match_scrut_owns_carrier_cell(ctx, e, scrut_ty);
 
@@ -27963,7 +27978,10 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                                     buf_printf(body, "%s %s = __scrut%s%s;\n",
                                                ctype, bname, acc, mp);
                                 } else if (type_struct_pass_by_ptr(
-                                               emit_resolve_type(ctx, fb_eff))) {
+                                               emit_resolve_type(ctx, fb_eff)) &&
+                                           !match_binder_copies_wide_box(
+                                               ctx, vsp_wide_owned, pat->ctor,
+                                               scrut_is_app_monomorph, fb)) {
                                     /* SR4 traversal profile: BORROW the box, do not
                                      * copy the node out of it.  The slot holds a
                                      * heap-box pointer to a WIDE by-value aggregate
@@ -28463,7 +28481,10 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                                     buf_printf(body, "%s %s = __scrut->%s;\n",
                                                ctype, bname, mp);
                                 } else if (type_struct_pass_by_ptr(
-                                               emit_resolve_type(ctx, fb->type))) {
+                                               emit_resolve_type(ctx, fb->type)) &&
+                                           !match_binder_copies_wide_box(
+                                               ctx, vsp_wide_owned, pat->ctor,
+                                               scrut_is_app_monomorph, fb)) {
                                     /* SR4 traversal profile: borrow the box (see the
                                      * sibling switch-path site for the reasoning). */
                                     buf_printf(body,

@@ -112,19 +112,21 @@ Writing it found two older bugs in the same walk, fixed with it (fixture
 
 `(match (mk k) (Has p v) ..)` frees the box at the top of the arm that
 answers, as `(Option Pt)` already did (`match_scrut_owns_vsp_box`,
-`src/compiler/emit_expr.c`). The match owns a generic sum's wide box only
-when no arm binds the whole value or a wide-box field of a struct passed by
-pointer (`match_vsp_wide_owned`): a binder of a struct of at most 16 bytes
-is a deref copy, a wider one an SR4 borrow the body still reads. Fixture
+`src/compiler/emit_expr.c`). A binder of a struct of at most 16 bytes is a
+deref copy. A wider one is an SR4 borrow the body still reads, so a match
+that owns the box binds a struct of scalars by copy instead
+(`match_binder_copies_wide_box`, both binder sites). The match owns a
+generic sum's wide box only when no arm binds the whole value or a wide
+by-pointer struct that is not plain (`match_vsp_wide_owned`). Fixture
 `generic-sum-wide-struct-match-call-freed` (leak-checked, both flag arms;
-19264 B in 1204 allocations before, 0 now).
+29008 B in 1610 allocations before, 0 now).
 
 Still leaking:
 
 - a `match` on a fresh call's value with no `let` whose payload struct is
-  wider than 16 bytes, `(match (mk3 k) (Has3 p v) ..)` over a `P3`. The
-  free runs at the top of the arm, before the body, and that binder is an
-  SR4 borrow of the box, not a copy (see "A match on a fresh call" below);
+  wider than 16 bytes and holds more than scalars (a `cstr` field, say):
+  that binder stays an SR4 borrow of the box, and the free runs at the top
+  of the arm, before the body (see "A match on a fresh call" below);
 - a `^mut` global's every `set!`, and a `(Hold (Vec int))` local;
 - the caller's local of a call whose callee returns a copy of a `let`
   local, `(let [h (Has ..) j h] j)`, or returns it from inside an `if` or
