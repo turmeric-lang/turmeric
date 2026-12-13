@@ -2904,11 +2904,15 @@ static bool binding_escapes_impl_x(const Expr *e, const Binding *b,
                         const Expr *pv = init;
                         while (pv && pv->kind == EX_ASCRIBE) pv = pv->as.ascribe_.inner;
                         /* `(let [r (pick h g n)] ...)`: the result is `h`. */
-                        if (pv && pv->kind == EX_CALL && al.n_st < ESC_MAX_ALIAS &&
-                            lb->type.kind == TY_ADT &&
-                            esc_alias_passthrough_call(&al, pv, 0)) {
+                        /* (a type-variable local too, in a generic --
+                         * fnfield-struct-handed-on-still-leaks idg3: `(let [y
+                         * (idg2 x)] y)` holds the struct `x` is) */
+                        const Expr *pc = esc_peel_value_wrap(pv);
+                        if (pc && pc->kind == EX_CALL && al.n_st < ESC_MAX_ALIAS &&
+                            (lb->type.kind == TY_ADT || lb->type.kind == TY_TYVAR) &&
+                            esc_alias_passthrough_call(&al, pc, 0)) {
                             al.st[al.n_st++] = lb;
-                            esc_push_value_rest(&al, pv, &stack, &sp, &cap, 0);
+                            esc_push_value_rest(&al, pc, &stack, &sp, &cap, 0);
                             continue;
                         }
                         /* `(let [f (fn [x] ((.run h) x))] ...)`: a lambda that

@@ -74,16 +74,41 @@ closure and the `Box` field's box (40 B) before, and `get-f` its closure (24 B).
   `struct-field-closure-sum-from-call-kept` (a struct read off a global,
   handed back from a parameter, or stored by `set!` stays live).
 
+Since 2026-12-13 a value handed out through another name, or past a lambda
+that only reads it, is fresh to the caller too: a copy of the struct, `(let
+[w (V ..) w2 w] w2)`; an alias of a sum local, `(let [o (B ..) p o] p)`; an
+alias of the field's alias, `(let [w .. x (.b w) z x] z)`; and a sum local
+handed out whole after a lambda the `let` only calls captured it, or an
+alias of it was matched (`held-cap`). So is one handed out through an
+identity call, `(id-box (.b w))` (`via-id`), `(id-box o)` or `(id-box (B (fn
+..)))`: a statically known callee whose body is one of its parameters hands
+back what was passed there (`scp_identity_call_arg`), so each fresh-return
+walk asks that argument instead. The fresh-return walks follow a `let`
+alias back to the local it names when nothing else names that local
+(`sum_let_alias_source`, read by `sum_let_binding_returned`,
+`struct_tail_field_fresh` and `struct_scp_alias_read`,
+`src/compiler/emit_expr.c`), and `sum_let_binding_returned` admits a
+capturing lambda or an alias as the scope-exit drop does
+(`scp_capturing_lambda_confined`, `scp_alias_binding_confined`). A move-only
+sum or struct cannot be named again once the alias takes it, so the alias
+shapes have no must-keep twin to get wrong. Fixture
+`closure-sum-handed-out-through-alias-freed` (leak-checked, both flag arms;
+12216 B in 578 allocations before, 0 now).
+
 ## What still leaks
 
-Fixture `struct-field-closure-sum-kept` pins these, each still correct:
+Fixture `struct-field-closure-sum-kept` pins these, each still correct.
+Measured 2026-12-13, `get-fn` and `cap` leak there. `cap` leaks the
+struct's closure on every call: the caller drops the returned lambda's env,
+whose glue releases no closure-sum field of a struct it captured. LeakSanitizer
+can miss a single such call while a stale stack word still points at the
+closure; a loop of them shows 24 B per call:
 
-- a copy of the struct handed out through a `let` alias (`copy-struct`,
-  `(let [w (V ..) w2 w] w2)`), or a struct handed back from a parameter;
-- the field handed out through an identity call (`via-id`), an alias of
-  an alias (`(let [w .. x (.b w) z x] z)`), an alias a lambda captures, or a
-  local whose struct field is read twice (`x (.b w) y (.b w)`);
-- a lambda that captures the struct or a sum local (`cap`, `held-cap`);
+- a struct handed back from a parameter;
+- the field handed out through an alias a lambda captures, or a local whose
+  struct field is read twice (`x (.b w) y (.b w)`), or through a callee that
+  does anything but return its parameter;
+- a lambda that captures the struct (`cap`);
 - a performing function that hands the field's closure out (`p1`);
 - a `match` on a `let` expression rather than a call,
   `(match (let [w ..] (.b w)) ..)`, which frees the box but not the closure;

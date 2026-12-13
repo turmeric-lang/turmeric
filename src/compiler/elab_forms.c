@@ -1099,9 +1099,36 @@ static bool fnfield_fresh_walk(const Expr *e, bool tail, Binding **params,
                    fnfield_fresh_walk(e->as.do_.items[e->as.do_.n - 1], tail, params,
                                       n_params, need, fn_body, depth + 1);
         case EX_LET:
-        case EX_LETREC:
-            return fnfield_fresh_walk(e->as.let_.body, tail, params, n_params, need,
-                                      fn_body, depth + 1);
+        case EX_LETREC: {
+            uint32_t need0 = need ? *need : 0;
+            if (fnfield_fresh_walk(e->as.let_.body, tail, params, n_params, need,
+                                   fn_body, depth + 1))
+                return true;
+            if (need) *need = need0;
+            /* fnfield-struct-handed-on-still-leaks (idg3): `(let [y (idg2 x)]
+             * y)` -- the value is a binding of this `let` that nothing else
+             * names, so it is whatever that binding's init is. */
+            if (e->kind != EX_LET) return false;
+            const Expr *t = e->as.let_.body;
+            while (t && (t->kind == EX_ASCRIBE || (t->kind == EX_DO && t->as.do_.n > 0)))
+                t = t->kind == EX_ASCRIBE ? t->as.ascribe_.inner
+                                          : t->as.do_.items[t->as.do_.n - 1];
+            const Binding *y = (t && t->kind == EX_VAR) ? t->as.var.binding : NULL;
+            if (!y || y->is_mut || y->is_mut_cell || y->is_global || y->is_param)
+                return false;
+            for (uint32_t j = 0; j < e->as.let_.n; j++) {
+                if (e->as.let_.bindings[j].binding != y) continue;
+                FnfieldUseUd u = { y, 0 };
+                (void)fnfield_use_visit(e->as.let_.body, &u);
+                for (uint32_t k = 0; k < e->as.let_.n; k++)
+                    if (u.n <= 1 && e->as.let_.bindings[k].init)
+                        (void)fnfield_use_visit(e->as.let_.bindings[k].init, &u);
+                if (u.n != 1) return false;
+                return fnfield_fresh_walk(e->as.let_.bindings[j].init, false, params,
+                                          n_params, need, fn_body, depth + 1);
+            }
+            return false;
+        }
         case EX_IF:
             return e->as.if_.else_or_null &&
                    fnfield_fresh_walk(e->as.if_.then_, tail, params, n_params, need,

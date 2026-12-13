@@ -9574,7 +9574,22 @@ static void emit_let_spine_reap(CE *ce, const Expr *let, uint32_t i, const char 
  * exit (let_binding_vsp_box_freeable): reap it here, once per box. */
 static void emit_let_vsp_box_reap(CE *ce, const Expr *let, uint32_t i, const char *ct,
                                   const char *bn) {
-    if (!emit_let_binding_vsp_box_reapable(ce->ctx, let, i, ct)) return;
+    if (!emit_let_binding_vsp_box_reapable(ce->ctx, let, i, ct)) {
+        /* mut-glued-sum-local-set-leaks item 3: a `^mut` local's init box
+         * (its fresh stores register theirs -- emit_scp_set_reap_store) */
+        if (emit_let_binding_vsp_mut_reapable(ce->ctx, let, i, ct)) {
+            int saved = ce->ctx->indent;
+            ce->ctx->indent = ce->indent;
+            if (emit_let_binding_vsp_mut_reap_glue(ce->ctx, let, i))
+                emit_vsp_payload_reap_glue(ce->ctx, ce->out, bn,
+                                           let->as.let_.bindings[i].binding->type);
+            else
+                emit_vsp_payload_reap(ce->ctx, ce->out, bn,
+                                      let->as.let_.bindings[i].binding->type);
+            ce->ctx->indent = saved;
+        }
+        return;
+    }
     int saved = ce->ctx->indent;
     ce->ctx->indent = ce->indent;
     /* sum-local-of-closure-struct-leaks: a payload struct that owns closures
@@ -16975,6 +16990,8 @@ static bool emit_cps_ir_try_fn_body(EmitCtx *ctx, Buf *file, const Expr *e);
  * joins included -- renders are this function's alone) */
 bool emit_cps_ir_try_fn(EmitCtx *ctx, Buf *file, const Expr *e) {
     uint32_t vsp_set_mark = emit_vsp_set_mark();
+    if (e && e->kind == EX_FN_DEF && e->as.fn_def_.fn)
+        emit_vsp_mut_reap_preregister(ctx, e->as.fn_def_.fn->body);
     bool r = emit_cps_ir_try_fn_body(ctx, file, e);
     emit_vsp_set_pop(vsp_set_mark);
     return r;

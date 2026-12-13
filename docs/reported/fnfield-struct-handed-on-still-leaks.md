@@ -4,9 +4,8 @@
 fixing
 [fnfield-moved-struct-lent-to-reader-leaks](../archive/fnfield-moved-struct-lent-to-reader-leaks.md).
 Independent of `--enable=owned-containers`. These shapes leaked before that
-fix. **`b1`, `a3`, `a7` and `idg2` are fixed since 2026-12-13** (below);
-what is left is a generic that binds the struct before handing it back, and
-the struct a generic `pick` does not return.
+fix. **`b1`, `a3`, `a7`, `idg2` and `idg3` are fixed since 2026-12-13**
+(below); what is left is the struct a generic `pick` does not return.
 
 ## Repro
 
@@ -91,8 +90,24 @@ under it, and `idg2`'s bits stayed clear. Both look through it now.
 Fixture `fnfield-struct-through-nested-generic-identity-freed` (leak-checked,
 96 B in 4 allocations before).
 
+## Fixed: `idg3`, a generic that binds the struct first (2026-12-13)
+
+`(defn idg3 [A] [x : A] : A (let [y (idg2 x)] y))` hands back what it was
+given, through a `let` local. Neither walk followed it. The resalias walk
+registers a `let` local bound to a pass-through call as another name for the
+struct, but only a struct-typed one, and it peeled only ascriptions off the
+init, where a generic's call of another generic is a carrier reinterpret
+(`src/compiler/emit_core.c`). It takes a type-variable local and looks
+through the reinterpret now, so `y` as the result keeps `x` nowhere else.
+The freshness walk (`fnfield_fresh_walk`, `src/compiler/elab_forms.c`) read
+`y` as a local that owns nothing; when a `let`'s value is one of its own
+bindings and nothing else names it, the walk now asks that binding's init.
+A binding also pushed into a vector, directly or through a second name,
+keeps the struct. Fixtures
+`fnfield-struct-through-let-bound-generic-identity-freed` (leak-checked,
+both flag arms; 96 B in 4 allocations before, 0 now) and
+`fnfield-struct-through-let-bound-generic-identity-kept`.
+
 ## Still leaking
 
-Never freed early: a generic that binds the struct before handing it back,
-`(defn idg3 [A] [x : A] : A (let [y (idg2 x)] y))`, and the struct a generic
-`pick` does not return.
+Never freed early: the struct a generic `pick` does not return.

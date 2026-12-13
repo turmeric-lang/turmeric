@@ -8,7 +8,11 @@
 ;; local handed out as the let's value: a lambda captured it first, so the
 ;; caller's match does not take it.  Not leak-checked: what escapes leaks.
 ;; (p2 lends the struct to a reader, so it is freed since 2026-12-13:
-;; struct-closure-sum-lent-to-reader-freed.)
+;; struct-closure-sum-lent-to-reader-freed.  copy-struct, held-cap and
+;; via-id are freed by their callers since the same day -- an alias, a lambda
+;; the let only calls and an identity call keep nothing:
+;; closure-sum-handed-out-through-alias-freed.  All stay here for their
+;; values.)
 (defeffect Ask [] : int)
 (defdata Box (B (fn [int] int)) (E))
 (defstruct V [b : Box n : int])

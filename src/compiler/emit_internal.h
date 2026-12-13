@@ -1376,6 +1376,12 @@ void emit_vsp_set_free_payload(EmitCtx *ctx, Buf *body, const char *name, Type t
 void emit_scp_set_register_reap(const Binding *b);
 bool emit_scp_set_reap_store(EmitCtx *ctx, Buf *body, const char *bn, const char *v,
                              const Expr *set);
+/* mut-glued-sum-local-set-leaks item 3: a `^mut` boxed-payload sum local in
+ * a CPS-lowered function, its boxes owned by the entry boundary's reap. */
+bool emit_let_binding_vsp_mut_reapable(EmitCtx *ctx, const Expr *e, uint32_t i,
+                                       const char *bind_c);
+bool emit_let_binding_vsp_mut_reap_glue(EmitCtx *ctx, const Expr *e, uint32_t i);
+void emit_vsp_mut_reap_preregister(EmitCtx *ctx, const Expr *body);
 uint32_t emit_vsp_set_mark(void);
 void emit_vsp_set_pop(uint32_t mark);
 /* RM1: the read-only Option/Result accessor family -- shared between the

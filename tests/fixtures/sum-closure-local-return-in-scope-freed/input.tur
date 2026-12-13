@@ -1,0 +1,63 @@
+;; sum-closure-payload-never-dropped item 6: a sum of closures held in a `let`
+;; local whose body `return`s somewhere was dropped on no path at all -- not
+;; at the `return`, not on the fall-through.  The drop joins the early-exit
+;; channel as the local is bound (the `return` puts its value in a temp
+;; first) and runs trailing on the fall-through path.  Leak-checked.
+;;
+;;   d-return      -- a `return` from inside a `while`, either exit taken
+;;   d-mut-return  -- the same over a `^mut` local reassigned in the loop
+;;   d-nested      -- an inner let's `return` drops the outer local too
+;;   d-lambda      -- a lambda in the scope `return`s from its own body
+;;   c-return      -- a performing function (the entry boundary's reap)
+(defeffect Ask [] : int)
+(defdata Box (B (fn [int] int)) (E))
+(defn d-return [k : int] : int
+  (let [o (B (fn [x : int] : int (+ x k)))
+        ^mut i 0]
+    (while (< i 4)
+      (if (= i k) (return (match o (B h) (h 3) (E) 0)) 0)
+      (set! i (+ i 1)))
+    (match o (B h) (h 2) (E) 0)))
+(defn d-mut-return [k : int] : int
+  (let [^mut o (B (fn [x : int] : int (+ x k)))
+        ^mut i 0]
+    (while (< i 4)
+      (set! o (B (fn [x : int] : int (* x k))))
+      (if (= i k) (return (match o (B h) (h 3) (E) 0)) 0)
+      (set! i (+ i 1)))
+    (match o (B h) (h 2) (E) 0)))
+(defn d-nested [k : int] : int
+  (let [o (B (fn [x : int] : int (+ x k)))]
+    (let [p (some (fn [x : int] : int (* x k)))]
+      (if (> k 2) (return (+ (match o (B h) (h 1) (E) 0) (match p (Some h) (h 2) (None) 0))) 0)
+      (+ (match o (B h) (h 3) (E) 0) (match p (Some h) (h 4) (None) 0)))))
+(defn d-lambda [k : int] : int
+  (let [o (B (fn [x : int] : int (+ x (* 10 k))))
+        g (fn [y : int] : int (if (> y 5) (return (* y 2)) (+ y 1)))]
+    (if (= k 3) (return (+ (g k) (match o (B h) (h 1) (E) 0))) 0)
+    (+ (g 9) (match o (B h) (h 2) (E) 0))))
+(defn c-return [k : int] : int
+  (let [o (B (fn [x : int] : int (+ x k)))
+        v (perform (Ask))]
+    (if (> k 2) (return (match o (B h) (h v) (E) 0)) 0)
+    (match o (B h) (h 2) (E) 0)))
+(defn c-run [k : int] : int
+  (handle (c-return k) (Ask [] r) (resume r 100)))
+(defn main [] : int
+  (println (d-return 2))       ;; 5
+  (println (d-return 9))       ;; 11
+  (println (d-mut-return 2))   ;; 6
+  (println (d-mut-return 9))   ;; 18
+  (println (d-nested 3))       ;; 4 + 6 = 10
+  (println (d-nested 1))       ;; 4 + 4 = 8
+  (println (d-lambda 3))       ;; 4 + 31 = 35
+  (println (d-lambda 1))       ;; 18 + 12 = 30
+  (println (c-run 5))          ;; 105
+  (println (c-run 1))          ;; 3
+  (let [^mut n 0 ^mut acc 0]
+    (while (< n 60)
+      (set! acc (+ acc (d-return (mod n 6)) (d-mut-return (mod n 5))
+                   (d-nested (mod n 4)) (d-lambda (mod n 4)) (c-run (mod n 5))))
+      (set! n (+ n 1)))
+    (println acc))
+  0)

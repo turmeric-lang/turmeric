@@ -1,0 +1,56 @@
+;; mut-glued-sum-local-set-leaks item 3: a `^mut` local of a sum whose
+;; payload is a boxed struct, in a function that performs an effect.  The
+;; CPS emitter lowers the `let`, so the entry boundary's reap list owns the
+;; init's box and each fresh stored value's box (registered at the store),
+;; and releases them once every resume has run.  Leak-checked.
+(defstruct Pos [x : int y : int])
+(defeffect Ask [] : int)
+
+;; the search loop: the init needs no box, each hit stores a fresh one
+(defn find [k : int] : int
+  (let [^mut out (None)
+        ^mut i   0
+        j        (perform (Ask))]
+    (while (< i 5)
+      (when (= i k) (set! out (Some (Pos i j))))
+      (set! i (+ i 1)))
+    (match out (Some p) (+ (.x p) (.y p)) (None) -1)))
+
+;; a boxed init, a constructor store and an `if` of constructors
+(defn find2 [k : int] : int
+  (let [^mut out (Some (Pos 0 0))
+        j        (perform (Ask))]
+    (set! out (Some (Pos k j)))
+    (set! out (if (> k 2) (Some (Pos (+ k 1) j)) (None)))
+    (match out (Some p) (+ (.x p) (.y p)) (None) -1)))
+
+;; a store of a `match` whose every tail is fresh
+(defn bump [k : int] : int
+  (let [^mut out (Some (Pos k 1))
+        j        (perform (Ask))]
+    (set! out (match out (Some p) (Some (Pos (+ (.x p) j) (.y p))) (None) (None)))
+    (match out (Some p) (* (.x p) (.y p)) (None) -1)))
+
+;; a perform-free inner `let` of a performing function: the direct emitter
+;; lowers that one, and its own frees own the local
+(defn inner [k : int] : int
+  (let [j (perform (Ask))]
+    (+ j (let [^mut out (Some (Pos 1 2))]
+           (set! out (Some (Pos k j)))
+           (set! out (if (> k 1) (Some (Pos (+ k 1) j)) (None)))
+           (match out (Some p) (+ (.x p) (.y p)) (None) -1)))))
+
+(defn run [k : int] : int
+  (handle (+ (+ (find k) (find2 k)) (+ (bump k) (inner k)))
+    (Ask [] r) (resume r 10)))
+
+(defn main [] : int
+  (println (run 1))
+  (println (run 3))
+  (let [^mut n   0
+        ^mut acc 0]
+    (while (< n 30)
+      (set! acc (+ acc (run (mod n 7))))
+      (set! n (+ n 1)))
+    (println acc))
+  0)
