@@ -1,0 +1,1 @@
+a match on an await of a fresh spawn frees the awaited sum's boxed payload

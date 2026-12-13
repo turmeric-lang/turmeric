@@ -3185,6 +3185,10 @@ const struct FnDef *elab_fresh_pin_clone_set(const struct FnDef *clone);
  * per-spec re-resolution of a dictionary dispatch hands in the instance
  * method that actually runs. */
 bool call_returns_fresh_sum_box_as(const Expr *call, const Binding *fb);
+/* await-of-boxed-sum-payload-inner-box-leaks: is `aw` an `(await (async
+ * THUNK))` whose thunk mints the sum it returns, so the awaited value's boxes
+ * have no other holder?  Defined in elab_fns.c. */
+bool await_returns_fresh_sum_box(const Expr *aw);
 
 /* Is this call's callee the function its fn_binding names?  An ordinary call,
  * yes.  A typeclass dispatch (dict_arg set) carries the RESOLVED instance

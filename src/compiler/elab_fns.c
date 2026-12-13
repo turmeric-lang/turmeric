@@ -545,6 +545,64 @@ bool call_returns_fresh_sum_box(const Expr *call) {
     return call_returns_fresh_sum_box_as(call, call->as.call_.fn_binding);
 }
 
+/* await-of-boxed-sum-payload-inner-box-leaks: does this await hand back a sum
+ * value nothing else holds?  Only a spawn written at the await,
+ * `(await (async THUNK))`: the await owns that future
+ * (await-of-fresh-spawn-future-never-freed), so the value it copies out is
+ * the thunk's result, moved through the future's box and no one else's.  It
+ * is fresh exactly when a call of the thunk would be: a lambda whose body
+ * mints the sum, or a function so flagged.  A thunk that returns a sum it
+ * reads from elsewhere (a capture, a global) shares that sum's boxes and is
+ * not fresh; neither is a future the program holds.
+ *
+ * Nor is one whose result type is still open.  A lambda in a generic body,
+ * `(fn [] : (Option A) (Some x))`, is emitted once, erased: its `Some` stores
+ * the captured `x` word, which for `A := Pt` is the box the closure env owns
+ * (and frees), not a copy minted at the monomorph's layout.  The spec's
+ * by-value `(Option Pt)` then shares that box
+ * (generic-spawn-of-tyvar-sum-lambda: a double free). */
+static bool await_type_is_open(const Type *t) {
+    if (!t) return false;
+    switch (t->kind) {
+        case TY_TYVAR: case TY_UNKNOWN: return true;
+        case TY_APP:
+            return await_type_is_open(t->as.app.fn) || await_type_is_open(t->as.app.arg);
+        default: return false;
+    }
+}
+bool await_returns_fresh_sum_box(const Expr *aw) {
+    while (aw && aw->kind == EX_ASCRIBE) aw = aw->as.ascribe_.inner;
+    if (!aw || aw->kind != EX_AWAIT) return false;
+    if (await_type_is_open(&aw->type) || await_type_is_open(&aw->as.await_.payload))
+        return false;
+    const Expr *fx = aw->as.await_.fut_expr;
+    while (fx && fx->kind == EX_ASCRIBE) fx = fx->as.ascribe_.inner;
+    if (!fx || fx->kind != EX_ASYNC) return false;
+    const Expr *f = peel_fn_arg_wraps(fx->as.async_.fn_expr);
+    if (!f) return false;
+    if (f->kind == EX_CLOSURE) {
+        const struct Closure *c = f->as.closure_.closure;
+        return c && c->fn && elab_body_returns_fresh_sum_box(c->fn->body);
+    }
+    if (f->kind == EX_FN) {
+        const FnDef *fd = f->as.fn_.fn;
+        return fd && elab_body_returns_fresh_sum_box(fd->body);
+    }
+    if (f->kind == EX_VAR) {
+        const Binding *ab = f->as.var.binding;
+        /* (a named generic thunk is the same erased body) */
+        if (ab && ab->type.kind == TY_FN &&
+            await_type_is_open(ab->type.as.fn.result_full_type))
+            return false;
+        return ab && (ab->returns_fresh_sum_box ||
+                      (ab->closure_fn_binding &&
+                       ab->closure_fn_binding->returns_fresh_sum_box) ||
+                      (ab->hoist_closure_fn_binding &&
+                       ab->hoist_closure_fn_binding->returns_fresh_sum_box));
+    }
+    return false;
+}
+
 
 bool ptr_param_is_nonretaining(const Expr *body, const Binding *p,
                                bool result_cannot_carry);

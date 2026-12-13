@@ -34,6 +34,12 @@ sentence above does not cover them. If you touch this file, check
 `ls docs/reported/` against it -- an index that silently omits a quarter of the
 directory is worse for triage than no index.
 
+## Found fixing await-of-boxed-sum-payload-inner-box-leaks (filed 2026-12-13)
+
+| Report | Severity | One line |
+| --- | --- | --- |
+| [cps-let-bound-sum-payload-box-leaks](cps-let-bound-sum-payload-box-leaks.md) | low (leak, 16 B per evaluation) | In a CPS-lowered function, a `let` local of a fresh `(Option Pt)`-shaped sum bound after a `perform`, or to an `await`, never frees its payload box: the direct path's scope-end drop has no CPS twin. The same value as a `match` scrutinee is freed. Flag-independent |
+
 ## Found running the leak-check gate with owned-containers forced on, over #1526 (filed 2026-12-13)
 
 | Report | Severity | One line |
@@ -198,7 +204,7 @@ directory is worse for triage than no index.
 
 | Report | Severity | One line |
 | --- | --- | --- |
-| [await-of-boxed-sum-payload-inner-box-leaks](await-of-boxed-sum-payload-inner-box-leaks.md) | low (leak, 16-40 B per await) | `(match (await (async (fn [] : (Option Pt) ...))) (Some p) ...)`: a sum whose payload is a wide record keeps it in a box, and a `match` frees that box only when its scrutinee is a fresh CALL (`emit_call_returns_fresh_sum_box`), never an await. The values are right; these shapes did not compile before the fix above |
+| ~~[await-of-boxed-sum-payload-inner-box-leaks](../archive/await-of-boxed-sum-payload-inner-box-leaks.md)~~ | low (leak, 16-40 B per await) | **RESOLVED 2026-12-13** (archived): `(match (await (async (fn [] : (Option Pt) ...))) (Some p) ...)` leaked the box a wide record payload rides in, because a match freed it only for a fresh CALL scrutinee. An await of a spawn written at it whose thunk mints the sum is fresh now (`await_returns_fresh_sum_box`), on the CPS path (reaped once) and the direct one. Pinned by `await-boxed-sum-payload-freed`. The let-bound form is filed below as `cps-let-bound-sum-payload-box-leaks` |
 
 ## Found executing three reports (filed 2026-11-29)
 

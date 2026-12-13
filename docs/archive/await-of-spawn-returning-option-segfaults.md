@@ -131,7 +131,7 @@ the branches merged; its fixture, `async-await-aggregate-payload` (an
 same shapes against this implementation.
 
 Filed on the way:
-[await-of-boxed-sum-payload-inner-box-leaks](../reported/await-of-boxed-sum-payload-inner-box-leaks.md)
+[await-of-boxed-sum-payload-inner-box-leaks](../archive/await-of-boxed-sum-payload-inner-box-leaks.md)
 (an `(Option Pt)` payload's inner box has no owner when the scrutinee is an
 await),
 [catch-unwind-match-on-fallible-call-escapes-the-catch](../reported/catch-unwind-match-on-fallible-call-escapes-the-catch.md)

@@ -10070,16 +10070,27 @@ static const Expr *match_owned_scrutinee(const EmitCtx *ctx, const Expr *m) {
 static bool match_scrut_owns_vsp_box(EmitCtx *ctx, const Expr *m, Type scrut_ty) {
     const Expr *s = match_owned_scrutinee(ctx, m);
     while (s && s->kind == EX_ASCRIBE) s = s->as.ascribe_.inner;
-    if (!s || s->kind != EX_CALL) return false;
-    if (emit_call_drop_after_stamped(ctx, s)) return false;
-    /* A producer the CPS backend lowers registers the box with the reap list
-     * once (fresh_scrut_reap), so one that performs AFTER minting it -- and so
-     * may hand the same box out once per resume -- is owned here too. */
-    bool reap_once = ctx->match_tail && ctx->match_tail->node == m &&
-                     ctx->match_tail->fresh_scrut && ctx->match_tail->fresh_scrut_reap;
-    if (!emit_init_owns_fresh_sum(ctx, s) &&
-        !(reap_once && call_returns_fresh_sum_box_reaped(s)))
-        return false;
+    if (!s) return false;
+    if (s->kind == EX_AWAIT) {
+        /* await-of-boxed-sum-payload-inner-box-leaks: `(match (await (async
+         * THUNK)) ...)` -- the await owns its future and copies the sum out
+         * of it, so when the thunk mints that sum the match is its only
+         * holder, as for a fresh call.  (On the CPS path the box is reaped,
+         * once: fresh_scrut_reap is set for every await.) */
+        if (!await_returns_fresh_sum_box(s)) return false;
+    } else {
+        if (s->kind != EX_CALL) return false;
+        if (emit_call_drop_after_stamped(ctx, s)) return false;
+        /* A producer the CPS backend lowers registers the box with the reap
+         * list once (fresh_scrut_reap), so one that performs AFTER minting it
+         * -- and so may hand the same box out once per resume -- is owned
+         * here too. */
+        bool reap_once = ctx->match_tail && ctx->match_tail->node == m &&
+                         ctx->match_tail->fresh_scrut && ctx->match_tail->fresh_scrut_reap;
+        if (!emit_init_owns_fresh_sum(ctx, s) &&
+            !(reap_once && call_returns_fresh_sum_box_reaped(s)))
+            return false;
+    }
     if (!adt_app_has_boxed_struct_payload(ctx, scrut_ty)) return false;
     for (uint32_t i = 0; i < m->as.match_.n_arms; i++)
         if (m->as.match_.arms[i].pattern.is_var) return false;

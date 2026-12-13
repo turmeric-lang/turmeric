@@ -5812,7 +5812,14 @@ static CTerm *build_direct_match_term(CpsB *b, Expr *e, CKont kont) {
     /* A delegated call runs once per match, so its box is freed like the
      * direct path's; one the CPS backend lowers can be delivered twice by a
      * multi-shot resume, so its box is reaped, once. */
-    t->as.match.fresh_scrut = (bind_scrut && ps && ps->kind == EX_CALL) ? scrut : NULL;
+    /* (await-of-boxed-sum-payload-inner-box-leaks: so is an await of a spawn
+     * written at it whose thunk mints the sum -- its value is delivered to
+     * the continuation once, and its box is reaped, once, the same way) */
+    t->as.match.fresh_scrut =
+        (bind_scrut && ps &&
+         (ps->kind == EX_CALL ||
+          (ps->kind == EX_AWAIT && await_returns_fresh_sum_box(ps))))
+            ? scrut : NULL;
     t->as.match.fresh_scrut_reap = t->as.match.fresh_scrut && !safe_to_delegate(b, scrut);
     uint32_t n = e->as.match_.n_arms;
     t->as.match.n_arms = n;
