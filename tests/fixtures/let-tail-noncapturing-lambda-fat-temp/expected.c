@@ -11715,6 +11715,7 @@ int main(int argc, char **argv) {
             int64_t __ps_222 = ((*( tur_thunk_int64_t_int64_t_t *)((void *)(intptr_t)(_un_uncall_unhead_un29_30)))((void *)(intptr_t)(_un_uncall_unhead_un29_30), INT64_C(7)));
             if (tur_panicking) { tur_panic_root_exit(); }
             __t220 = __ps_222;
+            TUR_CLOSURE_DROP(_un_uncall_unhead_un29_30);
         }
         printf("%lld\n", (long long)(__t220));
         int64_t __t223;
@@ -11738,6 +11739,7 @@ int main(int argc, char **argv) {
             int64_t __ps_228 = ((*( tur_thunk_int64_t_int64_t_t *)((void *)(intptr_t)(_un_uncall_unhead_un33_34)))((void *)(intptr_t)(_un_uncall_unhead_un33_34), INT64_C(7)));
             if (tur_panicking) { tur_panic_root_exit(); }
             __t226 = __ps_228;
+            TUR_CLOSURE_DROP(_un_uncall_unhead_un33_34);
         }
         printf("%lld\n", (long long)(__t226));
         int64_t __t229;

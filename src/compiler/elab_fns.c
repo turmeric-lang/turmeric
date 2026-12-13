@@ -9845,13 +9845,22 @@ static bool fn_join_fresh_leaves(const Expr *x, Binding **params, uint32_t n_par
 }
 
 static bool fn_join_returns_fresh_box(const Expr *body, Binding **params,
-                                      uint32_t n_params, uint32_t *pmask) {
+                                      uint32_t n_params, uint32_t *pmask,
+                                      bool tail_normalized) {
     *pmask = 0;
     const Expr *x = body;
     while (x && x->kind == EX_ASCRIBE) x = x->as.ascribe_.inner;
-    if (!x || x->type.kind != TY_FN || !x->type.as.fn.boxed) {
-        /* stage 2 boxes a declared fn result without re-typing a bare leaf */
-        if (!x || (x->kind != EX_POLY_TO_FAT && x->kind != EX_FN_TO_FAT))
+    /* stage 2 boxes a declared fn result without re-typing a bare leaf, nor
+     * the `let` / `do` / `if` / `match` it reaches the leaf through
+     * (returned-captureless-lambda-shim-leaks-through-let-or-do): `(do 1
+     * (fn [c : int] : int (+ c 200)))` returned a fresh shim box per call
+     * that no caller freed, its thin-typed `do` reading as "not a box".  When
+     * stage 2 normalized this body (`tail_normalized`) every tail leaf is a
+     * box whatever its wrappers say; fn_join_fresh_leaves below still vouches
+     * that each one is fresh. */
+    if (!x) return false;
+    if (!tail_normalized && (x->type.kind != TY_FN || !x->type.as.fn.boxed)) {
+        if (x->kind != EX_POLY_TO_FAT && x->kind != EX_FN_TO_FAT)
             return false;
     }
     if (expr_subtree_has_inline_c(body)) return false;
@@ -15690,6 +15699,9 @@ Expr *elab_defn(Elab *e, const Form *call) {
         }
     }
 
+    /* returned-captureless-lambda-shim-leaks-through-let-or-do: did stage 2
+     * below normalize the body's tail leaves (fn_join_returns_fresh_box)? */
+    bool tail_normalized = false;
     /* fn-value-fat-normalization stage 2: a defn whose declared result is a
      * concrete effect-free fn type returns a fat handle, ALWAYS -- tail
      * leaves are normalized (thin shimmed, carrier param boxed via
@@ -15716,6 +15728,7 @@ Expr *elab_defn(Elab *e, const Form *call) {
             elab_normalize_fn_tail_leaves(e, &body, rft, NULL);
             (void)fn_ret_leaf_walk(e, body, 2, rft);
             rft->as.fn.boxed = true;
+            tail_normalized = true;
         }
     }
 
@@ -15728,7 +15741,7 @@ Expr *elab_defn(Elab *e, const Form *call) {
      * boxes of a declared fn result. */
     if (b && body && !b->returns_fresh_closure) {
         uint32_t _jmask = 0;
-        if (fn_join_returns_fresh_box(body, params, n_params, &_jmask)) {
+        if (fn_join_returns_fresh_box(body, params, n_params, &_jmask, tail_normalized)) {
             b->returns_fresh_closure = true;
             b->fresh_closure_captured_params = _jmask;
         }
