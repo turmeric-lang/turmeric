@@ -75,6 +75,11 @@ void emit_set_stmt(EmitCtx *ctx, Buf *body, const Expr *e) {
         bn = deref;
     }
 
+    if (emit_scp_set_reap_store(ctx, body, bn, v, e)) {
+        free(bn); free(v);
+        return;
+    }
+
     /* mut-glued-sum-local-set-leaks: a `^mut` local of a sum whose payload
      * is a boxed struct, every store of it fresh (emit_let_value registered
      * it): free the box it holds once the new value is in a temp -- the

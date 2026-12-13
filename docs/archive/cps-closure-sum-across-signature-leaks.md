@@ -1,10 +1,13 @@
 # A sum of closures in a performing function leaks its closure when it crosses a signature or is captured, reassigned or aliased
 
-> Status: narrowed 2026-12-13. The three signature shapes the repro names
-> (`run1`, `run2`, `run3`) are fixed: see "Fixed: crossing a signature"
-> below. Open: the three shapes inside one performing function -- a lambda
-> that captures the sum, a `^mut` local reassigned after the perform, and an
-> alias.
+> Status: **resolved 2026-12-13** (archived). The three signature shapes
+> the repro names (`run1`, `run2`, `run3`) are fixed: see "Fixed: crossing a
+> signature". The three shapes inside one function -- a lambda that
+> captures the sum, a `^mut` local reassigned, and an alias -- are fixed on
+> both paths: see "Fixed: captured, reassigned, aliased". Fixing the `^mut`
+> shape closed a use-after-free on the direct path. What is left moved to
+> [sum-closure-payload-never-dropped](../reported/sum-closure-payload-never-dropped.md)
+> (items 6 and 7).
 
 **Severity: low (leak, 24-32 B per call).** Never a use-after-free: nothing
 frees the closure, so every copy stays valid.
@@ -52,8 +55,8 @@ call into the join binding the scrutinee, and its cps->direct arm reaps the
 closure (`emit_tailcall_sum_closure_reap`, fixture
 `cps-direct-callee-sum-of-closures-freed`).
 
-Three more shapes inside one performing function leak one closure a call, the
-same for `Box` and for `Option`:
+Three more shapes inside one performing function leaked one closure a call,
+the same for `Box` and for `Option` (fixed 2026-12-13, below):
 
 - **A lambda that captures the sum.**
   `(let [o (B ..) g (fn [y : int] : int (match o (B h) (h y) (E) 0)) j (perform (Ask))] (g j))`
@@ -62,7 +65,60 @@ same for `Box` and for `Option`:
   `(set! o (B ..))` leaks the replaced closure (32 B).
 - **An alias.** `(let [.. o (B ..) p o] (match p ..))` leaks 32 B.
 
-On the direct path each of these has an owner too.
+The report said that each of these has an owner on the direct path. It
+did not: all three leaked there too, and the `^mut` shape was worse there.
+
+## Fixed: captured, reassigned, aliased (2026-12-13)
+
+All three are dropped on both paths: at scope exit on the direct path, and
+through the entry boundary's reap list in a performing function, under a
+one-shot or a multi-shot resume. The question is still
+`let_binding_sum_closure_freeable` (`src/compiler/emit_expr.c`), asked as
+before for the CPS reap.
+
+- **An alias**, `(let [o (B ..) p o] (match p ..))`. When neither name is
+  reassigned, both always name one value. Every later use of `p` is asked the
+  question `o`'s uses are, in a sibling binding or a nested `let`
+  (`scp_alias_binding_confined`). `p`'s var init is no fresh sum, so `p` drops
+  nothing, and `o`'s drop stays the one owner.
+- **A lambda that captures the sum** and that the `let` only calls,
+  `(let [o (B ..) g (fn [y] (match o (B h) (h y) (E) 0))] (g 1))`. The body
+  must keep nothing of the sum (the same payload walk), and the lambda must
+  be only called (`let_lambda_only_called`, `src/compiler/emit_core.c`).
+  Its env holds a copy of the sum, and the env's glue frees only its box, so
+  `o`'s drop is still the one release. On the direct path the lambda must
+  not suspend. In reap mode a `perform` in its scope is no escape
+  (`esc_perform_ok_swap`), as for the vsp twin.
+- **A `^mut` local** (`scp_mut_stores_ok`). Every `set!` of it must store a
+  value that owns fresh closures, the way the init does
+  (`scp_value_owns_fresh`: a constructor over a closure literal, a fresh
+  call, or an `if` / `match` / `do` of them). Each such store on the direct
+  path frees the closure it replaces, once the new value is in a temp
+  (`emit_set_stmt`, through the value-struct store registry, kind 1). In a
+  performing function the replaced closure is already on the reap list, so
+  the store registers the new one (kind 2, `emit_scp_set_reap_store`). cps_ir
+  hoists a stored value that needs a temp (`set_value_hoisted`), so the
+  rewritten `set!` now records the original value (`set_.hoisted_from`) for
+  that question. A store frees what it replaces, so the old closure must be
+  dead there. The local is refused when a store sits in the arm of a `match`
+  on it whose closure binder the arm names (a binder it never names holds
+  nothing anyone reads), or when a `let` binds a projection of it
+  (`(unwrap o)`) and it is stored at all.
+
+**Use-after-free found and fixed on the way.** Before this change, the direct
+path's drop admitted a `^mut` local without looking at its stores. In
+`(defn f [k : int ^borrow q : Box] (let [^mut o (B (fn ..))] (set! o q) (match
+o ..)))`, the scope drop then freed the caller's closure. Under ASan that is a
+heap-use-after-free on the caller's next use of `q`; without a sanitizer the
+program aborts. The stores rule above now refuses that local (it leaks its
+own closure instead: item 7 of the open report).
+
+Pinned by `sum-closure-local-alias-capture-mut-freed` (leak-checked: each
+shape on both paths, 50 direct turns, one-shot and multi-shot resumes) and
+`sum-closure-local-alias-capture-mut-kept` (values: the must-keep shapes,
+each after the heap is reused, the `^borrow` store among them).
+`sum-closure-payload-kept`'s `aliased` is dropped now; it stays there as a
+value check.
 
 ## Fixed: crossing a signature (2026-12-13)
 

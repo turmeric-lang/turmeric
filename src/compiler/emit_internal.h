@@ -1371,6 +1371,11 @@ bool vsp_mut_box_binding_escapes(const Expr *e, const Binding *b, const Expr *ig
 bool emit_vsp_set_frees(const Binding *b, Type *out_t);
 void emit_vsp_set_free_payload(EmitCtx *ctx, Buf *body, const char *name, Type t,
                                const Binding *b);
+/* cps-closure-sum-across-signature-leaks (`^mut`, CPS): a store into a sum
+ * local whose closures the reap list owns registers a fresh value's too. */
+void emit_scp_set_register_reap(const Binding *b);
+bool emit_scp_set_reap_store(EmitCtx *ctx, Buf *body, const char *bn, const char *v,
+                             const Expr *set);
 uint32_t emit_vsp_set_mark(void);
 void emit_vsp_set_pop(uint32_t mark);
 /* RM1: the read-only Option/Result accessor family -- shared between the

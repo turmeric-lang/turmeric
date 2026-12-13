@@ -9595,6 +9595,8 @@ static void emit_sum_let_closure_reap(CE *ce, const Expr *let, uint32_t i,
     emit_let_vsp_box_reap(ce, let, i, bct, bn);
     if (!emit_let_binding_sum_closure_freeable(ce->ctx, let, i)) return;
     emit_sum_closure_payload_reap(ce->ctx, ce->out, bn, let->as.let_.bindings[i].binding->type);
+    /* (a `^mut` local: its fresh stores register theirs too -- emit_set_stmt) */
+    emit_scp_set_register_reap(let->as.let_.bindings[i].binding);
 }
 static void emit_letcall_sum_closure_reap(CE *ce, const CTerm *t, const char *bn) {
     emit_sum_let_closure_reap(ce, t->as.letcall.sum_let, t->as.letcall.sum_let_idx,
@@ -16968,7 +16970,16 @@ static bool r2_unthreaded_visit(const Expr *c, void *ud) {
 }
 
 static bool emit_cps_ir_try_fn_impl(EmitCtx *ctx, Buf *file, const Expr *e);
+static bool emit_cps_ir_try_fn_body(EmitCtx *ctx, Buf *file, const Expr *e);
+/* (the stores of a `^mut` local registered while the function -- its lifted
+ * joins included -- renders are this function's alone) */
 bool emit_cps_ir_try_fn(EmitCtx *ctx, Buf *file, const Expr *e) {
+    uint32_t vsp_set_mark = emit_vsp_set_mark();
+    bool r = emit_cps_ir_try_fn_body(ctx, file, e);
+    emit_vsp_set_pop(vsp_set_mark);
+    return r;
+}
+static bool emit_cps_ir_try_fn_body(EmitCtx *ctx, Buf *file, const Expr *e) {
     /* Mark the DK body for the direct emitter it delegates to: a value it
      * puts on the C stack (a stack fat box) may be read by a continuation
      * that runs after this frame has returned. */

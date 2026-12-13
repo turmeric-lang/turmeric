@@ -5590,6 +5590,16 @@ static bool bc_lambda_confined_in_let(const Expr *let, uint32_t j, int depth) {
     return !closure_binding_escapes(let->as.let_.body, lb);
 }
 
+/* cps-closure-sum-across-signature-leaks (capture): the lambda the `let`
+ * binds at `j` is only ever called in the let (bc_lambda_confined_in_let),
+ * for a caller that has asked about its captures itself. */
+bool let_lambda_only_called(const Expr *let, uint32_t j) {
+    if (!let || let->kind != EX_LET || j >= let->as.let_.n) return false;
+    const Binding *lb = let->as.let_.bindings[j].binding;
+    if (!lb || lb->is_mut || lb->is_mut_cell || lb->is_global) return false;
+    return bc_lambda_confined_in_let(let, j, 0);
+}
+
 /* ...the question localowned_capturing_closure_confined asks of the lambda
  * the `let` binds at `j`, with its later uses followed through such
  * captures. */

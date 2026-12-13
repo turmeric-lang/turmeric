@@ -5217,6 +5217,8 @@ static bool scp_type_holds_no_closure(Type t, int depth) {
     return true;
 }
 
+static bool scp_alias_binding_confined(const Expr *let, uint32_t j, const Binding *b);
+static bool scp_capturing_lambda_confined(const Expr *let, uint32_t j, const Binding *b);
 static bool sum_closure_payload_escapes(const Expr *x, const Binding *b, int depth) {
     if (!x) return false;
     if (depth > 256) return true;
@@ -5337,6 +5339,12 @@ static bool sum_closure_payload_escapes(const Expr *x, const Binding *b, int dep
                     if (scp_binding_escapes(x->as.let_.body, lb)) return true;
                     continue;
                 }
+                /* `(let [p o] ..)` / a lambda capturing `o`, asked as a
+                 * sibling binding is (sum_closure_local_confined) */
+                if (x->kind == EX_LET && lb &&
+                    (scp_alias_binding_confined(x, i, b) ||
+                     scp_capturing_lambda_confined(x, i, b)))
+                    continue;
                 if (sum_closure_payload_escapes(init, b, depth + 1)) return true;
             }
             return sum_closure_payload_escapes(x->as.let_.body, b, depth + 1);
@@ -6004,6 +6012,139 @@ static bool vsp_bcs_ok(EmitCtx *ctx, Type t) {
     return any;
 }
 
+/* cps-closure-sum-across-signature-leaks (`^mut`): a value a `set!` stores
+ * into the local owns its closures as a fresh init does -- a constructor over
+ * a closure literal the drop may free, a wrapper of one, or a call (or an
+ * `if` / `match` / `do` / `let`) whose every tail builds one
+ * (sum_tail_builds_fresh_closure). */
+static bool scp_value_owns_fresh(const Expr *v) {
+    while (v && v->kind == EX_ASCRIBE) v = v->as.ascribe_.inner;
+    if (!v) return false;
+    if (call_wraps_sole_arg_in_ctor(v)) {
+        if (call_repacks_sole_arg(v)) return true;
+        const Expr *a = peel_sum_payload_arg(v->as.call_.args[0]);
+        if (a && scp_type_holds_no_closure(a->type, 0) &&
+            scp_type_holds_no_closure(v->as.call_.args[0]->type, 0))
+            return true;
+        return sum_payload_arg_freeable(a) || sum_payload_fn_box(v->as.call_.args[0]);
+    }
+    return sum_tail_builds_fresh_closure(v, 0);
+}
+/* Does `e` name `b` -- as a variable, as the callee of a call through it
+ * (`(h 1)` keeps `h` in call_.fn_binding, not in a child), or as a capture?
+ * Inline C may spell any local, so it counts as naming everything. */
+typedef struct { const Binding *b; bool hit; } ScpNamesUd;
+static bool scp_names_visit(const Expr *c, void *ud);
+static bool scp_names(const Expr *e, const Binding *b) {
+    if (!e) return false;
+    switch (e->kind) {
+        case EX_VAR: return e->as.var.binding == b;
+        case EX_INLINE_C: return true;
+        case EX_FN: case EX_FN_DEF: return false;
+        case EX_CLOSURE: {
+            const struct Closure *c = e->as.closure_.closure;
+            if (!c) return true;
+            for (uint32_t k = 0; k < c->n_captures; k++) if (c->captures[k] == b) return true;
+            return false;
+        }
+        case EX_CALL:
+            if (e->as.call_.fn_binding == b) return true;
+            break;
+        default: break;
+    }
+    ScpNamesUd u = { b, false };
+    (void)cps_visit_children(e, scp_names_visit, &u);
+    return u.hit;
+}
+static bool scp_names_visit(const Expr *c, void *ud) {
+    ScpNamesUd *u = (ScpNamesUd *)ud;
+    if (!u->hit) u->hit = scp_names(c, u->b);
+    return u->hit;
+}
+/* The stores of a `^mut` sum local `b`: every `set!` of it stores a fresh
+ * value (scp_value_owns_fresh), so the scope drop frees only closures the
+ * local built -- before this, `(set! o q)` of a `^borrow` parameter had the
+ * drop free the caller's closure, a use-after-free.  Each store also frees
+ * the closure it replaces (emit_set_stmt), so nothing that still holds the
+ * old one may be live there: a `set!` inside the arm of a `match` on `b`
+ * whose closure binder the arm names is refused, and so is any `let`
+ * binding of a projection of `b` (`(unwrap o)`) when `b` is stored at all.
+ * A store in a lambda or a `defer` runs at a time the scope does not order
+ * against its drop: refused. */
+typedef struct { const Binding *b; uint32_t n_sets; bool proj; bool bad; } ScpMutUd;
+static void scp_mut_walk(const Expr *x, ScpMutUd *u, bool under, int depth);
+typedef struct { ScpMutUd *u; bool under; int depth; } ScpMutVisit;
+static bool scp_mut_visit(const Expr *c, void *ud) {
+    ScpMutVisit *v = (ScpMutVisit *)ud;
+    scp_mut_walk(c, v->u, v->under, v->depth);
+    return v->u->bad;
+}
+static void scp_mut_walk(const Expr *x, ScpMutUd *u, bool under, int depth) {
+    if (!x || u->bad) return;
+    if (depth > 256) { u->bad = true; return; }
+    switch (x->kind) {
+        case EX_SET:
+            if (x->as.set_.target == u->b) {
+                u->n_sets++;
+                if (under || !scp_value_owns_fresh(x->as.set_.value)) { u->bad = true; return; }
+            }
+            scp_mut_walk(x->as.set_.value, u, under, depth + 1);
+            return;
+        case EX_MATCH: {
+            const Expr *s = x->as.match_.scrutinee;
+            while (s && s->kind == EX_ASCRIBE) s = s->as.ascribe_.inner;
+            bool on_b = s && s->kind == EX_VAR && s->as.var.binding == u->b;
+            scp_mut_walk(x->as.match_.scrutinee, u, under, depth + 1);
+            for (uint32_t a = 0; a < x->as.match_.n_arms && !u->bad; a++) {
+                const MatchArm *arm = &x->as.match_.arms[a];
+                /* (a binder the arm never names holds nothing anyone reads) */
+                bool holds = under;
+                if (on_b) {
+                    const Binding *vb = arm->pattern.is_var ? arm->pattern.var_binding : NULL;
+                    if (arm->pattern.is_var &&
+                        (!vb || scp_names(arm->body, vb) || scp_names(arm->guard, vb)))
+                        holds = true;
+                    for (uint32_t k = 0; k < arm->pattern.n_bindings; k++) {
+                        const Binding *pb = arm->pattern.bindings[k];
+                        if (pb && !scp_type_holds_no_closure(pb->type, 0) &&
+                            (scp_names(arm->body, pb) || scp_names(arm->guard, pb)))
+                            holds = true;
+                    }
+                }
+                scp_mut_walk(arm->guard, u, holds, depth + 1);
+                scp_mut_walk(arm->body, u, holds, depth + 1);
+            }
+            return;
+        }
+        case EX_LET:
+        case EX_LETREC:
+            for (uint32_t k = 0; k < x->as.let_.n; k++)
+                if (projector_call_on(x->as.let_.bindings[k].init, u->b) >= 0) u->proj = true;
+            break;
+        case EX_CLOSURE:
+            if (x->as.closure_.closure && x->as.closure_.closure->fn)
+                scp_mut_walk(x->as.closure_.closure->fn->body, u, true, depth + 1);
+            return;
+        case EX_DEFER:
+            scp_mut_walk(x->as.defer_.body, u, true, depth + 1);
+            return;
+        default:
+            break;
+    }
+    ScpMutVisit v = { u, under, depth + 1 };
+    (void)cps_visit_children(x, scp_mut_visit, &v);
+}
+static bool scp_mut_stores_ok(const Expr *e, uint32_t i, const Binding *b) {
+    ScpMutUd u = { b, 0, false, false };
+    for (uint32_t j = 0; j < e->as.let_.n && !u.bad; j++) {
+        if (j == i) continue;
+        if (j > i && projector_call_on(e->as.let_.bindings[j].init, b) >= 0) u.proj = true;
+        scp_mut_walk(e->as.let_.bindings[j].init, &u, false, 0);
+    }
+    scp_mut_walk(e->as.let_.body, &u, false, 0);
+    return !u.bad && !(u.n_sets && u.proj);
+}
+
 static bool let_binding_sum_closure_freeable(EmitCtx *ctx, const Expr *e,
                                              uint32_t i, const LetBindDecl *d) {
     const Binding *b = e->as.let_.bindings[i].binding;
@@ -6041,6 +6182,12 @@ static bool let_binding_sum_closure_freeable(EmitCtx *ctx, const Expr *e,
             !sum_payload_fn_box(init->as.call_.args[0]))
             return false;
     }
+    /* (the entry-boundary reap registers the init's closure where it is
+     * bound, whatever a later store puts in the local: no store frees) */
+    if (b->is_mut && !g_scp_reap_mode &&
+        (b->is_global || b->is_mut_cell || emit_binding_is_byref_cell(b) ||
+         !scp_mut_stores_ok(e, i, b)))
+        return false;
     return sum_closure_local_confined(e, i, b);
 }
 
@@ -6086,6 +6233,52 @@ static bool sum_payload_arg_freeable(const Expr *a) {
     return true;
 }
 
+/* cps-closure-sum-across-signature-leaks (alias): binding `j` of `let`,
+ * `p o`, is another name for the sum local `b` -- neither reassigned, so the
+ * two always name the same value.  Every later use of `p` is asked the
+ * question `b`'s own uses are, and the local's drop stays the one owner (a
+ * var init is no fresh sum: `p` drops nothing). */
+static bool scp_alias_binding_confined(const Expr *let, uint32_t j, const Binding *b) {
+    const Binding *lj = let->as.let_.bindings[j].binding;
+    const Expr *ij = let->as.let_.bindings[j].init;
+    while (ij && ij->kind == EX_ASCRIBE) ij = ij->as.ascribe_.inner;
+    if (!ij || ij->kind != EX_VAR || ij->as.var.binding != b || !lj || b->is_mut ||
+        lj->is_mut || lj->is_mut_cell || lj->is_global)
+        return false;
+    for (uint32_t k = j + 1; k < let->as.let_.n; k++)
+        if (sum_closure_payload_escapes(let->as.let_.bindings[k].init, lj, 0)) return false;
+    return !sum_closure_payload_escapes(let->as.let_.body, lj, 0);
+}
+/* ...(capture): binding `j` is a lambda capturing `b` whose body keeps
+ * nothing of it -- `(fn [y] (match o (B h) (h y) (E) 0))` -- and which is
+ * itself only called in the let (let_lambda_only_called, emit_core.c).  Its
+ * env holds a copy of the sum, and the env's glue releases none of the
+ * sum's closures, so the local's drop stays their one owner.  On the direct
+ * path the lambda must not suspend: a continuation resumed after the scope
+ * would call the freed closure.  The entry-boundary reap waits for every
+ * resume. */
+bool let_lambda_only_called(const Expr *let, uint32_t j);   /* emit_core.c */
+static bool scp_capturing_lambda_confined(const Expr *let, uint32_t j, const Binding *b) {
+    const Expr *ij = let->as.let_.bindings[j].init;
+    while (ij && ij->kind == EX_ASCRIBE) ij = ij->as.ascribe_.inner;
+    if (!ij || ij->kind != EX_CLOSURE || b->is_mut) return false;
+    const struct Closure *c = ij->as.closure_.closure;
+    if (!c || !c->fn || !c->fn->body || c->is_shift_receiver || c->is_effect_payload)
+        return false;
+    bool caps = false;
+    for (uint32_t k = 0; k < c->n_captures; k++)
+        if (c->captures[k] == b) caps = true;
+    if (!caps || expr_subtree_has_inline_c(c->fn->body)) return false;
+    if (!g_scp_reap_mode && !fndef_cannot_suspend(c->fn)) return false;
+    if (sum_closure_payload_escapes(c->fn->body, b, 0)) return false;
+    /* (the reap waits for every resume, so a `perform` in the lambda's scope
+     * is no escape of it either -- as vsp_let_init_escapes asks) */
+    bool sv = g_scp_reap_mode ? esc_perform_ok_swap(true) : false;
+    bool ok = let_lambda_only_called(let, j);
+    if (g_scp_reap_mode) esc_perform_ok_swap(sv);
+    return ok;
+}
+
 /* ...and every use of the local, `b` bound by binding `i` of `e`, keeps
  * nothing of it. */
 static bool sum_closure_local_confined(const Expr *e, uint32_t i, const Binding *b) {
@@ -6105,6 +6298,8 @@ static bool sum_closure_local_confined(const Expr *e, uint32_t i, const Binding 
             if (scp_binding_escapes(e->as.let_.body, lj)) return false;
             continue;
         }
+        if (j > i && lj && scp_alias_binding_confined(e, j, b)) continue;
+        if (j > i && lj && scp_capturing_lambda_confined(e, j, b)) continue;
         if (sum_closure_payload_escapes(ij, b, 0)) return false;
     }
     return true;
@@ -6949,17 +7144,61 @@ static bool let_binding_vsp_mut_set_freeable(EmitCtx *ctx, const Expr *e,
 static const Binding *g_vsp_set_b[VSP_SET_MAX];
 static Type g_vsp_set_t[VSP_SET_MAX];
 static bool g_vsp_set_glue[VSP_SET_MAX];
+/* cps-closure-sum-across-signature-leaks (`^mut`): the entry is a sum of
+ * closures (let_binding_sum_closure_freeable admitted it, every store fresh)
+ * and a store frees the closure it replaces with the scope drop's walk. */
+static uint8_t g_vsp_set_scp[VSP_SET_MAX];   /* 0 vsp, 1 scp drop, 2 scp reap */
 static uint32_t g_n_vsp_set = 0;
-bool emit_vsp_set_frees(const Binding *b, Type *out_t) {
+static int vsp_set_find(const Binding *b) {
     for (uint32_t k = g_n_vsp_set; k-- > 0; )
-        if (g_vsp_set_b[k] == b) { if (out_t) *out_t = g_vsp_set_t[k]; return true; }
-    return false;
+        if (g_vsp_set_b[k] == b) return (int)k;
+    return -1;
+}
+bool emit_vsp_set_frees(const Binding *b, Type *out_t) {
+    int k = vsp_set_find(b);
+    if (k < 0 || g_vsp_set_scp[k] == 2) return false;
+    if (out_t) *out_t = g_vsp_set_t[k];
+    return true;
+}
+/* ...(the CPS half): a `^mut` sum-of-closures local whose init's closure the
+ * entry boundary's reap list owns (emit_let_binding_sum_closure_freeable).
+ * A store of a fresh value (scp_value_owns_fresh) hands the local closures
+ * nothing else holds: register them with the same reap once the value is
+ * stored.  The replaced value's are already registered; nothing is freed
+ * before every resume has run.  Any other store is plain.  Returns whether it
+ * wrote the store. */
+void emit_scp_set_register_reap(const Binding *b) {
+    if (!b || !b->is_mut || g_n_vsp_set >= VSP_SET_MAX || vsp_set_find(b) >= 0) return;
+    g_vsp_set_b[g_n_vsp_set] = b;
+    g_vsp_set_t[g_n_vsp_set] = b->type;
+    g_vsp_set_glue[g_n_vsp_set] = false;
+    g_vsp_set_scp[g_n_vsp_set] = 2;
+    g_n_vsp_set++;
+}
+bool emit_scp_set_reap_store(EmitCtx *ctx, Buf *body, const char *bn, const char *v,
+                             const Expr *set) {
+    int k = set ? vsp_set_find(set->as.set_.target) : -1;
+    const Expr *sv = set ? (set->as.set_.hoisted_from ? set->as.set_.hoisted_from
+                                                       : set->as.set_.value) : NULL;
+    if (k < 0 || g_vsp_set_scp[k] != 2 || !scp_value_owns_fresh(sv))
+        return false;
+    Type t = g_vsp_set_t[k];
+    const char *tcn = type_c_name(emit_resolve_type(ctx, t));
+    char *tmp = fresh_tmp(ctx);
+    indent_buf(body, ctx->indent);
+    buf_printf(body, "%s %s = %s;\n", tcn, tmp, v);
+    indent_buf(body, ctx->indent);
+    buf_printf(body, "%s = %s;\n", bn, tmp);
+    emit_sum_closure_payload_reap(ctx, body, bn, t);
+    free(tmp);
+    return true;
 }
 void emit_vsp_set_free_payload(EmitCtx *ctx, Buf *body, const char *name, Type t,
                                const Binding *b) {
-    bool glue = false;
-    for (uint32_t k = g_n_vsp_set; k-- > 0; )
-        if (g_vsp_set_b[k] == b) { glue = g_vsp_set_glue[k]; break; }
+    bool glue = false, scp = false;
+    int k = vsp_set_find(b);
+    if (k >= 0) { glue = g_vsp_set_glue[k]; scp = g_vsp_set_scp[k] == 1; }
+    if (scp) { scp_drop_emit(ctx, body, name, t); return; }
     g_vsp_free_glue = glue;
     emit_boxed_struct_payload_free(ctx, body, name, t);
     g_vsp_free_glue = false;
@@ -6975,6 +7214,18 @@ void let_binding_register_vsp_handout(EmitCtx *ctx, const Expr *e, uint32_t i,
     g_vsp_set_b[g_n_vsp_set] = b;
     g_vsp_set_t[g_n_vsp_set] = b->type;
     g_vsp_set_glue[g_n_vsp_set] = let_binding_vsp_mut_glue(ctx, e, i, d, 2);
+    g_vsp_set_scp[g_n_vsp_set] = 0;
+    g_n_vsp_set++;
+}
+/* ...and a `^mut` sum-of-closures local the scope drops (both let emitters,
+ * once they know let_binding_sum_closure_freeable admitted it). */
+static void let_binding_register_scp_set(const Binding *b) {
+    if (!b || !b->is_mut || g_n_vsp_set >= VSP_SET_MAX || vsp_set_find(b) >= 0)
+        return;
+    g_vsp_set_b[g_n_vsp_set] = b;
+    g_vsp_set_t[g_n_vsp_set] = b->type;
+    g_vsp_set_glue[g_n_vsp_set] = false;
+    g_vsp_set_scp[g_n_vsp_set] = 1;
     g_n_vsp_set++;
 }
 uint32_t emit_vsp_set_mark(void) { return g_n_vsp_set; }
@@ -7187,6 +7438,7 @@ void let_binding_push_scope_frees(EmitCtx *ctx, const Expr *e, uint32_t i,
             g_vsp_set_b[g_n_vsp_set] = b;
             g_vsp_set_t[g_n_vsp_set] = b->type;
             g_vsp_set_glue[g_n_vsp_set] = mut_glue;
+            g_vsp_set_scp[g_n_vsp_set] = 0;
             g_n_vsp_set++;
         }
         Buf r; buf_init(&r);
@@ -7214,8 +7466,10 @@ void let_binding_push_scope_frees(EmitCtx *ctx, const Expr *e, uint32_t i,
         if (scp_out >= 0)
             struct_scp_drop_walk(ctx, &r, bn, b->type, "TUR_CLOSURE_DROP(", ");", false,
                                  scp_out);
-        else
+        else {
             scp_drop_emit(ctx, &r, bn, b->type);
+            let_binding_register_scp_set(b);
+        }
         ctx->indent = save_indent;
         for (uint32_t k = 0; k < r.len; k++)
             if (r.data[k] == '\n') r.data[k] = ' ';
@@ -7517,6 +7771,7 @@ static char *emit_let_value(EmitCtx *ctx, Buf *body, const Expr *e) {
                     g_vsp_set_b[g_n_vsp_set] = b;
                     g_vsp_set_t[g_n_vsp_set] = b->type;
                     g_vsp_set_glue[g_n_vsp_set] = mut_glue;
+                    g_vsp_set_scp[g_n_vsp_set] = 0;
                     g_n_vsp_set++;
                 }
                 vsp_free_names = (char **)realloc(vsp_free_names,
@@ -7545,6 +7800,7 @@ static char *emit_let_value(EmitCtx *ctx, Buf *body, const Expr *e) {
                 scp_free_types[n_scp_free] = b->type;
                 scp_free_out[n_scp_free] = scp_out;
                 n_scp_free++;
+                if (scp_out < 0) let_binding_register_scp_set(b);
             }
         } else if (d.plain && let_binding_vsp_box_freeable(ctx, e, i, &d)) {
             /* match-arm-return-leaks-sum-payload-box: a body that `return`s

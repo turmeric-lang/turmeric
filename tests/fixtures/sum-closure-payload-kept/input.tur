@@ -16,7 +16,9 @@
 ;;   recursive       -- handed to a self-recursive callee (never admitted)
 ;;   c-callee        -- handed to a callee whose body is inline C (which could
 ;;                      stash the closure where no walk can see it)
-;;   aliased         -- `(let [g ff] ...)`
+;;   aliased         -- `(let [g ff] ...)`; since 2026-12-13 dropped after all
+;;                      (both names only matched: cps-closure-sum-across-
+;;                      signature-leaks), kept here for its value
 ;;   unwrap-returned -- the closure `unwrap` projects is bound, then returned
 ;;   unwrap-stored   -- the projected closure is pushed into a vector
 ;;   unwrap-let-kept -- bound in a nested let, and that binding is stored

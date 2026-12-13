@@ -220,6 +220,23 @@ Each of these still leaks the env, as before. None is freed early.
    "nothing releases an Option's payload at scope exit". Not measured here:
    rc blocks sit in a global registry, so LeakSanitizer always reads them as
    reachable.
+6. **A `return` from inside a `while` in the local's scope.** In
+   `(let [o (B (fn ..)) ^mut i 0] (while (< i 4) (if (= i k) (return (match o
+   ..)) 0) ..) (match o ..))` the local is never dropped, on either exit, even
+   without `^mut`: 24 B per call. Found 2026-12-13 beside
+   [cps-closure-sum-across-signature-leaks](../archive/cps-closure-sum-across-signature-leaks.md).
+7. **A `^mut` local the drop cannot own every store of** (2026-12-13). The
+   drop admits a `^mut` local only when every `set!` stores a fresh value
+   (`scp_mut_stores_ok`, `src/compiler/emit_expr.c`). Each store frees what it
+   replaces, so the old closure must be dead at the store. Refused, so each
+   leaks the closures the local built, as before: a store of a parameter, a
+   global or any other non-fresh value (before 2026-12-13 a `^borrow`
+   parameter stored here was FREED by the drop, a use-after-free); a store in
+   a `match` arm on the local whose closure binder the arm names; a store
+   while a `let` binds `(unwrap o)`; an alias of a `^mut` local; a `^mut`
+   local a lambda captures (a shared cell). An ownership flag per path,
+   cleared by a non-fresh store, would let the drop free what the local still
+   owns.
 
 ## Fix directions
 

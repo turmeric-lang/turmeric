@@ -5954,7 +5954,10 @@ static Expr *set_value_hoisted(CpsB *b, Expr *e, CVar *v) {
     *ns = *e;
     Expr *nv = cvar_expr(b, v, &val->type, val->span);
     if (field) ns->as.set_field_.value = nv;
-    else       ns->as.set_.value = nv;
+    else {
+        ns->as.set_.value = nv;
+        ns->as.set_.hoisted_from = val;
+    }
     if (!safe_to_delegate(b, ns)) return NULL;
     return ns;
 }

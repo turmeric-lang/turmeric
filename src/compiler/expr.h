@@ -2504,7 +2504,11 @@ struct Expr {
          * hand-managed (moved, or explicitly dropped/consumed somewhere in the
          * body) -- there the auto-drop is suppressed too, and releasing here
          * would double-free.  See emit_set_stmt for the ordering. */
-        struct { Binding *target; Expr *value; bool release_old; }          set_;
+        /* hoisted_from: the value cps_ir's set_value_hoisted bound to the
+         * binder `value` now names (NULL otherwise) -- what the store
+         * really holds, for emit_scp_set_reap_store's freshness question. */
+        struct { Binding *target; Expr *value; bool release_old;
+                 const Expr *hoisted_from; }                              set_;
         struct { Binding *binding; Expr *init; }                           def_;
         struct { const BuiltinSpec *spec; Expr **args; uint32_t n; }       builtin;
 
