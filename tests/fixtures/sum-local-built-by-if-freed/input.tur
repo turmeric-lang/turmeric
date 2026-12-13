@@ -1,0 +1,84 @@
+;; sum-local-of-closure-struct-leaks (residual): a sum local whose init is an
+;; `if` / `match` with a fresh sum in every tail owns its payload box as a
+;; constructor init does -- `(let [s (if c (Some (Pt k 2)) (None))] ..)` used
+;; to leak the 16 B box, and with a struct of closures in it the closure too,
+;; on the direct path and in a performing function alike.  A tail that is a
+;; parameter or another local is not fresh, and frees nothing (not here: it
+;; leaks as before).  Returned, stored into a global, or its struct kept:
+;; nothing freed early.  Leak-checked.
+(defeffect Ask [] : int)
+(defstruct Pt [x : int y : int])
+(defstruct Handler [f : (fn [int] int) n : int])
+(defdata Slot (Full Handler) (Empty))
+(def ^mut kept (Handler (fn [x : int] : int x) 0))
+(def ^mut keptp (:: (None) (Option Pt)))
+
+(defn d1 [k : int] : int
+  (let [s (if (> k 100) (Some (Pt k 2)) (None))]
+    (match s (Some p) (+ (. p x) (. p y)) (None) -1)))
+;; a struct of closures in the box
+(defn d2 [k : int j : int] : int
+  (let [s (if (> k 100) (Some (Handler (fn [x : int] : int (+ x k)) 2)) (None))]
+    (match s (Some h) ((. h f) j) (None) (+ j 1))))
+;; a user sum of it
+(defn d3 [c : bool k : int] : int
+  (let [s (if c (Full (Handler (fn [x : int] : int (* x k)) 2)) (Empty))]
+    (match s (Full h) ((. h f) 3) (Empty) -1)))
+;; a match init, every arm a constructor
+(defn mk [k : int] : (Option Pt) (if (> k 0) (Some (Pt k k)) (None)))
+(defn d4 [k : int] : int
+  (let [s (match (mk k) (Some p) (Some (Pt (. p x) 9)) (None) (Some (Pt 0 0)))]
+    (match s (Some p) (+ (. p x) (. p y)) (None) 0)))
+;; rebuilt from another local's binder: two boxes, two owners
+(defn d5 [k : int] : int
+  (let [o (Some (Pt k 6))
+        s (match o (Some p) (Some (Pt (+ (. p x) 1) (. p y))) (None) (None))]
+    (+ (match s (Some p) (. p x) (None) 0) (match o (Some p) (. p y) (None) 0))))
+
+;; returned / stored / its struct kept: not freed
+(defn k1 [c : bool k : int] : (Option Pt)
+  (let [s (if c (Some (Pt k 2)) (None))]
+    s))
+(defn k2 [c : bool k : int] : int
+  (let [s (if c (Some (Pt k 2)) (None))]
+    (do (set! keptp s) 1)))
+(defn k3 [c : bool k : int] : int
+  (let [s (if c (Some (Handler (fn [x : int] : int (+ x k)) 2)) (None))]
+    (match s (Some h) (do (set! kept h) 1) (None) 0)))
+
+;; performing: reaped at the entry boundary, once per box
+(defn c1 [k : int] : int
+  (let [s (if (> k 0) (Some (Pt k 3)) (None))
+        j (perform (Ask))]
+    (match s (Some p) (+ (. p x) j) (None) j)))
+(defn c2 [k : int] : int
+  (let [s (if (> k 100) (Some (Handler (fn [x : int] : int (+ x k)) 2)) (None))
+        j (perform (Ask))]
+    (match s (Some h) ((. h f) j) (None) (+ j 1))))
+(defn c3 [n : int acc : int] : int
+  (if (= n 0)
+    acc
+    (let [s (if (> n 50) (Some (Pt n 1)) (None))
+          j (perform (Ask))]
+      (c3 (- n 1) (+ acc (match s (Some p) (. p x) (None) j))))))
+
+(defn main [] : int
+  (println (d1 200))                                                ; 202
+  (println (d1 2))                                                  ; -1
+  (println (d2 200 40))                                             ; 240
+  (println (d2 2 40))                                               ; 41
+  (println (d3 true 5))                                             ; 15
+  (println (d3 false 5))                                            ; -1
+  (println (d4 4))                                                  ; 13
+  (println (d4 -1))                                                 ; 0
+  (println (d5 10))                                                 ; 17
+  (println (match (k1 true 33) (Some p) (. p x) (None) 0))          ; 33
+  (println (k2 true 44))                                            ; 1
+  (println (match keptp (Some p) (. p x) (None) 0))                 ; 44
+  (println (k3 true 3))                                             ; 1
+  (println ((. kept f) 4))                                          ; 7
+  (println (handle (c1 4) (Ask [] ^multishot k) (+ (k 1) (k 2))))   ; 5 + 6 = 11
+  (println (handle (c2 200) (Ask [] k) (resume k 40)))              ; 240
+  (println (handle (c2 2) (Ask [] ^multishot k) (+ (k 1) (k 2))))   ; 2 + 3 = 5
+  (println (handle (c3 100 0) (Ask [] k) (resume k 1)))             ; 3775 + 50 = 3825
+  0)

@@ -257,7 +257,10 @@ struct CTerm {
                   * Read only on the cps->direct arm, which runs the callee
                   * once per delivery. */
                  const Expr *sum_let; uint32_t sum_let_idx; } tailcall;
-        struct { CVar j; CVar param; CTerm *jbody; CTerm *body; }         letcont;
+        /* sum_let / sum_let_idx: the `let` whose `if` / `match` init this
+         * join binds (sum-local-of-closure-struct-leaks); NULL otherwise. */
+        struct { CVar j; CVar param; CTerm *jbody; CTerm *body;
+                 const Expr *sum_let; uint32_t sum_let_idx; }            letcont;
         struct { CAtom cond; CTerm *then_; CTerm *else_; }                if_;
         /* is_catch (cps-catch-unwind-cannot-cross-an-effect-capture): the
          * reset is a `catch-unwind` / `catch-panic-of` whose thunk was written

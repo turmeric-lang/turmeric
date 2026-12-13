@@ -1807,6 +1807,16 @@ static CTerm *cps_bind_let_init(CpsB *b, const Expr *let, uint32_t idx, CVar bx,
             u->as.letraw.sum_let_idx = idx;
             break;
         }
+        /* (sum-local-of-closure-struct-leaks: an `if` / `match` / `do` init
+         * that cannot suspend is delegated whole; the emitter asks whether
+         * every tail of it is a fresh sum) */
+        if (u->kind == CT_LETRAW && u->as.letraw.x.id == bx.id && pinit &&
+            u->as.letraw.e == pinit &&
+            (pinit->kind == EX_IF || pinit->kind == EX_MATCH || pinit->kind == EX_DO)) {
+            u->as.letraw.sum_let = let;
+            u->as.letraw.sum_let_idx = idx;
+            break;
+        }
         /* A call the backend does not delegate -- `(h3 10)`, a callee whose
          * body prints -- is a tail call delivering to a join whose parameter
          * is the binder.  The emitter reaps on its cps->direct arm only. */
@@ -1824,6 +1834,14 @@ static CTerm *cps_bind_let_init(CpsB *b, const Expr *let, uint32_t idx, CVar bx,
                 c->as.tailcall.kont.id == u->as.letcont.j.id) {
                 c->as.tailcall.sum_let = let;
                 c->as.tailcall.sum_let_idx = idx;
+                break;
+            }
+            /* sum-local-of-closure-struct-leaks: an `if` / `match` init
+             * lowered into a join whose parameter is the binder.  The
+             * emitter reaps at a local join's landing pad only. */
+            if (pinit && (pinit->kind == EX_IF || pinit->kind == EX_MATCH)) {
+                u->as.letcont.sum_let = let;
+                u->as.letcont.sum_let_idx = idx;
                 break;
             }
         }

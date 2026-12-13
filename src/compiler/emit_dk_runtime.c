@@ -1600,6 +1600,34 @@ void emit_cps_runtime_prelude(Buf *out) {
 "    h->drop = drop; h->n = n;\n"
 "    memcpy((void *)(h + 1), v, n);\n"
 "    __dk_reap_push((void *)h, 5);\n"
+"}\n");
+    buf_puts(out,
+/* sum-local-of-closure-struct-leaks: a payload box whose struct owns closures,
+ * released at the entry boundary through the struct's drop glue (which drops
+ * the closures, then frees the box) -- a kind-5 block holding the glue and the
+ * box.  Registered once: a multi-shot resume can reach the registration of
+ * one box twice. */
+"typedef struct { void (*glue)(void *); void *p; } __dk_glue_box;\n"
+"__attribute__((unused)) static void __dk_glue_box_drop(void *v) {\n"
+"    __dk_glue_box *g = (__dk_glue_box *)v; g->glue(g->p);\n"
+"}\n"
+"__attribute__((unused)) static bool __dk_glue_box_in(void **v, const unsigned char *kind, size_t n, const void *p) {\n"
+"    for (size_t i = n; i-- > 0; ) {\n"
+"        if (kind[i] != 5) continue;\n"
+"        __dk_spine_hdr *h = (__dk_spine_hdr *)v[i];\n"
+"        if (h->drop == __dk_glue_box_drop && ((__dk_glue_box *)(h + 1))->p == p) return true;\n"
+"    }\n"
+"    return false;\n"
+"}\n"
+"__attribute__((unused)) static void __dk_reap_glue_once(void (*glue)(void *), void *p) {\n"
+"    if (!p) return;\n"
+"    if (__dk_reap_n && __dk_reap_kind[0] == 6) {\n"
+"        __dk_parked *s = (__dk_parked *)__dk_reap_v[0];\n"
+"        if (__dk_glue_box_in(s->v, s->kind, s->n, p)) return;\n"
+"    }\n"
+"    if (__dk_glue_box_in(__dk_reap_v, __dk_reap_kind, __dk_reap_n, p)) return;\n"
+"    __dk_glue_box g = { glue, p };\n"
+"    __dk_reap_spine(__dk_glue_box_drop, &g, sizeof g);\n"
 "}\n"
 "__attribute__((unused)) static void __dk_reap_free1(void *p, unsigned char kd) {\n"
 "    if (kd == 1) dk_free((DK *)p);\n"

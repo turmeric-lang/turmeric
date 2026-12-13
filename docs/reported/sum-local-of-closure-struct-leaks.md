@@ -24,9 +24,41 @@ owned-containers-plan P7.
 >   `sum-local-of-closure-struct-option-kept` (struct passed on, stored in a
 >   global, returned, its closure bound by a `let`: nothing freed early).
 >
-> Still leaking: the same local in a performing function, where the CPS reap
-> (`g_scp_reap_mode`) takes only a sum's direct closure fields -- the box may
-> be region memory there, and the reap list's kind 0 frees with `free`.
+> **Fixed 2026-12-13: the same local in a performing function.** The CPS
+> reap (`g_scp_reap_mode`) freed the `(Option Handler)` payload box with a
+> plain `free` (reap kind 0), leaving the closure. It now registers the box
+> with its drop glue instead (`emit_let_binding_vsp_glue_reapable`,
+> `__dk_reap_glue_once`: a kind-5 block holding the glue and the box, once per
+> box, so a multi-shot resume does not release it twice). Fixture
+> `sum-local-of-closure-struct-option-performing` (one-shot, multi-shot, a
+> perform inside the reading arm, a `Result`, a loop, and a struct stored into
+> a global, which is kept): 2616 B in 108 allocations before, clean now.
+>
+> **Fixed 2026-12-13: a sum local whose init is an `if` / `match`** with a
+> fresh sum in every tail, `(let [s (if c (Some (Handler ..)) (None))] ..)`.
+> It leaked on either path, and not only this report's closure: the box gate
+> (`emit_init_owns_fresh_sum`) took only a call, so a plain `(Option Pt)`
+> built that way leaked its 16 B box too. The let's box gate now walks the
+> tails the way a `set!`'s stored value is walked (`vsp_value_tails_fresh`),
+> the glue gate the way a callee's body is (`bcs_tail_fresh`), and in a
+> performing function the join the `if` lowers to names the `let`
+> (`letcont.sum_let`), so its landing pad registers the reap. A tail that is
+> a parameter or another local is not fresh and frees nothing, as before.
+> Fixture `sum-local-built-by-if-freed` (1016 B in 62 allocations before).
+>
+> Still leaking:
+>
+> - an `if` whose arm performs: it lowers to a heap join, which registers no
+>   reap.
+> - in a performing function, a sum-valued `match` init over a fresh call,
+>   `(let [s (match (mk k) (Some p) (Some (Pt ..)) (None) (None))] ..)`: the
+>   scrutinee's 16 B box (an int-valued one is freed).
+> - an unascribed `(let [r (Ok (Handler ..))] ..)` whose error type nothing
+>   fixes until the match: it takes the generic heap `tur_adt_Result`, not the
+>   `(Result Handler int)` monomorph, and leaks on both paths. Ascribed, it is
+>   freed.
+> - `(defdata Slot (Full Handler))` in a performing function never reaches
+>   the reap: the CPS backend evicts the function.
 
 ## Repro
 

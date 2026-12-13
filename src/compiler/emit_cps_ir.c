@@ -9577,7 +9577,12 @@ static void emit_let_vsp_box_reap(CE *ce, const Expr *let, uint32_t i, const cha
     if (!emit_let_binding_vsp_box_reapable(ce->ctx, let, i, ct)) return;
     int saved = ce->ctx->indent;
     ce->ctx->indent = ce->indent;
-    emit_vsp_payload_reap(ce->ctx, ce->out, bn, let->as.let_.bindings[i].binding->type);
+    /* sum-local-of-closure-struct-leaks: a payload struct that owns closures
+     * is released through its glue. */
+    if (emit_let_binding_vsp_glue_reapable(ce->ctx, let, i, ct))
+        emit_vsp_payload_reap_glue(ce->ctx, ce->out, bn, let->as.let_.bindings[i].binding->type);
+    else
+        emit_vsp_payload_reap(ce->ctx, ce->out, bn, let->as.let_.bindings[i].binding->type);
     ce->ctx->indent = saved;
 }
 
@@ -11717,6 +11722,17 @@ static void emit_term_inner(CE *ce, const CTerm *t) {
             indent_buf(ce->out, ce->indent);
             buf_printf(ce->out, "%sL%u:;\n", ce->lbl_pfx ? ce->lbl_pfx : "",
                        t->as.letcont.j.id);
+            /* sum-local-of-closure-struct-leaks: the binder of an `if` /
+             * `match` init lands here; its payload box goes on the reap list
+             * as a constructor init's does. */
+            if (t->as.letcont.sum_let && t->as.letcont.param.ty != TY_NIL &&
+                t->as.letcont.param.ty != TY_NEVER) {
+                const char *bct = binder_ctype_full(ce->ctx, t->as.letcont.param.ty,
+                                                    t->as.letcont.param.type);
+                if (bct && strncmp(bct, "tur_adt_", 8) == 0 && !strchr(bct, '*'))
+                    emit_let_vsp_box_reap(ce, t->as.letcont.sum_let,
+                                          t->as.letcont.sum_let_idx, bct, pn);
+            }
             emit_term(ce, t->as.letcont.jbody);
             free(pn);
             break;
