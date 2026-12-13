@@ -4,8 +4,9 @@
 fixing
 [fnfield-moved-struct-lent-to-reader-leaks](../archive/fnfield-moved-struct-lent-to-reader-leaks.md).
 Independent of `--enable=owned-containers`. These shapes leaked before that
-fix. **`b1`, `a3`, `a7`, `idg2` and `idg3` are fixed since 2026-12-13**
-(below); what is left is the struct a generic `pick` does not return.
+fix. **`b1`, `a3`, `a7`, `idg2`, `idg3` and `pick` are fixed since
+2026-12-13** (below); what is left is a generic that performs before it
+returns the struct it was given.
 
 ## Repro
 
@@ -108,6 +109,51 @@ keeps the struct. Fixtures
 both flag arms; 96 B in 4 allocations before, 0 now) and
 `fnfield-struct-through-let-bound-generic-identity-kept`.
 
-## Still leaking
+## Fixed: `pick`, the struct a callee does not return (2026-12-13)
 
-Never freed early: the struct a generic `pick` does not return.
+```turmeric
+(defn pick [A] [a : A b : A] : A a)
+(defn pk [k : int] : int
+  (let [o1 (Only (fn [x : int] : int (+ x k)))
+        o2 (Only (fn [x : int] : int (* x k)))
+        p  (pick o1 o2)]
+    ((. p g) 1)))
+```
+
+`p` owns `o1`'s closure (the `a3` fix), but `o2`'s leaked. A whole-struct
+argument counts as a move unless the callee's result cannot carry a struct
+(`fnfield_moves_are_call_args`, `src/compiler/elab_forms.c`), since the
+callee might hand the struct back. So `o2`'s binder was never asked to free
+it. A parameter in the callee's read-only mask (`nonretain_fnfield_param_mask`,
+or its reaped twin for a callee that performs) is never the result, so
+handing a struct to one is no longer a move, whatever the result type. The
+escape walk then decides as it does for any reader, and `o2` frees its
+closure, on the direct path and at the CPS entry boundary. The same goes for
+a struct-typed `(defn pick-s [a : Only b : Only] : Only a)` and for a callee
+that calls through the struct it does not return. A callee that pushes that
+struct into a vector keeps it, as before. Fixture
+`fnfield-struct-not-returned-by-generic-freed` (leak-checked, both flag arms;
+816 B in 34 allocations before, 0 now).
+
+## Still leaking: a generic that performs before returning its argument
+
+```turmeric
+(defn pickp [A] [a : A b : Only] : A (do ((. b g) (perform (Ask))) a))
+(defn f1 [k : int] : int
+  (let [o1 (Only (fn [x : int] : int (+ x k)))
+        o2 (Only (fn [x : int] : int (* x k)))
+        p  (pickp o1 o2)]
+    ((. p g) 1)))
+```
+
+`(handle (f1 3) (Ask [] k) (resume k 10))` leaks `o1`'s closure, 24 B a
+call. Since the `pick` fix, `o2` is reaped at the entry boundary. `p`
+would own `o1`'s closure through `pickp`'s fresh-through-parameter mask, but
+the call intersects that with `resalias_fnfield_param_mask`
+(`fnfield_fresh_walk`, EX_CALL arm), and a `perform` in `pickp`'s body clears
+the bit there. That mask has no reaped twin, unlike
+`nonretain_fnfield_param_mask`. Fix direction: a
+`resalias_fnfield_reaped_param_mask` computed the same way, which only the
+CPS reap of the join parameter `p` (`emit_fnfield_reap`, `once`) may read.
+The direct emitter still needs the unreaped answer, so this can't just reuse
+the single `fnfield_owner` bit.

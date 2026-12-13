@@ -794,7 +794,19 @@ static bool fnfield_moves_are_call_args(const Expr *x, const Binding *b) {
                         bool captured_only = fb && i < 32 && fb->returns_fresh_closure &&
                                              (fb->fresh_closure_captured_struct_params &
                                               (1u << i));
-                        if (fnfield_result_can_carry(x->type) && !captured_only) return false;
+                        /* (fnfield-struct-handed-on-still-leaks: a parameter
+                         * the callee only reads -- `b` of
+                         * `(defn pick [A] [a : A b : A] : A a)` -- is never
+                         * its result, whatever the result's type; nor is one
+                         * it reads across a perform, which the reaped mask
+                         * allows and the escape walks decide per backend) */
+                        const Binding *rb = x->as.call_.fn_binding;
+                        bool read_only = rb && i < 32 &&
+                                         ((rb->nonretain_fnfield_param_mask |
+                                           rb->nonretain_fnfield_reaped_param_mask) &
+                                          (1u << i));
+                        if (fnfield_result_can_carry(x->type) && !captured_only && !read_only)
+                            return false;
                         continue;
                     }
                     if (!fnfield_moves_are_call_args(a, b)) return false;
