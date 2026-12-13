@@ -34,6 +34,12 @@ sentence above does not cover them. If you touch this file, check
 `ls docs/reported/` against it -- an index that silently omits a quarter of the
 directory is worse for triage than no index.
 
+## Found running the leak-check gate with owned-containers forced on, over #1526 (filed 2026-12-13)
+
+| Report | Severity | One line |
+| --- | --- | --- |
+| [owned-unwrap-or-rewrite-applies-to-any-option](owned-unwrap-or-rewrite-applies-to-any-option.md) | medium (flag only; false TUR-E0001 on both engines, new leaks) | #1526's `unwrap-or` -> `match` rewrite (`elab_owned_unwrap_or_rewrite`) fires for every `unwrap-or` under the flag, not only an optional container: `((unwrap-or (none) d) 5)` over a fn parameter is refused, and `(unwrap-or (ap ff fa) 0)` leaks 24 B. Four fixtures that pass the forced-on gate on `main` fail it on #1526 (`fn-param-tyvar-slot-invoked-stack-box`, `sum-closure-payload-dropped`, `sum-closure-payload-unwrap-dropped`, `zipper-basic`) |
+
 ## Found extending a captured `^mut` container cell (filed 2026-12-12)
 
 | Report | Severity | One line |

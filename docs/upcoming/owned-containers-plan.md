@@ -13,7 +13,9 @@
 > is built and what is left. The open leaks and refusals are filed in
 > `docs/reported/` (the README's "Found executing owned-containers-plan ..."
 > sections). P8 (graduation) is not started, and whether to graduate is the
-> project owner's call.
+> project owner's call. 2026-12-13: PR #1526 (open) carries the
+> 2026-12-10..13 work (cells, `unwrap-or`, hand-on); its forced-on gate
+> result and the regression it carries are in "What it will reject" below.
 
 This plan is where two open reports end:
 
@@ -693,6 +695,20 @@ the flag forced on (a user experiments file enabling it for every fixture):
   effect-unit sweep: only the five known leaks. New fixtures:
   `owned-global-struct-byval-lend`, `owned-take-element-box-freed` and
   `owned-mutmap-take-box-freed` (the last two leak-checked).
+- **Re-measured over PR #1526's head (`54e874fa`, 2026-12-13).** The
+  leak-check gate forced on (756 fixtures, a user experiments file):
+  708 pass, 32 known, 16 fail. Of the 16, 9 are the same refused fixtures
+  as above, and on `main` (`08e289f9`) the forced-on gate has those 9 and
+  nothing else. `carrier-sum-tail-moved-out` runs clean, as its
+  `known-leak` (a flag-off marker) expects. The two fixtures #1526 adds for
+  the by-value container-arm sum (`sum-with-container-arm-byvalue`,
+  `-recursive-byvalue`) leak under the flag, the case
+  [sum-with-container-arm-node-never-freed](../reported/sum-with-container-arm-node-never-freed.md)
+  still lists as open. The remaining four are a regression from #1526's
+  `unwrap-or` rewrite, which fires on every `unwrap-or`, not only an
+  optional container: one false TUR-E0001 and three new leaks
+  ([owned-unwrap-or-rewrite-applies-to-any-option](../reported/owned-unwrap-or-rewrite-applies-to-any-option.md)).
+  No other ASan error. The whole suite was not re-run forced on.
 - **Found by P6's probes:** an annotated fn-typed global initialised from a
   `let` that yields a capturing lambda segfaults at its first call, with or
   without the flag
