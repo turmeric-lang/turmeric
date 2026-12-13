@@ -100,11 +100,23 @@ Writing it found two older bugs in the same walk, fixed with it (fixture
   `pbp-param-into-ctor` deref covered a non-generic ADT only
   (`emit_expr.c`).
 
+### A match on a fresh call (2026-12-13)
+
+`(match (mk k) (Has p v) ..)` frees the box at the top of the arm that
+answers, as `(Option Pt)` already did (`match_scrut_owns_vsp_box`,
+`src/compiler/emit_expr.c`). The match owns a generic sum's wide box only
+when no arm binds the whole value or a wide-box field of a struct passed by
+pointer (`match_vsp_wide_owned`): a binder of a struct of at most 16 bytes
+is a deref copy, a wider one an SR4 borrow the body still reads. Fixture
+`generic-sum-wide-struct-match-call-freed` (leak-checked, both flag arms;
+19264 B in 1204 allocations before, 0 now).
+
 Still leaking:
 
-- a `match` on a fresh call's value with no `let`. Its free runs at the top
-  of the arm, before the body, and a binder of a struct wider than 16 bytes
-  is an SR4 borrow of the box, not a copy;
+- a `match` on a fresh call's value with no `let` whose payload struct is
+  wider than 16 bytes, `(match (mk3 k) (Has3 p v) ..)` over a `P3`. The
+  free runs at the top of the arm, before the body, and that binder is an
+  SR4 borrow of the box, not a copy (see "A match on a fresh call" below);
 - a `^mut` global's every `set!`, and a `(Hold (Vec int))` local;
 - the caller's local of a call whose callee returns a `let` local it also
   lends, `(let [h (Has ..)] (do (rd h) h))`, or returns a copy of one,

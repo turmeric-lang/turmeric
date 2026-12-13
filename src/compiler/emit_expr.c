@@ -11217,6 +11217,32 @@ static const Expr *match_owned_scrutinee(const EmitCtx *ctx, const Expr *m) {
         return ctx->match_tail->fresh_scrut;
     return m->as.match_.scrutinee;
 }
+/* generic-sum-wide-struct-box-has-no-owner (a match on a fresh call): a
+ * generic sum's monomorph boxes a wide struct field (adt_field_is_wide_box).
+ * Its binder is a deref-COPY when the struct is at most 16 bytes, but an SR4
+ * BORROW of the box when it is passed by pointer (`const P3 *p = box`), and
+ * the free runs at the top of the arm, before the body reads it.  So the
+ * match owns that box only when no arm binds such a field. */
+static bool match_vsp_wide_owned(EmitCtx *ctx, const Expr *m, Type scrut_ty) {
+    bool sw = g_vsp_wide_box;
+    g_vsp_wide_box = true;
+    bool wide = adt_app_has_boxed_struct_payload(ctx, scrut_ty);
+    g_vsp_wide_box = sw;
+    if (!wide) return false;
+    for (uint32_t i = 0; i < m->as.match_.n_arms; i++) {
+        const MatchPattern *pt = &m->as.match_.arms[i].pattern;
+        if (pt->is_var) return false;
+        const AdtDef *adt = pt->ctor ? pt->ctor->adt : NULL;
+        for (uint32_t j = 0; j < pt->n_bindings; j++) {
+            const Binding *fb = pt->bindings[j];
+            if (!fb) continue;
+            if (match_field_is_monomorph_wide_box(ctx, adt, true, fb->type) &&
+                type_struct_pass_by_ptr(emit_resolve_type(ctx, fb->type)))
+                return false;
+        }
+    }
+    return true;
+}
 static bool match_scrut_owns_vsp_box(EmitCtx *ctx, const Expr *m, Type scrut_ty) {
     const Expr *s = match_owned_scrutinee(ctx, m);
     while (s && s->kind == EX_ASCRIBE) s = s->as.ascribe_.inner;
@@ -11241,7 +11267,9 @@ static bool match_scrut_owns_vsp_box(EmitCtx *ctx, const Expr *m, Type scrut_ty)
             !(reap_once && call_returns_fresh_sum_box_reaped(s)))
             return false;
     }
-    if (!adt_app_has_boxed_struct_payload(ctx, scrut_ty)) return false;
+    if (!adt_app_has_boxed_struct_payload(ctx, scrut_ty) &&
+        !match_vsp_wide_owned(ctx, m, scrut_ty))
+        return false;
     for (uint32_t i = 0; i < m->as.match_.n_arms; i++)
         if (m->as.match_.arms[i].pattern.is_var) return false;
     return true;
@@ -11296,11 +11324,13 @@ static bool match_scrut_owns_carrier_cell(EmitCtx *ctx, const Expr *m, Type scru
 /* ... and its free, at the top of the arm that answers: after the binders
  * and the guard, before the body.  Before the body rather than after the
  * switch, because a tail-position arm ends in its own `return` or backedge. */
-static void emit_match_arm_vsp_free(EmitCtx *ctx, Buf *body, Type scrut_ty,
-                                    const char *access) {
+static void emit_match_arm_vsp_free(EmitCtx *ctx, Buf *body, const Expr *m,
+                                    Type scrut_ty, const char *access) {
     g_vsp_free_reap_once = ctx->match_tail && ctx->match_tail->fresh_scrut &&
                            ctx->match_tail->fresh_scrut_reap;
+    g_vsp_wide_box = match_vsp_wide_owned(ctx, m, scrut_ty);
     boxed_struct_payload_walk(ctx, body, NULL, scrut_ty, true, access);
+    g_vsp_wide_box = false;
     g_vsp_free_reap_once = false;
 }
 
@@ -28029,7 +28059,7 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                     }
 
                     if (vsp_owned)
-                        emit_match_arm_vsp_free(ctx, body, scrut_ty, "__scrut.");
+                        emit_match_arm_vsp_free(ctx, body, e, scrut_ty, "__scrut.");
                     if (cell_owned) {
                         indent_buf(body, ctx->indent);
                         buf_printf(body, "if (__scrut) %s((void *)__scrut);\n", region_free_fn());
@@ -28518,7 +28548,7 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                      * the if-chain), so the binders are the last thing to read
                      * the box. */
                     if (vsp_owned)
-                        emit_match_arm_vsp_free(ctx, body, scrut_ty, "__scrut->");
+                        emit_match_arm_vsp_free(ctx, body, e, scrut_ty, "__scrut->");
                     if (cell_owned) {
                         indent_buf(body, ctx->indent);
                         buf_printf(body, "if (__scrut) %s((void *)__scrut);\n", region_free_fn());

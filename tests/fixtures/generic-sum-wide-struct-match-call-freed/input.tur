@@ -1,0 +1,65 @@
+;; generic-sum-wide-struct-box-has-no-owner (a match on a fresh call): a
+;; generic sum's by-value struct payload is boxed.  `(match (mk k) ...)`
+;; hoists the fresh value into the match's own temp, and nothing else sees
+;; it, so the arm that answers frees the box once its binders are read: a
+;; binder of a struct of at most 16 bytes is a copy.  (A wider struct's
+;; binder borrows the box, so that match keeps it.)
+(defeffect Ask [] : int)
+(defstruct Pos [x : int y : int])
+(defdata Hold [A] (Has Pos A) (Gone))
+(def ^mut gf : (fn [] int) (fn [] : int 0))
+(def ^mut gp : Pos (Pos 0 0))
+
+(defn mk [k : int] : (Hold int)
+  (Has (Pos k 4) 5))
+
+(defn read-call [k : int] : int
+  (match (mk k)
+    (Has p v) (+ (. p x) v)
+    (Gone)    0))
+
+;; The binder is returned: a copy.
+(defn copy-out [k : int] : Pos
+  (match (mk k)
+    (Has p v) p
+    (Gone)    (Pos 0 0)))
+
+;; The binder is stored and captured: copies.
+(defn keep-binder [k : int] : int
+  (match (mk k)
+    (Has p v) (do (set! gf (fn [] : int (. p y)))
+                  (set! gp p)
+                  v)
+    (Gone)    0))
+
+;; A perform in the arm.
+(defn arm-perform [k : int] : int
+  (match (mk k)
+    (Has p v) (if (> v 100) 0 (+ (. p x) (perform (Ask))))
+    (Gone)    0))
+
+;; A self-tail-call in the arm.
+(defn tail-loop [n : int acc : int] : int
+  (if (= n 0)
+    acc
+    (match (mk n)
+      (Has p v) (tail-loop (- n 1) (+ acc (. p x)))
+      (Gone)    acc)))
+
+(defn churn [n : int acc : int] : int
+  (if (= n 0)
+    acc
+    (churn (- n 1)
+           (+ acc (+ (read-call n) (. (copy-out n) x))))))
+
+(defn main [] : int
+  (println (read-call 1))
+  (println (. (copy-out 3) x))
+  (println (keep-binder 4))
+  (println (gf))
+  (println (. gp x))
+  (println (handle (arm-perform 5)
+             (Ask [] ^multishot k) (+ (resume k 1) (resume k 2))))
+  (println (tail-loop 1000 0))
+  (println (churn 100 0))
+  0)
