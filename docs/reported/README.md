@@ -3895,3 +3895,11 @@ any struct with an `Option` field triggered it.
 
 | Report | Severity | One line |
 | --- | --- | --- |
+
+## Found probing the CPS backend's closure shapes (filed 2026-12-13)
+
+| Report | Severity | One line |
+| --- | --- | --- |
+| [cps-performing-fn-returning-fn-value-refused](cps-performing-fn-returning-fn-value-refused.md) | low (false refusal, compile error) | A function that performs and returns a function value -- a capturing lambda or a named function -- is SIG-REJECTed: `fn_sig_ok`'s result gate (`slot_ty`) has no `TY_FN`, though a plain `(fn [int] int)` is one `void *` word. Flag-independent; `tur --interpret` runs it. Also the missing fixture for a multi-shot resume handing one closure out twice |
+| [cps-performing-lambda-capturing-generic-sum-refused](cps-performing-lambda-capturing-generic-sum-refused.md) | low (false refusal, compile error) | A lambda that performs and captures a generic sum's value, `(Option int)` or `(Option Pt)`, is SIG-REJECTed by `fn_sig_ok`'s capture whitelist, though a concrete application has one env layout; an `int`, struct or non-generic `defdata` capture compiles. Workaround: bind what the lambda reads first |
+| [cps-join-of-capturing-lambdas-refused](cps-join-of-capturing-lambdas-refused.md) | low (false refusal, compile error) | In a performing function, an `if`/`match` whose arms are two capturing lambdas, or a payload binder beside a capturing lambda, evicts it (`BODY-UNSUPPORTED EX_CLOSURE`): `cps_fn_join_owned_confined` wants a box made at the join and refuses a binder arm, and a capturing lambda is not delegatable arm by arm. Workaround: bind each lambda to a `let` local first |

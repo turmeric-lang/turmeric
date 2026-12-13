@@ -119,7 +119,9 @@ all: it is evicted on HEAD too. Fixtures
    Since 2026-12-13 a lambda captured by another lambda of the same `let` is
    followed (below), but this one still leaks 16 B a call. The one-lambda
    form, a lambda that captures `o` and performs, does not compile on the CPS
-   backend at all ("this effect operation has no lowering here").
+   backend at all ("this effect operation has no lowering here"): a generic
+   sum capture is refused
+   ([cps-performing-lambda-capturing-generic-sum-refused](cps-performing-lambda-capturing-generic-sum-refused.md)).
 
 ## Fix directions
 

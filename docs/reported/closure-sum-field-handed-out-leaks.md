@@ -258,8 +258,11 @@ or await anywhere in the step, a lambda's body included; a call through a
 value; a function value or an `any` handed to a builtin or a C function;
 inline C (`#lang r7rs`'s call/cc re-enters by copying the stack); or a
 callee whose body may, followed by name. A step that can suspend has no
-fixture: a capturing lambda in a body that performs evicts the function
-from the CPS backend today, so the shape does not compile.
+fixture, because neither shape that would pin it compiles today. A function
+that performs and returns a closure is refused
+([cps-performing-fn-returning-fn-value-refused](cps-performing-fn-returning-fn-value-refused.md)),
+and so is a sum local matched into a binder or a lambda after a perform
+([cps-join-of-capturing-lambdas-refused](cps-join-of-capturing-lambdas-refused.md)).
 
 Since 2026-12-13 an arm may also run statements before the binder it
 answers: `(do (println (f 1)) g)` (`get-call-first`), `(do (println (g 0))
