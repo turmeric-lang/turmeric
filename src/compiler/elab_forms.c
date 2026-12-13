@@ -782,7 +782,18 @@ static bool fnfield_moves_are_call_args(const Expr *x, const Binding *b) {
                      * returning its parameter would give the closures to
                      * the result's binder too. */
                     if (a && a->kind == EX_VAR && a->as.var.binding == b) {
-                        if (fnfield_result_can_carry(x->type)) return false;
+                        /* (fnfield-struct-handed-on-still-leaks a7: a factory
+                         * whose fresh closure captures the struct and only
+                         * reads it holds no closure of it the binder does not
+                         * own; the escape walk then asks how long that result
+                         * lives: esc_factory_call_args) */
+                        const Binding *fb = x->as.call_.fn_binding;
+                        if (fb && !fb->returns_fresh_closure && fb->source_binding)
+                            fb = fb->source_binding;
+                        bool captured_only = fb && i < 32 && fb->returns_fresh_closure &&
+                                             (fb->fresh_closure_captured_struct_params &
+                                              (1u << i));
+                        if (fnfield_result_can_carry(x->type) && !captured_only) return false;
                         continue;
                     }
                     if (!fnfield_moves_are_call_args(a, b)) return false;

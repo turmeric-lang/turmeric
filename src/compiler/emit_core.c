@@ -2358,6 +2358,18 @@ static bool esc_factory_param_dies_with_result(const Binding *fb, uint32_t i) {
     return true;
 }
 
+/* fnfield-struct-handed-on-still-leaks (a7): ...and a closure-owning struct
+ * parameter the result captures and only reads
+ * (fresh_closure_captured_struct_params). */
+static bool esc_factory_struct_param_dies_with_result(const Binding *fb, uint32_t i) {
+    if (fb && !fb->returns_fresh_closure && fb->source_binding) fb = fb->source_binding;
+    if (!fb || i >= 32 || !fb->returns_fresh_closure ||
+        !(fb->fresh_closure_captured_struct_params & (1u << i)))
+        return false;
+    if (g_opt_owned_containers && (fb->own_param_mask & (1u << i))) return false;
+    return true;
+}
+
 /* ...asked of `c`, a static call of a closure factory: each argument that is
  * `b` (or an alias of it) at such a position is noted in `skip` (bit i). */
 static bool esc_factory_call_args(const Expr *c, const Binding *b, const EscAlias *al,
@@ -2380,7 +2392,10 @@ static bool esc_factory_call_args(const Expr *c, const Binding *b, const EscAlia
         }
         bool names_b = a && a->kind == EX_VAR &&
                        (a->as.var.binding == b || (al && esc_alias_is_cl(al, a->as.var.binding)));
-        if (names_b && esc_factory_param_dies_with_result(c->as.call_.fn_binding, i))
+        /* (a struct alias at a struct position: the struct walk's root) */
+        bool names_st = a && a->kind == EX_VAR && al && esc_alias_is_st(al, a->as.var.binding);
+        if (names_st ? esc_factory_struct_param_dies_with_result(c->as.call_.fn_binding, i)
+                     : names_b && esc_factory_param_dies_with_result(c->as.call_.fn_binding, i))
             *skip |= 1u << i;
     }
     return *skip != 0;

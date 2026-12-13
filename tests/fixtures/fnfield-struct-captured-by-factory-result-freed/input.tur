@@ -1,0 +1,37 @@
+;; fnfield-struct-handed-on-still-leaks (a7): a closure-owning struct local
+;; handed to a factory whose fresh closure captures it and only reads it --
+;; `(defn wrap [o : Only] (fn [x] ((. o g) x)))` -- is still its binder's to
+;; free: the result's env holds a copy whose closures it does not own, and
+;; when that result lives no longer than the `let` (called, lent to a reader,
+;; called at once), the binder frees the struct's closures at scope exit.  It
+;; leaked them before (24 B a call).  Leak-checked.
+(defeffect Ask [] : int)
+(defstruct Only [g : (fn [int] int)])
+(defstruct Two [g : (fn [int] int) n : int])
+(defn wrap [o : Only] : (fn [int] int) (fn [x : int] : int ((. o g) x)))
+(defn wrap2 [o : Two] : (fn [int] int) (fn [x : int] : int (+ ((. o g) x) (. o n))))
+(defn apply1 [f : (fn [int] int) x : int] : int (f x))
+
+(defn a7 [k : int] : int
+  (let [o (Only (fn [x : int] : int (+ x k))) f (wrap o)] (f 2)))
+;; the result lent to a reader
+(defn r4 [k : int] : int
+  (let [o (Only (fn [x : int] : int (+ x k))) f (wrap o)] (apply1 f 10)))
+;; called at once
+(defn r5 [k : int] : int
+  (let [o (Only (fn [x : int] : int (+ x k)))] ((wrap o) 20)))
+;; a struct with a plain field too
+(defn r6 [k : int] : int
+  (let [o (Two (fn [x : int] : int (* x k)) 5) f (wrap2 o)] (+ (f 1) (f 2))))
+;; a performing caller: reaped at the entry boundary, after every resume
+(defn c1 [k : int] : int
+  (let [o (Only (fn [x : int] : int (+ x k))) f (wrap o) j (perform (Ask))] (f j)))
+
+(defn main [] : int
+  (println (a7 7))                                                 ; 9
+  (println (r4 1))                                                 ; 11
+  (println (r5 1))                                                 ; 21
+  (println (r6 3))                                                 ; 8 + 11 = 19
+  (println (handle (c1 4) (Ask [] k) (resume k 6)))                ; 10
+  (println (handle (c1 4) (Ask [] ^multishot k) (+ (k 1) (k 2))))  ; 5 + 6 = 11
+  0)

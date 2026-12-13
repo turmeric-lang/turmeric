@@ -1488,6 +1488,15 @@ struct Binding {
      * goes; the env's glue does not own it.  A fresh closure passed there dies
      * with the env (hoist_borrowed_closure_args). */
     uint32_t            fresh_closure_captured_params;
+    /* fnfield-struct-handed-on-still-leaks (a7): the same for a parameter
+     * that is a closure-owning by-value struct the closure captures and only
+     * reads -- `(defn wrap [o : Only] (fn [x] ((. o g) x)))`.  The env holds
+     * a copy whose closures it does not own (its glue frees the box alone),
+     * so a caller's owner struct handed there lives as long as the result
+     * does, and is the caller's to free once that is dead.  Read only by the
+     * escape walk (esc_factory_call_args); kept apart from the closure mask,
+     * whose other readers hoist or take over closure arguments. */
+    uint32_t            fresh_closure_captured_struct_params;
     /* ...and on a hoisted `__borrowc` temp passed at such a position: the
      * combinator whose result env holds it.  Handing it to that combinator is
      * not an escape -- the call's result is itself a hoisted temp a

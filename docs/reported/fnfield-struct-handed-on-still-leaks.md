@@ -1,10 +1,12 @@
-# A closure-owning struct captured by a closure a function returns still leaks
+# A closure-owning struct handed through a generic still leaks
 
 **Severity: low (a leak, 24 B per closure env per call).** Found 2026-12-03
 fixing
 [fnfield-moved-struct-lent-to-reader-leaks](../archive/fnfield-moved-struct-lent-to-reader-leaks.md).
 Independent of `--enable=owned-containers`. These shapes leaked before that
-fix. **`b1` and `a3` are fixed since 2026-12-13** (below); `a7` still leaks.
+fix. **`b1`, `a3` and `a7` are fixed since 2026-12-13** (below); what is
+left is a struct handed through a generic that is not itself an identity
+(`idg2`, `pick`).
 
 ## Repro
 
@@ -59,16 +61,33 @@ and returns what it stored. `p` frees the closure on both paths. Fixture
 `fnfield-struct-through-generic-identity-freed` (leak-checked, both flag
 arms).
 
-Still leaking, never freed early: an identity through another generic,
+## Fixed: `a7`, a factory whose closure captures the struct (2026-12-13)
+
+The closure `wrap` returns captures `o`, and its env's glue frees the box
+alone, never the captured struct's closures, so the caller's `o` stayed
+their only owner -- but the hand-off counted as a move (a fn-typed result
+can carry the struct), so the binder was never asked to free them. A
+factory whose body is a lambda capturing a closure-owning struct parameter
+and only reading it (calls through its field, reads its other fields) now
+says so (`fresh_closure_captured_struct_params`, `elab_fns.c`, beside the
+closure-parameter mask and kept apart from it). The caller's hand-off to
+such a position is then not a move (`fnfield_moves_are_call_args`), and the
+struct walk treats the result's binder as another name for the struct
+(`esc_factory_call_args`): calling it, lending it to a reader, or calling
+the result at once keeps the struct in, so the binder frees its closures at
+scope exit -- or at the entry boundary in a performing function. Returning
+the result, storing it, or handing it to a callee that keeps it is an
+escape, as before. Fixtures `fnfield-struct-captured-by-factory-result-freed`
+(leak-checked, 144 B in 6 allocations before) and
+`fnfield-struct-captured-by-factory-result-kept`.
+
+## Still leaking
+
+Never freed early: an identity through another generic,
 `(defn idg2 [A] [x : A] : A (idg x))` (its `resalias` bit is clear), and the
 struct a generic `pick` does not return.
 
-## Root cause
-
-- **`a7`**: the closure `wrap` returns captures `o`. Freeing that closure
-  frees its env but not the captured struct's closure fields.
-
 ## Fix directions
 
-- `a7`: closure drop glue that runs a captured struct's `drop_fnfields_<T>`
-  when the closure was the struct's last owner.
+- `idg2`: let the resalias fixed point follow a call of a generic identity
+  that hands the parameter back (`call_hands_back_arg`).

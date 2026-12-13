@@ -16,6 +16,7 @@
 bool closure_binding_escapes(const Expr *e, const Binding *b);
 bool expr_subtree_has_inline_c(const Expr *e);
 bool closure_env_drop_frees_box_only(const struct Closure *c);   /* emit_core.c */
+bool fnfield_struct_escapes(const Expr *scope, const Binding *h, const Expr *ignore);
 bool call_hands_back_arg(const Expr *c, uint32_t *idx);               /* emit_core.c */
 /* dynamic-returned-closure-env-is-never-freed: the `any` walk with the
  * self-application slots admitted, defined emit-side. */
@@ -15517,6 +15518,24 @@ Expr *elab_defn(Elab *e, const Form *call) {
             }
             b->returns_fresh_closure = _ok;
             b->fresh_closure_captured_params = _ok ? _pmask : 0;
+            /* fnfield-struct-handed-on-still-leaks (a7): a closure-owning
+             * struct parameter the lambda captures and only reads (calls
+             * through its closure field, reads its other fields), when the
+             * env's glue frees the box alone. */
+            uint32_t _spmask = 0;
+            if (_ok && _bare == _fc && _c->fn->body && closure_env_drop_frees_box_only(_c) &&
+                !expr_subtree_has_inline_c(_c->fn->body)) {
+                for (uint8_t _ci = 0; _ci < _c->n_captures; _ci++) {
+                    const Binding *_cb = _c->captures[_ci];
+                    if (!_cb || !_cb->is_param || _cb->is_mut || _cb->is_mut_cell ||
+                        !elab_type_owns_boxed_fnfield(_cb->type))
+                        continue;
+                    if (fnfield_struct_escapes(_c->fn->body, _cb, NULL)) continue;
+                    for (uint32_t _pi = 0; _pi < n_params && _pi < 32; _pi++)
+                        if (params[_pi] == _cb) { _spmask |= 1u << _pi; break; }
+                }
+            }
+            b->fresh_closure_captured_struct_params = _spmask;
         } else if (_fc && _fc->kind == EX_CALL && !_fc->as.call_.fn_expr &&
                    !_fc->as.call_.is_poly_call && _fc->as.call_.fn_binding &&
                    _fc->as.call_.fn_binding != b &&
