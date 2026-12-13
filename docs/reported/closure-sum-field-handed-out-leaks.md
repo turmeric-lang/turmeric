@@ -137,8 +137,8 @@ match copied the value out of, and drops its other fields
 arms; 4872 B in 231 allocations before, 0 now) and
 `closure-handed-out-of-match-on-fresh-local-kept`: the local named again, an
 arm that stores the binder, has a guard or answers a lambda over it, a
-parameter, a call between constructor and match, a binder that escapes from a
-later binding.
+parameter, a binder that escapes from a later binding (its `get-after-call`,
+a call between constructor and match, is stamped since 2026-12-13, below).
 
 ## What still leaks
 
@@ -242,9 +242,24 @@ since 2026-12-13, so the caller frees it. `fn_tail_match_hands_out_payload`
 follows a value that is a `let` local to its init when the value is the
 local's only mention and everything evaluated after its binding is pure
 (`fn_tail_path_pure_after`), as for the steps after the constructor. A
-local a stored lambda also captures (`local-return-captured`) or one
-returned after a `println` (`local-return-after`) is not stamped; both are
-in the kept fixture.
+local a stored lambda also captures (`local-return-captured`) is not
+stamped; it is in the kept fixture.
+
+Since 2026-12-13 those steps need not be pure, only unable to suspend:
+`get-after-call`, a `println` between the constructor and the match, and
+`get-local-return-after`, a `println` before the local is returned, are
+stamped, and so is a step that calls a function that prints, or a
+constructor argument that prints while it builds the other field. The
+worry the purity test stood for is a continuation resumed twice, which
+would hand one lambda out twice; nothing that cannot suspend captures one
+(`fn_tail_may_suspend`, `src/compiler/elab_fns.c`). It is stricter than
+the CPS coloring: a perform, shift, reset, handler, resume, call/cc, yield
+or await anywhere in the step, a lambda's body included; a call through a
+value; a function value or an `any` handed to a builtin or a C function;
+inline C (`#lang r7rs`'s call/cc re-enters by copying the stack); or a
+callee whose body may, followed by name. A step that can suspend has no
+fixture: a capturing lambda in a body that performs evicts the function
+from the CPS backend today, so the shape does not compile.
 
 ## Root cause
 
@@ -262,13 +277,10 @@ Fixture `closure-sum-sibling-of-handed-out-binder-kept` (known-leak) pins
 what is left of the `get-second` / `get-local` family, each still correct:
 
 - A function whose tail `match` does more than answer its binder (`(do
-  (println (f 1)) g)`, `(do (set! keep f) g)`), matches an alias of the
-  local, or runs a step that is not pure between the constructor and the
-  match (`get-after-call`, a `println`) is not stamped, so its caller never
-  frees what it returns. For the impure step, the stamp's worry is a
-  continuation resumed twice; a function that cannot suspend at all (no
-  `perform` reachable) has no such continuation, so the purity test could
-  stand down there.
+  (println (f 1)) g)`, `(do (set! keep f) g)`) or matches an alias of the
+  local is not stamped, so its caller never frees what it returns. An arm
+  whose statements before the binder cannot suspend and do not name it could
+  be admitted the way the steps before the match are.
 - An outer `let` local that hands the closure on -- to a second name or a
   lambda's capture -- or lives in a function that performs. The CPS path's
   let release admits a lambda or a fresh call (`cps_fresh_call_env_freeable`,

@@ -2,8 +2,10 @@
 ;; `match` at a function's tail hands out a payload binder, but the caller
 ;; cannot be told the closure is fresh.  The local is named again, an arm
 ;; stores the binder or has a guard, an arm answers a lambda over the binder,
-;; the sum came in as a parameter, a call runs between the constructor and the
-;; match (it could resume twice), or the binder escapes from a later binding.
+;; the sum came in as a parameter, or the binder escapes from a later binding.
+;; get-after-call runs a call between the constructor and the match; since
+;; 2026-12-13 a step that cannot suspend no longer stops the stamp, so the
+;; caller frees what it hands out.
 ;; Each closure stays callable; what nothing owns still leaks.  get-second
 ;; hands out one of two closures; since 2026-12-13 the local frees the other
 ;; (closure-sum-sibling-of-handed-out-binder-freed).  Not leak-checked.  Flag-off: --enable=owned-containers refuses the stores

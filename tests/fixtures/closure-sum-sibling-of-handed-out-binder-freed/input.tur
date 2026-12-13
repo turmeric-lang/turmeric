@@ -7,13 +7,16 @@
 ;; match copied out: the walk skips that field.  Covered: the second or the
 ;; first of two, the middle of three beside an `int`, the live arm of a
 ;; two-constructor sum beside a named function's box (an arm for the other
-;; constructor hands out a binder too, and never runs), and a pure step
-;; between the constructor and the match.  get-local*: the match is the init of an
+;; constructor hands out a binder too, and never runs), and steps between
+;; the constructor and the match that cannot suspend -- pure (get-after-step)
+;; or not (get-after-call prints, get-after-note calls a function that
+;; prints, get-noisy-arg builds the other field in a `do` that prints).  get-local*: the match is the init of an
 ;; outer let's local rather than the function's result -- that local owns
 ;; what went out and frees it after its last call, whichever arm ran (the
 ;; other arm's captureless lambda is a static box its drop keeps).
 ;; get-local-return: that local is the function's result, so the function
-;; is stamped fresh-closure-returning and the caller frees it.  The
+;; is stamped fresh-closure-returning and the caller frees it, a print after
+;; its binding included (get-local-return-after).  The
 ;; must-keep shapes are closure-sum-sibling-of-handed-out-binder-kept.
 ;; requires.leak-check holds it leak-clean.
 (defdata Two (T2 (fn [int] int) (fn [int] int)) (T0))
@@ -35,6 +38,18 @@
 (defn get-lr [k : int] : (fn [int] int)
   (let [o (R2 (fn [x : int] : int (+ x k 7)) inc1)]
     (match o (L2 f g) g (R2 p q) p)))
+(defn note [k : int] : int (do (println "note") k))
+(defn get-after-call [k : int] : (fn [int] int)
+  (let [o (T2 (fn [x : int] : int (+ x k 50)) (fn [x : int] : int (+ x k 60)))
+        z (do (println "side") 1)]
+    (match o (T2 f g) g (T0) (fn [x : int] : int x))))
+(defn get-after-note [k : int] : (fn [int] int)
+  (let [o (T2 (fn [x : int] : int (+ x k 20)) (fn [x : int] : int (+ x k 25)))
+        z (note k)]
+    (match o (T2 f g) f (T0) (fn [x : int] : int (+ x z)))))
+(defn get-noisy-arg [k : int] : (fn [int] int)
+  (let [o (T2 (fn [x : int] : int (+ x k 35)) (do (println "arg") inc1))]
+    (match o (T2 f g) f (T0) (fn [x : int] : int x))))
 (defn get-after-step [k : int] : (fn [int] int)
   (let [o (T2 (fn [x : int] : int (+ x k 50)) (fn [x : int] : int (+ x k 60)))
         z (* k 3)]
@@ -57,6 +72,11 @@
   (let [h (let [o (T2 (fn [x : int] : int (+ x k 90)) (fn [x : int] : int (* x k)))]
             (match o (T2 f g) f (T0) (fn [x : int] : int x)))]
     h))
+(defn get-local-return-after [k : int] : (fn [int] int)
+  (let [h (let [o (T2 (fn [x : int] : int (+ x k 80)) (fn [x : int] : int (* x k)))]
+            (match o (T2 f g) f (T0) (fn [x : int] : int x)))]
+    (println "after")
+    h))
 
 (defn spin [i : int acc : int] : int
   (if (= i 0)
@@ -77,4 +97,9 @@
   (println (get-local-other 4))   ; 3 + 1000     = 1003
   (println (get-local-first 4))   ; 3 + 4 + 10 + 8 = 25
   (println ((get-local-return 4) 1))  ; 1 + 4 + 90 = 95
+  (let [e (get-after-call 2)]
+    (println (e 1)))              ; side, 1 + 2 + 60 = 63
+  (println ((get-after-note 2) 1))       ; note, 1 + 2 + 20 = 23
+  (println ((get-noisy-arg 2) 1))        ; arg, 1 + 2 + 35 = 38
+  (println ((get-local-return-after 2) 1))  ; after, 1 + 2 + 80 = 83
   0)

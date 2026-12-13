@@ -9936,6 +9936,86 @@ static bool fn_tail_arg_pure(const Expr *a) {
     }
     return false;
 }
+/* get-after-call: may evaluating `x` capture a continuation that would run
+ * the rest of the function again?  The steps between the constructor and the
+ * return need not be pure -- a `println` there keeps nothing -- only unable to
+ * suspend, since a continuation resumed twice would hand the same lambda out
+ * twice.  Conservative, and it walks more than the CPS coloring does: a
+ * perform, shift, reset, handler, resume, call/cc, yield or await anywhere in
+ * `x`, a lambda's body included (a builtin or a C function may call it); a
+ * call through a value; a function value or an `any` handed to a builtin or a
+ * C function; inline C (`#lang r7rs`'s call/cc is a prelude function whose C
+ * re-enters by copying the stack); and a call of a function whose body may,
+ * followed by name, each function once, sixteen at most. */
+typedef struct { const Binding *seen[16]; int n; } FnTailSuspUd;
+static bool fn_tail_fn_may_suspend(const Binding *fb, FnTailSuspUd *u);
+static bool fn_tail_args_carry_fn(Expr *const *args, uint32_t n) {
+    for (uint32_t i = 0; i < n; i++)
+        if (args[i] && (args[i]->type.kind == TY_FN || args[i]->type.kind == TY_ANY))
+            return true;
+    return false;
+}
+static bool fn_tail_susp_visit(const Expr *x, void *ud) {
+    FnTailSuspUd *u = (FnTailSuspUd *)ud;
+    if (!x) return false;
+    switch (x->kind) {
+    case EX_PERFORM: case EX_SHIFT: case EX_SHIFT0: case EX_RESET: case EX_HANDLE:
+    case EX_RESUME: case EX_CALLCC: case EX_YIELD: case EX_AWAIT: case EX_ASYNC:
+    case EX_CLONEABLE_RESET: case EX_CLONEABLE_SHIFT: case EX_SERIAL_RESET:
+    case EX_SERIAL_SHIFT: case EX_WITH_HANDLER: case EX_COMPOSE_HANDLERS:
+    case EX_HANDLER_LIT: case EX_DISCONTINUE: case EX_CPS_CONT_APP:
+    case EX_INLINE_C: case EX_FN: case EX_FN_DEF:
+        return true;
+    case EX_CLOSURE: {
+        const struct Closure *c = x->as.closure_.closure;
+        if (!c || !c->fn || !c->fn->body) return true;
+        return fn_tail_susp_visit(c->fn->body, ud);
+    }
+    case EX_BUILTIN:
+        if (fn_tail_args_carry_fn(x->as.builtin.args, x->as.builtin.n)) return true;
+        break;
+    case EX_CALL: {
+        if (x->as.call_.fn_expr) return true;
+        if (x->as.call_.ctor) break;
+        const Binding *fb = x->as.call_.fn_binding;
+        if (fb && fb->source_binding) fb = fb->source_binding;
+        if (fb && fb->is_extern_c) {
+            if (fn_tail_args_carry_fn(x->as.call_.args, x->as.call_.n_args)) return true;
+            break;
+        }
+        if (fn_tail_fn_may_suspend(fb, u)) return true;
+        break;
+    }
+    default:
+        break;
+    }
+    return cps_visit_children(x, fn_tail_susp_visit, ud);
+}
+static bool fn_tail_fn_may_suspend(const Binding *fb, FnTailSuspUd *u) {
+    if (!fb) return true;
+    if (fb->source_binding) fb = fb->source_binding;
+    if (fb->closure_fn_binding || fb->is_param) return true;
+    for (int i = 0; i < u->n; i++) if (u->seen[i] == fb) return false;
+    if (u->n >= 16) return true;
+    u->seen[u->n++] = fb;
+    const FnDef *fd = fb->source_fn_def;
+    if (!fd || !fd->body) return true;
+    return fn_tail_susp_visit(fd->body, u);
+}
+static bool fn_tail_may_suspend(const Expr *x) {
+    FnTailSuspUd u;
+    memset(&u, 0, sizeof u);
+    return fn_tail_susp_visit(x, &u);
+}
+/* A value evaluated after the handed-out lambda exists: pure, or at least
+ * unable to suspend.  A statement likewise. */
+static bool fn_tail_step_ok(const Expr *x) {
+    return fn_tail_arg_pure(x) || !fn_tail_may_suspend(x);
+}
+static bool fn_tail_stmt_ok(const Expr *x) {
+    return rt_expr_is_pure(x) || !fn_tail_may_suspend(x);
+}
+
 /* (local-return: is everything the path evaluates after binding `j` of the
  * `let` at path[k] pure -- the later inits of that `let`, and every step of
  * the path below it?  The match tail asks it of the local it matches.) */
@@ -9943,15 +10023,15 @@ static bool fn_tail_path_pure_after(const Expr *const *path, uint32_t n, uint32_
                                     uint32_t j) {
     const Expr *LET = path[k];
     for (uint32_t q = j + 1; q < LET->as.let_.n; q++)
-        if (!fn_tail_arg_pure(LET->as.let_.bindings[q].init)) return false;
+        if (!fn_tail_step_ok(LET->as.let_.bindings[q].init)) return false;
     for (uint32_t p = k + 1; p < n; p++) {
         const Expr *P = path[p];
         if (P->kind == EX_LET) {
             for (uint32_t q = 0; q < P->as.let_.n; q++)
-                if (!fn_tail_arg_pure(P->as.let_.bindings[q].init)) return false;
+                if (!fn_tail_step_ok(P->as.let_.bindings[q].init)) return false;
         } else {
             for (uint32_t q = 0; q + 1 < P->as.do_.n; q++)
-                if (!rt_expr_is_pure(P->as.do_.items[q])) return false;
+                if (!fn_tail_stmt_ok(P->as.do_.items[q])) return false;
         }
     }
     return true;
@@ -10044,7 +10124,7 @@ static bool fn_tail_match_hands_out_payload_d(const Expr *body, int depth) {
     if (fi >= 0) {
         if ((uint32_t)fi >= init->as.call_.n_args) return false;
         for (uint32_t a = 0; a < init->as.call_.n_args; a++)
-            if ((int)a != fi && !fn_tail_arg_pure(init->as.call_.args[a])) return false;
+            if ((int)a != fi && !fn_tail_step_ok(init->as.call_.args[a])) return false;
         sumv = init->as.call_.args[fi];
         while (sumv && sumv->kind == EX_ASCRIBE) sumv = sumv->as.ascribe_.inner;
         if (!sumv || sumv->kind != EX_CALL || !sumv->as.call_.ctor ||
@@ -10052,25 +10132,14 @@ static bool fn_tail_match_hands_out_payload_d(const Expr *body, int depth) {
             return false;
     }
     for (uint32_t a = 0; a < sumv->as.call_.n_args; a++)
-        if (!fn_tail_arg_pure(sumv->as.call_.args[a])) return false;
+        if (!fn_tail_step_ok(sumv->as.call_.args[a])) return false;
     /* Named once, by the scrutinee. */
     uint32_t mentions = elab_binding_mention_count(LET->as.let_.body, L);
     for (uint32_t q = j + 1; q < LET->as.let_.n; q++)
         mentions += elab_binding_mention_count(LET->as.let_.bindings[q].init, L);
     if (mentions != 1) return false;
     /* Nothing between the constructor and the match can suspend. */
-    for (uint32_t q = j + 1; q < LET->as.let_.n; q++)
-        if (!fn_tail_arg_pure(LET->as.let_.bindings[q].init)) return false;
-    for (uint32_t p = k + 1; p < n; p++) {
-        const Expr *P = path[p];
-        if (P->kind == EX_LET) {
-            for (uint32_t q = 0; q < P->as.let_.n; q++)
-                if (!fn_tail_arg_pure(P->as.let_.bindings[q].init)) return false;
-        } else {
-            for (uint32_t q = 0; q + 1 < P->as.do_.n; q++)
-                if (!rt_expr_is_pure(P->as.do_.items[q])) return false;
-        }
-    }
+    if (!fn_tail_path_pure_after(path, n, k, j)) return false;
     /* Each arm that can run: its payload binder, or a lambda leaf. */
     for (uint32_t a = 0; a < x->as.match_.n_arms; a++) {
         const MatchArm *arm = &x->as.match_.arms[a];
