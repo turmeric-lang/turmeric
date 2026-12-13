@@ -13,9 +13,10 @@
 > is built and what is left. The open leaks and refusals are filed in
 > `docs/reported/` (the README's "Found executing owned-containers-plan ..."
 > sections). P8 (graduation) is not started, and whether to graduate is the
-> project owner's call. 2026-12-13: PR #1526 (open) carries the
-> 2026-12-10..13 work (cells, `unwrap-or`, hand-on); its forced-on gate
-> result and the regression it carries are in "What it will reject" below.
+> project owner's call. 2026-12-13: PR #1526 merged the 2026-12-10..13 work
+> (cells, `unwrap-or`, hand-on). Its forced-on gate result, and the
+> `unwrap-or` regression fixed before the merge, are in "What it will reject"
+> below.
 
 This plan is where two open reports end:
 
@@ -707,7 +708,8 @@ the flag forced on (a user experiments file enabling it for every fixture):
   still lists as open. The remaining four are a regression from #1526's
   `unwrap-or` rewrite, which fires on every `unwrap-or`, not only an
   optional container: one false TUR-E0001 and three new leaks
-  ([owned-unwrap-or-rewrite-applies-to-any-option](../reported/owned-unwrap-or-rewrite-applies-to-any-option.md)).
+  ([owned-unwrap-or-rewrite-applies-to-any-option](../archive/owned-unwrap-or-rewrite-applies-to-any-option.md),
+  fixed before the merge by `d67edfe3`; the four pass on `main`).
   No other ASan error. The whole suite was not re-run forced on.
 - **Found by P6's probes:** an annotated fn-typed global initialised from a
   `let` that yields a capturing lambda segfaults at its first call, with or

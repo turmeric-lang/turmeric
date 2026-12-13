@@ -1,5 +1,8 @@
 # owned-unwrap-or-rewrite-applies-to-any-option
 
+**RESOLVED 2026-12-13** by `d67edfe3` ("Rewrite unwrap-or to a match only
+over an optional container"), merged with #1526. See "Resolution" at the end.
+
 Severity: medium, flag only (`--enable=owned-containers`). The flag now
 refuses a correct program with a false TUR-E0001, on the compiler and on
 `--interpret` alike, and it leaks where `main` was clean. No use-after-free.
@@ -77,3 +80,21 @@ becomes a `match`:
 - Add the two repros above as flag-on fixtures (a `flags` file with
   `--enable=owned-containers`, `requires.leak-check`), so the forced-on gate
   is not the only thing that sees this.
+
+## Resolution (2026-12-13)
+
+Fixed before #1526 merged, by the first fix direction:
+`elab_owned_unwrap_or_rewrite` now rewrites only when `o` says it is an
+optional container by what it names. That is a local or parameter of that
+type, or a call of a global function declared to return one; at the let-tail
+pre-rewrite, a name the let's own vector binds is resolved through its
+initialiser. A default that builds a container in place still implies one.
+Fixture: `owned-unwrap-or-non-container` (flag on, leak-checked).
+
+Re-checked on `main` after the merge (`be8658b1`), with the flag forced on in
+the leak-check gate: `fn-param-tyvar-slot-invoked-stack-box`,
+`sum-closure-payload-dropped`, `sum-closure-payload-unwrap-dropped` and
+`zipper-basic` pass, and both repros above print `6` and `42`, leak-clean.
+
+Found while writing that fix, and filed separately:
+[owned-match-handoff-let-bound-leaks](../reported/owned-match-handoff-let-bound-leaks.md).
