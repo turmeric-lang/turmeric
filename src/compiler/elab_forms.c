@@ -983,6 +983,26 @@ static bool fnfield_struct_is_copy(Type t) {
     return !ad || ad->is_copy;
 }
 
+/* fnfield-struct-handed-on-still-leaks (a3): does `fb` return a bare type
+ * variable, `(defn idg [A] [x : A] : A x)`? */
+static bool fnfield_fn_returns_tyvar(const Binding *fb) {
+    return fb && fb->type.kind == TY_FN && fb->type.as.fn.result_full_type &&
+           fb->type.as.fn.result_full_type->kind == TY_TYVAR;
+}
+/* ...and of `need`, the parameters typed by that same variable. */
+static uint32_t fnfield_tyvar_params(const Binding *fb, Binding **params,
+                                     uint32_t n_params, uint32_t need) {
+    const Type *rt = fb->type.as.fn.result_full_type;
+    uint32_t m = 0;
+    for (uint32_t i = 0; i < n_params && i < 32; i++) {
+        if (!(need & (1u << i)) || !params[i]) continue;
+        const Type *pt = &params[i]->type;
+        if (pt->kind == TY_TYVAR && pt->as.tyvar_.name && rt->as.tyvar_.name &&
+            strcmp(pt->as.tyvar_.name, rt->as.tyvar_.name) == 0)
+            m |= 1u << i;
+    }
+    return m == need ? m : 0;
+}
 static bool fnfield_fresh_walk(const Expr *e, bool tail, Binding **params,
                                uint32_t n_params, uint32_t *need,
                                const Expr *fn_body, int depth);
@@ -1083,7 +1103,10 @@ static bool fnfield_fresh_walk(const Expr *e, bool tail, Binding **params,
             if (!b) return false;
             for (uint32_t i = 0; params && need && i < n_params && i < 32; i++) {
                 if (params[i] != b) continue;
-                if (fnfield_struct_is_copy(b->type)) return false;
+                /* (a type variable's copy question is the caller's: its
+                 * argument check reads the instantiated struct) */
+                if (b->type.kind != TY_TYVAR && fnfield_struct_is_copy(b->type))
+                    return false;
                 *need |= (1u << i);
                 return true;
             }
@@ -1123,6 +1146,12 @@ static bool fnfield_fresh_walk(const Expr *e, bool tail, Binding **params,
             if (!fb || e->as.call_.dict_arg) return false;
             if (fb->returns_fresh_fnfield) return true;
             uint32_t m = fb->fresh_fnfield_via_param_mask;
+            /* fnfield-struct-handed-on-still-leaks (a3): a generic identity,
+             * `(idg o)`, hands back the struct it is given -- but a generic
+             * body is not move-checked at its type variable, so it may also
+             * have stored it: only the parameters it keeps nowhere but its
+             * result count (resalias_fnfield_param_mask). */
+            if (fnfield_fn_returns_tyvar(fb)) m &= fb->resalias_fnfield_param_mask;
             if (!m) return false;
             for (uint32_t i = 0; i < 32; i++) {
                 if (!(m & (1u << i))) continue;
@@ -1625,6 +1654,7 @@ typedef struct FnfieldPendingParams {
     uint32_t    candidates;
     uint32_t    eager_mask;
     uint32_t    eager_resalias;
+    uint32_t    eager_reaped;
 } FnfieldPendingParams;
 typedef struct FnfieldPendingFn {
     struct FnfieldPendingFn *next;
@@ -1753,10 +1783,16 @@ void elab_stamp_fnfield_freshness(Elab *e, Binding *b, Binding **params,
     b->returns_fresh_fnfield = false;
     b->fresh_fnfield_via_param_mask = 0;
     b->fnfield_ret_param_mask = 0;
-    if (b->type.kind != TY_FN || !b->type.as.fn.result_full_type ||
-        !elab_type_owns_boxed_fnfield(*b->type.as.fn.result_full_type))
+    /* fnfield-struct-handed-on-still-leaks (a3): a function whose result is
+     * a type variable may hand back a closure-owning struct it was given --
+     * the parameters of that variable it returns.  Only that: it cannot
+     * build one. */
+    bool tyvar = fnfield_fn_returns_tyvar(b);
+    if (!tyvar &&
+        (b->type.kind != TY_FN || !b->type.as.fn.result_full_type ||
+         !elab_type_owns_boxed_fnfield(*b->type.as.fn.result_full_type)))
         return;
-    if (body) (void)fnfield_mark_field_boxes_visit(body, NULL);
+    if (body && !tyvar) (void)fnfield_mark_field_boxes_visit(body, NULL);
     /* A self-recursive producer reads its own flag at the self-call: decide
      * it as a greatest fixed point, as elab_stamp_sum_freshness does. */
     uint32_t need = 0;
@@ -1767,9 +1803,9 @@ void elab_stamp_fnfield_freshness(Elab *e, Binding *b, Binding **params,
         need = 0;
         fresh = fnfield_fresh_walk(body, true, params, n_params, &need, body, 0);
     }
-    b->returns_fresh_fnfield = fresh && need == 0;
-    b->fresh_fnfield_via_param_mask = fresh ? need : 0;
-    b->fnfield_ret_param_mask = fnfield_ret_param_mask_of(params, n_params, body);
+    b->returns_fresh_fnfield = fresh && need == 0 && !tyvar;
+    b->fresh_fnfield_via_param_mask = fresh ? (tyvar ? fnfield_tyvar_params(b, params, n_params, need) : need) : 0;
+    b->fnfield_ret_param_mask = tyvar ? 0 : fnfield_ret_param_mask_of(params, n_params, body);
     if (e && e->arena && body) {
         FnfieldPendingFn *n =
             (FnfieldPendingFn *)arena_alloc(e->arena, sizeof(FnfieldPendingFn));
@@ -1821,16 +1857,48 @@ static bool fnfield_param_refine(Binding *b, Binding **params, uint32_t n_params
     }
     return changed;
 }
+/* fnfield-struct-handed-on-still-leaks: the reaped mask's step, once
+ * nonretain_fnfield_param_mask is settled.  Its candidates are the struct
+ * parameters that mask clears (a type variable only ever hands its struct
+ * back, which this mask does not model); a self-call reads the candidate. */
+static bool fnfield_param_refine_reaped(Binding *b, Binding **params,
+                                        uint32_t n_params, const Expr *body) {
+    bool changed = false;
+    for (uint32_t i = 0; i < n_params && i < 32; i++) {
+        uint32_t bit = 1u << i;
+        if (!(b->nonretain_fnfield_reaped_param_mask & bit) ||
+            (b->nonretain_fnfield_param_mask & bit) || !params[i])
+            continue;
+        if (fnfield_struct_escapes_reaped(body, params[i], NULL)) {
+            b->nonretain_fnfield_reaped_param_mask &= ~bit;
+            changed = true;
+        }
+    }
+    return changed;
+}
+static uint32_t fnfield_reaped_candidates(Binding **params, uint32_t n_params,
+                                          uint32_t cand) {
+    uint32_t m = 0;
+    for (uint32_t i = 0; i < n_params && i < 32; i++)
+        if ((cand & (1u << i)) && params[i] && params[i]->type.kind != TY_TYVAR)
+            m |= 1u << i;
+    return m;
+}
 void elab_stamp_fnfield_param_mask(Elab *e, Binding *b, Binding **params,
                                    uint32_t n_params, const Expr *body) {
     if (!b) return;
     b->nonretain_fnfield_param_mask = 0;
     b->resalias_fnfield_param_mask = 0;
+    b->nonretain_fnfield_reaped_param_mask = 0;
     uint32_t cand = fnfield_param_candidates(params, n_params);
     if (!cand || !body || expr_contains_inline_c_block(body)) return;
     b->nonretain_fnfield_param_mask = cand;
     b->resalias_fnfield_param_mask = cand;
     for (int r = 0; r < 64 && fnfield_param_refine(b, params, n_params, body); r++)
+        ;
+    b->nonretain_fnfield_reaped_param_mask =
+        b->nonretain_fnfield_param_mask | fnfield_reaped_candidates(params, n_params, cand);
+    for (int r = 0; r < 64 && fnfield_param_refine_reaped(b, params, n_params, body); r++)
         ;
     if (e && e->arena) {
         FnfieldPendingParams *n =
@@ -1842,6 +1910,7 @@ void elab_stamp_fnfield_param_mask(Elab *e, Binding *b, Binding **params,
         n->candidates = cand;
         n->eager_mask = b->nonretain_fnfield_param_mask;
         n->eager_resalias = b->resalias_fnfield_param_mask;
+        n->eager_reaped = b->nonretain_fnfield_reaped_param_mask;
         n->next = e->fnfield_pending_params;
         e->fnfield_pending_params = n;
     }
@@ -2768,6 +2837,27 @@ void elab_fnfield_resolve_pending(Elab *e) {
                 p->b->resalias_fnfield_param_mask |= p->eager_resalias;
             }
         }
+        /* fnfield-struct-handed-on-still-leaks: the reaped mask, over the
+         * settled one, the same way. */
+        for (FnfieldPendingParams *p = pfs; p; p = p->next)
+            p->b->nonretain_fnfield_reaped_param_mask =
+                p->b->nonretain_fnfield_param_mask |
+                fnfield_reaped_candidates(p->params, p->n_params, p->candidates);
+        bool rc = true;
+        for (int r = 0; rc && r < 4096; r++) {
+            rc = false;
+            for (FnfieldPendingParams *p = pfs; p; p = p->next)
+                if (fnfield_param_refine_reaped(p->b, p->params, p->n_params, p->body))
+                    rc = true;
+        }
+        for (FnfieldPendingParams *p = pfs; p; p = p->next) {
+            if (rc)
+                p->b->nonretain_fnfield_reaped_param_mask =
+                    p->b->nonretain_fnfield_param_mask | p->eager_reaped;
+            else
+                p->b->nonretain_fnfield_reaped_param_mask |=
+                    p->b->nonretain_fnfield_param_mask | p->eager_reaped;
+        }
     }
     FnfieldPendingMove *mvs = e->fnfield_pending_moves;
     e->fnfield_pending_moves = NULL;
@@ -2922,6 +3012,10 @@ static void fnfield_resolve_ownership(FnfieldPendingLet *lets, FnfieldPendingFn 
                                             &need, f->body, 0);
             bool nf = fresh && need == 0;
             uint32_t nm = fresh ? need : 0;
+            if (fnfield_fn_returns_tyvar(b)) {   /* (a3: parameters only) */
+                nf = false;
+                nm = fnfield_tyvar_params(b, f->params, f->n_params, nm);
+            }
             if (nf != b->returns_fresh_fnfield ||
                 nm != b->fresh_fnfield_via_param_mask) {
                 b->returns_fresh_fnfield = nf;

@@ -840,6 +840,12 @@ struct Binding {
      * (elab_stamp_fnfield_param_mask) and decided again for the whole program
      * at the end (elab_fnfield_resolve_pending). */
     uint32_t      nonretain_fnfield_param_mask;
+    /* fnfield-struct-handed-on-still-leaks: the same question with a `perform`
+     * in the body not counted as an escape (fnfield_struct_escapes_reaped),
+     * for an owner that frees at the DK entry boundary, after every resume
+     * (Binding.drops_fn_fields_reaped) -- read only by that reaped walk.  A
+     * superset of the mask above. */
+    uint32_t      nonretain_fnfield_reaped_param_mask;
     /* ...and bit i when the body keeps that parameter nowhere but its result
      * (`(defn pick [h g n] (if (> n 0) h g))`, `(defn ident [x] x)`): a
      * caller's walk treats the call's result as another name for the struct

@@ -2583,7 +2583,12 @@ static bool binding_escapes_impl_x(const Expr *e, const Binding *b,
                         !g_esc_call_head_only && esc_alias_struct_value(&al, arg, 0)) {
                         const Binding *sfb = cur->as.call_.fn_binding;
                         bool reads = sfb && i < 32 &&
-                            (sfb->nonretain_fnfield_param_mask & (1u << i));
+                            ((sfb->nonretain_fnfield_param_mask & (1u << i)) ||
+                             /* fnfield-struct-handed-on-still-leaks: an owner
+                              * that frees at the DK entry boundary, after
+                              * every resume, lends to a callee that performs */
+                             (g_esc_perform_ok &&
+                              (sfb->nonretain_fnfield_reaped_param_mask & (1u << i))));
                         if (!reads && sfb && sfb->type.kind == TY_FN &&
                             i < sfb->type.as.fn.arity && sfb->type.as.fn.arg_flags &&
                             FN_ARG_FLAG(sfb->type.as.fn, i, FA_BORROW))
