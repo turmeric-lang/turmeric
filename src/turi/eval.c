@@ -10468,6 +10468,18 @@ static bool ws_has_perform(const Expr *e) {
      * handle), so a body that may panic need not leave the work stack. */
     case EX_PANIC:      return ws_has_perform(e->as.panic_.payload);
     case EX_PANIC_WITH: return ws_has_perform(e->as.panic_with_.payload);
+    /* A match performs only through its parts.  Left to the default, any
+     * lambda whose body is a match -- `(fn [] (match o (Some p) (.x p) ..))`
+     * -- read as "may perform", and a `^multishot` handle with such a
+     * lambda in its body fell back to the one-shot fiber, failing at the
+     * second resume (sum-payload-captured-by-local-lambda-freed). */
+    case EX_MATCH:
+        if (ws_has_perform(e->as.match_.scrutinee)) return true;
+        for (uint32_t i = 0; i < e->as.match_.n_arms; i++)
+            if (ws_has_perform(e->as.match_.arms[i].guard) ||
+                ws_has_perform(e->as.match_.arms[i].body))
+                return true;
+        return false;
     default:
         /* EX_CALL, EX_HANDLE, EX_TRY_CATCH, ... -- conservatively
          * assume a perform may run synchronously. */

@@ -6660,6 +6660,45 @@ void emit_sum_closure_payload_reap(EmitCtx *ctx, Buf *body, const char *name, Ty
     sum_closure_payload_walk_fmt(ctx, body, name, t, true, "__dk_reap_closure((intptr_t)", ");");
 }
 
+/* let-bound-sum-payload-captured-by-local-lambda-leaks: does the let's init
+ * `j` carry binding `i`'s payload box out of the scope?  The escape walk
+ * reads any capture of `b` as an escape, so `(let [o (mko k) f (fn [] : int
+ * (match o (Some p) (.x p) (None) 0))] (+ (f) ..))` leaked the box: the
+ * lambda's env copies the sum's header, and its glue frees none of it.  A
+ * lambda bound by this `let` keeps nothing past the scope when its body keeps
+ * nothing of the box (a pointer result is refused) and every later use of it
+ * is a call -- the question the recursive spine asks
+ * (localowned_capturing_closure_confined). */
+bool localowned_capturing_closure_confined(const Expr *init, const Binding *lb,
+                                           const Binding *b,
+                                           const Expr *const *rest,
+                                           uint32_t n_rest);   /* emit_core.c */
+static bool vsp_let_init_escapes(const Expr *e, uint32_t i, uint32_t j, bool reaped) {
+    const Binding *b = e->as.let_.bindings[i].binding;
+    const Expr *init = e->as.let_.bindings[j].init;
+    if (!(reaped ? vsp_box_binding_escapes_reaped(init, b)
+                 : vsp_box_binding_escapes(init, b)))
+        return false;
+    const Binding *lb = e->as.let_.bindings[j].binding;
+    if (j < i || !lb || lb->is_mut || lb->is_mut_cell || lb->is_global) return true;
+    const Expr *pi = init;
+    while (pi && pi->kind == EX_ASCRIBE) pi = pi->as.ascribe_.inner;
+    if (!pi || pi->kind != EX_CLOSURE) return true;
+    const Expr *rest[64];
+    uint32_t nr = 0;
+    for (uint32_t k = j + 1; k < e->as.let_.n; k++) {
+        if (nr >= 63) return true;
+        rest[nr++] = e->as.let_.bindings[k].init;
+    }
+    rest[nr++] = e->as.let_.body;
+    /* The reap list waits for every resume, so for it a `perform` in the
+     * lambda's scope is no escape of the lambda either. */
+    bool sv = reaped ? esc_perform_ok_swap(true) : false;
+    bool ok = localowned_capturing_closure_confined(init, lb, b, rest, nr);
+    if (reaped) esc_perform_ok_swap(sv);
+    return !ok;
+}
+
 static bool let_binding_vsp_box_freeable(EmitCtx *ctx, const Expr *e,
                                          uint32_t i, const LetBindDecl *d) {
     const Binding *b = e->as.let_.bindings[i].binding;
@@ -6674,7 +6713,7 @@ static bool let_binding_vsp_box_freeable(EmitCtx *ctx, const Expr *e,
      * ...))` -- a copying match on `r` is a read of this box, not an escape. */
     if (vsp_box_binding_escapes(e->as.let_.body, b)) return false;
     for (uint32_t j = 0; j < e->as.let_.n; j++)
-        if (j != i && vsp_box_binding_escapes(e->as.let_.bindings[j].init, b))
+        if (j != i && vsp_let_init_escapes(e, i, j, false))
             return false;
     return true;
 }
@@ -6701,7 +6740,7 @@ bool emit_let_binding_vsp_box_reapable(EmitCtx *ctx, const Expr *e, uint32_t i,
         return false;
     if (vsp_box_binding_escapes_reaped(e->as.let_.body, b)) return false;
     for (uint32_t j = 0; j < e->as.let_.n; j++)
-        if (j != i && vsp_box_binding_escapes_reaped(e->as.let_.bindings[j].init, b))
+        if (j != i && vsp_let_init_escapes(e, i, j, true))
             return false;
     return true;
 }

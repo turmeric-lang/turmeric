@@ -34,6 +34,12 @@ sentence above does not cover them. If you touch this file, check
 `ls docs/reported/` against it -- an index that silently omits a quarter of the
 directory is worse for triage than no index.
 
+## Found fixing cps-let-bound-sum-payload-box-leaks (filed 2026-12-13)
+
+| Report | Severity | One line |
+| --- | --- | --- |
+| [let-bound-sum-payload-captured-by-lambda-leaks](let-bound-sum-payload-captured-by-lambda-leaks.md) | low (leak, 16 B per evaluation) | A `let` local of a fresh `(Option Pt)`-shaped sum captured by a lambda leaked its payload box: the escape walk read any capture as an escape, and the env's glue frees none of it. **Narrowed the day it was filed**: a lambda the same `let` binds, whose body keeps nothing of the box and whose every later use is a call, no longer counts, on the direct and CPS paths (`vsp_let_init_escapes`; `sum-payload-captured-by-local-lambda-freed`). Still leaking: a lambda returning the box, a lambda captured by another lambda, an inline lambda argument. Flag-independent |
+
 ## Found fixing await-of-boxed-sum-payload-inner-box-leaks (filed 2026-12-13)
 
 | Report | Severity | One line |
