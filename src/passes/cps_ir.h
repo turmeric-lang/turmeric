@@ -259,8 +259,15 @@ struct CTerm {
                  const Expr *sum_let; uint32_t sum_let_idx; } tailcall;
         /* sum_let / sum_let_idx: the `let` whose `if` / `match` init this
          * join binds (sum-local-of-closure-struct-leaks); NULL otherwise. */
+        /* reap_env / reap_at_backedge (closure-sum-field-handed-out-leaks,
+         * call-head): the join binds the local a cps->direct tail call of a
+         * `returns_fresh_closure` function delivers -- `(mk i inc)`, whose body
+         * calls a closure value, so the backend does not delegate it -- and
+         * the local keeps nothing of the closure.  Its landing pad reaps it
+         * as letraw's reap_env does. */
         struct { CVar j; CVar param; CTerm *jbody; CTerm *body;
-                 const Expr *sum_let; uint32_t sum_let_idx; }            letcont;
+                 const Expr *sum_let; uint32_t sum_let_idx;
+                 bool reap_env; bool reap_at_backedge; }                  letcont;
         struct { CAtom cond; CTerm *then_; CTerm *else_; }                if_;
         /* is_catch (cps-catch-unwind-cannot-cross-an-effect-capture): the
          * reset is a `catch-unwind` / `catch-panic-of` whose thunk was written

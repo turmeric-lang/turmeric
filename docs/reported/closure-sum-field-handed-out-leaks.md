@@ -275,6 +275,22 @@ and its escape test over the whole arm keeps a sibling the arm stores. Under
 `tur-owned-place-replace`, which the walk lets by: the owned bookkeeping
 frees or parks the word it is handed and never calls it.
 
+A call of such a function in a self-tail loop, `((mk i inc) 1)` or `(let [g
+(mk i inc)] (g 1))`, is freed on the CPS path since 2026-12-13. A callee
+whose body calls a closure value is not delegated whole: the call lowers to
+a cps->direct tail call into a local join whose parameter is the binder (the
+elaborator's `__call_head` local for the first), and nothing reaped the
+fresh closure it landed there -- 24 B a turn. `cps_bind_let_init`
+(`src/passes/cps_ir.c`) now asks the question `cps_fresh_call_env_freeable`
+asks of a delegated call, without the delegation test, and marks the join;
+its landing pad registers the closure on the entry's reap list and, when
+every use is a call, frees it at the loop's backedge, as letraw's `reap_env`
+does (`src/compiler/emit_cps_ir.c`). Fixture
+`closure-fresh-call-head-in-cps-loop-freed` (leak-checked, both flag arms;
+7200 B in 300 allocations before, 0 now): a call head, a `let` local, a
+loop that performs (reaped when the entry returns) and one that stores the
+closure, which stays callable.
+
 ## Root cause
 
 The caller frees what a call returns only when the callee is known to return
@@ -293,12 +309,6 @@ what is left of the `get-second` / `get-local` family, each still correct:
 - A function whose tail `match` arm answers a lambda over its binders
   (`get-wrap`) or matches an alias of the local (`get-alias`) is not
   stamped, so its caller never frees what it returns.
-- A self-tail loop's call of a stamped function whose body calls a closure
-  value, `((mk i inc) 1)`, is not delegated whole: it lowers to a cps->direct
-  tail call into a local join whose parameter is the binder, and nothing
-  reaps the fresh closure there (`cps_bind_let_init`, `src/passes/cps_ir.c`);
-  letraw's `reap_env` does for a delegated call. The freed fixture calls its
-  arm-statement shapes from `main` for that reason.
 - An outer `let` local that hands the closure on -- to a second name or a
   lambda's capture -- or lives in a function that performs. The CPS path's
   let release admits a lambda or a fresh call (`cps_fresh_call_env_freeable`,

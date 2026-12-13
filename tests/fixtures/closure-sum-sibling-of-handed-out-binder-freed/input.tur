@@ -13,10 +13,10 @@
 ;; prints, get-noisy-arg builds the other field in a `do` that prints).
 ;; An arm may run statements before its binder when they cannot suspend and
 ;; keep nothing of it: get-call-first calls the other binder, get-call-self
-;; the one it hands out, get-fld-print prints over a struct's field.  (These
-;; are called from `main`: a self-tail loop's call head goes through the CPS
-;; path, which does not yet free a callee's fresh result whose body calls a
-;; closure.)  get-local*: the match is the init of an
+;; the one it hands out, get-fld-print prints over a struct's field.  (In a
+;; self-tail loop, spin-arm, the CPS path frees what they hand out too:
+;; closure-fresh-call-head-in-cps-loop-freed.)  get-local*: the match is the
+;; init of an
 ;; outer let's local rather than the function's result -- that local owns
 ;; what went out and frees it after its last call, whichever arm ran (the
 ;; other arm's captureless lambda is a static box its drop keeps).
@@ -67,6 +67,10 @@
 (defn get-fld-print [k : int] : (fn [int] int)
   (let [w (V (B (fn [x : int] : int (+ x k))) 3)]
     (match (.b w) (B h) (do (println "fld") h) (E) (fn [x : int] : int x))))
+(defn spin-arm [i : int acc : int] : int
+  (if (= i 0)
+    acc
+    (spin-arm (- i 1) (+ acc ((get-call-self i) 1)))))
 (defn get-after-step [k : int] : (fn [int] int)
   (let [o (T2 (fn [x : int] : int (+ x k 50)) (fn [x : int] : int (+ x k 60)))
         z (* k 3)]
@@ -122,4 +126,5 @@
   (println ((get-call-first 2) 1))   ; 1 + 2 + 300 = 303, then 1 + 2 + 400 = 403
   (println ((get-call-self 2) 1))    ; 0 + 2 + 60 = 62, then 63
   (println ((get-fld-print 2) 1))    ; fld, 3
+  (println (spin-arm 3 0))           ; 63 62 61, then (1 + i + 60) over 1..3 = 189
   0)

@@ -1834,6 +1834,18 @@ static CTerm *cps_bind_let_init(CpsB *b, const Expr *let, uint32_t idx, CVar bx,
                 c->as.tailcall.kont.id == u->as.letcont.j.id) {
                 c->as.tailcall.sum_let = let;
                 c->as.tailcall.sum_let_idx = idx;
+                /* closure-sum-field-handed-out-leaks (call-head): a call of
+                 * a `returns_fresh_closure` function lands a fresh env in the
+                 * binder -- the elaborator's `__call_head` of `((mk i inc)
+                 * 1)`, or a `let` local -- which nothing freed.
+                 * cps_fresh_call_env_freeable's question without its
+                 * delegation test; the landing pad registers the env. */
+                if (pinit && pinit->kind == EX_CALL && pinit->as.call_.fn_binding &&
+                    pinit->as.call_.fn_binding->returns_fresh_closure &&
+                    !closure_let_binding_escapes_reaped(let, idx)) {
+                    u->as.letcont.reap_env = true;
+                    u->as.letcont.reap_at_backedge = cps_closure_only_invoked(let, idx);
+                }
                 break;
             }
             /* sum-local-of-closure-struct-leaks: an `if` / `match` init

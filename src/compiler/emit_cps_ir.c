@@ -11750,7 +11750,28 @@ static void emit_term_inner(CE *ce, const CTerm *t) {
                     emit_let_vsp_box_reap(ce, t->as.letcont.sum_let,
                                           t->as.letcont.sum_let_idx, bct, pn);
             }
+            /* closure-sum-field-handed-out-leaks (call-head): the fresh closure
+             * the one cps->direct tail call into this pad delivered (the
+             * binder keeps nothing of it: cps_bind_let_init) -- reaped as
+             * letraw's reap_env is, at the outermost entry's exit, or at a
+             * self-tail backedge once every use was a call.  The slot is a
+             * function-scope local, so the backedge can name it. */
+            bool lc_loop_reap = false;
+            const char *rct = t->as.letcont.reap_env
+                ? binder_ctype_full(ce->ctx, t->as.letcont.param.ty, t->as.letcont.param.type)
+                : NULL;
+            size_t rL = rct ? strlen(rct) : 0;
+            if (rct && (strcmp(rct, "int64_t") == 0 || (rL >= 1 && rct[rL - 1] == '*'))) {
+                ce_line(ce, "__dk_reap_closure((tur_dkw)%s);", pn);
+                if (t->as.letcont.reap_at_backedge && ce->self_out &&
+                    ce->out == ce->self_out &&
+                    ce->n_loop_reaps < sizeof ce->loop_reaps / sizeof ce->loop_reaps[0]) {
+                    ce->loop_reaps[ce->n_loop_reaps++] = strdup(pn);
+                    lc_loop_reap = true;
+                }
+            }
             emit_term(ce, t->as.letcont.jbody);
+            if (lc_loop_reap) free(ce->loop_reaps[--ce->n_loop_reaps]);
             free(pn);
             break;
         }
