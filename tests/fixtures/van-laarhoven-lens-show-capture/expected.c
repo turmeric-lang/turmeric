@@ -2970,6 +2970,28 @@ __attribute__((unused)) static void __dk_reap_spine(void (*drop)(void *), const 
     memcpy((void *)(h + 1), v, n);
     __dk_reap_push((void *)h, 5);
 }
+typedef struct { void (*glue)(void *); void *p; } __dk_glue_box;
+__attribute__((unused)) static void __dk_glue_box_drop(void *v) {
+    __dk_glue_box *g = (__dk_glue_box *)v; g->glue(g->p);
+}
+__attribute__((unused)) static bool __dk_glue_box_in(void **v, const unsigned char *kind, size_t n, const void *p) {
+    for (size_t i = n; i-- > 0; ) {
+        if (kind[i] != 5) continue;
+        __dk_spine_hdr *h = (__dk_spine_hdr *)v[i];
+        if (h->drop == __dk_glue_box_drop && ((__dk_glue_box *)(h + 1))->p == p) return true;
+    }
+    return false;
+}
+__attribute__((unused)) static void __dk_reap_glue_once(void (*glue)(void *), void *p) {
+    if (!p) return;
+    if (__dk_reap_n && __dk_reap_kind[0] == 6) {
+        __dk_parked *s = (__dk_parked *)__dk_reap_v[0];
+        if (__dk_glue_box_in(s->v, s->kind, s->n, p)) return;
+    }
+    if (__dk_glue_box_in(__dk_reap_v, __dk_reap_kind, __dk_reap_n, p)) return;
+    __dk_glue_box g = { glue, p };
+    __dk_reap_spine(__dk_glue_box_drop, &g, sizeof g);
+}
 __attribute__((unused)) static void __dk_reap_free1(void *p, unsigned char kd) {
     if (kd == 1) dk_free((DK *)p);
     else if (kd == 2) TUR_CLOSURE_DROP(p);
