@@ -1396,6 +1396,10 @@ void emit_vsp_set_pop(uint32_t mark);
  * cannot drift. */
 bool sum_box_reader_name(const char *nm);
 extern bool g_esc_vsp_plain;   /* emit_core.c (generic-sum-wide-struct-box-has-no-owner) */
+bool sum_type_plain_data(Type rt);
+bool sum_box_plain_binding_escapes(const Expr *e, const Binding *b, const Expr *ignore,
+                                   bool reaped,
+                                   bool (*set_ok)(const Expr *, void *), void *ud);
 bool vsp_param_is_nonretaining(const Expr *body, const Binding *p,
                                bool result_cannot_carry);
 bool sum_param_is_nonretaining(const Expr *body, const Binding *p,

@@ -82,9 +82,17 @@ read too (`rd2` lending on to `rd`). Only the `let` local's scope-exit
 free reads it, and only for plain data (`g_esc_vsp_plain`): there a match
 binder is a copy and the box is all a callee could keep. A callee that
 stores the value, returns it, or performs keeps the box. Fixture
-`generic-sum-wide-struct-lent-freed` (leak-checked, both flag arms; 9728 B
-in 557 allocations before, 0 now); `generic-sum-wide-struct-field-match`,
+`generic-sum-wide-struct-lent-freed` (leak-checked, both flag arms; 12960
+B in 759 allocations before, 0 now); `generic-sum-wide-struct-field-match`,
 whose `(hold-sum h)` leaked 16 B, is leak-checked now too.
+
+The same allowance reaches a producer: `(let [h (Has ..)] (do (rd h) h))`
+or `(do (match h (Has p v) (set! gq p) ..) h)` hands its caller the only
+box, so the producer is stamped `returns_fresh_sum_box` and the caller's
+local frees it. `fresh_let_binding_returned` (`src/compiler/elab_fns.c`)
+asks its escape question through `sum_box_plain_binding_escapes` when the
+local's sum is plain data (`sum_type_plain_data`, `emit_core.c`, which the
+emitter's copy and lend rules now share).
 
 Writing it found two older bugs in the same walk, fixed with it (fixture
 `sum-param-stored-by-callee-kept`):
@@ -118,12 +126,12 @@ Still leaking:
   free runs at the top of the arm, before the body, and that binder is an
   SR4 borrow of the box, not a copy (see "A match on a fresh call" below);
 - a `^mut` global's every `set!`, and a `(Hold (Vec int))` local;
-- the caller's local of a call whose callee returns a `let` local it also
-  lends, `(let [h (Has ..)] (do (rd h) h))`, or returns a copy of one,
-  `(let [h (Has ..) j h] j)`. The callee is not stamped
+- the caller's local of a call whose callee returns a copy of a `let`
+  local, `(let [h (Has ..) j h] j)`, or returns it from inside an `if` or
+  `match` arm, or performs before returning it. The callee is not stamped
   `returns_fresh_sum_box`: `fresh_let_binding_returned`
-  (`src/compiler/elab_fns.c`) reads the lend as an escape (the mask above)
-  and only follows a binding whose own init is fresh, not a copy's.
+  (`src/compiler/elab_fns.c`) follows only a binding whose own init is
+  fresh, returned through `do` and ascriptions.
 
 ## Root cause
 

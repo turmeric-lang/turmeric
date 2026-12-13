@@ -13,6 +13,8 @@
 (def ^mut g2 : (Hold int) (Gone))
 (def ^mut gp : P3 (P3 0 0 0))
 (def ^mut gf : (fn [] int) (fn [] : int 0))
+(def ^mut g3 : (Hold int) (Gone))
+(def ^mut gq : Pos (Pos 0 0))
 
 (defn rd [h : (Hold int)] : int
   (match h
@@ -97,6 +99,33 @@
     (do (set! g2 (ident h))
         0)))
 
+;; A producer that lends its local, or matches it, before returning it
+;; hands its caller the only box: the caller's local frees it.
+(defn lend-then-return [k : int] : (Hold int)
+  (let [h (Has (Pos k 4) 5)]
+    (do (rd h)
+        h)))
+
+(defn match-then-return [k : int] : (Hold int)
+  (let [h (Has (Pos k 4) 5)]
+    (do (match h
+          (Has p v) (set! gq p)
+          (Gone)    nil)
+        h)))
+
+;; Kept: stores it before returning it.
+(defn stash-then-return [k : int] : (Hold int)
+  (let [h (Has (Pos k 4) 5)]
+    (do (set! g3 h)
+        h)))
+
+(defn churn-returned [n : int acc : int] : int
+  (if (= n 0)
+    acc
+    (churn-returned (- n 1)
+                    (+ acc (+ (let [a (lend-then-return n)] (rd a))
+                              (let [b (match-then-return n)] (rd b)))))))
+
 (defn churn [n : int acc : int] : int
   (if (= n 0)
     acc
@@ -130,4 +159,10 @@
   (println (rd g2))
   (println (churn 100 0))
   (println (perform-loop 50 0))
+  (println (let [a (lend-then-return 10)] (rd a)))
+  (println (let [a (match-then-return 11)] (rd a)))
+  (println (. gq x))
+  (println (let [a (stash-then-return 12)] (rd a)))
+  (println (rd g3))
+  (println (churn-returned 100 0))
   0)

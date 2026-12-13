@@ -4016,6 +4016,74 @@ bool sum_box_mut_binding_escapes(const Expr *e, const Binding *b, const Expr *ig
     return r;
 }
 
+/* generic-sum-wide-struct-box-has-no-owner: plain data -- every field of
+ * every constructor a scalar, or a struct of scalars (boxed or not).  A copy
+ * of such a sum, or of a binder matched out of it, shares its payload box and
+ * nothing else; and nothing but that box's owner frees any of it, on either
+ * flag arm.  `t` resolved (no type variable is plain). */
+static bool plain_scalar_kind(TypeKind k) {
+    switch (k) {
+        case TY_INT: case TY_BOOL: case TY_FLOAT: case TY_NIL:
+        case TY_INT8: case TY_INT16: case TY_INT32: case TY_INT64:
+        case TY_UINT8: case TY_UINT16: case TY_UINT32: case TY_UINT64:
+        case TY_FLOAT32: case TY_FLOAT64:
+            return true;
+        default:
+            return false;
+    }
+}
+static bool plain_struct_def(const AdtDef *sd, int depth) {
+    if (!sd || depth > 4 || sd->is_heap || sd->is_opaque || sd->n_ctors != 1 ||
+        !sd->ctors || !sd->ctors[0] || sd->needs_drop_glue)
+        return false;
+    const CtorDef *c = sd->ctors[0];
+    for (uint32_t fi = 0; fi < c->n_fields; fi++) {
+        const Type *ft = c->fields[fi].full_type;
+        if (plain_scalar_kind(ft ? ft->kind : c->fields[fi].kind)) continue;
+        if (ft && ft->kind == TY_ADT && plain_struct_def(ft->as.adt_.def, depth + 1))
+            continue;
+        return false;
+    }
+    return true;
+}
+bool sum_type_plain_data(Type rt) {
+    AdtDef *def = NULL;
+    Type args[16];
+    uint8_t n_args = 0;
+    if (!type_extract_adt_app(&rt, &def, args, &n_args) || !def) return false;
+    if (def->is_heap || def->is_opaque || !def->ctors || def->is_self_recursive)
+        return false;
+    for (uint32_t ci = 0; ci < def->n_ctors; ci++) {
+        const CtorDef *c = def->ctors[ci];
+        if (!c) return false;
+        for (uint32_t fi = 0; fi < c->n_fields; fi++) {
+            if (!c->fields[fi].full_type) return false;
+            Type r = substitute_adt_app_type_owned(c->fields[fi].full_type, def, args);
+            bool ok = plain_scalar_kind(r.kind) ||
+                      (r.kind == TY_ADT && plain_struct_def(r.as.adt_.def, 0));
+            free_struct_app_type(r);
+            if (!ok) return false;
+        }
+    }
+    return true;
+}
+
+/* ...and the freshness walk above (sum_box_mut_binding_escapes) for a local
+ * of such a sum: a copying match on it is a read, and so is a lend to a
+ * callee whose nonretain_vsp_param_mask bit is set -- the producer's
+ * `(let [h (Has ..)] (do (rd h) h))` hands out the only box. */
+bool sum_box_plain_binding_escapes(const Expr *e, const Binding *b, const Expr *ignore,
+                                   bool reaped,
+                                   bool (*set_ok)(const Expr *, void *), void *ud) {
+    bool sv_perform = g_esc_perform_ok, sv_plain = g_esc_vsp_plain;
+    if (reaped) g_esc_perform_ok = true;
+    g_esc_vsp_plain = true;
+    bool r = vsp_mut_box_binding_escapes(e, b, ignore, set_ok, ud);
+    g_esc_vsp_plain = sv_plain;
+    g_esc_perform_ok = sv_perform;
+    return r;
+}
+
 bool catch_box_binding_escapes_except(const Expr *e, const Binding *b,
                                       const Expr *ignore) {
     return binding_escapes_impl(e, b, /*allow_box_accessors=*/true, ignore);

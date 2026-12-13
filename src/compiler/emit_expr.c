@@ -7355,45 +7355,10 @@ bool emit_sum_closure_payload_reap_once(EmitCtx *ctx, Buf *body, const char *nam
  * (localowned_capturing_closure_confined). */
 bool localowned_capturing_closure_confined_let(const Expr *let, uint32_t j,
                                                const Binding *b);  /* emit_core.c */
-/* generic-sum-wide-struct-box-has-no-owner (a copy): plain data -- every
- * field of every constructor a scalar, or a struct of scalars (boxed or
- * not).  A copy of such a sum shares its payload box and nothing else, and
- * no owner but that box's frees any of it, on either flag arm. */
-static bool vsp_plain_struct(const AdtDef *sd, int depth) {
-    if (!sd || depth > 4 || sd->is_heap || sd->is_opaque || sd->n_ctors != 1 ||
-        !sd->ctors || !sd->ctors[0] || sd->needs_drop_glue)
-        return false;
-    const CtorDef *c = sd->ctors[0];
-    for (uint32_t fi = 0; fi < c->n_fields; fi++) {
-        const Type *ft = c->fields[fi].full_type;
-        if (sum_payload_scalar_kind(ft ? ft->kind : c->fields[fi].kind)) continue;
-        if (ft && ft->kind == TY_ADT && vsp_plain_struct(ft->as.adt_.def, depth + 1))
-            continue;
-        return false;
-    }
-    return true;
-}
+/* generic-sum-wide-struct-box-has-no-owner (a copy): plain data
+ * (sum_type_plain_data, emit_core.c). */
 static bool vsp_sum_plain_data(EmitCtx *ctx, Type t) {
-    Type rt = emit_resolve_type(ctx, t);
-    AdtDef *def = NULL;
-    Type args[16];
-    uint8_t n_args = 0;
-    if (!type_extract_adt_app(&rt, &def, args, &n_args) || !def) return false;
-    if (def->is_heap || def->is_opaque || !def->ctors || def->is_self_recursive)
-        return false;
-    for (uint32_t ci = 0; ci < def->n_ctors; ci++) {
-        const CtorDef *c = def->ctors[ci];
-        if (!c) return false;
-        for (uint32_t fi = 0; fi < c->n_fields; fi++) {
-            if (!c->fields[fi].full_type) return false;
-            Type r = substitute_adt_app_type_owned(c->fields[fi].full_type, def, args);
-            bool ok = sum_payload_scalar_kind(r.kind) ||
-                      (r.kind == TY_ADT && vsp_plain_struct(r.as.adt_.def, 0));
-            free_struct_app_type(r);
-            if (!ok) return false;
-        }
-    }
-    return true;
+    return sum_type_plain_data(emit_resolve_type(ctx, t));
 }
 static bool vsp_let_init_escapes_d(EmitCtx *ctx, const Expr *e, uint32_t i, uint32_t j,
                                    bool reaped, int depth) {

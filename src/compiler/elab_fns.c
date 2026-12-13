@@ -45,6 +45,13 @@ bool sum_box_binding_escapes_reaped(const Expr *e, const Binding *b,
 bool sum_box_mut_binding_escapes(const Expr *e, const Binding *b, const Expr *ignore,
                                  bool reaped,
                                  bool (*set_ok)(const Expr *, void *), void *ud);
+/* generic-sum-wide-struct-box-has-no-owner: the walk above for a sum of
+ * plain data (sum_type_plain_data), where a copying match and a lend to a
+ * non-retaining callee are reads. */
+bool sum_type_plain_data(Type rt);
+bool sum_box_plain_binding_escapes(const Expr *e, const Binding *b, const Expr *ignore,
+                                   bool reaped,
+                                   bool (*set_ok)(const Expr *, void *), void *ud);
 /* ... and the freshness walk in that mode (fresh_sum_walk below). */
 static bool g_fresh_reaped = false;
 /* any-widen-deep-drop-frees-borrowed-children: the predicate that decides
@@ -205,9 +212,16 @@ static bool fresh_let_binding_returned(const Expr *e, Binding **params,
                             need ? &sub : NULL))
             return false;
         bool (*set_ok)(const Expr *, void *) = b->is_mut ? fresh_set_value_ok : NULL;
+        /* generic-sum-wide-struct-box-has-no-owner: for a sum of plain data a
+         * copying match and a lend to a callee that keeps none of it are
+         * reads (sum_box_plain_binding_escapes). */
+        bool (*esc)(const Expr *, const Binding *, const Expr *, bool,
+                    bool (*)(const Expr *, void *), void *) =
+            sum_type_plain_data(b->type) ? sum_box_plain_binding_escapes
+                                         : sum_box_mut_binding_escapes;
         for (uint32_t k = 0; k < e->as.let_.n; k++)
-            if (k != j && sum_box_mut_binding_escapes(e->as.let_.bindings[k].init, b,
-                                                      NULL, g_fresh_reaped, set_ok, NULL))
+            if (k != j && esc(e->as.let_.bindings[k].init, b, NULL, g_fresh_reaped,
+                              set_ok, NULL))
                 return false;
         /* (an owned-containers drop trailing the value -- a guard that reads
          * `b`'s words to decide whether to free an argument `b` may wrap,
@@ -218,11 +232,10 @@ static bool fresh_let_binding_returned(const Expr *e, Binding **params,
             for (uint32_t k = 0; k < bd->as.do_.n; k++) {
                 const Expr *it = bd->as.do_.items[k];
                 if (it && it->kind == EX_DEFER && it->as.defer_.owned_container_drop) continue;
-                if (sum_box_mut_binding_escapes(it, b, tail, g_fresh_reaped, set_ok, NULL))
+                if (esc(it, b, tail, g_fresh_reaped, set_ok, NULL))
                     return false;
             }
-        } else if (sum_box_mut_binding_escapes(e->as.let_.body, b, tail, g_fresh_reaped,
-                                               set_ok, NULL)) {
+        } else if (esc(e->as.let_.body, b, tail, g_fresh_reaped, set_ok, NULL)) {
             return false;
         }
         if (need) *need |= sub;
