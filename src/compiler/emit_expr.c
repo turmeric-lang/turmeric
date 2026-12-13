@@ -3784,7 +3784,7 @@ char *emit_dk_cell_reap(EmitCtx *ctx, const Binding *cb, const char *x) {
                regions_enabled() ? "tur_region_free" : "free");
     /* Region store hook: the reap block outlives any bracket. */
     buf_printf(&r, "(TUR_REGION_NOTE((int64_t)(intptr_t)(%s)), "
-                   "__dk_reap_spine(%s, &(void *){(void *)(%s)}, sizeof(void *)), INT64_C(0))",
+                   "__dk_reap_spine(%s, (void *[]){(void *)(%s)}, sizeof(void *)), INT64_C(0))",
                x, fn, x);
     buf_putc(&r, '\0');
     return r.data;
@@ -21176,7 +21176,17 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                             "TUR_REGION_NOTE_WORDS(__tur_cbox, sizeof *__tur_cbox); "
                             "%s->%s = (int64_t)(intptr_t)__tur_cbox; }\n",
                             val_cty, val_cty, val_cty, cn, lhs, field);
-                        if (!knot_lhs) {
+                        /* (Only when the lambda's result is a scalar, which
+                         * cannot carry the word: `(fn [] : (Option A) (Some
+                         * x))` hands the box out as the payload, and an env
+                         * freed when the call returns -- a spawn's -- would
+                         * free what the result holds.  Otherwise the box is
+                         * left to leak.) */
+                        TypeKind rk = closure->fn ? closure->fn->return_type.kind : TY_UNKNOWN;
+                        bool res_holds = !(rk == TY_NIL ||
+                                           (type_kind_is_order_spillable(rk) &&
+                                            rk != TY_PTR_VOID));
+                        if (!knot_lhs && !res_holds) {
                             if (cbox_fields.len) buf_putc(&cbox_fields, ' ');
                             buf_puts(&cbox_fields, field);
                         }
@@ -27635,7 +27645,7 @@ char *emit_mut_cell_box_free(EmitCtx *ctx, const Binding *cb, const char *x) {
                    x, cn, x, mp, dw, cn, x, mp, (long long)cb->owned_cell_desc);
         free(dw);
     } else if (rc)
-        buf_printf(&b, "((%s) && ((%s)(intptr_t)(%s))->%s ? (rc_strong_decrement((RcControlBlock *)(intptr_t)(((%s)(intptr_t)(%s))->%s)), rc_free_queue_drain()) : (void)0)",
+        buf_printf(&b, "((%s) && ((%s)(intptr_t)(%s))->%s ? (void)(rc_strong_decrement((RcControlBlock *)(intptr_t)(((%s)(intptr_t)(%s))->%s)), rc_free_queue_drain()) : (void)0)",
                    x, cn, x, mp, cn, x, mp);
     else
     buf_printf(&b, "((%s) ? free((void *)(intptr_t)(((%s)(intptr_t)(%s))->%s)) : (void)0)",

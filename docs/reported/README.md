@@ -38,6 +38,7 @@ directory is worse for triage than no index.
 
 | Report | Severity | One line |
 | --- | --- | --- |
+| [erased-capture-box-handed-out-by-lambda-result-leaks](erased-capture-box-handed-out-by-lambda-result-leaks.md) | low (leak, one box per call; was a use-after-free) | A generic lambda capturing a by-value struct at `A` whose result is not a scalar, `(fn [] : (Option A) (Some x))`, keeps its env's `__tur_cbox` unfreed: the result may hold the box, and freeing it with a spawned env made the await read a freed `Pt` |
 | [mut-container-arg-read-after-later-argument-sets-it](mut-container-arg-read-after-later-argument-sets-it.md) | low (engine disagreement, flag off) | A `^mut` rc, or a `^mut` container in a function the CPS backend lowers, passed ahead of an argument that `set!`s it is read after that argument runs when compiled, and before it under `--interpret`. A container or heap record in a direct-emitted function is read in order since 2026-12-13 (`mut-container-arg-read-in-order`) |
 
 ## Found probing Option locals with a fresh default (filed 2026-12-06)
