@@ -9597,7 +9597,7 @@ static void emit_let_vsp_box_reap(CE *ce, const Expr *let, uint32_t i, const cha
     if (emit_let_binding_vsp_glue_reapable(ce->ctx, let, i, ct))
         emit_vsp_payload_reap_glue(ce->ctx, ce->out, bn, let->as.let_.bindings[i].binding->type);
     else
-        emit_vsp_payload_reap(ce->ctx, ce->out, bn, let->as.let_.bindings[i].binding->type);
+        emit_vsp_payload_reap_let(ce->ctx, ce->out, bn, let->as.let_.bindings[i].binding->type);
     ce->ctx->indent = saved;
 }
 
@@ -13156,8 +13156,8 @@ static void emit_lifted(CE *ce, const char *name, LHMode mode,
         if (x_let && emit_let_binding_vsp_box_reapable(ce->ctx, x_let, x_let_idx, xcty)) {
             int saved_ind = ce->ctx->indent;
             ce->ctx->indent = 4;
-            emit_vsp_payload_reap(ce->ctx, &tmp, xname,
-                                  x_let->as.let_.bindings[x_let_idx].binding->type);
+            emit_vsp_payload_reap_let(ce->ctx, &tmp, xname,
+                                      x_let->as.let_.bindings[x_let_idx].binding->type);
             ce->ctx->indent = saved_ind;
         }
         /* cps-closure-sum-across-signature-leaks: a `let` local bound to a

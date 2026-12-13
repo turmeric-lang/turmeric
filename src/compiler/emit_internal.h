@@ -2110,6 +2110,10 @@ bool  emit_sum_closure_payload_reap_once(EmitCtx *ctx, Buf *body, const char *na
 bool  emit_let_binding_vsp_box_reapable(EmitCtx *ctx, const Expr *e, uint32_t i,
                                         const char *bind_c);
 void  emit_vsp_payload_reap(EmitCtx *ctx, Buf *body, const char *name, Type t);
+/* generic-sum-wide-struct-box-has-no-owner: the same, for the `let` local
+ * emit_let_binding_vsp_box_reapable admits (a generic monomorph's wide-struct
+ * box counts). */
+void  emit_vsp_payload_reap_let(EmitCtx *ctx, Buf *body, const char *name, Type t);
 /* sum-local-of-closure-struct-leaks: the reap above, each payload box whose
  * struct owns closures released through the struct's drop glue
  * (__dk_reap_glue_once), when emit_let_binding_vsp_glue_reapable says the

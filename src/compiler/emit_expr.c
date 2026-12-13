@@ -4058,6 +4058,13 @@ static bool expr_is_pbp_param(EmitCtx *ctx, const Expr *struct_expr);
 static bool adt_app_has_boxed_struct_payload(EmitCtx *ctx, Type t);
 static void emit_boxed_struct_payload_free(EmitCtx *ctx, Buf *body,
                                            const char *name, Type t);
+/* generic-sum-wide-struct-box-has-no-owner: set while the `let` local's
+ * scope-exit free asks and emits; the walk then also counts the box a generic
+ * defdata's by-value monomorph keeps a struct wider than a word in
+ * (adt_field_is_wide_box, the rule types.c's monomorph typedef and
+ * constructor key on).  Only there: the erased carrier, the owned-container
+ * glue and the match and `rc/of` clients keep their own answers. */
+static bool g_vsp_wide_box = false;
 static void emit_carrier_sum_free(EmitCtx *ctx, Buf *body, const char *name,
                                   Type t);
 
@@ -7378,9 +7385,13 @@ static bool let_binding_vsp_box_freeable(EmitCtx *ctx, const Expr *e,
                                          uint32_t i, const LetBindDecl *d) {
     const Binding *b = e->as.let_.bindings[i].binding;
     if (!d->plain || !d->bind_c || strcmp(d->bind_c, "int64_t") == 0 ||
-        strchr(d->bind_c, '*') != NULL ||
-        !adt_app_has_boxed_struct_payload(ctx, b->type))
+        strchr(d->bind_c, '*') != NULL)
         return false;
+    bool sw = g_vsp_wide_box;
+    g_vsp_wide_box = true;
+    bool has = adt_app_has_boxed_struct_payload(ctx, b->type);
+    g_vsp_wide_box = sw;
+    if (!has) return false;
     const Expr *win = e->as.let_.bindings[i].init;
     while (win && win->kind == EX_ASCRIBE) win = win->as.ascribe_.inner;
     if (!vsp_value_tails_fresh(ctx, win, 0)) return false;
@@ -7408,7 +7419,11 @@ bool emit_let_binding_vsp_box_reapable(EmitCtx *ctx, const Expr *e, uint32_t i,
     if (!b || b->is_mut || b->is_mut_cell || b->is_global) return false;
     if (!bind_c || strncmp(bind_c, "tur_adt_", 8) != 0 || strchr(bind_c, '*'))
         return false;
-    if (!adt_app_has_boxed_struct_payload(ctx, b->type)) return false;
+    bool sw = g_vsp_wide_box;
+    g_vsp_wide_box = true;   /* (generic-sum-wide-struct-box-has-no-owner) */
+    bool has = adt_app_has_boxed_struct_payload(ctx, b->type);
+    g_vsp_wide_box = sw;
+    if (!has) return false;
     const Expr *win = e->as.let_.bindings[i].init;
     while (win && win->kind == EX_ASCRIBE) win = win->as.ascribe_.inner;
     if (!vsp_value_tails_fresh(ctx, win, 0) && !await_returns_fresh_sum_box(win))
@@ -8443,7 +8458,9 @@ static char *emit_let_value(EmitCtx *ctx, Buf *body, const Expr *e) {
             int save_indent = ctx->indent;
             ctx->indent = 0;
             g_vsp_free_glue = vsp_free_glue[i] && exits_clean;
+            g_vsp_wide_box = true;
             emit_boxed_struct_payload_free(ctx, &r, vsp_free_names[i], vsp_free_types[i]);
+            g_vsp_wide_box = false;
             g_vsp_free_glue = false;
             ctx->indent = save_indent;
             for (uint32_t k = 0; k < r.len; k++)
@@ -8503,7 +8520,9 @@ static char *emit_let_value(EmitCtx *ctx, Buf *body, const Expr *e) {
          * channel above). */
         for (uint32_t i = 0; i < n_vsp_free; i++) {
             g_vsp_free_glue = vsp_free_glue[i];
+            g_vsp_wide_box = true;
             emit_boxed_struct_payload_free(ctx, body, vsp_free_names[i], vsp_free_types[i]);
+            g_vsp_wide_box = false;
             g_vsp_free_glue = false;
             free(vsp_free_names[i]);
         }
@@ -8631,8 +8650,10 @@ static char *emit_let_value(EmitCtx *ctx, Buf *body, const Expr *e) {
     g_n_vsp_set = vsp_set_mark;   /* mut-glued-sum-local-set-leaks: body done */
     for (uint32_t i = 0; i < n_vsp_free; i++) {
         g_vsp_free_glue = vsp_free_glue[i];
+        g_vsp_wide_box = true;
         emit_boxed_struct_payload_free(ctx, body, vsp_free_names[i],
                                        vsp_free_types[i]);
+        g_vsp_wide_box = false;
         g_vsp_free_glue = false;
         free(vsp_free_names[i]);
     }
@@ -10767,7 +10788,9 @@ static bool boxed_struct_payload_walk(EmitCtx *ctx, Buf *body, const char *name,
             const CtorField *fld = &c->fields[fi];
             if (!fld->full_type) continue;
             Type resolved = substitute_adt_app_type_owned(fld->full_type, def, args);
-            bool boxed = adt_field_is_ros_pointer_box(def, &resolved);
+            bool boxed = adt_field_is_ros_pointer_box(def, &resolved) ||
+                         (g_vsp_wide_box && def->n_type_params > 0 &&
+                          rt.kind == TY_APP && adt_field_is_wide_box(def, &resolved));
             char *glue = (g_vsp_free_glue && vsp_bcs_field(resolved, boxed))
                              ? mangle_adt_name(resolved.as.adt_.def->name) : NULL;
             free_struct_app_type(resolved);
@@ -10811,6 +10834,15 @@ void emit_vsp_payload_reap(EmitCtx *ctx, Buf *body, const char *name, Type t) {
     g_vsp_free_reap_once = true;
     boxed_struct_payload_walk(ctx, body, name, t, true, NULL);
     g_vsp_free_reap_once = save;
+}
+/* generic-sum-wide-struct-box-has-no-owner: ...for the `let` local
+ * emit_let_binding_vsp_box_reapable admits, which counts a generic
+ * monomorph's wide-struct box too. */
+void emit_vsp_payload_reap_let(EmitCtx *ctx, Buf *body, const char *name, Type t) {
+    bool sw = g_vsp_wide_box;
+    g_vsp_wide_box = true;
+    emit_vsp_payload_reap(ctx, body, name, t);
+    g_vsp_wide_box = sw;
 }
 /* sum-local-of-closure-struct-leaks: ...with each payload box whose struct
  * owns closures handed to the reap list with the struct's drop glue

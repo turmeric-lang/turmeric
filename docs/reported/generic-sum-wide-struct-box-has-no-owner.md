@@ -23,6 +23,47 @@ and for a local `(Hold (Vec int))`, which leaks its Vec too (a local sum of
 containers is not dropped yet: the generic twin of
 [sum-with-container-arm-node-never-freed](sum-with-container-arm-node-never-freed.md)).
 
+## Narrowed 2026-12-13: a local that is only read
+
+A `let` local of a fresh value that nothing copies or keeps frees its box
+at scope exit now:
+
+```turmeric
+(let [h (Has (Pos k 4) 5)]
+  (match h (Has p v) (+ (. p y) v) (Gone) 0))
+```
+
+The scope-exit free of a sum's payload box (`let_binding_vsp_box_freeable`,
+`src/compiler/emit_expr.c`) and its CPS reap
+(`emit_let_binding_vsp_box_reapable`) asked only the stdlib Option/Result
+rule (`adt_field_is_ros_pointer_box`). While they ask and emit, the walk
+they share (`boxed_struct_payload_walk`) now also counts a field
+`adt_field_is_wide_box` boxes in a generic defdata's by-value monomorph,
+the rule the typedef and the constructor key on (`g_vsp_wide_box`). The
+walk's other clients (the erased carrier cell, the owned-container glue, the
+match-temporary free, `rc/of`) keep their own answers. The escape walk is the
+one `(Option Pt)` already uses, so a copy, a store, a return or a hand-off to
+a keeping callee keeps the box, as before. The same goes for a local a fresh
+call returns, a value with two boxes (`(Hold Pos)`), an `(Option Shape)`
+over a wide by-value sum, and those locals in a performing function, freed by
+the entry boundary's reap after every resume. Fixture
+`generic-sum-wide-struct-box-freed` (leak-checked, both flag arms; 528 B in
+33 allocations before, 0 now).
+
+Still leaking: the repro above, where `k` is a copy of `h` and both hold
+the box. The escape walk reads the copy as an escape, as it does for
+`(Option Pt)`. Also still leaking:
+
+- a local handed to a callee, even one that only reads it,
+  `(hold-sum h)` in `generic-sum-wide-struct-field-match`. The callee's
+  `nonretain_sum_param_mask` takes only Option/Result and type-variable
+  parameters (`src/compiler/elab_fns.c`), and that mask has other consumers
+  (the drop-after stamp) to audit before it widens;
+- a `match` on a fresh call's value with no `let`. Its free runs at the top
+  of the arm, before the body, and a binder of a struct wider than 16 bytes
+  is an SR4 borrow of the box, not a copy;
+- a `^mut` global's every `set!`, and a `(Hold (Vec int))` local.
+
 ## Root cause
 
 SR2 gives a generic defdata a by-value monomorph (`tur_adt_Hold__int`), and
