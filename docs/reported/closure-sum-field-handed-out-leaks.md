@@ -84,7 +84,7 @@ Fixture `struct-field-closure-sum-kept` pins these, each still correct:
   an alias (`(let [w .. x (.b w) z x] z)`), an alias a lambda captures, or a
   local whose struct field is read twice (`x (.b w) y (.b w)`);
 - a lambda that captures the struct or a sum local (`cap`, `held-cap`);
-- a performing callee that takes the struct (`p1`, `p2`);
+- a performing function that hands the field's closure out (`p1`);
 - a `match` on a `let` expression rather than a call,
   `(match (let [w ..] (.b w)) ..)`, which frees the box but not the closure;
 - a function-typed field read out, `(.f w)`, when the struct local is named
@@ -102,6 +102,20 @@ Fixture `struct-field-closure-sum-kept` pins these, each still correct:
 A field built from a sibling local the constructor alone names, `(let [o (B
 (fn ..)) w (V o 3)] ..)`, is freed like one built in place
 (`struct_scp_sibling_arg`; fixture `struct-field-closure-sum-sibling-local-freed`).
+
+A struct local lent whole to a callee that only reads its closure-sum fields,
+`(let [w (W (Some (fn ..)) 3)] (usew w))`, is freed since 2026-12-13, on both
+paths and with a performing callee (`p2`) too. The bare use of the struct
+read as an escape. Now a call whose parameter is the same struct, by value,
+asks the callee's body the same escape question rooted at that parameter
+(`fn_param_keeps_no_struct_closure`, `src/compiler/emit_expr.c`): matching a
+field and only calling the binder keeps nothing, and handing the struct on
+asks the next callee. The direct path wants a callee that cannot suspend; the
+CPS entry-boundary reap takes one that performs, as it does for a sum handed
+to a performing callee (cps-closure-sum-across-signature-leaks). A callee that
+stores a binder, hands the field back or captures the struct keeps it.
+Fixture `struct-closure-sum-lent-to-reader-freed` (leak-checked, both flag
+arms).
 
 Under `--enable=owned-containers`, `(set! keep (kc 30))` and
 `(vec-push! xs (kc 3))` take the field a function hands out,

@@ -6182,6 +6182,51 @@ static bool struct_scp_escapes_visit(const Expr *c, void *ud) {
     return struct_scp_escapes(c, u->b, u->mask, u->depth);
 }
 
+/* closure-sum-field-handed-out-leaks: `(let [w (W (Some (fn ..)) 3)] (usew
+ * w))` -- the struct local lent whole to a callee that only reads the
+ * closure-sum fields it receives.  Parameter `pi` of the callee is the same
+ * non-generic struct, by value, never reassigned, and the callee's body lets
+ * none of those fields' closures out (this walk, rooted at the parameter --
+ * a nested hand-on asks the same of its own callee).  The direct emitter
+ * asks for a body that cannot suspend and names no inline C; the CPS
+ * emitter's entry-boundary reap (g_scp_reap_mode), which waits for every
+ * resume, takes one that performs.  A callee frees no by-value parameter's
+ * fields, so the local still owns them.  Memoized per parameter and mode (a
+ * recursive question reads the in-progress answer, "keeps"), for all the
+ * struct's closure-sum fields at once. */
+static bool struct_scp_escapes(const Expr *x, const Binding *b, uint32_t mask, int depth);
+static bool fn_param_keeps_no_struct_closure(const Binding *fb, uint32_t pi,
+                                             const Binding *b, uint32_t mask) {
+    if (fb && fb->source_binding) fb = fb->source_binding;
+    FnDef *fd = scp_fndef_of(fb);
+    if (!fd || !fd->params || pi >= fd->n_params || pi >= 32 || !fd->body || !b)
+        return false;
+    const Binding *p = fd->params[pi];
+    if (!p || p->is_mut || p->is_mut_cell || p->is_borrow ||
+        p->type.kind != TY_ADT || b->type.kind != TY_ADT ||
+        !p->type.as.adt_.def || p->type.as.adt_.def != b->type.as.adt_.def ||
+        p->type.as.adt_.def->n_type_params > 0)
+        return false;
+    /* The memo answers for every closure-sum field of the struct, so it holds
+     * for any caller's subset of them. */
+    uint32_t full = g_scp_ctx ? struct_scp_field_mask(g_scp_ctx, p->type) : 0;
+    if (!full || (mask & ~full)) return false;
+    bool reap = g_scp_reap_mode;
+    uint32_t bit = 1u << pi;
+    uint32_t *known = reap ? &fd->stcl_known_cps : &fd->stcl_known;
+    uint32_t *nonret = reap ? &fd->stcl_nonretain_cps : &fd->stcl_nonretain;
+    if (*known & bit) return (*nonret & bit) != 0;
+    *known |= bit;                          /* in progress: "keeps" */
+    g_scp_callee_depth++;
+    bool ok = (reap || fndef_cannot_suspend(fd)) &&
+              !(reap ? expr_subtree_has_inline_c_cps(fd->body)
+                     : expr_subtree_has_inline_c(fd->body)) &&
+              !struct_scp_escapes(fd->body, p, full, 0);
+    g_scp_callee_depth--;
+    if (ok) *nonret |= bit;
+    return ok;
+}
+
 /* Does `x` let any closure of `b`'s fields in `mask` out?  The sum-local walk
  * (sum_closure_payload_escapes) with the field read in the local's place: a
  * read of any OTHER field keeps nothing of these (each field's sum was built
@@ -6245,6 +6290,11 @@ static bool struct_scp_escapes(const Expr *x, const Binding *b, uint32_t mask, i
                 if (static_callee && struct_scp_is_field_of(a, b, mask) &&
                     (fn_is_tag_predicate_on(fb, i) ||
                      fn_param_keeps_no_payload_closure(fb, i)))
+                    continue;
+                const Expr *pa = a;
+                while (pa && pa->kind == EX_ASCRIBE) pa = pa->as.ascribe_.inner;
+                if (static_callee && pa && pa->kind == EX_VAR && pa->as.var.binding == b &&
+                    fn_param_keeps_no_struct_closure(fb, i, b, mask))
                     continue;
                 if (struct_scp_escapes(a, b, mask, depth + 1)) return true;
             }

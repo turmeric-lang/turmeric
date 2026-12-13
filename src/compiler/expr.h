@@ -1885,6 +1885,14 @@ struct FnDef {
     uint32_t       sumcl_known_cps;
     uint32_t       sumcl_nonretain_cps;
     uint8_t        sumcl_fresh_cps;
+    /* ...and, per parameter (bit i), the same question of a by-value struct
+     * parameter whose fields hold sums of closures: the body keeps none of
+     * those closures (fn_param_keeps_no_struct_closure in emit_expr.c).  One
+     * pair per mode, as above. */
+    uint32_t       stcl_known;
+    uint32_t       stcl_nonretain;
+    uint32_t       stcl_known_cps;
+    uint32_t       stcl_nonretain_cps;
     /* closure-sum-field-handed-out-leaks: per struct field (bit fi), whether
      * every value the function returns is a struct whose field fi is a
      * closure sum built fresh for it alone (fn_returns_fresh_struct_field in

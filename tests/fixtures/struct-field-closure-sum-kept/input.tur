@@ -7,6 +7,8 @@
 ;; is still callable afterwards.  held-cap is the same question of a plain sum
 ;; local handed out as the let's value: a lambda captured it first, so the
 ;; caller's match does not take it.  Not leak-checked: what escapes leaks.
+;; (p2 lends the struct to a reader, so it is freed since 2026-12-13:
+;; struct-closure-sum-lent-to-reader-freed.)
 (defeffect Ask [] : int)
 (defdata Box (B (fn [int] int)) (E))
 (defstruct V [b : Box n : int])
