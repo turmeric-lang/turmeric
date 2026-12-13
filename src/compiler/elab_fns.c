@@ -609,6 +609,8 @@ bool ptr_param_is_nonretaining(const Expr *body, const Binding *p,
                                bool result_cannot_carry);
 bool sum_param_is_nonretaining(const Expr *body, const Binding *p,
                                bool result_cannot_carry);
+bool vsp_param_is_nonretaining(const Expr *body, const Binding *p,
+                               bool result_cannot_carry);
 bool localowned_param_is_nonretaining(const Expr *body, const Binding *p);
 bool localowned_binding_is_confined(const Expr *body, const Binding *b,
                                     bool result_cannot_carry);
@@ -10623,6 +10625,7 @@ void elab_infer_nonretain_masks(Binding *b, Binding **params, uint32_t n_params,
     b->nonretain_ptr_param_mask = 0;
     b->nonretain_ref_param_mask = 0;
     b->nonretain_sum_param_mask = 0;
+    b->nonretain_vsp_param_mask = 0;
     b->resalias_param_mask = 0;
     if (body && !expr_subtree_has_inline_c(body)) {
       /* residual-leaks (2026-09-02): a GREATEST fixed point for the fn-param
@@ -10694,6 +10697,7 @@ void elab_infer_nonretain_masks(Binding *b, Binding **params, uint32_t n_params,
         b->nonretain_ptr_param_mask = _adt_bits;
         b->nonretain_ref_param_mask = _ref_bits;
         b->nonretain_sum_param_mask = 0;
+        b->nonretain_vsp_param_mask = 0;
         b->resalias_param_mask = _ra_bits;
         for (uint32_t _pi = 0; _pi < n_params && _pi < 32; _pi++) {
             Binding *_pb = params[_pi];
@@ -10731,7 +10735,13 @@ void elab_infer_nonretain_masks(Binding *b, Binding **params, uint32_t n_params,
                  * walk asks the same question of `w` it asks of a declared
                  * sum param -- every use confined, result unable to carry it. */
                 if (_pb->type.kind == TY_TYVAR) _is_sum = true;
-                if (_is_sum) {
+                /* generic-sum-wide-struct-box-has-no-owner: a user generic
+                 * defdata application, `(Hold int)`, asks the same question
+                 * for its own mask (nonretain_vsp_param_mask). */
+                bool _is_vsp = !_is_sum && _sd && _pb->type.kind == TY_APP &&
+                               _sd->n_type_params > 0 && !_sd->is_heap &&
+                               !_sd->is_opaque;
+                if (_is_sum || _is_vsp) {
                     TypeKind _srk = (b->type.kind == TY_FN) ? b->type.as.fn.result_kind
                                                             : TY_UNKNOWN;
                     /* Two result-kind facts feed the walk.  `_sres_refuse`:
@@ -10776,8 +10786,11 @@ void elab_infer_nonretain_masks(Binding *b, Binding **params, uint32_t n_params,
                             _sres_scalar = false; break;
                     }
                     if (!_sres_refuse &&
-                        sum_param_is_nonretaining(body, _pb, _sres_scalar))
-                        b->nonretain_sum_param_mask |= (1u << _pi);
+                        (_is_sum ? sum_param_is_nonretaining(body, _pb, _sres_scalar)
+                                 : vsp_param_is_nonretaining(body, _pb, _sres_scalar))) {
+                        if (_is_sum) b->nonretain_sum_param_mask |= (1u << _pi);
+                        else b->nonretain_vsp_param_mask |= (1u << _pi);
+                    }
                 }
             }
             bool _is_fnparam = _pb->is_fat || _pb->is_poly_fn ||

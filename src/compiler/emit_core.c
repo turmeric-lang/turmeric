@@ -1241,6 +1241,12 @@ static bool g_esc_allow_sum_accessors = false;
  * carrier walk's binders may BORROW (the SR4 pbp read), so it keeps treating
  * the scrutinee as an escape. */
 static bool g_esc_copying_match_ok = false;
+/* generic-sum-wide-struct-box-has-no-owner (a local lent to a callee): the
+ * caller of a vsp walk has checked that `b`'s sum is plain data (every
+ * constructor field a scalar or a struct of scalars), so a callee's
+ * nonretain_vsp_param_mask bit says all there is to say about the box.  Read
+ * only together with g_esc_copying_match_ok, which a nested walk clears. */
+bool g_esc_vsp_plain = false;
 /* async-capturing-body-env-never-freed: the program being emitted, for the
  * one question the walk asks of the backend (below).  NULL outside an
  * emission -- during elaboration, where the backend has chosen nothing yet. */
@@ -2709,6 +2715,12 @@ static bool binding_escapes_impl_x(const Expr *e, const Binding *b,
                         const Binding *sfb = cur->as.call_.fn_binding;
                         if (sfb && i < 32 &&
                             (sfb->nonretain_sum_param_mask & (1u << i)))
+                            continue;
+                        /* generic-sum-wide-struct-box-has-no-owner: a user
+                         * generic sum of plain data lent to a callee that
+                         * keeps none of it. */
+                        if (sfb && i < 32 && g_esc_copying_match_ok && g_esc_vsp_plain &&
+                            (sfb->nonretain_vsp_param_mask & (1u << i)))
                             continue;
                     }
                     /* closure-drop-glue S1: a `^borrow` fn-param (FA_BORROW) is
@@ -5129,6 +5141,9 @@ static bool bc_call_result_aliases_b(const Expr *x, const Binding *b) {
 
 /* The unmodelled-form answer: defer to the strict escape walk for `b`, and in
  * strict mode for every tracked alias too. */
+/* vsp_param_is_nonretaining: a hand-off to a callee's
+ * nonretain_vsp_param_mask slot is a read. */
+static bool g_bc_vsp_mode = false;
 static bool bc_unmodelled(const Expr *e, const Binding *b) {
     if (catch_box_binding_escapes(e, b)) return false;
     if (g_bc_strict_handoff) {
@@ -5387,6 +5402,18 @@ static bool box_uses_confined(const Expr *e, const Binding *b, bool confined) {
                 }
                 bool ok = box_uses_confined(e->as.match_.arms[i].guard, b, true) &&
                           box_uses_confined(e->as.match_.arms[i].body, b, confined);
+                /* A binder of the WHOLE scrutinee, `(match o q (set! g q))`,
+                 * is another name for `b` itself, box and all.  The strict
+                 * mode tracks it above; outside it nothing did, so a callee
+                 * that stored it got its sum bit and the caller freed what
+                 * the store still held (heap-use-after-free).  Ask the same
+                 * question of the binder. */
+                const MatchPattern *wp = &e->as.match_.arms[i].pattern;
+                if (ok && !aliasing && wp->is_var && wp->var_binding &&
+                    bc_expr_roots_at_b(e->as.match_.scrutinee, b))
+                    ok = box_uses_confined(e->as.match_.arms[i].guard, wp->var_binding, true) &&
+                         box_uses_confined(e->as.match_.arms[i].body, wp->var_binding,
+                                           confined);
                 g_bc_n_alias = saved_n;
                 if (!ok) return false;
             }
@@ -5529,7 +5556,9 @@ static bool box_uses_confined(const Expr *e, const Binding *b, bool confined) {
                     (g_bc_cps_lend_ctx && fb_static && i < 32 && !via_ref &&
                      ((own_cps_lend_mask(g_bc_cps_lend_ctx, fb) >> i) & 1u)) ||
                     (g_esc_allow_sum_accessors && fb_static && i < 32 &&
-                     (fb->nonretain_sum_param_mask & (1u << i)));
+                     (fb->nonretain_sum_param_mask & (1u << i))) ||
+                    (g_bc_vsp_mode && fb_static && i < 32 &&
+                     (fb->nonretain_vsp_param_mask & (1u << i)));
                 if (via_ref && a && a->kind == EX_VAR && bc_is_b(a->as.var.binding, b)) {
                     if (fb_static && i < 32 && (fb->nonretain_ref_param_mask & (1u << i)))
                         continue;                  /* read through the borrow, not kept */
@@ -5772,6 +5801,19 @@ bool sum_param_is_nonretaining(const Expr *body, const Binding *p,
     g_esc_allow_sum_accessors = true;
     bool r = box_uses_confined(body, p, /*confined=*/result_cannot_carry);
     g_esc_allow_sum_accessors = false;
+    return r;
+}
+
+/* generic-sum-wide-struct-box-has-no-owner (a local lent to a callee): the
+ * walk above for a user generic sum's parameter (nonretain_vsp_param_mask).
+ * The bit is read only for a sum of plain data, so a hand-off to another
+ * callee whose bit is set is a read here too -- the same condition carries. */
+bool vsp_param_is_nonretaining(const Expr *body, const Binding *p,
+                               bool result_cannot_carry) {
+    bool sv = g_bc_vsp_mode;
+    g_bc_vsp_mode = true;
+    bool r = sum_param_is_nonretaining(body, p, result_cannot_carry);
+    g_bc_vsp_mode = sv;
     return r;
 }
 

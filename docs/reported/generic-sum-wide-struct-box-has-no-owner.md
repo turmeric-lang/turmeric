@@ -69,13 +69,39 @@ or captured by a lambda that outlives the scope keeps the box, as before.
 Fixture `generic-sum-wide-struct-copy-freed` (leak-checked, both flag arms;
 18504 B in 1056 allocations before, 0 now).
 
+### A local lent to a callee (2026-12-13)
+
+`(let [h (Has ..)] (rd h))` frees the box when `rd` keeps none of it. The
+callee's `nonretain_sum_param_mask` takes only Option/Result and
+type-variable parameters, and has consumers (the drop-after stamp) that
+were never audited for a user sum. So a user generic sum's parameter gets
+its own mask, `nonretain_vsp_param_mask` (`src/compiler/elab_fns.c`),
+inferred by the same walk (`vsp_param_is_nonretaining`,
+`src/compiler/emit_core.c`), where a hand-off to another callee's bit is a
+read too (`rd2` lending on to `rd`). Only the `let` local's scope-exit
+free reads it, and only for plain data (`g_esc_vsp_plain`): there a match
+binder is a copy and the box is all a callee could keep. A callee that
+stores the value, returns it, or performs keeps the box. Fixture
+`generic-sum-wide-struct-lent-freed` (leak-checked, both flag arms; 9728 B
+in 557 allocations before, 0 now); `generic-sum-wide-struct-field-match`,
+whose `(hold-sum h)` leaked 16 B, is leak-checked now too.
+
+Writing it found two older bugs in the same walk, fixed with it (fixture
+`sum-param-stored-by-callee-kept`):
+
+- a callee that stores a binder of the whole scrutinee,
+  `(match o q (set! g q))`, was stamped non-retaining: the non-strict walk
+  did not follow `q`. So a caller freed an `(Option Pt)` argument's box that
+  the global still held, a heap-use-after-free on the default build. The
+  walk now asks its question of such a binder too (`box_uses_confined`'s
+  match arm);
+- a `(Hold int)` parameter, passed by pointer, handed to a constructor,
+  `(Some h)` or `(Box1 h)`, fed the constructor the pointer: a cc error. The
+  `pbp-param-into-ctor` deref covered a non-generic ADT only
+  (`emit_expr.c`).
+
 Still leaking:
 
-- a local handed to a callee, even one that only reads it,
-  `(hold-sum h)` in `generic-sum-wide-struct-field-match`. The callee's
-  `nonretain_sum_param_mask` takes only Option/Result and type-variable
-  parameters (`src/compiler/elab_fns.c`), and that mask has other consumers
-  (the drop-after stamp) to audit before it widens;
 - a `match` on a fresh call's value with no `let`. Its free runs at the top
   of the arm, before the body, and a binder of a struct wider than 16 bytes
   is an SR4 borrow of the box, not a copy;

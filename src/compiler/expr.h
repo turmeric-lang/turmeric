@@ -1195,6 +1195,15 @@ struct Binding {
      * the function's own result is a non-pointer scalar, so it cannot carry
      * the param or its arm back out. */
     uint32_t            nonretain_sum_param_mask;
+    /* generic-sum-wide-struct-box-has-no-owner (a local lent to a callee):
+     * the same inference for a parameter of a user generic defdata
+     * application, `(Hold int)`, whose by-value monomorph boxes a wide struct
+     * field.  Read only by the scope-exit free of a caller's `let` local
+     * (vsp_box_binding_escapes) and only for a sum of plain data
+     * (g_esc_vsp_plain), where a match binder is a copy and the box is all
+     * the callee could keep.  Kept apart from the mask above so its other
+     * consumers (the drop-after stamp, ...) see no new bits. */
+    uint32_t            nonretain_vsp_param_mask;
     /* byvalue-recursive-shared-copies-leak: bit i set when parameter i is a
      * `^borrow` by-value RECURSIVE ADT that the body keeps nowhere but its
      * RESULT -- every use is confined except that the value it returns may

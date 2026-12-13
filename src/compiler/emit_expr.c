@@ -7458,12 +7458,17 @@ static bool let_binding_vsp_box_freeable(EmitCtx *ctx, const Expr *e,
     while (win && win->kind == EX_ASCRIBE) win = win->as.ascribe_.inner;
     if (!vsp_value_tails_fresh(ctx, win, 0)) return false;
     /* sum-payload-box-leaks-at-match (fix 2): `(let [r (parse i)] (match r
-     * ...))` -- a copying match on `r` is a read of this box, not an escape. */
-    if (vsp_box_binding_escapes(e->as.let_.body, b)) return false;
-    for (uint32_t j = 0; j < e->as.let_.n; j++)
+     * ...))` -- a copying match on `r` is a read of this box, not an escape.
+     * generic-sum-wide-struct-box-has-no-owner: and, for plain data, so is a
+     * lend to a callee that keeps none of it (nonretain_vsp_param_mask). */
+    bool sv_plain = g_esc_vsp_plain;
+    g_esc_vsp_plain = vsp_sum_plain_data(ctx, b->type);
+    bool ok = !vsp_box_binding_escapes(e->as.let_.body, b);
+    for (uint32_t j = 0; ok && j < e->as.let_.n; j++)
         if (j != i && vsp_let_init_escapes(ctx, e, i, j, false))
-            return false;
-    return true;
+            ok = false;
+    g_esc_vsp_plain = sv_plain;
+    return ok;
 }
 /* cps-let-bound-sum-payload-box-leaks: the CPS twin of the question above.
  * A `let` binding the CPS backend lowers into a continuation -- bound after a
@@ -7490,11 +7495,14 @@ bool emit_let_binding_vsp_box_reapable(EmitCtx *ctx, const Expr *e, uint32_t i,
     while (win && win->kind == EX_ASCRIBE) win = win->as.ascribe_.inner;
     if (!vsp_value_tails_fresh(ctx, win, 0) && !await_returns_fresh_sum_box(win))
         return false;
-    if (vsp_box_binding_escapes_reaped(e->as.let_.body, b)) return false;
-    for (uint32_t j = 0; j < e->as.let_.n; j++)
+    bool sv_plain = g_esc_vsp_plain;
+    g_esc_vsp_plain = vsp_sum_plain_data(ctx, b->type);
+    bool ok = !vsp_box_binding_escapes_reaped(e->as.let_.body, b);
+    for (uint32_t j = 0; ok && j < e->as.let_.n; j++)
         if (j != i && vsp_let_init_escapes(ctx, e, i, j, true))
-            return false;
-    return true;
+            ok = false;
+    g_esc_vsp_plain = sv_plain;
+    return ok;
 }
 
 /* mut-glued-sum-local-set-leaks item 3: ...and a `^mut` local of such a sum
@@ -18229,7 +18237,12 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                         Type prt = emit_resolve_type(ctx, arg->type);
                         const AdtDef *prd = (prt.kind == TY_ADT)
                                                 ? prt.as.adt_.def : NULL;
-                        if (prd && adt_byval_pass_by_ptr(prd)) {
+                        /* ...and a generic sum's monomorph, `(Hold int)` --
+                         * `(Some h)` / `(Box1 h)` of such a parameter fed
+                         * the pointer too (generic-sum-wide-struct-box-has-
+                         * no-owner's lend probe). */
+                        if ((prd && adt_byval_pass_by_ptr(prd)) ||
+                            (prt.kind == TY_APP && adt_app_byval_pass_by_ptr(prt))) {
                             Buf d; buf_init(&d);
                             buf_printf(&d, "(*(%s))", arg_strs[i]);
                             buf_putc(&d, '\0');

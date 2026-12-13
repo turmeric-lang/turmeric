@@ -1395,6 +1395,9 @@ void emit_vsp_set_pop(uint32_t mark);
  * escape walk's whitelist and elab_call.c's drop-after stamp so the two
  * cannot drift. */
 bool sum_box_reader_name(const char *nm);
+extern bool g_esc_vsp_plain;   /* emit_core.c (generic-sum-wide-struct-box-has-no-owner) */
+bool vsp_param_is_nonretaining(const Expr *body, const Binding *p,
+                               bool result_cannot_carry);
 bool sum_param_is_nonretaining(const Expr *body, const Binding *p,
                                bool result_cannot_carry);
 /* byvalue-recursive-adt-boxes-are-never-freed (Residue 1): the same walk for
