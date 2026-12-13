@@ -46,9 +46,10 @@ and the CPS reap all go through `emit_mut_cell_box_free`. Fixture:
 All of these are leak-only and correct:
 
 - **A read beside a write:** `(vec-get v (f))` with `f` a writer, or
-  `(get2 v f)`. Freeing the old value there would need the arguments read in
-  order, and the compiled path does not read them in order today
-  (`mut-container-arg-read-after-later-argument-sets-it`).
+  `(get2 v f)`. A cell read, `(.v cell)`, is not a bare local, so the
+  in-order spill (`mut-container-arg-read-after-later-argument-sets-it`)
+  leaves it where it is, and it is read after the later arguments run. That
+  is the order the interpreter does not share.
 - **A lambda that is stored or returned,** or handed to a callee that may
   keep it. The cell then lives as long as the closure does.
 - **A read of the value goes anywhere but a lending call with a

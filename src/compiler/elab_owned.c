@@ -2483,6 +2483,10 @@ static bool ov_ok(OvWalk *w, const Expr *x, bool value_free) {
         bool eb = false;
         for (uint32_t i = 0; !eb && i + 1 < x->as.call_.n_args; i++)
             eb = ov_elem_borrow(w, x->as.call_.args[i]);
+        /* (and so is the handle itself, read before a later argument runs:
+         * mut-container-arg-read-after-later-argument-sets-it) */
+        for (uint32_t i = 0; !eb && w->v && i + 1 < x->as.call_.n_args; i++)
+            eb = ov_is_v_var(w, x->as.call_.args[i]);
         if (eb) {
             const Expr *sc = w->eb_call;
             w->eb_call = x;

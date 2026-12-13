@@ -38,7 +38,7 @@ directory is worse for triage than no index.
 
 | Report | Severity | One line |
 | --- | --- | --- |
-| [mut-container-arg-read-after-later-argument-sets-it](mut-container-arg-read-after-later-argument-sets-it.md) | low (engine disagreement, flag off) | `(pick v (do (set! v (vec-of 7 8 9)) 0))` reads the new Vec when compiled or JIT'd (`7`) and the old one under `--interpret` (`1`): the left-to-right spill copies only scalar kinds (`type_kind_is_order_spillable`), so a `^mut` container argument is read after a later argument ran |
+| [mut-container-arg-read-after-later-argument-sets-it](mut-container-arg-read-after-later-argument-sets-it.md) | low (engine disagreement, flag off) | A `^mut` rc, or a `^mut` container in a function the CPS backend lowers, passed ahead of an argument that `set!`s it is read after that argument runs when compiled, and before it under `--interpret`. A container or heap record in a direct-emitted function is read in order since 2026-12-13 (`mut-container-arg-read-in-order`) |
 
 ## Found probing Option locals with a fresh default (filed 2026-12-06)
 

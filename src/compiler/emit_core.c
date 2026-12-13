@@ -5680,8 +5680,9 @@ char *fresh_tmp(EmitCtx *ctx) {
  * combination of them) and a later argument is not itself such a plain read:
  * anything else can run a call or an assignment.  A literal, an immutable
  * binding and a temp are never spilled, so the emitted C changes only at the
- * lists that could have been read out of order.  Only scalar values are
- * spilled; an aggregate keeps the old order, since a struct copy is an
+ * lists that could have been read out of order.  Scalar values are spilled,
+ * and a local held as one pointer word (a container, a heap record, an rc);
+ * a by-value aggregate keeps the old order, since a struct copy is an
  * ownership question too.  The raw value is spilled, before any bridge the
  * caller wraps around it, so the temp has the value's own representation. */
 /* True when emitting `e` cannot run anything: a literal, a read, or a pure
@@ -5715,7 +5716,22 @@ static bool emit_arg_is_plain(const Expr *e) {
 }
 
 static const char *emit_arg_spill_ctype(const Expr *e, const char *text) {
-    if (!type_kind_is_order_spillable(e->type.kind)) return NULL;
+    if (!type_kind_is_order_spillable(e->type.kind)) {
+        /* mut-container-arg-read-after-later-argument-sets-it: a value held
+         * as one pointer word -- a container, a heap record -- is
+         * copied by a read too, and the copy owns nothing: the variable
+         * keeps the value it held, and its owner frees it as before.
+         * Only a bare local, spelled as it was declared (its recorded C
+         * type), so a specialization's type variables never reach the
+         * spelling. */
+        if (e->type.kind != TY_ADT && e->type.kind != TY_APP)
+            return NULL;
+        bool id = text && *text && (isalpha((unsigned char)*text) || *text == '_');
+        for (const char *q = text; id && *q; q++)
+            if (!isalnum((unsigned char)*q) && *q != '_') id = false;
+        const char *rec = id ? emit_localvar_lookup_ctype(text) : NULL;
+        return rec && strchr(rec, '*') ? rec : NULL;
+    }
     /* A bare name with a recorded C type is spelled the way it was declared
      * (a float can ride an int64_t carrier, and converting it would change
      * the value, not just the order). */

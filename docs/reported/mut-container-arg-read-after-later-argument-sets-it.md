@@ -1,44 +1,48 @@
 # mut-container-arg-read-after-later-argument-sets-it
 
 Severity: low (the compiled engines disagree with the interpreter; flag off,
-no diagnostic). A `^mut` local holding a container, passed as an earlier
-argument, is read after a later argument has run. A later argument that
-`set!`s the local therefore changes the value the call receives, on the
-compiled path and the JIT, while `--interpret` reads it in place.
+no diagnostic). Some `^mut` locals passed as an earlier argument are read
+after a later argument has run. A later argument that `set!`s the local then
+changes the value the call receives on the compiled path and the JIT, while
+`--interpret` reads it in place. Two cases are still open: a `^mut` rc, and
+any such local in a function the CPS backend lowers.
 
-## Repro
+## Fixed (2026-12-13): a container or heap record, outside the CPS backend
+
+`emit_arg_spill_ctype` (`src/compiler/emit_core.c`) now spills a `^mut`
+local held as one pointer word -- a container, or a heap record -- ahead of
+a later argument that runs code, as it always spilled a scalar. Only a bare
+local is spilled, typed by its recorded C type. Fixture:
+`mut-container-arg-read-in-order`.
 
 ```turmeric
 (defn pick [a : (Vec int) i : int] : int (vec-get a i))
-(defn sum2 [a : int b : int] : int (+ (* 10 a) b))
 (defn main [] : int
   (let [^mut v (vec-of 1 2)]
-    (println (pick v (do (set! v (vec-of 7 8 9)) 0))))   ; run/jit 7, --interpret 1
-  (let [^mut x 1]
-    (println (sum2 x (do (set! x 5) 0))))                ; 10 on all three
+    (println (pick v (do (set! v (vec-of 7 8 9)) 0))))   ; 1 on every engine
   0)
 ```
 
-The `int` local is spilled ahead of the later argument (`__t216 = x_14`),
-but the Vec local is emitted as the text `v_11` inside the call, after the
-hoisted `set!`.
+Under `--enable=owned-containers` that `set!` freed the Vec it replaced,
+which the spilled read now holds. The owned walk counts the handle passed as
+an earlier argument as held while the later arguments run, just as it counts
+an element borrow (`n_eborrow` in `ov_ok`). So that `set!` frees nothing: the
+replaced Vec leaks, and is never read after a free.
 
-## Root cause
+## Still open
 
-`emit_arg_keep_order` (`src/compiler/emit_core.c`) and the saffron operand
-hoist (`src/compiler/elab_call.c` ~875) spill an earlier argument that reads
-mutable state only when `type_kind_is_order_spillable` (`src/compiler/expr.c`
-688) accepts its kind: scalars only. "An aggregate is left alone (its copy is
-an ownership question)." A container, though, is one word (a pointer to its
-block), and so is any heap ADT, so copying it is a plain read.
-
-## Fix directions
-
-1. Accept the one-word heap kinds in the spill: a container, a heap ADT, an
-   `rc`, a `ptr<T>` and a closure handle. Copying the word adds no owner, so
-   the scope still frees the local as before. Expect a codegen snapshot
-   regen.
-2. Under `--enable=owned-containers` a write to the local beside a read of it
-   frees the old container. The owned walk refuses that shape today: the
-   captured-cell check (`ov_cell_touches`) and R2 for a place. Once the
-   order is fixed, R2 still holds; only the value read changes.
+- **A `^mut` rc:** `(rc-n r (do (set! r (rc/of 2)) 3))` reads the new rc
+  when compiled (`23`) and the old one under `--interpret` (`13`). The
+  `set!` releases the old count, so a spilled copy of the word would read a
+  freed block. The spill must take a count of its own (`rc_strong_increment`)
+  and release it after the call.
+- **A function the CPS backend lowers**, one that performs:
+  `(pick v (do (set! v (vec-of 7 8 9)) (perform (Ask))))` reads `7` when
+  compiled and `1` interpreted. `atom_must_bind_in_order`
+  (`src/passes/cps_ir.c`) binds only a scalar. Binding a Vec there evicts
+  the function (SIG-REJECT: a CVar live across the perform cannot hold a
+  Vec), so the fix has to read the word through the `^mut`'s own cell
+  instead.
+- **The saffron operand hoist** (`src/compiler/elab_call.c` ~875) has the
+  same scalar-only test. It binds a `let` temp, so the ownership of that
+  binding needs settling first. Not probed.
