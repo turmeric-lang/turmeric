@@ -5372,8 +5372,8 @@ static void rc_free_queue_unspill(void) {
     }
 }
 
-static void rc_free_queue_thread_exit(void *__unused) {
-    (void)__unused;
+static void rc_free_queue_thread_exit(void *arg_unused) {
+    (void)arg_unused;
     rc_free_queue_exit_armed = false;
     if (!rc_free_queue) return;
     rc_free_queue_drain();
