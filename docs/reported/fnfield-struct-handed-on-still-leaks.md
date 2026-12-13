@@ -4,9 +4,9 @@
 fixing
 [fnfield-moved-struct-lent-to-reader-leaks](../archive/fnfield-moved-struct-lent-to-reader-leaks.md).
 Independent of `--enable=owned-containers`. These shapes leaked before that
-fix. **`b1`, `a3` and `a7` are fixed since 2026-12-13** (below); what is
-left is a struct handed through a generic that is not itself an identity
-(`idg2`, `pick`).
+fix. **`b1`, `a3`, `a7` and `idg2` are fixed since 2026-12-13** (below);
+what is left is a generic that binds the struct before handing it back, and
+the struct a generic `pick` does not return.
 
 ## Repro
 
@@ -81,13 +81,18 @@ escape, as before. Fixtures `fnfield-struct-captured-by-factory-result-freed`
 (leak-checked, 144 B in 6 allocations before) and
 `fnfield-struct-captured-by-factory-result-kept`.
 
+## Fixed: `idg2`, an identity through another generic (2026-12-13)
+
+`(defn idg2 [A] [x : A] : A (idg x))` reaches its result through a carrier
+reinterpret (`EX_REINTERPRET`, not retaining) around the inner call, so
+neither the resalias walk (`esc_alias_struct_value`, `esc_push_value_rest`)
+nor the freshness walk (`fnfield_fresh_walk`) saw the pass-through call
+under it, and `idg2`'s bits stayed clear. Both look through it now.
+Fixture `fnfield-struct-through-nested-generic-identity-freed` (leak-checked,
+96 B in 4 allocations before).
+
 ## Still leaking
 
-Never freed early: an identity through another generic,
-`(defn idg2 [A] [x : A] : A (idg x))` (its `resalias` bit is clear), and the
-struct a generic `pick` does not return.
-
-## Fix directions
-
-- `idg2`: let the resalias fixed point follow a call of a generic identity
-  that hands the parameter back (`call_hands_back_arg`).
+Never freed early: a generic that binds the struct before handing it back,
+`(defn idg3 [A] [x : A] : A (let [y (idg2 x)] y))`, and the struct a generic
+`pick` does not return.

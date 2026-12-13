@@ -1470,9 +1470,18 @@ static bool esc_alias_passthrough_call(const EscAlias *a, const Expr *c, int dep
 }
 /* Does `x` evaluate to a struct alias: one by name, or handed back by a
  * pass-through call? */
+static const Expr *esc_peel_value_wrap(const Expr *x) {
+    /* (fnfield-struct-handed-on-still-leaks idg2: a generic's call of another
+     * generic reaches its result through a carrier reinterpret, which hands
+     * the same word on) */
+    while (x && (x->kind == EX_ASCRIBE ||
+                 (x->kind == EX_REINTERPRET && !x->as.reinterpret_.retain)))
+        x = x->kind == EX_ASCRIBE ? x->as.ascribe_.inner : x->as.reinterpret_.expr;
+    return x;
+}
 static bool esc_alias_struct_value(const EscAlias *a, const Expr *x, int depth) {
     if (depth > 16 || a->n_st == 0) return false;
-    while (x && x->kind == EX_ASCRIBE) x = x->as.ascribe_.inner;
+    x = esc_peel_value_wrap(x);
     if (!x) return false;
     if (x->kind == EX_VAR) return esc_alias_is_st(a, x->as.var.binding);
     return esc_alias_passthrough_call(a, x, depth);
@@ -1481,7 +1490,7 @@ static bool esc_alias_struct_value(const EscAlias *a, const Expr *x, int depth) 
  * it evaluates -- a pass-through call's other arguments. */
 static void esc_push_value_rest(const EscAlias *a, const Expr *x, const Expr ***stackp,
                                 int *spp, size_t *capp, int depth) {
-    while (x && x->kind == EX_ASCRIBE) x = x->as.ascribe_.inner;
+    x = esc_peel_value_wrap(x);
     if (!x || x->kind != EX_CALL || depth > 16) return;
     const Binding *fb = x->as.call_.fn_binding;
     uint32_t m = fb ? fb->resalias_fnfield_param_mask : 0;

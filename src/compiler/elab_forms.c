@@ -1071,6 +1071,12 @@ static bool fnfield_fresh_walk(const Expr *e, bool tail, Binding **params,
      * (vec-pop!, mutmap-take!, ...) hands the caller its closures. */
     if (g_opt_owned_containers && elab_owned_take_hands_over(e)) return true;
     switch (e->kind) {
+        /* fnfield-struct-handed-on-still-leaks (idg2): a carrier reinterpret
+         * hands the same word on -- a generic's call of another generic. */
+        case EX_REINTERPRET:
+            if (e->as.reinterpret_.retain) return false;
+            return fnfield_fresh_walk(e->as.reinterpret_.expr, tail, params, n_params, need,
+                                      fn_body, depth + 1);
         /* closure-stored-beyond-its-let-has-no-owner: a deep `handle`'s value
          * is its body's or one of its clauses' (fnfield_clause_fresh). */
         case EX_HANDLE: {

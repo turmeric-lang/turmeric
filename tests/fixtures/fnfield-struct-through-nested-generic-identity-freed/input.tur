@@ -1,0 +1,33 @@
+;; fnfield-struct-handed-on-still-leaks (idg2): a closure-owning struct
+;; handed through a generic identity that calls another one, `(defn idg2 [A]
+;; [x : A] : A (idg x))`, is the result's to free, as through `idg` itself.
+;; The inner call reaches the result through a carrier reinterpret, which the
+;; resalias and freshness walks now look through; the struct's closure leaked
+;; before (24 B a call).  Stored in a global or returned, it is kept.
+;; Leak-checked.
+(defeffect Ask [] : int)
+(defstruct Only [g : (fn [int] int)])
+(def ^mut kept (Only (fn [x : int] : int x)))
+(defn idg [A] [x : A] : A x)
+(defn idg2 [A] [x : A] : A (idg x))
+
+(defn a1 [k : int] : int
+  (let [o (Only (fn [x : int] : int (+ x k))) p (idg2 o)] ((. p g) 1)))
+;; stored in a global: kept
+(defn a3 [k : int] : int
+  (let [o (Only (fn [x : int] : int (- x k))) p (idg2 o)] (do (set! kept p) 1)))
+;; returned: the caller's
+(defn a5 [k : int] : Only
+  (let [o (Only (fn [x : int] : int (+ x k 500))) p (idg2 o)] p))
+;; performing
+(defn c1 [k : int] : int
+  (let [o (Only (fn [x : int] : int (+ x k))) p (idg2 o) j (perform (Ask))] ((. p g) j)))
+
+(defn main [] : int
+  (println (a1 3))                                                 ; 4
+  (println (a3 4))                                                 ; 1
+  (println ((. kept g) 10))                                        ; 6
+  (println ((. (a5 1) g) 1))                                       ; 502
+  (println (handle (c1 4) (Ask [] k) (resume k 6)))                ; 10
+  (println (handle (c1 4) (Ask [] ^multishot k) (+ (k 1) (k 2))))  ; 5 + 6 = 11
+  0)
