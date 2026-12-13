@@ -12312,7 +12312,16 @@ static void emit_letraw(CE *ce, const CTerm *t) {
          * so reap it as a headered closure (kind 2 -> TUR_CLOSURE_DROP: recovers
          * the header, walks owning captures, frees the base) rather than a bare
          * interior free. */
-        ce_line(ce, "__dk_reap_closure((tur_dkw)%s);", bn);
+        {
+            /* (a closure packed as a `tur_poly_fn_t`: its env -- cps_ir.c's
+             * delegate case) */
+            const Expr *pw = t->as.letraw.e;
+            while (pw && pw->kind == EX_ASCRIBE) pw = pw->as.ascribe_.inner;
+            if (pw && pw->kind == EX_POLY_WRAP)
+                ce_line(ce, "__dk_reap_closure((tur_dkw)(intptr_t)(%s).env);", bn);
+            else
+                ce_line(ce, "__dk_reap_closure((tur_dkw)%s);", bn);
+        }
         if (t->as.letraw.reap_at_backedge && ce->self_out && ce->out == ce->self_out &&
             ce->n_loop_reaps < sizeof ce->loop_reaps / sizeof ce->loop_reaps[0]) {
             ce->loop_reaps[ce->n_loop_reaps++] = strdup(bn);

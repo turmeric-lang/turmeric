@@ -77,6 +77,37 @@ handed to a keeping callee is an escape. Fixtures
 `sum-payload-captured-by-lambda-arg-freed` (leak-checked, both flag arms)
 and `sum-payload-captured-by-lambda-arg-kept`.
 
+## Fixed 2026-12-13: a lambda argument to a callee that performs
+
+`(let [o (mko k)] (apply-perf (fn [z] .. o ..)))` on the CPS path leaked
+the lambda's env (24-32 B a call) and, despite what this report said
+earlier, the box too (16 B a call). The CPS backend binds such an argument
+in place, with no inner `let`. It packs it as a `tur_poly_fn_t` for a plain
+`(fn [int] int)` parameter, or leaves a bare fat closure for a `^fat` one.
+So neither owner applied:
+
+- The entry boundary reaps a lambda argument only when its slot keeps
+  nothing. `call_slot_nonretaining` (`src/passes/cps_ir.c`) asked only the
+  strict mask, which is clear for any callee that performs. It now also
+  takes the reaped mask (`nonretain_box_param_mask`), as a `let`-bound
+  lambda handed to the same slot already was. The reap runs after every
+  resume the entry sees, so a `perform` keeps nothing past it. The packed
+  form was bound on the delegation path, which never marked it.
+  `poly_wrap_letraw_mark_reap` marks it there, and `emit_letraw` reaps its
+  `.env`.
+- The box walk followed a capturing lambda only once a `let` named it. A
+  lambda written straight into a slot that keeps nothing (the strict mask,
+  `^borrow`, or the reaped mask under the reaped walk) now has its body
+  walked as the local's uses (`binding_escapes_impl_x`'s call arm,
+  `src/compiler/emit_core.c`).
+
+A `^multishot` resume runs the lambda twice over the live env and box. A
+callee that hands the lambda to one that stores it keeps both. The plain
+`(fn [int] int)` form of a storing callee does not reach the CPS backend at
+all: it is evicted on HEAD too. Fixtures
+`cps-lambda-arg-to-performing-callee-freed` (leak-checked, both flag arms;
+1512 B in 63 allocations before) and `cps-lambda-arg-to-performing-callee-kept`.
+
 ## Still leaking
 
 1. A lambda whose result is the box, `(fn [] : (Option Pt) o)`, called in the
@@ -89,10 +120,6 @@ and `sum-payload-captured-by-lambda-arg-kept`.
    followed (below), but this one still leaks 16 B a call. The one-lambda
    form, a lambda that captures `o` and performs, does not compile on the CPS
    backend at all ("this effect operation has no lowering here").
-3. The env of a lambda written as an argument to a callee that performs,
-   `(let [o (mko k)] (apply-perf (fn [z] .. o ..)))`, on the CPS path: 32 B a
-   call. The box itself is freed since 2026-12-13 (below), and the env leaked
-   before that too. This is a closure-env leak, not a box one.
 
 ## Fix directions
 
@@ -102,6 +129,3 @@ and `sum-payload-captured-by-lambda-arg-kept`.
 - (2) For a capturing lambda whose body performs: find which check refuses
   it on the CPS path (the reaped walk should accept it, as it does when the
   perform is a call away).
-- (3) Free the hoisted argument lambda's env after a CPS call to a callee
-  whose parameter is in its reaped box mask, as the direct path does after
-  the call.

@@ -2637,6 +2637,36 @@ static bool binding_escapes_impl_x(const Expr *e, const Binding *b,
                                         esc_alias_names_b(&al, arg);
                     if (box_accessor && arg_is_b)
                         continue;
+                    /* let-bound-sum-payload-captured-by-lambda-leaks (3): the
+                     * sum-box walk's lambda alias (the EX_LET arm below) for a
+                     * lambda written straight into a slot that keeps nothing.
+                     * The CPS path packs it for a performing callee without
+                     * the inner `let` the elaborator hoists it into elsewhere,
+                     * `(let [o (mko k)] (apply-perf (fn [z] .. o ..)))`.  It
+                     * has no other name, so its body is all its uses of `b`. */
+                    if (!aliasing && !allow_any_cast && g_esc_copying_match_ok &&
+                        g_esc_allow_sum_accessors && !fe && barg &&
+                        barg->kind == EX_CLOSURE && barg->as.closure_.closure &&
+                        call_dispatch_is_static(cur) && !g_esc_call_head_only &&
+                        !esc_inline_c_visit(barg, NULL)) {
+                        const struct Closure *cc = barg->as.closure_.closure;
+                        const Binding *sfb = cur->as.call_.fn_binding;
+                        bool holds = false;
+                        for (uint32_t ci = 0; ci < cc->n_captures; ci++)
+                            if (cc->captures[ci] == b || esc_alias_any(&al, cc->captures[ci]))
+                                holds = true;
+                        bool keeps_nothing = sfb && sfb->type.kind == TY_FN && (
+                            (i < sfb->type.as.fn.arity && sfb->type.as.fn.arg_flags &&
+                             FN_ARG_FLAG(sfb->type.as.fn, i, FA_BORROW)) ||
+                            (i < 32 && (sfb->nonretain_param_mask & (1u << i))) ||
+                            (i < 32 && g_esc_perform_ok &&
+                             (sfb->nonretain_box_param_mask & (1u << i))));
+                        if (holds && keeps_nothing && cc->fn && cc->fn->body &&
+                            !cc->is_shift_receiver && !cc->is_effect_payload) {
+                            ESC_PUSH(cc->fn->body);
+                            continue;
+                        }
+                    }
                     /* fnfield-owner-struct-copy-outlives-scope: a struct alias
                      * (the root of a struct walk, or a struct built around
                      * `b`) handed to a parameter the callee only reads

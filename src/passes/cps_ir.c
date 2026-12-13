@@ -3126,7 +3126,13 @@ static bool call_slot_nonretaining(const Expr *call, uint32_t i) {
     if (i < fb->type.as.fn.arity && fb->type.as.fn.arg_flags &&
         FN_ARG_FLAG(fb->type.as.fn, i, FA_BORROW))
         return true;
-    return i < 32 && (fb->nonretain_param_mask & (1u << i));
+    /* let-bound-sum-payload-captured-by-lambda-leaks item 3: the reap runs at
+     * the outermost DK entry's exit, after every resume that entry sees, so a
+     * callee whose only "escape" is its own `perform` keeps nothing past it
+     * (nonretain_box_param_mask, the reaped walk's mask) -- as a `let`-bound
+     * lambda handed to that slot is reaped (closure_let_binding_escapes_reaped)
+     * and a fat shim is (fat-shim-arg-to-performing-callee-leaks). */
+    return i < 32 && ((fb->nonretain_param_mask | fb->nonretain_box_param_mask) & (1u << i));
 }
 
 /* atomize() for argument `i` of `call`, recording whether its slot retains
@@ -6917,6 +6923,24 @@ static CTerm *cps_tail(CpsB *b, Expr *e, CKont kont) {
 
 /* ---- cps_bind: bind e's value to x, then run rest --------------------- */
 
+/* let-bound-sum-payload-captured-by-lambda-leaks item 3: a capturing lambda
+ * written as the argument of a slot that keeps nothing (reap_closure_expr),
+ * packed for a CPS callee's rank-1 fn parameter (`tur_poly_fn_t`): reap the
+ * pack's env at the entry boundary, as cps_bind_let_init reaps a let-bound
+ * one (emit_letraw reads `.env` off a POLY_WRAP). */
+static CTerm *poly_wrap_letraw_mark_reap(CpsB *b, const Expr *e, CTerm *t) {
+    if (!t || t->kind != CT_LETRAW || !e || e->kind != EX_POLY_WRAP ||
+        !e->as.poly_wrap_.is_closure || !b->reap_closure_expr ||
+        ascribe_peel(b->reap_closure_expr) != e)
+        return t;
+    const Expr *in = ascribe_peel(e->as.poly_wrap_.inner);
+    const struct Closure *cl =
+        (in && in->kind == EX_CLOSURE) ? in->as.closure_.closure : NULL;
+    if (cl && cl->n_captures > 0 && !cl->is_shift_receiver && !cl->is_effect_payload)
+        t->as.letraw.reap_env = true;
+    return t;
+}
+
 static CTerm *cps_bind(CpsB *b, Expr *e, CVar x, CTerm *rest) {
     if (is_serial_resume(b, e)) {
         /* The rest is reified as a heap join the resumed chain runs into. */
@@ -6962,7 +6986,7 @@ static CTerm *cps_bind(CpsB *b, Expr *e, CVar x, CTerm *rest) {
         return t;
     }
     if (is_delegatable_owning(e) || is_delegatable_struct(e) || is_delegatable_value(e))
-        return build_letraw(b, e, x, rest);
+        return poly_wrap_letraw_mark_reap(b, e, build_letraw(b, e, x, rest));
     /* A field read or a construction over a value that carries control: bind
      * the operand(s) through the CPS path, then delegate the op on the atoms
      * (get_field_hoisted / make_struct_hoisted). */
@@ -7420,7 +7444,7 @@ static CTerm *cps_bind(CpsB *b, Expr *e, CVar x, CTerm *rest) {
             /* N6.1: delegate a control-op-free, colored-call-free form to the
              * direct emitter (binds x, continues rest). */
             if (safe_to_delegate(b, e))
-                return build_letraw(b, e, x, rest);
+                return poly_wrap_letraw_mark_reap(b, e, build_letraw(b, e, x, rest));
             /* cps-evicts-handle-in-operand-positions: a reinterpret whose
              * OPERAND carries a control op (a generic call with a `handle` in
              * its arguments, or a colored generic's erased result).  Translate
