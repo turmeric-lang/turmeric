@@ -4065,6 +4065,11 @@ static void emit_boxed_struct_payload_free(EmitCtx *ctx, Buf *body,
  * constructor key on).  Only there: the erased carrier, the owned-container
  * glue and the match and `rc/of` clients keep their own answers. */
 static bool g_vsp_wide_box = false;
+/* generic-sum-wide-struct-box-has-no-owner: set while a `let` that hands its
+ * local out from some arms emits the local's drop (let_binding_vsp_box_handout)
+ * -- to the spelling of the `let`'s value, which has the local's C type: each
+ * box is freed unless that value holds it, as on the arm that hands it out. */
+static const char *g_vsp_free_unless_ret = NULL;
 static void emit_carrier_sum_free(EmitCtx *ctx, Buf *body, const char *name,
                                   Type t);
 
@@ -7435,6 +7440,97 @@ static bool let_binding_vsp_box_freeable(EmitCtx *ctx, const Expr *e,
     g_esc_vsp_plain = sv_plain;
     return ok;
 }
+/* generic-sum-wide-struct-box-has-no-owner: the tails of a tail `let`'s
+ * body that hand out local `b` -- `(let [h (Has ..)] (if c h (Gone)))`.  Any
+ * other tail is the escape walk's to judge.  False when there are too many. */
+#define VSP_HANDOUT_MAX 16
+static const Expr *vsp_handout_peel(const Expr *t) {
+    while (t) {
+        if (t->kind == EX_ASCRIBE) {
+            t = t->as.ascribe_.inner;
+        } else if (t->kind == EX_DO && t->as.do_.n > 0) {
+            uint32_t n = t->as.do_.n;
+            while (n > 1 && t->as.do_.items[n - 1] &&
+                   t->as.do_.items[n - 1]->kind == EX_DEFER &&
+                   t->as.do_.items[n - 1]->as.defer_.owned_container_drop)
+                n--;
+            t = t->as.do_.items[n - 1];
+        } else {
+            break;
+        }
+    }
+    return t;
+}
+static bool vsp_handout_tails(const Expr *t, const Binding *b, const Expr **rv,
+                              uint32_t *n, int depth) {
+    t = vsp_handout_peel(t);
+    if (!t) return true;
+    if (depth > 16) return false;
+    if (t->kind == EX_VAR) {
+        if (t->as.var.binding != b) return true;
+        if (*n >= VSP_HANDOUT_MAX) return false;
+        rv[(*n)++] = t;
+        return true;
+    }
+    if (t->kind == EX_IF && t->as.if_.else_or_null)
+        return vsp_handout_tails(t->as.if_.then_, b, rv, n, depth + 1) &&
+               vsp_handout_tails(t->as.if_.else_or_null, b, rv, n, depth + 1);
+    if (t->kind == EX_MATCH) {
+        for (uint32_t k = 0; k < t->as.match_.n_arms; k++)
+            if (!vsp_handout_tails(t->as.match_.arms[k].body, b, rv, n, depth + 1))
+                return false;
+    }
+    return true;
+}
+/* ...and may the `let` free the local's box on every path but the ones that
+ * hand it out?  The scope-exit question with those tails set aside: then the
+ * box can leave only as the `let`'s value, so the drop compares it with that
+ * value's (g_vsp_free_unless_ret) -- the word the `return` hands back on the
+ * tail path, the result temp on the value path -- which must be of the
+ * local's own C type (`val_c`). */
+/* (A back edge's arguments are read before the drops fire, then handed to
+ * the next iteration: one that may hold the box -- the local, a copy, a
+ * binder borrowed from it -- must not see it freed.  Only scalar arguments
+ * are let through.) */
+static bool vsp_handout_tail_arg_visit(const Expr *x, void *ud) {
+    (void)ud;
+    if (!x) return false;
+    if (x->kind == EX_CLOSURE || x->kind == EX_FN_DEF || x->kind == EX_FN) return false;
+    if (x->kind == EX_DYN_CALL) return true;
+    if (x->kind == EX_CALL &&
+        (x->as.call_.is_tail_self_call || x->as.call_.tail_group_idx)) {
+        for (uint32_t k = 0; k < x->as.call_.n_args; k++) {
+            const Expr *a = x->as.call_.args[k];
+            switch (a ? a->type.kind : TY_UNKNOWN) {
+                case TY_INT: case TY_BOOL: case TY_FLOAT:
+                case TY_INT8: case TY_INT16: case TY_INT32: case TY_INT64:
+                case TY_UINT8: case TY_UINT16: case TY_UINT32: case TY_UINT64:
+                case TY_FLOAT32: case TY_FLOAT64:
+                    break;
+                default:
+                    return true;
+            }
+        }
+    }
+    return cps_visit_children(x, vsp_handout_tail_arg_visit, ud);
+}
+static bool let_binding_vsp_box_handout(EmitCtx *ctx, const Expr *e, uint32_t i,
+                                        const LetBindDecl *d, const char *val_c) {
+    const Binding *b = e->as.let_.bindings[i].binding;
+    if (!b || b->is_mut || b->is_mut_cell || g_scp_reap_mode || !d->bind_c ||
+        !val_c || strcmp(val_c, d->bind_c) != 0)
+        return false;
+    const Expr *t = vsp_handout_peel(e->as.let_.body);
+    if (!t || (t->kind != EX_IF && t->kind != EX_MATCH)) return false;
+    if (vsp_handout_tail_arg_visit(e->as.let_.body, NULL)) return false;
+    const Expr *rv[VSP_HANDOUT_MAX];
+    uint32_t n = 0;
+    if (!vsp_handout_tails(t, b, rv, &n, 0) || n == 0) return false;
+    esc_set_ignored_tails(rv, n);
+    bool ok = let_binding_vsp_box_freeable(ctx, e, i, d);
+    esc_set_ignored_tails(NULL, 0);
+    return ok;
+}
 /* cps-let-bound-sum-payload-box-leaks: the CPS twin of the question above.
  * A `let` binding the CPS backend lowers into a continuation -- bound after a
  * `perform`, or to an `await` -- never reaches the direct emitter's
@@ -7897,6 +7993,22 @@ bool let_binding_may_need_scope_free(EmitCtx *ctx, const Expr *e, uint32_t i) {
            let_binding_vsp_mut_set_freeable(ctx, e, i, &d);
 }
 
+/* ...and the tail path's question for a local handed out from some arms
+ * (let_binding_vsp_box_handout), asked apart from the one above so that
+ * tco_let_refusal, which reads that one, is unchanged. */
+bool let_binding_may_need_handout_free(EmitCtx *ctx, const Expr *e, uint32_t i) {
+    const Binding *b = e->as.let_.bindings[i].binding;
+    if (!b) return false;
+    const Expr *fin = e->as.let_.bindings[i].init;
+    while (fin && fin->kind == EX_ASCRIBE) fin = fin->as.ascribe_.inner;
+    if (!emit_init_owns_fresh_sum(ctx, fin)) return false;
+    LetBindDecl d = { true, emit_binding_repr_c_name(ctx, b->type,
+                                                     e->as.let_.bindings[i].init),
+                      true };
+    return d.bind_c &&
+           let_binding_vsp_box_handout(ctx, e, i, &d, ctx->current_fn_ret_ctype);
+}
+
 /* sum-payload-box-leaks-at-match (fix 2, tail half): is binding i's ONLY
  * scope release the value-struct payload box?  tco_let_refusal asks so it can
  * admit a copying match on that binding, which it otherwise refuses for every
@@ -8004,6 +8116,23 @@ void let_binding_push_scope_frees(EmitCtx *ctx, const Expr *e, uint32_t i,
         }
         ctx->indent = save_indent;
         /* The emitters end each line in a newline; the channel adds its own. */
+        for (uint32_t k = 0; k < r.len; k++)
+            if (r.data[k] == '\n') r.data[k] = ' ';
+        push_rendered_drop(ctx, &r);
+        buf_free(&r);
+    } else if (let_binding_vsp_box_handout(ctx, e, i, d, ctx->current_fn_ret_ctype)) {
+        /* generic-sum-wide-struct-box-has-no-owner: `(let [h (Has ..)] (if c
+         * h (Gone)))` -- freed on the paths that do not return it.  (No glue:
+         * a struct of closures loses only its box.) */
+        Buf r; buf_init(&r);
+        int save_indent = ctx->indent;
+        ctx->indent = 0;
+        g_vsp_wide_box = true;
+        g_vsp_free_unless_ret = TCO_LRETV_TOKEN;
+        emit_boxed_struct_payload_free(ctx, &r, bn, b->type);
+        g_vsp_free_unless_ret = NULL;
+        g_vsp_wide_box = false;
+        ctx->indent = save_indent;
         for (uint32_t k = 0; k < r.len; k++)
             if (r.data[k] == '\n') r.data[k] = ' ';
         push_rendered_drop(ctx, &r);
@@ -8137,6 +8266,11 @@ static char *emit_let_value(EmitCtx *ctx, Buf *body, const Expr *e) {
     Type  *vsp_free_types = NULL;
     bool  *vsp_free_glue = NULL;    /* let_binding_vsp_glue */
     uint32_t n_vsp_free = 0;
+    /* generic-sum-wide-struct-box-has-no-owner: locals the body hands out from
+     * some arms, freed unless `tmp` holds their box (let_binding_vsp_box_handout). */
+    char **vsp_handout_names = NULL;
+    Type  *vsp_handout_types = NULL;
+    uint32_t n_vsp_handout = 0;
     /* sum-closure-payload-never-dropped: by-value Option/Result locals whose
      * live arm holds a fresh capturing closure (name + type pairs). */
     char **scp_free_names = NULL;
@@ -8342,6 +8476,15 @@ static char *emit_let_value(EmitCtx *ctx, Buf *body, const Expr *e) {
                 vsp_free_glue[n_vsp_free] =
                     vsp_mut_set ? mut_glue : let_binding_vsp_glue(ctx, e, i, &d);
                 n_vsp_free++;
+            } else if (tmp && let_binding_vsp_box_handout(ctx, e, i, &d,
+                                                          emit_localvar_lookup_ctype(tmp))) {
+                vsp_handout_names = (char **)realloc(vsp_handout_names,
+                    (n_vsp_handout + 1) * sizeof(char *));
+                vsp_handout_types = (Type *)realloc(vsp_handout_types,
+                    (n_vsp_handout + 1) * sizeof(Type));
+                vsp_handout_names[n_vsp_handout] = name_for_binding(ctx, b);
+                vsp_handout_types[n_vsp_handout] = b->type;
+                n_vsp_handout++;
             } else {
                 let_binding_register_vsp_handout(ctx, e, i, &d);
             }
@@ -8699,6 +8842,17 @@ static char *emit_let_value(EmitCtx *ctx, Buf *body, const Expr *e) {
     free(vsp_free_names);
     free(vsp_free_types);
     free(vsp_free_glue);
+    for (uint32_t i = 0; i < n_vsp_handout; i++) {
+        g_vsp_wide_box = true;
+        g_vsp_free_unless_ret = tmp;
+        emit_boxed_struct_payload_free(ctx, body, vsp_handout_names[i],
+                                       vsp_handout_types[i]);
+        g_vsp_free_unless_ret = NULL;
+        g_vsp_wide_box = false;
+        free(vsp_handout_names[i]);
+    }
+    free(vsp_handout_names);
+    free(vsp_handout_types);
 
     /* sum-closure-payload-never-dropped: release the live arm's closure. */
     for (uint32_t i = 0; i < n_scp_free; i++) {
@@ -10848,7 +11002,14 @@ static bool boxed_struct_payload_walk(EmitCtx *ctx, Buf *body, const char *name,
             else if (glue)
                 buf_printf(body, "    if (%s%s) drop_glue_tur_adt_%s((void *)(intptr_t)%s%s);\n",
                            pfx, mp, glue, pfx, mp);
-            else
+            else if (g_vsp_free_unless_ret) {
+                const char *rv = g_vsp_free_unless_ret;
+                buf_printf(body, "    if (%s%s && !(", pfx, mp);
+                if (tagged)
+                    buf_printf(body, "(%s).tag == %u && ", rv, ci);
+                buf_printf(body, "(%s).%s == %s%s)) free((void *)(intptr_t)%s%s);\n",
+                           rv, mp, pfx, mp, pfx, mp);
+            } else
                 buf_printf(body, "    if (%s%s) free((void *)(intptr_t)%s%s);\n",
                            pfx, mp, pfx, mp);
             free(mp);
@@ -11697,15 +11858,25 @@ void any_scope_drops_pop(EmitCtx *ctx, uint32_t mark) {
  * TCO_LRET_TOKEN -- the word bound by emit_ret_word_bind, or none (a back
  * edge, or a path that returns nothing, hands no parameter back). */
 void emit_scope_drop_entry(EmitCtx *ctx, Buf *body, const char *d) {
-    const char *tok = strstr(d, TCO_LRET_TOKEN);
-    if (!tok) {
-        buf_printf(body, "%s;\n", d);
-        return;
+    /* (and TCO_LRETV_TOKEN, the value, as often as either appears) */
+    for (;;) {
+        const char *t1 = strstr(d, TCO_LRET_TOKEN), *t2 = strstr(d, TCO_LRETV_TOKEN);
+        const char *tok = (t1 && (!t2 || t1 < t2)) ? t1 : t2;
+        if (!tok) break;
+        buf_write(body, d, (size_t)(tok - d));
+        if (tok == t1) {
+            if (ctx->cur_ret_word) buf_printf(body, "(void *)(intptr_t)(%s)", ctx->cur_ret_word);
+            else buf_puts(body, "((void *)0)");
+            d = tok + strlen(TCO_LRET_TOKEN);
+        } else {
+            if (ctx->cur_ret_word) buf_printf(body, "(%s)", ctx->cur_ret_word);
+            else buf_printf(body, "((%s){0})",
+                            ctx->current_fn_ret_ctype ? ctx->current_fn_ret_ctype
+                                                      : "int64_t");
+            d = tok + strlen(TCO_LRETV_TOKEN);
+        }
     }
-    buf_write(body, d, (size_t)(tok - d));
-    if (ctx->cur_ret_word) buf_printf(body, "(void *)(intptr_t)(%s)", ctx->cur_ret_word);
-    else buf_puts(body, "((void *)0)");
-    buf_printf(body, "%s;\n", tok + strlen(TCO_LRET_TOKEN));
+    buf_printf(body, "%s;\n", d);
 }
 
 void emit_any_scope_drops(EmitCtx *ctx, Buf *body) {
@@ -11720,7 +11891,8 @@ void emit_ret_word_bind(EmitCtx *ctx, Buf *body, char **val) {
     if (!val || !*val) return;
     bool any = false;
     for (uint32_t i = 0; i < ctx->n_any_scope_drops && !any; i++)
-        any = strstr(ctx->any_scope_drops[i], TCO_LRET_TOKEN) != NULL;
+        any = strstr(ctx->any_scope_drops[i], TCO_LRET_TOKEN) != NULL ||
+              strstr(ctx->any_scope_drops[i], TCO_LRETV_TOKEN) != NULL;
     if (!any) return;
     const char *v = *val;
     bool plain = v[0] == '_' || isalpha((unsigned char)v[0]);

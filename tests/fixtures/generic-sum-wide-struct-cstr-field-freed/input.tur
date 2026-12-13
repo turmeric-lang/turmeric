@@ -1,0 +1,66 @@
+;; A generic sum whose payload struct holds a `cstr` beside its scalars is
+;; plain data too: a copy of the string field points at the string, never
+;; into the box.  So a 24-byte `Rec` is copied out of a match-owned box
+;; rather than borrowed, and the box is freed -- a match on a fresh call, a
+;; let local read through a copy, one lent to a callee that keeps only the
+;; string.  The string the copy took survives the box.
+(defstruct Rec [name : cstr x : int y : int])
+(defdata Hold [A] (Has Rec A) (Gone))
+(def ^mut gn : cstr "none")
+(def ^mut gr : Rec (Rec "g" 0 0))
+
+(defn rd [h : (Hold int)] : int
+  (match h
+    (Has r v) (+ (. r x) v)
+    (Gone)    0))
+
+(defn nm [h : (Hold int)] : cstr
+  (match h
+    (Has r v) (. r name)
+    (Gone)    "gone"))
+
+(defn mk [k : int] : (Hold int)
+  (Has (Rec "mk" k 2) 3))
+
+(defn m1 [k : int] : int
+  (match (mk k)
+    (Has r v) (+ (. r y) v)
+    (Gone)    0))
+
+(defn m2 [k : int] : cstr
+  (match (mk k)
+    (Has r v) (. r name)
+    (Gone)    "gone"))
+
+(defn m3 [k : int] : int
+  (match (mk k)
+    (Has r v) (do (set! gr r)
+                  v)
+    (Gone)    0))
+
+(defn l1 [k : int] : int
+  (let [h (Has (Rec "l1" k 2) 3)
+        j h]
+    (+ (rd j) (rd h))))
+
+(defn l2 [k : int] : int
+  (let [h (Has (Rec "l2" k 2) 3)]
+    (do (set! gn (nm h))
+        (rd h))))
+
+(defn churn [n : int acc : int] : int
+  (if (= n 0)
+    acc
+    (churn (- n 1) (+ acc (+ (m1 n) (+ (m3 n) (+ (l1 n) (l2 n))))))))
+
+(defn main [] : int
+  (println (m1 1))
+  (println (m2 2))
+  (println (m3 3))
+  (println (. gr x))
+  (println (. gr name))
+  (println (l1 5))
+  (println (l2 6))
+  (println gn)
+  (println (churn 200 0))
+  0)

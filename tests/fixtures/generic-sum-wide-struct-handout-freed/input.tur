@@ -1,0 +1,66 @@
+;; A producer that returns its generic-sum local from some arms of an `if`
+;; or `match` frees the local's box on the paths that return something else:
+;; the drop compares the box with the returned value's, so the arm that hands
+;; the local out keeps it (and the caller frees it).  Before, the box leaked
+;; on every path that did not return it.  The other arm may build its value
+;; from the local's payload -- a 24-byte one is an SR4 borrow -- since the
+;; drop runs after that value is built.
+(defstruct Pos [x : int y : int])
+(defstruct P3 [x : int y : int z : int])
+(defdata Hold [A] (Has Pos A) (Gone))
+(defdata Hold3 [A] (H3 P3 A) (G3))
+(def ^mut gh : (Hold int) (Gone))
+
+(defn rd [h : (Hold int)] : int
+  (match h
+    (Has p v) (+ (. p x) v)
+    (Gone)    0))
+
+(defn rd3 [h : (Hold3 int)] : int
+  (match h
+    (H3 p v) (+ (. p z) v)
+    (G3)     0))
+
+;; the other arm a fresh constructor
+(defn a1 [k : int] : (Hold int)
+  (let [h (Has (Pos k 4) 5)]
+    (if (> (rd h) 8) h (Gone))))
+
+;; the other arm built from the payload
+(defn a2 [k : int] : (Hold int)
+  (let [h (Has (Pos k 4) 5)]
+    (match h
+      (Has p v) (if (> (. p x) 3) h (Has (Pos (. p y) (. p x)) v))
+      (Gone)    (Gone))))
+
+;; the same over a 24-byte payload
+(defn a3 [k : int] : (Hold3 int)
+  (let [h (H3 (P3 k 4 7) 5)]
+    (match h
+      (H3 p v) (if (> (. p x) 3) h (H3 (P3 (. p z) (. p y) (. p x)) v))
+      (G3)     (G3))))
+
+;; the other arm a global: the local is freed, the global's box is not
+(defn a4 [k : int] : (Hold int)
+  (let [h (Has (Pos k 4) 5)]
+    (if (> k 3) h gh)))
+
+(defn use [k : int] : int
+  (let [b1 (a1 k)
+        b2 (a2 k)
+        b3 (a3 k)]
+    (+ (rd b1) (+ (rd b2) (rd3 b3)))))
+
+(defn churn [n : int acc : int] : int
+  (if (= n 0)
+    acc
+    (churn (- n 1) (+ acc (use n)))))
+
+(defn main [] : int
+  (println (use 1))
+  (println (use 5))
+  (println (churn 200 0))
+  (set! gh (Has (Pos 40 0) 2))
+  (println (match (a4 2) (Has p v) (+ (. p x) v) (Gone) 0))
+  (println (rd gh))
+  0)

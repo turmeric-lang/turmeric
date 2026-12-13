@@ -1654,11 +1654,14 @@ static void emit_tail_backedge(EmitCtx *ctx, Buf *body, const Expr *fn_e,
      * enclosing scopes' `any` locals now -- after the argument temporaries
      * above, which is where a use of one would have been read.  The loop-owned
      * boxes' entries are skipped: they were handled above. */
+    const char *saved_rw = ctx->cur_ret_word;
+    ctx->cur_ret_word = NULL;   /* (a back edge hands nothing back) */
     for (uint32_t i = ctx->n_any_scope_drops; i-- > 0; ) {
         if (i >= ctx->tco_own_lo && i < ctx->tco_own_hi) continue;
         indent_buf(body, ctx->indent);
-        buf_printf(body, "%s;\n", ctx->any_scope_drops[i]);
+        emit_scope_drop_entry(ctx, body, ctx->any_scope_drops[i]);
     }
+    ctx->cur_ret_word = saved_rw;
     indent_buf(body, ctx->indent);
     buf_puts(body, "goto __tur_tailcall;\n");
 }
@@ -2493,7 +2496,8 @@ static void emit_tail(EmitCtx *ctx, Buf *body, const Expr *fn_e, FnDef *fd,
                         any_scope_drops_push(ctx, nm);
                         free(nm);
                     }
-                    if (let_binding_may_need_scope_free(ctx, e, i))
+                    if (let_binding_may_need_scope_free(ctx, e, i) ||
+                        let_binding_may_need_handout_free(ctx, e, i))
                         let_binding_push_scope_frees(ctx, e, i, &d);
                     let_binding_register_vsp_handout(ctx, e, i, &d);
                 }

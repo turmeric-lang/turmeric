@@ -1446,6 +1446,10 @@ bool closure_binding_escapes_reaped(const Expr *e, const Binding *b);
 /* Switch the escape walks' "a perform is no escape" mode (as the _reaped
  * walks set it) around a caller's own walk; returns the previous value. */
 bool esc_perform_ok_swap(bool v);
+/* generic-sum-wide-struct-box-has-no-owner: the arm tails through which a
+ * producer hands out the local an escape walk asks about, set aside for the
+ * walk like its `ignore` node; (NULL, 0) clears them. */
+void esc_set_ignored_tails(const Expr *const *v, uint32_t n);
 /* cps-recursive-sum-spine-never-dropped: may the CPS backend reap the let's
  * binding `i`, flagged spine_reap_cps_lend, with performing callees' lend
  * masks counted (emit_core.c)? */
@@ -2183,6 +2187,11 @@ void emit_any_scope_drops(EmitCtx *ctx, Buf *body);
 /* accumulate-and-return-self-tail-call-leaks: the token a loop-owned drop
  * spells for the word its `return` hands back (EmitCtx.cur_ret_word). */
 #define TCO_LRET_TOKEN "__TUR_LRET__"
+/* generic-sum-wide-struct-box-has-no-owner: the token a tail `let`'s hand-out
+ * drop spells for the VALUE its `return` hands back -- `(v)`, or a zero of the
+ * frame's return type where nothing is handed back (a back edge), whose boxes
+ * match none. */
+#define TCO_LRETV_TOKEN "__TUR_LRETV__"
 /* Before a `return` of `*val` fires any_scope_drops: when an entry compares
  * against the returned word, bind `*val` to a temp of the frame's return type
  * unless it is already a plain name, and point cur_ret_word at it. */
@@ -2210,6 +2219,9 @@ char *emit_let_binding_decl(EmitCtx *ctx, Buf *body, const Expr *e, uint32_t i,
  * than the `any` drop)?  Decided before emission, so it over-approximates the
  * two decisions that need the emitted declaration. */
 bool let_binding_may_need_scope_free(EmitCtx *ctx, const Expr *e, uint32_t i);
+/* generic-sum-wide-struct-box-has-no-owner: ...or only the drop of a local the
+ * `let` hands out from some arms, `(let [h (Has ..)] (if c h (Gone)))`? */
+bool let_binding_may_need_handout_free(EmitCtx *ctx, const Expr *e, uint32_t i);
 /* sum-payload-box-leaks-at-match: is that release ONLY the value-struct
  * payload box (so a copying match on the binding is a read)? */
 bool let_binding_scope_free_is_vsp_only(EmitCtx *ctx, const Expr *e, uint32_t i);

@@ -135,12 +135,39 @@ another local, or a local it stashed keeps the producer unstamped (fixture
 `generic-sum-wide-struct-arm-returned-freed` (leak-checked, both flag arms;
 16192 B in 1012 allocations before, 0 now).
 
+The `let` frees the local on the paths that yield something else, too.
+With the arm tails set aside, the escape walk says the box can leave only as
+the `let`'s value, so the local's drop compares each box with that value's
+and frees it unless the value holds it (`let_binding_vsp_box_handout`,
+`src/compiler/emit_expr.c`). On the tail path the drop rides the scope-drop
+channel every `return` fires, and the value is the returned word
+(`TCO_LRETV_TOKEN` in `emit_scope_drop_entry`; a back edge returns none);
+on the value path it runs after the result temp is set, and compares with
+that. A self or group tail call with a non-scalar argument keeps the local,
+since a back edge would hand the box to the next iteration, and so does a
+performing function. This holds whether or not the producer is stamped: an
+arm that returns a global, a parameter or another local frees the local
+too. Fixture `generic-sum-wide-struct-handout-freed` (leak-checked, both flag
+arms; 11488 B in 615 allocations before, 0 now).
+
+### A `cstr` field (2026-12-13)
+
+A payload struct of scalars and `cstr`s is plain data now
+(`plain_scalar_kind`, `src/compiler/emit_core.c`): a copy of the string
+field points at the string, never into the box, and no glue frees the
+string with the box. So a 24-byte `(defstruct Rec [name : cstr x : int y :
+int])` is copied out of a match-owned box rather than borrowed, and a local
+of the sum read through a copy or lent to a callee that keeps only the
+string frees its box. Fixture `generic-sum-wide-struct-cstr-field-freed`
+(leak-checked, both flag arms; 19320 B in 805 allocations before, 0 now).
+
 Still leaking:
 
 - a `match` on a fresh call's value with no `let` whose payload struct is
-  wider than 16 bytes and holds more than scalars (a `cstr` field, say):
-  that binder stays an SR4 borrow of the box, and the free runs at the top
-  of the arm, before the body (see "A match on a fresh call" below);
+  wider than 16 bytes and holds more than scalars and `cstr`s (a closure or
+  a container field, say): that binder stays an SR4 borrow of the box, and
+  the free runs at the top of the arm, before the body (see "A match on a
+  fresh call" above);
 - a `^mut` global's every `set!`, and a `(Hold (Vec int))` local;
 - the caller's local of a call whose callee returns a copy of a `let`
   local, `(let [h (Has ..) j h] j)`, or performs before returning it. The
@@ -148,10 +175,11 @@ Still leaking:
   `fresh_let_binding_returned` (`src/compiler/elab_fns.c`) follows only a
   binding whose own init is fresh, returned through `do`, ascriptions and
   `if` / `match` arms;
-- a producer's local on a path whose arm does not return it: when
-  `(if c h (Gone))` takes the `(Gone)` arm, nothing frees `h`. Freeing it
-  takes a drop at the end of that arm, after its value is built (the value
-  may read `h` through an SR4 borrow).
+- a producer's local on a path whose arm does not return it, when a back
+  edge in the `let` takes a non-scalar argument, or the function performs
+  (see "Returned from an arm");
+- the value a producer returns from an arm that names a parameter, a global
+  or a second local: the producer is not stamped, so the caller keeps it.
 
 ## Root cause
 

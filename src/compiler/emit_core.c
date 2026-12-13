@@ -4039,10 +4039,12 @@ bool sum_box_mut_binding_escapes(const Expr *e, const Binding *b, const Expr *ig
  * every constructor a scalar, or a struct of scalars (boxed or not).  A copy
  * of such a sum, or of a binder matched out of it, shares its payload box and
  * nothing else; and nothing but that box's owner frees any of it, on either
- * flag arm.  `t` resolved (no type variable is plain). */
+ * flag arm.  `t` resolved (no type variable is plain).  A `cstr` counts as a
+ * scalar: a copy of it points at the string, never into the box that held
+ * it, and no glue frees the string with the box. */
 static bool plain_scalar_kind(TypeKind k) {
     switch (k) {
-        case TY_INT: case TY_BOOL: case TY_FLOAT: case TY_NIL:
+        case TY_INT: case TY_BOOL: case TY_FLOAT: case TY_NIL: case TY_CSTR:
         case TY_INT8: case TY_INT16: case TY_INT32: case TY_INT64:
         case TY_UINT8: case TY_UINT16: case TY_UINT32: case TY_UINT64:
         case TY_FLOAT32: case TY_FLOAT64:

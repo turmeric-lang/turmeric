@@ -3,7 +3,7 @@
 ;; only reference to the box: the caller frees it.  Before, freshness looked
 ;; only at a bare-variable tail, so `(let [h (Has ..)] (if c h (Gone)))`
 ;; left the box with no owner.  Every call here takes an arm that returns
-;; the local (the box of a local an arm does NOT return is still not freed).
+;; the local (generic-sum-wide-struct-handout-freed takes the other arms).
 (defstruct Pos [x : int y : int])
 (defdata Hold [A] (Has Pos A) (Gone))
 
