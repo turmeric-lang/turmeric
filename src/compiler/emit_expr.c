@@ -7355,7 +7355,48 @@ bool emit_sum_closure_payload_reap_once(EmitCtx *ctx, Buf *body, const char *nam
  * (localowned_capturing_closure_confined). */
 bool localowned_capturing_closure_confined_let(const Expr *let, uint32_t j,
                                                const Binding *b);  /* emit_core.c */
-static bool vsp_let_init_escapes(const Expr *e, uint32_t i, uint32_t j, bool reaped) {
+/* generic-sum-wide-struct-box-has-no-owner (a copy): plain data -- every
+ * field of every constructor a scalar, or a struct of scalars (boxed or
+ * not).  A copy of such a sum shares its payload box and nothing else, and
+ * no owner but that box's frees any of it, on either flag arm. */
+static bool vsp_plain_struct(const AdtDef *sd, int depth) {
+    if (!sd || depth > 4 || sd->is_heap || sd->is_opaque || sd->n_ctors != 1 ||
+        !sd->ctors || !sd->ctors[0] || sd->needs_drop_glue)
+        return false;
+    const CtorDef *c = sd->ctors[0];
+    for (uint32_t fi = 0; fi < c->n_fields; fi++) {
+        const Type *ft = c->fields[fi].full_type;
+        if (sum_payload_scalar_kind(ft ? ft->kind : c->fields[fi].kind)) continue;
+        if (ft && ft->kind == TY_ADT && vsp_plain_struct(ft->as.adt_.def, depth + 1))
+            continue;
+        return false;
+    }
+    return true;
+}
+static bool vsp_sum_plain_data(EmitCtx *ctx, Type t) {
+    Type rt = emit_resolve_type(ctx, t);
+    AdtDef *def = NULL;
+    Type args[16];
+    uint8_t n_args = 0;
+    if (!type_extract_adt_app(&rt, &def, args, &n_args) || !def) return false;
+    if (def->is_heap || def->is_opaque || !def->ctors || def->is_self_recursive)
+        return false;
+    for (uint32_t ci = 0; ci < def->n_ctors; ci++) {
+        const CtorDef *c = def->ctors[ci];
+        if (!c) return false;
+        for (uint32_t fi = 0; fi < c->n_fields; fi++) {
+            if (!c->fields[fi].full_type) return false;
+            Type r = substitute_adt_app_type_owned(c->fields[fi].full_type, def, args);
+            bool ok = sum_payload_scalar_kind(r.kind) ||
+                      (r.kind == TY_ADT && vsp_plain_struct(r.as.adt_.def, 0));
+            free_struct_app_type(r);
+            if (!ok) return false;
+        }
+    }
+    return true;
+}
+static bool vsp_let_init_escapes_d(EmitCtx *ctx, const Expr *e, uint32_t i, uint32_t j,
+                                   bool reaped, int depth) {
     const Binding *b = e->as.let_.bindings[i].binding;
     const Expr *init = e->as.let_.bindings[j].init;
     if (!(reaped ? vsp_box_binding_escapes_reaped(init, b)
@@ -7365,6 +7406,23 @@ static bool vsp_let_init_escapes(const Expr *e, uint32_t i, uint32_t j, bool rea
     if (j < i || !lb || lb->is_mut || lb->is_mut_cell || lb->is_global) return true;
     const Expr *pi = init;
     while (pi && pi->kind == EX_ASCRIBE) pi = pi->as.ascribe_.inner;
+    /* generic-sum-wide-struct-box-has-no-owner: a bare copy, `(let [h ..
+     * k h] ..)`, is another name for the local.  It shares the box; its own
+     * init is not fresh, so nothing frees through it; the box stays in when
+     * the copy does, in the body and in every later init. */
+    if (pi && pi->kind == EX_VAR && pi->as.var.binding == b) {
+        /* Both names plain data: an erasing ascription, `(:: h int)`, is no
+         * copy -- the walk below reads the copy's uses by its type. */
+        if (depth > 8 || !ctx || !vsp_sum_plain_data(ctx, b->type) ||
+            !vsp_sum_plain_data(ctx, lb->type))
+            return true;
+        if (reaped ? vsp_box_binding_escapes_reaped(e->as.let_.body, lb)
+                   : vsp_box_binding_escapes(e->as.let_.body, lb))
+            return true;
+        for (uint32_t k = j + 1; k < e->as.let_.n; k++)
+            if (vsp_let_init_escapes_d(ctx, e, j, k, reaped, depth + 1)) return true;
+        return false;
+    }
     if (!pi || pi->kind != EX_CLOSURE) return true;
     /* The reap list waits for every resume, so for it a `perform` in the
      * lambda's scope is no escape of the lambda either.  A later lambda of
@@ -7374,6 +7432,10 @@ static bool vsp_let_init_escapes(const Expr *e, uint32_t i, uint32_t j, bool rea
     bool ok = localowned_capturing_closure_confined_let(e, j, b);
     if (reaped) esc_perform_ok_swap(sv);
     return !ok;
+}
+static bool vsp_let_init_escapes(EmitCtx *ctx, const Expr *e, uint32_t i, uint32_t j,
+                                 bool reaped) {
+    return vsp_let_init_escapes_d(ctx, e, i, j, reaped, 0);
 }
 
 /* sum-local-of-closure-struct-leaks (residual): the init owns a fresh sum in
@@ -7399,7 +7461,7 @@ static bool let_binding_vsp_box_freeable(EmitCtx *ctx, const Expr *e,
      * ...))` -- a copying match on `r` is a read of this box, not an escape. */
     if (vsp_box_binding_escapes(e->as.let_.body, b)) return false;
     for (uint32_t j = 0; j < e->as.let_.n; j++)
-        if (j != i && vsp_let_init_escapes(e, i, j, false))
+        if (j != i && vsp_let_init_escapes(ctx, e, i, j, false))
             return false;
     return true;
 }
@@ -7430,7 +7492,7 @@ bool emit_let_binding_vsp_box_reapable(EmitCtx *ctx, const Expr *e, uint32_t i,
         return false;
     if (vsp_box_binding_escapes_reaped(e->as.let_.body, b)) return false;
     for (uint32_t j = 0; j < e->as.let_.n; j++)
-        if (j != i && vsp_let_init_escapes(e, i, j, true))
+        if (j != i && vsp_let_init_escapes(ctx, e, i, j, true))
             return false;
     return true;
 }
