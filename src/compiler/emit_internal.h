@@ -1369,7 +1369,8 @@ bool vsp_mut_box_binding_escapes(const Expr *e, const Binding *b, const Expr *ig
 /* mut-glued-sum-local-set-leaks: is `b` a `^mut` local whose `set!` frees the
  * payload box it replaces (registered by emit_let_value for its body)? */
 bool emit_vsp_set_frees(const Binding *b, Type *out_t);
-void emit_vsp_set_free_payload(EmitCtx *ctx, Buf *body, const char *name, Type t);
+void emit_vsp_set_free_payload(EmitCtx *ctx, Buf *body, const char *name, Type t,
+                               const Binding *b);
 uint32_t emit_vsp_set_mark(void);
 void emit_vsp_set_pop(uint32_t mark);
 /* RM1: the read-only Option/Result accessor family -- shared between the

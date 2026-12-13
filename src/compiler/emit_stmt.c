@@ -86,7 +86,7 @@ void emit_set_stmt(EmitCtx *ctx, Buf *body, const Expr *e) {
             char *tmp = fresh_tmp(ctx);
             indent_buf(body, ctx->indent);
             buf_printf(body, "%s %s = %s;\n", tcn, tmp, v);
-            emit_vsp_set_free_payload(ctx, body, bn, vt);
+            emit_vsp_set_free_payload(ctx, body, bn, vt, e->as.set_.target);
             indent_buf(body, ctx->indent);
             buf_printf(body, "%s = %s;\n", bn, tmp);
             free(tmp); free(bn); free(v);

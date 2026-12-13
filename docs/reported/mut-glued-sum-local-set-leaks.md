@@ -53,7 +53,16 @@ Fixture `mut-glued-sum-local-set-frees-replaced` (leak-checked).
    itself and never registers the local, so its stores free nothing.
 4. A struct of closures as the payload: the box is freed without the
    struct's glue (`vsp_free_glue` stays off for a reassigned local), so the
-   closures in it still leak.
+   closures in it still leak.  (**Fixed 2026-12-13:** when the init and every
+   stored value build their closures right there -- a closure literal or a
+   named function, through `if` / `match` tails -- and no use of the local
+   keeps them, each `set!` and the scope's free of the last box run the
+   struct's glue (`let_binding_vsp_mut_glue`, the registration's
+   `g_vsp_set_glue`); fixture `mut-glued-sum-local-closure-struct-freed`,
+   216 B in 9 allocations before.  A store that reuses the old value's
+   closure, a struct something keeps, and a local handed out (mode 2) still
+   release the box alone, or nothing, as before:
+   `mut-glued-sum-local-closure-struct-kept`.)
 
 Found probing realistic programs under owned-containers-plan P7
 (2026-12-06).
