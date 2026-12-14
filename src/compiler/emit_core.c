@@ -1351,6 +1351,23 @@ void esc_set_ignored_tails(const Expr *const *v, uint32_t n) {
     g_esc_ignored = v;
     g_esc_n_ignored = v ? n : 0;
 }
+/* closure-arg-to-self-handling-callee-kept: the `perform`s of the body asked
+ * about that a `handle` of that same body discharges, its continuation only
+ * resumed in place (elab_infer_nonretain_fn_mask_delimited).  The
+ * continuation such a `perform` captures ends inside the body, so it is not
+ * an escape: only its arguments can carry the binding out, as under
+ * g_esc_perform_ok.  Set by that inference alone; NULL elsewhere. */
+static const Expr *const *g_esc_delim_performs = NULL;
+static uint32_t g_esc_n_delim_performs = 0;
+void esc_set_delimited_performs(const Expr *const *v, uint32_t n) {
+    g_esc_delim_performs = v;
+    g_esc_n_delim_performs = v ? n : 0;
+}
+static bool esc_perform_delimited(const Expr *x) {
+    for (uint32_t i = 0; i < g_esc_n_delim_performs; i++)
+        if (g_esc_delim_performs[i] == x) return true;
+    return false;
+}
 bool sum_box_reader_name(const char *nm) {
     /* Concrete stdlib defns only, each body audited for "reads, never
      * retains": the accessors copy a payload word or return a bool; the two
@@ -3253,7 +3270,7 @@ static bool binding_escapes_impl_x(const Expr *e, const Binding *b,
                  * list -- runs after every resume the entry sees, so for
                  * such an owner a perform is not an escape; only its
                  * arguments can carry `b` out (closure_binding_escapes_reaped). */
-                if (g_esc_perform_ok) {
+                if (g_esc_perform_ok || esc_perform_delimited(cur)) {
                     for (uint32_t i = 0; i < cur->as.perform_.perform->n_args; i++)
                         ESC_PUSH(cur->as.perform_.perform->args[i]);
                     break;

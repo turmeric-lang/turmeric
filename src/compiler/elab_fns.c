@@ -53,6 +53,7 @@ bool sum_box_plain_binding_escapes(const Expr *e, const Binding *b, const Expr *
                                    bool reaped,
                                    bool (*set_ok)(const Expr *, void *), void *ud);
 void esc_set_ignored_tails(const Expr *const *v, uint32_t n);   /* emit_core.c */
+void esc_set_delimited_performs(const Expr *const *v, uint32_t n);   /* emit_core.c */
 /* ... and the freshness walk in that mode (fresh_sum_walk below). */
 static bool g_fresh_reaped = false;
 /* any-widen-deep-drop-frees-borrowed-children: the predicate that decides
@@ -10425,6 +10426,164 @@ static void elab_infer_nonretain_fn_mask_precise(Binding *b, Binding *const *par
     b->nonretain_param_mask = m;
 }
 
+/* closure-arg-to-self-handling-callee-kept: the `perform`s a body discharges
+ * itself.  A `perform` counts as an escape in the strict walk because the
+ * continuation it captures may be resumed more than once, or later, by a
+ * handler the caller cannot see -- and that continuation spans the caller's
+ * scope-exit free of what it lent.  When the handler is a deep `handle` of
+ * the same body, lexically around the `perform`, whose continuation is only
+ * ever resumed or discontinued in place (never named otherwise, never
+ * captured by a lambda), the captured continuation ends inside the callee and
+ * is gone when the callee returns: the `perform` keeps nothing of a
+ * parameter.  Any other control delimiter in between (a first-class handler,
+ * a reset, a shallow handle) answers no. */
+#define DELIM_MAX_PERFORMS 32
+#define DELIM_MAX_EFFECTS 16
+typedef struct {
+    const Symbol *eff[DELIM_MAX_EFFECTS];
+    uint32_t n_eff;
+    const Expr **out;
+    uint32_t *n_out;
+    bool overflow;
+} DelimScan;
+
+static bool delim_k_only_resumed(const Expr *x, const Binding *k);
+static bool delim_k_visit(const Expr *c, void *ud) {
+    return !delim_k_only_resumed(c, (const Binding *)ud);
+}
+/* Is every use of continuation `k` under `x` the head of a resume or a
+ * discontinue? */
+static bool delim_k_only_resumed(const Expr *x, const Binding *k) {
+    if (!x) return true;
+    switch (x->kind) {
+        case EX_VAR:
+            return x->as.var.binding != k;
+        case EX_RESUME: {
+            const Expr *kk = x->as.resume_.resume->k;
+            if (!(kk && kk->kind == EX_VAR && kk->as.var.binding == k) &&
+                !delim_k_only_resumed(kk, k))
+                return false;
+            return delim_k_only_resumed(x->as.resume_.resume->value, k);
+        }
+        case EX_DISCONTINUE: {
+            const Expr *kk = x->as.discontinue_.discontinue->k;
+            if (!(kk && kk->kind == EX_VAR && kk->as.var.binding == k) &&
+                !delim_k_only_resumed(kk, k))
+                return false;
+            return delim_k_only_resumed(x->as.discontinue_.discontinue->exception, k);
+        }
+        case EX_CLOSURE: {
+            const struct Closure *cl = x->as.closure_.closure;
+            if (!cl) return false;
+            for (uint32_t i = 0; i < cl->n_captures; i++)
+                if (cl->captures[i] == k) return false;
+            return true;
+        }
+        case EX_FN:
+        case EX_FN_DEF:
+            return false;
+        default:
+            return !cps_visit_children(x, delim_k_visit, (void *)k);
+    }
+}
+
+static void delim_scan(const Expr *x, DelimScan *s);
+static bool delim_scan_visit(const Expr *c, void *ud) {
+    delim_scan(c, (DelimScan *)ud);
+    return false;
+}
+static void delim_scan(const Expr *x, DelimScan *s) {
+    if (!x || s->overflow) return;
+    switch (x->kind) {
+        case EX_PERFORM:
+            for (uint32_t i = 0; i < s->n_eff; i++)
+                if (s->eff[i] == x->as.perform_.perform->effect_name) {
+                    if (*s->n_out >= DELIM_MAX_PERFORMS) { s->overflow = true; return; }
+                    s->out[(*s->n_out)++] = x;
+                    break;
+                }
+            cps_visit_children(x, delim_scan_visit, s);
+            return;
+        case EX_HANDLE: {
+            const HandleExpr *h = x->as.handle_.handle;
+            DelimScan in = *s;
+            bool ok = !h->shallow;
+            for (uint8_t i = 0; ok && i < h->n_cases; i++)
+                if (!h->cases[i].k_binding ||
+                    !delim_k_only_resumed(h->cases[i].body, h->cases[i].k_binding))
+                    ok = false;
+            /* In its body, a `perform` this handle catches is discharged by
+             * it, so it counts only if the handle is of the kind above.  A
+             * handle that is not answers no for every effect under it: a
+             * case for an effect another extends catches that one too. */
+            if (!ok) in.n_eff = 0;
+            for (uint8_t i = 0; ok && i < h->n_cases; i++) {
+                if (in.n_eff >= DELIM_MAX_EFFECTS) { s->overflow = true; return; }
+                in.eff[in.n_eff++] = h->cases[i].effect_name;
+            }
+            delim_scan(h->body, &in);
+            if (in.overflow) { s->overflow = true; return; }
+            for (uint8_t i = 0; i < h->n_cases; i++) delim_scan(h->cases[i].body, s);
+            return;
+        }
+        case EX_HANDLER_LIT:
+        case EX_WITH_HANDLER:
+        case EX_COMPOSE_HANDLERS:
+        case EX_RESET:
+        case EX_SHIFT:
+        case EX_SHIFT0:
+        case EX_CLONEABLE_RESET:
+        case EX_CLONEABLE_SHIFT:
+        case EX_SERIAL_RESET:
+        case EX_SERIAL_SHIFT: {
+            DelimScan none = *s;
+            none.n_eff = 0;
+            cps_visit_children(x, delim_scan_visit, &none);
+            if (none.overflow) s->overflow = true;
+            return;
+        }
+        default:
+            cps_visit_children(x, delim_scan_visit, s);
+            return;
+    }
+}
+
+/* The fn-param bits the main pass and the precise pass left clear, asked
+ * again with the body's self-discharged `perform`s (above) not escapes.
+ * Same walk, same candidates, same greatest fixed point over self-calls.  A
+ * helper that installs a handler around a callback, `(handle (+ (perform
+ * (Ask)) (f 10)) (Ask [] r) (resume r 5))`, then lets its caller free the
+ * closure it passed (24 B a call). */
+static void elab_infer_nonretain_fn_mask_delimited(Binding *b, Binding *const *params,
+                                                   uint32_t n_params, const Expr *body) {
+    if (!body || b->body_is_inline_c || nr_has_inline_c(body)) return;
+    uint32_t cand = 0;
+    for (uint32_t i = 0; i < n_params && i < 32; i++) {
+        const Binding *pb = params[i];
+        if (pb && (pb->is_fat || pb->is_poly_fn || pb->type.kind == TY_FN))
+            cand |= 1u << i;
+    }
+    cand &= ~b->nonretain_param_mask;
+    if (!cand) return;
+    const Expr *perf[DELIM_MAX_PERFORMS];
+    uint32_t n_perf = 0;
+    DelimScan s = { {0}, 0, perf, &n_perf, false };
+    delim_scan(body, &s);
+    if (s.overflow || !n_perf) return;
+    uint32_t saved = b->nonretain_param_mask;
+    uint32_t m = saved | cand, prev;
+    esc_set_delimited_performs(perf, n_perf);
+    do {
+        prev = m;
+        b->nonretain_param_mask = m;   /* a self-call reads the candidate */
+        for (uint32_t i = 0; i < n_params && i < 32; i++)
+            if ((cand & m & (1u << i)) && closure_binding_escapes(body, params[i]))
+                m &= ~(1u << i);
+    } while (m != prev);
+    esc_set_delimited_performs(NULL, 0);
+    b->nonretain_param_mask = m;
+}
+
 static void elab_infer_nonretain_box_mask(Binding *b, Binding *const *params,
                                           uint32_t n_params, const Expr *body) {
     b->nonretain_box_param_mask = b->nonretain_param_mask;
@@ -10932,6 +11091,7 @@ void elab_infer_nonretain_masks(Binding *b, Binding **params, uint32_t n_params,
                _ref_bits != _prev_ref_bits);
     }
     elab_infer_nonretain_fn_mask_precise(b, params, n_params, body);
+    elab_infer_nonretain_fn_mask_delimited(b, params, n_params, body);
     elab_infer_nonretain_box_mask(b, params, n_params, body);
     owned_vec_infer_masks(b, params, n_params, body);
     b->nonretain_inferred = true;
