@@ -9946,6 +9946,7 @@ static bool call_takes_elem(const Expr *a) {
                  strcmp(n, "vec-replace!") == 0 || strcmp(n, "mutmap-take!") == 0);
 }
 
+bool sum_type_plain_data(Type rt);   /* emit_core.c */
 static void stamp_fresh_sum_arg(Expr *arg) {
     Expr *a = arg;
     while (a && a->kind == EX_ASCRIBE) a = a->as.ascribe_.inner;
@@ -12930,7 +12931,14 @@ static Expr *elab_call_fn_inner(Elab *e, const Form *call, Binding *fn_binding) 
               * parameter (and whose result cannot carry it out) -- the same
               * fact the name allowlist asserts, checked instead of trusted.
               * Zero for inline-C bodies and dictionary-dispatched methods. */
-             (i < 32 && (fn_binding->nonretain_sum_param_mask & (1u << i))))) {
+             (i < 32 && (fn_binding->nonretain_sum_param_mask & (1u << i))) ||
+             /* generic-sum-wide-struct-box-has-no-owner: a user generic sum
+              * of plain data, `(use (Has (Pos i 4) 5))`, handed to a callee
+              * that keeps none of it (nonretain_vsp_param_mask, the question
+              * a `let` local's lend asks).  The emitter's by-value twin frees
+              * the payload box after the call (vsp_pending_push). */
+             (i < 32 && (fn_binding->nonretain_vsp_param_mask & (1u << i)) &&
+              sum_type_plain_data(args[i]->type)))) {
             stamp_fresh_sum_arg(args[i]);
         }
 

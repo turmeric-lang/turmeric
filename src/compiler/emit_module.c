@@ -24409,6 +24409,7 @@ static int emit_program_inner(Buf *out, const Expr *program) {
     for (uint32_t _i = 0; _i < ctx.n_vsp_pending; _i++) free(ctx.vsp_pending[_i]);
     free(ctx.vsp_pending);
     free(ctx.vsp_pending_types);
+    free(ctx.vsp_pending_wide);
     for (uint32_t _i = 0; _i < ctx.n_any_scope_drops; _i++) free(ctx.any_scope_drops[_i]);
     free(ctx.any_scope_drops);
     for (uint32_t i = 0; i < ctx.n_poly_fatshim_names; i++) free(ctx.poly_fatshim_names[i]);
@@ -26561,6 +26562,7 @@ static int emit_implementation_inner(Buf *out, const char *module_name, const Ex
     for (uint32_t _i = 0; _i < ctx.n_vsp_pending; _i++) free(ctx.vsp_pending[_i]);
     free(ctx.vsp_pending);
     free(ctx.vsp_pending_types);
+    free(ctx.vsp_pending_wide);
     for (uint32_t _i = 0; _i < ctx.n_any_scope_drops; _i++) free(ctx.any_scope_drops[_i]);
     free(ctx.any_scope_drops);
     for (uint32_t i = 0; i < ctx.n_poly_fatshim_names; i++) free(ctx.poly_fatshim_names[i]);

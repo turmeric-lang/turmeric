@@ -10791,7 +10791,8 @@ static void cps_deferred_capture(CE *ce, const CTerm *t,
         if (g_n_cps_deferred < 256) {
             CpsDeferredDrop *d = &g_cps_deferred[g_n_cps_deferred++];
             d->cvar_id = t->as.letraw.x.id; d->bind = t->as.letraw.x.bind;
-            d->kind = 2; d->t = ctx->vsp_pending_types[k]; d->owned = false;
+            d->kind = ctx->vsp_pending_wide[k] ? 3 : 2;
+            d->t = ctx->vsp_pending_types[k]; d->owned = false;
         }
     }
 }

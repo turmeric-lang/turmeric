@@ -178,15 +178,29 @@ Still leaking:
   still declines. Fixtures `sum-copy-of-let-local-returned-freed`
   (leak-checked; 128 B in 8 allocations before) and
   `sum-copy-of-let-local-returned-kept`.)
-- a fresh sum handed straight to a reader as a call argument, `(use (Has
-  (Pos i 4) 5))` or `(use (mk i))`: the temporary has no `let`, and nothing
-  binds it around the call the way a struct temporary with an owning field
-  is (`struct-temporary-with-owning-field-arg-released`). 16 B per call;
+- a fresh sum handed straight to a callee that stores it or returns it,
+  `(keep-it (Has (Pos i 9) 9))`, `(use (idh (Has ..)))`: the callee is not
+  in `nonretain_vsp_param_mask`, so the caller cannot free the box
+  (`sum-temporary-arg-to-reader-kept`). 16 B per call;
 - a producer's local on a path whose arm does not return it, when a back
   edge in the `let` takes a non-scalar argument, or the function performs
   (see "Returned from an arm");
 - the value a producer returns from an arm that names a parameter, a global
   or a second local: the producer is not stamped, so the caller keeps it.
+
+## Fixed 2026-12-14: a fresh sum handed straight to a reader
+
+`(use (Has (Pos i 4) 5))` and `(use (mk i))` used to leak the box on every
+call: the temporary has no `let`, so nothing owned it. The call elaborator
+now stamps a fresh plain-data sum argument for `drop_after` when the callee
+keeps none of that parameter (`nonretain_vsp_param_mask`,
+`elab_call.c` stamp_fresh_sum_arg's caller), and the emitter frees its wide
+box after the call -- through the pending-drop list, which now records
+whether an entry's box is a monomorph's wide box (`vsp_pending_wide`), and
+through the CPS deferred drop (kind 3) when the caller performs. Two
+arguments, a getter that returns a struct copied out of the payload, and a
+performing caller all free (`sum-temporary-arg-to-reader-freed`, 576 B in
+36 allocations before).
 
 ## Root cause
 

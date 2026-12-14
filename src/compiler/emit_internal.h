@@ -500,6 +500,10 @@ typedef struct EmitCtx {
      * arm layout is per-monomorph); same mark/drain discipline. */
     char    **vsp_pending;
     Type     *vsp_pending_types;
+    /* generic-sum-wide-struct-box-has-no-owner: the entry was admitted for
+     * the box a generic defdata's monomorph keeps a wide struct in, so its
+     * drain frees with g_vsp_wide_box set. */
+    bool     *vsp_pending_wide;
     uint32_t  n_vsp_pending;
     uint32_t  cap_vsp_pending;
     /* value-struct-payload-sum-monomorph-box-has-no-owner (dictionary sites):

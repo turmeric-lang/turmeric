@@ -11877,19 +11877,25 @@ static Type emit_subst_classvar_owned(const Type *t, const char *name, Type with
  * sum_pending -- a fresh Option/Result monomorph temp whose arm holds a boxed
  * value-struct payload, consumed by a non-retaining callee; drained as the
  * tag-dispatched arm free after the consuming call materializes. */
-static void vsp_pending_push(EmitCtx *ctx, const char *name, Type t) {
+static void vsp_pending_push_w(EmitCtx *ctx, const char *name, Type t, bool wide) {
     if (ctx->n_vsp_pending >= ctx->cap_vsp_pending) {
         uint32_t nc = ctx->cap_vsp_pending ? ctx->cap_vsp_pending * 2 : 8;
         char **nn = (char **)realloc(ctx->vsp_pending, nc * sizeof(char *));
         Type *nt = (Type *)realloc(ctx->vsp_pending_types, nc * sizeof(Type));
-        if (!nn || !nt) { fprintf(stderr, "tur: oom\n"); abort(); }
+        bool *nw = (bool *)realloc(ctx->vsp_pending_wide, nc * sizeof(bool));
+        if (!nn || !nt || !nw) { fprintf(stderr, "tur: oom\n"); abort(); }
         ctx->vsp_pending = nn;
         ctx->vsp_pending_types = nt;
+        ctx->vsp_pending_wide = nw;
         ctx->cap_vsp_pending = nc;
     }
     ctx->vsp_pending[ctx->n_vsp_pending] = strdup(name);
     ctx->vsp_pending_types[ctx->n_vsp_pending] = t;
+    ctx->vsp_pending_wide[ctx->n_vsp_pending] = wide;
     ctx->n_vsp_pending++;
+}
+static void vsp_pending_push(EmitCtx *ctx, const char *name, Type t) {
+    vsp_pending_push_w(ctx, name, t, false);
 }
 
 void emit_vsp_pending_push(EmitCtx *ctx, const char *name, Type t) {
@@ -11909,7 +11915,10 @@ static void vsp_pending_drain(EmitCtx *ctx, Buf *body, uint32_t mark) {
             buf_printf(body, "%s  /* lent temporary: nothing else owns it */\n", d);
             free(d);
         } else {
+            bool sw = g_vsp_wide_box;
+            g_vsp_wide_box = ctx->vsp_pending_wide[k];
             emit_boxed_struct_payload_free(ctx, body, ctx->vsp_pending[k], t);
+            g_vsp_wide_box = sw;
         }
         free(ctx->vsp_pending[k]);
     }
@@ -11932,6 +11941,15 @@ void emit_pending_drop_stmt(EmitCtx *ctx, Buf *body, int kind, const char *name,
             buf_printf(body, "__tur_any_drop(%s);\n", name);
             break;
         case 2: emit_boxed_struct_payload_free(ctx, body, name, t); break;
+        /* (generic-sum-wide-struct-box-has-no-owner: a vsp_pending entry
+         * admitted for its wide box) */
+        case 3: {
+            bool sw = g_vsp_wide_box;
+            g_vsp_wide_box = true;
+            emit_boxed_struct_payload_free(ctx, body, name, t);
+            g_vsp_wide_box = sw;
+            break;
+        }
         default: break;
     }
 }
@@ -13452,9 +13470,21 @@ char *emit_value(EmitCtx *ctx, Buf *body, const Expr *e) {
      * freed after it.) */
     else if ((drop_after_resolved ||
               (emit_call_drop_after_stamped(ctx, e) && emit_call_takes_boxed_elem(ctx, e))) &&
-             ret_ct && strcmp(ret_ct, "int64_t") != 0 && strchr(ret_ct, '*') == NULL &&
-             adt_app_has_boxed_struct_payload(ctx, e->type))
-        vsp_pending_push(ctx, tmp, e->type);
+             ret_ct && strcmp(ret_ct, "int64_t") != 0 && strchr(ret_ct, '*') == NULL) {
+        if (adt_app_has_boxed_struct_payload(ctx, e->type)) {
+            vsp_pending_push(ctx, tmp, e->type);
+        } else if (drop_after_resolved && vsp_sum_plain_data(ctx, e->type)) {
+            /* generic-sum-wide-struct-box-has-no-owner: a user generic sum
+             * of plain data, `(use (Has (Pos i 4) 5))` -- the box its
+             * monomorph keeps a wide struct in (the let local's question,
+             * asked with g_vsp_wide_box). */
+            bool sw = g_vsp_wide_box;
+            g_vsp_wide_box = true;
+            bool wide = adt_app_has_boxed_struct_payload(ctx, e->type);
+            g_vsp_wide_box = sw;
+            if (wide) vsp_pending_push_w(ctx, tmp, e->type, true);
+        }
+    }
     /* RM3 R4: close the generation.  Two locks, and neither substitutes for
      * the other (see region.h):
      *

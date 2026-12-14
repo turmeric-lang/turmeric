@@ -1,0 +1,44 @@
+;; generic-sum-wide-struct-box-has-no-owner: a fresh user generic sum handed
+;; straight to a reader as a call argument, `(use (Has (Pos i 4) 5))`.  Its
+;; monomorph keeps the wide struct in a box, and with no `let` around the
+;; temporary nothing freed it.  A callee that keeps none of it
+;; (nonretain_vsp_param_mask) now gets the argument stamped, and the box is
+;; freed after the call, on the CPS path too.
+(defstruct Pos [x : int y : int])
+(defdata Hold [A] (Has Pos A) (Gone))
+(defeffect Ask [] int)
+
+(defn mk [k : int] : (Hold int) (Has (Pos k 4) 5))
+
+(defn use [r : (Hold int)] : int
+  (match r
+    (Has p v) (+ (. p x) v)
+    (Gone)    0))
+
+;; A struct copied out of the payload is the caller's copy, not the box.
+(defn getp [r : (Hold int)] : Pos
+  (match r
+    (Has p v) p
+    (Gone)    (Pos 0 0)))
+
+(defn use2 [a : (Hold int) b : (Hold int)] : int
+  (+ (use a) (use b)))
+
+;; The same call in a performing function.
+(defn perf [k : int] #fx{Ask} : int
+  (+ (perform (Ask)) (use (Has (Pos k 1) 2))))
+
+(defn drive [i : int acc : int] : int
+  (if (= i 0)
+    acc
+    (drive (- i 1)
+           (+ acc
+              (use (Has (Pos i 4) 5))
+              (use (mk i))
+              (. (getp (Has (Pos i 3) 3)) y)
+              (use2 (Has (Pos i 5) 5) (Has (Pos 1 1) 1))
+              (handle (perf i) (Ask [] c) (resume c 7))))))
+
+(defn main [] : int
+  (println (drive 6 0))
+  0)
