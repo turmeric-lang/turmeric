@@ -62,13 +62,25 @@ owned-containers-plan P7.
 > (`carrier_holds_container`). Fixture `unascribed-result-local-node-freed`
 > (leak-checked, both arms): 12976 B in 760 allocations before.
 >
+> **Fixed 2026-12-14: a sum local whose init is a `match` over a call**,
+> `(let [s (match (mk k) (Some p) (Some (Handler (fn ..) (.n p))) (None)
+> (None))] ..)`, on either path. The elaborator binds the scrutinee, so the
+> init is `(let [__sc_N (mk k)] (match __sc_N ..))`, and that `let` hid the
+> fresh arms: the box gate (`vsp_value_tails_fresh`) read a `let` as not
+> fresh, and in a performing function the CPS builder named the binding's
+> `let` (`letraw.sum_let` / `letcont.sum_let`) only for an init that IS the
+> `if` / `match` / `do` (`cps_ir.c`). Both look through the `let` now. The
+> scrutinee's own box was already reaped. An arm that hands the scrutinee's
+> struct on -- `(Some p)`, `(Some (Handler (.f p) 5))`, the scrutinee local
+> itself -- shares its closure and is still declined (it leaks, but nothing is
+> freed twice). Fixture `sum-local-match-init-over-call-freed` (leak-checked,
+> both arms): 1600 B in 80 allocations before.
+>
 > Still leaking:
 >
 > - an `if` whose arm performs: it lowers to a heap join, which registers no
 >   reap.
-> - in a performing function, a sum-valued `match` init over a fresh call,
->   `(let [s (match (mk k) (Some p) (Some (Pt ..)) (None) (None))] ..)`: the
->   scrutinee's 16 B box (an int-valued one is freed).
+> - a `match` init whose arm re-wraps the scrutinee's struct (above).
 > - `(defdata Slot (Full Handler))` in a performing function never reaches
 >   the reap: the CPS backend evicts the function.
 

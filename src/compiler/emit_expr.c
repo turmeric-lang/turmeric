@@ -7674,6 +7674,12 @@ static bool vsp_value_tails_fresh(EmitCtx *ctx, const Expr *v, int depth) {
         case EX_DO:
             return v->as.do_.n > 0 &&
                    vsp_value_tails_fresh(ctx, v->as.do_.items[v->as.do_.n - 1], depth + 1);
+        /* sum-local-of-closure-struct-leaks: `(match (mk k) ..)`, whose
+         * scrutinee the elaborator binds, `(let [__sc_N (mk k)] (match __sc_N
+         * ..))`.  A local of the `let` as the value is not a constructor and
+         * reads as not fresh below. */
+        case EX_LET:
+            return vsp_value_tails_fresh(ctx, v->as.let_.body, depth + 1);
         default:
             return emit_init_owns_fresh_sum(ctx, v);
     }

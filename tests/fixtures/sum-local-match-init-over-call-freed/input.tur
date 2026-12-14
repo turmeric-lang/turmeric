@@ -1,0 +1,46 @@
+;; sum-local-of-closure-struct-leaks: a sum local whose init is a `match`
+;; over a call.  The elaborator binds the scrutinee,
+;; `(let [__sc_N (mk k)] (match __sc_N ..))`, and that `let` hid the fresh
+;; arms from the scope-exit drop (direct) and the reap list (CPS), so the
+;; local's box and the closure in its payload leaked once per call.
+(defstruct Handler [f : (fn [int] int) n : int])
+(defeffect Ask [] int)
+
+(defn mk [k : int] : (Option Handler)
+  (if (> k 0)
+    (Some (Handler (fn [x : int] : int (+ x k)) 2))
+    (None)))
+
+;; Direct: no perform in the scope.
+(defn direct [k : int] : int
+  (let [s (match (mk k)
+            (Some p) (Some (Handler (fn [x : int] : int (* x 2)) (.n p)))
+            (None)   (None))
+        n 1]
+    (match s
+      (Some q) (+ n ((. q f) 3))
+      (None)   n)))
+
+;; CPS: the local lives across a perform.
+(defn performing [k : int] #fx{Ask} : int
+  (let [s (match (mk k)
+            (Some p) (Some (Handler (fn [x : int] : int (* x 2)) (.n p)))
+            (None)   (None))
+        n (perform (Ask))]
+    (match s
+      (Some q) (+ n ((. q f) 3))
+      (None)   n)))
+
+(defn drive [i : int acc : int] : int
+  (if (= i 0)
+    acc
+    (drive (- i 1)
+           (+ acc
+              (direct i)
+              (direct (- 0 i))
+              (handle (performing i) (Ask [] c) (resume c 1))
+              (handle (performing (- 0 i)) (Ask [] c) (resume c 1))))))
+
+(defn main [] : int
+  (println (drive 20 0))
+  0)

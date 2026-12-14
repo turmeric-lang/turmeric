@@ -1782,6 +1782,15 @@ static CTerm *cps_bind_let_init(CpsB *b, const Expr *let, uint32_t idx, CVar bx,
      * argument atomized, binding the same binder. */
     const Expr *pinit = ascribe_peel(init);
     bool init_ctor = pinit && pinit->kind == EX_CALL && pinit->as.call_.ctor;
+    /* (sum-local-of-closure-struct-leaks: `(match (mk k) ..)`, whose
+     * scrutinee the elaborator binds -- `(let [__sc_N (mk k)] (match __sc_N
+     * ..))` -- binds the local from the `match` under that `let`) */
+    const Expr *pjoin = pinit;
+    for (int d = 0; pjoin && pjoin->kind == EX_LET && d < 8; d++)
+        pjoin = ascribe_peel(pjoin->as.let_.body);
+    if (pjoin && pjoin != pinit && pjoin->kind != EX_IF && pjoin->kind != EX_MATCH &&
+        pjoin->kind != EX_DO)
+        pjoin = pinit;
     for (CTerm *u = t; u; ) {
         /* cps-let-bound-sum-payload-box-leaks: an await that is the init
          * binds the local itself, in its lifted continuation. */
@@ -1810,9 +1819,9 @@ static CTerm *cps_bind_let_init(CpsB *b, const Expr *let, uint32_t idx, CVar bx,
         /* (sum-local-of-closure-struct-leaks: an `if` / `match` / `do` init
          * that cannot suspend is delegated whole; the emitter asks whether
          * every tail of it is a fresh sum) */
-        if (u->kind == CT_LETRAW && u->as.letraw.x.id == bx.id && pinit &&
-            u->as.letraw.e == pinit &&
-            (pinit->kind == EX_IF || pinit->kind == EX_MATCH || pinit->kind == EX_DO)) {
+        if (u->kind == CT_LETRAW && u->as.letraw.x.id == bx.id && pjoin &&
+            u->as.letraw.e == pjoin &&
+            (pjoin->kind == EX_IF || pjoin->kind == EX_MATCH || pjoin->kind == EX_DO)) {
             u->as.letraw.sum_let = let;
             u->as.letraw.sum_let_idx = idx;
             break;
@@ -1851,7 +1860,7 @@ static CTerm *cps_bind_let_init(CpsB *b, const Expr *let, uint32_t idx, CVar bx,
             /* sum-local-of-closure-struct-leaks: an `if` / `match` init
              * lowered into a join whose parameter is the binder.  The
              * emitter reaps at a local join's landing pad only. */
-            if (pinit && (pinit->kind == EX_IF || pinit->kind == EX_MATCH)) {
+            if (pjoin && (pjoin->kind == EX_IF || pjoin->kind == EX_MATCH)) {
                 u->as.letcont.sum_let = let;
                 u->as.letcont.sum_let_idx = idx;
                 break;
