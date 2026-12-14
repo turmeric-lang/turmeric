@@ -1,0 +1,21 @@
+;; fnfield-struct-handed-on-still-leaks (`pickp`), the hand-out shapes: the
+;; struct a performing generic hands back is returned from its `let`, or
+;; captured by a lambda, so the binder there must not reap its closure.
+(defeffect Ask [] : int)
+(defstruct Only [g : (fn [int] int)])
+(defn pickp [A] [a : A b : Only] : A (do ((. b g) (perform (Ask))) a))
+(defn mk [k : int] : Only
+  (let [o1 (Only (fn [x : int] : int (+ x k)))
+        o2 (Only (fn [x : int] : int (* x k)))
+        p  (pickp o1 o2)]
+    p))
+(defn f2 [k : int] : int
+  (let [o1 (Only (fn [x : int] : int (+ x k)))
+        o2 (Only (fn [x : int] : int (* x k)))
+        p  (pickp o1 o2)
+        h  (fn [y : int] : int ((. p g) y))]
+    (h 10)))
+(defn main [] : int
+  (println (handle ((. (mk 7) g) 1) (Ask [] k) (resume k 3)))
+  (println (handle (f2 5) (Ask [] k) (resume k 3)))
+  0)

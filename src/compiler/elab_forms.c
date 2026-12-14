@@ -1027,6 +1027,10 @@ static uint32_t fnfield_tyvar_params(const Binding *fb, Binding **params,
     }
     return m == need ? m : 0;
 }
+/* fnfield-struct-handed-on-still-leaks (`pickp`): set while the walk answers
+ * for the CPS reap (elab_fnfield_init_is_fresh_reaped): a generic that
+ * performs before it hands back its argument still hands it back. */
+static bool g_fnfield_fresh_reaped = false;
 static bool fnfield_fresh_walk(const Expr *e, bool tail, Binding **params,
                                uint32_t n_params, uint32_t *need,
                                const Expr *fn_body, int depth);
@@ -1208,7 +1212,9 @@ static bool fnfield_fresh_walk(const Expr *e, bool tail, Binding **params,
              * body is not move-checked at its type variable, so it may also
              * have stored it: only the parameters it keeps nowhere but its
              * result count (resalias_fnfield_param_mask). */
-            if (fnfield_fn_returns_tyvar(fb)) m &= fb->resalias_fnfield_param_mask;
+            if (fnfield_fn_returns_tyvar(fb))
+                m &= g_fnfield_fresh_reaped ? fb->resalias_fnfield_reaped_param_mask
+                                            : fb->resalias_fnfield_param_mask;
             if (!m) return false;
             for (uint32_t i = 0; i < 32; i++) {
                 if (!(m & (1u << i))) continue;
@@ -1693,6 +1699,16 @@ bool elab_call_result_takes_closure_arg(const Expr *c, uint32_t i) {
 bool elab_fnfield_init_is_fresh(const Expr *init) {
     return fnfield_fresh_walk(init, false, NULL, 0, NULL, NULL, 0);
 }
+/* ...the same question for the CPS backend's reap, which runs after every
+ * resume: a callee that keeps the struct nowhere but its result, a `perform`
+ * in its body aside (resalias_fnfield_reaped_param_mask), hands it back. */
+static bool elab_fnfield_init_is_fresh_reaped(const Expr *init) {
+    bool sv = g_fnfield_fresh_reaped;
+    g_fnfield_fresh_reaped = true;
+    bool r = fnfield_fresh_walk(init, false, NULL, 0, NULL, NULL, 0);
+    g_fnfield_fresh_reaped = sv;
+    return r;
+}
 
 typedef struct FnfieldPendingLet {
     struct FnfieldPendingLet *next;
@@ -1712,6 +1728,7 @@ typedef struct FnfieldPendingParams {
     uint32_t    eager_mask;
     uint32_t    eager_resalias;
     uint32_t    eager_reaped;
+    uint32_t    eager_resalias_reaped;
 } FnfieldPendingParams;
 typedef struct FnfieldPendingFn {
     struct FnfieldPendingFn *next;
@@ -1764,7 +1781,8 @@ void elab_fnfield_own_arg_temp(Elab *e, Binding *b, const Expr *init, const Expr
     elab_fnfield_note_let(e, b, init, scope, guards_ok);
     if (guards_ok && b->fnfield_owner && !fnfield_struct_escapes(scope, b, init))
         b->drops_fn_fields = true;
-    if (guards_ok && b->fnfield_owner && !fnfield_struct_escapes_reaped(scope, b, init))
+    if (guards_ok && (b->fnfield_owner || elab_fnfield_init_is_fresh_reaped(init)) &&
+        !fnfield_struct_escapes_reaped(scope, b, init))
         b->drops_fn_fields_reaped = true;
 }
 
@@ -1933,6 +1951,23 @@ static bool fnfield_param_refine_reaped(Binding *b, Binding **params,
     }
     return changed;
 }
+/* ...and the reaped twin of resalias_fnfield_param_mask: the parameters
+ * kept nowhere but the result when a `perform` is no escape. */
+static bool fnfield_param_refine_resalias_reaped(Binding *b, Binding **params,
+                                                 uint32_t n_params, const Expr *body) {
+    bool changed = false;
+    for (uint32_t i = 0; i < n_params && i < 32; i++) {
+        uint32_t bit = 1u << i;
+        if (!(b->resalias_fnfield_reaped_param_mask & bit) ||
+            (b->resalias_fnfield_param_mask & bit) || !params[i])
+            continue;
+        if (!fnfield_struct_leaves_only_as_result(body, params[i])) {
+            b->resalias_fnfield_reaped_param_mask &= ~bit;
+            changed = true;
+        }
+    }
+    return changed;
+}
 static uint32_t fnfield_reaped_candidates(Binding **params, uint32_t n_params,
                                           uint32_t cand) {
     uint32_t m = 0;
@@ -1947,6 +1982,7 @@ void elab_stamp_fnfield_param_mask(Elab *e, Binding *b, Binding **params,
     b->nonretain_fnfield_param_mask = 0;
     b->resalias_fnfield_param_mask = 0;
     b->nonretain_fnfield_reaped_param_mask = 0;
+    b->resalias_fnfield_reaped_param_mask = 0;
     uint32_t cand = fnfield_param_candidates(params, n_params);
     if (!cand || !body || expr_contains_inline_c_block(body)) return;
     b->nonretain_fnfield_param_mask = cand;
@@ -1956,6 +1992,10 @@ void elab_stamp_fnfield_param_mask(Elab *e, Binding *b, Binding **params,
     b->nonretain_fnfield_reaped_param_mask =
         b->nonretain_fnfield_param_mask | fnfield_reaped_candidates(params, n_params, cand);
     for (int r = 0; r < 64 && fnfield_param_refine_reaped(b, params, n_params, body); r++)
+        ;
+    b->resalias_fnfield_reaped_param_mask = cand;
+    for (int r = 0; r < 64 &&
+                    fnfield_param_refine_resalias_reaped(b, params, n_params, body); r++)
         ;
     if (e && e->arena) {
         FnfieldPendingParams *n =
@@ -1968,6 +2008,7 @@ void elab_stamp_fnfield_param_mask(Elab *e, Binding *b, Binding **params,
         n->eager_mask = b->nonretain_fnfield_param_mask;
         n->eager_resalias = b->resalias_fnfield_param_mask;
         n->eager_reaped = b->nonretain_fnfield_reaped_param_mask;
+        n->eager_resalias_reaped = b->resalias_fnfield_reaped_param_mask;
         n->next = e->fnfield_pending_params;
         e->fnfield_pending_params = n;
     }
@@ -2952,6 +2993,25 @@ void elab_fnfield_resolve_pending(Elab *e) {
                 p->b->nonretain_fnfield_reaped_param_mask |=
                     p->b->nonretain_fnfield_param_mask | p->eager_reaped;
         }
+        /* ...and the reaped resalias mask, over the settled resalias one. */
+        for (FnfieldPendingParams *p = pfs; p; p = p->next)
+            p->b->resalias_fnfield_reaped_param_mask = p->candidates;
+        bool ac = true;
+        for (int r = 0; ac && r < 4096; r++) {
+            ac = false;
+            for (FnfieldPendingParams *p = pfs; p; p = p->next)
+                if (fnfield_param_refine_resalias_reaped(p->b, p->params, p->n_params,
+                                                         p->body))
+                    ac = true;
+        }
+        for (FnfieldPendingParams *p = pfs; p; p = p->next) {
+            if (ac)
+                p->b->resalias_fnfield_reaped_param_mask =
+                    p->b->resalias_fnfield_param_mask | p->eager_resalias_reaped;
+            else
+                p->b->resalias_fnfield_reaped_param_mask |=
+                    p->b->resalias_fnfield_param_mask | p->eager_resalias_reaped;
+        }
     }
     FnfieldPendingMove *mvs = e->fnfield_pending_moves;
     e->fnfield_pending_moves = NULL;
@@ -3254,7 +3314,10 @@ static void fnfield_resolve_ownership(FnfieldPendingLet *lets, FnfieldPendingFn 
         if (l->b->fnfield_owner && l->guards_ok && !l->b->drops_fn_fields &&
             !(l->scope && fnfield_struct_escapes(l->scope, l->b, l->init)))
             l->b->drops_fn_fields = true;
-        if (l->b->fnfield_owner && l->guards_ok && !l->b->drops_fn_fields_reaped &&
+        /* fnfield-struct-handed-on-still-leaks (`pickp`): the CPS reap also
+         * owns what a callee that performs before handing it back returns. */
+        if ((l->b->fnfield_owner || elab_fnfield_init_is_fresh_reaped(l->init)) &&
+            l->guards_ok && !l->b->drops_fn_fields_reaped &&
             !l->b->owned_by_capture &&
             !(l->scope && fnfield_struct_escapes_reaped(l->scope, l->b, l->init)))
             l->b->drops_fn_fields_reaped = true;
@@ -7269,7 +7332,10 @@ Expr *elab_let(Elab *e, const Form *call) {
         /* closure-stored-beyond-its-let-has-no-owner: and the CPS backend's
          * answer, where a `perform` in the `let` is no escape (its reap runs
          * after every resume). */
-        if (guards_ok && binds[k].binding->fnfield_owner && fnfield_scope &&
+        if (guards_ok && fnfield_scope &&
+            (binds[k].binding->fnfield_owner ||
+             (elab_type_owns_boxed_fnfield(binds[k].binding->type) &&
+              elab_fnfield_init_is_fresh_reaped(binds[k].init))) &&
             !fnfield_struct_escapes_reaped(fnfield_scope, binds[k].binding,
                                            binds[k].init))
             binds[k].binding->drops_fn_fields_reaped = true;

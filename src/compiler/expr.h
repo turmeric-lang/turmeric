@@ -851,6 +851,11 @@ struct Binding {
      * caller's walk treats the call's result as another name for the struct
      * it passed.  A superset of the mask above. */
     uint32_t      resalias_fnfield_param_mask;
+    /* fnfield-struct-handed-on-still-leaks (`pickp`): ...with a `perform` in
+     * the body not counted as an escape (fnfield_struct_leaves_only_as_result),
+     * for the CPS reap's freshness question only (elab_fnfield_init_is_fresh_
+     * reaped -> drops_fn_fields_reaped).  A superset of the mask above. */
+    uint32_t      resalias_fnfield_reaped_param_mask;
     /* fnfield-struct-binder-frees-borrowed-closure: this let local's INIT gave
      * it the closures in its boxed fn fields (elab_fnfield_init_is_fresh).  The
      * precondition for drops_fn_fields; also read when the local is moved on or

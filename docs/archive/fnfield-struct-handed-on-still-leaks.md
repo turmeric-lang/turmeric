@@ -4,9 +4,9 @@
 fixing
 [fnfield-moved-struct-lent-to-reader-leaks](../archive/fnfield-moved-struct-lent-to-reader-leaks.md).
 Independent of `--enable=owned-containers`. These shapes leaked before that
-fix. **`b1`, `a3`, `a7`, `idg2`, `idg3` and `pick` are fixed since
-2026-12-13** (below); what is left is a generic that performs before it
-returns the struct it was given.
+fix. **RESOLVED 2026-12-14.** `b1`, `a3`, `a7`, `idg2`, `idg3` and `pick` were
+fixed on 2026-12-13, and `pickp`, a generic that performs before it returns
+the struct it was given, on 2026-12-14 (each below).
 
 ## Repro
 
@@ -135,7 +135,7 @@ struct into a vector keeps it, as before. Fixture
 `fnfield-struct-not-returned-by-generic-freed` (leak-checked, both flag arms;
 816 B in 34 allocations before, 0 now).
 
-## Still leaking: a generic that performs before returning its argument
+## Fixed: `pickp`, a generic that performs before returning its argument (2026-12-14)
 
 ```turmeric
 (defn pickp [A] [a : A b : Only] : A (do ((. b g) (perform (Ask))) a))
@@ -146,14 +146,25 @@ struct into a vector keeps it, as before. Fixture
     ((. p g) 1)))
 ```
 
-`(handle (f1 3) (Ask [] k) (resume k 10))` leaks `o1`'s closure, 24 B a
-call. Since the `pick` fix, `o2` is reaped at the entry boundary. `p`
+`(handle (f1 3) (Ask [] k) (resume k 10))` leaked `o1`'s closure, 24 B a
+call; `o2` was already reaped at the entry boundary (the `pick` fix). `p`
 would own `o1`'s closure through `pickp`'s fresh-through-parameter mask, but
-the call intersects that with `resalias_fnfield_param_mask`
+the call intersected that with `resalias_fnfield_param_mask`
 (`fnfield_fresh_walk`, EX_CALL arm), and a `perform` in `pickp`'s body clears
-the bit there. That mask has no reaped twin, unlike
-`nonretain_fnfield_param_mask`. Fix direction: a
-`resalias_fnfield_reaped_param_mask` computed the same way, which only the
-CPS reap of the join parameter `p` (`emit_fnfield_reap`, `once`) may read.
-The direct emitter still needs the unreaped answer, so this can't just reuse
-the single `fnfield_owner` bit.
+the bit there.
+
+That mask now has a reaped twin, `resalias_fnfield_reaped_param_mask`
+(`src/compiler/expr.h`): the parameters a function keeps nowhere but its
+result when a `perform` is not counted as an escape
+(`fnfield_struct_leaves_only_as_result`). It is computed as the same greatest
+fixed point, per function and again for the whole program
+(`elab_fnfield_resolve_pending`, `src/compiler/elab_forms.c`). Only the CPS
+reap reads it: `elab_fnfield_init_is_fresh_reaped` runs the freshness walk
+with that mask, and the binder is then `drops_fn_fields_reaped` (at the
+`let`, at a call's argument temp, and in the end-of-program pass). The
+direct emitter's `fnfield_owner` / `drops_fn_fields` are unchanged. The reap
+is the once-only one at the DK entry boundary, so a multishot resume frees
+the closure once. Returning `p` or capturing it in a lambda keeps it, as
+before. Fixtures `cps-fnfield-struct-handed-back-after-perform` (leak-checked,
+both flag arms; 120 B in 5 allocations before, 0 now) and
+`cps-fnfield-struct-handed-back-after-perform-kept`.
