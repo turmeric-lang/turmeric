@@ -16191,9 +16191,9 @@ Expr *elab_defn(Elab *e, const Form *call) {
                             _c->as.call_.n_args != _c->as.call_.ctor->n_fields ||
                             _fi >= _c->as.call_.n_args)
                             break;
-                        uint32_t _n = elab_binding_mention_count(_L->as.let_.body, _w);
+                        uint32_t _n = elab_fnfield_handout_mentions(_L->as.let_.body, _w);
                         for (uint32_t _k = _j + 1; _k < _L->as.let_.n; _k++)
-                            _n += elab_binding_mention_count(_L->as.let_.bindings[_k].init, _w);
+                            _n += elab_fnfield_handout_mentions(_L->as.let_.bindings[_k].init, _w);
                         if (_n != 1) break;
                         const Expr *_a = _c->as.call_.args[_fi];
                         while (_a && _a->kind == EX_ASCRIBE) _a = _a->as.ascribe_.inner;

@@ -2672,6 +2672,7 @@ bool elab_type_is_closure_sum(const Type *t);
 /* How many times `x` names `b`; a lambda capture or an inline-C block counts
  * as two, so 1 is a single plain read (elab_owned.c). */
 uint32_t elab_binding_mention_count(const Expr *x, const Binding *b);
+uint32_t elab_fnfield_handout_mentions(const Expr *x, const Binding *b);
 Expr *elab_bind_closure_sum_struct_temp(Elab *e, Expr *gf);
 Expr *elab_bind_rc_struct_temp(Elab *e, Expr *gf);
 Expr *elab_bind_fnfield_struct_temp(Elab *e, Expr *gf);

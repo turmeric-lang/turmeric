@@ -2979,6 +2979,113 @@ static uint32_t fnfield_all_mask(Type t) {
         if (elab_field_is_boxed_fnfield(ctor, fi)) m |= 1u << fi;
     return m;
 }
+/* closure-sum-field-handed-out-leaks: mentions of `b` in `x` other than a
+ * read of one of its plain scalar fields, `(.n w)`, or a call through one of
+ * its closure fields -- uses the struct keeps nothing for.  A capture or inline C counts as two
+ * (elab_binding_mention_count). */
+typedef struct { const Binding *b; uint32_t n; } FnfldScalarReads;
+static bool fnfld_scalar_read_visit(const Expr *c, void *ud) {
+    FnfldScalarReads *u = (FnfldScalarReads *)ud;
+    if (c->kind == EX_CLOSURE || c->kind == EX_FN_DEF) return false;
+    /* ...and a call through one of its closure fields, `((.f w) 1)`: an
+     * invocation keeps nothing either. */
+    if (c->kind == EX_CALL && c->as.call_.fn_expr &&
+        c->as.call_.fn_expr->kind == EX_GET_FIELD) {
+        const Expr *se = c->as.call_.fn_expr->as.get_field_.struct_expr;
+        while (se && se->kind == EX_ASCRIBE) se = se->as.ascribe_.inner;
+        if (se && se->kind == EX_VAR && se->as.var.binding == u->b) {
+            u->n++;
+            for (uint32_t i = 0; i < c->as.call_.n_args; i++)
+                if (c->as.call_.args[i]) fnfld_scalar_read_visit(c->as.call_.args[i], ud);
+            return false;
+        }
+    }
+    /* ...which the elaborator spells `(let [__call_head_N (.f w)] (__call_head_N
+     * 1))` (elab_call_head_expr_inner): the head binding is only called. */
+    if (c->kind == EX_LET && c->as.let_.n == 1 && c->as.let_.bindings[0].binding &&
+        c->as.let_.bindings[0].binding->name &&
+        strncmp(c->as.let_.bindings[0].binding->name->name, "__call_head", 11) == 0) {
+        const Expr *hi = c->as.let_.bindings[0].init;
+        while (hi && hi->kind == EX_ASCRIBE) hi = hi->as.ascribe_.inner;
+        const Expr *se = (hi && hi->kind == EX_GET_FIELD) ? hi->as.get_field_.struct_expr : NULL;
+        while (se && se->kind == EX_ASCRIBE) se = se->as.ascribe_.inner;
+        if (se && se->kind == EX_VAR && se->as.var.binding == u->b) {
+            u->n++;
+            if (c->as.let_.body) fnfld_scalar_read_visit(c->as.let_.body, ud);
+            return false;
+        }
+    }
+    if (c->kind == EX_GET_FIELD) {
+        const Expr *se = c->as.get_field_.struct_expr;
+        while (se && se->kind == EX_ASCRIBE) se = se->as.ascribe_.inner;
+        if (se && se->kind == EX_VAR && se->as.var.binding == u->b) {
+            switch (c->type.kind) {
+                case TY_INT: case TY_INT64: case TY_FLOAT: case TY_FLOAT64:
+                case TY_FLOAT32: case TY_BOOL:
+                    u->n++;
+                    break;
+                default:
+                    break;
+            }
+            return false;
+        }
+    }
+    cps_visit_children(c, fnfld_scalar_read_visit, ud);
+    return false;
+}
+uint32_t elab_fnfield_handout_mentions(const Expr *x, const Binding *b) {
+    if (!x) return 0;
+    uint32_t all = elab_binding_mention_count(x, b);
+    FnfldScalarReads u = { b, 0 };
+    fnfld_scalar_read_visit(x, &u);
+    return all > u.n ? all - u.n : 0;
+}
+
+/* closure-sum-field-handed-out-leaks (`get-g`): the `let` `scope` binds `b`
+ * to a constructor of lambdas and its value is a read of one of `b`'s
+ * closure fields, `(let [w (F2 (fn ..) (fn ..))] (.g w))`, `b`'s only
+ * mention but reads of its plain scalar fields.  That field goes out (the
+ * function returns a fresh closure: returns_fresh_closure), and nothing
+ * else holds the others.  The field handed out, or UINT32_MAX. */
+static uint32_t fnfield_tail_handout_field(const Expr *scope, const Binding *b,
+                                           const Expr *init) {
+    if (!scope || scope->kind != EX_LET || !init) return UINT32_MAX;
+    const Expr *c = init;
+    while (c && c->kind == EX_ASCRIBE) c = c->as.ascribe_.inner;
+    if (!c || c->kind != EX_CALL || !c->as.call_.ctor ||
+        c->as.call_.n_args != c->as.call_.ctor->n_fields)
+        return UINT32_MAX;
+    const CtorDef *ctor = c->as.call_.ctor;
+    for (uint32_t fi = 0; fi < ctor->n_fields; fi++) {
+        if (!elab_field_is_boxed_fnfield(ctor, fi)) continue;
+        const Expr *a = c->as.call_.args[fi];
+        while (a && a->kind == EX_ASCRIBE) a = a->as.ascribe_.inner;
+        if (!a || a->kind != EX_CLOSURE) return UINT32_MAX;
+    }
+    uint32_t j = UINT32_MAX;
+    for (uint32_t k = 0; k < scope->as.let_.n; k++)
+        if (scope->as.let_.bindings[k].binding == b) { j = k; break; }
+    if (j == UINT32_MAX) return UINT32_MAX;
+    const Expr *t = scope->as.let_.body;
+    for (int d = 0; t && d < 64; d++) {
+        if (t->kind == EX_ASCRIBE) t = t->as.ascribe_.inner;
+        else if (t->kind == EX_DO && t->as.do_.n > 0) t = t->as.do_.items[t->as.do_.n - 1];
+        else if (t->kind == EX_LET) t = t->as.let_.body;
+        else break;
+    }
+    if (!t || t->kind != EX_GET_FIELD || t->type.kind != TY_FN) return UINT32_MAX;
+    const Expr *se = t->as.get_field_.struct_expr;
+    while (se && se->kind == EX_ASCRIBE) se = se->as.ascribe_.inner;
+    if (!se || se->kind != EX_VAR || se->as.var.binding != b) return UINT32_MAX;
+    uint32_t fi = t->as.get_field_.field_idx;
+    if (fi >= 32 || fi >= ctor->n_fields || !elab_field_is_boxed_fnfield(ctor, fi))
+        return UINT32_MAX;
+    uint32_t n = elab_fnfield_handout_mentions(scope->as.let_.body, b);
+    for (uint32_t k = j + 1; k < scope->as.let_.n; k++)
+        n += elab_fnfield_handout_mentions(scope->as.let_.bindings[k].init, b);
+    return n == 1 ? fi : UINT32_MAX;
+}
+
 /* Which boxed closure fields of the struct `e` evaluates to are fresh on
  * every path -- the field-wise twin of fnfield_fresh_walk, for a value that
  * is not fresh as a whole.  A constructor's field is fresh when its argument
@@ -3157,6 +3264,21 @@ static void fnfield_resolve_ownership(FnfieldPendingLet *lets, FnfieldPendingFn 
      * scope the copy walk can see, and never when the body moves a field
      * out. */
     fnfield_resolve_partial(lets, fns);
+    /* closure-sum-field-handed-out-leaks (`get-g`): a binder whose `let`
+     * hands one closure field out frees the others. */
+    for (FnfieldPendingLet *l = lets; l; l = l->next) {
+        Binding *b = l->b;
+        if (!b->fnfield_owner || b->drops_fn_fields || b->drops_fn_field_part ||
+            b->owned_by_capture || b->is_mut || b->is_mut_cell)
+            continue;
+        uint32_t keep = fnfield_tail_handout_field(l->scope, b, l->init);
+        if (keep == UINT32_MAX) continue;
+        uint32_t m = fnfield_all_mask(b->type) & ~(1u << keep);
+        if (!m) continue;
+        b->fnfield_part_mask = m;
+        b->drops_fn_field_part = true;
+        b->drops_fn_field_part_reaped = true;
+    }
     for (FnfieldPendingLet *l = lets; l; l = l->next) {
         Binding *b = l->b;
         if (b->fnfield_owner || !b->fnfield_part_mask || !l->guards_ok ||

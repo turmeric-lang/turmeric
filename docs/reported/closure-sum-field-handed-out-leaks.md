@@ -155,9 +155,16 @@ Measured 2026-12-13, only `p1` leaks there:
 - a `match` on a `let` expression rather than a call,
   `(match (let [w ..] (.b w)) ..)`, which frees the box but not the closure;
 - a function-typed field read out, `(.f w)`, when the struct local is named
-  anywhere else in its `let` (`(do (println (.n w)) (.f w))`), and the other
-  closure fields of a struct one of whose closures is handed out (`(let [w
-  (F2 (fn ..) (fn ..))] (.g w))` leaks `f`). The one-mention shape, `get-f`,
+  anywhere else in its `let` but for a plain scalar field read or a call
+  through one of its closure fields. **Fixed 2026-12-14:** `(do (println
+  (.n w)) (.f w))` and `(let [w .. a ((.f w) 1)] (.g w))` hand out a fresh
+  closure too (`elab_fnfield_handout_mentions`, `src/compiler/elab_forms.c`),
+  and the other closure fields of a struct of lambdas one of whose closures
+  is handed out -- `(let [w (F2 (fn ..) (fn ..))] (.g w))` leaked `f` -- are
+  freed by the struct's scope, a part drop that leaves the field going out
+  (`fnfield_tail_handout_field`; fixture
+  `struct-closure-field-handed-out-siblings-freed`, leak-checked, 3456 B in
+  144 allocations before). The one-mention shape, `get-f`,
   is freed since 2026-12-05: the read is the lambda's env handed on, so the
   function returns a fresh closure (`returns_fresh_closure`,
   `src/compiler/elab_fns.c`) and the caller frees it as it frees a lambda a

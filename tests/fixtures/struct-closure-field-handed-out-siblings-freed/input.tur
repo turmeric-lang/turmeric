@@ -1,0 +1,30 @@
+;; A struct local of lambdas whose `let` hands one closure field out frees the
+;; others: `(let [w (F2 (fn ..) (fn ..))] (.g w))` leaked `f` (24 B a call).
+;; Reads of a scalar field and calls through a field beside the hand-out are
+;; fine.  closure-sum-field-handed-out-leaks.
+(defstruct F2 [f : (fn [int] int) g : (fn [int] int)])
+(defstruct F3 [f : (fn [int] int) n : int g : (fn [int] int) h : (fn [int] int)])
+(defeffect Ask [] int)
+(defn get-g [k : int] : (fn [int] int)
+  (let [w (F2 (fn [x : int] : int (+ x k)) (fn [x : int] : int (* x k)))]
+    (.g w)))
+(defn get-f1 [k : int] : (fn [int] int)
+  (let [w (F2 (fn [x : int] : int (+ x k)) (fn [x : int] : int (* x k)))]
+    (.f w)))
+(defn get-h [k : int] : (fn [int] int)
+  (let [w (F3 (fn [x : int] : int (+ x k)) 5 (fn [x : int] : int (* x k))
+              (fn [x : int] : int (- x k)))]
+    (do (println (.n w)) (.h w))))
+(defn get-twice [k : int] : (fn [int] int)
+  (let [w (F2 (fn [x : int] : int (+ x k)) (fn [x : int] : int (* x k)))
+        a ((.f w) 1)]
+    (.g w)))
+(defn use-p [k : int] #fx{Ask IO} : int
+  (let [n (perform (Ask))] (+ ((get-g k) n) ((get-h k) n))))
+(defn drive [i : int acc : int] : int
+  (if (= i 0) acc
+    (drive (- i 1) (+ acc (+ ((get-g i) 2) (+ ((get-f1 i) 1) (+ ((get-h i) 3) ((get-twice i) 4))))))))
+(defn main [] : int
+  (println (drive 20 0))
+  (println (handle (use-p 3) (Ask [] k) (resume k 1)))
+  0)
