@@ -1,0 +1,12 @@
+;; A match on a `let` whose arm names a local that `let` would shadow is
+;; not moved inside it (match-on-let-scrutinee-freed): the arm's `o` is the
+;; outer one, 100.  closure-sum-field-handed-out-leaks.
+(defdata Box (B (fn [int] int)) (E))
+(defn m5 [k : int] : int
+  (let [o 100]
+    (match (let [o (B (fn [x : int] : int (* x k)))] o)
+      (B h) (+ o (h 1))
+      (E) 0)))
+(defn main [] : int
+  (println (m5 4))
+  0)

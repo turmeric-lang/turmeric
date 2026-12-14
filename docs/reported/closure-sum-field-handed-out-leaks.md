@@ -153,7 +153,13 @@ Measured 2026-12-13, only `p1` leaks there:
   being its value, when it escapes from a later binding;
 - a performing function that hands the field's closure out (`p1`);
 - a `match` on a `let` expression rather than a call,
-  `(match (let [w ..] (.b w)) ..)`, which frees the box but not the closure;
+  `(match (let [w ..] (.b w)) ..)`, which freed the box but not the closure.
+  **Fixed 2026-12-14:** such a match is moved inside its `let`, `(let [w ..]
+  (match (.b w) ..))`, so the arms are uses the `let`'s own frees see
+  (`match_let_scrutinee_inward`, `src/compiler/elab_structs.c`; fixture
+  `match-on-let-scrutinee-freed`, leak-checked). Not when an arm names a
+  local of that `let` -- it would shadow an outer one -- or calls a user
+  macro: `match-on-let-scrutinee-shadow-kept` still leaks the lambda;
 - a function-typed field read out, `(.f w)`, when the struct local is named
   anywhere else in its `let` but for a plain scalar field read or a call
   through one of its closure fields. **Fixed 2026-12-14:** `(do (println
