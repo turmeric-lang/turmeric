@@ -2675,6 +2675,12 @@ struct Expr {
              * could run twice; cps_color_program strips these from every
              * colored body (the container leaks there, as before). */
             bool owned_container_drop;
+            /* struct-temporary-with-owning-field-passed-by-value-leaks: the
+             * release of a struct temporary handed to a callee that may
+             * perform (elab_rc_release_fresh_operand).  Kept in a colored body
+             * only when no continuation of the program resumes twice
+             * (cps_program_resumes_once); stripped otherwise, as above. */
+            bool resume_once_drop;
         } defer_;
         /* Phase 3/4: (return) or (return expr) - early return with defer firing */
         struct {

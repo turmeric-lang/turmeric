@@ -10301,7 +10301,7 @@ static bool byval_owning_operand_is_fresh(const Expr *a) {
 
 /* The scope-exit release of each owning field of the struct bound to `tb`:
  * `(rc/drop (.f tb))` / `(drop! (.f tb))`, as a `let` local's. */
-static Expr *byval_owning_fields_drop(Elab *e, Binding *tb, Span sp) {
+static Expr *byval_owning_fields_drop(Elab *e, Binding *tb, Span sp, bool ref_only) {
     const AdtDef *ad = tb->type.as.adt_.def;
     const CtorDef *ctor = ad->ctors[0];
     uint32_t n = 0;
@@ -10309,6 +10309,7 @@ static Expr *byval_owning_fields_drop(Elab *e, Binding *tb, Span sp) {
     for (uint32_t fi = 0; fi < ctor->n_fields; fi++) {
         TypeKind fk = ctor->fields[fi].kind;
         if (fk != TY_RC && fk != TY_REF && fk != TY_LREF) continue;
+        if (ref_only && fk == TY_RC) return NULL;
         Type fld_ty = ctor->fields[fi].full_type ? *ctor->fields[fi].full_type
                                                  : type_from_kind(fk);
         Expr *v = expr_new(e->arena, EX_VAR, tb->type, sp);
@@ -10390,12 +10391,15 @@ void elab_rc_release_fresh_operand(Elab *e, Expr *node, Expr **slot) {
     if (!e || !node || !slot || !*slot) return;
     bool byval = !elab_rc_operand_is_fresh(*slot);
     if (byval && !byval_owning_operand_is_fresh(*slot)) return;
+    if (byval && (node->kind != EX_CALL || node->as.call_.fn_expr)) return;
     /* A callee that may perform: the `let` made here is inside whatever
      * `handle` answers it, so a ^multishot resume would run its release once
-     * per run (TUR-E0500 refuses it).  The temporary keeps the old answer. */
-    if (byval && (node->kind != EX_CALL || node->as.call_.fn_expr ||
-                  byval_fn_may_perform(node->as.call_.fn_binding, 0)))
-        return;
+     * per run.  The release is then a resume_once_drop, which the CPS pass
+     * keeps only in a program no continuation of which resumes twice
+     * (cps_color_program) -- the struct leaks otherwise, as before -- and
+     * TUR-E0500 passes over.  Only `ref` fields: `drop!` is a no-op in the
+     * interpreter, which resumes as it likes, an `rc/drop` is not. */
+    bool resume_once = byval && byval_fn_may_perform(node->as.call_.fn_binding, 0);
     switch (node->type.kind) {
     case TY_INT: case TY_INT64: case TY_FLOAT: case TY_FLOAT64:
     case TY_FLOAT32: case TY_BOOL: case TY_NIL:
@@ -10419,7 +10423,7 @@ void elab_rc_release_fresh_operand(Elab *e, Expr *node, Expr **slot) {
     *inner = *node;
     Expr *drop;
     if (byval) {
-        drop = byval_owning_fields_drop(e, tb, sp);
+        drop = byval_owning_fields_drop(e, tb, sp, resume_once);
         if (!drop) { *slot = a; return; }
     } else {
         Expr *dv = expr_new(e->arena, EX_VAR, a->type, sp);
@@ -10434,6 +10438,7 @@ void elab_rc_release_fresh_operand(Elab *e, Expr *node, Expr **slot) {
     d->as.defer_.captures = caps;
     d->as.defer_.n_captures = 1;
     d->as.defer_.is_drop_glue = true;
+    d->as.defer_.resume_once_drop = resume_once;
     Expr **items = (Expr **)arena_alloc(e->arena, 2 * sizeof(Expr *));
     items[0] = inner;
     items[1] = d;
@@ -10496,6 +10501,13 @@ static void call_release_fresh_rc_args(Elab *e, Expr *r, Binding *fb, uint32_t n
         if (!elab_rc_operand_is_fresh(*slot) && !byval_owning_operand_is_fresh(*slot))
             continue;
         int rd = rc_fresh_slot_read(fb, i);
+        /* cps-struct-temporary-arg-to-performing-fn-refused: a `^borrow`
+         * parameter never keeps what it is lent. */
+        if (rd != 1 && byval_owning_operand_is_fresh(*slot) && fb &&
+            fb->is_global && !fb->closure_fn_binding && !fb->is_extern_c &&
+            fb->source_fn_def && i < fb->source_fn_def->n_params &&
+            fb->source_fn_def->params[i] && fb->source_fn_def->params[i]->is_borrow)
+            rd = 1;
         if (rd == 1) {
             elab_rc_release_fresh_operand(e, r, slot);
             return;   /* r is a `let` now; one operand per call */

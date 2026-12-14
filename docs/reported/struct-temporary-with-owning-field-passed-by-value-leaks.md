@@ -6,10 +6,14 @@ slot the callee only reads is bound around the call and its fields freed
 after it, as a fresh bare `rc` operand already was
 (`elab_rc_release_fresh_operand`, `elab_call.c`). Fixture
 `struct-temporary-with-owning-field-arg-released` (leak-checked). **Left:**
-the same temporary handed to a callee that may perform (the `let` would sit
-inside the `handle` that answers it, where a `^multishot` resume runs its
-release once per run, so it keeps the leak), and what the escaping-lambda
-shape below still leaves.
+what the escaping-lambda shape below still leaves, and a temporary handed to
+a callee that may perform when the struct has an `rc` field, or the program
+has a `^multishot` handler. **Fixed 2026-12-14:** with `ref` fields only, in
+a program whose continuations resume once, the temporary handed to a callee
+that may perform is bound and released too (a `resume_once_drop`, see
+[cps-struct-temporary-arg-to-performing-fn-refused](cps-struct-temporary-arg-to-performing-fn-refused.md));
+so is one lent to a `^borrow` parameter. Fixture
+`struct-temporary-with-ref-field-to-performing-callee` (leak-checked).
 
 **Severity: low (leak, one box per call).** Filed 2026-12-11 while fixing
 [ref-field-moved-out-of-struct-local-freed-twice](../archive/ref-field-moved-out-of-struct-local-freed-twice.md).

@@ -1,0 +1,14 @@
+;; cps-struct-temporary-arg-to-performing-fn-refused, under a ^multishot
+;; handler: the temporary's release would run once per resume, so it is
+;; stripped from the CPS body (the `ref` box leaks, as before) and TUR-E0500
+;; does not refuse it.  The program lowers and answers as the interpreter.
+(defeffect Ask [] : int)
+(defstruct Hold [n : int r : ref<int>])
+(defn straightp [h : Hold] : int
+  (let [v (perform (Ask))]
+    (+ (.n h) (+ v (deref (.r h))))))
+(defn outer [k : int] : int (+ 1 (straightp (Hold k (ref 100)))))
+(defn main [] : int
+  (println (handle (outer 2) (Ask [] ^multishot k) (+ (resume k 1) (resume k 2))))
+  (println (handle (straightp (Hold 5 (ref 7))) (Ask [] ^multishot k) (+ (resume k 1) (resume k 2))))
+  0)
