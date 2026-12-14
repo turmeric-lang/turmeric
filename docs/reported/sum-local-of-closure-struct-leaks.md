@@ -81,13 +81,17 @@ owned-containers-plan P7.
 > - an `if` whose arm performs: it lowers to a heap join, which registers no
 >   reap.
 > - a `match` init whose arm re-wraps the scrutinee's struct (above).
-> - `(defdata Slot (Full Handler))` in a performing function never reaches
->   the reap: the CPS backend evicts the function
->   ([cps-sum-of-closure-struct-in-performing-fn-refused](cps-sum-of-closure-struct-in-performing-fn-refused.md)).
 > - a getter that hands the payload struct out, `(geth (mk 3))` returning
 >   `h`: the sum's box and the struct's closure (40 B per call). An identity
 >   that hands the sum back, `(idb (mk 2))`, the same. Both decline rather
 >   than free (`generic-sum-closure-struct-payload-kept`).
+>
+> **Fixed 2026-12-14: `(defdata Slot (Full Handler))` in a performing
+> function.** The CPS backend evicted the function, so the program did not
+> build. It builds now, and its fresh `let` local is reaped through the
+> glue
+> ([cps-sum-of-closure-struct-in-performing-fn-refused](../archive/cps-sum-of-closure-struct-in-performing-fn-refused.md);
+> fixture `cps-sum-of-closure-struct-in-performing-fn`).
 >
 > **Fixed 2026-12-14: a generic defdata over such a struct**, `(defdata BoxF
 > [A] (BF Fn1 A) (EF))`. It did not compile at all

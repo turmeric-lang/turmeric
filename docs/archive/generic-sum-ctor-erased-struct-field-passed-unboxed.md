@@ -25,8 +25,8 @@ non-capturing lambda, and both flag arms. The non-generic
 In a file with effects it showed up first as an eviction instead. A
 non-performing caller evicted `BODY-STRUCT-CORE` on the direct emitter's
 cc error, and a performing caller as
-[cps-sum-of-closure-struct-in-performing-fn-refused](../reported/cps-sum-of-closure-struct-in-performing-fn-refused.md)
-describes. That report remains open.
+[cps-sum-of-closure-struct-in-performing-fn-refused](cps-sum-of-closure-struct-in-performing-fn-refused.md)
+describes (fixed the same day).
 
 ## Root cause
 

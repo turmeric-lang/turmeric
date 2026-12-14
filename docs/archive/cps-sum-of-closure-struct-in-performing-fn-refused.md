@@ -4,6 +4,27 @@
 compiled path. Filed 2026-12-14; also present on the compiler before that
 day's changes.
 
+> **RESOLVED 2026-12-14**, the day it was filed.
+>
+> - `byval_fnfield_only_product` (`emit_cps_ir.c`) admits a field that
+>   boxes a struct whose only owning fields are closures: one more word of
+>   the same borrowed bundle. It also admits a generic sum at plain scalar
+>   arguments, `(BoxG int)`.
+> - The `let` that binds such a sum fresh reaps its box through the struct's
+>   glue, once per box. The non-generic sum goes through `sum_bcs_walk` under
+>   `g_bcs_reap`, from `emit_sum_closure_payload_reap`. The generic monomorph
+>   goes through the vsp glue reap.
+> - Fixtures:
+>   - `cps-sum-of-closure-struct-in-performing-fn` (leak-checked, both flag
+>     arms; output identical to `tur --interpret`) covers a temporary after
+>     the perform, a `let` across it, a perform in the reading arm, a
+>     multi-shot handler, and a loop.
+>   - `cps-sum-of-closure-struct-in-performing-fn-kept` covers a closure
+>     handed out and called after the perform, which is declined.
+>
+> A move-only sum live across a `^multishot` perform is TUR-E0500, so a
+> resume never meets a box an earlier resume released.
+
 ## Repro
 
 ```turmeric
@@ -65,7 +86,7 @@ continuation, refuses the function. `TUR_TRACE_CORE=1` names a `CT_PERFORM`
 node. `(Option Fn1)` escapes this because its payload is a ros pointer box,
 not an erased owning field.
 
-## Fix directions
+## Fix directions (as filed)
 
 - Admit the atom when it only flows into a direct (uncolored) call as a
   by-value argument: it never crosses the DK slot there. This is the

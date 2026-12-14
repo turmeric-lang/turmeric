@@ -221,7 +221,24 @@ static bool byval_fnfield_only_product(const Type *t) {
     if (!type_is_byvalue_adt_product(*(Type *)t)) return false;
     const AdtDef *d = slot_agg_def(t);
     if (!d || !d->needs_drop_glue || d->n_ctors < 1) return false;
-    if (d->n_type_params > 0 || type_has_unresolved_tyvar(t)) return false;
+    if (type_has_unresolved_tyvar(t)) return false;
+    /* cps-sum-of-closure-struct-in-performing-fn-refused: a generic sum at
+     * plain scalar arguments, `(BoxF int)` -- its type-parameter fields are
+     * then words, and the struct it boxes is the erased word the monomorph
+     * shares with the non-generic def. */
+    if (d->n_type_params > 0) {
+        if (t->kind != TY_APP) return false;
+        AdtDef *ad = NULL; Type targs[16]; uint8_t nta = 0;
+        Type tt = *(Type *)t;
+        if (!type_extract_adt_app(&tt, &ad, targs, &nta) || ad != d || nta == 0)
+            return false;
+        for (uint8_t ai = 0; ai < nta; ai++) {
+            switch (targs[ai].kind) {
+                case TY_INT: case TY_BOOL: case TY_INT64: break;
+                default: return false;
+            }
+        }
+    }
     /* cps-byvalue-sum-of-closures-evicts: a by-value SUM of the same kind,
      * `(defdata Box (B (fn [int] int)) (E))`, is the same bundle of words
      * behind a tag.  Its owner is the `let` that binds it fresh (the reap of
@@ -244,6 +261,17 @@ static bool byval_fnfield_only_product(const Type *t) {
              * parameter, a copy into a continuation env or a slot box borrows
              * the head and never runs the spine's glue. */
             if (f->drop_inner_def == d) { any_fn = true; continue; }
+            /* cps-sum-of-closure-struct-in-performing-fn-refused: a field that
+             * boxes a struct whose only owning fields are closures, `(BN Fn1
+             * int)` over `(defstruct Fn1 [f : (fn [int] int) n : int])`, is
+             * one more word of the same bundle: the box is the sum's, freed
+             * with the struct's glue by the owner of the sum (the `let` that
+             * binds it fresh), and every copy borrows it. */
+            if (f->drop_inner_def && f->drop_inner_def != d &&
+                f->drop_inner_def->n_type_params == 0) {
+                Type it = type_adt((AdtDef *)f->drop_inner_def);
+                if (byval_fnfield_only_product(&it)) { any_fn = true; continue; }
+            }
             if (f->drop_inner_def) return false;
             switch (f->kind) {
                 case TY_FN: any_fn = true; break;

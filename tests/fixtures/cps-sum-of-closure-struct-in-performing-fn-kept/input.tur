@@ -1,0 +1,26 @@
+;; cps-sum-of-closure-struct-in-performing-fn's kept shape: a getter hands
+;; the closure out of a sum built in a performing function, and it is called
+;; after the perform.  The box and the closure stay alive (declined, not
+;; freed early).
+(defstruct Fn1 [f : (fn [int] int) n : int])
+(defdata BoxN (BN Fn1 int) (EN))
+(defeffect Ask [] int)
+
+(defn get-f [r : BoxN] : (fn [int] int)
+  (match r
+    (BN h v) (. h f)
+    (EN)     (fn [x : int] : int x)))
+
+(defn mk [i : int] : BoxN (BN (Fn1 (fn [x : int] : int (* x i)) 1) i))
+
+;; the closure handed out and called after the perform
+(defn p5 [i : int] #fx{Ask} : int
+  (let [r (mk (+ i 5))
+        f (get-f r)
+        k (perform (Ask))]
+    (+ k (f 3))))
+
+(defn main [] : int
+  (println (handle (p5 1) (Ask [] c) (resume c 1)))
+  (println (handle (p5 2) (Ask [] c) (resume c 10)))
+  0)

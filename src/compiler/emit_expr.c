@@ -5998,6 +5998,11 @@ static bool sum_bcs_struct_ok(const AdtDef *sd) {
 /* The sum: non-generic, by value, not recursive, every constructor field a
  * plain value or such a boxed struct, at least one.  With `emit`, the
  * tag-dispatched release of the live arm's boxes through their drop glue. */
+/* cps-sum-of-closure-struct-in-performing-fn-refused: set while the walk
+ * emits the CPS entry-boundary reap of such a local instead of its scope-exit
+ * drop -- each live box handed to the reap list with its struct's glue, once
+ * (a multi-shot resume reaches the registration again). */
+static bool g_bcs_reap = false;
 static bool sum_bcs_walk(EmitCtx *ctx, Buf *body, const char *name, Type t, bool emit) {
     Type rt = emit_resolve_type(ctx, t);
     if (rt.kind != TY_ADT || !rt.as.adt_.def) return false;
@@ -6040,8 +6045,13 @@ static bool sum_bcs_walk(EmitCtx *ctx, Buf *body, const char *name, Type t, bool
             char *mp = adt_field_member_path(def, c, fi);
             char *imn = mangle_adt_name(f->drop_inner_def->name);
             indent_buf(body, ctx->indent);
-            buf_printf(body, "    if ((%s).%s) drop_glue_tur_adt_%s((void *)(intptr_t)((%s).%s));\n",
-                       name, mp, imn, name, mp);
+            if (g_bcs_reap)
+                buf_printf(body, "    if ((%s).%s) { TUR_REGION_NOTE((int64_t)(intptr_t)((%s).%s)); "
+                                 "__dk_reap_glue_once(drop_glue_tur_adt_%s, (void *)(intptr_t)((%s).%s)); }\n",
+                           name, mp, name, mp, imn, name, mp);
+            else
+                buf_printf(body, "    if ((%s).%s) drop_glue_tur_adt_%s((void *)(intptr_t)((%s).%s));\n",
+                           name, mp, imn, name, mp);
             free(imn);
             free(mp);
         }
@@ -6358,8 +6368,9 @@ static bool let_binding_sum_closure_freeable(EmitCtx *ctx, const Expr *e,
     if (smask) return struct_scp_let_freeable(ctx, e, i, b, smask);
     if (!sum_closure_payload_walk(ctx, NULL, NULL, b->type, false)) {
         /* sum-local-of-closure-struct-leaks: its closures in a boxed struct.
-         * The direct drop only; the CPS reap walks closures it reaches. */
-        if (g_scp_reap_mode || !sum_bcs_walk(ctx, NULL, NULL, b->type, false))
+         * The CPS reap registers each box with its glue
+         * (emit_sum_closure_payload_reap, g_bcs_reap). */
+        if (!sum_bcs_walk(ctx, NULL, NULL, b->type, false))
             return false;
         return sum_bcs_init_fresh(e->as.let_.bindings[i].init) &&
                sum_closure_local_confined(e, i, b);
@@ -7395,6 +7406,13 @@ bool emit_let_binding_sum_closure_freeable(EmitCtx *ctx, const Expr *e, uint32_t
 void emit_sum_closure_payload_reap(EmitCtx *ctx, Buf *body, const char *name, Type t) {
     if (struct_scp_field_mask(ctx, t)) {
         struct_scp_drop_walk(ctx, body, name, t, "__dk_reap_closure((intptr_t)", ");", true, -1);
+        return;
+    }
+    if (!sum_closure_payload_walk(ctx, NULL, NULL, t, false)) {
+        bool sv = g_bcs_reap;
+        g_bcs_reap = true;
+        (void)sum_bcs_walk(ctx, body, name, t, true);
+        g_bcs_reap = sv;
         return;
     }
     sum_closure_payload_walk_fmt(ctx, body, name, t, true, "__dk_reap_closure((intptr_t)", ");");
