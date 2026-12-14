@@ -169,12 +169,19 @@ Still leaking:
   the free runs at the top of the arm, before the body (see "A match on a
   fresh call" above);
 - a `^mut` global's every `set!`, and a `(Hold (Vec int))` local;
-- the caller's local of a call whose callee returns a copy of a `let`
-  local, `(let [h (Has ..) j h] j)`, or performs before returning it. The
-  callee is not stamped `returns_fresh_sum_box`:
-  `fresh_let_binding_returned` (`src/compiler/elab_fns.c`) follows only a
-  binding whose own init is fresh, returned through `do`, ascriptions and
-  `if` / `match` arms;
+- the caller's local of a call whose callee performs before returning a
+  `let` local. The callee is not stamped `returns_fresh_sum_box`.
+  (**Fixed 2026-12-14:** one that returns a copy of a `let` local, `(let [h
+  (Has ..) j h] j)`. `fresh_let_binding_returned` (`src/compiler/elab_fns.c`)
+  now reads the copy's init as the source's when the source is named nowhere
+  else in the `let`; a source stored, read after the copy, or copied twice
+  still declines. Fixtures `sum-copy-of-let-local-returned-freed`
+  (leak-checked; 128 B in 8 allocations before) and
+  `sum-copy-of-let-local-returned-kept`.)
+- a fresh sum handed straight to a reader as a call argument, `(use (Has
+  (Pos i 4) 5))` or `(use (mk i))`: the temporary has no `let`, and nothing
+  binds it around the call the way a struct temporary with an owning field
+  is (`struct-temporary-with-owning-field-arg-released`). 16 B per call;
 - a producer's local on a path whose arm does not return it, when a back
   edge in the `let` takes a non-scalar argument, or the function performs
   (see "Returned from an arm");

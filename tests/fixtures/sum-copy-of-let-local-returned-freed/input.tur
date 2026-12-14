@@ -1,0 +1,35 @@
+;; generic-sum-wide-struct-box-has-no-owner: a producer that returns a copy
+;; of a `let` local, `(let [h (Has ..) j h] j)`, hands its caller the box `h`
+;; minted.  It was not stamped as returning a fresh sum (the copy's init is
+;; a name, not a constructor), so the caller kept the box and it leaked once
+;; per call.
+(defstruct Pos [x : int y : int])
+(defdata Hold [A] (Has Pos A) (Gone))
+
+(defn copied [k : int] : (Hold int)
+  (let [h (Has (Pos k 4) 5)
+        j h]
+    j))
+
+;; A statement that does not name the source sits between.
+(defn copied-stmt [k : int] : (Hold int)
+  (let [h (if (> k 2) (Has (Pos k 1) 2) (Gone))
+        j h]
+    (println k)
+    j))
+
+(defn use [r : (Hold int)] : int
+  (match r
+    (Has p v) (+ (. p x) v)
+    (Gone)    0))
+
+(defn drive [i : int acc : int] : int
+  (if (= i 0)
+    acc
+    (let [r (copied i)
+          s (copied-stmt i)]
+      (drive (- i 1) (+ acc (use r) (use s))))))
+
+(defn main [] : int
+  (println (drive 5 0))
+  0)

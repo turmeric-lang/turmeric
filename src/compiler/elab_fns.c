@@ -257,8 +257,25 @@ static bool fresh_let_binding_returned(const Expr *e, Binding **params,
     for (uint32_t j = 0; j < e->as.let_.n; j++) {
         if (e->as.let_.bindings[j].binding != b) continue;
         uint32_t sub = 0;
-        if (!fresh_sum_walk(e->as.let_.bindings[j].init, params, n_params,
-                            need ? &sub : NULL))
+        /* generic-sum-wide-struct-box-has-no-owner: a copy of an earlier
+         * local of the same `let`, `(let [h (Has ..) j h] j)`, holds the box
+         * `h` minted.  It is as fresh as `h`'s init when `h` is named nowhere
+         * but that copy: no other init, nor the body, keeps a second view. */
+        const Expr *jinit = e->as.let_.bindings[j].init;
+        while (jinit && jinit->kind == EX_ASCRIBE) jinit = jinit->as.ascribe_.inner;
+        if (jinit && jinit->kind == EX_VAR && !b->is_mut) {
+            const Binding *hb = jinit->as.var.binding;
+            for (uint32_t q = 0; hb && q < j; q++) {
+                if (e->as.let_.bindings[q].binding != hb) continue;
+                if (hb->is_mut || hb->is_mut_cell || hb->is_global) break;
+                uint32_t m = elab_binding_mention_count(e->as.let_.body, hb);
+                for (uint32_t k = q + 1; k < e->as.let_.n; k++)
+                    if (k != j) m += elab_binding_mention_count(e->as.let_.bindings[k].init, hb);
+                if (m == 0) jinit = e->as.let_.bindings[q].init;
+                break;
+            }
+        }
+        if (!fresh_sum_walk(jinit, params, n_params, need ? &sub : NULL))
             return false;
         bool (*set_ok)(const Expr *, void *) = b->is_mut ? fresh_set_value_ok : NULL;
         /* generic-sum-wide-struct-box-has-no-owner: for a sum of plain data a
