@@ -31455,6 +31455,17 @@ static bool ov_vsp_bcs_sum(const Type *t) {
         if (!c) return false;
         for (uint32_t fi = 0; fi < c->n_fields; fi++) {
             const CtorField *fld = &c->fields[fi];
+            /* generic-sum-ctor-erased-struct-field-passed-unboxed: a generic
+             * sum's monomorph keeps a concrete closure-owning struct as an
+             * erased box word (full_type NULL, erased_adt the struct) -- the
+             * same box, released the same way (emit_expr's
+             * vsp_erased_bcs_field). */
+            if (!fld->full_type && t->kind == TY_APP && def->n_type_params > 0 &&
+                fld->drop_inner_def && fld->erased_adt == fld->drop_inner_def &&
+                ov_bcs_struct(fld->drop_inner_def) && fld->drop_inner_def->needs_drop_glue) {
+                any = true;
+                continue;
+            }
             if (!fld->full_type) return false;
             Type resolved = substitute_adt_app_type_owned(fld->full_type, def, args);
             bool boxed = adt_field_is_ros_pointer_box(def, &resolved);

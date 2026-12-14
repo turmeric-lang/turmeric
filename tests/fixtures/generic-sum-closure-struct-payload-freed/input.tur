@@ -1,0 +1,33 @@
+;; generic-sum-ctor-erased-struct-field-passed-unboxed: a generic defdata
+;; holding a concrete struct that owns a closure, `(BF Fn1 A)`.  The
+;; monomorph `(BoxF int)` keeps `Fn1` as an erased carrier word, and the
+;; constructor call handed it the aggregate unboxed -- a cc error, so none of
+;; this compiled.  It boxes the struct now, as the non-generic defdata does,
+;; and a fresh one is released through the struct's drop glue: a `let` local
+;; lent to a reader, a temporary handed straight to one, a match on a call.
+(defstruct Fn1 [f : (fn [int] int) n : int])
+(defdata BoxF [A] (BF Fn1 A) (EF))
+
+(defn usef [r : (BoxF int)] : int
+  (match r
+    (BF h v) (+ ((. h f) 1) v)
+    (EF)     0))
+
+(defn use2 [a : (BoxF int) b : (BoxF int)] : int
+  (+ (usef a) (usef b)))
+
+(defn mk [i : int] : (BoxF int) (BF (Fn1 (fn [x : int] : int (* x i)) 1) i))
+
+(defn drive [i : int acc : int] : int
+  (if (= i 0)
+    acc
+    (let [r (BF (Fn1 (fn [x : int] : int (+ x i)) 2) 3)
+          a (usef r)
+          b (usef (BF (Fn1 (fn [x : int] : int (- x i)) 2) 4))
+          c (usef (mk i))
+          d (use2 (mk 2) (BF (Fn1 (fn [x : int] : int x) 0) 5))]
+      (drive (- i 1) (+ acc a b c d)))))
+
+(defn main [] : int
+  (println (drive 5 0))
+  0)

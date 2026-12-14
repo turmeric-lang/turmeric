@@ -6160,6 +6160,22 @@ static bool vsp_bcs_field(Type resolved, bool boxed) {
     const AdtDef *sd = resolved.as.adt_.def;
     return sum_bcs_struct_ok(sd) && sd->needs_drop_glue;
 }
+/* generic-sum-ctor-erased-struct-field-passed-unboxed: a generic sum's
+ * monomorph, `(BoxF int)` of `(defdata BoxF [A] (BF Fn1 A) ..)`, keeps a
+ * concrete struct that owns closures (`Fn1`) as an erased carrier word --
+ * full_type NULL, erased_adt and drop_inner_def the struct -- pointing at the
+ * box its constructor call mallocs.  The same box, and the same glue, as the
+ * ros pointer box `(Option Handler)` keeps, so it is released the same way.
+ * (The non-generic defdata's own drop glue already frees it: sum_bcs_walk.) */
+static const AdtDef *vsp_erased_bcs_field(const AdtDef *def, Type rt,
+                                          const CtorField *fld) {
+    if (fld->full_type || !def || def->n_type_params == 0 || rt.kind != TY_APP)
+        return NULL;
+    const AdtDef *sd = fld->drop_inner_def;
+    if (!sd || fld->erased_adt != sd || !sum_bcs_struct_ok(sd) || !sd->needs_drop_glue)
+        return NULL;
+    return sd;
+}
 /* The sum: by value, not recursive, every field a plain value or a payload
  * box, at least one box of such a struct. */
 static bool vsp_bcs_ok(EmitCtx *ctx, Type t) {
@@ -6179,6 +6195,7 @@ static bool vsp_bcs_ok(EmitCtx *ctx, Type t) {
         if (!c) return false;
         for (uint32_t fi = 0; fi < c->n_fields; fi++) {
             const CtorField *fld = &c->fields[fi];
+            if (vsp_erased_bcs_field(def, rt, fld)) { any = true; continue; }
             if (!fld->full_type) return false;
             Type resolved = substitute_adt_app_type_owned(fld->full_type, def, args);
             bool boxed = adt_field_is_ros_pointer_box(def, &resolved);
@@ -7479,7 +7496,11 @@ static bool let_binding_vsp_box_freeable(EmitCtx *ctx, const Expr *e,
      * generic-sum-wide-struct-box-has-no-owner: and, for plain data, so is a
      * lend to a callee that keeps none of it (nonretain_vsp_param_mask). */
     bool sv_plain = g_esc_vsp_plain;
-    g_esc_vsp_plain = vsp_sum_plain_data(ctx, b->type);
+    /* generic-sum-ctor-erased-struct-field-passed-unboxed: a sum whose
+     * payload is a struct of closures and plain values (vsp_bcs_ok) too --
+     * the mask speaks for the box, and whether a use keeps the closures is
+     * asked apart (sum_closure_local_confined, which picks the glue). */
+    g_esc_vsp_plain = vsp_sum_plain_data(ctx, b->type) || vsp_bcs_ok(ctx, b->type);
     bool ok = !vsp_box_binding_escapes(e->as.let_.body, b);
     for (uint32_t j = 0; ok && j < e->as.let_.n; j++)
         if (j != i && vsp_let_init_escapes(ctx, e, i, j, false))
@@ -7604,7 +7625,11 @@ bool emit_let_binding_vsp_box_reapable(EmitCtx *ctx, const Expr *e, uint32_t i,
     if (!vsp_value_tails_fresh(ctx, win, 0) && !await_returns_fresh_sum_box(win))
         return false;
     bool sv_plain = g_esc_vsp_plain;
-    g_esc_vsp_plain = vsp_sum_plain_data(ctx, b->type);
+    /* generic-sum-ctor-erased-struct-field-passed-unboxed: a sum whose
+     * payload is a struct of closures and plain values (vsp_bcs_ok) too --
+     * the mask speaks for the box, and whether a use keeps the closures is
+     * asked apart (sum_closure_local_confined, which picks the glue). */
+    g_esc_vsp_plain = vsp_sum_plain_data(ctx, b->type) || vsp_bcs_ok(ctx, b->type);
     bool ok = !vsp_box_binding_escapes_reaped(e->as.let_.body, b);
     for (uint32_t j = 0; ok && j < e->as.let_.n; j++)
         if (j != i && vsp_let_init_escapes(ctx, e, i, j, true))
@@ -7966,6 +7991,7 @@ static bool carrier_bcs_ok(EmitCtx *ctx, Type t) {
         if (!c) return false;
         for (uint32_t fi = 0; fi < c->n_fields; fi++) {
             const CtorField *fld = &c->fields[fi];
+            if (vsp_erased_bcs_field(def, rt, fld)) { any = true; continue; }
             if (!fld->full_type) return false;
             Type resolved = substitute_adt_app_type_owned(fld->full_type, def, args);
             bool boxed = adt_field_is_ros_pointer_box(def, &resolved);
@@ -11092,14 +11118,22 @@ static bool boxed_struct_payload_walk(EmitCtx *ctx, Buf *body, const char *name,
         if (emit && tagged) { indent_buf(body, ctx->indent); buf_printf(body, "case %u:\n", ci); }
         for (uint32_t fi = 0; fi < c->n_fields; fi++) {
             const CtorField *fld = &c->fields[fi];
-            if (!fld->full_type) continue;
-            Type resolved = substitute_adt_app_type_owned(fld->full_type, def, args);
-            bool boxed = adt_field_is_ros_pointer_box(def, &resolved) ||
-                         (g_vsp_wide_box && def->n_type_params > 0 &&
-                          rt.kind == TY_APP && adt_field_is_wide_box(def, &resolved));
-            char *glue = (g_vsp_free_glue && vsp_bcs_field(resolved, boxed))
-                             ? mangle_adt_name(resolved.as.adt_.def->name) : NULL;
-            free_struct_app_type(resolved);
+            const AdtDef *esd = vsp_erased_bcs_field(def, rt, fld);
+            bool boxed;
+            char *glue = NULL;
+            if (esd) {
+                boxed = true;
+                if (g_vsp_free_glue) glue = mangle_adt_name(esd->name);
+            } else {
+                if (!fld->full_type) continue;
+                Type resolved = substitute_adt_app_type_owned(fld->full_type, def, args);
+                boxed = adt_field_is_ros_pointer_box(def, &resolved) ||
+                        (g_vsp_wide_box && def->n_type_params > 0 &&
+                         rt.kind == TY_APP && adt_field_is_wide_box(def, &resolved));
+                glue = (g_vsp_free_glue && vsp_bcs_field(resolved, boxed))
+                           ? mangle_adt_name(resolved.as.adt_.def->name) : NULL;
+                free_struct_app_type(resolved);
+            }
             if (!boxed) continue;
             any = true;
             if (!emit) { free(glue); return true; }
@@ -18661,7 +18695,19 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                      * ctor (suffix != NULL, the M7 HKT path) takes the concrete
                      * type directly and is B4's concern.  An inline by-value field
                      * (slice 4) takes the aggregate directly, so it skips the box. */
-                    if (!suffix && !field_inline && arg &&
+                    /* generic-sum-ctor-erased-struct-field-passed-unboxed: a
+                     * monomorph ctor's field that names a concrete struct
+                     * needing drop glue (one that owns a closure, `Fn1`) is
+                     * erased to the int64 carrier too -- elab_structs leaves
+                     * its full_type NULL and records `erased_adt` -- so its
+                     * `int64_t` param wants the same box.  Without it a
+                     * `(BF (Fn1 ..) 3)` of `(defdata BoxF [A] (BF Fn1 A) ..)`
+                     * handed the aggregate to the int64 slot: a cc error. */
+                    bool erased_mono_field = suffix && e->as.call_.ctor &&
+                        i < e->as.call_.ctor->n_fields &&
+                        !e->as.call_.ctor->fields[i].full_type &&
+                        e->as.call_.ctor->fields[i].erased_adt;
+                    if ((!suffix || erased_mono_field) && !field_inline && arg &&
                         emit_type_is_byvalue_adt(ctx, arg->type)) {
                         /* nested-construct-byvalue (Gap #4): when this construct is
                          * a spec body (`ok__spec__..._Option__cstr`) the boxed arg
