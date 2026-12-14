@@ -46,6 +46,22 @@ owned-containers-plan P7.
 > a parameter or another local is not fresh and frees nothing, as before.
 > Fixture `sum-local-built-by-if-freed` (1016 B in 62 allocations before).
 >
+> **Fixed 2026-12-14: an unascribed `(let [r (Ok (Handler ..))] ..)`** whose
+> error type nothing fixes. It takes the erased carrier, a heap
+> `tur_adt_Result` node with the struct boxed in it, and the carrier's scope
+> drop (`let_binding_sum_box_freeable`) counted a `match` on the local as an
+> escape -- so it leaked the node with ANY payload, `(let [r (Ok k)] (match r
+> ..))` included (16 B), not only this report's closure. A copying match is a
+> read now (`vsp_box_binding_escapes`): each binder copies a word of the node,
+> or a struct payload whose box the drop frees, so the drop frees nothing a
+> binder holds. The deep free runs the struct's glue under the same
+> conditions as the by-value monomorph's (`let_binding_sum_box_glue`;
+> `carrier_bcs_ok` lets the open `E` field through), so the closure goes too.
+> Under `--enable=owned-containers` a sum holding a container keeps the old
+> answer: it is a node the owned analysis frees in the arm that takes from it
+> (`carrier_holds_container`). Fixture `unascribed-result-local-node-freed`
+> (leak-checked, both arms): 12976 B in 760 allocations before.
+>
 > Still leaking:
 >
 > - an `if` whose arm performs: it lowers to a heap join, which registers no
@@ -53,10 +69,6 @@ owned-containers-plan P7.
 > - in a performing function, a sum-valued `match` init over a fresh call,
 >   `(let [s (match (mk k) (Some p) (Some (Pt ..)) (None) (None))] ..)`: the
 >   scrutinee's 16 B box (an int-valued one is freed).
-> - an unascribed `(let [r (Ok (Handler ..))] ..)` whose error type nothing
->   fixes until the match: it takes the generic heap `tur_adt_Result`, not the
->   `(Result Handler int)` monomorph, and leaks on both paths. Ascribed, it is
->   freed.
 > - `(defdata Slot (Full Handler))` in a performing function never reaches
 >   the reap: the CPS backend evicts the function.
 

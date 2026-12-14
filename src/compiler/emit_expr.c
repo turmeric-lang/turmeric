@@ -4822,6 +4822,43 @@ char *emit_let_binding_decl(EmitCtx *ctx, Buf *body, const Expr *e, uint32_t i,
  * free.  Trailing-only, like the env and catch-box clients: an
  * early exit keeps the status-quo leak, never a UAF.
  * (A trailing-only caller also requires a body with no early exit.) */
+/* Does a value of `t` hold a stdlib container anywhere in its constructors'
+ * fields, structs and sums included?  Too deep answers yes. */
+bool owned_container_type(const Type *t);
+static bool sum_payload_scalar_kind(TypeKind k);
+static bool carrier_holds_container(Type t, int depth) {
+    if (depth > 6) return true;
+    if (owned_container_type(&t)) return true;
+    AdtDef *def = NULL;
+    Type args[16];
+    uint8_t n_args = 0;
+    bool app = type_extract_adt_app(&t, &def, args, &n_args) && def;
+    if (!app) {
+        if (t.kind != TY_ADT || !t.as.adt_.def) return false;
+        def = t.as.adt_.def;   /* a defdata of no type parameters */
+    }
+    if (!def->ctors) return def->n_ctors > 0;
+    for (uint32_t ci = 0; ci < def->n_ctors; ci++) {
+        const CtorDef *c = def->ctors[ci];
+        if (!c) return true;
+        for (uint32_t fi = 0; fi < c->n_fields; fi++) {
+            if (!c->fields[fi].full_type) {
+                if (!sum_payload_scalar_kind(c->fields[fi].kind)) return true;
+                continue;
+            }
+            bool h;
+            if (app) {
+                Type r = substitute_adt_app_type_owned(c->fields[fi].full_type, def, args);
+                h = carrier_holds_container(r, depth + 1);
+                free_struct_app_type(r);
+            } else {
+                h = carrier_holds_container(*c->fields[fi].full_type, depth + 1);
+            }
+            if (h) return true;
+        }
+    }
+    return false;
+}
 static bool let_binding_sum_box_freeable(EmitCtx *ctx, const Expr *e,
                                          uint32_t i, const LetBindDecl *d) {
     const Binding *b = e->as.let_.bindings[i].binding;
@@ -4833,9 +4870,19 @@ static bool let_binding_sum_box_freeable(EmitCtx *ctx, const Expr *e,
     const Expr *fin = e->as.let_.bindings[i].init;
     while (fin && fin->kind == EX_ASCRIBE) fin = fin->as.ascribe_.inner;
     if (!emit_init_owns_fresh_sum(ctx, fin)) return false;
-    if (sum_box_binding_escapes(e->as.let_.body, b)) return false;
+    /* sum-local-of-closure-struct-leaks: a copying match on the local,
+     * `(let [r (Ok k)] (match r (Ok v) v (Err e) 0))`, reads it.  Each binder
+     * is a copy of a word of the node, or of a struct payload the drop frees
+     * the box of: the drop frees nothing a binder holds.  Under
+     * owned-containers a sum holding a container is a node the owned
+     * analysis frees itself, in the arm that takes from it. */
+    bool (*esc)(const Expr *, const Binding *) =
+        (!g_opt_owned_containers ||
+         !carrier_holds_container(emit_resolve_type(ctx, b->type), 0))
+            ? vsp_box_binding_escapes : sum_box_binding_escapes;
+    if (esc(e->as.let_.body, b)) return false;
     for (uint32_t j = 0; j < e->as.let_.n; j++)
-        if (j != i && sum_box_binding_escapes(e->as.let_.bindings[j].init, b))
+        if (j != i && esc(e->as.let_.bindings[j].init, b))
             return false;
     return true;
 }
@@ -7889,6 +7936,52 @@ static bool let_binding_vsp_glue(EmitCtx *ctx, const Expr *e, uint32_t i,
            sum_closure_local_confined(e, i, b);
 }
 
+/* sum-local-of-closure-struct-leaks: the same question for the erased
+ * carrier's scope drop (let_binding_sum_box_freeable), whose deep free walks
+ * the cell's payload boxes.  A field of a type still open -- the `E` of an
+ * unascribed `(Ok (Handler ..))` -- is neither freed nor dropped there, so it
+ * does not count against the glue; vsp_bcs_ok answers for the rest. */
+static bool carrier_bcs_ok(EmitCtx *ctx, Type t) {
+    Type rt = emit_resolve_type(ctx, t);
+    AdtDef *def = NULL;
+    Type args[16];
+    uint8_t n_args = 0;
+    if (!type_extract_adt_app(&rt, &def, args, &n_args) || !def) return false;
+    if (def->is_heap || def->is_opaque || def->n_ctors < 2 ||
+        def->is_self_recursive || !def->ctors)
+        return false;
+    bool any = false;
+    for (uint32_t ci = 0; ci < def->n_ctors; ci++) {
+        const CtorDef *c = def->ctors[ci];
+        if (!c) return false;
+        for (uint32_t fi = 0; fi < c->n_fields; fi++) {
+            const CtorField *fld = &c->fields[fi];
+            if (!fld->full_type) return false;
+            Type resolved = substitute_adt_app_type_owned(fld->full_type, def, args);
+            bool boxed = adt_field_is_ros_pointer_box(def, &resolved);
+            bool bcs = vsp_bcs_field(resolved, boxed);
+            TypeKind rk = resolved.kind;
+            free_struct_app_type(resolved);
+            if (bcs) { any = true; continue; }
+            if (rk == TY_TYVAR || rk == TY_UNKNOWN) continue;
+            if (!boxed && !sum_payload_scalar_kind(rk)) return false;
+        }
+    }
+    return any;
+}
+static bool let_binding_sum_box_freeable(EmitCtx *ctx, const Expr *e,
+                                         uint32_t i, const LetBindDecl *d);
+static bool let_binding_sum_box_glue(EmitCtx *ctx, const Expr *e, uint32_t i,
+                                     const LetBindDecl *d) {
+    const Binding *b = e->as.let_.bindings[i].binding;
+    if (!b || g_scp_reap_mode || !carrier_bcs_ok(ctx, b->type) ||
+        !let_binding_sum_box_freeable(ctx, e, i, d))
+        return false;
+    g_scp_ctx = ctx;
+    return sum_bcs_init_fresh(e->as.let_.bindings[i].init) &&
+           sum_closure_local_confined(e, i, b);
+}
+
 /* ...and its CPS twin: the local the entry boundary's reap list owns
  * (emit_let_binding_vsp_box_reapable) runs the payload struct's drop glue
  * when the same holds, asked in reap mode (a `perform` in the scope is no
@@ -8104,8 +8197,11 @@ void let_binding_push_scope_frees(EmitCtx *ctx, const Expr *e, uint32_t i,
         Buf r; buf_init(&r);
         int save_indent = ctx->indent;
         ctx->indent = 0;
-        if (sum) emit_carrier_sum_free(ctx, &r, bn, b->type);
-        else {
+        if (sum) {
+            g_vsp_free_glue = let_binding_sum_box_glue(ctx, e, i, d);
+            emit_carrier_sum_free(ctx, &r, bn, b->type);
+            g_vsp_free_glue = false;
+        } else {
             g_vsp_free_glue = vsp_mut_set ? mut_glue : let_binding_vsp_glue(ctx, e, i, d);
             /* (generic-sum-wide-struct-box-has-no-owner: the box
              * let_binding_vsp_box_freeable counted) */
@@ -8257,6 +8353,7 @@ static char *emit_let_value(EmitCtx *ctx, Buf *body, const Expr *e) {
      * -- a recursive binding's box can be re-entered by a later iteration. */
     char **sum_free_names = NULL;
     Type *sum_free_types = NULL;
+    bool *sum_free_glue = NULL;
     uint32_t n_sum_free = 0;
     /* value-struct-payload-sum-monomorph-box-has-no-owner: let-bound by-value
      * Result/Option monomorphs whose arms hold a boxed value-struct payload,
@@ -8448,8 +8545,11 @@ static char *emit_let_value(EmitCtx *ctx, Buf *body, const Expr *e) {
                     (n_sum_free + 1) * sizeof(char *));
                 sum_free_types = (Type *)realloc(sum_free_types,
                     (n_sum_free + 1) * sizeof(Type));
+                sum_free_glue = (bool *)realloc(sum_free_glue,
+                    (n_sum_free + 1) * sizeof(bool));
                 sum_free_names[n_sum_free] = name_for_binding(ctx, b);
                 sum_free_types[n_sum_free] = b->type;
+                sum_free_glue[n_sum_free] = let_binding_sum_box_glue(ctx, e, i, &d);
                 n_sum_free++;
             }
             bool vsp_mut_set = false;
@@ -8821,11 +8921,14 @@ static char *emit_let_value(EmitCtx *ctx, Buf *body, const Expr *e) {
      * unless the arm holds a boxed value-struct payload, which the cell owns
      * (see emit_carrier_sum_free). */
     for (uint32_t i = 0; i < n_sum_free; i++) {
+        g_vsp_free_glue = sum_free_glue[i];
         emit_carrier_sum_free(ctx, body, sum_free_names[i], sum_free_types[i]);
+        g_vsp_free_glue = false;
         free(sum_free_names[i]);
     }
     free(sum_free_names);
     free(sum_free_types);
+    free(sum_free_glue);
 
     /* value-struct-payload-sum-monomorph-box-has-no-owner: release the live
      * arm's payload box. */
