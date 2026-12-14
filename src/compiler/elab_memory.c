@@ -147,6 +147,11 @@ Expr *elab_deref(Elab *e, const Form *call) {
     /* Create EX_DEREF expression */
     Expr *out = expr_new(e->arena, EX_DEREF, result_type, call->span);
     out->as.deref_.expr = inner;
+    /* rc-count-kept-by-fresh-arg-and-global-set: `@(rc/clone o)` over a
+     * plain scalar payload copies it out, so the fresh operand's count is
+     * released after the read. */
+    if (inner->type.kind == TY_RC)
+        elab_rc_release_fresh_operand(e, out, &out->as.deref_.expr);
     return out;
 }
 

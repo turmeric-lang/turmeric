@@ -10792,12 +10792,8 @@ static bool rc_read_inline_c(const Expr *x, void *ud) {
     return cps_visit_children(x, rc_read_inline_c, NULL);
 }
 
-static void elab_infer_rc_read_mask(Binding *b, Binding **params, uint32_t n_params,
-                                    const Expr *body) {
-    b->rc_read_param_mask = 0;
-    b->rc_param_opaque = false;
-    for (uint32_t i = 0; i < n_params; i++)
-        if (params[i]) params[i]->rc_param_lent = false;
+/* The parameters the rc read-only inference starts from. */
+static uint32_t rc_read_candidates(Binding *const *params, uint32_t n_params) {
     uint32_t cand = 0;
     for (uint32_t i = 0; i < n_params && i < 32; i++) {
         const Binding *pb = params[i];
@@ -10805,6 +10801,137 @@ static void elab_infer_rc_read_mask(Binding *b, Binding **params, uint32_t n_par
             rc_read_counted(pb->type))
             cand |= 1u << i;
     }
+    return cand;
+}
+
+/* Clear the bits of `b`'s rc read mask its body contradicts, against the
+ * callees' CURRENT masks; true when one cleared. */
+static bool rc_read_refine(Binding *b, Binding *const *params, uint32_t n_params,
+                           const Expr *body) {
+    bool changed = false;
+    for (uint32_t i = 0; i < n_params && i < 32; i++) {
+        if (!((b->rc_read_param_mask >> i) & 1u) || !params[i]) continue;
+        RcReadCtx c = { params[i], b, b->rc_read_param_mask, false };
+        rc_read_visit(body, &c);
+        if (c.kept) {
+            b->rc_read_param_mask &= ~(1u << i);
+            changed = true;
+        }
+    }
+    return changed;
+}
+
+/* A call in the body of a parameter whose bit cleared, to a function whose
+ * masks are not inferred yet: that function, or NULL. */
+typedef struct { const Binding *self; Binding *const *params; uint32_t n_params;
+                 uint32_t lost; const Binding *found; } RcReadFwdScan;
+static bool rc_read_fwd_visit(const Expr *x, void *ud) {
+    RcReadFwdScan *u = (RcReadFwdScan *)ud;
+    if (u->found) return true;
+    if (x->kind == EX_CALL && x->as.call_.fn_binding && !x->as.call_.fn_expr) {
+        const Binding *fb = x->as.call_.fn_binding;
+        if (fb != u->self && !fb->nonretain_inferred && fb->is_global &&
+            !fb->is_param && !fb->closure_fn_binding && !fb->is_extern_c &&
+            !fb->is_instance_method) {
+            for (uint32_t a = 0; a < x->as.call_.n_args; a++)
+                for (uint32_t i = 0; i < u->n_params && i < 32; i++)
+                    if ((u->lost >> i) & 1u && u->params[i] &&
+                        rc_read_derived(x->as.call_.args[a], u->params[i])) {
+                        u->found = fb;
+                        return true;
+                    }
+        }
+    }
+    return cps_visit_children(x, rc_read_fwd_visit, ud);
+}
+
+typedef struct RcReadPending {
+    struct RcReadPending *next;
+    Binding        *fn;
+    Binding *const *params;
+    uint32_t        n_params;
+    const Expr     *body;
+    const Binding  *waits_on;
+    bool            in;
+} RcReadPending;
+
+static void rc_read_set_lent(Binding *b, Binding *const *params, uint32_t n_params) {
+    for (uint32_t i = 0; i < n_params && i < 32; i++)
+        if (params[i]) params[i]->rc_param_lent = (b->rc_read_param_mask >> i) & 1u;
+}
+
+/* rc-count-kept-by-fresh-arg-and-global-set: the rc twin of
+ * elab_nonretain_resolve_forward.  `ping` hands its rc parameter to `pong`,
+ * defined after it, whose mask is not known yet, so `ping`'s bit cleared;
+ * `pong` hands it back to `ping`, whose bit is clear, so `pong`'s cleared
+ * too -- and a caller then handed over a count that neither released.
+ * fwd_gen_order puts the callers of both after the pair, so solving the
+ * group again here, when the function it waited on is inferred, reaches
+ * every caller but the pair's own calls of each other, which only pass the
+ * parameter on (it moves either way; nothing in either releases it).  Every
+ * candidate bit is set, then cleared against the others' current masks until
+ * nothing changes. */
+void elab_rc_read_resolve_forward(Elab *e, Binding *b, Binding **params,
+                                  uint32_t n_params, Expr *body) {
+    if (!e || !b) return;
+    /* An earlier elaboration of `b` (a speculative one fwd_gen_order rolled
+     * back) is superseded by this one. */
+    for (RcReadPending **pp = &e->rc_read_pending; *pp; )
+        if ((*pp)->fn == b) *pp = (*pp)->next; else pp = &(*pp)->next;
+    if (!body || b->rc_param_opaque) return;
+    uint32_t cand = rc_read_candidates(params, n_params);
+    uint32_t lost = cand & ~b->rc_read_param_mask;
+    if (lost) {
+        RcReadFwdScan u = { b, params, n_params, lost, NULL };
+        rc_read_fwd_visit(body, &u);
+        if (u.found) {
+            RcReadPending *p = (RcReadPending *)arena_alloc(e->arena, sizeof *p);
+            memset(p, 0, sizeof *p);
+            p->fn = b;
+            p->params = params;
+            p->n_params = n_params;
+            p->body = body;
+            p->waits_on = u.found;
+            p->next = e->rc_read_pending;
+            e->rc_read_pending = p;
+        }
+    }
+    if (!e->rc_read_pending) return;
+    for (RcReadPending *p = e->rc_read_pending; p; p = p->next) p->in = false;
+    bool grew = true, any = false;
+    while (grew) {
+        grew = false;
+        for (RcReadPending *p = e->rc_read_pending; p; p = p->next) {
+            if (p->in || p->fn == b || p->fn->rc_param_opaque) continue;
+            bool hit = p->waits_on == b;
+            for (RcReadPending *q = e->rc_read_pending; q && !hit; q = q->next)
+                hit = q->in && q->fn == p->waits_on;
+            if (hit) p->in = grew = any = true;
+        }
+    }
+    if (!any) return;
+    b->rc_read_param_mask |= cand;
+    for (RcReadPending *p = e->rc_read_pending; p; p = p->next)
+        if (p->in) p->fn->rc_read_param_mask |= rc_read_candidates(p->params, p->n_params);
+    bool changed = true;
+    while (changed) {
+        changed = rc_read_refine(b, params, n_params, body);
+        for (RcReadPending *p = e->rc_read_pending; p; p = p->next)
+            if (p->in && rc_read_refine(p->fn, p->params, p->n_params, p->body))
+                changed = true;
+    }
+    rc_read_set_lent(b, params, n_params);
+    for (RcReadPending *p = e->rc_read_pending; p; p = p->next)
+        if (p->in) rc_read_set_lent(p->fn, p->params, p->n_params);
+}
+
+static void elab_infer_rc_read_mask(Binding *b, Binding **params, uint32_t n_params,
+                                    const Expr *body) {
+    b->rc_read_param_mask = 0;
+    b->rc_param_opaque = false;
+    for (uint32_t i = 0; i < n_params; i++)
+        if (params[i]) params[i]->rc_param_lent = false;
+    uint32_t cand = rc_read_candidates(params, n_params);
     if (!cand) return;
     if (!body || rc_read_inline_c(body, NULL)) {
         b->rc_param_opaque = true;
@@ -15988,6 +16115,7 @@ Expr *elab_defn(Elab *e, const Form *call) {
      * body and its lambdas (--enable=owned-containers). */
     (void)elab_owned_check_reads(e, b, params, n_params, body);
     elab_nonretain_resolve_forward(e, b, params, n_params, body);
+    elab_rc_read_resolve_forward(e, b, params, n_params, body);
     elab_adt_mask_note_forward(e, b, params, n_params, body);
     elab_stamp_self_call_sum_drops(b, body);
     elab_owned_stamp_self_tail_drops(e, b, params, n_params, body);

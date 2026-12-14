@@ -2566,6 +2566,57 @@ static bool fgo_ann_is_rec_adt(const Elab *e, const Form *a) {
     return false;
 }
 
+/* rc-count-kept-by-fresh-arg-and-global-set: an `rc` parameter, or a
+ * by-value struct one with `rc`/`ref` fields, is lent or kept by what its
+ * body does with it (rc_read_param_mask), which the forward decl cannot
+ * carry: a caller elaborated first read it as kept, so it handed over a
+ * count -- cloning a global, moving a local -- that the callee never
+ * released.  A caller handing its own parameter on read as keeping it too. */
+static const Symbol **g_fgo_rc_types;
+static uint32_t       g_fgo_n_rc_types;
+
+static bool fgo_sym_is_rc_ann(const Symbol *s) {
+    return (s->len > 3 && memcmp(s->name, "rc<", 3) == 0) ||
+           (s->len > 4 && memcmp(s->name, "ref<", 4) == 0);
+}
+
+/* Does the form `f` mention an `rc<..>` / `ref<..>` annotation or a type
+ * name already in g_fgo_rc_types? */
+static bool fgo_form_mentions_rc(const Form *f, int depth) {
+    if (!f || depth > 16) return false;
+    if (f->tag == F_SYM || f->tag == F_KEYWORD) {
+        if (fgo_sym_is_rc_ann(f->as.sym)) return true;
+        for (uint32_t i = 0; i < g_fgo_n_rc_types; i++)
+            if (g_fgo_rc_types[i] == f->as.sym) return true;
+        return false;
+    }
+    switch (f->tag) {
+        case F_LIST: case F_VEC: case F_TYPE_ANN:
+            for (uint32_t k = 0; k < f->as.list.len; k++)
+                if (fgo_form_mentions_rc(f->as.list.items[k], depth + 1)) return true;
+            return false;
+        default:
+            return false;
+    }
+}
+
+static bool fgo_ann_is_rc(const Elab *e, const Form *a) {
+    if (a->tag == F_TYPE_ANN && a->as.list.len >= 1) a = a->as.list.items[0];
+    if (a->tag != F_SYM && a->tag != F_KEYWORD) return false;
+    const Symbol *s = a->as.sym;
+    if (s->len > 3 && memcmp(s->name, "rc<", 3) == 0) return true;
+    for (uint32_t i = 0; i < g_fgo_n_rc_types; i++)
+        if (g_fgo_rc_types[i] == s) return true;
+    for (uint32_t i = 0; i < e->n_adt_defs; i++) {
+        const AdtDef *d = e->adt_defs[i];
+        if (!d || !d->name || strcmp(d->name, s->name) != 0) continue;
+        Type t = type_from_kind(TY_ADT);
+        t.as.adt_.def = (AdtDef *)d;
+        return elab_rc_product_adt(t) != NULL || elab_ref_product_adt(t) != NULL;
+    }
+    return false;
+}
+
 /* owned-containers P7: the type names of the statement list being ordered
  * that own something under `--enable=owned-containers` -- each `defstruct` /
  * `defdata` whose body mentions a container, a closure type or another such
@@ -2691,7 +2742,7 @@ static const Symbol *fgo_defn_name(const Elab *e, const Form *f, bool *lossy) {
             const Form *p = pv->as.list.items[pi];
             if ((p->tag == F_TYPE_ANN || p->tag == F_KEYWORD) &&
                 (fgo_ann_is_fn_type(e, p) || fgo_ann_is_rec_adt(e, p) ||
-                 fgo_ann_is_owned(e, p)))
+                 fgo_ann_is_owned(e, p) || fgo_ann_is_rc(e, p)))
                 *lossy = true;
         }
         if (!*lossy && fgo_return_unannotated(e, f, k + 1))
@@ -2777,6 +2828,32 @@ void fwd_gen_order_init(FwdGenOrder *o, const Elab *e, Form *const *forms,
                 }
         }
     }
+    /* rc-count-kept-by-fresh-arg-and-global-set: this list's type
+     * definitions with an `rc` / `ref` field, to a fixed point. */
+    g_fgo_n_rc_types = 0;
+    g_fgo_rc_types = n ? (const Symbol **)calloc(n, sizeof *g_fgo_rc_types) : NULL;
+    for (bool grew = g_fgo_rc_types != NULL; grew; ) {
+        grew = false;
+        for (uint32_t i = 0; i < n; i++) {
+            const Form *f = forms[i];
+            if (!f || f->tag != F_LIST || f->as.list.len < 3) continue;
+            const Form *h = f->as.list.items[0];
+            const Form *nm = f->as.list.items[1];
+            if (h->tag != F_SYM || nm->tag != F_SYM ||
+                (h->as.sym != e->sym_defdata && h->as.sym != e->sym_defstruct))
+                continue;
+            bool have = false;
+            for (uint32_t j = 0; j < g_fgo_n_rc_types && !have; j++)
+                have = g_fgo_rc_types[j] == nm->as.sym;
+            if (have) continue;
+            for (uint32_t k = 2; k < f->as.list.len; k++)
+                if (fgo_form_mentions_rc(f->as.list.items[k], 0)) {
+                    g_fgo_rc_types[g_fgo_n_rc_types++] = nm->as.sym;
+                    grew = true;
+                    break;
+                }
+        }
+    }
     for (uint32_t i = 0; i < n; i++) {
         bool g;
         if (!fgo_defn_name(e, forms[i], &g)) continue;
@@ -2792,6 +2869,9 @@ void fwd_gen_order_init(FwdGenOrder *o, const Elab *e, Form *const *forms,
         free(g_fgo_owned_types);
         g_fgo_owned_types = NULL;
         g_fgo_n_owned_types = 0;
+        free(g_fgo_rc_types);
+        g_fgo_rc_types = NULL;
+        g_fgo_n_rc_types = 0;
         return;
     }
     o->name   = (const Symbol **)calloc(n, sizeof *o->name);
@@ -2827,6 +2907,9 @@ void fwd_gen_order_init(FwdGenOrder *o, const Elab *e, Form *const *forms,
     free(g_fgo_owned_types);
     g_fgo_owned_types = NULL;
     g_fgo_n_owned_types = 0;
+    free(g_fgo_rc_types);
+    g_fgo_rc_types = NULL;
+    g_fgo_n_rc_types = 0;
 }
 
 /* Does `f` bind `s` in a vector -- a parameter, a let or loop binding? */
@@ -3493,6 +3576,7 @@ Expr *elaborate_program_session(Arena *arena, SymbolTable *st,
         e.adt_lend_pending_moves = NULL;
         e.adt_lend_pending_lets  = NULL;
         e.adt_mask_pending_fns   = NULL;
+        e.rc_read_pending        = NULL;
         e.owned_tent_pending     = NULL;
         /* PS4: everything defined so far belongs to earlier turns. */
         e.turn_continues_session = true;

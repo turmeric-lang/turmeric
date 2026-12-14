@@ -1042,6 +1042,9 @@ typedef struct Elab {
      * (elab_nonretain_resolve_forward). */
     struct NonretainPending *nonretain_pending;
     uint32_t          n_nonretain_pending, cap_nonretain_pending;
+    /* rc-count-kept-by-fresh-arg-and-global-set: the same for the rc
+     * read-only masks (elab_rc_read_resolve_forward).  An arena list. */
+    struct RcReadPending *rc_read_pending;
     /* fnfield-struct-binder-frees-borrowed-closure (forward references): every
      * let local and function whose closure-field ownership was decided while
      * some callee was still unelaborated, kept to be decided again once the
@@ -2589,6 +2592,8 @@ typedef struct NonretainPending {
 } NonretainPending;
 void elab_nonretain_resolve_forward(Elab *e, Binding *b, Binding **params,
                                     uint32_t n_params, Expr *body);
+void elab_rc_read_resolve_forward(Elab *e, Binding *b, Binding **params,
+                                  uint32_t n_params, Expr *body);
 bool elab_borrow_check_write(Elab *e, const Expr *place, Span span, const char *what);
 void elab_borrow_note_use(Elab *e, Binding *b);
 bool elab_borrow_pending_flush(Elab *e, Binding *const *holders, uint32_t n, bool report);
@@ -2675,6 +2680,7 @@ bool elab_rc_operand_is_fresh(const Expr *a);
 void elab_affine_field_read_moves(Expr *gf);
 void elab_affine_field_read_unmove(Expr *gf);
 void elab_rc_release_fresh_operand(Elab *e, Expr *node, Expr **slot);
+void elab_rc_release_fresh_field_read(Elab *e, Expr *node);
 Expr *elab_hoist_localowned_scrutinee(Elab *e, Expr *m);   /* elab_forms.c */
 Expr *elab_owned_inline_chain_getter(Elab *e, Expr *x);
 Expr *elab_owned_hoist_fresh_field_src(Elab *e, Expr *x);

@@ -10450,6 +10450,28 @@ void elab_rc_release_fresh_operand(Elab *e, Expr *node, Expr **slot) {
     node->as.let_.body = body;
 }
 
+/* ...and a field read through a fresh rc's payload -- `(.tag @(rc/clone r))`,
+ * `(.y (.p @(mk)))`, `(.tag (rc/clone r))` -- whose result is a plain scalar
+ * (elab_rc_release_fresh_operand checks): the read copies the scalar out of
+ * the block, so the operand's count is released after it. */
+void elab_rc_release_fresh_field_read(Elab *e, Expr *node) {
+    if (!e || !node || node->kind != EX_GET_FIELD) return;
+    Expr **slot = &node->as.get_field_.struct_expr;
+    while (*slot) {
+        Expr *s = *slot;
+        if (s->kind == EX_GET_FIELD && s->type.kind != TY_RC) {
+            slot = &s->as.get_field_.struct_expr;
+            continue;
+        }
+        if (s->kind == EX_DEREF && s->as.deref_.expr &&
+            s->as.deref_.expr->type.kind == TY_RC)
+            slot = &s->as.deref_.expr;
+        break;
+    }
+    if (!*slot || !elab_rc_operand_is_fresh(*slot)) return;
+    elab_rc_release_fresh_operand(e, node, slot);
+}
+
 /* Does `fb` only read its parameter `i` (rc_read_param_mask)?  -1 when it is
  * not inferred yet. */
 static int rc_fresh_slot_read(const Binding *fb, uint32_t i) {
