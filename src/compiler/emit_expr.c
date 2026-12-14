@@ -7677,9 +7677,13 @@ static bool vsp_value_tails_fresh(EmitCtx *ctx, const Expr *v, int depth) {
         /* sum-local-of-closure-struct-leaks: `(match (mk k) ..)`, whose
          * scrutinee the elaborator binds, `(let [__sc_N (mk k)] (match __sc_N
          * ..))`.  A local of the `let` as the value is not a constructor and
-         * reads as not fresh below. */
+         * reads as not fresh below.
+         * (emit_init_owns_fresh_sum answers a `let` of its own first: the
+         * owned-containers wrapper of a call, `(let [__ov_arg ..] (f
+         * __ov_arg))`, whose body this walk does not read as fresh.) */
         case EX_LET:
-            return vsp_value_tails_fresh(ctx, v->as.let_.body, depth + 1);
+            return emit_init_owns_fresh_sum(ctx, v) ||
+                   vsp_value_tails_fresh(ctx, v->as.let_.body, depth + 1);
         default:
             return emit_init_owns_fresh_sum(ctx, v);
     }
