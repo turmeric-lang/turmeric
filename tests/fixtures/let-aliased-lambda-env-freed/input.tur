@@ -1,0 +1,30 @@
+;; struct-temporary-with-owning-field-passed-by-value-leaks (the
+;; let-aliased lambda): a factory whose tail names the lambda its own `let`
+;; binds, `(let [h (Hold ..) f (fn [] ..h..)] f)`, hands back the same fresh
+;; env as one whose tail is the lambda.  It was not marked as returning a
+;; fresh closure, so no caller freed the env, nor the `ref` box the env
+;; owns through the captured struct.
+(defstruct Hold [n : int r : ref<int>])
+
+;; The struct the lambda captures owns a ref.
+(defn aliased [k : int] : (fn [] int)
+  (let [h (Hold 1 (ref k))
+        f (fn [] : int (+ (.n h) (deref (.r h))))]
+    f))
+
+;; A statement between the lambda and the tail that does not name it.
+(defn aliased-stmt [k : int] : (fn [] int)
+  (let [h (Hold 2 (ref k))
+        f (fn [] : int (* (.n h) (deref (.r h))))]
+    (println k)
+    f))
+
+(defn drive [i : int acc : int] : int
+  (if (= i 0)
+    acc
+    (drive (- i 1)
+           (+ acc ((aliased i)) ((aliased-stmt i))))))
+
+(defn main [] : int
+  (println (drive 5 0))
+  0)

@@ -57,11 +57,21 @@ glue releases the rc / ref fields (`emit_owned_capture_release`,
 handler (`cps_program_resumes_once`), as owned containers. Fixture
 `byval-struct-captured-by-escaping-lambda`, now leak-checked.
 
+**Fixed 2026-12-14: the let-aliased lambda handed back**, `(let [h (Hold
+1 (ref k)) f (fn [] ..h..)] f)`. The factory was not marked as returning a
+fresh closure (`returns_fresh_closure`, `elab_fns.c`), whose tail walk
+stopped at the name `f`, so no caller freed the env -- nor, through its
+glue, the struct's `ref`. The walk now follows a tail that names a lambda
+the innermost `let` binds, through the `do` a struct-dropping `let` wraps its
+body in, when the local is named nowhere else and nothing after it can
+suspend. A second mention (a call, a sibling lambda capturing it) still
+declines. Fixtures `let-aliased-lambda-env-freed` (leak-checked; 400 B in 20
+allocations before) and `let-aliased-lambda-env-kept`.
+
 **Still leaking (never a use-after-free):** a struct two lambdas capture, or
-one made in a loop; a struct with closure fields (fnfield owns those); a
-`^mut` local; and anything where the lambda's own env is never freed (a
-let-aliased lambda handed back, `(let [h .. f (fn ..)] f)`, leaks its env
-whatever it captures).
+one made in a loop, or one named again after the lambda is made (`(println
+(.n h))`: the env is freed but not the field); a struct with closure fields
+(fnfield owns those); and a `^mut` local.
 
 ## Fix directions
 

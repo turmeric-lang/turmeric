@@ -16166,6 +16166,50 @@ Expr *elab_defn(Elab *e, const Form *call) {
                 _fc = _fc->as.call_.args[_hi];
             else break;
         }
+        /* struct-temporary-with-owning-field-passed-by-value-leaks (the
+         * let-aliased lambda): `(let [h (Hold 1 (ref k)) f (fn [] ..h..)]
+         * f)` hands back the lambda the innermost `let` binds, the same
+         * fresh env as the lambda at the tail would be.  Only when the tail
+         * IS that let's body, the local is named nowhere else (so nothing
+         * kept a copy), and no later init can suspend (a continuation
+         * resumed twice would hand the one env out twice). */
+        if (_fc && _fc->kind == EX_VAR && _fc->type.kind == TY_FN && _nlets > 0 &&
+            _nlets < 16) {
+            const Expr *_L = _lets[_nlets - 1];
+            const Expr *_lb = _L->as.let_.body;
+            const Binding *_fb = _fc->as.var.binding;
+            /* (through the `do` a let binding a drop-owning struct wraps
+             * its body in; a statement there runs after the lambda exists,
+             * so it is asked what a later init is) */
+            bool _stmts_ok = true;
+            for (int _d = 0; _lb && _d < 16;) {
+                if (_lb->kind == EX_ASCRIBE) { _lb = _lb->as.ascribe_.inner; continue; }
+                if (_lb->kind != EX_DO || _lb->as.do_.n == 0) break;
+                for (uint32_t _q = 0; _q + 1 < _lb->as.do_.n; _q++)
+                    if (elab_binding_mention_count(_lb->as.do_.items[_q], _fb) ||
+                        !fn_tail_stmt_ok(_lb->as.do_.items[_q]))
+                        _stmts_ok = false;
+                _lb = _lb->as.do_.items[_lb->as.do_.n - 1];
+                _d++;
+            }
+            if (_stmts_ok && _lb == _fc && _fb && !_fb->is_mut && !_fb->is_mut_cell &&
+                !_fb->is_global && !_fb->is_param && !_fb->is_letrec_binding &&
+                _L->kind == EX_LET) {
+                for (uint32_t _j = 0; _j < _L->as.let_.n; _j++) {
+                    if (_L->as.let_.bindings[_j].binding != _fb) continue;
+                    const Expr *_c = _L->as.let_.bindings[_j].init;
+                    while (_c && _c->kind == EX_ASCRIBE) _c = _c->as.ascribe_.inner;
+                    if (!_c || _c->kind != EX_CLOSURE) break;
+                    bool _alias_ok = true;
+                    for (uint32_t _k = _j + 1; _k < _L->as.let_.n && _alias_ok; _k++)
+                        if (elab_binding_mention_count(_L->as.let_.bindings[_k].init, _fb) ||
+                            !fn_tail_step_ok(_L->as.let_.bindings[_k].init))
+                            _alias_ok = false;
+                    if (_alias_ok) _fc = _c;
+                    break;
+                }
+            }
+        }
         /* closure-sum-field-handed-out-leaks (`get-f`): a closure field read
          * off a struct local the same `let` builds around a lambda, `(let [w
          * (F (fn ..) 3)] (.f w))`, is that lambda's env handed on.  Only when
