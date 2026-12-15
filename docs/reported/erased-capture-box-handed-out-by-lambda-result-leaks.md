@@ -58,7 +58,11 @@ Three pieces, each found by the repro or its neighbours:
   it minted; the async wrapper (`__async_wrap_N`, `src/compiler/emit_expr.c`)
   copied it into the box the future holds and dropped the node. It now frees
   the node after the copy when the thunk's body mints its sum
-  (`async_thunk_mints_sum`).
+  (`async_thunk_mints_sum`). A lambda that captures nothing reaches the
+  spawn as the name it was hoisted to; that name is read through its fn
+  binding too (2026-12-15), so `(async (fn [] : (Result A cstr) (Err
+  "bad")))` no longer leaks its node -- `await-of-applied-tyvar-payload` now
+  runs under the leak check.
 - **The captured box.** `await_open_thunk_hands_capture_box`
   (`emit_expr.c`): when the erased thunk's tail is a constructor over
   distinct captures that are plain structs at this monomorph (and scalars or

@@ -14,7 +14,8 @@
 bool elab_body_returns_fresh_sum_box(const Expr *e);
 static bool await_open_thunk_hands_capture_box(EmitCtx *ctx, const Expr *aw);
 /* Does a spawned thunk's body mint the sum it returns -- a lambda, or a
- * `fn`, whose tail is a constructor or a fresh producer's call? */
+ * `fn` or the name one was hoisted to, whose tail is a constructor or a
+ * fresh producer's call? */
 static bool async_thunk_mints_sum(const Expr *f) {
     while (f) {
         if (f->kind == EX_ASCRIBE) f = f->as.ascribe_.inner;
@@ -29,6 +30,18 @@ static bool async_thunk_mints_sum(const Expr *f) {
     if (f->kind == EX_FN) {
         const FnDef *fd = f->as.fn_.fn;
         return fd && fd->body && elab_body_returns_fresh_sum_box(fd->body);
+    }
+    /* A non-capturing lambda reaches the spawn as the name it was hoisted
+     * to; a defn so flagged, or a let-bound lambda whose fn binding is (as
+     * call_returns_fresh_sum_box_as reads it).  A parameter or a `^mut` cell
+     * may hold any function, so it is not read. */
+    if (f->kind == EX_VAR) {
+        const Binding *vb = f->as.var.binding;
+        if (!vb || vb->is_param || vb->is_mut || vb->is_mut_cell) return false;
+        return vb->returns_fresh_sum_box ||
+               (vb->closure_fn_binding && vb->closure_fn_binding->returns_fresh_sum_box) ||
+               (vb->hoist_closure_fn_binding &&
+                vb->hoist_closure_fn_binding->returns_fresh_sum_box);
     }
     return false;
 }
