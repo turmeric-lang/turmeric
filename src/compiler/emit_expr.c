@@ -10,6 +10,29 @@
 #include "async_payload.h" /* await-of-spawn-returning-option-segfaults */
 #include "drop_glue_exits.h" /* emit_let_rc_cell_released, shared with turi */
 
+
+bool elab_body_returns_fresh_sum_box(const Expr *e);
+static bool await_open_thunk_hands_capture_box(EmitCtx *ctx, const Expr *aw);
+/* Does a spawned thunk's body mint the sum it returns -- a lambda, or a
+ * `fn`, whose tail is a constructor or a fresh producer's call? */
+static bool async_thunk_mints_sum(const Expr *f) {
+    while (f) {
+        if (f->kind == EX_ASCRIBE) f = f->as.ascribe_.inner;
+        else if (f->kind == EX_FN_TO_FAT) f = f->as.fn_to_fat_.inner;
+        else break;
+    }
+    if (!f) return false;
+    if (f->kind == EX_CLOSURE) {
+        const struct Closure *c = f->as.closure_.closure;
+        return c && c->fn && c->fn->body && elab_body_returns_fresh_sum_box(c->fn->body);
+    }
+    if (f->kind == EX_FN) {
+        const FnDef *fd = f->as.fn_.fn;
+        return fd && fd->body && elab_body_returns_fresh_sum_box(fd->body);
+    }
+    return false;
+}
+
 /* elab_owned.c: the descriptor a persistent Map's container value is freed
  * by (owned-containers-plan P7 N). */
 int64_t elab_owned_value_desc(const Type *t);
@@ -7644,6 +7667,7 @@ bool emit_let_binding_vsp_box_reapable(EmitCtx *ctx, const Expr *e, uint32_t i,
      * fresh up to a perform -- returns_fresh_sum_box_reaped -- whose box a
      * multi-shot resume may hand out again: the reap takes each box once) */
     if (!vsp_value_tails_fresh(ctx, win, 0) && !await_returns_fresh_sum_box(win) &&
+        !await_open_thunk_hands_capture_box(ctx, win) &&
         !call_returns_fresh_sum_box_reaped(win))
         return false;
     bool sv_plain = g_esc_vsp_plain;
@@ -11552,6 +11576,96 @@ static bool match_binder_copies_wide_box(EmitCtx *ctx, bool wide_owned,
            match_field_is_monomorph_wide_box(ctx, ctor->adt, scrut_is_app_monomorph,
                                              fb->type);
 }
+/* Does `x` mention a capture of `c` that is an aggregate here -- one whose
+ * word is the env's box? */
+typedef struct { EmitCtx *ctx; const struct Closure *c; bool hit; } AotCapUd;
+static bool aot_mentions_cap_visit(const Expr *x, void *ud) {
+    AotCapUd *u = (AotCapUd *)ud;
+    if (!x || u->hit) return u->hit;
+    if (x->kind == EX_VAR)
+        for (uint8_t k = 0; k < u->c->n_captures; k++)
+            if (u->c->captures[k] == x->as.var.binding &&
+                emit_resolve_type(u->ctx, x->as.var.binding->type).kind == TY_ADT) {
+                u->hit = true;
+                return true;
+            }
+    cps_visit_children(x, aot_mentions_cap_visit, ud);
+    return u->hit;
+}
+/* The thunk's tail: a constructor over distinct captures (plain structs or
+ * scalars here) and literals, or an `if` whose condition names no capture
+ * and whose arms are such tails.  `n_box` counts the boxed payloads. */
+static bool aot_tail_hands_caps(EmitCtx *ctx, const struct Closure *c, const Expr *body,
+                                uint32_t *n_box, int depth) {
+    for (;;) {
+        if (body && body->kind == EX_ASCRIBE) body = body->as.ascribe_.inner;
+        else if (body && body->kind == EX_DO && body->as.do_.n == 1)
+            body = body->as.do_.items[0];
+        else break;
+    }
+    if (!body || depth > 8) return false;
+    if (body->kind == EX_IF) {
+        if (!body->as.if_.else_or_null) return false;
+        AotCapUd u = { ctx, c, false };
+        aot_mentions_cap_visit(body->as.if_.cond, &u);
+        if (u.hit) return false;
+        return aot_tail_hands_caps(ctx, c, body->as.if_.then_, n_box, depth + 1) &&
+               aot_tail_hands_caps(ctx, c, body->as.if_.else_or_null, n_box, depth + 1);
+    }
+    if (body->kind != EX_CALL || !body->as.call_.ctor || body->as.call_.n_args > 16)
+        return false;
+    const Binding *seen[16];
+    uint32_t n_seen = 0;
+    for (uint32_t i = 0; i < body->as.call_.n_args; i++) {
+        const Expr *a = body->as.call_.args[i];
+        while (a && a->kind == EX_ASCRIBE) a = a->as.ascribe_.inner;
+        if (!a) return false;
+        if (a->kind == EX_INT_LIT || a->kind == EX_BOOL_LIT || a->kind == EX_NIL_LIT ||
+            a->kind == EX_FLOAT_LIT)
+            continue;
+        if (a->kind != EX_VAR || !a->as.var.binding) return false;
+        const Binding *b = a->as.var.binding;
+        bool cap = false;
+        for (uint8_t k = 0; k < c->n_captures && !cap; k++) cap = c->captures[k] == b;
+        if (!cap) return false;
+        for (uint32_t k = 0; k < n_seen; k++) if (seen[k] == b) return false;
+        seen[n_seen++] = b;
+        Type rt = emit_resolve_type(ctx, b->type);
+        if (rt.kind == TY_ADT) {
+            if (!type_is_plain_struct(rt)) return false;
+            (*n_box)++;
+        } else if (!(type_kind_is_order_spillable(rt.kind) && rt.kind != TY_PTR_VOID)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* erased-capture-box-handed-out-by-lambda-result-leaks: `(await (async (fn
+ * [] : (Option A) (Some x))))` in a generic.  The thunk is emitted once,
+ * erased, so its `Some` stores the captured word -- for `A := Pt` the box
+ * this instance's closure fill made for the env (`__tur_cbox`).  The env's
+ * glue leaves that box alone when the result could carry it, and the thunk
+ * runs once, so when its tail is nothing but constructors over captures
+ * that are plain structs here (and literals), each payload box is a copy no
+ * one else holds: the await's reader owns it, as for a minted sum.  (On an
+ * arm that does not hand a capture out, its box still leaks.) */
+static bool await_open_thunk_hands_capture_box(EmitCtx *ctx, const Expr *aw) {
+    while (aw && aw->kind == EX_ASCRIBE) aw = aw->as.ascribe_.inner;
+    if (!aw || aw->kind != EX_AWAIT) return false;
+    const Expr *fx = aw->as.await_.fut_expr;
+    while (fx && fx->kind == EX_ASCRIBE) fx = fx->as.ascribe_.inner;
+    if (!fx || fx->kind != EX_ASYNC) return false;
+    const Expr *f = fx->as.async_.fn_expr;
+    while (f && (f->kind == EX_ASCRIBE || f->kind == EX_FN_TO_FAT))
+        f = f->kind == EX_ASCRIBE ? f->as.ascribe_.inner : f->as.fn_to_fat_.inner;
+    if (!f || f->kind != EX_CLOSURE) return false;
+    const struct Closure *c = f->as.closure_.closure;
+    if (!c || !c->fn || !c->fn->body) return false;
+    uint32_t n_box = 0;
+    return aot_tail_hands_caps(ctx, c, c->fn->body, &n_box, 0) && n_box > 0;
+}
+
 static bool match_scrut_owns_vsp_box(EmitCtx *ctx, const Expr *m, Type scrut_ty) {
     const Expr *s = match_owned_scrutinee(ctx, m);
     while (s && s->kind == EX_ASCRIBE) s = s->as.ascribe_.inner;
@@ -11562,7 +11676,8 @@ static bool match_scrut_owns_vsp_box(EmitCtx *ctx, const Expr *m, Type scrut_ty)
          * of it, so when the thunk mints that sum the match is its only
          * holder, as for a fresh call.  (On the CPS path the box is reaped,
          * once: fresh_scrut_reap is set for every await.) */
-        if (!await_returns_fresh_sum_box(s)) return false;
+        if (!await_returns_fresh_sum_box(s) && !await_open_thunk_hands_capture_box(ctx, s))
+            return false;
     } else {
         if (s->kind != EX_CALL) return false;
         if (emit_call_drop_after_stamped(ctx, s)) return false;
@@ -23480,6 +23595,12 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                         } else {
                             buf_printf(pbuf, "    *__b = *(%s *)(intptr_t)__w;\n", bc);
                         }
+                        /* erased-capture-box-handed-out-by-lambda-result-leaks:
+                         * a thunk whose body mints its sum hands the wrapper
+                         * the only pointer to that node; its words are copied
+                         * into `__b`, so the node itself is dead here. */
+                        if (async_thunk_mints_sum(fn_expr))
+                            buf_puts(pbuf, "    if (__w) free((void *)(intptr_t)__w);\n");
                         buf_puts(pbuf, "    TUR_REGION_NOTE_WORDS(__b, sizeof *__b);\n"
                                        "    return (int64_t)(intptr_t)__b;\n}\n\n");
                     } else if (apl_boxed) {

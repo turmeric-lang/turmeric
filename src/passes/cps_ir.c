@@ -5869,10 +5869,16 @@ static CTerm *build_direct_match_term(CpsB *b, Expr *e, CKont kont) {
     /* (await-of-boxed-sum-payload-inner-box-leaks: so is an await of a spawn
      * written at it whose thunk mints the sum -- its value is delivered to
      * the continuation once, and its box is reaped, once, the same way) */
+    /* (erased-capture-box-handed-out-by-lambda-result-leaks: and an await of
+     * a spawn whose thunk's result type is still open -- the emitter decides
+     * per monomorph, await_open_thunk_hands_capture_box; every consumer of
+     * fresh_scrut asks its own freshness question of it) */
+    const Expr *afx = (ps && ps->kind == EX_AWAIT) ? ascribe_peel(ps->as.await_.fut_expr) : NULL;
     t->as.match.fresh_scrut =
         (bind_scrut && ps &&
          (ps->kind == EX_CALL ||
-          (ps->kind == EX_AWAIT && await_returns_fresh_sum_box(ps))))
+          (ps->kind == EX_AWAIT && (await_returns_fresh_sum_box(ps) ||
+                                    (afx && afx->kind == EX_ASYNC)))))
             ? scrut : NULL;
     t->as.match.fresh_scrut_reap = t->as.match.fresh_scrut && !safe_to_delegate(b, scrut);
     uint32_t n = e->as.match_.n_arms;

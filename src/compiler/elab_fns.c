@@ -547,6 +547,15 @@ bool call_returns_fresh_sum_box_as(const Expr *call, const Binding *fb) {
     if (call->as.call_.ctor) return true;
     if (!fb) return false;
     if (fb->returns_fresh_sum_box) return true;
+    /* erased-capture-box-handed-out-by-lambda-result-leaks: a call of a
+     * let-bound lambda, `(let [f (fn [] : (Option A) (Some x))] (f))`, is
+     * as fresh as the lambda's own body (the argument case below already
+     * reads it so). */
+    if (!fb->is_global && !fb->is_mut && !fb->is_mut_cell && !fb->is_param &&
+        ((fb->closure_fn_binding && fb->closure_fn_binding->returns_fresh_sum_box) ||
+         (fb->hoist_closure_fn_binding &&
+          fb->hoist_closure_fn_binding->returns_fresh_sum_box)))
+        return true;
     uint32_t m = fb->fresh_sum_via_param_mask;
     if (!m) return false;
     for (uint32_t i = 0; i < 32; i++) {
