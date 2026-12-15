@@ -120,7 +120,7 @@ struct TuriFuture {
 
 /* Constructors */
 static inline TuriValue turi_future_val(TuriFuture *f) {
-    return (TuriValue){ TURI_FUTURE, .as_future = f };
+    return (TuriValue){ .tag = TURI_FUTURE, .as_future = f };
 }
 static inline bool turi_is_future(TuriValue v) { return v.tag == TURI_FUTURE; }
 static inline TuriFuture *turi_as_future(TuriValue v) {
