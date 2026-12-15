@@ -1,5 +1,25 @@
 # compiled-repl-load-reruns-top-level-effects
 
+> Status: fixed 2026-12-15, by fix direction 1's outcome through a smaller
+> door. The table still keeps the `(load "path")`, but every later turn's
+> program gets it as `(__tur-repl-load-defs "path")` (`emit_replayed_load`,
+> `src/turi/compiled_turn.c`), and the load expander
+> (`load_expand_forms`, `src/compiler/elab_toplevel.c`, `REPL_LOAD_DEFS_HEAD`)
+> splices that file -- and the user files it loads in turn -- keeping only
+> definitions and directives, the same split a turn's own forms get. A stdlib
+> file is spliced whole. Reading the file in `compiled_turn.c` instead would
+> have duplicated the expander's path resolution, `#lang` detection and
+> visited set. A `(load ...)` typed again is the same replay, since the
+> interpreter's session loads a path once and a second load is a no-op there;
+> and the defs a turn's own load splices in now initialize their slots again.
+> `tests/turi/repl-compiled.sh` compares a nested-load session, with a `^mut`
+> def a later turn sets and a repeated load, with and without the flag; both
+> new checks fail on the old code (the outer file's `println` ran six times).
+>
+> A difference that remains, not specific to `load`: a replay reads the file
+> as it is NOW, so an edit to a loaded file reaches the next compiled turn's
+> definitions, while the interpreter keeps the ones it loaded.
+
 Severity: medium (wrong output under `--enable=compiled-repl`, a prototype;
 nothing changes with the flag off). Filed 2026-12-15, found integrating
 v0.73.0 into Trowel, whose "Evaluate" sends `(load "<scratch file>")` to the

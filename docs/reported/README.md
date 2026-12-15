@@ -38,7 +38,6 @@ directory is worse for triage than no index.
 
 | Report | Severity | One line |
 | --- | --- | --- |
-| [compiled-repl-load-reruns-top-level-effects](compiled-repl-load-reruns-top-level-effects.md) | medium (wrong output; prototype flag only) | Under `--enable=compiled-repl`, `(load "file")` is kept in the turn table like an `import` (`is_import_head`), so the file's top-level expressions run again on every later turn |
 | [jit-c2mir-warnings-on-every-program](jit-c2mir-warnings-on-every-program.md) | low (stderr noise) | Every `tur jit` run, hello world included, prints six c2mir warnings about the preamble: three `#pragma GCC diagnostic` lines and `struct { } None;` for each surviving nullary constructor. Also: `TUR_JIT_DUMP_C` is 39 lines off the diagnostics |
 
 ## Found extending a captured `^mut` container cell (filed 2026-12-12)
