@@ -3391,6 +3391,75 @@ static bool let_binding_env_freeable(const Expr *e, uint32_t idx) {
     return !closure_let_binding_escapes(e, idx);
 }
 
+/* call-once-closures-missing cost 2: is every mention of `b` in `x` the head
+ * of a call through it?  No alias, no argument, no capture, no spawn. */
+typedef struct { const Binding *b; bool bad; } OnlyCalledUd;
+static bool only_called_visit(const Expr *x, void *ud);
+static void only_called_walk(const Expr *x, OnlyCalledUd *u) {
+    if (!x || u->bad) return;
+    switch (x->kind) {
+    case EX_VAR:
+        if (x->as.var.binding == u->b) u->bad = true;
+        return;
+    case EX_CALL:
+        if (x->as.call_.fn_binding == u->b) {
+            for (uint32_t i = 0; i < x->as.call_.n_args; i++)
+                only_called_walk(x->as.call_.args[i], u);
+            return;
+        }
+        break;
+    case EX_CLOSURE: {
+        const struct Closure *c = x->as.closure_.closure;
+        for (uint32_t i = 0; c && i < c->n_captures; i++)
+            if (c->captures[i] == u->b) { u->bad = true; return; }
+        break;
+    }
+    default:
+        break;
+    }
+    cps_visit_children(x, only_called_visit, u);
+}
+static bool only_called_visit(const Expr *x, void *ud) {
+    only_called_walk(x, (OnlyCalledUd *)ud);
+    return false;
+}
+
+/* closure-consuming-drop-capture-released-again / call-once-closures-missing
+ * cost 2: a let-bound lambda whose body spends a capture keeps its env (the
+ * glue would release the capture again).  When the let only ever calls it
+ * through the binding -- the binding is unique, so at most once a path --
+ * and nothing the call returns can point into the box, the box itself may
+ * go at the let's exit: `free` of the base allocation, no glue.  A path that
+ * never calls it leaks the capture, as keeping the whole env did. */
+static bool let_binding_spent_env_freeable(const Expr *e, uint32_t idx) {
+    if (e->kind != EX_LET) return false;
+    const Binding *b = e->as.let_.bindings[idx].binding;
+    const Expr *init = e->as.let_.bindings[idx].init;
+    while (init && init->kind == EX_ASCRIBE) init = init->as.ascribe_.inner;
+    if (!b || !init || init->kind != EX_CLOSURE) return false;
+    if (b->type.kind != TY_FN || !b->type.as.fn.boxed) return false;
+    if (b->is_mut || b->is_mut_cell || b->spawn_owns_env || b->spawn_copy_closure)
+        return false;
+    const struct Closure *c = init->as.closure_.closure;
+    if (!c || !c->consumes_capture || !c->fn) return false;
+    if (c->emit_state && c->emit_state->spawn_shared) return false;
+    if (!closure_result_free_of_env(c)) {
+        /* An opaque word -- `(fn [] : Res w)` handing the capture out -- is
+         * a copy of the slot, never a pointer into the box. */
+        const Type *rt = c->fn->body ? &c->fn->body->type : &c->fn->return_type;
+        if (!(rt->kind == TY_ADT && rt->as.adt_.def && rt->as.adt_.def->is_opaque &&
+              !rt->as.adt_.def->opaque_base_is_ptr) ||
+            c->is_shift_receiver || c->is_effect_payload ||
+            closure_body_inline_c_touches_env(c))
+            return false;
+    }
+    OnlyCalledUd u = { b, false };
+    only_called_walk(e->as.let_.body, &u);
+    for (uint32_t j = 0; j < e->as.let_.n && !u.bad; j++)
+        if (j != idx) only_called_walk(e->as.let_.bindings[j].init, &u);
+    return !u.bad;
+}
+
 /* async-capturing-body-env-never-freed: is binding `idx` of this let a fresh
  * capturing closure whose ONLY use is as the body of one `async` spawn --
  * `(let [f (fn [] ...)] (await (async f)))`?  The let cannot drop its env
@@ -8460,6 +8529,9 @@ static char *emit_let_value(EmitCtx *ctx, Buf *body, const Expr *e) {
      * exit.  Only on the clean (non return/throw) paths -- an early return
      * would skip the trailing free, which is a leak, not a UAF. */
     char **env_free_names = NULL;
+    /* A spent closure's box, freed alone (let_binding_spent_env_freeable). */
+    char **spent_free_names = NULL;
+    uint32_t n_spent_free = 0;
     uint32_t n_env_free = 0;
     /* catch-unwind-thunk-closure-leak (Part 2): C names of let-bound,
      * non-escaping caught Result boxes to tur_result_box_free at scope exit. */
@@ -8598,6 +8670,11 @@ static char *emit_let_value(EmitCtx *ctx, Buf *body, const Expr *e) {
                 env_free_names = (char **)realloc(env_free_names,
                                                   (n_env_free + 1) * sizeof(char *));
                 env_free_names[n_env_free++] =
+                    name_for_binding(ctx, e->as.let_.bindings[i].binding);
+            } else if (let_binding_spent_env_freeable(e, i)) {
+                spent_free_names = (char **)realloc(spent_free_names,
+                                                    (n_spent_free + 1) * sizeof(char *));
+                spent_free_names[n_spent_free++] =
                     name_for_binding(ctx, e->as.let_.bindings[i].binding);
             } else if (let_binding_box_freeable(e, i)) {
                 box_free_names = (char **)realloc(box_free_names,
@@ -9000,6 +9077,13 @@ static char *emit_let_value(EmitCtx *ctx, Buf *body, const Expr *e) {
         free(env_free_names[i]);
     }
     free(env_free_names);
+    for (uint32_t i = 0; i < n_spent_free; i++) {
+        indent_buf(body, ctx->indent);
+        buf_printf(body, "if (%s) free((char *)(intptr_t)(%s) - sizeof(void *));\n",
+                   spent_free_names[i], spent_free_names[i]);
+        free(spent_free_names[i]);
+    }
+    free(spent_free_names);
 
     /* mut-cell-is-never-freed: release `^mut` cells whose capturing closures
      * are all dead by now (the envs just dropped above never free a `:heap`

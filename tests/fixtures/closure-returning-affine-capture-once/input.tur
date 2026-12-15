@@ -7,9 +7,10 @@
 ;;              releases a capture the result may be.
 ;;   spawned -- the same body spawned; the future's value is `w`.
 ;;
-;; Leak-checked as a known leak: the box (24 B) has no owner once the capture
-;; has left through the result.  The report's root -- the lambda can be
-;; called TWICE, handing out one affine value two times -- is still open.
+;; Leak-checked as a known leak: in `spawned` the box (24 B) has no owner once
+;; the capture has left through the result.  In `called` the let frees the
+;; box alone, without its glue, since 2026-12-15 (call-once-closures-missing
+;; cost 2).  A second call is refused (TUR-E0201) since 2026-12-06.
 ;;
 ;; Expected output:
 ;;   1

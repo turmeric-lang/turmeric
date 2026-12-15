@@ -116,7 +116,8 @@ binding can carry the obligation, and a parameter can too.
 
 What is still open:
 
-- **Cost 2, the box.** A bound call-once lambda that is called has moved its
+- **Cost 2, the box.** (Mostly fixed 2026-12-15, see the last section.)
+  A bound call-once lambda that is called has moved its
   capture out through the result, so the let keeps the 24 B env box rather
   than run its glue; one never called (or called on one `if` arm only) keeps
   box and capture alike, a leak of the capture's resource. The elaborator now
@@ -163,4 +164,28 @@ Such a lambda is also typed unique now, as one using an `^affine` capture
 is, so a second call `(+ (f) (f))` is TUR-E0201, and so is handing it to a
 plain `(fn ...)` parameter (fixture
 `errors/closure-releasing-binder-capture-called-twice`). Still open from
-this shape: the kept box leaks (24 B) as in cost 2.
+this shape: the kept box leaks (24 B) as in cost 2 -- fixed the same day,
+below.
+
+## Cost 2, the box: freed alone after a let's calls -- 2026-12-15
+
+A let-bound lambda that spends a capture is now freed box-only at the
+let's exit (`free` of the base allocation, no glue;
+`let_binding_spent_env_freeable`, `src/compiler/emit_expr.c`) when every
+mention of the binding is the head of a call through it and nothing the
+call returns can point into the box: a scalar or plain result
+(`closure_result_free_of_env`, `emit_core.c`) or an opaque word, which is a
+copy of the slot -- `(fn [] : Res w)`. Lambdas applied where they are
+written are hoisted into such a let, so they are covered too.
+`closure-consuming-drop-capture-released-once` is leak-checked now, and
+`closure-affine-capture-call-once` leaks only its `viaparam` shape (24 B,
+was 72 B).
+
+Still open:
+
+- A path that never calls the lambda leaks the capture (the box goes
+  without its glue). Freeing it per path -- the box after the call, the
+  full glue on a path without one -- needs the call site to clear the
+  binding.
+- A lambda handed to a `^unique` parameter: the callee does not own the
+  box (`viaparam`).

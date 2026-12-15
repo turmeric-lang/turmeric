@@ -5005,13 +5005,20 @@ static bool closure_result_may_view_capture(const Expr *x, const struct Closure 
 }
 
 bool closure_env_drop_ok_under_scalar_result(const struct Closure *c) {
-    if (!c || !c->fn || c->n_captures == 0) return false;
-    if (c->is_shift_receiver || c->is_effect_payload) return false;
     /* closure-consuming-drop-capture-released-again: a body that hands a
      * capture on -- `(fn [] (rel r))` -- spent it; the glue would release it
-     * a second time after the call.  The env is kept instead (the box leaks,
-     * as for a call-once closure that returns its capture). */
-    if (c->consumes_capture) return false;
+     * a second time after the call.  The env is kept instead, or its box
+     * freed alone (emit_expr.c, let_binding_spent_env_freeable). */
+    if (c && c->consumes_capture) return false;
+    return closure_result_free_of_env(c);
+}
+
+/* Can nothing the closure returns point into its env box or a capture -- a
+ * scalar result, or one closure_result_may_view_capture clears -- with no
+ * inline C reading the env?  Then the box may go once the call is done. */
+bool closure_result_free_of_env(const struct Closure *c) {
+    if (!c || !c->fn || c->n_captures == 0) return false;
+    if (c->is_shift_receiver || c->is_effect_payload) return false;
     TypeKind rk = c->fn->return_type.kind;
     switch (rk) {
     case TY_INT: case TY_INT64: case TY_FLOAT: case TY_FLOAT64: case TY_FLOAT32:
