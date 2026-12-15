@@ -4175,6 +4175,103 @@ static Expr *sum_drop_defer(Elab *e, Binding *b, const AdtDef *ad, Span span) {
     return d;
 }
 
+/* `(defer (<Drop.drop> (.fi b)))`, the scope-exit drop of `b`'s Drop field. */
+static Expr *drop_field_defer(Elab *e, Binding *b, const AdtDef *ad, const CtorDef *ctor,
+                              uint32_t fi, const Type *ft, struct TypeClassInstance *di,
+                              Span span) {
+    Expr *var_expr = expr_new(e->arena, EX_VAR, b->type, span);
+    var_expr->as.var.binding = b;
+    Expr *gf = expr_new(e->arena, EX_GET_FIELD, *ft, span);
+    gf->as.get_field_.struct_expr = var_expr;
+    gf->as.get_field_.field_idx = fi;
+    gf->as.get_field_.adt_def = ad;
+    gf->as.get_field_.adt_ctor = ctor;
+    Expr *call = expr_new(e->arena, EX_CALL, TYPE_NIL, span);
+    call->as.call_.fn_binding = di->method_impls[0]->binding;
+    call->as.call_.n_args = 1;
+    call->as.call_.args = (Expr **)arena_alloc(e->arena, sizeof(Expr *));
+    call->as.call_.args[0] = gf;
+    Expr *d = expr_new(e->arena, EX_DEFER, TYPE_NIL, span);
+    d->as.defer_.body = call;
+    Binding **caps = (Binding **)arena_alloc(e->arena, sizeof(Binding *));
+    caps[0] = b;
+    d->as.defer_.captures = caps;
+    d->as.defer_.n_captures = 1;
+    d->as.defer_.is_drop_glue = true;
+    return d;
+}
+
+/* matched-drop-payload-of-temporary-never-dropped (a payload moved on one
+ * path only): `b`'s Drop field escapes somewhere in the `let` body, so the
+ * scope cannot drop it -- but when every escape sits in the arms of the
+ * body's tail `if` / `match`, an arm that neither hands the field on nor
+ * names the struct whole still owns it at its end.  Such an arm becomes
+ * `(do <arm> (defer <drop>))`, as elab_branch_with_scope_drop releases a
+ * Drop local another arm handed on.  An arm that escapes is walked into when
+ * it is a join of its own; anything else -- an arm that leaves, an `if`
+ * with no else, a struct named in a scrutinee -- is left to leak, as before.
+ * A drop goes only on a path that never hands the field on, so it is never
+ * a second one. */
+typedef struct {
+    Binding *b; const AdtDef *ad; const CtorDef *ctor;
+    uint32_t fi; const Type *ft; struct TypeClassInstance *di; Span span;
+    bool sum;   /* drop the whole sum local (sum_drop_defer), not field fi */
+} DropFieldArmMk;
+static bool drop_field_into_arms(Elab *e, Expr **slot, const DropFieldUseUd *u,
+                                 const DropFieldArmMk *mk, int depth) {
+    Expr *x = slot ? *slot : NULL;
+    if (!x || depth > 16) return false;
+    if (!drop_field_use_escapes(x, u)) {
+        if (x->type.kind == TY_NEVER || elab_tail_leaves(x)) return false;
+        Expr **items = (Expr **)arena_alloc(e->arena, 2 * sizeof(Expr *));
+        items[0] = x;
+        items[1] = mk->sum ? sum_drop_defer(e, mk->b, mk->ad, mk->span)
+                           : drop_field_defer(e, mk->b, mk->ad, mk->ctor, mk->fi, mk->ft,
+                                              mk->di, mk->span);
+        if (!items[1]) return false;
+        /* Before this drop the field leaked on every path, and no ^multishot
+         * program was refused for it: under a multi-resuming handler CPS
+         * strips it again rather than TUR-E0500 refusing the program. */
+        items[1]->as.defer_.resume_once_drop = true;
+        Expr *d = expr_new(e->arena, EX_DO, x->type, mk->span);
+        d->as.do_.items = items;
+        d->as.do_.n = 2;
+        *slot = d;
+        return true;
+    }
+    bool any = false;
+    switch (x->kind) {
+    case EX_IF:
+        if (!x->as.if_.else_or_null || drop_field_use_escapes(x->as.if_.cond, u))
+            return false;
+        any |= drop_field_into_arms(e, &x->as.if_.then_, u, mk, depth + 1);
+        any |= drop_field_into_arms(e, &x->as.if_.else_or_null, u, mk, depth + 1);
+        return any;
+    case EX_MATCH:
+        if (drop_field_use_escapes(x->as.match_.scrutinee, u)) return false;
+        for (uint32_t i = 0; i < x->as.match_.n_arms; i++)
+            if (drop_field_use_escapes(x->as.match_.arms[i].guard, u)) return false;
+        for (uint32_t i = 0; i < x->as.match_.n_arms; i++)
+            any |= drop_field_into_arms(e, &x->as.match_.arms[i].body, u, mk, depth + 1);
+        return any;
+    case EX_DO: {
+        uint32_t n = x->as.do_.n;
+        if (n == 0) return false;
+        const Expr *last = x->as.do_.items[n - 1];
+        if (!last || last->kind == EX_DEFER) return false;
+        for (uint32_t i = 0; i + 1 < n; i++)
+            if (drop_field_use_escapes(x->as.do_.items[i], u)) return false;
+        return drop_field_into_arms(e, &x->as.do_.items[n - 1], u, mk, depth + 1);
+    }
+    case EX_LET:
+        for (uint32_t i = 0; i < x->as.let_.n; i++)
+            if (drop_field_use_escapes(x->as.let_.bindings[i].init, u)) return false;
+        return drop_field_into_arms(e, &x->as.let_.body, u, mk, depth + 1);
+    default:
+        return false;
+    }
+}
+
 Expr *elab_drop_field_scope_drops(Elab *e, LetBinding *binds, uint32_t n_binds,
                                   const bool *moved_during_init, Expr *body,
                                   Span span) {
@@ -4193,7 +4290,16 @@ Expr *elab_drop_field_scope_drops(Elab *e, LetBinding *binds, uint32_t n_binds,
             bool esc = drop_field_use_escapes(body, &u);
             for (uint32_t j = 0; j < n_binds && !esc; j++)
                 if (j != k) esc = drop_field_use_escapes(binds[j].init, &u);
-            if (esc) continue;
+            if (esc) {
+                bool sib = false;
+                for (uint32_t j = 0; j < n_binds && !sib; j++)
+                    if (j != k && drop_field_use_escapes(binds[j].init, &u)) sib = true;
+                if (!sib) {
+                    DropFieldArmMk mk = { b, sd, NULL, UINT32_MAX, NULL, NULL, span, true };
+                    (void)drop_field_into_arms(e, &body, &u, &mk, 0);
+                }
+                continue;
+            }
             Expr *d = sum_drop_defer(e, b, sd, span);
             if (d) drops[n_drops++] = d;
             continue;
@@ -4213,31 +4319,16 @@ Expr *elab_drop_field_scope_drops(Elab *e, LetBinding *binds, uint32_t n_binds,
             struct TypeClassInstance *di = ft ? elab_sole_owner_drop_inst(e, ft) : NULL;
             if (!di) continue;
             DropFieldUseUd u = { b, fi, e };
-            if (drop_field_use_escapes(body, &u)) continue;
             bool sib = false;
             for (uint32_t j = 0; j < n_binds && !sib; j++)
                 if (j != k && drop_field_use_escapes(binds[j].init, &u)) sib = true;
             if (sib) continue;
-            Expr *var_expr = expr_new(e->arena, EX_VAR, b->type, span);
-            var_expr->as.var.binding = b;
-            Expr *gf = expr_new(e->arena, EX_GET_FIELD, *ft, span);
-            gf->as.get_field_.struct_expr = var_expr;
-            gf->as.get_field_.field_idx = fi;
-            gf->as.get_field_.adt_def = ad;
-            gf->as.get_field_.adt_ctor = ctor;
-            Expr *call = expr_new(e->arena, EX_CALL, TYPE_NIL, span);
-            call->as.call_.fn_binding = di->method_impls[0]->binding;
-            call->as.call_.n_args = 1;
-            call->as.call_.args = (Expr **)arena_alloc(e->arena, sizeof(Expr *));
-            call->as.call_.args[0] = gf;
-            Expr *d = expr_new(e->arena, EX_DEFER, TYPE_NIL, span);
-            d->as.defer_.body = call;
-            Binding **caps = (Binding **)arena_alloc(e->arena, sizeof(Binding *));
-            caps[0] = b;
-            d->as.defer_.captures = caps;
-            d->as.defer_.n_captures = 1;
-            d->as.defer_.is_drop_glue = true;
-            drops[n_drops++] = d;
+            if (drop_field_use_escapes(body, &u)) {
+                DropFieldArmMk mk = { b, ad, ctor, fi, ft, di, span, false };
+                (void)drop_field_into_arms(e, &body, &u, &mk, 0);
+                continue;
+            }
+            drops[n_drops++] = drop_field_defer(e, b, ad, ctor, fi, ft, di, span);
         }
     }
     if (n_drops == 0) return body;

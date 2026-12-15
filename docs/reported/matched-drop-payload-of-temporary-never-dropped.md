@@ -1,12 +1,13 @@
 # A Drop-instance payload matched out of a temporary `Option` is never dropped
 
-> Status: narrowed again 2026-12-11. The filed repro is fixed: a match
+> Status: narrowed again 2026-12-15. The filed repro is fixed: a match
 > binder that takes a Drop payload out of a scrutinee temporary drops it, and
 > a struct or sum `let` local that only lends its payload drops it at scope
-> exit (below). Open: the shapes those rules decline -- a payload moved on
-> one path only, a local captured by a lambda, a nested aggregate (a struct
-> field that is a sum holding a Drop value, `(Option Box1)`), and a `^mut`
-> local's `set!`.
+> exit (below). Since 2026-12-15 a payload moved on one arm of the body's
+> tail `if` / `match` is dropped on the other arms. Open: a local captured by
+> a lambda, a nested aggregate (a struct field that is a sum holding a Drop
+> value, `(Option Box1)`), a `^mut` local's `set!`, and a payload moved on
+> one path the arm rule declines (below).
 
 **Severity: low-medium (a Drop instance that never runs, once per match).**
 Filed 2026-11-30; found while checking
@@ -83,8 +84,34 @@ moved out on one `if` arm only.
 
 Fixture `drop-payload-of-sum-dropped`, both engines and a performing
 function.  Anything else that touches the binder or local -- moved into a
-call, returned, captured, moved on one `if` arm -- keeps the old leak, never
-a second Drop.
+call, returned, captured -- keeps the old leak, never a second Drop (a move
+on one arm only: below).
+
+### A payload moved on one path only (2026-12-15)
+
+`drop_field_into_arms` (`src/compiler/elab_forms.c`, from
+`elab_drop_field_scope_drops`): when a struct local's Drop field, or a sum
+local's payload, escapes only inside the arms of the `let` body's tail `if`
+(with an else) or `match` -- possibly the last item of a `do` or the body of
+an inner `let`, recursively -- each arm that neither hands it on nor names
+the local whole becomes `(do <arm> (defer <drop>))`. An arm that escapes is
+walked into when it is a join of its own, and left alone otherwise; an arm
+that leaves (`return`, a TY_NEVER arm) is left alone. The drop goes only on
+a path that never moved the payload, so it cannot be a second one.
+
+The arm drop is a `resume_once_drop`: in a program that can resume a
+continuation twice, the CPS pass strips it (`cps_strip_resume_once_drops`),
+and the interpreter skips it once a multi-shot resume has run
+(`TuriEnv.multishot_resumed`, checked where a defer fires). There it leaks
+as before, and TUR-E0500 does not refuse the program for it.
+
+Fixtures `drop-payload-moved-on-one-arm-dropped-on-other` (struct field and
+sum payload; nested joins, a `match`, a `return` arm, a performing function)
+and `-multishot`.
+
+Still declined: an escape before the join or in its condition or
+scrutinee, an `if` with no else, a sibling binding that moves the payload,
+and a join that is not the body's tail (`(+ (if ...) 1)`).
 
 ## Why it matters next door
 
