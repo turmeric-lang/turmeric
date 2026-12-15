@@ -2419,12 +2419,30 @@ static void ms2b_walk(const Expr *x, Ms2bState *st) {
         return;
     case EX_IF: {
         ms2b_walk(x->as.if_.cond, st);
+        /* A branch's `set!` freshens its target on that path only, so what
+         * the branches add to post[] is rolled back at the join (a branch's
+         * `let` locals are scoped to it anyway). */
+        int n_post0 = st->n_post;
         bool before = st->performed;
         ms2b_walk(x->as.if_.then_, st);
+        st->n_post = n_post0;
         bool after_then = st->performed;
         st->performed = before;
         ms2b_walk(x->as.if_.else_or_null, st);
+        st->n_post = n_post0;
         st->performed = st->performed || after_then;
+        return;
+    }
+    /* A `set!` after the perform gives its target a value each run makes for
+     * itself, as a `let` after it does -- what the target held before the
+     * perform is no longer what its scope exit drops. */
+    case EX_SET: {
+        ms2b_walk(x->as.set_.value, st);
+        Binding *tb = x->as.set_.target;
+        if (st->performed && tb && !tb->is_global) {
+            if (st->n_post < 64) st->post[st->n_post++] = tb;
+            else st->post_full = true;
+        }
         return;
     }
     case EX_CALL: {

@@ -4369,6 +4369,84 @@ static bool drop_field_into_arms(Elab *e, Expr **slot, const DropFieldUseUd *u,
     }
 }
 
+/* matched-drop-payload-of-temporary-never-dropped (`set!`): store `set` (an
+ * EX_SET) only after `drop` -- the drop-glue `(defer ...)` releasing the
+ * value it overwrites -- and only after the new value is computed: it may
+ * perform, or read the old value through a borrow.
+ *   (let [__setv value] (do (do nil (defer <drop>)) (set! b __setv)))
+ * The defer trails its own `do` (the `nil` is the value a CPS-threaded block
+ * needs), so it fires as that block ends, i.e. at once.
+ * It is a resume_once_drop: a continuation resumed twice would run it twice
+ * on a value the runs share, so CPS strips it from a program that may, the
+ * interpreter skips it after a multi-shot resume, and TUR-E0500 does not
+ * count it -- the old value leaks there, as every overwrite did before. */
+Expr *elab_set_drop_old_first(Elab *e, Expr *set, Expr *drop) {
+    if (!set || set->kind != EX_SET || !drop || drop->kind != EX_DEFER) return set;
+    drop->as.defer_.resume_once_drop = true;
+    Expr **one = (Expr **)arena_alloc(e->arena, 2 * sizeof(Expr *));
+    one[0] = expr_new(e->arena, EX_NIL_LIT, TYPE_NIL, set->span);
+    one[1] = drop;
+    Expr *dd = expr_new(e->arena, EX_DO, TYPE_NIL, set->span);
+    dd->as.do_.items = one;
+    dd->as.do_.n = 2;
+    drop = dd;
+    Expr *value = set->as.set_.value;
+    LetBinding *lb = (LetBinding *)arena_alloc(e->arena, sizeof(LetBinding));
+    memset(lb, 0, sizeof(*lb));
+    char nm[48];
+    snprintf(nm, sizeof nm, "__setv_%u", elab_fresh_id(e));
+    const Symbol *sym = symtab_intern(e->st, strslice(nm, (uint32_t)strlen(nm)));
+    Binding *tb = binding_new(e, sym, value->type, false, false, value->span);
+    lb->binding = tb;
+    lb->init = value;
+    Expr *st = expr_new(e->arena, EX_SET, TYPE_NIL, set->span);
+    st->as.set_ = set->as.set_;
+    Expr *tv = expr_new(e->arena, EX_VAR, value->type, value->span);
+    tv->as.var.binding = tb;
+    st->as.set_.value = tv;
+    Expr **items = (Expr **)arena_alloc(e->arena, 2 * sizeof(Expr *));
+    items[0] = drop;
+    items[1] = st;
+    Expr *d = expr_new(e->arena, EX_DO, TYPE_NIL, set->span);
+    d->as.do_.items = items;
+    d->as.do_.n = 2;
+    Expr *let = expr_new(e->arena, EX_LET, TYPE_NIL, set->span);
+    let->as.let_.bindings = lb;
+    let->as.let_.n = 1;
+    let->as.let_.body = d;
+    return let;
+}
+
+/* A struct or sum local whose scope exit drops what it owns -- its Drop
+ * fields, or the Drop payload of the sum it is -- with no escape anywhere in
+ * its body owns, at every `set!` of it in that body, the whole old value.
+ * That `set!` used to overwrite it without a drop; it now releases the part
+ * `mk` names first (elab_set_drop_old_first).  A lambda that set!s the local
+ * captures it, which is an escape, so no `set!` here is inside one. */
+typedef struct {
+    Elab *e; Binding *b; int kind;   /* 0: sum local, 1: sum field, 2: Drop field */
+    const AdtDef *ad; const CtorDef *ctor; uint32_t fi; const Type *ft;
+    struct TypeClassInstance *di; Span span;
+} SetDropOldUd;
+static bool set_drop_old_visit(const Expr *cx, void *ud) {
+    SetDropOldUd *u = (SetDropOldUd *)ud;
+    Expr *x = (Expr *)cx;
+    if (!x || x->kind == EX_FN || x->kind == EX_FN_DEF || x->kind == EX_CLOSURE)
+        return false;
+    if (x->kind != EX_SET || x->as.set_.target != u->b)
+        return cps_visit_children(x, set_drop_old_visit, ud);
+    (void)set_drop_old_visit(x->as.set_.value, ud);
+    Expr *d = u->kind == 0 ? sum_drop_defer(u->e, u->b, u->ad, u->span)
+            : u->kind == 1 ? sum_drop_defer_at(u->e, u->b, u->ctor->fields[u->fi].name,
+                                               u->ft, u->ad, u->span)
+                           : drop_field_defer(u->e, u->b, u->ad, u->ctor, u->fi, u->ft,
+                                              u->di, u->span);
+    if (!d || d->kind != EX_DEFER) return false;
+    Expr *w = elab_set_drop_old_first(u->e, x, d);
+    if (w != x) *x = *w;
+    return false;
+}
+
 Expr *elab_drop_field_scope_drops(Elab *e, LetBinding *binds, uint32_t n_binds,
                                   const bool *moved_during_init, Expr *body,
                                   Span span) {
@@ -4398,7 +4476,13 @@ Expr *elab_drop_field_scope_drops(Elab *e, LetBinding *binds, uint32_t n_binds,
                 continue;
             }
             Expr *d = sum_drop_defer(e, b, sd, span);
-            if (d) drops[n_drops++] = d;
+            if (d) {
+                drops[n_drops++] = d;
+                if (b->is_mut) {
+                    SetDropOldUd su = { e, b, 0, sd, NULL, 0, NULL, NULL, span };
+                    (void)set_drop_old_visit(body, &su);
+                }
+            }
             continue;
         }
         if (b->type.kind != TY_ADT) continue;
@@ -4431,7 +4515,14 @@ Expr *elab_drop_field_scope_drops(Elab *e, LetBinding *binds, uint32_t n_binds,
             }
             Expr *d = fsd ? sum_drop_defer_at(e, b, ctor->fields[fi].name, ft, fsd, span)
                           : drop_field_defer(e, b, ad, ctor, fi, ft, di, span);
-            if (d) drops[n_drops++] = d;
+            if (d) {
+                drops[n_drops++] = d;
+                if (b->is_mut) {
+                    SetDropOldUd su = { e, b, fsd ? 1 : 2, fsd ? fsd : ad, ctor, fi, ft,
+                                        di, span };
+                    (void)set_drop_old_visit(body, &su);
+                }
+            }
         }
     }
     if (n_drops == 0) return body;
@@ -10646,6 +10737,7 @@ Expr *elab_set(Elab *e, const Form *call) {
      * ^linear: the old value must be consumed by now -- before the `set!`,
      * or by the value expression itself -- or it is being overwritten with
      * no consumer, which is the TUR-E0100 a scope exit would report. */
+    bool drop_old = false;
     if (b->is_linear && !b->is_global && b->type.kind != TY_REF) {
         /* (A `ref<T>` is only INFERRED linear and is auto-dropped at scope
          * exit, so it keeps its old rule: `(set! a b)` is a plain store.) */
@@ -10671,11 +10763,25 @@ Expr *elab_set(Elab *e, const Form *call) {
          * overwritten without a drop.) */
         b->is_moved = false;
         b->usage_state = USAGE_UNUSED;
+    } else if (b->scope_drop_inst && !b->is_global && !moved_before_set &&
+               usage_before_set == b->usage_state && !b->is_moved) {
+        drop_old = true;
     }
 
     Expr *out = expr_new(e->arena, EX_SET, TYPE_NIL, call->span);
     out->as.set_.target = b;
     out->as.set_.value = value;
+    /* matched-drop-payload-of-temporary-never-dropped: a Drop-owning `^mut`
+     * local whose old value the new value's expression did not hand on still
+     * owns that old value -- a `set!` after a move is refused (TUR-E0150 /
+     * TUR-E0005), so here it is live.  The store used to overwrite it with no
+     * drop, and the scope exit released only the last value.  So the new
+     * value is computed first (it may perform, or read the old value through
+     * a borrow), then the old one is dropped, then the store runs:
+     *   (let [__setv value] (do (<Drop.drop> b) (set! b __setv))) */
+    if (drop_old)
+        out = elab_set_drop_old_first(
+            e, out, elab_drop_glue_defer(e, b, b->scope_drop_inst, call->span));
     /* rc-count-kept-by-fresh-arg-and-global-set: a `^mut` rc global holds a
      * count of its own (elab_def clones a shared-view initializer), so its
      * `set!` releases what it overwrites -- decided after Pass 2, once the

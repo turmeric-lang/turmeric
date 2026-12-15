@@ -2774,6 +2774,7 @@ void elab_match_drop_owned_binders(Elab *e, const Expr *scrutinee,
 Expr *elab_drop_field_scope_drops(Elab *e, LetBinding *binds, uint32_t n_binds,
                                   const bool *moved_during_init, Expr *body,
                                   Span span);
+Expr *elab_set_drop_old_first(Elab *e, Expr *set, Expr *drop);
 Expr *elab_drop_glue_defer(Elab *e, Binding *b, struct TypeClassInstance *di,
                            Span span);
 Form *splice_internal_defines(Elab *e, Form **items, uint32_t n, Span span);
