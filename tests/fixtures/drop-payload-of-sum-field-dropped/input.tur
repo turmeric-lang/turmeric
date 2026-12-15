@@ -1,0 +1,61 @@
+;; matched-drop-payload-of-temporary-never-dropped, the nested-aggregate
+;; shape: a struct local whose field is a sum holding a Drop value --
+;; `(Option Res)`, or a user sum with two Drop payloads -- kept the payload
+;; alive on both engines.  The field is now dropped through a match on it at
+;; scope exit, when the body only reads other fields, lends the payload
+;; (`^borrow`, or a match whose binders are only lent), or moves it on one
+;; arm of the tail join.  `live` must stay 0 after every call.
+(defn ctr [op : int] : int
+  ```c
+  static int64_t a = 0, f = 0;
+  if (op == 0) return ++a;
+  if (op == 1) return ++f;
+  if (op == 2) return a;
+  return f;
+  ```)
+(defopaque ^affine Res :int)
+(defn mk [k : int] : Res (ctr 0) (:: k Res))
+(defn rel [w : Res] : void (ctr 1) (:: w int) nil)
+(definstance Drop [Res] (drop [x] : void (rel x)))
+(defn peek [^borrow w : Res] : int (:: w int))
+(defstruct Box1 [r : Res n : int])
+(defeffect Tick [] : int)
+(defn live [] : int (- (ctr 2) (ctr 3)))
+(defstruct Box2 [o : (Option Res) n : int])
+(defdata Two (Both Res Res) (One Res) (Zero))
+(defstruct Box3 [r : Res t : Two])
+
+;; Nothing in the field.
+(defn none-field [] : int (let [b (Box2 (None) 1)] (.n b)))
+
+;; The payload lent by a match on the field.
+(defn lent-field [] : int
+  (let [b (Box2 (Some (mk 4)) 1)]
+    (match (.o b) (Some r) (peek r) (None) 0)))
+
+;; The payload moved out on one arm only.
+(defn moved-on-one-arm [c : bool] : int
+  (let [b (Box2 (Some (mk 4)) 1)]
+    (if c (match (.o b) (Some r) (do (rel r) 1) (None) 0) (.n b))))
+
+;; A Drop field beside a sum field with zero, one or two Drop payloads.
+(defn two-payloads [k : int] : int
+  (let [b (Box3 (mk 1) (if (= k 0) (Both (mk 2) (mk 3)) (if (= k 1) (One (mk 2)) (Zero))))]
+    (peek (.r b))))
+
+;; In a performing function, live across the perform.
+(defn across-perform [] : int
+  (let [b (Box2 (Some (mk 4)) 1)
+        x (perform (Tick))]
+    (+ x (.n b))))
+
+(defn main [] : int
+  (println (none-field)) (println (live))
+  (println (lent-field)) (println (live))
+  (println (moved-on-one-arm true)) (println (live))
+  (println (moved-on-one-arm false)) (println (live))
+  (println (two-payloads 0)) (println (live))
+  (println (two-payloads 1)) (println (live))
+  (println (two-payloads 2)) (println (live))
+  (println (handle (across-perform) (Tick [] k) (resume k 7))) (println (live))
+  0)

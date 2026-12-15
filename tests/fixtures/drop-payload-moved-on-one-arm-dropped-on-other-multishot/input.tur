@@ -3,7 +3,9 @@
 ;; program that resumes once.  The compiled program's CPS pass strips it and
 ;; the interpreter skips it once a multi-shot resume has run: the field leaks
 ;; (live 1), as it did before the arm drop existed, and is never released
-;; twice -- and TUR-E0500 does not refuse the program.
+;; twice -- and TUR-E0500 does not refuse the program.  The same holds for a
+;; struct's sum-typed field (drop-payload-of-sum-field-dropped), whose drop is
+;; a match the interpreter's multi-shot path must accept in a defer.
 (defn ctr [op : int] : int
   ```c
   static int64_t a = 0, f = 0;
@@ -22,11 +24,19 @@
 (defn field-perform [c : bool] : int
   (let [b (Box1 (mk 3) 1)]
     (if c (do (rel (.r b)) 1) (let [k (perform (Tick))] (+ k (.n b))))))
+(defstruct Box2 [o : (Option Res) n : int])
+(defn sum-field-perform [c : bool] : int
+  (let [b (Box2 (Some (mk 4)) 1)]
+    (if c (match (.o b) (Some r) (do (rel r) 1) (None) 0)
+        (let [k (perform (Tick))] (+ k (.n b))))))
 (defn main [] : int
   (println (handle (field-perform false) (Tick [] ^multishot k)
              (+ (resume k 7) (resume k 8))))
   (println (live))
   (println (handle (field-perform true) (Tick [] ^multishot k)
+             (+ (resume k 7) (resume k 8))))
+  (println (live))
+  (println (handle (sum-field-perform false) (Tick [] ^multishot k)
              (+ (resume k 7) (resume k 8))))
   (println (live))
   0)

@@ -3895,7 +3895,15 @@ static bool drop_field_use_escapes(const Expr *x, const DropFieldUseUd *u) {
          * owns the payload at its scope exit. */
         const Expr *sc = x->as.match_.scrutinee;
         while (sc && sc->kind == EX_ASCRIBE) sc = sc->as.ascribe_.inner;
-        if (!(u->e && sc && sc->kind == EX_VAR && sc->as.var.binding == u->b))
+        /* So does a match on the struct local's sum-typed field itself,
+         * `(match (.o b) (Some r) (peek r) ...)`. */
+        bool own_field = u->fi != UINT32_MAX && sc && sc->kind == EX_GET_FIELD &&
+                         sc->as.get_field_.field_idx == u->fi &&
+                         sc->as.get_field_.struct_expr &&
+                         sc->as.get_field_.struct_expr->kind == EX_VAR &&
+                         sc->as.get_field_.struct_expr->as.var.binding == u->b;
+        if (!(u->e && sc && (own_field ||
+                             (sc->kind == EX_VAR && sc->as.var.binding == u->b))))
             return cps_visit_children(x, drop_field_use_visit, (void *)u);
         for (uint32_t ai = 0; ai < x->as.match_.n_arms; ai++) {
             const MatchArm *a = &x->as.match_.arms[ai];
@@ -4108,13 +4116,26 @@ static bool sum_may_hold_drop(Elab *e, const Type *t, const AdtDef *ad) {
     return false;
 }
 
-static Expr *sum_drop_defer(Elab *e, Binding *b, const AdtDef *ad, Span span) {
-    if (!sum_may_hold_drop(e, &b->type, ad)) return NULL;
+/* `(defer (match <scrut> (C __sd ...) (<Drop.drop> __sd) ...))`: the scope
+ * drop of a sum's Drop payload.  `scrut` is the local `b` itself, or, with
+ * `field` set, `(.field b)` -- a struct local's field of sum type `t`. */
+static Expr *sum_drop_defer_at(Elab *e, Binding *b, const char *field, const Type *t,
+                               const AdtDef *ad, Span span) {
+    if (!sum_may_hold_drop(e, t, ad)) return NULL;
     if (!b->name || scope_lookup(e->scope, b->name) != b) return NULL;
     Form **items = (Form **)arena_alloc(e->arena, (2 + 2 * ad->n_ctors) * sizeof(Form *));
     uint32_t n = 0;
     items[n++] = form_sym(e->arena, span, e->sym_match);
-    items[n++] = form_sym(e->arena, span, b->name);
+    if (field) {
+        char acc[128];
+        if (snprintf(acc, sizeof acc, ".%s", field) >= (int)sizeof acc) return NULL;
+        Form **get = (Form **)arena_alloc(e->arena, 2 * sizeof(Form *));
+        get[0] = form_sym(e->arena, span, intern_cstr(e->st, acc));
+        get[1] = form_sym(e->arena, span, b->name);
+        items[n++] = form_list(e->arena, span, get, 2);
+    } else {
+        items[n++] = form_sym(e->arena, span, b->name);
+    }
     for (uint32_t ci = 0; ci < ad->n_ctors; ci++) {
         const CtorDef *c = ad->ctors[ci];
         if (!c || !c->name) return NULL;
@@ -4175,6 +4196,10 @@ static Expr *sum_drop_defer(Elab *e, Binding *b, const AdtDef *ad, Span span) {
     return d;
 }
 
+static Expr *sum_drop_defer(Elab *e, Binding *b, const AdtDef *ad, Span span) {
+    return sum_drop_defer_at(e, b, NULL, &b->type, ad, span);
+}
+
 /* `(defer (<Drop.drop> (.fi b)))`, the scope-exit drop of `b`'s Drop field. */
 static Expr *drop_field_defer(Elab *e, Binding *b, const AdtDef *ad, const CtorDef *ctor,
                               uint32_t fi, const Type *ft, struct TypeClassInstance *di,
@@ -4225,7 +4250,10 @@ static bool drop_field_into_arms(Elab *e, Expr **slot, const DropFieldUseUd *u,
         if (x->type.kind == TY_NEVER || elab_tail_leaves(x)) return false;
         Expr **items = (Expr **)arena_alloc(e->arena, 2 * sizeof(Expr *));
         items[0] = x;
-        items[1] = mk->sum ? sum_drop_defer(e, mk->b, mk->ad, mk->span)
+        items[1] = mk->sum ? (mk->fi == UINT32_MAX
+                                  ? sum_drop_defer(e, mk->b, mk->ad, mk->span)
+                                  : sum_drop_defer_at(e, mk->b, mk->ctor->fields[mk->fi].name,
+                                                      mk->ft, mk->ad, mk->span))
                            : drop_field_defer(e, mk->b, mk->ad, mk->ctor, mk->fi, mk->ft,
                                               mk->di, mk->span);
         if (!items[1]) return false;
@@ -4317,18 +4345,24 @@ Expr *elab_drop_field_scope_drops(Elab *e, LetBinding *binds, uint32_t n_binds,
         for (uint32_t fi = 0; fi < ctor->n_fields && n_drops < 32; fi++) {
             const Type *ft = ctor->fields[fi].full_type;
             struct TypeClassInstance *di = ft ? elab_sole_owner_drop_inst(e, ft) : NULL;
-            if (!di) continue;
+            /* A field that is a sum holding a Drop payload, `(Option Res)`:
+             * dropped through a match on the field, as a sum local is. */
+            const AdtDef *fsd = (!di && ft && ctor->fields[fi].name) ? sum_drop_def(ft) : NULL;
+            if (fsd && !sum_may_hold_drop(e, ft, fsd)) fsd = NULL;
+            if (!di && !fsd) continue;
             DropFieldUseUd u = { b, fi, e };
             bool sib = false;
             for (uint32_t j = 0; j < n_binds && !sib; j++)
                 if (j != k && drop_field_use_escapes(binds[j].init, &u)) sib = true;
             if (sib) continue;
             if (drop_field_use_escapes(body, &u)) {
-                DropFieldArmMk mk = { b, ad, ctor, fi, ft, di, span, false };
+                DropFieldArmMk mk = { b, fsd ? fsd : ad, ctor, fi, ft, di, span, fsd != NULL };
                 (void)drop_field_into_arms(e, &body, &u, &mk, 0);
                 continue;
             }
-            drops[n_drops++] = drop_field_defer(e, b, ad, ctor, fi, ft, di, span);
+            Expr *d = fsd ? sum_drop_defer_at(e, b, ctor->fields[fi].name, ft, fsd, span)
+                          : drop_field_defer(e, b, ad, ctor, fi, ft, di, span);
+            if (d) drops[n_drops++] = d;
         }
     }
     if (n_drops == 0) return body;

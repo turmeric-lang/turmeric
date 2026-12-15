@@ -4,10 +4,11 @@
 > binder that takes a Drop payload out of a scrutinee temporary drops it, and
 > a struct or sum `let` local that only lends its payload drops it at scope
 > exit (below). Since 2026-12-15 a payload moved on one arm of the body's
-> tail `if` / `match` is dropped on the other arms. Open: a local captured by
-> a lambda, a nested aggregate (a struct field that is a sum holding a Drop
-> value, `(Option Box1)`), a `^mut` local's `set!`, and a payload moved on
-> one path the arm rule declines (below).
+> tail `if` / `match` is dropped on the other arms, and a struct field that
+> is a sum holding a Drop value is dropped too. Open: a local captured by a
+> lambda, a sum holding an aggregate with a Drop field (`(Option Box1)`), a
+> `^mut` local's `set!`, and a payload moved on one path the arm rule
+> declines (below).
 
 **Severity: low-medium (a Drop instance that never runs, once per match).**
 Filed 2026-11-30; found while checking
@@ -112,6 +113,20 @@ and `-multishot`.
 Still declined: an escape before the join or in its condition or
 scrutinee, an `if` with no else, a sibling binding that moves the payload,
 and a join that is not the body's tail (`(+ (if ...) 1)`).
+
+### A struct field that is a sum (2026-12-15)
+
+`(defstruct Box2 [o : (Option Res) n : int])`: the field's type has no Drop
+instance, so the field loop skipped it. It now drops such a field the way a
+sum local is dropped -- `sum_drop_defer_at` builds the same match with
+`(.o b)` as its scrutinee -- under the same guards, the arm placement above
+included. A match on the field whose Drop binders are only lent counts as a
+read (`drop_field_use_escapes`), as a match on a sum local does. The
+interpreter's multi-shot path accepts a defer whose body is such a match
+(`ws_defer_body_ok`), so a `^multishot` handle around one stays on the work
+stack. Fixture `drop-payload-of-sum-field-dropped` (no payload, a lent
+payload, one moved on one arm, two Drop payloads beside a Drop field, live
+across a perform), and a case in the `-multishot` twin.
 
 ## Why it matters next door
 

@@ -10596,6 +10596,15 @@ static bool ws_defer_body_ok(TuriEnv *env, EvalFrame *frame, const Expr *e, int 
         for (uint32_t i = 0; i < e->as.builtin.n; i++)
             if (!ws_defer_body_ok(env, frame, e->as.builtin.args[i], depth)) return false;
         return true;
+    /* The scope drop of a sum's Drop payload is a match whose arms call the
+     * payload's Drop method (sum_drop_defer, elab_forms.c). */
+    case EX_MATCH:
+        if (ws_has_perform(e->as.match_.scrutinee)) return false;
+        for (uint32_t i = 0; i < e->as.match_.n_arms; i++)
+            if (ws_has_perform(e->as.match_.arms[i].guard) ||
+                !ws_defer_body_ok(env, frame, e->as.match_.arms[i].body, depth))
+                return false;
+        return true;
     case EX_CALL: {
         for (uint32_t i = 0; i < e->as.call_.n_args; i++)
             if (ws_has_perform(e->as.call_.args[i])) return false;
