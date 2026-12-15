@@ -1,0 +1,26 @@
+;; rc-drop-in-later-let-init-released-once: an explicit `(rc/drop r)` inside a
+;; LATER init of the same `let` vector disposes `r`, so the let's scope-exit
+;; auto-drop must not release it again.  Before the fix only the let BODY was
+;; searched for the disposal (is_binding_consumed), so this shape released `r`
+;; twice -- a use-after-free in rc_strong_decrement.  owned-containers' let
+;; merge builds it from a statement between two nested lets (`__ov_stmt_N`),
+;; which is how cloneable-owning-in-scope-not-captured hit it.
+
+(defn flat [] : int
+  (let [r    (rc/of 99)
+        base (rc/strong-count r)
+        z    (do (rc/drop r) 0)
+        k    (+ base z 1)]
+    (+ k 1)))
+
+(defn nested [] : int
+  (let [r (rc/of 7)]
+    (let [base (rc/strong-count r)]
+      (rc/drop r)
+      (let [k (+ base 10)]
+        (+ k 1)))))
+
+(defn main [] : int
+  (println (flat))
+  (println (nested))
+  0)

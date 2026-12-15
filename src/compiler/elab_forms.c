@@ -6360,6 +6360,19 @@ Expr *elab_let(Elab *e, const Form *call) {
             }
             free(moved_snapshot);
         }
+        /* rc-drop-in-later-init-double-released: an explicit disposal of a
+         * preceding binding -- `(rc/drop r)`, `(ref/from-rc r)`, `(drop! r)`
+         * -- inside this init does not set is_moved, and the scope-exit
+         * auto-drops look for it only in the BODY (is_binding_consumed), so
+         * `(let [r (rc/of 1) z (do (rc/drop r) 0)] ...)` released `r` twice.
+         * owned-containers' let merge produces exactly that shape from a
+         * statement between two nested lets (`__ov_stmt_N`). */
+        if (init) {
+            for (uint32_t j = 0; j < n_binds; j++)
+                if (!binding_moved_during_init[j] &&
+                    is_binding_consumed(init, binds[j].binding))
+                    binding_moved_during_init[j] = true;
+        }
 
         if (!init) { rc = -1; break; }
 
