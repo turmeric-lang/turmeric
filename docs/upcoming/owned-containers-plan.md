@@ -711,6 +711,34 @@ the flag forced on (a user experiments file enabling it for every fixture):
   ([owned-unwrap-or-rewrite-applies-to-any-option](../archive/owned-unwrap-or-rewrite-applies-to-any-option.md),
   fixed before the merge by `d67edfe3`; the four pass on `main`).
   No other ASan error. The whole suite was not re-run forced on.
+- **Whole suite and leak gate forced on (2026-12-15).** Suite: 5027
+  passed, 194 failed. 31 are refusals, all genuine and each recorded above
+  (TUR-E0719/E0720, and E0005 on a pushed or set local, `vec-of-tvec-eq`
+  included). `cli-run-program-args` prints the flag's warning. The other
+  162 are every `expected.c` snapshot, with identical stdout: the P5
+  nested-`let` merge folds the block `vec-of` expands to in the stdlib's
+  `schema/alt`, which is in every program, so every later temp number shifts
+  by one. That is churn for graduation's snapshot regen, not a behaviour
+  change. The JIT slice forced on has the same 31 refusals and nothing
+  else. Leak gate (823 fixtures): no ASan error. Besides the refused
+  builds, `carrier-sum-tail-moved-out` runs clean under its flag-off
+  `known-leak`, as before, and two flag-off fixtures leak a node whose Vec
+  is freed by hand or shared
+  ([sum-with-container-arm-node-never-freed](../reported/sum-with-container-arm-node-never-freed.md),
+  2026-12-15 status). Fixed by the run:
+  `cloneable-owning-in-scope-not-captured` released an `rc` twice, because
+  the merge turns `(rc/drop r)` into a later init and the auto-drop searched
+  only the body (`b9dd2a7b`, fixture `rc-drop-in-later-let-init-released-once`).
+  Also fixed: a carrier sum built over its `let`'s own fresh Vec local, `(let [v
+  (vec-of 1) d (Drag v 4)] ...)`, dropped neither (`ov_csum_fresh_over_locals`,
+  fixture `owned-csum-over-let-local`).
+- **`tests/run.sh` ignores a user experiments file.** It sets
+  `XDG_CONFIG_HOME` to an empty temporary directory (UC-3), so
+  `XDG_CONFIG_HOME=<dir with the flag> TUR_FORCE=1 bash tests/run.sh` runs
+  with the flag **off** and reports 0 failed. A forced-on run needs a copy
+  of the script with that `export` pointed at the experiments directory.
+  `tests/run-jit.sh` and the leak-check script keep the caller's
+  `XDG_CONFIG_HOME`.
 - **Found by P6's probes:** an annotated fn-typed global initialised from a
   `let` that yields a capturing lambda segfaults at its first call, with or
   without the flag

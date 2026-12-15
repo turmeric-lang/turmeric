@@ -126,3 +126,39 @@ Vecs, which nothing owns flag-off.
 Still open, under `--enable=owned-containers` only (the flag keeps these sums
 on the carrier, which its analysis frees): a node handed to a function that
 keeps it, or matched under a self-recursive tail call.
+
+## Status (2026-12-15)
+
+A forced-on leak gate (every `requires.leak-check` fixture with the flag
+on) found two more flag-on cases. One is fixed, one is open.
+
+**Fixed: a node built over an earlier local of its own `let`.** `(let [v
+(vec-of 1 2 3) d (Drag v 4)] (weight d))` dropped neither `d` nor `v`: only a
+constructor over *fresh* containers made a carrier sum fresh
+(`ov_csum_fresh`), and a container local moved into it is not fresh. It now
+is when the local is bound fresh, not `^mut`, named there once and only lent
+elsewhere (`ov_csum_fresh_over_locals`, `src/compiler/elab_owned.c`), as
+`(Some v)` already was (`ov_optc_fresh_over_locals`). `d`'s scope drop frees
+the node and the Vec. Fixture `owned-csum-over-let-local` (leak-checked,
+flag on) leaked 59,280 B in 2,203 allocations before; it is clean now.
+
+**Open: a node whose containers someone else owns.** Under the flag a
+carrier-sum node is modelled as owning its containers, so its only drop
+frees both, and there is no node-only free. When the container is freed by
+hand or shared between nodes, the node therefore leaks, which is the safe
+direction:
+
+- `sum-with-container-arm-byvalue`: `(let [v (vec-of 1 2 3) d (Drag v 4)]
+  (println (weight d)) (vec-free v))` -- `v`'s walk sees the hand free, so
+  `d` is not fresh: 24 B, the `Drag` node.
+- `sum-with-container-arm-recursive-byvalue`: `mk` builds every `Cons` over
+  the one Vec parameter and `run` frees it by hand: 14,328 B in 597
+  allocations, the spine. A deep drop would free the shared Vec once per
+  node.
+
+Both fixtures are flag-off programs (their own comments say nothing owns the
+Vec there), and both pass flag off. Fix directions: a shallow node free when
+the walk shows the containers are owned elsewhere, or a refusal under the flag
+of a borrowed container stored into a node that is then dropped. The second
+matches how the flag already treats a container pushed into two owners
+(`vec-of-tvec-eq`).

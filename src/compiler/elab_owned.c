@@ -1029,6 +1029,8 @@ static bool ov_dsum_fresh_over_locals(const LetBinding *binds, uint32_t n_binds,
                                       const Expr *body);
 static bool ov_optc_fresh_over_locals(const LetBinding *binds, uint32_t n_binds, uint32_t k,
                                       const Expr *body);
+static bool ov_csum_fresh_over_locals(const LetBinding *binds, uint32_t n_binds, uint32_t k,
+                                      const Expr *body);
 static bool ov_part_call_over_locals(const LetBinding *binds, uint32_t n_binds, uint32_t k,
                                      const Expr *body);
 static bool ov_struct_fresh_over_locals(const LetBinding *binds, uint32_t n_binds, uint32_t k,
@@ -14799,7 +14801,8 @@ static Expr *ov_scope_drops(Elab *e, LetBinding *binds, uint32_t n_binds,
                                   !ov_optc_fresh_over_locals(binds, n_binds, k, body)
                 : dsum_local ? !ov_dsum_fresh(binds[k].init) &&
                                    !ov_dsum_fresh_over_locals(binds, n_binds, k, body)
-                             : !ov_csum_fresh(binds[k].init, 0))
+                             : !ov_csum_fresh(binds[k].init, 0) &&
+                                   !ov_csum_fresh_over_locals(binds, n_binds, k, body))
                 continue;
             const Expr *later[64];
             uint32_t nl = 0;
@@ -14909,7 +14912,8 @@ static Expr *ov_scope_drops(Elab *e, LetBinding *binds, uint32_t n_binds,
                                   !ov_optc_fresh_over_locals(binds, n_binds, k, body)
                 : dsum_local ? !ov_dsum_fresh(binds[k].init) &&
                                    !ov_dsum_fresh_over_locals(binds, n_binds, k, body)
-                             : !ov_csum_fresh(binds[k].init, 0))
+                             : !ov_csum_fresh(binds[k].init, 0) &&
+                                   !ov_csum_fresh_over_locals(binds, n_binds, k, body))
                 continue;
             const Expr *later[64];
             uint32_t nl = 0;
@@ -27198,6 +27202,54 @@ static bool ov_optc_fresh_over_locals(const LetBinding *binds, uint32_t n_binds,
     if (arg != pa) w.exempt[w.n_exempt++] = arg;
     bool freed = false;
     return ov_scope_walk(&w, later, nl, body, false, &freed) && !freed;
+}
+
+/* P5: the carrier sum local binds[k] is a constructor whose containers
+ * are fresh or earlier bindings of its own `let` -- `(let [v (vec-of 1 2)
+ * d (Drag v 4)] ...)`: each such `v` bound fresh, not `^mut`, named there
+ * once and only lent everywhere else, as ov_optc_fresh_over_locals asks of
+ * `(Some v)`.  The sum then owns them: its scope drop frees node and
+ * containers together, and `v`'s own refuses (the constructor keeps it).
+ * Before, only a constructor over fresh containers counted, so this shape
+ * kept neither drop and leaked the node and the Vec. */
+static bool ov_csum_fresh_over_locals(const LetBinding *binds, uint32_t n_binds, uint32_t k,
+                                      const Expr *body) {
+    const Expr *c = ov_peel(binds[k].init);
+    const CtorDef *cd = (c && c->kind == EX_CALL) ? ov_call_ctor(c) : NULL;
+    if (!cd) return false;
+    const Binding *seen[8];
+    uint32_t ns = 0;
+    for (uint32_t i = 0; i < c->as.call_.n_args && i < cd->n_fields; i++) {
+        const Expr *arg = c->as.call_.args[i];
+        if (ov_csum_arg_cstruct(c, i) && !ov_csum_arg_cstruct_fresh(c, i, NULL)) return false;
+        if (ov_csum_arg_closure(c, i) && !ov_csum_arg_fresh_fn(arg, NULL)) return false;
+        if (!ov_csum_arg_container(c, i) || ov_csum_arg_fresh(arg, NULL)) continue;
+        const Expr *pa = ov_peel(arg);
+        if (!pa || pa->kind != EX_VAR || !pa->as.var.binding || ns == 8) return false;
+        const Binding *lb = pa->as.var.binding;
+        for (uint32_t q = 0; q < ns; q++)
+            if (seen[q] == lb) return false;
+        seen[ns++] = lb;
+        uint32_t j = 0;
+        while (j < k && binds[j].binding != lb) j++;
+        if (j == k || lb->is_mut || lb->is_mut_cell || lb->is_global || lb->is_param ||
+            lb->is_borrow || !ov_is_container(&lb->type) || !ov_fresh(binds[j].init, 0))
+            return false;
+        const Expr *later[64];
+        uint32_t nl = 0;
+        for (uint32_t m = j + 1; m < n_binds; m++) {
+            if (nl == 64) return false;
+            later[nl++] = binds[m].init;
+        }
+        OvWalk w;
+        memset(&w, 0, sizeof w);
+        w.v = lb;
+        w.exempt[w.n_exempt++] = pa;
+        if (arg != pa) w.exempt[w.n_exempt++] = arg;
+        bool freed = false;
+        if (!ov_scope_walk(&w, later, nl, body, false, &freed) || freed) return false;
+    }
+    return ns > 0;
 }
 
 /* P5: the same for a struct local: binds[k] is a call of a function that
