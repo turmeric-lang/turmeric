@@ -241,7 +241,20 @@ _tur_hash_stdin() {
 export TUR_STDLIB_HASH="$(find stdlib -type f 2>/dev/null | LC_ALL=C sort |
     while IFS= read -r _f; do printf '%s\n' "$_f"; cat "$_f"; done | _tur_hash_stdin)"
 
-stamp_key() { echo "$(_tur_hash_file "$1")-${TUR_MTIME}-${TUR_STDLIB_HASH}"; }
+# The user-level experiments file (src/runtime/experiments.c uc_config_path:
+# $XDG_CONFIG_HOME, else $HOME/.config; %APPDATA% on Windows) enables a flag
+# for every fixture -- how a "flag forced on" run is made.  It changes what a
+# fixture compiles to, so it belongs in the key: without it a run with the
+# file reused the results of a run without it whenever the binary had not
+# been rebuilt in between (stamp-cache-ignores-user-experiments-file).  Every
+# candidate path is hashed; one the compiler does not read only costs a miss.
+export TUR_USER_EXP_HASH="$(for _f in "${APPDATA:+$APPDATA/turmeric/experiments.tur}" \
+        "${XDG_CONFIG_HOME:+$XDG_CONFIG_HOME/turmeric/experiments.tur}" \
+        "${HOME:+$HOME/.config/turmeric/experiments.tur}"; do
+    [ -n "$_f" ] && [ -f "$_f" ] && { printf '%s\n' "$_f"; cat "$_f"; }
+done | _tur_hash_stdin)"
+
+stamp_key() { echo "$(_tur_hash_file "$1")-${TUR_MTIME}-${TUR_STDLIB_HASH}-${TUR_USER_EXP_HASH}"; }
 
 stamp_check() {
     [ "$TUR_FORCE" = "1" ] && return 1
