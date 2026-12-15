@@ -1,0 +1,44 @@
+;; closure-consuming-drop-capture-released-again: a lambda whose body hands a
+;; Drop capture on -- `(fn [] (rel r))` -- spends it at the call.  The
+;; compiled env glue then released it a second time after the call (live
+;; went negative), for a let-bound lambda, one applied where it is written,
+;; and one capturing a match binder or a parameter (which carry no ^affine
+;; mark).  Such an env is now kept once the `let` names the lambda; `live`
+;; stays 0 here on every engine.
+(defn ctr [op : int] : int
+  ```c
+  static int64_t a = 0, f = 0;
+  if (op == 0) return ++a;
+  if (op == 1) return ++f;
+  if (op == 2) return a;
+  return f;
+  ```)
+(defopaque ^affine Res :int)
+(defn mk [k : int] : Res (ctr 0) (:: k Res))
+(defn rel [w : Res] : void (ctr 1) (:: w int) nil)
+(definstance Drop [Res] (drop [x] : void (rel x)))
+(defn peek [^borrow w : Res] : int (:: w int))
+(defn live [] : int (- (ctr 2) (ctr 3)))
+(defstruct Box1 [r : Res n : int])
+(defn applied [] : int (let [r (mk 3)] ((fn [] : int (do (rel r) 1)))))
+(defn let-bound [] : int
+  (let [r (mk 3)
+        f (fn [] : int (do (rel r) 1))]
+    (f)))
+(defn on-one-branch [c : bool] : int
+  (let [r (mk 3)
+        f (fn [] : int (do (rel r) 1))]
+    (if c (f) 0)))
+(defn binder-capture [] : int
+  (let [o (Some (mk 3))]
+    (match o
+      (Some r) ((fn [] : int (do (rel r) 1)))
+      (None)   0)))
+(defn param-capture [w : Res] : int ((fn [] : int (do (rel w) 1))))
+(defn main [] : int
+  (println (applied)) (println (live))
+  (println (let-bound)) (println (live))
+  (println (on-one-branch true)) (println (live))
+  (println (binder-capture)) (println (live))
+  (println (param-capture (mk 4))) (println (live))
+  0)

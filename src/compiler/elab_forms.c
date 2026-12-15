@@ -3886,6 +3886,10 @@ static bool type_owns_drop_deep(Elab *e, const Type *t) {
     return r;
 }
 
+bool elab_type_owns_drop_deep(Elab *e, const Type *t) {
+    return type_owns_drop_deep(e, t);
+}
+
 /* A non-generic by-value struct with a field that owns a move-only Drop value
  * -- `Box1` [r : Res], or `Outer` [b : Box1] -- held as a sum's payload,
  * `(Option Box1)`, bound by a match binder, or a struct local's field.

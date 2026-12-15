@@ -130,3 +130,35 @@ What is still open:
   tail that a `let` binds is refused although the binding would carry the
   obligation, and so is a stdlib higher-order function whose parameter is not
   marked. Only `with-region` and `session-spawn` were audited.
+
+## A capture the body releases was released again by the env -- fixed 2026-12-15
+
+The first step types a lambda by the capture's *qualifier*. A capture that
+owns a Drop instance without being `^affine` at that point -- a `match`
+binder of a sum payload, a parameter, a plain Drop opaque -- slipped past
+it, and so did its consumption: the body released the value, the call
+returned a scalar, and `closure_env_drop_ok_under_scalar_result` let the
+let's env glue release it a second time (live -1, on the v0.73.0 compiler as
+well):
+
+```turmeric
+(match o
+  (Some r) (let [f (fn [] : int (do (rel r) 1))]
+             (f))                 ; r released by the call, then by the glue
+  (None)   0)
+```
+
+`Closure.consumes_capture` (`src/compiler/expr.h`) now records that the
+body moved or used up a capture that owns a Drop value, directly or through
+a sum payload or struct field (`elab_fns.c`, the widened `lin_snap`; a
+`^heap` sum handed to a plain parameter is only lent, and a `^linear`
+capture is never released by the glue). A consuming closure's env is never dropped under a scalar
+result, and a let that names it -- by a call through the binding
+(`call_.fn_binding`), a mention, or a capture -- keeps the box
+(`let_names_binding`, `emit_expr.c`). Fixture
+`closure-consuming-drop-capture-released-once` covers the applied, bound,
+one-branch, binder and parameter shapes on all three engines.
+
+Still open from this shape: such a lambda is not typed unique, so a second
+call `(+ (f) (f))` is accepted and releases the capture twice; and the kept
+box leaks (24 B) as in cost 2.

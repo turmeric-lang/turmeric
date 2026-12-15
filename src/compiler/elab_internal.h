@@ -2635,6 +2635,9 @@ Expr *elab_tailcall(Elab *e, const Form *call);
  * yields a fresh value of it, else NULL; and the `(defer (<Drop.drop> b))`
  * drop glue that releases such a local at scope exit. */
 struct TypeClassInstance *elab_sole_owner_drop_inst(Elab *e, const Type *t);
+/* Can a value of `t` own a move-only Drop value, directly or through a sum
+ * payload or a plain struct field? */
+bool elab_type_owns_drop_deep(Elab *e, const Type *t);
 Expr *elab_body_under_scope_drops(Elab *e, Expr *body, Span span);
 /* owned-containers-plan (elab_owned.c), --enable=owned-containers. */
 bool owned_vec_type(const Type *t);

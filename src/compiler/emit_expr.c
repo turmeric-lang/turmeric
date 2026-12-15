@@ -3202,6 +3202,30 @@ static bool fn_join_leaves_fresh(const Expr *x, const Binding *b, int depth,
 }
 
 bool elab_tail_match_hands_out_payload(const Expr *x);  /* elab_fns.c */
+/* Does the `let` `e` name `b` anywhere past its own binding -- its body, a
+ * sibling's init, a lambda's captures? */
+static bool let_names_binding_visit(const Expr *x, void *ud) {
+    const Binding *b = (const Binding *)ud;
+    if (!x) return false;
+    if (x->kind == EX_VAR) return x->as.var.binding == b;
+    if (x->kind == EX_CALL && x->as.call_.fn_binding == b) return true;
+    if (x->kind == EX_CLOSURE && x->as.closure_.closure) {
+        const struct Closure *c = x->as.closure_.closure;
+        for (uint32_t i = 0; i < c->n_captures; i++)
+            if (c->captures[i] == b) return true;
+        return false;
+    }
+    return cps_visit_children(x, let_names_binding_visit, ud);
+}
+static bool let_names_binding(const Expr *e, const Binding *b) {
+    if (let_names_binding_visit(e->as.let_.body, (void *)b)) return true;
+    for (uint32_t k = 0; k < e->as.let_.n; k++)
+        if (e->as.let_.bindings[k].binding != b &&
+            let_names_binding_visit(e->as.let_.bindings[k].init, (void *)b))
+            return true;
+    return false;
+}
+
 static bool let_binding_env_freeable(const Expr *e, uint32_t idx) {
     const Expr *init = e->as.let_.bindings[idx].init;
     const Binding *b = e->as.let_.bindings[idx].binding;
@@ -3345,6 +3369,15 @@ static bool let_binding_env_freeable(const Expr *e, uint32_t idx) {
          * is. */
         {
             const struct Closure *c = init->as.closure_.closure;
+            /* closure-consuming-drop-capture-released-again: a lambda whose
+             * body hands a capture on -- `(fn [] (rel r))` -- spent it at the
+             * call, so once the binding has been used its glue would release
+             * it again.  Keep the env then (the box leaks); a closure the
+             * `let` never names is never called, still owns the capture, and
+             * its glue releases it.  (Whether a named one was called on the
+             * path is not something the binding's state says reliably.) */
+            if (c && c->consumes_capture && let_names_binding(e, b))
+                return false;
             if (c && c->fn && !closure_env_drop_is_shallow(c) &&
                 !closure_env_drop_frees_box_only(c) &&
                 !closure_env_drop_ok_under_scalar_result(c) &&

@@ -17489,7 +17489,7 @@ static Expr *elab_fn_impl(Elab *e, const Form *call) {
     for (const Scope *cur = e->scope; cur; cur = cur->parent)
         for (uint32_t i = 0; i < cur->n; i++)
             if (cur->bindings[i]->is_linear || cur->bindings[i]->is_unique ||
-                cur->bindings[i]->is_affine)
+                cur->bindings[i]->is_affine || type_is_move(cur->bindings[i]->type))
                 n_lin_snap++;
     FnCaptureLinSnap *lin_snap =
         (FnCaptureLinSnap *)arena_alloc(e->arena,
@@ -17500,7 +17500,9 @@ static Expr *elab_fn_impl(Elab *e, const Form *call) {
         for (const Scope *cur = e->scope; cur; cur = cur->parent)
             for (uint32_t i = 0; i < cur->n; i++) {
                 Binding *b = cur->bindings[i];
-                if (!b->is_linear && !b->is_unique && !b->is_affine) continue;
+                if (!b->is_linear && !b->is_unique && !b->is_affine &&
+                    !type_is_move(b->type))
+                    continue;
                 lin_snap[k].binding       = b;
                 lin_snap[k].was_consumed  = b->is_linear_consumed;
                 lin_snap[k].was_moved     = b->is_moved;
@@ -17656,6 +17658,27 @@ static Expr *elab_fn_impl(Elab *e, const Form *call) {
      * are read-only. */
     bool capture_consumes_linear = false;
     bool capture_consumes_unique = false;
+    /* closure-consuming-drop-capture-released-again: the body moved a capture
+     * of a move-only type -- a match binder or a parameter of a Drop type too,
+     * which carry no is_affine mark -- so the env no longer owns it after a
+     * call (Closure.consumes_capture).  Only a capture that owns a Drop value:
+     * a `^heap` sum handed to a plain parameter is lent, and the env still
+     * frees it; a ^linear capture the glue never releases. */
+    bool capture_spent = false;
+    for (uint32_t ci = 0; ci < n_captures && !capture_spent; ci++) {
+        Binding *cb = captures[ci];
+        if (!type_is_move(cb->type) || cb->is_continuation) continue;
+        if (cb->is_linear) continue;
+        if (!elab_type_owns_drop_deep(e, &cb->type)) continue;
+        for (uint32_t si = 0; si < n_lin_snap; si++) {
+            if (lin_snap[si].binding != cb) continue;
+            if ((cb->is_moved && !lin_snap[si].was_moved) ||
+                (lin_snap[si].was_usage == USAGE_UNUSED &&
+                 cb->usage_state != USAGE_UNUSED))
+                capture_spent = true;
+            break;
+        }
+    }
     for (uint32_t ci = 0; ci < n_captures && !(capture_consumes_linear
                                                && capture_consumes_unique); ci++) {
         Binding *cb = captures[ci];
@@ -18159,6 +18182,7 @@ static Expr *elab_fn_impl(Elab *e, const Form *call) {
         closure->is_effect_payload = false;
         closure->capture_drop_insts = NULL;   /* Model R #1b (arena is non-zeroing) */
         closure->capture_clone_insts = NULL;
+        closure->consumes_capture = capture_spent;
 
         /* closure-drop-glue (Model R): make each OWNING capture participate in the
          * env's lifecycle so it is released when the env dies instead of leaking.

@@ -2193,6 +2193,11 @@ struct Closure {
      * capture's binding carries owned_by_capture so its own free stays off.
      * Decided at the end of elaboration (elab_fnfield_resolve_pending). */
     uint32_t       owned_capture_mask;
+    /* closure-consuming-drop-capture-released-again: the body hands an
+     * owning capture on -- to a consuming parameter, a constructor, its
+     * result (the capture_consumes_* of elab_fn).  After a call the env no
+     * longer owns it, so its glue must not run then. */
+    bool           consumes_capture;
 };
 
 typedef struct LetBinding {
