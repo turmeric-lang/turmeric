@@ -1,5 +1,10 @@
 # aggregate-mut-captured-by-lambda-copied-compiled
 
+> **Resolved 2026-12-15.** The last copying case, a bare `^mut ref`, moves
+> into the shared cell too; every engine now gives the interpreter's answer
+> for every type the repro and the narrowings below name (a struct or sum
+> holding an rc or a ref included). See "Fixed 2026-12-15" at the end.
+
 Severity: low-medium (a different answer on the compiled path and the
 interpreter, no diagnostic). A lambda that captures a `^mut` local holding an
 rc handle -- directly or inside a struct or sum -- reads the value the local
@@ -94,7 +99,7 @@ The repro's third `let` prints `2` on every engine. Pinned leak-checked by
 `tests/fixtures/mut-rc-captured-by-lambda`, and under a `handle` by
 `mut-rc-captured-by-lambda-effects` (leak-checked since the CPS backend
 reaps its cells:
-[cps-mut-cell-never-freed](../archive/cps-mut-cell-never-freed.md)). **Still copying:**
+[cps-mut-cell-never-freed](cps-mut-cell-never-freed.md)). **Still copying:**
 a `ref`, and a struct or sum holding an rc or a ref (`cell_plain_data_type`
 refuses those fields).
 
@@ -204,3 +209,41 @@ cell)] (__call_head_N 10))`. Pinned by the multishot line of
 `cps-pure-lambda-called-from-closure`.
 
 Found writing `owned-deep-sum-mut-local-viewed` (owned-containers-plan P5).
+
+## Fixed 2026-12-15: a bare `^mut ref`
+
+`(let [^mut r (ref 1) f (fn [] (deref r))] (set! r (ref 2)) (f))` printed `1`
+compiled and under `tur jit`, `2` interpreted. A `ref` binding is linear, and
+the cell promotion skipped linear bindings. The generic `TurMutCell` also
+refused an owning `ref` in its `A` slot ("cannot store an owning value (ref)
+in a collection"). Now:
+
+- `cell_elem_type_ok` admits `TY_REF`, and the promotion takes a linear
+  `ref` (`src/compiler/elab_forms.c`). The local is marked moved, so its own
+  scope-exit `drop!` does not run.
+- The cell constructor's argument has a carry of its own, `OWN_CARRY_CELL`
+  (`src/compiler/elab_call.c`). It is a BORROW for an rc, as before, and the
+  one crossing a `ref` box may make. The emitter casts the pointer
+  (`EX_REINTERPRET`, `src/compiler/emit_expr.c`).
+- The cell frees boxes only when nothing else can hold one
+  (`elab_ref_cell_lent_only`, `Binding.ref_cell_frees`): every use of the
+  cell, in the `let` and in each lambda that captures it, is a read under
+  `deref`, or a `set!` of a fresh `(ref ...)`. Then its `set!` frees the box
+  it replaces (`emit_set_field_stmt`, after the new value is built), and its
+  free frees the last (`emit_mut_cell_box_free`). Any other use, such as a
+  read handed to a function or a `set!` of another local's box, keeps both:
+  a leak, never a double free.
+
+Fixtures: `mut-ref-captured-by-lambda` (the let's `set!`, a lambda's own
+`set!` reading the box it replaces, a `defer`; leak-checked, clean) and
+`mut-ref-captured-by-lambda-kept` (a lambda that outlives its `let`, a box
+handed to a function that frees it, a `set!` of another local's box; the
+same answer on every engine, leaking rather than freeing). A struct or sum
+holding an rc or a ref already agreed on every engine (probed 2026-12-15:
+`(RH (rc/of 1))`, `(FH (ref 1))`, a `defdata` and `(some (rc/of 1))`). What
+such a cell's `set!` replaces still leaks, as noted above.
+
+What is left is memory only, and filed elsewhere: a lambda over the cell
+that outlives its `let` frees its env but not the cell
+([closure-stored-beyond-its-let-has-no-owner](../reported/closure-stored-beyond-its-let-has-no-owner.md)),
+and an aggregate cell's replaced and last values leak.

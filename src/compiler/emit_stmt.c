@@ -391,6 +391,17 @@ void emit_set_field_stmt(EmitCtx *ctx, Buf *body, const Expr *e) {
         if (e->as.set_field_.mut_cell_write && e->as.set_field_.value &&
             emit_resolve_type(ctx, e->as.set_field_.value->type).kind == TY_RC)
             afk = TY_RC;
+        /* ...and a cell holding a `ref` whose every use is a lend
+         * (ref_cell_frees) frees the box it replaces. */
+        bool cell_ref = false;
+        if (e->as.set_field_.mut_cell_write && e->as.set_field_.value &&
+            e->as.set_field_.receiver && e->as.set_field_.receiver->kind == EX_VAR &&
+            e->as.set_field_.receiver->as.var.binding &&
+            e->as.set_field_.receiver->as.var.binding->ref_cell_frees &&
+            emit_resolve_type(ctx, e->as.set_field_.value->type).kind == TY_REF) {
+            afk = TY_REF;
+            cell_ref = true;
+        }
         bool releases_old = (afk == TY_RC || afk == TY_WEAK ||
                              afk == TY_REF || afk == TY_LREF);
         /* set-bang-rc-release: spill the incoming value before releasing the old
@@ -406,6 +417,8 @@ void emit_set_field_stmt(EmitCtx *ctx, Buf *body, const Expr *e) {
              * the generic field's type says. */
             if (afk == TY_RC && ctor->fields[fi].kind != TY_RC)
                 fcn = "RcControlBlock *";
+            if (cell_ref)
+                fcn = type_c_name(emit_resolve_type(ctx, e->as.set_field_.value->type));
             char *vtmp = fresh_tmp(ctx);
             indent_buf(body, ctx->indent);
             buf_printf(body, "%s %s = (%s)(%s);\n", fcn, vtmp, fcn, vv);
@@ -421,7 +434,7 @@ void emit_set_field_stmt(EmitCtx *ctx, Buf *body, const Expr *e) {
             buf_printf(body, "if (%s) rc_weak_decrement(%s);\n", lhs.data, lhs.data);
         } else if (afk == TY_REF || afk == TY_LREF) {
             indent_buf(body, ctx->indent);
-            buf_printf(body, "if (%s) free(%s);\n", lhs.data, lhs.data);
+            buf_printf(body, "if (%s) free((void *)(intptr_t)(%s));\n", lhs.data, lhs.data);
         }
         /* set-closure-field-stores-bare-fn: a boxed closure field is an
          * `int64_t` word and the fat handle stored into it a `void *`, so

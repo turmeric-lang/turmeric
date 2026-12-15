@@ -4134,7 +4134,7 @@ R1's own rule; any other local moved in (using it again is
        `known-leak`: a part call's result, a match binder or another `^mut`
        local holding a view across a `set!`). A lambda that reads such a
        local reads a copy compiled and the local under `tur --interpret`
-       ([aggregate-mut-captured-by-lambda-copied-compiled](../reported/aggregate-mut-captured-by-lambda-copied-compiled.md)).
+       ([aggregate-mut-captured-by-lambda-copied-compiled](../archive/aggregate-mut-captured-by-lambda-copied-compiled.md)).
      - **A deep sum local handed out on some paths** (2026-12-05). `(let [t
        (mk n)] (when d (return t)) (Nil))` leaked on both paths: a `return`
        of the local made the scope walk give up (the local leaked where it

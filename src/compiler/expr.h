@@ -716,6 +716,12 @@ struct Binding {
      * let that binds it may free it at scope exit once every capturing closure
      * is provably dead by then (mut_cell_escapes, emit_expr.c). */
     bool          is_mut_cell;
+    /* aggregate-mut-captured-by-lambda-copied-compiled: this `^mut` cell
+     * holds a `ref` box and every use of it is a `deref` / `set-deref!` read
+     * or a `set!` of a fresh `(ref ...)` (elab_ref_cell_lent_only), so
+     * nothing holds a box the cell lets go of: its `set!` frees the box it
+     * replaces and its free the last one.  Otherwise both leak. */
+    bool          ref_cell_frees;
     /* async-capturing-body-env-never-freed (shared env): this `^mut` cell is
      * freed by the share glue of the one closure that captures it
      * (Binding.spawn_share_closure) when its last reference goes, not by its

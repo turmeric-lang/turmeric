@@ -5574,6 +5574,14 @@ static bool cell_elem_type_ok(Type t) {
             return true;
         case TY_RC:
             return true;
+        case TY_REF:
+            /* aggregate-mut-captured-by-lambda-copied-compiled: a `ref` box
+             * joins, so a lambda derefs the box the local holds NOW.  The
+             * local's box moves into the cell; the cell frees what a `set!`
+             * replaces and its last box only while every read of it is a
+             * `deref` (elab_ref_cell_lent_only) -- a read that copies the box
+             * out keeps both (a leak, never a double free). */
+            return true;
         default:
             return false;
     }
@@ -5588,6 +5596,96 @@ static bool elab_mut_cell_holds_rc(const Binding *cb) {
     Type t = cb->type;
     return type_extract_adt_app(&t, &def, args, &n) && n == 1 &&
            args[0].kind == TY_RC;
+}
+
+/* aggregate-mut-captured-by-lambda-copied-compiled: does the `^mut` cell
+ * binding `cb` hold a `ref` box? */
+static bool elab_mut_cell_holds_ref(const Binding *cb) {
+    AdtDef *def = NULL;
+    Type args[16];
+    uint8_t n = 0;
+    Type t = cb->type;
+    return type_extract_adt_app(&t, &def, args, &n) && n == 1 &&
+           args[0].kind == TY_REF;
+}
+
+/* ...and is every use of it a lend?  A read of the cell, `(.v cell)`, only
+ * as the operand of `deref` or `set-deref!` (the int is copied out, the box
+ * stays put), and a write only `(set! r (ref ...))` of a fresh box -- in the
+ * `let` and in every lambda that captures the cell, wherever that lambda
+ * goes (the cell lives as long as the last closure over it, and its free is
+ * the env's then).  Then nothing but the cell ever holds a box, so the cell
+ * frees what a `set!` replaces and its last box.  Any other use -- a read
+ * bound, passed, returned or stored, a write of a box from elsewhere, a
+ * continuation capture -- leaves both to leak. */
+typedef struct { const Binding *cb; bool bad; } RefCellUd;
+static const Expr *ref_cell_peel(const Expr *x) {
+    while (x && x->kind == EX_ASCRIBE) x = x->as.ascribe_.inner;
+    return x;
+}
+static bool ref_cell_is_read(const Expr *x, const Binding *cb) {
+    x = ref_cell_peel(x);
+    if (!x || x->kind != EX_GET_FIELD) return false;
+    const Expr *r = ref_cell_peel(x->as.get_field_.struct_expr);
+    return r && r->kind == EX_VAR && r->as.var.binding == cb;
+}
+static bool ref_cell_v(const Expr *x, void *ud) {
+    RefCellUd *u = (RefCellUd *)ud;
+    if (u->bad || !x) return u->bad;
+    switch (x->kind) {
+        case EX_VAR:
+            if (x->as.var.binding == u->cb) u->bad = true;
+            return u->bad;
+        case EX_DEREF:
+            if (ref_cell_is_read(x->as.deref_.expr, u->cb)) return false;
+            break;
+        case EX_SET_DEREF:
+            if (ref_cell_is_read(x->as.set_deref_.ref, u->cb))
+                return ref_cell_v(x->as.set_deref_.value, ud);
+            break;
+        case EX_SET_FIELD: {
+            const Expr *r = ref_cell_peel(x->as.set_field_.receiver);
+            if (r && r->kind == EX_VAR && r->as.var.binding == u->cb) {
+                const Expr *v = ref_cell_peel(x->as.set_field_.value);
+                if (!x->as.set_field_.mut_cell_write || !v || v->kind != EX_REF) {
+                    u->bad = true;
+                    return true;
+                }
+                return ref_cell_v(v, ud);
+            }
+            break;
+        }
+        case EX_CLOSURE: {
+            const struct Closure *c = x->as.closure_.closure;
+            bool cap = false;
+            for (uint32_t i = 0; c && i < c->n_captures; i++)
+                if (c->captures[i] == u->cb) cap = true;
+            if (!cap) break;
+            if (!c->fn || !c->fn->body) {
+                u->bad = true;
+                return true;
+            }
+            if (ref_cell_v(c->fn->body, ud)) return true;
+            break;
+        }
+        case EX_SHIFT: case EX_SHIFT0: case EX_CALLCC: case EX_CLONEABLE_SHIFT:
+        case EX_INLINE_C:
+            u->bad = true;
+            return true;
+        default:
+            break;
+    }
+    return cps_visit_children(x, ref_cell_v, ud);
+}
+static void elab_ref_cell_lent_only(LetBinding *binds, uint32_t n_binds, uint32_t k,
+                                    const Expr *body) {
+    Binding *cb = binds[k].binding;
+    if (!cb || !cb->is_mut_cell || cb->is_letrec_binding || !elab_mut_cell_holds_ref(cb))
+        return;
+    RefCellUd u = {cb, false};
+    for (uint32_t j = k + 1; j < n_binds && !u.bad; j++) (void)ref_cell_v(binds[j].init, &u);
+    if (!u.bad) (void)ref_cell_v(body, &u);
+    cb->ref_cell_frees = !u.bad;
 }
 
 /* A read of an rc cell's value that the cell's own `let` hands out as its
@@ -5665,7 +5763,7 @@ static bool elab_let_mut_to_cell(Elab *e, Scope *inner, LetBinding **binds,
      * over, own_carry_for_arg), so the local's own scope-exit release must
      * not run: the cell's set! releases what it replaces, its free the last
      * (emit_mut_cell_box_free). */
-    if (b->type.kind == TY_RC) (void)binding_mark_moved(b, name_span);
+    if (b->type.kind == TY_RC || b->type.kind == TY_REF) (void)binding_mark_moved(b, name_span);
     b->is_mut = false;
     Binding *cb = binding_new(e, hidden_sym, cell_init->type, false, false, name_span);
     cb->is_mut_cell = true;
@@ -7120,9 +7218,9 @@ Expr *elab_let(Elab *e, const Form *call) {
          * rest of this let captures moves into a shared heap cell. */
         if (is_mut && !is_persistent && !is_linear_ann && !is_unique_ann &&
             !is_affine_ann && !is_relevant_ann && !is_fat_ann &&
-            !b->is_linear && !b->is_global &&
+            (!b->is_linear || b->type.kind == TY_REF) && !b->is_global &&
             (!b->is_unique || cell_plain_data_unique(b->type) ||
-             b->type.kind == TY_RC) &&
+             b->type.kind == TY_RC || b->type.kind == TY_REF) &&
             cell_elem_type_ok(b->type)) {
             bool captured = false;
             for (uint32_t bi = i; !captured && bi < bindings_form->as.list.len; bi++)
@@ -8165,6 +8263,8 @@ Expr *elab_let(Elab *e, const Form *call) {
         if (bcopy[k].binding && bcopy[k].binding->is_mut_cell &&
             elab_mut_cell_holds_rc(bcopy[k].binding))
             elab_rc_cell_tail_clone(e, &out->as.let_.body, bcopy[k].binding, 0);
+    for (uint32_t k = 0; k < n_binds; k++)
+        elab_ref_cell_lent_only(bcopy, n_binds, k, out->as.let_.body);
     any_let_move_drop_to_use(out);
     elab_fnfield_note_moves(e, out);
     /* fn-value-through-if-or-match-loses-its-representation: `(let [g f] g)`

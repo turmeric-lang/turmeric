@@ -3347,6 +3347,11 @@ typedef enum {
     OWN_CARRY_REJECT = 0,
     OWN_CARRY_BORROW,
     OWN_CARRY_RETAIN,
+    /* aggregate-mut-captured-by-lambda-copied-compiled: the `^mut` cell's
+     * constructor.  A BORROW for an rc, and the one crossing a `ref` box may
+     * make: the local's box moves into the cell, which frees it
+     * (emit_mut_cell_box_free). */
+    OWN_CARRY_CELL,
 } OwnCarry;
 
 static OwnCarry own_carry_for_arg(const char *fn, uint32_t idx) {
@@ -3387,7 +3392,7 @@ static OwnCarry own_carry_for_arg(const char *fn, uint32_t idx) {
     /* aggregate-mut-captured-by-lambda-copied-compiled: a captured `^mut`
      * rc local moves into its shared cell, which owns the count from then on
      * (the cell's set! releases what it replaces, its free the last). */
-    if (strcmp(fn, "TurMutCell") == 0 && idx == 0) return OWN_CARRY_BORROW;
+    if (strcmp(fn, "TurMutCell") == 0 && idx == 0) return OWN_CARRY_CELL;
     if (strcmp(fn, "some") == 0 && idx == 0) return OWN_CARRY_BORROW;
     if (strcmp(fn, "ok")   == 0 && idx == 0) return OWN_CARRY_BORROW;
     if (strcmp(fn, "err")  == 0 && idx == 0) return OWN_CARRY_BORROW;
@@ -3476,8 +3481,9 @@ static Expr *call_wrap_reinterpret_owning(Elab *e, Expr *inner, TypeKind target_
         /* Only rc<T> is refcount-accounted today.  A weak/ref crossing has no
          * count to take, so it would be a bare pointer in a slot nobody owns --
          * still the leak/double-free the diagnostic above describes. */
-        if ((owning_src && source_kind != TY_RC) ||
-            (owning_dst && target_kind != TY_RC)) {
+        bool cell_ref = carry == OWN_CARRY_CELL && source_kind == TY_REF;
+        if (!cell_ref && ((owning_src && source_kind != TY_RC) ||
+                          (owning_dst && target_kind != TY_RC))) {
             diag_emit(DIAG_ERROR, span,
                       "cannot store an owning value (%s) in a collection: only "
                       "rc<T> elements are reference-counted through the int64 "

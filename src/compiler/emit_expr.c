@@ -15437,6 +15437,17 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                 buf_putc(&rc_out, '\0');
                 return rc_out.data;
             }
+            /* aggregate-mut-captured-by-lambda-copied-compiled: a `ref` box
+             * moved into its `^mut` cell (OWN_CARRY_CELL) -- a pointer, so the
+             * crossing is a cast; the cell owns the box from here. */
+            if (src_kind == TY_REF && dst_kind != TY_RC) {
+                char *ri = emit_value(ctx, body, e->as.reinterpret_.expr);
+                Buf ro; buf_init(&ro);
+                buf_printf(&ro, "((int64_t)(intptr_t)(%s))", ri);
+                buf_putc(&ro, '\0');
+                free(ri);
+                return ro.data;
+            }
             int src_size = reinterpret_kind_size_bytes(src_kind);
             int dst_size = reinterpret_kind_size_bytes(dst_kind);
             if (!reinterpret_kind_is_scalar(src_kind) || !reinterpret_kind_is_scalar(dst_kind) ||
@@ -29578,6 +29589,9 @@ char *emit_mut_cell_box_free(EmitCtx *ctx, const Binding *cb, const char *x) {
     bool wide = adt_field_is_wide_box(def, &fres);
     /* An rc cell owns one count of the value it holds last. */
     bool rc = fres.kind == TY_RC;
+    /* ...and a cell holding a `ref` it alone holds (ref_cell_frees) frees
+     * the last box, as it frees a wide value's. */
+    if (fres.kind == TY_REF && cb->ref_cell_frees) wide = true;
     free_struct_app_type(fres);
     /* owned-container-in-mut-cell-never-dropped: a cell that owns the
      * container it holds (ov_cell_own) drops its last value by descriptor --

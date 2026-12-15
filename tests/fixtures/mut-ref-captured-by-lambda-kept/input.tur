@@ -1,0 +1,39 @@
+;; aggregate-mut-captured-by-lambda-copied-compiled, the `ref` case where the
+;; cell cannot free: a box read out of the cell other than through `deref`
+;; (handed to a function that consumes it), a `set!` of a box from another
+;; local, and a lambda that outlives its `let`.  The answer is the
+;; interpreter's on every engine; the cell then keeps (leaks) the boxes it
+;; lets go of rather than free one something else may still hold.
+
+(defn peek [q : ref<int>] : int
+  (let [v (deref q)]
+    (drop! q)
+    v))
+
+;; a lambda that escapes the let and is called after it ends
+(defn mk [n : int] : (fn [] int)
+  (let [^mut r (ref n)
+        f      (fn [] : int (deref r))]
+    (set! r (ref (+ n 1)))
+    f))
+
+;; the cell's box handed to a function that frees it
+(defn passed [n : int] : int
+  (let [^mut r (ref n)
+        f      (fn [] : int (deref r))]
+    (set! r (ref (+ n 2)))
+    (+ (f) (peek r))))
+
+;; a `set!` of a box another local held
+(defn other [n : int] : int
+  (let [q      (ref (* n 3))
+        ^mut r (ref n)
+        f      (fn [] : int (deref r))]
+    (set! r q)
+    (f)))
+
+(defn main [] : int
+  (println ((mk 1)))       ; 2
+  (println (passed 1))     ; 3 + 3 = 6
+  (println (other 2))      ; 6
+  0)
