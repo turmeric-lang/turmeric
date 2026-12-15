@@ -17679,6 +17679,10 @@ static Expr *elab_fn_impl(Elab *e, const Form *call) {
             break;
         }
     }
+    /* The lambda is spent by its call, so it is called at most once, as one
+     * that uses an `^affine` capture is below: a second call would release
+     * a binder's or a parameter's Drop value again. */
+    if (capture_spent) capture_consumes_unique = true;
     for (uint32_t ci = 0; ci < n_captures && !(capture_consumes_linear
                                                && capture_consumes_unique); ci++) {
         Binding *cb = captures[ci];

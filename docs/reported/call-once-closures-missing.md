@@ -159,6 +159,8 @@ result, and a let that names it -- by a call through the binding
 `closure-consuming-drop-capture-released-once` covers the applied, bound,
 one-branch, binder and parameter shapes on all three engines.
 
-Still open from this shape: such a lambda is not typed unique, so a second
-call `(+ (f) (f))` is accepted and releases the capture twice; and the kept
-box leaks (24 B) as in cost 2.
+Such a lambda is also typed unique now, as one using an `^affine` capture
+is, so a second call `(+ (f) (f))` is TUR-E0201, and so is handing it to a
+plain `(fn ...)` parameter (fixture
+`errors/closure-releasing-binder-capture-called-twice`). Still open from
+this shape: the kept box leaks (24 B) as in cost 2.
