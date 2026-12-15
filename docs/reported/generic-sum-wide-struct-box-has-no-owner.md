@@ -171,7 +171,16 @@ Still leaking:
 - a `^mut` global's every `set!`, and a `(Hold (Vec int))` local;
 - the caller's local of a call whose callee performs before returning a
   `let` local. The callee is not stamped `returns_fresh_sum_box`.
-  (**Fixed 2026-12-14:** one that returns a copy of a `let` local, `(let [h
+  (**Fixed 2026-12-15** for a caller whose `let` keeps the value in: the
+  callee is `returns_fresh_sum_box_reaped`, fresh up to the perform, and the
+  CPS reap of the caller's local now takes such a call's box too
+  (`emit_let_binding_vsp_box_reapable`, `src/compiler/emit_expr.c`), once
+  per box, so a `^multishot` resume that hands the same box out twice frees
+  it once. A caller that stores the value keeps it. Still leaking: a
+  performing caller that hands the value on as its own result, whose caller
+  cannot take it. Fixtures `generic-sum-from-performing-producer-freed`
+  (leak-checked, both flag arms; 96 B in 6 allocations before) and `-kept`.
+  **Fixed 2026-12-14:** one that returns a copy of a `let` local, `(let [h
   (Has ..) j h] j)`. `fresh_let_binding_returned` (`src/compiler/elab_fns.c`)
   now reads the copy's init as the source's when the source is named nowhere
   else in the `let`; a source stored, read after the copy, or copied twice

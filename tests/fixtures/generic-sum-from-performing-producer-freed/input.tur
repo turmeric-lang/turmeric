@@ -1,0 +1,33 @@
+;; generic-sum-wide-struct-box-has-no-owner: a producer that performs before
+;; it returns its `let` local, `mkp`, is fresh only up to the perform
+;; (returns_fresh_sum_box_reaped), so the caller's `let` of its call never
+;; took the wide `Pos` box, 16 B a call.  The CPS reap takes it now, once per
+;; box -- a ^multishot resume that hands the same box out twice frees it
+;; once.  A caller that stores the value keeps it.  The value handed on as a
+;; performing function's own result is in -kept.
+(defeffect Ask [] : int)
+(defstruct Pos [x : int y : int])
+(defdata Hold [A] (Has Pos A) (Gone))
+(def ^mut saved : (Hold int) (Gone))
+(defn mkp [k : int] : (Hold int)
+  (let [h (Has (Pos k 4) 5)
+        j (perform (Ask))]
+    h))
+(defn rd [h : (Hold int)] : int
+  (match h
+    (Has p v) (+ (. p y) (+ v (. p x)))
+    (Gone)    0))
+(defn usep [k : int] : int
+  (let [h (mkp k)]
+    (rd h)))
+(defn keepp [k : int] : int
+  (let [h (mkp k)]
+    (do (set! saved h) (rd h))))
+(defn loop [i : int acc : int] : int
+  (if (= i 0) acc (loop (- i 1) (+ acc (usep i)))))
+(defn main [] : int
+  (println (handle (loop 5 0) (Ask [] k) (resume k 3)))
+  (println (handle (usep 2) (Ask [] ^multishot k) (+ (resume k 1) (resume k 2))))
+  (println (handle (keepp 3) (Ask [] k) (resume k 1)))
+  (println (rd saved))
+  0)

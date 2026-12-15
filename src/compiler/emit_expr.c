@@ -7640,7 +7640,11 @@ bool emit_let_binding_vsp_box_reapable(EmitCtx *ctx, const Expr *e, uint32_t i,
     if (!has) return false;
     const Expr *win = e->as.let_.bindings[i].init;
     while (win && win->kind == EX_ASCRIBE) win = win->as.ascribe_.inner;
-    if (!vsp_value_tails_fresh(ctx, win, 0) && !await_returns_fresh_sum_box(win))
+    /* (generic-sum-wide-struct-box-has-no-owner: or a call of a producer
+     * fresh up to a perform -- returns_fresh_sum_box_reaped -- whose box a
+     * multi-shot resume may hand out again: the reap takes each box once) */
+    if (!vsp_value_tails_fresh(ctx, win, 0) && !await_returns_fresh_sum_box(win) &&
+        !call_returns_fresh_sum_box_reaped(win))
         return false;
     bool sv_plain = g_esc_vsp_plain;
     /* generic-sum-ctor-erased-struct-field-passed-unboxed: a sum whose
