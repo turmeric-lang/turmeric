@@ -261,11 +261,13 @@ Each of these still leaks the env, as before. None is freed early.
    `emit_scp_set_own_update`, `src/compiler/emit_expr.c`; both `let`
    emitters). Pinned by `sum-closure-mut-local-nonfresh-store-freed`
    (leak-checked). Still refused: a store in a match arm that names the
-   binder, beside a projection `let` (which takes in any call whose result
-   may be the payload -- `(let [a (run-opt o 1)] ..)` with `run-opt`
-   returning a call of the closure counts), a value naming the local, an
-   alias, a captured local, a body with a `return`, and a performing
-   function's reap.)
+   binder, beside a projection `let` (`(unwrap o)`), a value naming the
+   local, an alias, a captured local, a body with a `return`, and a
+   performing function's reap. Found on the way: a function whose arm
+   CALLS the payload, `(Some f) (f x)`, counted as a projector of it --
+   `expr_names_binding` missed a call through a binder (kept in
+   `call_.fn_binding`) -- so `(let [a (run-opt o 1)] ..)` refused every
+   store; fixed, `nested-*` in the fixture.)
 
 ## Fix directions
 

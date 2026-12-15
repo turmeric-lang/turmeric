@@ -5167,6 +5167,10 @@ static bool names_visit(const Expr *c, void *ud) {
 static bool expr_names_binding(const Expr *e, const Binding *b) {
     if (!e) return false;
     if (e->kind == EX_VAR) return e->as.var.binding == b;
+    /* A call through a local keeps it in call_.fn_binding, not in a child:
+     * `(Some f) (f x)` names `f`, so a function returning it is no
+     * projector of its payload (scp_names reads it the same way). */
+    if (e->kind == EX_CALL && e->as.call_.fn_binding == b) return true;
     if (e->kind == EX_CLOSURE) {
         const struct Closure *c = e->as.closure_.closure;
         if (!c) return true;

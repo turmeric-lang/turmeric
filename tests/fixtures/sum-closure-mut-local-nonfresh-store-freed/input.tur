@@ -40,6 +40,18 @@
       (set! s (+ s (run-opt o i)))
       (set! i (+ i 1)))
     s))
+;; A read bound by a nested `let` -- `run-opt` calls the payload, which is
+;; not a projection of it -- beside a store, borrowed and fresh.
+(defn nested-param [k : int ^borrow g : (fn [int] int)] : int
+  (let [^mut o (Some (fn [x : int] : int (+ x k)))]
+    (let [a (run-opt o 1)]
+      (set! o (Some g))
+      (+ a (run-opt o 10)))))
+(defn nested-fresh [k : int] : int
+  (let [^mut o (Some (fn [x : int] : int (+ x k)))]
+    (let [a (run-opt o 1)]
+      (set! o (Some (fn [x : int] : int (* x k))))
+      (+ a (run-opt o 10)))))
 (defn main [] : int
   (let [k 3
         g (fn [x : int] : int (+ x (* k 100)))]
@@ -47,5 +59,7 @@
     (println (store-global 5))
     (println (back-and-forth 7 g))
     (println (param-then-fresh 4 g))
+    (println (nested-param 5 g))
+    (println (nested-fresh 5))
     (println (g 1)))
   0)
