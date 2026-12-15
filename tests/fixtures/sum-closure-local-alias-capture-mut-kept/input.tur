@@ -8,7 +8,9 @@
 ;;   set-reads-old   -- the stored value's closure calls the old one
 ;;   set-proj        -- an `(unwrap o)` binding live across a store
 ;;   set-borrowed    -- a `^borrow` parameter stored: the drop must not free
-;;                      the caller's closure (a use-after-free before)
+;;                      the caller's closure (a use-after-free before); since
+;;                      2026-12-15 the local's ownership flag frees only the
+;;                      closure it built
 ;;   alias-*         -- the alias stored, returned, or its binder stored
 ;;   cap-*           -- the capturing lambda returned, stored, or handing the
 ;;                      closure out

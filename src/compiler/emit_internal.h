@@ -1380,6 +1380,7 @@ bool vsp_mut_box_binding_escapes(const Expr *e, const Binding *b, const Expr *ig
 /* mut-glued-sum-local-set-leaks: is `b` a `^mut` local whose `set!` frees the
  * payload box it replaces (registered by emit_let_value for its body)? */
 bool emit_vsp_set_frees(const Binding *b, Type *out_t);
+void emit_scp_set_own_update(EmitCtx *ctx, Buf *body, const Expr *set);
 void emit_vsp_set_free_payload(EmitCtx *ctx, Buf *body, const char *name, Type t,
                                const Binding *b);
 /* cps-closure-sum-across-signature-leaks (`^mut`, CPS): a store into a sum
@@ -2235,7 +2236,7 @@ bool let_binding_scope_free_is_vsp_only(EmitCtx *ctx, const Expr *e, uint32_t i)
  * the `any` scope-drop channel, which a tail path's backedge and every
  * `return` fire.  The caller has proved each use of the binding is a plain
  * scalar read (emit_fns.c, tco_let_refusal), so firing early is safe. */
-void let_binding_push_scope_frees(EmitCtx *ctx, const Expr *e, uint32_t i,
+void let_binding_push_scope_frees(EmitCtx *ctx, Buf *body, const Expr *e, uint32_t i,
                                   const LetBindDecl *d);
 /* mut-glued-sum-local-set-leaks: a `^mut` local of a boxed-payload sum the
  * let hands out, every store fresh -- its stores free what they replace. */

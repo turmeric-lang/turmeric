@@ -6426,7 +6426,8 @@ static bool scp_names_visit(const Expr *c, void *ud) {
  * binding of a projection of `b` (`(unwrap o)`) when `b` is stored at all.
  * A store in a lambda or a `defer` runs at a time the scope does not order
  * against its drop: refused. */
-typedef struct { const Binding *b; uint32_t n_sets; bool proj; bool bad; } ScpMutUd;
+typedef struct { const Binding *b; uint32_t n_sets; bool proj; bool bad;
+                 bool nonfresh; } ScpMutUd;
 static void scp_mut_walk(const Expr *x, ScpMutUd *u, bool under, int depth);
 typedef struct { ScpMutUd *u; bool under; int depth; } ScpMutVisit;
 static bool scp_mut_visit(const Expr *c, void *ud) {
@@ -6441,7 +6442,15 @@ static void scp_mut_walk(const Expr *x, ScpMutUd *u, bool under, int depth) {
         case EX_SET:
             if (x->as.set_.target == u->b) {
                 u->n_sets++;
-                if (under || !scp_value_owns_fresh(x->as.set_.value)) { u->bad = true; return; }
+                if (under) { u->bad = true; return; }
+                /* sum-closure-payload-never-dropped item 7: a store the local
+                 * does not own clears its ownership flag; one that may still
+                 * read the old value is refused (freeing it would free the
+                 * new one). */
+                if (!scp_value_owns_fresh(x->as.set_.value)) {
+                    if (scp_names(x->as.set_.value, u->b)) { u->bad = true; return; }
+                    u->nonfresh = true;
+                }
             }
             scp_mut_walk(x->as.set_.value, u, under, depth + 1);
             return;
@@ -6489,15 +6498,44 @@ static void scp_mut_walk(const Expr *x, ScpMutUd *u, bool under, int depth) {
     ScpMutVisit v = { u, under, depth + 1 };
     (void)cps_visit_children(x, scp_mut_visit, &v);
 }
-static bool scp_mut_stores_ok(const Expr *e, uint32_t i, const Binding *b) {
-    ScpMutUd u = { b, 0, false, false };
+static bool scp_mut_stores_ok(const Expr *e, uint32_t i, const Binding *b,
+                              bool *nonfresh) {
+    ScpMutUd u = { b, 0, false, false, false };
     for (uint32_t j = 0; j < e->as.let_.n && !u.bad; j++) {
         if (j == i) continue;
         if (j > i && projector_call_on(e->as.let_.bindings[j].init, b) >= 0) u.proj = true;
         scp_mut_walk(e->as.let_.bindings[j].init, &u, false, 0);
     }
     scp_mut_walk(e->as.let_.body, &u, false, 0);
+    if (nonfresh) *nonfresh = u.nonfresh;
     return !u.bad && !(u.n_sets && u.proj);
+}
+/* Does `^mut` sum-of-closures local `i` of `e` take a store it does not own
+ * (a parameter, a global, any non-fresh value)?  Then it carries a runtime
+ * ownership flag (let_binding_register_scp_set). */
+static bool scp_init_owned(const Expr *e, uint32_t i);
+static bool scp_mut_needs_own_flag(const Expr *e, uint32_t i, const Binding *b) {
+    bool nf = false;
+    return b && b->is_mut && scp_mut_stores_ok(e, i, b, &nf) &&
+           (nf || !scp_init_owned(e, i));
+}
+
+/* Does binding `i`'s init hand the local closures nothing else holds? */
+static bool scp_init_owned(const Expr *e, uint32_t i) {
+    const Expr *init = e->as.let_.bindings[i].init;
+    while (init && init->kind == EX_ASCRIBE) init = init->as.ascribe_.inner;
+    /* returned-sum-closure-payload-never-dropped: a sum the init builds over
+     * fresh closure literals -- in a function it calls, `(mk-some k)`, or
+     * right here with more than one field -- owns them as the one-field
+     * shapes below do. */
+    if (!call_wraps_sole_arg_in_ctor(init))
+        return init && init->kind == EX_CALL && sum_tail_builds_fresh_closure(init, 0);
+    /* fn-param-boxed-into-returned-holder-kept: the payload is the wrapper's
+     * own re-pack box, not what the caller passed. */
+    if (call_repacks_sole_arg(init)) return true;
+    const Expr *a = peel_sum_payload_arg(init->as.call_.args[0]);
+    return sum_payload_arg_freeable(a) || sum_payload_sibling_closure(e, i, a) ||
+           sum_payload_fn_box(init->as.call_.args[0]);
 }
 
 static bool let_binding_sum_closure_freeable(EmitCtx *ctx, const Expr *e,
@@ -6523,30 +6561,20 @@ static bool let_binding_sum_closure_freeable(EmitCtx *ctx, const Expr *e,
         return sum_bcs_init_fresh(e->as.let_.bindings[i].init) &&
                sum_closure_local_confined(e, i, b);
     }
-    const Expr *init = e->as.let_.bindings[i].init;
-    while (init && init->kind == EX_ASCRIBE) init = init->as.ascribe_.inner;
-    /* returned-sum-closure-payload-never-dropped: a sum the init builds over
-     * fresh closure literals -- in a function it calls, `(mk-some k)`, or
-     * right here with more than one field -- owns them as the one-field
-     * shapes below do. */
-    if (!call_wraps_sole_arg_in_ctor(init)) {
-        if (!init || init->kind != EX_CALL || !sum_tail_builds_fresh_closure(init, 0))
-            return false;
-    } else if (call_repacks_sole_arg(init)) {
-        /* fn-param-boxed-into-returned-holder-kept: the payload is the
-         * wrapper's own re-pack box, not what the caller passed. */
-    } else {
-        const Expr *a = peel_sum_payload_arg(init->as.call_.args[0]);
-        if (!sum_payload_arg_freeable(a) && !sum_payload_sibling_closure(e, i, a) &&
-            !sum_payload_fn_box(init->as.call_.args[0]))
-            return false;
-    }
+    /* sum-closure-payload-never-dropped item 7: a `^mut` local whose init
+     * it does not own starts with its ownership flag clear. */
+    bool init_owned = scp_init_owned(e, i);
+    if (!init_owned && (!b->is_mut || g_scp_reap_mode)) return false;
     /* (the entry-boundary reap registers the init's closure where it is
      * bound, whatever a later store puts in the local: no store frees) */
+    bool nonfresh = !init_owned;
     if (b->is_mut && !g_scp_reap_mode &&
         (b->is_global || b->is_mut_cell || emit_binding_is_byref_cell(b) ||
-         !scp_mut_stores_ok(e, i, b)))
+         !scp_mut_stores_ok(e, i, b, &nonfresh)))
         return false;
+    if (!init_owned) nonfresh = true;
+    /* (the ownership flag lives on the plain path: no early exit, no reap) */
+    if (nonfresh && expr_contains_return_or_throw(e->as.let_.body)) return false;
     return sum_closure_local_confined(e, i, b);
 }
 
@@ -7963,6 +7991,9 @@ static bool let_binding_vsp_mut_set_freeable(EmitCtx *ctx, const Expr *e,
 static const Binding *g_vsp_set_b[VSP_SET_MAX];
 static Type g_vsp_set_t[VSP_SET_MAX];
 static bool g_vsp_set_glue[VSP_SET_MAX];
+/* sum-closure-payload-never-dropped item 7: the C name of a `^mut`
+ * sum-of-closures local's ownership flag, or NULL when every store is fresh. */
+static char *g_vsp_set_own[VSP_SET_MAX];
 /* cps-closure-sum-across-signature-leaks (`^mut`): the entry is a sum of
  * closures (let_binding_sum_closure_freeable admitted it, every store fresh)
  * and a store frees the closure it replaces with the scope drop's walk. */
@@ -8037,6 +8068,16 @@ void emit_vsp_set_free_payload(EmitCtx *ctx, Buf *body, const char *name, Type t
     bool glue = false, scp = false;
     int k = vsp_set_find(b);
     if (k >= 0) { glue = g_vsp_set_glue[k]; scp = g_vsp_set_scp[k] == 1; }
+    if (scp && g_vsp_set_own[k]) {
+        indent_buf(body, ctx->indent);
+        buf_printf(body, "if (%s) {\n", g_vsp_set_own[k]);
+        ctx->indent += 4;
+        scp_drop_emit(ctx, body, name, t);
+        ctx->indent -= 4;
+        indent_buf(body, ctx->indent);
+        buf_puts(body, "}\n");
+        return;
+    }
     if (scp) { scp_drop_emit(ctx, body, name, t); return; }
     g_vsp_free_glue = glue;
     emit_boxed_struct_payload_free(ctx, body, name, t);
@@ -8058,7 +8099,7 @@ void let_binding_register_vsp_handout(EmitCtx *ctx, const Expr *e, uint32_t i,
 }
 /* ...and a `^mut` sum-of-closures local the scope drops (both let emitters,
  * once they know let_binding_sum_closure_freeable admitted it). */
-static void let_binding_register_scp_set(const Binding *b) {
+static void let_binding_register_scp_set_own(const Binding *b, const char *own) {
     if (!b || !b->is_mut || g_n_vsp_set >= VSP_SET_MAX) return;
     /* (a CPS function's reap entry -- vsp_set_register_reap -- yields to the
      * direct emitter's own when it is the one that lowers the `let`) */
@@ -8068,7 +8109,22 @@ static void let_binding_register_scp_set(const Binding *b) {
     g_vsp_set_t[g_n_vsp_set] = b->type;
     g_vsp_set_glue[g_n_vsp_set] = false;
     g_vsp_set_scp[g_n_vsp_set] = 1;
+    free(g_vsp_set_own[g_n_vsp_set]);
+    g_vsp_set_own[g_n_vsp_set] = own ? strdup(own) : NULL;
     g_n_vsp_set++;
+}
+static void let_binding_register_scp_set(const Binding *b) {
+    let_binding_register_scp_set_own(b, NULL);
+}
+/* After a store's old value is released (under the flag): does the local
+ * own what it now holds? */
+void emit_scp_set_own_update(EmitCtx *ctx, Buf *body, const Expr *set) {
+    int k = set ? vsp_set_find(set->as.set_.target) : -1;
+    if (k < 0 || g_vsp_set_scp[k] != 1 || !g_vsp_set_own[k]) return;
+    const Expr *sv = set->as.set_.hoisted_from ? set->as.set_.hoisted_from
+                                               : set->as.set_.value;
+    indent_buf(body, ctx->indent);
+    buf_printf(body, "%s = %d;\n", g_vsp_set_own[k], scp_value_owns_fresh(sv) ? 1 : 0);
 }
 uint32_t emit_vsp_set_mark(void) { return g_n_vsp_set; }
 void emit_vsp_set_pop(uint32_t mark) { if (mark < g_n_vsp_set) g_n_vsp_set = mark; }
@@ -8344,7 +8400,7 @@ static void push_rendered_drop(EmitCtx *ctx, Buf *r) {
     buf_free(&w);
 }
 
-void let_binding_push_scope_frees(EmitCtx *ctx, const Expr *e, uint32_t i,
+void let_binding_push_scope_frees(EmitCtx *ctx, Buf *body, const Expr *e, uint32_t i,
                                   const LetBindDecl *d) {
     const Binding *b = e->as.let_.bindings[i].binding;
     if (!b) return;
@@ -8443,7 +8499,21 @@ void let_binding_push_scope_frees(EmitCtx *ctx, const Expr *e, uint32_t i,
     }
     int scp_out = -1;
     ScpSkip scp_sk = { 0 };
-    if (let_binding_sum_closure_freeable(ctx, e, i, d) ||
+    /* sum-closure-payload-never-dropped item 7: a local with a store it does
+     * not own carries an ownership flag, declared beside it; its stores and
+     * this drop run under it. */
+    const char *own = NULL;
+    Buf ownb; buf_init(&ownb);
+    if (body && let_binding_sum_closure_freeable(ctx, e, i, d) &&
+        scp_mut_needs_own_flag(e, i, b)) {
+        buf_printf(&ownb, "%s__own", bn);
+        buf_putc(&ownb, '\0');
+        own = ownb.data;
+        indent_buf(body, ctx->indent);
+        buf_printf(body, "int %s = %d;\n", own, scp_init_owned(e, i) ? 1 : 0);
+    }
+    if (!body && scp_mut_needs_own_flag(e, i, b)) {
+    } else if (let_binding_sum_closure_freeable(ctx, e, i, d) ||
         (scp_out = let_binding_struct_scp_handout(ctx, e, i, d)) >= 0 ||
         sum_scp_match_handout(ctx, e, i, d, &scp_sk)) {
         Buf r; buf_init(&r);
@@ -8454,7 +8524,12 @@ void let_binding_push_scope_frees(EmitCtx *ctx, const Expr *e, uint32_t i,
                                  scp_out);
         else if (scp_sk.n)
             sum_scp_skip_drop_emit(ctx, &r, bn, b->type, &scp_sk);
-        else {
+        else if (own) {
+            buf_printf(&r, "if (%s) { ", own);
+            scp_drop_emit(ctx, &r, bn, b->type);
+            buf_puts(&r, "}");
+            let_binding_register_scp_set_own(b, own);
+        } else {
             scp_drop_emit(ctx, &r, bn, b->type);
             let_binding_register_scp_set(b);
         }
@@ -8474,6 +8549,7 @@ void let_binding_push_scope_frees(EmitCtx *ctx, const Expr *e, uint32_t i,
         free(lt);
     }
     free(bn);
+    buf_free(&ownb);
 }
 
 /* A `let` of elab_bind_control_temp binders alone: the operand hoist that
@@ -8582,6 +8658,7 @@ static char *emit_let_value(EmitCtx *ctx, Buf *body, const Expr *e) {
     /* sum-closure-payload-never-dropped: by-value Option/Result locals whose
      * live arm holds a fresh capturing closure (name + type pairs). */
     char **scp_free_names = NULL;
+    char **scp_free_own = NULL;   /* item 7: an ownership flag, or NULL */
     Type  *scp_free_types = NULL;
     int   *scp_free_out = NULL;     /* a handed-out field (struct_scp_handout_field), or -1 */
     ScpSkip *scp_free_skip = NULL;  /* closures a tail `match` handed out (sum_scp_match_handout) */
@@ -8763,7 +8840,7 @@ static char *emit_let_value(EmitCtx *ctx, Buf *body, const Expr *e) {
         LetBindDecl d;
         iv = emit_let_binding_decl(ctx, body, e, i, bn, iv, &d);
         emit_let_hoist_mark_give(hoist_src, bn);
-        if (d.plain && !body_has_return_or_throw) {
+            if (d.plain && !body_has_return_or_throw) {
             if (let_binding_sum_box_freeable(ctx, e, i, &d)) {
                 sum_free_names = (char **)realloc(sum_free_names,
                     (n_sum_free + 1) * sizeof(char *));
@@ -8828,8 +8905,21 @@ static char *emit_let_value(EmitCtx *ctx, Buf *body, const Expr *e) {
                 scp_free_types[n_scp_free] = b->type;
                 scp_free_out[n_scp_free] = scp_out;
                 scp_free_skip[n_scp_free] = sk;
+                scp_free_own = (char **)realloc(scp_free_own,
+                    (n_scp_free + 1) * sizeof(char *));
+                scp_free_own[n_scp_free] = NULL;
+                if (scp_out < 0 && !sk.n && scp_mut_needs_own_flag(e, i, b)) {
+                    Buf on; buf_init(&on);
+                    buf_printf(&on, "%s__own", scp_free_names[n_scp_free]);
+                    buf_putc(&on, '\0');
+                    indent_buf(body, ctx->indent);
+                    buf_printf(body, "int %s = %d;\n", on.data, scp_init_owned(e, i) ? 1 : 0);
+                    scp_free_own[n_scp_free] = strdup(on.data);
+                    buf_free(&on);
+                }
                 n_scp_free++;
-                if (scp_out < 0 && !sk.n) let_binding_register_scp_set(b);
+                if (scp_out < 0 && !sk.n)
+                    let_binding_register_scp_set_own(b, scp_free_own[n_scp_free - 1]);
             }
         } else if (d.plain && let_binding_vsp_box_freeable(ctx, e, i, &d)) {
             /* match-arm-return-leaks-sum-payload-box: a body that `return`s
@@ -8869,6 +8959,9 @@ static char *emit_let_value(EmitCtx *ctx, Buf *body, const Expr *e) {
             scp_free_types[n_scp_free] = b->type;
             scp_free_out[n_scp_free] = -1;
             scp_free_skip[n_scp_free].n = 0;
+            scp_free_own = (char **)realloc(scp_free_own,
+                (n_scp_free + 1) * sizeof(char *));
+            scp_free_own[n_scp_free] = NULL;   /* (no flag with a `return`) */
             n_scp_free++;
             let_binding_register_scp_set(b);
             Buf r; buf_init(&r);
@@ -9042,6 +9135,8 @@ static char *emit_let_value(EmitCtx *ctx, Buf *body, const Expr *e) {
             free(scp_free_names[i]);
         }
         free(scp_free_names);
+        for (uint32_t i = 0; scp_free_own && i < n_scp_free; i++) free(scp_free_own[i]);
+        free(scp_free_own);
         free(scp_free_types);
         free(scp_free_out);
         free(scp_free_skip);
@@ -9200,10 +9295,20 @@ static char *emit_let_value(EmitCtx *ctx, Buf *body, const Expr *e) {
         else if (scp_free_skip[i].n)
             sum_scp_skip_drop_emit(ctx, body, scp_free_names[i], scp_free_types[i],
                                    &scp_free_skip[i]);
-        else
+        else if (scp_free_own && scp_free_own[i]) {
+            indent_buf(body, ctx->indent);
+            buf_printf(body, "if (%s) {\n", scp_free_own[i]);
+            ctx->indent += 4;
+            scp_drop_emit(ctx, body, scp_free_names[i], scp_free_types[i]);
+            ctx->indent -= 4;
+            indent_buf(body, ctx->indent);
+            buf_puts(body, "}\n");
+        } else
             scp_drop_emit(ctx, body, scp_free_names[i], scp_free_types[i]);
         free(scp_free_names[i]);
+        if (scp_free_own) free(scp_free_own[i]);
     }
+    free(scp_free_own);
     free(scp_free_names);
     free(scp_free_types);
     free(scp_free_out);

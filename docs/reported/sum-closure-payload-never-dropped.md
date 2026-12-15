@@ -252,7 +252,20 @@ Each of these still leaks the env, as before. None is freed early.
    while a `let` binds `(unwrap o)`; an alias of a `^mut` local; a `^mut`
    local a lambda captures (a shared cell). An ownership flag per path,
    cleared by a non-fresh store, would let the drop free what the local still
-   owns.
+   owns. (**Narrowed 2026-12-15:** that flag exists now for a store of a
+   value the local does not own -- a parameter, a global, any non-fresh
+   value that does not name the local -- and for an init that is one. The
+   local carries `int <name>__own`, set from the init; a store releases what
+   it replaces under the flag, then sets it to whether the new value is
+   fresh, and the scope drop runs under it (`scp_mut_needs_own_flag`,
+   `emit_scp_set_own_update`, `src/compiler/emit_expr.c`; both `let`
+   emitters). Pinned by `sum-closure-mut-local-nonfresh-store-freed`
+   (leak-checked). Still refused: a store in a match arm that names the
+   binder, beside a projection `let` (which takes in any call whose result
+   may be the payload -- `(let [a (run-opt o 1)] ..)` with `run-opt`
+   returning a call of the closure counts), a value naming the local, an
+   alias, a captured local, a body with a `return`, and a performing
+   function's reap.)
 
 ## Fix directions
 

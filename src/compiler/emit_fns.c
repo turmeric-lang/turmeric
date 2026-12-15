@@ -2498,7 +2498,7 @@ static void emit_tail(EmitCtx *ctx, Buf *body, const Expr *fn_e, FnDef *fd,
                     }
                     if (let_binding_may_need_scope_free(ctx, e, i) ||
                         let_binding_may_need_handout_free(ctx, e, i))
-                        let_binding_push_scope_frees(ctx, e, i, &d);
+                        let_binding_push_scope_frees(ctx, body, e, i, &d);
                     let_binding_register_vsp_handout(ctx, e, i, &d);
                 }
                 emit_tail(ctx, body, fn_e, fd, e->as.let_.body, result_kind, is_main);
