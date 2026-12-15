@@ -1,5 +1,23 @@
 # libturi-ffi-provider-not-exposed-to-embedders
 
+> Status: fixed 2026-12-15. `jit_engine.h`, which the release archive already
+> stages, declares `tur_jit_ffi_install()`, and its EMBEDDING notes (item 4) and
+> the jit-guide ("The interpreter's FFI in an embedded host") say a host calls
+> it. With no provider installed, `register_extern_c_binding` now registers
+> `register_extern_c_unavailable`, so the call fails with "extern-c 'labs': the
+> interpreter cannot call C in this process -- no FFI provider is installed
+> (an embedder calls tur_jit_ffi_install(), declared in jit_engine.h, ...)"
+> instead of answering nil. `tests/check-release-sdk.sh` builds
+> `tests/release-sdk/ffi-host.c` against the staged archive and checks both
+> sides: installed, `(labs -7)` is 7; not installed, the error names the
+> function. Staging `turi/jit_ffi.h` itself was tried and rejected: it includes
+> `compiler/types.h`, which compiles only with the build's own include paths.
+> A no-JIT build keeps the interpreter suite green (simulated: 3883 passed, 0
+> failed -- no fixture reaches an extern-c call without `requires.jit`), and the
+> web examples print the same with and without a provider. `turi_init` still
+> does not install the provider itself: that would put `libtur_mir` on every
+> libturi link line, the WASM build's included.
+
 Severity: medium (a host's `extern-c` silently returns nil). Filed 2026-12-15,
 found integrating v0.73.0 into Trowel, whose plugins run in sandboxed libturi
 envs and can be granted `TURI_CAP_FFI`.
