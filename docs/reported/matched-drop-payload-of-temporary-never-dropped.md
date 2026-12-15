@@ -6,10 +6,10 @@
 > exit (below). Since 2026-12-15 a payload moved on one arm of the body's
 > tail `if` / `match` is dropped on the other arms, a struct field that is a
 > sum holding a Drop value is dropped, and so is a sum holding a struct with
-> a Drop field (`(Option Box1)`), and a `^mut` local's `set!` drops the
-> value it overwrites. Open: a local captured by a lambda, deeper nesting (a
-> struct field holding a struct, a sum payload holding a struct with a sum
-> field), and a payload moved on one path the arm rule declines (below).
+> a Drop field (`(Option Box1)`), a `^mut` local's `set!` drops the value
+> it overwrites, and a struct nested in a struct, or a struct with a sum
+> field held in a sum, is released leaf by leaf. Open: a local captured by a
+> lambda, and a payload moved on one path the arm rule declines (below).
 
 **Severity: low-medium (a Drop instance that never runs, once per match).**
 Filed 2026-11-30; found while checking
@@ -175,6 +175,33 @@ second release (a branch's `set!` counts on that branch only). Fixtures
 
 A struct or sum local whose payload escapes somewhere in the body keeps
 the old leak at its `set!`s.
+
+### Deeper nesting (2026-12-15)
+
+`(defstruct Outer [b : Box1 m : int])`: a field that is a struct owning a
+Drop value had no drop -- the field loop only knew a Drop opaque and a sum.
+`type_owns_drop_deep` (`src/compiler/elab_forms.c`) now answers "can this
+value own a Drop value" through plain structs and sums, bounded, and
+`struct_drop_fields_def` uses it, so `Outer` and a `Box2 [o : (Option
+Res)]` count as owning their fields. `deep_drop_of` builds the release of
+a place -- a variable or a chain of field reads -- leaf by leaf: the Drop
+method for an opaque, the scope drop's match on the field path for a sum
+(`sum_drop_defer_path`; a match binder it names is put in a scope of its
+own while the match is elaborated), and the same over each owning field of
+a struct. A struct local's such field gets it at scope exit
+(`drop_field_deep_defer`), through the arm placement and the `set!`
+rewrite above too; a match binder of such a struct gets it through
+`binder_drop_call`. The escape walk reads a deeper field chain, `(.n (.b
+o))`, as handing on only what the selected value can own, and a `^borrow`
+argument of any chain over the local as a view. Fixture
+`drop-field-of-nested-struct-dropped` (a scalar read, a lent leaf, the inner
+struct moved on one arm, a sum inside, three field kinds side by side, a
+`set!` loop, a match on a temporary, a sum holding a struct with a sum
+field, a performing function).
+
+As for a direct Drop field, such a local live across a perform a
+`^multishot` handler answers is refused (TUR-E0500); before, it was accepted
+and leaked.
 
 ## Why it matters next door
 

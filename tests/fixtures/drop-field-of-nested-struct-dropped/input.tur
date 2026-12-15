@@ -1,0 +1,64 @@
+;; matched-drop-payload-of-temporary-never-dropped (deeper nesting): a struct
+;; field that is itself a struct owning a Drop value -- `Outer`'s `Box1`, a
+;; struct's `Box2` whose field is an `(Option Res)` -- is released leaf by
+;; leaf, as a direct Drop field is: for a let local, a `^mut` local's `set!`,
+;; a match binder taking the struct out of a temporary, and a sum holding a
+;; struct with a sum field.  A read of a scalar beside the Drop value is a
+;; read; handing the inner struct on is a move, on that path only.  `live`
+;; counts made minus released, and stays 0.
+(defn ctr [op : int] : int
+  ```c
+  static int64_t a = 0, f = 0;
+  if (op == 0) return ++a;
+  if (op == 1) return ++f;
+  if (op == 2) return a;
+  return f;
+  ```)
+(defopaque ^affine Res :int)
+(defn mk [k : int] : Res (ctr 0) (:: k Res))
+(defn rel [w : Res] : void (ctr 1) (:: w int) nil)
+(definstance Drop [Res] (drop [x] : void (rel x)))
+(defn peek [^borrow w : Res] : int (:: w int))
+(defeffect Tick [] : int)
+(defn live [] : int (- (ctr 2) (ctr 3)))
+(defstruct Box1 [r : Res n : int])
+(defstruct Box2 [o : (Option Res) n : int])
+(defstruct Outer [b : Box1 m : int])
+(defstruct Outer2 [b : Box2 m : int])
+(defstruct Both [r : Res b : Box1 c : Box2])
+(defn take-box [x : Box1] : int (let [k (peek (.r x))] (rel (.r x)) k))
+(defn mk-o [k : int] : (Option Outer) (Some (Outer (Box1 (mk k) 1) 2)))
+(defn unread [] : int (let [o (Outer (Box1 (mk 3) 1) 2)] (.m o)))
+(defn scalar-read [] : int (let [o (Outer (Box1 (mk 3) 1) 2)] (.n (.b o))))
+(defn lent [] : int (let [o (Outer (Box1 (mk 3) 1) 2)] (peek (.r (.b o)))))
+(defn moved-on-one-arm [c : bool] : int
+  (let [o (Outer (Box1 (mk 3) 1) 2)]
+    (if c (take-box (.b o)) (peek (.r (.b o))))))
+(defn sum-inside [] : int (let [o (Outer2 (Box2 (Some (mk 3)) 1) 2)] (.m o)))
+(defn three-kinds [] : int
+  (let [w (Both (mk 1) (Box1 (mk 2) 0) (Box2 (Some (mk 3)) 0))]
+    (peek (.r w))))
+(defn reassigned [n : int] : int
+  (let [^mut o (Outer (Box1 (mk 1) 1) 2)
+        ^mut i 0]
+    (while (< i n) (set! o (Outer (Box1 (mk i) i) i)) (set! i (+ i 1)))
+    (.m o)))
+(defn from-temporary [] : int (match (mk-o 3) (Some o) (peek (.r (.b o))) (None) 0))
+(defn sum-of-struct-with-sum [] : int (let [o (Some (Box2 (Some (mk 3)) 1))] 0))
+(defn performs [] : int
+  (let [o (Outer (Box1 (mk 3) 1) 2)
+        k (perform (Tick))]
+    (+ k (.m o))))
+(defn main [] : int
+  (println (unread)) (println (live))
+  (println (scalar-read)) (println (live))
+  (println (lent)) (println (live))
+  (println (moved-on-one-arm true)) (println (live))
+  (println (moved-on-one-arm false)) (println (live))
+  (println (sum-inside)) (println (live))
+  (println (three-kinds)) (println (live))
+  (println (reassigned 3)) (println (live))
+  (println (from-temporary)) (println (live))
+  (println (sum-of-struct-with-sum)) (println (live))
+  (println (handle (performs) (Tick [] k) (resume k 5))) (println (live))
+  0)

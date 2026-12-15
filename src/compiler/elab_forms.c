@@ -3845,20 +3845,158 @@ static Expr *elab_spec_drop_glue_defer(Elab *e, Binding *b, Span span) {
 typedef struct { const Binding *b; uint32_t fi; Elab *e; } DropFieldUseUd;
 static bool drop_field_use_escapes(const Expr *x, const DropFieldUseUd *u);
 
-/* A non-generic by-value struct with a field of a move-only Drop type --
- * `Box1` -- held as a sum's payload, `(Option Box1)`, and so bound by a match
- * binder.  Owning the struct is owning those fields: its drop is theirs. */
-static const AdtDef *struct_drop_fields_def(Elab *e, const Type *t) {
+static const AdtDef *sum_drop_def(const Type *t);
+static bool sum_may_hold_drop(Elab *e, const Type *t, const AdtDef *ad);
+static Expr *sum_drop_defer_path(Elab *e, Binding *b, const char *const *path,
+                                 uint32_t np, const Type *t, const AdtDef *ad,
+                                 Span span);
+
+/* A non-generic, single-constructor by-value struct. */
+static const AdtDef *plain_struct_def(const Type *t) {
     if (!t || t->kind != TY_ADT) return NULL;
     const AdtDef *ad = t->as.adt_.def;
     if (!ad || ad->n_ctors != 1 || ad->is_heap || ad->is_opaque ||
         ad->n_type_params > 0 || !adt_is_byvalue_product(ad) || !ad->ctors[0])
         return NULL;
-    for (uint32_t fi = 0; fi < ad->ctors[0]->n_fields; fi++) {
-        const Type *ft = ad->ctors[0]->fields[fi].full_type;
-        if (ft && elab_sole_owner_drop_inst(e, ft)) return ad;
+    return ad;
+}
+
+/* Can a value of `t` own a move-only Drop value: be one, be a sum that may
+ * hold one, or be a plain struct with a field that can -- `Box1`, or `Outer`
+ * holding a `Box1`?  Bounded, as a sum's payload may name the struct again. */
+static int g_owns_drop_depth = 0;
+static bool type_owns_drop_deep(Elab *e, const Type *t) {
+    if (!t || g_owns_drop_depth > 6) return false;
+    if (elab_sole_owner_drop_inst(e, t)) return true;
+    g_owns_drop_depth++;
+    bool r = false;
+    const AdtDef *sd = sum_drop_def(t);
+    if (sd) {
+        r = sum_may_hold_drop(e, t, sd);
+    } else {
+        const AdtDef *ad = plain_struct_def(t);
+        for (uint32_t fi = 0; ad && fi < ad->ctors[0]->n_fields && !r; fi++)
+            r = type_owns_drop_deep(e, ad->ctors[0]->fields[fi].full_type);
     }
+    g_owns_drop_depth--;
+    return r;
+}
+
+/* A non-generic by-value struct with a field that owns a move-only Drop value
+ * -- `Box1` [r : Res], or `Outer` [b : Box1] -- held as a sum's payload,
+ * `(Option Box1)`, bound by a match binder, or a struct local's field.
+ * Owning the struct is owning those fields: its drop is theirs. */
+static const AdtDef *struct_drop_fields_def(Elab *e, const Type *t) {
+    const AdtDef *ad = plain_struct_def(t);
+    if (!ad) return NULL;
+    for (uint32_t fi = 0; fi < ad->ctors[0]->n_fields; fi++)
+        if (type_owns_drop_deep(e, ad->ctors[0]->fields[fi].full_type)) return ad;
     return NULL;
+}
+
+/* A fresh copy of `place`: a variable, or a chain of field reads over one. */
+static Expr *drop_place_clone(Elab *e, const Expr *place) {
+    if (!place) return NULL;
+    Expr *c = expr_new(e->arena, place->kind, place->type, place->span);
+    if (place->kind == EX_VAR) {
+        c->as.var.binding = place->as.var.binding;
+        return c;
+    }
+    if (place->kind != EX_GET_FIELD) return NULL;
+    c->as.get_field_ = place->as.get_field_;
+    c->as.get_field_.struct_expr = drop_place_clone(e, place->as.get_field_.struct_expr);
+    return c->as.get_field_.struct_expr ? c : NULL;
+}
+
+/* The release of everything `place` -- `root`, or a chain of field reads over
+ * it named by `path` -- owns, at type `t`: `(<Drop.drop> place)` for a Drop
+ * value; the scope drop's match for a sum (on a field path, or on `root`
+ * itself, which must be in scope); and, for a plain struct, the same over
+ * each field that owns one, in a `do`.  NULL: nothing to release, or no
+ * part that can be built, which is left to leak as before. */
+static Expr *deep_drop_of(Elab *e, Binding *root, const Expr *place, const Type *t,
+                          const char *const *path, uint32_t np, Span span, int depth) {
+    if (!t || !place || depth > 6) return NULL;
+    struct TypeClassInstance *di = elab_sole_owner_drop_inst(e, t);
+    if (di) {
+        Expr *call = expr_new(e->arena, EX_CALL, TYPE_NIL, span);
+        call->as.call_.fn_binding = di->method_impls[0]->binding;
+        call->as.call_.n_args = 1;
+        call->as.call_.args = (Expr **)arena_alloc(e->arena, sizeof(Expr *));
+        call->as.call_.args[0] = drop_place_clone(e, place);
+        return call->as.call_.args[0] ? call : NULL;
+    }
+    const AdtDef *sd = sum_drop_def(t);
+    if (sd) {
+        /* The match is elaborated from a form naming `root`; a match binder
+         * -- the struct a sum's payload is -- is not in the scope the drop
+         * is built in, so it is put in a scope of its own for the while. */
+        Scope tmp;
+        bool pushed = root && root->name && scope_lookup(e->scope, root->name) != root;
+        if (pushed) {
+            scope_init(&tmp, e->scope);
+            scope_add(&tmp, root);
+            e->scope = &tmp;
+        }
+        Expr *d = sum_drop_defer_path(e, root, path, np, t, sd, span);
+        if (pushed) {
+            e->scope = tmp.parent;
+            scope_free(&tmp);
+        }
+        return (d && d->kind == EX_DEFER) ? d->as.defer_.body : NULL;
+    }
+    const AdtDef *ad = plain_struct_def(t);
+    if (!ad || np >= 8) return NULL;
+    const CtorDef *ctor = ad->ctors[0];
+    Expr **its = (Expr **)arena_alloc(e->arena, (ctor->n_fields + 1) * sizeof(Expr *));
+    uint32_t n = 0;
+    const char *sub_path[8];
+    for (uint32_t k = 0; k < np; k++) sub_path[k] = path[k];
+    for (uint32_t fi = 0; fi < ctor->n_fields; fi++) {
+        const Type *ft = ctor->fields[fi].full_type;
+        if (!ft || !ctor->fields[fi].name || !type_owns_drop_deep(e, ft)) continue;
+        Expr *gf = expr_new(e->arena, EX_GET_FIELD, *ft, span);
+        gf->as.get_field_.struct_expr = drop_place_clone(e, place);
+        gf->as.get_field_.field_idx = fi;
+        gf->as.get_field_.adt_def = ad;
+        gf->as.get_field_.adt_ctor = ctor;
+        if (!gf->as.get_field_.struct_expr) continue;
+        sub_path[np] = ctor->fields[fi].name;
+        Expr *sub = deep_drop_of(e, root, gf, ft, sub_path, np + 1, span, depth + 1);
+        if (sub) its[n++] = sub;
+    }
+    if (n == 0) return NULL;
+    its[n++] = expr_new(e->arena, EX_NIL_LIT, TYPE_NIL, span);
+    Expr *d = expr_new(e->arena, EX_DO, TYPE_NIL, span);
+    d->as.do_.items = its;
+    d->as.do_.n = n;
+    return d;
+}
+
+/* `(defer <deep drop of (.fi b)>)`: the scope drop of a struct local's field
+ * that is itself a struct owning a Drop value (deep_drop_of). */
+static Expr *drop_field_deep_defer(Elab *e, Binding *b, const AdtDef *ad,
+                                   const CtorDef *ctor, uint32_t fi, const Type *ft,
+                                   Span span) {
+    if (!ctor->fields[fi].name) return NULL;
+    Expr *v = expr_new(e->arena, EX_VAR, b->type, span);
+    v->as.var.binding = b;
+    Expr *gf = expr_new(e->arena, EX_GET_FIELD, *ft, span);
+    gf->as.get_field_.struct_expr = v;
+    gf->as.get_field_.field_idx = fi;
+    gf->as.get_field_.adt_def = ad;
+    gf->as.get_field_.adt_ctor = ctor;
+    const char *path[1] = { ctor->fields[fi].name };
+    Expr *body = deep_drop_of(e, b, gf, ft, path, 1, span, 0);
+    if (!body) return NULL;
+    Expr *d = expr_new(e->arena, EX_DEFER, TYPE_NIL, span);
+    d->as.defer_.body = body;
+    Binding **caps = (Binding **)arena_alloc(e->arena, sizeof(Binding *));
+    caps[0] = b;
+    d->as.defer_.captures = caps;
+    d->as.defer_.n_captures = 1;
+    d->as.defer_.is_drop_glue = true;
+    return d;
 }
 
 /* Does match binder `rb` own a Drop value -- itself, or a Drop field of a
@@ -3874,7 +4012,7 @@ static bool binder_drop_escapes(Elab *e, const Binding *rb, const Expr *body,
     if (rb->is_moved) return true;
     for (uint32_t fi = 0; fi < ad->ctors[0]->n_fields; fi++) {
         const Type *ft = ad->ctors[0]->fields[fi].full_type;
-        if (!ft || !elab_sole_owner_drop_inst(e, ft)) continue;
+        if (!ft || !type_owns_drop_deep(e, ft)) continue;
         DropFieldUseUd u = { rb, fi, e };
         if (drop_field_use_escapes(body, &u) || drop_field_use_escapes(guard, &u))
             return true;
@@ -3885,55 +4023,27 @@ static bool binder_drop_escapes(Elab *e, const Binding *rb, const Expr *body,
 /* The drop of what binder `rb` owns: `(<Drop.drop> rb)`, or, for a struct,
  * `(do (<Drop.drop> (.f rb)) ...)` over its Drop fields.  NULL: nothing. */
 static Expr *binder_drop_call(Elab *e, Binding *rb, Span span) {
-    struct TypeClassInstance *di = elab_sole_owner_drop_inst(e, &rb->type);
-    if (di) {
-        Expr *v = expr_new(e->arena, EX_VAR, rb->type, span);
-        v->as.var.binding = rb;
-        Expr *call = expr_new(e->arena, EX_CALL, TYPE_NIL, span);
-        call->as.call_.fn_binding = di->method_impls[0]->binding;
-        call->as.call_.n_args = 1;
-        call->as.call_.args = (Expr **)arena_alloc(e->arena, sizeof(Expr *));
-        call->as.call_.args[0] = v;
-        return call;
-    }
-    const AdtDef *ad = struct_drop_fields_def(e, &rb->type);
-    if (!ad) return NULL;
-    const CtorDef *ctor = ad->ctors[0];
-    Expr **its = (Expr **)arena_alloc(e->arena, (ctor->n_fields + 1) * sizeof(Expr *));
-    uint32_t n = 0;
-    for (uint32_t fi = 0; fi < ctor->n_fields; fi++) {
-        const Type *ft = ctor->fields[fi].full_type;
-        struct TypeClassInstance *fdi = ft ? elab_sole_owner_drop_inst(e, ft) : NULL;
-        if (!fdi) continue;
-        Expr *v = expr_new(e->arena, EX_VAR, rb->type, span);
-        v->as.var.binding = rb;
-        Expr *gf = expr_new(e->arena, EX_GET_FIELD, *ft, span);
-        gf->as.get_field_.struct_expr = v;
-        gf->as.get_field_.field_idx = fi;
-        gf->as.get_field_.adt_def = ad;
-        gf->as.get_field_.adt_ctor = ctor;
-        Expr *call = expr_new(e->arena, EX_CALL, TYPE_NIL, span);
-        call->as.call_.fn_binding = fdi->method_impls[0]->binding;
-        call->as.call_.n_args = 1;
-        call->as.call_.args = (Expr **)arena_alloc(e->arena, sizeof(Expr *));
-        call->as.call_.args[0] = gf;
-        its[n++] = call;
-    }
-    its[n++] = expr_new(e->arena, EX_NIL_LIT, TYPE_NIL, span);
-    Expr *d = expr_new(e->arena, EX_DO, TYPE_NIL, span);
-    d->as.do_.items = its;
-    d->as.do_.n = n;
-    return d;
+    Expr *v = expr_new(e->arena, EX_VAR, rb->type, span);
+    v->as.var.binding = rb;
+    return deep_drop_of(e, rb, v, &rb->type, NULL, 0, span, 0);
 }
 static bool drop_field_use_visit(const Expr *x, void *ud) {
     return drop_field_use_escapes(x, (const DropFieldUseUd *)ud);
 }
+/* The root of a chain of field reads, and the field read straight off it. */
+static const Expr *drop_field_chain_root(const Expr *x, uint32_t *first) {
+    while (x && x->kind == EX_GET_FIELD) {
+        if (first) *first = x->as.get_field_.field_idx;
+        x = x->as.get_field_.struct_expr;
+    }
+    return x;
+}
 static bool drop_field_is_view_of(const Expr *a, const DropFieldUseUd *u) {
     if (!a) return false;
     if (a->kind == EX_VAR) return a->as.var.binding == u->b;
-    return a->kind == EX_GET_FIELD && a->as.get_field_.struct_expr &&
-           a->as.get_field_.struct_expr->kind == EX_VAR &&
-           a->as.get_field_.struct_expr->as.var.binding == u->b;
+    if (a->kind != EX_GET_FIELD) return false;
+    const Expr *r = drop_field_chain_root(a, NULL);
+    return r && r->kind == EX_VAR && r->as.var.binding == u->b;
 }
 static bool drop_field_use_escapes(const Expr *x, const DropFieldUseUd *u) {
     if (!x) return false;
@@ -3944,6 +4054,13 @@ static bool drop_field_use_escapes(const Expr *x, const DropFieldUseUd *u) {
         const Expr *s = x->as.get_field_.struct_expr;
         if (s && s->kind == EX_VAR && s->as.var.binding == u->b)
             return x->as.get_field_.field_idx == u->fi;   /* another field: a read */
+        /* A deeper read, `(.n (.b o))`, under field fi hands on only what
+         * the value it selects can own: a scalar beside a Drop field is a
+         * read. */
+        uint32_t first = UINT32_MAX;
+        const Expr *r = drop_field_chain_root(x, &first);
+        if (u->e && r && r->kind == EX_VAR && r->as.var.binding == u->b)
+            return first == u->fi && type_owns_drop_deep(u->e, &x->type);
         return drop_field_use_escapes(s, u);
     }
     case EX_CALL: {
@@ -4196,22 +4313,27 @@ static bool sum_may_hold_drop(Elab *e, const Type *t, const AdtDef *ad) {
 /* `(defer (match <scrut> (C __sd ...) (<Drop.drop> __sd) ...))`: the scope
  * drop of a sum's Drop payload.  `scrut` is the local `b` itself, or, with
  * `field` set, `(.field b)` -- a struct local's field of sum type `t`. */
-static Expr *sum_drop_defer_at(Elab *e, Binding *b, const char *field, const Type *t,
-                               const AdtDef *ad, Span span) {
+static Expr *sum_drop_defer_path(Elab *e, Binding *b, const char *const *path,
+                                 uint32_t np, const Type *t, const AdtDef *ad,
+                                 Span span) {
     if (!sum_may_hold_drop(e, t, ad)) return NULL;
     if (!b->name || scope_lookup(e->scope, b->name) != b) return NULL;
     Form **items = (Form **)arena_alloc(e->arena, (2 + 2 * ad->n_ctors) * sizeof(Form *));
     uint32_t n = 0;
     items[n++] = form_sym(e->arena, span, e->sym_match);
-    if (field) {
-        char acc[128];
-        if (snprintf(acc, sizeof acc, ".%s", field) >= (int)sizeof acc) return NULL;
-        Form **get = (Form **)arena_alloc(e->arena, 2 * sizeof(Form *));
-        get[0] = form_sym(e->arena, span, intern_cstr(e->st, acc));
-        get[1] = form_sym(e->arena, span, b->name);
-        items[n++] = form_list(e->arena, span, get, 2);
-    } else {
-        items[n++] = form_sym(e->arena, span, b->name);
+    {
+        Form *cur = form_sym(e->arena, span, b->name);
+        for (uint32_t k = 0; k < np; k++) {
+            char acc[128];
+            if (!path[k] ||
+                snprintf(acc, sizeof acc, ".%s", path[k]) >= (int)sizeof acc)
+                return NULL;
+            Form **get = (Form **)arena_alloc(e->arena, 2 * sizeof(Form *));
+            get[0] = form_sym(e->arena, span, intern_cstr(e->st, acc));
+            get[1] = cur;
+            cur = form_list(e->arena, span, get, 2);
+        }
+        items[n++] = cur;
     }
     for (uint32_t ci = 0; ci < ad->n_ctors; ci++) {
         const CtorDef *c = ad->ctors[ci];
@@ -4265,6 +4387,12 @@ static Expr *sum_drop_defer_at(Elab *e, Binding *b, const char *field, const Typ
     return d;
 }
 
+static Expr *sum_drop_defer_at(Elab *e, Binding *b, const char *field, const Type *t,
+                               const AdtDef *ad, Span span) {
+    const char *path[1] = { field };
+    return sum_drop_defer_path(e, b, path, field ? 1 : 0, t, ad, span);
+}
+
 static Expr *sum_drop_defer(Elab *e, Binding *b, const AdtDef *ad, Span span) {
     return sum_drop_defer_at(e, b, NULL, &b->type, ad, span);
 }
@@ -4310,6 +4438,7 @@ typedef struct {
     Binding *b; const AdtDef *ad; const CtorDef *ctor;
     uint32_t fi; const Type *ft; struct TypeClassInstance *di; Span span;
     bool sum;   /* drop the whole sum local (sum_drop_defer), not field fi */
+    bool deep;  /* field fi is a struct owning a Drop value (drop_field_deep_defer) */
 } DropFieldArmMk;
 static bool drop_field_into_arms(Elab *e, Expr **slot, const DropFieldUseUd *u,
                                  const DropFieldArmMk *mk, int depth) {
@@ -4323,6 +4452,8 @@ static bool drop_field_into_arms(Elab *e, Expr **slot, const DropFieldUseUd *u,
                                   ? sum_drop_defer(e, mk->b, mk->ad, mk->span)
                                   : sum_drop_defer_at(e, mk->b, mk->ctor->fields[mk->fi].name,
                                                       mk->ft, mk->ad, mk->span))
+                           : mk->deep ? drop_field_deep_defer(e, mk->b, mk->ad, mk->ctor,
+                                                              mk->fi, mk->ft, mk->span)
                            : drop_field_defer(e, mk->b, mk->ad, mk->ctor, mk->fi, mk->ft,
                                               mk->di, mk->span);
         if (!items[1]) return false;
@@ -4424,7 +4555,8 @@ Expr *elab_set_drop_old_first(Elab *e, Expr *set, Expr *drop) {
  * `mk` names first (elab_set_drop_old_first).  A lambda that set!s the local
  * captures it, which is an escape, so no `set!` here is inside one. */
 typedef struct {
-    Elab *e; Binding *b; int kind;   /* 0: sum local, 1: sum field, 2: Drop field */
+    Elab *e; Binding *b; int kind;   /* 0: sum local, 1: sum field, 2: Drop field,
+                                      * 3: a struct field owning one (deep) */
     const AdtDef *ad; const CtorDef *ctor; uint32_t fi; const Type *ft;
     struct TypeClassInstance *di; Span span;
 } SetDropOldUd;
@@ -4439,6 +4571,8 @@ static bool set_drop_old_visit(const Expr *cx, void *ud) {
     Expr *d = u->kind == 0 ? sum_drop_defer(u->e, u->b, u->ad, u->span)
             : u->kind == 1 ? sum_drop_defer_at(u->e, u->b, u->ctor->fields[u->fi].name,
                                                u->ft, u->ad, u->span)
+            : u->kind == 3 ? drop_field_deep_defer(u->e, u->b, u->ad, u->ctor, u->fi,
+                                                   u->ft, u->span)
                            : drop_field_defer(u->e, u->b, u->ad, u->ctor, u->fi, u->ft,
                                               u->di, u->span);
     if (!d || d->kind != EX_DEFER) return false;
@@ -4470,7 +4604,7 @@ Expr *elab_drop_field_scope_drops(Elab *e, LetBinding *binds, uint32_t n_binds,
                 for (uint32_t j = 0; j < n_binds && !sib; j++)
                     if (j != k && drop_field_use_escapes(binds[j].init, &u)) sib = true;
                 if (!sib) {
-                    DropFieldArmMk mk = { b, sd, NULL, UINT32_MAX, NULL, NULL, span, true };
+                    DropFieldArmMk mk = { b, sd, NULL, UINT32_MAX, NULL, NULL, span, true, false };
                     (void)drop_field_into_arms(e, &body, &u, &mk, 0);
                 }
                 continue;
@@ -4502,24 +4636,29 @@ Expr *elab_drop_field_scope_drops(Elab *e, LetBinding *binds, uint32_t n_binds,
              * dropped through a match on the field, as a sum local is. */
             const AdtDef *fsd = (!di && ft && ctor->fields[fi].name) ? sum_drop_def(ft) : NULL;
             if (fsd && !sum_may_hold_drop(e, ft, fsd)) fsd = NULL;
-            if (!di && !fsd) continue;
+            /* A field that is itself a struct owning a Drop value, `Outer`'s
+             * `Box1`: released leaf by leaf (drop_field_deep_defer). */
+            bool deep = !di && !fsd && ft && struct_drop_fields_def(e, ft);
+            if (!di && !fsd && !deep) continue;
             DropFieldUseUd u = { b, fi, e };
             bool sib = false;
             for (uint32_t j = 0; j < n_binds && !sib; j++)
                 if (j != k && drop_field_use_escapes(binds[j].init, &u)) sib = true;
             if (sib) continue;
             if (drop_field_use_escapes(body, &u)) {
-                DropFieldArmMk mk = { b, fsd ? fsd : ad, ctor, fi, ft, di, span, fsd != NULL };
+                DropFieldArmMk mk = { b, fsd ? fsd : ad, ctor, fi, ft, di, span,
+                                      fsd != NULL, deep };
                 (void)drop_field_into_arms(e, &body, &u, &mk, 0);
                 continue;
             }
-            Expr *d = fsd ? sum_drop_defer_at(e, b, ctor->fields[fi].name, ft, fsd, span)
-                          : drop_field_defer(e, b, ad, ctor, fi, ft, di, span);
+            Expr *d = fsd  ? sum_drop_defer_at(e, b, ctor->fields[fi].name, ft, fsd, span)
+                    : deep ? drop_field_deep_defer(e, b, ad, ctor, fi, ft, span)
+                           : drop_field_defer(e, b, ad, ctor, fi, ft, di, span);
             if (d) {
                 drops[n_drops++] = d;
                 if (b->is_mut) {
-                    SetDropOldUd su = { e, b, fsd ? 1 : 2, fsd ? fsd : ad, ctor, fi, ft,
-                                        di, span };
+                    SetDropOldUd su = { e, b, fsd ? 1 : deep ? 3 : 2, fsd ? fsd : ad, ctor,
+                                        fi, ft, di, span };
                     (void)set_drop_old_visit(body, &su);
                 }
             }
