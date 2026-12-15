@@ -5013,6 +5013,18 @@ bool closure_env_drop_ok_under_scalar_result(const struct Closure *c) {
     return closure_result_free_of_env(c);
 }
 
+/* call-once-closures-missing (a path that never calls): does the thunk of
+ * this lambda, which spends a capture, clear its env's glue header on entry?
+ * Then a TUR_CLOSURE_DROP after a call frees the box alone (a NULL header is
+ * "free the base"), and one with no call before it runs the full glue.  Only
+ * the direct-style thunk does (emit_fns.c); a colored body may be lowered by
+ * the CPS backend.  Such an env is never a shared (counted) one: the share
+ * gate asks closure_env_drop_ok_under_scalar_result, which refuses it. */
+bool closure_thunk_clears_header(const struct Closure *c) {
+    return c && c->consumes_capture && c->fn && !c->fn->is_cps &&
+           c->fn->n_params > 0 && !c->is_shift_receiver && !c->is_effect_payload;
+}
+
 /* Can nothing the closure returns point into its env box or a capture -- a
  * scalar result, or one closure_result_may_view_capture clears -- with no
  * inline C reading the env?  Then the box may go once the call is done. */

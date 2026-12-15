@@ -3391,6 +3391,21 @@ static bool let_binding_env_freeable(const Expr *e, uint32_t idx) {
     return !closure_let_binding_escapes(e, idx);
 }
 
+/* call-once-closures-missing: once a lambda that spends a capture has been
+ * called, may its box go while the call's result lives?  A scalar or plain
+ * result (closure_result_free_of_env), or an opaque word -- `(fn [] : Res
+ * w)` handing the capture out is a copy of the slot, never a pointer into
+ * the box. */
+static bool closure_spent_result_free_of_box(const struct Closure *c) {
+    if (!c || !c->fn) return false;
+    if (closure_result_free_of_env(c)) return true;
+    const Type *rt = c->fn->body ? &c->fn->body->type : &c->fn->return_type;
+    return rt->kind == TY_ADT && rt->as.adt_.def && rt->as.adt_.def->is_opaque &&
+           !rt->as.adt_.def->opaque_base_is_ptr && c->n_captures > 0 &&
+           !c->is_shift_receiver && !c->is_effect_payload &&
+           !closure_body_inline_c_touches_env(c);
+}
+
 /* call-once-closures-missing cost 2: is every mention of `b` in `x` the head
  * of a call through it?  No alias, no argument, no capture, no spawn. */
 typedef struct { const Binding *b; bool bad; } OnlyCalledUd;
@@ -3443,16 +3458,7 @@ static bool let_binding_spent_env_freeable(const Expr *e, uint32_t idx) {
     const struct Closure *c = init->as.closure_.closure;
     if (!c || !c->consumes_capture || !c->fn) return false;
     if (c->emit_state && c->emit_state->spawn_shared) return false;
-    if (!closure_result_free_of_env(c)) {
-        /* An opaque word -- `(fn [] : Res w)` handing the capture out -- is
-         * a copy of the slot, never a pointer into the box. */
-        const Type *rt = c->fn->body ? &c->fn->body->type : &c->fn->return_type;
-        if (!(rt->kind == TY_ADT && rt->as.adt_.def && rt->as.adt_.def->is_opaque &&
-              !rt->as.adt_.def->opaque_base_is_ptr) ||
-            c->is_shift_receiver || c->is_effect_payload ||
-            closure_body_inline_c_touches_env(c))
-            return false;
-    }
+    if (!closure_spent_result_free_of_box(c)) return false;
     OnlyCalledUd u = { b, false };
     only_called_walk(e->as.let_.body, &u);
     for (uint32_t j = 0; j < e->as.let_.n && !u.bad; j++)
@@ -3531,8 +3537,12 @@ static bool let_sole_use_is_spawn_impl(const Expr *e, uint32_t idx, bool later_o
     if (b->type.kind != TY_FN || !b->type.as.fn.boxed) return false;
     const struct Closure *c = init->as.closure_.closure;
     if (!c || c->n_captures == 0) return false;
+    /* call-once-closures-missing cost 3: a lambda that spends a capture and
+     * clears its header when it runs leaves the spawn a box to free alone. */
     if (!(closure_env_drop_is_shallow(c) || closure_env_drop_frees_box_only(c) ||
-          closure_env_drop_ok_under_scalar_result(c))) return false;
+          closure_env_drop_ok_under_scalar_result(c) ||
+          (closure_thunk_clears_header(c) && closure_spent_result_free_of_box(c))))
+        return false;
     SpawnUseUd u = { b, 0, 0, 0, false };
     spawn_use_walk(e->as.let_.body, &u);
     for (uint32_t j = later_only ? idx + 1 : 0; j < e->as.let_.n; j++)
@@ -8531,6 +8541,7 @@ static char *emit_let_value(EmitCtx *ctx, Buf *body, const Expr *e) {
     char **env_free_names = NULL;
     /* A spent closure's box, freed alone (let_binding_spent_env_freeable). */
     char **spent_free_names = NULL;
+    bool *spent_free_glue = NULL;   /* the thunk clears the header: drop it */
     uint32_t n_spent_free = 0;
     uint32_t n_env_free = 0;
     /* catch-unwind-thunk-closure-leak (Part 2): C names of let-bound,
@@ -8674,6 +8685,14 @@ static char *emit_let_value(EmitCtx *ctx, Buf *body, const Expr *e) {
             } else if (let_binding_spent_env_freeable(e, i)) {
                 spent_free_names = (char **)realloc(spent_free_names,
                                                     (n_spent_free + 1) * sizeof(char *));
+                spent_free_glue = (bool *)realloc(spent_free_glue,
+                                                  (n_spent_free + 1) * sizeof(bool));
+                {
+                    const Expr *si = e->as.let_.bindings[i].init;
+                    while (si && si->kind == EX_ASCRIBE) si = si->as.ascribe_.inner;
+                    spent_free_glue[n_spent_free] =
+                        closure_thunk_clears_header(si->as.closure_.closure);
+                }
                 spent_free_names[n_spent_free++] =
                     name_for_binding(ctx, e->as.let_.bindings[i].binding);
             } else if (let_binding_box_freeable(e, i)) {
@@ -9079,10 +9098,14 @@ static char *emit_let_value(EmitCtx *ctx, Buf *body, const Expr *e) {
     free(env_free_names);
     for (uint32_t i = 0; i < n_spent_free; i++) {
         indent_buf(body, ctx->indent);
-        buf_printf(body, "if (%s) free((char *)(intptr_t)(%s) - sizeof(void *));\n",
-                   spent_free_names[i], spent_free_names[i]);
+        if (spent_free_glue[i])
+            buf_printf(body, "TUR_CLOSURE_DROP(%s);\n", spent_free_names[i]);
+        else
+            buf_printf(body, "if (%s) free((char *)(intptr_t)(%s) - sizeof(void *));\n",
+                       spent_free_names[i], spent_free_names[i]);
         free(spent_free_names[i]);
     }
+    free(spent_free_glue);
     free(spent_free_names);
 
     /* mut-cell-is-never-freed: release `^mut` cells whose capturing closures

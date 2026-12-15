@@ -7456,6 +7456,12 @@ static void emit_fn_def_body(EmitCtx *ctx, Buf *file, const Expr *e) {
                        env_var_name_buf,
                        env_name_eff->name,
                        env_param_name);
+            /* call-once-closures-missing: this call spends a capture; from
+             * here on the env's drop frees the box alone. */
+            if (closure_thunk_clears_header(fd->closure)) {
+                indent_buf(file, ctx->indent);
+                buf_printf(file, "*((void **)%s - 1) = NULL;\n", env_param_name);
+            }
             free(env_param_name);
             /* Store the env variable name for use in name_for_binding */
             ctx->env_var_name = strdup(env_var_name_buf);

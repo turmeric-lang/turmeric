@@ -126,7 +126,8 @@ What is still open:
   needs. `closure-affine-capture-call-once` leaks 72 B for its three called
   shapes, so it is not leak-checked.
 - **Cost 3, the spawn.** `(async (fn [] : Res w))` is accepted, as before;
-  the spawn still does not own the box.
+  the spawn still does not own the box. (A let-bound lambda spawned once is
+  owned by its spawn since 2026-12-15, see the last section.)
 - **Positions.** The rule is positional: an `if` / `match` arm or a `do`
   tail that a `let` binds is refused although the binding would carry the
   obligation, and so is a stdlib higher-order function whose parameter is not
@@ -181,11 +182,21 @@ written are hoisted into such a let, so they are covered too.
 `closure-affine-capture-call-once` leaks only its `viaparam` shape (24 B,
 was 72 B).
 
-Still open:
+A path that never calls the lambda (fixed the same day): the lambda's
+direct-style thunk clears its env's glue header on entry
+(`closure_thunk_clears_header`, `emit_core.c`; the prologue in
+`emit_fns.c`), and a NULL header is `tur_closure_drop`'s "free the base".
+So the let's drop is a plain `TUR_CLOSURE_DROP`: after a call it frees the
+box alone, and on a path without one it runs the full glue, which releases
+the capture. Fixture `closure-consuming-capture-uncalled-path-released`
+(leak-checked; compiled only -- the interpreter never frees a closure). A
+colored body, which the CPS backend may lower, keeps the box-only free.
 
-- A path that never calls the lambda leaks the capture (the box goes
-  without its glue). Freeing it per path -- the box after the call, the
-  full glue on a path without one -- needs the call site to clear the
-  binding.
-- A lambda handed to a `^unique` parameter: the callee does not own the
-  box (`viaparam`).
+Cost 3 (the same day): a let-bound such lambda whose one use is an `async`
+spawn is owned by the spawn now (`let_sole_use_is_spawn`), whose drop after
+the run frees the box alone. `closure-returning-affine-capture-once` is
+leak-clean and no longer a known leak.
+
+Still open: a lambda handed to a `^unique` parameter -- the callee does not
+own the box (`viaparam` in `closure-affine-capture-call-once`, 24 B) -- and
+an `async` of a lambda written at the spawn rather than bound by a `let`.

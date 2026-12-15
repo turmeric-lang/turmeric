@@ -1445,6 +1445,7 @@ bool closure_env_drop_frees_box_only(const struct Closure *c);
 bool closure_body_inline_c_touches_env(const struct Closure *c);
 bool closure_env_drop_ok_under_scalar_result(const struct Closure *c);
 bool closure_result_free_of_env(const struct Closure *c);
+bool closure_thunk_clears_header(const struct Closure *c);
 /* closure_binding_escapes for an owner that frees at the outermost DK entry's
  * exit (the CPS reap list): a `perform` in the scope is not an escape. */
 bool closure_binding_escapes_reaped(const Expr *e, const Binding *b);
