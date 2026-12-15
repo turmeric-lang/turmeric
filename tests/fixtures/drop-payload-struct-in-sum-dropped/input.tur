@@ -1,0 +1,60 @@
+;; matched-drop-payload-of-temporary-never-dropped, a sum holding a struct
+;; with a Drop field -- `(Option Box1)`, or a user sum with a `Box1` payload
+;; beside a Drop one.  The struct's Drop fields are what the payload owns, so
+;; a sum local, and a match binder that takes the struct out of a temporary,
+;; drop them when nothing hands them on.  `live` must stay 0 after every call.
+(defn ctr [op : int] : int
+  ```c
+  static int64_t a = 0, f = 0;
+  if (op == 0) return ++a;
+  if (op == 1) return ++f;
+  if (op == 2) return a;
+  return f;
+  ```)
+(defopaque ^affine Res :int)
+(defn mk [k : int] : Res (ctr 0) (:: k Res))
+(defn rel [w : Res] : void (ctr 1) (:: w int) nil)
+(definstance Drop [Res] (drop [x] : void (rel x)))
+(defn peek [^borrow w : Res] : int (:: w int))
+(defstruct Box1 [r : Res n : int])
+(defeffect Tick [] : int)
+(defn live [] : int (- (ctr 2) (ctr 3)))
+(defn mkb [] : (Option Box1) (Some (Box1 (mk 3) 1)))
+(defn take [b : Box1] : int (rel (.r b)) 7)
+(defdata Hold (H Box1 Res) (Nah))
+
+;; A sum local nothing reads.
+(defn unread [] : int (let [o (Some (Box1 (mk 3) 1))] 0))
+
+;; A sum local matched, its struct binder's field lent.
+(defn local-lent [] : int
+  (let [o (Some (Box1 (mk 3) 1))]
+    (match o (Some b) (peek (.r b)) (None) 0)))
+
+;; A temporary matched: the binder lends, reads a scalar field, moves the
+;; Drop field out, or hands the whole struct on.
+(defn temp-lent [] : int (match (mkb) (Some b) (peek (.r b)) (None) 0))
+(defn temp-scalar [] : int (match (mkb) (Some b) (.n b) (None) 0))
+(defn temp-field-moved [] : int (match (mkb) (Some b) (do (rel (.r b)) 1) (None) 0))
+(defn temp-handed-on [] : int (match (mkb) (Some b) (take b) (None) 0))
+(defn temp-returned [] : Box1 (match (mkb) (Some b) b (None) (Box1 (mk 9) 0)))
+
+;; A user sum with a struct payload beside a Drop one.
+(defn two-kinds [] : int
+  (let [h (H (Box1 (mk 1) 2) (mk 3))]
+    (match h (H b r) (+ (peek r) (peek (.r b))) (Nah) 0)))
+
+;; Live across a perform.
+(defn across-perform [] : int (let [o (mkb) x (perform (Tick))] (+ x 1)))
+
+(defn main [] : int
+  (println (unread)) (println (live))
+  (println (local-lent)) (println (live))
+  (println (temp-lent)) (println (live))
+  (println (temp-scalar)) (println (live))
+  (println (temp-field-moved)) (println (live))
+  (println (temp-handed-on)) (println (live))
+  (let [b (temp-returned)] (println (peek (.r b))) (rel (.r b))) (println (live))
+  (println (two-kinds)) (println (live))
+  (println (handle (across-perform) (Tick [] k) (resume k 7))) (println (live))
+  0)

@@ -4,11 +4,12 @@
 > binder that takes a Drop payload out of a scrutinee temporary drops it, and
 > a struct or sum `let` local that only lends its payload drops it at scope
 > exit (below). Since 2026-12-15 a payload moved on one arm of the body's
-> tail `if` / `match` is dropped on the other arms, and a struct field that
-> is a sum holding a Drop value is dropped too. Open: a local captured by a
-> lambda, a sum holding an aggregate with a Drop field (`(Option Box1)`), a
-> `^mut` local's `set!`, and a payload moved on one path the arm rule
-> declines (below).
+> tail `if` / `match` is dropped on the other arms, a struct field that is a
+> sum holding a Drop value is dropped, and so is a sum holding a struct with
+> a Drop field (`(Option Box1)`). Open: a local captured by a lambda, a
+> `^mut` local's `set!`, deeper nesting (a struct field holding a struct, a
+> sum payload holding a struct with a sum field), and a payload moved on one
+> path the arm rule declines (below).
 
 **Severity: low-medium (a Drop instance that never runs, once per match).**
 Filed 2026-11-30; found while checking
@@ -127,6 +128,24 @@ interpreter's multi-shot path accepts a defer whose body is such a match
 stack. Fixture `drop-payload-of-sum-field-dropped` (no payload, a lent
 payload, one moved on one arm, two Drop payloads beside a Drop field, live
 across a perform), and a case in the `-multishot` twin.
+
+### A sum holding a struct with a Drop field (2026-12-15)
+
+`(Some (Box1 (mk 3) 1))`: the payload is a struct, which has no Drop
+instance, so neither a sum local's drop nor a match binder's saw it. A
+non-generic by-value struct with a Drop field (`struct_drop_fields_def`) now
+counts as owning those fields: `binder_drop_call` drops a binder of that type
+field by field, `binder_drop_escapes` asks of each Drop field whether the arm
+hands it on (or the whole struct), and `sum_may_hold_drop` accepts such a
+payload. So a sum local, and a match binder taking the struct out of a
+temporary, drop the fields when nothing hands them on. As for a sum of a
+Drop opaque, such a local live across a perform a `^multishot` handler
+answers is refused (TUR-E0500, "bind it after the perform"). Fixture
+`drop-payload-struct-in-sum-dropped`.
+
+Left: the payload moved on one arm of a `match` on the local itself (the
+arm rule stops at a scrutinee naming the local), and a struct payload whose
+own fields are sums.
 
 ## Why it matters next door
 

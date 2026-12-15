@@ -3844,6 +3844,87 @@ static Expr *elab_spec_drop_glue_defer(Elab *e, Binding *b, Span span) {
  * double Drop. */
 typedef struct { const Binding *b; uint32_t fi; Elab *e; } DropFieldUseUd;
 static bool drop_field_use_escapes(const Expr *x, const DropFieldUseUd *u);
+
+/* A non-generic by-value struct with a field of a move-only Drop type --
+ * `Box1` -- held as a sum's payload, `(Option Box1)`, and so bound by a match
+ * binder.  Owning the struct is owning those fields: its drop is theirs. */
+static const AdtDef *struct_drop_fields_def(Elab *e, const Type *t) {
+    if (!t || t->kind != TY_ADT) return NULL;
+    const AdtDef *ad = t->as.adt_.def;
+    if (!ad || ad->n_ctors != 1 || ad->is_heap || ad->is_opaque ||
+        ad->n_type_params > 0 || !adt_is_byvalue_product(ad) || !ad->ctors[0])
+        return NULL;
+    for (uint32_t fi = 0; fi < ad->ctors[0]->n_fields; fi++) {
+        const Type *ft = ad->ctors[0]->fields[fi].full_type;
+        if (ft && elab_sole_owner_drop_inst(e, ft)) return ad;
+    }
+    return NULL;
+}
+
+/* Does match binder `rb` own a Drop value -- itself, or a Drop field of a
+ * struct it is -- that its arm hands on rather than only lends? */
+static bool binder_drop_escapes(Elab *e, const Binding *rb, const Expr *body,
+                                const Expr *guard) {
+    if (elab_sole_owner_drop_inst(e, &rb->type)) {
+        DropFieldUseUd u = { rb, UINT32_MAX, NULL };
+        return drop_field_use_escapes(body, &u) || drop_field_use_escapes(guard, &u);
+    }
+    const AdtDef *ad = struct_drop_fields_def(e, &rb->type);
+    if (!ad) return false;
+    if (rb->is_moved) return true;
+    for (uint32_t fi = 0; fi < ad->ctors[0]->n_fields; fi++) {
+        const Type *ft = ad->ctors[0]->fields[fi].full_type;
+        if (!ft || !elab_sole_owner_drop_inst(e, ft)) continue;
+        DropFieldUseUd u = { rb, fi, e };
+        if (drop_field_use_escapes(body, &u) || drop_field_use_escapes(guard, &u))
+            return true;
+    }
+    return false;
+}
+
+/* The drop of what binder `rb` owns: `(<Drop.drop> rb)`, or, for a struct,
+ * `(do (<Drop.drop> (.f rb)) ...)` over its Drop fields.  NULL: nothing. */
+static Expr *binder_drop_call(Elab *e, Binding *rb, Span span) {
+    struct TypeClassInstance *di = elab_sole_owner_drop_inst(e, &rb->type);
+    if (di) {
+        Expr *v = expr_new(e->arena, EX_VAR, rb->type, span);
+        v->as.var.binding = rb;
+        Expr *call = expr_new(e->arena, EX_CALL, TYPE_NIL, span);
+        call->as.call_.fn_binding = di->method_impls[0]->binding;
+        call->as.call_.n_args = 1;
+        call->as.call_.args = (Expr **)arena_alloc(e->arena, sizeof(Expr *));
+        call->as.call_.args[0] = v;
+        return call;
+    }
+    const AdtDef *ad = struct_drop_fields_def(e, &rb->type);
+    if (!ad) return NULL;
+    const CtorDef *ctor = ad->ctors[0];
+    Expr **its = (Expr **)arena_alloc(e->arena, (ctor->n_fields + 1) * sizeof(Expr *));
+    uint32_t n = 0;
+    for (uint32_t fi = 0; fi < ctor->n_fields; fi++) {
+        const Type *ft = ctor->fields[fi].full_type;
+        struct TypeClassInstance *fdi = ft ? elab_sole_owner_drop_inst(e, ft) : NULL;
+        if (!fdi) continue;
+        Expr *v = expr_new(e->arena, EX_VAR, rb->type, span);
+        v->as.var.binding = rb;
+        Expr *gf = expr_new(e->arena, EX_GET_FIELD, *ft, span);
+        gf->as.get_field_.struct_expr = v;
+        gf->as.get_field_.field_idx = fi;
+        gf->as.get_field_.adt_def = ad;
+        gf->as.get_field_.adt_ctor = ctor;
+        Expr *call = expr_new(e->arena, EX_CALL, TYPE_NIL, span);
+        call->as.call_.fn_binding = fdi->method_impls[0]->binding;
+        call->as.call_.n_args = 1;
+        call->as.call_.args = (Expr **)arena_alloc(e->arena, sizeof(Expr *));
+        call->as.call_.args[0] = gf;
+        its[n++] = call;
+    }
+    its[n++] = expr_new(e->arena, EX_NIL_LIT, TYPE_NIL, span);
+    Expr *d = expr_new(e->arena, EX_DO, TYPE_NIL, span);
+    d->as.do_.items = its;
+    d->as.do_.n = n;
+    return d;
+}
 static bool drop_field_use_visit(const Expr *x, void *ud) {
     return drop_field_use_escapes(x, (const DropFieldUseUd *)ud);
 }
@@ -3910,10 +3991,10 @@ static bool drop_field_use_escapes(const Expr *x, const DropFieldUseUd *u) {
             if (a->pattern.is_var && a->pattern.var_binding) return true;
             for (uint32_t bi = 0; bi < a->pattern.n_bindings; bi++) {
                 Binding *rb = a->pattern.bindings[bi];
-                if (!rb || !elab_sole_owner_drop_inst(u->e, &rb->type)) continue;
-                DropFieldUseUd ru = { rb, UINT32_MAX, NULL };
-                if (rb->is_moved || drop_field_use_escapes(a->body, &ru) ||
-                    drop_field_use_escapes(a->guard, &ru))
+                if (!rb || (!elab_sole_owner_drop_inst(u->e, &rb->type) &&
+                            !struct_drop_fields_def(u->e, &rb->type)))
+                    continue;
+                if (rb->is_moved || binder_drop_escapes(u->e, rb, a->body, a->guard))
                     return true;
             }
             if (drop_field_use_escapes(a->guard, u) ||
@@ -4029,15 +4110,9 @@ static bool byval_capture_escapes_let(const Expr *body, const LetBinding *binds,
  * lends (a `^borrow` argument) is dropped at the arm's end.  A binder the
  * arm uses in any other way has handed the payload on, and keeps the old
  * answer (no drop). */
-static Expr *drop_binder_defer(Elab *e, Binding *rb, struct TypeClassInstance *di,
-                               Span span) {
-    Expr *v = expr_new(e->arena, EX_VAR, rb->type, span);
-    v->as.var.binding = rb;
-    Expr *call = expr_new(e->arena, EX_CALL, TYPE_NIL, span);
-    call->as.call_.fn_binding = di->method_impls[0]->binding;
-    call->as.call_.n_args = 1;
-    call->as.call_.args = (Expr **)arena_alloc(e->arena, sizeof(Expr *));
-    call->as.call_.args[0] = v;
+static Expr *drop_binder_defer(Elab *e, Binding *rb, Span span) {
+    Expr *call = binder_drop_call(e, rb, span);
+    if (!call) return NULL;
     Expr *d = expr_new(e->arena, EX_DEFER, TYPE_NIL, span);
     d->as.defer_.body = call;
     Binding **caps = (Binding **)arena_alloc(e->arena, sizeof(Binding *));
@@ -4061,13 +4136,12 @@ void elab_match_drop_owned_binders(Elab *e, const Expr *scrutinee,
         for (uint32_t bi = 0; bi < a->pattern.n_bindings && n < 16; bi++) {
             Binding *rb = a->pattern.bindings[bi];
             if (!rb || rb->is_moved || rb->is_global) continue;
-            struct TypeClassInstance *di = elab_sole_owner_drop_inst(e, &rb->type);
-            if (!di) continue;
-            DropFieldUseUd u = { rb, UINT32_MAX, NULL };
-            if (drop_field_use_escapes(a->body, &u) ||
-                drop_field_use_escapes(a->guard, &u))
+            if (!elab_sole_owner_drop_inst(e, &rb->type) &&
+                !struct_drop_fields_def(e, &rb->type))
                 continue;
-            drops[n++] = drop_binder_defer(e, rb, di, a->body->span);
+            if (binder_drop_escapes(e, rb, a->body, a->guard)) continue;
+            Expr *d = drop_binder_defer(e, rb, a->body->span);
+            if (d) drops[n++] = d;
         }
         if (n == 0) continue;
         Expr **items = (Expr **)arena_alloc(e->arena, (n + 1) * sizeof(Expr *));
@@ -4105,13 +4179,16 @@ static const AdtDef *sum_drop_def(const Type *t) {
 static bool sum_may_hold_drop(Elab *e, const Type *t, const AdtDef *ad) {
     if (t->kind == TY_APP) {
         for (const Type *x = t; x && x->kind == TY_APP; x = x->as.app.fn)
-            if (x->as.app.arg && elab_sole_owner_drop_inst(e, x->as.app.arg)) return true;
+            if (x->as.app.arg && (elab_sole_owner_drop_inst(e, x->as.app.arg) ||
+                                  struct_drop_fields_def(e, x->as.app.arg)))
+                return true;
         return false;
     }
     for (uint32_t ci = 0; ci < ad->n_ctors; ci++)
         for (uint32_t fi = 0; ad->ctors[ci] && fi < ad->ctors[ci]->n_fields; fi++) {
             const Type *ft = ad->ctors[ci]->fields[fi].full_type;
-            if (ft && elab_sole_owner_drop_inst(e, ft)) return true;
+            if (ft && (elab_sole_owner_drop_inst(e, ft) || struct_drop_fields_def(e, ft)))
+                return true;
         }
     return false;
 }
@@ -4163,16 +4240,8 @@ static Expr *sum_drop_defer_at(Elab *e, Binding *b, const char *field, const Typ
         uint32_t nc = 0;
         for (uint32_t bi = 0; bi < a->pattern.n_bindings && nc < 16; bi++) {
             Binding *rb = a->pattern.bindings[bi];
-            struct TypeClassInstance *di =
-                rb ? elab_sole_owner_drop_inst(e, &rb->type) : NULL;
-            if (!di) continue;
-            Expr *v = expr_new(e->arena, EX_VAR, rb->type, span);
-            v->as.var.binding = rb;
-            Expr *call = expr_new(e->arena, EX_CALL, TYPE_NIL, span);
-            call->as.call_.fn_binding = di->method_impls[0]->binding;
-            call->as.call_.n_args = 1;
-            call->as.call_.args = (Expr **)arena_alloc(e->arena, sizeof(Expr *));
-            call->as.call_.args[0] = v;
+            Expr *call = rb ? binder_drop_call(e, rb, span) : NULL;
+            if (!call) continue;
             calls[nc++] = call;
         }
         if (nc == 0) continue;
