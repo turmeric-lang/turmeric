@@ -3843,6 +3843,10 @@ static Expr *elab_spec_drop_glue_defer(Elab *e, Binding *b, Span span) {
  * keeps its hands off.  Refusing costs the old leak; guessing would cost a
  * double Drop. */
 typedef struct { const Binding *b; uint32_t fi; Elab *e; } DropFieldUseUd;
+/* DropFieldUseUd.fi for a struct root whose every owning field is watched (a
+ * match binder of `Box1`): any field read that can own a Drop value hands it
+ * on.  Needs `e`. */
+#define DROP_FI_ANY (UINT32_MAX - 1u)
 static bool drop_field_use_escapes(const Expr *x, const DropFieldUseUd *u);
 
 static const AdtDef *sum_drop_def(const Type *t);
@@ -4053,14 +4057,17 @@ static bool drop_field_use_escapes(const Expr *x, const DropFieldUseUd *u) {
     case EX_GET_FIELD: {
         const Expr *s = x->as.get_field_.struct_expr;
         if (s && s->kind == EX_VAR && s->as.var.binding == u->b)
-            return x->as.get_field_.field_idx == u->fi;   /* another field: a read */
+            return u->fi == DROP_FI_ANY
+                       ? (u->e && type_owns_drop_deep(u->e, &x->type))
+                       : x->as.get_field_.field_idx == u->fi;   /* another field: a read */
         /* A deeper read, `(.n (.b o))`, under field fi hands on only what
          * the value it selects can own: a scalar beside a Drop field is a
          * read. */
         uint32_t first = UINT32_MAX;
         const Expr *r = drop_field_chain_root(x, &first);
         if (u->e && r && r->kind == EX_VAR && r->as.var.binding == u->b)
-            return first == u->fi && type_owns_drop_deep(u->e, &x->type);
+            return (first == u->fi || u->fi == DROP_FI_ANY) &&
+                   type_owns_drop_deep(u->e, &x->type);
         return drop_field_use_escapes(s, u);
     }
     case EX_CALL: {
@@ -4439,6 +4446,7 @@ typedef struct {
     uint32_t fi; const Type *ft; struct TypeClassInstance *di; Span span;
     bool sum;   /* drop the whole sum local (sum_drop_defer), not field fi */
     bool deep;  /* field fi is a struct owning a Drop value (drop_field_deep_defer) */
+    bool binder;   /* b is a match binder: drop what it owns (drop_binder_defer) */
 } DropFieldArmMk;
 static bool drop_field_into_arms(Elab *e, Expr **slot, const DropFieldUseUd *u,
                                  const DropFieldArmMk *mk, int depth) {
@@ -4448,7 +4456,8 @@ static bool drop_field_into_arms(Elab *e, Expr **slot, const DropFieldUseUd *u,
         if (x->type.kind == TY_NEVER || elab_tail_leaves(x)) return false;
         Expr **items = (Expr **)arena_alloc(e->arena, 2 * sizeof(Expr *));
         items[0] = x;
-        items[1] = mk->sum ? (mk->fi == UINT32_MAX
+        items[1] = mk->binder ? drop_binder_defer(e, mk->b, mk->span)
+                 : mk->sum ? (mk->fi == UINT32_MAX
                                   ? sum_drop_defer(e, mk->b, mk->ad, mk->span)
                                   : sum_drop_defer_at(e, mk->b, mk->ctor->fields[mk->fi].name,
                                                       mk->ft, mk->ad, mk->span))
@@ -4475,13 +4484,44 @@ static bool drop_field_into_arms(Elab *e, Expr **slot, const DropFieldUseUd *u,
         any |= drop_field_into_arms(e, &x->as.if_.then_, u, mk, depth + 1);
         any |= drop_field_into_arms(e, &x->as.if_.else_or_null, u, mk, depth + 1);
         return any;
-    case EX_MATCH:
+    case EX_MATCH: {
+        /* A match on the sum local itself: its arms' binders hold the payload.
+         * Each binder that owns a Drop value is walked on its own, as a root:
+         * the paths of its arm that never hand it on drop it, and an arm that
+         * lends it throughout drops it at its end.  An arm binding the whole
+         * value, or naming the local, is left alone. */
+        const Expr *sc = x->as.match_.scrutinee;
+        while (sc && sc->kind == EX_ASCRIBE) sc = sc->as.ascribe_.inner;
+        if (mk->sum && !mk->binder && mk->fi == UINT32_MAX && sc &&
+            sc->kind == EX_VAR && sc->as.var.binding == mk->b) {
+            for (uint32_t i = 0; i < x->as.match_.n_arms; i++) {
+                MatchArm *a = &x->as.match_.arms[i];
+                if (a->pattern.is_var && a->pattern.var_binding) continue;
+                if (drop_field_use_escapes(a->guard, u) ||
+                    drop_field_use_escapes(a->body, u))
+                    continue;
+                for (uint32_t bi = 0; bi < a->pattern.n_bindings; bi++) {
+                    Binding *rb = a->pattern.bindings[bi];
+                    if (!rb) continue;
+                    bool whole = elab_sole_owner_drop_inst(e, &rb->type) != NULL;
+                    if (!whole && !struct_drop_fields_def(e, &rb->type)) continue;
+                    DropFieldUseUd ub = { rb, whole ? UINT32_MAX : DROP_FI_ANY, e };
+                    if (rb->is_moved || drop_field_use_escapes(a->guard, &ub)) continue;
+                    DropFieldArmMk mb = *mk;
+                    mb.b = rb;
+                    mb.binder = true;
+                    any |= drop_field_into_arms(e, &a->body, &ub, &mb, depth + 1);
+                }
+            }
+            return any;
+        }
         if (drop_field_use_escapes(x->as.match_.scrutinee, u)) return false;
         for (uint32_t i = 0; i < x->as.match_.n_arms; i++)
             if (drop_field_use_escapes(x->as.match_.arms[i].guard, u)) return false;
         for (uint32_t i = 0; i < x->as.match_.n_arms; i++)
             any |= drop_field_into_arms(e, &x->as.match_.arms[i].body, u, mk, depth + 1);
         return any;
+    }
     case EX_DO: {
         uint32_t n = x->as.do_.n;
         if (n == 0) return false;
@@ -4604,7 +4644,8 @@ Expr *elab_drop_field_scope_drops(Elab *e, LetBinding *binds, uint32_t n_binds,
                 for (uint32_t j = 0; j < n_binds && !sib; j++)
                     if (j != k && drop_field_use_escapes(binds[j].init, &u)) sib = true;
                 if (!sib) {
-                    DropFieldArmMk mk = { b, sd, NULL, UINT32_MAX, NULL, NULL, span, true, false };
+                    DropFieldArmMk mk = { b, sd, NULL, UINT32_MAX, NULL, NULL, span, true,
+                                          false, false };
                     (void)drop_field_into_arms(e, &body, &u, &mk, 0);
                 }
                 continue;
@@ -4647,7 +4688,7 @@ Expr *elab_drop_field_scope_drops(Elab *e, LetBinding *binds, uint32_t n_binds,
             if (sib) continue;
             if (drop_field_use_escapes(body, &u)) {
                 DropFieldArmMk mk = { b, fsd ? fsd : ad, ctor, fi, ft, di, span,
-                                      fsd != NULL, deep };
+                                      fsd != NULL, deep, false };
                 (void)drop_field_into_arms(e, &body, &u, &mk, 0);
                 continue;
             }

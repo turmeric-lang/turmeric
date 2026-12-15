@@ -8,8 +8,9 @@
 > sum holding a Drop value is dropped, and so is a sum holding a struct with
 > a Drop field (`(Option Box1)`), a `^mut` local's `set!` drops the value
 > it overwrites, and a struct nested in a struct, or a struct with a sum
-> field held in a sum, is released leaf by leaf. Open: a local captured by a
-> lambda, and a payload moved on one path the arm rule declines (below).
+> field held in a sum, is released leaf by leaf, and a payload moved on one
+> arm of a `match` on the local itself is dropped on the others. Open: a
+> local captured by a lambda, and the shapes the arm rule declines (below).
 
 **Severity: low-medium (a Drop instance that never runs, once per match).**
 Filed 2026-11-30; found while checking
@@ -143,9 +144,9 @@ Drop opaque, such a local live across a perform a `^multishot` handler
 answers is refused (TUR-E0500, "bind it after the perform"). Fixture
 `drop-payload-struct-in-sum-dropped`.
 
-Left: the payload moved on one arm of a `match` on the local itself (the
-arm rule stops at a scrutinee naming the local), and a struct payload whose
-own fields are sums.
+Left (then): the payload moved on one arm of a `match` on the local itself
+-- since fixed, below -- and a struct payload whose own fields are sums
+(fixed with deeper nesting, below).
 
 ### A `^mut` local's `set!` (2026-12-15)
 
@@ -202,6 +203,24 @@ field, a performing function).
 As for a direct Drop field, such a local live across a perform a
 `^multishot` handler answers is refused (TUR-E0500); before, it was accepted
 and leaked.
+
+### A move inside a match on the local itself (2026-12-15)
+
+`(let [o (Some (mk 3))] (match o (Some r) (if c (do (rel r) 1) (peek r))
+(None) 0))`: the arm rule stopped at a scrutinee naming the local, so the
+payload leaked on every path that kept it. `drop_field_into_arms` now
+treats such a match by its binders: each binder that owns a Drop value --
+a Drop opaque, or a struct owning one, whose field reads are watched as a
+whole (`DROP_FI_ANY`) -- is walked as a root of its own
+(`DropFieldArmMk.binder`, dropped by `drop_binder_defer`), so the paths of
+its arm that never hand it on drop it, and an arm that only lends it drops
+it at its end. Two binders of one arm are each placed on their own paths.
+An arm that binds the whole value, or names the local, is left alone.
+Fixture `drop-payload-moved-in-match-on-local`.
+
+Still declined: an alias of the binder (`(let [q r] ...)`), a loop that
+moves it, an arm that leaves (`return`), and a program that may resume a
+continuation twice (the drops are resume_once_drops).
 
 ## Why it matters next door
 
