@@ -31,7 +31,13 @@
 #                                i32 address on both sides.
 #   TUR_WASM_JIT_EXTRA_HEADERS   header files copied into /sysinclude by
 #                                basename (raylib.h), for the program's
-#                                inline C to #include.
+#                                inline C to #include.  FILE@REL puts one at
+#                                /sysinclude/REL instead
+#                                (manifoldc.h@manifold/manifoldc.h).
+#   TUR_WASM_JIT_LINK_OBJECTS    objects and archives linked in but given no
+#                                import-table rows: a library's internals that
+#                                only the EXTRA_OBJECTS call (Manifold's C++
+#                                behind its C API).
 #   TUR_WASM_JIT_EXTRA_LINK      extra emcc link flags, word-split (-sUSE_GLFW=3,
 #                                an --embed-file of a spice's src/, ...).
 #
@@ -196,6 +202,14 @@ for _attempt in 1 2 3 4 5 6 7 8; do
 done
 [ "$symtab_ok" = 1 ] || { cat "$OUT/symtab-cc.log" >&2; exit 1; }
 
+# The link-only extras: linked, never read by the generator.
+LINK_OBJS=()
+# shellcheck disable=SC2086
+for x in ${TUR_WASM_JIT_LINK_OBJECTS:-}; do
+  [ -f "$x" ] || { echo "build-module.sh: TUR_WASM_JIT_LINK_OBJECTS: no $x" >&2; exit 2; }
+  LINK_OBJS+=("$x")
+done
+
 # --- 3. headers --------------------------------------------------------------
 HDR=$OUT/hdr
 rm -rf "$HDR"
@@ -214,9 +228,13 @@ cp "$ROOT/src/runtime/hamt.h" "$HDR/src/runtime/hamt.h"
 cp "$HERE/stdatomic.h" "$HDR/sysinclude/stdatomic.h"
 cp "$ROOT/src/turi/r7rs_embed.h" "$HDR/src/turi/r7rs_embed.h"
 # shellcheck disable=SC2086
-for h in ${TUR_WASM_JIT_EXTRA_HEADERS:-}; do
+for spec in ${TUR_WASM_JIT_EXTRA_HEADERS:-}; do
+  h=${spec%%@*}
+  rel=$(basename "$h")
+  [ "$spec" = "$h" ] || rel=${spec#*@}
   [ -f "$h" ] || { echo "build-module.sh: TUR_WASM_JIT_EXTRA_HEADERS: no $h" >&2; exit 2; }
-  cp "$h" "$HDR/sysinclude/$(basename "$h")"
+  mkdir -p "$HDR/sysinclude/$(dirname "$rel")"
+  cp "$h" "$HDR/sysinclude/$rel"
 done
 
 # --- 4. link -----------------------------------------------------------------
@@ -239,7 +257,8 @@ METHODS=stringToUTF8,UTF8ToString,lengthBytesUTF8,ccall,cwrap,FS,ENV,wasmTable,a
 # stays off here rather than turning a stack check into a behaviour change.
 # shellcheck disable=SC2086
 emcc "$OUT"/obj/*.o "$OUT/symtab.o" "$OUT/symtab_rt.o" "$OUT/stubs.o" \
-  ${EXTRA_OBJS[@]+"${EXTRA_OBJS[@]}"} ${TUR_WASM_JIT_EXTRA_LINK:-} -o "$OUT/turmeric-jit.js" \
+  ${EXTRA_OBJS[@]+"${EXTRA_OBJS[@]}"} ${LINK_OBJS[@]+"${LINK_OBJS[@]}"} \
+  ${TUR_WASM_JIT_EXTRA_LINK:-} -o "$OUT/turmeric-jit.js" \
   --pre-js "$PKG/stdlib.data.js" -sFORCE_FILESYSTEM=1 \
   --embed-file "$HDR/sysinclude@/sysinclude" \
   --embed-file "$HDR/src@/src" \

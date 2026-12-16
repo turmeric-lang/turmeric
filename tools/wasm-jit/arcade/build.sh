@@ -15,9 +15,20 @@
 #
 #   RAYLIB_LIB=<web libraylib.a>   use this archive instead of building one
 #                                  into OUT_DIR/raylib (build-raylib.sh)
+#   MANIFOLD_SRC=<Manifold v3.5.5 checkout>
+#                                  also link Manifold (build-manifold.sh, into
+#                                  OUT_DIR/manifold): its C API gets import-
+#                                  table rows and its headers /sysinclude, so
+#                                  the manifold spice's inline C runs, and the
+#                                  default list gains manifold and
+#                                  manifold-raylib
+#   MANIFOLD_DIR=<dir>             use build-manifold.sh output already there
+#                                  instead of building from MANIFOLD_SRC
 #   TUR_ARCADE_SPICE_LIST="a b"    the spices to package (default: raylib
-#                                  math raygui ecs ecs-raylib); the list must
-#                                  be closed under each spice's :spices deps
+#                                  math raygui ecs ecs-raylib, and manifold
+#                                  manifold-raylib with Manifold); the list
+#                                  must be closed under each spice's :spices
+#                                  deps
 #   TUR_WASM_BUILD_DIR=<dir>       the configured -DTUR_WASM=ON build whose
 #                                  wasm-jit/sources.txt and stdlib-pkg/ the
 #                                  module is made from (default build-wasm/)
@@ -51,7 +62,30 @@ if [ -z "${RAYLIB_LIB:-}" ]; then
 fi
 [ -f "$RAYLIB_LIB" ] || { echo "build.sh: no $RAYLIB_LIB" >&2; exit 2; }
 
-SPICE_LIST=${TUR_ARCADE_SPICE_LIST:-raylib math raygui ecs ecs-raylib}
+# Manifold (optional): its C API is called by the manifold spice's inline C
+# and c/manifold/turmanifold.c, so it is linked with import-table rows; its
+# C++ internals only by the link.
+MANIFOLD_INC=""
+MANIFOLD_OBJS=""
+MANIFOLD_LINK=""
+MANIFOLD_HDRS=""
+if [ -n "${MANIFOLD_SRC:-}" ] && [ -z "${MANIFOLD_DIR:-}" ]; then
+  bash "$HERE/build-manifold.sh" "$MANIFOLD_SRC" "$OUT/manifold"
+  MANIFOLD_DIR=$OUT/manifold
+fi
+DEFAULT_SPICES="raylib math raygui ecs ecs-raylib"
+if [ -n "${MANIFOLD_DIR:-}" ]; then
+  [ -f "$MANIFOLD_DIR/libmanifoldc.a" ] || { echo "build.sh: no $MANIFOLD_DIR/libmanifoldc.a" >&2; exit 2; }
+  MANIFOLD_INC=$MANIFOLD_DIR/include
+  MANIFOLD_OBJS=" $MANIFOLD_DIR/libmanifoldc.a"
+  MANIFOLD_LINK="$MANIFOLD_DIR/libmanifold.a $MANIFOLD_DIR/libClipper2.a"
+  for h in manifoldc.h types.h; do
+    MANIFOLD_HDRS="$MANIFOLD_HDRS $MANIFOLD_INC/manifold/$h@manifold/$h"
+  done
+  DEFAULT_SPICES="$DEFAULT_SPICES manifold manifold-raylib"
+fi
+
+SPICE_LIST=${TUR_ARCADE_SPICE_LIST:-$DEFAULT_SPICES}
 
 # The spices' own C (pack-spices.py --native): each :c-sources file compiled
 # the way the module's own objects are (pthread, wasm EH, -O2), against
@@ -71,21 +105,25 @@ while read -r kind name path incs; do
       mkdir -p "$(dirname "$obj")"
       inc_flags=()
       for i in $incs; do inc_flags+=("-I$i"); done
+      [ -z "$MANIFOLD_INC" ] || inc_flags+=("-I$MANIFOLD_INC")
       emcc -c "$path" -o "$obj" -I"$RAYLIB_SRC/src" "${inc_flags[@]}" \
         -pthread -fwasm-exceptions -O2
       NATIVE_OBJS="$NATIVE_OBJS $obj" ;;
-    hdr) NATIVE_HDRS="$NATIVE_HDRS $path" ;;
+    hdr) NATIVE_HDRS="$NATIVE_HDRS $path@$incs" ;;
     "") ;;
     *) echo "build.sh: pack-spices.py --native: unexpected line '$kind'" >&2; exit 1 ;;
   esac
 done <<< "$NATIVE"
 
 export TUR_WASM_JIT_JSPI=1
-export TUR_WASM_JIT_EXTRA_OBJECTS="$RAYLIB_LIB$NATIVE_OBJS"
-export TUR_WASM_JIT_EXTRA_HEADERS="$RAYLIB_SRC/src/raylib.h$NATIVE_HDRS"
+export TUR_WASM_JIT_EXTRA_OBJECTS="$RAYLIB_LIB$NATIVE_OBJS$MANIFOLD_OBJS"
+export TUR_WASM_JIT_LINK_OBJECTS="$MANIFOLD_LINK"
+export TUR_WASM_JIT_EXTRA_HEADERS="$RAYLIB_SRC/src/raylib.h$NATIVE_HDRS$MANIFOLD_HDRS"
 # The GL flags pkg_web_compose_link_flags (src/compiler/pkg.c) gives a
 # :web :canvas :gl :es3 project.
 export TUR_WASM_JIT_EXTRA_LINK="-sUSE_GLFW=3 -sGL_ENABLE_GET_PROC_ADDRESS -sMAX_WEBGL_VERSION=2"
+# Manifold is C++: link libc++ and libc++abi, as em++ would.
+[ -z "${MANIFOLD_DIR:-}" ] || TUR_WASM_JIT_EXTRA_LINK="$TUR_WASM_JIT_EXTRA_LINK -sDEFAULT_TO_CXX"
 bash "$ROOT/tools/wasm-jit/build-module.sh" "$OUT/wasm-jit" "$BUILD/wasm-jit/sources.txt" \
   "$(tr -d '\n' < "$ROOT/VERSION")" "${TUR_MIR_SOURCE_DIR:-$ROOT/external/mir}" "$BUILD/stdlib-pkg"
 # shellcheck disable=SC2086
