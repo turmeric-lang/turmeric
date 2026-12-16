@@ -756,6 +756,14 @@ the flag forced on (a user experiments file enabling it for every fixture):
     [owned-unwrap-or-fresh-default-leaks](../reported/owned-unwrap-or-fresh-default-leaks.md).
   - Results: suite 5225/0; forced on, the same 194 failures; turi 4020/0;
     forced-on leak gate over the same slice, 308/0.
+- **A callee that changes the unwrapped value (2026-12-16).** `(let [v
+  (unwrap-or o D)] (vec-push! v k) v)`, or the same with a hand `match`,
+  leaked the default inside the function and the value in every caller.
+  - Fixed by `ov_cond_later_init`, `ov_let_cond_init_fresh`,
+    `g_ov_rpay_walk`, and the `unwrap-or` splice over a parameter.
+  - Fixture `owned-unwrap-or-callee-changes-value`.
+  - Results: suite 5226/0; forced on, the same 194 failures; turi 4021/0;
+    forced-on leak slice 309/0.
 - **`tests/run.sh` ignores a user experiments file.** It sets
   `XDG_CONFIG_HOME` to an empty temporary directory (UC-3), so
   `XDG_CONFIG_HOME=<dir with the flag> TUR_FORCE=1 bash tests/run.sh` runs

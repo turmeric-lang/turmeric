@@ -99,11 +99,22 @@ Still leaking:
   `o`'s payload, so an owner over it would double-free on the other path.
 - `o` read again after the call, `o` unwrapped twice, or `o` a `^mut`
   local.
-- A function that binds the unwrapped value and changes it before handing it
-  back, `(let [v (unwrap-or o D)] (vec-push! v k) v)`: its value is not read
-  as the payload-or-fresh fact, so a caller frees nothing. The same
-  function written with a hand `match` leaks the same way, and it did before
-  2026-12-16.
+
+Also freed since 2026-12-16: a function that binds the unwrapped value and
+changes it before handing it back, `(let [v (unwrap-or o D)] (vec-push! v k)
+v)` or the same with a hand `match`. Before, the default leaked inside it on
+the `Some` path and every caller leaked the value. The fix has four parts:
+
+- The default is dropped on the arm that takes the payload. This is the
+  conditional hand-off over a later binding's init, `ov_cond_later_init`.
+- The value is read as fresh through that binding
+  (`ov_let_cond_init_fresh`).
+- The parameter's return mask follows a `match` on the parameter whose arm
+  hands on its binder (`g_ov_rpay_walk`, only in that inference walk).
+- `unwrap-or` over a parameter, bound by a vector name, is spliced into the
+  vector.
+
+Fixture `owned-unwrap-or-callee-changes-value`.
 
 ## Cause
 

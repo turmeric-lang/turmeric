@@ -6087,7 +6087,8 @@ Expr *elab_let(Elab *e, const Form *call) {
                 }
                 /* (`o` a call, bound here by the rewrite, or a name bound
                  * ahead in this vector: its own hand-off is settled before
-                 * `v`'s, which reads it -- ov_mixed_leaves) */
+                 * `v`'s, which reads it -- ov_mixed_leaves.  An outer `let`'s
+                 * local is settled after: over one the splice leaked more.) */
                 bool here = false;
                 if (init && init->tag == F_LIST && init->as.list.len == 3) {
                     const Form *o = init->as.list.items[1];
@@ -6095,6 +6096,18 @@ Expr *elab_let(Elab *e, const Form *call) {
                     for (uint32_t q = 0; !here && o && q < i; q++)
                         here = ob->as.list.items[q] && ob->as.list.items[q]->tag == F_SYM &&
                                ob->as.list.items[q]->as.sym == o->as.sym;
+                    /* (or a parameter of the function: no enclosing scope
+                     * settles it later) */
+                    bool shadowed = false;
+                    for (uint32_t q = 0; !here && o && o->tag == F_SYM && q < ob->as.list.len; q++)
+                        shadowed = shadowed || (ob->as.list.items[q] &&
+                                                ob->as.list.items[q]->tag == F_SYM &&
+                                                ob->as.list.items[q]->as.sym == o->as.sym);
+                    if (!here && !shadowed && o && o->tag == F_SYM && o->as.sym) {
+                        const Binding *ob_ = scope_lookup(e->scope, o->as.sym);
+                        here = ob_ && ob_->is_param && !ob_->owned_lambda_param &&
+                               !ob_->is_mut && !ob_->is_mut_cell;
+                    }
                 }
                 Form *uw = here ? elab_owned_unwrap_or_rewrite_at(e, init, ob, i) : NULL;
                 if (uw && uw->tag == F_LIST && uw->as.list.len == 3 &&

@@ -1560,9 +1560,35 @@ static const Expr *ov_cond_branch(OvWalk *w, const Expr *b) {
     }
     return ov_peel(b->as.do_.items[0]);
 }
+/* (while owned_vec_returns_param_mask is computed for an optional container
+ * parameter: a `match` on the handle itself whose arm hands on its container
+ * binder -- `v (match o (Some w) w (None) d)` -- is the payload on that arm
+ * (ov_cond_alias_other).  Never in a scope drop's walk: there the payload's
+ * own owner is decided by the take hand-off.) */
+static bool g_ov_rpay_walk;
+static const Binding *ov_take_value(const MatchArm *arm, const Expr *y, uint32_t *field);
 static bool ov_cond_alias_other(OvWalk *w, const Expr *init, bool walk, int d, bool other) {
     const Expr *x = ov_peel(init);
     if (!x || d > 4) return false;
+    if (g_ov_rpay_walk && x->kind == EX_MATCH && x->as.match_.n_arms &&
+        !x->as.match_.non_exhaustive && ov_is_v_var(w, ov_peel(x->as.match_.scrutinee))) {
+        bool any = false;
+        for (uint32_t i = 0; i < x->as.match_.n_arms; i++) {
+            const MatchArm *arm = &x->as.match_.arms[i];
+            const Expr *b = ov_cond_branch(w, arm->body);
+            if (!b || arm->guard) return false;
+            if (ov_path_leaves(b)) continue;
+            uint32_t fi = 0;
+            const Binding *tb = ov_take_value(arm, b, &fi);
+            if (tb && fi == UINT32_MAX && b->kind == EX_VAR && b->as.var.binding == tb) {
+                any = true;
+                continue;
+            }
+            if (!other || ov_mentions(w, b)) return false;
+            if (walk && !ov_ok(w, arm->body, true)) return false;
+        }
+        return any;
+    }
     /* (owned-match-handoff-let-bound-leaks: a `match` reads as the `if` does
      * -- `v (match o (Some w) w (None) d)` with `d` the handle -- when its
      * scrutinee and guards do not name the handle, so no arm's binder is a
@@ -3790,6 +3816,29 @@ static bool ov_sv_dead_exempt(OvWalk *w, const Binding *v, const Expr *const *la
 static const Binding *ov_ralias_local(const Expr *init);
 static bool g_ov_ralias_payload;
 static bool ov_payload_hand_leaf(const Expr *c, const Binding *v);
+/* owned-unwrap-or-fresh-default-leaks: binding `i` of the `let` `x` is an
+ * `if`/`match` whose leaves are fresh or earlier locals of `x` it hands on --
+ * `(let [d (dflt) v (match o (Some w) w (None) d)] (vec-push! v 7) v)` --
+ * and none of those locals is named past it: as the value of a `let` of
+ * the bindings ahead of it (ov_let_leaves_yield_fresh), which the scope
+ * drops settle alike (ov_cond_later_init). */
+static bool ov_let_cond_init_fresh(const Expr *x, uint32_t i, int depth) {
+    const Expr *init = ov_peel(x->as.let_.bindings[i].init);
+    if (!init || (init->kind != EX_IF && init->kind != EX_MATCH) || i == 0 || depth > 8)
+        return false;
+    for (uint32_t j = 0; j < i; j++) {
+        const Binding *bj = x->as.let_.bindings[j].binding;
+        if (!bj) return false;
+        for (uint32_t q = i + 1; q < x->as.let_.n; q++)
+            if (ov_names_b(bj, x->as.let_.bindings[q].init, false)) return false;
+        if (ov_names_b(bj, x->as.let_.body, false)) return false;
+    }
+    Expr syn = *x;
+    syn.as.let_.n = i;
+    syn.as.let_.body = (Expr *)x->as.let_.bindings[i].init;
+    return ov_let_leaves_yield_fresh(&syn, syn.as.let_.body, depth + 1);
+}
+
 static bool ov_let_yields_fresh(const Expr *x, int depth) {
     const Expr *body = x->as.let_.body;
     const Expr *tail = ov_peel(body);
@@ -3941,7 +3990,8 @@ static bool ov_let_yields_fresh(const Expr *x, int depth) {
                 : payload ? (ov_optc_inner(&lb->type, NULL)
                                ? !ov_optc_fresh(x->as.let_.bindings[i].init, depth + 1)
                                : !ov_csum_fresh(x->as.let_.bindings[i].init, depth + 1))
-                        : !ov_fresh(x->as.let_.bindings[i].init, depth + 1))
+                        : (!ov_fresh(x->as.let_.bindings[i].init, depth + 1) &&
+                           !ov_let_cond_init_fresh(x, i, depth)))
                 return false;
             const Expr *later[64];
             uint32_t nl = 0;
@@ -6893,7 +6943,10 @@ static void owned_vec_infer_masks_body(Binding *b, Binding *const *params, uint3
                 if (!(r & (1u << i))) continue;
                 bool freed = false;
                 g_ov_payload_alias = (rpay & (1u << i)) != 0 || saved_pa;
+                bool srw = g_ov_rpay_walk;
+                g_ov_rpay_walk = (rpay & (1u << i)) != 0;
                 bool ok = ov_scope_ok(params[i], NULL, 0, body, /*body_value_free=*/true, &freed);
+                g_ov_rpay_walk = srw;
                 g_ov_payload_alias = saved_pa;
                 if (!ok || freed) r &= ~(1u << i);
             }
@@ -13773,6 +13826,27 @@ static uint32_t ov_take_later_init(const Binding *v, const LetBinding *binds, ui
     return UINT32_MAX;
 }
 
+/* owned-unwrap-or-fresh-default-leaks: the later binding of the container
+ * local `v`'s `let` whose init is an `if`/`match` with a leaf that is `v` --
+ * `(let [d (dflt) r (match o (Some x) x (None) d)] (vec-push! r 7) r)` --
+ * when nothing after that init names `v`: its index, or UINT32_MAX.  The
+ * conditional hand-off then runs over that init as over a body: `v` is that
+ * binding's on the leaf that is it, and dropped on the others. */
+static uint32_t ov_cond_later_init(const Binding *v, const LetBinding *binds, uint32_t n_binds,
+                                   uint32_t k, const Expr *body) {
+    for (uint32_t m = k + 1; m < n_binds; m++) {
+        const Expr *x = ov_peel(binds[m].init);
+        if (!x || !ov_names_b(v, x, false)) continue;
+        if ((x->kind != EX_MATCH && x->kind != EX_IF) || !binds[m].binding ||
+            binds[m].binding->is_mut || binds[m].binding->is_mut_cell)
+            return UINT32_MAX;
+        for (uint32_t j = m + 1; j < n_binds; j++)
+            if (ov_names_b(v, binds[j].init, false)) return UINT32_MAX;
+        return ov_names_b(v, body, false) ? UINT32_MAX : m;
+    }
+    return UINT32_MAX;
+}
+
 /* P5: the later binding of the deep sum local `v`'s `let` whose init hands
  * `v` to a function that lends it but for the sub-node it may hand back --
  * `(let [a (mk 3) b (tl a)] ...)` (ov_part_call_over_locals) -- its index,
@@ -15259,6 +15333,15 @@ static Expr *ov_scope_drops(Elab *e, LetBinding *binds, uint32_t n_binds,
             if (!moved && ov_cond_handoff(e, v, later, nl, &body, kind, closures, edesc, mmbox,
                                           span))
                 continue;
+            /* ...or one leaf of a later binding's init hands on, dropped on
+             * the others (ov_cond_later_init). */
+            if (!moved) {
+                uint32_t m = ov_cond_later_init(v, binds, n_binds, k, body);
+                if (m != UINT32_MAX &&
+                    ov_cond_handoff(e, v, later, m - k - 1, &binds[m].init, kind, closures,
+                                    edesc, mmbox, span))
+                    continue;
+            }
             /* P5: a local the value hands on on every leaf, dropped by each
              * `return` that leaves without it. */
             if (!moved && ov_ret_drops(e, v, later, nl, &body, kind, closures, edesc, mmbox,
