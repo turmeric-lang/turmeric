@@ -34,6 +34,12 @@ sentence above does not cover them. If you touch this file, check
 `ls docs/reported/` against it -- an index that silently omits a quarter of the
 directory is worse for triage than no index.
 
+## Found adding Manifold to the arcade module (filed 2026-12-15)
+
+| Report | Severity | One line |
+| --- | --- | --- |
+| [c2mir-ignores-pragma-once](c2mir-ignores-pragma-once.md) | low (a `#pragma once` header included twice redeclares its types) | c2mir records `#pragma once` only under `#ifdef _WIN32`, so on macOS, Linux and wasm a header guarded only that way is read on every include; Manifold's `types.h` broke the arcade until `build-manifold.sh` wrapped it in an `#ifndef` guard |
+
 ## Found executing the manifold spice plan (filed 2026-12-15)
 
 | Report | Severity | One line |

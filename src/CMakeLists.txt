@@ -2412,6 +2412,11 @@ if(TUR_WASM)
                 # CI caches it by raylib ref).  Empty: the target builds one.
                 set(TUR_ARCADE_RAYLIB_LIB "" CACHE FILEPATH
                     "prebuilt web libraylib.a for tur_wasm_arcade (empty: build it)")
+                # A Manifold checkout (the manifold spice pins v3.5.5): when
+                # set, the module links Manifold's web build and packages the
+                # manifold and manifold-raylib spices (build-manifold.sh).
+                set(TUR_ARCADE_MANIFOLD_SRC "" CACHE PATH
+                    "Manifold checkout for tur_wasm_arcade (empty: no manifold)")
                 if(NOT EXISTS "${TUR_ARCADE_RAYLIB_SRC}/src/raylib.h")
                     message(FATAL_ERROR "TUR_WASM_ARCADE: TUR_ARCADE_RAYLIB_SRC='${TUR_ARCADE_RAYLIB_SRC}' "
                                         "is not a raylib checkout (no src/raylib.h)")
@@ -2425,6 +2430,7 @@ if(TUR_WASM)
                             RAYLIB_SRC=${TUR_ARCADE_RAYLIB_SRC}
                             TUR_SPICES=${TUR_ARCADE_SPICES}
                             RAYLIB_LIB=${TUR_ARCADE_RAYLIB_LIB}
+                            MANIFOLD_SRC=${TUR_ARCADE_MANIFOLD_SRC}
                             TUR_WASM_BUILD_DIR=${CMAKE_BINARY_DIR}
                             TUR_MIR_SOURCE_DIR=${TUR_MIR_SOURCE_DIR}
                             bash ${CMAKE_SOURCE_DIR}/tools/wasm-jit/arcade/build.sh
