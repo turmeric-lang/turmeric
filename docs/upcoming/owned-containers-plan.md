@@ -764,6 +764,18 @@ the flag forced on (a user experiments file enabling it for every fixture):
   - Fixture `owned-unwrap-or-callee-changes-value`.
   - Results: suite 5226/0; forced on, the same 194 failures; turi 4021/0;
     forced-on leak slice 309/0.
+- **The Option read again, or `^mut` (2026-12-16).** `(let [o (maybe n) v
+  (unwrap-or o (vec-of 7))] (+ (vec-len v) (if (some? o) 1 0)))` leaked `o`'s
+  Vec, and the same conditional handed straight to a reader leaked the
+  default.
+  - With no take hand-off, the optional container or carrier sum local's
+    scope drop walks again, reading the `match` as a view of the local
+    (`g_ov_rpay_walk`). `ov_mut_optc_local` does the same for a `^mut` one.
+  - A conditional argument fresh on some leaves only, handed to a parameter
+    the callee lends, is bound by the fresh-argument hoist and freed where a
+    fresh leaf ran (`mixg`).
+  - Fixture `owned-unwrap-or-option-read-again` (7224 B in 258 allocations
+    before).
 - **`tests/run.sh` ignores a user experiments file.** It sets
   `XDG_CONFIG_HOME` to an empty temporary directory (UC-3), so
   `XDG_CONFIG_HOME=<dir with the flag> TUR_FORCE=1 bash tests/run.sh` runs

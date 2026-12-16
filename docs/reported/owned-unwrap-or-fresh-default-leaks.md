@@ -98,7 +98,7 @@ Still leaking:
   (f o) p (Some r)] ..)`. `r` is dropped only where its word differs from
   `o`'s payload, so an owner over it would double-free on the other path.
 - `o` read again after the call, `o` unwrapped twice, or `o` a `^mut`
-  local.
+  local. (Mostly closed: see the later 2026-12-16 status.)
 
 Also freed since 2026-12-16: a function that binds the unwrapped value and
 changes it before handing it back, `(let [v (unwrap-or o D)] (vec-push! v k)
@@ -115,6 +115,36 @@ the `Some` path and every caller leaked the value. The fix has four parts:
   vector.
 
 Fixture `owned-unwrap-or-callee-changes-value`.
+
+## Status (2026-12-16, later): `o` read again, unwrapped twice, `^mut`
+
+Freed now, under the flag:
+
+- `o` read again after the call, `(let [o (maybe n) v (unwrap-or o (vec-of
+  7))] (+ (vec-len v) (if (some? o) 1 0)))`, and `o` unwrapped twice. No
+  take hand-off applies there, so the scope drop of an optional container
+  or carrier sum local now walks again, this time reading the `match` as a
+  view of `o` (`g_ov_rpay_walk`, which only the return-mask inference used
+  before). If that walk passes, `o` is dropped at scope exit. The value
+  bound to the `match` was already freed only where its fresh arm ran
+  (`ov_mixed_leaves`' flag), so the two drops never free the same Vec.
+- The same `match` or `if`, handed straight to a reader, `(vec-len
+  (unwrap-or o (vec-of 7)))` with `o` read again or `^mut`, and `(vec-len
+  (if c v (vec-of 7)))` over a local `v`. The fresh-argument hoist binds such
+  an argument (`mixg`, `elab_owned_hoist_fresh_args`) and frees it after the
+  call where a fresh leaf ran, as a `let` local of it is freed.
+- A `^mut` local unwrapped in an inner `let`, `(set! o ..) (let [v
+  (unwrap-or o (vec-of 7))] (vec-len v))`. `ov_mut_optc_local` runs the
+  same retry with the view reading.
+
+Fixture `owned-unwrap-or-option-read-again` (leak-checked; the interpreter
+prints the same lines; 7224 B in 258 allocations before).
+
+Still leaking (declined, never freed early): a `^mut` local `set!` while a
+value unwrapped from it is still in use, `(let [v (unwrap-or o (vec-of 7))]
+(set! o (maybe 9)) (vec-len v))`. Freeing what the `set!` replaces would
+free `v`'s Vec. Also still leaking: a `let` whose value is the bound value,
+`(let [o (maybe n) v (match o ..)] (if (some? o) v v))`.
 
 ## Cause
 

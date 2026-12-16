@@ -15095,6 +15095,33 @@ static Expr *ov_scope_drops(Elab *e, LetBinding *binds, uint32_t n_binds,
                         done = ov_take_handoff(e, v, later, m - k - 1, &binds[m].init,
                                                optc_local, span);
                 }
+                /* owned-unwrap-or-fresh-default-leaks: no take hand-off, as
+                 * the local is read again after the `match` that takes from
+                 * it -- `(let [o (maybe n) v (match o (Some w) w (None)
+                 * (vec-of 7))] (+ (vec-len v) (if (some? o) 1 0)))`.  Read
+                 * that `match` as a view of the local (g_ov_rpay_walk:
+                 * the later binding is the handle on the arm handing on its
+                 * binder, and its uses are walked as the handle's), and
+                 * drop the local at scope exit.  The binding's own drop
+                 * runs only where a fresh arm ran (ov_mixed_leaves' flag),
+                 * so the two never free the same container. */
+                if (!done && !freed && (optc_local || csum_local)) {
+                    memset(&rw, 0, sizeof rw);
+                    rw.v = v;
+                    rw.ret_hand = true;
+                    tent.n = 0;
+                    g_ov_tent = &tent;
+                    bool saved_rp = g_ov_rpay_walk;
+                    g_ov_rpay_walk = true;
+                    bool rfreed = false;
+                    bool rok = ov_scope_walk(&rw, later, nl, body, /*body_value_free=*/false,
+                                             &rfreed);
+                    g_ov_rpay_walk = saved_rp;
+                    g_ov_tent = NULL;
+                    if (rok && !rfreed && !rw.n_sets && !rw.overflow &&
+                        (!rw.n_rets || (!tent.n && ov_drop_name_target(e, v) == v)))
+                        goto ov_sum_local_drop;
+                }
                 /* An optional container or carrier sum local moved on some
                  * paths only -- into an owner, or its payload taken,
                  * `(when (some? o) (vec-push! out (unwrap o)))` -- dropped on
@@ -15129,6 +15156,7 @@ static Expr *ov_scope_drops(Elab *e, LetBinding *binds, uint32_t n_binds,
                 }
                 continue;
             }
+        ov_sum_local_drop:;
             Binding *named = ov_drop_name_target(e, v);
             if (!named) continue;
             experiment_warn_if_used("owned-containers");
@@ -28559,6 +28587,22 @@ static void ov_mut_optc_local(Elab *e, LetBinding *binds, uint32_t n_binds, uint
     g_ov_tent = &tent;
     bool freed = false;
     bool sok = ov_scope_walk(&w, later, nl, body, /*body_value_free=*/false, &freed);
+    /* (owned-unwrap-or-fresh-default-leaks: a `match` on it whose arm hands
+     * its binder on -- `(let [v (unwrap-or o (vec-of 7))] (vec-len v))` --
+     * read as a view of it, the binding walked as it: g_ov_rpay_walk, as the
+     * scope drop of a local that is not `^mut` reads it when no take
+     * hand-off applies) */
+    if (!sok && !freed) {
+        memset(&w, 0, sizeof w);
+        w.v = v;
+        for (uint32_t i = 0; i < m.n; i++) w.exempt[w.n_exempt++] = m.sets[i];
+        tent.n = 0;
+        bool saved_rp = g_ov_rpay_walk;
+        g_ov_rpay_walk = true;
+        sok = ov_scope_walk(&w, later, nl, body, /*body_value_free=*/false, &freed);
+        g_ov_rpay_walk = saved_rp;
+        if (!sok) freed = false;
+    }
     /* Handed on -- the `let`'s value, a `return` -- the scope frees nothing,
      * but each `set!` still frees what it replaces (as ov_mut_dsum_local);
      * a leaf of the value that does not hand it on frees it after its own
@@ -32797,6 +32841,12 @@ Expr *elab_owned_hoist_fresh_args(Elab *e, Expr *call) {
     bool wrapg[32] = { false };
     uint32_t nwrap = 0;
     bool wrap_fresh = ov_facts_final(fb) && ov_wrap_args_fresh(call, fb);
+    /* owned-unwrap-or-fresh-default-leaks: an `if`/`match` fresh on some
+     * leaves only -- `(vec-len (match o (Some w) w (None) (vec-of 7)))` over
+     * a local `o` its scope frees -- handed to a parameter the callee lends:
+     * bound too, and freed after the call where a fresh leaf ran
+     * (ov_mixed_leaves' flag), as a `let` local of it is. */
+    bool mixg[32] = { false };
     for (uint32_t i = 0; i < n && i < 32; i++) {
         const Expr *a = ov_peel(call->as.call_.args[i]);
         if (!a) break;
@@ -32979,6 +33029,14 @@ Expr *elab_owned_hoist_fresh_args(Elab *e, Expr *call) {
                 continue;
             }
         }
+        if (elig && !cl && (a->kind == EX_IF || a->kind == EX_MATCH) &&
+            ov_callee_lends(fb, i) && !ov_elem_desc(&ra->type) && !ov_mm_boxed_vals(&ra->type) &&
+            ov_mixed_leaves((Expr *)a, NULL, 0) == 3) {
+            hoist[i] = true;
+            mixg[i] = true;
+            nh++;
+            continue;
+        }
         if (!elig || !ov_fresh(a, 0) || !ov_callee_lends(fb, i)) {
             /* `(vec-len (add (vec-of 1) 2))`, `(vec-len (unwrap (maybe
              * 5)))`: a fresh argument of a callee that lends it or hands it
@@ -33033,6 +33091,7 @@ Expr *elab_owned_hoist_fresh_args(Elab *e, Expr *call) {
     bool *lpart = (bool *)arena_alloc(e->arena, nh * sizeof(bool));
     const Binding **lral = (const Binding **)arena_alloc(e->arena, nh * sizeof(Binding *));
     bool *lwrap = (bool *)arena_alloc(e->arena, nh * sizeof(bool));
+    bool *lmix = (bool *)arena_alloc(e->arena, nh * sizeof(bool));
     uint32_t nl = 0, nd = 0;
     Scope tmp;
     scope_init(&tmp, e->scope);
@@ -33050,6 +33109,7 @@ Expr *elab_owned_hoist_fresh_args(Elab *e, Expr *call) {
         lpart[nl] = i < n ? part[i] : false;
         lral[nl] = i < n ? ralias[i] : NULL;
         lwrap[nl] = i < n ? wrapg[i] : false;
+        lmix[nl] = i < n ? mixg[i] : false;
         nl++;
         Expr *v = expr_new(e->arena, EX_VAR, a->type, sp);
         v->as.var.binding = tb;
@@ -33101,6 +33161,24 @@ Expr *elab_owned_hoist_fresh_args(Elab *e, Expr *call) {
                 drops[nd] = ov_drop_defer(e, ov_guard_unless_same(e, dc, ab, lral[j], sp), sp);
                 ov_defer_add_capture(e, drops[nd], lral[j]);
                 nd++;
+            }
+            continue;
+        }
+        if (lmix[j]) {
+            Binding *ab = lbs[j].binding;
+            OvKind rk;
+            bool rcl;
+            g_ov_open_elab = e;
+            bool relig = ov_drop_eligible(&ab->type, &rk, &rcl);
+            g_ov_open_elab = NULL;
+            Expr *dc = relig && !rcl ? ov_drop_call(e, ab, NULL, rk, false, 0, false, sp) : NULL;
+            if (dc && nd < nh * 16) {
+                char fnm[40];
+                snprintf(fnm, sizeof fnm, "__ovf_%u", elab_fresh_id(e));
+                Binding *fl = binding_new(e, intern_cstr(e->st, fnm), TYPE_BOOL, false, false, sp);
+                (void)ov_mixed_leaves(lbs[j].init, fl, 0);
+                ab->owned_ovf_flag = fl;
+                drops[nd++] = ov_drop_defer(e, ov_guard_flag(e, dc, fl, sp), sp);
             }
             continue;
         }
