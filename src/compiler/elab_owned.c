@@ -13331,6 +13331,10 @@ typedef struct {
         const Binding  *node;
         const MatchArm *arm;
         uint32_t        tj;
+        /* ...and the fields beside `tj` the leaf's statements name (moved
+         * out, or kept from the free all the same): the drop frees the
+         * others, then the node (ov_take_stmt_binders) */
+        uint32_t        kmask;
     } part[16];                     /* the leaves of an arm that takes */
     uint32_t        n_part;
     Expr          **keep[16];       /* the leaves that take nothing */
@@ -13568,6 +13572,79 @@ static const Binding *ov_arm_taken_binder(const MatchArm *arm, bool *bad) {
     return tb;
 }
 
+/* The binders of `arm` (a deep sum local's) that fill a field the free walk
+ * would free, named in a statement before the leaf: each occurrence (for
+ * the take's walk to pass over) and the field mask.  A capture or an
+ * inline-C block of one is bad: the drop could not tell where it went. */
+typedef struct {
+    const MatchArm *arm;
+    const AdtDef   *def;
+    const Expr     *occ[8];
+    uint32_t        n;
+    uint32_t        mask;
+    bool            bad;
+} OvStmtB;
+static int ov_stmt_binder_field(const OvStmtB *u, const Binding *b) {
+    const CtorDef *ct = u->arm->pattern.ctor;
+    if (!b || !ct || !u->def || u->arm->pattern.is_var || !u->arm->pattern.bindings) return -1;
+    uint32_t ci = 0;
+    while (ci < u->def->n_ctors && u->def->ctors[ci] != ct) ci++;
+    if (ci == u->def->n_ctors) return -1;
+    for (uint32_t i = 0; i < u->arm->pattern.n_bindings && i < ct->n_fields && i < 32; i++)
+        if (u->arm->pattern.bindings[i] == b)
+            return ov_dsum_field_code(u->def, ci, i) != 0 ? (int)i : -1;
+    return -1;
+}
+static bool ov_take_stmt_binders_visit(const Expr *c, void *ud) {
+    OvStmtB *u = (OvStmtB *)ud;
+    if (u->bad) return true;
+    switch (c->kind) {
+        case EX_VAR: {
+            int fi = ov_stmt_binder_field(u, c->as.var.binding);
+            if (fi < 0) return false;
+            if (u->n == 8) { u->bad = true; return true; }
+            u->occ[u->n++] = c;
+            u->mask |= 1u << fi;
+            return false;
+        }
+        case EX_CLOSURE: {
+            const struct Closure *cl = c->as.closure_.closure;
+            if (!cl) { u->bad = true; return true; }
+            for (uint32_t i = 0; i < cl->n_captures; i++)
+                if (ov_stmt_binder_field(u, cl->captures[i]) >= 0) { u->bad = true; return true; }
+            return false;
+        }
+        case EX_INLINE_C:
+            u->bad = true;
+            return true;
+        case EX_CALL: {
+            /* (one lent to a call, `(vec-len x)`, stays the walk's: the
+             * keep walk frees it after the leaf, as before) */
+            const Binding *fb = c->as.call_.fn_binding;
+            bool st = !c->as.call_.fn_expr && !c->as.call_.ctor && fb &&
+                      call_dispatch_is_static(c);
+            if (c->as.call_.fn_expr) ov_take_stmt_binders_visit(c->as.call_.fn_expr, ud);
+            for (uint32_t i = 0; i < c->as.call_.n_args && !u->bad; i++) {
+                const Expr *a = c->as.call_.args[i];
+                const Expr *pa = ov_peel(a);
+                if (!a) continue;
+                if (st && pa && pa->kind == EX_VAR &&
+                    ov_stmt_binder_field(u, pa->as.var.binding) >= 0 && i < 32 &&
+                    ov_callee_lends_arg(fb, i, &a->type))
+                    continue;
+                ov_take_stmt_binders_visit(a, ud);
+            }
+            return u->bad;
+        }
+        default:
+            cps_visit_children(c, ov_take_stmt_binders_visit, ud);
+            return u->bad;
+    }
+}
+static void ov_take_stmt_binders(const Expr *x, OvStmtB *u) {
+    if (x) ov_take_stmt_binders_visit(x, u);
+}
+
 static void ov_take_leaves(OvTake *h, const Binding *v, Expr **slot, const MatchArm *arm,
                            const Binding *sb, uint32_t sskip, int d) {
     Expr *x = *slot;
@@ -13593,6 +13670,55 @@ static void ov_take_leaves(OvTake *h, const Binding *v, Expr **slot, const Match
             sskip = 1u << fi;
             h->n_found++;
             break;
+        }
+        /* sum-with-container-arm-node-never-freed: a deep sum local's arm
+         * whose statements name what it binds before handing one binder out
+         * -- `(Cons x r) (do (vec-push! keep x) r)`, a stack's pop: the drop
+         * frees the node's other fields and the node, never one named. */
+        if (h->dsum && arm && !sb && !tb0 && n > 1) {
+            OvStmtB sbs;
+            memset(&sbs, 0, sizeof sbs);
+            sbs.arm = arm;
+            sbs.def = (v->type.kind == TY_ADT) ? v->type.as.adt_.def : NULL;
+            for (uint32_t i = 0; i + 1 < n && !sbs.bad; i++)
+                ov_take_stmt_binders(x->as.do_.items[i], &sbs);
+            if (sbs.bad) { h->bad = true; return; }
+            if (sbs.mask) {
+                const Expr *tv = NULL;
+                uint32_t tj = 0;
+                const Binding *db =
+                    ov_take_dsum_whole(v, arm, x->as.do_.items[n - 1], &tv, &tj);
+                /* (or a value of nothing the arm binds, `(Nil)`: the drop
+                 * frees all but what the statements named) */
+                if (!db) {
+                    OvStmtB lv;
+                    memset(&lv, 0, sizeof lv);
+                    lv.arm = arm;
+                    lv.def = sbs.def;
+                    ov_take_stmt_binders(x->as.do_.items[n - 1], &lv);
+                    if (lv.bad || lv.n || ov_rb_count(x->as.do_.items[n - 1], v)) {
+                        h->bad = true;
+                        return;
+                    }
+                    tj = UINT32_MAX;
+                }
+                if ((db && (tj >= 32 || (sbs.mask & (1u << tj)))) || h->n_part == 16 ||
+                    h->n_exempt + sbs.n + 1 > 16) {
+                    h->bad = true;
+                    return;
+                }
+                if (tv) h->exempt[h->n_exempt++] = tv;
+                for (uint32_t q = 0; q < sbs.n; q++) h->exempt[h->n_exempt++] = sbs.occ[q];
+                h->part[h->n_part].slot = slot;
+                h->part[h->n_part].binder = NULL;
+                h->part[h->n_part].skip = 0;
+                h->part[h->n_part].node = NULL;
+                h->part[h->n_part].arm = arm;
+                h->part[h->n_part].tj = tj;
+                h->part[h->n_part].kmask = sbs.mask | (tj < 32 ? 1u << tj : 0);
+                h->n_part++;
+                return;
+            }
         }
         ov_take_leaves(h, v, &x->as.do_.items[n - 1], arm, sb, sskip, d + 1);
         return;
@@ -13709,6 +13835,7 @@ static void ov_take_leaves(OvTake *h, const Binding *v, Expr **slot, const Match
             h->part[h->n_part].node = ov_is_container(&db->type) ? NULL : db;
             h->part[h->n_part].arm = arm;
             h->part[h->n_part].tj = tj;
+            h->part[h->n_part].kmask = 0;
             h->n_part++;
             return;
         }
@@ -13887,11 +14014,15 @@ static bool ov_take_handoff(Elab *e, Binding *v, const Expr *const *later, uint3
                 rb->is_moved = false;
                 rb->own_moved = false;
             }
+            uint32_t nkf = 0;
             Form *f = (rb && g_ov_take_spine)
                           ? ov_spine_walk_named(e, v->name->name, rb->name->name, span)
                       : rb ? ov_dsum_walk_keep_named(e, v->name->name, rb->name->name, span)
-                         : ov_dsum_rest_free_named(e, &v->type, v->name->name, ar->pattern.ctor,
-                                                   h.part[t].tj, span);
+                      : h.part[t].kmask
+                          ? ov_dsum_rest_free_keep(e, &v->type, v->name->name, ar->pattern.ctor,
+                                                   h.part[t].kmask, span, &nkf)
+                          : ov_dsum_rest_free_named(e, &v->type, v->name->name, ar->pattern.ctor,
+                                                    h.part[t].tj, span);
             Expr *dc = f ? elab_form(e, f) : NULL;
             if (rb) {
                 rb->is_moved = rb_moved;

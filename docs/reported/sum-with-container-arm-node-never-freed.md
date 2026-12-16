@@ -430,3 +430,43 @@ Still open, flag on (each leaks; none is a memory error):
   - a sub-node under two new nodes.
 - **A tail that one store keeps and the value hands out.** The structure is
   shared, so leaking is the only safe answer without `rc`.
+
+## Status (2026-12-16, a leaf that moves a field out)
+
+Fixed, flag on, in `src/compiler/elab_owned.c`:
+
+**A take leaf whose statements name a field beside the sub-node.** A stack
+pop, `(match l (Cons x r) (do (vec-push! keep x) r) ..)` over a fresh list,
+leaked the whole list. The hand-off refused any leaf with statements that
+name an arm binder. Now the statements are scanned
+(`ov_take_stmt_binders`). A binder they name is moved out, or lent to a
+callee that lends that parameter, which is still the walk's. The leaf is
+the sub-node, a constructor over it, or a value that names no binder of the
+arm. The drop after the leaf frees the fields the statements do not name,
+then the node (`ov_dsum_rest_free_keep` with the part's `kmask`). A closure
+that captures an arm binder, or inline C in the statements, refuses the
+leaf, as does a leaf that names a field the statements name. A move under
+`when` keeps the field from the free on both paths, so the path that does
+not push leaks that one Vec, which is safe.
+
+Fixture `owned-dsum-take-moves-binder-out`: 18552 B in 702 allocations
+before, clean now. The interpreter prints the same lines. Its flag-off build hits an unrelated cc error, now
+[recursive-field-binder-pushed-into-vec-emits-bad-c](recursive-field-binder-pushed-into-vec-emits-bad-c.md).
+
+Still open, flag on (each leaks; none is a memory error):
+
+- **A nested rebuild over a node local or parameter**, `(bump (bump d))`.
+- **A callee that keeps a node on one path.**
+- **A rebuild arm that drops a container it binds**, `(Drag v k) (Stop)`.
+- **A move out under `when`**, `(do (when c (vec-push! keep x)) r)`: the
+  field is kept from the free on both paths, so the path that does not push
+  leaks it.
+- **A take leaf the hand-off refuses**:
+  - a move out under a nested `match`, `(match r (Cons y q) (do (vec-push!
+    keep y) q))`;
+  - a new node over a field the statements do not name, `(do (vec-push!
+    keepl r) (Cons x (Nil)))`, and a new node over any other non-fresh
+    field;
+  - a sub-node under two new nodes.
+- **A tail that one store keeps and the value hands out.** Leaking is the
+  only safe answer without `rc`.

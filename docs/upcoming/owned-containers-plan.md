@@ -849,6 +849,12 @@ the flag forced on (a user experiments file enabling it for every fixture):
     built, and the sub-node under the new node is taken (`ov_ds_node`).
     Fixture `owned-dsum-take-rebuild-over-subnode` (36656 B in 1383
     allocations before).
+  - A take leaf whose statements name a field beside the sub-node, a stack
+    pop `(do (vec-push! keep x) r)`, is a part too (`ov_take_stmt_binders`):
+    a named field is moved out or lent, and the drop after the leaf frees
+    the others, then the node (`ov_dsum_rest_free_keep`, the part's
+    `kmask`). Fixture `owned-dsum-take-moves-binder-out` (18552 B in 702
+    allocations before).
 - **`tests/run.sh` ignores a user experiments file.** It sets
   `XDG_CONFIG_HOME` to an empty temporary directory (UC-3), so
   `XDG_CONFIG_HOME=<dir with the flag> TUR_FORCE=1 bash tests/run.sh` runs
