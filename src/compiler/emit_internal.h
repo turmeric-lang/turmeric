@@ -1700,6 +1700,10 @@ void emit_localvar_restore_ctype(const char *cname, char *prev);
  * the table's comment in emit_module.c. */
 void emit_owned_carrier_mark(const char *cname);
 bool emit_owned_carrier_is(const char *cname);
+void emit_owned_carrier_byval_mark(const char *cname);
+bool emit_owned_carrier_byval_is(const char *cname);
+void emit_owned_carrier_byval_clear(const char *cname);
+bool emit_call_takes_nested_sum_elem(EmitCtx *ctx, const Expr *e);
 char *emit_let_hoist_mark_take(const Expr *e, const char *iv);
 void emit_let_hoist_mark_give(char *hoist_src, const char *bn);
 /* Does a sum's owned carrier box nest a sum's builder box in its payload word

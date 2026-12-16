@@ -11179,8 +11179,11 @@ static void emit_term_inner(CE *ce, const CTerm *t) {
                     rct_h && strcmp(rct_h, "int64_t") == 0 &&
                     hoist_consumed_inline(t->as.letcall.body) &&
                     emit_call_result_is_owned_carrier(ce->ctx, t->as.letcall.call_expr,
-                                                      "int64_t"))
+                                                      "int64_t")) {
                     emit_owned_carrier_mark(bn);
+                    if (emit_call_takes_nested_sum_elem(ce->ctx, t->as.letcall.call_expr))
+                        emit_owned_carrier_byval_mark(bn);
+                }
             }
             /* A by-value clone result is boxed and reaped above, so only the
              * unresolved callee's carrier word can owe the reader's drop. */

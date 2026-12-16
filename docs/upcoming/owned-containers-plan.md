@@ -2112,10 +2112,14 @@ Each phase lands with a leak-checked fixture for what it frees and an
      `tur-wide-byval?` to `mutmap-delete-o!` (both 0 where the element is a
      word, and under `--interpret`). A take also counts as a fresh owner of
      a glued sum's payload box (`emit_init_owns_fresh_sum`). Flag off the
-     same frees apply; the container itself is still not dropped there. Not
-     yet: a sum nesting a sum, `(Option (Option int))`, whose box the owned
-     readback would read with a builder's layout, keeps the leak
-     ([take-of-nested-sum-element-box-leaks](../reported/take-of-nested-sum-element-box-leaks.md)).
+     same frees apply; the container itself is still not dropped there. A
+     sum nesting a sum, `(Option (Option int))`, is marked too, with a
+     second mark saying its box holds the by-value layout, so the bridge
+     reads it with the plain deref rather than a builder's nested readback
+     ([take-of-nested-sum-element-box-leaks](../archive/take-of-nested-sum-element-box-leaks.md),
+     fixed 2026-12-16; fixture `owned-take-nested-sum-element`). Not yet: an
+     element built erased because an unannotated Vec fixes its type late
+     ([unannotated-vec-late-fixed-ctor-elements-leak](../reported/unannotated-vec-late-fixed-ctor-elements-leak.md)).
      Fixtures: `owned-take-element-box-freed` (leak-checked, the same output
      on all three engines and flag off), `owned-mutmap-take-box-freed`
      (leak-checked, compiled only).

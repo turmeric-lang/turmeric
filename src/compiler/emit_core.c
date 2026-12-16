@@ -11325,7 +11325,10 @@ char *emit_carrier_bridge(EmitCtx *ctx, Buf *body,
                          * null carrier (SR3 slice A), so a None allocates
                          * nothing and must not be freed. */
                         char *vtmp = fresh_tmp(ctx);
-                        if (!emit_readback_nested_sum_box(ctx, body, cname,
+                        /* (an element box holds the by-value layout) */
+                        bool byval = emit_owned_carrier_byval_is(src_str);
+                        emit_owned_carrier_byval_clear(src_str);
+                        if (byval || !emit_readback_nested_sum_box(ctx, body, cname,
                                                           concrete_ty, ctmp, vtmp)) {
                         indent_buf(body, ctx->indent);
                         buf_printf(body, "%s %s = (%s ? (*(%s *)(intptr_t)(%s)) : %s);\n",
@@ -11375,7 +11378,9 @@ char *emit_carrier_bridge(EmitCtx *ctx, Buf *body,
                     buf_printf(body, "int64_t %s = (int64_t)(intptr_t)(%s);\n",
                                ctmp, src_str);
                     char *vtmp = fresh_tmp(ctx);
-                    if (!emit_readback_nested_sum_box(ctx, body, cname,
+                    bool byval = emit_owned_carrier_byval_is(src_str);
+                    emit_owned_carrier_byval_clear(src_str);
+                    if (byval || !emit_readback_nested_sum_box(ctx, body, cname,
                                                       concrete_ty, ctmp, vtmp)) {
                         indent_buf(body, ctx->indent);
                         buf_printf(body, "%s %s = (*(%s *)(intptr_t)(%s));\n",

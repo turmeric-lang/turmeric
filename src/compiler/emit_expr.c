@@ -13106,7 +13106,19 @@ char *emit_glued_sum_box_word(EmitCtx *ctx, Type ft, const char *slot) {
  * resolves to no box, so nothing is marked.  Their by-value specializations
  * return the element itself and free the box in their bodies (stdlib
  * vec.tur, mutmap.tur). */
+static bool emit_call_takes_boxed_elem_k(EmitCtx *ctx, const Expr *e, bool nested_ok);
 static bool emit_call_takes_boxed_elem(EmitCtx *ctx, const Expr *e) {
+    return emit_call_takes_boxed_elem_k(ctx, e, false);
+}
+/* take-of-nested-sum-element-box-leaks: a take of a boxed element whose type
+ * nests a sum.  Its box holds the by-value layout, so the caller marks it with
+ * emit_owned_carrier_byval_mark too and the bridge reads it with the plain
+ * deref before freeing it. */
+bool emit_call_takes_nested_sum_elem(EmitCtx *ctx, const Expr *e) {
+    return emit_call_takes_boxed_elem_k(ctx, e, true) &&
+           !emit_call_takes_boxed_elem_k(ctx, e, false);
+}
+static bool emit_call_takes_boxed_elem_k(EmitCtx *ctx, const Expr *e, bool nested_ok) {
     if (!e || e->kind != EX_CALL || e->as.call_.fn_expr || e->as.call_.ctor)
         return false;
     const Binding *fb = e->as.call_.fn_binding;
@@ -13130,13 +13142,15 @@ static bool emit_call_takes_boxed_elem(EmitCtx *ctx, const Expr *e) {
         return false;
     /* A sum nesting a sum: the owned bridge reads that as a builder's box,
      * whose payload word is the inner box, but an element box holds the
-     * by-value layout.  Left unmarked (its box leaks, as before). */
-    if (emit_nested_sum_box_applies(ctx, t)) return false;
+     * by-value layout.  Only emit_call_takes_nested_sum_elem asks for it,
+     * and its caller marks the box's layout as by-value. */
+    if (!nested_ok && emit_nested_sum_box_applies(ctx, t)) return false;
     return container_elem_form(t) == CE_BOX;
 }
 
 bool emit_call_result_is_owned_carrier(EmitCtx *ctx, const Expr *e, const char *ret_ct) {
-    if (ret_ct && strcmp(ret_ct, "int64_t") == 0 && emit_call_takes_boxed_elem(ctx, e))
+    if (ret_ct && strcmp(ret_ct, "int64_t") == 0 &&
+        (emit_call_takes_boxed_elem(ctx, e) || emit_call_takes_nested_sum_elem(ctx, e)))
         return true;
     if (ret_ct && strcmp(ret_ct, "int64_t") == 0 &&
         e->kind == EX_CALL && e->as.call_.fn_binding &&
@@ -13689,6 +13703,8 @@ char *emit_value(EmitCtx *ctx, Buf *body, const Expr *e) {
      * cell a second time.  Unstamped ones keep the bridge consumption. */
     if (emit_call_result_is_owned_carrier(ctx, e, ret_ct)) {
         emit_owned_carrier_mark(tmp);
+        if (emit_call_takes_nested_sum_elem(ctx, e))
+            emit_owned_carrier_byval_mark(tmp);
         /* (a take headed into a reader that only lends it: the bridge's copy
          * keeps the payload box, freed after the reader -- below for a
          * by-value temp, through the bridge for this carrier word) */

@@ -36,3 +36,25 @@ the box keeps its old leak.
   copies with the plain deref and frees, never the nested readback.
 - Or free at the take site itself, after the plain readback, without the
   shared mark.
+
+## Resolution (2026-12-16)
+
+Fix direction 1. A take of a boxed element whose type nests a sum
+(`emit_call_takes_nested_sum_elem`, emit_expr.c) is now an owned carrier
+like any other take. Its temp also gets a second mark,
+`emit_owned_carrier_byval_mark` (emit_module.c), saying the box holds the
+by-value layout. The carrier-to-concrete bridge's owned branches (Option and
+Result, emit_core.c) skip `emit_readback_nested_sum_box` for a temp with that
+mark, read it with the plain deref, and free the box. The CPS emitter's
+cps->direct binder sets the same mark (emit_cps_ir.c).
+
+Fixture `owned-take-nested-sum-element` (leak-checked) covers a let-bound
+take, a take as a match scrutinee, an inner `None`, and
+`(Result (Option int) int)`. The baseline compiler leaked 3024 B in 126
+allocations on it.
+
+Filed on the way:
+[unannotated-vec-late-fixed-ctor-elements-leak](../reported/unannotated-vec-late-fixed-ctor-elements-leak.md).
+A constructor whose type an unannotated Vec fixes only later, such as
+`(ok k)` next to `(err 7)`, is built in the erased heap form, which nothing
+owns.

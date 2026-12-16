@@ -11708,6 +11708,46 @@ void emit_owned_carrier_clear(const char *cname) {
         }
 }
 
+/* take-of-nested-sum-element-box-leaks: the owned carriers whose box holds the
+ * BY-VALUE layout -- a container's element box (`vec-pop!` of a
+ * `(Vec (Option (Option int)))`) -- rather than a builder's, whose payload
+ * word is the inner sum's own box.  The bridge reads one of these with the
+ * plain deref (emit_readback_nested_sum_box would read the inline inner sum
+ * as a pointer) and frees the box all the same.  Marked alongside
+ * emit_owned_carrier_mark, consumed with it; reset with the tables above. */
+static char   **g_ownb_tab;
+static uint32_t g_ownb_n;
+static uint32_t g_ownb_cap;
+
+void emit_owned_carrier_byval_mark(const char *cname) {
+    if (!cname || emit_owned_carrier_byval_is(cname)) return;
+    if (g_ownb_n == g_ownb_cap) {
+        uint32_t nc = g_ownb_cap ? g_ownb_cap * 2 : 16;
+        char **nt = (char **)realloc(g_ownb_tab, nc * sizeof(char *));
+        if (!nt) return;
+        g_ownb_tab = nt;
+        g_ownb_cap = nc;
+    }
+    g_ownb_tab[g_ownb_n++] = strdup(cname);
+}
+
+bool emit_owned_carrier_byval_is(const char *cname) {
+    if (!cname) return false;
+    for (uint32_t i = 0; i < g_ownb_n; i++)
+        if (strcmp(g_ownb_tab[i], cname) == 0) return true;
+    return false;
+}
+
+void emit_owned_carrier_byval_clear(const char *cname) {
+    if (!cname) return;
+    for (uint32_t i = 0; i < g_ownb_n; i++)
+        if (strcmp(g_ownb_tab[i], cname) == 0) {
+            free(g_ownb_tab[i]);
+            g_ownb_tab[i] = g_ownb_tab[--g_ownb_n];
+            return;
+        }
+}
+
 /* owned-containers-plan P7: the owned carriers of takes whose payload box the
  * caller owns too -- `(psum (vec-pop! v))` over a `(Vec (Option Pos))`.  The
  * bridge frees the element box; the copy it hands the reader still holds the
@@ -11816,6 +11856,11 @@ void emit_localvar_reset(void) {
     g_ownp_types = NULL;
     g_ownp_n = 0;
     g_ownp_cap = 0;
+    for (uint32_t i = 0; i < g_ownb_n; i++) free(g_ownb_tab[i]);
+    free(g_ownb_tab);
+    g_ownb_tab = NULL;
+    g_ownb_n = 0;
+    g_ownb_cap = 0;
     for (uint32_t i = 0; i < g_slot_tab_n; i++) free(g_slot_tab[i]);
     free(g_slot_tab);
     g_slot_tab = NULL;
