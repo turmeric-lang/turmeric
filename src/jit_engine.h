@@ -33,6 +33,15 @@
  *    available to it is turi_eval (already linked -- same library).
  *    tests/turi/jit-embed.c shows both paths.
  *
+ * 4. Install the interpreter's FFI, if your host evaluates Turmeric that
+ *    calls C.  Call tur_jit_ffi_install() (below) once, before the first
+ *    turi_eval.  The interpreter calls an `extern-c` function -- and routes
+ *    `call-ptr`, and calls a loaded spice's exports -- through thunks the
+ *    engine compiles at runtime; `tur`'s own main() installs that provider,
+ *    and nothing installs it for an embedder.  Without it an extern-c call
+ *    is an error naming this function (it used to answer nil, quietly).
+ *    tests/release-sdk/ffi-host.c is the smallest host that does it.
+ *
  * Note the platform constraint that comes with this: a process that JITs is
  * a JIT application.  On Apple platforms that means MAP_JIT and, for a
  * notarized binary with hardened runtime, the
@@ -197,6 +206,13 @@ bool tur_jit_set_keep_contexts(bool keep);
  * default: a one-shot run would only pay for it.  TUR_JIT_PREAMBLE_CACHE=1/0
  * overrides either way; not on Windows. */
 bool tur_jit_set_preamble_cache(bool on);
+
+/* Install the interpreter's dynamic FFI (EMBEDDING item 4 above): from now
+ * on the tree-walker calls C through thunks this engine compiles -- extern-c
+ * declarations, call-ptr, a loaded spice's exports.  Process-wide and
+ * idempotent; call it before the first turi_eval that declares an extern-c.
+ * Defined in turi/jit_ffi.c, which also declares it. */
+void tur_jit_ffi_install(void);
 
 /* ------------------------------------------------------------------ */
 /* Sysroot packs: compiling on a machine with no C toolchain installed. */

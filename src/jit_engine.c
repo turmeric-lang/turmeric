@@ -339,6 +339,38 @@ static bool jit_span_has (const char *p, size_t n, const char *needle) {
   return false;
 }
 
+/* jit-c2mir-warnings-on-every-program: c2mir warns "empty struct/union" on
+ * the payload the emitter writes for a nullary constructor, `struct { }
+ * None;` -- one per ADT with one, three in hello world.  It is a GNU
+ * extension c2mir implements exactly as gcc and clang do (size 0; the ADT's
+ * layout is the same on both engines, which it must be: JIT code and cc code
+ * share values), so the member stays and the warning is the noise.  It is
+ * dropped only when the line it points at, in the source this compile read
+ * (g_src), is that exact shape: an empty struct anywhere else -- in a user's
+ * inline C, or a header -- is still reported. */
+static bool jit_is_nullary_ctor_payload_warning (const char *msg, size_t n) {
+  static const char prefix[] = "<tur-jit>:";
+  if (n < sizeof prefix || memcmp (msg, prefix, sizeof prefix - 1) != 0
+      || !jit_span_has (msg, n, "warning -- empty struct/union"))
+    return false;
+  unsigned long want = strtoul (msg + sizeof prefix - 1, NULL, 10);
+  if (want == 0 || g_src == NULL) return false;
+  const char *p = g_src, *end = g_src + g_src_len;
+  for (unsigned long ln = 1; ln < want && p < end; p++)
+    if (*p == '\n') ln++;
+  if (p >= end) return false;
+  while (p < end && (*p == ' ' || *p == '\t')) p++;
+  static const char shape[] = "struct { } ";
+  if ((size_t) (end - p) < sizeof shape || memcmp (p, shape, sizeof shape - 1) != 0)
+    return false;
+  p += sizeof shape - 1;
+  const char *id = p;
+  while (p < end && (*p == '_' || (*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z')
+                     || (p > id && *p >= '0' && *p <= '9')))
+    p++;
+  return p > id && p < end && *p == ';' && (p + 1 == end || p[1] == '\n');
+}
+
 static bool jit_relay_c2mir_messages (const char *buf, size_t len, bool quiet,
                                       bool write) {
   bool tls = false;
@@ -350,7 +382,8 @@ static bool jit_relay_c2mir_messages (const char *buf, size_t len, bool quiet,
     bool warn = jit_span_has (line, n, "warning -- ");
     if (warn && jit_span_has (line, n, "Thread local is not implemented"))
       tls = true;
-    if (write && !(warn && quiet)) fwrite (line, 1, n, stderr);
+    if (write && !(warn && quiet) && !jit_is_nullary_ctor_payload_warning (line, n))
+      fwrite (line, 1, n, stderr);
     i += n;
   }
   return tls;
@@ -2086,11 +2119,17 @@ static int jit_compile_and_link_dirs (const char *csrc, size_t csrc_len,
   memcpy (full + sizeof JIT_PRELUDE - 1 + prelude_win_len, csrc, csrc_len);
   /* wasm-jit-plan P1: the text c2mir is handed, with the prelude, so a
    * <tur-jit>:LINE diagnostic can be looked up -- from the page, or from a
-   * compiled REPL turn, whose C is never written anywhere else. */
+   * compiled REPL turn, whose C is never written anywhere else.
+   *
+   * TUR_JIT_DUMP_C names the same text.  The driver writes it first, before
+   * this prelude is in front of it, and the lines came out 39 short of a
+   * <tur-jit>:LINE diagnostic (jit-c2mir-warnings-on-every-program); writing
+   * it again here makes it what c2mir read. */
   {
-    const char *dump = getenv ("TUR_JIT_DUMP_FULL");
-    if (dump && *dump) {
-      FILE *df = fopen (dump, "wb");
+    const char *dumps[2] = { getenv ("TUR_JIT_DUMP_FULL"), getenv ("TUR_JIT_DUMP_C") };
+    for (int k = 0; k < 2; k++) {
+      if (!dumps[k] || !*dumps[k]) continue;
+      FILE *df = fopen (dumps[k], "wb");
       if (df) { fwrite (full, 1, full_len, df); fclose (df); }
     }
   }

@@ -330,6 +330,33 @@ same "TUR_JIT_PREAMBLE_CACHE=0 turns it off" \
      "0" "$(grep -c 'preamble_cache' <<< "$off")"
 fi
 
+# --- A loaded file's expressions run once -------------------------------------
+# compiled-repl-load-reruns-top-level-effects: the table kept `(load ...)` like
+# an import and every later turn spliced the whole file back in, so its
+# `println`s ran again after each command.  A replayed load now brings the
+# definitions only; the effects ran on the turn that loaded it.  The nested
+# load, the `^mut` def a later turn changes, and the second `(load ...)` of the
+# same path (a no-op in the interpreter's session) all read the same both ways.
+cat > "$WORK/ld-inner.tur" <<'EOF'
+(defn twice [x : int] : int (* 2 x))
+(println "ran: inner")
+EOF
+cat > "$WORK/ld-outer.tur" <<'EOF'
+(load "ld-inner.tur")
+(def ^mut counter 10)
+(println "ran: outer")
+(println (twice counter))
+EOF
+ld_session() {
+    printf '(load "%s")\n(set! counter 11)\n(twice counter)\n(+ counter 1)\n(load "%s")\ncounter\n' \
+        "$WORK/ld-outer.tur" "$WORK/ld-outer.tur" | repl_out "$@" | grep -E '^(=> |ran: |[0-9]+$)'
+}
+ld_on="$(ld_session --enable=compiled-repl)"
+ld_off="$(ld_session)"
+same "a loaded file reads the same with and without the flag" "$ld_off" "$ld_on"
+same "a loaded file's println runs on the turn that loads it, once" \
+     "1" "$(grep -c '^ran: outer' <<< "$ld_on")"
+
 # --- Off by default ----------------------------------------------------------------
 out="$(repl_out <<'EOF'
 (def ^mut n 5)

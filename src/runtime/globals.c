@@ -339,6 +339,9 @@ typedef struct TurNativeSig {
 static TurNativeSig *g_native_sigs;
 static size_t        g_native_sigs_count;
 static size_t        g_native_sigs_cap;
+static uint64_t      g_native_sigs_generation = 1;   /* bumped by clear */
+
+uint64_t tur_native_sig_generation(void) { return g_native_sigs_generation; }
 
 void tur_native_sig_register(const char *name, TurNativeRetType ret) {
     if (!name) return;
@@ -378,4 +381,5 @@ void tur_native_sig_clear(void) {
     g_native_sigs       = NULL;
     g_native_sigs_count = 0;
     g_native_sigs_cap   = 0;
+    g_native_sigs_generation++;
 }

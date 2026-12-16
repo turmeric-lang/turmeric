@@ -1374,7 +1374,31 @@ typedef struct {
     bool           track_boundary;
     uint32_t       boundary_in;
     uint32_t       boundary_out;
+    /* compiled-repl-load-reruns-top-level-effects: set while splicing a file
+     * named by `(__tur-repl-load-defs "path")`, the form a compiled REPL turn
+     * replays an EARLIER turn's `(load "path")` as.  The file's definitions
+     * are spliced and its top-level expressions are not: they ran on the turn
+     * that loaded it.  Cleared for a stdlib file, which is spliced whole. */
+    bool           defs_only;
 } LoadExpandCtx;
+
+/* The head a compiled REPL turn gives a replayed load.  Recognized by
+ * load_expand_forms alone; it never survives expansion. */
+#define REPL_LOAD_DEFS_HEAD "__tur-repl-load-defs"
+
+/* True for a form a defs-only splice keeps: a definition or a directive --
+ * the split src/turi/compiled_turn.c makes between a turn's table and the
+ * expressions it runs once. */
+static bool load_form_is_definition(const Form *f) {
+    if (!f || f->tag != F_LIST || f->as.list.len == 0) return false;
+    const Form *h = f->as.list.items[0];
+    if (!h || h->tag != F_SYM || !h->as.sym || !h->as.sym->name) return false;
+    const char *n = h->as.sym->name;
+    return strncmp(n, "def", 3) == 0 || strcmp(n, "extern-c") == 0 ||
+           strcmp(n, "import") == 0 || strcmp(n, "export") == 0 ||
+           strcmp(n, "require") == 0 || strcmp(n, "use") == 0 ||
+           strcmp(n, "load") == 0 || strcmp(n, REPL_LOAD_DEFS_HEAD) == 0;
+}
 
 /* Normalize a (load "path") path into a stable dedup key. realpath() collapses
  * an absolute auto-load path (`/abs/.../stdlib/json.tur`) and a cwd-relative
@@ -1556,6 +1580,7 @@ static void load_expand_forms(LoadExpandCtx *lx, Elab *e, Arena *arena,
                 mitems[mk++] = it;
             }
             LoadExpandCtx sub = {0};
+            sub.defs_only = lx->defs_only;
             sub.out_cap = mk + 8;
             sub.out = (Form **)arena_alloc(arena, sub.out_cap * sizeof(Form *));
             /* Shares the compilation-global visited set on `e`, so a path
@@ -1568,13 +1593,23 @@ static void load_expand_forms(LoadExpandCtx *lx, Elab *e, Arena *arena,
         }
 
         const Form *path_f = NULL;
+        bool defs_marker = false;
         if (f->tag == F_LIST && f->as.list.len == 2 &&
             f->as.list.items[0]->tag == F_SYM &&
-            f->as.list.items[0]->as.sym == e->sym_load &&
             f->as.list.items[1]->tag == F_STR) {
-            path_f = f->as.list.items[1];
+            const Symbol *hs = f->as.list.items[0]->as.sym;
+            if (hs == e->sym_load) {
+                path_f = f->as.list.items[1];
+            } else if (hs && hs->name && strcmp(hs->name, REPL_LOAD_DEFS_HEAD) == 0) {
+                path_f = f->as.list.items[1];
+                defs_marker = true;
+            }
         }
-        if (!path_f) { load_expand_emit(lx, arena, f); continue; }
+        if (!path_f) {
+            if (!lx->defs_only || load_form_is_definition(f))
+                load_expand_emit(lx, arena, f);
+            continue;
+        }
 
         /* (load "path") -- read & parse */
         uint32_t plen = path_f->as.s.len;
@@ -1772,8 +1807,15 @@ static void load_expand_forms(LoadExpandCtx *lx, Elab *e, Arena *arena,
             lx->rc = -1;
             continue;
         }
-        /* Depth-first: expand this file's own loads in place before continuing. */
+        /* Depth-first: expand this file's own loads in place before continuing.
+         * A replayed load splices definitions only, and so do the loads it
+         * makes in turn -- except a stdlib file's, spliced whole as always. */
+        bool saved_defs_only = lx->defs_only;
+        if (defs_marker) lx->defs_only = true;
+        if (path_f->as.s.len >= 7 && strncmp(path_f->as.s.p, "stdlib/", 7) == 0)
+            lx->defs_only = false;
         load_expand_forms(lx, e, arena, st, lf, lf_n);
+        lx->defs_only = saved_defs_only;
     }
 }
 

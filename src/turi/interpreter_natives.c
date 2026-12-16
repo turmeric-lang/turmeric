@@ -5349,9 +5349,9 @@ void wk_register_stdlib_natives(TuriEnv *env) {
     turi_env_register_native(env, "result-flat-map", native_result_flat_map, NULL);
     turi_env_register_native(env, "result-or",       native_result_or,       NULL);
     turi_env_register_native(env, "result-or-else",  native_result_or_else,  NULL);
-    turi_env_register_native(env, "result-display",  native_result_display,  NULL);
-    turi_env_register_native(env, "result-debug",    native_result_debug,    NULL);
-    turi_env_register_native(env, "result-error-message", native_result_error_message, NULL);
+    turi_env_register_native_typed(env, "result-display",  native_result_display,  NULL, TUR_NRT_CSTR);
+    turi_env_register_native_typed(env, "result-debug",    native_result_debug,    NULL, TUR_NRT_CSTR);
+    turi_env_register_native_typed(env, "result-error-message", native_result_error_message, NULL, TUR_NRT_CSTR);
     turi_env_register_native(env, "result-free",     native_result_free,     NULL);
     turi_env_register_native(env, "result-must",     native_result_must,     NULL);
     turi_env_register_native(env, "result-must-msg", native_result_must_msg, NULL);
@@ -7349,8 +7349,8 @@ void wk_register_typeclass_natives(TuriEnv *env) {
     turi_env_register_native(env, "__inst_Show_show_cstr",  native_show_cstr_str,  NULL);
     /* Standalone cstr show helpers (NOT the Show class): used by fixtures that
      * call bare show-int/show-float and expect a cstr. */
-    turi_env_register_native(env, "show-float", native_show_float_fn, NULL);
-    turi_env_register_native(env, "show-int",   native_show_int,      NULL);
+    turi_env_register_native_typed(env, "show-float", native_show_float_fn, NULL, TUR_NRT_CSTR);
+    turi_env_register_native_typed(env, "show-int",   native_show_int,      NULL, TUR_NRT_CSTR);
     /* print-show's output helper -- inline-C in the stdlib, native here. */
     turi_env_register_native(env, "show-string-fputs",
                              native_show_string_fputs, NULL);
@@ -8057,6 +8057,29 @@ static void wk_register_syntax_natives(TuriEnv *env) {
     turi_env_register_native_typed(env, "syntax-error",    native_syntax_error,    NULL, TUR_NRT_SYNTAX);
 }
 
+/* libturi-preload-natives-are-untyped: the return type of every built-in
+ * native registered without one (native_sigs.inc, generated from the stdlib
+ * declarations the natives override).  The elaborator types a call to a name
+ * the program does not bind from this process-wide registry; an embedder's env
+ * rarely has the stdlib module that declares `int->str` or `str-concat` loaded
+ * (a sandboxed env cannot load one), so those calls typed as :int -- a typed
+ * wrapper returning :cstr failed with TUR-E0708 -- and every one of them
+ * warned TUR-W0040 "unknown name".  Recorded once per registry generation; an
+ * entry already present (an embedder's own, or a _typed registration) wins. */
+static const struct { const char *name; TurNativeRetType ret; } k_builtin_native_sigs[] = {
+#include "native_sigs.inc"
+};
+
+static void turi_native_sigs_install_builtins(void) {
+    static uint64_t installed_gen;   /* 0: never */
+    uint64_t gen = tur_native_sig_generation();
+    if (installed_gen == gen) return;
+    for (size_t i = 0; i < sizeof k_builtin_native_sigs / sizeof k_builtin_native_sigs[0]; i++)
+        if (!tur_native_sig_lookup(k_builtin_native_sigs[i].name, NULL))
+            tur_native_sig_register(k_builtin_native_sigs[i].name, k_builtin_native_sigs[i].ret);
+    installed_gen = gen;
+}
+
 void turi_env_register_interpreter_natives(TuriEnv *env) {
     if (!env) return;
     /* Register native overrides for stdlib inline-C functions. */
@@ -8119,4 +8142,5 @@ void turi_env_register_interpreter_natives(TuriEnv *env) {
     /* SYNTAX (turi): first-class syntax objects (TURI_SYNTAX) -- Stage 1 of
      * docs/archive/macro-system-direction-plan.md. */
     wk_register_syntax_natives(env);
+    turi_native_sigs_install_builtins();
 }

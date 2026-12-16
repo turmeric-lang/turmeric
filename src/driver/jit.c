@@ -208,8 +208,10 @@ int cmd_jit(int argc, char **argv) {
                         ps.bytes_before, ps.bytes_after, ps.nodes_dropped,
                         ps.nodes, ps.includes_dropped);
         }
-        /* TUR_JIT_DUMP_C: the text c2mir is handed first, so a <tur-jit>:LINE
-         * diagnostic reads against it (the no-reduction path dumps below). */
+        /* TUR_JIT_DUMP_C: the text handed to the engine (the no-reduction
+         * path dumps below).  The engine writes the file again with its
+         * JIT_PRELUDE in front -- what c2mir reads, so what a <tur-jit>:LINE
+         * diagnostic counts -- when the compile gets that far. */
         const char *dump = getenv("TUR_JIT_DUMP_C");
         if (reduced_used && dump && *dump) buf_to_path(&split_src, dump);
     }
@@ -294,9 +296,10 @@ int cmd_jit(int argc, char **argv) {
         }
     } else {
         /* TUR_JIT_DUMP_C also covers the no-split path: the text handed to
-         * c2mir is the full TU here, and a diagnostic's <tur-jit>:LINE is
-         * against it, not against `tur emit-c` output (g_emit_for_link and
-         * the include hoist both move lines). */
+         * the engine is the full TU here, not `tur emit-c` output
+         * (g_emit_for_link and the include hoist both move lines).  The
+         * engine rewrites the dump with its prelude in front, which is the
+         * text a diagnostic's <tur-jit>:LINE counts. */
         const char *dump_full = getenv("TUR_JIT_DUMP_C");
         if (dump_full && *dump_full) {
             FILE *df = fopen(dump_full, "wb");

@@ -1269,6 +1269,24 @@ set_target_properties(tur_stdlib_natives_embed PROPERTIES
 )
 
 # ---------------------------------------------------------------------------
+# libturi-preload-natives-are-untyped: built-in natives typed in an embed env
+# ---------------------------------------------------------------------------
+add_executable(tur_native_sigs_embed ${CMAKE_SOURCE_DIR}/tests/turi/native-sigs-embed.c)
+target_include_directories(tur_native_sigs_embed PRIVATE ${TUR_INCLUDE_DIRS})
+target_link_libraries(tur_native_sigs_embed PRIVATE libturi)
+target_compile_options(tur_native_sigs_embed PRIVATE
+    -Wall -Wextra -Wno-unused-parameter ${TUR_CSTD} -pthread
+    $<$<CONFIG:Debug>:   -Og -g ${TUR_ASAN_FLAGS} -DTUR_DEBUG=1>
+    $<$<CONFIG:Release>: -O2 -DNDEBUG>
+)
+target_link_options(tur_native_sigs_embed PRIVATE -pthread
+    $<$<CONFIG:Debug>:   ${TUR_ASAN_FLAGS}>
+)
+set_target_properties(tur_native_sigs_embed PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
+)
+
+# ---------------------------------------------------------------------------
 # turi-env-owned-value-arena-pool-plan: env-teardown leak harness
 # ---------------------------------------------------------------------------
 add_executable(tur_env_teardown ${CMAKE_SOURCE_DIR}/tests/turi/env-teardown.c)
