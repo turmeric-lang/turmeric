@@ -2112,6 +2112,21 @@ add_test(
 set_tests_properties(tur_stdlib_natives_embed PROPERTIES
   ENVIRONMENT "ASAN_OPTIONS=detect_leaks=0"
 )
+# libturi-preload-natives-are-untyped: a libturi env types calls to the built-in
+# natives from src/turi/native_sigs.inc, and the table matches the stdlib.
+add_test(
+  NAME tur_native_sigs_embed
+  COMMAND "${CMAKE_BINARY_DIR}/tur_native_sigs_embed"
+  WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+)
+set_tests_properties(tur_native_sigs_embed PROPERTIES
+  ENVIRONMENT "ASAN_OPTIONS=detect_leaks=0"
+)
+add_test(
+  NAME tur_native_sigs_current
+  COMMAND python3 tools/gen-native-sigs.py --check
+  WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+)
 # LeakSanitizer ships with ASan on Linux but is ABSENT on macOS, where
 # detect_leaks=1 aborts at process startup ("detect_leaks is not supported on
 # this platform") before the harness runs at all. The two leak harnesses below
@@ -2405,7 +2420,7 @@ set_tests_properties(tur_tests tur_cli_tests tur_span_tests tur_flags_tests
                      tur_eval_async_effects tur_eval_async_timeout
                      tur_eval_async_cancel tur_eval_async_error tur_eval_async_io
                      tur_eval_stm tur_env_teardown tur_env_longlived tur_embed_peripherals
-                     tur_collections_embed tur_stdlib_natives_embed
+                     tur_collections_embed tur_stdlib_natives_embed tur_native_sigs_embed
                      tur_reader_macro_cross_eval tur_incremental_elab_diff
                      tur_lang_switch_prelude tur_session_failure_recovery
                      tur_session_redefinition
