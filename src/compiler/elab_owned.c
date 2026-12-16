@@ -1030,7 +1030,7 @@ static const AdtDef *ov_dsum_def(const Type *t);
 static bool ov_dsum_fresh(const Expr *x);
 static bool ov_spine_def_ok(const AdtDef *d);
 static uint32_t ov_cpass_infer(const Binding *b, Binding *const *params, uint32_t n_params,
-                               const Expr *body);
+                               const Expr *body, uint32_t *clean);
 static bool ov_csum_node_arg(const Expr *a);
 static bool ov_csum_pass_node(const Expr *c);
 static const Expr *ov_arg_hoist_call(const Expr *x);
@@ -2579,6 +2579,36 @@ static int ov_wrap_view_call(OvWalk *w, const Expr *x, bool walk) {
     return ov_ok(w, x->as.call_.dict_arg, false) ? hj : -1;
 }
 
+/* sum-with-container-arm-node-never-freed: is `a` a call rebuilding a node
+ * from the handle (owned_csum_pass_mask, through a parameter its callee does
+ * not lend), or from another such call -- `(bump d)`, `(bump (bump d))`, the
+ * inner one under the argument hoist's `let` -- every other argument one the
+ * walk passes?  Each value is a node of the call's own (ov_csum_pass_node),
+ * over the handle's containers, that the next call only reads. */
+static const Expr *ov_unhoist_arg(const Expr *hoist, const Expr *a);
+static bool ov_pass_chain_v(OvWalk *w, const Expr *a, int depth) {
+    const Expr *p = ov_peel(a);
+    if (!p || depth > 8 || !ov_mentions(w, a)) return false;
+    const Expr *hl = p->kind == EX_LET ? p : NULL;
+    const Expr *c = hl ? ov_arg_hoist_call(hl) : p;
+    if (!c || c->kind != EX_CALL || !ov_csum_pass_node(c)) return false;
+    const Binding *nfb = c->as.call_.fn_binding;
+    bool found = false;
+    for (uint32_t j = 0; j < c->as.call_.n_args; j++) {
+        const Expr *na = c->as.call_.args[j];
+        if (hl) na = ov_unhoist_arg(hl, na);
+        if (!found && j < 32 && ov_csum_def(&na->type) &&
+            (nfb->owned_csum_pass_mask & (1u << j)) && !ov_callee_lends_arg(nfb, j, &na->type) &&
+            (ov_is_v_var(w, ov_peel(na)) ||
+             (ov_peel(na) && ov_peel(na)->kind != EX_VAR && ov_pass_chain_v(w, na, depth + 1)))) {
+            found = true;
+            continue;
+        }
+        if (!ov_ok(w, na, false)) return false;
+    }
+    return found;
+}
+
 static bool ov_ok(OvWalk *w, const Expr *x, bool value_free) {
     if (!x) return true;
     if (w->n_exempt && ov_is_exempt(w, x)) return true;
@@ -3095,24 +3125,13 @@ static bool ov_ok(OvWalk *w, const Expr *x, bool value_free) {
                  * containers in its value alone (owned_csum_pass_mask), whose
                  * node is a temporary the call lends (released alone after
                  * it, ov_csum_pass_node), and the handle with it. */
-                if (fb_static && i < 32 && ov_peel(a) && ov_peel(a)->kind == EX_CALL &&
-                    ov_csum_pass_node(ov_peel(a)) && ov_mentions(w, a) &&
-                    ov_callee_lends_arg(fb, i, &a->type)) {
-                    const Expr *nc = ov_peel(a);
-                    const Binding *nfb = nc->as.call_.fn_binding;
-                    bool nok = true, nfound = false;
-                    for (uint32_t j = 0; nok && j < nc->as.call_.n_args; j++) {
-                        const Expr *na = nc->as.call_.args[j];
-                        if (ov_is_v_var(w, ov_peel(na)) && ov_csum_def(&na->type) && j < 32 &&
-                            (nfb->owned_csum_pass_mask & (1u << j)) &&
-                            !ov_callee_lends_arg(nfb, j, &na->type) && !nfound) {
-                            nfound = true;
-                            continue;
-                        }
-                        if (!ov_ok(w, na, false)) nok = false;
-                    }
-                    if (nok && nfound) continue;
-                }
+                /* (A chain of them too, `(weight (bump (bump d)))`: each
+                 * inner value is a node the outer call reads and the hoist
+                 * releases alone after it -- ov_pass_chain_v.) */
+                if (fb_static && i < 32 && ov_peel(a) &&
+                    (ov_peel(a)->kind == EX_CALL || ov_peel(a)->kind == EX_LET) &&
+                    ov_callee_lends_arg(fb, i, &a->type) && ov_pass_chain_v(w, a, 0))
+                    continue;
                 /* P7: the handle lent by reference, `(& v)`, to a `&C`
                  * parameter the callee only lends. */
                 if (ov_is_v_ref(w, a)) {
@@ -7270,8 +7289,10 @@ static void owned_vec_infer_masks_body(Binding *b, Binding *const *params, uint3
     /* sum-with-container-arm-node-never-freed: ...or one it rebuilds from
      * the containers of a carrier-sum node it was handed. */
     b->owned_csum_pass_mask = 0;
+    b->owned_csum_pass_clean_mask = 0;
     if (ov_csum_def(rt) && !ov_has_return_visit(body, NULL))
-        b->owned_csum_pass_mask = ov_cpass_infer(b, params, n_params, body);
+        b->owned_csum_pass_mask = ov_cpass_infer(b, params, n_params, body,
+                                                 &b->owned_csum_pass_clean_mask);
     /* P7: a struct nesting parts of containers built over part parameters,
      * `(defn mko [i : Inner] (Outer i (vec-of 1)))`. */
     {
@@ -27993,6 +28014,10 @@ typedef struct {
     const Binding *bnd[32];
     uint32_t       nb;
     bool           matched;
+    /* (the binders' mentions in the arms, and those a leaf constructor
+     * takes as a direct argument: equal, the pass-through is clean --
+     * owned_csum_pass_clean_mask) */
+    uint32_t       total, direct;
 } OvCp;
 
 static bool ov_cp_def_ok(const Type *t) {
@@ -28079,8 +28104,10 @@ static bool ov_cp_value(OvCp *c, const Expr *x, int d) {
                 for (uint32_t i = 0; i < x->as.call_.n_args; i++) {
                     const Expr *a = x->as.call_.args[i];
                     const Expr *pa = ov_peel(a);
-                    if (pa && pa->kind == EX_VAR && ov_cp_is_binder(c, pa->as.var.binding))
+                    if (pa && pa->kind == EX_VAR && ov_cp_is_binder(c, pa->as.var.binding)) {
+                        c->direct++;
                         continue;
+                    }
                     if (ov_rb_count(a, c->p)) return false;
                     if (ov_csum_type_container(&a->type) ||
                         (pa && ov_csum_type_container(&pa->type))) {
@@ -28127,7 +28154,9 @@ static bool ov_cp_value(OvCp *c, const Expr *x, int d) {
                     for (uint32_t j = 0; pt->bindings && j < pt->n_bindings; j++) {
                         const Binding *bb = pt->bindings[j];
                         if (!bb || !ov_csum_type_container(&bb->type)) continue;
-                        if (ov_rb_count(arm->body, bb) > 1 || c->nb == 32) return false;
+                        uint32_t nr = ov_rb_count(arm->body, bb);
+                        if (nr > 1 || c->nb == 32) return false;
+                        c->total += nr;
                         c->bnd[c->nb++] = bb;
                     }
                 }
@@ -28143,7 +28172,8 @@ static bool ov_cp_value(OvCp *c, const Expr *x, int d) {
 }
 
 static uint32_t ov_cpass_infer(const Binding *b, Binding *const *params, uint32_t n_params,
-                               const Expr *body) {
+                               const Expr *body, uint32_t *clean) {
+    *clean = 0;
     if (!b || !body || b->body_is_inline_c) return 0;
     uint32_t m = 0;
     for (uint32_t i = 0; i < n_params && i < 32; i++) {
@@ -28154,7 +28184,10 @@ static uint32_t ov_cpass_infer(const Binding *b, Binding *const *params, uint32_
         OvCp c;
         memset(&c, 0, sizeof c);
         c.p = p;
-        if (ov_cp_value(&c, body, 0) && c.matched) m |= 1u << i;
+        if (ov_cp_value(&c, body, 0) && c.matched) {
+            m |= 1u << i;
+            if (c.total == c.direct) *clean |= 1u << i;
+        }
     }
     return m;
 }
@@ -33799,6 +33832,49 @@ static const AdtDef *ov_wrap_res_def(const Type *rt, const Type *at, Type *args,
     return any ? def : NULL;
 }
 
+/* sum-with-container-arm-node-never-freed: may the argument hoist free the
+ * containers a pass-through callee drops?  Its parameter `ai` is clean
+ * (owned_csum_pass_clean_mask, final), and the argument's def and the
+ * value's both have a walk table whose fields are containers and scalars
+ * alone, so a word compare against the value's containers says what it
+ * holds. */
+static bool ov_cpass_guard_ok(const Binding *fb, uint32_t ai, const Type *at, const Type *rt) {
+    if (!fb || ai >= 32 || !ov_facts_final(fb) || !(fb->owned_csum_pass_clean_mask & (1u << ai)))
+        return false;
+    const Type *ts[2] = { at, rt };
+    for (int k = 0; k < 2; k++) {
+        if (!ts[k] || ts[k]->kind != TY_ADT) return false;
+        const AdtDef *d = ov_csum_def(ts[k]);
+        if (!d || d != ts[k]->as.adt_.def || !owned_dsum_walkable(d)) return false;
+        for (uint32_t ci = 0; ci < d->n_ctors; ci++)
+            for (uint32_t fi = 0; d->ctors[ci] && fi < d->ctors[ci]->n_fields; fi++)
+                if (ov_dsum_field_code(d, ci, fi) < 0) return false;
+    }
+    return true;
+}
+
+/* `(tur-owned-csum-pass-release (tur-owned-sum-table (& NM)) (tur-owned-sum-word
+ * (& NM)) (tur-owned-sum-table (& RES)) (tur-owned-sum-word (& RES)))`. */
+static Form *ov_csum_pass_release_named(Elab *e, const char *nm, const char *res, Span sp) {
+    Arena *a = e->arena;
+    const char *who[2] = { nm, res };
+    Form *args[5];
+    args[0] = form_sym(a, sp, intern_cstr(e->st, "tur-owned-csum-pass-release"));
+    for (int k = 0; k < 2; k++) {
+        Form *r1[2] = { form_sym(a, sp, intern_cstr(e->st, "&")),
+                        form_sym(a, sp, intern_cstr(e->st, who[k])) };
+        Form *r2[2] = { form_sym(a, sp, intern_cstr(e->st, "&")),
+                        form_sym(a, sp, intern_cstr(e->st, who[k])) };
+        Form *t_i[2] = { form_sym(a, sp, intern_cstr(e->st, "tur-owned-sum-table")),
+                         form_list(a, sp, r1, 2) };
+        Form *w_i[2] = { form_sym(a, sp, intern_cstr(e->st, "tur-owned-sum-word")),
+                         form_list(a, sp, r2, 2) };
+        args[1 + 2 * k] = form_list(a, sp, t_i, 2);
+        args[2 + 2 * k] = form_list(a, sp, w_i, 2);
+    }
+    return form_list(a, sp, args, 5);
+}
+
 /* The drop of the bound argument `ab` unless the call's value `rb` holds it:
  *   (match RB (C .. __ov_wh_ID_CI_FI ..) DROP ...)
  * each arm's DROP under one ov_guard_unless_same per field of `ab`'s type.
@@ -34021,6 +34097,12 @@ Expr *elab_owned_hoist_fresh_args(Elab *e, Expr *call) {
     bool cpassa[32] = { false };
     uint32_t ncpass = 0;
     bool cpass_all = true;
+    /* (a fresh one handed to a clean pass-through, whose arms may drop a
+     * container they bind -- `(tick (Drag (vec-of 1) n))` with `(Drag v k)
+     * (Stop)`: bound with the call's value, and each of its containers that
+     * value does not hold freed with the node, owned_csum_pass_clean_mask) */
+    bool cpassg[32] = { false };
+    uint32_t ncpg = 0;
     uint32_t cpm = (ov_facts_final(fb) && !fb->body_is_inline_c) ? fb->owned_csum_pass_mask : 0;
     for (uint32_t i = 0; i < n && i < 32; i++) {
         const Expr *a = ov_peel(call->as.call_.args[i]);
@@ -34100,6 +34182,10 @@ Expr *elab_owned_hoist_fresh_args(Elab *e, Expr *call) {
                     cpassa[i] = true;
                     nh++;
                     ncpass++;
+                    if (ov_cpass_guard_ok(fb, i, &ra->type, &call->type)) {
+                        cpassg[i] = true;
+                        ncpg++;
+                    }
                     continue;
                 }
                 cpass_all = false;
@@ -34308,6 +34394,7 @@ Expr *elab_owned_hoist_fresh_args(Elab *e, Expr *call) {
     bool *lmix = (bool *)arena_alloc(e->arena, nh * sizeof(bool));
     bool *lspine = (bool *)arena_alloc(e->arena, nh * sizeof(bool));
     bool *lcpass = (bool *)arena_alloc(e->arena, nh * sizeof(bool));
+    bool *lcpg = (bool *)arena_alloc(e->arena, nh * sizeof(bool));
     uint32_t nl = 0, nd = 0;
     Scope tmp;
     scope_init(&tmp, e->scope);
@@ -34328,6 +34415,7 @@ Expr *elab_owned_hoist_fresh_args(Elab *e, Expr *call) {
         lmix[nl] = i < n ? mixg[i] : false;
         lspine[nl] = i < n ? spinea[i] : false;
         lcpass[nl] = i < n ? cpassa[i] : false;
+        lcpg[nl] = i < n ? cpassg[i] : false;
         nl++;
         Expr *v = expr_new(e->arena, EX_VAR, a->type, sp);
         v->as.var.binding = tb;
@@ -34336,7 +34424,7 @@ Expr *elab_owned_hoist_fresh_args(Elab *e, Expr *call) {
     }
     /* (the call's value, which the walk of a part argument keeps) */
     Binding *rb = NULL;
-    if (npart || nwrap) {
+    if (npart || nwrap || ncpg) {
         char nm[40];
         snprintf(nm, sizeof nm, "__ov_res_%u", elab_fresh_id(e));
         rb = binding_new(e, intern_cstr(e->st, nm), call->type, false, false, sp);
@@ -34363,12 +34451,15 @@ Expr *elab_owned_hoist_fresh_args(Elab *e, Expr *call) {
             Binding *ab = lbs[j].binding;
             Form *ri[2] = { form_sym(e->arena, sp, intern_cstr(e->st, "tur-owned-node-release")),
                             form_sym(e->arena, sp, ab->name) };
+            Form *rf = lcpg[j] && rb ? ov_csum_pass_release_named(e, ab->name->name,
+                                                                  rb->name->name, sp)
+                                     : form_list(e->arena, sp, ri, 2);
             bool saved_bd = g_ov_building_drop;
             g_ov_building_drop = true;
             bool was_moved = ab->is_moved;
             Span moved_at = ab->moved_at;
             ab->is_moved = false;
-            Expr *dc = elab_form(e, form_list(e->arena, sp, ri, 2));
+            Expr *dc = elab_form(e, rf);
             ab->is_moved = was_moved;
             ab->moved_at = moved_at;
             g_ov_building_drop = saved_bd;

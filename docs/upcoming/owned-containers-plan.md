@@ -855,6 +855,14 @@ the flag forced on (a user experiments file enabling it for every fixture):
     the others, then the node (`ov_dsum_rest_free_keep`, the part's
     `kmask`). Fixture `owned-dsum-take-moves-binder-out` (18552 B in 702
     allocations before).
+  - A pass-through parameter whose container binders are named only as
+    direct arguments of leaf constructors is clean
+    (`owned_csum_pass_clean_mask`), so an arm may drop one: handed a fresh
+    node, the hoist binds the value and frees each container of the old
+    node the value does not hold (`tur-owned-csum-pass-release`). A chain of
+    rebuilds over a local or parameter lends it through the hoist's `let`s
+    (`ov_pass_chain_v`). Fixture `owned-csum-rebuild-drops-binder` (18424 B
+    in 717 allocations before).
 - **`tests/run.sh` ignores a user experiments file.** It sets
   `XDG_CONFIG_HOME` to an empty temporary directory (UC-3), so
   `XDG_CONFIG_HOME=<dir with the flag> TUR_FORCE=1 bash tests/run.sh` runs

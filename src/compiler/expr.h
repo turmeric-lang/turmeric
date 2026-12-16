@@ -1456,6 +1456,13 @@ struct Binding {
      * in a fresh node releases that node alone after the call, and the
      * call's value is fresh (ov_cpass_infer). */
     uint32_t            owned_csum_pass_mask;
+    /* ...and of those, bit i set when each container binder of that match
+     * is named only as a direct argument of a leaf constructor, or nowhere on
+     * a path -- `(Drag v k) (if (> k 3) (Stop) (Drag v (+ k 1)))`.  A binder
+     * no leaf takes is dropped: a caller that handed in a fresh node frees
+     * each container of it the value does not hold, then the node
+     * (tur-owned-csum-pass-release). */
+    uint32_t            owned_csum_pass_clean_mask;
     /* owned-containers-plan P5: the deep sum parameters this function
      * rebuilds its value from -- `(defn app [a : L b : L] : L (match a (Nil)
      * b (Cons v r) (Cons v (app r b))))`: taking each for fresh, and what a

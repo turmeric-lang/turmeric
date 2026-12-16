@@ -470,3 +470,41 @@ Still open, flag on (each leaks; none is a memory error):
   - a sub-node under two new nodes.
 - **A tail that one store keeps and the value hands out.** Leaking is the
   only safe answer without `rc`.
+
+## Status (2026-12-16, a rebuild that drops, and rebuild chains)
+
+Fixed, flag on, in `src/compiler/elab_owned.c` and `stdlib/vec.tur`:
+
+**A rebuild arm that drops a container it binds.** `tick`, `(Drag v k) (if
+(> k 3) (Stop) (Drag v (+ k 1)))`, handed a fresh node leaked the Vec on the
+path that dropped it. The argument hoist released the old node alone. Now a
+pass-through parameter is *clean* when each container binder of its match
+is named only as a direct argument of a leaf constructor, or nowhere on a
+path (`owned_csum_pass_clean_mask`). Handed a fresh node, the hoist binds
+the call's value and frees each container of the old node that the value
+does not hold, then the node (`tur-owned-csum-pass-release`, a word compare
+by the two defs' walk tables, so a value of another def works too). A
+binder named anywhere else, such as pushed or read in a statement, keeps the
+release node-only, the safe direction.
+
+**A chain of rebuilds over a node local or parameter.** `(weight (bump (bump
+d)))` leaked `d`'s node and its Vec. The walk of `d` now follows a chain of
+pass-through calls through the argument hoist's `let`s (`ov_pass_chain_v`),
+so `d` is lent through it. Its scope frees it whole, and the hoist releases
+each inner value's node alone.
+
+Fixture `owned-csum-rebuild-drops-binder`: 18424 B in 717 allocations
+before, clean now. The interpreter and the flag-off build print the same
+lines.
+
+Still open, flag on (each leaks; none is a memory error):
+
+- **A rebuild that drops a container, over a `let` local**, `(let [d (Drag
+  (vec-of 1) n) e (tick d)] ..)`. The local's node is released alone at
+  scope exit, where the value may already be gone, so no guard can read it.
+- **A callee that keeps a node on one path.**
+- **A move out under `when`**, and the take leaves the hand-off refuses (a
+  nested move out, a new node over a field the statements do not name, a
+  sub-node under two new nodes).
+- **A tail that one store keeps and the value hands out.** Leaking is the
+  only safe answer without `rc`.

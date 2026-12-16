@@ -1,0 +1,86 @@
+;; sum-with-container-arm-node-never-freed, flag on: a rebuild whose arms
+;; drop a container they bind, and a chain of rebuilds.  `tick` puts the Vec
+;; back on one path and drops it on the other; handed a fresh node, the
+;; argument hoist binds the value and frees each container of the old node
+;; the value does not hold, then the node (owned_csum_pass_clean_mask,
+;; tur-owned-csum-pass-release), a value of another def included.  `(bump (bump d))` over a local or a
+;; parameter lends `d` through both calls (ov_pass_chain_v).  Leak-checked.
+
+(defdata D (Drag (Vec int) int) (Stop))
+
+(defn weight [^borrow d : D] : int
+  (match d
+    (Drag v k) (+ (vec-len v) k)
+    (Stop)     0))
+
+(defn bump [d : D] : D
+  (match d
+    (Drag v k) (Drag v (+ k 1))
+    (Stop)     (Stop)))
+
+;; the Vec back on one path, dropped on the other
+(defn tick [d : D] : D
+  (match d
+    (Drag v k) (if (> k 3) (Stop) (Drag v (+ k 1)))
+    (Stop)     (Stop)))
+
+;; ...or traded for a fresh one
+(defn swap-in [d : D] : D
+  (match d
+    (Drag v k) (if (> k 5) (Drag (vec-of 9 9 9) k) (Drag v k))
+    (Stop)     (Stop)))
+
+(defdata E (ENone) (EDrag (Vec int)))
+
+(defn eweight [^borrow e : E] : int
+  (match e
+    (EDrag v) (vec-len v)
+    (ENone)   0))
+
+;; ...into a value of another def
+(defn conv [d : D] : E
+  (match d
+    (Drag v k) (if (> k 3) (ENone) (EDrag v))
+    (Stop)     (ENone)))
+
+(defn tick-arg [n : int] : int
+  (weight (tick (Drag (vec-of 1 2) n))))
+
+(defn tick-let [n : int] : int
+  (let [e (tick (Drag (vec-of 1 2 3) n))]
+    (weight e)))
+
+(defn tick-twice [n : int] : int
+  (weight (tick (tick (Drag (vec-of 1) n)))))
+
+(defn swap-arg [n : int] : int
+  (weight (swap-in (Drag (vec-of 1 2) n))))
+
+(defn conv-arg [n : int] : int
+  (eweight (conv (Drag (vec-of 1 2) n))))
+
+(defn chain-local [n : int] : int
+  (let [d (Drag (vec-of 1 2) n)]
+    (weight (bump (bump d)))))
+
+(defn chain-param [d : D] : int
+  (weight (bump (bump d))))
+
+(defn f [n : int] : int
+  (+ (tick-arg n)
+     (tick-let n)
+     (tick-twice n)
+     (swap-arg n)
+     (conv-arg n)
+     (chain-local n)
+     (chain-param (Drag (vec-of 4 5 6) n))))
+
+(defn lp [i : int acc : int] : int
+  (if (< i 20) (lp (+ i 1) (+ acc (f i))) acc))
+
+(defn main [] : int
+  (println (f 2))
+  (println (f 4))
+  (println (f 7))
+  (println (lp 0 0))
+  0)

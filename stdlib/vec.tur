@@ -1057,6 +1057,52 @@
   ```c
   if (x) TUR_REGION_FREE((void *)(intptr_t)x);
   ```)
+;;; tur-owned-csum-pass-release -- internal (sum-with-container-arm-node-never-freed): free the carrier-sum node `old` a pass-through call rebuilt `new` from, and each container of it that `new` does not hold.
+;;;
+;;; `otab` and `ntab` are the walk tables (tur-owned-sum-table) of the two
+;;; values' defs, whose fields are containers (codes > 0) and scalars alone.
+;;; A container field of `old` is freed (tur-owned-drop-word) unless its word
+;;; is one of `new`'s container fields: the callee put it in the value, or
+;;; dropped it.  With no table, the node alone is freed.
+(defn tur-owned-csum-pass-release [otab : int old : int ntab : int new : int] : int
+  ```c
+  const int64_t *t = (const int64_t *)(intptr_t)otab, *u = (const int64_t *)(intptr_t)ntab;
+  if (!old) return 0;
+  const char *node = (const char *)(intptr_t)old;
+  /* (new's constructor row, or NULL: it holds no container) */
+  const int64_t *nr = NULL;
+  const char *nn = (const char *)(intptr_t)new;
+  if (t && u && new) {
+      int nt = *(const int *)(nn + u[0]);
+      const int64_t *q = u + 2;
+      for (int64_t c = 0; c < u[1]; c++) {
+          if (q[0] == nt) { nr = q; break; }
+          q += 2 + 3 * q[1];
+      }
+  }
+  if (t && u) {
+      int tag = *(const int *)(node + t[0]);
+      const int64_t *p = t + 2;
+      for (int64_t c = 0; c < t[1]; c++) {
+          int64_t m = p[1];
+          if (p[0] == tag) {
+              for (int64_t j = 0; j < m; j++) {
+                  int64_t code = p[3 + 3 * j];
+                  int64_t v = *(const int64_t *)(node + p[2 + 3 * j]);
+                  if (code <= 0 || !v) continue;
+                  int held = 0;
+                  for (int64_t k = 0; nr && k < nr[1] && !held; k++)
+                      held = nr[3 + 3 * k] > 0 && *(const int64_t *)(nn + nr[2 + 3 * k]) == v;
+                  if (!held) (void)__TUR_CNAME_tur-owned-drop-word__(v, code);
+              }
+              break;
+          }
+          p += 2 + 3 * m;
+      }
+  }
+  TUR_REGION_FREE((void *)(intptr_t)old);
+  return 0;
+  ```)
 ;;; tur-owned-param-own -- internal (P5): does every caller hand the deep sum parameter X over, an owner (the own analysis)? -- folded by the compiled backend; false elsewhere.
 (defn tur-owned-param-own [A] [x : A] : bool false)
 ;;; tur-owned-rc-release -- internal (P7): release the count an rc handle field held, which a struct place's set! let go of.
