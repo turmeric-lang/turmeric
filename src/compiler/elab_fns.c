@@ -16145,6 +16145,7 @@ Expr *elab_defn(Elab *e, const Form *call) {
     elab_adt_mask_note_forward(e, b, params, n_params, body);
     elab_stamp_self_call_sum_drops(b, body);
     elab_owned_stamp_self_tail_drops(e, b, params, n_params, body);
+    elab_owned_self_node_args(e, b, params, n_params, body);
     b->returns_closure_fn_binding = fn_body_closure_fn_binding(body);
 
     /* closure-drop-glue S1c (fresh-closure-returning fn): a fn whose body is a

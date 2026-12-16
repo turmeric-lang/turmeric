@@ -817,6 +817,24 @@ the flag forced on (a user experiments file enabling it for every fixture):
     call handed to a lending parameter is hoisted and walked after the
     call. Fixture `owned-dsum-spine-over-borrowed-containers` (`direct`,
     `tails`).
+  - The rest of the carrier-node shapes, fixture
+    `owned-csum-node-pass-and-step` (18144 B in 693 allocations before). A
+    copy of a node local is the walk's alias, so the node-only and spine
+    drops and the holder take it. A parameter a body only rebuilds from,
+    `(bump d)`, is a pass-through (`owned_csum_pass_mask`,
+    `ov_cpass_infer`): the caller releases a fresh argument's node after
+    the call and takes the value for fresh. A `match` of fresh arms is
+    fresh. A node built as a call argument over variables
+    (`ov_csum_node_arg`) is bound and released after the call when the
+    callee lends it. A self call handed such a node
+    (`elab_owned_self_node_args`) releases it after the call, behind a
+    strict tentative lend that program end empties unless the function
+    lends that parameter.
+  - A sub-node handed out at any depth of a nested `match` over the arm's
+    binders (`ov_take_leaves`, `OvTake.sub`): the leaf frees the rest with
+    the keep walk, and a spine local does the same (`ov_spine_held_arm`).
+    Fixture `owned-dsum-nested-subnode-handoff` (25872 B in 987 allocations
+    before).
 - **`tests/run.sh` ignores a user experiments file.** It sets
   `XDG_CONFIG_HOME` to an empty temporary directory (UC-3), so
   `XDG_CONFIG_HOME=<dir with the flag> TUR_FORCE=1 bash tests/run.sh` runs

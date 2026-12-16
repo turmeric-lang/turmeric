@@ -2651,6 +2651,11 @@ Expr *elab_owned_hoist_fresh_args(Elab *e, Expr *call);
  * drop the self-tail-call loop runs (Binding.owned_tco_mask). */
 void elab_owned_stamp_self_tail_drops(Elab *e, Binding *b, Binding *const *params,
                                       uint32_t n_params, Expr *body);
+/* sum-with-container-arm-node-never-freed: bind each carrier-sum node a
+ * self call of b hands a parameter the body lends, and release its node
+ * after the call (a tentative lend, checked once every fact is final). */
+void elab_owned_self_node_args(Elab *e, Binding *b, Binding *const *params, uint32_t n_params,
+                               Expr *body);
 /* named-let-loop-owned-container-leaks: infer the owned facts of a named
  * let's loop that is only called, and free what it accumulates. */
 void elab_owned_named_loop(Elab *e, Expr *letrec);

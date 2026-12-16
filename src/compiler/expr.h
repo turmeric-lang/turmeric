@@ -1448,6 +1448,14 @@ struct Binding {
      * v))`).  A caller that binds a call of it and only lends the local frees
      * the nodes alone (tur-owned-spine-walk). */
     bool                owned_dsum_spine_fresh;
+    /* sum-with-container-arm-node-never-freed: bit i set when carrier-sum
+     * parameter i is named only as the scrutinee of a `match` whose arms
+     * build the value over the containers they bind, each named once --
+     * `(defn bump [d : D] : D (match d (Drag v k) (Drag v (+ k 1)) (Stop)
+     * (Stop)))`.  The node itself is never the value.  A caller that hands
+     * in a fresh node releases that node alone after the call, and the
+     * call's value is fresh (ov_cpass_infer). */
+    uint32_t            owned_csum_pass_mask;
     /* owned-containers-plan P5: the deep sum parameters this function
      * rebuilds its value from -- `(defn app [a : L b : L] : L (match a (Nil)
      * b (Cons v r) (Cons v (app r b))))`: taking each for fresh, and what a
