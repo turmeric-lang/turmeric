@@ -4,7 +4,8 @@
 ;; (node and containers) does not apply, and the node leaked.  The scope now
 ;; frees the node alone (`tur-owned-node-release`) when the rest of it only
 ;; lends the local; the containers stay their owners'.  And a fresh node,
-;; or a fresh optional container, read by a later binding of its `let`
+;; a fresh optional container, or a fresh recursive sum, read by a later
+;; binding of its `let`
 ;; -- `(let [d (Drag (vec-of 1 2) n) r (weight d)] r)` -- leaked whole: the
 ;; by-value pass read as a move, and the scope gave up.  Leak-checked.
 
@@ -78,6 +79,19 @@
         r (ro o)]
     (+ r 1)))
 
+;; a fresh recursive sum, read by value by a later binding
+(defdata L (Nil) (Cons (Vec int) L))
+
+(defn tot [l : L] : int
+  (match l
+    (Nil)      0
+    (Cons v r) (+ (vec-len v) (tot r))))
+
+(defn later-list [n : int] : int
+  (let [l (Cons (vec-of n) (Cons (vec-of 1 2) (Nil)))
+        r (tot l)]
+    (+ r 1)))
+
 (defn run [f : (fn [int] int) i : int acc : int] : int
   (if (< i 20) (run f (+ i 1) (+ acc (f i))) acc))
 
@@ -89,6 +103,7 @@
   (println (run later-read 0 0))
   (println (run later-renamed 0 0))
   (println (run later-option 0 0))
+  (println (run later-list 0 0))
   (let [v (vec-of 5 6)]
     (println (+ (over-param v 1) (over-param v 2)))
     (vec-free v))

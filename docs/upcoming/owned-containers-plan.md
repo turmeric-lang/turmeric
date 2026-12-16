@@ -787,8 +787,9 @@ the flag forced on (a user experiments file enabling it for every fixture):
   - An optional container or carrier sum lent by value to a later binding's
     call, `(let [d (Drag (vec-of 1 2) n) r (weight d)] r)`, reads as moved
     during that init, and the scope drop gave up. It now walks as for the
-    same call in the body. 80 B a call before.
-  - Fixture `owned-csum-node-over-borrowed-container` (4048 B in 162
+    same call in the body. 80 B a call before. A deep sum too, unless the
+    call hands back a sub-node of it.
+  - Fixture `owned-csum-node-over-borrowed-container` (7728 B in 302
     allocations before).
 - **`tests/run.sh` ignores a user experiments file.** It sets
   `XDG_CONFIG_HOME` to an empty temporary directory (UC-3), so

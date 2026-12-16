@@ -15110,8 +15110,10 @@ static Expr *ov_scope_drops(Elab *e, LetBinding *binds, uint32_t n_binds,
              * later binding's call reads as moved there, as in the body: the
              * walk below tells a lend from a move the same way, so it goes
              * on -- `(let [d (Drag (vec-of 1) 2) r (weight d)] r)` leaked
-             * the node and its Vec.  sum-with-container-arm-node-never-freed.) */
-            if (moved_during_init && moved_during_init[k] && dsum_local) {
+             * the node and its Vec.  sum-with-container-arm-node-never-freed.
+             * A deep sum too, unless the call hands back a sub-node of it.) */
+            if (moved_during_init && moved_during_init[k] && dsum_local &&
+                ov_part_later_init(v, binds, n_binds, k, body) != UINT32_MAX) {
                 /* (moved into a later binding's call that hands back a
                  * sub-node of it: walked but for that value) */
                 if (dsum_local &&

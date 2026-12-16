@@ -182,10 +182,13 @@ per call). Passing a sum by value to a call that only reads it counts as a
 move, so the scope gave up on any optional container or carrier sum moved
 in a later binding's init. It now runs the same walk as for a move in the
 body, which tells a lend from a move. A node handed to a function that
-keeps it is still left alone.
+keeps it is still left alone. A recursive sum read by value in a later
+binding, `(let [l (Cons (vec-of n) (Nil)) r (tot l)] r)`, is freed the same
+way, unless the call hands back a sub-node of it (that case keeps its own
+walk, `ov_part_later_init`).
 
 Fixture `owned-csum-node-over-borrowed-container` (leak-checked, flag on;
-the interpreter prints the same lines; 4048 B in 162 allocations before).
+the interpreter prints the same lines; 7728 B in 302 allocations before).
 
 Still open, flag on:
 
