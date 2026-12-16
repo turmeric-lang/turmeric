@@ -799,6 +799,24 @@ the flag forced on (a user experiments file enabling it for every fixture):
     table and skips every container (`ov_dsum_spine_drop`). Fixture
     `owned-dsum-spine-over-borrowed-containers` (6240 B in 260 allocations
     before).
+  - A node a function builds over its own container parameter and only
+    reads, `(let [d (Drag v n)] (weight d))`, holds the parameter for the
+    rest of that `let` (`ov_csum_holder`, the carrier-sum twin of a struct
+    holder). The node's scope frees it alone, so the parameter is lent and
+    the caller frees a fresh Vec it handed in. The parameter walk accepts
+    the node's own node-only drop, which is in place by then
+    (`node_drop_ok`). Fixture `owned-csum-node-over-param-container` (8832 B
+    in 327 allocations before).
+  - A call of an identity over a fresh node, `(pass (Drag (vec-of 1) n))`,
+    is fresh (`ov_csum_fresh`, `ov_identity_param`).
+  - A spine local a `match` arm hands a sub-node out of takes the hand-off
+    in a spine mode (`ov_dsum_spine_take`): that arm frees the nodes above
+    the sub-node (`tur-owned-spine-walk`'s `keep`), the others the whole
+    spine, and the binder is a spine to `ov_spine_tail`
+    (`owned_take_spine`, apart from `owned_take_handoff`). A spine-fresh
+    call handed to a lending parameter is hoisted and walked after the
+    call. Fixture `owned-dsum-spine-over-borrowed-containers` (`direct`,
+    `tails`).
 - **`tests/run.sh` ignores a user experiments file.** It sets
   `XDG_CONFIG_HOME` to an empty temporary directory (UC-3), so
   `XDG_CONFIG_HOME=<dir with the flag> TUR_FORCE=1 bash tests/run.sh` runs

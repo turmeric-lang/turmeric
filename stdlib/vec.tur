@@ -1016,12 +1016,12 @@
   }
   return 0;
   ```)
-;;; tur-owned-spine-walk -- internal (P5): free the nodes of a deep sum whose containers are owned elsewhere, by its tur-owned-sum-table, leaving the containers (codes > 0) alone.
-(defn tur-owned-spine-walk [tab : int w : int] : int
+;;; tur-owned-spine-walk -- internal (P5): free the nodes of a deep sum whose containers are owned elsewhere, by its tur-owned-sum-table, leaving the containers (codes > 0) alone, and stopping at the sub-node `keep` (0 for none) an arm hands out.
+(defn tur-owned-spine-walk [tab : int w : int keep : int] : int
   ```c
   const int64_t *t = (const int64_t *)(intptr_t)tab;
   if (!t) return 0;
-  while (w) {
+  while (w && w != keep) {
       char *node = (char *)(intptr_t)w;
       int tag = *(int *)(node + t[0]);
       int64_t next = 0;
@@ -1034,7 +1034,7 @@
                   if (!v) continue;
                   if (code == -2) TUR_REGION_FREE((void *)(intptr_t)v);
                   else if (code == -5) {
-                      if (next) (void)__TUR_CNAME_tur-owned-spine-walk__(tab, next);
+                      if (next) (void)__TUR_CNAME_tur-owned-spine-walk__(tab, next, keep);
                       next = v;
                   }
               }

@@ -522,6 +522,13 @@ struct Binding {
      * binds -- `(match r (Ok p) (.toks p) ...)` -- and drops it on every
      * other leaf (ov_take_handoff), so such an arm's value is fresh. */
     bool          owned_take_handoff;
+    /* sum-with-container-arm-node-never-freed: the same hand-off over a
+     * deep sum local whose spine alone is its own (ov_dsum_spine_take): its
+     * nodes are freed around a sub-node an arm hands out, never its
+     * containers, so the arm's value is a spine (ov_spine_tail), not
+     * fresh.  Kept apart from owned_take_handoff, which the fresh readers
+     * take for a whole value handed on. */
+    bool          owned_take_spine;
     /* An optional container or carrier sum local the scope hands to the
      * `let`'s value on some leaves and drops on the others (ov_cond_handoff,
      * ov_ret_drops): such a leaf owns it. */

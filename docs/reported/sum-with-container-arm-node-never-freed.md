@@ -221,8 +221,65 @@ Still open, flag on:
 
 - **A sub-node handed out of such a list.** In `(let [l (mk n v)] (match l
   (Cons x r) r (Nil) (Nil)))`, the tail leaves the scope, so nothing is
-  freed. A list a lambda captures, or one handed to a function that keeps
-  it, is left alone as well.
-- **The shared Vec itself.** In `(g v n)`, where `g` builds a node over its
-  parameter `v`, the caller does not free `v`, because `g` may keep it.
+  freed. A list handed to a function that keeps it is left alone as well.
+  (A list a lambda captures and calls inside the `let` is freed.)
+- ~~**The shared Vec itself.**~~ Fixed 2026-12-16, below.
+
+## Status (2026-12-16, later still)
+
+**Fixed: the shared Vec.** In `(g v n)`, where `g` builds a node over its
+parameter `v` and only reads the node -- `(let [d (Drag v n)] (weight d))`
+-- the node is freed alone at `g`'s scope exit, but the parameter walk read
+the constructor as a move, so `g` was taken to keep `v` and the caller
+never freed a fresh Vec it handed in. A carrier-sum local built over the
+parameter now holds it for the rest of its `let` when that rest only lends
+the local (`ov_csum_holder`, `src/compiler/elab_owned.c`). That walk accepts
+the local's own node-only drop (`tur-owned-node-release`), which is in place
+by the time the parameter is walked. A full drop of the node, which would
+free the Vec, still reads as a move. Parameters only: a fresh local moved
+into such a node is the node's own (`ov_csum_fresh_over_locals`).
+
+**Fixed: a fresh node through an identity.** `(let [e (pass (Drag (vec-of
+1 2) n))] (weight e))` with `(defn pass [d : D] : D d)` leaked the node and
+its Vec. The call's value is its argument, so the call is fresh where the
+argument is (`ov_csum_fresh`, `ov_identity_param`).
+
+Fixture `owned-csum-node-over-param-container` (leak-checked, flag on; the
+interpreter prints the same lines; 8832 B in 327 allocations before).
+
+**Fixed: a sub-node handed out of a spine-fresh list.** `(defn tl [n v]
+(let [l (mk n v)] (match l (Cons x r) r (Nil) (Nil))))` leaked `l`'s head
+node, and the caller's list too, since `tl` had no fact. The take hand-off
+now runs over such a local in a spine mode (`ov_dsum_spine_take`,
+`g_ov_take_spine`): the arm handing out `r` frees the nodes above it
+(`tur-owned-spine-walk` gained a `keep` argument), every other leaf the
+whole spine, and an arm that takes a container is refused (the containers
+are not the local's). The local is marked `owned_take_spine`, kept apart
+from `owned_take_handoff`, which the fresh readers take for a whole value
+handed on (reusing it made the caller free the Vecs too: a use-after-free).
+`ov_spine_tail` then reads such an arm's sub-node binder as a spine, so a
+caller of `tl` frees what it gets.
+
+**Fixed: a spine handed straight to a reader.** `(total (mk n v))` leaked
+every node: the call's argument hoist knew only fully fresh deep sums. A
+call of a spine-fresh function handed to a parameter the callee lends is
+now bound and its nodes walked after the call.
+
+Fixture `owned-dsum-spine-over-borrowed-containers` gained both
+(`direct`, `tails`; 12000 B in 500 allocations before, clean now; the
+interpreter prints the same lines).
+
+Still open, flag on:
+
+- **A sub-sub-node** handed out by a nested `match`, `(match r (Cons y q)
+  q ...)` inside the arm: the hand-off takes one level.
+- **A rebuild of a non-recursive node.** `(defn bump [d : D] : D (match d
+  (Drag v k) (Drag v (+ k 1)) (Stop) (Stop)))` over a fresh argument leaks
+  both nodes and the Vec. The deep sum's rebuild facts (`ov_rb_infer`,
+  `owned_dsum_own_param_mask`) do not cover a carrier sum.
+- **A node stepped through a self-recursive tail call.** `(defn cnt [d : D
+  acc : int] : int (match d (Drag v k) (if (> k 0) (cnt (Drag v (- k 1))
+  ..) acc) (Stop) acc))` over a fresh argument leaks every node and the Vec.
+- **A node copied to another local**, `(let [d (Drag v n) e d] (weight
+  e))`: the node-only drop leaves an aliased local alone.
 

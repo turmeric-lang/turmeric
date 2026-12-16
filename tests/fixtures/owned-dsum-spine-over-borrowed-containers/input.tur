@@ -4,7 +4,10 @@
 ;; are the caller's), so the walk that frees nodes and Vecs together does not
 ;; apply, and every node leaked.  Such a function now carries a fact (its
 ;; spine is fresh), and a caller that only lends the list frees its nodes
-;; alone (`tur-owned-spine-walk`); the Vecs stay their owners'.  Leak-checked.
+;; alone (`tur-owned-spine-walk`); the Vecs stay their owners'.  Also: such a
+;; list handed straight to a reader, and a function that matches one and
+;; hands out its tail (`tl`), whose scope frees the nodes above the tail
+;; (the spine hand-off) and whose value is a spine too.  Leak-checked.
 
 (defdata L (Nil) (Cons (Vec int) L))
 
@@ -14,6 +17,13 @@
 ;; a node over a second Vec, then mk's spine
 (defn two [v : (Vec int) w : (Vec int) n : int] : L
   (Cons w (mk n v)))
+
+;; the tail of such a list
+(defn tl [n : int v : (Vec int)] : L
+  (let [l (mk n v)]
+    (match l
+      (Cons x r) r
+      (Nil)      (Nil))))
 
 (defn total [^borrow l : L] : int
   (match l
@@ -69,6 +79,21 @@
     (vec-free w)
     t))
 
+;; handed straight to a reader
+(defn direct [n : int] : int
+  (let [v (vec-of 1 2 3)
+        t (total (mk n v))]
+    (vec-free v)
+    t))
+
+;; a tail handed out, bound and handed straight on
+(defn tails [n : int] : int
+  (let [v (vec-of 5 6)
+        l (tl (+ n 1) v)
+        t (+ (total l) (total (tl (+ n 2) v)))]
+    (vec-free v)
+    t))
+
 (defn run [f : (fn [int] int) i : int acc : int] : int
   (if (< i 20) (run f (+ i 1) (+ acc (f (mod i 5)))) acc))
 
@@ -78,4 +103,6 @@
   (println (run matched 0 0))
   (println (run lent 0 0))
   (println (run composed 0 0))
+  (println (run direct 0 0))
+  (println (run tails 0 0))
   0)

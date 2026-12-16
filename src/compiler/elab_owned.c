@@ -772,6 +772,11 @@ typedef struct {
      * after a leaf's value, around a `return`'s (ov_sv_cond_handoff) -- are
      * taken as given: such a path never yields the handle. */
     bool           sv_own_drops;
+    /* sum-with-container-arm-node-never-freed: the scope's node-only drop of
+     * `v` itself, `(defer (tur-owned-node-release v))`, is taken as given --
+     * a carrier-sum node's walk asked whether it only lends the node
+     * (ov_csum_holder), once its scope drop is in place. */
+    bool           node_drop_ok;
 } OvWalk;
 static bool g_ov_ret_free;
 /* Set by a caller of ov_scope_ok_sets that wants the moves the walk took as
@@ -1497,6 +1502,19 @@ static bool ov_named_loop_captures(const Expr *lam, const Binding *b) {
     return false;
 }
 
+static bool ov_csum_holder(OvWalk *w, const Expr *init, const Binding *lb,
+                           const LetBinding *rest, uint32_t n_rest, const Expr *body);
+/* Is `x` `(tur-owned-node-release v)` -- a carrier-sum node's node-only drop
+ * (ov_csum_node_only_drop)? */
+static bool ov_is_node_release_of(const Expr *x, const Binding *v) {
+    x = ov_peel(x);
+    if (!x || x->kind != EX_CALL || x->as.call_.fn_expr || x->as.call_.n_args != 1) return false;
+    const Binding *fb = x->as.call_.fn_binding;
+    if (!fb || !fb->name || strcmp(fb->name->name, "tur-owned-node-release") != 0) return false;
+    const Expr *a = ov_peel(x->as.call_.args[0]);
+    return a && a->kind == EX_VAR && a->as.var.binding == v;
+}
+static Type ov_csum_field_type(const Type *t, const CtorDef *c, uint32_t fi);
 static bool ov_returns_call_alias(OvWalk *w, const Expr *init, bool walk) {
     const Expr *nl_lam = NULL;
     const Expr *x = ov_named_loop_entry(ov_peel(init), &nl_lam);
@@ -2724,6 +2742,14 @@ static bool ov_ok(OvWalk *w, const Expr *x, bool value_free) {
                     w->alias[w->n_alias++] = lb;
                     continue;
                 }
+                /* sum-with-container-arm-node-never-freed: a carrier-sum
+                 * node built over the handle parameter, `(let [d (Drag v
+                 * n)] (weight d))`, that the rest only lends (its scope
+                 * frees the node alone, ov_csum_node_only_drop). */
+                if (x->kind == EX_LET &&
+                    ov_csum_holder(w, init, lb, x->as.let_.bindings + i + 1,
+                                   x->as.let_.n - i - 1, x->as.let_.body))
+                    continue;
                 /* P5: a lambda over the handle the rest only calls. */
                 if (ov_lam_let_lends(w, x, i)) continue;
                 /* P5: a local of a nested part on the handle's path. */
@@ -2924,6 +2950,9 @@ static bool ov_ok(OvWalk *w, const Expr *x, bool value_free) {
              * binding took, ov_part_walk_drop's -- the scope drop the walk
              * asks about, of the root or the part's word, never a read) */
             if (x->owned_part_owner && w->v && ov_drop_captures(x, w->v)) return true;
+            if (w->node_drop_ok && w->v && x->as.defer_.owned_container_drop &&
+                ov_is_node_release_of(x->as.defer_.body, w->v))
+                return true;
             if (x->as.defer_.is_drop_glue) return ov_ok(w, x->as.defer_.body, true);
             return !ov_mentions(w, x->as.defer_.body);
         case EX_CALL: {
@@ -3426,6 +3455,86 @@ static bool ov_holder_walk(const Binding *t, uint32_t fi, const LetBinding *rest
     }
     if (!ov_ok(&w2, body, false)) return false;
     return !w2.overflow && !w2.saw_free;
+}
+
+/* sum-with-container-arm-node-never-freed: is `init` a constructor of the
+ * carrier-sum local `lb` that takes the handle -- a container PARAMETER --
+ * as a field and keeps nothing of it in the others, and does the rest of the
+ * `let` (`rest`, then `body`) only lend `lb`?  Then `lb`'s scope frees the
+ * node alone (ov_csum_node_only_drop) or leaks it, never the container, and
+ * the parameter is lent: `(defn g [v : (Vec int) n : int] : int (let [d
+ * (Drag v n)] (weight d)))`.  Parameters only: a fresh local moved into
+ * such a node is the node's own (ov_csum_fresh_over_locals), which frees
+ * it. */
+static bool ov_csum_holder(OvWalk *w, const Expr *init, const Binding *lb,
+                           const LetBinding *rest, uint32_t n_rest, const Expr *body) {
+    const Binding *v = w->v;
+    if (!v || !v->is_param || v->is_mut || v->is_mut_cell || v->is_global || w->sv ||
+        w->v_ref || w->spath_n || w->mut_set_ok || !ov_is_container(&v->type) || !lb ||
+        !lb->name || lb->is_mut || lb->is_mut_cell || lb->is_global || lb->is_param ||
+        n_rest > 64)
+        return false;
+    const AdtDef *def = ov_csum_def(&lb->type);
+    const Expr *c = ov_peel(init);
+    if (!def || !c || c->kind != EX_CALL || c->as.call_.fn_expr || !c->as.call_.ctor)
+        return false;
+    bool ctor_of = false;
+    for (uint32_t ci = 0; ci < def->n_ctors; ci++)
+        if (def->ctors[ci] == c->as.call_.ctor) ctor_of = true;
+    if (!ctor_of) return false;
+    /* (the node's drop is the node-only one: no closure, no node of its
+     * own kind) */
+    for (uint32_t ci = 0; ci < def->n_ctors; ci++) {
+        const CtorDef *cd = def->ctors[ci];
+        for (uint32_t fi = 0; fi < cd->n_fields; fi++) {
+            Type fty = ov_csum_field_type(&lb->type, cd, fi);
+            bool bad = ov_csum_type_closure(&fty) ||
+                       (fty.kind == TY_ADT && fty.as.adt_.def == def);
+            free_struct_app_type(fty);
+            if (bad) return false;
+        }
+    }
+    bool held = false;
+    for (uint32_t ai = 0; ai < c->as.call_.n_args; ai++) {
+        const Expr *a = ov_peel(c->as.call_.args[ai]);
+        if (a && a->kind == EX_VAR && ov_is_v_var(w, a) && ov_is_container(&a->type)) {
+            held = true;
+            continue;
+        }
+        if (ov_mentions(w, c->as.call_.args[ai])) return false;
+    }
+    if (!held) return false;
+    if (ov_scope_has_tail_use_later(lb, rest, n_rest, body)) return false;
+    const Expr *later[64];
+    for (uint32_t j = 0; j < n_rest; j++) later[j] = rest[j].init;
+    OvWalk w2;
+    memset(&w2, 0, sizeof w2);
+    w2.v = lb;
+    w2.node_drop_ok = true;
+    const LetBinding *slb = g_ov_later_lb;
+    uint32_t sln = g_ov_later_n;
+    OvTentSet *st = g_ov_tent;
+    g_ov_later_lb = rest;
+    g_ov_later_n = n_rest;
+    OvTentSet tent;
+    tent.n = 0;
+    g_ov_tent = &tent;
+    bool freed = false;
+    /* (the node's own scope walk, as ov_csum_node_only_drop runs it: not
+     * the parameter inference's readings of its handle) */
+    bool spa = g_ov_part_alias, sya = g_ov_payload_alias, srp = g_ov_rpay_walk;
+    g_ov_part_alias = g_ov_payload_alias = g_ov_rpay_walk = false;
+    bool ok = ov_scope_walk(&w2, later, n_rest, body, /*body_value_free=*/false, &freed);
+    g_ov_part_alias = spa;
+    g_ov_payload_alias = sya;
+    g_ov_rpay_walk = srp;
+    g_ov_tent = st;
+    g_ov_later_lb = slb;
+    g_ov_later_n = sln;
+    if (!ok || freed || tent.n || w2.n_sets || w2.n_rets || w2.n_alias || w2.n_reinit ||
+        w2.n_reinit_cond || w2.overflow)
+        return false;
+    return true;
 }
 
 /* P5: is `init` a read of a nested part on the handle's path, `(. o inn)`
@@ -13458,10 +13567,44 @@ static bool ov_csum_is_node(const Type *t);
 static Form *ov_dsum_walk_keep_named(Elab *e, const char *nm, const char *keep, Span sp);
 static Form *ov_dsum_rest_free_named(Elab *e, const Type *t, const char *old,
                                      const CtorDef *taken, uint32_t tj, Span sp);
+/* sum-with-container-arm-node-never-freed: the take hand-off of a deep sum
+ * local whose spine alone is its own (ov_dsum_spine_take): every drop walks
+ * nodes only, and a taking leaf must hand out a sub-node. */
+static bool g_ov_take_spine;
+/* `(tur-owned-spine-walk (tur-owned-sum-table (& NM)) (tur-owned-sum-word
+ * (& NM)) KEEP)`, KEEP `(tur-owned-sum-word (& K))` or 0. */
+static Form *ov_spine_walk_named(Elab *e, const char *nm, const char *keep, Span sp) {
+    Arena *a = e->arena;
+    Form *ref_i[2] = { form_sym(a, sp, intern_cstr(e->st, "&")),
+                       form_sym(a, sp, intern_cstr(e->st, nm)) };
+    Form *ref2_i[2] = { form_sym(a, sp, intern_cstr(e->st, "&")),
+                        form_sym(a, sp, intern_cstr(e->st, nm)) };
+    Form *tab_i[2] = { form_sym(a, sp, intern_cstr(e->st, "tur-owned-sum-table")),
+                       form_list(a, sp, ref_i, 2) };
+    Form *w_i[2] = { form_sym(a, sp, intern_cstr(e->st, "tur-owned-sum-word")),
+                     form_list(a, sp, ref2_i, 2) };
+    Form *kf = form_int(a, sp, 0);
+    if (keep) {
+        Form *ref3_i[2] = { form_sym(a, sp, intern_cstr(e->st, "&")),
+                            form_sym(a, sp, intern_cstr(e->st, keep)) };
+        Form *k_i[2] = { form_sym(a, sp, intern_cstr(e->st, "tur-owned-sum-word")),
+                         form_list(a, sp, ref3_i, 2) };
+        kf = form_list(a, sp, k_i, 2);
+    }
+    Form *walk_i[4] = { form_sym(a, sp, intern_cstr(e->st, "tur-owned-spine-walk")),
+                        form_list(a, sp, tab_i, 2), form_list(a, sp, w_i, 2), kf };
+    return form_list(a, sp, walk_i, 4);
+}
 static bool ov_take_handoff(Elab *e, Binding *v, const Expr *const *later, uint32_t nl,
                             Expr **bodyp, bool optc, Span span) {
     OvTake h;
     if (!ov_take_check(v, later, nl, bodyp, &h)) return false;
+    /* (a spine's: every taking leaf a sub-node, its containers not v's) */
+    if (g_ov_take_spine) {
+        if (!h.dsum) return false;
+        for (uint32_t t = 0; t < h.n_part; t++)
+            if (!h.part[t].arm || !h.part[t].node) return false;
+    }
     Binding *named = ov_drop_name_target(e, v);
     if (!named) return false;
     /* Build every drop first: a refusal leaves the body as it was. */
@@ -13476,7 +13619,8 @@ static bool ov_take_handoff(Elab *e, Binding *v, const Expr *const *later, uint3
         Span moved_at = named->moved_at;
         named->is_moved = false;
         /* (a deep sum's every node and what it holds: the walk) */
-        full[k] = elab_form(e, h.dsum ? ov_dsum_free_named(e, v->name->name, span)
+        full[k] = elab_form(e, g_ov_take_spine ? ov_spine_walk_named(e, v->name->name, NULL, span)
+                               : h.dsum ? ov_dsum_free_named(e, v->name->name, span)
                                : optc ? ov_optc_free_named(e, &v->type, v->name->name, span)
                                       : ov_csum_free_named(e, &v->type, v->name->name, 0, span));
         named->is_moved = was_moved;
@@ -13544,7 +13688,9 @@ static bool ov_take_handoff(Elab *e, Binding *v, const Expr *const *later, uint3
                 rb->is_moved = false;
                 rb->own_moved = false;
             }
-            Form *f = rb ? ov_dsum_walk_keep_named(e, v->name->name, rb->name->name, span)
+            Form *f = (rb && g_ov_take_spine)
+                          ? ov_spine_walk_named(e, v->name->name, rb->name->name, span)
+                      : rb ? ov_dsum_walk_keep_named(e, v->name->name, rb->name->name, span)
                          : ov_dsum_rest_free_named(e, &v->type, v->name->name, ar->pattern.ctor,
                                                    h.part[t].tj, span);
             Expr *dc = f ? elab_form(e, f) : NULL;
@@ -13632,7 +13778,8 @@ static bool ov_take_handoff(Elab *e, Binding *v, const Expr *const *later, uint3
         dw->as.do_.n = 1 + nr;
         *h.part[t].slot = dw;
     }
-    v->owned_take_handoff = true;
+    if (g_ov_take_spine) v->owned_take_spine = true;
+    else v->owned_take_handoff = true;
     /* (the drops walk every node: the base free of its box steps back) */
     if (h.dsum) v->owned_dsum_walked = true;
     return true;
@@ -14896,20 +15043,66 @@ static void ov_cell_own(Elab *e, LetBinding *binds, uint32_t n_binds, uint32_t k
  * `(defer (tur-owned-spine-walk (tur-owned-sum-table (& v)) (tur-owned-sum-word
  * (& v))))`, the nodes alone, when the rest of the scope only lends `v`.
  * NULL otherwise: a leak, as before. */
-static Expr *ov_dsum_spine_drop(Elab *e, LetBinding *binds, uint32_t n_binds, uint32_t k,
-                                Expr *body, Span span) {
-    Binding *v = binds[k].binding;
+/* Is binds[k] a deep sum local bound to a call of a function that builds its
+ * spine fresh (owned_dsum_spine_fresh, facts final, not this function)? */
+static bool ov_spine_local(Elab *e, const LetBinding *binds, uint32_t n_binds, uint32_t k) {
+    const Binding *v = binds[k].binding;
     if (g_interpret_mode || !v || !v->name || v->is_mut || v->is_mut_cell || v->is_global ||
         v->is_param || n_binds - k - 1 > 64 || v->type.kind != TY_ADT)
-        return NULL;
+        return false;
     const Expr *c = ov_peel(binds[k].init);
     if (!c || c->kind != EX_CALL || c->as.call_.fn_expr || c->as.call_.ctor ||
         !call_dispatch_is_static(c))
-        return NULL;
+        return false;
     const Binding *fb = c->as.call_.fn_binding;
-    if (!fb || !fb->is_global || !fb->owned_dsum_spine_fresh || !ov_facts_final(fb) ||
-        fb->name == e->current_fn_name || !ov_spine_def_ok(v->type.as.adt_.def))
-        return NULL;
+    return fb && fb->is_global && fb->owned_dsum_spine_fresh && ov_facts_final(fb) &&
+           fb->name != e->current_fn_name && ov_spine_def_ok(v->type.as.adt_.def);
+}
+
+/* Is `x` a call of a function that builds its deep sum's spine fresh
+ * (owned_dsum_spine_fresh, facts final, not this function)? */
+static bool ov_spine_call(Elab *e, const Expr *x) {
+    const Expr *c = ov_peel(x);
+    if (g_interpret_mode || !c || c->kind != EX_CALL || c->as.call_.fn_expr ||
+        c->as.call_.ctor || !call_dispatch_is_static(c) || c->type.kind != TY_ADT)
+        return false;
+    const Binding *fb = c->as.call_.fn_binding;
+    return fb && fb->is_global && fb->owned_dsum_spine_fresh && ov_facts_final(fb) &&
+           fb->name != e->current_fn_name && ov_spine_def_ok(c->type.as.adt_.def);
+}
+
+/* ...and, when the rest of its scope does more than lend it, the take
+ * hand-off over its spine: a `match` arm that hands out a sub-node, `(let [l
+ * (mk n v)] (match l (Cons x r) r (Nil) (Nil)))`, frees the nodes above it
+ * (tur-owned-spine-walk's `keep`), every other leaf the whole spine. */
+static bool ov_take_handoff(Elab *e, Binding *v, const Expr *const *later, uint32_t nl,
+                            Expr **bodyp, bool optc, Span span);
+static bool ov_dsum_spine_take(Elab *e, LetBinding *binds, uint32_t n_binds, uint32_t k,
+                               Expr **bodyp, Span span) {
+    if (!ov_spine_local(e, binds, n_binds, k)) return false;
+    Binding *v = binds[k].binding;
+    const Expr *later[64];
+    uint32_t nl = 0;
+    for (uint32_t j = k + 1; j < n_binds; j++) later[nl++] = binds[j].init;
+    g_ov_cur_fn = e->current_fn_name;
+    if (ov_scope_has_tail_use_later(v, binds + k + 1, nl, *bodyp)) return false;
+    const LetBinding *slb = g_ov_later_lb;
+    uint32_t sln = g_ov_later_n;
+    g_ov_later_lb = binds + k + 1;
+    g_ov_later_n = nl;
+    bool st = g_ov_take_spine;
+    g_ov_take_spine = true;
+    bool ok = ov_take_handoff(e, v, later, nl, bodyp, false, span);
+    g_ov_take_spine = st;
+    g_ov_later_lb = slb;
+    g_ov_later_n = sln;
+    return ok;
+}
+
+static Expr *ov_dsum_spine_drop(Elab *e, LetBinding *binds, uint32_t n_binds, uint32_t k,
+                                Expr *body, Span span) {
+    if (!ov_spine_local(e, binds, n_binds, k)) return NULL;
+    Binding *v = binds[k].binding;
     const Expr *later[64];
     uint32_t nl = 0;
     for (uint32_t j = k + 1; j < n_binds; j++) later[nl++] = binds[j].init;
@@ -14941,14 +15134,15 @@ static Expr *ov_dsum_spine_drop(Elab *e, LetBinding *binds, uint32_t n_binds, ui
                        form_list(a, span, ref_i, 2) };
     Form *w_i[2] = { form_sym(a, span, intern_cstr(e->st, "tur-owned-sum-word")),
                      form_list(a, span, ref2_i, 2) };
-    Form *walk_i[3] = { form_sym(a, span, intern_cstr(e->st, "tur-owned-spine-walk")),
-                        form_list(a, span, tab_i, 2), form_list(a, span, w_i, 2) };
+    Form *walk_i[4] = { form_sym(a, span, intern_cstr(e->st, "tur-owned-spine-walk")),
+                        form_list(a, span, tab_i, 2), form_list(a, span, w_i, 2),
+                        form_int(a, span, 0) };
     bool saved = g_ov_building_drop;
     g_ov_building_drop = true;
     bool was_moved = v->is_moved;
     Span moved_at = v->moved_at;
     v->is_moved = false;
-    Expr *call = elab_form(e, form_list(a, span, walk_i, 3));
+    Expr *call = elab_form(e, form_list(a, span, walk_i, 4));
     v->is_moved = was_moved;
     v->moved_at = moved_at;
     g_ov_building_drop = saved;
@@ -15214,6 +15408,7 @@ static Expr *ov_scope_drops(Elab *e, LetBinding *binds, uint32_t n_binds,
                 if (dsum_local && n_drops < 16) {
                     Expr *sd = ov_dsum_spine_drop(e, binds, n_binds, k, body, span);
                     if (sd) drops[n_drops++] = sd;
+                    else (void)ov_dsum_spine_take(e, binds, n_binds, k, &body, span);
                 }
                 /* sum-with-container-arm-node-never-freed: a carrier node
                  * its `let` builds over containers someone else owns --
@@ -25729,6 +25924,13 @@ static bool ov_csum_fresh(const Expr *x, int d) {
             const Binding *fb = (!x->as.call_.fn_expr && call_dispatch_is_static(x))
                                     ? x->as.call_.fn_binding : NULL;
             if (fb && fb->owned_returns_fresh_sum && ov_csum_def(&x->type)) return true;
+            /* (...or an identity's, `(pass (Drag (vec-of 1) n))`: its value
+             * is the argument, fresh where that is) */
+            if (fb && ov_csum_def(&x->type)) {
+                uint32_t k = ov_identity_param(fb);
+                if (k && k - 1 < x->as.call_.n_args)
+                    return ov_csum_fresh(x->as.call_.args[k - 1], d + 1);
+            }
             /* (...or one it builds over the containers it is handed, each
              * fresh here: owned_wrap_param_mask) */
             return fb && ov_csum_def(&x->type) && ov_wrap_args_fresh(x, fb);
@@ -27219,6 +27421,26 @@ static bool ov_spine_def_ok(const AdtDef *d) {
     }
     return true;
 }
+/* Is `x` (through a `do`'s value) a binder of `arm`'s pattern at a field
+ * that is a node of `d` itself (OV_DS_SELF)? */
+static bool ov_spine_sub_binder(const AdtDef *d, const MatchArm *arm, const Expr *x, int k) {
+    x = ov_peel(x);
+    if (!x || k > 4) return false;
+    if (x->kind == EX_DO) {
+        uint32_t nv = ov_do_value_items(x);
+        return nv && ov_spine_sub_binder(d, arm, x->as.do_.items[nv - 1], k + 1);
+    }
+    const CtorDef *c = arm->pattern.ctor;
+    if (x->kind != EX_VAR || !x->as.var.binding || !c || arm->guard) return false;
+    uint32_t ci = UINT32_MAX;
+    for (uint32_t i = 0; i < d->n_ctors; i++)
+        if (d->ctors[i] == c) ci = i;
+    if (ci == UINT32_MAX) return false;
+    for (uint32_t fi = 0; fi < arm->pattern.n_bindings && fi < c->n_fields; fi++)
+        if (arm->pattern.bindings[fi] == x->as.var.binding)
+            return ov_dsum_field_code(d, ci, fi) == OV_DS_SELF;
+    return false;
+}
 static bool ov_spine_tail(const Binding *self, const AdtDef *d, const Expr *x, int k) {
     x = ov_peel(x);
     if (!x || k > 32) return false;
@@ -27255,11 +27477,26 @@ static bool ov_spine_tail(const Binding *self, const AdtDef *d, const Expr *x, i
         case EX_LET:
         case EX_LETREC:
             return ov_spine_tail(self, d, x->as.let_.body, k + 1);
-        case EX_MATCH:
+        case EX_MATCH: {
             if (!x->as.match_.n_arms || x->as.match_.non_exhaustive) return false;
-            for (uint32_t i = 0; i < x->as.match_.n_arms; i++)
-                if (!ov_spine_tail(self, d, x->as.match_.arms[i].body, k + 1)) return false;
+            /* (a match on a local bound to such a spine whose scope took
+             * the hand-off -- ov_dsum_spine_take, nothing else holding its
+             * nodes: an arm may hand out a sub-node of it, `(let [l (mk n
+             * v)] (match l (Cons x r) r (Nil) (Nil)))`, the nodes above it
+             * freed on that arm) */
+            const Expr *sc = ov_peel(x->as.match_.scrutinee);
+            const Binding *lb = (sc && sc->kind == EX_VAR) ? sc->as.var.binding : NULL;
+            bool held = lb && !lb->is_param && !lb->is_mut && !lb->is_mut_cell &&
+                        !lb->is_global && lb->owned_take_spine && lb->owned_init &&
+                        lb->type.kind == TY_ADT && lb->type.as.adt_.def == d &&
+                        ov_spine_tail(self, d, lb->owned_init, k + 1);
+            for (uint32_t i = 0; i < x->as.match_.n_arms; i++) {
+                const MatchArm *arm = &x->as.match_.arms[i];
+                if (held && ov_spine_sub_binder(d, arm, arm->body, 0)) continue;
+                if (!ov_spine_tail(self, d, arm->body, k + 1)) return false;
+            }
             return true;
+        }
         default:
             return false;
     }
@@ -33087,6 +33324,11 @@ Expr *elab_owned_hoist_fresh_args(Elab *e, Expr *call) {
      * bound too, and freed after the call where a fresh leaf ran
      * (ov_mixed_leaves' flag), as a `let` local of it is. */
     bool mixg[32] = { false };
+    /* sum-with-container-arm-node-never-freed: a deep sum a call builds node
+     * by node over containers it may not own (owned_dsum_spine_fresh),
+     * handed to a parameter the callee lends: bound too, and its nodes
+     * freed after the call (tur-owned-spine-walk). */
+    bool spinea[32] = { false };
     for (uint32_t i = 0; i < n && i < 32; i++) {
         const Expr *a = ov_peel(call->as.call_.args[i]);
         if (!a) break;
@@ -33155,6 +33397,12 @@ Expr *elab_owned_hoist_fresh_args(Elab *e, Expr *call) {
                 part[i] = true;
                 nh++;
                 npart++;
+                continue;
+            }
+            if (!fr && dsum && ov_spine_call(e, a) && ov_callee_lends_arg(fb, i, &ra->type)) {
+                hoist[i] = true;
+                spinea[i] = true;
+                nh++;
                 continue;
             }
             if (!fr || !ov_callee_lends_arg(fb, i, &ra->type)) {
@@ -33332,6 +33580,7 @@ Expr *elab_owned_hoist_fresh_args(Elab *e, Expr *call) {
     const Binding **lral = (const Binding **)arena_alloc(e->arena, nh * sizeof(Binding *));
     bool *lwrap = (bool *)arena_alloc(e->arena, nh * sizeof(bool));
     bool *lmix = (bool *)arena_alloc(e->arena, nh * sizeof(bool));
+    bool *lspine = (bool *)arena_alloc(e->arena, nh * sizeof(bool));
     uint32_t nl = 0, nd = 0;
     Scope tmp;
     scope_init(&tmp, e->scope);
@@ -33350,6 +33599,7 @@ Expr *elab_owned_hoist_fresh_args(Elab *e, Expr *call) {
         lral[nl] = i < n ? ralias[i] : NULL;
         lwrap[nl] = i < n ? wrapg[i] : false;
         lmix[nl] = i < n ? mixg[i] : false;
+        lspine[nl] = i < n ? spinea[i] : false;
         nl++;
         Expr *v = expr_new(e->arena, EX_VAR, a->type, sp);
         v->as.var.binding = tb;
@@ -33374,6 +33624,18 @@ Expr *elab_owned_hoist_fresh_args(Elab *e, Expr *call) {
             g_ov_csum_free_local = true;
             Expr *dc = elab_form(e, ov_dsum_walk_keep_named(e, ab->name->name, rb->name->name, sp));
             g_ov_csum_free_local = false;
+            g_ov_building_drop = saved_bd;
+            if (dc) {
+                ab->owned_dsum_walked = true;
+                if (nd < nh * 16) drops[nd++] = ov_drop_defer(e, dc, sp);
+            }
+            continue;
+        }
+        if (lspine[j]) {
+            Binding *ab = lbs[j].binding;
+            bool saved_bd = g_ov_building_drop;
+            g_ov_building_drop = true;
+            Expr *dc = elab_form(e, ov_spine_walk_named(e, ab->name->name, NULL, sp));
             g_ov_building_drop = saved_bd;
             if (dc) {
                 ab->owned_dsum_walked = true;

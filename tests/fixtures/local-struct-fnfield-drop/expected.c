@@ -7191,7 +7191,7 @@ static bool __inst_Eq_eq_qu_Pair(int64_t, int64_t);
 static bool __inst_Eq_eq_qu_Tuple2(int64_t, int64_t);
 static bool __inst_Eq_eq_qu_Cons(int64_t, int64_t);
 static bool __inst_Eq_eq_qu_Set(int64_t, int64_t);
-static bool __fn_1001589(int64_t, int64_t);
+static bool __fn_1001590(int64_t, int64_t);
 static bool __inst_Eq_eq_qu_MutableMap(int64_t, int64_t);
 static bool __inst_Eq_eq_qu_Sym(const struct __tur_sym *, const struct __tur_sym *);
 static int64_t __fn_7(void *, int64_t);
@@ -7302,7 +7302,7 @@ static int64_t tur_hyowned_hysum_hyword(int64_t);
 static int64_t tur_hyowned_hysum_hytable(int64_t);
 static int64_t tur_hyowned_hysum_hyholds(int64_t, int64_t, int64_t, int64_t);
 static int64_t tur_hyowned_hysum_hywalk(int64_t, int64_t, int64_t, int64_t);
-static int64_t tur_hyowned_hyspine_hywalk(int64_t, int64_t);
+static int64_t tur_hyowned_hyspine_hywalk(int64_t, int64_t, int64_t);
 static void tur_hyowned_hybox_hyrelease(int64_t);
 static void tur_hyowned_hynode_hyrelease(int64_t);
 static bool tur_hyowned_hyparam_hyown(int64_t);
@@ -8278,14 +8278,14 @@ static bool __inst_Eq_eq_qu_Option(int64_t x, int64_t y) {
             tur_adt_Option *__scrut = (tur_adt_Option *)(intptr_t)(x);
             switch (__scrut ? __scrut->tag : 0) {
             case 1: {
-                int64_t vx_1001223 = (int64_t)__scrut->as.Some._0;
+                int64_t vx_1001224 = (int64_t)__scrut->as.Some._0;
                 bool __t45 = 0;
                 {
                     tur_adt_Option *__scrut = (tur_adt_Option *)(intptr_t)(y);
                     switch (__scrut ? __scrut->tag : 0) {
                     case 1: {
-                        int64_t vy_1001224 = (int64_t)__scrut->as.Some._0;
-                        bool __ps_46 = (__inst_Eq_eq_qu_int(vx_1001223, vy_1001224));
+                        int64_t vy_1001225 = (int64_t)__scrut->as.Some._0;
+                        bool __ps_46 = (__inst_Eq_eq_qu_int(vx_1001224, vy_1001225));
                         if (tur_panicking) return ((bool)0);
                         __t45 = __ps_46;
                         break;
@@ -8318,20 +8318,20 @@ static bool __inst_Eq_eq_qu_Result(int64_t x, int64_t y) {
             tur_adt_Result *__scrut = (tur_adt_Result *)(intptr_t)(x);
             switch (__scrut ? __scrut->tag : 0) {
             case 0: {
-                int64_t vx_1001276 = (int64_t)__scrut->as.Ok._0;
+                int64_t vx_1001277 = (int64_t)__scrut->as.Ok._0;
                 bool __t49 = 0;
                 {
                     tur_adt_Result *__scrut = (tur_adt_Result *)(intptr_t)(y);
                     switch (__scrut ? __scrut->tag : 0) {
                     case 0: {
-                        int64_t vy_1001277 = (int64_t)__scrut->as.Ok._0;
-                        bool __ps_50 = (__inst_Eq_eq_qu_int(vx_1001276, vy_1001277));
+                        int64_t vy_1001278 = (int64_t)__scrut->as.Ok._0;
+                        bool __ps_50 = (__inst_Eq_eq_qu_int(vx_1001277, vy_1001278));
                         if (tur_panicking) return ((bool)0);
                         __t49 = __ps_50;
                         break;
                     }
                     case 1: {
-                        int64_t _un_1001278 = (int64_t)__scrut->as.Err._0;
+                        int64_t _un_1001279 = (int64_t)__scrut->as.Err._0;
                         __t49 = false;
                         break;
                     }
@@ -8342,19 +8342,19 @@ static bool __inst_Eq_eq_qu_Result(int64_t x, int64_t y) {
                 break;
             }
             case 1: {
-                int64_t ex_1001279 = (int64_t)__scrut->as.Err._0;
+                int64_t ex_1001280 = (int64_t)__scrut->as.Err._0;
                 bool __t51 = 0;
                 {
                     tur_adt_Result *__scrut = (tur_adt_Result *)(intptr_t)(y);
                     switch (__scrut ? __scrut->tag : 0) {
                     case 0: {
-                        int64_t _un_1001280 = (int64_t)__scrut->as.Ok._0;
+                        int64_t _un_1001281 = (int64_t)__scrut->as.Ok._0;
                         __t51 = false;
                         break;
                     }
                     case 1: {
-                        int64_t ey_1001281 = (int64_t)__scrut->as.Err._0;
-                        bool __ps_52 = (__inst_Eq_eq_qu_int(ex_1001279, ey_1001281));
+                        int64_t ey_1001282 = (int64_t)__scrut->as.Err._0;
+                        bool __ps_52 = (__inst_Eq_eq_qu_int(ex_1001280, ey_1001282));
                         if (tur_panicking) return ((bool)0);
                         __t51 = __ps_52;
                         break;
@@ -8410,20 +8410,20 @@ static bool __inst_Eq_eq_qu_Cons(int64_t x, int64_t y) {
         bool __t59;
         {
             TUR_REGION_NOTE_WORDS(&(x), sizeof(x));
-            int64_t t1_1001435 = x;
-            (void)t1_1001435;
+            int64_t t1_1001436 = x;
+            (void)t1_1001436;
             TUR_REGION_NOTE_WORDS(&(y), sizeof(y));
-            int64_t t2_1001436 = y;
-            (void)t2_1001436;
+            int64_t t2_1001437 = y;
+            (void)t2_1001437;
             bool __t60;
-            if ((t1_1001435) == (INT64_C(0))) {
-                __t60 = (t2_1001436) == (INT64_C(0));
+            if ((t1_1001436) == (INT64_C(0))) {
+                __t60 = (t2_1001437) == (INT64_C(0));
             } else {
                 bool __t61;
-                if ((t2_1001436) == (INT64_C(0))) {
+                if ((t2_1001437) == (INT64_C(0))) {
                     __t61 = false;
                 } else {
-                    bool __ps_62 = (cons_hyeq_hygo(t1_1001435, t2_1001436));
+                    bool __ps_62 = (cons_hyeq_hygo(t1_1001436, t2_1001437));
                     if (tur_panicking) return ((bool)0);
                     __t61 = __ps_62;
                 }
@@ -8440,8 +8440,8 @@ static bool __inst_Eq_eq_qu_Set(int64_t x, int64_t y) {
         return __ps_63;
 }
 
-static bool __fn_1001589(int64_t a, int64_t b) {
-        TUR_MUSTTAIL_SELF(__fn_1001589);
+static bool __fn_1001590(int64_t a, int64_t b) {
+        TUR_MUSTTAIL_SELF(__fn_1001590);
         TUR_MUSTTAIL return __inst_Eq_eq_qu_int(a, b);
 }
 
@@ -9005,8 +9005,8 @@ static int64_t map_hyget_hydynamic_hyas(void * m, int64_t hash, int64_t key, voi
 }
 
 static int64_t map_hyeq_hyloop__cps(void * iter_1001084, void * m2_hyhamt_1001085, void * keyeq_1001086, int64_t val_cmp, DK *__kont);
-static int64_t list_hyeq_qu__cps(int64_t l1_1001425, int64_t l2_1001426, int64_t cmp_fn, DK *__kont);
-static int64_t _un_uncons_hyfmap__cps(int64_t cell_1001437, void * f_1001438, DK *__kont);
+static int64_t list_hyeq_qu__cps(int64_t l1_1001426, int64_t l2_1001427, int64_t cmp_fn, DK *__kont);
+static int64_t _un_uncons_hyfmap__cps(int64_t cell_1001438, void * f_1001439, DK *__kont);
 static int64_t map_hyeq_hyloop__cps(void * iter, void * m2_hamt, void * keyeq, int64_t val_cmp, DK *__kont) {
     bool __t0;
     int64_t h_1001088;
@@ -9463,10 +9463,10 @@ static int64_t tur_hyowned_hysum_hywalk(int64_t tab, int64_t w, int64_t keep, in
   
 }
 
-static int64_t tur_hyowned_hyspine_hywalk(int64_t tab, int64_t w) {
+static int64_t tur_hyowned_hyspine_hywalk(int64_t tab, int64_t w, int64_t keep) {
         const int64_t *t = (const int64_t *)(intptr_t)tab;
   if (!t) return 0;
-  while (w) {
+  while (w && w != keep) {
       char *node = (char *)(intptr_t)w;
       int tag = *(int *)(node + t[0]);
       int64_t next = 0;
@@ -9479,7 +9479,7 @@ static int64_t tur_hyowned_hyspine_hywalk(int64_t tab, int64_t w) {
                   if (!v) continue;
                   if (code == -2) TUR_REGION_FREE((void *)(intptr_t)v);
                   else if (code == -5) {
-                      if (next) (void)tur_hyowned_hyspine_hywalk(tab, next);
+                      if (next) (void)tur_hyowned_hyspine_hywalk(tab, next, keep);
                       next = v;
                   }
               }
@@ -9578,7 +9578,7 @@ static bool none_qu(int64_t o) {
             tur_adt_Option *__scrut = (tur_adt_Option *)(intptr_t)(o);
             switch (__scrut ? __scrut->tag : 0) {
             case 1: {
-                int64_t _un_1001203 = (int64_t)__scrut->as.Some._0;
+                int64_t _un_1001204 = (int64_t)__scrut->as.Some._0;
                 __t122 = false;
                 break;
             }
@@ -9782,22 +9782,22 @@ static bool cons_hyeq_hygo(int64_t c1, int64_t c2) {
         if (__ps_131) {
             bool __t132;
             {
-                int64_t t1_1001430 = (int64_t)((tur_adt_Cons *)(intptr_t)(c1))->tail;
-                (void)t1_1001430;
-                int64_t t2_1001431 = (int64_t)((tur_adt_Cons *)(intptr_t)(c2))->tail;
-                (void)t2_1001431;
+                int64_t t1_1001431 = (int64_t)((tur_adt_Cons *)(intptr_t)(c1))->tail;
+                (void)t1_1001431;
+                int64_t t2_1001432 = (int64_t)((tur_adt_Cons *)(intptr_t)(c2))->tail;
+                (void)t2_1001432;
                 bool __t133;
-                bool __ps_134 = (tnil_qu(t1_1001430));
+                bool __ps_134 = (tnil_qu(t1_1001431));
                 if (__ps_134) {
-                    bool __ps_135 = (tnil_qu(t2_1001431));
+                    bool __ps_135 = (tnil_qu(t2_1001432));
                     __t133 = __ps_135;
                 } else {
                     bool __t136;
-                    bool __ps_137 = (tnil_qu(t2_1001431));
+                    bool __ps_137 = (tnil_qu(t2_1001432));
                     if (__ps_137) {
                         __t136 = false;
                     } else {
-                        bool __ps_138 = (cons_hyeq_hygo(t1_1001430, t2_1001431));
+                        bool __ps_138 = (cons_hyeq_hygo(t1_1001431, t2_1001432));
                         if (tur_panicking) return ((bool)0);
                         __t136 = __ps_138;
                     }
@@ -9818,13 +9818,13 @@ static tur_dkw _un_uncons_hyfmap_j0(tur_dkw __lh_env, tur_dkw __t2__slot, DK *__
     int64_t __t1 = __cap->f0;
     __dk_join_release_env((tur_dkw)__cap);
     int64_t __t2 = (int64_t)(__t2__slot);
-    int64_t out_1001439;
-    out_1001439 = (int64_t)(tur_dkw)tcons__spec__tur_adt_Cons__int___int64_t_int64_t(__t1, __t2); /* cps->direct */
+    int64_t out_1001440;
+    out_1001440 = (int64_t)(tur_dkw)tcons__spec__tur_adt_Cons__int___int64_t_int64_t(__t1, __t2); /* cps->direct */
     if (tur_panicking) {
         { DKCaught __pcc = __dk_panic_catch(__kont); if (__pcc.k) return dk_run(__pcc.k, __pcc.err); }
         return ((int64_t)0);
     }
-    return dk_run(__kont, (tur_dkw)(out_1001439));
+    return dk_run(__kont, (tur_dkw)(out_1001440));
 }
 static int64_t _un_uncons_hyfmap__cps(int64_t cell, void * f, DK *__kont) {
     bool __t0;
@@ -9898,9 +9898,9 @@ static int64_t list_hyconcat(int64_t l1, int64_t l2) {
                 tur_adt_Cons__int * __ps_149 = (tcons__spec__tur_adt_Cons__int___int64_t_int64_t(__ps_146, __ps_148));
                 if (tur_panicking) return ((int64_t)0);
                 TUR_REGION_NOTE_WORDS(&(__ps_149), sizeof(__ps_149));
-                int64_t out_1001446 = (int64_t)(intptr_t)(__ps_149);
-                (void)out_1001446;
-                __t145 = out_1001446;
+                int64_t out_1001447 = (int64_t)(intptr_t)(__ps_149);
+                (void)out_1001447;
+                __t145 = out_1001447;
             }
             __t143 = __t145;
         }
@@ -10149,13 +10149,13 @@ static bool set_hyeq_hyloop(void * iter, void * s2_hamt, void * keyeq) {
             {
                 int64_t __ps_151 = (hamt_sliter_hycur_hyhash((void *)(intptr_t)(iter)));
                 if (tur_panicking) return ((bool)0);
-                int64_t h_1001517 = __ps_151;
-                (void)h_1001517;
+                int64_t h_1001518 = __ps_151;
+                (void)h_1001518;
                 int64_t __ps_152 = (hamt_sliter_hycur_hykey((void *)(intptr_t)(iter)));
                 if (tur_panicking) return ((bool)0);
-                int64_t k_1001518 = __ps_152;
-                (void)k_1001518;
-                bool __ps_153 = (hamt_slhas_hydynamic_qu((void *)(intptr_t)(s2_hamt), h_1001517, k_1001518, (void *)(intptr_t)(keyeq)));
+                int64_t k_1001519 = __ps_152;
+                (void)k_1001519;
+                bool __ps_153 = (hamt_slhas_hydynamic_qu((void *)(intptr_t)(s2_hamt), h_1001518, k_1001519, (void *)(intptr_t)(keyeq)));
                 if (tur_panicking) return ((bool)0);
                 if (__ps_153) {
                     void * __t154 = iter;
@@ -10180,22 +10180,22 @@ static bool set_hyeq_hydriver(int64_t s1, int64_t s2) {
             void * __ps_158 = (set_hyhamt(s1));
             void * __ps_159 = (hamt_sliter_hyalloc((void *)(intptr_t)(__ps_158)));
             if (tur_panicking) return ((bool)0);
-            void * iter_1001521 = __ps_159;
-            (void)iter_1001521;
+            void * iter_1001522 = __ps_159;
+            (void)iter_1001522;
             void * __ps_160 = (set_hyhamt(s1));
             void * __ps_161 = (hamt_slkeyeq((void *)(intptr_t)(__ps_160)));
             if (tur_panicking) return ((bool)0);
-            void * keyeq_1001522 = __ps_161;
-            (void)keyeq_1001522;
+            void * keyeq_1001523 = __ps_161;
+            (void)keyeq_1001523;
             void * __ps_162 = (set_hyhamt(s2));
-            bool __ps_163 = (set_hyeq_hyloop((void *)(intptr_t)(iter_1001521), (void *)(intptr_t)(__ps_162), (void *)(intptr_t)(keyeq_1001522)));
+            bool __ps_163 = (set_hyeq_hyloop((void *)(intptr_t)(iter_1001522), (void *)(intptr_t)(__ps_162), (void *)(intptr_t)(keyeq_1001523)));
             if (tur_panicking) return ((bool)0);
-            bool result_1001523 = __ps_163;
-            (void)result_1001523;
-            hamt_sliter_hydestroy_ex((void *)(intptr_t)(iter_1001521));
+            bool result_1001524 = __ps_163;
+            (void)result_1001524;
+            hamt_sliter_hydestroy_ex((void *)(intptr_t)(iter_1001522));
             if (tur_panicking) return ((bool)0);
             bool __t164;
-            __t164 = result_1001523;
+            __t164 = result_1001524;
             __t157 = __t164;
         }
         return __t157;
@@ -10946,23 +10946,23 @@ static void json_slfree(int64_t node) {
   
 }
 
-static __attribute__((used)) int64_t SCHEMA_unSTR_1001630;
-static __attribute__((used)) int64_t SCHEMA_unINT_1001631;
-static __attribute__((used)) int64_t SCHEMA_unFLOAT_1001632;
-static __attribute__((used)) int64_t SCHEMA_unBOOL_1001633;
-static __attribute__((used)) int64_t SCHEMA_unNIL_1001634;
-static __attribute__((used)) int64_t SCHEMA_unLITERAL_1001635;
-static __attribute__((used)) int64_t SCHEMA_unOBJECT_1001636;
-static __attribute__((used)) int64_t SCHEMA_unARRAY_1001637;
-static __attribute__((used)) int64_t SCHEMA_unOPTIONAL_1001638;
-static __attribute__((used)) int64_t SCHEMA_unUNION_1001639;
-static __attribute__((used)) int64_t SCHEMA_unTRANSFORM_1001640;
-static __attribute__((used)) int64_t SCHEMA_unREC_1001641;
-static __attribute__((used)) int64_t SCHEMA_unALWAYS_1001642;
-static __attribute__((used)) int64_t SCHEMA_unNEVER_1001643;
-static __attribute__((used)) int64_t SCHEMA_unAP_1001644;
-static __attribute__((used)) int64_t SCHEMA_unFIELD_1001645;
-static __attribute__((used)) int64_t SCHEMA_unAP_unFAT_1001646;
+static __attribute__((used)) int64_t SCHEMA_unSTR_1001631;
+static __attribute__((used)) int64_t SCHEMA_unINT_1001632;
+static __attribute__((used)) int64_t SCHEMA_unFLOAT_1001633;
+static __attribute__((used)) int64_t SCHEMA_unBOOL_1001634;
+static __attribute__((used)) int64_t SCHEMA_unNIL_1001635;
+static __attribute__((used)) int64_t SCHEMA_unLITERAL_1001636;
+static __attribute__((used)) int64_t SCHEMA_unOBJECT_1001637;
+static __attribute__((used)) int64_t SCHEMA_unARRAY_1001638;
+static __attribute__((used)) int64_t SCHEMA_unOPTIONAL_1001639;
+static __attribute__((used)) int64_t SCHEMA_unUNION_1001640;
+static __attribute__((used)) int64_t SCHEMA_unTRANSFORM_1001641;
+static __attribute__((used)) int64_t SCHEMA_unREC_1001642;
+static __attribute__((used)) int64_t SCHEMA_unALWAYS_1001643;
+static __attribute__((used)) int64_t SCHEMA_unNEVER_1001644;
+static __attribute__((used)) int64_t SCHEMA_unAP_1001645;
+static __attribute__((used)) int64_t SCHEMA_unFIELD_1001646;
+static __attribute__((used)) int64_t SCHEMA_unAP_unFAT_1001647;
 static int64_t schema_slstr(void) {
         int64_t *s = malloc(4 * sizeof(int64_t));
   s[0] = 0; s[1] = 0; s[2] = 0; s[3] = 0;
@@ -11137,20 +11137,20 @@ static int64_t schema_slfmap(int64_t inner, int64_t f) {
 static int64_t schema_slalt(int64_t a, int64_t b) {
         tur_adt_Vec__int * __t184;
         {
-            int64_t _un_unvw_1001669 = a;
-            (void)_un_unvw_1001669;
+            int64_t _un_unvw_1001670 = a;
+            (void)_un_unvw_1001670;
             tur_adt_Vec__int * __t185;
             {
-                tur_adt_Vec__int * __ps_186 = (vec_empty_like____spec__tur_adt_Vec__int___int64_t(_un_unvw_1001669));
+                tur_adt_Vec__int * __ps_186 = (vec_empty_like____spec__tur_adt_Vec__int___int64_t(_un_unvw_1001670));
                 if (tur_panicking) return ((int64_t)0);
-                tur_adt_Vec__int * _un_unv_1001670 = __ps_186;
-                (void)_un_unv_1001670;
-                vec_hypush_ex((int64_t)(intptr_t)((int64_t)(intptr_t)((int64_t)(intptr_t)(_un_unv_1001670))), _un_unvw_1001669);
+                tur_adt_Vec__int * _un_unv_1001671 = __ps_186;
+                (void)_un_unv_1001671;
+                vec_hypush_ex((int64_t)(intptr_t)((int64_t)(intptr_t)((int64_t)(intptr_t)(_un_unv_1001671))), _un_unvw_1001670);
                 if (tur_panicking) return ((int64_t)0);
-                vec_hypush_ex((int64_t)(intptr_t)((int64_t)(intptr_t)((int64_t)(intptr_t)(_un_unv_1001670))), b);
+                vec_hypush_ex((int64_t)(intptr_t)((int64_t)(intptr_t)((int64_t)(intptr_t)(_un_unv_1001671))), b);
                 if (tur_panicking) return ((int64_t)0);
                 tur_adt_Vec__int * __t187;
-                __t187 = _un_unv_1001670;
+                __t187 = _un_unv_1001671;
                 __t185 = __t187;
             }
             __t184 = __t185;
@@ -11516,14 +11516,14 @@ static int64_t schema_hydecode_ex(int64_t schema, int64_t node) {
         {
             int64_t __ps_189 = (schema_hydecode(schema, node));
             if (tur_panicking) return ((int64_t)0);
-            int64_t r_1001720 = __ps_189;
-            (void)r_1001720;
-            bool __ps_190 = (schema_hydecode_hyok_qu(r_1001720));
+            int64_t r_1001721 = __ps_189;
+            (void)r_1001721;
+            bool __ps_190 = (schema_hydecode_hyok_qu(r_1001721));
             if (tur_panicking) return ((int64_t)0);
             if (__ps_190) {
-                return schema_hydecode_hyvalue(r_1001720);
+                return schema_hydecode_hyvalue(r_1001721);
             } else {
-                int64_t __ps_191 = (schema_hydecode_hyerrors(r_1001720));
+                int64_t __ps_191 = (schema_hydecode_hyerrors(r_1001721));
                 if (tur_panicking) return ((int64_t)0);
                 return schema_hydecode_hyabort(__ps_191);
             }
@@ -11647,11 +11647,11 @@ static int64_t bt_hyscope(int64_t body) {
         {
             int64_t __ps_193 = (bt_hymark());
             if (tur_panicking) return ((int64_t)0);
-            int64_t m_1001771 = __ps_193;
-            (void)m_1001771;
+            int64_t m_1001772 = __ps_193;
+            (void)m_1001772;
             tur_frame __frame_194;
             tur_frame_init(&__frame_194, NULL);
-            struct __defer_env_195 __t197 = {.m = m_1001771};
+            struct __defer_env_195 __t197 = {.m = m_1001772};
             tur_frame_push_defer(&__frame_194, __defer_196, &__t197);
             int64_t __t198;
             int64_t __ps_199 = (((int64_t (*)(void*))(intptr_t)((int64_t *)((void *)(intptr_t)(body)))[0])((void *)(intptr_t)(body)));
@@ -11779,31 +11779,31 @@ static void __defer_196(void *__env) {
 
 
 static void __tur_module_def_init(void) {
-    SCHEMA_unSTR_1001630 = INT64_C(0);
-    SCHEMA_unINT_1001631 = INT64_C(1);
-    SCHEMA_unFLOAT_1001632 = INT64_C(2);
-    SCHEMA_unBOOL_1001633 = INT64_C(3);
-    SCHEMA_unNIL_1001634 = INT64_C(4);
-    SCHEMA_unLITERAL_1001635 = INT64_C(5);
-    SCHEMA_unOBJECT_1001636 = INT64_C(6);
-    SCHEMA_unARRAY_1001637 = INT64_C(7);
-    SCHEMA_unOPTIONAL_1001638 = INT64_C(8);
-    SCHEMA_unUNION_1001639 = INT64_C(9);
-    SCHEMA_unTRANSFORM_1001640 = INT64_C(10);
-    SCHEMA_unREC_1001641 = INT64_C(11);
-    SCHEMA_unALWAYS_1001642 = INT64_C(12);
-    SCHEMA_unNEVER_1001643 = INT64_C(13);
-    SCHEMA_unAP_1001644 = INT64_C(14);
-    SCHEMA_unFIELD_1001645 = INT64_C(15);
-    SCHEMA_unAP_unFAT_1001646 = INT64_C(16);
+    SCHEMA_unSTR_1001631 = INT64_C(0);
+    SCHEMA_unINT_1001632 = INT64_C(1);
+    SCHEMA_unFLOAT_1001633 = INT64_C(2);
+    SCHEMA_unBOOL_1001634 = INT64_C(3);
+    SCHEMA_unNIL_1001635 = INT64_C(4);
+    SCHEMA_unLITERAL_1001636 = INT64_C(5);
+    SCHEMA_unOBJECT_1001637 = INT64_C(6);
+    SCHEMA_unARRAY_1001638 = INT64_C(7);
+    SCHEMA_unOPTIONAL_1001639 = INT64_C(8);
+    SCHEMA_unUNION_1001640 = INT64_C(9);
+    SCHEMA_unTRANSFORM_1001641 = INT64_C(10);
+    SCHEMA_unREC_1001642 = INT64_C(11);
+    SCHEMA_unALWAYS_1001643 = INT64_C(12);
+    SCHEMA_unNEVER_1001644 = INT64_C(13);
+    SCHEMA_unAP_1001645 = INT64_C(14);
+    SCHEMA_unFIELD_1001646 = INT64_C(15);
+    SCHEMA_unAP_unFAT_1001647 = INT64_C(16);
 }
 
 TUR_FATBOX_DEF(__tur_fatbox_0, __tur_fatshim_bool_int64_t_int64_t, __fn_1001101)
-TUR_FATBOX_DEF(__tur_fatbox_1, __tur_fatshim_bool_int64_t_int64_t, __fn_1001589)
+TUR_FATBOX_DEF(__tur_fatbox_1, __tur_fatshim_bool_int64_t_int64_t, __fn_1001590)
 
 static void __tur_fatbox_init(void) {
     TUR_FATBOX_FILL(__tur_fatbox_0, __tur_fatshim_bool_int64_t_int64_t, __fn_1001101);
-    TUR_FATBOX_FILL(__tur_fatbox_1, __tur_fatshim_bool_int64_t_int64_t, __fn_1001589);
+    TUR_FATBOX_FILL(__tur_fatbox_1, __tur_fatshim_bool_int64_t_int64_t, __fn_1001590);
 }
 
 /* S1b: explicit static initialization -- see docs/archive/jit-engine-plan.md.
