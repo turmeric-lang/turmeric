@@ -1643,6 +1643,15 @@ add_test(
   WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
 )
 set_tests_properties(tur_jit_stack_overflow_message PROPERTIES TIMEOUT 720)
+# jit-c2mir-warnings-on-every-program: hello world under `tur jit` leaves
+# stderr empty, a user's empty struct is still reported, and TUR_JIT_DUMP_C
+# lines up with the diagnostics.  SKIPs on a binary without the JIT engine.
+add_test(
+  NAME tur_jit_quiet_stderr
+  COMMAND bash tests/check-jit-quiet-stderr.sh
+  WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+)
+set_tests_properties(tur_jit_quiet_stderr PROPERTIES TIMEOUT 720)
 # r7rs-programs-compile-slowly: a `#lang r7rs` program builds as two units,
 # the prelude compiled once and cached.  No piece of state may be defined in
 # both, and two programs must link the same cached library object.

@@ -1,5 +1,27 @@
 # jit-c2mir-warnings-on-every-program
 
+> Status: fixed 2026-12-15. `tur jit` on hello world now leaves stderr empty.
+>
+> - **Pragmas:** the emitter wraps its three `#pragma GCC diagnostic` lines
+>   in `#if !defined(__MIRC__)` (`emit_module.c`), and `r7gc.c` its one. The
+>   split runtime was regenerated, and 162 `expected.c` snapshots gained the
+>   two guard lines and nothing else.
+> - **Empty structs:** the nullary-constructor payload `struct { } None;`
+>   stays. c2mir lays it out exactly as gcc and clang do (`sizeof` 0; an
+>   all-nullary ADT is 4 bytes on both engines), and JIT code and cc code share
+>   ADT values, so dropping the member under `__MIRC__` would have bought a
+>   layout split, and the constructors read `sizeof(__r.as.None)`. Instead the
+>   engine's relay (`jit_is_nullary_ctor_payload_warning`, `jit_engine.c`)
+>   drops an "empty struct/union" warning when the `<tur-jit>` line it names
+>   is exactly that shape. An empty struct in a user's inline C is still
+>   reported.
+> - **`TUR_JIT_DUMP_C`:** the engine now writes it again with `JIT_PRELUDE`
+>   in front, as it already did for `TUR_JIT_DUMP_FULL`, so its lines are
+>   the ones a diagnostic counts.
+>
+> `tests/check-jit-quiet-stderr.sh` (ctest `tur_jit_quiet_stderr`) checks all
+> three, and fails all three on v0.73.0.
+
 Severity: low (noise on stderr, never wrong output). Filed 2026-12-15, found
 integrating v0.73.0 into Trowel, whose Build / Run shows `tur`'s stderr.
 

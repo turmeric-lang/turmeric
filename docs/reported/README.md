@@ -34,12 +34,6 @@ sentence above does not cover them. If you touch this file, check
 `ls docs/reported/` against it -- an index that silently omits a quarter of the
 directory is worse for triage than no index.
 
-## Found integrating v0.73.0 into Trowel (filed 2026-12-15)
-
-| Report | Severity | One line |
-| --- | --- | --- |
-| [jit-c2mir-warnings-on-every-program](jit-c2mir-warnings-on-every-program.md) | low (stderr noise) | Every `tur jit` run, hello world included, prints six c2mir warnings about the preamble: three `#pragma GCC diagnostic` lines and `struct { } None;` for each surviving nullary constructor. Also: `TUR_JIT_DUMP_C` is 39 lines off the diagnostics |
-
 ## Found extending a captured `^mut` container cell (filed 2026-12-12)
 
 | Report | Severity | One line |
