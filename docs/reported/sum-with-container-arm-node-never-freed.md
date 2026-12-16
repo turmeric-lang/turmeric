@@ -343,7 +343,8 @@ out frees the rest of the tree with the keep walk (`tur-owned-sum-walk`'s
 (`second`, `third`, `either`, `second-spine`; 25872 B in 987 allocations
 before, clean now; the interpreter prints the same lines).
 
-Still open, flag on (each leaks, none is a memory error):
+Still open, flag on (each leaks, none is a memory error; see the next
+status for which are fixed):
 
 - **A node local handed to a rebuild**, `(let [d (Drag (vec-of 1) n) e (bump
   d)] ..)`: the pass-through release covers a constructor or fresh call
@@ -359,3 +360,73 @@ Still open, flag on (each leaks, none is a memory error):
   the parameter is not a pass-through, and that Vec leaks.
 - **A nested hand-off the take refuses**: a binder stored somewhere, or the
   sub-node put into a new node.
+
+## Status (2026-12-16, rebuild hand-offs)
+
+Fixed, flag on, all in `src/compiler/elab_owned.c`:
+
+**A node local handed to a rebuild.** `(let [d (Drag (vec-of 1 2) n) e
+(bump d)] (weight e))` leaked both nodes and the Vec. Take a carrier-sum
+local handed whole, as a plain variable, to a parameter that a later
+binding's call rebuilds from (`ov_csum_pass_later`), lent before that call
+and named nowhere after it. Its node is now released alone at scope exit.
+The call is fresh over it where the local was fresh
+(`ov_csum_fresh_over_locals`). Otherwise the call is a node over borrowed
+containers, and that node is released alone too (`ov_csum_node_only_drop`).
+The type system already refuses a read of the local after the call (it is
+unique), and R1 refuses to store the rebuilt node anywhere that owns it.
+
+**A node parameter handed to a rebuild.** Take `(let [e (bump d)] (weight
+e))` or `(weight (bump d))` in a function of `d`. The rebuild's value is a
+new node over `d`'s containers, so `d` is lent where that value is only read
+(`ov_csum_holder`, and `ov_ok`'s call-argument rule). The value's node is
+released alone (`ov_csum_pass_node`): every leaf of a pass-through
+function's value is a constructor or a fresh call, so its node is the
+call's own, whatever the arguments. The argument hoist also releases such a
+value when it is handed to a lending parameter, and a node over borrowed
+containers handed to a rebuild, `(bump (Drag v n))`.
+
+**A rebuild inside a self-recursive loop.** In `(defn lop [d : D i : int] :
+int (if (= i 0) (weight d) (lop (bump d) (- i 1))))`, `lop` now lends `d`,
+and each turn's rebuilt node is released after the self call
+(`elab_owned_self_node_args`).
+
+Fixture `owned-csum-node-handed-to-rebuild`: 19432 B in 754 allocations
+before, clean now. The interpreter and the flag-off build print the same
+lines.
+
+**A take leaf that builds a new node over the sub-node it hands out.**
+`(match l (Cons x r) (Cons (vec-of 1) r) ..)` over a fresh list leaked the
+whole list. Such a leaf is a constructor of the local's def over one sub-node
+that the arm, or a nested `match`, binds, plus fresh containers. It is now a
+part of the take (`ov_take_ctor_over_sub`). Its value is built first and the
+keep walk frees the rest after it, so a plain field may read what the walk
+frees (`(vec-of (vec-len x))`). The value is fresh, and the sub-node in it
+is taken (`ov_ds_node`). Fixture `owned-dsum-take-rebuild-over-subnode`:
+36656 B in 1383 allocations before, clean now. The interpreter prints the
+same lines.
+
+**Not open after all: a callee defined after its caller.** The facts are
+inferred in dependency order (`fwd_gen_order`), and these shapes are clean
+with the callee written last. What is open is a mutually recursive pair,
+which leaks for a plain `Vec` parameter too. That is
+[owned-param-wrapped-in-sum-other-path-leaks](owned-param-wrapped-in-sum-other-path-leaks.md)'s
+cycle case.
+
+Still open, flag on (each leaks; none is a memory error):
+
+- **A nested rebuild over a node local or parameter**, `(bump (bump d))`:
+  only a direct argument is followed to the handle.
+- **A callee that keeps a node on one path** (pushes it onto a global Vec),
+  or keeps a new node over the parameter's Vec. The parameter is not lent,
+  so the release is emptied, and the nodes it does not keep leak.
+- **A rebuild arm that drops a container it binds**, `(Drag v k) (Stop)`:
+  the function is not a pass-through, and that Vec leaks.
+- **A take leaf the hand-off refuses**:
+  - a leaf that moves a container out and hands out a sub-node, `(do
+    (vec-push! keep x) r)`;
+  - a new node over a sub-node whose other fields are not fresh (a binder, a
+    `let` local, a parameter);
+  - a sub-node under two new nodes.
+- **A tail that one store keeps and the value hands out.** The structure is
+  shared, so leaking is the only safe answer without `rc`.

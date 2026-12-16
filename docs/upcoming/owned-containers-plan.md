@@ -835,6 +835,20 @@ the flag forced on (a user experiments file enabling it for every fixture):
     the keep walk, and a spine local does the same (`ov_spine_held_arm`).
     Fixture `owned-dsum-nested-subnode-handoff` (25872 B in 987 allocations
     before).
+  - A rebuild's node is always the call's own (`ov_csum_pass_node`), so the
+    argument hoist, the self-call pass and the node-only drop release it
+    after a lending use, whatever it was built from. A node local handed to a
+    rebuild by a later binding, `e (bump d)`, is released alone at scope exit
+    (`ov_csum_pass_later`), and the call is fresh over it where it was
+    fresh. A node parameter handed to a rebuild whose value is only read is
+    lent (`ov_csum_holder`, `ov_ok`). Fixture
+    `owned-csum-node-handed-to-rebuild` (19432 B in 754 allocations before).
+  - A take leaf that builds a new node over the sub-node it hands out,
+    `(Cons (vec-of 1) r)`, is a part like the bare sub-node
+    (`ov_take_ctor_over_sub`): the keep walk runs after the leaf's value is
+    built, and the sub-node under the new node is taken (`ov_ds_node`).
+    Fixture `owned-dsum-take-rebuild-over-subnode` (36656 B in 1383
+    allocations before).
 - **`tests/run.sh` ignores a user experiments file.** It sets
   `XDG_CONFIG_HOME` to an empty temporary directory (UC-3), so
   `XDG_CONFIG_HOME=<dir with the flag> TUR_FORCE=1 bash tests/run.sh` runs
