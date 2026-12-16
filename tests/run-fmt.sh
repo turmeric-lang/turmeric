@@ -42,6 +42,18 @@ fi
 # marked F_INT; printing its code (`65`) would also change its type from Char
 # to int (parsec-guide-plan P2).
 # ---------------------------------------------------------------------------
+# A float literal keeps the spelling the source gave it.  The fallback
+# printer's shortest "%g" wrote 60.0 as 6e+01 and 360.0 as 3.6e+02
+# (docs/archive/fmt-rewrites-float-literals-in-exponent-form.md).
+NAME="fmt-stdin-float-spelling"
+INPUT='(f 60.0 -360.0 1e+06 6e+01 1.5f32 0.0 0.375 3.14159265358979323846)'
+ACTUAL=$(printf '%s\n' "$INPUT" | "$TUR" fmt --stdin 2>/dev/null)
+if [ "$ACTUAL" = "$INPUT" ]; then
+    pass "$NAME"
+else
+    fail "$NAME" "expected '$INPUT', got '$ACTUAL'"
+fi
+
 NAME="fmt-stdin-char-literals"
 INPUT='(f #\A #\space #\newline #\( #\\ #\u1f #\u0)'
 EXPECTED='(f #\A #\space #\newline #\( #\\ #\u1f #\null)'
