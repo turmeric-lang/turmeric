@@ -14874,6 +14874,79 @@ static void ov_cell_own(Elab *e, LetBinding *binds, uint32_t n_binds, uint32_t k
     cb->owned_cell_desc = desc;
 }
 
+/* sum-with-container-arm-node-never-freed: the drop of the carrier sum local
+ * binds[k] (`v`) whose `let` builds its node -- a constructor call -- over
+ * containers it does not own (a local freed by hand, or shared between
+ * nodes), so the sum is not fresh: `(defer (tur-owned-node-release v))`,
+ * the node alone, when the rest of the scope only lends `v`.  The
+ * containers stay their owners'.  NULL otherwise: a leak, as before.  Not
+ * for a sum that holds a closure (the base drop's) or a sub-node. */
+static Expr *ov_csum_node_only_drop(Elab *e, LetBinding *binds, uint32_t n_binds, uint32_t k,
+                                    Expr *body, Span span) {
+    Binding *v = binds[k].binding;
+    if (g_interpret_mode || !v || !v->name || v->is_mut || v->is_mut_cell || v->is_global ||
+        v->is_param || n_binds - k - 1 > 64)
+        return NULL;
+    const AdtDef *def = ov_csum_def(&v->type);
+    const Expr *c = ov_peel(binds[k].init);
+    if (!def || !c || c->kind != EX_CALL || c->as.call_.fn_expr || !c->as.call_.ctor)
+        return NULL;
+    bool ctor_of = false;
+    for (uint32_t ci = 0; ci < def->n_ctors; ci++)
+        if (def->ctors[ci] == c->as.call_.ctor) ctor_of = true;
+    if (!ctor_of) return NULL;
+    for (uint32_t ci = 0; ci < def->n_ctors; ci++) {
+        const CtorDef *cd = def->ctors[ci];
+        for (uint32_t fi = 0; fi < cd->n_fields; fi++) {
+            Type fty = ov_csum_field_type(&v->type, cd, fi);
+            bool bad = ov_csum_type_closure(&fty) ||
+                       (fty.kind == TY_ADT && fty.as.adt_.def == def);
+            free_struct_app_type(fty);
+            if (bad) return NULL;
+        }
+    }
+    const Expr *later[64];
+    uint32_t nl = 0;
+    for (uint32_t j = k + 1; j < n_binds; j++) later[nl++] = binds[j].init;
+    g_ov_cur_fn = e->current_fn_name;
+    if (ov_scope_has_tail_use_later(v, binds + k + 1, nl, body)) return NULL;
+    OvWalk w;
+    memset(&w, 0, sizeof w);
+    w.v = v;
+    const LetBinding *slb = g_ov_later_lb;
+    uint32_t sln = g_ov_later_n;
+    g_ov_later_lb = binds + k + 1;
+    g_ov_later_n = nl;
+    OvTentSet tent;
+    tent.n = 0;
+    g_ov_tent = &tent;
+    bool freed = false;
+    bool ok = ov_scope_walk(&w, later, nl, body, /*body_value_free=*/false, &freed);
+    g_ov_tent = NULL;
+    g_ov_later_lb = slb;
+    g_ov_later_n = sln;
+    if (!ok || freed || tent.n || w.n_sets || w.n_rets || w.n_alias || w.n_reinit ||
+        w.n_reinit_cond || w.overflow)
+        return NULL;
+    Binding *named = ov_drop_name_target(e, v);
+    if (named != v) return NULL;
+    Arena *a = e->arena;
+    Form *r_i[2] = { form_sym(a, span, intern_cstr(e->st, "tur-owned-node-release")),
+                     form_sym(a, span, v->name) };
+    bool saved = g_ov_building_drop;
+    g_ov_building_drop = true;
+    bool was_moved = v->is_moved;
+    Span moved_at = v->moved_at;
+    v->is_moved = false;
+    Expr *call = elab_form(e, form_list(a, span, r_i, 2));
+    v->is_moved = was_moved;
+    v->moved_at = moved_at;
+    g_ov_building_drop = saved;
+    if (!call) return NULL;
+    experiment_warn_if_used("owned-containers");
+    return ov_drop_defer(e, call, span);
+}
+
 static Expr *ov_scope_drops(Elab *e, LetBinding *binds, uint32_t n_binds,
                             const bool *moved_during_init, Expr *body, Span span) {
     /* The frees are the compiled program's and the JIT's.  The interpreter
@@ -15033,7 +15106,12 @@ static Expr *ov_scope_drops(Elab *e, LetBinding *binds, uint32_t n_binds,
                                       false);
                 continue;
             }
-            if (moved_during_init && moved_during_init[k]) {
+            /* (An optional container or carrier sum handed by value to a
+             * later binding's call reads as moved there, as in the body: the
+             * walk below tells a lend from a move the same way, so it goes
+             * on -- `(let [d (Drag (vec-of 1) 2) r (weight d)] r)` leaked
+             * the node and its Vec.  sum-with-container-arm-node-never-freed.) */
+            if (moved_during_init && moved_during_init[k] && dsum_local) {
                 /* (moved into a later binding's call that hands back a
                  * sub-node of it: walked but for that value) */
                 if (dsum_local &&
@@ -15050,8 +15128,17 @@ static Expr *ov_scope_drops(Elab *e, LetBinding *binds, uint32_t n_binds,
                 : dsum_local ? !ov_dsum_fresh(binds[k].init) &&
                                    !ov_dsum_fresh_over_locals(binds, n_binds, k, body)
                              : !ov_csum_fresh(binds[k].init, 0) &&
-                                   !ov_csum_fresh_over_locals(binds, n_binds, k, body))
+                                   !ov_csum_fresh_over_locals(binds, n_binds, k, body)) {
+                /* sum-with-container-arm-node-never-freed: a carrier node
+                 * its `let` builds over containers someone else owns --
+                 * `(let [v (vec-of 1 2 3) d (Drag v 4)] (weight d)
+                 * (vec-free v))` -- frees the node alone. */
+                if (csum_local && n_drops < 16) {
+                    Expr *nd = ov_csum_node_only_drop(e, binds, n_binds, k, body, span);
+                    if (nd) drops[n_drops++] = nd;
+                }
                 continue;
+            }
             const Expr *later[64];
             uint32_t nl = 0;
             bool fits = true;

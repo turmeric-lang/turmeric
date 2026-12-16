@@ -776,6 +776,20 @@ the flag forced on (a user experiments file enabling it for every fixture):
     fresh leaf ran (`mixg`).
   - Fixture `owned-unwrap-or-option-read-again` (7224 B in 258 allocations
     before).
+- **A carrier node over a borrowed container (2026-12-16).** A carrier-sum
+  local whose node holds a container someone else owns (freed by hand, a
+  parameter's, shared by two nodes) is not fresh, and its node leaked.
+  - When its `let` built the node with a constructor and the scope only
+    lends it, the scope frees the node alone, `(tur-owned-node-release d)`
+    (`ov_csum_node_only_drop`). Not for a sum holding a closure or a node of
+    its own type: the recursive spine still leaks
+    ([sum-with-container-arm-node-never-freed](../reported/sum-with-container-arm-node-never-freed.md)).
+  - An optional container or carrier sum lent by value to a later binding's
+    call, `(let [d (Drag (vec-of 1 2) n) r (weight d)] r)`, reads as moved
+    during that init, and the scope drop gave up. It now walks as for the
+    same call in the body. 80 B a call before.
+  - Fixture `owned-csum-node-over-borrowed-container` (4048 B in 162
+    allocations before).
 - **`tests/run.sh` ignores a user experiments file.** It sets
   `XDG_CONFIG_HOME` to an empty temporary directory (UC-3), so
   `XDG_CONFIG_HOME=<dir with the flag> TUR_FORCE=1 bash tests/run.sh` runs

@@ -1,0 +1,95 @@
+;; sum-with-container-arm-node-never-freed, flag on: a carrier-sum node its
+;; `let` builds over a container someone else owns -- a local freed by hand,
+;; a parameter, one Vec shared by two nodes -- is not fresh, so its drop
+;; (node and containers) does not apply, and the node leaked.  The scope now
+;; frees the node alone (`tur-owned-node-release`) when the rest of it only
+;; lends the local; the containers stay their owners'.  And a fresh node,
+;; or a fresh optional container, read by a later binding of its `let`
+;; -- `(let [d (Drag (vec-of 1 2) n) r (weight d)] r)` -- leaked whole: the
+;; by-value pass read as a move, and the scope gave up.  Leak-checked.
+
+(defdata Mode (Idle) (Drag (Vec int) int) (Pick int))
+
+(defn weight [m : Mode] : int
+  (match m
+    (Pick k)   k
+    (Idle)     -1
+    (Drag v k) (+ k (vec-len v))))
+
+;; a local the program frees by hand
+(defn by-hand [n : int] : int
+  (let [v (vec-of 1 2 3)
+        d (Drag v n)]
+    (let [r (weight d)]
+      (vec-free v)
+      r)))
+
+(defn by-hand-tail [n : int] : int
+  (let [v (vec-of 1 2 3)
+        d (Drag v n)
+        r (weight d)]
+    (vec-free v)
+    r))
+
+;; a parameter's container
+(defn over-param [v : (Vec int) n : int] : int
+  (let [d (Drag v n)]
+    (weight d)))
+
+;; one Vec in two nodes
+(defn shared [n : int] : int
+  (let [v (vec-of 1 2 3)
+        d (Drag v n)
+        e (Drag v 1)
+        r (+ (weight d) (weight e))]
+    (vec-free v)
+    r))
+
+;; a match on the node
+(defn matched [n : int] : int
+  (let [v (vec-of 1 2 3 4)
+        d (Drag v n)
+        r (match d
+            (Drag w k) (+ k (vec-len w))
+            (Pick k)   k
+            (Idle)     0)]
+    (vec-free v)
+    r))
+
+;; a fresh node read by a later binding
+(defn later-read [n : int] : int
+  (let [d (Drag (vec-of 1 2) n)
+        r (weight d)]
+    (+ r 1)))
+
+(defn later-renamed [n : int] : int
+  (let [d (Drag (vec-of 1 2 3) n)
+        e d
+        r (weight e)]
+    r))
+
+(defn ro [o : (Option (Vec int))] : int
+  (match o
+    (Some w) (vec-len w)
+    (None)   0))
+
+(defn later-option [n : int] : int
+  (let [o (some (vec-of n n))
+        r (ro o)]
+    (+ r 1)))
+
+(defn run [f : (fn [int] int) i : int acc : int] : int
+  (if (< i 20) (run f (+ i 1) (+ acc (f i))) acc))
+
+(defn main [] : int
+  (println (run by-hand 0 0))
+  (println (run by-hand-tail 0 0))
+  (println (run shared 0 0))
+  (println (run matched 0 0))
+  (println (run later-read 0 0))
+  (println (run later-renamed 0 0))
+  (println (run later-option 0 0))
+  (let [v (vec-of 5 6)]
+    (println (+ (over-param v 1) (over-param v 2)))
+    (vec-free v))
+  0)

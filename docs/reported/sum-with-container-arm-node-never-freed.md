@@ -162,3 +162,39 @@ the walk shows the containers are owned elsewhere, or a refusal under the flag
 of a borrowed container stored into a node that is then dropped. The second
 matches how the flag already treats a container pushed into two owners
 (`vec-of-tvec-eq`).
+
+## Status (2026-12-16)
+
+**The non-recursive half is fixed under the flag.** When a carrier-sum
+local is not fresh because its node holds a container someone else owns, it
+is now freed node-only. That happens when the local's own `let` built the
+node with a constructor and the rest of the scope only lends the local. The
+scope exit then frees the node alone, `(tur-owned-node-release d)`, and the
+containers stay with their owners (`ov_csum_node_only_drop`,
+`src/compiler/elab_owned.c`). This covers `sum-with-container-arm-byvalue`
+run with the flag on, a node built over a parameter's Vec, one Vec in two
+nodes, and a `match` on the node. A sum that holds a closure or a node of
+its own type is not covered.
+
+**Also fixed: a fresh node read by a later binding of its `let`.** `(let [d
+(Drag (vec-of 1 2) n) r (weight d)] r)` leaked the node and its Vec (80 B
+per call). Passing a sum by value to a call that only reads it counts as a
+move, so the scope gave up on any optional container or carrier sum moved
+in a later binding's init. It now runs the same walk as for a move in the
+body, which tells a lend from a move. A node handed to a function that
+keeps it is still left alone.
+
+Fixture `owned-csum-node-over-borrowed-container` (leak-checked, flag on;
+the interpreter prints the same lines; 4048 B in 162 allocations before).
+
+Still open, flag on:
+
+- **The recursive case.** `sum-with-container-arm-recursive-byvalue` still
+  leaks its spine: 14,328 B in 597 allocations. `mk` builds every node over
+  the caller's Vec, so the list is not fresh, and the deep-sum walk
+  (`tur-owned-sum-walk`) frees containers along with nodes. A fix needs a
+  spine-only walk table, plus a fact for a function that returns fresh
+  nodes over borrowed containers.
+- **The shared Vec itself.** In `(g v n)`, where `g` builds a node over its
+  parameter `v`, the caller does not free `v`, because `g` may keep it.
+
