@@ -34,6 +34,12 @@ sentence above does not cover them. If you touch this file, check
 `ls docs/reported/` against it -- an index that silently omits a quarter of the
 directory is worse for triage than no index.
 
+## Found freeing a `^mut` container-sum local (filed 2026-12-16)
+
+| Report | Severity | One line |
+| --- | --- | --- |
+| ~~[owned-pass-stale-current-function](../archive/owned-pass-stale-current-function.md)~~ | low (leak, flag only; could also free a value still in use) | **RESOLVED 2026-12-16** (archived): the owned pass decided whether a call was a self call by comparing it with the last function it had checked, so a `^mut` local whose tail call went to the function defined just before was refused and leaked. Every entry point the elaborator calls while it elaborates a body now sets the current function first (`OV_ENTER`). Pinned by `owned-mut-local-tail-call-after-callee` |
+
 ## Found fixing sum-local-of-closure-struct-leaks (filed 2026-12-14)
 
 | Report | Severity | One line |

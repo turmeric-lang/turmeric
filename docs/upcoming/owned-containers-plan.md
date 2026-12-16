@@ -4238,11 +4238,17 @@ R1's own rule; any other local moved in (using it again is
        Fixed with it: `ov_mut_optc_local` and `ov_mut_dsum_local` ran their
        tail-use test before setting the current function, so a tail call of
        whichever function was checked last read as a self call (a back
-       edge), and the local was declined. Fixtures
-       `owned-mut-container-sum-local-set` (leak-checked; 9536 B in 342
-       allocations before) and `owned-mut-container-sum-local-kept` (values:
-       a view across a `set!`, a value built from the old one, a copy, a
-       global, a stored binder, an early `return`).
+       edge), and the local was declined. Every other entry point the
+       elaborator calls while it elaborates a body now sets it first too
+       (`OV_ENTER`, 24 of them;
+       [owned-pass-stale-current-function](../archive/owned-pass-stale-current-function.md)).
+       Fixtures `owned-mut-container-sum-local-set` (leak-checked; 9536 B
+       in 342 allocations before), `owned-mut-container-sum-local-kept`
+       (values: a view across a `set!`, a value built from the old one, a
+       copy, a global, a stored binder, an early `return`) and
+       `owned-mut-local-tail-call-after-callee` (leak-checked: each local's
+       reader defined right before the function; 2296 B in 82 allocations
+       before).
      - **A container of `(Result C E)`, and a sum local of containers and
        closures** (2026-12-06). A `(Vec (Result (Vec int) cstr))` (or a
        MutableMap or Map of one) leaked every element's Vec: a by-value sum

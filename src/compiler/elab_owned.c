@@ -1436,6 +1436,12 @@ static int ov_part_alias_walk(OvWalk *w, const Expr *init, const Binding *lb,
                               const LetBinding *rest, uint32_t n_rest, const Expr *body,
                               bool rename);
 static const Symbol *g_ov_cur_fn;
+/* An entry point the elaborator calls while it elaborates a function body
+ * runs walks that tell a self call (a back edge, a fact still being
+ * inferred) from another call by this name: set it to the function being
+ * elaborated first, never leave it to whichever function the last check
+ * ran in (owned-pass-stale-current-function). */
+#define OV_ENTER(e) (g_ov_cur_fn = (e)->current_fn_name)
 /* The parameters of the function elab_owned_check_reads is checking (P7:
  * a call through one of them, ov_arg_lends_fn); none elsewhere. */
 static Binding *const *g_ov_cur_params;
@@ -8159,6 +8165,7 @@ static bool ov_moved_all(const Binding *v) {
 
 Binding *elab_owned_taken_binder_read(Elab *e, const Form *recv, const char *field,
                                       uint32_t len) {
+    OV_ENTER(e);
     if (!g_opt_owned_containers || !recv || recv->tag != F_SYM || !field) return NULL;
     Binding *b = scope_lookup(e->scope, recv->as.sym);
     if (!b || !b->owned_binder_taken || !b->is_moved) return NULL;
@@ -8920,6 +8927,7 @@ static Binding *const *g_ov_body_params;
 static uint32_t g_ov_body_np;
 void elab_owned_body_params(Elab *e, const Symbol *fn_name, Binding *const *params,
                             uint32_t n_params) {
+    OV_ENTER(e);
     g_ov_body_fn = fn_name;
     g_ov_body_params = params;
     g_ov_body_np = params ? n_params : 0;
@@ -9090,6 +9098,7 @@ static void ov_own_arg_leftovers(Elab *e, Expr *call, uint32_t i) {
 }
 
 bool elab_owned_check_own_args(Elab *e, Expr *call_expr, const Binding *fb) {
+    OV_ENTER(e);
     if (!g_opt_owned_containers || !fb || !call_expr) return true;
     const Expr *x = ov_peel(call_expr);
     if (!x || x->kind != EX_CALL) return true;
@@ -13046,6 +13055,7 @@ static void ov_param_handoff_body(Elab *e, Binding *const *params, uint32_t n_pa
                                   Expr **bodyp);
 void elab_owned_param_handoff(Elab *e, Binding *const *params, uint32_t n_params,
                               Expr **bodyp) {
+    OV_ENTER(e);
     if (!g_opt_owned_containers || g_interpret_mode || !e || !bodyp || !*bodyp) return;
     if ((*bodyp)->kind == EX_INLINE_C) return;
     /* (a self call is a call of this function: ov_has_backedge) */
@@ -14140,6 +14150,7 @@ static Expr *ov_scope_drops(Elab *e, LetBinding *binds, uint32_t n_binds,
 Expr *elab_owned_container_scope_drops(Elab *e, LetBinding *binds, uint32_t n_binds,
                                        const bool *moved_during_init, Expr *body,
                                        Span span) {
+    OV_ENTER(e);
     if (!g_opt_owned_containers || !body || n_binds == 0) return body;
     /* (A drop built below elaborates `let`s of its own.) */
     const LetBinding *slb = g_ov_scope_lb, *sll = g_ov_later_lb;
@@ -15458,6 +15469,7 @@ static Expr *ov_scope_drops(Elab *e, LetBinding *binds, uint32_t n_binds,
  * it (ov_rebuild_leftovers).  The body as it should be stored. */
 static void ov_free_discarded(Elab *e, Expr *x, int d);
 Expr *elab_owned_fn_value_leftovers(Elab *e, const Binding *fn, Expr *body) {
+    OV_ENTER(e);
     if (!g_opt_owned_containers || g_interpret_mode || !e || !body) return body;
     g_ov_self_fn = fn;
     ov_leaf_leftovers(e, &body, 0, body->span);
@@ -20577,6 +20589,7 @@ void elab_owned_note_global_def(Elab *e, Binding *b, const Expr *init,
 /* `(G args...)` through a place: the call, counted (see above).  NULL when
  * `call` is not one, or must stay as written. */
 Form *elab_owned_place_rewrite_call(Elab *e, Form *call) {
+    OV_ENTER(e);
     if (!g_opt_owned_containers || g_interpret_mode || !call || call->tag != F_LIST ||
         call->as.list.len == 0 || call == g_ov_place_skip)
         return NULL;
@@ -20702,6 +20715,7 @@ Form *elab_owned_unwrap_or_rewrite(Elab *e, Form *call, const Form *letvec) {
                                            letvec ? letvec->as.list.len : 0);
 }
 Form *elab_owned_unwrap_or_rewrite_at(Elab *e, Form *call, const Form *letvec, uint32_t lim) {
+    OV_ENTER(e);
     /* (on every engine: R1 asks the same freshness of the value there) */
     if (!g_opt_owned_containers || !call || call->tag != F_LIST ||
         call->as.list.len != 3)
@@ -20774,6 +20788,7 @@ const Form *elab_owned_place_skip_set(const Form *f) {
 
 /* `(set! G v)` on a place: store, then hand the old value to the place. */
 Form *elab_owned_place_rewrite_set(Elab *e, const Form *call, const Binding *b) {
+    OV_ENTER(e);
     if (!g_opt_owned_containers || g_interpret_mode || !b || !b->owned_place_id ||
         call->as.list.len != 3)
         return NULL;
@@ -29050,6 +29065,7 @@ static bool ov_struct_place_sum_field(const Binding *g, uint32_t fi) {
  * The value is bound first, so a `set!` of G it runs frees the box before
  * the old word is read.  What it may be is elab_owned_check_field_value's. */
 Form *elab_owned_field_set_rewrite(Elab *e, const Form *call, const Form *target) {
+    OV_ENTER(e);
     if (!g_opt_owned_containers || g_interpret_mode || !call || call->tag != F_LIST ||
         call->as.list.len != 3 || !target || target->tag != F_LIST || target->as.list.len != 2)
         return NULL;
@@ -29989,6 +30005,7 @@ static void ov_add_place_id(int64_t *ids, uint32_t *n, uint32_t cap, const Bindi
 /* P7: a `match` on an optional container place binds its container in an
  * arm, so it is counted while it runs: a `set!` under it parks the free. */
 Form *elab_owned_place_rewrite_match(Elab *e, Form *m) {
+    OV_ENTER(e);
     if (!g_opt_owned_containers || g_interpret_mode || !m || m->tag != F_LIST ||
         m->as.list.len < 3 || m == g_ov_place_skip)
         return NULL;
@@ -30106,6 +30123,7 @@ static Form *ov_container_place_rewrite_call(Elab *e, Form *call) {
  * P7 N: any `let` that binds an inner container read out of a place is
  * counted too (R2 keeps the local in the `let`). */
 Form *elab_owned_place_rewrite_let(Elab *e, Form *let_form) {
+    OV_ENTER(e);
     if (!g_opt_owned_containers || g_interpret_mode || !let_form ||
         let_form->tag != F_LIST || let_form->as.list.len < 3 || let_form == g_ov_place_skip)
         return NULL;
@@ -31209,6 +31227,7 @@ static uint32_t ov_fresh_struct_fields(const Expr *x, uint32_t *out, uint32_t ro
  * (each arm's binder is the handle, as for a local's match).  The match as
  * it should be stored. */
 Expr *elab_owned_hoist_fresh_scrutinee(Elab *e, Expr *m) {
+    OV_ENTER(e);
     if (!g_opt_owned_containers || !m || m->kind != EX_MATCH) return m;
     Expr *sc = m->as.match_.scrutinee;
     const Expr *ps = ov_peel(sc);
@@ -31286,6 +31305,7 @@ static bool ov_cstemp_plain_kind(TypeKind k) {
     }
 }
 Expr *elab_bind_closure_sum_struct_temp(Elab *e, Expr *gf) {
+    OV_ENTER(e);
     if (!gf || gf->kind != EX_GET_FIELD || g_interpret_mode) return gf;
     Expr *s = gf->as.get_field_.struct_expr;
     const Expr *ps = s;
@@ -31439,6 +31459,7 @@ bool elab_rc_field_of_owned_temp(const Expr *gf) {
  * fields are plain values, and a read of one of those: a read of the rc
  * field itself is left alone. */
 Expr *elab_bind_rc_struct_temp(Elab *e, Expr *gf) {
+    OV_ENTER(e);
     if (!gf || gf->kind != EX_GET_FIELD) return gf;
     Expr *s = gf->as.get_field_.struct_expr;
     const Expr *ps = s;
@@ -31562,6 +31583,7 @@ Expr *elab_bind_rc_struct_temp(Elab *e, Expr *gf) {
  * temp does (elab_fnfield_own_arg_temp): the end-of-program walk frees them
  * when the init built them fresh.  Compiled only, as there. */
 Expr *elab_bind_fnfield_struct_temp(Elab *e, Expr *gf) {
+    OV_ENTER(e);
     if (g_interpret_mode || !gf || gf->kind != EX_GET_FIELD) return gf;
     if (!ov_cstemp_plain_kind(gf->type.kind)) return gf;
     Expr *s = gf->as.get_field_.struct_expr;
@@ -31722,6 +31744,7 @@ bool elab_type_is_mixed_csum(const Type *t) {
 }
 
 Expr *elab_hoist_closure_sum_scrutinee(Elab *e, Expr *m) {
+    OV_ENTER(e);
     if (!m || m->kind != EX_MATCH || g_interpret_mode) return m;
     Expr *sc = m->as.match_.scrutinee;
     Expr *ps = sc;
@@ -31784,6 +31807,7 @@ Expr *elab_hoist_closure_sum_scrutinee(Elab *e, Expr *m) {
  * part, the leaf a container or a part holding them.  The call as it should
  * be stored. */
 Expr *elab_owned_inline_chain_getter(Elab *e, Expr *x) {
+    OV_ENTER(e);
     if (!g_opt_owned_containers || !x || x->kind != EX_CALL || x->as.call_.fn_expr ||
         x->as.call_.ctor || x->as.call_.n_args != 1 || !call_dispatch_is_static(x) ||
         !x->as.call_.args[0])
@@ -31889,6 +31913,7 @@ static void ov_fsrc_parts_rehome(const Expr *from, const Expr *to) {
  * inline parts of them only (ov_cstruct_part_fields): no closure, optional or
  * sum, whose field reads are other rules'.  The read as it should be stored. */
 Expr *elab_owned_hoist_fresh_field_src(Elab *e, Expr *x) {
+    OV_ENTER(e);
     /* (the interpreter too: its scope adds no drops, but the value it hands
      * out is as fresh there, so R1 answers the same on every engine) */
     if (!g_opt_owned_containers || !x) return x;
@@ -32200,6 +32225,7 @@ static void ov_free_discarded(Elab *e, Expr *x, int d) {
  * only, and only after arguments that are names or literals, so nothing is
  * evaluated out of order. */
 bool elab_owned_view_arg_hoist(Elab *e, Expr *init, LetBinding *out) {
+    OV_ENTER(e);
     if (!g_opt_owned_containers || g_interpret_mode || !init || !out) return false;
     Expr *call = (Expr *)ov_peel_fn_arg(init);
     if (!call || call->kind != EX_CALL || call->as.call_.fn_expr || call->as.call_.ctor ||
@@ -32250,6 +32276,7 @@ bool elab_owned_view_arg_hoist(Elab *e, Expr *init, LetBinding *out) {
  * arguments that are names or literals, so nothing is evaluated out of
  * order. */
 bool elab_owned_returns_arg_hoist(Elab *e, Expr *init, LetBinding *out) {
+    OV_ENTER(e);
     if (!g_opt_owned_containers || g_interpret_mode || !init || !out) return false;
     if (!ov_is_container(&init->type) && !ov_optc_inner(&init->type, NULL)) return false;
     /* A call that is fresh itself -- the callee hands back a parameter or a
@@ -32708,6 +32735,7 @@ static Expr *ov_wrap_guard_drop(Elab *e, Binding *ab, Binding *rb, Span sp) {
  * when the callee may keep them, or the value is not fresh. */
 Expr *elab_owned_csarg_drop(Elab *e, const Binding *fb, uint32_t i, Binding *tb,
                             const Expr *init, Span sp) {
+    OV_ENTER(e);
     if (!g_opt_owned_containers || g_interpret_mode || !fb || !tb || !tb->name || i >= 32 ||
         !ov_csum_local_type(&tb->type) || !ov_csum_fresh(ov_peel(init), 0) ||
         !ov_callee_lends_arg(fb, i, &tb->type))
@@ -32726,6 +32754,7 @@ Expr *elab_owned_csarg_drop(Elab *e, const Binding *fb, uint32_t i, Binding *tb,
 }
 
 Expr *elab_owned_hoist_fresh_args(Elab *e, Expr *call) {
+    OV_ENTER(e);
     if (!g_opt_owned_containers || g_interpret_mode || !call || call->kind != EX_CALL ||
         call->as.call_.fn_expr || call->as.call_.ctor || !call_dispatch_is_static(call))
         return call;
@@ -33342,6 +33371,8 @@ static void ov_tco_walk(OvTcoScan *s, Expr **slot, bool tail) {
  * and every return frees the last (tco_owned_params, emit_fns.c). */
 void elab_owned_stamp_self_tail_drops(Elab *e, Binding *b, Binding *const *params,
                                       uint32_t n_params, Expr *body) {
+    /* (called once the body is done, current_fn_name already cleared: b) */
+    g_ov_cur_fn = b && b->name ? b->name : e->current_fn_name;
     if (!b) return;
     b->owned_tco_mask = 0;
     b->owned_tco_drops = NULL;
