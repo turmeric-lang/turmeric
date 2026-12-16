@@ -50,8 +50,11 @@
  * sig carries layout only.
  *
  * In a non-JIT build no provider is ever installed and every consumer keeps
- * today's behavior (per-export __ffi shims, the extern-c nil stub, a clean "requires a JIT-enabled build" diagnostic for
- * call-ptr).  The provider interface is deliberately the swap point if
+ * its fallback (per-export __ffi shims, an extern-c call that fails naming
+ * the missing provider, a clean "requires a JIT-enabled build" diagnostic for
+ * call-ptr).  An embedder that links libtur_mir installs it itself, through
+ * tur_jit_ffi_install (also declared in jit_engine.h, which the release
+ * archive ships).  The provider interface is deliberately the swap point if
  * Windows/WASM ever need a non-MIR thunk source (dyncall / libffi). */
 #ifndef TUR_TURI_JIT_FFI_H
 #define TUR_TURI_JIT_FFI_H

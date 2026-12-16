@@ -5,9 +5,11 @@
 #    define NOMINMAX 1
 #  endif
 #endif
+#if !defined(__MIRC__)
 #pragma GCC diagnostic ignored "-Wunused-function"
 #pragma GCC diagnostic ignored "-Wunused-variable"
 #pragma GCC diagnostic ignored "-Wunused-but-set-variable"
+#endif
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 #  define TUR_THREAD_LOCAL _Thread_local
 #else

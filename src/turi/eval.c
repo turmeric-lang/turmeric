@@ -1293,9 +1293,11 @@ fail:
 }
 
 /* jit-ffi-c2mir-plan F2: give an extern-c declaration a real
- * implementation.  Precedence: the known-override table above; then, in a
- * JIT build, a thunk-backed native calling the dlsym-resolved symbol for
- * real; else today's nil stub.  The thunk upgrade is a correctness fix for
+ * implementation.  Precedence: the known-override table above; then, with
+ * an FFI provider installed, a thunk-backed native calling the
+ * dlsym-resolved symbol for real; with none, a native whose call fails
+ * naming the missing provider; else (a variadic or unclassifiable
+ * signature) the nil stub.  The thunk upgrade is a correctness fix for
  * --interpret -- the 7-entry table used to be the whole story and
  * everything else silently returned nil. */
 static void register_extern_c_binding(TuriEnv *env, const ExternC *ec,
@@ -1351,6 +1353,21 @@ static void register_extern_c_binding(TuriEnv *env, const ExternC *ec,
                 "(compiled, this is a link error)");
             return;
         }
+    }
+
+    /* No provider: a build without the JIT, or an embedder that linked
+     * libtur_mir but never called tur_jit_ffi_install().  This used to be
+     * the nil stub too, so every C call quietly answered nil and the host
+     * saw no diagnostic at all
+     * (docs/archive/libturi-ffi-provider-not-exposed-to-embedders.md).
+     * The declaration stays legal; the call names the fix. */
+    if (!jp) {
+        register_extern_c_unavailable(env, fname, c_name,
+            "the interpreter cannot call C in this process -- no FFI provider "
+            "is installed (an embedder calls tur_jit_ffi_install(), declared in "
+            "jit_engine.h, and links libtur_mir; a build without the JIT has "
+            "none)");
+        return;
     }
 
     turi_env_register_native(env, fname, native_nil_stub, NULL);

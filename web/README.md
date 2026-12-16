@@ -88,7 +88,8 @@ python3 tools/ci/web-bundle-size.py      # from the repo root: raw / gzip / brot
 cd web && WEB_PERF=1 npx playwright test --project=desktop tests/web-perf.spec.js
 ```
 
-The spec serves `dist/client` itself on a free port and times cold loads to
+The spec serves the production build (`.cloudflare/output/v1/workers/default/assets`)
+itself on a free port and times cold loads to
 "Ready", the first evaluation, a repeat visit and LSP keystroke latency, from
 the boot marks the page publishes as `window._turiBoot` (the eval worker's
 stage times and `turi_wasm_init`'s phase table, `_turi_wasm_boot_timings`).
@@ -119,7 +120,7 @@ These are the same jobs a release cut runs.
 
 `/ci` (`ci/index.html`, `ci-metrics.js`) reads `/api/ci/*`, which `worker.js`
 hands to `ci-api.js`. That module keeps a Cloudflare D1 database, `ci-metrics`
-(binding `CI_DB` in `wrangler.jsonc`, schema in `migrations/`), and CI writes
+(binding `CI_DB` in `cloudflare.config.ts`, schema in `migrations/`), and CI writes
 each push's rows into it through `POST /api/ci/report` with
 `tools/ci/report-metrics.py`. `ci-aggregate.js` holds the data rules (env
 order, series names, daily medians, the test-count carry-forward) that the
@@ -130,10 +131,10 @@ Every read except `/api/ci/meta` carries the newest ingest id (`?v=`). Those
 responses are immutable, and a stale `v` is redirected to the current one.
 
 Locally, `npm run dev` runs the Worker against a local D1 under
-`.wrangler/state`. To see the page with data:
+`.cloudflare/state`. To see the page with data:
 
 ```bash
-npx wrangler d1 migrations apply ci-metrics --local
+npm run migrate-ci-db -- --local
 echo 'CI_METRICS_TOKEN=dev' > .dev.vars      # the report endpoint's token
 npx vite --port 3100 --strictPort           # any port but 3000
 # From the repo root, with a checkout of the retired ci-metrics branch (no
@@ -143,16 +144,16 @@ CI_METRICS_TOKEN=dev CI_METRICS_URL=http://localhost:3100/api/ci/report \
 ```
 
 The Playwright run does not touch that database: `tests/ci-d1-setup.mjs` gives
-its server a fresh one under `.wrangler/ci-test-state-<port>` and a test token
+its server a fresh one under `.cloudflare/ci-test-state-<port>` and a test token
 (see `playwright.config.js`).
 
 In production, a schema change is a new file in `migrations/`, applied with
-`tur run migrate-ci-db` (`npx wrangler d1 migrations apply ci-metrics
---remote`, run from `web/`) **before** deploying code that needs it. To see
-what is pending without applying it, run
-`npx wrangler d1 migrations list ci-metrics --remote` from `web/`. The report token is a Worker secret
-(`wrangler secret put CI_METRICS_TOKEN`) and a repository secret of the same
-name.
+`tur run migrate-ci-db` (`npm run migrate-ci-db`, run from `web/`) **before**
+deploying code that needs it. To see what is pending without applying it, run
+`npx cf d1 migrations list b25ff4cf-0e0c-4233-b79a-b15147fa4a6e` from `web/`
+(`cf` takes the database ID, which `ci-db.js` holds, not its name). The report
+token is a Worker secret (`npx cf workers secrets update`) and a repository
+secret of the same name.
 
 ## Project Structure
 
@@ -221,7 +222,7 @@ session's definitions are lost (`stopEvalWorker` in `session.js`).
 
 Every response the site serves carries the policy in `csp.js`. It is applied in
 three places from that one definition: the dev and preview servers
-(`vite.config.js`), the built `dist/client/_headers` (stamped at build time;
+(`vite.config.js`), the built `_headers` (stamped at build time;
 `public/_headers` deliberately does not carry it), and every response
 `worker.js` produces itself.
 

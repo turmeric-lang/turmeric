@@ -1269,6 +1269,24 @@ set_target_properties(tur_stdlib_natives_embed PROPERTIES
 )
 
 # ---------------------------------------------------------------------------
+# libturi-preload-natives-are-untyped: built-in natives typed in an embed env
+# ---------------------------------------------------------------------------
+add_executable(tur_native_sigs_embed ${CMAKE_SOURCE_DIR}/tests/turi/native-sigs-embed.c)
+target_include_directories(tur_native_sigs_embed PRIVATE ${TUR_INCLUDE_DIRS})
+target_link_libraries(tur_native_sigs_embed PRIVATE libturi)
+target_compile_options(tur_native_sigs_embed PRIVATE
+    -Wall -Wextra -Wno-unused-parameter ${TUR_CSTD} -pthread
+    $<$<CONFIG:Debug>:   -Og -g ${TUR_ASAN_FLAGS} -DTUR_DEBUG=1>
+    $<$<CONFIG:Release>: -O2 -DNDEBUG>
+)
+target_link_options(tur_native_sigs_embed PRIVATE -pthread
+    $<$<CONFIG:Debug>:   ${TUR_ASAN_FLAGS}>
+)
+set_target_properties(tur_native_sigs_embed PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
+)
+
+# ---------------------------------------------------------------------------
 # turi-env-owned-value-arena-pool-plan: env-teardown leak harness
 # ---------------------------------------------------------------------------
 add_executable(tur_env_teardown ${CMAKE_SOURCE_DIR}/tests/turi/env-teardown.c)
@@ -2394,6 +2412,11 @@ if(TUR_WASM)
                 # CI caches it by raylib ref).  Empty: the target builds one.
                 set(TUR_ARCADE_RAYLIB_LIB "" CACHE FILEPATH
                     "prebuilt web libraylib.a for tur_wasm_arcade (empty: build it)")
+                # A Manifold checkout (the manifold spice pins v3.5.5): when
+                # set, the module links Manifold's web build and packages the
+                # manifold and manifold-raylib spices (build-manifold.sh).
+                set(TUR_ARCADE_MANIFOLD_SRC "" CACHE PATH
+                    "Manifold checkout for tur_wasm_arcade (empty: no manifold)")
                 if(NOT EXISTS "${TUR_ARCADE_RAYLIB_SRC}/src/raylib.h")
                     message(FATAL_ERROR "TUR_WASM_ARCADE: TUR_ARCADE_RAYLIB_SRC='${TUR_ARCADE_RAYLIB_SRC}' "
                                         "is not a raylib checkout (no src/raylib.h)")
@@ -2407,6 +2430,7 @@ if(TUR_WASM)
                             RAYLIB_SRC=${TUR_ARCADE_RAYLIB_SRC}
                             TUR_SPICES=${TUR_ARCADE_SPICES}
                             RAYLIB_LIB=${TUR_ARCADE_RAYLIB_LIB}
+                            MANIFOLD_SRC=${TUR_ARCADE_MANIFOLD_SRC}
                             TUR_WASM_BUILD_DIR=${CMAKE_BINARY_DIR}
                             TUR_MIR_SOURCE_DIR=${TUR_MIR_SOURCE_DIR}
                             bash ${CMAKE_SOURCE_DIR}/tools/wasm-jit/arcade/build.sh

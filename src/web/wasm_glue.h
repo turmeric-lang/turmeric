@@ -4,7 +4,7 @@
 #include <stddef.h>   /* size_t */
 
 /* Version string for the WASM module */
-#define TURMERIC_VERSION "0.73.0"
+#define TURMERIC_VERSION "0.73.1"
 
 #ifdef __cplusplus
 extern "C" {

@@ -24,9 +24,10 @@ than mangled into a string.
 With --native, nothing is packed: it prints what the module has to link for
 the named spices, from each one's `:build-opts` -- a line
 `src NAME SOURCE INCLUDE_DIR...` per `:c-sources` file (raylib's
-rl_web_loop.c, raygui's raygui_impl.c), and a line `hdr NAME HEADER` per `.h`
-directly in a `:c-includes` dir, for /sysinclude (raygui.h).  Paths are
-absolute.  A spice's C is code the page cannot add after start-up, so it is
+rl_web_loop.c, raygui's raygui_impl.c), and a line `hdr NAME HEADER REL` per
+`.h` under a `:c-includes` dir, for /sysinclude/REL: REL is its path below
+that dir (raygui.h; manifold's manifold/turmanifold.h, which its inline C
+includes by that path).  HEADER is absolute.  A spice's C is code the page cannot add after start-up, so it is
 linked into the module; its Turmeric sources stay packages.
 """
 import json
@@ -77,8 +78,9 @@ def string_list(text, key):
 
 
 def native_inputs(root, name):
-    """(sources, headers) of the spice's :build-opts, as absolute paths:
-    sources is [(source, [include dirs])]."""
+    """(sources, headers) of the spice's :build-opts: sources is
+    [(source, [include dirs])] and headers [(header, path below its dir)],
+    with absolute paths."""
     d = os.path.join(root, 'spices', name)
     manifest = os.path.join(d, 'build.tur')
     if not os.path.isfile(manifest):
@@ -95,7 +97,11 @@ def native_inputs(root, name):
     for i in incs:
         if not os.path.isdir(i):
             sys.exit('pack-spices: %s: no include dir %s' % (name, i))
-        hdrs += [os.path.join(i, f) for f in sorted(os.listdir(i)) if f.endswith('.h')]
+        for dirpath, _, names in sorted(os.walk(i)):
+            for f in sorted(names):
+                if f.endswith('.h'):
+                    p = os.path.join(dirpath, f)
+                    hdrs.append((p, os.path.relpath(p, i).replace(os.sep, '/')))
     return srcs, hdrs
 
 
@@ -104,8 +110,8 @@ def main_native(root, names):
         srcs, hdrs = native_inputs(root, n)
         for src, incs in srcs:
             print(' '.join(['src', n, src] + incs))
-        for h in hdrs:
-            print('hdr %s %s' % (n, h))
+        for h, rel in hdrs:
+            print('hdr %s %s %s' % (n, h, rel))
 
 
 def read_spice(root, name):

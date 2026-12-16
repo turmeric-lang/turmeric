@@ -2,6 +2,71 @@
 
 All notable changes to Turmeric are documented here.
 
+## [0.73.1] -- 2026-12-16
+
+### Added
+
+- **Owned containers, behind `--enable=owned-containers`.** A fresh `Vec`,
+  `MutableMap`, `Map` or `Set` local that stays in its `let` is freed at scope
+  exit, closure and container elements with it; a `^mut` global holding one is a
+  place whose `set!` frees what it replaces; `^own` marks a consuming parameter
+  and a read out of a container borrows. Violations are TUR-E0719 / TUR-E0720;
+  what the analysis cannot prove leaks rather than refusing.
+- **Spice FFI: existentials, `(Vec T)` and callbacks cross.** A notebook cell
+  can call a compiled spice's typed API: an existential or a `(Vec T)` of words,
+  floats, cstrs, records or functions crosses in both directions, and a cell's
+  `defn` can be handed to a spice's `^fat` or plain `(fn ...)` callback
+  parameter.
+
+### Changed
+
+- **Stricter linear and `^borrow` checking.** Consuming a `^borrow` parameter
+  inside its own function is TUR-E0109; a `^linear` value consumed in an `if`
+  without an else, a `while` condition or body, or one `match` arm is TUR-E0104;
+  a discarded `^linear` call result is TUR-E0100; a container holding a linear
+  value is linear, and a linear argument to a parameter that reaches no field is
+  TUR-E0110.
+- **`tur fmt` keeps the source spelling of float literals.** `60.0` no longer
+  re-renders as `6e+01`; an author's spelling survives when it reads back to the
+  same value.
+- **HAMT and stdlib callbacks are typed `(c-fn ...)`.** `hamt/map`,
+  `hamt/filter`, `hamt/reduce`, `hamt/merge-with`, `once-call`, `fiber-new`,
+  `register-test`, `timer-set` and `scheduler-timeout` refuse a wrong-arity
+  function or a capturing closure at compile time instead of calling it as the
+  wrong C signature.
+
+### Fixed
+
+- **wasm32 wrong answers.** `list-tail` read a `Cons` cell's padding as its
+  tail, HAMT keys and values lost their top half, `vec-eq?` compared the wrong
+  lengths, and a TVar float read back as 0 -- on the browser JIT and `tur build
+  --target wasm` alike.
+- **Browser JIT: deeper recursion, honest overflows.** Wasm exception handling
+  replaces the JS setjmp wrappers (recursion depth roughly triples in Chromium's
+  worker), and overflowing the 16 MiB linear stack aborts as "stack overflow"
+  instead of corrupting memory below it.
+- **Ownership and leak fixes across the compiler.** Drop locals, `ref`/`rc`
+  fields, closures held in structs, factory results and multi-spawned bodies are
+  released exactly once on every path; early `return`s, caught panics and
+  `defer`s run a scope's exit drops in the compiled order, and a `^mut` captured
+  by a lambda reads the current value on every engine.
+- **`tur build` links more of what a spice needs.** Imported stdlib defmodules
+  compile into a library; a `:cmake-deps` C++ dependency links its C++ runtime,
+  generator-expression and INTERFACE targets resolve; and a `perform` in one
+  separately compiled module reaches a `handle` in another.
+- **turi fixes.** A panic raised in a deferred body is no longer swallowed; each
+  resume of a `^multishot` continuation gets its own `^mut` cells and frames; a
+  contract check costs what an `if` does; `(match (catch-unwind ...) ...)` finds
+  its arms; and a MutableMap slot keeps an `any` value's tag.
+- **`tur jit` and the compiled REPL.** A spice whose inline C includes a
+  `:c-includes` header no longer falls back to cc; the JIT preamble prints no
+  c2mir warnings of its own; and a loaded file's top-level effects run once per
+  session, not again every turn.
+- **Older baselines build and run.** The Linux archives are built on Ubuntu
+  22.04 and start on every current LTS; `tur` loads libedit when the REPL starts
+  instead of requiring it at load time; a `defn` named `far` or `near` compiles
+  on Windows; and the staged headers compile as C++.
+
 ## [0.73.0] -- 2026-10-30
 
 ### Changed

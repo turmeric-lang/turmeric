@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/turmeric-lang/turmeric/actions/workflows/ci.yml/badge.svg)](https://github.com/turmeric-lang/turmeric/actions/workflows/ci.yml)
 
-**Latest release:** `v0.73.0` -- SIMD vector types graduate: `(load "stdlib/simd.tur")` now works without `--enable=simd`.
+**Latest release:** `v0.73.1` -- Owned containers experiment lands behind `--enable=owned-containers`, alongside wasm32 correctness fixes and much stricter linear-value checking.
 
 ## What
 

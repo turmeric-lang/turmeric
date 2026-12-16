@@ -85,7 +85,9 @@
  *   TUR_GC_THRESHOLD=B   bytes allocated between collections (floor; default
  *                        8 MiB, raised to the live size after each one). */
 
+#if !defined(__MIRC__)   /* c2mir warns "unknown pragma" on it */
 #pragma GCC diagnostic ignored "-Wunused-function"
+#endif
 #include <stddef.h>
 #include <stdint.h>
 #include <stdbool.h>

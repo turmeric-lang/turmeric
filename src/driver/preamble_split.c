@@ -909,7 +909,8 @@ bool jit_try_split_preamble(Buf *csrc, Buf *out) {
         p = eol + 1;
     }
     buf_write(out, after, csrc->len - (size_t)(after - csrc->data));
-    /* TUR_JIT_DUMP_C=<path>: the exact text handed to c2mir.  A c2mir
+    /* TUR_JIT_DUMP_C=<path>: the text handed to the engine, which writes it
+     * again with its JIT_PRELUDE in front -- the exact text c2mir reads.  A c2mir
      * diagnostic names <tur-jit>:LINE:COL, and until this existed there was no
      * way to see what was on that line: the source exists only in memory, it is
      * not `tur emit-c` output (the preamble has been swapped for the decls

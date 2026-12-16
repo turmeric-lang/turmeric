@@ -571,3 +571,7 @@ void tur_native_sig_register(const char *name, TurNativeRetType ret);
 bool tur_native_sig_lookup(const char *name, TurNativeRetType *ret);
 /* Drop every registered signature (mirrors turi_clear_default_natives). */
 void tur_native_sig_clear(void);
+/* Bumped by every tur_native_sig_clear, starting at 1: lets a one-time
+ * installer (the built-in natives' table, turi_native_sigs_install_builtins)
+ * tell that the registry it filled has since been emptied. */
+uint64_t tur_native_sig_generation(void);
