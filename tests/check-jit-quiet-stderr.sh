@@ -80,10 +80,14 @@ if TUR_JIT_DUMP_C="$TMP/dump.c" run user-empty.tur 3; then
         echo "FAIL $NAME (user-empty.tur): the inline C's empty struct is not reported:"
         sed 's/^/    | /' "$TMP/err" | head -5
         fail=1
-    elif ! sed -n "${line}p" "$TMP/dump.c" | grep -qF 'struct UserEmpty { }'; then
-        echo "FAIL $NAME (user-empty.tur): TUR_JIT_DUMP_C line $line is not the one c2mir named:"
-        echo "    | $(sed -n "${line}p" "$TMP/dump.c")"
-        fail=1
+    else
+        named=$(sed -n "${line}p" "$TMP/dump.c")
+        case "$named" in
+            *'struct UserEmpty { }'*) ;;
+            *) echo "FAIL $NAME (user-empty.tur): TUR_JIT_DUMP_C line $line is not the one c2mir named:"
+               echo "    | $named"
+               fail=1 ;;
+        esac
     fi
 fi
 
