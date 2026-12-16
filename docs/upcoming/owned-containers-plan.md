@@ -745,6 +745,17 @@ the flag forced on (a user experiments file enabling it for every fixture):
   - Results: suite 5224/0; forced on, 5030 passed with the same 194
     failures as above; turi 4019/0; forced-on leak gate over the 319
     unwrap/option/match/hand-off fixtures, 307 passed, 0 failed.
+- **`(Some v)` handed to an unwrapping callee (2026-12-16).** `(f (Some
+  v))` over a local `v` of the caller's `let`, with `f` handing back its
+  parameter's payload or a fresh container, leaked the value on every call.
+  - The let pre-rewrite binds the argument first, `__ov_so_N (Some v)`
+    (`elab_ov_lift_some`), and a one-binding `let` valued its binding is that
+    init.
+  - Fixture `owned-unwrap-or-some-of-local`; the report's remaining items
+    are in
+    [owned-unwrap-or-fresh-default-leaks](../reported/owned-unwrap-or-fresh-default-leaks.md).
+  - Results: suite 5225/0; forced on, the same 194 failures; turi 4020/0;
+    forced-on leak gate over the same slice, 308/0.
 - **`tests/run.sh` ignores a user experiments file.** It sets
   `XDG_CONFIG_HOME` to an empty temporary directory (UC-3), so
   `XDG_CONFIG_HOME=<dir with the flag> TUR_FORCE=1 bash tests/run.sh` runs

@@ -1,0 +1,70 @@
+;; owned-unwrap-or-fresh-default-leaks (--enable=owned-containers): a
+;; function that unwraps its Option parameter with a default hands back the
+;; payload or a fresh container.  Called with `(Some v)` over a local `v` of
+;; the caller's `let`, `(hp (Some v))`, the value leaked on every call: `v`
+;; was moved into the Option and the value was neither fresh nor `v`.  The
+;; let pre-rewrite now binds that argument first, `__ov_so_N (Some v)`, an
+;; optional container local over an earlier local of its own `let`, which
+;; owns it -- and a call over such a local is already freed.
+;; Each runs in a loop inside a function, so a leak is not hidden by a
+;; reachable local of `main`.
+;; A `let` valued its one binding, `(let [v (unwrap-or o D)] v)`, is that
+;; init (hp3).
+
+(defn dflt [] : (Vec int)
+  (vec-of 1 2 3))
+
+(defn hp [o : (Option (Vec int))] : (Vec int)
+  (unwrap-or o (dflt)))
+
+(defn hp3 [o : (Option (Vec int))] : (Vec int)
+  (let [v (unwrap-or o (dflt))]
+    v))
+
+;; The value lent to the let's tail call.
+(defn some-arg [n : int] : int
+  (let [v (vec-of n 1)]
+    (vec-len (hp (Some v)))))
+
+;; The value bound by a vector name.
+(defn some-bound [n : int] : int
+  (let [v (vec-of n 1)
+        r (hp (Some v))]
+    (vec-len r)))
+
+;; Through the `some` wrapper, under an operator, and a callee whose `let`
+;; is valued its one binding.
+(defn some-deeper [n : int] : int
+  (let [v (vec-of n 1 2)]
+    (+ 1 (vec-len (hp3 (some v))))))
+
+;; `v` read again after the call.
+(defn some-read-after [n : int] : int
+  (let [v (vec-of n 1)
+        r (hp (Some v))]
+    (+ (vec-len r) (vec-len v))))
+
+;; The None path: the default.
+(defn none-arg [n : int] : int
+  (vec-len (hp (None))))
+
+(defn run-all [n : int] : int
+  (+ (some-arg n)
+     (some-bound n)
+     (some-deeper n)
+     (some-read-after n)
+     (none-arg n)))
+
+(defn main [] : int
+  (println (some-arg 4))
+  (println (some-bound 4))
+  (println (some-deeper 4))
+  (println (some-read-after 4))
+  (println (none-arg 4))
+  (let [^mut i 0
+        ^mut acc 0]
+    (while (< i 20)
+      (set! acc (+ acc (run-all i)))
+      (set! i (+ i 1)))
+    (println acc))
+  0)

@@ -72,6 +72,39 @@ Still leaking:
 - `o` read again after the call (its payload handed on), `o` unwrapped twice,
   or `o` a `^mut` local.
 
+## Status (2026-12-16): the let and `(Some v)` items closed
+
+These are freed now, under the flag:
+
+- The first item above: `(let [o (maybe n)] (vec-len (unwrap-or o
+  (dflt))))` and `(let [o (maybe n) v (unwrap-or o (vec-of k))] (vec-len
+  v))`. The fix landed with
+  [owned-match-handoff-let-bound-leaks](../archive/owned-match-handoff-let-bound-leaks.md).
+- `(f (Some v))` over a local `v` of the caller's `let`: `(let [v (vec-of
+  n)] (vec-len (f (Some v))))`, `r (f (Some v))`, through `some`, under an
+  arithmetic operator, and with `v` read again after the call. The let
+  pre-rewrite binds such an argument first, `__ov_so_N (Some v)`
+  (`elab_ov_lift_some`, `src/compiler/elab_forms.c`). That is an optional
+  container local over an earlier local of its own `let`
+  (`ov_optc_fresh_over_locals`), and a call over it was already freed.
+- A function valued `(let [v (unwrap-or o D)] v)`: a one-binding `let`
+  valued its binding is that init.
+
+Fixture `owned-unwrap-or-some-of-local` (leak-checked).
+
+Still leaking:
+
+- `(Some r)` of a value that may be `o`'s own payload, `(let [o (maybe n) r
+  (f o) p (Some r)] ..)`. `r` is dropped only where its word differs from
+  `o`'s payload, so an owner over it would double-free on the other path.
+- `o` read again after the call, `o` unwrapped twice, or `o` a `^mut`
+  local.
+- A function that binds the unwrapped value and changes it before handing it
+  back, `(let [v (unwrap-or o D)] (vec-push! v k) v)`: its value is not read
+  as the payload-or-fresh fact, so a caller frees nothing. The same
+  function written with a hand `match` leaks the same way, and it did before
+  2026-12-16.
+
 ## Cause
 
 `unwrap-or` (`stdlib/option.tur`) is generic: `(match o (Some v) v (None)
