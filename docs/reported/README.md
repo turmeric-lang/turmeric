@@ -40,6 +40,15 @@ directory is worse for triage than no index.
 | --- | --- | --- |
 | [c2mir-ignores-pragma-once](c2mir-ignores-pragma-once.md) | low (a `#pragma once` header included twice redeclares its types) | c2mir records `#pragma once` only under `#ifdef _WIN32`, so on macOS, Linux and wasm a header guarded only that way is read on every include; Manifold's `types.h` broke the arcade until `build-manifold.sh` wrapped it in an `#ifndef` guard |
 
+## Found executing the manifold spice plan (filed 2026-12-15)
+
+| Report | Severity | One line |
+| --- | --- | --- |
+| [module-imports-share-one-namespace](module-imports-share-one-namespace.md) | high (a call silently reaches another module's same-named function) | Every import binds every export by its plain name and the last import wins: `:refer [other]` still lets `twice` through, and `alias/name` resolves to whatever `name` is bound to now, so `o/twice` can call `lib/two`'s. Two modules exporting one name cannot be used together; tur-manifold prefixes its 2D twins `section-` because of it |
+| [linear-value-pushed-into-inferred-vec-is-not-checked](linear-value-pushed-into-inferred-vec-is-not-checked.md) | medium (leak, no diagnostic) | `(let [v (vec-new)] (vec-push! v (h-new 1)) ...)` with a `^linear` `H` compiles and leaks; written `v : (Vec H)` it is TUR-E0110. The phantom-slot check runs at the `let`, before the push fixes the element type |
+| [defer-of-linear-consume-counts-at-registration](defer-of-linear-consume-counts-at-registration.md) | low (expressiveness) | `(defer (h-free h))` counts as consuming `h` where it is written, so using `h` afterwards is TUR-E0101; there is no way to say "release this linear handle at scope exit" |
+| ~~[fmt-rewrites-float-literals-in-exponent-form](../archive/fmt-rewrites-float-literals-in-exponent-form.md)~~ | low (cosmetic) | **RESOLVED 2026-12-15** (archived): `tur fmt` printed `60.0` as `6e+01` (shortest round-trip `%g`); a float literal the source spelled is now printed as spelled. Pinned by `fmt-stdin-float-spelling` in `tests/run-fmt.sh` |
+
 ## Found extending a captured `^mut` container cell (filed 2026-12-12)
 
 | Report | Severity | One line |

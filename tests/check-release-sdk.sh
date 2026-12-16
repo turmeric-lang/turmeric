@@ -9,6 +9,9 @@
 #   turi-eval.tur    `(import turi/eval)`: "turi/eval.h" and its closure, -lturi
 #   scheme-eval.tur  `(import (scheme eval))`: "turi/r7rs_embed.h", -lturi
 #
+# and two C hosts: jit-host.c (the JIT engine compiles Turmeric) and
+# ffi-host.c (an embedded interpreter calls C through extern-c).
+#
 # Every release from v0.47.0 shipped an include/turi/ that could not be
 # compiled and a `tur` that never pointed at it, and nothing saw it until a
 # downstream suite ran against a tarball
@@ -124,6 +127,31 @@ case "$(uname -s)" in
             if [ "$out" != "42" ]; then
                 fail "jit-host printed '$out', want 42 ($(grep -v 'warning --' "$TMP/jit-host.err" | tail -3))"
             fi
+        fi
+
+        # An embedded interpreter calls C through extern-c once the host
+        # installs the FFI provider (tur_jit_ffi_install, from the staged
+        # jit_engine.h) -- and,
+        # when it does not, the call says so instead of answering nil.  See
+        # tests/release-sdk/ffi-host.c.
+        if ! "$HOST_CC" $san -DTUR_HAVE_JIT=1 -I "$TMP/dist/include" \
+                tests/release-sdk/ffi-host.c -o "$TMP/jit/ffi-host" \
+                -L "$TMP/dist/lib" -lturi -ltur_mir -lm -ldl -lpthread $export_flag \
+                > "$TMP/ffi-host.log" 2>&1; then
+            fail "ffi-host.c did not build against the staged archive:"
+            tail -8 "$TMP/ffi-host.log" | sed 's/^/    /'
+        else
+            out=$(cd / && env -u TUR_STDLIB_DIR ASAN_OPTIONS=detect_leaks=0 \
+                  "$TMP/jit/ffi-host" install 2>"$TMP/ffi-host.err")
+            if [ "$out" != "7" ]; then
+                fail "ffi-host install printed '$out', want 7 ($(tail -3 "$TMP/ffi-host.err"))"
+            fi
+            out=$(cd / && env -u TUR_STDLIB_DIR ASAN_OPTIONS=detect_leaks=0 \
+                  "$TMP/jit/ffi-host" none 2>"$TMP/ffi-host.err")
+            case "$out" in
+                *"tur_jit_ffi_install"*) ;;
+                *) fail "ffi-host none printed '$out', want an error naming tur_jit_ffi_install" ;;
+            esac
         fi ;;
 esac
 

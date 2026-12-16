@@ -460,6 +460,29 @@ program. A host has no `cc`, so its fallback is the interpreter (`turi_eval`,
 same library). `tur_jit_compile_turmeric` is not reentrant: the front half
 works on process globals.
 
+### The interpreter's FFI in an embedded host
+
+An embedded interpreter calls C -- an `extern-c` function, a `call-ptr`, a
+loaded spice's exports -- through call thunks this engine compiles at runtime.
+`tur`'s own `main()` installs that provider at startup; a host has to install
+it too, once, before its first `turi_eval`:
+
+```c
+#include "jit_engine.h"
+#include "turi/eval.h"
+
+#ifdef TUR_HAVE_JIT
+tur_jit_ffi_install();
+#endif
+turi_init(false);
+```
+
+It links the same way as above (`-lturi -ltur_mir ...`). Without it, a call to
+an `extern-c` function fails with `extern-c 'labs': the interpreter cannot
+call C in this process -- no FFI provider is installed ...` -- it used to
+answer nil, quietly. A sandboxed environment still needs `TURI_CAP_FFI` on
+top. `tests/release-sdk/ffi-host.c` is the smallest host that does it.
+
 ### Compiling on a machine with no C toolchain
 
 The engine is a C compiler, and an emitted program says `#include <stdio.h>`.

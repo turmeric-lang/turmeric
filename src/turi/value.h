@@ -85,33 +85,33 @@ typedef struct TuriValue {
 
 /* Value constructors */
 static inline TuriValue turi_nil(void)          { return (TuriValue){.tag = TURI_NIL, .as_int = 0}; }
-static inline TuriValue turi_bool(bool b)       { return (TuriValue){TURI_BOOL, .as_bool = b}; }
-static inline TuriValue turi_int(int64_t i)     { return (TuriValue){TURI_INT, .as_int = i}; }
-static inline TuriValue turi_float(double f)    { return (TuriValue){TURI_FLOAT, .as_float = f}; }
-static inline TuriValue turi_cstr(const char *s){ return (TuriValue){TURI_CSTR, .as_cstr = s}; }
+static inline TuriValue turi_bool(bool b)       { return (TuriValue){.tag = TURI_BOOL, .as_bool = b}; }
+static inline TuriValue turi_int(int64_t i)     { return (TuriValue){.tag = TURI_INT, .as_int = i}; }
+static inline TuriValue turi_float(double f)    { return (TuriValue){.tag = TURI_FLOAT, .as_float = f}; }
+static inline TuriValue turi_cstr(const char *s){ return (TuriValue){.tag = TURI_CSTR, .as_cstr = s}; }
 static inline TuriValue turi_closure(TuriClosure *cl) {
-    return (TuriValue){TURI_CLOSURE, .as_closure = cl};
+    return (TuriValue){.tag = TURI_CLOSURE, .as_closure = cl};
 }
 static inline TuriValue turi_effect_cont(TuriEffectCont *c) {
-    return (TuriValue){TURI_EFFECT_CONT, .as_cont = c};
+    return (TuriValue){.tag = TURI_EFFECT_CONT, .as_cont = c};
 }
 static inline TuriValue turi_struct_val(TuriStruct *s) {
-    return (TuriValue){TURI_STRUCT, .as_struct = s};
+    return (TuriValue){.tag = TURI_STRUCT, .as_struct = s};
 }
 static inline TuriValue turi_throw_val(TuriThrow *t) {
-    return (TuriValue){TURI_THROW, .as_throw = t};
+    return (TuriValue){.tag = TURI_THROW, .as_throw = t};
 }
 static inline TuriValue turi_struct_type_val(const char *name) {
-    return (TuriValue){TURI_STRUCT_TYPE, .as_cstr = name};
+    return (TuriValue){.tag = TURI_STRUCT_TYPE, .as_cstr = name};
 }
 static inline TuriValue turi_gen_val(TuriGen *g) {
-    return (TuriValue){TURI_GEN, .as_gen = g};
+    return (TuriValue){.tag = TURI_GEN, .as_gen = g};
 }
 static inline TuriValue turi_handler_val(TuriHandlerVal *h) {
-    return (TuriValue){TURI_HANDLER, .as_handler = h};
+    return (TuriValue){.tag = TURI_HANDLER, .as_handler = h};
 }
 static inline TuriValue turi_syntax_val(struct Form *f) {
-    return (TuriValue){TURI_SYNTAX, .as_syntax = f};
+    return (TuriValue){.tag = TURI_SYNTAX, .as_syntax = f};
 }
 static inline bool turi_is_syntax(TuriValue v) { return v.tag == TURI_SYNTAX; }
 static inline bool turi_is_throw(TuriValue v) { return v.tag == TURI_THROW; }

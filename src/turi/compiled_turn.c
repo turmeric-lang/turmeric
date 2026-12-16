@@ -593,6 +593,24 @@ static bool type_mentions(const char *type, const char *name) {
     return false;
 }
 
+/* compiled-repl-load-reruns-top-level-effects: a `(load "path")` an earlier
+ * turn ran is replayed as `(__tur-repl-load-defs "path")`, which the load
+ * expander (elab_toplevel.c, REPL_LOAD_DEFS_HEAD) splices without the file's
+ * top-level expressions -- they ran on the turn that loaded it, and a loaded
+ * file is a script, not a module.  Writes the replay form and returns true
+ * when `text` is a load; false (nothing written) for any other import. */
+static bool emit_replayed_load(Buf *b, const char *text) {
+    const char *p = text;
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+    if (*p++ != '(') return false;
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+    if (strncmp(p, "load", 4) != 0) return false;
+    p += 4;
+    if (*p != ' ' && *p != '\t' && *p != '\n' && *p != '\r') return false;
+    buf_printf(b, "(__tur-repl-load-defs%s\n", p);
+    return true;
+}
+
 /* The text of the table with this turn's definitions applied, without
  * changing the table: a turn that fails leaves it as it was. */
 static void emit_table(Buf *b, const TuriEnv *env, const NewDef *nd, uint32_t n_nd,
@@ -603,6 +621,10 @@ static void emit_table(Buf *b, const TuriEnv *env, const NewDef *nd, uint32_t n_
         const char *text = d->text;
         for (uint32_t j = 0; j < n_nd; j++)
             if (!nd[j].is_import && strcmp(nd[j].key, d->key) == 0) text = nd[j].text;
+        /* Typed again, a load the table has is still a replay: the
+         * interpreter's session loads a path once, and a second `(load ...)`
+         * of it is a no-op there too. */
+        if (imports && emit_replayed_load(b, text)) continue;
         buf_printf(b, "%s\n", text);
     }
     for (uint32_t j = 0; j < n_nd; j++) {
@@ -747,11 +769,18 @@ TuriValue turi_compiled_turn_run(TuriEnv *env, Form **forms, uint32_t first, uin
     buf_write(&prog, mainb.data, mainb.len);
     buf_free(&mainb);
 
-    /* The defs this turn writes initialize again, in the slot they have. */
-    char **redefined = (char **)calloc(n_nd ? n_nd : 1, sizeof *redefined);
+    /* The defs this turn writes initialize again, in the slot they have --
+     * the ones a `(load ...)` in this turn splices in as well as the ones it
+     * types.  (A replayed load initializes nothing: it is not in `items`.) */
+    char **redefined = (char **)calloc(n_nd + n_items + 1, sizeof *redefined);
     uint32_t n_redefined = 0;
     for (uint32_t j = 0; redefined && j < n_nd; j++)
         if (strncmp(nd[j].key, "def ", 4) == 0) redefined[n_redefined++] = nd[j].key + 4;
+    for (uint32_t k = 0; redefined && k < n_items; k++) {
+        const Expr *it = items[k];
+        if (it && it->kind == EX_DEF && it->as.def_.binding && it->as.def_.binding->name)
+            redefined[n_redefined++] = (char *)it->as.def_.binding->name->name;
+    }
     g_redefined = redefined;
     g_n_redefined = n_redefined;
 

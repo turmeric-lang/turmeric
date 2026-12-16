@@ -102,9 +102,23 @@ static const char *lit_suffix_str(LiteralSuffix suf) {
  * -> 3.14159) -- so search for the shortest "%.*g" precision that strtod
  * recovers exactly (17 sig figs always round-trips an IEEE-754 double).
  * "%g" also turns 0.0 into "0", which would re-parse as an int, so append
- * ".0" when the formatted value carries no '.', exponent, or inf/nan marker. */
+ * ".0" when the formatted value carries no '.', exponent, or inf/nan marker.
+ *
+ * That search is the fallback.  A float literal the source spelled is printed
+ * as spelled (float_source_spelling): the shortest "%g" writes 60.0 as
+ * "6e+01" and 360.0 as "3.6e+02", the right value in a spelling nobody
+ * wrote (docs/archive/fmt-rewrites-float-literals-in-exponent-form.md). */
+static bool float_source_spelling(const Form *f, const char **p, size_t *n);
+
 static void fmt_num_literal(Buf *b, const Form *f) {
     if (f->tag == F_FLOAT) {
+        {
+            const char *sp; size_t sn;
+            if (float_source_spelling(f, &sp, &sn)) {
+                buf_write(b, sp, sn);
+                return;
+            }
+        }
         double v = f->as.f;
         char tmp[64];
         int n = -1;
@@ -258,6 +272,26 @@ static bool rm_verbatim(const Form *f, const char **p, size_t *n) {
         return false;
     *p = g_fmt_src + f->span.off_start;
     *n = (size_t)(f->span.off_end - f->span.off_start);
+    return true;
+}
+
+/* Is f an F_FLOAT whose source text we have, and does that text read back to
+ * exactly this value with this suffix?  Then *p / *n are the text.  A span
+ * that does not cover just the literal -- a synthesized form, a token the
+ * reader rewrote -- fails the read-back and falls through to the printer. */
+static bool float_source_spelling(const Form *f, const char **p, size_t *n) {
+    if (!g_fmt_src || span_is_unknown(f->span)) return false;
+    uint32_t a = f->span.off_start, z = f->span.off_end;
+    if (z <= a || z > g_fmt_src_len || z - a >= 64) return false;
+    char tok[64];
+    memcpy(tok, g_fmt_src + a, z - a);
+    tok[z - a] = '\0';
+    char *end = NULL;
+    double v = strtod(tok, &end);
+    if (end == tok || v != f->as.f) return false;  /* NaN never equals itself */
+    if (strcmp(end, lit_suffix_str(f->lit_suffix)) != 0) return false;
+    *p = g_fmt_src + a;
+    *n = (size_t)(z - a);
     return true;
 }
 

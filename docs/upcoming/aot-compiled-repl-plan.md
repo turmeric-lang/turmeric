@@ -459,7 +459,9 @@ Entries are keyed by:
   the other definers;
 - `(class, head)`, for `definstance`.
 
-`import` and `load` forms are kept in order and deduplicated.
+`import` and `load` forms are kept in order and deduplicated. A later turn
+replays a `load` as definitions only: a loaded file is a script, and its
+top-level expressions ran on the turn that loaded it.
 
 **One program per turn.** Each turn compiles the whole definition table plus a
 synthesized zero-argument entry function. The entry evaluates the turn's
@@ -558,7 +560,12 @@ per-program globals.
   `defstruct Pt`..., `definstance Show Pt`; `define` is `def`), an import
   (`import`/`load`/`require`/`use`, kept in order, deduplicated by text), or
   an expression. A definition replaces its entry in place. The table changes
-  only when the turn ran.
+  only when the turn ran. A `load` the table already holds goes into each
+  later program as `(__tur-repl-load-defs "path")`, which the load expander
+  splices without the file's top-level expressions (stdlib files excepted,
+  which it splices whole); a second `(load "path")` typed at the prompt is the
+  same replay, as it is a no-op in the interpreter's session
+  ([compiled-repl-load-reruns-top-level-effects](../archive/compiled-repl-load-reruns-top-level-effects.md)).
 - **The program.** The imports, five inline-C printers, the table, and
   `(defn main [] : int <turn> 0)`. `main` runs the turn's expressions and
   prints the last as the REPL would: `%lld`, `%g`, a quoted string,

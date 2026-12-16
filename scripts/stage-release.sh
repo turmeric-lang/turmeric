@@ -93,6 +93,26 @@ stage_headers() {
         rm -rf "$tmp"
         return 1
     fi
+
+    # ... and as C++, which is how an editor or game-engine host embeds
+    # libturi.  Trowel is one: GCC rejected value.h's `{TURI_INT, .as_int = i}`
+    # -- a positional clause followed by a designated one, legal C and a hard
+    # error in C++20 GCC -- and its Linux and Windows builds stayed red until it
+    # patched a copy (docs/archive/turi-headers-not-cxx-under-gcc.md).  clang only warns, so a
+    # macOS-only host never sees it; hence -std=c++20 with whichever C++
+    # compiler is here.  The headers carry no extern "C" guards of their own,
+    # so the probe wraps them the way a host must.
+    local cxx=${CXX:-c++}
+    if command -v "$cxx" >/dev/null 2>&1; then
+        { echo 'extern "C" {'; cat "$tmp/roots.c"; echo '}'; } > "$tmp/roots.cpp"
+        if ! "$cxx" -std=c++20 -fsyntax-only -I "$dest" "$tmp/roots.cpp" -o /dev/null; then
+            echo "stage-release: the staged include/ does not compile as C++ ($cxx -std=c++20)" >&2
+            rm -rf "$tmp"
+            return 1
+        fi
+    else
+        echo "stage-release: no C++ compiler ($cxx); skipping the C++ header check" >&2
+    fi
     rm -rf "$tmp"
     echo "stage-release: staged $(echo "$deps" | wc -l | tr -d ' ') headers into $dest"
 }

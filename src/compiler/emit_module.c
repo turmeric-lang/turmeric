@@ -16404,10 +16404,16 @@ static void emit_runtime_preamble(Buf *out, const Expr *program, bool shared) {
     buf_puts(out, "#  ifndef NOMINMAX\n#    define NOMINMAX 1\n#  endif\n");
     buf_puts(out, "#endif\n");
     /* Suppress warnings for unused helpers that are part of the runtime preamble
-     * but not exercised by every program.  Both GCC and Clang honour these. */
+     * but not exercised by every program.  Both GCC and Clang honour these.
+     * c2mir (`tur jit`) does not know them and warned "unknown pragma" three
+     * times on every program, hello world included; it has no unused-function
+     * warnings to silence anyway
+     * (docs/archive/jit-c2mir-warnings-on-every-program.md). */
+    buf_puts(out, "#if !defined(__MIRC__)\n");
     buf_puts(out, "#pragma GCC diagnostic ignored \"-Wunused-function\"\n");
     buf_puts(out, "#pragma GCC diagnostic ignored \"-Wunused-variable\"\n");
     buf_puts(out, "#pragma GCC diagnostic ignored \"-Wunused-but-set-variable\"\n");
+    buf_puts(out, "#endif\n");
     /* DEDUP-5: define TUR_RT_LOCAL up here, ahead of every use.  `rcgc_helper`
      * and `rcgc_api` expand to it in a --shared build, and the first thing they
      * qualify is the rc_free_queue_reset_drain_state forward declaration in the

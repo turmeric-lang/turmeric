@@ -241,6 +241,10 @@ fi
 # compiled code may free or keep it.  Freeing the interpreter's own string was
 # a bad free that took the session down, and a kept one read back garbage once
 # the arena moved on.  A string compiled code returned goes back as itself.
+# `eat-word` and `stash` take the string as an untyped word, so the call erases
+# it with `(:: ... :int)`: `str-concat` is typed :cstr (as str-build.tur
+# declares it) since libturi-preload-natives-are-untyped, and passing it to an
+# :int parameter bare is the TUR-E0001 it is compiled.
 out="$(printf '%s\n' \
     '(defn eat [s : cstr] : int' \
     '  ```c' \
@@ -259,7 +263,7 @@ out="$(printf '%s\n' \
     '  free((void *)(intptr_t)s);' \
     '  return n;' \
     '  ```)' \
-    '(eat-word (str-concat "ab" "cdefg"))' \
+    '(eat-word (:: (str-concat "ab" "cdefg") :int))' \
     '(defn stash [s mode : int] : int' \
     '  ```c' \
     '  static char *kept = 0;' \
@@ -268,7 +272,7 @@ out="$(printf '%s\n' \
     '  for (int i = 0; i < 3 && kept[i]; i++) n = n * 256 + (unsigned char)kept[i];' \
     '  return n;' \
     '  ```)' \
-    '(stash (str-concat "ab" "c") 0)' \
+    '(stash (:: (str-concat "ab" "c") :int) 0)' \
     '(str-concat "zzzzzzzz" "yyyyyyyyyy")' \
     '(stash 0 1)' \
     '(defn mk-buf [] : cstr' \
