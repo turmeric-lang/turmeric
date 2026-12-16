@@ -29,7 +29,7 @@
 //
 // The token below is rewritten at build time by the `injectSwVersion` plugin in
 // vite.config.js, which stamps `tur-try-v1-<VERSION>-<short-sha>` into
-// dist/client/sw.js. The literal here is the dev/no-build fallback; keep its
+// the built sw.js. The literal here is the dev/no-build fallback; keep its
 // version half in sync with VERSION so an un-built serve is still correct --
 // and note that until 2026-08-26 the plugin looked in dist/sw.js, which the
 // Cloudflare plugin does not write, so this literal was the *only* thing

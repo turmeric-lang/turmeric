@@ -6,7 +6,7 @@
 // the current ingest version (?v=), so its response never changes and is sent
 // immutable: a repeat view between pushes downloads nothing but the meta.
 //
-// Bindings (wrangler.jsonc): CI_DB, the D1 database; CI_METRICS_TOKEN, the
+// Bindings (cloudflare.config.ts): CI_DB, the D1 database; CI_METRICS_TOKEN, the
 // secret CI presents as a bearer token.
 
 import { CONTENT_SECURITY_POLICY } from './csp.js';

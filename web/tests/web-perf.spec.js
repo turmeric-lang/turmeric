@@ -1,6 +1,6 @@
 // What Try Turmeric costs a visitor (performance-audit-plan WP5).
 //
-// One test, against the PRODUCTION build (dist/client, what ships), on a
+// One test, against the PRODUCTION build (the Build Output's assets, what ships), on a
 // server it starts itself on a free port:
 //
 //   - cold loads, each in a fresh browser context (no service worker, no
@@ -31,7 +31,9 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const WEB_DIR = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
-const DIST_DIR = path.join(WEB_DIR, 'dist', 'client');
+// Where @cloudflare/vite-plugin 2.x writes the client build (vite.config.js,
+// clientOutDir).
+const DIST_DIR = path.join(WEB_DIR, '.cloudflare', 'output', 'v1', 'workers', 'default', 'assets');
 const OUT = process.env.WEB_PERF_OUT || path.join(WEB_DIR, 'test-results', 'web-perf.json');
 const COLD_LOADS = Number(process.env.WEB_PERF_LOADS || 3);
 const KEYSTROKES = Number(process.env.WEB_PERF_KEYS || 5);
@@ -198,7 +200,7 @@ async function measureLsp(page, n) {
 test('Try Turmeric: cold load, first evaluation, repeat visit, LSP keystrokes', async ({ browser }) => {
     test.skip(process.env.WEB_PERF !== '1', 'set WEB_PERF=1 to measure (CI web-smoke job does)');
     test.skip(!existsSync(path.join(DIST_DIR, 'turmeric.wasm')),
-              'no production build in web/dist/client: run `npm run build` first');
+              `no production build in web/${path.relative(WEB_DIR, DIST_DIR)}: run \`npm run build\` first`);
     test.setTimeout(420_000);
 
     let port = await freePort();

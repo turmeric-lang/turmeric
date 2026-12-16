@@ -234,18 +234,18 @@ tur run deploy-web
 `ci-metrics`, the production D1 database behind `/ci`. It has to come
 first: once the Worker writes a column the database does not have yet,
 every CI report fails. Migrations already applied are skipped, so with
-nothing pending it prints "No migrations to apply!" and returns, which is
-why it runs on every cut rather than only when a migration landed. It
-needs the same `wrangler` login as the deploy. The recipe runs wrangler
-from `web/`, because that is where `wrangler.jsonc` names the database:
-the bare `npx wrangler d1 migrations apply ci-metrics --remote` run from
-the repo root fails with "No configuration file found". Any deploy outside
-a release follows the same order. See
+nothing pending it prints `[]` and returns, which is why it runs on every
+cut rather than only when a migration landed. It needs the same `cf` login
+as the deploy (`npx cf auth login`, or `CLOUDFLARE_API_TOKEN`). The recipe
+runs `npm run migrate-ci-db` from `web/`, which names the database by ID
+(`cf d1 migrations apply` takes no name; `web/ci-db.js` explains) and finds
+`web/migrations/` as `./migrations`. Any deploy outside a release follows
+the same order. See
 [web/README.md](https://github.com/turmeric-lang/turmeric/blob/main/web/README.md#the-ci-dashboard-and-its-d1-store) for the store itself.
 
 This runs `tur run wasm` (which runs `tur run docs`), then `tur run web-deps`,
-then `npm run build`, then `wrangler deploy` to push the web app to
-Cloudflare. The user must already be authenticated with `wrangler`.
+then `npm run build`, then `cf deploy --prebuilt` to push the web app to
+Cloudflare. The user must already be authenticated with `cf`.
 
 This regenerates `web/public/turmeric.{js,wasm}` and
 `web/public/doc-names.json`. These are gitignored build outputs and

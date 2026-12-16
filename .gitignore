@@ -115,6 +115,7 @@ web/dist/
 web/test-results/
 web/.vite/
 web/.wrangler/
+web/.cloudflare/
 # The local Worker's secrets (CI_METRICS_TOKEN for /api/ci/report); never committed.
 web/.dev.vars
 

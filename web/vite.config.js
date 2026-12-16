@@ -38,13 +38,24 @@ function buildId() {
 const swCacheVersion = `tur-try-v1-${turmericVersion}-${buildId()}`;
 
 // The Cloudflare plugin builds the Worker as its own Vite environment, and its
-// bundle closes FIRST, before dist/client/ exists. A closeBundle hook that
-// works on dist/client/ must skip that pass: run there, injectSwVersion warned
-// about a missing sw.js on every build, and an armed swKillSwitch threw -- so on
-// a clean dist/ the kill-switch could not be built at all, and with a stale one
-// it only worked because the client pass ran the hook a second time.
+// bundle closes FIRST, before the client output exists. A closeBundle hook that
+// works on the client output must skip that pass: run there, injectSwVersion
+// warned about a missing sw.js on every build, and an armed swKillSwitch threw
+// -- so on a clean build the kill-switch could not be built at all, and with a
+// stale one it only worked because the client pass ran the hook a second time.
 function isClientBuild(ctx) {
   return !ctx.environment || ctx.environment.name === 'client';
+}
+
+// Where the client build -- public/ included -- was written. The Cloudflare
+// plugin decides, not `build.outDir`: 1.x wrote dist/client/, and 2.x writes
+// the Build Output layout, .cloudflare/output/v1/workers/default/assets/, which
+// `cf deploy --prebuilt` uploads. Both times a hook that hard-coded the old
+// path quietly found nothing, so read the directory the environment really
+// used rather than naming it again here.
+function clientOutDir(ctx) {
+  const config = ctx.environment?.config;
+  return resolve(config?.root ?? __dirname, config?.build.outDir ?? 'dist');
 }
 
 function injectVersion() {
@@ -67,19 +78,16 @@ function injectSwVersion() {
     apply: 'build',
     closeBundle() {
       if (!isClientBuild(this)) return;
-      // The Cloudflare plugin splits the output into dist/client/ and
-      // dist/<worker>/, so public/ assets land at dist/client/sw.js -- not
-      // dist/sw.js, which is where this looked and silently found nothing.
-      // Check both, and say so if neither is there: a rewrite that quietly
-      // does not happen is exactly the stale-precache bug this plugin exists
-      // to prevent.
-      const candidates = [
-        resolve(__dirname, 'dist/client/sw.js'),
-        resolve(__dirname, 'dist/sw.js'),
-      ].filter(existsSync);
+      // public/ assets land in the client output (clientOutDir). This used
+      // to look in dist/sw.js, which the Cloudflare plugin never wrote, and
+      // silently found nothing. Say so if it is not there: a rewrite that
+      // quietly does not happen is exactly the stale-precache bug this plugin
+      // exists to prevent.
+      const outDir = clientOutDir(this);
+      const candidates = [resolve(outDir, 'sw.js')].filter(existsSync);
 
       if (candidates.length === 0) {
-        this.warn('sw.js not found in dist/ -- CACHE_VERSION was not stamped, '
+        this.warn(`sw.js not found in ${outDir} -- CACHE_VERSION was not stamped, `
                   + 'so returning visitors may be served stale precached assets');
         return;
       }
@@ -120,14 +128,12 @@ function swKillSwitch() {
     closeBundle() {
       if (!armed || !isClientBuild(this)) return;
       const src = resolve(__dirname, 'public/sw-kill.js');
-      const targets = [
-        resolve(__dirname, 'dist/client/sw.js'),
-        resolve(__dirname, 'dist/sw.js'),
-      ].filter(existsSync);
+      const outDir = clientOutDir(this);
+      const targets = [resolve(outDir, 'sw.js')].filter(existsSync);
       if (targets.length === 0) {
         // Louder than a warning would be: an armed build that silently shipped
         // the ordinary worker is a recovery everyone believes happened.
-        throw new Error('TUR_SW_KILL=1 but no dist sw.js was found to replace; '
+        throw new Error(`TUR_SW_KILL=1 but no sw.js was found in ${outDir} to replace; `
                         + 'the kill-switch was NOT deployed');
       }
       const kill = readFileSync(src, 'utf-8');
@@ -155,12 +161,10 @@ function stampCsp() {
     apply: 'build',
     closeBundle() {
       if (!isClientBuild(this)) return;
-      const targets = [
-        resolve(__dirname, 'dist/client/_headers'),
-        resolve(__dirname, 'dist/_headers'),
-      ].filter(existsSync);
+      const outDir = clientOutDir(this);
+      const targets = [resolve(outDir, '_headers')].filter(existsSync);
       if (targets.length === 0) {
-        throw new Error('_headers not found in dist/ -- the Content-Security-Policy '
+        throw new Error(`_headers not found in ${outDir} -- the Content-Security-Policy `
                         + 'was NOT stamped; see web/csp.js');
       }
       for (const t of targets) {
@@ -190,15 +194,28 @@ const SERVER_HEADERS = {
 
 // The /ci store under test (web/tests/ci-d1-setup.mjs). The Playwright run sets
 // both variables: a local D1 in a throwaway directory, so a test run never
-// writes into the developer's own `.wrangler/state`, and a known bearer token
+// writes into the developer's own `.cloudflare/state`, and a known bearer token
 // for the report endpoint. Without them this is the ordinary dev server, whose
 // token (if any) comes from web/.dev.vars.
+//
+// Since @cloudflare/vite-plugin 2.x, `config` is a function over the loaded
+// cloudflare.config.ts rather than an object merged into it, and a plain
+// string binding is `{ type: 'text', value }` where 1.x took `vars`.
 const ciTestState = process.env.TUR_CI_TEST_STATE;
 const ciTestToken = process.env.TUR_CI_TEST_TOKEN;
 const cloudflareOptions = ciTestState && ciTestToken
   ? {
       persistState: { path: ciTestState },
-      config: { vars: { CI_METRICS_TOKEN: ciTestToken } },
+      config: (loaded) => ({
+        ...loaded,
+        worker: {
+          ...loaded.worker,
+          env: {
+            ...loaded.worker.env,
+            CI_METRICS_TOKEN: { type: 'text', value: ciTestToken },
+          },
+        },
+      }),
     }
   : {};
 
@@ -221,8 +238,9 @@ export default defineConfig({
       },
     },
   },
+  // No outDir: the Cloudflare plugin puts every environment's build in the
+  // Build Output layout under .cloudflare/output/ (see clientOutDir).
   build: {
-    outDir: 'dist',
     assetsDir: 'assets',
   },
   server: {

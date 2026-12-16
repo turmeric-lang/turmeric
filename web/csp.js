@@ -3,7 +3,7 @@
 // One source, three places it is applied (security-audit-plan WP6, W-1):
 //   - vite.config.js sends it from the dev and preview servers, so the
 //     Playwright suite runs with the policy enforced;
-//   - vite.config.js (stampCsp) writes it into the built dist/client/_headers,
+//   - vite.config.js (stampCsp) writes it into the built _headers,
 //     which is what Cloudflare attaches to every static asset;
 //   - worker.js sets it on every response the Worker itself produces, which
 //     `_headers` never reaches.
