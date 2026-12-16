@@ -14,7 +14,9 @@ module or CLI is available):
   - turmeric.wasm by section: code, data and the rest;
   - the stdlib tree the package is made from, and stdlib/docstrings.tur on its
     own (W-1: it is read only on a doc lookup);
-  - web/dist/client, the whole production build, and its largest files.
+  - the client build (web/.cloudflare/output/v1/workers/default/assets, where
+    @cloudflare/vite-plugin 2.x writes it; web/dist/client before that), the
+    whole production bundle, and its largest files.
 
 Usage:
     python3 tools/ci/web-bundle-size.py [--web web] [--stdlib stdlib] [--json out.json]
@@ -31,6 +33,9 @@ import os
 import shutil
 import subprocess
 import sys
+
+# The client build, as @cloudflare/vite-plugin 2.x lays it out (Build Output).
+CLIENT_BUILD = (".cloudflare", "output", "v1", "workers", "default", "assets")
 
 WASM_SECTIONS = {0: "custom", 1: "type", 2: "import", 3: "function", 4: "table",
                  5: "memory", 6: "global", 7: "export", 8: "start", 9: "element",
@@ -129,7 +134,7 @@ def main():
         if os.path.isfile(doc):
             report["files"]["stdlib/docstrings.tur"] = sizes(open(doc, "rb").read())
 
-    dist = os.path.join(args.web, "dist", "client")
+    dist = os.path.join(args.web, *CLIENT_BUILD)
     if os.path.isdir(dist):
         files = []
         for d, _, fs in os.walk(dist):
@@ -161,8 +166,8 @@ def main():
             lines.append(f"| {k} | {fmt(v)} |")
     if report["dist"]:
         d = report["dist"]
-        lines += ["", f"`web/dist/client`: {d['files']} files, {fmt(d['raw'])} raw, {fmt(d['gzip'])} gzip.",
-                  "", "| largest in dist/client | raw | gzip -9 |", "|---|--:|--:|"]
+        lines += ["", f"`web/{'/'.join(CLIENT_BUILD)}`: {d['files']} files, {fmt(d['raw'])} raw, {fmt(d['gzip'])} gzip.",
+                  "", "| largest in the client build | raw | gzip -9 |", "|---|--:|--:|"]
         for f in d["largest"]:
             lines.append(f"| `{f['path']}` | {fmt(f['raw'])} | {fmt(f['gzip'])} |")
     text = "\n".join(lines) + "\n"

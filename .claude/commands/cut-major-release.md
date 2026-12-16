@@ -57,7 +57,7 @@ them:
   is advisory either way -- do not build the compiler just to satisfy it.
 - **There is no `node_modules/` and no emsdk cache**, so step 7's
   `tur run deploy-web` pays for the full `web-deps` install and wasm build.
-  `wrangler`'s credentials live in the user's home directory, so authentication
+  `cf`'s login profiles live in the user's home directory, so authentication
   carries over untouched.
 
 ## Preconditions (verify before doing anything destructive)
@@ -298,12 +298,13 @@ tur run deploy-web
 
 `migrate-ci-db` applies any pending `web/migrations/` file to the production
 `/ci` D1 database. It goes FIRST: a deployed Worker that writes a column the
-database lacks fails every CI report. With nothing pending it prints "No
-migrations to apply!" and returns, so run it on every cut.
+database lacks fails every CI report. With nothing pending it prints `[]`
+and returns, so run it on every cut.
 
 This runs `tur run wasm` (which runs `tur run docs`), then `tur run web-deps`,
-then `npm run build`, then `wrangler deploy ...` to push the web app
-to Cloudflare. The user must already be authenticated with `wrangler`.
+then `npm run build`, then `cf deploy --prebuilt` to push the web app
+to Cloudflare. The user must already be authenticated with `cf`
+(`npx cf auth login` from `web/`, or `CLOUDFLARE_API_TOKEN`).
 
 This regenerates `web/public/turmeric.{js,wasm}` and `web/public/doc-names.json`.
 They are **gitignored build outputs -- do NOT commit them.** `git status` stays

@@ -110,13 +110,13 @@ test.describe('service worker kill-switch', () => {
         // The delivery half. The worker above is only reachable in production
         // if the build puts it at the URL a stuck client refetches, and a flag
         // that silently does nothing is a recovery everyone believes happened
-        // -- so swKillSwitch() throws rather than warns when it finds no dist
+        // -- so swKillSwitch() throws rather than warns when it finds no built
         // sw.js to replace.
         const { readFileSync } = await import('node:fs');
         const cfg = readFileSync(new URL('../vite.config.js', import.meta.url), 'utf-8');
         expect(cfg).toContain("process.env.TUR_SW_KILL === '1'");
         expect(cfg).toContain('public/sw-kill.js');
-        expect(cfg).toMatch(/throw new Error\('TUR_SW_KILL=1 but no dist sw\.js/);
+        expect(cfg).toMatch(/throw new Error\(`TUR_SW_KILL=1 but no sw\.js was found/);
         expect(cfg).toMatch(/plugins:\s*\[[^\]]*swKillSwitch\(\)/);
     });
 });

@@ -34,7 +34,9 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const WEB_DIR = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
-const DIST_DIR = path.join(WEB_DIR, 'dist', 'client');
+// Where @cloudflare/vite-plugin 2.x writes the client build (vite.config.js,
+// clientOutDir).
+const DIST_DIR = path.join(WEB_DIR, '.cloudflare', 'output', 'v1', 'workers', 'default', 'assets');
 const PORT = 3111;
 const ORIGIN = `http://localhost:${PORT}`;
 

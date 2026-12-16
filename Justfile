@@ -441,7 +441,8 @@ web-deps:
 web: wasm web-deps
     cd web && npm run build
 
-# Deploy try.turmeric-lang.com to Cloudflare Workers (requires `wrangler` auth).
+# Deploy try.turmeric-lang.com to Cloudflare Workers (requires `cf` auth:
+# `npx cf auth login`, or CLOUDFLARE_API_TOKEN).
 # Depends on `web`, so the wasm is always rebuilt from the current tree before
 # publishing -- the artifacts it writes into web/public/ are gitignored and
 # must not be committed.
@@ -465,13 +466,13 @@ deploy-web: web
     cd web && npm run deploy
 
 # Apply web/migrations/ to the production /ci D1 database, `ci-metrics`
-# (requires `wrangler` auth). Run it BEFORE `deploy-web` whenever a pull brings
+# (requires `cf` auth). Run it BEFORE `deploy-web` whenever a pull brings
 # a new migration: the Worker that writes a new column fails every CI report
 # until the column exists. Already-applied migrations are skipped, so running
-# it with nothing pending is harmless. wrangler finds the database through
-# web/wrangler.jsonc, which is why this has to run from web/.
+# it with nothing pending is harmless. `cf` takes the database by ID, which
+# web/package.json's `migrate-ci-db` script carries (web/ci-db.js says why).
 migrate-ci-db: web-deps
-    cd web && npx wrangler d1 migrations apply ci-metrics --remote
+    cd web && npm run migrate-ci-db
 
 # Run web dev server.
 # web/public/turmeric.{js,wasm} and doc-names.json are gitignored build

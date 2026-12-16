@@ -33,7 +33,7 @@ const ORIGIN = `http://localhost:${PORT}`;
 // wipes and migrates it before the server starts) and a known report token.
 // Both reach the dev server through vite.config.js. Set here, in the runner, so
 // the server and the test workers agree.
-process.env.TUR_CI_TEST_STATE ??= `.wrangler/ci-test-state-${PORT}`;
+process.env.TUR_CI_TEST_STATE ??= `.cloudflare/ci-test-state-${PORT}`;
 process.env.TUR_CI_TEST_TOKEN ??= 'ci-test-token';
 
 // A spec that waits for the evaluator -- `#wasm-status-text` reading Ready --
