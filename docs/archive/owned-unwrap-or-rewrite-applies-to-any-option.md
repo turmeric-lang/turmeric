@@ -97,4 +97,4 @@ the leak-check gate: `fn-param-tyvar-slot-invoked-stack-box`,
 `zipper-basic` pass, and both repros above print `6` and `42`, leak-clean.
 
 Found while writing that fix, and filed separately:
-[owned-match-handoff-let-bound-leaks](../reported/owned-match-handoff-let-bound-leaks.md).
+[owned-match-handoff-let-bound-leaks](owned-match-handoff-let-bound-leaks.md).

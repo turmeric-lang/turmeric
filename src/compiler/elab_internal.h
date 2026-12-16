@@ -2731,6 +2731,9 @@ void elab_owned_note_global_def(Elab *e, Binding *b, const Expr *init,
                                 bool had_forward_refs);
 Form *elab_owned_place_rewrite_call(Elab *e, Form *call);
 Form *elab_owned_unwrap_or_rewrite(Elab *e, Form *call, const Form *letvec);
+/* ...for a call that is the init of binding `lim` of `letvec` (an index into
+ * its items): only the bindings ahead of it are looked up there. */
+Form *elab_owned_unwrap_or_rewrite_at(Elab *e, Form *call, const Form *letvec, uint32_t lim);
 const Form *elab_owned_place_skip_set(const Form *f);
 Form *elab_owned_place_rewrite_set(Elab *e, const Form *call, const Binding *b);
 bool elab_owned_check_place_value(const Binding *g, const Expr *value);

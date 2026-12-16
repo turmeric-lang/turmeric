@@ -1547,14 +1547,45 @@ static bool ov_path_leaves(const Expr *x) {
  * ov_fresh calls fresh: the flag would be set where the value may be the
  * handle.  owned-get-or-default-arm-local-leaks.) */
 static bool ov_fresh(const Expr *x, int depth);
+/* (a branch a take hand-off has given its drops, `(do LEAF DROP..)`
+ * (ov_take_handoff's keep leaves): the leaf, when no drop names the handle) */
+static const Expr *ov_cond_branch(OvWalk *w, const Expr *b) {
+    b = ov_peel(b);
+    if (!b || b->kind != EX_DO || b->as.do_.n < 2) return b;
+    for (uint32_t i = 1; i < b->as.do_.n; i++) {
+        const Expr *it = b->as.do_.items[i];
+        if (!it || it->kind != EX_DEFER || !it->as.defer_.owned_container_drop ||
+            ov_mentions(w, it))
+            return b;
+    }
+    return ov_peel(b->as.do_.items[0]);
+}
 static bool ov_cond_alias_other(OvWalk *w, const Expr *init, bool walk, int d, bool other) {
     const Expr *x = ov_peel(init);
-    if (!x || d > 4 || x->kind != EX_IF || !x->as.if_.else_or_null) return false;
+    if (!x || d > 4) return false;
+    /* (owned-match-handoff-let-bound-leaks: a `match` reads as the `if` does
+     * -- `v (match o (Some w) w (None) d)` with `d` the handle -- when its
+     * scrutinee and guards do not name the handle, so no arm's binder is a
+     * part of it; every arm body is a branch.) */
+    const Expr *br[16];
+    uint32_t nbr = 0;
+    if (x->kind == EX_IF && x->as.if_.else_or_null) {
+        br[nbr++] = x->as.if_.then_;
+        br[nbr++] = x->as.if_.else_or_null;
+    } else if (x->kind == EX_MATCH && x->as.match_.n_arms && x->as.match_.n_arms <= 16 &&
+               !x->as.match_.non_exhaustive && !ov_mentions(w, x->as.match_.scrutinee)) {
+        for (uint32_t i = 0; i < x->as.match_.n_arms; i++) {
+            if (x->as.match_.arms[i].guard && ov_mentions(w, x->as.match_.arms[i].guard))
+                return false;
+            br[nbr++] = x->as.match_.arms[i].body;
+        }
+    } else {
+        return false;
+    }
     if (other && (!w->v || w->sv || w->spath_n)) other = false;
-    const Expr *br[2] = { x->as.if_.then_, x->as.if_.else_or_null };
     bool any = false;
-    for (int k = 0; k < 2; k++) {
-        const Expr *b = ov_peel(br[k]);
+    for (uint32_t k = 0; k < nbr; k++) {
+        const Expr *b = ov_cond_branch(w, br[k]);
         if (!b) return false;
         if (ov_path_leaves(b)) continue;
         if (ov_is_v_var(w, b) || ov_returns_call_alias(w, b, false) ||
@@ -1568,18 +1599,25 @@ static bool ov_cond_alias_other(OvWalk *w, const Expr *init, bool walk, int d, b
     }
     if (!any) return false;
     if (!walk) return true;
-    if (!ov_ok(w, x->as.if_.cond, true)) return false;
-    for (int k = 0; k < 2; k++) {
-        const Expr *b = ov_peel(br[k]);
+    if (x->kind == EX_IF) {
+        if (!ov_ok(w, x->as.if_.cond, true)) return false;
+    } else {
+        if (!ov_ok(w, x->as.match_.scrutinee, true)) return false;
+        for (uint32_t i = 0; i < x->as.match_.n_arms; i++)
+            if (x->as.match_.arms[i].guard && !ov_ok(w, x->as.match_.arms[i].guard, true))
+                return false;
+    }
+    for (uint32_t k = 0; k < nbr; k++) {
+        const Expr *b = ov_cond_branch(w, br[k]);
         if (ov_path_leaves(b)) {
-            if (!ov_ok(w, br[k], false)) return false;
+            if (!ov_ok(w, b, false)) return false;
         } else if (ov_is_v_var(w, b)) {
             continue;
         } else if (ov_returns_call_alias(w, b, false)) {
             if (!ov_returns_call_alias(w, b, true)) return false;
         } else if (ov_cond_alias_other(w, b, false, d + 1, other)) {
             if (!ov_cond_alias_other(w, b, true, d + 1, other)) return false;
-        } else if (!other || ov_mentions(w, b) || !ov_ok(w, br[k], true)) {
+        } else if (!other || ov_mentions(w, b) || !ov_ok(w, b, true)) {
             return false;
         }
     }
@@ -14314,9 +14352,22 @@ static unsigned ov_mixed_leaves(Expr *x, Binding *stamp, unsigned depth) {
         return ov_mixed_leaves(p->as.if_.then_, stamp, depth + 1) |
                ov_mixed_leaves(p->as.if_.else_or_null, stamp, depth + 1);
     if (p && p->kind == EX_MATCH && p->as.match_.n_arms && !p->as.match_.non_exhaustive) {
+        /* (owned-match-handoff-let-bound-leaks: over a scrutinee ov_fresh
+         * reads as handing its containers out -- a take hand-off local, `(Some
+         * w) w` -- an arm's taken binder is a fresh leaf, read in its arm) */
+        const Expr *sc = ov_peel(p->as.match_.scrutinee);
+        bool takes = sc && sc->kind == EX_VAR && sc->as.var.binding &&
+                     sc->as.var.binding->owned_take_handoff;
         unsigned r = 0;
-        for (uint32_t i = 0; i < p->as.match_.n_arms; i++)
-            r |= ov_mixed_leaves(p->as.match_.arms[i].body, stamp, depth + 1);
+        for (uint32_t i = 0; i < p->as.match_.n_arms; i++) {
+            MatchArm *arm = &p->as.match_.arms[i];
+            if (takes && arm->body && ov_arm_value_fresh(arm, arm->body, 0) > 0) {
+                if (stamp) arm->body->owned_ovf_set = stamp;
+                r |= 1;
+                continue;
+            }
+            r |= ov_mixed_leaves(arm->body, stamp, depth + 1);
+        }
         return r;
     }
     if (ov_fresh(x, 0)) {
@@ -20563,6 +20614,10 @@ static bool ov_uw_form_optc(Elab *e, const Form *o, const Form *letvec, uint32_t
     return rt && ov_optc_inner(rt, NULL);
 }
 Form *elab_owned_unwrap_or_rewrite(Elab *e, Form *call, const Form *letvec) {
+    return elab_owned_unwrap_or_rewrite_at(e, call, letvec,
+                                           letvec ? letvec->as.list.len : 0);
+}
+Form *elab_owned_unwrap_or_rewrite_at(Elab *e, Form *call, const Form *letvec, uint32_t lim) {
     /* (on every engine: R1 asks the same freshness of the value there) */
     if (!g_opt_owned_containers || !call || call->tag != F_LIST ||
         call->as.list.len != 3)
@@ -20577,7 +20632,7 @@ Form *elab_owned_unwrap_or_rewrite(Elab *e, Form *call, const Form *letvec) {
     Form *o = call->as.list.items[1];
     bool pure = ov_uw_pure_fresh_default(e, d);
     /* (a default that builds a container says what the Option holds) */
-    if (!pure && !ov_uw_form_optc(e, o, letvec, letvec ? letvec->as.list.len : 0, 0))
+    if (!pure && !ov_uw_form_optc(e, o, letvec, letvec ? lim : 0, 0))
         return NULL;
     /* (the constructors the match names: Option's own) */
     const Symbol *some = intern_cstr(e->st, "Some"), *none = intern_cstr(e->st, "None");

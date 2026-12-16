@@ -732,6 +732,19 @@ the flag forced on (a user experiments file enabling it for every fixture):
   Also fixed: a carrier sum built over its `let`'s own fresh Vec local, `(let [v
   (vec-of 1) d (Drag v 4)] ...)`, dropped neither (`ov_csum_fresh_over_locals`,
   fixture `owned-csum-over-let-local`).
+- **Let-bound conditional hand-off (2026-12-16).** A `match` or
+  `unwrap-or` bound by a `let` vector name leaked the half its arm did not
+  take ([owned-match-handoff-let-bound-leaks](../archive/owned-match-handoff-let-bound-leaks.md)).
+  - The walk now reads a `match` as it reads an `if`, so the default local
+    is dropped at the scope's end (`ov_cond_alias_other`).
+  - The bound value is dropped where the arm that takes the payload ran
+    (`ov_mixed_leaves`).
+  - The let pre-rewrite splices an `unwrap-or` binding, or the tail call's
+    `unwrap-or` argument, into the vector as that `match`.
+  - Fixture `owned-match-handoff-let-bound`.
+  - Results: suite 5224/0; forced on, 5030 passed with the same 194
+    failures as above; turi 4019/0; forced-on leak gate over the 319
+    unwrap/option/match/hand-off fixtures, 307 passed, 0 failed.
 - **`tests/run.sh` ignores a user experiments file.** It sets
   `XDG_CONFIG_HOME` to an empty temporary directory (UC-3), so
   `XDG_CONFIG_HOME=<dir with the flag> TUR_FORCE=1 bash tests/run.sh` runs

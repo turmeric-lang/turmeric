@@ -5885,6 +5885,166 @@ Expr *elab_let(Elab *e, const Form *call) {
          * o D)` becomes the `let` it is rewritten to here, so its default
          * joins this `let`'s vector as a hand-written one would.  Only when
          * no name of this vector is one the rewrite looks up.) */
+        /* (owned-match-handoff-let-bound-leaks: `(let [.. v (match ..)] v)`,
+         * the last binding's value the `let`'s, is `(let [..] (match ..))`:
+         * the tail whose arms hand on a payload or a default local is the
+         * shape the conditional hand-off settles.) */
+        if (call->as.list.len == 3 && call->as.list.items[1]->tag == F_VEC &&
+            call->as.list.items[1]->as.list.len >= 4 &&
+            call->as.list.items[1]->as.list.len % 2 == 0 &&
+            call->as.list.items[2]->tag == F_SYM) {
+            const Form *ob = call->as.list.items[1];
+            uint32_t n0 = ob->as.list.len;
+            const Form *nm = ob->as.list.items[n0 - 2];
+            Form *init = ob->as.list.items[n0 - 1];
+            const Form *hd = init && init->tag == F_LIST && init->as.list.len >= 3
+                                 ? init->as.list.items[0] : NULL;
+            bool plain = true;
+            for (uint32_t q = 0; q + 2 < n0; q += 2) {
+                const Form *bn = ob->as.list.items[q];
+                if (!bn || bn->tag != F_SYM || !bn->as.sym || bn->as.sym->name[0] == '^' ||
+                    strcmp(bn->as.sym->name, ":") == 0 || bn->as.sym == nm->as.sym ||
+                    (hd && hd->tag == F_SYM && bn->as.sym == hd->as.sym))
+                    plain = false;
+            }
+            {
+                const Form *pv = ob->as.list.items[n0 - 3];
+                if (pv && pv->tag == F_SYM && pv->as.sym && strcmp(pv->as.sym->name, ":") == 0)
+                    plain = false;
+            }
+            if (plain && nm->tag == F_SYM && nm->as.sym && nm->as.sym->name[0] != '^' &&
+                nm->as.sym == call->as.list.items[2]->as.sym && hd && hd->tag == F_SYM &&
+                hd->as.sym && (strcmp(hd->as.sym->name, "match") == 0 ||
+                               strcmp(hd->as.sym->name, "unwrap-or") == 0)) {
+                Form **bi = (Form **)arena_alloc(e->arena, (n0 - 2) * sizeof(Form *));
+                memcpy(bi, ob->as.list.items, (n0 - 2) * sizeof(Form *));
+                Form *li[3] = { call->as.list.items[0], form_vec(e->arena, ob->span, bi, n0 - 2),
+                                init };
+                call = form_list(e->arena, call->span, li, 3);
+            }
+        }
+        /* (owned-match-handoff-let-bound-leaks: the `let`'s one body form a
+         * call of a function, `(vec-len (unwrap-or o D))` with `o` bound in
+         * this vector, binds that argument here first, `__ov_uwa_N (unwrap-or
+         * o D)`, for the splice below: the arguments ahead of it are atoms,
+         * so nothing runs in another order.) */
+        if (call->as.list.len == 3 && call->as.list.items[1]->tag == F_VEC &&
+            call->as.list.items[2]->tag == F_LIST && call->as.list.items[1]->as.list.len < 30) {
+            const Form *ob = call->as.list.items[1];
+            Form *tc = call->as.list.items[2];
+            const Form *hd = tc->as.list.len >= 2 ? tc->as.list.items[0] : NULL;
+            const Binding *hb = hd && hd->tag == F_SYM && hd->as.sym
+                                    ? scope_lookup(e->scope, hd->as.sym) : NULL;
+            bool fn_ok = hb && hb->is_global && hb->type.kind == TY_FN;
+            for (uint32_t q = 0; fn_ok && q < ob->as.list.len; q++)
+                if (ob->as.list.items[q] && ob->as.list.items[q]->tag == F_SYM &&
+                    ob->as.list.items[q]->as.sym == hd->as.sym)
+                    fn_ok = false;
+            for (uint32_t j = 1; fn_ok && j < tc->as.list.len; j++) {
+                Form *a = tc->as.list.items[j];
+                if (!a) break;
+                bool uw = a->tag == F_LIST && a->as.list.len == 3 &&
+                          a->as.list.items[0]->tag == F_SYM && a->as.list.items[0]->as.sym &&
+                          strcmp(a->as.list.items[0]->as.sym->name, "unwrap-or") == 0 &&
+                          a->as.list.items[1]->tag == F_SYM;
+                bool bound = false;
+                for (uint32_t q = 0; uw && q < ob->as.list.len; q++)
+                    bound = bound || (ob->as.list.items[q]->tag == F_SYM &&
+                                      ob->as.list.items[q]->as.sym == a->as.list.items[1]->as.sym);
+                if (uw && bound) {
+                    char nm[40];
+                    snprintf(nm, sizeof nm, "__ov_uwa_%u", elab_fresh_id(e));
+                    Form *as = form_sym(e->arena, a->span, intern_cstr(e->st, nm));
+                    uint32_t n0 = ob->as.list.len;
+                    Form **bi = (Form **)arena_alloc(e->arena, (n0 + 2) * sizeof(Form *));
+                    memcpy(bi, ob->as.list.items, n0 * sizeof(Form *));
+                    bi[n0] = as;
+                    bi[n0 + 1] = a;
+                    Form **ti = (Form **)arena_alloc(e->arena, tc->as.list.len * sizeof(Form *));
+                    memcpy(ti, tc->as.list.items, tc->as.list.len * sizeof(Form *));
+                    ti[j] = as;
+                    Form *li[3] = { call->as.list.items[0], form_vec(e->arena, ob->span, bi, n0 + 2),
+                                    form_list(e->arena, tc->span, ti, tc->as.list.len) };
+                    call = form_list(e->arena, call->span, li, 3);
+                    break;
+                }
+                bool atom = a->tag == F_INT || a->tag == F_FLOAT || a->tag == F_STR ||
+                            a->tag == F_BOOL || a->tag == F_KEYWORD || a->tag == F_NIL ||
+                            (a->tag == F_SYM && a->as.sym && a->as.sym->name[0] != '^');
+                if (!atom) break;
+            }
+        }
+        /* (owned-match-handoff-let-bound-leaks: a binding `v (unwrap-or o
+         * D)` is spliced into this vector as the `let` it is rewritten to,
+         * `__ov_uwd_N D v (match o (Some x) x (None) __ov_uwd_N)`: the
+         * default is then a local of this `let`, dropped where the arm takes
+         * `o`'s payload, and `v` owns whichever it holds.  Only over a vector
+         * of plain `name init` / `name : T init` bindings, ahead of the
+         * binding naming none of the names the rewrite looks up.) */
+        if (call->as.list.len >= 3 && call->as.list.items[1]->tag == F_VEC &&
+            call->as.list.items[1]->as.list.len <= 32) {
+            const Form *ob = call->as.list.items[1];
+            Form *nb[96];
+            uint32_t nn = 0, i = 0;
+            bool changed = false, plain = true;
+            while (i < ob->as.list.len && plain) {
+                Form *nm = ob->as.list.items[i];
+                if (!nm || nm->tag != F_SYM || !nm->as.sym || nm->as.sym->name[0] == '^') {
+                    plain = false;
+                    break;
+                }
+                const char *nms = nm->as.sym->name;
+                bool ann = i + 1 < ob->as.list.len && ob->as.list.items[i + 1] &&
+                           ob->as.list.items[i + 1]->tag == F_SYM &&
+                           ob->as.list.items[i + 1]->as.sym &&
+                           strcmp(ob->as.list.items[i + 1]->as.sym->name, ":") == 0;
+                uint32_t vi = ann ? i + 3 : i + 1;
+                if (vi >= ob->as.list.len) {
+                    plain = false;
+                    break;
+                }
+                Form *init = ob->as.list.items[vi];
+                /* (`o` a call, bound here by the rewrite, or a name bound
+                 * ahead in this vector: its own hand-off is settled before
+                 * `v`'s, which reads it -- ov_mixed_leaves) */
+                bool here = false;
+                if (init && init->tag == F_LIST && init->as.list.len == 3) {
+                    const Form *o = init->as.list.items[1];
+                    here = o && o->tag != F_SYM;
+                    for (uint32_t q = 0; !here && o && q < i; q++)
+                        here = ob->as.list.items[q] && ob->as.list.items[q]->tag == F_SYM &&
+                               ob->as.list.items[q]->as.sym == o->as.sym;
+                }
+                Form *uw = here ? elab_owned_unwrap_or_rewrite_at(e, init, ob, i) : NULL;
+                if (uw && uw->tag == F_LIST && uw->as.list.len == 3 &&
+                    uw->as.list.items[0]->tag == F_SYM &&
+                    uw->as.list.items[0]->as.sym == e->sym_let &&
+                    uw->as.list.items[1]->tag == F_VEC) {
+                    const Form *lv = uw->as.list.items[1];
+                    for (uint32_t q = 0; q < lv->as.list.len; q++) nb[nn++] = lv->as.list.items[q];
+                    init = uw->as.list.items[2];
+                    changed = true;
+                }
+                for (uint32_t q = i; q < vi; q++) nb[nn++] = ob->as.list.items[q];
+                nb[nn++] = init;
+                i = vi + 1;
+                /* (a name the rewrite reads is rebound past here: stop) */
+                if (strcmp(nms, "unwrap-or") == 0 || strcmp(nms, "Some") == 0 ||
+                    strcmp(nms, "None") == 0) {
+                    plain = false;
+                    break;
+                }
+            }
+            if (plain && changed) {
+                Form **bi = (Form **)arena_alloc(e->arena, nn * sizeof(Form *));
+                memcpy(bi, nb, nn * sizeof(Form *));
+                uint32_t nl = call->as.list.len;
+                Form **li = (Form **)arena_alloc(e->arena, nl * sizeof(Form *));
+                memcpy(li, call->as.list.items, nl * sizeof(Form *));
+                li[1] = form_vec(e->arena, ob->span, bi, nn);
+                call = form_list(e->arena, call->span, li, nl);
+            }
+        }
         if (call->as.list.len >= 3 && call->as.list.items[1]->tag == F_VEC) {
             const Form *ob = call->as.list.items[1];
             Form *last = call->as.list.items[call->as.list.len - 1];

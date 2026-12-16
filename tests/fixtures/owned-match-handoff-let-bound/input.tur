@@ -1,0 +1,95 @@
+;; owned-match-handoff-let-bound-leaks (--enable=owned-containers): an
+;; optional container unwrapped with a default that is not built in place,
+;; the result bound by a `let` vector name.  Each shape used to leak the
+;; container the arm did not take -- the Option's payload, or the default:
+;;   (let [o (maybe-vec n) d (dflt) v (match o (Some w) w (None) d)] ...)
+;;   (let [o (maybe-vec n) v (unwrap-or o (dflt))] ...)
+;;   (let [o (maybe-vec n)] (vec-len (unwrap-or o (dflt))))
+;; Now `d` is dropped at the scope's end (the binding `v` is it on one arm
+;; only: ov_cond_alias_other reads the `match` as it reads an `if`), and `v`
+;; is dropped where the arm that takes `o`'s payload ran (ov_mixed_leaves'
+;; flag).  `unwrap-or` bound by a vector name, or the argument of the
+;; `let`'s tail call, is spliced into the vector as that `match`.
+;; Each runs in a loop inside a function, so a leak is not hidden by a
+;; reachable local of `main`.
+
+(defn maybe-vec [n : int] : (Option (Vec int))
+  (if (< n 0) (None) (Some (vec-of n n))))
+
+(defn dflt [] : (Vec int)
+  (vec-of 1 2 3))
+
+;; The hand-written match: payload or default local.
+(defn match-let [n : int] : int
+  (let [o (maybe-vec n)
+        d (dflt)
+        v (match o (Some w) w (None) d)]
+    (vec-len v)))
+
+;; The default bound first, the Option second.
+(defn match-let-swapped [n : int] : int
+  (let [d (dflt)
+        o (maybe-vec n)
+        v (match o (Some w) w (None) d)]
+    (vec-len v)))
+
+;; One arm a fresh container, the other the default local.
+(defn match-fresh-arm [n : int] : int
+  (let [o (maybe-vec n)
+        d (dflt)
+        v (match o (Some w) (vec-of 5) (None) d)]
+    (vec-len v)))
+
+;; The default local read again after the binding that may be it.
+(defn match-both-read [n : int] : int
+  (let [o (maybe-vec n)
+        d (dflt)
+        v (match o (Some w) w (None) d)]
+    (+ (vec-len v) (vec-len d))))
+
+;; unwrap-or bound by a vector name.
+(defn uw-let [n : int] : int
+  (let [o (maybe-vec n)
+        v (unwrap-or o (dflt))]
+    (vec-len v)))
+
+;; unwrap-or over a call, bound by a vector name.
+(defn uw-call [n : int] : int
+  (let [a 1
+        v (unwrap-or (maybe-vec n) (dflt))
+        b (vec-len v)]
+    (+ a b)))
+
+;; unwrap-or as the argument of the let's tail call.
+(defn uw-arg [n : int] : int
+  (let [o (maybe-vec n)]
+    (vec-len (unwrap-or o (dflt)))))
+
+;; The bound value handed on as the function's value: the caller owns it.
+(defn match-let-value [n : int] : (Vec int)
+  (let [o (maybe-vec n)
+        d (dflt)
+        v (match o (Some w) w (None) d)]
+    v))
+
+(defn run-all [n : int] : int
+  (+ (match-let n)
+     (match-let-swapped n)
+     (match-fresh-arm n)
+     (match-both-read n)
+     (uw-let n)
+     (uw-call n)
+     (uw-arg n)
+     (let [r (match-let-value n)]
+       (vec-len r))))
+
+(defn main [] : int
+  (println (run-all 2))
+  (println (run-all -2))
+  (let [^mut i 0
+        ^mut acc 0]
+    (while (< i 20)
+      (set! acc (+ acc (run-all 2) (run-all -2)))
+      (set! i (+ i 1)))
+    (println acc))
+  0)
