@@ -15016,7 +15016,8 @@ static Expr *ov_scope_drops(Elab *e, LetBinding *binds, uint32_t n_binds,
                 if (dsum_local && !(moved_during_init && moved_during_init[k]))
                     ov_mut_dsum_local(e, binds, n_binds, k, body, drops, &n_drops, 16, span);
                 /* ...and a `^mut` optional container local likewise. */
-                else if (optc_local && !(moved_during_init && moved_during_init[k]))
+                else if ((optc_local || csum_local) &&
+                         !(moved_during_init && moved_during_init[k]))
                     ov_mut_optc_local(e, binds, n_binds, k, body, drops, &n_drops, 16, span,
                                       false);
                 continue;
@@ -28336,6 +28337,8 @@ static void ov_mut_dsum_local(Elab *e, LetBinding *binds, uint32_t n_binds, uint
     const Expr *later[64];
     uint32_t nl = 0;
     for (uint32_t j = k + 1; j < n_binds; j++) later[nl++] = binds[j].init;
+    /* (a self call is one of this function's: set before the tail test) */
+    g_ov_cur_fn = e->current_fn_name;
     if (ov_scope_has_tail_use_later(v, binds + k + 1, nl, body)) return;
     /* Where each `set!` is: the later bindings' inits, then the body, each
      * free to have one only while no later binding before it holds a view. */
@@ -28491,12 +28494,23 @@ static void ov_mut_optc_local(Elab *e, LetBinding *binds, uint32_t n_binds, uint
                               Span span, bool mark_only) {
     Binding *v = binds[k].binding;
     if (!v || !v->name || !v->is_mut || v->is_mut_cell || v->is_global || v->is_param ||
-        *n_drops >= room || n_binds - k - 1 > 64 || !ov_optc_inner(&v->type, NULL))
+        *n_drops >= room || n_binds - k - 1 > 64)
         return;
-    if (!ov_optc_fresh(binds[k].init, 0)) return;
+    /* (mut-container-sum-local-set-leaks: a carrier sum of containers --
+     * `(Result (Vec int) cstr)` -- the same way, by its own freshness and
+     * free; the scope frees the last value, and a value handed on is left
+     * as it was) */
+    bool csum = !ov_optc_inner(&v->type, NULL) && ov_csum_local_type(&v->type) &&
+                !ov_dsum_def(&v->type);
+    if (!csum && !ov_optc_inner(&v->type, NULL)) return;
+    if (csum && mark_only) return;
+    if (csum ? !ov_csum_fresh(binds[k].init, 0) : !ov_optc_fresh(binds[k].init, 0)) return;
     const Expr *later[64];
     uint32_t nl = 0;
     for (uint32_t j = k + 1; j < n_binds; j++) later[nl++] = binds[j].init;
+    /* (the function a self call names: this one, before the tail test reads
+     * it -- not whichever function the last check ran in) */
+    g_ov_cur_fn = e->current_fn_name;
     if (ov_scope_has_tail_use_later(v, binds + k + 1, nl, body)) return;
     OvMds m;
     memset(&m, 0, sizeof m);
@@ -28512,7 +28526,7 @@ static void ov_mut_optc_local(Elab *e, LetBinding *binds, uint32_t n_binds, uint
     /* Each new value fresh, and naming the local only to lend it. */
     for (uint32_t i = 0; i < m.n; i++) {
         const Expr *nv = m.sets[i]->as.set_.value;
-        if (!ov_optc_fresh(nv, 0)) return;
+        if (csum ? !ov_csum_fresh(nv, 0) : !ov_optc_fresh(nv, 0)) return;
         OvWalk vw;
         memset(&vw, 0, sizeof vw);
         vw.v = v;
@@ -28565,6 +28579,7 @@ static void ov_mut_optc_local(Elab *e, LetBinding *binds, uint32_t n_binds, uint
     g_ov_later_lb = NULL;
     g_ov_later_n = 0;
     if (!sok || freed || w.overflow || w.n_alias || tent.n) return;
+    if (csum && hand) return;
     /* (the interpreter frees nothing, but a value handed on is fresh to its
      * consumer there too, so R1 decides the same on every engine) */
     if (mark_only) {
@@ -28584,7 +28599,9 @@ static void ov_mut_optc_local(Elab *e, LetBinding *binds, uint32_t n_binds, uint
     bool was_moved = named->is_moved;
     Span moved_at = named->moved_at;
     named->is_moved = false;
-    Expr *call = elab_form(e, ov_optc_free_named(e, &v->type, v->name->name, span));
+    g_ov_csum_free_local = csum;
+    Expr *call = elab_form(e, csum ? ov_csum_free_named(e, &v->type, v->name->name, 0, span)
+                                   : ov_optc_free_named(e, &v->type, v->name->name, span));
     Expr *kcalls[16];
     for (uint32_t k2 = 0; call && hand && k2 < h.n_keep && k2 < 16; k2++)
         if (!(kcalls[k2] = elab_form(e, ov_optc_free_named(e, &v->type, v->name->name, span))))
@@ -28600,7 +28617,8 @@ static void ov_mut_optc_local(Elab *e, LetBinding *binds, uint32_t n_binds, uint
         scope_add(&tmp, olds[i]);
         Scope *saved = e->scope;
         e->scope = &tmp;
-        frees[i] = elab_form(e, ov_optc_free_named(e, &v->type, "__ov_mut_old", sp));
+        frees[i] = elab_form(e, csum ? ov_csum_free_named(e, &v->type, "__ov_mut_old", 0, sp)
+                                     : ov_optc_free_named(e, &v->type, "__ov_mut_old", sp));
         e->scope = saved;
         scope_free(&tmp);
         if (!frees[i]) call = NULL;
@@ -28608,6 +28626,7 @@ static void ov_mut_optc_local(Elab *e, LetBinding *binds, uint32_t n_binds, uint
     named->is_moved = was_moved;
     named->moved_at = moved_at;
     g_ov_building_drop = sb;
+    g_ov_csum_free_local = false;
     if (!call) return;
     if (named != v) {
         OvRetarget r = { named, v };

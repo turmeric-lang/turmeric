@@ -4224,6 +4224,25 @@ R1's own rule; any other local moved in (using it again is
        Handing the cell's value to an `^own` slot is TUR-E0719
        (`errors/owned-mut-optc-captured-handed-to-own`): a lambda still
        reads it. Fixture `owned-mut-optc-local` (leak-checked).
+     - **A `^mut` carrier-sum local** (2026-12-16). `(let [^mut s (mk k)]
+       (set! s (mk 5)) (rl s))` over a `(Result (Vec int) cstr)` leaked
+       every Vec it held, as the optional container did. The same rewrite
+       takes it now, by the sum's own freshness (`ov_csum_fresh`) and free
+       (`ov_csum_free_named`): each `set!` to a fresh value frees the value
+       it replaces, and the scope frees the last -- in a loop, on a `when`,
+       on one arm of an `if`. Narrower than the optional container: a value
+       the scope hands on (the let's value, a `return`) is left as it was,
+       and so is the interpreter's R1 (no `mark_only` pass). A sum that also
+       holds closures frees its containers; its closures still leak
+       ([mixed-container-closure-sum-local-partly-leaks](../reported/mixed-container-closure-sum-local-partly-leaks.md)).
+       Fixed with it: `ov_mut_optc_local` and `ov_mut_dsum_local` ran their
+       tail-use test before setting the current function, so a tail call of
+       whichever function was checked last read as a self call (a back
+       edge), and the local was declined. Fixtures
+       `owned-mut-container-sum-local-set` (leak-checked; 9536 B in 342
+       allocations before) and `owned-mut-container-sum-local-kept` (values:
+       a view across a `set!`, a value built from the old one, a copy, a
+       global, a stored binder, an early `return`).
      - **A container of `(Result C E)`, and a sum local of containers and
        closures** (2026-12-06). A `(Vec (Result (Vec int) cstr))` (or a
        MutableMap or Map of one) leaked every element's Vec: a by-value sum
