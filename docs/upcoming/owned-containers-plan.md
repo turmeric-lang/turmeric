@@ -791,6 +791,14 @@ the flag forced on (a user experiments file enabling it for every fixture):
     call hands back a sub-node of it.
   - Fixture `owned-csum-node-over-borrowed-container` (7728 B in 302
     allocations before).
+  - The recursive kind: a function that builds every node of its value
+    over containers it may not own -- `(Cons v (mk (- n 1) v))` -- has
+    `owned_dsum_spine_fresh` (`ov_spine_tail`). A caller that binds a call of
+    it and only lends the local frees the nodes alone with
+    `tur-owned-spine-walk` (`stdlib/vec.tur`), which reads the sum walk's
+    table and skips every container (`ov_dsum_spine_drop`). Fixture
+    `owned-dsum-spine-over-borrowed-containers` (6240 B in 260 allocations
+    before).
 - **`tests/run.sh` ignores a user experiments file.** It sets
   `XDG_CONFIG_HOME` to an empty temporary directory (UC-3), so
   `XDG_CONFIG_HOME=<dir with the flag> TUR_FORCE=1 bash tests/run.sh` runs

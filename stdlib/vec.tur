@@ -1016,6 +1016,37 @@
   }
   return 0;
   ```)
+;;; tur-owned-spine-walk -- internal (P5): free the nodes of a deep sum whose containers are owned elsewhere, by its tur-owned-sum-table, leaving the containers (codes > 0) alone.
+(defn tur-owned-spine-walk [tab : int w : int] : int
+  ```c
+  const int64_t *t = (const int64_t *)(intptr_t)tab;
+  if (!t) return 0;
+  while (w) {
+      char *node = (char *)(intptr_t)w;
+      int tag = *(int *)(node + t[0]);
+      int64_t next = 0;
+      const int64_t *p = t + 2;
+      for (int64_t c = 0; c < t[1]; c++) {
+          int64_t m = p[1];
+          if (p[0] == tag) {
+              for (int64_t j = 0; j < m; j++) {
+                  int64_t v = *(int64_t *)(node + p[2 + 3 * j]), code = p[3 + 3 * j];
+                  if (!v) continue;
+                  if (code == -2) TUR_REGION_FREE((void *)(intptr_t)v);
+                  else if (code == -5) {
+                      if (next) (void)__TUR_CNAME_tur-owned-spine-walk__(tab, next);
+                      next = v;
+                  }
+              }
+              break;
+          }
+          p += 2 + 3 * m;
+      }
+      TUR_REGION_FREE(node);
+      w = next;
+  }
+  return 0;
+  ```)
 ;;; tur-owned-box-release -- internal (P7): free the box of a boxed struct field a struct place's set! let go of (what was in it is freed by path).
 (defn tur-owned-box-release [w : int] : nil
   ```c

@@ -1,0 +1,81 @@
+;; sum-with-container-arm-node-never-freed, the recursive case, flag on: a
+;; function that builds every node of a list over a Vec it is handed --
+;; `(Cons v (mk (- n 1) v))` -- returns a list that is not fresh (its Vecs
+;; are the caller's), so the walk that frees nodes and Vecs together does not
+;; apply, and every node leaked.  Such a function now carries a fact (its
+;; spine is fresh), and a caller that only lends the list frees its nodes
+;; alone (`tur-owned-spine-walk`); the Vecs stay their owners'.  Leak-checked.
+
+(defdata L (Nil) (Cons (Vec int) L))
+
+(defn mk [n : int v : (Vec int)] : L
+  (if (= n 0) (Nil) (Cons v (mk (- n 1) v))))
+
+;; a node over a second Vec, then mk's spine
+(defn two [v : (Vec int) w : (Vec int) n : int] : L
+  (Cons w (mk n v)))
+
+(defn total [^borrow l : L] : int
+  (match l
+    (Nil)      0
+    (Cons v r) (+ (vec-len v) (total r))))
+
+(defn by-value [l : L] : int
+  (match l
+    (Nil)      0
+    (Cons v r) (+ 1 (by-value r))))
+
+;; read by a later binding, the Vec freed by hand
+(defn later [n : int] : int
+  (let [v (vec-of 1 2 3)
+        l (mk n v)
+        t (total l)]
+    (vec-free v)
+    t))
+
+;; read in the body
+(defn in-body [n : int] : int
+  (let [v (vec-of 1 2 3)
+        l (mk n v)]
+    (let [t (total l)]
+      (vec-free v)
+      t)))
+
+;; a match on it, its tail read
+(defn matched [n : int] : int
+  (let [v (vec-of 1 2 3 4)
+        l (mk n v)
+        t (match l
+            (Cons x r) (total r)
+            (Nil)      0)]
+    (vec-free v)
+    t))
+
+;; handed by value to a reader
+(defn lent [n : int] : int
+  (let [v (vec-of 1)
+        l (mk n v)
+        t (by-value l)]
+    (vec-free v)
+    t))
+
+;; two Vecs, one spine
+(defn composed [n : int] : int
+  (let [v (vec-of 1 2)
+        w (vec-of 9 9 9)
+        l (two v w n)
+        t (total l)]
+    (vec-free v)
+    (vec-free w)
+    t))
+
+(defn run [f : (fn [int] int) i : int acc : int] : int
+  (if (< i 20) (run f (+ i 1) (+ acc (f (mod i 5)))) acc))
+
+(defn main [] : int
+  (println (run later 0 0))
+  (println (run in-body 0 0))
+  (println (run matched 0 0))
+  (println (run lent 0 0))
+  (println (run composed 0 0))
+  0)

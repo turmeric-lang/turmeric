@@ -1434,6 +1434,13 @@ struct Binding {
      * the call's value (elab_owned_hoist_fresh_args), and the call is fresh
      * where that argument is. */
     uint32_t            owned_dsum_part_param_mask;
+    /* sum-with-container-arm-node-never-freed: this function returns, on
+     * every path, a deep sum each of whose nodes it built -- a constructor
+     * whose sub-nodes are such constructors or calls of such functions, its
+     * own included -- over containers it may not own (`(Cons v (mk (- n 1)
+     * v))`).  A caller that binds a call of it and only lends the local frees
+     * the nodes alone (tur-owned-spine-walk). */
+    bool                owned_dsum_spine_fresh;
     /* owned-containers-plan P5: the deep sum parameters this function
      * rebuilds its value from -- `(defn app [a : L b : L] : L (match a (Nil)
      * b (Cons v r) (Cons v (app r b))))`: taking each for fresh, and what a

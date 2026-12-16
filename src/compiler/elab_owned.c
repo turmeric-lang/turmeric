@@ -1023,6 +1023,8 @@ static bool g_ov_any_container_place;
 #define OV_DSUM_PLACE 12
 static const AdtDef *ov_dsum_def(const Type *t);
 static bool ov_dsum_fresh(const Expr *x);
+static bool ov_spine_def_ok(const AdtDef *d);
+static bool ov_spine_tail(const Binding *self, const AdtDef *d, const Expr *x, int k);
 static bool ov_dsum_rets_fresh(const Expr *body);
 static bool ov_dsum_body_fresh(const Expr *body);
 static bool ov_dsum_fresh_over_locals(const LetBinding *binds, uint32_t n_binds, uint32_t k,
@@ -7058,6 +7060,12 @@ static void owned_vec_infer_masks_body(Binding *b, Binding *const *params, uint3
             b->owned_dsum_own_param_mask = ov_rb_infer(b, params, n_params, body);
         for (uint32_t i = 0; i < n_params && i < 32; i++)
             if (b->owned_dsum_own_param_mask & (1u << i)) ov_rb_attach(params[i]);
+        /* ...or, failing all of those, one whose nodes it builds over
+         * containers it may not own. */
+        b->owned_dsum_spine_fresh = false;
+        if (!b->owned_returns_fresh_sum && !rets && rt->kind == TY_ADT &&
+            ov_spine_def_ok(rt->as.adt_.def))
+            b->owned_dsum_spine_fresh = ov_spine_tail(b, rt->as.adt_.def, body, 0);
     }
     /* P5: a struct of containers it builds over containers it was handed --
      * not a rebuild, whose value is fresh or its source's already. */
@@ -14881,6 +14889,75 @@ static void ov_cell_own(Elab *e, LetBinding *binds, uint32_t n_binds, uint32_t k
  * the node alone, when the rest of the scope only lends `v`.  The
  * containers stay their owners'.  NULL otherwise: a leak, as before.  Not
  * for a sum that holds a closure (the base drop's) or a sub-node. */
+/* sum-with-container-arm-node-never-freed: the drop of the deep sum local
+ * binds[k] (`v`) bound to a call of a function that builds every node of its
+ * value over containers it may not own (owned_dsum_spine_fresh) --
+ * `(let [v (vec-of 1 2 3) l (mk n v)] (total l))`:
+ * `(defer (tur-owned-spine-walk (tur-owned-sum-table (& v)) (tur-owned-sum-word
+ * (& v))))`, the nodes alone, when the rest of the scope only lends `v`.
+ * NULL otherwise: a leak, as before. */
+static Expr *ov_dsum_spine_drop(Elab *e, LetBinding *binds, uint32_t n_binds, uint32_t k,
+                                Expr *body, Span span) {
+    Binding *v = binds[k].binding;
+    if (g_interpret_mode || !v || !v->name || v->is_mut || v->is_mut_cell || v->is_global ||
+        v->is_param || n_binds - k - 1 > 64 || v->type.kind != TY_ADT)
+        return NULL;
+    const Expr *c = ov_peel(binds[k].init);
+    if (!c || c->kind != EX_CALL || c->as.call_.fn_expr || c->as.call_.ctor ||
+        !call_dispatch_is_static(c))
+        return NULL;
+    const Binding *fb = c->as.call_.fn_binding;
+    if (!fb || !fb->is_global || !fb->owned_dsum_spine_fresh || !ov_facts_final(fb) ||
+        fb->name == e->current_fn_name || !ov_spine_def_ok(v->type.as.adt_.def))
+        return NULL;
+    const Expr *later[64];
+    uint32_t nl = 0;
+    for (uint32_t j = k + 1; j < n_binds; j++) later[nl++] = binds[j].init;
+    g_ov_cur_fn = e->current_fn_name;
+    if (ov_scope_has_tail_use_later(v, binds + k + 1, nl, body)) return NULL;
+    OvWalk w;
+    memset(&w, 0, sizeof w);
+    w.v = v;
+    const LetBinding *slb = g_ov_later_lb;
+    uint32_t sln = g_ov_later_n;
+    g_ov_later_lb = binds + k + 1;
+    g_ov_later_n = nl;
+    OvTentSet tent;
+    tent.n = 0;
+    g_ov_tent = &tent;
+    bool freed = false;
+    bool ok = ov_scope_walk(&w, later, nl, body, /*body_value_free=*/false, &freed);
+    g_ov_tent = NULL;
+    g_ov_later_lb = slb;
+    g_ov_later_n = sln;
+    if (!ok || freed || tent.n || w.n_sets || w.n_rets || w.n_alias || w.n_reinit ||
+        w.n_reinit_cond || w.overflow)
+        return NULL;
+    if (ov_drop_name_target(e, v) != v) return NULL;
+    Arena *a = e->arena;
+    Form *ref_i[2] = { form_sym(a, span, intern_cstr(e->st, "&")), form_sym(a, span, v->name) };
+    Form *ref2_i[2] = { form_sym(a, span, intern_cstr(e->st, "&")), form_sym(a, span, v->name) };
+    Form *tab_i[2] = { form_sym(a, span, intern_cstr(e->st, "tur-owned-sum-table")),
+                       form_list(a, span, ref_i, 2) };
+    Form *w_i[2] = { form_sym(a, span, intern_cstr(e->st, "tur-owned-sum-word")),
+                     form_list(a, span, ref2_i, 2) };
+    Form *walk_i[3] = { form_sym(a, span, intern_cstr(e->st, "tur-owned-spine-walk")),
+                        form_list(a, span, tab_i, 2), form_list(a, span, w_i, 2) };
+    bool saved = g_ov_building_drop;
+    g_ov_building_drop = true;
+    bool was_moved = v->is_moved;
+    Span moved_at = v->moved_at;
+    v->is_moved = false;
+    Expr *call = elab_form(e, form_list(a, span, walk_i, 3));
+    v->is_moved = was_moved;
+    v->moved_at = moved_at;
+    g_ov_building_drop = saved;
+    if (!call) return NULL;
+    experiment_warn_if_used("owned-containers");
+    v->owned_dsum_walked = true;
+    return ov_drop_defer(e, call, span);
+}
+
 static Expr *ov_csum_node_only_drop(Elab *e, LetBinding *binds, uint32_t n_binds, uint32_t k,
                                     Expr *body, Span span) {
     Binding *v = binds[k].binding;
@@ -15131,6 +15208,13 @@ static Expr *ov_scope_drops(Elab *e, LetBinding *binds, uint32_t n_binds,
                                    !ov_dsum_fresh_over_locals(binds, n_binds, k, body)
                              : !ov_csum_fresh(binds[k].init, 0) &&
                                    !ov_csum_fresh_over_locals(binds, n_binds, k, body)) {
+                /* ...and a deep sum a call built node by node over
+                 * containers it may not own (owned_dsum_spine_fresh): its
+                 * nodes alone. */
+                if (dsum_local && n_drops < 16) {
+                    Expr *sd = ov_dsum_spine_drop(e, binds, n_binds, k, body, span);
+                    if (sd) drops[n_drops++] = sd;
+                }
                 /* sum-with-container-arm-node-never-freed: a carrier node
                  * its `let` builds over containers someone else owns --
                  * `(let [v (vec-of 1 2 3) d (Drag v 4)] (weight d)
@@ -27112,6 +27196,73 @@ static bool ov_dsum_rets_fresh(const Expr *body) {
     bool ok = true;
     (void)ov_dsret_visit(body, &ok);
     return ok;
+}
+
+/* ---- sum-with-container-arm-node-never-freed: a spine built fresh ------- *
+ *
+ * owned_dsum_spine_fresh: every node of the value is built by this call, its
+ * containers anyone's.  Strict on purpose: a node reaches the value only as a
+ * constructor or as a call of a function with the fact (this one included),
+ * never through a local, so no node of it is held anywhere else.  The def's
+ * fields are containers, values the walk leaves alone, struct boxes of the
+ * node's own, and nodes of the def itself (no other deep sum). */
+static bool ov_spine_def_ok(const AdtDef *d) {
+    if (!d) return false;
+    Type t = type_adt((AdtDef *)d);
+    if (ov_dsum_def(&t) != d) return false;
+    for (uint32_t ci = 0; ci < d->n_ctors; ci++) {
+        if (!d->ctors[ci]) return false;
+        for (uint32_t fi = 0; fi < d->ctors[ci]->n_fields; fi++) {
+            int64_t c = ov_dsum_field_code(d, ci, fi);
+            if (c == OV_DS_BAD || c == OV_DS_OTHER) return false;
+        }
+    }
+    return true;
+}
+static bool ov_spine_tail(const Binding *self, const AdtDef *d, const Expr *x, int k) {
+    x = ov_peel(x);
+    if (!x || k > 32) return false;
+    switch (x->kind) {
+        case EX_CALL: {
+            if (x->as.call_.fn_expr) return false;
+            const CtorDef *c = x->as.call_.ctor;
+            if (c) {
+                uint32_t ci = UINT32_MAX;
+                for (uint32_t i = 0; i < d->n_ctors; i++)
+                    if (d->ctors[i] == c) ci = i;
+                if (ci == UINT32_MAX || x->as.call_.n_args != c->n_fields) return false;
+                for (uint32_t fi = 0; fi < c->n_fields; fi++)
+                    if (ov_dsum_field_code(d, ci, fi) == OV_DS_SELF &&
+                        !ov_spine_tail(self, d, x->as.call_.args[fi], k + 1))
+                        return false;
+                return true;
+            }
+            if (!call_dispatch_is_static(x)) return false;
+            const Binding *fb = x->as.call_.fn_binding;
+            if (!fb) return false;
+            if (fb == self) return true;
+            return fb->is_global && ov_facts_final(fb) &&
+                   (fb->owned_dsum_spine_fresh || fb->owned_returns_fresh_sum) &&
+                   x->type.kind == TY_ADT && x->type.as.adt_.def == d;
+        }
+        case EX_IF:
+            return x->as.if_.else_or_null && ov_spine_tail(self, d, x->as.if_.then_, k + 1) &&
+                   ov_spine_tail(self, d, x->as.if_.else_or_null, k + 1);
+        case EX_DO: {
+            uint32_t nv = ov_do_value_items(x);
+            return nv && ov_spine_tail(self, d, x->as.do_.items[nv - 1], k + 1);
+        }
+        case EX_LET:
+        case EX_LETREC:
+            return ov_spine_tail(self, d, x->as.let_.body, k + 1);
+        case EX_MATCH:
+            if (!x->as.match_.n_arms || x->as.match_.non_exhaustive) return false;
+            for (uint32_t i = 0; i < x->as.match_.n_arms; i++)
+                if (!ov_spine_tail(self, d, x->as.match_.arms[i].body, k + 1)) return false;
+            return true;
+        default:
+            return false;
+    }
 }
 
 /* ---- P5: rebuild parameters (owned_dsum_own_param_mask) ----------------- *

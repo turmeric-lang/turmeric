@@ -190,14 +190,39 @@ walk, `ov_part_later_init`).
 Fixture `owned-csum-node-over-borrowed-container` (leak-checked, flag on;
 the interpreter prints the same lines; 7728 B in 302 allocations before).
 
+**The recursive case is fixed too, under the flag (later 2026-12-16).**
+`sum-with-container-arm-recursive-byvalue` leaked its spine with the flag on,
+14,328 B in 597 allocations. `mk` builds every node over the caller's Vec,
+so the list is not fresh, and the deep-sum walk (`tur-owned-sum-walk`) frees
+Vecs along with nodes. The fix has three parts:
+
+- A new fact, `owned_dsum_spine_fresh` (`ov_spine_tail`). A function has it
+  when every leaf of its value is a constructor, or a call of a function
+  that has the fact or returns a fresh sum (itself included). Each sub-node
+  argument of such a constructor must be one of those too, never a local,
+  so no node is held anywhere else. The def's fields may only be
+  containers, plain values, the node's own struct boxes and nodes of the
+  def itself (`ov_spine_def_ok`).
+- A spine-only runtime walk, `tur-owned-spine-walk` (`stdlib/vec.tur`). It
+  reads the same table as `tur-owned-sum-walk` and frees the nodes and
+  their struct boxes, but never a container.
+- A scope drop for a deep-sum local bound to a call of such a function
+  (`ov_dsum_spine_drop`). It applies when the local is not fresh and the
+  rest of the scope only lends it.
+
+The fixture now runs clean with the flag on. Fixture
+`owned-dsum-spine-over-borrowed-containers` (leak-checked, flag on; the
+interpreter prints the same lines; 6240 B in 260 allocations before)
+covers a later binding, the body, a `match` reading the tail, a reader
+taking the list by value, and a function that adds a node over a second
+Vec to such a spine.
+
 Still open, flag on:
 
-- **The recursive case.** `sum-with-container-arm-recursive-byvalue` still
-  leaks its spine: 14,328 B in 597 allocations. `mk` builds every node over
-  the caller's Vec, so the list is not fresh, and the deep-sum walk
-  (`tur-owned-sum-walk`) frees containers along with nodes. A fix needs a
-  spine-only walk table, plus a fact for a function that returns fresh
-  nodes over borrowed containers.
+- **A sub-node handed out of such a list.** In `(let [l (mk n v)] (match l
+  (Cons x r) r (Nil) (Nil)))`, the tail leaves the scope, so nothing is
+  freed. A list a lambda captures, or one handed to a function that keeps
+  it, is left alone as well.
 - **The shared Vec itself.** In `(g v n)`, where `g` builds a node over its
   parameter `v`, the caller does not free `v`, because `g` may keep it.
 
