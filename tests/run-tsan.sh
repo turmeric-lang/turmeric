@@ -12,7 +12,7 @@
 #
 #   cmake -S . -B build-tsan -DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_VERSION_MINIMUM=3.5
 #   cmake --build build-tsan -j
-#   TUR=./build-tsan/tur timeout 720 bash tests/run-tsan.sh
+#   TUR=./build-tsan/tur bash tests/run-tsan.sh
 #
 # or `tur run test-tsan`, which does all three.
 #

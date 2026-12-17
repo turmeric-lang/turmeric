@@ -102,10 +102,9 @@ jobs:
         id: run
         run: |
           set +e
-          # CLAUDE.md: every suite run carries the 12-minute timeout.  These
-          # are ~57 min together, so the budget is the job's timeout-minutes
-          # above and ctest's own per-test TIMEOUT properties, not a wrapper
-          # here -- a `timeout 720` would kill the matrix at 40% done.
+          # These are ~57 min together, so the budget is the job's
+          # timeout-minutes above and ctest's own per-test TIMEOUT properties,
+          # not a `timeout` wrapper here.
           # DERIVED from tests/ctest-parts.py, not listed here: the pattern is
           # exactly the suites the macOS PR leg skips (NIGHTLY_ONLY) plus the
           # ones it only samples (SAMPLED).  So moving a suite back onto the PR
@@ -133,8 +132,8 @@ jobs:
       # exactly like coverage.  So the set comes from the markers on disk, each
       # harness must report that many PASSES with nothing skipped, and an empty
       # set is itself an error.  TUR_FORCE=1 so a stamp-cache hit can never
-      # stand in for a run.  The 12-minute CLAUDE.md bound applies per harness
-      # run.
+      # stand in for a run.  The `gtimeout 720` on each harness
+      # is a hang fence for this small filtered set, not a repo-wide rule.
       - name: Run the stress fixtures at full size
         id: stress
         run: |

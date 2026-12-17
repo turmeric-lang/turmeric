@@ -57,7 +57,8 @@ jobs:
       - name: Smoke check (tur --version must not hang)
         run: timeout 60 ./build-tsan/tur --version
 
-      # CLAUDE.md: every suite run carries the 12-minute timeout.
+      # A hang fence for this one harness, well above its usual run; the job's
+      # timeout-minutes is the outer bound.
       - name: Run the concurrency fixtures under TSan
         id: run
         env:
@@ -100,7 +101,7 @@ jobs:
             --fingerprint tsan "$sig" \
             --tag exit_code="$RC" \
             --run-url "$RUN_URL" \
-            --note "An exit 66 is a TSan report; the race is in the fixture's stderr in the attached log. Reproduce locally with a non-ASan tur: TUR=<it> timeout 720 bash tests/run-tsan.sh (that script's header has the commands). A fixture TSan itself cannot run goes in its EXCLUDE list with the reason beside it." \
+            --note "An exit 66 is a TSan report; the race is in the fixture's stderr in the attached log. Reproduce locally with a non-ASan tur: TUR=<it> bash tests/run-tsan.sh (that script's header has the commands). A fixture TSan itself cannot run goes in its EXCLUDE list with the reason beside it." \
             --log tsan-failures.txt \
             --attach tsan.log || rc=$?
           echo "rc=$rc" >> "$GITHUB_OUTPUT"

@@ -160,7 +160,7 @@ looks like:
 
 ```justfile
 test: build doctest
-    timeout 720 ctest -j "$(getconf _NPROCESSORS_ONLN)" --output-on-failure --progress --test-dir build
+    ctest -j "$(getconf _NPROCESSORS_ONLN)" --output-on-failure --progress --test-dir build
 ```
 
 **The job count must be explicit.** A bare `ctest -j` looks like it asks for
@@ -174,10 +174,11 @@ which is how this section's own snippet came to document a no-op. Use
 `getconf _NPROCESSORS_ONLN`: `nproc` is GNU coreutils only, and macOS has
 neither it nor a value-less `-j` on the CMake it ships.
 
-The cap is 12 minutes, not 5: `tests/run.sh` alone is ~265s on a 4-core box
-and is `RUN_SERIAL`, so a 300s cap kills the whole suite on any machine
-slower than the one it was tuned on -- and the kill looks like a hang, not a
-timeout. 12 minutes is the repo-wide suite timeout; see CLAUDE.md.
+The recipe carries no outer `timeout`. It had one (300s, then 720s), and each
+was outgrown by the corpus: a cap on the whole run kills every suite that had
+not started yet, and the kill looks like a hang, not a timeout. The bounds
+that name what was slow are ctest's per-target `TIMEOUT` properties and each
+harness's per-case timeout (section 10).
 
 Under parallel `ctest`, end-to-end wall time is bounded by the slowest
 single target (usually `tests/run.sh` cold), not the sum. Removing the
@@ -729,12 +730,12 @@ backend.
 
 ## 10. Timeout budget
 
-`bash tests/run.sh` is expected to complete in ~4-5 minutes end-to-end and
-**must** always be invoked with a 12-minute (`timeout: 720000`) budget --
-see the top-level `CLAUDE.md` "Test Suite Timeout" rule. If a run stretches
-to 15-20 minutes, suspect CPU contention (overlapping suite runs), not a
-hang: per-fixture *run* timeouts already cap at 10s, so a genuine runtime
-loop surfaces as `FAIL`, not an indefinite stall.
+`bash tests/run.sh` takes about 9 minutes cold on an idle 4-core box (521s
+for 5134 fixtures, measured 2026-12-17) and has no outer cap: do not wrap it
+in `timeout`, and do not split one run into slices to fit a tool's time
+limit. If a run stretches far past that, suspect CPU contention (overlapping
+suite runs), not a hang: per-fixture *run* timeouts already cap at 10s, so a
+genuine runtime loop surfaces as `FAIL`, not an indefinite stall.
 
 ### Where the per-case bounds are, harness by harness
 

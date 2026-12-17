@@ -94,20 +94,6 @@ has already cost a closed PR (mir#8, 2026-10-10). So:
   is left for the user to clean up. If a PR closes anyway, tell the user, and
   open a replacement from the same head against the default branch.
 
-## Test Suite Timeout -- STRICT RULE
-
-**Every single test suite run, NO EXCEPTIONS, MUST be invoked with a 12
-minute (720000ms) timeout.** This applies to `bash tests/run.sh`, any
-ctest invocation, any spice-side suite, any subset run, every time.
-
-- `Bash` tool: pass `timeout: 720000`.
-- Shell directly: wrap in `timeout 720 ...` (or platform equivalent).
-
-If a test suite run is invoked without a 12-minute timeout, you have
-failed the rule -- stop, cancel, and re-run with the timeout. No
-exceptions for "quick" runs, no exceptions for "just one fixture", no
-exceptions for "I'll be fast." Always 12 minutes.
-
 ## No Lazy `:int` Stand-Ins -- STRICT RULE
 
 Typing a request handle, response handle, ctx, server, connection, file,
@@ -541,11 +527,17 @@ against it.
 
 ### Test suite size and runtime -- READ BEFORE ASSUMING A HANG
 
-`bash tests/run.sh` runs **~1442 fixtures** and a **clean** run completes in
-**~4-5 minutes** (≈265s measured on a 4-core box; it parallelizes across
-`nproc`). Expect roughly this number and this duration.
+`bash tests/run.sh` runs **~5130 fixtures** and a **clean** cold run completes
+in **~9 minutes** (521s measured on an idle 4-core box, 2026-12-17; it
+parallelizes across `nproc`). Expect roughly this number and this duration.
 
-- A wall-clock far above ~5 min (e.g. 15-20 min) almost always means **CPU
+**There is no suite timeout.** Start a full run once, in the background, and
+read its summary when it ends. Do not wrap it in `timeout`, and do not cut a
+suite into shards or name ranges to fit a tool's time limit -- a 12-minute
+cap used to be a rule here, the corpus outgrew it, and what it produced was
+killed runs followed by the rest of the suite parcelled out by hand.
+
+- A wall-clock far above ~9 min (e.g. 20-30 min) almost always means **CPU
   contention** -- another suite run, build, or sweep competing for the same
   cores -- **not** a hang. Check for concurrent `tur`/`run.sh` processes before
   concluding anything is stuck, and don't launch overlapping full-suite runs.
@@ -553,8 +545,8 @@ against it.
   so a genuine runtime infinite loop surfaces as a **FAIL**, not an indefinite
   stall. An indefinite stall would have to be in an *untimed* compile phase
   (`emit-c`/`build`); those are rare and worth pinpointing with a timeout sweep.
-- The expected result is `summary: 1442 passed, 0 failed` (the exact count
-  shifts as fixtures are added/removed -- treat it as "~1440", not a hard gate).
+- The expected result is `summary: 5134 passed, 0 failed` (the exact count
+  shifts as fixtures are added/removed -- treat it as "~5130", not a hard gate).
 
 ### Overlapping runs cause false FAILURES, not just slowness -- READ THIS TOO
 

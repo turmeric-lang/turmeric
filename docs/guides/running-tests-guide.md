@@ -21,13 +21,17 @@ elsewhere:
 - [diagnosing-the-compiler-guide.md](diagnosing-the-compiler-guide.md) --
   debugging the compiler once a test has told you something is wrong.
 
-Two rules hold for every command below:
+One rule holds for every command below:
 
-- **Wrap every suite run in a 12-minute timeout** (`timeout 720 ...`, or
-  `timeout: 720000` in the Bash tool). See CLAUDE.md.
 - **Run one suite at a time.** Two suites, or a suite and a build, on the same
   machine produce failures that look exactly like product bugs. See
   CLAUDE.md, "Overlapping runs cause false FAILURES".
+
+There is no wall-clock cap to wrap a run in. Start a full run once, let it
+finish, and read its summary; do not cut one suite into slices to fit a tool's
+time limit. Every harness bounds each case itself (section 10 of
+[test-suite-portability-guide.md](test-suite-portability-guide.md#10-timeout-budget)),
+so a hang surfaces as a `FAIL` naming the case.
 
 ## 1. Which harness runs what
 
@@ -66,7 +70,7 @@ its output is not truncated.
 They compose. One fixture, from scratch:
 
 ```sh
-TUR_FORCE=1 TUR_TEST_FILTER='^arith$' timeout 720 bash tests/run.sh
+TUR_FORCE=1 TUR_TEST_FILTER='^arith$' bash tests/run.sh
 ```
 
 The output goes to **stdout**: a `PASS`/`FAIL` line per fixture, then
@@ -85,7 +89,7 @@ get the full suite.
 | `TURI_TEST_LIST` | `1`: print the fixtures that would run, and run nothing |
 
 ```sh
-TURI_FILTER='r7rs-srfi' timeout 720 bash tests/run-turi.sh
+TURI_FILTER='r7rs-srfi' bash tests/run-turi.sh
 ```
 
 The summary reads `P passed, F failed, S skipped of D discovered`. The run
@@ -115,8 +119,7 @@ Needs the module built (`cmake --build build-wasm --target tur_wasm_jit`, see
 `TUR_TEST_FILTER`, `TUR_TEST_SHARD`, `TUR_TEST_JOBS` and `TUR_TEST_LIST=1`, as in
 `tests/run.sh`. `TUR_WASM_JIT_MODULE` names the module's directory (default
 `build-wasm/wasm-jit`). `TUR_JIT_WASM_RESULTS=<dir>` keeps each fixture's result,
-so a full run can be split into shards that each fit the 12-minute budget and
-then summed. `TUR_JIT_WASM_BASELINE_UPDATE=1` rewrites
+so a full run can be split into shards and then summed. `TUR_JIT_WASM_BASELINE_UPDATE=1` rewrites
 `tests/jit-wasm-baseline.txt` (refused in a sharded run). The header of the
 script has the details.
 
@@ -194,14 +197,14 @@ both completion scripts, and how the global flags are stripped. When a change
 to the CLI's text is intended, rewrite them and review the diff:
 
 ```sh
-TUR_FLAGS_GOLDEN_UPDATE=1 timeout 720 bash tests/run-flags.sh
+TUR_FLAGS_GOLDEN_UPDATE=1 bash tests/run-flags.sh
 git diff tests/flags-golden/
 ```
 
 ### ctest
 
 ```sh
-timeout 720 ctest --test-dir build -R 'r7rs' -E 'conformance'
+ctest --test-dir build -R 'r7rs' -E 'conformance'
 ```
 
 `-R` and `-E` are regexes on the target name. CI's parts (below) are exactly
@@ -213,8 +216,8 @@ Playwright, not the fixture harnesses. From `web/`:
 
 ```sh
 npm ci
-timeout 720 npx playwright test --project=desktop                 # the suite
-timeout 720 npx playwright test --project=desktop tests/minimap.spec.js
+npx playwright test --project=desktop                 # the suite
+npx playwright test --project=desktop tests/minimap.spec.js
 ```
 
 The runner starts its own dev server on a free port and never uses port 3000,
@@ -368,7 +371,7 @@ target.
 Inside a failed job's log, look for these lines:
 
 - **`FAIL <name> -- <reason>`** is one fixture. Rerun it alone:
-  `TUR_FORCE=1 TUR_TEST_FILTER='^<name>$' timeout 720 bash tests/run.sh`.
+  `TUR_FORCE=1 TUR_TEST_FILTER='^<name>$' bash tests/run.sh`.
 - **`<N> - <target> (Failed)`** in ctest's summary is one target. Find its
   script with `ctest -N -V -R '^<target>$'`, then run the script.
 - **`tur build timed out (>10s)`** is the build budget, not a hang. It is

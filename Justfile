@@ -74,11 +74,12 @@ test: build doctest
     # like the fix while changing nothing. `getconf _NPROCESSORS_ONLN` is the
     # portable count (nproc is GNU-only; macOS has neither).
     #
-    # 720s, not 300s: tests/run.sh alone is ~265s on a 4-core box and is
-    # RUN_SERIAL, so a 5-minute cap killed the suite on any machine slower
-    # than the one it was tuned on. 12 minutes is the repo-wide suite timeout
-    # (see CLAUDE.md).
-    timeout 720 ctest -j "$(getconf _NPROCESSORS_ONLN)" --output-on-failure --progress --test-dir build
+    # No outer `timeout`: this recipe had a 300s cap and then a 720s one, and
+    # the corpus outgrew both -- tests/run.sh alone is RUN_SERIAL and about
+    # 9 minutes on a 4-core box, so a cap on the whole run killed every
+    # suite behind it. ctest's per-target TIMEOUT properties and each
+    # harness's per-case timeout are the bounds, and they name what was slow.
+    ctest -j "$(getconf _NPROCESSORS_ONLN)" --output-on-failure --progress --test-dir build
 
 # Run stdlib doctests (generate + run).
 doctest: build
@@ -150,7 +151,7 @@ test-turi: build
 
 # Run the concurrency fixtures under ThreadSanitizer.
 test-tsan: tsan
-    TUR=./build-tsan/tur timeout 720 bash tests/run-tsan.sh
+    TUR=./build-tsan/tur bash tests/run-tsan.sh
 
 # Run production smoke tests against live turmeric-lang.com + try.turmeric-lang.com.
 # Requires: npm install run from the web/ directory (tur run web-deps).
