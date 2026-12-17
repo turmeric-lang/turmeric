@@ -6885,8 +6885,12 @@ int scaffold_project_ext(const ScaffoldOpts *opts) {
                 "  (import %s :refer [add])\n"
                 "  (defn main [] :int\n"
                 "    (if (= (add 2 3) 5)\n"
-                "      (do (println \"tests: ok\") 0)\n"
-                "      (do (println \"tests: FAIL\") 1))))\n",
+                "      (do\n"
+                "        (println \"tests: ok\")\n"
+                "        0)\n"
+                "      (do\n"
+                "        (println \"tests: FAIL\")\n"
+                "        1))))\n",
                 mod_name, name, mod_name, mod_name);
         }
         if (!scaffold_write(path, buf, opts->dry_run)) return 1;
