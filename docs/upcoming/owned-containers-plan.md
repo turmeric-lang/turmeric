@@ -870,6 +870,17 @@ the flag forced on (a user experiments file enabling it for every fixture):
     rebuilds, `e (bump (bump d))`, is followed to `d`
     (`ov_pass_chain_root`). Fixture `owned-csum-let-rebuild` (10384 B in
     396 allocations before).
+  - A carrier sum or optional container parameter moved into an owner on
+    one path gets a Vec parameter's move hand-off: the other paths free it
+    (`ov_csum_param_droppable`). The take hand-off's statement path serves
+    a carrier sum node too (`ov_take_csum_stmt_ok`): a leaf that moves its
+    Vec out, or keeps a new node over it bound by the leaf's `let`, frees
+    the rest and releases the node, for a `let` local and for a consumed
+    parameter (statement takes only). R1 checks a binder in a local's
+    constructor as it checks one moved itself, so the parameter is consumed
+    and a global's value is refused. A local moved on one path no longer
+    fails with TUR-E0201. Fixture `owned-csum-param-kept-on-one-path` (4912
+    B in 191 allocations before).
 - **`tests/run.sh` ignores a user experiments file.** It sets
   `XDG_CONFIG_HOME` to an empty temporary directory (UC-3), so
   `XDG_CONFIG_HOME=<dir with the flag> TUR_FORCE=1 bash tests/run.sh` runs

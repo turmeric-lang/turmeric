@@ -1,0 +1,80 @@
+;; owned-containers (sum-with-container-arm-node-never-freed): a callee that
+;; keeps the carrier sum node it is handed on one path only -- the node
+;; itself, the Vec it holds, or a new node over that Vec.  Its callers hand
+;; the parameter over (it is consumed), so the callee frees what it does not
+;; keep:
+;;
+;;   keep-whole   -- pushes the node on one path; the other frees all of it
+;;   keep-opt     -- the same for an (Option (Vec int))
+;;   keep-vec     -- pushes the node's Vec on one path; that path frees the
+;;                   node, the other all of it
+;;   keep-two     -- a node of two Vecs: one pushed, the other freed with
+;;                   the node
+;;   keep-rebuilt -- keeps a new node over the Vec; the old node is freed
+;;   relay        -- hands its own parameter on to keep-whole
+;;   local-*      -- the same shapes over a `let` local
+(defdata D (Drag (Vec int) int) (Stop))
+(defdata E (Two (Vec int) (Vec int)) (Non int))
+(def ^mut kd : (Vec D) (vec-new))
+(def ^mut kv : (Vec (Vec int)) (vec-new))
+(def ^mut ko : (Vec (Option (Vec int))) (vec-new))
+
+(defn weight [^borrow d : D] : int
+  (match d
+    (Drag v k) (+ (vec-len v) k)
+    (Stop)     0))
+(defn mk [n : int] : E
+  (if (> n 15) (Non n) (Two (vec-of n) (vec-of 1 n))))
+
+(defn keep-whole [d : D] : int
+  (if (> (weight d) 5) (do (vec-push! kd d) 1) 0))
+(defn keep-opt [o : (Option (Vec int))] : int
+  (if (> (match o (Some v) (vec-len v) (None) 0) 1) (do (vec-push! ko o) 1) 0))
+(defn keep-vec [d : D] : int
+  (match d
+    (Drag v k) (if (> k 3) (do (vec-push! kv v) 1) 0)
+    (Stop)     0))
+(defn keep-two [d : E] : int
+  (match d
+    (Two a b) (do (vec-push! kv a) (vec-len b))
+    (Non k)   k))
+(defn keep-rebuilt [d : D] : int
+  (match d
+    (Drag v k) (if (> k 3) (let [e (Drag v (+ k 1))] (do (vec-push! kd e) 1)) 0)
+    (Stop)     0))
+(defn relay [d : D] : int
+  (+ 1 (keep-whole d)))
+
+(defn local-whole [n : int] : int
+  (let [d (Drag (vec-of 1 2) n)]
+    (if (> n 3) (do (vec-push! kd d) 1) 0)))
+(defn local-vec [n : int] : int
+  (let [d (Drag (vec-of 1 2) n)]
+    (match d
+      (Drag v k) (if (> k 3) (do (vec-push! kv v) 1) (vec-len v))
+      (Stop)     0)))
+(defn local-rebuilt [n : int] : int
+  (let [d (Drag (vec-of 1 2) n)]
+    (match d
+      (Drag v k) (let [e (Drag v (+ k 1))] (do (vec-push! kd e) 1))
+      (Stop)     0)))
+
+(defn step [i : int] : int
+  (let [a (keep-whole (Drag (vec-of 1 2) i))
+        b (keep-opt (if (> i 3) (Some (vec-of 1 i)) (Some (vec-of i))))
+        c (keep-vec (if (> i 7) (Stop) (Drag (vec-of i) i)))
+        d (keep-two (mk i))
+        e (keep-rebuilt (Drag (vec-of i) i))
+        f (relay (Drag (vec-of 1) i))
+        g (local-whole i)
+        h (local-vec i)
+        k (local-rebuilt i)]
+    (+ a (+ b (+ c (+ d (+ e (+ f (+ g (+ h k))))))))))
+(defn run [i : int acc : int] : int
+  (if (< i 20) (run (+ i 1) (+ acc (step i))) acc))
+(defn main [] : int
+  (println (run 0 0))
+  (println (vec-len kd))
+  (println (vec-len kv))
+  (println (vec-len ko))
+  0)

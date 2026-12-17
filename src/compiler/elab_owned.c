@@ -7932,6 +7932,22 @@ static const char *ov_sum_local_take_built(Binding *b, Span at, bool apply, int 
         if (r->owned_is_read)
             return "the constructor it was built with took a borrowed read of a "
                    "container's element, which that container owns";
+        /* sum-with-container-arm-node-never-freed: a `match` binder, as one
+         * moved itself is (ov_own_arg_refusal): a global's or a borrowed
+         * view's is refused, and a parameter's consumes it -- `(match d (Drag
+         * v k) (let [e (Drag v (+ k 1))] (vec-push! kd e)))` gives up a part
+         * of what the caller handed in, so its callers owe it an owner. */
+        if (r->owned_binder_scrut) {
+            const char *bw = ov_binder_shares(r, 0);
+            if (bw) return bw;
+            Binding *rp = ov_binder_root_param(r, 0);
+            if (rp && rp->is_borrow)
+                return "it is bound by a `match` on a borrowed view, owned elsewhere";
+            if (rp && rp->owned_lambda_param)
+                return "it is bound by a `match` on a lambda's parameter, which its caller "
+                       "still owns";
+            if (rp && apply) OV_CONSUMED(rp);
+        }
         const char *why = ov_local_shares(r, 0);
         if (!why && r->type.kind == TY_FN && r->owned_init)
             why = ov_call_shares_global(r->owned_init, 0);
@@ -13281,6 +13297,12 @@ void elab_owned_param_handoff(Elab *e, Binding *const *params, uint32_t n_params
     ov_param_handoff_body(e, params, n_params, bodyp);
     g_ov_cur_fn = saved_cur;
 }
+static bool ov_csum_param_droppable(const Type *t);
+static bool ov_take_csum_stmt_ok(const Type *t);
+static bool ov_take_handoff(Elab *e, Binding *v, const Expr *const *later, uint32_t nl,
+                            Expr **bodyp, bool optc, Span span);
+/* Set while the take hand-off serves a parameter (ov_param_handoff_body). */
+static bool g_ov_take_param;
 static void ov_param_handoff_body(Elab *e, Binding *const *params, uint32_t n_params,
                                   Expr **bodyp) {
     /* P7: an element a `vec-set!` through a container parameter replaces (or
@@ -13328,6 +13350,62 @@ static void ov_param_handoff_body(Elab *e, Binding *const *params, uint32_t n_pa
         (void)ov_move_handoff(e, p, NULL, 0, bodyp, kind, closures, ov_elem_desc(&p->type),
                               ov_mm_boxed_vals(&p->type), (*bodyp)->span);
     }
+    /* sum-with-container-arm-node-never-freed: a carrier sum parameter one
+     * path moves into an owner -- `(if (> (weight d) 3) (do (vec-push! kd d)
+     * 1) 0)` -- is consumed, so its callers hand it over (R1, the slot is
+     * `^own`); the paths that do not move it free it, node and containers,
+     * as a carrier sum local's do (ov_move_handoff, ov_sum_local_drop_call).
+     * Not one with a closure: the base compiler's drop of a fresh by-value
+     * sum local is what releases those, and a parameter has none. */
+    for (uint32_t i = 0; i < n_params; i++) {
+        Binding *p = params[i];
+        if (!p || !p->is_param || p->owned_lambda_param || p->is_borrow || p->is_global ||
+            p->is_mut || p->is_mut_cell || !p->own_moved ||
+            !(p->own_consumed_param || p->is_own) || p->owned_n_moves == 0 ||
+            p->owned_n_moves > 4 || !ov_csum_param_droppable(&p->type))
+            continue;
+        (void)ov_move_handoff(e, p, NULL, 0, bodyp, OC_NONE, false, 0, false, (*bodyp)->span);
+    }
+    /* ...and a carrier sum node parameter an arm of a `match` on it gives a
+     * container binder up from, as a statement -- `(match d (Drag v k) (if (>
+     * k 3) (do (vec-push! keep v) 1) 0) (Stop) 0)` -- is consumed the same way
+     * (ov_binder_consumes_param): the take hand-off frees the node's other
+     * containers and the node on that leaf, and all of it on the others, as
+     * for a local of one (ov_take_csum_stmt_ok).  Statement takes only
+     * (g_ov_take_param): a binder handed out as the value is what the
+     * function hands back of its parameter, the caller's to free. */
+    for (uint32_t i = 0; i < n_params; i++) {
+        Binding *p = params[i];
+        if (!p || !p->is_param || p->owned_lambda_param || p->is_borrow || p->is_global ||
+            p->is_mut || p->is_mut_cell || p->own_moved || !p->own_consumed_param ||
+            !p->name || !ov_take_csum_stmt_ok(&p->type))
+            continue;
+        bool saved = g_ov_take_param;
+        g_ov_take_param = true;
+        (void)ov_take_handoff(e, p, NULL, 0, bodyp, false, (*bodyp)->span);
+        g_ov_take_param = saved;
+    }
+}
+
+/* A carrier sum parameter's free on a path that still owns it: an optional
+ * container, or a carrier sum (ov_csum_local_type) of containers and plain
+ * values, no closure. */
+static bool ov_csum_param_droppable(const Type *t) {
+    /* (an optional container: its own free, ov_optc_free_named) */
+    if (ov_optc_inner(t, NULL)) return true;
+    const AdtDef *def = ov_csum_def(t);
+    if (!def || ov_dsum_def(t) || ov_dsum_clo_elem(t) || !ov_csum_local_type(t))
+        return false;
+    for (uint32_t ci = 0; ci < def->n_ctors; ci++) {
+        const CtorDef *c = def->ctors[ci];
+        for (uint32_t fi = 0; c && fi < c->n_fields; fi++) {
+            Type ft = ov_csum_field_type(t, c, fi);
+            bool clo = ov_csum_type_closure(&ft);
+            free_struct_app_type(ft);
+            if (clo) return false;
+        }
+    }
+    return true;
 }
 
 /* P5: the take hand-off.  A fresh optional container or carrier sum local
@@ -13365,6 +13443,10 @@ typedef struct {
     uint32_t        n_found;        /* takes found as a statement on a path */
     bool            bad;
     bool            dsum;           /* the local is a deep sum (ov_dsum_def) */
+    /* ...or a carrier sum node whose walk table holds containers and plain
+     * values alone (ov_take_csum_stmt_ok): a leaf's statements may move a
+     * container binder out, as a deep sum's may */
+    bool            cstmt;
     OvTentSet       tent;           /* the walk's tentative lends */
     /* sum-with-container-arm-node-never-freed: the node binders of a `match`
      * on a sub-node of the arm's -- `(Cons x r) (match r (Cons y q) q ..)`
@@ -13698,7 +13780,7 @@ static void ov_take_leaves(OvTake *h, const Binding *v, Expr **slot, const Match
          * whose statements name what it binds before handing one binder out
          * -- `(Cons x r) (do (vec-push! keep x) r)`, a stack's pop: the drop
          * frees the node's other fields and the node, never one named. */
-        if (h->dsum && arm && !sb && !tb0 && n > 1) {
+        if ((h->dsum || h->cstmt) && arm && !sb && !tb0 && n > 1) {
             OvStmtB sbs;
             memset(&sbs, 0, sizeof sbs);
             sbs.arm = arm;
@@ -13767,6 +13849,48 @@ static void ov_take_leaves(OvTake *h, const Binding *v, Expr **slot, const Match
             sskip = 1u << fi;
             h->n_found++;
             break;
+        }
+        /* sum-with-container-arm-node-never-freed: inits that name what the
+         * arm binds -- a new node over its container, `(let [e (Drag v (+ k
+         * 1))] (do (vec-push! kd e) 1))` -- and a body that names none of it:
+         * the inits are the leaf's statements (the `do` case), the `let` one
+         * leaf whose drop frees all of the node they did not name. */
+        if ((h->dsum || h->cstmt) && !sb && !tb0) {
+            OvStmtB sbs;
+            memset(&sbs, 0, sizeof sbs);
+            sbs.arm = arm;
+            sbs.def = (v->type.kind == TY_ADT) ? v->type.as.adt_.def : NULL;
+            for (uint32_t i = 0; i < x->as.let_.n && !sbs.bad; i++)
+                ov_take_stmt_binders(x->as.let_.bindings[i].init, &sbs);
+            if (sbs.bad) { h->bad = true; return; }
+            /* (each one moved -- into the new node, by R1 -- not a `let`
+             * alias that only reads it, which the full drop frees as before) */
+            bool moved = sbs.mask != 0;
+            for (uint32_t q = 0; moved && q < sbs.n; q++)
+                if (!sbs.occ[q]->as.var.binding || !sbs.occ[q]->as.var.binding->own_moved)
+                    moved = false;
+            if (moved) {
+                OvStmtB lv;
+                memset(&lv, 0, sizeof lv);
+                lv.arm = arm;
+                lv.def = sbs.def;
+                ov_take_stmt_binders(x->as.let_.body, &lv);
+                if (lv.bad || lv.n || ov_rb_count(x->as.let_.body, v) || h->n_part == 16 ||
+                    h->n_exempt + sbs.n > 16) {
+                    h->bad = true;
+                    return;
+                }
+                for (uint32_t q = 0; q < sbs.n; q++) h->exempt[h->n_exempt++] = sbs.occ[q];
+                h->part[h->n_part].slot = slot;
+                h->part[h->n_part].binder = NULL;
+                h->part[h->n_part].skip = 0;
+                h->part[h->n_part].node = NULL;
+                h->part[h->n_part].arm = arm;
+                h->part[h->n_part].tj = UINT32_MAX;
+                h->part[h->n_part].kmask = sbs.mask;
+                h->n_part++;
+                return;
+            }
         }
         ov_take_leaves(h, v, &x->as.let_.body, arm, sb, sskip, d + 1);
         return;
@@ -13889,6 +14013,23 @@ static void ov_take_leaves(OvTake *h, const Binding *v, Expr **slot, const Match
     h->keep[h->n_keep++] = slot;
 }
 
+/* sum-with-container-arm-node-never-freed: a carrier sum node -- a
+ * non-generic defdata on the carrier (ov_csum_is_node) -- with a walk table
+ * whose fields are containers and plain values alone: a take leaf whose
+ * statements move a container binder out, `(Drag v k) (do (vec-push! keep v)
+ * 1)`, frees the node's other containers (ov_dsum_rest_free_keep) and
+ * releases the node. */
+bool owned_dsum_walkable(const AdtDef *d);
+static bool ov_take_csum_stmt_ok(const Type *t) {
+    if (!t || t->kind != TY_ADT || !ov_csum_is_node(t)) return false;
+    const AdtDef *d = ov_csum_def(t);
+    if (!d || d != t->as.adt_.def || !owned_dsum_walkable(d)) return false;
+    for (uint32_t ci = 0; ci < d->n_ctors; ci++)
+        for (uint32_t fi = 0; d->ctors[ci] && fi < d->ctors[ci]->n_fields; fi++)
+            if (ov_dsum_field_code(d, ci, fi) < 0) return false;
+    return true;
+}
+
 /* Does `v`'s scope take the hand-off (filling *h)?  The same answer on every
  * engine: the interpreter builds no drops, but R1 and the fresh inference
  * read the flag it sets. */
@@ -13897,6 +14038,7 @@ static bool ov_take_check(Binding *v, const Expr *const *later, uint32_t nl, Exp
     if (v->is_mut || ov_moved_all(v) || ov_has_backedge(*bodyp)) return false;
     memset(h, 0, sizeof *h);
     h->dsum = v->type.kind == TY_ADT && ov_dsum_def(&v->type);
+    h->cstmt = !h->dsum && ov_take_csum_stmt_ok(&v->type);
     ov_take_leaves(h, v, bodyp, NULL, NULL, 0, 0);
     if (h->bad || h->n_part == 0) return false;
     OvWalk w;
@@ -13953,6 +14095,15 @@ static bool ov_take_handoff(Elab *e, Binding *v, const Expr *const *later, uint3
         if (!h.dsum) return false;
         for (uint32_t t = 0; t < h.n_part; t++)
             if (!h.part[t].arm || !h.part[t].node) return false;
+    }
+    /* (a parameter's: every taking leaf's statements give a container binder
+     * up, and its value is none of the node's) */
+    if (g_ov_take_param) {
+        if (h.dsum) return false;
+        for (uint32_t t = 0; t < h.n_part; t++)
+            if (!h.part[t].arm || !h.part[t].kmask || h.part[t].tj != UINT32_MAX ||
+                h.part[t].node || h.part[t].binder)
+                return false;
     }
     Binding *named = ov_drop_name_target(e, v);
     if (!named) return false;
@@ -14132,7 +14283,7 @@ static bool ov_take_handoff(Elab *e, Binding *v, const Expr *const *later, uint3
         *h.part[t].slot = dw;
     }
     if (g_ov_take_spine) v->owned_take_spine = true;
-    else v->owned_take_handoff = true;
+    else if (!g_ov_take_param) v->owned_take_handoff = true;
     /* (the drops walk every node: the base free of its box steps back) */
     if (h.dsum) v->owned_dsum_walked = true;
     return true;

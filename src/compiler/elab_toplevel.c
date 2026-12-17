@@ -957,7 +957,10 @@ static Expr *elab_form_impl(Elab *e, Form *f) {
             }
             /* UT1: Check for use-after-consume of a unique binding (more specific than generic move) */
             if (elab_owned_taken_field_use(b, f->span)) return NULL;
-            if (b->is_unique && b->is_moved) {
+            /* (a drop the owned pass builds for a local moved on some paths
+             * only names it on the paths that still own it:
+             * elab_owned_drop_reads_maybe_moved) */
+            if (b->is_unique && b->is_moved && !elab_owned_drop_reads_maybe_moved(b)) {
                 e0201_second_use(b, f->span);
                 return NULL;
             }

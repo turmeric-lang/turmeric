@@ -43,6 +43,18 @@ With `--enable=owned-containers` a sum whose node reaches a container (a
 `(Vec int)` head) compiles, since the owned pass hands the push the binder
 through its own route; an `int` head fails either way.
 
+A by-value parameter of a carrier sum pushed whole fails the same way with
+the flag off. It is pass-by-pointer as well:
+
+```turmeric
+(defdata D (Drag (Vec int) int) (Stop))
+(def ^mut kd : (Vec D) (vec-new))
+(defn keep [d : D] : int (do (vec-push! kd d) 1))
+```
+
+That emits `*__t224 = d;` with `d` a `const tur_adt_D *`. Found 2026-12-17,
+writing `owned-csum-param-kept-on-one-path`.
+
 ## Root cause
 
 `emit_carrier_bridge_escaping` (`src/compiler/emit_core.c`, the heap-promote

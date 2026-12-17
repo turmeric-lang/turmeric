@@ -548,3 +548,72 @@ Still open, flag on (each leaks; none is a memory error):
   sub-node under two new nodes).
 - **A tail that one store keeps and the value hands out.** Leaking is the
   only safe answer without `rc`.
+
+## Status (2026-12-17, a callee that keeps a node on one path)
+
+Fixed, flag on, in `src/compiler/elab_owned.c` unless noted:
+
+**A parameter moved into an owner on one path.** `(defn g [d : D] (if (>
+(weight d) 5) (do (vec-push! kd d) 1) 0))` is consumed (its callers hand it
+over), but the path that did not push it freed nothing: the node and its Vec
+leaked. A carrier sum or optional container parameter now gets the move
+hand-off a Vec parameter has (`ov_param_handoff_body`,
+`ov_csum_param_droppable`): the other paths free it. Not a sum with a
+closure field: the base drop of a fresh by-value sum local releases those,
+and a parameter has none.
+
+**A `let` local moved on one path** was rejected outright: `(let [d (Drag
+(vec-of 1 2) n)] (if (> n 3) (do (vec-push! kd d) 1) 0))` failed with
+TUR-E0201 "cannot copy unique value". The drop the pass builds for the other
+path names `d`, which the base language's unique-value check read as a second
+use. That check (`src/compiler/elab_toplevel.c`) now skips such a drop, as
+`binding_check_not_moved` already did (`elab_owned_drop_reads_maybe_moved`).
+
+**A leaf whose statements move a container binder out of a carrier sum
+node**: `(Drag v k) (if (> k 3) (do (vec-push! kv v) 1) 0)`. The take
+hand-off's "the statements move a field out" path, which served deep sums
+only, now serves a carrier sum node whose walk table holds containers and
+plain values (`ov_take_csum_stmt_ok`, `OvTake.cstmt`). That leaf frees the
+node's other containers and releases the node; the other leaves free all of
+it. It covers a `let` local, and a consumed parameter of one (statement
+takes only, `g_ov_take_param`: a binder handed back as the value is the
+caller's to free).
+
+**A leaf that keeps a new node over the binder**, `(let [e (Drag v (+ k 1))]
+(do (vec-push! kd e) 1))`. The take leaf's `let` inits count as its
+statements, when each binder they name was moved and the body names none of
+the arm's binders. R1 gave a binder
+in a constructor that built a local none of the checks a binder pushed
+itself gets (`ov_sum_local_take_built`), so the parameter was never consumed.
+Now a global's binder is refused there, and a parameter's is consumed. So
+handing such a callee a global's value is TUR-E0719, where it used to put the
+global's Vec in another owner on every call
+(`errors/owned-global-part-rebuilt-by-callee`).
+
+Fixture `owned-csum-param-kept-on-one-path`: 4912 B in 191 allocations
+before, clean now, with `local-whole` left out. The baseline cannot compile
+that function (the TUR-E0201 above). The interpreter prints the same lines,
+with the flag on and off. The flag-off build fails in cc on pushing a
+by-pointer parameter into a `Vec`
+([recursive-field-binder-pushed-into-vec-emits-bad-c](recursive-field-binder-pushed-into-vec-emits-bad-c.md)).
+
+Still open, flag on (each leaks; none is a memory error):
+
+- **A new node over the binder built inside the push**, `(vec-push! kd (Drag
+  v (+ k 1)))`: R1's constructor-value path does not consume the parameter,
+  so its caller leaks the node and the callee cannot free it.
+- **A new node over the binder that is only lent**, `(let [e (Drag v ..)]
+  (weight e))`: the binder is not moved, so the leaf is no take, and both
+  nodes and the Vec leak, as before.
+- **A binder handed back as the value**, `(Two a b) (do (vec-push! kv a)
+  b)` on a parameter: the hand-off is a local's only.
+- **A move under a tail self call**, `(g d (- i 1))`, as for a Vec
+  parameter.
+- A chain of dropping rebuilds over a `let` local; a local handed to a
+  rebuild on one path; a move out under `when` and the take leaves the
+  hand-off refuses; a tail that one store keeps and the value hands out (as
+  before).
+
+Found on the way, a memory error and not this report's:
+[owned-sum-place-binder-moved](owned-sum-place-binder-moved.md). A binder of
+a `^mut` carrier sum global moved into an owner is a use after free.
