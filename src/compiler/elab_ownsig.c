@@ -43,6 +43,7 @@
 #include "globals.h"
 #include "cps.h"
 #include "runtime/experiments.h"
+#include "lang_dialects.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -160,8 +161,12 @@ static bool leaf_is_pass(const char *nm) {
 }
 /* The program's own free: consumes its first argument. */
 static bool leaf_is_free(const char *nm) {
-    static const char *const t[] = { "vec-free-o", "mutmap-free-o", "map-free", "set-free", NULL };
-    return name_in(nm, t);
+    static const char *const t[] = { "vec-free-o", "mutmap-free-o", "mutmap-free", "map-free", "set-free",
+                                     "env/all-free", "fs/paths-free", NULL };
+    if (name_in(nm, t)) return true;
+    /* (a leaf named as a free is one) */
+    size_t n = nm ? strlen(nm) : 0;
+    return n > 5 && strcmp(nm + n - 5, "-free") == 0;
 }
 
 /* Discards elements of its first argument (the container frees them). */
@@ -316,13 +321,17 @@ static void restore(Os *os, const uint32_t *s, uint32_t n) {
 
 /* ---- diagnostics ------------------------------------------------------ */
 
+static bool user_fn(const Os *os);
 static void refuse(Os *os, Span sp, const char *why, const Binding *b, const Type *t) {
     os->refusals++;
     /* A refusal over a value of a type parameter, or inside the library, says
      * the function is not one this walk can summarise, not that the program
      * is wrong: the function becomes opaque (its callers assume nothing). */
-    bool lib = os->cur && os->cur->fd->binding && os->cur->fd->binding->is_from_stdlib;
+    bool lib = os->cur && !user_fn(os);
     if (os->cur && !os->cur->opaque && (lib || (t && t->kind == TY_TYVAR))) {
+        if (g_trace)
+            fprintf(stderr, "osig: opaque-because %s: %s%s%s (line %u)\n", fn_name(os->cur->fd->binding), why,
+                    b && b->name ? " " : "", b && b->name ? b->name->name : "", (unsigned)sp.line);
         os->cur->opaque = true;
         g_changed = true;
     }
@@ -843,13 +852,22 @@ static OVal walk_var(Os *os, Expr **slot, SCtx ctx) {
     return finish(os, slot, v, ctx);
 }
 
+/* A typeclass method call whose instance is not known here (the receiver is
+ * a constrained type variable): it goes through a dictionary.  One whose
+ * receiver is a concrete type names the instance's method, like any call. */
+static bool dyn_dict(const Expr *c) {
+    if (!c->as.call_.dict_arg) return false;
+    const Binding *fb = c->as.call_.fn_binding;
+    return !call_dispatch_is_static(c) || !fb || !fb->is_global || !fn_has_body(fb);
+}
+
 /* The summary of a direct callee.  False: an indirect call (a function
  * value), which has the one signature a function type has. */
-static bool callee_summary(const Expr *c, uint32_t *consumed, uint8_t *ret,
+static bool callee_summary(Os *os, const Expr *c, uint32_t *consumed, uint8_t *ret,
                            uint32_t *ret_params, bool *opaque) {
     const Binding *fb = c->as.call_.fn_binding;
     *consumed = 0; *ret = R_VIEW; *ret_params = 0; *opaque = false;
-    if (c->as.call_.dict_arg) { *opaque = true; return true; }   /* a method: nothing is known */
+    if (dyn_dict(c)) { *opaque = true; return true; }   /* a method: nothing is known */
     if (c->as.call_.fn_expr || !fb || !fb->is_global || fb->closure_fn_binding) return false;
     const char *nm = fn_name(fb);
     *consumed = fb->own_param_mask;
@@ -872,9 +890,25 @@ static bool callee_summary(const Expr *c, uint32_t *consumed, uint8_t *ret,
         *ret_params = f->ret_params;
         return true;
     }
-    /* an inline-C or extern leaf with no table row: it makes nothing fresh,
-     * keeps nothing beyond its `^own` parameters, and its value may view
-     * any argument */
+    /* An inline-C or extern leaf with no table row keeps nothing beyond its
+     * `^own` parameters.  Its value: a container it is declared to return is
+     * one it made (the library's convention; `map-wrap` re-types a word);
+     * so is any tracked value when no argument could be what it views;
+     * anything else may view any argument. */
+    if (owned_container_type(&c->type) && !(nm && strcmp(nm, "map-wrap") == 0)) {
+        *ret = R_OWNED;
+        return true;
+    }
+    if (tracked(os, &c->type) && c->type.kind != TY_TYVAR) {
+        bool any = false;
+        for (uint32_t i = 0; i < c->as.call_.n_args; i++) {
+            const Expr *a = c->as.call_.args[i];
+            if (a && (tracked(os, &a->type) || a->type.kind == TY_PTR_VOID || a->type.kind == TY_ANY ||
+                      a->type.kind == TY_INT))
+                any = true;
+        }
+        if (!any) { *ret = R_OWNED; return true; }
+    }
     *ret_params = ~0u;
     return true;
 }
@@ -945,7 +979,7 @@ static void call_effects(Os *os, const Expr *c, bool *sets, bool *reads, bool *r
     *sets = *reads = *res_g = *perf = *disc = false;
     const Binding *fb = c->as.call_.fn_binding;
     if (c->as.call_.ctor) return;
-    if (c->as.call_.dict_arg) {
+    if (dyn_dict(c)) {
         *sets = g_unk_sets; *reads = g_unk_reads; *perf = g_unk_performs; *res_g = true;
         *disc = g_unk_disc;
         return;
@@ -991,6 +1025,7 @@ static void pin_live(Os *os, Span sp) {
             if (!os->dry) os->n_leak_given++;
         }
 }
+static bool consuming(SCtx ctx) { return ctx == SX_STORE || ctx == SX_RET || ctx == SX_GIVE; }
 /* A view of a global handed to a callee that may assign one. */
 static bool g_c_disc;   /* (the call being walked may discard a global container's elements) */
 static void garg_check(Os *os, bool c_sets, OVal v, Span sp) {
@@ -1012,6 +1047,24 @@ static void inval_arg(Os *os, OVal v) {
         r->osig_pgen = ++g_gen_ctr;
         if (r->osig_param_idx && r->osig_param_idx <= 32) os->inval |= 1u << (r->osig_param_idx - 1);
         return;
+    }
+}
+
+/* Views computed as operands, held while later operands are computed: what
+ * each views must still be there when the reader runs. */
+typedef struct { Binding *r; uint32_t gen, pgen; bool deep; Span sp; } OFly;
+static void fly_note(OFly *fl, uint32_t *n, OVal v, Span sp) {
+    if (*n >= 32 || v.k != OM_VIEW || !v.root) return;
+    OFly f = { v.root, v.root->osig_gen, v.root->osig_pgen, v.deep, sp };
+    fl[(*n)++] = f;
+}
+static void fly_check(Os *os, const OFly *fl, uint32_t n) {
+    for (uint32_t i = 0; i < n; i++) {
+        const Binding *r = fl[i].r;
+        if ((r->osig_role == ROLE_OWNER && r->osig_moved != MV_NO) || r->osig_gen != fl[i].gen ||
+            (fl[i].deep && r->osig_pgen != fl[i].pgen))
+            refuse(os, fl[i].sp, "an operand views a value a later operand moves, assigns or changes",
+                   r == &g_groot || r == &g_caproot ? NULL : r, NULL);
     }
 }
 
@@ -1040,7 +1093,7 @@ static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
     uint32_t consumed, ret_params;
     uint8_t ret;
     bool opaque;
-    bool known = callee_summary(c, &consumed, &ret, &ret_params, &opaque);
+    bool known = callee_summary(os, c, &consumed, &ret, &ret_params, &opaque);
     bool c_sets, c_reads, res_g, c_perf, c_disc;
     call_effects(os, c, &c_sets, &c_reads, &res_g, &c_perf, &c_disc);
     if (c_disc) os->g_disc = true;
@@ -1057,9 +1110,11 @@ static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
     bool res_deep = true;
     OVal ival[32];
     uint32_t n_ival = 0;
+    OFly fly[32];
+    uint32_t n_fly = 0;
     {
         const Binding *fb = c->as.call_.fn_binding;
-        bool direct = !c->as.call_.dict_arg && !c->as.call_.fn_expr && fb && fb->is_global &&
+        bool direct = !dyn_dict(c) && !c->as.call_.fn_expr && fb && fb->is_global &&
                       !fb->closure_fn_binding;
         if (!direct) c_inval = g_unk_inval ? ~0u : 0;
         else if (leaf_is_discard(fn_name(fb))) c_inval = 1u;
@@ -1092,6 +1147,7 @@ static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
         if (opaque) {
             OVal ov = walk(os, as, SX_GIVE);
             garg_check(os, c_sets, ov, (*as)->span);
+            fly_note(fly, &n_fly, ov, (*as)->span);
             if ((c_inval & bit) && n_ival < 32 && elems_tracked(os, &(*as)->type)) ival[n_ival++] = ov;
             continue;
         }
@@ -1099,12 +1155,14 @@ static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
         if (pass_one && (ret_params & bit) && tr_res) {
             pass = walk(os, as, ctx == SX_DISCARD ? SX_USE : ctx);
             garg_check(os, c_sets, pass, (*as)->span);
+            if (!consuming(ctx)) fly_note(fly, &n_fly, pass, (*as)->span);
             if ((c_inval & bit) && n_ival < 32 && elems_tracked(os, &(*as)->type)) ival[n_ival++] = pass;
             if (i < 32 && pass.k == OM_VIEW) aroot[i] = pass.root;
             continue;
         }
         OVal v = walk(os, as, SX_ARG);
         garg_check(os, c_sets, v, (*as)->span);
+        fly_note(fly, &n_fly, v, (*as)->span);
         if ((c_inval & bit) && n_ival < 32 && elems_tracked(os, &(*as)->type)) ival[n_ival++] = v;
         if (i < 32 && v.k == OM_VIEW) aroot[i] = v.root;
         if (self_tail && i < 32 && (v.k == OM_OWNED || (v.k == OM_VIEW && v.temp)) &&
@@ -1142,6 +1200,7 @@ static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
         }
         if (is_viewed) { have_viewed = true; viewed = v; }
     }
+    fly_check(os, fly, n_fly);
     /* the callee runs once every argument is computed: what it discards is
      * gone from here on */
     for (uint32_t i = 0; i < n_ival; i++) inval_arg(os, ival[i]);
@@ -1229,6 +1288,13 @@ static OVal scope_value(Os *os, uint32_t from, OVal bv, Span sp, const Type *ty)
     bool mine = false;
     for (uint32_t i = from; i < os->n_live; i++) if (os->live[i] == bv.root) mine = true;
     if (!mine) return bv;
+    if (bv.root->osig_captured) {
+        /* pinned (never freed here): what views it may go anywhere */
+        bv.root = NULL;
+        bv.whole = false;
+        bv.field = 0;
+        return bv;
+    }
     if (bv.whole && st_get(bv.root) == 0 && !bv.root->osig_captured) {
         bv.root->osig_moved = MV_YES;
         return OV_OWNED;
@@ -1361,8 +1427,6 @@ static OVal join_val(Os *os, OVal a, OVal b, bool a_dead, bool b_dead, Span sp, 
 }
 /* In a consuming context each arm's leaf was finished on its own; the join
  * has nothing left to decide. */
-static bool consuming(SCtx ctx) { return ctx == SX_STORE || ctx == SX_RET || ctx == SX_GIVE; }
-
 static bool generic_visit(const Expr *c, void *ud);
 
 /* Does every part of the matched constructor that may own memory have a
@@ -1535,14 +1599,18 @@ static OVal walk(Os *os, Expr **slot, SCtx ctx) {
         if (!plain) goto generic;
         OTemp bt[8];
         uint32_t nb = 0;
+        OFly fly[32];
+        uint32_t n_fly = 0;
         for (uint32_t i = 0; i < x->as.builtin.n; i++) {
             Expr **as = &x->as.builtin.args[i];
             if (!*as) continue;
             if (!tracked(os, &(*as)->type)) { (void)walk(os, as, SX_USE); continue; }
             OVal v = walk(os, as, SX_ARG);
+            fly_note(fly, &n_fly, v, (*as)->span);
             if (v.k == OM_OWNED && nb < 8) bt[nb++] = temp_open(os, as);
             else if (v.k == OM_VIEW && v.temp && nb < 8) bt[nb++] = temp_open(os, v.temp);
         }
+        fly_check(os, fly, n_fly);
         for (uint32_t i = nb; i-- > 0;) temp_close(os, slot, bt[i]);
         return OV_NONE;
     }
@@ -1975,6 +2043,8 @@ static void analyze_fn(Os *os, OsFn *f, bool apply) {
     FnDef *fd = f->fd;
     Binding *fb = fd->binding;
     if (!fd->body || fd->body->kind == EX_INLINE_C || (fb && fb->body_is_inline_c)) return;
+    /* (a dynamic dialect's values are the collector's) */
+    if (!f->opaque && lang_span_is_dynamic(fd->body->span)) { f->opaque = true; g_changed = true; }
     if (apply && f->opaque) return;
     os->cur = f;
     os->dry = !apply;
@@ -2122,7 +2192,7 @@ static void analyze_top(Os *os, Expr **items, uint32_t n_items, bool apply) {
     os->n_tails = 0;
     for (uint32_t i = 0; i < n_items; i++) {
         Expr *x = items[i];
-        if (!x || diag_file_is_stdlib(x->span.file_id)) continue;
+        if (!x || diag_file_is_stdlib(x->span.file_id) || lang_span_is_dynamic(x->span)) continue;
         if (x->kind == EX_FN_DEF || x->kind == EX_INSTANCE_DEF) continue;
         if (x->kind == EX_DEF) {
             Binding *b = x->as.def_.binding;

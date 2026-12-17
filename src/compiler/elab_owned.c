@@ -33330,18 +33330,41 @@ void elab_owned_named_loop(Elab *e, Expr *letrec) {
  * ------------------------------------------------------------------------ */
 /* (Each runs with owned-containers' representation tests on: the frees are
  * that feature's, and read the layouts it stores.) */
+/* How the free of field `fi` of the by-value struct `sd` is built: 0 it owns
+ * nothing; 1 an optional container; 2 a sum of containers; 3 a container; 4
+ * anything else a local of the field's type would free (a struct in the
+ * struct, a sum with a free of its own) -- by a local of that type. */
+static int osig_plain_class(const Type *t);
+static int osig_field_kind(const AdtDef *sd, uint32_t fi, int depth) {
+    OvKind k;
+    Type cst;
+    if (fi >= sd->ctors[0]->n_fields) return 0;
+    if (ov_cstruct_optc_field(sd, fi)) return 1;
+    if (ov_slocal_csum_field(sd, fi, &cst)) return 2;
+    if (ov_struct_field_container(sd, fi, &k) && k != OC_NONE) return 3;
+    const Type *ft = sd->ctors[0]->fields[fi].full_type;
+    if (!ft || !sd->ctors[0]->fields[fi].name || depth > 6) return 0;
+    const AdtDef *nd = ov_byval_struct(ft);
+    if (nd && nd != sd) {
+        for (uint32_t fj = 0; fj < nd->ctors[0]->n_fields; fj++)
+            if (osig_field_kind(nd, fj, depth + 1)) return 4;
+        return 0;
+    }
+    return osig_plain_class(ft) == 2 ? 4 : 0;
+}
 static const AdtDef *osig_struct_def(const Type *t) {
     const AdtDef *sd = ov_byval_struct(t);
     if (!sd) return NULL;
-    OvKind k;
-    Type cst;
     for (uint32_t fi = 0; fi < sd->ctors[0]->n_fields; fi++)
-        if (ov_cstruct_optc_field(sd, fi) || ov_slocal_csum_field(sd, fi, &cst) ||
-            (ov_struct_field_container(sd, fi, &k) && k != OC_NONE))
-            return sd;
+        if (osig_field_kind(sd, fi, 0)) return sd;
     return NULL;
 }
 
+/* (the representation tests' flag is the caller's to have set) */
+static int osig_plain_class(const Type *t) {
+    if (!t || t->kind == TY_FN || t->kind == TY_TYVAR) return 0;
+    return (ov_dsum_def(t) || ov_optc_inner(t, NULL) || ov_csum_local_type(t)) ? 2 : 0;
+}
 /* 0 nothing to free; 1 a container; 2 a sum local with its own free; 3 a
  * by-value struct, field by field; 4 a container of closures (not freed). */
 static int osig_drop_class(Elab *e, const Type *t, OvKind *kind) {
@@ -33354,7 +33377,7 @@ static int osig_drop_class(Elab *e, const Type *t, OvKind *kind) {
     int cls = 0;
     *kind = OC_NONE;
     if (t->kind == TY_FN || t->kind == TY_TYVAR) cls = 0;
-    else if (ov_dsum_def(t) || ov_optc_inner(t, NULL) || ov_csum_local_type(t)) cls = 2;
+    else if (osig_plain_class(t) == 2) cls = 2;
     else if (ov_drop_eligible(t, kind, &closures) && *kind != OC_NONE) cls = closures ? 4 : 1;
     else if (osig_struct_def(t)) cls = 3;
     g_ov_open_elab = so;
@@ -33412,11 +33435,8 @@ uint32_t osig_struct_owned_fields(Elab *e, const Type *t) {
     g_opt_owned_containers = true;
     const AdtDef *sd = ov_byval_struct(t);
     uint32_t m = 0;
-    Type cst;
     for (uint32_t fi = 0; sd && fi < sd->ctors[0]->n_fields && fi < 31; fi++)
-        if (ov_cstruct_optc_field(sd, fi) || ov_slocal_csum_field(sd, fi, &cst) ||
-            (ov_struct_field_container(sd, fi, &k) && k != OC_NONE))
-            m |= 1u << fi;
+        if (osig_field_kind(sd, fi, 0)) m |= 1u << fi;
     g_opt_owned_containers = sflag;
     return m;
 }
@@ -33469,6 +33489,31 @@ Expr *osig_build_drop_fields(Elab *e, Binding *v, uint32_t mask, Span span) {
                 c = ov_csum_field_drop_call(e, v, sd, fi, &cst, span);
             else if (ov_struct_field_container(sd, fi, &fk) && fk != OC_NONE)
                 c = ov_field_drop_call(e, v, sd, fi, fk, span);
+            else if (osig_field_kind(sd, fi, 0) == 4) {
+                /* a struct in the struct, a sum with a free of its own: read
+                 * into a local of the field's type, which is freed as one */
+                const CtorField *f = &sd->ctors[0]->fields[fi];
+                char nm[48];
+                snprintf(nm, sizeof nm, "__osig_f%u", (unsigned)elab_fresh_id(e));
+                Binding *t2 = binding_new(e, intern_cstr(e->st, nm), *f->full_type, false, false, span);
+                scope_add(e->scope, t2);
+                Expr *inner = osig_build_drop_fields(e, t2, ~0u, span);
+                g_opt_owned_containers = true;
+                g_ov_open_elab = e;
+                bool sb = g_ov_building_drop;
+                g_ov_building_drop = true;
+                Expr *rd = inner ? elab_form(e, ov_cform(e, v, f->name, span)) : NULL;
+                g_ov_building_drop = sb;
+                if (rd) {
+                    c = expr_new(e->arena, EX_LET, inner->type, span);
+                    c->as.let_.bindings = (LetBinding *)arena_alloc(e->arena, sizeof(LetBinding));
+                    c->as.let_.bindings[0].binding = t2;
+                    c->as.let_.bindings[0].init = rd;
+                    c->as.let_.n = 1;
+                    c->as.let_.body = inner;
+                    t2->let_init = rd;
+                }
+            }
             if (c) calls[n++] = c;
         }
         if (n == 1) r = calls[0];
