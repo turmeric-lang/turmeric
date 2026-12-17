@@ -1,7 +1,7 @@
 # Per-thread cycle collector
 
-> **Status (2026-12-17):** Done (PC0-PC3); PC4 not done, and not worth doing
-> (section 3, PC4). The "before" numbers were measured against `main`
+> **Status (2026-12-17):** Done (PC0-PC3); PC4 looked into and not built
+> (section 3, "PC4 findings"). The "before" numbers were measured against `main`
 > fa5b2319 (v0.73.1) on a 4-core Linux x86-64 box, Debug `tur`, programs built
 > by `tur build` with no sanitizer; the "after" numbers are in "Results" at the
 > end of section 1, same box and build.
@@ -15,8 +15,8 @@
 > **Progress:** PC0 done 2026-12-17 (structural `Send`, TUR-W0723 for
 > globals); PC1, PC2 and PC3 done 2026-12-17 (per-thread `GcThread` records in
 > `src/runtime/gc.c` and in the replica `src/compiler/emit_module.c` writes);
-> PC4 not done -- after PC1 one thread costs what it did before, and four
-> threads cost what one does.
+> PC4 looked into and not built (its section has the numbers): one thread
+> costs what it did before PC1, and four threads cost what one does.
 >
 > **Prerequisites:** none.
 >
@@ -360,9 +360,12 @@ where they were before the change.
 
 ### PC4 (optional) -- no lock on the owner's own path
 
-> **Not done.** Probe G with one thread measures 0.110 s after PC1, as
-> before, and four threads measure within 6% of one. The uncontended lock
-> left on the owner's path is not worth the only lock-free code in the plan.
+> **Looked into 2026-12-17; not built.** The measurement and the design
+> problems it turned up are in "PC4 findings" below. The lock is worth about
+> 6.5 ns of a 47 ns allocate/free pass. Removing it safely means moving a
+> foreign-freed block's drop glue onto its owner thread, or using a
+> platform-specific asymmetric fence. Neither is worth 13% of the cheapest
+> `rc` operation there is.
 
 After PC1 the owner still pays an uncontended lock, the 7 ns of the archived
 report. It can go: the owner edits its vectors with no lock, and a foreign
@@ -370,6 +373,73 @@ free pushes the block onto a lock-free list the owner drains at its next
 registry operation, the way allocators handle a cross-thread free. This is
 the only genuinely concurrent code in the plan, so it is last, optional, and
 gated on a measurement that says 7 ns in 37 is worth it.
+
+#### PC4 findings (2026-12-17)
+
+**What the lock costs.** Three builds of `src/runtime/gc.c` were linked into
+the same programs: as shipped; with `gc_spin_lock`/`gc_spin_unlock` emptied
+(the upper bound of what PC4 can save, and correct only with one thread); and
+with registration skipped entirely (the whole registry's cost, for scale).
+They ran pinned to one core, alternated, on a 4-core Linux x86-64 VM:
+
+| Program | As shipped | No lock | No registry |
+| --- | --- | --- | --- |
+| C loop calling the runtime: `rc_cb_alloc`, increment, two decrements (ns per pass, min / median of 12 best-of-9) | 46.6 / 48.4 | 39.8 / 42.0 | 34.5 / 36.1 |
+| Probe G, one thread, 3,000,000 passes (ms, min / median of 40) | 133 / 148 | 122 / 141 | 113 / 132 |
+
+So the two uncontended lock round-trips per pass (register and unregister,
+one locked exchange each) cost about 6.5 ns, or 13% of the bare loop. In
+probe G, which also runs the loop body, they cost 5-8%. The other half of the
+registry (`gc_self`, the checkpoint, the vector push and swap-remove) costs
+about as much again.
+
+**Why the plan's sketch is not enough.** "A foreign free pushes the block onto
+a list the owner drains" assumes the foreign thread can still drop the value
+and only defers the registry edit. It cannot. The owner's collection walks its
+blocks and calls `walk_fn(cb->value)`, and today it holds the record lock for
+the whole walk. That lock is what keeps a foreign `rc_cb_free` from dropping
+the value under it (`gc_unregister_block` runs before `rc_release_value`).
+Take the owner's lock away and the foreign thread has nothing to wait on. A
+correct version therefore needs all of these:
+
+- The foreign thread hands over the whole block. The owner drops the value
+  and frees it when it drains its list: at its next `rc` allocation or
+  collection, or at thread exit. That changes behaviour in the one case PC1
+  made safe. A moved `rc`'s drop glue would run on another thread, late, and
+  never if the owner blocks for good (a producer parked in `thread-join`
+  holds every value its consumers dropped).
+- The list needs a link. `value` cannot be it, because the owner may be
+  walking the block, so that means one `malloc` per foreign free, which is
+  cheap only because such frees are rare.
+- Thread exit closes the list with a sentinel (exchange), so a free that
+  races the exit falls back to the locked orphan path rather than pushing
+  onto a list nobody drains.
+- `suspects` keeps its lock. A foreign decrement buffers a candidate there
+  while the collector is on, and the owner's unregister removes buffered
+  blocks. The owner's free can skip the lock only when `gc_buffered` is
+  clear.
+- All of it twice, in the emitted replica too, where c2mir has no pointer
+  CAS of its own (`TUR_ATOMIC_*` would need one).
+
+The alternative that keeps drop glue where it is: the owner takes no lock but
+publishes an "in the registry" flag, and a foreign thread forces a fence on
+the owner before reading it (`membarrier(MEMBARRIER_CMD_PRIVATE_EXPEDITED)` on
+Linux, `FlushProcessWriteBuffers` on Windows). macOS and wasm have no
+supported equivalent, so it cannot be the only path.
+
+**A narrower race that exists today.** The zombie transition in
+`rc_strong_decrement` (strong count to 0 while a `weak` is live) calls
+`rc_release_value` without taking any record lock. If that happens on a
+thread that does not own the block, the owner's collection can be inside
+`walk_fn` on the same value. Reaching it needs an `rc` with a live `weak`
+moved between threads through `ptr<void>`, with the collector on. Both types
+are not `Send` since PC0, so only unsafe code gets there. Any PC4 has to
+close it too.
+
+**If the registry ever needs to be cheaper.** The lock is half of the
+registry's cost. Not registering at all while the collector has never been
+on (D2, with its `gc-live-blocks` caveat) would take back twice as much, with
+no concurrent code at all. Revisit D2 before PC4.
 
 ---
 
