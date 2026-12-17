@@ -1,8 +1,11 @@
 # Spike: container ownership from per-function summaries
 
-> **Status:** Spike, measured 2026-12-17. Behind `--enable=owned-sig`
-> (prototype). Not a replacement for `--enable=owned-containers` as it
-> stands: see "What the numbers say" and "Known holes and limits".
+> **Status:** In progress, last measured 2026-12-17. Behind
+> `--enable=owned-sig` (prototype). Not yet a replacement for
+> `--enable=owned-containers`: see "What the numbers say" and "Known holes
+> and limits". Decided 2026-12-17: Turmeric may reject a program and ask for
+> `^own` or a rewrite, so a refusal is an acceptable outcome and the work
+> continues past the spike.
 
 ## The question
 
@@ -24,6 +27,10 @@ place an owner for is a **compile error** instead of a leak?
 - `tools/spike/owned-score.sh` -- scores any flag set against the
   `tests/fixtures/owned-*` programs (304 of them), built with ASan and run
   with LeakSanitizer on.
+- `tools/spike/owned-suite.sh` -- runs the whole of `tests/run.sh` with a flag
+  forced on and sorts the result (pass / refused / wrong / build / snapshot).
+- `tools/spike/owned-probes.sh` -- small programs written to attack the
+  rules, each marked `clean` or `refused`.
 
 The pass runs once, after elaboration, on the compiled path only. It decides
 **where frees go**. It does not make its own drop glue: it calls the glue
@@ -40,7 +47,7 @@ Every expression yields one of four things:
 | NONE | a plain value; nothing to place |
 | OWNED | a fresh value; whoever reads it owns it |
 | VIEW(root) | a look at something `root` owns (a local, a parameter, a global, or nobody this function can name) |
-| BOT | no value (the call never returns) |
+| BOT | no value: the call never returns, or the value is the null of its type (`(:: 0 (Cons A))`, `(default-of T)`) |
 
 and is read in one of six contexts: used, lent as an argument, stored where an
 owner is needed, returned, discarded, or given up (nobody will free it).
@@ -79,16 +86,51 @@ Function values have one convention: they borrow their arguments and return
 an owned value. A lambda or a function used as a value that needs anything
 else is refused.
 
+Rules added after the first measurement:
+
+- **A container frees the elements it discards.** `vec-set!`,
+  `vec-drop-last!`, `mutmap-set!` over a key, a delete and the frees
+  themselves get their "what do my elements own" word from the container's
+  type at every call site.
+- **A view into an element goes stale** when its container may have discarded
+  one: directly, through a callee (its summary says which parameters it
+  discards from), through a global, or through a lambda that captured the
+  container. Only views that reach into elements go stale; an alias of the
+  container, or of a struct field, does not.
+- **Operands in flight**: an operand that views a local is refused when a
+  later operand of the same call moves, assigns or changes that local.
+- **A getter says which part it hands out.** A function whose value is
+  exactly one field of a parameter, or the one payload of the constructor it
+  matched, carries that in its summary. A caller whose argument ends there
+  moves the part out and frees the rest: `(let [o (mk k)] (tag-of o))`,
+  `(let [o (maybe n)] (unwrap o))`. A view binding remembers the part it is,
+  so `(let [t (.tag o)] t)` works the same way.
+- **Moving one field out** makes stale only the views of that field (and
+  views of an unknown part bound before it), not every view of the struct.
+- **A null test is a read**: `(= (:: l :int) 0)`.
+- **A type nothing can free is not tracked.** A self-linked generic struct of
+  plain values (`(Cons int)`) used to be tracked and then never freed.
+- **Struct drops reach nested structs and sum-typed fields.**
+- A function in a dynamic dialect, a library function the rules cannot
+  place, and a typeclass method reached through a dictionary are *opaque*:
+  what is passed to them is never freed here, and their value is nobody's.
+  A method call on a concrete receiver uses the instance's own summary.
+- The base compiler's own "free this fresh box after its reader" mark comes
+  off any value this pass takes over (two owners otherwise).
+
 ## How to reproduce
 
 ```sh
 cmake --build build -j
 bash tools/spike/owned-score.sh                              # no flag
 bash tools/spike/owned-score.sh --enable=owned-containers    # the existing work
-bash tools/spike/owned-score.sh --enable=owned-sig           # the spike
+bash tools/spike/owned-score.sh --enable=owned-sig           # this work
 SCORE_OUT=/tmp/out bash tools/spike/owned-score.sh --enable=owned-sig   # keep per-fixture output
 SCORE_FILTER='/owned-match-take$' bash tools/spike/owned-score.sh --enable=owned-sig
+bash tools/spike/owned-probes.sh                             # 16 programs, each clean or refused
+bash tools/spike/owned-suite.sh --enable=owned-sig           # the whole suite, flag forced on
 TUR_OSIG_TRACE=1 ./build/tur emit-c --enable=owned-sig FILE.tur >/dev/null   # summaries, unfreed reasons
+TUR_OSIG_TRACE=2 ...                                         # the same, library functions included
 ```
 
 Classes: **CLEAN** builds, prints the expected output, frees everything.
@@ -102,11 +144,12 @@ emitted C that does not compile.
 | --- | --- | --- | --- | --- | --- |
 | none | 1 | 294 | 0 | 7 | 2 |
 | `--enable=owned-containers` | 274 | 30 | 0 | 0 | 0 |
-| `--enable=owned-sig` | 105 | 89 | 110 | 0 | 0 |
+| `--enable=owned-sig`, first measurement | 105 | 89 | 110 | 0 | 0 |
+| `--enable=owned-sig`, now | 133 | 72 | 99 | 0 | 0 |
 
-`elab_ownsig.c` is 2,083 lines. The default suite (`bash tests/run.sh`, flag
-off) was run once, on the tree as of the second-to-last row below, and
-passed, 5134 of 5134; the last row's rules touch only `elab_ownsig.c`.
+`elab_ownsig.c` is 2,448 lines (2,083 at the first measurement).
+The default suite (`bash tests/run.sh`, flag off) was run once on the tree
+of the last row below and passed, 5134 of 5134.
 
 Score as rules were added (all on the same 304 programs):
 
@@ -124,11 +167,64 @@ Score as rules were added (all on the same 304 programs):
 | a generic sum's bare type; casts; empty summaries | | 102 | 84 | 118 | 0 | 0 |
 | a local read beside its own hand-over; field of a temporary | | 105 | 88 | 111 | 0 | 0 |
 | callers of functions that perform; field as a scope's value | 2,083 | 105 | 89 | 110 | 0 | 0 |
+| containers free what they discard; stale element views | | 123 | 70 | 111 | 0 | 0 |
+| holes from the whole-suite run; nested struct drops | | 127 | 72 | 105 | 0 | 0 |
+| nulls, null tests, self-linked structs (no change here; see below) | | 127 | 72 | 105 | 0 | 0 |
+| getters hand out a part; field moves stale less | 2,448 | 133 | 72 | 99 | 0 | 0 |
 
 The count does not only go up: closing a hole turns CLEAN or LEAK programs
 into refusals (rows 4, 5 and 9). The two UNSOUND left before row 9 were not
 memory errors but stack overflows -- a free placed after a self tail call
 made a two-million-turn loop recurse.
+
+### The whole suite with the flag forced on
+
+The 304 `owned-*` programs were written for the other implementation. The
+rest of the suite is ordinary Turmeric that never asked for ownership, which
+makes it the better test of two things: does the pass break programs that
+were fine (a wrong answer or a crash is a hole), and how much ordinary code
+would it refuse. `tools/spike/owned-suite.sh` runs it; the 475 fixtures that
+enable `owned-containers` themselves are left out, which leaves 4,830.
+
+| Run | PASS | REFUSED | WRONG | BUILD | SNAPSHOT only |
+| --- | --- | --- | --- | --- | --- |
+| 1 (at 123 / 70 / 111) | 4,463 | 344 | 11 | 1 | 9 |
+| 2 (holes from run 1 closed) | 4,592 | 226 | 2 | 1 | 9 |
+| 3 (nulls, null tests, self-linked structs) | 4,632 | 187 | 2 | 0 | 9 |
+
+(SNAPSHOT: the program is right and only its `expected.c` differs. Not yet
+re-run with the getter rule.)
+
+Run 1's eleven wrong answers were real: use-after-frees and double frees in
+programs the pass had accepted. They had two causes, both closed (see "Holes
+found"). The two left are not memory errors in accepted code:
+`cli-run-program-args` captures the compiler's output and sees the
+experiment warning line; `inline-c-tur-ret-heap-result` is inline C that
+stashes a parameter in a static and returns it on a later call, which breaks
+the leaf convention and needs `^own` or a borrow-shaped signature.
+
+Why ordinary programs are refused, run 3 (a program can have several
+reasons):
+
+| Reason | Programs |
+| --- | --- |
+| a function that consumes a parameter is used as a value | 52 |
+| used after it was moved | 39 |
+| a value a global (or an unknown call) holds is stored where an owner is needed | 34 |
+| a borrowed parameter is kept | 30 |
+| a lambda's value must be owned (it hands back a view) | 22 |
+| a function whose value is a view is used as a value | 21 |
+| ownership cannot be placed inside a form this spike does not rewrite | 19 |
+| a value a closure or an untyped call may still hold is moved | 19 |
+| an operand views a value a later operand moves, assigns or changes | 17 |
+| a part of a local is stored where an owner is needed | 17 |
+| an owner is moved inside a form this spike does not rewrite | 11 |
+| six other reasons | 1 to 6 each |
+
+About half of it is the one convention for function values (rows 1, 4, 5 and
+6). Function types carry no ownership, so there is no way to write "this
+function value takes its argument over"; a program that needs one has no
+rewrite today. That is a language change, not a rule in this pass.
 
 ### What the existing work leaks on
 
@@ -137,27 +233,30 @@ made a two-million-turn loop recurse.
 
 ### Why programs are refused
 
-All 110 refusals are `TUR-E0724`. A program can be refused for more than one
+All 99 refusals are `TUR-E0724`. A program can be refused for more than one
 reason.
 
 | Reason | Programs | Sites |
 | --- | --- | --- |
 | used after it was moved | 23 | 47 |
-| the value of a scope views a local that ends with it | 23 | 59 |
-| the function's value views a local that ends with it | 20 | 64 |
-| a value nobody here owns is stored where an owner is needed | 19 | 55 |
-| a part of a local is stored where an owner is needed | 12 | 27 |
+| an operand views a value a later operand moves, assigns or changes | 21 | 34 |
+| the function's value views a local that ends with it | 15 | 34 |
+| a value nobody here owns is stored where an owner is needed | 15 | 47 |
+| a view of a global is passed to a function that may assign a global | 11 | 14 |
+| a part of a local is stored where an owner is needed | 11 | 19 |
 | a view of a global is used after a global may have been assigned | 10 | 19 |
-| a view of a global is passed to a function that may assign a global | 10 | 13 |
-| a borrowed parameter is kept | 9 | 22 |
-| a part of a temporary is kept | 8 | 15 |
+| the value of a scope views a local that ends with it | 10 | 17 |
+| a borrowed parameter is kept | 9 | 24 |
 | a local a self tail call still views would have to be freed after the call | 8 | 16 |
 | a value is owned on one path and borrowed on another | 6 | 22 |
+| a part of a temporary is kept | 6 | 11 |
 | a value a global (or an unknown call) holds is stored where an owner is needed | 5 | 9 |
-| the function's value is owned on one path and a view on another | 4 | 4 |
 | a value a closure or an untyped call may still hold is moved | 4 | 5 |
 | a lambda's value must be owned (it hands back a view) | 4 | 10 |
-| eight other reasons | 1 to 3 each | 22 |
+| ten other reasons | 1 to 3 each | 29 |
+
+The "operand in flight" row is a second message on programs already refused
+for another reason in all but one case; it is not a cause of its own.
 
 Read against the fixtures, the reasons fall in two groups.
 
@@ -179,53 +278,57 @@ value on another, or exist to test assigning a global under a live borrow of
 it. The five that were ported are in `tools/spike/ported/`;
 `bash tools/spike/owned-ported.sh` shows each edit and re-checks it.
 
-**The spike has no rule yet.** Nested field paths (`(. (. game player) inv)`)
-only move one level. A getter called on a temporary cannot say which part it
-returned. The value of an opaque library function or a typeclass method is
-"nobody's" and cannot be stored. `handle` clause bodies are read but not
-rewritten.
+**There is no rule yet.** Nested field paths (`(.ys (.inn o))`) only move
+one level, through a getter or directly. A getter of one arm of a sum with
+two payloads (`ok-val` of a `(Result (Vec int) (Vec int))`) cannot move the
+whole. The value of an opaque library function or a typeclass method reached
+through a dictionary is "nobody's" and cannot be stored. `handle` clause
+bodies are read but not rewritten.
 
 The split between the two groups was estimated by reading samples of each
-reason, not by classifying all 110 programs.
+reason, not by classifying all 99 programs.
 
 ### Why programs leak
 
-Of the 89, with `TUR_OSIG_TRACE=1` naming the reason where the pass knows it:
+72 programs. The breakdown below was taken at 70 leaks, with
+`TUR_OSIG_TRACE=1` naming the reason where the pass knows it; it has not
+been redone since:
 
-| What the trace says | Programs | of which use a lambda |
-| --- | --- | --- |
-| nothing (the value never had an owner) | 47 | 20 |
-| an owner whose type has no drop glue the spike can call | 31 | 31 |
-| an owner given up (an opaque call, a closure that may escape) | 14 | 13 |
-| an owner pinned across a `perform` | 5 | 4 |
+| What the trace says | Programs |
+| --- | --- |
+| an owner whose type has no drop glue, in a program with a lambda | 24 |
+| nothing, no lambda in the program | 14 |
+| nothing, a lambda in the program | 14 |
+| an owner given up (an opaque call, a closure that may escape), with a lambda | 7 |
+| given up, and a type with no glue | 5 |
+| an owner pinned across a `perform` | about 5 |
 
-(A program can be in more than one row.) 60 of the 89 use a lambda.
-
-The 27 with no trace and no lambda are mostly containers whose **elements**
-are replaced or removed (`vec-set!`, `mutmap-set!` over a key, a delete):
-the library decides whether that frees the old element from bits computed
-during elaboration, and those bits are computed under the existing flag
-only. The spike turns the existing machinery on after elaboration, so they
-are zero.
-
-The largest group is closures: the spike never frees a closure's environment,
-and a type that can reach a closure has no glue it can call. That is a
-missing feature, not a hole -- a leak, as without the flag.
+The largest group is closures: this pass never frees a closure's
+environment, and a container or struct that can reach a closure has no glue
+it will call (a view of a closure element is not tracked, so freeing one
+would not be safe). That is a missing feature, not a hole -- a leak, as
+without the flag. The element-replacement leaks of the first measurement
+(27 programs) are gone.
 
 ## What the numbers say, and what they do not
 
-- **The placement half stays small.** 2,083 lines against 33,000, with
+- **The placement half stays small.** 2,448 lines against 33,000, with
   the rules above being the whole of it. Rules moved programs in batches of
-  ten to forty, not one at a time.
+  five to forty, not one at a time.
 - **Nothing was unsound on these programs** at the end, and every earlier
   unsoundness had a cause that was a rule, not a shape (a summary stored in
   the wrong place, a missing consume, a missing "view goes stale").
-- **It is far from parity**: 105 clean against 274. Most of the gap is
+- **It is far from parity**: 133 clean against 274. Most of the gap is
   programs it refuses or leaks for the reasons above.
+- **Ordinary programs mostly pass.** With the flag forced on, 4,632 of 4,830
+  fixtures that never asked for ownership still pass, 187 are refused and
+  none of the accepted ones is known to be wrong.
 - **`UNSOUND 0` here is not a soundness result.** The fixtures were written
   for a different implementation and do not probe this one. Four real holes
-  were found by writing small programs outside them, and none of the four was
-  visible in the score (see below). There are certainly more.
+  were found by writing small programs outside them, and eleven more
+  programs went wrong the first time the whole suite ran with the flag on;
+  none of these was visible in the score (see below). There are certainly
+  more. `owned-probes.sh` keeps the programs that found them.
 - **The freeing half is not addressed.** The spike reuses the existing drop
   glue. Deriving one drop function per type, structurally, is the other half
   of "handle it recursively", and nothing here shows how big that is.
@@ -254,6 +357,21 @@ across a call to a function that performs (a handler that resumes twice runs
 the caller's frees twice). The last was closed from the rules, by pinning;
 whether it double-freed before was not checked.
 
+Found by the whole-suite run and by probes, after the first measurement:
+
+5. A program that frees a container itself (`mutmap-free`, any `*-free`
+   leaf) was freed a second time by the pass. Such a leaf now consumes its
+   argument.
+6. An argument that reassigns a local an earlier argument of the same call
+   had read: the earlier operand dangled. Closed by the in-flight rule.
+7. A stale view read through a field (`(. g items)`) skipped the staleness
+   check a plain read made.
+8. A lambda that discards from a captured container was invisible to its
+   maker: an element view held across the call dangled.
+9. The base compiler marks a fresh sum box "free after the reader"; the pass
+   gave the same box an owner. The emitted C did not compile in the case
+   found; in another scope shape it would have been a double free.
+
 The scorer had a hole of its own: a leak report ends the process before its
 buffered output is written, so LEAK programs' answers were not being
 compared. It now runs them a second time without leak detection. All 89
@@ -270,8 +388,11 @@ Soundness (a program this accepts may still be wrong):
 - **Any function body the scan does not reach** is unchecked. Top-level
   forms, lambdas, methods and named functions are reached; nothing asserts
   that every emitted function was.
-- **A view in flight inside one expression** is not invalidated by a `set!`
-  in a sibling argument.
+- **The base compiler's own frees** (closure environments, fresh sum boxes,
+  `any` payloads) run beside this pass. One overlap was found and closed
+  (hole 9); the others were not audited.
+- **A view bound before an `if` or `match`** is judged against the state the
+  earlier arm left, not the state before the branch. That only refuses more.
 - **Threads** are not considered.
 - **`rc<T>`, `ref<T>`** values are left to the existing rules.
 - **Effects**: an owner live across a `perform`, or across a call to a
@@ -286,17 +407,25 @@ Behaviour:
 - A boxed sum's node leaks on a `return` inside the arm that took it apart.
 - `match` take mode walks the arms twice; nested, that is exponential.
 - Only one level of struct field can move out.
-- Function values have one convention.
+- Function values have one convention, and function types cannot state
+  another.
+- A struct or container that can reach a closure is tracked but never freed.
 
-## If this were taken further
+## What is next
 
 In order of what the measurements point at:
 
-1. A structural drop per type (the freeing half), so "no glue" stops being a
-   leak and closures can be owned.
-2. A second convention for function values (consuming, or returning a view),
-   which is most of "a lambda's value must be owned".
-3. Nested places (field of field, element of field) as movable.
-4. Port the by-design refusals in the fixtures, or keep those fixtures for
+1. Closures as owned values (the largest leak group): a view of a closure
+   element tracked like any other, so a container of closures can be freed.
+2. Ownership in function types (`^own` on a function type's parameter), which
+   is about half of the refusals in ordinary programs and has no rewrite
+   today.
+3. Typeclass methods reached through a dictionary: every instance method is
+   already checked as borrowing its parameters, so such a call can lend its
+   arguments instead of giving them up.
+4. Nested places (field of field, element of field) as movable.
+5. A structural drop per type (the freeing half), so "no glue" stops being a
+   leak.
+6. Port the by-design refusals in the fixtures, or keep those fixtures for
    the existing flag only.
-5. A check at emit time that every function body was walked.
+7. A check at emit time that every function body was walked.
