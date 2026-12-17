@@ -1,0 +1,14 @@
+;; expect: refused
+;; an element view held across a call through a function value that discards
+(defstruct Row [n : int items : (Vec int)])
+(defn dropper [^borrow v : (Vec Row)] : int (vec-drop-last! v) 0)
+(defn keep [^borrow v : (Vec Row)] : int 0)
+(defn main [] : int
+  (let [v (vec-new)]
+    (vec-push! v (Row 1 (vec-of 1 2 3)))
+    (vec-push! v (Row 2 (vec-of 4 5)))
+    (let [g (vec-get v 1)
+          f (if (> (vec-len v) 1) dropper keep)]
+      (f v)
+      (println (vec-len (.items g)))
+      0)))

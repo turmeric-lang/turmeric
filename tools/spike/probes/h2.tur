@@ -1,0 +1,8 @@
+;; expect: leak
+;; a value that views one of two arguments; the inner one's scope ends first
+(defn pick2 [c : bool ^borrow a : (Vec int) ^borrow b : (Vec int)] : (Vec int) (if c a b))
+(defn main [] : int
+  (let [a (vec-of 1)
+        n (let [b (vec-of 2 3)] (vec-len (pick2 false a b)))]
+    (println n)
+    0))

@@ -88,6 +88,7 @@ typedef struct OsFn {
     bool     g_disc;      /* may discard elements of a global container */
     bool     ret_deep;    /* its value, a view of a parameter, reaches into elements */
     bool     ret_null;    /* its value can be the null of its type */
+    bool     frees;       /* its rewritten body frees something (itself or a callee) */
     uint32_t ret_field;   /* its value is exactly this part (OVal.field) of the one
                            * parameter it views; 0 not known yet, FLD_MIXED no */
     uint8_t  ret;
@@ -98,6 +99,7 @@ typedef struct OsFn {
 typedef struct {
     Elab    *e;
     bool     dry;
+    bool     frees;
     OsFn    *cur;
     bool     dead;
     uint8_t  ret;
@@ -827,6 +829,7 @@ static OTemp temp_open(Os *os, Expr **slot) {
     t.b->osig_param_idx = 0;
     live_push(os, t.b);
     os->n_temps++;
+    os->frees = true;
     return t;
 }
 static void temp_close(Os *os, Expr **reader, OTemp t) {
@@ -900,7 +903,7 @@ static OVal walk_var(Os *os, Expr **slot, SCtx ctx) {
         if (b->osig_param_idx) { v.root = b; v.whole = true; }
         else { v.root = r; v.whole = b->osig_whole; v.deep = b->osig_deep; v.field = r ? b->osig_vfield : 0; }
     } else if (b->is_global) {
-        os->g_reads = true;
+        if (b->type.kind != TY_FN && tracked(os, &b->type)) os->g_reads = true;
         v.root = &g_groot;
     }
     return finish(os, slot, v, ctx);
@@ -935,6 +938,55 @@ static bool option_like(Os *os, const Type *t) {
     }
     return with == 1;
 }
+/* A method call through a dictionary: every instance method of a class is
+ * walked as borrowing its parameters (`keeps` in analyze_fn), so when each
+ * instance of this method is one this pass summarised, the call lends its
+ * arguments like any other.  Its value is owned when every instance's is;
+ * otherwise it may view any argument, or a global (*ret_g). */
+static bool g_dj_reads;   /* dict_join: some instance may read a tracked global */
+static bool dict_join(Os *os, const Expr *c, uint8_t *ret, uint32_t *ret_params, bool *ret_g) {
+    const Binding *fb = c->as.call_.fn_binding;   /* a representative instance's method */
+#define DJ_NO(why) do { if (g_trace && g_final) fprintf(stderr, "osig: dict-opaque %s: %s\n", fb && fb->name ? fb->name->name : "?", why); return false; } while (0)
+    if (!fb) DJ_NO("no representative");
+    const TypeClass *tc = NULL;
+    uint32_t midx = 0;
+    for (const TypeClassInstance *in = os->e->typeclass_env.instances; in && !tc; in = in->next)
+        for (uint32_t i = 0; i < in->n_method_impls; i++)
+            if (in->method_impls[i] &&
+                (in->method_impls[i] == fb->source_fn_def || in->method_impls[i]->binding == fb ||
+                 (in->method_impls[i]->binding && in->method_impls[i]->binding->name &&
+                  in->method_impls[i]->binding->name == fb->name))) {
+                tc = in->typeclass;
+                midx = i;
+                break;
+            }
+    if (!tc) DJ_NO("representative is no instance method");
+    bool all_owned = true, any_g = false;
+    g_dj_reads = false;
+    for (const TypeClassInstance *in = os->e->typeclass_env.instances; in; in = in->next) {
+        if (in->typeclass != tc) continue;
+        if (midx >= in->n_method_impls || !in->method_impls[midx]) DJ_NO("an instance has no body for it");
+        FnDef *m = in->method_impls[midx];
+        OsFn *f = fn_find(m);
+        if (!f) DJ_NO("an instance method was not scanned");
+        if (!f->is_method) DJ_NO("an instance method is not marked as one");
+        if (f->opaque) DJ_NO("an instance method is opaque");
+        if (!m->body || m->body->kind == EX_INLINE_C || (m->binding && m->binding->body_is_inline_c)) {
+            /* a leaf: keeps nothing; its value may view an argument */
+            all_owned = false;
+            continue;
+        }
+        if (f->g_sets || f->g_disc || f->performs || f->calls_param || f->inval) DJ_NO("an instance method has effects");
+        if (f->ret == R_BOT && f->tr_ret && !f->ret_null && g_final) DJ_NO("an instance method's value was never seen");
+        if (f->ret != R_OWNED && f->ret != R_BOT) all_owned = false;
+        any_g = any_g || f->ret_g;
+        g_dj_reads = g_dj_reads || f->g_reads;
+    }
+    *ret = all_owned ? R_OWNED : R_VIEW;
+    *ret_params = all_owned ? 0 : ~0u;
+    *ret_g = any_g;
+    return true;
+}
 static bool g_cs_null;   /* callee_summary: the callee's value can be a null */
 static uint32_t g_cs_field;   /* ... and is exactly this part of the parameter it views */
 static bool callee_summary(Os *os, const Expr *c, uint32_t *consumed, uint8_t *ret,
@@ -943,7 +995,13 @@ static bool callee_summary(Os *os, const Expr *c, uint32_t *consumed, uint8_t *r
     *consumed = 0; *ret = R_VIEW; *ret_params = 0; *opaque = false;
     g_cs_null = false;
     g_cs_field = 0;
-    if (dyn_dict(c)) { *opaque = true; return true; }   /* a method: nothing is known */
+    if (dyn_dict(c)) {
+        bool rg;
+        if (dict_join(os, c, ret, ret_params, &rg)) return true;
+        *ret = R_VIEW; *ret_params = 0;
+        *opaque = true;   /* some instance is not summarised: nothing is known */
+        return true;
+    }
     if (c->as.call_.fn_expr || !fb || !fb->is_global || fb->closure_fn_binding) return false;
     const char *nm = fn_name(fb);
     *consumed = fb->own_param_mask;
@@ -1058,6 +1116,15 @@ static void call_effects(Os *os, const Expr *c, bool *sets, bool *reads, bool *r
     const Binding *fb = c->as.call_.fn_binding;
     if (c->as.call_.ctor) return;
     if (dyn_dict(c)) {
+        uint8_t jr;
+        uint32_t jp;
+        bool jg;
+        if (dict_join(os, c, &jr, &jp, &jg)) {
+            /* (no instance assigns or discards from a global, or performs) */
+            *reads = g_dj_reads;
+            *res_g = jg;
+            return;
+        }
         *sets = g_unk_sets; *reads = g_unk_reads; *perf = g_unk_performs; *res_g = true;
         *disc = g_unk_disc;
         return;
@@ -1198,12 +1265,18 @@ static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
         const Binding *fb = c->as.call_.fn_binding;
         bool direct = !dyn_dict(c) && !c->as.call_.fn_expr && fb && fb->is_global &&
                       !fb->closure_fn_binding;
-        if (!direct) c_inval = g_unk_inval ? ~0u : 0;
+        uint8_t jr;
+        uint32_t jp;
+        bool jg;
+        if (dyn_dict(c) && dict_join(os, c, &jr, &jp, &jg)) c_inval = 0;   /* (no instance discards) */
+        else if (!direct) c_inval = g_unk_inval ? ~0u : 0;
         else if (leaf_is_discard(fn_name(fb))) c_inval = 1u;
         else if (fn_has_body(fb)) {
             OsFn *f = fn_register(fb->source_fn_def, false);
             if (f) { c_inval = f->inval; res_deep = f->ret_deep || f->opaque; }
+            if (f && f->frees && !f->opaque) os->frees = true;
         }
+        if (direct && leaf_is_free(fn_name(fb))) os->frees = true;
     }
     for (int late = 0; late < 2; late++)
     for (uint32_t i = 0; i < n; i++) {
@@ -1325,6 +1398,18 @@ static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
                 r.whole = true;
                 r.deep = false;
             }
+            if (res_g) {
+                /* ... or a global, on another path of the callee: a view of
+                 * the global (it goes stale as one), and the argument it may
+                 * be instead is never freed here */
+                g_give_span = c->span;
+                give(os, viewed);
+                r.root = &g_groot;
+                r.temp = NULL;
+                r.whole = false;
+                r.field = 0;
+                r.deep = true;
+            }
         } else r.k = OM_VIEW;
     }
     /* every container owns its elements: an operation that discards some
@@ -1376,6 +1461,9 @@ static void bind_role(Os *os, Binding *b, OVal v) {
 
 /* The scope of live[from..] ends after `*bodyp`: free what it still owns. */
 static void scope_end(Os *os, uint32_t from, Expr **bodyp, Span sp) {
+    if (!os->dead)
+        for (uint32_t i = from; i < os->n_live; i++)
+            if (os->live[i]->osig_moved == MV_NO) os->frees = true;
     if (!os->dry && !os->dead) {
         Binding *bs[64];
         uint32_t nd = 0;
@@ -1880,6 +1968,7 @@ static OVal walk(Os *os, Expr **slot, SCtx ctx) {
         Binding *t = x->as.set_.target;
         if (!t || !x->as.set_.value) return OV_NONE;
         if (!tracked(os, &t->type)) { (void)walk(os, &x->as.set_.value, SX_USE); return OV_NONE; }
+        os->frees = true;   /* (the value it held) */
         if (t->osig_role == ROLE_OWNER) {
             (void)walk(os, &x->as.set_.value, SX_STORE);
             if (t->osig_moved == MV_NO && !os->dry) {
@@ -2193,6 +2282,7 @@ static void analyze_fn(Os *os, OsFn *f, bool apply) {
     os->inval = 0;
     os->inval_cap = os->g_disc = os->ret_deep = false;
     os->ret_null = false;
+    os->frees = false;
     os->ret_fld = 0;
     os->ret_any = false;
     os->g_touch = 0;
@@ -2275,6 +2365,7 @@ static void analyze_fn(Os *os, OsFn *f, bool apply) {
         g_changed = true;
     }
     if (tr_ret && os->ret_null && !f->ret_null) { f->ret_null = true; g_changed = true; }
+    if (os->frees && !f->frees) { f->frees = true; g_changed = true; }
     {
         /* (one way: not known -> a part -> mixed) */
         uint32_t rf = (tr_ret && os->ret == R_VIEW && os->ret_any && os->ret_params &&
@@ -2327,7 +2418,7 @@ static void analyze_fn(Os *os, OsFn *f, bool apply) {
 
 /* The program's top-level forms: code like any function body's, with no
  * parameters and no value.  A `def` keeps its initialiser. */
-static void analyze_top(Os *os, Expr **items, uint32_t n_items, bool apply) {
+static void analyze_top(Os *os, Expr ***slots, uint32_t n_items, bool apply) {
     os->cur = NULL;
     os->dry = !apply;
     os->dead = false;
@@ -2341,7 +2432,8 @@ static void analyze_top(Os *os, Expr **items, uint32_t n_items, bool apply) {
     os->g_touch = 0;
     os->n_tails = 0;
     for (uint32_t i = 0; i < n_items; i++) {
-        Expr *x = items[i];
+        Expr **slot = slots[i];
+        Expr *x = *slot;
         if (!x || diag_file_is_stdlib(x->span.file_id) || lang_span_is_dynamic(x->span)) continue;
         if (x->kind == EX_FN_DEF || x->kind == EX_INSTANCE_DEF) continue;
         if (x->kind == EX_DEF) {
@@ -2351,16 +2443,68 @@ static void analyze_top(Os *os, Expr **items, uint32_t n_items, bool apply) {
             (void)walk(os, &x->as.def_.init, tr ? SX_STORE : SX_GIVE);
             continue;
         }
-        OVal d = walk(os, &items[i], SX_DISCARD);
-        if (d.k == OM_OWNED && tracked(os, &items[i]->type)) {
-            OTemp t = temp_open(os, &items[i]);
-            temp_close(os, &items[i], t);
+        OVal d = walk(os, slot, SX_DISCARD);
+        if (d.k == OM_OWNED && tracked(os, &(*slot)->type)) {
+            OTemp t = temp_open(os, slot);
+            temp_close(os, slot, t);
         } else if (d.k == OM_VIEW && d.temp) {
             OTemp t = temp_open(os, d.temp);
-            temp_close(os, &items[i], t);
+            temp_close(os, slot, t);
         }
     }
     os->n_live = 0;
+}
+
+/* Every top-level form the emitter writes: the entry file's, and the ones
+ * registered at file scope along the way (imported modules, instances and
+ * their methods, nested and generated functions), a module spread into its
+ * body. */
+typedef struct { Expr ***v; uint32_t n, cap; } OSlots;
+static void slots_add(OSlots *sl, Expr **slot) {
+    Expr *x = *slot;
+    if (!x) return;
+    if (x->kind == EX_DEFMODULE && x->as.defmodule_.mod) {
+        DefModule *m = x->as.defmodule_.mod;
+        for (uint32_t j = 0; j < m->n_body; j++) slots_add(sl, &m->body[j]);
+        return;
+    }
+    for (uint32_t i = 0; i < sl->n; i++) if (*sl->v[i] == x) return;
+    if (sl->n == sl->cap) {
+        sl->cap = sl->cap ? sl->cap * 2 : 256;
+        sl->v = (Expr ***)realloc(sl->v, sl->cap * sizeof *sl->v);
+    }
+    sl->v[sl->n++] = slot;
+}
+
+/* A body this pass leaves as it found it frees nothing and expects nothing
+ * it holds to be freed under it: every function it calls by name has to be
+ * left as it was found too. */
+static const OsFn *g_opq_from;
+static bool opq_visit(const Expr *x, void *ud) {
+    if (!x) return false;
+    if (x->kind == EX_FN_DEF || x->kind == EX_FN || x->kind == EX_CLOSURE) return false;
+    if (x->kind == EX_CALL) {
+        const Binding *fb = x->as.call_.fn_binding;
+        if (!x->as.call_.fn_expr && fb && fb->is_global && !fb->closure_fn_binding && fn_has_body(fb)) {
+            OsFn *f = fn_register(fb->source_fn_def, false);
+            /* (only one that can free what its caller still holds: a
+             * parameter it was not declared to own, an element it discards,
+             * a global's old value) */
+            bool hazard = f && ((f->frees && (f->consumed & ~fb->own_param_mask)) || f->inval ||
+                                f->g_disc || f->g_sets);
+            if (f && !f->opaque && hazard) {
+                f->opaque = true;
+                g_changed = true;
+                if (g_trace)
+                    fprintf(stderr, "osig: opaque-because %s: called by %s, which is not checked\n",
+                            fn_name(fb),
+                            g_opq_from && g_opq_from->fd->binding ? fn_name(g_opq_from->fd->binding)
+                                                                  : "a top-level form");
+            }
+        }
+    }
+    cps_visit_children(x, opq_visit, ud);
+    return false;
 }
 
 void elab_ownsig_program(Elab *e, Expr **items, uint32_t n_items) {
@@ -2374,7 +2518,10 @@ void elab_ownsig_program(Elab *e, Expr **items, uint32_t n_items) {
     g_unk_disc = false;
     memset(&g_groot, 0, sizeof g_groot);
     memset(&g_caproot, 0, sizeof g_caproot);
-    for (uint32_t i = 0; i < n_items; i++) scan_visit(items[i], NULL);
+    OSlots sl = { NULL, 0, 0 };
+    for (uint32_t i = 0; i < n_items; i++) slots_add(&sl, &items[i]);
+    for (uint32_t i = 0; i < e->n_file_scope_defs; i++) slots_add(&sl, &e->file_scope_defs[i]);
+    for (uint32_t i = 0; i < sl.n; i++) scan_visit(*sl.v[i], NULL);
     Os os;
     memset(&os, 0, sizeof os);
     os.e = e;
@@ -2382,14 +2529,32 @@ void elab_ownsig_program(Elab *e, Expr **items, uint32_t n_items) {
     do {
         g_changed = false;
         for (uint32_t i = 0; i < g_n_fns; i++) analyze_fn(&os, g_fns[i], false);
-        analyze_top(&os, items, n_items, false);
+        analyze_top(&os, sl.v, sl.n, false);
+        for (uint32_t i = 0; i < g_n_fns; i++) {
+            OsFn *f = g_fns[i];
+            if (!f->opaque || !f->fd->body || f->fd->body->kind == EX_INLINE_C) continue;
+            g_opq_from = f;
+            opq_visit(f->fd->body, NULL);
+        }
+        g_opq_from = NULL;
+        for (uint32_t i = 0; i < sl.n; i++) {
+            const Expr *x = *sl.v[i];
+            if (x && x->kind != EX_FN_DEF && x->kind != EX_INSTANCE_DEF && lang_span_is_dynamic(x->span))
+                opq_visit(x, NULL);
+        }
         /* a call through a function value or a dictionary may reach any
          * lambda, method, or function used as a value */
         for (uint32_t i = 0; i < g_n_fns; i++) {
             OsFn *f = g_fns[i];
             if (!(f->is_closure || f->is_method || f->addr_taken)) continue;
-            if (f->g_sets && !g_unk_sets) { g_unk_sets = true; g_changed = true; }
-            if (f->g_reads && !g_unk_reads) { g_unk_reads = true; g_changed = true; }
+            if (f->g_sets && !g_unk_sets) {
+                g_unk_sets = true; g_changed = true;
+                if (g_trace) fprintf(stderr, "osig: unknown-calls-set-globals because %s\n", fn_name(f->fd->binding));
+            }
+            if (f->g_reads && !g_unk_reads) {
+                g_unk_reads = true; g_changed = true;
+                if (g_trace) fprintf(stderr, "osig: unknown-calls-read-globals because %s\n", fn_name(f->fd->binding));
+            }
             if (f->performs && !g_unk_performs) { g_unk_performs = true; g_changed = true; }
             if (f->inval && !g_unk_inval) { g_unk_inval = true; g_changed = true; }
             if (f->g_disc && !g_unk_disc) { g_unk_disc = true; g_changed = true; }
@@ -2429,7 +2594,7 @@ void elab_ownsig_program(Elab *e, Expr **items, uint32_t n_items) {
                     f->performs ? " performs" : "", f->inval_cap ? " inval-cap" : "",
                     f->ret_deep ? " ret-deep" : "");
     }
-    analyze_top(&os, items, n_items, true);
+    analyze_top(&os, sl.v, sl.n, true);
     if (g_trace)
         for (uint32_t i = 0; i < g_n_fns; i++) {
             OsFn *f = g_fns[i];
@@ -2445,4 +2610,5 @@ void elab_ownsig_program(Elab *e, Expr **items, uint32_t n_items) {
     for (uint32_t i = 0; i < g_n_fns; i++) free(g_fns[i]);
     g_n_fns = 0;
     free(os.live);
+    free(sl.v);
 }

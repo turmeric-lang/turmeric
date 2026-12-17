@@ -1,0 +1,11 @@
+;; expect: refused
+;; a function hands back its argument on one path and a global on the other;
+;; the caller holds the value across an assignment of the global
+(def ^mut g : (Vec int) (vec-of 1 2))
+(defn pick [c : bool ^borrow v : (Vec int)] : (Vec int) (if c v g))
+(defn main [] : int
+  (let [a (vec-of 5)
+        r (pick false a)]
+    (set! g (vec-of 9 9 9))
+    (println (vec-len r))
+    0))

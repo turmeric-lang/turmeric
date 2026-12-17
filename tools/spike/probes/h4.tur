@@ -1,0 +1,4 @@
+;; expect: leak
+;; a closure that captured a container leaves its scope
+(defn mk [] : (fn [] int) (let [v (vec-of 1 2 3)] (fn [] : int (vec-len v))))
+(defn main [] : int (println ((mk))) 0)

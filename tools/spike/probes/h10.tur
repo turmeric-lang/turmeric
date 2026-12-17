@@ -1,0 +1,12 @@
+;; expect: refused
+;; a view bound before a loop whose body assigns the owner
+(defstruct H [xs : (Vec int) tag : (Vec int)])
+(defn main [] : int
+  (let [^mut o (H (vec-of 1 2) (vec-of 3))
+        ^mut i 0]
+    (let [t (.tag o)]
+      (while (< i 2)
+        (println (vec-len t))
+        (set! o (H (vec-of 7) (vec-of 8 9)))
+        (set! i (+ i 1))))
+    0))

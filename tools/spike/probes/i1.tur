@@ -1,0 +1,14 @@
+;; expect: refused
+;; an instance method keeps a part of its argument in a global; the caller's
+;; local must not be freed as if the method had only read it
+(def ^mut keep : (Vec (Vec int)) (vec-new))
+(defstruct B [v : (Vec int)])
+(defclass K [a] (stash [x : a] : int))
+(definstance K [B] (stash [x : B] : int (do (vec-push! keep (.v x)) 1)))
+(defn run [] : int
+  (let [b (B (vec-of 1 2 3))]
+    (stash b)))
+(defn main [] : int
+  (println (run))
+  (println (vec-len (vec-get keep 0)))
+  0)

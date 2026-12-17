@@ -1,0 +1,11 @@
+;; expect: clean
+;; an instance method hands back a part of its argument; the caller must not
+;; free that part as if it were fresh
+(defstruct B [v : (Vec int)])
+(defclass G [a] (inner [x : a] : (Vec int)))
+(definstance G [B] (inner [^borrow x : B] : (Vec int) (.v x)))
+(defn main [] : int
+  (let [b (B (vec-of 1 2 3))]
+    (println (vec-len (inner b)))
+    (println (vec-len (.v b)))
+    0))

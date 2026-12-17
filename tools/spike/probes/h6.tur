@@ -1,0 +1,10 @@
+;; expect: refused
+;; an alias of a field used after the struct was handed to a consumer
+(defstruct H [xs : (Vec int) tag : (Vec int)])
+(defn eat [^own h : H] : int (vec-len (.xs h)))
+(defn main [] : int
+  (let [o (H (vec-of 1 2) (vec-of 3))
+        t (.tag o)]
+    (println (eat o))
+    (println (vec-len t))
+    0))
