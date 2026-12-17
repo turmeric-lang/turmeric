@@ -12803,6 +12803,8 @@ static bool ov_csum_is_node(const Type *t);
 static Form *ov_dsum_rest_free_keep(Elab *e, const Type *t, const char *old,
                                     const CtorDef *taken, uint32_t keep, Span sp,
                                     uint32_t *n);
+static Form *ov_dsum_rest_free_keeps(Elab *e, const Type *t, const char *old,
+                                     const uint32_t *keeps, Span sp, uint32_t *n);
 static int64_t ov_dsum_field_code(const AdtDef *d, uint32_t ci, uint32_t fi);
 static Type ov_csum_field_type(const Type *t, const CtorDef *c, uint32_t fi);
 static bool ov_csum_type_container(const Type *ft);
@@ -13473,6 +13475,14 @@ typedef struct {
         bool            fill_then;  /* (an `unless`: the drop goes in `then`) */
     } els[8];
     uint32_t        n_els;
+    /* ...and a parameter's statement `match` that items after it read --
+     * `(match d (Drag v k) (vec-push! kk v) (Stop) nil) (+ (vec-len kk)
+     * (weight d))`, each read a lend done by then: the `do` holding it, and
+     * the `match`.  The drops go after the `do`'s value, one per constructor
+     * (ov_take_end_drop), not in the leaves. */
+    Expr           *end_do;
+    const Expr     *end_match;
+    const MatchArm *karm[16];       /* (the arm of each keep, where known) */
     OvTentSet       tent;           /* the walk's tentative lends */
     /* sum-with-container-arm-node-never-freed: the node binders of a `match`
      * on a sub-node of the arm's -- `(Cons x r) (match r (Cons y q) q ..)`
@@ -13787,7 +13797,11 @@ static bool ov_take_stmt_scope(const OvTake *h) {
 }
 /* Does `x` name `v` only as an argument a static call lends whose value is
  * a plain number or flag -- `(weight d)`: a read that runs and is done,
- * which nothing after it can hold a view through? */
+ * which nothing after it can hold a view through?  (Not a `cstr`: one may
+ * point into a container of `v`.) */
+static bool ov_plain_value_kind(TypeKind k) {
+    return k != TY_CSTR && ov_scalar_kind(k);
+}
 typedef struct {
     const Binding *v;
     uint32_t       lent;
@@ -13795,7 +13809,7 @@ typedef struct {
 static bool ov_lent_occ_visit(const Expr *c, void *ud) {
     OvLentOcc *u = (OvLentOcc *)ud;
     if (c->kind == EX_CALL && !c->as.call_.fn_expr && !c->as.call_.ctor &&
-        c->as.call_.fn_binding && call_dispatch_is_static(c) && ov_scalar_kind(c->type.kind))
+        c->as.call_.fn_binding && call_dispatch_is_static(c) && ov_plain_value_kind(c->type.kind))
         for (uint32_t i = 0; i < c->as.call_.n_args && i < 32; i++) {
             const Expr *a = c->as.call_.args[i];
             const Expr *pa = ov_peel(a);
@@ -13809,7 +13823,7 @@ static bool ov_lent_occ_visit(const Expr *c, void *ud) {
 static bool ov_only_lent_read(const Expr *x, const Binding *v) {
     uint32_t n = x ? ov_rb_count(x, v) : 0;
     if (!n) return true;
-    if (!ov_scalar_kind(x->type.kind)) return false;
+    if (!ov_plain_value_kind(x->type.kind)) return false;
     OvLentOcc u = { v, 0 };
     ov_lent_occ_visit(x, &u);
     return u.lent == n;
@@ -13818,8 +13832,9 @@ static bool ov_only_lent_read(const Expr *x, const Binding *v) {
 /* The item of the `do` `x` (its first `n` items its value's) that is a
  * `match` on `v` as a statement, no item after it naming `v`, or
  * UINT32_MAX. */
-static uint32_t ov_take_stmt_match(const Expr *x, uint32_t n, const Binding *v) {
+static uint32_t ov_take_stmt_match(const Expr *x, uint32_t n, const Binding *v, bool *late) {
     uint32_t mi = UINT32_MAX;
+    *late = false;
     for (uint32_t i = 0; i + 1 < n; i++) {
         const Expr *it = x->as.do_.items[i];
         const Expr *sc = (it && it->kind == EX_MATCH && it->as.match_.n_arms > 0)
@@ -13830,8 +13845,13 @@ static uint32_t ov_take_stmt_match(const Expr *x, uint32_t n, const Binding *v) 
         mi = i;
     }
     if (mi == UINT32_MAX) return UINT32_MAX;
+    /* (an item after it may lend it to a call whose value is a plain number
+     * or flag: the drops then wait for the `do`'s end) */
     for (uint32_t j = mi + 1; j < x->as.do_.n; j++)
-        if (ov_rb_count(x->as.do_.items[j], v)) return UINT32_MAX;
+        if (ov_rb_count(x->as.do_.items[j], v)) {
+            if (j >= n || !ov_only_lent_read(x->as.do_.items[j], v)) return UINT32_MAX;
+            *late = true;
+        }
     return mi;
 }
 /* A statement leaf's part: the drop frees the node's fields the statements
@@ -13934,8 +13954,14 @@ static void ov_take_leaves(OvTake *h, const Binding *v, Expr **slot, const Match
         uint32_t n = x->as.do_.n ? ov_do_value_items(x) : 0;
         if (n == 0) { h->bad = true; return; }
         if (!arm && ov_take_stmt_scope(h)) {
-            uint32_t mi = ov_take_stmt_match(x, n, v);
+            bool late = false;
+            uint32_t mi = ov_take_stmt_match(x, n, v, &late);
             if (mi != UINT32_MAX) {
+                if (late) {
+                    if (h->end_do) { h->bad = true; return; }
+                    h->end_do = x;
+                    h->end_match = x->as.do_.items[mi];
+                }
                 h->stmt = true;
                 ov_take_leaves(h, v, &x->as.do_.items[mi], NULL, NULL, 0, d + 1);
                 h->stmt = false;
@@ -14168,6 +14194,7 @@ static void ov_take_leaves(OvTake *h, const Binding *v, Expr **slot, const Match
             return;
         }
         if (h->n_keep == 16) { h->bad = true; return; }
+        h->karm[h->n_keep] = arm;
         h->keep[h->n_keep++] = slot;
         return;
     }
@@ -14492,7 +14519,89 @@ static bool ov_take_handoff(Elab *e, Binding *v, const Expr *const *later, uint3
         }
         eld[k] = dc;
     }
+    /* A parameter's statement `match` that items after it read (OvTake.
+     * end_do): no drop in its leaves, but one after the `do`'s value -- a
+     * `match` on it freeing each constructor's fields its arm did not name,
+     * then the node.  Each arm one leaf, so what it names is the arm's on
+     * every path. */
+    Expr *end_free = NULL, *end_rel = NULL;
+    if (h.end_do) {
+        const Expr *mx = h.end_match;
+        const AdtDef *def = (v->type.kind == TY_ADT) ? v->type.as.adt_.def : NULL;
+        if (!g_ov_take_param || h.n_els || !mx || mx->kind != EX_MATCH || !def ||
+            def->n_ctors > 32 || mx->as.match_.non_exhaustive)
+            return false;
+        uint32_t keeps[32];
+        bool seen[32];
+        for (uint32_t ci = 0; ci < def->n_ctors; ci++) {
+            keeps[ci] = UINT32_MAX;
+            seen[ci] = false;
+        }
+        for (uint32_t k = 0; k < h.n_keep; k++)
+            if (!h.karm[k]) return false;
+        for (uint32_t i = 0; i < mx->as.match_.n_arms; i++) {
+            const MatchArm *ar = &mx->as.match_.arms[i];
+            const CtorDef *c = ar->pattern.ctor;
+            if (!c || ar->guard) return false;
+            uint32_t ci = 0;
+            while (ci < def->n_ctors && def->ctors[ci] != c) ci++;
+            if (ci == def->n_ctors || seen[ci]) return false;
+            seen[ci] = true;
+            uint32_t nleaf = 0, mask = 0;
+            for (uint32_t t = 0; t < h.n_part; t++)
+                if (h.part[t].arm == ar) {
+                    nleaf++;
+                    mask = h.part[t].kmask;
+                }
+            for (uint32_t k = 0; k < h.n_keep; k++)
+                if (h.karm[k] == ar) nleaf++;   /* (naming nothing: all of it) */
+            if (nleaf != 1) return false;
+            keeps[ci] = mask;
+        }
+        for (uint32_t ci = 0; ci < def->n_ctors; ci++)
+            if (!seen[ci]) return false;
+        bool saved = g_ov_building_drop;
+        g_ov_building_drop = true;
+        bool was_moved = named->is_moved;
+        Span moved_at = named->moved_at;
+        named->is_moved = false;
+        uint32_t nkf = 0;
+        Form *f = ov_dsum_rest_free_keeps(e, &v->type, v->name->name, keeps, span, &nkf);
+        bool okd = f != NULL;
+        if (f && nkf) okd = (end_free = elab_form(e, f)) != NULL;
+        if (okd && node) {
+            Form *ri[2] = { form_sym(e->arena, span, intern_cstr(e->st, "tur-owned-node-release")),
+                            form_sym(e->arena, span, v->name) };
+            okd = (end_rel = elab_form(e, form_list(e->arena, span, ri, 2))) != NULL;
+        }
+        named->is_moved = was_moved;
+        named->moved_at = moved_at;
+        g_ov_building_drop = saved;
+        if (!okd) return false;
+        if (named != v) {
+            OvRetarget r = { named, v };
+            if (end_free) ov_retarget_visit(end_free, &r);
+            if (end_rel) ov_retarget_visit(end_rel, &r);
+        }
+    }
     experiment_warn_if_used("owned-containers");
+    if (h.end_do) {
+        /* (The node first: a `do`'s trailing drops run last to first.) */
+        Expr *ed[2];
+        uint32_t ne = 0;
+        if (end_rel) ed[ne++] = end_rel;
+        if (end_free) ed[ne++] = end_free;
+        Expr *x = h.end_do;
+        Expr **items = (Expr **)arena_alloc(e->arena, (x->as.do_.n + ne) * sizeof(Expr *));
+        memcpy(items, x->as.do_.items, x->as.do_.n * sizeof(Expr *));
+        for (uint32_t q = 0; q < ne; q++) {
+            items[x->as.do_.n + q] = ov_drop_defer(e, ed[q], span);
+            ov_tent_register(e, items[x->as.do_.n + q], &h.tent);
+        }
+        x->as.do_.items = items;
+        x->as.do_.n += ne;
+        return true;
+    }
     for (uint32_t k = 0; k < h.n_els; k++) {
         Expr *ifx = h.els[k].ifx;
         Expr **br = h.els[k].fill_then ? &ifx->as.if_.then_ : &ifx->as.if_.else_or_null;
@@ -16042,10 +16151,20 @@ static const Expr *ov_pass_if_branch(const Expr *c, const Binding *v) {
     for (int d = 0; c && c->kind == EX_IF && c->as.if_.else_or_null && d < 4; d++) {
         bool t = ov_rb_count(c->as.if_.then_, v) != 0;
         bool f = ov_rb_count(c->as.if_.else_or_null, v) != 0;
-        if (t == f || ov_rb_count(c->as.if_.cond, v)) return NULL;
+        /* (a test may lend it, `(> (weight d) 5)`: done before the branch) */
+        if (t == f || !ov_only_lent_read(c->as.if_.cond, v)) return NULL;
         c = ov_peel(t ? c->as.if_.then_ : c->as.if_.else_or_null);
     }
     return c;
+}
+/* ...and how many times the tests on that path name it. */
+static uint32_t ov_pass_if_test_reads(const Expr *c, const Binding *v) {
+    uint32_t n = 0;
+    for (int d = 0; c && c->kind == EX_IF && c->as.if_.else_or_null && d < 4; d++) {
+        n += ov_rb_count(c->as.if_.cond, v);
+        c = ov_peel(ov_rb_count(c->as.if_.then_, v) ? c->as.if_.then_ : c->as.if_.else_or_null);
+    }
+    return n;
 }
 
 static uint32_t ov_csum_pass_later(const LetBinding *binds, uint32_t n_binds, uint32_t j,
@@ -16070,7 +16189,7 @@ static uint32_t ov_csum_pass_later(const LetBinding *binds, uint32_t n_binds, ui
         return UINT32_MAX;
     const Binding *fb = c->as.call_.fn_binding;
     if (!fb || !fb->is_global || fb->body_is_inline_c || !ov_facts_final(fb) ||
-        ov_rb_count(binds[m].init, v) != 1)
+        ov_rb_count(binds[m].init, v) != 1 + ov_pass_if_test_reads(ov_peel(binds[m].init), v))
         return UINT32_MAX;
     uint32_t ai = UINT32_MAX;
     const Expr *vocc = NULL, *aarg = NULL;
@@ -29202,7 +29321,7 @@ static bool ov_csum_fresh_over_locals(const LetBinding *binds, uint32_t n_binds,
             if (!binds[q].binding) continue;
             nt += ov_rb_count(c->as.if_.then_, binds[q].binding);
             nf += ov_rb_count(c->as.if_.else_or_null, binds[q].binding);
-            nc += ov_rb_count(c->as.if_.cond, binds[q].binding);
+            if (!ov_only_lent_read(c->as.if_.cond, binds[q].binding)) nc++;
         }
         if (nc || (nt != 0) == (nf != 0)) return false;
         if (!ov_csum_fresh(nt ? c->as.if_.else_or_null : c->as.if_.then_, 0)) return false;
@@ -30652,13 +30771,28 @@ static Form *ov_dsum_rest_free_named(Elab *e, const Type *t, const char *old,
  *              (C2 _) 0 ...)
  * -- each container freed by its type's free, each node walked (its own
  * table); a field it cannot free is left (a leak).  *n: the fields freed. */
+/* ...with a mask of its own for each constructor, keeps[ci] (UINT32_MAX:
+ * none of its fields freed) -- a parameter's drop after the reads that
+ * follow its statement `match` (ov_take_end_drop). */
+static Form *ov_dsum_rest_free_keeps(Elab *e, const Type *t, const char *old,
+                                     const uint32_t *keeps, Span sp, uint32_t *n);
 static Form *ov_dsum_rest_free_keep(Elab *e, const Type *t, const char *old,
                                     const CtorDef *taken, uint32_t keep, Span sp,
                                     uint32_t *n) {
+    *n = 0;
+    const AdtDef *def = (t && t->kind == TY_ADT) ? t->as.adt_.def : NULL;
+    if (!def || !taken || def->n_ctors > 32) return NULL;
+    uint32_t keeps[32];
+    for (uint32_t ci = 0; ci < def->n_ctors; ci++)
+        keeps[ci] = def->ctors[ci] == taken ? keep : UINT32_MAX;
+    return ov_dsum_rest_free_keeps(e, t, old, keeps, sp, n);
+}
+static Form *ov_dsum_rest_free_keeps(Elab *e, const Type *t, const char *old,
+                                     const uint32_t *keeps, Span sp, uint32_t *n) {
     Arena *a = e->arena;
     *n = 0;
     const AdtDef *def = (t && t->kind == TY_ADT) ? t->as.adt_.def : NULL;
-    if (!def || !taken) return NULL;
+    if (!def || !keeps || def->n_ctors > 32) return NULL;
     uint32_t nm_items = 2 + 2 * def->n_ctors;
     Form **m_i = (Form **)arena_alloc(a, nm_items * sizeof(Form *));
     m_i[0] = form_sym(a, sp, intern_cstr(e->st, "match"));
@@ -30673,7 +30807,7 @@ static Form *ov_dsum_rest_free_keep(Elab *e, const Type *t, const char *old,
         pat[0] = form_sym(a, sp, intern_cstr(e->st, c->name));
         for (uint32_t fi = 0; fi < c->n_fields; fi++) {
             pat[fi + 1] = form_sym(a, sp, intern_cstr(e->st, "_"));
-            if (c != taken || fi >= 32 || (keep & (1u << fi))) continue;
+            if (fi >= 32 || (keeps[ci] & (1u << fi))) continue;
             int64_t code = ov_dsum_field_code(def, ci, fi);
             if (code == 0) continue;
             char *nm = (char *)arena_alloc(a, 24);

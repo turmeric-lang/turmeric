@@ -902,13 +902,20 @@ the flag forced on (a user experiments file enabling it for every fixture):
     (`ov_only_lent_read`). A later binding that rebuilds a local on one
     branch of an `if` is fresh when the other branches build fresh
     (`ov_pass_if_branch`, `ov_csum_fresh_over_locals`), so the guarded
-    release frees the local on the other path. A chain of rebuilds through
+    release frees the local on the other path; a test may lend the local
+    first. A chain of rebuilds through
     a `let`'s bindings gets the guarded release at each step, last binding
     first. Fixtures `owned-take-move-under-when` (14984 B in 574
     allocations before), `owned-csum-node-over-local-binder` (12584 B in
     476), `owned-take-param-let-read` (1320 B in 53),
-    `owned-csum-pass-on-one-path` (12472 B in 481) and
+    `owned-csum-pass-on-one-path` (15096 B in 581) and
     `owned-csum-pass-let-chain` (9680 B in 374).
+  - A consumed parameter's statement `match` that later items read, each
+    a lend to a call returning a number, is taken with one drop after the
+    `do`'s value (`OvTake.end_do`, `ov_dsum_rest_free_keeps`): each
+    constructor's fields its arm did not name, then the node. Each arm is
+    one leaf. Fixture `owned-take-param-read-after` (3112 B in 123
+    allocations before).
 - **`tests/run.sh` ignores a user experiments file.** It sets
   `XDG_CONFIG_HOME` to an empty temporary directory (UC-3), so
   `XDG_CONFIG_HOME=<dir with the flag> TUR_FORCE=1 bash tests/run.sh` runs

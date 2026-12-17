@@ -4,8 +4,8 @@
 ;; alone, and `e` got no drop at all.  `e` is fresh now (each other branch
 ;; builds its node fresh), so the scope frees what of `d` the value does not
 ;; hold, which on the other path is all of it: the rebuild in either branch,
-;; under nested `if`s, a chain of rebuilds, and a rebuild that drops the Vec
-;; itself.
+;; under nested `if`s, a chain of rebuilds, a rebuild that drops the Vec
+;; itself, and a test that lends the local first.
 (defdata D (Drag (Vec int) int) (Stop))
 
 (defn weight [^borrow d : D] : int
@@ -46,8 +46,13 @@
         e (if (> n 5) (bump (tick d)) (Stop))]
     (weight e)))
 
+(defn lent-test [n : int] : int
+  (let [d (Drag (vec-of 1 2) n)
+        e (if (> (weight d) 5) (if (< (weight d) 12) (Drag (vec-of 3) 1) (bump d)) (Stop))]
+    (weight e)))
+
 (defn step [n : int] : int
-  (+ (then-path n) (else-path n) (nested n) (chain n) (dropping n)))
+  (+ (then-path n) (else-path n) (nested n) (chain n) (dropping n) (lent-test n)))
 
 (defn lp [i : int acc : int] : int
   (if (< i 20) (lp (+ i 1) (+ acc (step i))) acc))

@@ -706,7 +706,9 @@ then frees what of `d` the value does not hold, which on the other path is
 all of it (`ov_pass_if_branch`). This works for either branch, through
 nested `if`s, and for a chain of rebuilds, `(bump (bump d))`. For a chain,
 each inner call must be clean on the argument `d` comes through
-(`ov_pass_chain_clean`).
+(`ov_pass_chain_clean`). A test on the way may lend `d` to a call returning
+a scalar, `(if (> (weight d) 5) (bump d) (Stop))`: it runs before the
+branch.
 
 **A chain of rebuilds through a `let`'s bindings**, `d (Drag ..) e (tick d)
 z (tick e)`, where `tick` may leave the Vec to its caller. Only the last
@@ -730,7 +732,7 @@ Fixtures (leak-checked; "before" is the flag-on build without this change):
 | `owned-take-move-under-when` | 14984 B in 574 allocations |
 | `owned-csum-node-over-local-binder` | 12584 B in 476 allocations |
 | `owned-take-param-let-read` | 1320 B in 53 allocations |
-| `owned-csum-pass-on-one-path` | 12472 B in 481 allocations |
+| `owned-csum-pass-on-one-path` | 15096 B in 581 allocations |
 | `owned-csum-pass-let-chain` | 9680 B in 374 allocations |
 
 All five are clean now. The interpreter prints the same lines, with the
@@ -738,9 +740,9 @@ flag on and off.
 
 Still open, flag on (each leaks; none is a memory error):
 
-- **A parameter's `match` that something after it reads**, `(match d ..)
-  (weight d)`. The hand-off steps back rather than free the node before
-  that read.
+- ~~**A parameter's `match` that something after it reads**, `(match d ..)
+  (weight d)`~~: fixed the same day, below, for reads that lend it to a
+  call returning a number.
 - **A binder handed back as the value**, `(Two a b) (do (vec-push! kv a)
   b)` on a parameter: the hand-off is a local's only.
 - **A move under a tail self call**, `(g d (- i 1))`, as for a Vec
@@ -751,8 +753,52 @@ Still open, flag on (each leaks; none is a memory error):
 - **A new node over a binder that is the arm's value**, `(let [e (Drag v
   ..)] e)`, and one of the local's own deep sum type, `(let [e (Cons x
   (Nil))] (total e))`.
-- **A later binding that also lends the local in its test**, `e (if (>
-  (weight d) 5) (bump d) (Stop))`, or rebuilds it on both branches, `(if c
+- **A later binding that rebuilds the local on both branches**, `e (if c
+  (bump d) (tick d))`.
+- **A chain whose last binding is taken apart by a `match`** rather than
+  freed whole. The binding before it is then released node-only, as
+  before.
+- A tail that one store keeps and the value hands out (as before).
+
+## Status (2026-12-17, a read after the `match`)
+
+**A consumed parameter's statement `match` that something after it reads**,
+`(match d (Drag v k) (vec-push! kk v) (Stop) nil) (+ (vec-len kk) (weight
+d))`. The node leaked: a drop in the arm would have freed it before the
+read, so the hand-off stepped back. The statement take now accepts later
+items that only lend the parameter to a call returning a number or a flag
+(`ov_take_stmt_match`). The drops then do not go in the leaves. One drop
+goes after the `do`'s value instead (`OvTake.end_do`): a `match` on the
+parameter that frees each constructor's fields its arm did not name
+(`ov_dsum_rest_free_keeps`), then releases the node. Each arm must be one
+leaf, with no guard, so that what it names is the arm's on every path. An
+arm that moves a field on one path only keeps its leak.
+
+That check, `ov_only_lent_read`, no longer counts a call returning a `cstr`.
+One may point into a container of the parameter, which the arm (or, before
+this change, the `let` init's take) then frees.
+
+Fixture `owned-take-param-read-after` (leak-checked): the read in the value,
+in a statement before it, a push into a global, and an arm that keeps one
+field of two. 3112 B in 123 allocations before, clean now. The interpreter
+prints the same lines, with the flag on and off.
+
+Still open, flag on (each leaks; none is a memory error):
+
+- **A later read that is not a lend to a call returning a number**, such
+  as a second `match` on the parameter, and an arm that moves a field on
+  one path only, when something reads the parameter after the `match`.
+- **A binder handed back as the value**, `(Two a b) (do (vec-push! kv a)
+  b)` on a parameter: the hand-off is a local's only.
+- **A move under a tail self call**, `(g d (- i 1))`, as for a Vec
+  parameter.
+- **A move out under a nested `match` on a sub-node**, `(Cons x r) (match r
+  (Cons y q) (do (vec-push! keep y) (total q)) ..)`. This is the take leaf
+  the hand-off still refuses, along with a new node over a non-fresh field.
+- **A new node over a binder that is the arm's value**, `(let [e (Drag v
+  ..)] e)`, and one of the local's own deep sum type, `(let [e (Cons x
+  (Nil))] (total e))`.
+- **A later binding that rebuilds the local on both branches**, `e (if c
   (bump d) (tick d))`.
 - **A chain whose last binding is taken apart by a `match`** rather than
   freed whole. The binding before it is then released node-only, as
