@@ -1,0 +1,2 @@
+warning [TUR-W0723]: global `counter` of type `rc<int>` is not Send
+warning [TUR-W0723]: global `boxed` of type `Box` is not Send (field `r` of `Box` is `rc<int>`)

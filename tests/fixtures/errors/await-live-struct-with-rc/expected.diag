@@ -1,0 +1,2 @@
+TUR-E0022
+binding `b` of type `Box` is not Send (field `r` of `Box` is `rc<int>`)

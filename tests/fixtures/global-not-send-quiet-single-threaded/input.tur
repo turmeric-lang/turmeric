@@ -1,0 +1,13 @@
+;; send-check-ignores-rc-inside-a-struct-or-global: TUR-W0723 fires only in a
+;; program that can start a thread.  One that cannot -- no async, no
+;; thread-spawn, none of the thread modules loaded -- uses its global rc on
+;; its one thread, which is sound, and gets no warning.
+(defstruct Box [r : rc<int>])
+
+(def counter (rc/of 7))
+(def boxed (make-struct Box (rc/of 8)))
+
+(defn main [] : int
+  (println (rc/strong-count counter))
+  (println (rc/strong-count (.r boxed)))
+  0)

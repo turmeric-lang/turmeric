@@ -1276,6 +1276,10 @@ typedef struct Elab {
     struct ImageCacheRoot *image_cache_roots;
     uint32_t               n_image_cache_roots;
     uint32_t               cap_image_cache_roots;
+    /* send-check-ignores-rc-inside-a-struct-or-global: an `async` or
+     * `thread-spawn` form was elaborated, so the program can start a thread
+     * (elab_lint_non_send_globals reads it beside the thread modules). */
+    bool                   saw_thread_form;
     /* R4 slice 2 (trusted-refinement-claims-plan): every `#reads`-annotated
      * function, recorded during elaboration for the deferred read-frame
      * verification pass (rf_resolve_read_frames).  Same deferral rationale
@@ -1714,6 +1718,9 @@ void wf_resolve_write_frames(Elab *e);
 /* AI3.1: record a with-image-cache-after-init `init` root / run TUR-W0706. */
 void wf_note_image_cache_root(Elab *e, const Symbol *root, Span span);
 void wf_lint_image_globals(Elab *e);
+/* TUR-W0723: globals that are not Send, in a program that can start threads
+ * (elab_concurrent.c).  `items` are this unit's elaborated top-level forms. */
+void elab_lint_non_send_globals(Elab *e, Expr *const *items, uint32_t n);
 
 /* R4 slice 2 (trusted-refinement-claims-plan): one `#reads`-annotated
  * function, recorded during elaboration and verified AFTER it

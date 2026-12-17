@@ -1001,19 +1001,41 @@ Rc<T> (thread-local ref counting)
 ref<T> (single-thread ownership)
 ```
 
-Most library types implement these traits automatically based on their fields.
+A struct, sum or type application is Send when every field (and every type
+argument) is, so `(defstruct Box [r : rc<int>])` is not Send, and neither is a
+struct that holds a `Box`. An opaque handle (`defopaque`, such as `Arc`) is
+Send: its author declared what it holds. A closure value is Send whatever it
+captured, since its type does not say.
 
 ### Borrow Checking Across Threads
 
 Turmeric's borrow checker enforces:
 
 A closure crossing a thread boundary (via `thread-spawn`, `async`, or a
-task-group spawn) is Send-checked: capturing a non-`Send` value -- a `ref<T>`,
-a continuation, a borrow -- is rejected with `TUR-E0010` (not Send) or
-`TUR-E0011` (not Sync) instead of racing at runtime. Copyable scalars capture
-freely; shared structures cross via an Arc or a channel. See
-`tests/fixtures/errors/thread-send-ref` and
+task-group spawn) is Send-checked: capturing a non-`Send` value -- an
+`rc<T>`, a `ref<T>`, a continuation, a borrow, or a struct holding one -- is
+rejected with `TUR-E0010` (not Send) or `TUR-E0011` (not Sync) instead of
+racing at runtime, and the message names the field that holds it. Copyable
+scalars capture freely; shared structures cross via an Arc or a channel. See
+`tests/fixtures/errors/thread-send-ref`,
+`tests/fixtures/errors/thread-send-struct-with-rc` and
 `tests/fixtures/errors/thread-send-cont` for the rejected shapes.
+
+A global is not a capture: every thread reaches it, and a function can reach a
+thread as a bare pointer (`thread-spawn-fn`, `thread-pool-submit`,
+`fiber-new`) that no check can follow. So a global whose type is not Send and
+that is not `^thread-local` gets `TUR-W0723` in a program that can start a
+thread (one that uses `async` or `thread-spawn`, or loads the thread,
+threadpool, future, taskgroup, session, httpd or scheduler_mt module):
+
+```turmeric no-check
+(load "stdlib/thread.tur")
+(def cache (rc/of 7))                   ; TUR-W0723: every thread can reach it
+(def ^thread-local mine (rc/of 7))      ; fine: one per thread
+```
+
+Give each thread its own with `^thread-local`, share one through an `Arc`, or
+keep the value in a local and pass it on, where the capture check sees it.
 
 ## Common Patterns
 

@@ -34,6 +34,12 @@ sentence above does not cover them. If you touch this file, check
 `ls docs/reported/` against it -- an index that silently omits a quarter of the
 directory is worse for triage than no index.
 
+## Found measuring for the per-thread cycle collector plan (filed 2026-12-17)
+
+| Report | Severity | One line |
+| --- | --- | --- |
+| ~~[send-check-ignores-rc-inside-a-struct-or-global](../archive/send-check-ignores-rc-inside-a-struct-or-global.md)~~ | medium (wrong counts and heap corruption, no diagnostic) | **RESOLVED 2026-12-17** (archived): `type_is_send` is structural, so a struct, sum or application holding an `rc` is TUR-E0010 at a thread boundary and TUR-E0022 across an await, naming the field; a global that is not Send and not `^thread-local`, in a program that can start a thread, is TUR-W0723. Was: an `rc` in a struct field crossed `thread-spawn` / `async`, and a global `rc` cloned from two threads read back a count of 5, 6 or 12 instead of 1. Pinned by `errors/thread-send-struct-with-rc` and `global-not-send-warns-when-threaded` |
+
 ## Found adding Manifold to the arcade module (filed 2026-12-15)
 
 | Report | Severity | One line |
