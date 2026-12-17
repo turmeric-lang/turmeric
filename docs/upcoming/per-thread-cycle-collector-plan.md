@@ -10,15 +10,18 @@
 > **about 120 times slower** than one thread does (section 1). That is the
 > default configuration, not an opt-in one.
 >
+> **Progress:** PC0 done 2026-12-17 (structural `Send`, TUR-W0723 for
+> globals); PC1-PC4 not started.
+>
 > **Prerequisites:** none. PC1 can start today.
 >
 > **Reports that bear on this plan:**
 > - [rc-release-on-two-threads-races](../archive/rc-release-on-two-threads-races.md)
 >   (resolved 2026-12-09): added the spinlock this plan replaces, and left a
 >   collection "single-threaded by design".
-> - [send-check-ignores-rc-inside-a-struct-or-global](../reported/send-check-ignores-rc-inside-a-struct-or-global.md)
->   (open, filed with this plan): an `rc` reaches a second thread through a
->   struct field or a global. PC0 is that report's fix.
+> - [send-check-ignores-rc-inside-a-struct-or-global](../archive/send-check-ignores-rc-inside-a-struct-or-global.md)
+>   (resolved 2026-12-17, as PC0): an `rc` reached a second thread through a
+>   struct field or a global.
 > - `docs/archive/history/two-collectors-dlopen-boundary.md`: a process can
 >   already hold two collectors with separate registries. This plan makes that
 >   the normal case, one per thread.
@@ -223,6 +226,16 @@ anything another thread might still be reading.
 Each phase ships on its own. PC1 is the one that pays for the plan.
 
 ### PC0 -- `rc` really stays on one thread
+
+> **Done 2026-12-17.** Steps 1-4 as below, with these outcomes: the fiber
+> route turned out to be the global route (`fiber-new` takes a captureless
+> `c-fn`, so a fiber reaches a shared `rc` only through a global); step 3
+> became a rule on the global itself, TUR-W0723, because `thread-pool-submit`
+> and `thread-spawn-fn` take the task as a `ptr<void>` and the functions a
+> thread can run are not knowable; step 4 counted zero hits across the suite
+> and the spices, so E0010 / E0022 stay errors and the global rule is a
+> warning (its "can start a thread" test is a heuristic). Details in the
+> archived report.
 
 The `Send` check, as its own report describes. In short:
 

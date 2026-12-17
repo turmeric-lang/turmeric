@@ -588,6 +588,11 @@ typedef enum DiagCode {
      * the one it replaces; dropping it is not built, so it is refused --
      * a stopgap until plan P7 drops it instead. */
     TUR_E0722_CONTAINER_GLOBAL_REASSIGNED,
+    /* send-check-ignores-rc-inside-a-struct-or-global: a global whose type is
+     * not Send (an rc, or a struct / sum / application holding one), not
+     * `^thread-local`, in a program that can start threads.  Every thread
+     * reaches a plain global and its counts are not atomic. */
+    TUR_W0723_GLOBAL_NOT_SEND,
 } DiagCode;
 
 typedef enum DiagLevel {

@@ -1183,33 +1183,29 @@ static inline LifetimeId type_first_lifetime(Type t) {
  * type_is_sync(t): true iff a value of type `t` can be shared across threads
  *   (immutable or internally synchronized).
  *
- * Rules (conservative defaults derived from TypeKind):
- *   - Primitives, TY_NIL, TY_BOOL, TY_INT, TY_FLOAT, TY_CSTR, TY_PTR_VOID,
- *     TY_FN, TY_TYPECLASS*, TY_EXCEPTION, TY_STRUCT (default): Send + Sync.
+ * Rules:
  *   - TY_REF, TY_RC, TY_WEAK:   neither Send nor Sync (single-threaded RC).
  *   - TY_CONT:                   neither Send nor Sync (captures C stack).
  *   - TY_REF_IMMUT, TY_REF_MUT: neither Send nor Sync (borrows; not owned).
+ *   - A struct / ADT is Send iff every field of every constructor is, and a
+ *     type application `(F A)` iff F and A are, so `(defstruct Box [r :
+ *     rc<int>])` and `(Option rc<int>)` are not Send.  A recursive type is
+ *     assumed Send on re-entry (coinductive), and an opaque newtype is Send:
+ *     it is a handle, and its author declared what it holds.
+ *   - Everything else (scalars, cstr, ptr<void>, fn, tyvars): Send.  A
+ *     closure's captures are not visible in its type, so `fn` stays Send.
  *
- * Struct field propagation and Arc<T>/Mutex<T>/Chan<T> Send+Sync derivation
- * are handled at call sites (T19-C) when those types are introduced.
+ * Structural since send-check-ignores-rc-inside-a-struct-or-global; it was
+ * a switch on the top-level kind, which let an rc reach a second thread one
+ * struct deep.  Defined in types.c.
  */
-static inline bool type_is_send(Type t) {
-    switch (t.kind) {
-        case TY_REF:
-        case TY_RC:
-        case TY_WEAK:
-        case TY_CONT:
-        case TY_CLONEABLE_CONT:
-        case TY_REF_IMMUT:
-        case TY_REF_MUT:
-            return false;
-        case TY_NEVER:
-            /* Never type has no values, so vacuously Send */
-            return true;
-        default:
-            return true;
-    }
-}
+bool type_is_send(Type t);
+
+/* type_send_blocker(t): when `t` is not Send, a short phrase naming what makes
+ * it so -- "field `r` of `Box` is `rc<int>`" -- for a diagnostic to append; NULL
+ * when `t` is Send or is itself a non-Send kind (the type name says it all).
+ * The string is static and is overwritten by the next call. */
+const char *type_send_blocker(Type t);
 
 static inline bool type_is_sync(Type t) {
     /* Sync implies Send; use the same conservative rule set in v1. */

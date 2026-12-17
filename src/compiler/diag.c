@@ -478,6 +478,7 @@ const char *diag_code_to_string(DiagCode code) {
         case TUR_E0720_ELEMENT_BORROW_KEPT:        return "TUR-E0720";
         case TUR_W0721_PLACE_NOT_DROPPED_THREADS:  return "TUR-W0721";
         case TUR_E0722_CONTAINER_GLOBAL_REASSIGNED: return "TUR-E0722";
+        case TUR_W0723_GLOBAL_NOT_SEND:            return "TUR-W0723";
         case TUR_E0400_CONTRACT_VIOLATED:          return "TUR-E0400";
         case TUR_E0401_POSTCOND_VIOLATED:          return "TUR-E0401";
         /* No `default:` -- a member added to the enum without a case is a
@@ -699,6 +700,7 @@ DiagCode diag_code_from_string(const char *s) {
     if (strcmp(s, "TUR-E0720") == 0) return TUR_E0720_ELEMENT_BORROW_KEPT;
     if (strcmp(s, "TUR-W0721") == 0) return TUR_W0721_PLACE_NOT_DROPPED_THREADS;
     if (strcmp(s, "TUR-E0722") == 0) return TUR_E0722_CONTAINER_GLOBAL_REASSIGNED;
+    if (strcmp(s, "TUR-W0723") == 0) return TUR_W0723_GLOBAL_NOT_SEND;
     if (strcmp(s, "TUR-E0400") == 0) return TUR_E0400_CONTRACT_VIOLATED;
     if (strcmp(s, "TUR-E0401") == 0) return TUR_E0401_POSTCOND_VIOLATED;
     return DIAG_CODE_NONE;
@@ -3829,6 +3831,36 @@ static const DiagExplanation diag_explanations_[] = {
       "thread counts its own calls, a `set!` drops what it replaces in any\n"
       "program, and a thread's exit drops the value it last held.\n"
       "See docs/upcoming/owned-containers-plan.md.\n",
+    },
+    /* send-check-ignores-rc-inside-a-struct-or-global */
+    { TUR_W0723_GLOBAL_NOT_SEND,
+      "TUR-W0723: a global that is not Send, in a program that can start threads\n"
+      "\n"
+      "An `rc<T>` (or `weak<T>`, or a struct, sum or type application holding\n"
+      "one) counts its references with plain integers: it belongs to one\n"
+      "thread.  A closure that captures one is refused at a thread boundary\n"
+      "(TUR-E0010), but a plain global is not captured -- every thread reaches\n"
+      "it, through any function, including ones handed to a thread pool or a\n"
+      "fiber scheduler as a pointer.  Two threads that clone and drop it race on\n"
+      "the count: a count read back high leaks, one read back low frees the\n"
+      "value while it is in use.\n"
+      "\n"
+      "    (load \"stdlib/thread.tur\")\n"
+      "    (def cache (rc/of (make-table)))    ; TUR-W0723\n"
+      "\n"
+      "The warning fires when the program uses a construct or module that can\n"
+      "start a thread (`async`, `thread-spawn`, or the thread, threadpool,\n"
+      "future, taskgroup, session, httpd or scheduler_mt modules).  Ways out:\n"
+      "\n"
+      "  - one copy per thread: `(def ^thread-local cache (rc/of ...))`;\n"
+      "  - one copy shared by every thread: an `Arc` (stdlib/arc.tur), with a\n"
+      "    `Mutex` around anything mutable;\n"
+      "  - or keep the value in `main` and pass it to the code that uses it,\n"
+      "    which the thread-boundary check then sees.\n"
+      "\n"
+      "A warning, not an error, while code that reads such a global from one\n"
+      "thread only is given time to move.\n"
+      "See docs/archive/send-check-ignores-rc-inside-a-struct-or-global.md.\n",
     },
     /* Retired, but `tur explain` still knows the code, so say what it was. */
     { TUR_E0722_CONTAINER_GLOBAL_REASSIGNED,
