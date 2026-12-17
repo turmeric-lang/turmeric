@@ -68,9 +68,7 @@
 ;;; Since: Phase RF3
 ;;; Updated: TS5 -- replaced fat-pointer extraction with TS1 typed thunk call.
 
-(defn free-bind [ma : int ^fat kont : (fn [int] int)]
-  #fx{Unsafe}
-  : int
+(defn free-bind [ma : int ^fat kont : (fn [int] int)] #fx{Unsafe} : int
   ```c
   typedef struct { int tag; union { struct { int64_t _0; } PureFree; struct { int64_t _0; } Suspend; } as; } tur_adt_Free_fb;
   tur_adt_Free_fb *fr = (tur_adt_Free_fb*)(intptr_t)ma;
@@ -95,9 +93,7 @@
 ;;; Since: Phase RF3
 ;;; Updated: TS5 -- replaced fat-pointer extraction with TS1 typed thunk call.
 
-(defn free-fmap [free : int ^fat f : (fn [int] int)]
-  #fx{Unsafe}
-  : int
+(defn free-fmap [free : int ^fat f : (fn [int] int)] #fx{Unsafe} : int
   ```c
   typedef struct { int tag; union { struct { int64_t _0; } PureFree; struct { int64_t _0; } Suspend; } as; } tur_adt_Free;
   tur_adt_Free *fr = (tur_adt_Free*)(intptr_t)free;
@@ -126,9 +122,8 @@
 ;;; Since: Phase RF3
 ;;; Updated: TS5 -- replaced fat-pointer extraction with TS1 typed thunk call.
 
-(defn free-run [^borrow ^fat interp : (fn [int] int) free : int]
-  #fx{Unsafe}
-  : int
+(defn free-run [^borrow ^fat interp : (fn [int] int)
+                free : int] #fx{Unsafe} : int
   ```c
   typedef struct { int tag; union { struct { int64_t _0; } PureFree; struct { int64_t _0; } Suspend; } as; } tur_adt_Free_fr;
   tur_adt_Free_fr *fr = (tur_adt_Free_fr*)(intptr_t)free;

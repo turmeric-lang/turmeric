@@ -27,9 +27,7 @@
 ;;;   (let [m (unsafe (sized-matrix-new 3 4))] ...)
 ;;;
 ;;; Since: Phase SZ3
-(defn sized-matrix-new [rows cols]
-  #fx{Unsafe}
-  : int
+(defn sized-matrix-new [rows cols] #fx{Unsafe} : int
   ```c
   /* rows * cols wrapped for large dimensions: a small block under huge
      recorded dims, so sized-matrix-set!'s `r < rows && c < cols` check passed
@@ -63,9 +61,7 @@
 ;;;
 ;;; Since: Phase SZ3
 
-(defn sized-matrix-new-zeroed [rows cols]
-  #fx{Unsafe}
-  : int
+(defn sized-matrix-new-zeroed [rows cols] #fx{Unsafe} : int
   ```c
   /* See sized-matrix-new. */
   if (rows < 0 || cols < 0 ||
@@ -96,9 +92,7 @@
 ;;;
 ;;; Since: Phase SZ3
 
-(defn sized-matrix-free [m]
-  #fx{Unsafe}
-  : nil
+(defn sized-matrix-free [m] #fx{Unsafe} : nil
   ```c
   struct { int64_t rows; int64_t cols; int64_t *data; } *mat = (void*)(intptr_t)m;
   if (mat->data) free(mat->data);
@@ -119,9 +113,7 @@
 ;;; Since: Phase SZ3
 
 
-(defn sized-matrix-rows [m]
-  #fx{Unsafe}
-  : int
+(defn sized-matrix-rows [m] #fx{Unsafe} : int
   ```c
   return ((struct { int64_t rows; int64_t cols; int64_t *data; } *)(intptr_t)m)->rows;
   ```)
@@ -138,9 +130,7 @@
 ;;;
 ;;; Since: Phase SZ3
 
-(defn sized-matrix-cols [m]
-  #fx{Unsafe}
-  : int
+(defn sized-matrix-cols [m] #fx{Unsafe} : int
   ```c
   return ((struct { int64_t rows; int64_t cols; int64_t *data; } *)(intptr_t)m)->cols;
   ```)
@@ -157,9 +147,7 @@
 ;;;
 ;;; Since: Phase SZ3
 
-(defn sized-matrix-size [m]
-  #fx{Unsafe}
-  : Size
+(defn sized-matrix-size [m] #fx{Unsafe} : Size
   ```c
   struct { int64_t rows; int64_t cols; int64_t *data; } *mat = (void*)(intptr_t)m;
   return ctor_Static(mat->rows * mat->cols);
@@ -179,9 +167,7 @@
 ;;;
 ;;; Since: Phase SZ3
 
-(defn sized-matrix-row-size [m]
-  #fx{Unsafe}
-  : Size
+(defn sized-matrix-row-size [m] #fx{Unsafe} : Size
   ```c
   return ctor_Static(((struct { int64_t rows; int64_t cols; int64_t *data; } *)(intptr_t)m)->cols);
   ```)
@@ -198,9 +184,7 @@
 ;;;
 ;;; Since: Phase SZ3
 
-(defn sized-matrix-col-size [m]
-  #fx{Unsafe}
-  : Size
+(defn sized-matrix-col-size [m] #fx{Unsafe} : Size
   ```c
   return ctor_Static(((struct { int64_t rows; int64_t cols; int64_t *data; } *)(intptr_t)m)->rows);
   ```)
@@ -221,9 +205,7 @@
 ;;; Since: Phase SZ3
 
 
-(defn sized-matrix-get [m r c]
-  #fx{Unsafe}
-  : int
+(defn sized-matrix-get [m r c] #fx{Unsafe} : int
   ```c
   struct { int64_t rows; int64_t cols; int64_t *data; } *mat = (void*)(intptr_t)m;
   if (r >= 0 && r < mat->rows && c >= 0 && c < mat->cols)
@@ -249,9 +231,7 @@
 ;;;
 ;;; Since: Phase SZ3
 
-(defn sized-matrix-set! [m r c v]
-  #fx{Unsafe}
-  : int
+(defn sized-matrix-set! [m r c v] #fx{Unsafe} : int
   ```c
   struct { int64_t rows; int64_t cols; int64_t *data; } *mat = (void*)(intptr_t)m;
   if (r >= 0 && r < mat->rows && c >= 0 && c < mat->cols) {
@@ -279,9 +259,7 @@
 ;;; Since: Phase SZ3
 
 
-(defn sized-matrix-fill! [m v]
-  #fx{Unsafe}
-  : int
+(defn sized-matrix-fill! [m v] #fx{Unsafe} : int
   ```c
   struct { int64_t rows; int64_t cols; int64_t *data; } *mat = (void*)(intptr_t)m;
   int64_t n = mat->rows * mat->cols;
@@ -302,9 +280,7 @@
 ;;;
 ;;; Since: Phase SZ3
 
-(defn sized-matrix-row-sum [m r]
-  #fx{Unsafe}
-  : int
+(defn sized-matrix-row-sum [m r] #fx{Unsafe} : int
   ```c
   struct { int64_t rows; int64_t cols; int64_t *data; } *mat = (void*)(intptr_t)m;
   if (r < 0 || r >= mat->rows) {
@@ -329,9 +305,7 @@
 ;;;
 ;;; Since: Phase SZ3
 
-(defn sized-matrix-col-sum [m c]
-  #fx{Unsafe}
-  : int
+(defn sized-matrix-col-sum [m c] #fx{Unsafe} : int
   ```c
   struct { int64_t rows; int64_t cols; int64_t *data; } *mat = (void*)(intptr_t)m;
   if (c < 0 || c >= mat->cols) {
@@ -355,9 +329,7 @@
 ;;;
 ;;; Since: Phase SZ3
 
-(defn sized-matrix-total-sum [m]
-  #fx{Unsafe}
-  : int
+(defn sized-matrix-total-sum [m] #fx{Unsafe} : int
   ```c
   struct { int64_t rows; int64_t cols; int64_t *data; } *mat = (void*)(intptr_t)m;
   int64_t s = 0;
@@ -382,9 +354,9 @@
 ;;; Since: Phase SZ3
 
 
-(defn sized-matrix-assert-shape! [m expected-rows : Size expected-cols : Size]
-  #fx{Unsafe}
-  : nil
+(defn sized-matrix-assert-shape! [m
+                                  expected-rows : Size
+                                  expected-cols : Size] #fx{Unsafe} : nil
   (let [actual-rows (sized-matrix-rows m)
         actual-cols (sized-matrix-cols m)]
     (require-msg! (= actual-rows (size-eval expected-rows))

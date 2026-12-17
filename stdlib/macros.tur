@@ -78,7 +78,10 @@
   ;; `(max 3 9)` must load it.
   (defmacro must! [expr] (option-must expr))
   (defmacro must-msg! [expr msg] (option-expect expr msg))
-  (defmacro ignore! [expr] (do expr nil))
+  (defmacro ignore! [expr]
+    (do
+      expr
+      nil))
   ;; `& ^syntax forms`: the steps are bound as raw forms rather than
   ;; substituted into the body and evaluated with it -- a step that is
   ;; itself a `(do-m ...)` (`(many (do-m _ sep x p (pure x)))`) would
@@ -331,12 +334,16 @@
             first-prefix
             (list str-concat
               (list .debug accessor-form)
-              (list str-concat ")" (list derive-debug-rest__ ~@rest-fields))))))))
+              (list str-concat
+                ")"
+                (list derive-debug-rest__ ~@rest-fields))))))))
   (defmacro derive-debug [TypeName & fields]
     (list definstance
       Debug
       (vec TypeName)
-      (list debug (vec __p) :cstr (list derive-debug-body__ TypeName ~@fields))))
+      (list debug
+        (vec __p)
+        :cstr (list derive-debug-body__ TypeName ~@fields))))
   (defmacro derive-display-rest__ [& fields]
     (if (empty? fields)
       " }"
@@ -382,5 +389,4 @@
       (vec TypeName)
       (list display
         (vec __p)
-        :cstr
-        (list derive-display-body__ TypeName ~@fields)))))
+        :cstr (list derive-display-body__ TypeName ~@fields)))))

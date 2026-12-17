@@ -78,9 +78,7 @@
 
 (load "stdlib/thread.tur")
 
-(defn spawn-conveying [f : ptr<void>]
-  #fx{Unsafe}
-  : ThreadHandle
+(defn spawn-conveying [f : ptr<void>] #fx{Unsafe} : ThreadHandle
   ```c
   return (void *)(intptr_t)_tur_spawn_conveying((int64_t)(intptr_t)f);
   ```)

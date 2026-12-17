@@ -409,7 +409,9 @@
         (Static 0)
         (if (= n2 0)
           (Static 0)
-          (if (= n1 1) (Static n2) (if (= n2 1) (Static n1) (Static (* n1 n2)))))))))
+          (if (= n1 1)
+            (Static n2)
+            (if (= n2 1) (Static n1) (Static (* n1 n2)))))))))
 ;; ----- Size assertions -----
 ;;; size-assert-eq! -- panic at runtime if two Size expressions evaluate differently.
 ;;;
@@ -561,9 +563,7 @@
 ;;; Since: Phase SZ1
 
 
-(defn sized-vec-from-list [lst]
-  #fx{Unsafe}
-  : SizedVec
+(defn sized-vec-from-list [lst] #fx{Unsafe} : SizedVec
   ```c
   struct __sz_cons { int64_t value; int64_t next; };
   /* Count elements */

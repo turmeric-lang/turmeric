@@ -412,9 +412,7 @@ static int __tur_io_fs_list(const char* path, void* entries_v, int max_entries, 
 ;;;     (Err e) (Err e))
 ;;;
 ;;; Since: LT4
-(defn file-open [path : cstr mode : cstr]
-  #fx{FS}
-  : (Result FileHandle IoError)
+(defn file-open [path : cstr mode : cstr] #fx{FS} : (Result FileHandle IoError)
   ```c
   #include <errno.h>
   FILE *f = fopen(path, mode);
@@ -455,9 +453,9 @@ static int __tur_io_fs_list(const char* path, void* entries_v, int max_entries, 
 ;;;   (file-read fh buf 1024)  ; => (Ok 512)
 ;;;
 ;;; Since: LT4
-(defn file-read [^borrow fh : FileHandle buf : ptr<void> len : int]
-  #fx{FS}
-  : (Result int IoError)
+(defn file-read [^borrow fh : FileHandle
+                 buf : ptr<void>
+                 len : int] #fx{FS} : (Result int IoError)
   ```c
   #include <errno.h>
   if (len < 0) return tur_err_int(EINVAL);
@@ -479,9 +477,7 @@ static int __tur_io_fs_list(const char* path, void* entries_v, int max_entries, 
 ;;;   (file-close fh)  ; => (Ok nil)
 ;;;
 ;;; Since: LT4
-(defn file-close [fh : FileHandle]
-  #fx{FS}
-  : (Result nil IoError)
+(defn file-close [fh : FileHandle] #fx{FS} : (Result nil IoError)
   ```c
   #include <errno.h>
   if (fclose((FILE*)fh) != 0) return tur_err_int(errno ? errno : EIO);
@@ -505,9 +501,7 @@ static int __tur_io_fs_list(const char* path, void* entries_v, int max_entries, 
 ;;;   (file-sync fh)  ; => (Ok nil)
 ;;;
 ;;; Since: stdlib-os-surface P3
-(defn file-sync [^borrow fh : FileHandle]
-  #fx{FS}
-  : (Result nil IoError)
+(defn file-sync [^borrow fh : FileHandle] #fx{FS} : (Result nil IoError)
   ```c
   #include <errno.h>
   #include <unistd.h>
@@ -549,9 +543,9 @@ static int __tur_io_fs_list(const char* path, void* entries_v, int max_entries, 
 ;;;   (file-write fh buf 13)  ; => (Ok 13)
 ;;;
 ;;; Since: stdlib-os-surface P0
-(defn file-write [^borrow fh : FileHandle buf : ptr<void> len : int]
-  #fx{FS}
-  : (Result int IoError)
+(defn file-write [^borrow fh : FileHandle
+                  buf : ptr<void>
+                  len : int] #fx{FS} : (Result int IoError)
   ```c
   #include <errno.h>
   if (len < 0) return tur_err_int(EINVAL);
@@ -572,9 +566,8 @@ static int __tur_io_fs_list(const char* path, void* entries_v, int max_entries, 
 ;;;   (file-write-str fh "hello\n")  ; => (Ok 6)
 ;;;
 ;;; Since: stdlib-os-surface P0
-(defn file-write-str [^borrow fh : FileHandle s : cstr]
-  #fx{FS}
-  : (Result int IoError)
+(defn file-write-str [^borrow fh : FileHandle
+                      s : cstr] #fx{FS} : (Result int IoError)
   ```c
   #include <errno.h>
   size_t len = strlen(s);
@@ -583,9 +576,9 @@ static int __tur_io_fs_list(const char* path, void* entries_v, int max_entries, 
   return tur_ok_int((int64_t)n);
   ```)
 ;;; file-seek-raw -- fseek(3) with a C whence constant (internal).
-(defn file-seek-raw [^borrow fh : FileHandle offset : int whence : int]
-  #fx{FS}
-  : (Result int IoError)
+(defn file-seek-raw [^borrow fh : FileHandle
+                     offset : int
+                     whence : int] #fx{FS} : (Result int IoError)
   ```c
   #include <errno.h>
   FILE *f = (FILE*)fh;
@@ -610,9 +603,9 @@ static int __tur_io_fs_list(const char* path, void* entries_v, int max_entries, 
 ;;;   (file-seek fh 0 (SeekEnd))  ; => (Ok file-size)
 ;;;
 ;;; Since: stdlib-os-surface P0
-(defn file-seek [^borrow fh : FileHandle offset : int whence : SeekFrom]
-  #fx{FS}
-  : (Result int IoError)
+(defn file-seek [^borrow fh : FileHandle
+                 offset : int
+                 whence : SeekFrom] #fx{FS} : (Result int IoError)
   (file-seek-raw fh offset (seek-from->whence whence)))
 ;;; file-tell -- the current byte position of fh.
 ;;;
@@ -626,9 +619,7 @@ static int __tur_io_fs_list(const char* path, void* entries_v, int max_entries, 
 ;;;   (file-tell fh)  ; => (Ok 0)
 ;;;
 ;;; Since: stdlib-os-surface P0
-(defn file-tell [^borrow fh : FileHandle]
-  #fx{FS}
-  : (Result int IoError)
+(defn file-tell [^borrow fh : FileHandle] #fx{FS} : (Result int IoError)
   ```c
   #include <errno.h>
   long pos = ftell((FILE*)fh);
@@ -701,9 +692,7 @@ static char *__tur_io_read_line(FILE *f, int *err) {
 ;;;     (None)   (println "<eof>"))
 ;;;
 ;;; Since: stdlib-os-surface P0
-(defn io/read-line []
-  #fx{IO}
-  : (Option cstr)
+(defn io/read-line [] #fx{IO} : (Option cstr)
   ```c
   int err;
   char *line = __tur_io_read_line(stdin, &err);
@@ -723,9 +712,7 @@ static char *__tur_io_read_line(FILE *f, int *err) {
 ;;;   (match (io/read-stdin) (Some s) (println s) (None) (println "read failed"))
 ;;;
 ;;; Since: stdlib-os-surface P0
-(defn io/read-stdin []
-  #fx{IO}
-  : (Option cstr)
+(defn io/read-stdin [] #fx{IO} : (Option cstr)
   ```c
   size_t cap = 4096, len = 0;
   char *buf = (char *)malloc(cap);
@@ -750,9 +737,8 @@ static char *__tur_io_read_line(FILE *f, int *err) {
 ;; stored by value inside the Result; see
 ;; docs/archive/inline-c-builders-cannot-nest-option-in-result.md), so this
 ;; helper answers (Err 0) at end of file and file-read-line nests in Turmeric.
-(defn file-read-line-raw [^borrow fh : FileHandle]
-  #fx{FS}
-  : (Result cstr IoError)
+(defn file-read-line-raw [^borrow fh : FileHandle] #fx{FS} : (Result cstr
+                                                               IoError)
   ```c
   int err;
   char *line = __tur_io_read_line((FILE *)fh, &err);
@@ -779,9 +765,8 @@ static char *__tur_io_read_line(FILE *f, int *err) {
 ;;;     (Err e) (println (io-error/message e)))
 ;;;
 ;;; Since: stdlib-os-surface P2
-(defn file-read-line [^borrow fh : FileHandle]
-  #fx{FS}
-  : (Result (Option cstr) IoError)
+(defn file-read-line [^borrow fh : FileHandle] #fx{FS} : (Result (Option cstr)
+                                                           IoError)
   (match (file-read-line-raw fh)
     (Ok s)
     (Ok (Some s))

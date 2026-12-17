@@ -137,9 +137,7 @@
 ;;;
 ;;; Since: Phase TC1
 
-(defn result-free [r : int]
-  #fx{}
-  : void
+(defn result-free [r : int] #fx{} : void
   ```c
   if (r) free((void*)(intptr_t)r);
   ```)
@@ -177,12 +175,11 @@
 ;;;
 ;;; Since: Phase TC1
 
-(defn result-eq? [A E] [r1 : int
-                        r2 : int
-                        ^borrow ^fat ok-cmp : (fn [A A] bool)
-                        ^borrow ^fat err-cmp : (fn [E E] bool)]
-  #fx{}
-  : bool
+(defn result-eq? [A
+                  E] [r1 : int
+                      r2 : int
+                      ^borrow ^fat ok-cmp : (fn [A A] bool)
+                      ^borrow ^fat err-cmp : (fn [E E] bool)] #fx{} : bool
   ```c
   /* SR2b: the carrier points at the tagged sum layout (tag 0 = Ok, 1 = Err);
    * both payloads share the union slot after the tag. */
@@ -199,18 +196,14 @@
   ```)
 ;;; __tur-q-is-err? -- ? operator helper; checks if a Result value is an error.
 
-(defn __tur-q-is-err? [r : ptr<void>]
-  #fx{}
-  : bool
+(defn __tur-q-is-err? [r : ptr<void>] #fx{} : bool
   ```c
   struct { int tag; int64_t payload; } *res = r;
   return !res || res->tag != 0;
   ```)
 ;;; __tur-q-ok-val -- ? operator helper; extracts the ok payload from a Result value.
 
-(defn __tur-q-ok-val [r : ptr<void>]
-  #fx{}
-  : int
+(defn __tur-q-ok-val [r : ptr<void>] #fx{} : int
   ```c
   struct { int tag; int64_t payload; } *res = r;
   return res ? res->payload : 0;
@@ -261,9 +254,7 @@
 ;;;
 ;;; Since: stdlib-hkt-consolidation T1
 
-(defn result-bimap [container : int fn-left fn-right]
-  #fx{}
-  : int
+(defn result-bimap [container : int fn-left fn-right] #fx{} : int
   ```c
   struct { int tag; int64_t payload; } *res = (void*)(intptr_t)container;
   if (!res) return 0;

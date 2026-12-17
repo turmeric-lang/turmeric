@@ -62,10 +62,16 @@
 ;; ---- The inline arena -------------------------------------------------------------
 ;;; md/-inl-new! -- internal: a fresh detached inline of kind k over [start, end) of pool String str; its index.
 
-(defn md/-inl-new! [v : (Vec MdInl) k : MdIKind str : int start : int end : int] : int
+(defn md/-inl-new! [v : (Vec MdInl)
+                    k : MdIKind
+                    str : int
+                    start : int
+                    end : int] : int
   (let [id (vec-len v)
         n  (MdInl k -1 -1 -1 -1 -1 str start end -1 -1)]
-    (do (vec-push! v n) id)))
+    (do
+      (vec-push! v n)
+      id)))
 ;;; md/-inl-append! -- internal: make inline c the last child of inline p.
 
 (defn md/-inl-append! [v : (Vec MdInl) p : int c : int] : void
@@ -107,11 +113,17 @@
         (when (>= p 0) (vec-set! v p (with (vec-get v p) [last-child b])))))))
 ;;; md/-inl-move-until! -- internal: move the inlines after from, up to (not including) until, or to the end when until is -1, into inline into.
 
-(defn md/-inl-move-until! [v : (Vec MdInl) from : int until : int into : int] : void
+(defn md/-inl-move-until! [v : (Vec MdInl)
+                           from : int
+                           until : int
+                           into : int] : void
   (let [^mut tmp (.next (vec-get v from))]
     (while (and (>= tmp 0) (not (= tmp until)))
       (let [nx (.next (vec-get v tmp))]
-        (do (md/-inl-unlink! v tmp) (md/-inl-append! v into tmp) (set! tmp nx))))))
+        (do
+          (md/-inl-unlink! v tmp)
+          (md/-inl-append! v into tmp)
+          (set! tmp nx))))))
 ;; ---- The parser's view --------------------------------------------------------------
 ;;; md/-ip-s -- internal: the subject (borrowed).
 
@@ -129,7 +141,9 @@
 (defn md/-ip-add-str! [^borrow ip : rc<MdIP> s : String] : int
   (let [strs (.strs (.doc ip))
         i    (vec-len strs)]
-    (do (vec-push! strs s) i)))
+    (do
+      (vec-push! strs s)
+      i)))
 ;;; md/-ip-leaf! -- internal: append an inline of kind k over [start, end) of pool String str to the root; its index.
 
 (defn md/-ip-leaf! [^borrow ip : rc<MdIP>
@@ -139,7 +153,9 @@
                     end : int] : int
   (let [v  (md/-ip-v ip)
         id (md/-inl-new! v k str start end)]
-    (do (md/-inl-append! v (.root ip) id) id)))
+    (do
+      (md/-inl-append! v (.root ip) id)
+      id)))
 ;;; md/-ip-text! -- internal: append the subject's bytes [start, end) as a text inline; its index.
 
 (defn md/-ip-text! [^borrow ip : rc<MdIP> start : int end : int] : int
@@ -158,7 +174,9 @@
 
 (defn md/-ip-run [^borrow ip : rc<MdIP> i : int c : int] : int
   (let [^mut j i]
-    (do (while (= (md/-ip-c ip j) c) (set! j (+ j 1))) (- j i))))
+    (do
+      (while (= (md/-ip-c ip j) c) (set! j (+ j 1)))
+      (- j i))))
 ;; ---- The delimiter stack ------------------------------------------------------------
 ;;; md/-dl -- internal: delimiter i.
 
@@ -173,13 +191,19 @@
   (let [d (md/-dl ip i)]
     (do
       (when (>= (.prev d) 0)
-        (md/-dl-put! ip (.prev d) (with (md/-dl ip (.prev d)) [next (.next d)])))
+        (md/-dl-put! ip
+          (.prev d)
+          (with (md/-dl ip (.prev d)) [next (.next d)])))
       (if (< (.next d) 0)
         (set! (.delims ip) (.prev d))
-        (md/-dl-put! ip (.next d) (with (md/-dl ip (.next d)) [prev (.prev d)]))))))
+        (md/-dl-put! ip
+          (.next d)
+          (with (md/-dl ip (.next d)) [prev (.prev d)]))))))
 ;;; md/-remove-delims-between! -- internal: drop the delimiters strictly between bottom and top.
 
-(defn md/-remove-delims-between! [^borrow ip : rc<MdIP> bottom : int top : int] : void
+(defn md/-remove-delims-between! [^borrow ip : rc<MdIP>
+                                  bottom : int
+                                  top : int] : void
   (when (not (= (.next (md/-dl ip bottom)) top))
     (do
       (md/-dl-put! ip bottom (with (md/-dl ip bottom) [next top]))
@@ -244,10 +268,15 @@
       (md/-inl-insert-after! v oi emph)
       (md/-remove-delims-between! ip opener closer)
       (when (= (.count (md/-dl ip opener)) 0)
-        (do (md/-inl-unlink! v oi) (md/-remove-delim! ip opener)))
+        (do
+          (md/-inl-unlink! v oi)
+          (md/-remove-delim! ip opener)))
       (if (= (.count (md/-dl ip closer)) 0)
         (let [nx (.next (md/-dl ip closer))]
-          (do (md/-inl-unlink! v ci) (md/-remove-delim! ip closer) nx))
+          (do
+            (md/-inl-unlink! v ci)
+            (md/-remove-delim! ip closer)
+            nx))
         closer))))
 ;;; md/-pair-tilde! -- internal: a ~ opener and closer: strikethrough when they are the same length (cmark-gfm's rule), either way taking every delimiter from the closer down to the opener off the stack; the closer to look at next.
 
@@ -269,7 +298,9 @@
       (let [^mut dl closer]
         (while (and (>= dl 0) (not (= dl opener)))
           (let [pv (.prev (md/-dl ip dl))]
-            (do (md/-remove-delim! ip dl) (set! dl pv)))))
+            (do
+              (md/-remove-delim! ip dl)
+              (set! dl pv)))))
       (md/-remove-delim! ip opener)
       res)))
 ;;; md/-emph-step! -- internal: handle the closer at closer; the next closer to look at.
@@ -295,7 +326,12 @@
 (defn md/-new-bottoms [stack-bottom : int] : (Vec int)
   (let [v      (md/-new-ints)
         ^mut i 0]
-    (do (while (< i 17) (do (vec-push! v stack-bottom) (set! i (+ i 1)))) v)))
+    (do
+      (while (< i 17)
+        (do
+          (vec-push! v stack-bottom)
+          (set! i (+ i 1))))
+      v)))
 ;;; md/-process-emphasis! -- internal: pair the delimiter runs above stack-bottom into emphasis, then drop them all.
 
 (defn md/-process-emphasis! [^borrow ip : rc<MdIP> stack-bottom : int] : void
@@ -364,10 +400,15 @@
         r     (if (= (string/len label) 0)
                 -1
                 (md/-find-doc-ref (.doc ip) label))]
-    (do (string/release label) r)))
+    (do
+      (string/release label)
+      r)))
 ;;; md/-make-link! -- internal: the link or image for the bracket at top, holding everything after its [.
 
-(defn md/-make-link! [^borrow ip : rc<MdIP> top : int dest : int title : int] : void
+(defn md/-make-link! [^borrow ip : rc<MdIP>
+                      top : int
+                      dest : int
+                      title : int] : void
   (let [bk   (md/-bk ip top)
         v    (md/-ip-v ip)
         node (md/-inl-new! v (if (.image bk) (MdIImage) (MdILink)) -1 0 0)]
@@ -409,7 +450,9 @@
     (let [out (md/-new-ints)
           e   (md/-inline-link-end ip (.pos ip) out)]
       (if (< e 0)
-        (do (vec-free out) false)
+        (do
+          (vec-free out)
+          false)
         (let [s     (md/-ip-s ip)
               dest  (md/-ip-add-str! ip
                       (md/-dest-string s (vec-get out 0) (vec-get out 1)))
@@ -441,7 +484,9 @@
 ;;; md/-close-literal! -- internal: append the ] just before startpos as text.
 
 (defn md/-close-literal! [^borrow ip : rc<MdIP> startpos : int] : void
-  (do (md/-ip-text! ip (- startpos 1) startpos) nil))
+  (do
+    (md/-ip-text! ip (- startpos 1) startpos)
+    nil))
 ;;; md/-close-link! -- internal: a ] after an active bracket: make the inline link or the reference link it closes; whether it made one.
 
 (defn md/-close-link! [^borrow ip : rc<MdIP> top : int startpos : int] : bool
@@ -461,7 +506,8 @@
             :else                             (do
                                                 (md/-remove-bracket! ip)
                                                 (set! (.pos ip) startpos)
-                                                (md/-close-literal! ip startpos))))))
+                                                (md/-close-literal! ip
+                                                  startpos))))))
 ;; ---- The other inline starts -------------------------------------------------------------
 ;;; md/-strip-final-spaces! -- internal: drop the trailing spaces of text inline i; whether there were two or more (a hard break).
 
@@ -503,7 +549,9 @@
           (md/-punct? c) (do
                            (md/-ip-text! ip p (+ p 1))
                            (set! (.pos ip) (+ p 1)))
-          :else          (do (md/-ip-text! ip (- p 1) p) (set! (.pos ip) p)))))
+          :else          (do
+                           (md/-ip-text! ip (- p 1) p)
+                           (set! (.pos ip) p)))))
 ;;; md/-closing-ticks -- internal: where a run of exactly n backticks starts at or after i, or -1.
 
 (defn md/-closing-ticks [^borrow ip : rc<MdIP> i0 : int n : int] : int
@@ -540,7 +588,9 @@
     (do
       (while (< i y)
         (let [c (string/byte-at s i)]
-          (do (builder/push-byte! out (if (= c 10) 32 c)) (set! i (+ i 1)))))
+          (do
+            (builder/push-byte! out (if (= c 10) 32 c))
+            (set! i (+ i 1)))))
       (builder/finish out))))
 ;;; md/-parse-backticks! -- internal: a run of backticks: a code span when a run of the same length closes it, else literal backticks.
 
@@ -550,7 +600,9 @@
         after (+ start n)
         close (md/-closing-ticks ip after n)]
     (if (< close 0)
-      (do (md/-ip-text! ip start after) (set! (.pos ip) after))
+      (do
+        (md/-ip-text! ip start after)
+        (set! (.pos ip) after))
       (do
         (md/-ip-own! ip (MdICode) (md/-code-contents (md/-ip-s ip) after close))
         (set! (.pos ip) (+ close n))))))
@@ -592,7 +644,9 @@
         c     (md/-ip-c ip a)
         z     (cond (= n 2)                              (md/-math-close ip a n)
                     (or (md/-math-ws? c) (md/-digit? c)) -1
-                    :else                                (md/-math-close ip a n))
+                    :else                                (md/-math-close ip
+                                                           a
+                                                           n))
         s     (md/-ip-s ip)
         ia    (if (and (= n 2) (>= z 0)) (md/-skip-ws s a z) a)
         iz    (if (and (= n 2) (>= z 0)) (md/-trim-end-index s ia z) z)]
@@ -665,7 +719,9 @@
 (defn md/-parse-open-bracket! [^borrow ip : rc<MdIP>] : void
   (let [start (.pos ip)
         node  (md/-ip-text! ip start (+ start 1))]
-    (do (set! (.pos ip) (+ start 1)) (md/-add-bracket! ip node start false))))
+    (do
+      (set! (.pos ip) (+ start 1))
+      (md/-add-bracket! ip node start false))))
 ;;; md/-parse-bang! -- internal: a !, which before a [ may open an image.
 
 (defn md/-parse-bang! [^borrow ip : rc<MdIP>] : void
@@ -675,7 +731,9 @@
         (do
           (set! (.pos ip) (+ start 2))
           (md/-add-bracket! ip node (+ start 1) true)))
-      (do (md/-ip-text! ip start (+ start 1)) (set! (.pos ip) (+ start 1))))))
+      (do
+        (md/-ip-text! ip start (+ start 1))
+        (set! (.pos ip) (+ start 1))))))
 ;;; md/-autolink! -- internal: append the autolink [i, e) of the subject, its destination prefixed by pre (mailto: for an email address).
 
 (defn md/-autolink! [^borrow ip : rc<MdIP> i : int e : int pre : cstr] : void
@@ -704,8 +762,12 @@
         em (md/-email-autolink-end s i n)
         ur (if (< em 0) (md/-uri-autolink-end s i n) -1)
         ht (if (and (< em 0) (< ur 0)) (md/-html-tag-end s i n) -1)]
-    (cond (>= em 0) (do (md/-autolink! ip i em "mailto:") true)
-          (>= ur 0) (do (md/-autolink! ip i ur "") true)
+    (cond (>= em 0) (do
+                      (md/-autolink! ip i em "mailto:")
+                      true)
+          (>= ur 0) (do
+                      (md/-autolink! ip i ur "")
+                      true)
           (>= ht 0) (do
                       (md/-ip-leaf! ip (MdIHtml) (.subj ip) i ht)
                       (set! (.pos ip) ht)
@@ -717,8 +779,13 @@
   (let [b (builder/new)
         e (md/-push-entity! b (md/-ip-s ip) (.pos ip) (.len ip))]
     (if (> e 0)
-      (do (md/-ip-own! ip (MdIText) (builder/finish b)) (set! (.pos ip) e) true)
-      (do (string/release (builder/finish b)) false))))
+      (do
+        (md/-ip-own! ip (MdIText) (builder/finish b))
+        (set! (.pos ip) e)
+        true)
+      (do
+        (string/release (builder/finish b))
+        false))))
 ;; ---- GFM extended autolinks (markdown-library-plan M3) --------------------------------------
 ;; A port of cmark-gfm's extensions/autolink.c: www. and scheme:// links found
 ;; while scanning (at a w or a :), and email addresses found in the text
@@ -778,9 +845,15 @@
     (do
       (while (< i n)
         (let [c (string/byte-at s (+ a i))]
-          (cond (= c 60) (do (set! n i) (set! i n))
-                (= c 40) (do (set! opening (+ opening 1)) (set! i (+ i 1)))
-                (= c 41) (do (set! closing (+ closing 1)) (set! i (+ i 1)))
+          (cond (= c 60) (do
+                           (set! n i)
+                           (set! i n))
+                (= c 40) (do
+                           (set! opening (+ opening 1))
+                           (set! i (+ i 1)))
+                (= c 41) (do
+                           (set! closing (+ closing 1))
+                           (set! i (+ i 1)))
                 :else    (set! i (+ i 1)))))
       (while (and go (> n 0))
         (let [c (string/byte-at s (+ a (- n 1)))]
@@ -854,7 +927,10 @@
       node)))
 ;;; md/-al-link! -- internal: append a link to dest-raw (normalised) holding the subject's bytes [a, b) as its text.
 
-(defn md/-al-link! [^borrow ip : rc<MdIP> a : int b : int dest-raw : String] : void
+(defn md/-al-link! [^borrow ip : rc<MdIP>
+                    a : int
+                    b : int
+                    dest-raw : String] : void
   (md/-inl-append! (md/-ip-v ip)
     (.root ip)
     (md/-al-node! ip (.subj ip) a b dest-raw)))
@@ -901,8 +977,12 @@
             len (- (.end t) (.start t))]
         (do
           (if (<= len n)
-            (do (set! n (- n len)) (md/-inl-unlink! v c))
-            (do (vec-set! v c (with t [end (- (.end t) n)])) (set! n 0)))
+            (do
+              (set! n (- n len))
+              (md/-inl-unlink! v c))
+            (do
+              (vec-set! v c (with t [end (- (.end t) n)]))
+              (set! n 0)))
           (set! c (.prev t)))))))
 ;;; md/-scheme-at? -- internal: does [a, a+len) of s start with the k-byte scheme sch (any case) followed by a host character?
 
@@ -1000,14 +1080,20 @@
               (vec-set! v i (with (vec-get v i) [str t start 0 end ln])))))))))
 ;;; md/-al-protocol? -- internal: cmark-gfm's validate_protocol: does the k-byte protocol p end just before the rw bytes rewound from the @ at at, with a non-alphanumeric byte or the start of the scan (mr bytes back) before it?
 
-(defn md/-al-protocol? [s : String p : cstr k : int at : int rw : int mr : int] : bool
+(defn md/-al-protocol? [s : String
+                        p : cstr
+                        k : int
+                        at : int
+                        rw : int
+                        mr : int] : bool
   (let [left (- mr rw)
         from (- at rw k)]
     (cond (> k left)                        false
           (not (md/-has-cstr-at? s p from)) false
           (= k left)                        true
           :else                             (not (md/-al-alnum? (string/byte-at s
-                                                                  (- from 1)))))))
+                                                                  (- from
+                                                                    1)))))))
 ;;; MdMailScan -- internal: postprocess_text's walk left from an @: how many bytes it took, and whether a mailto: or xmpp: it passed means no mailto: is added (auto false) and a / may follow the domain (xmpp).
 
 (defstruct ^copy MdMailScan [rw : int auto : bool xmpp : bool])
@@ -1024,7 +1110,10 @@
   (or (md/-al-alnum? c) (= c 46) (= c 43) (= c 45) (= c 95)))
 ;;; md/-mail-rewind -- internal: postprocess_text's walk left from the @ at at, over at most mr bytes, carrying on from sc's auto and xmpp.
 
-(defn md/-mail-rewind [s : String at : int mr : int sc : MdMailScan] : MdMailScan
+(defn md/-mail-rewind [s : String
+                       at : int
+                       mr : int
+                       sc : MdMailScan] : MdMailScan
   (let [^mut r  (with sc [rw 0])
         ^mut go true]
     (do
@@ -1032,7 +1121,8 @@
         (let [k (.rw r)
               c (string/byte-at s (- at k 1))]
           (cond (md/-mail-local? c)                      (set! r
-                                                           (with r [rw (+ k 1)]))
+                                                           (with r
+                                                             [rw (+ k 1)]))
                 (not (= c 58))                           (set! go false)
                 (md/-al-protocol? s "mailto:" 7 at k mr) (set! r
                                                            (with r
@@ -1058,7 +1148,11 @@
     (md/-al-alnum? (string/byte-at s (+ i 1)))))
 ;;; md/-mail-domain -- internal: postprocess_text's walk right from the @ at at, before end, counting dots on from np0; a / is allowed when xmpp.
 
-(defn md/-mail-domain [s : String at : int end : int np0 : int xmpp : bool] : MdMailEnd
+(defn md/-mail-domain [s : String
+                       at : int
+                       end : int
+                       np0 : int
+                       xmpp : bool] : MdMailEnd
   (let [^mut le   1
         ^mut np   np0
         ^mut stop 0]
@@ -1076,7 +1170,10 @@
       (MdMailEnd le np (= stop 2)))))
 ;;; md/-mail-check -- internal: the end of postprocess_text for the @ at at, whose walks gave sc and m: the address, or where to look next.
 
-(defn md/-mail-check [s : String at : int m : MdMailEnd sc : MdMailScan] : MdMailHit
+(defn md/-mail-check [s : String
+                      at : int
+                      m : MdMailEnd
+                      sc : MdMailScan] : MdMailHit
   (let [le (.le m)
         ec (string/byte-at s (+ at le -1))]
     (if (or (< le 2)
@@ -1117,14 +1214,18 @@
         (do
           (set! sc (md/-mail-rewind s at (- at p) sc))
           (if (= (.rw sc) 0)
-            (do (set! hit (with hit [next (+ at 1)])) (set! go false))
+            (do
+              (set! hit (with hit [next (+ at 1)]))
+              (set! go false))
             (let [m (md/-mail-domain s at end np (.xmpp sc))]
               (if (.at m)
                 (do
                   (set! np (.np m))
                   (set! p (+ at 1))
                   (set! at (+ at (.le m))))
-                (do (set! hit (md/-mail-check s at m sc)) (set! go false)))))))
+                (do
+                  (set! hit (md/-mail-check s at m sc))
+                  (set! go false)))))))
       hit)))
 ;;; md/-email-text! -- internal: cmark-gfm's postprocess_text on text inline t0: each email address in it becomes a mailto: link (xmpp: and mailto: ones keep their own scheme); the last inline it left in t0's place.
 
@@ -1218,9 +1319,13 @@
             (if (>= fc 0) (set! i fc) (set! enter false)))
           (let [nx (.next (vec-get v i))
                 p  (.parent (vec-get v i))]
-            (cond (>= nx 0)  (do (set! i nx) (set! enter true))
+            (cond (>= nx 0)  (do
+                               (set! i nx)
+                               (set! enter true))
                   (= p root) (set! i -1)
-                  :else      (do (set! i p) (set! enter false)))))))))
+                  :else      (do
+                               (set! i p)
+                               (set! enter false)))))))))
 ;;; md/-special? -- internal: can byte c start something other than plain text?
 
 (defn md/-special? [c : int] : bool
@@ -1250,7 +1355,10 @@
       (while (and (< j (.len ip)) (not (md/-ip-special? ip (md/-ip-c ip j))))
         (set! j (+ j 1)))
       (if (> j start)
-        (do (md/-ip-text! ip start j) (set! (.pos ip) j) true)
+        (do
+          (md/-ip-text! ip start j)
+          (set! (.pos ip) j)
+          true)
         false))))
 ;;; md/-parse-inline! -- internal: parse the inline at the position.
 
@@ -1287,7 +1395,9 @@
                       (= c 38)                        (md/-parse-entity! ip)
                       :else                           (md/-parse-string! ip))]
     (when (not handled)
-      (do (md/-ip-text! ip (.pos ip) (+ (.pos ip) 1)) (md/-ip-advance! ip 1)))))
+      (do
+        (md/-ip-text! ip (.pos ip) (+ (.pos ip) 1))
+        (md/-ip-advance! ip 1)))))
 ;; ---- After parsing ------------------------------------------------------------------------
 ;;; md/-text-run? -- internal: is inline j a text inline that carries on straight from inline i's bytes?
 

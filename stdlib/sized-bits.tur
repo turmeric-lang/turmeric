@@ -26,9 +26,7 @@
 ;;;   (let [bv (unsafe (sized-bitvec-new 16))] ...)
 ;;;
 ;;; Since: Phase SZ3
-(defn sized-bitvec-new [n]
-  #fx{Unsafe}
-  : int
+(defn sized-bitvec-new [n] #fx{Unsafe} : int
   ```c
   /* n + 7 overflowed near INT64_MAX, and a calloc that failed left NULL
      bits under a huge len -- sized-bitvec-set!'s `i < len` check then passed
@@ -58,9 +56,7 @@
 ;;;
 ;;; Since: Phase SZ3
 
-(defn sized-bitvec-free [bv]
-  #fx{Unsafe}
-  : nil
+(defn sized-bitvec-free [bv] #fx{Unsafe} : nil
   ```c
   struct { int64_t len; uint8_t *bits; } *b = (void*)(intptr_t)bv;
   if (b->bits) free(b->bits);
@@ -81,9 +77,7 @@
 ;;; Since: Phase SZ3
 
 
-(defn sized-bitvec-len [bv]
-  #fx{Unsafe}
-  : int
+(defn sized-bitvec-len [bv] #fx{Unsafe} : int
   ```c
   return ((struct { int64_t len; uint8_t *bits; } *)(intptr_t)bv)->len;
   ```)
@@ -100,9 +94,7 @@
 ;;;
 ;;; Since: Phase SZ3
 
-(defn sized-bitvec-size [bv]
-  #fx{Unsafe}
-  : Size
+(defn sized-bitvec-size [bv] #fx{Unsafe} : Size
   ```c
   return ctor_Static(((struct { int64_t len; uint8_t *bits; } *)(intptr_t)bv)->len);
   ```)
@@ -120,9 +112,7 @@
 ;;;
 ;;; Since: Phase SZ3
 
-(defn sized-bitvec-get [bv i]
-  #fx{Unsafe}
-  : int
+(defn sized-bitvec-get [bv i] #fx{Unsafe} : int
   ```c
   struct { int64_t len; uint8_t *bits; } *b = (void*)(intptr_t)bv;
   if (i < 0 || i >= b->len) {
@@ -146,9 +136,7 @@
 ;;;
 ;;; Since: Phase SZ3
 
-(defn sized-bitvec-set! [bv i]
-  #fx{Unsafe}
-  : int
+(defn sized-bitvec-set! [bv i] #fx{Unsafe} : int
   ```c
   struct { int64_t len; uint8_t *bits; } *b = (void*)(intptr_t)bv;
   if (i < 0 || i >= b->len) {
@@ -173,9 +161,7 @@
 ;;;
 ;;; Since: Phase SZ3
 
-(defn sized-bitvec-clear! [bv i]
-  #fx{Unsafe}
-  : int
+(defn sized-bitvec-clear! [bv i] #fx{Unsafe} : int
   ```c
   struct { int64_t len; uint8_t *bits; } *b = (void*)(intptr_t)bv;
   if (i < 0 || i >= b->len) {
@@ -200,9 +186,7 @@
 ;;;
 ;;; Since: Phase SZ3
 
-(defn sized-bitvec-toggle! [bv i]
-  #fx{Unsafe}
-  : int
+(defn sized-bitvec-toggle! [bv i] #fx{Unsafe} : int
   ```c
   struct { int64_t len; uint8_t *bits; } *b = (void*)(intptr_t)bv;
   if (i < 0 || i >= b->len) {
@@ -228,9 +212,7 @@
 ;;; Since: Phase SZ3
 
 
-(defn sized-bitvec-count [bv]
-  #fx{Unsafe}
-  : int
+(defn sized-bitvec-count [bv] #fx{Unsafe} : int
   ```c
   struct { int64_t len; uint8_t *bits; } *b = (void*)(intptr_t)bv;
   int64_t nbytes = (b->len + 7) / 8;
@@ -256,9 +238,7 @@
 ;;;
 ;;; Since: Phase SZ3
 
-(defn sized-bitvec-fill! [bv v]
-  #fx{Unsafe}
-  : int
+(defn sized-bitvec-fill! [bv v] #fx{Unsafe} : int
   ```c
   struct { int64_t len; uint8_t *bits; } *b = (void*)(intptr_t)bv;
   int64_t nbytes = (b->len + 7) / 8;
@@ -281,8 +261,6 @@
 ;;; Since: Phase SZ3
 
 
-(defn sized-bitvec-assert-len! [bv expected : Size]
-  #fx{Unsafe}
-  : nil
+(defn sized-bitvec-assert-len! [bv expected : Size] #fx{Unsafe} : nil
   (require-msg! (= (sized-bitvec-len bv) (size-eval expected))
     "sized-bitvec-assert-len!: bit count mismatch"))

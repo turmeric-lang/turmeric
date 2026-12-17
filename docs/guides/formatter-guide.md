@@ -67,21 +67,26 @@ Keyboard shortcut: `Alt+Shift+F` (or `Option+Shift+F` on macOS).
 
 ## Formatting rules
 
-### Indentation
+### Line width
 
-Two-space indentation by default. A form is emitted on one line if it fits
-within the configured line width (default 80 columns); otherwise it is broken
-into a block layout.
+The line width is **80 columns**. A form is emitted on one line if it fits;
+otherwise it is broken into a block layout. Only what cannot be broken -- a
+long string literal or URL, a comment, a line of inline C -- runs past 80.
+
+Indentation is two spaces.
 
 ### Line breaking
 
 The formatter measures each form's **flat width** -- the column count it would
-occupy if rendered on a single line with no breaks -- and compares it against
-the remaining columns on the current line (`line_width - col`). The decision is
+occupy if rendered on a single line with no breaks -- and checks it against the
+columns left on the current line. What has to follow the form on that line
+counts too: the closing `)))` of the forms it ends, and the rest of a header (a
+`defn`'s `: int` after its parameter vector). A call that fits up to column 80
+on its own is broken if its closers would land past it. The decision is
 per-form, not per-file: a form that fits stays inline; one that does not is
 broken into a block layout.
 
-Three things force a break regardless of width:
+Four things force a break regardless of width:
 
 1. **Interior newlines.** A form whose flat rendering contains a literal newline
    (a multi-line string, a multi-line inline-C block) is unmeasurable, so every
@@ -93,29 +98,22 @@ Three things force a break regardless of width:
    propagates upward, so a comment inside a vector nested in a call that would
    itself fit cannot be flattened away one level up.
 3. **Multi-pair `let` / `let*` / `loop`.** A binding vector with two or more
-   pairs is always broken one pair per line, per the house style. This is
-   enforced at measurement time (the form is reported as unmeasurable), so it
-   also propagates: a multi-pair `let` nested inside an `if` test forces the
-   `if` to break too.
+   pairs is always broken one pair per line, per the house style.
+4. **A body of two or more forms.** One line is one expression. A `defn`,
+   `defmacro`, `fn`, `let`, `loop`, `do`, `when`, `unless` or `while` whose
+   body holds two or more forms is always broken, one form per line, however
+   short: `(defn main [] : int (println "hi") 0)` is three lines.
 
-### Always-break vs. try-inline-first
+Rules 3 and 4 are enforced at measurement time (the form is reported as
+unmeasurable), so they propagate: a multi-pair `let` nested inside an `if`
+test forces the `if` to break too.
 
-Special forms (`if`, `when`, `do`, `case`, `cond`, `handle`, `defn`, `fn`,
-`let` with multiple binding pairs, etc.) have fixed block layouts and **always
-break** -- they never attempt an inline rendering, even if the whole form would
-fit on the line. The layout table below shows the fixed shape each one uses.
+### Try inline first
 
-The exceptions are `let` / `loop` with a **single binding pair** (or an empty
-binding vector), which try inline first and fall back to the pair-per-line
-layout only on overflow, and `defeffect`, which is usually short enough to fit
-and uses the generic call layout when it does not.
-
-Everything else -- regular function calls, vectors, maps, sets -- tries inline
-first and breaks only when `col + flat_width > line_width`.
-
-### Special forms
-
-These forms have well-known argument roles and use custom layouts:
+Every form tries a one-line rendering first, unless one of the rules above
+forbids it. `(defn add [x : int y : int] : int (+ x y))` and
+`(fn [x : int] : int (* x 10))` stay on one line when they fit; a single-pair
+`let` does too. A form that does not fit takes its block layout:
 
 | Form | Layout |
 |---|---|
@@ -127,33 +125,87 @@ These forms have well-known argument roles and use custom layouts:
 | `when` / `unless` | `(when test\n  body...)` |
 | `do` | `(do\n  form...)` |
 | `case` | `(case expr\n  pat result...)` -- each arm on its own line |
+| `cond` | `(cond test1 body1\n      test2 body2)` -- tests and bodies in two columns |
 | `loop` | `(loop [bindings]\n  body...)` |
 | `handle` | `(handle expr\n  arm...)` |
 | `defclass` | `(defclass Name [params]\n  method...)` |
 | `definstance` | `(definstance Name Class Type\n  impl...)` |
+| `defpackage` / `defscript` | `(defpackage name\n  :key value...)` -- one field per line |
 | `defeffect` | `(defeffect Name [] :ret)` |
+
+A `defn` or `fn` signature stays on the opening line whole: the parameter
+vector, any effect rows and frames (`#fx{IO}`, `#reads v`), and the result type
+(with its `^attr`s, as in `^fat :ptr<void>`). If the parameter vector does not
+fit, it breaks one parameter per line.
 
 ### Regular function calls
 
 - If the whole form fits on the current line, emit it inline.
-- Otherwise emit the head and first argument on the same line, then indent
-  remaining arguments by two spaces from the opening paren.
+- Otherwise emit the head and first argument on the opening line, then each
+  remaining argument on its own line, indented **two spaces** from the opening
+  paren -- not aligned under the first argument.
+
+```turmeric
+(println (str-concat "Hello there, my good friend "
+           (str-concat name ", and welcome!")))
+```
+
+### Keyword arguments
+
+When a call's trailing arguments alternate `:keyword value` -- `:refer [...]`
+in an import, `:as name`, an options tail -- each pair stays together on a
+line of its own when the call breaks. A call that starts with them keeps its
+first pair on the opening line.
+
+```turmeric
+(import raylib/core
+  :refer [init-window window-should-close begin-drawing end-drawing
+          clear-background set-target-fps])
+```
 
 ### Vectors, maps, sets
 
-- `[...]` -- inline if total width fits; otherwise one element per line.
-- `#map{...}` maps -- inline if total width fits; otherwise one key-value pair
-  per line.
-- `#set{...}` sets -- inline if total width fits; otherwise one element per
-  line. (The `#s(...)` set form round-trips as-is.)
+- `[...]` -- inline if total width fits. Otherwise a vector of plain names,
+  numbers and strings **fills** its lines, aligned one past the `[` (the
+  `:refer` above); any other vector goes one element per line, keeping a
+  `name : type` pair together.
+- `#map{...}` / `#{...}` maps -- inline if total width fits; otherwise one
+  key-value pair per line, entries aligned one past the opening brace.
+- **A map that is the value of a key** -- a map entry, a keyword argument, a
+  manifest field -- and does not fit opens a **block**: the brace stays on the
+  key's line, the entries go one indent past the key, one per line, and the
+  values line up in a column after the widest key. Hanging the entries off the
+  brace instead moves each level of nesting right by the key's width plus the
+  brace's; a manifest three levels deep ran past 100 columns that way.
+
+  ```turmeric
+  (defpackage demo
+    :name "demo"
+    :spices #map{
+      "raylib" #map{
+        :url    "https://github.com/turmeric-lang/turmeric-spices"
+        :ref    "main"
+        :subdir "spices/raylib"}
+      "test"   #map{:path "../test"}})
+  ```
+
+- `#set{...}` sets -- inline. (The `#s(...)` set form breaks one element per
+  line.)
 - `#fx{...}` effect rows are preserved in their explicit spelling.
+
+### Blank lines
+
+One blank line is kept between top-level forms (two before a `;;` section
+header, when the source had them). Inside a form, a blank line between two body
+forms, two keyword pairs or two map entries is kept where the source had one --
+it is how a `defmodule` keeps its imports apart from its definitions -- and
+runs of them collapse to one. A blank line right after a form's header is
+dropped.
 
 ### Comments
 
 - `;;` and `;;;` comments at the top level are emitted on their own line.
 - Inline `;` comments after an expression are preserved on the same line.
-- One blank line is preserved between top-level forms; two blank lines before
-  a `;;` section header.
 
 ### Type annotations
 
@@ -185,38 +237,50 @@ Before formatting:
 
 ```turmeric
 (defn add [x : int y : int] : int (+ x y))
-(defn factorial [n : int] : int (if (<= n 1) 1 (* n (factorial (- n 1)))))
+(defn main [] : int (println (add 1 2)) 0)
+(defn describe [n : int] : cstr (if (< n 0) "negative" (if (= n 0) "zero" (str-concat "positive: " (int->str n)))))
 ```
 
 ```sweet-exp
 defn add [x : int y : int] : int
   {x + y}
-defn factorial [n : int] : int
-  if {n <= 1}
-    1
-    {n * factorial({n - 1})}
+defn main [] : int
+  println(add(1 2))
+  0
+defn describe [n : int] : cstr
+  if {n < 0}
+    "negative"
+    if {n = 0} "zero" str-concat("positive: " int->str(n))
 ```
 
 After `tur format` (a sweet-exp file is kept as written -- see
-[Dialects whose layout is their syntax](#dialects-whose-layout-is-their-syntax)):
+[Dialects whose layout is their syntax](#dialects-whose-layout-is-their-syntax)).
+`add` fits and stays on one line; `main` has a body of two forms, so it breaks
+however short it is; `describe` breaks at the `if` until what is left fits:
 
 ```turmeric
-(defn add [x : int y : int] : int
-  (+ x y))
+(defn add [x : int y : int] : int (+ x y))
 
-(defn factorial [n : int] : int
-  (if (<= n 1)
-    1
-    (* n (factorial (- n 1)))))
+(defn main [] : int
+  (println (add 1 2))
+  0)
+
+(defn describe [n : int] : cstr
+  (if (< n 0)
+    "negative"
+    (if (= n 0) "zero" (str-concat "positive: " (int->str n)))))
 ```
 
 ```sweet-exp
 defn add [x : int y : int] : int
   {x + y}
-defn factorial [n : int] : int
-  if {n <= 1}
-    1
-    {n * factorial({n - 1})}
+defn main [] : int
+  println(add(1 2))
+  0
+defn describe [n : int] : cstr
+  if {n < 0}
+    "negative"
+    if {n = 0} "zero" str-concat("positive: " int->str(n))
 ```
 
 ## See also

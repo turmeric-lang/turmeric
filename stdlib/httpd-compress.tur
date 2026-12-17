@@ -25,8 +25,7 @@
 
 (defmodule httpd-compress
   (import tur/zlib
-    :refer
-    [gzip-encode gzip-buf-data gzip-buf-len gzip-buf-free])
+    :refer [gzip-encode gzip-buf-data gzip-buf-len gzip-buf-free])
   (export mw-compress mw-compress-with httpd-mw-compress-step)
   ;; -----------------------------------------------------------------------------
   ;; Internal: the post-processing step.  The negotiation reads the conn in C;
@@ -120,7 +119,8 @@
   ;;;   (compose-middleware base mw-log (mw-compress-with 256))
   ;;;
   ;;; Since: Phase H8 (M6)
-  (defn mw-compress-with [min-bytes : int ^fat next : (fn [ptr<void>] nil)] : ptr<void>
+  (defn mw-compress-with [min-bytes : int
+                          ^fat next : (fn [ptr<void>] nil)] : ptr<void>
     (let [_min min-bytes
           _n   next]
       (fn [c : ptr<void>] : nil

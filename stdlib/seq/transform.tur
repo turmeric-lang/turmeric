@@ -131,7 +131,8 @@
                    (let [v (seq-gen-next g)]
                      (when (seq-val-some? v)
                        (let [elem (seq-val-unwrap v)]
-                         (when (seq-call-bool-fn1 pred elem) (yield elem)))))))))))
+                         (when (seq-call-bool-fn1 pred elem)
+                           (yield elem)))))))))))
 ;;; seq/take -- yield at most n elements from s.
 ;;;
 ;;; Parameters:
@@ -296,7 +297,8 @@
                    (let [v (seq-gen-next g)]
                      (when (seq-val-some? v)
                        (let [res (seq-call-fn1 f (seq-val-unwrap v))]
-                         (when (seq-opt-some? res) (yield (seq-opt-unwrap res))))))))))))
+                         (when (seq-opt-some? res)
+                           (yield (seq-opt-unwrap res))))))))))))
 ;;; seq/flat-map -- map each element to a Seq and yield all elements of each.
 ;;;
 ;;; Parameters:

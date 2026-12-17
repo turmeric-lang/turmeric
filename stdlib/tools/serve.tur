@@ -168,7 +168,9 @@
                    (Ok d)
                    d
                    (Err msg)
-                   (do (serve/fail spec res msg true 2) "."))
+                   (do
+                     (serve/fail spec res msg true 2)
+                     "."))
             bind (args/get-str res "bind")
             port (match (serve/parse-port (args/get-str res "port"))
                    (Some p)

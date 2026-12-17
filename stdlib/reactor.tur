@@ -148,9 +148,7 @@
 ;;; Since: Phase R1
 
 
-(defn reactor-new []
-  #fx{}
-  : Reactor
+(defn reactor-new [] #fx{} : Reactor
   ```c
   return (void *)(intptr_t)tur_reactor_new();
   ```)
@@ -164,9 +162,7 @@
 ;;;
 ;;; Since: Phase R1
 
-(defn reactor-free [r : Reactor]
-  #fx{}
-  : nil
+(defn reactor-free [r : Reactor] #fx{} : nil
   (tur_reactor_free (:: r :ptr<void>)))
 ;; ---- Source registration ----
 ;;; reactor-add-fd -- watch a file descriptor for I/O events.
@@ -215,9 +211,7 @@
                       fd : int
                       events : int
                       ^fat cb : (fn [int int ptr<void>] nil)
-                      user-data : ptr<void>]
-  #fx{}
-  : EventSourceId
+                      user-data : ptr<void>] #fx{} : EventSourceId
   (:: (tur_reactor_add_fd (:: r :ptr<void>) fd events cb user-data)
     :EventSourceId))
 ;;; reactor-modify-fd -- change the watched event mask for a source.
@@ -237,9 +231,7 @@
 
 (defn reactor-modify-fd [^borrow r : Reactor
                          id : EventSourceId
-                         new-events : int]
-  #fx{}
-  : int
+                         new-events : int] #fx{} : int
   (tur_reactor_modify_fd (:: r :ptr<void>) (:: id :int) new-events))
 ;;; reactor-remove -- unregister a source by id.
 ;;;
@@ -258,9 +250,7 @@
 ;;;
 ;;; Since: Phase R2
 
-(defn reactor-remove [^borrow r : Reactor id : EventSourceId]
-  #fx{}
-  : int
+(defn reactor-remove [^borrow r : Reactor id : EventSourceId] #fx{} : int
   (tur_reactor_remove (:: r :ptr<void>) (:: id :int)))
 ;;; reactor-add-timer -- register a one-shot timer that fires once.
 ;;;
@@ -289,9 +279,7 @@
 (defn reactor-add-timer [^borrow r : Reactor
                          delay-ms : int
                          ^fat cb : (fn [int ptr<void>] nil)
-                         user-data : ptr<void>]
-  #fx{}
-  : EventSourceId
+                         user-data : ptr<void>] #fx{} : EventSourceId
   (:: (tur_reactor_add_timer (:: r :ptr<void>) delay-ms cb user-data)
     :EventSourceId))
 ;;; reactor-add-interval -- register a repeating interval timer.
@@ -323,9 +311,7 @@
                             first-ms : int
                             interval-ms : int
                             ^fat cb : (fn [int ptr<void>] nil)
-                            user-data : ptr<void>]
-  #fx{}
-  : EventSourceId
+                            user-data : ptr<void>] #fx{} : EventSourceId
   (:: (tur_reactor_add_interval (:: r :ptr<void>)
         first-ms
         interval-ms
@@ -362,9 +348,7 @@
 (defn reactor-add-signal [^borrow r : Reactor
                           signum : int
                           ^fat cb : (fn [int int ptr<void>] nil)
-                          user-data : ptr<void>]
-  #fx{}
-  : EventSourceId
+                          user-data : ptr<void>] #fx{} : EventSourceId
   (:: (tur_reactor_add_signal (:: r :ptr<void>) signum cb user-data)
     :EventSourceId))
 ;;; reactor-add-chan -- watch a channel for one incoming value (one-shot).
@@ -426,9 +410,7 @@
 (defn reactor-add-chan [A] [^borrow r : Reactor
                             ^borrow ch : (Chan A)
                             ^fat cb : (fn [int int ptr<void>] nil)
-                            user-data : ptr<void>]
-  #fx{}
-  : EventSourceId
+                            user-data : ptr<void>] #fx{} : EventSourceId
   (:: (tur_reactor_add_chan (:: r :ptr<void>) (:: ch :ptr<void>) cb user-data)
     :EventSourceId))
 ;;; reactor-add-async-chan -- reactor-add-chan for an AsyncChan.
@@ -457,9 +439,7 @@
 (defn reactor-add-async-chan [A] [^borrow r : Reactor
                                   ^borrow ch : (AsyncChan A)
                                   ^fat cb : (fn [int int ptr<void>] nil)
-                                  user-data : ptr<void>]
-  #fx{}
-  : EventSourceId
+                                  user-data : ptr<void>] #fx{} : EventSourceId
   (:: (tur_reactor_add_chan (:: r :ptr<void>) (:: ch :ptr<void>) cb user-data)
     :EventSourceId))
 ;; ---- Running ----
@@ -482,9 +462,7 @@
 ;;; Since: Phase R1
 
 
-(defn reactor-poll [^borrow r : Reactor timeout-ms : int]
-  #fx{}
-  : int
+(defn reactor-poll [^borrow r : Reactor timeout-ms : int] #fx{} : int
   (tur_reactor_poll (:: r :ptr<void>) timeout-ms))
 ;;; reactor-run -- run the event loop until stopped or all sources removed.
 ;;;
@@ -499,9 +477,7 @@
 ;;;
 ;;; Since: Phase R1
 
-(defn reactor-run [^borrow r : Reactor]
-  #fx{}
-  : nil
+(defn reactor-run [^borrow r : Reactor] #fx{} : nil
   (tur_reactor_run (:: r :ptr<void>)))
 ;;; reactor-stop -- ask reactor-run to return after the current dispatch round.
 ;;;
@@ -517,9 +493,7 @@
 ;;;
 ;;; Since: Phase R1
 
-(defn reactor-stop [^borrow r : Reactor]
-  #fx{}
-  : nil
+(defn reactor-stop [^borrow r : Reactor] #fx{} : nil
   (tur_reactor_stop (:: r :ptr<void>)))
 ;;; reactor-wake -- interrupt a reactor blocked in reactor-poll or reactor-run.
 ;;;
@@ -535,9 +509,7 @@
 ;;;
 ;;; Since: Phase R1
 
-(defn reactor-wake [^borrow r : Reactor]
-  #fx{}
-  : nil
+(defn reactor-wake [^borrow r : Reactor] #fx{} : nil
   (tur_reactor_wake (:: r :ptr<void>)))
 ;; ---- Local fiber driver (Phase F2-F7) ----
 ;;
@@ -598,9 +570,7 @@
 ;;;
 ;;; Since: Phase F2
 
-(defn local-fiber-group-new [^borrow r : Reactor]
-  #fx{}
-  : LocalFiberGroup
+(defn local-fiber-group-new [^borrow r : Reactor] #fx{} : LocalFiberGroup
   (:: (tur_local_fiber_group_new (:: r :ptr<void>)) :LocalFiberGroup))
 ;;; local-fiber-group-free -- free a fiber group and cancel any parked fibers.
 ;;;
@@ -616,9 +586,7 @@
 ;;;
 ;;; Since: Phase F2
 
-(defn local-fiber-group-free [g : LocalFiberGroup]
-  #fx{}
-  : nil
+(defn local-fiber-group-free [g : LocalFiberGroup] #fx{} : nil
   (tur_local_fiber_group_free (:: g :ptr<void>)))
 ;;; local-spawn -- spawn a fiber into a group.
 ;;;
@@ -647,9 +615,7 @@
 
 (defn local-spawn [^borrow g : LocalFiberGroup
                    ^fat body : (fn [ptr<void>] nil)
-                   user-data : ptr<void>]
-  #fx{}
-  : int
+                   user-data : ptr<void>] #fx{} : int
   (tur_local_spawn (:: g :ptr<void>) body user-data))
 ;;; reactor-run-fibers -- drive the reactor and pump the group's fibers.
 ;;;
@@ -673,9 +639,7 @@
 ;;;
 ;;; Since: Phase F3
 
-(defn reactor-run-fibers [^borrow g : LocalFiberGroup]
-  #fx{}
-  : int
+(defn reactor-run-fibers [^borrow g : LocalFiberGroup] #fx{} : int
   (tur_reactor_run_fibers (:: g :ptr<void>)))
 ;;; local-park-fd -- park the running fiber until an fd is ready.
 ;;;
@@ -704,9 +668,7 @@
 (defn local-park-fd [^borrow g : LocalFiberGroup
                      fd : int
                      events : int
-                     timeout-ms : int]
-  #fx{}
-  : int
+                     timeout-ms : int] #fx{} : int
   (tur_local_park_fd (:: g :ptr<void>) fd events timeout-ms))
 ;;; local-park-chan -- park the running fiber until a channel has a value.
 ;;;
@@ -741,9 +703,8 @@
 ;; RETURN: the compiler converts the carrier word to A here exactly as it does
 ;; for chan-recv, so a float channel yields its float.
 
-(defn local-park-chan [A] [^borrow g : LocalFiberGroup ^borrow ch : (Chan A)]
-  #fx{}
-  : (Option A)
+(defn local-park-chan [A] [^borrow g : LocalFiberGroup
+                           ^borrow ch : (Chan A)] #fx{} : (Option A)
   ```c
   extern int tur_local_park_chan_status(void *, void *, int64_t *);
   int64_t v = 0;
@@ -769,9 +730,7 @@
 ;;; Since: Phase F5
 
 (defn local-park-async-chan [A] [^borrow g : LocalFiberGroup
-                                 ^borrow ch : (AsyncChan A)]
-  #fx{}
-  : (Option A)
+                                 ^borrow ch : (AsyncChan A)] #fx{} : (Option A)
   ```c
   extern int tur_local_park_chan_status(void *, void *, int64_t *);
   int64_t v = 0;

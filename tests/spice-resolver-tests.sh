@@ -975,7 +975,10 @@ ack_bad=""
 [ "$ack_rc" -eq 0 ] || ack_bad="exit $ack_rc"
 for needle in ':experiments []' ':members ["x" "y"]' ':exports [proj/core]' \
               '"zlib"' '"fmt"' ':ref "10.0.0"' ':FMT_TEST "OFF"'; do
-    grep -qF -- "$needle" "$ACK/proj/build.tur" || ack_bad="$ack_bad; lost $needle"
+    # Runs of blanks squeezed: a map that breaks lines its values up in one
+    # column (formatter-guide), so `:ref` may be padded to the widest key.
+    tr -s ' ' <"$ACK/proj/build.tur" | grep -qF -- "$needle" ||
+        ack_bad="$ack_bad; lost $needle"
 done
 [ "$(grep -cF 'keep this comment' "$ACK/proj/build.tur")" = 1 ] ||
     ack_bad="$ack_bad; the comment is not there exactly once"
