@@ -659,5 +659,102 @@ Still open, flag on (each leaks; none is a memory error):
 - **A parameter's `match` that something after it reads**, `(match d ..)
   (weight d)`, or that an init of the body's `let` reads, `(let [w (weight
   d)] (match d ..))`. Each keeps the leak it had: the hand-off steps back
-  rather than free the node before that read.
-- The items listed under the previous status, but the first.
+  rather than free the node before that read. (The `let` init that only
+  lends it is fixed the same day, below.)
+- The items listed under the previous status, but the first. (The lent new
+  node, the one-path rebuild, the `let` chain of rebuilds and the move
+  under `when` are fixed the same day, below.)
+
+## Status (2026-12-17, last): moves under `when`, lent nodes, one-path and chained rebuilds
+
+Six more shapes are freed with the flag on. Each one used to leak; none was
+a memory error.
+
+**A move under `when`**, `(do (when (keep? x) (vec-push! keep x)) r)`. A
+take leaf whose statement `if` moves a binder on one branch spared that
+field on both paths, so the path that skipped the move leaked it. The
+hand-off now looks for each statement `if` with one branch that moves
+fields of the arm's binders that nothing else names: not the other branch,
+not the test, not the leaf's other statements. A lent read, such as the
+test `(> (vec-len v) 7)`, does not count. The other branch then frees those
+fields (`ov_take_when_els`, `OvTake.els`): an `else` for a `when`, a `then`
+for an `unless`. Nested `if`s are walked the same way. This covers a `let`
+local of a deep sum and of a carrier sum node, a consumed parameter whose
+`match` is a statement, and two `when`s over two fields. A read of the
+field after the `when` is still TUR-E0005, so the free never comes before
+a read.
+
+**A new node over a local's binder that is only lent**, `(let [e (Drag v
+(+ k 1))] (weight e))`. Before, the local, both nodes and the Vec leaked. A
+node built over a binder of a `let` local's `match` now counts as only
+holding that binder, as one over a parameter's binder already did
+(`ov_csum_holder`). The new node is released node-only, and the local is
+freed whole after it. This also holds when the arm hands the rest of a
+deep sum out.
+
+**A consumed parameter that an init of the body's `let` reads before its
+`match`**, `(let [w (weight d) kk ..] (match d ..) ..)`. The read stopped
+the statement take. A read that only lends the parameter to a call
+returning a scalar has finished before the arm runs, so it no longer
+counts (`ov_only_lent_read`).
+
+**A local handed to a rebuild on one path**, `e (if c (bump d) (Stop))`.
+Before, `d` was released node-only and `e` got no drop at all, so `d`'s Vec
+leaked on the other path. `e` now counts as fresh when each other branch
+builds its node fresh (`ov_csum_fresh_over_locals`). The scope's release
+then frees what of `d` the value does not hold, which on the other path is
+all of it (`ov_pass_if_branch`). This works for either branch, through
+nested `if`s, and for a chain of rebuilds, `(bump (bump d))`. For a chain,
+each inner call must be clean on the argument `d` comes through
+(`ov_pass_chain_clean`).
+
+**A chain of rebuilds through a `let`'s bindings**, `d (Drag ..) e (tick d)
+z (tick e)`, where `tick` may leave the Vec to its caller. Only the last
+binding was freed whole, so a Vec left on the way leaked. Each binding
+handed to the next is now released at scope exit by the guarded release,
+last binding first. So `d`'s release reads `e` before `e`'s own release
+runs. A local that is itself a rebuild of an earlier one qualifies
+(`ov_csum_pass_guard_later_ok`).
+
+Found on the way, in the compiler itself: `ov_tent_take` never set an
+`OvTent`'s `strict` flag, and most tentative-lend sets are not zeroed. So
+`elab_owned_resolve_tentative_lends` read an uninitialized `bool`, which
+UBSan reported for two fixtures once this change reached the path more
+often (`owned-param-moved-on-one-path`, `owned-return-in-later-init`). The
+flag now starts false.
+
+Fixtures (leak-checked; "before" is the flag-on build without this change):
+
+| Fixture | Before |
+| --- | --- |
+| `owned-take-move-under-when` | 14984 B in 574 allocations |
+| `owned-csum-node-over-local-binder` | 12584 B in 476 allocations |
+| `owned-take-param-let-read` | 1320 B in 53 allocations |
+| `owned-csum-pass-on-one-path` | 12472 B in 481 allocations |
+| `owned-csum-pass-let-chain` | 9680 B in 374 allocations |
+
+All five are clean now. The interpreter prints the same lines, with the
+flag on and off.
+
+Still open, flag on (each leaks; none is a memory error):
+
+- **A parameter's `match` that something after it reads**, `(match d ..)
+  (weight d)`. The hand-off steps back rather than free the node before
+  that read.
+- **A binder handed back as the value**, `(Two a b) (do (vec-push! kv a)
+  b)` on a parameter: the hand-off is a local's only.
+- **A move under a tail self call**, `(g d (- i 1))`, as for a Vec
+  parameter.
+- **A move out under a nested `match` on a sub-node**, `(Cons x r) (match r
+  (Cons y q) (do (vec-push! keep y) (total q)) ..)`. This is the take leaf
+  the hand-off still refuses, along with a new node over a non-fresh field.
+- **A new node over a binder that is the arm's value**, `(let [e (Drag v
+  ..)] e)`, and one of the local's own deep sum type, `(let [e (Cons x
+  (Nil))] (total e))`.
+- **A later binding that also lends the local in its test**, `e (if (>
+  (weight d) 5) (bump d) (Stop))`, or rebuilds it on both branches, `(if c
+  (bump d) (tick d))`.
+- **A chain whose last binding is taken apart by a `match`** rather than
+  freed whole. The binding before it is then released node-only, as
+  before.
+- A tail that one store keeps and the value hands out (as before).

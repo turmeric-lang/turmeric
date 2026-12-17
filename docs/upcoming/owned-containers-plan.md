@@ -892,6 +892,23 @@ the flag forced on (a user experiments file enabling it for every fixture):
     `ov_take_stmt_match`). Fixtures `owned-csum-param-node-over-binder`
     (4696 B in 183 allocations before) and
     `errors/owned-sum-place-binder-moved`.
+  - A take leaf whose statement `if` moves a binder on one branch gives
+    the other branch the free of that field (`ov_take_when_els`), so a
+    move under `when` or `unless` no longer leaks it on the path that
+    skips it. A new node over a `let` local's binder only holds the binder
+    (`ov_csum_holder`), so a node that is only lent no longer keeps the
+    local from its drop. A `let` init that only lends the parameter to a
+    call returning a scalar no longer stops the statement take
+    (`ov_only_lent_read`). A later binding that rebuilds a local on one
+    branch of an `if` is fresh when the other branches build fresh
+    (`ov_pass_if_branch`, `ov_csum_fresh_over_locals`), so the guarded
+    release frees the local on the other path. A chain of rebuilds through
+    a `let`'s bindings gets the guarded release at each step, last binding
+    first. Fixtures `owned-take-move-under-when` (14984 B in 574
+    allocations before), `owned-csum-node-over-local-binder` (12584 B in
+    476), `owned-take-param-let-read` (1320 B in 53),
+    `owned-csum-pass-on-one-path` (12472 B in 481) and
+    `owned-csum-pass-let-chain` (9680 B in 374).
 - **`tests/run.sh` ignores a user experiments file.** It sets
   `XDG_CONFIG_HOME` to an empty temporary directory (UC-3), so
   `XDG_CONFIG_HOME=<dir with the flag> TUR_FORCE=1 bash tests/run.sh` runs
