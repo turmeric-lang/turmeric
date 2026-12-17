@@ -20400,9 +20400,11 @@ static void emit_runtime_preamble(Buf *out, const Expr *program, bool shared) {
     /* Thread exit: an empty record goes at once; one still holding blocks is
      * marked orphan, and whoever removes its last block frees it.  Cycles in an
      * orphan are collected by nobody -- a leak, never a crash. */
-    buf_printf(out, "%svoid gc_thread_exit(void *arg_unused) {\n", rcgc_helper);
-    buf_puts(out, "    (void)arg_unused;\n");
-    buf_puts(out, "    GcThread *t = gc_self_tls;\n");
+    /* The record comes from the key's value, never from gc_self_tls: on
+     * macOS `__thread` storage may already be gone when this destructor runs
+     * (see gc_thread_exit in src/runtime/gc.c). */
+    buf_printf(out, "%svoid gc_thread_exit(void *rec) {\n", rcgc_helper);
+    buf_puts(out, "    GcThread *t = (GcThread *)rec;\n");
     buf_puts(out, "    gc_self_tls = NULL;\n");
     buf_puts(out, "    if (!t || t == &gc_shared_rec) return;\n");
     buf_puts(out, "    free(t->grey); t->grey = NULL; t->cap_grey = t->n_grey = 0;\n");
@@ -20427,6 +20429,7 @@ static void emit_runtime_preamble(Buf *out, const Expr *program, bool shared) {
     buf_puts(out, "    rc_rt_unlock(&t->lock);\n");
     buf_puts(out, "    if (!empty) return false;\n");
     buf_puts(out, "    gc_self_tls = NULL;\n");
+    buf_puts(out, "    (void)pthread_setspecific(gc_exit_key, NULL);\n");
     buf_puts(out, "    gc_record_release(t);\n");
     buf_puts(out, "    return true;\n");
     buf_puts(out, "}\n\n");

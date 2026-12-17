@@ -5523,9 +5523,8 @@ static void gc_record_release(GcThread *t) {
     free(t);
 }
 
-static void gc_thread_exit(void *arg_unused) {
-    (void)arg_unused;
-    GcThread *t = gc_self_tls;
+static void gc_thread_exit(void *rec) {
+    GcThread *t = (GcThread *)rec;
     gc_self_tls = NULL;
     if (!t || t == &gc_shared_rec) return;
     free(t->grey); t->grey = NULL; t->cap_grey = t->n_grey = 0;
@@ -5547,6 +5546,7 @@ static bool gc_thread_release_if_empty(void) {
     rc_rt_unlock(&t->lock);
     if (!empty) return false;
     gc_self_tls = NULL;
+    (void)pthread_setspecific(gc_exit_key, NULL);
     gc_record_release(t);
     return true;
 }

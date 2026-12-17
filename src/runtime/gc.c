@@ -183,9 +183,14 @@ static void gc_record_release(GcThread *t) {
  * `main` can itself run on a deep-stack thread (tur_deep_run), so this also
  * runs as the process ends.  It frees only a record no block names, which
  * nothing else can be reading. */
-static void gc_thread_exit(void *unused) {
-    (void)unused;
-    GcThread *t = gc_self_tls;
+static void gc_thread_exit(void *rec) {
+    /* The record comes from the key's value, not from gc_self_tls.  On macOS
+     * `__thread` storage is itself freed by a pthread key destructor of
+     * dyld's, which may run before this one; a read of gc_self_tls here then
+     * sees fresh, zeroed storage, so every exiting thread's record stayed in
+     * the table, and after 4096 threads every new one fell back to the shared
+     * registry, which is never collected. */
+    GcThread *t = (GcThread *)rec;
     gc_self_tls = NULL;
     if (!t || t == &gc_shared_rec) return;
     /* The scratch queues are the owner's alone and empty between collections. */
@@ -214,6 +219,9 @@ bool gc_thread_release_if_empty(void) {
     gc_spin_unlock(&t->lock);
     if (!empty) return false;
     gc_self_tls = NULL;
+    /* Disarm the exit key, which still names t: it would be handed the freed
+     * record at thread exit.  A later allocation re-arms it. */
+    (void)pthread_setspecific(gc_exit_key, NULL);
     gc_record_release(t);
     return true;
 }

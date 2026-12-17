@@ -136,6 +136,12 @@ static void *leave_nothing(void *arg) {
     return NULL;
 }
 
+static void *collect_once(void *arg) {
+    (void)arg;
+    gc_collect();
+    return NULL;
+}
+
 static void test_orphaned_record(void) {
     uint64_t live0 = gc_stat_live_blocks();
     pthread_t t;
@@ -159,6 +165,17 @@ static void test_orphaned_record(void) {
         pthread_join(t, NULL);
     }
     check(gc_stat_live_blocks() == live0, "slots-recycled-across-5000-threads");
+
+    /* ...and those threads gave their slots back: one more thread still gets
+     * a record of its own, so its collection counts (the shared overflow
+     * registry is never collected).  This failed only on macOS, where the
+     * exit destructor read `__thread` storage dyld had already freed. */
+    gc_enable();
+    uint64_t coll0 = gc_stat_collections();
+    pthread_create(&t, NULL, collect_once, NULL);
+    pthread_join(t, NULL);
+    check(gc_stat_collections() == coll0 + 1, "fresh-thread-gets-its-own-record");
+    gc_disable();
 }
 
 /* --- 4. (gc!) collects the calling thread only (plan 2.6) -------------- */
