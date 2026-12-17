@@ -111,10 +111,24 @@ Rules added after the first measurement:
 - **A type nothing can free is not tracked.** A self-linked generic struct of
   plain values (`(Cons int)`) used to be tracked and then never freed.
 - **Struct drops reach nested structs and sum-typed fields.**
-- A function in a dynamic dialect, a library function the rules cannot
-  place, and a typeclass method reached through a dictionary are *opaque*:
-  what is passed to them is never freed here, and their value is nobody's.
-  A method call on a concrete receiver uses the instance's own summary.
+- A function in a dynamic dialect and a library function the rules cannot
+  place are *unchecked*: left exactly as found. What is passed to one is
+  never freed here, and its value is nobody's. An unchecked body frees
+  nothing and expects nothing it holds to be freed under it, so every
+  function it calls by name that could do that -- free a parameter it was
+  not declared to own, discard a container's elements, replace a global's
+  value -- is left unchecked too.
+- **Typeclass methods.** Every instance method is walked as borrowing its
+  parameters, so a call through a dictionary lends its arguments when every
+  instance of that method is one the pass summarised; its value is owned
+  when every instance's is. A method owns a parameter when the class
+  signature (or an instance) writes it `^own`: every instance is then walked
+  as owning it and every call hands it over.
+- **Inline C outside the library may keep an argument** it was not declared
+  to borrow (`^borrow`) or own (`^own`): the caller never frees that
+  argument. This is the assumption regions already make about inline C. The
+  library's own inline C is trusted to keep nothing but its `^own`
+  parameters.
 - The base compiler's own "free this fresh box after its reader" mark comes
   off any value this pass takes over (two owners otherwise).
 
@@ -127,7 +141,7 @@ bash tools/spike/owned-score.sh --enable=owned-containers    # the existing work
 bash tools/spike/owned-score.sh --enable=owned-sig           # this work
 SCORE_OUT=/tmp/out bash tools/spike/owned-score.sh --enable=owned-sig   # keep per-fixture output
 SCORE_FILTER='/owned-match-take$' bash tools/spike/owned-score.sh --enable=owned-sig
-bash tools/spike/owned-probes.sh                             # 16 programs, each clean or refused
+bash tools/spike/owned-probes.sh                             # 32 programs, each clean, leaking or refused as its first line says
 bash tools/spike/owned-suite.sh --enable=owned-sig           # the whole suite, flag forced on
 TUR_OSIG_TRACE=1 ./build/tur emit-c --enable=owned-sig FILE.tur >/dev/null   # summaries, unfreed reasons
 TUR_OSIG_TRACE=2 ...                                         # the same, library functions included
@@ -145,11 +159,11 @@ emitted C that does not compile.
 | none | 1 | 294 | 0 | 7 | 2 |
 | `--enable=owned-containers` | 274 | 30 | 0 | 0 | 0 |
 | `--enable=owned-sig`, first measurement | 105 | 89 | 110 | 0 | 0 |
-| `--enable=owned-sig`, now | 133 | 72 | 99 | 0 | 0 |
+| `--enable=owned-sig`, now | 133 | 75 | 96 | 0 | 0 |
 
-`elab_ownsig.c` is 2,448 lines (2,083 at the first measurement).
-The default suite (`bash tests/run.sh`, flag off) was run once on the tree
-of the last row below and passed, 5134 of 5134.
+`elab_ownsig.c` is 2,667 lines (2,083 at the first measurement).
+The default suite (`bash tests/run.sh`, flag off) was run on the tree of the
+last row below and passed, 5135 of 5135.
 
 Score as rules were added (all on the same 304 programs):
 
@@ -171,6 +185,8 @@ Score as rules were added (all on the same 304 programs):
 | holes from the whole-suite run; nested struct drops | | 127 | 72 | 105 | 0 | 0 |
 | nulls, null tests, self-linked structs (no change here; see below) | | 127 | 72 | 105 | 0 | 0 |
 | getters hand out a part; field moves stale less | 2,448 | 133 | 72 | 99 | 0 | 0 |
+| every emitted body walked; unchecked code calls only unchecked code; typeclass calls lend | | 133 | 75 | 96 | 0 | 0 |
+| user inline C may keep an argument; `^own` on method parameters | 2,667 | 133 | 75 | 96 | 0 | 0 |
 
 The count does not only go up: closing a hole turns CLEAN or LEAK programs
 into refusals (rows 4, 5 and 9). The two UNSOUND left before row 9 were not
@@ -191,38 +207,57 @@ enable `owned-containers` themselves are left out, which leaves 4,830.
 | 1 (at 123 / 70 / 111) | 4,463 | 344 | 11 | 1 | 9 |
 | 2 (holes from run 1 closed) | 4,592 | 226 | 2 | 1 | 9 |
 | 3 (nulls, null tests, self-linked structs) | 4,632 | 187 | 2 | 0 | 9 |
+| 4 (every emitted body walked; typeclass calls) | 4,658 | 159 | 3 | 0 | 9 |
+| 5 (user inline C may keep an argument; `^own` methods) | 4,618 | 200 | 2 | 0 | 9 |
 
-(SNAPSHOT: the program is right and only its `expected.c` differs. Not yet
-re-run with the getter rule.)
+(SNAPSHOT: the program is right and only its `expected.c` differs. Run 5 has
+one more fixture, added with it.)
 
 Run 1's eleven wrong answers were real: use-after-frees and double frees in
 programs the pass had accepted. They had two causes, both closed (see "Holes
-found"). The two left are not memory errors in accepted code:
-`cli-run-program-args` captures the compiler's output and sees the
-experiment warning line; `inline-c-tur-ret-heap-result` is inline C that
-stashes a parameter in a static and returns it on a later call, which breaks
-the leaf convention and needs `^own` or a borrow-shaped signature.
+found"). Run 4's third was real too: `r7rs-threads-lifecycle` imports a
+Turmeric module whose inline C stashes its argument, and run 4 was the first
+to walk imported modules (hole 12). The two left are not memory errors the
+pass could have refused: `cli-run-program-args` captures the compiler's
+output and sees the experiment warning line; `inline-c-tur-ret-heap-result`
+is inline C that hands back, as a `(Map int int)`, a map it still holds. A
+container an inline-C function is declared to return is the caller's to free
+-- the convention the base compiler already has for `(Option T)` and
+`(Result T E)` boxes -- so that function needs a borrow-shaped signature.
 
-Why ordinary programs are refused, run 3 (a program can have several
+Run 5 refuses 41 more programs than run 4 and that is the price of hole 12:
+nearly all are typeclass instances that pass a parameter to an inline-C
+helper. The helper may keep it, the method only borrowed it, so the method
+is refused ("a borrowed parameter is kept"). Each has a one-word fix:
+`^borrow` on the helper's parameter if it only reads, `^own` on the method's
+if it keeps.
+
+Four `fs-*` fixtures appear as newly refused in run 4. They are refused by
+the commit run 3 was recorded at as well (rebuilt and checked), so run 3's
+PASS for them came from an intermediate tree. The cause is in "Known holes
+and limits": `(Result (Vec cstr) IoError)` is a type the borrowed drop glue
+does not recognise.
+
+Why ordinary programs are refused, run 5 (a program can have several
 reasons):
 
 | Reason | Programs |
 | --- | --- |
-| a function that consumes a parameter is used as a value | 52 |
-| used after it was moved | 39 |
-| a value a global (or an unknown call) holds is stored where an owner is needed | 34 |
-| a borrowed parameter is kept | 30 |
+| a borrowed parameter is kept | 71 |
+| a function that consumes a parameter is used as a value | 41 |
+| used after it was moved | 40 |
+| a value a global (or an unknown call) holds is stored where an owner is needed | 35 |
 | a lambda's value must be owned (it hands back a view) | 22 |
-| a function whose value is a view is used as a value | 21 |
+| a value a closure or an untyped call may still hold is moved | 21 |
 | ownership cannot be placed inside a form this spike does not rewrite | 19 |
-| a value a closure or an untyped call may still hold is moved | 19 |
 | an operand views a value a later operand moves, assigns or changes | 17 |
-| a part of a local is stored where an owner is needed | 17 |
-| an owner is moved inside a form this spike does not rewrite | 11 |
+| a function whose value is a view is used as a value | 15 |
+| a part of a local is stored where an owner is needed | 15 |
+| a value nobody here owns is stored where an owner is needed | 10 |
 | six other reasons | 1 to 6 each |
 
-About half of it is the one convention for function values (rows 1, 4, 5 and
-6). Function types carry no ownership, so there is no way to write "this
+The first row is the annotation described above. About 80 of the rest are
+the one convention for function values (rows 2, 5 and 9). Function types carry no ownership, so there is no way to write "this
 function value takes its argument over"; a program that needs one has no
 rewrite today. That is a language change, not a rule in this pass.
 
@@ -372,6 +407,23 @@ Found by the whole-suite run and by probes, after the first measurement:
    gave the same box an owner. The emitted C did not compile in the case
    found; in another scope shape it would have been a double free.
 
+Found after the second measurement, by asking why a rule never fired:
+
+10. A call whose value views an argument on one path and a global on another
+    was treated as a view of the argument only; held across an assignment to
+    that global, it dangled (probe `h1`).
+11. The pass walked the entry file's top-level forms and whatever they
+    reached by name. Typeclass instance methods, imported modules and
+    generated functions are registered on a separate file-scope list and
+    were never walked. An instance body could hand a part of its borrowed
+    argument to a function that frees what it is given (probe `i3`: a
+    use-after-free that compiled). Hole 2 above had only been closed for a
+    shape that does not occur. Every form the emitter writes is now walked.
+    The same reasoning applies to any body the pass gives up on, which is
+    the "unchecked code calls only unchecked code" rule.
+12. Inline C that stashes its argument: the caller freed the argument after
+    the call (`r7rs-threads-lifecycle` in whole-suite run 4, probe `j1`).
+
 The scorer had a hole of its own: a leak report ends the process before its
 buffered output is written, so LEAK programs' answers were not being
 compared. It now runs them a second time without leak detection. All 89
@@ -381,13 +433,29 @@ print the expected output.
 
 Soundness (a program this accepts may still be wrong):
 
-- **Inline-C leaves** are a table of names plus a default ("keeps nothing but
-  its `^own` parameters; its value may view any argument"). A leaf that
-  stores an argument and is not in the table breaks the rule. This is the
-  same trust boundary `^own` already is.
-- **Any function body the scan does not reach** is unchecked. Top-level
-  forms, lambdas, methods and named functions are reached; nothing asserts
-  that every emitted function was.
+- **The library's inline C** is a table of names plus a default ("keeps
+  nothing but its `^own` parameters; its value may view any argument"). A
+  library leaf that stores an argument and is not in the table breaks the
+  rule. Inline C outside the library no longer gets that trust for its
+  arguments (hole 12), but a container it is declared to return is still
+  taken as the caller's to free.
+- **Unchecked code and function values.** An unchecked body is kept away
+  from functions that free under it only for calls by name and through a
+  dictionary. A lambda that discards a container's elements, handed to an
+  unchecked library function that holds a view of one across the call, is
+  not caught. The cure is to have no unchecked library functions: there are
+  about 20 in a program that loads only the prelude, each refused for a
+  reason in the table above.
+- **Walking every emitted body** now follows the two lists the emitter
+  writes from. Nothing yet asserts at emit time that every function was
+  walked.
+- **A type the borrowed drop glue does not recognise is not tracked.** The
+  pass asks the existing implementation which types own heap memory and how
+  to free them, and that answer is shape by shape: `(Result (Vec int) int)`
+  is known, `(Result (Vec int) IoError)` (an opaque newtype in the error
+  slot) is not. A value of such a type is never freed, and a container read
+  out of one is nobody's: storing or freeing it is refused. Sound, but the
+  wrong answer; it goes away with a drop built from the type's structure.
 - **The base compiler's own frees** (closure environments, fresh sum boxes,
   `any` payloads) run beside this pass. One overlap was found and closed
   (hole 9); the others were not audited.
@@ -415,17 +483,21 @@ Behaviour:
 
 In order of what the measurements point at:
 
-1. Closures as owned values (the largest leak group): a view of a closure
-   element tracked like any other, so a container of closures can be freed.
-2. Ownership in function types (`^own` on a function type's parameter), which
-   is about half of the refusals in ordinary programs and has no rewrite
-   today.
-3. Typeclass methods reached through a dictionary: every instance method is
-   already checked as borrowing its parameters, so such a call can lend its
-   arguments instead of giving them up.
-4. Nested places (field of field, element of field) as movable.
-5. A structural drop per type (the freeing half), so "no glue" stops being a
-   leak.
+1. A drop built from a type's structure (containers, structs, sums,
+   newtypes, by recursion), replacing the shape-by-shape glue borrowed from
+   the existing implementation. It ends "no glue" leaks (the largest leak
+   group) and untracked wrapper types, and it is what would let this pass
+   stand without `elab_owned.c`.
+2. Closures as owned values: a view of a closure element tracked like any
+   other, so a container of closures can be freed.
+3. Ownership in function types (`^own` on a function type's parameter): about
+   80 of the 200 refusals in ordinary programs, with no rewrite today.
+4. The library under the checker: each unchecked library function either
+   passes or gets an annotation, and each consuming instance method
+   (`fmap` over `Result` moves the error out) gets `^own` in its class
+   signature or a rewrite that borrows. This changes signatures the default
+   build also reads, so it is a decision per class, not a mechanical pass.
+5. Nested places (field of field, element of field) as movable.
 6. Port the by-design refusals in the fixtures, or keep those fixtures for
    the existing flag only.
 7. A check at emit time that every function body was walked.
