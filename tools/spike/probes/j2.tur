@@ -1,0 +1,10 @@
+;; expect: clean
+;; user inline C declared to borrow: the caller still frees the argument
+(defn peek-len [^borrow v : (Vec int)] : int
+  ```c
+  return ((struct { int64_t *data; int64_t len; int64_t cap; } *)(intptr_t)v)->len;
+  ```)
+(defn main [] : int
+  (let [v (vec-of 1 2 3)]
+    (println (peek-len v)))
+  0)

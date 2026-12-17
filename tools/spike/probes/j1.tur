@@ -1,0 +1,20 @@
+;; expect: clean
+;; user inline C that keeps its argument: the caller must not free it
+```c
+static void *j1_stash;
+```
+(defn keep [v : (Vec int)] : nil
+  ```c
+  j1_stash = (void *)(intptr_t)v;
+  ```)
+(defn kept-len [] : int
+  ```c
+  return ((struct { int64_t *data; int64_t len; int64_t cap; } *)j1_stash)->len;
+  ```)
+(defn fill [] : nil
+  (let [v (vec-of 1 2 3)]
+    (keep v)))
+(defn main [] : int
+  (fill)
+  (println (kept-len))
+  0)

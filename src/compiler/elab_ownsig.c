@@ -988,6 +988,7 @@ static bool dict_join(Os *os, const Expr *c, uint8_t *ret, uint32_t *ret_params,
     return true;
 }
 static bool g_cs_null;   /* callee_summary: the callee's value can be a null */
+static uint32_t g_cs_given;   /* ... and these arguments it may keep (they are given up) */
 static uint32_t g_cs_field;   /* ... and is exactly this part of the parameter it views */
 static bool callee_summary(Os *os, const Expr *c, uint32_t *consumed, uint8_t *ret,
                            uint32_t *ret_params, bool *opaque) {
@@ -995,6 +996,7 @@ static bool callee_summary(Os *os, const Expr *c, uint32_t *consumed, uint8_t *r
     *consumed = 0; *ret = R_VIEW; *ret_params = 0; *opaque = false;
     g_cs_null = false;
     g_cs_field = 0;
+    g_cs_given = 0;
     if (dyn_dict(c)) {
         bool rg;
         if (dict_join(os, c, ret, ret_params, &rg)) return true;
@@ -1025,6 +1027,18 @@ static bool callee_summary(Os *os, const Expr *c, uint32_t *consumed, uint8_t *r
         *ret = f->ret;
         *ret_params = f->ret_params;
         return true;
+    }
+    /* A leaf outside the library is C nobody here has read: it may keep any
+     * argument it was not declared to borrow (`^borrow`) or own (`^own`).
+     * Such an argument is given up -- never freed by the caller. */
+    if (!fb->is_from_stdlib) {
+        const FnDef *lf = fb->source_fn_def;
+        for (uint32_t i = 0; i < c->as.call_.n_args && i < 32; i++) {
+            const Binding *lp = (lf && i < lf->n_params) ? lf->params[i] : NULL;
+            if (lf && lf->body && diag_file_is_stdlib(lf->body->span.file_id)) break;
+            if ((*consumed & (1u << i)) || (lp && (lp->is_borrow || borrowy(&lp->type)))) continue;
+            g_cs_given |= 1u << i;
+        }
     }
     /* An inline-C or extern leaf with no table row keeps nothing beyond its
      * `^own` parameters.  Its value: a container it is declared to return is
@@ -1241,6 +1255,7 @@ static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
     bool known = callee_summary(os, c, &consumed, &ret, &ret_params, &opaque);
     bool c_null = g_cs_null;
     uint32_t c_field = g_cs_field;
+    uint32_t c_given = known ? g_cs_given : 0;
     bool viewed_whole = false;
     const Type *viewed_ty = NULL;
     bool c_sets, c_reads, res_g, c_perf, c_disc;
@@ -1302,8 +1317,8 @@ static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
         /* this pass decides who frees a tracked argument of a known callee:
          * the base compiler's own "free this fresh box once the reader has
          * returned" mark on it would make two owners */
-        if (!opaque && !os->dry) unstamp(*as);
-        if (opaque) {
+        if (!opaque && !(c_given & bit) && !os->dry) unstamp(*as);
+        if (opaque || (c_given & bit)) {
             OVal ov = walk(os, as, SX_GIVE);
             garg_check(os, c_sets, ov, (*as)->span);
             fly_note(fly, &n_fly, ov, (*as)->span);
