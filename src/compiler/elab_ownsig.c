@@ -73,6 +73,7 @@ typedef struct OsFn {
     bool     g_reads;     /* may read one */
     bool     calls_param; /* calls a function-typed parameter */
     bool     ret_g;       /* its value may view a global */
+    bool     tr_ret;      /* its value is of a tracked type */
     uint8_t  ret;
     uint32_t ret_params;
     uint32_t consumed;
@@ -106,6 +107,7 @@ static Binding g_dry_owner;   /* stands for a hidden temporary on a dry walk */
 static Binding g_groot;       /* what a view of a global (or of an unknown call's value) views */
 static uint32_t g_gen_ctr;
 static bool    g_unk_sets, g_unk_reads;   /* what a call nobody can name may do */
+static bool    g_final;       /* the summaries have converged */
 
 static const OVal OV_NONE = { OM_NONE, NULL, false, NULL, 0 };
 static const OVal OV_OWNED = { OM_OWNED, NULL, false, NULL, 0 };
@@ -182,6 +184,17 @@ static bool tracked(Os *os, const Type *t) {
     if (borrowy(t)) return t->as.ref_borrow.target_full && tracked(os, t->as.ref_borrow.target_full);
     /* (a generic type that mentions a type parameter may own anything) */
     if (t->kind == TY_TYVAR || (t->kind == TY_APP && !elab_type_is_ground(t))) return true;
+    /* (the bare type of a generic sum -- what its own constructors are typed
+     * as inside the library -- may hold anything) */
+    if (t->kind == TY_ADT && t->as.adt_.def) {
+        const AdtDef *d = t->as.adt_.def;
+        for (uint32_t c = 0; c < d->n_ctors; c++)
+            for (uint32_t f = 0; d->ctors[c] && f < d->ctors[c]->n_fields; f++) {
+                const Type *ft = d->ctors[c]->fields[f].full_type;
+                if (ft && (ft->kind == TY_TYVAR || (ft->kind == TY_APP && !elab_type_is_ground(ft))))
+                    return true;
+            }
+    }
     return osig_type_owns(os->e, t) || holds_closure(t, 0);
 }
 static bool void_type(const Type *t) { return t->kind == TY_NIL; }
@@ -612,6 +625,10 @@ static void give(Os *os, OVal v) {
     }
 }
 
+typedef struct { Binding *b; Expr *init; uint32_t live_at; } OTemp;
+static OTemp temp_open(Os *os, Expr **slot);
+static void temp_close(Os *os, Expr **reader, OTemp t);
+
 /* Apply the context to the value a leaf produced at `slot`. */
 static OVal finish(Os *os, Expr **slot, OVal v, SCtx ctx) {
     Span sp = (*slot)->span;
@@ -658,6 +675,14 @@ static OVal finish(Os *os, Expr **slot, OVal v, SCtx ctx) {
         if (ctx == SX_RET) ret_note(os, R_OWNED, 0);
         return OV_OWNED;
     }
+    if (v.temp && v.field && v.field <= 31 && !r) {
+        /* one field of a fresh struct: it moves out, the rest is freed */
+        OTemp t = temp_open(os, v.temp);
+        t.b->osig_fmoved |= 1u << (v.field - 1);
+        temp_close(os, slot, t);
+        if (ctx == SX_RET) ret_note(os, R_OWNED, 0);
+        return OV_OWNED;
+    }
     if (v.whole && v.temp) {
         /* the whole of a temporary: it is the value */
         if (ctx == SX_RET) ret_note(os, R_OWNED, 0);
@@ -698,8 +723,6 @@ static OVal finish(Os *os, Expr **slot, OVal v, SCtx ctx) {
 
 /* An OWNED value at `slot` becomes a hidden owner: the slot now reads it.
  * The caller wraps the reader with temp_close. */
-typedef struct { Binding *b; Expr *init; uint32_t live_at; } OTemp;
-
 static OTemp temp_open(Os *os, Expr **slot) {
     OTemp t = { NULL, NULL, os->n_live };
     if (os->dry) {
@@ -798,7 +821,13 @@ static bool callee_summary(const Expr *c, uint32_t *consumed, uint8_t *ret,
     if (fn_has_body(fb)) {
         OsFn *f = fn_register(fb->source_fn_def, false);
         if (!f) return true;
-        if (f->opaque) { *opaque = true; *consumed = 0; return true; }
+        /* (a value the rounds never saw produced -- behind a cast, or never
+         * at all -- is nobody's) */
+        if (f->opaque || (g_final && f->tr_ret && f->ret == R_BOT)) {
+            *opaque = true;
+            *consumed = 0;
+            return true;
+        }
         *consumed |= f->consumed;
         *ret = f->ret;
         *ret_params = f->ret_params;
@@ -809,6 +838,25 @@ static bool callee_summary(const Expr *c, uint32_t *consumed, uint8_t *ret,
      * any argument */
     *ret_params = ~0u;
     return true;
+}
+
+/* The local an argument names outright (itself, or a field of it): handing
+ * it over is not a step of its own -- the call or constructor takes it once
+ * every argument is computed -- so the other arguments are walked first and
+ * may still read it. */
+static Binding *place_root(const Expr *x) {
+    while (x) {
+        if (x->kind == EX_VAR) {
+            Binding *b = x->as.var.binding;
+            if (b && b->osig_role == ROLE_VIEW && !b->osig_param_idx) return b->osig_root;
+            return b;
+        }
+        if (x->kind == EX_GET_FIELD) x = x->as.get_field_.struct_expr;
+        else if (x->kind == EX_ASCRIBE) x = x->as.ascribe_.inner;
+        else if (x->kind == EX_BYVAL_CLONE) x = x->as.byval_clone_.expr;
+        else return NULL;
+    }
+    return NULL;
 }
 
 /* What a function value handed to a callee may do when the callee calls it. */
@@ -891,12 +939,14 @@ static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
     if (c->as.call_.fn_expr) (void)walk(os, &c->as.call_.fn_expr, SX_USE);
 
     if (c->as.call_.ctor) {
-        for (uint32_t i = 0; i < n; i++) {
-            Expr **as = &c->as.call_.args[i];
-            if (!*as) continue;
-            bool keep = tracked(os, &(*as)->type) || (*as)->type.kind == TY_FN;
-            (void)walk(os, as, keep ? (tr_res ? SX_STORE : SX_GIVE) : SX_USE);
-        }
+        for (int late = 0; late < 2; late++)
+            for (uint32_t i = 0; i < n; i++) {
+                Expr **as = &c->as.call_.args[i];
+                if (!*as) continue;
+                bool keep = tracked(os, &(*as)->type) || (*as)->type.kind == TY_FN;
+                if ((keep && place_root(*as) != NULL) != (late == 1)) continue;
+                (void)walk(os, as, keep ? (tr_res ? SX_STORE : SX_GIVE) : SX_USE);
+            }
         return tr_res ? finish(os, slot, OV_OWNED, ctx) : OV_NONE;
     }
     uint32_t consumed, ret_params;
@@ -910,11 +960,23 @@ static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
     bool self_tail = false;
     for (uint32_t i = 0; i < os->n_tails; i++) if (os->tails[i] == c) self_tail = true;
     bool pass_one = known && ret == R_PARAM && ret_params && !(ret_params & (ret_params - 1));
+    Binding *aroot[32];
+    memset(aroot, 0, sizeof aroot);
+    for (int late = 0; late < 2; late++)
     for (uint32_t i = 0; i < n; i++) {
         Expr **as = &c->as.call_.args[i];
         if (!*as) continue;
         uint32_t bit = i < 32 ? 1u << i : 0;
         bool takes = known && (consumed & bit);
+        Binding *pr = (takes && !opaque && i < 32 && tracked(os, &(*as)->type)) ? place_root(*as) : NULL;
+        if ((pr != NULL) != (late == 1)) continue;
+        if (pr) {
+            /* (walked last: no other argument's value may still view it) */
+            for (uint32_t j = 0; j < 32; j++)
+                if (aroot[j] == pr)
+                    refuse(os, (*as)->span, "an argument views a local another argument hands over", pr,
+                           NULL);
+        }
         if ((*as)->type.kind == TY_FN) {
             (void)walk(os, as, opaque ? SX_GIVE : takes ? SX_STORE : SX_ARG);
             continue;
@@ -925,10 +987,12 @@ static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
         if (pass_one && (ret_params & bit) && tr_res) {
             pass = walk(os, as, ctx == SX_DISCARD ? SX_USE : ctx);
             garg_check(os, c_sets, pass, (*as)->span);
+            if (i < 32 && pass.k == OM_VIEW) aroot[i] = pass.root;
             continue;
         }
         OVal v = walk(os, as, SX_ARG);
         garg_check(os, c_sets, v, (*as)->span);
+        if (i < 32 && v.k == OM_VIEW) aroot[i] = v.root;
         if (self_tail && i < 32 && (v.k == OM_OWNED || (v.k == OM_VIEW && v.temp)) &&
             i < os->cur->fd->n_params && os->cur->fd->params[i] &&
             os->cur->fd->params[i]->osig_param_idx)
@@ -1302,6 +1366,18 @@ static OVal walk(Os *os, Expr **slot, SCtx ctx) {
     case EX_LET:  return walk_let(os, slot, ctx);
     case EX_MATCH: return walk_match(os, slot, ctx);
     case EX_ASCRIBE:
+        if (tracked(os, &x->type) && !tracked(os, &x->as.ascribe_.inner->type) &&
+            x->as.ascribe_.inner->type.kind != TY_FN) {
+            /* a cast that makes a tracked value out of a plain word: where it
+             * came from cannot be read off the code, so nothing is assumed
+             * about the function */
+            os->gen_ctx = SX_USE;
+            os->gen_give = true;
+            generic_visit(x->as.ascribe_.inner, os);
+            if (os->cur && !os->cur->opaque) { os->cur->opaque = true; g_changed = true; }
+            OVal z = { OM_VIEW, &g_groot, false, NULL, 0 };
+            return finish(os, slot, z, ctx);
+        }
         /* (an ascription that erases the type hands the value to nobody) */
         return walk(os, &x->as.ascribe_.inner,
                     tracked(os, &x->type) || !tracked(os, &x->as.ascribe_.inner->type) ? ctx : SX_GIVE);
@@ -1578,7 +1654,10 @@ static OVal walk(Os *os, Expr **slot, SCtx ctx) {
             return OV_NONE;
         }
         OVal v = { OM_VIEW, s.k == OM_VIEW ? s.root : NULL, false, s.k == OM_VIEW ? s.temp : NULL, 0 };
-        if (s.k == OM_OWNED) v.temp = &x->as.get_field_.struct_expr;
+        if (s.k == OM_OWNED) {
+            v.temp = &x->as.get_field_.struct_expr;
+            if (fi < 31 && (osig_struct_owned_fields(os->e, &se->type) & (1u << fi))) v.field = fi + 1;
+        }
         if (own_field) v.field = fi + 1;
         return finish(os, slot, v, ctx);
     }
@@ -1593,12 +1672,14 @@ static OVal walk(Os *os, Expr **slot, SCtx ctx) {
     }
     case EX_MAKE_STRUCT: {
         bool tr = tracked(os, &x->type);
-        for (uint32_t i = 0; i < x->as.make_struct_.n_fields; i++) {
-            Expr **fs = &x->as.make_struct_.field_values[i];
-            if (!*fs) continue;
-            bool keep = tracked(os, &(*fs)->type) || (*fs)->type.kind == TY_FN;
-            (void)walk(os, fs, keep ? (tr ? SX_STORE : SX_GIVE) : SX_USE);
-        }
+        for (int late = 0; late < 2; late++)
+            for (uint32_t i = 0; i < x->as.make_struct_.n_fields; i++) {
+                Expr **fs = &x->as.make_struct_.field_values[i];
+                if (!*fs) continue;
+                bool keep = tracked(os, &(*fs)->type) || (*fs)->type.kind == TY_FN;
+                if ((keep && place_root(*fs) != NULL) != (late == 1)) continue;
+                (void)walk(os, fs, keep ? (tr ? SX_STORE : SX_GIVE) : SX_USE);
+            }
         return tr ? finish(os, slot, OV_OWNED, ctx) : OV_NONE;
     }
     case EX_CLOSURE: {
@@ -1791,6 +1872,7 @@ static void analyze_fn(Os *os, OsFn *f, bool apply) {
     }
     /* (FnDef.return_type can be a bare kind; the body's type is whole) */
     bool tr_ret = tracked(os, &fd->return_type) || tracked(os, &fd->body->type);
+    f->tr_ret = tr_ret;
     OVal bv = walk(os, &fd->body, tr_ret ? SX_RET : SX_DISCARD);
     if (!tr_ret && bv.k == OM_OWNED && tracked(os, &fd->body->type)) {
         OTemp t = temp_open(os, &fd->body);
@@ -1898,6 +1980,7 @@ void elab_ownsig_program(Elab *e, Expr **items, uint32_t n_items) {
     g_trace = getenv("TUR_OSIG_TRACE") != NULL;
     g_n_fns = 0;
     g_unk_sets = g_unk_reads = false;
+    g_final = false;
     memset(&g_groot, 0, sizeof g_groot);
     for (uint32_t i = 0; i < n_items; i++) scan_visit(items[i], NULL);
     Os os;
@@ -1919,6 +2002,7 @@ void elab_ownsig_program(Elab *e, Expr **items, uint32_t n_items) {
         rounds++;
     } while (g_changed && rounds < 40);
     uint32_t n_opaque = 0;
+    g_final = true;
     for (uint32_t i = 0; i < g_n_fns; i++) {
         OsFn *f = g_fns[i];
         Binding *fb = f->fd->binding;
@@ -1942,13 +2026,20 @@ void elab_ownsig_program(Elab *e, Expr **items, uint32_t n_items) {
             }
         }
         analyze_fn(&os, f, true);
-        if (g_trace && fb && fb->name && !fb->is_from_stdlib)
+        if (g_trace && fb && fb->name && (!fb->is_from_stdlib || getenv("TUR_OSIG_TRACE")[0] == '2'))
             fprintf(stderr, "osig: %-28s ret=%u params=%x consumed=%x rk=%d rtr=%d bk=%d btr=%d\n", fb->name->name,
                     f->ret, f->ret_params, f->consumed, (int)f->fd->return_type.kind,
                     (int)tracked(&os, &f->fd->return_type), (int)f->fd->body->type.kind,
                     (int)tracked(&os, &f->fd->body->type));
     }
     analyze_top(&os, items, n_items, true);
+    if (g_trace)
+        for (uint32_t i = 0; i < g_n_fns; i++) {
+            OsFn *f = g_fns[i];
+            if (!f->opaque && f->ret == R_BOT && f->fd->binding && f->fd->binding->name &&
+                f->fd->body->kind != EX_INLINE_C && tracked(&os, &f->fd->return_type))
+                fprintf(stderr, "osig: bot-ret %s\n", f->fd->binding->name->name);
+        }
     if (g_trace)
         fprintf(stderr, "osig: fns=%u rounds=%u opaque=%u drops=%u temps=%u refused=%u "
                         "unfreed: captured=%u no-glue=%u given=%u\n",
