@@ -158,7 +158,7 @@ collection holds for its whole walk: the old owner never walks the graph
 again, and the worker's own collections collect cycles in it. It costs one
 walk of the graph. Fixture `rc-adopted-graph-changed-while-owner-collects`;
 the history is in
-[gc-owner-walks-rc-graph-moved-to-another-thread](../archive/gc-owner-walks-rc-graph-moved-to-another-thread.md).
+[gc-owner-walks-rc-graph-moved-to-another-thread](https://github.com/turmeric-lang/turmeric/blob/main/docs/archive/gc-owner-walks-rc-graph-moved-to-another-thread.md).
 
 Deliberately, the automatic trigger sits at allocation sites and **never** on
 the refcount-decrement path: collecting out of `rc_strong_decrement` reenters
