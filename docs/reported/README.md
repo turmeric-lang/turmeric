@@ -34,6 +34,12 @@ sentence above does not cover them. If you touch this file, check
 `ls docs/reported/` against it -- an index that silently omits a quarter of the
 directory is worse for triage than no index.
 
+## Found measuring for the per-thread cycle collector plan (filed 2026-12-17)
+
+| Report | Severity | One line |
+| --- | --- | --- |
+| [send-check-ignores-rc-inside-a-struct-or-global](send-check-ignores-rc-inside-a-struct-or-global.md) | medium (wrong counts and heap corruption, no diagnostic) | `type_is_send` reads only a type's top-level kind and only closure captures are checked, so an `rc` in a struct field passes `thread-spawn` / `async`, and a global `rc` is cloned freely from a spawned thread: a count of 1 read back as 5, 6 or 12, and a glibc abort in 2 runs of 6. Fix is PC0 of [per-thread-cycle-collector-plan](../upcoming/per-thread-cycle-collector-plan.md) |
+
 ## Found adding Manifold to the arcade module (filed 2026-12-15)
 
 | Report | Severity | One line |
