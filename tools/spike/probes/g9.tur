@@ -1,0 +1,11 @@
+;; expect: clean
+;; alias of field A stays usable after field B moved out; then struct ends
+(defstruct H [xs : (Vec int) tag : (Vec int)])
+(defn main [] : int
+  (let [rows : (Vec (Vec int)) (vec-new)
+        o (H (vec-of 1 2) (vec-of 3))
+        u (.xs o)
+        t (.tag o)]
+    (vec-push! rows t)
+    (println (vec-len u))
+    0))

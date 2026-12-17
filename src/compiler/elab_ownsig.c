@@ -54,6 +54,8 @@ enum { ROLE_NONE = 0, ROLE_OWNER, ROLE_VIEW, ROLE_BOT };
 enum { MV_NO = 0, MV_YES = 2 };
 
 typedef enum { OM_NONE = 0, OM_BOT, OM_OWNED, OM_VIEW } OMode;
+#define FLD_PAYLOAD 32u
+#define FLD_MIXED   UINT32_MAX
 typedef enum { SX_USE = 0, SX_ARG, SX_STORE, SX_RET, SX_DISCARD, SX_GIVE } SCtx;
 
 typedef struct {
@@ -61,7 +63,8 @@ typedef struct {
     Binding *root;   /* VIEW: the owner or parameter viewed; NULL = nobody here */
     bool     whole;  /* VIEW: of the whole of root (an alias), not a part */
     Expr   **temp;   /* VIEW of an OWNED temporary not bound yet: its slot */
-    uint32_t field;  /* VIEW of exactly field (field - 1) of a struct root */
+    uint32_t field;  /* VIEW of exactly field (field - 1) of a struct root; FLD_PAYLOAD:
+                      * of the one payload of the constructor its root matched */
     bool     deep;   /* VIEW that reaches into a container's elements: stale once
                       * the container discards any */
     bool     nul;    /* BOT: the null of a tracked type, not a path that never
@@ -85,6 +88,8 @@ typedef struct OsFn {
     bool     g_disc;      /* may discard elements of a global container */
     bool     ret_deep;    /* its value, a view of a parameter, reaches into elements */
     bool     ret_null;    /* its value can be the null of its type */
+    uint32_t ret_field;   /* its value is exactly this part (OVal.field) of the one
+                           * parameter it views; 0 not known yet, FLD_MIXED no */
     uint8_t  ret;
     uint32_t ret_params;
     uint32_t consumed;
@@ -105,6 +110,8 @@ typedef struct {
     bool     g_sets, g_reads, calls_param, ret_g, performs;
     uint32_t inval;
     bool     inval_cap, g_disc, ret_deep, ret_null;
+    uint32_t ret_fld;     /* the part every value noted so far is (0 before any) */
+    bool     ret_any;
     uint32_t g_touch;      /* calls so far that may read or assign a global */
     int      gen_parent;
     const Expr *tails[64]; uint32_t n_tails;   /* this function's self calls in tail position */
@@ -637,7 +644,13 @@ static void place_drops(Os *os, Expr **slot, Binding **bs, uint32_t n) {
 
 static OVal walk(Os *os, Expr **slot, SCtx ctx);
 
-static void ret_note(Os *os, uint8_t k, uint32_t params) {
+static void ret_note_f(Os *os, uint8_t k, uint32_t params, uint32_t fld);
+static void ret_note(Os *os, uint8_t k, uint32_t params) { ret_note_f(os, k, params, 0); }
+static void ret_note_f(Os *os, uint8_t k, uint32_t params, uint32_t fld) {
+    if (k != R_VIEW || !fld) fld = FLD_MIXED;
+    if (!os->ret_any) os->ret_fld = fld;
+    else if (os->ret_fld != fld) os->ret_fld = FLD_MIXED;
+    os->ret_any = true;
     if (os->ret == R_BOT) { os->ret = k; os->ret_params = params; return; }
     if (os->ret == R_MIXED) { os->ret_params |= params; return; }
     bool a_own = os->ret == R_OWNED, b_own = k == R_OWNED;
@@ -726,9 +739,9 @@ static OVal finish(Os *os, Expr **slot, OVal v, SCtx ctx) {
         return OV_OWNED;
     }
     if (v.field && r && r->osig_role == ROLE_OWNER && !r->osig_captured && v.field <= 31) {
-        /* one field of a struct owner: it moves, the rest stays */
+        /* one field of a struct owner: it moves, the rest stays (views of
+         * it go stale by the mask: view_check) */
         r->osig_fmoved |= 1u << (v.field - 1);
-        r->osig_gen = ++g_gen_ctr;
         if (ctx == SX_RET) ret_note(os, R_OWNED, 0);
         return OV_OWNED;
     }
@@ -749,7 +762,7 @@ static OVal finish(Os *os, Expr **slot, OVal v, SCtx ctx) {
         uint32_t bit = 1u << (r->osig_param_idx - 1);
         if (ctx == SX_RET) {
             os->ret_deep |= v.deep;
-            ret_note(os, v.whole ? R_PARAM : R_VIEW, bit);
+            ret_note_f(os, v.whole ? R_PARAM : R_VIEW, bit, (!v.whole && !v.temp) ? v.field : 0);
             return v;
         }
         /* the function takes the parameter over: its summary says so (a
@@ -842,6 +855,11 @@ static void view_check(Os *os, const Binding *b, Span sp, const Type *ty) {
                    ? "a view of a global is used after a global may have been assigned"
                    : "a view is used after its owner was assigned or a part of it was moved",
                r == &g_groot ? NULL : r, ty);
+    else if (r->osig_role == ROLE_OWNER &&
+             ((b->osig_vfield >= 1 && b->osig_vfield <= 31)
+                  ? (r->osig_fmoved & (1u << (b->osig_vfield - 1)))   /* its own field went */
+                  : (r->osig_fmoved & ~b->osig_vfm)))                 /* some field went since */
+        refuse(os, sp, "a view is used after a part of its owner was moved out", r, ty);
     else if (b->osig_deep && b->osig_vpgen != r->osig_pgen)
         refuse(os, sp, "a view of a part is used after its container was changed", r, ty);
 }
@@ -880,7 +898,7 @@ static OVal walk_var(Os *os, Expr **slot, SCtx ctx) {
         Binding *r = b->osig_root;
         view_check(os, b, x->span, &x->type);
         if (b->osig_param_idx) { v.root = b; v.whole = true; }
-        else { v.root = r; v.whole = b->osig_whole; v.deep = b->osig_deep; }
+        else { v.root = r; v.whole = b->osig_whole; v.deep = b->osig_deep; v.field = r ? b->osig_vfield : 0; }
     } else if (b->is_global) {
         os->g_reads = true;
         v.root = &g_groot;
@@ -899,12 +917,32 @@ static bool dyn_dict(const Expr *c) {
 
 /* The summary of a direct callee.  False: an indirect call (a function
  * value), which has the one signature a function type has. */
+/* A sum with no box of its own in which exactly one constructor carries
+ * anything, and carries one thing (`(Option (Vec int))`). */
+static bool option_like(Os *os, const Type *t) {
+    if (!t || t->kind == TY_TYVAR || !osig_type_unboxed_sum(os->e, t)) return false;
+    AdtDef *d = NULL;
+    Type args[16];
+    uint8_t n = 0;
+    if (t->kind == TY_ADT) d = t->as.adt_.def;
+    else if (!type_extract_adt_app(t, &d, args, &n)) return false;
+    if (!d) return false;
+    uint32_t with = 0;
+    for (uint32_t c = 0; c < d->n_ctors; c++) {
+        if (!d->ctors[c] || d->ctors[c]->n_fields == 0) continue;
+        if (d->ctors[c]->n_fields != 1) return false;
+        with++;
+    }
+    return with == 1;
+}
 static bool g_cs_null;   /* callee_summary: the callee's value can be a null */
+static uint32_t g_cs_field;   /* ... and is exactly this part of the parameter it views */
 static bool callee_summary(Os *os, const Expr *c, uint32_t *consumed, uint8_t *ret,
                            uint32_t *ret_params, bool *opaque) {
     const Binding *fb = c->as.call_.fn_binding;
     *consumed = 0; *ret = R_VIEW; *ret_params = 0; *opaque = false;
     g_cs_null = false;
+    g_cs_field = 0;
     if (dyn_dict(c)) { *opaque = true; return true; }   /* a method: nothing is known */
     if (c->as.call_.fn_expr || !fb || !fb->is_global || fb->closure_fn_binding) return false;
     const char *nm = fn_name(fb);
@@ -925,6 +963,7 @@ static bool callee_summary(Os *os, const Expr *c, uint32_t *consumed, uint8_t *r
         }
         *consumed |= f->consumed;
         g_cs_null = f->ret_null;
+        g_cs_field = (f->ret == R_VIEW && f->ret_field != FLD_MIXED) ? f->ret_field : 0;
         *ret = f->ret;
         *ret_params = f->ret_params;
         return true;
@@ -1134,6 +1173,9 @@ static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
     bool opaque;
     bool known = callee_summary(os, c, &consumed, &ret, &ret_params, &opaque);
     bool c_null = g_cs_null;
+    uint32_t c_field = g_cs_field;
+    bool viewed_whole = false;
+    const Type *viewed_ty = NULL;
     bool c_sets, c_reads, res_g, c_perf, c_disc;
     call_effects(os, c, &c_sets, &c_reads, &res_g, &c_perf, &c_disc);
     if (c_disc) os->g_disc = true;
@@ -1228,7 +1270,10 @@ static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
             /* the value views a fresh argument: whoever reads the value
              * binds the argument (it has to outlive the call) */
             have_viewed = true;
+            viewed_whole = v.k == OM_OWNED;
+            viewed_ty = &(*as)->type;
             viewed.k = OM_VIEW; viewed.root = NULL; viewed.whole = false; viewed.deep = false;
+            viewed.field = 0;
             viewed.temp = v.k == OM_OWNED ? as : v.temp;
             continue;
         }
@@ -1242,7 +1287,12 @@ static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
             temps[n_temps++] = t;
             v.root = t.b; v.temp = NULL;
         }
-        if (is_viewed) { have_viewed = true; viewed = v; }
+        if (is_viewed) {
+            have_viewed = true;
+            viewed = v;
+            viewed_whole = v.k == OM_VIEW && v.whole && v.root && !v.temp;
+            viewed_ty = &(*as)->type;
+        }
     }
     fly_check(os, fly, n_fly);
     /* the callee runs once every argument is computed: what it discards is
@@ -1262,6 +1312,19 @@ static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
             r.k = OM_VIEW;
             r.whole = false;
             r.deep = res_deep;
+            r.field = 0;
+            /* a getter: the value is exactly one part of the argument, so it
+             * can move out of an argument that ends here */
+            if (viewed_whole && viewed_ty && c_field && c_field <= 31 && !borrowy(viewed_ty) &&
+                (osig_struct_owned_fields(os->e, viewed_ty) & (1u << (c_field - 1)))) {
+                r.field = c_field;
+                r.deep = false;
+            } else if (viewed_whole && viewed_ty && c_field == FLD_PAYLOAD && !viewed.temp &&
+                       option_like(os, viewed_ty)) {
+                /* the one payload of a sum with no box of its own is all of it */
+                r.whole = true;
+                r.deep = false;
+            }
         } else r.k = OM_VIEW;
     }
     /* every container owns its elements: an operation that discards some
@@ -1300,6 +1363,8 @@ static void bind_role(Os *os, Binding *b, OVal v) {
         b->osig_role = ROLE_VIEW;
         b->osig_root = v.k == OM_VIEW ? v.root : NULL;
         b->osig_whole = v.k == OM_VIEW && v.whole;
+        b->osig_vfield = (v.k == OM_VIEW && !v.whole && !v.temp && v.root) ? v.field : 0;
+        b->osig_vfm = b->osig_root ? b->osig_root->osig_fmoved : 0;
         b->osig_vgen = b->osig_root ? b->osig_root->osig_gen : 0;
         b->osig_vpgen = b->osig_root ? b->osig_root->osig_pgen : 0;
         b->osig_deep = v.k == OM_VIEW && v.deep;
@@ -1347,7 +1412,6 @@ static OVal scope_value(Os *os, uint32_t from, OVal bv, Span sp, const Type *ty)
         bv.root->osig_moved == MV_NO && !(bv.root->osig_fmoved & (1u << (bv.field - 1)))) {
         /* one field of a struct that ends here: it moves out as the value */
         bv.root->osig_fmoved |= 1u << (bv.field - 1);
-        bv.root->osig_gen = ++g_gen_ctr;
         return OV_OWNED;
     }
     refuse(os, sp, "the value of a scope views a local that ends with it", bv.root, ty);
@@ -1464,6 +1528,7 @@ static OVal join_val(Os *os, OVal a, OVal b, bool a_dead, bool b_dead, Span sp, 
         }
         a.whole = a.whole && b.whole;
         a.deep = a.deep || b.deep;
+        if (a.field != b.field) a.field = 0;
         return a;
     }
     refuse(os, sp, "a value is owned on one path and borrowed on another", NULL, ty);
@@ -1511,6 +1576,9 @@ static OVal match_arms(Os *os, Expr *x, OVal sv, bool take, bool boxed, SCtx ctx
             OVal pv = { OM_VIEW, sv.k == OM_VIEW ? sv.root : NULL, false, NULL, 0,
                         sv.k == OM_VIEW && sv.deep, false };
             if (takes && tracked(os, &pb->type) && !borrowy(&pb->type)) { pv = OV_OWNED; took = true; }
+            else if (sv.k == OM_VIEW && sv.whole && sv.root && !sv.temp && arm->pattern.ctor &&
+                     arm->pattern.ctor->n_fields == 1 && tracked(os, &pb->type) && !borrowy(&pb->type))
+                pv.field = FLD_PAYLOAD;   /* the constructor's one payload */
             bind_role(os, pb, pv);
         }
         if (arm->pattern.var_binding) {
@@ -1557,6 +1625,8 @@ static bool match_needs_take(Os *os, Expr *x, OVal sv, SCtx ctx) {
     uint32_t *st = snap(os);
     bool dry0 = os->dry, dead0 = os->dead, op0 = os->cur ? os->cur->opaque : false, ch0 = g_changed;
     uint32_t ref0 = os->refusals, rp0 = os->ret_params, cons0 = os->consumed;
+    uint32_t fld0 = os->ret_fld;
+    bool any0 = os->ret_any, null0 = os->ret_null;
     uint8_t ret0 = os->ret;
     os->dry = true;
     os->refusals = 0;
@@ -1564,6 +1634,7 @@ static bool match_needs_take(Os *os, Expr *x, OVal sv, SCtx ctx) {
     bool need = os->refusals != 0;
     os->dry = dry0; os->dead = dead0; os->refusals = ref0;
     os->ret = ret0; os->ret_params = rp0; os->consumed = cons0;
+    os->ret_fld = fld0; os->ret_any = any0; os->ret_null = null0;
     if (os->cur) os->cur->opaque = op0;
     g_changed = ch0;
     os->n_live = n;
@@ -2013,6 +2084,12 @@ static OVal walk(Os *os, Expr **slot, SCtx ctx) {
     case EX_INLINE_C:
     case EX_NIL_LIT: case EX_BOOL_LIT: case EX_INT_LIT: case EX_FLOAT_LIT: case EX_CSTR_LIT:
         return OV_NONE;
+    case EX_DEFAULT_OF: {
+        /* the zero value of a type: for a tracked one, its null */
+        if (!tracked(os, &x->type)) return OV_NONE;
+        OVal bot = { OM_BOT, NULL, false, NULL, 0, false, true };
+        return finish(os, slot, bot, ctx);
+    }
     default:
     generic: {
         /* Any other form: its operands are read; a tracked value it yields
@@ -2116,6 +2193,8 @@ static void analyze_fn(Os *os, OsFn *f, bool apply) {
     os->inval = 0;
     os->inval_cap = os->g_disc = os->ret_deep = false;
     os->ret_null = false;
+    os->ret_fld = 0;
+    os->ret_any = false;
     os->g_touch = 0;
     os->refusals = 0;
     os->n_live = 0;
@@ -2130,7 +2209,7 @@ static void analyze_fn(Os *os, OsFn *f, bool apply) {
             if (!c) continue;
             c->osig_role = ROLE_NONE; c->osig_root = NULL; c->osig_param_idx = 0;
             if (c->type.kind != TY_FN && tracked(os, &c->type)) {
-                c->osig_role = ROLE_VIEW;
+                c->osig_role = ROLE_VIEW; c->osig_vfield = 0;
                 c->osig_root = &g_caproot;
                 c->osig_whole = true;
                 c->osig_vgen = g_caproot.osig_gen;
@@ -2156,7 +2235,7 @@ static void analyze_fn(Os *os, OsFn *f, bool apply) {
             p->osig_role = ROLE_OWNER;
             live_push(os, p);
         } else {
-            p->osig_role = ROLE_VIEW;
+            p->osig_role = ROLE_VIEW; p->osig_vfield = 0;
             p->osig_param_idx = i + 1;
         }
     }
@@ -2196,6 +2275,16 @@ static void analyze_fn(Os *os, OsFn *f, bool apply) {
         g_changed = true;
     }
     if (tr_ret && os->ret_null && !f->ret_null) { f->ret_null = true; g_changed = true; }
+    {
+        /* (one way: not known -> a part -> mixed) */
+        uint32_t rf = (tr_ret && os->ret == R_VIEW && os->ret_any && os->ret_params &&
+                       !(os->ret_params & (os->ret_params - 1))) ? os->ret_fld : FLD_MIXED;
+        if (!os->ret_any && os->ret == R_BOT) rf = f->ret_field;   /* nothing seen yet */
+        if (rf != f->ret_field) {
+            f->ret_field = f->ret_field == 0 ? rf : FLD_MIXED;
+            g_changed = true;
+        }
+    }
     uint8_t ret = tr_ret ? os->ret : R_BOT;
     uint32_t rp = tr_ret ? os->ret_params : 0;
     uint32_t cons = keeps ? 0 : os->consumed;
@@ -2333,8 +2422,8 @@ void elab_ownsig_program(Elab *e, Expr **items, uint32_t n_items) {
         }
         analyze_fn(&os, f, true);
         if (g_trace && fb && fb->name && (!fb->is_from_stdlib || getenv("TUR_OSIG_TRACE")[0] == '2'))
-            fprintf(stderr, "osig: %-28s ret=%u params=%x consumed=%x inval=%x%s%s%s%s%s%s%s%s\n",
-                    fb->name->name, f->ret, f->ret_params, f->consumed, f->inval,
+            fprintf(stderr, "osig: %-28s ret=%u params=%x consumed=%x inval=%x part=%d%s%s%s%s%s%s%s%s\n",
+                    fb->name->name, f->ret, f->ret_params, f->consumed, f->inval, (int)f->ret_field,
                     f->g_sets ? " g-sets" : "", f->g_reads ? " g-reads" : "", f->g_disc ? " g-disc" : "",
                     f->calls_param ? " calls-param" : "", f->ret_g ? " ret-g" : "",
                     f->performs ? " performs" : "", f->inval_cap ? " inval-cap" : "",

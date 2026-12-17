@@ -1254,6 +1254,8 @@ struct Binding {
     uint8_t             osig_role;       /* OSIG_ROLE_* */
     struct Binding     *osig_root;       /* a view's owner, or NULL */
     bool                osig_whole;      /* a view of the whole of osig_root */
+    uint32_t            osig_vfield;     /* a view of exactly this part of osig_root (OVal.field) */
+    uint32_t            osig_vfm;        /* a view: its owner's osig_fmoved when bound */
     uint8_t             osig_moved;      /* OSIG_MV_* */
     uint32_t            osig_fmoved;     /* fields of a struct owner moved out */
     bool                osig_shell;      /* free only the node (payload taken) */

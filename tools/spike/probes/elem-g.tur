@@ -1,0 +1,12 @@
+;; expect: clean
+(defstruct Row [n : int items : (Vec int)])
+(defn rows [k : int] : int
+  (let [v  (vec-new)]
+    (vec-push! v (Row 1 (vec-of 1 2 3)))
+    (vec-push! v (Row 2 (vec-of 4 5)))
+    (let [g (vec-get v 1)
+          n (vec-len (. g items))]
+      (vec-set! v 1 (Row 9 (vec-new)))
+      (let [h (vec-pop! v)]
+        (+ n (vec-len (. h items)))))))
+(println (rows 1))

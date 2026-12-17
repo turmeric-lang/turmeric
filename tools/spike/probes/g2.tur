@@ -1,0 +1,11 @@
+;; expect: clean
+;; getter result moved out, the other field still read, everything freed
+(defstruct H [xs : (Vec int) tag : (Vec int)])
+(defn tag-of [^borrow h : H] : (Vec int) (.tag h))
+(defn main [] : int
+  (let [rows : (Vec (Vec int)) (vec-new)
+        o (H (vec-of 1 2) (vec-of 3 4 5))]
+    (vec-push! rows (tag-of o))
+    (println (vec-len (.xs o)))
+    (println (vec-len (vec-get rows 0)))
+    0))

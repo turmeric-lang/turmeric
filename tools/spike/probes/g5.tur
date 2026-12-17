@@ -1,0 +1,8 @@
+;; expect: clean
+;; legal: unwrap as the value of the scope, used by the caller, freed once
+(defn maybe [n : int] : (Option (Vec int)) (if (< n 0) (None) (Some (vec-of n n n))))
+(defn take [n : int] : (Vec int) (let [o (maybe n)] (unwrap o)))
+(defn main [] : int
+  (let [a (take 4) b (take -1)]
+    (println (vec-len a))
+    0))

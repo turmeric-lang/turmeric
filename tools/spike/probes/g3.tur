@@ -1,0 +1,10 @@
+;; expect: refused
+;; unwrap moves the option; the option read again
+(defn maybe [n : int] : (Option (Vec int)) (if (< n 0) (None) (Some (vec-of n n))))
+(defn main [] : int
+  (let [rows : (Vec (Vec int)) (vec-new)
+        o (maybe 3)
+        v (unwrap o)]
+    (vec-push! rows v)
+    (println (if (some? o) 1 0))
+    0))

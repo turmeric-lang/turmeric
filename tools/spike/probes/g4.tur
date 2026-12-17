@@ -1,0 +1,10 @@
+;; expect: refused
+;; unwrap twice into a container
+(defn maybe [n : int] : (Option (Vec int)) (if (< n 0) (None) (Some (vec-of n n))))
+(defn main [] : int
+  (let [rows : (Vec (Vec int)) (vec-new)
+        o (maybe 3)]
+    (vec-push! rows (unwrap o))
+    (vec-push! rows (unwrap o))
+    (println (vec-len rows))
+    0))

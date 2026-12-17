@@ -1,0 +1,10 @@
+;; expect: refused
+(defstruct Row [n : int items : (Vec int)])
+(defn rows [k : int] : int
+  (let [v  (vec-new)]
+    (vec-push! v (Row 1 (vec-of 1 2 3)))
+    (vec-push! v (Row 2 (vec-of 4 5)))
+    (let [g (vec-get v 1)]
+      (vec-set! v 1 (Row 9 (vec-new)))
+      (vec-len (. g items)))))
+(println (rows 1))
