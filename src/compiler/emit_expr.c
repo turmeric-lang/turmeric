@@ -10125,7 +10125,13 @@ void emit_frame_push_defer(EmitCtx *ctx, Buf *body, const char *frame_var,
             if (j > 0) buf_puts(body, ", ");
             char *cn = name_for_binding(ctx, captures[j]);
             char *field = defer_env_field_name(captures, n_captures, j);
-            buf_printf(body, ".%s = %s", field, cn);
+            /* defer-captures-pass-by-pointer-param: a by-value aggregate
+             * parameter arrives as `const T *`, and the env field holds the
+             * value -- copy it, as registering a defer copies an aggregate. */
+            bool pbp = false;
+            for (uint32_t pi = 0; pi < ctx->n_pbp_params && !pbp; pi++)
+                pbp = ctx->pbp_param_ptrs[pi] == captures[j];
+            buf_printf(body, pbp ? ".%s = *%s" : ".%s = %s", field, cn);
             free(field);
             free(cn);
         }
