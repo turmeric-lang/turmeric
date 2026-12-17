@@ -24,7 +24,8 @@
 # Why this does NOT use LeakSanitizer, which is the obvious tool for the job:
 #
 # LSan reports memory unreachable from roots. Every rc block is held in the
-# `gc_all_blocks` registry, a global -- so an uncollected cycle is *reachable*
+# registry (a per-thread record held in the global `gc_slots` table) -- so an
+# uncollected cycle is *reachable*
 # by construction and LSan calls it live. Measured: the collector-off run of
 # gc-collects-strong-cycle retains ~1 MB of cycles and LSan reports zero leaks.
 #

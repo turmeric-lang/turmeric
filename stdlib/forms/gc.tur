@@ -8,6 +8,10 @@
 ;;; at allocation checkpoints (`gc-auto!`). Breaking cycles with `weak<T>` is
 ;;; the other option, and the only one with the collector disabled.
 ;;;
+;;; Each thread has its own collector: `gc!` collects the calling thread's
+;;; cycles (an `rc<T>` never crosses threads, so neither does a cycle), the
+;;; mode switches apply to every thread, and the counters sum every thread.
+;;;
 ;;; The compiler lowers all of these to calls into the runtime, so each is
 ;;; available in every program. Interpreted (`tur --interpret`, the REPL, the
 ;;; playground) the knobs do nothing and the counters read as 0 -- and a counter
@@ -19,7 +23,7 @@
 ;;; gc-enable! -- turn the collector on, in manual mode.
 ;;;
 ;;; Collection then runs only when the program calls `gc!`. Enabling does not
-;;; start automatic collection -- that is `gc-auto!`.
+;;; start automatic collection -- that is `gc-auto!`. Applies to every thread.
 ;;;
 ;;; Returns:
 ;;;   Nothing (`nil`).
@@ -34,6 +38,7 @@
 ;;;
 ;;; Back to the default: `gc!` returns immediately and cycles accumulate. The
 ;;; reference counts themselves keep working; only cycle collection stops.
+;;; Applies to every thread.
 ;;;
 ;;; Returns:
 ;;;   Nothing (`nil`).
@@ -50,7 +55,8 @@
 ;;; candidate cycle roots fills, or after a fixed number of allocations, with no
 ;;; `gc!` anywhere. The check sits at allocation sites and never on the
 ;;; reference-count decrement path. Opt-in only: no program gets this unless it
-;;; calls `gc-auto!`.
+;;; calls `gc-auto!`. One call turns it on for every thread; each thread then
+;;; collects its own cycles at its own allocations.
 ;;;
 ;;; Returns:
 ;;;   Nothing (`nil`).
@@ -60,10 +66,12 @@
 ;;;   (>= (gc-live-blocks) 0)  ; => true
 ;;@builtin (gc-auto! [] : nil)
 
-;;; gc! -- run one collection now.
+;;; gc! -- run one collection now, of the calling thread's cycles.
 ;;;
 ;;; Reclaims strong `rc<T>` cycles (trial deletion over the candidate roots)
-;;; and blocks that only a `weak<T>` still keeps alive. It does nothing while
+;;; and blocks that only a `weak<T>` still keeps alive -- those the calling
+;;; thread allocated. A cycle built on another thread is that thread's to
+;;; collect. It does nothing while
 ;;; the collector is disabled, so call `gc-enable!` first. A cycle routed
 ;;; through an opaque handle the collector cannot walk is not reclaimed. Set
 ;;; `TUR_GC_TRACE=1` in the environment to print one line per collection to
@@ -80,8 +88,9 @@
 
 ;;; gc-collections -- how many collections have run.
 ;;;
-;;; Counts every collection since the program started, whether started by `gc!`
-;;; or automatically.
+;;; Counts every collection since the program started, on every thread
+;;; (threads that have exited included), whether started by `gc!` or
+;;; automatically.
 ;;;
 ;;; Returns:
 ;;;   The count, an `int`.
@@ -94,8 +103,9 @@
 
 ;;; gc-objects-freed -- how many blocks the collector has reclaimed.
 ;;;
-;;; Counts reference-count blocks freed by collection. Blocks freed because
-;;; their last owner went away do not count -- those never needed the collector.
+;;; Counts reference-count blocks freed by collection, on every thread. Blocks
+;;; freed because their last owner went away do not count -- those never needed
+;;; the collector.
 ;;;
 ;;; Returns:
 ;;;   The count, an `int`.
@@ -106,9 +116,9 @@
 
 ;;; gc-live-blocks -- how many reference-count blocks are alive right now.
 ;;;
-;;; An instantaneous count of the `rc<T>` blocks currently allocated. It sits
-;;; near zero right after a collection, so on its own it says little; compare
-;;; it with `gc-candidate-high-water`.
+;;; An instantaneous count of the `rc<T>` blocks currently allocated, by every
+;;; thread. It sits near zero right after a collection, so on its own it says
+;;; little; compare it with `gc-candidate-high-water`.
 ;;;
 ;;; Returns:
 ;;;   The count, an `int`.
@@ -119,9 +129,10 @@
 
 ;;; gc-candidate-high-water -- the peak size of the candidate-root buffer.
 ;;;
-;;; The number to watch to learn whether the collector keeps up. A value that
-;;; stays at the suspect threshold (128) means each collection empties the
-;;; buffer before it overflows; one that keeps climbing means it does not.
+;;; The largest any one thread's buffer has reached. The number to watch to
+;;; learn whether the collector keeps up. A value that stays at the suspect
+;;; threshold (128) means each collection empties the buffer before it
+;;; overflows; one that keeps climbing means it does not.
 ;;;
 ;;; Returns:
 ;;;   The peak occupancy, an `int`.

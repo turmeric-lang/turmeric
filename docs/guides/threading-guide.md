@@ -1037,6 +1037,25 @@ threadpool, future, taskgroup, session, httpd or scheduler_mt module):
 Give each thread its own with `^thread-local`, share one through an `Arc`, or
 keep the value in a local and pass it on, where the capture check sees it.
 
+### `rc<T>` in a threaded program
+
+Each thread can allocate and drop its own `rc` values freely: every thread
+keeps its own block registry, so threads that never share an `rc` share no
+lock either (four such threads run as fast as one). The cycle collector is per
+thread too:
+
+- `(gc-auto!)` in `main` turns collection on for every thread; each thread then
+  collects its own cycles at its own allocation checkpoints.
+- `(gc!)` on a worker collects that worker's cycles, and `(gc!)` on `main`
+  collects `main`'s. A cycle never spans two threads, because an `rc` never
+  does.
+- `(gc-live-blocks)`, `(gc-collections)` and `(gc-objects-freed)` count every
+  thread.
+
+A worker that exits while blocks it allocated are still alive leaves them
+correct and freeable from any thread, but no longer collectable as cycles. See
+the gc guide's "Threads: one collector per thread".
+
 ## Common Patterns
 
 ### Producer-Consumer

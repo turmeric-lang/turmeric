@@ -9,9 +9,10 @@
 ; peak registry size, which must equal the number actually live.
 (defn note-peak [] : int
   ```c
-  extern uint32_t gc_all_blocks_count;
+  extern uint32_t gc_thread_live_blocks(void);  /* this thread's registry */
   static uint32_t peak = 0;
-  if (gc_all_blocks_count > peak) peak = gc_all_blocks_count;
+  uint32_t live = gc_thread_live_blocks();
+  if (live > peak) peak = live;
   return (int64_t)peak;
   ```)
 

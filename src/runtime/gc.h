@@ -43,17 +43,51 @@ typedef enum {
  * gets swept, which a candidate-count trigger alone would miss entirely. */
 #define GC_AUTO_ALLOC_INTERVAL 4096
 
-/* Suspect roots buffer - global for v1 (per-thread in future).
- * CG0: heap-allocated and grown on demand (was a fixed 4096-entry array whose
- * overflow silently dropped blocks -- see
- * docs/archive/history/gc-strong-cycles-not-collected.md). */
-extern RcControlBlock **gc_suspect_roots;
-extern uint32_t gc_suspect_count;
-extern uint32_t gc_suspect_capacity;
+/* ------------------------------------------------------------------------- *
+ * per-thread-cycle-collector PC1: one collector per thread.
+ *
+ * rc<T> is not Send, so an rc graph belongs to one thread and no cycle spans
+ * two.  Every thread therefore keeps its OWN registry, candidate buffer and
+ * scratch queues in a GcThread record (gc.c), created on its first rc
+ * allocation, and a collection walks the calling thread's record only: no
+ * stop-the-world, and no other thread's blocks are ever looked at.
+ *
+ * A block names its record by a 16-bit slot in cb->reserved
+ * (RC_RESERVED_GC_SLOT, rc.h), indexing a process-wide table of records.
+ * Every registry edit locks the record the block names -- a lock only its own
+ * thread takes in the ordinary case, so threads that each churn their own rc
+ * values share no cache line (they used to share one spinlock, ~120x slower
+ * at four threads than one).
+ *
+ *   GC_SLOT_NONE    the block is in no registry.
+ *   GC_SLOT_SHARED  the overflow registry, for a thread that could not get a
+ *                   record of its own (table full, or OOM).  It is a registry
+ *                   only: several threads' blocks sit in it, so nothing ever
+ *                   collects it -- a cycle there leaks, it never crashes.
+ *   GC_SLOT_FIRST.. per-thread records.
+ *
+ * The registry globals this replaced (gc_all_blocks, gc_suspect_roots and
+ * their counts) are gone; gc_thread_live_blocks / gc_thread_suspect_count read
+ * the calling thread's figures, and the gc_stat_* accessors sum every thread.
+ * ------------------------------------------------------------------------- */
+#define GC_SLOT_NONE   0u
+#define GC_SLOT_SHARED 1u
+#define GC_SLOT_FIRST  2u
+#define GC_SLOT_MAX    4096u   /* records in the table, slots 0-1 included */
 
-/* GC state */
+/* GC state -- process-wide.  `(gc-auto!)` in main turns collection on for
+ * every thread; each then collects its own record at its own checkpoints.
+ * Read with a relaxed atomic load (gc_mode_now / gc_enabled_now): they change
+ * a handful of times per run, from any thread. */
 extern GcMode gc_mode;
 extern bool gc_enabled;
+
+static inline GcMode gc_mode_now(void) {
+    return (GcMode)__atomic_load_n(&gc_mode, __ATOMIC_RELAXED);
+}
+static inline bool gc_enabled_now(void) {
+    return __atomic_load_n(&gc_enabled, __ATOMIC_RELAXED);
+}
 
 /* Initialize the GC subsystem */
 void gc_init(void);
@@ -75,7 +109,9 @@ void gc_on_strong_decrement(RcControlBlock *cb);
  * turns these candidates into collected garbage. */
 void gc_possible_root(RcControlBlock *cb);
 
-/* Main collection function - runs the Bacon-Rajan algorithm */
+/* Main collection function - runs the Bacon-Rajan algorithm over the CALLING
+ * thread's record.  A cycle built on another thread is that thread's to
+ * collect. */
 void gc_collect(void);
 
 /* Force a full collection cycle */
@@ -104,10 +140,6 @@ void gc_auto(void);
  * All four are plain counts, so `:int` on the Turmeric side is the honest type
  * -- not a stand-in for something structured.
  * ------------------------------------------------------------------------- */
-extern uint64_t gc_collections;         /* collections run */
-extern uint64_t gc_objects_freed;       /* control blocks reclaimed */
-extern uint64_t gc_candidate_high_water;/* peak candidate-buffer occupancy */
-
 /* Accessors, so the emitted intrinsics call a function rather than naming a
  * global -- the globals are `static` in the emitted replica but external in the
  * archive, and a call works for both. */
@@ -115,6 +147,18 @@ uint64_t gc_stat_collections(void);
 uint64_t gc_stat_objects_freed(void);
 uint64_t gc_stat_live_blocks(void);
 uint64_t gc_stat_candidate_high_water(void);
+
+/* per-thread-cycle-collector: the four gc_stat_* figures are PROCESS-wide --
+ * collections and objects freed sum every thread's record (retired records
+ * included), live blocks sums every registry, and the candidate high-water
+ * mark is the largest any one thread reached.  Racy by a few counts while
+ * other threads run, which is what a statistic is.
+ *
+ * These two are the CALLING thread's own figures -- what the old
+ * gc_all_blocks_count / gc_suspect_count globals read when there was one
+ * registry.  Zero on a thread that has never allocated an rc. */
+uint32_t gc_thread_live_blocks(void);
+uint32_t gc_thread_suspect_count(void);
 
 /* CG5: the allocation checkpoint.  Called from gc_register_block, i.e. on every
  * rc block allocation, and collects if GC_AUTO's heuristic says to.

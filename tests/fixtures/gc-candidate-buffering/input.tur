@@ -19,8 +19,8 @@
 
 (defn suspect-count [] : int
   ```c
-  extern uint32_t gc_suspect_count;
-  return (int64_t)gc_suspect_count;
+  extern uint32_t gc_thread_suspect_count(void);  /* this thread's buffer */
+  return (int64_t)gc_thread_suspect_count();
   ```)
 
 (defn build-cycle [] : int

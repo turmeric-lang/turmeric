@@ -100,6 +100,49 @@ walker — cycles that route through them will not be reclaimed.
 There is no background thread and no time-based sweep. Outside `GC_AUTO`, user
 code drives collection.
 
+### Threads: one collector per thread
+
+An `rc<T>` is not `Send`, so an `rc` graph belongs to one thread and no cycle
+spans two. The collector is built on that: every thread keeps its own
+registry, candidate buffer and scratch queues in a record of its own, created
+on its first `rc` allocation, and a collection walks the **calling** thread's
+record only. There is no stop-the-world, and no thread ever looks at another
+thread's blocks.
+
+- `(gc!)` collects the calling thread's cycles. A cycle built on a worker is
+  collected when that worker collects: under `(gc-auto!)` at its own
+  allocation checkpoints, otherwise when it calls `(gc!)` itself.
+- `(gc-auto!)`, `(gc-enable!)` and `(gc-disable!)` are process-wide: one call
+  in `main` turns collection on for every thread, and each thread then counts
+  its own allocations and candidates.
+- The four counters below are process-wide: collections and objects freed sum
+  every thread (including threads that have exited), live blocks sums every
+  registry, and the candidate high-water mark is the largest any one thread
+  reached.
+- A single-threaded program sees no change. Its one record is the old
+  registry.
+
+A block names its owner's record by a 16-bit slot in the control block's
+reserved bytes, so a block freed on a thread that did not allocate it (an `rc`
+smuggled across as a `ptr<void>`) still leaves the right registry. A thread
+that exits with live blocks -- stored in a global, leaked, or handed on --
+leaves its record behind as an orphan, freed with its last block; cycles
+inside an orphan are collected by nobody, which is a leak, never a crash. If
+4,094 threads hold records at once, the next thread registers its blocks in a
+shared overflow registry that nothing collects.
+
+Before this (v0.73 and earlier) the registry was one process-wide array behind
+one spinlock, taken on every `rc` allocate and free with the collector off:
+four threads each churning their own `rc` values ran ~120x slower than one, and
+`(gc-auto!)` with two allocating threads crashed every time. The measurements
+are in `docs/archive/per-thread-cycle-collector-plan.md`.
+
+What the collector still does not make safe is two threads changing ONE
+block's count at once: the counts are plain integers, and keeping an `rc` on
+one thread is the `Send` check's job (see the threading guide). With the
+collector on, a block a worker still uses while its owner collects is the same
+race.
+
 Deliberately, the automatic trigger sits at allocation sites and **never** on
 the refcount-decrement path: collecting out of `rc_strong_decrement` reenters
 the collector while a caller is mid-mutation.
@@ -109,7 +152,7 @@ Runtime knobs surface as three compiler intrinsics wired in
 
 | Form           | Effect                          |
 |----------------|---------------------------------|
-| `(gc!)`        | Force one collection cycle now  |
+| `(gc!)`        | Force one collection cycle now, of the calling thread's cycles |
 | `(gc-enable!)` | Enable, defaulting the mode to `GC_MANUAL` |
 | `(gc-disable!)`| Return to `GC_DISABLED`         |
 | `(gc-auto!)`   | Enable in `GC_AUTO` -- collect automatically at allocation checkpoints |
@@ -120,15 +163,20 @@ Four readers, all plain counts, plus a per-collection trace on stderr:
 
 | Form | Returns |
 |------|---------|
-| `(gc-collections)` | collections run so far |
-| `(gc-objects-freed)` | control blocks reclaimed |
-| `(gc-live-blocks)` | rc blocks currently registered |
-| `(gc-candidate-high-water)` | peak candidate-buffer occupancy |
+| `(gc-collections)` | collections run so far, all threads |
+| `(gc-objects-freed)` | control blocks reclaimed, all threads |
+| `(gc-live-blocks)` | rc blocks currently registered, all threads |
+| `(gc-candidate-high-water)` | peak candidate-buffer occupancy of any one thread |
 
 ```sh
 TUR_GC_TRACE=1 ./my-program
 [gc] #1 mode=3 candidates=128 freed=128 live=128->0
 ```
+
+Each trace line describes one thread's collection: `#` counts that thread's
+collections and `live` is its own registry. From inline C,
+`gc_thread_live_blocks()` and `gc_thread_suspect_count()` read the calling
+thread's registry and candidate buffer.
 
 The high-water is the one to watch: `gc-live-blocks` is instantaneous and sits
 near zero right after a collection, so it tells you little on its own. A
@@ -650,9 +698,10 @@ The manifest types that export as `:any`, so the boundary is untyped in both
 directions and a host has no way to know it received something refcounted.
 
 **It is because `gc_unregister_block` validates the back-reference before
-mutating its array.** A block carries a `gc_index` into the registry that owns
-it; a foreign block's index points into the *other* registry, so the
-`gc_all_blocks[idx] != cb` identity check fails and the function bails instead of
+mutating its array.** A block carries a slot naming the per-thread record that
+owns it and a `gc_index` into that record's registry; a foreign block's slot
+and index belong to the *other* collector's table, so the
+`blocks[idx] != cb` identity check fails and the function bails instead of
 corrupting anything. That guard is what does the work.
 
 Two supporting properties, both live-checkable rather than asserted:
@@ -663,7 +712,7 @@ Two supporting properties, both live-checkable rather than asserted:
 - The registries really are separate -- a host's `gc_stat_live_blocks()` stays at
   0 after the `.so` allocates an rc.
 
-**Cross-boundary cycles are uncollectable by either collector.** `gc_mark_phase`
+**Cross-boundary cycles are uncollectable by either collector.** A collection
 iterates one registry, and each holds only its own blocks, so a cycle with nodes
 on both sides can never be fully traced. The result is a leak, not corruption --
 the same class as the `Vec`/HAMT blind spot below. Enabling the collector on both
@@ -717,6 +766,13 @@ dialect fixture under frequent collections, plus bounded-memory loops).
   cycle routed through an `RCK_OPAQUE` block is invisible to the walker.
   Automatic collection exists only as the opt-in `(gc-auto!)` mode; otherwise
   user code drives collection via `(gc!)` or the suspect threshold.
+- Collection is per thread (see "Threads: one collector per thread"). A thread
+  that exits with live blocks leaves an orphaned registry that nobody collects,
+  so a cycle among them leaks; and a fiber on `stdlib/scheduler_mt.tur` that is
+  stolen by another worker keeps its blocks in the registry of the worker that
+  allocated them, so that worker's collection can race the fiber's counts.
+  Leave the collector off (the default) in such a program, or collect only
+  from threads that own their blocks outright.
 - A cycle routed through a `Vec[rc<T>]` element buffer or a `Map[K rc<V>]` entry
   is refcount-correct but not reclaimed: both are plain `malloc` blocks with no
   walker, and neither can simply be given one (each is shared by raw pointer, so
