@@ -61,6 +61,8 @@ typedef struct {
     bool     whole;  /* VIEW: of the whole of root (an alias), not a part */
     Expr   **temp;   /* VIEW of an OWNED temporary not bound yet: its slot */
     uint32_t field;  /* VIEW of exactly field (field - 1) of a struct root */
+    bool     deep;   /* VIEW that reaches into a container's elements: stale once
+                      * the container discards any */
 } OVal;
 
 typedef struct OsFn {
@@ -75,6 +77,10 @@ typedef struct OsFn {
     bool     ret_g;       /* its value may view a global */
     bool     tr_ret;      /* its value is of a tracked type */
     bool     performs;    /* may perform an effect (itself or a callee) */
+    uint32_t inval;       /* the parameters it discards parts of (overwrite, remove) */
+    bool     inval_cap;   /* it discards parts of a variable it captured */
+    bool     g_disc;      /* may discard elements of a global container */
+    bool     ret_deep;    /* its value, a view of a parameter, reaches into elements */
     uint8_t  ret;
     uint32_t ret_params;
     uint32_t consumed;
@@ -93,6 +99,8 @@ typedef struct {
     bool     gen_give;
     uint32_t force_mask;   /* mk_drop: free exactly these fields of a struct */
     bool     g_sets, g_reads, calls_param, ret_g, performs;
+    uint32_t inval;
+    bool     inval_cap, g_disc, ret_deep;
     uint32_t g_touch;      /* calls so far that may read or assign a global */
     int      gen_parent;
     const Expr *tails[64]; uint32_t n_tails;   /* this function's self calls in tail position */
@@ -107,12 +115,15 @@ static bool    g_trace;
 static Binding g_dry_owner;   /* stands for a hidden temporary on a dry walk */
 static Binding g_groot;       /* what a view of a global (or of an unknown call's value) views */
 static uint32_t g_gen_ctr;
+static Binding g_caproot;     /* what a captured variable views: an owner out of sight */
 static bool    g_unk_sets, g_unk_reads;   /* what a call nobody can name may do */
 static bool    g_final;       /* the summaries have converged */
 static bool    g_unk_performs;
+static bool    g_unk_disc;
+static bool    g_unk_inval;   /* a call nobody can name may discard parts of an argument */
 
-static const OVal OV_NONE = { OM_NONE, NULL, false, NULL, 0 };
-static const OVal OV_OWNED = { OM_OWNED, NULL, false, NULL, 0 };
+static const OVal OV_NONE = { OM_NONE, NULL, false, NULL, 0, false };
+static const OVal OV_OWNED = { OM_OWNED, NULL, false, NULL, 0, false };
 
 /* ---- tables: the declarations of the inline-C leaves ------------------- */
 
@@ -150,6 +161,13 @@ static bool leaf_is_pass(const char *nm) {
 /* The program's own free: consumes its first argument. */
 static bool leaf_is_free(const char *nm) {
     static const char *const t[] = { "vec-free-o", "mutmap-free-o", "map-free", "set-free", NULL };
+    return name_in(nm, t);
+}
+
+/* Discards elements of its first argument (the container frees them). */
+static bool leaf_is_discard(const char *nm) {
+    static const char *const t[] = { "vec-set-o!", "vec-drop-last-o!", "vec-pop!", "mutmap-set!",
+                                     "mutmap-set-o!", "mutmap-delete!", "mutmap-delete-o!", NULL };
     return name_in(nm, t);
 }
 
@@ -638,13 +656,13 @@ static OVal finish(Os *os, Expr **slot, OVal v, SCtx ctx) {
     if (v.k == OM_NONE || v.k == OM_BOT) return v;
     if (borrowy(ty)) {
         /* a borrow owns nothing; one kept or handed back pins what it views */
-        if (v.k == OM_OWNED) { OVal z = { OM_VIEW, NULL, false, NULL, 0 }; v = z; }
+        if (v.k == OM_OWNED) { OVal z = { OM_VIEW, NULL, false, NULL, 0, false }; v = z; }
         v.whole = false;
         v.field = 0;
         if (ctx == SX_USE || ctx == SX_ARG || ctx == SX_DISCARD) return v;
         if (ctx == SX_RET) {
             Binding *br = v.root;
-            if (br && br->osig_param_idx) ret_note(os, R_VIEW, 1u << (br->osig_param_idx - 1));
+            if (br && br->osig_param_idx) { os->ret_deep |= v.deep; ret_note(os, R_VIEW, 1u << (br->osig_param_idx - 1)); }
             else if (br && br->osig_role == ROLE_OWNER)
                 refuse(os, sp, "the function's value views a local that ends with it", br, ty);
             else { if (br == &g_groot) os->ret_g = true; ret_note(os, R_VIEW, 0); }
@@ -693,6 +711,7 @@ static OVal finish(Os *os, Expr **slot, OVal v, SCtx ctx) {
     if (r && r->osig_param_idx) {
         uint32_t bit = 1u << (r->osig_param_idx - 1);
         if (ctx == SX_RET) {
+            os->ret_deep |= v.deep;
             ret_note(os, v.whole ? R_PARAM : R_VIEW, bit);
             return v;
         }
@@ -763,6 +782,21 @@ static void temp_close(Os *os, Expr **reader, OTemp t) {
     *reader = mk_let1(e, t.b, t.init, *reader, t.init->span);
 }
 
+/* A read of the view `b`: is what it views still there? */
+static void view_check(Os *os, const Binding *b, Span sp, const Type *ty) {
+    Binding *r = b->osig_root;
+    if (!r || b->osig_param_idx) return;
+    if (r->osig_role == ROLE_OWNER && r->osig_moved != MV_NO)
+        refuse(os, sp, "a view is used after its owner was moved", r, ty);
+    else if (b->osig_vgen != r->osig_gen)
+        refuse(os, sp, r == &g_groot
+                   ? "a view of a global is used after a global may have been assigned"
+                   : "a view is used after its owner was assigned or a part of it was moved",
+               r == &g_groot ? NULL : r, ty);
+    else if (b->osig_deep && b->osig_vpgen != r->osig_pgen)
+        refuse(os, sp, "a view of a part is used after its container was changed", r, ty);
+}
+
 static OVal walk_var(Os *os, Expr **slot, SCtx ctx) {
     Expr *x = *slot;
     Binding *b = x->as.var.binding;
@@ -780,7 +814,7 @@ static OVal walk_var(Os *os, Expr **slot, SCtx ctx) {
         return OV_NONE;
     }
     if (!tracked(os, &x->type)) return OV_NONE;
-    OVal v = { OM_VIEW, NULL, false, NULL, 0 };
+    OVal v = { OM_VIEW, NULL, false, NULL, 0, false };
     if (b->osig_role == ROLE_BOT) { v.k = OM_BOT; return v; }
     if (b->osig_role == ROLE_OWNER) {
         if (b->osig_moved != MV_NO) refuse(os, x->span, "used after it was moved", b, &x->type);
@@ -790,15 +824,9 @@ static OVal walk_var(Os *os, Expr **slot, SCtx ctx) {
         v.whole = true;
     } else if (b->osig_role == ROLE_VIEW) {
         Binding *r = b->osig_root;
-        if (r && r->osig_role == ROLE_OWNER && r->osig_moved != MV_NO)
-            refuse(os, x->span, "a view is used after its owner was moved", r, &x->type);
-        else if (r && !b->osig_param_idx && b->osig_vgen != r->osig_gen)
-            refuse(os, x->span, r == &g_groot
-                       ? "a view of a global is used after a global may have been assigned"
-                       : "a view is used after its owner was assigned or a part of it was moved",
-                   r == &g_groot ? NULL : r, &x->type);
+        view_check(os, b, x->span, &x->type);
         if (b->osig_param_idx) { v.root = b; v.whole = true; }
-        else { v.root = r; v.whole = b->osig_whole; }
+        else { v.root = r; v.whole = b->osig_whole; v.deep = b->osig_deep; }
     } else if (b->is_global) {
         os->g_reads = true;
         v.root = &g_groot;
@@ -850,7 +878,8 @@ static Binding *place_root(const Expr *x) {
     while (x) {
         if (x->kind == EX_VAR) {
             Binding *b = x->as.var.binding;
-            if (b && b->osig_role == ROLE_VIEW && !b->osig_param_idx) return b->osig_root;
+            if (b && b->osig_role == ROLE_VIEW && !b->osig_param_idx && b->osig_root != &g_caproot)
+                return b->osig_root;
             return b;
         }
         if (x->kind == EX_GET_FIELD) x = x->as.get_field_.struct_expr;
@@ -862,9 +891,10 @@ static Binding *place_root(const Expr *x) {
 }
 
 /* What a function value handed to a callee may do when the callee calls it. */
-typedef struct { Os *os; bool sets, reads, perf; } OEff;
+typedef struct { Os *os; bool sets, reads, perf, disc; } OEff;
 static void eff_fn(OEff *q, OsFn *f) {
-    if (!f || f->calls_param) { q->sets = q->reads = q->perf = true; return; }
+    if (!f || f->calls_param) { q->sets = q->reads = q->perf = q->disc = true; return; }
+    q->disc |= f->g_disc;
     q->sets |= f->g_sets;
     q->reads |= f->g_reads;
     q->perf |= f->performs;
@@ -888,23 +918,27 @@ static bool eff_visit(const Expr *x, void *ud) {
         else if (b && b->osig_param_idx && b->type.kind == TY_FN) q->os->calls_param = true;
         else if (x->type.kind == TY_FN) {
             q->sets |= g_unk_sets; q->reads |= g_unk_reads; q->perf |= g_unk_performs;
+            q->disc |= g_unk_disc;
         }
         return false;
     }
     if (x->kind == EX_CALL) {
         q->sets |= g_unk_sets; q->reads |= g_unk_reads; q->perf |= g_unk_performs;
+        q->disc |= g_unk_disc;
         return false;
     }
     cps_visit_children(x, eff_visit, ud);
     return false;
 }
 /* May the call `c` assign or read a tracked global?  May its value view one? */
-static void call_effects(Os *os, const Expr *c, bool *sets, bool *reads, bool *res_g, bool *perf) {
-    *sets = *reads = *res_g = *perf = false;
+static void call_effects(Os *os, const Expr *c, bool *sets, bool *reads, bool *res_g, bool *perf,
+                         bool *disc) {
+    *sets = *reads = *res_g = *perf = *disc = false;
     const Binding *fb = c->as.call_.fn_binding;
     if (c->as.call_.ctor) return;
     if (c->as.call_.dict_arg) {
         *sets = g_unk_sets; *reads = g_unk_reads; *perf = g_unk_performs; *res_g = true;
+        *disc = g_unk_disc;
         return;
     }
     if (c->as.call_.fn_expr || !fb || !fb->is_global || fb->closure_fn_binding) {
@@ -915,6 +949,7 @@ static void call_effects(Os *os, const Expr *c, bool *sets, bool *reads, bool *r
         if (vb && vb->osig_param_idx && vb->type.kind == TY_FN) { os->calls_param = true; return; }
         *sets = g_unk_sets;
         *reads = g_unk_reads;
+        *disc = g_unk_disc;
         return;
     }
     if (!fn_has_body(fb)) return;
@@ -924,8 +959,9 @@ static void call_effects(Os *os, const Expr *c, bool *sets, bool *reads, bool *r
     *reads = f->g_reads;
     *res_g = f->ret_g || f->opaque;
     *perf = f->performs;
+    *disc = f->g_disc;
     if (f->calls_param) {
-        OEff q = { os, false, false, false };
+        OEff q = { os, false, false, false, false };
         for (uint32_t i = 0; i < c->as.call_.n_args; i++) {
             const Expr *a = c->as.call_.args[i];
             if (a && a->type.kind == TY_FN) eff_visit(a, &q);
@@ -933,6 +969,7 @@ static void call_effects(Os *os, const Expr *c, bool *sets, bool *reads, bool *r
         *sets |= q.sets;
         *reads |= q.reads;
         *perf |= q.perf;
+        *disc |= q.disc;
     }
 }
 /* What follows this point may run more than once (a handler that resumes
@@ -946,9 +983,27 @@ static void pin_live(Os *os, Span sp) {
         }
 }
 /* A view of a global handed to a callee that may assign one. */
+static bool g_c_disc;   /* (the call being walked may discard a global container's elements) */
 static void garg_check(Os *os, bool c_sets, OVal v, Span sp) {
     if (c_sets && v.k == OM_VIEW && v.root == &g_groot)
         refuse(os, sp, "a view of a global is passed to a function that may assign a global", NULL, NULL);
+    else if (g_c_disc && v.k == OM_VIEW && v.root == &g_groot && v.deep)
+        refuse(os, sp, "a view into a global container is passed to a function that may change one", NULL,
+               NULL);
+}
+
+/* The callee discards parts of the argument `arg`, whose value is `v`:
+ * views of its parts are stale from here on. */
+static void inval_arg(Os *os, OVal v) {
+    Binding *r = v.k == OM_VIEW ? v.root : NULL;
+    if (r == &g_groot) { os->g_disc = true; g_groot.osig_pgen = ++g_gen_ctr; return; }
+    /* a variable this lambda captured: its owner is not in sight */
+    if (r == &g_caproot) { os->inval_cap = true; g_caproot.osig_pgen = ++g_gen_ctr; return; }
+    if (r) {
+        r->osig_pgen = ++g_gen_ctr;
+        if (r->osig_param_idx && r->osig_param_idx <= 32) os->inval |= 1u << (r->osig_param_idx - 1);
+        return;
+    }
 }
 
 static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
@@ -977,8 +1032,9 @@ static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
     uint8_t ret;
     bool opaque;
     bool known = callee_summary(c, &consumed, &ret, &ret_params, &opaque);
-    bool c_sets, c_reads, res_g, c_perf;
-    call_effects(os, c, &c_sets, &c_reads, &res_g, &c_perf);
+    bool c_sets, c_reads, res_g, c_perf, c_disc;
+    call_effects(os, c, &c_sets, &c_reads, &res_g, &c_perf, &c_disc);
+    if (c_disc) os->g_disc = true;
     if (c_perf) os->performs = true;
     if (c_sets) os->g_sets = true;
     if (c_reads) os->g_reads = true;
@@ -987,12 +1043,29 @@ static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
     bool pass_one = known && ret == R_PARAM && ret_params && !(ret_params & (ret_params - 1));
     Binding *aroot[32];
     memset(aroot, 0, sizeof aroot);
+    /* the parameters the callee discards parts of */
+    uint32_t c_inval = 0;
+    bool res_deep = true;
+    OVal ival[32];
+    uint32_t n_ival = 0;
+    {
+        const Binding *fb = c->as.call_.fn_binding;
+        bool direct = !c->as.call_.dict_arg && !c->as.call_.fn_expr && fb && fb->is_global &&
+                      !fb->closure_fn_binding;
+        if (!direct) c_inval = g_unk_inval ? ~0u : 0;
+        else if (leaf_is_discard(fn_name(fb))) c_inval = 1u;
+        else if (fn_has_body(fb)) {
+            OsFn *f = fn_register(fb->source_fn_def, false);
+            if (f) { c_inval = f->inval; res_deep = f->ret_deep || f->opaque; }
+        }
+    }
     for (int late = 0; late < 2; late++)
     for (uint32_t i = 0; i < n; i++) {
         Expr **as = &c->as.call_.args[i];
         if (!*as) continue;
         uint32_t bit = i < 32 ? 1u << i : 0;
         bool takes = known && (consumed & bit);
+        g_c_disc = c_disc;
         Binding *pr = (takes && !opaque && i < 32 && tracked(os, &(*as)->type)) ? place_root(*as) : NULL;
         if ((pr != NULL) != (late == 1)) continue;
         if (pr) {
@@ -1007,16 +1080,23 @@ static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
             continue;
         }
         if (!tracked(os, &(*as)->type)) { (void)walk(os, as, SX_USE); continue; }
-        if (opaque) { garg_check(os, c_sets, walk(os, as, SX_GIVE), (*as)->span); continue; }
+        if (opaque) {
+            OVal ov = walk(os, as, SX_GIVE);
+            garg_check(os, c_sets, ov, (*as)->span);
+            if ((c_inval & bit) && n_ival < 32) ival[n_ival++] = ov;
+            continue;
+        }
         if (takes) { (void)walk(os, as, SX_STORE); continue; }
         if (pass_one && (ret_params & bit) && tr_res) {
             pass = walk(os, as, ctx == SX_DISCARD ? SX_USE : ctx);
             garg_check(os, c_sets, pass, (*as)->span);
+            if ((c_inval & bit) && n_ival < 32) ival[n_ival++] = pass;
             if (i < 32 && pass.k == OM_VIEW) aroot[i] = pass.root;
             continue;
         }
         OVal v = walk(os, as, SX_ARG);
         garg_check(os, c_sets, v, (*as)->span);
+        if ((c_inval & bit) && n_ival < 32) ival[n_ival++] = v;
         if (i < 32 && v.k == OM_VIEW) aroot[i] = v.root;
         if (self_tail && i < 32 && (v.k == OM_OWNED || (v.k == OM_VIEW && v.temp)) &&
             i < os->cur->fd->n_params && os->cur->fd->params[i] &&
@@ -1037,7 +1117,7 @@ static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
             /* the value views a fresh argument: whoever reads the value
              * binds the argument (it has to outlive the call) */
             have_viewed = true;
-            viewed.k = OM_VIEW; viewed.root = NULL; viewed.whole = false;
+            viewed.k = OM_VIEW; viewed.root = NULL; viewed.whole = false; viewed.deep = false;
             viewed.temp = v.k == OM_OWNED ? as : v.temp;
             continue;
         }
@@ -1053,7 +1133,11 @@ static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
         }
         if (is_viewed) { have_viewed = true; viewed = v; }
     }
+    /* the callee runs once every argument is computed: what it discards is
+     * gone from here on */
+    for (uint32_t i = 0; i < n_ival; i++) inval_arg(os, ival[i]);
     OVal r = OV_NONE;
+    r.deep = true;
     if (tr_res) {
         if (!known) r = OV_OWNED;                 /* a function value's result */
         else if (opaque) r.k = OM_VIEW;
@@ -1065,10 +1149,15 @@ static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
             r = viewed;
             r.k = OM_VIEW;
             r.whole = false;
+            r.deep = res_deep;
         } else r.k = OM_VIEW;
     }
-    if (c_sets || c_reads) os->g_touch++;
+    /* every container owns its elements: an operation that discards some
+     * frees them */
+    if (!os->dry && !(os->cur && os->cur->opaque)) (void)osig_patch_elem_op(os->e, c);
+    if (c_sets || c_reads || c_disc) os->g_touch++;
     if (c_sets) g_groot.osig_gen = ++g_gen_ctr;
+    if (c_disc) g_groot.osig_pgen = ++g_gen_ctr;
     /* a callee that performs: this function's remainder is a continuation */
     if (c_perf) pin_live(os, c->span);
     if (r.k == OM_VIEW && !r.root && !r.temp && res_g) r.root = &g_groot;
@@ -1089,6 +1178,7 @@ static void bind_role(Os *os, Binding *b, OVal v) {
     b->osig_whole = false;
     b->osig_param_idx = 0;
     b->osig_captured = false;
+    b->osig_volatile = false;
     if (!tracked(os, &b->type)) { b->osig_role = ROLE_NONE; return; }
     if (v.k == OM_BOT) { b->osig_role = ROLE_BOT; return; }
     if (v.k == OM_OWNED && !borrowy(&b->type)) {
@@ -1099,6 +1189,11 @@ static void bind_role(Os *os, Binding *b, OVal v) {
         b->osig_root = v.k == OM_VIEW ? v.root : NULL;
         b->osig_whole = v.k == OM_VIEW && v.whole;
         b->osig_vgen = b->osig_root ? b->osig_root->osig_gen : 0;
+        b->osig_vpgen = b->osig_root ? b->osig_root->osig_pgen : 0;
+        b->osig_deep = v.k == OM_VIEW && v.deep;
+        if (b->osig_root && b->osig_deep && b->osig_root->osig_volatile)
+            refuse(os, b->span, "a view of a part is kept of a local a lambda may change", b->osig_root,
+                   &b->type);
     }
 }
 
@@ -1248,10 +1343,11 @@ static OVal join_val(Os *os, OVal a, OVal b, bool a_dead, bool b_dead, Span sp, 
             a.whole = false;
         }
         a.whole = a.whole && b.whole;
+        a.deep = a.deep || b.deep;
         return a;
     }
     refuse(os, sp, "a value is owned on one path and borrowed on another", NULL, ty);
-    OVal v = { OM_VIEW, NULL, false, NULL, 0 };
+    OVal v = { OM_VIEW, NULL, false, NULL, 0, false };
     return v;
 }
 /* In a consuming context each arm's leaf was finished on its own; the join
@@ -1294,7 +1390,8 @@ static OVal match_arms(Os *os, Expr *x, OVal sv, bool take, bool boxed, SCtx ctx
         for (uint32_t j = 0; j < arm->pattern.n_bindings; j++) {
             Binding *pb = arm->pattern.bindings[j];
             if (!pb) continue;
-            OVal pv = { OM_VIEW, sv.k == OM_VIEW ? sv.root : NULL, false, NULL, 0 };
+            OVal pv = { OM_VIEW, sv.k == OM_VIEW ? sv.root : NULL, false, NULL, 0,
+                        sv.k == OM_VIEW && sv.deep };
             if (takes && tracked(os, &pb->type) && !borrowy(&pb->type)) { pv = OV_OWNED; took = true; }
             bind_role(os, pb, pv);
         }
@@ -1409,7 +1506,7 @@ static OVal walk(Os *os, Expr **slot, SCtx ctx) {
             os->gen_give = true;
             generic_visit(x->as.ascribe_.inner, os);
             if (os->cur && !os->cur->opaque) { os->cur->opaque = true; g_changed = true; }
-            OVal z = { OM_VIEW, &g_groot, false, NULL, 0 };
+            OVal z = { OM_VIEW, &g_groot, false, NULL, 0, true };
             return finish(os, slot, z, ctx);
         }
         /* (an ascription that erases the type hands the value to nobody) */
@@ -1456,7 +1553,7 @@ static OVal walk(Os *os, Expr **slot, SCtx ctx) {
              * moves out of a borrow) */
             OVal v = walk(os, &x->as.deref_.expr, SX_USE);
             if (!tracked(os, &x->type) || v.k == OM_BOT) return v.k == OM_BOT ? v : OV_NONE;
-            if (v.k != OM_VIEW) { OVal z = { OM_VIEW, NULL, false, NULL, 0 }; v = z; }
+            if (v.k != OM_VIEW) { OVal z = { OM_VIEW, NULL, false, NULL, 0, false }; v = z; }
             v.whole = false;
             v.field = 0;
             return finish(os, slot, v, ctx);
@@ -1509,7 +1606,7 @@ static OVal walk(Os *os, Expr **slot, SCtx ctx) {
         free(arms[1].st);
         free(before);
         if (!has_else) return OV_NONE;
-        if (td && ed) { OVal bot = { OM_BOT, NULL, false, NULL, 0 }; return bot; }
+        if (td && ed) { OVal bot = { OM_BOT, NULL, false, NULL, 0, false }; return bot; }
         if (consuming(ctx)) return td ? b : ed ? a : (a.k == OM_OWNED ? a : b);
         return join_val(os, a, b, td, ed, x->span, &x->type);
     }
@@ -1636,12 +1733,12 @@ static OVal walk(Os *os, Expr **slot, SCtx ctx) {
             g_groot.osig_gen = ++g_gen_ctr;
             return OV_NONE;
         }
-        if (t->osig_role == ROLE_VIEW && !t->osig_param_idx) {
+        if (t->osig_role == ROLE_VIEW && !t->osig_param_idx && t->osig_root != &g_caproot) {
             OVal v = walk(os, &x->as.set_.value, SX_USE);
             if (v.k == OM_OWNED)
                 refuse(os, x->span, "an owned value is assigned to a local that views another", t, &t->type);
             else if (v.k == OM_VIEW && v.root != t->osig_root) {
-                OVal old = { OM_VIEW, t->osig_root, false, NULL, 0 };
+                OVal old = { OM_VIEW, t->osig_root, false, NULL, 0, false };
                 g_give_span = x->span;
                 give(os, old);
                 give(os, v);
@@ -1664,10 +1761,10 @@ static OVal walk(Os *os, Expr **slot, SCtx ctx) {
         if (sb && str && (sb->osig_role == ROLE_OWNER || sb->osig_role == ROLE_VIEW)) {
             /* a field of a named struct: read past the whole-value check (a
              * struct some fields of which moved still has the others) */
-            OVal z = { OM_VIEW, NULL, false, NULL, 0 };
+            OVal z = { OM_VIEW, NULL, false, NULL, 0, false };
             s = z;
             if (sb->osig_role == ROLE_OWNER || sb->osig_param_idx) { s.root = sb; s.whole = true; }
-            else { s.root = sb->osig_root; s.whole = sb->osig_whole; }
+            else { s.root = sb->osig_root; s.whole = sb->osig_whole; view_check(os, sb, x->span, &x->type); }
             if (s.root && s.root->osig_role == ROLE_OWNER && s.root->osig_moved != MV_NO)
                 refuse(os, x->span, "used after it was moved", s.root, &x->type);
         } else {
@@ -1687,7 +1784,8 @@ static OVal walk(Os *os, Expr **slot, SCtx ctx) {
             }
             return OV_NONE;
         }
-        OVal v = { OM_VIEW, s.k == OM_VIEW ? s.root : NULL, false, s.k == OM_VIEW ? s.temp : NULL, 0 };
+        OVal v = { OM_VIEW, s.k == OM_VIEW ? s.root : NULL, false, s.k == OM_VIEW ? s.temp : NULL, 0,
+                   s.k == OM_VIEW && s.deep };
         if (s.k == OM_OWNED) {
             v.temp = &x->as.get_field_.struct_expr;
             if (fi < 31 && (osig_struct_owned_fields(os->e, &se->type) & (1u << fi))) v.field = fi + 1;
@@ -1729,11 +1827,25 @@ static OVal walk(Os *os, Expr **slot, SCtx ctx) {
             if (b->osig_param_idx && b->type.kind != TY_FN && !tracked(os, &b->type)) continue;
             /* (a captured parameter: the closure keeps it, so the function
              * consumes it) */
-            OVal cv = { OM_VIEW, b, true, NULL, 0 };
+            OVal cv = { OM_VIEW, b, true, NULL, 0, false };
             g_give_span = x->span;
             give(os, cv);
         }
-        if (cl && cl->fn) fn_register(cl->fn, true);
+        OsFn *cf = (cl && cl->fn) ? fn_register(cl->fn, true) : NULL;
+        /* a lambda that discards parts of what it captured: views of those
+         * parts are stale, and none may be kept while it can still run */
+        for (uint32_t i = 0; cf && cf->inval_cap && i < cl->n_captures; i++) {
+            Binding *b = cl->captures[i];
+            if (!b || b->is_global) continue;
+            if (b->osig_role == ROLE_VIEW && !b->osig_param_idx) b = b->osig_root;
+            if (!b) continue;
+            if (b == &g_groot) { os->g_disc = true; g_groot.osig_pgen = ++g_gen_ctr; continue; }
+            if (b == &g_caproot) { os->inval_cap = true; g_caproot.osig_pgen = ++g_gen_ctr; continue; }
+            if (b->osig_role == ROLE_NONE && !b->osig_param_idx) continue;
+            b->osig_pgen = ++g_gen_ctr;
+            if (ctx != SX_ARG) b->osig_volatile = true;
+            if (b->osig_param_idx && b->osig_param_idx <= 32) os->inval |= 1u << (b->osig_param_idx - 1);
+        }
         return OV_NONE;
     }
     case EX_FN_DEF:
@@ -1759,7 +1871,7 @@ static OVal walk(Os *os, Expr **slot, SCtx ctx) {
         os->gen_ctx = saved;
         os->gen_give = sg;
         if (!tracked(os, &x->type)) return OV_NONE;
-        OVal v = { OM_VIEW, NULL, false, NULL, 0 };
+        OVal v = { OM_VIEW, NULL, false, NULL, 0, false };
         return finish(os, slot, v, ctx);
     }
     case EX_INLINE_C:
@@ -1783,7 +1895,7 @@ static OVal walk(Os *os, Expr **slot, SCtx ctx) {
         os->gen_ctx = saved;
         os->gen_give = sg;
         if (!tracked(os, &x->type)) return OV_NONE;
-        OVal v = { OM_VIEW, NULL, false, NULL, 0 };
+        OVal v = { OM_VIEW, NULL, false, NULL, 0, false };
         return finish(os, slot, v, ctx);
     }
     }
@@ -1863,6 +1975,8 @@ static void analyze_fn(Os *os, OsFn *f, bool apply) {
     bool keeps = f->is_closure || f->is_method;   /* called through a type: borrows */
     os->consumed = keeps ? 0 : f->consumed;
     os->g_sets = os->g_reads = os->calls_param = os->ret_g = os->performs = false;
+    os->inval = 0;
+    os->inval_cap = os->g_disc = os->ret_deep = false;
     os->g_touch = 0;
     os->refusals = 0;
     os->n_live = 0;
@@ -1874,7 +1988,15 @@ static void analyze_fn(Os *os, OsFn *f, bool apply) {
     if (fd->closure)
         for (uint32_t i = 0; i < fd->closure->n_captures; i++) {
             Binding *c = fd->closure->captures[i];
-            if (c) { c->osig_role = ROLE_NONE; c->osig_root = NULL; c->osig_param_idx = 0; }
+            if (!c) continue;
+            c->osig_role = ROLE_NONE; c->osig_root = NULL; c->osig_param_idx = 0;
+            if (c->type.kind != TY_FN && tracked(os, &c->type)) {
+                c->osig_role = ROLE_VIEW;
+                c->osig_root = &g_caproot;
+                c->osig_whole = true;
+                c->osig_vgen = g_caproot.osig_gen;
+                c->osig_vpgen = g_caproot.osig_pgen;
+            }
         }
     for (uint32_t i = 0; i < fd->n_params; i++) {
         Binding *p = fd->params[i];
@@ -1887,6 +2009,7 @@ static void analyze_fn(Os *os, OsFn *f, bool apply) {
         p->osig_captured = false;
         p->osig_param_idx = 0;
         p->osig_role = ROLE_NONE;
+        p->osig_volatile = false;
         if (i >= 32) continue;
         if (p->type.kind == TY_FN) { p->osig_param_idx = i + 1; continue; }
         if (!tracked(os, &p->type)) continue;
@@ -1919,8 +2042,14 @@ static void analyze_fn(Os *os, OsFn *f, bool apply) {
     if (apply) return;
     if ((os->g_sets && !f->g_sets) || (os->g_reads && !f->g_reads) ||
         (os->calls_param && !f->calls_param) || (os->ret_g && !f->ret_g) ||
-        (os->performs && !f->performs)) {
+        (os->performs && !f->performs) || (os->inval & ~f->inval) ||
+        (os->inval_cap && !f->inval_cap) || (os->g_disc && !f->g_disc) ||
+        (os->ret_deep && !f->ret_deep)) {
         f->performs |= os->performs;
+        f->inval |= os->inval;
+        f->inval_cap |= os->inval_cap;
+        f->g_disc |= os->g_disc;
+        f->ret_deep |= os->ret_deep;
         f->g_sets |= os->g_sets;
         f->g_reads |= os->g_reads;
         f->calls_param |= os->calls_param;
@@ -2012,7 +2141,10 @@ void elab_ownsig_program(Elab *e, Expr **items, uint32_t n_items) {
     g_unk_sets = g_unk_reads = false;
     g_final = false;
     g_unk_performs = false;
+    g_unk_inval = false;
+    g_unk_disc = false;
     memset(&g_groot, 0, sizeof g_groot);
+    memset(&g_caproot, 0, sizeof g_caproot);
     for (uint32_t i = 0; i < n_items; i++) scan_visit(items[i], NULL);
     Os os;
     memset(&os, 0, sizeof os);
@@ -2030,6 +2162,8 @@ void elab_ownsig_program(Elab *e, Expr **items, uint32_t n_items) {
             if (f->g_sets && !g_unk_sets) { g_unk_sets = true; g_changed = true; }
             if (f->g_reads && !g_unk_reads) { g_unk_reads = true; g_changed = true; }
             if (f->performs && !g_unk_performs) { g_unk_performs = true; g_changed = true; }
+            if (f->inval && !g_unk_inval) { g_unk_inval = true; g_changed = true; }
+            if (f->g_disc && !g_unk_disc) { g_unk_disc = true; g_changed = true; }
         }
         rounds++;
     } while (g_changed && rounds < 40);

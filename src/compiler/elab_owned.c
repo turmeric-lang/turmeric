@@ -33484,6 +33484,51 @@ Expr *osig_build_drop_fields(Elab *e, Binding *v, uint32_t mask, Span span) {
     return r;
 }
 
+/* An operation that discards elements of the container its first argument
+ * is (overwrite, remove, clear, the program's own free): every container owns
+ * its elements, so the operation frees what it discards -- its `owned` word
+ * is set from the container's TYPE.  False: nothing to patch. */
+bool osig_patch_elem_op(Elab *e, Expr *x) {
+    if (!x || x->kind != EX_CALL || x->as.call_.fn_expr || !x->as.call_.fn_binding ||
+        !x->as.call_.fn_binding->is_global || x->as.call_.n_args < 1 || !x->as.call_.args[0])
+        return false;
+    const char *nm = ov_fn_name(x->as.call_.fn_binding);
+    if (!nm) return false;
+    const Type *ct = &x->as.call_.args[0]->type;
+    if ((ct->kind == TY_REF_IMMUT || ct->kind == TY_REF_MUT) && ct->as.ref_borrow.target_full)
+        ct = ct->as.ref_borrow.target_full;
+    OvKind kind;
+    if (osig_drop_class(e, ct, &kind) != 1) return false;
+    bool sflag = g_opt_owned_containers;
+    const Elab *so = g_ov_open_elab;
+    g_opt_owned_containers = true;
+    g_ov_open_elab = e;
+    int64_t edesc = ov_elem_desc(ct);
+    bool mmbox = ov_mm_boxed_vals(ct);
+    int64_t vec_owned = ov_elem_desc_bits(edesc);
+    int64_t mm_owned = mmbox ? 2 : ov_elem_desc_bits(edesc);
+    bool did = false;
+    uint32_t n = x->as.call_.n_args;
+    if (kind == OC_VEC && vec_owned &&
+        ((strcmp(nm, "vec-set-o!") == 0 && n == 4) ||
+         ((strcmp(nm, "vec-drop-last-o!") == 0 || strcmp(nm, "vec-free-o") == 0) && n == 2))) {
+        Expr *lit = expr_new(e->arena, EX_INT_LIT, TYPE_INT, x->span);
+        lit->as.i = vec_owned;
+        x->as.call_.args[n - 1] = lit;
+        did = true;
+    } else if (kind == OC_MUTMAP && mm_owned) {
+        if (strcmp(nm, "mutmap-set!") == 0 && n == 4)
+            did = ov_retarget_owned(e, x, "mutmap-set-o!", mm_owned);
+        else if (strcmp(nm, "mutmap-delete!") == 0 && n == 3)
+            did = ov_retarget_owned(e, x, "mutmap-delete-o!", mm_owned);
+        else if (strcmp(nm, "mutmap-free") == 0 && n == 1)
+            did = ov_retarget_owned(e, x, "mutmap-free-o", mm_owned);
+    }
+    g_ov_open_elab = so;
+    g_opt_owned_containers = sflag;
+    return did;
+}
+
 Expr *osig_drop_defer(Elab *e, Expr *call, Span span) { return ov_drop_defer(e, call, span); }
 
 void osig_retarget(Expr *x, const Binding *from, Binding *to) {

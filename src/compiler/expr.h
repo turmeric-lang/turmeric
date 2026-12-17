@@ -1259,6 +1259,10 @@ struct Binding {
     bool                osig_shell;      /* free only the node (payload taken) */
     uint32_t            osig_gen;        /* an owner: bumped when views of it go stale */
     uint32_t            osig_vgen;       /* a view: its owner's osig_gen when bound */
+    uint32_t            osig_pgen;       /* an owner: bumped when views of its PARTS go stale */
+    uint32_t            osig_vpgen;      /* a view of a part: its owner's osig_pgen when bound */
+    bool                osig_deep;       /* a view that reaches into a container's elements */
+    bool                osig_volatile;   /* a lambda that outlives the call discards parts of it */
     bool                osig_captured;
     uint32_t            osig_param_idx;  /* 1-based, for a parameter */
     struct Expr        *osig_first_move; /* where it was first moved */

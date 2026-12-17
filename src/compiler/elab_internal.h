@@ -2651,6 +2651,7 @@ Expr *osig_build_node_release(Elab *e, Binding *v, Span span);
 uint32_t osig_struct_owned_fields(Elab *e, const Type *t);
 bool osig_type_boxed_sum(Elab *e, const Type *t);
 Expr *osig_drop_defer(Elab *e, Expr *call, Span span);
+bool osig_patch_elem_op(Elab *e, Expr *x);
 void osig_retarget(Expr *x, const Binding *from, Binding *to);
 bool owned_vec_type(const Type *t);
 bool owned_container_type(const Type *t);
