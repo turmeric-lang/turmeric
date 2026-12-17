@@ -734,7 +734,8 @@ if [ $rcso_rc -ne 0 ] || [ ! -f "$WORK/rcbox.so" ]; then
     fail "build-shared-rc-runtime" "tur build --shared exit=$rcso_rc: $rcso_out"
 elif command -v nm >/dev/null 2>&1; then
     # The exported rc-using function must be present, and the GC registry global
-    # must resolve to exactly one owning definition (the owner TU), not one per
+    # (gc_records, the per-thread record table) must resolve to exactly one owning
+    # definition (the owner TU), not one per
     # module .c -- proving single shared GC state across the separately-compiled
     # translation units.
     # Portable across GNU nm (Linux) and Apple nm (macOS): macOS has no `nm -D`
@@ -742,11 +743,11 @@ elif command -v nm >/dev/null 2>&1; then
     # symbol with an underscore, so read plain `nm` and allow an optional leading
     # `_`.  The exported rc-using function is the external (uppercase T) def.
     has_export=$(nm "$WORK/rcbox.so" 2>/dev/null | grep -cE ' T _?widget__box__alloc_hybox$')
-    gc_owners=$(nm "$WORK/rcbox.so" 2>/dev/null | grep -cE ' [A-Za-z] _?gc_all_blocks$')
+    gc_owners=$(nm "$WORK/rcbox.so" 2>/dev/null | grep -cE ' [A-Za-z] _?gc_records$')
     if [ "$has_export" -ge 1 ] && [ "$gc_owners" -eq 1 ]; then
         pass "build-shared-rc-runtime"
     else
-        fail "build-shared-rc-runtime" "export=$has_export gc_all_blocks_owners=$gc_owners (expected >=1 and 1)"
+        fail "build-shared-rc-runtime" "export=$has_export gc_slots_owners=$gc_owners (expected >=1 and 1)"
     fi
 else
     pass "build-shared-rc-runtime"

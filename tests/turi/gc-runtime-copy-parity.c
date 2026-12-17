@@ -22,10 +22,12 @@
 #include "gc.h"
 #include "rc_free_queue.h"
 
-extern uint64_t gc_collections;
-extern uint64_t gc_objects_freed;
-extern uint32_t gc_all_blocks_count;
-extern uint64_t gc_candidate_high_water;
+/* per-thread-cycle-collector: the registry is per thread now; these read
+ * the process-wide sums and the calling thread's figures. */
+#define gc_collections      gc_stat_collections()
+#define gc_objects_freed    gc_stat_objects_freed()
+#define gc_all_blocks_count gc_thread_live_blocks()
+#define gc_suspect_count    gc_thread_suspect_count()
 
 static int failures = 0;
 

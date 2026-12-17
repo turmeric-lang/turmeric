@@ -351,7 +351,7 @@ static int cmd_build_multi_files(char **tur_files, int n_files,
      * collector must not half-share one with its host.
      *
      * Caught by build-shared-rc-runtime in tests/run-build-project.sh, which
-     * asserts exactly one owning definition of gc_all_blocks in the .so. */
+     * asserts exactly one owning definition of gc_records in the .so. */
     g_emit_for_link = !shared;
     /* build-output-directory-plan: every intermediate (.c/.h/_main.c/
      * tur_runtime.{c,h}) lands under `<build_dir>/obj/`; the final exe goes

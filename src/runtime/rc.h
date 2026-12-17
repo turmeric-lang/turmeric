@@ -122,8 +122,10 @@ struct RcControlBlock {
     bool gc_collecting;
     /* EXG5: layout tag bytes -- reserved[0] is the high-level kind
      * (one of RCK_*), reserved[1] is the payload descriptor for
-     * RCK_EXISTENTIAL blocks (one of RCEXP_*).  The remaining bytes
-     * are still reserved for future use. */
+     * RCK_EXISTENTIAL blocks (one of RCEXP_*), reserved[2] is
+     * RC_RESERVED_VALUE_IS_CARRIER, and reserved[4..5] name the collector
+     * record that registered the block (RC_RESERVED_GC_SLOT).  reserved[3]
+     * is still free. */
     uint8_t reserved[6];
 };
 
@@ -163,6 +165,18 @@ struct RcControlBlock {
  * scalar default, so every block allocated before this existed reads correctly.
  */
 #define RC_RESERVED_VALUE_IS_CARRIER 2
+
+/* per-thread-cycle-collector PC1: `cb->reserved[4]` (low byte) and
+ * `cb->reserved[5]` (high byte) hold the 16-bit SLOT of the per-thread
+ * collector record that registered this block -- see GcThread in gc.c.
+ *
+ * Every registry edit locks the record the block names, so a block freed by a
+ * thread that did not allocate it still leaves the right registry.  Zero means
+ * "in no registry" (never registered, already unregistered, or untracked after
+ * an OOM), which is also what every block allocated before this existed, and
+ * every block whose reserved bytes were zeroed, reads.  Two bytes inside the
+ * existing reserved array, so the block neither grows nor moves a field. */
+#define RC_RESERVED_GC_SLOT 4
 
 /* EXG5-1: Payload descriptor for RCK_EXISTENTIAL blocks.
  * Describes the type of bits stored in tur_existential_t::value, so the

@@ -165,7 +165,7 @@ RcControlBlock *rc_cb_alloc_kinded(size_t value_size, uint8_t value_type,
      * Confined to AUTO so the always-on RC path keeps its malloc semantics: in
      * every other mode collection only happens where the program asked for it,
      * by which point the caller has finished writing. */
-    if (gc_mode == GC_AUTO && value_size) memset(cb->value, 0, value_size);
+    if (gc_mode_now() == GC_AUTO && value_size) memset(cb->value, 0, value_size);
 
     gc_register_block(cb);
 
@@ -348,6 +348,7 @@ RC_LAYOUT_ASSERT(ord_9, offsetof(RcControlBlock, gc_index)      < offsetof(RcCon
 RC_LAYOUT_ASSERT(ord_10, offsetof(RcControlBlock, gc_buffered)  < offsetof(RcControlBlock, gc_trial));
 RC_LAYOUT_ASSERT(ord_11, offsetof(RcControlBlock, gc_trial)     < offsetof(RcControlBlock, gc_collecting));
 RC_LAYOUT_ASSERT(ord_12, offsetof(RcControlBlock, gc_collecting) < offsetof(RcControlBlock, reserved));
+RC_LAYOUT_ASSERT(gc_slot, sizeof(((RcControlBlock *)0)->reserved) >= RC_RESERVED_GC_SLOT + 2);
 
 /* Increment the strong count. Returns the new count. */
 uint64_t rc_strong_increment(RcControlBlock *cb) {
@@ -371,7 +372,12 @@ bool rc_strong_decrement(RcControlBlock *cb) {
         return false;
     }
 
-    cb->strong_count--;
+    /* The last strong reference, dropped on a thread that does not own the
+     * block: decremented under the owner's lock and detached from its
+     * registry, so the owner's collection cannot tear it down at the same
+     * time (gc_release_last_foreign). */
+    if (!(cb->strong_count == 1 && gc_release_last_foreign(cb)))
+        cb->strong_count--;
     
     if (cb->strong_count == 0) {
         /* Strong count reached 0 */
@@ -409,7 +415,7 @@ bool rc_strong_decrement(RcControlBlock *cb) {
      * pre-CG1 hook only fired at strong->0, which a self-sustaining cycle never
      * reaches, so no cycle member was ever buffered. Gated on gc_mode so the
      * default (collector off) path is a single global compare. */
-    if (gc_mode != GC_DISABLED) gc_possible_root(cb);
+    if (gc_mode_now() != GC_DISABLED) gc_possible_root(cb);
 
     return false;  /* Value not freed */
 }

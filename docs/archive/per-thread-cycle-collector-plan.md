@@ -1,8 +1,10 @@
 # Per-thread cycle collector
 
-> **Status (2026-12-17):** Proposed, nothing started. Measured against `main`
+> **Status (2026-12-17):** Done (PC0-PC3); PC4 looked into and not built
+> (section 3, "PC4 findings"). The "before" numbers were measured against `main`
 > fa5b2319 (v0.73.1) on a 4-core Linux x86-64 box, Debug `tur`, programs built
-> by `tur build` with no sanitizer.
+> by `tur build` with no sanitizer; the "after" numbers are in "Results" at the
+> end of section 1, same box and build.
 >
 > **Why it is worth doing before the collector matters to anyone:** the
 > registry this plan splits is taken on EVERY `rc` allocate and free, with the
@@ -11,9 +13,12 @@
 > default configuration, not an opt-in one.
 >
 > **Progress:** PC0 done 2026-12-17 (structural `Send`, TUR-W0723 for
-> globals); PC1-PC4 not started.
+> globals); PC1, PC2 and PC3 done 2026-12-17 (per-thread `GcThread` records in
+> `src/runtime/gc.c` and in the replica `src/compiler/emit_module.c` writes);
+> PC4 looked into and not built (its section has the numbers): one thread
+> costs what it did before PC1, and four threads cost what one does.
 >
-> **Prerequisites:** none. PC1 can start today.
+> **Prerequisites:** none.
 >
 > **Reports that bear on this plan:**
 > - [rc-release-on-two-threads-races](../archive/rc-release-on-two-threads-races.md)
@@ -105,6 +110,22 @@ A fourth route was not probed: a fiber on `stdlib/scheduler_mt.tur` that
 holds an `rc` local across a `fiber-yield` and is stolen by another worker.
 TUR-E0022 covers `await`. Whether it covers a raw yield is PC0's first task.
 
+### Results (after PC1 and PC2, measured 2026-12-17)
+
+Same box, same Debug `tur`, same probes (appendix).
+
+| Probe | Before | After |
+| --- | --- | --- |
+| A, two threads under `gc-auto!`, archive collector | 20 crashes in 20 runs | exit 0 in 100 runs of 100; TSan clean |
+| A, two threads, emitted replica (`TUR_RCGC_FROM_ARCHIVE=0`) | crashes | exit 0 in 30 runs of 30; TSan clean in 5 runs |
+| G, 1 thread | 0.109 - 0.111 s | 0.110 s |
+| G, 2 threads | 3.07 - 3.83 s | 0.11 - 0.13 s |
+| G, 4 threads | 13.0 - 13.3 s (14.3 s on the day of PC1) | 0.112 - 0.119 s |
+| G, 4 threads, emitted replica | 18.3 s | 0.145 s |
+
+All three PC1 targets are met: 100 of 100, four threads within 1.5 times one
+thread (1.06 times), one thread no slower than before.
+
 ---
 
 ## 2. Design
@@ -142,6 +163,13 @@ Slots index a process-wide table of `GcThread *`. Slot 0 is a shared
 registry: a thread that cannot get a slot (table full) uses it. Slot 0
 behaves exactly as today's single registry does, so running out of slots
 costs speed, not correctness.
+
+> **As built:** slot 0 is "not registered" (`GC_SLOT_NONE`), so a zeroed
+> control block, which every block not made by `rc_alloc` is, never names a
+> record. The shared overflow registry is slot 1 (`GC_SLOT_SHARED`), and is
+> never collected: a collection would walk blocks other threads are using.
+> Per-thread records start at slot 2. The slot is `RC_RESERVED_GC_SLOT` in
+> `src/runtime/rc.h`.
 
 ### 2.2 The lock moves from the process to the owner
 
@@ -255,6 +283,15 @@ closes the count race, which exists today with or without this plan.
 
 ### PC1 -- per-thread records in the runtime archive
 
+> **Done 2026-12-17.** As 2.1-2.5 describe, with the slot encoding noted in
+> 2.1. The registry's spin lock is now test-and-test-and-set with a CPU pause.
+> `gc_all_blocks_count` and `gc_suspect_count` became the functions
+> `gc_thread_live_blocks()` and `gc_thread_suspect_count()` (the calling
+> thread's record) rather than macros: only four fixtures and one test script
+> read them, and a function is visible to `extern` declarations in inline C.
+> `(gc!)` creates the calling thread's record if it has none, so it always
+> counts a collection. Measurements are under "Results" in section 1.
+
 `src/runtime/gc.c`, `gc.h`, `rc.c`, `rc.h`.
 
 1. Add `GcThread`, the slot table and the slot bytes in the control block.
@@ -271,6 +308,12 @@ today's 37 ns per pass.
 
 ### PC2 -- the emitted replica and the JIT split
 
+> **Done 2026-12-17.** The replica follows `gc.c` function for function. It
+> keeps `gc_mode` and `gc_enabled` plain (c2mir has no atomic enum) and reads
+> its counters and the lazy trace flag through the `TUR_ATOMIC_*` macros.
+> 162 `expected.c` snapshots were regenerated; the diff is the collector
+> block only.
+
 A program that does not link `libturt_runtime.a` runs the copy of the
 collector that `emit_module.c` writes into it (around lines 20160-21000). It
 gets the same change, statement for statement. `rc-release-on-two-threads`
@@ -283,6 +326,12 @@ was fixed in both copies in one PR for the same reason.
 - `tur jit` has no thread-locals of its own (c2mir), so the new one needs a
   row in the TLS table of `tools/gen-runtime-split.py` and an accessor in
   `src/runtime/tur_tls.c`. Then regenerate `src/runtime/generated/`.
+
+  > **As built:** no row was needed. The JIT's runtime split forces the
+  > archive posture, so a JIT program runs the collector in
+  > `libturt_runtime.a`, which the host links, and its thread-local is the
+  > host's. `src/runtime/generated/` was regenerated for the replica's text
+  > all the same.
 - `--shared` builds keep one set of collector state per library
   (`emit_rcgc_global`, DEDUP-5). The slot table is per library too, so a
   host and a `.so` each have their own records per thread. Nothing new: it
@@ -296,6 +345,11 @@ where they were before the change.
 
 ### PC3 -- docs
 
+> **Done 2026-12-17.** gc-guide gained "Threads: one collector per thread"
+> and a known-gaps line for orphaned records; threading-guide gained "`rc<T>`
+> in a threaded program"; the `stdlib/forms/gc.tur` docstrings say which
+> thread they mean, and `stdlib/docstrings.tur` was regenerated.
+
 - `docs/guides/gc-guide.md`: the collector section, the limits list, and a
   short "threads" section saying what 2.6 says.
 - `docs/guides/threading-guide.md`: `rc` in a threaded program, and what
@@ -306,12 +360,103 @@ where they were before the change.
 
 ### PC4 (optional) -- no lock on the owner's own path
 
+> **Looked into 2026-12-17; not built.** The measurement and the design
+> problems it turned up are in "PC4 findings" below. The lock is worth about
+> 6.5 ns of a 47 ns allocate/free pass. Removing it safely means moving a
+> foreign-freed block's drop glue onto its owner thread, or using a
+> platform-specific asymmetric fence. Neither is worth 13% of the cheapest
+> `rc` operation there is.
+
 After PC1 the owner still pays an uncontended lock, the 7 ns of the archived
 report. It can go: the owner edits its vectors with no lock, and a foreign
 free pushes the block onto a lock-free list the owner drains at its next
 registry operation, the way allocators handle a cross-thread free. This is
 the only genuinely concurrent code in the plan, so it is last, optional, and
 gated on a measurement that says 7 ns in 37 is worth it.
+
+#### PC4 findings (2026-12-17)
+
+**What the lock costs.** Three builds of `src/runtime/gc.c` were linked into
+the same programs: as shipped; with `gc_spin_lock`/`gc_spin_unlock` emptied
+(the upper bound of what PC4 can save, and correct only with one thread); and
+with registration skipped entirely (the whole registry's cost, for scale).
+They ran pinned to one core, alternated, on a 4-core Linux x86-64 VM:
+
+| Program | As shipped | No lock | No registry |
+| --- | --- | --- | --- |
+| C loop calling the runtime: `rc_cb_alloc`, increment, two decrements (ns per pass, min / median of 12 best-of-9) | 46.6 / 48.4 | 39.8 / 42.0 | 34.5 / 36.1 |
+| Probe G, one thread, 3,000,000 passes (ms, min / median of 40) | 133 / 148 | 122 / 141 | 113 / 132 |
+
+So the two uncontended lock round-trips per pass (register and unregister,
+one locked exchange each) cost about 6.5 ns, or 13% of the bare loop. In
+probe G, which also runs the loop body, they cost 5-8%. The other half of the
+registry (`gc_self`, the checkpoint, the vector push and swap-remove) costs
+about as much again.
+
+**Why the plan's sketch is not enough.** "A foreign free pushes the block onto
+a list the owner drains" assumes the foreign thread can still drop the value
+and only defers the registry edit. It cannot. The owner's collection walks its
+blocks and calls `walk_fn(cb->value)`, and today it holds the record lock for
+the whole walk. That lock is what keeps a foreign `rc_cb_free` from dropping
+the value under it (`gc_unregister_block` runs before `rc_release_value`).
+Take the owner's lock away and the foreign thread has nothing to wait on. A
+correct version therefore needs all of these:
+
+- The foreign thread hands over the whole block. The owner drops the value
+  and frees it when it drains its list: at its next `rc` allocation or
+  collection, or at thread exit. That changes behaviour in the one case PC1
+  made safe. A moved `rc`'s drop glue would run on another thread, late, and
+  never if the owner blocks for good (a producer parked in `thread-join`
+  holds every value its consumers dropped).
+- The list needs a link. `value` cannot be it, because the owner may be
+  walking the block, so that means one `malloc` per foreign free, which is
+  cheap only because such frees are rare.
+- Thread exit closes the list with a sentinel (exchange), so a free that
+  races the exit falls back to the locked orphan path rather than pushing
+  onto a list nobody drains.
+- `suspects` keeps its lock. A foreign decrement buffers a candidate there
+  while the collector is on, and the owner's unregister removes buffered
+  blocks. The owner's free can skip the lock only when `gc_buffered` is
+  clear.
+- All of it twice, in the emitted replica too, where c2mir has no pointer
+  CAS of its own (`TUR_ATOMIC_*` would need one).
+
+The alternative that keeps drop glue where it is: the owner takes no lock but
+publishes an "in the registry" flag, and a foreign thread forces a fence on
+the owner before reading it (`membarrier(MEMBARRIER_CMD_PRIVATE_EXPEDITED)` on
+Linux, `FlushProcessWriteBuffers` on Windows). macOS and wasm have no
+supported equivalent, so it cannot be the only path.
+
+**A narrower race that existed when this was written, and a wider one.**
+The zombie transition in `rc_strong_decrement` (strong count to 0 while a
+`weak` is live) called `rc_release_value` without taking any record lock. Looked
+into the same day, the race turned out wider than that: it needs no `weak`. A
+block the owner has buffered as a candidate, handed to another thread and
+dropped there, was torn down by both threads whenever the owner collected at
+that moment. The owner's zombie sweep found it at strong count 0 and freed it
+while the dropping thread was still in `rc_strong_decrement` or `rc_cb_free`
+(ASan: use-after-free or double free on every run; glibc: `double free or
+corruption` 5 runs of 5 in the fixture below).
+
+Fixed 2026-12-17 in both copies: the last strong decrement on a thread that
+does not own the block takes the owner's lock, and at zero removes the block
+from the owner's registry and candidate buffer in the same critical section
+(`gc_release_last_foreign`). The owner's own last decrement pays one
+thread-local compare (C loop: 48.4 ns per pass before and after, median).
+Fixture `rc-moved-dropped-while-owner-collects`.
+
+The rest was the old owner's collection walking a moved block that the
+receiving thread is changing: it read children the other thread replaced and
+freed. No per-operation check can close that, because nothing tells the
+collector a block changed threads, so the hand-off became explicit: the
+receiving thread calls `(rc/adopt! r)`, which moves the whole reachable graph
+into its own record under the old owner's lock (resolved the same day,
+[gc-owner-walks-rc-graph-moved-to-another-thread](gc-owner-walks-rc-graph-moved-to-another-thread.md)).
+
+**If the registry ever needs to be cheaper.** The lock is half of the
+registry's cost. Not registering at all while the collector has never been
+on (D2, with its `gc-live-blocks` caveat) would take back twice as much, with
+no concurrent code at all. Revisit D2 before PC4.
 
 ---
 
@@ -329,6 +474,9 @@ gated on a measurement that says 7 ns in 37 is worth it.
   a program wants it.
 - **D4 -- slot table size.** 16 bits allow 65,535 records. A fixed table of
   4,096 pointers (32 KiB) with slot 0 as the overflow is the proposal.
+  **Decided:** 4,096 entries, with the overflow at slot 1 (2.1). Slots of
+  exited threads are recycled; 5,000 short-lived threads in a row reuse them
+  (`tests/turi/gc-per-thread.c`).
 
 ---
 
@@ -345,6 +493,14 @@ New fixtures, all compiled, all with `requires.leak-check` unless noted:
 | `gc-manual-collects-calling-thread-only` | `(gc!)` on `main` leaves a worker's cycle alone (2.6) |
 | `gc-stats-sum-over-threads` | the counters after two workers each collect |
 | `errors/thread-send-struct-with-rc`, `errors/thread-global-rc` | PC0 |
+
+> **As built:** `gc-collects-on-two-threads` (and its `-tsan` twin),
+> `rc-moved-to-thread-freed-there` and `gc-manual-collects-calling-thread-only`
+> are fixtures. The other three pin state a Turmeric program cannot see -- a
+> record's lifetime, a slot's reuse -- so they are cases of the C test
+> `tests/turi/gc-per-thread.c` (ctest `tur_gc_per_thread`): an exited
+> worker's record is freed, an orphaned record is freed by the thread that
+> drops its last block, and the stat counters sum over threads.
 
 The two-thread fixtures also carry `requires.tsan` twins, run by the TSan
 job (`TUR_TSAN=1`). `rc-release-on-two-threads` and every `gc-*` fixture stay
