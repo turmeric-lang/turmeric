@@ -4286,6 +4286,12 @@ Expr *elaborate_program_session(Arena *arena, SymbolTable *st,
     /* ...and each rebuild call R1 let an owner take over a local, now that
      * every body is whole (nothing reads into that local after the call). */
     elab_owned_check_rebuild_owners(&e, items, nforms);
+    /* owned-signatures-spike-plan: the whole-program summary pass.  From
+     * here on the emitter and the CPS pass see owned-containers' frees. */
+    if (g_opt_owned_sig && !g_interpret_mode) {
+        elab_ownsig_program(&e, items, nforms);
+        g_opt_owned_containers = true;
+    }
     prof_exit(PROF_TYPECLASS);
 
     /* cps-backend-n6 cross-function resume: gated whole-program reset-wrapping.

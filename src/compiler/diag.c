@@ -478,6 +478,7 @@ const char *diag_code_to_string(DiagCode code) {
         case TUR_E0720_ELEMENT_BORROW_KEPT:        return "TUR-E0720";
         case TUR_W0721_PLACE_NOT_DROPPED_THREADS:  return "TUR-W0721";
         case TUR_E0722_CONTAINER_GLOBAL_REASSIGNED: return "TUR-E0722";
+        case TUR_E0724_OWNER_NOT_PLACED:           return "TUR-E0724";
         case TUR_W0723_GLOBAL_NOT_SEND:            return "TUR-W0723";
         case TUR_E0400_CONTRACT_VIOLATED:          return "TUR-E0400";
         case TUR_E0401_POSTCOND_VIOLATED:          return "TUR-E0401";
@@ -700,6 +701,7 @@ DiagCode diag_code_from_string(const char *s) {
     if (strcmp(s, "TUR-E0720") == 0) return TUR_E0720_ELEMENT_BORROW_KEPT;
     if (strcmp(s, "TUR-W0721") == 0) return TUR_W0721_PLACE_NOT_DROPPED_THREADS;
     if (strcmp(s, "TUR-E0722") == 0) return TUR_E0722_CONTAINER_GLOBAL_REASSIGNED;
+    if (strcmp(s, "TUR-E0724") == 0) return TUR_E0724_OWNER_NOT_PLACED;
     if (strcmp(s, "TUR-W0723") == 0) return TUR_W0723_GLOBAL_NOT_SEND;
     if (strcmp(s, "TUR-E0400") == 0) return TUR_E0400_CONTRACT_VIOLATED;
     if (strcmp(s, "TUR-E0401") == 0) return TUR_E0401_POSTCOND_VIOLATED;
@@ -3863,6 +3865,26 @@ static const DiagExplanation diag_explanations_[] = {
       "See docs/archive/send-check-ignores-rc-inside-a-struct-or-global.md.\n",
     },
     /* Retired, but `tur explain` still knows the code, so say what it was. */
+    /* owned-signatures-spike-plan */
+    { TUR_E0724_OWNER_NOT_PLACED,
+      "TUR-E0724: the owner of a value could not be placed\n"
+      "\n"
+      "Under --enable=owned-sig every container has one owner, found from\n"
+      "each function's summary: its value is owned by the caller, or is a\n"
+      "view of a parameter; a parameter is borrowed, or consumed.  One walk\n"
+      "applies those summaries form by form.  Where it cannot say who owns a\n"
+      "value it stops here, and never guesses:\n"
+      "\n"
+      "  - a value used after it was moved (stored, pushed, returned);\n"
+      "  - a part moved out of its owner (a field or an element stored\n"
+      "    somewhere that outlives the read);\n"
+      "  - a view that outlives its owner;\n"
+      "  - a value owned on one path and borrowed on another.\n"
+      "\n"
+      "The ways out are the same each time: move the whole value, take the\n"
+      "part out with a take (`vec-pop!`, `mutmap-take!`), or share it with\n"
+      "`rc<T>`.  See docs/upcoming/owned-signatures-spike-plan.md.\n",
+    },
     { TUR_E0722_CONTAINER_GLOBAL_REASSIGNED,
       "TUR-E0722: a global that holds a container is reassigned (retired)\n"
       "\n"

@@ -33322,3 +33322,121 @@ void elab_owned_named_loop(Elab *e, Expr *letrec) {
         g_ov_cur_fn = saved;
     }
 }
+
+/* ------------------------------------------------------------------------
+ * owned-signatures-spike-plan: the type-directed frees, exported for
+ * elab_ownsig.c.  Nothing here decides who owns a value; each answers "what
+ * does freeing a value of this type take".
+ * ------------------------------------------------------------------------ */
+/* (Each runs with owned-containers' representation tests on: the frees are
+ * that feature's, and read the layouts it stores.) */
+static const AdtDef *osig_struct_def(const Type *t) {
+    const AdtDef *sd = ov_byval_struct(t);
+    if (!sd) return NULL;
+    OvKind k;
+    Type cst;
+    for (uint32_t fi = 0; fi < sd->ctors[0]->n_fields; fi++)
+        if (ov_cstruct_optc_field(sd, fi) || ov_slocal_csum_field(sd, fi, &cst) ||
+            (ov_struct_field_container(sd, fi, &k) && k != OC_NONE))
+            return sd;
+    return NULL;
+}
+
+/* 0 nothing to free; 1 a container; 2 a sum local with its own free; 3 a
+ * by-value struct, field by field; 4 a container of closures (not freed). */
+static int osig_drop_class(Elab *e, const Type *t, OvKind *kind) {
+    if (!t) return 0;
+    bool closures = false;
+    bool sflag = g_opt_owned_containers;
+    const Elab *so = g_ov_open_elab;
+    g_opt_owned_containers = true;
+    g_ov_open_elab = e;
+    int cls = 0;
+    *kind = OC_NONE;
+    if (t->kind == TY_FN || t->kind == TY_TYVAR) cls = 0;
+    else if (ov_dsum_def(t) || ov_optc_inner(t, NULL) || ov_csum_local_type(t)) cls = 2;
+    else if (ov_drop_eligible(t, kind, &closures) && *kind != OC_NONE) cls = closures ? 4 : 1;
+    else if (osig_struct_def(t)) cls = 3;
+    g_ov_open_elab = so;
+    g_opt_owned_containers = sflag;
+    return cls;
+}
+
+/* Does a value of `t` own heap memory this walk places an owner for? */
+bool osig_type_owns(Elab *e, const Type *t) {
+    OvKind k;
+    if (!t) return false;
+    if (osig_drop_class(e, t, &k) != 0) return true;
+    bool sflag = g_opt_owned_containers;
+    g_opt_owned_containers = true;
+    bool c = owned_container_type(t);
+    g_opt_owned_containers = sflag;
+    return c;
+}
+
+/* A sum whose payload a `match` can take out with nothing left to free: no
+ * box of its own (an optional container, a by-value sum of containers). */
+bool osig_type_unboxed_sum(Elab *e, const Type *t) {
+    OvKind k;
+    if (osig_drop_class(e, t, &k) != 2) return false;
+    bool sflag = g_opt_owned_containers;
+    g_opt_owned_containers = true;
+    bool boxed = ov_dsum_def(t) != NULL;
+    g_opt_owned_containers = sflag;
+    return !boxed;
+}
+
+bool osig_type_droppable(Elab *e, const Type *t) {
+    OvKind k;
+    int c = osig_drop_class(e, t, &k);
+    return c == 1 || c == 2 || c == 3;
+}
+
+/* The free of the local `v`, elaborated by name: `v` must be in scope. */
+Expr *osig_build_drop(Elab *e, Binding *v, Span span) {
+    OvKind kind;
+    int cls = osig_drop_class(e, &v->type, &kind);
+    bool sflag = g_opt_owned_containers;
+    const Elab *so = g_ov_open_elab;
+    g_opt_owned_containers = true;
+    g_ov_open_elab = e;
+    Expr *r = NULL;
+    if (cls == 1) {
+        r = ov_drop_call(e, v, NULL, kind, false, ov_elem_desc(&v->type),
+                         ov_mm_boxed_vals(&v->type), span);
+    } else if (cls == 2) {
+        r = ov_drop_call(e, v, NULL, OC_NONE, false, 0, false, span);
+    } else if (cls == 3) {
+        const AdtDef *sd = ov_byval_struct(&v->type);
+        Expr *calls[64];
+        uint32_t n = 0;
+        for (uint32_t fi = 0; fi < sd->ctors[0]->n_fields && n < 64; fi++) {
+            OvKind fk;
+            Type cst;
+            Expr *c = NULL;
+            if (ov_cstruct_optc_field(sd, fi)) c = ov_optc_field_drop_call(e, v, sd, fi, span);
+            else if (ov_slocal_csum_field(sd, fi, &cst))
+                c = ov_csum_field_drop_call(e, v, sd, fi, &cst, span);
+            else if (ov_struct_field_container(sd, fi, &fk) && fk != OC_NONE)
+                c = ov_field_drop_call(e, v, sd, fi, fk, span);
+            if (c) calls[n++] = c;
+        }
+        if (n == 1) r = calls[0];
+        else if (n > 1) {
+            r = expr_new(e->arena, EX_DO, calls[n - 1]->type, span);
+            r->as.do_.items = (Expr **)arena_alloc(e->arena, n * sizeof(Expr *));
+            memcpy(r->as.do_.items, calls, n * sizeof(Expr *));
+            r->as.do_.n = n;
+        }
+    }
+    g_ov_open_elab = so;
+    g_opt_owned_containers = sflag;
+    return r;
+}
+
+Expr *osig_drop_defer(Elab *e, Expr *call, Span span) { return ov_drop_defer(e, call, span); }
+
+void osig_retarget(Expr *x, const Binding *from, Binding *to) {
+    OvRetarget r = { from, to };
+    ov_retarget_visit(x, &r);
+}

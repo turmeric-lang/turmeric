@@ -588,6 +588,10 @@ typedef enum DiagCode {
      * the one it replaces; dropping it is not built, so it is refused --
      * a stopgap until plan P7 drops it instead. */
     TUR_E0722_CONTAINER_GLOBAL_REASSIGNED,
+    /* owned-signatures-spike-plan (--enable=owned-sig): the summary walk
+     * could not place the owner of a value -- a moved value used again, a
+     * part moved out of its owner, a view that outlives its owner. */
+    TUR_E0724_OWNER_NOT_PLACED,
     /* send-check-ignores-rc-inside-a-struct-or-global: a global whose type is
      * not Send (an rc, or a struct / sum / application holding one), not
      * `^thread-local`, in a program that can start threads.  Every thread

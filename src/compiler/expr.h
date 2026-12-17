@@ -1243,6 +1243,21 @@ struct Binding {
     const struct Expr  *owned_optc_init;
     /* owned-containers-plan: bit i set when parameter i is declared `^own`. */
     uint32_t            own_param_mask;
+    /* owned-signatures-spike-plan (elab_ownsig.c).  On a function binding,
+     * its summary: what its value is (OSIG_RET_*), the parameters that value
+     * may be or view, and the parameters it consumes.  On a local, its role
+     * in the walk. */
+    uint8_t             osig_ret;
+    uint32_t            osig_ret_params;
+    uint32_t            osig_consumed;
+    bool                osig_addr_taken;
+    uint8_t             osig_role;       /* OSIG_ROLE_* */
+    struct Binding     *osig_root;       /* a view's owner, or NULL */
+    bool                osig_whole;      /* a view of the whole of osig_root */
+    uint8_t             osig_moved;      /* OSIG_MV_* */
+    bool                osig_captured;
+    uint32_t            osig_param_idx;  /* 1-based, for a parameter */
+    struct Expr        *osig_first_move; /* where it was first moved */
     /* owned-containers-plan R1: every value this function returns is a
      * closure nobody else holds -- a lambda written in its body, a named
      * function, or the result of a call to another such function -- so R1

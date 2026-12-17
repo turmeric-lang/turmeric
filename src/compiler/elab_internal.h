@@ -2639,6 +2639,15 @@ Expr *elab_tailcall(Elab *e, const Form *call);
 struct TypeClassInstance *elab_sole_owner_drop_inst(Elab *e, const Type *t);
 Expr *elab_body_under_scope_drops(Elab *e, Expr *body, Span span);
 /* owned-containers-plan (elab_owned.c), --enable=owned-containers. */
+/* owned-signatures-spike-plan (elab_ownsig.c): the summary pass, and the
+ * type-directed frees it borrows from elab_owned.c. */
+void elab_ownsig_program(Elab *e, Expr **items, uint32_t n_items);
+bool osig_type_droppable(Elab *e, const Type *t);
+bool osig_type_owns(Elab *e, const Type *t);
+bool osig_type_unboxed_sum(Elab *e, const Type *t);
+Expr *osig_build_drop(Elab *e, Binding *v, Span span);
+Expr *osig_drop_defer(Elab *e, Expr *call, Span span);
+void osig_retarget(Expr *x, const Binding *from, Binding *to);
 bool owned_vec_type(const Type *t);
 bool owned_container_type(const Type *t);
 int64_t elab_owned_value_desc(const Type *t);

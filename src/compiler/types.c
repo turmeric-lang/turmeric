@@ -4213,7 +4213,7 @@ static bool adt_sr1_sum_candidate(const AdtDef *def) {
              * container field (nothing owns a container flag-off), where on
              * the carrier every node leaked. */
             if (f->full_type && f->full_type->kind == TY_APP &&
-                (g_opt_owned_containers ||
+                (g_opt_owned_containers || g_opt_owned_sig ||
                  !owned_container_type(f->full_type))) return false;
         }
     }

@@ -5212,7 +5212,7 @@ static bool box_uses_confined(const Expr *e, const Binding *b, bool confined) {
                         if (pt->bindings[j] &&
                             bc_kind_can_alias(pt->bindings[j]->type.kind) &&
                             pt->bindings[j]->type.kind != TY_CSTR &&
-                            (g_opt_owned_containers ||
+                            (g_opt_owned_containers || g_opt_owned_sig ||
                              !owned_container_type(&pt->bindings[j]->type)))
                             bc_push_alias(pt->bindings[j]);
                     if (pt->is_var && pt->var_binding)
