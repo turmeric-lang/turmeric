@@ -1204,7 +1204,7 @@ bool type_is_send(Type t);
 /* type_send_blocker(t): when `t` is not Send, a short phrase naming what makes
  * it so -- "field `r` of `Box` is `rc<int>`" -- for a diagnostic to append; NULL
  * when `t` is Send or is itself a non-Send kind (the type name says it all).
- * The string is static and is overwritten by the next call. */
+ * The string is interned and stays valid for the whole compilation. */
 const char *type_send_blocker(Type t);
 
 static inline bool type_is_sync(Type t) {

@@ -6826,7 +6826,7 @@ bool type_is_send(Type t) {
 }
 
 const char *type_send_blocker(Type t) {
-    static char buf[256];
+    char buf[256];
     if (send_kind_never(t.kind)) return NULL;
     SendWalk w;
     w.depth = 0;
@@ -6838,5 +6838,7 @@ const char *type_send_blocker(Type t) {
     else
         snprintf(buf, sizeof buf, "a field of `%s` is `%s`",
                  w.owner, w.what ? w.what : "?");
-    return buf;
+    /* Interned, not a static buffer: the result stays valid for the whole
+     * compilation (tests/check-static-cname-buffers.sh). */
+    return intern_type_name(buf);
 }
