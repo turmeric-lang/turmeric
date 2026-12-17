@@ -24,9 +24,7 @@
 ;;;
 ;;; Since: Phase TC1
 
-(defn slice-new [data : ptr<void> length : int]
-  #fx{}
-  : int
+(defn slice-new [data : ptr<void> length : int] #fx{} : int
   ```c
   struct { int64_t *p; size_t len; } *s = malloc(sizeof(*s));
   s->p = (int64_t*)(intptr_t)data;
@@ -46,9 +44,7 @@
 ;;;
 ;;; Since: Phase TC1
 
-(defn slice-len [s : int]
-  #fx{}
-  : int
+(defn slice-len [s : int] #fx{} : int
   ```c
   struct { int64_t *p; size_t len; } *slice = (void*)(intptr_t)s;
   return (int)slice->len;
@@ -67,9 +63,7 @@
 ;;;
 ;;; Since: Phase TC1
 
-(defn slice-get [s : int i : int]
-  #fx{}
-  : int
+(defn slice-get [s : int i : int] #fx{} : int
   ```c
   struct { int64_t *p; size_t len; } *slice = (void*)(intptr_t)s;
   if (i >= 0 && (size_t)i < slice->len) return (int64_t)slice->p[i];
@@ -86,9 +80,7 @@
 ;;;
 ;;; Since: Phase TC1
 
-(defn slice-free [s : int]
-  #fx{}
-  : void
+(defn slice-free [s : int] #fx{} : void
   ```c
   free((void*)(intptr_t)s);
   ```)
@@ -107,9 +99,7 @@
 ;;;
 ;;; Since: Phase TC1
 
-(defn slice-eq? [s1 : int s2 : int cmp-fn]
-  #fx{}
-  : bool
+(defn slice-eq? [s1 : int s2 : int cmp-fn] #fx{} : bool
   ```c
   struct { int64_t *p; size_t len; } *a = (void*)(intptr_t)s1;
   struct { int64_t *p; size_t len; } *b = (void*)(intptr_t)s2;

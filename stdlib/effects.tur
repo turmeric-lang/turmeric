@@ -178,7 +178,11 @@
 
 
 (defmacro with-write [& body]
-  (handle (do ~@body) (Write [s] k) (do (println s) (resume k nil))))
+  (handle (do ~@body)
+    (Write [s] k)
+    (do
+      (println s)
+      (resume k nil))))
 ;;; with-fail-panic -- handle the Fail effect by panicking with the message.
 ;;;
 ;;; Parameters:
@@ -221,9 +225,7 @@
 ;;;
 ;;; Since: Phase 19
 
-(defn read-int-console []
-  #fx{Unsafe}
-  : int
+(defn read-int-console [] #fx{Unsafe} : int
   ```c
   int _v = 0;
   scanf("%d", &_v);
@@ -276,7 +278,11 @@
 ;;; Since: Phase 19
 
 (defmacro with-stderr-log [& body]
-  (handle (do ~@body) (Log [level msg] k) (do (println msg) (resume k nil))))
+  (handle (do ~@body)
+    (Log [level msg] k)
+    (do
+      (println msg)
+      (resume k nil))))
 ;; with-silent-log -- suppress all log output
 ;;; with-silent-log -- handle the Log effect by suppressing all log output.
 ;;;

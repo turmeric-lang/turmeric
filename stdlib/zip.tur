@@ -545,14 +545,10 @@
 ;;; Since: generic-zipper-plan ZP1
 (defn zip/replace [T] [z : (ZipLoc T) node : T] : (ZipLoc T)
   (make-struct ZipLoc
-    :node
-    node
-    :path
-    (zip/-mark (.path z))
-    :end
-    (.end z)
-    :ops
-    (.ops z)))
+    :node node
+    :path (zip/-mark (.path z))
+    :end (.end z)
+    :ops (.ops z)))
 
 ;;; zip/edit -- replace the node at a location with a function of it.
 ;;;
@@ -788,13 +784,10 @@
 ;;; Since: generic-zipper-plan ZP2
 (defn zip/rose-ops [A] [] : (ZipOps (Rose A))
   (make-struct ZipOps
-    :branch?
-    (fn [r : (Rose A)] : bool true)
-    :children
-    (fn [r : (Rose A)] : (Cons (Rose A)) (.kids r))
-    :make-node
-    (fn [r : (Rose A) ks : (Cons (Rose A))] : (Rose A)
-      (make-struct Rose :label (.label r) :kids ks))))
+    :branch? (fn [r : (Rose A)] : bool true)
+    :children (fn [r : (Rose A)] : (Cons (Rose A)) (.kids r))
+    :make-node (fn [r : (Rose A) ks : (Cons (Rose A))] : (Rose A)
+                 (make-struct Rose :label (.label r) :kids ks))))
 
 ;;; zip/rose-zip -- open a zipper at the root of a rose tree.
 ;;;
@@ -859,12 +852,9 @@
 ;;; Since: generic-zipper-plan ZP3
 (defn zip/plated-ops [^Plated T] [] : (ZipOps T)
   (make-struct ZipOps
-    :branch?
-    (fn [x : T] : bool (plate-branch? x))
-    :children
-    (fn [x : T] : (Cons T) (plate-children x))
-    :make-node
-    (fn [x : T ks : (Cons T)] : T (plate-rebuild x ks))))
+    :branch? (fn [x : T] : bool (plate-branch? x))
+    :children (fn [x : T] : (Cons T) (plate-children x))
+    :make-node (fn [x : T ks : (Cons T)] : T (plate-rebuild x ks))))
 
 ;;; zip/plated -- open a zipper on a value of a Plated type.
 ;;;
@@ -927,8 +917,9 @@
 ;;;                  (fn [p : Pair xs : (Cons int)] : Pair ...))
 ;;;
 ;;; Since: generic-zipper-plan ZP4
-(defn zip/traversal [S A] [parts : (fn [S] (Cons A)) fill : (fn [S (Cons A)] S)] : (Traversal S
-                                                                                     A)
+(defn zip/traversal [S
+                     A] [parts : (fn [S] (Cons A))
+                         fill : (fn [S (Cons A)] S)] : (Traversal S A)
   (make-struct Traversal :parts parts :fill fill))
 
 ;;; zip/cursor -- open a cursor on the first element of a container.
@@ -952,16 +943,11 @@
     (if (tnil? xs)
       (None)
       (Some (make-struct ZipCursor
-              :shape
-              s
-              :lefts
-              (tnil)
-              :focus
-              (thead xs)
-              :rights
-              (ttail xs)
-              :trav
-              t)))))
+              :shape s
+              :lefts (tnil)
+              :focus (thead xs)
+              :rights (ttail xs)
+              :trav t)))))
 
 ;;; zip/cursor-focus -- the element a cursor is on.
 ;;;
@@ -992,16 +978,11 @@
 ;;; Since: generic-zipper-plan ZP4
 (defn zip/cursor-set [S A] [c : (ZipCursor S A) a : A] : (ZipCursor S A)
   (make-struct ZipCursor
-    :shape
-    (.shape c)
-    :lefts
-    (.lefts c)
-    :focus
-    a
-    :rights
-    (.rights c)
-    :trav
-    (.trav c)))
+    :shape (.shape c)
+    :lefts (.lefts c)
+    :focus a
+    :rights (.rights c)
+    :trav (.trav c)))
 
 ;;; zip/cursor-edit -- replace the element a cursor is on with a function of it.
 ;;;
@@ -1016,8 +997,8 @@
 ;;;   (zip/cursor-edit c (fn [x : int] : int (* x 2)))
 ;;;
 ;;; Since: generic-zipper-plan ZP4
-(defn zip/cursor-edit [S A] [c : (ZipCursor S A) f : (fn [A] A)] : (ZipCursor S
-                                                                     A)
+(defn zip/cursor-edit [S
+                       A] [c : (ZipCursor S A) f : (fn [A] A)] : (ZipCursor S A)
   (zip/cursor-set c (f (.focus c))))
 
 ;;; zip/cursor-next -- move to the next element.
@@ -1036,16 +1017,11 @@
   (if (tnil? (.rights c))
     (None)
     (Some (make-struct ZipCursor
-            :shape
-            (.shape c)
-            :lefts
-            (tcons-of (.focus c) (.lefts c))
-            :focus
-            (thead (.rights c))
-            :rights
-            (ttail (.rights c))
-            :trav
-            (.trav c)))))
+            :shape (.shape c)
+            :lefts (tcons-of (.focus c) (.lefts c))
+            :focus (thead (.rights c))
+            :rights (ttail (.rights c))
+            :trav (.trav c)))))
 
 ;;; zip/cursor-prev -- move to the previous element.
 ;;;
@@ -1063,16 +1039,11 @@
   (if (tnil? (.lefts c))
     (None)
     (Some (make-struct ZipCursor
-            :shape
-            (.shape c)
-            :lefts
-            (ttail (.lefts c))
-            :focus
-            (thead (.lefts c))
-            :rights
-            (tcons-of (.focus c) (.rights c))
-            :trav
-            (.trav c)))))
+            :shape (.shape c)
+            :lefts (ttail (.lefts c))
+            :focus (thead (.lefts c))
+            :rights (tcons-of (.focus c) (.rights c))
+            :trav (.trav c)))))
 
 ;;; zip/cursor-close -- write the elements back into the container.
 ;;;
@@ -1106,10 +1077,8 @@
 ;;; Since: generic-zipper-plan ZP4
 (defn zip/cons-traversal [A] [] : (Traversal (Cons A) A)
   (make-struct Traversal
-    :parts
-    (fn [xs : (Cons A)] : (Cons A) xs)
-    :fill
-    (fn [xs : (Cons A) ys : (Cons A)] : (Cons A) ys)))
+    :parts (fn [xs : (Cons A)] : (Cons A) xs)
+    :fill (fn [xs : (Cons A) ys : (Cons A)] : (Cons A) ys)))
 
 ;;; zip/-forest-labels -- internal: a forest's labels in pre-order, in front of acc.
 (defn zip/-forest-labels [A] [ks : (Cons (Rose A)) acc : (Cons A)] : (Cons A)
@@ -1133,10 +1102,8 @@
           kids  (zip/-fill-forest (.kids r) (if (tnil? xs) xs (ttail xs)))
           sibs  (zip/-fill-forest (ttail ks) (.rest kids))]
       (make-struct ZipFill
-        :built
-        (tcons-of (zip/rose label (.built kids)) (.built sibs))
-        :rest
-        (.rest sibs)))))
+        :built (tcons-of (zip/rose label (.built kids)) (.built sibs))
+        :rest (.rest sibs)))))
 
 ;;; zip/rose-labels -- the Traversal of a rose tree's labels, in pre-order.
 ;;;
@@ -1150,9 +1117,7 @@
 ;;; Since: generic-zipper-plan ZP4
 (defn zip/rose-labels [A] [] : (Traversal (Rose A) A)
   (make-struct Traversal
-    :parts
-    (fn [r : (Rose A)] : (Cons A)
-      (zip/-forest-labels (tcons-of r (tnil)) (tnil)))
-    :fill
-    (fn [r : (Rose A) xs : (Cons A)] : (Rose A)
-      (thead (.built (zip/-fill-forest (tcons-of r (tnil)) xs))))))
+    :parts (fn [r : (Rose A)] : (Cons A)
+             (zip/-forest-labels (tcons-of r (tnil)) (tnil)))
+    :fill (fn [r : (Rose A) xs : (Cons A)] : (Rose A)
+            (thead (.built (zip/-fill-forest (tcons-of r (tnil)) xs))))))

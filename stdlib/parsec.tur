@@ -719,7 +719,8 @@
         (let [_ lq2
               v (pair-first pair)]
           (mbind (apply-parser lq2 (pair-second pair))
-            (fn [qpair] (let [_ v] (mreturn (pair-new v (pair-second qpair)))))))))))
+            (fn [qpair]
+              (let [_ v] (mreturn (pair-new v (pair-second qpair)))))))))))
 ;;; then-left-raw -- carrier worker: run p then q, keeping p's result.
 
 (defn then-left-raw [p q] : ptr<void>
@@ -909,7 +910,10 @@
 ;;;
 ;;; Since: parsec-guide-plan
 
-(defn between [A L R] [left : (Parser L) right : (Parser R) p : (Parser A)] : (Parser A)
+(defn between [A L
+               R] [left : (Parser L)
+                   right : (Parser R)
+                   p : (Parser A)] : (Parser A)
   (:: (then-left-raw (then-parser-raw (:: left :int) (:: p :int))
         (:: right :int))
     :Parser))
@@ -1094,7 +1098,9 @@
 ;;; parse-fail__ -- internal: panic with parse-failure-message.
 
 (defn parse-fail__ [results s : cstr] : int
-  (do (panic (parse-failure-message results s)) 0))
+  (do
+    (panic (parse-failure-message results s))
+    0))
 ;;; parse-first -- the value of the first full parse, or a panic.
 ;;;
 ;;; A convenience for `main` and tests, where input that does not parse is a

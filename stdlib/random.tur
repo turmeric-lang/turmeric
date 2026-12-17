@@ -200,9 +200,7 @@
 ;; Get a random integer in range [min, max]
 
 
-(defn rand-int [min max]
-  #fx{Rand}
-  : int
+(defn rand-int [min max] #fx{Rand} : int
   ```c
   static int seeded = 0;
   if (!seeded) {
@@ -226,9 +224,7 @@
 ;; Get a random float in range [0, 1)
 ;; Returns value scaled by 10000 (divide by 10000.0 to get actual float)
 
-(defn rand-float []
-  #fx{Rand}
-  : int
+(defn rand-float [] #fx{Rand} : int
   ```c
   static int seeded = 0;
   if (!seeded) {
@@ -251,9 +247,7 @@
 ;;; Since: Phase 16
 ;; Roll a die with n sides (1 to n)
 
-(defn rand-die [sides]
-  #fx{Rand}
-  : int
+(defn rand-die [sides] #fx{Rand} : int
   ```c
   static int seeded = 0;
   if (!seeded) {
@@ -273,9 +267,7 @@
 ;;; Since: Phase 16
 ;; Random boolean (true or false)
 
-(defn rand-bool []
-  #fx{Rand}
-  : int
+(defn rand-bool [] #fx{Rand} : int
   ```c
   static int seeded = 0;
   if (!seeded) {

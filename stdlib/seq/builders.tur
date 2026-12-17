@@ -85,7 +85,10 @@
 (defn seq/range [start : int end : int] : int
   (seq-new (fn []
              (let [^mut i start]
-               (gen [] (while (< i end) (yield i) (set! i (+ i 1))))))))
+               (gen []
+                 (while (< i end)
+                   (yield i)
+                   (set! i (+ i 1))))))))
 ;;; seq/range-step -- integer range with a custom step.
 ;;;
 ;;; Parameters:
@@ -108,8 +111,12 @@
              (let [^mut i start]
                (gen []
                  (if (> step 0)
-                   (while (< i end) (yield i) (set! i (+ i step)))
-                   (while (> i end) (yield i) (set! i (+ i step)))))))))
+                   (while (< i end)
+                     (yield i)
+                     (set! i (+ i step)))
+                   (while (> i end)
+                     (yield i)
+                     (set! i (+ i step)))))))))
 ;;; seq/repeat -- infinite sequence repeating a single value.
 ;;;
 ;;; Parameters:
@@ -188,7 +195,10 @@
 (defn seq/iterate [init : int f : int] : int
   (seq-new (fn []
              (let [^mut cur init]
-               (gen [] (while true (yield cur) (set! cur (seq-call-fn1 f cur))))))))
+               (gen []
+                 (while true
+                   (yield cur)
+                   (set! cur (seq-call-fn1 f cur))))))))
 ;;; seq/unfold -- build a Seq by unfolding from a seed value.
 ;;;
 ;;; Parameters:

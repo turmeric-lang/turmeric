@@ -66,7 +66,9 @@
 
 (defn md/-skip-spaces [s : String i0 : int end : int] : int
   (let [^mut i i0]
-    (do (while (and (< i end) (= (string/byte-at s i) 32)) (set! i (+ i 1))) i)))
+    (do
+      (while (and (< i end) (= (string/byte-at s i) 32)) (set! i (+ i 1)))
+      i)))
 ;; ---- Character references ----------------------------------------------------
 ;; &name; (an HTML5 entity name), &#digits; (1-7) and &#xhex; (1-6).  A
 ;; reference to 0, a surrogate or a value past U+10FFFF stands for U+FFFD.
@@ -106,7 +108,9 @@
         d (if x (+ i 1) i)
         e (md/-run-end s d end (if x 6 7) (if x 1 0))]
     (if (and (> e d) (< e end) (= (string/byte-at s e) 59))
-      (do (md/-push-cp! b (md/-num-val s d e (if x 16 10))) (+ e 1))
+      (do
+        (md/-push-cp! b (md/-num-val s d e (if x 16 10)))
+        (+ e 1))
       -1)))
 ;;; md/-push-named! -- internal: append the named reference whose name starts at i; the index past its ; or -1.
 
@@ -122,7 +126,10 @@
           (string/release name)
           (match hit
             (Some t)
-            (do (builder/push-string! b t) (string/release t) (+ e 1))
+            (do
+              (builder/push-string! b t)
+              (string/release t)
+              (+ e 1))
             (None)
             -1)))
       -1)))
@@ -145,8 +152,13 @@
       (do
         (string/-push-range! b s run i)
         (let [r (builder/finish t)]
-          (do (builder/push-string! b r) (string/release r) e)))
-      (do (string/release (builder/finish t)) -1))))
+          (do
+            (builder/push-string! b r)
+            (string/release r)
+            e)))
+      (do
+        (string/release (builder/finish t))
+        -1))))
 ;;; md/-escape-at? -- internal: is the byte at j of s a backslash escaping an ASCII punctuation character?
 
 (defn md/-escape-at? [s : String j : int end : int] : bool
@@ -155,7 +167,10 @@
     (md/-punct? (string/byte-at s (+ j 1)))))
 ;;; md/-push-unescaped! -- internal: append [i, end) of s with backslash escapes and character references replaced.
 
-(defn md/-push-unescaped! [b : StringBuilder s : String i0 : int end : int] : void
+(defn md/-push-unescaped! [b : StringBuilder
+                           s : String
+                           i0 : int
+                           end : int] : void
   (let [^mut i   i0
         ^mut run i0]
     (do
@@ -170,7 +185,9 @@
                                                     i
                                                     end)]
                                             (if (> e 0)
-                                              (do (set! i e) (set! run e))
+                                              (do
+                                                (set! i e)
+                                                (set! run e))
                                               (set! i (+ i 1))))
               :else                       (set! i (+ i 1))))
       (string/-push-range! b s run end))))
@@ -178,7 +195,9 @@
 
 (defn md/-unescape [s : String i : int end : int] : String
   (let [b (builder/new)]
-    (do (md/-push-unescaped! b s i end) (builder/finish b))))
+    (do
+      (md/-push-unescaped! b s i end)
+      (builder/finish b))))
 ;; ---- Link reference pieces ---------------------------------------------------
 ;;; md/-scan-label -- internal: the end of the link label whose [ is at i: [ ... ] with at most 999 bytes inside and no unescaped bracket.
 
@@ -246,7 +265,9 @@
                 (and (= c 41) (> parens 0)) (do
                                               (set! j (+ j 1))
                                               (set! parens (- parens 1)))
-                (or (= c 41) (md/-ws? c))   (do (set! stop c) (set! go false))
+                (or (= c 41) (md/-ws? c))   (do
+                                              (set! stop c)
+                                              (set! go false))
                 :else                       (set! j (+ j 1)))))
       (cond (and (= j i) (not (= stop 41))) -1 (not (= parens 0)) -1 :else j))))
 ;;; md/-scan-dest -- internal: the end of the link destination at i, or -1.
@@ -294,7 +315,9 @@
           (set! j (+ j 1))))
       (let [raw    (builder/finish b)
             folded (unicode/fold-case raw)]
-        (do (string/release raw) folded)))))
+        (do
+          (string/release raw)
+          folded)))))
 ;; ---- HTML tags -----------------------------------------------------------------
 ;; The open and close tags CommonMark recognises (spec section 6.6): a tag
 ;; name, then attributes, each a name with an optional unquoted, '' or ""
@@ -365,7 +388,10 @@
       (let [^mut j t
             ^mut a (md/-attr-end s t end)]
         (do
-          (while (> a 0) (do (set! j a) (set! a (md/-attr-end s j end))))
+          (while (> a 0)
+            (do
+              (set! j a)
+              (set! a (md/-attr-end s j end))))
           (let [k  (md/-skip-ws s j end)
                 k2 (if (= (md/-byte s k) 47) (+ k 1) k)]
             (if (= (md/-byte s k2) 62) (+ k2 1) -1)))))))
@@ -377,7 +403,8 @@
     (let [t (md/-tag-name-end s (+ i 2) end)]
       (if (< t 0)
         -1
-        (let [k (md/-skip-ws s t end)] (if (= (md/-byte s k) 62) (+ k 1) -1))))))
+        (let [k (md/-skip-ws s t end)]
+          (if (= (md/-byte s k) 62) (+ k 1) -1))))))
 ;;; md/-lower-run -- internal: the letters and digits from i of s, lower-cased, as a fresh String.
 
 (defn md/-lower-run [s : String i0 : int end : int] : String
@@ -400,7 +427,10 @@
       (builder/push-byte! b 124)
       (let [needle (builder/finish b)
             hit    (some? (string/index-of hay needle))]
-        (do (string/release needle) (string/release hay) hit)))))
+        (do
+          (string/release needle)
+          (string/release hay)
+          hit)))))
 ;; ---- Raw inline HTML (spec section 6.6) ------------------------------------------
 ;;; md/-find-from -- internal: the index of the bytes of needle in [i, end) of s, or -1.
 
@@ -411,13 +441,17 @@
             (if (<= (+ p (string/len n)) end) p -1)
             (None)
             -1)]
-    (do (string/release n) r)))
+    (do
+      (string/release n)
+      r)))
 ;;; md/-has-cstr-at? -- internal: do the bytes of lit occur in s at i?
 
 (defn md/-has-cstr-at? [s : String lit : cstr i : int] : bool
   (let [n (string/from-cstr lit)
         r (string/starts-with-at? s n i)]
-    (do (string/release n) r)))
+    (do
+      (string/release n)
+      r)))
 ;;; md/-utf8-next -- internal: the index past the well-formed UTF-8 sequence at i, when it ends by end; else -1.
 
 (defn md/-utf8-next [s : String i : int end : int] : int
@@ -642,7 +676,9 @@
 (defn md/-dest-string [s : String i : int end : int] : String
   (let [raw (md/-unescape s i end)
         out (md/-normalize-uri raw)]
-    (do (string/release raw) out)))
+    (do
+      (string/release raw)
+      out)))
 ;; ---- GFM tables (markdown-library-plan M3) -------------------------------------
 ;; The row and delimiter-row scanners of cmark-gfm's table extension
 ;; (extensions/ext_scanners.re), over one line [i, end) with no line ending.
@@ -657,7 +693,9 @@
 
 (defn md/-skip-table-space [s : String i0 : int end : int] : int
   (let [^mut i i0]
-    (do (while (md/-table-space? (md/-byte-in s i end)) (set! i (+ i 1))) i)))
+    (do
+      (while (md/-table-space? (md/-byte-in s i end)) (set! i (+ i 1)))
+      i)))
 ;;; md/-table-marker-end -- internal: past a delimiter-row cell at i (spaces, an optional :, one or more -, an optional :, spaces), or -1.
 
 (defn md/-table-marker-end [s : String i : int end : int] : int
@@ -688,7 +726,9 @@
                                                     end)
                                                 (set! r 1)
                                                 (set! e
-                                                  (md/-table-marker-end s p end))))
+                                                  (md/-table-marker-end s
+                                                    p
+                                                    end))))
               :else                         (set! r (if (>= e end) 1 0))))
       (= r 1))))
 ;;; md/-cell-end -- internal: the end of a table cell's text at i: before the first pipe that no backslash precedes.
@@ -721,7 +761,9 @@
           (set! i (+ i 1))))
       (let [raw (builder/finish out)
             t   (string/trim raw)]
-        (do (string/release raw) t)))))
+        (do
+          (string/release raw)
+          t)))))
 ;;; md/-new-cells -- internal: an empty Vec of cell texts.
 
 (defn md/-new-cells [] : (Vec String) (vec-new))
@@ -741,5 +783,7 @@
             (set! offset (+ ce pm))
             (when (= pm 0) (set! go false)))))
       (if (or (not (= offset end)) (= (vec-len cells) 0))
-        (do (string/release-all cells) (none))
+        (do
+          (string/release-all cells)
+          (none))
         (some cells)))))

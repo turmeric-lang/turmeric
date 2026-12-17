@@ -422,9 +422,7 @@
 ;;;
 ;;; Since: Phase D2
 
-(defn csv/read-file-with-delim [path : cstr delim : int]
-  #fx{FS}
-  : int
+(defn csv/read-file-with-delim [path : cstr delim : int] #fx{FS} : int
   ```c
   /* Validate delimiter */
   if (delim == 0 || delim == '"' || delim == '\n' || delim == '\r') return 0;
@@ -493,9 +491,7 @@
 ;;;
 ;;; Since: Phase B2
 
-(defn csv/read-file [path : cstr]
-  #fx{FS}
-  : int
+(defn csv/read-file [path : cstr] #fx{FS} : int
   ```c
   return csv_slread_hyfile_hywith_hydelim(path, 44);
   ```)
@@ -516,9 +512,9 @@
 ;;;
 ;;; Since: Phase D2
 
-(defn csv/write-file-with-delim [path : cstr rows : int delim : int]
-  #fx{FS}
-  : int
+(defn csv/write-file-with-delim [path : cstr
+                                 rows : int
+                                 delim : int] #fx{FS} : int
   ```c
   /* Validate delimiter */
   if (delim == 0 || delim == '"' || delim == '\n' || delim == '\r') return -1;
@@ -565,9 +561,7 @@
 ;;;
 ;;; Since: Phase B2
 
-(defn csv/write-file [path : cstr rows : int]
-  #fx{FS}
-  : int
+(defn csv/write-file [path : cstr rows : int] #fx{FS} : int
   ```c
   return csv_slwrite_hyfile_hywith_hydelim(path, rows, 44);
   ```)

@@ -1249,21 +1249,64 @@ defn main [] : int
 
 ## Indentation Style
 
-Follow Clojure-style indentation rules:
+`tur fmt` is the reference for every rule below; the
+[formatter guide](docs/guides/formatter-guide.md#formatting-rules) has the full
+set.
 
-### Regular function calls -- align args under the first arg
+### Line width -- 80 columns
 
-When a call spans multiple lines, every argument after the first is indented to
-the column of the first argument (one past the opening `(`).
+Lines stay within **80 columns**. The only exceptions are things that cannot
+be broken: a long string literal or URL, a comment, an inline-C line.
+
+### Regular function calls -- 2-space argument indent
+
+When a call does not fit on one line, the head and the first argument stay on
+the opening line, and every later argument goes on a line of its own, indented
+**2 spaces** past the opening `(` -- the same indent a body gets. Do not align
+arguments under the first one: that pushes every level of nesting right by the
+width of the function's name.
 
 ```turmeric
 (some-long-fn arg1
-              arg2
-              arg3)
+  arg2
+  arg3)
 
-(println (str-concat "Hello, "
-                     name))
+(println (str-concat "Hello there, my good friend "
+           (str-concat name ", and welcome!")))
 ```
+
+### Key/value pairs -- one pair per line, value on its key's line
+
+Trailing keyword arguments stay with their keyword, one pair per line, and a
+list of plain names (an import's `:refer`, a manifest's `:exports`) fills its
+lines rather than taking one line per name:
+
+```turmeric
+(import raylib/core
+  :refer [init-window window-should-close begin-drawing end-drawing
+          clear-background set-target-fps])
+```
+
+A key and its value share a line when the value fits there. A map value that
+does not fit opens a block: the brace stays on the key's line, the entries go
+2 spaces past the key, one per line, with the values lined up in a column:
+
+```turmeric
+(defscript
+  :spices #map{
+    "raylib" #map{
+      :url    "https://github.com/turmeric-lang/turmeric-spices"
+      :ref    "main"
+      :subdir "spices/raylib"}
+    "test"   #map{:path "../test"}})
+```
+
+### One line is one expression
+
+A body of two or more forms -- a `defn` that prints and then returns, a `do`
+of `set!`s, a `when` with several statements -- is never written on one line,
+however short. Keep the blank lines that group a body (a `defmodule`'s
+imports apart from its definitions); one is enough.
 
 ### Special forms and macros -- 2-space body indent
 
@@ -1318,15 +1361,15 @@ Bad -- name and value (or name/type/value) split across lines:
   ...)
 ```
 
-If a single binding's value is too long to fit on one line, indent the
-continuation under the value's starting column rather than breaking before
-the value:
+If a single binding's value is too long to fit on one line, break inside the
+value (a call's later arguments 2 past its opening `(`) rather than before
+it:
 
 ```turmeric
 (let [x   1
       foo (some-long-fn arg1
-                        arg2
-                        arg3)
+            arg2
+            arg3)
       y   2]
   ...)
 ```
@@ -1348,8 +1391,8 @@ Each sub-expression follows its own rule at its own column.
   ...)
 
 (foo (bar a
-          b)   ; bar args: aligned with a
-     c)        ; foo args: aligned with (bar ...
+       b)      ; bar args: 2 past the ( of (bar
+  c)           ; foo args: 2 past the ( of (foo
 ```
 
 ## Inline C Block Style Rule

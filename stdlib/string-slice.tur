@@ -166,7 +166,11 @@
 ;; None of these allocates.
 ;;; slice/-match-at -- internal: do bytes [k, n) of p equal sl's from at+k on?
 
-(defn slice/-match-at [sl : StringSlice p : String at : int k : int n : int] : bool
+(defn slice/-match-at [sl : StringSlice
+                       p : String
+                       at : int
+                       k : int
+                       n : int] : bool
   (if (>= k n)
     true
     (if (= (slice/byte-at sl (+ at k)) (string/byte-at p k))
@@ -195,7 +199,10 @@
       (slice/-match-at sl prefix at 0 n))))
 ;;; slice/-index-of-loop -- internal: first match of needle at i..last.
 
-(defn slice/-index-of-loop [sl : StringSlice needle : String i : int last : int] : (Option int)
+(defn slice/-index-of-loop [sl : StringSlice
+                            needle : String
+                            i : int
+                            last : int] : (Option int)
   (if (> i last)
     (none)
     (if (slice/starts-with-at? sl needle i)
@@ -217,7 +224,9 @@
 ;;;   (slice/index-of-from (string/slice (string/from-cstr "a,b,c") 0 5) (string/from-cstr ",") 2)  ; => (some 3)
 ;;;
 ;;; Since: markdown-library-plan S2
-(defn slice/index-of-from [sl : StringSlice needle : String start : int] : (Option int)
+(defn slice/index-of-from [sl : StringSlice
+                           needle : String
+                           start : int] : (Option int)
   (slice/-index-of-loop sl
     needle
     (if (< start 0) 0 start)
@@ -241,7 +250,9 @@
   (slice/index-of-from sl needle 0))
 ;;; slice/-last-index-of-loop -- internal: last match of needle at i down to 0.
 
-(defn slice/-last-index-of-loop [sl : StringSlice needle : String i : int] : (Option int)
+(defn slice/-last-index-of-loop [sl : StringSlice
+                                 needle : String
+                                 i : int] : (Option int)
   (if (< i 0)
     (none)
     (if (slice/starts-with-at? sl needle i)
@@ -266,7 +277,10 @@
   (slice/-last-index-of-loop sl needle (- (slice/len sl) (string/len needle))))
 ;;; slice/-index-of-byte-loop -- internal: first i in [i, n) holding byte b.
 
-(defn slice/-index-of-byte-loop [sl : StringSlice b : int i : int n : int] : (Option int)
+(defn slice/-index-of-byte-loop [sl : StringSlice
+                                 b : int
+                                 i : int
+                                 n : int] : (Option int)
   (if (>= i n)
     (none)
     (if (= (slice/byte-at sl i) b)
@@ -288,7 +302,9 @@
 ;;;   (slice/index-of-char-from (string/slice (string/from-cstr "a]b]") 0 4) #\] 2)  ; => (some 3)
 ;;;
 ;;; Since: markdown-library-plan S2
-(defn slice/index-of-char-from [sl : StringSlice c : Char start : int] : (Option int)
+(defn slice/index-of-char-from [sl : StringSlice
+                                c : Char
+                                start : int] : (Option int)
   (slice/-index-of-byte-loop sl
     (char->int c)
     (if (< start 0) 0 start)
@@ -338,7 +354,9 @@
 ;;;   (slice/span-while (string/slice (string/from-cstr "x  abc") 1 5) 0 space?)  ; => 2
 ;;;
 ;;; Since: markdown-library-plan S2
-(defn slice/span-while [sl : StringSlice start : int pred : (fn [Char] bool)] : int
+(defn slice/span-while [sl : StringSlice
+                        start : int
+                        pred : (fn [Char] bool)] : int
   (let [n (slice/len sl)]
     (slice/-span-loop sl pred (if (< start 0) 0 (if (> start n) n start)) n)))
 ;;; slice/-run-loop -- internal: first i in [i, n) not holding byte b, else n.
@@ -428,7 +446,9 @@
       (vec-push! out (slice/sub sl start (- i start)))
       (slice/-split-char-loop sl c out (+ i 1)))
     (None)
-    (do (vec-push! out (slice/sub sl start (- (slice/len sl) start))) out)))
+    (do
+      (vec-push! out (slice/sub sl start (- (slice/len sl) start)))
+      out)))
 ;;; slice/split-char -- zero-copy views of the parts of sl between each c.
 ;;;
 ;;; string/split-char for a slice, without the copies: empty parts are kept,
@@ -453,7 +473,9 @@
 
 (defn slice/-release-loop [v : (Vec StringSlice) i : int n : int] : void
   (when (< i n)
-    (do (slice/release (vec-get v i)) (slice/-release-loop v (+ i 1) n))))
+    (do
+      (slice/release (vec-get v i))
+      (slice/-release-loop v (+ i 1) n))))
 ;;; slice/release-all -- release every StringSlice in v, then free v itself.
 ;;;
 ;;; The one call that frees what string/line-slices and slice/split-char
@@ -468,7 +490,9 @@
 ;;;
 ;;; Since: markdown-library-plan S3
 (defn slice/release-all [v : (Vec StringSlice)] : void
-  (do (slice/-release-loop v 0 (vec-len v)) (vec-free v)))
+  (do
+    (slice/-release-loop v 0 (vec-len v))
+    (vec-free v)))
 ;; ---- Zero-copy trims and parse-int (markdown-library-plan S4) --------------
 ;; The trims return a sub-slice of sl over the same parent String: no bytes
 ;; are copied, and the caller releases the new slice as well as sl.
@@ -509,7 +533,8 @@
 ;;;
 ;;; Since: markdown-library-plan S4
 (defn slice/trim-start [sl : StringSlice] : StringSlice
-  (let [i (slice/span-while sl 0 space?)] (slice/sub sl i (- (slice/len sl) i))))
+  (let [i (slice/span-while sl 0 space?)]
+    (slice/sub sl i (- (slice/len sl) i))))
 ;;; slice/trim-end -- a view of sl without its trailing ASCII whitespace.
 ;;;
 ;;; Parameters:
@@ -526,7 +551,10 @@
   (slice/sub sl 0 (slice/-trim-end-loop sl 0 (slice/len sl))))
 ;;; slice/-parse-digits -- internal: string/-parse-digits for a slice.
 
-(defn slice/-parse-digits [sl : StringSlice i : int n : int acc : int] : (Option int)
+(defn slice/-parse-digits [sl : StringSlice
+                           i : int
+                           n : int
+                           acc : int] : (Option int)
   (if (>= i n)
     (some acc)
     (let [d (char->digit (int->char (slice/byte-at sl i)))]

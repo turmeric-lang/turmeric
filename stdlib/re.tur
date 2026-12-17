@@ -108,7 +108,9 @@
 (defn re-cstr-eq-loop [a : cstr b : cstr i : int n : int] : bool
   (if (>= i n)
     true
-    (if (= (cstr-nth a i) (cstr-nth b i)) (re-cstr-eq-loop a b (+ i 1) n) false)))
+    (if (= (cstr-nth a i) (cstr-nth b i))
+      (re-cstr-eq-loop a b (+ i 1) n)
+      false)))
 
 (defn re-cstr-eq? [a : cstr b : cstr] : bool
   (let [la (cstr-len a)
@@ -263,21 +265,27 @@
 (defn re-scan-name-end [input : cstr len : int pos : int] : int
   (if (>= pos len)
     pos
-    (if (= (cstr-nth input pos) 58) pos (re-scan-name-end input len (+ pos 1)))))
+    (if (= (cstr-nth input pos) 58)
+      pos
+      (re-scan-name-end input len (+ pos 1)))))
 
 (defn re-posix-ranges [name : cstr acc : RxCls] : RxCls
   (cond (re-cstr-eq? name "digit")  (RxClsRange 48 57 acc)
         (re-cstr-eq? name "alpha")  (RxClsRange 65 90 (RxClsRange 97 122 acc))
         (re-cstr-eq? name "alnum")  (RxClsRange 48
                                       57
-                                      (RxClsRange 65 90 (RxClsRange 97 122 acc)))
+                                      (RxClsRange 65
+                                        90
+                                        (RxClsRange 97 122 acc)))
         (re-cstr-eq? name "upper")  (RxClsRange 65 90 acc)
         (re-cstr-eq? name "lower")  (RxClsRange 97 122 acc)
         (re-cstr-eq? name "space")  (RxClsRange 9 13 (RxClsRange 32 32 acc))
         (re-cstr-eq? name "blank")  (RxClsRange 9 9 (RxClsRange 32 32 acc))
         (re-cstr-eq? name "xdigit") (RxClsRange 48
                                       57
-                                      (RxClsRange 65 70 (RxClsRange 97 102 acc)))
+                                      (RxClsRange 65
+                                        70
+                                        (RxClsRange 97 102 acc)))
         :else                       acc))
 
 (defn re-posix-open? [input : cstr len : int pos : int] : bool
@@ -332,11 +340,16 @@
 (defn re-concat-end? [input : cstr len : int pos : int] : bool
   (if (>= pos len)
     true
-    (let [c (cstr-nth input pos)] (if (= c 124) true (if (= c 41) true false)))))
+    (let [c (cstr-nth input pos)]
+      (if (= c 124) true (if (= c 41) true false)))))
 ;; ================= parser: single self-recursive function =================
 ;; modes: 0 alt, 1 alt-loop, 2 concat, 3 concat-loop, 4 repeat, 5 atom
 
-(defn re-parse-go [input : cstr len : int pos : int mode : int acc : Regex] : RxParse
+(defn re-parse-go [input : cstr
+                   len : int
+                   pos : int
+                   mode : int
+                   acc : Regex] : RxParse
   (cond (= mode 0) (match (re-parse-go input len pos 2 (REmpty))
                      (RxPR r1 p1)
                      (re-parse-go input len p1 1 r1))
@@ -574,7 +587,9 @@
 (defn re/wrap-paren [p : cstr] : cstr
   (let [open (str-concat "(" p)
         out  (str-concat open ")")]
-    (do (str-free (:: open int)) out)))
+    (do
+      (str-free (:: open int))
+      out)))
 ;;; re/union-acc -- internal: right-fold the rest onto acc, joining with "|".
 
 (defn re/union-acc [acc : cstr patterns : int] : cstr
@@ -582,7 +597,9 @@
     acc
     (let [p (list-head patterns)]
       (if (= p 0)
-        (do (str-free (:: acc int)) (:: 0 cstr))
+        (do
+          (str-free (:: acc int))
+          (:: 0 cstr))
         (let [bar  (str-concat acc "|")
               wrap (re/wrap-paren (:: p cstr))
               out  (str-concat bar wrap)]
@@ -636,16 +653,17 @@
   (let [pat (re/union-patterns patterns)]
     (if (= (:: pat int) 0)
       (RNever)
-      (let [r (re/compile pat)] (do (str-free (:: pat int)) r)))))
+      (let [r (re/compile pat)]
+        (do
+          (str-free (:: pat int))
+          r)))))
 ;; ---------------------------------------------------------------------------
 ;; Autolink hint -- consumed by `tur build` / `tur run` (src/main.c): re/replace-all
 ;; builds in a StringBuilder, which lives in src/runtime/tur_string.c.  The same
 ;; marker string.tur carries; a bare .c named twice is compiled once.
 ;;; re-autolink-hint -- internal marker triggering tur_string.c compilation.
 
-(defn re-autolink-hint []
-  #fx{Unsafe}
-  : int
+(defn re-autolink-hint [] #fx{Unsafe} : int
   ```c
   /* __tur_autolink__: src/runtime/tur_string.c src/runtime/rt_alloc.c -Isrc/runtime */
   return 0;

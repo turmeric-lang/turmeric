@@ -43,7 +43,10 @@
 ;;;
 ;;; Since: v2
 
-(defn range-fmt-string [lo-kind : int lo-val : int hi-kind : int hi-val : int] : String
+(defn range-fmt-string [lo-kind : int
+                        lo-val : int
+                        hi-kind : int
+                        hi-val : int] : String
   (string/adopt-cstr (range-fmt lo-kind lo-val hi-kind hi-val)))
 ;;; range->str-string -- render a Range in interval notation, as an owned String.
 ;;;

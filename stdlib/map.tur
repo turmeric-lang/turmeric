@@ -56,9 +56,7 @@
 ;;;
 ;;; Since: Phase TM0
 
-(defn map-new [K V] []
-  #fx{}
-  : (Map K V)
+(defn map-new [K V] [] #fx{} : (Map K V)
   ```c
   struct { void *hamt; } *m = malloc(sizeof(*m));
   m->hamt = tur_hamt_new();
@@ -75,18 +73,14 @@
 (defn map-empty-for [^Hash K ^MapKey K V] [k :K v :V] : (Map K V) (map-new))
 ;;; map-hamt -- internal accessor for the HAMT backing store.
 
-(defn map-hamt [K V] [m (Map K V)]
-  #fx{}
-  :ptr<void>
+(defn map-hamt [K V] [m (Map K V)] #fx{} :ptr<void>
   ```c
   struct { void *hamt; } *map = (void*)(intptr_t)m;
   return map->hamt;
   ```)
 ;;; map-wrap -- internal constructor from a HAMT pointer.
 
-(defn map-wrap [K V] [h :ptr<void>]
-  #fx{}
-  : (Map K V)
+(defn map-wrap [K V] [h :ptr<void>] #fx{} : (Map K V)
   ```c
   struct { void *hamt; } *m = malloc(sizeof(*m));
   m->hamt = (void*)(intptr_t)h;
@@ -105,14 +99,13 @@
 ;;; comparator and ownership flag.
 
 
-(defn map-assoc-eq-o [K V] [m (Map K V)
-                            h :int
-                            key :int
-                            ^own val :V
-                            keyeq
-                            owned :int]
-  #reads m
-  : (Map K V)
+(defn map-assoc-eq-o [K
+                      V] [m (Map K V)
+                          h :int
+                          key :int
+                          ^own val :V
+                          keyeq
+                          owned :int] #reads m : (Map K V)
   ```c
   struct { void *hamt; } *map = (void *)(intptr_t)m;
   void *new_hamt;
@@ -140,9 +133,12 @@
   ```)
 ;;; map-get-eq-o -- raw lookup: explicit hash, boxed carrier key, comparator.
 
-(defn map-get-eq-o [K V] [m (Map K V) h :int key :int keyeq owned :int]
-  #reads m
-  : V
+(defn map-get-eq-o [K
+                    V] [m (Map K V)
+                        h :int
+                        key :int
+                        keyeq
+                        owned :int] #reads m : V
   ```c
   struct { void *hamt; } *map = (void *)(intptr_t)m;
   return tur_hamt_get_eq_o(map->hamt, (uint64_t)h,
@@ -151,9 +147,12 @@
   ```)
 ;;; map-has-eq-o? -- raw existence test: explicit hash, boxed carrier key.
 
-(defn map-has-eq-o? [K V] [m (Map K V) h :int key :int keyeq owned :int]
-  #reads m
-  : bool
+(defn map-has-eq-o? [K
+                     V] [m (Map K V)
+                         h :int
+                         key :int
+                         keyeq
+                         owned :int] #reads m : bool
   ```c
   struct { void *hamt; } *map = (void *)(intptr_t)m;
   return tur_hamt_has_eq_o(map->hamt, (uint64_t)h, key,
@@ -161,9 +160,12 @@
   ```)
 ;;; map-dissoc-eq-o -- raw removal: explicit hash, boxed carrier key, comparator.
 
-(defn map-dissoc-eq-o [K V] [m (Map K V) h :int key :int keyeq owned :int]
-  #reads m
-  : (Map K V)
+(defn map-dissoc-eq-o [K
+                       V] [m (Map K V)
+                           h :int
+                           key :int
+                           keyeq
+                           owned :int] #reads m : (Map K V)
   ```c
   struct { void *hamt; } *map = (void *)(intptr_t)m;
   void *new_hamt = tur_hamt_del_eq_o(map->hamt, (uint64_t)h, key,
@@ -204,13 +206,12 @@
 ;;; Since: TCE4
 
 
-(defn map-assoc-eq [K V] [m (Map K V)
-                          h :int
-                          key :K
-                          ^own val :V
-                          keyeq : (c-fn [K K] bool)]
-  #reads m
-  : (Map K V)
+(defn map-assoc-eq [K
+                    V] [m (Map K V)
+                        h :int
+                        key :K
+                        ^own val :V
+                        keyeq : (c-fn [K K] bool)] #reads m : (Map K V)
   ```c
   struct { void *hamt; } *map = (void *)(intptr_t)m;
   void *new_hamt = tur_hamt_set_eq(map->hamt, (uint64_t)h, key,
@@ -236,9 +237,11 @@
 ;;;
 ;;; Since: TCE4
 
-(defn map-get-eq [K V] [m (Map K V) h :int key :K keyeq : (c-fn [K K] bool)]
-  #reads m
-  : V
+(defn map-get-eq [K
+                  V] [m (Map K V)
+                      h :int
+                      key :K
+                      keyeq : (c-fn [K K] bool)] #reads m : V
   ```c
   struct { void *hamt; } *map = (void *)(intptr_t)m;
   return tur_hamt_get_eq(map->hamt, (uint64_t)h,
@@ -261,9 +264,11 @@
 ;;;
 ;;; Since: TCE4
 
-(defn map-has-eq? [K V] [m (Map K V) h :int key :K keyeq : (c-fn [K K] bool)]
-  #reads m
-  : bool
+(defn map-has-eq? [K
+                   V] [m (Map K V)
+                       h :int
+                       key :K
+                       keyeq : (c-fn [K K] bool)] #reads m : bool
   ```c
   struct { void *hamt; } *map = (void *)(intptr_t)m;
   return tur_hamt_has_eq(map->hamt, (uint64_t)h, key,
@@ -285,9 +290,11 @@
 ;;;
 ;;; Since: TCE4
 
-(defn map-dissoc-eq [K V] [m (Map K V) h :int key :K keyeq : (c-fn [K K] bool)]
-  #reads m
-  : (Map K V)
+(defn map-dissoc-eq [K
+                     V] [m (Map K V)
+                         h :int
+                         key :K
+                         keyeq : (c-fn [K K] bool)] #reads m : (Map K V)
   ```c
   struct { void *hamt; } *map = (void *)(intptr_t)m;
   void *new_hamt = tur_hamt_del_eq(map->hamt, (uint64_t)h, key,
@@ -699,10 +706,7 @@
 ;;;
 ;;; Since: Phase TM0
 
-(defn map-count [K V] [m (Map K V)]
-  #fx{}
-  #reads m
-  :int
+(defn map-count [K V] [m (Map K V)] #fx{} #reads m :int
   ```c
   struct { void *hamt; } *map = (void*)(intptr_t)m;
   return tur_hamt_count(map->hamt);
@@ -721,10 +725,7 @@
 ;;;
 ;;; Since: Phase TM0
 
-(defn map-merge [K V] [a (Map K V) b (Map K V)]
-  #fx{}
-  #reads [a b]
-  : (Map K V)
+(defn map-merge [K V] [a (Map K V) b (Map K V)] #fx{} #reads [a b] : (Map K V)
   ```c
   struct { void *hamt; } *ma = (void*)(intptr_t)a;
   struct { void *hamt; } *mb = (void*)(intptr_t)b;
@@ -743,9 +744,7 @@
 ;;;
 ;;; Since: Phase TM0
 
-(defn map-free [K V] [m (Map K V)]
-  #fx{}
-  :void
+(defn map-free [K V] [m (Map K V)] #fx{} :void
   ```c
   struct { void *hamt; } *map = (void*)(intptr_t)m;
   if (!map) return;  /* the nothing a take found (vec-pop! of an empty Vec) */
@@ -780,9 +779,9 @@
 ;; carrier and is an allowed Phase 5 bridge crossing.  See
 ;; docs/archive/phase4-carrier-helper-inventory.md.
 
-(defn map-eq-raw? [V] [m1 : int m2 : int ^borrow ^fat val-cmp : (fn [V V] bool)]
-  #fx{}
-  : bool
+(defn map-eq-raw? [V] [m1 : int
+                       m2 : int
+                       ^borrow ^fat val-cmp : (fn [V V] bool)] #fx{} : bool
   ```c
   struct { void *hamt; } *map1 = (void*)(intptr_t)m1;
   struct { void *hamt; } *map2 = (void*)(intptr_t)m2;
@@ -815,7 +814,10 @@
 ;;;
 ;;; Since: Phase TM0 (typed surface: TMS3)
 
-(defn map-eq? [K V W] [m1 (Map K V) m2 (Map K V) ^fat val-cmp : (fn [W W] bool)] :bool
+(defn map-eq? [K V
+               W] [m1 (Map K V)
+                   m2 (Map K V)
+                   ^fat val-cmp : (fn [W W] bool)] :bool
   (map-eq-raw? m1 m2 val-cmp))
 ;;; map-eq-raw-k? -- like map-eq-raw? but compares keys with an explicit
 ;;; carrier comparator (tur_hamt_get_eq) instead of identity.  Threading the
@@ -825,9 +827,7 @@
 (defn map-eq-raw-k? [V] [m1 : int
                          m2 : int
                          keyeq
-                         ^borrow ^fat val-cmp : (fn [V V] bool)]
-  #fx{}
-  : bool
+                         ^borrow ^fat val-cmp : (fn [V V] bool)] #fx{} : bool
   ```c
   struct { void *hamt; } *map1 = (void*)(intptr_t)m1;
   struct { void *hamt; } *map2 = (void*)(intptr_t)m2;
@@ -858,10 +858,11 @@
 ;;; (mk-cmp (make-struct K 0 ...)) -- so keys equal by content but stored under
 ;;; distinct pointers/boxes compare equal.
 
-(defn map-eq-k? [K V W] [m1 (Map K V)
-                         m2 (Map K V)
-                         keyeq
-                         ^fat val-cmp : (fn [W W] bool)] :bool
+(defn map-eq-k? [K V
+                 W] [m1 (Map K V)
+                     m2 (Map K V)
+                     keyeq
+                     ^fat val-cmp : (fn [W W] bool)] :bool
   (map-eq-raw-k? m1 m2 keyeq val-cmp))
 ;;; Eq [Map] -- structural equality using the value type's Eq instance.
 ;; TM0-6: Phase PTC4 -- constrained Eq instance for Map[K V].
@@ -892,9 +893,7 @@
 ;;; pure-Turmeric `map-eq-loop` body can compare V-typed values directly.
 
 
-(defn map-iter-cur-val-as [V] [iter : ptr<void>]
-  #fx{}
-  : V
+(defn map-iter-cur-val-as [V] [iter : ptr<void>] #fx{} : V
   ```c return tur_hamt_iter_cur_val((void*)(intptr_t)iter); ```)
 ;;; map-get-dynamic-as -- typed lookup against m2's hamt, threading m1's
 ;;; stamped key comparator so content-keyed maps (e.g. cstr keys) stay
@@ -906,9 +905,7 @@
 (defn map-get-dynamic-as [V] [m : ptr<void>
                               hash : int
                               key : int
-                              keyeq : ptr<void>]
-  #fx{}
-  : V
+                              keyeq : ptr<void>] #fx{} : V
   ```c return tur_hamt_get_dynamic((void*)(intptr_t)m, hash, key, (void*)(intptr_t)keyeq); ```)
 ;;; map-eq-loop -- pure-Turmeric structural-equality walk over m1's HAMT.
 ;;;
@@ -934,10 +931,11 @@
 ;;; Since: Phase TCO-Eq-MapSet
 
 
-(defn map-eq-loop [K V] [iter : ptr<void>
-                         m2-hamt : ptr<void>
-                         keyeq : ptr<void>
-                         ^fat val-cmp : (fn [V V] bool)] : bool
+(defn map-eq-loop [K
+                   V] [iter : ptr<void>
+                       m2-hamt : ptr<void>
+                       keyeq : ptr<void>
+                       ^fat val-cmp : (fn [V V] bool)] : bool
   (if (hamt/iter-advance! iter)
     (let [h (hamt/iter-cur-hash iter)
           k (hamt/iter-cur-key iter)]
@@ -956,13 +954,16 @@
 ;;; Since: Phase TCO-Eq-MapSet
 
 
-(defn map-eq-driver [K V] [m1 (Map K V)
-                           m2 (Map K V)
-                           ^fat val-cmp : (fn [V V] bool)] : bool
+(defn map-eq-driver [K
+                     V] [m1 (Map K V)
+                         m2 (Map K V)
+                         ^fat val-cmp : (fn [V V] bool)] : bool
   (let [iter   (hamt/iter-alloc (map-hamt m1))
         keyeq  (hamt/keyeq (map-hamt m1))
         result (map-eq-loop iter (map-hamt m2) keyeq val-cmp)]
-    (do (hamt/iter-destroy! iter) result)))
+    (do
+      (hamt/iter-destroy! iter)
+      result)))
 ;; TCO-Eq-MapSet (pure-turmeric Eq [Map] / Eq [Set] follow-up): the instance
 ;; body now dispatches through the pure-Turmeric `map-eq-loop` (TCO'd inside
 ;; its by-value spec), mirroring `Eq [Vec]` / `Eq [MutableMap]`.  The Map
@@ -997,7 +998,9 @@
 (defmacro map-assoc-consuming__ [m k v]
   `(let [__tur_mprev__ ~m
          __tur_mnext__ (map-assoc __tur_mprev__ ~k ~v)]
-     (do (map-free __tur_mprev__) __tur_mnext__)))
+     (do
+       (map-free __tur_mprev__)
+       __tur_mnext__)))
 ;;; hamt-assoc-each__ -- internal helper for the hamt-of macro.
 ;;;
 ;;; Threads (map-assoc m k v) over the kv-pairs in xs, returning the final

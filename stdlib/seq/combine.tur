@@ -64,7 +64,8 @@
                      (when (seq-val-some? va) (yield (seq-val-unwrap va)))))
                  (while (not (seq-gen-done g2))
                    (let [vb (seq-gen-next g2)]
-                     (when (seq-val-some? vb) (yield (seq-val-unwrap vb))))))))))
+                     (when (seq-val-some? vb)
+                       (yield (seq-val-unwrap vb))))))))))
 ;;; seq/chain -- yield all elements of each inner Seq in a Seq of Seqs.
 ;;;
 ;;; Parameters:

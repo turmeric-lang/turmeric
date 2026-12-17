@@ -329,13 +329,17 @@ newtype (deliberately *not* interchangeable with its representation), and
 
 Turmeric source follows Clojure-style indentation.
 
-**Regular calls** align arguments under the first argument:
+**Regular calls** keep the head and the first argument on the opening line and
+indent every later argument 2 spaces past the opening `(`, one per line:
 
 ```turmeric no-check
 (some-long-fn arg1
-              arg2
-              arg3)
+  arg2
+  arg3)
 ```
+
+Lines stay within 80 columns; the [style guide](style-guide.md#line-width-and-layout)
+has the rest of the layout rules.
 
 **Special forms and macros** (`defn`, `fn`, `let`, `if`, `when`, `do`, `cond`,
 `for`, `while`) use a fixed 2-space body indent regardless of column:

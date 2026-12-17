@@ -862,7 +862,9 @@
                          e he]
                      (gen []
                        (let [^mut i s]
-                         (while (if b (<= i e) true) (yield i) (set! i (+ i 1))))))))))))
+                         (while (if b (<= i e) true)
+                           (yield i)
+                           (set! i (+ i 1))))))))))))
 ;;; seq/from-range-step -- convert a bounded integer Range to a Seq with a custom step.
 ;;;
 ;;; The lower bound must be present.  Positive step iterates upward; negative step

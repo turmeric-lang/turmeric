@@ -26,9 +26,7 @@
 ;;;
 ;;; Since: Phase 20
 
-(defn ptr/null []
-  #fx{Unsafe}
-  : ptr
+(defn ptr/null [] #fx{Unsafe} : ptr
   ```c
   return NULL;
   ```)
@@ -45,9 +43,7 @@
 ;;;
 ;;; Since: Phase 20
 
-(defn tvar/new [init]
-  #fx{Unsafe}
-  : TVar
+(defn tvar/new [init] #fx{Unsafe} : TVar
   ```c
   /* The cell holds one 64-bit word (ilp32-tvar-float-payload-truncated). */
   TVar *tv = tur_tvar_new(NULL, (int64_t)init);
@@ -73,9 +69,7 @@
 ;;;
 ;;; Since: Phase 20
 
-(defn tvar/read [tv : TVar]
-  #fx{Unsafe}
-  : ptr
+(defn tvar/read [tv : TVar] #fx{Unsafe} : ptr
   ```c
   return (void*)(intptr_t)tur_tvar_read(tur_stm_current_tx(), (TVar*)(intptr_t)tv);
   ```)
@@ -90,9 +84,7 @@
 ;;;
 ;;; Since: Phase 20
 
-(defn tvar/write [tv : TVar val : ptr]
-  #fx{Unsafe}
-  : nil
+(defn tvar/write [tv : TVar val : ptr] #fx{Unsafe} : nil
   ```c
   tur_tvar_write(tur_stm_current_tx(), (TVar*)(intptr_t)tv, (int64_t)(intptr_t)val);
   /* `: nil` lowers to C `void`; `return 0;` here was a -Wreturn-type warning. */
@@ -112,9 +104,7 @@
 ;;;
 ;;; Since: Phase 20
 
-(defn tvar/swap [tv : TVar new : ptr]
-  #fx{Unsafe}
-  : ptr
+(defn tvar/swap [tv : TVar new : ptr] #fx{Unsafe} : ptr
   ```c
   return (void*)(intptr_t)tur_tvar_swap(tur_stm_current_tx(), (TVar*)(intptr_t)tv, (int64_t)(intptr_t)new);
   ```)
@@ -133,9 +123,7 @@
 ;;;
 ;;; Since: Phase 21
 
-(defn tvar/cas [tv : TVar old : ptr new : ptr]
-  #fx{Unsafe}
-  : bool
+(defn tvar/cas [tv : TVar old : ptr new : ptr] #fx{Unsafe} : bool
   ```c
   return tur_tvar_cas(tur_stm_current_tx(), (TVar*)(intptr_t)tv, (int64_t)(intptr_t)old, (int64_t)(intptr_t)new);
   ```)

@@ -34,7 +34,9 @@
                       i : int
                       n : int] : int
   (if (< i n)
-    (do (vec-push! out (f (vec-get v i))) (vec-map-loop__ v f out (+ i 1) n))
+    (do
+      (vec-push! out (f (vec-get v i)))
+      (vec-map-loop__ v f out (+ i 1) n))
     0))
 ;;; vec-map -- apply f to each element of a vector, into a fresh vector.
 ;;;
