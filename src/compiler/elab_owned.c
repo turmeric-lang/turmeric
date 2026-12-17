@@ -33386,14 +33386,63 @@ bool osig_type_unboxed_sum(Elab *e, const Type *t) {
     return !boxed;
 }
 
+/* A sum whose values are nodes of their own (a deep sum). */
+bool osig_type_boxed_sum(Elab *e, const Type *t) {
+    OvKind k;
+    if (osig_drop_class(e, t, &k) != 2) return false;
+    bool sflag = g_opt_owned_containers;
+    g_opt_owned_containers = true;
+    bool boxed = ov_dsum_def(t) != NULL;
+    g_opt_owned_containers = sflag;
+    return boxed;
+}
+
 bool osig_type_droppable(Elab *e, const Type *t) {
     OvKind k;
     int c = osig_drop_class(e, t, &k);
     return c == 1 || c == 2 || c == 3;
 }
 
-/* The free of the local `v`, elaborated by name: `v` must be in scope. */
+/* The fields of the by-value struct `t` that own memory, as a mask of field
+ * indices; 0 for any other type. */
+uint32_t osig_struct_owned_fields(Elab *e, const Type *t) {
+    OvKind k;
+    if (osig_drop_class(e, t, &k) != 3) return 0;
+    bool sflag = g_opt_owned_containers;
+    g_opt_owned_containers = true;
+    const AdtDef *sd = ov_byval_struct(t);
+    uint32_t m = 0;
+    Type cst;
+    for (uint32_t fi = 0; sd && fi < sd->ctors[0]->n_fields && fi < 31; fi++)
+        if (ov_cstruct_optc_field(sd, fi) || ov_slocal_csum_field(sd, fi, &cst) ||
+            (ov_struct_field_container(sd, fi, &k) && k != OC_NONE))
+            m |= 1u << fi;
+    g_opt_owned_containers = sflag;
+    return m;
+}
+
+/* The free of the node of the boxed sum `v` alone: what it held was taken
+ * out.  Elaborated by name. */
+Expr *osig_build_node_release(Elab *e, Binding *v, Span span) {
+    Arena *a = e->arena;
+    Form *r[2] = { form_sym(a, span, intern_cstr(e->st, "tur-owned-node-release")),
+                   form_sym(a, span, intern_cstr(e->st, v->name->name)) };
+    bool sflag = g_opt_owned_containers;
+    bool sb = g_ov_building_drop;
+    g_opt_owned_containers = true;
+    g_ov_building_drop = true;
+    Expr *x = elab_form(e, form_list(a, span, r, 2));
+    g_ov_building_drop = sb;
+    g_opt_owned_containers = sflag;
+    return x;
+}
+
+/* The free of the local `v`, elaborated by name: `v` must be in scope.  For
+ * a by-value struct, only the fields in `mask`. */
 Expr *osig_build_drop(Elab *e, Binding *v, Span span) {
+    return osig_build_drop_fields(e, v, ~0u, span);
+}
+Expr *osig_build_drop_fields(Elab *e, Binding *v, uint32_t mask, Span span) {
     OvKind kind;
     int cls = osig_drop_class(e, &v->type, &kind);
     bool sflag = g_opt_owned_containers;
@@ -33414,6 +33463,7 @@ Expr *osig_build_drop(Elab *e, Binding *v, Span span) {
             OvKind fk;
             Type cst;
             Expr *c = NULL;
+            if (fi < 31 && !(mask & (1u << fi))) continue;
             if (ov_cstruct_optc_field(sd, fi)) c = ov_optc_field_drop_call(e, v, sd, fi, span);
             else if (ov_slocal_csum_field(sd, fi, &cst))
                 c = ov_csum_field_drop_call(e, v, sd, fi, &cst, span);
