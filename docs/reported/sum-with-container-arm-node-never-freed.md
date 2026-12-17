@@ -841,7 +841,9 @@ pointer into the defer's value slot, so the defer read garbage. See
 Found on the way, flag on and older than this work: a sum read after one
 of its binders was moved into a container that has since been dropped is a
 use-after-free. See
-[owned-binder-moved-out-then-sum-read](owned-binder-moved-out-then-sum-read.md).
+[owned-binder-moved-out-then-sum-read](../archive/owned-binder-moved-out-then-sum-read.md),
+fixed the same day: such a read is TUR-E0720 now, unless the container
+still holds the part.
 
 Still open, flag on (each leaks; none is a memory error):
 

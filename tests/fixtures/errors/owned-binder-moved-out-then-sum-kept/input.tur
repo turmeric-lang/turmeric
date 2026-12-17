@@ -1,0 +1,21 @@
+;; owned-binder-moved-out-then-sum-read: after the arm moves `v` out of `d`
+;; into `kk`, handing `d` back would give the caller a value whose `v` is
+;; `kk`'s element -- freed when `kk`'s `let` ends.
+(defdata D (Drag (Vec int) int) (Stop))
+
+(defn weight [^borrow d : D] : int
+  (match d
+    (Drag v k) (+ (vec-len v) k)
+    (Stop)     0))
+
+(defn g [n : int] : D
+  (let [d (Drag (vec-of 1 2 3) n)]
+    (let [kk (:: (vec-new) (Vec (Vec int)))]
+      (match d
+        (Drag v k) (vec-push! kk v)
+        (Stop)     nil)
+      d)))
+
+(defn main [] : int
+  (println (weight (g 2)))
+  0)

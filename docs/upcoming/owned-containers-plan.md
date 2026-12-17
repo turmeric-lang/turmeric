@@ -926,6 +926,16 @@ the flag forced on (a user experiments file enabling it for every fixture):
     (`ov_dsum_rest_free_flag`). Fixture
     `owned-take-param-read-after-paths` (6816 B in 259 allocations
     before).
+  - Such a read is safe only while the container that took the part still
+    holds it. A value whose part a `match` moved out now borrows that
+    element under R2 (`ov_moved_part_reads`, TUR-E0720). It may not be
+    kept, or read after the container may have dropped the part: an
+    operation on it, a call that may do one, or the end of its `let`. A
+    part moved into anything but a container leaves the value unreadable
+    after the move. That was a use-after-free, older than this work
+    ([owned-binder-moved-out-then-sum-read](../archive/owned-binder-moved-out-then-sum-read.md)).
+    Fixtures `errors/owned-binder-moved-out-then-sum-read`, `-then-sum-kept`,
+    `-receiver-popped`, `-in-new-node` and `-into-callee`.
 - **`tests/run.sh` ignores a user experiments file.** It sets
   `XDG_CONFIG_HOME` to an empty temporary directory (UC-3), so
   `XDG_CONFIG_HOME=<dir with the flag> TUR_FORCE=1 bash tests/run.sh` runs

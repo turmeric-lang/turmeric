@@ -7967,6 +7967,9 @@ static const char *ov_sum_local_take_built(Binding *b, Span at, bool apply, int 
         if (!apply) continue;
         OV_MOVED(r);
         binding_mark_moved(r, at);
+        /* (a `match` binder's move, which a later read of the scrutinee
+         * must respect: ov_moved_part_reads) */
+        if (r->owned_binder_scrut) ov_note_move(r, v);
         for (Binding *q = r->owned_alias_of; q && !q->is_global; q = q->owned_alias_of) {
             if (q->is_param) break;
             OV_MOVED(q);
@@ -17223,8 +17226,34 @@ Expr *elab_owned_fn_value_leftovers(Elab *e, const Binding *fn, Expr *body) {
  * a closure is refused. */
 static bool g_ov_note_mode;
 
+/* owned-binder-moved-out-then-sum-read: set while the reads of a value
+ * after a `match` moved one of its binders out are checked
+ * (ov_moved_part_reads): the binder, and whether the value it went into is
+ * one this check cannot follow.  Drop glue then names the value without
+ * reading the part (g_ov_pm_glue). */
+static const Binding *g_ov_pm_moved;
+static bool g_ov_pm_unknown;
+static bool g_ov_pm_glue;
+
 static void ov_r2_report(const Expr *at, const char *what, const char *why) {
     if (g_ov_note_mode) { ov_note_copier(g_ov_cur_fn); return; }
+    if (g_ov_pm_moved) {
+        const char *bn = g_ov_pm_moved->name ? g_ov_pm_moved->name->name : "a binder";
+        if (g_ov_pm_unknown)
+            diag_emit_with_code(DIAG_ERROR, at->span, TUR_E0720_ELEMENT_BORROW_KEPT,
+                                "%s had its part `%s` moved out by a `match`, into a value "
+                                "this check cannot follow, so it cannot be read after "
+                                "that move; read it before the move",
+                                what, bn);
+        else
+            diag_emit_with_code(DIAG_ERROR, at->span, TUR_E0720_ELEMENT_BORROW_KEPT,
+                                "%s had its part `%s` moved by a `match` into a container, "
+                                "which owns that part now, so %s cannot be %s; read it "
+                                "before the move, or while the container still holds the "
+                                "part",
+                                what, bn, what, why);
+        return;
+    }
     diag_emit_with_code(DIAG_ERROR, at->span, TUR_E0720_ELEMENT_BORROW_KEPT,
                         "%s borrows a container's element, so it cannot be %s; "
                         "take the element out with vec-pop!, vec-remove!, "
@@ -18098,6 +18127,9 @@ static const struct Closure *ov_g_lam_let(const OvWalk *g, const Expr *let, uint
  * the first that keeps it. */
 static bool ov_g_ok(OvWalk *g, const Expr *x, bool value_free) {
     if (!x) return true;
+    /* (a drop the hand-off placed: it frees what the value still owns, never
+     * the part moved out) */
+    if (g_ov_pm_glue && x->kind == EX_DEFER && x->as.defer_.is_drop_glue) return true;
     switch (x->kind) {
         case EX_VAR:
             if (!ov_is_v(g, x->as.var.binding) || value_free) return true;
@@ -18720,6 +18752,15 @@ static bool ov_order_visit(const Expr *c, void *ud) {
 
 static void ov_order(OvOrder *o, const Expr *x) {
     if (!x || o->failed) return;
+    /* (drop glue: a drop of the container counts, a name of the borrow in it
+     * does not -- ov_g_ok) */
+    if (g_ov_pm_glue && x->kind == EX_DEFER && x->as.defer_.is_drop_glue) {
+        OvWalk sg = o->g;
+        memset(&o->g, 0, sizeof o->g);
+        ov_order(o, x->as.defer_.body);
+        o->g = sg;
+        return;
+    }
     /* owned-get-or-default-local-leaks: the flag-guarded drop of a local
      * frees only the fresh default it may hold, never the read. */
     if (x->kind == EX_IF && x->as.if_.cond && x->as.if_.cond->kind == EX_BOOL_LIT &&
@@ -18914,6 +18955,9 @@ static void ov_order(OvOrder *o, const Expr *x) {
  * callee's facts are final (elab_owned_resolve_deferred_reads). */
 typedef struct OvPlaceRead {
     struct OvPlaceRead *next;
+    /* (a value a `match` moved a part out of: ov_moved_part_reads) */
+    const Binding      *pm_moved;
+    bool                pm_glue;
     const Binding      *lb;
     const Binding      *pb;
     const Expr        **later;
@@ -19046,6 +19090,8 @@ static bool ov_place_read_defer(const Binding *lb, const Binding *pb, const Expr
                        : NULL;
     for (uint32_t i = 0; i < n_later; i++) p->later[i] = later[i];
     p->body = body;
+    p->pm_moved = g_ov_pm_moved;
+    p->pm_glue = g_ov_pm_glue;
     p->fnb = g_ov_cur_fnb;
     p->params = g_ov_cur_params;
     p->n_params = g_ov_cur_n_params;
@@ -20517,8 +20563,12 @@ void elab_owned_resolve_deferred_reads(Elab *e) {
         g_ov_cur_fnb = q->fnb;
         g_ov_lams_n = q->n_lams;
         if (q->n_lams) memcpy(g_ov_lams, q->lams, q->n_lams * sizeof g_ov_lams[0]);
+        g_ov_pm_moved = q->pm_moved;
+        g_ov_pm_glue = q->pm_glue;
         (void)ov_place_read_run(q->lb, q->pb, (const Expr *const *)q->later, q->n_later, q->body,
                                 q->call, q->at);
+        g_ov_pm_moved = NULL;
+        g_ov_pm_glue = false;
         memcpy(g_ov_lams, slams, sizeof g_ov_lams);
         g_ov_lams_n = sln;
         g_ov_cur_params = sp;
@@ -21052,6 +21102,290 @@ void elab_owned_reinfer_forward(Elab *e, Binding *b, Binding *const *params,
         else q = &(*q)->next;
 }
 
+/* ------------------------------------------------------------------------- *
+ * owned-binder-moved-out-then-sum-read: a value read after a `match` moved a
+ * part of it out
+ * ------------------------------------------------------------------------- *
+ *
+ * `(match d (Drag v k) (vec-push! kk v) (Stop) nil)` hands `v` to `kk` (R1),
+ * but `d` still points at it: a later read of `d` reads `kk`'s element.  So
+ * what runs after the move treats `d` as R2 treats a `let`-bound read of
+ * that element (ov_check_let_read): it may only be lent, and not after the
+ * container may have dropped the element -- an operation on it, or the end
+ * of its `let`, which here is structural so that the interpreter, which has
+ * no drop glue, refuses the same programs.  A part moved into a value this
+ * cannot follow to a container leaves `d` unreadable after the move. */
+
+/* The path from `x` down to `target`: its ancestors, then `target`. */
+#define OV_PM_DEPTH 96
+typedef struct {
+    const Expr *target;
+    const Expr *path[OV_PM_DEPTH];
+    uint32_t    n;
+    bool        found;
+} OvPmPath;
+static void ov_pm_path(OvPmPath *p, const Expr *x);
+static bool ov_pm_path_visit(const Expr *c, void *ud) {
+    OvPmPath *p = (OvPmPath *)ud;
+    ov_pm_path(p, c);
+    return p->found;
+}
+static void ov_pm_path(OvPmPath *p, const Expr *x) {
+    if (!x || p->found || p->n >= OV_PM_DEPTH) return;
+    p->path[p->n++] = x;
+    if (x == p->target) { p->found = true; return; }
+    cps_visit_children(x, ov_pm_path_visit, p);
+    if (!p->found) p->n--;
+}
+
+/* What runs after the move, in evaluation order: each region whole. */
+#define OV_PM_REGIONS 128
+typedef struct {
+    const Expr *r[OV_PM_REGIONS];
+    uint32_t    n;
+    uint32_t    out_at;    /* the first region past the receiver's `let` */
+    bool        over;
+} OvPmCont;
+static void ov_pm_add(OvPmCont *c, const Expr *x) {
+    if (!x) return;
+    if (c->n == OV_PM_REGIONS) { c->over = true; return; }
+    c->r[c->n++] = x;
+}
+typedef struct { const Expr *k[64]; uint32_t n; } OvPmKids;
+static bool ov_pm_kid(const Expr *c, void *ud) {
+    OvPmKids *k = (OvPmKids *)ud;
+    if (k->n < 64) k->k[k->n++] = c;
+    return false;
+}
+/* Does `let` `x` bind `b`? */
+static bool ov_pm_binds(const Expr *x, const Binding *b) {
+    if (!b || (x->kind != EX_LET && x->kind != EX_LETREC)) return false;
+    for (uint32_t i = 0; i < x->as.let_.n; i++)
+        if (x->as.let_.bindings[i].binding == b) return true;
+    return false;
+}
+/* The regions after the move at the end of `p`, up to the `let` binding
+ * `holder` (or the body); `rb` the receiver's local, whose `let` ends its
+ * hold.  False when the move sits in a lambda or a `defer`. */
+static bool ov_pm_cont(const OvPmPath *p, const Binding *holder, const Binding *rb,
+                       OvPmCont *c) {
+    c->n = 0;
+    c->out_at = UINT32_MAX;
+    c->over = false;
+    for (uint32_t k = p->n - 1; k-- > 0;) {
+        const Expr *a = p->path[k], *ch = p->path[k + 1];
+        switch (a->kind) {
+            case EX_CLOSURE: case EX_FN: case EX_FN_DEF: case EX_DEFER:
+                return false;
+            case EX_IF:
+                if (ch == a->as.if_.cond) {
+                    ov_pm_add(c, a->as.if_.then_);
+                    ov_pm_add(c, a->as.if_.else_or_null);
+                }
+                break;
+            case EX_MATCH: {
+                bool after = ch == a->as.match_.scrutinee;
+                for (uint32_t i = 0; i < a->as.match_.n_arms; i++) {
+                    const MatchArm *ar = &a->as.match_.arms[i];
+                    if (after) {
+                        ov_pm_add(c, ar->guard);
+                        ov_pm_add(c, ar->body);
+                    } else if (ch == ar->guard) {
+                        /* (its body, or the arms after it when it fails) */
+                        ov_pm_add(c, ar->body);
+                        after = true;
+                    }
+                }
+                break;
+            }
+            case EX_WHILE:
+                /* (the next turn) */
+                if (ch == a->as.while_.cond) ov_pm_add(c, a->as.while_.body);
+                ov_pm_add(c, a->as.while_.cond);
+                ov_pm_add(c, a->as.while_.body);
+                break;
+            case EX_DO: {
+                bool after = false;
+                for (uint32_t i = 0; i < a->as.do_.n; i++) {
+                    if (after) ov_pm_add(c, a->as.do_.items[i]);
+                    else if (a->as.do_.items[i] == ch) after = true;
+                }
+                break;
+            }
+            case EX_LET:
+            case EX_LETREC: {
+                bool after = false;
+                for (uint32_t i = 0; i < a->as.let_.n; i++) {
+                    if (after) ov_pm_add(c, a->as.let_.bindings[i].init);
+                    else if (a->as.let_.bindings[i].init == ch) after = true;
+                }
+                if (after) ov_pm_add(c, a->as.let_.body);
+                break;
+            }
+            default: {
+                OvPmKids kd;
+                kd.n = 0;
+                cps_visit_children(a, ov_pm_kid, &kd);
+                bool after = false;
+                for (uint32_t i = 0; i < kd.n; i++) {
+                    if (after) ov_pm_add(c, kd.k[i]);
+                    else if (kd.k[i] == ch) after = true;
+                }
+                break;
+            }
+        }
+        if (rb && c->out_at == UINT32_MAX && ov_pm_binds(a, rb)) c->out_at = c->n;
+        if (ov_pm_binds(a, holder)) break;
+    }
+    return true;
+}
+
+/* The container the value at the end of `p` is moved into: the container
+ * argument of the store it is handed to, through the constructors that wrap
+ * it -- or NULL when it goes anywhere else. */
+static const Expr *ov_pm_receiver(const OvPmPath *p) {
+    const Expr *ch = p->path[p->n - 1];
+    for (uint32_t k = p->n - 1; k-- > 0;) {
+        const Expr *a = p->path[k];
+        if (a->kind == EX_ASCRIBE || a->kind == EX_FN_TO_FAT || a->kind == EX_POLY_WRAP ||
+            a->kind == EX_POLY_TO_FAT) {
+            ch = a;
+            continue;
+        }
+        /* (the interpreter's argument `let`: the constructor it wraps) */
+        if (a->kind == EX_LET && ch != a->as.let_.body) {
+            const Expr *lb = ov_peel(a->as.let_.body);
+            if (!lb || lb->kind != EX_CALL || !lb->as.call_.ctor || lb->as.call_.fn_expr)
+                return NULL;
+            ch = a;
+            continue;
+        }
+        if (a->kind != EX_CALL || a->as.call_.fn_expr) return NULL;
+        uint32_t ai = UINT32_MAX;
+        for (uint32_t i = 0; i < a->as.call_.n_args; i++)
+            if (a->as.call_.args[i] == ch) ai = i;
+        if (ai == UINT32_MAX) return NULL;
+        if (a->as.call_.ctor) {   /* (a node built over it, moved on in turn) */
+            ch = a;
+            continue;
+        }
+        const Binding *fb = a->as.call_.fn_binding;
+        if (!fb || !fb->is_global || ai == 0 || !a->as.call_.n_args ||
+            !ov_is_container(&ov_peel(a->as.call_.args[0])->type))
+            return NULL;
+        return a->as.call_.args[0];
+    }
+    return NULL;
+}
+
+/* Check the reads of `h` in `c` after its part `mb` moved into `recv`. */
+static bool ov_pm_check(const Binding *h, const Binding *mb, const Expr *recv,
+                        const OvPmCont *c) {
+    bool named = false;
+    for (uint32_t i = 0; i < c->n && !named; i++) named = ov_rb_count(c->r[i], h) > 0;
+    if (!named) return true;
+    g_ov_pm_moved = mb;
+    g_ov_pm_unknown = recv == NULL || c->over;
+    g_ov_pm_glue = true;
+    bool ok = true;
+    OvWalk g;
+    memset(&g, 0, sizeof g);
+    g.v = h;
+    if (!g_ov_pm_unknown)
+        for (uint32_t i = 0; i < c->n && ok; i++) ok = ov_g_ok(&g, c->r[i], false);
+    bool takes = false;
+    const Binding *pb = (ok && !g_ov_pm_unknown) ? ov_counted_place(recv, &takes) : NULL;
+    if (ok && pb) {
+        if (takes) ok = ov_place_read_check(h, pb, c->r, c->n, NULL, NULL, NULL);
+    } else if (ok) {
+        OvOrder o;
+        memset(&o, 0, sizeof o);
+        o.g.v = h;
+        const Binding *cb = g_ov_pm_unknown ? NULL : ov_container_binding(recv);
+        o.c_known = cb != NULL;
+        o.c.v = cb;
+        o.cexpr = (cb || g_ov_pm_unknown) ? NULL : recv;
+        if (!g_ov_pm_unknown) {
+            o.rootp1 = ov_held_rootp1(cb, recv);
+            o.gbit = o.rootp1 ? 0 : ov_held_gbit(recv);
+        }
+        o.dropped = g_ov_pm_unknown;
+        for (uint32_t i = 0; i < c->n && !o.failed; i++) {
+            if (i == c->out_at) o.dropped = true;
+            ov_order(&o, c->r[i]);
+        }
+        ok = !o.failed;
+    }
+    if (ok && !g_ov_pm_unknown) ok = ov_alias_read_check(h, recv, c->r, c->n, NULL, NULL, NULL);
+    g_ov_pm_moved = NULL;
+    g_ov_pm_unknown = false;
+    g_ov_pm_glue = false;
+    return ok;
+}
+
+/* Each move of a part of a `match`'s scrutinee -- an arm's binder (or a
+ * field of one) moved by R1 -- in `body`. */
+typedef struct { const Expr *body; bool ok; } OvPmWalk;
+static bool ov_pm_move(OvPmWalk *w, const Binding *h, const Binding *mb, const Expr *mv) {
+    OvPmPath p;
+    p.target = mv;
+    p.n = 0;
+    p.found = false;
+    ov_pm_path(&p, w->body);
+    if (!p.found || p.n < 2) return true;   /* (rewritten away: nothing reads it) */
+    const Expr *recv = ov_pm_receiver(&p);
+    const Binding *rb = NULL;
+    if (recv) {
+        const Expr *rv = ov_peel(recv);
+        if (rv && rv->kind == EX_VAR && rv->as.var.binding && !rv->as.var.binding->is_global &&
+            !rv->as.var.binding->is_param)
+            rb = rv->as.var.binding;
+    }
+    /* (the scrutinee, and each value it is itself a binder of: a nested
+     * `match` on a part reads the moved part through every one) */
+    for (int depth = 0; h && depth < 8; depth++) {
+        OvPmCont c;
+        if (!ov_pm_cont(&p, h, rb, &c)) return true;
+        if (!ov_pm_check(h, mb, recv, &c)) return false;
+        const Expr *sc = h->owned_binder_scrut ? ov_peel(ov_peel_fn_arg(h->owned_binder_scrut))
+                                               : NULL;
+        h = (sc && sc->kind == EX_VAR && sc->as.var.binding &&
+             !sc->as.var.binding->is_global) ? sc->as.var.binding : NULL;
+    }
+    return true;
+}
+static void ov_pm_walk(OvPmWalk *w, const Expr *x);
+static bool ov_pm_walk_visit(const Expr *c, void *ud) {
+    OvPmWalk *w = (OvPmWalk *)ud;
+    ov_pm_walk(w, c);
+    return !w->ok;
+}
+static void ov_pm_walk(OvPmWalk *w, const Expr *x) {
+    if (!x || !w->ok) return;
+    if (x->kind == EX_MATCH) {
+        const Expr *sc = ov_peel(ov_peel_fn_arg(x->as.match_.scrutinee));
+        const Binding *h = (sc && sc->kind == EX_VAR) ? sc->as.var.binding : NULL;
+        for (uint32_t i = 0; h && !h->is_global && i < x->as.match_.n_arms && w->ok; i++) {
+            const MatchPattern *pt = &x->as.match_.arms[i].pattern;
+            for (uint32_t j = 0; pt->bindings && j < pt->n_bindings && w->ok; j++) {
+                const Binding *mb = pt->bindings[j];
+                if (!mb) continue;
+                uint32_t nm = mb->owned_n_moves > 4 ? 4 : mb->owned_n_moves;
+                for (uint32_t q = 0; mb->own_moved && q < nm && w->ok; q++)
+                    w->ok = ov_pm_move(w, h, mb, mb->owned_moves[q]);
+                if (mb->owned_binder_taken && w->ok)
+                    w->ok = ov_pm_move(w, h, mb, mb->owned_binder_taken);
+            }
+        }
+    }
+    cps_visit_children(x, ov_pm_walk_visit, w);
+}
+static bool ov_moved_part_reads(const Expr *body) {
+    OvPmWalk w = { body, true };
+    ov_pm_walk(&w, body);
+    return w.ok;
+}
+
 bool elab_owned_check_reads(Elab *e, Binding *fn, Binding *const *params,
                             uint32_t n_params, const Expr *body) {
     if (!g_opt_owned_containers || !body) return true;
@@ -21113,6 +21447,8 @@ bool elab_owned_check_reads(Elab *e, Binding *fn, Binding *const *params,
     memcpy(saved_reach, g_ov_reach, sizeof g_ov_reach);
     ov_reach_walk(body);
     bool ok = ov_r2(body, rp >= 0 ? OVP_TAIL : OVP_KEEP);
+    /* (a value read after a `match` moved a part of it out) */
+    if (ok) ok = ov_moved_part_reads(body);
     /* P5/P7: the calls to check against their callees' owned_held_* facts. */
     if (fn) ov_held_calls_walk(e, body);
     memcpy(g_ov_reach, saved_reach, sizeof g_ov_reach);
@@ -22244,6 +22580,7 @@ static const char *ov_closure_owner_refusal(Expr *a) {
         if (vb->is_param) OV_CONSUMED(vb);
         OV_MOVED(vb);
         binding_mark_moved(vb, a->span);
+        if (vb->owned_binder_scrut) ov_note_move(vb, pv);   /* (ov_moved_part_reads) */
         for (Binding *r = vb->owned_alias_of; r && !r->is_global; r = r->owned_alias_of) {
             if (r->is_param && !r->owned_lambda_param) OV_CONSUMED(r);
             OV_MOVED(r);
@@ -24799,6 +25136,7 @@ static const char *ov_sv_move(OvSv *s, const Expr *pa, Span at) {
     ov_binder_move_consumes(vb);
     OV_MOVED(vb);
     binding_mark_moved(vb, at);
+    if (vb->owned_binder_scrut) ov_note_move(vb, pa);   /* (ov_moved_part_reads) */
     return NULL;
 }
 
@@ -27323,6 +27661,7 @@ static void ov_csum_move(const Expr *x) {
         ov_note_move(vb, x);
     } else {
         ov_sum_local_take_built(vb, x->span, true, 0);
+        if (vb->owned_binder_scrut) ov_note_move(vb, x);   /* (ov_moved_part_reads) */
     }
     ov_binder_move_consumes(vb);
     OV_MOVED(vb);
@@ -29876,6 +30215,7 @@ static const char *ov_clo_refusal(const Binding *g, const Expr *x, const Expr *l
             if (vb->is_param) OV_CONSUMED(vb);
             OV_MOVED(vb);
             binding_mark_moved(vb, p->span);
+            if (vb->owned_binder_scrut) ov_note_move(vb, p);   /* (ov_moved_part_reads) */
             for (Binding *r = vb->owned_alias_of; r && !r->is_global; r = r->owned_alias_of) {
                 if (r->is_param && !r->owned_lambda_param) OV_CONSUMED(r);
                 OV_MOVED(r);
