@@ -1,0 +1,94 @@
+#!/usr/bin/env bash
+# tools/spike/owned-score.sh -- score an ownership implementation against the
+# owned-* fixtures.
+#
+# Every fixture under tests/fixtures/ whose `flags` file names
+# --enable=owned-containers is built with that flag REPLACED by the flags given
+# here, compiled under AddressSanitizer exactly as tests/run-leak-check.sh
+# compiles it, run, and put in one of five classes:
+#
+#   CLEAN     built, printed its expected.stdout, and LeakSanitizer is silent
+#   LEAK      built and ran, LeakSanitizer reports leaked memory
+#   REFUSED   `tur` rejected the program with a diagnostic (a compile error)
+#   UNSOUND   a use-after-free / double free / crash / wrong stdout
+#   CCFAIL    `tur` accepted it and the C compiler rejected the emitted C
+#
+# Usage:
+#   bash tools/spike/owned-score.sh                              # no flag: today's behaviour
+#   bash tools/spike/owned-score.sh --enable=owned-containers    # the shape-recogniser
+#   bash tools/spike/owned-score.sh --enable=<other>             # anything else
+#
+# Environment: TUR (default ./build/tur), SCORE_JOBS (default nproc),
+# SCORE_FILTER (a grep -E pattern on the fixture name), SCORE_OUT (a directory
+# that keeps each fixture's class and logs; default a temp dir, removed).
+#
+# Prints one line per fixture and a summary.  Exit status is always 0: this is
+# a measurement, not a gate.
+set -uo pipefail
+cd "$(dirname "$0")/../.."
+
+TUR="${TUR:-./build/tur}"
+[ -x "$TUR" ] || { echo "owned-score: $TUR not built" >&2; exit 2; }
+export TUR
+export SCORE_FLAGS="$*"
+JOBS="${SCORE_JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)}"
+if [ -n "${SCORE_OUT:-}" ]; then
+    WORK="$SCORE_OUT"; mkdir -p "$WORK"
+else
+    WORK="$(mktemp -d)"; trap 'rm -rf "$WORK"' EXIT
+fi
+export WORK
+export TUR_NO_GLOBAL_SPICES=1
+export TUR_RUNTIME="${TUR_RUNTIME:-source}"
+_build_dir="$(dirname "$TUR")"
+export SCORE_CC_FLAGS="-O1 -g -std=c99 -Wall -fno-strict-aliasing -fsanitize=address -L${_build_dir}/src"
+
+score_one() {
+    local dir="$1" name input exe flags rc summary
+    name="$(basename "$dir")"
+    input="$dir/input.tur"; [ -f "$input" ] || input="$dir/$name.tur"
+    exe="$WORK/$name.bin"
+    # The fixture's own flags, with the owned-containers enable swapped out.
+    flags="$(tr '\n' ' ' < "$dir/flags" | sed 's/--enable=owned-containers//g')"
+    # shellcheck disable=SC2086
+    if ! TUR_CC_FLAGS="$SCORE_CC_FLAGS" "$TUR" $flags $SCORE_FLAGS build "$input" -o "$exe" \
+            > "$WORK/$name.build" 2>&1; then
+        if grep -qE '^(error|.*: error) *\[?TUR-E[0-9]+' "$WORK/$name.build" \
+           || grep -qE 'error \[TUR-E[0-9]+\]|error\[TUR-E[0-9]+\]|TUR-E[0-9]{4}' "$WORK/$name.build"; then
+            echo "REFUSED $name $(grep -oE 'TUR-E[0-9]{4}' "$WORK/$name.build" | head -1)"
+        else
+            echo "CCFAIL $name"
+        fi
+        return
+    fi
+    ASAN_OPTIONS="detect_leaks=1:exitcode=23" LSAN_OPTIONS="use_stacks=0:use_registers=0" \
+        timeout 60 "$exe" > "$WORK/$name.out" 2> "$WORK/$name.err"
+    rc=$?
+    if [ "$rc" -eq 23 ]; then
+        summary="$(grep -m1 'SUMMARY: AddressSanitizer' "$WORK/$name.err" || echo unknown)"
+        case "$summary" in
+            *"leaked in"*) echo "LEAK $name ${summary#SUMMARY: AddressSanitizer: }" ;;
+            *)             echo "UNSOUND $name ${summary#SUMMARY: AddressSanitizer: }" ;;
+        esac
+        return
+    fi
+    if [ -f "$dir/expected.stdout" ] && ! cmp -s "$WORK/$name.out" "$dir/expected.stdout"; then
+        echo "UNSOUND $name stdout mismatch (rc=$rc)"
+        return
+    fi
+    echo "CLEAN $name"
+}
+export -f score_one
+
+grep -lE -- '--enable=owned-containers' tests/fixtures/*/flags 2>/dev/null \
+    | xargs -n1 dirname | { if [ -n "${SCORE_FILTER:-}" ]; then grep -E "$SCORE_FILTER"; else cat; fi; } \
+    | LC_ALL=C sort > "$WORK/list"
+total=$(wc -l < "$WORK/list" | tr -d ' ')
+
+xargs -P "$JOBS" -I{} bash -c 'score_one "$@"' _ {} < "$WORK/list" | LC_ALL=C sort -k2 > "$WORK/results"
+cat "$WORK/results"
+echo
+echo "owned-score: flags='${SCORE_FLAGS}' fixtures=$total"
+for c in CLEAN LEAK REFUSED UNSOUND CCFAIL; do
+    printf '  %-8s %s\n' "$c" "$(grep -c "^$c " "$WORK/results")"
+done
