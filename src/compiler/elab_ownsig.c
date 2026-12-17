@@ -218,6 +218,15 @@ static bool tracked(Os *os, const Type *t) {
     return osig_type_owns(os->e, t) || holds_closure(t, 0);
 }
 static bool void_type(const Type *t) { return t->kind == TY_NIL; }
+/* Can discarding an element of a container of type `t` free anything?  (Not
+ * when its elements are plain values: nothing views one.) */
+static bool elems_tracked(Os *os, const Type *t) {
+    if (t && borrowy(t)) t = t->as.ref_borrow.target_full;
+    if (!t || t->kind != TY_APP) return true;
+    for (; t && t->kind == TY_APP; t = t->as.app.fn)
+        if (t->as.app.arg && (t->as.app.arg->kind == TY_FN || tracked(os, t->as.app.arg))) return true;
+    return false;
+}
 
 /* ---- registry of functions -------------------------------------------- */
 
@@ -1083,20 +1092,20 @@ static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
         if (opaque) {
             OVal ov = walk(os, as, SX_GIVE);
             garg_check(os, c_sets, ov, (*as)->span);
-            if ((c_inval & bit) && n_ival < 32) ival[n_ival++] = ov;
+            if ((c_inval & bit) && n_ival < 32 && elems_tracked(os, &(*as)->type)) ival[n_ival++] = ov;
             continue;
         }
         if (takes) { (void)walk(os, as, SX_STORE); continue; }
         if (pass_one && (ret_params & bit) && tr_res) {
             pass = walk(os, as, ctx == SX_DISCARD ? SX_USE : ctx);
             garg_check(os, c_sets, pass, (*as)->span);
-            if ((c_inval & bit) && n_ival < 32) ival[n_ival++] = pass;
+            if ((c_inval & bit) && n_ival < 32 && elems_tracked(os, &(*as)->type)) ival[n_ival++] = pass;
             if (i < 32 && pass.k == OM_VIEW) aroot[i] = pass.root;
             continue;
         }
         OVal v = walk(os, as, SX_ARG);
         garg_check(os, c_sets, v, (*as)->span);
-        if ((c_inval & bit) && n_ival < 32) ival[n_ival++] = v;
+        if ((c_inval & bit) && n_ival < 32 && elems_tracked(os, &(*as)->type)) ival[n_ival++] = v;
         if (i < 32 && v.k == OM_VIEW) aroot[i] = v.root;
         if (self_tail && i < 32 && (v.k == OM_OWNED || (v.k == OM_VIEW && v.temp)) &&
             i < os->cur->fd->n_params && os->cur->fd->params[i] &&
@@ -2193,10 +2202,12 @@ void elab_ownsig_program(Elab *e, Expr **items, uint32_t n_items) {
         }
         analyze_fn(&os, f, true);
         if (g_trace && fb && fb->name && (!fb->is_from_stdlib || getenv("TUR_OSIG_TRACE")[0] == '2'))
-            fprintf(stderr, "osig: %-28s ret=%u params=%x consumed=%x rk=%d rtr=%d bk=%d btr=%d\n", fb->name->name,
-                    f->ret, f->ret_params, f->consumed, (int)f->fd->return_type.kind,
-                    (int)tracked(&os, &f->fd->return_type), (int)f->fd->body->type.kind,
-                    (int)tracked(&os, &f->fd->body->type));
+            fprintf(stderr, "osig: %-28s ret=%u params=%x consumed=%x inval=%x%s%s%s%s%s%s%s%s\n",
+                    fb->name->name, f->ret, f->ret_params, f->consumed, f->inval,
+                    f->g_sets ? " g-sets" : "", f->g_reads ? " g-reads" : "", f->g_disc ? " g-disc" : "",
+                    f->calls_param ? " calls-param" : "", f->ret_g ? " ret-g" : "",
+                    f->performs ? " performs" : "", f->inval_cap ? " inval-cap" : "",
+                    f->ret_deep ? " ret-deep" : "");
     }
     analyze_top(&os, items, n_items, true);
     if (g_trace)
