@@ -506,6 +506,44 @@ void gc_unregister_block(RcControlBlock *cb) {
     if (release) gc_record_release(t);
 }
 
+/* The last strong reference to a block that ANOTHER thread's record holds.
+ *
+ * per-thread-cycle-collector (foreign-last-release): a block allocated on one
+ * thread can be handed to another as a `ptr<void>` and dropped there.  The
+ * owner's collection reads that block's strong count under the owner's lock,
+ * and treats a buffered block at zero as garbage it may tear down (the zombie
+ * sweep in gc_trial_deletion_phase).  A plain `strong_count--` on the other
+ * thread lets the collection see the zero while that thread is itself tearing
+ * the block down -- a double drop, or a free under the decrement's feet.
+ *
+ * So the decrement to zero happens under the owner's lock, and the block leaves
+ * the owner's registry and candidate buffer in the same critical section: the
+ * collection sees either a live block or no block.  The caller then finishes
+ * the teardown (zombie or free) with the block in no registry.
+ *
+ * Returns true when it did the decrement, false (touching nothing) when the
+ * caller's own record holds the block or none does -- the caller decrements as
+ * usual then.  Called only at strong_count == 1, so the owner's own hot path
+ * pays one thread-local compare per final release. */
+bool gc_release_last_foreign(RcControlBlock *cb) {
+    uint16_t s = gc_block_slot(cb);
+    if (s == GC_SLOT_NONE) return false;
+    GcThread *self = gc_self_tls;
+    if (self && self->slot == s) return false;
+    GcThread *t = gc_owner(cb);
+    if (!t) return false;
+    gc_spin_lock(&t->lock);
+    cb->strong_count--;
+    bool release = false;
+    if (cb->strong_count == 0) {
+        bool removed = gc_unregister_locked(t, cb);
+        release = removed && t->orphan && t->n_blocks == 0;
+    }
+    gc_spin_unlock(&t->lock);
+    if (release) gc_record_release(t);
+    return true;
+}
+
 /* ========== The Bacon-Rajan Algorithm ========== */
 
 /* DS3: callback passed to RCK_STRUCT walk_fns during gc_mark_phase.

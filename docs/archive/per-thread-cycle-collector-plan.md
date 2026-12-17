@@ -427,14 +427,30 @@ the owner before reading it (`membarrier(MEMBARRIER_CMD_PRIVATE_EXPEDITED)` on
 Linux, `FlushProcessWriteBuffers` on Windows). macOS and wasm have no
 supported equivalent, so it cannot be the only path.
 
-**A narrower race that exists today.** The zombie transition in
-`rc_strong_decrement` (strong count to 0 while a `weak` is live) calls
-`rc_release_value` without taking any record lock. If that happens on a
-thread that does not own the block, the owner's collection can be inside
-`walk_fn` on the same value. Reaching it needs an `rc` with a live `weak`
-moved between threads through `ptr<void>`, with the collector on. Both types
-are not `Send` since PC0, so only unsafe code gets there. Any PC4 has to
-close it too.
+**A narrower race that existed when this was written, and a wider one.**
+The zombie transition in `rc_strong_decrement` (strong count to 0 while a
+`weak` is live) called `rc_release_value` without taking any record lock. Looked
+into the same day, the race turned out wider than that: it needs no `weak`. A
+block the owner has buffered as a candidate, handed to another thread and
+dropped there, was torn down by both threads whenever the owner collected at
+that moment. The owner's zombie sweep found it at strong count 0 and freed it
+while the dropping thread was still in `rc_strong_decrement` or `rc_cb_free`
+(ASan: use-after-free or double free on every run; glibc: `double free or
+corruption` 5 runs of 5 in the fixture below).
+
+Fixed 2026-12-17 in both copies: the last strong decrement on a thread that
+does not own the block takes the owner's lock, and at zero removes the block
+from the owner's registry and candidate buffer in the same critical section
+(`gc_release_last_foreign`). The owner's own last decrement pays one
+thread-local compare (C loop: 48.4 ns per pass before and after, median).
+Fixture `rc-moved-dropped-while-owner-collects`.
+
+What remains is the old owner's collection walking a moved block that the
+receiving thread is changing: it reads children the other thread replaces and
+frees. No cheap check closes that, because nothing tells the collector a block
+changed threads. It is open as
+[gc-owner-walks-rc-graph-moved-to-another-thread](../reported/gc-owner-walks-rc-graph-moved-to-another-thread.md).
+Any PC4 would have to live with it too.
 
 **If the registry ever needs to be cheaper.** The lock is half of the
 registry's cost. Not registering at all while the collector has never been

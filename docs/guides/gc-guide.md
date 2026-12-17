@@ -139,9 +139,20 @@ are in `docs/archive/per-thread-cycle-collector-plan.md`.
 
 What the collector still does not make safe is two threads changing ONE
 block's count at once: the counts are plain integers, and keeping an `rc` on
-one thread is the `Send` check's job (see the threading guide). With the
-collector on, a block a worker still uses while its owner collects is the same
-race.
+one thread is the `Send` check's job (see the threading guide).
+
+With the collector on, a block handed to a worker may be DROPPED there while
+its owner collects: the last strong decrement on a thread that does not own the
+block takes the owner's lock and takes the block out of the owner's registry
+and candidate buffer in one step, so the owner's collection sees either a live
+block or none (`gc_release_last_foreign`; fixture
+`rc-moved-dropped-while-owner-collects`). Before 2026-12-17 the owner could
+tear the block down a second time -- a double free, every run. What is still
+not safe is a worker CHANGING such a block (storing into it, or building on
+it) while its owner can collect: the owner's collection walks the block's
+children with no way to know another thread is replacing and freeing them.
+That is open as
+[gc-owner-walks-rc-graph-moved-to-another-thread](../reported/gc-owner-walks-rc-graph-moved-to-another-thread.md).
 
 Deliberately, the automatic trigger sits at allocation sites and **never** on
 the refcount-decrement path: collecting out of `rc_strong_decrement` reenters

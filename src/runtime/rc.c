@@ -372,7 +372,12 @@ bool rc_strong_decrement(RcControlBlock *cb) {
         return false;
     }
 
-    cb->strong_count--;
+    /* The last strong reference, dropped on a thread that does not own the
+     * block: decremented under the owner's lock and detached from its
+     * registry, so the owner's collection cannot tear it down at the same
+     * time (gc_release_last_foreign). */
+    if (!(cb->strong_count == 1 && gc_release_last_foreign(cb)))
+        cb->strong_count--;
     
     if (cb->strong_count == 0) {
         /* Strong count reached 0 */

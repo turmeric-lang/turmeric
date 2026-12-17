@@ -38,6 +38,7 @@ directory is worse for triage than no index.
 
 | Report | Severity | One line |
 | --- | --- | --- |
+| [gc-owner-walks-rc-graph-moved-to-another-thread](gc-owner-walks-rc-graph-moved-to-another-thread.md) | low (collector use-after-free; unsafe code, collector on) | An `rc` handed to another thread as `ptr<void>` stays in its owner's registry, so the owner's collection walks it while the other thread replaces and frees its children: use-after-free in `gc_mark_phase` 6 runs of 6. Dropping it there is safe since 2026-12-17 (`gc_release_last_foreign`); changing it is not. Fix: an explicit hand-off that detaches the graph |
 | ~~[send-check-ignores-rc-inside-a-struct-or-global](../archive/send-check-ignores-rc-inside-a-struct-or-global.md)~~ | medium (wrong counts and heap corruption, no diagnostic) | **RESOLVED 2026-12-17** (archived): `type_is_send` is structural, so a struct, sum or application holding an `rc` is TUR-E0010 at a thread boundary and TUR-E0022 across an await, naming the field; a global that is not Send and not `^thread-local`, in a program that can start a thread, is TUR-W0723. Was: an `rc` in a struct field crossed `thread-spawn` / `async`, and a global `rc` cloned from two threads read back a count of 5, 6 or 12 instead of 1. Pinned by `errors/thread-send-struct-with-rc` and `global-not-send-warns-when-threaded` |
 
 ## Found adding Manifold to the arcade module (filed 2026-12-15)

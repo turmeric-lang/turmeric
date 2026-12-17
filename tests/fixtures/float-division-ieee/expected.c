@@ -5636,6 +5636,25 @@ static void gc_unregister_block(RcControlBlock *cb) {
     if (release) gc_record_release(t);
 }
 
+static bool gc_release_last_foreign(RcControlBlock *cb) {
+    uint16_t s = gc_block_slot(cb);
+    if (s == GC_SLOT_NONE) return false;
+    GcThread *self = gc_self_tls;
+    if (self && self->slot == s) return false;
+    GcThread *t = gc_owner(cb);
+    if (!t) return false;
+    rc_rt_lock(&t->lock);
+    cb->strong_count--;
+    bool release = false;
+    if (cb->strong_count == 0) {
+        bool removed = gc_unregister_locked(t, cb);
+        release = removed && t->orphan && t->n_blocks == 0;
+    }
+    rc_rt_unlock(&t->lock);
+    if (release) gc_record_release(t);
+    return true;
+}
+
 static void gc_add_suspect(RcControlBlock *cb) {
     if (!cb || !gc_enabled || gc_mode == GC_DISABLED) return;
     if (cb->gc_buffered) return;
@@ -5812,7 +5831,8 @@ bool rc_strong_decrement(RcControlBlock *cb) {
         if (cb->strong_count > 0) cb->strong_count--;
         return false;
     }
-    cb->strong_count--;
+    if (!(cb->strong_count == 1 && gc_release_last_foreign(cb)))
+        cb->strong_count--;
     if (cb->strong_count == 0) {
         if (cb->weak_count > 0) {
             rc_release_value(cb);

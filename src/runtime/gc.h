@@ -187,4 +187,10 @@ void gc_register_block(RcControlBlock *cb);
 /* Unregister a control block (when freed) */
 void gc_unregister_block(RcControlBlock *cb);
 
+/* The final strong decrement of a block another thread's record holds: done
+ * under that record's lock, and the block detached from it at zero, so the
+ * owner's concurrent collection never tears it down too.  Returns false, with
+ * nothing done, for a block of the caller's own record (or of none). */
+bool gc_release_last_foreign(RcControlBlock *cb);
+
 #endif /* TUR_GC_H */

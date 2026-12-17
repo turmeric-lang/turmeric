@@ -14022,6 +14022,7 @@ static void emit_rcgc_prototypes(Buf *out) {
         "GcColor gc_get_color(RcControlBlock *cb);\n"
         "void gc_register_block(RcControlBlock *cb);\n"
         "void gc_unregister_block(RcControlBlock *cb);\n"
+        "bool gc_release_last_foreign(RcControlBlock *cb);\n"
         "void gc_add_suspect(RcControlBlock *cb);\n"
         "void gc_remove_suspect(RcControlBlock *cb);\n"
         "void gc_on_strong_decrement(RcControlBlock *cb);\n"
@@ -20519,6 +20520,28 @@ static void emit_runtime_preamble(Buf *out, const Expr *program, bool shared) {
     buf_puts(out, "    rc_rt_unlock(&t->lock);\n");
     buf_puts(out, "    if (release) gc_record_release(t);\n");
     buf_puts(out, "}\n\n");
+    /* The last strong reference to a block another thread's record holds:
+     * decremented under that record's lock and detached from it at zero, so the
+     * owner's concurrent collection never tears the block down as well.  See
+     * gc_release_last_foreign in src/runtime/gc.c. */
+    buf_printf(out, "%sbool gc_release_last_foreign(RcControlBlock *cb) {\n", rcgc_helper);
+    buf_puts(out, "    uint16_t s = gc_block_slot(cb);\n");
+    buf_puts(out, "    if (s == GC_SLOT_NONE) return false;\n");
+    buf_puts(out, "    GcThread *self = gc_self_tls;\n");
+    buf_puts(out, "    if (self && self->slot == s) return false;\n");
+    buf_puts(out, "    GcThread *t = gc_owner(cb);\n");
+    buf_puts(out, "    if (!t) return false;\n");
+    buf_puts(out, "    rc_rt_lock(&t->lock);\n");
+    buf_puts(out, "    cb->strong_count--;\n");
+    buf_puts(out, "    bool release = false;\n");
+    buf_puts(out, "    if (cb->strong_count == 0) {\n");
+    buf_puts(out, "        bool removed = gc_unregister_locked(t, cb);\n");
+    buf_puts(out, "        release = removed && t->orphan && t->n_blocks == 0;\n");
+    buf_puts(out, "    }\n");
+    buf_puts(out, "    rc_rt_unlock(&t->lock);\n");
+    buf_puts(out, "    if (release) gc_record_release(t);\n");
+    buf_puts(out, "    return true;\n");
+    buf_puts(out, "}\n\n");
     /* Phase 10: Suspect buffer management (before rc_strong_decrement) */
     buf_printf(out, "%svoid gc_add_suspect(RcControlBlock *cb) {\n", rcgc_helper);
     buf_puts(out, "    if (!cb || !gc_enabled || gc_mode == GC_DISABLED) return;\n");
@@ -20746,7 +20769,10 @@ static void emit_runtime_preamble(Buf *out, const Expr *program, bool shared) {
     buf_puts(out, "        if (cb->strong_count > 0) cb->strong_count--;\n");
     buf_puts(out, "        return false;\n");
     buf_puts(out, "    }\n");
-    buf_puts(out, "    cb->strong_count--;\n");
+    /* The last strong reference dropped on a thread that does not own the
+     * block goes through the owner's lock (gc_release_last_foreign). */
+    buf_puts(out, "    if (!(cb->strong_count == 1 && gc_release_last_foreign(cb)))\n");
+    buf_puts(out, "        cb->strong_count--;\n");
     buf_puts(out, "    if (cb->strong_count == 0) {\n");
     buf_puts(out, "        if (cb->weak_count > 0) {\n");
     /* stdlib-weak-ref-audit WR1: the VALUE dies at strong 0 (as Rust's Rc
