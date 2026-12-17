@@ -5453,7 +5453,7 @@ typedef struct GcThread {
 } GcThread;
 
 static GcThread gc_shared_rec = { .slot = GC_SLOT_SHARED };
-static GcThread *gc_slots[GC_SLOT_MAX] = { [GC_SLOT_SHARED] = &gc_shared_rec };
+static GcThread *gc_records[GC_SLOT_MAX] = { [GC_SLOT_SHARED] = &gc_shared_rec };
 static int gc_table_lock_v = 0;
 static uint32_t gc_slot_next = GC_SLOT_FIRST;
 static uint64_t gc_retired_collections = 0;
@@ -5508,7 +5508,7 @@ static void gc_set_block_slot(RcControlBlock *cb, uint16_t slot) {
 static GcThread *gc_owner(const RcControlBlock *cb) {
     uint16_t s = gc_block_slot(cb);
     if (s == GC_SLOT_NONE || s >= GC_SLOT_MAX) return NULL;
-    return (GcThread *)TUR_ATOMIC_LOAD_PTR(&gc_slots[s], __ATOMIC_ACQUIRE);
+    return (GcThread *)TUR_ATOMIC_LOAD_PTR(&gc_records[s], __ATOMIC_ACQUIRE);
 }
 
 static void gc_record_release(GcThread *t) {
@@ -5517,7 +5517,7 @@ static void gc_record_release(GcThread *t) {
     gc_retired_freed += TUR_ATOMIC_LOAD_U64(&t->freed, __ATOMIC_RELAXED);
     uint64_t hw = TUR_ATOMIC_LOAD_U64(&t->candidate_high_water, __ATOMIC_RELAXED);
     if (hw > gc_retired_high_water) gc_retired_high_water = hw;
-    TUR_ATOMIC_STORE_PTR(&gc_slots[t->slot], (GcThread *)NULL, __ATOMIC_RELEASE);
+    TUR_ATOMIC_STORE_PTR(&gc_records[t->slot], (GcThread *)NULL, __ATOMIC_RELEASE);
     rc_rt_unlock(&gc_table_lock_v);
     free(t->blocks); free(t->suspects); free(t->grey); free(t->pending); free(t->cand);
     free(t);
@@ -5538,6 +5538,19 @@ static void gc_thread_exit(void *arg_unused) {
     if (empty) gc_record_release(t);
 }
 
+static bool gc_thread_release_if_empty(void) {
+    GcThread *t = gc_self_tls;
+    if (!t || t == &gc_shared_rec) return true;
+    if (t->in_collection) return false;
+    rc_rt_lock(&t->lock);
+    bool empty = t->n_blocks == 0;
+    rc_rt_unlock(&t->lock);
+    if (!empty) return false;
+    gc_self_tls = NULL;
+    gc_record_release(t);
+    return true;
+}
+
 static void gc_exit_key_create(void) {
     (void)pthread_key_create(&gc_exit_key, gc_thread_exit);
 }
@@ -5550,11 +5563,11 @@ static GcThread *gc_self_slow(void) {
         rc_rt_lock(&gc_table_lock_v);
         for (uint32_t k = 0; k < span; k++) {
             uint32_t s = GC_SLOT_FIRST + (gc_slot_next - GC_SLOT_FIRST + k) % span;
-            if (!gc_slots[s]) { slot = s; break; }
+            if (!gc_records[s]) { slot = s; break; }
         }
         if (slot != GC_SLOT_NONE) {
             t->slot = (uint16_t)slot;
-            TUR_ATOMIC_STORE_PTR(&gc_slots[slot], t, __ATOMIC_RELEASE);
+            TUR_ATOMIC_STORE_PTR(&gc_records[slot], t, __ATOMIC_RELEASE);
             gc_slot_next = slot + 1u;
         }
         rc_rt_unlock(&gc_table_lock_v);
@@ -6275,7 +6288,7 @@ static uint64_t gc_stat_over_threads(int which) {
     else if (which == 1) acc = gc_retired_freed;
     else if (which == 3) acc = gc_retired_high_water;
     for (uint32_t s = GC_SLOT_SHARED; s < GC_SLOT_MAX; s++) {
-        GcThread *t = gc_slots[s];
+        GcThread *t = gc_records[s];
         if (!t) continue;
         if (which == 0) acc += TUR_ATOMIC_LOAD_U64(&t->collections, __ATOMIC_RELAXED);
         else if (which == 1) acc += TUR_ATOMIC_LOAD_U64(&t->freed, __ATOMIC_RELAXED);

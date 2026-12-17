@@ -199,4 +199,9 @@ bool gc_release_last_foreign(RcControlBlock *cb);
  * calls it before touching an rc it was handed.  Returns the blocks moved. */
 uint32_t gc_adopt_graph(RcControlBlock *root);
 
+/* Free the calling thread's collector record if it holds no blocks (what its
+ * thread's exit does).  For a runtime about to be unloaded, so its record is
+ * not reported as a leak.  False, doing nothing, while blocks remain. */
+bool gc_thread_release_if_empty(void);
+
 #endif /* TUR_GC_H */

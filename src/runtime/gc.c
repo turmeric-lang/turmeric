@@ -97,7 +97,7 @@ static GcThread gc_shared_rec = { .slot = GC_SLOT_SHARED };
  * under it (stats, slot allocation) or, for a block's owner, with an acquire
  * load: the record outlives every block that names it (see gc_record_release),
  * so a thread holding such a block can always reach it. */
-static GcThread *gc_slots[GC_SLOT_MAX] = { [GC_SLOT_SHARED] = &gc_shared_rec };
+static GcThread *gc_records[GC_SLOT_MAX] = { [GC_SLOT_SHARED] = &gc_shared_rec };
 static volatile int gc_table_lock = 0;
 static uint32_t gc_slot_next = GC_SLOT_FIRST;
 /* What retired records contributed to the gc_stat_* sums, so a statistic does
@@ -125,7 +125,7 @@ static void gc_set_block_slot(RcControlBlock *cb, uint16_t slot) {
 static GcThread *gc_owner(const RcControlBlock *cb) {
     uint16_t s = gc_block_slot(cb);
     if (s == GC_SLOT_NONE || s >= GC_SLOT_MAX) return NULL;
-    return __atomic_load_n(&gc_slots[s], __ATOMIC_ACQUIRE);
+    return __atomic_load_n(&gc_records[s], __ATOMIC_ACQUIRE);
 }
 
 /* CG0: grow a RcControlBlock* vector to hold at least `needed` entries.
@@ -157,7 +157,7 @@ static void gc_record_release(GcThread *t) {
     gc_retired_freed       += __atomic_load_n(&t->freed, __ATOMIC_RELAXED);
     uint64_t hw = __atomic_load_n(&t->candidate_high_water, __ATOMIC_RELAXED);
     if (hw > gc_retired_high_water) gc_retired_high_water = hw;
-    __atomic_store_n(&gc_slots[t->slot], (GcThread *)NULL, __ATOMIC_RELEASE);
+    __atomic_store_n(&gc_records[t->slot], (GcThread *)NULL, __ATOMIC_RELEASE);
     gc_spin_unlock(&gc_table_lock);
     free(t->blocks);
     free(t->suspects);
@@ -198,6 +198,25 @@ static void gc_thread_exit(void *unused) {
     gc_spin_unlock(&t->lock);
     if (empty) gc_record_release(t);
 }
+/* Free the calling thread's record now if it holds no blocks, as its thread's
+ * exit would.  For a runtime that is about to be unloaded (an attached REPL
+ * image, a dlclosed .so): its globals go with it, so a record still in the
+ * table would be reported as a leak.  Only the owner adds blocks to a record
+ * (allocation and rc/adopt! both run on it), so an empty record stays empty
+ * under the lock.  A later rc allocation on this thread makes a fresh record.
+ * Returns false, doing nothing, while the record still holds blocks. */
+bool gc_thread_release_if_empty(void) {
+    GcThread *t = gc_self_tls;
+    if (!t || t == &gc_shared_rec) return true;
+    if (t->in_collection) return false;
+    gc_spin_lock(&t->lock);
+    bool empty = t->n_blocks == 0;
+    gc_spin_unlock(&t->lock);
+    if (!empty) return false;
+    gc_self_tls = NULL;
+    gc_record_release(t);
+    return true;
+}
 static void gc_exit_key_create(void) {
     (void)pthread_key_create(&gc_exit_key, gc_thread_exit);
 }
@@ -213,11 +232,11 @@ static GcThread *gc_self_slow(void) {
         gc_spin_lock(&gc_table_lock);
         for (uint32_t k = 0; k < span; k++) {
             uint32_t s = GC_SLOT_FIRST + (gc_slot_next - GC_SLOT_FIRST + k) % span;
-            if (!gc_slots[s]) { slot = s; break; }
+            if (!gc_records[s]) { slot = s; break; }
         }
         if (slot != GC_SLOT_NONE) {
             t->slot = (uint16_t)slot;
-            __atomic_store_n(&gc_slots[slot], t, __ATOMIC_RELEASE);
+            __atomic_store_n(&gc_records[slot], t, __ATOMIC_RELEASE);
             gc_slot_next = slot + 1u;
         }
         gc_spin_unlock(&gc_table_lock);
@@ -1096,7 +1115,7 @@ static uint64_t gc_stat_over_threads(int which) {
     default: break;
     }
     for (uint32_t s = GC_SLOT_SHARED; s < GC_SLOT_MAX; s++) {
-        GcThread *t = gc_slots[s];
+        GcThread *t = gc_records[s];
         if (!t) continue;
         switch (which) {
         case GC_STAT_COLLECTIONS:

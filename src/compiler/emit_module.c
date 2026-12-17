@@ -14024,6 +14024,7 @@ static void emit_rcgc_prototypes(Buf *out) {
         "void gc_unregister_block(RcControlBlock *cb);\n"
         "bool gc_release_last_foreign(RcControlBlock *cb);\n"
         "uint32_t gc_adopt_graph(RcControlBlock *root);\n"
+        "bool gc_thread_release_if_empty(void);\n"
         "void gc_add_suspect(RcControlBlock *cb);\n"
         "void gc_remove_suspect(RcControlBlock *cb);\n"
         "void gc_on_strong_decrement(RcControlBlock *cb);\n"
@@ -20311,7 +20312,7 @@ static void emit_runtime_preamble(Buf *out, const Expr *program, bool shared) {
     buf_puts(out, "    uint64_t collections, freed, candidate_high_water;   /* TUR_ATOMIC_* */\n");
     buf_puts(out, "} GcThread;\n\n");
     emit_rcgc_global(out, shared, "GcThread gc_shared_rec = { .slot = GC_SLOT_SHARED };\n", "GcThread gc_shared_rec");
-    emit_rcgc_global(out, shared, "GcThread *gc_slots[GC_SLOT_MAX] = { [GC_SLOT_SHARED] = &gc_shared_rec };\n", "GcThread *gc_slots[GC_SLOT_MAX]");
+    emit_rcgc_global(out, shared, "GcThread *gc_records[GC_SLOT_MAX] = { [GC_SLOT_SHARED] = &gc_shared_rec };\n", "GcThread *gc_records[GC_SLOT_MAX]");
     emit_rcgc_global(out, shared, "int gc_table_lock_v = 0;\n", "int gc_table_lock_v");
     emit_rcgc_global(out, shared, "uint32_t gc_slot_next = GC_SLOT_FIRST;\n", "uint32_t gc_slot_next");
     emit_rcgc_global(out, shared, "uint64_t gc_retired_collections = 0;\n", "uint64_t gc_retired_collections");
@@ -20321,7 +20322,7 @@ static void emit_runtime_preamble(Buf *out, const Expr *program, bool shared) {
     emit_rcgc_global(out, shared, "pthread_key_t gc_exit_key;\n", "pthread_key_t gc_exit_key");
     emit_rcgc_global(out, shared, "pthread_once_t gc_exit_once = PTHREAD_ONCE_INIT;\n", "pthread_once_t gc_exit_once");
     /* r7rs-gc: the record pointer is named from TLS (the records themselves
-     * are reachable from gc_slots as well). */
+     * are reachable from gc_records as well). */
     if (!rt_global_from_archive()) r7gc_note_tls_root("gc_self_tls");
     /* CG0: growth helper shared by the registry, suspect buffer and grey queue.
      * The old fixed 4096-entry arrays silently dropped everything past the cap,
@@ -20382,7 +20383,7 @@ static void emit_runtime_preamble(Buf *out, const Expr *program, bool shared) {
     buf_printf(out, "%sGcThread *gc_owner(const RcControlBlock *cb) {\n", rcgc_helper);
     buf_puts(out, "    uint16_t s = gc_block_slot(cb);\n");
     buf_puts(out, "    if (s == GC_SLOT_NONE || s >= GC_SLOT_MAX) return NULL;\n");
-    buf_puts(out, "    return (GcThread *)TUR_ATOMIC_LOAD_PTR(&gc_slots[s], __ATOMIC_ACQUIRE);\n");
+    buf_puts(out, "    return (GcThread *)TUR_ATOMIC_LOAD_PTR(&gc_records[s], __ATOMIC_ACQUIRE);\n");
     buf_puts(out, "}\n\n");
     /* Drop a record nothing names any more from the table, and free it. */
     buf_printf(out, "%svoid gc_record_release(GcThread *t) {\n", rcgc_helper);
@@ -20391,7 +20392,7 @@ static void emit_runtime_preamble(Buf *out, const Expr *program, bool shared) {
     buf_puts(out, "    gc_retired_freed += TUR_ATOMIC_LOAD_U64(&t->freed, __ATOMIC_RELAXED);\n");
     buf_puts(out, "    uint64_t hw = TUR_ATOMIC_LOAD_U64(&t->candidate_high_water, __ATOMIC_RELAXED);\n");
     buf_puts(out, "    if (hw > gc_retired_high_water) gc_retired_high_water = hw;\n");
-    buf_puts(out, "    TUR_ATOMIC_STORE_PTR(&gc_slots[t->slot], (GcThread *)NULL, __ATOMIC_RELEASE);\n");
+    buf_puts(out, "    TUR_ATOMIC_STORE_PTR(&gc_records[t->slot], (GcThread *)NULL, __ATOMIC_RELEASE);\n");
     buf_puts(out, "    rc_rt_unlock(&gc_table_lock_v);\n");
     buf_puts(out, "    free(t->blocks); free(t->suspects); free(t->grey); free(t->pending); free(t->cand);\n");
     buf_puts(out, "    free(t);\n");
@@ -20413,6 +20414,22 @@ static void emit_runtime_preamble(Buf *out, const Expr *program, bool shared) {
     buf_puts(out, "    rc_rt_unlock(&t->lock);\n");
     buf_puts(out, "    if (empty) gc_record_release(t);\n");
     buf_puts(out, "}\n\n");
+    /* Free the calling thread's record now if it holds no blocks, as its
+     * thread's exit would -- for a runtime about to be unloaded (an attached
+     * REPL image, a dlclosed .so), whose table would otherwise leak it.  See
+     * gc_thread_release_if_empty in src/runtime/gc.c. */
+    buf_printf(out, "%sbool gc_thread_release_if_empty(void) {\n", rcgc_helper);
+    buf_puts(out, "    GcThread *t = gc_self_tls;\n");
+    buf_puts(out, "    if (!t || t == &gc_shared_rec) return true;\n");
+    buf_puts(out, "    if (t->in_collection) return false;\n");
+    buf_puts(out, "    rc_rt_lock(&t->lock);\n");
+    buf_puts(out, "    bool empty = t->n_blocks == 0;\n");
+    buf_puts(out, "    rc_rt_unlock(&t->lock);\n");
+    buf_puts(out, "    if (!empty) return false;\n");
+    buf_puts(out, "    gc_self_tls = NULL;\n");
+    buf_puts(out, "    gc_record_release(t);\n");
+    buf_puts(out, "    return true;\n");
+    buf_puts(out, "}\n\n");
     buf_printf(out, "%svoid gc_exit_key_create(void) {\n", rcgc_helper);
     buf_puts(out, "    (void)pthread_key_create(&gc_exit_key, gc_thread_exit);\n");
     buf_puts(out, "}\n\n");
@@ -20426,11 +20443,11 @@ static void emit_runtime_preamble(Buf *out, const Expr *program, bool shared) {
     buf_puts(out, "        rc_rt_lock(&gc_table_lock_v);\n");
     buf_puts(out, "        for (uint32_t k = 0; k < span; k++) {\n");
     buf_puts(out, "            uint32_t s = GC_SLOT_FIRST + (gc_slot_next - GC_SLOT_FIRST + k) % span;\n");
-    buf_puts(out, "            if (!gc_slots[s]) { slot = s; break; }\n");
+    buf_puts(out, "            if (!gc_records[s]) { slot = s; break; }\n");
     buf_puts(out, "        }\n");
     buf_puts(out, "        if (slot != GC_SLOT_NONE) {\n");
     buf_puts(out, "            t->slot = (uint16_t)slot;\n");
-    buf_puts(out, "            TUR_ATOMIC_STORE_PTR(&gc_slots[slot], t, __ATOMIC_RELEASE);\n");
+    buf_puts(out, "            TUR_ATOMIC_STORE_PTR(&gc_records[slot], t, __ATOMIC_RELEASE);\n");
     buf_puts(out, "            gc_slot_next = slot + 1u;\n");
     buf_puts(out, "        }\n");
     buf_puts(out, "        rc_rt_unlock(&gc_table_lock_v);\n");
@@ -21254,7 +21271,7 @@ static void emit_runtime_preamble(Buf *out, const Expr *program, bool shared) {
     buf_puts(out, "    else if (which == 1) acc = gc_retired_freed;\n");
     buf_puts(out, "    else if (which == 3) acc = gc_retired_high_water;\n");
     buf_puts(out, "    for (uint32_t s = GC_SLOT_SHARED; s < GC_SLOT_MAX; s++) {\n");
-    buf_puts(out, "        GcThread *t = gc_slots[s];\n");
+    buf_puts(out, "        GcThread *t = gc_records[s];\n");
     buf_puts(out, "        if (!t) continue;\n");
     buf_puts(out, "        if (which == 0) acc += TUR_ATOMIC_LOAD_U64(&t->collections, __ATOMIC_RELAXED);\n");
     buf_puts(out, "        else if (which == 1) acc += TUR_ATOMIC_LOAD_U64(&t->freed, __ATOMIC_RELAXED);\n");
