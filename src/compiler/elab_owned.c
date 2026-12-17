@@ -7703,6 +7703,7 @@ static bool ov_cond_value_kind(const Expr *x) {
 static const char *ov_leaf_shares(const Expr *x, int depth);
 static const char *ov_binder_shares(const Binding *b, int depth);
 static Binding *ov_binder_root_param(const Binding *b, int depth);
+static void ov_binder_move_consumes(const Binding *vb);
 static const char *ov_cond_leaf_shares(const Expr *x, int depth) {
     x = ov_peel_fn_arg(x);
     if (!x || depth > 16) return NULL;
@@ -8502,19 +8503,13 @@ static const char *ov_binder_shares(const Binding *b, int depth) {
     const Binding *s = sc->as.var.binding;
     if (s->is_global) {
         if (s->source_fn_def && !s->is_mut) return NULL;
-        /* (R2 takes a binder for the place itself only where the place walk
-         * does -- a sum place's, an optional container place's, and a struct
-         * place's optional container or carrier sum field's.  A struct place
-         * matched whole, `(match g (P xs k) ..)`, binds a view R2 never
-         * sees: an owner that took `xs` would free what `g` keeps.) */
-        if (s->owned_place_id) {
-            if (s->owned_place_kind != OV_STRUCT_PLACE) return NULL;
-            const Expr *sc0 = ov_peel_fn_arg(b->owned_binder_scrut);
-            Type oin;
-            if (sc0 && sc0->kind == EX_GET_FIELD &&
-                (ov_optc_inner(&sc0->type, &oin) || ov_csum_def(&sc0->type)))
-                return NULL;
-        }
+        /* A place's binder too, of any kind (owned-sum-place-binder-moved):
+         * the place walk (R2) takes the binders of a sum place, an optional
+         * container place and a struct place's optional container or carrier
+         * sum field as views of the place, but it refuses only one held past
+         * a `set!` of it (TUR-E0720).  A move into another owner -- `(set! gv
+         * v)`, a push, a new node pushed -- left the place holding what that
+         * owner frees. */
         return "it is bound by a `match` on a global's value, which the global keeps";
     }
     if (s->is_borrow) return "it is bound by a `match` on a borrowed view, owned elsewhere";
@@ -8549,6 +8544,14 @@ static Binding *ov_binder_root_param(const Binding *b, int depth) {
     if (s->is_param && !s->is_global) return s;
     if (s->owned_binder_scrut) return ov_binder_root_param(s, depth + 1);
     return NULL;
+}
+
+/* A `match` binder moved into a value: the parameter it is a view of, if
+ * any, is consumed (as ov_binder_consumes_param does for one moved itself). */
+static void ov_binder_move_consumes(const Binding *vb) {
+    if (!vb || !vb->owned_binder_scrut) return;
+    Binding *rp = ov_binder_root_param(vb, 0);
+    if (rp && !rp->is_borrow && !rp->owned_lambda_param) OV_CONSUMED(rp);
 }
 
 /* R1: the `match` binder `b` moves into an owner.  When it is a view of a
@@ -13447,6 +13450,10 @@ typedef struct {
      * values alone (ov_take_csum_stmt_ok): a leaf's statements may move a
      * container binder out, as a deep sum's may */
     bool            cstmt;
+    /* ...and the `match` on it is a statement of the body, nothing after it
+     * naming it (ov_take_stmt_match): each leaf's value is dropped, so its
+     * last form is a statement too */
+    bool            stmt;
     OvTentSet       tent;           /* the walk's tentative lends */
     /* sum-with-container-arm-node-never-freed: the node binders of a `match`
      * on a sub-node of the arm's -- `(Cons x r) (match r (Cons y q) q ..)`
@@ -13750,6 +13757,49 @@ static void ov_take_stmt_binders(const Expr *x, OvStmtB *u) {
     if (x) ov_take_stmt_binders_visit(x, u);
 }
 
+/* sum-with-container-arm-node-never-freed: a consumed carrier sum node
+ * parameter whose one `match` is not the body's value -- under the body's
+ * `let`, `(let [kk (vec-new)] (match d ..))`, or a statement of it, `(match d
+ * (Drag v k) (vec-push! kk (Drag v k)) (Stop) nil) (vec-len kk)` -- takes the
+ * hand-off as one in value position does.  A parameter's only: its scope is
+ * the whole body, and nothing else frees it. */
+static bool ov_take_stmt_scope(const OvTake *h) {
+    return h->cstmt && !h->dsum && !h->stmt && g_ov_take_param;
+}
+/* The item of the `do` `x` (its first `n` items its value's) that is a
+ * `match` on `v` as a statement, no item after it naming `v`, or
+ * UINT32_MAX. */
+static uint32_t ov_take_stmt_match(const Expr *x, uint32_t n, const Binding *v) {
+    uint32_t mi = UINT32_MAX;
+    for (uint32_t i = 0; i + 1 < n; i++) {
+        const Expr *it = x->as.do_.items[i];
+        const Expr *sc = (it && it->kind == EX_MATCH && it->as.match_.n_arms > 0)
+                             ? ov_peel(it->as.match_.scrutinee)
+                             : NULL;
+        if (!sc || sc->kind != EX_VAR || sc->as.var.binding != v) continue;
+        if (mi != UINT32_MAX) return UINT32_MAX;
+        mi = i;
+    }
+    if (mi == UINT32_MAX) return UINT32_MAX;
+    for (uint32_t j = mi + 1; j < x->as.do_.n; j++)
+        if (ov_rb_count(x->as.do_.items[j], v)) return UINT32_MAX;
+    return mi;
+}
+/* A statement leaf's part: the drop frees the node's fields the statements
+ * did not name, then the node. */
+static void ov_take_stmt_part(OvTake *h, Expr **slot, const MatchArm *arm, const OvStmtB *sbs) {
+    if (h->n_part == 16 || h->n_exempt + sbs->n > 16) { h->bad = true; return; }
+    for (uint32_t q = 0; q < sbs->n; q++) h->exempt[h->n_exempt++] = sbs->occ[q];
+    h->part[h->n_part].slot = slot;
+    h->part[h->n_part].binder = NULL;
+    h->part[h->n_part].skip = 0;
+    h->part[h->n_part].node = NULL;
+    h->part[h->n_part].arm = arm;
+    h->part[h->n_part].tj = UINT32_MAX;
+    h->part[h->n_part].kmask = sbs->mask;
+    h->n_part++;
+}
+
 static void ov_take_leaves(OvTake *h, const Binding *v, Expr **slot, const MatchArm *arm,
                            const Binding *sb, uint32_t sskip, int d) {
     Expr *x = *slot;
@@ -13760,6 +13810,15 @@ static void ov_take_leaves(OvTake *h, const Binding *v, Expr **slot, const Match
     if (x->kind == EX_DO) {
         uint32_t n = x->as.do_.n ? ov_do_value_items(x) : 0;
         if (n == 0) { h->bad = true; return; }
+        if (!arm && ov_take_stmt_scope(h)) {
+            uint32_t mi = ov_take_stmt_match(x, n, v);
+            if (mi != UINT32_MAX) {
+                h->stmt = true;
+                ov_take_leaves(h, v, &x->as.do_.items[mi], NULL, NULL, 0, d + 1);
+                h->stmt = false;
+                return;
+            }
+        }
         /* R1's move of a field of the arm's binder, as a statement here --
          * `(do (vec-push! kept (.toks p)) 1)`, at the arm's top or under an
          * `if` of it: every leaf below runs after it, and no other does (the
@@ -13780,7 +13839,7 @@ static void ov_take_leaves(OvTake *h, const Binding *v, Expr **slot, const Match
          * whose statements name what it binds before handing one binder out
          * -- `(Cons x r) (do (vec-push! keep x) r)`, a stack's pop: the drop
          * frees the node's other fields and the node, never one named. */
-        if ((h->dsum || h->cstmt) && arm && !sb && !tb0 && n > 1) {
+        if ((h->dsum || h->cstmt) && arm && !sb && !tb0 && (n > 1 || h->stmt)) {
             OvStmtB sbs;
             memset(&sbs, 0, sizeof sbs);
             sbs.arm = arm;
@@ -13788,6 +13847,15 @@ static void ov_take_leaves(OvTake *h, const Binding *v, Expr **slot, const Match
             for (uint32_t i = 0; i + 1 < n && !sbs.bad; i++)
                 ov_take_stmt_binders(x->as.do_.items[i], &sbs);
             if (sbs.bad) { h->bad = true; return; }
+            /* (a statement `match`'s leaf: its last form is one too) */
+            if (h->stmt) {
+                ov_take_stmt_binders(x->as.do_.items[n - 1], &sbs);
+                if (sbs.bad) { h->bad = true; return; }
+                if (sbs.mask) {
+                    ov_take_stmt_part(h, slot, arm, &sbs);
+                    return;
+                }
+            }
             if (sbs.mask) {
                 const Expr *tv = NULL;
                 uint32_t tj = 0;
@@ -13833,6 +13901,16 @@ static void ov_take_leaves(OvTake *h, const Binding *v, Expr **slot, const Match
         ov_take_leaves(h, v, &x->as.if_.then_, arm, sb, sskip, d + 1);
         ov_take_leaves(h, v, &x->as.if_.else_or_null, arm, sb, sskip, d + 1);
         return;
+    }
+    /* (the body's `let`, its inits naming none of `v`: its body's leaves) */
+    if (x->kind == EX_LET && !arm && ov_take_stmt_scope(h) && !elab_let_is_ctl_hoist(x)) {
+        bool names = false;
+        for (uint32_t i = 0; i < x->as.let_.n && !names; i++)
+            if (ov_rb_count(x->as.let_.bindings[i].init, v)) names = true;
+        if (!names) {
+            ov_take_leaves(h, v, &x->as.let_.body, arm, sb, sskip, d + 1);
+            return;
+        }
     }
     /* An arm's `let`, `(let [m (.n p)] (vec-push! kept (.toks p)) m)`: its
      * leaves are its body's, and a move in an init runs before them all. */
@@ -13948,6 +14026,24 @@ static void ov_take_leaves(OvTake *h, const Binding *v, Expr **slot, const Match
         return;
     }
     uint32_t fi;
+    /* A statement `match`'s leaf (ov_take_stmt_match): what it names of the
+     * arm's binders, moved or kept, as a `do`'s statements; a leaf naming
+     * none drops all of `v`. */
+    if (h->stmt && arm && !sb) {
+        OvStmtB sbs;
+        memset(&sbs, 0, sizeof sbs);
+        sbs.arm = arm;
+        sbs.def = (v->type.kind == TY_ADT) ? v->type.as.adt_.def : NULL;
+        ov_take_stmt_binders(x, &sbs);
+        if (sbs.bad) { h->bad = true; return; }
+        if (sbs.mask) {
+            ov_take_stmt_part(h, slot, arm, &sbs);
+            return;
+        }
+        if (h->n_keep == 16) { h->bad = true; return; }
+        h->keep[h->n_keep++] = slot;
+        return;
+    }
     /* A deep sum local's: a sub-node or a container it binds whole, the
      * rest of the node dropped beside it. */
     if (h->dsum && arm && !sb) {
@@ -24224,6 +24320,7 @@ static const char *ov_sv_move(OvSv *s, const Expr *pa, Span at) {
             return "one it can own, but it is a local that another field already holds";
     if (s->n_moved >= 16) return "one it can own, but it names too many locals";
     s->moved[s->n_moved++] = vb;
+    ov_binder_move_consumes(vb);
     OV_MOVED(vb);
     binding_mark_moved(vb, at);
     return NULL;
@@ -26723,6 +26820,21 @@ static const char *ov_csum_local_why(const Expr *x) {
     if (vb->is_global) return "it is a global's, which keeps it";
     if (vb->is_param) return "it is a parameter, which the caller still owns";
     if (vb->is_borrow) return "it is a borrowed view, owned elsewhere";
+    /* owned-sum-place-binder-moved: a `match` binder, as one moved itself is
+     * (ov_own_arg_refusal) -- a global's or a borrowed view's is refused, and
+     * a parameter's consumes it (ov_csum_move) -- `(vec-push! kd (Drag v
+     * k))`, `(set! g2 (Drag v 0))` of a binder of `(match g ..)` put the
+     * global's container in another owner. */
+    if (vb->owned_binder_scrut) {
+        const char *bw = ov_binder_shares(vb, 0);
+        if (bw) return bw;
+        const Binding *rp = ov_binder_root_param(vb, 0);
+        if (rp && rp->is_borrow)
+            return "it is bound by a `match` on a borrowed view, owned elsewhere";
+        if (rp && rp->owned_lambda_param)
+            return "it is bound by a `match` on a lambda's parameter, which its caller still "
+                   "owns";
+    }
     return ov_local_shares(vb, 0);
 }
 
@@ -26736,6 +26848,7 @@ static void ov_csum_move(const Expr *x) {
     } else {
         ov_sum_local_take_built(vb, x->span, true, 0);
     }
+    ov_binder_move_consumes(vb);
     OV_MOVED(vb);
     binding_mark_moved(vb, x->span);
 }
@@ -27563,6 +27676,19 @@ static bool ov_ds_part(const OvDs *s, const Expr *x) {
     return false;
 }
 
+/* A `match` binder of the place's own old value, or of a node below one --
+ * `(match gl (Cons v r) (do (set! gl r) 1) ..)`, a pop in the arm: a part of
+ * it, as ov_ds_part's are.  (ov_csum_local_why refuses a global's binder,
+ * which is another global's here: owned-sum-place-binder-moved.) */
+static bool ov_ds_binder_of_g(const OvDs *s, const Binding *b) {
+    for (int k = 0; s->g && b && b->owned_binder_scrut && k < 16; k++) {
+        const Expr *sc = ov_peel(ov_peel_fn_arg(b->owned_binder_scrut));
+        if (ov_ds_is_g(s, sc)) return true;
+        b = (sc && sc->kind == EX_VAR) ? sc->as.var.binding : NULL;
+    }
+    return false;
+}
+
 static const Expr *ov_ds_let_init(const OvDs *s, const Binding *b) {
     for (uint32_t i = s->nlet; i-- > 0;)
         if (s->let_b[i] == b) return s->let_i[i];
@@ -27599,7 +27725,9 @@ static bool ov_ds_local(OvDs *s, const Expr *x, bool node, int d, int *gs) {
                     return true;
                 break;
             }
-    const char *w = ov_csum_local_why(x);
+    const char *w = (x->kind == EX_VAR && ov_ds_binder_of_g(s, x->as.var.binding))
+                        ? ov_local_shares(x->as.var.binding, 0)
+                        : ov_csum_local_why(x);
     /* (an earlier deep sum local of the same `let` built over its own
      * earlier locals -- `u (app t (mk 1))` before `w (app u (mk 2))` -- holds
      * nothing anything else in it still does: ov_dsum_fresh_over_locals) */

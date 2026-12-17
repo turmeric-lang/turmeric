@@ -599,9 +599,8 @@ by-pointer parameter into a `Vec`
 
 Still open, flag on (each leaks; none is a memory error):
 
-- **A new node over the binder built inside the push**, `(vec-push! kd (Drag
-  v (+ k 1)))`: R1's constructor-value path does not consume the parameter,
-  so its caller leaks the node and the callee cannot free it.
+- ~~**A new node over the binder built inside the push**, `(vec-push! kd (Drag
+  v (+ k 1)))`~~: fixed the same day, below.
 - **A new node over the binder that is only lent**, `(let [e (Drag v ..)]
   (weight e))`: the binder is not moved, so the leaf is no take, and both
   nodes and the Vec leak, as before.
@@ -615,5 +614,50 @@ Still open, flag on (each leaks; none is a memory error):
   before).
 
 Found on the way, a memory error and not this report's:
-[owned-sum-place-binder-moved](owned-sum-place-binder-moved.md). A binder of
-a `^mut` carrier sum global moved into an owner is a use after free.
+[owned-sum-place-binder-moved](../archive/owned-sum-place-binder-moved.md). A
+binder of a `^mut` carrier sum global moved into an owner was a use after
+free. It was fixed the same day (TUR-E0719 now), along with the next two
+items.
+
+## Status (2026-12-17, later): a new node in the push, a `match` that is a statement
+
+**A new node over the binder built inside the push**, `(vec-push! kd (Drag v
+(+ k 1)))`. R1's constructor-value check (`ov_csum_local_why`) never asked
+about a binder, so the parameter it views was not consumed: its caller kept
+the argument and the callee could not free it. The check now gives a binder
+the same answer as a binder moved itself: a global's or a borrowed view's is
+refused (the use-after-free half,
+[owned-sum-place-binder-moved](../archive/owned-sum-place-binder-moved.md)), and a
+parameter's consumes the parameter (`ov_binder_move_consumes`, called where
+the value moves the binder: `ov_csum_move`, `ov_sv_move`). The callee then
+frees the argument on its other paths, as for a binder pushed itself.
+
+**A parameter whose one `match` is not the body's value.** The take
+hand-off read a parameter's `match` in value position only, so a consumed
+parameter leaked the node, and the containers it did not give up, when the
+`match` sat under the body's `let`, `(let [kk (vec-new)] (match d ..))`, or
+was a statement of it, `(match d (Drag v k) (vec-push! kk v) (Stop) nil)
+(vec-len kk)`. That was so for a binder moved itself, before this change too.
+`ov_take_leaves` now walks into the body's `let` when no init names the
+parameter (`ov_take_stmt_scope`). It also takes a `match` on the parameter as
+a statement of a `do` when nothing after it names the parameter
+(`ov_take_stmt_match`, `OvTake.stmt`). There each leaf is a statement:
+what it names of the arm's binders, moved or kept, is spared, and the rest
+of the node is freed with it (`ov_take_stmt_part`). A leaf naming none of
+them frees all of it. This applies to a parameter of a carrier sum node
+only. A local's scope already frees one there, and a deep sum parameter
+takes another path.
+
+Fixture `owned-csum-param-node-over-binder` (leak-checked): five callees,
+each keeping a new node over the binder, the binder itself or one of two
+containers, with the `match` as the value, as a statement, or under the
+body's `let`. 4696 B in 183 allocations before, clean now. The interpreter
+prints the same lines, with the flag on and off.
+
+Still open, flag on (each leaks; none is a memory error):
+
+- **A parameter's `match` that something after it reads**, `(match d ..)
+  (weight d)`, or that an init of the body's `let` reads, `(let [w (weight
+  d)] (match d ..))`. Each keeps the leak it had: the hand-off steps back
+  rather than free the node before that read.
+- The items listed under the previous status, but the first.

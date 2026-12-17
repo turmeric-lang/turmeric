@@ -881,6 +881,17 @@ the flag forced on (a user experiments file enabling it for every fixture):
     and a global's value is refused. A local moved on one path no longer
     fails with TUR-E0201. Fixture `owned-csum-param-kept-on-one-path` (4912
     B in 191 allocations before).
+  - A new node over a parameter's binder, built inside the push, `(vec-push!
+    kd (Drag v (+ k 1)))`, consumes the parameter, as the binder moved itself
+    does (`ov_binder_move_consumes`). A global's binder is refused there, and
+    so is a binder of any place moved into another owner
+    ([owned-sum-place-binder-moved](../archive/owned-sum-place-binder-moved.md),
+    a use after free). The take hand-off serves a consumed parameter whose
+    one `match` is a statement of the body, or under the body's `let`, and
+    not only one in value position (`ov_take_stmt_scope`,
+    `ov_take_stmt_match`). Fixtures `owned-csum-param-node-over-binder`
+    (4696 B in 183 allocations before) and
+    `errors/owned-sum-place-binder-moved`.
 - **`tests/run.sh` ignores a user experiments file.** It sets
   `XDG_CONFIG_HOME` to an empty temporary directory (UC-3), so
   `XDG_CONFIG_HOME=<dir with the flag> TUR_FORCE=1 bash tests/run.sh` runs
@@ -4070,12 +4081,17 @@ Each phase lands with a leak-checked fixture for what it frees and an
        TUR-E0719, at a push, a closure place's `set!` and a struct place's
        closure field. A parameter's binder is unchanged -- moving it out
        makes the callee consume the parameter. Fixture
-       `errors/owned-global-binder-moved-into-owner`. A place's binder
-       is R2's only where the place walk follows binders (an optc, csum or
-       dsum place, and a struct place's optc/csum field); a `^mut` struct
+       `errors/owned-global-binder-moved-into-owner`. A `^mut` struct
        place's Vec-field binder is R1's, TUR-E0719 (2026-12-06,
        [owned-struct-place-binder-moved](../archive/owned-struct-place-binder-moved.md),
-       `errors/owned-mut-struct-place-binder-moved`).
+       `errors/owned-mut-struct-place-binder-moved`). So, since 2026-12-17,
+       is every place's binder: R2's place walk refuses only one held past a
+       `set!`, so a move into another owner went through for an optc, csum or
+       dsum place and a struct place's optc/csum field
+       ([owned-sum-place-binder-moved](../archive/owned-sum-place-binder-moved.md),
+       `errors/owned-sum-place-binder-moved`). The place's own value may
+       still take a part of itself back, a pop in the arm (`(match gl (Cons v
+       r) (set! gl r))`, `ov_ds_binder_of_g`).
 
      - **A global whose type owns closures and nothing else** (2026-12-05).
        `(defdata Ch (Link (fn [int] int) Ch) (End))` as `(def ^mut g : Ch

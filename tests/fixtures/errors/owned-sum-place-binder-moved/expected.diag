@@ -1,0 +1,9 @@
+:20:29: error [TUR-E0719]
+:26:27: error [TUR-E0719]
+:32:29: error [TUR-E0719]
+:38:29: error [TUR-E0719]
+:45:32: error [TUR-E0719]
+:52:30: error [TUR-E0719]
+:59:32: error [TUR-E0719]
+:66:31: error [TUR-E0719]
+but it is bound by a `match` on a global's value, which the global keeps

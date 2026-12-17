@@ -1,0 +1,82 @@
+;; owned-sum-place-binder-moved, the parameter side: a callee that builds a
+;; new node over its parameter's `match` binder, and hands that node to an
+;; owner, gives up a part of what its caller handed in.  The parameter is
+;; consumed now, as it is when the binder itself moves: the caller hands it
+;; over, and the callee frees it on the paths that keep nothing of it.
+;; (Before, nothing freed the argument on any path.)
+;;
+;; ...and the callee frees it where its one `match` is a statement of the
+;; body, or under the body's `let`, not only where it is the body's value.
+(defdata D (Drag (Vec int) int) (Stop))
+(defdata E (Two (Vec int) (Vec int)) (No))
+(def ^mut kd : (Vec D) (vec-new))
+
+(defn weight [^borrow d : D] : int
+  (match d
+    (Drag v k) (+ (vec-len v) k)
+    (Stop)     0))
+
+(defn weigh-all [^borrow ds : (Vec D) i : int acc : int] : int
+  (if (< i (vec-len ds))
+    (weigh-all ds (+ i 1) (+ acc (weight (vec-get ds i))))
+    acc))
+
+;; Keeps a new node over the binder on one path only, in a global Vec.
+(defn keep-big [d : D] : int
+  (match d
+    (Drag v k) (if (> k 3)
+                 (do (vec-push! kd (Drag v (+ k 1))) 1)
+                 0)
+    (Stop)     0))
+
+;; Pushes a new node over the binder into a local Vec: the `match` is the
+;; value of the arm's `let`.
+(defn rebuild-local [d : D] : int
+  (match d
+    (Drag v k) (let [kk (:: (vec-new) (Vec D))]
+                 (vec-push! kk (Drag v (+ k 10)))
+                 (weigh-all kk 0 0))
+    (Stop)     0))
+
+;; The same, the `match` a statement of the body's `let`.
+(defn rebuild-stmt [d : D] : int
+  (let [kk (:: (vec-new) (Vec D))]
+    (match d
+      (Drag v k) (vec-push! kk (Drag v (+ k 20)))
+      (Stop)     nil)
+    (weigh-all kk 0 0)))
+
+;; The binder itself, on one path, the `match` a statement.
+(defn keep-vec-stmt [d : D] : int
+  (let [kv (:: (vec-new) (Vec (Vec int)))]
+    (match d
+      (Drag v k) (if (> k 10) (vec-push! kv v) nil)
+      (Stop)     nil)
+    (vec-len kv)))
+
+;; One of two containers, the `match` the value of the body's `let`: the
+;; other is freed with the node.
+(defn keep-first [e : E] : int
+  (let [kv (:: (vec-new) (Vec (Vec int)))]
+    (match e
+      (Two a b) (do (vec-push! kv a) (vec-len kv))
+      (No)      0)))
+
+(defn step [n : int] : int
+  (+ (keep-big (Drag (vec-of 1 2) n))
+     (rebuild-local (Drag (vec-of 1 2 3) n))
+     (rebuild-stmt (Drag (vec-of 4) n))
+     (keep-vec-stmt (Drag (vec-of 5 6) n))
+     (keep-first (Two (vec-of 7) (vec-of 8 9)))))
+
+(defn lp [i : int acc : int] : int
+  (if (< i 20) (lp (+ i 1) (+ acc (step i))) acc))
+
+(defn main [] : int
+  (println (step 2))
+  (println (lp 0 0))
+  (println (vec-len kd))
+  (println (weigh-all kd 0 0))
+  (println (keep-vec-stmt (Stop)))
+  (println (keep-first (No)))
+  0)
