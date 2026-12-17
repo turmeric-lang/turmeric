@@ -77,6 +77,9 @@ typedef struct OsFn {
     bool     opaque;      /* a body the walk could not type: nothing is assumed */
     bool     addr_taken;
     bool     is_method;   /* a typeclass instance method: reached through a dictionary */
+    const TypeClass *tc;  /* ... of this class */
+    uint32_t midx;        /* ... in this method slot */
+    uint32_t own_decl;    /* ... with these parameters written `^own` */
     bool     g_sets;      /* may assign a tracked global (itself or a callee) */
     bool     g_reads;     /* may read one */
     bool     calls_param; /* calls a function-typed parameter */
@@ -309,6 +312,10 @@ static bool scan_visit(const Expr *x, void *ud) {
             OsFn *f = fn_register(m, false);
             if (!f) continue;
             f->is_method = true;
+            f->tc = in->typeclass;
+            f->midx = i;
+            for (uint32_t j = 0; j < m->n_params && j < 32; j++)
+                if (m->params[j] && m->params[j]->is_own) f->own_decl |= 1u << j;
             if (!had) scan_visit(m->body, ud);
         }
         return false;
@@ -943,6 +950,30 @@ static bool option_like(Os *os, const Type *t) {
  * instance of this method is one this pass summarised, the call lends its
  * arguments like any other.  Its value is owned when every instance's is;
  * otherwise it may view any argument, or a global (*ret_g). */
+/* The class and method slot a dictionary call goes through. */
+static bool method_slot(Os *os, const Binding *fb, const TypeClass **tc, uint32_t *midx) {
+    if (!fb) return false;
+    for (const TypeClassInstance *in = os->e->typeclass_env.instances; in; in = in->next)
+        for (uint32_t i = 0; i < in->n_method_impls; i++)
+            if (in->method_impls[i] &&
+                (in->method_impls[i] == fb->source_fn_def || in->method_impls[i]->binding == fb ||
+                 (in->method_impls[i]->binding && in->method_impls[i]->binding->name &&
+                  in->method_impls[i]->binding->name == fb->name))) {
+                *tc = in->typeclass;
+                *midx = i;
+                return true;
+            }
+    return false;
+}
+/* The parameters a method owns: the ones any instance writes `^own`.  (The
+ * class signature is where this belongs; it does not record `^own` yet.)
+ * Every instance is walked as owning them, and every call hands them over. */
+static uint32_t class_own(const TypeClass *tc, uint32_t midx) {
+    uint32_t m = 0;
+    for (uint32_t i = 0; i < g_n_fns; i++)
+        if (g_fns[i]->is_method && g_fns[i]->tc == tc && g_fns[i]->midx == midx) m |= g_fns[i]->own_decl;
+    return m;
+}
 static bool g_dj_reads;   /* dict_join: some instance may read a tracked global */
 static bool dict_join(Os *os, const Expr *c, uint8_t *ret, uint32_t *ret_params, bool *ret_g) {
     const Binding *fb = c->as.call_.fn_binding;   /* a representative instance's method */
@@ -950,17 +981,7 @@ static bool dict_join(Os *os, const Expr *c, uint8_t *ret, uint32_t *ret_params,
     if (!fb) DJ_NO("no representative");
     const TypeClass *tc = NULL;
     uint32_t midx = 0;
-    for (const TypeClassInstance *in = os->e->typeclass_env.instances; in && !tc; in = in->next)
-        for (uint32_t i = 0; i < in->n_method_impls; i++)
-            if (in->method_impls[i] &&
-                (in->method_impls[i] == fb->source_fn_def || in->method_impls[i]->binding == fb ||
-                 (in->method_impls[i]->binding && in->method_impls[i]->binding->name &&
-                  in->method_impls[i]->binding->name == fb->name))) {
-                tc = in->typeclass;
-                midx = i;
-                break;
-            }
-    if (!tc) DJ_NO("representative is no instance method");
+    if (!method_slot(os, fb, &tc, &midx)) DJ_NO("representative is no instance method");
     bool all_owned = true, any_g = false;
     g_dj_reads = false;
     for (const TypeClassInstance *in = os->e->typeclass_env.instances; in; in = in->next) {
@@ -999,9 +1020,13 @@ static bool callee_summary(Os *os, const Expr *c, uint32_t *consumed, uint8_t *r
     g_cs_given = 0;
     if (dyn_dict(c)) {
         bool rg;
-        if (dict_join(os, c, ret, ret_params, &rg)) return true;
+        const TypeClass *tc = NULL;
+        uint32_t midx = 0;
+        uint32_t own = method_slot(os, fb, &tc, &midx) ? class_own(tc, midx) : 0;
+        if (dict_join(os, c, ret, ret_params, &rg)) { *consumed = own; return true; }
         *ret = R_VIEW; *ret_params = 0;
         *opaque = true;   /* some instance is not summarised: nothing is known */
+        *consumed = own;  /* (but what the method owns is still handed over) */
         return true;
     }
     if (c->as.call_.fn_expr || !fb || !fb->is_global || fb->closure_fn_binding) return false;
@@ -1300,7 +1325,7 @@ static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
         uint32_t bit = i < 32 ? 1u << i : 0;
         bool takes = known && (consumed & bit);
         g_c_disc = c_disc;
-        Binding *pr = (takes && !opaque && i < 32 && tracked(os, &(*as)->type)) ? place_root(*as) : NULL;
+        Binding *pr = (takes && i < 32 && tracked(os, &(*as)->type)) ? place_root(*as) : NULL;
         if ((pr != NULL) != (late == 1)) continue;
         if (pr) {
             /* (walked last: no other argument's value may still view it) */
@@ -1310,14 +1335,15 @@ static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
                            NULL);
         }
         if ((*as)->type.kind == TY_FN) {
-            (void)walk(os, as, opaque ? SX_GIVE : takes ? SX_STORE : SX_ARG);
+            (void)walk(os, as, takes ? SX_STORE : opaque ? SX_GIVE : SX_ARG);
             continue;
         }
         if (!tracked(os, &(*as)->type)) { (void)walk(os, as, SX_USE); continue; }
         /* this pass decides who frees a tracked argument of a known callee:
          * the base compiler's own "free this fresh box once the reader has
          * returned" mark on it would make two owners */
-        if (!opaque && !(c_given & bit) && !os->dry) unstamp(*as);
+        if ((takes || (!opaque && !(c_given & bit))) && !os->dry) unstamp(*as);
+        if (takes) { (void)walk(os, as, SX_STORE); continue; }
         if (opaque || (c_given & bit)) {
             OVal ov = walk(os, as, SX_GIVE);
             garg_check(os, c_sets, ov, (*as)->span);
@@ -1325,7 +1351,6 @@ static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
             if ((c_inval & bit) && n_ival < 32 && elems_tracked(os, &(*as)->type)) ival[n_ival++] = ov;
             continue;
         }
-        if (takes) { (void)walk(os, as, SX_STORE); continue; }
         if (pass_one && (ret_params & bit) && tr_res) {
             pass = walk(os, as, ctx == SX_DISCARD ? SX_USE : ctx);
             garg_check(os, c_sets, pass, (*as)->span);
@@ -2292,7 +2317,8 @@ static void analyze_fn(Os *os, OsFn *f, bool apply) {
     os->ret = R_BOT;
     os->ret_params = 0;
     bool keeps = f->is_closure || f->is_method;   /* called through a type: borrows */
-    os->consumed = keeps ? 0 : f->consumed;
+    /* (a method owns what its class's instances write `^own`, no more) */
+    os->consumed = f->is_method ? class_own(f->tc, f->midx) : keeps ? 0 : f->consumed;
     os->g_sets = os->g_reads = os->calls_param = os->ret_g = os->performs = false;
     os->inval = 0;
     os->inval_cap = os->g_disc = os->ret_deep = false;
@@ -2336,7 +2362,7 @@ static void analyze_fn(Os *os, OsFn *f, bool apply) {
         if (i >= 32) continue;
         if (p->type.kind == TY_FN) { p->osig_param_idx = i + 1; continue; }
         if (!tracked(os, &p->type)) continue;
-        if (os->consumed & (1u << i)) {
+        if ((os->consumed & (1u << i)) && !(f->is_method && (p->is_borrow || borrowy(&p->type)))) {
             p->osig_role = ROLE_OWNER;
             live_push(os, p);
         } else {
@@ -2518,6 +2544,18 @@ static bool opq_visit(const Expr *x, void *ud) {
             }
         }
     }
+    if (x->kind == EX_CALL && dyn_dict(x) && ud) {
+        /* a method reached through a dictionary: no instance may discard
+         * elements or replace a global's value under this caller */
+        const TypeClass *tc = NULL;
+        uint32_t midx = 0;
+        if (method_slot((Os *)ud, x->as.call_.fn_binding, &tc, &midx))
+            for (uint32_t i = 0; i < g_n_fns; i++) {
+                OsFn *f = g_fns[i];
+                if (!f->is_method || f->tc != tc || f->midx != midx || f->opaque) continue;
+                if (f->inval || f->g_disc || f->g_sets) { f->opaque = true; g_changed = true; }
+            }
+    }
     cps_visit_children(x, opq_visit, ud);
     return false;
 }
@@ -2549,13 +2587,13 @@ void elab_ownsig_program(Elab *e, Expr **items, uint32_t n_items) {
             OsFn *f = g_fns[i];
             if (!f->opaque || !f->fd->body || f->fd->body->kind == EX_INLINE_C) continue;
             g_opq_from = f;
-            opq_visit(f->fd->body, NULL);
+            opq_visit(f->fd->body, &os);
         }
         g_opq_from = NULL;
         for (uint32_t i = 0; i < sl.n; i++) {
             const Expr *x = *sl.v[i];
             if (x && x->kind != EX_FN_DEF && x->kind != EX_INSTANCE_DEF && lang_span_is_dynamic(x->span))
-                opq_visit(x, NULL);
+                opq_visit(x, &os);
         }
         /* a call through a function value or a dictionary may reach any
          * lambda, method, or function used as a value */

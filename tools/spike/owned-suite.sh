@@ -49,9 +49,9 @@ if [ -z "$LOG" ]; then
     TUR="$OUT/wrap/tur" bash tests/run.sh > "$LOG" 2>&1
 fi
 
-python3 - "$LOG" "$OUT" <<'EOF'
-import collections, glob, os, re, sys
-log_path, out = sys.argv[1], sys.argv[2]
+python3 - "$LOG" "$OUT" "$ROOT" "$FLAG" <<'EOF'
+import collections, glob, os, re, subprocess, sys
+log_path, out, root, flag = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 log = open(log_path, errors='replace').read()
 both = set()
 for f in glob.glob('tests/fixtures/*/flags') + glob.glob('tests/fixtures/errors/*/flags'):
@@ -83,7 +83,26 @@ for b in blocks:
     elif 'build failed' in why or 'emit-c' in why:
         cls[name] = 'BUILD'
     else:
-        cls[name] = 'WRONG'
+        # A fixture that checks the compiler's own output (a hook, a --dump
+        # report) fails without the refusal in the log: ask the compiler.
+        found = []
+        for d in ('tests/fixtures/' + name, 'tests/fixtures/errors/' + name):
+            src = os.path.join(d, 'input.tur')
+            if os.path.exists(src):
+                try:
+                    r = subprocess.run([os.path.join(root, 'build/tur'), flag, 'check', src],
+                                       capture_output=True, text=True, timeout=120)
+                    found = re.findall(r'owner not placed: ([^\n]*)', r.stderr)
+                except Exception:
+                    pass
+        if found:
+            cls[name] = 'REFUSED'
+            for r in found:
+                r = re.sub(r" \('.*", '', r)
+                r = re.sub(r' \(the loop.*', '', r)
+                reasons[r].add(name)
+        else:
+            cls[name] = 'WRONG'
 tally = collections.Counter(cls.values())
 total = n_pass + len(cls)
 print(f"owned-suite: {total} ordinary fixtures ({len(both)} that enable owned-containers left out)")

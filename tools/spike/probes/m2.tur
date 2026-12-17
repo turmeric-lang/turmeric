@@ -1,0 +1,12 @@
+;; expect: clean
+;; a method written ^own keeps its argument: the caller hands it over
+(defstruct B [v : (Vec int)])
+(defclass G [a]
+  (grab [^own x : a] : int))
+(def ^mut keep : (Vec B) (vec-new))
+(definstance G [B]
+  (grab [^own x : B] : int (do (vec-push! keep x) 1)))
+(defn main [] : int
+  (println (grab (B (vec-of 1 2 3))))
+  (println (vec-len (.v (vec-get keep 0))))
+  0)

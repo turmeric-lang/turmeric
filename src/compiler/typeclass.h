@@ -60,6 +60,10 @@ struct TypeClassMethod {
      * instance's own parameter inherits the flag).  Parameters past 31 never
      * borrow. */
     uint32_t borrow_param_mask;
+    /* Bit j: the class signature writes the j-th parameter `^own` -- every
+     * instance takes ownership of that argument (owned-signatures-spike-plan).
+     * The instance's own parameter inherits the flag. */
+    uint32_t own_param_mask;
     uint8_t n_params;
     Type return_type;             /* Return type (contract PEELED to its base) */
     /* RT1: the refinement the CLASS signature declares on the method's RESULT,

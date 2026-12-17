@@ -1,0 +1,17 @@
+;; expect: clean
+;; a ^own method that only reads its argument frees it; a second instance
+;; that inherits ^own from the class signature does the same
+(defstruct B [v : (Vec int)])
+(defstruct C [w : (Vec int)])
+(defclass G [a]
+  (size [^own x : a] : int))
+(definstance G [B]
+  (size [x : B] : int (vec-len (.v x))))
+(definstance G [C]
+  (size [x : C] : int (+ 1 (vec-len (.w x)))))
+(defn both [a] [(G a)] [x : a] : int (size x))
+(defn main [] : int
+  (println (size (B (vec-of 1 2 3))))
+  (println (size (C (vec-of 1 2))))
+  (println (both (B (vec-of 4 5 6 7))))
+  0)

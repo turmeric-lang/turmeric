@@ -1,0 +1,13 @@
+;; expect: refused
+;; an argument handed to a ^own method is gone: reading it afterwards is refused
+(defstruct B [v : (Vec int)])
+(defclass G [a]
+  (grab [^own x : a] : int))
+(def ^mut keep : (Vec B) (vec-new))
+(definstance G [B]
+  (grab [x : B] : int (do (vec-push! keep x) 1)))
+(defn main [] : int
+  (let [b (B (vec-of 1 2 3))]
+    (println (grab b))
+    (println (vec-len (.v b))))
+  0)
