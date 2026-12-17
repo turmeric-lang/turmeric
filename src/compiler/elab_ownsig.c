@@ -760,6 +760,17 @@ static OVal finish(Os *os, Expr **slot, OVal v, SCtx ctx) {
     return v;
 }
 
+/* Take the base compiler's free-after-the-reader marks off a value this pass
+ * now owns. */
+static void unstamp(Expr *x) {
+    while (x) {
+        x->sum_box_drop_after = false;
+        x->sum_box_drop_after_dyn = false;
+        if (x->kind != EX_ASCRIBE) break;
+        x = x->as.ascribe_.inner;
+    }
+}
+
 /* An OWNED value at `slot` becomes a hidden owner: the slot now reads it.
  * The caller wraps the reader with temp_close. */
 static OTemp temp_open(Os *os, Expr **slot) {
@@ -774,6 +785,7 @@ static OTemp temp_open(Os *os, Expr **slot) {
     Elab *e = os->e;
     t.b = mk_local(e, "t", (*slot)->type, (*slot)->span);
     t.init = *slot;
+    unstamp(t.init);
     *slot = mk_var(e, t.b, t.init->span);
     t.b->osig_role = ROLE_OWNER;
     t.b->osig_moved = MV_NO;
@@ -1144,6 +1156,10 @@ static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
             continue;
         }
         if (!tracked(os, &(*as)->type)) { (void)walk(os, as, SX_USE); continue; }
+        /* this pass decides who frees a tracked argument of a known callee:
+         * the base compiler's own "free this fresh box once the reader has
+         * returned" mark on it would make two owners */
+        if (!opaque && !os->dry) unstamp(*as);
         if (opaque) {
             OVal ov = walk(os, as, SX_GIVE);
             garg_check(os, c_sets, ov, (*as)->span);
