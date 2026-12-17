@@ -3,6 +3,33 @@
 > **Severity:** low. A crash (use-after-free in the collector), reachable only
 > from unsafe code with the cycle collector on. Filed 2026-12-17, found while
 > fixing the narrower race of the same family (below).
+>
+> **RESOLVED 2026-12-17** by the explicit hand-off (the third fix direction
+> below, receiver-side): `(rc/adopt! r)` in `stdlib/rc.tur`, lowering to
+> `gc_adopt_graph` (`src/runtime/gc.c`, mirrored in the emitted collector).
+> The receiving thread calls it before changing what it was handed. It walks
+> every block reachable from `r` and moves each one another record holds into
+> the caller's record: out of the old registry and candidate buffer under the
+> OLD record's lock (which a collection holds for its whole walk), then into
+> the caller's under its own. The old owner never walks the graph again, and
+> the caller's collections collect cycles in it. Adopting from the receiving
+> side rather than detaching on the sending side keeps the graph collectable
+> (detaching to the shared registry would leave its cycles to nobody) and needs
+> one call instead of two.
+>
+> Measured: the repro below, with `gc_adopt_graph(b)` added before the loop,
+> runs clean under ASan (5 of 5) and TSan (2 of 2); without it, the use-after-free
+> every run. Fixture `rc-adopted-graph-changed-while-owner-collects`: under ASan
+> on the emitted collector a heap-use-after-free in `gc_mark_phase` 3 runs of 3
+> with the `rc/adopt!` call removed, clean 3 of 3 with it, TSan clean. Cases in
+> `tests/turi/gc-per-thread.c` pin that the whole graph moves, that the new
+> owner collects an adopted cycle, and that adopting an orphaned record's last
+> blocks frees the record.
+>
+> Not automatic, and cannot be: nothing marks a `ptr<void>` as an `rc`. A
+> receiver that changes a handed-over graph without adopting it is still the
+> crash below. Dropping or reading one without adopting it is safe
+> (`gc_release_last_foreign`).
 
 ## Summary
 

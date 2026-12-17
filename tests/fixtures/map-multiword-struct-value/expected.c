@@ -6103,6 +6103,111 @@ static void gc_cycle_collect_phase(GcThread *t) {
     t->n_pending = 0;
 }
 
+typedef struct {
+    RcControlBlock **slots;
+    uint32_t         cap, n;
+} GcPtrSet;
+
+static uint32_t gc_ptr_hash(const RcControlBlock *p, uint32_t mask) {
+    uint64_t h = (uint64_t)(uintptr_t)p;
+    h ^= h >> 33;
+    h *= 0xff51afd7ed558ccdull;
+    h ^= h >> 33;
+    return (uint32_t)h & mask;
+}
+
+static int gc_ptrset_add(GcPtrSet *s, RcControlBlock *p) {
+    if ((s->n + 1u) * 2u > s->cap) {
+        uint32_t ncap = s->cap ? s->cap * 2u : 64u;
+        RcControlBlock **ns = (RcControlBlock **)calloc(ncap, sizeof(RcControlBlock *));
+        if (!ns) return -1;
+        for (uint32_t i = 0; i < s->cap; i++) {
+            RcControlBlock *q = s->slots[i];
+            if (!q) continue;
+            uint32_t h = gc_ptr_hash(q, ncap - 1u);
+            while (ns[h]) h = (h + 1u) & (ncap - 1u);
+            ns[h] = q;
+        }
+        free(s->slots);
+        s->slots = ns;
+        s->cap = ncap;
+    }
+    uint32_t h = gc_ptr_hash(p, s->cap - 1u);
+    while (s->slots[h]) {
+        if (s->slots[h] == p) return 0;
+        h = (h + 1u) & (s->cap - 1u);
+    }
+    s->slots[h] = p;
+    s->n++;
+    return 1;
+}
+
+typedef struct {
+    RcControlBlock **items;
+    uint32_t         n, cap;
+    bool             oom;
+} GcAdoptStack;
+
+static void gc_adopt_push(RcControlBlock *child, void *ctx) {
+    GcAdoptStack *st = (GcAdoptStack *)ctx;
+    if (!child) return;
+    if (st->n >= st->cap && !gc_vec_reserve(&st->items, &st->cap, st->n + 1u)) {
+        st->oom = true;
+        return;
+    }
+    st->items[st->n++] = child;
+}
+
+static bool gc_adopt_block(GcThread *old, GcThread *self, RcControlBlock *cb) {
+    rc_rt_lock(&old->lock);
+    bool removed = gc_unregister_locked(old, cb);
+    bool release = removed && old->orphan && old->n_blocks == 0;
+    rc_rt_unlock(&old->lock);
+    if (release) gc_record_release(old);
+    if (!removed) return false;
+
+    rc_rt_lock(&self->lock);
+    if (self->n_blocks >= self->cap_blocks &&
+        !gc_vec_reserve(&self->blocks, &self->cap_blocks, self->n_blocks + 1u)) {
+        rc_rt_unlock(&self->lock);
+        return true;
+    }
+    cb->gc_index = self->n_blocks;
+    self->blocks[self->n_blocks++] = cb;
+    gc_set_block_slot(cb, self->slot);
+    rc_rt_unlock(&self->lock);
+    return true;
+}
+
+static uint32_t gc_adopt_graph(RcControlBlock *root) {
+    if (!root) return 0;
+    GcThread *self = gc_self();
+    GcPtrSet seen = { NULL, 0, 0 };
+    GcAdoptStack st = { NULL, 0, 0, false };
+    uint32_t moved = 0;
+    gc_adopt_push(root, &st);
+    while (st.n > 0) {
+        RcControlBlock *cb = st.items[--st.n];
+        int fresh = gc_ptrset_add(&seen, cb);
+        if (fresh == 0) continue;
+        if (fresh < 0) { st.oom = true; break; }
+        GcThread *old = gc_owner(cb);
+        if (old && old != self) {
+            if (!gc_adopt_block(old, self, cb)) continue;
+            moved++;
+        }
+        gc_each_child(cb, gc_adopt_push, &st);
+    }
+    free(st.items);
+    free(seen.slots);
+    if (st.oom) {
+        fprintf(stderr, "rc/adopt!: out of memory walking the graph\n");
+        abort();
+    }
+    return moved;
+}
+
+
 static void gc_collect(void) {
     if (!gc_enabled || gc_mode == GC_DISABLED) return;
     GcThread *t = gc_self();

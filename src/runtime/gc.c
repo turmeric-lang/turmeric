@@ -825,6 +825,141 @@ static void gc_cycle_collect_phase(GcThread *t) {
     t->n_pending = 0;
 }
 
+/* ========== Hand-off: adopting an rc graph from another thread ==========
+ *
+ * gc-owner-walks-rc-graph-moved-to-another-thread: a block stays in the record
+ * of the thread that allocated it, so an rc handed to another thread (as a
+ * ptr<void>, the route the Send check cannot see) is still walked by its old
+ * owner's collection.  If the new thread then CHANGES the graph -- stores new
+ * children and drops old ones -- the old owner follows pointers into blocks the
+ * new thread is freeing.  No per-operation check can see that a block changed
+ * threads, so the hand-off is explicit: the receiving thread calls
+ * gc_adopt_graph on what it was handed, before it touches it.
+ *
+ * It walks every block reachable from `root` and moves each one that another
+ * record holds into the caller's record: out of the old record's registry and
+ * candidate buffer under the OLD record's lock (which a collection holds for
+ * its whole walk, so the move waits for one in progress and no later
+ * collection of that record can reach the block), then into the caller's
+ * registry under the caller's lock.  One lock at a time, as everywhere else.
+ * From then on the graph is the caller's: its own collection can collect
+ * cycles in it, and the old owner never walks it again.
+ *
+ * Children are read only while the caller is the graph's sole user, which is
+ * the hand-off contract.  A block of ANOTHER collector in the process (a
+ * Turmeric .so's, two-collectors-dlopen-boundary) fails the old record's
+ * identity check: it is left where it is and not descended into.  A block in
+ * no registry (OOM-untracked) is left untracked but descended into.
+ *
+ * Returns the number of blocks moved.  Costs one walk of the reachable graph;
+ * the visited set is a local open-addressing table. */
+
+typedef struct {
+    RcControlBlock **slots;
+    uint32_t         cap, n;
+} GcPtrSet;
+
+static uint32_t gc_ptr_hash(const RcControlBlock *p, uint32_t mask) {
+    uint64_t h = (uint64_t)(uintptr_t)p;
+    h ^= h >> 33;
+    h *= 0xff51afd7ed558ccdull;
+    h ^= h >> 33;
+    return (uint32_t)h & mask;
+}
+
+/* Insert p.  1 = newly added, 0 = already present, -1 = out of memory. */
+static int gc_ptrset_add(GcPtrSet *s, RcControlBlock *p) {
+    if ((s->n + 1u) * 2u > s->cap) {
+        uint32_t ncap = s->cap ? s->cap * 2u : 64u;
+        RcControlBlock **ns = (RcControlBlock **)calloc(ncap, sizeof(RcControlBlock *));
+        if (!ns) return -1;
+        for (uint32_t i = 0; i < s->cap; i++) {
+            RcControlBlock *q = s->slots[i];
+            if (!q) continue;
+            uint32_t h = gc_ptr_hash(q, ncap - 1u);
+            while (ns[h]) h = (h + 1u) & (ncap - 1u);
+            ns[h] = q;
+        }
+        free(s->slots);
+        s->slots = ns;
+        s->cap = ncap;
+    }
+    uint32_t h = gc_ptr_hash(p, s->cap - 1u);
+    while (s->slots[h]) {
+        if (s->slots[h] == p) return 0;
+        h = (h + 1u) & (s->cap - 1u);
+    }
+    s->slots[h] = p;
+    s->n++;
+    return 1;
+}
+
+typedef struct {
+    RcControlBlock **items;
+    uint32_t         n, cap;
+    bool             oom;
+} GcAdoptStack;
+
+static void gc_adopt_push(RcControlBlock *child, void *ctx) {
+    GcAdoptStack *st = (GcAdoptStack *)ctx;
+    if (!child) return;
+    if (st->n >= st->cap && !gc_vec_reserve(&st->items, &st->cap, st->n + 1u)) {
+        st->oom = true;
+        return;
+    }
+    st->items[st->n++] = child;
+}
+
+/* Move one block from `old` into `self`.  False when `old` does not hold it. */
+static bool gc_adopt_block(GcThread *old, GcThread *self, RcControlBlock *cb) {
+    gc_spin_lock(&old->lock);
+    bool removed = gc_unregister_locked(old, cb);
+    bool release = removed && old->orphan && old->n_blocks == 0;
+    gc_spin_unlock(&old->lock);
+    if (release) gc_record_release(old);
+    if (!removed) return false;
+
+    gc_spin_lock(&self->lock);
+    if (self->n_blocks >= self->cap_blocks &&
+        !gc_vec_reserve(&self->blocks, &self->cap_blocks, self->n_blocks + 1u)) {
+        gc_spin_unlock(&self->lock);
+        return true;   /* OOM: left untracked, as gc_register_block does */
+    }
+    cb->gc_index = self->n_blocks;
+    self->blocks[self->n_blocks++] = cb;
+    gc_set_block_slot(cb, self->slot);
+    gc_spin_unlock(&self->lock);
+    return true;
+}
+
+uint32_t gc_adopt_graph(RcControlBlock *root) {
+    if (!root) return 0;
+    GcThread *self = gc_self();
+    GcPtrSet seen = { NULL, 0, 0 };
+    GcAdoptStack st = { NULL, 0, 0, false };
+    uint32_t moved = 0;
+    gc_adopt_push(root, &st);
+    while (st.n > 0) {
+        RcControlBlock *cb = st.items[--st.n];
+        int fresh = gc_ptrset_add(&seen, cb);
+        if (fresh == 0) continue;
+        if (fresh < 0) { st.oom = true; break; }
+        GcThread *old = gc_owner(cb);
+        if (old && old != self) {
+            if (!gc_adopt_block(old, self, cb)) continue;   /* another collector's */
+            moved++;
+        }
+        gc_each_child(cb, gc_adopt_push, &st);
+    }
+    free(st.items);
+    free(seen.slots);
+    if (st.oom) {
+        fprintf(stderr, "rc/adopt!: out of memory walking the graph\n");
+        abort();
+    }
+    return moved;
+}
+
 /* Main collection function: the calling thread's record. */
 void gc_collect(void) {
     if (!gc_is_on()) {

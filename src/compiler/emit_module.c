@@ -14023,6 +14023,7 @@ static void emit_rcgc_prototypes(Buf *out) {
         "void gc_register_block(RcControlBlock *cb);\n"
         "void gc_unregister_block(RcControlBlock *cb);\n"
         "bool gc_release_last_foreign(RcControlBlock *cb);\n"
+        "uint32_t gc_adopt_graph(RcControlBlock *root);\n"
         "void gc_add_suspect(RcControlBlock *cb);\n"
         "void gc_remove_suspect(RcControlBlock *cb);\n"
         "void gc_on_strong_decrement(RcControlBlock *cb);\n"
@@ -21062,6 +21063,115 @@ static void emit_runtime_preamble(Buf *out, const Expr *program, bool shared) {
     buf_puts(out, "    }\n");
     buf_puts(out, "    t->n_pending = 0;\n");
     buf_puts(out, "}\n\n");
+    /* Hand-off (gc-owner-walks-rc-graph-moved-to-another-thread): move every
+     * block reachable from a handed-over rc into the calling thread's record,
+     * so the old owner's collection never walks it again.  Mirror of
+     * gc_adopt_graph in src/runtime/gc.c; `(rc/adopt! r)` lowers to it. */
+    buf_puts(out, "typedef struct {\n");
+    buf_puts(out, "    RcControlBlock **slots;\n");
+    buf_puts(out, "    uint32_t         cap, n;\n");
+    buf_puts(out, "} GcPtrSet;\n");
+    buf_puts(out, "\n");
+    buf_printf(out, "%suint32_t gc_ptr_hash(const RcControlBlock *p, uint32_t mask) {\n", rcgc_helper);
+    buf_puts(out, "    uint64_t h = (uint64_t)(uintptr_t)p;\n");
+    buf_puts(out, "    h ^= h >> 33;\n");
+    buf_puts(out, "    h *= 0xff51afd7ed558ccdull;\n");
+    buf_puts(out, "    h ^= h >> 33;\n");
+    buf_puts(out, "    return (uint32_t)h & mask;\n");
+    buf_puts(out, "}\n");
+    buf_puts(out, "\n");
+    buf_printf(out, "%sint gc_ptrset_add(GcPtrSet *s, RcControlBlock *p) {\n", rcgc_helper);
+    buf_puts(out, "    if ((s->n + 1u) * 2u > s->cap) {\n");
+    buf_puts(out, "        uint32_t ncap = s->cap ? s->cap * 2u : 64u;\n");
+    buf_puts(out, "        RcControlBlock **ns = (RcControlBlock **)calloc(ncap, sizeof(RcControlBlock *));\n");
+    buf_puts(out, "        if (!ns) return -1;\n");
+    buf_puts(out, "        for (uint32_t i = 0; i < s->cap; i++) {\n");
+    buf_puts(out, "            RcControlBlock *q = s->slots[i];\n");
+    buf_puts(out, "            if (!q) continue;\n");
+    buf_puts(out, "            uint32_t h = gc_ptr_hash(q, ncap - 1u);\n");
+    buf_puts(out, "            while (ns[h]) h = (h + 1u) & (ncap - 1u);\n");
+    buf_puts(out, "            ns[h] = q;\n");
+    buf_puts(out, "        }\n");
+    buf_puts(out, "        free(s->slots);\n");
+    buf_puts(out, "        s->slots = ns;\n");
+    buf_puts(out, "        s->cap = ncap;\n");
+    buf_puts(out, "    }\n");
+    buf_puts(out, "    uint32_t h = gc_ptr_hash(p, s->cap - 1u);\n");
+    buf_puts(out, "    while (s->slots[h]) {\n");
+    buf_puts(out, "        if (s->slots[h] == p) return 0;\n");
+    buf_puts(out, "        h = (h + 1u) & (s->cap - 1u);\n");
+    buf_puts(out, "    }\n");
+    buf_puts(out, "    s->slots[h] = p;\n");
+    buf_puts(out, "    s->n++;\n");
+    buf_puts(out, "    return 1;\n");
+    buf_puts(out, "}\n");
+    buf_puts(out, "\n");
+    buf_puts(out, "typedef struct {\n");
+    buf_puts(out, "    RcControlBlock **items;\n");
+    buf_puts(out, "    uint32_t         n, cap;\n");
+    buf_puts(out, "    bool             oom;\n");
+    buf_puts(out, "} GcAdoptStack;\n");
+    buf_puts(out, "\n");
+    buf_printf(out, "%svoid gc_adopt_push(RcControlBlock *child, void *ctx) {\n", rcgc_helper);
+    buf_puts(out, "    GcAdoptStack *st = (GcAdoptStack *)ctx;\n");
+    buf_puts(out, "    if (!child) return;\n");
+    buf_puts(out, "    if (st->n >= st->cap && !gc_vec_reserve(&st->items, &st->cap, st->n + 1u)) {\n");
+    buf_puts(out, "        st->oom = true;\n");
+    buf_puts(out, "        return;\n");
+    buf_puts(out, "    }\n");
+    buf_puts(out, "    st->items[st->n++] = child;\n");
+    buf_puts(out, "}\n");
+    buf_puts(out, "\n");
+    buf_printf(out, "%sbool gc_adopt_block(GcThread *old, GcThread *self, RcControlBlock *cb) {\n", rcgc_helper);
+    buf_puts(out, "    rc_rt_lock(&old->lock);\n");
+    buf_puts(out, "    bool removed = gc_unregister_locked(old, cb);\n");
+    buf_puts(out, "    bool release = removed && old->orphan && old->n_blocks == 0;\n");
+    buf_puts(out, "    rc_rt_unlock(&old->lock);\n");
+    buf_puts(out, "    if (release) gc_record_release(old);\n");
+    buf_puts(out, "    if (!removed) return false;\n");
+    buf_puts(out, "\n");
+    buf_puts(out, "    rc_rt_lock(&self->lock);\n");
+    buf_puts(out, "    if (self->n_blocks >= self->cap_blocks &&\n");
+    buf_puts(out, "        !gc_vec_reserve(&self->blocks, &self->cap_blocks, self->n_blocks + 1u)) {\n");
+    buf_puts(out, "        rc_rt_unlock(&self->lock);\n");
+    buf_puts(out, "        return true;\n");
+    buf_puts(out, "    }\n");
+    buf_puts(out, "    cb->gc_index = self->n_blocks;\n");
+    buf_puts(out, "    self->blocks[self->n_blocks++] = cb;\n");
+    buf_puts(out, "    gc_set_block_slot(cb, self->slot);\n");
+    buf_puts(out, "    rc_rt_unlock(&self->lock);\n");
+    buf_puts(out, "    return true;\n");
+    buf_puts(out, "}\n");
+    buf_puts(out, "\n");
+    buf_printf(out, "%suint32_t gc_adopt_graph(RcControlBlock *root) {\n", rcgc_helper);
+    buf_puts(out, "    if (!root) return 0;\n");
+    buf_puts(out, "    GcThread *self = gc_self();\n");
+    buf_puts(out, "    GcPtrSet seen = { NULL, 0, 0 };\n");
+    buf_puts(out, "    GcAdoptStack st = { NULL, 0, 0, false };\n");
+    buf_puts(out, "    uint32_t moved = 0;\n");
+    buf_puts(out, "    gc_adopt_push(root, &st);\n");
+    buf_puts(out, "    while (st.n > 0) {\n");
+    buf_puts(out, "        RcControlBlock *cb = st.items[--st.n];\n");
+    buf_puts(out, "        int fresh = gc_ptrset_add(&seen, cb);\n");
+    buf_puts(out, "        if (fresh == 0) continue;\n");
+    buf_puts(out, "        if (fresh < 0) { st.oom = true; break; }\n");
+    buf_puts(out, "        GcThread *old = gc_owner(cb);\n");
+    buf_puts(out, "        if (old && old != self) {\n");
+    buf_puts(out, "            if (!gc_adopt_block(old, self, cb)) continue;\n");
+    buf_puts(out, "            moved++;\n");
+    buf_puts(out, "        }\n");
+    buf_puts(out, "        gc_each_child(cb, gc_adopt_push, &st);\n");
+    buf_puts(out, "    }\n");
+    buf_puts(out, "    free(st.items);\n");
+    buf_puts(out, "    free(seen.slots);\n");
+    buf_puts(out, "    if (st.oom) {\n");
+    buf_puts(out, "        fprintf(stderr, \"rc/adopt!: out of memory walking the graph\\n\");\n");
+    buf_puts(out, "        abort();\n");
+    buf_puts(out, "    }\n");
+    buf_puts(out, "    return moved;\n");
+    buf_puts(out, "}\n");
+    buf_puts(out, "\n");
+    buf_puts(out, "\n");
     buf_printf(out, "%svoid gc_collect(void) {\n", rcgc_helper);
     buf_puts(out, "    if (!gc_enabled || gc_mode == GC_DISABLED) return;\n");
     /* The calling thread's record -- created here if it has allocated no rc

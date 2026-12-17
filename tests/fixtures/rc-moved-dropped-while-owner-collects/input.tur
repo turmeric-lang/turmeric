@@ -44,12 +44,12 @@
       rc_free_queue_drain();
       if (i & 1) rc_weak_decrement(cb);
   }
-  __atomic_store_n(&a[1], 1, __ATOMIC_RELEASE);
+  TUR_ATOMIC_STORE_U64((uint64_t *)&a[1], 1, __ATOMIC_RELEASE);
   ```)
 
 (defn dropped? [p : ptr<void>] : bool
   ```c
-  return __atomic_load_n(&((int64_t *)p)[1], __ATOMIC_ACQUIRE) != 0;
+  return TUR_ATOMIC_LOAD_U64((uint64_t *)&((int64_t *)p)[1], __ATOMIC_ACQUIRE) != 0;
   ```)
 
 (defn free-array [p : ptr<void>] : nil

@@ -193,4 +193,10 @@ void gc_unregister_block(RcControlBlock *cb);
  * nothing done, for a block of the caller's own record (or of none). */
 bool gc_release_last_foreign(RcControlBlock *cb);
 
+/* Hand-off: move every block reachable from `root` that another thread's
+ * record holds into the calling thread's record, so the old owner's collection
+ * never walks it again.  `(rc/adopt! r)` lowers to it; the receiving thread
+ * calls it before touching an rc it was handed.  Returns the blocks moved. */
+uint32_t gc_adopt_graph(RcControlBlock *root);
+
 #endif /* TUR_GC_H */

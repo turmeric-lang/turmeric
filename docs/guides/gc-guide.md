@@ -147,12 +147,18 @@ block takes the owner's lock and takes the block out of the owner's registry
 and candidate buffer in one step, so the owner's collection sees either a live
 block or none (`gc_release_last_foreign`; fixture
 `rc-moved-dropped-while-owner-collects`). Before 2026-12-17 the owner could
-tear the block down a second time -- a double free, every run. What is still
-not safe is a worker CHANGING such a block (storing into it, or building on
-it) while its owner can collect: the owner's collection walks the block's
-children with no way to know another thread is replacing and freeing them.
-That is open as
-[gc-owner-walks-rc-graph-moved-to-another-thread](../reported/gc-owner-walks-rc-graph-moved-to-another-thread.md).
+tear the block down a second time -- a double free, every run. A worker that
+will CHANGE such a block -- store into it, or drop parts of it -- calls
+`(rc/adopt! r)` (`stdlib/rc.tur`) on it first. Without that, the owner's
+collections keep walking the graph and follow pointers into blocks the worker
+is freeing (a use-after-free in `gc_mark_phase`, every run under ASan).
+`rc/adopt!` walks everything reachable from `r` and moves each block another
+thread's record holds into the caller's, under the old record's lock, which a
+collection holds for its whole walk: the old owner never walks the graph
+again, and the worker's own collections collect cycles in it. It costs one
+walk of the graph. Fixture `rc-adopted-graph-changed-while-owner-collects`;
+the history is in
+[gc-owner-walks-rc-graph-moved-to-another-thread](../archive/gc-owner-walks-rc-graph-moved-to-another-thread.md).
 
 Deliberately, the automatic trigger sits at allocation sites and **never** on
 the refcount-decrement path: collecting out of `rc_strong_decrement` reenters

@@ -1056,6 +1056,14 @@ A worker that exits while blocks it allocated are still alive leaves them
 correct and freeable from any thread, but no longer collectable as cycles. See
 the gc guide's "Threads: one collector per thread".
 
+An `rc` is not `Send`, so only unsafe code moves one to another thread (a
+`ptr<void>` thread argument, a channel of pointers). The thread that receives
+it may read it and drop it as it is. If it will change it -- store into it,
+or drop parts of it -- it calls `(rc/adopt! r)` first (`stdlib/rc.tur`), which
+moves the graph into its own collector; otherwise the sending thread's
+collections keep walking a graph the receiver is rewriting. The sender must
+not touch the graph after handing it over.
+
 ## Common Patterns
 
 ### Producer-Consumer

@@ -205,12 +205,83 @@ static void test_collect_is_per_thread(void) {
     gc_disable();
 }
 
+/* --- 5. rc/adopt!: a handed-over graph moves to its new thread ---------
+ *
+ * gc-owner-walks-rc-graph-moved-to-another-thread.  Main builds a two-node
+ * cycle a <-> b, keeps one external handle on a, and hands that handle to a
+ * worker.  The worker adopts the graph: both blocks leave main's record for
+ * its own, so dropping the external handle buffers a candidate in the
+ * WORKER's record and the worker's own collection reclaims the cycle. */
+
+typedef struct { RcControlBlock *a; uint32_t before, adopted, after, collected; } AdoptRun;
+
+static void *adopt_and_collect(void *arg) {
+    AdoptRun *run = (AdoptRun *)arg;
+    run->before    = gc_thread_live_blocks();
+    run->adopted   = gc_adopt_graph(run->a);
+    run->after     = gc_thread_live_blocks();
+    rc_strong_decrement(run->a);           /* 2 -> 1: a candidate, here */
+    gc_collect();
+    run->collected = gc_thread_live_blocks();
+    return NULL;
+}
+
+static RcControlBlock *g_orphan_root;
+static void *leave_a_pair_behind(void *arg) {
+    (void)arg;
+    RcControlBlock *a = make_rc_cell();
+    RcControlBlock *b = make_rc_cell();
+    *(int64_t *)a->value = (int64_t)(intptr_t)b;   /* a owns b */
+    g_orphan_root = a;
+    return NULL;
+}
+
+static void test_adopt(void) {
+    gc_set_mode(GC_MANUAL);
+    gc_enable();
+    uint32_t main0 = gc_thread_live_blocks();
+
+    RcControlBlock *a = make_rc_cell();
+    RcControlBlock *b = make_rc_cell();
+    *(int64_t *)a->value = (int64_t)(intptr_t)b;
+    rc_strong_increment(b);
+    *(int64_t *)b->value = (int64_t)(intptr_t)a;
+    rc_strong_increment(a);                /* a: 2 (b's edge + ours), b: 1 */
+    rc_strong_decrement(b);
+    check(gc_thread_live_blocks() == main0 + 2, "cycle-built-on-main");
+    check(gc_adopt_graph(a) == 0, "adopting-own-graph-moves-nothing");
+
+    AdoptRun run = { a, 0, 0, 0, 0 };
+    pthread_t t;
+    pthread_create(&t, NULL, adopt_and_collect, &run);
+    pthread_join(t, NULL);
+    check(run.before == 0 && run.adopted == 2 && run.after == 2,
+          "adopt-moves-the-whole-graph");
+    check(gc_thread_live_blocks() == main0, "adopted-blocks-leave-the-old-owner");
+    check(run.collected == 0, "new-owner-collects-the-adopted-cycle");
+
+    /* Adopting from an orphan: the thread that allocated the pair has exited.
+     * Taking its last blocks frees its record (ASan sees a use if not). */
+    uint64_t live0 = gc_stat_live_blocks();
+    pthread_create(&t, NULL, leave_a_pair_behind, NULL);
+    pthread_join(t, NULL);
+    check(gc_stat_live_blocks() == live0 + 2, "orphaned-pair-counted");
+    check(gc_adopt_graph(g_orphan_root) == 2, "adopt-from-an-orphan");
+    check(gc_thread_live_blocks() == main0 + 2 && gc_stat_live_blocks() == live0 + 2,
+          "orphans-blocks-now-mains");
+    rc_strong_decrement(g_orphan_root);
+    rc_free_queue_drain();
+    check(gc_stat_live_blocks() == live0, "adopted-pair-freed");
+    gc_disable();
+}
+
 int main(void) {
     test_two_threads_collect();
     test_moved_block_freed_elsewhere(0);
     test_moved_block_freed_elsewhere(1);
     test_orphaned_record();
     test_collect_is_per_thread();
+    test_adopt();
     if (failures) {
         printf("gc-per-thread: %d failed\n", failures);
         return 1;

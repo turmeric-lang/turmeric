@@ -445,12 +445,13 @@ from the owner's registry and candidate buffer in the same critical section
 thread-local compare (C loop: 48.4 ns per pass before and after, median).
 Fixture `rc-moved-dropped-while-owner-collects`.
 
-What remains is the old owner's collection walking a moved block that the
-receiving thread is changing: it reads children the other thread replaces and
-frees. No cheap check closes that, because nothing tells the collector a block
-changed threads. It is open as
-[gc-owner-walks-rc-graph-moved-to-another-thread](../reported/gc-owner-walks-rc-graph-moved-to-another-thread.md).
-Any PC4 would have to live with it too.
+The rest was the old owner's collection walking a moved block that the
+receiving thread is changing: it read children the other thread replaced and
+freed. No per-operation check can close that, because nothing tells the
+collector a block changed threads, so the hand-off became explicit: the
+receiving thread calls `(rc/adopt! r)`, which moves the whole reachable graph
+into its own record under the old owner's lock (resolved the same day,
+[gc-owner-walks-rc-graph-moved-to-another-thread](gc-owner-walks-rc-graph-moved-to-another-thread.md)).
 
 **If the registry ever needs to be cheaper.** The lock is half of the
 registry's cost. Not registering at all while the collector has never been
