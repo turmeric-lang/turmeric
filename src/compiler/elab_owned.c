@@ -12805,6 +12805,8 @@ static Form *ov_dsum_rest_free_keep(Elab *e, const Type *t, const char *old,
                                     uint32_t *n);
 static Form *ov_dsum_rest_free_keeps(Elab *e, const Type *t, const char *old,
                                      const uint32_t *keeps, Span sp, uint32_t *n);
+static Form *ov_dsum_rest_free_flag(Elab *e, const Type *t, const char *old, const char *flag,
+                                    Span sp, uint32_t *n);
 static int64_t ov_dsum_field_code(const AdtDef *d, uint32_t ci, uint32_t fi);
 static Type ov_csum_field_type(const Type *t, const CtorDef *c, uint32_t fi);
 static bool ov_csum_type_container(const Type *ft);
@@ -13802,12 +13804,25 @@ static bool ov_take_stmt_scope(const OvTake *h) {
 static bool ov_plain_value_kind(TypeKind k) {
     return k != TY_CSTR && ov_scalar_kind(k);
 }
+/* ...or as the scrutinee of a `match` each of whose binders that is not a
+ * plain value is read the same way -- `(match d (Drag v k) (+ (vec-len v)
+ * k) (Stop) 0)`.  Nothing it computes can then hold a part of `v`, whatever
+ * its type.  Not inside a `defer`, which may run after the drop; a capture
+ * counts twice (ov_rb_count), so a lambda never passes. */
 typedef struct {
     const Binding *v;
     uint32_t       lent;
+    bool           bad;
+    int            depth;
 } OvLentOcc;
+static bool ov_only_lent_read_d(const Expr *x, const Binding *v, int depth);
 static bool ov_lent_occ_visit(const Expr *c, void *ud) {
     OvLentOcc *u = (OvLentOcc *)ud;
+    if (u->bad) return true;
+    if (c->kind == EX_DEFER && ov_rb_count(c, u->v)) {
+        u->bad = true;
+        return true;
+    }
     if (c->kind == EX_CALL && !c->as.call_.fn_expr && !c->as.call_.ctor &&
         c->as.call_.fn_binding && call_dispatch_is_static(c) && ov_plain_value_kind(c->type.kind))
         for (uint32_t i = 0; i < c->as.call_.n_args && i < 32; i++) {
@@ -13817,16 +13832,37 @@ static bool ov_lent_occ_visit(const Expr *c, void *ud) {
                 ov_callee_lends_arg(c->as.call_.fn_binding, i, &a->type))
                 u->lent++;
         }
+    if (c->kind == EX_MATCH) {
+        const Expr *sc = ov_peel(c->as.match_.scrutinee);
+        if (sc && sc->kind == EX_VAR && sc->as.var.binding == u->v) {
+            u->lent++;
+            for (uint32_t i = 0; i < c->as.match_.n_arms && !u->bad; i++) {
+                const MatchArm *ar = &c->as.match_.arms[i];
+                const MatchPattern *pt = &ar->pattern;
+                for (uint32_t j = 0; j <= pt->n_bindings && !u->bad; j++) {
+                    const Binding *b = j < pt->n_bindings
+                                           ? (pt->bindings ? pt->bindings[j] : NULL)
+                                           : (pt->is_var ? pt->var_binding : NULL);
+                    if (!b || ov_plain_value_kind(b->type.kind)) continue;
+                    if (u->depth > 4 || !ov_only_lent_read_d(ar->body, b, u->depth + 1) ||
+                        (ar->guard && !ov_only_lent_read_d(ar->guard, b, u->depth + 1)))
+                        u->bad = true;
+                }
+            }
+        }
+    }
     cps_visit_children(c, ov_lent_occ_visit, ud);
-    return false;
+    return u->bad;
 }
-static bool ov_only_lent_read(const Expr *x, const Binding *v) {
+static bool ov_only_lent_read_d(const Expr *x, const Binding *v, int depth) {
     uint32_t n = x ? ov_rb_count(x, v) : 0;
     if (!n) return true;
-    if (!ov_plain_value_kind(x->type.kind)) return false;
-    OvLentOcc u = { v, 0 };
+    OvLentOcc u = { v, 0, false, depth };
     ov_lent_occ_visit(x, &u);
-    return u.lent == n;
+    return !u.bad && u.lent == n;
+}
+static bool ov_only_lent_read(const Expr *x, const Binding *v) {
+    return ov_only_lent_read_d(x, v, 0);
 }
 
 /* The item of the `do` `x` (its first `n` items its value's) that is a
@@ -14283,6 +14319,51 @@ static bool ov_take_csum_stmt_ok(const Type *t) {
 /* Does `v`'s scope take the hand-off (filling *h)?  The same answer on every
  * engine: the interpreter builds no drops, but R1 and the fresh inference
  * read the flag it sets. */
+/* The parameter take's run-time flag (OvTake.end_do): its `let`, elaborated
+ * with a body the hand-off replaces; `(set! FLAG K)`, or with `clear`
+ * `(set! FLAG (bit-and FLAG ~K))`; and `(do first then)`, typed as `then`. */
+static uint32_t g_ov_tk_seq;
+static Expr *ov_elab_mut_let(Elab *e, const char *flag, Span sp) {
+    Arena *a = e->arena;
+    Form *vec_i[3] = { form_sym(a, sp, intern_cstr(e->st, "^mut")),
+                       form_sym(a, sp, intern_cstr(e->st, flag)), form_int(a, sp, -1) };
+    Form *let_i[3] = { form_sym(a, sp, intern_cstr(e->st, "let")), form_vec(a, sp, vec_i, 3),
+                       form_int(a, sp, 0) };
+    bool saved = g_ov_building_drop;
+    g_ov_building_drop = true;
+    Expr *x = elab_form(e, form_list(a, sp, let_i, 3));
+    g_ov_building_drop = saved;
+    if (!x || x->kind != EX_LET || x->as.let_.n != 1 || !x->as.let_.bindings[0].binding ||
+        !x->as.let_.bindings[0].binding->is_mut)
+        return NULL;
+    return x;
+}
+static Expr *ov_flag_set(Elab *e, const char *flag, int64_t k, bool clear, Span sp) {
+    Arena *a = e->arena;
+    Form *val = form_int(a, sp, clear ? (int64_t)~(uint64_t)k : k);
+    if (clear) {
+        Form *b_i[3] = { form_sym(a, sp, intern_cstr(e->st, "bit-and")),
+                         form_sym(a, sp, intern_cstr(e->st, flag)), val };
+        val = form_list(a, sp, b_i, 3);
+    }
+    Form *s_i[3] = { form_sym(a, sp, intern_cstr(e->st, "set!")),
+                     form_sym(a, sp, intern_cstr(e->st, flag)), val };
+    bool saved = g_ov_building_drop;
+    g_ov_building_drop = true;
+    Expr *x = elab_form(e, form_list(a, sp, s_i, 3));
+    g_ov_building_drop = saved;
+    return x;
+}
+static Expr *ov_do_pair(Elab *e, Expr *first, Expr *then) {
+    Expr **items = (Expr **)arena_alloc(e->arena, 2 * sizeof(Expr *));
+    items[0] = first;
+    items[1] = then;
+    Expr *d = expr_new(e->arena, EX_DO, then->type, then->span);
+    d->as.do_.items = items;
+    d->as.do_.n = 2;
+    return d;
+}
+
 static bool ov_take_check(Binding *v, const Expr *const *later, uint32_t nl, Expr **bodyp,
                           OvTake *h) {
     if (v->is_mut || ov_moved_all(v) || ov_has_backedge(*bodyp)) return false;
@@ -14525,11 +14606,17 @@ static bool ov_take_handoff(Elab *e, Binding *v, const Expr *const *later, uint3
      * then the node.  Each arm one leaf, so what it names is the arm's on
      * every path. */
     Expr *end_free = NULL, *end_rel = NULL;
+    /* (...or, where an arm names different fields on different paths -- an
+     * `if` whose branches are leaves, a move under `when` -- a `^mut` local
+     * each leaf sets to the mask of what it spared, and each `when`'s other
+     * branch clears its field from: the drop frees each field whose bit is
+     * clear) */
+    Expr *flag_let = NULL;
+    Expr *part_set[16], *keep_set[16], *els_set[8];
     if (h.end_do) {
         const Expr *mx = h.end_match;
         const AdtDef *def = (v->type.kind == TY_ADT) ? v->type.as.adt_.def : NULL;
-        if (!g_ov_take_param || h.n_els || !mx || mx->kind != EX_MATCH || !def ||
-            def->n_ctors > 32 || mx->as.match_.non_exhaustive)
+        if (!g_ov_take_param || !mx || mx->kind != EX_MATCH || !def || def->n_ctors > 32)
             return false;
         uint32_t keeps[32];
         bool seen[32];
@@ -14537,15 +14624,19 @@ static bool ov_take_handoff(Elab *e, Binding *v, const Expr *const *later, uint3
             keeps[ci] = UINT32_MAX;
             seen[ci] = false;
         }
-        for (uint32_t k = 0; k < h.n_keep; k++)
-            if (!h.karm[k]) return false;
-        for (uint32_t i = 0; i < mx->as.match_.n_arms; i++) {
+        /* (each leaf a statement part: what it names of the node, no more) */
+        for (uint32_t t = 0; t < h.n_part; t++)
+            if (h.part[t].binder || h.part[t].node || h.part[t].tj != UINT32_MAX) return false;
+        bool stat = !h.n_els && !mx->as.match_.non_exhaustive;
+        for (uint32_t k = 0; k < h.n_keep && stat; k++)
+            if (!h.karm[k]) stat = false;
+        for (uint32_t i = 0; i < mx->as.match_.n_arms && stat; i++) {
             const MatchArm *ar = &mx->as.match_.arms[i];
             const CtorDef *c = ar->pattern.ctor;
-            if (!c || ar->guard) return false;
+            if (!c || ar->guard) { stat = false; break; }
             uint32_t ci = 0;
             while (ci < def->n_ctors && def->ctors[ci] != c) ci++;
-            if (ci == def->n_ctors || seen[ci]) return false;
+            if (ci == def->n_ctors || seen[ci]) { stat = false; break; }
             seen[ci] = true;
             uint32_t nleaf = 0, mask = 0;
             for (uint32_t t = 0; t < h.n_part; t++)
@@ -14555,18 +14646,43 @@ static bool ov_take_handoff(Elab *e, Binding *v, const Expr *const *later, uint3
                 }
             for (uint32_t k = 0; k < h.n_keep; k++)
                 if (h.karm[k] == ar) nleaf++;   /* (naming nothing: all of it) */
-            if (nleaf != 1) return false;
+            if (nleaf != 1) stat = false;
             keeps[ci] = mask;
         }
-        for (uint32_t ci = 0; ci < def->n_ctors; ci++)
-            if (!seen[ci]) return false;
+        for (uint32_t ci = 0; ci < def->n_ctors && stat; ci++)
+            if (!seen[ci]) stat = false;
+        char flag[40];
+        snprintf(flag, sizeof flag, "__ov_tk_%u", (unsigned)(g_ov_tk_seq++));
+        Scope tmp;
+        scope_init(&tmp, e->scope);
+        Scope *saved_sc = e->scope;
+        if (!stat) {
+            /* (let [^mut __ov_tk_N -1] 0): its body is replaced below */
+            flag_let = ov_elab_mut_let(e, flag, span);
+            if (!flag_let) return false;
+            scope_add(&tmp, flag_let->as.let_.bindings[0].binding);
+            e->scope = &tmp;
+            bool okf = true;
+            for (uint32_t t = 0; t < h.n_part && okf; t++)
+                okf = (part_set[t] = ov_flag_set(e, flag, (int64_t)h.part[t].kmask, false, span)) != NULL;
+            for (uint32_t k = 0; k < h.n_keep && okf; k++)
+                okf = (keep_set[k] = ov_flag_set(e, flag, 0, false, span)) != NULL;
+            for (uint32_t k = 0; k < h.n_els && okf; k++)
+                okf = (els_set[k] = ov_flag_set(e, flag, (int64_t)h.els[k].mask, true, span)) != NULL;
+            if (!okf) {
+                e->scope = saved_sc;
+                scope_free(&tmp);
+                return false;
+            }
+        }
         bool saved = g_ov_building_drop;
         g_ov_building_drop = true;
         bool was_moved = named->is_moved;
         Span moved_at = named->moved_at;
         named->is_moved = false;
         uint32_t nkf = 0;
-        Form *f = ov_dsum_rest_free_keeps(e, &v->type, v->name->name, keeps, span, &nkf);
+        Form *f = stat ? ov_dsum_rest_free_keeps(e, &v->type, v->name->name, keeps, span, &nkf)
+                       : ov_dsum_rest_free_flag(e, &v->type, v->name->name, flag, span, &nkf);
         bool okd = f != NULL;
         if (f && nkf) okd = (end_free = elab_form(e, f)) != NULL;
         if (okd && node) {
@@ -14577,6 +14693,8 @@ static bool ov_take_handoff(Elab *e, Binding *v, const Expr *const *later, uint3
         named->is_moved = was_moved;
         named->moved_at = moved_at;
         g_ov_building_drop = saved;
+        e->scope = saved_sc;
+        scope_free(&tmp);
         if (!okd) return false;
         if (named != v) {
             OvRetarget r = { named, v };
@@ -14592,6 +14710,30 @@ static bool ov_take_handoff(Elab *e, Binding *v, const Expr *const *later, uint3
         if (end_rel) ed[ne++] = end_rel;
         if (end_free) ed[ne++] = end_free;
         Expr *x = h.end_do;
+        /* (flag mode: each leaf, and each `when`'s other branch, sets the
+         * flag first; the `do`'s items move under the flag's `let`) */
+        if (flag_let) {
+            for (uint32_t k = 0; k < h.n_els; k++) {
+                Expr *ifx = h.els[k].ifx;
+                Expr **br = h.els[k].fill_then ? &ifx->as.if_.then_ : &ifx->as.if_.else_or_null;
+                *br = ov_do_pair(e, els_set[k], *br ? *br
+                                     : expr_new(e->arena, EX_NIL_LIT, TYPE_NIL, ifx->span));
+            }
+            for (uint32_t t = 0; t < h.n_part; t++)
+                *h.part[t].slot = ov_do_pair(e, part_set[t], *h.part[t].slot);
+            for (uint32_t k = 0; k < h.n_keep; k++)
+                *h.keep[k] = ov_do_pair(e, keep_set[k], *h.keep[k]);
+            Expr *inner = expr_new(e->arena, EX_DO, x->type, x->span);
+            inner->as.do_.items = x->as.do_.items;
+            inner->as.do_.n = x->as.do_.n;
+            flag_let->as.let_.body = inner;
+            flag_let->type = x->type;
+            Expr **one = (Expr **)arena_alloc(e->arena, sizeof(Expr *));
+            one[0] = flag_let;
+            x->as.do_.items = one;
+            x->as.do_.n = 1;
+            x = inner;
+        }
         Expr **items = (Expr **)arena_alloc(e->arena, (x->as.do_.n + ne) * sizeof(Expr *));
         memcpy(items, x->as.do_.items, x->as.do_.n * sizeof(Expr *));
         for (uint32_t q = 0; q < ne; q++) {
@@ -30787,8 +30929,38 @@ static Form *ov_dsum_rest_free_keep(Elab *e, const Type *t, const char *old,
         keeps[ci] = def->ctors[ci] == taken ? keep : UINT32_MAX;
     return ov_dsum_rest_free_keeps(e, t, old, keeps, sp, n);
 }
+static Form *ov_dsum_rest_free_keeps_f(Elab *e, const Type *t, const char *old,
+                                       const uint32_t *keeps, const char *flag, Span sp,
+                                       uint32_t *n);
 static Form *ov_dsum_rest_free_keeps(Elab *e, const Type *t, const char *old,
                                      const uint32_t *keeps, Span sp, uint32_t *n) {
+    return ov_dsum_rest_free_keeps_f(e, t, old, keeps, NULL, sp, n);
+}
+/* ...or, with the mask a `^mut` local holds at run time, `flag`: each field
+ * freed under `(if (= (bit-and FLAG BIT) 0) (do FREE 0) 0)` -- the drop
+ * after a parameter's statement `match` whose arms name different fields on
+ * different paths (OvTake.end_do). */
+static Form *ov_dsum_rest_free_flag(Elab *e, const Type *t, const char *old, const char *flag,
+                                    Span sp, uint32_t *n) {
+    uint32_t keeps[32];
+    for (uint32_t i = 0; i < 32; i++) keeps[i] = 0;
+    return ov_dsum_rest_free_keeps_f(e, t, old, keeps, flag, sp, n);
+}
+static Form *ov_flag_guard(Elab *e, const char *flag, uint32_t fi, Form *free_f, Span sp) {
+    Arena *a = e->arena;
+    Form *band_i[3] = { form_sym(a, sp, intern_cstr(e->st, "bit-and")),
+                        form_sym(a, sp, intern_cstr(e->st, flag)),
+                        form_int(a, sp, (int64_t)1 << fi) };
+    Form *eq_i[3] = { form_sym(a, sp, intern_cstr(e->st, "=")), form_list(a, sp, band_i, 3),
+                      form_int(a, sp, 0) };
+    Form *do_i[3] = { form_sym(a, sp, intern_cstr(e->st, "do")), free_f, form_int(a, sp, 0) };
+    Form *if_i[4] = { form_sym(a, sp, intern_cstr(e->st, "if")), form_list(a, sp, eq_i, 3),
+                      form_list(a, sp, do_i, 3), form_int(a, sp, 0) };
+    return form_list(a, sp, if_i, 4);
+}
+static Form *ov_dsum_rest_free_keeps_f(Elab *e, const Type *t, const char *old,
+                                       const uint32_t *keeps, const char *flag, Span sp,
+                                       uint32_t *n) {
     Arena *a = e->arena;
     *n = 0;
     const AdtDef *def = (t && t->kind == TY_ADT) ? t->as.adt_.def : NULL;
@@ -30814,7 +30986,9 @@ static Form *ov_dsum_rest_free_keeps(Elab *e, const Type *t, const char *old,
             snprintf(nm, 24, "__ov_cs_%u", fi);
             if (code == OV_DS_SELF || code == OV_DS_OTHER) {
                 pat[fi + 1] = form_sym(a, sp, intern_cstr(e->st, nm));
-                body[nbody++] = ov_dsum_free_named(e, nm, sp);
+                body[nbody] = ov_dsum_free_named(e, nm, sp);
+                if (flag) body[nbody] = ov_flag_guard(e, flag, fi, body[nbody], sp);
+                nbody++;
                 (*n)++;
                 continue;
             }
@@ -30833,8 +31007,10 @@ static Form *ov_dsum_rest_free_keeps(Elab *e, const Type *t, const char *old,
             memset(&key, 0, sizeof key);
             (void)ov_container_kind(&fty, &val, &key);
             cl = ov_owning_type(&val);
-            body[nbody++] = ov_drop_form(e, ov_sym_target, nm, k, cl, ov_elem_desc(&fty),
-                                         ov_mm_boxed_vals(&fty), sp);
+            body[nbody] = ov_drop_form(e, ov_sym_target, nm, k, cl, ov_elem_desc(&fty),
+                                       ov_mm_boxed_vals(&fty), sp);
+            if (flag) body[nbody] = ov_flag_guard(e, flag, fi, body[nbody], sp);
+            nbody++;
             free_struct_app_type(fty);
             (*n)++;
         }

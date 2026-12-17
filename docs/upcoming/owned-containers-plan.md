@@ -916,6 +916,16 @@ the flag forced on (a user experiments file enabling it for every fixture):
     constructor's fields its arm did not name, then the node. Each arm is
     one leaf. Fixture `owned-take-param-read-after` (3112 B in 123
     allocations before).
+  - That later read may be a second `match` on the parameter, whose arms
+    lend their container binders the same way (`ov_only_lent_read`); a
+    `defer` naming it is refused. An arm whose leaves name different fields
+    on different paths (an `if` with a leaf on each branch, moves under
+    `when`) gets a `^mut` mask instead of the static drop: each leaf sets
+    the fields it spared, each `when`'s other branch clears its own, and
+    the drop frees the fields whose bit is clear
+    (`ov_dsum_rest_free_flag`). Fixture
+    `owned-take-param-read-after-paths` (6816 B in 259 allocations
+    before).
 - **`tests/run.sh` ignores a user experiments file.** It sets
   `XDG_CONFIG_HOME` to an empty temporary directory (UC-3), so
   `XDG_CONFIG_HOME=<dir with the flag> TUR_FORCE=1 bash tests/run.sh` runs

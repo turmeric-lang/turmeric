@@ -788,6 +788,65 @@ Still open, flag on (each leaks; none is a memory error):
 - **A later read that is not a lend to a call returning a number**, such
   as a second `match` on the parameter, and an arm that moves a field on
   one path only, when something reads the parameter after the `match`.
+  (Fixed in the next status.)
+- **A binder handed back as the value**, `(Two a b) (do (vec-push! kv a)
+  b)` on a parameter: the hand-off is a local's only.
+- **A move under a tail self call**, `(g d (- i 1))`, as for a Vec
+  parameter.
+- **A move out under a nested `match` on a sub-node**, `(Cons x r) (match r
+  (Cons y q) (do (vec-push! keep y) (total q)) ..)`. This is the take leaf
+  the hand-off still refuses, along with a new node over a non-fresh field.
+- **A new node over a binder that is the arm's value**, `(let [e (Drag v
+  ..)] e)`, and one of the local's own deep sum type, `(let [e (Cons x
+  (Nil))] (total e))`.
+- **A later binding that rebuilds the local on both branches**, `e (if c
+  (bump d) (tick d))`.
+- **A chain whose last binding is taken apart by a `match`** rather than
+  freed whole. The binding before it is then released node-only, as
+  before.
+- A tail that one store keeps and the value hands out (as before).
+
+## Status (2026-12-17, a later `match`, and a leaf on each path)
+
+**A later read that is a second `match` on the parameter**, `(+ (vec-len
+kk) (match e (Two a b) (+ (vec-len a) (vec-len b)) (No) 0))`. The check
+on the items after the statement `match` (`ov_only_lent_read`) now walks
+them instead of asking whether the whole item is a number. A `match` whose
+scrutinee is the parameter counts as a lend when each arm reads its
+container binders the same way: lent to a call returning a number, or
+matched again, at most four deep. A `defer` that names the parameter is
+refused outright, since it runs after the drop.
+
+**An arm whose leaves name different fields on different paths**: an `if`
+with a leaf on each branch, a move under `when`, two `when`s, one nested
+in another. The drop after the `do`'s value cannot read that from the arm.
+So the hand-off now binds a `^mut` mask around the `do`'s items
+(`__ov_tk_N`, `-1` to start). Each leaf first sets the mask to the fields it
+spared, and each `when`'s other branch clears the bit of the field it did
+not move. The drop frees each field whose bit is clear
+(`ov_dsum_rest_free_flag`), then releases the node. An arm with one leaf
+on every path keeps the static per-constructor drop, with no mask.
+
+Fixture `owned-take-param-read-after-paths` (leak-checked): a second
+`match` reading the arm's binders, an `if` with a leaf on each branch, a
+move under `when`, two `when`s and a nested `when`. 6816 B in 259
+allocations before, clean now. The interpreter prints the same lines, with
+the flag on and off.
+
+Found on the way, flag-independent and fixed here: a `defer` that captured
+a pass-by-pointer parameter (a by-value sum or a wide struct) copied the
+pointer into the defer's value slot, so the defer read garbage. See
+[defer-captures-pass-by-pointer-param](../archive/defer-captures-pass-by-pointer-param.md).
+
+Found on the way, flag on and older than this work: a sum read after one
+of its binders was moved into a container that has since been dropped is a
+use-after-free. See
+[owned-binder-moved-out-then-sum-read](owned-binder-moved-out-then-sum-read.md).
+
+Still open, flag on (each leaks; none is a memory error):
+
+- **A later read that does more than lend**: one in a lambda, a `defer`,
+  or a call returning a container or a `cstr`. The hand-off steps back.
 - **A binder handed back as the value**, `(Two a b) (do (vec-push! kv a)
   b)` on a parameter: the hand-off is a local's only.
 - **A move under a tail self call**, `(g d (- i 1))`, as for a Vec
