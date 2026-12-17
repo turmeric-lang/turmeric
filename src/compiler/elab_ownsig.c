@@ -74,6 +74,7 @@ typedef struct OsFn {
     bool     calls_param; /* calls a function-typed parameter */
     bool     ret_g;       /* its value may view a global */
     bool     tr_ret;      /* its value is of a tracked type */
+    bool     performs;    /* may perform an effect (itself or a callee) */
     uint8_t  ret;
     uint32_t ret_params;
     uint32_t consumed;
@@ -91,7 +92,7 @@ typedef struct {
     SCtx     gen_ctx;
     bool     gen_give;
     uint32_t force_mask;   /* mk_drop: free exactly these fields of a struct */
-    bool     g_sets, g_reads, calls_param, ret_g;
+    bool     g_sets, g_reads, calls_param, ret_g, performs;
     uint32_t g_touch;      /* calls so far that may read or assign a global */
     int      gen_parent;
     const Expr *tails[64]; uint32_t n_tails;   /* this function's self calls in tail position */
@@ -108,6 +109,7 @@ static Binding g_groot;       /* what a view of a global (or of an unknown call'
 static uint32_t g_gen_ctr;
 static bool    g_unk_sets, g_unk_reads;   /* what a call nobody can name may do */
 static bool    g_final;       /* the summaries have converged */
+static bool    g_unk_performs;
 
 static const OVal OV_NONE = { OM_NONE, NULL, false, NULL, 0 };
 static const OVal OV_OWNED = { OM_OWNED, NULL, false, NULL, 0 };
@@ -860,11 +862,12 @@ static Binding *place_root(const Expr *x) {
 }
 
 /* What a function value handed to a callee may do when the callee calls it. */
-typedef struct { Os *os; bool sets, reads; } OEff;
+typedef struct { Os *os; bool sets, reads, perf; } OEff;
 static void eff_fn(OEff *q, OsFn *f) {
-    if (!f || f->calls_param) { q->sets = q->reads = true; return; }
+    if (!f || f->calls_param) { q->sets = q->reads = q->perf = true; return; }
     q->sets |= f->g_sets;
     q->reads |= f->g_reads;
+    q->perf |= f->performs;
 }
 static bool eff_visit(const Expr *x, void *ud) {
     OEff *q = (OEff *)ud;
@@ -883,23 +886,32 @@ static bool eff_visit(const Expr *x, void *ud) {
         if (b && b->is_global && fn_has_body(b)) eff_fn(q, fn_register(b->source_fn_def, false));
         else if (b && b->is_global && b->source_fn_def) { /* a leaf: touches no global */ }
         else if (b && b->osig_param_idx && b->type.kind == TY_FN) q->os->calls_param = true;
-        else if (x->type.kind == TY_FN) { q->sets |= g_unk_sets; q->reads |= g_unk_reads; }
+        else if (x->type.kind == TY_FN) {
+            q->sets |= g_unk_sets; q->reads |= g_unk_reads; q->perf |= g_unk_performs;
+        }
         return false;
     }
-    if (x->kind == EX_CALL) { q->sets |= g_unk_sets; q->reads |= g_unk_reads; return false; }
+    if (x->kind == EX_CALL) {
+        q->sets |= g_unk_sets; q->reads |= g_unk_reads; q->perf |= g_unk_performs;
+        return false;
+    }
     cps_visit_children(x, eff_visit, ud);
     return false;
 }
 /* May the call `c` assign or read a tracked global?  May its value view one? */
-static void call_effects(Os *os, const Expr *c, bool *sets, bool *reads, bool *res_g) {
-    *sets = *reads = *res_g = false;
+static void call_effects(Os *os, const Expr *c, bool *sets, bool *reads, bool *res_g, bool *perf) {
+    *sets = *reads = *res_g = *perf = false;
     const Binding *fb = c->as.call_.fn_binding;
     if (c->as.call_.ctor) return;
-    if (c->as.call_.dict_arg) { *sets = g_unk_sets; *reads = g_unk_reads; *res_g = true; return; }
+    if (c->as.call_.dict_arg) {
+        *sets = g_unk_sets; *reads = g_unk_reads; *perf = g_unk_performs; *res_g = true;
+        return;
+    }
     if (c->as.call_.fn_expr || !fb || !fb->is_global || fb->closure_fn_binding) {
         const Binding *vb = fb;
         if (c->as.call_.fn_expr)
             vb = c->as.call_.fn_expr->kind == EX_VAR ? c->as.call_.fn_expr->as.var.binding : NULL;
+        *perf = g_unk_performs;
         if (vb && vb->osig_param_idx && vb->type.kind == TY_FN) { os->calls_param = true; return; }
         *sets = g_unk_sets;
         *reads = g_unk_reads;
@@ -911,15 +923,27 @@ static void call_effects(Os *os, const Expr *c, bool *sets, bool *reads, bool *r
     *sets = f->g_sets;
     *reads = f->g_reads;
     *res_g = f->ret_g || f->opaque;
+    *perf = f->performs;
     if (f->calls_param) {
-        OEff q = { os, false, false };
+        OEff q = { os, false, false, false };
         for (uint32_t i = 0; i < c->as.call_.n_args; i++) {
             const Expr *a = c->as.call_.args[i];
             if (a && a->type.kind == TY_FN) eff_visit(a, &q);
         }
         *sets |= q.sets;
         *reads |= q.reads;
+        *perf |= q.perf;
     }
+}
+/* What follows this point may run more than once (a handler that resumes
+ * twice) or never: nothing live here is freed by this function. */
+static void pin_live(Os *os, Span sp) {
+    for (uint32_t i = 0; i < os->n_live; i++)
+        if (os->live[i]->osig_moved == MV_NO && !os->live[i]->osig_captured) {
+            why_unfreed(os, "live-across-perform", os->live[i], sp);
+            os->live[i]->osig_captured = true;
+            if (!os->dry) os->n_leak_given++;
+        }
 }
 /* A view of a global handed to a callee that may assign one. */
 static void garg_check(Os *os, bool c_sets, OVal v, Span sp) {
@@ -953,8 +977,9 @@ static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
     uint8_t ret;
     bool opaque;
     bool known = callee_summary(c, &consumed, &ret, &ret_params, &opaque);
-    bool c_sets, c_reads, res_g;
-    call_effects(os, c, &c_sets, &c_reads, &res_g);
+    bool c_sets, c_reads, res_g, c_perf;
+    call_effects(os, c, &c_sets, &c_reads, &res_g, &c_perf);
+    if (c_perf) os->performs = true;
     if (c_sets) os->g_sets = true;
     if (c_reads) os->g_reads = true;
     bool self_tail = false;
@@ -1044,6 +1069,8 @@ static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
     }
     if (c_sets || c_reads) os->g_touch++;
     if (c_sets) g_groot.osig_gen = ++g_gen_ctr;
+    /* a callee that performs: this function's remainder is a continuation */
+    if (c_perf) pin_live(os, c->span);
     if (r.k == OM_VIEW && !r.root && !r.temp && res_g) r.root = &g_groot;
     if (!pass_one || !tr_res) r = finish(os, slot, r, ctx);
     /* The temporaries this call only read are freed after it -- unless its
@@ -1100,6 +1127,13 @@ static OVal scope_value(Os *os, uint32_t from, OVal bv, Span sp, const Type *ty)
     if (!mine) return bv;
     if (bv.whole && st_get(bv.root) == 0 && !bv.root->osig_captured) {
         bv.root->osig_moved = MV_YES;
+        return OV_OWNED;
+    }
+    if (bv.field && bv.field <= 31 && !bv.temp && !bv.root->osig_captured &&
+        bv.root->osig_moved == MV_NO && !(bv.root->osig_fmoved & (1u << (bv.field - 1)))) {
+        /* one field of a struct that ends here: it moves out as the value */
+        bv.root->osig_fmoved |= 1u << (bv.field - 1);
+        bv.root->osig_gen = ++g_gen_ctr;
         return OV_OWNED;
     }
     refuse(os, sp, "the value of a scope views a local that ends with it", bv.root, ty);
@@ -1715,14 +1749,8 @@ static OVal walk(Os *os, Expr **slot, SCtx ctx) {
         return OV_NONE;
     case EX_PERFORM: case EX_SHIFT: case EX_SHIFT0: case EX_CALLCC: case EX_YIELD:
     case EX_CLONEABLE_SHIFT: case EX_SERIAL_SHIFT: {
-        /* What follows may run more than once (a handler that resumes
-         * twice) or never: nothing live here is freed by this function. */
-        for (uint32_t i = 0; i < os->n_live; i++)
-            if (os->live[i]->osig_moved == MV_NO && !os->live[i]->osig_captured) {
-                why_unfreed(os, "live-across-perform", os->live[i], x->span);
-                os->live[i]->osig_captured = true;
-                if (!os->dry) os->n_leak_given++;
-            }
+        os->performs = true;
+        pin_live(os, x->span);
         SCtx saved = os->gen_ctx;
         bool sg = os->gen_give;
         os->gen_ctx = SX_USE;
@@ -1834,7 +1862,7 @@ static void analyze_fn(Os *os, OsFn *f, bool apply) {
     os->ret_params = 0;
     bool keeps = f->is_closure || f->is_method;   /* called through a type: borrows */
     os->consumed = keeps ? 0 : f->consumed;
-    os->g_sets = os->g_reads = os->calls_param = os->ret_g = false;
+    os->g_sets = os->g_reads = os->calls_param = os->ret_g = os->performs = false;
     os->g_touch = 0;
     os->refusals = 0;
     os->n_live = 0;
@@ -1890,7 +1918,9 @@ static void analyze_fn(Os *os, OsFn *f, bool apply) {
     scope_end(os, 0, &fd->body, fd->body->span);
     if (apply) return;
     if ((os->g_sets && !f->g_sets) || (os->g_reads && !f->g_reads) ||
-        (os->calls_param && !f->calls_param) || (os->ret_g && !f->ret_g)) {
+        (os->calls_param && !f->calls_param) || (os->ret_g && !f->ret_g) ||
+        (os->performs && !f->performs)) {
+        f->performs |= os->performs;
         f->g_sets |= os->g_sets;
         f->g_reads |= os->g_reads;
         f->calls_param |= os->calls_param;
@@ -1981,6 +2011,7 @@ void elab_ownsig_program(Elab *e, Expr **items, uint32_t n_items) {
     g_n_fns = 0;
     g_unk_sets = g_unk_reads = false;
     g_final = false;
+    g_unk_performs = false;
     memset(&g_groot, 0, sizeof g_groot);
     for (uint32_t i = 0; i < n_items; i++) scan_visit(items[i], NULL);
     Os os;
@@ -1998,6 +2029,7 @@ void elab_ownsig_program(Elab *e, Expr **items, uint32_t n_items) {
             if (!(f->is_closure || f->is_method || f->addr_taken)) continue;
             if (f->g_sets && !g_unk_sets) { g_unk_sets = true; g_changed = true; }
             if (f->g_reads && !g_unk_reads) { g_unk_reads = true; g_changed = true; }
+            if (f->performs && !g_unk_performs) { g_unk_performs = true; g_changed = true; }
         }
         rounds++;
     } while (g_changed && rounds < 40);

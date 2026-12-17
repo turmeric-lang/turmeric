@@ -8,7 +8,7 @@
 # compiles it, run, and put in one of five classes:
 #
 #   CLEAN     built, printed its expected.stdout, and LeakSanitizer is silent
-#   LEAK      built and ran, LeakSanitizer reports leaked memory
+#   LEAK      built, printed its expected.stdout, LeakSanitizer reports leaked memory
 #   REFUSED   `tur` rejected the program with a diagnostic (a compile error)
 #   UNSOUND   a use-after-free / double free / crash / wrong stdout
 #   CCFAIL    `tur` accepted it and the C compiler rejected the emitted C
@@ -67,7 +67,16 @@ score_one() {
     if [ "$rc" -eq 23 ]; then
         summary="$(grep -m1 'SUMMARY: AddressSanitizer' "$WORK/$name.err" || echo unknown)"
         case "$summary" in
-            *"leaked in"*) echo "LEAK $name ${summary#SUMMARY: AddressSanitizer: }" ;;
+            *"leaked in"*)
+                # A leak report ends the process before its buffered stdout is
+                # written, so the answer is checked on a second run without it.
+                if [ -f "$dir/expected.stdout" ] && \
+                   ! ASAN_OPTIONS="detect_leaks=0:exitcode=23" timeout 60 "$exe" 2>/dev/null \
+                        | cmp -s - "$dir/expected.stdout"; then
+                    echo "UNSOUND $name stdout mismatch (and it leaks)"
+                else
+                    echo "LEAK $name ${summary#SUMMARY: AddressSanitizer: }"
+                fi ;;
             *)             echo "UNSOUND $name ${summary#SUMMARY: AddressSanitizer: }" ;;
         esac
         return
