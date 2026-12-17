@@ -863,6 +863,13 @@ the flag forced on (a user experiments file enabling it for every fixture):
     rebuilds over a local or parameter lends it through the hoist's `let`s
     (`ov_pass_chain_v`). Fixture `owned-csum-rebuild-drops-binder` (18424 B
     in 717 allocations before).
+  - A fresh node local handed to a later binding's clean pass-through, `e
+    (tick d)`, is released after the loop, ahead of `e`'s plain drop or
+    with `e` the `let`'s value, freeing what `e` does not hold
+    (`ov_csum_pass_guard_release`). A later binding that is a chain of
+    rebuilds, `e (bump (bump d))`, is followed to `d`
+    (`ov_pass_chain_root`). Fixture `owned-csum-let-rebuild` (10384 B in
+    396 allocations before).
 - **`tests/run.sh` ignores a user experiments file.** It sets
   `XDG_CONFIG_HOME` to an empty temporary directory (UC-3), so
   `XDG_CONFIG_HOME=<dir with the flag> TUR_FORCE=1 bash tests/run.sh` runs

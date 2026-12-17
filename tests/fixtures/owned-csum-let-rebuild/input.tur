@@ -1,0 +1,73 @@
+;; sum-with-container-arm-node-never-freed, flag on: a node local handed to
+;; a later binding's rebuild.  `e (tick d)`, where `tick` drops the Vec on a
+;; path: `d`'s release runs ahead of `e`'s drop, or with `e` the `let`'s
+;; value, and frees each container of `d` that `e` does not hold
+;; (ov_csum_pass_guard_release).  `e (bump (bump d))`: the chain is followed
+;; to `d` under the argument hoist's `let`, `d`'s node released alone and
+;; `e` freed whole (ov_pass_chain_root).  Leak-checked.
+
+(defdata D (Drag (Vec int) int) (Stop))
+
+(defn weight [^borrow d : D] : int
+  (match d
+    (Drag v k) (+ (vec-len v) k)
+    (Stop)     0))
+
+(defn bump [d : D] : D
+  (match d
+    (Drag v k) (Drag v (+ k 1))
+    (Stop)     (Stop)))
+
+(defn tick [d : D] : D
+  (match d
+    (Drag v k) (if (> k 3) (Stop) (Drag v (+ k 1)))
+    (Stop)     (Stop)))
+
+;; read by a lending call
+(defn tick-read [n : int] : int
+  (let [d (Drag (vec-of 1 2) n)
+        e (tick d)]
+    (weight e)))
+
+;; read by two later bindings
+(defn tick-twice-read [n : int] : int
+  (let [d (Drag (vec-of 1 2 3) n)
+        e (tick d)
+        w (weight e)]
+    (+ w (weight e))))
+
+;; matched
+(defn tick-match [n : int] : int
+  (let [d (Drag (vec-of 1) n)
+        e (tick d)]
+    (match e
+      (Drag v k) (+ (vec-len v) k)
+      (Stop)     0)))
+
+;; the `let`'s value
+(defn tick-value [n : int] : D
+  (let [d (Drag (vec-of 1 2) n)
+        e (tick d)]
+    e))
+
+;; a chain of rebuilds
+(defn chain [n : int] : int
+  (let [d (Drag (vec-of 1 2) n)
+        e (bump (bump d))]
+    (weight e)))
+
+(defn f [n : int] : int
+  (+ (tick-read n)
+     (tick-twice-read n)
+     (tick-match n)
+     (weight (tick-value n))
+     (chain n)))
+
+(defn lp [i : int acc : int] : int
+  (if (< i 20) (lp (+ i 1) (+ acc (f i))) acc))
+
+(defn main [] : int
+  (println (f 2))
+  (println (f 4))
+  (println (lp 0 0))
+  0)

@@ -508,3 +508,43 @@ Still open, flag on (each leaks; none is a memory error):
   sub-node under two new nodes).
 - **A tail that one store keeps and the value hands out.** Leaking is the
   only safe answer without `rc`.
+
+## Status (2026-12-16, rebuilds over a `let` local)
+
+Fixed, flag on, in `src/compiler/elab_owned.c`:
+
+**A rebuild that drops a container, over a `let` local.** In `(let [d (Drag
+(vec-of 1) n) e (tick d)] (weight e))`, the local's node was released alone
+at scope exit, so the Vec `tick` dropped leaked. The release now waits until
+the loop over the scope's bindings is done. Where `e` is freed whole and
+unconditionally at scope exit, or is the `let`'s value, `d`'s release is
+appended after `e`'s drop (the drops run last-in first-out). It reads `e`
+and frees each container of `d` that `e` does not hold
+(`ov_csum_pass_guard_release`). Anywhere else, such as `e` moved, `^mut`,
+handed on under an `if`, or a take from it, `d`'s node is released alone as
+before.
+
+**A chain of rebuilds bound by a later binding**, `e (bump (bump d))`. The
+chain is followed to `d` under the argument hoist's `let`
+(`ov_pass_chain_root`, in `ov_csum_pass_later` and
+`ov_csum_fresh_over_locals`). So `d`'s node is released alone, and `e` is
+fresh and freed whole.
+
+Fixture `owned-csum-let-rebuild`: 10384 B in 396 allocations before, clean
+now. The interpreter and the flag-off build print the same lines.
+
+Still open, flag on (each leaks; none is a memory error):
+
+- **A chain of dropping rebuilds over a `let` local**, `e (tick (tick d))`:
+  the local's node is released alone, so a Vec an inner call drops leaks.
+- **A `let` local handed to a rebuild on one path**, `e (if c (bump d)
+  (Stop))`.
+- **A callee that keeps a node on one path**, or keeps a new node over its
+  parameter's Vec (`(let [e (Drag v (+ k 1))] (vec-push! kd e))`): the
+  caller's old node is never released. A callee-side release needs the
+  caller to hand the node over, the own analysis P5 has for deep sums.
+- **A move out under `when`**, and the take leaves the hand-off refuses (a
+  nested move out, a new node over a field the statements do not name, a
+  sub-node under two new nodes).
+- **A tail that one store keeps and the value hands out.** Leaking is the
+  only safe answer without `rc`.
