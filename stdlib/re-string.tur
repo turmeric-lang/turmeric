@@ -58,7 +58,9 @@
 ;;;
 ;;; Since: v2
 
-(defn re/replace-all-string [re : Regex input : cstr replacement : cstr] : String
+(defn re/replace-all-string [re : Regex
+                             input : cstr
+                             replacement : cstr] : String
   (string/adopt-cstr (re/replace-all re input replacement)))
 ;;; re/union-patterns-string -- build an alternation regex from a cons list of
 ;;; patterns, as an owned String.

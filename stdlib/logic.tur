@@ -461,7 +461,8 @@
 (defn conjoined-raw [g1 : (Goal int) g2 : (Goal int)] : (Goal int)
   (let [lg1 g1
         lg2 g2]
-    (:: (fn [state : Subst] (let [_ lg1] (conjoined-impl lg1 lg2 state))) :Goal)))
+    (:: (fn [state : Subst] (let [_ lg1] (conjoined-impl lg1 lg2 state)))
+      :Goal)))
 ;;; conjoined -- goal that applies g1 then g2 to each result (conjunction).
 ;;;
 ;;; Equivalent to sequencing the two goals with `do-m` against the
@@ -490,7 +491,8 @@
 (defn disjoined-raw [g1 : (Goal int) g2 : (Goal int)] : (Goal int)
   (let [lg1 g1
         lg2 g2]
-    (:: (fn [state : Subst] (let [_ lg1] (disjoined-impl lg1 lg2 state))) :Goal)))
+    (:: (fn [state : Subst] (let [_ lg1] (disjoined-impl lg1 lg2 state)))
+      :Goal)))
 ;;; disjoined -- goal that combines results from g1 and g2 (disjunction).
 ;;;
 ;;; This is the worker behind `Alternative [Goal]`'s `alt-or` method.
@@ -591,7 +593,9 @@
 ;;;
 ;;; Since: lazy-streams
 
-(defn disjoined-dfs-impl [lg1 : (Goal int) lg2 : (Goal int) state : Subst] : Stream
+(defn disjoined-dfs-impl [lg1 : (Goal int)
+                          lg2 : (Goal int)
+                          state : Subst] : Stream
   (st-append-dfs (apply-goal lg1 state) (apply-goal lg2 state)))
 
 (defn disjoined-dfs [A] [g1 : (Goal A) g2 : (Goal A)] : (Goal A)

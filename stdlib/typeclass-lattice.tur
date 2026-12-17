@@ -393,7 +393,8 @@
 ;;;   (law-join-associative? (:: 1 MaxI) (:: 2 MaxI) (:: 3 MaxI))   ; => true
 ;;;
 ;;; Since: lattice-vocabulary-plan L3
-(defn law-join-associative? [^JoinSemilattice A ^Eq A] [x : A y : A z : A] : bool
+(defn law-join-associative? [^JoinSemilattice A ^Eq
+                             A] [x : A y : A z : A] : bool
   (eq? (join (join x y) z) (join x (join y z))))
 
 ;;; law-join-commutative? -- does join commute?

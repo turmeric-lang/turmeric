@@ -202,9 +202,7 @@
 ;; hash: 64-bit hash of the key (passed as int = int64_t)
 
 
-(defn hamt/set [m : ptr<void> hash : int key : int val : int]
-  #fx{}
-  : ptr<void>
+(defn hamt/set [m : ptr<void> hash : int key : int val : int] #fx{} : ptr<void>
   (tur_hamt_set m hash key val))
 ;;; hamt/del -- delete a key from the HAMT; returns a new HAMT.
 ;;;
@@ -222,9 +220,7 @@
 ;;; Since: Phase P1
 ;; Delete a key. Returns a new HAMT.
 
-(defn hamt/del [m : ptr<void> hash : int key : int]
-  #fx{}
-  : ptr<void>
+(defn hamt/del [m : ptr<void> hash : int key : int] #fx{} : ptr<void>
   (tur_hamt_del m hash key))
 ;;; hamt/get -- look up a key and return its value, or NULL if absent.
 ;;;
@@ -242,9 +238,7 @@
 ;;; Since: Phase P1
 ;; Get the value for a key. Returns NULL if not found.
 
-(defn hamt/get [m : ptr<void> hash : int key : int]
-  #fx{}
-  : int
+(defn hamt/get [m : ptr<void> hash : int key : int] #fx{} : int
   (tur_hamt_get m hash key))
 ;;; hamt/has? -- check whether a key exists in the HAMT.
 ;;;
@@ -262,9 +256,7 @@
 ;;; Since: Phase P1
 ;; Check if a key exists in the HAMT.
 
-(defn hamt/has? [m : ptr<void> hash : int key : int]
-  #fx{}
-  : bool
+(defn hamt/has? [m : ptr<void> hash : int key : int] #fx{} : bool
   (tur_hamt_has m hash key))
 ;;; hamt/set-cstr -- insert or update a string-keyed entry, compared by content.
 ;;;
@@ -286,9 +278,7 @@
 ;;;
 ;;; Since: Phase P3
 
-(defn hamt/set-cstr [m : ptr<void> key : cstr val : int]
-  #fx{}
-  : ptr<void>
+(defn hamt/set-cstr [m : ptr<void> key : cstr val : int] #fx{} : ptr<void>
   (tur_hamt_set_cstr m key val))
 ;;; hamt/del-cstr -- delete a string key, compared by content; returns a new HAMT.
 ;;;
@@ -304,9 +294,7 @@
 ;;;
 ;;; Since: Phase P3
 
-(defn hamt/del-cstr [m : ptr<void> key : cstr]
-  #fx{}
-  : ptr<void>
+(defn hamt/del-cstr [m : ptr<void> key : cstr] #fx{} : ptr<void>
   (tur_hamt_del_cstr m key))
 ;;; hamt/get-cstr -- look up a string key by content; NULL if absent.
 ;;;
@@ -322,9 +310,7 @@
 ;;;
 ;;; Since: Phase P3
 
-(defn hamt/get-cstr [m : ptr<void> key : cstr]
-  #fx{}
-  : int
+(defn hamt/get-cstr [m : ptr<void> key : cstr] #fx{} : int
   (tur_hamt_get_cstr m key))
 ;;; hamt/has-cstr? -- check whether a string key exists, compared by content.
 ;;;
@@ -340,9 +326,7 @@
 ;;;
 ;;; Since: Phase P3
 
-(defn hamt/has-cstr? [m : ptr<void> key : cstr]
-  #fx{}
-  : bool
+(defn hamt/has-cstr? [m : ptr<void> key : cstr] #fx{} : bool
   (tur_hamt_has_cstr m key))
 ;;; hamt/count -- return the number of key/value pairs in the HAMT.
 ;;;
@@ -375,9 +359,7 @@
 ;; Merge two HAMTs. If a key exists in both, the value from b is kept.
 ;; Returns a new HAMT.
 
-(defn hamt/merge [a : ptr<void> b : ptr<void>]
-  #fx{}
-  : ptr<void>
+(defn hamt/merge [a : ptr<void> b : ptr<void>] #fx{} : ptr<void>
   (tur_hamt_merge a b))
 ;; ============================================================================
 ;; Hash utilities
@@ -429,9 +411,7 @@
 ;; Initialize an iterator (iter must be pre-allocated, at least 64 bytes).
 
 
-(defn hamt/iter-init [iter : ptr<void> m : ptr<void>]
-  #fx{}
-  : void
+(defn hamt/iter-init [iter : ptr<void> m : ptr<void>] #fx{} : void
   (tur_hamt_iter_init iter m))
 ;;; hamt/iter-free -- release any resources held by an iterator.
 ;;;
@@ -466,9 +446,7 @@
 (defn hamt/iter-next [iter : ptr<void>
                       hash-out : ptr<void>
                       key-out : ptr<void>
-                      val-out : ptr<void>]
-  #fx{}
-  : bool
+                      val-out : ptr<void>] #fx{} : bool
   (tur_hamt_iter_next iter hash-out key-out val-out))
 ;; ----------------------------------------------------------------------------
 ;; Iterator-box wrapper -- heap-allocated (iter + current slots) handle.
@@ -513,40 +491,30 @@
 ;;; hamt/iter-destroy! -- free an iterator box.
 
 
-(defn hamt/iter-destroy! [box : ptr<void>]
-  #fx{}
-  : void
+(defn hamt/iter-destroy! [box : ptr<void>] #fx{} : void
   (tur_hamt_iter_destroy box))
 ;;; hamt/iter-advance! -- step to the next entry; returns false on exhaustion.
 ;;;
 ;;; The current hash / key / value are exposed via the cur-* accessors.
 
 
-(defn hamt/iter-advance! [box : ptr<void>]
-  #fx{}
-  : bool
+(defn hamt/iter-advance! [box : ptr<void>] #fx{} : bool
   (tur_hamt_iter_advance box))
 ;;; hamt/iter-cur-hash -- current entry's 64-bit hash (only valid after a
 ;;; successful hamt/iter-advance!).
 
 
-(defn hamt/iter-cur-hash [box : ptr<void>]
-  #fx{}
-  : int
+(defn hamt/iter-cur-hash [box : ptr<void>] #fx{} : int
   (tur_hamt_iter_cur_hash box))
 ;;; hamt/iter-cur-key -- current entry's key pointer.
 
 
-(defn hamt/iter-cur-key [box : ptr<void>]
-  #fx{}
-  : int
+(defn hamt/iter-cur-key [box : ptr<void>] #fx{} : int
   (tur_hamt_iter_cur_key box))
 ;;; hamt/iter-cur-val -- current entry's value pointer.
 
 
-(defn hamt/iter-cur-val [box : ptr<void>]
-  #fx{}
-  : int
+(defn hamt/iter-cur-val [box : ptr<void>] #fx{} : int
   (tur_hamt_iter_cur_val box))
 ;;; hamt/keyeq -- read the stamped key comparator off a HAMT (NULL = identity).
 
@@ -557,16 +525,18 @@
 ;;; loop body has no conditional around the per-entry lookup.
 
 
-(defn hamt/get-dynamic [m : ptr<void> hash : int key : int keyeq : ptr<void>]
-  #fx{}
-  : int
+(defn hamt/get-dynamic [m : ptr<void>
+                        hash : int
+                        key : int
+                        keyeq : ptr<void>] #fx{} : int
   (tur_hamt_get_dynamic m hash key keyeq))
 ;;; hamt/has-dynamic? -- presence check matching hamt/get-dynamic's semantics.
 
 
-(defn hamt/has-dynamic? [m : ptr<void> hash : int key : int keyeq : ptr<void>]
-  #fx{}
-  : bool
+(defn hamt/has-dynamic? [m : ptr<void>
+                         hash : int
+                         key : int
+                         keyeq : ptr<void>] #fx{} : bool
   (tur_hamt_has_dynamic m hash key keyeq))
 ;; ============================================================================
 ;; Higher-order operations
@@ -596,9 +566,9 @@
 ;;; Since: Phase P1
 ;; Map: return a new HAMT with each value replaced by fn(val, ctx).
 
-(defn hamt/map [m : ptr<void> fn : (c-fn [int ptr<void>] int) ctx : ptr<void>]
-  #fx{}
-  : ptr<void>
+(defn hamt/map [m : ptr<void>
+                fn : (c-fn [int ptr<void>] int)
+                ctx : ptr<void>] #fx{} : ptr<void>
   (tur_hamt_map m fn ctx))
 ;;; hamt/filter -- return a new HAMT keeping only entries where fn(key, val, ctx) is true.
 ;;;
@@ -618,9 +588,7 @@
 
 (defn hamt/filter [m : ptr<void>
                    fn : (c-fn [int int ptr<void>] bool)
-                   ctx : ptr<void>]
-  #fx{}
-  : ptr<void>
+                   ctx : ptr<void>] #fx{} : ptr<void>
   (tur_hamt_filter m fn ctx))
 ;;; hamt/reduce -- fold all entries into an accumulator using fn(acc, key, val, ctx).
 ;;;
@@ -642,9 +610,7 @@
 (defn hamt/reduce [m : ptr<void>
                    fn : (c-fn [int int int ptr<void>] int)
                    init : int
-                   ctx : ptr<void>]
-  #fx{}
-  : int
+                   ctx : ptr<void>] #fx{} : int
   (tur_hamt_reduce m fn init ctx))
 ;;; hamt/merge-with -- merge two HAMTs, resolving key conflicts with fn(val_a, val_b, ctx).
 ;;;
@@ -666,9 +632,7 @@
 (defn hamt/merge-with [a : ptr<void>
                        b : ptr<void>
                        fn : (c-fn [int int ptr<void>] int)
-                       ctx : ptr<void>]
-  #fx{}
-  : ptr<void>
+                       ctx : ptr<void>] #fx{} : ptr<void>
   (tur_hamt_merge_with a b fn ctx))
 
 (extern-c tur_hamt_show [m :ptr] :cstr)
@@ -744,9 +708,10 @@
 ;;; Since: Phase P1
 ;; Mutate a transient: insert/update key (hash, key, val).
 
-(defn hamt/transient-set! [t : ptr<void> hash : int key : int val : int]
-  #fx{}
-  : void
+(defn hamt/transient-set! [t : ptr<void>
+                           hash : int
+                           key : int
+                           val : int] #fx{} : void
   (tur_hamt_transient_set t hash key val))
 ;;; hamt/transient-del! -- mutate a transient by deleting a key in place.
 ;;;
@@ -761,9 +726,7 @@
 ;;; Since: Phase P1
 ;; Mutate a transient: delete key (hash, key).
 
-(defn hamt/transient-del! [t : ptr<void> hash : int key : int]
-  #fx{}
-  : void
+(defn hamt/transient-del! [t : ptr<void> hash : int key : int] #fx{} : void
   (tur_hamt_transient_del t hash key))
 ;;; hamt/persistent! -- seal a transient into an immutable HAMT.
 ;;;
@@ -779,9 +742,7 @@
 ;;; Since: Phase P1
 ;; Seal transient into an immutable map. The transient must not be used after this.
 
-(defn hamt/persistent! [t : ptr<void>]
-  #fx{}
-  : ptr<void>
+(defn hamt/persistent! [t : ptr<void>] #fx{} : ptr<void>
   (tur_hamt_persistent t))
 ;; ============================================================================
 ;; Autolink hint -- consumed by `tur build`/`tur run` (src/main.c).
@@ -792,9 +753,7 @@
 ;;; hamt/autolink-hint -- internal marker that triggers hamt.c compilation in tur build/run.
 
 
-(defn hamt/autolink-hint []
-  #fx{Unsafe}
-  : int
+(defn hamt/autolink-hint [] #fx{Unsafe} : int
   ```c
   /* __tur_autolink__: src/runtime/hamt.c src/runtime/rt_alloc.c -Isrc/runtime */
   return 0;

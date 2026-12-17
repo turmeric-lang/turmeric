@@ -166,9 +166,7 @@ static void __tur_net_prepare(int64_t fd) {
 ;;;
 ;;; Since: LT4
 
-(defn ^deprecated "use net/close, which returns (Result nil IoError)" socket-close [s : Socket]
-  #fx{Net}
-  : int
+(defn ^deprecated "use net/close, which returns (Result nil IoError)" socket-close [s : Socket] #fx{Net} : int
   ```c
   if (s < 0) return -1;
 #ifdef _WIN32
@@ -200,9 +198,8 @@ static void __tur_net_prepare(int64_t fd) {
 ;;;     (Err e) (Err e))
 ;;;
 ;;; Since: stdlib-os-surface P3
-(defn net/tcp-connect [host : cstr port : int]
-  #fx{Net}
-  : (Result Socket IoError)
+(defn net/tcp-connect [host : cstr
+                       port : int] #fx{Net} : (Result Socket IoError)
   ```c
   __tur_net_init();
   if (port < 0 || port > 65535) return tur_err_int(EINVAL);
@@ -249,9 +246,7 @@ static void __tur_net_prepare(int64_t fd) {
 ;;;     (Err e) (Err e))
 ;;;
 ;;; Since: stdlib-os-surface P3
-(defn net/tcp-listen [host : cstr port : int]
-  #fx{Net}
-  : (Result Socket IoError)
+(defn net/tcp-listen [host : cstr port : int] #fx{Net} : (Result Socket IoError)
   ```c
   __tur_net_init();
   if (port < 0 || port > 65535) return tur_err_int(EINVAL);
@@ -300,9 +295,7 @@ static void __tur_net_prepare(int64_t fd) {
 ;;;     (Err e) (Err e))
 ;;;
 ;;; Since: stdlib-os-surface P3
-(defn net/accept [^borrow s : Socket]
-  #fx{Net}
-  : (Result Socket IoError)
+(defn net/accept [^borrow s : Socket] #fx{Net} : (Result Socket IoError)
   ```c
   int64_t fd = (int64_t)accept(s, NULL, NULL);
   if (fd < 0) return tur_err_int(__tur_net_errno());
@@ -326,9 +319,7 @@ static void __tur_net_prepare(int64_t fd) {
 ;;;   (net/send s "GET / HTTP/1.0\r\n\r\n")  ; => (Ok 18)
 ;;;
 ;;; Since: stdlib-os-surface P3
-(defn net/send [^borrow s : Socket data : cstr]
-  #fx{Net}
-  : (Result int IoError)
+(defn net/send [^borrow s : Socket data : cstr] #fx{Net} : (Result int IoError)
   ```c
   size_t len = strlen(data), total = 0;
   while (total < len) {
@@ -367,9 +358,8 @@ static void __tur_net_prepare(int64_t fd) {
 ;;;     (Err e) (println (io-error/message e)))
 ;;;
 ;;; Since: stdlib-os-surface P3
-(defn net/recv [^borrow s : Socket max : int]
-  #fx{Net}
-  : (Result (Option cstr) IoError)
+(defn net/recv [^borrow s : Socket
+                max : int] #fx{Net} : (Result (Option cstr) IoError)
   ```c
   if (max <= 0 || max > 0x40000000) return tur_err_int(EINVAL);
   char *buf = (char *)malloc((size_t)max + 1);
@@ -394,9 +384,7 @@ static void __tur_net_prepare(int64_t fd) {
 ;;;   (net/local-port server)  ; => (Ok 49152)
 ;;;
 ;;; Since: stdlib-os-surface P3
-(defn net/local-port [^borrow s : Socket]
-  #fx{Net}
-  : (Result int IoError)
+(defn net/local-port [^borrow s : Socket] #fx{Net} : (Result int IoError)
   ```c
   struct sockaddr_storage ss;
   socklen_t len = sizeof ss;
@@ -421,9 +409,7 @@ static void __tur_net_prepare(int64_t fd) {
 ;;;   (net/shutdown-write s)  ; => (Ok nil)
 ;;;
 ;;; Since: stdlib-os-surface P3
-(defn net/shutdown-write [^borrow s : Socket]
-  #fx{Net}
-  : (Result nil IoError)
+(defn net/shutdown-write [^borrow s : Socket] #fx{Net} : (Result nil IoError)
   ```c
   #ifdef _WIN32
   int rc = shutdown((SOCKET)s, SD_SEND);
@@ -444,9 +430,7 @@ static void __tur_net_prepare(int64_t fd) {
 ;;;   (net/close s)  ; => (Ok nil)
 ;;;
 ;;; Since: stdlib-os-surface P3
-(defn net/close [s : Socket]
-  #fx{Net}
-  : (Result nil IoError)
+(defn net/close [s : Socket] #fx{Net} : (Result nil IoError)
   ```c
   #ifdef _WIN32
   int rc = closesocket((SOCKET)s);

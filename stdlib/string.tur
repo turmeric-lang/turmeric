@@ -257,7 +257,10 @@
       (string/-match-at s prefix at 0 n))))
 ;;; string/-index-of-loop -- internal: first match of needle at i..last.
 
-(defn string/-index-of-loop [s : String needle : String i : int last : int] : (Option int)
+(defn string/-index-of-loop [s : String
+                             needle : String
+                             i : int
+                             last : int] : (Option int)
   (if (> i last)
     (none)
     (if (string/starts-with-at? s needle i)
@@ -280,7 +283,9 @@
 ;;;   (string/index-of-from (string/from-cstr "a,b,c") (string/from-cstr ",") 2)  ; => (some 3)
 ;;;
 ;;; Since: markdown-library-plan S2
-(defn string/index-of-from [s : String needle : String start : int] : (Option int)
+(defn string/index-of-from [s : String
+                            needle : String
+                            start : int] : (Option int)
   (string/-index-of-loop s
     needle
     (if (< start 0) 0 start)
@@ -303,7 +308,9 @@
   (string/index-of-from s needle 0))
 ;;; string/-last-index-of-loop -- internal: last match of needle at i down to 0.
 
-(defn string/-last-index-of-loop [s : String needle : String i : int] : (Option int)
+(defn string/-last-index-of-loop [s : String
+                                  needle : String
+                                  i : int] : (Option int)
   (if (< i 0)
     (none)
     (if (string/starts-with-at? s needle i)
@@ -327,7 +334,10 @@
   (string/-last-index-of-loop s needle (- (string/len s) (string/len needle))))
 ;;; string/-index-of-byte-loop -- internal: first i in [i, n) holding byte b.
 
-(defn string/-index-of-byte-loop [s : String b : int i : int n : int] : (Option int)
+(defn string/-index-of-byte-loop [s : String
+                                  b : int
+                                  i : int
+                                  n : int] : (Option int)
   (if (>= i n)
     (none)
     (if (= (string/byte-at s i) b)
@@ -372,7 +382,10 @@
   (string/index-of-char-from s c 0))
 ;;; string/-span-loop -- internal: first i in [i, n) whose byte fails pred, else n.
 
-(defn string/-span-loop [s : String pred : (fn [Char] bool) i : int n : int] : int
+(defn string/-span-loop [s : String
+                         pred : (fn [Char] bool)
+                         i : int
+                         n : int] : int
   (if (>= i n)
     n
     (if (pred (int->char (string/byte-at s i)))
@@ -554,7 +567,10 @@
 ;;; Since: parsec-guide-plan P1
 
 (defn char->string [c : Char] : String
-  (let [b (builder/new)] (do (builder/push-char! b c) (builder/finish b))))
+  (let [b (builder/new)]
+    (do
+      (builder/push-char! b c)
+      (builder/finish b))))
 ;;; builder/len -- number of bytes accumulated so far.
 ;;;
 ;;; Since: v2
@@ -583,7 +599,10 @@
 (defn string/-new-vec [] : (Vec String) (vec-new))
 ;;; string/-copy-range -- internal: push a fresh String of s's bytes [start, end) onto out.
 
-(defn string/-copy-range [out : (Vec String) s : String start : int end : int] : void
+(defn string/-copy-range [out : (Vec String)
+                          s : String
+                          start : int
+                          end : int] : void
   (vec-push! out (string/substring s start (- end start))))
 ;;; string/-split-loop -- internal: split s on sep from start into out.
 
@@ -597,7 +616,9 @@
       (string/-copy-range out s start i)
       (string/-split-loop s sep out (+ i (string/len sep))))
     (None)
-    (do (string/-copy-range out s start (string/len s)) out)))
+    (do
+      (string/-copy-range out s start (string/len s))
+      out)))
 ;;; string/split -- split s at each occurrence of sep.
 ;;;
 ;;; The parts between separators, in order, including empty ones: "a,,b,"
@@ -620,7 +641,9 @@
 (defn string/split [s : String sep : String] : (Vec String)
   (if (string/empty? sep)
     (let [out (string/-new-vec)]
-      (do (string/-copy-range out s 0 (string/len s)) out))
+      (do
+        (string/-copy-range out s 0 (string/len s))
+        out))
     (string/-split-loop s sep (string/-new-vec) 0)))
 ;;; string/-split-char-loop -- internal: split s on byte b from start into out.
 
@@ -634,7 +657,9 @@
       (string/-copy-range out s start i)
       (string/-split-char-loop s c out (+ i 1)))
     (None)
-    (do (string/-copy-range out s start (string/len s)) out)))
+    (do
+      (string/-copy-range out s start (string/len s))
+      out)))
 ;;; string/split-char -- split s at each occurrence of the character c.
 ;;;
 ;;; string/split with a one-byte separator, so c should be ASCII.  Empty
@@ -662,7 +687,9 @@
                           i : int
                           n : int] : (Vec String)
   (if (>= i n)
-    (do (when (< start n) (string/-copy-range out s start n)) out)
+    (do
+      (when (< start n) (string/-copy-range out s start n))
+      out)
     (if (string/byte-is? s i #\newline)
       (do
         (string/-copy-range out s start i)
@@ -724,12 +751,16 @@
 ;;; Since: markdown-library-plan S3
 (defn string/join [parts : (Vec String) sep : String] : String
   (let [b (builder/new)]
-    (do (string/-join-loop parts sep b 0 (vec-len parts)) (builder/finish b))))
+    (do
+      (string/-join-loop parts sep b 0 (vec-len parts))
+      (builder/finish b))))
 ;;; string/-release-loop -- internal: release v's elements [i, n).
 
 (defn string/-release-loop [v : (Vec String) i : int n : int] : void
   (when (< i n)
-    (do (string/release (vec-get v i)) (string/-release-loop v (+ i 1) n))))
+    (do
+      (string/release (vec-get v i))
+      (string/-release-loop v (+ i 1) n))))
 ;;; string/release-all -- release every String in v, then free v itself.
 ;;;
 ;;; The one call that frees what string/split, string/split-char and
@@ -745,7 +776,9 @@
 ;;;
 ;;; Since: markdown-library-plan S3
 (defn string/release-all [v : (Vec String)] : void
-  (do (string/-release-loop v 0 (vec-len v)) (vec-free v)))
+  (do
+    (string/-release-loop v 0 (vec-len v))
+    (vec-free v)))
 ;; ---- Trims and transforms (markdown-library-plan S4) -----------------------
 ;; Each returns a fresh owned String and borrows its arguments.  Whitespace is
 ;; the ASCII set string/trim strips (char.tur's space?): space, tab, LF, VT,
@@ -788,7 +821,10 @@
   (string/substring s 0 (string/-trim-end-loop s 0 (string/len s))))
 ;;; string/-push-range! -- internal: append s's bytes [i, end) to b.
 
-(defn string/-push-range! [b : StringBuilder s : String i : int end : int] : void
+(defn string/-push-range! [b : StringBuilder
+                           s : String
+                           i : int
+                           end : int] : void
   (tur_sb_push_range (:: b ptr<void>) (:: s ptr<void>) i (- end i)))
 ;;; string/-replace-loop -- internal: copy s from start into b, with to in place of each from.
 
@@ -838,7 +874,9 @@
 
 (defn string/-repeat-loop [b : StringBuilder s : String n : int] : void
   (when (> n 0)
-    (do (builder/push-string! b s) (string/-repeat-loop b s (- n 1)))))
+    (do
+      (builder/push-string! b s)
+      (string/-repeat-loop b s (- n 1)))))
 ;;; string/repeat -- s written n times in a row.
 ;;;
 ;;; Parameters:
@@ -853,7 +891,10 @@
 ;;;
 ;;; Since: markdown-library-plan S4
 (defn string/repeat [s : String n : int] : String
-  (let [b (builder/new)] (do (string/-repeat-loop b s n) (builder/finish b))))
+  (let [b (builder/new)]
+    (do
+      (string/-repeat-loop b s n)
+      (builder/finish b))))
 ;;; string/pad-start -- s with copies of c in front, to make it width bytes.
 ;;;
 ;;; Lengths are in bytes, as everywhere in String, so c should be ASCII.  A
@@ -1004,7 +1045,9 @@
 (defmacro string/-push-all__ [b & ^syntax xs]
   (if (empty? xs)
     `(do)
-    `(do (builder/push! ~b ~(first xs)) (string/-push-all__ ~b ~@(rest xs)))))
+    `(do
+       (builder/push! ~b ~(first xs))
+       (string/-push-all__ ~b ~@(rest xs)))))
 ;;; string/of -- one fresh String made of all its arguments, in order.
 ;;;
 ;;; Each argument is any BuilderPush value: a cstr, String, StringSlice,
@@ -1027,7 +1070,9 @@
 (defmacro string/of [& ^syntax xs]
   (let [b (gensym "sb")]
     `(let [~b (builder/new)]
-       (do (string/-push-all__ ~b ~@xs) (builder/finish ~b)))))
+       (do
+         (string/-push-all__ ~b ~@xs)
+         (builder/finish ~b)))))
 ;; ---- Typeclass loads (deferred to here so String + its ops exist first) ----
 ;; typeclass.tur transitively loads stdlib/typeclass-show.tur, whose owned
 ;; `Show` loads this file back -- reentrant, but harmless now that String and
@@ -1086,9 +1131,7 @@
 ;; alongside the generated code, with -Isrc/runtime so tur_string.h is found.
 ;;; string/autolink-hint -- internal marker triggering tur_string.c compilation.
 
-(defn string/autolink-hint []
-  #fx{Unsafe}
-  : int
+(defn string/autolink-hint [] #fx{Unsafe} : int
   ```c
   /* __tur_autolink__: src/runtime/tur_string.c src/runtime/rt_alloc.c -Isrc/runtime */
   return 0;

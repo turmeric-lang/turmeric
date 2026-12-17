@@ -311,7 +311,9 @@ else bad "SD4: add --script writes a header after the preamble" "$(head -6 "$S/a
 out="$("${X[@]}" run "$S/added.tur" 2>/dev/null)"
 expect "SD4: ... and the script runs" "43" "$out"
 "${X[@]}" add --script "$S/added.tur" ./localdep --path --name ld >/dev/null 2>&1
-if grep -q '"ld" #map{:path "./localdep"}' "$S/added.tur" && [ "$(grep -c defscript "$S/added.tur")" = 1 ]; then ok "SD4: add --script adds to an existing header"
+# The key column is aligned (formatter-guide: a map value opens a block with
+# its values in one column), so `"ld"` may be padded to the widest key.
+if grep -qE '"ld" +#map\{:path "\./localdep"\}' "$S/added.tur" && [ "$(grep -c defscript "$S/added.tur")" = 1 ]; then ok "SD4: add --script adds to an existing header"
 else bad "SD4: add --script adds to an existing header" "$(head -8 "$S/added.tur")"; fi
 
 "${X[@]}" fetch --script "$S/report.tur" --lock >/dev/null 2>&1

@@ -39,9 +39,7 @@
 ;;;
 ;;; Since: Phase T24
 
-(defn async-socket-listen [port : int backlog : int]
-  #fx{Unsafe Net}
-  : Fd
+(defn async-socket-listen [port : int backlog : int] #fx{Unsafe Net} : Fd
   ```c
   /* Winsock needs one-time init before any socket call, and differs from BSD
    * sockets in a few spots: non-blocking is ioctlsocket(FIONBIO) not
@@ -104,9 +102,7 @@
 ;;;
 ;;; Since: Phase T24
 
-(defn async-socket-accept [listen-fd : Fd]
-  #fx{Unsafe Net}
-  : Fd
+(defn async-socket-accept [listen-fd : Fd] #fx{Unsafe Net} : Fd
   ```c
   while (1) {
     int cfd = (int)accept((int)listen_fd, NULL, NULL);
@@ -154,9 +150,7 @@
 ;;;
 ;;; Since: Phase T24
 
-(defn async-socket-connect [host : cstr port : int]
-  #fx{Unsafe Net}
-  : Fd
+(defn async-socket-connect [host : cstr port : int] #fx{Unsafe Net} : Fd
   ```c
   #ifdef _WIN32
   { static LONG __wsa = 0;
@@ -221,9 +215,7 @@
 ;;;
 ;;; Since: Phase T24
 
-(defn async-socket-send [fd : Fd data : cstr len : int]
-  #fx{Unsafe Net}
-  : int
+(defn async-socket-send [fd : Fd data : cstr len : int] #fx{Unsafe Net} : int
   ```c
   int64_t total = 0;
   while (total < len) {
@@ -268,9 +260,7 @@
 ;;;
 ;;; Since: Phase T24
 
-(defn async-socket-recv [fd : Fd buf-size : int]
-  #fx{Unsafe Net}
-  : int
+(defn async-socket-recv [fd : Fd buf-size : int] #fx{Unsafe Net} : int
   ```c
   char *buf = (char *)malloc((size_t)buf_size);
   if (!buf) return -1;
@@ -311,9 +301,7 @@
 ;;;
 ;;; Since: Phase T24
 
-(defn async-socket-recv-buf []
-  #fx{Unsafe}
-  : ptr<void>
+(defn async-socket-recv-buf [] #fx{Unsafe} : ptr<void>
   ```c
   if (!tur_current_fiber) return NULL;
   return (void*)(intptr_t)tur_fiber_local_get(tur_current_fiber, 0xA51C50C0);
@@ -329,9 +317,7 @@
 ;;;
 ;;; Since: Phase T24
 
-(defn async-socket-recv-len []
-  #fx{Unsafe}
-  : int
+(defn async-socket-recv-len [] #fx{Unsafe} : int
   ```c
   if (!tur_current_fiber) return 0;
   return tur_fiber_local_get(tur_current_fiber, 0xA51C50C1);
@@ -347,9 +333,7 @@
 ;;;
 ;;; Since: Phase T24
 
-(defn async-socket-close [fd : Fd]
-  #fx{Unsafe Net}
-  : nil
+(defn async-socket-close [fd : Fd] #fx{Unsafe Net} : nil
   ```c
   tur_io_unregister((int)fd);
 #ifdef _WIN32

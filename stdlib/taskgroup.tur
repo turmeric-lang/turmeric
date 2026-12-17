@@ -337,7 +337,8 @@
 ;; Phase TG-004-2: Extended cancel with reason parameter
 ;;   reason: 0=manual, 1=panic, 2=timeout, 3=error
 
-(defn task-group-cancel-with-reason [^borrow group : TaskGroup reason : int] : nil
+(defn task-group-cancel-with-reason [^borrow group : TaskGroup
+                                     reason : int] : nil
   ```c
   typedef struct {
       pthread_mutex_t lock;
@@ -583,7 +584,10 @@
 
 (defmacro task-group-with-timeout [group ms & body]
   `(let [timeout_thread (spawn-timeout-thread ~group ~ms)]
-     (do ~@body (task-group-wait ~group) (join-timeout-thread timeout_thread))))
+     (do
+       ~@body
+       (task-group-wait ~group)
+       (join-timeout-thread timeout_thread))))
 ;;; spawn-timeout-thread-fn -- pthread body for spawn-timeout-thread. INTERNAL.
 ;;
 ;; Hoisted from a GCC nested-function definition inside spawn-timeout-thread.
@@ -682,7 +686,9 @@
 (defmacro task-group-with-cancellation [group & body]
   `(if (task-group-should-exit? ~group)
      nil
-     (do ~@body (task-group-wait ~group))))
+     (do
+       ~@body
+       (task-group-wait ~group))))
 ;; ---- TG-006: Integration with async/await ----
 ;;
 ;; Fiber-based async integration: task-group-spawn-async creates a real fiber
@@ -727,7 +733,8 @@
 ;; The fiber runs when the scheduler is driven (e.g., by (await future)).
 ;; TG-006: Fiber-based async integrated with TaskGroup lifecycle.
 
-(defn task-group-spawn-async [^borrow group : TaskGroup f : ptr<void>] : ptr<void>
+(defn task-group-spawn-async [^borrow group : TaskGroup
+                              f : ptr<void>] : ptr<void>
   ```c
   typedef struct {
       pthread_mutex_t lock;

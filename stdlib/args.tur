@@ -102,7 +102,10 @@
   ```)
 ;;; args/-spec-option-raw -- register an option whose default is a cstr or NULL.
 
-(defn args/-spec-option-raw [spec : ArgSpec name : cstr type : cstr dflt : cstr] : ArgSpec
+(defn args/-spec-option-raw [spec : ArgSpec
+                             name : cstr
+                             type : cstr
+                             dflt : cstr] : ArgSpec
   ```c
   int64_t *s = (int64_t*)(intptr_t)spec;
   int64_t *cell = malloc(5 * sizeof(int64_t));
@@ -200,7 +203,9 @@
 ;;;
 ;;; Since: Phase A1
 
-(defn args/spec-subcommand [spec : ArgSpec name : cstr sub-spec : ArgSpec] : ArgSpec
+(defn args/spec-subcommand [spec : ArgSpec
+                            name : cstr
+                            sub-spec : ArgSpec] : ArgSpec
   ```c
   int64_t *s = (int64_t*)(intptr_t)spec;
   int64_t *cell = malloc(3 * sizeof(int64_t));
@@ -229,7 +234,9 @@
 ;;;   (args/spec-short spec "-p" "--port")
 ;;;
 ;;; Since: project-less-tools-plan PT1
-(defn args/spec-short [spec : ArgSpec short-name : cstr long-name : cstr] : ArgSpec
+(defn args/spec-short [spec : ArgSpec
+                       short-name : cstr
+                       long-name : cstr] : ArgSpec
   ```c
   int64_t *s = (int64_t*)(intptr_t)spec;
   int64_t *cell = malloc(3 * sizeof(int64_t));

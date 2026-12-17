@@ -202,7 +202,10 @@
   (list-reverse-onto__ xs (list-nil)))
 ;;; list-map-onto__ -- internal: map f over xs, consing results onto acc in reverse.
 
-(defn list-map-onto__ [A B] [xs : (List A) f : (fn [A] B) acc : (List B)] : (List B)
+(defn list-map-onto__ [A
+                       B] [xs : (List A)
+                           f : (fn [A] B)
+                           acc : (List B)] : (List B)
   (if (list-empty? xs)
     (list-reverse acc)
     (list-map-onto__ (list-rest xs) f (list-cons (f (list-first xs)) acc))))

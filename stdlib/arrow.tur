@@ -69,9 +69,9 @@
 ;;;
 ;;; Since: Phase CA1
 
-(defn >>> [A B C] [^fat f : (fn [A] #fx{} B) ^fat g : (fn [B] #fx{} C)] : (fn [A]
-                                                                            #fx{}
-                                                                            C)
+(defn >>> [A B
+           C] [^fat f : (fn [A] #fx{} B)
+               ^fat g : (fn [B] #fx{} C)] : (fn [A] #fx{} C)
   (let [fv f
         gv g]
     (fn [x : A] : C (gv (fv x)))))

@@ -145,11 +145,12 @@
                                                           (Recv int self))
                                                   Close)))
                         val : int
-                        handler : (-> int nil)] : (Session (Rec self
-                                                             (Choose (Send int
-                                                                       (Recv int
-                                                                         self))
-                                                               Close)))
+                        handler : (-> int
+                                    nil)] : (Session (Rec self
+                                                       (Choose (Send int
+                                                                 (Recv int
+                                                                   self))
+                                                         Close)))
   (let [ch     (choose-left ch)
         ch     (send ch val)
         [r ch] (recv ch)]
@@ -178,7 +179,8 @@
 ;;; Since: SS4
 
 
-(defn rpc-call [^linear ch : (Session (Send int (Recv int Close))) req : int] : int
+(defn rpc-call [^linear ch : (Session (Send int (Recv int Close)))
+                req : int] : int
   (let [ch        (send ch req)
         [resp ch] (recv ch)]
     (close ch)
@@ -210,9 +212,12 @@
 
 (defn pubsub-recv-loop [^linear ch : (Session (Recv int
                                                 (Rec self
-                                                  (Branch (Recv int self) Close))))
+                                                  (Branch (Recv int self)
+                                                    Close))))
                         handler : (-> int nil)] : nil
-  (let [[msg ch] (recv ch)] (handler msg) (pubsub-recv-loop-inner ch handler)))
+  (let [[msg ch] (recv ch)]
+    (handler msg)
+    (pubsub-recv-loop-inner ch handler)))
 ;;; pubsub-recv-loop-inner -- inner recursive loop after initial recv.
 
 (defn pubsub-recv-loop-inner [^linear ch : (Session (Rec self
@@ -221,7 +226,9 @@
                               handler : (-> int nil)] : nil
   (match (offer ch)
     (Left ch)
-    (let [[msg ch] (recv ch)] (handler msg) (pubsub-recv-loop-inner ch handler))
+    (let [[msg ch] (recv ch)]
+      (handler msg)
+      (pubsub-recv-loop-inner ch handler))
     (Right ch)
     (close ch)))
 ;; ---------------------------------------------------------------------------

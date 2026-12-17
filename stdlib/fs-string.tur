@@ -36,9 +36,7 @@
 ;;;
 ;;; Since: markdown-library-plan S3
 
-(defn fs/read-string [path : cstr]
-  #fx{FS}
-  : (Result String IoError)
+(defn fs/read-string [path : cstr] #fx{FS} : (Result String IoError)
   ```c
   #include <errno.h>
   FILE *f = fopen(path, "rb");

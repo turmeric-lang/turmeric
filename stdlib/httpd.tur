@@ -1150,9 +1150,7 @@
 
 (defn httpd-new-pool [port : int
                       workers : int
-                      ^fat handler : (fn [ptr<void>] nil)]
-  #fx{Net}
-  : ptr<void>
+                      ^fat handler : (fn [ptr<void>] nil)] #fx{Net} : ptr<void>
   ```c
   #include <fcntl.h>
   /* Ignore SIGPIPE so a peer closing early returns EPIPE from send()
@@ -1271,9 +1269,7 @@
 (defn httpd-new-pool-with-limit [port : int
                                  workers : int
                                  ^fat handler : (fn [ptr<void>] nil)
-                                 max-pending : int]
-  #fx{Net}
-  : ptr<void>
+                                 max-pending : int] #fx{Net} : ptr<void>
   ```c
   typedef struct {
       int listen_fd; int64_t handler;
@@ -1318,9 +1314,8 @@
 ;;;
 ;;; Since: Phase H1
 
-(defn httpd-new [port : int ^fat handler : (fn [ptr<void>] nil)]
-  #fx{Net}
-  : ptr<void>
+(defn httpd-new [port : int
+                 ^fat handler : (fn [ptr<void>] nil)] #fx{Net} : ptr<void>
   (httpd-new-pool port 4 handler))
 ;;; httpd-new-tls -- create an httpd instance with TLS termination.
 ;;;
@@ -1360,9 +1355,7 @@
 (defn httpd-new-tls [port : int
                      workers : int
                      ^fat handler : (fn [ptr<void>] nil)
-                     ctx : int]
-  #fx{Net}
-  : ptr<void>
+                     ctx : int] #fx{Net} : ptr<void>
   ```c
   typedef struct {
       int listen_fd; int64_t handler;
@@ -1442,9 +1435,7 @@
 ;;;
 ;;; Since: Phase H1
 
-(defn httpd-run [h : ptr<void>]
-  #fx{Net}
-  : nil
+(defn httpd-run [h : ptr<void>] #fx{Net} : nil
   ```c
   typedef struct {
       int listen_fd; int64_t handler;
@@ -1470,9 +1461,7 @@
 ;;;
 ;;; Since: Phase H1
 
-(defn httpd-stop [h : ptr<void>]
-  #fx{Net}
-  : nil
+(defn httpd-stop [h : ptr<void>] #fx{Net} : nil
   ```c
   typedef struct {
       int listen_fd; int64_t handler;
@@ -2115,7 +2104,9 @@
 ;;;
 ;;; Since: Phase H8 (M6)
 
-(defn httpd-resp-body-bytes! [conn : ptr<void> bytes : ptr<void> len : int] : nil
+(defn httpd-resp-body-bytes! [conn : ptr<void>
+                              bytes : ptr<void>
+                              len : int] : nil
   ```c
   HttpdConn *c = (HttpdConn *)conn;
   if (c->resp_body) { free(c->resp_body); c->resp_body = NULL; c->resp_body_len = 0; }
@@ -3023,7 +3014,9 @@
     (fn [c : ptr<void>] : nil
       (if (= 1 (httpd-mw-cors-is-preflight c))
         (httpd-mw-cors-preflight c _cfg)
-        (do (httpd-call _n c) (httpd-mw-cors-decorate c _cfg))))))
+        (do
+          (httpd-call _n c)
+          (httpd-mw-cors-decorate c _cfg))))))
 ;;; mw-cors -- CORS middleware with permissive defaults.
 ;;;
 ;;; `(mw-cors next)` applies the `default-cors-opts` settings: allow-origin
@@ -3071,7 +3064,8 @@
 ;;;
 ;;; Since: Phase H8 (M4)
 
-(defn mw-cors-opts [opts : CorsOpts ^fat next : (fn [ptr<void>] nil)] : ptr<void>
+(defn mw-cors-opts [opts : CorsOpts
+                    ^fat next : (fn [ptr<void>] nil)] : ptr<void>
   (mw-cors-with (.allow-origin opts)
     (.allow-methods opts)
     (.allow-headers opts)
@@ -3795,7 +3789,10 @@
 ;;; (typedefs in src/async/reactor.c) -- every value parameter is int64_t.  A
 ;;; `ptr<void>` spelling emits a `void *` C parameter, which -fsanitize=function
 ;;; flags (and CFI/CET-BTI/WASM reject) at every dispatch.
-(defn httpd-async-accept-cb [env : ptr<void> id : int events : int user : int] : nil
+(defn httpd-async-accept-cb [env : ptr<void>
+                             id : int
+                             events : int
+                             user : int] : nil
   ```c
   (void)id; (void)events; (void)user;
   typedef struct {
@@ -3876,9 +3873,7 @@
 
 (defn httpd-new-async-with-limit [port : int
                                   ^fat handler : (fn [ptr<void>] nil)
-                                  max-in-flight : int]
-  #fx{Net}
-  : ptr<void>
+                                  max-in-flight : int] #fx{Net} : ptr<void>
   ```c
   #include <fcntl.h>
   typedef void (*tur_sig_fn)(int);
@@ -3946,9 +3941,8 @@
 ;;;
 ;;; Since: Phase H8 (A0+A1)
 
-(defn httpd-new-async [port : int ^fat handler : (fn [ptr<void>] nil)]
-  #fx{Net}
-  : ptr<void>
+(defn httpd-new-async [port : int
+                       ^fat handler : (fn [ptr<void>] nil)] #fx{Net} : ptr<void>
   (httpd-new-async-with-limit port handler 512))
 ;;; httpd-run-async -- drive the async server until stopped.
 ;;;
@@ -3958,9 +3952,7 @@
 ;;;
 ;;; Since: Phase H8 (A0+A1)
 
-(defn httpd-run-async [h : ptr<void>]
-  #fx{Net}
-  : nil
+(defn httpd-run-async [h : ptr<void>] #fx{Net} : nil
   ```c
   typedef struct {
       int   listen_fd;
@@ -3986,9 +3978,7 @@
 ;;;
 ;;; Since: Phase H8 (A0+A1)
 
-(defn httpd-stop-async [h : ptr<void>]
-  #fx{Net}
-  : nil
+(defn httpd-stop-async [h : ptr<void>] #fx{Net} : nil
   ```c
   typedef struct {
       int   listen_fd;
@@ -4541,7 +4531,8 @@
 ;;;
 ;;; Since: tourist-on-stdlib-httpd H4
 
-(defn mw-log-to [^fat sink : (fn [cstr] nil) ^fat next : (fn [ptr<void>] nil)] : ptr<void>
+(defn mw-log-to [^fat sink : (fn [cstr] nil)
+                 ^fat next : (fn [ptr<void>] nil)] : ptr<void>
   (let [_s sink
         _n next]
     (fn [c : ptr<void>] : nil
@@ -4957,7 +4948,8 @@
 ;;;
 ;;; Since: Phase H8 (MW1)
 
-(defn mw-body-size [max-bytes : int ^fat next : (fn [ptr<void>] nil)] : ptr<void>
+(defn mw-body-size [max-bytes : int
+                    ^fat next : (fn [ptr<void>] nil)] : ptr<void>
   (let [_max max-bytes
         _n   next]
     (fn [c : ptr<void>] : nil
@@ -5302,13 +5294,16 @@
 ;;;
 ;;; Since: Phase H8 (MW2)
 
-(defn mw-rate-limit [opts : RateLimitOpts ^fat next : (fn [ptr<void>] nil)] : ptr<void>
+(defn mw-rate-limit [opts : RateLimitOpts
+                     ^fat next : (fn [ptr<void>] nil)] : ptr<void>
   (let [_st (httpd-mw-ratelimit-new (.requests opts) (.window-s opts))
         _n  next]
     (fn [c : ptr<void>] : nil
       (let [ip    (httpd-req-ip c)
             retry (httpd-mw-ratelimit-check _st ip)]
-        (if (> retry 0) (httpd-mw-ratelimit-emit-429 c retry) (httpd-call _n c))))))
+        (if (> retry 0)
+          (httpd-mw-ratelimit-emit-429 c retry)
+          (httpd-call _n c))))))
 ;; =============================================================================
 ;; MW2: mw-static -- serve files from a root directory.
 ;; =============================================================================
@@ -5365,7 +5360,10 @@
 ;;; (an already-resolved directory), titled with the first `plen` bytes of
 ;;; `path`.  Dotfiles are left out; directories come first, then files, each
 ;;; group byte-wise.  Returns false (nothing written) when `dir` cannot be read.
-(defn httpd-static-listing! [conn : ptr<void> dir : cstr path : cstr plen : int] : bool
+(defn httpd-static-listing! [conn : ptr<void>
+                             dir : cstr
+                             path : cstr
+                             plen : int] : bool
   ```c
   #include <dirent.h>
   #include <sys/stat.h>
@@ -5912,7 +5910,10 @@
 (defn mw-recover [^fat next : (fn [ptr<void>] nil)] : ptr<void>
   (let [_n next]
     (fn [c : ptr<void>] : nil
-      (let [r (catch-unwind (fn [] : int (do (httpd-call _n c) 0)))]
+      (let [r (catch-unwind (fn [] : int
+                              (do
+                                (httpd-call _n c)
+                                0)))]
         (when (err? r) (httpd-mw-recover-500 c))))))
 
 ;; =============================================================================
@@ -6041,7 +6042,8 @@
   ```)
 ;;; httpd-mw-secure-headers-apply -- internal: add each configured header the
 ;;; response does not carry already.
-(defn httpd-mw-secure-headers-apply [conn : ptr<void> cfg : SecureHeadersConfig] : nil
+(defn httpd-mw-secure-headers-apply [conn : ptr<void>
+                                     cfg : SecureHeadersConfig] : nil
   ```c
   HttpdHdrSet *s = (HttpdHdrSet *)(intptr_t)cfg;
   if (!conn || !s) return;
@@ -6178,7 +6180,9 @@
 ;;; Since: tourist-on-stdlib-httpd H4
 (defn mw-request-id [^fat next : (fn [ptr<void>] nil)] : ptr<void>
   (let [_n next]
-    (fn [c : ptr<void>] : nil (httpd-mw-request-id-assign! c) (httpd-call _n c))))
+    (fn [c : ptr<void>] : nil
+      (httpd-mw-request-id-assign! c)
+      (httpd-call _n c))))
 ;; -----------------------------------------------------------------------------
 ;; Trust proxy
 ;; -----------------------------------------------------------------------------
@@ -6357,7 +6361,8 @@
 ;;; itself trusted is skipped, and the first that is not is the client (a hop
 ;;; that does not parse ends the walk at the last good one).  X-Forwarded-Proto
 ;;; is believed only from a trusted peer, and only as http or https.
-(defn httpd-mw-trust-proxy-resolve! [conn : ptr<void> cfg : TrustProxyConfig] : nil
+(defn httpd-mw-trust-proxy-resolve! [conn : ptr<void>
+                                     cfg : TrustProxyConfig] : nil
   ```c
   HttpdTrust *t = (HttpdTrust *)(intptr_t)cfg;
   if (!conn) return;
@@ -6443,7 +6448,8 @@
 ;;;     (mw-rate-limit (make-struct RateLimitOpts 100 60)))
 ;;;
 ;;; Since: tourist-on-stdlib-httpd H4
-(defn mw-trust-proxy [opts : TrustProxyOpts ^fat next : (fn [ptr<void>] nil)] : ptr<void>
+(defn mw-trust-proxy [opts : TrustProxyOpts
+                      ^fat next : (fn [ptr<void>] nil)] : ptr<void>
   (let [_cfg (httpd-trust-proxy-config-new (.trusted opts))
         _n   next]
     (fn [c : ptr<void>] : nil
@@ -6565,7 +6571,9 @@
 ;;; Since: tourist-on-stdlib-httpd H4
 (defn mw-etag [^fat next : (fn [ptr<void>] nil)] : ptr<void>
   (let [_n next]
-    (fn [c : ptr<void>] : nil (httpd-call _n c) (httpd-mw-etag-apply c))))
+    (fn [c : ptr<void>] : nil
+      (httpd-call _n c)
+      (httpd-mw-etag-apply c))))
 ;; -----------------------------------------------------------------------------
 ;; mw-timeout
 ;; -----------------------------------------------------------------------------

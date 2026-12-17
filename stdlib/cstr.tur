@@ -146,7 +146,11 @@
           m (cstr-len suffix)]
       (and (<= m n) (cstr-match-at s suffix (- n m) 0 m))))
   ;;; cstr-index-of-loop -- internal: first match of needle (length m) at i..last.
-  (defn cstr-index-of-loop [s : cstr needle : cstr m : int i : int last : int] : (Option int)
+  (defn cstr-index-of-loop [s : cstr
+                            needle : cstr
+                            m : int
+                            i : int
+                            last : int] : (Option int)
     (if (> i last)
       (none)
       (if (cstr-match-at s needle i 0 m)
@@ -170,10 +174,15 @@
     (let [m (cstr-len needle)]
       (cstr-index-of-loop s needle m 0 (- (cstr-len s) m))))
   ;;; cstr-index-of-byte-loop -- internal: first i in [i, n) holding byte b.
-  (defn cstr-index-of-byte-loop [s : cstr b : int i : int n : int] : (Option int)
+  (defn cstr-index-of-byte-loop [s : cstr
+                                 b : int
+                                 i : int
+                                 n : int] : (Option int)
     (if (>= i n)
       (none)
-      (if (= (cstr-nth s i) b) (some i) (cstr-index-of-byte-loop s b (+ i 1) n))))
+      (if (= (cstr-nth s i) b)
+        (some i)
+        (cstr-index-of-byte-loop s b (+ i 1) n))))
   ;;; cstr-index-of-char -- byte offset of the first c in s.
   ;;;
   ;;; Parameters:
@@ -194,7 +203,9 @@
   (defn cstr-span-loop [s : cstr pred : (fn [Char] bool) i : int n : int] : int
     (if (>= i n)
       n
-      (if (pred (int->char (cstr-nth s i))) (cstr-span-loop s pred (+ i 1) n) i)))
+      (if (pred (int->char (cstr-nth s i)))
+        (cstr-span-loop s pred (+ i 1) n)
+        i)))
   ;;; cstr-span-while -- the index where a run of bytes satisfying pred ends.
   ;;;
   ;;; string/span-while for a cstr: scans from start while pred holds.

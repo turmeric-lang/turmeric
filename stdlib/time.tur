@@ -329,9 +329,7 @@
   ;;;   (time/now-ms)  ; => 1791158400123
   ;;;
   ;;; Since: stdlib-os-surface P0
-  (defn now-ms []
-    #fx{IO}
-    : int
+  (defn now-ms [] #fx{IO} : int
     ```c
     return __tur_wall_clock_ms();
     ```)
@@ -349,9 +347,7 @@
   ;;;   (let [t0 (time/monotonic-ns)] (work) (- (time/monotonic-ns) t0))
   ;;;
   ;;; Since: stdlib-os-surface P0
-  (defn monotonic-ns []
-    #fx{IO}
-    : int
+  (defn monotonic-ns [] #fx{IO} : int
     ```c
     #ifdef _WIN32
     LARGE_INTEGER freq, now;
@@ -487,9 +483,7 @@
   ;;;   (.offset (time/local-parts (time/now-ms)))  ; => 120 in UTC+2
   ;;;
   ;;; Since: stdlib-os-surface P3
-  (defn local-parts [ms : int]
-    #fx{IO}
-    : DateTime
+  (defn local-parts [ms : int] #fx{IO} : DateTime
     ```c
     int64_t f[7];
     int64_t secs = __tur_floor_div(ms, 1000);

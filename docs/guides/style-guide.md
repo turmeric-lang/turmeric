@@ -9,7 +9,7 @@ tags:
 # Turmeric Style Guide
 
 > **Status:** Living document -- updated as idioms are established.
-> **Last Updated:** 2026-08-19
+> **Last Updated:** 2026-12-17
 
 ---
 
@@ -255,16 +255,48 @@ defn fn-name [param : int] : int
 
 ---
 
-## Indentation
+## Line Width and Layout
 
-Follow Clojure-style indentation -- see [CLAUDE.md](https://github.com/turmeric-lang/turmeric/blob/main/CLAUDE.md#indentation-style)
-for the full rules.
+`tur fmt` lays code out by these rules -- see the
+[formatter guide](formatter-guide.md#formatting-rules) for the full set, and
+[CLAUDE.md](https://github.com/turmeric-lang/turmeric/blob/main/CLAUDE.md#indentation-style).
 
-Key points:
+- **80 columns.** Only what cannot be broken -- a long string or URL, a
+  comment, a line of inline C -- may run past it.
+- **Regular function calls:** the head and the first argument share the
+  opening line; every later argument gets a line of its own, 2 spaces past the
+  opening `(`.
+- **Special forms** (`defn`, `fn`, `let`, `if`, `do`): 2-space body indent.
+- **Binding vectors:** one binding per line, names in one column, values in
+  another.
+- **Keyword arguments** stay with their values, one pair per line:
+  `:refer [...]`, `:as name`.
+- **Maps:** a key and its value share a line when the value fits there. A map
+  value that does not opens a block -- brace on the key's line, entries 2 past
+  the key, values in one column.
+- **Lists of names** (`:refer`, `:exports`, a table of numbers) fill their
+  lines instead of taking one line per element.
+- **One line is one expression:** a body of two or more forms is never joined
+  onto one line.
+- **Blank lines** that group a body are kept, at most one in a row.
 
-- Regular function calls: align args under the first arg.
-- Special forms (`defn`, `fn`, `let`, `if`, `do`): 2-space body indent.
-- Binding vectors: align binding names under each other.
+```turmeric
+(defscript
+  :spices #map{
+    "raylib" #map{
+      :url    "https://github.com/turmeric-lang/turmeric-spices"
+      :ref    "main"
+      :subdir "spices/raylib"}})
+
+(defmodule demo
+  (import raylib/core
+    :refer [init-window window-should-close begin-drawing end-drawing
+            clear-background set-target-fps])
+
+  (defn greet [name : cstr] : void
+    (println (str-concat "Hello there, my good friend "
+               (str-concat name ", and welcome!")))))
+```
 
 ---
 

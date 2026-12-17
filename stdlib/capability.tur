@@ -118,7 +118,8 @@ static void __tur_cap_time_fns_sleep(void *self, int ms) {
 (defn make-FileSystem [read_fn : (c-fn [cstr ptr<u8> i32 ptr<i32>] i32)
                        write_fn : (c-fn [cstr ptr<u8> i32] i32)
                        delete_fn : (c-fn [cstr] i32)
-                       list_fn : (c-fn [cstr ptr<void> i32 ptr<i32>] i32)] : FileSystem
+                       list_fn : (c-fn [cstr ptr<void> i32 ptr<i32>]
+                                   i32)] : FileSystem
   ```c
   __tur_cap_fs* fs = (__tur_cap_fs*)malloc(sizeof(__tur_cap_fs));
   fs->read_file = (int (*)(const char*, unsigned char*, int, int*))read_fn;
@@ -338,7 +339,10 @@ static void __tur_cap_time_fns_sleep(void *self, int ms) {
 ;;;
 ;;; Since: Phase 16
 
-(defn fs-write [fs : FileSystem path : cstr data : ptr<void> data_len : int] : int
+(defn fs-write [fs : FileSystem
+                path : cstr
+                data : ptr<void>
+                data_len : int] : int
   ```c
   __tur_cap_fs* f = (__tur_cap_fs*)fs;
   return f->write_file(path, (unsigned char*)data, (int)data_len);
