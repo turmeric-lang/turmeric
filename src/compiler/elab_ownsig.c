@@ -939,6 +939,8 @@ static void consume_param(Os *os, Binding *p, Span sp, const Type *ty) {
     os->consumed |= 1u << (p->osig_param_idx - 1);
 }
 static Span g_give_span;
+/* the lambda written as an `async` operand being walked (EX_ASYNC) */
+static const Expr *g_async_operand;
 static bool user_fn(const Os *os) {
     return os->cur && !(os->cur->fd->binding && os->cur->fd->binding->is_from_stdlib) &&
            !diag_file_is_stdlib(os->cur->fd->body->span.file_id);
@@ -2321,7 +2323,10 @@ static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
              * captured must outlive this scope */
             bool back = known && tr_res && (ret_params & bit) && ret != R_OWNED && ret != R_BOT;
             if (!known && i < 32 && erased_fn_param(c, i)) back = true;
-            OVal fv = walk(os, as, takes ? SX_STORE : (opaque || back || (c_given & bit)) ? SX_GIVE : SX_ARG);
+            /* (a callee that only may keep it: so may this function -- a
+             * parameter of it is not taken over, as for a container below) */
+            OVal fv = walk(os, as, takes ? SX_STORE : (opaque || back) ? SX_GIVE
+                                   : (c_given & bit) ? SX_HAND : SX_ARG);
             g_c_disc = c_disc;
             garg_check(os, c_sets, fv, (*as)->span);
             fly_note(fly, &n_fly, fv, (*as)->span);
@@ -3424,6 +3429,8 @@ static OVal walk(Os *os, Expr **slot, SCtx ctx) {
          * captures is never freed here. */
         Binding *lt = g_let_target;
         g_let_target = NULL;
+        bool spawned = g_async_operand == x;
+        g_async_operand = NULL;
         /* a lambda that hands on what it captured (its summary cannot say
          * which variable: each is taken to be), or that frees elements of
          * it: the variable's owner has to know */
@@ -3446,6 +3453,15 @@ static OVal walk(Os *os, Expr **slot, SCtx ctx) {
             if (b->osig_role == ROLE_VIEW && !b->osig_param_idx) b = b->osig_root;
             if (!b || (b->osig_role != ROLE_OWNER && !b->osig_param_idx)) continue;
             if (b->osig_param_idx && !fn_bind(b) && !tracked(os, &b->type)) continue;
+            /* (a function-typed parameter an `async` operand captures: the
+             * spawn may keep it, so the function may -- see EX_ASYNC) */
+            if (spawned && cl->captures[i] == b && fn_bind(b) && b->osig_param_idx &&
+                b->osig_param_idx <= 32 && os->cur && !os->cur->is_closure &&
+                !os->cur->is_method && !b->is_borrow && !borrowy(&b->type)) {
+                os->pinned |= 1u << (b->osig_param_idx - 1);
+                b->osig_given = true;
+                continue;
+            }
             /* (bound to a name: it borrows this until it is seen to leave) */
             if (lt && b != lt && !fn_bind(b) && !b->osig_captured && b != &g_groot && b != &g_caproot) {
                 cap_add(os, lt, b, x->span);
@@ -3525,6 +3541,24 @@ static OVal walk(Os *os, Expr **slot, SCtx ctx) {
         if (iv.k == OM_VIEW) return iv;
         if (x->kind == EX_FN_TO_FAT && x->as.fn_to_fat_.static_ok) return iv;   /* a constant box */
         return finish(os, slot, OV_OWNED, ctx);
+    }
+    case EX_ASYNC: {
+        /* `(async f)` is elaborated as `(async (fn [] (f)))`: a lambda,
+         * written as the operand, that captures `f`.  The spawn may keep
+         * that lambda (a body that parks is resumed later) or may have run
+         * it to the end (a settled body); which one is the backend's choice,
+         * made at emission.  So a function-typed parameter it captures is
+         * not taken over here: it "may be kept", as if handed to code this
+         * pass has not read (g_async_operand, read by EX_CLOSURE).  The
+         * caller keeps its lambda, never frees it on this pass's word, and
+         * the base compiler's rule for a settled spawn
+         * (emit_param_spawn_settled_nonretain) decides whether its scope
+         * frees it -- the rule it uses with the flag off.  Taking it over
+         * left nobody to free it (probe n188). */
+        Expr *op = x->as.async_.fn_expr;
+        while (op && op->kind == EX_ASCRIBE) op = op->as.ascribe_.inner;
+        if (!x->as.async_.on_thread && op && op->kind == EX_CLOSURE) g_async_operand = op;
+        goto generic;
     }
     case EX_DEFER:
         if (!x->as.defer_.is_drop_glue) {

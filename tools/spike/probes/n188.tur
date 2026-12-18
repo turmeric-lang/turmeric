@@ -1,47 +1,13 @@
-;; expect: leak
+;; expect: clean
 ;; warns: none
-;; KNOWN UNWARNED LEAK: a named lambda handed to a function that spawns it
-;; (async f) is never freed under the flag (24 B a call, and what it captured).
-;; The base compiler frees it (its settled-spawn rule); the pass has no rule for
-;; async, so the callee is taken to keep the parameter and nobody frees it.
-;; async-capturing-body-env-never-freed (sixteenth narrowing): a spawn of a
-;; lambda written at the spawn, when its body is one the CPS backend does not
-;; emit, is a run of that body.  Such a body runs inline and has settled by
-;; the time `(async ...)` returns (the fifteenth narrowing), so what it does
-;; with a closure it captures is what its body does: here, call it.
+;; a named lambda handed to a function that spawns it, `(async f)`: the spawn
+;; may keep `f` (it is elaborated as a lambda that captures it), so the callee
+;; "may keep" its parameter rather than taking it over, and the base
+;; compiler's settled-spawn rule frees the caller's lambda (was a leak)
 ;;
-;; A function that spawns its `(fn [] T)` parameter WITHOUT awaiting it there
-;; therefore keeps nothing of it once it returns -- `(async f)` is the thunk
-;; `(fn [] (f))` -- and the caller frees what it passed.  The elaborator's
-;; mask cannot say so (it is inferred before the backend chooses), so
-;; emission re-asks it (emit_param_spawn_settled_nonretain).  Before: 24 B a
-;; call, and a `Res` kept per call.
 ;;
-;;   held        -- the lambda is written at the call: dropped after it;
-;;   named       -- a local the caller calls again: dropped at its let's exit;
-;;   via         -- through a function that hands its parameter on;
-;;   res         -- a Drop capture under a scalar result: released with it;
-;;   res-named   -- the same through a local;
-;;   arg         -- a `(fn [int] int)` parameter a spawned lambda calls;
-;;   local-spawn -- a let-bound closure a spawned lambda calls, in its own
-;;                  function: dropped at the let's exit;
-;;   local-res   -- the same over a Drop capture.
 ;;
-;; Leak-checked, with the live `Res` count.  The counter-cases -- a lambda
-;; that may await, a result that may view a capture, a spawned lambda that
-;; parks -- keep the env: async-fn-param-spawn-held.
 ;;
-;; Expected output:
-;;   6
-;;   14
-;;   15
-;;   10
-;;   6
-;;   8
-;;   10
-;;   15
-;;   3220
-;;   0
 (defn cur-cell [fresh : bool] : ptr<void>
   ```c
   static void *g = NULL;
