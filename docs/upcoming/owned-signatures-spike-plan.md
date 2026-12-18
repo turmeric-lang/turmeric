@@ -854,7 +854,8 @@ Behaviour:
 - An owner live on a panic path leaks.
 - A boxed sum's node leaks on a `return` inside the arm that took it apart.
 - `match` take mode walks the arms twice; nested, that is exponential.
-- Only one level of struct field can move out.
+- One level of struct field can move out; so can a field of a field of a
+  fresh struct, when the inner struct sits inline (not behind a box).
 - Function values have one convention, and function types cannot state
   another.
 - A sum that holds a lambda (`(Option (fn ...))`, `(Result (fn ...) int)`)
@@ -964,12 +965,31 @@ function that cannot free the argument it does not return) and
    newtypes, by recursion), replacing the shape-by-shape glue borrowed from
    the existing implementation. It frees structs and sums that hold lambdas,
    ends untracked wrapper types, and is what would let this pass stand
-   without `elab_owned.c`.
+   without `elab_owned.c`. Investigated 2026-12-18, not built:
+   [owned-sig-structural-drop-investigation](owned-sig-structural-drop-investigation.md).
+   In short: the pass reaches about 2,000 of `elab_owned.c`'s 33,800 lines,
+   nearly all of it "what does a value of this type own"; four separate
+   free-by-type mechanisms exist today, each with its own list of shapes;
+   and the risk in one generator is the dozen places where the emitter
+   frees on its own. Its proposed first slice is by-value sums and structs
+   that hold lambdas (every "no glue" row in the leaking fixtures).
 3. "Kept, never freed" as its own fact in a summary, beside "owned": a
    function that only captures its parameter in a lambda it returns does not
    need the caller to give the value up. Removes refusals, adds none.
 4. Ownership in function types (`^own` on a function type's parameter): about
    90 of the 251 refusals in ordinary programs, with no rewrite today.
+   Investigated 2026-12-18, not built:
+   [owned-sig-function-type-ownership-investigation](owned-sig-function-type-ownership-investigation.md).
+   In short: the count is smaller and less uniform than "about 90" -- of 74
+   fixtures refused with one of the four function-value messages, 60 still
+   are, and of those 36 want "the function owns its argument", 11 want "the
+   result is a view", and 13 are not about function types at all. An
+   annotation alone moves no fixture (nothing in the suite or the library
+   is annotated), and today `^own` inside a function type or on a lambda's
+   parameter is silently read as one more parameter
+   ([own-in-fn-type-or-lambda-param-read-as-a-parameter](../reported/own-in-fn-type-or-lambda-param-read-as-a-parameter.md)).
+   Its proposed first slice infers, for a known callee that only calls its
+   function parameter, whether each argument is handed over.
 5. The library under the checker: each unchecked library function either
    passes or gets an annotation, and each consuming instance method
    (`fmap` over `Result` moves the error out) gets `^own` in its class
