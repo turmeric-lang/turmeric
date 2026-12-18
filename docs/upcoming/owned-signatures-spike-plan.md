@@ -375,7 +375,7 @@ emitted C that does not compile.
 | `--enable=owned-sig`, first measurement | 105 | 89 | 110 | 0 | 0 |
 | `--enable=owned-sig`, now | 169 | 31 | 104 | 0 | 0 |
 
-`elab_ownsig.c` is 3,479 lines (2,083 at the first measurement).
+`elab_ownsig.c` is 3,542 lines (2,083 at the first measurement).
 The default suite (`bash tests/run.sh`, flag off) was run on the tree of the
 last row below and passed, 5136 of 5136.
 
@@ -416,6 +416,7 @@ Score as rules were added (all on the same 304 programs):
 | owners live across a `perform` are freed when no continuation can run twice | 3,413 | 168 | 32 | 104 | 0 | 0 |
 | a field of a field of a fresh struct moves out | 3,455 | 169 | 31 | 104 | 0 | 0 |
 | an instance method that needs to own a parameter is taken as written `^own` (ordinary programs: see run 19) | 3,479 | 169 | 31 | 104 | 0 | 0 |
+| a cast into a known callee is looked through; a library equality leaf only reads; a statically dispatched method is judged by its one instance (ordinary programs: see run 20) | 3,542 | 169 | 31 | 104 | 0 | 0 |
 
 The count does not only go up: closing a hole turns CLEAN or LEAK programs
 into refusals (rows 4, 5 and 9). The two UNSOUND left before row 9 were not
@@ -452,11 +453,28 @@ enable `owned-containers` themselves are left out, which leaves 4,831.
 | 17 (owners live across a `perform` are freed when no continuation can run twice) | 4,574 | 245 | 2 | 0 | 11 |
 | 18 (a field of a field of a fresh struct moves out) | 4,574 | 245 | 2 | 0 | 11 |
 | 19 (an instance method that needs to own a parameter is taken as written `^own`) | 4,621 | 198 | 2 | 0 | 11 |
+| 20 (casts into known callees, library equality leaves, one instance for a static dispatch; **built and run with ASan**) | 4,644 | 170 | 7 | 0 | 11 |
 
 (SNAPSHOT: the program is right and only its `expected.c` differs. Run 5 has
 one more fixture, added with it. Runs 9 to 11's own summaries say 4,569 or 4,568 (run 12's says 4,572, run 13's 4,569, runs 14 and 15's 4,572, run 16's 4,571, runs 17 and 18's 4,572, run 19's 4,619): the
 suite's log had three or four `PASS` lines run into another line, which the
 counter misses; they are counted here.)
+
+Run 20 is the first whole-suite run with every fixture program built with
+AddressSanitizer (`owned-suite.sh --asan`), so a use-after-free or double
+free in a program the pass accepted aborts it and counts as WRONG instead of
+passing on the right output. 28 fixtures went from refused to passing and
+none the other way; none of the 28 has a memory error. Its own summary says
+4,643 (one `PASS` line ran into another). Its seven WRONG are the two
+standing ones plus five that ASan itself breaks: `gc-registry-growth` and
+`turi-option-result-map-deep-recursion` overflow the stack under ASan's
+larger frames, `cps-capturing-letrec-loop-deep` and
+`cps-capturing-letrec-mutual-deep` time out, and `repl-installed-spices`
+cannot load a library built with the sanitizer. All five fail the same way
+with the flag **off** and the same compiler flags, and pass with the flag on
+and no sanitizer, so on run 19's terms run 20 is 4,649 / 170 / 2 / 0 / 11.
+Under ASan the standing `inline-c-tur-ret-heap-result` shows as the
+use-after-free it is (see below).
 
 Run 19's 47 fixtures that went from refused to passing were also built
 with ASan and run one by one, since the suite compares output only: no
