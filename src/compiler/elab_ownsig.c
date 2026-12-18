@@ -835,17 +835,27 @@ static void place_drops(Os *os, Expr **slot, Binding **bs, uint32_t n) {
             if (na) {
                 Expr *l = expr_new(e->arena, EX_LET, x->type, x->span);
                 l->as.let_.bindings = (LetBinding *)arena_alloc(e->arena, na * sizeof(LetBinding));
+                uint32_t nl = 0;
                 for (uint32_t a = 0; a < na; a++) {
                     Expr *arg = x->as.call_.args[a];
+                    /* (a parameter nothing here frees reads the same after
+                     * the frees: it needs no copy -- and a `^fat` one, an
+                     * int64_t handle, would get a copy typed as a function
+                     * pointer) */
+                    const Binding *vb = arg && arg->kind == EX_VAR ? arg->as.var.binding : NULL;
+                    bool keep = vb && vb->is_param;
+                    for (uint32_t i = 0; keep && i < n; i++) if (bs[i] == vb) keep = false;
+                    if (keep) continue;
                     Binding *ab = mk_local(e, "a", arg->type, arg->span);
                     ab->let_init = arg;
-                    l->as.let_.bindings[a].binding = ab;
-                    l->as.let_.bindings[a].init = arg;
+                    l->as.let_.bindings[nl].binding = ab;
+                    l->as.let_.bindings[nl].init = arg;
+                    nl++;
                     x->as.call_.args[a] = mk_var(e, ab, arg->span);
                 }
-                l->as.let_.n = na;
+                l->as.let_.n = nl;
                 l->as.let_.body = body;
-                body = l;
+                if (nl) body = l;
             }
             *slot = body;
             return;
@@ -1608,20 +1618,28 @@ static bool discard_here(Os *os, Expr **slot, OVal d) {
  * name.  Its moves stay moves (what it captured is given up as for any
  * lambda that left its scope); only the uses after them are allowed.
  *
- * Only a name a `let` binds to a function value held as one handle (the
- * mark is written right after the binding: walk_let).  A struct that holds
- * a lambda is still refused, and so are a function-typed parameter and a
- * `match` binder: nothing marks those yet. */
+ * A name a `let` binds to a function value held as one handle (the mark is
+ * written right after the binding: walk_let), and a `^fat` parameter, which
+ * arrives as such a handle (the mark is written where the function starts:
+ * analyze_fn).  A struct that holds a lambda is still refused, and so are a
+ * plain function-typed parameter (a {code, data} pair, whose data word can
+ * be a bare code pointer with no header to mark) and a `match` binder. */
 static const Binding **g_shared_warned;
 static uint32_t g_n_shared_warned, g_cap_shared_warned;
 static bool share_fn(Os *os, const Binding *cb, Span sp) {
     Binding *b = (Binding *)cb;
     if (!b || b == &g_groot || b->is_global || b->osig_role != ROLE_OWNER) return false;
-    if (b->type.kind != TY_FN || b->type.as.fn.cfnptr || !b->type.as.fn.boxed || b->is_poly_fn)
-        return false;
-    /* (the mark is written once, after the binding: a `^mut` name can hold
-     * a second lambda later, which nothing would mark) */
-    if (b->is_param || !b->osig_let_bound || b->is_mut) return false;
+    /* (a `^fat` parameter arrives as a box handle, with the header the mark
+     * rewrites; a `{code, data}` pair's data word can be a bare code
+     * pointer, which has none) */
+    bool fat_param = b->is_param && b->is_fat && !b->is_poly_fn;
+    if (b->type.kind != TY_FN || b->type.as.fn.cfnptr || b->is_poly_fn) return false;
+    if (!fat_param && !b->type.as.fn.boxed) return false;
+    /* (the mark is written once -- after the binding, or where the function
+     * starts (osig_pin_params) -- and a `^mut` name can hold a second lambda
+     * later, which nothing would mark) */
+    if (b->is_mut) return false;
+    if (!fat_param && (b->is_param || !b->osig_let_bound)) return false;
     b->osig_shared = true;
     if (!g_final || os->dry || diag_file_is_stdlib(sp.file_id)) return true;
     for (uint32_t i = 0; i < g_n_shared_warned; i++) if (g_shared_warned[i] == b) return true;
@@ -3860,6 +3878,16 @@ static void analyze_fn(Os *os, OsFn *f, bool apply) {
     eops_settle(os, apply);
     if (apply) {
         if (fb) fb->osig_ret_lambda_ok = os->n_refused == rl_ref0 && ret_lambdas_settle(&rl);
+        /* a `^fat` parameter with two holders (share_fn) is marked where the
+         * function starts, before anything can hand it on */
+        for (uint32_t i = 0; !os->dry && i < fd->n_params; i++) {
+            Binding *p = fd->params[i];
+            if (!p || !p->osig_shared || !p->is_param) continue;
+            Expr *pin = mk_pin(os, p, fd->body->span);
+            if (!pin) continue;
+            Expr *items[2] = { pin, fd->body };
+            fd->body = mk_do(os->e, items, 2, fd->body->type, fd->body->span);
+        }
         return;
     }
     if ((os->g_sets && !f->g_sets) || (os->g_reads && !f->g_reads) ||

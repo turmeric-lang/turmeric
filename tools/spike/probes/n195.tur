@@ -1,0 +1,21 @@
+;; expect: leak
+;; warns: TUR-W0726
+(defstruct H [f : (fn [int] int) n : int])
+(defn run-h [h : H] : int ((.f h) (.n h)))
+(defn inc [x : int] : int (+ x 1))
+(def ^mut g-f : (fn [int] int) inc)
+;; handed on in a loop, called after each
+(defn b2 [^fat f : (fn [int] int) n : int] : int
+  (let [^mut acc 0
+        ^mut i 0]
+    (while (< i n)
+      (set! acc (+ acc (run-h (H f i))))
+      (set! acc (+ acc (f i)))
+      (set! i (+ i 1)))
+    acc))
+(defn main [] : int
+  (let [v (vec-of 5 6 7)
+        g (fn [x : int] : int (+ x (vec-get v 0)))]
+    (println (b2 g 3))
+    (println (vec-len v))
+    0))

@@ -1,0 +1,17 @@
+;; expect: leak
+;; warns: TUR-W0726
+(defstruct H [f : (fn [int] int) n : int])
+(defn run-h [h : H] : int ((.f h) (.n h)))
+(defn inc [x : int] : int (+ x 1))
+(def ^mut g-f : (fn [int] int) inc)
+;; handed on on one branch only, called after
+(defn b3 [^fat f : (fn [int] int) c : bool] : int
+  (let [a (if c (run-h (H f 4)) 0)]
+    (+ a (f 5))))
+(defn main [] : int
+  (let [k 2
+        g (fn [x : int] : int (* x k))]
+    (println (b3 g true))
+    (println (b3 g false))
+    (println (g 1))
+    0))

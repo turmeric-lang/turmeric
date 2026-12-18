@@ -3934,9 +3934,11 @@ static const DiagExplanation diag_explanations_[] = {
       "to write the lambda once per holder (each is then its own value with\n"
       "one owner), to give the holders a named top-level function (which\n"
       "captures nothing and is never freed anyway), or to lend the lambda\n"
-      "to code that only calls it instead of storing it.  Only a name bound\n"
-      "to a function value is covered: a struct that holds a lambda and is\n"
-      "used after it moved is still refused (TUR-E0724).  See\n"
+      "to code that only calls it instead of storing it.  Covered: a name a\n"
+      "`let` binds to a function value, and a `^fat` function parameter\n"
+      "(marked where its function starts).  A plain function parameter, a\n"
+      "`match` binder and a struct that holds a lambda, used after they\n"
+      "moved, are still refused (TUR-E0724).  See\n"
       "docs/upcoming/owned-signatures-spike-plan.md.\n",
     },
     { TUR_E0724_OWNER_NOT_PLACED,

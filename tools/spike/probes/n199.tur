@@ -1,0 +1,22 @@
+;; expect: leak
+;; warns: TUR-W0726
+(defstruct H [f : (fn [int] int) n : int])
+(defn run-h [h : H] : int ((.f h) (.n h)))
+(defn inc [x : int] : int (+ x 1))
+(def ^mut g-f : (fn [int] int) inc)
+;; a let-bound lambda that captures nothing, and a float result, to a sharing ^fat parameter
+(defstruct HF [f : (fn [float] float) x : float])
+(defn run-hf [h : HF] : float ((.f h) (.x h)))
+(defn b8 [^fat f : (fn [int] int) v : int] : int
+  (+ (run-h (H f v)) (f v)))
+(defn b8f [^fat f : (fn [float] float) x : float] : float
+  (+ (run-hf (HF f x)) (f x)))
+(defn main [] : int
+  (let [g (fn [x : int] : int (* x 7))
+        h (fn [x : float] : float (* x 2.5))]
+    (println (b8 g 3))
+    (println (b8 g 4))
+    (println (g 5))
+    (println (b8f h 7.1))
+    (println (h 3.25))
+    0))

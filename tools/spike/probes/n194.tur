@@ -1,0 +1,16 @@
+;; expect: leak
+;; warns: TUR-W0726
+(defstruct H [f : (fn [int] int) n : int])
+(defn run-h [h : H] : int ((.f h) (.n h)))
+(defn inc [x : int] : int (+ x 1))
+(def ^mut g-f : (fn [int] int) inc)
+;; stored into a struct that is consumed (and freed), then called
+(defn b1 [^fat f : (fn [int] int) v : int] : int
+  (+ (run-h (H f v)) (f v)))
+(defn main [] : int
+  (let [k 10
+        g (fn [x : int] : int (+ x k))]
+    (println (b1 g 1))
+    (println (b1 inc 2))
+    (println (b1 (fn [x : int] : int (* x 3)) 3))
+    0))

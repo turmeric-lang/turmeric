@@ -1,0 +1,11 @@
+;; expect: refused
+(defstruct H [f : (fn [int] int) n : int])
+(defn run-h [h : H] : int ((.f h) (.n h)))
+(defn inc [x : int] : int (+ x 1))
+(def ^mut g-f : (fn [int] int) inc)
+;; plain (not ^fat) parameter stored and used: still refused
+(defn b5 [f : (fn [int] int) v : int] : int
+  (+ (run-h (H f v)) (f v)))
+(defn main [] : int
+  (println (b5 inc 1))
+  0)

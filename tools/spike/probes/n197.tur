@@ -1,0 +1,19 @@
+;; expect: leak
+;; warns: TUR-W0726
+(defstruct H [f : (fn [int] int) n : int])
+(defn run-h [h : H] : int ((.f h) (.n h)))
+(defn inc [x : int] : int (+ x 1))
+(def ^mut g-f : (fn [int] int) inc)
+;; stored into a global, called, the global replaced, called again
+(defn b4 [^fat f : (fn [int] int) v : int] : int
+  (set! g-f f)
+  (let [a (f v)]
+    (set! g-f inc)
+    (+ a (f v))))
+(defn main [] : int
+  (let [v (vec-of 1 2 3)
+        g (fn [x : int] : int (+ x (vec-len v)))]
+    (println (b4 g 1))
+    (println (b4 (fn [x : int] : int (- x 1)) 1))
+    (println (g-f 0))
+    0))

@@ -1,6 +1,6 @@
 # Spike: container ownership from per-function summaries
 
-> **Status:** In progress, last measured 2026-12-18 (run 28). Behind
+> **Status:** In progress, last measured 2026-12-18 (run 29). Behind
 > `--enable=owned-sig` (prototype). Not yet a replacement for
 > `--enable=owned-containers`: see "What the numbers say" and "Known holes
 > and limits". Decided 2026-12-17: Turmeric may reject a program and ask for
@@ -488,7 +488,12 @@ Rules added after the first measurement:
   given up, and the base compiler is told not to free it. This is the same
   answer as for a reassigned global (keep, warn), extended on my own
   judgement to a place the decision did not name; making it a refusal again
-  is one line (`share_fn` returning false). Probes `n2`, `n7`, `n12`, `n20`
+  is one line (`share_fn` returning false). Since run 29 a `^fat` function
+  parameter is covered too: it arrives as a box handle with the same
+  header, the mark is written where the function starts (before anything
+  can hand it on), and the function's own free of it is then a no-op.
+  Probes `n181` (refused before) and `n194` to `n199`; `n200` is the plain
+  parameter, still refused. Probes `n2`, `n7`, `n12`, `n20`
   (refused before, by this rule's absence), `n165` to `n176` and `n182` to
   `n187`.
 - **A plain function handed to a parameter the callee takes over travels in
@@ -520,7 +525,7 @@ bash tools/spike/owned-score.sh --enable=owned-containers    # the existing work
 bash tools/spike/owned-score.sh --enable=owned-sig           # this work
 SCORE_OUT=/tmp/out bash tools/spike/owned-score.sh --enable=owned-sig   # keep per-fixture output
 SCORE_FILTER='/owned-match-take$' bash tools/spike/owned-score.sh --enable=owned-sig
-bash tools/spike/owned-probes.sh                             # 225 programs, each clean, leaking or refused as its first line says (and warning or not, where a `;; warns:` line says)
+bash tools/spike/owned-probes.sh                             # 232 programs, each clean, leaking or refused as its first line says (and warning or not, where a `;; warns:` line says)
 bash tools/spike/owned-suite.sh --enable=owned-sig           # the whole suite, flag forced on
 bash tools/spike/owned-suite.sh --enable=owned-sig --asan    # the same, every fixture program built with ASan
 TUR_OSIG_TRACE=1 ./build/tur emit-c --enable=owned-sig FILE.tur >/dev/null   # summaries, unfreed reasons
@@ -592,6 +597,7 @@ Score as rules were added (all on the same 304 programs):
 | a type no shape list names gets a free built from its structure (run 26) | 4,070 | 174 | 27 | 103 | 0 | 0 |
 | a let-bound lambda with two holders is never freed and says so (TUR-W0726); a plain function handed to a parameter the callee takes over travels in a box (hole 21) (run 27) | 4,171 | 174 | 27 | 103 | 0 | 0 |
 | what a spawn captures of a function-typed parameter may be kept, not taken over (run 28) | 4,205 | 174 | 27 | 103 | 0 | 0 |
+| a `^fat` parameter with two holders is never freed and says so (run 29) | 4,233 | 174 | 27 | 103 | 0 | 0 |
 
 The count does not only go up: closing a hole turns CLEAN or LEAK programs
 into refusals (rows 4, 5 and 9). The two UNSOUND left before row 9 were not
@@ -637,6 +643,7 @@ enable `owned-containers` themselves are left out, which leaves 4,831.
 | 26 (a type no shape list names gets a free built from its structure; ASan) | 4,663 | 151 | 7 | 0 | 11 |
 | 27 (a let-bound lambda with two holders is never freed, warned; hole 21; ASan) -- **one new wrong answer, a leak the fixture counts** | 4,681 | 134 | 8 | 0 | 11 |
 | 28 (what a spawn captures of a function-typed parameter may be kept; ASan) | 4,683 | 134 | 7 | 0 | 11 |
+| 29 (a `^fat` parameter with two holders is never freed, warned; ASan) | 4,686 | 131 | 7 | 0 | 11 |
 
 (SNAPSHOT: the program is right and only its `expected.c` differs. Run 5 has
 one more fixture, added with it. Runs 9 to 11's own summaries say 4,569 or 4,568 (run 12's says 4,572, run 13's 4,569, runs 14 and 15's 4,572, run 16's 4,571, runs 17 and 18's 4,572, run 19's 4,619): the
@@ -733,6 +740,21 @@ with no flag on
 ([let-bound-zero-arg-lambda-segfaults-as-fn-arg](../archive/let-bound-zero-arg-lambda-segfaults-as-fn-arg.md),
 fixed in the base compiler). Of 4,835 fixtures; no `PASS` line ran into
 another.
+
+Run 29 moved three fixtures from refused to passing and none the other way
+(`cps-closure-arg-kept-by-callee`, `fat-shim-arg-to-mutual-pair-freed`,
+`closure-struct-partly-owned`; the last leaks, with `TUR-W0726`, which the
+suite does not look at); its WRONG, snapshot, ASan-reporting and timed-out
+lists are run 28's, fixture for fixture. The first run of this rule had
+`closure-struct-partly-owned` as WRONG: its emitted C drew a
+`-Wint-conversion` warning, which the suite treats as an error. A self tail
+call whose frees run before it copies each argument into a temporary first,
+and the copy of a `^fat` parameter (an `int64_t` handle) was typed as a
+function pointer. Nothing reached that before, because the function was
+refused. A parameter nothing there frees is no longer copied (it reads the
+same after the frees); the probes, the owned score and this whole run were
+redone after that change. Its own summary says 4,685 of 4,834 (one `PASS`
+line ran into another; run 28's 4,835 ran the same fixture names).
 
 Run 19's 47 fixtures that went from refused to passing were also built
 with ASan and run one by one, since the suite compares output only: no
@@ -1265,11 +1287,12 @@ Behaviour:
   lambda, a `^heap` or recursive type, a by-value sum inside another sum)
   is tracked and never freed, as before. And a generic function's body
   frees nothing whose type is a type variable.
-- A lambda with two holders is kept only when a `let` binds it. A
-  function-typed parameter used after the function handed it on is still
-  refused (probe `n181`): it arrives as a {code, data} pair or a normalized
-  handle, and nothing marks either yet. So is a struct that holds a lambda
-  and is used after it moved, and a `match` binder.
+- A lambda with two holders is kept only when a `let` binds it or it is
+  a `^fat` parameter (run 29). A plain function-typed parameter used after
+  the function handed it on is still refused (probe `n200`): it arrives as
+  a {code, data} pair whose data word can be a bare code pointer, with no
+  header to mark. So is a struct that holds a lambda and is used after it
+  moved, and a `match` binder.
 - A lambda the caller gives up because a callee may keep it (a spawn, code
   the pass has not read) gives up what it captured: a local container it
   captures is not freed by the pass, and is freed only if the base
@@ -1414,10 +1437,15 @@ function that cannot free the argument it does not return) and
    (Done, run 28: a named lambda handed to a function that spawns it, the
    leak run 27 found, is freed by the base compiler's settled-spawn rule;
    see "The rules".)
-   **Next refusals:** a function-typed parameter used after it
-   was handed on. The two-holders rule (run 27) took 17 ordinary fixtures
-   out of the refused list for let-bound lambdas; the same reason on a
-   parameter still refuses at least eight.
+   **Refusals:** a function-typed parameter used after it was handed
+   on. The two-holders rule took 17 ordinary fixtures out of the refused
+   list for let-bound lambdas (run 27) and three more for `^fat`
+   parameters (run 29). What is left of that reason is not one shape: a
+   plain parameter (a {code, data} pair; marking it needs the caller's
+   help, since its data word can be a bare code pointer), a struct that
+   holds a lambda, a `match` binder, and fixtures refused for a second
+   reason as well (`closure-arg-kept-by-factory-lambda`,
+   `fat-shim-arg-to-performing-callee`, `fn-param-lambda-at-sum-factory-kept`).
 3. "Kept, never freed" as its own fact in a summary, beside "owned".
    Half done (run 25): a function that hands its parameter to code the pass
    has not read says "may be kept", and the caller keeps using the value;

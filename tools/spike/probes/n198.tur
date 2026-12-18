@@ -1,0 +1,17 @@
+;; expect: leak
+;; warns: TUR-W0726
+(defstruct H [f : (fn [int] int) n : int])
+(defn run-h [h : H] : int ((.f h) (.n h)))
+(defn inc [x : int] : int (+ x 1))
+(def ^mut g-f : (fn [int] int) inc)
+;; passed on to a second sharing function, then used
+(defn b7a [^fat f : (fn [int] int) v : int] : int
+  (+ (run-h (H f v)) (f v)))
+(defn b7 [^fat f : (fn [int] int) v : int] : int
+  (+ (b7a f v) (f v)))
+(defn main [] : int
+  (let [s (vec-of 4 5 6)
+        g (fn [x : int] : int (+ x (vec-len s)))]
+    (println (b7 g 1))
+    (println (vec-get s 2))
+    0))
