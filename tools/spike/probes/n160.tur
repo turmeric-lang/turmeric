@@ -1,0 +1,23 @@
+;; expect: clean
+;; A structural sum moved into a struct, read through it, and moved out of it.
+(defstruct Pos [x : int y : int])
+(defstruct Id [v : int])
+(defstruct Game [items : (Vec int) at : Pos score : int])
+(defdata Scene (Play Game (Vec int)) (Idle))
+(defdata Shape (Circle Pos (Vec int)) (Tag Id (Vec int) Pos) (Dot Pos) (Nil))
+(defdata Hold [A] (Has Pos A Id) (Gone))
+(defstruct World [scene : Scene tick : int])
+(defstruct Rs [r : (Result (Vec int) Pos) n : int])
+(defn mk [n : int] : Scene (Play (Game (vec-of n n) (Pos n n) n) (vec-of n)))
+(defn len [s : Scene] : int (match s (Play g v) (+ (vec-len v) (vec-len (. g items))) (Idle) 0))
+(defn eat [^own s : Scene] : int (len s))
+(defn main [] : int
+  (let [s (mk 1)
+        w (World s 1)]
+    (println (len (. w scene))))
+  (let [w (World (mk 2) 1)]
+    (println (eat (. w scene))))
+  (let [w (World (mk 3) 1)
+        t (. w scene)]
+    (println (len t)))
+  0)

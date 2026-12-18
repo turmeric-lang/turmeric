@@ -1,0 +1,31 @@
+;; expect: clean
+;; warns: none
+;; Structs with a structural-sum field: local, global, field store.
+(defstruct Pos [x : int y : int])
+(defstruct Id [v : int])
+(defstruct Game [items : (Vec int) at : Pos score : int])
+(defdata Scene (Play Game (Vec int)) (Idle))
+(defdata Shape (Circle Pos (Vec int)) (Tag Id (Vec int) Pos) (Dot Pos) (Nil))
+(defdata Hold [A] (Has Pos A Id) (Gone))
+(defstruct World [scene : Scene tick : int])
+(defstruct Rs [r : (Result (Vec int) Pos) n : int])
+(def ^mut world : World (World (Idle) 0))
+(def ^mut rs : Rs (Rs (Err (Pos 0 0)) 0))
+(defn wl [w : World] : int (match (. w scene) (Play g v) (+ (vec-len v) (vec-len (. g items))) (Idle) 0))
+(defn main [] : int
+  (let [w (World (Play (Game (vec-of 1 2) (Pos 1 1) 1) (vec-of 3)) 1)]
+    (println (wl w)))
+  (set! world (World (Play (Game (vec-of 1 2) (Pos 1 1) 1) (vec-of 3)) 1))
+  (println (wl world))
+  (set! (.scene world) (Play (Game (vec-of 1 2 3) (Pos 1 1) 1) (vec-of 3 4)))
+  (println (wl world))
+  (set! world (World (Idle) 2))
+  (set! world (World (Play (Game (vec-of 9) (Pos 1 1) 1) (vec-of 3)) 3))
+  (set! rs (Rs (Ok (vec-of 1 2)) 1))
+  (set! rs (Rs (Err (Pos 1 2)) 2))
+  (set! rs (Rs (Ok (vec-of 1 2 3)) 3))
+  (set! (.r rs) (Ok (vec-of 4)))
+  (let [x (Rs (Ok (vec-of 1 2)) 1)]
+    (println (match (. x r) (Ok v) (vec-len v) (Err p) 0)))
+  (println (match (. rs r) (Ok v) (vec-len v) (Err p) 0))
+  0)

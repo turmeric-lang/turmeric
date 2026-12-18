@@ -1,0 +1,20 @@
+;; expect: clean
+;; An ^own parameter of a structural sum is freed by the callee.
+(defstruct Pos [x : int y : int])
+(defstruct Id [v : int])
+(defstruct Game [items : (Vec int) at : Pos score : int])
+(defdata Scene (Play Game (Vec int)) (Idle))
+(defdata Shape (Circle Pos (Vec int)) (Tag Id (Vec int) Pos) (Dot Pos) (Nil))
+(defdata Hold [A] (Has Pos A Id) (Gone))
+(defstruct World [scene : Scene tick : int])
+(defstruct Rs [r : (Result (Vec int) Pos) n : int])
+(defn mk [n : int] : Scene (Play (Game (vec-of n n) (Pos n n) n) (vec-of n)))
+(defn len [s : Scene] : int (match s (Play g v) (+ (vec-len v) (vec-len (. g items))) (Idle) 0))
+(defn eat [^own s : Scene] : int (len s))
+(defn eat2 [^own s : Scene c : int] : int (if (> c 0) (len s) 0))
+(defn main [] : int
+  (println (eat (mk 1)))
+  (let [s (mk 2)] (println (eat s)))
+  (println (eat2 (mk 3) 0))
+  (println (eat2 (mk 3) 1))
+  0)

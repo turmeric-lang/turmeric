@@ -1,0 +1,25 @@
+;; expect: clean
+;; Branches that build a sum from locals on one path and drop them on the other.
+(defstruct Pos [x : int y : int])
+(defstruct Id [v : int])
+(defstruct Game [items : (Vec int) at : Pos score : int])
+(defdata Scene (Play Game (Vec int)) (Idle))
+(defdata Shape (Circle Pos (Vec int)) (Tag Id (Vec int) Pos) (Dot Pos) (Nil))
+(defdata Hold [A] (Has Pos A Id) (Gone))
+(defstruct World [scene : Scene tick : int])
+(defstruct Rs [r : (Result (Vec int) Pos) n : int])
+(defn mk [n : int] : Scene (Play (Game (vec-of n n) (Pos n n) n) (vec-of n)))
+(defn len [s : Scene] : int (match s (Play g v) (+ (vec-len v) (vec-len (. g items))) (Idle) 0))
+(defn build [n : int] : (Result (Vec int) Pos)
+  (let [v (vec-of n)]
+    (if (> n 2) (Ok v) (Err (Pos n n)))))
+(defn both [n : int] : Scene
+  (let [g (Game (vec-of n) (Pos n n) n)
+        v (vec-of n n)]
+    (if (> n 2) (Play g v) (Idle))))
+(defn main [] : int
+  (println (match (build 1) (Ok v) (vec-len v) (Err p) (. p x)))
+  (println (match (build 3) (Ok v) (vec-len v) (Err p) (. p x)))
+  (println (len (both 1)))
+  (println (len (both 3)))
+  0)

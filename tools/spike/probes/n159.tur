@@ -1,0 +1,24 @@
+;; expect: clean
+;; warns: none
+;; A getter of a global structural sum, and a generic identity over one.
+(defstruct Pos [x : int y : int])
+(defstruct Id [v : int])
+(defstruct Game [items : (Vec int) at : Pos score : int])
+(defdata Scene (Play Game (Vec int)) (Idle))
+(defdata Shape (Circle Pos (Vec int)) (Tag Id (Vec int) Pos) (Dot Pos) (Nil))
+(defdata Hold [A] (Has Pos A Id) (Gone))
+(defstruct World [scene : Scene tick : int])
+(defstruct Rs [r : (Result (Vec int) Pos) n : int])
+(defn mk [n : int] : Scene (Play (Game (vec-of n n) (Pos n n) n) (vec-of n)))
+(defn len [s : Scene] : int (match s (Play g v) (+ (vec-len v) (vec-len (. g items))) (Idle) 0))
+(def ^mut scene : Scene (Idle))
+(defn cur [] : Scene scene)
+(defn idf [A] [x : A] : A x)
+(defn main [] : int
+  (set! scene (mk 4))
+  (println (len (cur)))
+  (println (len (idf (mk 1))))
+  (let [s (idf (mk 2))] (println (len s)))
+  (set! scene (idf (mk 5)))
+  (println (len (cur)))
+  0)

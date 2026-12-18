@@ -33416,6 +33416,8 @@ void elab_owned_named_loop(Elab *e, Expr *letrec) {
  * nothing; 1 an optional container; 2 a sum of containers; 3 a container; 4
  * anything else a local of the field's type would free (a struct in the
  * struct, a sum with a free of its own) -- by a local of that type. */
+static int osig_sclass(const Type *t, int depth);
+static bool osig_field_node_type(const CtorField *f, Type *out);
 static int osig_plain_class(const Type *t);
 static int osig_field_kind(const AdtDef *sd, uint32_t fi, int depth) {
     OvKind k;
@@ -33425,6 +33427,11 @@ static int osig_field_kind(const AdtDef *sd, uint32_t fi, int depth) {
     if (ov_slocal_csum_field(sd, fi, &cst)) return 2;
     if (ov_struct_field_container(sd, fi, &k) && k != OC_NONE) return 3;
     const Type *ft = sd->ctors[0]->fields[fi].full_type;
+    Type nt;
+    /* (a sum stored as its node's word: a part whose free is built from its
+     * type, osig_sclass) */
+    if (!ft && sd->ctors[0]->fields[fi].name && osig_field_node_type(&sd->ctors[0]->fields[fi], &nt))
+        return osig_sclass(&nt, 0) == 1 ? 4 : 0;
     if (!ft || !sd->ctors[0]->fields[fi].name || depth > 6) return 0;
     /* (a function value: a lambda's captured data, freed through its header) */
     if (ft->kind == TY_FN && !ft->as.fn.cfnptr) return 5;
@@ -33434,7 +33441,9 @@ static int osig_field_kind(const AdtDef *sd, uint32_t fi, int depth) {
             if (osig_field_kind(nd, fj, depth + 1)) return 4;
         return 0;
     }
-    return osig_plain_class(ft) == 2 ? 4 : 0;
+    if (osig_plain_class(ft) == 2) return 4;
+    /* (a part whose free is built from its type: osig_sclass) */
+    return osig_sclass(ft, 0) == 1 ? 4 : 0;
 }
 static const AdtDef *osig_struct_def(const Type *t) {
     const AdtDef *sd = ov_byval_struct(t);
@@ -33442,6 +33451,256 @@ static const AdtDef *osig_struct_def(const Type *t) {
     for (uint32_t fi = 0; fi < sd->ctors[0]->n_fields; fi++)
         if (osig_field_kind(sd, fi, 0)) return sd;
     return NULL;
+}
+
+/* ------------------------------------------------------------------------
+ * owned-signatures-spike-plan, "a drop built from a type's structure".
+ *
+ * The frees above are one per SHAPE (ov_csum_local_type, ov_optc_inner,
+ * ov_dsum_def, a struct's field kinds): a type gets one only where a list
+ * names it.  The two functions below answer by recursion over the type
+ * instead -- a sum is its constructors, a struct is its fields, and the
+ * leaves are the containers -- so a composition of freeable parts is
+ * freeable, whatever its shape.  They are asked only for a type none of
+ * the lists names (osig_drop_class), so no free built before changes.
+ *
+ * What stops the recursion (osig_sclass -1, "no free is built"): a lambda
+ * (a global's is kept by rule; a local's is the base compiler's), a type
+ * variable, a counted handle, a `^heap` or recursive type, a sum held in
+ * another sum's constructor, and any layout the emitter's probes do not
+ * read (a struct kept behind a word, an unnamed field).
+ * ------------------------------------------------------------------------ */
+static bool g_osig_sfree_field = false;   /* the value freed is a struct's field, not a local */
+
+/* A field written as a non-generic sum is stored as the sum's node -- one
+ * word, the field's own type dropped and the sum's def kept in erased_adt.
+ * The type the program wrote, in *out. */
+static bool osig_field_node_type(const CtorField *f, Type *out) {
+    if (f->full_type || f->drop_inner_def || !f->erased_adt || f->kind != TY_INT) return false;
+    const AdtDef *d = f->erased_adt;
+    if (d->n_type_params != 0 || d->is_heap || d->is_opaque || d->n_ctors < 2 ||
+        adt_is_byvalue_product(d))
+        return false;
+    *out = type_adt((AdtDef *)d);
+    return true;
+}
+
+/* The sum `t` is, by its layout: a non-generic defdata (a node, or by value),
+ * a Result, an Option of a by-value struct (a pointer box), or a generic
+ * defdata's by-value monomorph. */
+static const AdtDef *osig_shead(const Type *t, Type *args, uint8_t *n) {
+    *n = 0;
+    if (!t) return NULL;
+    if (t->kind == TY_ADT) {
+        const AdtDef *def = t->as.adt_.def;
+        return (def && def->n_type_params == 0) ? def : NULL;
+    }
+    AdtDef *def = NULL;
+    if (!type_extract_adt_app(t, &def, args, n) || !def || !def->name || *n == 0 ||
+        *n != def->n_type_params)
+        return NULL;
+    if (strcmp(def->name, "Result") == 0) return def;
+    if (strcmp(def->name, "Option") == 0)
+        return (*n == 1 && ov_byval_struct(&args[0])) ? def : NULL;
+    return adt_app_is_byvalue_product(*t) ? def : NULL;
+}
+static bool osig_shead_ok(const AdtDef *def) {
+    /* (the library's Result and Option are `^copy` for their plain uses; one
+     * that holds a container is tracked like any owner, as the lists above
+     * have it.  A program's own `^copy` type says its copies share.) */
+    bool lib = def && def->name && def->from_stdlib &&
+               (strcmp(def->name, "Result") == 0 || strcmp(def->name, "Option") == 0);
+    return def && def->ctors && !def->is_heap && !def->is_opaque && !def->is_self_recursive &&
+           !def->has_result_types && !def->is_refined && (lib || !def->is_copy);
+}
+/* Field `fi` of `c`, the sum's type arguments put in (free_struct_app_type). */
+static bool osig_sfield_type(const AdtDef *def, const Type *args, uint8_t n, const CtorDef *c,
+                             uint32_t fi, Type *out) {
+    const CtorField *f = &c->fields[fi];
+    if (osig_field_node_type(f, out)) return true;
+    if (f->drop_inner_def || !f->full_type) return false;
+    *out = n ? substitute_adt_app_type_owned(f->full_type, def, args)
+             : clone_struct_app_type(*f->full_type);
+    return true;
+}
+/* A by-value struct a constructor of the sum `t` holds is behind a word: a
+ * node boxes every struct, an Option or a Result its payload, and a generic
+ * monomorph one wider than a word. */
+static bool osig_sfield_boxed(const Type *t, const AdtDef *def, const Type *ft) {
+    if (!ov_byval_struct(ft)) return false;
+    if (ov_csum_is_node(t) || adt_field_is_ros_pointer_box(def, ft)) return true;
+    if (t->kind == TY_ADT) return false;
+    return adt_field_is_wide_box(def, ft);
+}
+
+/* 0: a value of `t` owns nothing this pass frees.  1: it owns memory, and
+ * osig_sfree builds the free.  -1: it owns, or may own, memory no free is
+ * built for. */
+static int osig_sclass(const Type *t, int depth) {
+    if (!t || depth > 6) return -1;
+    if (ov_scalar_kind(t->kind)) return 0;
+    if (t->kind == TY_FN) return t->as.fn.cfnptr ? 0 : -1;
+    if (t->kind == TY_TYVAR) return -1;
+    if (ov_owns_nothing(*t, 0)) return 0;
+    OvKind k = OC_NONE;
+    bool cl = false;
+    Type in;
+    if (ov_is_container(t)) return (ov_drop_eligible(t, &k, &cl) && k != OC_NONE && !cl) ? 1 : -1;
+    if (ov_optc_inner(t, &in))
+        return (ov_drop_eligible(&in, &k, &cl) && k != OC_NONE && !cl) ? 1 : -1;
+    const AdtDef *sd = ov_byval_struct(t);
+    if (sd) {
+        if (sd->needs_drop_glue || sd->is_copy || sd->is_self_recursive) return -1;
+        bool any = false;
+        const CtorDef *c = sd->ctors[0];
+        for (uint32_t fi = 0; fi < c->n_fields; fi++) {
+            const CtorField *f = &c->fields[fi];
+            Type nt;
+            const Type *ft = osig_field_node_type(f, &nt) ? &nt : f->full_type;
+            if (f->drop_inner_def || (f->erased_adt && !ft)) return -1;
+            if (!ft) {
+                if (ov_scalar_kind(f->kind)) continue;
+                return -1;
+            }
+            int fc = osig_sclass(ft, depth + 1);
+            if (fc < 0 || (fc > 0 && !f->name)) return -1;
+            any |= fc > 0;
+        }
+        return any ? 1 : 0;
+    }
+    Type args[16];
+    uint8_t n = 0;
+    const AdtDef *def = osig_shead(t, args, &n);
+    if (def && osig_shead_ok(def)) {
+        bool any = false;
+        for (uint32_t ci = 0; ci < def->n_ctors; ci++) {
+            const CtorDef *c = def->ctors[ci];
+            if (!c) return -1;
+            for (uint32_t fi = 0; fi < c->n_fields; fi++) {
+                const CtorField *f = &c->fields[fi];
+                Type ft;
+                if (f->drop_inner_def) return -1;
+                bool node = osig_field_node_type(f, &ft);
+                if (!f->full_type && !node) {
+                    if (!f->erased_adt && ov_scalar_kind(f->kind)) continue;
+                    return -1;
+                }
+                if (!osig_sfield_type(def, args, n, c, fi, &ft)) return -1;
+                int fc;
+                if (ov_scalar_kind(ft.kind)) fc = 0;
+                /* (a sum stored as its node's word is a part like any other) */
+                else if (node || ov_is_container(&ft) || ov_optc_inner(&ft, &in) ||
+                         ov_byval_struct(&ft))
+                    fc = osig_sclass(&ft, depth + 1);
+                /* (a by-value sum in a sum, a handle, a lambda: how the
+                 * constructor holds it is not read here) */
+                else fc = ov_owns_nothing(ft, 0) ? 0 : -1;
+                free_struct_app_type(ft);
+                if (fc < 0) return -1;
+                any |= fc > 0;
+            }
+        }
+        return any ? 1 : 0;
+    }
+    /* (an opaque handle owns nothing this pass frees: it is a plain word) */
+    if (t->kind == TY_ADT && t->as.adt_.def && t->as.adt_.def->is_opaque) return 0;
+    return -1;
+}
+
+static Form *osig_sym(Elab *e, const char *nm, Span sp) {
+    return form_sym(e->arena, sp, intern_cstr(e->st, nm));
+}
+static const char *osig_fresh(Elab *e, const char *pre) {
+    char *nm = (char *)arena_alloc(e->arena, 32);
+    snprintf(nm, 32, "__osig_%s%u", pre, (unsigned)elab_fresh_id(e));
+    return nm;
+}
+/* The free of the value the variable `nm` (of type `t`, osig_sclass 1)
+ * holds, as a form.  `top`: the variable is the program's own local, whose
+ * Option or Result payload box the base compiler frees at the end of its
+ * scope -- anywhere else (a field, a constructor's payload, a value a
+ * `set!` replaces) this frees the box. */
+static Form *osig_sfree(Elab *e, const Type *t, const char *nm, bool top, Span sp) {
+    Arena *a = e->arena;
+    OvKind k = OC_NONE;
+    bool cl = false;
+    Type in;
+    if (ov_is_container(t)) {
+        (void)ov_drop_eligible(t, &k, &cl);
+        return ov_drop_form(e, ov_sym_target, nm, k, false, ov_elem_desc(t), ov_mm_boxed_vals(t), sp);
+    }
+    if (ov_optc_inner(t, &in)) return ov_optc_free_named(e, t, nm, sp);
+    const AdtDef *sd = ov_byval_struct(t);
+    if (sd) {
+        /* (do (let [F (. nm f)] FREE(F)) ... 0) */
+        const CtorDef *c = sd->ctors[0];
+        Form **body = (Form **)arena_alloc(a, (c->n_fields + 2) * sizeof(Form *));
+        uint32_t nb = 0;
+        body[nb++] = osig_sym(e, "do", sp);
+        for (uint32_t fi = 0; fi < c->n_fields; fi++) {
+            const CtorField *f = &c->fields[fi];
+            Type nt;
+            const Type *fty = osig_field_node_type(f, &nt) ? &nt : f->full_type;
+            if (!fty || !f->name || osig_sclass(fty, 1) != 1) continue;
+            const char *fn = osig_fresh(e, "sf");
+            Form *rd_i[3] = { osig_sym(e, ".", sp), osig_sym(e, nm, sp), osig_sym(e, f->name, sp) };
+            Form *b_i[2] = { osig_sym(e, fn, sp), form_list(a, sp, rd_i, 3) };
+            Form *let_i[3] = { osig_sym(e, "let", sp), form_vec(a, sp, b_i, 2),
+                               osig_sfree(e, fty, fn, false, sp) };
+            body[nb++] = form_list(a, sp, let_i, 3);
+        }
+        body[nb++] = form_int(a, sp, 0);
+        return form_list(a, sp, body, nb);
+    }
+    Type args[16];
+    uint8_t n = 0;
+    const AdtDef *def = osig_shead(t, args, &n);
+    if (!def) return form_int(a, sp, 0);
+    /* (do (match nm (C b0 _ b2) (do FREE(b0) FREE(b2) BOX... 0) ...)
+     *     (tur-owned-node-release nm) 0) */
+    uint32_t nm_items = 2 + 2 * def->n_ctors;
+    Form **m_i = (Form **)arena_alloc(a, nm_items * sizeof(Form *));
+    m_i[0] = osig_sym(e, "match", sp);
+    m_i[1] = osig_sym(e, nm, sp);
+    for (uint32_t ci = 0; ci < def->n_ctors; ci++) {
+        const CtorDef *c = def->ctors[ci];
+        Form **pat = (Form **)arena_alloc(a, (c->n_fields + 1) * sizeof(Form *));
+        Form **body = (Form **)arena_alloc(a, (2 * c->n_fields + 2) * sizeof(Form *));
+        uint32_t nb = 0;
+        body[nb++] = osig_sym(e, "do", sp);
+        pat[0] = osig_sym(e, c->name, sp);
+        for (uint32_t fi = 0; fi < c->n_fields; fi++) {
+            Type ft;
+            pat[fi + 1] = osig_sym(e, "_", sp);
+            if (!osig_sfield_type(def, args, n, c, fi, &ft)) continue;
+            if (!ov_scalar_kind(ft.kind) && osig_sclass(&ft, 1) == 1) {
+                const char *bn = osig_fresh(e, "sb");
+                pat[fi + 1] = osig_sym(e, bn, sp);
+                body[nb++] = osig_sfree(e, &ft, bn, false, sp);
+            }
+            if (osig_sfield_boxed(t, def, &ft) &&
+                !(top && !g_osig_box_release && adt_field_is_ros_pointer_box(def, &ft))) {
+                /* the struct's box: its word, read out of `nm` (a binder is
+                 * a copy of the struct, not the box) */
+                Form *ref_i[2] = { osig_sym(e, "&", sp), osig_sym(e, nm, sp) };
+                Form *w_i[4] = { osig_sym(e, "tur-owned-sum-field-word", sp),
+                                 form_list(a, sp, ref_i, 2), form_int(a, sp, (int64_t)ci),
+                                 form_int(a, sp, (int64_t)fi) };
+                Form *rel_i[2] = { osig_sym(e, "tur-owned-box-release", sp),
+                                   form_list(a, sp, w_i, 4) };
+                body[nb++] = form_list(a, sp, rel_i, 2);
+            }
+            free_struct_app_type(ft);
+        }
+        body[nb++] = form_int(a, sp, 0);
+        m_i[2 + 2 * ci] = form_list(a, sp, pat, c->n_fields + 1);
+        m_i[3 + 2 * ci] = form_list(a, sp, body, nb);
+    }
+    if (!ov_csum_is_node(t)) return form_list(a, sp, m_i, nm_items);
+    Form *rel_i[2] = { osig_sym(e, "tur-owned-node-release", sp), osig_sym(e, nm, sp) };
+    Form *do_i[4] = { osig_sym(e, "do", sp), form_list(a, sp, m_i, nm_items),
+                      form_list(a, sp, rel_i, 2), form_int(a, sp, 0) };
+    return form_list(a, sp, do_i, 4);
 }
 
 /* (the representation tests' flag is the caller's to have set) */
@@ -33464,6 +33723,8 @@ static int osig_drop_class(Elab *e, const Type *t, OvKind *kind) {
     else if (osig_plain_class(t) == 2) cls = 2;
     else if (ov_drop_eligible(t, kind, &closures) && *kind != OC_NONE) cls = closures ? 4 : 1;
     else if (osig_struct_def(t)) cls = 3;
+    /* (none of the lists names it: by its structure) */
+    else if (osig_sclass(t, 0) == 1) cls = 5;
     g_ov_open_elab = so;
     g_opt_owned_containers = sflag;
     return cls;
@@ -33515,7 +33776,7 @@ bool osig_type_boxed_sum(Elab *e, const Type *t) {
 bool osig_type_droppable(Elab *e, const Type *t) {
     OvKind k;
     int c = osig_drop_class(e, t, &k);
-    return c == 1 || c == 2 || c == 3 || c == 4;
+    return c == 1 || c == 2 || c == 3 || c == 4 || c == 5;
 }
 
 /* The fields of the by-value struct `t` that own memory, as a mask of field
@@ -33702,6 +33963,11 @@ Expr *osig_build_drop_fields(Elab *e, Binding *v, uint32_t mask, Span span) {
                          ov_mm_boxed_vals(&v->type), span);
     } else if (cls == 2) {
         r = ov_drop_call(e, v, NULL, OC_NONE, false, 0, false, span);
+    } else if (cls == 5) {
+        bool sb = g_ov_building_drop;
+        g_ov_building_drop = true;
+        r = elab_form(e, osig_sfree(e, &v->type, v->name->name, !g_osig_sfree_field, span));
+        g_ov_building_drop = sb;
     } else if (cls == 3) {
         const AdtDef *sd = ov_byval_struct(&v->type);
         Expr *calls[64];
@@ -33736,10 +34002,16 @@ Expr *osig_build_drop_fields(Elab *e, Binding *v, uint32_t mask, Span span) {
                  * into a local of the field's type, which is freed as one */
                 const CtorField *f = &sd->ctors[0]->fields[fi];
                 char nm[48];
+                Type nt;
                 snprintf(nm, sizeof nm, "__osig_f%u", (unsigned)elab_fresh_id(e));
-                Binding *t2 = binding_new(e, intern_cstr(e->st, nm), *f->full_type, false, false, span);
+                Binding *t2 = binding_new(e, intern_cstr(e->st, nm),
+                                          osig_field_node_type(f, &nt) ? nt : *f->full_type, false,
+                                          false, span);
                 scope_add(e->scope, t2);
+                bool sff = g_osig_sfree_field;
+                g_osig_sfree_field = true;
                 Expr *inner = osig_build_drop_fields(e, t2, ~0u, span);
+                g_osig_sfree_field = sff;
                 g_opt_owned_containers = true;
                 g_ov_open_elab = e;
                 bool sb = g_ov_building_drop;

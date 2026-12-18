@@ -1,0 +1,18 @@
+;; expect: refused
+;; A callee reassigns the global sum while a binder of it is live.
+(defstruct Pos [x : int y : int])
+(defstruct Id [v : int])
+(defstruct Game [items : (Vec int) at : Pos score : int])
+(defdata Scene (Play Game (Vec int)) (Idle))
+(defdata Shape (Circle Pos (Vec int)) (Tag Id (Vec int) Pos) (Dot Pos) (Nil))
+(defdata Hold [A] (Has Pos A Id) (Gone))
+(defstruct World [scene : Scene tick : int])
+(defstruct Rs [r : (Result (Vec int) Pos) n : int])
+(def ^mut scene : Scene (Idle))
+(defn reset! [] : int (do (set! scene (Idle)) 0))
+(defn main [] : int
+  (set! scene (Play (Game (vec-of 1 2 3) (Pos 4 5) 10) (vec-of 7 8)))
+  (println (match scene
+             (Play g v) (do (reset!) (+ (vec-len v) (vec-len (. g items))))
+             (Idle) 0))
+  0)

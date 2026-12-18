@@ -1,0 +1,14 @@
+;; expect: leak
+;; A container whose ELEMENTS are a sum only the structural free covers
+;; has no element free: the vector frees its own buffer and each element's
+;; node is lost with what it holds. A known gap, not a rule (plan: "What is
+;; next", item 2).
+(defstruct Pos [x : int y : int])
+(defstruct Game [items : (Vec int) at : Pos score : int])
+(defdata Scene (Play Game (Vec int)) (Idle))
+(defn main [] : int
+  (let [xs (vec-new)]
+    (vec-push! xs (Play (Game (vec-of 1 2) (Pos 1 1) 1) (vec-of 3)))
+    (vec-push! xs (Idle))
+    (println (vec-len xs)))
+  0)

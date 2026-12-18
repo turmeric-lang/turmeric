@@ -1,0 +1,22 @@
+;; expect: clean
+;; Structural sums bound inside a loop body are freed every turn.
+(defstruct Pos [x : int y : int])
+(defstruct Id [v : int])
+(defstruct Game [items : (Vec int) at : Pos score : int])
+(defdata Scene (Play Game (Vec int)) (Idle))
+(defdata Shape (Circle Pos (Vec int)) (Tag Id (Vec int) Pos) (Dot Pos) (Nil))
+(defdata Hold [A] (Has Pos A Id) (Gone))
+(defstruct World [scene : Scene tick : int])
+(defstruct Rs [r : (Result (Vec int) Pos) n : int])
+(defn mk [n : int] : Scene (Play (Game (vec-of n n) (Pos n n) n) (vec-of n)))
+(defn len [s : Scene] : int (match s (Play g v) (+ (vec-len v) (vec-len (. g items))) (Idle) 0))
+(defn main [] : int
+  (let [^mut i 0 ^mut t 0]
+    (while (< i 5)
+      (let [s (mk i)
+            c (Circle (Pos i i) (vec-of i))
+            h (:: (Has (Pos 1 2) (vec-of i) (Id 3)) (Hold (Vec int)))]
+        (set! t (+ t (len s))))
+      (set! i (+ i 1)))
+    (println t))
+  0)

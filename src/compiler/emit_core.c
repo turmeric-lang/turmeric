@@ -686,7 +686,13 @@ bool expr_contains_return_or_throw(const Expr *e) {
             }
             return false;
         case EX_LET:
-            /* Check body for return/throw */
+            /* A binding's value can leave too, `(let [x (if c (return 1) 2)]
+             * ...)`.  Only the body was read, so a `let` around such a one was
+             * emitted as if nothing in it could leave, and its `return` jumped
+             * past the frees of every enclosing scope
+             * (docs/archive/return-in-let-init-skips-scope-frees.md). */
+            for (uint32_t i = 0; i < e->as.let_.n; i++)
+                if (expr_contains_return_or_throw(e->as.let_.bindings[i].init)) return true;
             return expr_contains_return_or_throw(e->as.let_.body);
         case EX_IF:
             /* Check both branches */

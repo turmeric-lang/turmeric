@@ -1,6 +1,6 @@
 # Spike: container ownership from per-function summaries
 
-> **Status:** In progress, last measured 2026-12-18 (run 25). Behind
+> **Status:** In progress, last measured 2026-12-18 (run 26). Behind
 > `--enable=owned-sig` (prototype). Not yet a replacement for
 > `--enable=owned-containers`: see "What the numbers say" and "Known holes
 > and limits". Decided 2026-12-17: Turmeric may reject a program and ask for
@@ -446,6 +446,30 @@ Rules added after the first measurement:
   of some struct locals itself, at the end of their scope; it decides which
   after this pass has run, so the pass takes the structs it frees back out
   of that decision (`elab_ownsig_finish`).
+- **A type no shape list names gets a free built from its structure.** The
+  frees above are borrowed from the existing implementation, which builds
+  one per shape it knows: a container, an optional container, a struct of
+  those, a sum of those. A type put together another way was tracked and
+  never freed: a sum that boxes a struct of containers beside a container
+  (`(defdata Scene (Play Game (Vec int)) (Idle))`), a `Result` with a
+  container on one side and a struct on the other, a generic holder
+  (`(Hold Game)`), a struct with one of those as a field. For such a type
+  the free is now written by walking the type: a container is freed as a
+  container; a struct, field by field; a sum, by a `match` with one arm
+  per constructor that frees each payload and then releases whatever box
+  that payload sat in (a node boxes every struct it holds; an `Option` or
+  `Result` boxes a struct payload; a generic sum boxes a struct wider than
+  a word), and then the node itself. It is used only where no shape list
+  claims the type, so no free that was built before changes. It stops, and
+  the type stays unfreed as before, at: a lambda, a type variable, a
+  counted handle, a `^heap` or recursive type, a user `^copy` type, a
+  by-value sum held inside another sum's constructor, and anything nested
+  deeper than six levels. A payload taken out of such a sum by a `match`
+  is a view (refused if it escapes; probes `n145`, `n146`, `n154`), so
+  these values move only whole. Probes `n144` to `n163`. The generator is
+  `osig_sclass` / `osig_sfree` in `elab_owned.c`'s export block (about 270
+  lines); it writes Turmeric forms, not C, so the emitter's own frees see
+  the same program they always did.
 - The base compiler's own "free this fresh box after its reader" mark comes
   off any value this pass takes over (two owners otherwise).
 
@@ -458,7 +482,7 @@ bash tools/spike/owned-score.sh --enable=owned-containers    # the existing work
 bash tools/spike/owned-score.sh --enable=owned-sig           # this work
 SCORE_OUT=/tmp/out bash tools/spike/owned-score.sh --enable=owned-sig   # keep per-fixture output
 SCORE_FILTER='/owned-match-take$' bash tools/spike/owned-score.sh --enable=owned-sig
-bash tools/spike/owned-probes.sh                             # 175 programs, each clean, leaking or refused as its first line says (and warning or not, where a `;; warns:` line says)
+bash tools/spike/owned-probes.sh                             # 196 programs, each clean, leaking or refused as its first line says (and warning or not, where a `;; warns:` line says)
 bash tools/spike/owned-suite.sh --enable=owned-sig           # the whole suite, flag forced on
 bash tools/spike/owned-suite.sh --enable=owned-sig --asan    # the same, every fixture program built with ASan
 TUR_OSIG_TRACE=1 ./build/tur emit-c --enable=owned-sig FILE.tur >/dev/null   # summaries, unfreed reasons
@@ -477,11 +501,12 @@ emitted C that does not compile.
 | none | 1 | 294 | 0 | 7 | 2 |
 | `--enable=owned-containers` | 274 | 30 | 0 | 0 | 0 |
 | `--enable=owned-sig`, first measurement | 105 | 89 | 110 | 0 | 0 |
-| `--enable=owned-sig`, now | 173 | 28 | 103 | 0 | 0 |
+| `--enable=owned-sig`, now | 174 | 27 | 103 | 0 | 0 |
 
-`elab_ownsig.c` is 4,070 lines (2,083 at the first measurement).
+`elab_ownsig.c` is 4,070 lines (2,083 at the first measurement); the last
+row's rule is about 270 lines in `elab_owned.c`'s export block instead.
 The default suite (`bash tests/run.sh`, flag off) was run on the tree of the
-last row below and passed, 5136 of 5136.
+last row below and passed, 5137 of 5137.
 
 Score as rules were added (all on the same 304 programs):
 
@@ -526,6 +551,7 @@ Score as rules were added (all on the same 304 programs):
 | ... the last of those only for a callee the pass can vouch for | 3,741 | 173 | 27 | 104 | 0 | 0 |
 | what was handed on is not freed, whole or in part (hole 20: seven use-after-frees no fixture reaches) | 4,005 | 173 | 27 | 104 | 0 | 0 |
 | a parameter handed to unread code does not have to be owned (ordinary programs: see run 25) | 4,070 | 173 | 28 | 103 | 0 | 0 |
+| a type no shape list names gets a free built from its structure (run 26) | 4,070 | 174 | 27 | 103 | 0 | 0 |
 
 The count does not only go up: closing a hole turns CLEAN or LEAK programs
 into refusals (rows 4, 5 and 9). The two UNSOUND left before row 9 were not
@@ -568,6 +594,7 @@ enable `owned-containers` themselves are left out, which leaves 4,831.
 | 23 (... only from a callee the pass vouches for; ASan) | 4,644 | 170 | 7 | 0 | 11 |
 | 24 (what was handed on is not freed, whole or in part; ASan) | 4,644 | 170 | 7 | 0 | 11 |
 | 25 (a parameter handed to unread code does not have to be owned; ASan) | 4,663 | 151 | 7 | 0 | 11 |
+| 26 (a type no shape list names gets a free built from its structure; ASan) | 4,663 | 151 | 7 | 0 | 11 |
 
 (SNAPSHOT: the program is right and only its `expected.c` differs. Run 5 has
 one more fixture, added with it. Runs 9 to 11's own summaries say 4,569 or 4,568 (run 12's says 4,572, run 13's 4,569, runs 14 and 15's 4,572, run 16's 4,571, runs 17 and 18's 4,572, run 19's 4,619): the
@@ -628,6 +655,14 @@ suite does not look). One owned fixture, `owned-vec-generic-copy-scalars`,
 went from refused to accepted and leaks the vector it hands to an
 unchecked generic function. Its own summary says 4,661 (two `PASS` lines
 ran into others).
+
+Run 26 has run 25's lists of refused, WRONG and snapshot fixtures, fixture
+for fixture: the free built from a type's structure moved no ordinary
+program either way. Its own summary says 4,662 (one `PASS` line ran into
+another). The fixture added with this change
+(`return-in-let-init-frees-scope-boxes`, for the base-compiler leak found
+on the way) was written while the run was going and is not in it; it was
+run by hand, flag on and off, under ASan with leak detection.
 
 Run 19's 47 fixtures that went from refused to passing were also built
 with ASan and run one by one, since the suite compares output only: no
@@ -1123,6 +1158,14 @@ Behaviour:
   one, and a struct that is an element of a container (the container frees
   the element's box, not the lambda in it). A by-value struct local or
   parameter, a vector and a mutable map of lambdas are freed.
+- The free built from a type's structure does not reach four places. A
+  container whose *elements* are such a type (`(Vec Scene)`) has no
+  element free: the container's buffer is freed and each element is lost
+  (probe `n164`, marked `leak`). A `^thread-local` global of such a type
+  is not freed when its thread ends. A type it stops at (one that holds a
+  lambda, a `^heap` or recursive type, a by-value sum inside another sum)
+  is tracked and never freed, as before. And a generic function's body
+  frees nothing whose type is a type variable.
 - A lambda only lends what it captures when a `let` binds the lambda
   itself to a name. One that reaches its name through a branch, a call or
   a struct pins what it captures (never freed), as does any lambda that
@@ -1224,7 +1267,11 @@ function that cannot free the argument it does not return) and
    newtypes, by recursion), replacing the shape-by-shape glue borrowed from
    the existing implementation. It frees structs and sums that hold lambdas,
    ends untracked wrapper types, and is what would let this pass stand
-   without `elab_owned.c`. Investigated 2026-12-18, not built:
+   without `elab_owned.c`. **Partly built (run 26):** the slice for
+   compositions that hold only containers, used only where no borrowed
+   shape claims the type. Not built: lambdas inside, `^heap` and recursive
+   types, the element free for a container of such values, thread exit,
+   and replacing the borrowed shapes themselves. Investigated 2026-12-18:
    [owned-sig-structural-drop-investigation](owned-sig-structural-drop-investigation.md).
    In short: the pass reaches about 2,000 of `elab_owned.c`'s 33,800 lines,
    nearly all of it "what does a value of this type own"; four separate
@@ -1239,6 +1286,20 @@ function that cannot free the argument it does not return) and
    that hold only containers (`(defdata Mode (Running Game) (Menu int))`,
    `(defdata Scene (Play Game (Vec int)) (Idle))`): one leaking fixture
    whole, and the container-only globals of ten more.
+   **What building that slice measured:** `owned-global-cstruct-sums` went
+   from LEAK to CLEAN (174 / 27 / 103), and three fixtures that still leak
+   for the lambda rule leak less: `owned-global-struct-sums` 12,896 bytes
+   to 1,288, `owned-global-thread-local-cstruct-sums` 3,120 to 1,584,
+   `owned-global-thread-local-struct-sums` 3,760 to 880. Writing probes for
+   it found two leaks in the base compiler, with no flag on. One is fixed
+   in the same change: a `return` written in a `let` binding's value
+   skipped every enclosing scope's frees
+   ([return-in-let-init-skips-scope-frees](../archive/return-in-let-init-skips-scope-frees.md);
+   the pass's own rewrite binds a body's value with a `let`, so this was
+   every early return out of a function it rewrote). One is reported and
+   open: a let-bound sum's payload box is never freed in a function that
+   performs
+   ([cps-let-bound-sum-payload-box-never-freed](../reported/cps-let-bound-sum-payload-box-never-freed.md)).
 3. "Kept, never freed" as its own fact in a summary, beside "owned".
    Half done (run 25): a function that hands its parameter to code the pass
    has not read says "may be kept", and the caller keeps using the value;

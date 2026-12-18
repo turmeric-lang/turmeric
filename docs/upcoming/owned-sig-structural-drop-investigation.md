@@ -1,7 +1,7 @@
 # owned-sig: a drop built from a type's structure -- investigation
 
-> Status: investigation only (2026-12-18). Nothing here is built. It is item 2
-> of "What is next" in
+> Status: investigation (2026-12-18); slice 2 has since been built, see "What
+> was built" at the end. It is item 2 of "What is next" in
 > [owned-signatures-spike-plan](owned-signatures-spike-plan.md), looked at
 > before deciding whether to build it.
 
@@ -454,6 +454,44 @@ of `osig_type_owns` and the ~1,600 borrowed lines can start to go.
 - What frees the `^heap` nodes of stdlib's own types other than the four
   containers; whether any user `^heap` type is shared by design.
 
+
+## What was built (2026-12-18, after the investigation)
+
+Slice 2, compositions that hold only containers. It differs from the sketch
+in section 4 in three ways.
+
+- **It writes Turmeric forms, not C.** `osig_sfree` (in `elab_owned.c`'s
+  export block, beside `osig_sclass`, which says whether a type can be
+  walked) builds a `match` per sum and a field read per struct field, and
+  hands the form to the elaborator. The sketch had one generator in the
+  emitter. Forms were chosen because the dozen emitter-side frees listed in
+  section 2 then see an ordinary program, and because every leaf (a
+  container's free, an optional container's, a node's release, a box's
+  release) already existed as a form the borrowed shapes use.
+- **It is a fallback, not a replacement.** It is asked only where none of
+  the four borrowed mechanisms claims the type (drop class 0 becomes 5), so
+  no free that existed before changed. The four shape lists are still
+  there.
+- **It does not take the first slice's types.** A lambda anywhere inside
+  stops the walk; so do a type variable, a counted handle, a `^heap` or
+  recursive type, a user `^copy` type and a by-value sum inside another
+  sum's constructor.
+
+Three layout facts cost time and are not in section 2's table. A field
+written as a non-generic node sum has no `full_type`: it is stored as the
+node's word with `erased_adt` naming the definition, so the field's type
+has to be rebuilt from that (`osig_field_node_type`). The library's
+`Result` is `^copy`, so "stop at `^copy`" has to let the library's own
+`Result` and `Option` through. And the payload box of an `Option` or
+`Result` held by the program's own top-level local is freed by the base
+compiler, while the same box in a field, in a nested payload or in a value
+a `set!` replaces is not: the generator releases it everywhere but the
+first.
+
+Measured: see run 26 and item 2 of "What is next" in the plan. Left: the
+first slice (lambdas inside), the element free for a container of such
+values, `^heap` and recursive types, thread exit, and folding the four
+borrowed mechanisms into this one.
 
 ## Appendix: the probe
 

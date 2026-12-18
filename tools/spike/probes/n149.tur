@@ -1,0 +1,34 @@
+;; expect: clean
+;; warns: none
+;; Locals moved into globals of structural sums; each set! frees the old
+;; value, boxes included.
+(defstruct Pos [x : int y : int])
+(defstruct Id [v : int])
+(defstruct Game [items : (Vec int) at : Pos score : int])
+(defdata Scene (Play Game (Vec int)) (Idle))
+(defdata Shape (Circle Pos (Vec int)) (Tag Id (Vec int) Pos) (Dot Pos) (Nil))
+(defdata Hold [A] (Has Pos A Id) (Gone))
+(defstruct World [scene : Scene tick : int])
+(defstruct Rs [r : (Result (Vec int) Pos) n : int])
+(def ^mut scene : Scene (Idle))
+(def ^mut shape : Shape (Nil))
+(def ^mut rr : (Result (Vec int) Pos) (Err (Pos 0 0)))
+(defn sl [] : int (match scene (Play g v) (+ (vec-len v) (vec-len (. g items))) (Idle) 0))
+(defn main [] : int
+  (let [s (Play (Game (vec-of 1 2 3) (Pos 4 5) 10) (vec-of 7 8))]
+    (set! scene s))
+  (println (sl))
+  (let [s (Play (Game (vec-of 1) (Pos 4 5) 10) (vec-of 7 8 9))]
+    (set! scene s))
+  (println (sl))
+  (set! scene (Idle))
+  (let [c (Circle (Pos 1 2) (vec-of 1 2 3))] (set! shape c))
+  (let [c (Tag (Id 1) (vec-of 1 2 3) (Pos 1 2))] (set! shape c))
+  (set! shape (Dot (Pos 1 1)))
+  (set! shape (Nil))
+  (let [r (:: (Err (Pos 3 4)) (Result (Vec int) Pos))] (set! rr r))
+  (let [r (:: (Ok (vec-of 1 2)) (Result (Vec int) Pos))] (set! rr r))
+  (let [r (:: (Err (Pos 3 4)) (Result (Vec int) Pos))] (set! rr r))
+  (set! rr (Ok (vec-of 5)))
+  (println (match rr (Ok v) (vec-len v) (Err p) (. p x)))
+  0)

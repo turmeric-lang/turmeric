@@ -1,0 +1,58 @@
+;; expect: clean
+;; warns: none
+;; A free built from the type's structure: sums that box structs beside
+;; containers (a node, a generic by-value sum, a Result with a struct error),
+;; each as a local.
+(defstruct Pos [x : int y : int])
+(defstruct Id [v : int])
+(defstruct Game [items : (Vec int) at : Pos score : int])
+(defdata Scene (Play Game (Vec int)) (Idle))
+(defdata Shape (Circle Pos (Vec int)) (Tag Id (Vec int) Pos) (Dot Pos) (Nil))
+(defdata Hold [A] (Has Pos A Id) (Gone))
+(defdata Keep [A] (Got A int) (Lost))
+
+(defn scene-len [s : Scene] : int
+  (match s
+    (Play g v) (+ (vec-len (. g items)) (vec-len v))
+    (Idle)     -3))
+
+(defn shape-len [s : Shape] : int
+  (match s
+    (Circle p v) (+ (. p x) (vec-len v))
+    (Tag i v p)  (+ (. i v) (+ (vec-len v) (. p y)))
+    (Dot p)      (. p x)
+    (Nil)        0))
+
+(defn hold-len [h : (Hold (Vec int))] : int
+  (match h
+    (Has p v i) (+ (. p x) (+ (vec-len v) (. i v)))
+    (Gone)      -1))
+
+(defn keep-len [h : (Keep Game)] : int
+  (match h
+    (Got g n) (+ (vec-len (. g items)) n)
+    (Lost)    -1))
+
+(defn rr-len [r : (Result (Vec int) Pos)] : int
+  (match r
+    (Ok v)  (vec-len v)
+    (Err p) (. p y)))
+
+(defn main [] : int
+  (let [s (Play (Game (vec-of 1 2 3) (Pos 4 5) 10) (vec-of 7 8))]
+    (println (scene-len s)))
+  (let [s (Circle (Pos 1 2) (vec-of 1 2 3))]
+    (println (shape-len s)))
+  (let [s (Tag (Id 9) (vec-of 1 2 3) (Pos 1 2))]
+    (println (shape-len s)))
+  (let [s (Dot (Pos 1 2))]
+    (println (shape-len s)))
+  (let [h (:: (Has (Pos 1 2) (vec-of 1 2) (Id 3)) (Hold (Vec int)))]
+    (println (hold-len h)))
+  (let [h (:: (Got (Game (vec-of 1 2) (Pos 0 0) 1) 5) (Keep Game))]
+    (println (keep-len h)))
+  (let [r (:: (Ok (vec-of 1 2)) (Result (Vec int) Pos))]
+    (println (rr-len r)))
+  (let [r (:: (Err (Pos 3 4)) (Result (Vec int) Pos))]
+    (println (rr-len r)))
+  0)

@@ -1,0 +1,21 @@
+;; expect: clean
+;; A mutable local of a structural sum reassigned in a loop.
+(defstruct Pos [x : int y : int])
+(defstruct Id [v : int])
+(defstruct Game [items : (Vec int) at : Pos score : int])
+(defdata Scene (Play Game (Vec int)) (Idle))
+(defdata Shape (Circle Pos (Vec int)) (Tag Id (Vec int) Pos) (Dot Pos) (Nil))
+(defdata Hold [A] (Has Pos A Id) (Gone))
+(defstruct World [scene : Scene tick : int])
+(defstruct Rs [r : (Result (Vec int) Pos) n : int])
+(defn main [] : int
+  (let [^mut s (Idle)
+        ^mut r (:: (Err (Pos 0 0)) (Result (Vec int) Pos))
+        ^mut i 0]
+    (while (< i 4)
+      (set! s (Play (Game (vec-of i i) (Pos i i) i) (vec-of i)))
+      (set! r (if (< i 2) (Ok (vec-of i)) (Err (Pos i i))))
+      (set! i (+ i 1)))
+    (println (match s (Play g v) (+ (vec-len v) (vec-len (. g items))) (Idle) 0))
+    (println (match r (Ok v) (vec-len v) (Err p) (. p x))))
+  0)

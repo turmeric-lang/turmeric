@@ -1,0 +1,11 @@
+;; expect: clean
+;; An early return with an Option of a struct of containers live: its box is freed.
+(defstruct Pos [x : int y : int])
+(defstruct Game [items : (Vec int) at : Pos score : int])
+(defn f [c : int] : int
+  (let [r (Some (Game (vec-of c) (Pos c c) c))]
+    (if (> c 1) (return 7) 0)
+    (+ 100 (match r (Some g) (. g score) (None) 0))))
+(defn main [] : int
+  (println (f 2))
+  0)
