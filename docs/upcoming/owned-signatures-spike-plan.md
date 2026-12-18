@@ -249,6 +249,18 @@ Rules added after the first measurement:
   continuation runs once or never, and owners are freed as anywhere else
   (probes `n91`, `n96`). Otherwise they are pinned as before (probe `n93`:
   a handler that resumes twice, no double free).
+- **A field of a field of a fresh struct moves out.** One field of a fresh
+  struct already moved out with the rest freed, `(.tag (mk))`. A field of
+  a field, `(.zs (.inn (mk)))`, where an owner is wanted (returned, bound
+  by a `let`, stored) is that rule once per level: the struct is bound and
+  gives up its part, the part is bound and gives up its field, and each
+  frees what it has left. Before, the value was taken for a view of
+  nobody, and the whole struct leaked (returned) or the program was
+  refused (stored). Only when every read on the way is a field of a
+  by-value struct, and each part read through is held inline: a part
+  behind a box (a struct that holds a lambda) leaves the struct whole, and
+  it leaks as before (probes `n97`, `n98`). This is fresh structs only; a
+  field of a field of a named local is still a view.
 - **An `if` with one arm frees what the arm discards.** `(when c (vec-pop!
   vv))` is `(if c (do ...))`: the `if` yields nothing, so nobody downstream
   owns the arm's value. A fresh value there is bound and freed inside the
@@ -294,7 +306,7 @@ bash tools/spike/owned-score.sh --enable=owned-containers    # the existing work
 bash tools/spike/owned-score.sh --enable=owned-sig           # this work
 SCORE_OUT=/tmp/out bash tools/spike/owned-score.sh --enable=owned-sig   # keep per-fixture output
 SCORE_FILTER='/owned-match-take$' bash tools/spike/owned-score.sh --enable=owned-sig
-bash tools/spike/owned-probes.sh                             # 128 programs, each clean, leaking or refused as its first line says (and warning or not, where a `;; warns:` line says)
+bash tools/spike/owned-probes.sh                             # 130 programs, each clean, leaking or refused as its first line says (and warning or not, where a `;; warns:` line says)
 bash tools/spike/owned-suite.sh --enable=owned-sig           # the whole suite, flag forced on
 TUR_OSIG_TRACE=1 ./build/tur emit-c --enable=owned-sig FILE.tur >/dev/null   # summaries, unfreed reasons
 TUR_OSIG_TRACE=2 ...                                         # the same, library functions included
@@ -312,9 +324,9 @@ emitted C that does not compile.
 | none | 1 | 294 | 0 | 7 | 2 |
 | `--enable=owned-containers` | 274 | 30 | 0 | 0 | 0 |
 | `--enable=owned-sig`, first measurement | 105 | 89 | 110 | 0 | 0 |
-| `--enable=owned-sig`, now | 168 | 32 | 104 | 0 | 0 |
+| `--enable=owned-sig`, now | 169 | 31 | 104 | 0 | 0 |
 
-`elab_ownsig.c` is 3,413 lines (2,083 at the first measurement).
+`elab_ownsig.c` is 3,455 lines (2,083 at the first measurement).
 The default suite (`bash tests/run.sh`, flag off) was run on the tree of the
 last row below and passed, 5136 of 5136.
 
@@ -353,6 +365,7 @@ Score as rules were added (all on the same 304 programs):
 | an `if` with one arm frees what the arm discards | 3,404 | 161 | 39 | 104 | 0 | 0 |
 | a `match` that takes a heap node's payload frees the node | 3,404 | 163 | 37 | 104 | 0 | 0 |
 | owners live across a `perform` are freed when no continuation can run twice | 3,413 | 168 | 32 | 104 | 0 | 0 |
+| a field of a field of a fresh struct moves out | 3,455 | 169 | 31 | 104 | 0 | 0 |
 
 The count does not only go up: closing a hole turns CLEAN or LEAK programs
 into refusals (rows 4, 5 and 9). The two UNSOUND left before row 9 were not
@@ -387,9 +400,10 @@ enable `owned-containers` themselves are left out, which leaves 4,831.
 | 15 (a `^thread-local` global's last value is freed at thread exit) | 4,573 | 246 | 2 | 0 | 11 |
 | 16 (a one-armed `if` frees what it discards; a taken node is freed) | 4,573 | 246 | 2 | 0 | 11 |
 | 17 (owners live across a `perform` are freed when no continuation can run twice) | 4,574 | 245 | 2 | 0 | 11 |
+| 18 (a field of a field of a fresh struct moves out) | 4,574 | 245 | 2 | 0 | 11 |
 
 (SNAPSHOT: the program is right and only its `expected.c` differs. Run 5 has
-one more fixture, added with it. Runs 9 to 11's own summaries say 4,569 or 4,568 (run 12's says 4,572, run 13's 4,569, runs 14 and 15's 4,572, run 16's 4,571, run 17's 4,572): the
+one more fixture, added with it. Runs 9 to 11's own summaries say 4,569 or 4,568 (run 12's says 4,572, run 13's 4,569, runs 14 and 15's 4,572, run 16's 4,571, runs 17 and 18's 4,572): the
 suite's log had three or four `PASS` lines run into another line, which the
 counter misses; they are counted here.)
 
@@ -871,6 +885,19 @@ multi-shot construct, which is all seven fixtures in it:
 `owned-struct-byval-lend`, `owned-sum-container-closures` and
 `owned-take-element-box-freed` went from LEAK to CLEAN (the other two leak
 for a second reason). That leaves 32.
+
+A field of a field of a fresh struct, returned, leaked the whole struct:
+`owned-part-read-over-rebuild-of-fresh` went from LEAK to CLEAN. That
+leaves 31. Of those, 23 have a global that keeps a replaced value and
+says so (`TUR-W0725`, `TUR-W0721`; whether that is all such a program
+leaks was not checked one by one), 4 carry `known-leak` (they leak under
+the existing implementation too; 2 of them are among the 23), and 6 leak
+in local code with no warning: `owned-container-in-mut-cell-dropped`,
+`owned-lambda-param-view-fresh`, `owned-node-sum-closure-elem`,
+`owned-ret-drops` (the box of a `(Result Struct E)` a `match` took the
+struct out of), `owned-unwrap-or-non-container` (a generic library
+function that cannot free the argument it does not return) and
+`owned-vec-push-moves` (a lambda's captured data).
 
 1. (Done: the pass decides when a let-bound lambda's scope frees it, and
    such a lambda only borrows what it captured. The first half alone

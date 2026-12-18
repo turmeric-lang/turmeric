@@ -1,0 +1,36 @@
+;; expect: clean
+;; A field of a field of a fresh struct moves out and the rest is freed,
+;; level by level: returned, bound by a let, pushed into a container, out
+;; of a container's element, three levels deep, on one branch of an if.
+(defstruct In [zs : (Vec int) ws : (Vec int)])
+(defstruct Mid [inn : In ms : (Vec int)])
+(defstruct Out [mid : Mid tag : (Vec int) n : int])
+(defstruct Fn [f : (fn [int] int) xs : (Vec int)])
+(defstruct Hold [h : Fn ys : (Vec int)])
+(defn mk [k : int] : Out
+  (Out (Mid (In (vec-of k 2 3 4) (vec-of k)) (vec-of 5 k)) (vec-of 6) k))
+(defn mk-hold [k : int] : Hold
+  (Hold (Fn (fn [x : int] : int (+ x k)) (vec-of k k)) (vec-of 1)))
+(defn deep [k : int] : (Vec int) (.zs (.inn (.mid (mk k)))))
+(defn two [k : int] : (Vec int) (.ms (.mid (mk k))))
+(defn part [k : int] : In (.inn (.mid (mk k))))
+(defn bound [k : int] : int
+  (let [z (.ws (.inn (.mid (mk k))))
+        m (.ms (.mid (mk k)))]
+    (+ (vec-len z) (vec-len m))))
+(defn pushed [k : int] : int
+  (let [g (vec-new)]
+    (vec-push! g (.zs (.inn (.mid (mk k)))))
+    (vec-push! g (.ms (.mid (mk k))))
+    (+ (vec-len g) (vec-len (vec-get g 0)))))
+(defn from-vec [k : int] : (Vec int)
+  (let [os (vec-of (mk k) (mk 9))]
+    (.zs (.inn (.mid (vec-remove! os 0))))))
+(defn held [k : int] : (Vec int) (.xs (.h (mk-hold k))))
+(defn branch [k : int] : (Vec int)
+  (if (> k 2) (.zs (.inn (.mid (mk k)))) (.tag (mk k))))
+(defn main [] : int
+  (println (+ (vec-len (deep 1)) (vec-len (two 1)) (vec-len (.zs (part 1))) (bound 1)))
+  (println (+ (pushed 1) (vec-len (from-vec 1))))
+  (println (+ (vec-len (branch 1)) (vec-len (branch 5))))
+  0)

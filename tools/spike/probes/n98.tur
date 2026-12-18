@@ -1,0 +1,11 @@
+;; expect: leak
+;; ...but not through a part held behind a box (a struct that holds a
+;; lambda): the fresh struct is left whole, and leaks.
+(defstruct Fn [f : (fn [int] int) xs : (Vec int)])
+(defstruct Hold [h : Fn ys : (Vec int)])
+(defn mk-hold [k : int] : Hold
+  (Hold (Fn (fn [x : int] : int (+ x k)) (vec-of k k)) (vec-of 1)))
+(defn held [k : int] : (Vec int) (.xs (.h (mk-hold k))))
+(defn main [] : int
+  (println (vec-len (held 1)))
+  0)

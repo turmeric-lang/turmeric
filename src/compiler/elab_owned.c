@@ -33533,6 +33533,26 @@ uint32_t osig_struct_owned_fields(Elab *e, const Type *t) {
     return m;
 }
 
+/* Field `fi` of the by-value struct `t` is itself a by-value struct that
+ * owns memory, held inline (not behind a box): a part whose own fields can
+ * be handed out one at a time, as the struct's can. */
+bool osig_field_inline_part(Elab *e, const Type *t, uint32_t fi) {
+    bool sflag = g_opt_owned_containers;
+    const Elab *so = g_ov_open_elab;
+    g_opt_owned_containers = true;
+    g_ov_open_elab = e;
+    const AdtDef *sd = ov_byval_struct(t);
+    bool r = false;
+    if (sd && fi < sd->ctors[0]->n_fields) {
+        const Type *ft = sd->ctors[0]->fields[fi].full_type;
+        const AdtDef *nd = ft ? ov_byval_struct(ft) : NULL;
+        r = nd && nd != sd && osig_field_kind(sd, fi, 0) == 4 && !ov_field_boxed(sd, fi);
+    }
+    g_ov_open_elab = so;
+    g_opt_owned_containers = sflag;
+    return r;
+}
+
 /* A value of `t` holds a box a plain copy of it shares: a sum that boxes a
  * plain struct, `(Option Pos)`, or a by-value struct with a field of one.
  * Nothing owns such a box, so nothing frees it when a global is reassigned. */

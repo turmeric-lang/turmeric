@@ -1092,6 +1092,42 @@ static OTemp temp_open(Os *os, Expr **slot);
 static void temp_close(Os *os, Expr **reader, OTemp t);
 
 /* Apply the context to the value a leaf produced at `slot`. */
+/* `*slot` reads a field of a field of the fresh struct at `v.temp`,
+ * `(.zs (.inn (mk)))`, where an owner is wanted.  One field of a fresh
+ * struct moves out and the rest is freed (finish, below); a field of a
+ * field is that rule once per level: the struct is bound and gives up its
+ * part, the part is bound and gives up its field, and each frees what it
+ * has left.  Only when every read on the way is a field of a by-value
+ * struct that owns it, and each part read through is held inline. */
+static bool take_nested(Os *os, Expr **slot, OVal v) {
+    Expr **chain[8];
+    uint32_t n = 0;
+    bool reached = false;
+    for (Expr **p = slot; *p && (*p)->kind == EX_GET_FIELD && n < 8;) {
+        chain[n++] = p;
+        Expr **in = &(*p)->as.get_field_.struct_expr;
+        if (in == v.temp) { reached = true; break; }
+        p = in;
+    }
+    if (!reached || n < 2) return false;
+    for (uint32_t i = 0; i < n; i++) {
+        const Expr *g = *chain[i];
+        const Type *st = &g->as.get_field_.struct_expr->type;
+        uint32_t fi = g->as.get_field_.field_idx;
+        if (fi >= 31 || !(osig_struct_owned_fields(os->e, st) & (1u << fi))) return false;
+        /* (every read but the outermost yields a part read further) */
+        if (i > 0 && !osig_field_inline_part(os->e, st, fi)) return false;
+    }
+    OTemp ts[8];
+    for (uint32_t i = n; i-- > 0;) {
+        uint32_t fi = (*chain[i])->as.get_field_.field_idx;
+        ts[i] = temp_open(os, &(*chain[i])->as.get_field_.struct_expr);
+        ts[i].b->osig_fmoved |= 1u << fi;
+    }
+    for (uint32_t i = 0; i < n; i++) temp_close(os, slot, ts[i]);
+    return true;
+}
+
 static OVal finish(Os *os, Expr **slot, OVal v, SCtx ctx) {
     Span sp = (*slot)->span;
     const Type *ty = &(*slot)->type;
@@ -1152,6 +1188,12 @@ static OVal finish(Os *os, Expr **slot, OVal v, SCtx ctx) {
     }
     if (v.whole && v.temp) {
         /* the whole of a temporary: it is the value */
+        if (ctx == SX_RET) ret_note(os, R_OWNED, 0);
+        return OV_OWNED;
+    }
+    if (v.temp && !v.field && !r && (ctx == SX_RET || ctx == SX_STORE) && take_nested(os, slot, v)) {
+        /* a field of a field of a fresh struct: it moves out, and the rest
+         * is freed level by level */
         if (ctx == SX_RET) ret_note(os, R_OWNED, 0);
         return OV_OWNED;
     }
