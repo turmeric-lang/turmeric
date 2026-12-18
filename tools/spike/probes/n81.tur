@@ -1,0 +1,18 @@
+;; expect: leak
+;; warns: TUR-W0725
+;; A store into a field of a field of a global keeps the old value, and
+;; says so; the direct field beside it is freed.
+(defdata Mode (Drag (Vec int) int) (Idle))
+(defstruct Inner [m : Mode k : int])
+(defstruct Outer [in : Inner items : (Vec int)])
+(def ^mut outer : Outer (Outer (Inner (Idle) 0) (vec-new)))
+(defn size [m : (& Mode)] : int (match m (Drag v k) (+ (vec-len v) k) (Idle) 0))
+(defn make [n : int] : Mode (if (> n 0) (Drag (vec-of n n n) n) (Idle)))
+(defn main [] : int
+  (set! (.m (. outer in)) (make 6))
+  (set! (.m (. outer in)) (make 2))
+  (println (size (& (. (. outer in) m))))
+  (set! (.items outer) (vec-of 1))
+  (set! (.items outer) (vec-of 1 2))
+  (println (vec-len (. outer items)))
+  0)

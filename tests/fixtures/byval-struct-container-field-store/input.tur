@@ -1,0 +1,19 @@
+;; byval-struct-container-field-store: a container stored into a field of a
+;; by-value struct.  The field is an int64 word in the emitted struct and the
+;; value a typed pointer, so the store has to write the word, as the
+;; constructor call passes it -- `bag.items = v` is -Wint-conversion (a
+;; warning to cc, an error under -Werror and to gcc 14).  The suite's
+;; emitted-C warning ratchet is what this fixture is checked by.
+(defstruct Bag [items : (Vec int) n : int])
+(def ^mut bag : Bag (Bag (vec-new) 0))
+
+(defn main [] : int
+  (set! (.items bag) (vec-of 4 5))
+  (println (vec-len (. bag items)))
+  (let [v (vec-of 1 2 3)]
+    (set! (.items bag) v))
+  (println (vec-len (. bag items)))
+  (let [^mut local (Bag (vec-new) 1)]
+    (set! (.items local) (vec-of 7))
+    (println (+ (vec-len (. local items)) (. local n))))
+  0)

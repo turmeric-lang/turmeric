@@ -12721,6 +12721,15 @@ static const char *adt_ctor_field_c_type(const CtorField *f, bool byval) {
     return chosen;
 }
 
+/* The C type of a by-value product's field slot, for a caller outside this
+ * file that only needs to know how a store into it is spelled (no shadow
+ * report: this is a question, not an emission site). */
+const char *emit_adt_byval_field_slot_c_type(const CtorField *f) {
+    if (!f) return NULL;
+    return adt_field_is_inline_byval(f) ? adt_field_inline_c_name(f)
+                                        : adt_field_scalar_c_type(f->kind);
+}
+
 /* SR4-perf: the by-value constructor prologue -- declare `__r`, store the tag,
  * and make the DEAD bytes deterministic at the least possible cost.
  *

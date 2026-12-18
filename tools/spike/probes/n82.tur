@@ -1,0 +1,20 @@
+;; expect: leak
+;; warns: TUR-W0721
+;; In a program that can start a thread a field store into a plain global
+;; keeps what the field held, as a `set!` of the global does.
+(load "stdlib/thread.tur")
+(defn slots-new [] : ptr<void>
+  ```c
+  int64_t *p = (int64_t *)calloc(1, sizeof(int64_t)); return (void *)p;
+  ```)
+(defn slots-free [p : ptr<void>] : nil
+  ```c
+  free(p);
+  ```)
+(defstruct Bag [items : (Vec int) n : int])
+(def ^mut bag : Bag (Bag (vec-new) 0))
+(defn main [] : int
+  (set! (.items bag) (vec-of 1 2 3))
+  (set! (.items bag) (vec-of 1 2))
+  (println (vec-len (. bag items)))
+  0)

@@ -2190,6 +2190,7 @@ void emit_while_stmt(EmitCtx *ctx, Buf *body, const Expr *e);
 void emit_set_stmt(EmitCtx *ctx, Buf *body, const Expr *e);
 void emit_set_deref_stmt(EmitCtx *ctx, Buf *body, const Expr *e);
 void emit_set_field_stmt(EmitCtx *ctx, Buf *body, const Expr *e);
+const char *emit_adt_byval_field_slot_c_type(const CtorField *f);
 
 /* ------------ emit_fns.c: function-definition emission ------------ */
 bool emit_inst_result_rides_carrier(EmitCtx *ctx, const FnDef *fd, const Type *rft);

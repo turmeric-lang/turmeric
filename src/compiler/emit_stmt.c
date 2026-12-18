@@ -245,6 +245,7 @@ void emit_set_field_stmt(EmitCtx *ctx, Buf *body, const Expr *e) {
         char *mp = adt_field_member_path(adt, ctor, fi);
         Buf lhs; buf_init(&lhs);
         bool free_old_box = false;
+        bool byval_slot = false;
         Type recv_rty = emit_resolve_type(ctx, e->as.set_field_.receiver->type);
         const char *recv_cn = type_c_name(recv_rty);
         bool recv_is_ptr = recv_cn && strchr(recv_cn, '*') != NULL;
@@ -370,6 +371,7 @@ void emit_set_field_stmt(EmitCtx *ctx, Buf *body, const Expr *e) {
             }
         } else {
             buf_printf(&lhs, "(%s).%s", rv, mp);
+            byval_slot = true;
         }
         buf_putc(&lhs, '\0');
         /* Mirror the struct path's ownership transfer for the old field value:
@@ -466,8 +468,21 @@ void emit_set_field_stmt(EmitCtx *ctx, Buf *body, const Expr *e) {
             buf_printf(body, "%s = (int64_t)(intptr_t)(%s);\n", lhs.data, vv);
         else if (cell_fn_word)
             buf_printf(body, "%s = (void *)(intptr_t)(%s);\n", lhs.data, vv);
-        else
-            buf_printf(body, "%s = %s;\n", lhs.data, vv);
+        else {
+            /* byval-struct-container-field-store-int-conversion: a container
+             * field of a by-value struct is an `int64_t` word, and the value
+             * stored a typed pointer, `tur_adt_Vec__int *` -- store the word,
+             * as the constructor call passes it.  (`bag.items = v` is
+             * -Wint-conversion: a warning to cc, an error under -Werror and
+             * to gcc 14.) */
+            const char *slot = byval_slot ? emit_adt_byval_field_slot_c_type(&ctor->fields[fi]) : NULL;
+            const char *vcn = (slot && strcmp(slot, "int64_t") == 0 && e->as.set_field_.value)
+                ? type_c_name(emit_resolve_type(ctx, e->as.set_field_.value->type)) : NULL;
+            if (vcn && strchr(vcn, '*') != NULL)
+                buf_printf(body, "%s = (int64_t)(intptr_t)(%s);\n", lhs.data, vv);
+            else
+                buf_printf(body, "%s = %s;\n", lhs.data, vv);
+        }
         if (old_box && own_cell) {
             char *dw = raw_name_for_binding(own_cell->owned_cell_dropw);
             indent_buf(body, ctx->indent);

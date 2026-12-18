@@ -159,8 +159,9 @@ static bool    g_final;       /* the summaries have converged */
  *                 struct -- and nothing counts those;
  *   KEPT_NO_FREE  no free is built for the type yet;
  *   KEPT_FORM     the `set!` is inside a form this pass does not rewrite;
- *   KEPT_FIELD    the `set!` stores into a field of the global: a field
- *                 store frees nothing. */
+ *   KEPT_FIELD    the `set!` stores into a field of the global that a
+ *                 field store does not free (a field of a field, a value
+ *                 of one of the kinds above). */
 enum { KEPT_THREADS, KEPT_SHARED, KEPT_NO_FREE, KEPT_FORM, KEPT_FIELD };
 static const Binding **g_kept_warned;
 static uint32_t g_n_kept_warned, g_cap_kept_warned;
@@ -184,8 +185,10 @@ static void warn_kept(const Binding *g, Span sp, int why) {
     if (why == KEPT_FIELD) {
         diag_emit_with_code(DIAG_WARNING, sp, TUR_W0725_GLOBAL_KEEPS_REPLACED,
                             "a `set!` of a field of '%s' does not free the value the field "
-                            "held: a field store frees nothing yet, so the old value leaks "
-                            "(said once per global; `tur explain TUR-W0725`)", nm);
+                            "held, so the old value leaks: a field store frees only a field "
+                            "of the global itself whose value has one owner (a container, a "
+                            "sum or struct of containers) (said once per global; `tur explain "
+                            "TUR-W0725`)", nm);
         return;
     }
     diag_emit_with_code(DIAG_WARNING, sp, TUR_W0725_GLOBAL_KEEPS_REPLACED,
@@ -2717,8 +2720,73 @@ static OVal walk(Os *os, Expr **slot, SCtx ctx) {
         return finish(os, slot, v, ctx);
     }
     case EX_SET_FIELD: {
-        /* (a field of a global struct: the value the field held is kept,
-         * and that is said) */
+        /* A field of a global struct, named outright, whose value has one
+         * owner (a container, a sum or struct of containers): the store is
+         * an assignment of that part of the global, and frees what the
+         * field held, as a `set!` of the whole global frees its fields.
+         * The global is an owner while the new value is computed, so the
+         * new value may take the old one over (and nothing else of the
+         * global); every view of a global ends at the store. */
+        {
+            Expr *rc = x->as.set_field_.receiver;
+            Binding *g = rc && rc->kind == EX_VAR ? rc->as.var.binding : NULL;
+            uint32_t fi = x->as.set_field_.field_idx;
+            const Type *vt = x->as.set_field_.value ? &x->as.set_field_.value->type : NULL;
+            if (g && vt && g->is_global && g->osig_role == ROLE_NONE && !borrowy(&g->type) &&
+                !x->as.set_field_.mut_cell_write && !x->as.set_field_.receiver_is_rc &&
+                !os->in_generic && tracked(os, &g->type) && fi < 31 &&
+                (osig_struct_owned_fields(os->e, &g->type) & (1u << fi)) &&
+                vt->kind != TY_FN && !fnish(x->as.set_field_.value) &&
+                !holds_closure(vt, 0) && !osig_type_boxes_payload(os->e, vt) &&
+                osig_type_droppable(os->e, vt) && !(g_threads && !g->is_thread_local)) {
+                os->frees = true;
+                os->g_sets = true;
+                g->osig_role = ROLE_OWNER;
+                g->osig_captured = false;
+                g->osig_shell = false;
+                g->osig_param_idx = 0;
+                st_set(g, 0);
+                uint32_t at = os->n_live;
+                live_push(os, g);
+                uint32_t touch0 = os->g_touch;
+                (void)walk(os, &x->as.set_field_.value, SX_STORE);
+                uint32_t st = st_get(g);
+                for (uint32_t i = at; i < os->n_live; i++)
+                    if (os->live[i] == g) {
+                        memmove(&os->live[i], &os->live[i + 1], (os->n_live - i - 1) * sizeof *os->live);
+                        os->n_live--;
+                        break;
+                    }
+                if (st != 0 && os->g_touch != touch0)
+                    refuse(os, x->span, "a global is taken apart while a call may read or assign a global", g,
+                           &g->type);
+                if (st & ~(1u << fi))
+                    refuse(os, x->span, "a store into one field of a global moves another part of the "
+                                        "global out", g, &g->type);
+                else if (!os->dry && st == 0) {
+                    Elab *e = os->e;
+                    os->force_mask = 1u << fi;
+                    g_drop_replaced = 2;
+                    Expr *d = mk_drop(os, g, x->span);
+                    g_drop_replaced = 0;
+                    os->force_mask = 0;
+                    if (d) {
+                        Expr *val = x->as.set_field_.value;
+                        Binding *nv = mk_local(e, "n", val->type, x->span);
+                        x->as.set_field_.value = mk_var(e, nv, x->span);
+                        Expr *items[2] = { d, x };
+                        *slot = mk_let1(e, nv, val, mk_do(e, items, 2, x->type, x->span), x->span);
+                    }
+                }
+                st_set(g, 0);
+                g->osig_captured = false;
+                g->osig_role = ROLE_NONE;
+                g_groot.osig_gen = ++g_gen_ctr;
+                return OV_NONE;
+            }
+        }
+        /* (any other field of a global struct: the value the field held is
+         * kept, and that is said) */
         if (g_final && (!os->dry || os->in_generic) && x->as.set_field_.value &&
             !x->as.set_field_.mut_cell_write) {
             Binding *rb = place_root(x->as.set_field_.receiver);

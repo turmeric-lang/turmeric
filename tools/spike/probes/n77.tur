@@ -1,0 +1,30 @@
+;; expect: clean
+;; warns: none
+;; A field store into a global struct frees what the field held, when the
+;; field is one of the global itself and its value has one owner.
+(defdata Mode (Drag (Vec int) int) (Idle))
+(defstruct Two [a : Mode b : Mode])
+(defstruct Bag [items : (Vec int) names : (Vec int) n : int])
+(def ^mut two : Two (Two (Drag (vec-of 1 2) 3) (Idle)))
+(def ^mut bag : Bag (Bag (vec-new) (vec-new) 0))
+(defn size [m : (& Mode)] : int (match m (Drag v k) (+ (vec-len v) k) (Idle) 0))
+(defn make [n : int] : Mode (if (> n 0) (Drag (vec-of n n n) n) (Idle)))
+(defn grow [^own v : (Vec int)] : (Vec int) (do (vec-push! v 7) v))
+
+(defn main [] : int
+  (set! (.b two) (make 2))
+  (println (+ (size (& (. two a))) (size (& (. two b)))))
+  (set! (.b two) (make 3))
+  (set! (.a two) (Idle))
+  (println (+ (size (& (. two a))) (size (& (. two b)))))
+  (let [^mut i 0]
+    (while (< i 4)
+      (do (set! (.items bag) (vec-of i i))
+          (set! i (+ i 1)))))
+  ;; the new value takes the old one over: nothing is freed twice
+  (set! (.items bag) (grow (. bag items)))
+  (set! (.names bag) (vec-of 9 9))
+  (println (+ (vec-len (. bag items)) (vec-len (. bag names))))
+  (set! two (Two (. two b) (. two a)))
+  (println (+ (size (& (. two a))) (size (& (. two b)))))
+  0)
