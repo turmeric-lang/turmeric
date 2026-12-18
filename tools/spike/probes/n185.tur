@@ -1,0 +1,18 @@
+;; expect: clean
+;; warns: TUR-W0726
+;; ...one holder in a global, the captured vector changed afterwards and read through both
+(defstruct H [run : (fn [int] int) n : int])
+(defn wrap [f : (fn [int] int) n : int] : H (H f n))
+(defn call-and-drop [h : H] : int (+ ((. h run) 1) (. h n)))
+(def ^mut held : (Vec H) (vec-new))
+(defn t [k : int] : int
+  (let [xs (vec-of 1 2 3)
+        g  (fn [x : int] : int (+ x (+ k (vec-len xs))))
+        a  (wrap g 1)]
+    (vec-push! held a)
+    (vec-push! xs 9)
+    (+ (g k) (vec-len xs))))
+(defn main [] : int
+  (println (t 10))
+  (println ((. (vec-get held 0) run) 5))
+  0)

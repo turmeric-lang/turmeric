@@ -1,6 +1,6 @@
 # Spike: container ownership from per-function summaries
 
-> **Status:** In progress, last measured 2026-12-18 (run 26). Behind
+> **Status:** In progress, last measured 2026-12-18 (run 27). Behind
 > `--enable=owned-sig` (prototype). Not yet a replacement for
 > `--enable=owned-containers`: see "What the numbers say" and "Known holes
 > and limits". Decided 2026-12-17: Turmeric may reject a program and ask for
@@ -470,6 +470,29 @@ Rules added after the first measurement:
   `osig_sclass` / `osig_sfree` in `elab_owned.c`'s export block (about 270
   lines); it writes Turmeric forms, not C, so the emitter's own frees see
   the same program they always did.
+- **A lambda with two holders is never freed, and the program is told.** A
+  lambda has one owner, and handing it to something that keeps it moves
+  it. Using the name again -- calling it, handing it on a second time, in a
+  loop, on another branch -- was refused ("used after it was moved"). There
+  is no rewrite to ask for there: a function type cannot say "shared", and
+  the base language has no counted lambda. So the program is accepted. The
+  lambda is marked never-freed right after the `let` that binds it (its
+  header is replaced by one that does nothing, so every holder's free of it
+  is a no-op), it and what it captured leak, and `TUR-W0726` says so once
+  per name. Its moves stay moves: what it captured is given up as for any
+  lambda that left its scope. Only a name a `let` binds to a function value
+  held as one handle; a function-typed parameter, a `match` binder, a
+  reassignable (`^mut`) name and a struct that holds a lambda are refused
+  as before. A lambda so marked never counts as having stayed in its scope,
+  whatever a loop or a join restores its state to: what it captured is
+  given up, and the base compiler is told not to free it. This is the same
+  answer as for a reassigned global (keep, warn), extended on my own
+  judgement to a place the decision did not name; making it a refusal again
+  is one line (`share_fn` returning false). Probes `n2`, `n7`, `n12`, `n20`
+  (refused before, by this rule's absence), `n165` to `n176` and `n182` to
+  `n187`.
+- **A plain function handed to a parameter the callee takes over travels in
+  a box.** See hole 21.
 - The base compiler's own "free this fresh box after its reader" mark comes
   off any value this pass takes over (two owners otherwise).
 
@@ -482,7 +505,7 @@ bash tools/spike/owned-score.sh --enable=owned-containers    # the existing work
 bash tools/spike/owned-score.sh --enable=owned-sig           # this work
 SCORE_OUT=/tmp/out bash tools/spike/owned-score.sh --enable=owned-sig   # keep per-fixture output
 SCORE_FILTER='/owned-match-take$' bash tools/spike/owned-score.sh --enable=owned-sig
-bash tools/spike/owned-probes.sh                             # 196 programs, each clean, leaking or refused as its first line says (and warning or not, where a `;; warns:` line says)
+bash tools/spike/owned-probes.sh                             # 220 programs, each clean, leaking or refused as its first line says (and warning or not, where a `;; warns:` line says)
 bash tools/spike/owned-suite.sh --enable=owned-sig           # the whole suite, flag forced on
 bash tools/spike/owned-suite.sh --enable=owned-sig --asan    # the same, every fixture program built with ASan
 TUR_OSIG_TRACE=1 ./build/tur emit-c --enable=owned-sig FILE.tur >/dev/null   # summaries, unfreed reasons
@@ -552,6 +575,7 @@ Score as rules were added (all on the same 304 programs):
 | what was handed on is not freed, whole or in part (hole 20: seven use-after-frees no fixture reaches) | 4,005 | 173 | 27 | 104 | 0 | 0 |
 | a parameter handed to unread code does not have to be owned (ordinary programs: see run 25) | 4,070 | 173 | 28 | 103 | 0 | 0 |
 | a type no shape list names gets a free built from its structure (run 26) | 4,070 | 174 | 27 | 103 | 0 | 0 |
+| a let-bound lambda with two holders is never freed and says so (TUR-W0726); a plain function handed to a parameter the callee takes over travels in a box (hole 21) (run 27) | 4,171 | 174 | 27 | 103 | 0 | 0 |
 
 The count does not only go up: closing a hole turns CLEAN or LEAK programs
 into refusals (rows 4, 5 and 9). The two UNSOUND left before row 9 were not
@@ -595,6 +619,7 @@ enable `owned-containers` themselves are left out, which leaves 4,831.
 | 24 (what was handed on is not freed, whole or in part; ASan) | 4,644 | 170 | 7 | 0 | 11 |
 | 25 (a parameter handed to unread code does not have to be owned; ASan) | 4,663 | 151 | 7 | 0 | 11 |
 | 26 (a type no shape list names gets a free built from its structure; ASan) | 4,663 | 151 | 7 | 0 | 11 |
+| 27 (a let-bound lambda with two holders is never freed, warned; hole 21; ASan) -- **one new wrong answer, a leak the fixture counts** | 4,681 | 134 | 8 | 0 | 11 |
 
 (SNAPSHOT: the program is right and only its `expected.c` differs. Run 5 has
 one more fixture, added with it. Runs 9 to 11's own summaries say 4,569 or 4,568 (run 12's says 4,572, run 13's 4,569, runs 14 and 15's 4,572, run 16's 4,571, runs 17 and 18's 4,572, run 19's 4,619): the
@@ -663,6 +688,22 @@ another). The fixture added with this change
 (`return-in-let-init-frees-scope-boxes`, for the base-compiler leak found
 on the way) was written while the run was going and is not in it; it was
 run by hand, flag on and off, under ASan with leak detection.
+
+Run 27 moved 17 fixtures from refused to accepted and none the other way;
+its snapshot, ASan-reporting and timed-out lists are run 26's. Sixteen of
+the 17 pass. The seventeenth, `async-settled-lambda-spawn-freed`, prints a
+wrong last line: the fixture ends with its count of live resources, expects
+0 and gets 21. That is a leak, not a memory error, and it is not the
+two-holders rule: the function that leaks (`res-named`) binds a lambda to a
+name and hands it once to a function that spawns it, `(async f)`. The pass
+has no rule for `async`, so it takes the callee to keep the parameter, and
+nobody frees it (24 B a call, and what the lambda captured). The base
+compiler frees it there. The refusal of another function in the same file
+hid this until now; the same program without that function leaks the same
+way on the tree before this change (probe `n188`, which expects the leak
+and no warning). It is listed under "Known holes and limits" and is the
+next leak to close. Its own summary says 4,680 (one `PASS` line ran into
+another).
 
 Run 19's 47 fixtures that went from refused to passing were also built
 with ASan and run one by one, since the suite compares output only: no
@@ -1062,6 +1103,35 @@ this pass, not by a test:
     code does not have to be owned", run 25; probes `n134` and `n135` are
     the two programs).
 
+21. **A callee that takes over a function parameter freed a plain function
+    pointer.** A function whose summary says it consumes a `(fn ...)`
+    parameter stores the parameter's {code, data} pair in a box that frees
+    the data with itself. A lambda that captures nothing, bound by a `let`,
+    is a plain C function pointer, and it travels as the data of that pair:
+    the box's free then read a "header" out of the function's machine code
+    and crashed. The program is five lines -- bind `(fn [x] (+ x 1))`, pass
+    it to a function that stores its parameter in a struct, drop the struct
+    -- and it had been accepted since the pass first let a parameter be
+    taken over. No fixture and none of the 196 probes did it; it was found
+    writing attack programs for the rule above. The existing implementation
+    already had the answer (a consumed parameter's argument is marked so
+    the emitter boxes a bare pointer, and heap-copies a carrier that would
+    otherwise be the address of a local); the pass never set the mark. It
+    does now, at every call whose callee takes the argument over. Probes
+    `n177` to `n180`; fixture `owned-sig-plain-fn-to-consuming-param`.
+
+    The two-holders rule itself was unsound as first written, and that was
+    found the same way, before it was committed or run against the suite. A
+    lambda that captures a local vector, handed on inside a loop into a
+    global and called after the function returned, read a freed vector: the
+    loop rule walks the body and then restores every local's state, so the
+    lambda was "not moved" again at the end of its scope, counted as having
+    stayed there, and the vector it borrowed was freed. A marked lambda now
+    never counts as having stayed (probes `n182`, `n183`). A second form was
+    closed by leaving it out: a `^mut` name can be assigned a second lambda
+    after the mark was written, which would have two holders unmarked
+    (probe `n186`, refused).
+
 The rule that lets a lambda take the container it captures was attacked
 with probes before its first whole-suite run. Three use-after-frees, none
 committed: a `defer` that reads the container at scope exit, after the
@@ -1166,6 +1236,21 @@ Behaviour:
   lambda, a `^heap` or recursive type, a by-value sum inside another sum)
   is tracked and never freed, as before. And a generic function's body
   frees nothing whose type is a type variable.
+- A lambda with two holders is kept only when a `let` binds it. A
+  function-typed parameter used after the function handed it on is still
+  refused (probe `n181`): it arrives as a {code, data} pair or a normalized
+  handle, and nothing marks either yet. So is a struct that holds a lambda
+  and is used after it moved, and a `match` binder.
+- **A lambda bound to a name and handed to a function that spawns it is
+  never freed, and nothing says so** (probe `n188`; found in run 27). The
+  pass has no rule for `async`: the operand is taken as kept, so a function
+  whose body is `(async f)` is taken to keep `f`, the caller's name is
+  marked moved, and neither side frees it -- 24 B a call and whatever the
+  lambda captured, including a value with a `Drop` instance, whose drop
+  then never runs. A lambda written at the call itself is freed (the base
+  compiler's own rule still applies to it). With the flag off the base
+  compiler frees both. `async-settled-lambda-spawn-freed` prints a wrong
+  resource count because of it.
 - A lambda only lends what it captures when a `let` binds the lambda
   itself to a name. One that reaches its name through a branch, a call or
   a struct pins what it captures (never freed), as does any lambda that
@@ -1300,6 +1385,15 @@ function that cannot free the argument it does not return) and
    open: a let-bound sum's payload box is never freed in a function that
    performs
    ([cps-let-bound-sum-payload-box-never-freed](../reported/cps-let-bound-sum-payload-box-never-freed.md)).
+   **Next leak to close (found in run 27):** a named lambda handed to a
+   function that spawns it (`async`) is never freed and gives no warning;
+   see "Known holes and limits". Either a rule for `async` in the pass (the
+   spawned body has settled when the spawn returns, or it has not), or a
+   warning where the name is handed over.
+   **Next refusals after that:** a function-typed parameter used after it
+   was handed on. The two-holders rule (run 27) took 17 ordinary fixtures
+   out of the refused list for let-bound lambdas; the same reason on a
+   parameter still refuses at least eight.
 3. "Kept, never freed" as its own fact in a summary, beside "owned".
    Half done (run 25): a function that hands its parameter to code the pass
    has not read says "may be kept", and the caller keeps using the value;

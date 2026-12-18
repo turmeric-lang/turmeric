@@ -1,4 +1,6 @@
-;; expect: refused
+;; expect: leak
+;; warns: TUR-W0726
+;; (refused until a lambda with two holders became "never freed, and warned")
 ;; a lambda stored through an alias, then stored again by its own name
 (defn main [] : int
   (let [n (vec-len (vec-of 1 2 3))

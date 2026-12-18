@@ -576,6 +576,7 @@ typedef struct EmitCtx {
     char    **fatbox_keys;
     bool      fatbox_keep_emitted;   /* __tur_fatbox_keep glue is in thunk_typedefs */
     bool      polybox_emitted;       /* __tur_polybox_* glue is in thunk_typedefs */
+    bool      osig_pin_emitted;      /* tur_osig_closure_pin is in thunk_typedefs */
     bool      polycopy_emitted;      /* __tur_polycopy_drop is in thunk_typedefs */
     char    **fatbox_names;
     uint32_t  n_fatbox_keys;
@@ -1765,6 +1766,8 @@ const char *ensure_static_fatbox_dual(EmitCtx *ctx, const char *win_shim,
 /* Emit the no-op drop glue the static / stack fat boxes carry as their
  * header, once.  False when there is nowhere to put it. */
 bool ensure_fatbox_keep(EmitCtx *ctx);
+bool ensure_osig_pin(EmitCtx *ctx);
+bool elab_ownsig_pin_used(void);   /* elab_owned.c: the owned-sig pass wrote a tur_osig_closure_pin call */
 bool ensure_polybox(EmitCtx *ctx);
 bool ensure_polycopy(EmitCtx *ctx);
 /* catch-unwind-aggregate-return-miscompiled: per-type boxing trampoline for an

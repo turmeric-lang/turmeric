@@ -1,0 +1,8 @@
+;; expect: refused
+;; a function-typed PARAMETER used after it was handed on is still refused (nothing marks a parameter yet)
+(defstruct H [run : (fn [int] int) n : int])
+(defn wrap [f : (fn [int] int) n : int] : H (H f n))
+(defn call-and-drop [h : H] : int (+ ((. h run) 1) (. h n)))
+(defn two [^fat f : (fn [int] int)] : int (+ (call-and-drop (wrap f 1)) (+ (call-and-drop (wrap f 3)) (f 2))))
+(defn t [k : int] : int (two (fn [x : int] : int (+ x k))))
+(defn main [] : int (println (t 10)) (println (t 20)) 0)

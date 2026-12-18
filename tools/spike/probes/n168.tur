@@ -1,0 +1,11 @@
+;; expect: leak
+;; warns: TUR-W0726
+;; ...handed on in one branch only, then called
+(defstruct H [run : (fn [int] int) n : int])
+(defn wrap [f : (fn [int] int) n : int] : H (H f n))
+(defn call-and-drop [h : H] : int (+ ((. h run) 1) (. h n)))
+(defn t [k : int c : bool] : int
+  (let [g (fn [x : int] : int (+ x k))]
+    (if c (println (call-and-drop (wrap g 1))) (println 0))
+    (g 2)))
+(defn main [] : int (println (t 10 true)) (println (t 20 false)) 0)

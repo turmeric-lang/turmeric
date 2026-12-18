@@ -1,0 +1,19 @@
+;; expect: clean
+;; warns: none
+;; hole 21 in a loop: the same plain function stored four times in a global vector
+(defstruct H [run : (fn [int] int) n : int])
+(defn wrap [f : (fn [int] int) n : int] : H (H f n))
+(defn call-and-drop [h : H] : int (+ ((. h run) 1) (. h n)))
+(def ^mut held : (Vec H) (vec-new))
+(defn stash [f : (fn [int] int)] : int (do (vec-push! held (H f 0)) (vec-len held)))
+(defn t [k : int] : int
+  (let [h (fn [x : int] : int (+ x 1)) ^mut i 0 ^mut s 0]
+    (while (< i 4)
+      (set! s (+ s (stash h)))
+      (set! i (+ i 1)))
+    (+ s (h k))))
+(defn main [] : int
+  (println (t 10))
+  (set! held (vec-new))
+  (println (t 20))
+  0)

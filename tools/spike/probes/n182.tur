@@ -1,0 +1,20 @@
+;; expect: clean
+;; warns: TUR-W0726
+;; a use after free in the first form of the two-holders rule: a lambda that captures a local vector, handed on in a loop into a global, called after the function returned (the loop restored the lambda to 'not moved', so its scope freed the vector)
+(defstruct H [run : (fn [int] int) n : int])
+(defn wrap [f : (fn [int] int) n : int] : H (H f n))
+(defn call-and-drop [h : H] : int (+ ((. h run) 1) (. h n)))
+(def ^mut held : (Vec H) (vec-new))
+(defn t [k : int] : int
+  (let [xs (vec-of 1 2 3)
+        g  (fn [x : int] : int (+ x (+ k (vec-len xs))))
+        ^mut i 0]
+    (while (< i 2)
+      (vec-push! held (wrap g i))
+      (set! i (+ i 1)))
+    (g k)))
+(defn main [] : int
+  (println (t 10))
+  (println ((. (vec-get held 0) run) 5))
+  (println ((. (vec-get held 1) run) 6))
+  0)

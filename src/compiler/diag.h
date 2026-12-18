@@ -602,6 +602,11 @@ typedef enum DiagCode {
      * it, may still be in use and nothing counts those -- so the old value
      * leaks.  Once per global. */
     TUR_W0725_GLOBAL_KEEPS_REPLACED,
+    /* owned-signatures-spike-plan (--enable=owned-sig): a function value
+     * handed to something that keeps it and then used again has two
+     * holders and no count of them, so it is marked never-freed: what it
+     * captured leaks.  Once per name. */
+    TUR_W0726_LAMBDA_SHARED_KEPT,
 } DiagCode;
 
 typedef enum DiagLevel {

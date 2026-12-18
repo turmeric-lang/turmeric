@@ -7,8 +7,8 @@
 # else is a hole in the rules, or a rule that got coarser.
 #
 # A probe may also say which warning its build must give, on a line of its
-# own: `;; warns: TUR-W0725` (or `TUR-W0721`), or `;; warns: none` for
-# neither of the two "a global keeps what a set! replaces" warnings.
+# own: `;; warns: TUR-W0725` (or `TUR-W0721`, `TUR-W0726`), or `;; warns:
+# none` for none of the three "this is kept, not freed" warnings.
 #
 #   bash tools/spike/owned-probes.sh [--enable=owned-sig]
 set -u
@@ -33,7 +33,7 @@ for f in "$here"/probes/*.tur; do
     fi
     warns=$(sed -n 's/^;; warns: //p' "$f" | head -1)
     if [ "$warns" = none ]; then
-        if grep -qE 'TUR-W072[15]' "$tmp/$name.build"; then got="$got+unexpected-warning"; fi
+        if grep -qE 'TUR-W072[156]' "$tmp/$name.build"; then got="$got+unexpected-warning"; fi
     elif [ -n "$warns" ]; then
         if ! grep -q "warning \[$warns\]" "$tmp/$name.build"; then got="$got+no-$warns"; fi
     fi

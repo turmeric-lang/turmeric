@@ -1252,8 +1252,11 @@ static bool env_takes(Os *os, const Expr *lam, Binding *b) {
 
 /* Is this let-bound lambda still where it was bound? */
 static bool fn_confined(const Binding *l) {
+    /* (a lambda with more than one holder left its scope, whatever a loop
+     * or a join restored its state to) */
     return l->osig_role == ROLE_OWNER && l->type.kind == TY_FN && !l->type.as.fn.cfnptr &&
-           !l->is_poly_fn && l->osig_moved == MV_NO && !l->osig_captured && !l->osig_plain;
+           !l->is_poly_fn && l->osig_moved == MV_NO && !l->osig_captured && !l->osig_plain &&
+           !l->osig_shared;
 }
 static void cap_add(Os *os, Binding *l, Binding *b, Span sp) {
     if (os->n_caps == os->cap_caps) {
@@ -1591,9 +1594,67 @@ static bool discard_here(Os *os, Expr **slot, OVal d) {
 }
 
 /* A read of the view `b`: is what it views still there? */
+/* ---- a lambda with more than one holder --------------------------------
+ *
+ * A lambda has one owner, and handing it to something that keeps it moves
+ * it.  A program that uses the name again -- calls it, hands it on a second
+ * time -- has two holders of one lambda and nothing that counts them.  There
+ * is no rewrite to ask for (a function type cannot say "shared"), so the
+ * program is not refused: the lambda is marked never-freed where it is bound
+ * (tur_osig_closure_pin: every later drop of it, by any holder, does
+ * nothing), it and what it captured leak, and TUR-W0726 says so once per
+ * name.  Its moves stay moves (what it captured is given up as for any
+ * lambda that left its scope); only the uses after them are allowed.
+ *
+ * Only a name a `let` binds to a function value held as one handle (the
+ * mark is written right after the binding: walk_let).  A struct that holds
+ * a lambda is still refused, and so are a function-typed parameter and a
+ * `match` binder: nothing marks those yet. */
+static const Binding **g_shared_warned;
+static uint32_t g_n_shared_warned, g_cap_shared_warned;
+static bool share_fn(Os *os, const Binding *cb, Span sp) {
+    Binding *b = (Binding *)cb;
+    if (!b || b == &g_groot || b->is_global || b->osig_role != ROLE_OWNER) return false;
+    if (b->type.kind != TY_FN || b->type.as.fn.cfnptr || !b->type.as.fn.boxed || b->is_poly_fn)
+        return false;
+    /* (the mark is written once, after the binding: a `^mut` name can hold
+     * a second lambda later, which nothing would mark) */
+    if (b->is_param || !b->osig_let_bound || b->is_mut) return false;
+    b->osig_shared = true;
+    if (!g_final || os->dry || diag_file_is_stdlib(sp.file_id)) return true;
+    for (uint32_t i = 0; i < g_n_shared_warned; i++) if (g_shared_warned[i] == b) return true;
+    if (g_n_shared_warned == g_cap_shared_warned) {
+        g_cap_shared_warned = g_cap_shared_warned ? g_cap_shared_warned * 2 : 16;
+        g_shared_warned = (const Binding **)realloc(g_shared_warned,
+                                                    g_cap_shared_warned * sizeof *g_shared_warned);
+    }
+    g_shared_warned[g_n_shared_warned++] = b;
+    const char *nm = b->name ? b->name->name : "?";
+    diag_emit_with_code(DIAG_WARNING, sp, TUR_W0726_LAMBDA_SHARED_KEPT,
+                        "'%s' is used after it was handed to something that keeps it: the "
+                        "function value has two holders and nothing counts them, so it is "
+                        "never freed and what it captured leaks (said once per name; `tur "
+                        "explain TUR-W0726`)", nm);
+    return true;
+}
+/* `(do (tur_osig_closure_pin b) 0)`, or NULL. */
+static Expr *mk_pin(Os *os, Binding *b, Span sp) {
+    Elab *e = os->e;
+    Binding *tn = mk_local(e, "d", b->type, sp);
+    scope_add(e->scope, tn);
+    Expr *pin = osig_build_closure_pin(e, tn, sp);
+    Expr *zero = pin ? osig_build_zero(e, sp) : NULL;
+    if (!pin || !zero) return NULL;
+    osig_retarget(pin, tn, b);
+    Expr *items[2] = { pin, zero };
+    return mk_do(e, items, 2, zero->type, sp);
+}
+
 static void view_check(Os *os, const Binding *b, Span sp, const Type *ty) {
     Binding *r = b->osig_root;
     if (!r || b->osig_param_idx) return;
+    if (r->osig_role == ROLE_OWNER && r->osig_moved != MV_NO && share_fn(os, r, sp))
+        return;
     if (r->osig_role == ROLE_OWNER && r->osig_moved != MV_NO)
         refuse(os, sp, "a view is used after its owner was moved", r, ty);
     else if (b->osig_vgen != r->osig_gen)
@@ -1647,7 +1708,9 @@ static OVal walk_var(Os *os, Expr **slot, SCtx ctx) {
      * argument: this pass does not say its scope frees it) */
     if (fn_bind(b) && ctx == SX_USE && !g_head_walk) b->osig_plain = true;
     if (b->osig_role == ROLE_OWNER) {
-        if (b->osig_moved != MV_NO) refuse(os, x->span, "used after it was moved", b, &x->type);
+        if (b->osig_moved != MV_NO) {
+            if (!share_fn(os, b, x->span)) refuse(os, x->span, "used after it was moved", b, &x->type);
+        }
         else if (b->osig_fmoved)
             refuse(os, x->span, "used whole after a field was moved out of it", b, &x->type);
         v.root = b;
@@ -2077,6 +2140,11 @@ static void fly_note(OFly *fl, uint32_t *n, OVal v, Span sp) {
 static void fly_check(Os *os, const OFly *fl, uint32_t n) {
     for (uint32_t i = 0; i < n; i++) {
         const Binding *r = fl[i].r;
+        /* (an operand that views a lambda a later operand hands on: the
+         * lambda is then one with two holders) */
+        if (r->osig_role == ROLE_OWNER && r->osig_moved != MV_NO && r->osig_gen == fl[i].gen &&
+            !(fl[i].deep && r->osig_pgen != fl[i].pgen) && share_fn(os, r, fl[i].sp))
+            continue;
         if ((r->osig_role == ROLE_OWNER && r->osig_moved != MV_NO) || r->osig_gen != fl[i].gen ||
             (fl[i].deep && r->osig_pgen != fl[i].pgen))
             refuse(os, fl[i].sp, "an operand views a value a later operand moves, assigns or changes",
@@ -2118,8 +2186,9 @@ static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
     else if (c->as.call_.fn_binding && !c->as.call_.fn_binding->is_global) {
         /* a local function value called by name is read like any other */
         Binding *hb = c->as.call_.fn_binding;
-        if (hb->osig_role == ROLE_OWNER && hb->osig_moved != MV_NO)
-            refuse(os, c->span, "used after it was moved", hb, &hb->type);
+        if (hb->osig_role == ROLE_OWNER && hb->osig_moved != MV_NO) {
+            if (!share_fn(os, hb, c->span)) refuse(os, c->span, "used after it was moved", hb, &hb->type);
+        }
         else if (hb->osig_role == ROLE_VIEW) {
             view_check(os, hb, c->span, &hb->type);
             if (!hb->osig_param_idx) {
@@ -2203,6 +2272,9 @@ static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
         if (!*as) continue;
         uint32_t bit = i < 32 ? 1u << i : 0;
         bool takes = known && (consumed & bit);
+        /* (hole 21: the callee frees what it takes over, and a function
+         * value's data is only freeable when it is a box) */
+        if (takes && !os->dry && late == 0) osig_mark_own_slot(*as);
         g_c_disc = c_disc;
         Binding *pr = (takes && i < 32 && tracked(os, &(*as)->type)) ? place_root(*as) : NULL;
         if ((pr != NULL) != (late == 1)) continue;
@@ -2499,6 +2571,10 @@ static void scope_end(Os *os, uint32_t from, Expr **bodyp, Span sp) {
         for (uint32_t i = from; i < os->n_live; i++) {
             Binding *b = os->live[i];
             if (!fn_bind(b) || b->osig_fn_fate == 2 || b->osig_fn_fate == 3) continue;
+            /* (one with more than one holder is nobody's to free here: the
+             * base compiler's scope-end free does not go through the header
+             * the mark replaced) */
+            if (b->osig_shared) { b->osig_fn_fate = 2; continue; }
             bool owned_here = b->osig_role == ROLE_OWNER && b->osig_moved == MV_NO &&
                               !b->osig_captured && b->type.kind == TY_FN && !b->is_poly_fn;
             b->osig_fn_fate = (owned_here && !b->osig_plain) ? 1 : 0;
@@ -2608,20 +2684,40 @@ static OVal walk_let(Os *os, Expr **slot, SCtx ctx) {
                 v.temp = NULL;
             }
         }
+        lb->binding->osig_let_bound = true;
         bind_role(os, lb->binding, v);
         if (lam && lb->binding->osig_role != ROLE_OWNER) caps_settle(os, lb->binding, 0);
     }
     OVal bv = walk(os, &l->as.let_.body, ctx);
     bv = scope_value(os, live0, bv, l->span, &l->type);
     scope_end(os, live0, &l->as.let_.body, l->span);
+    /* A lambda bound here that turned out to have more than one holder is
+     * marked never-freed right after it is bound, before a later binding's
+     * value can hand it to something that drops it: `p (do (pin g) 0)`. */
+    uint32_t n_temps = n_extra;   /* (the marks go ahead of the temporaries bound at the same place) */
+    for (uint32_t i = 0; !os->dry && i < l->as.let_.n; i++) {
+        Binding *sb = l->as.let_.bindings[i].binding;
+        if (!sb || !sb->osig_shared) continue;
+        Expr *pin = mk_pin(os, sb, l->span);
+        if (!pin) { refuse(os, l->span, "used after it was moved", sb, &sb->type); continue; }
+        Binding *pb = mk_local(e, "p", pin->type, l->span);
+        pb->let_init = pin;
+        extra = (LetBinding *)realloc(extra, (n_extra + 1) * sizeof *extra);
+        extra_at = (uint32_t *)realloc(extra_at, (n_extra + 1) * sizeof *extra_at);
+        extra[n_extra].binding = pb;
+        extra[n_extra].init = pin;
+        extra_at[n_extra++] = i + 1;   /* (before the next binding, or last) */
+    }
     if (!os->dry && n_extra) {
         uint32_t total = l->as.let_.n + n_extra;
         LetBinding *nbs = (LetBinding *)arena_alloc(e->arena, total * sizeof *nbs);
         uint32_t w = 0;
         for (uint32_t i = 0; i < l->as.let_.n; i++) {
-            for (uint32_t j = 0; j < n_extra; j++) if (extra_at[j] == i) nbs[w++] = extra[j];
+            for (uint32_t j = n_temps; j < n_extra; j++) if (extra_at[j] == i) nbs[w++] = extra[j];
+            for (uint32_t j = 0; j < n_temps; j++) if (extra_at[j] == i) nbs[w++] = extra[j];
             nbs[w++] = l->as.let_.bindings[i];
         }
+        for (uint32_t j = n_temps; j < n_extra; j++) if (extra_at[j] == l->as.let_.n) nbs[w++] = extra[j];
         l->as.let_.bindings = nbs;
         l->as.let_.n = total;
     }
@@ -2647,7 +2743,8 @@ static void join_arms(Os *os, OArm *arms, uint32_t k, uint32_t n, Span sp) {
             uint32_t m = arms[a].st[i];
             if (arms[a].dead || m == u || (m & ST_WHOLE)) continue;
             if (arms[a].v.k == OM_VIEW && arms[a].v.root == b) {
-                refuse(os, sp, "one path moves a local another path's value still views", b, NULL);
+                if (!((u & ST_WHOLE) && share_fn(os, b, sp)))
+                    refuse(os, sp, "one path moves a local another path's value still views", b, NULL);
                 continue;
             }
             if (os->dry) continue;
@@ -2999,6 +3096,10 @@ static OVal walk(Os *os, Expr **slot, SCtx ctx) {
         os->refusals = ref0;
         for (uint32_t i = 0; i < n; i++)
             if (st_get(os->live[i]) != before[i]) {
+                /* (a lambda handed on in every turn has as many holders) */
+                if (!(before[i] & ST_WHOLE) && st_get(os->live[i]) == ST_WHOLE &&
+                    share_fn(os, os->live[i], x->span))
+                    continue;
                 refuse(os, x->span, !(before[i] & ST_WHOLE) ? "a local is moved inside a loop"
                                                        : "a moved local is assigned inside a loop",
                        os->live[i], NULL);

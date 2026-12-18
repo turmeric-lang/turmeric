@@ -1,0 +1,14 @@
+;; expect: clean
+;; warns: none
+;; hole 21 with float arguments (the carrier a float signature goes through), 7.1 and 3.25
+(defstruct H [run : (fn [int] int) n : int])
+(defn wrap [f : (fn [int] int) n : int] : H (H f n))
+(defn call-and-drop [h : H] : int (+ ((. h run) 1) (. h n)))
+(defstruct HF [run : (fn [float] float) n : int])
+(defn wrapf [f : (fn [float] float) n : int] : HF (HF f n))
+(defn dropf [h : HF] : float ((. h run) 1.25))
+(defn t [k : float] : float
+  (let [h (fn [x : float] : float (+ x 0.5))
+        g (fn [x : float] : float (+ x k))]
+    (+ (dropf (wrapf h 1)) (dropf (wrapf g 2)))))
+(defn main [] : int (println (t 7.1)) (println (t 3.25)) 0)

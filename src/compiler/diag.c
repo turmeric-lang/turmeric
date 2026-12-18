@@ -481,6 +481,7 @@ const char *diag_code_to_string(DiagCode code) {
         case TUR_E0724_OWNER_NOT_PLACED:           return "TUR-E0724";
         case TUR_W0723_GLOBAL_NOT_SEND:            return "TUR-W0723";
         case TUR_W0725_GLOBAL_KEEPS_REPLACED:      return "TUR-W0725";
+        case TUR_W0726_LAMBDA_SHARED_KEPT:         return "TUR-W0726";
         case TUR_E0400_CONTRACT_VIOLATED:          return "TUR-E0400";
         case TUR_E0401_POSTCOND_VIOLATED:          return "TUR-E0401";
         /* No `default:` -- a member added to the enum without a case is a
@@ -705,6 +706,7 @@ DiagCode diag_code_from_string(const char *s) {
     if (strcmp(s, "TUR-E0724") == 0) return TUR_E0724_OWNER_NOT_PLACED;
     if (strcmp(s, "TUR-W0723") == 0) return TUR_W0723_GLOBAL_NOT_SEND;
     if (strcmp(s, "TUR-W0725") == 0) return TUR_W0725_GLOBAL_KEEPS_REPLACED;
+    if (strcmp(s, "TUR-W0726") == 0) return TUR_W0726_LAMBDA_SHARED_KEPT;
     if (strcmp(s, "TUR-E0400") == 0) return TUR_E0400_CONTRACT_VIOLATED;
     if (strcmp(s, "TUR-E0401") == 0) return TUR_E0401_POSTCOND_VIOLATED;
     return DIAG_CODE_NONE;
@@ -3909,6 +3911,33 @@ static const DiagExplanation diag_explanations_[] = {
       "change what it points at rather than replace it.  In a program that\n"
       "can start threads the reason is different and so is the code:\n"
       "TUR-W0721.  See docs/upcoming/owned-signatures-spike-plan.md.\n",
+    },
+    { TUR_W0726_LAMBDA_SHARED_KEPT,
+      "TUR-W0726: a function value with two holders is never freed\n"
+      "\n"
+      "Under --enable=owned-sig a lambda that captures has one owner, which\n"
+      "frees it and what it captured.  Handing it to something that keeps\n"
+      "it -- a struct field, a global, a function that stores it -- moves\n"
+      "it there.  A program that then uses the same name again has two\n"
+      "holders of one lambda, and nothing counts them:\n"
+      "\n"
+      "    (let [g (fn [x : int] : int (+ x k))]\n"
+      "      (register g)               ; g moves: register stores it\n"
+      "      (g 1))                     ; TUR-W0726: g again\n"
+      "\n"
+      "The program is accepted, and the lambda is marked so that no holder\n"
+      "frees it: it and everything it captured stay allocated until the\n"
+      "program ends.  It costs memory, never safety.  The warning is given\n"
+      "once per name.\n"
+      "\n"
+      "Where it matters -- the lambda is made in a loop -- the ways out are\n"
+      "to write the lambda once per holder (each is then its own value with\n"
+      "one owner), to give the holders a named top-level function (which\n"
+      "captures nothing and is never freed anyway), or to lend the lambda\n"
+      "to code that only calls it instead of storing it.  Only a name bound\n"
+      "to a function value is covered: a struct that holds a lambda and is\n"
+      "used after it moved is still refused (TUR-E0724).  See\n"
+      "docs/upcoming/owned-signatures-spike-plan.md.\n",
     },
     { TUR_E0724_OWNER_NOT_PLACED,
       "TUR-E0724: the owner of a value could not be placed\n"

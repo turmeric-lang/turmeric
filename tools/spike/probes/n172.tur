@@ -1,0 +1,14 @@
+;; expect: leak
+;; warns: TUR-W0726
+;; ...when the lambda came back from a call (a named function on one path, a fresh lambda on the other)
+(defstruct H [run : (fn [int] int) n : int])
+(defn wrap [f : (fn [int] int) n : int] : H (H f n))
+(defn call-and-drop [h : H] : int (+ ((. h run) 1) (. h n)))
+(defn inc [x : int] : int (+ x 1))
+(defn pick [c : bool] : (fn [int] int) (if c inc (fn [x : int] : int (+ x 2))))
+(defn t [k : int] : int
+  (let [h (pick (> k 15))]
+    (println (call-and-drop (wrap h 1)))
+    (println (call-and-drop (wrap h 2)))
+    (h k)))
+(defn main [] : int (println (t 10)) (println (t 20)) 0)

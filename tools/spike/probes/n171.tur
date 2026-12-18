@@ -1,0 +1,13 @@
+;; expect: leak
+;; warns: TUR-W0726
+;; ...when the lambda captures a vector: the vector is given up with it
+(defstruct H [run : (fn [int] int) n : int])
+(defn wrap [f : (fn [int] int) n : int] : H (H f n))
+(defn call-and-drop [h : H] : int (+ ((. h run) 1) (. h n)))
+(defn t [k : int] : int
+  (let [xs (vec-of 1 2 3)
+        g  (fn [x : int] : int (+ x (+ k (vec-len xs))))]
+    (println (call-and-drop (wrap g 1)))
+    (println (call-and-drop (wrap g 2)))
+    (+ (g 2) (vec-len xs))))
+(defn main [] : int (println (t 10)) (println (t 20)) 0)

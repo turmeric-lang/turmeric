@@ -1955,6 +1955,38 @@ bool ensure_fatbox_keep(EmitCtx *ctx) {
     return true;
 }
 
+/* owned-signatures-spike-plan: `tur_osig_closure_pin(h)` marks a function
+ * value never-freed.  The owned-sig pass calls it where it binds a lambda
+ * that turns out to have more than one holder (TUR-W0726): every holder
+ * drops the handle through its header, so a header that does nothing makes
+ * each of those drops a no-op -- the lambda and what it captured leak, and
+ * no holder can free it under another.
+ *
+ * What the header already is decides what it becomes, because the header
+ * also says what the box IS (emit_cps_ir's fat-callee probe reads it):
+ *   - NULL, a malloc'd { shim, orig } box that owns nothing: it becomes the
+ *     keep glue, which is what a static box of the same shape carries;
+ *   - the keep glue (a static or stack box): unchanged;
+ *   - anything else (a closure env's drop glue, a re-pack box's): a no-op
+ *     of its own, so the box still reads as "not a { shim, orig } box". */
+bool ensure_osig_pin(EmitCtx *ctx) {
+    if (!ctx || !ctx->thunk_typedefs) return false;
+    if (ctx->osig_pin_emitted) return true;
+    if (!ensure_fatbox_keep(ctx)) return false;
+    ctx->osig_pin_emitted = true;
+    buf_puts(ctx->thunk_typedefs,
+        "/* owned-sig: a function value with more than one holder is never freed. */\n"
+        "static void __tur_osig_pinned(void *__e) { (void)__e; }\n"
+        "static void tur_osig_closure_pin(void *__h) __attribute__((unused));\n"
+        "static void tur_osig_closure_pin(void *__h) {\n"
+        "    if (!__h) return;\n"
+        "    void (**__hdr)(void *) = ((void (**)(void *))__h) - 1;\n"
+        "    if (*__hdr == NULL) *__hdr = __tur_fatbox_keep;\n"
+        "    else if (*__hdr != __tur_fatbox_keep) *__hdr = __tur_osig_pinned;\n"
+        "}\n");
+    return true;
+}
+
 /* closure-stored-beyond-its-let-has-no-owner (a parameter the callee's result
  * takes over): the drop glue of a malloc'd { shim, fn, env } RE-PACK box, the
  * fat handle EX_POLY_TO_FAT mints over a `(fn ...)` parameter's { env, fn }
@@ -22262,6 +22294,7 @@ static int emit_program_inner(Buf *out, const Expr *program) {
     ctx.thunk_typedefs = &thunk_typedefs;
     ctx.fatbox_init = &fatbox_init;
     ctx.fatbox_defs = &fatbox_defs;
+    if (g_opt_owned_sig && elab_ownsig_pin_used()) (void)ensure_osig_pin(&ctx);
     ctx.indent = 4;
     ctx.tmp_n = 0;
     ctx.fn_params = NULL;
@@ -25921,6 +25954,7 @@ static int emit_implementation_inner(Buf *out, const char *module_name, const Ex
     ctx.thunk_typedefs = &thunk_typedefs2;
     ctx.fatbox_init = &fatbox_init2;
     ctx.fatbox_defs = &fatbox_defs2;
+    if (g_opt_owned_sig && elab_ownsig_pin_used()) (void)ensure_osig_pin(&ctx);
     ctx.indent = 4;
     ctx.tmp_n = 0;
     ctx.fn_params = NULL;

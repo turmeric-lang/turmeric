@@ -1,0 +1,12 @@
+;; expect: leak
+;; warns: TUR-W0726
+;; ...when the hand-over is in a later binding of the same let (the mark comes right after the lambda's own binding)
+(defstruct H [run : (fn [int] int) n : int])
+(defn wrap [f : (fn [int] int) n : int] : H (H f n))
+(defn call-and-drop [h : H] : int (+ ((. h run) 1) (. h n)))
+(defn t [k : int] : int
+  (let [g (fn [x : int] : int (+ x k))
+        n (call-and-drop (wrap g 1))
+        m (g 2)]
+    (+ n m)))
+(defn main [] : int (println (t 10)) (println (t 20)) 0)

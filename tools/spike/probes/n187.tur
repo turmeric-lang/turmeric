@@ -1,0 +1,16 @@
+;; expect: leak
+;; warns: TUR-W0726
+;; a lambda bound inside a loop and handed on twice in each turn: marked in each turn
+(defstruct H [run : (fn [int] int) n : int])
+(defn wrap [f : (fn [int] int) n : int] : H (H f n))
+(defn call-and-drop [h : H] : int (+ ((. h run) 1) (. h n)))
+(defn t [k : int] : int
+  (let [^mut i 0 ^mut s 0]
+    (while (< i 3)
+      (let [g (fn [x : int] : int (+ x (+ k i)))]
+        (set! s (+ s (call-and-drop (wrap g 1))))
+        (set! s (+ s (call-and-drop (wrap g 2))))
+        (set! s (+ s (g 3))))
+      (set! i (+ i 1)))
+    s))
+(defn main [] : int (println (t 10)) (println (t 20)) 0)

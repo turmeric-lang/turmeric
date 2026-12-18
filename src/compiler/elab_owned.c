@@ -33891,16 +33891,28 @@ bool osig_env_take(Elab *e, const Expr *lam, Binding *v) {
 /* Make the emitted program's own closure free (`tur_closure_drop`, in every
  * program's preamble) callable by name.  The declaration is elaborated for
  * its binding only: no prototype is emitted, the definition comes first. */
-void osig_closure_drop_setup(Elab *e) {
+/* An argument handed to a parameter the callee takes over: the callee drops
+ * the function value's data, so a plain function pointer has to travel in a
+ * box (ov_mark_own_slot: the emitter boxes it, and copies a carrier that
+ * would otherwise be the address of a local). */
+void osig_mark_own_slot(Expr *a) { ov_mark_own_slot(a); }
+static bool g_osig_pin_used;
+static void osig_extern_void_ptr(Elab *e, const char *cname) {
     Arena *a = e->arena;
     Span sp = {0};
-    const Symbol *nm = intern_cstr(e->st, "tur_closure_drop");
+    const Symbol *nm = intern_cstr(e->st, cname);
     if (scope_lookup(e->scope, nm)) return;
     Form *ps[2] = { form_sym(a, sp, intern_cstr(e->st, "h")),
                     form_keyword(a, sp, intern_cstr(e->st, "ptr")) };
     Form *ex[4] = { form_sym(a, sp, intern_cstr(e->st, "extern-c")), form_sym(a, sp, nm),
                     form_vec(a, sp, ps, 2), form_keyword(a, sp, intern_cstr(e->st, "void")) };
     (void)elab_form(e, form_list(a, sp, ex, 4));
+}
+void osig_closure_drop_setup(Elab *e) {
+    osig_extern_void_ptr(e, "tur_closure_drop");
+    /* (defined by the emitter when a program uses it: ensure_osig_pin) */
+    osig_extern_void_ptr(e, "tur_osig_closure_pin");
+    g_osig_pin_used = false;
 }
 
 /* The free of the node of the boxed sum `v` alone: what it held was taken
@@ -33922,7 +33934,25 @@ Expr *osig_build_node_release(Elab *e, Binding *v, Span span) {
 /* The free of the function value the local `v` holds, elaborated by name:
  * `(tur_closure_drop (:: v ptr))`, the C function every lambda's free goes
  * through (it does nothing for a named function's constant box). */
+static Expr *osig_build_closure_call(Elab *e, Binding *v, Span span, const char *cname);
 Expr *osig_build_closure_drop(Elab *e, Binding *v, Span span) {
+    return osig_build_closure_call(e, v, span, "tur_closure_drop");
+}
+/* Mark the function value `v` never-freed (emit_module.c's ensure_osig_pin
+ * has the header rule).  For a lambda the pass found more than one holder
+ * of; every later drop of it, by any of them, then does nothing. */
+bool elab_ownsig_pin_used(void) { return g_osig_pin_used; }
+Expr *osig_build_closure_pin(Elab *e, Binding *v, Span span) {
+    Expr *x = osig_build_closure_call(e, v, span, "tur_osig_closure_pin");
+    if (x) g_osig_pin_used = true;
+    return x;
+}
+/* (the literal a let binds beside the pin, so the pin can sit between two
+ * of its bindings: `p (do (pin g) 0)`) */
+Expr *osig_build_zero(Elab *e, Span span) {
+    return elab_form(e, form_int(e->arena, span, 0));
+}
+static Expr *osig_build_closure_call(Elab *e, Binding *v, Span span, const char *cname) {
     Arena *a = e->arena;
     /* (through the carrier word: a cast of a function-typed NAME straight
      * to `ptr` is a change of representation, which builds a new handle
@@ -33933,7 +33963,7 @@ Expr *osig_build_closure_drop(Elab *e, Binding *v, Span span) {
     Form *asc[3] = { form_sym(a, span, intern_cstr(e->st, "::")),
                      form_list(a, span, asw, 3),
                      form_sym(a, span, intern_cstr(e->st, "ptr")) };
-    Form *cl[2] = { form_sym(a, span, intern_cstr(e->st, "tur_closure_drop")),
+    Form *cl[2] = { form_sym(a, span, intern_cstr(e->st, cname)),
                     form_list(a, span, asc, 3) };
     bool sflag = g_opt_owned_containers;
     bool sb = g_ov_building_drop;

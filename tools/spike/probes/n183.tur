@@ -1,0 +1,20 @@
+;; expect: clean
+;; warns: TUR-W0726
+;; ...the same with no use of the lambda after the loop: two turns are two holders
+(defstruct H [run : (fn [int] int) n : int])
+(defn wrap [f : (fn [int] int) n : int] : H (H f n))
+(defn call-and-drop [h : H] : int (+ ((. h run) 1) (. h n)))
+(def ^mut held : (Vec H) (vec-new))
+(defn t [k : int] : int
+  (let [xs (vec-of 1 2 3)
+        g  (fn [x : int] : int (+ x (+ k (vec-len xs))))
+        ^mut i 0]
+    (while (< i 2)
+      (vec-push! held (wrap g i))
+      (set! i (+ i 1)))
+    k))
+(defn main [] : int
+  (println (t 10))
+  (println ((. (vec-get held 0) run) 5))
+  (println ((. (vec-get held 1) run) 6))
+  0)
