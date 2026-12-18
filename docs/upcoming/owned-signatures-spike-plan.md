@@ -509,6 +509,7 @@ enable `owned-containers` themselves are left out, which leaves 4,831.
 | 20 (casts into known callees, library equality leaves, one instance for a static dispatch; **built and run with ASan**) | 4,644 | 170 | 7 | 0 | 11 |
 | 21 (three leaks nothing reported; built and run with ASan) | 4,644 | 170 | 7 | 0 | 11 |
 | 22 (a lambda a call handed back freed on the pass's word alone; ASan) -- **one new wrong answer, a use after free** | 4,642 | 170 | 8 | 0 | 12 |
+| 23 (... only from a callee the pass vouches for; ASan) | 4,644 | 170 | 7 | 0 | 11 |
 
 (SNAPSHOT: the program is right and only its `expected.c` differs. Run 5 has
 one more fixture, added with it. Runs 9 to 11's own summaries say 4,569 or 4,568 (run 12's says 4,572, run 13's 4,569, runs 14 and 15's 4,572, run 16's 4,571, runs 17 and 18's 4,572, run 19's 4,619): the
@@ -543,6 +544,9 @@ after free (see "A lambda a call handed back" above for the cause and the
 narrowed rule). The twelfth snapshot is `let-tail-noncapturing-lambda-fat-temp`,
 whose emitted C gained a free and whose output is right. Its own summary
 says 4,641.
+
+Run 23, with the narrowed rule, has the same seven WRONG, 170 refused and
+11 snapshots as run 21, fixture for fixture. Its own summary says 4,642.
 
 Run 19's 47 fixtures that went from refused to passing were also built
 with ASan and run one by one, since the suite compares output only: no
