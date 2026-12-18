@@ -1,0 +1,16 @@
+;; expect: clean
+;; A call written above the callee's definition hands a node over as a plain
+;; word; the callee's own parameter says what it is.  `later` only reads its
+;; list, so `weigh` still owns the one it was handed and frees it (and the
+;; vectors in it) when it returns.
+(defdata L (Nil) (Cons (Vec int) L))
+(defn size [l : &L k : int] : int
+  (match l
+    (Nil) k
+    (Cons v rest) (size &rest (+ k (vec-len v)))))
+(defn weigh [l : L] : int (+ (later l) 1))
+(defn later [l : L] : int (size &l 0))
+(defn main [] : int
+  (println (weigh (Cons (vec-of 1 2) (Cons (vec-of 3 4 5) (Nil)))))
+  (println (weigh (Nil)))
+  0)

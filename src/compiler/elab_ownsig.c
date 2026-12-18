@@ -1484,8 +1484,21 @@ static bool dict_join(Os *os, const Expr *c, uint8_t *ret, uint32_t *ret_params,
     if (!method_slot(os, fb, &tc, &midx)) DJ_NO("representative is no instance method");
     bool all_owned = true, any_g = false;
     g_dj_reads = false;
+    /* A call the compiler resolved to one instance (`(.eq? a b)` on two
+     * vectors) runs that instance and no other: only its summary counts.
+     * (`fb` is that instance's method; a call through a dictionary value
+     * names a representative, and joins them all.) */
+    const FnDef *only = NULL;
+    if (call_dispatch_is_static(c))
+        for (const TypeClassInstance *in = os->e->typeclass_env.instances; in && !only; in = in->next)
+            if (in->typeclass == tc && midx < in->n_method_impls && in->method_impls[midx] &&
+                (in->method_impls[midx]->binding == fb ||
+                 (in->method_impls[midx]->binding && in->method_impls[midx]->binding->name &&
+                  in->method_impls[midx]->binding->name == fb->name)))
+                only = in->method_impls[midx];
     for (const TypeClassInstance *in = os->e->typeclass_env.instances; in; in = in->next) {
         if (in->typeclass != tc) continue;
+        if (only && (midx >= in->n_method_impls || in->method_impls[midx] != only)) continue;
         if (midx >= in->n_method_impls || !in->method_impls[midx]) DJ_NO("an instance has no body for it");
         FnDef *m = in->method_impls[midx];
         OsFn *f = fn_find(m);
@@ -1919,6 +1932,32 @@ static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
                     refuse(os, (*as)->span, "an argument views a local another argument hands over", pr,
                            NULL);
         }
+        if ((*as)->kind == EX_ASCRIBE && (*as)->as.ascribe_.inner && !tracked(os, &(*as)->type) &&
+            tracked(os, &(*as)->as.ascribe_.inner->type)) {
+            /* A cast to a plain word on the way into a callee hands the
+             * value to nobody -- unless the callee is known to take it as
+             * what it is.  Two callees are:
+             *  - a library predicate (leaf_predicate), which reads the word (a
+             *    function value too, when the predicate declares it `^borrow`:
+             *    the comparator `(.eq? v w)` makes for two vectors of
+             *    vectors is then freed after the call);
+             *  - a function with a body whose own parameter has the value's
+             *    type.  A call written before the callee's definition is
+             *    typed that way (`(show (thead cs))` above `(defn show [t :
+             *    Tree] ...)`): the cast is how the word travels, and the
+             *    callee's summary says what happens to the parameter. */
+            bool through = leaf_pred && !(c_given & bit);
+            const Binding *tfb = c->as.call_.fn_binding;
+            if (!through && known && !opaque && !dyn_dict(c) && !c->as.call_.fn_expr && tfb &&
+                tfb->is_global && !tfb->closure_fn_binding && fn_has_body(tfb)) {
+                const FnDef *tf = tfb->source_fn_def;
+                const Binding *tp = i < tf->n_params ? tf->params[i] : NULL;
+                through = tp && !tf->is_variadic && tp->type.kind != TY_TYVAR &&
+                          tracked(os, &tp->type) &&
+                          type_eq(tp->type, (*as)->as.ascribe_.inner->type);
+            }
+            if (through) as = &(*as)->as.ascribe_.inner;
+        }
         /* (a function value the callee hands straight back is the call's
          * value: it goes where the call's value goes, below) */
         bool fn_pass = fnish(*as) && !takes && !opaque && !(c_given & bit) && pass_one &&
@@ -1934,29 +1973,6 @@ static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
             garg_check(os, c_sets, fv, (*as)->span);
             fly_note(fly, &n_fly, fv, (*as)->span);
             continue;
-        }
-        if ((*as)->kind == EX_ASCRIBE && (*as)->as.ascribe_.inner && !tracked(os, &(*as)->type) &&
-            tracked(os, &(*as)->as.ascribe_.inner->type)) {
-            /* A cast to a plain word on the way into a callee hands the
-             * value to nobody -- unless the callee is known to take it as
-             * what it is.  Two callees are:
-             *  - a library predicate (leaf_predicate), which reads the word;
-             *  - a function with a body whose own parameter has the value's
-             *    type.  A call written before the callee's definition is
-             *    typed that way (`(show (thead cs))` above `(defn show [t :
-             *    Tree] ...)`): the cast is how the word travels, and the
-             *    callee's summary says what happens to the parameter. */
-            bool through = leaf_pred;
-            const Binding *tfb = c->as.call_.fn_binding;
-            if (!through && known && !opaque && !dyn_dict(c) && !c->as.call_.fn_expr && tfb &&
-                tfb->is_global && !tfb->closure_fn_binding && fn_has_body(tfb)) {
-                const FnDef *tf = tfb->source_fn_def;
-                const Binding *tp = i < tf->n_params ? tf->params[i] : NULL;
-                through = tp && !tf->is_variadic && tp->type.kind != TY_TYVAR &&
-                          tracked(os, &tp->type) &&
-                          type_eq(tp->type, (*as)->as.ascribe_.inner->type);
-            }
-            if (through) as = &(*as)->as.ascribe_.inner;
         }
         if (!tracked(os, &(*as)->type) && !fn_pass) { (void)walk(os, as, SX_USE); continue; }
         /* this pass decides who frees a tracked argument of a known callee:
@@ -2513,11 +2529,19 @@ static OVal walk(Os *os, Expr **slot, SCtx ctx) {
             /* a cast that makes a tracked value out of a plain word: where it
              * came from cannot be read off the code, so nothing is assumed
              * about the function */
+            OVal z = { OM_VIEW, &g_groot, false, NULL, 0, true, false };
+            const Expr *in = x->as.ascribe_.inner;
+            if (in->kind == EX_VAR && in->as.var.binding && !in->as.var.binding->is_mut &&
+                cur_param(os, in->as.var.binding))
+                /* ... except a parameter of this function typed a plain word
+                 * (an instance method written `(eq? [x y] ... (:: x (Vec A)))`):
+                 * the word is the caller's argument, so the value is one
+                 * nobody here owns -- it can be read, and not kept */
+                return finish(os, slot, z, ctx);
             os->gen_ctx = SX_USE;
             os->gen_give = true;
             generic_visit(x->as.ascribe_.inner, os);
             if (os->cur && !os->cur->opaque) { os->cur->opaque = true; g_changed = true; }
-            OVal z = { OM_VIEW, &g_groot, false, NULL, 0, true, false };
             return finish(os, slot, z, ctx);
         }
         /* (an ascription that erases the type hands the value to nobody) */

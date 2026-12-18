@@ -39,6 +39,7 @@ directory is worse for triage than no index.
 | Report | Severity | Notes |
 | --- | --- | --- |
 | [fn-value-from-indirect-call-bound-as-bare-fn-pointer](fn-value-from-indirect-call-bound-as-bare-fn-pointer.md) | medium (segfault, no flags needed) | `(let [outer (vec-get hs 0) inner (outer)] (inner))` with `outer : (fn [] (fn [] int))`: `inner` is emitted as a bare C function pointer and called with no env, but it is a closure handle. The direct-call twin is right. Not verified in the 2026-08-01 sweep (filed later). |
+| [eq-synth-comparator-box-never-freed](eq-synth-comparator-box-never-freed.md) | low (leak, 24 B per comparison, no flags needed) | `(.eq? v w)` on two vectors of vectors, or on two maps keyed by strings: the comparator the compiler writes for the elements is boxed with `malloc` (`box_synth_comparator`, `elab_typeclasses.c:394`) and never freed, because the synthesized call bypasses `elab_call`, where such a box would go on the C stack. |
 
 ## Found measuring for the per-thread cycle collector plan (filed 2026-12-17)
 

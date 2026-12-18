@@ -1,0 +1,15 @@
+;; expect: clean
+;; The same for vectors, and for fresh values compared where they are made:
+;; each is freed after the comparison.
+(defn mk [n : int] : (Vec int) (vec-of n 2 3))
+(defn same [a : (Vec int) b : (Vec int)] : bool (.eq? a b))
+(defn main [] : int
+  (let [a (vec-of 1 2 3)
+        b (vec-of 1 2 3)]
+    (println (if (.eq? a b) 1 0))
+    (println (if (.eq? a b) 1 0))
+    (println (if (same a b) 1 0))
+    (println (if (.eq? (mk 1) (mk 1)) 1 0))
+    (println (if (.eq? a (mk 9)) 1 0))
+    (println (vec-len a)))
+  0)

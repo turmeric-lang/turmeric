@@ -1,0 +1,22 @@
+;; expect: leak
+;; A `^copy` type that reaches itself through a list holds no closure, and
+;; the language gives it no drop code: subtrees are shared freely, and the
+;; nodes leak (the guide's answer is a region).  The list built here and
+;; only read is still freed, while the trees it listed live on.
+(load "stdlib/list-typed.tur")
+(defdata ^heap ^copy Tree (Leaf int) (Node (Cons Tree)))
+(defn total-kids [cs : (Cons Tree)] : int
+  (if (tnil? cs) 0 (+ (total (thead cs)) (total-kids (ttail cs)))))
+(defn total [t : Tree] : int
+  (match t
+    (Leaf v)  v
+    (Node cs) (+ 1 (total-kids cs))))
+(defn main [] : int
+  (let [l (Leaf 3)
+        n (Node (tcons-of l (tcons-of l (tnil))))
+        m (Node (tcons-of n (tcons-of l (tnil))))]
+    (println (total n))
+    (println (let [tmp (tcons-of n (tcons-of m (tnil)))] (total-kids tmp)))
+    (println (total m))
+    (println (total l)))
+  0)

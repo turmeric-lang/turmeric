@@ -20,8 +20,8 @@
 #
 # Without --asan the fixture programs carry no sanitizer, so WRONG
 # undercounts: a use-after-free that happens to print the right answer
-# passes.  --asan builds every fixture program (and the runtime, from source)
-# with AddressSanitizer, so a double free or a use after free aborts the
+# passes.  --asan builds every fixture program with AddressSanitizer (the
+# Debug build's runtime archive carries it), so a double free or a use after free aborts the
 # program and the fixture lands in WRONG; asan.txt then lists the fixtures
 # whose stderr holds an AddressSanitizer report.  Leak detection is off in
 # that mode -- leaks are tools/spike/owned-score.sh's question -- and a
@@ -56,8 +56,8 @@ if [ -z "$LOG" ]; then
     if [ "$ASAN" = 1 ]; then
         # run.sh's own warning set (its ratchet self-test needs
         # -Wfloat-conversion), at -O1 -g with ASan.
-        echo "owned-suite: running tests/run.sh with $FLAG under ASan" >&2
-        ASAN_OPTIONS=detect_leaks=0 TUR_RUNTIME=source \
+        echo "owned-suite: running tests/run.sh with $FLAG under ASan (about forty minutes)" >&2
+        ASAN_OPTIONS=detect_leaks=0 \
         TUR_CC_FLAGS="-O1 -g -std=c99 -Wall -Wfloat-conversion -Werror=implicit-function-declaration -fno-strict-aliasing -fsanitize=address -L$ROOT/build/src" \
         TUR="$OUT/wrap/tur" bash tests/run.sh > "$LOG" 2>&1
     else

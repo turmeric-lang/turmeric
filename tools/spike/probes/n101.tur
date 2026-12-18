@@ -1,0 +1,13 @@
+;; expect: clean
+;; A library predicate written in C and declared `#fx{}` reads the words it
+;; is handed: two maps compared twice are still the caller's, and are freed.
+(defn main [] : int
+  (let [a (map-assoc (map-assoc (:: (map-new) (Map int int)) 1 1) 2 2)
+        b (map-assoc (map-assoc (:: (map-new) (Map int int)) 1 1) 2 2)
+        c (map-assoc (:: (map-new) (Map int int)) 3 4)
+        d (map-assoc (:: (map-new) (Map int int)) 3 5)]
+    (println (if (.eq? a b) 1 0))
+    (println (if (.eq? a a) 1 0))
+    (println (map-eq? c d (fn [x : int y : int] : bool (= x y))))
+    (println (map-eq? c c (fn [x : int y : int] : bool (= x y)))))
+  0)

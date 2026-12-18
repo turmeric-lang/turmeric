@@ -136,6 +136,42 @@ Rules added after the first measurement:
   inferred: for the library's instances (their classes are every
   program's; one that keeps a parameter is left unchecked, as before), for
   a parameter typed `&T` or `^borrow`, and for a value of a type parameter.
+- **A cast to a plain word on the way into a callee is not always a
+  give-away.** `(:: v :int)` hands `v` to nobody: the value leaves its type,
+  so nothing can say who frees it, and the caller never does. Three callees
+  are known to take the word as what it is, and the argument under the cast
+  is then lent like any other:
+  - a library predicate written in C and declared `#fx{}` with a `bool`
+    value (`map-eq-raw?`, `vec-eq?`, `set-eq?`). A function with no effect
+    whose value is a truth value has nowhere to keep a word. (Only `bool`:
+    `grid-set!` and the `-free` leaves are declared `#fx{}` too, and a
+    word-valued one may hand the argument back inside its value, as the
+    HAMT setters do.) Comparing two maps twice was refused -- `map-eq?`
+    passes them to `map-eq-raw?` as words, so it was read as keeping both
+    -- and comparing two vectors leaked them (probes `n101`, `n102`);
+  - a function with a body whose own parameter has the value's type. A call
+    written above the callee's definition is compiled against an untyped
+    signature, so a `^heap` value or a node travels as a word; the callee's
+    summary says what happens to the parameter (probes `n103`, `n104`);
+  - a call the compiler resolved to one instance of a method (`(.eq? a b)`
+    on two vectors) is judged by that instance alone. It used to be joined
+    with every instance of the class, and one library instance the pass
+    leaves unchecked (the untyped list's `Eq`) made every `.eq?` in every
+    program an unknown call.
+- **A parameter typed a plain word and cast to a type is a value nobody
+  here owns.** `(definstance Eq [Vec] (eq? [x y] ... (:: x (Vec A))))`: the
+  word is the caller's argument, so the cast value can be read and not
+  kept. Any other cast from a word to a tracked type still leaves the
+  function unchecked (where the word came from cannot be read off the code).
+- **A type that reaches itself through another type holds a closure only if
+  it does.** `(defdata ^heap ^copy Tree (Leaf int) (Node (Cons Tree)))` was
+  answered "may hold a closure" because the walk ran out of depth going
+  round the cycle, so every such type was treated as an owner with nothing
+  to free: the only effect was refusals (a shared subtree "used after it
+  was moved"). The walk now visits a definition once. Such a type owns
+  nothing -- the language gives a `^copy` recursive type no drop code
+  ([emitted-code-ownership-guide](../guides/emitted-code-ownership-guide.md)),
+  its nodes leak, and a region is the documented answer (probe `n105`).
 - **Inline C outside the library may keep an argument** it was not declared
   to borrow (`^borrow`) or own (`^own`): the caller never frees that
   argument. This is the assumption regions already make about inline C. The
@@ -318,8 +354,9 @@ bash tools/spike/owned-score.sh --enable=owned-containers    # the existing work
 bash tools/spike/owned-score.sh --enable=owned-sig           # this work
 SCORE_OUT=/tmp/out bash tools/spike/owned-score.sh --enable=owned-sig   # keep per-fixture output
 SCORE_FILTER='/owned-match-take$' bash tools/spike/owned-score.sh --enable=owned-sig
-bash tools/spike/owned-probes.sh                             # 132 programs, each clean, leaking or refused as its first line says (and warning or not, where a `;; warns:` line says)
+bash tools/spike/owned-probes.sh                             # 138 programs, each clean, leaking or refused as its first line says (and warning or not, where a `;; warns:` line says)
 bash tools/spike/owned-suite.sh --enable=owned-sig           # the whole suite, flag forced on
+bash tools/spike/owned-suite.sh --enable=owned-sig --asan    # the same, every fixture program built with ASan
 TUR_OSIG_TRACE=1 ./build/tur emit-c --enable=owned-sig FILE.tur >/dev/null   # summaries, unfreed reasons
 TUR_OSIG_TRACE=2 ...                                         # the same, library functions included
 ```

@@ -1,0 +1,11 @@
+;; expect: leak
+;; The same comparison on maps keyed by strings is no longer refused, and
+;; the maps are freed.  What leaks is the box the compiler makes for the
+;; value comparator it writes at such a call -- 24 bytes a comparison, with
+;; the flag off too (docs/reported/eq-synth-comparator-box-never-freed.md).
+(defn main [] : int
+  (let [a (map-assoc (map-assoc (:: (map-new) (Map cstr int)) "name" 1) "age" 2)
+        b (map-assoc (map-assoc (:: (map-new) (Map cstr int)) "name" 1) "age" 2)]
+    (println (if (.eq? a b) 1 0))
+    (println (if (.eq? a a) 1 0)))
+  0)
