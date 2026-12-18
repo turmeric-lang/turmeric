@@ -1,0 +1,15 @@
+;; expect: clean
+;; a program that can start a thread: a local container still frees what it
+;; discards, and a `^thread-local` global still frees what a set! replaces
+(load "stdlib/thread.tur")
+(def ^mut ^thread-local mine : (Vec int) (vec-new))
+(defn main [] : int
+  (let [rows (:: (vec-new) (Vec (Vec int)))
+        ^mut i 0]
+    (vec-push! rows (vec-of 1 2 3))
+    (while (< i 5)
+      (vec-set! rows 0 (vec-of 1 i 3))
+      (set! mine (vec-of i i))
+      (set! i (+ i 1)))
+    (println (+ (vec-len rows) (vec-len mine))))
+  0)

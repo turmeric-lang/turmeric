@@ -135,6 +135,15 @@ static bool    g_changed;
 static bool    g_trace;
 static Binding g_dry_owner;   /* stands for a hidden temporary on a dry walk */
 static Binding g_groot;       /* what a view of a global (or of an unknown call's value) views */
+/* The program can start a thread: it defines something from one of the
+ * stdlib modules that do (the base compiler's own test, passes/cps.c).
+ * Another thread may then be reading what a plain `^mut` global holds, so
+ * nothing a global lets go of is freed: not the value a `set!` replaces, and
+ * not an element a container reached through anything but a local owner (or
+ * a `^thread-local` global named outright) discards.  The program's race
+ * stays a race; it does not become a use-after-free. */
+static bool g_threads;
+bool cps_file_is_thread_module(uint16_t file_id);
 static uint32_t g_gen_ctr;
 static Binding g_caproot;     /* what a captured variable views: an owner out of sight */
 static bool    g_unk_sets, g_unk_reads;   /* what a call nobody can name may do */
@@ -1430,6 +1439,20 @@ static void fly_check(Os *os, const OFly *fl, uint32_t n) {
     }
 }
 
+/* (g_threads) the container `x` names is one no other thread reads. */
+static bool confined_container(const Expr *x) {
+    while (x) {
+        if (x->kind == EX_ASCRIBE) x = x->as.ascribe_.inner;
+        else if (x->kind == EX_BORROW_IMMUT) x = x->as.borrow_immut_.expr;
+        else if (x->kind == EX_BORROW_MUT) x = x->as.borrow_mut_.expr;
+        else break;
+    }
+    if (!x || x->kind != EX_VAR || !x->as.var.binding) return false;
+    const Binding *b = x->as.var.binding;
+    if (b->is_global) return b->is_thread_local;
+    if (b->osig_role == ROLE_VIEW && !b->osig_param_idx) b = b->osig_root;
+    return b && b != &g_groot && b != &g_caproot && !b->is_global && b->osig_role == ROLE_OWNER;
+}
 static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
     Expr *c = *slot;
     uint32_t n = c->as.call_.n_args;
@@ -1671,7 +1694,9 @@ static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
     }
     /* every container owns its elements: an operation that discards some
      * frees them */
-    if (!os->dry && !(os->cur && os->cur->opaque)) (void)osig_patch_elem_op(os->e, c);
+    if (!os->dry && !(os->cur && os->cur->opaque) &&
+        (!g_threads || (c->as.call_.n_args && confined_container(c->as.call_.args[0]))))
+        (void)osig_patch_elem_op(os->e, c);
     if (c_sets || c_reads || c_disc) os->g_touch++;
     if (c_sets) g_groot.osig_gen = ++g_gen_ctr;
     if (c_disc) g_groot.osig_pgen = ++g_gen_ctr;
@@ -2335,7 +2360,9 @@ static OVal walk(Os *os, Expr **slot, SCtx ctx) {
             if (st != 0 && os->g_touch != touch0)
                 refuse(os, x->span, "a global is taken apart while a call may read or assign a global", t,
                        &t->type);
-            if (!os->dry && !(st & ST_WHOLE)) {
+            if (!os->dry && !(st & ST_WHOLE) && g_threads && !t->is_thread_local) {
+                why_unfreed(os, "global-kept-threads", t, x->span);
+            } else if (!os->dry && !(st & ST_WHOLE)) {
                 Elab *e = os->e;
                 Expr *d = mk_drop(os, t, x->span);
                 if (d) {
@@ -2906,6 +2933,11 @@ void elab_ownsig_program(Elab *e, Expr **items, uint32_t n_items) {
     for (uint32_t i = 0; i < n_items; i++) slots_add(&sl, &items[i]);
     for (uint32_t i = 0; i < e->n_file_scope_defs; i++) slots_add(&sl, &e->file_scope_defs[i]);
     for (uint32_t i = 0; i < sl.n; i++) scan_visit(*sl.v[i], NULL);
+    g_threads = false;
+    for (uint32_t i = 0; i < g_n_fns && !g_threads; i++)
+        if (g_fns[i]->fd && g_fns[i]->fd->binding &&
+            cps_file_is_thread_module(g_fns[i]->fd->binding->span.file_id))
+            g_threads = true;
     Os os;
     memset(&os, 0, sizeof os);
     os.e = e;

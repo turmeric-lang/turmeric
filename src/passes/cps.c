@@ -1866,8 +1866,10 @@ void owned_place_set_keeps(uint32_t id, bool keeps);
 void owned_place_rebuild_finalize(Expr *program);
 void owned_rebuild_exclusive_finalize(Expr *program);
 
-/* Is `file_id` one of the stdlib modules that can start a thread? */
-static bool cps_file_is_thread_module(uint16_t file_id) {
+/* Is `file_id` one of the stdlib modules that can start a thread?  (Also
+ * asked by the owned-sig pass, elab_ownsig.c.) */
+bool cps_file_is_thread_module(uint16_t file_id);
+bool cps_file_is_thread_module(uint16_t file_id) {
     const char *path = diag_file_path(file_id);
     if (!path || !strstr(path, "stdlib/")) return false;
     const char *base = path;

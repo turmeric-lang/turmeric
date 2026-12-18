@@ -1,0 +1,32 @@
+;; expect: leak
+;; a program that can start a thread: an element a shared global container
+;; discards is kept too (another thread may be reading it)
+(load "stdlib/thread.tur")
+(defn slots-new [] : ptr<void>
+  ```c
+  int64_t *p = (int64_t *)calloc(1, sizeof(int64_t)); return (void *)p;
+  ```)
+(defn slots-free [p : ptr<void>] : nil
+  ```c
+  free(p);
+  ```)
+(def ^mut rows : (Vec (Vec int)) (vec-new))
+(defn reader [arg : ptr<void>] : ptr<void>
+  (let [^mut i 0
+        ^mut s 0]
+    (while (< i 2000000)
+      (set! s (+ s (vec-len (vec-get rows 0))))
+      (set! i (+ i 1))))
+  arg)
+(defn main [] : int
+  (vec-push! rows (vec-of 1 2 3))
+  (let [sa (slots-new)
+        t  (unsafe (thread-spawn-fn reader sa))
+        ^mut i 0]
+    (while (< i 20000)
+      (vec-set! rows 0 (vec-of 1 i 3))
+      (set! i (+ i 1)))
+    (unsafe (thread-join t))
+    (slots-free sa))
+  (println 1)
+  0)

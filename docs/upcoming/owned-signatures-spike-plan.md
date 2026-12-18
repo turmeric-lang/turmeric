@@ -171,6 +171,12 @@ Rules added after the first measurement:
   - *a function value its callee hands straight back* is the call's value
     and goes where the call's value goes: stored, it is a lambda stored,
     and what it captured must outlive the scope.
+- **A program that can start a thread keeps what a global lets go of.** A
+  program that defines anything from stdlib `thread`, `threadpool`,
+  `future`, `taskgroup`, `session` or `httpd` (the base compiler's own test)
+  frees neither the value a `set!` of a plain `^mut` global replaces nor an
+  element discarded by a container that is not a local owner or a
+  `^thread-local` global named outright. Another thread may be reading it.
 - **A struct that holds a lambda frees it.** A by-value struct's lambda
   fields are freed with the struct, field by field, like its container
   fields: at the end of its scope, on an early return, in the function that
@@ -192,7 +198,7 @@ bash tools/spike/owned-score.sh --enable=owned-containers    # the existing work
 bash tools/spike/owned-score.sh --enable=owned-sig           # this work
 SCORE_OUT=/tmp/out bash tools/spike/owned-score.sh --enable=owned-sig   # keep per-fixture output
 SCORE_FILTER='/owned-match-take$' bash tools/spike/owned-score.sh --enable=owned-sig
-bash tools/spike/owned-probes.sh                             # 75 programs, each clean, leaking or refused as its first line says
+bash tools/spike/owned-probes.sh                             # 78 programs, each clean, leaking or refused as its first line says
 bash tools/spike/owned-suite.sh --enable=owned-sig           # the whole suite, flag forced on
 TUR_OSIG_TRACE=1 ./build/tur emit-c --enable=owned-sig FILE.tur >/dev/null   # summaries, unfreed reasons
 TUR_OSIG_TRACE=2 ...                                         # the same, library functions included
@@ -212,7 +218,7 @@ emitted C that does not compile.
 | `--enable=owned-sig`, first measurement | 105 | 89 | 110 | 0 | 0 |
 | `--enable=owned-sig`, now | 152 | 47 | 105 | 0 | 0 |
 
-`elab_ownsig.c` is 2,999 lines (2,083 at the first measurement).
+`elab_ownsig.c` is 3,031 lines (2,083 at the first measurement).
 The default suite (`bash tests/run.sh`, flag off) was run on the tree of the
 last row below and passed, 5135 of 5135.
 
@@ -242,6 +248,7 @@ Score as rules were added (all on the same 304 programs):
 | the pass says when a let-bound lambda's scope frees it; holes 16 and 17 | 2,842 | 147 | 52 | 105 | 0 | 0 |
 | a lambda bound to a name borrows what it captures | 2,936 | 152 | 47 | 105 | 0 | 0 |
 | a struct that holds a lambda frees it; hole 18 | 2,999 | 154 | 46 | 104 | 0 | 0 |
+| a program that can start a thread keeps what a global lets go of; hole 19 | 3,031 | 154 | 46 | 104 | 0 | 0 |
 
 The count does not only go up: closing a hole turns CLEAN or LEAK programs
 into refusals (rows 4, 5 and 9). The two UNSOUND left before row 9 were not
@@ -268,9 +275,10 @@ enable `owned-containers` themselves are left out, which leaves 4,831.
 | 7 (the pass says when a lambda's scope frees it; holes 16, 17) | 4,567 | 253 | 2 | 0 | 9 |
 | 8 (a lambda bound to a name borrows what it captures) | 4,570 | 250 | 2 | 0 | 9 |
 | 9 (a struct that holds a lambda frees it; hole 18) | 4,572 | 246 | 2 | 0 | 11 |
+| 10 (the thread rule; hole 19) | 4,572 | 246 | 2 | 0 | 11 |
 
 (SNAPSHOT: the program is right and only its `expected.c` differs. Run 5 has
-one more fixture, added with it. Run 9's own summary says 4,569: the suite's
+one more fixture, added with it. Runs 9 and 10's own summaries say 4,569: the suite's
 log had three `PASS` lines run into another line, which the counter misses;
 they are counted here.)
 
@@ -563,6 +571,25 @@ one by the whole-suite run:
     `fnfield-of-temp-struct-released`; in a function that may perform, a
     struct whose only owned parts are lambdas is now left to the base
     compiler unless this pass moves it.
+
+Found by reading the existing implementation's whole-program rules against
+this pass, not by a test:
+
+19. A plain `^mut` global was freed on reassignment in every program. The
+    existing implementation does not free it in a program that can start a
+    thread (it warns, TUR-W0721), because another thread may be reading the
+    old value: the program's race would become a use-after-free. With this
+    pass it did: probe `n44`, one thread reassigning a global vector while
+    another reads it, was a heap-use-after-free under ASan. No fixture
+    caught it -- none races -- and neither whole-suite run could have. The
+    pass now uses the base compiler's own test for "can start a thread" and
+    keeps, in such a program, what a `set!` of a plain global replaces and
+    any element discarded by a container it cannot see is a local's or a
+    `^thread-local` global's (probes `n44` to `n46`). The other two
+    whole-program rules of the existing implementation were checked the
+    same way and hold: a continuation cannot be resumed twice outside the
+    cloneable ones, and an owner live across a `perform` is neither freed
+    nor movable here.
 
 The scorer had a hole of its own: a leak report ends the process before its
 buffered output is written, so LEAK programs' answers were not being
