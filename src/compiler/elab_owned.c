@@ -33423,7 +33423,7 @@ bool osig_type_boxed_sum(Elab *e, const Type *t) {
 bool osig_type_droppable(Elab *e, const Type *t) {
     OvKind k;
     int c = osig_drop_class(e, t, &k);
-    return c == 1 || c == 2 || c == 3;
+    return c == 1 || c == 2 || c == 3 || c == 4;
 }
 
 /* The fields of the by-value struct `t` that own memory, as a mask of field
@@ -33470,8 +33470,8 @@ Expr *osig_build_drop_fields(Elab *e, Binding *v, uint32_t mask, Span span) {
     g_opt_owned_containers = true;
     g_ov_open_elab = e;
     Expr *r = NULL;
-    if (cls == 1) {
-        r = ov_drop_call(e, v, NULL, kind, false, ov_elem_desc(&v->type),
+    if (cls == 1 || cls == 4) {
+        r = ov_drop_call(e, v, NULL, kind, cls == 4, ov_elem_desc(&v->type),
                          ov_mm_boxed_vals(&v->type), span);
     } else if (cls == 2) {
         r = ov_drop_call(e, v, NULL, OC_NONE, false, 0, false, span);
@@ -33543,15 +33543,16 @@ bool osig_patch_elem_op(Elab *e, Expr *x) {
     if ((ct->kind == TY_REF_IMMUT || ct->kind == TY_REF_MUT) && ct->as.ref_borrow.target_full)
         ct = ct->as.ref_borrow.target_full;
     OvKind kind;
-    if (osig_drop_class(e, ct, &kind) != 1) return false;
+    int ecls = osig_drop_class(e, ct, &kind);
+    if (ecls != 1 && ecls != 4) return false;
     bool sflag = g_opt_owned_containers;
     const Elab *so = g_ov_open_elab;
     g_opt_owned_containers = true;
     g_ov_open_elab = e;
     int64_t edesc = ov_elem_desc(ct);
     bool mmbox = ov_mm_boxed_vals(ct);
-    int64_t vec_owned = ov_elem_desc_bits(edesc);
-    int64_t mm_owned = mmbox ? 2 : ov_elem_desc_bits(edesc);
+    int64_t vec_owned = ecls == 4 ? 4 : ov_elem_desc_bits(edesc);
+    int64_t mm_owned = ecls == 4 ? 1 : mmbox ? 2 : ov_elem_desc_bits(edesc);
     bool did = false;
     uint32_t n = x->as.call_.n_args;
     if (kind == OC_VEC && vec_owned &&

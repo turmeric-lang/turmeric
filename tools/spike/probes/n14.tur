@@ -1,0 +1,10 @@
+;; expect: refused
+;; a lambda that captures a lambda, which is then pushed into a vector as well
+(defn main [] : int
+  (let [n (vec-len (vec-of 1 2 3))
+        f (fn [x : int] : int (+ x n))
+        g (fn [x : int] : int (f (f x)))
+        a (:: (vec-new) (Vec (fn [int] int)))]
+    (vec-push! a f)
+    (println (g 1))
+    0))

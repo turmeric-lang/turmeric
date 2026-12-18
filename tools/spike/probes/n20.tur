@@ -1,0 +1,12 @@
+;; expect: refused
+;; a lambda stored through an alias, then stored again by its own name
+(defn main [] : int
+  (let [n (vec-len (vec-of 1 2 3))
+        f (fn [x : int] : int (+ x n))
+        g f
+        a (:: (vec-new) (Vec (fn [int] int)))
+        b (:: (vec-new) (Vec (fn [int] int)))]
+    (vec-push! a g)
+    (vec-push! b f)
+    (println ((vec-get a 0) 1))
+    0))

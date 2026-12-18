@@ -1,0 +1,12 @@
+;; expect: clean
+;; a function that keeps its function parameter, handed a named function
+(defn inc [x : int] : int (+ x 1))
+(defn keep [fs : (Vec (fn [int] int)) f : (fn [int] int)] : int
+  (vec-push! fs f)
+  0)
+(defn main [] : int
+  (let [a (:: (vec-new) (Vec (fn [int] int)))]
+    (keep a inc)
+    (keep a inc)
+    (println ((vec-get a 1) 4))
+    0))

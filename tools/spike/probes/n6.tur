@@ -1,0 +1,10 @@
+;; expect: clean
+;; a mutable map of capturing lambdas: one replaced, all freed with the map
+(defn main [] : int
+  (let [n (vec-len (vec-of 1 2 3))
+        m (:: (mutmap-new) (MutableMap int (fn [int] int)))]
+    (mutmap-set! m (hash 1) 1 (fn [x : int] : int (+ x n)))
+    (mutmap-set! m (hash 2) 2 (fn [x : int] : int (* x n)))
+    (mutmap-set! m (hash 1) 1 (fn [x : int] : int (- x n)))
+    (println (mutmap-len m))
+    0))

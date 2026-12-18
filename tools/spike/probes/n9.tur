@@ -1,0 +1,9 @@
+;; expect: clean
+;; an element replaced: the vector frees the lambda it held
+(defn main [] : int
+  (let [n (vec-len (vec-of 1 2 3))
+        a (:: (vec-new) (Vec (fn [int] int)))]
+    (vec-push! a (fn [x : int] : int (+ x n)))
+    (vec-set! a 0 (fn [x : int] : int (* x n)))
+    (println ((vec-get a 0) 5))
+    0))

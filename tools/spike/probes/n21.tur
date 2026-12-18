@@ -1,0 +1,12 @@
+;; expect: refused
+;; a copyable struct holding a lambda, pushed into two vectors
+(defstruct ^copy Button [label : int run : (fn [int] int)])
+(defn main [] : int
+  (let [n (vec-len (vec-of 1 2 3))
+        b (Button 1 (fn [x : int] : int (+ x n)))
+        v (:: (vec-new) (Vec Button))
+        w (:: (vec-new) (Vec Button))]
+    (vec-push! v b)
+    (vec-push! w b)
+    (println (vec-len v))
+    0))

@@ -231,9 +231,29 @@ static bool holds_closure(const Type *t, int depth) {
     }
     return false;
 }
+/* Is the binding a function value?  (A function-typed parameter passed as a
+ * {code, data} pair is typed a plain word, and marked.) */
+static bool fn_bind(const Binding *b) {
+    return b && ((b->type.kind == TY_FN && !b->type.as.fn.cfnptr) || b->is_poly_fn);
+}
+/* Is the expression a function value, whatever its node is typed?  (A
+ * change of representation around one is typed a plain word.) */
+static bool fnish(const Expr *x) {
+    for (int d = 0; x && d < 8; d++) {
+        if (x->type.kind == TY_FN) return !x->type.as.fn.cfnptr;
+        if (x->kind == EX_VAR) return fn_bind(x->as.var.binding);
+        if (x->kind == EX_POLY_WRAP) x = x->as.poly_wrap_.inner;
+        else if (x->kind == EX_POLY_TO_FAT) x = x->as.poly_to_fat_.inner;
+        else if (x->kind == EX_FN_TO_FAT) x = x->as.fn_to_fat_.inner;
+        else return false;
+    }
+    return false;
+}
 static bool tracked(Os *os, const Type *t) {
     if (!t) return false;
-    if (t->kind == TY_FN) return false;   /* (a bare function value has its own rules) */
+    /* (a function value: a lambda's captured data has one owner, like any
+     * other heap value; a C function pointer owns nothing) */
+    if (t->kind == TY_FN) return !t->as.fn.cfnptr;
     /* (a borrow of a tracked value is a view of it) */
     if (borrowy(t)) return t->as.ref_borrow.target_full && tracked(os, t->as.ref_borrow.target_full);
     /* (a generic type that mentions a type parameter may own anything) */
@@ -421,6 +441,12 @@ static Expr *mk_drop(Os *os, Binding *b, Span sp) {
         os->n_drops++;
         return rel;
     }
+    if (fn_bind(b)) {
+        /* a lambda nothing took: the base compiler frees one it can see
+         * never left its scope; this pass adds no free of its own */
+        why_unfreed(os, "lambda-left-to-base", b, sp);
+        return NULL;
+    }
     if (!osig_type_droppable(e, &b->type)) {
         os->n_leak_nodrop++;
         why_unfreed(os, "no-glue", b, sp);
@@ -592,7 +618,7 @@ static void place_drops(Os *os, Expr **slot, Binding **bs, uint32_t n) {
                 for (uint32_t a = 0; a < x->as.call_.n_args && !r.hit; a++) {
                     const Expr *arg = x->as.call_.args[a];
                     /* (a plain value is computed before the free) */
-                    if (arg && (arg->type.kind == TY_FN || tracked(os, &arg->type)))
+                    if (arg && (fnish(arg) || tracked(os, &arg->type)))
                         refs_visit(arg, &r);
                 }
                 reads = r.hit;
@@ -673,6 +699,14 @@ static void ret_note_f(Os *os, uint8_t k, uint32_t params, uint32_t fld) {
 static void refuse(Os *os, Span sp, const char *why, const Binding *b, const Type *t);
 /* The function needs to own parameter `p` (or a part of it): its summary
  * says so, and the next round walks it as an owner. */
+/* Is `b` a parameter of the function being walked?  (A consumed one is an
+ * owner there, with no parameter index.) */
+static bool cur_param(const Os *os, const Binding *b) {
+    if (!os->cur || !os->cur->fd) return false;
+    const FnDef *fd = os->cur->fd;
+    for (uint32_t i = 0; i < fd->n_params; i++) if (fd->params[i] == b) return true;
+    return false;
+}
 static void consume_param(Os *os, Binding *p, Span sp, const Type *ty) {
     if (p->is_borrow || borrowy(&p->type) ||
         (os->cur && (os->cur->is_closure || os->cur->is_method))) {
@@ -688,8 +722,8 @@ static bool user_fn(const Os *os) {
 }
 static void why_unfreed(Os *os, const char *why, const Binding *b, Span sp) {
     if (os->dry || !g_trace || !user_fn(os)) return;
-    fprintf(stderr, "osig: unfreed %s '%s' line %u (type kind %d%s)\n", why,
-            b && b->name ? b->name->name : "?", (unsigned)sp.line, b ? (int)b->type.kind : -1,
+    fprintf(stderr, "osig: unfreed %s '%s' line %u (type %s%s)\n", why,
+            b && b->name ? b->name->name : "?", (unsigned)sp.line, b ? type_name(b->type) : "?",
             b && elab_type_is_ground(&b->type) ? ", ground" : "");
 }
 static void give(Os *os, OVal v) {
@@ -816,7 +850,9 @@ static void unstamp(Expr *x) {
  * The caller wraps the reader with temp_close. */
 static OTemp temp_open(Os *os, Expr **slot) {
     OTemp t = { NULL, NULL, os->n_live };
-    if (os->dry) {
+    /* (a function value is not hoisted: the base compiler frees a lambda
+     * it can see never leaves its expression) */
+    if (os->dry || (*slot)->type.kind == TY_FN) {
         t.b = &g_dry_owner;
         g_dry_owner.osig_role = ROLE_OWNER;
         g_dry_owner.osig_moved = MV_NO;
@@ -882,15 +918,22 @@ static OVal walk_var(Os *os, Expr **slot, SCtx ctx) {
         /* a named function used as a value */
         OsFn *f = fn_register(b->source_fn_def, false);
         if (f && !f->addr_taken) { f->addr_taken = true; g_changed = true; }
-        return OV_NONE;
+        /* (it captures nothing: there is nothing to free, and any number
+         * of places may hold it) */
+        if (!tracked(os, &x->type)) return OV_NONE;
+        OVal st = { OM_BOT, NULL, false, NULL, 0, false, true };
+        if (ctx == SX_RET) os->ret_null = true;
+        return st;
     }
-    if (x->type.kind == TY_FN) {
-        /* a function value kept or handed back: its parameter is retained */
-        if (b->osig_param_idx && (ctx == SX_STORE || ctx == SX_RET || ctx == SX_GIVE))
-            consume_param(os, b, x->span, NULL);
-        return OV_NONE;
+    if (b->is_global && b->source_fn_def && x->type.kind == TY_FN) {
+        /* (a library or C function by name: the same) */
+        OVal st = { OM_BOT, NULL, false, NULL, 0, false, true };
+        if (ctx == SX_RET) os->ret_null = true;
+        return st;
     }
-    if (!tracked(os, &x->type)) return OV_NONE;
+    /* (a function-typed parameter read as its {code, data} pair is typed a
+     * plain word at the read: it is still the parameter) */
+    if (!tracked(os, &x->type) && !fn_bind(b)) return OV_NONE;
     OVal v = { OM_VIEW, NULL, false, NULL, 0, false, false };
     if (b->osig_role == ROLE_BOT) {
         v.k = OM_BOT;
@@ -1133,7 +1176,7 @@ static bool eff_visit(const Expr *x, void *ud) {
         const Binding *b = x->as.var.binding;
         if (b && b->is_global && fn_has_body(b)) eff_fn(q, fn_register(b->source_fn_def, false));
         else if (b && b->is_global && b->source_fn_def) { /* a leaf: touches no global */ }
-        else if (b && b->osig_param_idx && b->type.kind == TY_FN) q->os->calls_param = true;
+        else if (b && fn_bind(b) && cur_param(q->os, b)) q->os->calls_param = true;
         else if (x->type.kind == TY_FN) {
             q->sets |= g_unk_sets; q->reads |= g_unk_reads; q->perf |= g_unk_performs;
             q->disc |= g_unk_disc;
@@ -1173,7 +1216,7 @@ static void call_effects(Os *os, const Expr *c, bool *sets, bool *reads, bool *r
         if (c->as.call_.fn_expr)
             vb = c->as.call_.fn_expr->kind == EX_VAR ? c->as.call_.fn_expr->as.var.binding : NULL;
         *perf = g_unk_performs;
-        if (vb && vb->osig_param_idx && vb->type.kind == TY_FN) { os->calls_param = true; return; }
+        if (vb && fn_bind(vb) && cur_param(os, vb)) { os->calls_param = true; return; }
         *sets = g_unk_sets;
         *reads = g_unk_reads;
         *disc = g_unk_disc;
@@ -1191,7 +1234,7 @@ static void call_effects(Os *os, const Expr *c, bool *sets, bool *reads, bool *r
         OEff q = { os, false, false, false, false };
         for (uint32_t i = 0; i < c->as.call_.n_args; i++) {
             const Expr *a = c->as.call_.args[i];
-            if (a && a->type.kind == TY_FN) eff_visit(a, &q);
+            if (a && fnish(a)) eff_visit(a, &q);
         }
         *sets |= q.sets;
         *reads |= q.reads;
@@ -1261,14 +1304,29 @@ static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
     bool have_viewed = false;
     bool tr_res = tracked(os, &c->type);
 
-    if (c->as.call_.fn_expr) (void)walk(os, &c->as.call_.fn_expr, SX_USE);
+    /* the function value called, when it is one: it has to stay alive while
+     * it runs */
+    OVal head = OV_NONE;
+    if (c->as.call_.fn_expr) head = walk(os, &c->as.call_.fn_expr, SX_USE);
+    else if (c->as.call_.fn_binding && !c->as.call_.fn_binding->is_global) {
+        /* a local function value called by name is read like any other */
+        Binding *hb = c->as.call_.fn_binding;
+        if (hb->osig_role == ROLE_OWNER && hb->osig_moved != MV_NO)
+            refuse(os, c->span, "used after it was moved", hb, &hb->type);
+        else if (hb->osig_role == ROLE_VIEW) {
+            view_check(os, hb, c->span, &hb->type);
+            if (!hb->osig_param_idx) {
+                head.k = OM_VIEW; head.root = hb->osig_root; head.deep = hb->osig_deep;
+            }
+        }
+    }
 
     if (c->as.call_.ctor) {
         for (int late = 0; late < 2; late++)
             for (uint32_t i = 0; i < n; i++) {
                 Expr **as = &c->as.call_.args[i];
                 if (!*as) continue;
-                bool keep = tracked(os, &(*as)->type) || (*as)->type.kind == TY_FN;
+                bool keep = tracked(os, &(*as)->type) || fnish(*as);
                 if ((keep && place_root(*as) != NULL) != (late == 1)) continue;
                 (void)walk(os, as, keep ? (tr_res ? SX_STORE : SX_GIVE) : SX_USE);
             }
@@ -1286,6 +1344,14 @@ static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
     bool c_sets, c_reads, res_g, c_perf, c_disc;
     call_effects(os, c, &c_sets, &c_reads, &res_g, &c_perf, &c_disc);
     if (c_disc) os->g_disc = true;
+    if (head.k == OM_VIEW && head.deep && head.root) {
+        if (head.root == &g_groot && (c_disc || c_sets))
+            refuse(os, c->span, "a function is called out of a global container while the call may "
+                                "change one (it could free the function while it runs)", NULL, NULL);
+        else if (head.root != &g_groot && head.root->osig_volatile)
+            refuse(os, c->span, "a function is called out of a local container a lambda may change",
+                   head.root, NULL);
+    }
     if (c_perf) os->performs = true;
     if (c_sets) os->g_sets = true;
     if (c_reads) os->g_reads = true;
@@ -1334,8 +1400,11 @@ static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
                     refuse(os, (*as)->span, "an argument views a local another argument hands over", pr,
                            NULL);
         }
-        if ((*as)->type.kind == TY_FN) {
-            (void)walk(os, as, takes ? SX_STORE : opaque ? SX_GIVE : SX_ARG);
+        if (fnish(*as)) {
+            OVal fv = walk(os, as, takes ? SX_STORE : (opaque || (c_given & bit)) ? SX_GIVE : SX_ARG);
+            g_c_disc = c_disc;
+            garg_check(os, c_sets, fv, (*as)->span);
+            fly_note(fly, &n_fly, fv, (*as)->span);
             continue;
         }
         if (!tracked(os, &(*as)->type)) { (void)walk(os, as, SX_USE); continue; }
@@ -1479,7 +1548,7 @@ static void bind_role(Os *os, Binding *b, OVal v) {
     b->osig_param_idx = 0;
     b->osig_captured = false;
     b->osig_volatile = false;
-    if (!tracked(os, &b->type)) { b->osig_role = ROLE_NONE; return; }
+    if (!tracked(os, &b->type) && !fn_bind(b)) { b->osig_role = ROLE_NONE; return; }
     if (v.k == OM_BOT) { b->osig_role = ROLE_BOT; b->osig_deep = v.nul; return; }
     if (v.k == OM_OWNED && !borrowy(&b->type)) {
         b->osig_role = ROLE_OWNER;
@@ -2134,7 +2203,7 @@ static OVal walk(Os *os, Expr **slot, SCtx ctx) {
         if (x->as.set_field_.value) {
             const Type *vt = &x->as.set_field_.value->type;
             (void)walk(os, &x->as.set_field_.value,
-                       (tracked(os, vt) || vt->kind == TY_FN) ? SX_STORE : SX_USE);
+                       (tracked(os, vt) || fnish(x->as.set_field_.value)) ? SX_STORE : SX_USE);
         }
         return OV_NONE;
     }
@@ -2144,7 +2213,7 @@ static OVal walk(Os *os, Expr **slot, SCtx ctx) {
             for (uint32_t i = 0; i < x->as.make_struct_.n_fields; i++) {
                 Expr **fs = &x->as.make_struct_.field_values[i];
                 if (!*fs) continue;
-                bool keep = tracked(os, &(*fs)->type) || (*fs)->type.kind == TY_FN;
+                bool keep = tracked(os, &(*fs)->type) || fnish(*fs);
                 if ((keep && place_root(*fs) != NULL) != (late == 1)) continue;
                 (void)walk(os, fs, keep ? (tr ? SX_STORE : SX_GIVE) : SX_USE);
             }
@@ -2160,7 +2229,7 @@ static OVal walk(Os *os, Expr **slot, SCtx ctx) {
             if (!b) continue;
             if (b->osig_role == ROLE_VIEW && !b->osig_param_idx) b = b->osig_root;
             if (!b || (b->osig_role != ROLE_OWNER && !b->osig_param_idx)) continue;
-            if (b->osig_param_idx && b->type.kind != TY_FN && !tracked(os, &b->type)) continue;
+            if (b->osig_param_idx && !fn_bind(b) && !tracked(os, &b->type)) continue;
             /* (a captured parameter: the closure keeps it, so the function
              * consumes it) */
             OVal cv = { OM_VIEW, b, true, NULL, 0, false, false };
@@ -2182,12 +2251,50 @@ static OVal walk(Os *os, Expr **slot, SCtx ctx) {
             if (ctx != SX_ARG) b->osig_volatile = true;
             if (b->osig_param_idx && b->osig_param_idx <= 32) os->inval |= 1u << (b->osig_param_idx - 1);
         }
-        return OV_NONE;
+        if (!tracked(os, &x->type)) return OV_NONE;
+        /* a lambda that captures is a fresh value with one owner; one that
+         * captures nothing is a constant */
+        if (cl && cl->n_captures > 0) return finish(os, slot, OV_OWNED, ctx);
+        OVal st = { OM_BOT, NULL, false, NULL, 0, false, true };
+        if (ctx == SX_RET) os->ret_null = true;
+        return st;
     }
     case EX_FN_DEF:
-    case EX_FN:
+    case EX_FN: {
         if (x->as.fn_.fn) fn_register(x->as.fn_.fn, x->as.fn_.fn->closure != NULL);
-        return OV_NONE;
+        if (x->kind != EX_FN || !tracked(os, &x->type)) return OV_NONE;
+        OVal st = { OM_BOT, NULL, false, NULL, 0, false, true };
+        if (ctx == SX_RET) os->ret_null = true;
+        return st;
+    }
+    case EX_FN_TO_FAT: case EX_POLY_TO_FAT: case EX_POLY_WRAP: {
+        /* A function value changing representation: the value is still the
+         * one inside.  Two of the three make a box:
+         *   poly-to-fat   a fresh box around a parameter's {code, data}
+         *                 pair; when the parameter is handed over with it,
+         *                 the box frees the data too (owns_env);
+         *   fn-to-fat     around a plain function: a constant box, or a
+         *                 fresh one that is its own owner. */
+        Expr **in = x->kind == EX_FN_TO_FAT ? &x->as.fn_to_fat_.inner
+                  : x->kind == EX_POLY_TO_FAT ? &x->as.poly_to_fat_.inner
+                  : &x->as.poly_wrap_.inner;
+        if (!*in) goto generic;
+        if (!((*in)->type.kind == TY_FN && tracked(os, &(*in)->type)) &&
+            !((*in)->kind == EX_VAR && fn_bind((*in)->as.var.binding)))
+            goto generic;
+        bool keepc = ctx == SX_STORE || ctx == SX_RET || ctx == SX_GIVE;
+        OVal iv = walk(os, in, keepc ? ctx : ctx == SX_ARG ? SX_ARG : SX_USE);
+        if (x->kind == EX_POLY_WRAP) return iv;
+        if (x->kind == EX_FN_TO_FAT && x->as.fn_to_fat_.inner_is_fat) return iv;
+        if (iv.k == OM_OWNED) {
+            if (x->kind == EX_POLY_TO_FAT && !os->dry && (ctx == SX_STORE || ctx == SX_RET))
+                x->as.poly_to_fat_.owns_env = true;
+            return iv;
+        }
+        if (iv.k == OM_VIEW) return iv;
+        if (x->kind == EX_FN_TO_FAT && x->as.fn_to_fat_.static_ok) return iv;   /* a constant box */
+        return finish(os, slot, OV_OWNED, ctx);
+    }
     case EX_DEFER:
         if (!x->as.defer_.is_drop_glue) {
             os->gen_ctx = SX_USE;
@@ -2339,7 +2446,7 @@ static void analyze_fn(Os *os, OsFn *f, bool apply) {
             Binding *c = fd->closure->captures[i];
             if (!c) continue;
             c->osig_role = ROLE_NONE; c->osig_root = NULL; c->osig_param_idx = 0;
-            if (c->type.kind != TY_FN && tracked(os, &c->type)) {
+            if (tracked(os, &c->type) || fn_bind(c)) {
                 c->osig_role = ROLE_VIEW; c->osig_vfield = 0;
                 c->osig_root = &g_caproot;
                 c->osig_whole = true;
@@ -2360,8 +2467,7 @@ static void analyze_fn(Os *os, OsFn *f, bool apply) {
         p->osig_role = ROLE_NONE;
         p->osig_volatile = false;
         if (i >= 32) continue;
-        if (p->type.kind == TY_FN) { p->osig_param_idx = i + 1; continue; }
-        if (!tracked(os, &p->type)) continue;
+        if (!tracked(os, &p->type) && !fn_bind(p)) continue;
         if ((os->consumed & (1u << i)) && !(f->is_method && (p->is_borrow || borrowy(&p->type)))) {
             p->osig_role = ROLE_OWNER;
             live_push(os, p);

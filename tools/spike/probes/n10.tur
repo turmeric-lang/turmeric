@@ -1,0 +1,10 @@
+;; expect: refused
+;; a lambda read out of a vector, kept past a replace of that element
+(defn main [] : int
+  (let [n (vec-len (vec-of 1 2 3))
+        a (:: (vec-new) (Vec (fn [int] int)))]
+    (vec-push! a (fn [x : int] : int (+ x n)))
+    (let [f (vec-get a 0)]
+      (vec-set! a 0 (fn [x : int] : int (* x n)))
+      (println (f 5)))
+    0))

@@ -1,0 +1,10 @@
+;; expect: clean
+;; a let-bound lambda called, then pushed once
+(defn main [] : int
+  (let [n (vec-len (vec-of 1 2 3))
+        f (fn [x : int] : int (+ x n))
+        a (:: (vec-new) (Vec (fn [int] int)))]
+    (println (f 1))
+    (vec-push! a f)
+    (println ((vec-get a 0) 2))
+    0))

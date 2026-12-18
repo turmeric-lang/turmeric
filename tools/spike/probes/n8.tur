@@ -1,0 +1,10 @@
+;; expect: clean
+;; a function that returns a fresh lambda; its value stored in a vector
+(defn adder [n : int] : (fn [int] int)
+  (fn [x : int] : int (+ x n)))
+(defn main [] : int
+  (let [a (:: (vec-new) (Vec (fn [int] int)))]
+    (vec-push! a (adder 3))
+    (vec-push! a (adder 4))
+    (println ((vec-get a 1) 1))
+    0))

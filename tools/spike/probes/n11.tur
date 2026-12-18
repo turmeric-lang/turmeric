@@ -1,0 +1,9 @@
+;; expect: clean
+;; a let-bound lambda lent twice to a function that only calls it
+(defn twice [f : (fn [int] int) x : int] : int (f (f x)))
+(defn main [] : int
+  (let [n (vec-len (vec-of 1 2 3))
+        f (fn [x : int] : int (+ x n))]
+    (println (twice f 1))
+    (println (twice f 2))
+    0))

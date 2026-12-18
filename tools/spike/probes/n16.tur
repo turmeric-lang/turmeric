@@ -1,0 +1,10 @@
+;; expect: refused
+;; the same with a local vector the handler captures
+(defn main [] : int
+  (let [n (vec-len (vec-of 1 2 3))
+        a (:: (vec-new) (Vec (fn [int] int)))]
+    (vec-push! a (fn [x : int] : int
+                   (do (vec-set! a 0 (fn [y : int] : int (* y n)))
+                       (+ x n))))
+    (println ((vec-get a 0) 1))
+    0))

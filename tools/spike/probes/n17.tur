@@ -1,0 +1,12 @@
+;; expect: clean
+;; a list of handlers built around a function parameter (`vec-of` binds it)
+(defn on [bus : (Vec (Vec (fn [int] int))) f : (fn [int] int)] : int
+  (vec-push! bus (vec-of f))
+  0)
+(defn main [] : int
+  (let [n (vec-len (vec-of 1 2 3))
+        b (:: (vec-new) (Vec (Vec (fn [int] int))))]
+    (on b (fn [x : int] : int (+ x n)))
+    (on b (fn [x : int] : int (* x n)))
+    (println ((vec-get (vec-get b 1) 0) 5))
+    0))

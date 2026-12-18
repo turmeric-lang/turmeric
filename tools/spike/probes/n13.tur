@@ -1,0 +1,12 @@
+;; expect: clean
+;; a function that keeps its function parameter, handed a fresh lambda each time
+(defn keep [fs : (Vec (fn [int] int)) f : (fn [int] int)] : int
+  (vec-push! fs f)
+  0)
+(defn main [] : int
+  (let [n (vec-len (vec-of 1 2 3))
+        a (:: (vec-new) (Vec (fn [int] int)))]
+    (keep a (fn [x : int] : int (+ x n)))
+    (keep a (fn [x : int] : int (* x n)))
+    (println ((vec-get a 1) 4))
+    0))

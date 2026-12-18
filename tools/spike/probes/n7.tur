@@ -1,0 +1,13 @@
+;; expect: refused
+;; a lambda handed to a function that keeps it, then called here
+(defn keep [fs : (Vec (fn [int] int)) f : (fn [int] int)] : int
+  (vec-push! fs f)
+  0)
+(defn main [] : int
+  (let [n  (vec-len (vec-of 1 2 3))
+        f  (fn [x : int] : int (+ x n))
+        a  (:: (vec-new) (Vec (fn [int] int)))]
+    (keep a f)
+    (keep a f)
+    (println ((vec-get a 0) 1))
+    0))

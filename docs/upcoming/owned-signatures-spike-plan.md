@@ -129,6 +129,23 @@ Rules added after the first measurement:
   argument. This is the assumption regions already make about inline C. The
   library's own inline C is trusted to keep nothing but its `^own`
   parameters.
+- **A lambda that captures is a value with one owner**, like a vector. A
+  named function and a lambda that captures nothing are constants: any
+  number of places may hold one. So a `(Vec (fn ...))` or a
+  `(MutableMap K (fn ...))` frees its lambdas with itself and when it
+  discards one, and the rules above do the rest: one lambda cannot go into
+  two containers, a lambda read out of a container is a view of it, a
+  function that stores its function-typed parameter owns that parameter.
+  Two things are particular to function values:
+  - *calling one is a read of it*, so a lambda called out of a container
+    must still be there: calling one out of a global container is refused
+    when the call may change a global container (it could discard the
+    lambda while it runs), and likewise out of a local one a lambda may
+    change;
+  - *a lambda nothing took is left to the base compiler*, which already
+    frees a let-bound lambda it can see never leaves its scope. This pass
+    adds no free of its own for a bare function value, so one the base
+    compiler cannot prove confined leaks, as it does today.
 - The base compiler's own "free this fresh box after its reader" mark comes
   off any value this pass takes over (two owners otherwise).
 
@@ -141,7 +158,7 @@ bash tools/spike/owned-score.sh --enable=owned-containers    # the existing work
 bash tools/spike/owned-score.sh --enable=owned-sig           # this work
 SCORE_OUT=/tmp/out bash tools/spike/owned-score.sh --enable=owned-sig   # keep per-fixture output
 SCORE_FILTER='/owned-match-take$' bash tools/spike/owned-score.sh --enable=owned-sig
-bash tools/spike/owned-probes.sh                             # 32 programs, each clean, leaking or refused as its first line says
+bash tools/spike/owned-probes.sh                             # 53 programs, each clean, leaking or refused as its first line says
 bash tools/spike/owned-suite.sh --enable=owned-sig           # the whole suite, flag forced on
 TUR_OSIG_TRACE=1 ./build/tur emit-c --enable=owned-sig FILE.tur >/dev/null   # summaries, unfreed reasons
 TUR_OSIG_TRACE=2 ...                                         # the same, library functions included
@@ -159,7 +176,7 @@ emitted C that does not compile.
 | none | 1 | 294 | 0 | 7 | 2 |
 | `--enable=owned-containers` | 274 | 30 | 0 | 0 | 0 |
 | `--enable=owned-sig`, first measurement | 105 | 89 | 110 | 0 | 0 |
-| `--enable=owned-sig`, now | 133 | 75 | 96 | 0 | 0 |
+| `--enable=owned-sig`, now | 147 | 52 | 105 | 0 | 0 |
 
 `elab_ownsig.c` is 2,667 lines (2,083 at the first measurement).
 The default suite (`bash tests/run.sh`, flag off) was run on the tree of the
@@ -187,6 +204,7 @@ Score as rules were added (all on the same 304 programs):
 | getters hand out a part; field moves stale less | 2,448 | 133 | 72 | 99 | 0 | 0 |
 | every emitted body walked; unchecked code calls only unchecked code; typeclass calls lend | | 133 | 75 | 96 | 0 | 0 |
 | user inline C may keep an argument; `^own` on method parameters | 2,667 | 133 | 75 | 96 | 0 | 0 |
+| a lambda that captures has one owner; containers of lambdas are freed | 2,773 | 147 | 52 | 105 | 0 | 0 |
 
 The count does not only go up: closing a hole turns CLEAN or LEAK programs
 into refusals (rows 4, 5 and 9). The two UNSOUND left before row 9 were not
@@ -209,6 +227,7 @@ enable `owned-containers` themselves are left out, which leaves 4,830.
 | 3 (nulls, null tests, self-linked structs) | 4,632 | 187 | 2 | 0 | 9 |
 | 4 (every emitted body walked; typeclass calls) | 4,658 | 159 | 3 | 0 | 9 |
 | 5 (user inline C may keep an argument; `^own` methods) | 4,618 | 200 | 2 | 0 | 9 |
+| 6 (a lambda that captures has one owner) | 4,567 | 251 | 2 | 0 | 9 |
 
 (SNAPSHOT: the program is right and only its `expected.c` differs. Run 5 has
 one more fixture, added with it.)
@@ -232,32 +251,43 @@ is refused ("a borrowed parameter is kept"). Each has a one-word fix:
 `^borrow` on the helper's parameter if it only reads, `^own` on the method's
 if it keeps.
 
+Run 6 refuses 51 more programs than run 5, and none of them is a new kind
+of mistake in the pass: a lambda now has an owner, so the programs that put
+one lambda in two places, or use it after storing it, are refused like the
+same programs with a vector would be. 23 of the 51 are "used after it was
+moved"; among eight read by hand, five store one lambda twice or call it
+after storing it (`(Two f f)`, `(set! kept h)` then `(P 4 h)`) and three
+hand it twice to a function that only captures it in a lambda it returns
+(`(comp cl g)` ... `(comp h cl)`). The second kind does not need a refusal:
+a captured value is never freed, so the caller could keep using it. Telling
+"kept and never freed" from "owned" in a summary is the next refinement on
+the refusal side.
+
 Four `fs-*` fixtures appear as newly refused in run 4. They are refused by
 the commit run 3 was recorded at as well (rebuilt and checked), so run 3's
 PASS for them came from an intermediate tree. The cause is in "Known holes
 and limits": `(Result (Vec cstr) IoError)` is a type the borrowed drop glue
 does not recognise.
 
-Why ordinary programs are refused, run 5 (a program can have several
-reasons):
+Why ordinary programs are refused (a program can have several reasons):
 
-| Reason | Programs |
-| --- | --- |
-| a borrowed parameter is kept | 71 |
-| a function that consumes a parameter is used as a value | 41 |
-| used after it was moved | 40 |
-| a value a global (or an unknown call) holds is stored where an owner is needed | 35 |
-| a lambda's value must be owned (it hands back a view) | 22 |
-| a value a closure or an untyped call may still hold is moved | 21 |
-| ownership cannot be placed inside a form this spike does not rewrite | 19 |
-| an operand views a value a later operand moves, assigns or changes | 17 |
-| a function whose value is a view is used as a value | 15 |
-| a part of a local is stored where an owner is needed | 15 |
-| a value nobody here owns is stored where an owner is needed | 10 |
-| six other reasons | 1 to 6 each |
+| Reason | Run 5 | Run 6 |
+| --- | --- | --- |
+| used after it was moved | 40 | 73 |
+| a borrowed parameter is kept | 71 | 72 |
+| a function that consumes a parameter is used as a value | 41 | 48 |
+| a value a global (or an unknown call) holds is stored where an owner is needed | 35 | 35 |
+| a part of a local is stored where an owner is needed | 15 | 30 |
+| a lambda's value must be owned (it hands back a view) | 22 | 24 |
+| a value a closure or an untyped call may still hold is moved | 21 | 24 |
+| an operand views a value a later operand moves, assigns or changes | 17 | 23 |
+| ownership cannot be placed inside a form this spike does not rewrite | 19 | 18 |
+| a function whose value is a view is used as a value | 15 | 15 |
+| a value nobody here owns is stored where an owner is needed | 10 | 14 |
+| nine other reasons | 1 to 6 each | 1 to 10 each |
 
-The first row is the annotation described above. About 80 of the rest are
-the one convention for function values (rows 2, 5 and 9). Function types carry no ownership, so there is no way to write "this
+The second row is the annotation described above. About 90 of the rest are
+the one convention for function values (rows 3, 6 and 10). Function types carry no ownership, so there is no way to write "this
 function value takes its argument over"; a program that needs one has no
 rewrite today. That is a language change, not a rule in this pass.
 
@@ -347,23 +377,24 @@ without the flag. The element-replacement leaks of the first measurement
 
 ## What the numbers say, and what they do not
 
-- **The placement half stays small.** 2,448 lines against 33,000, with
+- **The placement half stays small.** 2,773 lines against 33,000, with
   the rules above being the whole of it. Rules moved programs in batches of
   five to forty, not one at a time.
 - **Nothing was unsound on these programs** at the end, and every earlier
   unsoundness had a cause that was a rule, not a shape (a summary stored in
   the wrong place, a missing consume, a missing "view goes stale").
-- **It is far from parity**: 133 clean against 274. Most of the gap is
+- **It is far from parity**: 147 clean against 274. Most of the gap is
   programs it refuses or leaks for the reasons above.
-- **Ordinary programs mostly pass.** With the flag forced on, 4,632 of 4,830
-  fixtures that never asked for ownership still pass, 187 are refused and
+- **Ordinary programs mostly pass.** With the flag forced on, 4,567 of 4,829
+  fixtures that never asked for ownership still pass, 251 are refused and
   none of the accepted ones is known to be wrong.
 - **`UNSOUND 0` here is not a soundness result.** The fixtures were written
   for a different implementation and do not probe this one. Four real holes
   were found by writing small programs outside them, and eleven more
   programs went wrong the first time the whole suite ran with the flag on;
-  none of these was visible in the score (see below). There are certainly
-  more. `owned-probes.sh` keeps the programs that found them.
+  none of these was visible in the score (see below). Giving lambdas an
+  owner exposed three more (holes 13 to 15), two of them found by probes
+  and one by the score. There are certainly more. `owned-probes.sh` keeps the programs that found them.
 - **The freeing half is not addressed.** The spike reuses the existing drop
   glue. Deriving one drop function per type, structurally, is the other half
   of "handle it recursively", and nothing here shows how big that is.
@@ -424,6 +455,22 @@ Found after the second measurement, by asking why a rule never fired:
 12. Inline C that stashes its argument: the caller freed the argument after
     the call (`r7rs-threads-lifecycle` in whole-suite run 4, probe `j1`).
 
+Found while giving lambdas an owner (each was reachable only once a
+container of lambdas was actually freed):
+
+13. A local function value called by name was not read as a view: a lambda
+    read out of a vector and called after that slot was overwritten was a
+    use-after-free (probe `n10`).
+14. A function-typed parameter is passed as a {code, data} pair and typed a
+    plain word where it is read, so the pass did not see it as a function
+    value at all: one lambda handed twice to a function that stores its
+    parameter was a double free (probe `n7`). The same blind spot hid the
+    lambda's effects from the callee's summary.
+15. A handler in a global container that replaces its own slot while it
+    runs, then reads what it captured: freed under itself (four `owned-*`
+    fixtures, probe `n15`). The existing implementation parks such a lambda
+    until its call returns; this pass refuses the call.
+
 The scorer had a hole of its own: a leak report ends the process before its
 buffered output is written, so LEAK programs' answers were not being
 compared. It now runs them a second time without leak detection. All 89
@@ -458,7 +505,18 @@ Soundness (a program this accepts may still be wrong):
   wrong answer; it goes away with a drop built from the type's structure.
 - **The base compiler's own frees** (closure environments, fresh sum boxes,
   `any` payloads) run beside this pass. One overlap was found and closed
-  (hole 9); the others were not audited.
+  (hole 9). For lambdas the two are kept apart by construction -- the base
+  compiler frees a let-bound lambda only when it never leaves its scope, and
+  this pass frees one only through the container it was moved into, which is
+  leaving -- but that rests on the two escape judgements agreeing, and
+  nothing checks that they do. The others were not audited.
+- **A library function that keeps a lambda and frees it later** (the HTTP
+  server's handler) is trusted like any library inline C: the pass lends the
+  lambda. Storing the same lambda in a container as well would free it
+  twice.
+- **Assigning a global that holds a lambda** frees nothing today, so a
+  lambda called out of a global *variable* is not checked against the call
+  assigning that variable. It has to be, the day that assignment frees.
 - **A view bound before an `if` or `match`** is judged against the state the
   earlier arm left, not the state before the branch. That only refuses more.
 - **Threads** are not considered.
@@ -477,27 +535,46 @@ Behaviour:
 - Only one level of struct field can move out.
 - Function values have one convention, and function types cannot state
   another.
-- A struct or container that can reach a closure is tracked but never freed.
+- A struct or a sum that holds a lambda is tracked but never freed by this
+  pass (the base compiler frees some when they never leave their scope). A
+  vector or a mutable map of lambdas is freed.
+- A lambda nothing took is not freed by this pass (see the rules).
+- A handler that changes the table it was called out of is refused; the
+  existing implementation defers the free instead.
 
 ## What is next
 
-In order of what the measurements point at:
+In order of what the measurements point at. Leaks first; what the 52 leaking
+programs' traces name (a program can have several):
 
-1. A drop built from a type's structure (containers, structs, sums,
+| What is left unfreed | Programs | Places |
+| --- | --- | --- |
+| an owner given up (an unchecked call, a lambda that may escape) | 19 | 57 |
+| a lambda nothing took | 17 | 57 |
+| a struct or sum holding a lambda (`Act`, `(Option (fn ...))`) | 12 | 38 |
+| an owner pinned across a `perform` | 7 | 8 |
+| nothing the trace names | 18 | |
+
+1. Free a lambda the pass still owns at the end of its scope. The pass has
+   to take that decision over from the base compiler for the lambdas it
+   tracks (one owner of the decision, not two that must agree), and needs a
+   free it can write for a bare function value.
+2. A drop built from a type's structure (containers, structs, sums,
    newtypes, by recursion), replacing the shape-by-shape glue borrowed from
-   the existing implementation. It ends "no glue" leaks (the largest leak
-   group) and untracked wrapper types, and it is what would let this pass
-   stand without `elab_owned.c`.
-2. Closures as owned values: a view of a closure element tracked like any
-   other, so a container of closures can be freed.
-3. Ownership in function types (`^own` on a function type's parameter): about
-   80 of the 200 refusals in ordinary programs, with no rewrite today.
-4. The library under the checker: each unchecked library function either
+   the existing implementation. It frees structs and sums that hold lambdas,
+   ends untracked wrapper types, and is what would let this pass stand
+   without `elab_owned.c`.
+3. "Kept, never freed" as its own fact in a summary, beside "owned": a
+   function that only captures its parameter in a lambda it returns does not
+   need the caller to give the value up. Removes refusals, adds none.
+4. Ownership in function types (`^own` on a function type's parameter): about
+   90 of the 251 refusals in ordinary programs, with no rewrite today.
+5. The library under the checker: each unchecked library function either
    passes or gets an annotation, and each consuming instance method
    (`fmap` over `Result` moves the error out) gets `^own` in its class
    signature or a rewrite that borrows. This changes signatures the default
    build also reads, so it is a decision per class, not a mechanical pass.
-5. Nested places (field of field, element of field) as movable.
-6. Port the by-design refusals in the fixtures, or keep those fixtures for
+6. Nested places (field of field, element of field) as movable.
+7. Port the by-design refusals in the fixtures, or keep those fixtures for
    the existing flag only.
-7. A check at emit time that every function body was walked.
+8. A check at emit time that every function body was walked.

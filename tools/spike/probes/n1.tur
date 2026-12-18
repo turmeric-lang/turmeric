@@ -1,0 +1,12 @@
+;; expect: clean
+;; a vector of capturing lambdas: built, called, freed with its vector
+(defn mk [n : int] : (Vec (fn [int] int))
+  (let [fs (:: (vec-new) (Vec (fn [int] int)))]
+    (vec-push! fs (fn [x : int] : int (+ x n)))
+    (vec-push! fs (fn [x : int] : int (* x n)))
+    fs))
+(defn main [] : int
+  (let [fs (mk 5)]
+    (println ((vec-get fs 0) 1))
+    (println ((vec-get fs 1) 3)))
+  0)

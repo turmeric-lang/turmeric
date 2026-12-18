@@ -1,0 +1,10 @@
+;; expect: clean
+;; named functions and lambdas that capture nothing in a vector
+(defn inc [x : int] : int (+ x 1))
+(defn main [] : int
+  (let [a (:: (vec-new) (Vec (fn [int] int)))]
+    (vec-push! a inc)
+    (vec-push! a inc)
+    (vec-push! a (fn [x : int] : int (* x 2)))
+    (println ((vec-get a 0) ((vec-get a 2) 4)))
+    0))
