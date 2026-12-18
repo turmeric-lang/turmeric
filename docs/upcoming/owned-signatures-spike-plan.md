@@ -630,11 +630,11 @@ fixtures `--enable=owned-containers` leaks on:
 | the existing implementation leaks too, and both warn | 4 | two say "the program can start threads", one "a copy may still be in use", one "no free is built yet" |
 | the existing implementation leaks too, and neither says so | 3 | `owned-vec-push-moves`, `owned-maps-local-dropped-kept`, `owned-vec-local-dropped-kept` |
 | only the spike leaks, with a warning: a reassigned global whose old value may still be in use | 7 | the rule chosen for the spike (TUR-W0725); the existing implementation counts uses at run time instead |
-| only the spike leaks, with a warning: "no free is built yet" for the global's type | 11 | in nine, at least one such global holds a lambda; in two, all hold only containers |
+| only the spike leaks, with a warning: "no free is built yet" for the global's type | 11 | in ten, at least one such global holds a lambda; in one (`owned-global-cstruct-sums`), all hold only containers |
 | only the spike leaks, with a warning: a field store that frees nothing | 1 | `owned-global-option-field-store` |
 | only the spike leaks, and nothing says so | 5 | `owned-ret-drops`, `owned-unwrap-or-non-container`, `owned-node-sum-closure-elem`, `owned-lambda-param-view-fresh`, `owned-container-in-mut-cell-dropped` |
 
-So 23 of the 31 are globals. The nine "no free is built yet" fixtures with a
+So 23 of the 31 are globals. The ten "no free is built yet" fixtures with a
 global that holds a lambda would not become clean if a free were built: a lambda taken out
 of a global may be running when the global is assigned, which is the "old
 value may still be in use" case, so they would move to the row above it and
@@ -1027,8 +1027,8 @@ function that cannot free the argument it does not return) and
    hold lambdas, which leak with a warning by rule (see "Why programs
    leak"). The slice with fixtures behind it is the other one: compositions
    that hold only containers (`(defdata Mode (Running Game) (Menu int))`,
-   `(Option Game)`): two leaking fixtures whole, and the container-only
-   globals of nine more.
+   `(defdata Scene (Play Game (Vec int)) (Idle))`): one leaking fixture
+   whole, and the container-only globals of ten more.
 3. "Kept, never freed" as its own fact in a summary, beside "owned": a
    function that only captures its parameter in a lambda it returns does not
    need the caller to give the value up. Removes refusals, adds none.
