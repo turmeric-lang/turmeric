@@ -1,0 +1,29 @@
+;; expect: clean
+;; One instance of a method keeps its parameter, another only reads it:
+;; both own it (the one that only reads frees it), direct calls and calls
+;; through a dictionary hand it over, and a method no instance keeps the
+;; parameter of still borrows.
+(defstruct B [v : (Vec int)])
+(defstruct C [w : (Vec int)])
+(defclass G [a]
+  (grab [x : a] : int)
+  (peek [x : a] : int))
+(def ^mut keep : (Vec B) (vec-new))
+(definstance G [B]
+  (grab [x : B] : int (do (vec-push! keep x) 1))
+  (peek [x : B] : int (vec-len (.v x))))
+(definstance G [C]
+  (grab [x : C] : int (vec-len (.w x)))
+  (peek [x : C] : int (+ 1 (vec-len (.w x)))))
+(defn both [a] [(G a)] [x : a] : int (grab x))
+(defn look [a] [(G a)] [x : a] : int (+ 10 (peek x)))
+(defn main [] : int
+  (println (grab (B (vec-of 1 2 3))))
+  (println (peek (C (vec-of 1 2))))
+  (println (look (C (vec-of 1 2 3))))
+  (let [c (C (vec-of 1 2))]
+    (println (grab c)))
+  (println (both (B (vec-of 4 5 6 7))))
+  (println (both (C (vec-of 4 5 6))))
+  (println (+ (vec-len keep) (vec-len (.v (vec-get keep 1)))))
+  0)

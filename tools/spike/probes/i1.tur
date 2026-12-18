@@ -1,6 +1,7 @@
-;; expect: refused
-;; an instance method keeps a part of its argument in a global; the caller's
-;; local must not be freed as if the method had only read it
+;; expect: clean
+;; an instance method keeps a part of its argument in a global: the pass
+;; takes the parameter as written ^own (it was refused before), so the
+;; caller hands its local over and does not free it
 (def ^mut keep : (Vec (Vec int)) (vec-new))
 (defstruct B [v : (Vec int)])
 (defclass K [a] (stash [x : a] : int))

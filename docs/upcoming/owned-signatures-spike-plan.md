@@ -124,6 +124,18 @@ Rules added after the first measurement:
   when every instance's is. A method owns a parameter when the class
   signature (or an instance) writes it `^own`: every instance is then walked
   as owning it and every call hands it over.
+- **An instance method that needs to own a parameter is taken as written
+  `^own`.** `(definstance K [B] (stash [x : B] : int (do (vec-push! keep
+  (.v x)) 1)))` keeps a part of `x`. It was refused ("a borrowed parameter
+  is kept"), and the way out was to write `^own` on the parameter. The
+  pass now infers that, for instances the program wrote: the rule above
+  then applies unchanged -- every instance of the method owns the
+  parameter (one that only reads it frees it), and every call, direct or
+  through a dictionary, hands the argument over, so a caller that reads its
+  local afterwards is refused there (probes `i1`, `n99`, `n100`). Not
+  inferred: for the library's instances (their classes are every
+  program's; one that keeps a parameter is left unchecked, as before), for
+  a parameter typed `&T` or `^borrow`, and for a value of a type parameter.
 - **Inline C outside the library may keep an argument** it was not declared
   to borrow (`^borrow`) or own (`^own`): the caller never frees that
   argument. This is the assumption regions already make about inline C. The
@@ -306,7 +318,7 @@ bash tools/spike/owned-score.sh --enable=owned-containers    # the existing work
 bash tools/spike/owned-score.sh --enable=owned-sig           # this work
 SCORE_OUT=/tmp/out bash tools/spike/owned-score.sh --enable=owned-sig   # keep per-fixture output
 SCORE_FILTER='/owned-match-take$' bash tools/spike/owned-score.sh --enable=owned-sig
-bash tools/spike/owned-probes.sh                             # 130 programs, each clean, leaking or refused as its first line says (and warning or not, where a `;; warns:` line says)
+bash tools/spike/owned-probes.sh                             # 132 programs, each clean, leaking or refused as its first line says (and warning or not, where a `;; warns:` line says)
 bash tools/spike/owned-suite.sh --enable=owned-sig           # the whole suite, flag forced on
 TUR_OSIG_TRACE=1 ./build/tur emit-c --enable=owned-sig FILE.tur >/dev/null   # summaries, unfreed reasons
 TUR_OSIG_TRACE=2 ...                                         # the same, library functions included
@@ -326,7 +338,7 @@ emitted C that does not compile.
 | `--enable=owned-sig`, first measurement | 105 | 89 | 110 | 0 | 0 |
 | `--enable=owned-sig`, now | 169 | 31 | 104 | 0 | 0 |
 
-`elab_ownsig.c` is 3,455 lines (2,083 at the first measurement).
+`elab_ownsig.c` is 3,479 lines (2,083 at the first measurement).
 The default suite (`bash tests/run.sh`, flag off) was run on the tree of the
 last row below and passed, 5136 of 5136.
 
@@ -366,6 +378,7 @@ Score as rules were added (all on the same 304 programs):
 | a `match` that takes a heap node's payload frees the node | 3,404 | 163 | 37 | 104 | 0 | 0 |
 | owners live across a `perform` are freed when no continuation can run twice | 3,413 | 168 | 32 | 104 | 0 | 0 |
 | a field of a field of a fresh struct moves out | 3,455 | 169 | 31 | 104 | 0 | 0 |
+| an instance method that needs to own a parameter is taken as written `^own` (ordinary programs: see run 19) | 3,479 | 169 | 31 | 104 | 0 | 0 |
 
 The count does not only go up: closing a hole turns CLEAN or LEAK programs
 into refusals (rows 4, 5 and 9). The two UNSOUND left before row 9 were not
@@ -401,11 +414,17 @@ enable `owned-containers` themselves are left out, which leaves 4,831.
 | 16 (a one-armed `if` frees what it discards; a taken node is freed) | 4,573 | 246 | 2 | 0 | 11 |
 | 17 (owners live across a `perform` are freed when no continuation can run twice) | 4,574 | 245 | 2 | 0 | 11 |
 | 18 (a field of a field of a fresh struct moves out) | 4,574 | 245 | 2 | 0 | 11 |
+| 19 (an instance method that needs to own a parameter is taken as written `^own`) | 4,621 | 198 | 2 | 0 | 11 |
 
 (SNAPSHOT: the program is right and only its `expected.c` differs. Run 5 has
-one more fixture, added with it. Runs 9 to 11's own summaries say 4,569 or 4,568 (run 12's says 4,572, run 13's 4,569, runs 14 and 15's 4,572, run 16's 4,571, runs 17 and 18's 4,572): the
+one more fixture, added with it. Runs 9 to 11's own summaries say 4,569 or 4,568 (run 12's says 4,572, run 13's 4,569, runs 14 and 15's 4,572, run 16's 4,571, runs 17 and 18's 4,572, run 19's 4,619): the
 suite's log had three or four `PASS` lines run into another line, which the
 counter misses; they are counted here.)
+
+Run 19's 47 fixtures that went from refused to passing were also built
+with ASan and run one by one, since the suite compares output only: no
+memory error, no wrong output (4 leak nothing; the other 43 leak, as
+ordinary fixtures do -- they were not written to free what they allocate).
 
 Run 1's eleven wrong answers were real: use-after-frees and double frees in
 programs the pass had accepted. They had two causes, both closed (see "Holes

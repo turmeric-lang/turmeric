@@ -841,9 +841,33 @@ static bool cur_param(const Os *os, const Binding *b) {
     return false;
 }
 static void consume_param(Os *os, Binding *p, Span sp, const Type *ty) {
-    if (p->is_borrow || borrowy(&p->type) ||
-        (os->cur && (os->cur->is_closure || os->cur->is_method))) {
+    if (p->is_borrow || borrowy(&p->type) || (os->cur && os->cur->is_closure)) {
         refuse(os, sp, "a borrowed parameter is kept", p, ty);
+        return;
+    }
+    if (os->cur && os->cur->is_method) {
+        /* An instance method the program wrote that needs to own its
+         * parameter: taken as if the instance had written `^own` there
+         * (own_decl), which is what the refusal asked for.  The method's
+         * every instance then owns that parameter and every call hands it
+         * over (class_own); the next round walks them so.  Not the
+         * library's instances (their classes are every program's), not a
+         * value of a type parameter (refuse makes the method unchecked),
+         * and not once the rounds are over. */
+        uint32_t bit = 1u << (p->osig_param_idx - 1);
+        if (!user_fn(os) || g_final || !os->dry || (ty && ty->kind == TY_TYVAR) ||
+            p->osig_param_idx > 32) {
+            refuse(os, sp, "a borrowed parameter is kept", p, ty);
+            return;
+        }
+        if (!(os->cur->own_decl & bit)) {
+            os->cur->own_decl |= bit;
+            g_changed = true;
+            if (g_trace)
+                fprintf(stderr, "osig: method-owns %s: parameter '%s' (line %u)\n",
+                        fn_name(os->cur->fd->binding), p->name ? p->name->name : "?",
+                        (unsigned)sp.line);
+        }
         return;
     }
     os->consumed |= 1u << (p->osig_param_idx - 1);
