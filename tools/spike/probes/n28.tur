@@ -1,0 +1,17 @@
+;; expect: refused
+;; two lambdas that capture a local vector go through a function that hands
+;; one of them back, and the result is stored where it outlives the vector:
+;; which lambda the store takes cannot be said
+(defn pick [c : bool f : (fn [int] int) g : (fn [int] int)] : (fn [int] int)
+  (if c f g))
+(defn fill [out : (Vec (fn [int] int))] : int
+  (let [v (vec-of 1 2 3)]
+    (vec-push! out (pick true
+                         (fn [x : int] : int (+ x (vec-get v 2)))
+                         (fn [x : int] : int (+ x (vec-get v 1)))))
+    0))
+(defn main [] : int
+  (let [out (:: (vec-new) (Vec (fn [int] int)))]
+    (fill out)
+    (println ((vec-get out 0) 1))
+    0))

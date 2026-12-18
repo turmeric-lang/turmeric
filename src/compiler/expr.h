@@ -1266,6 +1266,9 @@ struct Binding {
     bool                osig_deep;       /* a view that reaches into a container's elements */
     bool                osig_volatile;   /* a lambda that outlives the call discards parts of it */
     bool                osig_captured;
+    uint8_t             osig_fn_fate;    /* a let-bound lambda: 0 the base compiler decides whether its
+                                          * scope frees it; 1 it does (still owned there, never handed
+                                          * on); 2 it does not (moved into another owner) */
     uint32_t            osig_param_idx;  /* 1-based, for a parameter */
     struct Expr        *osig_first_move; /* where it was first moved */
     /* owned-containers-plan R1: every value this function returns is a

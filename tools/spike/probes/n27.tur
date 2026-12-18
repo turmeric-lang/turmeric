@@ -1,0 +1,12 @@
+;; expect: clean
+;; a lambda handed to a parameter typed as a plain word, which the callee
+;; captures in the lambda it returns: the caller's scope must not free it too
+(defn call-word [h : int x : int] : int ((:: h (fn [int] int)) x))
+(defn wrap [^fat next : int] : (fn [int] int)
+  (fn [x : int] : int (+ 1 (call-word next x))))
+(defn main [] : int
+  (let [n    (vec-len (vec-of 1 2 3))
+        base (fn [x : int] : int (+ x n))
+        w    (wrap base)]
+    (println (w 1))
+    0))

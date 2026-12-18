@@ -3160,6 +3160,8 @@ static bool let_binding_env_freeable(const Expr *e, uint32_t idx) {
     const Expr *init = e->as.let_.bindings[idx].init;
     const Binding *b = e->as.let_.bindings[idx].binding;
     if (!init || !b) return false;
+    /* owned-sig: the lambda was moved into another owner, which frees it. */
+    if (g_opt_owned_sig && b->osig_fn_fate == 2) return false;
     /* closure-stored-beyond-its-let-has-no-owner: `(let [g (ident (fn ...))]
      * ...)` binds the lambda's own word (call_hands_back_arg), exactly as
      * `(let [g (fn ...)] ...)` does.  The call's other arguments cannot hold
@@ -3182,6 +3184,8 @@ static bool let_binding_env_freeable(const Expr *e, uint32_t idx) {
                   j->kind == EX_LET) &&
             e->kind == EX_LET && b->type.kind == TY_FN && b->type.as.fn.boxed &&
             fn_join_leaves_fresh(j, b, 0, &any_box) && any_box) {
+            /* owned-sig: it never left its scope (the pass's answer). */
+            if (g_opt_owned_sig && b->osig_fn_fate == 1) return true;
             if (closure_binding_escapes(e->as.let_.body, b)) return false;
             for (uint32_t k = 0; k < e->as.let_.n; k++) {
                 if (k == idx) continue;
@@ -3281,6 +3285,9 @@ static bool let_binding_env_freeable(const Expr *e, uint32_t idx) {
                 return false;
         }
     }
+    /* owned-sig: whether the lambda left its scope is the pass's answer
+     * (every gate above, on what the free itself needs, still applies). */
+    if (g_opt_owned_sig && b->osig_fn_fate == 1) return true;
     return !closure_let_binding_escapes(e, idx);
 }
 

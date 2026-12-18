@@ -778,6 +778,7 @@ static OVal finish(Os *os, Expr **slot, OVal v, SCtx ctx) {
         if (r->osig_captured)
             refuse(os, sp, "a value a closure or an untyped call may still hold is moved", r, ty);
         r->osig_moved = MV_YES;
+        if (!os->dry && fn_bind(r)) r->osig_fn_fate = 2;
         if (ctx == SX_RET) ret_note(os, R_OWNED, 0);
         return OV_OWNED;
     }
@@ -910,6 +911,7 @@ static void view_check(Os *os, const Binding *b, Span sp, const Type *ty) {
         refuse(os, sp, "a view of a part is used after its container was changed", r, ty);
 }
 
+static bool g_head_walk;   /* the expression being walked is a call's head */
 static OVal walk_var(Os *os, Expr **slot, SCtx ctx) {
     Expr *x = *slot;
     Binding *b = x->as.var.binding;
@@ -941,6 +943,9 @@ static OVal walk_var(Os *os, Expr **slot, SCtx ctx) {
         if (v.nul && ctx == SX_RET) os->ret_null = true;
         return v;
     }
+    /* (a lambda read as a plain value anywhere but a call's head or an
+     * argument: this pass does not say its scope frees it) */
+    if (!os->dry && fn_bind(b) && ctx == SX_USE && !g_head_walk && b->osig_fn_fate != 2) b->osig_fn_fate = 3;
     if (b->osig_role == ROLE_OWNER) {
         if (b->osig_moved != MV_NO) refuse(os, x->span, "used after it was moved", b, &x->type);
         else if (b->osig_fmoved)
@@ -1090,11 +1095,35 @@ static bool callee_summary(Os *os, const Expr *c, uint32_t *consumed, uint8_t *r
             return true;
         }
         *consumed |= f->consumed;
+        /* A function value handed to a parameter that is not typed as one
+         * (`^fat next : int`): the callee's summary says nothing about a
+         * word, so the callee may keep it. */
+        for (uint32_t i = 0; i < c->as.call_.n_args && i < 32; i++) {
+            const FnDef *bf = fb->source_fn_def;
+            const Binding *bp = (bf && i < bf->n_params) ? bf->params[i] : NULL;
+            const Expr *ba = c->as.call_.args[i];
+            if (!ba || !fnish(ba) || (*consumed & (1u << i))) continue;
+            if (!bp || (!fn_bind(bp) && !tracked(os, &bp->type))) g_cs_given |= 1u << i;
+        }
         g_cs_null = f->ret_null;
         g_cs_field = (f->ret == R_VIEW && f->ret_field != FLD_MIXED) ? f->ret_field : 0;
         *ret = f->ret;
         *ret_params = f->ret_params;
         return true;
+    }
+    /* Inline C may keep a function value it was not declared to borrow
+     * (`^borrow`: it calls it and is done) or own: the library's too.  The
+     * base compiler reads inline C the same way. */
+    for (uint32_t i = 0; i < c->as.call_.n_args && i < 32; i++) {
+        const FnDef *lf = fb->source_fn_def;
+        const Binding *lp = (lf && i < lf->n_params) ? lf->params[i] : NULL;
+        const Expr *la = c->as.call_.args[i];
+        if (!la || !fnish(la) || (*consumed & (1u << i))) continue;
+        if (lp && (lp->is_borrow || borrowy(&lp->type))) continue;
+        if (fb->type.kind == TY_FN && i < fb->type.as.fn.arity && fb->type.as.fn.arg_flags &&
+            FN_ARG_FLAG(fb->type.as.fn, i, FA_BORROW))
+            continue;
+        g_cs_given |= 1u << i;
     }
     /* A leaf outside the library is C nobody here has read: it may keep any
      * argument it was not declared to borrow (`^borrow`) or own (`^own`).
@@ -1149,6 +1178,19 @@ static Binding *place_root(const Expr *x) {
         else return NULL;
     }
     return NULL;
+}
+
+/* An indirect call whose head takes argument `i` as a plain word. */
+static bool erased_fn_param(const Expr *c, uint32_t i) {
+    const Type *ht = c->as.call_.fn_expr ? &c->as.call_.fn_expr->type
+                   : c->as.call_.fn_binding ? &c->as.call_.fn_binding->type : NULL;
+    if (!ht || ht->kind != TY_FN || i >= ht->as.fn.arity || !ht->as.fn.arg_kinds) return false;
+    TypeKind k = (TypeKind)ht->as.fn.arg_kinds[i];
+    if (k == TY_INT || k == TY_ANY) return true;
+    if (k == TY_PTR_VOID)
+        return !(ht->as.fn.arg_full_types && ht->as.fn.arg_full_types[i] &&
+                 ht->as.fn.arg_full_types[i]->kind == TY_FN);
+    return false;
 }
 
 /* What a function value handed to a callee may do when the callee calls it. */
@@ -1307,7 +1349,11 @@ static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
     /* the function value called, when it is one: it has to stay alive while
      * it runs */
     OVal head = OV_NONE;
-    if (c->as.call_.fn_expr) head = walk(os, &c->as.call_.fn_expr, SX_USE);
+    if (c->as.call_.fn_expr) {
+        g_head_walk = c->as.call_.fn_expr->kind == EX_VAR;
+        head = walk(os, &c->as.call_.fn_expr, SX_USE);
+        g_head_walk = false;
+    }
     else if (c->as.call_.fn_binding && !c->as.call_.fn_binding->is_global) {
         /* a local function value called by name is read like any other */
         Binding *hb = c->as.call_.fn_binding;
@@ -1400,14 +1446,23 @@ static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
                     refuse(os, (*as)->span, "an argument views a local another argument hands over", pr,
                            NULL);
         }
-        if (fnish(*as)) {
-            OVal fv = walk(os, as, takes ? SX_STORE : (opaque || (c_given & bit)) ? SX_GIVE : SX_ARG);
+        /* (a function value the callee hands straight back is the call's
+         * value: it goes where the call's value goes, below) */
+        bool fn_pass = fnish(*as) && !takes && !opaque && !(c_given & bit) && pass_one &&
+                       (ret_params & bit) && tr_res;
+        if (fnish(*as) && !fn_pass) {
+            /* one the callee's value may hold or view otherwise, or one an
+             * indirect callee takes as a plain word, is given up: what it
+             * captured must outlive this scope */
+            bool back = known && tr_res && (ret_params & bit) && ret != R_OWNED && ret != R_BOT;
+            if (!known && i < 32 && erased_fn_param(c, i)) back = true;
+            OVal fv = walk(os, as, takes ? SX_STORE : (opaque || back || (c_given & bit)) ? SX_GIVE : SX_ARG);
             g_c_disc = c_disc;
             garg_check(os, c_sets, fv, (*as)->span);
             fly_note(fly, &n_fly, fv, (*as)->span);
             continue;
         }
-        if (!tracked(os, &(*as)->type)) { (void)walk(os, as, SX_USE); continue; }
+        if (!tracked(os, &(*as)->type) && !fn_pass) { (void)walk(os, as, SX_USE); continue; }
         /* this pass decides who frees a tracked argument of a known callee:
          * the base compiler's own "free this fresh box once the reader has
          * returned" mark on it would make two owners */
@@ -1573,6 +1628,19 @@ static void scope_end(Os *os, uint32_t from, Expr **bodyp, Span sp) {
     if (!os->dead)
         for (uint32_t i = from; i < os->n_live; i++)
             if (os->live[i]->osig_moved == MV_NO) os->frees = true;
+    /* A lambda this scope still owns, that no path handed on: its scope
+     * frees it.  The base compiler writes that free (it knows what a
+     * lambda's captured data needs released, and where the early exits
+     * are); whether the lambda left its scope is this pass's answer, not a
+     * second analysis that has to agree with it. */
+    if (!os->dry)
+        for (uint32_t i = from; i < os->n_live; i++) {
+            Binding *b = os->live[i];
+            if (!fn_bind(b) || b->osig_fn_fate == 2) continue;
+            bool owned_here = b->osig_role == ROLE_OWNER && b->osig_moved == MV_NO &&
+                              !b->osig_captured && b->type.kind == TY_FN && !b->is_poly_fn;
+            b->osig_fn_fate = (owned_here && b->osig_fn_fate != 3) ? 1 : 0;
+        }
     if (!os->dry && !os->dead) {
         Binding *bs[64];
         uint32_t nd = 0;
@@ -1603,6 +1671,7 @@ static OVal scope_value(Os *os, uint32_t from, OVal bv, Span sp, const Type *ty)
     }
     if (bv.whole && st_get(bv.root) == 0 && !bv.root->osig_captured) {
         bv.root->osig_moved = MV_YES;
+        if (!os->dry && fn_bind(bv.root)) bv.root->osig_fn_fate = 2;
         return OV_OWNED;
     }
     if (bv.field && bv.field <= 31 && !bv.temp && !bv.root->osig_captured &&

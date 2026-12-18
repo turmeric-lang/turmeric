@@ -1,0 +1,15 @@
+;; expect: clean
+;; named functions reaching a vector through a local, a branch and a call
+(defn inc [x : int] : int (+ x 1))
+(defn dbl [x : int] : int (* x 2))
+(defn pick [c : bool] : (fn [int] int) (if c inc dbl))
+(defn main [] : int
+  (let [n (vec-len (vec-of 1 2 3))
+        g inc
+        a (:: (vec-new) (Vec (fn [int] int)))]
+    (vec-push! a g)
+    (vec-push! a (if (> n 2) inc dbl))
+    (vec-push! a (pick false))
+    (vec-push! a (if (> n 5) inc (fn [x : int] : int (+ x n))))
+    (println ((vec-get a 0) ((vec-get a 1) ((vec-get a 2) ((vec-get a 3) 1)))))
+    0))

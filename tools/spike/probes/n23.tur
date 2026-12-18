@@ -1,0 +1,13 @@
+;; expect: clean
+;; a let-bound lambda only lent: to a recursive function, through a local
+;; alias, and called; its scope frees it once
+(defn rep [f : (fn [int] int) n : int x : int] : int
+  (if (= n 0) x (rep f (- n 1) (f x))))
+(defn main [] : int
+  (let [n (vec-len (vec-of 1 2 3))
+        f (fn [x : int] : int (+ x n))
+        g f]
+    (println (rep f 4 1))
+    (println (g 1))
+    (println (rep g 2 0))
+    0))

@@ -1,0 +1,18 @@
+;; expect: clean
+;; inline C that stashes a lambda and calls it later: the lambda is not freed
+;; under it (it stays reachable from the stash)
+(defn stash-call [f : (fn [int] int) keep : int x : int] : int
+  ```c
+  static void *kenv; static int64_t (*kfn)(void *, int64_t);
+  if (keep) { kenv = f.env; kfn = f.fn; return 0; }
+  return kfn(kenv, x);
+  ```)
+(defn zero [x : int] : int 0)
+(defn setup [n : int] : int
+  (let [f (fn [x : int] : int (+ x n))]
+    (stash-call f 1 0)
+    (f 1)))
+(defn main [] : int
+  (println (setup (vec-len (vec-of 1 2 3))))
+  (println (stash-call zero 0 10))
+  0)

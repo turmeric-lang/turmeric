@@ -1,0 +1,12 @@
+;; expect: clean
+;; a lambda moved into a vector on the path taken; the other path returns early
+(defn run [a : (Vec (fn [int] int)) n : int c : bool] : int
+  (let [f (fn [x : int] : int (+ x n))]
+    (if c (return (f 1)) 0)
+    (vec-push! a f)
+    2))
+(defn main [] : int
+  (let [a (:: (vec-new) (Vec (fn [int] int)))]
+    (println (run a (vec-len (vec-of 1 2 3)) false))
+    (println ((vec-get a 0) 1))
+    0))
