@@ -33443,6 +33443,43 @@ uint32_t osig_struct_owned_fields(Elab *e, const Type *t) {
     return m;
 }
 
+/* The lambda `lam`'s captured data takes the container local `v`: its drop
+ * glue frees `v` by its descriptor, as the base own pass arranges for a
+ * local it proves the lambda the only holder of (ov_env_takes).  Who else
+ * can reach `v` is the caller's to have settled; this is the part that
+ * depends on the type and on the lambda's representation.  False: no
+ * descriptor frees that type, or the env cannot own a capture. */
+bool closure_container_capture_can_be_owned(const Expr *lam, const Binding *b);
+bool osig_env_take(Elab *e, const Expr *lam, Binding *v) {
+    if (!lam || lam->kind != EX_CLOSURE || !v || g_interpret_mode) return false;
+    struct Closure *c = lam->as.closure_.closure;
+    if (!c || !c->fn || !c->fn->body) return false;
+    bool sflag = g_opt_owned_containers;
+    const Elab *so = g_ov_open_elab;
+    g_opt_owned_containers = true;
+    g_ov_open_elab = e;
+    bool ok = false;
+    if (ov_is_container(&v->type) && !v->is_mut && !v->is_mut_cell && !v->is_moved &&
+        !v->own_moved && !v->owned_by_capture && !v->is_global) {
+        int64_t desc = ov_container_desc(&v->type, 1);
+        uint32_t at = UINT32_MAX;
+        for (uint32_t i = 0; i < c->n_captures; i++)
+            if (c->captures[i] == v) at = i;
+        Binding *dw = scope_lookup(&e->global, intern_cstr(e->st, "tur-owned-drop-word"));
+        if (desc && at < 32 && dw && dw->is_global && closure_container_capture_can_be_owned(lam, v)) {
+            c->owned_capture_mask |= 1u << at;
+            v->owned_by_capture = true;
+            v->owned_env_container = true;
+            v->owned_env_desc = desc;
+            v->owned_env_dropw = dw;
+            ok = true;
+        }
+    }
+    g_ov_open_elab = so;
+    g_opt_owned_containers = sflag;
+    return ok;
+}
+
 /* Make the emitted program's own closure free (`tur_closure_drop`, in every
  * program's preamble) callable by name.  The declaration is elaborated for
  * its binding only: no prototype is emitted, the definition comes first. */

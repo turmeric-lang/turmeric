@@ -34,6 +34,12 @@ sentence above does not cover them. If you touch this file, check
 `ls docs/reported/` against it -- an index that silently omits a quarter of the
 directory is worse for triage than no index.
 
+## Found writing probes for the owned-sig spike (filed 2026-12-18)
+
+| Report | Severity | Notes |
+| --- | --- | --- |
+| [fn-value-from-indirect-call-bound-as-bare-fn-pointer](fn-value-from-indirect-call-bound-as-bare-fn-pointer.md) | medium (segfault, no flags needed) | `(let [outer (vec-get hs 0) inner (outer)] (inner))` with `outer : (fn [] (fn [] int))`: `inner` is emitted as a bare C function pointer and called with no env, but it is a closure handle. The direct-call twin is right. Not verified in the 2026-08-01 sweep (filed later). |
+
 ## Found measuring for the per-thread cycle collector plan (filed 2026-12-17)
 
 | Report | Severity | One line |

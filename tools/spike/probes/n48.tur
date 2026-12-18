@@ -1,0 +1,11 @@
+;; expect: leak
+;; the captured container is used after the lambda is made: the lambda does
+;; not take it (it may be freed first), so nothing frees it
+(defn main [] : int
+  (let [fs (:: (vec-new) (Vec (fn [int] int)))
+        v  (vec-of 1 2 3)]
+    (vec-push! fs (fn [x : int] : int (+ x (vec-len v))))
+    (println ((vec-get fs 0) 1))
+    (vec-free fs)
+    (println (vec-len v)))
+  0)

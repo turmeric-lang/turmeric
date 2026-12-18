@@ -1,0 +1,12 @@
+;; expect: clean
+;; uses before the lambda is made are fine; so is a struct that holds it
+(defstruct Holder [run : (fn [int] int) tag : int])
+(defn make-holder [] : Holder
+  (let [m (:: (mutmap-new) (MutableMap int int))]
+    (mutmap-set! m (hash 1) 1 1)
+    (Holder (fn [k : int] : int (do (mutmap-set! m (hash k) k k) (mutmap-len m))) 7)))
+(defn main [] : int
+  (let [h (make-holder)]
+    ((. h run) 3)
+    (println ((. h run) 4)))
+  0)

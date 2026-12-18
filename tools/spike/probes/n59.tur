@@ -1,0 +1,10 @@
+;; expect: leak
+;; the lambda that would take the container makes another lambda that
+;; captures it too, and that one outlives the first
+(defn mk [] : (fn [] (fn [] int))
+  (let [v (vec-of 1 2 3)]
+    (fn [] : (fn [] int) (fn [] : int (vec-len v)))))
+(defn main [] : int
+  (let [inner (let [outer (mk)] (outer))]
+    (println (inner)))
+  0)

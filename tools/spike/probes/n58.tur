@@ -1,0 +1,11 @@
+;; expect: leak
+;; a defer reads the container at scope exit, after the lambda that
+;; captures it was made (and freed): the lambda does not take the container
+(defn main [] : int
+  (let [fs (:: (vec-new) (Vec (fn [int] int)))
+        v  (vec-of 1 2 3)]
+    (defer (println (vec-len v)))
+    (vec-push! fs (fn [x : int] : int (+ x (vec-len v))))
+    (println ((vec-get fs 0) 1))
+    (vec-free fs))
+  0)

@@ -126,7 +126,7 @@ typedef struct {
     const Expr *tails[64]; uint32_t n_tails;   /* this function's self calls in tail position */
     Binding **live;  uint32_t n_live, cap_live;
     struct OCap *caps; uint32_t n_caps, cap_caps;   /* locals lent to let-bound lambdas */
-    uint32_t n_drops, n_temps, n_refused, n_leak_capture, n_leak_nodrop, n_leak_given;
+    uint32_t n_drops, n_temps, n_refused, n_leak_capture, n_leak_nodrop, n_leak_given, n_env_takes;
 } Os;
 
 static OsFn  **g_fns;
@@ -790,6 +790,180 @@ static void give(Os *os, OVal v) {
         v.root->osig_captured = true;
         if (!os->dry) os->n_leak_given++;
     }
+}
+
+/* --- a lambda that leaves its scope takes the container it captures ---
+ *
+ *     (defn make-acc [] : (fn [int] int)
+ *       (let [v (vec-new)]
+ *         (fn [x : int] : int (do (vec-push! v x) (vec-len v)))))
+ *
+ * Such a lambda used to give `v` up: nothing freed it.  The lambda's
+ * captured data can own it instead, and free it when the lambda is freed
+ * (the base emitter's Closure.owned_capture_mask) -- when the lambda is the
+ * only thing left that can reach it:
+ *   - `v` is a `let`-bound local of this function, and the lambda is made
+ *     once per `v`: no loop, `defer` or other lambda between the two;
+ *   - nothing names `v`, or a local that views it, after the lambda (in the
+ *     text of the function: another branch counts);
+ *   - no operand evaluated alongside the lambda reads `v` (a callee handed
+ *     a view of `v` and the lambda could free the lambda first);
+ *   - no lambda bound to a name has borrowed `v`, and no `defer` reads it
+ *     (both run later than where they are written).
+ *   - the lambda's body makes no lambda that captures `v` again (that one
+ *     could outlive this one).
+ * The lambda's own body cannot move or free what it captured (refused
+ * elsewhere).  Uses of `v` before the lambda are fine: a view any of them
+ * left is a local, and the second rule covers it. */
+typedef struct {
+    const Expr    *lam;
+    const Binding *b;
+    int            rep;        /* loops, defers entered */
+    int            decl_rep;   /* ... where `b` was bound; -1 not seen */
+    bool           past, bad, found;
+} ETk;
+static bool etk_names(const Binding *r, const Binding *b) {
+    return r && (r == b || (r->osig_role == ROLE_VIEW && !r->osig_param_idx && r->osig_root == b));
+}
+static bool etk_closure_reaches(const struct Closure *c, const Binding *b) {
+    for (uint32_t i = 0; c && i < c->n_captures; i++)
+        if (etk_names(c->captures[i], b)) return true;
+    return false;
+}
+typedef struct { const Expr *lam; bool hit; } ETkIn;
+static bool etk_in_visit(const Expr *x, void *ud) {
+    ETkIn *r = (ETkIn *)ud;
+    if (!x || r->hit) return false;
+    if (x == r->lam) { r->hit = true; return false; }
+    cps_visit_children(x, etk_in_visit, ud);
+    return false;
+}
+static bool etk_contains(const Expr *x, const Expr *lam) {
+    ETkIn r = { lam, false };
+    (void)etk_in_visit(x, &r);
+    return r.hit;
+}
+typedef struct { const Binding *b; bool hit; } ETkRef;
+static bool etk_ref_visit(const Expr *x, void *ud) {
+    ETkRef *r = (ETkRef *)ud;
+    if (!x || r->hit) return false;
+    if (x->kind == EX_VAR && etk_names(x->as.var.binding, r->b)) { r->hit = true; return false; }
+    if (x->kind == EX_CLOSURE) {
+        if (etk_closure_reaches(x->as.closure_.closure, r->b)) r->hit = true;
+        return false;
+    }
+    if (x->kind == EX_FN_DEF || x->kind == EX_FN) {
+        if (x->as.fn_.fn && etk_closure_reaches(x->as.fn_.fn->closure, r->b)) r->hit = true;
+        return false;
+    }
+    cps_visit_children(x, etk_ref_visit, ud);
+    return false;
+}
+/* (the operands of the node that holds the lambda, other than the one it is in) */
+typedef struct { ETk *u; bool sibling; } ETkSib;
+static bool etk_sib_visit(const Expr *c, void *ud) {
+    ETkSib *sb = (ETkSib *)ud;
+    if (!c || sb->sibling || c == sb->u->lam || etk_contains(c, sb->u->lam)) return false;
+    ETkRef r = { sb->u->b, false };
+    (void)etk_ref_visit(c, &r);
+    if (r.hit) sb->sibling = true;
+    return false;
+}
+static void etk_walk(ETk *u, const Expr *x);
+static bool etk_visit(const Expr *c, void *ud) {
+    etk_walk((ETk *)ud, c);
+    return false;
+}
+static void etk_walk(ETk *u, const Expr *x) {
+    if (!x || u->bad) return;
+    if (x == u->lam) {
+        if (u->decl_rep < 0 || u->rep != u->decl_rep) u->bad = true;
+        u->found = u->past = true;
+        return;
+    }
+    switch (x->kind) {
+    case EX_VAR:
+        if (u->past && etk_names(x->as.var.binding, u->b)) u->bad = true;
+        return;
+    case EX_CLOSURE:
+        if (u->past && etk_closure_reaches(x->as.closure_.closure, u->b)) u->bad = true;
+        return;
+    case EX_FN_DEF:
+    case EX_FN:
+        if (u->past && x->as.fn_.fn && etk_closure_reaches(x->as.fn_.fn->closure, u->b)) u->bad = true;
+        return;
+    case EX_LET:
+        for (uint32_t i = 0; i < x->as.let_.n; i++) {
+            etk_walk(u, x->as.let_.bindings[i].init);
+            if (x->as.let_.bindings[i].binding == u->b) u->decl_rep = u->rep;
+        }
+        etk_walk(u, x->as.let_.body);
+        return;
+    case EX_DO:
+        for (uint32_t i = 0; i < x->as.do_.n; i++) etk_walk(u, x->as.do_.items[i]);
+        return;
+    case EX_DEFER: {
+        /* it runs when the scope ends, wherever it is written: by then the
+         * lambda may be gone */
+        ETkRef r = { u->b, false };
+        cps_visit_children(x, etk_ref_visit, &r);
+        if (r.hit) { u->bad = true; return; }
+        u->rep++;
+        cps_visit_children(x, etk_visit, u);
+        u->rep--;
+        return;
+    }
+    case EX_WHILE:
+        u->rep++;
+        cps_visit_children(x, etk_visit, u);
+        u->rep--;
+        return;
+    default:
+        /* an operand list: nothing beside the lambda may read `b` */
+        if (!u->past && etk_contains(x, u->lam)) {
+            ETkSib sb = { u, false };
+            cps_visit_children(x, etk_sib_visit, &sb);
+            if (sb.sibling) { u->bad = true; return; }
+        }
+        cps_visit_children(x, etk_visit, u);
+        return;
+    }
+}
+/* Does a lambda (or a local function) made inside `x` capture `r->b`? */
+static bool etk_inner_visit(const Expr *x, void *ud) {
+    ETkRef *r = (ETkRef *)ud;
+    if (!x || r->hit) return false;
+    const struct Closure *c = x->kind == EX_CLOSURE ? x->as.closure_.closure
+                            : (x->kind == EX_FN_DEF || x->kind == EX_FN) && x->as.fn_.fn
+                                  ? x->as.fn_.fn->closure : NULL;
+    if (x->kind == EX_CLOSURE || x->kind == EX_FN_DEF || x->kind == EX_FN) {
+        for (uint32_t i = 0; c && i < c->n_captures; i++)
+            if (c->captures[i] == r->b) r->hit = true;
+        return false;
+    }
+    cps_visit_children(x, etk_inner_visit, ud);
+    return false;
+}
+static bool cap_any(const Os *os, const Binding *b);
+static bool env_takes(Os *os, const Expr *lam, Binding *b) {
+    if (os->dry || !os->cur || os->cur->opaque || !os->cur->fd || !os->cur->fd->body) return false;
+    if (!b || b->is_global || b->osig_param_idx || b->osig_role != ROLE_OWNER || b->osig_captured ||
+        b->osig_moved != MV_NO || b->osig_fmoved || b->osig_shell || fn_bind(b) || cap_any(os, b))
+        return false;
+    /* (a container of a type parameter's values: one descriptor would have
+     * to fit every type it is used at) */
+    if (!elab_type_is_ground(&b->type)) return false;
+    ETk u = { lam, b, 0, -1, false, false, false };
+    etk_walk(&u, os->cur->fd->body);
+    if (u.bad || !u.found) return false;
+    /* a lambda made inside this one that captures `b` as well can outlive
+     * this one */
+    const struct Closure *lc = lam->as.closure_.closure;
+    if (!lc || !lc->fn || !lc->fn->body) return false;
+    ETkRef in = { b, false };
+    etk_inner_visit(lc->fn->body, &in);
+    if (in.hit) return false;
+    return osig_env_take(os->e, lam, b);
 }
 
 /* Is this let-bound lambda still where it was bound? */
@@ -2480,6 +2654,13 @@ static OVal walk(Os *os, Expr **slot, SCtx ctx) {
             }
             /* (a captured parameter: the closure keeps it, so the function
              * consumes it) */
+            /* (a local container only this lambda can reach from here on:
+             * the lambda's captured data owns it, and frees it) */
+            if (cl->captures[i] == b && env_takes(os, x, b)) {
+                b->osig_captured = true;
+                os->n_env_takes++;
+                continue;
+            }
             OVal cv = { OM_VIEW, b, true, NULL, 0, false, false };
             g_give_span = x->span;
             give(os, cv);

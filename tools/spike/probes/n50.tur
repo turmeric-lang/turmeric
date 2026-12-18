@@ -1,0 +1,12 @@
+;; expect: leak
+;; a view of an element is still used after the lambda that captures the
+;; container is made (and freed): the lambda does not take the container
+(defn main [] : int
+  (let [fs (:: (vec-new) (Vec (fn [int] int)))
+        v  (:: (vec-new) (Vec (Vec int)))]
+    (vec-push! v (vec-of 1 2 3))
+    (let [r (vec-get v 0)]
+      (vec-push! fs (fn [x : int] : int (+ x (vec-len v))))
+      (vec-free fs)
+      (println (vec-len r))))
+  0)

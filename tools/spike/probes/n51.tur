@@ -1,0 +1,13 @@
+;; expect: leak
+;; a sibling operand views the container the lambda captures: the callee
+;; could free the lambda before it reads the view
+(defn both [r : (Vec int) ^own h : (fn [int] int)] : int
+  (let [fs (:: (vec-new) (Vec (fn [int] int)))]
+    (vec-push! fs h)
+    (vec-free fs)
+    (vec-len r)))
+(defn main [] : int
+  (let [v (:: (vec-new) (Vec (Vec int)))]
+    (vec-push! v (vec-of 1 2 3))
+    (println (both (vec-get v 0) (fn [x : int] : int (+ x (vec-len v))))))
+  0)

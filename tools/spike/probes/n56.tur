@@ -1,0 +1,12 @@
+;; expect: leak
+;; two lambdas on two paths capture one container: neither takes it
+(defn mk [c : int] : (fn [int] int)
+  (let [v (vec-of 1 2 3)]
+    (if (> c 0)
+      (fn [x : int] : int (+ x (vec-len v)))
+      (fn [x : int] : int (- x (vec-len v))))))
+(defn main [] : int
+  (let [f (mk 1)
+        g (mk 0)]
+    (println (+ (f 1) (g 2))))
+  0)

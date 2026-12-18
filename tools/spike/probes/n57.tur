@@ -1,0 +1,8 @@
+;; expect: leak
+;; a lambda stored in the container it captures: the container cannot be
+;; owned by its own element
+(defn main [] : int
+  (let [v (:: (vec-new) (Vec (fn [] int)))]
+    (vec-push! v (fn [] : int (vec-len v)))
+    (println ((vec-get v 0))))
+  0)

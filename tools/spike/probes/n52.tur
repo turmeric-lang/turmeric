@@ -1,0 +1,10 @@
+;; expect: refused
+;; the lambda's body moves the container it captured
+(defn eat [^own v : (Vec int)] : int (vec-len v))
+(defn mk [] : (fn [int] int)
+  (let [v (vec-of 1 2 3)]
+    (fn [x : int] : int (+ x (eat v)))))
+(defn main [] : int
+  (let [f (mk)]
+    (println (+ (f 1) (f 2))))
+  0)

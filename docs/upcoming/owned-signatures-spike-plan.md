@@ -171,6 +171,18 @@ Rules added after the first measurement:
   - *a function value its callee hands straight back* is the call's value
     and goes where the call's value goes: stored, it is a lambda stored,
     and what it captured must outlive the scope.
+- **A lambda that leaves its scope takes the container it captures.**
+  `(let [v (vec-new)] (fn [x : int] : int (do (vec-push! v x) (vec-len
+  v))))` used to give `v` up: nothing freed it. The lambda's captured data
+  owns it now and frees it when the lambda is freed (the base emitter's
+  hook for this, `Closure.owned_capture_mask`), when the lambda is the only
+  thing left that can reach it: `v` is a `let`-bound local of a concrete
+  container type and the lambda is made once per `v` (no loop or `defer`
+  between them); nothing names `v`, or a local that views it, after the
+  lambda; no operand evaluated beside the lambda reads `v`; no lambda bound
+  to a name borrowed it and no `defer` reads it; and the lambda's body
+  makes no lambda that captures `v` again. Otherwise `v` is given up as
+  before. Only a lambda not bound to a name by `let`: that one borrows.
 - **A program that can start a thread keeps what a global lets go of.** A
   program that defines anything from stdlib `thread`, `threadpool`,
   `future`, `taskgroup`, `session` or `httpd` (the base compiler's own test)
@@ -198,7 +210,7 @@ bash tools/spike/owned-score.sh --enable=owned-containers    # the existing work
 bash tools/spike/owned-score.sh --enable=owned-sig           # this work
 SCORE_OUT=/tmp/out bash tools/spike/owned-score.sh --enable=owned-sig   # keep per-fixture output
 SCORE_FILTER='/owned-match-take$' bash tools/spike/owned-score.sh --enable=owned-sig
-bash tools/spike/owned-probes.sh                             # 78 programs, each clean, leaking or refused as its first line says
+bash tools/spike/owned-probes.sh                             # 92 programs, each clean, leaking or refused as its first line says
 bash tools/spike/owned-suite.sh --enable=owned-sig           # the whole suite, flag forced on
 TUR_OSIG_TRACE=1 ./build/tur emit-c --enable=owned-sig FILE.tur >/dev/null   # summaries, unfreed reasons
 TUR_OSIG_TRACE=2 ...                                         # the same, library functions included
@@ -218,7 +230,7 @@ emitted C that does not compile.
 | `--enable=owned-sig`, first measurement | 105 | 89 | 110 | 0 | 0 |
 | `--enable=owned-sig`, now | 152 | 47 | 105 | 0 | 0 |
 
-`elab_ownsig.c` is 3,031 lines (2,083 at the first measurement).
+`elab_ownsig.c` is 3,212 lines (2,083 at the first measurement).
 The default suite (`bash tests/run.sh`, flag off) was run on the tree of the
 last row below and passed, 5135 of 5135.
 
@@ -249,6 +261,7 @@ Score as rules were added (all on the same 304 programs):
 | a lambda bound to a name borrows what it captures | 2,936 | 152 | 47 | 105 | 0 | 0 |
 | a struct that holds a lambda frees it; hole 18 | 2,999 | 154 | 46 | 104 | 0 | 0 |
 | a program that can start a thread keeps what a global lets go of; hole 19 | 3,031 | 154 | 46 | 104 | 0 | 0 |
+| a lambda that leaves its scope takes the container it captures | 3,212 | 156 | 44 | 104 | 0 | 0 |
 
 The count does not only go up: closing a hole turns CLEAN or LEAK programs
 into refusals (rows 4, 5 and 9). The two UNSOUND left before row 9 were not
@@ -276,11 +289,12 @@ enable `owned-containers` themselves are left out, which leaves 4,831.
 | 8 (a lambda bound to a name borrows what it captures) | 4,570 | 250 | 2 | 0 | 9 |
 | 9 (a struct that holds a lambda frees it; hole 18) | 4,572 | 246 | 2 | 0 | 11 |
 | 10 (the thread rule; hole 19) | 4,572 | 246 | 2 | 0 | 11 |
+| 11 (a lambda takes the container it captures) | 4,572 | 246 | 2 | 0 | 11 |
 
 (SNAPSHOT: the program is right and only its `expected.c` differs. Run 5 has
-one more fixture, added with it. Runs 9 and 10's own summaries say 4,569: the suite's
-log had three `PASS` lines run into another line, which the counter misses;
-they are counted here.)
+one more fixture, added with it. Runs 9 to 11's own summaries say 4,569 or 4,568: the
+suite's log had three or four `PASS` lines run into another line, which the
+counter misses; they are counted here.)
 
 Run 1's eleven wrong answers were real: use-after-frees and double frees in
 programs the pass had accepted. They had two causes, both closed (see "Holes
@@ -591,6 +605,15 @@ this pass, not by a test:
     cloneable ones, and an owner live across a `perform` is neither freed
     nor movable here.
 
+The rule that lets a lambda take the container it captures was attacked
+with probes before its first whole-suite run. Three use-after-frees, none
+committed: a `defer` that reads the container at scope exit, after the
+lambda was freed (probe `n58`); the lambda's body making a second lambda
+that captures the container and outlives the first (`n59`, `n60`). Each is
+now a condition of the rule. One probe crashed for a reason that has
+nothing to do with ownership -- it crashes with no flag at all -- and is
+filed as `docs/reported/fn-value-from-indirect-call-bound-as-bare-fn-pointer.md`.
+
 The scorer had a hole of its own: a leak report ends the process before its
 buffered output is written, so LEAK programs' answers were not being
 compared. It now runs them a second time without leak detection. All 89
@@ -641,7 +664,9 @@ Soundness (a program this accepts may still be wrong):
   assigning that variable. It has to be, the day that assignment frees.
 - **A view bound before an `if` or `match`** is judged against the state the
   earlier arm left, not the state before the branch. That only refuses more.
-- **Threads** are not considered.
+- **Threads**: only the rule above (a program that can start a thread
+  keeps what a global lets go of). An owner another thread reaches some
+  other way -- a raw pointer handed to `thread-spawn-fn` -- is not seen.
 - **`rc<T>`, `ref<T>`** values are left to the existing rules.
 - **Effects**: an owner live across a `perform`, or across a call to a
   function that may perform, is pinned (never freed), because a handler may
@@ -676,16 +701,25 @@ Behaviour:
 
 ## What is next
 
-In order of what the measurements point at. Leaks first; what the 47 leaking
+In order of what the measurements point at. Leaks first; what the 44 leaking
 programs' traces name (a program can have several):
 
 | What is left unfreed | Programs | Places |
 | --- | --- | --- |
-| an owner given up (an unchecked call, a lambda that may escape) | 13 | 47 |
-| a lambda this pass wrote no free for (the base compiler frees some of these) | 12 | 44 |
-| a struct or sum holding a lambda (`Act`, `(Option (fn ...))`) | 12 | 38 |
+| an owner given up (stored in a sum with no free, an unchecked call, a lambda that may escape) | 9 | 35 |
+| a struct or sum with no free (`(Option (fn ...))`, a struct of one) | 9 | 31 |
 | an owner pinned across a `perform` | 7 | 8 |
-| nothing the trace names | 18 | |
+| a global kept because the program can start a thread | 2 | 3 |
+| nothing the trace names | 22 | |
+
+23 of the 44 are `owned-global-*` fixtures. Most of what they leak is the
+value a global held when it was reassigned, where the type is one a plain
+copy of can be live elsewhere (`(Option Pos)`, a lambda): the existing
+implementation frees those by counting, at run time, who is inside a use of
+the global. This pass has no counterpart; it would have to refuse the
+programs that read the global across a call that may assign it, or keep the
+value as it does now. Four of the 44 leak under the existing implementation
+too (`known-leak`).
 
 1. (Done: the pass decides when a let-bound lambda's scope frees it, and
    such a lambda only borrows what it captured. The first half alone
