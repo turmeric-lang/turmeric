@@ -128,7 +128,9 @@ Rules added after the first measurement:
   to borrow (`^borrow`) or own (`^own`): the caller never frees that
   argument. This is the assumption regions already make about inline C. The
   library's own inline C is trusted to keep nothing but its `^own`
-  parameters.
+  parameters -- except a function value: inline C anywhere, the library's
+  too, may keep a function argument it was not declared to borrow or own
+  (the base compiler reads inline C the same way).
 - **A lambda that captures is a value with one owner**, like a vector. A
   named function and a lambda that captures nothing are constants: any
   number of places may hold one. So a `(Vec (fn ...))` or a
@@ -142,10 +144,22 @@ Rules added after the first measurement:
     when the call may change a global container (it could discard the
     lambda while it runs), and likewise out of a local one a lambda may
     change;
-  - *a lambda nothing took is left to the base compiler*, which already
-    frees a let-bound lambda it can see never leaves its scope. This pass
-    adds no free of its own for a bare function value, so one the base
-    compiler cannot prove confined leaks, as it does today.
+  - *the base compiler writes the free of a let-bound lambda, and this
+    pass says whether it may*. The base compiler already frees a let-bound
+    lambda it can see never leaves its scope; it knows what a lambda's
+    captured data needs released and where the early exits are. Its own
+    escape judgement is replaced by this pass's answer where the pass has
+    one: a lambda moved into another owner is not freed by its scope, and a
+    lambda still owned at the end of its scope -- only called, or lent to
+    functions that are done with it when they return -- is. A lambda read
+    any other way (as a plain value, given up) is left to the base
+    compiler's judgement, as before;
+  - *a function value handed to a parameter typed as a plain word*
+    (`^fat next : int`) is given up: a summary says nothing about a word,
+    so the callee may keep it;
+  - *a function value its callee hands straight back* is the call's value
+    and goes where the call's value goes: stored, it is a lambda stored,
+    and what it captured must outlive the scope.
 - The base compiler's own "free this fresh box after its reader" mark comes
   off any value this pass takes over (two owners otherwise).
 
@@ -158,7 +172,7 @@ bash tools/spike/owned-score.sh --enable=owned-containers    # the existing work
 bash tools/spike/owned-score.sh --enable=owned-sig           # this work
 SCORE_OUT=/tmp/out bash tools/spike/owned-score.sh --enable=owned-sig   # keep per-fixture output
 SCORE_FILTER='/owned-match-take$' bash tools/spike/owned-score.sh --enable=owned-sig
-bash tools/spike/owned-probes.sh                             # 53 programs, each clean, leaking or refused as its first line says
+bash tools/spike/owned-probes.sh                             # 60 programs, each clean, leaking or refused as its first line says
 bash tools/spike/owned-suite.sh --enable=owned-sig           # the whole suite, flag forced on
 TUR_OSIG_TRACE=1 ./build/tur emit-c --enable=owned-sig FILE.tur >/dev/null   # summaries, unfreed reasons
 TUR_OSIG_TRACE=2 ...                                         # the same, library functions included
@@ -178,7 +192,7 @@ emitted C that does not compile.
 | `--enable=owned-sig`, first measurement | 105 | 89 | 110 | 0 | 0 |
 | `--enable=owned-sig`, now | 147 | 52 | 105 | 0 | 0 |
 
-`elab_ownsig.c` is 2,667 lines (2,083 at the first measurement).
+`elab_ownsig.c` is 2,842 lines (2,083 at the first measurement).
 The default suite (`bash tests/run.sh`, flag off) was run on the tree of the
 last row below and passed, 5135 of 5135.
 
@@ -205,6 +219,7 @@ Score as rules were added (all on the same 304 programs):
 | every emitted body walked; unchecked code calls only unchecked code; typeclass calls lend | | 133 | 75 | 96 | 0 | 0 |
 | user inline C may keep an argument; `^own` on method parameters | 2,667 | 133 | 75 | 96 | 0 | 0 |
 | a lambda that captures has one owner; containers of lambdas are freed | 2,773 | 147 | 52 | 105 | 0 | 0 |
+| the pass says when a let-bound lambda's scope frees it; holes 16 and 17 | 2,842 | 147 | 52 | 105 | 0 | 0 |
 
 The count does not only go up: closing a hole turns CLEAN or LEAK programs
 into refusals (rows 4, 5 and 9). The two UNSOUND left before row 9 were not
@@ -228,6 +243,7 @@ enable `owned-containers` themselves are left out, which leaves 4,830.
 | 4 (every emitted body walked; typeclass calls) | 4,658 | 159 | 3 | 0 | 9 |
 | 5 (user inline C may keep an argument; `^own` methods) | 4,618 | 200 | 2 | 0 | 9 |
 | 6 (a lambda that captures has one owner) | 4,567 | 251 | 2 | 0 | 9 |
+| 7 (the pass says when a lambda's scope frees it; holes 16, 17) | 4,566 | 253 | 2 | 0 | 9 |
 
 (SNAPSHOT: the program is right and only its `expected.c` differs. Run 5 has
 one more fixture, added with it.)
@@ -262,6 +278,12 @@ hand it twice to a function that only captures it in a lambda it returns
 a captured value is never freed, so the caller could keep using it. Telling
 "kept and never freed" from "owned" in a summary is the next refinement on
 the refusal side.
+
+Run 7 refuses two more than run 6 (`hkt-instance-closure-to-fat`,
+`poly-to-fat-bare-fat-sink`): both hand a function-typed parameter of a
+method to inline C that keeps it. The first cut of this change, before hole
+17 was closed, ran as 4,563 / 252 with five wrong answers -- the three
+middleware fixtures crashing on a double free.
 
 Four `fs-*` fixtures appear as newly refused in run 4. They are refused by
 the commit run 3 was recorded at as well (rebuilt and checked), so run 3's
@@ -471,6 +493,24 @@ container of lambdas was actually freed):
     fixtures, probe `n15`). The existing implementation parks such a lambda
     until its call returns; this pass refuses the call.
 
+Found after that, one by a probe written to attack argument position and
+one by the whole-suite run:
+
+16. A lambda in argument position was only lent ("the callee calls it and
+    is done"), even when the callee hands its argument back. Stored, the
+    call's value was that same lambda, and the local vector it captured was
+    freed at the end of the scope under it: a use-after-free (probe `n26`).
+    This predates the lambda work; it was reachable from the first cut that
+    let a captured owner be freed.
+17. The change that lets this pass say "this scope frees its lambda" (above)
+    freed a lambda that had been handed to a parameter typed `int`, which
+    the callee captured and later freed: a double free in three HTTP
+    middleware fixtures (`httpd-mw-compose`, `httpd-mw-compose-of`,
+    `httpd-h7-middleware`; probe `n27`). It was never committed: the
+    whole-suite run caught it first. This is the "two escape judgements
+    must agree" limit below turning out to be real the first time it was
+    leaned on.
+
 The scorer had a hole of its own: a leak report ends the process before its
 buffered output is written, so LEAK programs' answers were not being
 compared. It now runs them a second time without leak detection. All 89
@@ -505,11 +545,13 @@ Soundness (a program this accepts may still be wrong):
   wrong answer; it goes away with a drop built from the type's structure.
 - **The base compiler's own frees** (closure environments, fresh sum boxes,
   `any` payloads) run beside this pass. One overlap was found and closed
-  (hole 9). For lambdas the two are kept apart by construction -- the base
-  compiler frees a let-bound lambda only when it never leaves its scope, and
-  this pass frees one only through the container it was moved into, which is
-  leaving -- but that rests on the two escape judgements agreeing, and
-  nothing checks that they do. The others were not audited.
+  (hole 9). For let-bound lambdas this pass now gives the base compiler
+  its answer (moved: do not free; still owned here and only lent: free), so
+  those two cases no longer rest on two analyses agreeing. A lambda the
+  pass has no answer for is still judged by the base compiler alone, and
+  hole 17 was exactly a use the pass counted as a lend that was not one.
+  Lambdas inside structs and sums, fresh sum boxes and `any` payloads were
+  not audited.
 - **A library function that keeps a lambda and frees it later** (the HTTP
   server's handler) is trusted like any library inline C: the pass lends the
   lambda. Storing the same lambda in a container as well would free it
@@ -538,7 +580,10 @@ Behaviour:
 - A struct or a sum that holds a lambda is tracked but never freed by this
   pass (the base compiler frees some when they never leave their scope). A
   vector or a mutable map of lambdas is freed.
-- A lambda nothing took is not freed by this pass (see the rules).
+- A local a lambda captures is never freed, even when the lambda itself
+  is freed at the end of the same scope. This is why letting the pass free
+  let-bound lambdas moved no fixture from LEAK to CLEAN: in the fixtures
+  that leak there, what leaks is the captured container.
 - A handler that changes the table it was called out of is refused; the
   existing implementation defers the free instead.
 
@@ -555,10 +600,10 @@ programs' traces name (a program can have several):
 | an owner pinned across a `perform` | 7 | 8 |
 | nothing the trace names | 18 | |
 
-1. Free a lambda the pass still owns at the end of its scope. The pass has
-   to take that decision over from the base compiler for the lambdas it
-   tracks (one owner of the decision, not two that must agree), and needs a
-   free it can write for a bare function value.
+1. A lambda that is freed at the end of its scope only borrows what it
+   captured: free the captured local after it. (The first half -- the pass
+   deciding when a let-bound lambda's scope frees it -- is done, and on its
+   own changed no score.)
 2. A drop built from a type's structure (containers, structs, sums,
    newtypes, by recursion), replacing the shape-by-shape glue borrowed from
    the existing implementation. It frees structs and sums that hold lambdas,
