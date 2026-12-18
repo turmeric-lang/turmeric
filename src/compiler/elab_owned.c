@@ -20131,7 +20131,45 @@ static bool ov_place_exit_drops(const Binding *b) {
            !g_ov_place_keeps[b->owned_place_id];
 }
 
+/* owned-signatures-spike-plan: under --enable=owned-sig a `^thread-local`
+ * global of a type that pass tracks owns its value as any global does (a
+ * `set!` frees the one it replaces), so a thread's last value is freed when
+ * the thread exits, through the hooks the place machinery above feeds the
+ * emitter.  Which: 1 a container or an optional container (by descriptor);
+ * 3 a by-value struct (its container fields, leaf by leaf).  0 none --
+ * closures, rc handles and boxes a plain copy shares are never freed here. */
+static int osig_field_kind(const AdtDef *sd, uint32_t fi, int depth);
+static const AdtDef *osig_struct_def(const Type *t);
+static int osig_tl_exit_class(const Binding *b) {
+    /* (the flag alone: with owned-containers itself enabled too, its place
+     * analysis has run and answers -- g_ov_place_decided.  That flag's
+     * global is on from the end of the spike's pass to the emitter, so it
+     * says nothing here.) */
+    if (!g_opt_owned_sig || g_ov_place_decided || !b || !b->is_global ||
+        !b->is_thread_local || !b->is_mut)
+        return 0;
+    bool sflag = g_opt_owned_containers;
+    g_opt_owned_containers = true;
+    int cls = 0;
+    OvKind k = OC_NONE;
+    bool cl = false;
+    if (ov_optc_inner(&b->type, NULL)) cls = 1;
+    else if (ov_drop_eligible(&b->type, &k, &cl) && k != OC_NONE && !cl) cls = 1;
+    else if (osig_struct_def(&b->type)) cls = 3;
+    g_opt_owned_containers = sflag;
+    return cls;
+}
+
 int64_t owned_place_exit_desc(const Binding *b) {
+    if (osig_tl_exit_class(b) == 1) {
+        bool sflag = g_opt_owned_containers;
+        g_opt_owned_containers = true;
+        Type in;
+        int64_t d = ov_optc_inner(&b->type, &in) ? ov_container_desc(&in, 0)
+                                                 : ov_container_desc(&b->type, 0);
+        g_opt_owned_containers = sflag;
+        return d;
+    }
     if (!ov_place_exit_drops(b) || b->owned_place_kind == OV_STRUCT_PLACE ||
         b->owned_place_kind == OV_SUM_PLACE || b->owned_place_kind == OV_DSUM_PLACE)
         return 0;
@@ -22309,6 +22347,43 @@ bool owned_place_exit_leaf(const Binding *b, uint32_t i, uint8_t *kind, const ch
     *desc = 0;
     *type = NULL;
     *boxdef = NULL;
+    if (osig_tl_exit_class(b) == 3) {
+        /* (the spike: the containers, and the optional containers, its free
+         * of the struct frees -- a field the struct owns, at any depth of
+         * inline structs; nothing else) */
+        bool sflag = g_opt_owned_containers;
+        g_opt_owned_containers = true;
+        bool more = false;
+        const AdtDef *sd = ov_byval_struct(&b->type);
+        OvLeaf ls2[OV_MAX_LEAVES];
+        uint32_t nl2 = sd ? ov_struct_leaves(sd, ls2) : 0;
+        if (nl2 < OV_MAX_LEAVES && i < nl2) {
+            const OvLeaf *l2 = &ls2[i];
+            more = true;
+            bool ok = !l2->cl && !l2->csum && l2->type && l2->n >= 1 && l2->n <= 4 &&
+                      osig_field_kind(sd, l2->idx[0], 0) != 0 &&
+                      osig_field_kind(sd, l2->idx[0], 0) != 5;
+            const AdtDef *d2 = sd;
+            for (uint32_t s2 = 0; ok && s2 < l2->n; s2++) {
+                if (!d2 || l2->idx[s2] >= d2->ctors[0]->n_fields ||
+                    !d2->ctors[0]->fields[l2->idx[s2]].name || ov_field_boxed(d2, l2->idx[s2])) {
+                    ok = false;
+                    break;
+                }
+                names[s2] = d2->ctors[0]->fields[l2->idx[s2]].name;
+                thru[s2] = NULL;
+                if (s2 + 1 < l2->n) d2 = ov_field_part(d2, l2->idx[s2], 1);
+            }
+            if (ok) {
+                Type in;
+                if (l2->opt) *desc = ov_optc_inner(l2->type, &in) ? ov_container_desc(&in, 0) : 0;
+                else *desc = ov_container_desc(l2->type, 0);
+                if (*desc) *n = l2->n;
+            }
+        }
+        g_opt_owned_containers = sflag;
+        return more;
+    }
     if (!ov_place_exit_drops(b) || b->owned_place_kind != OV_STRUCT_PLACE) return false;
     const AdtDef *def = ov_byval_struct(&b->type);
     if (!def) return false;

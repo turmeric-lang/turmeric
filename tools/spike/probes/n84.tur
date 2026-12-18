@@ -1,0 +1,47 @@
+;; expect: clean
+;; warns: none
+;; A ^thread-local struct global: a set!, a field store, and the thread's
+;; exit each free what the global lets go of.
+(load "stdlib/thread.tur")
+
+(defn slots-new [] : ptr<void>
+  ```c
+  int64_t *p = (int64_t *)calloc(1, sizeof(int64_t)); return (void *)p;
+  ```)
+(defn slot-set [p : ptr<void> v : int] : nil
+  ```c
+  *(int64_t *)p = v;
+  ```)
+(defn slot-get [p : ptr<void>] : int
+  ```c
+  return *(int64_t *)p;
+  ```)
+(defn slots-free [p : ptr<void>] : nil
+  ```c
+  free(p);
+  ```)
+(defstruct St [rows : (Vec int) best : (Option (Vec int)) n : int])
+(def ^mut ^thread-local st : St (St (vec-new) None 0))
+(def ^mut ^thread-local idle : (Vec int) (vec-new))
+(defn work [k : int] : int
+  (do (set! st (St (vec-of k) (Some (vec-of k k)) 1))
+      (set! (.rows st) (vec-of k k k))
+      (set! st (St (vec-of k) (Some (vec-of k k)) 2))
+      (+ (vec-len (. st rows)) (. st n))))
+(defn worker [arg : ptr<void>] : ptr<void> (do (slot-set arg (work (slot-get arg))) arg))
+(defn after [] : int (vec-len idle))
+(defn main [] : int
+  (let [sa (slots-new)
+        sb (slots-new)]
+    (slot-set sa 5)
+    (slot-set sb 7)
+    (unsafe
+      (let [ta (thread-spawn-fn worker sa)
+            tb (thread-spawn-fn worker sb)]
+        (thread-join ta)
+        (thread-join tb)))
+    (println (+ (slot-get sa) (slot-get sb)))
+    (slots-free sa)
+    (slots-free sb))
+  (println (after))
+  0)

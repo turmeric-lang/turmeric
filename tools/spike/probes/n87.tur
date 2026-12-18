@@ -1,0 +1,43 @@
+;; expect: refused
+;; A shared global's container assigned to a thread-local global: the
+;; thread's exit would free the shared global's container.
+(load "stdlib/thread.tur")
+
+(defn slots-new [] : ptr<void>
+  ```c
+  int64_t *p = (int64_t *)calloc(1, sizeof(int64_t)); return (void *)p;
+  ```)
+(defn slot-set [p : ptr<void> v : int] : nil
+  ```c
+  *(int64_t *)p = v;
+  ```)
+(defn slot-get [p : ptr<void>] : int
+  ```c
+  return *(int64_t *)p;
+  ```)
+(defn slots-free [p : ptr<void>] : nil
+  ```c
+  free(p);
+  ```)
+(def ^mut ^thread-local trail : (Vec int) (vec-new))
+(def ^mut shared : (Vec int) (vec-new))
+(defn work [k : int] : int
+  (do (set! trail shared)
+      (vec-len trail)))
+(defn worker [arg : ptr<void>] : ptr<void> (do (slot-set arg (work (slot-get arg))) arg))
+(defn after [] : int (vec-len shared))
+(defn main [] : int
+  (let [sa (slots-new)
+        sb (slots-new)]
+    (slot-set sa 5)
+    (slot-set sb 7)
+    (unsafe
+      (let [ta (thread-spawn-fn worker sa)
+            tb (thread-spawn-fn worker sb)]
+        (thread-join ta)
+        (thread-join tb)))
+    (println (+ (slot-get sa) (slot-get sb)))
+    (slots-free sa)
+    (slots-free sb))
+  (println (after))
+  0)

@@ -1,0 +1,46 @@
+;; expect: clean
+;; warns: none
+;; A ^thread-local optional container: the thread's exit frees its last
+;; value, and nothing when the last value is None.
+(load "stdlib/thread.tur")
+
+(defn slots-new [] : ptr<void>
+  ```c
+  int64_t *p = (int64_t *)calloc(1, sizeof(int64_t)); return (void *)p;
+  ```)
+(defn slot-set [p : ptr<void> v : int] : nil
+  ```c
+  *(int64_t *)p = v;
+  ```)
+(defn slot-get [p : ptr<void>] : int
+  ```c
+  return *(int64_t *)p;
+  ```)
+(defn slots-free [p : ptr<void>] : nil
+  ```c
+  free(p);
+  ```)
+(def ^mut ^thread-local trail : (Option (Vec int)) None)
+(defn keep [^own v : (Vec int)] : (Vec int) v)
+(defn work [k : int] : int
+  (do (set! trail (Some (vec-of k k)))
+      (set! trail None)
+      (set! trail (Some (keep (vec-of k))))
+      (match trail (Some v) (vec-len v) (None) 0)))
+(defn worker [arg : ptr<void>] : ptr<void> (do (slot-set arg (work (slot-get arg))) arg))
+(defn after [] : int (match trail (Some v) (vec-len v) (None) 0))
+(defn main [] : int
+  (let [sa (slots-new)
+        sb (slots-new)]
+    (slot-set sa 5)
+    (slot-set sb 7)
+    (unsafe
+      (let [ta (thread-spawn-fn worker sa)
+            tb (thread-spawn-fn worker sb)]
+        (thread-join ta)
+        (thread-join tb)))
+    (println (+ (slot-get sa) (slot-get sb)))
+    (slots-free sa)
+    (slots-free sb))
+  (println (after))
+  0)
