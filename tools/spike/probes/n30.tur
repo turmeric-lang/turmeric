@@ -1,0 +1,14 @@
+;; expect: leak
+;; a let-bound lambda that captures a local vector, called, then stored
+;; where it outlives the vector: the vector is never freed
+(defn fill [out : (Vec (fn [int] int))] : int
+  (let [v (vec-of 1 2 3)
+        f (fn [x : int] : int (+ x (vec-get v 2)))]
+    (println (f 1))
+    (vec-push! out f)
+    0))
+(defn main [] : int
+  (let [out (:: (vec-new) (Vec (fn [int] int)))]
+    (fill out)
+    (println ((vec-get out 0) 1))
+    0))

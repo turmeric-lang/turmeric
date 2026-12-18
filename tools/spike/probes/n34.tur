@@ -1,0 +1,16 @@
+;; expect: leak
+;; a lambda that captures a local vector: one path returns early having
+;; only called it (the vector is freed there), the other stores it (the
+;; vector is kept)
+(defn fill [c : bool out : (Vec (fn [int] int))] : int
+  (let [v (vec-of 1 2 3)
+        f (fn [x : int] : int (+ x (vec-get v 2)))]
+    (if c (return (f 1)) 0)
+    (vec-push! out f)
+    0))
+(defn main [] : int
+  (let [out (:: (vec-new) (Vec (fn [int] int)))]
+    (println (fill true out))
+    (fill false out)
+    (println ((vec-get out 0) 1))
+    0))

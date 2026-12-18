@@ -1,0 +1,14 @@
+;; expect: clean
+;; a let-bound lambda that captures a local vector and is only called,
+;; lent and given a second name: the lambda is freed, then the vector
+(defn rep [f : (fn [int] int) n : int x : int] : int
+  (if (= n 0) x (rep f (- n 1) (f x))))
+(defn main [] : int
+  (let [v (vec-of 1 2 3)
+        f (fn [x : int] : int (+ x (vec-get v 2)))
+        g f]
+    (println (f 1))
+    (println (rep f 3 0))
+    (println (g 2))
+    (println (vec-len v))
+    0))

@@ -154,6 +154,17 @@ Rules added after the first measurement:
     functions that are done with it when they return -- is. A lambda read
     any other way (as a plain value, given up) is left to the base
     compiler's judgement, as before;
+  - *a lambda bound to a name borrows what it captures while it stays
+    there*. "Stays there" is the same answer as above: never moved, given
+    up, captured by another lambda or read as a plain value. At the end of
+    the lambda's scope each local it captured is its owner's again and is
+    freed like any other; a parameter it captured was only borrowed, so
+    the function does not have to own it. Until then the captured local
+    cannot be moved or have a field moved out, and assigning it does not
+    free the value the lambda holds. If the lambda does leave, what it
+    captured is given up, as before. A lambda that is not bound to a name
+    by a `let` (a struct field, a branch's value, a call's result) still
+    pins what it captures;
   - *a function value handed to a parameter typed as a plain word*
     (`^fat next : int`) is given up: a summary says nothing about a word,
     so the callee may keep it;
@@ -172,7 +183,7 @@ bash tools/spike/owned-score.sh --enable=owned-containers    # the existing work
 bash tools/spike/owned-score.sh --enable=owned-sig           # this work
 SCORE_OUT=/tmp/out bash tools/spike/owned-score.sh --enable=owned-sig   # keep per-fixture output
 SCORE_FILTER='/owned-match-take$' bash tools/spike/owned-score.sh --enable=owned-sig
-bash tools/spike/owned-probes.sh                             # 60 programs, each clean, leaking or refused as its first line says
+bash tools/spike/owned-probes.sh                             # 69 programs, each clean, leaking or refused as its first line says
 bash tools/spike/owned-suite.sh --enable=owned-sig           # the whole suite, flag forced on
 TUR_OSIG_TRACE=1 ./build/tur emit-c --enable=owned-sig FILE.tur >/dev/null   # summaries, unfreed reasons
 TUR_OSIG_TRACE=2 ...                                         # the same, library functions included
@@ -190,9 +201,9 @@ emitted C that does not compile.
 | none | 1 | 294 | 0 | 7 | 2 |
 | `--enable=owned-containers` | 274 | 30 | 0 | 0 | 0 |
 | `--enable=owned-sig`, first measurement | 105 | 89 | 110 | 0 | 0 |
-| `--enable=owned-sig`, now | 147 | 52 | 105 | 0 | 0 |
+| `--enable=owned-sig`, now | 152 | 47 | 105 | 0 | 0 |
 
-`elab_ownsig.c` is 2,842 lines (2,083 at the first measurement).
+`elab_ownsig.c` is 2,936 lines (2,083 at the first measurement).
 The default suite (`bash tests/run.sh`, flag off) was run on the tree of the
 last row below and passed, 5135 of 5135.
 
@@ -220,6 +231,7 @@ Score as rules were added (all on the same 304 programs):
 | user inline C may keep an argument; `^own` on method parameters | 2,667 | 133 | 75 | 96 | 0 | 0 |
 | a lambda that captures has one owner; containers of lambdas are freed | 2,773 | 147 | 52 | 105 | 0 | 0 |
 | the pass says when a let-bound lambda's scope frees it; holes 16 and 17 | 2,842 | 147 | 52 | 105 | 0 | 0 |
+| a lambda bound to a name borrows what it captures | 2,936 | 152 | 47 | 105 | 0 | 0 |
 
 The count does not only go up: closing a hole turns CLEAN or LEAK programs
 into refusals (rows 4, 5 and 9). The two UNSOUND left before row 9 were not
@@ -233,7 +245,7 @@ rest of the suite is ordinary Turmeric that never asked for ownership, which
 makes it the better test of two things: does the pass break programs that
 were fine (a wrong answer or a crash is a hole), and how much ordinary code
 would it refuse. `tools/spike/owned-suite.sh` runs it; the 475 fixtures that
-enable `owned-containers` themselves are left out, which leaves 4,830.
+enable `owned-containers` themselves are left out, which leaves 4,831.
 
 | Run | PASS | REFUSED | WRONG | BUILD | SNAPSHOT only |
 | --- | --- | --- | --- | --- | --- |
@@ -243,7 +255,8 @@ enable `owned-containers` themselves are left out, which leaves 4,830.
 | 4 (every emitted body walked; typeclass calls) | 4,658 | 159 | 3 | 0 | 9 |
 | 5 (user inline C may keep an argument; `^own` methods) | 4,618 | 200 | 2 | 0 | 9 |
 | 6 (a lambda that captures has one owner) | 4,567 | 251 | 2 | 0 | 9 |
-| 7 (the pass says when a lambda's scope frees it; holes 16, 17) | 4,566 | 253 | 2 | 0 | 9 |
+| 7 (the pass says when a lambda's scope frees it; holes 16, 17) | 4,567 | 253 | 2 | 0 | 9 |
+| 8 (a lambda bound to a name borrows what it captures) | 4,570 | 250 | 2 | 0 | 9 |
 
 (SNAPSHOT: the program is right and only its `expected.c` differs. Run 5 has
 one more fixture, added with it.)
@@ -284,6 +297,17 @@ Run 7 refuses two more than run 6 (`hkt-instance-closure-to-fat`,
 method to inline C that keeps it. The first cut of this change, before hole
 17 was closed, ran as 4,563 / 252 with five wrong answers -- the three
 middleware fixtures crashing on a double free.
+
+Run 8 refuses three fewer (`closure-in-constrained-generic-assoc-capture`,
+`region-escape-via-store`, `region-escape-via-store-future`): each binds a
+lambda that captures a parameter to a name and only calls it, which used
+to make the function own that parameter.
+
+The harness writes its log from parallel workers and now and then two lines
+land on one (`cpPASS conv-with-record-variant`), which the counter misses.
+Runs 7 and 8 are corrected for that by hand (one line and two); earlier
+rows are as the script printed them, so a row's total can be one or two
+short of 4,831.
 
 Four `fs-*` fixtures appear as newly refused in run 4. They are refused by
 the commit run 3 was recorded at as well (rebuilt and checked), so run 3's
@@ -580,30 +604,35 @@ Behaviour:
 - A struct or a sum that holds a lambda is tracked but never freed by this
   pass (the base compiler frees some when they never leave their scope). A
   vector or a mutable map of lambdas is freed.
-- A local a lambda captures is never freed, even when the lambda itself
-  is freed at the end of the same scope. This is why letting the pass free
-  let-bound lambdas moved no fixture from LEAK to CLEAN: in the fixtures
-  that leak there, what leaks is the captured container.
+- A lambda only lends what it captures when a `let` binds the lambda
+  itself to a name. One that reaches its name through a branch, a call or
+  a struct pins what it captures (never freed), as does any lambda that
+  captures another lambda.
+- A lambda moved on one path and only called on another is not freed on
+  the path that only called it (probe `n34`).
+- A local a let-bound lambda captured is kept, not freed, when the scope
+  ends in a tail call that is handed any function value.
 - A handler that changes the table it was called out of is refused; the
   existing implementation defers the free instead.
 
 ## What is next
 
-In order of what the measurements point at. Leaks first; what the 52 leaking
+In order of what the measurements point at. Leaks first; what the 47 leaking
 programs' traces name (a program can have several):
 
 | What is left unfreed | Programs | Places |
 | --- | --- | --- |
-| an owner given up (an unchecked call, a lambda that may escape) | 19 | 57 |
-| a lambda nothing took | 17 | 57 |
+| an owner given up (an unchecked call, a lambda that may escape) | 13 | 47 |
+| a lambda this pass wrote no free for (the base compiler frees some of these) | 12 | 44 |
 | a struct or sum holding a lambda (`Act`, `(Option (fn ...))`) | 12 | 38 |
 | an owner pinned across a `perform` | 7 | 8 |
 | nothing the trace names | 18 | |
 
-1. A lambda that is freed at the end of its scope only borrows what it
-   captured: free the captured local after it. (The first half -- the pass
-   deciding when a let-bound lambda's scope frees it -- is done, and on its
-   own changed no score.)
+1. (Done: the pass decides when a let-bound lambda's scope frees it, and
+   such a lambda only borrows what it captured. The first half alone
+   changed no score; the second moved five fixtures from LEAK to CLEAN.)
+   What is left of it: lambdas that reach their name some other way than
+   a `let` of the lambda itself.
 2. A drop built from a type's structure (containers, structs, sums,
    newtypes, by recursion), replacing the shape-by-shape glue borrowed from
    the existing implementation. It frees structs and sums that hold lambdas,

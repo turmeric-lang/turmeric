@@ -1,0 +1,11 @@
+;; expect: leak
+;; a local vector a lambda captured is assigned a new one while the lambda
+;; is in scope: the lambda still reads the old one, which is kept
+(defn main [] : int
+  (let [^mut v (vec-of 1 2 3)
+        f      (fn [x : int] : int (+ x (vec-get v 2)))]
+    (println (f 1))
+    (set! v (vec-of 4 5 6))
+    (println (f 1))
+    (println (vec-len v))
+    0))

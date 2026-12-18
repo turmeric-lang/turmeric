@@ -1266,6 +1266,8 @@ struct Binding {
     bool                osig_deep;       /* a view that reaches into a container's elements */
     bool                osig_volatile;   /* a lambda that outlives the call discards parts of it */
     bool                osig_captured;
+    bool                osig_plain;      /* a lambda read as a plain value (not called, lent or aliased) */
+    bool                osig_lent;       /* a let-bound lambda captured it at some point */
     uint8_t             osig_fn_fate;    /* a let-bound lambda: 0 the base compiler decides whether its
                                           * scope frees it; 1 it does (still owned there, never handed
                                           * on); 2 it does not (moved into another owner) */

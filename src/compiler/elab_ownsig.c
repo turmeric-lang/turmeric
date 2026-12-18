@@ -99,6 +99,10 @@ typedef struct OsFn {
     uint32_t consumed;
 } OsFn;
 
+/* A let-bound lambda `l` captured `b`: while the lambda stays where it was
+ * bound (only called, or lent to functions that are done with it when they
+ * return) it borrows `b`, and `b` is freed after it like any other local. */
+typedef struct OCap { Binding *l, *b; Span sp; } OCap;
 typedef struct {
     Elab    *e;
     bool     dry;
@@ -121,6 +125,7 @@ typedef struct {
     int      gen_parent;
     const Expr *tails[64]; uint32_t n_tails;   /* this function's self calls in tail position */
     Binding **live;  uint32_t n_live, cap_live;
+    struct OCap *caps; uint32_t n_caps, cap_caps;   /* locals lent to let-bound lambdas */
     uint32_t n_drops, n_temps, n_refused, n_leak_capture, n_leak_nodrop, n_leak_given;
 } Os;
 
@@ -429,9 +434,11 @@ static Expr *mk_do(Elab *e, Expr **items, uint32_t n, Type t, Span sp) {
     return d;
 }
 /* The free of `b`, or NULL when its type has none this spike can build. */
+static bool cap_pinned(const Os *os, const Binding *b);
+static bool cap_any(const Os *os, const Binding *b);
 static Expr *mk_drop(Os *os, Binding *b, Span sp) {
     Elab *e = os->e;
-    if (b->osig_captured) { os->n_leak_capture++; return NULL; }
+    if (b->osig_captured || cap_pinned(os, b)) { os->n_leak_capture++; return NULL; }
     if (b->osig_shell) {
         Binding *tn = mk_local(e, "d", b->type, sp);
         scope_add(e->scope, tn);
@@ -623,6 +630,15 @@ static void place_drops(Os *os, Expr **slot, Binding **bs, uint32_t n) {
                 }
                 reads = r.hit;
             }
+            /* (the base compiler frees a lambda at the end of its scope:
+             * not one this call still holds) */
+            for (uint32_t i = 0; i < n; i++)
+                if (fn_bind(bs[i])) {
+                    ORef r = { bs[i], false };
+                    for (uint32_t a = 0; a < x->as.call_.n_args && !r.hit; a++)
+                        if (x->as.call_.args[a]) refs_visit(x->as.call_.args[a], &r);
+                    if (r.hit) bs[i]->osig_fn_fate = 0;
+                }
             if (reads) {
                 /* freeing after the call would turn a loop into recursion */
                 if (user_fn(os))
@@ -636,7 +652,13 @@ static void place_drops(Os *os, Expr **slot, Binding **bs, uint32_t n) {
             uint32_t na = x->as.call_.n_args;
             Expr **items = (Expr **)malloc((n + 1) * sizeof(Expr *));
             uint32_t k = 0;
+            bool fn_arg = false;
+            for (uint32_t a = 0; a < x->as.call_.n_args; a++)
+                if (x->as.call_.args[a] && fnish(x->as.call_.args[a])) fn_arg = true;
             for (uint32_t i = 0; i < n; i++) {
+                /* (a lambda that captured this local may be the one the
+                 * call is handed: it is not freed under it) */
+                if (fn_arg && bs[i]->osig_lent) { why_unfreed(os, "kept-for-tail-call", bs[i], x->span); continue; }
                 Expr *d = mk_drop(os, bs[i], x->span);
                 if (d) items[k++] = d;
             }
@@ -737,6 +759,49 @@ static void give(Os *os, OVal v) {
     }
 }
 
+/* Is this let-bound lambda still where it was bound? */
+static bool fn_confined(const Binding *l) {
+    return l->osig_role == ROLE_OWNER && l->type.kind == TY_FN && !l->type.as.fn.cfnptr &&
+           !l->is_poly_fn && l->osig_moved == MV_NO && !l->osig_captured && !l->osig_plain;
+}
+static void cap_add(Os *os, Binding *l, Binding *b, Span sp) {
+    if (os->n_caps == os->cap_caps) {
+        os->cap_caps = os->cap_caps ? os->cap_caps * 2 : 16;
+        os->caps = (OCap *)realloc(os->caps, os->cap_caps * sizeof *os->caps);
+    }
+    OCap c = { l, b, sp };
+    os->caps[os->n_caps++] = c;
+    b->osig_lent = true;
+}
+/* A lambda in scope has captured `b`. */
+static bool cap_any(const Os *os, const Binding *b) {
+    for (uint32_t i = 0; i < os->n_caps; i++) if (os->caps[i].b == b) return true;
+    return false;
+}
+/* ... and that lambda may have left its scope: `b` is not freed here. */
+static bool cap_pinned(const Os *os, const Binding *b) {
+    for (uint32_t i = 0; i < os->n_caps; i++)
+        if (os->caps[i].b == b && !fn_confined(os->caps[i].l)) return true;
+    return false;
+}
+/* The lambdas among live[from..] (or the one lambda `only`) end here: what
+ * a lambda that stayed put captured is its owner's again; what one that may
+ * have left captured is given up. */
+static void caps_settle(Os *os, const Binding *only, uint32_t from) {
+    uint32_t w = 0, n = os->n_caps;
+    for (uint32_t i = 0; i < n; i++) {
+        OCap c = os->caps[i];
+        bool mine = only ? c.l == only : false;
+        for (uint32_t j = from; !only && j < os->n_live; j++) if (os->live[j] == c.l) mine = true;
+        if (!mine) { os->caps[w++] = c; continue; }
+        if (!only && fn_confined(c.l)) continue;
+        OVal cv = { OM_VIEW, c.b, true, NULL, 0, false, false };
+        g_give_span = c.sp;
+        give(os, cv);
+    }
+    os->n_caps = w;
+}
+
 typedef struct { Binding *b; Expr *init; uint32_t live_at; } OTemp;
 static OTemp temp_open(Os *os, Expr **slot);
 static void temp_close(Os *os, Expr **reader, OTemp t);
@@ -775,14 +840,15 @@ static OVal finish(Os *os, Expr **slot, OVal v, SCtx ctx) {
     Binding *r = v.root;
     if (v.whole && r && r->osig_role == ROLE_OWNER) {
         /* the whole of a local owner: it moves */
-        if (r->osig_captured)
+        if (r->osig_captured || cap_any(os, r))
             refuse(os, sp, "a value a closure or an untyped call may still hold is moved", r, ty);
         r->osig_moved = MV_YES;
         if (!os->dry && fn_bind(r)) r->osig_fn_fate = 2;
         if (ctx == SX_RET) ret_note(os, R_OWNED, 0);
         return OV_OWNED;
     }
-    if (v.field && r && r->osig_role == ROLE_OWNER && !r->osig_captured && v.field <= 31) {
+    if (v.field && r && r->osig_role == ROLE_OWNER && !r->osig_captured && !cap_any(os, r) &&
+        v.field <= 31) {
         /* one field of a struct owner: it moves, the rest stays (views of
          * it go stale by the mask: view_check) */
         r->osig_fmoved |= 1u << (v.field - 1);
@@ -911,7 +977,8 @@ static void view_check(Os *os, const Binding *b, Span sp, const Type *ty) {
         refuse(os, sp, "a view of a part is used after its container was changed", r, ty);
 }
 
-static bool g_head_walk;   /* the expression being walked is a call's head */
+static bool g_head_walk;   /* the variable being walked is a call's head, or a let gives it a second name */
+static Binding *g_let_target;   /* the name the lambda being walked is bound to */
 static OVal walk_var(Os *os, Expr **slot, SCtx ctx) {
     Expr *x = *slot;
     Binding *b = x->as.var.binding;
@@ -945,7 +1012,7 @@ static OVal walk_var(Os *os, Expr **slot, SCtx ctx) {
     }
     /* (a lambda read as a plain value anywhere but a call's head or an
      * argument: this pass does not say its scope frees it) */
-    if (!os->dry && fn_bind(b) && ctx == SX_USE && !g_head_walk && b->osig_fn_fate != 2) b->osig_fn_fate = 3;
+    if (fn_bind(b) && ctx == SX_USE && !g_head_walk) b->osig_plain = true;
     if (b->osig_role == ROLE_OWNER) {
         if (b->osig_moved != MV_NO) refuse(os, x->span, "used after it was moved", b, &x->type);
         else if (b->osig_fmoved)
@@ -1602,6 +1669,8 @@ static void bind_role(Os *os, Binding *b, OVal v) {
     b->osig_whole = false;
     b->osig_param_idx = 0;
     b->osig_captured = false;
+    b->osig_plain = false;
+    b->osig_lent = false;
     b->osig_volatile = false;
     if (!tracked(os, &b->type) && !fn_bind(b)) { b->osig_role = ROLE_NONE; return; }
     if (v.k == OM_BOT) { b->osig_role = ROLE_BOT; b->osig_deep = v.nul; return; }
@@ -1625,6 +1694,7 @@ static void bind_role(Os *os, Binding *b, OVal v) {
 
 /* The scope of live[from..] ends after `*bodyp`: free what it still owns. */
 static void scope_end(Os *os, uint32_t from, Expr **bodyp, Span sp) {
+    caps_settle(os, NULL, from);
     if (!os->dead)
         for (uint32_t i = from; i < os->n_live; i++)
             if (os->live[i]->osig_moved == MV_NO) os->frees = true;
@@ -1639,7 +1709,7 @@ static void scope_end(Os *os, uint32_t from, Expr **bodyp, Span sp) {
             if (!fn_bind(b) || b->osig_fn_fate == 2) continue;
             bool owned_here = b->osig_role == ROLE_OWNER && b->osig_moved == MV_NO &&
                               !b->osig_captured && b->type.kind == TY_FN && !b->is_poly_fn;
-            b->osig_fn_fate = (owned_here && b->osig_fn_fate != 3) ? 1 : 0;
+            b->osig_fn_fate = (owned_here && !b->osig_plain) ? 1 : 0;
         }
     if (!os->dry && !os->dead) {
         Binding *bs[64];
@@ -1662,6 +1732,7 @@ static OVal scope_value(Os *os, uint32_t from, OVal bv, Span sp, const Type *ty)
     bool mine = false;
     for (uint32_t i = from; i < os->n_live; i++) if (os->live[i] == bv.root) mine = true;
     if (!mine) return bv;
+    caps_settle(os, NULL, from);
     if (bv.root->osig_captured) {
         /* pinned (never freed here): what views it may go anywhere */
         bv.root = NULL;
@@ -1697,8 +1768,16 @@ static OVal walk_let(Os *os, Expr **slot, SCtx ctx) {
         LetBinding *lb = &l->as.let_.bindings[i];
         if (!lb->binding) continue;
         OVal v = OV_NONE;
+        bool lam = lb->init && lb->init->kind == EX_CLOSURE && lb->binding->type.kind == TY_FN &&
+                   !lb->binding->type.as.fn.cfnptr && !lb->binding->is_poly_fn;
         if (lb->init) {
+            /* (a lambda bound to a name lends what it captures while it
+             * stays there; a second name for one is a view of it) */
+            g_let_target = lam ? lb->binding : NULL;
+            g_head_walk = lb->init->kind == EX_VAR;
             v = walk(os, &lb->init, SX_USE);
+            g_head_walk = false;
+            g_let_target = NULL;
             if (v.k == OM_VIEW && v.temp) {
                 /* a view of a temporary: the temporary is bound first */
                 if (os->dry) { v.root = NULL; v.whole = false; }
@@ -1719,6 +1798,7 @@ static OVal walk_let(Os *os, Expr **slot, SCtx ctx) {
             }
         }
         bind_role(os, lb->binding, v);
+        if (lam && lb->binding->osig_role != ROLE_OWNER) caps_settle(os, lb->binding, 0);
     }
     OVal bv = walk(os, &l->as.let_.body, ctx);
     bv = scope_value(os, live0, bv, l->span, &l->type);
@@ -1887,7 +1967,7 @@ static OVal match_arms(Os *os, Expr *x, OVal sv, bool take, bool boxed, SCtx ctx
 
 /* Would the arms be refused with the scrutinee only borrowed? */
 static bool match_needs_take(Os *os, Expr *x, OVal sv, SCtx ctx) {
-    uint32_t n = os->n_live;
+    uint32_t n = os->n_live, nc0 = os->n_caps;
     uint32_t *st = snap(os);
     bool dry0 = os->dry, dead0 = os->dead, op0 = os->cur ? os->cur->opaque : false, ch0 = g_changed;
     uint32_t ref0 = os->refusals, rp0 = os->ret_params, cons0 = os->consumed;
@@ -1904,6 +1984,7 @@ static bool match_needs_take(Os *os, Expr *x, OVal sv, SCtx ctx) {
     if (os->cur) os->cur->opaque = op0;
     g_changed = ch0;
     os->n_live = n;
+    os->n_caps = nc0;
     restore(os, st, n);
     free(st);
     return need;
@@ -1929,7 +2010,8 @@ static OVal walk_match(Os *os, Expr **slot, SCtx ctx) {
     bool unboxed = str && sty->kind != TY_TYVAR && osig_type_unboxed_sum(os->e, sty);
     bool boxed = str && !unboxed && sty->kind != TY_TYVAR && osig_type_boxed_sum(os->e, sty);
     bool cand = (unboxed || boxed) && sv.k == OM_VIEW && sv.whole && sv.root &&
-                sv.root->osig_role == ROLE_OWNER && !sv.root->osig_captured && st_get(sv.root) == 0;
+                sv.root->osig_role == ROLE_OWNER && !sv.root->osig_captured && !cap_any(os, sv.root) &&
+                st_get(sv.root) == 0;
     bool take = cand && (have_tmp || match_needs_take(os, x, sv, ctx));
     OVal r = match_arms(os, x, sv, take, boxed, ctx);
     if (have_tmp) {
@@ -2149,8 +2231,9 @@ static OVal walk(Os *os, Expr **slot, SCtx ctx) {
         os->frees = true;   /* (the value it held) */
         if (t->osig_role == ROLE_OWNER) {
             (void)walk(os, &x->as.set_.value, SX_STORE);
-            if (t->osig_moved == MV_NO && !os->dry) {
-                /* it still holds a value: that one is freed first */
+            if (t->osig_moved == MV_NO && !os->dry && !cap_any(os, t)) {
+                /* it still holds a value: that one is freed first (unless a
+                 * lambda in scope captured it: the lambda has the old one) */
                 Elab *e = os->e;
                 Expr *d = mk_drop(os, t, x->span);
                 if (d) {
@@ -2293,12 +2376,19 @@ static OVal walk(Os *os, Expr **slot, SCtx ctx) {
         /* A closure handed to a callee that only calls it borrows what it
          * captures.  Any other closure may outlive the scope: what it
          * captures is never freed here. */
+        Binding *lt = g_let_target;
+        g_let_target = NULL;
         for (uint32_t i = 0; cl && ctx != SX_ARG && i < cl->n_captures; i++) {
             Binding *b = cl->captures[i];
             if (!b) continue;
             if (b->osig_role == ROLE_VIEW && !b->osig_param_idx) b = b->osig_root;
             if (!b || (b->osig_role != ROLE_OWNER && !b->osig_param_idx)) continue;
             if (b->osig_param_idx && !fn_bind(b) && !tracked(os, &b->type)) continue;
+            /* (bound to a name: it borrows this until it is seen to leave) */
+            if (lt && b != lt && !fn_bind(b) && !b->osig_captured && b != &g_groot && b != &g_caproot) {
+                cap_add(os, lt, b, x->span);
+                continue;
+            }
             /* (a captured parameter: the closure keeps it, so the function
              * consumes it) */
             OVal cv = { OM_VIEW, b, true, NULL, 0, false, false };
@@ -2505,6 +2595,7 @@ static void analyze_fn(Os *os, OsFn *f, bool apply) {
     os->g_touch = 0;
     os->refusals = 0;
     os->n_live = 0;
+    os->n_caps = 0;
     os->gen_ctx = SX_USE;
     os->gen_give = false;
     os->n_tails = 0;
@@ -2643,6 +2734,7 @@ static void analyze_top(Os *os, Expr ***slots, uint32_t n_items, bool apply) {
     os->consumed = 0;
     os->refusals = 0;
     os->n_live = 0;
+    os->n_caps = 0;
     os->gen_ctx = SX_USE;
     os->gen_give = false;
     os->g_touch = 0;
@@ -2669,6 +2761,7 @@ static void analyze_top(Os *os, Expr ***slots, uint32_t n_items, bool apply) {
         }
     }
     os->n_live = 0;
+    os->n_caps = 0;
 }
 
 /* Every top-level form the emitter writes: the entry file's, and the ones
@@ -2838,5 +2931,6 @@ void elab_ownsig_program(Elab *e, Expr **items, uint32_t n_items) {
     for (uint32_t i = 0; i < g_n_fns; i++) free(g_fns[i]);
     g_n_fns = 0;
     free(os.live);
+    free(os.caps);
     free(sl.v);
 }

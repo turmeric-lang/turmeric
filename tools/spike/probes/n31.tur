@@ -1,0 +1,11 @@
+;; expect: clean
+;; a let-bound lambda that captures a parameter and stays in the function:
+;; the parameter is only borrowed, and the caller frees it
+(defn total [v : (Vec int)] : int
+  (let [at (fn [i : int] : int (vec-get v i))]
+    (+ (at 0) (at 1))))
+(defn main [] : int
+  (let [v (vec-of 1 2 3)]
+    (println (total v))
+    (println (vec-len v))
+    0))

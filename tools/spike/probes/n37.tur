@@ -1,0 +1,10 @@
+;; expect: leak
+;; a lambda bound to a name in an inner scope is that scope's value, bound
+;; again outside and called after the inner scope ended: the vector it
+;; captured is never freed
+(defn main [] : int
+  (let [h (let [v (vec-of 1 2 3)
+                g (fn [i : int] : int (vec-get v i))]
+            g)]
+    (println (h 1))
+    0))

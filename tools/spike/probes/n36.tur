@@ -1,0 +1,12 @@
+;; expect: leak
+;; a lambda bound to a name captures a local vector and a parameter, and is
+;; then the function's value: the vector is never freed, and the caller
+;; hands the parameter over
+(defn mk [w : (Vec int)] : (fn [int] int)
+  (let [v (vec-of 1 2 3)
+        g (fn [i : int] : int (+ (vec-get v i) (vec-get w i)))]
+    g))
+(defn main [] : int
+  (let [h (mk (vec-of 4 5 6))]
+    (println (h 1))
+    0))
