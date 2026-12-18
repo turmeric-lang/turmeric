@@ -1,0 +1,16 @@
+;; expect: leak
+;; A lambda a call hands back whose free releases more than the pass gave it:
+;; the library's `comp` returns `(fn [x] (g (f x)))`, and freeing that lambda
+;; releases `f` and `g` -- here the caller's own `addb`, twice.  The caller
+;; must not free `m` on the pass's word alone (it did, once: a use after free
+;; in stdlib-arrow-generic-entails-category).  It leaks instead.
+(load "stdlib/arrow.tur")
+
+(defn twice [^Arrow A] [f : A] : A (comp f f))
+
+(defn main [] : int
+  (let [bump 10
+        addb (fn [x : int] : int (+ x bump))
+        m    (twice addb)]
+    (println (m 5)))
+  0)

@@ -3278,6 +3278,90 @@ static void tails_collect(Os *os, const Expr *x) {
     }
 }
 
+/* --- may a caller free the lambda this function hands back? ---
+ *
+ * A caller that still owns a lambda a call gave it frees it where its scope
+ * ends.  Freeing a lambda runs its captured data's own free, and the base
+ * compiler writes that: it releases a counted (`rc`) capture, a `^fat`
+ * function-value capture and a capture with a Drop instance, then the box.
+ * The pass knows of none of those -- the library's `comp` hands back
+ * `(fn [x] (g (f x)))`, whose free releases `f` and `g`, the caller's own
+ * lambdas -- so it vouches only for a function whose every value is a lambda
+ * written there, whose free releases the box and what this pass gave it
+ * (osig_env_take), or a lambda that captures nothing (a constant box, whose
+ * free does nothing).  The base compiler frees the rest by its own rule
+ * (returns_fresh_closure), as before. */
+bool closure_body_inline_c_touches_env(const struct Closure *c);   /* emit_core.c */
+#define RL_MAX 16
+typedef struct { const struct Closure *c[RL_MAX]; uint32_t n; bool bad; } RetLams;
+static bool rl_return_visit(const Expr *x, void *ud) {
+    if (!x || *(bool *)ud) return false;
+    if (x->kind == EX_RETURN) { *(bool *)ud = true; return false; }
+    if (x->kind == EX_CLOSURE || x->kind == EX_FN_DEF || x->kind == EX_FN) return false;
+    cps_visit_children(x, rl_return_visit, ud);
+    return false;
+}
+static void rl_leaves(RetLams *r, const Expr *x) {
+    while (x && x->kind == EX_ASCRIBE) x = x->as.ascribe_.inner;
+    if (!x || r->bad) { r->bad = true; return; }
+    switch (x->kind) {
+    case EX_IF:
+        rl_leaves(r, x->as.if_.then_);
+        rl_leaves(r, x->as.if_.else_or_null);
+        return;
+    case EX_LET: rl_leaves(r, x->as.let_.body); return;
+    case EX_DO: {
+        uint32_t n = x->as.do_.n;
+        while (n > 0 && x->as.do_.items[n - 1] && x->as.do_.items[n - 1]->kind == EX_DEFER) n--;
+        if (!n) { r->bad = true; return; }
+        rl_leaves(r, x->as.do_.items[n - 1]);
+        return;
+    }
+    case EX_MATCH:
+        if (!x->as.match_.n_arms) r->bad = true;
+        for (uint32_t i = 0; i < x->as.match_.n_arms; i++) rl_leaves(r, x->as.match_.arms[i].body);
+        return;
+    case EX_CLOSURE:
+        if (!x->as.closure_.closure || r->n == RL_MAX) { r->bad = true; return; }
+        r->c[r->n++] = x->as.closure_.closure;
+        return;
+    case EX_FN: return;   /* (captures nothing: a constant) */
+    case EX_FN_TO_FAT:
+        /* (a plain function's constant box) */
+        if (!x->as.fn_to_fat_.static_ok || x->as.fn_to_fat_.stack_ok) r->bad = true;
+        return;
+    default:
+        r->bad = true;
+        return;
+    }
+}
+static void ret_lambdas_collect(RetLams *r, const FnDef *fd) {
+    r->n = 0;
+    r->bad = fd->return_type.kind != TY_FN && fd->body->type.kind != TY_FN;
+    if (r->bad) return;
+    bool has_return = false;
+    (void)rl_return_visit(fd->body, &has_return);
+    if (has_return) { r->bad = true; return; }
+    rl_leaves(r, fd->body);
+}
+static bool ret_lambdas_settle(const RetLams *r) {
+    if (r->bad) return false;
+    for (uint32_t k = 0; k < r->n; k++) {
+        const struct Closure *c = r->c[k];
+        if (!c->fn || c->is_shift_receiver || c->is_effect_payload) return false;
+        if (c->n_captures && closure_body_inline_c_touches_env(c)) return false;
+        for (uint32_t i = 0; i < c->n_captures; i++) {
+            const Binding *cap = c->captures[i];
+            if (!cap) return false;
+            if (cap->is_global) continue;
+            if (c->capture_drop_insts && c->capture_drop_insts[i]) return false;
+            if (i < 32 && (c->owned_capture_mask & (1u << i))) continue;   /* this pass's */
+            if (cap->type.kind == TY_RC || cap->is_fat || cap->is_mut_cell) return false;
+        }
+    }
+    return true;
+}
+
 static void analyze_fn(Os *os, OsFn *f, bool apply) {
     FnDef *fd = f->fd;
     Binding *fb = fd->binding;
@@ -3347,6 +3431,11 @@ static void analyze_fn(Os *os, OsFn *f, bool apply) {
     /* (FnDef.return_type can be a bare kind; the body's type is whole) */
     bool tr_ret = tracked(os, &fd->return_type) || tracked(os, &fd->body->type);
     f->tr_ret = tr_ret;
+    /* (read before the walk rewrites the body, settled after it has said
+     * what each lambda's captured data owns) */
+    RetLams rl = { { NULL }, 0, true };
+    if (apply && fb && !keeps) ret_lambdas_collect(&rl, fd);
+    uint32_t rl_ref0 = os->n_refused;
     OVal bv = walk(os, &fd->body, tr_ret ? SX_RET : SX_DISCARD);
     if (!tr_ret && bv.k == OM_OWNED && tracked(os, &fd->body->type)) {
         OTemp t = temp_open(os, &fd->body);
@@ -3362,7 +3451,10 @@ static void analyze_fn(Os *os, OsFn *f, bool apply) {
                &fd->body->type);
     /* consumed parameters are this function's to free */
     scope_end(os, 0, &fd->body, fd->body->span);
-    if (apply) return;
+    if (apply) {
+        if (fb) fb->osig_ret_lambda_ok = os->n_refused == rl_ref0 && ret_lambdas_settle(&rl);
+        return;
+    }
     if ((os->g_sets && !f->g_sets) || (os->g_reads && !f->g_reads) ||
         (os->calls_param && !f->calls_param) || (os->ret_g && !f->ret_g) ||
         (os->performs && !f->performs) || (os->inval & ~f->inval) ||

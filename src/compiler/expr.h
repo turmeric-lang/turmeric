@@ -1273,6 +1273,9 @@ struct Binding {
                                           * on); 2 it does not (moved into another owner); 3 a `match`
                                           * binder that took a lambda out of a node the base compiler
                                           * frees nothing of: the owned-sig pass frees it */
+    bool                osig_ret_lambda_ok; /* a function: every lambda it can hand back is one whose
+                                          * free releases its box and what the owned-sig pass gave its
+                                          * captured data, nothing else (ret_lambdas_settle) */
     uint32_t            osig_param_idx;  /* 1-based, for a parameter */
     struct Expr        *osig_first_move; /* where it was first moved */
     /* owned-containers-plan R1: every value this function returns is a
