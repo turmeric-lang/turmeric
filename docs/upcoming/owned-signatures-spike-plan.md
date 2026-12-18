@@ -473,6 +473,7 @@ enable `owned-containers` themselves are left out, which leaves 4,831.
 | 18 (a field of a field of a fresh struct moves out) | 4,574 | 245 | 2 | 0 | 11 |
 | 19 (an instance method that needs to own a parameter is taken as written `^own`) | 4,621 | 198 | 2 | 0 | 11 |
 | 20 (casts into known callees, library equality leaves, one instance for a static dispatch; **built and run with ASan**) | 4,644 | 170 | 7 | 0 | 11 |
+| 21 (three leaks nothing reported; built and run with ASan) | 4,644 | 170 | 7 | 0 | 11 |
 
 (SNAPSHOT: the program is right and only its `expected.c` differs. Run 5 has
 one more fixture, added with it. Runs 9 to 11's own summaries say 4,569 or 4,568 (run 12's says 4,572, run 13's 4,569, runs 14 and 15's 4,572, run 16's 4,571, runs 17 and 18's 4,572, run 19's 4,619): the
@@ -494,6 +495,11 @@ with the flag **off** and the same compiler flags, and pass with the flag on
 and no sanitizer, so on run 19's terms run 20 is 4,649 / 170 / 2 / 0 / 11.
 Under ASan the standing `inline-c-tur-ret-heap-result` shows as the
 use-after-free it is (see below).
+
+Run 21 has the same seven WRONG, the same 170 refused and the same 11
+snapshots as run 20, fixture for fixture: the three leak fixes changed what
+is freed in the owned fixtures and moved no ordinary program. Its own
+summary says 4,643, for the same reason.
 
 Run 19's 47 fixtures that went from refused to passing were also built
 with ASan and run one by one, since the suite compares output only: no
