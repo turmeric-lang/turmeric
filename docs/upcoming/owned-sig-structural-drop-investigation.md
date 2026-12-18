@@ -386,6 +386,15 @@ Measure with `bash tools/spike/owned-score.sh --enable=owned-sig`, plus the
 count of `osig: unfreed no-glue` lines under `TUR_OSIG_TRACE=1` over the
 owned fixtures (9 fixtures, 18 rows today among the LEAK set).
 
+> **Correction (2026-12-18, after the investigation).** The two "likely"
+> candidates below are both `^mut` globals that hold lambdas, assigned with
+> `set!`. The spike's rule for such a global is to keep the old value and
+> warn (a lambda taken out of it may be running), so a free for the type
+> would change the warning's wording and not the leak. See "Why programs
+> leak" in the plan for the count: of the 11 leaking fixtures whose warning
+> is "no free is built yet", eight hold lambdas and three hold only
+> containers. The three are slice 2's.
+
 Expected movement, stated as candidates and not as a prediction:
 
 - LEAK to CLEAN, likely: `owned-closure-sum-let-returned` (72 B / 3; every

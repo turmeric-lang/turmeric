@@ -621,7 +621,38 @@ reason, not by classifying all 99 programs.
 
 ### Why programs leak
 
-72 programs. The breakdown below was taken at 70 leaks, with
+**The 31 that leak now (2026-12-18, the tree of run 20).** Each was checked
+with `tur --enable=owned-sig check` for a warning, and against the list of
+fixtures `--enable=owned-containers` leaks on:
+
+| | Programs | Which |
+| --- | --- | --- |
+| the existing implementation leaks too, and both warn | 4 | two say "the program can start threads", one "a copy may still be in use", one "no free is built yet" |
+| the existing implementation leaks too, and neither says so | 3 | `owned-vec-push-moves`, `owned-maps-local-dropped-kept`, `owned-vec-local-dropped-kept` |
+| only the spike leaks, with a warning: a reassigned global whose old value may still be in use | 7 | the rule chosen for the spike (TUR-W0725); the existing implementation counts uses at run time instead |
+| only the spike leaks, with a warning: "no free is built yet" for the global's type | 11 | eight hold lambdas, three hold only containers |
+| only the spike leaks, with a warning: a field store that frees nothing | 1 | `owned-global-option-field-store` |
+| only the spike leaks, and nothing says so | 5 | `owned-ret-drops`, `owned-unwrap-or-non-container`, `owned-node-sum-closure-elem`, `owned-lambda-param-view-fresh`, `owned-container-in-mut-cell-dropped` |
+
+So 26 of the 31 are globals. The eight "no free is built yet" globals that
+hold lambdas would not become clean if a free were built: a lambda taken out
+of a global may be running when the global is assigned, which is the "old
+value may still be in use" case, so they would move to the row above it and
+keep leaking with a warning. A free for them only helps together with a way
+to show no such call can be running (the `set!` is in a function no lambda
+and no function used as a value can reach). The five in the last row are the
+ones that break the rule "a leak is said": nothing reports them.
+
+One of the three the existing implementation leaks silently is the base
+compiler's, under any flag: a `^mut` local a lambda captures lives in a heap
+cell that nothing frees (8 bytes in `owned-vec-push-moves`; six lines
+reproduce it).
+
+To redo the table: `bash tools/spike/owned-score.sh --enable=owned-sig` for
+the LEAK list, the same with `--enable=owned-containers` for the other, and
+`tur --enable=owned-sig check` on each fixture for its warnings.
+
+**The first measurement (72 leaks).** The breakdown below was taken at 70 leaks, with
 `TUR_OSIG_TRACE=1` naming the reason where the pass knows it; it has not
 been redone since:
 
@@ -991,6 +1022,12 @@ function that cannot free the argument it does not return) and
    and the risk in one generator is the dozen places where the emitter
    frees on its own. Its proposed first slice is by-value sums and structs
    that hold lambdas (every "no glue" row in the leaking fixtures).
+   **That first slice would move less than the investigation says**: both
+   fixtures it names as likely to become clean are reassigned globals that
+   hold lambdas, which leak with a warning by rule (see "Why programs
+   leak"). The slice with fixtures behind it is the other one: compositions
+   that hold only containers (`(defdata Mode (Running Game) (Menu int))`,
+   `(Option Game)`), three leaking fixtures.
 3. "Kept, never freed" as its own fact in a summary, beside "owned": a
    function that only captures its parameter in a lambda it returns does not
    need the caller to give the value up. Removes refusals, adds none.
