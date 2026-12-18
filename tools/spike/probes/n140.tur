@@ -1,0 +1,21 @@
+;; expect: leak
+;; A fresh vector handed to a function that may keep a part of it is not
+;; freed after the call.
+(defn stash! [v : (Vec int)] : int
+  ```c
+  static int64_t kept = 0;
+  if (v) kept = (int64_t)(intptr_t)v;
+  return kept;
+  ```)
+(defn kept-word [] : int
+  (stash! (:: 0 (Vec int))))
+(defn kept-len [] : int
+  (vec-len (:: (kept-word) (Vec int))))
+(defn rem1 [vv : (Vec (Vec int))] : int
+  (stash! (vec-get vv 0)))
+(defn mk [] : (Vec (Vec int))
+  (vec-of (vec-of 1 2 3)))
+(defn main [] : int
+  (rem1 (mk))
+  (println (kept-len))
+  0)

@@ -1,0 +1,28 @@
+;; expect: clean
+;; A function that hands its parameter to inline C does not need to own it:
+;; its summary says the parameter may be kept, and the caller goes on using
+;; the vector (it is never freed).
+(defn stash! [v : (Vec int)] : int
+  ```c
+  static int64_t kept = 0;
+  if (v) kept = (int64_t)(intptr_t)v;
+  return kept;
+  ```)
+
+(defn kept-word [] : int
+  (stash! (:: 0 (Vec int))))
+
+(defn remember [v : (Vec int)] : int
+  (do (stash! v) (vec-len v)))
+
+(defn use [] : int
+  (let [v (vec-of 1 2 3)]
+    (+ (remember v) (+ (remember v) (vec-len v)))))
+
+(defn kept-len [] : int
+  (vec-len (:: (kept-word) (Vec int))))
+
+(defn main [] : int
+  (println (use))
+  (println (kept-len))
+  0)

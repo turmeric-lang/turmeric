@@ -209,6 +209,30 @@ Rules added after the first measurement:
     taken not to reach a Turmeric global it was not given.
 
   Probes `n112` to `n132`. This was hole 20.
+- **A parameter handed to unread code does not have to be owned.** A
+  function that passes its parameter, or a part of it, to code the pass has
+  not read used to take the parameter over, because that code may keep it.
+  The caller's value then moved at the call: it could not be used again,
+  and a global's value could not be passed at all. Nothing in such a
+  function frees the parameter, so it does not need to own it. Its summary
+  now says the parameter *may be kept*: at the call the caller's value is
+  handed on -- never freed, by the rule above -- and stays usable. The
+  function itself frees nothing of the parameter either. Three limits:
+  - only a hand-over to unread code counts. A parameter *stored* somewhere
+    (a reassigned parameter, a struct the pass does not track) gets a
+    second name, and the function still has to own it;
+  - a lambda or a method is called through a type, which cannot say "may
+    be kept": those are refused as before, and so is a function that may
+    keep a parameter when it is used as a value;
+  - a function that may keep a parameter and also discards elements of it
+    frees none of them itself, but its callers are refused (the summary
+    does not tell the two apart).
+
+  Summaries only grow from round to round, so a fact one function took
+  from a callee that a later round found unchecked ("it takes this argument
+  over") used to stay. When the rounds turn up unchecked functions, the
+  facts the checked ones hold are now cleared and the rounds run again.
+  Probes `n133` to `n143`.
 - **A lambda that captures is a value with one owner**, like a vector. A
   named function and a lambda that captures nothing are constants: any
   number of places may hold one. So a `(Vec (fn ...))` or a
@@ -434,7 +458,7 @@ bash tools/spike/owned-score.sh --enable=owned-containers    # the existing work
 bash tools/spike/owned-score.sh --enable=owned-sig           # this work
 SCORE_OUT=/tmp/out bash tools/spike/owned-score.sh --enable=owned-sig   # keep per-fixture output
 SCORE_FILTER='/owned-match-take$' bash tools/spike/owned-score.sh --enable=owned-sig
-bash tools/spike/owned-probes.sh                             # 164 programs, each clean, leaking or refused as its first line says (and warning or not, where a `;; warns:` line says)
+bash tools/spike/owned-probes.sh                             # 175 programs, each clean, leaking or refused as its first line says (and warning or not, where a `;; warns:` line says)
 bash tools/spike/owned-suite.sh --enable=owned-sig           # the whole suite, flag forced on
 bash tools/spike/owned-suite.sh --enable=owned-sig --asan    # the same, every fixture program built with ASan
 TUR_OSIG_TRACE=1 ./build/tur emit-c --enable=owned-sig FILE.tur >/dev/null   # summaries, unfreed reasons
@@ -453,9 +477,9 @@ emitted C that does not compile.
 | none | 1 | 294 | 0 | 7 | 2 |
 | `--enable=owned-containers` | 274 | 30 | 0 | 0 | 0 |
 | `--enable=owned-sig`, first measurement | 105 | 89 | 110 | 0 | 0 |
-| `--enable=owned-sig`, now | 173 | 27 | 104 | 0 | 0 |
+| `--enable=owned-sig`, now | 173 | 28 | 103 | 0 | 0 |
 
-`elab_ownsig.c` is 4,005 lines (2,083 at the first measurement).
+`elab_ownsig.c` is 4,070 lines (2,083 at the first measurement).
 The default suite (`bash tests/run.sh`, flag off) was run on the tree of the
 last row below and passed, 5136 of 5136.
 
@@ -501,6 +525,7 @@ Score as rules were added (all on the same 304 programs):
 | a leaving lambda owns a consumed parameter it captures; a container a lambda takes has moved (the other path frees it); a lambda a call handed back is freed where its scope ends -- **unsound in the whole suite (run 22), replaced by the next row** | 3,649 | 174 | 26 | 104 | 0 | 0 |
 | ... the last of those only for a callee the pass can vouch for | 3,741 | 173 | 27 | 104 | 0 | 0 |
 | what was handed on is not freed, whole or in part (hole 20: seven use-after-frees no fixture reaches) | 4,005 | 173 | 27 | 104 | 0 | 0 |
+| a parameter handed to unread code does not have to be owned (ordinary programs: see run 25) | 4,070 | 173 | 28 | 103 | 0 | 0 |
 
 The count does not only go up: closing a hole turns CLEAN or LEAK programs
 into refusals (rows 4, 5 and 9). The two UNSOUND left before row 9 were not
@@ -542,6 +567,7 @@ enable `owned-containers` themselves are left out, which leaves 4,831.
 | 22 (a lambda a call handed back freed on the pass's word alone; ASan) -- **one new wrong answer, a use after free** | 4,642 | 170 | 8 | 0 | 12 |
 | 23 (... only from a callee the pass vouches for; ASan) | 4,644 | 170 | 7 | 0 | 11 |
 | 24 (what was handed on is not freed, whole or in part; ASan) | 4,644 | 170 | 7 | 0 | 11 |
+| 25 (a parameter handed to unread code does not have to be owned; ASan) | 4,663 | 151 | 7 | 0 | 11 |
 
 (SNAPSHOT: the program is right and only its `expected.c` differs. Run 5 has
 one more fixture, added with it. Runs 9 to 11's own summaries say 4,569 or 4,568 (run 12's says 4,572, run 13's 4,569, runs 14 and 15's 4,572, run 16's 4,571, runs 17 and 18's 4,572, run 19's 4,619): the
@@ -589,6 +615,19 @@ run before it could find the hole. Its own summary says 4,643 of 4,831
 (one fixture more than run 23; one `PASS` line ran into another). Run 24
 and the flag-off run were made before a text-only change to `tur explain
 TUR-W0725`; the probes and the owned score were run again after it.
+
+Run 25 moved 19 fixtures from refused to passing and none the other way;
+its WRONG, snapshot, ASan-reporting and timed-out lists are run 24's,
+fixture for fixture. The 19 are seven of the `logic-*` fixtures, nine of
+the `zip-*` ones, `hkt-stdlib-logic-instances`, `gde-generic-dict-eq-map`
+and `heap-ascribed-to-ptr-void-arg`: library code that passes a stream or
+a cursor to a function the pass could not check, which used to make every
+function on the way own it. All 19 were built and run with ASan in this
+run, with the expected output. Whether they leak was not measured (the
+suite does not look). One owned fixture, `owned-vec-generic-copy-scalars`,
+went from refused to accepted and leaks the vector it hands to an
+unchecked generic function. Its own summary says 4,661 (two `PASS` lines
+ran into others).
 
 Run 19's 47 fixtures that went from refused to passing were also built
 with ASan and run one by one, since the suite compares output only: no
@@ -976,14 +1015,17 @@ this pass, not by a test:
     getter, a local view, a cast to `int`, a callee, a global struct's
     field, a mutable map, a function defined below the `set!`).
 
-    The change it was found against did not land. It let a function whose
-    parameter reaches unread code say "may be kept" in its summary instead
-    of taking the parameter over, which stopped 21 of the 170 refused
-    ordinary fixtures being refused. As written it was unsound in two more
-    ways (the kept parameter could be a global's value; the function could
-    alias it through a reassigned parameter and free its elements). It
-    needs to be limited to hand-overs to unread code and rebuilt on the
-    rule above before it is measured again.
+    The change it was found against did not land in that form. It let a
+    function whose parameter reaches unread code say "may be kept" in its
+    summary instead of taking the parameter over. As first written it was
+    unsound in two more ways, both use-after-frees and neither committed:
+    the kept parameter could be a global's value, which a `set!` then
+    freed, and "reaches unread code" included being stored into a
+    reassigned parameter, a second name through which an overwrite freed
+    what the caller still viewed. It was rebuilt on the rule above and
+    limited to hand-overs to unread code ("a parameter handed to unread
+    code does not have to be owned", run 25; probes `n134` and `n135` are
+    the two programs).
 
 The rule that lets a lambda take the container it captures was attacked
 with probes before its first whole-suite run. Three use-after-frees, none

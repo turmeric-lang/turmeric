@@ -56,7 +56,10 @@ enum { MV_NO = 0, MV_YES = 2 };
 typedef enum { OM_NONE = 0, OM_BOT, OM_OWNED, OM_VIEW } OMode;
 #define FLD_PAYLOAD 32u
 #define FLD_MIXED   UINT32_MAX
-typedef enum { SX_USE = 0, SX_ARG, SX_STORE, SX_RET, SX_DISCARD, SX_GIVE } SCtx;
+/* SX_GIVE: stored where this pass frees nothing (a place it does not track).
+ * SX_HAND: handed to code it has not read (an unchecked callee, inline C
+ * that may keep an argument, a cast to a plain word). */
+typedef enum { SX_USE = 0, SX_ARG, SX_STORE, SX_RET, SX_DISCARD, SX_GIVE, SX_HAND } SCtx;
 
 typedef struct {
     OMode    k;
@@ -104,6 +107,9 @@ typedef struct OsFn {
     uint8_t  ret;
     uint32_t ret_params;
     uint32_t consumed;
+    uint32_t pinned;      /* the parameters it may keep without owning them: handed to code
+                           * the pass has not read.  The caller's value is never freed,
+                           * and the caller goes on using it. */
 } OsFn;
 
 /* A let-bound lambda `l` captured `b`: while the lambda stays where it was
@@ -124,6 +130,7 @@ typedef struct {
     uint8_t  ret;
     uint32_t ret_params;
     uint32_t consumed;
+    uint32_t pinned;
     uint32_t refusals;
     SCtx     gen_ctx;
     bool     gen_give;
@@ -478,6 +485,10 @@ static void refuse(Os *os, Span sp, const char *why, const Binding *b, const Typ
     /* A refusal over a value of a type parameter, or inside the library, says
      * the function is not one this walk can summarise, not that the program
      * is wrong: the function becomes opaque (its callers assume nothing). */
+    if (g_trace)
+        fprintf(stderr, "osig: refused|%s|%s|%s|%s|%u\n", why, b && b->name ? b->name->name : "",
+                b ? type_name(b->type) : t ? type_name(*t) : "", os->cur ? fn_name(os->cur->fd->binding) : "(top)",
+                (unsigned)sp.line);
     bool lib = os->cur && !user_fn(os);
     if (os->cur && !os->cur->opaque && (lib || (t && t->kind == TY_TYVAR))) {
         if (g_trace)
@@ -1369,7 +1380,26 @@ static OVal finish(Os *os, Expr **slot, OVal v, SCtx ctx) {
         return v;
     }
     if (ctx == SX_USE || ctx == SX_ARG || ctx == SX_DISCARD) return v;
-    if (ctx == SX_GIVE) { g_give_span = sp; give(os, v); return v; }
+    if (ctx == SX_GIVE || ctx == SX_HAND) {
+        g_give_span = sp;
+        /* A parameter handed to code the pass has not read: that code may
+         * keep it.  The function does not need to own it for that -- nothing
+         * here would free it -- so its summary says "may be kept": the
+         * caller's value is handed on there, and stays usable.  The function
+         * itself frees nothing of it either (osig_given).  Not a parameter
+         * stored somewhere (SX_GIVE): that is a second name for it, which
+         * only an owner may give.  (A lambda or a method is called through a
+         * type, which cannot say "may be kept": consume_param refuses.) */
+        Binding *gp = v.k == OM_VIEW ? v.root : NULL;
+        if (ctx == SX_HAND && gp && gp->osig_param_idx && gp->osig_param_idx <= 32 && os->cur &&
+            !os->cur->is_closure && !os->cur->is_method && !gp->is_borrow && !borrowy(&gp->type)) {
+            os->pinned |= 1u << (gp->osig_param_idx - 1);
+            gp->osig_given = true;
+            return v;
+        }
+        give(os, v);
+        return v;
+    }
     if (v.k == OM_OWNED) {
         if (ctx == SX_RET) ret_note(os, R_OWNED, 0);
         return v;
@@ -1798,6 +1828,7 @@ static bool callee_summary(Os *os, const Expr *c, uint32_t *consumed, uint8_t *r
             return true;
         }
         *consumed |= f->consumed;
+        g_cs_given |= f->pinned & ~*consumed;
         /* A function value handed to a parameter that is not typed as one
          * (`^fat next : int`): the callee's summary says nothing about a
          * word, so the callee may keep it. */
@@ -2008,7 +2039,9 @@ static void pin_live(Os *os, Span sp) {
             if (!os->dry) os->n_leak_given++;
         }
 }
-static bool consuming(SCtx ctx) { return ctx == SX_STORE || ctx == SX_RET || ctx == SX_GIVE; }
+static bool consuming(SCtx ctx) {
+    return ctx == SX_STORE || ctx == SX_RET || ctx == SX_GIVE || ctx == SX_HAND;
+}
 /* A view of a global handed to a callee that may assign one. */
 static bool g_c_disc;   /* (the call being walked may discard a global container's elements) */
 static void garg_check(Os *os, bool c_sets, OVal v, Span sp) {
@@ -2229,7 +2262,7 @@ static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
         if ((takes || (!opaque && !(c_given & bit))) && !os->dry) unstamp(*as);
         if (takes) { (void)walk(os, as, SX_STORE); continue; }
         if (opaque || (c_given & bit)) {
-            OVal ov = walk(os, as, SX_GIVE);
+            OVal ov = walk(os, as, SX_HAND);
             garg_check(os, c_sets, ov, (*as)->span);
             fly_note(fly, &n_fly, ov, (*as)->span);
             if ((c_inval & bit) && n_ival < 32 && elems_tracked(os, &(*as)->type)) ival[n_ival++] = ov;
@@ -2846,7 +2879,7 @@ static OVal walk(Os *os, Expr **slot, SCtx ctx) {
         }
         /* (an ascription that erases the type hands the value to nobody) */
         return walk(os, &x->as.ascribe_.inner,
-                    tracked(os, &x->type) || !tracked(os, &x->as.ascribe_.inner->type) ? ctx : SX_GIVE);
+                    tracked(os, &x->type) || !tracked(os, &x->as.ascribe_.inner->type) ? ctx : SX_HAND);
     case EX_BYVAL_CLONE: return walk(os, &x->as.byval_clone_.expr, ctx);
     case EX_BUILTIN: {
         /* An operator that computes a plain value from its operands: they are
@@ -3379,7 +3412,7 @@ static OVal walk(Os *os, Expr **slot, SCtx ctx) {
         if (!((*in)->type.kind == TY_FN && tracked(os, &(*in)->type)) &&
             !((*in)->kind == EX_VAR && fn_bind((*in)->as.var.binding)))
             goto generic;
-        bool keepc = ctx == SX_STORE || ctx == SX_RET || ctx == SX_GIVE;
+        bool keepc = ctx == SX_STORE || ctx == SX_RET || ctx == SX_GIVE || ctx == SX_HAND;
         OVal iv = walk(os, in, keepc ? ctx : ctx == SX_ARG ? SX_ARG : SX_USE);
         if (x->kind == EX_POLY_WRAP) return iv;
         if (x->kind == EX_FN_TO_FAT && x->as.fn_to_fat_.inner_is_fat) return iv;
@@ -3610,6 +3643,7 @@ static void analyze_fn(Os *os, OsFn *f, bool apply) {
     /* (a method owns what its class's instances write `^own`, no more) */
     os->consumed = f->is_method ? class_own(f->tc, f->midx) : keeps ? 0 : f->consumed;
     os->g_sets = os->g_reads = os->calls_param = os->ret_g = os->performs = false;
+    os->pinned = 0;
     os->ret_gb = NULL;
     os->ret_gb_top = os->gives_cap = os->frees_cap = false;
     os->n_eops = 0;
@@ -3711,6 +3745,7 @@ static void analyze_fn(Os *os, OsFn *f, bool apply) {
     }
     if (tr_ret && os->ret_null && !f->ret_null) { f->ret_null = true; g_changed = true; }
     if (os->frees && !f->frees) { f->frees = true; g_changed = true; }
+    if (!keeps && (os->pinned & ~f->pinned)) { f->pinned |= os->pinned; g_changed = true; }
     if ((os->gives_cap && !f->gives_cap) || (os->frees_cap && !f->frees_cap)) {
         f->gives_cap |= os->gives_cap;
         f->frees_cap |= os->frees_cap;
@@ -3913,7 +3948,9 @@ void elab_ownsig_program(Elab *e, Expr **items, uint32_t n_items) {
     Os os;
     memset(&os, 0, sizeof os);
     os.e = e;
-    uint32_t rounds = 0;
+    uint32_t rounds = 0, restarts = 0, opq_seen = 0;
+  again:
+    rounds = 0;
     do {
         g_changed = false;
         for (uint32_t i = 0; i < g_n_fns; i++) analyze_fn(&os, g_fns[i], false);
@@ -3949,6 +3986,33 @@ void elab_ownsig_program(Elab *e, Expr **items, uint32_t n_items) {
         }
         rounds++;
     } while (g_changed && rounds < 40);
+    /* What a function hands over and what its value is only ever grow, round
+     * by round.  A fact a caller took from a callee that a later round found
+     * it could not check ("it takes this argument over") is then stale: the
+     * unchecked callee takes nothing over, it may keep anything.  So when
+     * the rounds turned up functions that cannot be checked, the facts are
+     * cleared -- the unchecked marks stay, and so does everything that only
+     * makes the pass free less -- and the rounds run again, until a run
+     * finds no new one.  (Bounded: the marks only grow.) */
+    {
+        uint32_t n_opq = 0;
+        for (uint32_t i = 0; i < g_n_fns; i++) if (g_fns[i]->opaque) n_opq++;
+        if (n_opq != opq_seen && restarts < 6) {
+            opq_seen = n_opq;
+            restarts++;
+            for (uint32_t i = 0; i < g_n_fns; i++) {
+                OsFn *f = g_fns[i];
+                if (f->opaque) continue;
+                f->consumed = f->fd->binding ? f->fd->binding->own_param_mask : 0;
+                f->pinned = 0;
+                f->ret = R_BOT;
+                f->ret_params = 0;
+                f->ret_field = 0;
+                f->ret_null = false;
+            }
+            goto again;
+        }
+    }
     uint32_t n_opaque = 0;
     g_final = true;
     for (uint32_t i = 0; i < g_n_fns; i++) {
@@ -3963,11 +4027,12 @@ void elab_ownsig_program(Elab *e, Expr **items, uint32_t n_items) {
         if (f->addr_taken && !f->is_closure) {
             bool view_ret = f->fd->return_type.kind != TY_TYVAR &&
                             (f->ret == R_PARAM || f->ret == R_VIEW || f->ret == R_MIXED);
-            if (f->consumed || view_ret) {
+            if (f->consumed || f->pinned || view_ret) {
                 os.cur = f;
                 os.dry = false;
                 refuse(&os, f->fd->body->span,
                        f->consumed ? "a function that consumes a parameter is used as a value"
+                       : f->pinned ? "a function that may keep a parameter is used as a value"
                                    : "a function whose value is a view is used as a value",
                        fb, NULL);
                 continue;
@@ -3975,8 +4040,8 @@ void elab_ownsig_program(Elab *e, Expr **items, uint32_t n_items) {
         }
         analyze_fn(&os, f, true);
         if (g_trace && fb && fb->name && (!fb->is_from_stdlib || getenv("TUR_OSIG_TRACE")[0] == '2'))
-            fprintf(stderr, "osig: %-28s ret=%u params=%x consumed=%x inval=%x part=%d%s%s%s%s%s%s%s%s\n",
-                    fb->name->name, f->ret, f->ret_params, f->consumed, f->inval, (int)f->ret_field,
+            fprintf(stderr, "osig: %-28s ret=%u params=%x consumed=%x kept=%x inval=%x part=%d%s%s%s%s%s%s%s%s\n",
+                    fb->name->name, f->ret, f->ret_params, f->consumed, f->pinned, f->inval, (int)f->ret_field,
                     f->g_sets ? " g-sets" : "", f->g_reads ? " g-reads" : "", f->g_disc ? " g-disc" : "",
                     f->calls_param ? " calls-param" : "", f->ret_g ? " ret-g" : "",
                     f->performs ? " performs" : "", f->inval_cap ? " inval-cap" : "",

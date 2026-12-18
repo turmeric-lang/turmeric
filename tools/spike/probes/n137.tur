@@ -1,0 +1,24 @@
+;; expect: leak
+;; "May be kept" travels through a second function; the caller's overwrite
+;; frees nothing.
+(defn stash! [v : (Vec int)] : int
+  ```c
+  static int64_t kept = 0;
+  if (v) kept = (int64_t)(intptr_t)v;
+  return kept;
+  ```)
+(defn kept-word [] : int
+  (stash! (:: 0 (Vec int))))
+(defn kept-len [] : int
+  (vec-len (:: (kept-word) (Vec int))))
+(defn rem1 [vv : (Vec (Vec int))] : int
+  (stash! (vec-get vv 0)))
+(defn outer [vv : (Vec (Vec int))] : int
+  (rem1 vv))
+(defn main [] : int
+  (let [vv (vec-of (vec-of 1 2 3))]
+    (outer vv)
+    (vec-set! vv 0 (vec-of 9))
+    (println (kept-len)))
+  (println (kept-len))
+  0)
