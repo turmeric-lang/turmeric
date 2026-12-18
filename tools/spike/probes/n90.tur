@@ -1,0 +1,12 @@
+;; expect: clean
+;; ...and the same with the match in tail position, under a let, and with
+;; a take on one branch of the arm.
+(defdata Q (QA (Vec int)) (QB int))
+(defn mq [i : int] : Q (if (= i 0) (QB 3) (QA (vec-of i 2))))
+(defn pick [i : int c : bool] : (Vec int)
+  (match (mq i)
+    (QA xs) (if c xs (vec-of 7))
+    (QB n) (vec-new)))
+(defn main [] : int
+  (println (+ (vec-len (pick 3 true)) (vec-len (pick 3 false)) (vec-len (pick 0 true))))
+  0)

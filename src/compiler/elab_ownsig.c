@@ -1244,6 +1244,23 @@ static void temp_close(Os *os, Expr **reader, OTemp t) {
     *reader = mk_let1(e, t.b, t.init, *reader, t.init->span);
 }
 
+/* The value `d` of `*slot` is discarded where it stands.  A fresh value
+ * nobody keeps is bound and freed at once, and so is the fresh value a
+ * discarded view reads a part of.  Whether anything was bound. */
+static bool discard_here(Os *os, Expr **slot, OVal d) {
+    if (d.k == OM_OWNED && tracked(os, &(*slot)->type)) {
+        OTemp t = temp_open(os, slot);
+        temp_close(os, slot, t);
+        return true;
+    }
+    if (d.k == OM_VIEW && d.temp) {
+        OTemp t = temp_open(os, d.temp);
+        temp_close(os, slot, t);
+        return true;
+    }
+    return false;
+}
+
 /* A read of the view `b`: is what it views still there? */
 static void view_check(Os *os, const Binding *b, Span sp, const Type *ty) {
     Binding *r = b->osig_root;
@@ -2462,15 +2479,7 @@ static OVal walk(Os *os, Expr **slot, SCtx ctx) {
             Expr **is = &x->as.do_.items[i];
             if (!*is) continue;
             if (i + 1 == last) { v = walk(os, is, ctx); continue; }
-            OVal d = walk(os, is, SX_DISCARD);
-            /* a fresh value nobody keeps: bound, and freed at once */
-            if (d.k == OM_OWNED && tracked(os, &(*is)->type)) {
-                OTemp t = temp_open(os, is);
-                temp_close(os, is, t);
-            } else if (d.k == OM_VIEW && d.temp) {
-                OTemp t = temp_open(os, d.temp);
-                temp_close(os, is, t);
-            }
+            (void)discard_here(os, is, walk(os, is, SX_DISCARD));
         }
         return v;
     }
@@ -2480,7 +2489,12 @@ static OVal walk(Os *os, Expr **slot, SCtx ctx) {
         uint32_t *before = snap(os);
         bool dead0 = os->dead;
         OArm arms[2];
-        OVal a = walk(os, &x->as.if_.then_, ctx);
+        bool has_else = x->as.if_.else_or_null != NULL;
+        /* An `if` with one arm (`when`) yields nothing: the arm's value is
+         * discarded there.  (With two, the arms have one type, and whoever
+         * reads the `if` owns its value.) */
+        OVal a = walk(os, &x->as.if_.then_, has_else ? ctx : SX_DISCARD);
+        if (!has_else && !os->dead && discard_here(os, &x->as.if_.then_, a)) a = OV_NONE;
         arms[0].slot = &x->as.if_.then_;
         arms[0].st = snap(os);
         arms[0].dead = os->dead;
@@ -2488,7 +2502,6 @@ static OVal walk(Os *os, Expr **slot, SCtx ctx) {
         restore(os, before, n);
         os->dead = dead0;
         OVal b = OV_NONE;
-        bool has_else = x->as.if_.else_or_null != NULL;
         if (has_else) b = walk(os, &x->as.if_.else_or_null, ctx);
         arms[1].slot = &x->as.if_.else_or_null;
         arms[1].st = snap(os);
@@ -3205,14 +3218,7 @@ static void analyze_top(Os *os, Expr ***slots, uint32_t n_items, bool apply) {
             (void)walk(os, &x->as.def_.init, tr ? SX_STORE : SX_GIVE);
             continue;
         }
-        OVal d = walk(os, slot, SX_DISCARD);
-        if (d.k == OM_OWNED && tracked(os, &(*slot)->type)) {
-            OTemp t = temp_open(os, slot);
-            temp_close(os, slot, t);
-        } else if (d.k == OM_VIEW && d.temp) {
-            OTemp t = temp_open(os, d.temp);
-            temp_close(os, slot, t);
-        }
+        (void)discard_here(os, slot, walk(os, slot, SX_DISCARD));
     }
     os->n_live = 0;
     os->n_caps = 0;

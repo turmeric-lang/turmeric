@@ -1,0 +1,43 @@
+;; expect: clean
+;; A match that takes the payload out of a sum whose value is a heap node
+;; frees the node: on every arm, when the take is on one branch only, with
+;; two containers in one constructor, and in a loop.
+(defdata Mode (Idle) (Drag (Vec int) int) (Two (Vec int) (Vec int)))
+(defn mk [i : int] : Mode
+  (if (= i 0) (Idle) (if (= i 1) (Drag (vec-of i 2) i) (Two (vec-of i) (vec-of i i)))))
+(defn first [i : int] : (Vec int)
+  (match (mk i)
+    (Idle) (vec-new)
+    (Drag v k) v
+    (Two a b) a))
+(defn second [i : int c : bool] : (Vec int)
+  (let [m (mk i)]
+    (match m
+      (Idle) (vec-of 9)
+      (Drag v k) (if c v (vec-of k))
+      (Two a b) (if c b a))))
+(defn lend [m : (& Mode)] : int
+  (match m (Idle) 0 (Drag v k) (+ k (vec-len v)) (Two a b) (+ (vec-len a) (vec-len b))))
+(defn both [i : int] : int
+  (let [m (mk i)
+        n (lend (& m))]
+    (match m
+      (Idle) n
+      (Drag v k) (+ n (vec-len v))
+      (Two a b) (let [kept (vec-of a b)] (+ n (vec-len kept))))))
+(defn looped [n : int] : int
+  (let [^mut i 0 ^mut s 0 keep (vec-new)]
+    (while (< i n)
+      (match (mk (mod i 3))
+        (Idle) (set! s (+ s 1))
+        (Drag v k) (vec-push! keep v)
+        (Two a b) (do (vec-push! keep b) (set! s (+ s (vec-len a)))))
+      (set! i (+ i 1)))
+    (+ s (vec-len keep))))
+(defn main [] : int
+  (println (+ (vec-len (first 0)) (vec-len (first 1)) (vec-len (first 2))))
+  (println (+ (vec-len (second 0 true)) (vec-len (second 1 true)) (vec-len (second 1 false))
+              (vec-len (second 2 true)) (vec-len (second 2 false))))
+  (println (+ (both 0) (both 1) (both 2)))
+  (println (looped 7))
+  0)

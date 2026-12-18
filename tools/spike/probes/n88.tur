@@ -1,0 +1,37 @@
+;; expect: clean
+;; An owned value an if with one arm (when) discards is freed in the arm:
+;; a take, a part of a take, a nested when, beside an early return.
+(defstruct Outer [ys : (Vec int) tag : (Vec int)])
+(defn mk0 [k : int] : Outer (Outer (vec-of k 2 3) (vec-of 1)))
+(defn pass [v : (Vec int)] : (Vec int) v)
+(defn w-pop [k : int] : int
+  (let [vv (vec-of (vec-of 1 2) (vec-of 3) (vec-of 4))]
+    (when (> k 3) (vec-pop! vv))
+    (vec-len vv)))
+(defn w-view [k : int] : int
+  (let [vs (vec-of (mk0 1) (mk0 2))]
+    (when (> k 3) (.tag (vec-remove! vs 0)))
+    (vec-len vs)))
+(defn w-local [k : int] : int
+  (let [v (vec-of 1 2 3)]
+    (when (> k 3) v)
+    (when (> k 4) (pass v))
+    k))
+(defn w-nest [k : int] : int
+  (let [vv (vec-of (vec-of 1 2) (vec-of 3) (vec-of 4))]
+    (when (> k 1) (when (> k 3) (vec-pop! vv)) (vec-pop! vv))
+    (vec-len vv)))
+(defn w-ret [k : int] : (Vec int)
+  (let [vv (vec-of (vec-of 1 2) (vec-of 3) (vec-of 4))]
+    (when (> k 3) (return (vec-pop! vv)))
+    (when (> k 1) (vec-of k) (vec-pop! vv))
+    (vec-remove! vv 0)))
+(defn w-if [k : int] : int
+  (let [vv (vec-of (vec-of 1 2) (vec-of 3))]
+    (when (> k 3) (do (vec-of k) (vec-pop! vv)))
+    (vec-len vv)))
+(defn main [] : int
+  (println (+ (w-pop 5) (w-pop 1) (w-view 5) (w-view 1) (w-local 5) (w-local 1)))
+  (println (+ (w-nest 5) (w-nest 2) (w-nest 0)))
+  (println (+ (vec-len (w-ret 5)) (vec-len (w-ret 2)) (vec-len (w-ret 0)) (w-if 5) (w-if 1)))
+  0)

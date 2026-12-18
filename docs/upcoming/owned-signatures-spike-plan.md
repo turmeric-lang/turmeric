@@ -238,6 +238,19 @@ Rules added after the first measurement:
   values, counted handles, sums that box a struct, and sums of containers
   other than `Option`. The main thread's copy is a global's last value at
   program exit, which is not freed either way.
+- **An `if` with one arm frees what the arm discards.** `(when c (vec-pop!
+  vv))` is `(if c (do ...))`: the `if` yields nothing, so nobody downstream
+  owns the arm's value. A fresh value there is bound and freed inside the
+  arm, as a `do` frees one it discards (it leaked before; probe `n88`). An
+  `if` with two arms is unchanged: its arms have one type, and whoever
+  reads the `if` owns the value.
+- **A `match` that takes the payload out of a heap node frees the node.**
+  A `defdata` whose constructors hold containers,
+  `(defdata Q (QA (Vec int)) (QB int))`, is a malloc'd node. When an arm's
+  binders take what the node held (`(QA xs) xs`), the node is freed after
+  the arm. This was already the rule for a list or a tree; a plain sum of
+  containers was classed with `Option` and `Result`, which have no node,
+  so its node leaked on every take (probes `n89`, `n90`).
 - **A `set!` frees the box of the value it replaces.** An `Option` or a
   `Result` keeps a struct of containers, `(Option Game)`, in a box of its
   own. The base compiler frees that box for the value a local ends its
@@ -270,7 +283,7 @@ bash tools/spike/owned-score.sh --enable=owned-containers    # the existing work
 bash tools/spike/owned-score.sh --enable=owned-sig           # this work
 SCORE_OUT=/tmp/out bash tools/spike/owned-score.sh --enable=owned-sig   # keep per-fixture output
 SCORE_FILTER='/owned-match-take$' bash tools/spike/owned-score.sh --enable=owned-sig
-bash tools/spike/owned-probes.sh                             # 119 programs, each clean, leaking or refused as its first line says (and warning or not, where a `;; warns:` line says)
+bash tools/spike/owned-probes.sh                             # 122 programs, each clean, leaking or refused as its first line says (and warning or not, where a `;; warns:` line says)
 bash tools/spike/owned-suite.sh --enable=owned-sig           # the whole suite, flag forced on
 TUR_OSIG_TRACE=1 ./build/tur emit-c --enable=owned-sig FILE.tur >/dev/null   # summaries, unfreed reasons
 TUR_OSIG_TRACE=2 ...                                         # the same, library functions included
@@ -288,9 +301,9 @@ emitted C that does not compile.
 | none | 1 | 294 | 0 | 7 | 2 |
 | `--enable=owned-containers` | 274 | 30 | 0 | 0 | 0 |
 | `--enable=owned-sig`, first measurement | 105 | 89 | 110 | 0 | 0 |
-| `--enable=owned-sig`, now | 160 | 40 | 104 | 0 | 0 |
+| `--enable=owned-sig`, now | 163 | 37 | 104 | 0 | 0 |
 
-`elab_ownsig.c` is 3,398 lines (2,083 at the first measurement).
+`elab_ownsig.c` is 3,404 lines (2,083 at the first measurement).
 The default suite (`bash tests/run.sh`, flag off) was run on the tree of the
 last row below and passed, 5136 of 5136.
 
@@ -326,6 +339,8 @@ Score as rules were added (all on the same 304 programs):
 | a `set!` frees the box of the value it replaces | 3,330 | 156 | 44 | 104 | 0 | 0 |
 | a field store into a global struct frees what the field held | 3,398 | 157 | 43 | 104 | 0 | 0 |
 | a `^thread-local` global's last value is freed when its thread ends | 3,398 | 160 | 40 | 104 | 0 | 0 |
+| an `if` with one arm frees what the arm discards | 3,404 | 161 | 39 | 104 | 0 | 0 |
+| a `match` that takes a heap node's payload frees the node | 3,404 | 163 | 37 | 104 | 0 | 0 |
 
 The count does not only go up: closing a hole turns CLEAN or LEAK programs
 into refusals (rows 4, 5 and 9). The two UNSOUND left before row 9 were not
@@ -358,9 +373,10 @@ enable `owned-containers` themselves are left out, which leaves 4,831.
 | 13 (a `set!` frees the box of the value it replaces) | 4,572 | 246 | 2 | 0 | 11 |
 | 14 (a field store into a global struct frees; one fixture added) | 4,573 | 246 | 2 | 0 | 11 |
 | 15 (a `^thread-local` global's last value is freed at thread exit) | 4,573 | 246 | 2 | 0 | 11 |
+| 16 (a one-armed `if` frees what it discards; a taken node is freed) | 4,573 | 246 | 2 | 0 | 11 |
 
 (SNAPSHOT: the program is right and only its `expected.c` differs. Run 5 has
-one more fixture, added with it. Runs 9 to 11's own summaries say 4,569 or 4,568 (run 12's says 4,572, run 13's 4,569, runs 14 and 15's 4,572): the
+one more fixture, added with it. Runs 9 to 11's own summaries say 4,569 or 4,568 (run 12's says 4,572, run 13's 4,569, runs 14 and 15's 4,572, run 16's 4,571): the
 suite's log had three or four `PASS` lines run into another line, which the
 counter misses; they are counted here.)
 
@@ -821,6 +837,13 @@ now freed when its thread ends (done, probes `n84` to `n87`), which moved
 `owned-global-thread-local-containers`, `-option` and `-struct-option`
 from LEAK to CLEAN and leaves 40. The counts in the table and the
 paragraph above were taken at 44.
+
+Two leaks in local code, neither about globals, were found by reducing
+fixtures the trace named nothing for. A fresh value discarded by an `if`
+with one arm (every `when`) was never freed: `owned-discarded-fresh-values`
+went from LEAK to CLEAN. A `match` that took the payload out of a `defdata`
+of containers left the node behind: `owned-cond-handoff` and
+`owned-take-arm-frees-node` went from LEAK to CLEAN. That leaves 37.
 
 1. (Done: the pass decides when a let-bound lambda's scope frees it, and
    such a lambda only borrows what it captured. The first half alone

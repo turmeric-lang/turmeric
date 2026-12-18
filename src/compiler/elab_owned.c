@@ -33481,6 +33481,13 @@ bool osig_type_owns(Elab *e, const Type *t) {
     return c;
 }
 
+/* A sum whose values are nodes of their own: a deep sum, or a defdata of
+ * containers on the int64 carrier (ov_csum_is_node).  (The flag is the
+ * caller's to have set.) */
+static bool osig_sum_is_node(const Type *t) {
+    return ov_dsum_def(t) != NULL || (ov_csum_local_type(t) && ov_csum_is_node(t));
+}
+
 /* A sum whose payload a `match` can take out with nothing left to free: no
  * box of its own (an optional container, a by-value sum of containers). */
 bool osig_type_unboxed_sum(Elab *e, const Type *t) {
@@ -33488,18 +33495,19 @@ bool osig_type_unboxed_sum(Elab *e, const Type *t) {
     if (osig_drop_class(e, t, &k) != 2) return false;
     bool sflag = g_opt_owned_containers;
     g_opt_owned_containers = true;
-    bool boxed = ov_dsum_def(t) != NULL;
+    bool boxed = osig_sum_is_node(t);
     g_opt_owned_containers = sflag;
     return !boxed;
 }
 
-/* A sum whose values are nodes of their own (a deep sum). */
+/* A sum whose values are nodes of their own: the node is freed once a
+ * `match` has taken out what it held. */
 bool osig_type_boxed_sum(Elab *e, const Type *t) {
     OvKind k;
     if (osig_drop_class(e, t, &k) != 2) return false;
     bool sflag = g_opt_owned_containers;
     g_opt_owned_containers = true;
-    bool boxed = ov_dsum_def(t) != NULL;
+    bool boxed = osig_sum_is_node(t);
     g_opt_owned_containers = sflag;
     return boxed;
 }
