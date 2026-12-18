@@ -210,6 +210,17 @@ Rules added after the first measurement:
   existing implementation frees the first two cases by counting at run
   time who is inside a use of the global; this pass has no counterpart and
   does not refuse the programs either.
+- **A `set!` frees the box of the value it replaces.** An `Option` or a
+  `Result` keeps a struct of containers, `(Option Game)`, in a box of its
+  own. The base compiler frees that box for the value a local ends its
+  scope with, so the borrowed free of such a sum leaves it alone -- and the
+  value a `set!` replaced lost its containers and kept its box. The free
+  written at a `set!` now takes the box too: for a global of such a sum, a
+  global struct with one as a field, and a `^mut` local of such a sum. For
+  that local the free at the end of its scope takes the last box as well:
+  once a `set!` of it stores through this pass's hidden local, the base
+  compiler frees no box of it at all (it asks for every stored value to be
+  a fresh constructor). A struct *local* with such a field is not covered.
 - **A struct that holds a lambda frees it.** A by-value struct's lambda
   fields are freed with the struct, field by field, like its container
   fields: at the end of its scope, on an early return, in the function that
@@ -231,7 +242,7 @@ bash tools/spike/owned-score.sh --enable=owned-containers    # the existing work
 bash tools/spike/owned-score.sh --enable=owned-sig           # this work
 SCORE_OUT=/tmp/out bash tools/spike/owned-score.sh --enable=owned-sig   # keep per-fixture output
 SCORE_FILTER='/owned-match-take$' bash tools/spike/owned-score.sh --enable=owned-sig
-bash tools/spike/owned-probes.sh                             # 101 programs, each clean, leaking or refused as its first line says (and warning or not, where a `;; warns:` line says)
+bash tools/spike/owned-probes.sh                             # 108 programs, each clean, leaking or refused as its first line says (and warning or not, where a `;; warns:` line says)
 bash tools/spike/owned-suite.sh --enable=owned-sig           # the whole suite, flag forced on
 TUR_OSIG_TRACE=1 ./build/tur emit-c --enable=owned-sig FILE.tur >/dev/null   # summaries, unfreed reasons
 TUR_OSIG_TRACE=2 ...                                         # the same, library functions included
@@ -251,7 +262,7 @@ emitted C that does not compile.
 | `--enable=owned-sig`, first measurement | 105 | 89 | 110 | 0 | 0 |
 | `--enable=owned-sig`, now | 152 | 47 | 105 | 0 | 0 |
 
-`elab_ownsig.c` is 3,297 lines (2,083 at the first measurement).
+`elab_ownsig.c` is 3,328 lines (2,083 at the first measurement).
 The default suite (`bash tests/run.sh`, flag off) was run on the tree of the
 last row below and passed, 5135 of 5135.
 
@@ -284,6 +295,7 @@ Score as rules were added (all on the same 304 programs):
 | a program that can start a thread keeps what a global lets go of; hole 19 | 3,031 | 154 | 46 | 104 | 0 | 0 |
 | a lambda that leaves its scope takes the container it captures | 3,212 | 156 | 44 | 104 | 0 | 0 |
 | a global that keeps what a `set!` replaces says so (no free added) | 3,297 | 156 | 44 | 104 | 0 | 0 |
+| a `set!` frees the box of the value it replaces | 3,328 | 156 | 44 | 104 | 0 | 0 |
 
 The count does not only go up: closing a hole turns CLEAN or LEAK programs
 into refusals (rows 4, 5 and 9). The two UNSOUND left before row 9 were not
@@ -313,9 +325,10 @@ enable `owned-containers` themselves are left out, which leaves 4,831.
 | 10 (the thread rule; hole 19) | 4,572 | 246 | 2 | 0 | 11 |
 | 11 (a lambda takes the container it captures) | 4,572 | 246 | 2 | 0 | 11 |
 | 12 (a global that keeps a replaced value warns) | 4,572 | 246 | 2 | 0 | 11 |
+| 13 (a `set!` frees the box of the value it replaces) | 4,572 | 246 | 2 | 0 | 11 |
 
 (SNAPSHOT: the program is right and only its `expected.c` differs. Run 5 has
-one more fixture, added with it. Runs 9 to 11's own summaries say 4,569 or 4,568 (run 12's says 4,572): the
+one more fixture, added with it. Runs 9 to 11's own summaries say 4,569 or 4,568 (run 12's says 4,572, run 13's 4,569): the
 suite's log had three or four `PASS` lines run into another line, which the
 counter misses; they are counted here.)
 
@@ -725,12 +738,13 @@ Behaviour:
 - `TUR-W0725` is about the `set!`, not about a leak it has seen: a global
   assigned exactly once from a first value that owns nothing (a lazy
   start-up `set!`) still gets it, though nothing leaks there.
-- Three global leaks give no warning. A `^thread-local` global's last value
-  is not freed when its thread ends (no `set!` is involved). A global sum
-  that boxes a struct of containers, `(Option Game)`, has its containers
-  freed on a `set!` and the box around the struct not (probe `n67`); the
-  same value as a local leaks the same box. A global's last value at
-  program exit is not freed and is not counted as a leak.
+- Two global leaks give no warning. A `^thread-local` global's last value
+  is not freed when its thread ends (no `set!` is involved). A global's
+  last value at program exit is not freed and is not counted as a leak.
+- The box of a sum that boxes a struct of containers is still lost when a
+  `match` takes the payload out of a reassigned local (probe `n73`), on an
+  early `return` written before the local's first `set!` (probe `n74`), and
+  for such a sum in a field of a struct local that is reassigned.
 
 ## What is next
 
@@ -758,10 +772,13 @@ value is not freed when the thread ends. Two of the 156 clean fixtures get
 the warning as well (a `set!` that happens to leak nothing in that run).
 Four of the 44 leak under the existing implementation too (`known-leak`).
 
-Two frees this points at, both narrower than the counting: a field store
-into a global struct could free the field's old value when the field has
-one owner (a container), and a `set!` of a sum that boxes a struct of
-containers could free the box with the containers (probe `n67`).
+Two frees this pointed at, both narrower than the counting. A `set!` of a
+sum that boxes a struct of containers now frees the box with the containers
+(done, probes `n67`, `n70` to `n76`; it moved no fixture to CLEAN -- two
+leak less, `owned-global-cstruct-sums` 19 allocations to 16 and its
+`^thread-local` twin 139 to 130). A field store into a global struct
+could free the field's old value when the field has one owner (a
+container); it does not yet.
 
 1. (Done: the pass decides when a let-bound lambda's scope frees it, and
    such a lambda only borrows what it captured. The first half alone

@@ -1,0 +1,15 @@
+;; expect: refused
+;; A copy of the local read after the local is reassigned: the copy is a
+;; view of the value the `set!` freed.
+(defstruct Pos [x : int y : int])
+(defstruct Game [items : (Vec int) at : Pos score : int])
+(defn mk [n : int] : (Option Game) (if (> n 0) (Some (Game (vec-of n n) (Pos 0 0) n)) None))
+(defn len [c : (Option Game)] : int (match c (Some g) (vec-len (. g items)) (None) -1))
+(defn eat [^own g : Game] : int (+ (vec-len (. g items)) (. g score)))
+(defn main [] : int
+  (let [^mut cur (Some (Game (vec-of 1) (Pos 0 0) 0))]
+    (set! cur (Some (Game (vec-of 1 2) (Pos 0 0) 0)))
+    (let [keep cur]
+      (set! cur (mk 7))
+      (println (len keep)))
+    0))

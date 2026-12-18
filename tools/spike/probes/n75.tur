@@ -1,0 +1,21 @@
+;; expect: clean
+;; A `(Result Game cstr)` and an `(Option Game)` local, reassigned from calls
+;; and from another local.
+(defstruct Pos [x : int y : int])
+(defstruct Game [items : (Vec int) at : Pos score : int])
+(defn mk [n : int] : (Option Game) (if (> n 0) (Some (Game (vec-of n n) (Pos 0 0) n)) None))
+(defn len [c : (Option Game)] : int (match c (Some g) (vec-len (. g items)) (None) -1))
+(defn eat [^own g : Game] : int (+ (vec-len (. g items)) (. g score)))
+(defn rk [n : int] : (Result Game cstr) (if (> n 0) (Ok (Game (vec-of n) (Pos 0 0) n)) (Err "no")))
+(defn rl [r : (Result Game cstr)] : int (match r (Ok g) (vec-len (. g items)) (Err e) -2))
+(defn main [] : int
+  (let [^mut r (rk 1)
+        ^mut o (mk 0)]
+    (set! r (rk 2))
+    (set! o (mk 2))
+    (println (+ (rl r) (len o)))
+    (let [o2 (mk 5)]
+      (set! o o2))
+    (set! r (rk 0))
+    (println (+ (rl r) (len o)))
+    0))

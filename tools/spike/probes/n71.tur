@@ -1,0 +1,27 @@
+;; expect: clean
+;; warns: none
+;; Globals of such sums, and a global struct with one as a field: a `set!`
+;; frees the box with the containers.
+(defstruct Pos [x : int y : int])
+(defstruct Game [items : (Vec int) at : Pos score : int])
+(defn mk [n : int] : (Option Game) (if (> n 0) (Some (Game (vec-of n n) (Pos 0 0) n)) None))
+(defn len [c : (Option Game)] : int (match c (Some g) (vec-len (. g items)) (None) -1))
+(def ^mut res : (Result Game cstr) (Err "none"))
+(defstruct World [cur : (Option Game) tick : int])
+(def ^mut world : World (World (None) 0))
+(defn rl [] : int (match res (Ok g) (vec-len (. g items)) (Err e) -2))
+(defn wl [] : int (match (. world cur) (Some g) (vec-len (. g items)) (None) -1))
+(defn main [] : int
+  (set! res (Ok (Game (vec-of 1 2 3) (Pos 0 0) 4)))
+  (println (rl))
+  (set! res (Ok (Game (vec-of 1 2) (Pos 0 0) 4)))
+  (println (rl))
+  (set! res (Err "x"))
+  (println (rl))
+  (set! world (World (Some (Game (vec-of 1 2) (Pos 0 0) 3)) 1))
+  (println (wl))
+  (set! world (World (mk 5) 2))
+  (println (wl))
+  (set! world (World (None) 3))
+  (println (wl))
+  0)

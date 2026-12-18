@@ -1,0 +1,21 @@
+;; expect: clean
+;; warns: none
+;; A local moved into a global of such a sum, then the global reassigned:
+;; one free of each box.
+(defstruct Pos [x : int y : int])
+(defstruct Game [items : (Vec int) at : Pos score : int])
+(defn mk [n : int] : (Option Game) (if (> n 0) (Some (Game (vec-of n n) (Pos 0 0) n)) None))
+(defn len [c : (Option Game)] : int (match c (Some g) (vec-len (. g items)) (None) -1))
+(def ^mut cur : (Option Game) (None))
+(defn main [] : int
+  (let [c (Some (Game (vec-of 1) (Pos 0 0) 0))]
+    (println (len c))
+    (set! cur c))
+  (println (len cur))
+  (let [d (mk 4)]
+    (set! cur d))
+  (println (len cur))
+  (set! cur (mk 2))
+  (println (len cur))
+  (set! cur None)
+  0)

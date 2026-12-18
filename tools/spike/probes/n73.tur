@@ -1,0 +1,13 @@
+;; expect: leak
+;; The payload taken out of a reassigned local by `match`: the box of the
+;; value taken apart is not freed (a known limit: boxed sum nodes).
+(defstruct Pos [x : int y : int])
+(defstruct Game [items : (Vec int) at : Pos score : int])
+(defn mk [n : int] : (Option Game) (if (> n 0) (Some (Game (vec-of n n) (Pos 0 0) n)) None))
+(defn len [c : (Option Game)] : int (match c (Some g) (vec-len (. g items)) (None) -1))
+(defn eat [^own g : Game] : int (+ (vec-len (. g items)) (. g score)))
+(defn main [] : int
+  (let [^mut cur (mk 3)]
+    (set! cur (mk 4))
+    (println (match cur (Some g) (eat g) (None) -1))
+    0))

@@ -513,6 +513,31 @@ static bool lambda_struct_in_effect_fn(Os *os, const Type *t) {
 }
 static bool cap_pinned(const Os *os, const Binding *b);
 static bool cap_any(const Os *os, const Binding *b);
+/* Set by a `set!`: the free being made is of the value it replaces.  0 no;
+ * 1 a local (only a sum's own box is taken: what the base compiler frees of
+ * a struct local's fields is not known here); 2 a global (the base compiler
+ * frees nothing of one). */
+static int g_drop_replaced;
+/* Locals of a sum type one of whose `set!`s was given a free of the value
+ * it replaces.  The stored value is then a hidden local, not a fresh
+ * constructor, so the base compiler frees no box of such a local -- neither
+ * at a `set!` nor when its scope ends (let_binding_vsp_mut_set_mode asks
+ * for every stored value to be fresh; let_binding_vsp_box_freeable declines
+ * a reassigned local).  The free at the end of its scope takes the box. */
+static const Binding **g_setdrop;
+static uint32_t g_n_setdrop, g_cap_setdrop;
+static bool setdrop_has(const Binding *b) {
+    for (uint32_t i = 0; i < g_n_setdrop; i++) if (g_setdrop[i] == b) return true;
+    return false;
+}
+static void setdrop_add(const Binding *b) {
+    if (setdrop_has(b)) return;
+    if (g_n_setdrop == g_cap_setdrop) {
+        g_cap_setdrop = g_cap_setdrop ? g_cap_setdrop * 2 : 16;
+        g_setdrop = (const Binding **)realloc(g_setdrop, g_cap_setdrop * sizeof *g_setdrop);
+    }
+    g_setdrop[g_n_setdrop++] = b;
+}
 static Expr *mk_drop(Os *os, Binding *b, Span sp) {
     Elab *e = os->e;
     if (lambda_struct_in_effect_fn(os, &b->type)) {
@@ -546,8 +571,10 @@ static Expr *mk_drop(Os *os, Binding *b, Span sp) {
     if (owned && !(owned & mask)) return NULL;
     Binding *tmp = mk_local(e, "d", b->type, sp);
     scope_add(e->scope, tmp);
-    Expr *call = owned ? osig_build_drop_fields(e, tmp, owned & mask, sp)
-                       : osig_build_drop(e, tmp, sp);
+    Expr *call = (g_drop_replaced == 2 || (!owned && (g_drop_replaced == 1 || setdrop_has(b))))
+                     ? osig_build_drop_replaced(e, tmp, owned ? (owned & mask) : ~0u, sp)
+                 : owned ? osig_build_drop_fields(e, tmp, owned & mask, sp)
+                         : osig_build_drop(e, tmp, sp);
     if (!call) { os->n_leak_nodrop++; return NULL; }
     osig_retarget(call, tmp, b);
     os->n_drops++;
@@ -2552,8 +2579,11 @@ static OVal walk(Os *os, Expr **slot, SCtx ctx) {
                 /* it still holds a value: that one is freed first (unless a
                  * lambda in scope captured it: the lambda has the old one) */
                 Elab *e = os->e;
+                g_drop_replaced = 1;
                 Expr *d = mk_drop(os, t, x->span);
+                g_drop_replaced = 0;
                 if (d) {
+                    setdrop_add(t);
                     Expr *val = x->as.set_.value;
                     Binding *nv = mk_local(e, "n", val->type, x->span);
                     x->as.set_.value = mk_var(e, nv, x->span);
@@ -2607,7 +2637,9 @@ static OVal walk(Os *os, Expr **slot, SCtx ctx) {
                 why_unfreed(os, "global-kept-threads", t, x->span);
             } else if (!os->dry && !(st & ST_WHOLE)) {
                 Elab *e = os->e;
+                g_drop_replaced = 2;
                 Expr *d = mk_drop(os, t, x->span);
+                g_drop_replaced = 0;
                 if (d) {
                     Expr *val = x->as.set_.value;
                     Binding *nv = mk_local(e, "n", val->type, x->span);
@@ -3199,6 +3231,7 @@ void elab_ownsig_program(Elab *e, Expr **items, uint32_t n_items) {
     for (uint32_t i = 0; i < e->n_file_scope_defs; i++) slots_add(&sl, &e->file_scope_defs[i]);
     for (uint32_t i = 0; i < sl.n; i++) scan_visit(*sl.v[i], NULL);
     g_n_kept_warned = 0;
+    g_n_setdrop = 0;
     g_threads = false;
     for (uint32_t i = 0; i < g_n_fns && !g_threads; i++)
         if (g_fns[i]->fd && g_fns[i]->fd->binding &&

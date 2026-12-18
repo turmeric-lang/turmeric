@@ -1,8 +1,7 @@
-;; expect: leak
+;; expect: clean
+;; warns: none
 ;; A global sum that boxes a struct of containers: the `set!` frees the
-;; containers of the old value and not the box around the struct.  A missing
-;; free, not a value that may still be in use -- and no warning yet either
-;; (owned-signatures-spike-plan, "What is next").
+;; containers of the old value and the box around the struct.
 (defstruct Pos [x : int y : int])
 (defstruct Game [items : (Vec int) at : Pos score : int])
 (def ^mut cur : (Option Game) (None))

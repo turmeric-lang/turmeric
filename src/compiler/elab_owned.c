@@ -11452,6 +11452,12 @@ static bool ov_struct_depth1_containers(const AdtDef *sd);
 /* Set while a local's free is built: a struct of containers' Option/Result
  * pointer box is the base compiler's to free (ov_csum_local_cstruct). */
 static bool g_ov_csum_free_local = false;
+/* owned-signatures-spike-plan: set while that pass builds the free of a
+ * value a `set!` REPLACES.  The base compiler frees an Option's or a
+ * Result's pointer box for the value a local holds when its scope ends; the
+ * one a `set!` lets go of before that is nobody's, so its free takes the
+ * box too. */
+static bool g_osig_box_release = false;
 
 /* P5: the conditional hand-off.  The let's value -- through its `do`s and
  * both arms of each `if` -- has leaves that hand the container local `v` to
@@ -25673,7 +25679,8 @@ static Form *ov_csum_free_named(Elab *e, const Type *t, const char *old, int64_t
                     sub[nsub++] = form_list(a, sp, let_i, 3);
                 }
                 if (ov_csum_field_boxed(t, def, &fty) &&
-                    !(g_ov_csum_free_local && adt_field_is_ros_pointer_box(def, &fty))) {
+                    !(g_ov_csum_free_local && !g_osig_box_release &&
+                      adt_field_is_ros_pointer_box(def, &fty))) {
                     Form *ref_i[2] = { form_sym(a, sp, intern_cstr(e->st, "&")),
                                        form_sym(a, sp, intern_cstr(e->st, old)) };
                     Form *w_i[4] = { form_sym(a, sp, intern_cstr(e->st, "tur-owned-sum-field-word")),
@@ -33632,6 +33639,18 @@ Expr *osig_build_drop_fields(Elab *e, Binding *v, uint32_t mask, Span span) {
     }
     g_ov_open_elab = so;
     g_opt_owned_containers = sflag;
+    return r;
+}
+
+/* The free of the value `v` holds as a `set!` replaces it: what a local's
+ * free at the end of its scope frees, and the pointer box an Option or a
+ * Result keeps a struct of containers in -- which the base compiler frees
+ * for the value a local ends its scope with, and for no other. */
+Expr *osig_build_drop_replaced(Elab *e, Binding *v, uint32_t mask, Span span) {
+    bool sb = g_osig_box_release;
+    g_osig_box_release = true;
+    Expr *r = osig_build_drop_fields(e, v, mask, span);
+    g_osig_box_release = sb;
     return r;
 }
 

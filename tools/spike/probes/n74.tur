@@ -1,0 +1,22 @@
+;; expect: leak
+;; An early `return` written before the first `set!` of the local frees the
+;; containers and not the box; the later exits free both.
+(defstruct Pos [x : int y : int])
+(defstruct Game [items : (Vec int) at : Pos score : int])
+(defn mk [n : int] : (Option Game) (if (> n 0) (Some (Game (vec-of n n) (Pos 0 0) n)) None))
+(defn len [c : (Option Game)] : int (match c (Some g) (vec-len (. g items)) (None) -1))
+(defn eat [^own g : Game] : int (+ (vec-len (. g items)) (. g score)))
+(defn run [n : int] : int
+  (let [^mut cur (mk n)
+        ^mut i 0]
+    (if (> n 7) (return -5) 0)
+    (while (< i n)
+      (do (set! cur (mk (+ i 1)))
+          (if (> i 2) (return (len cur)) 0)
+          (set! i (+ i 1))))
+    (len cur)))
+(defn main [] : int
+  (println (run 1))
+  (println (run 6))
+  (println (run 9))
+  0)
