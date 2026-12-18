@@ -1,0 +1,13 @@
+;; expect: clean
+;; a function that owns a struct holding a lambda frees it; one that hands
+;; the struct back does not
+(defstruct Act [f : (fn [int] int) n : int])
+(defn eat [^own a : Act] : int ((.f a) (.n a)))
+(defn same [a : Act] : Act a)
+(defn main [] : int
+  (let [k (vec-len (vec-of 1 2 3))
+        a (Act (fn [x : int] : int (+ x k)) 2)
+        b (same (Act (fn [x : int] : int (* x k)) 4))]
+    (println (eat a))
+    (println ((.f b) 1))
+    0))

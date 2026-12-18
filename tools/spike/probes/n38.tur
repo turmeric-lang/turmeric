@@ -1,0 +1,14 @@
+;; expect: clean
+;; a struct that holds a lambda: made, its lambda called, lent to a function
+;; and freed with its scope -- from a constructor and from a function
+(defstruct Act [f : (fn [int] int) n : int])
+(defn mk [k : int] : Act (Act (fn [x : int] : int (+ x k)) k))
+(defn use [a : Act] : int ((.f a) (.n a)))
+(defn main [] : int
+  (let [k (vec-len (vec-of 1 2 3))
+        a (Act (fn [x : int] : int (* x k)) 2)
+        b (mk k)]
+    (println ((.f a) 5))
+    (println (use a))
+    (println (use b))
+    0))

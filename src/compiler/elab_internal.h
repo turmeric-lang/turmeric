@@ -2642,6 +2642,7 @@ Expr *elab_body_under_scope_drops(Elab *e, Expr *body, Span span);
 /* owned-signatures-spike-plan (elab_ownsig.c): the summary pass, and the
  * type-directed frees it borrows from elab_owned.c. */
 void elab_ownsig_program(Elab *e, Expr **items, uint32_t n_items);
+void elab_ownsig_finish(Elab *e);
 bool osig_type_droppable(Elab *e, const Type *t);
 bool osig_type_owns(Elab *e, const Type *t);
 bool osig_type_unboxed_sum(Elab *e, const Type *t);
@@ -2653,6 +2654,7 @@ bool osig_type_boxed_sum(Elab *e, const Type *t);
 Expr *osig_drop_defer(Elab *e, Expr *call, Span span);
 bool osig_patch_elem_op(Elab *e, Expr *x);
 void osig_retarget(Expr *x, const Binding *from, Binding *to);
+void osig_closure_drop_setup(Elab *e);
 bool owned_vec_type(const Type *t);
 bool owned_container_type(const Type *t);
 int64_t elab_owned_value_desc(const Type *t);

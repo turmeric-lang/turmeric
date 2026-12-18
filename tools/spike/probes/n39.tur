@@ -1,0 +1,15 @@
+;; expect: clean
+;; a struct that holds a lambda, on a path that returns early and on one
+;; that does not; a struct whose lambda is a named function
+(defstruct Act [f : (fn [int] int) n : int])
+(defn one [x : int] : int (+ x 1))
+(defn run [c : bool k : int] : int
+  (let [a (Act (fn [x : int] : int (+ x k)) 2)
+        b (Act one 3)]
+    (if c (return ((.f a) 1)) 0)
+    (+ ((.f a) 2) ((.f b) 3))))
+(defn main [] : int
+  (let [k (vec-len (vec-of 1 2 3))]
+    (println (run true k))
+    (println (run false k))
+    0))

@@ -171,6 +171,15 @@ Rules added after the first measurement:
   - *a function value its callee hands straight back* is the call's value
     and goes where the call's value goes: stored, it is a lambda stored,
     and what it captured must outlive the scope.
+- **A struct that holds a lambda frees it.** A by-value struct's lambda
+  fields are freed with the struct, field by field, like its container
+  fields: at the end of its scope, on an early return, in the function that
+  owns it as a parameter, and not for a field that was moved out. The free
+  is the one every lambda's goes through (`tur_closure_drop`, which does
+  nothing for a named function). The base compiler frees the lambda fields
+  of some struct locals itself, at the end of their scope; it decides which
+  after this pass has run, so the pass takes the structs it frees back out
+  of that decision (`elab_ownsig_finish`).
 - The base compiler's own "free this fresh box after its reader" mark comes
   off any value this pass takes over (two owners otherwise).
 
@@ -183,7 +192,7 @@ bash tools/spike/owned-score.sh --enable=owned-containers    # the existing work
 bash tools/spike/owned-score.sh --enable=owned-sig           # this work
 SCORE_OUT=/tmp/out bash tools/spike/owned-score.sh --enable=owned-sig   # keep per-fixture output
 SCORE_FILTER='/owned-match-take$' bash tools/spike/owned-score.sh --enable=owned-sig
-bash tools/spike/owned-probes.sh                             # 69 programs, each clean, leaking or refused as its first line says
+bash tools/spike/owned-probes.sh                             # 75 programs, each clean, leaking or refused as its first line says
 bash tools/spike/owned-suite.sh --enable=owned-sig           # the whole suite, flag forced on
 TUR_OSIG_TRACE=1 ./build/tur emit-c --enable=owned-sig FILE.tur >/dev/null   # summaries, unfreed reasons
 TUR_OSIG_TRACE=2 ...                                         # the same, library functions included
@@ -203,7 +212,7 @@ emitted C that does not compile.
 | `--enable=owned-sig`, first measurement | 105 | 89 | 110 | 0 | 0 |
 | `--enable=owned-sig`, now | 152 | 47 | 105 | 0 | 0 |
 
-`elab_ownsig.c` is 2,936 lines (2,083 at the first measurement).
+`elab_ownsig.c` is 2,999 lines (2,083 at the first measurement).
 The default suite (`bash tests/run.sh`, flag off) was run on the tree of the
 last row below and passed, 5135 of 5135.
 
@@ -232,6 +241,7 @@ Score as rules were added (all on the same 304 programs):
 | a lambda that captures has one owner; containers of lambdas are freed | 2,773 | 147 | 52 | 105 | 0 | 0 |
 | the pass says when a let-bound lambda's scope frees it; holes 16 and 17 | 2,842 | 147 | 52 | 105 | 0 | 0 |
 | a lambda bound to a name borrows what it captures | 2,936 | 152 | 47 | 105 | 0 | 0 |
+| a struct that holds a lambda frees it; hole 18 | 2,999 | 154 | 46 | 104 | 0 | 0 |
 
 The count does not only go up: closing a hole turns CLEAN or LEAK programs
 into refusals (rows 4, 5 and 9). The two UNSOUND left before row 9 were not
@@ -257,9 +267,12 @@ enable `owned-containers` themselves are left out, which leaves 4,831.
 | 6 (a lambda that captures has one owner) | 4,567 | 251 | 2 | 0 | 9 |
 | 7 (the pass says when a lambda's scope frees it; holes 16, 17) | 4,567 | 253 | 2 | 0 | 9 |
 | 8 (a lambda bound to a name borrows what it captures) | 4,570 | 250 | 2 | 0 | 9 |
+| 9 (a struct that holds a lambda frees it; hole 18) | 4,572 | 246 | 2 | 0 | 11 |
 
 (SNAPSHOT: the program is right and only its `expected.c` differs. Run 5 has
-one more fixture, added with it.)
+one more fixture, added with it. Run 9's own summary says 4,569: the suite's
+log had three `PASS` lines run into another line, which the counter misses;
+they are counted here.)
 
 Run 1's eleven wrong answers were real: use-after-frees and double frees in
 programs the pass had accepted. They had two causes, both closed (see "Holes
@@ -534,6 +547,22 @@ one by the whole-suite run:
     whole-suite run caught it first. This is the "two escape judgements
     must agree" limit below turning out to be real the first time it was
     leaned on.
+18. The same limit again, in the change that frees a struct's lambda fields.
+    The base compiler also frees the lambda fields of some struct locals,
+    and it picks the owner by its own rule: for `(let [g h] ...)` or
+    `(let [p (idd o)] ...)` it frees through the alias, where this pass
+    frees through the original. Both freed: a double free in three fixtures
+    (`fnfield-struct-binder-owns-only-fresh`,
+    `fnfield-struct-binder-takes-closure`,
+    `fnfield-struct-lent-by-value-freed`). Never committed: whole-suite run
+    9's first cut caught it. The pass now takes every struct local it gives
+    a role to out of the base compiler's decision, not only the ones it
+    writes a free for. The same cut also pushed one effect-using function
+    out of the effect backend (a free written after a temporary struct is a
+    form that backend does not lower), a build failure in
+    `fnfield-of-temp-struct-released`; in a function that may perform, a
+    struct whose only owned parts are lambdas is now left to the base
+    compiler unless this pass moves it.
 
 The scorer had a hole of its own: a leak report ends the process before its
 buffered output is written, so LEAK programs' answers were not being
@@ -601,9 +630,12 @@ Behaviour:
 - Only one level of struct field can move out.
 - Function values have one convention, and function types cannot state
   another.
-- A struct or a sum that holds a lambda is tracked but never freed by this
-  pass (the base compiler frees some when they never leave their scope). A
-  vector or a mutable map of lambdas is freed.
+- A sum that holds a lambda (`(Option (fn ...))`, `(Result (fn ...) int)`)
+  is tracked but never freed by this pass (the base compiler frees some
+  when they never leave their scope); so is a `^heap` struct that holds
+  one, and a struct that is an element of a container (the container frees
+  the element's box, not the lambda in it). A by-value struct local or
+  parameter, a vector and a mutable map of lambdas are freed.
 - A lambda only lends what it captures when a `let` binds the lambda
   itself to a name. One that reaches its name through a branch, a call or
   a struct pins what it captures (never freed), as does any lambda that

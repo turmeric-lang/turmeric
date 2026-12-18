@@ -33344,6 +33344,8 @@ static int osig_field_kind(const AdtDef *sd, uint32_t fi, int depth) {
     if (ov_struct_field_container(sd, fi, &k) && k != OC_NONE) return 3;
     const Type *ft = sd->ctors[0]->fields[fi].full_type;
     if (!ft || !sd->ctors[0]->fields[fi].name || depth > 6) return 0;
+    /* (a function value: a lambda's captured data, freed through its header) */
+    if (ft->kind == TY_FN && !ft->as.fn.cfnptr) return 5;
     const AdtDef *nd = ov_byval_struct(ft);
     if (nd && nd != sd) {
         for (uint32_t fj = 0; fj < nd->ctors[0]->n_fields; fj++)
@@ -33441,6 +33443,21 @@ uint32_t osig_struct_owned_fields(Elab *e, const Type *t) {
     return m;
 }
 
+/* Make the emitted program's own closure free (`tur_closure_drop`, in every
+ * program's preamble) callable by name.  The declaration is elaborated for
+ * its binding only: no prototype is emitted, the definition comes first. */
+void osig_closure_drop_setup(Elab *e) {
+    Arena *a = e->arena;
+    Span sp = {0};
+    const Symbol *nm = intern_cstr(e->st, "tur_closure_drop");
+    if (scope_lookup(e->scope, nm)) return;
+    Form *ps[2] = { form_sym(a, sp, intern_cstr(e->st, "h")),
+                    form_keyword(a, sp, intern_cstr(e->st, "ptr")) };
+    Form *ex[4] = { form_sym(a, sp, intern_cstr(e->st, "extern-c")), form_sym(a, sp, nm),
+                    form_vec(a, sp, ps, 2), form_keyword(a, sp, intern_cstr(e->st, "void")) };
+    (void)elab_form(e, form_list(a, sp, ex, 4));
+}
+
 /* The free of the node of the boxed sum `v` alone: what it held was taken
  * out.  Elaborated by name. */
 Expr *osig_build_node_release(Elab *e, Binding *v, Span span) {
@@ -33489,7 +33506,22 @@ Expr *osig_build_drop_fields(Elab *e, Binding *v, uint32_t mask, Span span) {
                 c = ov_csum_field_drop_call(e, v, sd, fi, &cst, span);
             else if (ov_struct_field_container(sd, fi, &fk) && fk != OC_NONE)
                 c = ov_field_drop_call(e, v, sd, fi, fk, span);
-            else if (osig_field_kind(sd, fi, 0) == 4) {
+            else if (osig_field_kind(sd, fi, 0) == 5) {
+                /* a function value: `(tur_closure_drop (:: (. v f) ptr))` --
+                 * the C function every lambda's free goes through, which
+                 * does nothing for a named function's constant box */
+                Arena *a = e->arena;
+                const CtorField *f = &sd->ctors[0]->fields[fi];
+                Form *asc[3] = { form_sym(a, span, intern_cstr(e->st, "::")),
+                                 ov_cform(e, v, f->name, span),
+                                 form_sym(a, span, intern_cstr(e->st, "ptr")) };
+                Form *cl[2] = { form_sym(a, span, intern_cstr(e->st, "tur_closure_drop")),
+                                form_list(a, span, asc, 3) };
+                bool sb = g_ov_building_drop;
+                g_ov_building_drop = true;
+                c = elab_form(e, form_list(a, span, cl, 2));
+                g_ov_building_drop = sb;
+            } else if (osig_field_kind(sd, fi, 0) == 4) {
                 /* a struct in the struct, a sum with a free of its own: read
                  * into a local of the field's type, which is freed as one */
                 const CtorField *f = &sd->ctors[0]->fields[fi];

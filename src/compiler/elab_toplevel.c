@@ -4305,6 +4305,8 @@ Expr *elaborate_program_session(Arena *arena, SymbolTable *st,
      * now, so decide closure-field ownership again for the lets and functions
      * that read a forward reference.  Only flags the emitters read change. */
     elab_fnfield_resolve_pending(&e);
+    /* owned-signatures-spike-plan: ...except for the struct locals that pass frees. */
+    if (g_opt_owned_sig && !g_interpret_mode) elab_ownsig_finish(&e);
 
     /* used-attr-whole-program: force-load any ^used-bearing modules that the
      * entry reaches only via a raw mangled C symbol (no `(import)`), so their

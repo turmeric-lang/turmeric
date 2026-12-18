@@ -1,0 +1,12 @@
+;; expect: clean
+;; the lambda field of a struct is moved into a vector, which frees it; the
+;; struct's scope does not free it a second time
+(defstruct Act [f : (fn [int] int) n : int])
+(defn main [] : int
+  (let [k   (vec-len (vec-of 1 2 3))
+        out (:: (vec-new) (Vec (fn [int] int)))
+        a   (Act (fn [x : int] : int (+ x k)) 2)]
+    (println ((.f a) 1))
+    (vec-push! out (.f a))
+    (println ((vec-get out 0) 2))
+    0))

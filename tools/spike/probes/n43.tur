@@ -1,0 +1,17 @@
+;; expect: clean
+;; a struct built from a function-typed parameter owns it; a struct local
+;; assigned a new struct frees the lambda of the old one
+(defstruct Act [f : (fn [int] int) n : int])
+(defn one [x : int] : int (+ x 1))
+(defn mk [f : (fn [int] int) n : int] : Act (Act f n))
+(defn main [] : int
+  (let [k      (vec-len (vec-of 1 2 3))
+        a      (mk (fn [x : int] : int (+ x k)) 2)
+        b      (mk one 3)
+        ^mut c (Act (fn [x : int] : int (* x k)) 4)]
+    (println ((.f a) (.n a)))
+    (println ((.f b) (.n b)))
+    (println ((.f c) (.n c)))
+    (set! c (Act (fn [x : int] : int (- x k)) 5))
+    (println ((.f c) (.n c)))
+    0))

@@ -403,6 +403,7 @@ static void refuse(Os *os, Span sp, const char *why, const Binding *b, const Typ
 }
 
 static void why_unfreed(Os *os, const char *why, const Binding *b, Span sp);
+static void taken_add(Binding *b);
 static bool user_fn(const Os *os);
 /* ---- IR builders ------------------------------------------------------ */
 
@@ -434,10 +435,33 @@ static Expr *mk_do(Elab *e, Expr **items, uint32_t n, Type t, Span sp) {
     return d;
 }
 /* The free of `b`, or NULL when its type has none this spike can build. */
+/* A struct whose only owned parts are lambdas, in a function that may
+ * perform an effect: a free written after it (or a hidden local for a
+ * temporary of it) takes the function out of the forms the effect backend
+ * lowers.  It is left to the base compiler, which frees the lambdas of such
+ * a struct itself when it never leaves its scope -- unless this pass moves
+ * it, when its new owner frees it (taken_add at the move). */
+static bool lambda_struct_in_effect_fn(Os *os, const Type *t) {
+    if (!(os->performs || (os->cur && os->cur->performs))) return false;
+    if (t->kind != TY_ADT || !t->as.adt_.def) return false;
+    uint32_t owned = osig_struct_owned_fields(os->e, t);
+    const AdtDef *d = t->as.adt_.def;
+    if (!owned || d->n_ctors != 1 || !d->ctors[0]) return false;
+    for (uint32_t fi = 0; fi < d->ctors[0]->n_fields && fi < 31; fi++) {
+        if (!(owned & (1u << fi))) continue;
+        const Type *ft = d->ctors[0]->fields[fi].full_type;
+        if (!ft || ft->kind != TY_FN) return false;
+    }
+    return true;
+}
 static bool cap_pinned(const Os *os, const Binding *b);
 static bool cap_any(const Os *os, const Binding *b);
 static Expr *mk_drop(Os *os, Binding *b, Span sp) {
     Elab *e = os->e;
+    if (lambda_struct_in_effect_fn(os, &b->type)) {
+        why_unfreed(os, "struct-left-to-base", b, sp);
+        return NULL;
+    }
     if (b->osig_captured || cap_pinned(os, b)) { os->n_leak_capture++; return NULL; }
     if (b->osig_shell) {
         Binding *tn = mk_local(e, "d", b->type, sp);
@@ -844,6 +868,7 @@ static OVal finish(Os *os, Expr **slot, OVal v, SCtx ctx) {
             refuse(os, sp, "a value a closure or an untyped call may still hold is moved", r, ty);
         r->osig_moved = MV_YES;
         if (!os->dry && fn_bind(r)) r->osig_fn_fate = 2;
+        if (!os->dry && !fn_bind(r)) taken_add(r);
         if (ctx == SX_RET) ret_note(os, R_OWNED, 0);
         return OV_OWNED;
     }
@@ -852,6 +877,7 @@ static OVal finish(Os *os, Expr **slot, OVal v, SCtx ctx) {
         /* one field of a struct owner: it moves, the rest stays (views of
          * it go stale by the mask: view_check) */
         r->osig_fmoved |= 1u << (v.field - 1);
+        if (!os->dry) taken_add(r);
         if (ctx == SX_RET) ret_note(os, R_OWNED, 0);
         return OV_OWNED;
     }
@@ -919,7 +945,7 @@ static OTemp temp_open(Os *os, Expr **slot) {
     OTemp t = { NULL, NULL, os->n_live };
     /* (a function value is not hoisted: the base compiler frees a lambda
      * it can see never leaves its expression) */
-    if (os->dry || (*slot)->type.kind == TY_FN) {
+    if (os->dry || (*slot)->type.kind == TY_FN || lambda_struct_in_effect_fn(os, &(*slot)->type)) {
         t.b = &g_dry_owner;
         g_dry_owner.osig_role = ROLE_OWNER;
         g_dry_owner.osig_moved = MV_NO;
@@ -1660,6 +1686,34 @@ static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
     return r;
 }
 
+/* The struct locals this pass frees.  The base compiler decides after this
+ * pass which struct locals free their own lambda fields at the end of their
+ * scope (elab_fnfield_resolve_pending); elab_ownsig_finish takes these back
+ * out of that. */
+static Binding **g_taken;
+static uint32_t g_n_taken, g_cap_taken;
+static void taken_add(Binding *b) {
+    if (g_n_taken == g_cap_taken) {
+        g_cap_taken = g_cap_taken ? g_cap_taken * 2 : 64;
+        g_taken = (Binding **)realloc(g_taken, g_cap_taken * sizeof *g_taken);
+    }
+    g_taken[g_n_taken++] = b;
+}
+void elab_ownsig_finish(Elab *e) {
+    (void)e;
+    for (uint32_t i = 0; i < g_n_taken; i++) {
+        Binding *b = g_taken[i];
+        b->drops_fn_fields = false;
+        b->drops_fn_fields_reaped = false;
+        b->drops_fn_field_part = false;
+        b->drops_fn_field_part_reaped = false;
+        b->fnfield_part_mask = 0;
+    }
+    free(g_taken);
+    g_taken = NULL;
+    g_n_taken = g_cap_taken = 0;
+}
+
 /* A binding introduced inside the walk: its role, from the value it holds. */
 static void bind_role(Os *os, Binding *b, OVal v) {
     b->osig_moved = MV_NO;
@@ -1673,6 +1727,12 @@ static void bind_role(Os *os, Binding *b, OVal v) {
     b->osig_lent = false;
     b->osig_volatile = false;
     if (!tracked(os, &b->type) && !fn_bind(b)) { b->osig_role = ROLE_NONE; return; }
+    /* (a struct of a type this pass frees: its owner frees its lambda
+     * fields, whichever name the base compiler would have picked -- for
+     * `(let [g h] ...)` it picks `g`, this pass keeps `h`) */
+    if (!os->dry && b->type.kind != TY_FN && osig_type_droppable(os->e, &b->type) &&
+        !lambda_struct_in_effect_fn(os, &b->type))
+        taken_add(b);
     if (v.k == OM_BOT) { b->osig_role = ROLE_BOT; b->osig_deep = v.nul; return; }
     if (v.k == OM_OWNED && !borrowy(&b->type)) {
         b->osig_role = ROLE_OWNER;
@@ -1743,12 +1803,14 @@ static OVal scope_value(Os *os, uint32_t from, OVal bv, Span sp, const Type *ty)
     if (bv.whole && st_get(bv.root) == 0 && !bv.root->osig_captured) {
         bv.root->osig_moved = MV_YES;
         if (!os->dry && fn_bind(bv.root)) bv.root->osig_fn_fate = 2;
+        if (!os->dry && !fn_bind(bv.root)) taken_add(bv.root);
         return OV_OWNED;
     }
     if (bv.field && bv.field <= 31 && !bv.temp && !bv.root->osig_captured &&
         bv.root->osig_moved == MV_NO && !(bv.root->osig_fmoved & (1u << (bv.field - 1)))) {
         /* one field of a struct that ends here: it moves out as the value */
         bv.root->osig_fmoved |= 1u << (bv.field - 1);
+        if (!os->dry) taken_add(bv.root);
         return OV_OWNED;
     }
     refuse(os, sp, "the value of a scope views a local that ends with it", bv.root, ty);
@@ -2829,6 +2891,7 @@ static bool opq_visit(const Expr *x, void *ud) {
 }
 
 void elab_ownsig_program(Elab *e, Expr **items, uint32_t n_items) {
+    osig_closure_drop_setup(e);
     experiment_warn_if_used("owned-sig");
     g_trace = getenv("TUR_OSIG_TRACE") != NULL;
     g_n_fns = 0;
