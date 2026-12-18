@@ -1,0 +1,19 @@
+;; expect: clean
+;; warns: none
+;; A generic caller of a generic copier, instantiated only with int: the
+;; caller's own type variable is plain, so the callee's is too.
+(defn copy-first [A] [v : (Vec A) w : (Vec A)] : nil
+  (vec-push! w (vec-get v 0)))
+(defn copy-all [A] [v : (Vec A) w : (Vec A)] : nil
+  (copy-first v w))
+(defn main [] : int
+  (let [a (vec-of 1 2)
+        b (vec-of 3)]
+    (copy-all a b)
+    (println (vec-len b))
+    (println (vec-get b 1)))
+  (let [a (vec-of 7.1 2.5)
+        b (vec-of 3.25)]
+    (copy-all a b)
+    (println (vec-get b 1)))
+  0)

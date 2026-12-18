@@ -81,6 +81,10 @@ typedef struct OsFn {
     bool     is_closure;
     bool     opaque;      /* a body the walk could not type: nothing is assumed */
     bool     addr_taken;
+    bool     tv_plain;    /* a generic function checked as if each type variable were a
+                           * plain value (owning nothing): every call must bind them so
+                           * (tv_call_plain), or it is opaque -- one body serves every
+                           * instantiation */
     bool     is_method;   /* a typeclass instance method: reached through a dictionary */
     const TypeClass *tc;  /* ... of this class */
     uint32_t midx;        /* ... in this method slot */
@@ -361,8 +365,10 @@ static bool tracked(Os *os, const Type *t) {
     if (t->kind == TY_FN) return !t->as.fn.cfnptr;
     /* (a borrow of a tracked value is a view of it) */
     if (borrowy(t)) return t->as.ref_borrow.target_full && tracked(os, t->as.ref_borrow.target_full);
-    /* (a generic type that mentions a type parameter may own anything) */
-    if (t->kind == TY_TYVAR || (t->kind == TY_APP && !elab_type_is_ground(t))) return true;
+    /* (a generic type that mentions a type parameter may own anything --
+     * unless the function is checked with its type variables plain) */
+    if (t->kind == TY_TYVAR) return !(os->cur && os->cur->tv_plain);
+    if (t->kind == TY_APP && !elab_type_is_ground(t)) return true;
     /* (the bare type of a generic sum -- what its own constructors are typed
      * as inside the library -- may hold anything) */
     if (t->kind == TY_ADT && t->as.adt_.def) {
@@ -480,6 +486,27 @@ static void restore(Os *os, const uint32_t *s, uint32_t n) {
 /* ---- diagnostics ------------------------------------------------------ */
 
 static bool user_fn(const Os *os);
+/* Is the function being walked a generic function of the program that may
+ * be checked with its type variables plain?  Not a lambda or a method (their
+ * callers are not all seen), not one used as a value, and not once the
+ * rounds are over. */
+static bool fn_generic(const FnDef *fd) {
+    if (!fd) return false;
+    if (!elab_type_is_ground(&fd->return_type)) return true;
+    for (uint32_t i = 0; i < fd->n_params; i++)
+        if (fd->params[i] && !elab_type_is_ground(&fd->params[i]->type)) return true;
+    return false;
+}
+/* (Not a constrained generic: its dictionary-passing clones share its body
+ * and are emitted from it under other names, which the rewrite does not
+ * follow -- class-var-applied-result-in-constrained-generic,
+ * subword-payload-box-read-at-wrong-offset.) */
+static bool tv_can_plain(const Os *os) {
+    const OsFn *f = os->cur;
+    return f && !f->tv_plain && !f->is_closure && !f->is_method && !f->addr_taken && !g_final &&
+           user_fn(os) && fn_generic(f->fd) && f->fd->constraints.n_constraints == 0 &&
+           f->fd->n_dict_clone == 0;
+}
 static void refuse(Os *os, Span sp, const char *why, const Binding *b, const Type *t) {
     os->refusals++;
     /* A refusal over a value of a type parameter, or inside the library, says
@@ -490,6 +517,17 @@ static void refuse(Os *os, Span sp, const char *why, const Binding *b, const Typ
                 b ? type_name(b->type) : t ? type_name(*t) : "", os->cur ? fn_name(os->cur->fd->binding) : "(top)",
                 (unsigned)sp.line);
     bool lib = os->cur && !user_fn(os);
+    /* A refusal over a value of a type parameter in a generic function of
+     * the program: check it again as if its type variables were plain
+     * values (tv_plain).  Its calls then say whether that holds. */
+    if (os->cur && !os->cur->opaque && t && t->kind == TY_TYVAR && tv_can_plain(os)) {
+        if (g_trace)
+            fprintf(stderr, "osig: tv-plain %s: %s (line %u)\n", fn_name(os->cur->fd->binding), why,
+                    (unsigned)sp.line);
+        os->cur->tv_plain = true;
+        g_changed = true;
+        return;
+    }
     if (os->cur && !os->cur->opaque && (lib || (t && t->kind == TY_TYVAR))) {
         if (g_trace)
             fprintf(stderr, "osig: opaque-because %s: %s%s%s (line %u)\n", fn_name(os->cur->fd->binding), why,
@@ -1701,6 +1739,8 @@ static OVal walk_var(Os *os, Expr **slot, SCtx ctx) {
         /* a named function used as a value */
         OsFn *f = fn_register(b->source_fn_def, false);
         if (f && !f->addr_taken) { f->addr_taken = true; g_changed = true; }
+        /* (its instantiations are no longer all seen) */
+        if (f && f->tv_plain && !f->opaque) { f->opaque = true; g_changed = true; }
         /* (it captures nothing: there is nothing to free, and any number
          * of places may hold it) */
         if (!tracked(os, &x->type)) return OV_NONE;
@@ -1875,6 +1915,61 @@ static bool dict_join(Os *os, const Expr *c, uint8_t *ret, uint32_t *ret_params,
 static bool g_cs_null;   /* callee_summary: the callee's value can be a null */
 static uint32_t g_cs_given;   /* ... and these arguments it may keep (they are given up) */
 static uint32_t g_cs_field;   /* ... and is exactly this part of the parameter it views */
+/* Does the concrete type `at` give each type variable of `pt` a plain type
+ * (a bare machine word: `tv_word_kind`)?  A type variable of the caller's own
+ * counts when the caller is, or can be, checked with plain type variables
+ * too.  A shape that cannot be matched answers no. */
+/* A type a type variable may stand for and still be plain: a bare machine
+ * word.  Not `!tracked`: a string or a struct owns nothing as a local, but a
+ * container's drop frees its string elements, so a generic body that copies
+ * an element between containers would give the string two owners. */
+static bool tv_word_kind(TypeKind k) {
+    switch (k) {
+        case TY_NIL: case TY_BOOL: case TY_INT: case TY_FLOAT:
+        case TY_INT8: case TY_INT16: case TY_INT32: case TY_INT64:
+        case TY_UINT8: case TY_UINT16: case TY_UINT32: case TY_UINT64:
+        case TY_FLOAT32: case TY_FLOAT64:
+            return true;
+        default:
+            return false;
+    }
+}
+static bool tv_bind_plain(Os *os, const Type *pt, const Type *at, int depth) {
+    if (!pt || elab_type_is_ground(pt)) return true;
+    if (!at || depth > 16) return false;
+    while (at->kind == TY_TYVAR || pt->kind == TY_TYVAR) {
+        if (pt->kind != TY_TYVAR) return false;
+        if (at->kind == TY_TYVAR) {
+            if (os->cur && os->cur->tv_plain) return true;
+            if (tv_can_plain(os)) {
+                os->cur->tv_plain = true;
+                g_changed = true;
+                return true;
+            }
+            return false;
+        }
+        return tv_word_kind(at->kind);
+    }
+    if (pt->kind == TY_APP && at->kind == TY_APP)
+        return tv_bind_plain(os, pt->as.app.fn, at->as.app.fn, depth + 1) &&
+               tv_bind_plain(os, pt->as.app.arg, at->as.app.arg, depth + 1);
+    return false;
+}
+static bool tv_call_plain(Os *os, const Expr *c, const FnDef *fd) {
+    if (!fd || c->as.call_.n_args != fd->n_params || fd->is_variadic) return false;
+    for (uint32_t i = 0; i < fd->n_params; i++) {
+        const Expr *a = c->as.call_.args[i];
+        if (!fd->params[i] || !a) return false;
+        if (elab_type_is_ground(&fd->params[i]->type)) continue;
+        /* (every layer of a cast on the way in: a plain word outside may
+         * carry a value that owns something inside) */
+        for (const Expr *x = a;; x = x->as.ascribe_.inner) {
+            if (!tv_bind_plain(os, &fd->params[i]->type, &x->type, 0)) return false;
+            if (x->kind != EX_ASCRIBE || !x->as.ascribe_.inner) break;
+        }
+    }
+    return tv_bind_plain(os, &fd->return_type, &c->type, 0);
+}
 static bool callee_summary(Os *os, const Expr *c, uint32_t *consumed, uint8_t *ret,
                            uint32_t *ret_params, bool *opaque) {
     const Binding *fb = c->as.call_.fn_binding;
@@ -1903,6 +1998,17 @@ static bool callee_summary(Os *os, const Expr *c, uint32_t *consumed, uint8_t *r
     if (fn_has_body(fb)) {
         OsFn *f = fn_register(fb->source_fn_def, false);
         if (!f) return true;
+        /* (a generic function checked with plain type variables, called
+         * with one bound to a type that may own something -- or one this
+         * cannot read off the call: its one body serves this call too, so
+         * it is checked for none) */
+        if (f->tv_plain && !f->opaque && !tv_call_plain(os, c, f->fd)) {
+            if (g_trace)
+                fprintf(stderr, "osig: opaque-because %s: a call binds a type variable to a type "
+                                "that may own something (line %u)\n", fn_name(fb), (unsigned)c->span.line);
+            f->opaque = true;
+            g_changed = true;
+        }
         /* (a value the rounds never saw produced -- behind a cast, or never
          * at all -- is nobody's) */
         if (f->opaque || (g_final && f->tr_ret && f->ret == R_BOT && !f->ret_null)) {
@@ -4051,6 +4157,9 @@ static bool opq_visit(const Expr *x, void *ud) {
              * a global's old value) */
             bool hazard = f && ((f->frees && (f->consumed & ~fb->own_param_mask)) || f->inval ||
                                 f->g_disc || f->g_sets);
+            /* (and a generic function checked with plain type variables:
+             * this call's instantiation is not checked) */
+            if (f && !f->opaque && f->tv_plain) hazard = true;
             if (f && !f->opaque && hazard) {
                 f->opaque = true;
                 g_changed = true;

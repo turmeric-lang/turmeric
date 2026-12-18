@@ -1,0 +1,13 @@
+;; expect: leak
+;; A = cstr: a generic function that owns its vector returns a heap string
+;; element of it.  It must not free the string it hands back (the strings leak).
+(load "stdlib/str-build.tur")
+(defn take-first [A] [^own v : (Vec A)] : A
+  (let [x (vec-get v 0)]
+    x))
+(defn main [] : int
+  (println (take-first (vec-of 7 8)))
+  (println (take-first (vec-of (int->str 1) (int->str 1))))
+  (let [s (take-first (vec-of (int->str 1) (int->str 1)))]
+    (println s))
+  0)

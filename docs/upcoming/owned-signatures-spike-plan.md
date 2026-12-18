@@ -1,6 +1,6 @@
 # Spike: container ownership from per-function summaries
 
-> **Status:** In progress, last measured 2026-12-18 (run 29). Behind
+> **Status:** In progress, last measured 2026-12-18 (run 30). Behind
 > `--enable=owned-sig` (prototype). Not yet a replacement for
 > `--enable=owned-containers`: see "What the numbers say" and "Known holes
 > and limits". Decided 2026-12-17: Turmeric may reject a program and ask for
@@ -513,6 +513,26 @@ Rules added after the first measurement:
   nobody to free it (run 27). Not for a spawn on its own thread, and not
   for a container a spawned lambda captures (which the lambda's data takes
   and frees, as before). Probes `n188` to `n193`.
+- **A type variable every call fills with a machine word is plain.** A
+  generic function (one whose signature has a type variable) that would be
+  refused over a value whose type is a bare type variable is checked again
+  with its type variables treated as owning nothing -- its containers of
+  `A` are still owned and freed -- provided every call to it binds each
+  type variable to `int`, `float`, `bool`, `nil` or a sized integer or
+  float (a caller's own type variable counts when that caller is plain
+  too). One call that binds a string, a struct, a container, a lambda or
+  anything else; a use of the function as a value; a call from code the
+  pass has not read; a lambda, method or function whose address is taken:
+  any of these makes the function unchecked, as before. A function with a
+  typeclass constraint is left out: its dictionary-passing copies share its
+  body and are emitted under other names, and the first run of this rule
+  broke the build of two such fixtures (see run 30). Not "a type
+  `tracked` says owns nothing": a string or a struct of ints owns nothing as
+  a local, but a vector's drop frees its string elements, so a copier of
+  `A`s between two vectors would have given the string two owners (the
+  first version of this rule did, under ASan: probe `n202`). Each
+  instantiation is emitted from the one rewritten body, so the body holds
+  only frees that are right for a word. Probes `n201` to `n206`.
 - The base compiler's own "free this fresh box after its reader" mark comes
   off any value this pass takes over (two owners otherwise).
 
@@ -525,7 +545,7 @@ bash tools/spike/owned-score.sh --enable=owned-containers    # the existing work
 bash tools/spike/owned-score.sh --enable=owned-sig           # this work
 SCORE_OUT=/tmp/out bash tools/spike/owned-score.sh --enable=owned-sig   # keep per-fixture output
 SCORE_FILTER='/owned-match-take$' bash tools/spike/owned-score.sh --enable=owned-sig
-bash tools/spike/owned-probes.sh                             # 232 programs, each clean, leaking or refused as its first line says (and warning or not, where a `;; warns:` line says)
+bash tools/spike/owned-probes.sh                             # 238 programs, each clean, leaking or refused as its first line says (and warning or not, where a `;; warns:` line says)
 bash tools/spike/owned-suite.sh --enable=owned-sig           # the whole suite, flag forced on
 bash tools/spike/owned-suite.sh --enable=owned-sig --asan    # the same, every fixture program built with ASan
 TUR_OSIG_TRACE=1 ./build/tur emit-c --enable=owned-sig FILE.tur >/dev/null   # summaries, unfreed reasons
@@ -598,6 +618,7 @@ Score as rules were added (all on the same 304 programs):
 | a let-bound lambda with two holders is never freed and says so (TUR-W0726); a plain function handed to a parameter the callee takes over travels in a box (hole 21) (run 27) | 4,171 | 174 | 27 | 103 | 0 | 0 |
 | what a spawn captures of a function-typed parameter may be kept, not taken over (run 28) | 4,205 | 174 | 27 | 103 | 0 | 0 |
 | a `^fat` parameter with two holders is never freed and says so (run 29) | 4,233 | 174 | 27 | 103 | 0 | 0 |
+| a type variable every call fills with a machine word is plain (run 30) | 4,337 | 175 | 26 | 103 | 0 | 0 |
 
 The count does not only go up: closing a hole turns CLEAN or LEAK programs
 into refusals (rows 4, 5 and 9). The two UNSOUND left before row 9 were not
@@ -644,6 +665,7 @@ enable `owned-containers` themselves are left out, which leaves 4,831.
 | 27 (a let-bound lambda with two holders is never freed, warned; hole 21; ASan) -- **one new wrong answer, a leak the fixture counts** | 4,681 | 134 | 8 | 0 | 11 |
 | 28 (what a spawn captures of a function-typed parameter may be kept; ASan) | 4,683 | 134 | 7 | 0 | 11 |
 | 29 (a `^fat` parameter with two holders is never freed, warned; ASan) | 4,686 | 131 | 7 | 0 | 11 |
+| 30 (a type variable every call fills with a machine word is plain; ASan) | 4,686 | 131 | 7 | 0 | 11 |
 
 (SNAPSHOT: the program is right and only its `expected.c` differs. Run 5 has
 one more fixture, added with it. Runs 9 to 11's own summaries say 4,569 or 4,568 (run 12's says 4,572, run 13's 4,569, runs 14 and 15's 4,572, run 16's 4,571, runs 17 and 18's 4,572, run 19's 4,619): the
@@ -701,8 +723,9 @@ a cursor to a function the pass could not check, which used to make every
 function on the way own it. All 19 were built and run with ASan in this
 run, with the expected output. Whether they leak was not measured (the
 suite does not look). One owned fixture, `owned-vec-generic-copy-scalars`,
-went from refused to accepted and leaks the vector it hands to an
-unchecked generic function. Its own summary says 4,661 (two `PASS` lines
+went from refused to accepted and leaked the vector it hands to an
+unchecked generic function (clean since run 30: its generic function is
+called only with `int` and is checked with a plain type variable). Its own summary says 4,661 (two `PASS` lines
 ran into others).
 
 Run 26 has run 25's lists of refused, WRONG and snapshot fixtures, fixture
@@ -755,6 +778,27 @@ refused. A parameter nothing there frees is no longer copied (it reads the
 same after the frees); the probes, the owned score and this whole run were
 redone after that change. Its own summary says 4,685 of 4,834 (one `PASS`
 line ran into another; run 28's 4,835 ran the same fixture names).
+
+Run 30 has run 29's lists of refused, WRONG, build, snapshot,
+ASan-reporting and timed-out fixtures, fixture for fixture, of 4,835 (no
+`PASS` line ran into another). The plain-type-variable rule moved no
+ordinary fixture; its gain is the owned fixture
+`owned-vec-generic-copy-scalars` (LEAK to CLEAN). The first run of the
+rule was not like that: two fixtures that built before failed to build
+(`class-var-applied-result-in-constrained-generic`,
+`subword-payload-box-read-at-wrong-offset`, an undeclared temporary in
+C). Both have a generic function with a typeclass constraint, whose
+dictionary-passing copies share its body and are emitted under other
+names. Such functions are now left out of the rule, and the probes, the
+owned score and this whole run were redone after that change. Attack
+programs written for the rule found one hole before it was committed: a
+string bound to the type variable was taken as plain, and a generic
+copier of elements between two `(Vec cstr)` freed one string twice under
+ASan (probe `n202`). The rule now takes only machine words. Writing the
+attacks also found a base-compiler build failure with no flag on: a
+generic function over `(Vec A)` passed as a function value is never
+instantiated
+([generic-over-type-app-as-fn-value-never-emitted](../reported/generic-over-type-app-as-fn-value-never-emitted.md)).
 
 Run 19's 47 fixtures that went from refused to passing were also built
 with ASan and run one by one, since the suite compares output only: no
@@ -902,7 +946,8 @@ reason, not by classifying all 99 programs.
 ### Why programs leak
 
 **The 31 that leaked at run 20 (2026-12-18).** (Four of the five in the last
-row have since been fixed: 27 leak now.) Each was checked
+row have since been fixed, and `owned-vec-generic-copy-scalars`, which
+started leaking silently at run 25, is clean since run 30: 26 leak now.) Each was checked
 with `tur --enable=owned-sig check` for a warning, and against the list of
 fixtures `--enable=owned-containers` leaks on:
 
@@ -1286,7 +1331,11 @@ Behaviour:
   is not freed when its thread ends. A type it stops at (one that holds a
   lambda, a `^heap` or recursive type, a by-value sum inside another sum)
   is tracked and never freed, as before. And a generic function's body
-  frees nothing whose type is a type variable.
+  frees nothing whose type is a type variable. A generic function that handles a
+  value of a bare type variable as an owner is checked only when every
+  call fills its type variables with machine words and it has no
+  typeclass constraint (run 30); otherwise it is unchecked and what it is
+  handed is given up.
 - A lambda with two holders is kept only when a `let` binds it or it is
   a `^fat` parameter (run 29). A plain function-typed parameter used after
   the function handed it on is still refused (probe `n200`): it arrives as

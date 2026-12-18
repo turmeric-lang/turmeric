@@ -1,0 +1,16 @@
+;; expect: leak
+;; A generic caller of a generic copier, instantiated with a vector.
+(defn copy-first [A] [v : (Vec A) w : (Vec A)] : nil
+  (vec-push! w (vec-get v 0)))
+(defn copy-all [A] [v : (Vec A) w : (Vec A)] : nil
+  (copy-first v w))
+(defn main [] : int
+  (let [a (vec-of 1 2)
+        b (vec-of 3)]
+    (copy-all a b)
+    (println (vec-len b)))
+  (let [a (vec-of (vec-of 1) (vec-of 2 2))
+        b (vec-of (vec-of 3 3 3))]
+    (copy-all a b)
+    (println (vec-len (vec-get b 1))))
+  0)

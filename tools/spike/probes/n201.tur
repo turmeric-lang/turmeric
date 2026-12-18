@@ -1,0 +1,14 @@
+;; expect: clean
+;; warns: none
+;; A plain type variable: a generic function called only with int and float
+;; is checked as if A owned nothing, and frees what it owns.
+(defn take-first [A] [^own v : (Vec A)] : A
+  (let [x (vec-get v 0)]
+    x))
+(defn sum2 [A] [v : (Vec A) w : (Vec A)] : int
+  (+ (vec-len v) (vec-len w)))
+(defn main [] : int
+  (println (take-first (vec-of 7 8)))
+  (println (take-first (vec-of 7.1 3.25)))
+  (println (sum2 (vec-of 1) (vec-of 2 3)))
+  0)

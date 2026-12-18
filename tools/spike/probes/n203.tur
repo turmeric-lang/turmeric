@@ -1,0 +1,17 @@
+;; expect: leak
+;; A = a closure in one call makes the generic copier unchecked for all.
+(defn copy-first [A] [v : (Vec A) w : (Vec A)] : nil
+  (vec-push! w (vec-get v 0)))
+(defn main [] : int
+  (let [a (vec-of 1 2)
+        b (vec-of 3)]
+    (copy-first a b)
+    (println (vec-len b)))
+  (let [k 10
+        a : (Vec (fn [int] int)) (vec-new)
+        b : (Vec (fn [int] int)) (vec-new)]
+    (vec-push! a (fn [x : int] : int (+ x k)))
+    (copy-first a b)
+    (println ((vec-get b 0) 1))
+    (println ((vec-get a 0) 2)))
+  0)

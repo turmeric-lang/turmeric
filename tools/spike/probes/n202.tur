@@ -1,0 +1,17 @@
+;; expect: leak
+;; A = cstr and A = a struct are NOT plain: a container frees its string
+;; elements, so copying one between two vectors would give it two owners.
+;; The copier stays unchecked (and the vectors leak) rather than free twice.
+(defstruct P [x : int y : int])
+(defn copy-first [A] [v : (Vec A) w : (Vec A)] : nil
+  (vec-push! w (vec-get v 0)))
+(defn main [] : int
+  (let [a (vec-of "x" "y")
+        b (vec-of "z")]
+    (copy-first a b)
+    (println (vec-get b 1)))
+  (let [a (vec-of (P 1 2))
+        b (vec-of (P 3 4))]
+    (copy-first a b)
+    (println (.y (vec-get b 1))))
+  0)
