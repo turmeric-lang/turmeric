@@ -270,6 +270,23 @@ Rules added after the first measurement:
   call that reads it, which put a `let` between the two; the emitter now
   reads through that `let` (`emit_unhoist_osig_temps`, as it already did for
   the existing implementation's).
+- **A lambda that leaves its function can own a parameter the function
+  consumes.** `(defn make-sum [xs : (Vec int)] (fn [x] (+ x (vec-len xs))))`
+  consumes `xs` (the lambda keeps it). The lambda's captured data could
+  already own a local container only it can reach; the check never accepted
+  a parameter, so `xs` was given up and never freed. It does now, under the
+  same conditions as a local (probe `n110`).
+- **A container a lambda's captured data takes has moved.** It used to be
+  marked "captured, never freed here" for the whole function, so on a path
+  that made no such lambda -- the other branch of an `if` -- the function
+  still held the container and nobody freed it. Nothing reported that. It is
+  now a move like any other: the join frees it on the paths that kept it.
+- **A lambda a call handed back is freed where its scope ends.** The base
+  compiler frees a let-bound lambda that came from a call only when it can
+  show the callee always returns a fresh one. The pass's answer ("this scope
+  owns it and nothing took it") now decides that as well. A callee that
+  returns the constant box of a lambda capturing nothing on some path is
+  fine: that box's free does nothing.
 
   A global that holds a container, or a struct of containers, is still
   freed on reassignment and gives no warning: a container has one owner,
@@ -372,7 +389,7 @@ bash tools/spike/owned-score.sh --enable=owned-containers    # the existing work
 bash tools/spike/owned-score.sh --enable=owned-sig           # this work
 SCORE_OUT=/tmp/out bash tools/spike/owned-score.sh --enable=owned-sig   # keep per-fixture output
 SCORE_FILTER='/owned-match-take$' bash tools/spike/owned-score.sh --enable=owned-sig
-bash tools/spike/owned-probes.sh                             # 141 programs, each clean, leaking or refused as its first line says (and warning or not, where a `;; warns:` line says)
+bash tools/spike/owned-probes.sh                             # 142 programs, each clean, leaking or refused as its first line says (and warning or not, where a `;; warns:` line says)
 bash tools/spike/owned-suite.sh --enable=owned-sig           # the whole suite, flag forced on
 bash tools/spike/owned-suite.sh --enable=owned-sig --asan    # the same, every fixture program built with ASan
 TUR_OSIG_TRACE=1 ./build/tur emit-c --enable=owned-sig FILE.tur >/dev/null   # summaries, unfreed reasons
@@ -391,9 +408,9 @@ emitted C that does not compile.
 | none | 1 | 294 | 0 | 7 | 2 |
 | `--enable=owned-containers` | 274 | 30 | 0 | 0 | 0 |
 | `--enable=owned-sig`, first measurement | 105 | 89 | 110 | 0 | 0 |
-| `--enable=owned-sig`, now | 172 | 28 | 104 | 0 | 0 |
+| `--enable=owned-sig`, now | 174 | 26 | 104 | 0 | 0 |
 
-`elab_ownsig.c` is 3,646 lines (2,083 at the first measurement).
+`elab_ownsig.c` is 3,649 lines (2,083 at the first measurement).
 The default suite (`bash tests/run.sh`, flag off) was run on the tree of the
 last row below and passed, 5136 of 5136.
 
@@ -436,6 +453,7 @@ Score as rules were added (all on the same 304 programs):
 | an instance method that needs to own a parameter is taken as written `^own` (ordinary programs: see run 19) | 3,479 | 169 | 31 | 104 | 0 | 0 |
 | a cast into a known callee is looked through; a library equality leaf only reads; a statically dispatched method is judged by its one instance (ordinary programs: see run 20) | 3,542 | 169 | 31 | 104 | 0 | 0 |
 | three leaks nothing reported: a second fresh argument a call's value may view, a lambda a `match` takes out of a node, a payload box behind a temporary | 3,646 | 172 | 28 | 104 | 0 | 0 |
+| a leaving lambda owns a consumed parameter it captures; a container a lambda takes has moved (the other path frees it); a lambda a call handed back is freed where its scope ends | 3,649 | 174 | 26 | 104 | 0 | 0 |
 
 The count does not only go up: closing a hole turns CLEAN or LEAK programs
 into refusals (rows 4, 5 and 9). The two UNSOUND left before row 9 were not
@@ -646,8 +664,9 @@ reason, not by classifying all 99 programs.
 
 ### Why programs leak
 
-**The 31 that leaked at run 20 (2026-12-18).** (Three of the five in the last
-row have since been fixed: 28 leak now.) Each was checked
+**The 31 that leaked at run 20 (2026-12-18).** (Four of the five in the last
+row have since been fixed, and `owned-maps-local-dropped-kept` in the second
+row no longer leaks under the spike: 26 leak now.) Each was checked
 with `tur --enable=owned-sig check` for a warning, and against the list of
 fixtures `--enable=owned-containers` leaks on:
 
@@ -658,7 +677,7 @@ fixtures `--enable=owned-containers` leaks on:
 | only the spike leaks, with a warning: a reassigned global whose old value may still be in use | 7 | the rule chosen for the spike (TUR-W0725); the existing implementation counts uses at run time instead |
 | only the spike leaks, with a warning: "no free is built yet" for the global's type | 11 | in ten, at least one such global holds a lambda; in one (`owned-global-cstruct-sums`), all hold only containers |
 | only the spike leaks, with a warning: a field store that frees nothing | 1 | `owned-global-option-field-store` |
-| only the spike leaks, and nothing says so | 5 | `owned-ret-drops`, `owned-unwrap-or-non-container`, `owned-node-sum-closure-elem` (these three fixed since), `owned-lambda-param-view-fresh`, `owned-container-in-mut-cell-dropped` (containers a lambda captures, or in a `^mut` local a lambda captures) |
+| only the spike leaks, and nothing says so | 5 | `owned-ret-drops`, `owned-unwrap-or-non-container`, `owned-node-sum-closure-elem`, `owned-lambda-param-view-fresh` (these four fixed since), `owned-container-in-mut-cell-dropped` (a container in a `^mut` local a lambda captures) |
 
 So 23 of the 31 are globals. The ten "no free is built yet" fixtures with a
 global that holds a lambda would not become clean if a free were built: a lambda taken out
@@ -668,6 +687,24 @@ keep leaking with a warning (their container-only globals would be freed). A fre
 to show no such call can be running (the `set!` is in a function no lambda
 and no function used as a value can reach). The five in the last row are the
 ones that break the rule "a leak is said": nothing reports them.
+
+The one left in that row is not a gap in a rule. A `^mut` local a lambda
+captures is rewritten by the compiler into a generic heap cell,
+`(TurMutCell v)` (`stdlib/pair.tur`: `(defstruct ^heap TurMutCell [A] (v
+A))`), and every read and `set!` of the name into a field read or store on
+it. The pass has no free for a generic heap struct that holds a container: a
+hand-written `(defstruct ^heap Cell [A] (v A))` holding a vector leaks the
+same way. So this fixture waits for the free built from a type's structure
+(item 2 of "What is next", slices 2 and 3 of its investigation).
+
+**A local of a type with no free leaks with nothing said.** The warnings
+(`TUR-W0725`, `TUR-W0721`) are about globals. A local whose type the pass
+has no free for (`TUR_OSIG_TRACE=1` says `no-glue`), or one handed to a
+constructor or call the pass cannot follow (`given`), is not freed and no
+warning says so. Making those warn was looked at and not done: of the
+owned fixtures the trace names such a local in, two are clean (the base
+compiler frees a by-value sum's lambdas itself, and the trace cannot tell),
+so the warning would be wrong there.
 
 One of the three the existing implementation leaks silently is the base
 compiler's, under any flag: a `^mut` local a lambda captures lives in a heap

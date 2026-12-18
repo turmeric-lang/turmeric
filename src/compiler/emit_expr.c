@@ -3156,6 +3156,7 @@ static bool fn_join_leaves_fresh(const Expr *x, const Binding *b, int depth,
     }
 }
 
+static const Expr *emit_unhoist_osig_temps(const Expr *x);
 static bool let_binding_env_freeable(const Expr *e, uint32_t idx) {
     const Expr *init = e->as.let_.bindings[idx].init;
     const Binding *b = e->as.let_.bindings[idx].binding;
@@ -3220,7 +3221,17 @@ static bool let_binding_env_freeable(const Expr *e, uint32_t idx) {
             p = (p->kind == EX_ASCRIBE) ? p->as.ascribe_.inner : p->as.let_.body;
         fresh_pap = p && p->kind == EX_CLOSURE && init->kind == EX_LET;
     }
-    if (init->kind != EX_CLOSURE && !fresh_call && !fresh_pap) return false;
+    /* owned-sig: a lambda a call handed back, that the pass says this scope
+     * owns and nothing took.  The callee need not always return a fresh one
+     * (`returns_fresh_closure`): the constant box of a lambda that captures
+     * nothing has a drop that does nothing (__tur_fatbox_keep). */
+    bool osig_call = false;
+    if (g_opt_owned_sig && b->osig_fn_fate == 1 && b->type.kind == TY_FN && b->type.as.fn.boxed) {
+        const Expr *oc = emit_unhoist_osig_temps(init);
+        while (oc && oc->kind == EX_ASCRIBE) oc = oc->as.ascribe_.inner;
+        osig_call = oc && oc->kind == EX_CALL && !oc->as.call_.ctor;
+    }
+    if (init->kind != EX_CLOSURE && !fresh_call && !fresh_pap && !osig_call) return false;
     /* closure-stored-beyond-its-let-has-no-owner: moved into the next
      * binding's struct, which frees it. */
     if (b->fnfield_moved_into) return false;

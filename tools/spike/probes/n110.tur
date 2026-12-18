@@ -1,0 +1,58 @@
+;; expect: clean
+;; A lambda that leaves its function captures a container the function owns:
+;; a parameter it consumes (the caller hands a fresh one, or a local it does
+;; not use again), or a local.  The lambda's captured data owns the container
+;; and frees it with the lambda.  On a path that makes no such lambda the
+;; function still owns it, and frees it there.
+(defn make-sum [xs : (Vec int)] : (fn [int] int)
+  (fn [x : int] : int (+ x (vec-len xs))))
+
+(defn make-scaled [k : int xs : (Vec int)] : (fn [int] int)
+  (fn [x : int] : int (* k (+ x (vec-len xs)))))
+
+(defn apply1 [f : (fn [int] int) x : int] : int (f x))
+
+;; one path captures the parameter, the other does not
+(defn pick-param [c : bool xs : (Vec int)] : (fn [int] int)
+  (if c
+    (fn [x : int] : int (+ x (vec-len xs)))
+    (fn [x : int] : int x)))
+
+;; ... and the same with a local
+(defn pick-local [c : bool] : (fn [int] int)
+  (let [v (vec-of 1 2 3)]
+    (if c
+      (fn [x : int] : int (+ x (vec-len v)))
+      (fn [x : int] : int x))))
+
+;; the parameter is read before the lambda is made
+(defn make-checked [xs : (Vec int)] : (fn [int] int)
+  (let [n (vec-len xs)]
+    (fn [x : int] : int (+ (+ x n) (vec-len xs)))))
+
+(defn use-fresh [] : int
+  (let [s (make-sum (vec-of 1 2 3))]
+    (+ (s 5) (s 6))))
+
+(defn use-local [] : int
+  (let [v (vec-of 4 5)
+        s (make-scaled 3 v)]
+    (apply1 s 1)))
+
+(defn use-picks [] : int
+  (let [a (pick-param true (vec-of 1 2))
+        b (pick-param false (vec-of 1 2 3))
+        c (pick-local true)
+        d (pick-local false)]
+    (+ (+ (a 1) (b 1)) (+ (c 1) (d 1)))))
+
+(defn use-checked [] : int
+  (let [s (make-checked (vec-of 7 8 9))]
+    (s 1)))
+
+(defn main [] : int
+  (println (use-fresh))
+  (println (use-local))
+  (println (use-picks))
+  (println (use-checked))
+  0)

@@ -414,6 +414,13 @@ Expected movement, stated as candidates and not as a prediction:
   (plan: "It has to be, the day that assignment frees").
 - UNSOUND must stay 0; a double free with a base decider would show here.
 
+A `^mut` local a lambda captures belongs to these two slices as well
+(found 2026-12-18): the compiler rewrites it into `(TurMutCell v)`, a generic
+`^heap` struct, and the pass has no free for a generic heap struct that
+holds a container. A hand-written `(defstruct ^heap Cell [A] (v A))` holding
+a vector leaks the same way, with no warning. That is why
+`owned-container-in-mut-cell-dropped` leaks.
+
 Slice 2 (containers inside arbitrary sums/structs: the `given` rows, the
 `(Result (Vec int) IoErr)` limit) and slice 3 (`^heap` nodes) follow the
 same generator; slice 2 is where the classifier replaces `tracked()`'s use

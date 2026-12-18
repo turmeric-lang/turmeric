@@ -1065,7 +1065,9 @@ static bool env_takes(Os *os, const Expr *lam, Binding *b) {
     /* (a container of a type parameter's values: one descriptor would have
      * to fit every type it is used at) */
     if (!elab_type_is_ground(&b->type)) return false;
-    ETk u = { lam, b, 0, -1, false, false, false };
+    /* (a parameter this function owns is bound before the body: the lambda
+     * is made once per call when no loop or `defer` is around it) */
+    ETk u = { lam, b, 0, cur_param(os, b) ? 0 : -1, false, false, false };
     etk_walk(&u, os->cur->fd->body);
     if (u.bad || !u.found) return false;
     /* a lambda made inside this one that captures `b` as well can outlive
@@ -3085,12 +3087,13 @@ static OVal walk(Os *os, Expr **slot, SCtx ctx) {
                 cap_add(os, lt, b, x->span);
                 continue;
             }
-            /* (a captured parameter: the closure keeps it, so the function
-             * consumes it) */
-            /* (a local container only this lambda can reach from here on:
-             * the lambda's captured data owns it, and frees it) */
+            /* (a container this function owns -- a local, or a parameter it
+             * consumes -- that only this lambda can reach from here on: the
+             * lambda's captured data owns it, and frees it) */
             if (cl->captures[i] == b && env_takes(os, x, b)) {
-                b->osig_captured = true;
+                /* (it has moved, to the lambda: a path that makes no such
+                 * lambda still owns it, and frees it -- join_arms) */
+                b->osig_moved = MV_YES;
                 os->n_env_takes++;
                 continue;
             }
