@@ -480,6 +480,7 @@ const char *diag_code_to_string(DiagCode code) {
         case TUR_E0722_CONTAINER_GLOBAL_REASSIGNED: return "TUR-E0722";
         case TUR_E0724_OWNER_NOT_PLACED:           return "TUR-E0724";
         case TUR_W0723_GLOBAL_NOT_SEND:            return "TUR-W0723";
+        case TUR_W0725_GLOBAL_KEEPS_REPLACED:      return "TUR-W0725";
         case TUR_E0400_CONTRACT_VIOLATED:          return "TUR-E0400";
         case TUR_E0401_POSTCOND_VIOLATED:          return "TUR-E0401";
         /* No `default:` -- a member added to the enum without a case is a
@@ -703,6 +704,7 @@ DiagCode diag_code_from_string(const char *s) {
     if (strcmp(s, "TUR-E0722") == 0) return TUR_E0722_CONTAINER_GLOBAL_REASSIGNED;
     if (strcmp(s, "TUR-E0724") == 0) return TUR_E0724_OWNER_NOT_PLACED;
     if (strcmp(s, "TUR-W0723") == 0) return TUR_W0723_GLOBAL_NOT_SEND;
+    if (strcmp(s, "TUR-W0725") == 0) return TUR_W0725_GLOBAL_KEEPS_REPLACED;
     if (strcmp(s, "TUR-E0400") == 0) return TUR_E0400_CONTRACT_VIOLATED;
     if (strcmp(s, "TUR-E0401") == 0) return TUR_E0401_POSTCOND_VIOLATED;
     return DIAG_CODE_NONE;
@@ -3822,7 +3824,9 @@ static const DiagExplanation diag_explanations_[] = {
       "that can start a thread (thread, threadpool, future, taskgroup, session,\n"
       "httpd) another thread may be using the value a `set!` would free.  The\n"
       "global is not freed on reassignment there (and does not count its\n"
-      "uses): the old value leaks, as it did before.\n"
+      "uses): the old value leaks, as it did before.  --enable=owned-sig\n"
+      "applies the same rule, to the value a `set!` replaces and to an\n"
+      "element a global container discards.\n"
       "\n"
       "The way out, when one thread uses the global or each thread should have\n"
       "its own, is `^thread-local`:\n"
@@ -3866,6 +3870,41 @@ static const DiagExplanation diag_explanations_[] = {
     },
     /* Retired, but `tur explain` still knows the code, so say what it was. */
     /* owned-signatures-spike-plan */
+    { TUR_W0725_GLOBAL_KEEPS_REPLACED,
+      "TUR-W0725: a `^mut` global keeps the value a `set!` replaces\n"
+      "\n"
+      "Under --enable=owned-sig a `^mut` global that holds a container owns\n"
+      "it, and a `set!` frees the one it replaces.  That is sound because a\n"
+      "container has one owner: every other use of it is a view the compiler\n"
+      "follows, and a view of a global may not be used after the global is\n"
+      "assigned.\n"
+      "\n"
+      "Some values are not like that.  A function value may be the one that\n"
+      "is running when the `set!` happens, and a copy of it may be held\n"
+      "anywhere.  A sum that boxes a plain struct, `(Option Pos)`, is copied\n"
+      "freely, and every copy shares the box.  Nothing counts those uses, so\n"
+      "a `set!` of such a global does not free what it replaces: the old\n"
+      "value leaks.  The same holds for a type no free is built for yet (a\n"
+      "sum that holds a function value), and for a `set!` inside a form the\n"
+      "pass does not rewrite (`unsafe`).\n"
+      "\n"
+      "A `set!` of one field, `(set! (.sel g) v)`, is one more case: a\n"
+      "field store frees nothing yet, so the value the field held leaks.\n"
+      "Assigning the whole struct, `(set! g (S ...))`, frees the fields that\n"
+      "have one owner (its containers); a field of the kinds above is kept\n"
+      "either way.\n"
+      "\n"
+      "    (def ^mut handler : (fn [int] int) start)\n"
+      "    (set! handler (make-handler))        ; TUR-W0725, once per global\n"
+      "\n"
+      "The warning is given once per global.  It costs memory, never safety.\n"
+      "Where it matters -- a global reassigned in a loop -- the ways out are\n"
+      "to hold the value in a container, which has one owner and is freed on\n"
+      "reassignment (a one-element `(Vec T)`), or to keep the global and\n"
+      "change what it points at rather than replace it.  In a program that\n"
+      "can start threads the reason is different and so is the code:\n"
+      "TUR-W0721.  See docs/upcoming/owned-signatures-spike-plan.md.\n",
+    },
     { TUR_E0724_OWNER_NOT_PLACED,
       "TUR-E0724: the owner of a value could not be placed\n"
       "\n"

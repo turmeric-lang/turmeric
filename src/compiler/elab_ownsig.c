@@ -123,6 +123,7 @@ typedef struct {
     bool     ret_any;
     uint32_t g_touch;      /* calls so far that may read or assign a global */
     int      gen_parent;
+    uint32_t in_generic;   /* inside a form walked without rewriting */
     const Expr *tails[64]; uint32_t n_tails;   /* this function's self calls in tail position */
     Binding **live;  uint32_t n_live, cap_live;
     struct OCap *caps; uint32_t n_caps, cap_caps;   /* locals lent to let-bound lambdas */
@@ -148,6 +149,53 @@ static uint32_t g_gen_ctr;
 static Binding g_caproot;     /* what a captured variable views: an owner out of sight */
 static bool    g_unk_sets, g_unk_reads;   /* what a call nobody can name may do */
 static bool    g_final;       /* the summaries have converged */
+/* A `^mut` global that keeps what a `set!` replaces says so, once: the old
+ * value leaks, and the program's author should hear it from the compiler,
+ * not from a leak checker.  Why it is kept:
+ *   KEPT_THREADS  the program can start a thread (TUR-W0721, the existing
+ *                 implementation's warning for the same rule);
+ *   KEPT_SHARED   a copy of the value, or a call through it, may still be
+ *                 in use -- a function value, a sum that boxes a plain
+ *                 struct -- and nothing counts those;
+ *   KEPT_NO_FREE  no free is built for the type yet;
+ *   KEPT_FORM     the `set!` is inside a form this pass does not rewrite;
+ *   KEPT_FIELD    the `set!` stores into a field of the global: a field
+ *                 store frees nothing. */
+enum { KEPT_THREADS, KEPT_SHARED, KEPT_NO_FREE, KEPT_FORM, KEPT_FIELD };
+static const Binding **g_kept_warned;
+static uint32_t g_n_kept_warned, g_cap_kept_warned;
+static void warn_kept(const Binding *g, Span sp, int why) {
+    if (!g_final || !g || !g->is_global || diag_file_is_stdlib(g->span.file_id)) return;
+    for (uint32_t i = 0; i < g_n_kept_warned; i++) if (g_kept_warned[i] == g) return;
+    if (g_n_kept_warned == g_cap_kept_warned) {
+        g_cap_kept_warned = g_cap_kept_warned ? g_cap_kept_warned * 2 : 16;
+        g_kept_warned = (const Binding **)realloc(g_kept_warned, g_cap_kept_warned * sizeof *g_kept_warned);
+    }
+    g_kept_warned[g_n_kept_warned++] = g;
+    const char *nm = g->name ? g->name->name : "?";
+    if (why == KEPT_THREADS) {
+        diag_emit_with_code(DIAG_WARNING, sp, TUR_W0721_PLACE_NOT_DROPPED_THREADS,
+                            "'%s' is not freed when it is reassigned: the program can start "
+                            "threads, and another thread may be using the value a `set!` would "
+                            "free, so the old value leaks; if each thread can have its own, "
+                            "declare it `^thread-local` (`tur explain TUR-W0721`)", nm);
+        return;
+    }
+    if (why == KEPT_FIELD) {
+        diag_emit_with_code(DIAG_WARNING, sp, TUR_W0725_GLOBAL_KEEPS_REPLACED,
+                            "a `set!` of a field of '%s' does not free the value the field "
+                            "held: a field store frees nothing yet, so the old value leaks "
+                            "(said once per global; `tur explain TUR-W0725`)", nm);
+        return;
+    }
+    diag_emit_with_code(DIAG_WARNING, sp, TUR_W0725_GLOBAL_KEEPS_REPLACED,
+                        "'%s' is not freed when it is reassigned: %s, so the old value leaks "
+                        "(said once per global; `tur explain TUR-W0725`)", nm,
+                        why == KEPT_SHARED ? "a copy of the value it held, or a call through it, "
+                                             "may still be in use, and nothing counts those"
+                        : why == KEPT_NO_FREE ? "no free is built yet for a value of its type"
+                        : "this `set!` is inside a form the owned-sig pass does not rewrite");
+}
 static bool    g_unk_performs;
 static bool    g_unk_disc;
 static bool    g_unk_inval;   /* a call nobody can name may discard parts of an argument */
@@ -2488,7 +2536,15 @@ static OVal walk(Os *os, Expr **slot, SCtx ctx) {
     case EX_SET: {
         Binding *t = x->as.set_.target;
         if (!t || !x->as.set_.value) return OV_NONE;
-        if (!tracked(os, &t->type)) { (void)walk(os, &x->as.set_.value, SX_USE); return OV_NONE; }
+        if (!tracked(os, &t->type)) {
+            if (t->is_global && g_final && (!os->dry || os->in_generic)) {
+                if (osig_type_boxes_payload(os->e, &t->type)) warn_kept(t, x->span, KEPT_SHARED);
+                else if (osig_type_reaches_container(os->e, &t->type))
+                    warn_kept(t, x->span, KEPT_NO_FREE);
+            }
+            (void)walk(os, &x->as.set_.value, SX_USE);
+            return OV_NONE;
+        }
         os->frees = true;   /* (the value it held) */
         if (t->osig_role == ROLE_OWNER) {
             (void)walk(os, &x->as.set_.value, SX_STORE);
@@ -2534,6 +2590,19 @@ static OVal walk(Os *os, Expr **slot, SCtx ctx) {
             if (st != 0 && os->g_touch != touch0)
                 refuse(os, x->span, "a global is taken apart while a call may read or assign a global", t,
                        &t->type);
+            /* (what is kept is said, once per global) */
+            if (g_final && !(st & ST_WHOLE) && (!os->dry || os->in_generic)) {
+                if (g_threads && !t->is_thread_local) warn_kept(t, x->span, KEPT_THREADS);
+                else if (os->dry) warn_kept(t, x->span, KEPT_FORM);
+                else if (fn_bind(t)) warn_kept(t, x->span, KEPT_SHARED);
+                else if (!osig_type_droppable(os->e, &t->type) ||
+                         lambda_struct_in_effect_fn(os, &t->type))
+                    warn_kept(t, x->span, KEPT_NO_FREE);
+                /* (a struct one field of which is a sum that boxes a plain
+                 * struct: the other fields are freed, that box is not) */
+                else if (osig_type_boxes_payload(os->e, &t->type))
+                    warn_kept(t, x->span, KEPT_SHARED);
+            }
             if (!os->dry && !(st & ST_WHOLE) && g_threads && !t->is_thread_local) {
                 why_unfreed(os, "global-kept-threads", t, x->span);
             } else if (!os->dry && !(st & ST_WHOLE)) {
@@ -2570,6 +2639,8 @@ static OVal walk(Os *os, Expr **slot, SCtx ctx) {
         /* a captured variable, a parameter: it keeps the value, and what it
          * held is not freed */
         if (t->is_global) { os->g_sets = true; g_groot.osig_gen = ++g_gen_ctr; }
+        if (t->is_global && g_final && (!os->dry || os->in_generic))
+            warn_kept(t, x->span, g_threads && !t->is_thread_local ? KEPT_THREADS : KEPT_SHARED);
         (void)walk(os, &x->as.set_.value, t->is_global ? SX_STORE : SX_GIVE);
         return OV_NONE;
     }
@@ -2614,6 +2685,17 @@ static OVal walk(Os *os, Expr **slot, SCtx ctx) {
         return finish(os, slot, v, ctx);
     }
     case EX_SET_FIELD: {
+        /* (a field of a global struct: the value the field held is kept,
+         * and that is said) */
+        if (g_final && (!os->dry || os->in_generic) && x->as.set_field_.value &&
+            !x->as.set_field_.mut_cell_write) {
+            Binding *rb = place_root(x->as.set_field_.receiver);
+            const Type *ft = &x->as.set_field_.value->type;
+            if (rb && rb->is_global &&
+                (tracked(os, ft) || fnish(x->as.set_field_.value) ||
+                 osig_type_boxes_payload(os->e, ft) || osig_type_reaches_container(os->e, ft)))
+                warn_kept(rb, x->span, g_threads && !rb->is_thread_local ? KEPT_THREADS : KEPT_FIELD);
+        }
         (void)walk(os, &x->as.set_field_.receiver, SX_USE);
         if (x->as.set_field_.value) {
             const Type *vt = &x->as.set_field_.value->type;
@@ -2791,7 +2873,9 @@ static bool generic_visit(const Expr *c, void *ud) {
     uint32_t *before = snap(os);
     bool gg = os->gen_give;
     os->dry = true;
+    os->in_generic++;
     OVal v = walk(os, &copy, gc);
+    os->in_generic--;
     os->dry = dry0;
     os->gen_ctx = gc;
     os->gen_give = gg;
@@ -3114,6 +3198,7 @@ void elab_ownsig_program(Elab *e, Expr **items, uint32_t n_items) {
     for (uint32_t i = 0; i < n_items; i++) slots_add(&sl, &items[i]);
     for (uint32_t i = 0; i < e->n_file_scope_defs; i++) slots_add(&sl, &e->file_scope_defs[i]);
     for (uint32_t i = 0; i < sl.n; i++) scan_visit(*sl.v[i], NULL);
+    g_n_kept_warned = 0;
     g_threads = false;
     for (uint32_t i = 0; i < g_n_fns && !g_threads; i++)
         if (g_fns[i]->fd && g_fns[i]->fd->binding &&

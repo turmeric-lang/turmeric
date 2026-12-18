@@ -1,0 +1,15 @@
+;; expect: leak
+;; warns: TUR-W0725
+;; A global struct that holds a struct with a counted handle beside its
+;; container: no free is built for a value of that type, so a `set!` keeps
+;; the old one -- and says so.
+(defstruct Counted [items : (Vec int) count : rc<int>])
+(defstruct Shared [inner : Counted n : int])
+(def ^mut shared : Shared (Shared (Counted (vec-new) (rc/of 0)) 0))
+
+(defn main [] : int
+  (set! shared (Shared (Counted (vec-of 1 2) (rc/of 1)) 1))
+  (println (vec-len (. (. shared inner) items)))
+  (set! shared (Shared (Counted (vec-of 1 2 3) (rc/of 2)) 2))
+  (println (vec-len (. (. shared inner) items)))
+  0)

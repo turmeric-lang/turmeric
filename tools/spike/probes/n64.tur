@@ -1,0 +1,15 @@
+;; expect: leak
+;; warns: TUR-W0725
+;; a copy of a global lambda is called after the global was assigned: safe,
+;; because the global kept the old one
+(defn start [x : int] : int x)
+(def ^mut handler : (fn [int] int) start)
+(defn make-acc [] : (fn [int] int)
+  (let [v (:: (vec-new) (Vec int))]
+    (fn [x : int] : int (do (vec-push! v x) (vec-len v)))))
+(defn main [] : int
+  (set! handler (make-acc))
+  (let [h handler]
+    (set! handler (make-acc))
+    (println (h 1)))
+  0)

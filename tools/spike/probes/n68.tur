@@ -1,0 +1,14 @@
+;; expect: clean
+;; warns: none
+;; A field store of a plain value into a global struct replaces nothing that
+;; owns memory: no warning.
+(defstruct S [items : (Vec int) n : int])
+(def ^mut g : S (S (vec-new) 0))
+
+(defn main [] : int
+  (set! (.n g) 4)
+  (vec-push! (. g items) 7)
+  (println (+ (. g n) (vec-len (. g items))))
+  (set! g (S (vec-of 1 2) 1))
+  (println (+ (. g n) (vec-len (. g items))))
+  0)

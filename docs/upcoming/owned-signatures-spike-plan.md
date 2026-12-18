@@ -189,6 +189,27 @@ Rules added after the first measurement:
   frees neither the value a `set!` of a plain `^mut` global replaces nor an
   element discarded by a container that is not a local owner or a
   `^thread-local` global named outright. Another thread may be reading it.
+- **A global that keeps what a `set!` replaces says so.** A reassigned
+  global whose old value may still be in use keeps it: the value leaks, and
+  the compiler warns, once per global (`TUR-W0725`; in a program that can
+  start a thread, the existing `TUR-W0721`). The cases:
+  - *a function value*: it may be the one running when the `set!` happens,
+    and a copy of it may be held anywhere;
+  - *a sum that boxes a plain struct* (`(Option Pos)`), alone or as a field
+    of the global struct: plain copies share the box;
+  - *a type no free is built for* (a sum that holds a function value, a
+    struct that nests a struct with a counted handle beside its container, a
+    user sum with two owning fields in one constructor);
+  - *a `set!` of one field*, `(set! (.sel g) v)`, when the field's type is
+    any of the above or owns a container: a field store frees nothing yet;
+  - *a `set!` inside a form the pass does not rewrite* (`unsafe`).
+
+  A global that holds a container, or a struct of containers, is still
+  freed on reassignment and gives no warning: a container has one owner,
+  and a view of a global may not be used after the global is assigned. The
+  existing implementation frees the first two cases by counting at run
+  time who is inside a use of the global; this pass has no counterpart and
+  does not refuse the programs either.
 - **A struct that holds a lambda frees it.** A by-value struct's lambda
   fields are freed with the struct, field by field, like its container
   fields: at the end of its scope, on an early return, in the function that
@@ -210,7 +231,7 @@ bash tools/spike/owned-score.sh --enable=owned-containers    # the existing work
 bash tools/spike/owned-score.sh --enable=owned-sig           # this work
 SCORE_OUT=/tmp/out bash tools/spike/owned-score.sh --enable=owned-sig   # keep per-fixture output
 SCORE_FILTER='/owned-match-take$' bash tools/spike/owned-score.sh --enable=owned-sig
-bash tools/spike/owned-probes.sh                             # 92 programs, each clean, leaking or refused as its first line says
+bash tools/spike/owned-probes.sh                             # 101 programs, each clean, leaking or refused as its first line says (and warning or not, where a `;; warns:` line says)
 bash tools/spike/owned-suite.sh --enable=owned-sig           # the whole suite, flag forced on
 TUR_OSIG_TRACE=1 ./build/tur emit-c --enable=owned-sig FILE.tur >/dev/null   # summaries, unfreed reasons
 TUR_OSIG_TRACE=2 ...                                         # the same, library functions included
@@ -230,7 +251,7 @@ emitted C that does not compile.
 | `--enable=owned-sig`, first measurement | 105 | 89 | 110 | 0 | 0 |
 | `--enable=owned-sig`, now | 152 | 47 | 105 | 0 | 0 |
 
-`elab_ownsig.c` is 3,212 lines (2,083 at the first measurement).
+`elab_ownsig.c` is 3,297 lines (2,083 at the first measurement).
 The default suite (`bash tests/run.sh`, flag off) was run on the tree of the
 last row below and passed, 5135 of 5135.
 
@@ -262,6 +283,7 @@ Score as rules were added (all on the same 304 programs):
 | a struct that holds a lambda frees it; hole 18 | 2,999 | 154 | 46 | 104 | 0 | 0 |
 | a program that can start a thread keeps what a global lets go of; hole 19 | 3,031 | 154 | 46 | 104 | 0 | 0 |
 | a lambda that leaves its scope takes the container it captures | 3,212 | 156 | 44 | 104 | 0 | 0 |
+| a global that keeps what a `set!` replaces says so (no free added) | 3,297 | 156 | 44 | 104 | 0 | 0 |
 
 The count does not only go up: closing a hole turns CLEAN or LEAK programs
 into refusals (rows 4, 5 and 9). The two UNSOUND left before row 9 were not
@@ -290,9 +312,10 @@ enable `owned-containers` themselves are left out, which leaves 4,831.
 | 9 (a struct that holds a lambda frees it; hole 18) | 4,572 | 246 | 2 | 0 | 11 |
 | 10 (the thread rule; hole 19) | 4,572 | 246 | 2 | 0 | 11 |
 | 11 (a lambda takes the container it captures) | 4,572 | 246 | 2 | 0 | 11 |
+| 12 (a global that keeps a replaced value warns) | 4,572 | 246 | 2 | 0 | 11 |
 
 (SNAPSHOT: the program is right and only its `expected.c` differs. Run 5 has
-one more fixture, added with it. Runs 9 to 11's own summaries say 4,569 or 4,568: the
+one more fixture, added with it. Runs 9 to 11's own summaries say 4,569 or 4,568 (run 12's says 4,572): the
 suite's log had three or four `PASS` lines run into another line, which the
 counter misses; they are counted here.)
 
@@ -659,9 +682,10 @@ Soundness (a program this accepts may still be wrong):
   server's handler) is trusted like any library inline C: the pass lends the
   lambda. Storing the same lambda in a container as well would free it
   twice.
-- **Assigning a global that holds a lambda** frees nothing today, so a
-  lambda called out of a global *variable* is not checked against the call
-  assigning that variable. It has to be, the day that assignment frees.
+- **Assigning a global that holds a lambda** frees nothing, and warns
+  (`TUR-W0725`). A lambda called out of a global *variable* is therefore
+  not checked against the call assigning that variable. It has to be, the
+  day that assignment frees.
 - **A view bound before an `if` or `match`** is judged against the state the
   earlier arm left, not the state before the branch. That only refuses more.
 - **Threads**: only the rule above (a program that can start a thread
@@ -698,6 +722,15 @@ Behaviour:
   ends in a tail call that is handed any function value.
 - A handler that changes the table it was called out of is refused; the
   existing implementation defers the free instead.
+- `TUR-W0725` is about the `set!`, not about a leak it has seen: a global
+  assigned exactly once from a first value that owns nothing (a lazy
+  start-up `set!`) still gets it, though nothing leaks there.
+- Three global leaks give no warning. A `^thread-local` global's last value
+  is not freed when its thread ends (no `set!` is involved). A global sum
+  that boxes a struct of containers, `(Option Game)`, has its containers
+  freed on a `set!` and the box around the struct not (probe `n67`); the
+  same value as a local leaks the same box. A global's last value at
+  program exit is not freed and is not counted as a leak.
 
 ## What is next
 
@@ -716,10 +749,19 @@ programs' traces name (a program can have several):
 value a global held when it was reassigned, where the type is one a plain
 copy of can be live elsewhere (`(Option Pos)`, a lambda): the existing
 implementation frees those by counting, at run time, who is inside a use of
-the global. This pass has no counterpart; it would have to refuse the
-programs that read the global across a call that may assign it, or keep the
-value as it does now. Four of the 44 leak under the existing implementation
-too (`known-leak`).
+the global. This pass has no counterpart. The decision taken is to keep the
+value and warn (`TUR-W0725`, `TUR-W0721`), not to refuse the programs and
+not to port the counting. Of the 44 leaking fixtures, 22 now get
+`TUR-W0725` and 2 more `TUR-W0721`; of the 23 `owned-global-*` ones, 20
+warn, and the three that do not are `^thread-local` globals whose last
+value is not freed when the thread ends. Two of the 156 clean fixtures get
+the warning as well (a `set!` that happens to leak nothing in that run).
+Four of the 44 leak under the existing implementation too (`known-leak`).
+
+Two frees this points at, both narrower than the counting: a field store
+into a global struct could free the field's old value when the field has
+one owner (a container), and a `set!` of a sum that boxes a struct of
+containers could free the box with the containers (probe `n67`).
 
 1. (Done: the pass decides when a let-bound lambda's scope frees it, and
    such a lambda only borrows what it captured. The first half alone

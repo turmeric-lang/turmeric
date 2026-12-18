@@ -1,4 +1,5 @@
 ;; expect: leak
+;; warns: TUR-W0721
 ;; a plain ^mut global in a program that can start a thread keeps what a
 ;; set! replaces: another thread may be reading the old value (freeing it
 ;; turns the program's race into a use-after-free)

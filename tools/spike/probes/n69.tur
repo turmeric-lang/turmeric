@@ -1,0 +1,13 @@
+;; expect: clean
+;; warns: none
+;; A global struct with a counted handle beside its container, reassigned:
+;; the container and the handle of the old value are both freed.
+(defstruct Counted [items : (Vec int) count : rc<int>])
+(def ^mut shared : Counted (Counted (vec-new) (rc/of 0)))
+
+(defn main [] : int
+  (set! shared (Counted (vec-of 1 2) (rc/of 1)))
+  (println (vec-len (. shared items)))
+  (set! shared (Counted (vec-of 1 2 3) (rc/of 2)))
+  (println (vec-len (. shared items)))
+  0)

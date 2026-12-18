@@ -33443,6 +33443,43 @@ uint32_t osig_struct_owned_fields(Elab *e, const Type *t) {
     return m;
 }
 
+/* A value of `t` holds a box a plain copy of it shares: a sum that boxes a
+ * plain struct, `(Option Pos)`, or a by-value struct with a field of one.
+ * Nothing owns such a box, so nothing frees it when a global is reassigned. */
+static bool osig_boxes_payload_rec(const Type *t, int depth) {
+    if (!t || depth > 4) return false;
+    if (ov_glued_sum(t)) return true;
+    const AdtDef *sd = ov_byval_struct(t);
+    if (!sd) return false;
+    for (uint32_t fi = 0; fi < sd->ctors[0]->n_fields; fi++)
+        if (osig_boxes_payload_rec(sd->ctors[0]->fields[fi].full_type, depth + 1)) return true;
+    return false;
+}
+bool osig_type_boxes_payload(Elab *e, const Type *t) {
+    bool sflag = g_opt_owned_containers;
+    const Elab *so = g_ov_open_elab;
+    g_opt_owned_containers = true;
+    g_ov_open_elab = e;
+    bool r = osig_boxes_payload_rec(t, 0);
+    g_ov_open_elab = so;
+    g_opt_owned_containers = sflag;
+    return r;
+}
+
+/* A value of `t` holds a container somewhere: in a field, in a sum's
+ * constructor, in a struct beside a counted handle.  (Whether anything
+ * frees it is another question: this is "there is heap memory to lose".) */
+bool osig_type_reaches_container(Elab *e, const Type *t) {
+    bool sflag = g_opt_owned_containers;
+    const Elab *so = g_ov_open_elab;
+    g_opt_owned_containers = true;
+    g_ov_open_elab = e;
+    bool r = t && ov_type_reaches_container(t);
+    g_ov_open_elab = so;
+    g_opt_owned_containers = sflag;
+    return r;
+}
+
 /* The lambda `lam`'s captured data takes the container local `v`: its drop
  * glue frees `v` by its descriptor, as the base own pass arranges for a
  * local it proves the lambda the only holder of (ov_env_takes).  Who else

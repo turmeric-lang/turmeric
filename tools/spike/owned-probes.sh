@@ -6,6 +6,10 @@
 # (the compiler must reject it with TUR-E0724).  A probe that does anything
 # else is a hole in the rules, or a rule that got coarser.
 #
+# A probe may also say which warning its build must give, on a line of its
+# own: `;; warns: TUR-W0725` (or `TUR-W0721`), or `;; warns: none` for
+# neither of the two "a global keeps what a set! replaces" warnings.
+#
 #   bash tools/spike/owned-probes.sh [--enable=owned-sig]
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
@@ -26,6 +30,12 @@ for f in "$here"/probes/*.tur; do
     elif ! ASAN_OPTIONS=detect_leaks=1:exitcode=23 LSAN_OPTIONS=use_stacks=0:use_registers=0 \
            "$tmp/$name.bin" >"$tmp/$name.out" 2>&1; then
         if grep -q 'LeakSanitizer' "$tmp/$name.out"; then got=leak; else got=UNSOUND; fi
+    fi
+    warns=$(sed -n 's/^;; warns: //p' "$f" | head -1)
+    if [ "$warns" = none ]; then
+        if grep -qE 'TUR-W072[15]' "$tmp/$name.build"; then got="$got+unexpected-warning"; fi
+    elif [ -n "$warns" ]; then
+        if ! grep -q "warning \[$warns\]" "$tmp/$name.build"; then got="$got+no-$warns"; fi
     fi
     if [ "$got" = "$want" ]; then ok=$((ok + 1)); else bad=$((bad + 1)); echo "PROBE FAIL $name: expected $want, got $got"; fi
 done

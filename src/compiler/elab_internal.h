@@ -2656,6 +2656,8 @@ bool osig_patch_elem_op(Elab *e, Expr *x);
 void osig_retarget(Expr *x, const Binding *from, Binding *to);
 void osig_closure_drop_setup(Elab *e);
 bool osig_env_take(Elab *e, const Expr *lam, Binding *v);
+bool osig_type_boxes_payload(Elab *e, const Type *t);
+bool osig_type_reaches_container(Elab *e, const Type *t);
 bool owned_vec_type(const Type *t);
 bool owned_container_type(const Type *t);
 int64_t elab_owned_value_desc(const Type *t);

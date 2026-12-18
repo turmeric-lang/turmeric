@@ -1,0 +1,16 @@
+;; expect: leak
+;; warns: TUR-W0725
+;; A field store into a global struct keeps the value the field held: a
+;; field store frees nothing yet.  The compiler says so, once per global.
+(defstruct Pos [x : int y : int])
+(defstruct S [items : (Vec int) sel : (Option Pos) n : int])
+(def ^mut g : S (S (vec-new) (Some (Pos 1 2)) 0))
+
+(defn sx [v : (Option Pos)] : int (match v (Some p) (.x p) (None) -1))
+
+(defn main [] : int
+  (set! (.sel g) (Some (Pos 3 3)))
+  (println (sx (. g sel)))
+  (set! (.sel g) (Some (Pos 4 4)))
+  (println (sx (. g sel)))
+  0)

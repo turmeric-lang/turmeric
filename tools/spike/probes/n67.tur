@@ -1,0 +1,22 @@
+;; expect: leak
+;; A global sum that boxes a struct of containers: the `set!` frees the
+;; containers of the old value and not the box around the struct.  A missing
+;; free, not a value that may still be in use -- and no warning yet either
+;; (owned-signatures-spike-plan, "What is next").
+(defstruct Pos [x : int y : int])
+(defstruct Game [items : (Vec int) at : Pos score : int])
+(def ^mut cur : (Option Game) (None))
+
+(defn cur-len [] : int
+  (match cur
+    (Some g) (vec-len (. g items))
+    (None)   -1))
+
+(defn main [] : int
+  (set! cur (Some (Game (vec-of 1) (Pos 0 0) 0)))
+  (println (cur-len))
+  (set! cur (Some (Game (vec-of 1 2) (Pos 0 0) 0)))
+  (println (cur-len))
+  (set! cur (None))
+  (println (cur-len))
+  0)

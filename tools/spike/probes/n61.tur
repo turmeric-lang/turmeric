@@ -1,0 +1,18 @@
+;; expect: leak
+;; warns: TUR-W0725
+;; a global that holds a lambda keeps the one a set! replaces (it may be the
+;; one running, or copied), and the compiler says so
+(defn start [x : int] : int x)
+(def ^mut handler : (fn [int] int) start)
+(defn make-acc [] : (fn [int] int)
+  (let [v (:: (vec-new) (Vec int))]
+    (fn [x : int] : int (do (vec-push! v x) (vec-len v)))))
+(defn main [] : int
+  (set! handler (make-acc))
+  (handler 1)
+  (println (handler 2))
+  (set! handler (make-acc))
+  (println (handler 9))
+  (set! handler start)
+  (println (handler 9))
+  0)

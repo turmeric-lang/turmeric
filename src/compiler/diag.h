@@ -597,6 +597,11 @@ typedef enum DiagCode {
      * `^thread-local`, in a program that can start threads.  Every thread
      * reaches a plain global and its counts are not atomic. */
     TUR_W0723_GLOBAL_NOT_SEND,
+    /* owned-signatures-spike-plan (--enable=owned-sig): a `^mut` global
+     * keeps the value a `set!` replaces -- a copy of it, or a call through
+     * it, may still be in use and nothing counts those -- so the old value
+     * leaks.  Once per global. */
+    TUR_W0725_GLOBAL_KEEPS_REPLACED,
 } DiagCode;
 
 typedef enum DiagLevel {
