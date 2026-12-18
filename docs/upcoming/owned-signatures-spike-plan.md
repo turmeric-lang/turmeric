@@ -1,6 +1,6 @@
 # Spike: container ownership from per-function summaries
 
-> **Status:** In progress, last measured 2026-12-17. Behind
+> **Status:** In progress, last measured 2026-12-18 (run 25). Behind
 > `--enable=owned-sig` (prototype). Not yet a replacement for
 > `--enable=owned-containers`: see "What the numbers say" and "Known holes
 > and limits". Decided 2026-12-17: Turmeric may reject a program and ask for
@@ -1239,9 +1239,11 @@ function that cannot free the argument it does not return) and
    that hold only containers (`(defdata Mode (Running Game) (Menu int))`,
    `(defdata Scene (Play Game (Vec int)) (Idle))`): one leaking fixture
    whole, and the container-only globals of ten more.
-3. "Kept, never freed" as its own fact in a summary, beside "owned": a
-   function that only captures its parameter in a lambda it returns does not
-   need the caller to give the value up. Removes refusals, adds none.
+3. "Kept, never freed" as its own fact in a summary, beside "owned".
+   Half done (run 25): a function that hands its parameter to code the pass
+   has not read says "may be kept", and the caller keeps using the value;
+   19 ordinary fixtures stopped being refused. Not done: a function that
+   only captures its parameter in a lambda it returns still has to own it.
 4. Ownership in function types (`^own` on a function type's parameter): about
    90 of the 251 refusals in ordinary programs, with no rewrite today.
    Investigated 2026-12-18, not built:
