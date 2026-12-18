@@ -1,0 +1,27 @@
+;; expect: clean
+;; A Result whose payload sits in a box, returned by a call that was handed a
+;; fresh argument: the argument is bound and freed around the call, and the
+;; box is still freed by whoever binds the call's value.
+(defstruct Index [words : (Vec int) pos : (MutableMap int int)])
+
+(defn build-index [xs : (Vec int)] : (Result Index int)
+  (let [ws     (vec-new)
+        ps     (mutmap-new)
+        ^mut i 0]
+    (while (< i (vec-len xs))
+      (let [x (vec-get xs i)]
+        (when (< x 0) (return (Err i)))
+        (when (not (mutmap-has? ps (hash x) x))
+          (mutmap-set! ps (hash x) x (vec-len ws))
+          (vec-push! ws x)))
+      (set! i (+ i 1)))
+    (Ok (Index ws ps))))
+
+(defn main [] : int
+  (match (build-index (vec-of 5 7 5 9))
+    (Ok ix) (println (vec-len (.words ix)))
+    (Err i) (println (- 0 i)))
+  (match (build-index (vec-of 5 -7 5 9))
+    (Ok ix) (println (vec-len (.words ix)))
+    (Err i) (println (- 0 i)))
+  0)

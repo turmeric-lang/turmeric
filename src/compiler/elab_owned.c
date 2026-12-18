@@ -33658,6 +33658,32 @@ Expr *osig_build_node_release(Elab *e, Binding *v, Span span) {
     return x;
 }
 
+/* The free of the function value the local `v` holds, elaborated by name:
+ * `(tur_closure_drop (:: v ptr))`, the C function every lambda's free goes
+ * through (it does nothing for a named function's constant box). */
+Expr *osig_build_closure_drop(Elab *e, Binding *v, Span span) {
+    Arena *a = e->arena;
+    /* (through the carrier word: a cast of a function-typed NAME straight
+     * to `ptr` is a change of representation, which builds a new handle
+     * around the old one and would free that instead) */
+    Form *asw[3] = { form_sym(a, span, intern_cstr(e->st, "::")),
+                     form_sym(a, span, intern_cstr(e->st, v->name->name)),
+                     form_keyword(a, span, intern_cstr(e->st, "int")) };
+    Form *asc[3] = { form_sym(a, span, intern_cstr(e->st, "::")),
+                     form_list(a, span, asw, 3),
+                     form_sym(a, span, intern_cstr(e->st, "ptr")) };
+    Form *cl[2] = { form_sym(a, span, intern_cstr(e->st, "tur_closure_drop")),
+                    form_list(a, span, asc, 3) };
+    bool sflag = g_opt_owned_containers;
+    bool sb = g_ov_building_drop;
+    g_opt_owned_containers = true;
+    g_ov_building_drop = true;
+    Expr *x = elab_form(e, form_list(a, span, cl, 2));
+    g_ov_building_drop = sb;
+    g_opt_owned_containers = sflag;
+    return x;
+}
+
 /* The free of the local `v`, elaborated by name: `v` must be in scope.  For
  * a by-value struct, only the fields in `mask`. */
 Expr *osig_build_drop(Elab *e, Binding *v, Span span) {

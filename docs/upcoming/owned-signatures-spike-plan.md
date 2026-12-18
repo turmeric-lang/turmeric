@@ -252,6 +252,24 @@ Rules added after the first measurement:
     not free (see the next rule): a field of a field, or a field whose type
     is any of the above;
   - *a `set!` inside a form the pass does not rewrite* (`unsafe`).
+- **A call's value may view two fresh arguments.** `(unwrap-or (maybe) (dflt))`
+  is the first one's payload or the second. A view names one temporary, so
+  the second is recorded against the first: whoever binds the first to read
+  the value binds the second after it, and frees both where it frees one.
+  Before this the second was given up and never freed, with nothing said.
+  With two such arguments the value is no longer "exactly one part of the
+  first", so it cannot move a field out of it.
+- **A `match` that takes a lambda out of a heap node frees it.** The base
+  compiler frees nothing a node holds, so the binder is this pass's to free
+  at the end of the arm (unless the arm handed it on). A by-value sum's
+  lambda is still left to the base compiler, which frees the lambdas of a
+  fresh by-value sum local itself.
+- **The base compiler still frees a payload box behind a temporary.** It
+  frees the box an `Option` or `Result` keeps a struct in only when the value
+  comes straight from a call. This pass binds a fresh argument ahead of the
+  call that reads it, which put a `let` between the two; the emitter now
+  reads through that `let` (`emit_unhoist_osig_temps`, as it already did for
+  the existing implementation's).
 
   A global that holds a container, or a struct of containers, is still
   freed on reassignment and gives no warning: a container has one owner,
@@ -354,7 +372,7 @@ bash tools/spike/owned-score.sh --enable=owned-containers    # the existing work
 bash tools/spike/owned-score.sh --enable=owned-sig           # this work
 SCORE_OUT=/tmp/out bash tools/spike/owned-score.sh --enable=owned-sig   # keep per-fixture output
 SCORE_FILTER='/owned-match-take$' bash tools/spike/owned-score.sh --enable=owned-sig
-bash tools/spike/owned-probes.sh                             # 138 programs, each clean, leaking or refused as its first line says (and warning or not, where a `;; warns:` line says)
+bash tools/spike/owned-probes.sh                             # 141 programs, each clean, leaking or refused as its first line says (and warning or not, where a `;; warns:` line says)
 bash tools/spike/owned-suite.sh --enable=owned-sig           # the whole suite, flag forced on
 bash tools/spike/owned-suite.sh --enable=owned-sig --asan    # the same, every fixture program built with ASan
 TUR_OSIG_TRACE=1 ./build/tur emit-c --enable=owned-sig FILE.tur >/dev/null   # summaries, unfreed reasons
@@ -373,9 +391,9 @@ emitted C that does not compile.
 | none | 1 | 294 | 0 | 7 | 2 |
 | `--enable=owned-containers` | 274 | 30 | 0 | 0 | 0 |
 | `--enable=owned-sig`, first measurement | 105 | 89 | 110 | 0 | 0 |
-| `--enable=owned-sig`, now | 169 | 31 | 104 | 0 | 0 |
+| `--enable=owned-sig`, now | 172 | 28 | 104 | 0 | 0 |
 
-`elab_ownsig.c` is 3,542 lines (2,083 at the first measurement).
+`elab_ownsig.c` is 3,646 lines (2,083 at the first measurement).
 The default suite (`bash tests/run.sh`, flag off) was run on the tree of the
 last row below and passed, 5136 of 5136.
 
@@ -417,6 +435,7 @@ Score as rules were added (all on the same 304 programs):
 | a field of a field of a fresh struct moves out | 3,455 | 169 | 31 | 104 | 0 | 0 |
 | an instance method that needs to own a parameter is taken as written `^own` (ordinary programs: see run 19) | 3,479 | 169 | 31 | 104 | 0 | 0 |
 | a cast into a known callee is looked through; a library equality leaf only reads; a statically dispatched method is judged by its one instance (ordinary programs: see run 20) | 3,542 | 169 | 31 | 104 | 0 | 0 |
+| three leaks nothing reported: a second fresh argument a call's value may view, a lambda a `match` takes out of a node, a payload box behind a temporary | 3,646 | 172 | 28 | 104 | 0 | 0 |
 
 The count does not only go up: closing a hole turns CLEAN or LEAK programs
 into refusals (rows 4, 5 and 9). The two UNSOUND left before row 9 were not
@@ -621,7 +640,8 @@ reason, not by classifying all 99 programs.
 
 ### Why programs leak
 
-**The 31 that leak now (2026-12-18, the tree of run 20).** Each was checked
+**The 31 that leaked at run 20 (2026-12-18).** (Three of the five in the last
+row have since been fixed: 28 leak now.) Each was checked
 with `tur --enable=owned-sig check` for a warning, and against the list of
 fixtures `--enable=owned-containers` leaks on:
 
@@ -632,7 +652,7 @@ fixtures `--enable=owned-containers` leaks on:
 | only the spike leaks, with a warning: a reassigned global whose old value may still be in use | 7 | the rule chosen for the spike (TUR-W0725); the existing implementation counts uses at run time instead |
 | only the spike leaks, with a warning: "no free is built yet" for the global's type | 11 | in ten, at least one such global holds a lambda; in one (`owned-global-cstruct-sums`), all hold only containers |
 | only the spike leaks, with a warning: a field store that frees nothing | 1 | `owned-global-option-field-store` |
-| only the spike leaks, and nothing says so | 5 | `owned-ret-drops`, `owned-unwrap-or-non-container`, `owned-node-sum-closure-elem`, `owned-lambda-param-view-fresh`, `owned-container-in-mut-cell-dropped` |
+| only the spike leaks, and nothing says so | 5 | `owned-ret-drops`, `owned-unwrap-or-non-container`, `owned-node-sum-closure-elem` (these three fixed since), `owned-lambda-param-view-fresh`, `owned-container-in-mut-cell-dropped` (containers a lambda captures, or in a `^mut` local a lambda captures) |
 
 So 23 of the 31 are globals. The ten "no free is built yet" fixtures with a
 global that holds a lambda would not become clean if a free were built: a lambda taken out

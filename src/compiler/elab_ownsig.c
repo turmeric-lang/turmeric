@@ -556,6 +556,17 @@ static Expr *mk_drop(Os *os, Binding *b, Span sp) {
         os->n_drops++;
         return rel;
     }
+    if (fn_bind(b) && b->osig_fn_fate == 3) {
+        /* a lambda a `match` took out of a node (match_arms): the base
+         * compiler frees nothing a node holds, so this pass frees it */
+        Binding *tn = mk_local(e, "d", b->type, sp);
+        scope_add(e->scope, tn);
+        Expr *cd = osig_build_closure_drop(e, tn, sp);
+        if (!cd) { os->n_leak_nodrop++; return NULL; }
+        osig_retarget(cd, tn, b);
+        os->n_drops++;
+        return cd;
+    }
     if (fn_bind(b)) {
         /* a lambda nothing took: the base compiler frees one it can see
          * never left its scope; this pass adds no free of its own */
@@ -1110,7 +1121,29 @@ static void caps_settle(Os *os, const Binding *only, uint32_t from) {
     os->n_caps = w;
 }
 
-typedef struct { Binding *b; Expr *init; uint32_t live_at; } OTemp;
+/* (`co`: the other fresh arguments the same call's value may view, bound
+ * inside `b` and freed with it -- cot_add) */
+typedef struct {
+    Binding *b; Expr *init; uint32_t live_at;
+    Binding *co_b[2]; Expr *co_init[2]; uint32_t n_co;
+} OTemp;
+/* A call's value may view more than one of its arguments -- `(unwrap-or o d)`
+ * is `o`'s payload or `d`.  When two of them are fresh, the reader of the
+ * value has to keep both alive, and a view names one temporary (OVal.temp).
+ * The others are recorded here against that one: whoever binds it binds
+ * them too, in argument order, and frees them where it frees it. */
+typedef struct { Expr **primary; Expr **extra; } CoTemp;
+static CoTemp *g_cot;
+static uint32_t g_n_cot, g_cap_cot;
+static bool cot_ok(Os *os, Expr **primary, Expr **extra);
+static void cot_add(Expr **primary, Expr **extra) {
+    if (g_n_cot == g_cap_cot) {
+        g_cap_cot = g_cap_cot ? g_cap_cot * 2 : 16;
+        g_cot = (CoTemp *)realloc(g_cot, g_cap_cot * sizeof *g_cot);
+    }
+    g_cot[g_n_cot].primary = primary;
+    g_cot[g_n_cot++].extra = extra;
+}
 static OTemp temp_open(Os *os, Expr **slot);
 static void temp_close(Os *os, Expr **reader, OTemp t);
 
@@ -1267,8 +1300,16 @@ static void unstamp(Expr *x) {
 
 /* An OWNED value at `slot` becomes a hidden owner: the slot now reads it.
  * The caller wraps the reader with temp_close. */
+static bool cot_ok(Os *os, Expr **primary, Expr **extra) {
+    uint32_t n = 0;
+    if (!primary || !extra || !*extra) return false;
+    if ((*extra)->type.kind == TY_FN || lambda_struct_in_effect_fn(os, &(*extra)->type)) return false;
+    if ((*primary)->type.kind == TY_FN || lambda_struct_in_effect_fn(os, &(*primary)->type)) return false;
+    for (uint32_t i = 0; i < g_n_cot; i++) if (g_cot[i].primary == primary) n++;
+    return n < 2;
+}
 static OTemp temp_open(Os *os, Expr **slot) {
-    OTemp t = { NULL, NULL, os->n_live };
+    OTemp t = { NULL, NULL, os->n_live, { NULL, NULL }, { NULL, NULL }, 0 };
     /* (a function value is not hoisted: the base compiler frees a lambda
      * it can see never leaves its expression) */
     if (os->dry || (*slot)->type.kind == TY_FN || lambda_struct_in_effect_fn(os, &(*slot)->type)) {
@@ -1292,6 +1333,24 @@ static OTemp temp_open(Os *os, Expr **slot) {
     live_push(os, t.b);
     os->n_temps++;
     os->frees = true;
+    for (uint32_t i = 0; i < g_n_cot && t.n_co < 2; i++) {
+        if (g_cot[i].primary != slot) continue;
+        Expr **xs = g_cot[i].extra;
+        g_cot[i].primary = NULL;
+        Binding *cb = mk_local(e, "t", (*xs)->type, (*xs)->span);
+        t.co_init[t.n_co] = *xs;
+        unstamp(*xs);
+        *xs = mk_var(e, cb, t.co_init[t.n_co]->span);
+        cb->osig_role = ROLE_OWNER;
+        cb->osig_moved = MV_NO;
+        cb->osig_fmoved = 0;
+        cb->osig_shell = false;
+        cb->osig_captured = false;
+        cb->osig_param_idx = 0;
+        live_push(os, cb);
+        os->n_temps++;
+        t.co_b[t.n_co++] = cb;
+    }
     return t;
 }
 static void temp_close(Os *os, Expr **reader, OTemp t) {
@@ -1304,8 +1363,22 @@ static void temp_close(Os *os, Expr **reader, OTemp t) {
             os->n_live--;
             break;
         }
-    if (t.b->osig_moved == MV_NO && !os->dead) place_drops(os, reader, &t.b, 1);
+    for (uint32_t c = 0; c < t.n_co; c++)
+        for (uint32_t i = t.live_at; i < os->n_live; i++)
+            if (os->live[i] == t.co_b[c]) {
+                memmove(&os->live[i], &os->live[i + 1], (os->n_live - i - 1) * sizeof *os->live);
+                os->n_live--;
+                break;
+            }
+    Binding *bs[3];
+    uint32_t nb = 0;
+    if (t.b->osig_moved == MV_NO) bs[nb++] = t.b;
+    for (uint32_t c = 0; c < t.n_co; c++)
+        if (t.co_b[c]->osig_moved == MV_NO) bs[nb++] = t.co_b[c];
+    if (nb && !os->dead) place_drops(os, reader, bs, nb);
     unstack(*reader);
+    for (uint32_t c = t.n_co; c-- > 0;)
+        *reader = mk_let1(e, t.co_b[c], t.co_init[c], *reader, t.co_init[c]->span);
     *reader = mk_let1(e, t.b, t.init, *reader, t.init->span);
 }
 
@@ -1828,7 +1901,7 @@ static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
     OTemp temps[16];
     uint32_t n_temps = 0;
     OVal pass = OV_NONE, viewed = OV_NONE;
-    bool have_viewed = false;
+    bool have_viewed = false, multi_viewed = false;
     bool tr_res = tracked(os, &c->type);
 
     /* the function value called, when it is one: it has to stay alive while
@@ -2008,8 +2081,15 @@ static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
             consume_param(os, os->cur->fd->params[i], (*as)->span, NULL);
         bool views = known && tr_res && ret != R_OWNED && ret != R_BOT && (ret_params & bit);
         if (views && have_viewed) {
-            /* the value may view a second argument: one this walk cannot
-             * name, so that argument is never freed here */
+            /* the value may view a second argument.  A fresh one beside a
+             * fresh first is bound and freed with it (cot_add); any other is
+             * one this walk cannot name, and is never freed here */
+            Expr **xs = v.k == OM_OWNED ? as : (v.k == OM_VIEW ? v.temp : NULL);
+            multi_viewed = true;
+            if (xs && viewed.temp && cot_ok(os, viewed.temp, xs)) {
+                if (!os->dry) cot_add(viewed.temp, xs);
+                continue;
+            }
             g_give_span = (*as)->span;
             give(os, v);
             continue;
@@ -2064,7 +2144,9 @@ static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
             r.field = 0;
             /* a getter: the value is exactly one part of the argument, so it
              * can move out of an argument that ends here */
-            if (viewed_whole && viewed_ty && c_field && c_field <= 31 && !borrowy(viewed_ty) &&
+            if (multi_viewed) {
+                /* (one of two arguments: not exactly a part of the first) */
+            } else if (viewed_whole && viewed_ty && c_field && c_field <= 31 && !borrowy(viewed_ty) &&
                 (osig_struct_owned_fields(os->e, viewed_ty) & (1u << (c_field - 1)))) {
                 r.field = c_field;
                 r.deep = false;
@@ -2187,7 +2269,7 @@ static void scope_end(Os *os, uint32_t from, Expr **bodyp, Span sp) {
     if (!os->dry)
         for (uint32_t i = from; i < os->n_live; i++) {
             Binding *b = os->live[i];
-            if (!fn_bind(b) || b->osig_fn_fate == 2) continue;
+            if (!fn_bind(b) || b->osig_fn_fate == 2 || b->osig_fn_fate == 3) continue;
             bool owned_here = b->osig_role == ROLE_OWNER && b->osig_moved == MV_NO &&
                               !b->osig_captured && b->type.kind == TY_FN && !b->is_poly_fn;
             b->osig_fn_fate = (owned_here && !b->osig_plain) ? 1 : 0;
@@ -2276,6 +2358,23 @@ static OVal walk_let(Os *os, Expr **slot, SCtx ctx) {
                     bind_role(os, t, OV_OWNED);
                     v.root = t;
                     os->n_temps++;
+                    /* (...and the other fresh arguments the value may view,
+                     * after it: cot_add) */
+                    for (uint32_t ci = 0; ci < g_n_cot; ci++) {
+                        if (g_cot[ci].primary != v.temp) continue;
+                        Expr **xs = g_cot[ci].extra;
+                        g_cot[ci].primary = NULL;
+                        Binding *ct = mk_local(e, "t", (*xs)->type, lb->init->span);
+                        extra = (LetBinding *)realloc(extra, (n_extra + 1) * sizeof *extra);
+                        extra_at = (uint32_t *)realloc(extra_at, (n_extra + 1) * sizeof *extra_at);
+                        extra[n_extra].binding = ct;
+                        extra[n_extra].init = *xs;
+                        extra_at[n_extra++] = i;
+                        ct->let_init = *xs;
+                        *xs = mk_var(e, ct, lb->init->span);
+                        bind_role(os, ct, OV_OWNED);
+                        os->n_temps++;
+                    }
                 }
                 v.temp = NULL;
             }
@@ -2404,7 +2503,11 @@ static OVal match_arms(Os *os, Expr *x, OVal sv, bool take, bool boxed, SCtx ctx
             if (!pb) continue;
             OVal pv = { OM_VIEW, sv.k == OM_VIEW ? sv.root : NULL, false, NULL, 0,
                         sv.k == OM_VIEW && sv.deep, false };
-            if (takes && tracked(os, &pb->type) && !borrowy(&pb->type)) { pv = OV_OWNED; took = true; }
+            if (takes && tracked(os, &pb->type) && !borrowy(&pb->type)) {
+                pv = OV_OWNED;
+                took = true;
+                if (boxed && !os->dry && fn_bind(pb)) pb->osig_fn_fate = 3;
+            }
             else if (sv.k == OM_VIEW && sv.whole && sv.root && !sv.temp && arm->pattern.ctor &&
                      arm->pattern.ctor->n_fields == 1 && tracked(os, &pb->type) && !borrowy(&pb->type))
                 pv.field = FLD_PAYLOAD;   /* the constructor's one payload */
@@ -2478,7 +2581,7 @@ static OVal walk_match(Os *os, Expr **slot, SCtx ctx) {
     OVal sv = walk(os, &x->as.match_.scrutinee, SX_USE);
     const Type *sty = &x->as.match_.scrutinee->type;
     bool str = tracked(os, sty);
-    OTemp tmp = { NULL, NULL, 0 };
+    OTemp tmp = { NULL, NULL, 0, { NULL, NULL }, { NULL, NULL }, 0 };
     bool have_tmp = false;
     /* A fresh scrutinee is owned by the match: a hidden owner. */
     if (str && (sv.k == OM_OWNED || (sv.k == OM_VIEW && sv.temp))) {
@@ -3441,6 +3544,7 @@ void elab_ownsig_program(Elab *e, Expr **items, uint32_t n_items) {
     for (uint32_t i = 0; i < sl.n; i++) scan_visit(*sl.v[i], NULL);
     g_n_kept_warned = 0;
     g_n_setdrop = 0;
+    g_n_cot = 0;
     g_resume_once = cps_compile_is_whole_program();
     for (uint32_t i = 0; i < sl.n && g_resume_once; i++)
         if (cps_item_has_multishot(*sl.v[i])) g_resume_once = false;

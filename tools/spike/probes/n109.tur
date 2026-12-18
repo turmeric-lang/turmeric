@@ -1,0 +1,14 @@
+;; expect: clean
+;; A match takes a lambda out of a heap node it owns (a taken element, a fresh
+;; value): the lambda is freed at the end of the arm, with the node.
+(defdata M (Both (Vec int) (fn [int] int)) (No))
+(defn mk [k : int] : M
+  (Both (vec-of 1 2 k) (fn [x : int] : int (+ x k))))
+(defn main [] : int
+  (let [v : (Vec M) (vec-new)]
+    (vec-push! v (mk 4))
+    (vec-push! v (mk 5))
+    (println (match (vec-pop! v) (Both xs f) (f (vec-len xs)) (No) -1))
+    (println (match (mk 2) (Both xs f) (f (vec-len xs)) (No) -1))
+    (println (vec-len v)))
+  0)

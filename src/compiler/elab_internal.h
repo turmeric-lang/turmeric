@@ -2649,6 +2649,7 @@ bool osig_type_unboxed_sum(Elab *e, const Type *t);
 Expr *osig_build_drop(Elab *e, Binding *v, Span span);
 Expr *osig_build_drop_fields(Elab *e, Binding *v, uint32_t mask, Span span);
 Expr *osig_build_node_release(Elab *e, Binding *v, Span span);
+Expr *osig_build_closure_drop(Elab *e, Binding *v, Span span);
 uint32_t osig_struct_owned_fields(Elab *e, const Type *t);
 bool osig_type_boxed_sum(Elab *e, const Type *t);
 /* Field `fi` of the by-value struct `t` is a by-value struct that owns

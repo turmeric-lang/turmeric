@@ -1,0 +1,25 @@
+;; expect: clean
+;; The value of a call may view either of two fresh arguments: both are bound
+;; by whoever reads the value, and both are freed after it.
+(defn maybe-vec [n : int] : (Option (Vec int))
+  (if (< n 0) (None) (Some (vec-of n n))))
+(defn dflt [] : (Vec int) (vec-of 1 2 3))
+(defn vec-local [n : int] : int
+  (vec-len (unwrap-or (maybe-vec n) (dflt))))
+(defn vec-let [n : int] : int
+  (let [x (unwrap-or (maybe-vec n) (dflt))]
+    (+ (vec-len x) (vec-get x 0))))
+(defn vec-disc [n : int] : int
+  (do (unwrap-or (maybe-vec n) (dflt)) n))
+(defn vec-match [n : int] : int
+  (if (> (vec-len (unwrap-or (maybe-vec n) (dflt))) 2) 1 0))
+(defn main [] : int
+  (println (vec-local 2))
+  (println (vec-local -2))
+  (println (vec-let 2))
+  (println (vec-let -2))
+  (println (vec-disc 2))
+  (println (vec-disc -2))
+  (println (vec-match 2))
+  (println (vec-match -2))
+  0)

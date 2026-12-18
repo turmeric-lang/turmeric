@@ -4143,10 +4143,42 @@ static const Expr *emit_unhoist_owned_args(const Expr *x) {
     }
     return c && c->kind == EX_CALL ? c : x;
 }
+/* owned-sig: the same for the lets its pass binds a temporary in.  An
+ * argument that is a fresh value is bound ahead of the call that reads it,
+ * and the call's own value is bound so the argument can be freed after it:
+ *   (let [__osig_tN ARG] (let [__osig_rM (f __osig_tN)] (do DROPS __osig_rM)))
+ * The value is the call's.  The inner let does not free that value's payload
+ * box (it hands the local out as its value), so whoever binds the whole
+ * expression is the box's one owner, as it is of a bare call's. */
+static const Expr *emit_unhoist_osig_temps(const Expr *x) {
+    if (!g_opt_owned_sig) return x;
+    for (int guard = 0; guard < 16; guard++) {
+        const Expr *l = x;
+        while (l && l->kind == EX_ASCRIBE) l = l->as.ascribe_.inner;
+        if (!l || l->kind != EX_LET || l->as.let_.n != 1) return x;
+        const Binding *b = l->as.let_.bindings[0].binding;
+        if (!b || !b->name) return x;
+        if (strncmp(b->name->name, "__osig_t", 8) == 0) {
+            x = l->as.let_.body;
+            continue;
+        }
+        if (strncmp(b->name->name, "__osig_r", 8) != 0) return x;
+        const Expr *d = l->as.let_.body;
+        while (d && d->kind == EX_ASCRIBE) d = d->as.ascribe_.inner;
+        if (!d || d->kind != EX_DO || d->as.do_.n == 0) return x;
+        const Expr *v = d->as.do_.items[d->as.do_.n - 1];
+        while (v && v->kind == EX_ASCRIBE) v = v->as.ascribe_.inner;
+        if (!v || v->kind != EX_VAR || v->as.var.binding != b) return x;
+        x = l->as.let_.bindings[0].init;
+    }
+    return x;
+}
 static bool emit_init_owns_fresh_sum(EmitCtx *ctx, const Expr *init) {
     for (int depth = 0; depth < 8; depth++) {
         while (init && init->kind == EX_ASCRIBE) init = init->as.ascribe_.inner;
         init = emit_unhoist_owned_args(init);
+        init = emit_unhoist_osig_temps(init);
+        while (init && init->kind == EX_ASCRIBE) init = init->as.ascribe_.inner;
         if (!init || init->kind != EX_CALL) return false;
         if (emit_call_returns_fresh_sum_box(ctx, init)) return true;
         /* A take of a boxed element (`vec-pop!`, ...) hands its payload over

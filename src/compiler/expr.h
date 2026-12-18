@@ -1270,7 +1270,9 @@ struct Binding {
     bool                osig_lent;       /* a let-bound lambda captured it at some point */
     uint8_t             osig_fn_fate;    /* a let-bound lambda: 0 the base compiler decides whether its
                                           * scope frees it; 1 it does (still owned there, never handed
-                                          * on); 2 it does not (moved into another owner) */
+                                          * on); 2 it does not (moved into another owner); 3 a `match`
+                                          * binder that took a lambda out of a node the base compiler
+                                          * frees nothing of: the owned-sig pass frees it */
     uint32_t            osig_param_idx;  /* 1-based, for a parameter */
     struct Expr        *osig_first_move; /* where it was first moved */
     /* owned-containers-plan R1: every value this function returns is a
