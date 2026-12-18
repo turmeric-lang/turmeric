@@ -1,0 +1,24 @@
+;; expect: leak
+;; An element handed on as a plain word (a cast to `int`), then overwritten.
+(defn stash! [v : (Vec int)] : int
+  ```c
+  static int64_t kept = 0;
+  if (v) kept = (int64_t)(intptr_t)v;
+  return kept;
+  ```)
+(defn kept-word [] : int
+  (stash! (:: 0 (Vec int))))
+(defn kept-len [] : int
+  (vec-len (:: (kept-word) (Vec int))))
+(defn keep-int! [w : int] : int
+  ```c
+  static int64_t kept2 = 0;
+  if (w) kept2 = w;
+  return kept2;
+  ```)
+(defn main [] : int
+  (let [vv (vec-of (vec-of 1 2 3))]
+    (keep-int! (:: (vec-get vv 0) int))
+    (vec-set! vv 0 (vec-of 9))
+    (println (vec-len (:: (keep-int! 0) (Vec int)))))
+  0)

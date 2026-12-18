@@ -1,0 +1,21 @@
+;; expect: clean
+;; warns: TUR-W0725
+;; A field of a global struct handed to inline C, then the field reassigned:
+;; the field store must keep the old vector.
+(defn stash! [v : (Vec int)] : int
+  ```c
+  static int64_t kept = 0;
+  if (v) kept = (int64_t)(intptr_t)v;
+  return kept;
+  ```)
+(defn kept-word [] : int
+  (stash! (:: 0 (Vec int))))
+(defn kept-len [] : int
+  (vec-len (:: (kept-word) (Vec int))))
+(defstruct Box [items : (Vec int) n : int])
+(def ^mut gb : Box (Box (vec-of 1 2 3) 1))
+(defn main [] : int
+  (stash! (.items gb))
+  (set! (.items gb) (vec-of 4 5))
+  (println (kept-len))
+  0)

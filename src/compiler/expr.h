@@ -1266,6 +1266,10 @@ struct Binding {
     bool                osig_deep;       /* a view that reaches into a container's elements */
     bool                osig_volatile;   /* a lambda that outlives the call discards parts of it */
     bool                osig_captured;
+    bool                osig_given;      /* handed to code the pass has not read, or aliased by a
+                                          * name it does not follow: it frees nothing of it */
+    bool                osig_gkept;      /* a global so handed on: a `set!` keeps what it held */
+    struct Binding     *osig_gsrc;       /* a view of a global: which one (see OVal.g) */
     bool                osig_plain;      /* a lambda read as a plain value (not called, lent or aliased) */
     bool                osig_lent;       /* a let-bound lambda captured it at some point */
     uint8_t             osig_fn_fate;    /* a let-bound lambda: 0 the base compiler decides whether its

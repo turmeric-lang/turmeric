@@ -179,6 +179,36 @@ Rules added after the first measurement:
   parameters -- except a function value: inline C anywhere, the library's
   too, may keep a function argument it was not declared to borrow or own
   (the base compiler reads inline C the same way).
+- **What was handed on is not freed, whole or in part.** A value is handed
+  on when it goes to code the pass has not read (inline C outside the
+  library, a function it could not check, a cast to a plain word), or when
+  it gets a second name the pass does not follow (a reassigned parameter, a
+  local that may view either of two owners). Whoever got it may still hold
+  it, or a part of it, so from then on the pass frees nothing it reaches:
+  - a local handed on is not freed where its scope ends (as before);
+  - an operation that discards its elements (overwrite, remove, drop the
+    last) frees no element. This is decided when the function's walk is
+    over, so an overwrite written above the hand-over in a loop is covered;
+  - a container whose owner the pass cannot name -- what unread code
+    returned, a plain word cast back, a field of a struct it does not track
+    -- is treated the same way;
+  - a callee that discards elements of its parameter, and a lambda that
+    discards elements of a variable it captured, are already written to
+    free them. Calling one on such a container, or making such a lambda
+    over it, is refused. A lambda that hands on a variable it captured says
+    so in its summary, and the function that made it takes every container
+    the lambda captured as handed on;
+  - a global handed on keeps its old value at a `set!`, at a field store
+    and at an element overwrite, and the compiler says so (`TUR-W0725`).
+    Which global a view is of travels with the view, through locals and
+    through a getter's summary; a view that may be of any global keeps
+    them all. Functions are walked in file order, so whether a global's old
+    value is freed is settled after the last one;
+  - unread code is taken to reach only what it was handed. A global that
+    an unread Turmeric body names is kept for that reason. Inline C is
+    taken not to reach a Turmeric global it was not given.
+
+  Probes `n112` to `n132`. This was hole 20.
 - **A lambda that captures is a value with one owner**, like a vector. A
   named function and a lambda that captures nothing are constants: any
   number of places may hold one. So a `(Vec (fn ...))` or a
@@ -404,7 +434,7 @@ bash tools/spike/owned-score.sh --enable=owned-containers    # the existing work
 bash tools/spike/owned-score.sh --enable=owned-sig           # this work
 SCORE_OUT=/tmp/out bash tools/spike/owned-score.sh --enable=owned-sig   # keep per-fixture output
 SCORE_FILTER='/owned-match-take$' bash tools/spike/owned-score.sh --enable=owned-sig
-bash tools/spike/owned-probes.sh                             # 143 programs, each clean, leaking or refused as its first line says (and warning or not, where a `;; warns:` line says)
+bash tools/spike/owned-probes.sh                             # 164 programs, each clean, leaking or refused as its first line says (and warning or not, where a `;; warns:` line says)
 bash tools/spike/owned-suite.sh --enable=owned-sig           # the whole suite, flag forced on
 bash tools/spike/owned-suite.sh --enable=owned-sig --asan    # the same, every fixture program built with ASan
 TUR_OSIG_TRACE=1 ./build/tur emit-c --enable=owned-sig FILE.tur >/dev/null   # summaries, unfreed reasons
@@ -425,7 +455,7 @@ emitted C that does not compile.
 | `--enable=owned-sig`, first measurement | 105 | 89 | 110 | 0 | 0 |
 | `--enable=owned-sig`, now | 173 | 27 | 104 | 0 | 0 |
 
-`elab_ownsig.c` is 3,741 lines (2,083 at the first measurement).
+`elab_ownsig.c` is 4,005 lines (2,083 at the first measurement).
 The default suite (`bash tests/run.sh`, flag off) was run on the tree of the
 last row below and passed, 5136 of 5136.
 
@@ -470,6 +500,7 @@ Score as rules were added (all on the same 304 programs):
 | three leaks nothing reported: a second fresh argument a call's value may view, a lambda a `match` takes out of a node, a payload box behind a temporary | 3,646 | 172 | 28 | 104 | 0 | 0 |
 | a leaving lambda owns a consumed parameter it captures; a container a lambda takes has moved (the other path frees it); a lambda a call handed back is freed where its scope ends -- **unsound in the whole suite (run 22), replaced by the next row** | 3,649 | 174 | 26 | 104 | 0 | 0 |
 | ... the last of those only for a callee the pass can vouch for | 3,741 | 173 | 27 | 104 | 0 | 0 |
+| what was handed on is not freed, whole or in part (hole 20: seven use-after-frees no fixture reaches) | 4,005 | 173 | 27 | 104 | 0 | 0 |
 
 The count does not only go up: closing a hole turns CLEAN or LEAK programs
 into refusals (rows 4, 5 and 9). The two UNSOUND left before row 9 were not
@@ -510,6 +541,7 @@ enable `owned-containers` themselves are left out, which leaves 4,831.
 | 21 (three leaks nothing reported; built and run with ASan) | 4,644 | 170 | 7 | 0 | 11 |
 | 22 (a lambda a call handed back freed on the pass's word alone; ASan) -- **one new wrong answer, a use after free** | 4,642 | 170 | 8 | 0 | 12 |
 | 23 (... only from a callee the pass vouches for; ASan) | 4,644 | 170 | 7 | 0 | 11 |
+| 24 (what was handed on is not freed, whole or in part; ASan) | 4,644 | 170 | 7 | 0 | 11 |
 
 (SNAPSHOT: the program is right and only its `expected.c` differs. Run 5 has
 one more fixture, added with it. Runs 9 to 11's own summaries say 4,569 or 4,568 (run 12's says 4,572, run 13's 4,569, runs 14 and 15's 4,572, run 16's 4,571, runs 17 and 18's 4,572, run 19's 4,619): the
@@ -547,6 +579,16 @@ says 4,641.
 
 Run 23, with the narrowed rule, has the same seven WRONG, 170 refused and
 11 snapshots as run 21, fixture for fixture. Its own summary says 4,642.
+
+Run 24 is the rule for hole 20. Its lists of refused, WRONG, snapshot and
+ASan-reporting fixtures are the same as run 23's, fixture for fixture, and
+the owned score's per-fixture output (leak sizes included) is byte for byte
+the committed one: the rule costs the fixtures nothing, because no fixture
+hands a container to unread code and then replaces it. That is also why no
+run before it could find the hole. Its own summary says 4,643 of 4,831
+(one fixture more than run 23; one `PASS` line ran into another). Run 24
+and the flag-off run were made before a text-only change to `tur explain
+TUR-W0725`; the probes and the owned score were run again after it.
 
 Run 19's 47 fixtures that went from refused to passing were also built
 with ASan and run one by one, since the suite compares output only: no
@@ -913,6 +955,36 @@ this pass, not by a test:
     nor movable here. (It is both now, in a program with no multi-shot
     construct: the rule under "an owner live across a `perform`" above.)
 
+20. **Handing a value on stopped its scope-end free and nothing else.** The
+    rule "inline C may keep an argument" meant the caller never freed that
+    argument. An overwrite could still free an element of it, and a `set!`
+    could still free a global. Seven programs, written to attack a
+    different change, were use-after-frees on the committed code:
+    a global passed to inline C that keeps the word and then reassigned;
+    an element of a local or global vector passed the same way and then
+    overwritten (straight-line and in a loop); the same with the overwrite
+    or the hand-over inside a lambda; and one with no inline C at all --
+    `(set! p vv)` on a reassignable parameter gives one vector two names,
+    and an overwrite through `p` freed what a view through `vv` still read.
+    The existing implementation refuses the six that pass an element or a
+    global to inline C (`TUR-E0720`); the seventh is a use-after-free under
+    it as well. No fixture and none of the 143 probes did any of this, so
+    no whole-suite run could have caught it. Closed by "what was handed on
+    is not freed, whole or in part" above: of the seven, four now leak, two
+    keep the global's old value with a warning, and one is refused. Probes
+    `n112` to `n132` are these seven and fourteen variants (through a
+    getter, a local view, a cast to `int`, a callee, a global struct's
+    field, a mutable map, a function defined below the `set!`).
+
+    The change it was found against did not land. It let a function whose
+    parameter reaches unread code say "may be kept" in its summary instead
+    of taking the parameter over, which stopped 21 of the 170 refused
+    ordinary fixtures being refused. As written it was unsound in two more
+    ways (the kept parameter could be a global's value; the function could
+    alias it through a reassigned parameter and free its elements). It
+    needs to be limited to hand-overs to unread code and rebuilt on the
+    rule above before it is measured again.
+
 The rule that lets a lambda take the container it captures was attacked
 with probes before its first whole-suite run. Three use-after-frees, none
 committed: a `defer` that reads the container at scope exit, after the
@@ -936,7 +1008,12 @@ Soundness (a program this accepts may still be wrong):
   library leaf that stores an argument and is not in the table breaks the
   rule. Inline C outside the library no longer gets that trust for its
   arguments (hole 12), but a container it is declared to return is still
-  taken as the caller's to free.
+  taken as the caller's to free: inline C that returns one of its arguments
+  under an owning type gives one container two owners, and an overwrite
+  through one frees what the other reads (a use-after-free, tried). The
+  language's rule for inline C is that such a result is fresh; nothing
+  checks it. Inline C is also taken not to reach a Turmeric global it was
+  not handed.
 - **Unchecked code and function values.** An unchecked body is kept away
   from functions that free under it only for calls by name and through a
   dictionary. A lambda that discards a container's elements, handed to an

@@ -1,0 +1,12 @@
+;; expect: leak
+;; A view of one of two vectors (an `if` picks), then an overwrite of the
+;; first: the overwrite must not free what the view may read.
+(defn pick [c : int] : int
+  (let [a (vec-of (vec-of 1 2 3))
+        b (vec-of (vec-of 4 5))
+        x (if (> c 0) (vec-get a 0) (vec-get b 0))]
+    (vec-set! a 0 (vec-of 9))
+    (vec-len x)))
+(defn main [] : int
+  (println (pick 1))
+  0)

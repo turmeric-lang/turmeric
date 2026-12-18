@@ -1,0 +1,20 @@
+;; expect: leak
+;; A value read out of a mutable map and handed to inline C, then replaced
+;; under the same key.
+(defn stash! [v : (Vec int)] : int
+  ```c
+  static int64_t kept = 0;
+  if (v) kept = (int64_t)(intptr_t)v;
+  return kept;
+  ```)
+(defn kept-word [] : int
+  (stash! (:: 0 (Vec int))))
+(defn kept-len [] : int
+  (vec-len (:: (kept-word) (Vec int))))
+(defn main [] : int
+  (let [m (:: (mutmap-new) (MutableMap int (Vec int)))]
+    (mutmap-set! m 1 1 (vec-of 1 2 3))
+    (stash! (mutmap-get m 1 1))
+    (mutmap-set! m 1 1 (vec-of 9))
+    (println (kept-len)))
+  0)

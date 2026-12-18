@@ -69,6 +69,8 @@ typedef struct {
                       * the container discards any */
     bool     nul;    /* BOT: the null of a tracked type, not a path that never
                       * gets here */
+    Binding *g;      /* VIEW with root g_groot: the global viewed; &g_gnone: no
+                      * global (a value of unknown origin); NULL: any of them */
 } OVal;
 
 typedef struct OsFn {
@@ -84,6 +86,11 @@ typedef struct OsFn {
     bool     g_reads;     /* may read one */
     bool     calls_param; /* calls a function-typed parameter */
     bool     ret_g;       /* its value may view a global */
+    Binding *ret_gb;      /* ... this one (OVal.g), when ret_gb_top is not set */
+    bool     ret_gb_top;  /* ... any of them */
+    bool     gives_cap;   /* a lambda: it hands a variable it captured (or a part)
+                           * to code this pass has not read, or aliases it */
+    bool     frees_cap;   /* a lambda: it frees elements of a variable it captured */
     bool     tr_ret;      /* its value is of a tracked type */
     bool     performs;    /* may perform an effect (itself or a callee) */
     uint32_t inval;       /* the parameters it discards parts of (overwrite, remove) */
@@ -103,6 +110,11 @@ typedef struct OsFn {
  * bound (only called, or lent to functions that are done with it when they
  * return) it borrows `b`, and `b` is freed after it like any other local. */
 typedef struct OCap { Binding *l, *b; Span sp; } OCap;
+/* An operation that discards elements of a container, by what frees them:
+ * the operation itself once this pass patches it (EOP_ELEM, `c`), or a
+ * callee or lambda already patched to (EOP_CODE). */
+enum { EOP_ELEM, EOP_CODE };
+typedef struct OEop { Expr *c; Binding *root, *g; uint8_t kind; Span sp; } OEop;
 typedef struct {
     Elab    *e;
     bool     dry;
@@ -117,6 +129,9 @@ typedef struct {
     bool     gen_give;
     uint32_t force_mask;   /* mk_drop: free exactly these fields of a struct */
     bool     g_sets, g_reads, calls_param, ret_g, performs;
+    Binding *ret_gb;
+    bool     ret_gb_top, gives_cap, frees_cap;
+    struct OEop *eops; uint32_t n_eops, cap_eops;   /* element discards, settled at the function's end */
     uint32_t inval;
     bool     inval_cap, g_disc, ret_deep, ret_null;
     uint32_t ret_fld;     /* the part every value noted so far is (0 before any) */
@@ -136,6 +151,21 @@ static bool    g_changed;
 static bool    g_trace;
 static Binding g_dry_owner;   /* stands for a hidden temporary on a dry walk */
 static Binding g_groot;       /* what a view of a global (or of an unknown call's value) views */
+/* Which global a view of g_groot views (OVal.g, Binding.osig_gsrc): the
+ * global itself; &g_gnone for a value of unknown origin that is no global's
+ * (a plain word cast back, what unread code returned); NULL for "any of
+ * them".
+ *
+ * A value handed to code this pass has not read -- inline C, a function it
+ * could not check, an erasing cast -- may be kept there.  From then on the
+ * pass frees nothing reachable from it: a local so handed on is never freed
+ * (osig_captured), an element operation on it frees no element
+ * (osig_given, eops_settle), and a global so handed on keeps its old value
+ * at a `set!` (osig_gkept), which is said (KEPT_GIVEN).  Unread code is
+ * taken to reach only what it was handed -- a global an unread Turmeric body
+ * names is kept for that reason (opq_visit). */
+static Binding g_gnone;
+static bool    g_all_gkept;   /* a view of "any global" was handed on: every global is kept */
 /* The program can start a thread: it defines something from one of the
  * stdlib modules that do (the base compiler's own test, passes/cps.c).
  * Another thread may then be reading what a plain `^mut` global holds, so
@@ -162,7 +192,7 @@ static bool    g_final;       /* the summaries have converged */
  *   KEPT_FIELD    the `set!` stores into a field of the global that a
  *                 field store does not free (a field of a field, a value
  *                 of one of the kinds above). */
-enum { KEPT_THREADS, KEPT_SHARED, KEPT_NO_FREE, KEPT_FORM, KEPT_FIELD };
+enum { KEPT_THREADS, KEPT_SHARED, KEPT_NO_FREE, KEPT_FORM, KEPT_FIELD, KEPT_GIVEN };
 static const Binding **g_kept_warned;
 static uint32_t g_n_kept_warned, g_cap_kept_warned;
 static void warn_kept(const Binding *g, Span sp, int why) {
@@ -194,7 +224,11 @@ static void warn_kept(const Binding *g, Span sp, int why) {
     diag_emit_with_code(DIAG_WARNING, sp, TUR_W0725_GLOBAL_KEEPS_REPLACED,
                         "'%s' is not freed when it is reassigned: %s, so the old value leaks "
                         "(said once per global; `tur explain TUR-W0725`)", nm,
-                        why == KEPT_SHARED ? "a copy of the value it held, or a call through it, "
+                        why == KEPT_GIVEN ? "its value, or a part of it, is handed to code the "
+                                            "owned-sig pass has not read (inline C, a function it "
+                                            "could not check, a cast to a plain word), which may "
+                                            "still hold it"
+                        : why == KEPT_SHARED ? "a copy of the value it held, or a call through it, "
                                              "may still be in use, and nothing counts those"
                         : why == KEPT_NO_FREE ? "no free is built yet for a value of its type"
                         : "this `set!` is inside a form the owned-sig pass does not rewrite");
@@ -203,8 +237,8 @@ static bool    g_unk_performs;
 static bool    g_unk_disc;
 static bool    g_unk_inval;   /* a call nobody can name may discard parts of an argument */
 
-static const OVal OV_NONE = { OM_NONE, NULL, false, NULL, 0, false, false };
-static const OVal OV_OWNED = { OM_OWNED, NULL, false, NULL, 0, false, false };
+static const OVal OV_NONE = { OM_NONE, NULL, false, NULL, 0, false, false, NULL };
+static const OVal OV_OWNED = { OM_OWNED, NULL, false, NULL, 0, false, false, NULL };
 
 /* ---- tables: the declarations of the inline-C leaves ------------------- */
 
@@ -838,6 +872,17 @@ static void ret_note_f(Os *os, uint8_t k, uint32_t params, uint32_t fld) {
     os->ret_params |= params;
 }
 
+/* The function's value may view the global `g` (OVal.g). */
+static void gb_merge(Binding **cur, bool *top, Binding *g) {
+    if (*top) return;
+    if (!g) { *top = true; return; }
+    if (!*cur) *cur = g;
+    else if (*cur != g) *top = true;
+}
+static void ret_g_note(Os *os, Binding *g) {
+    os->ret_g = true;
+    gb_merge(&os->ret_gb, &os->ret_gb_top, g);
+}
 /* Give a value up without saying to whom: it is never freed here. */
 static void refuse(Os *os, Span sp, const char *why, const Binding *b, const Type *t);
 /* The function needs to own parameter `p` (or a part of it): its summary
@@ -893,9 +938,122 @@ static void why_unfreed(Os *os, const char *why, const Binding *b, Span sp) {
             b && b->name ? b->name->name : "?", (unsigned)sp.line, b ? type_name(b->type) : "?",
             b && elab_type_is_ground(&b->type) ? ", ground" : "");
 }
-static void give(Os *os, OVal v) {
+/* ---- what was handed on is not freed ----------------------------------- */
+
+static bool gkept(const Binding *g) { return g_all_gkept || (g && g->osig_gkept); }
+/* The global `g` (OVal.g: NULL any, &g_gnone none) is handed on. */
+static void gkeep(Os *os, Binding *g) {
+    if (g == &g_gnone) return;
+    if (!g) {
+        if (g_all_gkept) return;
+        g_all_gkept = true;
+        g_changed = true;
+        if (g_trace) fprintf(stderr, "osig: every global is kept (a view of any of them is handed on)\n");
+        return;
+    }
+    if (g->osig_gkept || !g->is_global || g->source_fn_def || g->type.kind == TY_FN ||
+        !tracked(os, &g->type))
+        return;
+    g->osig_gkept = true;
+    g_changed = true;
+    if (g_trace) fprintf(stderr, "osig: global kept '%s'\n", g->name ? g->name->name : "?");
+}
+/* Frees of a global's old value or of its elements, decided once every
+ * function is walked (a later function may hand the global on): the element
+ * operation `c` to patch, or the free `*at` written at a `set!`, which
+ * `repl` replaces when the global turns out kept. */
+typedef struct { Expr *c; Expr **at; Expr *repl; Binding *g; Span sp; } OGDefer;
+static OGDefer *g_gdefer;
+static uint32_t g_n_gdefer, g_cap_gdefer;
+static void gdefer_add(Expr *c, Expr **at, Expr *repl, Binding *g, Span sp) {
+    if (g_n_gdefer == g_cap_gdefer) {
+        g_cap_gdefer = g_cap_gdefer ? g_cap_gdefer * 2 : 16;
+        g_gdefer = (OGDefer *)realloc(g_gdefer, g_cap_gdefer * sizeof *g_gdefer);
+    }
+    OGDefer d = { c, at, repl, g, sp };
+    g_gdefer[g_n_gdefer++] = d;
+}
+static void gdefer_settle(Os *os) {
+    for (uint32_t i = 0; i < g_n_gdefer; i++) {
+        OGDefer *d = &g_gdefer[i];
+        if (!gkept(d->g)) { if (d->c) (void)osig_patch_elem_op(os->e, d->c); continue; }
+        if (!d->c && !d->at) {
+            /* (a callee's discard, of a global first handed on by a function
+             * walked after this one) */
+            os->cur = NULL;
+            os->dry = false;
+            refuse(os, d->sp, "a callee or lambda discards elements of a global that was handed to "
+                              "code which may still hold them", d->g, NULL);
+            continue;
+        }
+        warn_kept(d->g, d->sp, KEPT_GIVEN);
+        if (d->at) *d->at = d->repl;
+    }
+    free(g_gdefer);
+    g_gdefer = NULL;
+    g_n_gdefer = g_cap_gdefer = 0;
+}
+static void eop_add(Os *os, Expr *c, OVal v, uint8_t kind, Span sp) {
+    if (os->n_eops == os->cap_eops) {
+        os->cap_eops = os->cap_eops ? os->cap_eops * 2 : 16;
+        os->eops = (OEop *)realloc(os->eops, os->cap_eops * sizeof *os->eops);
+    }
+    OEop q = { c, v.root, v.root == &g_groot ? v.g : NULL, kind, sp };
+    os->eops[os->n_eops++] = q;
+}
+/* The function's walk is over: which of the element discards it met free
+ * what they discard.  One does when the container has an owner this pass
+ * can name and that owner was never handed on (anywhere in the function: a
+ * loop runs the discard again after the hand-over below it).  A discard the
+ * pass does not make itself -- a callee's, a lambda's -- cannot be taken
+ * back, so the function is refused. */
+static void eops_settle(Os *os, bool apply) {
+    bool frees_cap = false;
+    for (uint32_t i = 0; i < os->n_eops; i++) {
+        OEop *q = &os->eops[i];
+        Binding *r = q->root;
+        bool elem = q->kind == EOP_ELEM;
+        bool ok;
+        if (r == &g_caproot) {
+            /* (a variable this lambda captured: whoever made the lambda
+             * knows whether it was handed on -- EX_CLOSURE) */
+            ok = !os->gives_cap;
+            if (ok) frees_cap = true;
+        } else if (r == &g_groot) {
+            ok = q->g && q->g != &g_gnone && !gkept(q->g);
+            if (ok && apply && elem) { gdefer_add(q->c, NULL, NULL, q->g, q->sp); continue; }
+            if (ok && apply) { gdefer_add(NULL, NULL, NULL, q->g, q->sp); continue; }
+            if (!ok && elem && g_final && q->g && q->g != &g_gnone) warn_kept(q->g, q->sp, KEPT_GIVEN);
+        } else {
+            ok = r && !r->osig_given;
+        }
+        if (ok) {
+            if (apply && elem && r != &g_groot && !(os->cur && os->cur->opaque))
+                (void)osig_patch_elem_op(os->e, q->c);
+            continue;
+        }
+        if (elem) {
+            if (apply && r && r != &g_groot && r != &g_caproot) why_unfreed(os, "elements-given", r, q->sp);
+            continue;
+        }
+        refuse(os, q->sp, r == &g_groot || !r
+                              ? "a callee or lambda discards elements of a container nobody here owns"
+                              : "a callee or lambda discards elements of a container that was handed "
+                                "to code which may still hold them",
+               r && r != &g_groot && r != &g_caproot ? r : NULL, NULL);
+    }
+    os->n_eops = 0;
+    os->frees_cap = frees_cap;
+}
+
+static void give_x(Os *os, OVal v, bool mark) {
     if (v.k != OM_VIEW || !v.root) return;
+    if (v.root == &g_groot) { if (mark) gkeep(os, v.g); return; }
+    if (v.root == &g_caproot) { if (mark) os->gives_cap = true; return; }
     if (v.root->osig_param_idx) { consume_param(os, v.root, g_give_span, NULL); return; }
+    /* (a global, inside its own assignment) */
+    if (mark && v.root->is_global) gkeep(os, v.root);
+    if (v.root->osig_role == ROLE_OWNER && mark) v.root->osig_given = true;
     if (v.root->osig_role == ROLE_OWNER && !v.root->osig_captured)
         why_unfreed(os, "given", v.root, g_give_span);
     if (v.root->osig_role == ROLE_OWNER && !v.root->osig_captured) {
@@ -903,6 +1061,7 @@ static void give(Os *os, OVal v) {
         if (!os->dry) os->n_leak_given++;
     }
 }
+static void give(Os *os, OVal v) { give_x(os, v, true); }
 
 /* --- a lambda that leaves its scope takes the container it captures ---
  *
@@ -1116,7 +1275,7 @@ static void caps_settle(Os *os, const Binding *only, uint32_t from) {
         for (uint32_t j = from; !only && j < os->n_live; j++) if (os->live[j] == c.l) mine = true;
         if (!mine) { os->caps[w++] = c; continue; }
         if (!only && fn_confined(c.l)) continue;
-        OVal cv = { OM_VIEW, c.b, true, NULL, 0, false, false };
+        OVal cv = { OM_VIEW, c.b, true, NULL, 0, false, false, NULL };
         g_give_span = c.sp;
         give(os, cv);
     }
@@ -1193,7 +1352,7 @@ static OVal finish(Os *os, Expr **slot, OVal v, SCtx ctx) {
     if (v.k == OM_NONE || v.k == OM_BOT) return v;
     if (borrowy(ty)) {
         /* a borrow owns nothing; one kept or handed back pins what it views */
-        if (v.k == OM_OWNED) { OVal z = { OM_VIEW, NULL, false, NULL, 0, false, false }; v = z; }
+        if (v.k == OM_OWNED) { OVal z = { OM_VIEW, NULL, false, NULL, 0, false, false, NULL }; v = z; }
         v.whole = false;
         v.field = 0;
         if (ctx == SX_USE || ctx == SX_ARG || ctx == SX_DISCARD) return v;
@@ -1202,7 +1361,7 @@ static OVal finish(Os *os, Expr **slot, OVal v, SCtx ctx) {
             if (br && br->osig_param_idx) { os->ret_deep |= v.deep; ret_note(os, R_VIEW, 1u << (br->osig_param_idx - 1)); }
             else if (br && br->osig_role == ROLE_OWNER)
                 refuse(os, sp, "the function's value views a local that ends with it", br, ty);
-            else { if (br == &g_groot) os->ret_g = true; ret_note(os, R_VIEW, 0); }
+            else { if (br == &g_groot) ret_g_note(os, v.g); ret_note(os, R_VIEW, 0); }
             return v;
         }
         g_give_span = sp;
@@ -1274,7 +1433,7 @@ static OVal finish(Os *os, Expr **slot, OVal v, SCtx ctx) {
             refuse(os, sp, "the function's value views a local that ends with it", r, ty);
             return v;
         }
-        if (r == &g_groot) os->ret_g = true;
+        if (r == &g_groot) ret_g_note(os, v.g);
         ret_note(os, R_VIEW, 0);
         return v;
     }
@@ -1434,20 +1593,20 @@ static OVal walk_var(Os *os, Expr **slot, SCtx ctx) {
         /* (it captures nothing: there is nothing to free, and any number
          * of places may hold it) */
         if (!tracked(os, &x->type)) return OV_NONE;
-        OVal st = { OM_BOT, NULL, false, NULL, 0, false, true };
+        OVal st = { OM_BOT, NULL, false, NULL, 0, false, true, NULL };
         if (ctx == SX_RET) os->ret_null = true;
         return st;
     }
     if (b->is_global && b->source_fn_def && x->type.kind == TY_FN) {
         /* (a library or C function by name: the same) */
-        OVal st = { OM_BOT, NULL, false, NULL, 0, false, true };
+        OVal st = { OM_BOT, NULL, false, NULL, 0, false, true, NULL };
         if (ctx == SX_RET) os->ret_null = true;
         return st;
     }
     /* (a function-typed parameter read as its {code, data} pair is typed a
      * plain word at the read: it is still the parameter) */
     if (!tracked(os, &x->type) && !fn_bind(b)) return OV_NONE;
-    OVal v = { OM_VIEW, NULL, false, NULL, 0, false, false };
+    OVal v = { OM_VIEW, NULL, false, NULL, 0, false, false, NULL };
     if (b->osig_role == ROLE_BOT) {
         v.k = OM_BOT;
         v.nul = b->osig_deep;   /* (a BOT binding's `deep` says it holds a null) */
@@ -1467,10 +1626,14 @@ static OVal walk_var(Os *os, Expr **slot, SCtx ctx) {
         Binding *r = b->osig_root;
         view_check(os, b, x->span, &x->type);
         if (b->osig_param_idx) { v.root = b; v.whole = true; }
-        else { v.root = r; v.whole = b->osig_whole; v.deep = b->osig_deep; v.field = r ? b->osig_vfield : 0; }
+        else {
+            v.root = r; v.whole = b->osig_whole; v.deep = b->osig_deep; v.field = r ? b->osig_vfield : 0;
+            v.g = b->osig_gsrc;
+        }
     } else if (b->is_global) {
         if (b->type.kind != TY_FN && tracked(os, &b->type)) os->g_reads = true;
         v.root = &g_groot;
+        v.g = b;
     }
     return finish(os, slot, v, ctx);
 }
@@ -1774,9 +1937,11 @@ static bool eff_visit(const Expr *x, void *ud) {
     return false;
 }
 /* May the call `c` assign or read a tracked global?  May its value view one? */
+static Binding *g_ce_gb;   /* ... which (OVal.g) */
 static void call_effects(Os *os, const Expr *c, bool *sets, bool *reads, bool *res_g, bool *perf,
                          bool *disc) {
     *sets = *reads = *res_g = *perf = *disc = false;
+    g_ce_gb = NULL;
     const Binding *fb = c->as.call_.fn_binding;
     if (c->as.call_.ctor) return;
     if (dyn_dict(c)) {
@@ -1810,6 +1975,9 @@ static void call_effects(Os *os, const Expr *c, bool *sets, bool *reads, bool *r
     *sets = f->g_sets;
     *reads = f->g_reads;
     *res_g = f->ret_g || f->opaque;
+    /* (unread code returns what it was handed, or something new: no global
+     * it was not handed) */
+    g_ce_gb = f->opaque ? &g_gnone : f->ret_gb_top ? NULL : f->ret_gb ? f->ret_gb : &g_gnone;
     *perf = f->performs;
     *disc = f->g_disc;
     if (f->calls_param) {
@@ -1949,6 +2117,7 @@ static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
     const Type *viewed_ty = NULL;
     bool c_sets, c_reads, res_g, c_perf, c_disc;
     call_effects(os, c, &c_sets, &c_reads, &res_g, &c_perf, &c_disc);
+    Binding *c_gb = g_ce_gb;
     if (c_disc) os->g_disc = true;
     if (head.k == OM_VIEW && head.deep && head.root) {
         if (head.root == &g_groot && (c_disc || c_sets))
@@ -1974,6 +2143,10 @@ static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
     uint32_t n_ival = 0;
     OFly fly[32];
     uint32_t n_fly = 0;
+    /* who frees what the callee discards: the operation itself, once
+     * patched (leaf_disc); code already patched to (code_disc); nobody */
+    bool leaf_disc = false, code_disc = false, have_a0 = false;
+    OVal a0 = OV_NONE;
     {
         const Binding *fb = c->as.call_.fn_binding;
         bool direct = !dyn_dict(c) && !c->as.call_.fn_expr && fb && fb->is_global &&
@@ -1982,11 +2155,11 @@ static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
         uint32_t jp;
         bool jg;
         if (dyn_dict(c) && dict_join(os, c, &jr, &jp, &jg)) c_inval = 0;   /* (no instance discards) */
-        else if (!direct) c_inval = g_unk_inval ? ~0u : 0;
-        else if (leaf_is_discard(fn_name(fb))) c_inval = 1u;
+        else if (!direct) { c_inval = g_unk_inval ? ~0u : 0; code_disc = true; }
+        else if (leaf_is_discard(fn_name(fb))) { c_inval = 1u; leaf_disc = true; }
         else if (fn_has_body(fb)) {
             OsFn *f = fn_register(fb->source_fn_def, false);
-            if (f) { c_inval = f->inval; res_deep = f->ret_deep || f->opaque; }
+            if (f) { c_inval = f->inval; res_deep = f->ret_deep || f->opaque; code_disc = !f->opaque; }
             if (f && f->frees && !f->opaque) os->frees = true;
         }
         if (direct && leaf_is_free(fn_name(fb))) os->frees = true;
@@ -2060,6 +2233,10 @@ static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
             garg_check(os, c_sets, ov, (*as)->span);
             fly_note(fly, &n_fly, ov, (*as)->span);
             if ((c_inval & bit) && n_ival < 32 && elems_tracked(os, &(*as)->type)) ival[n_ival++] = ov;
+            if ((c_inval & bit) && elems_tracked(os, &(*as)->type)) {
+                if (i == 0) { a0 = ov; have_a0 = true; }
+                if (code_disc && ov.k == OM_VIEW && !ov.temp) eop_add(os, NULL, ov, EOP_CODE, (*as)->span);
+            }
             continue;
         }
         if (pass_one && (ret_params & bit) && tr_res) {
@@ -2067,6 +2244,11 @@ static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
             garg_check(os, c_sets, pass, (*as)->span);
             if (!consuming(ctx)) fly_note(fly, &n_fly, pass, (*as)->span);
             if ((c_inval & bit) && n_ival < 32 && elems_tracked(os, &(*as)->type)) ival[n_ival++] = pass;
+            if ((c_inval & bit) && elems_tracked(os, &(*as)->type)) {
+                if (i == 0) { a0 = pass; have_a0 = true; }
+                if (code_disc && pass.k == OM_VIEW && !pass.temp)
+                    eop_add(os, NULL, pass, EOP_CODE, (*as)->span);
+            }
             if (i < 32 && pass.k == OM_VIEW) aroot[i] = pass.root;
             continue;
         }
@@ -2074,6 +2256,10 @@ static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
         garg_check(os, c_sets, v, (*as)->span);
         fly_note(fly, &n_fly, v, (*as)->span);
         if ((c_inval & bit) && n_ival < 32 && elems_tracked(os, &(*as)->type)) ival[n_ival++] = v;
+        if ((c_inval & bit) && elems_tracked(os, &(*as)->type)) {
+            if (i == 0) { a0 = v; have_a0 = true; }
+            if (code_disc && v.k == OM_VIEW && !v.temp) eop_add(os, NULL, v, EOP_CODE, (*as)->span);
+        }
         if (i < 32 && v.k == OM_VIEW) aroot[i] = v.root;
         if (self_tail && i < 32 && (v.k == OM_OWNED || (v.k == OM_VIEW && v.temp)) &&
             i < os->cur->fd->n_params && os->cur->fd->params[i] &&
@@ -2165,6 +2351,7 @@ static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
                 g_give_span = c->span;
                 give(os, viewed);
                 r.root = &g_groot;
+                r.g = c_gb;
                 r.temp = NULL;
                 r.whole = false;
                 r.field = 0;
@@ -2174,15 +2361,19 @@ static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
     }
     /* every container owns its elements: an operation that discards some
      * frees them */
-    if (!os->dry && !(os->cur && os->cur->opaque) &&
-        (!g_threads || (c->as.call_.n_args && confined_container(c->as.call_.args[0]))))
-        (void)osig_patch_elem_op(os->e, c);
+    if (!(os->cur && os->cur->opaque) &&
+        (!g_threads || (c->as.call_.n_args && confined_container(c->as.call_.args[0])))) {
+        /* (of a container some name holds: decided when the function's walk
+         * is over, eops_settle; of a fresh one: now) */
+        if (leaf_disc && have_a0 && a0.k == OM_VIEW && !a0.temp) eop_add(os, c, a0, EOP_ELEM, c->span);
+        else if (!os->dry) (void)osig_patch_elem_op(os->e, c);
+    }
     if (c_sets || c_reads || c_disc) os->g_touch++;
     if (c_sets) g_groot.osig_gen = ++g_gen_ctr;
     if (c_disc) g_groot.osig_pgen = ++g_gen_ctr;
     /* a callee that performs: this function's remainder is a continuation */
     if (c_perf) pin_live(os, c->span);
-    if (r.k == OM_VIEW && !r.root && !r.temp && res_g) r.root = &g_groot;
+    if (r.k == OM_VIEW && !r.root && !r.temp && res_g) { r.root = &g_groot; r.g = c_gb; }
     if (!pass_one || !tr_res) r = finish(os, slot, r, ctx);
     /* The temporaries this call only read are freed after it -- unless its
      * value views one, which then has to outlive the call. */
@@ -2228,6 +2419,8 @@ static void bind_role(Os *os, Binding *b, OVal v) {
     b->osig_whole = false;
     b->osig_param_idx = 0;
     b->osig_captured = false;
+    b->osig_given = false;
+    b->osig_gsrc = NULL;
     b->osig_plain = false;
     b->osig_lent = false;
     b->osig_volatile = false;
@@ -2245,6 +2438,7 @@ static void bind_role(Os *os, Binding *b, OVal v) {
     } else {
         b->osig_role = ROLE_VIEW;
         b->osig_root = v.k == OM_VIEW ? v.root : NULL;
+        b->osig_gsrc = v.k == OM_VIEW ? v.g : NULL;
         b->osig_whole = v.k == OM_VIEW && v.whole;
         b->osig_vfield = (v.k == OM_VIEW && !v.whole && !v.temp && v.root) ? v.field : 0;
         b->osig_vfm = b->osig_root ? b->osig_root->osig_fmoved : 0;
@@ -2459,10 +2653,11 @@ static OVal join_val(Os *os, OVal a, OVal b, bool a_dead, bool b_dead, Span sp, 
         a.whole = a.whole && b.whole;
         a.deep = a.deep || b.deep;
         if (a.field != b.field) a.field = 0;
+        if (a.g != b.g) a.g = NULL;
         return a;
     }
     refuse(os, sp, "a value is owned on one path and borrowed on another", NULL, ty);
-    OVal v = { OM_VIEW, NULL, false, NULL, 0, false, false };
+    OVal v = { OM_VIEW, NULL, false, NULL, 0, false, false, NULL };
     return v;
 }
 /* In a consuming context each arm's leaf was finished on its own; the join
@@ -2504,7 +2699,7 @@ static OVal match_arms(Os *os, Expr *x, OVal sv, bool take, bool boxed, SCtx ctx
             Binding *pb = arm->pattern.bindings[j];
             if (!pb) continue;
             OVal pv = { OM_VIEW, sv.k == OM_VIEW ? sv.root : NULL, false, NULL, 0,
-                        sv.k == OM_VIEW && sv.deep, false };
+                        sv.k == OM_VIEW && sv.deep, false, sv.k == OM_VIEW ? sv.g : NULL };
             if (takes && tracked(os, &pb->type) && !borrowy(&pb->type)) {
                 pv = OV_OWNED;
                 took = true;
@@ -2626,7 +2821,7 @@ static OVal walk(Os *os, Expr **slot, SCtx ctx) {
             (x->as.ascribe_.inner->kind == EX_NIL_LIT ||
              (x->as.ascribe_.inner->kind == EX_INT_LIT && x->as.ascribe_.inner->as.i == 0))) {
             /* the null of a tracked type (`(:: 0 (Cons A))`): nothing to own */
-            OVal bot = { OM_BOT, NULL, false, NULL, 0, false, true };
+            OVal bot = { OM_BOT, NULL, false, NULL, 0, false, true, NULL };
             return finish(os, slot, bot, ctx);
         }
         if (tracked(os, &x->type) && !tracked(os, &x->as.ascribe_.inner->type) &&
@@ -2634,7 +2829,7 @@ static OVal walk(Os *os, Expr **slot, SCtx ctx) {
             /* a cast that makes a tracked value out of a plain word: where it
              * came from cannot be read off the code, so nothing is assumed
              * about the function */
-            OVal z = { OM_VIEW, &g_groot, false, NULL, 0, true, false };
+            OVal z = { OM_VIEW, &g_groot, false, NULL, 0, true, false, &g_gnone };
             const Expr *in = x->as.ascribe_.inner;
             if (in->kind == EX_VAR && in->as.var.binding && !in->as.var.binding->is_mut &&
                 cur_param(os, in->as.var.binding))
@@ -2704,7 +2899,7 @@ static OVal walk(Os *os, Expr **slot, SCtx ctx) {
              * moves out of a borrow) */
             OVal v = walk(os, &x->as.deref_.expr, SX_USE);
             if (!tracked(os, &x->type) || v.k == OM_BOT) return v.k == OM_BOT ? v : OV_NONE;
-            if (v.k != OM_VIEW) { OVal z = { OM_VIEW, NULL, false, NULL, 0, false, false }; v = z; }
+            if (v.k != OM_VIEW) { OVal z = { OM_VIEW, NULL, false, NULL, 0, false, false, NULL }; v = z; }
             v.whole = false;
             v.field = 0;
             return finish(os, slot, v, ctx);
@@ -2753,7 +2948,7 @@ static OVal walk(Os *os, Expr **slot, SCtx ctx) {
         free(arms[1].st);
         free(before);
         if (!has_else) return OV_NONE;
-        if (td && ed) { OVal bot = { OM_BOT, NULL, false, NULL, 0, false, false }; return bot; }
+        if (td && ed) { OVal bot = { OM_BOT, NULL, false, NULL, 0, false, false, NULL }; return bot; }
         if (consuming(ctx)) return td ? b : ed ? a : (a.k == OM_OWNED ? a : b);
         return join_val(os, a, b, td, ed, x->span, &x->type);
     }
@@ -2891,6 +3086,10 @@ static OVal walk(Os *os, Expr **slot, SCtx ctx) {
             }
             if (!os->dry && !(st & ST_WHOLE) && g_threads && !t->is_thread_local) {
                 why_unfreed(os, "global-kept-threads", t, x->span);
+            } else if (!os->dry && !(st & ST_WHOLE) && gkept(t)) {
+                /* (handed to code that may still hold it) */
+                warn_kept(t, x->span, KEPT_GIVEN);
+                why_unfreed(os, "global-kept-given", t, x->span);
             } else if (!os->dry && !(st & ST_WHOLE)) {
                 Elab *e = os->e;
                 g_drop_replaced = 2;
@@ -2901,7 +3100,10 @@ static OVal walk(Os *os, Expr **slot, SCtx ctx) {
                     Binding *nv = mk_local(e, "n", val->type, x->span);
                     x->as.set_.value = mk_var(e, nv, x->span);
                     Expr *items[2] = { d, x };
-                    *slot = mk_let1(e, nv, val, mk_do(e, items, 2, x->type, x->span), x->span);
+                    Expr *blk = mk_do(e, items, 2, x->type, x->span);
+                    *slot = mk_let1(e, nv, val, blk, x->span);
+                    /* (a function walked later may hand the global on) */
+                    gdefer_add(NULL, &blk->as.do_.items[0], mk_var(e, nv, x->span), t, x->span);
                 }
             }
             st_set(t, 0);
@@ -2915,7 +3117,7 @@ static OVal walk(Os *os, Expr **slot, SCtx ctx) {
             if (v.k == OM_OWNED)
                 refuse(os, x->span, "an owned value is assigned to a local that views another", t, &t->type);
             else if (v.k == OM_VIEW && v.root != t->osig_root) {
-                OVal old = { OM_VIEW, t->osig_root, false, NULL, 0, false, false };
+                OVal old = { OM_VIEW, t->osig_root, false, NULL, 0, false, false, NULL };
                 g_give_span = x->span;
                 give(os, old);
                 give(os, v);
@@ -2929,6 +3131,13 @@ static OVal walk(Os *os, Expr **slot, SCtx ctx) {
         if (t->is_global) { os->g_sets = true; g_groot.osig_gen = ++g_gen_ctr; }
         if (t->is_global && g_final && (!os->dry || os->in_generic))
             warn_kept(t, x->span, g_threads && !t->is_thread_local ? KEPT_THREADS : KEPT_SHARED);
+        /* (the name now holds a value some other name owns: an element
+         * operation through it frees nothing) */
+        if (!t->is_global) {
+            if (t->osig_role == ROLE_VIEW && !t->osig_param_idx && t->osig_root == &g_caproot)
+                os->gives_cap = true;
+            else t->osig_given = true;
+        }
         (void)walk(os, &x->as.set_.value, t->is_global ? SX_STORE : SX_GIVE);
         return OV_NONE;
     }
@@ -2940,7 +3149,7 @@ static OVal walk(Os *os, Expr **slot, SCtx ctx) {
         if (sb && str && (sb->osig_role == ROLE_OWNER || sb->osig_role == ROLE_VIEW)) {
             /* a field of a named struct: read past the whole-value check (a
              * struct some fields of which moved still has the others) */
-            OVal z = { OM_VIEW, NULL, false, NULL, 0, false, false };
+            OVal z = { OM_VIEW, NULL, false, NULL, 0, false, false, NULL };
             s = z;
             if (sb->osig_role == ROLE_OWNER || sb->osig_param_idx) { s.root = sb; s.whole = true; }
             else { s.root = sb->osig_root; s.whole = sb->osig_whole; view_check(os, sb, x->span, &x->type); }
@@ -2964,7 +3173,7 @@ static OVal walk(Os *os, Expr **slot, SCtx ctx) {
             return OV_NONE;
         }
         OVal v = { OM_VIEW, s.k == OM_VIEW ? s.root : NULL, false, s.k == OM_VIEW ? s.temp : NULL, 0,
-                   s.k == OM_VIEW && s.deep, false };
+                   s.k == OM_VIEW && s.deep, false, s.k == OM_VIEW ? s.g : NULL };
         if (s.k == OM_OWNED) {
             v.temp = &x->as.get_field_.struct_expr;
             if (fi < 31 && (osig_struct_owned_fields(os->e, &se->type) & (1u << fi))) v.field = fi + 1;
@@ -3016,7 +3225,10 @@ static OVal walk(Os *os, Expr **slot, SCtx ctx) {
                 if (st & ~(1u << fi))
                     refuse(os, x->span, "a store into one field of a global moves another part of the "
                                         "global out", g, &g->type);
-                else if (!os->dry && st == 0) {
+                else if (!os->dry && st == 0 && gkept(g)) {
+                    warn_kept(g, x->span, KEPT_GIVEN);
+                    why_unfreed(os, "global-field-kept-given", g, x->span);
+                } else if (!os->dry && st == 0) {
                     Elab *e = os->e;
                     os->force_mask = 1u << fi;
                     g_drop_replaced = 2;
@@ -3028,7 +3240,9 @@ static OVal walk(Os *os, Expr **slot, SCtx ctx) {
                         Binding *nv = mk_local(e, "n", val->type, x->span);
                         x->as.set_field_.value = mk_var(e, nv, x->span);
                         Expr *items[2] = { d, x };
-                        *slot = mk_let1(e, nv, val, mk_do(e, items, 2, x->type, x->span), x->span);
+                        Expr *blk = mk_do(e, items, 2, x->type, x->span);
+                        *slot = mk_let1(e, nv, val, blk, x->span);
+                        gdefer_add(NULL, &blk->as.do_.items[0], mk_var(e, nv, x->span), g, x->span);
                     }
                 }
                 st_set(g, 0);
@@ -3076,6 +3290,22 @@ static OVal walk(Os *os, Expr **slot, SCtx ctx) {
          * captures is never freed here. */
         Binding *lt = g_let_target;
         g_let_target = NULL;
+        /* a lambda that hands on what it captured (its summary cannot say
+         * which variable: each is taken to be), or that frees elements of
+         * it: the variable's owner has to know */
+        OsFn *cf0 = (cl && cl->fn) ? fn_register(cl->fn, true) : NULL;
+        for (uint32_t i = 0; cf0 && (cf0->gives_cap || cf0->frees_cap) && i < cl->n_captures; i++) {
+            Binding *c0 = cl->captures[i];
+            if (!c0 || c0->is_global || fn_bind(c0) || !tracked(os, &c0->type)) continue;
+            OVal cv = { OM_VIEW, c0, true, NULL, 0, false, false, NULL };
+            if (c0->osig_role == ROLE_VIEW && !c0->osig_param_idx) {
+                cv.root = c0->osig_root;
+                cv.g = c0->osig_gsrc;
+                cv.whole = c0->osig_whole;
+            } else if (c0->osig_role != ROLE_OWNER && !c0->osig_param_idx) continue;
+            if (cf0->gives_cap) { g_give_span = x->span; give(os, cv); }
+            if (cf0->frees_cap && elems_tracked(os, &c0->type)) eop_add(os, NULL, cv, EOP_CODE, x->span);
+        }
         for (uint32_t i = 0; cl && ctx != SX_ARG && i < cl->n_captures; i++) {
             Binding *b = cl->captures[i];
             if (!b) continue;
@@ -3097,11 +3327,13 @@ static OVal walk(Os *os, Expr **slot, SCtx ctx) {
                 os->n_env_takes++;
                 continue;
             }
-            OVal cv = { OM_VIEW, b, true, NULL, 0, false, false };
+            /* (a lambda is code this pass reads: what it captured is not
+             * freed here, and that is all) */
+            OVal cv = { OM_VIEW, b, true, NULL, 0, false, false, NULL };
             g_give_span = x->span;
-            give(os, cv);
+            give_x(os, cv, false);
         }
-        OsFn *cf = (cl && cl->fn) ? fn_register(cl->fn, true) : NULL;
+        OsFn *cf = cf0;
         /* a lambda that discards parts of what it captured: views of those
          * parts are stale, and none may be kept while it can still run */
         for (uint32_t i = 0; cf && cf->inval_cap && i < cl->n_captures; i++) {
@@ -3120,7 +3352,7 @@ static OVal walk(Os *os, Expr **slot, SCtx ctx) {
         /* a lambda that captures is a fresh value with one owner; one that
          * captures nothing is a constant */
         if (cl && cl->n_captures > 0) return finish(os, slot, OV_OWNED, ctx);
-        OVal st = { OM_BOT, NULL, false, NULL, 0, false, true };
+        OVal st = { OM_BOT, NULL, false, NULL, 0, false, true, NULL };
         if (ctx == SX_RET) os->ret_null = true;
         return st;
     }
@@ -3128,7 +3360,7 @@ static OVal walk(Os *os, Expr **slot, SCtx ctx) {
     case EX_FN: {
         if (x->as.fn_.fn) fn_register(x->as.fn_.fn, x->as.fn_.fn->closure != NULL);
         if (x->kind != EX_FN || !tracked(os, &x->type)) return OV_NONE;
-        OVal st = { OM_BOT, NULL, false, NULL, 0, false, true };
+        OVal st = { OM_BOT, NULL, false, NULL, 0, false, true, NULL };
         if (ctx == SX_RET) os->ret_null = true;
         return st;
     }
@@ -3179,7 +3411,7 @@ static OVal walk(Os *os, Expr **slot, SCtx ctx) {
         os->gen_ctx = saved;
         os->gen_give = sg;
         if (!tracked(os, &x->type)) return OV_NONE;
-        OVal v = { OM_VIEW, NULL, false, NULL, 0, false, false };
+        OVal v = { OM_VIEW, NULL, false, NULL, 0, false, false, NULL };
         return finish(os, slot, v, ctx);
     }
     case EX_INLINE_C:
@@ -3188,7 +3420,7 @@ static OVal walk(Os *os, Expr **slot, SCtx ctx) {
     case EX_DEFAULT_OF: {
         /* the zero value of a type: for a tracked one, its null */
         if (!tracked(os, &x->type)) return OV_NONE;
-        OVal bot = { OM_BOT, NULL, false, NULL, 0, false, true };
+        OVal bot = { OM_BOT, NULL, false, NULL, 0, false, true, NULL };
         return finish(os, slot, bot, ctx);
     }
     default:
@@ -3209,7 +3441,7 @@ static OVal walk(Os *os, Expr **slot, SCtx ctx) {
         os->gen_ctx = saved;
         os->gen_give = sg;
         if (!tracked(os, &x->type)) return OV_NONE;
-        OVal v = { OM_VIEW, NULL, false, NULL, 0, false, false };
+        OVal v = { OM_VIEW, NULL, false, NULL, 0, false, false, NULL };
         return finish(os, slot, v, ctx);
     }
     }
@@ -3378,6 +3610,9 @@ static void analyze_fn(Os *os, OsFn *f, bool apply) {
     /* (a method owns what its class's instances write `^own`, no more) */
     os->consumed = f->is_method ? class_own(f->tc, f->midx) : keeps ? 0 : f->consumed;
     os->g_sets = os->g_reads = os->calls_param = os->ret_g = os->performs = false;
+    os->ret_gb = NULL;
+    os->ret_gb_top = os->gives_cap = os->frees_cap = false;
+    os->n_eops = 0;
     os->inval = 0;
     os->inval_cap = os->g_disc = os->ret_deep = false;
     os->ret_null = false;
@@ -3415,6 +3650,8 @@ static void analyze_fn(Os *os, OsFn *f, bool apply) {
         p->osig_root = NULL;
         p->osig_whole = false;
         p->osig_captured = false;
+        p->osig_given = false;
+        p->osig_gsrc = NULL;
         p->osig_param_idx = 0;
         p->osig_role = ROLE_NONE;
         p->osig_volatile = false;
@@ -3451,6 +3688,7 @@ static void analyze_fn(Os *os, OsFn *f, bool apply) {
                &fd->body->type);
     /* consumed parameters are this function's to free */
     scope_end(os, 0, &fd->body, fd->body->span);
+    eops_settle(os, apply);
     if (apply) {
         if (fb) fb->osig_ret_lambda_ok = os->n_refused == rl_ref0 && ret_lambdas_settle(&rl);
         return;
@@ -3473,6 +3711,21 @@ static void analyze_fn(Os *os, OsFn *f, bool apply) {
     }
     if (tr_ret && os->ret_null && !f->ret_null) { f->ret_null = true; g_changed = true; }
     if (os->frees && !f->frees) { f->frees = true; g_changed = true; }
+    if ((os->gives_cap && !f->gives_cap) || (os->frees_cap && !f->frees_cap)) {
+        f->gives_cap |= os->gives_cap;
+        f->frees_cap |= os->frees_cap;
+        g_changed = true;
+    }
+    if (os->ret_g) {
+        Binding *cur = f->ret_gb;
+        bool top = f->ret_gb_top || os->ret_gb_top;
+        if (os->ret_gb) gb_merge(&cur, &top, os->ret_gb);
+        if (cur != f->ret_gb || top != f->ret_gb_top) {
+            f->ret_gb = cur;
+            f->ret_gb_top = top;
+            g_changed = true;
+        }
+    }
     {
         /* (one way: not known -> a part -> mixed) */
         uint32_t rf = (tr_ret && os->ret == R_VIEW && os->ret_any && os->ret_params &&
@@ -3539,6 +3792,8 @@ static void analyze_top(Os *os, Expr ***slots, uint32_t n_items, bool apply) {
     os->gen_give = false;
     os->g_touch = 0;
     os->n_tails = 0;
+    os->n_eops = 0;
+    os->gives_cap = false;
     for (uint32_t i = 0; i < n_items; i++) {
         Expr **slot = slots[i];
         Expr *x = *slot;
@@ -3553,6 +3808,7 @@ static void analyze_top(Os *os, Expr ***slots, uint32_t n_items, bool apply) {
         }
         (void)discard_here(os, slot, walk(os, slot, SX_DISCARD));
     }
+    eops_settle(os, apply);
     os->n_live = 0;
     os->n_caps = 0;
 }
@@ -3585,6 +3841,9 @@ static const OsFn *g_opq_from;
 static bool opq_visit(const Expr *x, void *ud) {
     if (!x) return false;
     if (x->kind == EX_FN_DEF || x->kind == EX_FN || x->kind == EX_CLOSURE) return false;
+    /* (a global an unread body names: that body may hold it, or a part) */
+    if (x->kind == EX_VAR && x->as.var.binding && x->as.var.binding->is_global && ud)
+        gkeep((Os *)ud, x->as.var.binding);
     if (x->kind == EX_CALL) {
         const Binding *fb = x->as.call_.fn_binding;
         if (!x->as.call_.fn_expr && fb && fb->is_global && !fb->closure_fn_binding && fn_has_body(fb)) {
@@ -3632,6 +3891,9 @@ void elab_ownsig_program(Elab *e, Expr **items, uint32_t n_items) {
     g_unk_inval = false;
     g_unk_disc = false;
     memset(&g_groot, 0, sizeof g_groot);
+    memset(&g_gnone, 0, sizeof g_gnone);
+    g_all_gkept = false;
+    g_n_gdefer = 0;
     memset(&g_caproot, 0, sizeof g_caproot);
     OSlots sl = { NULL, 0, 0 };
     for (uint32_t i = 0; i < n_items; i++) slots_add(&sl, &items[i]);
@@ -3721,6 +3983,7 @@ void elab_ownsig_program(Elab *e, Expr **items, uint32_t n_items) {
                     f->ret_deep ? " ret-deep" : "");
     }
     analyze_top(&os, sl.v, sl.n, true);
+    gdefer_settle(&os);
     if (g_trace)
         for (uint32_t i = 0; i < g_n_fns; i++) {
             OsFn *f = g_fns[i];
@@ -3737,5 +4000,6 @@ void elab_ownsig_program(Elab *e, Expr **items, uint32_t n_items) {
     g_n_fns = 0;
     free(os.live);
     free(os.caps);
+    free(os.eops);
     free(sl.v);
 }

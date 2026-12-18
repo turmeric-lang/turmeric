@@ -1,0 +1,24 @@
+;; expect: leak
+;; The same in a loop, where the overwrite is written ABOVE the hand-over: the
+;; second turn's overwrite would free what the first turn handed on.
+(defn stash! [v : (Vec int)] : int
+  ```c
+  static int64_t kept = 0;
+  if (v) kept = (int64_t)(intptr_t)v;
+  return kept;
+  ```)
+(defn kept-word [] : int
+  (stash! (:: 0 (Vec int))))
+(defn kept-len [] : int
+  (vec-len (:: (kept-word) (Vec int))))
+(defn main [] : int
+  (let [vv (vec-of (vec-of 1 2 3))
+        ^mut i 0]
+    (stash! (vec-of 5 5 5 5))
+    (while (< i 3)
+      (vec-set! vv 0 (vec-of i i))
+      (println (kept-len))
+      (stash! (vec-get vv 0))
+      (set! i (+ i 1)))
+    (println (kept-len)))
+  0)

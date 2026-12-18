@@ -1,0 +1,20 @@
+;; expect: leak
+;; An element of a local vector handed to inline C that keeps it, then
+;; overwritten: the overwrite must not free the element (it did once).  The
+;; vector is never freed here either -- it was handed on.
+(defn stash! [v : (Vec int)] : int
+  ```c
+  static int64_t kept = 0;
+  if (v) kept = (int64_t)(intptr_t)v;
+  return kept;
+  ```)
+(defn kept-word [] : int
+  (stash! (:: 0 (Vec int))))
+(defn kept-len [] : int
+  (vec-len (:: (kept-word) (Vec int))))
+(defn main [] : int
+  (let [vv (vec-of (vec-of 1 2 3))]
+    (stash! (vec-get vv 0))
+    (vec-set! vv 0 (vec-of 9))
+    (println (kept-len)))
+  0)

@@ -1,0 +1,25 @@
+;; expect: clean
+;; warns: TUR-W0725
+;; The function that reassigns the global is defined above the one that
+;; hands it on: whether the old value is freed is decided once every
+;; function has been walked.
+(defn stash! [v : (Vec int)] : int
+  ```c
+  static int64_t kept = 0;
+  if (v) kept = (int64_t)(intptr_t)v;
+  return kept;
+  ```)
+(defn kept-word [] : int
+  (stash! (:: 0 (Vec int))))
+(defn kept-len [] : int
+  (vec-len (:: (kept-word) (Vec int))))
+(def ^mut g : (Vec int) (vec-of 1 2 3))
+(defn swap! [] : int
+  (do (set! g (vec-of 7 8 9 10)) 0))
+(defn hand [] : int
+  (stash! g))
+(defn main [] : int
+  (hand)
+  (swap!)
+  (println (kept-len))
+  0)

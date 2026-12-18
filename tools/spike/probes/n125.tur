@@ -1,0 +1,20 @@
+;; expect: clean
+;; warns: TUR-W0725
+;; A lambda hands a global to inline C; the global is then reassigned.
+(defn stash! [v : (Vec int)] : int
+  ```c
+  static int64_t kept = 0;
+  if (v) kept = (int64_t)(intptr_t)v;
+  return kept;
+  ```)
+(defn kept-word [] : int
+  (stash! (:: 0 (Vec int))))
+(defn kept-len [] : int
+  (vec-len (:: (kept-word) (Vec int))))
+(def ^mut g : (Vec int) (vec-of 1 2 3))
+(defn main [] : int
+  (let [f (fn [] : int (stash! g))]
+    (f)
+    (set! g (vec-of 7 8 9 10))
+    (println (kept-len)))
+  0)

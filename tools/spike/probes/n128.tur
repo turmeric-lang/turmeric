@@ -1,0 +1,18 @@
+;; expect: leak
+;; An element handed to inline C, then dropped off the end of the vector.
+(defn stash! [v : (Vec int)] : int
+  ```c
+  static int64_t kept = 0;
+  if (v) kept = (int64_t)(intptr_t)v;
+  return kept;
+  ```)
+(defn kept-word [] : int
+  (stash! (:: 0 (Vec int))))
+(defn kept-len [] : int
+  (vec-len (:: (kept-word) (Vec int))))
+(defn main [] : int
+  (let [vv (vec-of (vec-of 1 2 3))]
+    (stash! (vec-get vv 0))
+    (vec-drop-last! vv)
+    (println (kept-len)))
+  0)
