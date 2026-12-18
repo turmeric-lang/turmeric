@@ -392,8 +392,8 @@ owned fixtures (9 fixtures, 18 rows today among the LEAK set).
 > warn (a lambda taken out of it may be running), so a free for the type
 > would change the warning's wording and not the leak. See "Why programs
 > leak" in the plan for the count: of the 11 leaking fixtures whose warning
-> is "no free is built yet", eight hold lambdas and three hold only
-> containers. The three are slice 2's.
+> is "no free is built yet", nine have a global that holds a lambda and two
+> hold only containers. The two are slice 2's.
 
 Expected movement, stated as candidates and not as a prediction:
 
