@@ -262,39 +262,38 @@ static bool borrowy(const Type *t) {
     return t && (t->kind == TY_REF_IMMUT || t->kind == TY_REF_MUT);
 }
 /* May a value of `t` reach a closure?  (Its environment is freed by whoever
- * owns the value, so a copy read out of that owner is a view of it.) */
-static bool holds_closure(const Type *t, int depth) {
+ * owns the value, so a copy read out of that owner is a view of it.)
+ *
+ * A type that reaches itself through another (`(defdata Tree (Leaf int)
+ * (Node (Cons Tree)))`) is walked once: `seen` holds the definitions on the
+ * way down, and meeting one again adds nothing.  (Without it the walk ran
+ * out of depth and answered "yes" for every such type.) */
+static bool holds_closure_in(const Type *t, int depth, const AdtDef **seen, uint32_t n_seen) {
     if (!t) return false;
     if (t->kind == TY_FN) return true;
-    if (depth > 5) return true;
+    if (depth > 12) return true;
     if (t->kind == TY_APP)
-        return holds_closure(t->as.app.arg, depth + 1) || holds_closure(t->as.app.fn, depth + 1);
+        return holds_closure_in(t->as.app.arg, depth + 1, seen, n_seen) ||
+               holds_closure_in(t->as.app.fn, depth + 1, seen, n_seen);
     if (t->kind == TY_ADT && t->as.adt_.def) {
         const AdtDef *d = t->as.adt_.def;
+        for (uint32_t i = 0; i < n_seen; i++)
+            if (seen[i] == d) return false;
+        if (n_seen >= 16) return true;
+        seen[n_seen++] = d;
         for (uint32_t c = 0; c < d->n_ctors; c++)
             for (uint32_t f = 0; d->ctors[c] && f < d->ctors[c]->n_fields; f++) {
                 const CtorField *cf = &d->ctors[c]->fields[f];
                 if (cf->kind == TY_FN) return true;
                 if (!cf->full_type) continue;
-                if (cf->full_type->kind == TY_ADT && cf->full_type->as.adt_.def == d) continue;
-                {
-                    /* (a link to the same type, applied: `tail : (Cons A)`) */
-                    AdtDef *hd = NULL;
-                    Type hargs[16];
-                    uint8_t hn = 0;
-                    if (cf->full_type->kind == TY_APP &&
-                        type_extract_adt_app(cf->full_type, &hd, hargs, &hn) && hd == d) {
-                        bool any = false;
-                        for (uint8_t ai = 0; ai < hn && !any; ai++)
-                            any = holds_closure(&hargs[ai], depth + 1);
-                        if (any) return true;
-                        continue;
-                    }
-                }
-                if (holds_closure(cf->full_type, depth + 1)) return true;
+                if (holds_closure_in(cf->full_type, depth + 1, seen, n_seen)) return true;
             }
     }
     return false;
+}
+static bool holds_closure(const Type *t, int depth) {
+    const AdtDef *seen[16];
+    return holds_closure_in(t, depth, seen, 0);
 }
 /* Is the binding a function value?  (A function-typed parameter passed as a
  * {code, data} pair is typed a plain word, and marked.) */
@@ -1410,6 +1409,22 @@ static bool dyn_dict(const Expr *c) {
     return !call_dispatch_is_static(c) || !fb || !fb->is_global || !fn_has_body(fb);
 }
 
+/* A library predicate written in C and declared to do nothing (`#fx{}`, value
+ * `bool`): `map-eq-raw?`, `vec-eq?`, `set-eq?`.  Its parameters are plain
+ * words (`m1 : int`), which says nothing about who keeps them -- but a
+ * function with no effect whose value is a truth value has nowhere to keep
+ * one.  (Only `bool`: `grid-set!` and the `-free` leaves are declared `#fx{}`
+ * too, and a word-valued one may hand the argument back inside its value, as
+ * the HAMT setters do.) */
+static bool leaf_predicate(const Expr *c) {
+    const Binding *fb = c->as.call_.fn_binding;
+    if (dyn_dict(c) || c->as.call_.fn_expr || !fb || !fb->is_global || fb->closure_fn_binding) return false;
+    if (!fb->is_from_stdlib || fn_has_body(fb) || !fb->source_fn_def || !fb->source_fn_def->body) return false;
+    if (!fb->body_is_inline_c && fb->source_fn_def->body->kind != EX_INLINE_C) return false;
+    if (fb->type.kind != TY_FN || fb->type.as.fn.result_kind != TY_BOOL || c->type.kind != TY_BOOL) return false;
+    return fb->type.as.fn.effect_row && effect_row_is_empty(fb->type.as.fn.effect_row);
+}
+
 /* The summary of a direct callee.  False: an indirect call (a function
  * value), which has the one signature a function type has. */
 /* A sum with no box of its own in which exactly one constructor carries
@@ -1861,6 +1876,7 @@ static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
     bool self_tail = false;
     for (uint32_t i = 0; i < os->n_tails; i++) if (os->tails[i] == c) self_tail = true;
     bool pass_one = known && ret == R_PARAM && ret_params && !(ret_params & (ret_params - 1));
+    bool leaf_pred = known && !opaque && leaf_predicate(c);
     Binding *aroot[32];
     memset(aroot, 0, sizeof aroot);
     /* the parameters the callee discards parts of */
@@ -1918,6 +1934,29 @@ static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
             garg_check(os, c_sets, fv, (*as)->span);
             fly_note(fly, &n_fly, fv, (*as)->span);
             continue;
+        }
+        if ((*as)->kind == EX_ASCRIBE && (*as)->as.ascribe_.inner && !tracked(os, &(*as)->type) &&
+            tracked(os, &(*as)->as.ascribe_.inner->type)) {
+            /* A cast to a plain word on the way into a callee hands the
+             * value to nobody -- unless the callee is known to take it as
+             * what it is.  Two callees are:
+             *  - a library predicate (leaf_predicate), which reads the word;
+             *  - a function with a body whose own parameter has the value's
+             *    type.  A call written before the callee's definition is
+             *    typed that way (`(show (thead cs))` above `(defn show [t :
+             *    Tree] ...)`): the cast is how the word travels, and the
+             *    callee's summary says what happens to the parameter. */
+            bool through = leaf_pred;
+            const Binding *tfb = c->as.call_.fn_binding;
+            if (!through && known && !opaque && !dyn_dict(c) && !c->as.call_.fn_expr && tfb &&
+                tfb->is_global && !tfb->closure_fn_binding && fn_has_body(tfb)) {
+                const FnDef *tf = tfb->source_fn_def;
+                const Binding *tp = i < tf->n_params ? tf->params[i] : NULL;
+                through = tp && !tf->is_variadic && tp->type.kind != TY_TYVAR &&
+                          tracked(os, &tp->type) &&
+                          type_eq(tp->type, (*as)->as.ascribe_.inner->type);
+            }
+            if (through) as = &(*as)->as.ascribe_.inner;
         }
         if (!tracked(os, &(*as)->type) && !fn_pass) { (void)walk(os, as, SX_USE); continue; }
         /* this pass decides who frees a tracked argument of a known callee:
