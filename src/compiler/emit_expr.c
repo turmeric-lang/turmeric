@@ -23805,8 +23805,12 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                         }
                         if (bb && !bb_is_fat_param && !bb_is_fat_handle &&
                             bb->type.kind == TY_FN && !bb->type.as.fn.boxed &&
-                            !bb->closure_fn_binding && bb->type.as.fn.arity > 0 &&
+                            !bb->closure_fn_binding &&
                             bb->type.as.fn.arity <= MAX_FN_ARITY) {
+                            /* let-bound-zero-arg-lambda-segfaults-as-fn-arg:
+                             * arity 0 included -- `(fn [] : int 7)` bound by a
+                             * `let` is the same bare pointer, and the slot-0
+                             * read below ran its machine code as a box. */
                             uint8_t bn = (uint8_t)bb->type.as.fn.arity;
                             Type bparams[MAX_FN_ARITY];
                             for (uint8_t bi2 = 0; bi2 < bn; bi2++)
