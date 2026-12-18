@@ -1,0 +1,18 @@
+;; expect: leak
+;; Two handlers: one resumes (freed), the outer aborts (the performer's
+;; owners leak).
+(defeffect Show [n : int] : int)
+(defeffect Stop [n : int] : int)
+(defn work [k : int] : int
+  (let [v (vec-of k 2 3)
+        a (perform (Show (vec-len v)))]
+    (vec-push! v a)
+    (when (> k 1) (perform (Stop (vec-len v))))
+    (+ a (vec-len v))))
+(defn shown [k : int] : int
+  (handle (handle (work k)
+            (Show [n] r) (resume r (+ n 1)))
+    (Stop [n] r) (- 0 n)))
+(defn main [] : int
+  (println (+ (shown 1) (shown 2)))
+  0)

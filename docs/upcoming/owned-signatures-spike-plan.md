@@ -238,6 +238,17 @@ Rules added after the first measurement:
   values, counted handles, sums that box a struct, and sums of containers
   other than `Option`. The main thread's copy is a global's last value at
   program exit, which is not freed either way.
+- **An owner live across a `perform` is freed when no continuation can run
+  twice.** What follows a `perform` (or a call to a function that may
+  perform) is a continuation, and a free placed there runs once per resume.
+  The pass used to free nothing that was live at such a point, in every
+  program. It now asks what the effect backend asks before it keeps a
+  colored body's frees (`cps_color_program`): is this a whole-program
+  compile with no `^multishot` or resumable-payload handler case, no
+  cloneable or serializable capture and no `call/cc`? Then every
+  continuation runs once or never, and owners are freed as anywhere else
+  (probes `n91`, `n96`). Otherwise they are pinned as before (probe `n93`:
+  a handler that resumes twice, no double free).
 - **An `if` with one arm frees what the arm discards.** `(when c (vec-pop!
   vv))` is `(if c (do ...))`: the `if` yields nothing, so nobody downstream
   owns the arm's value. A fresh value there is bound and freed inside the
@@ -283,7 +294,7 @@ bash tools/spike/owned-score.sh --enable=owned-containers    # the existing work
 bash tools/spike/owned-score.sh --enable=owned-sig           # this work
 SCORE_OUT=/tmp/out bash tools/spike/owned-score.sh --enable=owned-sig   # keep per-fixture output
 SCORE_FILTER='/owned-match-take$' bash tools/spike/owned-score.sh --enable=owned-sig
-bash tools/spike/owned-probes.sh                             # 122 programs, each clean, leaking or refused as its first line says (and warning or not, where a `;; warns:` line says)
+bash tools/spike/owned-probes.sh                             # 128 programs, each clean, leaking or refused as its first line says (and warning or not, where a `;; warns:` line says)
 bash tools/spike/owned-suite.sh --enable=owned-sig           # the whole suite, flag forced on
 TUR_OSIG_TRACE=1 ./build/tur emit-c --enable=owned-sig FILE.tur >/dev/null   # summaries, unfreed reasons
 TUR_OSIG_TRACE=2 ...                                         # the same, library functions included
@@ -301,9 +312,9 @@ emitted C that does not compile.
 | none | 1 | 294 | 0 | 7 | 2 |
 | `--enable=owned-containers` | 274 | 30 | 0 | 0 | 0 |
 | `--enable=owned-sig`, first measurement | 105 | 89 | 110 | 0 | 0 |
-| `--enable=owned-sig`, now | 163 | 37 | 104 | 0 | 0 |
+| `--enable=owned-sig`, now | 168 | 32 | 104 | 0 | 0 |
 
-`elab_ownsig.c` is 3,404 lines (2,083 at the first measurement).
+`elab_ownsig.c` is 3,413 lines (2,083 at the first measurement).
 The default suite (`bash tests/run.sh`, flag off) was run on the tree of the
 last row below and passed, 5136 of 5136.
 
@@ -341,6 +352,7 @@ Score as rules were added (all on the same 304 programs):
 | a `^thread-local` global's last value is freed when its thread ends | 3,398 | 160 | 40 | 104 | 0 | 0 |
 | an `if` with one arm frees what the arm discards | 3,404 | 161 | 39 | 104 | 0 | 0 |
 | a `match` that takes a heap node's payload frees the node | 3,404 | 163 | 37 | 104 | 0 | 0 |
+| owners live across a `perform` are freed when no continuation can run twice | 3,413 | 168 | 32 | 104 | 0 | 0 |
 
 The count does not only go up: closing a hole turns CLEAN or LEAK programs
 into refusals (rows 4, 5 and 9). The two UNSOUND left before row 9 were not
@@ -374,9 +386,10 @@ enable `owned-containers` themselves are left out, which leaves 4,831.
 | 14 (a field store into a global struct frees; one fixture added) | 4,573 | 246 | 2 | 0 | 11 |
 | 15 (a `^thread-local` global's last value is freed at thread exit) | 4,573 | 246 | 2 | 0 | 11 |
 | 16 (a one-armed `if` frees what it discards; a taken node is freed) | 4,573 | 246 | 2 | 0 | 11 |
+| 17 (owners live across a `perform` are freed when no continuation can run twice) | 4,574 | 245 | 2 | 0 | 11 |
 
 (SNAPSHOT: the program is right and only its `expected.c` differs. Run 5 has
-one more fixture, added with it. Runs 9 to 11's own summaries say 4,569 or 4,568 (run 12's says 4,572, run 13's 4,569, runs 14 and 15's 4,572, run 16's 4,571): the
+one more fixture, added with it. Runs 9 to 11's own summaries say 4,569 or 4,568 (run 12's says 4,572, run 13's 4,569, runs 14 and 15's 4,572, run 16's 4,571, run 17's 4,572): the
 suite's log had three or four `PASS` lines run into another line, which the
 counter misses; they are counted here.)
 
@@ -686,8 +699,9 @@ this pass, not by a test:
     `^thread-local` global's (probes `n44` to `n46`). The other two
     whole-program rules of the existing implementation were checked the
     same way and hold: a continuation cannot be resumed twice outside the
-    cloneable ones, and an owner live across a `perform` is neither freed
-    nor movable here.
+    cloneable ones, and an owner live across a `perform` was neither freed
+    nor movable here. (It is both now, in a program with no multi-shot
+    construct: the rule under "an owner live across a `perform`" above.)
 
 The rule that lets a lambda take the container it captures was attacked
 with probes before its first whole-suite run. Three use-after-frees, none
@@ -753,10 +767,16 @@ Soundness (a program this accepts may still be wrong):
   keeps what a global lets go of). An owner another thread reaches some
   other way -- a raw pointer handed to `thread-spawn-fn` -- is not seen.
 - **`rc<T>`, `ref<T>`** values are left to the existing rules.
-- **Effects**: an owner live across a `perform`, or across a call to a
-  function that may perform, is pinned (never freed), because a handler may
-  resume twice. This leaks in every program that uses effects with owners in
-  scope; telling one-shot handlers apart is not done.
+- **Effects**: in a program that can resume a continuation twice (it has a
+  `^multishot` or resumable-payload handler case, a cloneable or
+  serializable capture, or `call/cc`), or one compiled as a shared library
+  or a split unit, an owner live across a `perform`, or across a call to a
+  function that may perform, is pinned (never freed). The test is per
+  program, not per handler: one `^multishot` case anywhere pins every
+  function that performs. In any program, a handler that never resumes
+  leaks what the continuation held (probes `n92`, `n94`).
+- **Generators**: the body of a `gen` is not rewritten, so a container local
+  of it is never freed (probe `n95`).
 
 Behaviour:
 
@@ -844,6 +864,13 @@ with one arm (every `when`) was never freed: `owned-discarded-fresh-values`
 went from LEAK to CLEAN. A `match` that took the payload out of a `defdata`
 of containers left the node behind: `owned-cond-handoff` and
 `owned-take-arm-frees-node` went from LEAK to CLEAN. That leaves 37.
+
+The "pinned across a `perform`" row is closed for programs with no
+multi-shot construct, which is all seven fixtures in it:
+`owned-fresh-field-read-effect-unit`, `owned-return-in-later-init`,
+`owned-struct-byval-lend`, `owned-sum-container-closures` and
+`owned-take-element-box-freed` went from LEAK to CLEAN (the other two leak
+for a second reason). That leaves 32.
 
 1. (Done: the pass decides when a let-bound lambda's scope frees it, and
    such a lambda only borrows what it captured. The first half alone

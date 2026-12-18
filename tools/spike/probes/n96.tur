@@ -1,0 +1,20 @@
+;; expect: clean
+;; A caller's owners live across a call to a function that performs, with
+;; an early return between two such calls.
+(defeffect Ask [n : int] : int)
+(defn inner [n : int] : int
+  (+ n (perform (Ask 1))))
+(defn outer [k : int] : int
+  (let [v (vec-of k 2 3)
+        n (inner (vec-len v))
+        w (vec-of n)]
+    (when (> n 100) (return (vec-len w)))
+    (vec-push! v n)
+    (let [m (inner (vec-len w))]
+      (+ m (vec-len v)))))
+(defn run [k : int] : int
+  (handle (outer k)
+    (Ask [n] r) (resume r (* k 60))))
+(defn main [] : int
+  (println (+ (run 1) (run 2)))
+  0)

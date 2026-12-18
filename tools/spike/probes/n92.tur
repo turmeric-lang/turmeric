@@ -1,0 +1,15 @@
+;; expect: leak
+;; A handler that never resumes: the continuation never runs, so what it
+;; held is never freed.  A leak, not a memory error.
+(defeffect Ask [n : int] : int)
+(defn work [k : int] : int
+  (let [v (vec-of k 2 3)
+        a (perform (Ask (vec-len v)))]
+    (vec-push! v a)
+    (vec-len v)))
+(defn never [k : int] : int
+  (handle (work k)
+    (Ask [n] r) (+ n 100)))
+(defn main [] : int
+  (println (+ (never 1) (never 2)))
+  0)

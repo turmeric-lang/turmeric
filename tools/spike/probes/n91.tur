@@ -1,0 +1,16 @@
+;; expect: clean
+;; No continuation of this program can be resumed twice, so owners live
+;; across a perform are freed after it, once.
+(defeffect Ask [n : int] : int)
+(defn work [k : int] : int
+  (let [v (vec-of k 2 3)
+        a (perform (Ask (vec-len v)))
+        w (vec-of a a)]
+    (vec-push! v a)
+    (+ (vec-len v) (vec-len w) (perform (Ask 1)))))
+(defn once [k : int] : int
+  (handle (work k)
+    (Ask [n] r) (resume r (+ n 10))))
+(defn main [] : int
+  (println (+ (once 1) (once 2)))
+  0)

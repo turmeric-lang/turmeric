@@ -1656,8 +1656,14 @@ static void call_effects(Os *os, const Expr *c, bool *sets, bool *reads, bool *r
     }
 }
 /* What follows this point may run more than once (a handler that resumes
- * twice) or never: nothing live here is freed by this function. */
+ * twice) or never: nothing live here is freed by this function.  Not when
+ * no continuation of this program can be resumed twice (g_resume_once: the
+ * test the effect backend makes before it keeps a colored body's frees) --
+ * then what follows runs once or never, and a free there runs at most once.
+ * A continuation that is never resumed leaks what it held, as before. */
+static bool g_resume_once;
 static void pin_live(Os *os, Span sp) {
+    if (g_resume_once) return;
     for (uint32_t i = 0; i < os->n_live; i++)
         if (os->live[i]->osig_moved == MV_NO && !os->live[i]->osig_captured) {
             why_unfreed(os, "live-across-perform", os->live[i], sp);
@@ -3306,6 +3312,9 @@ void elab_ownsig_program(Elab *e, Expr **items, uint32_t n_items) {
     for (uint32_t i = 0; i < sl.n; i++) scan_visit(*sl.v[i], NULL);
     g_n_kept_warned = 0;
     g_n_setdrop = 0;
+    g_resume_once = cps_compile_is_whole_program();
+    for (uint32_t i = 0; i < sl.n && g_resume_once; i++)
+        if (cps_item_has_multishot(*sl.v[i])) g_resume_once = false;
     g_threads = false;
     for (uint32_t i = 0; i < g_n_fns && !g_threads; i++)
         if (g_fns[i]->fd && g_fns[i]->fd->binding &&

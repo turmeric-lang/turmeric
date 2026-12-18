@@ -1793,19 +1793,27 @@ static bool cps_multishot_visit(const Expr *c, void *ud) {
     if (cps_expr_has_multishot(c)) { *(bool *)ud = true; return true; }
     return false;
 }
-static bool cps_program_has_multishot(const Expr *program) {
-    for (uint32_t i = 0; i < program->as.program.n; i++) {
-        const Expr *it = program->as.program.items[i];
-        if (!it) continue;
-        if (it->kind == EX_DEFMODULE && it->as.defmodule_.mod) {
-            const DefModule *m = it->as.defmodule_.mod;
-            for (uint32_t j = 0; j < m->n_body; j++)
-                if (cps_expr_has_multishot(m->body[j])) return true;
-            continue;
-        }
-        if (cps_expr_has_multishot(it)) return true;
+/* (one top-level item of it; a module's body with it) */
+bool cps_item_has_multishot(const Expr *it) {
+    if (!it) return false;
+    if (it->kind == EX_DEFMODULE && it->as.defmodule_.mod) {
+        const DefModule *m = it->as.defmodule_.mod;
+        for (uint32_t j = 0; j < m->n_body; j++)
+            if (cps_expr_has_multishot(m->body[j])) return true;
+        return false;
     }
+    return cps_expr_has_multishot(it);
+}
+static bool cps_program_has_multishot(const Expr *program) {
+    for (uint32_t i = 0; i < program->as.program.n; i++)
+        if (cps_item_has_multishot(program->as.program.items[i])) return true;
     return false;
+}
+/* owned-signatures-spike-plan: is this compile one in which every handler is
+ * visible -- not a shared library, not a split unit?  (The other half of the
+ * test cps_color_program makes for g_cps_owned_drops_kept.) */
+bool cps_compile_is_whole_program(void) {
+    return !g_build_shared_lib && g_emit_split == EMIT_SPLIT_NONE;
 }
 
 /* owned-containers-plan P1: drop every Vec scope-exit drop (an EX_DEFER with

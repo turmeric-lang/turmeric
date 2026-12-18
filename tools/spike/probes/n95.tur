@@ -1,0 +1,22 @@
+;; expect: leak
+;; A generator's body is not rewritten by the pass: a container local of
+;; it is not freed, whether the generator runs to its end or is abandoned.
+(load "stdlib/gen.tur")
+(defn total [stop : int] : int
+  (let [g        (gen []
+                   (let [v (vec-of 1 2 3)]
+                     (yield (vec-len v))
+                     (vec-push! v 4)
+                     (yield (vec-len v))
+                     (yield (+ 1 (vec-len v)))))
+        ^mut sum 0
+        ^mut n   0]
+    (while (and (< n stop) (not (gen-done? g)))
+      (let [x (gen-next g)]
+        (when (gen-some? x)
+          (set! sum (+ sum (gen-unwrap x)))))
+      (set! n (+ n 1)))
+    sum))
+(defn main [] : int
+  (println (+ (total 10) (total 1)))
+  0)
