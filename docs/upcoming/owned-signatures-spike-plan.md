@@ -9,7 +9,7 @@
 
 ## The question
 
-`--enable=owned-containers` (`src/compiler/elab_owned.c`, about 33,000 lines)
+`--enable=owned-containers` (`src/compiler/elab_owned.c`, 34,154 lines at run 33)
 decides who frees a container by recognising program shapes one at a time.
 A shape nobody wrote a recogniser for leaks, silently. Each fix adds a shape,
 and the next program finds another.
@@ -30,13 +30,14 @@ place an owner for is a **compile error** instead of a leak?
 - `tools/spike/owned-suite.sh` -- runs the whole of `tests/run.sh` with a flag
   forced on and sorts the result (pass / refused / wrong / build / snapshot).
 - `tools/spike/owned-probes.sh` -- small programs written to attack the
-  rules, each marked `clean` or `refused`.
+  rules, each marked `clean`, `refused` or `leak` (281 at run 33).
 
 The pass runs once, after elaboration, on the compiled path only. It decides
 **where frees go**. It does not make its own drop glue: it calls the glue
 builders `elab_owned.c` already has (exported at the end of that file as
 `osig_build_drop` and friends). So the spike replaces the placement half of
-the existing work, and reuses the freeing half.
+the existing work, and reuses the freeing half, apart from a free built from
+a type's structure for compositions that hold only containers (run 26).
 
 ### The rules
 
@@ -1083,30 +1084,57 @@ without the flag. The element-replacement leaks of the first measurement
 
 ## What the numbers say, and what they do not
 
-- **The placement half stays small.** 2,773 lines against 33,000, with
-  the rules above being the whole of it. Rules moved programs in batches of
-  five to forty, not one at a time.
-- **Nothing was unsound on these programs** at the end, and every earlier
-  unsoundness had a cause that was a rule, not a shape (a summary stored in
-  the wrong place, a missing consume, a missing "view goes stale").
-- **It is far from parity**: 147 clean against 274. Most of the gap is
-  programs it refuses or leaks for the reasons above.
-- **Ordinary programs mostly pass.** With the flag forced on, 4,567 of 4,829
-  fixtures that never asked for ownership still pass, 251 are refused and
-  none of the accepted ones is known to be wrong.
+Numbers as of run 33 (2026-12-19). The tables in "Results" have every run.
+
+- **The placement half stays small.** `elab_ownsig.c` is 4,752 lines;
+  `elab_owned.c` is 34,154. The rules above are the whole of the pass. They
+  moved programs in batches of five to forty, not one at a time.
+- **Nothing was unsound on these programs** at the end. Every earlier
+  unsoundness had a rule as its cause, not a shape: a summary stored in the
+  wrong place, a missing consume, a missing "view goes stale".
+- **It is not at parity.** Of the 304 owned programs, 177 are clean against
+  `owned-containers`' 274. It leaks on fewer (24 against 30) but refuses 103,
+  where `owned-containers` refuses none. Refusing is allowed (the 2026-12-17
+  decision), but most of the gap is those refusals. The largest reason is
+  ownership in function types (item 4 of "What is next").
+- **Of the 24 leaks**, most are reassigned globals. They keep the old value
+  and warn (`TUR-W0725`, `TUR-W0721`), by the rule chosen for the spike. Two
+  leak with nothing said, `owned-maps-local-dropped-kept` and
+  `owned-vec-local-dropped-kept`, and `owned-containers` leaks on both too.
+  The captured `^mut` cell shapes the count does not cover are open:
+  [captured-mut-cell-uncounted-shapes-leak](../reported/captured-mut-cell-uncounted-shapes-leak.md).
+- **Ordinary programs mostly pass.** With the flag forced on and every
+  program built with ASan, 4,689 of 4,834 fixtures that never asked for
+  ownership pass. 127 are refused, and 11 differ only in `expected.c`. The
+  7 WRONG are not this pass's:
+  - five break under ASan alone and fail the same way with the flag off;
+  - two fail without the flag too, one of them the standing use-after-free
+    in `inline-c-tur-ret-heap-result`.
+
+  The lists have been the same, fixture for fixture, since run 31.
 - **`UNSOUND 0` here is not a soundness result.** The fixtures were written
-  for a different implementation and do not probe this one. Four real holes
-  were found by writing small programs outside them, and eleven more
-  programs went wrong the first time the whole suite ran with the flag on;
-  none of these was visible in the score (see below). Giving lambdas an
-  owner exposed three more (holes 13 to 15), two of them found by probes
-  and one by the score. There are certainly more. `owned-probes.sh` keeps the programs that found them.
-- **The freeing half is not addressed.** The spike reuses the existing drop
-  glue. Deriving one drop function per type, structurally, is the other half
-  of "handle it recursively", and nothing here shows how big that is.
-- **Compile time** was timed on one fixture only (389 functions with the
-  library, three rounds to the fixed point): 0.158 s without the flag, 0.164 s
-  with it, on the Debug `tur`. Nothing larger was timed.
+  for a different implementation and do not probe this one. 22 holes were
+  found and closed (next section). Nearly all of them came from small
+  programs written to attack the pass, or from the whole suite run with the
+  flag on, not from the score. `owned-probes.sh` keeps the 281 probe
+  programs (281 of 281 as expected at run 33). There are certainly more holes.
+- **The freeing half is partly addressed.** A free built from a type's
+  structure exists for compositions that hold only containers (run 26).
+  Everything else still reuses the existing drop glue: lambdas inside, `^heap`
+  and recursive types, container elements of such values (item 2 of "What is
+  next").
+- **Compile time**, on the Debug `tur` (ASan and UBSan), timed for
+  `tur check` as the mean of 20 runs, twice, interleaved:
+
+  | Fixture | Flag off | `--enable=owned-sig` |
+  | --- | --- | --- |
+  | `hkt-stdlib-suite` | 0.173 to 0.176 s | 0.202 s |
+  | `structural-eq` | 0.174 to 0.175 s | 0.198 to 0.202 s |
+  | `owned-return-in-later-init` | 0.192 to 0.196 s | 0.236 to 0.238 s |
+
+  That is 0.03 to 0.045 s more per file (about 15 to 23 percent). Nothing
+  larger was timed, and neither was a Release build. The first measurement,
+  on one fixture, was 0.158 s against 0.164 s.
 
 ## Holes found and closed during the spike
 
@@ -1467,6 +1495,10 @@ Behaviour:
 
 ## What is next
 
+At run 33, 24 programs leak and 103 are refused (see "What the numbers
+say"). The account below follows the leaks down from 44, the count when it
+was written, and its figures are as of each step.
+
 In order of what the measurements point at. Leaks first; what the 44 leaking
 programs' traces name (a program can have several):
 
@@ -1613,7 +1645,8 @@ function that cannot free the argument it does not return) and
    19 ordinary fixtures stopped being refused. Not done: a function that
    only captures its parameter in a lambda it returns still has to own it.
 4. Ownership in function types (`^own` on a function type's parameter): about
-   90 of the 251 refusals in ordinary programs, with no rewrite today.
+   90 of the 251 refusals in ordinary programs when it was counted (127 are
+   refused at run 33), with no rewrite today.
    Investigated 2026-12-18, not built:
    [owned-sig-function-type-ownership-investigation](owned-sig-function-type-ownership-investigation.md).
    In short: the count is smaller and less uniform than "about 90" -- of 74
