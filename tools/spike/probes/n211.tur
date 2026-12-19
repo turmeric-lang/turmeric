@@ -1,0 +1,14 @@
+;; expect: clean
+;; warns: none
+;; A partial application per loop turn over a vector freed after the loop.
+(defn at2 [v : (Vec int) i : int] : int (vec-get v i))
+(defn main [] : int
+  (let [v (vec-of 3 4 5)
+        ^mut i 0
+        ^mut acc 0]
+    (while (< i 3)
+      (let [g (at2 v)]
+        (set! acc (+ acc (g i))))
+      (set! i (+ i 1)))
+    (println acc))
+  0)

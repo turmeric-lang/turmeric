@@ -1,0 +1,10 @@
+;; expect: leak
+;; A partial application that captures a fresh vector, let-bound and
+;; returned.
+(defn at2 [v : (Vec int) i : int] : int (vec-get v i))
+(defn mk [] : (fn [int] int) (at2 (vec-of 7 8 9)))
+(defn main [] : int
+  (let [g (at2 (vec-of 1 2 3))]
+    (println (g 2)))
+  (println ((mk) 0))
+  0)

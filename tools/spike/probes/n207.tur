@@ -1,0 +1,15 @@
+;; expect: leak
+;; hole 22: a partial application of a plain function, returned out of the
+;; let that owns the vector it captured.  It read the vector after the let
+;; freed it; the vector is now given up (and leaks).
+(defn at2 [v : (Vec int) i : int] : int (vec-get v i))
+(defn mk [] : (fn [int] int)
+  (let [v (vec-of 4 5 6)]
+    (at2 v)))
+(defn mk2 [] : (fn [int] nil)
+  (let [v (vec-of 4 5 6)]
+    (vec-push! v)))
+(defn main [] : int
+  (println ((mk) 1))
+  ((mk2) 7)
+  0)

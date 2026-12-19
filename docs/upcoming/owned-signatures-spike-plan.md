@@ -1,6 +1,6 @@
 # Spike: container ownership from per-function summaries
 
-> **Status:** In progress, last measured 2026-12-18 (run 30). Behind
+> **Status:** In progress, last measured 2026-12-19 (run 31). Behind
 > `--enable=owned-sig` (prototype). Not yet a replacement for
 > `--enable=owned-containers`: see "What the numbers say" and "Known holes
 > and limits". Decided 2026-12-17: Turmeric may reject a program and ask for
@@ -533,6 +533,15 @@ Rules added after the first measurement:
   first version of this rule did, under ASan: probe `n202`). Each
   instantiation is emitted from the one rewritten body, so the body holds
   only frees that are right for a word. Probes `n201` to `n206`.
+- **A partial application of a generic function hands back a word when
+  its call does.** `(vec-get v)` is typed from `vec-get`'s signature, so
+  the lambda's value was a bare type variable and the lambda was refused
+  ("a lambda's value must be owned"). The type variable is now bound from
+  the arguments it captured (`lam_ret_word`): when it is a machine word
+  (as for the plain-type-variable rule), the lambda hands back nothing a
+  view could reach. A string or a container element is still refused
+  (probe `n212`). The capture's own type is the base compiler's to fix:
+  [generic-partial-application-result-typed-int](../reported/generic-partial-application-result-typed-int.md).
 - The base compiler's own "free this fresh box after its reader" mark comes
   off any value this pass takes over (two owners otherwise).
 
@@ -545,7 +554,7 @@ bash tools/spike/owned-score.sh --enable=owned-containers    # the existing work
 bash tools/spike/owned-score.sh --enable=owned-sig           # this work
 SCORE_OUT=/tmp/out bash tools/spike/owned-score.sh --enable=owned-sig   # keep per-fixture output
 SCORE_FILTER='/owned-match-take$' bash tools/spike/owned-score.sh --enable=owned-sig
-bash tools/spike/owned-probes.sh                             # 238 programs, each clean, leaking or refused as its first line says (and warning or not, where a `;; warns:` line says)
+bash tools/spike/owned-probes.sh                             # 245 programs, each clean, leaking or refused as its first line says (and warning or not, where a `;; warns:` line says)
 bash tools/spike/owned-suite.sh --enable=owned-sig           # the whole suite, flag forced on
 bash tools/spike/owned-suite.sh --enable=owned-sig --asan    # the same, every fixture program built with ASan
 TUR_OSIG_TRACE=1 ./build/tur emit-c --enable=owned-sig FILE.tur >/dev/null   # summaries, unfreed reasons
@@ -619,6 +628,7 @@ Score as rules were added (all on the same 304 programs):
 | what a spawn captures of a function-typed parameter may be kept, not taken over (run 28) | 4,205 | 174 | 27 | 103 | 0 | 0 |
 | a `^fat` parameter with two holders is never freed and says so (run 29) | 4,233 | 174 | 27 | 103 | 0 | 0 |
 | a type variable every call fills with a machine word is plain (run 30) | 4,337 | 175 | 26 | 103 | 0 | 0 |
+| a partial application's capture is tracked (hole 22); one of a generic function hands back a word when its call does (run 31) | 4,437 | 175 | 26 | 103 | 0 | 0 |
 
 The count does not only go up: closing a hole turns CLEAN or LEAK programs
 into refusals (rows 4, 5 and 9). The two UNSOUND left before row 9 were not
@@ -666,6 +676,7 @@ enable `owned-containers` themselves are left out, which leaves 4,831.
 | 28 (what a spawn captures of a function-typed parameter may be kept; ASan) | 4,683 | 134 | 7 | 0 | 11 |
 | 29 (a `^fat` parameter with two holders is never freed, warned; ASan) | 4,686 | 131 | 7 | 0 | 11 |
 | 30 (a type variable every call fills with a machine word is plain; ASan) | 4,686 | 131 | 7 | 0 | 11 |
+| 31 (a partial application's capture is tracked, hole 22; a generic one hands back a word; ASan) | 4,690 | 127 | 7 | 0 | 11 |
 
 (SNAPSHOT: the program is right and only its `expected.c` differs. Run 5 has
 one more fixture, added with it. Runs 9 to 11's own summaries say 4,569 or 4,568 (run 12's says 4,572, run 13's 4,569, runs 14 and 15's 4,572, run 16's 4,571, runs 17 and 18's 4,572, run 19's 4,619): the
@@ -799,6 +810,19 @@ attacks also found a base-compiler build failure with no flag on: a
 generic function over `(Vec A)` passed as a function value is never
 instantiated
 ([generic-over-type-app-as-fn-value-never-emitted](../reported/generic-over-type-app-as-fn-value-never-emitted.md)).
+
+Run 31 moved four fixtures from refused to passing and none the other
+way: `option-map-generic-partial`, `panic-site-let-bound-partial`,
+`panic-site-partial-through-stdlib-hof` and `panic-site-through-partial`,
+each a partial application of a generic library function over a vector
+of ints. Its WRONG, build, snapshot, ASan-reporting and timed-out lists
+are run 30's, fixture for fixture. Its own summary says 4,689 of 4,834
+(one `PASS` line ran into another). The owned score did not move. Hole 22
+closed in the same change; it was found by the attacks on the new rule
+(see "Holes found"). Writing them also found a base-compiler bug with no
+flag on: a generic partial application's result is typed `int`, so a
+float element prints as its bits
+([generic-partial-application-result-typed-int](../reported/generic-partial-application-result-typed-int.md)).
 
 Run 19's 47 fixtures that went from refused to passing were also built
 with ASan and run one by one, since the suite compares output only: no
@@ -1227,6 +1251,23 @@ this pass, not by a test:
     closed by leaving it out: a `^mut` name can be assigned a second lambda
     after the mark was written, which would have two holders unmarked
     (probe `n186`, refused).
+
+22. **A partial application's hold on what it captured went unseen.**
+    `(at2 v)`, with `at2` taking two arguments, is built as a `let` that
+    binds `v` to a capture (`__papc`, `elab_call.c`) around a lambda. The
+    capture is typed from `at2`'s signature with its type variables left
+    open: `(? ?)` for `(Vec A)`, whose parts are null pointers, which the
+    pass read as a ground type that owns nothing. So the capture was not a
+    view of `v`, the lambda was not seen to hold `v`, and a partial
+    application returned out of the `let` that owned `v` read `v` after
+    the `let` freed it (probe `n207`; a plain function, no generics
+    needed). It was in the committed spike since the first run; no
+    fixture reached it. Found writing attacks for the next item: a
+    partial application of a generic function had been refused for its
+    own value's type, which hid the plain one. A capture is now tracked
+    as the value it binds (`papc_tracked`), and the name a partial
+    application is bound to is the lambda's (`pap_let`), as for any
+    let-bound lambda. Probes `n207` to `n213`.
 
 The rule that lets a lambda take the container it captures was attacked
 with probes before its first whole-suite run. Three use-after-frees, none

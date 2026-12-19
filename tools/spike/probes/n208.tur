@@ -1,0 +1,9 @@
+;; expect: clean
+;; warns: none
+;; A partial application of a generic library function over (Vec int), used
+;; inside the let: its value is an int, not a view.
+(defn main [] : int
+  (let [v (vec-of 10 20 30)
+        g (vec-get v)]
+    (println (g 1)))
+  0)

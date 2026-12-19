@@ -2645,6 +2645,30 @@ void elab_ownsig_finish(Elab *e) {
 }
 
 /* A binding introduced inside the walk: its role, from the value it holds. */
+/* hole 22: the binding a partial application `(f v)` captures `v` through
+ * (`__papc`, elab_call.c) is typed from `f`'s signature, with its type
+ * variables left open -- `(? ?)` for `(Vec A)`, which `tracked` reads as
+ * ground and owning nothing.  So the lambda's hold on `v` went unseen, and
+ * a partial application returned out of `v`'s `let` read `v` after the
+ * `let` freed it.  The value it binds says what it is. */
+static bool papc_bind(const Binding *b) {
+    return b && b->name && strncmp(b->name->name, "__papc", 6) == 0;
+}
+/* Is `x` a partial application: a `let` of its captured arguments around
+ * the lambda (elab_call.c)? */
+static bool pap_let(const Expr *x) {
+    while (x && x->kind == EX_ASCRIBE) x = x->as.ascribe_.inner;
+    if (!x || x->kind != EX_LET || x->as.let_.n == 0) return false;
+    for (uint32_t i = 0; i < x->as.let_.n; i++)
+        if (!papc_bind(x->as.let_.bindings[i].binding)) return false;
+    const Expr *b = x->as.let_.body;
+    while (b && b->kind == EX_ASCRIBE) b = b->as.ascribe_.inner;
+    return b && b->kind == EX_CLOSURE;
+}
+static bool papc_tracked(Os *os, const Binding *b) {
+    return b && b->name && strncmp(b->name->name, "__papc", 6) == 0 && b->let_init &&
+           tracked(os, &b->let_init->type);
+}
 static void bind_role(Os *os, Binding *b, OVal v) {
     b->osig_moved = MV_NO;
     b->osig_fmoved = 0;
@@ -2658,7 +2682,10 @@ static void bind_role(Os *os, Binding *b, OVal v) {
     b->osig_plain = false;
     b->osig_lent = false;
     b->osig_volatile = false;
-    if (!tracked(os, &b->type) && !fn_bind(b)) { b->osig_role = ROLE_NONE; return; }
+    /* (a partial application's captured argument is typed from the
+     * callee's open signature, often as nothing this pass can track: it is
+     * still the value it binds -- hole 22) */
+    if (!tracked(os, &b->type) && !fn_bind(b) && !papc_tracked(os, b)) { b->osig_role = ROLE_NONE; return; }
     /* (a struct of a type this pass frees: its owner frees its lambda
      * fields, whichever name the base compiler would have picked -- for
      * `(let [g h] ...)` it picks `g`, this pass keeps `h`) */
@@ -2763,12 +2790,22 @@ static OVal walk_let(Os *os, Expr **slot, SCtx ctx) {
     LetBinding *extra = NULL;
     uint32_t n_extra = 0;
     uint32_t *extra_at = NULL;
+    /* (a partial application's own `let` of its captures: the name its
+     * lambda is bound to, if any, is the lambda's) */
+    Binding *pap_lt = pap_let(l) ? g_let_target : NULL;
     for (uint32_t i = 0; i < l->as.let_.n; i++) {
         LetBinding *lb = &l->as.let_.bindings[i];
         if (!lb->binding) continue;
         OVal v = OV_NONE;
-        bool lam = lb->init && lb->init->kind == EX_CLOSURE && lb->binding->type.kind == TY_FN &&
+        bool lam = lb->init && (lb->init->kind == EX_CLOSURE || pap_let(lb->init)) &&
+                   lb->binding->type.kind == TY_FN &&
                    !lb->binding->type.as.fn.cfnptr && !lb->binding->is_poly_fn;
+        /* (a partial application's captured argument: its binding is typed
+         * from the callee's open signature, the value it binds is not --
+         * lam_ret_word reads it) */
+        if (lb->init && !lb->binding->let_init && lb->binding->name &&
+            strncmp(lb->binding->name->name, "__papc", 6) == 0)
+            lb->binding->let_init = lb->init;
         if (lb->init) {
             /* (a lambda bound to a name lends what it captures while it
              * stays there; a second name for one is a view of it) */
@@ -2817,7 +2854,9 @@ static OVal walk_let(Os *os, Expr **slot, SCtx ctx) {
         bind_role(os, lb->binding, v);
         if (lam && lb->binding->osig_role != ROLE_OWNER) caps_settle(os, lb->binding, 0);
     }
+    if (pap_lt) g_let_target = pap_lt;
     OVal bv = walk(os, &l->as.let_.body, ctx);
+    g_let_target = NULL;
     bv = scope_value(os, live0, bv, l->span, &l->type);
     scope_end(os, live0, &l->as.let_.body, l->span);
     /* A lambda bound here that turned out to have more than one holder is
@@ -3886,6 +3925,61 @@ static bool ret_lambdas_settle(const RetLams *r) {
     return true;
 }
 
+/* A lambda whose body is one call of a generic global -- what a partial
+ * application `(vec-get v)` is built as -- is typed from the callee's
+ * signature: its value's type is the callee's type variable, unbound.  Bind
+ * it from the arguments the lambda passes (every layer of a cast on each),
+ * and answer whether it is a machine word (tv_word_kind), so the lambda
+ * hands back nothing a view could reach.  One shape, nothing else: a
+ * conflict, a variable left unbound or any other type answers no. */
+static bool tv_find(const Type *pt, const Type *at, const char *nm, const Type **out, int depth) {
+    if (!pt || !at || depth > 16) return true;
+    if (borrowy(pt) && pt->as.ref_borrow.target_full) pt = pt->as.ref_borrow.target_full;
+    if (borrowy(at) && at->as.ref_borrow.target_full) at = at->as.ref_borrow.target_full;
+    if (pt->kind == TY_TYVAR) {
+        if (!pt->as.tyvar_.name || strcmp(pt->as.tyvar_.name, nm) != 0) return true;
+        if (at->kind == TY_TYVAR || at->kind == TY_UNKNOWN) return true;   /* (says nothing) */
+        if (*out && (*out)->kind != at->kind) return false;
+        *out = at;
+        return true;
+    }
+    if (pt->kind == TY_APP && at->kind == TY_APP)
+        return tv_find(pt->as.app.fn, at->as.app.fn, nm, out, depth + 1) &&
+               tv_find(pt->as.app.arg, at->as.app.arg, nm, out, depth + 1);
+    return true;
+}
+static bool lam_ret_word(const FnDef *fd) {
+    if (!fd || !fd->body) return false;
+    if (fd->return_type.kind != TY_UNKNOWN && fd->return_type.kind != TY_TYVAR) return false;
+    const Expr *b = fd->body;
+    while (b->kind == EX_ASCRIBE && b->as.ascribe_.inner) b = b->as.ascribe_.inner;
+    if (b->kind != EX_CALL || b->as.call_.fn_expr || b->as.call_.dict_arg) return false;
+    const Binding *fb = b->as.call_.fn_binding;
+    if (!fb || !fb->is_global || !fb->source_fn_def) return false;
+    const FnDef *cd = fb->source_fn_def;
+    /* (FnDef.return_type can be a bare kind: the binding's type names it) */
+    const Type *cr = &cd->return_type;
+    if (fb->type.kind == TY_FN && fb->type.as.fn.result_full_type) cr = fb->type.as.fn.result_full_type;
+    if (cr->kind != TY_TYVAR || !cr->as.tyvar_.name) return false;
+    if (cd->is_variadic || b->as.call_.n_args != cd->n_params) return false;
+    const Type *bound = NULL;
+    for (uint32_t i = 0; i < cd->n_params; i++) {
+        if (!cd->params[i] || !b->as.call_.args[i]) return false;
+        for (const Expr *x = b->as.call_.args[i];; x = x->as.ascribe_.inner) {
+            if (!tv_find(&cd->params[i]->type, &x->type, cr->as.tyvar_.name, &bound, 0)) return false;
+            if (x->kind != EX_ASCRIBE || !x->as.ascribe_.inner) break;
+        }
+        const Expr *a = b->as.call_.args[i];
+        while (a->kind == EX_ASCRIBE && a->as.ascribe_.inner) a = a->as.ascribe_.inner;
+        const Binding *ab = a->kind == EX_VAR ? a->as.var.binding : NULL;
+        if (ab && ab->let_init && ab->name && strncmp(ab->name->name, "__papc", 6) == 0)
+            for (const Expr *x = ab->let_init;; x = x->as.ascribe_.inner) {
+                if (!tv_find(&cd->params[i]->type, &x->type, cr->as.tyvar_.name, &bound, 0)) return false;
+                if (x->kind != EX_ASCRIBE || !x->as.ascribe_.inner) break;
+            }
+    }
+    return bound && tv_word_kind(bound->kind);
+}
 static void analyze_fn(Os *os, OsFn *f, bool apply) {
     FnDef *fd = f->fd;
     Binding *fb = fd->binding;
@@ -3960,6 +4054,7 @@ static void analyze_fn(Os *os, OsFn *f, bool apply) {
     }
     /* (FnDef.return_type can be a bare kind; the body's type is whole) */
     bool tr_ret = tracked(os, &fd->return_type) || tracked(os, &fd->body->type);
+    if (tr_ret && f->is_closure && lam_ret_word(fd)) tr_ret = false;
     f->tr_ret = tr_ret;
     /* (read before the walk rewrites the body, settled after it has said
      * what each lambda's captured data owns) */

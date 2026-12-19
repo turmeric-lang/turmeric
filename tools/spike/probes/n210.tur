@@ -1,0 +1,13 @@
+;; expect: leak
+;; A partial application stored in a vector that is returned: the vector it
+;; captured is given up.
+(defn at2 [v : (Vec int) i : int] : int (vec-get v i))
+(defn build [] : (Vec (fn [int] int))
+  (let [fs : (Vec (fn [int] int)) (vec-new)
+        v (vec-of 5 6 7)]
+    (vec-push! fs (at2 v))
+    fs))
+(defn main [] : int
+  (let [fs (build)]
+    (println ((vec-get fs 0) 2)))
+  0)

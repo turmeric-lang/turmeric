@@ -1,0 +1,8 @@
+;; expect: refused
+;; A partial application of vec-get over strings: its value is a view of an
+;; element, so the lambda is refused as before.
+(defn main [] : int
+  (let [v (vec-of "a" "b")
+        g (vec-get v)]
+    (println (g 1)))
+  0)
