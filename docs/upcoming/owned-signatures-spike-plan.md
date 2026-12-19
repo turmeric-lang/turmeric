@@ -1527,6 +1527,19 @@ function that cannot free the argument it does not return) and
    (Done, run 28: a named lambda handed to a function that spawns it, the
    leak run 27 found, is freed by the base compiler's settled-spawn rule;
    see "The rules".)
+   **The last silent leaks** (investigated 2026-12-19, not built:
+   [owned-sig-mut-cell-leak-investigation](owned-sig-mut-cell-leak-investigation.md)).
+   They are two leaks, not one. In `owned-container-in-mut-cell-dropped` the cell is
+   freed but the spike never frees the container it holds: it gives up a
+   value stored into the cell, so the fixture frees nothing (2,728 bytes,
+   the same as flag off). `owned-containers`' rule for that (`ov_cell_own`)
+   records its verdict on the cell binding and the emitter does the frees;
+   called from the spike for one experimental run, it took the fixture to 464
+   bytes with the right output and no ASan error. Building the spike's own
+   version is about 200 lines. In `owned-vec-push-moves` the leak is the cell
+   itself, orphaned when the lambdas that captured it are freed: a base-compiler
+   leak that needs a counted cell. Of 23 fixtures whose programs build such
+   a cell, it is the only one where the cell leaks on its own.
    **Refusals:** a function-typed parameter used after it was handed
    on. The two-holders rule took 17 ordinary fixtures out of the refused
    list for let-bound lambdas (run 27) and three more for `^fat`
