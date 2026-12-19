@@ -1,6 +1,6 @@
 # Spike: container ownership from per-function summaries
 
-> **Status:** In progress, last measured 2026-12-19 (run 34). Behind
+> **Status:** In progress, last measured 2026-12-19 (run 35). Behind
 > `--enable=owned-sig` (prototype). Not yet a replacement for
 > `--enable=owned-containers`: see "What the numbers say" and "Known holes
 > and limits". Decided 2026-12-17: Turmeric may reject a program and ask for
@@ -418,6 +418,27 @@ Rules added after the first measurement:
   handed to a function that keeps it) is not freed here (`n251`, `n252`,
   `n257`). A generic wrapper around a take is not vouched for and leaks as
   before (`n255`). Probes `n250` to `n261`.
+- **A loop called only by its name is a known callee** (run 35). A
+  `letrec` or named-`let` lambda that is never read as a value -- not bound
+  to another name, passed, returned, stored or captured by another lambda
+  -- is checked as the function it was lifted to, with the convention of a
+  top-level function, and each call uses its summary. That is sound because
+  every call is in sight: nothing reaches the loop through its type. One
+  that captures nothing is the file-scope function `elab_letrec` already
+  calls directly. One that captures is its closure's lifted function, whose
+  environment is its first parameter (its parameter i + 1 is the call's
+  argument i). Its captures are read through the environment in place, so
+  a loop that captures a counted, `^fat`, `^mut`, function or Drop value,
+  or whose inline C touches the environment, stays a lambda. Over a
+  container it captured, a loop may only read: one the rounds find handing
+  part of it on, freeing or discarding part of it, or returning a view of
+  it stays a lambda, and the rounds start over without anything its callers
+  took from it (that only goes one way). Each call reads the captures, so
+  a call after one was moved, or after the container a captured view
+  points into dropped a part, is refused (probes `n285`, `n286`); a free a
+  capture would see goes after the entry call, not before it (`n287`). A
+  loop passed or aliased as a value is refused as before (`n266`, `n276`).
+  Probes `n265` to `n292`.
 - **A field of a field of a fresh struct moves out.** One field of a fresh
   struct already moved out with the rest freed, `(.tag (mk))`. A field of
   a field, `(.zs (.inn (mk)))`, where an owner is wanted (returned, bound
@@ -593,7 +614,7 @@ bash tools/spike/owned-score.sh --enable=owned-containers    # the existing work
 bash tools/spike/owned-score.sh --enable=owned-sig           # this work
 SCORE_OUT=/tmp/out bash tools/spike/owned-score.sh --enable=owned-sig   # keep per-fixture output
 SCORE_FILTER='/owned-match-take$' bash tools/spike/owned-score.sh --enable=owned-sig
-bash tools/spike/owned-probes.sh                             # 268 programs, each clean, leaking or refused as its first line says (and warning or not, where a `;; warns:` line says)
+bash tools/spike/owned-probes.sh                             # 324 programs, each clean, leaking or refused as its first line says (and warning or not, where a `;; warns:` line says)
 bash tools/spike/owned-suite.sh --enable=owned-sig           # the whole suite, flag forced on
 bash tools/spike/owned-suite.sh --enable=owned-sig --asan    # the same, every fixture program built with ASan
 TUR_OSIG_TRACE=1 ./build/tur emit-c --enable=owned-sig FILE.tur >/dev/null   # summaries, unfreed reasons
@@ -612,12 +633,11 @@ emitted C that does not compile.
 | none | 1 | 294 | 0 | 7 | 2 |
 | `--enable=owned-containers` | 274 | 30 | 0 | 0 | 0 |
 | `--enable=owned-sig`, first measurement | 105 | 89 | 110 | 0 | 0 |
-| `--enable=owned-sig`, now (run 34; 305 programs) | 178 | 24 | 103 | 0 | 0 |
+| `--enable=owned-sig`, now (run 35; 305 programs) | 181 | 24 | 100 | 0 | 0 |
 
-`elab_ownsig.c` is 4,752 lines (2,083 at the first measurement); the last
-row's rule is about 270 lines in `elab_owned.c`'s export block instead.
+`elab_ownsig.c` is 5,017 lines (2,083 at the first measurement).
 The default suite (`bash tests/run.sh`, flag off) was run on the tree of the
-last row below and passed, 5139 of 5139.
+last row below and passed, 5140 of 5140.
 
 Score as rules were added (all on the same 304 programs):
 
@@ -671,6 +691,7 @@ Score as rules were added (all on the same 304 programs):
 | a captured `^mut` cell owns its container (run 32) | 4,752 | 176 | 25 | 103 | 0 | 0 |
 | a captured `^mut` cell is counted, and the last of its `let` and its lambdas frees it (leak B; a base-compiler change, `elab_ownsig.c` unchanged) (run 33) | 4,752 | 177 | 24 | 103 | 0 | 0 |
 | a lambda taken out of a container is freed by its new holder; every leaking program now warns (`TUR-W0727`, `TUR-W0728`, and `TUR-W0725` for a lambda behind a boxed constructor field) (run 34; 305 programs, the 305th leaks by the global rule) | 4,845 | 178 | 24 | 103 | 0 | 0 |
+| a loop called only by its name is a known callee (P6; run 35) | 5,017 | 181 | 24 | 100 | 0 | 0 |
 
 The count does not only go up: closing a hole turns CLEAN or LEAK programs
 into refusals (rows 4, 5 and 9). The two UNSOUND left before row 9 were not
@@ -722,6 +743,7 @@ enable `owned-containers` themselves are left out, which leaves 4,834 at run 33 
 | 32 (a captured `^mut` cell owns its container; ASan) | 4,689 | 127 | 7 | 0 | 11 |
 | 33 (a captured `^mut` cell is counted, leak B; ASan; every list the same as run 32's) | 4,689 | 127 | 7 | 0 | 11 |
 | 34 (a lambda taken out of a container is freed; TUR-W0727, TUR-W0728; ASan) | 4,688 | 127 | 8 | 0 | 11 |
+| 35 (a loop called only by its name is a known callee; ASan; of 4,835) | 4,692 | 125 | 7 | 0 | 11 |
 
 (SNAPSHOT: the program is right and only its `expected.c` differs. Run 5 has
 one more fixture, added with it. Runs 9 to 11's own summaries say 4,569 or 4,568 (run 12's says 4,572, run 13's 4,569, runs 14 and 15's 4,572, run 16's 4,571, runs 17 and 18's 4,572, run 19's 4,619): the
@@ -1102,22 +1124,22 @@ without the flag. The element-replacement leaks of the first measurement
 
 ## What the numbers say, and what they do not
 
-Numbers as of run 34 (2026-12-19). The tables in "Results" have every run.
+Numbers as of run 35 (2026-12-19). The tables in "Results" have every run.
 
-- **The placement half stays small.** `elab_ownsig.c` is 4,845 lines;
+- **The placement half stays small.** `elab_ownsig.c` is 5,017 lines;
   `elab_owned.c` is 34,154. The rules above are the whole of the pass. They
   moved programs in batches of five to forty, not one at a time.
 - **Nothing was unsound on these programs** at the end. Every earlier
   unsoundness had a rule as its cause, not a shape: a summary stored in the
   wrong place, a missing consume, a missing "view goes stale".
-- **It is not at parity.** Of the 305 owned programs, 178 are clean against
+- **It is not at parity.** Of the 305 owned programs, 181 are clean against
   `owned-containers`' 275 (its 274 of run 33's 304, plus the 305th,
   `owned-place-drop-captured-mut-cell-released`, which its leak check
-  passes). It leaks on fewer (24 against 30) but refuses 103,
+  passes). It leaks on fewer (24 against 30) but refuses 100,
   where `owned-containers` refuses none. Refusing is allowed (the 2026-12-17
   decision), but most of the gap is those refusals. The largest reason is
   ownership in function types (item 4 of "What is next").
-- **Of the 24 leaks**, every one now gives a warning (run 34; run 33 had
+- **Of the 24 leaks**, every one gives a warning (run 35, as at run 34; run 33 had
   three that said nothing). Most are reassigned globals, which keep the old
   value and warn (`TUR-W0725`, `TUR-W0721`) by the rule chosen for the
   spike. A `^thread-local` global whose last value a thread exit does not
@@ -1125,29 +1147,34 @@ Numbers as of run 34 (2026-12-19). The tables in "Results" have every run.
   with a multi-shot handler warns `TUR-W0727`
   (`owned-vec-local-dropped-kept`). A warning on a program does not show
   that everything it leaks is warned for: it was checked per program, not
-  per leaked allocation.
+  per leaked allocation. The probes hold programs that leak with no
+  warning, all of them the base compiler's own leak of a captured `^mut`
+  cell (`n290`, `n291`: one captured by a `letrec` lambda).
   The captured `^mut` cell shapes the count does not cover are open:
   [captured-mut-cell-uncounted-shapes-leak](../reported/captured-mut-cell-uncounted-shapes-leak.md).
 - **Ordinary programs mostly pass.** With the flag forced on and every
-  program built with ASan, 4,688 of 4,834 fixtures that never asked for
-  ownership pass (run 34). 127 are refused, and 11 differ only in
-  `expected.c`. The 8 WRONG are not this pass's. One is
-  `cps-tramp-resume-deep-1m`, which times out: under ASan it takes about
-  58.5 s on both the run-33 and the run-34 compiler, against its 60 s
-  limit. The other 7 are run 33's:
+  program built with ASan, 4,692 of 4,835 fixtures that never asked for
+  ownership pass (run 35). 125 are refused, and 11 differ only in
+  `expected.c`. The 7 WRONG are not this pass's, and are run 33's.
+  `cps-tramp-resume-deep-1m`, WRONG at run 34, passed this time: under
+  ASan it takes about 58.5 s on both the run-33 and the run-34 compiler,
+  against its 60 s limit, so it passes or times out by a second either
+  way. The 7:
   - five break under ASan alone and fail the same way with the flag off;
   - two fail without the flag too, one of them the standing use-after-free
     in `inline-c-tur-ret-heap-result`.
 
-  Apart from that timeout, the lists have been the same, fixture for
-  fixture, since run 31. (Run 34's own summary says 4,687: one `PASS` line
-  ran into another.)
+  Apart from that timeout, the WRONG list has been the same, fixture for
+  fixture, since run 31. Run 35's refused list is run 34's less two
+  fixtures, both now passing (`letrec-self-recursive-carrier-vec-return`,
+  `letrec-open-existential-env-leak`). (Run 34's own summary says 4,687:
+  one `PASS` line ran into another.)
 - **`UNSOUND 0` here is not a soundness result.** The fixtures were written
   for a different implementation and do not probe this one. 22 holes were
   found and closed (next section). Nearly all of them came from small
   programs written to attack the pass, or from the whole suite run with the
-  flag on, not from the score. `owned-probes.sh` keeps the 281 probe
-  programs (281 of 281 as expected at run 33). There are certainly more holes.
+  flag on, not from the score. `owned-probes.sh` keeps the 324 probe
+  programs (324 of 324 as expected at run 35). There are certainly more holes.
 - **The freeing half is partly addressed.** A free built from a type's
   structure exists for compositions that hold only containers (run 26).
   Everything else still reuses the existing drop glue: lambdas inside, `^heap`
@@ -1535,7 +1562,7 @@ Behaviour:
 
 ## What is next
 
-At run 33, 24 programs leak and 103 are refused (see "What the numbers
+At run 35, 24 programs leak and 100 are refused (see "What the numbers
 say"). The account below follows the leaks down from 44, the count when it
 was written, and its figures are as of each step.
 
@@ -1702,6 +1729,24 @@ function that cannot free the argument it does not return) and
    ([own-in-fn-type-or-lambda-param-read-as-a-parameter](../reported/own-in-fn-type-or-lambda-param-read-as-a-parameter.md)).
    Its proposed first slice infers, for a known callee that only calls its
    function parameter, whether each argument is handed over.
+   **P6 done (run 35):** a loop called only by its name is a known callee
+   (see "The rules"). Of the investigation's four P6 fixtures,
+   `letrec-self-recursive-carrier-vec-return` passes; of the
+   `owned-named-let-*` fixtures, `-over-container-param` and
+   `-over-element-read` are clean, and `owned-plain-struct-element-copy-pushed`
+   became clean with them. Still refused, each for a reason that is not the
+   loop's: `named-let-compound-annotation-result` and
+   `owned-named-let-accumulator` / `-nested-same-name` (a self tail call
+   whose argument is built from the parameter it replaces: freeing the old
+   map after the call would grow the stack; in `-accumulator` the loop so
+   takes its starting map over, and the caller's later read of that map is
+   refused too), and
+   `cps-direct-ascribed-adt-int-bridge` / `cps-direct-tail-erasing-ascription`
+   (the loop hands back a container it captured, a view of a capture, which
+   needs the summary to say which capture -- the closure check has one root
+   for all of them). A loop that captures a `^mut` cell is not a loop, and
+   its cell leaks silently as before (shape 5 of
+   [captured-mut-cell-uncounted-shapes-leak](../reported/captured-mut-cell-uncounted-shapes-leak.md)).
 5. The library under the checker: each unchecked library function either
    passes or gets an annotation, and each consuming instance method
    (`fmap` over `Result` moves the error out) gets `^own` in its class
