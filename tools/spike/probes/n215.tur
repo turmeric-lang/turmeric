@@ -1,0 +1,8 @@
+;; expect: leak
+;; Leak A (a captured ^mut cell owns its container): the value aliased by a let: not owned.
+(defn t [] : int
+  (let [^mut v (vec-of 1 2) f (fn [] : int (vec-len v))]
+    (let [x v]
+      (set! v (vec-of 3))
+      (+ (vec-len x) (f)))))
+(defn main [] : int (println (t)) 0)

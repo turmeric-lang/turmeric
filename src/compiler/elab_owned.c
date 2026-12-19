@@ -34137,3 +34137,18 @@ void osig_retarget(Expr *x, const Binding *from, Binding *to) {
     OvRetarget r = { from, to };
     ov_retarget_visit(x, &r);
 }
+
+/* owned-sig (leak A, owned-sig-mut-cell-leak-investigation): the descriptor a
+ * `^mut` cell that owns its container drops it by -- 0 unless the type is a
+ * container whose elements (and keys) can hold nothing, ov_cell_own's own
+ * test.  The spike decides the rest itself. */
+int64_t osig_cell_desc(const Type *t) {
+    Type ev, ek;
+    memset(&ev, 0, sizeof ev);
+    memset(&ek, 0, sizeof ek);
+    OvKind kd = ov_container_kind(t, &ev, &ek);
+    if (kd == OC_NONE || !ov_tco_cannot_hold(&ev, NULL, 0) ||
+        ((kd == OC_MAP || kd == OC_MUTMAP) && !ov_tco_cannot_hold(&ek, NULL, 0)))
+        return 0;
+    return ov_container_desc(t, 1);
+}

@@ -1,0 +1,7 @@
+;; expect: clean
+;; Leak A (a captured ^mut cell owns its container): a read lent to a call, a writer called beside it in another argument.
+(defn add2 [a : int b : int] : int (+ a b))
+(defn t [] : int
+  (let [^mut v (vec-of 1 2) w (fn [] : int (do (set! v (vec-of 9 9 9)) 0))]
+    (add2 (vec-len v) (w))))
+(defn main [] : int (println (t)) 0)

@@ -1,0 +1,20 @@
+;; expect: clean
+;; Leak A (a captured ^mut cell owns its container): the fixture's one-write, alone.
+(defeffect Choose [] : int)
+
+(defn twice [h : (fn [] int)] : int (+ (h) (h)))
+
+(defn call-n [h : (fn [] int) n : int] : int
+  (let [^mut i 0 ^mut s 0]
+    (while (< i n)
+      (set! s (+ s (h)))
+      (set! i (+ i 1)))
+    s))
+
+(defn mk [n : int] : (Vec int) (vec-of n n n n))
+(defn one-write [] : int
+  (let [^mut v (vec-of 1 2) f (fn [] : int (vec-len v))]
+    (set! v (vec-of 1 2 3))
+    (f)))
+
+(defn main [] : int (println (one-write)) 0)

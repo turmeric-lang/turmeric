@@ -1,0 +1,6 @@
+;; expect: leak
+;; Leak A (a captured ^mut cell owns its container): the lambda is stored in a vector: not owned.
+(defn t [] : int
+  (let [^mut v (vec-of 1 2) f (fn [] : int (do (set! v (vec-of 1 2 3)) (vec-len v))) fs (vec-of f)]
+    (+ ((vec-get fs 0)) (vec-len v))))
+(defn main [] : int (println (t)) 0)

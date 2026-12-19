@@ -1,0 +1,22 @@
+;; expect: clean
+;; Leak A (a captured ^mut cell owns its container): the fixture's two-lambdas, alone.
+(defeffect Choose [] : int)
+
+(defn twice [h : (fn [] int)] : int (+ (h) (h)))
+
+(defn call-n [h : (fn [] int) n : int] : int
+  (let [^mut i 0 ^mut s 0]
+    (while (< i n)
+      (set! s (+ s (h)))
+      (set! i (+ i 1)))
+    s))
+
+(defn mk [n : int] : (Vec int) (vec-of n n n n))
+(defn two-lambdas [] : cstr
+  (let [^mut v (vec-of "a" "b")
+        f      (fn [] : int (vec-len v))
+        g      (fn [] : cstr (vec-get v 0))]
+    (set! v (vec-of "c"))
+    (if (= (f) 1) (g) "no")))
+
+(defn main [] : int (println (two-lambdas)) 0)

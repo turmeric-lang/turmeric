@@ -1,0 +1,11 @@
+;; expect: clean
+;; Leak A: a cell per loop step, written and read through its lambda.
+(defn t [] : int
+  (let [^mut i 0 ^mut acc 0]
+    (while (< i 4)
+      (let [^mut v (vec-of i) f (fn [] : int (vec-len v))]
+        (set! v (vec-of i i))
+        (set! acc (+ acc (f))))
+      (set! i (+ i 1)))
+    acc))
+(defn main [] : int (println (t)) 0)

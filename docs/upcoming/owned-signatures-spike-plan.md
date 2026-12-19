@@ -542,6 +542,28 @@ Rules added after the first measurement:
   view could reach. A string or a container element is still refused
   (probe `n212`). The capture's own type is the base compiler's to fix:
   [generic-partial-application-result-typed-int](../reported/generic-partial-application-result-typed-int.md).
+- **A captured `^mut` cell owns its container** (leak A of
+  [owned-sig-mut-cell-leak-investigation](owned-sig-mut-cell-leak-investigation.md)).
+  A `^mut` local a lambda captures lives in a `TurMutCell`; the pass gave
+  its first value up to the cell's constructor and freed none of them. The
+  cell now owns what it holds -- each `set!` frees the container it
+  replaces and the cell's free drops the last one, both done by the
+  emitter from the verdict on the cell's binding (`owned_cell_dropw`,
+  `owned_cell_desc`, which `owned-containers` already sets) -- when no view
+  of a value it held can outlive the next write: its elements own nothing;
+  its first value and every value a `set!` stores is fresh (a call the
+  summaries say hands back an owned value, or a `let`, `do` or `if` whose
+  value is one -- `vec-of` is a `let` that fills a local in place and hands
+  it back); each read of it is an argument a static call lends (not taken
+  over, not kept) and whose own value owns nothing, beside no argument
+  that can write the cell; and each lambda over it is bound by the `let`
+  (or is a literal argument) and is only called, there or by a callee that
+  does not keep it. A read aliased by a `let`, a lambda that escapes, is
+  stored, or sits inside another lambda, a callee that hands a read back,
+  a container of containers: each leaves the cell as before (it leaks, or
+  is refused for another reason). `owned-containers`' `ov_cell_own`, with
+  this pass's summaries in place of its callee facts. Probes `n214` to
+  `n236`; `n35` changed from leak to clean.
 - The base compiler's own "free this fresh box after its reader" mark comes
   off any value this pass takes over (two owners otherwise).
 

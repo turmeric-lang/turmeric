@@ -1,0 +1,9 @@
+;; expect: leak
+;; Leak A (a captured ^mut cell owns its container): a read handed to a callee that returns it: not owned.
+(defn first-of [xs : (Vec int)] : (Vec int) xs)
+(defn t [] : int
+  (let [^mut v (vec-of 1 2) w (fn [] : int (do (set! v (vec-of 3)) 0))]
+    (let [y (first-of v)]
+      (w)
+      (vec-len y))))
+(defn main [] : int (println (t)) 0)

@@ -2645,6 +2645,7 @@ void elab_ownsig_program(Elab *e, Expr **items, uint32_t n_items);
 void elab_ownsig_finish(Elab *e);
 bool osig_type_droppable(Elab *e, const Type *t);
 bool osig_type_owns(Elab *e, const Type *t);
+int64_t osig_cell_desc(const Type *t);
 bool osig_type_unboxed_sum(Elab *e, const Type *t);
 Expr *osig_build_drop(Elab *e, Binding *v, Span span);
 Expr *osig_build_drop_fields(Elab *e, Binding *v, uint32_t mask, Span span);

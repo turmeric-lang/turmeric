@@ -1,0 +1,19 @@
+;; expect: clean
+;; Leak A (a captured ^mut cell owns its container): the fixture's lambda-writes, alone.
+(defeffect Choose [] : int)
+
+(defn twice [h : (fn [] int)] : int (+ (h) (h)))
+
+(defn call-n [h : (fn [] int) n : int] : int
+  (let [^mut i 0 ^mut s 0]
+    (while (< i n)
+      (set! s (+ s (h)))
+      (set! i (+ i 1)))
+    s))
+
+(defn mk [n : int] : (Vec int) (vec-of n n n n))
+(defn lambda-writes [] : int
+  (let [^mut v (vec-of 1 2) f (fn [] : int (do (set! v (vec-of 4 5 6 7)) (vec-len v)))]
+    (+ (f) (vec-len v))))
+
+(defn main [] : int (println (lambda-writes)) 0)

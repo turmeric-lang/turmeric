@@ -2651,6 +2651,319 @@ void elab_ownsig_finish(Elab *e) {
  * ground and owning nothing.  So the lambda's hold on `v` went unseen, and
  * a partial application returned out of `v`'s `let` read `v` after the
  * `let` freed it.  The value it binds says what it is. */
+/* Leak A (owned-sig-mut-cell-leak-investigation): a `^mut` local a lambda
+ * captures lives in a `TurMutCell` (elab_let_mut_to_cell): the `let` binds
+ * the initial value, then a hidden cell `(TurMutCell v)`, and every read is
+ * `(.v cell)`, every `set!` a field store.  This pass gave the initial value
+ * up to the cell's constructor and freed none of it.  The cell owns its
+ * container -- each `set!` drops the one it replaces, and whoever frees the
+ * cell drops the last one (owned_cell_dropw / owned_cell_desc, read by the
+ * emitter, which frees nothing where it does not already free the cell) --
+ * when no view of a value it held can outlive the next write:
+ *   - it is built from a fresh container whose elements own nothing;
+ *   - each read of its value is an argument of a static call that lends it
+ *     (by this pass's summary: not taken over, not kept) and whose value
+ *     owns nothing, and no other argument of that call can write the cell;
+ *   - each `set!` of it stores a fresh value;
+ *   - each lambda over it is bound by the `let`, and is only called -- there,
+ *     or by a callee that does not keep it.
+ * owned-containers' ov_cell_own, with this pass's summaries in place of its
+ * callee facts. */
+typedef struct {
+    Os            *os;
+    const Binding *cb;
+    const Binding *lam[8];
+    const Expr    *lam_x[8];
+    uint32_t       n_lam;
+    int            in_lam;
+    bool           bad;
+} CellUd;
+static const Expr *cell_peel(const Expr *x) {
+    while (x && x->kind == EX_ASCRIBE && x->as.ascribe_.inner) x = x->as.ascribe_.inner;
+    return x;
+}
+static bool cell_is_read(const Expr *x, const Binding *cb) {
+    x = cell_peel(x);
+    if (!x || x->kind != EX_GET_FIELD) return false;
+    const Expr *r = cell_peel(x->as.get_field_.struct_expr);
+    return r && r->kind == EX_VAR && r->as.var.binding == cb;
+}
+static bool cell_lam(const CellUd *u, const Binding *b) {
+    for (uint32_t i = 0; b && i < u->n_lam; i++)
+        if (u->lam[i] == b) return true;
+    return false;
+}
+static bool cell_captures(const Expr *x, const Binding *cb) {
+    const struct Closure *c = x->as.closure_.closure;
+    for (uint32_t i = 0; c && i < c->n_captures; i++)
+        if (c->captures[i] == cb) return true;
+    return false;
+}
+/* Can evaluating `x` write the cell? */
+typedef struct { const CellUd *u; bool hit; } CellTouch;
+static bool cell_touch_v(const Expr *x, void *ud) {
+    CellTouch *t = (CellTouch *)ud;
+    if (!x || t->hit) return true;
+    if (x->kind == EX_SET_FIELD) {
+        const Expr *r = cell_peel(x->as.set_field_.receiver);
+        if (r && r->kind == EX_VAR && r->as.var.binding == t->u->cb) t->hit = true;
+    } else if (x->kind == EX_VAR && cell_lam(t->u, x->as.var.binding)) {
+        t->hit = true;
+    } else if (x->kind == EX_CALL && !x->as.call_.fn_expr && cell_lam(t->u, x->as.call_.fn_binding)) {
+        t->hit = true;
+    } else if (x->kind == EX_CLOSURE && cell_captures(x, t->u->cb)) {
+        t->hit = true;
+    }
+    if (t->hit) return true;
+    cps_visit_children(x, cell_touch_v, ud);
+    return t->hit;
+}
+static bool cell_touches(const CellUd *u, const Expr *x) {
+    CellTouch t = { u, false };
+    (void)cell_touch_v(x, &t);
+    return t.hit;
+}
+/* A value nobody else holds: a static call whose value this pass knows to be
+ * fresh. */
+static bool cell_lends(Os *os, const Expr *x, uint32_t i);
+/* Is local `b` of `let` `l` named anywhere but as an argument a static call
+ * lends, and once as the value handed back?  (Filled in place by
+ * `vec-push!` and the like, and kept by nothing.) */
+typedef struct { Os *os; const Binding *b; uint32_t total, lent; } LocalUse;
+/* (a bare name whose value is thrown away -- `vec-push-each__` ends its
+ * pushes on the vector itself -- keeps nothing) */
+static uint32_t local_disc(const Expr *x, const Binding *b) {
+    x = cell_peel(x);
+    if (!x) return 0;
+    if (x->kind == EX_VAR) return x->as.var.binding == b;
+    uint32_t n = 0;
+    if (x->kind == EX_DO)
+        for (uint32_t i = 0; i < x->as.do_.n; i++) n += local_disc(x->as.do_.items[i], b);
+    return n;
+}
+static bool local_use_v(const Expr *x, void *ud) {
+    LocalUse *u = (LocalUse *)ud;
+    if (!x) return false;
+    if (x->kind == EX_VAR && x->as.var.binding == u->b) u->total++;
+    if (x->kind == EX_DO)
+        for (uint32_t i = 0; i + 1 < x->as.do_.n; i++) u->lent += local_disc(x->as.do_.items[i], u->b);
+    if (x->kind == EX_CALL)
+        for (uint32_t i = 0; i < x->as.call_.n_args; i++) {
+            const Expr *a = cell_peel(x->as.call_.args[i]);
+            if (a && a->kind == EX_VAR && a->as.var.binding == u->b && cell_lends(u->os, x, i)) u->lent++;
+        }
+    cps_visit_children(x, local_use_v, ud);
+    return false;
+}
+static bool let_local_kept(Os *os, const Expr *l, const Binding *b) {
+    LocalUse u = { os, b, 0, 0 };
+    for (uint32_t i = 0; i < l->as.let_.n; i++) (void)local_use_v(l->as.let_.bindings[i].init, &u);
+    (void)local_use_v(l->as.let_.body, &u);
+    return u.total != u.lent + 1;
+}
+static bool cell_fresh_d(Os *os, const Expr *x, int depth);
+static bool cell_fresh(Os *os, const Expr *x) { return cell_fresh_d(os, x, 0); }
+static bool cell_fresh_d(Os *os, const Expr *x, int depth) {
+    x = cell_peel(x);
+    if (!x || depth > 16) return false;
+    /* (the value of a `let`, a `do`, an `if`: `vec-of` is a `let` that
+     * builds the vector and hands back its local) */
+    if (x->kind == EX_DO)
+        return x->as.do_.n > 0 && cell_fresh_d(os, x->as.do_.items[x->as.do_.n - 1], depth + 1);
+    if (x->kind == EX_IF)
+        return x->as.if_.else_or_null && cell_fresh_d(os, x->as.if_.then_, depth + 1) &&
+               cell_fresh_d(os, x->as.if_.else_or_null, depth + 1);
+    if (x->kind == EX_LET) {
+        const Expr *b = x->as.let_.body;
+        while (b && (b->kind == EX_ASCRIBE || b->kind == EX_DO)) {
+            if (b->kind == EX_ASCRIBE) b = b->as.ascribe_.inner;
+            else if (b->as.do_.n > 0) b = b->as.do_.items[b->as.do_.n - 1];
+            else return false;
+        }
+        if (b && b->kind == EX_VAR) {
+            /* a local of this `let`, bound to a fresh value and named
+             * nowhere else but where it is filled in place */
+            for (uint32_t i = 0; i < x->as.let_.n; i++)
+                if (x->as.let_.bindings[i].binding == b->as.var.binding)
+                    return !x->as.let_.bindings[i].binding->is_mut &&
+                           !x->as.let_.bindings[i].binding->is_mut_cell &&
+                           cell_fresh_d(os, x->as.let_.bindings[i].init, depth + 1) &&
+                           !let_local_kept(os, x, b->as.var.binding);
+            return false;
+        }
+        return cell_fresh_d(os, b, depth + 1);
+    }
+    if (x->kind != EX_CALL || x->as.call_.fn_expr || x->as.call_.ctor ||
+        !call_dispatch_is_static(x))
+        return false;
+    uint32_t consumed = 0, rp = 0;
+    uint8_t ret = R_VIEW;
+    bool opaque = false;
+    if (!callee_summary(os, x, &consumed, &ret, &rp, &opaque) || opaque) return false;
+    return ret == R_OWNED && !g_cs_null;
+}
+/* Does static call `x` keep nothing of argument `i` (and is it read)? */
+static bool cell_lends(Os *os, const Expr *x, uint32_t i) {
+    if (x->as.call_.fn_expr || x->as.call_.ctor || !call_dispatch_is_static(x) || i >= 32)
+        return false;
+    const Binding *fb = x->as.call_.fn_binding;
+    if (!fb || !fb->is_global || fb->closure_fn_binding) return false;
+    uint32_t consumed = 0, rp = 0;
+    uint8_t ret = R_VIEW;
+    bool opaque = false;
+    if (!callee_summary(os, x, &consumed, &ret, &rp, &opaque) || opaque) return false;
+    return !(consumed & (1u << i)) && !(g_cs_given & (1u << i));
+}
+static bool cell_v(const Expr *x, void *ud) {
+    CellUd *u = (CellUd *)ud;
+    if (u->bad || !x) return true;
+    switch (x->kind) {
+    case EX_VAR:
+        if (x->as.var.binding == u->cb || cell_lam(u, x->as.var.binding)) u->bad = true;
+        return u->bad;
+    case EX_GET_FIELD:
+        if (cell_is_read(x, u->cb)) { u->bad = true; return true; }
+        break;
+    case EX_SET_FIELD: {
+        const Expr *r = cell_peel(x->as.set_field_.receiver);
+        if (r && r->kind == EX_VAR && r->as.var.binding == u->cb) {
+            if (!x->as.set_field_.mut_cell_write || !cell_fresh(u->os, x->as.set_field_.value)) {
+                u->bad = true;
+                return true;
+            }
+            return cell_v(x->as.set_field_.value, ud);
+        }
+        break;
+    }
+    case EX_CALL: {
+        const Expr *fe = cell_peel(x->as.call_.fn_expr);
+        bool lamcall = fe ? (fe->kind == EX_VAR && cell_lam(u, fe->as.var.binding))
+                          : cell_lam(u, x->as.call_.fn_binding);
+        if (!lamcall && fe && cell_v(fe, ud)) return true;
+        bool has_read = false;
+        for (uint32_t i = 0; i < x->as.call_.n_args; i++)
+            if (cell_is_read(x->as.call_.args[i], u->cb)) has_read = true;
+        for (uint32_t i = 0; i < x->as.call_.n_args; i++) {
+            const Expr *a = x->as.call_.args[i];
+            if (has_read && !cell_is_read(a, u->cb) && cell_touches(u, a)) {
+                u->bad = true;
+                return true;
+            }
+            /* a lambda over the cell handed to a callee that keeps nothing
+             * of it: run there and nowhere after */
+            const Expr *pa = cell_peel(a);
+            while (pa && (pa->kind == EX_FN_TO_FAT || pa->kind == EX_POLY_TO_FAT || pa->kind == EX_POLY_WRAP))
+                pa = cell_peel(pa->kind == EX_FN_TO_FAT ? pa->as.fn_to_fat_.inner
+                             : pa->kind == EX_POLY_TO_FAT ? pa->as.poly_to_fat_.inner
+                             : pa->as.poly_wrap_.inner);
+            bool lam_arg = pa && ((pa->kind == EX_VAR && cell_lam(u, pa->as.var.binding)) ||
+                                  (pa->kind == EX_CLOSURE && cell_captures(pa, u->cb)));
+            if (lam_arg) {
+                if (lamcall || !cell_lends(u->os, x, i)) { u->bad = true; return true; }
+                if (pa->kind == EX_VAR) continue;
+                const struct Closure *c = pa->as.closure_.closure;
+                if (u->in_lam || !c->fn || !c->fn->body || c->is_shift_receiver || c->is_effect_payload) {
+                    u->bad = true;
+                    return true;
+                }
+                u->in_lam++;
+                bool r = cell_v(c->fn->body, ud);
+                u->in_lam--;
+                if (r) return true;
+                continue;
+            }
+            if (cell_is_read(a, u->cb)) {
+                if (lamcall || fe || !cell_lends(u->os, x, i) || tracked(u->os, &x->type)) {
+                    u->bad = true;
+                    return true;
+                }
+                continue;
+            }
+            if (cell_v(a, ud)) return true;
+        }
+        return x->as.call_.dict_arg ? cell_v(x->as.call_.dict_arg, ud) : false;
+    }
+    case EX_CLOSURE: {
+        if (!cell_captures(x, u->cb)) break;
+        bool mine = false;
+        for (uint32_t i = 0; i < u->n_lam; i++)
+            if (u->lam_x[i] == x) mine = true;
+        const struct Closure *c = x->as.closure_.closure;
+        if (!mine || u->in_lam || !c->fn || !c->fn->body || c->is_shift_receiver || c->is_effect_payload) {
+            u->bad = true;
+            return true;
+        }
+        u->in_lam++;
+        bool r = cell_v(c->fn->body, ud);
+        u->in_lam--;
+        return r;
+    }
+    case EX_LET:
+        /* a lambda over the cell a nested `let` binds (the temporary a
+         * literal argument is bound to) is one of the lambdas */
+        if (!u->in_lam)
+            for (uint32_t j = 0; j < x->as.let_.n; j++) {
+                const Expr *li = cell_peel(x->as.let_.bindings[j].init);
+                const Binding *lb = x->as.let_.bindings[j].binding;
+                if (!li || li->kind != EX_CLOSURE || !lb || !cell_captures(li, u->cb)) continue;
+                if (u->n_lam == 8 || lb->is_mut || lb->is_mut_cell) { u->bad = true; return true; }
+                u->lam[u->n_lam] = lb;
+                u->lam_x[u->n_lam++] = li;
+            }
+        break;
+    case EX_SHIFT: case EX_SHIFT0: case EX_CALLCC: case EX_CLONEABLE_SHIFT:
+    case EX_INLINE_C: case EX_ASYNC:
+        u->bad = true;
+        return true;
+    default:
+        break;
+    }
+    cps_visit_children(x, cell_v, ud);
+    return u->bad;
+}
+static void cell_own(Os *os, Expr *l, uint32_t k) {
+    LetBinding *bs = l->as.let_.bindings;
+    Binding *cb = bs[k].binding;
+    if (!cb || !cb->is_mut_cell || cb->is_letrec_binding || cb->owned_cell_dropw || k == 0) return;
+    Binding *v = bs[k - 1].binding;
+    const Expr *ci = cell_peel(bs[k].init);
+    if (!v || !ci || ci->kind != EX_CALL || !ci->as.call_.ctor || ci->as.call_.n_args != 1) return;
+    const Expr *ca = cell_peel(ci->as.call_.args[0]);
+    if (!ca || ca->kind != EX_VAR || ca->as.var.binding != v) return;
+    if (!elab_type_is_ground(&v->type)) return;
+    int64_t desc = osig_cell_desc(&v->type);
+    if (!desc || !cell_fresh(os, bs[k - 1].init)) {
+        if (g_trace)
+            fprintf(stderr, "osig: cell-declines %s: %s\n", v->name ? v->name->name : "?",
+                    desc ? "its value is not fresh" : "its elements own");
+        return;
+    }
+    CellUd u;
+    memset(&u, 0, sizeof u);
+    u.os = os;
+    u.cb = cb;
+    for (uint32_t j = k + 1; j < l->as.let_.n; j++) {
+        const Expr *li = cell_peel(bs[j].init);
+        const Binding *lb = bs[j].binding;
+        if (!li || li->kind != EX_CLOSURE || !lb || !cell_captures(li, cb)) continue;
+        if (u.n_lam == 8 || lb->is_mut || lb->is_mut_cell) return;
+        u.lam[u.n_lam] = lb;
+        u.lam_x[u.n_lam++] = li;
+    }
+    for (uint32_t j = k + 1; j < l->as.let_.n && !u.bad; j++) (void)cell_v(bs[j].init, &u);
+    if (!u.bad) (void)cell_v(l->as.let_.body, &u);
+    if (u.bad) {
+        if (g_trace) fprintf(stderr, "osig: cell-declines %s: a use\n", v->name ? v->name->name : "?");
+        return;
+    }
+    Binding *dw = scope_lookup(&os->e->global, intern_cstr(os->e->st, "tur-owned-drop-word"));
+    if (!dw || !dw->is_global) return;
+    if (g_trace)
+        fprintf(stderr, "osig: cell-owns %s (%s) line %u\n", v->name ? v->name->name : "?",
+                type_name(v->type), (unsigned)l->span.line);
+    cb->owned_cell_dropw = dw;
+    cb->owned_cell_desc = desc;
+}
 static bool papc_bind(const Binding *b) {
     return b && b->name && strncmp(b->name->name, "__papc", 6) == 0;
 }
@@ -2793,6 +3106,8 @@ static OVal walk_let(Os *os, Expr **slot, SCtx ctx) {
     /* (a partial application's own `let` of its captures: the name its
      * lambda is bound to, if any, is the lambda's) */
     Binding *pap_lt = pap_let(l) ? g_let_target : NULL;
+    if (!os->dry && !os->in_generic)
+        for (uint32_t k = 1; k < l->as.let_.n; k++) cell_own(os, l, k);
     for (uint32_t i = 0; i < l->as.let_.n; i++) {
         LetBinding *lb = &l->as.let_.bindings[i];
         if (!lb->binding) continue;

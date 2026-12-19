@@ -1,6 +1,7 @@
 # Investigation: the owned-sig spike's last silent leak (captured `^mut` cells)
 
-> Status: Investigated 2026-12-19, not built. Part of the
+> Status: Investigated 2026-12-19; leak A built 2026-12-19 (run 32 of the
+> plan), leak B not built. Part of the
 > [owned-signatures spike](owned-signatures-spike-plan.md). Two leaks, not one:
 > a gap in the spike (cheap, the emitter half already exists) and a base-compiler
 > leak (a counted cell, more work, small reach today).
@@ -108,6 +109,17 @@ as it is under `owned-containers` (owned score 175 to 176). The shapes
 a read beside a write, a lambda that escapes, a cell of containers of
 containers, a struct or sum in a cell). It moves no ordinary fixture
 that we know of: they are not leak-checked.
+
+**Built (2026-12-19).** `cell_own` in `elab_ownsig.c`, with the conditions
+above. Two things the list did not foresee. `vec-of` is not a call: it is a
+`let` that binds the first element, fills a local vector in place and hands it
+back, so "fresh" looks through a `let`, `do` and `if`, and takes a `let`'s own
+local when every other mention of it is lent to a call (`vec-push!`) or thrown
+away (`vec-push-each__` ends on the vector itself). And `writer-passed` needed
+no callee facts: the spike's summary of `call-n` says it neither takes over nor
+keeps its lambda parameter, which is the lending test reads already use. All
+eight shapes are clean; so is the whole fixture, with the same output. The
+plan's "The rules" and run 32 have the measurements.
 
 ## Leak B: a cell orphaned by a freed lambda
 
