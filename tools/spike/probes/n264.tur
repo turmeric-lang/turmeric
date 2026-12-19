@@ -1,0 +1,18 @@
+;; expect: clean
+;; warns: none
+;; A ^thread-local container global in a program that starts threads: the
+;; thread exit frees its last value, so TUR-W0728 must not fire.
+(load "stdlib/thread.tur")
+(def ^mut ^thread-local acc : (Vec int) (vec-new))
+(defn work [k : int] : int
+  (set! acc (vec-of k k))
+  (set! acc (vec-of k k k))
+  (vec-len acc))
+(defn worker [arg : ptr<void>] : ptr<void>
+  (do (work 3) arg))
+(defn main [] : int
+  (println (work 1))
+  (unsafe
+    (let [ta (thread-spawn-fn worker (:: 0 ptr<void>))]
+      (thread-join ta)))
+  0)

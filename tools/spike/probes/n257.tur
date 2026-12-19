@@ -1,0 +1,14 @@
+;; expect: clean
+;; warns: TUR-W0726
+;; A closure taken out of a container: popped closure passed to a function that keeps it in a global vector
+(def keep : (Vec (fn [int] int)) (vec-new))
+(defn stash [f : (fn [int] int)] : int (do (vec-push! keep f) 1))
+(defn main [] : int
+  (let [a : (Vec (fn [int] int)) (vec-new)
+        k 2]
+    (vec-push! a (fn [x : int] : int (+ x k)))
+    (let [t (vec-pop! a)]
+      (stash t)
+      (println (t 1))))
+  (println ((vec-get keep 0) 10))
+  0)

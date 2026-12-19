@@ -1,0 +1,11 @@
+;; expect: clean
+;; A closure taken out of a container: mutmap-take! then the map is used again
+(defn main [] : int
+  (let [m (:: (mutmap-new) (MutableMap int (fn [int] int)))
+        k 6]
+    (mutmap-set! m 1 1 (fn [x : int] : int (* x k)))
+    (mutmap-set! m 2 2 (fn [x : int] : int (+ x k)))
+    (let [t (mutmap-take! m 1 1)]
+      (println (t 2)))
+    (println ((mutmap-get m 2 2) 2)))
+  0)

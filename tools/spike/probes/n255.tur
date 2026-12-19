@@ -1,0 +1,12 @@
+;; expect: leak
+;; A closure taken out of a container: a generic take wrapper instantiated at a function type
+(defn take-last [A] [v : (Vec A)] : A (vec-pop! v))
+(defn main [] : int
+  (let [a : (Vec (fn [int] int)) (vec-new)
+        k 7]
+    (vec-push! a (fn [x : int] : int (+ x k)))
+    (vec-push! a (fn [x : int] : int (* x k)))
+    (let [t (take-last a)
+          u (take-last a)]
+      (println (+ (t 2) (u 2)))))
+  0)

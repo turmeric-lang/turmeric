@@ -607,6 +607,16 @@ typedef enum DiagCode {
      * holders and no count of them, so it is marked never-freed: what it
      * captured leaks.  Once per name. */
     TUR_W0726_LAMBDA_SHARED_KEPT,
+    /* owned-signatures-spike-plan (--enable=owned-sig): an owner live
+     * across a `perform`, in a program where a handler may resume a
+     * continuation twice, is never freed (a second resume would run the
+     * free again).  Once per name. */
+    TUR_W0727_LIVE_ACROSS_MULTISHOT,
+    /* owned-signatures-spike-plan (--enable=owned-sig): in a program that
+     * can start threads, a `^mut ^thread-local` global whose last value
+     * the thread exit does not free (a function value, a sum, a box) loses
+     * it with each thread.  Once per global. */
+    TUR_W0728_THREAD_LOCAL_EXIT_KEPT,
 } DiagCode;
 
 typedef enum DiagLevel {

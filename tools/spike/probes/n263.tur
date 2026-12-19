@@ -1,0 +1,18 @@
+;; expect: leak
+;; warns: TUR-W0728
+;; A ^thread-local global of a sum that boxes a lambda struct: each thread's last value leaks, and TUR-W0728 says so.
+(load "stdlib/thread.tur")
+(defstruct Handler [f : (fn [int] int) n : int])
+(defdata Slot (Full Handler) (Empty))
+(def ^mut ^thread-local slot : Slot (Empty))
+(defn work [k : int] : int
+  (set! slot (Full (Handler (fn [x : int] : int (+ x k)) k)))
+  (match slot (Full h) ((. h f) 1) (Empty) 0))
+(defn worker [arg : ptr<void>] : ptr<void>
+  (do (work 3) arg))
+(defn main [] : int
+  (println (work 1))
+  (unsafe
+    (let [ta (thread-spawn-fn worker (:: 0 ptr<void>))]
+      (thread-join ta)))
+  0)

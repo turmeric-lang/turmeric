@@ -1,0 +1,10 @@
+;; expect: clean
+;; A closure taken out of a container: a popped closure that captured a container
+(defn main [] : int
+  (let [a : (Vec (fn [] int)) (vec-new)
+        w (vec-of 1 2 3)]
+    (vec-push! a (fn [] : int (vec-len w)))
+    (let [t (vec-pop! a)]
+      (println (t))
+      (println (t))))
+  0)

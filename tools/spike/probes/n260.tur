@@ -1,0 +1,11 @@
+;; expect: clean
+;; A closure taken out of a container: the popped closure is a plain function (constant box)
+(defn inc [x : int] : int (+ x 1))
+(defn main [] : int
+  (let [a : (Vec (fn [int] int)) (vec-new)]
+    (vec-push! a inc)
+    (vec-push! a inc)
+    (let [t (vec-pop! a)]
+      (println (t 1)))
+    (println ((vec-get a 0) 5)))
+  0)

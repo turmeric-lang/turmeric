@@ -1,0 +1,14 @@
+;; expect: leak
+;; A closure taken out of a container: popped closure built by composing two lambdas the caller keeps using
+(defn comp2 [f : (fn [int] int) g : (fn [int] int)] : (fn [int] int)
+  (fn [x : int] : int (g (f x))))
+(defn main [] : int
+  (let [f (fn [x : int] : int (+ x 1))
+        g (fn [x : int] : int (* x 2))
+        v : (Vec (fn [int] int)) (vec-new)]
+    (vec-push! v (comp2 f g))
+    (let [t (vec-pop! v)]
+      (println (t 3)))
+    (println (f 10))
+    (println (g 10)))
+  0)

@@ -20160,6 +20160,37 @@ static int osig_tl_exit_class(const Binding *b) {
     return cls;
 }
 
+/* owned-signatures-spike-plan (TUR-W0728): does the thread-exit free above
+ * free everything a value of `b`'s type owns?  A container or an optional
+ * container; a by-value struct whose every owned field is one of those, or
+ * an inline struct of the same kind, none behind a box (the leaves
+ * owned_place_exit_leaf frees).  Anything else -- a function value, a sum,
+ * a box -- is lost with the thread. */
+static bool osig_tl_struct_frees_all(const AdtDef *sd, int depth) {
+    if (!sd || !sd->ctors[0] || depth > 6) return false;
+    for (uint32_t fi = 0; fi < sd->ctors[0]->n_fields; fi++) {
+        int fk = osig_field_kind(sd, fi, depth);
+        if (!fk) continue;
+        if (ov_field_boxed(sd, fi)) return false;
+        if (fk == 1 || fk == 3) continue;
+        const Type *ft = sd->ctors[0]->fields[fi].full_type;
+        const AdtDef *nd = (fk == 4 && ft) ? ov_byval_struct(ft) : NULL;
+        if (nd && nd != sd && osig_tl_struct_frees_all(nd, depth + 1)) continue;
+        return false;
+    }
+    return true;
+}
+bool osig_tl_exit_frees_all(const Binding *b) {
+    int cls = osig_tl_exit_class(b);
+    if (cls == 1) return true;
+    if (cls != 3) return false;
+    bool sflag = g_opt_owned_containers;
+    g_opt_owned_containers = true;
+    bool ok = osig_tl_struct_frees_all(ov_byval_struct(&b->type), 0);
+    g_opt_owned_containers = sflag;
+    return ok;
+}
+
 int64_t owned_place_exit_desc(const Binding *b) {
     if (osig_tl_exit_class(b) == 1) {
         bool sflag = g_opt_owned_containers;

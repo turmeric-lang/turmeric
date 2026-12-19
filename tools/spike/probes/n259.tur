@@ -1,0 +1,16 @@
+;; expect: clean
+(load "stdlib/math.tur")
+;; pop inside a loop, closures with float captures
+(defn main [] : int
+  (let [a : (Vec (fn [float] float)) (vec-new)
+        ^mut i 0
+        ^mut acc 0.0]
+    (while (< i 4)
+      (let [c (+ 7.1 (int->float i))]
+        (vec-push! a (fn [x : float] : float (+ x c))))
+      (set! i (+ i 1)))
+    (while (> (vec-len a) 0)
+      (let [t (vec-pop! a)]
+        (set! acc (+ acc (t 3.25)))))
+    (println acc))
+  0)

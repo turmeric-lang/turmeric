@@ -3240,6 +3240,13 @@ static bool let_binding_env_freeable(const Expr *e, uint32_t idx) {
                                 ? oc->as.call_.fn_binding : NULL;
         const Binding *sb = cb && cb->source_fn_def ? cb->source_fn_def->binding : NULL;
         osig_call = cb && (cb->osig_ret_lambda_ok || (sb && sb->osig_ret_lambda_ok));
+        /* A lambda taken out of a container (vec-pop!, mutmap-take!, ...):
+         * the container owned it and would have freed it with this same
+         * free, so its new holder may. */
+        if (!osig_call && cb) {
+            bool osig_call_is_take(const Binding *fb);
+            osig_call = osig_call_is_take(cb) || (sb && osig_call_is_take(sb));
+        }
     }
     if (init->kind != EX_CLOSURE && !fresh_call && !fresh_pap && !osig_call) return false;
     /* closure-stored-beyond-its-let-has-no-owner: moved into the next

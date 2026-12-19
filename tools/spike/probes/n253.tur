@@ -1,0 +1,10 @@
+;; expect: clean
+;; A closure taken out of a container: vec-replace! hands back the old closure; the new one stays in the vector
+(defn main [] : int
+  (let [a : (Vec (fn [int] int)) (vec-new)
+        k 3]
+    (vec-push! a (fn [x : int] : int (+ x k)))
+    (let [old (vec-replace! a 0 (fn [x : int] : int (* x k)))]
+      (println (old 1)))
+    (println ((vec-get a 0) 5)))
+  0)

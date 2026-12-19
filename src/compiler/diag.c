@@ -482,6 +482,8 @@ const char *diag_code_to_string(DiagCode code) {
         case TUR_W0723_GLOBAL_NOT_SEND:            return "TUR-W0723";
         case TUR_W0725_GLOBAL_KEEPS_REPLACED:      return "TUR-W0725";
         case TUR_W0726_LAMBDA_SHARED_KEPT:         return "TUR-W0726";
+        case TUR_W0727_LIVE_ACROSS_MULTISHOT:      return "TUR-W0727";
+        case TUR_W0728_THREAD_LOCAL_EXIT_KEPT:     return "TUR-W0728";
         case TUR_E0400_CONTRACT_VIOLATED:          return "TUR-E0400";
         case TUR_E0401_POSTCOND_VIOLATED:          return "TUR-E0401";
         /* No `default:` -- a member added to the enum without a case is a
@@ -707,6 +709,8 @@ DiagCode diag_code_from_string(const char *s) {
     if (strcmp(s, "TUR-W0723") == 0) return TUR_W0723_GLOBAL_NOT_SEND;
     if (strcmp(s, "TUR-W0725") == 0) return TUR_W0725_GLOBAL_KEEPS_REPLACED;
     if (strcmp(s, "TUR-W0726") == 0) return TUR_W0726_LAMBDA_SHARED_KEPT;
+    if (strcmp(s, "TUR-W0727") == 0) return TUR_W0727_LIVE_ACROSS_MULTISHOT;
+    if (strcmp(s, "TUR-W0728") == 0) return TUR_W0728_THREAD_LOCAL_EXIT_KEPT;
     if (strcmp(s, "TUR-E0400") == 0) return TUR_E0400_CONTRACT_VIOLATED;
     if (strcmp(s, "TUR-E0401") == 0) return TUR_E0401_POSTCOND_VIOLATED;
     return DIAG_CODE_NONE;
@@ -3911,6 +3915,54 @@ static const DiagExplanation diag_explanations_[] = {
       "change what it points at rather than replace it.  In a program that\n"
       "can start threads the reason is different and so is the code:\n"
       "TUR-W0721.  See docs/upcoming/owned-signatures-spike-plan.md.\n",
+    },
+    { TUR_W0728_THREAD_LOCAL_EXIT_KEPT,
+      "TUR-W0728: a thread-local global's last value is lost with its thread\n"
+      "\n"
+      "Under --enable=owned-sig each thread has its own copy of a\n"
+      "`^mut ^thread-local` global.  A `set!` frees the value it replaces,\n"
+      "but the value a thread leaves behind has no later `set!`.  The thread\n"
+      "exit frees it only when it is a container, an optional container, or\n"
+      "a by-value struct whose owned fields are all of those (nested inline\n"
+      "structs included, none behind a box).  Anything else a thread leaves\n"
+      "there -- a function value, a sum that holds containers or a struct, a\n"
+      "box -- is lost with the thread:\n"
+      "\n"
+      "    (defdata Scene (Play (Vec int)) (Idle))\n"
+      "    (def ^mut ^thread-local scene : Scene (Idle))\n"
+      "    (set! scene (Play (vec-of 1 2)))     ; TUR-W0728, once per global\n"
+      "\n"
+      "Said only when the program can start a thread: the main thread's\n"
+      "copy is a global's last value at program exit, which is not counted\n"
+      "as a leak.  It costs memory, never safety.  The way out is to hold\n"
+      "the value in a container (a one-element `(Vec T)`), or to `set!` the\n"
+      "global to a value that owns nothing before the thread returns.  See\n"
+      "docs/upcoming/owned-signatures-spike-plan.md.\n",
+    },
+    { TUR_W0727_LIVE_ACROSS_MULTISHOT,
+      "TUR-W0727: an owner live across a perform is never freed (multi-shot)\n"
+      "\n"
+      "Under --enable=owned-sig a value with one owner -- a container, a\n"
+      "lambda that captures, a struct or sum of those -- is freed where its\n"
+      "owner's scope ends.  When that scope contains a `perform`, the code\n"
+      "after the `perform` is a continuation.  A handler in the program that\n"
+      "resumes a continuation twice (`(Op [] ^multishot k)`) runs that code\n"
+      "twice, so a free written there would free the value twice:\n"
+      "\n"
+      "    (let [v (vec-of k 2 3)\n"
+      "          c (perform (Pick))]      ; TUR-W0727: v is live here\n"
+      "      (vec-push! v c)\n"
+      "      (vec-len v))\n"
+      "\n"
+      "So in a program that has such a handler anywhere, nothing live across\n"
+      "a `perform` is freed by the function that owns it.  It leaks, and this\n"
+      "warning says so once per name.  It costs memory, never safety.\n"
+      "\n"
+      "In a program whose handlers all resume at most once, these values are\n"
+      "freed as usual and nothing is said.  The ways out are to make the\n"
+      "value after the `perform` rather than before it, or to hand it to the\n"
+      "code that performs instead of keeping it across the call.  See\n"
+      "docs/upcoming/owned-signatures-spike-plan.md.\n",
     },
     { TUR_W0726_LAMBDA_SHARED_KEPT,
       "TUR-W0726: a function value with two holders is never freed\n"

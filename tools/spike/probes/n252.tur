@@ -1,0 +1,15 @@
+;; expect: leak
+;; warns: TUR-W0725
+;; A closure taken out of a container: popped closure stored in a global and called later
+(def ^mut g : (fn [int] int) (fn [x : int] : int x))
+(defn fill [k : int] : nil
+  (let [a : (Vec (fn [int] int)) (vec-new)]
+    (vec-push! a (fn [x : int] : int (+ x k)))
+    (let [t (vec-pop! a)]
+      (set! g t))))
+(defn main [] : int
+  (fill 4)
+  (println (g 1))
+  (fill 9)
+  (println (g 1))
+  0)

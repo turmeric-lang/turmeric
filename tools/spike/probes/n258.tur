@@ -1,0 +1,12 @@
+;; expect: clean
+;; A closure taken out of a container: pop returns a closure from a function, caller calls it twice
+(defn mk [k : int] : (fn [int] int)
+  (let [a : (Vec (fn [int] int)) (vec-new)]
+    (vec-push! a (fn [x : int] : int (+ x k)))
+    (vec-pop! a)))
+(defn main [] : int
+  (let [f (mk 3) g (mk 30)]
+    (println (f 1))
+    (println (g 1))
+    (println (f 2)))
+  0)

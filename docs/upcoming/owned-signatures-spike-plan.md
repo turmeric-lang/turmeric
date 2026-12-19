@@ -1,6 +1,6 @@
 # Spike: container ownership from per-function summaries
 
-> **Status:** In progress, last measured 2026-12-19 (run 33). Behind
+> **Status:** In progress, last measured 2026-12-19 (run 34). Behind
 > `--enable=owned-sig` (prototype). Not yet a replacement for
 > `--enable=owned-containers`: see "What the numbers say" and "Known holes
 > and limits". Decided 2026-12-17: Turmeric may reject a program and ask for
@@ -390,7 +390,10 @@ Rules added after the first measurement:
   and `n87`). Not freed at exit, and so still a leak per thread: function
   values, counted handles, sums that box a struct, and sums of containers
   other than `Option`. The main thread's copy is a global's last value at
-  program exit, which is not freed either way.
+  program exit, which is not freed either way. Since run 34 a global whose
+  last value a thread exit does not free says so, once, in a program that
+  can start a thread (`TUR-W0728`; probes `n263`, and `n264` for a
+  container global that must not warn).
 - **An owner live across a `perform` is freed when no continuation can run
   twice.** What follows a `perform` (or a call to a function that may
   perform) is a continuation, and a free placed there runs once per resume.
@@ -401,7 +404,20 @@ Rules added after the first measurement:
   cloneable or serializable capture and no `call/cc`? Then every
   continuation runs once or never, and owners are freed as anywhere else
   (probes `n91`, `n96`). Otherwise they are pinned as before (probe `n93`:
-  a handler that resumes twice, no double free).
+  a handler that resumes twice, no double free), and since run 34 each
+  pinned name is said once (`TUR-W0727`; probe `n261`).
+- **A lambda taken out of a container is freed by its new holder** (run
+  34). `vec-pop!`, `vec-remove!`, `vec-replace!` and `mutmap-take!` hand the
+  element's ownership out; the container owned the lambda and would have
+  freed it with the same free. So a lambda bound from such a call, or from
+  a function whose every value is such a call, is freed where its scope
+  ends, as a lambda a vouched-for function hands back is. The base
+  compiler writes the free, as for any let-bound lambda. A popped lambda
+  composed from two the caller keeps using frees only the composition
+  (probe `n250`); one handed on (pushed elsewhere, stored in a global,
+  handed to a function that keeps it) is not freed here (`n251`, `n252`,
+  `n257`). A generic wrapper around a take is not vouched for and leaks as
+  before (`n255`). Probes `n250` to `n261`.
 - **A field of a field of a fresh struct moves out.** One field of a fresh
   struct already moved out with the rest freed, `(.tag (mk))`. A field of
   a field, `(.zs (.inn (mk)))`, where an owner is wanted (returned, bound
@@ -596,7 +612,7 @@ emitted C that does not compile.
 | none | 1 | 294 | 0 | 7 | 2 |
 | `--enable=owned-containers` | 274 | 30 | 0 | 0 | 0 |
 | `--enable=owned-sig`, first measurement | 105 | 89 | 110 | 0 | 0 |
-| `--enable=owned-sig`, now (run 33) | 177 | 24 | 103 | 0 | 0 |
+| `--enable=owned-sig`, now (run 34; 305 programs) | 178 | 24 | 103 | 0 | 0 |
 
 `elab_ownsig.c` is 4,752 lines (2,083 at the first measurement); the last
 row's rule is about 270 lines in `elab_owned.c`'s export block instead.
@@ -654,6 +670,7 @@ Score as rules were added (all on the same 304 programs):
 | a partial application's capture is tracked (hole 22); one of a generic function hands back a word when its call does (run 31) | 4,437 | 175 | 26 | 103 | 0 | 0 |
 | a captured `^mut` cell owns its container (run 32) | 4,752 | 176 | 25 | 103 | 0 | 0 |
 | a captured `^mut` cell is counted, and the last of its `let` and its lambdas frees it (leak B; a base-compiler change, `elab_ownsig.c` unchanged) (run 33) | 4,752 | 177 | 24 | 103 | 0 | 0 |
+| a lambda taken out of a container is freed by its new holder; every leaking program now warns (`TUR-W0727`, `TUR-W0728`, and `TUR-W0725` for a lambda behind a boxed constructor field) (run 34; 305 programs, the 305th leaks by the global rule) | 4,845 | 178 | 24 | 103 | 0 | 0 |
 
 The count does not only go up: closing a hole turns CLEAN or LEAK programs
 into refusals (rows 4, 5 and 9). The two UNSOUND left before row 9 were not
@@ -704,6 +721,7 @@ enable `owned-containers` themselves are left out, which leaves 4,834 at run 33 
 | 31 (a partial application's capture is tracked, hole 22; a generic one hands back a word; ASan) | 4,690 | 127 | 7 | 0 | 11 |
 | 32 (a captured `^mut` cell owns its container; ASan) | 4,689 | 127 | 7 | 0 | 11 |
 | 33 (a captured `^mut` cell is counted, leak B; ASan; every list the same as run 32's) | 4,689 | 127 | 7 | 0 | 11 |
+| 34 (a lambda taken out of a container is freed; TUR-W0727, TUR-W0728; ASan) | 4,688 | 127 | 8 | 0 | 11 |
 
 (SNAPSHOT: the program is right and only its `expected.c` differs. Run 5 has
 one more fixture, added with it. Runs 9 to 11's own summaries say 4,569 or 4,568 (run 12's says 4,572, run 13's 4,569, runs 14 and 15's 4,572, run 16's 4,571, runs 17 and 18's 4,572, run 19's 4,619): the
@@ -1084,34 +1102,46 @@ without the flag. The element-replacement leaks of the first measurement
 
 ## What the numbers say, and what they do not
 
-Numbers as of run 33 (2026-12-19). The tables in "Results" have every run.
+Numbers as of run 34 (2026-12-19). The tables in "Results" have every run.
 
-- **The placement half stays small.** `elab_ownsig.c` is 4,752 lines;
+- **The placement half stays small.** `elab_ownsig.c` is 4,845 lines;
   `elab_owned.c` is 34,154. The rules above are the whole of the pass. They
   moved programs in batches of five to forty, not one at a time.
 - **Nothing was unsound on these programs** at the end. Every earlier
   unsoundness had a rule as its cause, not a shape: a summary stored in the
   wrong place, a missing consume, a missing "view goes stale".
-- **It is not at parity.** Of the 304 owned programs, 177 are clean against
-  `owned-containers`' 274. It leaks on fewer (24 against 30) but refuses 103,
+- **It is not at parity.** Of the 305 owned programs, 178 are clean against
+  `owned-containers`' 275 (its 274 of run 33's 304, plus the 305th,
+  `owned-place-drop-captured-mut-cell-released`, which its leak check
+  passes). It leaks on fewer (24 against 30) but refuses 103,
   where `owned-containers` refuses none. Refusing is allowed (the 2026-12-17
   decision), but most of the gap is those refusals. The largest reason is
   ownership in function types (item 4 of "What is next").
-- **Of the 24 leaks**, most are reassigned globals. They keep the old value
-  and warn (`TUR-W0725`, `TUR-W0721`), by the rule chosen for the spike. Two
-  leak with nothing said, `owned-maps-local-dropped-kept` and
-  `owned-vec-local-dropped-kept`, and `owned-containers` leaks on both too.
+- **Of the 24 leaks**, every one now gives a warning (run 34; run 33 had
+  three that said nothing). Most are reassigned globals, which keep the old
+  value and warn (`TUR-W0725`, `TUR-W0721`) by the rule chosen for the
+  spike. A `^thread-local` global whose last value a thread exit does not
+  free warns `TUR-W0728`. An owner kept across a `perform` in a program
+  with a multi-shot handler warns `TUR-W0727`
+  (`owned-vec-local-dropped-kept`). A warning on a program does not show
+  that everything it leaks is warned for: it was checked per program, not
+  per leaked allocation.
   The captured `^mut` cell shapes the count does not cover are open:
   [captured-mut-cell-uncounted-shapes-leak](../reported/captured-mut-cell-uncounted-shapes-leak.md).
 - **Ordinary programs mostly pass.** With the flag forced on and every
-  program built with ASan, 4,689 of 4,834 fixtures that never asked for
-  ownership pass. 127 are refused, and 11 differ only in `expected.c`. The
-  7 WRONG are not this pass's:
+  program built with ASan, 4,688 of 4,834 fixtures that never asked for
+  ownership pass (run 34). 127 are refused, and 11 differ only in
+  `expected.c`. The 8 WRONG are not this pass's. One is
+  `cps-tramp-resume-deep-1m`, which times out: under ASan it takes about
+  58.5 s on both the run-33 and the run-34 compiler, against its 60 s
+  limit. The other 7 are run 33's:
   - five break under ASan alone and fail the same way with the flag off;
   - two fail without the flag too, one of them the standing use-after-free
     in `inline-c-tur-ret-heap-result`.
 
-  The lists have been the same, fixture for fixture, since run 31.
+  Apart from that timeout, the lists have been the same, fixture for
+  fixture, since run 31. (Run 34's own summary says 4,687: one `PASS` line
+  ran into another.)
 - **`UNSOUND 0` here is not a soundness result.** The fixtures were written
   for a different implementation and do not probe this one. 22 holes were
   found and closed (next section). Nearly all of them came from small
@@ -1482,12 +1512,22 @@ Behaviour:
 - `TUR-W0725` is about the `set!`, not about a leak it has seen: a global
   assigned exactly once from a first value that owns nothing (a lazy
   start-up `set!`) still gets it, though nothing leaks there.
-- Two global leaks give no warning. A `^thread-local` global's last value
-  is freed when its thread ends only where it is a container, an optional
-  container or a struct's fields of those; a function value, a counted
-  handle or another sum it ends with is lost with the thread (no `set!` is
-  involved). A global's last value at program exit is not freed and is not
-  counted as a leak.
+- A `^thread-local` global's last value is freed when its thread ends
+  only where it is a container, an optional container or a struct's fields
+  of those; a function value, a counted handle or another sum it ends with
+  is lost with the thread. Since run 34 that is said (`TUR-W0728`, once per
+  global, only in a program that can start a thread). A global's last value
+  at program exit is not freed and is not counted as a leak.
+- **A lambda behind a constructor field the sum boxes is not seen.**
+  `tracked` (and `holds_closure`) read a constructor field's full type, and
+  a struct a sum boxes is stored as its node's word with no full type, only
+  `erased_adt`. So a `(defdata Slot (Full Handler) (Empty))` whose `Handler`
+  holds a lambda is not tracked: a global of it frees nothing at a `set!`.
+  Since run 34 that global warns (`TUR-W0725`; probe `n262`), through a
+  check that follows `erased_adt` for the warning only. Making `tracked`
+  follow it changes what the pass frees, and was not done: a lambda behind
+  such a box is exactly the "a call through the old value may still be
+  running" case. A local of such a type was not examined.
 - The box of a sum that boxes a struct of containers is still lost when a
   `match` takes the payload out of a reassigned local (probe `n73`), on an
   early `return` written before the local's first `set!` (probe `n74`), and
@@ -1569,7 +1609,10 @@ function that cannot free the argument it does not return) and
    such a lambda only borrows what it captured. The first half alone
    changed no score; the second moved five fixtures from LEAK to CLEAN.)
    What is left of it: lambdas that reach their name some other way than
-   a `let` of the lambda itself.
+   a `let` of the lambda itself. (Done, run 34: one taken out of a
+   container -- `vec-pop!`, `vec-remove!`, `vec-replace!`, `mutmap-take!`,
+   or a function whose value is such a take -- is freed by its new holder.
+   `owned-maps-local-dropped-kept` went from LEAK to CLEAN.)
 2. A drop built from a type's structure (containers, structs, sums,
    newtypes, by recursion), replacing the shape-by-shape glue borrowed from
    the existing implementation. It frees structs and sums that hold lambdas,

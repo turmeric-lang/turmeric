@@ -206,6 +206,24 @@ static bool    g_final;       /* the summaries have converged */
 enum { KEPT_THREADS, KEPT_SHARED, KEPT_NO_FREE, KEPT_FORM, KEPT_FIELD, KEPT_GIVEN };
 static const Binding **g_kept_warned;
 static uint32_t g_n_kept_warned, g_cap_kept_warned;
+bool osig_tl_exit_frees_all(const Binding *b);   /* elab_owned.c */
+static const Binding **g_tl_warned;
+static uint32_t g_n_tl_warned, g_cap_tl_warned;
+static void warn_tl_exit(const Binding *g, Span sp) {
+    if (!g || diag_file_is_stdlib(g->span.file_id) || diag_file_is_stdlib(sp.file_id)) return;
+    for (uint32_t i = 0; i < g_n_tl_warned; i++) if (g_tl_warned[i] == g) return;
+    if (g_n_tl_warned == g_cap_tl_warned) {
+        g_cap_tl_warned = g_cap_tl_warned ? g_cap_tl_warned * 2 : 16;
+        g_tl_warned = (const Binding **)realloc(g_tl_warned, g_cap_tl_warned * sizeof *g_tl_warned);
+    }
+    g_tl_warned[g_n_tl_warned++] = g;
+    diag_emit_with_code(DIAG_WARNING, sp, TUR_W0728_THREAD_LOCAL_EXIT_KEPT,
+                        "'%s' is `^thread-local` and the program can start threads: the value "
+                        "each thread leaves in it is not freed when the thread ends (only a "
+                        "container, an optional container, or a struct of those is), so it "
+                        "leaks once per thread (said once per global; `tur explain TUR-W0728`)",
+                        g->name ? g->name->name : "?");
+}
 static void warn_kept(const Binding *g, Span sp, int why) {
     if (!g_final || !g || !g->is_global || diag_file_is_stdlib(g->span.file_id)) return;
     for (uint32_t i = 0; i < g_n_kept_warned; i++) if (g_kept_warned[i] == g) return;
@@ -265,6 +283,8 @@ static bool leaf_is_take(const char *nm) {
     static const char *const t[] = { "vec-pop!", "vec-remove!", "vec-replace!", "mutmap-take!", NULL };
     return name_in(nm, t);
 }
+/* For the emitter: does a call to `fb` hand an element out of a container? */
+bool osig_call_is_take(const Binding *fb) { return leaf_is_take(fn_name(fb)); }
 /* Makes a container nobody else holds. */
 static bool leaf_is_fresh(const char *nm) {
     static const char *const t[] = {
@@ -339,6 +359,35 @@ static bool holds_closure_in(const Type *t, int depth, const AdtDef **seen, uint
 static bool holds_closure(const Type *t, int depth) {
     const AdtDef *seen[16];
     return holds_closure_in(t, depth, seen, 0);
+}
+/* For a warning only: holds_closure, also through a constructor field the
+ * sum boxes (stored as its node's word: no full type, the struct named by
+ * erased_adt).  `tracked` does not look there, so such a global is not
+ * tracked and its replaced value is never freed. */
+static bool holds_closure_erased_in(const Type *t, int depth, const AdtDef **seen, uint32_t n_seen) {
+    if (!t) return false;
+    if (holds_closure(t, 0)) return true;
+    if (depth > 12 || t->kind != TY_ADT || !t->as.adt_.def) return false;
+    const AdtDef *d = t->as.adt_.def;
+    for (uint32_t i = 0; i < n_seen; i++) if (seen[i] == d) return false;
+    if (n_seen >= 16) return false;
+    seen[n_seen++] = d;
+    for (uint32_t c = 0; c < d->n_ctors; c++)
+        for (uint32_t f = 0; d->ctors[c] && f < d->ctors[c]->n_fields; f++) {
+            const CtorField *cf = &d->ctors[c]->fields[f];
+            Type nt;
+            if (cf->full_type) {
+                if (holds_closure_erased_in(cf->full_type, depth + 1, seen, n_seen)) return true;
+            } else if (cf->erased_adt) {
+                nt = type_adt((AdtDef *)cf->erased_adt);
+                if (holds_closure_erased_in(&nt, depth + 1, seen, n_seen)) return true;
+            }
+        }
+    return false;
+}
+static bool holds_closure_erased(const Type *t) {
+    const AdtDef *seen[16];
+    return holds_closure_erased_in(t, 0, seen, 0);
 }
 /* Is the binding a function value?  (A function-typed parameter passed as a
  * {code, data} pair is typed a plain word, and marked.) */
@@ -2219,11 +2268,32 @@ static void call_effects(Os *os, const Expr *c, bool *sets, bool *reads, bool *r
  * then what follows runs once or never, and a free there runs at most once.
  * A continuation that is never resumed leaks what it held, as before. */
 static bool g_resume_once;
+/* TUR-W0727: said once per name, for a name in the program's own code. */
+static const Binding **g_pinned_warned;
+static uint32_t g_n_pinned_warned, g_cap_pinned_warned;
+static void warn_pinned(Os *os, const Binding *b, Span sp) {
+    if (!g_final || os->dry || !b || !user_fn(os) || diag_file_is_stdlib(sp.file_id) ||
+        diag_file_is_stdlib(b->span.file_id) || !b->name || b->name->name[0] == '_')
+        return;
+    for (uint32_t i = 0; i < g_n_pinned_warned; i++) if (g_pinned_warned[i] == b) return;
+    if (g_n_pinned_warned == g_cap_pinned_warned) {
+        g_cap_pinned_warned = g_cap_pinned_warned ? g_cap_pinned_warned * 2 : 16;
+        g_pinned_warned = (const Binding **)realloc(g_pinned_warned,
+                                                    g_cap_pinned_warned * sizeof *g_pinned_warned);
+    }
+    g_pinned_warned[g_n_pinned_warned++] = b;
+    diag_emit_with_code(DIAG_WARNING, sp, TUR_W0727_LIVE_ACROSS_MULTISHOT,
+                        "'%s' is never freed: it is live across this `perform`, and a handler "
+                        "in this program may resume a continuation twice, which would run its "
+                        "free twice, so it leaks (said once per name; `tur explain TUR-W0727`)",
+                        b->name->name);
+}
 static void pin_live(Os *os, Span sp) {
     if (g_resume_once) return;
     for (uint32_t i = 0; i < os->n_live; i++)
         if (os->live[i]->osig_moved == MV_NO && !os->live[i]->osig_captured) {
             why_unfreed(os, "live-across-perform", os->live[i], sp);
+            warn_pinned(os, os->live[i], sp);
             os->live[i]->osig_captured = true;
             if (!os->dry) os->n_leak_given++;
         }
@@ -3636,6 +3706,14 @@ static OVal walk(Os *os, Expr **slot, SCtx ctx) {
                 if (osig_type_boxes_payload(os->e, &t->type)) warn_kept(t, x->span, KEPT_SHARED);
                 else if (osig_type_reaches_container(os->e, &t->type))
                     warn_kept(t, x->span, KEPT_NO_FREE);
+                /* (a function value inside, behind a box the sum keeps -- a
+                 * sum of a struct that holds a lambda: nothing frees it) */
+                else if (holds_closure_erased(&t->type)) warn_kept(t, x->span, KEPT_SHARED);
+                /* (and what a thread leaves in it: TUR-W0728) */
+                if (!os->dry && g_threads && t->is_thread_local && t->is_mut &&
+                    (osig_type_boxes_payload(os->e, &t->type) ||
+                     osig_type_reaches_container(os->e, &t->type) || holds_closure_erased(&t->type)))
+                    warn_tl_exit(t, x->span);
             }
             (void)walk(os, &x->as.set_.value, SX_USE);
             return OV_NONE;
@@ -3701,6 +3779,12 @@ static OVal walk(Os *os, Expr **slot, SCtx ctx) {
                 else if (osig_type_boxes_payload(os->e, &t->type))
                     warn_kept(t, x->span, KEPT_SHARED);
             }
+            /* (and what a thread leaves in a thread-local one, when its
+             * exit does not free it: TUR-W0728) */
+            if (g_final && !os->dry && g_threads && t->is_thread_local && t->is_mut &&
+                (osig_type_owns(os->e, &t->type) || holds_closure(&t->type, 0)) &&
+                !osig_tl_exit_frees_all(t))
+                warn_tl_exit(t, x->span);
             if (!os->dry && !(st & ST_WHOLE) && g_threads && !t->is_thread_local) {
                 why_unfreed(os, "global-kept-threads", t, x->span);
             } else if (!os->dry && !(st & ST_WHOLE) && gkept(t)) {
@@ -4204,6 +4288,13 @@ static void rl_leaves(RetLams *r, const Expr *x) {
         r->c[r->n++] = x->as.closure_.closure;
         return;
     case EX_FN: return;   /* (captures nothing: a constant) */
+    case EX_CALL:
+        /* (an element taken out of a container: the container's own free
+         * of it is the one the caller's is) */
+        if (!x->as.call_.ctor && !x->as.call_.fn_expr && leaf_is_take(fn_name(x->as.call_.fn_binding)))
+            return;
+        r->bad = true;
+        return;
     case EX_FN_TO_FAT:
         /* (a plain function's constant box) */
         if (!x->as.fn_to_fat_.static_ok || x->as.fn_to_fat_.stack_ok) r->bad = true;
@@ -4617,6 +4708,8 @@ void elab_ownsig_program(Elab *e, Expr **items, uint32_t n_items) {
     for (uint32_t i = 0; i < e->n_file_scope_defs; i++) slots_add(&sl, &e->file_scope_defs[i]);
     for (uint32_t i = 0; i < sl.n; i++) scan_visit(*sl.v[i], NULL);
     g_n_kept_warned = 0;
+    g_n_pinned_warned = 0;
+    g_n_tl_warned = 0;
     g_n_setdrop = 0;
     g_n_cot = 0;
     g_resume_once = cps_compile_is_whole_program();
