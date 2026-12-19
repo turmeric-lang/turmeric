@@ -665,8 +665,8 @@ The 304 `owned-*` programs were written for the other implementation. The
 rest of the suite is ordinary Turmeric that never asked for ownership, which
 makes it the better test of two things: does the pass break programs that
 were fine (a wrong answer or a crash is a hole), and how much ordinary code
-would it refuse. `tools/spike/owned-suite.sh` runs it; the 475 fixtures that
-enable `owned-containers` themselves are left out, which leaves 4,831.
+would it refuse. `tools/spike/owned-suite.sh` runs it; the 476 fixtures that
+enable `owned-containers` themselves are left out, which leaves 4,834 at run 33 (the count grows as fixtures are added).
 
 | Run | PASS | REFUSED | WRONG | BUILD | SNAPSHOT only |
 | --- | --- | --- | --- | --- | --- |
@@ -701,7 +701,8 @@ enable `owned-containers` themselves are left out, which leaves 4,831.
 | 29 (a `^fat` parameter with two holders is never freed, warned; ASan) | 4,686 | 131 | 7 | 0 | 11 |
 | 30 (a type variable every call fills with a machine word is plain; ASan) | 4,686 | 131 | 7 | 0 | 11 |
 | 31 (a partial application's capture is tracked, hole 22; a generic one hands back a word; ASan) | 4,690 | 127 | 7 | 0 | 11 |
-| 32 (a captured `^mut` cell owns its container; ASan) | 4,690 | 127 | 7 | 0 | 11 |
+| 32 (a captured `^mut` cell owns its container; ASan) | 4,689 | 127 | 7 | 0 | 11 |
+| 33 (a captured `^mut` cell is counted, leak B; ASan; every list the same as run 32's) | 4,689 | 127 | 7 | 0 | 11 |
 
 (SNAPSHOT: the program is right and only its `expected.c` differs. Run 5 has
 one more fixture, added with it. Runs 9 to 11's own summaries say 4,569 or 4,568 (run 12's says 4,572, run 13's 4,569, runs 14 and 15's 4,572, run 16's 4,571, runs 17 and 18's 4,572, run 19's 4,619): the
