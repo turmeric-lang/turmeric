@@ -1,7 +1,8 @@
 # Investigation: the owned-sig spike's last silent leak (captured `^mut` cells)
 
 > Status: Investigated 2026-12-19; leak A built 2026-12-19 (run 32 of the
-> plan), leak B not built. Part of the
+> plan); leak B built 2026-12-19 as a counted cell (run 33 of the plan; see
+> "Leak B, as built" below). Part of the
 > [owned-signatures spike](owned-signatures-spike-plan.md). Two leaks, not one:
 > a gap in the spike (cheap, the emitter half already exists) and a base-compiler
 > leak (a counted cell, more work, small reach today).
@@ -132,7 +133,7 @@ own. Flag off, the whole closure leaks, cell included. So this is the
 "every leak reveals another leak" shape: freeing the lambdas uncovered the
 cell. It is a base-compiler leak; `owned-containers` has it too. It is already
 reported:
-[owned-place-drop-orphans-captured-mut-cell](../reported/owned-place-drop-orphans-captured-mut-cell.md).
+[owned-place-drop-orphans-captured-mut-cell](../archive/owned-place-drop-orphans-captured-mut-cell.md).
 
 **Reach.** 23 fixtures' programs allocate a captured `^mut` cell (the cell
 constructor appears in their emitted C). Under `owned-sig` they were each
@@ -192,6 +193,27 @@ so `tests/run.sh` is the gate, and a leak-checked fixture per site
    every place an env is filled or freed in the default build, and it is
    better done when freeing generators or other holders of lambdas makes it
    show up more. Re-run the reach measurement then.
+
+## Leak B, as built (2026-12-19)
+
+The user asked for leak B after leak A, so recommendation 2 above was
+overridden. It was built as described, with these differences:
+
+- **The count.** It sits after the struct in every `TurMutCell` box (the
+  constructor allocates the extra word for every cell, not only counted ones).
+  That keeps one constructor per type, and costs 8 bytes per cell.
+- **Which cells count.** A cell counts only if it is otherwise never freed
+  and every capture is a plain closure (`emit_cell_count_decide`). Generator
+  state, async bodies, handlers and the other forms in step 2 are not given an
+  increment. A cell they capture is simply not counted, and leaks as before.
+- **The releases.** The `let`'s normal exit, the CPS DK reap, and the two env
+  glue twins release. Step 3's other free sites never see a counted cell.
+- **No counting** where a continuation can resume twice:
+  `cps_program_resumes_once()` gates the whole decision.
+
+`owned-vec-push-moves` and the archived report's repro are leak-free and
+leak-checked now. The details and the residual shapes are in
+[owned-place-drop-orphans-captured-mut-cell](../archive/owned-place-drop-orphans-captured-mut-cell.md).
 
 ## How to reproduce
 

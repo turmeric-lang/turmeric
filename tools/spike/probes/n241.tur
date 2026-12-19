@@ -1,0 +1,12 @@
+;; expect: leak
+;; Leak B (a counted ^mut cell): a let in tail position hands back its lambda: its count is never given back.
+(defn mk [k : int] : (fn [] int)
+  (let [^mut n k f (fn [] : int (do (set! n (+ n 1)) n))]
+    (set! n (+ n 1))
+    f))
+(defn main [] : int
+  (let [f (mk 7) g (mk 20)]
+    (println (f))
+    (println (f))
+    (println (g)))
+  0)

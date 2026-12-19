@@ -1,0 +1,15 @@
+;; expect: leak
+;; warns: TUR-W0725
+;; Leak B: the report's repro (owned-place-drop-orphans-captured-mut-cell).  Under
+;; owned-containers it is clean now; this pass keeps a global's replaced lambda by rule.
+(def ^mut g : (fn [int] int) (fn [x : int] : int x))
+(defn install [k : int] : nil
+  (let [^mut n k]
+    (set! g (fn [x : int] : int (+ x n)))
+    (set! n (+ n 1))))
+(defn main [] : int
+  (install 1)
+  (install 2)
+  (install 3)
+  (println (g 10))
+  0)

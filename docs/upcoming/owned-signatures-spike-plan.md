@@ -1,6 +1,6 @@
 # Spike: container ownership from per-function summaries
 
-> **Status:** In progress, last measured 2026-12-19 (run 32). Behind
+> **Status:** In progress, last measured 2026-12-19 (run 33). Behind
 > `--enable=owned-sig` (prototype). Not yet a replacement for
 > `--enable=owned-containers`: see "What the numbers say" and "Known holes
 > and limits". Decided 2026-12-17: Turmeric may reject a program and ask for
@@ -595,7 +595,7 @@ emitted C that does not compile.
 | none | 1 | 294 | 0 | 7 | 2 |
 | `--enable=owned-containers` | 274 | 30 | 0 | 0 | 0 |
 | `--enable=owned-sig`, first measurement | 105 | 89 | 110 | 0 | 0 |
-| `--enable=owned-sig`, now (run 32) | 176 | 25 | 103 | 0 | 0 |
+| `--enable=owned-sig`, now (run 33) | 177 | 24 | 103 | 0 | 0 |
 
 `elab_ownsig.c` is 4,752 lines (2,083 at the first measurement); the last
 row's rule is about 270 lines in `elab_owned.c`'s export block instead.
@@ -652,6 +652,7 @@ Score as rules were added (all on the same 304 programs):
 | a type variable every call fills with a machine word is plain (run 30) | 4,337 | 175 | 26 | 103 | 0 | 0 |
 | a partial application's capture is tracked (hole 22); one of a generic function hands back a word when its call does (run 31) | 4,437 | 175 | 26 | 103 | 0 | 0 |
 | a captured `^mut` cell owns its container (run 32) | 4,752 | 176 | 25 | 103 | 0 | 0 |
+| a captured `^mut` cell is counted, and the last of its `let` and its lambdas frees it (leak B; a base-compiler change, `elab_ownsig.c` unchanged) (run 33) | 4,752 | 177 | 24 | 103 | 0 | 0 |
 
 The count does not only go up: closing a hole turns CLEAN or LEAK programs
 into refusals (rows 4, 5 and 9). The two UNSOUND left before row 9 were not
@@ -1005,7 +1006,8 @@ reason, not by classifying all 99 programs.
 **The 31 that leaked at run 20 (2026-12-18).** (Four of the five in the last
 row have since been fixed, and `owned-vec-generic-copy-scalars`, which
 started leaking silently at run 25, is clean since run 30, and the fifth,
-`owned-container-in-mut-cell-dropped`, since run 32: 25 leak now.) Each was checked
+`owned-container-in-mut-cell-dropped`, since run 32, and
+`owned-vec-push-moves` (in the third row) since run 33: 24 leak now.) Each was checked
 with `tur --enable=owned-sig check` for a warning, and against the list of
 fixtures `--enable=owned-containers` leaks on:
 
@@ -1047,10 +1049,12 @@ owned fixtures the trace names such a local in, two are clean (the base
 compiler frees a by-value sum's lambdas itself, and the trace cannot tell),
 so the warning would be wrong there.
 
-One of the three the existing implementation leaks silently is the base
+One of the three the existing implementation leaked silently was the base
 compiler's, under any flag: a `^mut` local a lambda captures lives in a heap
-cell that nothing frees (8 bytes in `owned-vec-push-moves`; six lines
-reproduce it).
+cell that nothing freed (8 bytes in `owned-vec-push-moves`). Fixed in run 33
+by counting the cell
+([owned-place-drop-orphans-captured-mut-cell](../archive/owned-place-drop-orphans-captured-mut-cell.md)).
+`owned-vec-push-moves` is clean under both flags and leak-checked.
 
 To redo the table: `bash tools/spike/owned-score.sh --enable=owned-sig` for
 the LEAK list, the same with `--enable=owned-containers` for the other, and
@@ -1382,6 +1386,16 @@ Soundness (a program this accepts may still be wrong):
   program, not per handler: one `^multishot` case anywhere pins every
   function that performs. In any program, a handler that never resumes
   leaks what the continuation held (probes `n92`, `n94`).
+- **A captured `^mut` cell that owns its container, under effects: not
+  tested.** The case that would break the run-32 rule is a handler that
+  writes the cell (through a writer lambda) while a callee holds a read of
+  it lent across a `perform`: the `set!` would free the container the
+  callee still reads. No such program compiles today -- a function with a
+  `(Vec int)` parameter or local leaves the CPS backend's subset, and then
+  can neither `perform` nor install a handler (the attacks tried it three
+  ways, generic and lambda-only included). The rule does not check for
+  it: if that limit is lifted, a read lent to a callee that may perform
+  must not count as lent.
 - **Generators**: the body of a `gen` is not rewritten, so a container local
   of it is never freed (probe `n95`).
 
@@ -1564,11 +1578,13 @@ function that cannot free the argument it does not return) and
    leak run 27 found, is freed by the base compiler's settled-spawn rule;
    see "The rules".)
    **The last silent leaks** (investigated 2026-12-19; leak A built in
-   run 32, leak B not:
+   run 32, leak B in run 33:
    [owned-sig-mut-cell-leak-investigation](owned-sig-mut-cell-leak-investigation.md)).
    Leak A is done: the cell owns its container (see "The rules"), and
-   `owned-container-in-mut-cell-dropped` is clean. What follows is the
-   investigation as written.
+   `owned-container-in-mut-cell-dropped` is clean. Leak B is done: a cell
+   that nothing else frees is counted when every capture is a plain closure,
+   and `owned-vec-push-moves` is clean. What still leaks a cell is listed in
+   the archived report. What follows is the investigation as written.
    They are two leaks, not one. In `owned-container-in-mut-cell-dropped` the cell is
    freed but the spike never frees the container it holds: it gives up a
    value stored into the cell, so the fixture frees nothing (2,728 bytes,

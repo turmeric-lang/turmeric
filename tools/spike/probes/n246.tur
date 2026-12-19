@@ -1,0 +1,18 @@
+;; expect: leak
+;; Leak B (a counted ^mut cell): lambdas in a struct field and an Option, from lets in tail position.
+(defstruct H [f : (fn [] int)])
+(defn mk [] : H
+  (let [^mut n 3 h (H (fn [] : int (do (set! n (* n 2)) n)))]
+    (set! n 4)
+    h))
+(defn mko [] : (Option (fn [] int))
+  (let [^mut n 3]
+    (Some (fn [] : int (do (set! n (+ n 1)) n)))))
+(defn main [] : int
+  (let [h (mk)]
+    (println ((.f h)))
+    (println ((.f h))))
+  (match (mko)
+    (Some g) (do (println (g)) (println (g)))
+    (None) (println 0))
+  0)

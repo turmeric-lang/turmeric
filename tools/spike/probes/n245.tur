@@ -1,0 +1,10 @@
+;; expect: clean
+;; Leak B (a counted ^mut cell): a cell in a generic function: not counted, freed as before.
+(defn keep-all [A] [x : A] : (Vec (fn [] A))
+  (let [v : (Vec (fn [] A)) (vec-new) ^mut y x]
+    (vec-push! v (fn [] : A y))
+    v))
+(defn main [] : int
+  (let [v (keep-all 7)]
+    (println ((vec-get v 0))))
+  0)

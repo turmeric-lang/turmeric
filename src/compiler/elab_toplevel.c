@@ -4307,6 +4307,12 @@ Expr *elaborate_program_session(Arena *arena, SymbolTable *st,
     elab_fnfield_resolve_pending(&e);
     /* owned-signatures-spike-plan: ...except for the struct locals that pass frees. */
     if (g_opt_owned_sig && !g_interpret_mode) elab_ownsig_finish(&e);
+    /* owned-place-drop-orphans-captured-mut-cell: which `^mut` cells no one
+     * frees are counted instead, now that every other owner of one is known. */
+    if (!g_interpret_mode) {
+        void emit_cell_count_decide(Expr **items, uint32_t n, Expr **more, uint32_t n_more);
+        emit_cell_count_decide(items, nforms, e.file_scope_defs, e.n_file_scope_defs);
+    }
 
     /* used-attr-whole-program: force-load any ^used-bearing modules that the
      * entry reaches only via a raw mangled C symbol (no `(import)`), so their

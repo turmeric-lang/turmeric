@@ -3596,6 +3596,13 @@ static bool closure_capture_common_ok(const Expr *lam, const Binding *b) {
 bool closure_container_capture_can_be_owned(const Expr *lam, const Binding *b) {
     return b && !b->is_mut_cell && !b->is_mut && closure_capture_common_ok(lam, b);
 }
+/* owned-place-drop-orphans-captured-mut-cell: may `lam`'s env hold a count
+ * of `^mut` cell `cell` (Binding.cell_counted)?  The common checks: what it
+ * captures is released with the env, and nothing the lambda hands back can
+ * still view it. */
+bool closure_cell_capture_can_be_counted(const Expr *lam, const Binding *cell) {
+    return cell && cell->is_mut_cell && closure_capture_common_ok(lam, cell);
+}
 bool closure_cell_capture_can_be_owned(const Expr *lam, const Binding *cell) {
     if (!cell || !cell->is_mut_cell || !closure_capture_common_ok(lam, cell)) return false;
     return !esc_body_captures(lam->as.closure_.closure->fn->body, cell);
@@ -6808,6 +6815,16 @@ char *mangle_ctor_symbol(const AdtDef *adt, const char *ctor_name) {
 void emit_heap_ctor_body(Buf *out, const AdtDef *def, const CtorDef *ctor,
                          const char *c_name, bool flat,
                          const bool *wide_box, const char *const *val_ctype) {
+    /* owned-place-drop-orphans-captured-mut-cell: a `^mut` cell's box carries
+     * a reference count after its struct, at the next 8-byte boundary, 1 for
+     * the `let` that binds it.  Only a counted cell (Binding.cell_counted)
+     * ever reads it; every other cell is freed as before. */
+    bool mut_cell = def && def->name && strcmp(def->name, "TurMutCell") == 0;
+    if (mut_cell)
+        buf_printf(out, "    %s *__r = (%s *)%s(((sizeof(%s) + 7) & ~(size_t)7) + sizeof(uint64_t));\n"
+                        "    *(uint64_t *)((char *)__r + ((sizeof(%s) + 7) & ~(size_t)7)) = 1;\n",
+                   c_name, c_name, region_alloc_fn(), c_name, c_name);
+    else
     buf_printf(out, "    %s *__r = (%s *)%s(sizeof(%s));\n",
                c_name, c_name, region_alloc_fn(), c_name);
     /* ilp32 shape 4: on a 4-byte-pointer target a parametric ADT's monomorph

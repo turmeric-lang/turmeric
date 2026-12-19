@@ -308,6 +308,10 @@ void emit_closure_env_struct_and_glue(EmitCtx *ctx, Buf *out,
                 free(dm); free(cf);
             } else if (cap && i < 32 && (closure->owned_capture_mask & (1u << i))) {
                 emit_owned_capture_release(out, cap);
+            } else if (emit_mut_cell_counted(cap)) {
+                /* owned-place-drop-orphans-captured-mut-cell: the count this
+                 * env took at its fill (emit_fns.c twin). */
+                emit_counted_cell_capture_release(out, cap);
             }
         }
         buf_puts(out,
@@ -3740,6 +3744,9 @@ static bool let_binding_mut_cell_freeable(EmitCtx *ctx, const Expr *e, uint32_t 
     /* closure-stored-beyond-its-let-has-no-owner: owned by the env of the
      * lambda that captures it, which frees it. */
     if (b->owned_by_capture) return false;
+    /* owned-place-drop-orphans-captured-mut-cell: counted -- its `let` gives
+     * back its count (emit_mut_cell_release), every env its own. */
+    if (emit_mut_cell_counted(b)) return false;
     if (ctx) g_scp_ctx = ctx;
     for (uint32_t j = idx + 1; j < e->as.let_.n; j++) {
         const Expr *init = e->as.let_.bindings[j].init;
@@ -3774,6 +3781,10 @@ static bool let_binding_mut_cell_freeable(EmitCtx *ctx, const Expr *e, uint32_t 
  * with it?  The direct emitter's rule, with no context. */
 bool emit_let_mut_cell_freeable(const Expr *let, uint32_t idx) {
     if (!let || let->kind != EX_LET || idx >= let->as.let_.n) return false;
+    /* A counted cell (owned-place-drop-orphans-captured-mut-cell): the reap
+     * gives back the let's count, and the drop helper frees the cell only
+     * when no env still holds one (emit_dk_cell_reap). */
+    if (emit_mut_cell_counted(let->as.let_.bindings[idx].binding)) return true;
     g_mut_cell_perform_ok = true;
     bool ok = let_binding_mut_cell_freeable(NULL, let, idx);
     g_mut_cell_perform_ok = false;
@@ -3801,11 +3812,17 @@ char *emit_dk_cell_reap(EmitCtx *ctx, const Binding *cb, const char *x) {
     buf_printf(h, "static void %s(void *__v) {\n", fn);
     buf_printf(h, "    %s __c = *(%s *)__v;\n", cn, cn);
     buf_puts(h, "    if (!__c) return;\n");
+    if (emit_mut_cell_counted(cb)) {
+        char *rel = emit_mut_cell_release(ctx, cb, "__c");
+        buf_printf(h, "    %s\n}\n", rel ? rel : "");
+        free(rel);
+    } else {
     char *bf = emit_mut_cell_box_free(ctx, cb, "__c");
     if (bf) buf_printf(h, "    %s;\n", bf);
     free(bf);
     buf_printf(h, "    %s((void *)__c);\n}\n",
                regions_enabled() ? "tur_region_free" : "free");
+    }
     /* Region store hook: the reap block outlives any bracket. */
     buf_printf(&r, "(TUR_REGION_NOTE((int64_t)(intptr_t)(%s)), "
                    "__dk_reap_spine(%s, (void *[]){(void *)(%s)}, sizeof(void *)), INT64_C(0))",
@@ -7263,7 +7280,9 @@ static char *emit_let_value(EmitCtx *ctx, Buf *body, const Expr *e) {
     }
     if (!body_has_return_or_throw) {
         for (uint32_t i = 0; i < e->as.let_.n; i++) {
-            if (!let_binding_mut_cell_freeable(ctx, e, i)) continue;
+            if (!let_binding_mut_cell_freeable(ctx, e, i) &&
+                !emit_mut_cell_counted(e->as.let_.bindings[i].binding))
+                continue;
             cell_free_names = (char **)realloc(cell_free_names,
                                                (n_cell_free + 1) * sizeof(char *));
             cell_free_bindings = (const Binding **)realloc(
@@ -7619,6 +7638,18 @@ static char *emit_let_value(EmitCtx *ctx, Buf *body, const Expr *e) {
      * tur_region_alloc_or_malloc, so the guarded free leaves region memory to
      * its generation. */
     for (uint32_t i = 0; i < n_cell_free; i++) {
+        /* owned-place-drop-orphans-captured-mut-cell: a counted cell's `let`
+         * gives back its count; the last holder frees it. */
+        if (emit_mut_cell_counted(cell_free_bindings[i])) {
+            char *rel = emit_mut_cell_release(ctx, cell_free_bindings[i], cell_free_names[i]);
+            if (rel) {
+                indent_buf(body, ctx->indent);
+                buf_printf(body, "%s\n", rel);
+                free(rel);
+            }
+            free(cell_free_names[i]);
+            continue;
+        }
         char *bf = emit_mut_cell_box_free(ctx, cell_free_bindings[i], cell_free_names[i]);
         if (bf) {
             indent_buf(body, ctx->indent);
@@ -21313,6 +21344,20 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                     buf_printf(out, "if (%s->%s) rc_strong_increment(%s->%s);\n",
                                lhs, field, lhs, field);
                 }
+                /* owned-place-drop-orphans-captured-mut-cell: a counted cell
+                 * -- this env holds a count, given back by its glue. */
+                if (emit_mut_cell_counted(captured)) {
+                    Buf lv; buf_init(&lv);
+                    buf_printf(&lv, "%s->%s", lhs, field);
+                    buf_putc(&lv, '\0');
+                    char *ret = emit_mut_cell_retain(ctx, captured, lv.data);
+                    if (ret) {
+                        indent_buf(out, ctx->indent);
+                        buf_printf(out, "%s;\n", ret);
+                        free(ret);
+                    }
+                    buf_free(&lv);
+                }
                 /* A Drop-typeclass capture is MOVED into the env (no retain) -- the
                  * source is consumed at elab, so the stored handle is the sole owner
                  * and the drop-glue releases it once. */
@@ -27713,6 +27758,220 @@ char *emit_mut_cell_box_free(EmitCtx *ctx, const Binding *cb, const char *x) {
     buf_putc(&b, '\0');
     free(mp);
     return b.data;
+}
+
+/* owned-place-drop-orphans-captured-mut-cell (a counted cell): is `cb`
+ * counted in this compile?  Never where a continuation can be resumed twice
+ * (a `let`'s tail run twice would release twice) or the program is split
+ * across units -- then every site below does nothing and the cell leaks, as
+ * it did. */
+bool emit_mut_cell_counted(const Binding *cb) {
+    return cb && cb->is_mut_cell && cb->cell_counted && cps_program_resumes_once();
+}
+/* The count of cell `x`, an lvalue: the word after the struct, at the next
+ * 8-byte boundary (emit_heap_ctor_body).  `cn` is the cell's C pointer type. */
+static void mut_cell_count_lv(Buf *b, const char *cn, const char *x) {
+    buf_printf(b, "(*(uint64_t *)((char *)(%s)(intptr_t)(%s) + ((sizeof(*(%s)0) + 7) & ~(size_t)7)))",
+               cn, x, cn);
+}
+/* The text that gives back one count of counted cell `x` and frees it at
+ * zero -- its value as a `let` would (emit_mut_cell_box_free), then the box
+ * -- a statement without its `;`, or NULL. */
+char *emit_mut_cell_release(EmitCtx *ctx, const Binding *cb, const char *x) {
+    if (!emit_mut_cell_counted(cb) || !x) return NULL;
+    Type ct = ctx ? emit_resolve_type(ctx, cb->type) : cb->type;
+    const char *cn = type_c_name(ct);
+    if (!cn || !strchr(cn, '*')) return NULL;
+    Buf b; buf_init(&b);
+    buf_printf(&b, "if ((%s) && TUR_ATOMIC_ADD_FETCH_U64(&", x);
+    mut_cell_count_lv(&b, cn, x);
+    buf_puts(&b, ", (uint64_t)-1, __ATOMIC_ACQ_REL) == 0) { ");
+    char *bf = emit_mut_cell_box_free(ctx, cb, x);
+    if (bf) buf_printf(&b, "%s; ", bf);
+    free(bf);
+    buf_printf(&b, "%s((void *)(intptr_t)(%s)); }",
+               regions_enabled() ? "tur_region_free" : "free", x);
+    buf_putc(&b, '\0');
+    return b.data;
+}
+/* ...and the text that takes one, where an env is filled with `x`. */
+char *emit_mut_cell_retain(EmitCtx *ctx, const Binding *cb, const char *x) {
+    if (!emit_mut_cell_counted(cb) || !x) return NULL;
+    Type ct = ctx ? emit_resolve_type(ctx, cb->type) : cb->type;
+    const char *cn = type_c_name(ct);
+    if (!cn || !strchr(cn, '*')) return NULL;
+    Buf b; buf_init(&b);
+    buf_printf(&b, "if (%s) (void)TUR_ATOMIC_ADD_FETCH_U64(&", x);
+    mut_cell_count_lv(&b, cn, x);
+    buf_puts(&b, ", 1, __ATOMIC_RELAXED)");
+    buf_putc(&b, '\0');
+    return b.data;
+}
+
+/* owned-place-drop-orphans-captured-mut-cell: decide which `^mut` cells are
+ * counted.  A cell no one frees today -- its `let` cannot prove every lambda
+ * over it dead, no one env owns it, no share glue frees it -- is counted when
+ * every holder of it is the env of a lambda that releases what it captures
+ * (closure_cell_capture_can_be_counted), read and written only through the
+ * alias, with nothing in reach that keeps a capture some other way (a
+ * spawn, a generator, a handler, a `defer`, inline C, a nested `defn`, a
+ * continuation).  A cell whose value is a heap box of its own (a wide
+ * aggregate, an `rc`) or whose type is not ground is left alone. */
+typedef struct { const Binding *cb; uint32_t n_lam; bool bad; } CellCountUd;
+static bool cell_count_v(const Expr *x, void *ud);
+static bool cell_count_fn_captures(const struct Closure *c, const Binding *cb) {
+    for (uint32_t i = 0; c && i < c->n_captures; i++)
+        if (c->captures[i] == cb) return true;
+    return false;
+}
+static bool cell_count_is_cell(const Expr *x, const Binding *cb) {
+    while (x && x->kind == EX_ASCRIBE) x = x->as.ascribe_.inner;
+    return x && x->kind == EX_VAR && x->as.var.binding == cb;
+}
+static bool cell_count_v(const Expr *x, void *ud) {
+    CellCountUd *u = (CellCountUd *)ud;
+    if (!x || u->bad) return true;
+    switch (x->kind) {
+    case EX_VAR:
+        if (x->as.var.binding == u->cb) u->bad = true;
+        return u->bad;
+    case EX_GET_FIELD:
+        if (cell_count_is_cell(x->as.get_field_.struct_expr, u->cb)) return false;
+        break;
+    case EX_SET_FIELD:
+        if (cell_count_is_cell(x->as.set_field_.receiver, u->cb))
+            return cell_count_v(x->as.set_field_.value, ud);
+        break;
+    case EX_CLOSURE: {
+        const struct Closure *c = x->as.closure_.closure;
+        if (!cell_count_fn_captures(c, u->cb)) return false;
+        if (!closure_cell_capture_can_be_counted(x, u->cb)) { u->bad = true; return true; }
+        u->n_lam++;
+        /* Its body: a lambda inside it that captures the cell again holds a
+         * count of its own (the fill and the glue key on the cell). */
+        return cell_count_v(c->fn->body, ud);
+    }
+    case EX_FN_DEF: case EX_FN:
+        if (x->as.fn_.fn && cell_count_fn_captures(x->as.fn_.fn->closure, u->cb)) u->bad = true;
+        return u->bad;
+    case EX_DEFER:
+        for (uint8_t i = 0; i < x->as.defer_.n_captures; i++)
+            if (x->as.defer_.captures[i] == u->cb) u->bad = true;
+        break;
+    case EX_INLINE_C:
+        if (x->as.inline_c_.inline_c)
+            for (uint8_t i = 0; i < x->as.inline_c_.inline_c->n_captures; i++)
+                if (x->as.inline_c_.inline_c->captures[i] == u->cb) u->bad = true;
+        return u->bad;
+    /* (whatever keeps a capture by other means than an env, or reads the
+     * cell's freeability for its own decision) */
+    case EX_ASYNC: case EX_GEN: case EX_YIELD: case EX_HANDLE: case EX_HANDLER_LIT:
+    case EX_WITH_HANDLER: case EX_RESET: case EX_SHIFT: case EX_SHIFT0: case EX_CALLCC:
+    case EX_CLONEABLE_RESET: case EX_CLONEABLE_SHIFT: case EX_SERIAL_RESET:
+    case EX_SERIAL_SHIFT: case EX_SELECT: case EX_STM: case EX_DYNVAR_BINDING:
+    case EX_CATCH_UNWIND: case EX_CATCH_PANIC_OF: case EX_LETREC:
+        u->bad = true;
+        return true;
+    default:
+        break;
+    }
+    if (u->bad) return true;
+    cps_visit_children(x, cell_count_v, ud);
+    return u->bad;
+}
+bool elab_type_is_ground(const Type *t);   /* elab_call.c */
+static void cell_count_decide_let(const Expr *e, uint32_t k) {
+    Binding *cb = e->as.let_.bindings[k].binding;
+    if (!cb || !cb->is_mut_cell || cb->is_letrec_binding || cb->owned_by_capture ||
+        cb->cell_owned_by_share || cb->cell_counted)
+        return;
+    const Expr *ci = e->as.let_.bindings[k].init;
+    while (ci && ci->kind == EX_ASCRIBE) ci = ci->as.ascribe_.inner;
+    if (!ci || ci->kind != EX_CALL || !ci->as.call_.ctor || ci->as.call_.n_args != 1) return;
+    if (!elab_type_is_ground(&cb->type)) return;
+    AdtDef *def = NULL;
+    Type args[16];
+    uint8_t n = 0;
+    Type ct = cb->type;
+    if (!type_extract_adt_app(&ct, &def, args, &n) || !def || n != 1 || def->n_ctors != 1 ||
+        !def->ctors[0] || def->ctors[0]->n_fields != 1 || !def->ctors[0]->fields[0].full_type)
+        return;
+    Type fres = substitute_adt_app_type_owned(def->ctors[0]->fields[0].full_type, def, args);
+    bool boxed = adt_field_is_wide_box(def, &fres) || fres.kind == TY_RC;
+    free_struct_app_type(fres);
+    if (boxed) return;
+    const char *cn = type_c_name(cb->type);
+    if (!cn || !strchr(cn, '*')) return;
+    if (let_binding_mut_cell_freeable(NULL, e, k)) return;
+    CellCountUd u = { cb, 0, false };
+    for (uint32_t j = k + 1; j < e->as.let_.n && !u.bad; j++)
+        (void)cell_count_v(e->as.let_.bindings[j].init, &u);
+    if (!u.bad) (void)cell_count_v(e->as.let_.body, &u);
+    if (u.bad || u.n_lam == 0) return;
+    cb->cell_counted = true;
+}
+/* The program walk: every `let`, in every body (lambdas, nested and
+ * file-scope definitions, instance methods), once. */
+typedef struct { const void **v; uint32_t cap, n; } CellCountSeen;
+static bool cell_count_seen(CellCountSeen *s, const void *p) {
+    if (s->n * 2 >= s->cap) {
+        uint32_t oc = s->cap;
+        const void **ov = s->v;
+        s->cap = oc ? oc * 2 : 1024;
+        s->v = (const void **)calloc(s->cap, sizeof *s->v);
+        s->n = 0;
+        for (uint32_t i = 0; i < oc; i++)
+            if (ov[i]) (void)cell_count_seen(s, ov[i]);
+        free(ov);
+    }
+    uint32_t h = (uint32_t)(((uintptr_t)p >> 4) * 2654435761u) & (s->cap - 1);
+    while (s->v[h]) {
+        if (s->v[h] == p) return true;
+        h = (h + 1) & (s->cap - 1);
+    }
+    s->v[h] = p;
+    s->n++;
+    return false;
+}
+static bool cell_count_prog_v(const Expr *x, void *ud) {
+    CellCountSeen *s = (CellCountSeen *)ud;
+    if (!x) return false;
+    const FnDef *fd = NULL;
+    if ((x->kind == EX_FN_DEF || x->kind == EX_FN) && x->as.fn_.fn) fd = x->as.fn_.fn;
+    else if (x->kind == EX_CLOSURE && x->as.closure_.closure) fd = x->as.closure_.closure->fn;
+    if (fd) {
+        if (!cell_count_seen(s, fd)) (void)cell_count_prog_v(fd->body, ud);
+        return false;
+    }
+    if (x->kind == EX_INSTANCE_DEF && x->as.instance_def_.instance) {
+        const TypeClassInstance *in = x->as.instance_def_.instance;
+        for (uint32_t i = 0; i < in->n_method_impls; i++)
+            if (in->method_impls[i] && !cell_count_seen(s, in->method_impls[i]))
+                (void)cell_count_prog_v(in->method_impls[i]->body, ud);
+        return false;
+    }
+    if (x->kind == EX_LET)
+        for (uint32_t k = 1; k < x->as.let_.n; k++) cell_count_decide_let(x, k);
+    cps_visit_children(x, cell_count_prog_v, ud);
+    return false;
+}
+void emit_cell_count_decide(Expr **items, uint32_t n, Expr **more, uint32_t n_more) {
+    CellCountSeen s = { NULL, 0, 0 };
+    for (uint32_t i = 0; i < n; i++) (void)cell_count_prog_v(items[i], &s);
+    for (uint32_t i = 0; i < n_more; i++) (void)cell_count_prog_v(more[i], &s);
+    free(s.v);
+}
+
+void emit_counted_cell_capture_release(Buf *out, const Binding *cap) {
+    char *cf = raw_name_for_binding(cap);
+    Buf x; buf_init(&x);
+    buf_printf(&x, "__e->%s", cf);
+    buf_putc(&x, '\0');
+    char *rel = emit_mut_cell_release(NULL, cap, x.data);
+    if (rel) buf_printf(out, "    %s\n", rel);
+    free(rel);
+    buf_free(&x);
+    free(cf);
 }
 
 void emit_owned_capture_release(Buf *out, const Binding *cap) {

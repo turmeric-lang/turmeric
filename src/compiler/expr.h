@@ -715,6 +715,16 @@ struct Binding {
      * (Binding.spawn_share_closure) when its last reference goes, not by its
      * `let` -- a spawn may still be running on it when the let exits. */
     bool          cell_owned_by_share;
+    /* owned-place-drop-orphans-captured-mut-cell (a counted cell): no single
+     * owner frees this `^mut` cell, so it is counted.  Every cell box carries
+     * a count after its struct (emit_heap_ctor_body), 1 for the `let`; every
+     * env that captures it takes one at its fill and gives it back in its drop
+     * glue (keyed on this flag, so the two always pair), and the `let` gives
+     * its own back at its normal exit.  The last release frees the cell.
+     * Decided at the end of elaboration (emit_cell_count_decide); a program
+     * that can resume a continuation twice counts nothing
+     * (emit_mut_cell_counted). */
+    bool          cell_counted;
     /* r7rs-procedure-body-forward-reference: a `(def ^mut name : any init)`
      * the Pass-1 pre-pass declared ahead of the bodies, so a procedure
      * written above the def can name it; elab_def fills this binding in

@@ -1,0 +1,43 @@
+;; expect: clean
+;; Leak B (a counted ^mut cell): owned-vec-push-moves: lambdas per loop turn pushed into a vector.
+;;
+;;
+
+(defn plus1 [x : int] : int (+ x 1))
+
+(defn scale [k : int] : (fn [int] int)
+  (let [kv k]
+    (fn [x : int] : int (* x kv))))
+
+(defn scale-twice [k : int] : (fn [int] int)
+  (scale (* k 2)))
+
+(defn pick [up : bool k : int] : (fn [int] int)
+  (if up
+    (fn [x : int] : int (+ x k))
+    (scale k)))
+
+(defn main [] : int
+  (let [k 5
+        v : (Vec (fn [int] int)) (vec-new)
+        f (fn [x : int] : int (* x k))
+        ^mut i 0]
+    (vec-push! v (fn [x : int] : int (+ x k)))
+    (vec-push! v (fn [x : int] : int (+ x 100)))
+    (vec-push! v plus1)
+    (vec-push! v f)
+    (while (< i 2)
+      (vec-push! v (fn [x : int] : int (- x i)))
+      (set! i (+ i 1)))
+    (println ((vec-get v 0) 1))
+    (println ((vec-get v 1) 1))
+    (println ((vec-get v 2) 1))
+    (println ((vec-get v 3) 1))
+    (println ((vec-get v 4) 10))
+    (println (vec-len v)))
+  (let [w (vec-of (scale 3) (scale-twice 3) (pick true 1) (pick false 4))]
+    (println ((vec-get w 0) 2))
+    (println ((vec-get w 1) 2))
+    (println ((vec-get w 2) 2))
+    (println ((vec-get w 3) 2)))
+  0)

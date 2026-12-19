@@ -6892,7 +6892,8 @@ struct tur_adt_TurMutCell__int {
 #ifndef TUR_FN_tur_adt_TurMutCell__int
 #define TUR_FN_tur_adt_TurMutCell__int
 static tur_adt_TurMutCell__int * ctor_TurMutCell_TurMutCell__int(int64_t _0) {
-    tur_adt_TurMutCell__int *__r = (tur_adt_TurMutCell__int *)tur_region_alloc_or_malloc(sizeof(tur_adt_TurMutCell__int));
+    tur_adt_TurMutCell__int *__r = (tur_adt_TurMutCell__int *)tur_region_alloc_or_malloc(((sizeof(tur_adt_TurMutCell__int) + 7) & ~(size_t)7) + sizeof(uint64_t));
+    *(uint64_t *)((char *)__r + ((sizeof(tur_adt_TurMutCell__int) + 7) & ~(size_t)7)) = 1;
     __r->v = _0;
     return __r;
 }

@@ -1344,6 +1344,12 @@ bool expr_contains_inline_c_block(const Expr *e);
  * `idx` of `let` (Closure.owned_capture_mask)? */
 bool closure_capture_can_be_owned(const Expr *let, uint32_t idx, const Expr *lam);
 bool closure_cell_capture_can_be_owned(const Expr *lam, const Binding *cell);
+bool closure_cell_capture_can_be_counted(const Expr *lam, const Binding *cell);
+bool emit_mut_cell_counted(const Binding *cb);
+char *emit_mut_cell_release(EmitCtx *ctx, const Binding *cb, const char *x);
+char *emit_mut_cell_retain(EmitCtx *ctx, const Binding *cb, const char *x);
+void emit_counted_cell_capture_release(Buf *out, const Binding *cap);
+void emit_cell_count_decide(Expr **items, uint32_t n, Expr **more, uint32_t n_more);
 /* ...and the env drop glue's release of such a capture (emit_expr.c). */
 void emit_owned_capture_release(Buf *out, const Binding *cap);
 char *emit_dk_cell_reap(EmitCtx *ctx, const Binding *cb, const char *x);

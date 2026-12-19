@@ -1,0 +1,15 @@
+;; expect: leak
+;; Leak B (a counted ^mut cell): an early return out of the let's body skips its release.
+(def ^mut keep : (fn [] int) (fn [] : int 0))
+(defn t [k : int] : int
+  (let [^mut n k]
+    (set! keep (fn [] : int (do (set! n (+ n 1)) n)))
+    (when (> k 5) (return 99))
+    (set! n (+ n 100))
+    n))
+(defn main [] : int
+  (println (t 1))
+  (println (keep))
+  (println (t 9))
+  (println (keep))
+  0)

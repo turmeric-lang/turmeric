@@ -600,7 +600,7 @@ the flag forced on (a user experiments file enabling it for every fixture):
   (both leak-checked), `errors/owned-global-closure-sum-set`,
   `errors/owned-global-closure-sum-kept`,
   `errors/owned-global-closure-sum-not-owner`. Filed:
-  [owned-place-drop-orphans-captured-mut-cell](../reported/owned-place-drop-orphans-captured-mut-cell.md).
+  [owned-place-drop-orphans-captured-mut-cell](../archive/owned-place-drop-orphans-captured-mut-cell.md).
 - **A global of a generic defdata (2026-12-03): the same 18 refused.**
   `(Bag int)` and the like, bare, in a struct field or `^thread-local`,
   are sum places when SR2 gives them a by-value monomorph. Suite forced on:
@@ -5510,7 +5510,7 @@ R1's own rule; any other local moved in (using it again is
      before, such a global was not refused at all, and a `set!` leaked the
      closure it replaced. A closure the place drops leaves a `^mut` it
      captured behind
-     ([owned-place-drop-orphans-captured-mut-cell](../reported/owned-place-drop-orphans-captured-mut-cell.md),
+     ([owned-place-drop-orphans-captured-mut-cell](../archive/owned-place-drop-orphans-captured-mut-cell.md),
      as P6's fn global does). Fixtures: `owned-global-closure-sums`,
      `owned-global-thread-local-closure-sums` (both leak-checked; the
      interpreter prints the same for the first),

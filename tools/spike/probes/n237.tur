@@ -1,0 +1,14 @@
+;; expect: clean
+;; Leak B (a counted ^mut cell): a getter and a setter over one cell, returned in a struct.
+(defstruct Ctr [get : (fn [] int) bump : (fn [int] int)])
+(defn mk [k : int] : Ctr
+  (let [^mut n k
+        g (fn [] : int n)
+        b (fn [d : int] : int (do (set! n (+ n d)) n))]
+    (Ctr g b)))
+(defn main [] : int
+  (let [c (mk 5)]
+    (println ((.bump c) 2))
+    (println ((.get c)))
+    (println ((.bump c) 10)))
+  0)

@@ -1,0 +1,14 @@
+;; expect: clean
+;; Leak B (a counted ^mut cell): a fresh lambda per loop turn over one cell, kept in a vector past the let.
+(defn build [] : (Vec (fn [int] int))
+  (let [v : (Vec (fn [int] int)) (vec-new) ^mut i 0]
+    (while (< i 4)
+      (vec-push! v (fn [x : int] : int (+ x i)))
+      (set! i (+ i 1)))
+    v))
+(defn main [] : int
+  (let [fs (build)]
+    (println ((vec-get fs 0) 100))
+    (println ((vec-get fs 3) 100))
+    (println (vec-len fs)))
+  0)
