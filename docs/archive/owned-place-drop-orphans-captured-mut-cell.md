@@ -1,8 +1,8 @@
 # A closure an owned place drops leaves its captured `^mut` cell behind
 
-> Status: resolved 2026-12-19, for the shapes below (fix direction 2, a
-> counted cell). The repro is leak-free under `--enable=owned-containers`.
-> The shapes listed under "What still leaks" keep the old leak.
+> Status: resolved 2026-12-19 (fix direction 2, a counted cell). The repro
+> is leak-free under `--enable=owned-containers`. Open follow-up:
+> [captured-mut-cell-uncounted-shapes-leak](../reported/captured-mut-cell-uncounted-shapes-leak.md).
 
 **Severity: low (a leak of 8 bytes, 16 for an `any`, per evaluation of the
 `let` whose `^mut` the dropped closure captured).** Under
@@ -91,19 +91,7 @@ The last release frees the cell, and any wide box it holds. Counts are atomic
 `cps_program_resumes_once()`, so a multi-shot, shared-library or split build
 counts nothing.
 
-### What still leaks
-
-All of these keep the old leak:
-
-- a `let` in tail position, whose release would run after its value is
-  needed;
-- a `let` whose body has an early return or a throw;
-- a cell that is generic, or holds a wide box or an rc;
-- a cell captured by anything outside the list above;
-- every cell in a multi-shot program.
-
-The cost is 8 bytes on every `TurMutCell`, and on a leaked cell too. Flag
-off, the repro leaks 80 bytes instead of 64.
+The count costs 8 bytes on every `TurMutCell`.
 
 ### Measured
 

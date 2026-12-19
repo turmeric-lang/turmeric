@@ -211,9 +211,11 @@ overridden. It was built as described, with these differences:
 - **No counting** where a continuation can resume twice:
   `cps_program_resumes_once()` gates the whole decision.
 
-`owned-vec-push-moves` and the archived report's repro are leak-free and
-leak-checked now. The details and the residual shapes are in
-[owned-place-drop-orphans-captured-mut-cell](../archive/owned-place-drop-orphans-captured-mut-cell.md).
+`owned-vec-push-moves` and the old report's repro are leak-free and
+leak-checked now
+([owned-place-drop-orphans-captured-mut-cell](../archive/owned-place-drop-orphans-captured-mut-cell.md)).
+The cells the count does not cover are open:
+[captured-mut-cell-uncounted-shapes-leak](../reported/captured-mut-cell-uncounted-shapes-leak.md).
 
 ## How to reproduce
 

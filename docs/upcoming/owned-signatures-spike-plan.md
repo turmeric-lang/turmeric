@@ -1584,8 +1584,9 @@ function that cannot free the argument it does not return) and
    Leak A is done: the cell owns its container (see "The rules"), and
    `owned-container-in-mut-cell-dropped` is clean. Leak B is done: a cell
    that nothing else frees is counted when every capture is a plain closure,
-   and `owned-vec-push-moves` is clean. What still leaks a cell is listed in
-   the archived report. What follows is the investigation as written.
+   and `owned-vec-push-moves` is clean. The cells it does not cover are open:
+   [captured-mut-cell-uncounted-shapes-leak](../reported/captured-mut-cell-uncounted-shapes-leak.md).
+   What follows is the investigation as written.
    They are two leaks, not one. In `owned-container-in-mut-cell-dropped` the cell is
    freed but the spike never frees the container it holds: it gives up a
    value stored into the cell, so the fixture frees nothing (2,728 bytes,
