@@ -1,0 +1,11 @@
+;; expect: clean
+;; P6 loop that drops elements: pops from a vec param until empty, entry with a fresh vec
+(defn main [] : int
+  (let [v : (Vec (Vec int)) (vec-new)]
+    (vec-push! v (vec-new))
+    (vec-push! v (vec-new))
+    (let [n (let loop [k 0 v v]
+              (if (= (vec-len v) 0) k
+                (let [x (vec-pop! v)] (loop (+ k (+ 1 (vec-len x))) v))))]
+      (println n)))
+  0)

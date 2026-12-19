@@ -1,0 +1,10 @@
+;; expect: clean
+;; P6 loop inside a lambda; the lambda is called twice
+(defn main [] : int
+  (let [mk (fn [n : int] : int
+             (let [v (let loop [i 0 v : (Vec int) (vec-new)]
+                       (if (= i n) v (do (vec-push! v i) (loop (+ i 1) v))))]
+               (vec-len v)))]
+    (println (mk 3))
+    (println (mk 5)))
+  0)

@@ -1,0 +1,11 @@
+;; expect: clean
+;; P6 loop captures a local vec and is entered twice, the second time after the vec grew
+(defn main [] : int
+  (let [v : (Vec int) (vec-new)]
+    (vec-push! v 1)
+    (letrec [go (fn [i : int acc : int] : int
+                  (if (< i (vec-len v)) (go (+ i 1) (+ acc (vec-get v i))) acc))]
+      (println (go 0 0))
+      (vec-push! v 10)
+      (println (go 0 0))))
+  0)

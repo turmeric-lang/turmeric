@@ -1,0 +1,11 @@
+;; expect: leak
+;; warns: none
+;; P6 a ^mut cell captured by a letrec lambda leaks silently, as before run 35 (docs/reported/captured-mut-cell-uncounted-shapes-leak.md shape 5)
+(defn main [] : int
+  (let [^mut v : (Vec int) (vec-new)]
+    (vec-push! v 1)
+    (letrec [go (fn [i : int] : int (if (< i 1) (go (+ i 1)) (vec-len v)))]
+      (println (go 0))
+      (set! v (vec-new))
+      (println (go 0))))
+  0)

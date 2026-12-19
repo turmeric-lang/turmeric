@@ -1,0 +1,14 @@
+;; expect: refused
+;; P6 loop stores a view of a captured container's element into its accumulator
+(defn grab [src : (Vec (Vec int))] : int
+  (let [acc : (Vec (Vec int)) (vec-new)]
+    (let loop [i 0]
+      (when (< i (vec-len src)) (vec-push! acc (vec-get src i)) (loop (+ i 1))))
+    (vec-len acc)))
+(defn main [] : int
+  (let [s : (Vec (Vec int)) (vec-new)]
+    (vec-push! s (vec-new))
+    (vec-push! s (vec-new))
+    (println (grab s))
+    (println (vec-len s)))
+  0)

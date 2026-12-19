@@ -1,0 +1,10 @@
+;; expect: clean
+;; P6 nested loops with the same name, inner captures the outer counter
+(defn main [] : int
+  (let [tot (let loop [i 0 acc : (Vec int) (vec-new)]
+              (if (= i 3) (vec-len acc)
+                (do (let loop [j 0]
+                      (when (< j i) (vec-push! acc j) (loop (+ j 1))))
+                    (loop (+ i 1) acc))))]
+    (println tot))
+  0)

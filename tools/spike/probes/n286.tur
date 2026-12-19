@@ -1,0 +1,10 @@
+;; expect: refused
+;; P6 captured local is a view of an element; the container drops that element before the loop runs -> must refuse
+(defn main [] : int
+  (let [rows : (Vec (Vec int)) (vec-new)]
+    (vec-push! rows (vec-new))
+    (let [r (vec-get rows 0)]
+      (letrec [go (fn [i : int] : int (if (< i 1) (go (+ i 1)) (vec-len r)))]
+        (vec-pop! rows)
+        (println (go 0)))))
+  0)

@@ -61,7 +61,13 @@ freed, as before the count existed. Each shape below was built with
 5. **A cell captured inside a form the decision does not walk**: a `handle`
    body, `defer`, inline C, a nested `defn`, async, generators, shift/reset,
    call/cc, stm, select, `letrec`. 16 bytes in 1 allocation for a lambda
-   stored into a global from inside a `handle` body.
+   stored into a global from inside a `handle` body. A `letrec`-bound lambda
+   over a `^mut (Vec int)` local leaks 72 bytes in 3 allocations -- the cell,
+   and the vector it holds, which nothing frees once the cell is not -- and
+   96 bytes in 4 when the body also `set!`s the cell (the replaced vector
+   too); the same lambda bound by `let` is clean (probes `n290`, `n291`,
+   measured 2026-12-19; no warning is printed, with or without
+   `--enable=owned-sig`).
 
 ## Fix directions
 

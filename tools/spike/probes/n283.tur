@@ -1,0 +1,12 @@
+;; expect: refused
+;; P6 loop hands back the captured container itself (a view of a capture)
+(defn pick [v : (Vec int)] : (Vec int)
+  (let loop [i 0]
+    (if (< i 2) (loop (+ i 1)) v)))
+(defn main [] : int
+  (let [v : (Vec int) (vec-new)]
+    (vec-push! v 4)
+    (let [w (pick v)]
+      (println (vec-len w)))
+    (println (vec-len v)))
+  0)

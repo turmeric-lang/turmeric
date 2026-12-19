@@ -1,0 +1,11 @@
+;; expect: refused
+;; P6 scalar-capturing loop consumes; caller uses the vec after -> must refuse
+(defn eat [^own v : (Vec int)] : int (vec-len v))
+(defn main [] : int
+  (let [k 3
+        v0 : (Vec int) (vec-new)]
+    (letrec [go (fn [i : int v : (Vec int)] : int
+                  (if (= i k) (eat v) (do (vec-push! v i) (go (+ i 1) v))))]
+      (println (go 0 v0))
+      (println (vec-len v0))))
+  0)

@@ -1,0 +1,11 @@
+;; expect: clean
+;; P6 captureless loop, owned arg handed twice (second after a move)
+(defn main [] : int
+  (letrec [go (fn [i : int acc : (Vec int)] : (Vec int)
+                (if (>= i 1) acc (do (vec-push! acc i) (go (+ i 1) acc))))]
+    (let [v : (Vec int) (vec-new)
+          a (go 0 v)
+          b (go 0 v)]
+      (println (vec-len a))
+      (println (vec-len b))))
+  0)

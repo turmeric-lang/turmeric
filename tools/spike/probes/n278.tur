@@ -1,0 +1,10 @@
+;; expect: clean
+;; P6 loop consumes param via a free on the exit branch, entry with a local the caller reads after
+(defn main [] : int
+  (let [m : (Vec int) (vec-new)]
+    (vec-push! m 1)
+    (let [n (let loop [i 0 m m]
+              (if (= i 2) (vec-len m) (do (vec-push! m i) (loop (+ i 1) m))))]
+      (println n)
+      (println (vec-len m))))
+  0)

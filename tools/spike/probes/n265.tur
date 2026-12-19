@@ -1,0 +1,10 @@
+;; expect: clean
+;; P6 loop consumes its vec param; caller reuses the vec after the loop -> must refuse or stay correct
+(defn main [] : int
+  (let [v0 : (Vec int) (vec-new)]
+    (vec-push! v0 7)
+    (let [v (let loop [i 0 v v0]
+              (if (= i 3) v (do (vec-push! v i) (loop (+ i 1) v))))]
+      (println (vec-len v))
+      (println (vec-len v0))))
+  0)

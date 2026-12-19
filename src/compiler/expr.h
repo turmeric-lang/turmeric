@@ -1284,6 +1284,8 @@ struct Binding {
     bool                osig_shared;     /* a lambda with more than one holder: marked never-freed where it is bound (TUR-W0726) */
     bool                osig_plain;      /* a lambda read as a plain value (not called, lent or aliased) */
     bool                osig_lent;       /* a let-bound lambda captured it at some point */
+    bool                osig_loop_val;   /* a letrec-bound lambda read as a value or captured (never reset) */
+    bool                osig_loop_ok;    /* a letrec-bound lambda read as a named function (elab_ownsig loop_fn) */
     uint8_t             osig_fn_fate;    /* a let-bound lambda: 0 the base compiler decides whether its
                                           * scope frees it; 1 it does (still owned there, never handed
                                           * on); 2 it does not (moved into another owner); 3 a `match`

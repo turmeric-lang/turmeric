@@ -272,6 +272,44 @@ static const OVal OV_OWNED = { OM_OWNED, NULL, false, NULL, 0, false, false, NUL
 /* ---- tables: the declarations of the inline-C leaves ------------------- */
 
 static const char *fn_name(const Binding *fb) { return (fb && fb->name) ? fb->name->name : NULL; }
+/* A named let's loop, or any letrec binding, that captures nothing is a
+ * second name for the file-scope function it was lifted to (elab_letrec
+ * marks it global and points source_binding there): a call by that name is
+ * a call of that function, summarised like any other. */
+static Binding *loop_fn(const Binding *fb) {
+    if (fb && fb->is_letrec_binding && fb->is_global && !fb->source_fn_def &&
+        !fb->closure_fn_binding && fb->source_binding && fb->source_binding->is_global &&
+        fb->source_binding->source_fn_def)
+        return fb->source_binding;
+    /* ...and so is one that captures only plain values, called by name and
+     * never read as a value (osig_loop_ok, settled where its letrec is
+     * walked): its captures are nobody's, so it is the lifted function. */
+    if (fb && fb->is_letrec_binding && fb->osig_loop_ok && !fb->osig_loop_val &&
+        fb->closure_fn_binding && fb->closure_fn_binding->source_fn_def)
+        return fb->closure_fn_binding;
+    return (Binding *)fb;
+}
+/* A call of such a loop that captures (loop_fn), made by its name: the
+ * lifted function takes its environment first, so its parameter i + 1 is
+ * the call's argument i. */
+static uint32_t call_off(const Expr *c) {
+    const Binding *fb = c->as.call_.fn_binding;
+    const Binding *r = loop_fn(fb);
+    return (r != fb && r && r->source_fn_def && r->source_fn_def->closure) ? 1u : 0u;
+}
+/* The closure a call by name of such a loop that captures enters, or NULL. */
+static const struct Closure *call_loop_closure(const Expr *c) {
+    if (c->kind != EX_CALL || c->as.call_.fn_expr || c->as.call_.ctor) return NULL;
+    const Binding *fb = c->as.call_.fn_binding;
+    const Binding *r = loop_fn(fb);
+    return (r != fb && r && r->source_fn_def) ? r->source_fn_def->closure : NULL;
+}
+static void loop_val(Binding *b) {
+    if (b && b->is_letrec_binding && !b->is_global && !b->osig_loop_val) {
+        b->osig_loop_val = true;
+        g_changed = true;
+    }
+}
 
 static bool name_in(const char *nm, const char *const *tab) {
     if (!nm) return false;
@@ -469,8 +507,24 @@ static bool fn_has_body(const Binding *fb) {
            fb->source_fn_def->body->kind != EX_INLINE_C;
 }
 
+bool closure_body_inline_c_touches_env(const struct Closure *c);   /* emit_core.c */
+static const Expr **g_letrecs;   /* every letrec of the program (scan_visit) */
+static uint32_t g_n_letrecs, g_cap_letrecs;
+static bool g_loop_flip;          /* a loop was found not to be one: the rounds start over */
 static bool scan_visit(const Expr *x, void *ud) {
     if (!x) return false;
+    /* (a letrec-bound lambda read as a value anywhere is no loop: loop_fn) */
+    if (x->kind == EX_VAR) loop_val(x->as.var.binding);
+    if (x->kind == EX_CLOSURE && x->as.closure_.closure)
+        for (uint32_t i = 0; i < x->as.closure_.closure->n_captures; i++)
+            loop_val(x->as.closure_.closure->captures[i]);
+    if (x->kind == EX_LETREC) {
+        if (g_n_letrecs == g_cap_letrecs) {
+            g_cap_letrecs = g_cap_letrecs ? g_cap_letrecs * 2 : 32;
+            g_letrecs = (const Expr **)realloc(g_letrecs, g_cap_letrecs * sizeof *g_letrecs);
+        }
+        g_letrecs[g_n_letrecs++] = x;
+    }
     if ((x->kind == EX_FN_DEF || x->kind == EX_FN) && x->as.fn_.fn) {
         bool had = fn_find(x->as.fn_.fn) != NULL;
         if (fn_register(x->as.fn_.fn, x->as.fn_.fn->closure != NULL) && !had)
@@ -731,7 +785,7 @@ static void untail(Expr *x) {
     switch (x->kind) {
     case EX_CALL: x->as.call_.is_tail_call = false; x->as.call_.is_tail_self_call = false; break;
     case EX_IF: untail(x->as.if_.then_); untail(x->as.if_.else_or_null); break;
-    case EX_LET: untail(x->as.let_.body); break;
+    case EX_LET: case EX_LETREC: untail(x->as.let_.body); break;
     case EX_ASCRIBE: untail(x->as.ascribe_.inner); break;
     case EX_DO: {
         uint32_t n = x->as.do_.n;
@@ -818,7 +872,7 @@ static bool refs_visit(const Expr *x, void *ud) {
 static bool is_self_tail(Os *os, const Expr *x) {
     if (!x || x->kind != EX_CALL || x->as.call_.ctor || x->as.call_.fn_expr) return false;
     if (x->as.call_.is_tail_self_call || x->as.call_.is_tail_call) return true;
-    const Binding *fb = x->as.call_.fn_binding;
+    const Binding *fb = loop_fn(x->as.call_.fn_binding);
     return fb && os->cur && fb->source_fn_def == os->cur->fd;
 }
 static bool tail_has_call(Os *os, const Expr *x) {
@@ -826,7 +880,7 @@ static bool tail_has_call(Os *os, const Expr *x) {
     switch (x->kind) {
     case EX_CALL: return is_self_tail(os, x);
     case EX_IF: return tail_has_call(os, x->as.if_.then_) || tail_has_call(os, x->as.if_.else_or_null);
-    case EX_LET: return tail_has_call(os, x->as.let_.body);
+    case EX_LET: case EX_LETREC: return tail_has_call(os, x->as.let_.body);
     case EX_ASCRIBE: return tail_has_call(os, x->as.ascribe_.inner);
     case EX_DO: {
         uint32_t n = x->as.do_.n;
@@ -859,7 +913,7 @@ static void place_drops(Os *os, Expr **slot, Binding **bs, uint32_t n) {
                 return;
             }
             break;
-        case EX_LET: place_drops(os, &x->as.let_.body, bs, n); return;
+        case EX_LET: case EX_LETREC: place_drops(os, &x->as.let_.body, bs, n); return;
         case EX_ASCRIBE: place_drops(os, &x->as.ascribe_.inner, bs, n); return;
         case EX_DO: {
             uint32_t k = x->as.do_.n;
@@ -872,6 +926,17 @@ static void place_drops(Os *os, Expr **slot, Binding **bs, uint32_t n) {
                 place_drops(os, &x->as.match_.arms[i].body, bs, n);
             return;
         case EX_CALL: {
+            /* (a loop reads what it captured through its env, after any
+             * free put before the call: the frees go after it -- the call
+             * enters the loop, it is no turn of one) */
+            const struct Closure *lcl = call_loop_closure(x);
+            bool cap_reads = false;
+            for (uint32_t i = 0; lcl && i < n && !cap_reads; i++)
+                for (uint32_t k = 0; k < lcl->n_captures && !cap_reads; k++) {
+                    const Binding *cap = lcl->captures[k];
+                    if (cap && (cap == bs[i] || cap->osig_root == bs[i])) cap_reads = true;
+                }
+            if (cap_reads) break;
             bool reads = false;
             for (uint32_t i = 0; i < n && !reads; i++) {
                 ORef r = { bs[i], false };
@@ -1782,7 +1847,8 @@ static bool g_head_walk;   /* the variable being walked is a call's head, or a l
 static Binding *g_let_target;   /* the name the lambda being walked is bound to */
 static OVal walk_var(Os *os, Expr **slot, SCtx ctx) {
     Expr *x = *slot;
-    Binding *b = x->as.var.binding;
+    loop_val(x->as.var.binding);
+    Binding *b = loop_fn(x->as.var.binding);
     if (!b) return OV_NONE;
     if (b->is_global && b->source_fn_def && !b->body_is_inline_c && b->source_fn_def->body) {
         /* a named function used as a value */
@@ -1845,7 +1911,7 @@ static OVal walk_var(Os *os, Expr **slot, SCtx ctx) {
  * receiver is a concrete type names the instance's method, like any call. */
 static bool dyn_dict(const Expr *c) {
     if (!c->as.call_.dict_arg) return false;
-    const Binding *fb = c->as.call_.fn_binding;
+    const Binding *fb = loop_fn(c->as.call_.fn_binding);
     return !call_dispatch_is_static(c) || !fb || !fb->is_global || !fn_has_body(fb);
 }
 
@@ -1857,7 +1923,7 @@ static bool dyn_dict(const Expr *c) {
  * too, and a word-valued one may hand the argument back inside its value, as
  * the HAMT setters do.) */
 static bool leaf_predicate(const Expr *c) {
-    const Binding *fb = c->as.call_.fn_binding;
+    const Binding *fb = loop_fn(c->as.call_.fn_binding);
     if (dyn_dict(c) || c->as.call_.fn_expr || !fb || !fb->is_global || fb->closure_fn_binding) return false;
     if (!fb->is_from_stdlib || fn_has_body(fb) || !fb->source_fn_def || !fb->source_fn_def->body) return false;
     if (!fb->body_is_inline_c && fb->source_fn_def->body->kind != EX_INLINE_C) return false;
@@ -1916,7 +1982,7 @@ static uint32_t class_own(const TypeClass *tc, uint32_t midx) {
 }
 static bool g_dj_reads;   /* dict_join: some instance may read a tracked global */
 static bool dict_join(Os *os, const Expr *c, uint8_t *ret, uint32_t *ret_params, bool *ret_g) {
-    const Binding *fb = c->as.call_.fn_binding;   /* a representative instance's method */
+    const Binding *fb = loop_fn(c->as.call_.fn_binding);   /* a representative instance's method */
 #define DJ_NO(why) do { if (g_trace && g_final) fprintf(stderr, "osig: dict-opaque %s: %s\n", fb && fb->name ? fb->name->name : "?", why); return false; } while (0)
     if (!fb) DJ_NO("no representative");
     const TypeClass *tc = NULL;
@@ -2021,7 +2087,7 @@ static bool tv_call_plain(Os *os, const Expr *c, const FnDef *fd) {
 }
 static bool callee_summary(Os *os, const Expr *c, uint32_t *consumed, uint8_t *ret,
                            uint32_t *ret_params, bool *opaque) {
-    const Binding *fb = c->as.call_.fn_binding;
+    const Binding *fb = loop_fn(c->as.call_.fn_binding);
     *consumed = 0; *ret = R_VIEW; *ret_params = 0; *opaque = false;
     g_cs_null = false;
     g_cs_field = 0;
@@ -2065,14 +2131,15 @@ static bool callee_summary(Os *os, const Expr *c, uint32_t *consumed, uint8_t *r
             *consumed = 0;
             return true;
         }
-        *consumed |= f->consumed;
-        g_cs_given |= f->pinned & ~*consumed;
+        uint32_t off = call_off(c);
+        *consumed = (*consumed | f->consumed) >> off;
+        g_cs_given |= (f->pinned >> off) & ~*consumed;
         /* A function value handed to a parameter that is not typed as one
          * (`^fat next : int`): the callee's summary says nothing about a
          * word, so the callee may keep it. */
         for (uint32_t i = 0; i < c->as.call_.n_args && i < 32; i++) {
             const FnDef *bf = fb->source_fn_def;
-            const Binding *bp = (bf && i < bf->n_params) ? bf->params[i] : NULL;
+            const Binding *bp = (bf && i + off < bf->n_params) ? bf->params[i + off] : NULL;
             const Expr *ba = c->as.call_.args[i];
             if (!ba || !fnish(ba) || (*consumed & (1u << i))) continue;
             if (!bp || (!fn_bind(bp) && !tracked(os, &bp->type))) g_cs_given |= 1u << i;
@@ -2080,7 +2147,8 @@ static bool callee_summary(Os *os, const Expr *c, uint32_t *consumed, uint8_t *r
         g_cs_null = f->ret_null;
         g_cs_field = (f->ret == R_VIEW && f->ret_field != FLD_MIXED) ? f->ret_field : 0;
         *ret = f->ret;
-        *ret_params = f->ret_params;
+        *ret_params = f->ret_params >> off;
+        if (*ret == R_PARAM && !*ret_params) *ret = R_VIEW;   /* (only its environment) */
         return true;
     }
     /* Inline C may keep a function value it was not declared to borrow
@@ -2211,7 +2279,7 @@ static void call_effects(Os *os, const Expr *c, bool *sets, bool *reads, bool *r
                          bool *disc) {
     *sets = *reads = *res_g = *perf = *disc = false;
     g_ce_gb = NULL;
-    const Binding *fb = c->as.call_.fn_binding;
+    const Binding *fb = loop_fn(c->as.call_.fn_binding);
     if (c->as.call_.ctor) return;
     if (dyn_dict(c)) {
         uint8_t jr;
@@ -2408,6 +2476,18 @@ static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
     uint8_t ret;
     bool opaque;
     bool known = callee_summary(os, c, &consumed, &ret, &ret_params, &opaque);
+    {
+        /* a loop reads what it captured, at each call */
+        const struct Closure *lcl = call_loop_closure(c);
+        for (uint32_t k = 0; lcl && k < lcl->n_captures; k++) {
+            Binding *cap = lcl->captures[k];
+            if (!cap || cap->is_global || !tracked(os, &cap->type)) continue;
+            if (cap->osig_role == ROLE_OWNER && cap->osig_moved != MV_NO)
+                refuse(os, c->span, "a loop reads what it captured after it was moved", cap, &cap->type);
+            else if (cap->osig_role == ROLE_VIEW)
+                view_check(os, cap, c->span, &cap->type);
+        }
+    }
     bool c_null = g_cs_null;
     uint32_t c_field = g_cs_field;
     uint32_t c_given = known ? g_cs_given : 0;
@@ -2446,7 +2526,7 @@ static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
     bool leaf_disc = false, code_disc = false, have_a0 = false;
     OVal a0 = OV_NONE;
     {
-        const Binding *fb = c->as.call_.fn_binding;
+        const Binding *fb = loop_fn(c->as.call_.fn_binding);
         bool direct = !dyn_dict(c) && !c->as.call_.fn_expr && fb && fb->is_global &&
                       !fb->closure_fn_binding;
         uint8_t jr;
@@ -2457,7 +2537,7 @@ static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
         else if (leaf_is_discard(fn_name(fb))) { c_inval = 1u; leaf_disc = true; }
         else if (fn_has_body(fb)) {
             OsFn *f = fn_register(fb->source_fn_def, false);
-            if (f) { c_inval = f->inval; res_deep = f->ret_deep || f->opaque; code_disc = !f->opaque; }
+            if (f) { c_inval = f->inval >> call_off(c); res_deep = f->ret_deep || f->opaque; code_disc = !f->opaque; }
             if (f && f->frees && !f->opaque) os->frees = true;
         }
         if (direct && leaf_is_free(fn_name(fb))) os->frees = true;
@@ -2496,9 +2576,9 @@ static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
              *    Tree] ...)`): the cast is how the word travels, and the
              *    callee's summary says what happens to the parameter. */
             bool through = leaf_pred && !(c_given & bit);
-            const Binding *tfb = c->as.call_.fn_binding;
+            const Binding *tfb = loop_fn(c->as.call_.fn_binding);
             if (!through && known && !opaque && !dyn_dict(c) && !c->as.call_.fn_expr && tfb &&
-                tfb->is_global && !tfb->closure_fn_binding && fn_has_body(tfb)) {
+                tfb->is_global && !tfb->closure_fn_binding && fn_has_body(tfb) && !call_off(c)) {
                 const FnDef *tf = tfb->source_fn_def;
                 const Binding *tp = i < tf->n_params ? tf->params[i] : NULL;
                 through = tp && !tf->is_variadic && tp->type.kind != TY_TYVAR &&
@@ -2566,11 +2646,11 @@ static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
         }
         if (i < 32 && v.k == OM_VIEW) aroot[i] = v.root;
         if (self_tail && i < 32 && (v.k == OM_OWNED || (v.k == OM_VIEW && v.temp)) &&
-            i < os->cur->fd->n_params && os->cur->fd->params[i] &&
-            os->cur->fd->params[i]->osig_param_idx)
+            i + call_off(c) < os->cur->fd->n_params && os->cur->fd->params[i + call_off(c)] &&
+            os->cur->fd->params[i + call_off(c)]->osig_param_idx)
             /* a fresh value handed to the next turn of a loop: the function
              * has to own that parameter, or the loop is not one */
-            consume_param(os, os->cur->fd->params[i], (*as)->span, NULL);
+            consume_param(os, os->cur->fd->params[i + call_off(c)], (*as)->span, NULL);
         bool views = known && tr_res && ret != R_OWNED && ret != R_BOT && (ret_params & bit);
         if (views && have_viewed) {
             /* the value may view a second argument.  A fresh one beside a
@@ -2876,7 +2956,7 @@ static bool cell_fresh_d(Os *os, const Expr *x, int depth) {
 static bool cell_lends(Os *os, const Expr *x, uint32_t i) {
     if (x->as.call_.fn_expr || x->as.call_.ctor || !call_dispatch_is_static(x) || i >= 32)
         return false;
-    const Binding *fb = x->as.call_.fn_binding;
+    const Binding *fb = loop_fn(x->as.call_.fn_binding);
     if (!fb || !fb->is_global || fb->closure_fn_binding) return false;
     uint32_t consumed = 0, rp = 0;
     uint8_t ret = R_VIEW;
@@ -3498,6 +3578,57 @@ static OVal walk(Os *os, Expr **slot, SCtx ctx) {
     case EX_VAR:  return walk_var(os, slot, ctx);
     case EX_CALL: return walk_call(os, slot, ctx);
     case EX_LET:  return walk_let(os, slot, ctx);
+    case EX_LETREC: {
+        /* Loops called by name (loop_fn, settled before the rounds by
+         * loops_settle): one that captures nothing is a name for a
+         * file-scope function; one that captures is read as its lifted
+         * function.  Neither is a value here -- a use as one anywhere made
+         * it no loop -- and the letrec is its body. */
+        uint32_t nb = x->as.let_.n;
+        bool plain = nb > 0;
+        for (uint32_t i = 0; plain && i < nb; i++) {
+            Binding *lb = x->as.let_.bindings[i].binding;
+            Expr *in = x->as.let_.bindings[i].init;
+            if (!lb || !in) { plain = false; break; }
+            if (in->kind == EX_VAR) {
+                Binding *g = loop_fn(lb);
+                plain = g != lb && loop_fn(in->as.var.binding) == g;
+                continue;
+            }
+            if (!lb->osig_loop_ok || lb->osig_loop_val) { plain = false; break; }
+            /* One over a tracked capture may only read it: it hands none
+             * on, frees or discards no part of one, and its value is no
+             * view of one (a view of nobody the caller could name).  What
+             * the rounds find is checked here; a loop that fails is no
+             * loop from then on, and the rounds start over without what
+             * its callers took from it. */
+            const struct Closure *cl = in->as.closure_.closure;
+            bool tr_cap = false;
+            for (uint32_t k = 0; k < cl->n_captures; k++)
+                if (cl->captures[k] && !cl->captures[k]->is_global && tracked(os, &cl->captures[k]->type))
+                    tr_cap = true;
+            OsFn *pf = fn_find(cl->fn);
+            if (tr_cap && pf && (pf->gives_cap || pf->frees_cap || pf->inval_cap || pf->opaque ||
+                                 (pf->tr_ret && (pf->ret == R_VIEW || pf->ret == R_MIXED)))) {
+                if (g_trace)
+                    fprintf(stderr, "osig: no-loop %s: what it captures does not stay the caller's\n",
+                            fn_name(lb));
+                lb->osig_loop_ok = false;
+                lb->osig_loop_val = true;
+                pf->is_closure = true;
+                g_loop_flip = true;
+                g_changed = true;
+                plain = false;
+            }
+        }
+        if (!plain) goto generic;
+        for (uint32_t i = 0; i < nb; i++) {
+            Expr *in = x->as.let_.bindings[i].init;
+            if (in->kind == EX_VAR)
+                (void)fn_register(loop_fn(x->as.let_.bindings[i].binding)->source_fn_def, false);
+        }
+        return walk(os, &x->as.let_.body, ctx);
+    }
     case EX_MATCH: return walk_match(os, slot, ctx);
     case EX_ASCRIBE:
         if (tracked(os, &x->type) && x->as.ascribe_.inner &&
@@ -3996,6 +4127,7 @@ static OVal walk(Os *os, Expr **slot, SCtx ctx) {
         /* a lambda that hands on what it captured (its summary cannot say
          * which variable: each is taken to be), or that frees elements of
          * it: the variable's owner has to know */
+        for (uint32_t i = 0; cl && i < cl->n_captures; i++) loop_val(cl->captures[i]);
         OsFn *cf0 = (cl && cl->fn) ? fn_register(cl->fn, true) : NULL;
         for (uint32_t i = 0; cf0 && (cf0->gives_cap || cf0->frees_cap) && i < cl->n_captures; i++) {
             Binding *c0 = cl->captures[i];
@@ -4211,6 +4343,41 @@ static bool generic_visit(const Expr *c, void *ud) {
     return false;
 }
 
+/* Which letrec-bound lambdas are loops (loop_fn): one never read as a value
+ * (scan_visit saw every read) that captures only what its env reads in
+ * place -- no counted, `^fat`, `^mut`, function or Drop value, and no inline
+ * C that touches the env.  A loop is checked as a function, not a lambda. */
+static void loops_settle(Os *os) {
+    for (uint32_t j = 0; j < g_n_letrecs; j++) {
+        const Expr *x = g_letrecs[j];
+        for (uint32_t i = 0; i < x->as.let_.n; i++) {
+            Binding *lb = x->as.let_.bindings[i].binding;
+            const Expr *in = x->as.let_.bindings[i].init;
+            if (!lb) continue;
+            lb->osig_loop_ok = false;
+            const struct Closure *cl = in && in->kind == EX_CLOSURE ? in->as.closure_.closure : NULL;
+            if (!cl || !cl->fn) continue;
+            bool ok = !lb->osig_loop_val && lb->closure_fn_binding &&
+                      lb->closure_fn_binding->source_fn_def == cl->fn &&
+                      !cl->is_shift_receiver && !cl->is_effect_payload &&
+                      !(cl->n_captures && closure_body_inline_c_touches_env(cl));
+            for (uint32_t k = 0; ok && k < cl->n_captures; k++) {
+                const Binding *cap = cl->captures[k];
+                if (!cap) { ok = false; break; }
+                if (cap->is_global) continue;
+                if (cap->is_fat || cap->is_mut_cell || fn_bind(cap) || cap->type.kind == TY_FN ||
+                    cap->type.kind == TY_RC || (cl->capture_drop_insts && cl->capture_drop_insts[k]))
+                    ok = false;
+            }
+            lb->osig_loop_ok = ok;
+            OsFn *lf = fn_register(cl->fn, !ok);
+            if (lf) lf->is_closure = !ok;
+            if (ok && g_trace) fprintf(stderr, "osig: loop %s\n", fn_name(lb));
+        }
+    }
+    (void)os;
+}
+
 /* ---- one function ----------------------------------------------------- */
 
 /* The self calls in tail position under `x`. */
@@ -4218,14 +4385,14 @@ static void tails_collect(Os *os, const Expr *x) {
     if (!x) return;
     switch (x->kind) {
     case EX_CALL: {
-        const Binding *fb = x->as.call_.fn_binding;
+        const Binding *fb = loop_fn(x->as.call_.fn_binding);
         if (!x->as.call_.ctor && !x->as.call_.fn_expr && fb && os->cur &&
             fb->source_fn_def == os->cur->fd && os->n_tails < 64)
             os->tails[os->n_tails++] = x;
         return;
     }
     case EX_IF: tails_collect(os, x->as.if_.then_); tails_collect(os, x->as.if_.else_or_null); return;
-    case EX_LET: tails_collect(os, x->as.let_.body); return;
+    case EX_LET: case EX_LETREC: tails_collect(os, x->as.let_.body); return;
     case EX_ASCRIBE: tails_collect(os, x->as.ascribe_.inner); return;
     case EX_DO: {
         uint32_t n = x->as.do_.n;
@@ -4253,7 +4420,6 @@ static void tails_collect(Os *os, const Expr *x) {
  * (osig_env_take), or a lambda that captures nothing (a constant box, whose
  * free does nothing).  The base compiler frees the rest by its own rule
  * (returns_fresh_closure), as before. */
-bool closure_body_inline_c_touches_env(const struct Closure *c);   /* emit_core.c */
 #define RL_MAX 16
 typedef struct { const struct Closure *c[RL_MAX]; uint32_t n; bool bad; } RetLams;
 static bool rl_return_visit(const Expr *x, void *ud) {
@@ -4291,7 +4457,7 @@ static void rl_leaves(RetLams *r, const Expr *x) {
     case EX_CALL:
         /* (an element taken out of a container: the container's own free
          * of it is the one the caller's is) */
-        if (!x->as.call_.ctor && !x->as.call_.fn_expr && leaf_is_take(fn_name(x->as.call_.fn_binding)))
+        if (!x->as.call_.ctor && !x->as.call_.fn_expr && leaf_is_take(fn_name(loop_fn(x->as.call_.fn_binding))))
             return;
         r->bad = true;
         return;
@@ -4360,7 +4526,7 @@ static bool lam_ret_word(const FnDef *fd) {
     const Expr *b = fd->body;
     while (b->kind == EX_ASCRIBE && b->as.ascribe_.inner) b = b->as.ascribe_.inner;
     if (b->kind != EX_CALL || b->as.call_.fn_expr || b->as.call_.dict_arg) return false;
-    const Binding *fb = b->as.call_.fn_binding;
+    const Binding *fb = loop_fn(b->as.call_.fn_binding);
     if (!fb || !fb->is_global || !fb->source_fn_def) return false;
     const FnDef *cd = fb->source_fn_def;
     /* (FnDef.return_type can be a bare kind: the binding's type names it) */
@@ -4650,7 +4816,7 @@ static bool opq_visit(const Expr *x, void *ud) {
     if (x->kind == EX_VAR && x->as.var.binding && x->as.var.binding->is_global && ud)
         gkeep((Os *)ud, x->as.var.binding);
     if (x->kind == EX_CALL) {
-        const Binding *fb = x->as.call_.fn_binding;
+        const Binding *fb = loop_fn(x->as.call_.fn_binding);
         if (!x->as.call_.fn_expr && fb && fb->is_global && !fb->closure_fn_binding && fn_has_body(fb)) {
             OsFn *f = fn_register(fb->source_fn_def, false);
             /* (only one that can free what its caller still holds: a
@@ -4706,6 +4872,8 @@ void elab_ownsig_program(Elab *e, Expr **items, uint32_t n_items) {
     OSlots sl = { NULL, 0, 0 };
     for (uint32_t i = 0; i < n_items; i++) slots_add(&sl, &items[i]);
     for (uint32_t i = 0; i < e->n_file_scope_defs; i++) slots_add(&sl, &e->file_scope_defs[i]);
+    g_n_letrecs = 0;
+    g_loop_flip = false;
     for (uint32_t i = 0; i < sl.n; i++) scan_visit(*sl.v[i], NULL);
     g_n_kept_warned = 0;
     g_n_pinned_warned = 0;
@@ -4723,7 +4891,8 @@ void elab_ownsig_program(Elab *e, Expr **items, uint32_t n_items) {
     Os os;
     memset(&os, 0, sizeof os);
     os.e = e;
-    uint32_t rounds = 0, restarts = 0, opq_seen = 0;
+    loops_settle(&os);
+    uint32_t rounds = 0, restarts = 0, opq_seen = 0, loop_restarts = 0;
   again:
     rounds = 0;
     do {
@@ -4772,9 +4941,12 @@ void elab_ownsig_program(Elab *e, Expr **items, uint32_t n_items) {
     {
         uint32_t n_opq = 0;
         for (uint32_t i = 0; i < g_n_fns; i++) if (g_fns[i]->opaque) n_opq++;
-        if (n_opq != opq_seen && restarts < 6) {
+        bool flip = g_loop_flip && loop_restarts < 64;
+        if ((n_opq != opq_seen && restarts < 6) || flip) {
+            if (flip) loop_restarts++;
+            else restarts++;
+            g_loop_flip = false;
             opq_seen = n_opq;
-            restarts++;
             for (uint32_t i = 0; i < g_n_fns; i++) {
                 OsFn *f = g_fns[i];
                 if (f->opaque) continue;

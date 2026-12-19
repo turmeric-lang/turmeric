@@ -1,0 +1,15 @@
+;; expect: clean
+;; P6 loop result is a view of an element of a container param (a named let capturing a parameter: leaked silently before run 35)
+(defn first-big [rows : (Vec (Vec int))] : int
+  (let [r (let loop [i 0]
+            (if (>= i (vec-len rows)) 0
+              (if (> (vec-len (vec-get rows i)) 1) (vec-len (vec-get rows i)) (loop (+ i 1)))))]
+    r))
+(defn main [] : int
+  (let [rows : (Vec (Vec int)) (vec-new)
+        a : (Vec int) (vec-new)
+        b : (Vec int) (vec-new)]
+    (vec-push! b 1) (vec-push! b 2)
+    (vec-push! rows a) (vec-push! rows b)
+    (println (first-big rows)))
+  0)

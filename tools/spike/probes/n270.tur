@@ -1,0 +1,13 @@
+;; expect: clean
+;; P6 loop returns either its param or a fresh vec (mixed); caller frees the result
+(defn main [] : int
+  (let [a : (Vec int) (vec-new)]
+    (vec-push! a 5)
+    (letrec [go (fn [i : int v : (Vec int)] : (Vec int)
+                  (if (= i 2) (let [w : (Vec int) (vec-new)] (vec-push! w (vec-len v)) w)
+                    (do (vec-push! v i) (go (+ i 1) v))))]
+      (let [r (go 0 a)]
+        (println (vec-len r))
+        (println (vec-get r 0))
+        (println (vec-len a)))))
+  0)

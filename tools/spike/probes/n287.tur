@@ -1,0 +1,12 @@
+;; expect: clean
+;; P6 loop over a captured local in tail position of the let that owns it
+(defn f [n : int] : int
+  (let [v : (Vec int) (vec-new)]
+    (vec-push! v n)
+    (vec-push! v 7)
+    (let loop [i 0 acc 0]
+      (if (< i (vec-len v)) (loop (+ i 1) (+ acc (vec-get v i))) acc))))
+(defn main [] : int
+  (println (f 3))
+  (println (f 4))
+  0)

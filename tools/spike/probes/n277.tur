@@ -1,0 +1,9 @@
+;; expect: clean
+;; P6 loop with a float capture and float accumulation, owned vec result
+(defn main [] : int
+  (let [step 1.25]
+    (let [v (let loop [i 0 s 0.5 v : (Vec float) (vec-new)]
+              (if (= i 3) v (do (vec-push! v s) (loop (+ i 1) (+ s step) v))))]
+      (println (vec-len v))
+      (println (vec-get v 2))))
+  0)
