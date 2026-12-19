@@ -1,6 +1,6 @@
 # Spike: container ownership from per-function summaries
 
-> **Status:** In progress, last measured 2026-12-19 (run 31). Behind
+> **Status:** In progress, last measured 2026-12-19 (run 32). Behind
 > `--enable=owned-sig` (prototype). Not yet a replacement for
 > `--enable=owned-containers`: see "What the numbers say" and "Known holes
 > and limits". Decided 2026-12-17: Turmeric may reject a program and ask for
@@ -576,7 +576,7 @@ bash tools/spike/owned-score.sh --enable=owned-containers    # the existing work
 bash tools/spike/owned-score.sh --enable=owned-sig           # this work
 SCORE_OUT=/tmp/out bash tools/spike/owned-score.sh --enable=owned-sig   # keep per-fixture output
 SCORE_FILTER='/owned-match-take$' bash tools/spike/owned-score.sh --enable=owned-sig
-bash tools/spike/owned-probes.sh                             # 245 programs, each clean, leaking or refused as its first line says (and warning or not, where a `;; warns:` line says)
+bash tools/spike/owned-probes.sh                             # 268 programs, each clean, leaking or refused as its first line says (and warning or not, where a `;; warns:` line says)
 bash tools/spike/owned-suite.sh --enable=owned-sig           # the whole suite, flag forced on
 bash tools/spike/owned-suite.sh --enable=owned-sig --asan    # the same, every fixture program built with ASan
 TUR_OSIG_TRACE=1 ./build/tur emit-c --enable=owned-sig FILE.tur >/dev/null   # summaries, unfreed reasons
@@ -595,12 +595,12 @@ emitted C that does not compile.
 | none | 1 | 294 | 0 | 7 | 2 |
 | `--enable=owned-containers` | 274 | 30 | 0 | 0 | 0 |
 | `--enable=owned-sig`, first measurement | 105 | 89 | 110 | 0 | 0 |
-| `--enable=owned-sig`, now | 174 | 27 | 103 | 0 | 0 |
+| `--enable=owned-sig`, now (run 32) | 176 | 25 | 103 | 0 | 0 |
 
-`elab_ownsig.c` is 4,070 lines (2,083 at the first measurement); the last
+`elab_ownsig.c` is 4,752 lines (2,083 at the first measurement); the last
 row's rule is about 270 lines in `elab_owned.c`'s export block instead.
 The default suite (`bash tests/run.sh`, flag off) was run on the tree of the
-last row below and passed, 5137 of 5137.
+last row below and passed, 5139 of 5139.
 
 Score as rules were added (all on the same 304 programs):
 
@@ -651,6 +651,7 @@ Score as rules were added (all on the same 304 programs):
 | a `^fat` parameter with two holders is never freed and says so (run 29) | 4,233 | 174 | 27 | 103 | 0 | 0 |
 | a type variable every call fills with a machine word is plain (run 30) | 4,337 | 175 | 26 | 103 | 0 | 0 |
 | a partial application's capture is tracked (hole 22); one of a generic function hands back a word when its call does (run 31) | 4,437 | 175 | 26 | 103 | 0 | 0 |
+| a captured `^mut` cell owns its container (run 32) | 4,752 | 176 | 25 | 103 | 0 | 0 |
 
 The count does not only go up: closing a hole turns CLEAN or LEAK programs
 into refusals (rows 4, 5 and 9). The two UNSOUND left before row 9 were not
@@ -699,6 +700,7 @@ enable `owned-containers` themselves are left out, which leaves 4,831.
 | 29 (a `^fat` parameter with two holders is never freed, warned; ASan) | 4,686 | 131 | 7 | 0 | 11 |
 | 30 (a type variable every call fills with a machine word is plain; ASan) | 4,686 | 131 | 7 | 0 | 11 |
 | 31 (a partial application's capture is tracked, hole 22; a generic one hands back a word; ASan) | 4,690 | 127 | 7 | 0 | 11 |
+| 32 (a captured `^mut` cell owns its container; ASan) | 4,690 | 127 | 7 | 0 | 11 |
 
 (SNAPSHOT: the program is right and only its `expected.c` differs. Run 5 has
 one more fixture, added with it. Runs 9 to 11's own summaries say 4,569 or 4,568 (run 12's says 4,572, run 13's 4,569, runs 14 and 15's 4,572, run 16's 4,571, runs 17 and 18's 4,572, run 19's 4,619): the
@@ -845,6 +847,15 @@ closed in the same change; it was found by the attacks on the new rule
 flag on: a generic partial application's result is typed `int`, so a
 float element prints as its bits
 ([generic-partial-application-result-typed-int](../reported/generic-partial-application-result-typed-int.md)).
+
+Run 32 moved nothing in the whole suite: its PASS, refused, WRONG, build,
+snapshot, ASan-reporting and timed-out lists are run 31's, fixture for
+fixture (the two `PASS` lines the logs disagree on ran into another line in
+one log or the other; both fixtures pass in both). That is what the
+investigation expected: the ordinary fixtures that build such a cell are not
+leak-checked. In the owned score `owned-container-in-mut-cell-dropped` went
+from LEAK to CLEAN, and nothing else moved. `tests/run.sh` with the flag
+off: 5,139 / 0.
 
 Run 19's 47 fixtures that went from refused to passing were also built
 with ASan and run one by one, since the suite compares output only: no
@@ -993,7 +1004,8 @@ reason, not by classifying all 99 programs.
 
 **The 31 that leaked at run 20 (2026-12-18).** (Four of the five in the last
 row have since been fixed, and `owned-vec-generic-copy-scalars`, which
-started leaking silently at run 25, is clean since run 30: 26 leak now.) Each was checked
+started leaking silently at run 25, is clean since run 30, and the fifth,
+`owned-container-in-mut-cell-dropped`, since run 32: 25 leak now.) Each was checked
 with `tur --enable=owned-sig check` for a warning, and against the list of
 fixtures `--enable=owned-containers` leaks on:
 
@@ -1004,7 +1016,7 @@ fixtures `--enable=owned-containers` leaks on:
 | only the spike leaks, with a warning: a reassigned global whose old value may still be in use | 7 | the rule chosen for the spike (TUR-W0725); the existing implementation counts uses at run time instead |
 | only the spike leaks, with a warning: "no free is built yet" for the global's type | 11 | in ten, at least one such global holds a lambda; in one (`owned-global-cstruct-sums`), all hold only containers |
 | only the spike leaks, with a warning: a field store that frees nothing | 1 | `owned-global-option-field-store` |
-| only the spike leaks, and nothing says so | 5 | `owned-ret-drops`, `owned-unwrap-or-non-container`, `owned-node-sum-closure-elem`, `owned-lambda-param-view-fresh` (these four fixed since), `owned-container-in-mut-cell-dropped` (a container in a `^mut` local a lambda captures) |
+| only the spike leaks, and nothing says so | 5 | `owned-ret-drops`, `owned-unwrap-or-non-container`, `owned-node-sum-closure-elem`, `owned-lambda-param-view-fresh`, `owned-container-in-mut-cell-dropped` (a container in a `^mut` local a lambda captures) -- all five fixed since |
 
 So 23 of the 31 are globals. The ten "no free is built yet" fixtures with a
 global that holds a lambda would not become clean if a free were built: a lambda taken out
@@ -1015,7 +1027,9 @@ to show no such call can be running (the `set!` is in a function no lambda
 and no function used as a value can reach). The five in the last row are the
 ones that break the rule "a leak is said": nothing reports them.
 
-The one left in that row is not a gap in a rule. A `^mut` local a lambda
+The one left in that row was fixed in run 32, by a rule of its own rather
+than the structural free this paragraph expected: the cell owns its
+container (see "The rules"). As first written: a `^mut` local a lambda
 captures is rewritten by the compiler into a generic heap cell,
 `(TurMutCell v)` (`stdlib/pair.tur`: `(defstruct ^heap TurMutCell [A] (v
 A))`), and every read and `set!` of the name into a field read or store on
@@ -1549,8 +1563,12 @@ function that cannot free the argument it does not return) and
    (Done, run 28: a named lambda handed to a function that spawns it, the
    leak run 27 found, is freed by the base compiler's settled-spawn rule;
    see "The rules".)
-   **The last silent leaks** (investigated 2026-12-19, not built:
+   **The last silent leaks** (investigated 2026-12-19; leak A built in
+   run 32, leak B not:
    [owned-sig-mut-cell-leak-investigation](owned-sig-mut-cell-leak-investigation.md)).
+   Leak A is done: the cell owns its container (see "The rules"), and
+   `owned-container-in-mut-cell-dropped` is clean. What follows is the
+   investigation as written.
    They are two leaks, not one. In `owned-container-in-mut-cell-dropped` the cell is
    freed but the spike never frees the container it holds: it gives up a
    value stored into the cell, so the fixture frees nothing (2,728 bytes,
