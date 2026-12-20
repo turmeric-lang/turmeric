@@ -1,0 +1,13 @@
+;; expect: leak
+;; warns: TUR-W0725
+;; a lambda in the field replaces the field it is called through
+(defstruct Panel [on : (Option (fn [int] int)) n : int])
+(def ^mut panel : Panel (Panel (None) 0))
+(defn call-panel [x : int] : int (match (. panel on) (Some f) (f x) (None) -1))
+(defn main [] : int
+  (let [v : (Vec int) (vec-of 1 2 3)]
+    (set! (.on panel) (Some (fn [x : int] : int
+                              (do (set! (.on panel) (None)) (+ x (vec-len v))))))
+    (println (call-panel 1))
+    (println (call-panel 1)))
+  0)

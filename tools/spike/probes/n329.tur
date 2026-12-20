@@ -1,0 +1,14 @@
+;; expect: clean
+;; warns: TUR-W0725
+;; the field's old lambda captured by a new lambda stored elsewhere, then the field replaced
+(defstruct Panel [on : (Option (fn [int] int)) n : int])
+(def ^mut panel : Panel (Panel (None) 0))
+(def ^mut keep : (Option (fn [int] int)) (None))
+(defn main [] : int
+  (let [v : (Vec int) (vec-of 1 2 3)]
+    (set! (.on panel) (Some (fn [x : int] : int (+ x (vec-len v))))))
+  (let [old (. panel on)]
+    (set! keep (Some (fn [x : int] : int (match old (Some f) (f x) (None) 0)))))
+  (set! (.on panel) (None))
+  (match keep (Some g) (println (g 1)) (None) (println 0))
+  0)

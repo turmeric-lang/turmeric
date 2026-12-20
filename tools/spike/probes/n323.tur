@@ -1,0 +1,12 @@
+;; expect: clean
+;; warns: none
+;; a field `set!` of a bare lambda field that captures a vector
+(defstruct Handler [f : (fn [int] int) n : int])
+(def ^mut h : Handler (Handler (fn [x : int] : int x) 0))
+(defn main [] : int
+  (let [v : (Vec int) (vec-of 1 2 3)]
+    (set! (.f h) (fn [x : int] : int (+ x (vec-len v))))
+    (println ((. h f) 1)))
+  (set! (.f h) (fn [x : int] : int (* x 2)))
+  (println ((. h f) 5))
+  0)

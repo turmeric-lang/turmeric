@@ -4192,13 +4192,25 @@ static OVal walk(Os *os, Expr **slot, SCtx ctx) {
             Binding *g = rc && rc->kind == EX_VAR ? rc->as.var.binding : NULL;
             uint32_t fi = x->as.set_field_.field_idx;
             const Type *vt = x->as.set_field_.value ? &x->as.set_field_.value->type : NULL;
+            /* (a value that holds lambdas: freed only when no lambda can be
+             * running out of the global when the field is replaced -- the
+             * rule of a whole-global `set!`, fn_global_free_ok) */
+            bool lamf = g && vt && g->is_global && holds_closure(vt, 0) && fn_global_free_ok(g) &&
+                        !lambda_struct_in_effect_fn(os, &g->type);
+            uint32_t fowned = 0;
+            if (g && vt && g->is_global) {
+                if (lamf) osig_set_fn_leaf(true);
+                fowned = osig_struct_owned_fields(os->e, &g->type);
+                if (lamf) osig_set_fn_leaf(false);
+            }
             if (g && vt && g->is_global && g->osig_role == ROLE_NONE && !borrowy(&g->type) &&
                 !x->as.set_field_.mut_cell_write && !x->as.set_field_.receiver_is_rc &&
-                !os->in_generic && tracked(os, &g->type) && fi < 31 &&
-                (osig_struct_owned_fields(os->e, &g->type) & (1u << fi)) &&
-                vt->kind != TY_FN && !fnish(x->as.set_field_.value) &&
-                !holds_closure(vt, 0) && !osig_type_boxes_payload(os->e, vt) &&
-                osig_type_droppable(os->e, vt) && !(g_threads && !g->is_thread_local)) {
+                !os->in_generic && tracked(os, &g->type) && fi < 31 && (fowned & (1u << fi)) &&
+                (lamf || (vt->kind != TY_FN && !fnish(x->as.set_field_.value) && !holds_closure(vt, 0))) &&
+                !osig_type_boxes_payload(os->e, vt) &&
+                (lamf ? (vt->kind == TY_FN && !vt->as.fn.cfnptr) || osig_type_droppable_fn(os->e, vt)
+                      : osig_type_droppable(os->e, vt)) &&
+                !(g_threads && !g->is_thread_local)) {
                 os->frees = true;
                 os->g_sets = true;
                 g->osig_role = ROLE_OWNER;
@@ -4311,17 +4323,21 @@ static OVal walk(Os *os, Expr **slot, SCtx ctx) {
             Binding *b = cl->captures[i];
             if (!b) continue;
             if (b->osig_role == ROLE_VIEW && !b->osig_param_idx) b = b->osig_root;
-            /* (a view of a global -- or of the captures of the lambda being
-             * walked -- that a lambda which may outlive this expression
-             * keeps: the global may still be read through it after a `set!`
-             * replaces its value, so the global is kept, as for any part of
-             * it handed on) */
-            if (b == &g_groot || b == &g_caproot) {
+            /* (a view of a global that a lambda which may outlive this
+             * expression keeps: the global may still be read through it
+             * after a `set!` replaces its value, so the global is kept, as
+             * for any part of it handed on) */
+            if (b == &g_groot) {
                 OVal cv = { OM_VIEW, b, true, NULL, 0, false, false, cl->captures[i]->osig_gsrc };
                 g_give_span = x->span;
                 give_x(os, cv, true);
                 continue;
             }
+            /* (a view of what this lambda itself captured, kept by a lambda
+             * that is stored or returned: it may run after the owner -- the
+             * one that made this lambda -- has freed it, so that owner has
+             * to know it was handed on) */
+            if (b == &g_caproot && consuming(ctx)) { os->gives_cap = true; continue; }
             if (!b || (b->osig_role != ROLE_OWNER && !b->osig_param_idx)) continue;
             if (b->osig_param_idx && !fn_bind(b) && !tracked(os, &b->type)) continue;
             /* (a function-typed parameter an `async` operand captures: the

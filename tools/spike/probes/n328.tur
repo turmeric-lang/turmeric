@@ -1,0 +1,14 @@
+;; expect: leak
+;; warns: TUR-W0725
+;; a lambda called through a function value replaces the field the caller runs from
+(defstruct Panel [on : (Option (fn [int] int)) n : int])
+(def ^mut panel : Panel (Panel (None) 0))
+(defn call-panel [x : int] : int (match (. panel on) (Some f) (f x) (None) -1))
+(defn apply1 [g : (fn [int] int) x : int] : int (g x))
+(defn main [] : int
+  (let [v : (Vec int) (vec-of 1 2 3)
+        clr (fn [x : int] : int (do (set! (.on panel) (None)) x))]
+    (set! (.on panel) (Some (fn [x : int] : int (+ (apply1 clr x) (vec-len v)))))
+    (println (call-panel 1))
+    (println (call-panel 1)))
+  0)

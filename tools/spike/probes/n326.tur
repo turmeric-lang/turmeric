@@ -1,0 +1,14 @@
+;; expect: clean
+;; warns: none
+;; the new value is built from the field's own old lambda
+(defstruct Panel [on : (Option (fn [int] int)) n : int])
+(def ^mut panel : Panel (Panel (None) 0))
+(defn call-panel [x : int] : int (match (. panel on) (Some f) (f x) (None) -1))
+(defn main [] : int
+  (let [v : (Vec int) (vec-of 1 2 3)]
+    (set! (.on panel) (Some (fn [x : int] : int (+ x (vec-len v))))))
+  (set! (.on panel) (match (. panel on)
+                      (Some f) (Some (fn [x : int] : int (* 2 (f x))))
+                      (None) (None)))
+  (println (call-panel 1))
+  0)

@@ -1,0 +1,13 @@
+;; expect: refused
+;; the old field value is handed to a function that keeps it in another global
+(defstruct Panel [on : (Option (fn [int] int)) n : int])
+(def ^mut panel : Panel (Panel (None) 0))
+(def ^mut keep : (Option (fn [int] int)) (None))
+(defn stash [o : (Option (fn [int] int))] : int (do (set! keep o) 0))
+(defn main [] : int
+  (let [v : (Vec int) (vec-of 1 2 3)]
+    (set! (.on panel) (Some (fn [x : int] : int (+ x (vec-len v))))))
+  (stash (. panel on))
+  (set! (.on panel) (None))
+  (match keep (Some g) (println (g 1)) (None) (println 0))
+  0)

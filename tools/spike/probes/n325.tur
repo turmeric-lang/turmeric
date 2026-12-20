@@ -1,0 +1,14 @@
+;; expect: clean
+;; warns: none
+;; a field store in a loop, each lambda capturing a fresh vector
+(defstruct Panel [on : (Option (fn [int] int)) n : int])
+(def ^mut panel : Panel (Panel (None) 0))
+(defn call-panel [x : int] : int (match (. panel on) (Some f) (f x) (None) -1))
+(defn main [] : int
+  (let [^mut i 0]
+    (while (< i 5)
+      (let [v : (Vec int) (vec-of i i)]
+        (set! (.on panel) (Some (fn [x : int] : int (+ x (vec-len v))))))
+      (set! i (+ i 1))))
+  (println (call-panel 1))
+  0)

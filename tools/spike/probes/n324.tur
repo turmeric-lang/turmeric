@@ -1,0 +1,16 @@
+;; expect: clean
+;; warns: none
+;; a field `set!` alternates named functions and lambdas in a bare fn field
+(defstruct Handler [f : (fn [int] int) n : int])
+(defn twice [x : int] : int (* x 2))
+(def ^mut h : Handler (Handler twice 0))
+(defn main [] : int
+  (println ((. h f) 3))
+  (let [v : (Vec int) (vec-of 1 2 3)]
+    (set! (.f h) (fn [x : int] : int (+ x (vec-len v))))
+    (println ((. h f) 1)))
+  (set! (.f h) twice)
+  (println ((. h f) 5))
+  (set! (.f h) twice)
+  (println ((. h f) 6))
+  0)

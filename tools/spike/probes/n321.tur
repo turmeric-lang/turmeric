@@ -1,0 +1,12 @@
+;; expect: clean
+;; hole 25: a lambda that captures a local vector stores, in a global, a second
+;; lambda that captures it too; the vector's scope ends; the stored lambda runs
+(def ^mut keep : (Option (fn [] int)) (None))
+(defn main [] : int
+  (let [v : (Vec int) (vec-of 1 2)
+        f (fn [] : int (do (set! keep (Some (fn [] : int (vec-len v)))) 0))]
+    (println (f)))
+  (match keep
+    (Some g) (println (g))
+    (None) (println 0))
+  0)
