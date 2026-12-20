@@ -1,6 +1,6 @@
 # Spike: container ownership from per-function summaries
 
-> **Status:** In progress, last measured 2026-12-19 (run 35). Behind
+> **Status:** In progress, last measured 2026-12-20 (run 36). Behind
 > `--enable=owned-sig` (prototype). Not yet a replacement for
 > `--enable=owned-containers`: see "What the numbers say" and "Known holes
 > and limits". Decided 2026-12-17: Turmeric may reject a program and ask for
@@ -439,6 +439,21 @@ Rules added after the first measurement:
   capture would see goes after the entry call, not before it (`n287`). A
   loop passed or aliased as a value is refused as before (`n266`, `n276`).
   Probes `n265` to `n292`.
+- **A method may own a parameter of its class's type parameter** (run 36).
+  An instance method that hands on a parameter whose whole type is the
+  class's type parameter (`pure`'s `x`, stored in the `some` it builds)
+  owns it, in the library's instances as in the program's, and every call
+  hands it over (`class_own`). Where such a method does not hand it on, it
+  cannot free it: a value of unknown type has no free. That path leaks,
+  and in the program's own instances `TUR-W0729` says so, once per
+  parameter (probe `n296`). Borrowing instead would not be safe, because
+  what the method hands the value to may keep it. A call that names an
+  instance method directly, with no dictionary (`pure` chosen by the type
+  it must give), is summarised from that method's body; before, it was
+  read as unread C (hole 23). A `defopaque` applied to any type is a plain
+  word, its type parameters phantom. Dictionary-passing clones share their
+  original's body, so after the rewrite each clone is pointed at what the
+  original's body became. Probes `n293` to `n303`.
 - **A field of a field of a fresh struct moves out.** One field of a fresh
   struct already moved out with the rest freed, `(.tag (mk))`. A field of
   a field, `(.zs (.inn (mk)))`, where an owner is wanted (returned, bound
@@ -614,7 +629,7 @@ bash tools/spike/owned-score.sh --enable=owned-containers    # the existing work
 bash tools/spike/owned-score.sh --enable=owned-sig           # this work
 SCORE_OUT=/tmp/out bash tools/spike/owned-score.sh --enable=owned-sig   # keep per-fixture output
 SCORE_FILTER='/owned-match-take$' bash tools/spike/owned-score.sh --enable=owned-sig
-bash tools/spike/owned-probes.sh                             # 324 programs, each clean, leaking or refused as its first line says (and warning or not, where a `;; warns:` line says)
+bash tools/spike/owned-probes.sh                             # 335 programs, each clean, leaking or refused as its first line says (and warning or not, where a `;; warns:` line says)
 bash tools/spike/owned-suite.sh --enable=owned-sig           # the whole suite, flag forced on
 bash tools/spike/owned-suite.sh --enable=owned-sig --asan    # the same, every fixture program built with ASan
 TUR_OSIG_TRACE=1 ./build/tur emit-c --enable=owned-sig FILE.tur >/dev/null   # summaries, unfreed reasons
@@ -633,9 +648,9 @@ emitted C that does not compile.
 | none | 1 | 294 | 0 | 7 | 2 |
 | `--enable=owned-containers` | 274 | 30 | 0 | 0 | 0 |
 | `--enable=owned-sig`, first measurement | 105 | 89 | 110 | 0 | 0 |
-| `--enable=owned-sig`, now (run 35; 305 programs) | 181 | 24 | 100 | 0 | 0 |
+| `--enable=owned-sig`, now (run 36; 305 programs) | 181 | 25 | 99 | 0 | 0 |
 
-`elab_ownsig.c` is 5,017 lines (2,083 at the first measurement).
+`elab_ownsig.c` is 5,100 lines (2,083 at the first measurement).
 The default suite (`bash tests/run.sh`, flag off) was run on the tree of the
 last row below and passed, 5140 of 5140.
 
@@ -692,6 +707,7 @@ Score as rules were added (all on the same 304 programs):
 | a captured `^mut` cell is counted, and the last of its `let` and its lambdas frees it (leak B; a base-compiler change, `elab_ownsig.c` unchanged) (run 33) | 4,752 | 177 | 24 | 103 | 0 | 0 |
 | a lambda taken out of a container is freed by its new holder; every leaking program now warns (`TUR-W0727`, `TUR-W0728`, and `TUR-W0725` for a lambda behind a boxed constructor field) (run 34; 305 programs, the 305th leaks by the global rule) | 4,845 | 178 | 24 | 103 | 0 | 0 |
 | a loop called only by its name is a known callee (P6; run 35) | 5,017 | 181 | 24 | 100 | 0 | 0 |
+| a method may own a parameter of its class's type parameter; a directly named method is summarised from its body (P5, hole 23; run 36) | 5,100 | 181 | 25 | 99 | 0 | 0 |
 
 The count does not only go up: closing a hole turns CLEAN or LEAK programs
 into refusals (rows 4, 5 and 9). The two UNSOUND left before row 9 were not
@@ -744,6 +760,7 @@ enable `owned-containers` themselves are left out, which leaves 4,834 at run 33 
 | 33 (a captured `^mut` cell is counted, leak B; ASan; every list the same as run 32's) | 4,689 | 127 | 7 | 0 | 11 |
 | 34 (a lambda taken out of a container is freed; TUR-W0727, TUR-W0728; ASan) | 4,688 | 127 | 8 | 0 | 11 |
 | 35 (a loop called only by its name is a known callee; ASan; of 4,835) | 4,692 | 125 | 7 | 0 | 11 |
+| 36 (P5: type-parameter owners, directly named methods; ASan; of 4,834; WRONG, ASan and timeout lists the same as run 35's) | 4,702 | 114 | 7 | 0 | 11 |
 
 (SNAPSHOT: the program is right and only its `expected.c` differs. Run 5 has
 one more fixture, added with it. Runs 9 to 11's own summaries say 4,569 or 4,568 (run 12's says 4,572, run 13's 4,569, runs 14 and 15's 4,572, run 16's 4,571, runs 17 and 18's 4,572, run 19's 4,619): the
@@ -1124,9 +1141,9 @@ without the flag. The element-replacement leaks of the first measurement
 
 ## What the numbers say, and what they do not
 
-Numbers as of run 35 (2026-12-19). The tables in "Results" have every run.
+Numbers as of run 36 (2026-12-20). The tables in "Results" have every run.
 
-- **The placement half stays small.** `elab_ownsig.c` is 5,017 lines;
+- **The placement half stays small.** `elab_ownsig.c` is 5,100 lines;
   `elab_owned.c` is 34,154. The rules above are the whole of the pass. They
   moved programs in batches of five to forty, not one at a time.
 - **Nothing was unsound on these programs** at the end. Every earlier
@@ -1135,12 +1152,16 @@ Numbers as of run 35 (2026-12-19). The tables in "Results" have every run.
 - **It is not at parity.** Of the 305 owned programs, 181 are clean against
   `owned-containers`' 275 (its 274 of run 33's 304, plus the 305th,
   `owned-place-drop-captured-mut-cell-released`, which its leak check
-  passes). It leaks on fewer (24 against 30) but refuses 100,
+  passes). It leaks on fewer (25 against 30) but refuses 99,
   where `owned-containers` refuses none. Refusing is allowed (the 2026-12-17
   decision), but most of the gap is those refusals. The largest reason is
   ownership in function types (item 4 of "What is next").
-- **Of the 24 leaks**, every one gives a warning (run 35, as at run 34; run 33 had
-  three that said nothing). Most are reassigned globals, which keep the old
+- **Of the 25 leaks**, all but one give a warning (runs 34 and 35 had
+  every one warning; run 33 had three that said nothing). The one that
+  says nothing, `owned-hkt-generic-calls-generic` (refused until run 36),
+  is the base compiler's own: with the flag off it leaks the same 1904 B,
+  dictionary-dispatch boxes now listed in
+  [carrier-sum-option-boxes-have-no-owner](../reported/carrier-sum-option-boxes-have-no-owner.md). Most are reassigned globals, which keep the old
   value and warn (`TUR-W0725`, `TUR-W0721`) by the rule chosen for the
   spike. A `^thread-local` global whose last value a thread exit does not
   free warns `TUR-W0728`. An owner kept across a `perform` in a program
@@ -1149,12 +1170,16 @@ Numbers as of run 35 (2026-12-19). The tables in "Results" have every run.
   that everything it leaks is warned for: it was checked per program, not
   per leaked allocation. The probes hold programs that leak with no
   warning, all of them the base compiler's own leak of a captured `^mut`
-  cell (`n290`, `n291`: one captured by a `letrec` lambda).
+  cell (`n290`, `n291`: one captured by a `letrec` lambda), and one that
+  the base compiler also leaks: a value read back from a constrained
+  generic's carrier and cast to a tracked type makes its caller opaque
+  (`n299`,
+  [owned-sig-carrier-readback-makes-caller-opaque](../reported/owned-sig-carrier-readback-makes-caller-opaque.md)).
   The captured `^mut` cell shapes the count does not cover are open:
   [captured-mut-cell-uncounted-shapes-leak](../reported/captured-mut-cell-uncounted-shapes-leak.md).
 - **Ordinary programs mostly pass.** With the flag forced on and every
-  program built with ASan, 4,692 of 4,835 fixtures that never asked for
-  ownership pass (run 35). 125 are refused, and 11 differ only in
+  program built with ASan, 4,702 of 4,834 fixtures that never asked for
+  ownership pass (run 36). 114 are refused, and 11 differ only in
   `expected.c`. The 7 WRONG are not this pass's, and are run 33's.
   `cps-tramp-resume-deep-1m`, WRONG at run 34, passed this time: under
   ASan it takes about 58.5 s on both the run-33 and the run-34 compiler,
@@ -1167,14 +1192,18 @@ Numbers as of run 35 (2026-12-19). The tables in "Results" have every run.
   Apart from that timeout, the WRONG list has been the same, fixture for
   fixture, since run 31. Run 35's refused list is run 34's less two
   fixtures, both now passing (`letrec-self-recursive-carrier-vec-return`,
-  `letrec-open-existential-env-leak`). (Run 34's own summary says 4,687:
+  `letrec-open-existential-env-leak`). Run 36's is run 35's less eleven,
+  all now passing: seven of P5's eight fixtures and four that apply a
+  `defopaque` (`exists-pack-multifield-struct`,
+  `make-struct-phantom-typeparam`, `sized-buf-existential-pack-open`,
+  `sized-struct-field-share-accept`); none was added. (Run 34's own summary says 4,687:
   one `PASS` line ran into another.)
 - **`UNSOUND 0` here is not a soundness result.** The fixtures were written
-  for a different implementation and do not probe this one. 22 holes were
+  for a different implementation and do not probe this one. 23 holes were
   found and closed (next section). Nearly all of them came from small
   programs written to attack the pass, or from the whole suite run with the
-  flag on, not from the score. `owned-probes.sh` keeps the 324 probe
-  programs (324 of 324 as expected at run 35). There are certainly more holes.
+  flag on, not from the score. `owned-probes.sh` keeps the 335 probe
+  programs (335 of 335 as expected at run 36). There are certainly more holes.
 - **The freeing half is partly addressed.** A free built from a type's
   structure exists for compositions that hold only containers (run 26).
   Everything else still reuses the existing drop glue: lambdas inside, `^heap`
@@ -1394,6 +1423,19 @@ this pass, not by a test:
     as the value it binds (`papc_tracked`), and the name a partial
     application is bound to is the lambda's (`pap_let`), as for any
     let-bound lambda. Probes `n207` to `n213`.
+23. **A call that names an instance method directly handed nothing over.**
+    A method chosen by the type its value must have (`pure`, or a user
+    class's method dispatched the same way) is called with no dictionary,
+    by the instance method's binding, and that binding does not point at
+    the method's FnDef. `callee_summary` therefore read the call as
+    unread C: it took nothing, and its value might view any argument. A
+    user method that owns a parameter, keeps it on one path and frees it
+    on the other then freed what its caller went on to read (probe
+    `n303`: a heap-use-after-free under ASan on the run-33 reference
+    build; with a dictionary the same call was already right). No fixture
+    reached it. Found writing P5's attacks, when `(pure v)` followed by a
+    read of `v` was accepted. Such a call is now summarised from the
+    method's body (`method_body`), and hands over what its class owns.
 
 The rule that lets a lambda take the container it captures was attacked
 with probes before its first whole-suite run. Three use-after-frees, none
@@ -1484,6 +1526,15 @@ Soundness (a program this accepts may still be wrong):
   must not count as lent.
 - **Generators**: the body of a `gen` is not rewritten, so a container local
   of it is never freed (probe `n95`).
+- **A method that owns a value of its class's type parameter** and does
+  not hand it on, on some path, leaks it there (P5, run 36). In the
+  program's own instances `TUR-W0729` says so (`n296`); in the library's
+  it is silent. `(pure v)` at `Schema` hands `v` to inline C that keeps
+  it, which is the library's convention and leaks it as before.
+- **A value read back from a constrained generic's carrier** and cast to a
+  tracked type makes the function that casts it opaque, so nothing in it
+  is freed (`n299`; the base compiler leaks the same):
+  [owned-sig-carrier-readback-makes-caller-opaque](../reported/owned-sig-carrier-readback-makes-caller-opaque.md).
 
 Behaviour:
 
@@ -1747,6 +1798,18 @@ function that cannot free the argument it does not return) and
    for all of them). A loop that captures a `^mut` cell is not a loop, and
    its cell leaks silently as before (shape 5 of
    [captured-mut-cell-uncounted-shapes-leak](../reported/captured-mut-cell-uncounted-shapes-leak.md)).
+   **P5 done (run 36):** a method may own a parameter of its class's type
+   parameter, and a directly named method is summarised from its body (see
+   "The rules"). Of the investigation's eight P5 fixtures, seven pass with
+   the flag forced on: `hkt-generic-calls-generic`,
+   `hkt-generic-none-to-typed-param`, `stdlib-hkt-superclass-entails`,
+   `stdlib-monad-entails-applicative`, `hkt-constrained-pure-two-instances`,
+   `hkt-rank2-forall-pure-two-instances` and `hkt-rank2-result-only-pin`.
+   Each prints its expected output under ASan with no error, and whatever
+   each leaks it leaks by the same bytes with the flag off. The eighth,
+   `constrained-generic-record-lambda-dispatch`, is still refused, rightly:
+   its `children` lambda hands back `.kids` of its argument, a view, and a
+   function type cannot say so (P4's want).
 5. The library under the checker: each unchecked library function either
    passes or gets an annotation, and each consuming instance method
    (`fmap` over `Result` moves the error out) gets `^own` in its class

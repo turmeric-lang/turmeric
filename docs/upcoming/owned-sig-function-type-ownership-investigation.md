@@ -1,8 +1,8 @@
 # owned-sig: ownership in function types -- investigation
 
 > Status: investigation (2026-12-18). Nothing it proposes for function types is
-> built; P6, one of the two cheaper slices in section 5, was built in run 35
-> of the spike plan. It is item 4
+> built; the two cheaper slices in section 5 were built in the spike plan,
+> P6 in run 35 and P5 in run 36. It is item 4
 > of "What is next" in
 > [owned-signatures-spike-plan](owned-signatures-spike-plan.md), looked at
 > before deciding whether to build it.
@@ -122,7 +122,7 @@ binary or run.
 | P2 | A constrained generic function that hands its argument to `fmap`/`bind` is passed as a rank-2 argument: `(use-box poly-fmap)`, `(at-option inc-all)` | 10 | yes, same want; always a named function written directly as an argument of a known callee |
 | P3 | Curried combinator: a parameter (usually itself a function) is captured by the closure the function returns, or stored in a global: `(fn [sig] (fn [t] (* k (sig t))))`, `konst`, `twice-fn`, `install` | 11 | yes, same want |
 | P4 | The function value's result is, or holds, something it captured: `(fn [] v)`, `(fn [] : Holder h)`, partial application `(vec-get v)`, `(fn [] (tcons x (tnil)))` | 11 | yes: wants "result is a view of the function value" |
-| P5 | The result is a view only because it comes from a callee the spike has no summary for: `(pure ...)` through a dictionary (`__inst_Applicative_pure_Option` is opaque in the trace), or an inline-C constructor | 8 | **no** |
+| P5 | The result is a view only because it comes from a callee the spike has no summary for: `(pure ...)` through a dictionary (`__inst_Applicative_pure_Option` is opaque in the trace), or an inline-C constructor | 8 | **no**. Built in run 36 of the spike plan: 7 of the 8 pass; the eighth's lambda hands back a view of its argument (P4) |
 | P6 | A local loop function (`letrec` / named `let`) that is only ever called by its name | 4 | **no**: every call site is statically known. Built in run 35 of the spike plan: 1 of the 4 passes, the other 3 are refused for other reasons |
 | P7 | `&` reference parameters (`borrow-set-deref-container`) | 1 | no |
 
