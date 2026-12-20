@@ -68,5 +68,7 @@ fields when it is not behind such a field, which freed
 compiler's, which frees it through the glue), and the free to release the
 erased field -- either by calling the type's own drop glue on it or by
 rebuilding the field's type from `drop_inner_def` and freeing it as
-`osig_sfree` frees an inline struct, plus the box. `hub` also leaks its
-last value at thread exit (`TUR-W0728`).
+`osig_sfree` frees an inline struct, plus the box. Such a `^thread-local`
+global (`hub`, `slot` in `owned-global-thread-local-cstruct-sums`) also
+leaks its last value at thread exit (`TUR-W0728`): run 40's thread-exit
+free is the same free, so it skips what that free skips.

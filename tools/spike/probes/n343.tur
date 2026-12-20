@@ -1,0 +1,36 @@
+;; expect: clean
+;; warns: none
+;; a thread-local struct holding a lambda and a vector, set on each thread
+(load "stdlib/thread.tur")
+(defn slots-new [] : ptr<void>
+  ```c
+  int64_t *p = (int64_t *)calloc(1, sizeof(int64_t)); return (void *)p;
+  ```)
+(defn slot-free [p : ptr<void>] : nil
+  ```c
+  free(p);
+  ```)
+(defstruct Pocket [items : (Vec int) f : (fn [int] int)])
+(def ^mut ^thread-local pk : Pocket (Pocket (vec-new) (fn [x : int] : int x)))
+(defn work [k : int] : int
+  (let [^mut i 0]
+    (while (< i 3)
+      (let [w : (Vec int) (vec-of i k)]
+        (set! pk (Pocket (vec-of k) (fn [x : int] : int (+ x (vec-len w))))))
+      (set! i (+ i 1))))
+  ((. pk f) (vec-len (. pk items))))
+(defn worker [arg : ptr<void>] : ptr<void> (do (work 3) arg))
+(defn after [] : int ((. pk f) 1))
+(defn main [] : int
+  (println (work 1))
+  (let [sa (slots-new)
+        sb (slots-new)]
+    (unsafe
+      (let [ta (thread-spawn-fn worker sa)
+            tb (thread-spawn-fn worker sb)]
+        (thread-join ta)
+        (thread-join tb)))
+    (slot-free sa)
+    (slot-free sb))
+  (println (after))
+  0)

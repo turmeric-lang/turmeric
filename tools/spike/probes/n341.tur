@@ -1,0 +1,33 @@
+;; expect: clean
+;; warns: TUR-W0725
+;; a thread-local lambda global holding a named function, read but never set on the workers
+(load "stdlib/thread.tur")
+(defn slots-new [] : ptr<void>
+  ```c
+  int64_t *p = (int64_t *)calloc(1, sizeof(int64_t)); return (void *)p;
+  ```)
+(defn slot-free [p : ptr<void>] : nil
+  ```c
+  free(p);
+  ```)
+(defn twice [x : int] : int (* 2 x))
+(def ^mut ^thread-local h : (fn [int] int) twice)
+(defn work [k : int] : int
+  (let [v : (Vec int) (vec-of 1 2)]
+    (when (= k 1) (set! h (fn [x : int] : int (+ x (vec-len v)))))
+    (h k)))
+(defn worker [arg : ptr<void>] : ptr<void> (do (work 5) arg))
+(defn after [] : int (h 3))
+(defn main [] : int
+  (println (work 1))
+  (let [sa (slots-new)
+        sb (slots-new)]
+    (unsafe
+      (let [ta (thread-spawn-fn worker sa)
+            tb (thread-spawn-fn worker sb)]
+        (thread-join ta)
+        (thread-join tb)))
+    (slot-free sa)
+    (slot-free sb))
+  (println (after))
+  0)

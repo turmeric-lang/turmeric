@@ -1,6 +1,6 @@
 # Spike: container ownership from per-function summaries
 
-> **Status:** In progress, last measured 2026-12-20 (run 39). Behind
+> **Status:** In progress, last measured 2026-12-20 (run 40). Behind
 > `--enable=owned-sig` (prototype). Not yet a replacement for
 > `--enable=owned-containers`: see "What the numbers say" and "Known holes
 > and limits". Decided 2026-12-17: Turmeric may reject a program and ask for
@@ -394,6 +394,26 @@ Rules added after the first measurement:
   last value a thread exit does not free says so, once, in a program that
   can start a thread (`TUR-W0728`; probes `n263`, and `n264` for a
   container global that must not warn).
+  **Run 40** frees the rest the way a `set!` does. For each such global the
+  block above does not cover, the pass builds a function, `__osig_tlx_N`,
+  whose body is the free a `set!` of the global builds -- sums, structs,
+  the lambdas they hold (`tl_exit_build`) -- and the emitted block free
+  calls it when the global was set on that thread, with the block put back
+  as the thread's for the call (POSIX clears it before a key's destructor
+  runs, and the global is read through its accessor). Nothing runs on the
+  thread then, so the only question is whether a part of the value is held
+  elsewhere: a global the pass keeps (`gkept`: stored in another global,
+  handed to inline C, captured by a lambda that may outlive it) is not
+  freed. Still lost with the thread, and still `TUR-W0728`: a plain copy
+  that shares a box (`(Option Pos)`, a struct holding one), a counted
+  handle, and a struct holding a lambda stored inside another struct or a
+  sum ([owned-sig-global-lambda-shapes-leak](../reported/owned-sig-global-lambda-shapes-leak.md)).
+  Probes `n339` to `n346`: a copy into a shared global, a lambda read out
+  into one, a view captured by a lambda in one, a vector pushed into a
+  shared vector, a vector handed to inline C -- each refused or kept.
+  Run 40 also frees the lambda of a generic sum, `(Bag int)` with a
+  `(fn [A] A)` field: the sum's list free took its containers and left the
+  lambda, silently (probe `n347`).
 - **An owner live across a `perform` is freed when no continuation can run
   twice.** What follows a `perform` (or a call to a function that may
   perform) is a continuation, and a free placed there runs once per resume.
@@ -652,7 +672,7 @@ bash tools/spike/owned-score.sh --enable=owned-containers    # the existing work
 bash tools/spike/owned-score.sh --enable=owned-sig           # this work
 SCORE_OUT=/tmp/out bash tools/spike/owned-score.sh --enable=owned-sig   # keep per-fixture output
 SCORE_FILTER='/owned-match-take$' bash tools/spike/owned-score.sh --enable=owned-sig
-bash tools/spike/owned-probes.sh                             # 370 programs, each clean, leaking or refused as its first line says (and warning or not, where a `;; warns:` line says)
+bash tools/spike/owned-probes.sh                             # 379 programs, each clean, leaking or refused as its first line says (and warning or not, where a `;; warns:` line says)
 bash tools/spike/owned-suite.sh --enable=owned-sig           # the whole suite, flag forced on
 bash tools/spike/owned-suite.sh --enable=owned-sig --asan    # the same, every fixture program built with ASan
 TUR_OSIG_TRACE=1 ./build/tur emit-c --enable=owned-sig FILE.tur >/dev/null   # summaries, unfreed reasons
@@ -671,9 +691,9 @@ emitted C that does not compile.
 | none | 1 | 294 | 0 | 7 | 2 |
 | `--enable=owned-containers` | 274 | 30 | 0 | 0 | 0 |
 | `--enable=owned-sig`, first measurement | 105 | 89 | 110 | 0 | 0 |
-| `--enable=owned-sig`, now (run 39; 305 programs) | 185 | 21 | 99 | 0 | 0 |
+| `--enable=owned-sig`, now (run 40; 305 programs) | 187 | 19 | 99 | 0 | 0 |
 
-`elab_ownsig.c` is 5,224 lines (2,083 at the first measurement).
+`elab_ownsig.c` is 5,330 lines (2,083 at the first measurement).
 The default suite (`bash tests/run.sh`, flag off) was run on the tree of the
 last row below and passed, 5140 of 5140.
 
@@ -734,6 +754,7 @@ Score as rules were added (all on the same 304 programs):
 | a reassigned global frees the lambdas its old value held; a kept lambda's view of a global keeps the global (hole 24) (run 37) | 5,208 | 185 | 21 | 99 | 0 | 0 |
 | a field `set!` frees the lambdas the field held; a lambda stored from inside a lambda hands its capture on (hole 25) (run 38; every verdict the same as run 37's) | 5,224 | 185 | 21 | 99 | 0 | 0 |
 | a struct whose only drop glue is its lambda fields is freed as a part, `(Option Handler)` (run 39; every verdict the same as run 38's) | 5,224 | 185 | 21 | 99 | 0 | 0 |
+| a `^thread-local` global's last value is freed at thread exit by the free a `set!` builds; a generic sum's lambda is freed (run 40) | 5,330 | 187 | 19 | 99 | 0 | 0 |
 
 The count does not only go up: closing a hole turns CLEAN or LEAK programs
 into refusals (rows 4, 5 and 9). The two UNSOUND left before row 9 were not
@@ -789,6 +810,7 @@ enable `owned-containers` themselves are left out, which leaves 4,834 at run 33 
 | 36 (P5: type-parameter owners, directly named methods; ASan; of 4,834; WRONG, ASan and timeout lists the same as run 35's) | 4,702 | 114 | 7 | 0 | 11 |
 | 37 (a reassigned global frees its lambdas, hole 24; ASan; of 4,833) -- **one new refusal, `region-escape-via-store`**, from the first version of hole 24's fix (see hole 25) | 4,700 | 115 | 7 | 0 | 11 |
 | 38 (a field `set!` frees its lambdas; hole 25; ASan; of 4,833; `region-escape-via-store` passes again, every other list the same as run 37's) | 4,701 | 114 | 7 | 0 | 11 |
+| 40 (a thread-local's last value is freed at thread exit; ASan; of 4,835) -- one new timeout, `cps-tramp-resume-deep-1m`, which runs 61 s with the flag and 62 s without against its 60 s limit when run alone under ASan; every other list the same as run 38's | 4,702 | 114 | 8 | 0 | 11 |
 
 (SNAPSHOT: the program is right and only its `expected.c` differs. Run 5 has
 one more fixture, added with it. Runs 9 to 11's own summaries say 4,569 or 4,568 (run 12's says 4,572, run 13's 4,569, runs 14 and 15's 4,572, run 16's 4,571, runs 17 and 18's 4,572, run 19's 4,619): the
@@ -1169,7 +1191,7 @@ without the flag. The element-replacement leaks of the first measurement
 
 ## What the numbers say, and what they do not
 
-Numbers as of run 39 (2026-12-20). The tables in "Results" have every run.
+Numbers as of run 40 (2026-12-20). The tables in "Results" have every run.
 
 - **The placement half stays small.** `elab_ownsig.c` is 5,208 lines;
   `elab_owned.c` is 34,154. The rules above are the whole of the pass. They
@@ -1184,7 +1206,7 @@ Numbers as of run 39 (2026-12-20). The tables in "Results" have every run.
   where `owned-containers` refuses none. Refusing is allowed (the 2026-12-17
   decision), but most of the gap is those refusals. The largest reason is
   ownership in function types (item 4 of "What is next").
-- **Of the 21 leaks**, all but one give a warning (runs 34 and 35 had
+- **Of the 19 leaks** (run 40), all but one give a warning (runs 34 and 35 had
   every one warning; run 33 had three that said nothing). The one that
   says nothing, `owned-hkt-generic-calls-generic` (refused until run 36),
   is the base compiler's own: with the flag off it leaks the same 1904 B,
@@ -1230,8 +1252,8 @@ Numbers as of run 39 (2026-12-20). The tables in "Results" have every run.
   for a different implementation and do not probe this one. 25 holes were
   found and closed (next section). Nearly all of them came from small
   programs written to attack the pass, or from the whole suite run with the
-  flag on, not from the score. `owned-probes.sh` keeps the 370 probe
-  programs (370 of 370 as expected at run 39). There are certainly more holes.
+  flag on, not from the score. `owned-probes.sh` keeps the 379 probe
+  programs (379 of 379 as expected at run 40). There are certainly more holes.
 - **The freeing half is partly addressed.** A free built from a type's
   structure exists for compositions that hold only containers (run 26).
   Everything else still reuses the existing drop glue: lambdas inside, `^heap`
@@ -1611,8 +1633,7 @@ Behaviour:
 - The free built from a type's structure does not reach four places. A
   container whose *elements* are such a type (`(Vec Scene)`) has no
   element free: the container's buffer is freed and each element is lost
-  (probe `n164`, marked `leak`). A `^thread-local` global of such a type
-  is not freed when its thread ends. A type it stops at (one that holds a
+  (probe `n164`, marked `leak`). A type it stops at (one that holds a
   lambda, a `^heap` or recursive type, a by-value sum inside another sum)
   is tracked and never freed, as before. And a generic function's body
   frees nothing whose type is a type variable. A generic function that handles a
@@ -1647,10 +1668,11 @@ Behaviour:
   assigned exactly once from a first value that owns nothing (a lazy
   start-up `set!`) still gets it, though nothing leaks there.
 - A `^thread-local` global's last value is freed when its thread ends
-  only where it is a container, an optional container or a struct's fields
-  of those; a function value, a counted handle or another sum it ends with
-  is lost with the thread. Since run 34 that is said (`TUR-W0728`, once per
-  global, only in a program that can start a thread). A global's last value
+  unless a part of it is held elsewhere or its type is a plain copy that
+  shares a box (`(Option Pos)`), a counted handle, or a struct of a lambda
+  inside another type (run 40); those are lost with the thread, and said
+  (`TUR-W0728`, once per global, only in a program that can start a
+  thread). A global's last value
   at program exit is not freed and is not counted as a leak.
 - **A lambda behind a constructor field the sum boxes is not seen.**
   `tracked` (and `holds_closure`) read a constructor field's full type, and
@@ -1669,7 +1691,7 @@ Behaviour:
 
 ## What is next
 
-At run 39, 21 programs leak and 99 are refused (see "What the numbers
+At run 40, 19 programs leak and 99 are refused (see "What the numbers
 say"). The account below follows the leaks down from 44, the count when it
 was written, and its figures are as of each step. Run 37 took the row "a
 struct or sum with no free" down for globals: a reassigned global's
@@ -1679,7 +1701,11 @@ fixtures clean and three leak less (`owned-global-closure-sums` 6104 B to
 (`owned-global-closure-sums` 2504 B to 1304 B, probes `n322` to `n331`),
 and run 39 for a global of `(Option S)`, `S` a struct holding a lambda
 (`owned-global-closure-struct-sums` 624 B to 584 B, probes `n332` to
-`n338`);
+`n338`). Run 40 freed a `^thread-local` global's last value at thread exit
+by the same free, which made `owned-global-thread-local-closure-sums` and
+`owned-global-thread-local-struct-sums` clean and three more leak less
+(`-cstruct-sums` 1584 B to 384 B, `-sums` 1616 B to 960 B, `-dropped` 840 B
+to 792 B);
 what is still kept is in
 [owned-sig-global-lambda-shapes-leak](../reported/owned-sig-global-lambda-shapes-leak.md).
 
@@ -1764,7 +1790,7 @@ function that cannot free the argument it does not return) and
    without `elab_owned.c`. **Partly built (run 26):** the slice for
    compositions that hold only containers, used only where no borrowed
    shape claims the type. Not built: lambdas inside, `^heap` and recursive
-   types, the element free for a container of such values, thread exit,
+   types, the element free for a container of such values,
    and replacing the borrowed shapes themselves. Investigated 2026-12-18:
    [owned-sig-structural-drop-investigation](owned-sig-structural-drop-investigation.md).
    In short: the pass reaches about 2,000 of `elab_owned.c`'s 33,800 lines,

@@ -208,21 +208,45 @@ static const Binding **g_kept_warned;
 static uint32_t g_n_kept_warned, g_cap_kept_warned;
 bool osig_tl_exit_frees_all(const Binding *b);   /* elab_owned.c */
 static const Binding **g_tl_warned;
+static Span *g_tl_warn_sp;
 static uint32_t g_n_tl_warned, g_cap_tl_warned;
+/* The thread-exit frees this pass builds (tl_exit_build): a function per
+ * `^thread-local` global, `__osig_tlx_N`, whose body frees the global's
+ * value as a `set!` frees the value it replaces.  The emitter calls it from
+ * the thread's block free (osig_tl_exit_fn). */
+typedef struct { const Binding *g; const Binding *fn; } TlExit;
+static TlExit *g_tlx;
+static uint32_t g_n_tlx, g_cap_tlx;
+const Binding *osig_tl_exit_fn(const Binding *g) {
+    /* (only while the pass's table is this compilation's) */
+    if (!g_opt_owned_sig) return NULL;
+    for (uint32_t i = 0; g && i < g_n_tlx; i++) if (g_tlx[i].g == g) return g_tlx[i].fn;
+    return NULL;
+}
+/* (said once the thread-exit frees are built: tl_exit_warn) */
 static void warn_tl_exit(const Binding *g, Span sp) {
     if (!g || diag_file_is_stdlib(g->span.file_id) || diag_file_is_stdlib(sp.file_id)) return;
     for (uint32_t i = 0; i < g_n_tl_warned; i++) if (g_tl_warned[i] == g) return;
     if (g_n_tl_warned == g_cap_tl_warned) {
         g_cap_tl_warned = g_cap_tl_warned ? g_cap_tl_warned * 2 : 16;
         g_tl_warned = (const Binding **)realloc(g_tl_warned, g_cap_tl_warned * sizeof *g_tl_warned);
+        g_tl_warn_sp = (Span *)realloc(g_tl_warn_sp, g_cap_tl_warned * sizeof *g_tl_warn_sp);
     }
+    g_tl_warn_sp[g_n_tl_warned] = sp;
     g_tl_warned[g_n_tl_warned++] = g;
+}
+static void tl_exit_warn(void) {
+    for (uint32_t i = 0; i < g_n_tl_warned; i++) {
+        const Binding *g = g_tl_warned[i];
+        if (osig_tl_exit_fn(g)) continue;
+        Span sp = g_tl_warn_sp[i];
     diag_emit_with_code(DIAG_WARNING, sp, TUR_W0728_THREAD_LOCAL_EXIT_KEPT,
                         "'%s' is `^thread-local` and the program can start threads: the value "
-                        "each thread leaves in it is not freed when the thread ends (only a "
-                        "container, an optional container, or a struct of those is), so it "
+                        "each thread leaves in it is not freed when the thread ends (a part of it "
+                        "may still be held elsewhere, or no free is built for its type), so it "
                         "leaks once per thread (said once per global; `tur explain TUR-W0728`)",
                         g->name ? g->name->name : "?");
+    }
 }
 static void warn_kept(const Binding *g, Span sp, int why) {
     if (!g_final || !g || !g->is_global || diag_file_is_stdlib(g->span.file_id)) return;
@@ -5047,6 +5071,85 @@ static bool opq_visit(const Expr *x, void *ud) {
     return false;
 }
 
+/* The free of the value a `^thread-local` global holds when its thread
+ * ends, for a global whose type the block free (owned_place_exit_leaf and
+ * the descriptors) does not cover: a function of its own, built here and
+ * called from the emitted block free once the global was set on that
+ * thread.  Nothing runs on the thread any more, so neither a call in
+ * progress through the global nor a handler matters (fn_global_free_ok's
+ * questions); what does is that nothing else holds a part of the value
+ * (gkept), and that a free is built for the type. */
+static void tl_exit_build(Os *os, Expr **const *v, uint32_t n) {
+    Elab *e = os->e;
+    Arena *a = e->arena;
+    for (uint32_t i = 0; i < n; i++) {
+        Expr *x = *v[i];
+        if (!x || x->kind != EX_DEF) continue;
+        Binding *g = x->as.def_.binding;
+        if (!g || !g->is_global || !g->is_thread_local || !g->is_mut || !g->name) continue;
+        if (diag_file_is_stdlib(g->span.file_id) || borrowy(&g->type)) continue;
+        if (!tracked(os, &g->type) || gkept(g) || osig_tl_exit_frees_all(g)) continue;
+        if (osig_type_boxes_payload(e, &g->type)) continue;
+        /* (a function value it holds is a part: nothing else holds it) */
+        bool bare_fn = g->type.kind == TY_FN && !g->type.as.fn.cfnptr;
+        if (!bare_fn && !osig_type_droppable_fn(e, &g->type)) continue;
+        bool fnl = true;
+        Span sp = g->span;
+        char nm[48];
+        snprintf(nm, sizeof nm, "__osig_tlx_%u", (unsigned)elab_fresh_id(e));
+        Form *df[5] = { form_sym(a, sp, intern_cstr(e->st, "defn")), form_sym(a, sp, intern_cstr(e->st, nm)),
+                        form_vec(a, sp, NULL, 0), form_keyword(a, sp, intern_cstr(e->st, "int")),
+                        form_int(a, sp, 0) };
+        uint32_t nfsd = e->n_file_scope_defs;
+        Expr *dx = elab_form(e, form_list(a, sp, df, 5));
+        if (!dx || dx->kind != EX_FN_DEF || !dx->as.fn_def_.fn || !dx->as.fn_def_.fn->binding ||
+            !dx->as.fn_def_.fn->body)
+            continue;
+        FnDef *fd = dx->as.fn_def_.fn;
+        uint32_t fmoved = g->osig_fmoved;
+        bool shell = g->osig_shell, capd = g->osig_captured;
+        g->osig_fmoved = 0;
+        g->osig_shell = false;
+        g->osig_captured = false;
+        Os o2;
+        memset(&o2, 0, sizeof o2);
+        o2.e = e;
+        g_drop_replaced = 2;
+        if (fnl) osig_set_fn_leaf(true);
+        Expr *d = NULL;
+        if (bare_fn) {
+            /* (a lambda the global holds: through its header, which leaves
+             * a named function's constant box alone) */
+            Binding *tn = mk_local(e, "d", g->type, sp);
+            scope_add(e->scope, tn);
+            d = osig_build_closure_drop(e, tn, sp);
+            if (d) osig_retarget(d, tn, g);
+        } else {
+            d = mk_drop_x(&o2, g, sp);
+        }
+        if (fnl) osig_set_fn_leaf(false);
+        g_drop_replaced = 0;
+        g->osig_fmoved = fmoved;
+        g->osig_shell = shell;
+        g->osig_captured = capd;
+        free(o2.live);
+        free(o2.caps);
+        free(o2.eops);
+        if (!d) continue;
+        Expr *its[2] = { d, fd->body };
+        fd->body = mk_do(e, its, 2, fd->body->type, sp);
+        if (e->n_file_scope_defs == nfsd) elab_register_file_def(e, dx);
+        if (g_n_tlx == g_cap_tlx) {
+            g_cap_tlx = g_cap_tlx ? g_cap_tlx * 2 : 8;
+            g_tlx = (TlExit *)realloc(g_tlx, g_cap_tlx * sizeof *g_tlx);
+        }
+        g_tlx[g_n_tlx].g = g;
+        g_tlx[g_n_tlx].fn = fd->binding;
+        g_n_tlx++;
+        if (g_trace) fprintf(stderr, "osig: thread-exit free of '%s' (%s)\n", g->name->name, nm);
+    }
+}
+
 void elab_ownsig_program(Elab *e, Expr **items, uint32_t n_items) {
     osig_closure_drop_setup(e);
     experiment_warn_if_used("owned-sig");
@@ -5071,6 +5174,7 @@ void elab_ownsig_program(Elab *e, Expr **items, uint32_t n_items) {
     g_n_kept_warned = 0;
     g_n_pinned_warned = 0;
     g_n_tl_warned = 0;
+    g_n_tlx = 0;
     g_n_setdrop = 0;
     g_n_cot = 0;
     g_resume_once = cps_compile_is_whole_program();
@@ -5196,6 +5300,8 @@ void elab_ownsig_program(Elab *e, Expr **items, uint32_t n_items) {
     }
     analyze_top(&os, sl.v, sl.n, true);
     gdefer_settle(&os);
+    if (g_threads) tl_exit_build(&os, sl.v, sl.n);
+    tl_exit_warn();
     for (uint32_t k = 0; k < e->global.n; k++) {
         Binding *cb = e->global.bindings[k];
         FnDef *cf = cb ? cb->source_fn_def : NULL;

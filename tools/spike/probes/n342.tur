@@ -1,0 +1,33 @@
+;; expect: leak
+;; warns: TUR-W0728
+;; the vector in a thread-local is handed to inline C that keeps it in a C slot
+(load "stdlib/thread.tur")
+(defn slots-new [] : ptr<void>
+  ```c
+  int64_t *p = (int64_t *)calloc(1, sizeof(int64_t)); return (void *)p;
+  ```)
+(defn slot-free [p : ptr<void>] : nil
+  ```c
+  free(p);
+  ```)
+(defdata Mode (Idle) (Drag (Vec int) int))
+(def ^mut ^thread-local mode : Mode (Idle))
+(defn stash [p : ptr<void> v : (Vec int)] : nil
+  ```c
+  *(int64_t *)p = (int64_t)(intptr_t)v;
+  ```)
+(defn peek-len [p : ptr<void>] : int
+  ```c
+  int64_t w = *(int64_t *)p; return w ? *(int64_t *)(intptr_t)(w + 8) : -1;
+  ```)
+(defn work [k : int] : int
+  (do (set! mode (Drag (vec-of k 2 3) k)) k))
+(defn worker [arg : ptr<void>] : ptr<void>
+  (do (work 2) (match mode (Drag v n) (stash arg v) (Idle) (stash arg (vec-new))) arg))
+(defn after [] : int 0)
+(defn main [] : int
+  (let [sa (slots-new)]
+    (unsafe (let [ta (thread-spawn-fn worker sa)] (thread-join ta)))
+    (println (peek-len sa))
+    (slot-free sa))
+  0)

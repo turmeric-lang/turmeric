@@ -13,6 +13,7 @@
 /* owned-containers-plan P6 (elab_owned.c): does this place drop? */
 bool owned_place_drops(const Binding *b);
 int64_t owned_place_exit_desc(const Binding *b);
+const Binding *osig_tl_exit_fn(const Binding *g);   /* elab_ownsig.c */
 bool owned_place_exit_leaf(const Binding *b, uint32_t i, uint8_t *kind, const char **names,
                            const AdtDef **thru, uint32_t *n, int64_t *desc,
                            const Type **type, const AdtDef **boxdef);
@@ -23051,12 +23052,31 @@ static int emit_program_inner(Buf *out, const Expr *program) {
                         walkw = name_for_binding(&ctx, fb2);
                 }
                 bool walk_used = false;
+                bool tl_reset = false;
                 for (uint32_t i2 = 0; i2 < n_items; i2++) {
                     const Expr *e2 = items[i2];
                     if (!e2 || e2->kind != EX_DEF || !e2->as.def_.binding ||
                         !e2->as.def_.binding->is_thread_local) continue;
                     if (def_is_opaque_type_decl(e2)) continue;
                     const Binding *tb = e2->as.def_.binding;
+                    /* owned-signatures-spike-plan: the free that pass built
+                     * for this global (osig_tl_exit_fn), a function that
+                     * reads the global through its accessor -- so the block
+                     * is put back as this thread's for the call (POSIX has
+                     * cleared it before a key's destructor runs), and taken
+                     * away again below so the destructor is not run twice. */
+                    const Binding *xfn = osig_tl_exit_fn(tb);
+                    if (xfn) {
+                        char *bn2 = name_for_binding(&ctx, tb);
+                        char *fn2 = name_for_binding(&ctx, xfn);
+                        buf_printf(&glue_decls, "static int64_t %s(void);\n", fn2);
+                        buf_printf(&drops, "    if (b->i_%s) { pthread_setspecific(__tur_tl_key, b); "
+                                           "(void)%s(); }\n", bn2, fn2);
+                        tl_reset = true;
+                        free(fn2);
+                        free(bn2);
+                        continue;
+                    }
                     if (owned_place_drops(tb)) {
                         char *bn2 = name_for_binding(&ctx, tb);
                         buf_printf(&drops, "    if (b->i_%s && b->v_%s) TUR_CLOSURE_DROP(b->v_%s);\n",
@@ -23210,6 +23230,7 @@ static int emit_program_inner(Buf *out, const Expr *program) {
                     buf_puts(&file, "static void __tur_tl_block_free(void *p) {\n");
                     buf_puts(&file, "    TurTLBlock *b = (TurTLBlock *)p;\n");
                     buf_write(&file, drops.data, drops.len);
+                    if (tl_reset) buf_puts(&file, "    pthread_setspecific(__tur_tl_key, NULL);\n");
                     buf_puts(&file, "    free(p);\n}\n");
                 } else {
                     buf_puts(&file, "static void __tur_tl_block_free(void *p) { free(p); }\n");

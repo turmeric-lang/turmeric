@@ -1,0 +1,13 @@
+;; expect: clean
+;; warns: none
+;; a generic sum of a vector and a lambda: a set! frees the lambda too
+(defdata Bag [A] (Full (Vec A) (fn [A] A)) (Empty))
+(def ^mut gbag : (Bag int) (Empty))
+(defn main [] : int
+  (let [^mut i 0]
+    (while (< i 3)
+      (set! gbag (Full (vec-of i 1) (fn [x : int] : int (* 2 x))))
+      (set! i (+ i 1))))
+  (println (match gbag (Full v f) (+ (vec-len v) (f 3)) (Empty) 0))
+  (set! gbag (Empty))
+  0)

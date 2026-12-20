@@ -1,0 +1,34 @@
+;; expect: refused
+;; a thread-local sum of a vector copied into a shared global before the thread ends
+(load "stdlib/thread.tur")
+(defn slots-new [] : ptr<void>
+  ```c
+  int64_t *p = (int64_t *)calloc(1, sizeof(int64_t)); return (void *)p;
+  ```)
+(defn slot-free [p : ptr<void>] : nil
+  ```c
+  free(p);
+  ```)
+(defdata Mode (Idle) (Drag (Vec int) int))
+(def ^mut ^thread-local mode : Mode (Idle))
+(def ^mut shared : Mode (Idle))
+(def ^mut lock : int 0)
+(defn work [k : int] : int
+  (do (set! mode (Drag (vec-of k 2 3) k))
+      (match mode (Drag v n) (+ n (vec-len v)) (Idle) 0)))
+(defn worker [arg : ptr<void>] : ptr<void>
+  (do (work 2) (set! shared mode) arg))
+(defn after [] : int (match shared (Drag v n) (+ n (vec-len v)) (Idle) 0))
+(defn main [] : int
+  (println (work 1))
+  (let [sa (slots-new)
+        sb (slots-new)]
+    (unsafe
+      (let [ta (thread-spawn-fn worker sa)
+            tb (thread-spawn-fn worker sb)]
+        (thread-join ta)
+        (thread-join tb)))
+    (slot-free sa)
+    (slot-free sb))
+  (println (after))
+  0)

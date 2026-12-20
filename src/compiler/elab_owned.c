@@ -33777,6 +33777,15 @@ static int osig_plain_class(const Type *t) {
 }
 /* 0 nothing to free; 1 a container; 2 a sum local with its own free; 3 a
  * by-value struct, field by field; 4 a container of closures (not freed). */
+/* (the fn-leaf flag on) `t` is freed by its structure, and only because a
+ * function value is a part */
+static bool osig_sclass_by_fn(const Type *t) {
+    if (osig_sclass(t, 0) != 1) return false;
+    g_osig_fn_leaf = false;
+    int c = osig_sclass(t, 0);
+    g_osig_fn_leaf = true;
+    return c != 1;
+}
 static int osig_drop_class(Elab *e, const Type *t, OvKind *kind) {
     if (!t) return 0;
     bool closures = false;
@@ -33787,7 +33796,11 @@ static int osig_drop_class(Elab *e, const Type *t, OvKind *kind) {
     int cls = 0;
     *kind = OC_NONE;
     if (t->kind == TY_FN || t->kind == TY_TYVAR) cls = 0;
-    else if (osig_plain_class(t) == 2) cls = 2;
+    /* (a sum the lists free, when a function value is a part and the
+     * structural free covers it only because of that: freed by structure,
+     * lambdas and all -- the lists' free takes the containers beside a
+     * lambda and leaves the lambda) */
+    else if (osig_plain_class(t) == 2) cls = (g_osig_fn_leaf && osig_sclass_by_fn(t)) ? 5 : 2;
     else if (ov_drop_eligible(t, kind, &closures) && *kind != OC_NONE) cls = closures ? 4 : 1;
     else if (osig_struct_def(t)) cls = 3;
     /* (none of the lists names it: by its structure) */

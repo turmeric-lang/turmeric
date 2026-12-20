@@ -1,0 +1,36 @@
+;; expect: leak
+;; warns: TUR-W0721
+;; a thread-local lambda captured by a lambda stored in a shared global
+(load "stdlib/thread.tur")
+(defn slots-new [] : ptr<void>
+  ```c
+  int64_t *p = (int64_t *)calloc(1, sizeof(int64_t)); return (void *)p;
+  ```)
+(defn slot-free [p : ptr<void>] : nil
+  ```c
+  free(p);
+  ```)
+(def ^mut ^thread-local cb : (Option (fn [int] int)) (None))
+(def ^mut keep : (Option (fn [int] int)) (None))
+(defn work [k : int] : int
+  (let [v : (Vec int) (vec-of 1 2 3)]
+    (set! cb (Some (fn [x : int] : int (+ x k (vec-len v)))))
+    (match cb (Some f) (f 1) (None) 0)))
+(defn worker [arg : ptr<void>] : ptr<void>
+  (do (work 2)
+      (set! keep (Some (fn [x : int] : int (match cb (Some f) (f x) (None) 0))))
+      arg))
+(defn after [] : int (match keep (Some g) (g 1) (None) -1))
+(defn main [] : int
+  (println (work 1))
+  (let [sa (slots-new)
+        sb (slots-new)]
+    (unsafe
+      (let [ta (thread-spawn-fn worker sa)
+            tb (thread-spawn-fn worker sb)]
+        (thread-join ta)
+        (thread-join tb)))
+    (slot-free sa)
+    (slot-free sb))
+  (println (after))
+  0)
