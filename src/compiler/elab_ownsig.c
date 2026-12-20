@@ -248,8 +248,18 @@ static void tl_exit_warn(void) {
                         g->name ? g->name->name : "?");
     }
 }
-static void warn_kept(const Binding *g, Span sp, int why) {
+/* TUR_OSIG_WHY=1: one stderr line per kept global, with the facts that
+ * decide whether counting the calls in progress through it would let it be
+ * freed: which branch kept it (`line`), whether a lambda -- or what one
+ * calls by name -- may assign it (`gset`), whether an unknown call made
+ * every lambda, method and function value a suspect (`gsetall`), whether
+ * anything performs, threads, `^thread-local`, and the type's kind. */
+static bool gset_has(const Binding *g);
+static bool g_unk_performs, g_gset_all_dbg;
+#define warn_kept(g,sp,w) warn_kept_at(g,sp,w,__LINE__)
+static void warn_kept_at(const Binding *g, Span sp, int why, int line) {
     if (!g_final || !g || !g->is_global || diag_file_is_stdlib(g->span.file_id)) return;
+    if (getenv("TUR_OSIG_WHY")) fprintf(stderr, "OSIG-WHY %s why=%d line=%d gset=%d gsetall=%d unkperf=%d threads=%d tl=%d ty=%d\n", g->name ? g->name->name : "?", why, line, gset_has(g), g_gset_all_dbg, g_unk_performs, g_threads, g->is_thread_local, g->type.kind);
     for (uint32_t i = 0; i < g_n_kept_warned; i++) if (g_kept_warned[i] == g) return;
     if (g_n_kept_warned == g_cap_kept_warned) {
         g_cap_kept_warned = g_cap_kept_warned ? g_cap_kept_warned * 2 : 16;
@@ -286,7 +296,6 @@ static void warn_kept(const Binding *g, Span sp, int why) {
                         : why == KEPT_NO_FREE ? "no free is built yet for a value of its type"
                         : "this `set!` is inside a form the owned-sig pass does not rewrite");
 }
-static bool    g_unk_performs;
 static bool    g_unk_disc;
 static bool    g_unk_inval;   /* a call nobody can name may discard parts of an argument */
 
@@ -818,14 +827,14 @@ static bool gset_visit(const Expr *x, void *ud) {
 }
 static void gset_collect(Os *os) {
     GsetQ w = { os, NULL, 0, 0, false };
-    g_n_gset = 0;
+    g_n_gset = 0; g_gset_all_dbg = false;
     for (uint32_t i = 0; i < g_n_fns; i++)
         if (g_fns[i]->is_closure) gset_push(&w, g_fns[i]->fd);
     bool all = false;
     for (uint32_t i = 0; i < w.n; i++) {
         gset_visit(w.q[i]->body, &w);
         if (w.unk && !all) {
-            all = true;
+            all = true; g_gset_all_dbg = true;
             for (uint32_t j = 0; j < g_n_fns; j++) {
                 const OsFn *f = g_fns[j];
                 if (f->is_closure || f->is_method || f->addr_taken) gset_push(&w, f->fd);
